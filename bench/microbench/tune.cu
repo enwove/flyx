@@ -1103,8 +1103,7 @@ int tune_strata_placement(const char* file) {
   return 0;
 }
 // ---- bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (rows): bf16_rows -----------------------------------------------
-// MiniCPM5-1B's layers and head, what a tree round of more than 16 rows verifies (bf16_rows, three parts).  No pass
-// runs the one-part family (bf16_draft) now: its tables' rules stay as measured.
+// MiniCPM5-1B's layers and head, what a tree round of more than 16 rows verifies (bf16_rows, three parts).
 struct MtShape {
   int N, K;
   const char* what;

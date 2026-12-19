@@ -175,7 +175,6 @@ int report_result() {
 void run_shard_gemm() {
   test_gemm();
   test_gemm_round();
-  test_gemm_draft_tables();
   test_gemm_tables_compiled();
   test_gemm_tuning_auto();
   test_quantize_nvfp4();

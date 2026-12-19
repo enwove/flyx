@@ -205,8 +205,8 @@ The CUDA backend also reads, at each model load, the environment spellings nine 
 CUDA loads require a ModelTree and use the paged skeleton loader. If the model does not yet declare a tree, use --backend cpu_ref for reference checks. The engine applies the same checks to FLYX_BACKEND_OPTIONS and --backend-opt.
 
 The retired loader's options (`gpu_layers`, `gpu_experts`, `expert_direct`, `expert_pack`, `paged_skeleton`,
-`prefill_layer_major`, and its fixed hybrid split, CPU-path and placement options) are no longer options: the backend
-refuses each as an unknown option. Leave them out for [automatic routing](design/weight-offload.md#routed-experts);
+`prefill_layer_major`, `head_cert`, `head_w12`, and its fixed hybrid split, CPU-path and placement options) are no
+longer options: the backend refuses each as an unknown option. Leave them out for [automatic routing](design/weight-offload.md#routed-experts);
 use `expert_hybrid=0` to keep computation on the GPU, `expert_hybrid_threads` to set the worker count, and
 `--resource-plan-file` for an explicit placement or a layer-by-layer pass order.
 
@@ -287,8 +287,6 @@ use `expert_hybrid=0` to keep computation on the GPU, `expert_hybrid_threads` to
 | `embed` | `auto` \| `host` \| `gpu` | `auto` | Untied embedding table (and Gemma 4 E2B's and E4B's per-layer input table, whose rows a pass's tokens pick too) in host RAM (`host`, read over PCIe) or on the GPU (`gpu`); `auto`: `gpu` where 32 GB of GPU memory remain after the weights, else `host`. |
 | `vision` | `disk` \| `host` \| `gpu` \| `auto` | `disk` | Vision encoder weight placement (`disk`: auto-deleted flushed temp file, 0 VRAM & 0 locked host RAM, 3-stage streamed via OS page cache + 16 MiB lazy pinned ring; `host`: pinned host RAM, 0 VRAM; `gpu`: GPU resident; `auto`: `gpu` when >= 8 GB free after weights, else `disk`). |
 | `vision_quant` | `q8` \| `exact` \| `nvfp4` | `q8` | On-the-fly quantization of floating-point vision linears (`q8`: Q8_0, `exact`: file precision, `nvfp4`: NVFP4; pre-quantized GGML blocks stay packed). |
-| `head_w12` | `0` \| `1` | legacy | Accepted for compatibility. Unified CUDA loading never builds the extra W12 head copy. |
-| `head_cert` | `0` \| `1` | legacy | Accepted for compatibility. Unified CUDA loading never builds the certified FP8 head copy. |
 | `head_fp8` | `0` \| `1` | `0` | Lossy FP8 output head (trades accuracy for decode speed). |
 | `draft_head` | `pick` \| `full` | `pick` | Draft candidate scoring: 1-bit prefilter of the top 256 (a DSpark walk's top 1024) + exact score (`pick`) vs full NVFP4 head (`full`). |
 | `eagle4_tree` | `BEAMxSTEPS` (BEAM 1..8, 1 + BEAM × STEPS ≤ 64; STEPS 0: by the width, else 7 or more, the trunk's chain) | `4x0` | EAGLE-4's draft trees (of 15 drafts): the nodes each step keeps and expands, and the steps a tree takes (0: two for every three drafts, 10). |

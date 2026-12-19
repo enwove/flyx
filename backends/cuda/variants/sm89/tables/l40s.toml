@@ -285,10 +285,6 @@ bf16_rows = [
   { rows = [33, 48], nt = 4, chunks = 16, unroll = 2, parts = 3 },
   { rows = [49, 64], nt = 4, chunks = 16, unroll = 4, parts = 3 },
 ]
-bf16_draft = [
-  { rows = [17, 32], nt = 1, unroll = 4 },
-  { rows = [33, 64], nt = 2, unroll = 4 },
-]
 blocks = [
   { n_max = 2048, rows = [1, 16], nt = 1, nw = 2, kw = 4 },
   { n_max = 6144, rows = [1, 16], nt = 1, nw = 4, kw = 2 },

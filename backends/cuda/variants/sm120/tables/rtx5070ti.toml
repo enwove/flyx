@@ -4,7 +4,7 @@
 # Verified on Qwen3.8-27B UD-IQ3_XXS (MTP, no lookup): plain +4.4%, dynamic +4..19%, w7 +10..21%, 6K prefill +1.5%.
 # 2026-11-26, the same GPU, driver 610.88, CUDA 13.0.88, flyx 5fae786, `cuda_bench tune` (every family, no file):
 # the rounds (blocks_round), 8-bit passes (blocks_q8) and their runs of K (blocks_q8_runs, the defaults' before),
-# and the bf16 GEMMs of 17..64 rows (bf16_rows, bf16_draft) this table lacked; its other rules are kept.
+# and the bf16 GEMMs of 17..64 rows (bf16_rows) this table lacked; its other rules are kept.
 # Against the table before (`flyx bench --prompts`, --ctx 4096 --kv-method exact, --backend-opt tuning= in turns,
 # Windows): Qwen3.8-27B-UD-IQ3_XXS plain +0.0%, MTP +1.1%, prefill of short prompts 6.5% faster, of a 6K prompt
 # 0.8% slower; Qwen3.5-4B-Q4_K_M plain +3.8%, short prompts' prefill 2.1% faster; Inkling-2-Mini-UD-IQ3_XXS plain
@@ -705,11 +705,6 @@ nvfp4_k64 = { span = 64, chunks = 16, nt = 1, warps = 16, unroll = 4 }
 bf16_rows = [
   { rows = [17, 32], nt = 4, chunks = 16, unroll = 4, parts = 3 },
   { rows = [33, 64], nt = 4, chunks = 16, unroll = 2, parts = 3 },
-]
-bf16_draft = [
-  { rows = [17, 32], nt = 2, unroll = 4 },
-  { rows = [33, 48], nt = 1, unroll = 4 },
-  { rows = [49, 64], nt = 2, unroll = 4 },
 ]
 blocks = [
   { n_max = 2048, rows = [1, 16], nt = 1, nw = 2, kw = 4 },

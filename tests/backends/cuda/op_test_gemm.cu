@@ -165,8 +165,7 @@ void test_gemm() {
 // accumulating, for bf16 weights (k_gemm_skinny_mt, every configuration of three parts, and the dispatch; with option
 // row_gemms the row path, which tiles itself), NVFP4 weights (gemm_fp4_rows: up to four tiles a weight decode) and
 // gemm_rows called directly.  The same rows without the flag (a prefill pass: the tensor cores, bf16 inputs) differ:
-// what the tiles keep a round from.  A drafting pass's (Launch::draft: bf16 inputs on k_gemm_skinny_mt) against
-// linear_a16, every configuration of one part, the same bits run to run.  More than 64 rows in three parts (DSpine's
+// what the tiles keep a round from.  More than 64 rows in three parts (DSpine's
 // walk: one launch, 64 a grid row): every row the bits it has alone too.
 void test_gemm_round() {
   std::printf("a round's GEMM of more than 16 rows\n");
@@ -266,178 +265,7 @@ void test_gemm_round() {
     std::printf("  %-4s bf16 %d x %d, a prefill pass of %d rows: %d rows' bits differ from the row alone\n",
                 differ > 0 ? "ok" : "FAIL", s.N, s.K, rows, differ);
     g_fail += differ == 0;
-    if (s.K % 32 == 0) {  // a drafting pass: bf16 inputs, against linear_a16; each configuration the same bits again
-      std::vector<uint16_t> store;
-      const Vec w = down_bf16(dw, size_t(s.N) * s.K);
-      auto t = view_of(w, &store, s.N, s.K);
-      Launch LD = TL;
-      LD.draft = true;
-      for (int n : {17, 32, 48, 64}) {
-        Vec want(size_t(n) * s.N);
-        ops::linear_a16(x.data(), n, s.K, &t, s.N, want.data());
-        const std::string tag = std::to_string(n) + " rows " + std::to_string(s.N) + "x" + std::to_string(s.K);
-        gemm(dx, s.K, dw, s.N, s.K, dy, s.N, n, false, LD);
-        expect("bf16 drafting pass (bf16 inputs) " + tag, down(dy, want.size()), want, 2e-5);
-        bool again = true;
-        for (int c = 0; c < kMtConfigCount; ++c) {
-          if (kMtConfigs[c].parts != 1 || !gemm_mt_cfg_compiled(c)) continue;
-          gemm_skinny_mt_cfg(c, dx, s.K, dw, s.N, s.K, dy, s.N, n, false, TL);
-          const Vec a = down(dy, want.size());
-          expect("  k_gemm_skinny_mt " + std::to_string(c) + " (one part) " + tag, a, want, 2e-5);
-          gemm_skinny_mt_cfg(c, dx, s.K, dw, s.N, s.K, dy, s.N, n, false, TL);
-          again &= a == down(dy, want.size());
-        }
-        std::printf("  %-4s one part, every configuration: the same bits run to run, %s\n", again ? "ok" : "FAIL",
-                    tag.c_str());
-        g_fail += !again;
-        // Weights on the same bf16 rows in one launch (gemm_draft): each its own
-        // columns of the input, plain, accumulating and in bf16, the bits of each launched alone.
-        Vec x2(size_t(n) * 2 * s.K);
-        for (int r = 0; r < n; ++r)
-          for (int k = 0; k < 2 * s.K; ++k)
-            x2[size_t(r) * 2 * s.K + k] = x[size_t(k < s.K ? r : (r + 1) % n) * s.K + k % s.K];
-        float* dx2 = up(x2);
-        float *ya = dev<float>(size_t(n) * s.N), *yb = dev<float>(size_t(n) * s.N);
-        bf16* yc = dev<bf16>(size_t(n) * s.N);
-        auto run = [&](std::initializer_list<int> which) {
-          CK(cudaMemcpy(yb, std::vector<float>(y0.begin(), y0.begin() + size_t(n) * s.N).data(), size_t(n) * s.N * 4,
-                        cudaMemcpyHostToDevice));
-          const MtOut outs[3] = {MtOut{dw, ya, nullptr, s.N, s.N, 0, 0, 0}, MtOut{dw, yb, nullptr, s.N, s.N, s.K, 1, 0},
-                                 MtOut{dw, nullptr, yc, s.N, s.N, 0, 0, 0}};
-          MtGroups g;
-          for (int i : which) g.g[g.n++] = outs[i];
-          gemm_draft(stage_bf16(dx2, 2 * s.K, n, 2 * s.K, TL), 2 * s.K, s.K, g, n, TL);
-        };
-        run({0, 1, 2});
-        const Vec ga = down(ya, size_t(n) * s.N), gb = down(yb, size_t(n) * s.N), gc = down_bf16(yc, size_t(n) * s.N);
-        run({0});
-        bool grouped = ga == down(ya, size_t(n) * s.N);
-        run({1});
-        grouped &= gb == down(yb, size_t(n) * s.N);
-        run({2});
-        grouped &= gc == down_bf16(yc, size_t(n) * s.N);
-        for (size_t i = 0; i < ga.size(); ++i) {
-          const double rounded = __bfloat162float(__float2bfloat16_rn(float(ga[i])));
-          grouped &= rounded == gc[i];
-        }
-        expect("  gemm_draft, the first weight " + tag, ga, want, 2e-5);
-        std::printf("  %-4s gemm_draft: three weights in one launch, each the bits it has alone (bf16 out: its "
-                    "sums rounded), %s\n", grouped ? "ok" : "FAIL", tag.c_str());
-        g_fail += !grouped;
-        for (void* p : std::initializer_list<void*>{dx2, ya, yb, yc}) CK(cudaFree(p));
-      }
-    }
     for (void* p : std::initializer_list<void*>{dx, dy, d1, dw, dq, ds, drs}) CK(cudaFree(p));
-  }
-}
-
-// A drafting pass's GEMMs under every tuning table (the defaults and each GPU's): the K partition is K's alone
-// (gemm_draft_chunks) at every row count of 17..64, whatever the shape; and the weights gemm_draft takes in one launch,
-// of other shapes than the first (MiniCPM5-1B's layers with rank-256 adapters, which run in the first weight's tile
-// and unroll), each give the bits gemm() of a drafting pass gives it alone (what option fusion=0 runs): plain,
-// accumulating and rounded to bf16.
-void test_gemm_draft_tables() {
-  std::printf("a drafting pass's GEMMs under every tuning table\n");
-  std::vector<int> tunings = {-1};
-  const std::string names = gemm_tuning_names();
-  for (size_t i = 0; i < names.size();) {
-    const size_t e = std::min(names.find(", ", i), names.size());
-    if (const int t = gemm_tuning_named(names.substr(i, e - i).c_str()); t >= 0) tunings.push_back(t);
-    i = e + 2;
-  }
-  struct S { int N, K; };
-  int wrong = 0, checked = 0;
-  for (int t : tunings)
-    for (S s : {S{2560, 1536}, S{768, 1536}, S{2048, 256}, S{256, 256}, S{1536, 2048}, S{256, 2048}, S{1536, 256},
-                S{9216, 1536}, S{512, 1536}, S{4608, 256}, S{1536, 4608}, S{256, 4608}, S{130560, 1536}, S{333, 96},
-                S{4096, 4096}, S{2560, 9728}})
-      for (int rows = 17; rows <= 64; ++rows, ++checked) {
-        const int c = gemm_config(t, 4, s.N, s.K, rows);
-        wrong += c < 0 || c >= kMtConfigCount || kMtConfigs[c].parts != 1 ||
-                 kMtConfigs[c].chunks != gemm_draft_chunks(s.K);
-      }
-  std::printf("  %-4s %zu tables, %d shapes and row counts: a drafting pass's GEMM in its K's chunks (%d, %d from "
-              "K = 4096), %d not\n", wrong == 0 ? "ok" : "FAIL", tunings.size(), checked, gemm_draft_chunks(32),
-              gemm_draft_chunks(4096), wrong);
-  g_fail += wrong != 0;
-  // The launches: under the tables whose kernels this build has for the GPU (a release build: those of its
-  // architecture, gemm_tuning_compiled_for; every table otherwise).
-  cudaDeviceProp prop{};
-  CK(cudaGetDeviceProperties(&prop, 0));
-  const size_t every = tunings.size();
-  tunings.erase(std::remove_if(tunings.begin(), tunings.end(),
-                               [&](int t) { return !gemm_tuning_compiled_for(t, prop.major * 10 + prop.minor); }),
-                tunings.end());
-
-  // MiniCPM5-1B's layers with rank-256 adapters, grouped: a weight's out in float32, plain or accumulating, and an
-  // adapter's a rounded to bf16; the adapters' b, each from its own columns of the rows.
-  struct W { int N, x_col; bool acc, b16; };
-  struct G { const char* what; int K, ldx; std::vector<W> w; };
-  const G groups[] = {{"w_in with a_qkv", 1536, 1536, {{2560, 0, false, false}, {768, 0, false, true}}},
-                      {"b of q, k and v", 256, 768, {{2048, 0, true, false}, {256, 256, true, false},
-                                                     {256, 512, true, false}}},
-                      {"w_out with a_o", 2048, 2048, {{1536, 0, true, false}, {256, 0, false, true}}},
-                      {"w_gu with a_gu", 1536, 1536, {{9216, 0, false, false}, {512, 0, false, true}}},
-                      {"b of gate and up", 256, 512, {{4608, 0, true, false}, {4608, 256, true, false}}},
-                      {"w_down with a_down", 4608, 4608, {{1536, 0, true, false}, {256, 0, false, true}}}};
-  std::vector<KernelOptions> per_table(tunings.size());
-  for (const G& gr : groups) {
-    seed("gemm draft tables", gr.K, gr.ldx, int(gr.w.size()));
-    const int most = 64;
-    const Vec x = randv(size_t(most) * gr.ldx);
-    float* dx = up(x);
-    std::vector<bf16*> dw;
-    std::vector<float*> y, y1;
-    std::vector<bf16*> y16;
-    std::vector<Vec> y0;
-    for (const W& w : gr.w) {
-      dw.push_back(up_bf16(randv(size_t(w.N) * gr.K, 1.0 / std::sqrt(gr.K))));
-      y0.push_back(randv(size_t(most) * w.N));
-      y.push_back(dev<float>(size_t(most) * w.N));
-      y1.push_back(dev<float>(size_t(most) * w.N));
-      y16.push_back(dev<bf16>(size_t(most) * w.N));
-    }
-    bool same = true;
-    for (size_t ti = 0; ti < tunings.size(); ++ti) {
-      per_table[ti].tuning = tunings[ti];
-      Launch L = TL, LD = TL;
-      L.opt = LD.opt = &per_table[ti];
-      LD.draft = true;
-      for (int rows : {17, 32, 48, 64}) {
-        auto start = [&](size_t i, float* p) {
-          CK(cudaMemcpy(p, std::vector<float>(y0[i].begin(), y0[i].begin() + size_t(rows) * gr.w[i].N).data(),
-                        size_t(rows) * gr.w[i].N * 4, cudaMemcpyHostToDevice));
-        };
-        MtGroups g;
-        for (size_t i = 0; i < gr.w.size(); ++i) {
-          const W& w = gr.w[i];
-          start(i, y[i]);
-          g.g[g.n++] = MtOut{dw[i], w.b16 ? nullptr : y[i], w.b16 ? y16[i] : nullptr, w.N, w.N, w.x_col, int(w.acc), 0};
-        }
-        gemm_draft(stage_bf16(dx, gr.ldx, rows, gr.ldx, L), gr.ldx, gr.K, g, rows, L);
-        for (size_t i = 0; i < gr.w.size(); ++i) {
-          const W& w = gr.w[i];
-          start(i, y1[i]);
-          gemm(dx + w.x_col, gr.ldx, dw[i], w.N, gr.K, y1[i], w.N, rows, w.acc, LD);
-          Vec alone = down(y1[i], size_t(rows) * w.N);
-          if (w.b16)
-            for (double& v : alone) v = __bfloat162float(__float2bfloat16_rn(float(v)));
-          const Vec grouped = w.b16 ? down_bf16(y16[i], alone.size()) : down(y[i], alone.size());
-          if (grouped != alone) {
-            same = false;
-            std::printf("       %s, weight %zu (%d x %d), table %s, %d rows: other bits than alone\n", gr.what, i, w.N,
-                        gr.K, tunings[ti] < 0 ? "defaults" : gemm_tuning_name(tunings[ti]), rows);
-          }
-        }
-      }
-    }
-    std::printf("  %-4s gemm_draft, %s (K %d): each weight the bits of a drafting pass's gemm() alone, %zu of %zu "
-                "tables (those compiled for this GPU), 17, 32, 48 and 64 rows\n", same ? "ok" : "FAIL", gr.what, gr.K,
-                tunings.size(), every);
-    g_fail += !same;
-    CK(cudaFree(dx));
-    for (size_t i = 0; i < gr.w.size(); ++i)
-      for (void* p : std::initializer_list<void*>{dw[i], y[i], y1[i], y16[i]}) CK(cudaFree(p));
   }
 }
 
@@ -587,10 +415,8 @@ void test_gemm_tables_compiled() {
         }
         // gemm_fp4_rows: a round's rows past 16 on the 16-row configuration, its last slice of 1..8 rows too
         has(t::kReachFp4Skinny[b][0], gemm_config(tuning, 1, N, K, 16), "nvfp4 slice", tuning, b, s, 16);
-        for (int rows = 17; rows <= 64; ++rows) {
+        for (int rows = 17; rows <= 64; ++rows)
           has(t::kReachBf16Mt[b], gemm_config(tuning, 3, N, K, rows), "bf16 round", tuning, b, s, rows);
-          has(t::kReachBf16Mt[b], gemm_config(tuning, 4, N, K, rows), "bf16 drafting pass", tuning, b, s, rows);
-        }
       }
     }
   std::printf("  %-4s %d tables and the defaults, %zu shapes, rows 1..64: %ld configurations given, %ld not "

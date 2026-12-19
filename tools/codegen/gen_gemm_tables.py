@@ -98,14 +98,9 @@ match verification exactly.
 
 bf16 GEMMs of 17..64 rows run on k_gemm_skinny_mt (``bf16_mt``: tile, chunks,
 unroll, input parts), with rules of their own by the rows and, per shape, as
-the formats ``bf16_rows`` (a round's: three parts and 16 chunks, each row the
+the format ``bf16_rows`` (a round's: three parts and 16 chunks, each row the
 bits the 1..16-row kernel gives it, so every such configuration gives the same
-bits) and ``bf16_draft`` (a drafting pass's: one part, bf16 inputs); each
-covers rows 17..64 once.  A drafting pass's chunks change its sums, so they are
-not a table's to choose: K alone fixes them (``draft_chunks``, the same in every
-table and at every row count), so the weights one launch takes on the same rows
-(one K) each get the sums of a launch of their own, and a bf16_draft rule names
-only the tile and the unroll (``nt``, ``unroll``).
+bits), covering rows 17..64 once.
 
 The 1..16-row kernel of GGML block weights (``blocks_skinny``: tiles a warp,
 warps that share a window, runs of K at once) has its configurations here and
@@ -198,7 +193,7 @@ GGML_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q
 # The families of rules: bit i of a sku's `families` is FAMILIES[i]; the keys each takes in [defaults] or [rules].
 FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": ("blocks",),
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
-            "bf16_rows": ("bf16_rows",), "bf16_draft": ("bf16_draft",), "moe_gate_up": ("moe_gate_up",),
+            "bf16_rows": ("bf16_rows",), "moe_gate_up": ("moe_gate_up",),
             "moe_down": ("moe_down",), "wide_prefill": ("wide_prefill",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",),
             "q8_0_pass": ("q8_0_pass",)}
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
@@ -207,19 +202,13 @@ MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
 # The types every moe_dp4a configuration is compiled for, the others the original tiles alone (kernels.cuh:
 # kMoeDp4aTypes).
 MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "Q8_0", "NVFP4"})
-# bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts, a drafting pass's in one.
-MT_PARTS = {"bf16_rows": 3, "bf16_draft": 1}
+# bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts.
+MT_PARTS = {"bf16_rows": 3}
 MT_ROWS = (17, 64)
-DRAFT_KEYS = ("nt", "unroll")  # a bf16_draft rule's: its chunks are K's, its parts 1
 # How kernels launch on a table's GPU: true or false, a table's own, else the nearest inherited table's that says, else
 # off.  pdl and skinny_l1, the KernelOptions of these names (skinny_l1 where the bf16 rule that serves a GEMM does not
 # say: skinny_l1_of); moe_bf16_k64, a bf16 experts' pass's configuration where KernelOptions::moe_tc does not say.
 LAUNCH_FLAGS = ("pdl", "skinny_l1", "moe_bf16_k64")
-# A drafting pass's K partition: 8 chunks, 16 from K = 4096, so that a warp has 8 spans of 32 or more where K has them
-# (at 32 rows MiniCPM5-1B's down GEMM, K = 4608, takes 27% longer in 8 chunks, its GEMMs over K = 1536
-# and 2048 3 to 10% longer in 16).
-DRAFT_LONG_K = 4096
-DRAFT_CHUNKS = (8, 16)  # below DRAFT_LONG_K, from it
 WIDE_PREFILL_KEYS = ("expert_rows", "rows", "free_gb")
 MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefillRows)
 BF16_PASS_KEYS = ("rows", "expert_rows_max", "tasks")
@@ -227,11 +216,6 @@ BF16_PASS_TASKS = {32: 32, 64: 64, 128: 128, (32, 128): 0}  # a rule's tasks -> 
 MIN_PASS_ROWS = 17  # a prompt pass's rows at least (16 or fewer: a round's kernels)
 # GGML block types supported by the decode-once + exact block-scaled int8 GEMM path (MINS=0, kValues=256).
 DECODE_ONCE_TYPES = frozenset({"IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_XXS", "IQ1_S", "IQ2_S", "IQ2_XS", "Q3_K", "IQ1_M"})
-
-
-def draft_chunks(k: int) -> int:
-    """The chunks of a drafting pass's GEMM over K (bf16_draft): by K alone, in every table."""
-    return DRAFT_CHUNKS[k >= DRAFT_LONG_K]
 
 
 def key(d: dict, keys) -> tuple:
@@ -253,11 +237,9 @@ class Compiled:
                 raise SystemExit(f"{where}: bf16 warps must divide 16: {c}")
         self.mt = [key(c, MT_KEYS) for c in cand["bf16_mt"]]
         for nt, chunks, unroll, parts in self.mt:
-            if (nt not in (1, 2, 4) or parts not in (1, 3) or unroll < 1 or (parts == 3 and chunks != 16)
-                    or (parts == 1 and chunks not in DRAFT_CHUNKS)):
+            if nt not in (1, 2, 4) or parts != 3 or chunks != 16 or unroll < 1:
                 raise SystemExit(f"{where}: bf16_mt takes nt 1, 2 or 4, parts 3 with chunks 16 (the 1..16-row "
-                                 f"kernel's) or parts 1 with chunks {' or '.join(map(str, DRAFT_CHUNKS))} (a drafting "
-                                 f"pass's partitions): {(nt, chunks, unroll, parts)}")
+                                 f"kernel's): {(nt, chunks, unroll, parts)}")
         if len(set(self.mt)) != len(self.mt):
             raise SystemExit(f"{where}: a bf16_mt configuration listed twice")
         if len(self.mt) > 32:
@@ -329,38 +311,22 @@ def bf16_rules(rules, where, c: Compiled):
     return out
 
 
-def mt_rules(rules, where, c: Compiled, family: str, k_shape: int | None = None):
+def mt_rules(rules, where, c: Compiled, family: str):
     """bf16 GEMMs of 17..64 rows, rows 17..64 once.  bf16_rows (a round's, three parts): (lo, hi, cfg) of bf16_mt
-    configurations of three parts.  bf16_draft (a drafting pass's, one part): nt and unroll, the chunks K's
-    (draft_chunks): (lo, hi, cfg) for a shape's K, k_shape; for shapes no table lists, (lo, hi, cfg, cfg_long), the
-    configurations of both partitions."""
+    configurations of three parts."""
     lo_all, hi_all = MT_ROWS
     out, covered = [], [0] * (hi_all + 1)
     for r in rules:
         lo, hi = r["rows"]
         if not lo_all <= lo <= hi <= hi_all:
             raise SystemExit(f"{where}: a {family} rule takes rows within {lo_all}..{hi_all}: {r}")
-        if family == "bf16_draft":
-            if set(r) != {"rows", *DRAFT_KEYS}:
-                raise SystemExit(f"{where}: a bf16_draft rule names rows, nt and unroll alone (a drafting pass's "
-                                 f"chunks are K's, draft_chunks; its parts 1): {r}")
-            nt, unroll = key(r, DRAFT_KEYS)
-            chunks = DRAFT_CHUNKS if k_shape is None else (draft_chunks(k_shape),)
-            configs = [(nt, ch, unroll, 1) for ch in chunks]
-            if any(m not in c.mt for m in configs):
-                raise SystemExit(f"{where}: no compiled bf16_mt configuration (nt, chunks, unroll, parts) "
-                                 f"{' and '.join(map(str, configs))} for the bf16_draft rule {r}"
-                                 + (" (shapes no table lists: both partitions)" if k_shape is None else ""))
-            cfg = tuple(c.mt.index(m) for m in configs)
-        else:
-            k = key(r, MT_KEYS)
-            if k not in c.mt or k[3] != MT_PARTS[family]:
-                raise SystemExit(f"{where}: a {family} rule takes a compiled bf16_mt configuration of "
-                                 f"{MT_PARTS[family]} parts: {r}")
-            cfg = (c.mt.index(k),)
+        k = key(r, MT_KEYS)
+        if k not in c.mt or k[3] != MT_PARTS[family]:
+            raise SystemExit(f"{where}: a {family} rule takes a compiled bf16_mt configuration of "
+                             f"{MT_PARTS[family]} parts: {r}")
         for i in range(lo, hi + 1):
             covered[i] += 1
-        out.append((lo, hi, *cfg))
+        out.append((lo, hi, c.mt.index(k)))
     if covered[lo_all:] != [1] * (hi_all - lo_all + 1):
         raise SystemExit(f"{where}: the {family} rules cover rows {lo_all}..{hi_all} once")
     return out
@@ -679,15 +645,15 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, defaults=None) -
 
 def shape_rules(path, t, sid, c: Compiled):
     """A table's rules per GEMM shape: (sku, fmt, n, k, lo, hi, cfg, l1), l1 a bf16 rule's carveout (skinny_l1_of;
-    -1 in the other formats); the formats bf16_rows and bf16_draft (fmt 3 and 4: 17..64 rows, bf16_mt configurations)
-    as their families' rules have them."""
+    -1 in the other formats); the format bf16_rows (fmt 3: 17..64 rows, bf16_mt configurations)
+    as its family's rules have them."""
     rules = []
     for g in t.get("gemm", []):
-        fmt = {"bf16": 0, "nvfp4": 1, "bf16_rows": 3, "bf16_draft": 4}[g["format"]]
+        fmt = {"bf16": 0, "nvfp4": 1, "bf16_rows": 3}[g["format"]]
         where = f"{path}: {g['format']} {g['n']}x{g['k']}"
         if fmt >= 3:
             rules += [(sid, fmt, g["n"], g["k"], lo, hi, cfg, -1)
-                      for lo, hi, cfg in mt_rules(g["rules"], where, c, g["format"], g["k"] if fmt == 4 else None)]
+                      for lo, hi, cfg in mt_rules(g["rules"], where, c, g["format"])]
             continue
         covered = [0] * 17
         parts = set()
@@ -1037,7 +1003,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, built=No
     moe = [[[orig_bit] * n_dt for _ in range(2)] for _ in range(n_b)]
     moe_down = [[[orig_bit] * n_dt for _ in range(2)] for _ in range(n_b)]
 
-    # Per-SKU shape rules; bf16_rows and bf16_draft (fmt 3, 4) name bf16_mt configurations, not a 1..16-row kernel's
+    # Per-SKU shape rules; bf16_rows (fmt 3) names bf16_mt configurations, not a 1..16-row kernel's
     rules_by_sku = {}
     for sid, fmt, n, k, lo, hi, cfg, _ in rules:
         rules_by_sku.setdefault(sid, []).append((fmt, lo, hi, cfg))
@@ -1056,11 +1022,9 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, built=No
                 fp4_mask[bi][1] |= 1 << cfg
             for _, _, _, cfg in resolve(sid, "blocks"):
                 blocks_skinny[bi] |= 1 << cfg
-            # 17..64 rows: a round's rules, a drafting pass's in both K partitions
-            for family in ("bf16_rows", "bf16_draft"):
-                for _, _, *cfgs in resolve(sid, family):
-                    for cfg in cfgs:
-                        mt_mask[bi] |= 1 << cfg
+            # 17..64 rows: a round's rules
+            for _, _, cfg in resolve(sid, "bf16_rows"):
+                mt_mask[bi] |= 1 << cfg
             if sid >= 0:
                 # Include inherited shape rules too
                 s = sid
@@ -1242,7 +1206,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("    if (kSkus[s].families & family) return s;")
     out.append("  return -1;")
     out.append("}")
-    out.append("// fmt: 0 bf16, 1 nvfp4; 3 bf16_rows, 4 bf16_draft (cfg: a bf16_mt configuration).  l1, a")
+    out.append("// fmt: 0 bf16, 1 nvfp4; 3 bf16_rows (cfg: a bf16_mt configuration).  l1, a")
     out.append("// bf16 rule's carveout (skinny_l1): 1 the least shared memory that keeps its occupancy, 0 the driver's,")
     out.append("// -1 the table's default (Sku::skinny_l1 of the GPU that runs it).")
     emit_table("Rule", "int sku, fmt, n, k, lo, hi, cfg, l1", "kRules", rules, qual="const",
@@ -1280,16 +1244,6 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("// bf16 shapes no table lists, 17..64 rows (bf16_mt configurations): a round's")
     emit_table("RowsRule", "int sku, lo, hi, cfg", "kBf16RowsRules",
                [(sku, *r) for sku, r in rows_of("bf16_rows")], qual="const")
-    out.append("// A drafting pass's K partition: its chunks by K alone, in every table and at every row count, so the")
-    out.append("// weights one launch takes on the same rows each get the sums of a launch of their own.")
-    out.append(f"inline constexpr int kDraftLongK = {DRAFT_LONG_K}, kDraftChunks = {DRAFT_CHUNKS[0]}, "
-               f"kDraftChunksLong = {DRAFT_CHUNKS[1]};")
-    out.append("inline constexpr int draft_chunks(int K) {")
-    out.append("  return K >= kDraftLongK ? kDraftChunksLong : kDraftChunks;")
-    out.append("}")
-    out.append("// bf16 shapes no table lists, 17..64 rows, a drafting pass's: the configuration of each partition")
-    emit_table("DraftRule", "int sku, lo, hi, cfg, cfg_long", "kBf16DraftRules",
-               [(sku, *r) for sku, r in rows_of("bf16_draft")], qual="const")
     out.append("// NVFP4 shapes no table lists: one configuration (one K partition) for K % 128 == 0, one for the rest")
     emit_table("Nvfp4Rule", "int sku, k128, k64", "kNvfp4Rules",
                [(sku, fam["nvfp4"][0], fam["nvfp4"][1]) for sku, fam in families if "nvfp4" in fam], qual="const")

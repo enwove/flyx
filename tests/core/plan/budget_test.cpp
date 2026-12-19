@@ -589,7 +589,7 @@ int main() {
               plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=off,strata_profile=auto") &&
               !plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=off") &&
               !plan::host_keep_cache_enabled(tmp_dir.string(), "STRATA_PROFILE=OFF") &&
-              !plan::host_keep_cache_enabled(tmp_dir.string(), "head_cert=0, strata_profile=nocache") &&
+              !plan::host_keep_cache_enabled(tmp_dir.string(), "fusion=0, strata_profile=nocache") &&
               !plan::host_keep_cache_enabled(tmp_dir.string(), "strata_profile=auto,strata_profile=nocache") &&
               !plan::host_keep_cache_enabled("", ""),
           "host_keep_cache_enabled honors empty/off dir, case-insensitive strata_profile=off|nocache, and last-wins");

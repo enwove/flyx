@@ -2192,8 +2192,7 @@ typedef struct flyx_backend_api {
   void (*host_free)(void* p);
   /* Measurement (ABI 26): row `row` of the head's logits in the last round
    * read (the anchor's row is 0), `vocab` floats into `out`, before the token
-   * choice.  For rounds without a drafter, which may reuse the rows as scratch;
-   * the CUDA backend scores every row only with backend option head_cert=0.
+   * choice.  For rounds without a drafter, which may reuse the rows as scratch.
    * Waits for the device; 0, or negative on error. */
   int (*logits)(flyx_seq* s, int32_t row, float* out);
   /* seq_new and sizing for a layout of the K/V caches (ABI 27); seq_new(m, n) is the layout

@@ -214,7 +214,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     opt.backend = backend;
     if (backend == "cuda")
       opt.backend_options =
-          std::string(fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0") + extra;
+          std::string(fused ? "index_prec=fp32" : "index_prec=fp32,fusion=0") + extra;
     opt.prefill_chunk = 32;
     opt.max_ctx = 128;
     opt.kv = FLYX_KV_16;  // exact binary16 comparison against Transformers / float64 reference
@@ -304,7 +304,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
 EngineOptions base_opts(const std::string& backend, bool fused) {
   EngineOptions opt;
   opt.backend = backend;
-  if (backend == "cuda") opt.backend_options = fused ? "head_cert=0" : "head_cert=0,fusion=0";
+  if (backend == "cuda" && !fused) opt.backend_options = "fusion=0";
   opt.prefill_chunk = 32;
   opt.max_ctx = 128;
   opt.drafter = "none";
@@ -1345,7 +1345,7 @@ void test_expert_publish(const std::string& dir) {
       Engine e;
       EngineOptions opt;
       opt.backend = "cuda";
-      opt.backend_options = "head_cert=0,expert_profile=0";
+      opt.backend_options = "expert_profile=0";
       opt.max_ctx = 128;
       opt.prefill_chunk = 32;
       opt.verbose = 1;
@@ -1360,7 +1360,7 @@ void test_expert_publish(const std::string& dir) {
       Engine e;
       EngineOptions opt;
       opt.backend = "cuda";
-      opt.backend_options = "head_cert=0,expert_profile=0,expert_pack=publish";
+      opt.backend_options = "expert_profile=0,expert_pack=publish";
       opt.max_ctx = 128;
       std::string err;
       require(!e.load(dir + "/" + stem + ".gguf", opt, &err) && err.find("unknown option") != std::string::npos,
@@ -1383,7 +1383,7 @@ void test_expert_publish(const std::string& dir) {
       Engine e;
       EngineOptions opt;
       opt.backend = "cuda";
-      opt.backend_options = "head_cert=0,expert_profile=0";
+      opt.backend_options = "expert_profile=0";
       opt.max_ctx = 128;
       opt.prefill_chunk = 32;
       opt.load_reads = reads;
@@ -1403,7 +1403,7 @@ void test_expert_publish(const std::string& dir) {
 // Compare automatic placement with partial and full host reads for separate gate and up.
 void test_mapped_separate(const std::string& dir, bool fused) {
   const std::string path = dir + "/qwen4exp_wide.gguf";
-  const std::string base = std::string(fused ? "head_cert=0" : "head_cert=0,fusion=0") + ",expert_profile=0";
+  const std::string base = fused ? "expert_profile=0" : "fusion=0,expert_profile=0";
   std::vector<int32_t> prompt;
   for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
   auto load = [&](Engine& e, const std::string& options) {
@@ -1991,7 +1991,7 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
   for (int tier : {FLYX_PLE_GPU, kPleDiskUncached, FLYX_PLE_DISK}) {
     EngineOptions opt;
     opt.backend = "cuda";
-    opt.backend_options = fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0";
+    opt.backend_options = fused ? "index_prec=fp32" : "index_prec=fp32,fusion=0";
     opt.prefill_chunk = int(prompt.size());
     opt.max_ctx = 512;
     opt.ple_placement = ple_place(tier);
@@ -2740,8 +2740,8 @@ void test_qsa_host(const std::string& dir, bool fused) {
                                               kv_name + " cache (" + std::to_string(b_auto) + ")");
   }
   {
-    auto mo = opts(small + ",head_cert=0,expert_path=mapped", "mtp");
-    auto fo = opts(",qsa_host=0,head_cert=0,expert_path=mapped");
+    auto mo = opts(small + ",expert_path=mapped", "mtp");
+    auto fo = opts(",qsa_host=0,expert_path=mapped");
     mo.prefill_chunk = fo.prefill_chunk = 64;
     test::PlacementPlan plan(mo.prefill_chunk, placement(false, true));
     mo.resource_plan_file = fo.resource_plan_file = plan.path();
@@ -3525,7 +3525,7 @@ void test_load_reads(const std::string& dir) {
     auto load = [&](Engine& e, int reads) {
       EngineOptions opt;
       opt.backend = "cuda";
-      opt.backend_options = "head_cert=0,expert_profile=0,expert_path=mapped";
+      opt.backend_options = "expert_profile=0,expert_path=mapped";
       test::PlacementPlan plan(32, placement(false, c.mapped, c.options == "partial host" ? 1 : 0, 4));
       opt.resource_plan_file = plan.path();
       opt.prefill_chunk = 32;
@@ -3569,7 +3569,7 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
   auto make_opts = [&](const std::string& drafter, std::vector<std::string> dfiles, const std::string& plan = "") {
     EngineOptions opt;
     opt.backend = "cuda";
-    opt.backend_options = fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0";
+    opt.backend_options = fused ? "index_prec=fp32" : "index_prec=fp32,fusion=0";
     opt.max_ctx = 512;
     opt.prefill_chunk = kWidth;
     opt.ple_placement = FLYX_PLE_DISK;
@@ -3651,7 +3651,7 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
   if (fused) {
     pbp_fused_logits = prefill_logits(ref_eng, tag + " pbp fused");
     EngineOptions uopt = make_opts("none", {});
-    uopt.backend_options = "head_cert=0,index_prec=fp32,fusion=0";
+    uopt.backend_options = "index_prec=fp32,fusion=0";
     Engine uref;
     load_or_throw(uref, model_path, uopt, tag + " pbp unfused load");
     const auto pbp_unfused_logits = prefill_logits(uref, tag + " pbp unfused");
@@ -3665,7 +3665,7 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
     check_lbl_plan(eng, c.stream_2d, tag + "/" + c.name);
     if (fused && (c.name == "plain_lbl" || c.name == "dspark_lbl" || c.name == "mtp_lbl")) {
       EngineOptions uopt = make_opts(c.drafter, c.dfiles, plan);
-      uopt.backend_options = "head_cert=0,index_prec=fp32,fusion=0";
+      uopt.backend_options = "index_prec=fp32,fusion=0";
       Engine ueng;
       load_or_throw(ueng, model_path, uopt, tag + "/" + c.name + " unfused load");
       check_lbl_plan(ueng, c.stream_2d, tag + "/" + c.name + " unfused");

@@ -3,7 +3,7 @@
 # 2026-11-14, RTX 5080 16 GB, driver 580.126.09, power limit 330 W: the round rules (blocks_round) and moe_gate_up, kept.
 # 2026-11-26, RTX 5080 16 GB (vast.ai, power limit 360 W), driver 615.71.09, CUDA 13.0.88, flyx 5fae786,
 # `cuda_bench tune` (every family, no file): the [[gemm]] shapes, [[flash_gqa]] and the families bf16, nvfp4,
-# bf16_rows, bf16_draft and blocks this table lacked (the defaults before), and programmatic dependent launch.
+# bf16_rows and blocks this table lacked (the defaults before), and programmatic dependent launch.
 # 8-bit passes stay the defaults' (this GPU's own and their runs of K slowed Qwen3.5-4B's prefill 1-3%), and the
 # tuner's rounds and moe_gate_up were no faster than these.  Against the table before (`flyx bench --prompts`,
 # --ctx 4096 --kv-method exact, in turns; the same tokens in every run): Qwen3.8-27B-UD-IQ3_XXS plain +3.8%, MTP
@@ -285,9 +285,6 @@ nvfp4_k64 = { span = 64, chunks = 16, nt = 1, warps = 16, unroll = 4 }
 bf16_rows = [
   { rows = [17, 32], nt = 4, chunks = 16, unroll = 4, parts = 3 },
   { rows = [33, 64], nt = 4, chunks = 16, unroll = 2, parts = 3 },
-]
-bf16_draft = [
-  { rows = [17, 64], nt = 2, unroll = 4 },
 ]
 blocks = [
   { n_max = 2048, rows = [1, 16], nt = 1, nw = 2, kw = 4 },

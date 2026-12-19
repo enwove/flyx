@@ -483,7 +483,6 @@ void dspine_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L,
   // inputs moved them by 5e-4 of a score, more than a near tie).
   Launch walk = L;
   walk.round_rows = true;
-  walk.draft = false;
   if (head.wb.data) embed_blocks(s->cand, head.wb, H, d.heads, nr * K, st);  // a packed head's rows as float32
   dspine_heads(s->cand, head.wb.data ? nullptr : head.w, b.norm.w, d.before, H, K, nr * K, d.heads, d.base, st);
   gemm(d.heads, H, br.write_t, R, H, d.tg, R, nr * K, false, walk);
@@ -1994,7 +1993,7 @@ LoopGate loop_gate(const LoopWeights& w, const float* cur, const float* msg, flo
 }
 
 bool can_bf16_presplit(const Lin& w, int rows, int K, const Launch& L) {
-  return rows > 16 && !L.round_rows && !L.draft && !opts(L).row_gemms && (K % 32) == 0 && !w.packed() && !w.q && w.w &&
+  return rows > 16 && !L.round_rows && !opts(L).row_gemms && (K % 32) == 0 && !w.packed() && !w.q && w.w &&
          L.scratch && !L.scratch->af32 && L.scratch->abuf && size_t(rows) * size_t(K) <= L.scratch->abuf_cap;
 }
 

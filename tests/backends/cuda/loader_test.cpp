@@ -3512,14 +3512,15 @@ void env_aliases() {
     std::string err;
     require(!parse_options(removed, &o, &err) && !err.empty(), removed);
   }
-  // The options ABI 129 retired (each held its default under the unified load, or was a no-op) fail as unknown options.
+  // Retired backend options (each held its default under the unified load, or was a no-op) fail as unknown options.
   for (const char* retired :
        {"expert_adapt=1", "expert_bank_experts=4", "expert_cpu_driver=1", "expert_cpu_handoff=1",
         "expert_cpu_order=ggml", "expert_cpu_planes=0", "expert_cpu_pool=0", "expert_cpu_profile=3",
         "expert_direct=0", "expert_hybrid_cache=0", "expert_hybrid_mode=auto", "expert_hybrid_share=-1",
         "expert_load_caches=0", "expert_load_order=1", "expert_mapped_output=1", "expert_pack=publish",
         "expert_probe_rounds=4", "expert_relocate_batch=1", "expert_split_strict=1", "expert_ticket=1",
-        "gpu_experts=0", "gpu_layers=0", "paged_skeleton=1", "prefill_layer_major=64"}) {
+        "gpu_experts=0", "gpu_layers=0", "head_cert=0", "head_w12=0", "paged_skeleton=1",
+        "prefill_layer_major=64"}) {
     BackendOptions o;
     std::string err;
     const std::string key(retired, std::strchr(retired, '='));
@@ -3731,7 +3732,7 @@ void resource_oom_and_retry() {
   desc.n_blocks = 2;
 
   flyx_open_options opts{};
-  opts.options = "head_cert=0,blocks=bf16";
+  opts.options = "blocks=bf16";
   const flyx_backend_api* api = flyx_backend_get_api();
 
   // Baseline open_model: count how many stream and event creations occur during a clean open.
@@ -4549,7 +4550,7 @@ void probe_fatal_cuda_error_routing() {
 
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options opts{};
-  opts.options = "head_cert=0,expert_path_cache=none,expert_threads=7";
+  opts.options = "expert_path_cache=none,expert_threads=7";
   flyx_bmodel* m = nullptr;
   require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open tiny skeleton model for plan_facts fatal test");
   struct CloseGuard {
@@ -4792,7 +4793,6 @@ void explicit_program_order_overrides_option() {
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options oo{};
   // An explicit FLYX_PROGRAM_ORDER_PASS_BY_PASS keeps the shared prefill buffers pass by pass.
-  oo.options = "head_cert=0";
   flyx_bmodel* m = nullptr;
   require(api->open(&d, &oo, &m) == 0 && m != nullptr, "Blocking3: open tiny MLP model");
   flyx_node nodes[2]{

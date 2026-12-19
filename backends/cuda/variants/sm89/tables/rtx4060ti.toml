@@ -290,11 +290,6 @@ bf16_rows = [
   { rows = [33, 48], nt = 4, chunks = 16, unroll = 2, parts = 3 },
   { rows = [49, 64], nt = 4, chunks = 16, unroll = 4, parts = 3 },
 ]
-bf16_draft = [
-  { rows = [17, 32], nt = 1, unroll = 4 },
-  { rows = [33, 48], nt = 2, unroll = 4 },
-  { rows = [49, 64], nt = 1, unroll = 4 },
-]
 # MoE layers' fused gate|up GEMMs on Inkling-2-Mini's experts, every type that compiles moe_dp4a configurations
 moe_gate_up = [
   { types = ["Q4_K"], rows = [1, 1], columns = 0, units = 0 },

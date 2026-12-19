@@ -318,27 +318,20 @@ __device__ __forceinline__ void split8(const float* p, bool ok, uint4& hi, uint4
 // (CH == kSkinnyChunks) a row's MMAs and sums are the ones k_gemm_skinny does for it (its chunk's spans and k16 steps
 // in order, the parts smallest first, the chunks added in order; the rows beside it in a tile change nothing), so
 // every row gets the bits of the 1..16-row kernel; it splits the float32 rows xf itself (split8: a third fewer bytes
-// than the planes, which every block reads).  PARTS == 1 multiplies bf16 rows x.hi, over CH chunks of any count: what
-// a pass only drafting reads takes, deterministic but not those bits.  Several weights on the same rows
-// go in one launch (MtGroups: a drafting pass's base weight and its adapter's a, or the adapters' b side by side):
-// each block computes 8 NT columns of one of them, from its own columns of the input.  More than 64 rows (three parts:
-// a round's, DSpine's walk) go in one launch too: blockIdx.y the block's 64 of them, every row's arithmetic the same.
+// than the planes, which every block reads).  More than 64 rows (a round's, DSpine's walk) go in one launch too:
+// blockIdx.y the block's 64 of them, every row's arithmetic the same.
 template <int NT, int CH, int UNROLL, int MT, int PARTS>
-__global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(Parts x, const float* xf, int ldk, int K,
-                                                            const __grid_constant__ MtGroups gs, int rows) {
+__global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(const float* xf, int ldk, const bf16* W, int N, int K,
+                                                            float* y, int ldy, int rows, int accumulate) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!bf16_mt_active<NT, CH, UNROLL, PARTS>(__CUDA_ARCH__ / 10)) {
     __trap();
   } else {
 #endif
-  static_assert(PARTS == 1 || (PARTS == 3 && CH == kSkinnyChunks), "the three parts keep k_gemm_skinny's chunks");
+  static_assert(PARTS == 3 && CH == kSkinnyChunks, "the three parts keep k_gemm_skinny's chunks");
   __shared__ float red[CH][NT][32][4];
-  int gi = 0;  // the block's weight (uniform)
-  while (gi + 1 < gs.n && int(blockIdx.x) >= gs.g[gi + 1].first_block) ++gi;
-  const MtOut& o = gs.g[gi];
-  const int N = o.N;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-  const int n_base = (int(blockIdx.x) - o.first_block) * 8 * NT;
+  const int n_base = int(blockIdx.x) * 8 * NT;
   const int spans = K >> 5;
   const bf16* wp[NT];
   bool wv[NT];
@@ -346,12 +339,11 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(Parts x, const float
   for (int i = 0; i < NT; ++i) {
     const int n = n_base + i * 8 + g;
     wv[i] = n < N;
-    wp[i] = o.W + size_t(wv[i] ? n : 0) * K + 8 * t;
+    wp[i] = W + size_t(wv[i] ? n : 0) * K + 8 * t;
   }
   const size_t r0 = size_t(blockIdx.y) * 64;  // the block's first row
   rows = min(rows - int(r0), 64);
-  const bf16* xh = PARTS == 1 ? x.hi + o.x_col + r0 * ldk : nullptr;
-  const float* x32 = PARTS == 3 ? xf + o.x_col + r0 * ldk : nullptr;
+  const float* x32 = xf + r0 * ldk;
   pdl_wait();  // the activations come from the kernel before
   pdl_trigger();
   float acc[MT][NT][4];
@@ -373,28 +365,19 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(Parts x, const float
       const size_t oa = size_t(ra_row) * ldk + 8 * t + k, ob = size_t(rb_row) * ldk + 8 * t + k;
       const uint4 z = make_uint4(0, 0, 0, 0);
       uint4 ah = z, am = z, al = z, bh = z, bm = z, bl = z;
-      if constexpr (PARTS == 3) {
-        split8(x32 + oa, ra, ah, am, al);
-        split8(x32 + ob, rb, bh, bm, bl);
-      } else {
-        ah = ra ? *reinterpret_cast<const uint4*>(xh + oa) : z;
-        bh = rb ? *reinterpret_cast<const uint4*>(xh + ob) : z;
-      }
+      split8(x32 + oa, ra, ah, am, al);
+      split8(x32 + ob, rb, bh, bm, bl);
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         uint32_t hi[4], mid[4], lo[4];
         part_frags(ah, bh, j, hi);
-        if constexpr (PARTS == 3) {
-          part_frags(am, bm, j, mid);
-          part_frags(al, bl, j, lo);
-        }
+        part_frags(am, bm, j, mid);
+        part_frags(al, bl, j, lo);
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
           const uint32_t bf[2] = {j == 0 ? w[i].x : w[i].z, j == 0 ? w[i].y : w[i].w};
-          if constexpr (PARTS == 3) {
-            mma_bf16(acc[m][i], lo, bf);
-            mma_bf16(acc[m][i], mid, bf);
-          }
+          mma_bf16(acc[m][i], lo, bf);
+          mma_bf16(acc[m][i], mid, bf);
           mma_bf16(acc[m][i], hi, bf);
         }
       }
@@ -416,13 +399,8 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(Parts x, const float
       for (int c = 0; c < CH; ++c) v += red[c][i][l][e];
       const int r = 16 * m + (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
       if (r < rows && col < N) {
-        const size_t at = (r0 + r) * o.ldy + col;
-        if (o.y16) {
-          o.y16[at] = __float2bfloat16_rn(v);
-        } else {
-          float* dst = o.y + at;
-          *dst = o.accumulate ? *dst + v : v;
-        }
+        float* dst = y + (r0 + r) * ldy + col;
+        *dst = accumulate ? *dst + v : v;
       }
     }
     __syncthreads();  // red is written again for the next tile
@@ -952,27 +930,26 @@ int gemm_skinny_least_carveout(int cfg, int rows) {
 // ---- 17..64 rows: k_gemm_skinny_mt -----------------------------------------------------------
 namespace {
 template <int NT, int CH, int UNROLL, int PARTS>
-void launch_skinny_mt(Parts p, const float* xf, int ldk, int K, MtGroups gs, int rows, const Launch& L) {
+void launch_skinny_mt(const float* xf, int ldk, const bf16* W, int N, int K, float* y, int ldy, int rows,
+                      int accumulate, const Launch& L) {
   if constexpr (!bf16_mt_active<NT, CH, UNROLL, PARTS>(0)) {
     std::abort();  // no table reaches it on any GPU (a release build compiles only what they reach)
   } else {
-    int blocks = 0;
-    for (int i = 0; i < gs.n; ++i) {
-      gs.g[i].first_block = blocks;
-      blocks += ceil_div(gs.g[i].N, 8 * NT);
-    }
-    const dim3 grid(blocks, ceil_div(rows, 64)), block(32 * CH);
-    auto run = [&](auto kernel) { launch_dependent(kernel, grid, block, L, p, xf, ldk, K, gs, rows); };
+    const dim3 grid(ceil_div(N, 8 * NT), ceil_div(rows, 64)), block(32 * CH);
+    auto run = [&](auto kernel) {
+      launch_dependent(kernel, grid, block, L, xf, ldk, W, N, K, y, ldy, rows, accumulate);
+    };
     if (rows <= 32) run(k_gemm_skinny_mt<NT, CH, UNROLL, 2, PARTS>);
     else if (rows <= 48) run(k_gemm_skinny_mt<NT, CH, UNROLL, 3, PARTS>);
     else run(k_gemm_skinny_mt<NT, CH, UNROLL, 4, PARTS>);
   }
 }
 
-void skinny_mt(int cfg, Parts p, const float* xf, int ldk, int K, const MtGroups& gs, int rows, const Launch& L) {
+void skinny_mt(int cfg, const float* xf, int ldk, const bf16* W, int N, int K, float* y, int ldy, int rows,
+               int accumulate, const Launch& L) {
   switch (cfg) {
 #define X(i, nt, ch, u, parts) \
-  case i: launch_skinny_mt<nt, ch, u, parts>(p, xf, ldk, K, gs, rows, L); break;
+  case i: launch_skinny_mt<nt, ch, u, parts>(xf, ldk, W, N, K, y, ldy, rows, accumulate, L); break;
     FLYX_BF16_MT(X)
 #undef X
     default: std::abort();
@@ -989,27 +966,8 @@ const int kMtConfigCount = FLYX_BF16_MT_COUNT;
 
 void gemm_skinny_mt_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
                         bool accumulate, const Launch& L) {
-  const bool three = cfg >= 0 && cfg < kMtConfigCount && kMtConfigs[cfg].parts == 3;
-  // three parts: any rows, 64 a grid row; one (bf16 rows staged in abuf): 64 at most
-  if (rows < 1 || rows > (three ? kMtMostRows : 64) || cfg < 0 || cfg >= kMtConfigCount || (three && !x)) std::abort();
-  MtGroups gs;
-  gs.n = 1;
-  gs.g[0] = MtOut{W, y, nullptr, N, ldy, 0, int(accumulate), 0};
-  // Three parts: the float32 rows as they are (the kernel splits them); one: as bf16 rows in abuf.
-  if (three) return skinny_mt(cfg, Parts{}, x, ldx, K, gs, rows, L);
-  skinny_mt(cfg, Parts{x ? rows_hi(L, x, ldx, rows, K) : scratch(L).abuf, nullptr, nullptr}, nullptr, K, K, gs, rows,
-            L);
-}
-
-const bf16* stage_bf16(const float* x, int ldx, int rows, int K, const Launch& L) {
-  return rows_hi(L, x, ldx, rows, K);
-}
-
-void gemm_draft_cfg(int cfg, const bf16* x, int ldx, int K, const MtGroups& gs, int rows, const Launch& L) {
-  if (rows < 1 || rows > 64 || cfg < 0 || cfg >= kMtConfigCount || kMtConfigs[cfg].parts != 1 || gs.n < 1 ||
-      gs.n > kMtGroups || K % 32 || ldx % 8 || reinterpret_cast<uintptr_t>(x) % 16)
-    std::abort();
-  skinny_mt(cfg, Parts{x, nullptr, nullptr}, nullptr, ldx, K, gs, rows, L);
+  if (rows < 1 || rows > kMtMostRows || cfg < 0 || cfg >= kMtConfigCount || !x) std::abort();
+  skinny_mt(cfg, x, ldx, W, N, K, y, ldy, rows, int(accumulate), L);
 }
 
 const Bf16Config kBf16Configs[] = {

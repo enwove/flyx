@@ -130,7 +130,7 @@ def roles(nodes):
             r = ("output", "norm")
         elif GEMM.search(n) and not head_seen and nodes[i][4] > 100:
             r, head_seen = ("output", "head"), True
-        elif n.startswith(("k_argmax", "k_sample", "k_accept", "k_build_rows", "k_head_cert", "k_hring", "k_copy")):
+        elif n.startswith(("k_argmax", "k_sample", "k_accept", "k_build_rows", "k_hring", "k_copy")):
             r = ("output", "choose tokens, accept")
         else:
             r = ("drafter", n)

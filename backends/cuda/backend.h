@@ -157,7 +157,6 @@ inline void destroy_side(SideStream& s) {
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
 //   skinny_l1=0|1         every 1..16-row bf16 GEMM with the driver's shared memory carveout / with the least that
 //                         keeps its blocks an SM, the rest L1 (the same bits; default: the GPU's table, by rule)
-//   head_cert=0|1         deprecated no-op (accepted for compatibility; the unified loader keeps the planned head)
 //   wait=spin|poll|auto   wait for the device by spinning (lowest latency, one core busy), by polling with short sleeps
 //                         (the default on Linux), or (auto, the default on Windows) spinning while the last waits for a
 //                         round's result took under 1.5 ms (a sleep ends ~0.5 ms late), polling past that (runner.cpp)
@@ -566,8 +565,7 @@ struct RowNeeds {
   int decode_once_from = INT_MAX;
 };
 
-// Where the load's time went (open_model reports it with verbose): GGML blocks read from the file and laid out
-// on the host, and copied to the device.
+// Where the weight load's time went: GGML blocks read from the file and laid out on the host, and copied to the device.
 struct LoadTimes {
   double pack_s = 0, copy_s = 0;
   double read_s = 0;  // waits for the core's reads of the file (flyx_file_reads), apart from pack_s
@@ -1310,7 +1308,6 @@ constexpr int kStrataHostExact = 0;
 constexpr int kCopyPrefixSpan = 4096;
 constexpr int kCopyPlanReach = kCopyPrefixSpan + 16 + (FLYX_MAX_IN_FLIGHT + 1) * FLYX_MAX_WIDE_ROWS;
 constexpr int kMaxPrefillRows = 16384;
-constexpr int kMaxLayerMajorRows = 65536;
 constexpr int kPrefillSplits = 8;
 
 
@@ -1504,8 +1501,7 @@ struct flyx_seq {
 
   bool graphs = true;
   bool residency_request_open = false;
-  // A round's graph per plan and what its head does: 1 the certified head
-  // (greedy rounds with head_cert), 2 the penalties before the choice.
+  // A round's graph per plan and round flags (penalties, relaxed verification, strata phase, adaptive/hybrid mode).
   struct RoundGraph {
     cudaGraphExec_t exec;
     int copy_prefix;              // positions transferred by fixed-size H2D nodes captured in this graph

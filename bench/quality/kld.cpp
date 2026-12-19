@@ -26,7 +26,7 @@
 // chat template opens every conversation with it).  Each text: a fresh session prefills its first S tokens, then every position up to S + N is one plain round (one row:
 // the kernels plain decoding runs, and by rule 4 every round's rows, bit for bit) whose input is the text's token,
 // whatever the model chose (rewind() puts the text's token in).  The head's logits come back through the backend's
-// logits() (backend option head_cert=0 is added).  --save writes, per position, the log-probabilities over the
+// logits().  --save writes, per position, the log-probabilities over the
 // vocabulary (float32) after a header with the texts' tokens; --ref prints, per text and in all: the mean KL
 // divergence D(ref || this) and its 90th / 99th percentiles, how often both put the same token first, and each one's
 // perplexity on the text.
@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
   if (!vision_device.empty()) o.vision_device = vision_device;
   if (!vision_quant.empty()) o.vision_quant = vision_quant;
   if (images.empty() && mmproj.empty()) o.vision = false;
-  o.backend_options = backend_options.empty() ? "head_cert=0" : backend_options + ",head_cert=0";
+  o.backend_options = backend_options;
   Engine e;
   std::string err;
   const auto load_begin = std::chrono::steady_clock::now();

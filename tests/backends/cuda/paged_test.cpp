@@ -6558,7 +6558,7 @@ void test_paged_skeleton_materialize_and_parity() {
 
   // 1. Open in skeleton mode: 0 target GPU weight bytes, 0 LayerRing, 0 MappedExperts.
   flyx_open_options sk_opts{};
-  sk_opts.options = "head_cert=0,moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
+  sk_opts.options = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
   CloseGuard sk_g{api, nullptr};
   const int sk_rc = api->open(&d, &sk_opts, &sk_g.m);
   if (sk_rc != 0 || !sk_g.m) {
@@ -6581,7 +6581,6 @@ void test_paged_skeleton_materialize_and_parity() {
 
   // 2. Open reference all-GPU-resident skeleton model to compare mixed-tier materialization byte-for-byte.
   flyx_open_options ref_opts{};
-  ref_opts.options = "head_cert=0";
   CloseGuard lg_g{api, nullptr};
   const int lg_rc = api->open(&d, &ref_opts, &lg_g.m);
   if (lg_rc != 0 || !lg_g.m) {
@@ -6887,7 +6886,7 @@ void test_paged_separate_gate_up(bool swap_groups) {
     }
   };
   flyx_open_options sk_opts{};
-  sk_opts.options = "head_cert=0,moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
+  sk_opts.options = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
   CloseGuard sk_g{api, nullptr};
   EXPECT(api->open(&d, &sk_opts, &sk_g.m) == 0 && sk_g.m != nullptr);
   if (!sk_g.m) return;

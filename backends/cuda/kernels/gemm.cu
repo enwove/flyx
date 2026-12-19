@@ -94,9 +94,8 @@ void quantize_q8_0(const bf16* W, int N, int K, uint8_t* payload, uint16_t* scal
 
 namespace {
 
-// k_gemm_skinny_mt's formats (17..64 rows, a bf16_mt configuration): a round's in three parts, a drafting pass's in
-// one, its chunks K's (tables::draft_chunks) whatever the table.
-constexpr int kFmtBf16Rows = 3, kFmtBf16Draft = 4;
+// k_gemm_skinny_mt's format (17..64 rows, a bf16_mt configuration): a round's in three parts.
+constexpr int kFmtBf16Rows = 3;
 
 // The rule of this GPU's table (or one it inherits) for the shape and row count, or null.
 const tables::Rule* shape_rule(int sku, int fmt, int N, int K, int rows) {
@@ -148,13 +147,6 @@ int pick_config(int sku, int fmt, int N, int K, int rows, bool listed = true) {
     for (const auto& r : tables::kBf16RowsRules)
       if (r.sku == s && rows >= r.lo && rows <= r.hi) return r.cfg;
     std::abort();  // the generator checks that the rules cover 17..64 rows
-  }
-  if (fmt == kFmtBf16Draft) {
-    const int s = tables::rules_sku(sku, tables::kFamilyBf16Draft);
-    for (const auto& r : tables::kBf16DraftRules)
-      if (r.sku == s && rows >= r.lo && rows <= r.hi)
-        return tables::draft_chunks(K) == tables::kDraftChunksLong ? r.cfg_long : r.cfg;
-    std::abort();
   }
   const auto* r = unlisted_bf16_rule(sku, N, K, rows);
   return r ? r->cfg : 0;
@@ -320,8 +312,6 @@ int gemm_config(int tuning, int fmt, int N, int K, int rows, bool listed) {
   return pick_config(tuning, fmt, N, K, rows, listed);
 }
 
-int gemm_draft_chunks(int K) { return tables::draft_chunks(K); }
-
 namespace {
 // A 1..16-row bf16 GEMM as the launch's table gives it, in the carveout the options say where they say (skinny_l1).
 void skinny_dispatch(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
@@ -336,11 +326,6 @@ void skinny_dispatch(const float* x, int ldx, const bf16* W, int N, int K, float
 void gemm_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                  const Launch& L) {
   skinny_dispatch(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
-}
-
-// The tile and unroll are the first weight's shape's; the chunks, and so every weight's sums, K's.
-void gemm_draft(const bf16* x, int ldx, int K, const MtGroups& gs, int rows, const Launch& L) {
-  gemm_draft_cfg(pick_config(opts(L).tuning, kFmtBf16Draft, gs.g[0].N, K, rows), x, ldx, K, gs, rows, L);
 }
 
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
@@ -678,22 +663,19 @@ void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ld
   if (K <= 0 || (K % 8) != 0)
     throw std::logic_error("CUDA bf16 GEMM requires K to be a positive multiple of 8, got " + std::to_string(K));
   const bool row_path = opts(L).row_gemms, skinny = gemm_skinny_takes(x, ldx, W, K, L);
-  if (rows > 16 && (L.round_rows || L.draft)) {
+  if (rows > 16 && L.round_rows) {
     // Every tile of 16 rows the 1..16-row kernel's arithmetic, the weights read once (a round's: a linear's bf16
-    // weights, regions/linear.cpp, and an adapter's; numerics.md R, C), or bf16 inputs (a drafting pass's:
-    // deterministic).
+    // weights, regions/linear.cpp, and an adapter's; numerics.md R, C).
     // A round's of more than 64 rows (DSpine's walk) in one launch, each 64 on the configuration of 64.
-    if ((rows <= 64 || (L.round_rows && rows <= kMtMostRows)) && skinny) {
-      const int fmt = L.round_rows ? kFmtBf16Rows : kFmtBf16Draft;
-      gemm_skinny_mt_cfg(pick_config(opts(L).tuning, fmt, N, K, std::min(rows, 64)), x, ldx, W, N, K, y, ldy, rows,
-                         accumulate, L);
+    if (rows <= kMtMostRows && skinny) {
+      gemm_skinny_mt_cfg(pick_config(opts(L).tuning, kFmtBf16Rows, N, K, std::min(rows, 64)), x, ldx, W, N, K, y, ldy,
+                         rows, accumulate, L);
       return;
     }
-    if (L.round_rows) {  // a round's: the 1..16-row choice a tile of 16 rows at a time (numerics.md: R, C)
-      for (int r0 = 0; r0 < rows; r0 += 16)
-        gemm(x + size_t(r0) * ldx, ldx, W, N, K, y + size_t(r0) * ldy, ldy, std::min(16, rows - r0), accumulate, L);
-      return;
-    }
+    // The 1..16-row choice a tile of 16 rows at a time (numerics.md: R, C).
+    for (int r0 = 0; r0 < rows; r0 += 16)
+      gemm(x + size_t(r0) * ldx, ldx, W, N, K, y + size_t(r0) * ldy, ldy, std::min(16, rows - r0), accumulate, L);
+    return;
   }
   if (rows <= 16 && skinny) gemm_skinny(x, ldx, W, N, K, y, ldy, rows, accumulate, L);
   else if (rows <= 16 || row_path || (ldx % 4) != 0 || (reinterpret_cast<uintptr_t>(x) % 16) != 0)

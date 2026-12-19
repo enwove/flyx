@@ -1656,7 +1656,7 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
     test::PlacementPlan plan(prefix, rules);
     for (const std::string fusion : {"fusion=0", "fusion=1"}) {
       auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .prefill_chunk = prefix,
-                           .backend_opts = "head_cert=0,blocks=packed," + extra + fusion, .plan_file = plan.path()});
+                           .backend_opts = "blocks=packed," + extra + fusion, .plan_file = plan.path()});
       if (e->lookup_widths().empty() || e->lookup_widths().front() != 3 || e->widths().front() != 0)
         throw std::runtime_error("missing plain or three-draft test plan");
       const int vocab = e->model().desc().vocab;
@@ -1751,7 +1751,7 @@ void test_prefill_row_limit(const std::filesystem::path& dir) {
   spec.n_experts = 8;
   const auto path = dir / "tiny_inkling2_layer_major_limit.gguf";
   write_tiny_inkling2(path, spec, false, 2104);
-  auto e = load_engine(path.string(), "cuda", {.prefill_chunk = 32, .backend_opts = "head_cert=0"});
+  auto e = load_engine(path.string(), "cuda", {.prefill_chunk = 32});
   flyx_plan* pass = nullptr;
   const auto* api = e->api();
   const int rc = plan::lower_prefill(api, e->bmodel(), e->model(), 65536, &pass);
@@ -1817,7 +1817,7 @@ void test_drafter_parts(const std::filesystem::path& dir, const TinySpec& base) 
   write_tiny_dflash2_gguf(dflash, wide, false, /*padded_codebook=*/true, 5105);
   std::vector<int32_t> prompt;
   for (int i = 0; i < 200; ++i) prompt.push_back(10 + (i * 13) % 240);
-  const std::string opts = "head_cert=0,expert_profile=0";
+  const std::string opts = "expert_profile=0";
   auto plain = load_engine(path.string(), "cuda", {.prefill_chunk = 64, .backend_opts = opts});
   const auto greedy = fresh_gen(*plain, prompt, 16, false);
   const auto sampled = fresh_gen(*plain, prompt, 16, true);
@@ -1896,7 +1896,7 @@ void test_paged_experts(const std::filesystem::path& dir, TinySpec spec, const s
         test::PlacementPlan plan(64, json::array({rule}), 4);
         LoadOpts how;
         how.prefill_chunk = 64;
-        how.backend_opts = "head_cert=0," + mode;
+        how.backend_opts = mode;
         how.plan_file = plan.path();
         auto plain = load_engine(model.string(), "cuda", how);
         how.speculative = true;
@@ -1921,7 +1921,8 @@ void test_paged_experts(const std::filesystem::path& dir, TinySpec spec, const s
   }
   // The retired loaders' options: no backend takes them.
   for (const std::string option :
-       {"gpu_experts=4", "expert_adapt=1", "expert_hybrid_share=100", "prefill_layer_major=auto"}) {
+       {"gpu_experts=4", "expert_adapt=1", "expert_hybrid_share=100", "prefill_layer_major=auto", "head_cert=0",
+        "head_w12=0"}) {
     Engine e;
     EngineOptions opt;
     opt.backend = "cuda";
@@ -2915,11 +2916,11 @@ int main(int argc, char** argv) {
               std::tuple{dir / "tiny_inkling2_mixed_experts.gguf", before,
                          "Q8_0 gate|up beside NVFP4 down: the options before q8exact"}})
           for (const std::string place : {"", "expert_path=mapped,"}) {
-            const auto defaults = round_logits(file, "head_cert=0," + place, prompt, 4);
-            check(!defaults.empty() && defaults == round_logits(file, "head_cert=0," + place + pins, prompt, 4),
+            const auto defaults = round_logits(file, place, prompt, 4);
+            check(!defaults.empty() && defaults == round_logits(file, place + pins, prompt, 4),
                   std::string("inkling2 NVFP4 decode defaults, ") + what + " (" + place + "logits bit for bit)");
           }
-        check(round_logits(path, "head_cert=0," + before, prompt, 4) != round_logits(path, "head_cert=0,", prompt, 4),
+        check(round_logits(path, before, prompt, 4) != round_logits(path, "", prompt, 4),
               "inkling2 NVFP4 decode defaults: q8exact's logits are not the tensor cores' on the NVFP4 expert file");
       }
       }  // experts_fused
@@ -2946,17 +2947,15 @@ int main(int argc, char** argv) {
                                                  std::to_string(inexact) + " vs " + std::to_string(exact) + ")");
       }
       // A softcap small enough to saturate: cap * tanh(z / cap) is the cap itself for every score well above the
-      // cap, and the greedy choice the lowest token id of those, which a screen bounding z apart would have cut.  A
-      // softcapped head holds no certified copy: greedy decoding with head_cert on (the default) reads the whole head,
-      // in plain rounds and in lookup rounds of several rows, token for token what head_cert=0 gives.
+      // cap, and the greedy choice the lowest token id of those.  Greedy decoding reads the whole head, in plain
+      // rounds and in lookup rounds of several rows.
       {
         TinySpec capped = spec;
         capped.softcap = 0.01f;
         const auto path = dir / "tiny_inkling2_saturated_cap.gguf";
         write_tiny_inkling2(path, capped, false, 1001);
-        auto whole = load_engine(path.string(), "cuda", {.backend_opts = "head_cert=0"});
-        auto cert = load_engine(path.string(), "cuda");
-        auto cert_rows = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .width = 0});
+        auto whole = load_engine(path.string(), "cuda");
+        auto rows = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .width = 0});
         const auto want = fresh_gen(*whole, prompt, 32, false);
         // The tie is there: the first token's capped scores have their highest at two or more ids, the lowest chosen.
         int ties = 0, lowest = -1;
@@ -2979,11 +2978,8 @@ int main(int argc, char** argv) {
         check(ties >= 2 && !want.empty() && want[0] == lowest,
               "saturating softcap: " + std::to_string(ties) + " ids tie at the cap, the lowest (" +
                   std::to_string(lowest) + ") chosen");
-        check(weight_bytes(*cert) == weight_bytes(*whole), "a softcapped head holds no certified copy");
-        check(same_tokens(fresh_gen(*cert, prompt, 32, false), want),
-              "saturating softcap: greedy with head_cert on == the whole head");
-        check(same_tokens(fresh_gen(*cert_rows, prompt, 32, false), want),
-              "saturating softcap: greedy with head_cert on, lookup rounds of several rows == the whole head");
+        check(same_tokens(fresh_gen(*rows, prompt, 32, false), want),
+              "saturating softcap: greedy lookup rounds of several rows == plain rounds");
       }
       // ---- 2. CUDA vs cpu_ref, Gate 2 (fusion=0 == fusion=1), Gate 4 (plain == DSpark), CUDA graphs ----
       auto cu_plain = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32});
@@ -3347,9 +3343,9 @@ int main(int argc, char** argv) {
       // ---- 4. Mixed quantization GGUF with BF16 and F32 sinks/taps, plus Q8 DSpark ----
       std::printf("Inkling-2 mixed-quant target (NVFP4 + MXFP4 + Q2_0 + Q8_0 + BF16/F32 sinks and taps)\n");
       auto ref_mix = load_engine(mixed_gguf.string(), "cpu_ref");
-      auto cu_mix = load_engine(mixed_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = "head_cert=0"});
+      auto cu_mix = load_engine(mixed_gguf.string(), "cuda", {.prefill_chunk = 32});
       auto cu_mix_unfused = load_engine(mixed_gguf.string(), "cuda",
-                                       {.prefill_chunk = 32, .backend_opts = "fusion=0,head_cert=0"});
+                                       {.prefill_chunk = 32, .backend_opts = "fusion=0"});
       auto cu_mix_dspark = load_engine(mixed_gguf.string(), "cuda",
                                        {.speculative = true,
                                         .prefill_chunk = 32,
@@ -3669,7 +3665,7 @@ int main(int argc, char** argv) {
         const std::string tag = mixed ? "mixed-quant" : "bf16";
         const auto& tgt = mixed ? mixed_gguf : bf16_gguf;
         const auto& df = mixed ? dflash2_q8 : dflash2_bf16;
-        auto e_plain = load_engine(tgt.string(), "cuda", {.prefill_chunk = 32, .backend_opts = "head_cert=0"});
+        auto e_plain = load_engine(tgt.string(), "cuda", {.prefill_chunk = 32});
         const auto want48 = fresh_gen(*e_plain, prompt, 48, false);
         const auto want48_s = fresh_gen(*e_plain, prompt, 48, true);
 
@@ -3680,7 +3676,7 @@ int main(int argc, char** argv) {
                                   .lookup = true,
                                   .prefill_chunk = 32,
                                   .width = 0,
-                                  .backend_opts = "head_cert=0,blocks=packed," + fusion});
+                                  .backend_opts = "blocks=packed," + fusion});
           size_t idx15 = SIZE_MAX;
           for (size_t i = 0; i < e16->lookup_widths().size(); ++i)
             if (e16->lookup_widths()[i] == 15) idx15 = i;
@@ -4010,7 +4006,7 @@ int main(int argc, char** argv) {
           auto run = [&](bool mapped, int tokens) {
             auto eng = load_engine(path.string(), "cuda",
                                    {.max_ctx = 5120, .prefill_chunk = mapped ? 4096 : 256,
-                                    .backend_opts = "head_cert=0,blocks=packed,expert_path=mapped",
+                                    .backend_opts = "blocks=packed,expert_path=mapped",
                                     .plan_file = mapped ? plan.path() : ""});
             Session session(eng.get());
             std::string err;

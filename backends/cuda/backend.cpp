@@ -626,8 +626,6 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       kernel_int_choice_opt("skinny_l1", &KernelOptions::skinny_l1, {"0", "1"}),
       kernel_flag_opt("head_fp8", &KernelOptions::head_fp8),
-      kernel_flag_opt("head_cert", &KernelOptions::head_cert),
-      kernel_flag_opt("head_w12", &KernelOptions::head_w12),
       {"wait",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"poll", "spin", "auto"}, err)) return false;
@@ -1506,8 +1504,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
   }
   // The kernels' hard limits, before anything is allocated for the model.
   if (std::string why; !kernel_limits(*desc, &m->prefill_launch_rows, &why)) return fail(why);
-  double t[6] = {load_clock(), 0, 0, 0, 0, 0};  // the load's steps, for its report
-  LoadTimes load_times{};
+  double t[5] = {load_clock(), 0, 0, 0, 0};  // the load's steps, for its report
   try {
     CK(cudaSetDevice(kBackendDevice));
     if (m->opt.strata_copy_timing && !m->opt.strata_copy_chunks) {
@@ -1527,25 +1524,20 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       m->file_reads = opts ? opts->file_reads : nullptr;
       bind_skeleton(m.get(), *desc);
     }
-    t[2] = load_clock();
     if (m->verbose)  // the bf16 residual (residual16): a stack of W4A4 residual adds and no adapters
       std::fprintf(stderr, "flyx-cuda: prefill passes of more than 16 rows keep the residual in %s\n",
                    residual16_model(m.get()) ? "bf16" : "float32");
     std::string why;
     for (const Block& b : m->blocks)
       if (!supported(m.get(), b, &why)) return fail(why);
-    t[3] = load_clock();
+    t[2] = load_clock();
     settle_rows(m.get(), *desc);
     init_qsa_stage_shape(m.get());
-    // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
-    // (device_malloc) and go without where none is.
     alloc_batch(m.get());
     CK(create_event_flags(&m->prefill_ev, cudaEventDisableTiming));
-    t[4] = load_clock();
+    t[3] = load_clock();
     CK(cudaDeviceSynchronize());
-    t[5] = load_clock();
-    if (m->verbose)
-      std::fprintf(stderr, "flyx-cuda: head section %.2f s\n", t[5] - t[4]);
+    t[4] = load_clock();
   } catch (const OutOfDeviceMemory& e) {
     // Not the free memory at the start: on Windows that leaves out what other programs hold until the GPU runs short.
     // Past the free memory, what this process holds (the weights so far and its CUDA runtime) where the system says,
@@ -1623,13 +1615,9 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     }
     if (m->vision_disk_bytes) std::fprintf(stderr, ", %.2f GB on disk (vision)", m->vision_disk_bytes / 1e9);
     std::fprintf(stderr, "\n");
-    const auto& L = load_times;
     std::fprintf(stderr,
-                 "flyx-cuda: load %.2f s: the GPU's context %.2f s; weights %.2f s (GGML blocks: %.2f GB read and laid "
-                 "out in %.2f s, waits for their copies %.2f s, for the core's reads of the file %.2f s); drafting "
-                 "copies %.2f s; round buffers %.2f s; head copies %.2f s\n",
-                 t[5] - t[0], t[1] - t[0], t[2] - t[1], L.file_bytes / 1e9, L.pack_s, L.copy_s, L.read_s, t[3] - t[2],
-                 t[4] - t[3], t[5] - t[4]);
+                 "flyx-cuda: load %.2f s: the GPU's context %.2f s; skeleton %.2f s; round buffers %.2f s; sync %.2f s\n",
+                 t[4] - t[0], t[1] - t[0], t[2] - t[1], t[3] - t[2], t[4] - t[3]);
   }
   advance_placement_epoch(*m);
   *out = m.release();

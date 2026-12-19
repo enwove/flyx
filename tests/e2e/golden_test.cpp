@@ -2020,11 +2020,9 @@ void relayout_turns(const std::string& model, const std::string& backend, const 
     check(ok, label + ": moved to the GPU and back between turns, the tokens and logits of a session that stays" + note);
   };
   {
-    // The CUDA backend keeps a round's logits only where the head is not certified (logits()).
-    const std::string logits = backend == "cuda" ? "head_cert=0" : "";
-    auto plain = make(model, backend, false, "", false, logits, false, 512, kReferenceWidth, false, 0);
+    auto plain = make(model, backend, false, "", false, "", false, 512, kReferenceWidth, false, 0);
     there_and_back(plain.get(), "relayout, K/V in host memory");
-    auto spec = make(model, backend, true, g_block, false, logits, false, 512, kReferenceWidth, false, 0);
+    auto spec = make(model, backend, true, g_block, false, "", false, 512, kReferenceWidth, false, 0);
     there_and_back(spec.get(), "relayout, K/V in host memory, " + block_label());
     // A plan no backend reads (strata_from below FLYX_STRATA_ADVISE is refused by both backends' seq_size, and a
     // stale sizing epoch makes the static route reprice it through session_plan instead of trusting the saved
@@ -2042,7 +2040,7 @@ void relayout_turns(const std::string& model, const std::string& backend, const 
                          "tokens and logits" + note);
   }
   if (backend != "cuda") return;
-  const std::string narrow = "strata_denom=8,strata_least=1,head_cert=0";
+  const std::string narrow = "strata_denom=8,strata_least=1";
   auto strata = make(model, backend, false, "", false, narrow, false, 512, kReferenceWidth, false, 0, "strata", 0);
   check(strata->kv_layout().copy_host >= 2, "relayout, strata: the copies in host memory to start with");
   there_and_back(strata.get(), "relayout, strata, the K/V and the copies in host memory");
@@ -2171,12 +2169,12 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
      // weighs in them, where the tiny model's tokens hardly move) and the tokens of a session whose copy never moves.
     const int vocab = make(model, backend, false)->model().desc().vocab;
     for (bool fp8 : {false, true}) {
-      auto host = make(model, backend, false, "", fp8, narrow + ",head_cert=0", false, 512, kReferenceWidth, false, 0,
+      auto host = make(model, backend, false, "", fp8, narrow, false, 512, kReferenceWidth, false, 0,
                        "strata");
-      auto dev = make(model, backend, false, "", fp8, narrow + ",head_cert=0", false, 512, kReferenceWidth, false, -1,
+      auto dev = make(model, backend, false, "", fp8, narrow, false, 512, kReferenceWidth, false, -1,
                       "strata");
       // the copy in host memory, every layer's
-      auto copy_host = make(model, backend, false, "", fp8, narrow + ",head_cert=0", false, 512, kReferenceWidth,
+      auto copy_host = make(model, backend, false, "", fp8, narrow, false, 512, kReferenceWidth,
                             false, 0, "strata", 0);
       auto turns = [&](Engine* e, std::vector<float>* logits) {
         Session s(e);
@@ -2215,7 +2213,7 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
     for (const char* method : {"strata", "auto"})
       for (bool fp8 : {false, true}) {
         const std::string opts =
-            narrow + ",head_cert=0" + (std::string(method) == "auto" ? ",strata_from=200" : "");
+            narrow + (std::string(method) == "auto" ? ",strata_from=200" : "");
         auto dev = make(model, backend, false, "", fp8, opts, false, 512, kReferenceWidth, false, -1, method, -1, 48);
         auto win = make(model, backend, false, "", fp8, opts + ",stage_window=64", false, 512, kReferenceWidth, false,
                         0, method, -1, 48);
@@ -2252,7 +2250,7 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
   // a stale copy or a missing grid; compare the last round's logits on each turn too.
   for (bool drafted : {false, true}) {
     const char* method = drafted ? "strata:3" : "strata:2";
-    const std::string opts = narrow + ",head_cert=0";
+    const std::string opts = narrow;
     auto sm = make(model, backend, drafted, "mtp", true, opts + ",stage_dma=0", false, 512, kReferenceWidth,
                    false, 0, method, 0, 64);
     auto dma = make(model, backend, drafted, "mtp", true, opts, false, 512, kReferenceWidth, false, 0, method, 0, 64);
@@ -2340,7 +2338,7 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
     for (const char* method : {"strata", "auto"})
       for (bool fp8 : {false, true}) {
         const std::string base =
-            narrow + ",head_cert=0,stage_window=64" + (std::string(method) == "auto" ? ",strata_from=200" : "");
+            narrow + ",stage_window=64" + (std::string(method) == "auto" ? ",strata_from=200" : "");
         auto pinned =
             make(model, backend, false, "", fp8, base + ",pageable_kv=off", false, 512, kReferenceWidth, false, 0,
                  method, 0, 48);
@@ -2406,7 +2404,7 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
       }
     // Rollback (edited prompt), checkpoint restore, and cross-mode snapshots (pinned <-> pageable).
     {
-      const std::string opts = narrow + ",head_cert=0";
+      const std::string opts = narrow;
       auto pinned = make(model, backend, true, "mtp", true, opts + ",pageable_kv=off", false, 512, kReferenceWidth,
                          false, 0, "strata:2", 0, 64);
       auto paged = make(model, backend, true, "mtp", true, opts + ",pageable_kv=on", false, 512, kReferenceWidth,
@@ -2494,7 +2492,7 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
     // including stage_window=64 so short-tail prefills mix direct pinned layers and SplitWindow pageable layers.
     {
       const int hctx = 32768;
-      const std::string hbase = narrow + ",head_cert=0,stage_window=64";
+      const std::string hbase = narrow + ",stage_window=64";
       auto h_pin = make(model, backend, false, "", false, hbase + ",pageable_kv=off", false, hctx, kReferenceWidth,
                         false, 0, "strata", 0);
       auto h_pg = make(model, backend, false, "", false, hbase + ",pageable_kv=on", false, hctx, kReferenceWidth,

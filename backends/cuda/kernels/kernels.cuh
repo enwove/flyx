@@ -149,7 +149,6 @@ struct KernelOptions {
                               // SM's L1 / shared memory L1; 0 the driver's; -1 the tuning table's, its rule's for the
                               // shape and the row count (gemm_skinny_l1; an explicit configuration, gemm_skinny_cfg:
                               // the table's default, gemm_tuning_skinny_l1)
-  bool head_cert = true;      // greedy rounds choose with the certified head
   bool gdn_round = true;      // a GDN layer's round in one kernel (up to 4 rows)
   bool gdn_round_cluster = true;  // ... that kernel in clusters of blocks on sm_90 and later (false: one CTA a head,
                                   // k_gdn_round_nocluster, the only one below sm_90; the same bits)
@@ -167,7 +166,6 @@ struct KernelOptions {
   bool prefill_fp4 = false;   // NVFP4 weights in prefill GEMMs take NVFP4 activations (W4A4, sm_120a; gemm_w4a4):
                               // set from the model's weights (FLYX_ACT_NVFP4_BF16), not an option
   bool head_fp8 = false;      // the target's output head in FP8 (e4m3 per row; gemm_fp8_skinny)
-  bool head_w12 = true;       // legacy no-op (accepted for compatibility; unified loader never builds W12)
   bool rows_mma = true;       // decode and verification attention on tensor cores, binary16 caches (attention_rows_mma)
   int rows_mma_from = 8192;   // ... for rows of this many keys or more (by the row's own position; fewer: float32)
   int rows_mma_parts = 0;     // ... q and p as this many binary16 parts (1 to 3; 0: one where llama.cpp rounds them
@@ -400,9 +398,6 @@ struct Launch {
   // bits and a pass of 16 rows or fewer takes the rounds' kernels however many pairs (moe.cu's moe_mma_rows,
   // numerics class K).
   int pass_rows = 0;
-  // A pass only drafting reads: a bf16 GEMM of 17..64 rows takes bf16 inputs on k_gemm_skinny_mt, deterministic, not
-  // a row's bits alone.
-  bool draft = false;
   // A gate|up GEMM's epilogue activation (gemm_glu_staged), as swiglu's.  The last member: a braced Launch names the
   // ones before it by place.
   int glu_act = FLYX_MOE_SWIGLU;
@@ -421,8 +416,7 @@ void prepare_sublayer_clusters(int cluster);
 // y[r, n] (=|+=) sum_k x[r, k] * W[n, k].  K % 8 == 0.  Chooses CUDA-core or tensor-core path by rows: 1..16 the
 // skinny kernel (gemm_rows where it does not fit, or with option row_gemms); more, the prefill kernels, or a round's
 // rows (Launch::round_rows: a linear's bf16 weights, regions/linear.cpp) k_gemm_skinny_mt in three
-// parts (up to 64 rows; else the 1..16-row choice 16 rows at a time), a drafting pass's (Launch::draft)
-// k_gemm_skinny_mt in one part (up to 64 rows).
+// parts (up to kMtMostRows rows; else the 1..16-row choice 16 rows at a time).
 void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
           const Launch& L);
 // Whether gemm gives 1..16 of these rows to the skinny kernel, which reads each value as three bf16 parts (the
@@ -464,10 +458,9 @@ extern const int kSkinnyConfigs;
 int gemm_skinny_least_carveout(int cfg, int rows);
 // k_gemm_skinny_mt's rows in three parts (a round's, 64 a grid row): what gemm_skinny_mt_cfg takes at most.
 constexpr int kMtMostRows = 64 * 64;
-// 17..64 rows of bf16 weights a launch (backends/cuda/variants/candidates.toml, bf16_mt; parts 3: any rows, 64 a grid
-// row): each span of weights read once for every 16-row tile.  parts 3: every row the bits the 1..16-row kernel gives
-// it (chunks 16; the kernel splits the float32 rows x itself); parts 1: bf16 inputs (in abuf), deterministic, those
-// of no other kernel, and x == nullptr the bf16 rows a producer left in abuf.
+// 17..64 rows of bf16 weights a launch (backends/cuda/variants/candidates.toml, bf16_mt; parts 3: any rows up to
+// kMtMostRows, 64 a grid row): each span of weights read once for every 16-row tile, every row the bits the
+// 1..16-row kernel gives it (chunks 16; the kernel splits the float32 rows x itself).
 struct MtConfig {
   int nt, chunks, unroll, parts;
 };
@@ -475,30 +468,6 @@ extern const MtConfig kMtConfigs[];
 extern const int kMtConfigCount;
 void gemm_skinny_mt_cfg(int cfg, const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows,
                         bool accumulate, const Launch& L);
-// Weights a launch of k_gemm_skinny_mt takes on the same rows, each its own N columns (y [rows][ldy], += with
-// accumulate; or bf16 into y16), from columns x_col .. x_col + K of the input; first_block: the launcher's.
-struct MtOut {
-  const bf16* W = nullptr;
-  float* y = nullptr;
-  bf16* y16 = nullptr;
-  int N = 0, ldy = 0, x_col = 0, accumulate = 0, first_block = 0;
-};
-constexpr int kMtGroups = 4;
-struct MtGroups {
-  MtOut g[kMtGroups];
-  int n = 0;
-};
-// A drafting pass's GEMMs on bf16 rows x [rows][ldx] (1..64 rows, K % 32 == 0, ldx % 8 == 0): every weight of gs in
-// one launch, one part (a configuration whose parts are 1); deterministic.
-void gemm_draft_cfg(int cfg, const bf16* x, int ldx, int K, const MtGroups& gs, int rows, const Launch& L);
-// The same in the configuration this GPU's table gives the first weight's shape (bf16_draft): its tile and unroll, the
-// chunks K's (gemm_draft_chunks), so each weight gets the bits gemm() of a drafting pass gives it alone.
-void gemm_draft(const bf16* x, int ldx, int K, const MtGroups& gs, int rows, const Launch& L);
-// The chunks of a drafting pass's GEMM over K (its K partition, which decides its sums): by K alone, in every table and
-// at every row count (tools/codegen/gen_gemm_tables.py, draft_chunks).
-int gemm_draft_chunks(int K);
-// float32 rows x [rows][ldx] as bf16 (to nearest) in the launch's abuf, stride K: gemm_draft's input.
-const bf16* stage_bf16(const float* x, int ldx, int rows, int K, const Launch& L);
 
 // Tuning tables (backends/cuda/variants/<arch>/tables): the one for this
 // device (KernelOptions::tuning): its own by name, else the one that serves its
@@ -559,7 +528,7 @@ int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* a
 // code's architecture's: sm_80)" on another.
 std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc);
 // The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4; 17..64 rows on k_gemm_skinny_mt, a
-// kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table; listed = false, as a shape no table
+// kMtConfigs index: 3 = a round's) with a tuning table; listed = false, as a shape no table
 // lists (the rules for the rest, whatever the tables list: cuda_bench place).
 int gemm_config(int tuning, int fmt, int N, int K, int rows, bool listed = true);
 bool gemm_skinny_cfg_compiled(int cfg, int rows);
@@ -2300,7 +2269,7 @@ void embed_scatter(float* x, bf16* x16, int H, const float* embeds, const int32_
 // (moe_route's top list) and those it chooses among (their scores in its shared memory), and the states an AttnRes
 // mix reads, the bank's blocks and the current one (attn_res_mix, shortconv_res_mix_norm).
 constexpr int kMoeRouteMaxTopK = 64, kMoeRouteMaxExperts = 4096, kAttnResMaxStates = 64;
-// In-place logit softcapping: z = cap * tanh(z / cap) for finite z (leaves -inf untouched for head_cert).
+// In-place logit softcapping: z = cap * tanh(z / cap) for finite z (leaves -inf untouched).
 void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_t st);
 
 // Block Attention Residuals depth-wise mixing (ops/attnres/ref.h):
@@ -2323,7 +2292,7 @@ void loop_ctrl_apply_norm(const float* cur, const float* msg, const float* gain,
                           int ld_forget, const float* norm_w, float norm_offset, float norm_eps, int rows, int H,
                           float* y, int ldy, cudaStream_t st, bf16* abuf = nullptr);
 // Option loop_ctrl_up_fuse (prompt passes): whether loop_ctrl_up_apply gives gemm's bits for this up projection (gemm
-// takes k_gemm_tc for it: more than 16 rows, not a round's or a draft's; rank % 32 == 0, up to 128; H % 64 == 0).
+// takes k_gemm_tc for it: more than 16 rows, not a round's; rank % 32 == 0, up to 128; H % 64 == 0).
 bool loop_ctrl_up_apply_takes(const float* gate, const bf16* W, const float* cur, const float* msg, const float* out,
                               int rank, int rows, int H, const Launch& L);
 // The up projection gate [rows][rank] -> gain | forget (W: the stacked bf16 [2 H][rank]) and loop_ctrl_apply in one

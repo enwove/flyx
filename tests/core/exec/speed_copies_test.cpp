@@ -71,15 +71,18 @@ void cuda_heads(const std::string& model) {
   o.max_ctx = 128;
   o.ctx_given = true;
   o.speculative = false;
-  std::vector<int32_t> baseline;
-  for (const char* opts : {"head_w12=0,head_cert=0", "head_w12=1,head_cert=1"}) {
-    o.backend_options = opts;
+  {
     Engine e;
     std::string err;
     if (!e.load(model, o, &err)) return check(false, "CUDA load: " + err);
-    const auto tokens = decode(e);
-    if (baseline.empty()) baseline = tokens;
-    else check(tokens == baseline, "legacy head flags preserve tokens");
+    decode(e);
+  }
+  for (const char* opts : {"head_cert=0", "head_w12=0"}) {
+    o.backend_options = opts;
+    Engine e;
+    std::string err;
+    check(!e.load(model, o, &err) && err.find("unknown option") != std::string::npos,
+          std::string("retired ") + opts + " fails as unknown option: " + err);
   }
 }
 

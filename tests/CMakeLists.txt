@@ -1266,8 +1266,6 @@ if(TARGET flyx-cuda)
   # decode and verification attention on tensor cores for every row (by default only past rows_attention_from keys)
   flyx_add_golden_test(golden_cuda_rows_mma ARGS cuda nvfp4 ENV FLYX_BACKEND_OPTIONS=rows_attention_from=0)
   flyx_add_golden_test(golden_cuda_qwen3_rows_mma ARGS cuda qwen3 ENV FLYX_BACKEND_OPTIONS=rows_attention_from=0)
-  # greedy choices from the whole head, not the certified head
-  flyx_add_golden_test(golden_cuda_full_head ARGS cuda nvfp4 ENV FLYX_BACKEND_OPTIONS=head_cert=0)
   # Strata's copies in host memory through the copy ring at 21,000 to 29,600 positions, two to four chunks a copy:
   # staged by DMA and by the stage kernel, copied inline, both scans, whole copies, each drafter's rows, two sessions
   # batched and wide lookup rounds, across rewinds and past 4,096 positions: the tokens of the copies on the GPU.

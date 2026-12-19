@@ -34,7 +34,7 @@ constexpr const char* kRetiredOptions[] = {
     "expert_cpu_planes=1",   "expert_cpu_profile=1",  "expert_cpu_pool=0",    "expert_cpu_handoff=0",
     "expert_cpu_driver=1",   "expert_ticket=0",       "expert_mapped_output=1", "expert_adapt=1",
     "expert_load_order=0",   "expert_load_caches=1",  "expert_relocate_batch=0", "expert_bank_experts=2",
-    "expert_probe_rounds=8",
+    "expert_probe_rounds=8", "head_cert=0",           "head_w12=0",
 };
 
 void planner_env(bool on) {
