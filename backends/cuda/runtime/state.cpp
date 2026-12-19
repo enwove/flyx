@@ -190,9 +190,19 @@ int decode_once_first_width(const flyx_bmodel* m) {
   return from == INT_MAX ? INT_MAX : std::max(from, FLYX_MAX_ROWS + 1);
 }
 
+// The MLP beside the experts of an MTP layer's MoE (MoeBlock::mlp), which that MoE runs on the same rows in the
+// MTP's draft step: a block of the layer (loader/bind.cpp mtp_beside_mlp).  -1 where the layer's FFN is an MLP, or an
+// MoE without one.
+int mtp_beside_mlp(const flyx_bmodel* m, const MtpBlock& t) {
+  const auto* e = t.mlp >= 0 && size_t(t.mlp) < m->blocks.size() ? std::get_if<MoeBlock>(&m->blocks[size_t(t.mlp)])
+                                                                  : nullptr;
+  return e ? e->mlp : -1;
+}
+
 // The blocks a drafter binds (loader/bind.cpp drafter_blocks' Pass 2, read from the bound blocks): an MTP layer's
-// own block, attention, MLP or MoE and hyper-connection mixes; a kv-shared MTP block and its layers; DFlash2's,
-// DSpine's and DSpark's blocks and layers; EAGLE-4's block.  Their embeddings and heads are the target's.
+// own block, attention, MLP or MoE (and the MLP beside its experts) and hyper-connection mixes; a kv-shared MTP block
+// and its layers; DFlash2's, DSpine's and DSpark's blocks and layers; EAGLE-4's block.  Their embeddings and heads
+// are the target's.
 std::vector<char> drafter_owned_blocks(const flyx_bmodel* m) {
   std::vector<char> out(m->blocks.size(), 0);
   auto mark = [&](int j) {
@@ -201,7 +211,7 @@ std::vector<char> drafter_owned_blocks(const flyx_bmodel* m) {
   for (size_t i = 0; i < m->blocks.size(); ++i) {
     const Block& blk = m->blocks[i];
     if (const auto* t = std::get_if<MtpBlock>(&blk)) {
-      for (int j : {int(i), t->attn, t->mlp}) mark(j);
+      for (int j : {int(i), t->attn, t->mlp, mtp_beside_mlp(m, *t)}) mark(j);
       if (t->has_hc)
         for (int j : {t->hc_attn, t->hc_ffn, t->hc_head}) mark(j);
     } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
@@ -483,8 +493,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks
   for (const Block& b : m->blocks)
     if (const auto* t = std::get_if<MtpBlock>(&b)) {
-      if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
-      if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
+      for (int j : {t->attn, t->mlp, mtp_beside_mlp(m, *t)})
+        if (j >= 0) mtp_parts[size_t(j)] = true;
     }
   auto lin_fp4 = [](const Lin& l) { return l.q != nullptr; };
   auto loop_fp4 = [&](const LoopWeights& lw) {

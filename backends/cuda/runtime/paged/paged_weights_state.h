@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Internal state and shared helpers for the paged weight subsystem (split out of bind_weights.cpp).
-// Included only by backends/cuda/runtime/paged/*.cpp — never from backend.h or external headers.
+// Included only by backends/cuda/runtime/paged/*.cpp and the tests — never from backend.h or external headers.
 #pragma once
 
 #include "backends/cuda/runtime/paged/bind_weights.h"

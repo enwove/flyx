@@ -152,6 +152,11 @@ std::vector<DrafterPartSpec> drafter_part_blocks(const flyx_bmodel* m) {
       const bool own_head = (t->head >= 0 && t->head != target_head);
       std::vector<int> context{h, t->attn};
       std::vector<int> layer{t->mlp};
+      // the MLP beside an MoE's experts (MoeBlock::mlp), which the MoE runs on the same rows in the draft step
+      if (const auto* e = std::get_if<MoeBlock>(&m->blocks[size_t(t->mlp)]);
+          e && e->mlp >= 0 && size_t(e->mlp) < m->blocks.size() &&
+          std::holds_alternative<MlpBlock>(m->blocks[size_t(e->mlp)]))
+        layer.push_back(e->mlp);
       if (t->has_hc) {
         context.push_back(t->hc_attn);
         layer.push_back(t->hc_ffn);

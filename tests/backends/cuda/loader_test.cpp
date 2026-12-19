@@ -31,6 +31,7 @@
 #include "backends/cuda/loader/expert_planes.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/module_loading.h"
+#include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/row_pool.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
@@ -47,6 +48,7 @@
 #include "core/plan/stream_arena.h"
 #include "core/speculation/calibrate.h"
 #include "ops/dtype/ggml.h"
+#include "models/drafters/drafter_tree.h"
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
 #include "tests/backends/cpu_ref/one_block.h"
@@ -1902,6 +1904,175 @@ void drafters_beside_scaled_embedding() {
                                                              : "an MTP layer beside an embedding as stored opens");
     require(supported(&m, g, &why) != with_scale, with_scale ? "EAGLE-4 beside a scaled embedding is refused"
                                                              : "EAGLE-4 beside an embedding as stored opens");
+  }
+}
+
+// The MLP beside an MTP layer's MoE (has_mlp) runs in the MTP's draft step with the experts: a block of the drafter's,
+// as the layer's attention and MoE are.  Its 8-bit inputs are the drafter's (RowNeeds::q8_drafter), the target's NVFP4
+// stack (RowNeeds::fp4) leaves it out, and a load binds it paged at the MTP's precision in the MTP's layer part, the
+// part models/drafters/drafter_tree.h (drafter_weight_parts) names it in.
+void mtp_moe_beside_mlp_is_drafter() {
+  {  // row_needs, from the blocks as bind leaves them: the target's attention NVFP4, the beside MLP's inputs 8 bits
+    enum { kEmbed, kAttn, kHead, kMtpAttn, kMtpMoe, kBeside, kMtp };
+    flyx_bmodel m;
+    m.hidden = m.states.ring_width = 64;
+    m.states.kv = {KvSpec{}, KvSpec{}};
+    uint8_t* const nvfp4 = reinterpret_cast<uint8_t*>(uintptr_t(16));  // only the pointers' presence is read
+    EmbedBlock e;
+    e.hidden = 64;
+    AttnBlock target;
+    target.hidden = target.hd = 64;
+    target.nh = target.nkv = 1;
+    target.kv = 0;
+    target.w_in.q = target.w_out.q = nvfp4;
+    AttnBlock a = target;
+    a.kv = 1;
+    a.w_in.q = a.w_out.q = nullptr;
+    HeadBlock h;
+    h.hidden = 64;
+    MoeBlock x;
+    x.hidden = x.inter = 64;
+    x.n_experts = 4;
+    x.top_k = 2;
+    x.mlp = kBeside;
+    MlpBlock f;
+    f.hidden = f.inter = 64;
+    f.w_gu.blk = f.w_down.blk = {BlockMat{nullptr, nullptr, FLYX_DT_GGML_Q8_0, 0, true}};  // FLYX_ACT_Q8
+    MtpBlock t;
+    t.embed = kEmbed;
+    t.head = kHead;
+    t.attn = kMtpAttn;
+    t.mlp = kMtpMoe;
+    m.blocks = {e, target, h, a, x, f, t};
+    const RowNeeds n = row_needs(&m);
+    require(n.q8_drafter && !n.q8_target && n.load_q8,
+            "the 8-bit inputs of the MLP beside an MTP layer's experts are the drafter's, not the target's");
+    require(n.fp4, "the target's NVFP4 stack leaves out the MLP beside an MTP layer's experts");
+  }
+  {  // a load: the skeleton holds the MLP with the MTP layer's blocks, in the part the model names it in
+    enum { kEmbed, kMtpAttn, kMtpMoe, kBeside, kHead, kMtp, kBlocks };
+    enum { wSquare, wGate, wUp, wDown, wRouter, wTable, wNorm, wFc, kWeights };
+    constexpr int E = 4, MH = 256, MI = 256, V = 64;
+    auto q5k = [](size_t count, uint32_t seed) {
+      std::mt19937 rng(seed);
+      std::vector<uint8_t> b(count * 176);
+      for (auto& v : b) v = uint8_t(rng());
+      for (size_t k = 0; k < count; ++k) {
+        const uint16_t d = ops::float_to_f16_bits(0.0005f), dmin = ops::float_to_f16_bits(0.0004f);
+        std::memcpy(&b[k * 176], &d, 2);
+        std::memcpy(&b[k * 176 + 2], &dmin, 2);
+      }
+      return b;
+    };
+    std::vector<uint16_t> square(size_t(MH) * MH, 0x3C00u);  // the attention's q, k, v and o, the MLP's projections
+    std::vector<uint16_t> fc(size_t(MH) * 2 * MH, 0x3C00u);
+    std::vector<uint16_t> table(size_t(V) * MH, 0x3C00u);    // the embedding's, the head's
+    std::vector<uint16_t> norm_w(MH, 0x3F80u);
+    std::vector<float> router(size_t(E) * MH, 0.f);
+    const std::vector<uint8_t> gate = q5k(size_t(E) * MI * MH / 256, 701u), up = q5k(size_t(E) * MI * MH / 256, 702u),
+                               down = q5k(size_t(E) * MH * MI / 256, 703u);
+    const flyx_tensor_view views[kWeights] = {
+        {"square", FLYX_DT_BF16, 2, {MH, MH}, square.data(), square.size() * 2},
+        {"gate", FLYX_DT_GGML_Q5_K, 3, {E, MI, MH}, gate.data(), gate.size()},
+        {"up", FLYX_DT_GGML_Q5_K, 3, {E, MI, MH}, up.data(), up.size()},
+        {"down", FLYX_DT_GGML_Q5_K, 3, {E, MH, MI}, down.data(), down.size()},
+        {"router", FLYX_DT_F32, 2, {E, MH}, router.data(), router.size() * 4},
+        {"table", FLYX_DT_BF16, 2, {V, MH}, table.data(), table.size() * 2},
+        {"norm", FLYX_DT_BF16, 1, {MH}, norm_w.data(), norm_w.size() * 2},
+        {"fc", FLYX_DT_BF16, 2, {MH, 2 * MH}, fc.data(), fc.size() * 2},
+    };
+    flyx_weight weights[kWeights];
+    for (int w = 0; w < kWeights; ++w) weights[w] = flyx_weight{&views[w]};
+    flyx_state states[2]{};
+    states[0].kind = FLYX_STATE_KV;
+    states[0].draft = 1;
+    states[0].layers = 1, states[0].n_kv = 1, states[0].head_dim = MH;
+    states[1].kind = FLYX_STATE_RING;
+    states[1].layers = 1, states[1].width = MH;
+    const flyx_norm norm{wNorm, 0, 0.0, 1e-6}, none{-1, 0, 0.0, 1e-6};
+    flyx_block blocks[kBlocks]{};
+    blocks[kEmbed].kind = FLYX_BLOCK_EMBED;
+    blocks[kEmbed].embed = {MH, V, wTable, 0, none};
+    blocks[kMtpAttn].kind = FLYX_BLOCK_ATTN;
+    flyx_attn_block& a = blocks[kMtpAttn].attn;
+    a.hidden = MH;
+    a.n_heads = a.n_kv = 1;
+    a.head_dim = a.rot_dim = MH;
+    a.theta = 10000.0;
+    a.norm = norm;
+    a.q_norm = a.k_norm = a.post_norm = none;
+    a.q = a.k = a.v = a.o = wSquare;
+    a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = a.gate_w = -1;
+    a.kv = 0;
+    blocks[kMtpMoe].kind = FLYX_BLOCK_MOE;
+    flyx_moe_block& x = blocks[kMtpMoe].moe;
+    x.hidden = MH;
+    x.inter = MI;
+    x.n_experts = E;
+    x.top_k = 2;
+    x.route_scale = 1.f;
+    x.norm = norm;
+    x.router = wRouter;
+    x.router_bias = x.router_logit_b = x.router_in = x.expert_scale = x.out_scale = -1;
+    x.post_conv = x.res_query = x.sconv = x.loop_ctrl_down = x.loop_ctrl_gain = x.loop_ctrl_forget = -1;
+    x.shared_gate = x.shared_up = x.shared_down = x.shared_router = -1;
+    x.gate_up = x.gate_b = x.up_b = x.down_b = -1;
+    x.router_norm = none;
+    x.separate_gate_up = 1;
+    x.gate = wGate, x.up = wUp, x.down = wDown;
+    x.has_mlp = 1, x.mlp = kBeside;
+    x.has_post_norm = 1, x.post_norm = norm;
+    x.has_out_norm = 1, x.out_norm = norm;
+    blocks[kBeside].kind = FLYX_BLOCK_MLP;
+    flyx_mlp_block& f = blocks[kBeside].mlp;
+    f.hidden = MH;
+    f.inter = MI;
+    f.norm = norm;
+    f.gate = f.up = f.down = wSquare;
+    f.has_post_norm = 1, f.post_norm = norm;
+    f.out_scale = f.per_layer_input = f.per_layer_gate = f.per_layer_proj = -1;
+    f.per_layer_norm = none;
+    blocks[kHead].kind = FLYX_BLOCK_HEAD;
+    blocks[kHead].head = {MH, V, norm, wTable, V, 0.f, 0.f};
+    blocks[kMtp].kind = FLYX_BLOCK_MTP;
+    flyx_mtp_block& t = blocks[kMtp].mtp;
+    t.embed = kEmbed, t.head = kHead, t.attn = kMtpAttn, t.mlp = kMtpMoe;
+    t.norm_emb = t.norm_hidden = t.norm = norm;
+    t.fc = wFc;
+    t.ring = 1;
+    t.hc_attn = t.hc_ffn = t.hc_head = -1;
+    flyx_model_desc desc{};
+    desc.hidden = MH;
+    desc.vocab = V;
+    desc.n_weights = kWeights, desc.weights = weights;
+    desc.n_states = 2, desc.states = states;
+    desc.n_blocks = kBlocks, desc.blocks = blocks;
+    flyx_open_options opts{};
+    opts.max_ctx = 64;
+    flyx_bmodel* bm = nullptr;
+    require(flyx_backend_get_api()->open(&desc, &opts, &bm) == 0 && bm,
+            "an MTP layer over an MoE with an MLP beside its experts opens");
+    struct Closer {
+      flyx_bmodel* m;
+      ~Closer() { flyx_backend_get_api()->close(m); }
+    } closer{bm};
+    require(bm->skeleton != nullptr, "the load keeps its skeleton until the first plan");
+    const SkeletonData& sk = *bm->skeleton;
+    require(sk.is_draft.at(kBeside) && sk.is_mtp.at(kBeside),
+            "the MLP beside an MTP layer's experts is the drafter's, held at the MTP's precision");
+    require(sk.block_is_paged.at(kBeside),
+            "the MLP beside an MTP layer's experts is paged with the drafter's weights, never a fixed block");
+    const std::vector<::flyx::models::drafters::DrafterWeightPart> named =
+        ::flyx::models::drafters::drafter_weight_parts(
+            desc, [&](int w) -> uint64_t { return w >= 0 && w < kWeights ? views[w].nbytes : 0; });
+    require(named.size() == 2 && named[1].blocks == std::vector<int>{kMtpMoe, kBeside},
+            "the model names the MTP layer's MoE and the MLP beside it one part");
+    const std::vector<paged::DrafterPartSpec> bound = paged::drafter_part_blocks(bm);
+    require(bound.size() == named.size(), "the CUDA backend binds the drafter_weights parts the model names");
+    for (size_t k = 0; k < bound.size(); ++k)
+      require(bound[k].blocks == named[k].blocks,
+              ("drafter_weights part " + std::to_string(k) + ": the CUDA backend binds the blocks the model names")
+                  .c_str());
   }
 }
 
@@ -6485,6 +6656,7 @@ int main(int argc, char** argv) {
     post_norm_adapters();
     mtp_layer_stages();
     drafters_beside_scaled_embedding();
+    mtp_moe_beside_mlp_is_drafter();
     batched_attention();
     staging_width();
     staging_file_ranges();

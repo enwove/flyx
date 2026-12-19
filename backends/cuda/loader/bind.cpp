@@ -1546,8 +1546,18 @@ struct DrafterBlocks {
   std::vector<char> draft, mtp;  // by block index
 };
 
+// The MLP beside the experts of an MTP layer's MoE (flyx_moe_block::has_mlp), which that MoE runs on the same rows in
+// the MTP's draft step: a block of the layer (models/drafters/drafter_tree.h, drafter_weight_parts' layer part).  -1
+// where the layer's FFN is an MLP, or an MoE without one.
+int mtp_beside_mlp(const flyx_model_desc& d, const flyx_mtp_block& t) {
+  if (t.mlp < 0 || t.mlp >= d.n_blocks || d.blocks[t.mlp].kind != FLYX_BLOCK_MOE) return -1;
+  const flyx_moe_block& e = d.blocks[t.mlp].moe;
+  return e.has_mlp && e.mlp >= 0 && e.mlp < d.n_blocks && d.blocks[e.mlp].kind == FLYX_BLOCK_MLP ? e.mlp : -1;
+}
+
 // The blocks of every MTP layer's drafter_weights parts (models/drafters/drafter_tree.h, drafter_weight_parts: its
-// MTP block, optional HC blocks, attention, MLP or MoE, and any dedicated embed/head not shared with the target).
+// MTP block, optional HC blocks, attention, MLP or MoE (and the MLP beside its experts), and any dedicated embed/head
+// not shared with the target).
 std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
   std::vector<char> out(size_t(std::max(d.n_blocks, 0)), 0);
   int target_embed = -1, target_head = -1;
@@ -1566,6 +1576,7 @@ std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
     if (t.has_hc && (!is(t.hc_attn, FLYX_BLOCK_HC) || !is(t.hc_ffn, FLYX_BLOCK_HC) || !is(t.hc_head, FLYX_BLOCK_HC)))
       continue;
     for (int j : {i, t.attn, t.mlp}) out[size_t(j)] = 1;
+    if (const int beside = mtp_beside_mlp(d, t); beside >= 0) out[size_t(beside)] = 1;
     if (t.has_hc) {
       for (int j : {t.hc_attn, t.hc_ffn, t.hc_head}) out[size_t(j)] = 1;
     }
@@ -1593,6 +1604,7 @@ DrafterBlocks drafter_blocks(const flyx_model_desc& d) {
                  (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
              "block " + std::to_string(i) + " names no MLP or MoE block");
       mtp(size_t(b.mtp.mlp));
+      if (const int beside = mtp_beside_mlp(d, b.mtp); beside >= 0) mtp(size_t(beside));
       if (b.mtp.has_hc) {
         mtp(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"));
         mtp(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"));
@@ -1785,6 +1797,10 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
       if (f->shared_inter > 0) {
         out.push_back(&f->shared_gu);
         out.push_back(&f->shared_down);
+      }
+      if (const auto* beside = f->mlp >= 0 ? std::get_if<MlpBlock>(&m->blocks[size_t(f->mlp)]) : nullptr) {
+        out.push_back(&beside->w_gu);
+        out.push_back(&beside->w_down);
       }
     }
     if (t->has_hc) {
