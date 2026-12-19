@@ -333,6 +333,12 @@ add_test(NAME make_qwen4exp COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/te
 set_tests_properties(make_qwen4exp PROPERTIES FIXTURES_SETUP qwen4exp_models LABELS tiny)
 add_test(NAME qwen4exp_cpu_ref COMMAND qwen4exp_e2e_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
+# The tiny NemoChonk (Mistral 5) flavours in llama.cpp's GGUF layout (F32 with the MTP layer inside, BF16 and
+# ggml-org's MXFP4 with an mtp-*.gguf beside) and their goldens from the float64 reference.
+set(nemochonk_assets ${CMAKE_BINARY_DIR}/nemochonk)
+add_test(NAME make_nemochonk
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_nemochonk.py ${nemochonk_assets})
+set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS tiny)
 # Qwen4's model-private tree and prefill manifest on the tiny fixtures, no speculation (pure CPU, no CUDA).
 flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
 add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})
