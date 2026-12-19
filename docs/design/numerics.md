@@ -81,8 +81,16 @@ share a task, so the grouping of a pass changes no bit.  Three modes:
 - `1`: the same kernel over the whole pass: the scratch's pairs and tasks hold a pass (`MoeScratch::group_rows`) and
   its stage buffer the pass's bf16 rows (state.cpp's `moe_stage_size`, charged to the prefill scratch the fit
   sees).  The same bits as `0` and the rounds (R, K as theirs), faster: 498 → 327 ms of NVFP4 expert GEMM for a
-  2,897-token prompt on an RTX 5070 Ti, 308 → 192 ms on an RTX 4090 (1,024-row passes).  A 64-row-task bf16 kernel
-  was measured slower than this on both cards and is not kept.
+  2,897-token prompt on an RTX 5070 Ti, 308 → 192 ms on an RTX 4090 (1,024-row passes).  Where a pass's routed pairs
+  average 64 an expert or more (pairs >= 64 x experts) its tasks are 64 rows (`k_moe_nvfp4_mma_wide`, option
+  `moe_nvfp4_tile`): a task's weights read and decoded once for its four row tiles, a warp's 16 columns (gate and up)
+  or 32 (one projection) on each tile's A fragments, every (row, column) sum the 16-row kernel's fragments in the
+  same K order, so the same bits (cuda_op_test: 300-row passes, 64-row and 16-row tasks, the experts in groups too).
+  Below that the tasks would be the 16-row kernel's on fewer, wider blocks, slower; the first 64-row kernel (a warp's
+  8 columns) was slower at every pass size and was not kept.  `cuda_bench moepf NVFP4 R both mmq` on an RTX 5070 Ti
+  against 9509132da's 16-row kernel: Inkling-2-Mini (E 128) at 1,024 / 2,048 / 4,096 rows gate and up 1698 → 1631 /
+  3156 → 2884 / 6101 → 5445 us, down 963 → 914 / 1862 → 1690 / 3673 → 3266 us; Qwen4-35B-A3B (E 256) at 2,048 /
+  4,096 rows gate and up 1334 → 1289 / 2513 → 2287 us, down 903 → 862 / 1777 → 1605 us; the same checksums.
 - `2`: NVFP4 inputs on sm_120a's FP4 tensor cores where they run (below), else as `1`.  `2` is the default (since
   2026-11-30, the owner's choice): on sm_120a GPUs (RTX 50 series, RTX PRO Blackwell) the FP4 inputs, elsewhere `1`.
   It applies to every 3D NVFP4 expert tensor, so GGML files that keep some experts in NVFP4 change tokens under it too:

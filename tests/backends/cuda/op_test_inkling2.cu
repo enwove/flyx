@@ -3454,7 +3454,16 @@ void test_inkling2_moe() {
       // in passes of 260 and 257 rows the scratch splits as a sequence's does where a MoE block has an NVFP4 expert
       // (MoeScratch::chunk_rows: min(R, 256) there, the pass's rows in any other model; moe_chunk_rows, state.cpp),
       // into 256 rows and a last chunk of 4 or 1: each row has its bits of the 37-row pass.
+      // NVFP4 experts also on rows staged in bf16 (the 64-row tasks, k_moe_nvfp4_mma_wide, where they hold some 75
+      // rows an expert: several row tiles a task), then again on 16-row tasks (option moe_nvfp4_tile=16): each row's
+      // bits of the 37-row pass either way.
+      KernelOptions tile16_opts = opts(TL);
+      tile16_opts.moe_nvfp4_tile = 16;
+      for (const int form : {0, 1, 2})
       for (const auto& [RR, chunk] : {std::pair{300, 300}, std::pair{260, 256}, std::pair{257, 256}}) {
+        if (form > 0 && !nvfp4_tiles) continue;
+        const KernelOptions* form_entry = TL.opt;
+        if (form == 2) TL.opt = &tile16_opts;
         Vec xs(size_t(RR) * H), ws(size_t(RR) * top_k);
         std::vector<int> ids(size_t(RR) * top_k);
         for (int r = 0; r < RR; ++r) {
@@ -3478,7 +3487,7 @@ void test_inkling2_moe() {
         big.q8_a = reinterpret_cast<int8_t*>(stage);
         big.q8_d = reinterpret_cast<float*>(stage + a_b);
         big.q8_s = reinterpret_cast<float*>(stage + a_b + d_b);
-        big.bf16_a = nullptr;
+        big.bf16_a = form > 0 ? dev<bf16>(big.stage_elems) : nullptr;
         big.chunk_rows = chunk;
         if (w_gu.packed() && moe_mmq_type(w_gu.blk.dtype) && RR == 300) {
           big.chunk_rows = 256;
@@ -3501,12 +3510,58 @@ void test_inkling2_moe() {
                              size_t(top_k) * I * sizeof(double)) == 0 &&
                  std::memcmp(got_ys.data() + size_t(r) * H, y37.data() + size_t(s) * H, size_t(H) * sizeof(double)) == 0;
         }
-        std::printf("  %-4s %s%d rows of the 37 in chunks of %d == their 37-row pass %s\n", same ? "ok" : "FAIL",
-                    pk.c_str(), RR, chunk, label.c_str());
+        const char* how = form == 0 ? "" : form == 1 ? "bf16 rows, 64-row tasks, " : "bf16 rows, 16-row tasks, ";
+        std::printf("  %-4s %s%s%d rows of the 37 in chunks of %d == their 37-row pass %s\n", same ? "ok" : "FAIL",
+                    pk.c_str(), how, RR, chunk, label.c_str());
         if (!same) ++g_fail;
+        // The experts in groups of E / 4 (ExpertGroupTable: the GROUPED kernels), the pass's bits.
+        if (form > 0 && RR == 300 && w_dn.q && !w_dn.packed() &&
+            moe_grouped_nvfp4_takes(w_gu, RR, top_k, H, &big, TL) &&
+            moe_grouped_nvfp4_takes(w_dn, RR, top_k, I, &big, TL)) {
+          const int G = E / 4, n_groups = E / G;
+          const size_t gu_q = size_t(w_gu.N) * H / 2, gu_s = size_t(w_gu.N) * H / 16;
+          const size_t dn_q = size_t(w_dn.N) * I / 2, dn_s = size_t(w_dn.N) * I / 16;
+          auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
+          const size_t gu_s_off = align256(size_t(G) * gu_q), gu_rs_off = align256(gu_s_off + size_t(G) * gu_s);
+          const size_t dn_d_off = align256(gu_rs_off + (w_gu.rs ? size_t(G) * sizeof(float) : 0));
+          const size_t dn_s_off = align256(dn_d_off + size_t(G) * dn_q);
+          const size_t dn_rs_off = align256(dn_s_off + size_t(G) * dn_s);
+          const size_t bytes = align256(dn_rs_off + (w_dn.rs ? size_t(G) * sizeof(float) : 0));
+          std::vector<const uint8_t*> bases(n_groups);
+          for (int gi = 0; gi < n_groups; ++gi) {
+            uint8_t* b = dev<uint8_t>(bytes);
+            const size_t e0 = size_t(gi) * G;
+            CK(cudaMemcpy(b, w_gu.q + e0 * gu_q, size_t(G) * gu_q, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(b + gu_s_off, w_gu.s + e0 * gu_s, size_t(G) * gu_s, cudaMemcpyDeviceToDevice));
+            if (w_gu.rs)
+              CK(cudaMemcpy(b + gu_rs_off, w_gu.rs + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(b + dn_d_off, w_dn.q + e0 * dn_q, size_t(G) * dn_q, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(b + dn_s_off, w_dn.s + e0 * dn_s, size_t(G) * dn_s, cudaMemcpyDeviceToDevice));
+            if (w_dn.rs)
+              CK(cudaMemcpy(b + dn_rs_off, w_dn.rs + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
+            bases[size_t(gi)] = b;
+          }
+          const uint8_t** d_bases = dev<const uint8_t*>(n_groups);
+          CK(cudaMemcpy(d_bases, bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+          const ExpertGroupTable gu_gt{d_bases, 0, gu_s_off, gu_rs_off, G, w_gu.rs ? 1 : 0};
+          const ExpertGroupTable dn_gt{d_bases, dn_d_off, dn_s_off, dn_rs_off, G, w_dn.rs ? 1 : 0};
+          float* acts_g = dev<float>(size_t(RR) * top_k * I);
+          float* ys_g = dev<float>(size_t(RR) * H);
+          const int gtok = moe_bank_gate_up_grouped_nvfp4(d_xs, H, w_gu, gu_gt, d_ids, RR, top_k, I, H,
+                                                          MoeAct{FLYX_MOE_SITU, beta, lb}, true, acts_g, I, &big, TL);
+          moe_bank_down_grouped_nvfp4(acts_g, I, w_dn, dn_gt, d_ids, d_ws, RR, top_k, H, I, ys_g, H, false, &big, TL,
+                                      gtok);
+          const std::string gtag = pk + how + std::to_string(RR) + " rows, experts in groups of " +
+                                   std::to_string(G) + " == the pass " + label;
+          expect_bits(gtag + " (gate|up)", down(acts_g, size_t(RR) * top_k * I), got_acts);
+          expect_bits(gtag + " (down)", down(ys_g, size_t(RR) * H), got_ys);
+          for (void* q : {(void*)acts_g, (void*)ys_g, (void*)d_bases}) cudaFree(q);
+          for (const uint8_t* b : bases) cudaFree(const_cast<uint8_t*>(b));
+        }
         for (void* q : {(void*)d_xs, (void*)d_ws, (void*)d_ids, (void*)big.pairs, (void*)big.tasks,
-                        (void*)big.down_buf, (void*)stage, (void*)acts, (void*)ys})
-          cudaFree(q);
+                        (void*)big.down_buf, (void*)stage, (void*)acts, (void*)ys, (void*)big.bf16_a})
+          if (q) cudaFree(q);
+        TL.opt = form_entry;
       }
       for (void* q : {(void*)d_want_in, (void*)act_split, (void*)y_full, (void*)y_split}) cudaFree(q);
 

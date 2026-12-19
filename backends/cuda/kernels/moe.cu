@@ -2019,6 +2019,245 @@ __global__ void __launch_bounds__(32 * NW)
   }
 }
 
+// ---- NVFP4 MoE prompt passes, 64 rows a task (mma_bf16 m16n8k16, every architecture) -------------------------
+// k_moe_nvfp4_mma's 16-row tasks read every expert's weights (and decode them, e2m1 * e4m3 into bf16) once a 16 rows
+// of the pass: a 17K-row Qwen4-35B-A3B pass's ~530 pairs an expert ~34 times.  Here a task is up to 16 MT rows of one
+// expert: warp w takes columns NT 8 wide as there, and the span's decoded weights feed MT row tiles of the staged rows
+// (bf16, padded rows: the A fragments' 16-byte loads 4 wavefronts a warp), so a weight is read and decoded once a
+// task.  Each (row, column) sum takes the same A and B fragments in the same K order as k_moe_nvfp4_mma (lane t4's
+// VPL values of a span, word q's two k16 steps after one another, spans in order), and a row's mma sums do not depend
+// on the other rows of its tile: the 16-row kernel's bits, whatever the task's rows (cuda_op_test checks).  The rows
+// stage through a double buffer by cp.async (k_moe_stage_bf16's rows); the weights of span s + 1 load while span s's
+// products run.  Row tiles past the task's rows are skipped (the rows a task holds are uniform over the block).
+template <int SPAN, bool FUSE_ACT, bool IS_DOWN, int NW, int NT, int MT, bool MACT = false, bool GROUPED = false>
+__global__ void __launch_bounds__(32 * NW)
+    k_moe_nvfp4_mma_wide(const bf16* bf16_a, const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
+                         const float* __restrict__ RS, int N_exp, int I_or_H, int K, const MoeTask* tasks,
+                         const int* n_tasks, const int* pairs, int top_k, float situ_beta, float situ_linear_beta,
+                         float* __restrict__ out, int ld_out, MoeAct mact = {}, ExpertGroupTable gt = {},
+                         ExpertGroupTable gt_up = {}) {
+  pdl_trigger();
+  pdl_wait();  // the staged rows, the experts and the tasks: the kernels before
+  static constexpr int VPL = SPAN / 4, WORDS = VPL / 8;
+  static constexpr int THREADS = 32 * NW, ROWS = 16 * MT, PITCH = SPAN + 8;
+  static_assert(ROWS <= THREADS && !(MACT && (!FUSE_ACT || IS_DOWN)));
+  __shared__ alignas(16) bf16 sm_x[2][ROWS][PITCH];
+  __shared__ int s_pids[ROWS];
+  __shared__ int s_rids[ROWS];
+  __shared__ const uint8_t* s_gq;
+  __shared__ const uint8_t* s_gs;
+  __shared__ const float* s_grs;
+  __shared__ const uint8_t* s_gq1;
+  __shared__ const uint8_t* s_gs1;
+  __shared__ const float* s_grs1;
+  __shared__ int s_ge;
+
+  if (int(blockIdx.y) >= *n_tasks) return;
+  const MoeTask tk = tasks[blockIdx.y];
+  const int e = tk.expert, nb = tk.nb;
+  if (int(threadIdx.x) < nb) {
+    const int pid = pairs[tk.p0 + int(threadIdx.x)];
+    s_pids[threadIdx.x] = pid;
+    s_rids[threadIdx.x] = IS_DOWN ? pid : (pid / top_k);
+  }
+  if constexpr (GROUPED) {
+    if (threadIdx.x == 0) {
+      const int grp = e / gt.group_experts;
+      const uint8_t* base = gt.group_base[grp];
+      s_gq = base + gt.data_off;
+      s_gs = base + gt.scales_off;
+      s_grs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
+      s_ge = e - grp * gt.group_experts;
+      if constexpr (FUSE_ACT) {
+        if (gt_up.group_base) {
+          const uint8_t* base1 = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
+                                     ? base
+                                     : gt_up.group_base[e / gt_up.group_experts];
+          s_gq1 = base1 + gt_up.data_off;
+          s_gs1 = base1 + gt_up.scales_off;
+          s_grs1 = gt_up.has_rs ? reinterpret_cast<const float*>(base1 + gt_up.rs_off) : nullptr;
+        } else {
+          s_gq1 = nullptr;
+          s_gs1 = nullptr;
+          s_grs1 = nullptr;
+        }
+      }
+    }
+  }
+  __syncthreads();
+  if constexpr (GROUPED) {
+    Q = s_gq;
+    S = s_gs;
+    RS = s_grs;
+  }
+  const int we = GROUPED ? s_ge : e;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
+  const int N_work = FUSE_ACT ? I_or_H : N_exp;
+  const int n_base = (int(blockIdx.x) * NW + warp) * 8 * NT;
+  const int spans = K / SPAN;
+  const float rs = RS ? RS[we] : 1.f;
+  const float rs_u = (FUSE_ACT && GROUPED && s_gq1) ? (s_grs1 ? s_grs1[we] : 1.f) : rs;
+  const bool works = n_base < N_work;
+  const int tiles = (nb + 15) >> 4;  // row tiles holding rows (uniform)
+
+  const uint8_t *qp0[NT], *sp0[NT];
+  const uint8_t *qp1[FUSE_ACT ? NT : 1], *sp1[FUSE_ACT ? NT : 1];
+  bool wv0[NT];
+  float acc0[MT][NT][4], acc1[MT][FUSE_ACT ? NT : 1][4];
+#pragma unroll
+  for (int i = 0; i < NT; ++i) {
+    const int col = n_base + i * 8 + g;
+    wv0[i] = col < N_work;
+    const size_t r0 = size_t(we) * N_exp + min(col, N_exp - 1);
+    qp0[i] = Q + r0 * (K >> 1) + (VPL / 2) * t4;
+    sp0[i] = S + r0 * (K >> 4) + (VPL / 16) * t4;
+    if constexpr (FUSE_ACT) {
+      if (GROUPED && s_gq1) {
+        qp1[i] = s_gq1 + r0 * (K >> 1) + (VPL / 2) * t4;
+        sp1[i] = s_gs1 + r0 * (K >> 4) + (VPL / 16) * t4;
+      } else {
+        const size_t r1 = size_t(we) * N_exp + min(col + I_or_H, N_exp - 1);
+        qp1[i] = Q + r1 * (K >> 1) + (VPL / 2) * t4;
+        sp1[i] = S + r1 * (K >> 4) + (VPL / 16) * t4;
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < MT; ++m)
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      acc0[m][i][0] = acc0[m][i][1] = acc0[m][i][2] = acc0[m][i][3] = 0.f;
+      if constexpr (FUSE_ACT) acc1[m][i][0] = acc1[m][i][1] = acc1[m][i][2] = acc1[m][i][3] = 0.f;
+    }
+
+  // Rows past nb are never read (their fragments are zeros, as k_moe_nvfp4_mma's).
+  auto stage = [&](int buf, int k) {
+    constexpr int chunks = SPAN / 8;  // 16 bytes = 8 bf16 values
+    for (int idx = threadIdx.x; idx < nb * chunks; idx += THREADS) {
+      const int b = idx / chunks, c = idx - b * chunks;
+      cp_async16(&sm_x[buf][b][8 * c], bf16_a + size_t(s_rids[b]) * K + k + 8 * c);
+    }
+    cp_async_commit();
+  };
+  struct Wspan {
+    uint32_t wq[NT][WORDS];
+    uint32_t sc[NT];
+  };
+  auto load_w = [&](const uint8_t* const* qp, const uint8_t* const* sp, int k, Wspan& w) {
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      if constexpr (SPAN == 128) {
+        const uint4 v = wv0[i] ? ldg_stream(qp[i] + (k >> 1)) : make_uint4(0, 0, 0, 0);
+        w.wq[i][0] = v.x, w.wq[i][1] = v.y, w.wq[i][2] = v.z, w.wq[i][3] = v.w;
+        w.sc[i] = wv0[i] ? *reinterpret_cast<const uint16_t*>(sp[i] + (k >> 4)) : 0u;
+      } else {
+        const uint2 v = wv0[i] ? ldg_stream2(qp[i] + (k >> 1)) : make_uint2(0, 0);
+        w.wq[i][0] = v.x, w.wq[i][1] = v.y;
+        w.sc[i] = wv0[i] ? sp[i][k >> 4] : 0u;
+      }
+    }
+  };
+  // Word q of the span: its decoded weights (k_moe_nvfp4_mma's), then every row tile's two k16 steps on them.
+  auto mma_span = [&](const Wspan& w, const Wspan& w1, int buf) {
+#pragma unroll
+    for (int q = 0; q < WORDS; ++q) {
+      uint32_t bw[NT][4], bu[FUSE_ACT ? NT : 1][4];
+#pragma unroll
+      for (int i = 0; i < NT; ++i) {
+        const __nv_bfloat162 s2 = e4m3_bf16x2((w.sc[i] >> (8 * (q >> 1))) & 0xFFu);
+        fp4x8_to_bf16(w.wq[i][q], bw[i]);
+#pragma unroll
+        for (int e4 = 0; e4 < 4; ++e4) bw[i][e4] = bf16x2_mul(bw[i][e4], s2);
+        if constexpr (FUSE_ACT) {
+          const __nv_bfloat162 u2 = e4m3_bf16x2((w1.sc[i] >> (8 * (q >> 1))) & 0xFFu);
+          fp4x8_to_bf16(w1.wq[i][q], bu[i]);
+#pragma unroll
+          for (int e4 = 0; e4 < 4; ++e4) bu[i][e4] = bf16x2_mul(bu[i][e4], u2);
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < MT; ++m) {
+        if (m >= tiles) break;
+        const int ra = 16 * m + g, rb = ra + 8;
+        const uint4 z = make_uint4(0, 0, 0, 0);
+        const uint4 va = ra < nb ? *reinterpret_cast<const uint4*>(&sm_x[buf][ra][VPL * t4 + 8 * q]) : z;
+        const uint4 vb = rb < nb ? *reinterpret_cast<const uint4*>(&sm_x[buf][rb][VPL * t4 + 8 * q]) : z;
+        const uint32_t a0[4] = {va.x, vb.x, va.y, vb.y}, a1[4] = {va.z, vb.z, va.w, vb.w};
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+          const uint32_t b0[2] = {bw[i][0], bw[i][1]}, b1[2] = {bw[i][2], bw[i][3]};
+          mma_bf16(acc0[m][i], a0, b0);
+          mma_bf16(acc0[m][i], a1, b1);
+          if constexpr (FUSE_ACT) {
+            const uint32_t c0[2] = {bu[i][0], bu[i][1]}, c1[2] = {bu[i][2], bu[i][3]};
+            mma_bf16(acc1[m][i], a0, c0);
+            mma_bf16(acc1[m][i], a1, c1);
+          }
+        }
+      }
+    }
+  };
+
+  Wspan w0, w1;  // span s (w1: FUSE_ACT's up rows)
+  if (works) {
+    load_w(qp0, sp0, 0, w0);
+    if constexpr (FUSE_ACT) load_w(qp1, sp1, 0, w1);
+  }
+  stage(0, 0);
+  for (int s_idx = 0; s_idx < spans; ++s_idx) {
+    cp_async_wait<0>();
+    __syncthreads();  // span s's rows landed; buffer (s + 1) & 1 free (read at s - 1)
+    if (s_idx + 1 < spans) stage((s_idx + 1) & 1, (s_idx + 1) * SPAN);
+    if (works) {
+      Wspan n0, n1;
+      const bool more = s_idx + 1 < spans;
+      if (more) {
+        load_w(qp0, sp0, (s_idx + 1) * SPAN, n0);
+        if constexpr (FUSE_ACT) load_w(qp1, sp1, (s_idx + 1) * SPAN, n1);
+      }
+      mma_span(w0, w1, s_idx & 1);
+      if (more) {
+        w0 = n0;
+        if constexpr (FUSE_ACT) w1 = n1;
+      }
+    }
+  }
+
+  if (!works) return;
+#pragma unroll
+  for (int m = 0; m < MT; ++m) {
+    if (m >= tiles) break;
+#pragma unroll
+    for (int e_row = 0; e_row < 4; e_row += 2) {
+      const int b = 16 * m + g + (e_row >> 1) * 8;
+      if (b >= nb) continue;
+      float* orow = out + size_t(s_pids[b]) * ld_out;
+#pragma unroll
+      for (int i = 0; i < NT; ++i) {
+        const int col = n_base + i * 8 + 2 * t4;
+        if constexpr (FUSE_ACT) {
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            if (col + j >= N_work) continue;  // moe_act_val reads the column's biases
+            const float gv = acc0[m][i][e_row + j] * rs, uv = acc1[m][i][e_row + j] * rs_u;
+            if constexpr (MACT) orow[col + j] = moe_act_val(mact, gv, uv, e, col + j, I_or_H);
+            else orow[col + j] = situ_val(gv, uv, situ_beta, situ_linear_beta);
+          }
+        } else {  // a lane's two adjacent columns in one 8-byte store where it can (down: 1-2% faster)
+          const float v0 = acc0[m][i][e_row] * rs, v1 = acc0[m][i][e_row + 1] * rs;
+          float* dst = orow + col;
+          if (col + 1 < N_work && (reinterpret_cast<uintptr_t>(dst) & 7u) == 0) {
+            *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+          } else {
+            if (col < N_work) dst[0] = v0;
+            if (col + 1 < N_work) dst[1] = v1;
+          }
+        }
+      }
+    }
+  }
+}
+
 // ---- NVFP4 expert products a column at a time (all pass sizes) ----------------
 // A warp takes kVecRows weight rows of one expert (FUSE_ACT: two columns' gate and up rows); lane l takes the
 // 16-value groups l, l + 32, ... of K, each group's sum of fp4 * x in value order times its e4m3 scale into the
@@ -2387,6 +2626,19 @@ bool nvfp4_prompt(const Launch& L, int rows) {
          (!opts(L).moe_vec || opts(L).moe_nvfp4 == 2);
 }
 
+// Whether a prompt pass's chunk of rc of its `rows` rows takes k_moe_nvfp4_mma_wide (kMoeNvfp4WideRows-row tasks,
+// option moe_nvfp4_tile): a pass that moe_nvfp4 1 or 2 groups with its rows staged in bf16 (bf_a), whose routed pairs
+// fill a task an expert on average (rc * top_k >= kMoeNvfp4WideRows * experts).  Fewer, and the tasks are the 16-row
+// kernel's (an expert's few pairs one task either way) on fewer, wider blocks: slower.  The same bits as the 16-row
+// tasks either way.
+constexpr int kMoeNvfp4WideRows = 64;
+// Its warps' columns, 8 NT a warp: gate and up together (kWideNtAct), one projection (kWideNt).
+constexpr int kWideNtAct = 2, kWideNt = 4;
+bool nvfp4_wide_takes(const Launch& L, int rows, int rc, int top_k, int experts, const bf16* bf_a) {
+  return bf_a && rc > FLYX_MAX_ROWS && nvfp4_prompt(L, rows) && opts(L).moe_nvfp4_tile == kMoeNvfp4WideRows &&
+         size_t(rc) * size_t(top_k) >= size_t(kMoeNvfp4WideRows) * size_t(experts);
+}
+
 // The rows a group of the scratch takes: as many as its pairs, tasks and down_buf hold.
 int nvfp4_group_rows(const MoeScratch* sc, int top_k) {
   const int rows = sc->group_rows > 0 ? sc->group_rows : sc->chunk_rows;
@@ -2571,6 +2823,30 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
                            dim3(ceil_div(N_work, 64), top_k), dim3(128), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K,
                            ec, nullptr, nullptr, nullptr, top_k, situ_beta, situ_linear_beta, oc, ld_out,
                            (const float*)nullptr, (int*)nullptr, (float*)nullptr, 0, mact, gt, ExpertGroupTable{});
+        });
+    } else if (has_sc && nvfp4_wide_takes(L, rows, rc, top_k, W.n_experts, bf_a)) {
+      constexpr int BM = kMoeNvfp4WideRows, MT = BM / 16;
+      const int M = rc * top_k;
+      const int mt = max_work_tiles(M, W.n_experts, BM);
+      if (rc != rows || !tiles_serve(grouped_in, BM, rc))
+        group_tasks(ec, M, W.n_experts, BM, sc, st, first, opts(L).moe_group_wide);
+      grouped = rc == rows ? BM : 0;
+      if (fuse_act)
+        fused_grp([&](auto o, auto gflag) {
+          constexpr bool M = decltype(o)::value;
+          constexpr bool G = decltype(gflag)::value;
+          launch_dependent(k_moe_nvfp4_mma_wide<SPAN, true, false, 4, kWideNtAct, MT, M, G>,
+                           dim3(ceil_div(N_work, 32 * kWideNtAct), mt),
+                           dim3(128), L, bf_a, W.q, W.s, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k,
+                           situ_beta, situ_linear_beta, oc, ld_out, mact, gt, gt_up);
+        });
+      else
+        with_grp([&](auto gflag) {
+          constexpr bool G = decltype(gflag)::value;
+          launch_dependent(k_moe_nvfp4_mma_wide<SPAN, false, false, 4, kWideNt, MT, false, G>,
+                           dim3(ceil_div(N_work, 32 * kWideNt), mt), dim3(128), L, bf_a, W.q, W.s, W.rs, W.N, I, K,
+                           sc->tasks, sc->n_tasks, sc->pairs, top_k, situ_beta, situ_linear_beta, oc, ld_out, mact,
+                           gt, ExpertGroupTable{});
         });
     } else if (has_sc) {
       const int M = rc * top_k;
@@ -2773,6 +3049,18 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
                          fused_sum ? (ew + size_t(r0) * top_k) : (const float*)nullptr, counts,
                          fused_sum ? (out + size_t(r0) * ld_out) : (float*)nullptr, int(accumulate), MoeAct{}, gt,
                          ExpertGroupTable{});
+      });
+    } else if (nvfp4_wide_takes(L, rows, rc, top_k, W.n_experts, bf_a)) {
+      constexpr int BM = kMoeNvfp4WideRows;
+      const int mt = max_work_tiles(M, W.n_experts, BM);
+      if (rc != rows || !tiles_serve(grouped, BM, rc))
+        group_tasks(ec, M, W.n_experts, BM, sc, st, first, opts(L).moe_group_wide);
+      with_grp([&](auto gflag) {
+        constexpr bool G = decltype(gflag)::value;
+        launch_dependent(k_moe_nvfp4_mma_wide<SPAN, false, true, 4, kWideNt, BM / 16, false, G>,
+                         dim3(ceil_div(H, 32 * kWideNt), mt),
+                         dim3(128), L, bf_a, W.q, W.s, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
+                         0.f, pairs_out(r0), H, MoeAct{}, gt, ExpertGroupTable{});
       });
     } else {
       const int mt = max_work_tiles(M, W.n_experts, 16);
