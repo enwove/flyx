@@ -168,7 +168,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         const double w = weight_entry_bytes(d, g.qkv) + weight_entry_bytes(d, g.z) + weight_entry_bytes(d, g.out) +
                          weight_entry_bytes(d, g.a) + weight_entry_bytes(d, g.b) + weight_entry_bytes(d, g.conv_w) +
                          weight_entry_bytes(d, g.norm.w) + weight_entry_bytes(d, g.out_norm.w);
-        const double c = double(2 * g.nk * g.dk + g.nv * g.dv);
+        const double c = double(flyx_gdn_channels(&g));
         cur->dense_weight_bytes += w;
         cur->dense_flops_per_row += 2.0 * double(g.hidden) * (c + 2.0 * double(g.nv * g.dv));
         cur->dense_launches += 4;

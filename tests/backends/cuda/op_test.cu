@@ -3,7 +3,7 @@
 //
 //   cuda_op_test            run all checks but the sweep of the hybrid experts' split (--filter hybrid_split), exit
 //                           1 on any failure (ctest runs it in parts: cuda_ops_<shard>, cuda_ops_inkling2_rounds)
-//   cuda_op_test --shard gemm|blocks|attention|models|gpt_oss|hybrid
+//   cuda_op_test --shard gemm|blocks|attention|models|gpt_oss|hybrid|nemochonk
 //                           a part of the run, for parallel GPU slots: the parts and the long families make the run
 //   cuda_op_test --filter inkling2_rounds          the long families (ctest's cuda_ops_inkling2_rounds)
 //   cuda_op_test --filter attention                 the attention kernels, fp8 grouped and split-KV included
@@ -381,6 +381,26 @@ void run_shard_models() {
 
 void run_shard_gpt_oss() { test_gpt_oss(); }
 void run_shard_hybrid() { test_hybrid_gate_up(); }
+
+// ABI 142 (NemoChonk): op_test_nemochonk_{wr,gdp,dsa,moe}.cu, a family a file.
+void run_shard_nemochonk() {
+  test_hc_read_write();
+  test_gdp_recur();
+  test_gdp_tree_fold();
+  test_gdp_gated_norm();
+  test_gdp_prefill();
+  test_gdp_chunk_extreme();
+  test_attention_mqa256();
+  test_dsa_index();
+  test_dsa_select();
+  test_dsa_attention();
+  test_linear_f32_act();
+  test_moe_route_logit_bias();
+  test_relu2();
+  test_mlp_relu2();
+  test_relu2_experts();
+  test_moe_latent();
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -432,10 +452,11 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "models") == 0) shard_fn = run_shard_models;
     if (std::strcmp(argv[2], "gpt_oss") == 0) shard_fn = run_shard_gpt_oss;
     if (std::strcmp(argv[2], "hybrid") == 0) shard_fn = run_shard_hybrid;
+    if (std::strcmp(argv[2], "nemochonk") == 0) shard_fn = run_shard_nemochonk;
   }
   if (argc != 1 && !filtered_test && !shard_fn) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--bits FILE] [--shard gemm|blocks|attention|models|gpt_oss|hybrid] "
+                 "usage: cuda_op_test [--bits FILE] [--shard gemm|blocks|attention|models|gpt_oss|hybrid|nemochonk] "
                  "[--filter inkling2_rounds|"
                  "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
@@ -509,6 +530,7 @@ int main(int argc, char** argv) {
     run_shard_models();
     run_shard_gpt_oss();
     run_shard_hybrid();
+    run_shard_nemochonk();
     test_inkling2_rounds();  // the long families
   }
   return report_result();

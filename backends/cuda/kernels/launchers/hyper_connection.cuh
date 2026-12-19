@@ -70,6 +70,9 @@ void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* 
 void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm, float* x, int rows, int streams,
                   int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
                   const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
+// ---- ABI 142: HC READ/WRITE (NemoChonk) ----
+// The wide residual's static read and write (hyper_connection.cu).
+// ---- end of ABI 142: HC READ/WRITE ----
 // x (or base) + sigmoid(input . router) expert a row; router null: the expert's rows added as they are
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
                        cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);

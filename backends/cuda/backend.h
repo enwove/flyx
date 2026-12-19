@@ -553,6 +553,17 @@ struct RowBufs {
   MoeScratch moe_sc{};  // the expert GEMMs' staged inputs, their grouping and the down projection's slots
   GdnBufs pre{};  // GDN prefill scratch (prefill set only)
   Scratch scratch{};  // the GEMM inputs the kernels stage
+  // ABI 142 (NemoChonk), declared with the ABI and null (none carved) until the commit that runs their mode sizes them:
+  // side: the pass's side rows [rows][hidden] (RowNeeds::side), an HC READ's second read (has_side) or an MTP's
+  // side norm (a session's own rows: its drafting rows'), which an MoE with routed_from_side reads later in the same
+  // layer visit.  A carried row buffer, like x: never op workspace, never saved, rewound or paged.
+  float* side = nullptr;
+  // latent_in, latent_out: a latent MoE's latent_down rows and routed sum [rows][latent] (RowNeeds::latent).
+  float *latent_in = nullptr, *latent_out = nullptr;
+  // gdp_pseudo, gdp_out: a gated delta product's prefill on gdn_chunk's pseudo-rows (RowNeeds::gdp; prefill set only):
+  // their GDN set (rows_cap >= 3 Rg, slot_stride 0) and outputs [3 Rg][nv dv], in slot a after the pseudo set.
+  GdnBufs gdp_pseudo{};
+  float* gdp_out = nullptr;
 };
 
 // RowBufs::lora_part: the slices' sums of lora_down_rows (an adapter's first product) for up to these rows, which it
@@ -618,6 +629,12 @@ struct RowNeeds {
   // the least gemm_blocks_decode_once_min_rows of any candidate matrix under the tuning table; INT_MAX where none
   // (no rule for this GPU, tuning=defaults, or no matrix of a decode-once block type).  Settled once at load.
   int decode_once_from = INT_MAX;
+  // ABI 142 (NemoChonk), false and 0 until the commit that runs their mode sets them: RowBufs::side (an HC READ with
+  // has_side, or an MTP with has_side), RowBufs::latent_in and latent_out (the widest latent MoE's latent), and
+  // RowBufs::gdp_pseudo and gdp_out (a GDN state with updates > 1).
+  bool side = false;
+  int latent = 0;
+  bool gdp = false;
 };
 
 // Where the weight load's time went: GGML blocks read from the file and laid out on the host, and copied to the device.
@@ -2386,6 +2403,9 @@ struct Pass {
   bool reads_copy_only(const KvBuf& kb) const { return reads_copy(kb) && strata == kStrataAll; }
 };
 
+// Whether this backend runs every ABI 142 mode and field the description uses (core/interfaces/abi_checks.h's gate,
+// which open runs before anything else reads the description); *why: the refusal of the first one it does not.
+bool abi_modes_implemented(const flyx_model_desc& d, std::string* why);
 // Metadata-only skeleton bind: shapes blocks/states and binds only non-paged fixed blocks (0 target
 // weight I/O, 0 LayerRing, 0 MappedExperts); paged weight objects are materialized directly from disk at phase=2.
 void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d);

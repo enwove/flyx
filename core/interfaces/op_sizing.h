@@ -537,6 +537,13 @@ struct GenericWorkspaceDims {
   int moe_inter = 0;
   bool moe_lora = false;
   MoeStageFormats moe_stage{};
+  // ABI 142 (NemoChonk), each at its old meaning until the commit that sizes its mode sets it: the GDN layers' most
+  // delta steps a token (a gated delta product's, 1: the gated delta net's), the DSA indexers' most heads and key
+  // width (0: none), and the latent MoE blocks' widest latent (0: none).
+  int gdn_updates = 1;
+  int dsa_heads = 0;
+  int dsa_dim = 0;
+  int moe_latent = 0;
 };
 
 // Rows a pass's GEMM staging holds: its own, or the HC streams beside an MTP.

@@ -109,7 +109,7 @@ int gdn(Desc& d) {
   b.kind = FLYX_BLOCK_GDN;
   flyx_gdn_block& g = b.gdn;
   g.hidden = H, g.nk = 2, g.nv = 4, g.dk = 32, g.dv = 32, g.conv = 4;
-  const int C = 2 * g.nk * g.dk + g.nv * g.dv;
+  const int C = flyx_gdn_channels(&g);
   g.norm = d.norm(H), g.out_norm = d.norm(g.dv);
   g.qkv = d.w({C, H}), g.z = d.w({g.nv * g.dv, H}), g.b = d.w({g.nv, H}), g.a = d.w({g.nv, H});
   g.out = d.w({H, g.nv * g.dv}), g.conv_w = d.w({C, g.conv}), g.A_log = d.w({g.nv}), g.dt_bias = d.w({g.nv});

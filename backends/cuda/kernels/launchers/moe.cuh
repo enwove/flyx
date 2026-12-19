@@ -211,6 +211,9 @@ bool moe_route_pass_takes(const float* x, int ldx, RoundWeight W, int rows, int 
 bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
                     const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps, float route_scale,
                     int* idx_out, float* w_out, float* logits, const Launch& L, const float* logit_bias = nullptr);
+// ---- ABI 142: RELU2, latent MoE, F32 (NemoChonk) ----
+// Squared ReLU, latent experts and float32 inputs (moe.cu, rows.cu, regions/linear.cpp).
+// ---- end of ABI 142: RELU2, latent MoE, F32 ----
 // exact: situ_exact.h's sequence (moe_situ_exact) instead of tanhf and __expf.
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
                cudaStream_t st, bool exact = false);

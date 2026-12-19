@@ -31,6 +31,7 @@
 #include "backends/common/snapshot_format.h"
 #include "backends/common/packed_rows.h"
 #include "backends/common/target_stacks.h"
+#include "core/interfaces/abi_checks.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
 #include "ops/ops.h"
@@ -40,6 +41,10 @@
 namespace {
 
 thread_local std::string g_error;
+
+// What cpu_ref runs of ABI 142's modes and fields: each unit's ops commit sets its own, and checks its rules in
+// open_model with core/interfaces/abi_checks.h's strings.
+constexpr flyx::interfaces::abi_checks::Implemented kImplemented{};
 
 int fail(const std::string& msg) {
   g_error = msg;
@@ -306,6 +311,10 @@ struct RefSeq {
   const int32_t* pos_3d = nullptr;
   Vec x, feats;
   Vec streams, inject;  // Hyper-connection residuals [rows, streams, hidden] and per-stream injection gains.
+  // ABI 142: the pass's side rows [rows, hidden], an HC READ's second read (has_side) or an MTP's side norm, which an
+  // MoE with routed_from_side reads later in the layer.  Pass scratch: never saved, never rolled back.  Empty until
+  // the commit that runs those modes writes it.
+  Vec side;
   Vec pli;  // ABI 91: the pass's per-layer inputs (FLYX_BLOCK_PER_LAYER_INPUT), rows x layers x dim
   // Pass-local depth-residual and looped-pass scratch (ABI 45).
   std::vector<Vec> res_bank, prelude_blocks, loop_bank;
@@ -317,7 +326,7 @@ using namespace flyx::ops;
 
 int cur_slot(const RefSeq* s) { return flyx_round_slot(s->round); }
 
-int cdim_of(const flyx_state& g) { return 2 * g.nk * g.dk + g.nv * g.dv; }
+int cdim_of(const flyx_state& g) { return flyx_gdn_state_channels(&g); }
 
 void reset_state(RefSeq* s) {
   const auto& states = s->m->states;
@@ -578,7 +587,7 @@ void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
   const auto* M = s->m;
   const int L = B.state;
   const int H = B.hidden, nk = B.nk, nv = B.nv, dk = B.dk, dv = B.dv, ck = B.conv;
-  const int kd = nk * dk, cdim = 2 * kd + nv * dv, rep = nv / nk;
+  const int kd = nk * dk, cdim = flyx_gdn_channels(&B), rep = nv / nk;
   Slot& sl = s->slot[cur_slot(s)];
   Vec S = sl.S[L], win = sl.conv[L];  // copies; written back only for prefill
   if (verify) keep_gdn_rows(sl, L, s->rows, nv, dk, dv, cdim);
@@ -2421,6 +2430,9 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);
   m->states.assign(desc->states, desc->states + desc->n_states);
   try {
+    // ABI 142's modes and fields this backend does not run yet, before anything else reads the description.
+    if (const std::string why = flyx::interfaces::abi_checks::unimplemented(*desc, kImplemented); !why.empty())
+      throw std::runtime_error(why);
     // The vision linears (vision_lins), and those quantized at load as vision_quant asks (vision_lin_w): all of them
     // under q8 and nvfp4 but a merge block's that holds its own exact (exact_weights).  The others are held as the
     // CUDA backend's exact path holds them: a float matrix as bf16.

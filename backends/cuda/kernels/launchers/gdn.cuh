@@ -178,6 +178,9 @@ bool ssm_round_recur_fits(const GdnDims& d, int rows, const float* S, size_t s_s
 bool ssm_round_recur(const float* proj, int ld, const float* conv_w, float* win, size_t win_stride, float* S,
                      size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, GdnBufs bufs,
                      const DevParams* P, float* out, int rows, const Launch& L, const TreeRows* tree = nullptr);
+// ---- ABI 142: GDP (NemoChonk) ----
+// The gated delta product (gdn.cu); GdnDims and GdnBufs above are edited in place.
+// ---- end of ABI 142: GDP ----
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8 = false);
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,

@@ -129,7 +129,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
     } else if (blk.kind == FLYX_BLOCK_GDN) {
       const auto& g = blk.gdn;
       const int vw = g.nv * g.dv;
-      ws.proj = std::max(ws.proj, 2 * g.nk * g.dk + 2 * vw + 2 * g.nv);
+      ws.proj = std::max(ws.proj, flyx_gdn_channels(&g) + vw + 2 * g.nv);
       ws.act = std::max(ws.act, vw);
       ws.gdn_o = std::max(ws.gdn_o, vw);
       ws.gdn_nk = std::max(ws.gdn_nk, g.nk);

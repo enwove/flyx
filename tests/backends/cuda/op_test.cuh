@@ -562,4 +562,28 @@ void test_gemma4();
 void test_nemotron_h();
 void test_prefill_shapes();  // op_test_prefill_shapes.cu
 
+// ABI 142 (NemoChonk), shard nemochonk: one section a family, its tests in its own file, each unit adding inside its
+// section alone.
+// ---- ABI 142: HC READ/WRITE (op_test_nemochonk_wr.cu) ----
+void test_hc_read_write();
+// ---- ABI 142: GDP (op_test_nemochonk_gdp.cu) ----
+void test_gdp_recur();
+void test_gdp_tree_fold();
+void test_gdp_gated_norm();
+void test_gdp_prefill();
+void test_gdp_chunk_extreme();
+// ---- ABI 142: DSA (op_test_nemochonk_dsa.cu) ----
+void test_attention_mqa256();
+void test_dsa_index();
+void test_dsa_select();
+void test_dsa_attention();
+// ---- ABI 142: RELU2, latent MoE, F32 (op_test_nemochonk_moe.cu) ----
+void test_linear_f32_act();
+void test_moe_route_logit_bias();
+void test_relu2();
+void test_mlp_relu2();
+void test_relu2_experts();
+void test_moe_latent();
+// ---- end of ABI 142 ----
+
 }  // namespace flyx::optest

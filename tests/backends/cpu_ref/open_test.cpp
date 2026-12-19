@@ -6,7 +6,8 @@
 // scalar or a per-layer stage without the norm after down.  Each descriptor is made here: one block in float32, an
 // MLP of 64 over 96 or an attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its
 // own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
-// once open (BesideExpertsModel).
+// once open (BesideExpertsModel); and backend ABI 142's modes and fields, each refused as not implemented, beside
+// blocks built zeroed of the kinds it extends, which open as before (one_block.h ExtendedKinds).
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -247,6 +248,28 @@ int main() {
       check(api->enter_decode(bm, &plan) == 0, what + ": the same plan on the GPU's path is taken");
       api->close(bm);
     }
+  }
+  // Backend ABI 142: blocks built zeroed of each kind it extends open as before; each of its modes and fields, set
+  // alone, is refused in core/interfaces/abi_checks.h's words, as the reference runs none of them yet.
+  {
+    using flyx::test::cpu_ref::ExtendedKinds;
+    const ExtendedKinds zeroed;
+    const std::string why = refusal(zeroed);
+    check(why.empty(), "zeroed HC, GDN, attention, MLP, MoE and MTP blocks: open" +
+                           (why.empty() ? std::string() : " (refused: " + why + ")"));
+    for (const flyx::test::cpu_ref::Abi140Case& c : flyx::test::cpu_ref::abi142_cases()) {
+      ExtendedKinds model;
+      c.set(model);
+      const std::string got = refusal(model);
+      check(got == c.refusal, std::string(c.what) + ": refused as not implemented (" + got + ")");
+    }
+    // An MTP layer over an MoE without hyper-connections (ABI 142 allows it, 2.8) names no new field: the reference
+    // refuses it by its own rule, as before ABI 142, until the commit that runs it.
+    ExtendedKinds moe_mtp;
+    moe_mtp.blocks[ExtendedKinds::kMtp].mtp.mlp = ExtendedKinds::kMoe;
+    const std::string old = refusal(moe_mtp);
+    check(old == "non-HC MTP block requires an MLP block (not body_only) and output norm",
+          "an MTP layer over an MoE without hyper-connections: refused as before ABI 142 (" + old + ")");
   }
   return flyx::test::finish("cpu_ref_open_test");
 }

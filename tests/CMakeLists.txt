@@ -303,6 +303,9 @@ flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_widt
 add_dependencies(bench_per_request_width_test flyx-cpu_ref)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
 flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
+# ABI 142's struct sizes, and every zeroed block keeping its old meaning (include/flyx/backend_abi.h).
+flyx_add_unit_test(abi_defaults_test include/flyx/abi_defaults_test.cpp)
+add_test(NAME abi_defaults COMMAND abi_defaults_test)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
 flyx_add_unit_test(quantize_test ops/dtype/quantize_test.cpp)
 add_test(NAME dtype_quantize COMMAND quantize_test)
@@ -1286,8 +1289,10 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
-                 backends/cuda/op_test_nemotron.cu backends/cuda/op_test_prefill_shapes.cu
-                 backends/cuda/op_test_host.cpp)
+                  backends/cuda/op_test_nemotron.cu backends/cuda/op_test_prefill_shapes.cu
+                  backends/cuda/op_test_host.cpp
+                 backends/cuda/op_test_nemochonk_wr.cu backends/cuda/op_test_nemochonk_gdp.cu
+                 backends/cuda/op_test_nemochonk_dsa.cu backends/cuda/op_test_nemochonk_moe.cu)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
@@ -1296,7 +1301,7 @@ if(TARGET flyx-cuda)
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels flyx_cuda_cold_cpu flyx_core)
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
-  foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid)
+  foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid nemochonk)
     add_test(NAME cuda_ops_${shard} COMMAND cuda_op_test --shard ${shard})
   endforeach()
   # The run's long families (test_inkling2_rounds in op_test.cu), which no part has: not a smoke test.
@@ -1464,7 +1469,7 @@ endforeach()
 
 # Labels flyx_finish_test_labels cannot infer (the registering functions give golden, gpu_serial, server and tools;
 # the CUDA block gpu).  smoke: the golden and GPU tests quick runs too.  quick takes as long as its longest tests,
-# golden_cuda_pdl (24 to 30 s) and the six cuda_ops_<shard> / inkling2_cuda_{core,strata} suites: the others a few
+# golden_cuda_pdl (24 to 30 s) and the seven cuda_ops_<shard> / inkling2_cuda_{core,strata} suites: the others a few
 # seconds each, so that they run beside those (the gguf_cuda runs, as long as them or longer, would set quick's time
 # instead).  The second architecture against transformers (gate 3, from its .flyx and its GGUF file), and on the GPU
 # every kernel but the long families' against float64 (gate 1, sharded into cuda_ops_<shard>), the tiny Qwen3.5 (MTP,
@@ -1483,6 +1488,7 @@ if(TARGET flyx-cuda)
                APPEND PROPERTY LABELS golden)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
   set_property(TEST cuda_ops_gemm cuda_ops_blocks cuda_ops_attention cuda_ops_models cuda_ops_gpt_oss cuda_ops_hybrid
+                    cuda_ops_nemochonk
                     golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
                     golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda_core inkling2_cuda_strata
                     cuda_loader cuda_speed_copies elastic_load_cuda vision pixtral_vision residual_decision

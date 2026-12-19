@@ -49,6 +49,7 @@
 #include "ops/dtype/ggml.h"
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
+#include "tests/backends/cpu_ref/one_block.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
@@ -1716,6 +1717,42 @@ void nvfp4_cache_shapes_and_refusals() {
     bind_states(&m16, d);
     require(m16.states.kv[0].nvfp4() && !m16.states.kv[3].scaled(),
             "bind_states: draft_kv16 keeps MTP binary16 under NVFP4");
+  }
+}
+
+// Backend ABI 142's modes and fields (core/interfaces/abi_checks.h), none of which this backend runs yet.  Its gate
+// passes blocks built zeroed of each kind ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP of today's shapes:
+// tests/backends/cpu_ref/one_block.h ExtendedKinds, which cpu_ref opens), and open refuses each mode or field set alone
+// before any device work, in the words cpu_ref refuses it with (tests/backends/cpu_ref/open_test.cpp).  Whole models
+// of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16, qwen4exp_cuda).
+void abi142_modes_refused() {
+  using ::flyx::test::cpu_ref::ExtendedKinds;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  {
+    const ExtendedKinds zeroed;
+    std::string why = "unset";
+    require(abi_modes_implemented(zeroed.desc, &why) && why.empty(),
+            "the gate passes zeroed HC, GDN, attention, MLP, MoE and MTP blocks, their states and weights");
+    // An MTP layer over an MoE without hyper-connections names no new field: open takes it as before ABI 142
+    // (drafter_oom_names_drafter opens one).
+    ExtendedKinds moe_mtp;
+    moe_mtp.blocks[ExtendedKinds::kMtp].mtp.mlp = ExtendedKinds::kMoe;
+    require(abi_modes_implemented(moe_mtp.desc, &why) && why.empty(),
+            "the gate passes an MTP layer over an MoE without hyper-connections");
+  }
+  for (const ::flyx::test::cpu_ref::Abi140Case& c : ::flyx::test::cpu_ref::abi142_cases()) {
+    ExtendedKinds model;
+    c.set(model);
+    std::string why;
+    const bool passes = abi_modes_implemented(model.desc, &why);
+    require(!passes && why == c.refusal, (std::string(c.what) + ": the gate refuses it (" + why + ")").c_str());
+    flyx_open_options opts{};
+    flyx_bmodel* bm = nullptr;
+    const int rc = api->open(&model.desc, &opts, &bm);
+    const std::string error = rc != 0 && api->last_error() ? api->last_error() : "";
+    if (rc == 0) api->close(bm);
+    require(rc != 0 && !bm && error == c.refusal,
+            (std::string(c.what) + ": open refuses it as not implemented (" + error + ")").c_str());
   }
 }
 
@@ -6443,6 +6480,7 @@ int main(int argc, char** argv) {
     nvfp4_cache_shapes_and_refusals();
     target_kv_fp8_unsupported_shape();
     draft_kv_fp8_unsupported_falls_back_to_kv16();
+    abi142_modes_refused();
     sparse_attention_head_dim();
     post_norm_adapters();
     mtp_layer_stages();

@@ -779,7 +779,7 @@ uint64_t fixed_state_floor_bytes(const flyx_state& st) {
   switch (st.kind) {
     case FLYX_STATE_GDN: {
       const uint64_t values = u(st.nv) * u(st.dv);
-      return (values * u(st.dk) + u(st.conv - 1) * (2 * u(st.nk) * u(st.dk) + values)) * sizeof(float);
+      return (values * u(st.dk) + u(st.conv - 1) * u(flyx_gdn_state_channels(&st))) * sizeof(float);
     }
     case FLYX_STATE_PLE:
       return (u(st.conv - 1) * u(st.channels) + u(st.width)) * sizeof(float);

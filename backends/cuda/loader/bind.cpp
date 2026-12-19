@@ -16,6 +16,7 @@
 #include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
+#include "core/interfaces/abi_checks.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "ops/dtype/ref.h"
 #include "ops/rope/ref.h"
@@ -201,9 +202,9 @@ void attn_dims(const flyx_attn_block& b, int in[4], int out[4]) {
   std::copy(i, i + 4, in);
   std::copy(o, o + 4, out);
 }
-// A gated delta net's qkv, z, b, a and out.
+// A gated delta net's qkv, z, b, a and out (its adapters': none beside updates > 1, abi_checks.h).
 void gdn_dims(const flyx_gdn_block& b, int in[5], int out[5]) {
-  const int v = b.nv * b.dv, C = 2 * b.nk * b.dk + v;
+  const int v = b.nv * b.dv, C = flyx_gdn_channels(&b);
   const int i[5] = {b.hidden, b.hidden, b.hidden, b.hidden, v}, o[5] = {C, v, b.nv, b.nv, b.hidden};
   std::copy(i, i + 5, in);
   std::copy(o, o + 5, out);
@@ -2372,7 +2373,16 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
   return true;
 }
 
+// What this backend runs of ABI 142's modes and fields: each unit's CUDA commit sets its own, and checks its rules in
+// that mode's bind with abi_checks.h's strings.
+constexpr interfaces::abi_checks::Implemented kImplemented{};
+
 }  // namespace
+
+bool abi_modes_implemented(const flyx_model_desc& d, std::string* why) {
+  *why = interfaces::abi_checks::unimplemented(d, kImplemented);
+  return why->empty();
+}
 
 const char* held_precision(const std::vector<const Lin*>& lins) {
   int nvfp4 = 0, q8 = 0, exact = 0;

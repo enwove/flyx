@@ -277,5 +277,8 @@ void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* 
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.
 void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, const TreeRows* tree, cudaStream_t st);
+// ---- ABI 142: DSA (NemoChonk) ----
+// DeepSeek's lightning indexer on QSA's selector (indexed_attention.cu); SparseIndex above is edited in place.
+// ---- end of ABI 142: DSA ----
 
 }  // namespace flyx::cuda

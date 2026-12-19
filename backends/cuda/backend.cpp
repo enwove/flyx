@@ -1427,6 +1427,8 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
   if (!desc || desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
+  // ABI 142's modes and fields this backend does not run yet, before anything else reads the description.
+  if (std::string why; !abi_modes_implemented(*desc, &why)) return fail(why);
   std::unique_ptr<flyx_bmodel> m;
   {
     BackendOptions resolved;
