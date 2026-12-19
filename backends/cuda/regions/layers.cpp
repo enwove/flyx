@@ -155,8 +155,63 @@ bool residual16_pass(const Pass& ps) {
 
 bool residual16(const Pass& ps) { return ps.s->m->opt.fusion && residual16_pass(ps); }
 
-void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
-              const Launch& L, bool fused, bool add16, float* branch, const float* pli, int ld_pli) {
+namespace {
+// Common guard for fusing a block's trailing post-norm residual add with the immediately following block's input
+// RMSNorm staging: strictly fused (Gate 2), single-pass (not a layer-major sub-pass), not paged prefill (where
+// bind_op may re-carve L.scratch before the next node), not a wide round, and next block dense-resident (never
+// reading an unacquired streamed dense slot).
+bool can_fuse_next_sandwich(const Pass& ps, int R, const Launch& L, bool fused) {
+  if (!fused || !ps.res || !ps.next_block || !ps.next_fused || ps.sub >= 0 || !L.scratch || residual16(ps))
+    return false;
+  if ((ps.round || L.round_rows) && R > FLYX_MAX_ROWS) return false;
+  const flyx_bmodel* m = ps.s->m;
+  if (!ps.round && m->paged && m->paged->has_plan() && m->paged->executor().in_pass()) return false;
+  const std::ptrdiff_t next_idx = ps.next_block - m->blocks.data();
+  if (next_idx < 0 || size_t(next_idx) >= m->blocks.size()) return false;
+  if (paged::has_paged_weights(m) && !paged::is_paged_block_dense_resident(m, int(next_idx))) return false;
+  return true;
+}
+
+// Next block after an attention post_norm: a non-body, non-adapted MLP (or Gemma 4's MoE whose parallel MLP runs
+// first on rv.b.x), compatible with norm_add_rmsnorm_split -> ps.res->x_staged.
+bool next_sandwich_mlp_norm(const Pass& ps, int H, int R, const Launch& L, bool fused, const Norm** out_norm,
+                            bool* out_q8) {
+  if (!can_fuse_next_sandwich(ps, R, L, fused)) return false;
+  const flyx_bmodel* m = ps.s->m;
+  const MlpBlock* nf = std::get_if<MlpBlock>(ps.next_block);
+  if (!nf) {
+    const auto* nm = std::get_if<MoeBlock>(ps.next_block);
+    if (!nm || nm->body_only || nm->post_conv || nm->res_query || nm->loop_rank > 0 || nm->lora || nm->mlp < 0)
+      return false;
+    if (paged::has_paged_weights(m) && !paged::is_paged_block_dense_resident(m, nm->mlp)) return false;
+    nf = &block<MlpBlock>(m, nm->mlp);
+    // fused_moe does not check the beside-MLP's dimensions; match fused_mlp's requirement for staged inputs.
+    if (nf->hidden % 64 != 0 || nf->inter % 64 != 0) return false;
+  }
+  if (nf->body_only || nf->lora || nf->hidden != H || !nf->norm.w || (ps.round && nf->paged_cpu_mlp)) return false;
+  const bool q8 = nf->w_gu.q8_inputs();
+  // Single-CTA norm_add_rmsnorm_split serializes put_q8 across ceil(H/512) chunks on 1 SM; for large-H Q8
+  // (H > 2048), kNormCache=16 norm_add + multi-CTA k_rmsnorm_q8 [R, ceil(H/512)] runs faster across SMs.
+  if (q8 && (H > 2048 || H % 32 != 0)) return false;
+  *out_norm = &nf->norm;
+  *out_q8 = q8;
+  return true;
+}
+
+// Next block after an MLP or Gemma 4 MoE post_norm: a non-body, non-adapted fused AttnBlock, compatible with
+// norm_add_rmsnorm_split -> ps.res->normed.
+const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& L, bool fused) {
+  if (!can_fuse_next_sandwich(ps, R, L, fused)) return nullptr;
+  const AttnBlock* na = ps.next_fused_attn;
+  if (!na || na != std::get_if<AttnBlock>(ps.next_block)) return nullptr;
+  if (na->body_only || na->lora || na->hidden != H || !na->norm.w) return nullptr;
+  if (na->w_in.q8_inputs() && (H > 2048 || H % 32 != 0)) return nullptr;
+  return na;
+}
+
+void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
+                   const Launch& L, bool fused, bool add16, float* branch, const float* pli, int ld_pli,
+                   bool norm_staged, const Norm* next_norm, bool next_q8) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
   if (f.body_only) {  // a hyper-connection's body (ABI 61): x mixed already, x = down(silu(gate(x)) * up(x)), no add
@@ -177,8 +232,13 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
   float* const down_y = post ? h : x;
   auto finish = [&] {
     if (branch) rmsnorm(h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, branch, H, R, H, L.st);
-    else if (post && f.per_layer < 0)
-      norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L.st);
+    else if (post && f.per_layer < 0) {
+      if (fused && next_norm)
+        norm_add_rmsnorm_split(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale,
+                               next_norm->w, next_norm->offset, next_norm->eps, R, H, L, next_q8);
+      else
+        norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L.st);
+    }
     if (f.per_layer < 0) return;
     // Gemma 4's E2B / E4B: down's normed output added, then its layer's input gated by the residual (into proj, free
     // past the down GEMM), projected into h, normed and added, the layer times its scalar
@@ -187,12 +247,16 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
     gemm(x, H, f.w_pl_gate, P, H, proj, ld_proj, R, false, L);
     per_layer_gate(proj, ld_proj, pli + size_t(f.per_layer) * P, ld_pli, P, f.act, R, L.st);
     gemm(proj, ld_proj, f.w_pl_proj, H, P, h, H, R, false, L);
-    norm_add(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, L.st);
+    if (fused && next_norm)
+      norm_add_rmsnorm_split(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, next_norm->w,
+                             next_norm->offset, next_norm->eps, R, H, L, next_q8);
+    else
+      norm_add(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, L.st);
   };
   const bool exact_glu = R <= FLYX_MAX_ROWS && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
                          f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
   if (fused) {
-    rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
+    if (!norm_staged) rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
     // The activation in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
     if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed()) {
       Launch gu = L;
@@ -237,6 +301,12 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
     gemm(act, ld_act, f.w_down, H, I, down_y, H, R, !post, L);
     finish();
   }
+}
+}  // namespace
+
+void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
+              const Launch& L, bool fused, bool add16, float* branch, const float* pli, int ld_pli) {
+  mlp_body_impl(x, f, R, h, proj, ld_proj, act, ld_act, L, fused, add16, branch, pli, ld_pli, false, nullptr, false);
 }
 
 // Whether a fused producer may stage 1..16 rows directly into L.scratch (q8 or the three planes, Scratch::plane) for
@@ -867,12 +937,17 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
     embed_tokens(E, sd.mtok + i, own.mcat, 1, st);
     pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : sd.mg, s->ring, Ht, own.mcat + Ht, st);
     gemm(own.mcat, 2 * Ht, b.pre_proj, H, 2 * Ht, own.mx, H, 1, false, L);
+    bool attn_norm_staged = false;
     for (int j = 0; j < b.layers; ++j) {
       const auto& a = block<AttnBlock>(m, b.first_layer + 2 * j);
       const auto& f = block<MlpBlock>(m, b.first_layer + 2 * j + 1);
       const KvBuf& kb = s->kv[size_t(a.kv)];
       const int nh = a.nh, hd = a.hd;
-      norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
+      if (fused && attn_norm_staged)
+        gemm_presplit(a.w_in, a.n_in(), H, own.proj, s->ld_proj, 1, false, L);
+      else
+        norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
+      attn_norm_staged = false;
       attn_prep(own.proj, s->ld_proj, 0, a.q_width(), a.q_width(), a.q_norm.w, nullptr, a.q_norm.offset,
                 a.q_norm.eps, a.theta, a.rot, nh, 0, hd, 1, s->P, kPosPosition, false, own.qbuf, KvRef{}, st, 0,
                 nullptr, 0, a.mrope(), nullptr, nullptr, 0.f, a.rope);
@@ -880,8 +955,21 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
       attention(own.qbuf, kb.staged(), nh, a.nkv, hd, 1, true, 0, a.scale, s->P, nullptr, 0, own.act, nh * hd,
                 own.part, round_splits(hd, a.nkv), L, -1, a.window > 0 ? a.window - 1 : 0);
       gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.h, H, 1, false, L);
-      norm_add(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, 1, H, st);
-      mlp_body(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
+      const bool fuse_mlp = fused && L.scratch && a.post_norm.w && !f.body_only && !f.lora && f.hidden == H &&
+                            f.norm.w && !(f.w_gu.q8_inputs() && (H > 2048 || H % 32 != 0));
+      if (fuse_mlp)
+        norm_add_rmsnorm_split(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr,
+                               f.norm.w, f.norm.offset, f.norm.eps, 1, H, L, f.w_gu.q8_inputs());
+      else
+        norm_add(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, 1, H, st);
+      const AttnBlock* next_a =
+          (j + 1 < b.layers) ? &block<AttnBlock>(m, b.first_layer + 2 * (j + 1)) : nullptr;
+      const bool fuse_next_a = fused && L.scratch && next_a && f.post_norm.w && f.per_layer < 0 && !next_a->body_only &&
+                               !next_a->lora && next_a->hidden == H && next_a->norm.w &&
+                               !(next_a->w_in.q8_inputs() && (H > 2048 || H % 32 != 0));
+      mlp_body_impl(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused, false, nullptr, nullptr, 0,
+                    fuse_mlp, fuse_next_a ? &next_a->norm : nullptr, fuse_next_a && next_a->w_in.q8_inputs());
+      attn_norm_staged = fuse_next_a;
     }
     rmsnorm(own.mx, H, head.norm.w, head.norm.offset, head.norm.eps, own.h, H, 1, H, st);
     gemm(own.h, H, b.post_proj, Ht, H, sd.mg, Ht, 1, false, L);  // the next step's h
@@ -1624,6 +1712,28 @@ void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, boo
   if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, w, w, H, R, ldu, L);
 }
 
+namespace {
+void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, bool split, bool fused) {
+  const RowView& rv = ps.v;
+  const int H = a.hidden, w = a.nh * a.hd;
+  const Launch& L = rv.L;
+  const Norm* next_norm = nullptr;
+  bool next_q8 = false;
+  if (a.post_norm.w && !a.lora && !a.body_only &&
+      next_sandwich_mlp_norm(ps, H, R, L, fused, &next_norm, &next_q8)) {
+    if (split) gemm_presplit(a.w_out, H, w, rv.b.h, H, R, false, L, a.o_b);
+    else gemm(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, L, a.o_b);
+    norm_add_rmsnorm_split(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr,
+                           next_norm->w, next_norm->offset, next_norm->eps, R, H, L, next_q8);
+    ps.res->x_staged = true;
+    ps.res->x_staged_q8 = next_q8;
+    ps.res->x_staged_moe_q8 = false;
+    return;
+  }
+  attn_out_project(rv, a, R, ldu, split);
+}
+}  // namespace
+
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
@@ -1660,12 +1770,16 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     rmsnorm_split(x16_of(rv), H, a.norm.w, a.norm.offset, a.norm.eps, R, H, L, a.w_in.q8_inputs());
     gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
   } else if (fused && ps.res && ps.res->normed == &a && !a.lora) {
-    // the MoE before wrote the norm's 8-bit rows (moe_layer)
+    // the node before wrote the norm's staged rows (moe_layer or sandwich post_norm fusion)
     gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
   } else {
     attn_in_project(rv, a, R, ldu, fused);
   }
-  if (ps.res) ps.res->normed = nullptr;
+  if (ps.res) {
+    ps.res->normed = nullptr;
+    ps.res->x_staged = false;
+    ps.res->x_staged_moe_q8 = false;
+  }
   // A QSA indexer reads the input the projections read: a body's mixed rows (below), else the normed residual,
   // projected here: h, which the generic producer normalizes into, is a prefill pass's qbuf too (state.cpp's slot B),
   // free only until the queries are prepared.
@@ -1682,7 +1796,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                           can_stage_lin(a.w_out, nh * hd, R, L);
     const bool split = (fused && !a.w_out.q8_inputs() && !a.lora) || split_q8;
     attn_round_seq(ps, a, rv.b.proj, rv.ld_proj, rv.b.qbuf, split ? nullptr : rv.b.act, rv.b.part, L, split_q8);
-    attn_out_project(rv, a, R, ldu, split);
+    attn_out_project_fused(ps, a, R, ldu, split, fused);
     return;
   }
   // A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B) preps q alone, over what its source layer wrote
@@ -1945,7 +2059,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     if (a.o_b) add_bias(rv.b.x, H, a.o_b, R, H, st);
     if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, nh * hd, nh * hd, H, R, ldu, L);
   } else {
-    attn_out_project(rv, a, R, ldu, split);
+    attn_out_project_fused(ps, a, R, ldu, split, fused);
   }
 }
 
@@ -1985,6 +2099,8 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
     }
     const bool staged = f.body_only && fused && ps.res && ps.res->x_staged &&
                         ps.res->x_staged_q8 == f.w_gu.q8_inputs() && can_stage_lin(f.w_gu, f.hidden, ps.rows, rv.L);
+    const bool norm_staged =
+        !f.body_only && fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == f.w_gu.q8_inputs();
     if (ps.res) {
       ps.res->x_staged = false;
       ps.res->x_staged_moe_q8 = false;
@@ -2016,9 +2132,17 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
       }
       return;
     }
-    mlp_body(rv.b.x, f, ps.rows, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, rv.L, fused,
-             residual16_pass(ps), nullptr, rv.b.pli, ps.s->m->need.per_layer);
+    const bool has_end_post_norm = f.per_layer >= 0 ? (f.pl_norm.w != nullptr) : (f.post_norm.w != nullptr);
+    const AttnBlock* next_attn = has_end_post_norm ? next_sandwich_attn(ps, f.hidden, ps.rows, rv.L, fused) : nullptr;
+    mlp_body_impl(rv.b.x, f, ps.rows, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, rv.L, fused,
+                  residual16_pass(ps), nullptr, rv.b.pli, ps.s->m->need.per_layer, norm_staged,
+                  next_attn ? &next_attn->norm : nullptr, next_attn && next_attn->w_in.q8_inputs());
+    if (next_attn) ps.res->normed = next_attn;
     return;
+  }
+  if (ps.res) {
+    ps.res->x_staged = false;
+    ps.res->x_staged_moe_q8 = false;
   }
   // The block's own adapters (ABI 43): the gate and up rows take their products before the SwiGLU, so the gate|up GEMM
   // and then the SwiGLU, never the SwiGLU in the GEMM's epilogue.
@@ -3757,9 +3881,13 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // Gemma 4's MLP beside the experts, first: its normed output into post_raw (free: no ShortConv after these
   // experts), its scratch (h, proj, act) theirs after it
   float* const mlp_y = f.mlp >= 0 ? rv.b.post_raw : nullptr;
-  if (mlp_y)
-    mlp_body(const_cast<float*>(cur), block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act,
-             rv.ld_act, L, fused, false, mlp_y);
+  if (mlp_y) {
+    const auto& sm = block<MlpBlock>(s->m, f.mlp);
+    const bool sm_norm_staged = !f.body_only && !f.res_query && f.loop_rank == 0 && cur == rv.b.x && fused &&
+                                x_staged_lin && x_staged_lin_q8 == sm.w_gu.q8_inputs();
+    mlp_body_impl(const_cast<float*>(cur), sm, R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L, fused, false,
+                  mlp_y, nullptr, 0, sm_norm_staged, nullptr, false);
+  }
   const auto* cpu = ps.s->m->cpu_dispatch();
   const ColdWorkItem cold_item{CpuWorkKind::cold_expert, &f, R, !ps.round};
   const ColdWorkPlan cold_plan =
@@ -4699,7 +4827,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     // Gemma 4's: the experts' output (in h: down_out) normed and added to the MLP's, the sum normed and added to x,
     // x then times the layer's scalar
     norm_add(mlp_y, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, st);
-    norm_add(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale, R, H, st);
+    if (const AttnBlock* na = next_sandwich_attn(ps, H, R, L, fused);
+        na && !f.shared_inter && residual == rv.b.x && f.out_norm.w) {
+      norm_add_rmsnorm_split(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale,
+                             na->norm.w, na->norm.offset, na->norm.eps, R, H, L, na->w_in.q8_inputs());
+      ps.res->normed = na;
+    } else {
+      norm_add(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale, R, H, st);
+    }
   }
   if (f.shared_inter && !shared_pass) {
     if (shared_side_active) CK(cudaStreamWaitEvent(st, L.side->join, 0));
