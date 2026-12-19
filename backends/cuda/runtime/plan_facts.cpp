@@ -4,19 +4,60 @@
 // the loaded path's decode counters.  It reads; nothing here changes what runs.
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/offload/q4k_panel.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 
 namespace flyx::cuda {
 namespace {
 // The hybrid's mode now for rounds of `rows` (the online take may choose it per row class: HybridPool::down_mode).
 int hybrid_mode_of(const HybridPool* pool, int rows) { return pool ? (pool->down_mode(rows) ? 2 : 1) : 0; }
+
+Q4KPanelRates cached_q4k_panel_rates(int threads, CpuIsa isa) {
+  static std::mutex mu;
+  static std::map<std::pair<int, int>, Q4KPanelRates> cache;
+  const std::pair<int, int> key{threads, int(isa)};
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (const auto it = cache.find(key); it != cache.end()) return it->second;
+  }
+  const Q4KPanelRates measured = measure_q4k_panel_rates(threads, isa);
+  std::lock_guard<std::mutex> lock(mu);
+  return cache.emplace(key, measured).first->second;
+}
+
+void scan_moe_dtypes(const MoeBlock& moe, bool* has_q4k, bool* has_nvfp4) {
+  auto check_mat = [&](const ExpertMat& mat, ExpertMatPlanes planes) {
+    if (planes.blk_data) {
+      if (mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q4_K) *has_q4k = true;
+    } else if (planes.q && planes.s) {
+      *has_nvfp4 = true;
+    }
+  };
+  if (moe.described_experts) {
+    const PagedExpertLayer& dl = *moe.described_experts;
+    auto check_p = [&](const PagedExpertProjection& p) {
+      check_mat(expert_mat_at(p.layout, p.dtype, p.activations, 1, p.rows), expert_mat_planes(p.layout));
+    };
+    check_p(dl.gate_up);
+    check_p(dl.down);
+    if (moe.separate_gate_up && dl.separate) check_p(dl.up);
+    return;
+  }
+  check_mat(moe.gate_up, ExpertMatPlanes::of(moe.gate_up));
+  check_mat(moe.down, ExpertMatPlanes::of(moe.down));
+  if (moe.separate_gate_up) check_mat(moe.up, ExpertMatPlanes::of(moe.up));
+}
 }  // namespace
 
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
@@ -31,9 +72,9 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   try {
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
     out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
-    // Split-plane CPU cold kernels (cold_q8.cpp) reproduce GPU k_moe_blocks_q8_dp4a bit-for-bit (0 ULP, 32-stream
-    // warp xor-tree) for NVFP4 (under kNvfp4RoundsQ8) and Q8_0 (q8) experts. Report cpu_gpu_order=true only when
-    // every target MoE block in the model uses one of those bit-exact dtypes with exact SiTU/SwiGLU and no biases
+    // Split-plane CPU cold kernels (cold_q8.cpp for NVFP4/Q8_0, q4k_panel.cpp panel_cu32 for Q4_K) reproduce GPU
+    // k_moe_blocks_q8_dp4a bit-for-bit (0 ULP, 32-stream warp xor-tree). Report cpu_gpu_order=true only when every
+    // target MoE block in the model uses one of those bit-exact dtypes with exact SiTU/SwiGLU and no biases
     // (draft-only MTP MoE blocks stay resident as drafter_weights and never run on the cold CPU path, matching
     // nvfp4_expert_file). The per-block rule is cold_layer_caps' CPU_EXACT bit's (ABI 112), so global and per-layer
     // evidence agree.
@@ -45,17 +86,17 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
         draft_moe[size_t(mtp->mlp)] = 1;
       }
     }
-    bool all_moe_bit_exact = false;
+    bool all_moe_bit_exact = out->exact_situ;
     bool any_moe = false;
-    if (out->exact_situ) {
-      all_moe_bit_exact = true;
-      for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
-        if (draft_moe[bi] || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
-        any_moe = true;
-        if (!paged::moe_cold_cpu_bit_exact(std::get<MoeBlock>(m->blocks[bi]), out->rounds)) {
-          all_moe_bit_exact = false;
-          break;
-        }
+    bool has_q4k_moe = false;
+    bool has_nvfp4_moe = false;
+    for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+      if (draft_moe[bi] || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
+      const auto& moe = std::get<MoeBlock>(m->blocks[bi]);
+      any_moe = true;
+      scan_moe_dtypes(moe, &has_q4k_moe, &has_nvfp4_moe);
+      if (all_moe_bit_exact && !paged::moe_cold_cpu_bit_exact(moe, out->rounds)) {
+        all_moe_bit_exact = false;
       }
     }
     out->cpu_gpu_order = any_moe && all_moe_bit_exact;
@@ -84,6 +125,18 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->hybrid_dot[kNvfp4RoundsQ8] = r.exact_q8 * 1e9;
     out->cpu_cold_flops[kNvfp4RoundsVec] = r.exact_vec_gflops * 1e9;
     out->cpu_cold_flops[kNvfp4RoundsQ8] = r.exact_q8_gflops * 1e9;
+    // Calibrate Q4_K 16-row panel CUDA-exact throughput (panel_cu32) when target MoE blocks use Q4_K so the planner
+    // sees the true ~45-51 GB/s panel streaming rate and multi-row GFLOP/s instead of the NVFP4 probe or zero.
+    if (has_q4k_moe && !expert_path_rates_overridden() && out->rounds >= 0 && out->rounds < 3 &&
+        (!has_nvfp4_moe || out->rounds == kNvfp4RoundsMma)) {
+      const CpuIsa widest = cold_fast_isa();
+      const CpuIsa q4k_isa = m->opt.expert_simd >= 512 ? widest
+                             : m->opt.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2)
+                                                         : CpuIsa::scalar;
+      const Q4KPanelRates qr = cached_q4k_panel_rates(out->cold_worker_threads, q4k_isa);
+      if (qr.bw_gbs > 0.0) out->hybrid_dot[out->rounds] = qr.bw_gbs * 1e9;
+      if (qr.gflops > 0.0) out->cpu_cold_flops[out->rounds] = qr.gflops * 1e9;
+    }
     double pg_r1_ovh = 0.0, pg_r1_save = 0.0, pg_m_ovh = 0.0, pg_m_save = 0.0;
     if (paged::read_paged_gather_probe(m, &pg_r1_ovh, &pg_r1_save, &pg_m_ovh, &pg_m_save)) {
       if (pg_r1_ovh > 0.0) out->gather_overhead_ms = pg_r1_ovh;

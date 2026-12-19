@@ -18,10 +18,11 @@
 #include <cstdint>
 #include <vector>
 
-#include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 
 namespace flyx::cuda {
+
+class ColdPool;
 
 constexpr int kQ4KPanelRows = 16;
 constexpr int kQ4KPanelMaxM = 8;
@@ -70,21 +71,32 @@ struct Q4KPanelMatrix {
   const Q4KPanelSB* panel(int p) const { return panels + size_t(p) * size_t(n_sb); }
   size_t packed_bytes() const { return size_t(n_panels) * size_t(n_sb) * sizeof(Q4KPanelSB); }
   size_t raw_bytes() const { return size_t(rows) * size_t(n_sb) * 144; }
+  size_t storage_bytes() const { return storage.size(); }
 };
 
 enum class Q4KPanelIsa { auto_best, scalar, avx2, avx_vnni, avx512, avx512_vnni };
 
 bool q4k_panel_isa_available(Q4KPanelIsa isa);
 Q4KPanelIsa q4k_panel_resolve_isa(Q4KPanelIsa isa);
+Q4KPanelIsa q4k_panel_isa_from_cpu_isa(CpuIsa limit);
 const char* q4k_panel_isa_name(Q4KPanelIsa isa);
 
 // Repack raw GGML block_q4_K matrix [rows, cols] (row-major, cols % 256 == 0) into 16-row panels.
 // Tail rows past `rows` in the last panel are zero-filled.  If `pool` is non-null, repacks panels in parallel.
 Q4KPanelMatrix repack_q4k_panels(const uint8_t* raw_q4k, int rows, int cols, ColdPool* pool = nullptr);
 
+// Repack split-plane FQ4_K matrix [rows, cols] (payload rows of n_sb * 144 B, optional scales rows of n_sb * 4 B
+// holding {uint16_t d, uint16_t dmin} per super-block).  When `scales != nullptr`, reads super-block d/dmin from
+// `scales` (matching GPU moe_dp4a_tile<FQ4_K>); when `scales == nullptr`, reads d/dmin from `payload`.
+Q4KPanelMatrix repack_q4k_panels_split(const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
+                                       size_t scale_stride, int rows, int cols, ColdPool* pool = nullptr);
+
 // Activation quantizers (cols % 256 == 0).  AVX2 matches scalar bit for bit (0 ULP).
 void quantize_q8k(const float* x, Q8KBlock* out, int cols, CpuIsa limit = CpuIsa::avx512);
 void quantize_q8_cuda(const float* x, Q8CudaSB* out, int cols, CpuIsa limit = CpuIsa::avx512);
+// Pack GPU-staged per-32 Q8 activations (q8_a[cols], q8_d[cols / 32]) into Q8CudaSB blocks, computing exact
+// non-contracted half-group sums ds_sum[g] = (d * sum(q[0..15])) + (d * sum(q[16..31])) (0 ULP vs GPU k_moe_stage_q8).
+void pack_q8_cuda_from_staged(const int8_t* q8_a, const float* q8_d, Q8CudaSB* out, int cols);
 
 // Multi-row GEMM over panel range [panel_begin, panel_end) for arbitrary M >= 1 (tiled in chunks of kQ4KPanelMaxM=8).
 // Output layout: Y[m * ld_y + n] for 0 <= m < M and panel_begin * 16 <= n < min(panel_end * 16, W.rows).
@@ -93,15 +105,38 @@ void q4k_panel_gemm_q8k(const Q4KPanelMatrix& W, const Q8KBlock* const* A, int M
 void q4k_panel_gemm_cuda_exact(const Q4KPanelMatrix& W, const Q8CudaSB* const* A, int M, float* Y, int ld_y,
                                int panel_begin, int panel_end, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 
+// HybridPool column-slice projection [c0, c1) against M rows (A[0..M-1]) into out[out_rows[m] * ld_out + c] * gain,
+// 0-ULP bit-identical to GPU FQ4_K across all M >= 1 and all ISAs.  Handles arbitrary [c0, c1) and N % 16 != 0.
+void q4k_panel_project_cuda_exact(const Q4KPanelMatrix& W, const Q8CudaSB* const* A, const int* out_rows, int M,
+                                  float gain, float* out, size_t ld_out, int c0, int c1,
+                                  Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
+// On-the-fly 16-row panel fallback for unregistered split-plane Q4_K slabs (0-ULP identical to pre-repacked panels;
+// uses a stack panel buffer for cols <= 4096 so hot-path visits allocate zero heap memory).
+bool q4k_split_project_cuda_exact(const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
+                                  size_t scale_stride, int rows, int cols, const Q8CudaSB* const* A,
+                                  const int* out_rows, int M, float gain, float* out, size_t ld_out, int c0, int c1,
+                                  Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
+
 // Convenience full-matrix drivers (parallelized across panels via `pool` when non-null).
 void q4k_panel_gemm_q8k_mt(const Q4KPanelMatrix& W, const Q8KBlock* const* A, int M, float* Y, int ld_y,
                            ColdPool* pool = nullptr, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 void q4k_panel_gemm_cuda_exact_mt(const Q4KPanelMatrix& W, const Q8CudaSB* const* A, int M, float* Y, int ld_y,
                                   ColdPool* pool = nullptr, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 
+// Pure-CPU startup calibration for Q4_K 16-row panel CUDA-exact cold experts: cold-DRAM M=1 raw Q4_K streaming
+// bandwidth (GB/s) and L2-resident M=8 compute ceiling (GFLOP/s).
+struct Q4KPanelRates {
+  double bw_gbs = 0.0;
+  double gflops = 0.0;
+};
+Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit = CpuIsa::avx512,
+                                      size_t stream_bytes = size_t(256) << 20);
+
 // Un-repacked row-by-row Q4_K baselines on raw block_q4_K rows (for accuracy oracle & apples-to-apples benchmarking).
 float q4k_unrepacked_q8k_dot_scalar(const uint8_t* raw_row, const Q8KBlock* a, int cols);
 float q4k_unrepacked_cuda_exact_dot_scalar(const uint8_t* raw_row, const Q8CudaSB* a, int cols);
+float q4k_unrepacked_cuda_exact_dot_scalar_split(const uint8_t* payload_row, const uint8_t* scales_row,
+                                                 const Q8CudaSB* a, int cols);
 void q4k_unrepacked_q8k_gemm(const uint8_t* raw_q4k, int rows, int cols, const Q8KBlock* const* A, int M, float* Y,
                              int ld_y, int row_begin, int row_end, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 

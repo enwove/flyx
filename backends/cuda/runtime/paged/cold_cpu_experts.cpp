@@ -5,6 +5,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -13,13 +14,108 @@
 
 namespace flyx::cuda::paged {
 
+int cold_cpu_mat_dtype(const ExpertMat& mat, ExpertMatPlanes planes, int rounds) {
+  if (planes.blk_data) return mat.blk.q8 ? mat.blk.dtype : 0;
+  if (planes.q && planes.s)
+    return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
+  return 0;
+}
+
 namespace {
 void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) {
-  if (!st.workers()) return;
-  st.workers()->clear_planes();
+  auto* pool = st.workers();
+  if (!pool) return;
+  pool->clear_planes();
   tbl.for_each_readable_expert_host_run([&](const uint8_t* base, size_t bytes) {
-    if (base && bytes > 0) st.workers()->register_readable_slab(base, bytes);
+    if (base && bytes > 0) pool->register_readable_slab(base, bytes);
   });
+  if (st.from_test || !st.owner_model) {
+    pool->clear_q4k_panels();
+    return;
+  }
+  const flyx_bmodel* m = st.owner_model;
+  // Prefill (phase 0) runs on GPU without CPU cold experts; keep decode Q4_K panels whose host slabs stay readable
+  // so returning to decode (phase 1) reuses them with zero repacking latency.
+  if (m->paged && m->paged->plan_phase() == 0u) {
+    pool->prune_unreadable_q4k_panels();
+    return;
+  }
+  const auto sync_t0 = std::chrono::steady_clock::now();
+  const size_t prev_count = pool->panel_count();
+  const size_t prev_bytes = pool->panel_bytes();
+  const int rounds = nvfp4_rounds_of(m->opt.kernels);
+  std::vector<HybridPool::Q4KPanelDesc> descs;
+  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
+    const ExpertLayer& el = st.expert_layers[li];
+    if (el.moe_blocks.empty() || el.group_experts <= 0) continue;
+    const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
+    const PagedGroupLayout& lo = el.layout;
+    const auto gu_p = lo.described ? lo.gu_planes : ExpertMatPlanes::of(lo.gu_template);
+    const auto dn_p = lo.described ? lo.dn_planes : ExpertMatPlanes::of(lo.dn_template);
+    const int gu_dt = cold_cpu_mat_dtype(lo.gu_template, gu_p, rounds);
+    const int dn_dt = cold_cpu_mat_dtype(lo.dn_template, dn_p, rounds);
+    int up_dt = 0;
+    if (moe.separate_gate_up && lo.separate) {
+      const auto up_p = lo.described ? lo.up_planes : ExpertMatPlanes::of(lo.up_template);
+      up_dt = cold_cpu_mat_dtype(lo.up_template, up_p, rounds);
+    }
+    const bool want_gu = (gu_dt == FLYX_DT_GGML_Q4_K && moe.hidden > 0 && (moe.hidden % 256) == 0);
+    const bool want_up = (up_dt == FLYX_DT_GGML_Q4_K && moe.hidden > 0 && (moe.hidden % 256) == 0);
+    const bool want_dn = (dn_dt == FLYX_DT_GGML_Q4_K && moe.inter > 0 && (moe.inter % 256) == 0);
+    if (!want_gu && !want_up && !want_dn) continue;
+
+    const int gu_rows = lo.gu_template.N;
+    const int up_rows = lo.up_template.N;
+    const int dn_rows = lo.dn_template.N;
+    const size_t gu_p_row = cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, moe.hidden);
+    const size_t gu_s_row = cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, moe.hidden);
+    const size_t dn_p_row = cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, moe.inter);
+    const size_t dn_s_row = cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, moe.inter);
+
+    auto make_tag = [](int tid, int in_g, uint64_t proj) -> uint64_t {
+      return (uint64_t(uint32_t(tid)) << 32) | (uint64_t(uint32_t(in_g)) << 2) | (proj & 3ull);
+    };
+
+    for (const ExpertGroupEntry& ge : el.groups) {
+      if (ge.tid < 0 || size_t(ge.tid) >= tbl.size()) continue;
+      if (m->paged && is_object_resident(*m->paged, ge.tid)) continue;
+      const ObjectRecord& rec = tbl.get(ge.tid);
+      if (!rec.active || rec.compute_target != FLYX_RES_COMPUTE_CPU || !rec.has_host_backing() ||
+          !rec.has_host_copy() || !rec.is_host_gpu_accessible())
+        continue;
+      const uint8_t* base = rec.host_ptr();
+      if (!base) continue;
+      for (int in_g = 0; in_g < ge.count; ++in_g) {
+        if (want_gu && gu_rows > 0) {
+          const uint8_t* p = base + lo.gu_data_off + size_t(in_g) * lo.gu_data_stride;
+          const uint8_t* s = base + lo.gu_scales_off + size_t(in_g) * lo.gu_scales_stride;
+          if (pool->readable(p, size_t(gu_rows) * gu_p_row) && pool->readable(s, size_t(gu_rows) * gu_s_row)) {
+            descs.push_back({p, s, gu_p_row, gu_s_row, gu_rows, moe.hidden, make_tag(ge.tid, in_g, 0)});
+          }
+        }
+        if (want_up && up_rows > 0) {
+          const uint8_t* p = base + lo.up_data_off + size_t(in_g) * lo.up_data_stride;
+          const uint8_t* s = base + lo.up_scales_off + size_t(in_g) * lo.up_scales_stride;
+          if (pool->readable(p, size_t(up_rows) * gu_p_row) && pool->readable(s, size_t(up_rows) * gu_s_row)) {
+            descs.push_back({p, s, gu_p_row, gu_s_row, up_rows, moe.hidden, make_tag(ge.tid, in_g, 1)});
+          }
+        }
+        if (want_dn && dn_rows > 0) {
+          const uint8_t* p = base + lo.dn_data_off + size_t(in_g) * lo.dn_data_stride;
+          const uint8_t* s = base + lo.dn_scales_off + size_t(in_g) * lo.dn_scales_stride;
+          if (pool->readable(p, size_t(dn_rows) * dn_p_row) && pool->readable(s, size_t(dn_rows) * dn_s_row)) {
+            descs.push_back({p, s, dn_p_row, dn_s_row, dn_rows, moe.inter, make_tag(ge.tid, in_g, 2)});
+          }
+        }
+      }
+    }
+  }
+  pool->sync_q4k_panels(descs);
+  if (m->verbose && (pool->panel_count() != prev_count || pool->panel_bytes() != prev_bytes)) {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sync_t0).count();
+    std::fprintf(stderr, "flyx-cuda: Q4_K cold panels synced: %zu matrices (%.1f MiB pageable) in %.1f ms\n",
+                 pool->panel_count(), double(pool->panel_bytes()) / double(1 << 20), ms);
+  }
 }
 }  // namespace
 
@@ -30,13 +126,6 @@ void sync_hybrid_planes(PagedWeightsState& st, const ObjectTable& tbl) {
   if (!was_paused) pool->quiesce();
   sync_hybrid_planes_quiesced(st, tbl);
   if (!was_paused) pool->resume();
-}
-
-int cold_cpu_mat_dtype(const ExpertMat& mat, ExpertMatPlanes planes, int rounds) {
-  if (planes.blk_data) return mat.blk.q8 ? mat.blk.dtype : 0;
-  if (planes.q && planes.s)
-    return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
-  return 0;
 }
 ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& moe, const PagedGroupLayout& lo,
                                         HybridScratchShape* scratch, int* max_K, int* max_N) {
@@ -85,9 +174,8 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
         scratch->need_f32 = true;
       } else {
         scratch->need_q8 = true;
-        if (dt == FLYX_DT_GGML_Q4_K) scratch->need_f32 = true;
       }
-      if (dt != FLYX_DT_GGML_Q8_0 && dt != FLYX_DT_GGML_NVFP4) {
+      if (dt != FLYX_DT_GGML_Q8_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_Q4_K) {
         scratch->worker_K = std::max(scratch->worker_K, moe.hidden);
       }
     };
@@ -106,7 +194,8 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
     if (max_N) *max_N = std::max(*max_N, lo.dn_template.N);
     if (scratch) {
       scratch->max_down_I = std::max(scratch->max_down_I, moe.inter);
-      if (dn_dt != FLYX_DT_GGML_Q8_0 && dn_dt != FLYX_DT_GGML_NVFP4) {
+      if (dn_dt == FLYX_DT_GGML_Q4_K) scratch->need_down_q4k = true;
+      if (dn_dt != FLYX_DT_GGML_Q8_0 && dn_dt != FLYX_DT_GGML_NVFP4 && dn_dt != FLYX_DT_GGML_Q4_K) {
         scratch->worker_K = std::max(scratch->worker_K, moe.inter);
       }
     }
@@ -178,6 +267,10 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
     if (why) *why = std::string("the CPU workers could not start (") + e.what() + ")";
     return false;
   }
+  pool->set_panel_bytes_callback([m](int64_t delta) {
+    if (delta >= 0) m->pageable_weight_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
+    else m->pageable_weight_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
+  });
   if (!pool->reserve_scratch(scratch_shape)) {
     if (why) *why = "the CPU workers' scratch could not be reserved";
     return false;
@@ -221,7 +314,8 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
 
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds) {
   auto mat_bit_exact = [rounds](const ExpertMat& mat, ExpertMatPlanes planes) -> bool {
-    if (planes.blk_data) return mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q8_0;
+    if (planes.blk_data)
+      return mat.blk.q8 && (mat.blk.dtype == FLYX_DT_GGML_Q8_0 || mat.blk.dtype == FLYX_DT_GGML_Q4_K);
     return planes.q && planes.s && rounds == kNvfp4RoundsQ8;
   };
   const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
@@ -309,7 +403,10 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_res_object* objects, ui
     }
     layers.push_back(o.owner_index);
   }
-  if (layers.empty()) return;
+  if (layers.empty()) {
+    if (PagedWeightsState* st = m->paged_weights.get(); st && st->workers()) st->hybrid_planes_pending = true;
+    return;
+  }
   std::sort(layers.begin(), layers.end());
   layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
   PagedWeightsState* st = m->paged_weights.get();
@@ -332,12 +429,13 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_res_object* objects, ui
   if (m->verbose && n_cold_splits)
     std::fprintf(stderr, "flyx-cuda: routed CPU split for %zu cold layers (%s)\n", layers.size(),
                  op_name ? op_name : "?");
-  const bool started = !st->workers();
   std::string why;
   if (!ensure_paged_hybrid_pool(m, *st, &why)) {
     throw std::runtime_error("the plan hands cold experts to the CPU, but " + why);
   }
-  if (started) st->hybrid_planes_pending = true;
+  // Always re-sync readable slabs and pre-repacked Q4_K panels after load_plan updates compute_target (unchanged
+  // panels are retained in O(N) hash checks with zero repacking).
+  st->hybrid_planes_pending = true;
   for (int p : layers) {
     for (int blk : st->expert_layers[st->phys_to_expert.at(p)].moe_blocks) {
       if (!std::get<MoeBlock>(m->blocks[size_t(blk)]).paged_hybrid_ready) {

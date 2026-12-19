@@ -956,6 +956,11 @@ void expert_path_rates_override_for_test(const PathRates* rates) {
     g_rates_override.reset();
 }
 
+bool expert_path_rates_overridden() {
+  std::lock_guard lock(g_rates_override_mu);
+  return g_rates_override.has_value();
+}
+
 void expert_path_commit_headroom_override_for_test(const std::optional<uint64_t>* headroom) {
   std::lock_guard lock(g_commit_headroom_override_mu);
   if (headroom) {

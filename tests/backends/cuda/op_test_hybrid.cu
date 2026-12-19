@@ -1201,7 +1201,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
     for (size_t i = 0; i < want_slots.size(); ++i) same_slots += (got_slots[i] == want_slots[i]);
     for (size_t i = 0; i < want_out.size(); ++i) same_out += (got_out[i] == want_out[i]);
   } else {
-    const bool need_f32_down = (dtype == FLYX_DT_GGML_Q4_K);
+    const bool need_f32_down = false;
     const auto x_f64 = q8_inputs_f64(x_q8_a, x_q8_d, R, K);
     const SplitHostExperts h_gate{dtype, gate.payload, static_cast<const uint8_t*>(gate.scales),
                                   gate.payload_bytes / E, gate.scale_bytes / E, g_gains.data()};
@@ -1211,13 +1211,17 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
         compute_whole_expert_ref(h_gate, nullptr, h_down, x_f64, ids, E, top_k, H, I, K, beta, lb, need_f32_down);
     std::vector<uint8_t> pair_f32(size_t(M), 0);
     for (int p = 0; p < M; ++p) pair_f32[size_t(p)] = (need_f32_down && got_ids[size_t(p)] < 0) ? 1 : 0;
+    const bool q4k_exact = (dtype == FLYX_DT_GGML_Q4_K);
+    size_t exact_bits_slots = 0, exact_bits_out = 0;
     for (int p = 0; p < M; ++p) {
       const bool gpu_pair = got_ids[size_t(p)] >= 0;
       const auto& slot_vec = pair_f32[size_t(p)] ? refs.slots_f32 : refs.slots_q8;
       for (int h = 0; h < H; ++h) {
         const size_t i = size_t(p) * H + h;
         const RefVal& rv = slot_vec[i];
-        const bool ok_gpu = !gpu_pair || got_slots[i] == want_slots[i];
+        const bool same_bit = std::memcmp(&got_slots[i], &want_slots[i], sizeof(float)) == 0;
+        exact_bits_slots += same_bit;
+        const bool ok_gpu = (!gpu_pair && !q4k_exact) || same_bit;
         same_slots += ok_gpu && std::fabs(double(got_slots[i]) - rv.val) <= rv.tol;
       }
     }
@@ -1225,8 +1229,16 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
       for (int h = 0; h < H; ++h) {
         const size_t i = size_t(r) * H + h;
         const RefVal rv = combine_weighted_ref(refs, pair_f32, ew_h, r, top_k, H, h);
-        same_out += std::fabs(double(got_out[i]) - rv.val) <= rv.tol;
+        const bool same_bit = std::memcmp(&got_out[i], &want_out[i], sizeof(float)) == 0;
+        exact_bits_out += same_bit;
+        same_out += (!q4k_exact || same_bit) && std::fabs(double(got_out[i]) - rv.val) <= rv.tol;
       }
+    }
+    if (q4k_exact) {
+      check(exact_bits_slots == want_slots.size() && exact_bits_out == want_out.size(),
+            "hybrid whole-expert Q4_K R=" + std::to_string(R) + " 0-ULP bit-exact vs GPU FQ4_K (slots " +
+                std::to_string(exact_bits_slots) + "/" + std::to_string(want_slots.size()) + " out " +
+                std::to_string(exact_bits_out) + "/" + std::to_string(want_out.size()) + ")");
     }
   }
   const bool state_ok = got_visit.count > 0 && (expected_late ? got_visit.late != 0 : got_visit.late == 0);
@@ -1691,7 +1703,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
     for (size_t i = 0; i < want_slots.size(); ++i) same_slots += (got_slots[i] == want_slots[i]);
     for (size_t i = 0; i < want_out.size(); ++i) same_out += (got_out[i] == want_out[i]);
   } else {
-    const bool need_f32_down = (dtype == FLYX_DT_GGML_Q4_K);
+    const bool need_f32_down = false;
     const auto x_f64 = q8_inputs_f64(x_q8_a, x_q8_d, R, K);
     const SplitHostExperts h_gate{dtype, gate.payload, static_cast<const uint8_t*>(gate.scales),
                                   gate.payload_bytes / E, gate.scale_bytes / E, g_gains.data()};
@@ -1703,13 +1715,17 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
         compute_whole_expert_ref(h_gate, &h_up, h_down, x_f64, ids, E, top_k, H, I, K, beta, lb, need_f32_down);
     std::vector<uint8_t> pair_f32(size_t(M), 0);
     for (int p = 0; p < M; ++p) pair_f32[size_t(p)] = (need_f32_down && got_ids[size_t(p)] < 0) ? 1 : 0;
+    const bool q4k_exact = (dtype == FLYX_DT_GGML_Q4_K);
+    size_t exact_bits_slots = 0, exact_bits_out = 0;
     for (int p = 0; p < M; ++p) {
       const bool gpu_pair = got_ids[size_t(p)] >= 0;
       const auto& slot_vec = pair_f32[size_t(p)] ? refs.slots_f32 : refs.slots_q8;
       for (int h = 0; h < H; ++h) {
         const size_t i = size_t(p) * H + h;
         const RefVal& rv = slot_vec[i];
-        const bool ok_gpu = !gpu_pair || got_slots[i] == want_slots[i];
+        const bool same_bit = std::memcmp(&got_slots[i], &want_slots[i], sizeof(float)) == 0;
+        exact_bits_slots += same_bit;
+        const bool ok_gpu = (!gpu_pair && !q4k_exact) || same_bit;
         same_slots += ok_gpu && std::fabs(double(got_slots[i]) - rv.val) <= rv.tol;
       }
     }
@@ -1717,8 +1733,16 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
       for (int h = 0; h < H; ++h) {
         const size_t i = size_t(r) * H + h;
         const RefVal rv = combine_weighted_ref(refs, pair_f32, ew_h, r, top_k, H, h);
-        same_out += std::fabs(double(got_out[i]) - rv.val) <= rv.tol;
+        const bool same_bit = std::memcmp(&got_out[i], &want_out[i], sizeof(float)) == 0;
+        exact_bits_out += same_bit;
+        same_out += (!q4k_exact || same_bit) && std::fabs(double(got_out[i]) - rv.val) <= rv.tol;
       }
+    }
+    if (q4k_exact) {
+      check(exact_bits_slots == want_slots.size() && exact_bits_out == want_out.size(),
+            "hybrid whole-expert Q4_K R=" + std::to_string(R) + " 0-ULP bit-exact vs GPU FQ4_K (slots " +
+                std::to_string(exact_bits_slots) + "/" + std::to_string(want_slots.size()) + " out " +
+                std::to_string(exact_bits_out) + "/" + std::to_string(want_out.size()) + ")");
     }
   }
   const bool state_ok = got_visit.count > 0 && (expected_late ? got_visit.late != 0 : got_visit.late == 0);
@@ -1819,7 +1843,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
   const auto want_out = fetch(want_out_d, size_t(R) * H);
-  const bool need_f32_down = (dtype == FLYX_DT_GGML_Q4_K);
+  const bool need_f32_down = false;
   const auto x_f64 = q8_inputs_f64(x_q8_a, x_q8_d, R, K);
   const SplitHostExperts h_gate{dtype, gate.payload, static_cast<const uint8_t*>(gate.scales),
                                 gate.payload_bytes / E, gate.scale_bytes / E, g_gains.data()};

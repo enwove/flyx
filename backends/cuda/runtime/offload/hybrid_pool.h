@@ -1,11 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CPU side of the hybrid cold experts (weight-offload.md).  Worker threads watch the sequences' mailboxes while
 // rounds run: a visit's jobs split into column chunks that the workers take in turn, each computing its columns' raw
-// gate|up (and, whole-expert mode, down) with the fast whole-expert CPU dots (cold_dot.cpp float dots on dequantized
-// inputs, float32 sums in a fixed ascending order: Gate 4, not the GPU's bits), and the worker finishing the last
-// chunk answers with the visit's generation.  The GPU rings a mailbox only once its last generation is answered, so a
-// mailbox never changes under the workers, and it waits a bounded time for each answer before computing the same
-// pairs itself: the workers' speed, their absence or a refusal changes no value, only how much crosses the link.
+// gate|up (and, whole-expert mode, down) using exact 32-stream CUDA-order SIMD on GGML_NVFP4 / Q8_0 (cold_q8.cpp) and
+// 16-row panel Q4_K (q4k_panel.cpp) or float32 dots on IQ* / vec NVFP4 (cold_dot.cpp), and the worker finishing the
+// last chunk answers with the visit's generation.  The GPU rings a mailbox only once its last generation is answered,
+// so a mailbox never changes under the workers, and it waits a bounded time for each answer before computing the same
+// pairs itself: the workers' speed, their absence or a refusal changes no value on bit-exact types, only how much
+// crosses the link.
 #pragma once
 
 #include <algorithm>
@@ -13,14 +14,17 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "backends/cuda/kernels/hybrid_mailbox.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
+#include "backends/cuda/runtime/offload/q4k_panel.h"
 
 namespace flyx::cuda {
 
@@ -37,20 +41,25 @@ inline size_t hybrid_whole_scratch_bytes(int max_I) {
 // Shape of all pageable host scratch held by HybridPool (both Visit slots' input/whole buffers + per-worker row
 // scratch) so load-time pre-sizing and the pool share the exact same sizing formula.
 struct HybridScratchShape {
-  int max_K = 0;          // widest hybrid gate|up hidden width (0: none)
-  bool need_f32 = false;  // any eligible gate|up takes float32 inputs (FLYX_DT_NVFP4 or Q4_K)
-  bool need_q8 = false;   // any eligible gate|up takes 8-bit mailbox inputs
-  int max_down_I = 0;     // widest whole-expert down intermediate width (0: none)
-  int worker_K = 0;       // widest cols passed to cold_split_project (0: Q8_0 / GGML_NVFP4 only)
+  int max_K = 0;            // widest hybrid gate|up hidden width (0: none)
+  bool need_f32 = false;    // any eligible gate|up takes float32 inputs (FLYX_DT_NVFP4)
+  bool need_q8 = false;     // any eligible gate|up takes 8-bit mailbox inputs
+  int max_down_I = 0;       // widest whole-expert down intermediate width (0: none)
+  int worker_K = 0;         // widest cols passed to cold_split_project (0: Q8_0 / GGML_NVFP4 / Q4_K only)
+  bool need_down_q4k = false;  // any eligible whole-expert down is Q4_K (needs act_q8_cuda scratch)
 };
 
 inline size_t hybrid_scratch_bytes(const HybridScratchShape& s, int threads) {
   size_t total = hybrid_whole_scratch_bytes(s.max_down_I);
+  if (s.need_down_q4k && s.max_down_I >= 256) {
+    total += 2 * size_t(kHybridMaxPairs) * size_t(s.max_down_I / 256) * sizeof(Q8CudaSB);
+  }
   if (s.max_K > 0) {
     const size_t rows = size_t(kHybridMaxRows);
     const size_t K = size_t(s.max_K);
-    const size_t per_slot =
-        (s.need_f32 ? rows * K * sizeof(float) : 0) + (s.need_q8 ? rows * size_t(K / 32) * sizeof(ColdQ8) : 0);
+    const size_t per_slot = (s.need_f32 ? rows * K * sizeof(float) : 0) +
+                            (s.need_q8 ? rows * size_t(K / 32) * sizeof(ColdQ8) : 0) +
+                            (s.need_q8 && s.max_K >= 256 ? rows * size_t(K / 256) * sizeof(Q8CudaSB) : 0);
     total += 2 * per_slot;
   }
   if (s.worker_K > 0 && threads > 0) total += size_t(threads) * cold_split_scratch_bytes(s.worker_K);
@@ -85,6 +94,32 @@ class HybridPool {
   void clear_planes();
   void register_readable_slab(const uint8_t* base, size_t bytes);
   bool readable(const void* at, size_t bytes);
+
+  // Pre-repacked 16-row Q4_K panel cache (host-only pageable copies keyed by (payload, scales); never mutates the
+  // pinned source slabs read by GPU DMA / mapped kernels).  Accounting deltas are delivered through
+  // set_panel_bytes_callback so reported pageable host memory tracks exact storage bytes.
+  struct Q4KPanelDesc {
+    const uint8_t* payload = nullptr;
+    const uint8_t* scales = nullptr;
+    size_t payload_stride = 0;
+    size_t scale_stride = 0;
+    int rows = 0;
+    int cols = 0;
+    uint64_t tag = 0;
+  };
+  bool register_q4k_panel(const Q4KPanelDesc& desc) noexcept;
+  bool sync_q4k_panels(const std::vector<Q4KPanelDesc>& descs) noexcept;
+  // Drop only cached panels whose (payload, scales) source slabs are no longer readable (preserves decode panels
+  // across temporary prefill phase transitions where compute_target switches away from CPU without moving slabs).
+  void prune_unreadable_q4k_panels() noexcept;
+  void clear_q4k_panels() noexcept;
+  size_t panel_bytes() const noexcept { return panel_bytes_.load(std::memory_order_acquire); }
+  size_t panel_count() const noexcept { return panel_count_.load(std::memory_order_acquire); }
+  void set_panel_bytes_callback(std::function<void(int64_t)> cb);
+  // Testing: force a specific Q4KPanelIsa (Q4KPanelIsa::auto_best derives from CpuIsa).
+  void set_q4k_isa_override_for_test(Q4KPanelIsa isa) {
+    q4k_isa_override_.store(int(isa), std::memory_order_release);
+  }
   // A sequence's mailbox.  remove returns once no worker uses it.
   void add(HybridMailbox* box);
   void remove(HybridMailbox* box);
@@ -144,14 +179,37 @@ class HybridPool {
     // worker still reads it.
     std::atomic<bool> answered{false};
     // Whole-expert scratch + staged inputs (resized in start() under lead_mu_, reused across visits): gate|up float
-    // outputs, SiTU/SwiGLU float outputs, quantized q8 inputs/activations (for Q8_0 / GGML_NVFP4 / IQ*), and float
-    // inputs (for FLYX_DT_NVFP4 vec rounds and Q4_K).
+    // outputs, SiTU/SwiGLU float outputs, quantized q8 inputs/activations (ColdQ8 for Q8_0 / GGML_NVFP4 / IQ*;
+    // Q8CudaSB for Q4_K 16-row panel SIMD), and float inputs (for FLYX_DT_NVFP4 vec rounds).
     std::vector<float> gu_scratch;
     std::vector<float> act_float;
     std::vector<ColdQ8> act_q8;
+    std::vector<Q8CudaSB> act_q8_cuda;
     std::vector<float> in_float;
     std::vector<ColdQ8> in_q8;
+    std::vector<Q8CudaSB> in_q8_cuda;
+    // Pre-repacked Q4_K panel pointers resolved in start() under lead_mu_ (null -> on-the-fly split fallback).
+    const Q4KPanelMatrix* q4k_gu_panel[kHybridMaxJobs]{};
+    const Q4KPanelMatrix* q4k_up_panel[kHybridMaxJobs]{};
+    const Q4KPanelMatrix* q4k_down_panel[kHybridMaxJobs]{};
   };
+  struct Q4KPanelKey {
+    uintptr_t payload = 0;
+    uintptr_t scales = 0;
+    bool operator==(const Q4KPanelKey& o) const noexcept { return payload == o.payload && scales == o.scales; }
+  };
+  struct Q4KPanelKeyHash {
+    size_t operator()(const Q4KPanelKey& k) const noexcept {
+      return std::hash<uintptr_t>{}(k.payload) ^ (std::hash<uintptr_t>{}(k.scales) * 0x9e3779b97f4a7c15ull);
+    }
+  };
+  struct Q4KPanelEntry {
+    uint64_t tag = 0;
+    Q4KPanelMatrix mat;
+  };
+  const Q4KPanelMatrix* find_q4k_panel_locked(uint64_t payload, uint64_t scales, int rows, int cols) const noexcept;
+  void update_panel_bytes_locked(size_t new_total) noexcept;
+  Q4KPanelIsa active_q4k_isa() const noexcept;
   bool take_chunk(int worker_index);
   bool lead();
   bool start(Box& box, uint32_t bell);  // under lead_mu_
@@ -161,11 +219,16 @@ class HybridPool {
   void wait_current();                  // under lead_mu_
 
   CpuIsa isa_;
+  std::atomic<int> q4k_isa_override_{int(Q4KPanelIsa::auto_best)};
   std::vector<std::vector<uint8_t>> worker_scratch_;
   std::vector<std::thread> workers_;
   std::mutex planes_mu_;
   std::vector<Plane> planes_;
-  std::mutex lead_mu_;  // the leader's: starts a visit; add, remove and quiesce take it too
+  std::mutex lead_mu_;  // the leader's: starts a visit; add, remove, quiesce and panel cache sync take it too
+  std::unordered_map<Q4KPanelKey, std::unique_ptr<Q4KPanelEntry>, Q4KPanelKeyHash> q4k_panels_;
+  std::atomic<size_t> panel_bytes_{0};
+  std::atomic<size_t> panel_count_{0};
+  std::function<void(int64_t)> panel_bytes_cb_;
   std::mutex boxes_mu_;
   std::vector<Box> boxes_;
   size_t next_box_ = 0;

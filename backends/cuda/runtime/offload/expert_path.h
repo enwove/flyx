@@ -151,6 +151,7 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
 // Test hook: when non-null, expert_path_rates returns *rates (with active order/round selection applied) without
 // probing or touching disk.  Pass nullptr to restore normal behavior.
 void expert_path_rates_override_for_test(const PathRates* rates);
+bool expert_path_rates_overridden();
 // Test hook: when non-null, commit_headroom() returns *headroom instead of querying the OS; pass nullptr to restore
 // normal behavior.
 void expert_path_commit_headroom_override_for_test(const std::optional<uint64_t>* headroom);
