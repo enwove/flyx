@@ -223,6 +223,16 @@ void prep_head(const RefModel* M, const flyx_attn_block& B, const flyx_norm& n, 
     flyx::ops::rope_proportional(y, pos, B.theta, B.head_dim, B.rot_dim);
     return;
   }
+  if (B.rope_kind == FLYX_ROPE_INTERLEAVED) {  // adjacent dims as pairs (llama.cpp's GGUF q and k rows)
+    if (has_mrope(B) || flyx::ops::rope_yarn_active(B.yarn) || B.rot_dim < 0 || B.rot_dim > B.head_dim ||
+        B.rot_dim % 2 || B.v_from_k || B.has_indexer)  // the CUDA backend's limits too (its indexer's rows as stored)
+      throw std::runtime_error(
+          "interleaved rotary: 3D, with YaRN, v from k, an indexer or over more dims than the head's");
+    if (w) flyx::ops::rmsnorm(x, w, B.head_dim, n.eps, n.offset, y);
+    else if (y != x) std::copy(x, x + B.head_dim, y);
+    flyx::ops::rope_interleaved(y, pos, B.theta, B.rot_dim);
+    return;
+  }
   if (B.rope_kind != FLYX_ROPE_PLAIN) throw std::runtime_error("unknown rotary kind");
   if (pos_3d && has_mrope(B)) {
     flyx::ops::prep_head_3d(x, w, B.head_dim, n.eps, n.offset, pos_3d[0], pos_3d[1], pos_3d[2], B.theta, B.rot_dim,
@@ -339,7 +349,9 @@ void reset_state(RefSeq* s) {
 double embed_scale(const flyx_embed_block& e) { return e.scale > 0.f ? double(e.scale) : 1.0; }
 
 // residual16: a target pass whose residual is bf16 (residual_add), where an injected row is stored so too.
-void embed_rows(RefSeq* s, const flyx_embed_block& e, const int32_t* ids, int n, Vec* x, bool residual16 = false) {
+// raw: the table's rows without the block's norm (a DFlash drafter's of a target with a normed embedding, ABI 133).
+void embed_rows(RefSeq* s, const flyx_embed_block& e, const int32_t* ids, int n, Vec* x, bool residual16 = false,
+                bool raw = false) {
   const auto* E = s->m->w(e.table);
   const int H = e.hidden;
   x->assign(size_t(n) * H, 0.0);
@@ -352,7 +364,7 @@ void embed_rows(RefSeq* s, const flyx_embed_block& e, const int32_t* ids, int n,
     } else {
       const double scale = embed_scale(e);
       for (int c = 0; c < H; ++c) row[c] = load(E, size_t(ids[r]) * H + c) * scale;
-      if (e.has_norm) norm(s->m, e.norm, row, H, row);
+      if (e.has_norm && !raw) norm(s->m, e.norm, row, H, row);
     }
   }
 }
@@ -580,10 +592,28 @@ void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
   }
 }
 
-// Where head hh's q rows and its gate's rows start in a q projection (flyx_gate_layout).
+// Where head hh's q rows and its gate's rows start in a q projection (flyx_gate_layout; q_proj's for
+// FLYX_GATE_SEPARATE, as FLYX_GATE_AFTER_Q).
 int q_at(const flyx_attn_block& B, int hh) { return (B.gate == FLYX_GATE_PER_HEAD ? 2 * hh : hh) * B.head_dim; }
 int gate_at(const flyx_attn_block& B, int hh) {
   return (B.gate == FLYX_GATE_PER_HEAD ? 2 * hh + 1 : B.n_heads + hh) * B.head_dim;
+}
+
+// R rows' q projection of h and, with an output gate, the gate's: a row's q and gate rows where q_at and gate_at
+// read them (FLYX_GATE_SEPARATE: q's weight's rows, then the gate weight's).
+void q_proj(const RefModel* M, const flyx_attn_block& B, const double* h, int R, double* qg, int gemm_rows) {
+  const int H = B.hidden, q = B.n_heads * B.head_dim;
+  if (B.gate != FLYX_GATE_SEPARATE) {
+    lin(M, B.q, h, R, H, (B.gate ? 2 : 1) * q, qg, gemm_rows);
+    return;
+  }
+  Vec qs(size_t(R) * q), gs(size_t(R) * q);
+  lin(M, B.q, h, R, H, q, qs.data(), gemm_rows);
+  lin(M, B.gate_w, h, R, H, q, gs.data(), gemm_rows);
+  for (int r = 0; r < R; ++r) {
+    std::copy_n(&qs[size_t(r) * q], q, qg + size_t(r) * 2 * q);
+    std::copy_n(&gs[size_t(r) * q], q, qg + size_t(r) * 2 * q + q);
+  }
 }
 
 // Retain raw keys and their RoPE coordinates. Pool before normalization and rotate at each group's first token.
@@ -625,7 +655,7 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
   Vec h(size_t(R) * H), qg(size_t(R) * qw), k(size_t(R) * nkv * hd), v(size_t(R) * nkv * hd);
   if (B.body_only) h = s->x;
   else for (int r = 0; r < R; ++r) norm(M, B.norm, &s->x[size_t(r) * H], H, &h[size_t(r) * H]);
-  lin(M, B.q, h.data(), R, H, qw, qg.data(), R);
+  q_proj(M, B, h.data(), R, qg.data(), R);
   if (!B.kv_shared) lin(M, B.k, h.data(), R, H, nkv * hd, k.data(), R);
   if (!B.kv_shared && !B.v_from_k) lin(M, B.v, h.data(), R, H, nkv * hd, v.data(), R);
   lora(M, B.lora[FLYX_LIN_Q], h.data(), R, H, qw, qg.data());  // q's and the gate's rows, the weight's layout (open)
@@ -1074,14 +1104,22 @@ void count_token(RefSeq* s, int32_t t) {
   ++s->counts[size_t(t)];
 }
 
+// The head's logit scale (ABI 133; 0: 1), then its softcap (ABI 45), in place.
+void scale_and_cap(const flyx_head_block& B, double* logits, int V) {
+  const double scale = B.logit_scale > 0.f ? double(B.logit_scale) : 1.0;
+  for (int v = 0; v < V; ++v) {
+    logits[v] *= scale;
+    if (B.softcap > 0.f) logits[v] = softcap(logits[v], double(B.softcap));
+  }
+}
+
 // Evaluate a single post-norm pre-head hidden vector through the output head and sampler.
 int32_t head_sample_one(RefSeq* s, const flyx_head_block& B, const double* hn, int dst_row, int64_t sample_pos) {
   const int H = B.hidden, V = B.vocab_out > 0 ? B.vocab_out : B.vocab;
   Vec logits(V);
   lin(s->m, B.w, hn, 1, H, V, logits.data(), 1);
   lora(s->m, B.lora, hn, 1, H, V, logits.data());  // the head's adapter (ABI 92), before the softcap
-  if (B.softcap > 0.f)
-    for (int v = 0; v < V; ++v) logits[size_t(v)] = softcap(logits[size_t(v)], double(B.softcap));
+  scale_and_cap(B, logits.data(), V);
   if (s->head_logits.size() < size_t(dst_row + 1) * V) s->head_logits.resize(size_t(dst_row + 1) * V);
   std::copy(logits.begin(), logits.end(), s->head_logits.begin() + ptrdiff_t(dst_row) * V);
   std::vector<int> counts;
@@ -1105,8 +1143,7 @@ void head_rows(RefSeq* s, const flyx_head_block& B, int r0, int r1, bool round) 
     norm(s->m, B.norm, &s->x[size_t(r) * H], H, hn.data());
     lin(s->m, B.w, hn.data(), 1, H, V, logits.data(), r1 - r0);
     lora(s->m, B.lora, hn.data(), 1, H, V, logits.data());
-    if (B.softcap > 0.f)
-      for (int v = 0; v < V; ++v) logits[size_t(v)] = softcap(logits[size_t(v)], double(B.softcap));
+    scale_and_cap(B, logits.data(), V);
     if (s->head_logits.size() < size_t(r + 1) * V) s->head_logits.resize(size_t(r + 1) * V);
     std::copy(logits.begin(), logits.end(), s->head_logits.begin() + ptrdiff_t(r) * V);
     if (round && r > 0 && !counts.empty()) ++counts[size_t(s->drafts[size_t(r) - 1])];
@@ -1292,7 +1329,7 @@ void draft_block(RefSeq* s, const flyx_dflash2_block& d, int width) {
   std::vector<int32_t> ids(B, d.mask_token);
   ids[0] = s->anchor;
   Vec x;
-  embed_rows(s, M->block(d.embed).embed, ids.data(), B, &x);
+  embed_rows(s, M->block(d.embed).embed, ids.data(), B, &x, false, d.embed_raw != 0);
   for (int j = 0; j < d.layers; ++j)
     block_layer(M, d, dlayer(M, d, j), s->K[size_t(d.kv)][size_t(j)], s->V[size_t(d.kv)][size_t(j)], ctx, B,
                 d.causal != 0, x);
@@ -1588,7 +1625,7 @@ void mtp_qkv(RefSeq* s, const flyx_attn_block& A, const double* x, int pos, doub
     std::copy(&v[size_t(j) * hd], &v[size_t(j) * hd] + hd, &mV[(size_t(pos) * nkv + j) * hd]);
   }
   if (!q) return;
-  lin(M, A.q, h.data(), 1, H, qw, qg.data(), gemm_rows);
+  q_proj(M, A, h.data(), 1, qg.data(), gemm_rows);
   for (int hh = 0; hh < nh; ++hh) {
     prep_head(M, A, A.q_norm, &qg[size_t(q_at(A, hh))], rope_pos, &q[size_t(hh) * hd], pos_3d);
     if (A.gate) std::copy_n(&qg[size_t(gate_at(A, hh))], hd, gate + size_t(hh) * hd);
@@ -2315,6 +2352,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         } else if (b.kind == FLYX_BLOCK_VISION_MERGE) {
           mark(b.vision_merge.fc1);
           mark(b.vision_merge.fc2);
+          if (b.vision_merge.fc2_out > 0) mark(b.vision_merge.fc3);
         }
       }
     }
@@ -2626,6 +2664,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
             if (desc->weights[w].t->dtype != FLYX_DT_BF16)
               for (size_t e = 0; e < numel(w); ++e) data(w)[e] = flyx::ops::round_bf16(data(w)[e]);
         }
+        if (k == FLYX_BLOCK_ATTN && (l[FLYX_LIN_Q].rank || l[FLYX_LIN_K].rank) &&
+            (b.attn.gate == FLYX_GATE_SEPARATE || b.attn.rope_kind == FLYX_ROPE_INTERLEAVED))
+          throw std::runtime_error(blk + ": an adapter on q or k beside a gate weight of its own or interleaved "
+                                   "rotary");
         if (k == FLYX_BLOCK_ATTN && b.attn.gate != FLYX_GATE_NONE && l[FLYX_LIN_Q].rank) {
           const flyx_attn_block& A = b.attn;
           if (A.lora_gate != FLYX_GATE_AFTER_Q && A.lora_gate != FLYX_GATE_PER_HEAD)
@@ -2788,6 +2830,13 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
       }
       if (k == FLYX_BLOCK_VIT_ATTN && !flyx::ops::vision_rope_supported(block.vit_attn.rope_mode, has_class))
         return fail("vision program: unsupported attention rotary mode");
+      if (k == FLYX_BLOCK_VIT_ATTN && (block.vit_attn.window < 0 || (block.vit_attn.window > 0 && has_class)))
+        return fail("vision program: attention windows of no patches or beside class rows");
+      if (k == FLYX_BLOCK_VISION_MERGE &&
+          (block.vision_merge.fc2_out < 0 ||
+           (block.vision_merge.fc2_out > 0 &&
+            (block.vision_merge.fc1 < 0 || block.vision_merge.fc2 < 0 || block.vision_merge.fc3 < 0))))
+        return fail("vision program: a projector's third linear without its first two");
       if (k < FLYX_BLOCK_VISION_STEM || k > FLYX_BLOCK_VISION_MERGE)
         return fail("vision program: non-vision block kind " + std::to_string(k));
     }
@@ -2990,13 +3039,16 @@ void run_vision_stem(const RefModel* M, const flyx_vision_stem_block& B, const f
       const size_t idx = size_t(r % pos_rows) * H;
       for (int c = 0; c < H; ++c) vs->x[size_t(r) * H + c] += pos[idx + c];
     }
-  } else if ((B.pos_mode == FLYX_VPOS_BILINEAR_2D || B.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL) && B.pos_w >= 0) {
+  } else if ((B.pos_mode == FLYX_VPOS_BILINEAR_2D || B.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL ||
+              B.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO) &&
+             B.pos_w >= 0) {
     const Vec& pos = M->vec(B.pos_w);
     if (B.pos_grid_h <= 0 || B.pos_grid_w <= 0 ||
         size_t(B.pos_grid_h) * size_t(B.pos_grid_w) * size_t(H) > pos.size())
       throw std::runtime_error("vision_stem: pos_grid_h * pos_grid_w exceeds pos_w rows");
-    vision_pos_embed_bilinear_add(vs->x.data(), pos.data(), B.pos_grid_h, B.pos_grid_w, H,
-                                  vs->grid_thw, vs->n_grids, B.merge_size, B.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL);
+    vision_pos_embed_bilinear_add(vs->x.data(), pos.data(), B.pos_grid_h, B.pos_grid_w, H, vs->grid_thw, vs->n_grids,
+                                  B.merge_size, B.pos_mode != FLYX_VPOS_BILINEAR_2D,
+                                  B.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO);
   }
   if (B.cls_token >= 0) {
     vs->class_segments = vision_class_segments(*in);
@@ -3088,12 +3140,30 @@ void run_vit_attn(const RefModel* M, const flyx_vit_attn_block& B, VisionState* 
     if (cu[i] < 0 || cu[i] > N || (i > 0 && cu[i] < cu[i - 1]))
       throw std::runtime_error("vit_attn: cu_seqlens out of range or non-monotonic");
   }
-  for (int seg = 0; seg < n_segs; ++seg) {
-    const int s0 = cu[seg], s1 = cu[seg + 1];
-    for (int r = s0; r < s1; ++r)
-      for (int hh = 0; hh < nh; ++hh)
-        attend_range(&Q[(size_t(r) * nh + hh) * hd], K.data(), V.data(), s0, s1, nh, hd, hh, scale,
-                     &out[(size_t(r) * nh + hh) * hd]);
+  if (B.window > 0) {  // each window's rows gathered, attending among themselves, then put back
+    if (!vs->class_segments.empty()) throw std::runtime_error("vit_attn: windows beside class rows");
+    std::vector<int32_t> order, bounds;
+    vision_window_order(vs->grid_thw, vs->n_grids, B.merge_size, B.window, &order, &bounds);
+    if (int(order.size()) != N) throw std::runtime_error("vit_attn: grid_thw patch count mismatch");
+    Vec q(size_t(N) * proj_w), k(size_t(N) * proj_w), v(size_t(N) * proj_w), o(size_t(N) * proj_w);
+    for (int i = 0; i < N; ++i)
+      for (auto [from, to] : {std::pair{&Q, &q}, {&K, &k}, {&V, &v}})
+        std::copy_n(&(*from)[size_t(order[size_t(i)]) * proj_w], proj_w, &(*to)[size_t(i) * proj_w]);
+    for (size_t w = 0; w + 1 < bounds.size(); ++w)
+      for (int r = bounds[w]; r < bounds[w + 1]; ++r)
+        for (int hh = 0; hh < nh; ++hh)
+          attend_range(&q[(size_t(r) * nh + hh) * hd], k.data(), v.data(), bounds[w], bounds[w + 1], nh, hd, hh, scale,
+                       &o[(size_t(r) * nh + hh) * hd]);
+    for (int i = 0; i < N; ++i)
+      std::copy_n(&o[size_t(i) * proj_w], proj_w, &out[size_t(order[size_t(i)]) * proj_w]);
+  } else {
+    for (int seg = 0; seg < n_segs; ++seg) {
+      const int s0 = cu[seg], s1 = cu[seg + 1];
+      for (int r = s0; r < s1; ++r)
+        for (int hh = 0; hh < nh; ++hh)
+          attend_range(&Q[(size_t(r) * nh + hh) * hd], K.data(), V.data(), s0, s1, nh, hd, hh, scale,
+                       &out[(size_t(r) * nh + hh) * hd]);
+    }
   }
   Vec y(size_t(N) * H);
   lin(M, B.o, out.data(), N, proj_w, H, y.data(), N);
@@ -3158,6 +3228,12 @@ void run_vision_merge(const RefModel* M, const flyx_vision_merge_block& B, Visio
     out_rows = N / group;
     merged_dim = H * group;
     cur = std::move(vs->x);  // already contiguous in spatial-merge order!
+  } else if (B.merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE) {
+    if (N % group != 0) throw std::runtime_error("vision_merge: patch count not divisible by merge_size^2");
+    out_rows = N / group;
+    merged_dim = H * group;
+    cur.resize(size_t(out_rows) * merged_dim);
+    vision_interleave_blocks(vs->x.data(), out_rows, group, H, cur.data());
   } else if (B.merge_mode == FLYX_VMERGE_AVG_POOL_2D) {
     if (N % group != 0) throw std::runtime_error("vision_merge: patch count not divisible by merge_size^2");
     out_rows = N / group;
@@ -3174,16 +3250,26 @@ void run_vision_merge(const RefModel* M, const flyx_vision_merge_block& B, Visio
       std::copy(tmp.begin(), tmp.end(), &cur[size_t(r) * merged_dim]);
     }
   }
-  const bool has_fc1 = B.fc1 >= 0, has_fc2 = B.fc2 >= 0;
+  const bool has_fc1 = B.fc1 >= 0, has_fc2 = B.fc2 >= 0, third = B.fc2_out > 0;
+  if (third && !(has_fc1 && has_fc2 && B.fc3 >= 0))
+    throw std::runtime_error("vision_merge: a third linear without its first two");
   Vec proj;
   if (has_fc1 && has_fc2) {
     Vec mid(size_t(out_rows) * B.fc1_out);
     lin(M, B.fc1, cur.data(), out_rows, merged_dim, B.fc1_out, mid.data(), out_rows);
     if (B.fc1_b >= 0) add_bias(mid.data(), B.fc1_out, M->vec(B.fc1_b).data(), out_rows, B.fc1_out);
     for (double& v : mid) v = vact(v, B.act);
-    proj.resize(size_t(out_rows) * B.out_hidden);
-    lin(M, B.fc2, mid.data(), out_rows, B.fc1_out, B.out_hidden, proj.data(), out_rows);
-    if (B.fc2_b >= 0) add_bias(proj.data(), B.out_hidden, M->vec(B.fc2_b).data(), out_rows, B.out_hidden);
+    const int fc2_out = third ? B.fc2_out : B.out_hidden;  // a third linear after it: fc2's own width
+    proj.resize(size_t(out_rows) * fc2_out);
+    lin(M, B.fc2, mid.data(), out_rows, B.fc1_out, fc2_out, proj.data(), out_rows);
+    if (B.fc2_b >= 0) add_bias(proj.data(), fc2_out, M->vec(B.fc2_b).data(), out_rows, fc2_out);
+    if (third) {  // out = out_norm(fc3(act2(fc2(...))))
+      for (double& v : proj) v = vact(v, B.act2);
+      Vec out(size_t(out_rows) * B.out_hidden);
+      lin(M, B.fc3, proj.data(), out_rows, fc2_out, B.out_hidden, out.data(), out_rows);
+      if (B.fc3_b >= 0) add_bias(out.data(), B.out_hidden, M->vec(B.fc3_b).data(), out_rows, B.out_hidden);
+      proj = std::move(out);
+    }
   } else if (has_fc2) {
     proj.resize(size_t(out_rows) * B.out_hidden);
     lin(M, B.fc2, cur.data(), out_rows, merged_dim, B.out_hidden, proj.data(), out_rows);
@@ -3194,6 +3280,13 @@ void run_vision_merge(const RefModel* M, const flyx_vision_merge_block& B, Visio
     if (B.fc1_b >= 0) add_bias(proj.data(), B.out_hidden, M->vec(B.fc1_b).data(), out_rows, B.out_hidden);
   } else {
     proj = std::move(cur);
+  }
+  if (third && (B.out_norm.w >= 0 || B.out_norm.b >= 0)) {
+    Vec tmp(static_cast<size_t>(B.out_hidden));
+    for (int r = 0; r < out_rows; ++r) {
+      vnorm(M, B.out_norm, &proj[size_t(r) * B.out_hidden], B.out_hidden, tmp.data());
+      std::copy(tmp.begin(), tmp.end(), &proj[size_t(r) * B.out_hidden]);
+    }
   }
   vs->rows = out_rows;
   vs->width = B.out_hidden;

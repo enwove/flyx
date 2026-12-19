@@ -16,6 +16,16 @@ namespace flyx::models::vision {
 // when downsampling, matching PIL/PyTorch BICUBIC resampling) on RGB888 images.
 // Returns float32 RGB in [0, 255] of size [dst_h * dst_w * 3].
 std::vector<float> resize_bicubic_rgb(const uint8_t* src, int sw, int sh, int dw, int dh, bool byte_output = false);
+// The same with the Lanczos kernel of three lobes (PIL's LANCZOS: sinc(x) sinc(x / 3) for |x| < 3).
+std::vector<float> resize_lanczos_rgb(const uint8_t* src, int sw, int sh, int dw, int dh, bool byte_output = false);
+
+// Muse Glimmer's grid of factor x factor pixel cells for an h x w image (Hugging Face's MuseGlimmerImageProcessor
+// smart_resize, factor = patch_size * merge_size), at most max_tokens cells: the image's size in cells, scaled down to
+// max_tokens where it is more at the same aspect ratio; each side rounded down or up, of the four grids the one of at
+// most max_tokens cells whose aspect ratio is nearest the image's.  Two as near (a nearly square image between two
+// square grids): the first in the order smart_resize meets them (CPython's set order of the candidate pairs), as it
+// keeps.
+bool muse_glimmer_grid(int h, int w, int factor, int max_tokens, int* cells_h, int* cells_w, std::string* err);
 
 // Qwen-VL / Qwen3.5 / Qwen3.8 aspect-preserving smart resize: rounds dimensions
 // to multiples of `factor` (= patch_size * merge_size) while keeping total pixels
@@ -53,6 +63,31 @@ class Qwen35VisionAdapter final : public interfaces::VisionAdapter {
 
  private:
   Qwen35VisionParams p_;
+};
+
+struct MuseGlimmerVisionParams {
+  int patch_size = 14, merge_size = 2, out_hidden = 0;
+  int max_tokens = 4096;  // the most image tokens (merged patches) an image takes
+  int32_t patch_token = -1, start_token = -1, end_token = -1;  // <|patch|>, <|image_start|>, <|image_end|>
+  std::array<float, 3> mean{0.5f, 0.5f, 0.5f}, std{0.5f, 0.5f, 0.5f};
+};
+
+// VisionAdapter for Muse Glimmer: the grid muse_glimmer_grid picks, a Lanczos resample to it (8-bit), patches in
+// spatial-merge order, each its two frames [t=0: c, ph, pw | t=1: the same]; the template's <|patch|> becomes
+// <|image_start|>, a <|patch|> for each merged patch (its embedding) and <|image_end|>; 1D positions.
+class MuseGlimmerVisionAdapter final : public interfaces::VisionAdapter {
+ public:
+  explicit MuseGlimmerVisionAdapter(MuseGlimmerVisionParams params) : p_(params) {}
+  const char* name() const override { return "muse_glimmer_vit"; }
+  int32_t placeholder_token() const override { return p_.patch_token; }
+  int32_t out_hidden() const override { return p_.out_hidden; }
+  bool preprocess(const interfaces::RgbImage& img, int max_tokens_budget, interfaces::PreparedMedia* out,
+                  std::string* err) const override;
+  interfaces::PromptPositions build_positions(std::span<const int32_t>, std::span<const interfaces::MediaSpan>)
+      const override { return {}; }
+
+ private:
+  MuseGlimmerVisionParams p_;
 };
 
 struct Inkling2VisionParams {

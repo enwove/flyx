@@ -129,7 +129,7 @@ void head_rows(const BatchPass& bp, const HeadBlock& h) {
   const int V = h.vocab;
   cudaStream_t st = v.L.st;
   head_logits(h, v, 0, bp.rows, m->opt.kernels, false, m->opt.fusion);
-  if (h.softcap > 0.f) softcap_rows(v.logits, V, V, bp.rows, h.softcap, st);
+  if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(v.logits, V, V, bp.rows, h.softcap, st, h.logit_scale);
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;
@@ -288,7 +288,7 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
       flyx_seq* s = bp.seq[members[off + g]].s;
       build_rows(s->P, nullptr, b.mask_token, df.dtok + g * B, B, st);
     }
-    embed_block_rows(E, df.dtok, df.dh, df.dx, H, R, st);
+    embed_block_rows(E, df.dtok, df.dh, df.dx, H, R, st, b.embed_raw);
     bool final_norm_done = false;
     for (int j = 0; j < b.layers(); ++j) {
       const auto& l = block<DFlashLayer>(m, b.first_layer + j);

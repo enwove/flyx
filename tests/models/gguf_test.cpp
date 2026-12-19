@@ -247,6 +247,7 @@ void same_model(const std::string& canonical, const std::string& gguf, double to
         c.same(x.head.w == da.blocks[0].embed.table, y.head.w == db.blocks[0].embed.table, "tied head");
         c.whole(x.head.w, y.head.w, "head");
         c.same(x.head.softcap, y.head.softcap, "softcap");
+        c.same(x.head.logit_scale, y.head.logit_scale, "logit scale");
         c.same(x.head.vocab_out, y.head.vocab_out, "vocabulary out");
         break;
       case FLYX_BLOCK_ATTN: attention(c, x.attn, y.attn); break;
