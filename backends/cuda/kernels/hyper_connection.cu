@@ -7,6 +7,7 @@
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/norm.cuh"
+#include <cooperative_groups.h>
 
 namespace flyx::cuda {
 namespace {
@@ -596,24 +597,80 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// 2-CTA cluster Q8 epilogue for 16-column k_hc_up_mix_q8 (sm_90+): each CTA holds 16 consecutive outputs of a
+// 32-element Q8 group (rank 0: lanes 0..15, rank 1: lanes 16..31).  Both CTAs reduce their 16-lane max into s_max,
+// exchange the single peer max across DSMEM, and write identical q8 / q8_d / q8_sums to 32-lane put_q8 (0-ULP).
+__device__ __forceinline__ void hc_up_mix_cluster_q8(float v, int nb, int r0, const Out& o, const Out& moe_o,
+                                                     float* s_max) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+  (void)v;
+  (void)nb;
+  (void)r0;
+  (void)o;
+  (void)moe_o;
+  (void)s_max;
+  __trap();
+#else
+  namespace cg = cooperative_groups;
+  cg::cluster_group cluster = cg::this_cluster();
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  float m_half = 0.f;
+  if (warp < nb) {
+    m_half = lane < 16 ? fabsf(v) : 0.f;
+#pragma unroll
+    for (int s = 8; s; s >>= 1) m_half = fmaxf(m_half, __shfl_xor_sync(0xffffffffu, m_half, s));
+    if (lane == 0) s_max[warp] = m_half;
+  }
+  cluster.sync();
+  if (warp < nb) {
+    const unsigned rank = static_cast<unsigned>(blockIdx.x) & 1u;
+    const float m_peer = *cluster.map_shared_rank(&s_max[warp], rank ^ 1u);
+    const float dg = fmaxf(m_half, m_peer) / 127.f;
+    const int p = lane < 16 ? q8_of(v, dg) : 0;
+    int s16 = p;
+#pragma unroll
+    for (int s = 8; s; s >>= 1) s16 += __shfl_xor_sync(0xffffffffu, s16, s);
+    if (lane < 16) {
+      const int r = r0 + warp;
+      const int grp = int(blockIdx.x) >> 1;
+      const int at = (int(rank) << 4) | lane;
+      const bool first16 = (lane == 0);
+      const bool first = (rank == 0u && lane == 0);
+      if (o.q8) q8_store<false>(o, r, grp, at, p, dg, s16, first16, first);
+      if (moe_o.q8) q8_store<true>(moe_o, r, grp, at, p, dg, s16, first16, first);
+    }
+  }
+  cluster.sync();
+#endif
+}
+
 // Q8_0 up-projection fused with sigmoid stream mix + optional next-layer staging (rank % 32 == 0).
-// NW warps (16 or 32) cover 32 output columns i = blockIdx.x * 32 .. +31 across up to RB rows per blockIdx.y.
-// Within each warp, 4 8-lane sub-warps cover up to 4 streams simultaneously with coalesced 128-byte uint4 loads,
-// preloading the first two slices (b = 0 and b = 4, all 256 bytes of rank = 256) before pdl_wait() and pipelining
-// subsequent slices across the RB rows in registers.  For SINGLE_C (streams <= 4), sub-warps stage the warp-reduced
-// gains into padded shared memory (stride 33, bank-conflict-free) so warps 0..nb-1 load hc_norm coalesced across
-// all 32 lanes, evaluate the sigmoid mix in parallel, and write x plus linear/MoE Q8 staging (strictly R-independent,
-// Gate 4).
-template <int RB, bool SINGLE_C = false, int NW = 32>
+// NW warps (16 or 32) cover COLS (16 or 32) output columns i = blockIdx.x * COLS .. +(COLS - 1) across up to RB
+// rows (up to 8) per blockIdx.y.  For rows <= 4, COLS = 16 and NW = 16 (512 threads/CTA, 2 CTAs/SM, H / 16 CTAs)
+// assigns 1 col/warp with full rank <= 256 weight preload before pdl_wait(); when Q8 staging is requested on sm_90+,
+// CLUSTER_Q8 pairs adjacent 16-column CTAs into a 2-CTA cluster for bit-exact 32-element Q8 quantization.  For
+// rows >= 5 (and pre-sm_90 Q8-staged rounds), COLS = 32 keeps 32-column CTAs with RB up to 8.  Within each warp,
+// 4 8-lane sub-warps cover up to 4 streams simultaneously with coalesced 128-byte uint4 loads, preloading b = 0 and
+// b = 4 before pdl_wait() and pipelining subsequent slices across the RB rows in registers.  For SINGLE_C (streams <=
+// 4), sub-warps stage warp-reduced gains into padded shared memory (stride COLS + 1, bank-conflict-free) so warps
+// 0..nb-1 load hc_norm coalesced, evaluate the sigmoid mix in parallel, and write x plus linear/MoE Q8 staging
+// (strictly R-independent, Gate 4).
+template <int RB, bool SINGLE_C = false, int NW = 16, int COLS = 16, bool CLUSTER_Q8 = false>
 __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
     k_hc_up_mix_q8(const float* act, const uint8_t* __restrict__ up_data, const uint16_t* __restrict__ up_scales,
                    const float* hc_norm, float* __restrict__ x, int rows, int streams, int hidden, int rank, Out o,
                    Out moe_o) {
   static_assert(NW == 16 || NW == 32, "NW must be 16 or 32");
-  static_assert(SINGLE_C || NW == 32, "multi-stream path uses 32 warps");
+  static_assert(COLS == 16 || COLS == 32, "COLS must be 16 or 32");
+  static_assert(COLS >= NW && COLS % NW == 0, "COLS must be a multiple of NW");
+  static_assert(SINGLE_C || COLS == NW, "multi-stream path assigns one warp per column");
+  static_assert(!CLUSTER_Q8 || (COLS == 16 && NW == 16), "2-CTA cluster Q8 path uses 16 warps and 16 columns");
   static_assert(RB <= NW, "epilogue assigns one warp per row");
-  constexpr int CPW = 32 / NW;
+  constexpr int CPW = COLS / NW;
+  constexpr int GAIN_STRIDE = COLS + 1;
   extern __shared__ uint4 smem_u4[];
+  __shared__ float s_max[CLUSTER_Q8 ? RB : 1];
   const int nblk = rank >> 5;
   const int row_u4 = rank >> 4;
   uint4* s_q16 = smem_u4;
@@ -623,7 +680,7 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
 
   const int r0 = int(blockIdx.y) * RB;
   const int nb = min(RB, rows - r0);
-  const int i0 = int(blockIdx.x) * 32;
+  const int i0 = int(blockIdx.x) * COLS;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int c0 = lane >> 3;   // 0..3
@@ -671,7 +728,7 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
 
   const int W = streams * hidden;
   if constexpr (SINGLE_C) {
-    float* s_gain = s_tail;  // [RB][4][33] padded to avoid bank conflicts across streams and lanes
+    float* s_gain = s_tail;  // [RB][4][GAIN_STRIDE] padded to avoid bank conflicts across streams and lanes
     const int c = c0;
 #pragma unroll
     for (int t = 0; t < CPW; ++t) {
@@ -722,36 +779,40 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
         a += __shfl_xor_sync(0xffffffffu, a, 1);
         a += __shfl_xor_sync(0xffffffffu, a, 2);
         a += __shfl_xor_sync(0xffffffffu, a, 4);
-        if (sub == 0 && active) s_gain[(rb * 4 + c) * 33 + col] = a;
+        if (sub == 0 && active) s_gain[(rb * 4 + c) * GAIN_STRIDE + col] = a;
       }
     }
     __syncthreads();
 
+    float v = 0.f;
     if (warp < nb) {
       const int r = r0 + warp;
       const int out_i = i0 + lane;
-      float v = 0.f;
-      if (out_i < hidden) {
+      if (lane < COLS && out_i < hidden) {
         const float* nr = hc_norm + size_t(r) * W + out_i;
-        const float p0 = 0 < streams ? (nr[0] / (1.f + expf(-s_gain[(warp * 4 + 0) * 33 + lane]))) : 0.f;
-        const float p1 = 1 < streams ? (nr[size_t(hidden)] / (1.f + expf(-s_gain[(warp * 4 + 1) * 33 + lane]))) : 0.f;
+        const float p0 = 0 < streams ? (nr[0] / (1.f + expf(-s_gain[(warp * 4 + 0) * GAIN_STRIDE + lane]))) : 0.f;
+        const float p1 =
+            1 < streams ? (nr[size_t(hidden)] / (1.f + expf(-s_gain[(warp * 4 + 1) * GAIN_STRIDE + lane]))) : 0.f;
         const float p2 =
-            2 < streams ? (nr[size_t(2) * hidden] / (1.f + expf(-s_gain[(warp * 4 + 2) * 33 + lane]))) : 0.f;
+            2 < streams ? (nr[size_t(2) * hidden] / (1.f + expf(-s_gain[(warp * 4 + 2) * GAIN_STRIDE + lane]))) : 0.f;
         const float p3 =
-            3 < streams ? (nr[size_t(3) * hidden] / (1.f + expf(-s_gain[(warp * 4 + 3) * 33 + lane]))) : 0.f;
+            3 < streams ? (nr[size_t(3) * hidden] / (1.f + expf(-s_gain[(warp * 4 + 3) * GAIN_STRIDE + lane]))) : 0.f;
         v = ((p0 + p1) + (p2 + p3)) / float(streams);
         const size_t at = size_t(r) * hidden + out_i;
         x[at] = v;
         if (!o.q8 && (o.hi || o.f32)) put<false>(o, at, at, v);
       }
-      // Launcher guarantees hidden % 32 == 0 whenever o.q8 or moe_o.q8 is set.
-      if (o.q8) put_q8<false, false>(o, r, i0 >> 5, v);
-      if (moe_o.q8) put_q8<true, false>(moe_o, r, i0 >> 5, v);
+      if constexpr (!CLUSTER_Q8 && COLS == 32) {
+        // Launcher guarantees hidden % 32 == 0 whenever o.q8 or moe_o.q8 is set.
+        if (o.q8) put_q8<false, false>(o, r, i0 >> 5, v);
+        if (moe_o.q8) put_q8<true, false>(moe_o, r, i0 >> 5, v);
+      }
     }
+    if constexpr (CLUSTER_Q8) hc_up_mix_cluster_q8(v, nb, r0, o, moe_o, s_max);
     return;
   }
 
-  float* s_out = s_tail;  // RB * 32 output floats for warps 0..nb-1 staging
+  float* s_out = s_tail;  // RB * COLS output floats for warps 0..nb-1 staging
   const int i = i_t0;
   const bool valid = valid_t0;
   float part[RB];
@@ -805,23 +866,29 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
     const float p1 = __shfl_sync(0xffffffffu, part[rb], 8);
     const float p2 = __shfl_sync(0xffffffffu, part[rb], 16);
     const float p3 = __shfl_sync(0xffffffffu, part[rb], 24);
-    if (lane == 0) s_out[rb * 32 + warp] = valid ? (((p0 + p1) + (p2 + p3)) / float(streams)) : 0.f;
+    if (lane == 0) s_out[rb * COLS + warp] = valid ? (((p0 + p1) + (p2 + p3)) / float(streams)) : 0.f;
   }
   __syncthreads();
 
+  float v = 0.f;
   if (warp < nb) {
     const int r = r0 + warp;
     const int out_i = i0 + lane;
-    const float v = s_out[warp * 32 + lane];
-    if (out_i < hidden) {
-      const size_t at = size_t(r) * hidden + out_i;
-      x[at] = v;
-      if (!o.q8 && (o.hi || o.f32)) put<false>(o, at, at, v);
+    if (lane < COLS) {
+      v = s_out[warp * COLS + lane];
+      if (out_i < hidden) {
+        const size_t at = size_t(r) * hidden + out_i;
+        x[at] = v;
+        if (!o.q8 && (o.hi || o.f32)) put<false>(o, at, at, v);
+      }
     }
-    // Launcher guarantees hidden % 32 == 0 whenever o.q8 or moe_o.q8 is set.
-    if (o.q8) put_q8<false, false>(o, r, i0 >> 5, v);
-    if (moe_o.q8) put_q8<true, false>(moe_o, r, i0 >> 5, v);
+    if constexpr (!CLUSTER_Q8 && COLS == 32) {
+      // Launcher guarantees hidden % 32 == 0 whenever o.q8 or moe_o.q8 is set.
+      if (o.q8) put_q8<false, false>(o, r, i0 >> 5, v);
+      if (moe_o.q8) put_q8<true, false>(moe_o, r, i0 >> 5, v);
+    }
   }
+  if constexpr (CLUSTER_Q8) hc_up_mix_cluster_q8(v, nb, r0, o, moe_o, s_max);
 }
 
 template <bool SPREAD>
@@ -1614,7 +1681,7 @@ void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const b
   } else if (down_q8.rows < rank) {
     throw std::runtime_error("hc_down_silu_q8: down weights have fewer than rank rows");
   }
-  // RB rows and NC columns a block: NC * RB accumulators a thread (at most 32 there, no spills), each row's Q8 inputs
+  // RB rows and NC columns a block: NC * RB accumulators a thread (at most 16 there, no spills), each row's Q8 inputs
   // read once for NC columns; rounds past 8 rows take more blocks in y (the weights then come from L2).
   auto run = [&](auto rb_tag, auto nc_tag) {
     constexpr int RB = decltype(rb_tag)::value;
@@ -1668,46 +1735,107 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
     moe_o.q8_sums = moe_mins ? moe_sc->q8_s : nullptr;
     moe_o.q8_k = hidden;
   }
-  // A row's shared memory: its Q8 inputs, their scales, and either [4][33] padded gains (SINGLE_C) or 32 outputs.
-  const size_t row_smem_sc = size_t(rank) + (size_t(rank / 32) + 4u * 33u) * sizeof(float);
-  const size_t row_smem_mc = size_t(rank) + (size_t(rank / 32) + 32u) * sizeof(float);
-  constexpr size_t kMaxStaticSmem = 48u * 1024u;
-  auto run = [&](auto rb_tag, auto sc_tag, auto nw_tag) {
-    constexpr int RB = decltype(rb_tag)::value;
+  // For small rounds (rows <= 4), 16 warps x 16 columns (512 threads/CTA, 2 CTAs/SM, H / 16 CTAs, 1 col/warp with full
+  // rank <= 256 weight preload before pdl_wait) doubles SM concurrency; when Q8 staging is requested (hidden % 32 == 0),
+  // sm_90+ pairs adjacent 16-column CTAs in a 2-CTA cluster for bit-exact 32-element Q8 groups (pre-sm_90 keeps the
+  // 32-column path).  For rows >= 5, the 32-column NW = 32 RB = 8 path avoids doubling per-CTA act Q8 quantization and
+  // cluster sync overhead while already filling SMs at R = 9..16 via grid.y = 2 with L2-resident up_q8 weights.
+  auto dispatch = [&](auto sc_tag, auto nw_tag, auto cols_tag, auto cluster_tag) {
     constexpr bool SINGLE_C = decltype(sc_tag)::value;
     constexpr int NW = decltype(nw_tag)::value;
-    const size_t rsm = SINGLE_C ? row_smem_sc : row_smem_mc;
-    launch_dependent_smem(k_hc_up_mix_q8<RB, SINGLE_C, NW>, dim3(ceil_div(hidden, 32), ceil_div(rows, RB)),
-                          dim3(NW * 32), size_t(RB) * rsm, L, act, up_q8.data, up_q8.scales, hc_norm, x, rows, streams,
-                          hidden, rank, o, moe_o);
-  };
-  if (streams <= 4) {
+    constexpr int COLS = decltype(cols_tag)::value;
+    constexpr bool CLUSTER_Q8 = decltype(cluster_tag)::value;
+    const size_t rsm = SINGLE_C ? (size_t(rank) + (size_t(rank / 32) + 4u * size_t(COLS + 1)) * sizeof(float))
+                                : (size_t(rank) + (size_t(rank / 32) + size_t(COLS)) * sizeof(float));
+    constexpr size_t kMaxStaticSmem = CLUSTER_Q8 ? (48u * 1024u - 256u) : (48u * 1024u);
+    auto run = [&](auto rb_tag) {
+      constexpr int RB = decltype(rb_tag)::value;
+      const dim3 grid(ceil_div(hidden, COLS), ceil_div(rows, RB));
+      const size_t smem = size_t(RB) * rsm;
+      if constexpr (CLUSTER_Q8) {
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = dim3(NW * 32);
+        cfg.dynamicSmemBytes = smem;
+        cfg.stream = L.st;
+        cudaLaunchAttribute at[2]{};
+        unsigned n = 0;
+        at[n].id = cudaLaunchAttributeClusterDimension;
+        at[n].val.clusterDim.x = 2;
+        at[n].val.clusterDim.y = 1;
+        at[n].val.clusterDim.z = 1;
+        ++n;
+        if (opts(L).pdl && sm90_or_newer()) {
+          at[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+          at[n++].val.programmaticStreamSerializationAllowed = 1;
+        }
+        cfg.attrs = at;
+        cfg.numAttrs = n;
+        const auto err = cudaLaunchKernelEx(&cfg, k_hc_up_mix_q8<RB, SINGLE_C, NW, COLS, CLUSTER_Q8>, act, up_q8.data,
+                                            up_q8.scales, hc_norm, x, rows, streams, hidden, rank, o, moe_o);
+        if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
+      } else {
+        launch_dependent_smem(k_hc_up_mix_q8<RB, SINGLE_C, NW, COLS, CLUSTER_Q8>, grid, dim3(NW * 32), smem, L, act,
+                              up_q8.data, up_q8.scales, hc_norm, x, rows, streams, hidden, rank, o, moe_o);
+      }
+    };
     if (rows == 1) {
-      // 16 warps (512 threads) leaves SM room for PDL co-scheduling behind hc_down_silu_q8.
-      run(std::integral_constant<int, 1>{}, std::true_type{}, std::integral_constant<int, 16>{});
-    } else if (rows == 2 && 2u * row_smem_sc <= kMaxStaticSmem) {
-      // 32 warps (1 col/warp, single-pass grid.y = 1) preloads 100% of rank <= 256 weights before pdl_wait().
-      run(std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 32>{});
-    } else if (rows <= 4 && 4u * row_smem_sc <= kMaxStaticSmem) {
-      run(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 32>{});
-    } else if (8u * row_smem_sc <= kMaxStaticSmem) {
-      run(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 32>{});
-    } else if (4u * row_smem_sc <= kMaxStaticSmem) {
-      run(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 32>{});
+      run(std::integral_constant<int, 1>{});
+      return;
+    }
+    if constexpr (COLS == 16 || NW == 32) {
+      if constexpr (SINGLE_C) {
+        if (rows == 2 && 2u * rsm <= kMaxStaticSmem) {
+          run(std::integral_constant<int, 2>{});
+          return;
+        }
+      }
+      if (rows <= 4 && 4u * rsm <= kMaxStaticSmem) {
+        run(std::integral_constant<int, 4>{});
+        return;
+      }
+      if constexpr (COLS == 32) {
+        if (8u * rsm <= kMaxStaticSmem) {
+          run(std::integral_constant<int, 8>{});
+          return;
+        }
+        if (4u * rsm <= kMaxStaticSmem) {
+          run(std::integral_constant<int, 4>{});
+          return;
+        }
+      }
+    }
+    run(std::integral_constant<int, 1>{});
+  };
+  const bool need_q8 = (o.q8 != nullptr) || (moe_o.q8 != nullptr);
+  const bool use_c16 = rows <= 4 && (!need_q8 || sm90_or_newer());
+  if (streams <= 4) {
+    if (use_c16) {
+      if (need_q8)
+        dispatch(std::true_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 16>{},
+                 std::true_type{});
+      else
+        dispatch(std::true_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 16>{},
+                 std::false_type{});
+    } else if (rows == 1) {
+      // Pre-sm_90 Q8-staged R = 1: 16 warps (512 threads) leaves SM room for PDL co-scheduling behind hc_down_silu_q8.
+      dispatch(std::true_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 32>{},
+               std::false_type{});
     } else {
-      run(std::integral_constant<int, 1>{}, std::true_type{}, std::integral_constant<int, 32>{});
+      dispatch(std::true_type{}, std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{},
+               std::false_type{});
     }
   } else {
-    if (rows == 1) {
-      run(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 32>{});
-    } else if (rows <= 4 && 4u * row_smem_mc <= kMaxStaticSmem) {
-      run(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 32>{});
-    } else if (8u * row_smem_mc <= kMaxStaticSmem) {
-      run(std::integral_constant<int, 8>{}, std::false_type{}, std::integral_constant<int, 32>{});
-    } else if (4u * row_smem_mc <= kMaxStaticSmem) {
-      run(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 32>{});
+    if (use_c16) {
+      if (need_q8)
+        dispatch(std::false_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 16>{},
+                 std::true_type{});
+      else
+        dispatch(std::false_type{}, std::integral_constant<int, 16>{}, std::integral_constant<int, 16>{},
+                 std::false_type{});
     } else {
-      run(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 32>{});
+      dispatch(std::false_type{}, std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{},
+               std::false_type{});
     }
   }
 }

@@ -158,9 +158,17 @@ __device__ void round_group_key_warp(int dim, float (&k)[E]) {
 
 // ---- Stage 1: write_index + materialize_groups + compact_index ---------------------------------------
 
+inline Launch qsa_launch(const Launch& L, cudaStream_t st) {
+  Launch l = L;
+  l.st = st;
+  return l;
+}
+
 template <int E>
 __global__ void k_write_index(SparseIndex ix, float* proj, IndexCache cache, int row_off, const DevParams* p,
                               const TreeRows* tree, bool fuse_single) {
+  pdl_wait();
+  pdl_trigger();
   extern __shared__ float sh[];
   const int r = row_off + int(blockIdx.y), h = blockIdx.x, d = threadIdx.x;
   float* src = proj + (size_t(r) * (ix.heads + 1) + h) * ix.dim;
@@ -192,6 +200,8 @@ template <int E>
 __global__ void __launch_bounds__(kMatWarps * 32)
     k_materialize_groups(SparseIndex ix, IndexCache cache, int row_off, int rows, const DevParams* p,
                          const TreeRows* tree) {
+  pdl_wait();
+  pdl_trigger();
   if (tree_on(tree)) return;
   extern __shared__ float sh[];
   const int base = p->position + row_off;
@@ -214,14 +224,7 @@ constexpr int kMatPassWarps = 4;
 // bit-identical group keys to the chunked k_write_index + k_materialize_groups loop.
 template <int E>
 __global__ void __launch_bounds__(kMatPassWarps * 32)
-    k_materialize_groups_pass(SparseIndex ix, const float* __restrict__ proj, IndexCache cache, int rows,
-                              const DevParams* p) {
-  const int base = p->position;
-  const int g_first = base / ix.group;
-  const int g_end = min((base + rows) / ix.group, cache.max_groups);
-  const int total_g = g_end - g_first;
-  if (total_g <= 0) return;
-
+    k_materialize_groups_pass(SparseIndex ix, const float* proj, IndexCache cache, int rows, const DevParams* p) {
   extern __shared__ float sh[];
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
@@ -229,7 +232,6 @@ __global__ void __launch_bounds__(kMatPassWarps * 32)
 
   const int raw_w = ix.dim + 3;
   const int half = ix.rot / 2;
-  const int rope_delta = p->rope_delta;
   const float mscale = ix.rope.yarn.mscale();
   double inv[E];
   float kn_w[E];
@@ -239,6 +241,15 @@ __global__ void __launch_bounds__(kMatPassWarps * 32)
     kn_w[e] = d < ix.dim ? (ix.offset + ix.kn[d]) : 0.f;
     inv[e] = d < ix.rot ? rope_inv(d % half, ix.rot, ix.theta, ix.rope.yarn) : 0.0;
   }
+  pdl_wait();
+  pdl_trigger();
+
+  const int base = p->position;
+  const int g_first = base / ix.group;
+  const int g_end = min((base + rows) / ix.group, cache.max_groups);
+  const int total_g = g_end - g_first;
+  if (total_g <= 0) return;
+  const int rope_delta = p->rope_delta;
 
   const int step = int(gridDim.x) * kMatPassWarps;
   for (int wid = int(blockIdx.x) * kMatPassWarps + warp; wid < total_g; wid += step) {
@@ -297,49 +308,59 @@ __global__ void __launch_bounds__(kMatPassWarps * 32)
   }
 }
 
-// Multi-row non-tree query preparation + trailing raw-ring update: hoists FP64 rope_inv and query norm weights once per
-// CTA, computes cos/sin once per row across all ix.heads, and writes only the final min(rows, raw_ring) raw keys into
-// cache.raw (bit-identical proj and final cache.raw state to the chunked k_write_index loop).
-__global__ void k_write_index_pass(SparseIndex ix, float* __restrict__ proj, IndexCache cache, int rows,
-                                   const DevParams* p) {
+// Multi-row non-tree query preparation + trailing raw-ring update: parallelizes across (head, row_block) in
+// dim3(ix.heads + 1, gy) (blockIdx.x < ix.heads normalizes & rotates query head h, blockIdx.x == ix.heads writes the
+// final min(rows, raw_ring) raw keys into cache.raw).  Hoists FP64 rope_inv and query norm weights before pdl_wait()
+// so setup overlaps the preceding kernel; yields 0-ULP bit-identical proj and final cache.raw to k_write_index.
+__global__ void k_write_index_pass(SparseIndex ix, float* proj, IndexCache cache, int rows, const DevParams* p) {
   extern __shared__ float sh[];
+  const int h = int(blockIdx.x);
   const int d = threadIdx.x;
+  if (h == ix.heads) {
+    pdl_wait();
+    pdl_trigger();
+    if (cache.raw_ring <= 0) return;
+    const int base = p->position;
+    const int rope_delta = p->rope_delta;
+    const int raw_start = max(0, rows - cache.raw_ring);
+    const int raw_w = ix.dim + 3;
+    for (int r = raw_start + int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+      const int rpos = base + r + rope_delta;
+      const float* ksrc = proj + (size_t(r) * (ix.heads + 1) + ix.heads) * ix.dim;
+      const int slot = (base + r) % cache.raw_ring;
+      float* dst = cache.raw + size_t(slot) * raw_w;
+      if (d < ix.dim) dst[d] = ksrc[d];
+      if (d < 3) dst[ix.dim + d] = __int_as_float(ix.rope.pos_3d ? ix.rope.pos_3d[3 * r + d] : rpos);
+    }
+    return;
+  }
+
   const int half = ix.rot / 2;
   const int pair_i = d < ix.rot ? (d % half) : 0;
   const int pair_axis = d < ix.rot ? axis(pair_i, ix.rope) : 0;
   const double inv = d < ix.rot ? rope_inv(pair_i, ix.rot, ix.theta, ix.rope.yarn) : 0.0;
   const float mscale = ix.rope.yarn.mscale();
   const float qw = d < ix.dim ? (ix.offset + ix.qn[d]) : 0.f;
+  pdl_wait();
+  pdl_trigger();
+
   const int base = p->position;
   const int rope_delta = p->rope_delta;
-  const int raw_start = cache.raw_ring > 0 ? max(0, rows - cache.raw_ring) : rows;
-  const int raw_w = ix.dim + 3;
-
-  for (int r = int(blockIdx.x); r < rows; r += int(gridDim.x)) {
+  for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
     const int rpos = base + r + rope_delta;
-    int coords[3];
-    for (int a = 0; a < 3; ++a) coords[a] = ix.rope.pos_3d ? ix.rope.pos_3d[3 * r + a] : rpos;
     float c = 1.f, s = 0.f;
-    if (d < ix.rot) rope_cs_inv(coords[pair_axis], inv, &c, &s, mscale);
-
-    float* row_base = proj + size_t(r) * (ix.heads + 1) * ix.dim;
-    for (int h = 0; h < ix.heads; ++h) {
-      float* src = row_base + size_t(h) * ix.dim;
-      const float raw = d < ix.dim ? src[d] : 0.f;
-      const float scale = rsqrtf(block_sum(raw * raw) / ix.dim + ix.eps);
-      const float v = d < ix.dim ? raw * scale * qw : 0.f;
-      sh[d] = v;
-      __syncthreads();
-      const float out_v = d < ix.rot ? (d < half ? v * c - sh[pair_i + half] * s : v * c + sh[pair_i] * s) : v;
-      if (d < ix.dim) src[d] = out_v;
+    if (d < ix.rot) {
+      const int coord = ix.rope.pos_3d ? ix.rope.pos_3d[3 * r + pair_axis] : rpos;
+      rope_cs_inv(coord, inv, &c, &s, mscale);
     }
-    if (r >= raw_start) {
-      const float* ksrc = row_base + size_t(ix.heads) * ix.dim;
-      const int slot = (base + r) % cache.raw_ring;
-      float* dst = cache.raw + size_t(slot) * raw_w;
-      if (d < ix.dim) dst[d] = ksrc[d];
-      if (d < 3) dst[ix.dim + d] = __int_as_float(coords[d]);
-    }
+    float* src = proj + (size_t(r) * (ix.heads + 1) + h) * ix.dim;
+    const float raw = d < ix.dim ? src[d] : 0.f;
+    const float scale = rsqrtf(block_sum(raw * raw) / ix.dim + ix.eps);
+    const float v = d < ix.dim ? raw * scale * qw : 0.f;
+    sh[d] = v;
+    __syncthreads();
+    const float out_v = d < ix.rot ? (d < half ? v * c - sh[pair_i + half] * s : v * c + sh[pair_i] * s) : v;
+    if (d < ix.dim) src[d] = out_v;
   }
 }
 
@@ -649,6 +670,8 @@ template <int E, int PREC>
 __global__ void __launch_bounds__(kScoreWarps * 32, E == 8 ? 2 : 3)
     k_score_groups_vec(SparseIndex ix, const float* proj, IndexCache cache, int first, int rows, float* scores,
                        int stride, const DevParams* p, const TreeRows* tree) {
+  pdl_wait();
+  pdl_trigger();
   extern __shared__ float sh[];
   const int width = ix.heads * ix.dim, base = p->position;
   int seen = 0;
@@ -1205,8 +1228,10 @@ __device__ void select_top_ordered(int n, int want, FetchKey fetch, Emit emit) {
 
 template <int MAXJ>
 __global__ void __launch_bounds__(kSelectThreads, 2)
-    k_select_groups_1stage(SparseIndex ix, const float* __restrict__ scores, int stride, int* __restrict__ selected,
-                           int first, const DevParams* p, const TreeRows* tree) {
+    k_select_groups_1stage(SparseIndex ix, const float* scores, int stride, int* __restrict__ selected, int first,
+                           const DevParams* p, const TreeRows* tree) {
+  pdl_wait();
+  pdl_trigger();
   const int r = first + blockIdx.x, n = (p->position + tree_depth(tree, r) + 1) / ix.group;
   selected += size_t(blockIdx.x) * ix.keep;
   if (n <= ix.keep) {
@@ -1220,9 +1245,11 @@ __global__ void __launch_bounds__(kSelectThreads, 2)
 
 template <int MAXJ>
 __global__ void __launch_bounds__(kSelectThreads, 2)
-    k_select_groups_stage1(SparseIndex ix, const float* __restrict__ scores, int stride, float* __restrict__ cand_scores,
+    k_select_groups_stage1(SparseIndex ix, const float* scores, int stride, float* __restrict__ cand_scores,
                            int* __restrict__ cand_ids, int* __restrict__ cand_counts, int first, const DevParams* p,
                            const TreeRows* tree) {
+  pdl_wait();
+  pdl_trigger();
   const int c = blockIdx.x, lr = blockIdx.y;
   const int r = first + lr, n = (p->position + tree_depth(tree, r) + 1) / ix.group;
   if (n <= ix.keep) return;
@@ -1250,9 +1277,10 @@ __global__ void __launch_bounds__(kSelectThreads, 2)
 
 template <int MAXJ>
 __global__ void __launch_bounds__(kSelectThreads, 2)
-    k_select_groups_stage2(SparseIndex ix, const float* __restrict__ cand_scores, const int* __restrict__ cand_ids,
-                           const int* __restrict__ cand_counts, int* __restrict__ selected, int first,
-                           const DevParams* p, const TreeRows* tree) {
+    k_select_groups_stage2(SparseIndex ix, const float* cand_scores, const int* cand_ids, const int* cand_counts,
+                           int* __restrict__ selected, int first, const DevParams* p, const TreeRows* tree) {
+  pdl_wait();
+  pdl_trigger();
   const int lr = blockIdx.x;
   const int r = first + lr, n = (p->position + tree_depth(tree, r) + 1) / ix.group;
   selected += size_t(lr) * ix.keep;
@@ -3391,7 +3419,7 @@ void launch_score_tc_heads(SparseIndex ix, const float* proj, IndexCache cache, 
 
 template <int E, int PREC>
 void launch_score_vec(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores, int stride,
-                      const DevParams* p, const TreeRows* tree, cudaStream_t st) {
+                      const DevParams* p, const TreeRows* tree, cudaStream_t st, const Launch* L) {
   constexpr size_t kVecSharedCap = 48 << 10;
   static ResidentCache resident;
   const size_t row_bytes = size_t(ix.heads) * ix.dim * sizeof(float);
@@ -3404,21 +3432,26 @@ void launch_score_vec(SparseIndex ix, const float* proj, IndexCache cache, int f
     // Every block resident (each copies the rows' queries once), at most one a run of kScoreBlockGroups groups.
     const int blocks = std::max(1, std::min(ceil_div(stride, kScoreBlockGroups),
                                             resident.get(k_score_groups_vec<E, PREC>, kScoreWarps * 32, shared)));
-    k_score_groups_vec<E, PREC><<<blocks, kScoreWarps * 32, shared, st>>>(ix, proj, cache, first + off, sub,
-                                                                          scores + size_t(off) * stride, stride, p,
-                                                                          tree);
+    if (L)
+      launch_dependent_smem(k_score_groups_vec<E, PREC>, dim3(blocks), dim3(kScoreWarps * 32), shared,
+                            qsa_launch(*L, st), ix, proj, cache, first + off, sub, scores + size_t(off) * stride,
+                            stride, p, tree);
+    else
+      k_score_groups_vec<E, PREC><<<blocks, kScoreWarps * 32, shared, st>>>(ix, proj, cache, first + off, sub,
+                                                                            scores + size_t(off) * stride, stride, p,
+                                                                            tree);
   }
 }
 
 template <int E>
 void launch_score_vec_prec(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
-                           int stride, const DevParams* p, const TreeRows* tree, cudaStream_t st) {
+                           int stride, const DevParams* p, const TreeRows* tree, cudaStream_t st, const Launch* L) {
   if (cache.prec == kIndexFp32)
-    launch_score_vec<E, kIndexFp32>(ix, proj, cache, first, n, scores, stride, p, tree, st);
+    launch_score_vec<E, kIndexFp32>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
   else if (cache.prec == kIndexFp16)
-    launch_score_vec<E, kIndexFp16>(ix, proj, cache, first, n, scores, stride, p, tree, st);
+    launch_score_vec<E, kIndexFp16>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
   else
-    launch_score_vec<E, kIndexFp8>(ix, proj, cache, first, n, scores, stride, p, tree, st);
+    launch_score_vec<E, kIndexFp8>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
 }
 
 template <int HD, bool FP8>
@@ -3624,7 +3657,7 @@ bool index_fits(int heads, int dim) {
 }
 
 void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, const DevParams* p, const TreeRows* tree,
-                     cudaStream_t st) {
+                     cudaStream_t st, const Launch* L) {
   if (rows <= 0) return;
   const int threads = (ix.dim + 31) / 32 * 32;
   const size_t w_smem = size_t(std::max(threads, ix.dim)) * sizeof(float);
@@ -3635,12 +3668,21 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
         const int max_new = std::min(cache.max_groups, (rows + ix.group - 1) / ix.group);
         const int blocks = std::min((max_new + kMatPassWarps - 1) / kMatPassWarps, 280);
         if (blocks > 0) {
-          k_materialize_groups_pass<E><<<blocks, kMatPassWarps * 32, size_t(kMatPassWarps) * ix.dim * sizeof(float), st>>>(
-              ix, proj, cache, rows, p);
+          const size_t m_smem = size_t(kMatPassWarps) * ix.dim * sizeof(float);
+          if (L)
+            launch_dependent_smem(k_materialize_groups_pass<E>, dim3(blocks), dim3(kMatPassWarps * 32), m_smem,
+                                  qsa_launch(*L, st), ix, proj, cache, rows, p);
+          else
+            k_materialize_groups_pass<E><<<blocks, kMatPassWarps * 32, m_smem, st>>>(ix, proj, cache, rows, p);
         }
       }
-      const int q_blocks = std::min(rows, 280);
-      k_write_index_pass<<<q_blocks, threads, w_smem, st>>>(ix, proj, cache, rows, p);
+      const int gx = cache.raw_ring > 0 ? ix.heads + 1 : ix.heads;
+      const int gy = std::min(rows, std::max(1, 560 / gx));
+      if (L)
+        launch_dependent_smem(k_write_index_pass, dim3(gx, gy), dim3(threads), w_smem, qsa_launch(*L, st), ix, proj,
+                              cache, rows, p);
+      else
+        k_write_index_pass<<<dim3(gx, gy), threads, w_smem, st>>>(ix, proj, cache, rows, p);
     };
     if (ix.dim <= 32) run_pass(std::integral_constant<int, 1>{});
     else if (ix.dim <= 64) run_pass(std::integral_constant<int, 2>{});
@@ -3654,12 +3696,21 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
     constexpr int E = decltype(e_tag)::value;
     for (int row_off = 0; row_off < rows; row_off += max_step) {
       const int n = std::min(max_step, rows - row_off);
-      k_write_index<E><<<dim3(ix.heads + 1, n), threads, w_smem, st>>>(ix, proj, cache, row_off, p, tree, fuse_single);
+      if (L)
+        launch_dependent_smem(k_write_index<E>, dim3(ix.heads + 1, n), dim3(threads), w_smem, qsa_launch(*L, st), ix,
+                              proj, cache, row_off, p, tree, fuse_single);
+      else
+        k_write_index<E><<<dim3(ix.heads + 1, n), threads, w_smem, st>>>(ix, proj, cache, row_off, p, tree,
+                                                                         fuse_single);
       if (!fuse_single && tree == nullptr && cache.max_groups > 0) {
         const int max_new = (n + ix.group - 1) / ix.group;
         const int blocks = (max_new + kMatWarps - 1) / kMatWarps;
-        k_materialize_groups<E><<<blocks, kMatWarps * 32, size_t(kMatWarps) * ix.dim * sizeof(float), st>>>(
-            ix, cache, row_off, n, p, tree);
+        const size_t m_smem = size_t(kMatWarps) * ix.dim * sizeof(float);
+        if (L)
+          launch_dependent_smem(k_materialize_groups<E>, dim3(blocks), dim3(kMatWarps * 32), m_smem, qsa_launch(*L, st),
+                                ix, cache, row_off, n, p, tree);
+        else
+          k_materialize_groups<E><<<blocks, kMatWarps * 32, m_smem, st>>>(ix, cache, row_off, n, p, tree);
       }
     }
   };
@@ -3670,7 +3721,7 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
 }
 
 void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores, int stride,
-                      const DevParams* p, const TreeRows* tree, cudaStream_t st, bool prefill_tc) {
+                      const DevParams* p, const TreeRows* tree, cudaStream_t st, bool prefill_tc, const Launch* L) {
   if (n <= 0) return;
   const bool use_tc = prefill_tc && tree == nullptr &&
                       (ix.dim == 32 || ix.dim == 64 || ix.dim == 128 || ix.dim == 256) &&
@@ -3681,15 +3732,16 @@ void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int f
     else if (ix.dim == 128) launch_score_tc_heads<128>(ix, proj, cache, first, n, scores, stride, p, st);
     else launch_score_tc_heads<256>(ix, proj, cache, first, n, scores, stride, p, st);
   } else {
-    if (ix.dim <= 32) launch_score_vec_prec<1>(ix, proj, cache, first, n, scores, stride, p, tree, st);
-    else if (ix.dim <= 64) launch_score_vec_prec<2>(ix, proj, cache, first, n, scores, stride, p, tree, st);
-    else if (ix.dim <= 128) launch_score_vec_prec<4>(ix, proj, cache, first, n, scores, stride, p, tree, st);
-    else launch_score_vec_prec<8>(ix, proj, cache, first, n, scores, stride, p, tree, st);
+    if (ix.dim <= 32) launch_score_vec_prec<1>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+    else if (ix.dim <= 64) launch_score_vec_prec<2>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+    else if (ix.dim <= 128) launch_score_vec_prec<4>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+    else launch_score_vec_prec<8>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
   }
 }
 
 void qsa_select_groups(SparseIndex ix, const float* scores, int stride, int* selected, int first, int n,
-                       const DevParams* p, const TreeRows* tree, cudaStream_t st, void* select_scratch) {
+                       const DevParams* p, const TreeRows* tree, cudaStream_t st, void* select_scratch,
+                       const Launch* L) {
   if (n <= 0) return;
   // A row scores at most stride - 1 groups (its score row holds one past them): the stride sizes the select's
   // registers (a row past them still selects the same groups, reading its scores again a sweep).
@@ -3700,27 +3752,40 @@ void qsa_select_groups(SparseIndex ix, const float* scores, int stride, int* sel
     int* cand_ids = reinterpret_cast<int*>(cand_scores + cand_elems);
     int* cand_counts = cand_ids + cand_elems;
     with_select_slots((max_groups + kQsaSelectChunks - 1) / kQsaSelectChunks, [&](auto slots) {
-      k_select_groups_stage1<decltype(slots)::value><<<dim3(kQsaSelectChunks, n), kSelectThreads, 0, st>>>(
-          ix, scores, stride, cand_scores, cand_ids, cand_counts, first, p, tree);
+      constexpr int S = decltype(slots)::value;
+      if (L)
+        launch_dependent(k_select_groups_stage1<S>, dim3(kQsaSelectChunks, n), dim3(kSelectThreads), qsa_launch(*L, st),
+                         ix, scores, stride, cand_scores, cand_ids, cand_counts, first, p, tree);
+      else
+        k_select_groups_stage1<S><<<dim3(kQsaSelectChunks, n), kSelectThreads, 0, st>>>(
+            ix, scores, stride, cand_scores, cand_ids, cand_counts, first, p, tree);
     });
     with_select_slots(kQsaSelectChunks * ix.keep, [&](auto slots) {
-      k_select_groups_stage2<decltype(slots)::value><<<n, kSelectThreads, 0, st>>>(ix, cand_scores, cand_ids,
-                                                                                   cand_counts, selected, first, p,
-                                                                                   tree);
+      constexpr int S = decltype(slots)::value;
+      if (L)
+        launch_dependent(k_select_groups_stage2<S>, dim3(n), dim3(kSelectThreads), qsa_launch(*L, st), ix, cand_scores,
+                         cand_ids, cand_counts, selected, first, p, tree);
+      else
+        k_select_groups_stage2<S><<<n, kSelectThreads, 0, st>>>(ix, cand_scores, cand_ids, cand_counts, selected, first,
+                                                                p, tree);
     });
   } else {
     with_select_slots(max_groups, [&](auto slots) {
-      k_select_groups_1stage<decltype(slots)::value><<<n, kSelectThreads, 0, st>>>(ix, scores, stride, selected,
-                                                                                   first, p, tree);
+      constexpr int S = decltype(slots)::value;
+      if (L)
+        launch_dependent(k_select_groups_1stage<S>, dim3(n), dim3(kSelectThreads), qsa_launch(*L, st), ix, scores,
+                         stride, selected, first, p, tree);
+      else
+        k_select_groups_1stage<S><<<n, kSelectThreads, 0, st>>>(ix, scores, stride, selected, first, p, tree);
     });
   }
 }
 
 void qsa_score_and_select(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
                           int stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                          bool prefill_tc, void* select_scratch) {
-  qsa_score_groups(ix, proj, cache, first, n, scores, stride, p, tree, st, prefill_tc);
-  qsa_select_groups(ix, scores, stride, selected, first, n, p, tree, st, select_scratch);
+                          bool prefill_tc, void* select_scratch, const Launch* L) {
+  qsa_score_groups(ix, proj, cache, first, n, scores, stride, p, tree, st, prefill_tc, L);
+  qsa_select_groups(ix, scores, stride, selected, first, n, p, tree, st, select_scratch, L);
 }
 
 int qsa_decode_splits(int keep, int group, int max_splits) {
@@ -3818,7 +3883,7 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
                        int max_splits, bool prefill_tc, void* select_scratch, const QsaCache* qsa, int decode_tc_parts,
                        int attend_tile, const Launch* L, bool stage_q8) {
   if (rows <= 0) return;
-  qsa_write_index(ix, proj, cache, rows, p, tree, st);
+  qsa_write_index(ix, proj, cache, rows, p, tree, st, L);
   const int score_step = std::max(1, tile);
   const int att_step = std::max(score_step, attend_tile > 0 ? attend_tile : score_step);
   for (int first = 0; first < rows; first += att_step) {
@@ -3826,7 +3891,7 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
     for (int sub = 0; sub < n; sub += score_step) {
       const int m = std::min(score_step, n - sub);
       qsa_score_and_select(ix, proj, cache, first + sub, m, scores, stride, selected + size_t(sub) * ix.keep, p, tree,
-                           st, prefill_tc, select_scratch);
+                           st, prefill_tc, select_scratch, L);
     }
     if (!qsa) {
       qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, ld, out, first, n, p, tree, st, part, max_splits,
