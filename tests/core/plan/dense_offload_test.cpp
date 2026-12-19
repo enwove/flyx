@@ -11,6 +11,8 @@
 //     its copy fits beside one;
 //   - the output head, read in place at the measured dense rate, outvalues on the device the layers whose MLPs the CPU
 //     runs (an 8 GB card's plain decode keeps it resident);
+//   - a prompt shorter than the first wide shape prefills on the decode layout, streaming in a pass wider than a round
+//     the dense layers the decode reads in place, and reading them in place in a pass of a round's rows;
 //   - UnifiedPlanner::solve_decode_layout on a 30B dense model (64 layers, 18 GB Q4_K-sized and 12 GB IQ3_XXS-sized):
 //     8 GB VRAM + 16 GB RAM (7 GB pinned) fits only by streaming pageable dense layers; 8 GB + 32 GB (13 GB pinned)
 //     streams over a fast H2D link and keeps reading in place where the link gives the copy no edge; a 16 GB card
@@ -787,6 +789,54 @@ void test_head_resident_beside_cpu_layers() {
   check(census(p).cpu > 0 && census(p).streamed == 0, "the layers it displaces run their MLPs on the CPU, none streams");
 }
 
+// A prompt shorter than the first wide shape prefills on the decode layout.  A pass wider than a round streams the
+// dense layers the decode reads in place (whose MLPs the CPU runs there): the GEMM would read them from host memory.  A
+// pass of a round's rows reads them in place, as the decode's GEMV does.
+void test_short_prompt_streams_cpu_layers() {
+  DenseModel muse = shape30b(260 * kMiB);
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+  HardwareSpeeds sp = machine(26.1, 24.8, 72.0, 1760.0, /*bit_exact=*/true);
+  sp.dense_host_read_bytes_per_ms = 14.6e6;
+  DenseRig rig(muse, sp);
+  rig.budgets(uint64_t(4.6 * double(kGiB)), 14 * kGiB, 30 * kGiB);
+  rig.req.state.decode_streamed_weights = true;
+  rig.req.work.allow_host_compute = true;
+  for (int l = 0; l < muse.layers; ++l)
+    rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+  const UnifiedPlan home = rig.solve();
+  check(home.ok, "Muse-30B Q4_K 8GB: the decode layout solves: " + home.error);
+  if (!home.ok) return;
+  const auto dense_keeps = [](const UnifiedPlan& p, Keep k) {
+    int n = 0;
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::dense_weights && p.walk_plan.keep[size_t(o.id)] == k) ++n;
+    return n;
+  };
+  const int home_in_place = dense_keeps(home, Keep::host_read);
+  check(home_in_place > 0, "the decode reads dense layers in place (the CPU runs their MLPs)");
+  for (const int rows : {176, FLYX_MAX_ROWS}) {
+    PlanRequest pf = rig.req;
+    pf.work.rows = rows;
+    pf.work.pos_begin = 0;
+    pf.work.is_decode_round = false;
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.plan(pf);
+    const std::string what = std::to_string(rows) + "-row prompt on the decode layout";
+    check(p.ok && p.phase == 0 && p.manifest, what + ": a prefill plan: " + p.error);
+    if (!p.ok || !p.manifest) continue;
+    std::printf("%s: dense resident %d streamed %d host_read %d (decode: %d read in place), %.1f ms\n", what.c_str(),
+                dense_keeps(p, Keep::resident), dense_keeps(p, Keep::streamed), dense_keeps(p, Keep::host_read),
+                home_in_place, p.exec_ms);
+    if (rows > FLYX_MAX_ROWS)
+      check(dense_keeps(p, Keep::host_read) == 0 && dense_keeps(p, Keep::streamed) >= home_in_place,
+            what + ": the wide pass streams every dense layer the decode reads in place");
+    else
+      check(dense_keeps(p, Keep::host_read) == home_in_place && dense_keeps(p, Keep::streamed) == 0,
+            what + ": a round's rows read them in place");
+  }
+}
+
 // A large-vocabulary dense model on a tight pinned budget: the embed and head (936 MiB each) and every dense layer
 // read in place cannot all be pinned.  The layout moves dense layers to pageable (streamed) until what stays pinned
 // fits, or refuses with a reason: it never hands the bind a host_read object it must promote past the budget.
@@ -1039,6 +1089,7 @@ int main() {
   test_pageable_and_streaming();
   test_cpu_rests_ride_the_ring();
   test_head_resident_beside_cpu_layers();
+  test_short_prompt_streams_cpu_layers();
   test_decode_8g16g();
   test_decode_8g32g();
   test_measured_dense_rate();

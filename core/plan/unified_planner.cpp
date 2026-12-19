@@ -3214,6 +3214,10 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     };
     bool base_any_pg = false;
     uint64_t base_res_weight_bytes = 0;
+    // A pass wider than a round runs the GEMM kernels, which read a dense layer left in host memory once per tile of
+    // rows and far below the link's copy rate: such a layer streams through the arena (a copy, beside the compute)
+    // where the decode reads it in place.  Rounds and shorter passes read it as the decode's GEMV does, once.
+    const bool dense_streams = stay_pass > FLYX_MAX_ROWS;
     for (const ResourceObject& o : sm.objects) {
       const size_t id = size_t(o.id);
       const uint64_t k = object_key_of(o);
@@ -3228,7 +3232,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           base_swp.keep[id] = Keep::resident;
           base_swp.ownership[id] = OwnershipPolicy::single_copy;
           base_res_weight_bytes += o.bytes;
-        } else if (!is_pg && (direct ? home_wp.keep[id] == Keep::host_read : decode_plan.host_read_keys.count(k))) {
+        } else if (!is_pg && !(dense_streams && o.kind == ObjectKind::dense_weights) &&
+                   (direct ? home_wp.keep[id] == Keep::host_read : decode_plan.host_read_keys.count(k))) {
           base_swp.keep[id] = Keep::host_read;
           base_swp.ownership[id] = OwnershipPolicy::single_copy;
         } else {
@@ -3389,11 +3394,13 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           const auto bytes = sm.objects[id].bytes;
           if (packed(id)) used -= aligned(bytes);
           const bool pageable = swp.host_pageable[id] != 0;
-          swp.keep[id] = pageable ? Keep::streamed : Keep::host_read;
-          swp.ownership[id] = pageable ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
+          const bool streams = pageable || (dense_streams && sm.objects[id].kind == ObjectKind::dense_weights);
+          swp.keep[id] = streams ? Keep::streamed : Keep::host_read;
+          swp.ownership[id] = streams ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
           if (pageable) swp.stage_ahead = 2;
         }
-        // Pageable evictions can grow the arena. Correct only that measured residual, never undo a trim.
+        // Streamed evictions (pageable, or dense in a wide pass) can grow the arena. Correct only that measured
+        // residual, never undo a trim.
         swr = walk(sm, swp, swopt);
         if (!swr.valid) return false;
       }
