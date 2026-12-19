@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The machine's rates for the expert path's choice, measured on the device and the CPU (expert_path.h), and the
+// The machine's rates for MoE cold-expert planning, measured on the device and the CPU (expert_path.h), and the
 // options' resolution.
 #include <algorithm>
 #include <atomic>
@@ -7,52 +7,31 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
-#include <fstream>
-#include <map>
-#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <random>
-#include <sstream>
+#include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/row_pool.h"
 #include "core/interfaces/atomic_file.h"
-#include "backends/cuda/runtime/cuda_alloc.h"
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
-
-#if defined(_M_X64) || defined(__x86_64__)
-#include <immintrin.h>
-#endif
 
 namespace flyx::cuda {
 cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
-cudaError_t ddr_handoff_visit(uint32_t* mapped_ticket, const uint32_t* mapped_published, const uint32_t* mapped_abort,
-                              uint32_t* mapped_timed_out, uint32_t generation, uint64_t deadline_ns, cudaStream_t st);
 namespace {
 constexpr size_t kLinkBytes = size_t(64) << 20;    // pinned copies: past any cache on the way
 constexpr size_t kPlaneBytes = size_t(256) << 20;  // the CPU's reads: past a 96 MiB L3
 constexpr int kHidden = 2304;                      // Inkling-2-Mini's experts' K (the rates hardly depend on it)
-// One cold expert visit unit (~2.0 MB of NVFP4 weights: 1024 gate|up rows + 512 down rows at K = 2304, matching one
-// cold expert per visit in 1-row plain rounds and four cold experts per visit in 4-row verify rounds).
-constexpr size_t kVisitGuRows = 1024;
-constexpr size_t kVisitDownRows = 512;
-// Hard GPU wait deadline per visit (5 s): prevents an orphaned wait from hanging the stream if the host cannot reply.
-constexpr uint64_t kVisitWaitDeadlineNs = 5'000'000'000ull;
 
 bool is_cuda_context_fatal(cudaError_t err) {
   switch (err) {
@@ -89,7 +68,6 @@ struct ScopedProbeCuda {
   cudaStream_t st = nullptr;
   cudaEvent_t t0 = nullptr;
   cudaEvent_t t1 = nullptr;
-  cudaEvent_t ev = nullptr;
   cudaError_t fatal = cudaSuccess;
 
   bool note(cudaError_t e) {
@@ -103,7 +81,6 @@ struct ScopedProbeCuda {
 
   ~ScopedProbeCuda() {
     if (st) (void)cudaStreamSynchronize(st);
-    if (ev) cudaEventDestroy(ev);
     if (t1) cudaEventDestroy(t1);
     if (t0) cudaEventDestroy(t0);
     if (st) cudaStreamDestroy(st);
@@ -116,16 +93,6 @@ struct ScopedProbeCuda {
 struct JoinGuard {
   std::vector<std::thread>& workers;
   ~JoinGuard() {
-    for (auto& w : workers)
-      if (w.joinable()) w.join();
-  }
-};
-
-struct StopJoinGuard {
-  std::atomic<bool>& stop;
-  std::vector<std::thread>& workers;
-  ~StopJoinGuard() {
-    stop.store(true, std::memory_order_release);
     for (auto& w : workers)
       if (w.joinable()) w.join();
   }
@@ -223,9 +190,8 @@ double best_pass(int threads, size_t n, Fn fn) {
   return best;
 }
 
-// The CPU path's NVFP4 dot with its own fast kernels (the cold CPU path's choice: ggml's Q8_0 inputs and integer
-// dot where the type takes it, else the generic float kernel; never the removed GPU order) over NVFP4 rows of the
-// plane, one input row.
+// The CPU path's NVFP4 dot with its own fast kernels (ggml's Q8_0 inputs and integer dot where the type takes it,
+// else the generic float kernel) over NVFP4 rows of the plane, one input row.
 double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast) {
   const int dt = FLYX_DT_GGML_NVFP4;
   const size_t row = size_t(kHidden) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
@@ -298,252 +264,6 @@ double measure_exact_gflops(const uint8_t* plane, int threads, CpuIsa isa, int d
   return s > 0 ? total_flops / s / 1e9 : 0;
 }
 
-// Visit-level CPU path throughput (GB/s) at `round_rows` (1 or 4): measures either the GPU<->Host ticketed handoff
-// (including WDDM stream query flush) or the synchronous host-wait visit loop, activation quantization, and pool
-// dispatch (ColdPool or RowPool) for gate|up and down over fresh DRAM rows of `plane`.  `*cursor` advances
-// monotonically through the 256 MiB plane across passes and calls so large L3 caches cannot inflate 1-row visits.
-template <class DispatchFn>
-double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuIsa isa, bool fast,
-                         bool use_ticket_handoff, int round_rows, size_t* cursor) {
-  int device = 0;
-  cudaDeviceProp prop{};
-  const cudaError_t dev_err = cudaGetDevice(&device);
-  if (dev_err != cudaSuccess) {
-    throw_if_cuda_fatal(dev_err, "expert path visit probe");
-    cudaGetLastError();
-    return 0;
-  }
-  const cudaError_t prop_err = cudaGetDeviceProperties(&prop, device);
-  if (prop_err != cudaSuccess || (use_ticket_handoff && !prop.canMapHostMemory)) {
-    throw_if_cuda_fatal(prop_err, "expert path visit probe");
-    cudaGetLastError();
-    return 0;
-  }
-  const int dt = FLYX_DT_GGML_NVFP4;
-  QuantDot quant = nullptr;
-  FloatDot floats = nullptr;
-  size_t row = 0;
-  row = size_t(kHidden) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
-  quant = !fast ? nullptr : cold_ggml_kernel(dt, kHidden, isa);
-  floats = quant ? nullptr : cold_float_kernel(dt, kHidden, isa);
-  if (!quant && !floats) return 0;
-  const size_t total_rows = kPlaneBytes / row;
-  const size_t gu_rows = size_t(round_rows) * kVisitGuRows;
-  const size_t down_rows = size_t(round_rows) * kVisitDownRows;
-  const size_t visit_rows = gu_rows + down_rows;
-  if (visit_rows > total_rows) return 0;
-  const size_t visit_bytes = visit_rows * row;
-  const std::vector<float> x32(kHidden, 1.f);
-  std::vector<ColdQ8> x8(kHidden / 32);
-  if (quant)
-    quantize_ggml_q8_0(x32.data(), x8.data(), kHidden, isa);
-  else
-    prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
-
-  std::vector<double> rates;
-  rates.reserve(3);
-  cudaError_t fatal = cudaSuccess;
-  {
-    ScopedProbeCuda r;
-    const int warmup = round_rows == 1 ? 4 : 2;
-    const int timed = round_rows == 1 ? 32 : 12;
-    const uint32_t total = uint32_t(warmup + timed);
-    std::atomic<float> sink{0};
-    size_t pos = cursor ? (*cursor % total_rows) : 0;
-
-    auto run_visit_body = [&] {
-      for (int rr = 0; rr < round_rows; ++rr) {
-        if (quant)
-          quantize_ggml_q8_0(x32.data(), x8.data(), kHidden, isa);
-        else
-          prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
-      }
-      for (size_t phase_rows : {gu_rows, down_rows}) {
-        if (pos + phase_rows > total_rows) pos = 0;
-        const size_t base = pos;
-        pos += phase_rows;
-        dispatch_range(phase_rows, [&](size_t off_begin, size_t off_end) {
-          const size_t first = base + off_begin;
-          const size_t stop = base + off_end;
-          float sum = 0;
-          for (size_t rr_i = first; rr_i < stop; ++rr_i)
-            sum += quant ? quant(plane + rr_i * row, x8.data(), kHidden)
-                         : floats(plane + rr_i * row, x32.data(), kHidden);
-          sink.store(sum, std::memory_order_relaxed);
-        });
-      }
-    };
-
-    if (use_ticket_handoff) {
-      void* dev_words = nullptr;
-      if (r.note(cuda_alloc_pinned(&r.host, 256, cudaHostAllocMapped)) &&
-          r.note(cudaHostGetDevicePointer(&dev_words, r.host, 0)) &&
-          r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
-          r.note(cudaEventCreate(&r.t1))) {
-        auto* words = static_cast<uint32_t*>(r.host);
-        auto* dwords = static_cast<uint32_t*>(dev_words);
-        uint32_t* host_ticket = words;
-        uint32_t* host_pub = words + 16;        // separate cache line
-        uint32_t* host_abort = words + 32;      // separate cache line
-        uint32_t* host_timed_out = words + 48;  // separate cache line
-        uint32_t* dev_ticket = dwords;
-        uint32_t* dev_pub = dwords + 16;
-        uint32_t* dev_abort = dwords + 32;
-        uint32_t* dev_timed_out = dwords + 48;
-
-        for (int pass = 0; pass < 3; ++pass) {
-          *host_ticket = 0;
-          *host_pub = 0;
-          *host_abort = 0;
-          *host_timed_out = 0;
-          std::atomic<bool> abort{false};
-          std::atomic<bool> driver_failed{false};
-          std::exception_ptr driver_err;
-          auto cancel_wait = [&] {
-            abort.store(true, std::memory_order_release);
-            std::atomic_ref<uint32_t>(*host_abort).store(1u, std::memory_order_release);
-            std::atomic_ref<uint32_t>(*host_pub).store(total, std::memory_order_release);
-          };
-          struct DriverGuard {
-            std::atomic<bool>& abort;
-            uint32_t* host_abort;
-            uint32_t* host_pub;
-            uint32_t total;
-            cudaStream_t st;
-            std::thread driver;
-            void cancel() {
-              abort.store(true, std::memory_order_release);
-              std::atomic_ref<uint32_t>(*host_abort).store(1u, std::memory_order_release);
-              std::atomic_ref<uint32_t>(*host_pub).store(total, std::memory_order_release);
-            }
-            ~DriverGuard() {
-              cancel();
-              if (st) (void)cudaStreamSynchronize(st);
-              if (driver.joinable()) driver.join();
-            }
-          } guard{abort, host_abort, host_pub, total, r.st, {}};
-          guard.driver = std::thread([&] {
-            try {
-              const std::atomic_ref<uint32_t> obs(*host_ticket);
-              std::atomic_ref<uint32_t> pub(*host_pub);
-              for (uint32_t g = 1; g <= total; ++g) {
-                while (int32_t(obs.load(std::memory_order_acquire) - g) < 0) {
-                  if (abort.load(std::memory_order_relaxed)) {
-                    pub.store(total, std::memory_order_release);
-                    return;
-                  }
-#if defined(_M_X64) || defined(__x86_64__)
-                  _mm_pause();
-#else
-                  std::this_thread::yield();
-#endif
-                }
-                invoke_probe_worker_hook(2, 0);
-                run_visit_body();
-                pub.store(g, std::memory_order_release);
-              }
-            } catch (...) {
-              driver_err = std::current_exception();
-              driver_failed.store(true, std::memory_order_release);
-              cancel_wait();
-            }
-          });
-
-          bool ok = true;
-          for (uint32_t g = 1; g <= total && ok; ++g) {
-            if (driver_failed.load(std::memory_order_acquire)) {
-              ok = false;
-              break;
-            }
-            if (g == uint32_t(warmup + 1) && !r.note(cudaEventRecord(r.t0, r.st))) {
-              ok = false;
-              break;
-            }
-            if (!r.note(ddr_handoff_visit(dev_ticket, dev_pub, dev_abort, dev_timed_out, g, kVisitWaitDeadlineNs,
-                                          r.st))) {
-              ok = false;
-              break;
-            }
-            const cudaError_t q = cudaStreamQuery(r.st);
-            if (q != cudaSuccess && q != cudaErrorNotReady) {
-              r.note(q);
-              ok = false;
-              break;
-            }
-          }
-          if (driver_failed.load(std::memory_order_acquire)) ok = false;
-          if (ok && !r.note(cudaEventRecord(r.t1, r.st))) ok = false;
-          if (!ok) cancel_wait();
-          if (ok && !r.note(cudaEventSynchronize(r.t1))) {
-            ok = false;
-            cancel_wait();
-          }
-          // Establish GPU stream completion before joining/resetting mailbox words or freeing mapped memory.
-          if (!r.note(cudaStreamSynchronize(r.st))) ok = false;
-          cancel_wait();
-          guard.driver.join();
-          if (driver_err) {
-            rates.clear();
-            if (r.fatal != cudaSuccess) break;
-            std::rethrow_exception(driver_err);
-          }
-          if (std::atomic_ref<uint32_t>(*host_timed_out).load(std::memory_order_acquire) != 0) ok = false;
-          float ms = 0;
-          if (!ok || !r.note(cudaEventElapsedTime(&ms, r.t0, r.t1)) || !(ms > 0)) {
-            // Stop the entire probe on the first failed pass so no subsequent pass runs after a stream or handoff
-            // failure.
-            rates.clear();
-            break;
-          }
-          rates.push_back(double(timed) * double(visit_bytes) / (double(ms) * 1e-3) / 1e9);
-        }
-        if (cursor) *cursor = pos;
-        r.drain();
-      }
-    } else {
-      // Synchronous host-wait visit loop (when ticketed/mapped handoff or driver thread is disabled).
-      if (r.note(cuda_alloc_pinned(&r.host, 256, cudaHostAllocDefault)) && r.note(cuda_alloc_device(&r.device, 256)) &&
-          r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
-          r.note(cudaEventCreate(&r.t1)) && r.note(cudaEventCreate(&r.ev))) {
-        std::memset(r.host, 0, 256);
-        for (int pass = 0; pass < 3; ++pass) {
-          bool ok = true;
-          for (uint32_t g = 1; g <= total && ok; ++g) {
-            if (g == uint32_t(warmup + 1) && !r.note(cudaEventRecord(r.t0, r.st))) {
-              ok = false;
-              break;
-            }
-            if (!r.note(cudaEventRecord(r.ev, r.st)) || !r.note(cudaEventSynchronize(r.ev))) {
-              ok = false;
-              break;
-            }
-            run_visit_body();
-            if (!r.note(cudaMemcpyAsync(r.device, r.host, 256, cudaMemcpyHostToDevice, r.st))) {
-              ok = false;
-              break;
-            }
-          }
-          if (ok && (!r.note(cudaEventRecord(r.t1, r.st)) || !r.note(cudaEventSynchronize(r.t1)))) ok = false;
-          if (!r.note(cudaStreamSynchronize(r.st))) ok = false;
-          float ms = 0;
-          if (!ok || !r.note(cudaEventElapsedTime(&ms, r.t0, r.t1)) || !(ms > 0)) {
-            rates.clear();
-            break;
-          }
-          rates.push_back(double(timed) * double(visit_bytes) / (double(ms) * 1e-3) / 1e9);
-        }
-        if (cursor) *cursor = pos;
-        r.drain();
-      }
-    }
-    fatal = r.fatal;
-  }
-  throw_if_cuda_fatal(fatal, "expert path visit probe");
-  if (rates.empty()) return 0;
-  std::sort(rates.begin(), rates.end());
-  return rates[rates.size() / 2];
-}
-
 // The hybrid's actual NVFP4 gate|up dot over split planes: float32 vector SIMD (cold_split_f32_dot) for FLYX_DT_NVFP4,
 // and int8 ColdQ8 SIMD (cold_split_q8_dot on prepare_cold_q8 inputs) for FLYX_DT_GGML_NVFP4 (q8 rounds).
 double measure_exact(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
@@ -574,24 +294,22 @@ double measure_exact(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
   return s > 0 ? double(rows * row) / s / 1e9 : 0;
 }
 
-// Measure solo GPU mapped-page read rate (`link_mapped`) and concurrent GPU mapped-read + hybrid CPU gate|up rates
-// for both vec and q8 rounds over shared host DDR.
-void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, double* link_mapped,
-                               double* link_vec, double* exact_vec, double* link_q8, double* exact_q8) {
-  *link_mapped = *link_vec = *exact_vec = *link_q8 = *exact_q8 = 0;
+// Solo GPU mapped-page read rate (`link_mapped`, GB/s) over mapped host memory.
+double measure_link_mapped() {
+  double best = 0;
   int device = 0;
   cudaDeviceProp prop{};
   const cudaError_t dev_err = cudaGetDevice(&device);
   if (dev_err != cudaSuccess) {
-    throw_if_cuda_fatal(dev_err, "expert path hybrid probe");
+    throw_if_cuda_fatal(dev_err, "expert path mapped probe");
     cudaGetLastError();
-    return;
+    return 0;
   }
   const cudaError_t prop_err = cudaGetDeviceProperties(&prop, device);
   if (prop_err != cudaSuccess || !prop.canMapHostMemory || prop.multiProcessorCount <= 0) {
-    throw_if_cuda_fatal(prop_err, "expert path hybrid probe");
+    throw_if_cuda_fatal(prop_err, "expert path mapped probe");
     cudaGetLastError();
-    return;
+    return 0;
   }
   const int sms = prop.multiProcessorCount;
   cudaError_t fatal = cudaSuccess;
@@ -629,106 +347,14 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
       };
       // Solo mapped-page read rate (1 warm-up pass, best of 3 runs of 2 passes).
       if (gpu_scan(1) > 0) {
-        for (int i = 0; i < 3 && r.fatal == cudaSuccess; ++i) *link_mapped = std::max(*link_mapped, gpu_scan(2));
+        for (int i = 0; i < 3 && r.fatal == cudaSuccess; ++i) best = std::max(best, gpu_scan(2));
       }
-
-      // Concurrent GPU mapped read + hybrid CPU gate|up over shared host DDR for vec (float32) and q8 (ColdQ8) rounds.
-      const size_t p_row = kHidden / 2, s_row = kHidden / 16, row = p_row + s_row, rows = kPlaneBytes / row;
-      const std::vector<float> x(kHidden, 1.f);
-      std::vector<ColdQ8> xq_shared(kHidden / 32);
-      prepare_cold_q8(x.data(), xq_shared.data(), kHidden, isa);
-      struct alignas(64) Progress {
-        std::atomic<uint64_t> bytes{0};
-      };
-      auto measure_pair = [&](int dtype, double* out_link, double* out_exact) {
-        if ((dtype != FLYX_DT_NVFP4 && dtype != FLYX_DT_GGML_NVFP4) || !(*link_mapped > 0) || r.fatal != cudaSuccess)
-          return;
-        auto progress = std::make_unique<Progress[]>(size_t(threads));
-        Progress* const prog = progress.get();
-        std::atomic<bool> stop{false};
-        std::atomic<bool> failed{false};
-        std::mutex err_mu;
-        std::exception_ptr first_err;
-        std::vector<std::thread> workers;
-        workers.reserve(size_t(threads));
-        constexpr size_t kChunkRows = 256;
-        uint64_t b0 = 0, b1 = 0;
-        double gl = 0, wall = 0;
-        std::atomic<float> sink{0};
-        {
-          StopJoinGuard guard{stop, workers};
-          for (int t = 0; t < threads; ++t) {
-            workers.emplace_back([&plane, &stop, &failed, &err_mu, &first_err, prog, rows, row, p_row, s_row, threads,
-                                  isa, t, &sink, dtype, &xq_shared] {
-              try {
-                const size_t lo = rows * size_t(t) / size_t(threads);
-                const size_t hi = rows * size_t(t + 1) / size_t(threads);
-                size_t pos = lo;
-                uint64_t done = 0;
-                thread_local std::vector<uint8_t> tmp;
-                if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_split_scratch_bytes(kHidden))
-                  tmp.resize(cold_split_scratch_bytes(kHidden));
-                const std::vector<float> in(kHidden, 1.f);
-                invoke_probe_worker_hook(1, t);
-                while (!stop.load(std::memory_order_relaxed)) {
-                  const size_t stop_r = std::min(pos + kChunkRows, hi);
-                  float sum = 0;
-                  for (size_t w = pos; w < stop_r; ++w) {
-                    if (dtype == FLYX_DT_GGML_NVFP4)
-                      sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, plane + w * p_row,
-                                               plane + rows * p_row + w * s_row, xq_shared.data(), kHidden, isa);
-                    else
-                      sum += cold_split_f32_dot(dtype, plane + w * p_row,
-                                           plane + rows * p_row + w * s_row, in.data(), kHidden, tmp.data(), isa);
-                  }
-                  sink.store(sum, std::memory_order_relaxed);
-                  done += uint64_t(stop_r - pos) * uint64_t(row);
-                  prog[size_t(t)].bytes.store(done, std::memory_order_relaxed);
-                  pos = stop_r < hi ? stop_r : lo;
-                }
-              } catch (...) {
-                {
-                  std::lock_guard lock(err_mu);
-                  if (!first_err) first_err = std::current_exception();
-                }
-                failed.store(true, std::memory_order_release);
-                stop.store(true, std::memory_order_release);
-              }
-            });
-          }
-          for (int t = 0; t < threads && !failed.load(std::memory_order_acquire); ++t) {
-            while (!prog[size_t(t)].bytes.load(std::memory_order_relaxed) && !failed.load(std::memory_order_acquire))
-              std::this_thread::yield();
-          }
-          if (!failed.load(std::memory_order_acquire)) {
-            auto sum_bytes = [prog, threads] {
-              uint64_t b = 0;
-              for (int t = 0; t < threads; ++t) b += prog[size_t(t)].bytes.load(std::memory_order_relaxed);
-              return b;
-            };
-            b0 = sum_bytes();
-            const auto t_start = std::chrono::steady_clock::now();
-            gl = gpu_scan(3);
-            wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-            b1 = sum_bytes();
-          }
-        }
-        if (first_err) {
-          if (r.fatal != cudaSuccess) return;
-          std::rethrow_exception(first_err);
-        }
-        if (gl > 0 && wall > 0 && b1 > b0) {
-          *out_link = gl;
-          *out_exact = double(b1 - b0) / wall / 1e9;
-        }
-      };
-      measure_pair(FLYX_DT_NVFP4, link_vec, exact_vec);
-      measure_pair(FLYX_DT_GGML_NVFP4, link_q8, exact_q8);
       r.drain();
     }
     fatal = r.fatal;
   }
-  throw_if_cuda_fatal(fatal, "expert path hybrid probe");
+  throw_if_cuda_fatal(fatal, "expert path mapped probe");
+  return best;
 }
 
 }  // namespace
@@ -757,24 +383,6 @@ CpuIsa hybrid_isa(const BackendOptions& o) {
   const CpuIsa widest = cold_fast_isa();
   return o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
 }
-
-void select_active_rates(const BackendOptions& o, PathRates* r) {
-  r->cpu = r->cpu_ggml;
-  r->cpu_r1 = r->cpu_ggml_r1;
-  r->cpu_r4 = r->cpu_ggml_r4;
-  const int rounds = nvfp4_rounds_of(o.kernels);
-  r->exact = rounds == kNvfp4RoundsQ8 ? r->exact_q8 : rounds == kNvfp4RoundsVec ? r->exact_vec : 0;
-  r->hybrid_link = rounds == kNvfp4RoundsQ8   ? r->hybrid_link_q8
-                   : rounds == kNvfp4RoundsVec ? r->hybrid_link_vec
-                                               : 0;
-  r->hybrid_exact = rounds == kNvfp4RoundsQ8   ? r->hybrid_exact_q8
-                    : rounds == kNvfp4RoundsVec ? r->hybrid_exact_vec
-                                                : 0;
-}
-
-bool effective_cpu_planes(const BackendOptions& o) { return o.keep_expert_archive && o.expert_cpu_kernels; }
-
-bool effective_ticket_handoff(const BackendOptions& o) { return !o.profile && o.keep_expert_archive; }
 
 std::string path_machine_prefix(const BackendOptions& o) {
   int device = 0, driver = 0;
@@ -822,17 +430,13 @@ std::string path_machine_v3(const BackendOptions& o) {
   return s + part;
 }
 
-// What the v5 rates cache depends on: hardware/driver prefix, thread counts, ISA limits, and execution-mode flags
-// that change visit throughput.
+// What the v7 rates cache depends on: hardware/driver prefix, thread counts, and ISA/kernel limits.
 std::string path_rates_machine(const BackendOptions& o) {
   std::string s = path_machine_prefix(o);
   if (s.empty()) return s;
   char part[128];
-  // Every choice's rates are measured together, so the order and the rounds pick among them and stay out of the key.
-  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d|%d|%d|%d", cpu_path_threads(o), effective_hybrid_threads(o), o.expert_simd,
-                int(o.expert_cpu_kernels), int(hybrid_isa(o)), /*the retired expert_cpu_pool's default=*/1,
-                std::max(0, o.expert_cpu_spin_us), int(effective_ticket_handoff(o)));
-  if (effective_cpu_planes(o)) s += "|planes";
+  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", cpu_path_threads(o), effective_hybrid_threads(o), o.expert_simd,
+                int(o.expert_cpu_kernels), int(hybrid_isa(o)));
   return s + part;
 }
 
@@ -859,16 +463,13 @@ std::optional<bool> query_can_map_host_memory() {
   return prop.canMapHostMemory != 0;
 }
 
-bool rates_complete_for(const PathRates& r, std::optional<bool> can_map, bool use_ticket_handoff) {
+bool rates_complete_for(const PathRates& r, std::optional<bool> can_map) {
   if (!can_map.has_value()) return false;
-  const bool visit_expected = !use_ticket_handoff || *can_map;
-  const bool hybrid_expected = *can_map;
-  // The removed GPU-order CPU rates (cpu_gpu*) stay 0 and are not required; both q8 and vec hybrid rates are measured
-  // and required so auto prices either round mode consistently.
+  const bool mapped_expected = *can_map;
+  // The removed GPU-order CPU rate (`cpu_gpu`) stays 0 and is not required; both q8 and vec hybrid rates are measured
+  // and required so the planner prices either round mode consistently.
   return r.link > 0 && r.cpu_ggml > 0 && r.exact_vec > 0 && r.exact_q8 > 0 && r.exact_vec_gflops > 0 &&
-         r.exact_q8_gflops > 0 && (!visit_expected || (r.cpu_ggml_r1 > 0 && r.cpu_ggml_r4 > 0)) &&
-         (!hybrid_expected || (r.link_mapped > 0 && r.hybrid_link_vec > 0 && r.hybrid_exact_vec > 0 &&
-                               r.hybrid_link_q8 > 0 && r.hybrid_exact_q8 > 0));
+         r.exact_q8_gflops > 0 && (!mapped_expected || r.link_mapped > 0);
 }
 
 PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<bool> known_can_map = std::nullopt) {
@@ -878,12 +479,10 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
   r.cpu_threads = cpu_path_threads(o);
   r.hybrid_threads = effective_hybrid_threads(o);
   const std::optional<bool> can_map = known_can_map.has_value() ? known_can_map : query_can_map_host_memory();
-  const bool use_ticket_handoff = effective_ticket_handoff(o);
   std::vector<uint8_t> plane;
   try {
     plane.resize(kPlaneBytes);
   } catch (const std::bad_alloc&) {
-    select_active_rates(o, &r);
     return r;
   }
   std::mt19937_64 rng(2026);
@@ -891,9 +490,6 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
     const uint64_t v = rng();
     std::memcpy(plane.data() + i, &v, 8);
   }
-  // Every choice's CPU-side rate (a chooser compares them from one probe); cpu and exact: the options' own.
-  // The GPU-order CPU rates were removed with the GPU-bits kernels (Gate 4): new probes leave them at 0, while
-  // both q8 and vec hybrid rates are measured.
   const CpuIsa isa = cpu_isa_limit(o.expert_simd);
   auto safe_probe = [](auto&& fn) {
     try {
@@ -906,7 +502,7 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
   };
   safe_probe([&] {
     r.cpu_ggml = measure_cpu_path(plane.data(), r.cpu_threads, isa, o.expert_cpu_kernels);
-    r.cpu_gpu = r.cpu_gpu_r1 = r.cpu_gpu_r4 = 0;
+    r.cpu_gpu = 0;
   });
   safe_probe([&] {
     r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
@@ -914,38 +510,12 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
     r.exact_vec_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
     r.exact_q8_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
   });
-  safe_probe([&] {
-    size_t cursor = 0;
-    auto run_visits = [&](auto&& dispatch_range) {
-      r.cpu_ggml_r1 =
-          measure_cpu_visit(plane.data(), dispatch_range, isa, o.expert_cpu_kernels, use_ticket_handoff, 1, &cursor);
-      r.cpu_ggml_r4 = measure_cpu_visit(plane.data(), dispatch_range, isa, o.expert_cpu_kernels, use_ticket_handoff,
-                                        kPathProbeWideRows, &cursor);
-    };
-    ColdPool pool(r.cpu_threads, std::max(0, o.expert_cpu_spin_us));
-    constexpr size_t kTaskRows = 64;
-    run_visits([&](size_t phase_rows, auto&& body) {
-      const int tasks = int((phase_rows + kTaskRows - 1) / kTaskRows);
-      pool.run(tasks, [&](int t) {
-        const size_t first = size_t(t) * kTaskRows;
-        const size_t stop = std::min(first + kTaskRows, phase_rows);
-        body(first, stop);
-      });
-    });
-  });
-  safe_probe([&] {
-    measure_hybrid_concurrent(plane.data(), r.hybrid_threads, hybrid_isa(o), &r.link_mapped, &r.hybrid_link_vec,
-                              &r.hybrid_exact_vec, &r.hybrid_link_q8, &r.hybrid_exact_q8);
-  });
-  if (complete) *complete = rates_complete_for(r, can_map, use_ticket_handoff);
-  select_active_rates(o, &r);
+  safe_probe([&] { r.link_mapped = measure_link_mapped(); });
+  if (complete) *complete = rates_complete_for(r, can_map);
   return r;
 }
 std::mutex g_rates_override_mu;
 std::optional<PathRates> g_rates_override;
-std::mutex g_commit_headroom_override_mu;
-bool g_commit_headroom_override_set = false;
-std::optional<uint64_t> g_commit_headroom_override;
 }  // namespace
 
 void expert_path_rates_override_for_test(const PathRates* rates) {
@@ -959,17 +529,6 @@ void expert_path_rates_override_for_test(const PathRates* rates) {
 bool expert_path_rates_overridden() {
   std::lock_guard lock(g_rates_override_mu);
   return g_rates_override.has_value();
-}
-
-void expert_path_commit_headroom_override_for_test(const std::optional<uint64_t>* headroom) {
-  std::lock_guard lock(g_commit_headroom_override_mu);
-  if (headroom) {
-    g_commit_headroom_override_set = true;
-    g_commit_headroom_override = *headroom;
-  } else {
-    g_commit_headroom_override_set = false;
-    g_commit_headroom_override.reset();
-  }
 }
 
 void expert_path_probe_worker_hook_for_test(ProbeWorkerHook hook, void* ctx) {
@@ -993,18 +552,12 @@ uint64_t expert_path_rates_key_for_test(const BackendOptions& o) {
   return machine.empty() ? 0 : expert_path_key(machine);
 }
 
-// Removed with the GPU-bits reproduction kernels in Gate 4: no CPU arithmetic reproduces the mapped path's bits
-// (this was cpu_path_bit_identical's check). The CPU path always uses its own arithmetic, so auto prices it at the
-// plain 1-row shape; see resolve_expert_path and cpu_path_moves_tokens (loader/bind.cpp).
-
 PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   {
     std::lock_guard lock(g_rates_override_mu);
     if (g_rates_override) {
       if (source) *source = "override";
-      PathRates out = *g_rates_override;
-      select_active_rates(o, &out);
-      return out;
+      return *g_rates_override;
     }
   }
   static std::mutex mu;
@@ -1014,7 +567,6 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
     bool complete = false;
     PathRates r = measure_rates(o, &complete);
     if (source) *source = "measured";
-    select_active_rates(o, &r);
     return r;
   }
   const uint64_t key = expert_path_key(machine);
@@ -1022,19 +574,16 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   for (const auto& [k, r] : kept)
     if (k == key) {
       if (source) *source = "kept";
-      PathRates out = r;
-      select_active_rates(o, &out);
-      return out;
+      return r;
     }
   PathRates r;
   const std::optional<bool> can_map = query_can_map_host_memory();
-  const bool use_ticket_handoff = effective_ticket_handoff(o);
   const auto folder = expert_path_folder(o.expert_path_cache);
   const auto file = folder.empty() ? folder : expert_path_file(folder, key);
   bool cached = false;
   if (!file.empty()) {
     if (const auto text = interfaces::read_small_file(file, 64u << 10))
-      cached = decode_path_rates(*text, key, &r) && rates_complete_for(r, can_map, use_ticket_handoff);
+      cached = decode_path_rates(*text, key, &r) && rates_complete_for(r, can_map);
   }
   bool complete = cached;
   if (!cached) {
@@ -1046,7 +595,6 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   }
   if (source) *source = cached ? "cached" : "measured";
   if (complete) kept.emplace_back(key, r);
-  select_active_rates(o, &r);
   return r;
 }
 
@@ -1063,9 +611,7 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   const bool file = nvfp4_expert_file(d);
   if (!o->moe_pairs_f16_given) o->kernels.moe_pairs_f16 = file;
   const Nvfp4Decode c = nvfp4_decode_for(file, rounds_given ? nvfp4_rounds_of(o->kernels) : -1,
-                                         o->moe_situ_given ? int(o->kernels.moe_situ == kSituExact) : -1,
-                                         // Ignored (deprecated no-op): the CPU path always uses its own arithmetic.
-                                         -1);
+                                         o->moe_situ_given ? int(o->kernels.moe_situ == kSituExact) : -1);
   if (!o->kernels.moe_vec) o->kernels.moe_nvfp4_rounds = c.rounds;
   o->kernels.moe_situ = c.exact_situ ? kSituExact : kSituFast;
   if (!why || !file) return;
@@ -1079,61 +625,6 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
          (rounds_given ? " (given)" : "") + ", moe_situ=" + (c.exact_situ ? "exact" : "fast") +
          (o->moe_situ_given ? " (given)" : "") + ", expert_cpu_order=ggml (the GPU order was removed)" +
          (o->expert_cpu_kernels ? "" : ", expert_cpu_kernels=0");
-}
-
-namespace {
-// The commit this process may still charge: test override if set, else the shared growth-aware commit_room() reading
-// (Windows: current commit headroom plus reachable page-file growth; nullopt elsewhere, where device memory is not
-// charged to host commit).
-std::optional<uint64_t> test_or_live_commit_headroom() {
-  {
-    std::lock_guard lock(g_commit_headroom_override_mu);
-    if (g_commit_headroom_override_set) return g_commit_headroom_override;
-  }
-  const uint64_t room = commit_room();
-  if (room == UINT64_MAX) return std::nullopt;
-  return room;
-}
-}  // namespace
-
-bool check_cpu_path_host_commit(const BackendOptions& o, uint64_t bytes, uint64_t device_vram, std::string* why) {
-  if (why) why->clear();
-  if (o.host_room && !cpu_path_fits_host(bytes, o.host_room)) {
-    if (why) {
-      const char* what = !o.keep_expert_archive ? "the CPU's copy of the cold experts"
-                                                : "the cold experts' archive and the CPU's copy of them";
-      char msg[256];
-      std::snprintf(msg, sizeof(msg), "its host memory (%.2f GiB: %s) is past %.0f%% of the host room (%.2f GiB)",
-                    double(bytes) / (1 << 30), what, 100 * kCpuPathHostShare, double(o.host_room) / (1 << 30));
-      *why = msg;
-    }
-    return false;
-  }
-  const std::optional<uint64_t> commit = test_or_live_commit_headroom();
-  if (commit.has_value()) {
-    // Where device memory is charged to host commit (Windows), the VRAM the load may take: the caller's hypothetical
-    // device_vram, else live free VRAM.
-    uint64_t device_need = device_vram;
-    if (!device_need) {
-      size_t device_free = 0, device_total = 0;
-      if (gpu_memory(&device_free, &device_total)) device_need = uint64_t(device_free);
-      cudaGetLastError();
-    }
-    const bool exhausted = *commit == 0 && (bytes > 0 || device_need > 0);
-    if (exhausted || !cpu_path_fits_commit(bytes, device_need, *commit)) {
-      if (why) {
-        char msg[256];
-        std::snprintf(msg, sizeof(msg),
-                      "its host memory (%.2f GiB) and the device memory the load may take (%.2f GiB, charged to "
-                      "commit here) are past %.0f%% of the commit headroom (%.2f GiB)",
-                      double(bytes) / (1 << 30), double(device_need) / (1 << 30), 100 * kCpuPathHostShare,
-                      double(*commit) / (1 << 30));
-        *why = msg;
-      }
-      return false;
-    }
-  }
-  return true;
 }
 
 void resolve_expert_path(BackendOptions* o, std::string* why) {

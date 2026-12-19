@@ -161,8 +161,19 @@ class HybridPool {
   };
   struct Plane {
     const uint8_t* base = nullptr;
+    size_t bytes = 0;
     size_t pages = 0, granule = 0;
+    bool all_readable = false;
     std::vector<uint8_t> readable;
+  };
+  struct PollBox {
+    HybridMailbox* box = nullptr;
+    std::atomic<uint32_t> seen{0};
+  };
+  struct PollSnap {
+    std::unique_ptr<PollBox[]> items;
+    size_t count = 0;
+    size_t capacity = 0;
   };
   struct Visit {
     HybridMailbox* box = nullptr;
@@ -207,6 +218,9 @@ class HybridPool {
     uint64_t tag = 0;
     Q4KPanelMatrix mat;
   };
+  void insert_plane_locked(Plane&& plane);
+  bool readable_locked(const void* at, size_t bytes) const noexcept;
+  void wait_lead_poll_quiescent() const noexcept;
   const Q4KPanelMatrix* find_q4k_panel_locked(uint64_t payload, uint64_t scales, int rows, int cols) const noexcept;
   void update_panel_bytes_locked(size_t new_total) noexcept;
   Q4KPanelIsa active_q4k_isa() const noexcept;
@@ -215,7 +229,7 @@ class HybridPool {
   bool start(Box& box, uint32_t bell);  // under lead_mu_
   void run_chunk(Visit& v, int chunk, int worker_index);
   void run_down_chunk(Visit& v, int chunk, int worker_index);
-  bool current_done() const;            // under lead_mu_
+  bool current_done() const;
   void wait_current();                  // under lead_mu_
 
   CpuIsa isa_;
@@ -224,16 +238,20 @@ class HybridPool {
   std::vector<std::thread> workers_;
   std::mutex planes_mu_;
   std::vector<Plane> planes_;
+  bool planes_disjoint_ = true;
   std::mutex lead_mu_;  // the leader's: starts a visit; add, remove, quiesce and panel cache sync take it too
   std::unordered_map<Q4KPanelKey, std::unique_ptr<Q4KPanelEntry>, Q4KPanelKeyHash> q4k_panels_;
   std::atomic<size_t> panel_bytes_{0};
   std::atomic<size_t> panel_count_{0};
   std::function<void(int64_t)> panel_bytes_cb_;
-  std::mutex boxes_mu_;
-  std::vector<Box> boxes_;
-  size_t next_box_ = 0;
+  std::vector<Box> boxes_;                 // under lead_mu_
+  size_t next_box_ = 0;                    // under lead_mu_
+  std::unique_ptr<PollSnap> active_snap_;  // under lead_mu_: owns current published lock-free poll snapshot
+  std::atomic<const PollSnap*> poll_snap_{nullptr};
+  // Single-reader RCU epoch written only by worker 0 (lead): odd while polling poll_snap_, even when quiescent.
+  alignas(64) std::atomic<uint64_t> lead_poll_epoch_{0};
   Visit visits_[2];
-  uint64_t visit_id_ = 0;              // under lead_mu_: the last visit started
+  std::atomic<uint64_t> visit_id_{0};  // written under lead_mu_ by worker 0: the last visit started
   std::atomic<uint64_t> cursor_{0};    // (visit id << 32) | its next chunk
   std::atomic<bool> paused_{false}, stop_{false};
   std::atomic<int64_t> awake_until_{0};  // steady clock nanoseconds

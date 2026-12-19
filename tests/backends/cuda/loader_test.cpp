@@ -916,7 +916,6 @@ void explicit_pinned_cap_sessions() {
 // machine busy with other programs can refuse a session whose room the lend alone says it has (serve's first start on a
 // PC running other builds: 6.52 GB asked, DXGI's room 7.0 GB, the driver out of memory (2)).  A commit room below what
 // a session pins is a pinned shortfall (pinned_short).
-// The CPU-path commit guard (check_cpu_path_host_commit) reads the same commit_room().
 void pinned_commit_bound() {
   CK(cudaSetDevice(0));
   remember_device(0);  // DXGI's lend of this device (not Windows: none)
@@ -957,16 +956,6 @@ void pinned_commit_bound() {
   require(seq_size(&m, &layout, &tight) == 0 && tight.pinned_short > 0,
           ("one byte of commit leaves the session short of it (" + std::to_string(tight.pinned_short) + " bytes short)")
               .c_str());
-  // The CPU-path commit guard reads the same commit_room() (75% rule, no pinned_left reserve).
-  BackendOptions guard_opts;
-  guard_opts.host_room = 0;
-  std::string guard_why;
-  commit_room_for_test(10ull << 30);
-  require(!check_cpu_path_host_commit(guard_opts, 4ull << 30, 4ull << 30, &guard_why) && !guard_why.empty(),
-          "CPU-path commit guard rejects 8 GiB at 10 GiB forced commit room");
-  commit_room_for_test(20ull << 30);
-  require(check_cpu_path_host_commit(guard_opts, 4ull << 30, 4ull << 30, &guard_why),
-          "CPU-path commit guard accepts 8 GiB at 20 GiB forced commit room");
   commit_room_for_test(0);
 }
 
@@ -4266,11 +4255,9 @@ void nvfp4_experts_and_rates_keys() {
 }  // namespace
 
 cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
-cudaError_t ddr_handoff_visit(uint32_t* mapped_ticket, const uint32_t* mapped_published, const uint32_t* mapped_abort,
-                              uint32_t* mapped_timed_out, uint32_t generation, uint64_t deadline_ns, cudaStream_t st);
 
 namespace {
-void ddr_handoff_bounded_cancel() {
+void ddr_mapped_read_smoke() {
   int dev = 0;
   cudaDeviceProp prop{};
   if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
@@ -4278,34 +4265,8 @@ void ddr_handoff_bounded_cancel() {
     cudaGetLastError();
     return;
   }
-  void *host_words = nullptr, *dev_words = nullptr;
   cudaStream_t st = nullptr;
-  require(cudaHostAlloc(&host_words, 256, cudaHostAllocMapped) == cudaSuccess, "alloc mapped mailbox");
-  require(cudaHostGetDevicePointer(&dev_words, host_words, 0) == cudaSuccess, "device ptr for mailbox");
-  require(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "create stream for mailbox");
-  auto* hw = static_cast<uint32_t*>(host_words);
-  auto* dw = static_cast<uint32_t*>(dev_words);
-
-  // 1) Deadline exit: no host reply and abort=0 -> GPU exits after 5 ms and marks timed_out=1.
-  hw[0] = hw[16] = hw[32] = hw[48] = 0;
-  require(ddr_handoff_visit(dw, dw + 16, dw + 32, dw + 48, 1u, 5'000'000ull, st) == cudaSuccess,
-          "ddr_handoff_visit deadline launch succeeds");
-  require(cudaStreamSynchronize(st) == cudaSuccess, "ddr_handoff_visit deadline synchronizes cleanly");
-  require(std::atomic_ref<uint32_t>(hw[0]).load(std::memory_order_acquire) == 1u &&
-              std::atomic_ref<uint32_t>(hw[48]).load(std::memory_order_acquire) == 1u,
-          "ddr_handoff_visit records ticket and sets timed_out on deadline");
-
-  // 2) Host abort exit: host sets abort=1 -> GPU exits without timing out.
-  hw[0] = hw[16] = hw[32] = hw[48] = 0;
-  require(ddr_handoff_visit(dw, dw + 16, dw + 32, dw + 48, 1u, 5'000'000'000ull, st) == cudaSuccess,
-          "ddr_handoff_visit abort launch succeeds");
-  (void)cudaStreamQuery(st);
-  std::atomic_ref<uint32_t>(hw[32]).store(1u, std::memory_order_release);
-  require(cudaStreamSynchronize(st) == cudaSuccess, "ddr_handoff_visit abort synchronizes cleanly");
-  require(std::atomic_ref<uint32_t>(hw[48]).load(std::memory_order_acquire) == 0u,
-          "ddr_handoff_visit host abort exits before deadline");
-
-  // 3) ddr_mapped_read launch check + checksum verification.
+  require(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "create stream for mapped scan");
   constexpr size_t kBytes = 1u << 20;
   void *scan_host = nullptr, *scan_dev = nullptr;
   unsigned* check = nullptr;
@@ -4325,12 +4286,11 @@ void ddr_handoff_bounded_cancel() {
   cudaFree(check);
   cudaFreeHost(scan_host);
   cudaStreamDestroy(st);
-  cudaFreeHost(host_words);
 }
 
-// Worker-thread exceptions in expert_path_rates (best_pass, hybrid concurrent workers, ticketed visit driver) must be
-// caught, signal the owner/GPU immediately without hanging or calling std::terminate, leave the failed rate zero,
-// refrain from caching the incomplete probe, and allow a subsequent retry on the same machine key to succeed.
+// Worker-thread exceptions in expert_path_rates (best_pass) must be caught without calling std::terminate, leave the
+// failed rate zero, refrain from caching the incomplete probe, and allow a subsequent retry on the same machine key to
+// succeed.
 void probe_worker_exception_handling() {
   int dev = 0;
   cudaDeviceProp prop{};
@@ -4394,51 +4354,17 @@ void probe_worker_exception_handling() {
     require(dir_empty(), "stage 0 incomplete probe is not persisted to disk");
   }
 
-  // Stage 1: measure_hybrid_concurrent worker throws std::bad_alloc before publishing first chunk progress.
-  if (prop.canMapHostMemory) {
-    HookState st;
-    st.target_stage = 1;
-    st.target_worker = hybrid_pool_threads(o) >= 2 ? 1 : 0;
-    expert_path_probe_worker_hook_for_test(hook_fn, &st);
-    const char* src = nullptr;
-    const PathRates r = expert_path_rates(o, &src);
-    require(st.thrown.load() >= 1, "stage 1 fault hook fired in hybrid concurrent worker");
-    require(src && std::string(src) == "measured", "stage 1 failure reports measured");
-    require(r.hybrid_link_vec == 0.0 && r.hybrid_exact_vec == 0.0,
-            "stage 1 worker exception aborts hybrid concurrent probe without hanging");
-    require(dir_empty(), "stage 1 incomplete probe is not persisted to disk");
-  }
-
-  // Stage 2: measure_cpu_visit ticketed driver thread throws std::bad_alloc -> cancels GPU wait promptly.
-  double stage2_s = 0.0;
-  if (prop.canMapHostMemory) {
-    HookState st;
-    st.target_stage = 2;
-    st.target_worker = 0;
-    expert_path_probe_worker_hook_for_test(hook_fn, &st);
-    const char* src = nullptr;
-    const auto t0 = std::chrono::steady_clock::now();
-    const PathRates r = expert_path_rates(o, &src);
-    stage2_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    require(st.thrown.load() >= 1, "stage 2 fault hook fired in ticketed visit driver");
-    require(src && std::string(src) == "measured", "stage 2 failure reports measured");
-    require(r.cpu_ggml_r1 == 0.0 && r.cpu_gpu_r1 == 0.0, "stage 2 driver exception zeros visit rates");
-    require(dir_empty(), "stage 2 incomplete probe is not persisted to disk");
-  }
-
   // Retry after clearing hook must re-probe cleanly and populate cache + kept map.
   expert_path_probe_worker_hook_for_test(nullptr, nullptr);
   {
     const char* src = nullptr;
-    const auto t0 = std::chrono::steady_clock::now();
     const PathRates r = expert_path_rates(o, &src);
-    const double retry_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     require(src && std::string(src) == "measured", "retry after failed worker probes re-measures");
-    require(r.cpu_ggml > 0.0 && r.cpu_ggml_r1 > 0.0 && r.cpu_ggml_r4 > 0.0 && r.exact_vec > 0.0 && r.exact_q8 > 0.0,
-            "retry produces positive CPU, visit, and exact rates");
+    require(r.cpu_ggml > 0.0 && r.exact_vec > 0.0 && r.exact_q8 > 0.0 && r.exact_vec_gflops > 0.0 &&
+                r.exact_q8_gflops > 0.0,
+            "retry produces positive CPU, exact, and GFLOP/s rates");
     if (prop.canMapHostMemory) {
-      require(r.hybrid_link_vec > 0.0 && r.hybrid_exact_vec > 0.0, "retry produces positive hybrid rates");
-      require(stage2_s < retry_s + 3.5, "stage 2 driver exception cancels GPU handoff without waiting for 5s deadline");
+      require(r.link_mapped > 0.0, "retry produces positive mapped link rate");
     }
     require(!dir_empty(), "complete retry writes cache file to disk");
     const char* src2 = nullptr;
@@ -4610,14 +4536,14 @@ void probe_capability_failure_and_incomplete_disk_record() {
 
   const char* src2 = "";
   const PathRates r2 = expert_path_rates(o_cap, &src2);
-  require(std::string(src2) == "measured" && r2.link > 0 && r2.cpu_ggml_r1 > 0 && r2.exact_vec > 0 &&
-              r2.exact_q8 > 0 && std::filesystem::exists(file_cap),
-          "R2-M4: retry after capability error remeasures (not kept) and persists complete v5 record");
+  require(std::string(src2) == "measured" && r2.link > 0 && r2.exact_vec > 0 && r2.exact_q8 > 0 &&
+              r2.exact_vec_gflops > 0 && r2.exact_q8_gflops > 0 && std::filesystem::exists(file_cap),
+          "R2-M4: retry after capability error remeasures (not kept) and persists complete v7 record");
   const char* src3 = "";
   (void)expert_path_rates(o_cap, &src3);
   require(std::string(src3) == "kept", "R2-M4: complete measurement is kept in process cache");
 
-  // (2) Syntactically valid checksummed v5 disk record with zero required endpoints must be rejected and overwritten.
+  // (2) Syntactically valid checksummed v7 disk record with zero required endpoints must be rejected and overwritten.
   BackendOptions o_inc{};
   o_inc.expert_path_cache = dir.string();
   o_inc.cpu_brand = "r2_m4_incomplete_disk_unique";
@@ -4627,21 +4553,19 @@ void probe_capability_failure_and_incomplete_disk_record() {
 
   PathRates partial{};
   partial.link = 35.0;
+  partial.link_mapped = 0.0;  // missing mapped endpoint
   partial.cpu_threads = 4;
   partial.hybrid_threads = 2;
   partial.cpu_ggml = 22.0;
   partial.cpu_gpu = 0.0;
   partial.exact_vec = 0.0;  // missing required vec endpoint
   partial.exact_q8 = 12.0;
-  partial.cpu_ggml_r1 = 0.0;  // missing required visit endpoint
-  partial.cpu_ggml_r4 = 0.0;  // missing required visit endpoint
-  partial.cpu_gpu_r1 = 0.0;
-  partial.cpu_gpu_r4 = 0.0;
-  partial.link_mapped = 0.0;  // missing mapped endpoint
+  partial.exact_vec_gflops = 0.0;
+  partial.exact_q8_gflops = 100.0;
   const std::string encoded = encode_path_rates(k_inc, partial);
   PathRates check_dec{};
-  require(!encoded.empty() && decode_path_rates(encoded, k_inc, &check_dec) && check_dec.cpu_ggml_r1 == 0.0,
-          "R2-M4: fixture writes a syntactically valid checksummed incomplete v5 record");
+  require(!encoded.empty() && decode_path_rates(encoded, k_inc, &check_dec) && check_dec.exact_vec == 0.0,
+          "R2-M4: fixture writes a syntactically valid checksummed incomplete v7 record");
   {
     std::ofstream out(file_inc, std::ios::binary | std::ios::trunc);
     out.write(encoded.data(), std::streamsize(encoded.size()));
@@ -4649,32 +4573,32 @@ void probe_capability_failure_and_incomplete_disk_record() {
   }
   const char* src_inc = "";
   const PathRates r_inc = expert_path_rates(o_inc, &src_inc);
-  require(std::string(src_inc) == "measured" && r_inc.cpu_ggml_r1 > 0 && r_inc.cpu_ggml_r4 > 0 &&
-              r_inc.exact_vec > 0 && r_inc.exact_q8 > 0,
+  require(std::string(src_inc) == "measured" && r_inc.exact_vec > 0 && r_inc.exact_q8 > 0 &&
+              r_inc.exact_vec_gflops > 0 && r_inc.exact_q8_gflops > 0,
           "R2-M4: incomplete disk record is rejected and remeasured");
   const auto rewritten = interfaces::read_small_file(file_inc, 64u << 10);
   PathRates after{};
-  require(rewritten.has_value() && decode_path_rates(*rewritten, k_inc, &after) && after.cpu_ggml_r1 > 0 &&
-              after.cpu_ggml_r4 > 0 && after.exact_vec > 0,
-          "R2-M4: remeasured complete v5 record overwrites the incomplete disk file");
+  require(rewritten.has_value() && decode_path_rates(*rewritten, k_inc, &after) && after.exact_vec > 0 &&
+              after.exact_q8 > 0 && after.exact_vec_gflops > 0 && after.exact_q8_gflops > 0,
+          "R2-M4: remeasured complete v7 record overwrites the incomplete disk file");
 
-  // (3) Blocking #4: old v4 disk record is rejected by v5 decoder, and cold vs warmed v5 cache agrees on vec eligibility.
+  // (3) Blocking #4: old v6 disk record is rejected by v7 decoder, and cold vs warmed v7 cache agrees on rates.
   {
-    const auto v4_file = dir / ("v4-" + file_inc.filename().string().substr(3));
-    std::string v4_body = "flyx expert path rates 4\n";
+    const auto v6_file = dir / ("v6-" + file_inc.filename().string().substr(3));
+    std::string v6_body = "flyx expert path rates 6\n";
     const auto nl = encoded.find('\n');
-    v4_body += encoded.substr(nl + 1, encoded.rfind("sum ") - (nl + 1));
+    v6_body += encoded.substr(nl + 1, encoded.rfind("sum ") - (nl + 1));
     char sum[32];
     std::snprintf(sum, sizeof(sum), "sum %016llx\n",
-                  static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, v4_body.data(), v4_body.size())));
-    std::ofstream v4_out(v4_file, std::ios::binary | std::ios::trunc);
-    v4_out << v4_body << sum;
-    v4_out.close();
+                  static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, v6_body.data(), v6_body.size())));
+    std::ofstream v6_out(v6_file, std::ios::binary | std::ios::trunc);
+    v6_out << v6_body << sum;
+    v6_out.close();
     PathRates old_dec{};
-    require(!decode_path_rates(v4_body + sum, k_inc, &old_dec), "Blocking #4: v5 decoder rejects valid v4 rates file");
+    require(!decode_path_rates(v6_body + sum, k_inc, &old_dec), "Blocking #4: v7 decoder rejects old v6 rates file");
   }
   {
-    // Cold vs warmed v5 cache produces identical vec rates and resolve_expert_path choice.
+    // Cold vs warmed v7 cache produces identical vec/q8/mapped/GFLOP rates.
     BackendOptions o_vec{};
     o_vec.expert_path_cache = dir.string();
     o_vec.cpu_brand = "pr3_vec_consistency_unique";
@@ -4684,11 +4608,12 @@ void probe_capability_failure_and_incomplete_disk_record() {
     const PathRates cold_vec = expert_path_rates(o_vec, &s_cold);
     const char* s_warm = "";
     const PathRates warm_vec = expert_path_rates(o_vec, &s_warm);
-    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" &&
-                cold_vec.exact_vec > 0 && cold_vec.exact == cold_vec.exact_vec &&
-                warm_vec.exact == cold_vec.exact_vec && warm_vec.hybrid_exact == cold_vec.hybrid_exact_vec &&
-                warm_vec.hybrid_link == cold_vec.hybrid_link_vec,
-            "Blocking #4: cold and warmed v5 rates cache agree on vec rates and active selection");
+    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && cold_vec.exact_vec > 0 &&
+                warm_vec.exact_vec == cold_vec.exact_vec && warm_vec.exact_q8 == cold_vec.exact_q8 &&
+                warm_vec.link_mapped == cold_vec.link_mapped &&
+                warm_vec.exact_vec_gflops == cold_vec.exact_vec_gflops &&
+                warm_vec.exact_q8_gflops == cold_vec.exact_q8_gflops,
+            "Blocking #4: cold and warmed v7 rates cache agree on all measured rates");
   }
 }
 
@@ -5324,7 +5249,7 @@ int main(int argc, char** argv) {
     env_aliases();
     plan_facts_static_key_and_cache();
     nvfp4_experts_and_rates_keys();
-    ddr_handoff_bounded_cancel();
+    ddr_mapped_read_smoke();
     probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();
     probe_out_of_memory();

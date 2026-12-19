@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <new>
 #include <system_error>
 #include <thread>
@@ -51,13 +52,30 @@ HybridPool::HybridPool(int threads, CpuIsa isa) : isa_(isa) {
 
 void HybridPool::work(int index) {
   uint64_t seen = 0;  // a helper's: the last visit it woke for
+  uint32_t spins = 0;
+  int64_t cached_now = 0;
+  // Amortize steady_clock::now() (QueryPerformanceCounter on Windows) to 1-in-64 spin ticks, while honoring an
+  // immediate awake_until_ == 0 (quiesce / cold start) on the very next iteration.
+  auto stay_awake = [&]() {
+    if (paused_.load(std::memory_order_relaxed)) return false;
+    const int64_t until = awake_until_.load(std::memory_order_relaxed);
+    if (until <= 0) return false;
+    if ((spins++ & 63u) == 0) cached_now = now_ns();
+    return cached_now < until;
+  };
   while (!stop_.load(std::memory_order_relaxed)) {
-    if (take_chunk(index)) continue;
+    if (take_chunk(index)) {
+      spins = 0;
+      continue;
+    }
     if (index == 0) {
       // One worker, the lead, watches the doorbells (the GPU writes them into host memory: nothing wakes a
       // sleeper) and starts the visits, so the boxes' lock is not contended.
-      if (lead()) continue;
-      if (now_ns() < awake_until_.load()) {
+      if (lead()) {
+        spins = 0;
+        continue;
+      }
+      if (stay_awake()) {
         relax();
         continue;
       }
@@ -66,12 +84,13 @@ void HybridPool::work(int index) {
       sleep_cv_.wait_for(lock, std::chrono::milliseconds(200),
                          [&] { return stop_.load() || now_ns() < awake_until_.load(); });
       --sleeping_;
+      spins = 0;
       continue;
     }
     // Keep helpers spinning on cursor_ while a decode round is active (within awake_until_) so the 48 sub-100us
     // layer visits do not pay 96 OS scheduler condition_variable wakes per round (~3-5 ms on Windows). Once idle past
     // awake_until_ (50 ms), helpers block on visit_cv_ with zero CPU burn.
-    if (now_ns() < awake_until_.load(std::memory_order_relaxed)) {
+    if (stay_awake()) {
       relax();
       continue;
     }
@@ -83,6 +102,7 @@ void HybridPool::work(int index) {
     });
     helpers_waiting_.fetch_sub(1, std::memory_order_relaxed);
     seen = visits_started_;
+    spins = 0;
   }
 }
 
@@ -173,44 +193,89 @@ size_t HybridPool::scratch_bytes() const {
   return total;
 }
 
+void HybridPool::insert_plane_locked(Plane&& plane) {
+  const uintptr_t p_base = reinterpret_cast<uintptr_t>(plane.base);
+  const auto it = std::lower_bound(planes_.begin(), planes_.end(), p_base, [](const Plane& p, uintptr_t a) {
+    return reinterpret_cast<uintptr_t>(p.base) < a;
+  });
+  if (it != planes_.begin()) {
+    const Plane& prev = *(it - 1);
+    if (reinterpret_cast<uintptr_t>(prev.base) + prev.bytes > p_base) planes_disjoint_ = false;
+  }
+  if (it != planes_.end()) {
+    if (p_base + plane.bytes > reinterpret_cast<uintptr_t>(it->base)) planes_disjoint_ = false;
+  }
+  planes_.insert(it, std::move(plane));
+}
+
+bool HybridPool::readable_locked(const void* at, size_t bytes) const noexcept {
+  if (!bytes) return true;
+  if (!at || planes_.empty()) return false;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(at);
+  auto check_plane = [&](const Plane& p) -> int {
+    const uintptr_t p_base = reinterpret_cast<uintptr_t>(p.base);
+    if (addr < p_base) return -1;
+    const size_t off = size_t(addr - p_base);
+    if (off >= p.bytes) return -1;
+    if (bytes > p.bytes - off) return 0;
+    if (p.all_readable) return 1;
+    const size_t first = off / p.granule;
+    const size_t last = (off + bytes - 1) / p.granule;
+    for (size_t i = first; i <= last; ++i)
+      if (!p.readable[i]) return 0;
+    return 1;
+  };
+  if (planes_disjoint_) {
+    if (planes_.size() > 8) {
+      const auto it = std::upper_bound(planes_.begin(), planes_.end(), addr, [](uintptr_t a, const Plane& p) {
+        return a < reinterpret_cast<uintptr_t>(p.base);
+      });
+      return it != planes_.begin() && check_plane(*(it - 1)) == 1;
+    }
+    for (const auto& p : planes_) {
+      const int r = check_plane(p);
+      if (r >= 0) return r == 1;
+    }
+    return false;
+  }
+  for (const auto& p : planes_) {
+    if (check_plane(p) == 1) return true;
+  }
+  return false;
+}
+
 void HybridPool::add_plane(const uint8_t* base, size_t pages, size_t granule) {
+  if (!base || pages == 0 || granule == 0) return;
+  if (pages > std::numeric_limits<size_t>::max() / granule) return;
+  const size_t bytes = pages * granule;
+  if (bytes > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(base)) return;
   std::lock_guard lock(planes_mu_);
-  planes_.push_back({base, pages, granule, std::vector<uint8_t>(pages, 0)});
+  insert_plane_locked({base, bytes, pages, granule, false, std::vector<uint8_t>(pages, 0)});
 }
 
 void HybridPool::set_readable(const uint8_t* base, size_t page, bool readable) {
   std::lock_guard lock(planes_mu_);
   for (auto& p : planes_)
-    if (p.base == base && page < p.pages) p.readable[page] = readable ? 1 : 0;
+    if (!p.all_readable && p.base == base && page < p.pages) p.readable[page] = readable ? 1 : 0;
 }
 
 void HybridPool::clear_planes() {
   std::lock_guard lock(planes_mu_);
   planes_.clear();
+  planes_disjoint_ = true;
 }
 
 void HybridPool::register_readable_slab(const uint8_t* base, size_t bytes) {
   if (!base || bytes == 0) return;
-  constexpr size_t kPage = 4096;
-  const size_t pages = (bytes + kPage - 1) / kPage;
+  if (bytes > std::numeric_limits<uintptr_t>::max() - reinterpret_cast<uintptr_t>(base)) return;
   std::lock_guard lock(planes_mu_);
-  planes_.push_back({base, pages, kPage, std::vector<uint8_t>(pages, 1)});
+  insert_plane_locked({base, bytes, 0, 0, true, {}});
 }
 
 bool HybridPool::readable(const void* at, size_t bytes) {
   if (!bytes) return true;
   std::lock_guard lock(planes_mu_);
-  const auto* a = static_cast<const uint8_t*>(at);
-  for (const auto& p : planes_) {
-    const uint8_t* end = p.base + p.pages * p.granule;
-    if (a < p.base || a >= end) continue;
-    if (bytes > size_t(end - a)) return false;
-    const size_t first = size_t(a - p.base) / p.granule, last = (size_t(a - p.base) + bytes - 1) / p.granule;
-    for (size_t i = first; i <= last; ++i)
-      if (!p.readable[i]) return false;
-    return true;
-  }
-  return false;
+  return readable_locked(at, bytes);
 }
 
 void HybridPool::update_panel_bytes_locked(size_t new_total) noexcept {
@@ -374,24 +439,27 @@ void HybridPool::prune_unreadable_q4k_panels() noexcept {
   if (q4k_panels_.empty()) return;
   size_t live = panel_bytes_.load(std::memory_order_acquire);
   bool changed = false;
-  for (auto it = q4k_panels_.begin(); it != q4k_panels_.end();) {
-    bool keep = false;
-    if (it->second && it->second->mat.rows > 0 && it->second->mat.cols > 0) {
-      const size_t p_bytes =
-          size_t(it->second->mat.rows) * cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, it->second->mat.cols);
-      const size_t s_bytes =
-          it->first.scales
-              ? size_t(it->second->mat.rows) * cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, it->second->mat.cols)
-              : 0;
-      keep = readable(reinterpret_cast<const void*>(it->first.payload), p_bytes) &&
-             (s_bytes == 0 || readable(reinterpret_cast<const void*>(it->first.scales), s_bytes));
-    }
-    if (!keep) {
-      if (it->second) live -= it->second->mat.storage_bytes();
-      it = q4k_panels_.erase(it);
-      changed = true;
-    } else {
-      ++it;
+  {
+    std::lock_guard planes_lock(planes_mu_);
+    for (auto it = q4k_panels_.begin(); it != q4k_panels_.end();) {
+      bool keep = false;
+      if (it->second && it->second->mat.rows > 0 && it->second->mat.cols > 0) {
+        const size_t p_bytes =
+            size_t(it->second->mat.rows) * cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, it->second->mat.cols);
+        const size_t s_bytes =
+            it->first.scales
+                ? size_t(it->second->mat.rows) * cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, it->second->mat.cols)
+                : 0;
+        keep = readable_locked(reinterpret_cast<const void*>(it->first.payload), p_bytes) &&
+               (s_bytes == 0 || readable_locked(reinterpret_cast<const void*>(it->first.scales), s_bytes));
+      }
+      if (!keep) {
+        if (it->second) live -= it->second->mat.storage_bytes();
+        it = q4k_panels_.erase(it);
+        changed = true;
+      } else {
+        ++it;
+      }
     }
   }
   if (changed) update_panel_bytes_locked(live);
@@ -404,20 +472,68 @@ void HybridPool::clear_q4k_panels() noexcept {
   update_panel_bytes_locked(0);
 }
 
+void HybridPool::wait_lead_poll_quiescent() const noexcept {
+  // Pairs with worker 0's seq_cst store to lead_poll_epoch_ (odd) followed by seq_cst load of poll_snap_.
+  const uint64_t ep = lead_poll_epoch_.load(std::memory_order_seq_cst);
+  if ((ep & 1u) == 0) return;
+  while (lead_poll_epoch_.load(std::memory_order_acquire) == ep) relax();
+}
+
 void HybridPool::add(HybridMailbox* box) {
   std::lock_guard lead(lead_mu_);
-  std::lock_guard lock(boxes_mu_);
-  box->ticket = box->doorbell;  // nothing outstanding
-  boxes_.push_back({box, box->doorbell});
+  const uint32_t bell = box->doorbell;
+  const size_t new_count = boxes_.size() + 1;
+  boxes_.reserve(new_count);
+  if (active_snap_ && new_count <= active_snap_->capacity) {
+    box->ticket = bell;  // nothing outstanding
+    boxes_.push_back({box, bell});
+    poll_snap_.store(nullptr, std::memory_order_seq_cst);
+    wait_lead_poll_quiescent();
+    active_snap_->items[new_count - 1].box = box;
+    active_snap_->items[new_count - 1].seen.store(bell, std::memory_order_relaxed);
+    active_snap_->count = new_count;
+    poll_snap_.store(active_snap_.get(), std::memory_order_release);
+    return;
+  }
+  const size_t new_cap = std::max<size_t>(new_count, active_snap_ ? active_snap_->capacity * 2 : 4);
+  auto next = std::make_unique<PollSnap>();
+  next->items = std::make_unique<PollBox[]>(new_cap);
+  next->capacity = new_cap;
+  next->count = new_count;
+  for (size_t i = 0; i < boxes_.size(); ++i) {
+    next->items[i].box = boxes_[i].box;
+    next->items[i].seen.store(boxes_[i].seen, std::memory_order_relaxed);
+  }
+  next->items[new_count - 1].box = box;
+  next->items[new_count - 1].seen.store(bell, std::memory_order_relaxed);
+  box->ticket = bell;  // nothing outstanding
+  boxes_.push_back({box, bell});
+  poll_snap_.store(next.get(), std::memory_order_seq_cst);
+  wait_lead_poll_quiescent();
+  active_snap_ = std::move(next);
 }
 
 void HybridPool::remove(HybridMailbox* box) {
   std::lock_guard lead(lead_mu_);
-  if (visits_[visit_id_ & 1].box == box) wait_current();
-  std::lock_guard lock(boxes_mu_);
+  const uint64_t vid = visit_id_.load(std::memory_order_relaxed);
+  if (vid != 0 && visits_[vid & 1].box == box) wait_current();
   boxes_.erase(std::remove_if(boxes_.begin(), boxes_.end(), [&](const Box& b) { return b.box == box; }),
                boxes_.end());
   next_box_ = 0;
+  // Detach poll_snap_ and wait for any in-progress lock-free poll on worker 0 before compacting in place and
+  // returning, so neither active_snap_ nor `box` is ever touched after remove() returns (zero heap allocation).
+  poll_snap_.store(nullptr, std::memory_order_seq_cst);
+  wait_lead_poll_quiescent();
+  if (active_snap_) {
+    active_snap_->count = boxes_.size();
+    for (size_t i = 0; i < boxes_.size(); ++i) {
+      active_snap_->items[i].box = boxes_[i].box;
+      active_snap_->items[i].seen.store(boxes_[i].seen, std::memory_order_relaxed);
+    }
+    if (active_snap_->count > 0) {
+      poll_snap_.store(active_snap_.get(), std::memory_order_release);
+    }
+  }
 }
 
 void HybridPool::awake_at_least(int64_t until) {
@@ -454,11 +570,14 @@ void HybridPool::quiesce() {
   std::lock_guard lead(lead_mu_);
   wait_current();
   awake_until_.store(0, std::memory_order_release);
-  std::lock_guard lock(boxes_mu_);
-  for (Box& b : boxes_) {
+  for (size_t i = 0; i < boxes_.size(); ++i) {
+    Box& b = boxes_[i];
     const uint32_t bell = b.box->doorbell;
     if (bell == b.seen) continue;
     b.seen = bell;
+    if (active_snap_ && i < active_snap_->count) {
+      active_snap_->items[i].seen.store(bell, std::memory_order_release);
+    }
     b.box->ticket = bell | kHybridRefused;
   }
 }
@@ -466,7 +585,8 @@ void HybridPool::quiesce() {
 void HybridPool::resume() { paused_.store(false, std::memory_order_release); }
 
 bool HybridPool::current_done() const {
-  return visit_id_ == 0 || visits_[visit_id_ & 1].answered.load(std::memory_order_acquire);
+  const uint64_t vid = visit_id_.load(std::memory_order_acquire);
+  return vid == 0 || visits_[vid & 1].answered.load(std::memory_order_acquire);
 }
 
 void HybridPool::wait_current() {
@@ -659,16 +779,38 @@ void HybridPool::run_down_chunk(Visit& v, int chunk, int worker_index) {
 }
 
 bool HybridPool::lead() {
-  if (paused_.load()) return false;
+  if (paused_.load(std::memory_order_acquire) || !current_done()) return false;
+  // Lock-free doorbell poll (zero mutexes on idle ticks).  The odd/even lead_poll_epoch_ handshake pairs with
+  // add()/remove()'s seq_cst store to poll_snap_ so a mailbox is never dereferenced after remove() returns.
+  const uint64_t ep = lead_poll_epoch_.load(std::memory_order_relaxed);
+  lead_poll_epoch_.store(ep + 1, std::memory_order_seq_cst);
+  const PollSnap* snap = poll_snap_.load(std::memory_order_seq_cst);
+  bool found = false;
+  if (snap) {
+    const size_t n = snap->count;
+    for (size_t i = 0; i < n; ++i) {
+      const PollBox& pb = snap->items[i];
+      if (pb.box->doorbell != pb.seen.load(std::memory_order_acquire)) {
+        found = true;
+        break;
+      }
+    }
+  }
+  lead_poll_epoch_.store(ep + 2, std::memory_order_release);
+  if (!found) return false;
+
   std::unique_lock lead(lead_mu_, std::try_to_lock);
-  if (!lead || paused_.load() || !current_done()) return false;
-  std::lock_guard lock(boxes_mu_);
+  if (!lead || paused_.load(std::memory_order_acquire) || !current_done()) return false;
   for (size_t i = 0; i < boxes_.size(); ++i) {
-    Box& b = boxes_[(next_box_ + i) % boxes_.size()];
+    const size_t idx = (next_box_ + i) % boxes_.size();
+    Box& b = boxes_[idx];
     const uint32_t bell = b.box->doorbell;
     if (bell == b.seen) continue;
-    next_box_ = (next_box_ + i + 1) % boxes_.size();
+    next_box_ = (idx + 1) % boxes_.size();
     b.seen = bell;
+    if (active_snap_ && idx < active_snap_->count) {
+      active_snap_->items[idx].seen.store(bell, std::memory_order_release);
+    }
     // Awake until kAwakeMs past the last visit too, never shortening the launch's window (wake).
     awake_at_least(now_ns() + int64_t(kAwakeMs) * 1000000);
     std::atomic_thread_fence(std::memory_order_acquire);  // the visit's contents after its doorbell
@@ -719,7 +861,8 @@ bool HybridPool::start(Box& b, uint32_t bell) {
         uint32_t(down_N) > m.ld_out)
       return false;
   }
-  Visit& v = visits_[(visit_id_ + 1) & 1];
+  const uint64_t next_vid = visit_id_.load(std::memory_order_relaxed) + 1;
+  Visit& v = visits_[next_vid & 1];
   const int half = up_dtype ? N / 2 : N;
   const size_t gu_p_bytes = size_t(half) * cold_row_payload_bytes(dtype, K),
                gu_s_bytes = size_t(half) * cold_row_scale_bytes(dtype, K);
@@ -727,22 +870,26 @@ bool HybridPool::start(Box& b, uint32_t bell) {
                up_s_bytes = up_dtype ? size_t(half) * cold_row_scale_bytes(up_dtype, K) : 0;
   const size_t down_p_bytes = down_dtype ? size_t(down_N) * cold_row_payload_bytes(down_dtype, I) : 0,
                down_s_bytes = down_dtype ? size_t(down_N) * cold_row_scale_bytes(down_dtype, I) : 0;
-  for (int j = 0; j < jobs; ++j) {
-    v.job[j] = m.job[j];
-    const HybridJob& job = v.job[j];
-    if (job.rows <= 0 || job.rows > active_rows) return false;
-    for (int r = 0; r < job.rows; ++r)
-      if (uint32_t(job.x_rows[r]) >= uint32_t(active_rows) || uint32_t(job.out_rows[r]) >= uint32_t(kHybridMaxPairs))
+  {
+    std::lock_guard planes_lock(planes_mu_);
+    for (int j = 0; j < jobs; ++j) {
+      v.job[j] = m.job[j];
+      const HybridJob& job = v.job[j];
+      if (job.rows <= 0 || job.rows > active_rows) return false;
+      for (int r = 0; r < job.rows; ++r)
+        if (uint32_t(job.x_rows[r]) >= uint32_t(active_rows) ||
+            uint32_t(job.out_rows[r]) >= uint32_t(kHybridMaxPairs))
+          return false;
+      if (!readable_locked(reinterpret_cast<const void*>(uintptr_t(job.payload)), gu_p_bytes) ||
+          !readable_locked(reinterpret_cast<const void*>(uintptr_t(job.scales)), gu_s_bytes))
         return false;
-    if (!readable(reinterpret_cast<const void*>(uintptr_t(job.payload)), gu_p_bytes) ||
-        !readable(reinterpret_cast<const void*>(uintptr_t(job.scales)), gu_s_bytes))
-      return false;
-    if (up_dtype && (!readable(reinterpret_cast<const void*>(uintptr_t(job.up_payload)), up_p_bytes) ||
-                     !readable(reinterpret_cast<const void*>(uintptr_t(job.up_scales)), up_s_bytes)))
-      return false;
-    if (down_dtype && (!readable(reinterpret_cast<const void*>(uintptr_t(job.down_payload)), down_p_bytes) ||
-                       !readable(reinterpret_cast<const void*>(uintptr_t(job.down_scales)), down_s_bytes)))
-      return false;
+      if (up_dtype && (!readable_locked(reinterpret_cast<const void*>(uintptr_t(job.up_payload)), up_p_bytes) ||
+                       !readable_locked(reinterpret_cast<const void*>(uintptr_t(job.up_scales)), up_s_bytes)))
+        return false;
+      if (down_dtype && (!readable_locked(reinterpret_cast<const void*>(uintptr_t(job.down_payload)), down_p_bytes) ||
+                         !readable_locked(reinterpret_cast<const void*>(uintptr_t(job.down_scales)), down_s_bytes)))
+        return false;
+    }
   }
   const bool f32_in = cold_split_f32_input(dtype);
   const bool need_f32 = f32_in;
@@ -848,8 +995,8 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   v.answered.store(false, std::memory_order_relaxed);
   v.done.store(0, std::memory_order_relaxed);
   v.chunks.store(v.gu_chunks, std::memory_order_release);
-  ++visit_id_;
-  cursor_.store(visit_id_ << 32, std::memory_order_release);
+  visit_id_.store(next_vid, std::memory_order_release);
+  cursor_.store(next_vid << 32, std::memory_order_release);
   if (helpers_waiting_.load(std::memory_order_seq_cst) > 0) {
     std::lock_guard lock(visit_mu_);
     ++visits_started_;

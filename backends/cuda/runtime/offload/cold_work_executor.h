@@ -27,7 +27,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <vector>
 
 namespace flyx::cuda {
 
@@ -86,36 +86,29 @@ class ColdWorkExecutor {
 
   // Bind each MoE layer's concrete execution mechanics.
   void bind_layer_mechanics(const void* layer_key, ColdLayerMechanics mechanics);
-  ColdLayerMechanics layer_mechanics(const void* layer_key) const {
-    if (layer_key) {
-      const auto it = mechanics_.find(layer_key);
-      if (it != mechanics_.end()) return it->second;
-    }
-    return {};
-  }
+  ColdLayerMechanics layer_mechanics(const void* layer_key) const;
 
-  void set_layer_policy(const void* layer_key, ColdLayerSplit policy) {
-    if (layer_key) layers_[layer_key] = policy;
-  }
-  ColdLayerSplit layer_policy(const void* layer_key) const {
-    if (layer_key) {
-      const auto it = layers_.find(layer_key);
-      if (it != layers_.end()) return it->second;
-    }
-    return {};
-  }
+  void set_layer_policy(const void* layer_key, ColdLayerSplit policy);
+  ColdLayerSplit layer_policy(const void* layer_key) const;
   // The single entry point the runner/offload runtime calls for a layer's cold work.
   ColdWorkPlan plan_work(const ColdWorkItem& item) const;
   // CPU attention plugs in later through this same mailbox and pool: today only cold experts dispatch.
   static bool supports_cpu_work(CpuWorkKind kind) { return kind == CpuWorkKind::cold_expert; }
-  void clear() {
-    layers_.clear();
-    mechanics_.clear();
-  }
+  void clear() { entries_.clear(); }
 
  private:
-  std::map<const void*, ColdLayerSplit> layers_;
-  std::map<const void*, ColdLayerMechanics> mechanics_;
+  struct Entry {
+    const void* key = nullptr;
+    ColdLayerSplit policy{};
+    ColdLayerMechanics mechanics{};
+    bool has_policy = false;
+    bool has_mechanics = false;
+  };
+  const Entry* find_entry(const void* layer_key) const noexcept;
+  Entry& get_or_insert(const void* layer_key);
+
+  // Sorted by uintptr_t(key) so per-visit plan_work does one cache-friendly binary search instead of two std::map walks.
+  std::vector<Entry> entries_;
 };
 
 }  // namespace flyx::cuda
