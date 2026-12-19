@@ -191,6 +191,26 @@ A plan can keep dense weights resident or stream them for the steps that need th
 object still needs device space during use. The plan must fit at peak occupancy, including workspace
 and prefetched objects. Use dense-weight rules in a plan for explicit placement.
 
+### What a dense object holds
+
+The loader groups the blocks a step binds together into weight layers (`weight_layers()` in
+`backends/cuda/loader/weight_layout.cpp`): the embedding's first, the head's last, and one dense object a layer
+between them. A layer holds a mixer (attention, gated delta net or relative attention) and the FFN after it, or an
+FFN alone. Each body brings the hyper-connection blocks around it: the MIX right before it or, in a static wide
+residual (NemoChonk's), the READ right before it and the WRITE right after it, the WRITE as the tail of the body's
+half. A mixer's PLE right before its MIX or READ, and the MLP an MoE runs beside its experts, join the layer too. The
+head's object holds the head, the hyper-connection COLLAPSE before it, and the READ whose next block is the head. The
+load refuses a WRITE that does not follow its mixer or FFN directly, and a READ whose side rows no single MoE of its
+layer reads, in the same words as the reference backend.
+
+A prefill step covers every node of the layer it binds (`backends/cuda/regions/step_spans.h`). A visit opens at the
+layer's first node (its PLE, MIX or READ where the mixer has one); a WRITE runs after its body in the body's visit
+and never opens another. A plan that gives a layer two steps starts the second at the FFN's READ or MIX, so the
+mixer's WRITE stays in the first. The head's READ runs in the head's step, which it opens when the head or a tap
+through the head's norm follows it; a pass that would run it anywhere else is refused, since no other step binds the
+head's object. In a layer-major pass whose head step holds only that READ (or the COLLAPSE) and the last row's head,
+both run on the last sub-pass alone.
+
 ### Dense weights off the GPU
 
 A dense model larger than the GPU leaves some layers' dense objects (a layer's attention, MLP and norms, one object)

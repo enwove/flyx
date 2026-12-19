@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <unordered_map>
+#include <utility>
 
 #include "core/interfaces/op_sizing.h"
 #include "core/plan/expert_heat.h"
@@ -85,11 +86,16 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
   std::unordered_map<int32_t, int> opener_to_phys;
   int next_phys = 0;
   LayerStepGeometry* cur = nullptr;
+  // A wide residual's READ runs right before its body: the visit the body opens takes its weights and launch.
+  double read_ahead_bytes = 0.0;
+  int read_ahead_launches = 0;
   auto start_visit = [&](int32_t block_idx) -> LayerStepGeometry& {
     auto [it, inserted] = opener_to_phys.emplace(block_idx, next_phys);
     if (inserted) ++next_phys;
     LayerStepGeometry g;
     g.physical_layer = it->second;
+    g.dense_weight_bytes = std::exchange(read_ahead_bytes, 0.0);
+    g.dense_launches = std::exchange(read_ahead_launches, 0);
     m->visits_.push_back(g);
     if (g.physical_layer >= int(m->phys_to_visit_.size())) {
       m->phys_to_visit_.resize(size_t(g.physical_layer + 1), -1);
@@ -100,7 +106,8 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
     return m->visits_.back();
   };
 
-  for (int32_t bi : run_blocks) {
+  for (size_t at = 0; at < run_blocks.size(); ++at) {
+    const int32_t bi = run_blocks[at];
     const flyx_block& blk = d.blocks[bi];
     switch (blk.kind) {
       case FLYX_BLOCK_EMBED:
@@ -113,6 +120,32 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         m->head_vocab_out_ = blk.head.vocab_out > 0 ? blk.head.vocab_out : blk.head.vocab;
         m->head_bytes_ += weight_entry_bytes(d, blk.head.w) + weight_entry_bytes(d, blk.head.norm.w);
         break;
+      case FLYX_BLOCK_HC: {
+        const auto& h = blk.hc;
+        if (h.phase != FLYX_HC_READ && h.phase != FLYX_HC_WRITE) {
+          if (cur) cur->dense_launches += 1;  // EXPAND, MIX, SCATTER, COLLAPSE: an auxiliary block's launch
+          break;
+        }
+        // A static wide residual's READ (its norm, and its side read where it has one) and WRITE: weights of the
+        // weight layer of the body the READ comes right before or the WRITE right after; the head's READ the head's.
+        const double w = h.phase == FLYX_HC_READ
+                             ? weight_entry_bytes(d, h.weights) + weight_entry_bytes(d, h.norm.w) +
+                                   (h.has_side ? weight_entry_bytes(d, h.side_weights) +
+                                                     weight_entry_bytes(d, h.side_norm.w)
+                                               : 0.0)
+                             : weight_entry_bytes(d, h.weights) + weight_entry_bytes(d, h.retain);
+        const int32_t next = at + 1 < run_blocks.size() ? d.blocks[run_blocks[at + 1]].kind : -1;
+        if (h.phase == FLYX_HC_READ && next == FLYX_BLOCK_HEAD) {
+          m->head_bytes_ += w;
+        } else if (h.phase == FLYX_HC_READ && (is_layer_opener(next) || (is_ffn_block(next) && !cur))) {
+          read_ahead_bytes += w;
+          read_ahead_launches += 1;
+        } else if (cur) {
+          cur->dense_weight_bytes += w;
+          cur->dense_launches += 1;
+        }
+        break;
+      }
       case FLYX_BLOCK_ATTN: {
         cur = &start_visit(bi);
         const auto& a = blk.attn;

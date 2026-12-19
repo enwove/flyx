@@ -3,17 +3,18 @@
 // covers, so that the pass-by-pass traversal (forward_nodes) and the layer-major one (forward_layer_major) open and
 // close the same steps at the same nodes.
 //
-// A layer's step is bound for one weight layer: the blocks the load's layer ring moves and binds together
-// (LayerRing's weight_layers(): a mixer, the FFN after it, the hyper-connection MIX before either, the PLE before the
-// mixer's MIX (or before the mixer), an MLP beside the experts).  Its step therefore covers every node of that layer,
-// from the first to the last, with whatever runs between them (an HC SCATTER, a tap), and then the rows the visit leaves
-// (its taps, a SCATTER): no node of a layer runs outside the step bound for it, whatever the program puts between its
-// blocks.  The embedding's step takes the rows after it (the HC EXPAND of its rows into the streams, the taps); the
-// head's begins at its input (the AttnRes mix, output_hc's COLLAPSE, a tap through the head's norm) and ends at the
-// head; the paged drafters' contexts share one.  output_hc's COLLAPSE is a head lead: its weights are the head layer's
-// (the head object's), and it runs in the head's step when the node right after it opens that step (a tap through the
-// head's norm or the head); one that does not runs outside every step, where the head's weights are not bound, which
-// leads_outside_steps names (plan.cpp refuses it whenever the ring holds the COLLAPSE).  A PLE no weight layer takes,
+// A layer's step is bound for one weight layer: the blocks the load packs and binds together (weight_layers(),
+// backends/cuda/loader/weight_layout.cpp: a mixer, the FFN after it, the hyper-connection MIX or READ before either and
+// the WRITE after either, the PLE before the mixer's MIX or READ (or before the mixer), an MLP beside the experts).
+// Its step therefore covers every node of that layer, from the first to the last, with whatever runs between them (an
+// HC SCATTER, a tap), and then the rows the visit leaves (its taps, a SCATTER): no node of a layer runs outside the
+// step bound for it, whatever the program puts between its blocks.  The embedding's step takes the rows after it (the
+// HC EXPAND of its rows into the streams, the taps); the head's begins at its input (the AttnRes mix, output_hc's
+// COLLAPSE or the head's HC READ, a tap through the head's norm) and ends at the head; the paged drafters' contexts
+// share one.  output_hc's COLLAPSE and the head's READ are head leads: their weights are the head layer's (the head
+// object's), and each runs in the head's step when the node right after it opens that step (a tap through the head's
+// norm or the head); one that does not runs outside every step, where the head's weights are not bound, which
+// leads_outside_steps names (plan.cpp refuses a pass that leaves the head's READ there).  A PLE no weight layer takes,
 // and the block that makes every layer's input of its own (Gemma 4's E2B / E4B), which none takes either (a
 // layer_lead), runs in the step of the visit whose first node follows it right away.  Every other node, and a lead no
 // such step follows, runs outside every step (plan.cpp maps its workspace apart: map_workspace_only).  The manifests
@@ -31,14 +32,15 @@
 
 namespace flyx::cuda {
 
-// ---- weight layers over blocks (LayerRing's weight_layers(), backends/cuda/runtime/offload/layer_ring.cpp) --------
-enum class LayerPart : uint8_t { none, mixer, ffn, hc_mix, lead };
-// the mixer or FFN itself, an HC MIX, a beside MLP, a mixer's lead (PLE)
-enum class LayerMember : uint8_t { none, anchor, hc_mix, beside, lead };
+// ---- weight layers over blocks (weight_layers(), backends/cuda/loader/weight_layout.cpp) ---------------------------
+enum class LayerPart : uint8_t { none, mixer, ffn, hc_mix, hc_tail, lead };
+// the mixer or FFN itself, the HC MIX or READ before it, the HC WRITE after it, a beside MLP, a mixer's lead (PLE)
+enum class LayerMember : uint8_t { none, anchor, hc_mix, tail, beside, lead };
 
 // A block as the weight layers read it.
 struct LayerBlock {
-  // an attention, GDN or relative attention mixer; an MLP or MoE; an HC MIX phase; a PLE (a mixer's lead)
+  // an attention, GDN or relative attention mixer; an MLP or MoE; an HC MIX, or a READ that is not the head's (a
+  // body's input from the streams); an HC WRITE (a body's output into them); a PLE (a mixer's lead)
   LayerPart part = LayerPart::none;
   bool target = false;               // a target block the program runs (a drafter's blocks are not)
   int beside = -1;                   // an MoE's MLP beside its experts (Gemma 4's), a block of the MoE's layer
@@ -61,8 +63,9 @@ struct WeightLayers {
 };
 
 // weight_layers()' rule: a target mixer starts a layer, an FFN joins the mixer before it (else starts one of its own),
-// the HC MIX right before either (in block order) joins it, a target lead (PLE) right before a mixer's MIX (or right
-// before the mixer without one) joins the mixer's half, an MoE's beside MLP joins the MoE.
+// the HC MIX or READ right before either (in block order) joins it, a target lead (PLE) right before a mixer's MIX or
+// READ (or right before the mixer without one) joins the mixer's half, an MoE's beside MLP joins the MoE, and the HC
+// WRITE after either (its next target block that is no beside MLP) joins its half as the tail.
 inline WeightLayers block_weight_layers(const std::vector<LayerBlock>& b) {
   const int n = int(b.size());
   WeightLayers out;
@@ -100,6 +103,12 @@ inline WeightLayers block_weight_layers(const std::vector<LayerBlock>& b) {
       out.owner[size_t(blk.beside)] = {layer, LayerPart::ffn, LayerMember::beside};
       out.blocks.back().push_back(blk.beside);
     }
+    int next = i + 1;
+    while (next < n && (!b[size_t(next)].target || beside[size_t(next)])) ++next;
+    if (next < n && b[size_t(next)].part == LayerPart::hc_tail) {
+      out.owner[size_t(next)] = {layer, blk.part, LayerMember::tail};
+      out.blocks.back().push_back(next);
+    }
     awaiting_ffn = mixer;
   }
   return out;
@@ -107,16 +116,16 @@ inline WeightLayers block_weight_layers(const std::vector<LayerBlock>& b) {
 
 // ---- steps over a program's nodes ---------------------------------------------------------------------------------
 enum class NodeKind : uint8_t {
-  run,              // a RUN node of a block that is no embedding, head or SCATTER: its weight layer's (a PLE the
-                    // layer holds too), or free
+  run,              // a RUN node of a block that is no embedding, head or SCATTER: its weight layer's (a PLE, an HC
+                    // MIX, READ or WRITE the layer holds too), or free
   embed,            // the embedding
   head,             // the head
   scatter,          // an HC SCATTER (no weights): rows of the visit before it
   hc_expand,        // an HC EXPAND (no weights): the embedding's rows into the streams, the embedding step's tail
   layer_lead,       // a PLE no weight layer holds, every layer's inputs (Gemma 4's E2B / E4B): in the step of the
                     // visit whose first node follows it right away
-  head_lead,        // output_hc's COLLAPSE (the head layer's weights): in the head's step when its first node follows
-                    // right away; else outside every step (leads_outside_steps)
+  head_lead,        // output_hc's COLLAPSE or the head's HC READ (the head layer's weights): in the head's step when
+                    // its first node follows right away; else outside every step (leads_outside_steps)
   tap,              // a feature tap of the rows as they are
   normed_tap,       // a tap through the head's norm (FLYX_TAP_NORMED): the head's input
   res_mix,          // the final AttnRes mix: the head's input
@@ -140,7 +149,8 @@ struct StepSpan {
   size_t begin = 0, end = 0;       // nodes [begin, end)
   size_t anchor = 0;               // a layer's mixer (else its first FFN, else its first node): classifies its loop rows
   size_t last_member = 0;          // the span's last node of its own (past it: the rows it leaves)
-  size_t ffn_begin = kNoNode;      // a layer's first node of the FFN half (a leaf-granularity plan's second step)
+  size_t ffn_begin = kNoNode;      // a layer's first node of the FFN half, its HC MIX or READ where it has one (a
+                                   // leaf-granularity plan's second step; the mixer's WRITE stays in the first)
 };
 
 struct StepPlan {
@@ -164,7 +174,8 @@ inline bool tail_of(int span_kind, NodeKind k) {
 // The steps of a program's nodes in order.  Nodes between two nodes of one span are the span's (a free block's
 // weights stay resident: no weight layer holds them); nodes past a span's last node of its own are its tail while they
 // are rows it leaves, and outside every step from the first that is not.  A lead is the span's first node when the node
-// right after it opens the span (of the lead's own kind: a visit for PLE, the head for a COLLAPSE), else outside.
+// right after it opens the span (of the lead's own kind: a visit for PLE, the head for a COLLAPSE or the head's READ),
+// else outside.
 inline StepPlan plan_steps(const std::vector<ProgramNode>& nodes, const WeightLayers& wl) {
   using step_spans_detail::tail_of;
   StepPlan out;
@@ -215,8 +226,10 @@ inline StepPlan plan_steps(const std::vector<ProgramNode>& nodes, const WeightLa
             nd.block >= 0 && size_t(nd.block) < wl.owner.size() ? wl.owner[size_t(nd.block)] : LayerOwner{};
         if (own.layer < 0) break;  // a free block: the open span's if one of its nodes follows
         const bool mixer_half = own.half == LayerPart::mixer;
-        // A node of a half the open visit has run already is the layer's next visit (a loop over the same blocks).
-        const bool again = own.member != LayerMember::beside && (mixer_half ? has_mixer || has_ffn : has_ffn);
+        // A node of a half the open visit has run already is the layer's next visit (a loop over the same blocks); a
+        // half's beside MLP and its WRITE, which run after its body, never are.
+        const bool again = own.member != LayerMember::beside && own.member != LayerMember::tail &&
+                           (mixer_half ? has_mixer || has_ffn : has_ffn);
         if (!in_open(FLYX_RES_STEP_LAYER) || out.spans[size_t(open)].layer != own.layer || again) {
           start(FLYX_RES_STEP_LAYER, i, lead_of(i, NodeKind::layer_lead));
           StepSpan& sp = out.spans.back();
@@ -262,8 +275,8 @@ inline StepPlan plan_steps(const std::vector<ProgramNode>& nodes, const WeightLa
 }
 
 // The leads of `kind` (layer_lead, head_lead) a plan leaves outside every step: each runs where no step binds the
-// weights of the layer it leads, so a lead whose weights a weight layer holds (output_hc's COLLAPSE in the head's) must
-// never be one of them.
+// weights of the layer it leads, so a lead whose weights a weight layer holds (output_hc's COLLAPSE and the head's READ
+// in the head's) must never be one of them.
 inline std::vector<size_t> leads_outside_steps(const std::vector<ProgramNode>& nodes, const StepPlan& plan,
                                                NodeKind kind) {
   std::vector<size_t> out;

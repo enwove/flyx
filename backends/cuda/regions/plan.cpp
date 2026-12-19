@@ -729,11 +729,21 @@ WeightLayers program_weight_layers(const flyx_bmodel* m, const flyx_plan* p) {
     } else if (const auto* f = std::get_if<MoeBlock>(&b)) {
       o.part = LayerPart::ffn;
       o.beside = f->mlp;
-    } else if (const auto* h = std::get_if<HcBlock>(&b); h && h->phase == FLYX_HC_MIX) {
-      o.part = LayerPart::hc_mix;
+    } else if (const auto* h = std::get_if<HcBlock>(&b)) {
+      // a body's input from the streams (a MIX, a READ: the head's below) and its output into them (a WRITE)
+      if (h->phase == FLYX_HC_MIX || h->phase == FLYX_HC_READ) o.part = LayerPart::hc_mix;
+      else if (h->phase == FLYX_HC_WRITE) o.part = LayerPart::hc_tail;
     } else if (std::holds_alternative<PleBlock>(b)) {
       o.part = LayerPart::lead;  // its layer's: weight_layers() moves the PLE's weights with the mixer after it
     }
+  }
+  // The head's READ (its next target block the head) is the head's input, no body's: a head lead (program_nodes).
+  for (size_t i = 0; i < nb; ++i) {
+    const auto* h = std::get_if<HcBlock>(&m->blocks[i]);
+    if (!h || h->phase != FLYX_HC_READ || !lb[i].target) continue;
+    size_t next = i + 1;
+    while (next < nb && !lb[next].target) ++next;
+    if (next < nb && std::holds_alternative<HeadBlock>(m->blocks[next])) lb[i].part = LayerPart::none;
   }
   WeightLayers wl = block_weight_layers(lb);
   wl.mtp_context_block = paged::paged_mtp_part_block(m);
@@ -763,6 +773,8 @@ std::vector<ProgramNode> program_nodes(const flyx_plan* p, size_t begin, size_t 
           o.kind = NodeKind::hc_expand;
         } else if (h && h->phase == FLYX_HC_COLLAPSE) {
           o.kind = NodeKind::head_lead;  // output_hc's (a drafter's COLLAPSE runs in its draft, never as a node here)
+        } else if (h && h->phase == FLYX_HC_READ) {
+          o.kind = NodeKind::head_lead;  // the head's (a body's READ is its layer's, a run node above)
         } else if (std::holds_alternative<PleBlock>(*blk) || std::holds_alternative<PerLayerInputBlock>(*blk)) {
           // (every layer's inputs, which no weight layer holds: carved as a layer's own blocks carve, so in the first
           // visit's workspace they add nothing to its step; outside every step their workspace is mapped for them
@@ -793,6 +805,16 @@ std::vector<ProgramNode> program_nodes(const flyx_plan* p, size_t begin, size_t 
   return out;
 }
 
+// An HC READ node whose weights the load placed with the head's (weight_layers(): the head's READ).
+bool head_weights_read(const flyx_bmodel* m, const flyx_node& nd, const Block* blk) {
+  const auto* h = blk && nd.kind == FLYX_NODE_RUN ? std::get_if<HcBlock>(blk) : nullptr;
+  if (!h || h->phase != FLYX_HC_READ) return false;
+  for (const WeightLayer& l : m->weight_layers)
+    if (l.kind == WeightLayerKind::head && std::find(l.blocks.begin(), l.blocks.end(), nd.block) != l.blocks.end())
+      return true;
+  return false;
+}
+
 // A prefill pass's steps: its spans (node indices relative to the pass's first node) and, in the order the traversal
 // opens them, every step's identity and the workspace its nodes carve at their widest (carve_prefill_workspace, as
 // classify_node_workspace sorts them).  PagedPassScope::admit checks the list against the plan before any of the pass's
@@ -811,6 +833,11 @@ PrefillSteps plan_prefill_steps(const flyx_bmodel* m, const flyx_plan* p, size_t
   const std::vector<ProgramNode> nodes = program_nodes(p, begin, end, wl);
   out.plan = plan_steps(nodes, wl);
   if (!out.plan.error.empty()) throw std::logic_error("cuda: prefill steps: " + out.plan.error);
+  // The head's READ reads the head object's weights (weight_layers() places it with the head), which no other step binds.
+  for (size_t i : leads_outside_steps(nodes, out.plan, NodeKind::head_lead))
+    if (head_weights_read(m, p->nodes[begin + i], p->block[begin + i]))
+      throw std::logic_error("cuda: prefill steps: the head's HC READ (node " + std::to_string(begin + i) +
+                             ") runs outside the head's step");
   const size_t n = out.plan.spans.size();
   out.first_need.assign(n, 0);
   out.need_count.assign(n, 0);
@@ -873,15 +900,17 @@ bool last_row_head(const flyx_node& nd, const Block* blk) {
   return nd.kind == FLYX_NODE_RUN && blk && nd.arg0 && std::holds_alternative<HeadBlock>(*blk);
 }
 
+// The streams collapsed into the head's input, a head span's lead: output_hc's COLLAPSE, or a static wide residual's
+// READ (the head's: a body's READ runs in its layer's span).
 bool head_hc_collapse(const flyx_node& nd, const Block* blk) {
   if (nd.kind != FLYX_NODE_RUN || !blk) return false;
   const auto* hc = std::get_if<HcBlock>(blk);
-  return hc && hc->phase == FLYX_HC_COLLAPSE;
+  return hc && (hc->phase == FLYX_HC_COLLAPSE || hc->phase == FLYX_HC_READ);
 }
 
-// When a head span holds only an output_hc COLLAPSE lead and a last-row HeadBlock (no post-norm tap or res_mix
-// reading collapsed x on earlier sub-passes), COLLAPSE also runs on the last sub-pass alone, matching
-// model_tree_builder.cpp's single-slice head step.
+// When a head span holds only its collapse (output_hc's COLLAPSE, the head's READ) and a last-row HeadBlock (no
+// post-norm tap or res_mix reading collapsed x on earlier sub-passes), the collapse also runs on the last sub-pass
+// alone, matching model_tree_builder.cpp's single-slice head step.
 bool span_skips_collapse_before_last(const flyx_plan* p, const StepSpan& sp) {
   if (sp.kind != FLYX_RES_STEP_HEAD) return false;
   bool has_last_head = false;
