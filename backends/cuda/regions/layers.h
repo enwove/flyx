@@ -295,11 +295,12 @@ int shared_round_rows(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx
 // is true, and launch_batch asks batch_takes of the first plan.
 bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
 // The round's rows all together, for a call of run_batch (a whole round, or one of the three parts of a round whose
-// rows run apart: each part has its own, and none sees what another kept): the pass its row-by-row layers take
-// (all: every row, Pass::batch set) and the model's stack with what it keeps through the call: the residual's
-// state between the nodes as a sequence's own pass keeps it (forward_nodes' ResState), the drafter the round's
-// drafting sequences share and those sequences.  node, drafts, draft and context are the stack's hooks, before is
-// before_node on all; without a stack each does nothing, and says false.
+// rows run apart: each part has its own, and none sees what another kept): the pass that the stack's node hook runs
+// a node on (all: every row, Pass::batch set; a block that run_batch runs row by row itself takes a pass of its
+// own, without Pass::batch) and the model's stack with what it keeps through the call: the residual's state between
+// the nodes as a sequence's own pass keeps it (forward_nodes' ResState), the drafter the round's drafting sequences
+// share and those sequences.  node, drafts, draft and context are the stack's hooks, before is before_node on all;
+// without a stack each does nothing, and says false.
 struct SharedRows {
   explicit SharedRows(const BatchPass& bp);
   SharedRows(const SharedRows&) = delete;
