@@ -1,14 +1,17 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What cuda_bench's benchmarks and its tuner (tune.cu) share: timing, random weights, the launches' scratch and
-// options, the GGML block types and layers they measure, and the routes and buffers of their MoE layers.
+// What cuda_bench's benchmarks and its tuner (tune.cu) share: timing (of calls and of graph replays), random weights,
+// a read that pushes what a benchmark times out of L2, the launches' scratch and options, the GGML block types and
+// layers they measure, the routes of their MoE layers, and device buffers freed together.
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
 #include <vector>
 
+#include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 
 #define CK(x)                                                                                 \
@@ -56,6 +59,13 @@ static __global__ void k_fill_f(float* p, size_t n, uint32_t seed, float lo, flo
     p[i] = lo + span * float(h >> 8) * (1.f / 16777216.f);
   }
 }
+// K/V cache values (binary16) in [lo, lo + span).
+static __global__ void k_fill_kv(kv16* p, size_t n, uint32_t seed, float lo, float span) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const uint32_t h = weight_hash(i, seed);
+    p[i] = __float2half_rn(lo + span * float(h >> 8) * (1.f / 16777216.f));
+  }
+}
 // bf16 values in [lo, lo + span).
 static __global__ void k_fill_bf16(bf16* p, size_t n, uint32_t seed, float lo, float span) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
@@ -63,12 +73,37 @@ static __global__ void k_fill_bf16(bf16* p, size_t n, uint32_t seed, float lo, f
     p[i] = __float2bfloat16(lo + span * float(h >> 8) * (1.f / 16777216.f));
   }
 }
+// Reads n 16-byte words, not kept in L1: the bytes other kernels of a round read between two of the visits a
+// benchmark times, which push a visit's data out of L2.
+static __global__ void k_flush_l2(const uint4* p, size_t n, uint32_t* out) {
+  uint32_t acc = 0;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const uint4 v = ldg_stream(p + i);
+    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  if (acc == 0x9e3779b9u) out[0] = acc;  // keeps the reads (practically never stored)
+}
 
 // Launches of the benchmarks: scratch for prefill rows up to 2048 and K up to 16384, the default options with this
 // GPU's tuning table (cuda_bench's main), so what a launch picks is what the engine picks here.
 extern Scratch g_bench_scratch;
 extern KernelOptions g_bench_opts;
 inline Launch BL(cudaStream_t st) { return Launch{st, &g_bench_scratch, &g_bench_opts}; }
+
+// The most rows of a wide round the benchmarks take (several sequences' rows together, or one sequence's given
+// drafts; the engine's most: FLYX_MAX_WIDE_ROWS).
+constexpr int kWideBenchRows = 48;
+// A scratch of its own (in *mem, for cudaFree) whose rounds stage up to `values` values in 8 bits, K up to k_max,
+// and hold the partial sums of a wide round's launch (kRoundWideRows rows).
+inline Scratch round_scratch(size_t values, int k_max, void** mem) {
+  ScratchRoom room;
+  room.round_q8 = values;
+  room.wide_rows = kRoundWideRows;
+  const size_t bytes = scratch_bytes(16, k_max, true, false, true, true, kPlanesStaged, room);
+  CK(cudaMalloc(mem, bytes));
+  CK(cudaMemset(*mem, 0, bytes));  // the tiles' counters start at zero
+  return scratch_carve(*mem, bytes, 16, k_max, true, false, true, true, kPlanesStaged, room);
+}
 
 // ms a call of f: three calls first, then the mean of `reps`.
 template <class F>
@@ -86,6 +121,26 @@ double time_ms(F&& f, int reps) {
   cudaEventDestroy(a);
   cudaEventDestroy(b);
   return ms / reps;
+}
+
+// us a replay of the graph `body` captures on st: three replays first, then the mean of `reps` in a row.
+template <class F>
+double graph_us(cudaStream_t st, F&& body, int reps) {
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  body();
+  CK(cudaStreamEndCapture(st, &graph));
+  CK(cudaGraphInstantiate(&exec, graph, 0));
+  for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(exec, st));
+  CK(cudaStreamSynchronize(st));
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < reps; ++i) CK(cudaGraphLaunch(exec, st));
+  CK(cudaStreamSynchronize(st));
+  const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+  CK(cudaGraphExecDestroy(exec));
+  CK(cudaGraphDestroy(graph));
+  return us;
 }
 
 inline void header() {
@@ -181,14 +236,32 @@ struct MoeBenchBuffers {
     buffers.push_back(p);
     return p;
   }
+  template <class T>
+  T* zeroed(size_t count) {
+    T* p = alloc<T>(count);
+    CK(cudaMemset(p, 0, count * sizeof(T)));
+    return p;
+  }
   ~MoeBenchBuffers() {
     for (void* p : buffers) CK(cudaFree(p));
   }
 };
+// n floats in [lo, lo + span), in mem.
+inline float* rand_f(MoeBenchBuffers& mem, size_t n, uint32_t seed, float lo, float span) {
+  float* p = mem.zeroed<float>(n);
+  k_fill_f<<<256, 256>>>(p, n, seed, lo, span);
+  return p;
+}
 
 // cuda_bench tune [FAMILIES] [FILE...] (tune.cu): this GPU's tuning table.
 int tune(int argc, char** argv);
 void bench_graphs(int argc, char** argv);  // graphs.cu
+void bench_loopstack(int argc, char** argv);  // loopstack.cu
 int bench_paging(int argc, char** argv);   // paging.cu
+void bench_relflash(int argc, char** argv);  // relflash.cu
+void bench_relround(int argc, char** argv);  // relround.cu
+void bench_sublayer(int argc, char** argv);  // sublayer.cu
+void bench_roundexp(int argc, char** argv);  // roundexp.cu
+void bench_loopctl(int argc, char** argv);  // loopctl.cu
 
 }  // namespace flyx::bench

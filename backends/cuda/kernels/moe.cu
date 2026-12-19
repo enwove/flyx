@@ -3353,8 +3353,8 @@ int moe_packed_chunk(const MoeScratch* sc, const Launch& L, int rows, int pass, 
   return group > chunk && sc->q8_capacity() / size_t(group) >= inputs ? group : chunk;
 }
 
-bool moe_round_scratch(const ExpertMat& W, int rows, int top_k, const MoeScratch* sc) {
-  return rows > 0 && rows <= FLYX_MAX_ROWS && sc && rows <= sc->chunk_rows && W.n_experts <= sc->max_experts &&
+bool moe_round_scratch(const ExpertMat& W, int rows, int top_k, const MoeScratch* sc, int most_rows = FLYX_MAX_ROWS) {
+  return rows > 0 && rows <= most_rows && sc && rows <= sc->chunk_rows && W.n_experts <= sc->max_experts &&
          top_k > 0 && top_k <= sc->max_top_k && sc->pairs && sc->tasks && sc->n_tasks;
 }
 
@@ -3396,21 +3396,31 @@ __device__ __forceinline__ void l2_prefetch_bulk(const void* p, uint32_t bytes) 
 #endif
 }
 
-// L2 warm-up of small weights a later latency-bound kernel reads (l2_warm): thread t of the grid asks for the
-// t-th 16 KB piece of the ranges laid end to end.
-__global__ void k_l2_warm(L2Ranges r) {
+// L2 warm-up of weights a later kernel reads (l2_warm): the ranges laid end to end in pieces of 16 KB, whole 16
+// bytes of a piece from a 16-byte boundary (what the instruction takes; the few bytes left come with the launch that
+// reads them).  A grid of a thread a piece: thread t of the grid asks for the t-th.  A grid of fewer blocks (spread,
+// l2_warm's blocks): block b's thread j asks for pieces b + blocks j, and on by the grid's threads.  A block's
+// requests reach L2 one after another, so there the blocks set the rate the bytes are asked at: at the bus's rate L2
+// brings them all, at several times it only part of them.
+__global__ void k_l2_warm(L2Ranges r, bool spread) {
   constexpr size_t kPiece = 16384;
-  size_t t = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  for (int i = 0; i < r.count; ++i) {
-    const size_t pieces = (r.n[i] + kPiece - 1) / kPiece;
-    if (t < pieces) {
-      const size_t off = t * kPiece;
-      const uint32_t n = uint32_t(min(kPiece, r.n[i] - off)) & ~15u;
-      const uint8_t* a = static_cast<const uint8_t*>(r.p[i]) + off;
-      if (n && (reinterpret_cast<uintptr_t>(a) & 15u) == 0) l2_prefetch_bulk(a, n);
-      return;
+  size_t total = 0;
+  for (int i = 0; i < r.count; ++i) total += (r.n[i] + kPiece - 1) / kPiece;
+  const size_t blocks = gridDim.x, threads = blocks * blockDim.x;
+  const size_t first = spread ? blockIdx.x + blocks * threadIdx.x : size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (size_t p = first; p < total; p += threads) {
+    size_t t = p;
+    for (int i = 0; i < r.count; ++i) {
+      const size_t pieces = (r.n[i] + kPiece - 1) / kPiece;
+      if (t < pieces) {
+        const size_t off = t * kPiece;
+        const uint32_t n = uint32_t(min(kPiece, r.n[i] - off)) & ~15u;
+        const uint8_t* a = static_cast<const uint8_t*>(r.p[i]) + off;
+        if (n && (reinterpret_cast<uintptr_t>(a) & 15u) == 0) l2_prefetch_bulk(a, n);
+        break;
+      }
+      t -= pieces;
     }
-    t -= pieces;
   }
 }
 
@@ -3521,21 +3531,20 @@ void moe_guess_scores(const float* x, const float* norm_w, float norm_offset, co
 }
 
 void moe_prefetch(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up, const ExpertMat& down,
-                  int planes, int guess_k, cudaStream_t st) {
-  if (!sm90_or_newer() || !planes || !scores || E < 1 || E > 256 || top_k < 1 || top_k > std::min(E, kRouteTop) ||
-      gate_up.packed() || down.packed()) return;
+                  int planes, int n, cudaStream_t st) {
+  if (!sm90_or_newer() || !(planes & 15) || !scores || E < 1 || E > 256 || top_k < 1 ||
+      top_k > std::min(E, kRouteTop) || gate_up.packed() || down.packed())
+    return;
   const size_t gu_n = size_t(gate_up.N), dn_n = size_t(down.N);
-  const int mask = planes < 0 ? 15 : planes;
-  const PrefetchPlane none{};
-  // For multi-row rounds (planes < 0) prefetch all top_k experts across all 4 planes with wide CTAs;
-  // for single-row guesses (planes > 0) keep the best-scored guess_k experts (default 4).
-  const int k = planes < 0 ? top_k : (guess_k > 0 ? std::min(guess_k, top_k) : top_k);
-  k_moe_prefetch_wide<<<dim3(k, 4), 256, 0, st>>>(
-      scores, E, nullptr,
-      (mask & 1) ? PrefetchPlane{gate_up.q, nullptr, 0, gu_n * size_t(H) / 2, 0} : none,
-      (mask & 2) ? PrefetchPlane{gate_up.s, nullptr, 0, gu_n * size_t(H) / 16, 0} : none,
-      (mask & 4) ? PrefetchPlane{down.q, nullptr, 0, dn_n * size_t(I) / 2, 0} : none,
-      (mask & 8) ? PrefetchPlane{down.s, nullptr, 0, dn_n * size_t(I) / 16, 0} : none);
+  // The planes asked for, first in the grid: no block for one left out.
+  PrefetchPlane p[4] = {};
+  int np = 0;
+  if (planes & 1) p[np++] = PrefetchPlane{gate_up.q, nullptr, 0, gu_n * size_t(H) / 2, 0};
+  if (planes & 2) p[np++] = PrefetchPlane{gate_up.s, nullptr, 0, gu_n * size_t(H) / 16, 0};
+  if (planes & 4) p[np++] = PrefetchPlane{down.q, nullptr, 0, dn_n * size_t(I) / 2, 0};
+  if (planes & 8) p[np++] = PrefetchPlane{down.s, nullptr, 0, dn_n * size_t(I) / 16, 0};
+  const int k = n > 0 ? std::min(n, top_k) : top_k;
+  k_moe_prefetch_wide<<<dim3(k, np), 256, 0, st>>>(scores, E, nullptr, p[0], p[1], p[2], p[3]);
 }
 
 void moe_prefetch_grouped(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up,
@@ -3576,12 +3585,29 @@ static void stage_q8_dependent(const float* x, int ldx, int K, int rows, const M
   else launch_dependent(k_moe_stage_q8<false>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
 }
 
-void l2_warm(const L2Ranges& r, cudaStream_t st) {
-  if (!sm90_or_newer()) return;
+bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks) {
+  if (!sm90_or_newer()) return false;
   size_t pieces = 0;
   for (int i = 0; i < r.count; ++i) pieces += (r.n[i] + 16383) / 16384;
-  if (!pieces) return;
-  k_l2_warm<<<unsigned((pieces + 127) / 128), 128, 0, st>>>(r);
+  if (!pieces) return false;
+  if (blocks > 0) k_l2_warm<<<unsigned(std::min(pieces, size_t(blocks))), 128, 0, st>>>(r, true);
+  else k_l2_warm<<<unsigned((pieces + 127) / 128), 128, 0, st>>>(r, false);
+  return true;
+}
+
+void L2Ranges::add(const BlockMat& W, int K) {
+  const BlockLayout lo = blocks_layout(W.dtype);
+  if (!W.data || lo.values <= 0 || K % lo.values) return;
+  const size_t blocks = size_t(W.rows) * size_t(K / lo.values);
+  add(W.data, blocks * size_t(lo.stride));
+  add(W.scales, blocks * size_t(lo.scales) * sizeof(uint16_t));
+}
+
+// The blocks: the GPU's tuning table's count unless option ahead_blocks says (the head of
+// variants/sm120/tables/rtxpro6000.toml says how it was measured).
+bool blocks_ahead(const L2Ranges& r, const Launch& L) {
+  const int blocks = opts(L).ahead_blocks;
+  return blocks > 0 && l2_warm(r, L.st, blocks);
 }
 
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
@@ -4080,8 +4106,9 @@ bool moe_q8_mins(const ExpertMat& W) {
   return ops && ops->mins;
 }
 
-bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc) {
-  if (!W.packed() || !W.blk.q8 || K <= 0 || K % 32 != 0 || !moe_round_scratch(W, rows, top_k, sc)) return false;
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, int most_rows) {
+  if (!W.packed() || !W.blk.q8 || K <= 0 || K % 32 != 0 || !moe_round_scratch(W, rows, top_k, sc, most_rows))
+    return false;
   // A format with minima: whole warps of four groups only (K % 128), where k_moe_stage_q8's half-group sums, which
   // rmsnorm_moe_q8 has to reproduce, have every lane of the warp behind them.
   const bool sums_ok = !moe_q8_mins(W) || (sc->q8_s && K % 128 == 0);
@@ -4102,10 +4129,11 @@ ExpertMat nvfp4_q8_view(const ExpertMat& W) {
   return v;
 }
 
-bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L,
+                  int most_rows) {
   if (!W.packed() && W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
-    return moe_round_q8(nvfp4_q8_view(W), rows, top_k, K, sc);
-  return moe_round_q8(W, rows, top_k, K, sc);
+    return moe_round_q8(nvfp4_q8_view(W), rows, top_k, K, sc, most_rows);
+  return moe_round_q8(W, rows, top_k, K, sc, most_rows);
 }
 
 int moe_nvfp4_rounds_kind(const Launch& L, int rows) {
@@ -4217,7 +4245,9 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
   if (mact.bias && first >= 0) throw std::logic_error("moe_gate_up: gate|up biases on an expert bank");
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
-  if (q8_ready && !moe_round_q8(W, rows, top_k, K, sc))
+  // (rows staged ahead: a round's 1..16, or a wide round's from the layer that staged them, Launch::round_rows)
+  if (q8_ready &&
+      !moe_round_q8(W, rows, top_k, K, sc, L.round_rows && !act_bf16 ? FLYX_MAX_WIDE_ROWS : FLYX_MAX_ROWS))
     throw std::runtime_error("moe_gate_up: pre-staged input requires a staged Q8 round");
   if (act_bf16 && !moe_round_q8(W, rows, top_k, K, sc) && !moe_mxfp4_bf16_act_staged(W, rows, L))
     throw std::runtime_error("moe_gate_up: BF16 output requires a staged Q8 round or a pass on MXFP4 bf16 experts");

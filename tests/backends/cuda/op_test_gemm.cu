@@ -216,6 +216,7 @@ void test_gemm_round() {
       g_fail += !same;
     };
     for (int rows : {17, 31, 32, 33, 48, 64}) {
+      if (!g_long_cases && rows != 17 && rows != 33 && rows != 64) continue;  // (long cases: 31, 32 and 48 rows)
       same_as_one("bf16 (the round's dispatch)", rows,
                   [&](int n, bool acc) { gemm(dx, s.K, dw, s.N, s.K, dy, s.N, n, acc, LR); },
                   [&](int r, bool acc) { gemm(dx + size_t(r) * s.K, s.K, dw, s.N, s.K, d1, s.N, 1, acc, TL); });
