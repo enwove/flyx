@@ -34,20 +34,29 @@ and golden_nemochonk_<f>.json, one for all three (their weights decode to the sa
      "logits": [{"prompt", "reference64": [T][vocab] float64 logits,
                  "hidden64": [T][256] the head's input after output_norm (what the MTP reads),
                  "mtp64": [T-1][vocab] the MTP layer's logits over the entries (hidden64[j], prompt[j+1]),
-                 "coarse_max_abs": how far the bf16 copy's logits are, SELECTIONS, "mtp": {SELECTIONS}}],
+                 "coarse_max_abs": how far the bf16 copy's logits are, SELECTIONS, "mtp": {SELECTIONS},
+                 "engine": {set: {"logits": [T][vocab], SELECTIONS}}}],
      "cases": [{"prompt", "tokens", "min_margin", SELECTIONS,
                 "penalty": {"presence", "frequency", "tokens", "min_margin", "differs"} or null,
                 "mtp_rounds": [{"pos", "anchor", "drafts", "n", "margins", ("logits64": [3][vocab], the first two)}],
-                "oracle": prompt + tokens wrong where the position is 3 mod 7, "mtp_oracle_n": [accepted a round]}]}
+                "oracle": prompt + tokens wrong where the position is 3 mod 7, "mtp_oracle_n": [accepted a round],
+                "engine": {set: {"min_margin", SELECTIONS, "mtp_rounds": [{"pos", "anchor", "drafts", "n",
+                                                                           "margins"}]}}}]}
 
 SELECTIONS: "index_gap_min" and "expert_gap_min", the least gap between the last chosen and the first left-out indexer
 score or router key (null: none chosen from more), "index_ties" and "expert_ties", the rows whose boundary fell
 between equal scores (in practice positions every indexer head's ReLU gives 0; the tie rule decides them).
 
+"engine" is each file set's engine copy (Engine): the reference computing as the engine computes that set, 8-bit
+inputs for the weights it stores in GGML blocks (the MTP's head aside) and binary16 indexer keys, which cpu_ref
+computes exactly and which move the MXFP4 set's logits further than the bf16 copy's.
+
 The cases decode greedily NEW_TOKENS tokens past their prompt (no stop) and are kept where every choice leads by
-MIN_MARGIN and a copy that rounds every linear's weights and inputs to bfloat16 makes the same choices; penalties
-likewise or null.  The MTP rounds are greedy_spec_mtp's (3 drafts a round, entries (h_j, t_{j+1}), no (t_0, 0) entry),
-the oracle's as golden_test's MTP oracle runs them.
+MIN_MARGIN, a copy that rounds every linear's weights and inputs to bfloat16 makes the same choices, and every engine
+copy makes them by MIN_MARGIN too; penalties likewise or null, the first case's changing its tokens.  The MTP rounds
+are greedy_spec_mtp's (3 drafts a round, entries (h_j, t_{j+1}), no (t_0, 0) entry), the reference's and each engine
+copy's; the oracle's as golden_test's MTP oracle runs them (its accepted counts every copy's: they follow from the
+tokens).
 
 Every file's tokenizer is Tekken's as the real files write it: tokenizer.ggml.pre tekken-num3 and add_bos_token true
 (a raw prompt begins with <s>), over the real vocabulary's first 40 control tokens, GPT-2's bytes and merges of them.
@@ -482,6 +491,51 @@ def check_bad(out: Path, copies: dict[str, set[str]]):
         raise AssertionError(f"the reference loads {name}")
 
 
+# -- the engine's arithmetic
+
+def q8_inputs(x):
+    """x as the engine feeds a weight stored in GGML blocks (FLYX_ACT_Q8, cpu_ref's linear_a8): along the last axis,
+    blocks of 32 as 8-bit integers over a float32 scale max|x| / 127, rounded to the nearest (ties to even); llama.cpp's
+    q8_1 values."""
+    rows = np.asarray(x, dtype=np.float64)
+    assert rows.shape[-1] % 32 == 0, rows.shape
+    blocks = rows.astype(np.float32).reshape(*rows.shape[:-1], rows.shape[-1] // 32, 32)
+    scale = np.abs(blocks).max(axis=-1, keepdims=True) / np.float32(127)
+    q = np.rint(blocks / np.where(scale > 0, scale, np.float32(1))).clip(-127, 127)
+    return (q.astype(np.float64) * scale.astype(np.float64)).reshape(rows.shape)
+
+
+class Engine(nc.NemoChonk):
+    """The model as the engine computes a file set of it (cpu_ref exactly, CUDA but for the order of its sums): the
+    inputs of every weight the set stores in GGML blocks (Q8_0, MXFP4) as q8_inputs gives them, the indexer's keys
+    binary16 (the model's index_key_bits); the router, indexer.proj, K/V and the rest as the reference has them; and
+    the MTP's head, which scores a draft's candidates from float32 inputs (CUDA's draft_pick_blocks, cpu_ref's
+    mtp_draft), on its inputs as they are."""
+
+    def __init__(self, cfg: nc.Config, weights: dict, column: str):
+        super().__init__(cfg, weights)
+        self.in_blocks = {name for name, w in weights.items() if storage(name, w.shape, column) in (Q8_0, MXFP4)}
+        self.experts_in_blocks = any(name.endswith("_exps.weight") for name in self.in_blocks)
+        self.drafting = False
+
+    def mtp_forward(self, state, tokens, hiddens, trace=None):
+        self.drafting = True
+        try:
+            return super().mtp_forward(state, tokens, hiddens, trace)
+        finally:
+            self.drafting = False
+
+    def _lin(self, x, name):
+        rounded = name in self.in_blocks and not (self.drafting and name == "output.weight")
+        return (q8_inputs(x) if rounded else x) @ self.w[name].T
+
+    def _expert(self, x, w):
+        return (q8_inputs(x) if self.experts_in_blocks else x) @ w.T
+
+    def _index_key(self, b, a):
+        return super()._index_key(b, a).astype(np.float16).astype(np.float64)
+
+
 # -- the goldens
 
 def gaps(trace: nc.Trace) -> dict:
@@ -494,24 +548,60 @@ def gaps(trace: nc.Trace) -> dict:
             "expert_gap_min": min((g for g in experts if g > 0), default=None), "expert_ties": experts.count(0.0)}
 
 
-def logit_entries(model, coarse, rng):
+def logit_entries(model, coarse, engines, rng):
     entries = []
     for length in LOGIT_LENGTHS:
         prompt = [BOS] + [int(t) for t in rng.integers(FIRST_TEXT, VOCAB, length - 1)]
         trace, mtp_trace = nc.Trace(), nc.Trace()
         logits, hidden = model.forward(prompt, model.new_state(), trace)
         mtp = model.mtp_forward(model.new_state(), prompt[1:], hidden[:-1], mtp_trace)[0]
+        engine = {}
+        for column, copy in engines.items():
+            copy_trace = nc.Trace()
+            engine[column] = {"logits": copy.forward(prompt, copy.new_state(), copy_trace)[0].tolist(),
+                              **gaps(copy_trace)}
         entries.append({"prompt": prompt, "reference64": logits.tolist(), "hidden64": hidden.tolist(),
                         "mtp64": mtp.tolist(), "coarse_max_abs": float(np.abs(coarse.logits(prompt) - logits).max()),
-                        **gaps(trace), "mtp": gaps(mtp_trace)})
+                        **gaps(trace), "mtp": gaps(mtp_trace), "engine": engine})
     return entries
 
 
-def case(model, coarse, prompt):
-    """A golden case for prompt, or None where a choice is too close or the bf16 copy chooses otherwise."""
+def same_choices(copies, prompt, tokens, **penalty) -> bool:
+    """Every copy decodes prompt's tokens, each choice by MIN_MARGIN or more."""
+    for copy in copies:
+        chosen, margins = nc.greedy(copy, prompt, NEW_TOKENS, **penalty)
+        if chosen != tokens or min(margins) < MIN_MARGIN:
+            return False
+    return True
+
+
+def mtp_rounds(rounds, logit_rounds: int = 0) -> list:
+    out = []
+    for i, r in enumerate(rounds):
+        entry = {"pos": r["pos"], "anchor": r["anchor"], "drafts": r["drafts"], "n": r["n"], "margins": r["margins"]}
+        if i < logit_rounds:
+            entry["logits64"] = r["logits"].tolist()
+        out.append(entry)
+    return out
+
+
+def case(model, coarse, engines, prompt, penalty_changes: bool):
+    """A golden case for prompt, or None where a choice is too close, the bf16 copy chooses otherwise, an engine copy
+    chooses otherwise or closer than MIN_MARGIN, or (penalty_changes) the penalties keep or lose the tokens."""
     trace = nc.Trace()
     plain, margins = nc.greedy(model, prompt, NEW_TOKENS, trace=trace)
-    if min(margins) < MIN_MARGIN or nc.greedy(coarse, prompt, NEW_TOKENS)[0] != plain:
+    if min(margins) < MIN_MARGIN or nc.greedy(coarse, prompt, NEW_TOKENS)[0] != plain or \
+            not same_choices(engines.values(), prompt, plain):
+        return None
+    presence, frequency = PENALTY
+    penalized, penalized_margins = nc.greedy(model, prompt, NEW_TOKENS, presence=presence, frequency=frequency)
+    penalty = None
+    if min(penalized_margins) >= MIN_MARGIN and \
+            nc.greedy(coarse, prompt, NEW_TOKENS, presence=presence, frequency=frequency)[0] == penalized and \
+            same_choices(engines.values(), prompt, penalized, presence=presence, frequency=frequency):
+        penalty = {"presence": presence, "frequency": frequency, "tokens": penalized,
+                   "min_margin": min(penalized_margins), "differs": penalized != plain}
+    if penalty_changes and not (penalty and penalty["differs"]):
         return None
     spec, rounds = nc.greedy_spec_mtp(model, prompt, NEW_TOKENS, width=MTP_WIDTH)
     assert spec == plain, (spec, plain)
@@ -520,25 +610,21 @@ def case(model, coarse, prompt):
     forced, forced_rounds = nc.greedy_spec_mtp(model, prompt, NEW_TOKENS, width=MTP_WIDTH,
                                                oracle=lambda pos, token: oracle[pos] if pos < len(oracle) else 0)
     assert forced == plain, (forced, plain)
-    presence, frequency = PENALTY
-    penalized, penalized_margins = nc.greedy(model, prompt, NEW_TOKENS, presence=presence, frequency=frequency)
-    penalty = None
-    if min(penalized_margins) >= MIN_MARGIN and \
-            nc.greedy(coarse, prompt, NEW_TOKENS, presence=presence, frequency=frequency)[0] == penalized:
-        penalty = {"presence": presence, "frequency": frequency, "tokens": penalized,
-                   "min_margin": min(penalized_margins), "differs": penalized != plain}
-    mtp_rounds = []
-    for i, r in enumerate(rounds):
-        entry = {"pos": r["pos"], "anchor": r["anchor"], "drafts": r["drafts"], "n": r["n"], "margins": r["margins"]}
-        if i < MTP_LOGIT_ROUNDS:
-            entry["logits64"] = r["logits"].tolist()
-        mtp_rounds.append(entry)
+    engine = {}
+    for column, copy in engines.items():
+        copy_trace = nc.Trace()
+        copy_margins = nc.greedy(copy, prompt, NEW_TOKENS, trace=copy_trace)[1]
+        copy_spec, copy_rounds = nc.greedy_spec_mtp(copy, prompt, NEW_TOKENS, width=MTP_WIDTH)
+        assert copy_spec == plain, (column, copy_spec, plain)
+        engine[column] = {"min_margin": min(copy_margins), **gaps(copy_trace), "mtp_rounds": mtp_rounds(copy_rounds)}
     return {"prompt": prompt, "tokens": plain, "min_margin": min(margins), **gaps(trace), "penalty": penalty,
-            "mtp_rounds": mtp_rounds, "oracle": oracle, "mtp_oracle_n": [r["n"] for r in forced_rounds]}
+            "mtp_rounds": mtp_rounds(rounds, MTP_LOGIT_ROUNDS), "oracle": oracle,
+            "mtp_oracle_n": [r["n"] for r in forced_rounds], "engine": engine}
 
 
 def golden(flavour: str, cfg: nc.Config, model, files) -> dict:
     coarse = nc.NemoChonk(cfg, model.w, coarse=True)
+    engines = {column: Engine(cfg, model.w, column) for column in files}
     rng = np.random.default_rng(FLAVOURS[flavour].seed + 100)
     cases, tries = [], 0
     while len(cases) < CASES:
@@ -547,15 +633,15 @@ def golden(flavour: str, cfg: nc.Config, model, files) -> dict:
         long = len(cases) >= CASES - LONG_CASES  # the last ones past top_k and a prefill chunk before decoding
         length = int(rng.integers(TOP_K + 33, TOP_K + 57) if long else rng.integers(3, 41))
         prompt = [BOS] + [int(t) for t in rng.integers(FIRST_TEXT, VOCAB, length - 1)]
-        found = case(model, coarse, prompt)
+        found = case(model, coarse, engines, prompt, penalty_changes=not cases)  # the first case's: seen to work
         if found is not None:
             cases.append(found)
-    assert any(c["penalty"] and c["penalty"]["differs"] for c in cases), "the penalties change no case"
     print(f"{flavour}: {len(cases)} cases in {tries} prompts; MTP drafts accepted "
           f"{sum(r['n'] for c in cases for r in c['mtp_rounds'])}, with the oracle "
           f"{[c['mtp_oracle_n'] for c in cases][0]} (first case)")
     return {"flavour": flavour, "files": files, "bos": BOS, "eos": [EOS], "top_k": TOP_K, "new_tokens": NEW_TOKENS,
-            "min_margin": MIN_MARGIN, "penalty": list(PENALTY), "logits": logit_entries(model, coarse, rng),
+            "min_margin": MIN_MARGIN, "penalty": list(PENALTY),
+            "logits": logit_entries(model, coarse, engines, rng),
             "cases": cases}
 
 

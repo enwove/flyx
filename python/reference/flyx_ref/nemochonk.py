@@ -445,9 +445,7 @@ class NemoChonk:
         cfg, p = self.cfg, f"blk.{b}."
         HQ, DH, HI, DI, T = cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_dim, len(a)
         q = self._lin(a, p + "attn_q.weight").reshape(T, HQ, DH)
-        index_key = _layer_norm(self._lin(a, p + "indexer.attn_k.weight"), self.w[p + "indexer.k_norm.weight"],
-                                self.w[p + "indexer.k_norm.bias"], cfg.eps_ln)
-        new = (self._lin(a, p + "attn_k.weight"), self._lin(a, p + "attn_v.weight"), index_key)
+        new = (self._lin(a, p + "attn_k.weight"), self._lin(a, p + "attn_v.weight"), self._index_key(b, a))
         first = len(state.cache[b][0]) if b in state.cache else 0
         keys, values, index_keys = state.cache[b] = tuple(
             np.concatenate([old, cur]) for old, cur in zip(state.cache.get(b, tuple(c[:0] for c in new)), new))
@@ -470,6 +468,12 @@ class NemoChonk:
             prob = np.exp(logit - logit.max(-1, keepdims=True))
             out[t] = (prob / prob.sum(-1, keepdims=True)) @ values[selected]
         return self._lin(out.reshape(T, HQ * DH), p + "attn_output.weight")
+
+    def _index_key(self, b, a):
+        """The indexer's keys of block b's rows a, as its cache keeps them."""
+        p = f"blk.{b}."
+        return _layer_norm(self._lin(a, p + "indexer.attn_k.weight"), self.w[p + "indexer.k_norm.weight"],
+                           self.w[p + "indexer.k_norm.bias"], self.cfg.eps_ln)
 
     def _expert(self, x, w):
         """One expert's linear (w [out, in], already rounded when coarse) on one row."""
