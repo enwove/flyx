@@ -98,6 +98,15 @@ struct HcBlock {
   Norm norm;
   Lin down, up, inject;
   Lin down_inject;  // optional stacked [down; inject] for FLYX_HC_MIX (bound in place of separate down and inject)
+  // ABI 142's static phases (NemoChonk's wide residual): a READ's weights [streams] (w_read; norm: its norm, null w
+  // where it has none) and, with has_side, its side read's (w_side, side_norm); a WRITE's weights [streams] (w_write)
+  // and its retention's diagonal [streams] (r_diag, the only entries a WRITE reads).
+  float *w_read = nullptr, *r_diag = nullptr, *w_side = nullptr, *w_write = nullptr;
+  Norm side_norm;
+  bool has_side = false;
+  // A mixer's WRITE whose next block is its layer's FFN READ: that READ's block index, which takes the WRITE in its
+  // own launch where both run fused (hc_layer's pending_hc_write: hc_write_read); -1 for any other block.
+  int write_read = -1;
 };
 
 struct PleBlock {

@@ -60,6 +60,14 @@ std::string node_name(const flyx_node& n, const Block* b) {
 }
 
 // ---- which blocks the kernels take ----------------------------------------------------------
+namespace {
+// Whether an HC block's kernels read its rank (the MIX family's GEMMs): ABI 142's READ and WRITE never do, nor the
+// EXPAND of a model of them (statics: the model has a READ or WRITE), which copies x into the streams.
+bool hc_reads_rank(int phase, bool statics) {
+  return phase != FLYX_HC_READ && phase != FLYX_HC_WRITE && !(phase == FLYX_HC_EXPAND && statics);
+}
+}  // namespace
+
 bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
   // The drafts that gather the target's embedding rows themselves (mtp_gather: MTP's and EAGLE-4's) take them as
@@ -221,7 +229,8 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (merged % 8 || (vm->w_fc1.present() && vm->w_fc2.present() && vm->merge_hidden % 8) || vm->fc2_out % 8)
       return no("vision_merge dimensions must be multiples of 8");
   } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
-    if (hc->rank <= 0 || hc->rank % 8 || hc->hidden <= 0 || hc->hidden % 8)
+    const bool ranked = hc_reads_rank(hc->phase, m->hc_static);
+    if ((ranked && (hc->rank <= 0 || hc->rank % 8)) || hc->hidden <= 0 || hc->hidden % 8)
       return no("hyper-connection dimensions must be positive multiples of 8 (rank " + std::to_string(hc->rank) +
                 ", hidden " + std::to_string(hc->hidden) + ")");
   }
@@ -249,6 +258,10 @@ bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::stri
       const flyx_tensor_view* t = b.moe.down >= 0 && b.moe.down < d.n_weights ? d.weights[b.moe.down].t : nullptr;
       mxfp4_downs = mxfp4_downs && t && t->dtype == FLYX_DT_GGML_MXFP4 && t->ndim == 3;
     }
+  bool hc_statics = false;  // an HC READ or WRITE: their model's EXPAND reads no rank either (hc_reads_rank)
+  for (int i = 0; i < d.n_blocks; ++i)
+    if (const flyx_block& b = d.blocks[i]; b.kind == FLYX_BLOCK_HC)
+      hc_statics = hc_statics || b.hc.phase == FLYX_HC_READ || b.hc.phase == FLYX_HC_WRITE;
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
     if (b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DSPINE || b.kind == FLYX_BLOCK_DSPARK ||
@@ -312,7 +325,7 @@ bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::stri
       }
     } else if (b.kind == FLYX_BLOCK_HC) {
       const flyx_hc_block& hc = b.hc;
-      if (hc.rank <= 0 || hc.rank % 8 || hc.hidden <= 0 || hc.hidden % 8)
+      if ((hc_reads_rank(hc.phase, hc_statics) && (hc.rank <= 0 || hc.rank % 8)) || hc.hidden <= 0 || hc.hidden % 8)
         return no("HC block " + std::to_string(i) + ": rank (" + std::to_string(hc.rank) + ") and hidden (" +
                   std::to_string(hc.hidden) + ") must be positive multiples of 8 for CUDA GEMM");
     } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
@@ -1000,6 +1013,15 @@ bool node_takes_moe_sum(const flyx_plan* p, size_t i) {
   return hc && (hc->phase == FLYX_HC_SCATTER || hc->phase == FLYX_HC_MIX || hc->phase == FLYX_HC_COLLAPSE);
 }
 
+// A fused HC READ: it runs the WRITE its layer's mixer left for it (ResState::pending_hc_write) in its own launch.
+bool node_takes_hc_write(const flyx_plan* p, size_t i) {
+  const flyx_node& nd = p->nodes[i];
+  const Block* blk = p->block[i];
+  if (nd.kind != FLYX_NODE_RUN || !blk || p->impl[i] == &kGeneric) return false;
+  const auto* hc = std::get_if<HcBlock>(blk);
+  return hc && hc->phase == FLYX_HC_READ;
+}
+
 bool node_takes_staged_x(const flyx_plan* p, size_t i) {
   const flyx_node& nd = p->nodes[i];
   const Block* blk = p->block[i];
@@ -1024,6 +1046,7 @@ void before_node(Pass& cur, size_t i, size_t next) {
   if (!node_takes_post_conv(p, i)) flush_pending_post_conv(cur, true);
   if (!node_takes_hc_scatter(p, i)) flush_pending_hc_scatter(cur);
   if (!node_takes_moe_sum(p, i)) flush_pending_moe_sum(cur);
+  if (!node_takes_hc_write(p, i)) flush_pending_hc_write(cur);
   if (!node_takes_staged_x(p, i)) {
     cur.res->x_staged = false;
     cur.res->x_staged_moe_q8 = false;
@@ -1201,6 +1224,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   auto close_step = [&] {
     paged_pass.issue_next_pull();
     flush_pending_post_conv(cur, false);
+    flush_pending_hc_write(cur);  // its weights are the step's layer's
     if (row_scope.rows_active()) {
       flush_pending_hc_scatter(cur);
       flush_pending_moe_sum(cur);
@@ -1302,6 +1326,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
         }
         flush_pending_hc_scatter(cur);
         flush_pending_moe_sum(cur);
+        flush_pending_hc_write(cur);
         flush_pending_post_conv(cur, true);
         res_state.x_staged = false;
         res_state.x_staged_moe_q8 = false;
@@ -1332,6 +1357,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
   flush_pending_hc_scatter(cur);
   flush_pending_moe_sum(cur);
+  flush_pending_hc_write(cur);
   flush_pending_post_conv(cur, true);
   s->qsa_stage_end(ps.v.L.st);
   s->stage_end(ps.v.L.st);
@@ -1515,6 +1541,7 @@ void forward_layer_major(const Pass& ps) {
       if (audit::on())
         if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
       ps.p->impl[i]->fn(cur, nd, blk);
+      flush_pending_hc_write(cur);  // the next sub-pass's rows run next
       if (row_scope.rows_active()) {
         flush_pending_hc_scatter(cur);
         flush_pending_moe_sum(cur);
@@ -1560,6 +1587,7 @@ void forward_layer_major(const Pass& ps) {
         if (i == pull_after) paged_pass.issue_next_pull();
       }
       flush_pending_post_conv(cur, false);
+      flush_pending_hc_write(cur);
       if (row_scope.rows_active()) {
         flush_pending_hc_scatter(cur);
         flush_pending_moe_sum(cur);
@@ -1595,6 +1623,7 @@ void forward_layer_major(const Pass& ps) {
     ahead_work = ahead_work || res[size_t(j)].ahead_work;
     flush_pending_hc_scatter(sub[size_t(j)]);
     flush_pending_moe_sum(sub[size_t(j)]);
+    flush_pending_hc_write(sub[size_t(j)]);
     flush_pending_post_conv(sub[size_t(j)], true);
   }
   s->position = pos0;

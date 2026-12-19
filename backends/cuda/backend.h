@@ -554,9 +554,10 @@ struct RowBufs {
   GdnBufs pre{};  // GDN prefill scratch (prefill set only)
   Scratch scratch{};  // the GEMM inputs the kernels stage
   // ABI 142 (NemoChonk), declared with the ABI and null (none carved) until the commit that runs their mode sizes them:
-  // side: the pass's side rows [rows][hidden] (RowNeeds::side), an HC READ's second read (has_side) or an MTP's
-  // side norm (a session's own rows: its drafting rows'), which an MoE with routed_from_side reads later in the same
-  // layer visit.  A carried row buffer, like x: never op workspace, never saved, rewound or paged.
+  // side: the pass's side rows [rows][hidden] (RowNeeds::side; carved by alloc_rows), an HC READ's second read
+  // (has_side) or an MTP's side norm (a session's own rows: its drafting rows'), which an MoE with routed_from_side
+  // reads later in the same layer visit.  A carried row buffer, like x (a layer-major sub-pass's slice of the pass's,
+  // layer_major_slot): never op workspace, never saved, rewound or paged.
   float* side = nullptr;
   // latent_in, latent_out: a latent MoE's latent_down rows and routed sum [rows][latent] (RowNeeds::latent).
   float *latent_in = nullptr, *latent_out = nullptr;
@@ -1162,6 +1163,9 @@ struct flyx_bmodel : ModelAllocations {
   int head_block = -1;                 // the head they read
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
+  // ABI 142: the target's hyper-connection streams are read and written by HC READ and WRITE (NemoChonk's wide
+  // residual, set at bind): float32 streams in every pass (hc_wide16_pass), and no projection, norm or inject rows.
+  bool hc_static = false;
 
   // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
   // them; with VMM (prefill_vmm) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
@@ -2299,6 +2303,16 @@ struct ResState {
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
   float* pending_hc_wide_copy = nullptr;
+  // ABI 142: a mixer's HC WRITE of x into the streams, left by hc_layer for its layer's FFN READ right after it in the
+  // same step (a round's next node), which runs both in one launch (hc_write_read).  Any other node first writes it
+  // (flush_pending_hc_write: hc_write).
+  struct PendingHcWrite {
+    const float* w = nullptr;  // [streams]
+    const float* r = nullptr;  // [streams]: the retention's diagonal
+    int streams = 0, hidden = 0;
+    explicit operator bool() const { return w != nullptr; }
+  };
+  PendingHcWrite pending_hc_write{};
   // Deferred MoE routed weighted sum + scalar-gated shared expert add (decode rounds, hidden <= 2048): fused into the
   // immediately following HC scatter (hc_moe_scatter) or HC scatter+rmsnorm (hc_moe_scatter_rmsnorm).
   struct PendingMoeSumShared {
@@ -2404,7 +2418,8 @@ struct Pass {
 };
 
 // Whether this backend runs every ABI 142 mode and field the description uses (core/interfaces/abi_checks.h's gate,
-// which open runs before anything else reads the description); *why: the refusal of the first one it does not.
+// which open runs before anything else reads the description), each held to its rules (HC READ and WRITE's, in
+// cpu_ref's order); *why: the refusal of the first one it does not run or that breaks a rule.
 bool abi_modes_implemented(const flyx_model_desc& d, std::string* why);
 // Metadata-only skeleton bind: shapes blocks/states and binds only non-paged fixed blocks (0 target
 // weight I/O, 0 LayerRing, 0 MappedExperts); paged weight objects are materialized directly from disk at phase=2.

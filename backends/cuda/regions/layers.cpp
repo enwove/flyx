@@ -3399,9 +3399,10 @@ bool wide16(const Pass& ps) { return ps.res && ps.res->hc_wide16; }
 // than FLYX_MAX_ROWS rows of its own (no round, no layer-major sub-pass, no round_rows bits) whose model and plan
 // read the streams only through the bf16 launchers (plan_takes_hc_wide16: no MTP layer, every HC block fused), under
 // option hc_wide16.  Every row of such a pass rounds the streams the same way, whatever drafter the session has.
+// Never a model of static reads and writes (hc_static): hc_read and hc_write keep the streams in float32.
 bool hc_wide16_pass(const Pass& ps, bool /*fused*/, int streams, int hidden) {
   return ps.res && !ps.round && ps.rows > FLYX_MAX_ROWS && !ps.v.L.round_rows && ps.s->m->opt.hc_wide16 &&
-         ps.v.b.hc_wide && hc_row_kernel_takes(ps.rows, streams, hidden, ps.v.L) &&
+         !ps.s->m->hc_static && ps.v.b.hc_wide && hc_row_kernel_takes(ps.rows, streams, hidden, ps.v.L) &&
          plan_takes_hc_wide16(ps.s->m, ps.p);
 }
 
@@ -3451,6 +3452,34 @@ bool next_skips_pass_x(const Pass& ps) {
   if (const auto* na = std::get_if<AttnBlock>(ps.next_block))
     return na->body_only && !na->lora && !na->post_norm.w && (na->index_state < 0 || na->index_in.q8_inputs());
   return false;
+}
+
+// Whether an HC READ also leaves its rows where the first GEMM on x of the body right after it reads them
+// (HcRead::stage; q8: in 8 bits), as the MIX does (hc_up_mix's stage_lin, the pass kernels' stage_x), in the same step
+// (a round's next node): up to FLYX_MAX_ROWS rows where that GEMM takes them staged (can_stage_lin, the consumers'
+// `staged`), a prefill pass's more in 8 bits where a GDN or an attention reads them so (next_reads_pass_q8,
+// x_staged_pass_q8).  Never an MoE's rows: moe_layer stages its own.
+bool hc_read_stages(const Pass& ps, int H, int R, const Launch& L, bool* q8) {
+  if (!ps.res || !ps.next_block || !ps.next_fused || !(ps.round || ps.res->next_in_step)) return false;
+  const Lin* w = nullptr;
+  if (const auto* g = std::get_if<GdnBlock>(ps.next_block); g && g->body_only && g->hidden == H) w = &g->w_in;
+  if (const auto* a = std::get_if<AttnBlock>(ps.next_block); a && a->body_only && a->hidden == H) w = &a->w_in;
+  if (const auto* f = std::get_if<MlpBlock>(ps.next_block); f && f->body_only && f->hidden == H) w = &f->w_gu;
+  if (!w) return false;
+  if (can_stage_lin(*w, H, R, L)) {
+    *q8 = w->q8_inputs();
+    return true;
+  }
+  *q8 = true;
+  return !std::holds_alternative<MlpBlock>(*ps.next_block) && next_reads_pass_q8(ps, H, R, L);
+}
+
+// Whether a mixer's HC WRITE is left for its layer's FFN READ right after it (ResState::pending_hc_write), which
+// writes and reads in one launch (hc_write_read): fused, that READ the next node (HcBlock::write_read, the layer's
+// own), and nothing of the step's ending between them (a prefill pass's same step; a round has none).
+bool hc_write_defers(const Pass& ps, const HcBlock& hc, bool fused) {
+  return fused && ps.res && ps.next_fused && hc.write_read >= 0 && size_t(hc.write_read) < ps.s->m->blocks.size() &&
+         ps.next_block == &ps.s->m->blocks[size_t(hc.write_read)] && (ps.round || ps.res->next_in_step);
 }
 }  // namespace
 
@@ -3559,7 +3588,60 @@ void flush_pending_hc_scatter(const Pass& ps) {
   }
 }
 
+void flush_pending_hc_write(const Pass& ps) {
+  if (!ps.res || !ps.res->pending_hc_write) return;
+  const auto pw = ps.res->pending_hc_write;
+  ps.res->pending_hc_write = {};
+  hc_write(ps.v.b.hc_wide, ps.v.b.x, pw.hidden, pw.w, pw.r, ps.rows, pw.streams, pw.hidden, ps.v.L.st);
+}
+
+namespace {
+// ABI 142's static READ and WRITE of the streams (hc_static models: float32 streams, no MIX or SCATTER beside them).
+// READ: x (and with has_side the side rows) from the streams, staged too where the next body's first GEMM reads x so
+// (hc_read_stages); a mixer's WRITE left for it runs in the same launch (hc_write_read).  WRITE: x into the streams,
+// or left for the FFN READ right after it (hc_write_defers).
+void hc_static_layer(const Pass& ps, const HcBlock& hc, bool fused) {
+  const auto& b = ps.v.b;
+  const Launch& L = ps.v.L;
+  const int R = ps.rows, H = hc.hidden, C = hc.streams;
+  if (ps.res && ps.res->pending_hc_scatter) flush_pending_hc_scatter(ps);
+  flush_pending_moe_sum(ps);
+  if (hc.phase == FLYX_HC_WRITE) {
+    flush_pending_hc_write(ps);
+    if (hc_write_defers(ps, hc, fused)) {
+      ps.res->pending_hc_write = {hc.w_write, hc.r_diag, C, H};
+      return;
+    }
+    hc_write(b.hc_wide, b.x, H, hc.w_write, hc.r_diag, R, C, H, L.st);
+    return;
+  }
+  bool q8 = false;
+  const bool stage = fused && hc_read_stages(ps, H, R, L, &q8);
+  const HcRead x_read{hc.w_read, hc.norm.w, hc.norm.offset, hc.norm.eps, b.x, H, stage, q8};
+  const HcRead side_read{hc.w_side, hc.side_norm.w, hc.side_norm.offset, hc.side_norm.eps, b.side, H};
+  const HcRead* side = hc.has_side ? &side_read : nullptr;
+  const ResState::PendingHcWrite pw = ps.res ? ps.res->pending_hc_write : ResState::PendingHcWrite{};
+  if (fused && pw && pw.streams == C && pw.hidden == H) {
+    ps.res->pending_hc_write = {};
+    if (!hc_write_read(b.hc_wide, b.x, H, pw.w, pw.r, R, C, H, x_read, side, L)) {
+      hc_write(b.hc_wide, b.x, H, pw.w, pw.r, R, C, H, L.st);
+      hc_read(b.hc_wide, R, C, H, x_read, side, L);
+    }
+  } else {
+    flush_pending_hc_write(ps);
+    hc_read(b.hc_wide, R, C, H, x_read, side, L);
+  }
+  if (ps.res) {
+    ps.res->x_staged = stage;
+    ps.res->x_staged_q8 = stage && q8;
+    ps.res->x_staged_moe_q8 = false;
+    ps.res->x_staged_moe_mins = false;
+  }
+}
+}  // namespace
+
 void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
+  if (hc.phase == FLYX_HC_READ || hc.phase == FLYX_HC_WRITE) return hc_static_layer(ps, hc, fused);
   const auto& v = ps.v;
   const auto& b = v.b;
   const Launch& L = v.L;

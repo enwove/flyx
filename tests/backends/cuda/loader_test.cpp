@@ -40,6 +40,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "backends/cuda/variants/prefill_shapes.h"
+#include "core/interfaces/abi_checks.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
@@ -1722,14 +1723,31 @@ void nvfp4_cache_shapes_and_refusals() {
   }
 }
 
-// Backend ABI 142's modes and fields (core/interfaces/abi_checks.h), none of which this backend runs yet.  Its gate
-// passes blocks built zeroed of each kind ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP of today's shapes:
-// tests/backends/cpu_ref/one_block.h ExtendedKinds, which cpu_ref opens), and open refuses each mode or field set alone
-// before any device work, in the words cpu_ref refuses it with (tests/backends/cpu_ref/open_test.cpp).  Whole models
-// of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16, qwen4exp_cuda).
+// What this backend runs of ABI 142's modes (loader/bind.cpp kImplemented): its gate refuses the rest.
+constexpr interfaces::abi_checks::Implemented kRuns{.hc_read_write = true};
+
+// Opens a description as a model's file gives it: "" where it opens (then closed), else the backend's error.
+std::string open_refusal(const flyx_model_desc& desc) {
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options opts{};
+  flyx_bmodel* bm = nullptr;
+  const int rc = api->open(&desc, &opts, &bm);
+  if (rc == 0) {
+    api->close(bm);
+    return "";
+  }
+  const char* error = api->last_error();
+  return error && *error ? error : "(refused without a message)";
+}
+
+// Backend ABI 142's modes and fields (core/interfaces/abi_checks.h).  Its gate passes blocks built zeroed of each kind
+// ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP of today's shapes: tests/backends/cpu_ref/one_block.h
+// ExtendedKinds, which cpu_ref opens), and open refuses each mode or field set alone that this backend does not run
+// yet (kRuns) before any device work, in the words cpu_ref refuses it with (tests/backends/cpu_ref/open_test.cpp); one
+// it runs is never refused as not implemented (its rules: wide_residual_rules).  Whole models of those kinds open here
+// and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16, qwen4exp_cuda).
 void abi142_modes_refused() {
   using ::flyx::test::cpu_ref::ExtendedKinds;
-  const flyx_backend_api* api = flyx_backend_get_api();
   {
     const ExtendedKinds zeroed;
     std::string why = "unset";
@@ -1747,14 +1765,49 @@ void abi142_modes_refused() {
     c.set(model);
     std::string why;
     const bool passes = abi_modes_implemented(model.desc, &why);
-    require(!passes && why == c.refusal, (std::string(c.what) + ": the gate refuses it (" + why + ")").c_str());
+    const std::string error = open_refusal(model.desc);
+    if (!interfaces::abi_checks::unimplemented(model.desc, kRuns).empty()) {
+      require(!passes && why == c.refusal, (std::string(c.what) + ": the gate refuses it (" + why + ")").c_str());
+      require(error == c.refusal,
+              (std::string(c.what) + ": open refuses it as not implemented (" + error + ")").c_str());
+    } else {
+      const auto unrun = std::string(interfaces::abi_checks::kNotImplemented);
+      require(why.find(unrun) == std::string::npos && error.find(unrun) == std::string::npos,
+              (std::string(c.what) + ": run, so not refused as not implemented (" + error + ")").c_str());
+    }
+  }
+}
+
+// HC READ and WRITE (ABI 142 flyx_hc_block), which this backend runs: the wide residual of
+// tests/backends/cpu_ref/one_block.h (float32 and bf16 retentions, a head READ without a norm) opens, and each rule
+// broken alone is refused at open, before any device work, in core/interfaces/abi_checks.h's words, as cpu_ref
+// refuses it (hc_rule_cases; "" where the rules leave the change alone and the model opens).
+void wide_residual_rules() {
+  using ::flyx::test::cpu_ref::WideResidual;
+  {
+    const WideResidual wide;
+    std::string why = "unset";
+    require(abi_modes_implemented(wide.desc, &why) && why.empty(),
+            ("the gate passes a wide residual of HC READ and WRITE (" + why + ")").c_str());
+    const std::string error = open_refusal(wide.desc);
+    require(error.empty(), ("a wide residual of HC READ and WRITE opens (" + error + ")").c_str());
+    // No stack shares its rounds of several sequences (regions/batch_hc.cpp hc_model): each runs its own.
+    const flyx_backend_api* api = flyx_backend_get_api();
     flyx_open_options opts{};
     flyx_bmodel* bm = nullptr;
-    const int rc = api->open(&model.desc, &opts, &bm);
-    const std::string error = rc != 0 && api->last_error() ? api->last_error() : "";
-    if (rc == 0) api->close(bm);
-    require(rc != 0 && !bm && error == c.refusal,
-            (std::string(c.what) + ": open refuses it as not implemented (" + error + ")").c_str());
+    require(api->open(&wide.desc, &opts, &bm) == 0 && bm->need.hc_streams > 0 && !shared_stack(bm),
+            "a wide residual of HC READ and WRITE: no shared round");
+    api->close(bm);
+  }
+  for (const ::flyx::test::cpu_ref::HcRuleCase& c : ::flyx::test::cpu_ref::hc_rule_cases()) {
+    WideResidual model;
+    c.set(model);
+    std::string why;
+    const bool passes = abi_modes_implemented(model.desc, &why);
+    const std::string error = open_refusal(model.desc);
+    const std::string as_said = error.empty() ? std::string(": opens") : ": refused (" + error + ")";
+    require(passes == (*c.refusal == 0) && why == c.refusal && error == c.refusal,
+            (std::string(c.what) + as_said).c_str());
   }
 }
 
@@ -6652,6 +6705,7 @@ int main(int argc, char** argv) {
     target_kv_fp8_unsupported_shape();
     draft_kv_fp8_unsupported_falls_back_to_kv16();
     abi142_modes_refused();
+    wide_residual_rules();
     sparse_attention_head_dim();
     post_norm_adapters();
     mtp_layer_stages();

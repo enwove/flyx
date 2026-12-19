@@ -2011,4 +2011,242 @@ void tap_hc_mean_bf16(const bf16* wide16, int H, int streams, float* feats, int 
   if (rows <= 0) return;
   k_tap_hc_mean16<<<rows, 256, 0, st>>>(wide16, H, streams, feats, ld_feats, slot);
 }
+
+// ---- ABI 142: HC READ and WRITE (NemoChonk's wide residual) ---------------------------------------------------------
+// Every read and write runs one helper for a value's term and one for a row's norm, so hc_write_read gives each value
+// and row the instructions of hc_write and hc_read.
+namespace {
+
+// A read's next term: m + w x, the product rounded once into the sum.  A value's streams are summed in order from -0.
+__device__ __forceinline__ float hc_read_term(float w, float x, float m) { return __fmaf_rn(w, x, m); }
+// A write's stream value: w x + r X, the product r X rounded first.
+__device__ __forceinline__ float hc_write_value(float w, float x, float r, float X) {
+  return __fmaf_rn(w, x, __fmul_rn(r, X));
+}
+
+// block512_sum's tree on a reduction's own shared array (two reductions of a block need no barrier between them).
+__device__ __forceinline__ float hc_block512_sum(float v, float (&sh)[16]) {
+  const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+  v = warp_sum(v);
+  if (lane == 0) sh[warp] = v;
+  __syncthreads();
+  return warp_sum(lane < 16 ? sh[lane] : 0.f);
+}
+
+// 1 / rms of a row's n values in rows.cu's rms_inv order: a thread's values at threadIdx.x + 512 u, the first
+// kNormCache of them held in m, the rest (n > kNormCache * 512) from tail(i); then block512_sum's tree.
+template <class Tail>
+__device__ __forceinline__ float hc_rms_inv(const float (&m)[kNormCache], int n, float eps, float (&sh)[16],
+                                            Tail tail) {
+  float ss = 0.f;
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u)
+    if (int(threadIdx.x) + u * 512 < n) ss = __fmaf_rn(m[u], m[u], ss);
+  for (int i = int(threadIdx.x) + kNormCache * 512; i < n; i += 512) {
+    const float v = tail(i);
+    ss = __fmaf_rn(v, v, ss);
+  }
+  return rsqrtf(hc_block512_sum(ss, sh) / n + eps);
+}
+
+// A read on the device: its weights and norm (HcRead's), and where its rows go (out, and stage: split_out's Out).
+struct HcReadArgs {
+  const float* w = nullptr;
+  const float* norm_w = nullptr;
+  float offset = 0.f, eps = 0.f;
+  float* out = nullptr;
+  int ld_out = 0;
+  bool stage = false;
+  Out o{nullptr, nullptr, nullptr, nullptr};
+};
+
+// Value i of row r of a read, m its sum and inv its row's 1 / rms (w: its norm weight there), to the read's rows.  A
+// warp's 32 lanes put 32 consecutive values together (put_q8's groups).
+__device__ __forceinline__ void hc_read_put(const HcReadArgs& d, int r, int i, int n, float m, float inv, float w) {
+  const float y = d.norm_w ? rms_value<true>(m, inv, d.offset, w) : m;
+  if (d.out) d.out[size_t(r) * d.ld_out + i] = y;
+  if (!d.stage) return;
+  if (d.o.q8) {
+    put_q8(d.o, r, i >> 5, y);
+  } else {
+    const size_t at = size_t(r) * n + i;
+    put(d.o, at, at, y);
+  }
+}
+
+// The norms' weights while the kernel before ends (no kernel writes them), the value u of a thread at threadIdx.x +
+// 512 u.
+template <bool SIDE>
+__device__ __forceinline__ void hc_read_weights(const HcReadArgs& a, const HcReadArgs& b, int n,
+                                                float (&wa)[kNormCache], float (&wb)[kNormCache]) {
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = int(threadIdx.x) + u * 512;
+    wa[u] = a.norm_w && i < n ? a.norm_w[i] : 0.f;
+    if constexpr (SIDE) wb[u] = b.norm_w && i < n ? b.norm_w[i] : 0.f;
+  }
+}
+
+// A row's reads from its sums (ma, mb: the first kNormCache values a thread; tail_a, tail_b the rest's), out and
+// staged, their norms' reductions ahead of the dependent's start.
+template <bool SIDE, class TailA, class TailB>
+__device__ __forceinline__ void hc_read_finish(const HcReadArgs& a, const HcReadArgs& b, int r, int n,
+                                               const float (&ma)[kNormCache], const float (&mb)[kNormCache],
+                                               const float (&wa)[kNormCache], const float (&wb)[kNormCache],
+                                               TailA tail_a, TailB tail_b) {
+  __shared__ float sh_a[16], sh_b[16];
+  const float inv_a = a.norm_w ? hc_rms_inv(ma, n, a.eps, sh_a, tail_a) : 1.f;
+  float inv_b = 1.f;
+  if constexpr (SIDE) inv_b = b.norm_w ? hc_rms_inv(mb, n, b.eps, sh_b, tail_b) : 1.f;
+  pdl_trigger();  // the next kernel's launch overlaps the stores, its pdl_wait their end
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = int(threadIdx.x) + u * 512;
+    if (i < n) {
+      hc_read_put(a, r, i, n, ma[u], inv_a, wa[u]);
+      if constexpr (SIDE) hc_read_put(b, r, i, n, mb[u], inv_b, wb[u]);
+    }
+  }
+  for (int i = int(threadIdx.x) + kNormCache * 512; i < n; i += 512) {
+    hc_read_put(a, r, i, n, tail_a(i), inv_a, a.norm_w ? a.norm_w[i] : 0.f);
+    if constexpr (SIDE) hc_read_put(b, r, i, n, tail_b(i), inv_b, b.norm_w ? b.norm_w[i] : 0.f);
+  }
+}
+
+// hc_read: a block of 512 a row (blockIdx.x), the streams read once for both reads (b: has_side's).
+template <bool SIDE>
+__global__ void __launch_bounds__(512) k_hc_read(const float* wide, int streams, int n, HcReadArgs a, HcReadArgs b) {
+  const int r = int(blockIdx.x);
+  const float* row = wide + size_t(r) * streams * n;
+  float wa[kNormCache], wb[kNormCache];
+  hc_read_weights<SIDE>(a, b, n, wa, wb);
+  pdl_wait();
+  float ma[kNormCache], mb[kNormCache];
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) ma[u] = mb[u] = -0.f;
+  for (int s = 0; s < streams; ++s) {
+    const float* xs = row + size_t(s) * n;
+    const float w_a = a.w[s], w_b = SIDE ? b.w[s] : 0.f;
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u) {
+      const int i = int(threadIdx.x) + u * 512;
+      if (i < n) {
+        const float x = xs[i];
+        ma[u] = hc_read_term(w_a, x, ma[u]);
+        if constexpr (SIDE) mb[u] = hc_read_term(w_b, x, mb[u]);
+      }
+    }
+  }
+  // values past kNormCache * 512 (hidden > 8192): summed again where they are needed
+  auto sum_at = [&](const float* w, int i) {
+    float m = -0.f;
+    for (int s = 0; s < streams; ++s) m = hc_read_term(w[s], row[size_t(s) * n + i], m);
+    return m;
+  };
+  hc_read_finish<SIDE>(a, b, r, n, ma, mb, wa, wb, [&](int i) { return sum_at(a.w, i); },
+                       [&](int i) { return sum_at(b.w, i); });
+}
+
+// hc_write: a value of a row a thread (blockIdx.y the row), its streams in order.
+__global__ void k_hc_write(float* wide, const float* x, int ldx, const float* w, const float* r, int streams, int n) {
+  pdl_trigger();
+  const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x), row = int(blockIdx.y);
+  if (i >= n) return;
+  const float xi = x[size_t(row) * ldx + i];
+  float* X = wide + size_t(row) * streams * n + i;
+  for (int s = 0; s < streams; ++s) X[size_t(s) * n] = hc_write_value(w[s], xi, r[s], X[size_t(s) * n]);
+}
+
+// hc_write_read: hc_read's blocks, each value of a row written into the streams before the reads sum it.  x may be a's
+// out: a thread reads its values of x before it writes them, and no other thread reads them.
+template <bool SIDE>
+__global__ void __launch_bounds__(512) k_hc_write_read(float* wide, const float* x, int ldx, const float* ww,
+                                                       const float* rr, int streams, int n, HcReadArgs a,
+                                                       HcReadArgs b) {
+  const int r = int(blockIdx.x);
+  float* row = wide + size_t(r) * streams * n;
+  float wa[kNormCache], wb[kNormCache];
+  hc_read_weights<SIDE>(a, b, n, wa, wb);
+  pdl_wait();
+  float xv[kNormCache], ma[kNormCache], mb[kNormCache];
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = int(threadIdx.x) + u * 512;
+    xv[u] = i < n ? x[size_t(r) * ldx + i] : 0.f;
+    ma[u] = mb[u] = -0.f;
+  }
+  for (int s = 0; s < streams; ++s) {
+    float* xs = row + size_t(s) * n;
+    const float w_s = ww[s], r_s = rr[s], w_a = a.w[s], w_b = SIDE ? b.w[s] : 0.f;
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u) {
+      const int i = int(threadIdx.x) + u * 512;
+      if (i < n) {
+        const float v = hc_write_value(w_s, xv[u], r_s, xs[i]);
+        xs[i] = v;
+        ma[u] = hc_read_term(w_a, v, ma[u]);
+        if constexpr (SIDE) mb[u] = hc_read_term(w_b, v, mb[u]);
+      }
+    }
+  }
+  auto none = [](int) { return 0.f; };  // n <= kNormCache * 512: no value past the held ones
+  hc_read_finish<SIDE>(a, b, r, n, ma, mb, wa, wb, none, none);
+}
+
+HcReadArgs hc_read_args(const HcRead& d, int rows, int n, const Launch& L, const char* what) {
+  if (!d.w || (!d.out && !d.stage)) throw std::runtime_error(std::string(what) + ": a read without weights or rows");
+  if (d.stage && d.q8 && n % 32) throw std::runtime_error(std::string(what) + ": 8-bit staging needs hidden % 32 == 0");
+  HcReadArgs a;
+  a.w = d.w;
+  a.norm_w = d.norm_w;
+  a.offset = d.offset;
+  a.eps = d.eps;
+  a.out = d.out;
+  a.ld_out = d.ld_out;
+  a.stage = d.stage;
+  if (d.stage) a.o = split_out(L, rows, n, d.q8);
+  return a;
+}
+HcReadArgs hc_side_args(const HcRead* side, int rows, int n, const Launch& L, const char* what) {
+  if (!side) return HcReadArgs{};
+  HcRead s = *side;
+  s.stage = false;  // the side rows' reader (an MoE's routed experts) stages them itself
+  return hc_read_args(s, rows, n, L, what);
+}
+
+}  // namespace
+
+void hc_read(const float* wide, int rows, int streams, int hidden, const HcRead& main, const HcRead* side,
+             const Launch& L) {
+  if (rows <= 0 || hidden <= 0) return;
+  if (streams < 1) throw std::runtime_error("hc_read: no streams");
+  const HcReadArgs a = hc_read_args(main, rows, hidden, L, "hc_read");
+  const HcReadArgs b = hc_side_args(side, rows, hidden, L, "hc_read (side)");
+  if (side) launch_dependent(k_hc_read<true>, dim3(rows), dim3(512), L, wide, streams, hidden, a, b);
+  else launch_dependent(k_hc_read<false>, dim3(rows), dim3(512), L, wide, streams, hidden, a, b);
+}
+
+void hc_write(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams, int hidden,
+              cudaStream_t st) {
+  if (rows <= 0 || hidden <= 0 || streams <= 0) return;
+  for (int at = 0; at < rows;) {
+    const int count = std::min(rows - at, kMaxGridY);
+    k_hc_write<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(wide + size_t(at) * streams * hidden,
+                                                                   x + size_t(at) * ldx, ldx, w, r, streams, hidden);
+    at += count;
+  }
+}
+
+bool hc_write_read(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams,
+                   int hidden, const HcRead& main, const HcRead* side, const Launch& L) {
+  if (hidden > kNormCache * 512 || streams < 1) return false;
+  if (rows <= 0 || hidden <= 0) return true;
+  const HcReadArgs a = hc_read_args(main, rows, hidden, L, "hc_write_read");
+  const HcReadArgs b = hc_side_args(side, rows, hidden, L, "hc_write_read (side)");
+  if (side)
+    launch_dependent(k_hc_write_read<true>, dim3(rows), dim3(512), L, wide, x, ldx, w, r, streams, hidden, a, b);
+  else
+    launch_dependent(k_hc_write_read<false>, dim3(rows), dim3(512), L, wide, x, ldx, w, r, streams, hidden, a, b);
+  return true;
+}
 }  // namespace flyx::cuda

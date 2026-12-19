@@ -29,7 +29,7 @@ void row_extents(const RowBufs& b, const void* base, size_t total) {
       FLYX_AUDIT_FIELD(kv_conv), FLYX_AUDIT_FIELD(kv_dyn), FLYX_AUDIT_FIELD(post_raw), FLYX_AUDIT_FIELD(post_out),
       FLYX_AUDIT_FIELD(pending_post_conv_weights), FLYX_AUDIT_FIELD(moe_idx), FLYX_AUDIT_FIELD(moe_w),
       FLYX_AUDIT_FIELD(moe_gu), FLYX_AUDIT_FIELD(moe_act), FLYX_AUDIT_FIELD(gathered), FLYX_AUDIT_FIELD(in_embeds),
-      FLYX_AUDIT_FIELD(in_embed_rows), FLYX_AUDIT_FIELD(in_pos3d);
+      FLYX_AUDIT_FIELD(in_embed_rows), FLYX_AUDIT_FIELD(in_pos3d), FLYX_AUDIT_FIELD(side);
 #undef FLYX_AUDIT_FIELD
   note(b.scratch.planes, "scratch.planes"), note(b.scratch.abuf, "scratch.abuf"), note(b.scratch.pairs, "scratch.pairs"),
       note(b.scratch.row_scale, "scratch.row_scale"), note(b.scratch.run_sums, "scratch.run_sums"),

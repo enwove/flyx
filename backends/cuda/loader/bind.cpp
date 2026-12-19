@@ -1762,6 +1762,30 @@ DraftQuant resolve_hc_quant(const BackendOptions& o, TargetQuant tq) {
   return DraftQuant::kNone;
 }
 
+// A WRITE's retention [streams, streams] (F32 or BF16, open's rules) as the only entries a WRITE reads, its diagonal,
+// widened exactly to float32 [streams].
+float* retention_diagonal(WeightLoader& L, int retain, int streams) {
+  flyx_bmodel* m = L.model();
+  if (m->slab_sink && m->slab_sink->measure_only) return m->alloc<float>(size_t(streams));
+  const std::vector<float> whole = L.host_f32(retain);
+  std::vector<float> diagonal(static_cast<size_t>(streams));
+  for (size_t s = 0; s < size_t(streams); ++s) diagonal[s] = whole[s * size_t(streams) + s];
+  return L.put(diagonal);
+}
+
+// A mixer's WRITE whose next block is its layer's FFN READ (a READ of the same streams, then an MLP or MoE): that
+// READ's index (HcBlock::write_read), -1 for any other block.  Within a layer only: the next layer's READ is the next
+// step's, which binds that layer's weights.
+int hc_write_read_index(const flyx_model_desc& d, int i) {
+  auto kind = [&](int j) { return j >= 0 && j < d.n_blocks ? d.blocks[j].kind : -1; };
+  if (kind(i) != FLYX_BLOCK_HC || d.blocks[i].hc.phase != FLYX_HC_WRITE) return -1;
+  const int body = kind(i - 1), ffn = kind(i + 2);
+  if (body != FLYX_BLOCK_ATTN && body != FLYX_BLOCK_GDN && body != FLYX_BLOCK_REL_ATTN) return -1;
+  if (kind(i + 1) != FLYX_BLOCK_HC || (ffn != FLYX_BLOCK_MLP && ffn != FLYX_BLOCK_MOE)) return -1;
+  const flyx_hc_block &w = d.blocks[i].hc, &r = d.blocks[i + 1].hc;
+  return r.phase == FLYX_HC_READ && r.streams == w.streams && r.hidden == w.hidden ? i + 1 : -1;
+}
+
 HcBlock bind_hc(WeightLoader& L, const flyx_hc_block& b, DraftQuant dq) {
   HcBlock hc{};
   hc.phase = b.phase;
@@ -1777,6 +1801,17 @@ HcBlock bind_hc(WeightLoader& L, const flyx_hc_block& b, DraftQuant dq) {
       if (hc.phase == FLYX_HC_MIX) hc.inject = L.lin_quant(b.inject, dq);
     }
     hc.up = L.lin_quant(b.up, dq);
+  } else if (hc.phase == FLYX_HC_READ) {  // ABI 142: what open's rules let it read (rank, down, up, inject never)
+    hc.w_read = L.vec(b.weights);
+    if (b.norm.w >= 0) hc.norm = norm(L, b.norm);
+    hc.has_side = b.has_side == 1;
+    if (hc.has_side) {
+      hc.w_side = L.vec(b.side_weights);
+      hc.side_norm = norm(L, b.side_norm);
+    }
+  } else if (hc.phase == FLYX_HC_WRITE) {  // its norm never read
+    hc.w_write = L.vec(b.weights);
+    hc.r_diag = retention_diagonal(L, b.retain, b.streams);
   }
   return hc;
 }
@@ -2181,6 +2216,10 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
             hc.inject = shape_lin_quant(d, o, {b.hc.inject}, hc_dq);
             hc.down_inject = shape_lin_quant(d, o, {b.hc.down, b.hc.inject}, hc_dq);
           }
+        } else if (hc.phase == FLYX_HC_READ || hc.phase == FLYX_HC_WRITE) {  // ABI 142: vectors alone
+          m->hc_static = true;
+          hc.has_side = hc.phase == FLYX_HC_READ && b.hc.has_side == 1;
+          hc.write_read = hc_write_read_index(d, int(i));
         }
         put_block(m, i, std::move(hc));
         break;
@@ -2390,13 +2429,119 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 }
 
 // What this backend runs of ABI 142's modes and fields: each unit's CUDA commit sets its own, and checks its rules in
-// that mode's bind with abi_checks.h's strings.
-constexpr interfaces::abi_checks::Implemented kImplemented{};
+// that mode's bind with abi_checks.h's strings (HC READ and WRITE at open, before the bind: hc_read_write_refusal).
+constexpr interfaces::abi_checks::Implemented kImplemented{.hc_read_write = true};
+
+// ABI 142's rules for a target's HC READ and WRITE (backend_abi.h flyx_hc_block), cpu_ref's check_hc_read_write in its
+// order and core/interfaces/abi_checks.h's words, so both backends refuse a description first for the same rule: the
+// first refusal, "" where the description keeps them.  The target's blocks are those of no drafter (an MTP's layer and
+// HC blocks, a kv-shared MTP's layers) and not an MLP an MoE runs beside its experts; a target with neither READ nor
+// WRITE is taken as before.  A weight layer (weight_layers) runs from a body up to the next mixer, the FFN after an
+// FFN, or the head.
+std::string hc_read_write_refusal(const flyx_model_desc& d) {
+  namespace checks = interfaces::abi_checks;
+  const int n = d.blocks ? std::max(d.n_blocks, 0) : 0;
+  std::vector<char> outside(static_cast<size_t>(n), 0);
+  auto mark = [&](int j) {
+    if (j >= 0 && j < n) outside[size_t(j)] = 1;
+  };
+  for (int i = 0; i < n; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      mark(b.mtp.attn);
+      mark(b.mtp.mlp);
+      if (b.mtp.has_hc) {
+        mark(b.mtp.hc_attn);
+        mark(b.mtp.hc_ffn);
+        mark(b.mtp.hc_head);
+      }
+    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
+      const int layers = std::clamp(b.kv_shared_mtp.layers, 0, n);
+      for (int j = 0; j < 2 * layers; ++j) mark(b.kv_shared_mtp.first_layer + j);
+    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
+      mark(b.moe.mlp);
+    }
+  }
+  auto target_hc = [&](int j) -> const flyx_hc_block* {
+    return j >= 0 && j < n && !outside[size_t(j)] && d.blocks[j].kind == FLYX_BLOCK_HC ? &d.blocks[j].hc : nullptr;
+  };
+  auto read_or_write = [](const flyx_hc_block* h) {
+    return h && (h->phase == FLYX_HC_READ || h->phase == FLYX_HC_WRITE);
+  };
+  bool any = false;
+  for (int i = 0; i < n; ++i) any = any || read_or_write(target_hc(i));
+  if (!any) return "";
+  auto mixer = [&](int j) {
+    const int k = d.blocks[j].kind;
+    return k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_GDN || k == FLYX_BLOCK_REL_ATTN;
+  };
+  auto ffn = [&](int j) { return d.blocks[j].kind == FLYX_BLOCK_MLP || d.blocks[j].kind == FLYX_BLOCK_MOE; };
+  auto target_body = [&](int j) { return j >= 0 && j < n && !outside[size_t(j)] && (mixer(j) || ffn(j)); };
+  auto refusal = [](int i, const char* reason) { return checks::block_refusal(FLYX_BLOCK_HC, i, reason); };
+  auto present = [&](int w) { return d.weights && w >= 0 && w < d.n_weights && d.weights[w].t; };
+  auto per_stream = [&](int w, int streams) {  // [streams] F32
+    const flyx_tensor_view& t = *d.weights[w].t;
+    return t.dtype == FLYX_DT_F32 && t.ndim == 1 && t.shape[0] == streams;
+  };
+  auto retention = [&](int w, int streams) {  // [streams, streams] F32 or BF16
+    const flyx_tensor_view& t = *d.weights[w].t;
+    return (t.dtype == FLYX_DT_F32 || t.dtype == FLYX_DT_BF16) && t.ndim == 2 && t.shape[0] == streams &&
+           t.shape[1] == streams;
+  };
+  int first = -1;
+  bool mixes = false, statics = false;  // a MIX or SCATTER seen; a READ or WRITE seen
+  for (int i = 0; i < n; ++i) {
+    const flyx_hc_block* h = target_hc(i);
+    if (!h) continue;
+    if (first < 0) {
+      if (h->phase != FLYX_HC_EXPAND) return refusal(i, checks::kHcFirstExpand);
+      first = i;
+    }
+    const int S = h->streams;
+    if (S != d.blocks[first].hc.streams) return refusal(i, checks::kHcStreams);
+    mixes = mixes || h->phase == FLYX_HC_MIX || h->phase == FLYX_HC_SCATTER;
+    statics = statics || read_or_write(h);
+    if (mixes && statics) return refusal(i, checks::kHcFamilies);
+    if (h->phase == FLYX_HC_READ) {
+      if (!present(h->weights)) return refusal(i, checks::kHcReadWeights);
+      if (h->has_side != 0 && h->has_side != 1) return refusal(i, checks::kHcReadHasSide);
+      if (h->has_side && (!present(h->side_weights) || !present(h->side_norm.w)))
+        return refusal(i, checks::kHcReadSide);
+      if (S < 1 || !per_stream(h->weights, S) || (h->has_side && !per_stream(h->side_weights, S)))
+        return refusal(i, checks::kHcStaticShapes);
+    } else if (h->phase == FLYX_HC_WRITE) {
+      if (!present(h->weights) || !present(h->retain)) return refusal(i, checks::kHcWriteWeights);
+      if (S < 1 || !per_stream(h->weights, S) || !retention(h->retain, S)) return refusal(i, checks::kHcStaticShapes);
+      if (!target_body(i - 1)) return refusal(i, checks::kHcWriteAfterBody);
+    }
+  }
+  // A READ's side rows: read by exactly one MoE of its weight layer routed from them, with no other side writer first.
+  for (int i = 0; i < n; ++i) {
+    const flyx_hc_block* h = target_hc(i);
+    if (!h || h->phase != FLYX_HC_READ || !h->has_side) continue;
+    int readers = 0;
+    bool body = false, ffn_seen = false;
+    for (int j = i + 1; j < n; ++j) {
+      if (outside[size_t(j)]) continue;
+      if (d.blocks[j].kind == FLYX_BLOCK_HEAD) break;
+      const flyx_hc_block* next = target_hc(j);
+      if (next && next->phase == FLYX_HC_READ && next->has_side) break;  // another side writer
+      if (!target_body(j)) continue;
+      if ((mixer(j) && body) || (ffn(j) && ffn_seen)) break;  // the next weight layer
+      body = true;
+      ffn_seen = ffn_seen || ffn(j);
+      if (d.blocks[j].kind == FLYX_BLOCK_MOE && d.blocks[j].moe.routed_from_side) ++readers;
+    }
+    if (readers != 1) return refusal(i, checks::kHcSideReader);
+  }
+  return "";
+}
 
 }  // namespace
 
 bool abi_modes_implemented(const flyx_model_desc& d, std::string* why) {
   *why = interfaces::abi_checks::unimplemented(d, kImplemented);
+  if (why->empty()) *why = hc_read_write_refusal(d);  // the modes this backend runs, held to their rules
   return why->empty();
 }
 
@@ -2501,8 +2646,11 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
       p.conv = L.vec(b.ple.conv_w);
       return Block{std::move(p)};
     }
-    case FLYX_BLOCK_HC:
-      return Block{bind_hc(L, b.hc, hc_dq)};
+    case FLYX_BLOCK_HC: {
+      HcBlock hc = bind_hc(L, b.hc, hc_dq);
+      hc.write_read = hc_write_read_index(d, block_index);
+      return Block{std::move(hc)};
+    }
     case FLYX_BLOCK_ATTN: {
       auto a = attention(L, b.attn, sm, carve, is_draft ? dq.mtp : DraftQuant::kNone);
       if (!is_draft) m->states.kv.at(size_t(a.kv)).sparse = a.index_state >= 0;
@@ -2759,6 +2907,8 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
     track_lin(hc->inject);
     track_lin(hc->up);
     track_norm(hc->norm);
+    for (float** p : {&hc->w_read, &hc->r_diag, &hc->w_side, &hc->w_write}) track(*p);
+    track_norm(hc->side_norm);
   } else if (auto* f = std::get_if<MlpBlock>(&blk)) {
     track_lin(f->w_gu);
     track_lin(f->w_down);

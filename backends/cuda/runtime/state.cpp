@@ -323,10 +323,17 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({Z});
     } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
       n.hc_streams = std::max(n.hc_streams, hc->streams);
-      n.proj = std::max({n.proj, hc->streams * hc->hidden, hc->rank + hc->streams});
-      n.act = std::max(n.act, hc->rank + hc->streams);
-      ks({hc->streams * hc->hidden, hc->rank});
-      n.q8 |= hc->down.q8_inputs() || hc->up.q8_inputs() || hc->inject.q8_inputs() || hc->down_inject.q8_inputs();
+      // ABI 142's READ and WRITE (and the EXPAND before them) read the streams and x alone, and a READ with has_side
+      // writes the side rows: no projection, activation or GEMM of theirs.
+      const bool vectors = m->hc_static && (hc->phase == FLYX_HC_READ || hc->phase == FLYX_HC_WRITE ||
+                                            hc->phase == FLYX_HC_EXPAND);
+      n.side |= hc->phase == FLYX_HC_READ && hc->has_side;
+      if (!vectors) {
+        n.proj = std::max({n.proj, hc->streams * hc->hidden, hc->rank + hc->streams});
+        n.act = std::max(n.act, hc->rank + hc->streams);
+        ks({hc->streams * hc->hidden, hc->rank});
+        n.q8 |= hc->down.q8_inputs() || hc->up.q8_inputs() || hc->inject.q8_inputs() || hc->down_inject.q8_inputs();
+      }
     } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       if (a->index_state >= 0) {
         n.index_proj = std::max(n.index_proj, (1 + a->index_heads) * a->index_dim);
@@ -660,6 +667,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->hc_wide = carry_floats(size_t(n.hc_streams) * H);
       b->hc_inject = carry_floats(size_t(n.hc_streams));
     }
+    // ABI 142: an HC READ's side rows, which an MoE of its layer reads after other nodes (never the op workspace, which
+    // bind_op carves again for every node)
+    if (n.side) b->side = carry_floats(H);
     if (n.feats && !paged_taps) b->feats = carry_floats(n.feats);  // DFlash2/DSpark taps live in feature_tap when paged
     if (n.per_layer) b->pli = carry_floats(n.per_layer);  // every layer reads its slice
     return;
@@ -698,9 +708,10 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (n.index_proj) b->index_proj = f(size_t(R) * n.index_proj);
   if (n.hc_streams) {
     b->hc_wide = f(size_t(R) * n.hc_streams * H);
-    b->hc_norm = f(size_t(R) * n.hc_streams * H);
+    if (!m->hc_static) b->hc_norm = f(size_t(R) * n.hc_streams * H);  // READ and WRITE norm no stream
     b->hc_inject = f(size_t(R) * n.hc_streams);
   }
+  if (n.side) b->side = carry_floats(H);  // ABI 142: an HC READ's side rows
   if (n.lora) b->lora = f(size_t(R) * n.lora);
   if (n.lora_part) b->lora_part = f(size_t(std::min(R, kLoraEarlyRows)) * n.lora_part);
   size_t part = 0;
@@ -851,6 +862,7 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBu
   if (b.ple_ids) v.ple_ids = b.ple_ids + off * size_t(n.ple_heads);
   if (b.hc_wide) v.hc_wide = b.hc_wide + off * size_t(n.hc_streams) * H;
   if (b.hc_inject) v.hc_inject = b.hc_inject + off * size_t(n.hc_streams);
+  if (b.side) v.side = b.side + off * H;
   if (b.loop_msg) v.loop_msg = b.loop_msg + off * size_t(4) * H;
   return v;
 }
@@ -1033,7 +1045,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.ple_embed = n.ple_embed;
   spec.ple_input = n.ple_input;
   spec.ple_heads = n.ple_heads;
-  spec.hc_streams = n.hc_streams;
+  spec.hc_streams = m->hc_static ? 0 : n.hc_streams;  // hc_norm: READ and WRITE norm no stream
   spec.index_proj = n.index_proj;
   spec.max_bank = n.max_bank;
   spec.max_loop_rank = n.max_loop_rank;
