@@ -1,18 +1,20 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // cuda_bench tune: this GPU's tuning table, measured (backends/cuda/variants/<arch>/tables/).
 //
-//   cuda_bench tune [FAMILIES] [FILE...] [NxK...] > backends/cuda/variants/sm120/tables/<sku>.toml
+//   cuda_bench tune [FAMILIES] [--nvfp4] [FILE...] [[bf16:|nvfp4:]NxK...] > backends/cuda/variants/sm120/tables/<sku>.toml
 //
 // FAMILIES, a comma-separated list (every one without): gemm (Qwen3.5-4B's bf16 and NVFP4 GEMMs shape by shape,
-// and from the same timings the bf16 and nvfp4 rules for shapes no table lists; with NxK arguments, those bf16 GEMMs
-// alone, shape by shape, for a table that inherits the rest: a model's GEMMs as the engine runs them,
-// --backend-opt log_shapes), rows (bf16 GEMMs of 17..64 rows on
-// MiniCPM5-1B's layers and head: bf16_rows, a round's in three parts, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML block kernels'
-// rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full staged
-// window), and moe_gate_up (MoE layers' fused gate|up GEMMs on dp4a: a moe_dp4a configuration by block type and rows).
-// FILE: GGUF files; the
-// block families are measured on their block matrices, each type and shape once, weighed by how many the files hold,
-// and moe_gate_up on their fused gate|up expert matrices (ffn_gate_up_exps).
+// and from the same timings the bf16 and nvfp4 rules for shapes no table lists; with [bf16:|nvfp4:]NxK arguments,
+// --nvfp4, or FILE... holding bf16/NVFP4 matrices, those GEMMs alone, shape by shape, for a table that inherits
+// the rest: a model's GEMMs as the engine runs them, --backend-opt log_shapes), rows (bf16 GEMMs of 17..64 rows on
+// MiniCPM5-1B's layers and head: bf16_rows, a round's in three parts, shape by shape and as rules), blocks, blocks_q8,
+// blocks_q8_runs, blocks_round (the GGML block kernels' rules: candidates.toml's families of those names), flash_gqa
+// (FP8 grouped-query prefill on a full staged window), and moe_gate_up (MoE layers' fused gate|up GEMMs on dp4a: a
+// moe_dp4a configuration by block type and rows).
+// FILE: GGUF, .flyx, or standalone drafter files; matrices are stacked per layer as the engine executes them. The
+// block families are measured on their stacked block matrices, each type and shape once, weighed by how many the files
+// hold, gemm on their stacked bf16/NVFP4 matrices (NVFP4 alone with --nvfp4), and moe_gate_up on their fused gate|up
+// expert matrices (ffn_gate_up_exps).
 // Without files: every block type on Qwen3.8-27B's and Qwen3.5-4B's layers, each as many times as those models have
 // it, and every type that compiles moe_dp4a configurations on Inkling-2-Mini's experts.
 //
@@ -59,8 +61,10 @@ constexpr long kWidths[] = {64, 2048, 5120, 6144, 12288, 65536, kInf};
 constexpr int kWidthCount = 7;
 constexpr double kMinUs = 25, kMinGain = 0.03;
 constexpr double kInfiniteCost = std::numeric_limits<double>::infinity();
-constexpr int kNone = -1000;  // no candidate
-constexpr int kWarpsKernel = -5;  // rounds: kernel 5 (round_candidates)
+constexpr int kNone = -1000;     // no candidate
+constexpr int kWarpsKernel = -5;   // rounds: kernel 5 ("warps"; round_candidates)
+constexpr int kSplit1Kernel = -6;  // rounds: kernel 6 ("split1"; round_candidates)
+constexpr int kWarps8Kernel = -7;  // rounds: kernel 7 ("warps8"; round_candidates)
 
 int width_class(long n) {
   int w = 0;
@@ -153,8 +157,10 @@ Chosen choose(const std::vector<Mat>& mats, const Costs& costs, int classes, boo
       for (size_t m = 0; m < mats.size(); ++m)
         if (width_class(mats[m].N) == w && !costs[m][c].empty()) group.push_back(m);
       if (group.empty()) continue;
-      std::vector<int> cands;
-      for (const auto& [k, us] : costs[group[0]][c]) cands.push_back(k);
+      std::set<int> cand_set;
+      for (size_t m : group)
+        for (const auto& [k, us] : costs[m][c]) cand_set.insert(k);
+      std::vector<int> cands(cand_set.begin(), cand_set.end());
       std::sort(cands.begin(), cands.end(), before);
       auto cost = [&](int k, const std::vector<size_t>& ms) {
         double t = 0;
@@ -165,11 +171,11 @@ Chosen choose(const std::vector<Mat>& mats, const Costs& costs, int classes, boo
         }
         return t;
       };
-      // every: only the candidates every type has (kernel 5 takes some types alone)
+      // every: only the candidates every type has (kernels 5 and 7 take some types alone)
       auto best_of = [&](const std::vector<size_t>& ms, bool every) {
         int best = kNone;
         for (int k : cands)
-          if ((!every || k != kWarpsKernel) && std::isfinite(cost(k, ms)) &&
+          if ((!every || (k != kWarpsKernel && k != kWarps8Kernel)) && std::isfinite(cost(k, ms)) &&
               (best == kNone || cost(k, ms) < cost(best, ms)))
             best = k;
         return best;
@@ -181,8 +187,11 @@ Chosen choose(const std::vector<Mat>& mats, const Costs& costs, int classes, boo
         auto& own = ch.own[t];
         if (own.empty()) own.assign(classes, std::vector<int>(kWidthCount, kNone));
         const int tb = own[c][w] = best_of(ms, false);
-        const double saved = cost(best, ms) - cost(tb, ms);
-        if (typed && tb != best && saved >= kMinUs && saved >= kMinGain * cost(best, ms)) ch.exceptions.insert({t, c, w});
+        if (tb == kNone) continue;
+        const double base = best == kNone ? kInfiniteCost : cost(best, ms);
+        const double saved = base - cost(tb, ms);
+        if (typed && tb != best && (best == kNone || (saved >= kMinUs && saved >= kMinGain * base)))
+          ch.exceptions.insert({t, c, w});
       }
     }
     // Widths without matrices take the nearest width's candidate, a wider one first: any serves them.
@@ -242,16 +251,24 @@ int held(int rows) { return rows <= 1 ? 1 : rows <= 2 ? 2 : rows <= 4 ? 4 : rows
 // dp4a configurations (>= 0) whose kernel holds the rows (and the 2-row kernel's for 1 row), -1 the tensor cores
 // with the rows in the MMA's first operand, -2 with the columns there (8 rows at most), -3 with the rows there and
 // the streams split among blocks, -4 the same with the columns there (8 rows at most), -5 the streams split among a
-// block's warps (the types it takes: no rule for every type names it).
+// block's warps (the types it takes: no rule for every type names it), -6 the split kernel with one weight slot
+// ("split1"), -7 the 8-warp split-among-warps kernel ("warps8", every warps type but Q6_K: no rule for every type).
 std::vector<int> round_candidates(int rows, int dtype) {
   std::vector<int> c;
   for (int i = 0; i < kBlocksRoundConfigCount; ++i)
-    if (kBlocksRoundConfigs[i].rows == held(rows) || (rows == 1 && kBlocksRoundConfigs[i].rows == 2)) c.push_back(i);
-  c.push_back(-1);
-  if (rows <= 8) c.push_back(-2);
-  c.push_back(-3);
-  if (rows <= 8) c.push_back(-4);
-  if (gemm_blocks_round_warps_takes(dtype)) c.push_back(kWarpsKernel);
+    if ((kBlocksRoundConfigs[i].rows == held(rows) || (rows == 1 && kBlocksRoundConfigs[i].rows == 2)) &&
+        gemm_blocks_round_cfg_compiled(dtype, i))
+      c.push_back(i);
+  if (gemm_blocks_round_kernel_compiled(dtype, 1, rows)) c.push_back(-1);
+  if (rows <= 8 && gemm_blocks_round_kernel_compiled(dtype, 2, rows)) c.push_back(-2);
+  if (gemm_blocks_round_kernel_compiled(dtype, 3, rows)) c.push_back(-3);
+  if (rows <= 8 && gemm_blocks_round_kernel_compiled(dtype, 4, rows)) c.push_back(-4);
+  if (gemm_blocks_round_warps_takes(dtype) && gemm_blocks_round_kernel_compiled(dtype, 5, rows))
+    c.push_back(kWarpsKernel);
+  if (gemm_blocks_round_kernel_compiled(dtype, 6, rows)) c.push_back(kSplit1Kernel);
+  if (gemm_blocks_round_warps_takes(dtype) && dtype != FLYX_DT_GGML_Q6_K &&
+      gemm_blocks_round_kernel_compiled(dtype, 7, rows))
+    c.push_back(kWarps8Kernel);
   return c;
 }
 
@@ -264,6 +281,7 @@ Costs time_rounds(const std::vector<Mat>& mats, Bed& bed) {
       const int rows = kRoundClasses[c].rows;
       blocks_stage(bed.x, bed.k_max, a.K, rows, bed.L, true);
       const std::vector<int> cands = round_candidates(rows, a.dtype);
+      if (cands.empty()) continue;
       size_t i = 0;
       auto timed = [&](int k, int reps) {
         return time_ms([&] {
@@ -349,7 +367,7 @@ void tune_rounds(const std::vector<Mat>& mats, Bed& bed) {
     long n_min = 0;
     for (int w = 0; w < kWidthCount; ++w) {
       if (w + 1 < kWidthCount && ch.every[c][w + 1] == ch.every[c][w]) continue;
-      print_round_rule({}, kRoundClasses[c], n_min, kWidths[w], ch.every[c][w]);
+      if (ch.every[c][w] != kNone) print_round_rule({}, kRoundClasses[c], n_min, kWidths[w], ch.every[c][w]);
       n_min = kWidths[w];
     }
   }
@@ -379,6 +397,7 @@ void tune_rounds(const std::vector<Mat>& mats, Bed& bed) {
       std::map<int, double> us;
       for (size_t m : ms)
         for (const auto& [k, t] : costs[m][c]) us[k] += mats[m].count * t;
+      if (us.empty()) continue;
       const int kernel = gemm_blocks_round_default_kernel(g_bench_opts.tuning, dtype, n, rows);
       const int active = kernel ? -kernel : gemm_blocks_round_default(g_bench_opts.tuning, dtype, n, rows);
       const auto best = std::min_element(us.begin(), us.end(), [](const auto& a, const auto& b) {
@@ -647,21 +666,32 @@ const char* const kFmtName[] = {"bf16", "nvfp4"};
 // Per shape and row band the fastest configuration; for NVFP4 first the K partition with the best total over the
 // bands (one for all bands).  Returns ms[shape][configuration][band].
 std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vector<GemmShape>& shapes) {
+  int max_k = 0;
+  for (const GemmShape& s : shapes) max_k = std::max(max_k, s.K);
+  void* extra_mem = nullptr;
+  Scratch extra_scratch{};
+  Launch L = BL(0);
+  if (max_k > g_bench_scratch.planes_k) {
+    const size_t sb = scratch_bytes(16, max_k);
+    CK(cudaMalloc(&extra_mem, sb));
+    extra_scratch = scratch_in(extra_mem, sb, 16, max_k);
+    L = Launch{0, &extra_scratch, &g_bench_opts};
+  }
   std::vector<std::vector<std::array<double, 4>>> all;
   for (const GemmShape& s : shapes) {
     const bool fp4 = s.fmt == 1;
-    const size_t bytes = fp4 ? size_t(s.N) * s.K / 2 + size_t(s.N) * s.K / 16 : size_t(s.N) * s.K * 2;
-    const size_t copies = std::max<size_t>(1, (512ull << 20) / bytes + 1);
-    std::vector<void*> wq(copies), ws(copies);
-    for (size_t i = 0; i < copies; ++i) {
-      const size_t wbytes = fp4 ? size_t(s.N) * s.K / 2 : size_t(s.N) * s.K * 2;
-      CK(cudaMalloc(&wq[i], wbytes));
-      ws[i] = nullptr;
-      CK(cudaMemset(wq[i], 0x11, wbytes));
-      if (fp4) {
-        CK(cudaMalloc(&ws[i], size_t(s.N) * s.K / 16));
-        CK(cudaMemset(ws[i], 0x38, size_t(s.N) * s.K / 16));
-      }
+    const size_t wbytes = fp4 ? size_t(s.N) * s.K / 2 : size_t(s.N) * s.K * 2;
+    const size_t sbytes = fp4 ? size_t(s.N) * s.K / 16 : 0;
+    const size_t bytes = wbytes + sbytes;
+    const size_t wstride = (wbytes + 255) & ~size_t(255);
+    const size_t sstride = (sbytes + 255) & ~size_t(255);
+    const size_t copies = std::min<size_t>(std::max<size_t>(1, (512ull << 20) / std::max<size_t>(bytes, 1) + 1), 65536);
+    uint8_t *wq_buf = nullptr, *ws_buf = nullptr;
+    CK(cudaMalloc(&wq_buf, copies * wstride));
+    CK(cudaMemset(wq_buf, 0x11, copies * wstride));
+    if (fp4) {
+      CK(cudaMalloc(&ws_buf, copies * sstride));
+      CK(cudaMemset(ws_buf, 0x38, copies * sstride));
     }
     float *rs, *x, *y;
     CK(cudaMalloc(&rs, size_t(s.N) * 4));
@@ -678,15 +708,21 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
         continue;
       }
       for (int b = 0; b < 4; ++b) {
+        const int rows = kBands[b][2];
+        if (fp4 ? !gemm_fp4_cfg_compiled(c, rows) : !gemm_skinny_cfg_compiled(c, rows)) {
+          ms[c][b] = 1e30;
+          continue;
+        }
         std::vector<double> runs;
         for (int rep = 0; rep < 5; ++rep)
           runs.push_back(time_ms([&] {
             const size_t i = it++ % copies;
             if (fp4)
-              gemm_fp4_skinny_cfg(c, x, s.K, static_cast<uint8_t*>(wq[i]), static_cast<uint8_t*>(ws[i]), rs, s.N,
-                                  s.K, y, s.N, kBands[b][2], false, BL(0));
+              gemm_fp4_skinny_cfg(c, x, s.K, wq_buf + i * wstride, ws_buf + i * sstride, rs, s.N, s.K, y, s.N, rows,
+                                  false, L);
             else
-              gemm_skinny_cfg(c, x, s.K, static_cast<bf16*>(wq[i]), s.N, s.K, y, s.N, kBands[b][2], false, BL(0));
+              gemm_skinny_cfg(c, x, s.K, reinterpret_cast<const bf16*>(wq_buf + i * wstride), s.N, s.K, y, s.N, rows,
+                              false, L);
           }, 10));
         std::sort(runs.begin(), runs.end());
         ms[c][b] = runs[2];
@@ -731,16 +767,68 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
     }
     std::printf("]\n");
     std::fflush(stdout);
-    for (size_t i = 0; i < copies; ++i) {
-      if (wq[i]) cudaFree(wq[i]);
-      if (ws[i]) cudaFree(ws[i]);
-    }
+    if (wq_buf) cudaFree(wq_buf);
+    if (ws_buf) cudaFree(ws_buf);
     cudaFree(rs);
     cudaFree(x);
     cudaFree(y);
     all.push_back(ms);
   }
+  if (extra_mem) CK(cudaFree(extra_mem));
   return all;
+}
+
+// Unique bf16 / NVFP4 GEMM shapes extracted from model or drafter files (stacked as the engine runs them).
+std::vector<GemmShape> file_gemm_shapes(const std::vector<std::string>& files, bool nvfp4_only,
+                                        std::vector<std::string>* labels) {
+  struct Entry {
+    int fmt, N, K;
+    int count = 0;
+    std::vector<std::string> roles;
+  };
+  std::vector<Entry> entries;
+  std::map<std::tuple<int, int, int>, size_t> index;
+  for (const std::string& f : files) {
+    std::vector<FileMatrix> ms;
+    std::string err;
+    if (!file_matrices(f, &ms, &err)) {
+      std::fprintf(stderr, "cuda_bench tune: %s: %s\n", f.c_str(), err.c_str());
+      std::exit(2);
+    }
+    for (const FileMatrix& m : ms) {
+      int fmt = -1;
+      if (m.dtype == FLYX_DT_NVFP4 || m.dtype == FLYX_DT_GGML_NVFP4) fmt = 1;
+      else if (!nvfp4_only && (m.dtype == FLYX_DT_BF16 || m.dtype == FLYX_DT_F16)) fmt = 0;
+      else continue;
+      const int mult = fmt == 1 ? 64 : 32;
+      if (m.N <= 0 || m.K <= 0 || m.K % mult != 0) {
+        std::fprintf(stderr, "cuda_bench tune: skipping %s %dx%d (%s): K must be a multiple of %d\n", kFmtName[fmt],
+                     m.N, m.K, m.name.c_str(), mult);
+        continue;
+      }
+      const auto key = std::make_tuple(fmt, m.N, m.K);
+      const auto ins = index.emplace(key, entries.size());
+      if (ins.second) entries.push_back({fmt, m.N, m.K, 0, {}});
+      Entry& e = entries[ins.first->second];
+      ++e.count;
+      const std::string role = matrix_role_label(m.name);
+      if (!role.empty() && std::find(e.roles.begin(), e.roles.end(), role) == e.roles.end()) e.roles.push_back(role);
+    }
+  }
+  std::vector<GemmShape> out;
+  out.reserve(entries.size());
+  for (const Entry& e : entries) {
+    std::string what;
+    for (size_t i = 0; i < e.roles.size(); ++i) {
+      if (i) what += ", ";
+      what += e.roles[i];
+    }
+    if (what.empty()) what = std::string(kFmtName[e.fmt]) + " " + std::to_string(e.N) + "x" + std::to_string(e.K);
+    if (e.count > 1) what += " (x" + std::to_string(e.count) + ")";
+    labels->push_back(std::move(what));
+    out.push_back({e.fmt, e.N, e.K, nullptr});
+  }
+  return out;
 }
 
 // The bf16 and nvfp4 rules for shapes no table lists, from the shapes' timings: per band the bf16 configuration
@@ -1212,21 +1300,36 @@ int tune(int argc, char** argv) {
   }
   std::set<std::string> families;
   std::vector<std::string> files;
-  std::vector<std::string> given;  // NxK: bf16 GEMMs of a model (their comments' text)
+  std::vector<std::string> given;  // [bf16:|nvfp4:]NxK: explicit GEMMs (their comments' text)
   std::vector<GemmShape> shapes;
+  bool nvfp4_only = false;
+  bool saw_positional = false;
+  bool explicit_families = false;
   for (int i = 0; i < argc; ++i) {
     std::string a = argv[i];
-    int n = 0, k = 0, used = 0;
-    if (std::sscanf(a.c_str(), "%dx%d%n", &n, &k, &used) == 2 && used == int(a.size()) && n > 0 && k > 0) {
-      if (k % 32) {
-        std::fprintf(stderr, "cuda_bench tune: %s: K must be a multiple of 32\n", a.c_str());
-        return 2;
-      }
-      given.push_back("bf16 " + a);
-      shapes.push_back({0, n, k, nullptr});
+    if (a == "--nvfp4") {
+      nvfp4_only = true;
       continue;
     }
-    bool named = i == 0 && a.find('/') == std::string::npos && a.find('.') == std::string::npos;
+    if (a == "--bf16") {
+      nvfp4_only = false;
+      continue;
+    }
+    int fmt = 0, n = 0, k = 0;
+    std::string shape_err;
+    if (parse_gemm_shape_arg(a, nvfp4_only ? 1 : 0, &fmt, &n, &k, &shape_err)) {
+      if (!shape_err.empty()) {
+        std::fprintf(stderr, "cuda_bench tune: %s\n", shape_err.c_str());
+        return 2;
+      }
+      saw_positional = true;
+      given.push_back(std::string(kFmtName[fmt]) + " " + std::to_string(n) + "x" + std::to_string(k));
+      shapes.push_back({fmt, n, k, nullptr});
+      continue;
+    }
+    const bool named = !saw_positional && a.find('/') == std::string::npos && a.find('\\') == std::string::npos &&
+                       a.find(':') == std::string::npos && a.find('.') == std::string::npos;
+    saw_positional = true;
     for (size_t p = 0; named && p < a.size();) {
       const size_t e = std::min(a.find(',', p), a.size());
       const std::string f = a.substr(p, e - p);
@@ -1236,6 +1339,7 @@ int tune(int argc, char** argv) {
         return 2;
       }
       families.insert(f);
+      explicit_families = true;
       p = e + 1;
     }
     if (!named) files.push_back(a);
@@ -1267,12 +1371,29 @@ int tune(int argc, char** argv) {
   }
   if (want("flash_gqa")) tune_flash_gqa();
   std::vector<std::vector<std::array<double, 4>>> gemm_ms;
-  if (want("gemm") && !shapes.empty()) {
-    for (size_t i = 0; i < shapes.size(); ++i) shapes[i].what = given[i].c_str();
-    std::printf("# The GEMMs given alone: rules and every other family from the table this one inherits.\n");
-    (void)tune_gemm_shapes(shapes);
-  } else if (want("gemm")) {
-    gemm_ms = tune_gemm_shapes(std::vector<GemmShape>(std::begin(kGemmShapes), std::end(kGemmShapes)));
+  if (want("gemm")) {
+    std::vector<std::string> gemm_labels;
+    std::vector<GemmShape> gemm_shapes;
+    if (!files.empty()) gemm_shapes = file_gemm_shapes(files, nvfp4_only, &gemm_labels);
+    std::set<std::tuple<int, int, int>> seen;
+    for (const GemmShape& s : gemm_shapes) seen.insert({s.fmt, s.N, s.K});
+    for (size_t i = 0; i < shapes.size(); ++i) {
+      if (seen.insert({shapes[i].fmt, shapes[i].N, shapes[i].K}).second) {
+        gemm_labels.push_back(given[i]);
+        gemm_shapes.push_back(shapes[i]);
+      }
+    }
+    if (!gemm_shapes.empty()) {
+      for (size_t i = 0; i < gemm_shapes.size(); ++i) gemm_shapes[i].what = gemm_labels[i].c_str();
+      std::printf("# The GEMMs given alone: rules and every other family from the table this one inherits.\n");
+      (void)tune_gemm_shapes(gemm_shapes);
+    } else if (!files.empty() && explicit_families && families.size() == 1) {
+      std::fprintf(stderr, "cuda_bench tune gemm: no %s GEMM matrices found in given files\n",
+                   nvfp4_only ? "nvfp4" : "bf16 or nvfp4");
+      return 2;
+    } else {
+      gemm_ms = tune_gemm_shapes(std::vector<GemmShape>(std::begin(kGemmShapes), std::end(kGemmShapes)));
+    }
   }
   std::vector<std::vector<std::array<double, 3>>> mt_ms;
   if (want("rows")) mt_ms = tune_mt_shapes();
