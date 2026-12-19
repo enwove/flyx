@@ -814,7 +814,7 @@ DFlashBlock block_common(WeightLoader& L, const flyx_model_desc& d, const Block&
 }
 
 DFlashBlock dflash(WeightLoader& L, const flyx_model_desc& d, const flyx_dflash2_block& b, const StateMap& sm,
-                   DraftQuant dq) {
+                   DraftQuant dq, bool skip_selector_codebooks = false) {
   DFlashBlock f = block_common(L, d, b, sm, dq, FLYX_BLOCK_DFLASH2_LAYER, "DFlash2", [&](int j) -> const auto& {
     const auto& l = d.blocks[b.first_layer + j].dflash2_layer;
     expect((l.attn_conv_proj >= 0) == (b.conv_taps > 0), "DFlash2 layer convolutions differ from its conv_taps");
@@ -833,7 +833,7 @@ DFlashBlock dflash(WeightLoader& L, const flyx_model_desc& d, const flyx_dflash2
   f.sel_topk = b.sel_topk;
   // ABI 52: without a selector (sel_rank 0) its weights are -1: the walk takes the head's candidates by their logits.
   expect(b.sel_rank > 0 || (b.sel_pred < 0 && b.sel_succ < 0 && b.sel_hid < 0), "selector weights of no selector");
-  if (b.sel_rank > 0) {
+  if (b.sel_rank > 0 && !skip_selector_codebooks) {
     f.sel_pred = L.mat(b.sel_pred);
     f.sel_succ = L.mat(b.sel_succ);
   }
@@ -2329,7 +2329,7 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
                         const DraftQuants& dq, DraftQuant hc_dq, bool is_draft,
                         const std::shared_ptr<const PagedExpertLayer>& deferred,
                         const EmbedBlock* tied_embed_src, int tied_embed_weight,
-                        const PleBlock* existing_ple) {
+                        const PleBlock* existing_ple, bool skip_selector_codebooks) {
   flyx_bmodel* m = L.model();
   const flyx_block& b = d.blocks[block_index];
   AdapterCarve dummy_carve;
@@ -2433,7 +2433,7 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
       return Block{std::move(t)};
     }
     case FLYX_BLOCK_DFLASH2:
-      return Block{keep_feats_offset(m, block_index, dflash(L, d, b.dflash2, sm, dq.dflash))};
+      return Block{keep_feats_offset(m, block_index, dflash(L, d, b.dflash2, sm, dq.dflash, skip_selector_codebooks))};
     case FLYX_BLOCK_DFLASH2_LAYER:
       return Block{dflash_layer(L, b.dflash2_layer, dq.dflash)};
     case FLYX_BLOCK_DSPARK:
@@ -2493,7 +2493,29 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
   }
 }
 
-void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host) {
+void bind_dflash2_codebooks(WeightLoader& L, const flyx_model_desc& d, int block_index, DFlashBlock* target) {
+  expect(block_index >= 0 && block_index < d.n_blocks && d.blocks[block_index].kind == FLYX_BLOCK_DFLASH2,
+         "bind_dflash2_codebooks: not a DFlash2 block");
+  const flyx_dflash2_block& b = d.blocks[block_index].dflash2;
+  if (b.sel_rank <= 0) return;
+  bf16* pred = b.sel_pred >= 0 ? L.mat(b.sel_pred) : nullptr;
+  bf16* succ = b.sel_succ >= 0 ? L.mat(b.sel_succ) : nullptr;
+  if (target) {
+    target->sel_pred = pred;
+    target->sel_succ = succ;
+  }
+}
+
+void queue_dflash2_codebooks_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host) {
+  if (!L.reads_file() || block_index < 0 || block_index >= d.n_blocks) return;
+  const flyx_block& b = d.blocks[block_index];
+  if (b.kind != FLYX_BLOCK_DFLASH2 || b.dflash2.sel_rank <= 0) return;
+  if (b.dflash2.sel_pred >= 0) L.tensor_ahead(b.dflash2.sel_pred, to_host);
+  if (b.dflash2.sel_succ >= 0) L.tensor_ahead(b.dflash2.sel_succ, to_host);
+}
+
+void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host,
+                             bool skip_selector_codebooks) {
   if (!L.reads_file() || block_index < 0 || block_index >= d.n_blocks) return;
   const flyx_block& b = d.blocks[block_index];
   auto q = [&](int w) {
@@ -2547,7 +2569,14 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       q(b.eagle4.gate); q(b.eagle4.up); q(b.eagle4.down);
       q(b.eagle4.cand_down); q(b.eagle4.cand_up); q(b.eagle4.head);
       break;
-    case FLYX_BLOCK_DFLASH2: q(b.dflash2.fc); q(b.dflash2.sel_hid); q(b.dflash2.sel_pred); q(b.dflash2.sel_succ); break;
+    case FLYX_BLOCK_DFLASH2:
+      q(b.dflash2.fc);
+      q(b.dflash2.sel_hid);
+      if (!skip_selector_codebooks) {
+        q(b.dflash2.sel_pred);
+        q(b.dflash2.sel_succ);
+      }
+      break;
     case FLYX_BLOCK_DFLASH2_LAYER:
       q(b.dflash2_layer.q); q(b.dflash2_layer.k); q(b.dflash2_layer.v); q(b.dflash2_layer.o);
       q(b.dflash2_layer.gate); q(b.dflash2_layer.up); q(b.dflash2_layer.down);
@@ -3080,6 +3109,10 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         df->softcap_mode = b.dflash2.softcap_mode;
         rope_register(df->theta, df->hd);
         if (b.dflash2.sel_rank > 0 && b.dflash2.sel_hid < 0) df->unit_hid = sent_f;
+        if (b.dflash2.sel_rank > 0) {
+          if (b.dflash2.sel_pred >= 0) df->sel_pred = sent_b;
+          if (b.dflash2.sel_succ >= 0) df->sel_succ = sent_b;
+        }
         fill_lin_w(df->fc, b.dflash2.fc);
         fill_lin_w(df->sel_hid, b.dflash2.sel_hid);
       } else {

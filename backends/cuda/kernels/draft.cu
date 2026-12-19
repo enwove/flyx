@@ -123,6 +123,11 @@ __device__ __forceinline__ float dflash2_score(float u, float e, float softcap, 
   return u + e;
 }
 
+// Maximum selector rank cached per step in k_selector_walk's dynamic shared memory (32 KiB of bf16, fitting beside
+// score[kWalkMax] inside every GPU's default 48 KiB shared-memory budget without opt-in). Larger ranks fall back to
+// reading pred directly from global/host-mapped memory.
+constexpr int kMaxSelPredSmem = 16384;
+
 // One block of 32 * min(k, 32) threads: warp w scores candidates w, w + 32, ...; thread 0 takes the best (the first
 // on ties).  Sampling (G's temperature > 0): the scores coupled to the target's noise (ops::coupled_draft_score).
 __global__ void k_selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
@@ -131,6 +136,9 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
                                 float* margin_out) {
   pdl_trigger();
   const float T = G ? G->temperature : 0.f;
+  extern __shared__ __align__(16) unsigned char walk_smem[];
+  bf16* s_pr = reinterpret_cast<bf16*>(walk_smem);
+  const bool cache_pr = rank > 0 && rank <= kMaxSelPredSmem && pred != nullptr;
   __shared__ float score[kWalkMax];
   __shared__ int prev;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
@@ -148,8 +156,14 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
   if (threadIdx.x == 0) prev = P->anchor;
   __syncthreads();
   for (int s = 0; s < width; ++s) {
-    // rank 0 (no selector): the candidates' logits alone, no selector weights read
+    // rank 0 (no selector): the candidates' logits alone, no selector weights read.
+    // Otherwise load pred[prev] once per step into shared memory so all warps reuse it without redundant DRAM/PCIe reads.
     const bf16* pr = rank ? pred + size_t(prev) * rank : nullptr;
+    if (cache_pr) {
+      for (int i = threadIdx.x; i < rank; i += blockDim.x) s_pr[i] = pr[i];
+      __syncthreads();
+      pr = s_pr;
+    }
     const float* hs = rank ? hid + size_t(s) * rank : nullptr;
     for (int c = warp; c < k; c += warps) {
       const int cid = cand[s * k + c];
@@ -191,12 +205,13 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
 __global__ void k_selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
                                 int rank, const bf16* pred, const bf16* succ, int width, int depths,
                                 const int* oracle, int* drafts, TreeRows* tree, float softcap, int softcap_mode,
-                                const DevGen* G) {
+                                const DevGen* G, bool cache_pr) {
   pdl_trigger();
   constexpr int kRows = FLYX_MAX_ROWS;
   extern __shared__ float tree_smem[];
-  float* val = tree_smem;              // [kRows * k]: node n's child c at n * k + c; -inf: none, or taken
-  float* score = tree_smem + kRows * k;  // [k]: the node being expanded, its candidates' scores
+  float* val = tree_smem;                           // [kRows * k]: node n's child c at n * k + c; -inf: none, or taken
+  float* score = tree_smem + kRows * k;             // [k]: the node being expanded, its candidates' scores
+  bf16* s_pr = reinterpret_cast<bf16*>(score + k);  // [rank] when cache_pr: cached pred[row_tok[n]]
   __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows];
   __shared__ float row_val[kRows];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
@@ -223,6 +238,11 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
       const int d = row_depth[n];
       if (d < depths) {  // node n's children: their log-probabilities over the node's k candidates
         const bf16* pr = rank ? pred + size_t(row_tok[n]) * rank : nullptr;
+        if (cache_pr) {
+          for (int i = threadIdx.x; i < rank; i += blockDim.x) s_pr[i] = pr[i];
+          __syncthreads();
+          pr = s_pr;
+        }
         const float* hs = rank ? hid + size_t(d) * rank : nullptr;
         for (int c = warp; c < k; c += warps) {
           const bf16* sc = rank ? succ + size_t(cand[d * k + c]) * rank : nullptr;
@@ -613,19 +633,26 @@ void selector_walk(const DevParams* P, const int* cand, const float* unary, int 
                    float softcap, int softcap_mode, const DevGen* G, float* prob_out, float* margin_out) {
   if (k < 1 || k > kWalkMax || width < 1 || width > FLYX_MAX_WIDE_ROWS)
     throw std::runtime_error("selector_walk: candidates or width out of range");
-  k_selector_walk<<<1, 32 * std::min(k, 32), 0, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, oracle,
-                                                      drafts, softcap, softcap_mode, G, prob_out, margin_out);
+  const size_t smem = (rank > 0 && rank <= kMaxSelPredSmem && pred != nullptr) ? size_t(rank) * sizeof(bf16) : 0;
+  k_selector_walk<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, oracle,
+                                                         drafts, softcap, softcap_mode, G, prob_out, margin_out);
 }
 
 namespace {
 
-// The dynamic shared memory a tree of k candidates a position takes (kWalkMax: 69 KB), within what the device gives
-// the kernel beside its static shared memory (optin_dynamic_smem, opted in to once).
-size_t tree_shared_bytes(int k) {
+// The dynamic shared memory a tree of k candidates a position takes (kWalkMax: 69 KB), plus rank bf16s for caching
+// pred[row_tok[n]] once per expansion when it fits in the device's opt-in room beside static shared memory.
+size_t tree_shared_bytes(int k, int rank, bool has_pred, bool* cache_pr) {
   static const int room = optin_dynamic_smem(k_selector_tree);
-  const size_t bytes = (size_t(FLYX_MAX_ROWS) + 1) * size_t(k) * sizeof(float);
-  if (bytes > size_t(room)) throw std::runtime_error("selector_tree: the device takes no tree this wide");
-  return bytes;
+  const size_t base = (size_t(FLYX_MAX_ROWS) + 1) * size_t(k) * sizeof(float);
+  if (base > size_t(room)) throw std::runtime_error("selector_tree: the device takes no tree this wide");
+  const size_t pr_bytes = (rank > 0 && has_pred) ? size_t(rank) * sizeof(bf16) : 0;
+  if (pr_bytes > 0 && pr_bytes <= size_t(room) - base) {
+    if (cache_pr) *cache_pr = true;
+    return base + pr_bytes;
+  }
+  if (cache_pr) *cache_pr = false;
+  return base;
 }
 
 }  // namespace
@@ -635,9 +662,10 @@ void selector_tree(const DevParams* P, const int* cand, const float* unary, int 
                    TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G) {
   if (k < 1 || k > kWalkMax || width < 1 || width >= FLYX_MAX_ROWS)
     throw std::runtime_error("selector_tree: candidates or width out of range");
-  k_selector_tree<<<1, 32 * std::min(k, 32), tree_shared_bytes(k), st>>>(P, cand, unary, k, hid, rank, pred, succ,
-                                                                         width, depths, oracle, drafts, tree, softcap,
-                                                                         softcap_mode, G);
+  bool cache_pr = false;
+  const size_t smem = tree_shared_bytes(k, rank, pred != nullptr, &cache_pr);
+  k_selector_tree<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, depths,
+                                                         oracle, drafts, tree, softcap, softcap_mode, G, cache_pr);
 }
 
 void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams) {

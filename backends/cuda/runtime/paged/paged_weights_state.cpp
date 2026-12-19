@@ -131,8 +131,9 @@ int mtp_part_block(const flyx_bmodel* m) {
 
 // The blocks of each drafter_weights part, in the models' binding order (models/drafters/drafter_tree.h,
 // drafter_weight_parts): every drafter family (MTP, KV-shared MTP, EAGLE-4, DFlash2, DSpine, DSpark) in block
-// order, each one's own header/context part first and then its layer parts.  Part k of the manifest is entry k.
-std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m) {
+// order, each one's own header/context part first, then its layer parts, and (for DFlash2 with selector codebooks)
+// its decode-only sparse selector codebook part.  Part k of the manifest is entry k.
+std::vector<DrafterPartSpec> drafter_part_blocks(const flyx_bmodel* m) {
   int target_embed = -1, target_head = -1;
   for (int j = 0; j < int(m->blocks.size()); ++j) {
     if (target_embed < 0 && std::holds_alternative<EmbedBlock>(m->blocks[size_t(j)])) target_embed = j;
@@ -144,7 +145,7 @@ std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m) {
     if (at >= 0) heads.push_back(at);
   });
   std::sort(heads.begin(), heads.end());
-  std::vector<std::vector<int>> out;
+  std::vector<DrafterPartSpec> out;
   for (int h : heads) {
     if (const auto* t = std::get_if<MtpBlock>(&m->blocks[size_t(h)])) {
       const bool own_embed = (t->embed >= 0 && t->embed != target_embed);
@@ -163,40 +164,45 @@ std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m) {
       }
       std::sort(context.begin(), context.end());
       std::sort(layer.begin(), layer.end());
-      out.push_back(std::move(context));
-      out.push_back(std::move(layer));
+      out.push_back({std::move(context), false});
+      out.push_back({std::move(layer), false});
       continue;
     }
     if (const auto* g = std::get_if<KvSharedMtpBlock>(&m->blocks[size_t(h)])) {
       std::vector<int> hdr{h};
       if (g->head >= 0 && g->head != g->target_head) hdr.push_back(g->head);
       std::sort(hdr.begin(), hdr.end());
-      out.push_back(std::move(hdr));
-      for (int j = 0; j < g->layers; ++j) out.push_back({g->first_layer + 2 * j, g->first_layer + 2 * j + 1});
+      out.push_back({std::move(hdr), false});
+      for (int j = 0; j < g->layers; ++j) out.push_back({{g->first_layer + 2 * j, g->first_layer + 2 * j + 1}, false});
       continue;
     }
     if (std::holds_alternative<Eagle4Block>(m->blocks[size_t(h)])) {
-      out.push_back({h});
+      out.push_back({{h}, false});
       continue;
     }
-    out.push_back({h});
+    out.push_back({{h}, false});
     if (const auto* ds = std::get_if<DSparkBlock>(&m->blocks[size_t(h)])) {
-      for (int j = 0; j < ds->layers(); ++j) out.push_back({ds->first_layer + j});
+      for (int j = 0; j < ds->layers(); ++j) out.push_back({{ds->first_layer + j}, false});
     } else if (const auto* df = std::get_if<DFlashBlock>(&m->blocks[size_t(h)])) {
-      for (int j = 0; j < df->layers(); ++j) out.push_back({df->first_layer + j});
+      for (int j = 0; j < df->layers(); ++j) out.push_back({{df->first_layer + j}, false});
+      if (!df->dspine && df->sel_rank > 0 && (df->sel_pred != nullptr || df->sel_succ != nullptr)) {
+        out.push_back({{h}, true});
+      }
     }
   }
   return out;
 }
 
-// Which drafter_weights part carries paged 1-bit SignHead draft copies (prefer a decode-only part so prefill evicts
-// the 1-bit head with the decode-only drafter layers; fallback to part 0 when all parts are context-read, e.g. DSpark).
-int paged_sign_head_drafter_part(const flyx_bmodel* m, const std::vector<std::vector<int>>& part_blocks) {
+// Which drafter_weights part carries paged 1-bit SignHead draft copies (prefer a dense decode-only part so prefill
+// evicts the 1-bit head with the decode-only drafter layers, and never bundle dense SignHead tables into a sparse
+// host_read selector-codebook part; fallback to part 0 when all non-codebook parts are context-read, e.g. DSpark).
+int paged_sign_head_drafter_part(const flyx_bmodel* m, const std::vector<DrafterPartSpec>& part_blocks) {
   if (!m || part_blocks.empty() || m->opt.draft_weights == interfaces::DraftWeightsMode::kExact) return -1;
   for (size_t k = 0; k < part_blocks.size(); ++k) {
+    if (part_blocks[k].dflash2_codebooks) continue;
     bool has_context_header = false;
     bool has_decode_only = false;
-    for (int bi : part_blocks[k]) {
+    for (int bi : part_blocks[k].blocks) {
       if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
       const Block& blk = m->blocks[size_t(bi)];
       if (std::holds_alternative<MtpBlock>(blk) || std::holds_alternative<DFlashBlock>(blk) ||

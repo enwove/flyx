@@ -1403,6 +1403,24 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           }
           return read;
         };
+        // Drafter weights: dense parts are read whole every draft step, while sparse lookup parts (e.g. DFlash2
+        // selector codebooks) state their per-round read_in_place_bytes < o.bytes directly on the manifest uses.
+        auto drafter_read_bytes = [&](int id) -> double {
+          if (!req.work.speculation) return 0.0;
+          const ResourceObject& o = m.objects[size_t(id)];
+          uint64_t sparse_read = 0;
+          bool any_sparse = false;
+          for (const auto& st : m.steps) {
+            for (const auto& u : st.uses) {
+              if (u.object != id) continue;
+              if (u.read_in_place_bytes > 0 && u.read_in_place_bytes < o.bytes) {
+                sparse_read += u.read_in_place_bytes;
+                any_sparse = true;
+              }
+            }
+          }
+          return any_sparse ? double(sparse_read) : (spec_reads * double(o.bytes));
+        };
 
         // The tree planner (core/plan/planner) chooses the steady residency: the bound manifest's movable weights
         // indexed once per model structure (loops and repeated reads are visits of one copy), every leaf's reads and
@@ -1439,8 +1457,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             step.step_read_bytes[size_t(id)] =
                 double(std::max(1, phys_visit_count[m.objects[size_t(id)].owner.index])) * double(m.objects[size_t(id)].bytes);
           for (int id : head_ids) step.step_read_bytes[size_t(id)] = spec_reads * double(m.objects[size_t(id)].bytes);
-          for (int id : drafter_ids)
-            step.step_read_bytes[size_t(id)] = req.work.speculation ? spec_reads * double(m.objects[size_t(id)].bytes) : 0.0;
+          for (int id : drafter_ids) step.step_read_bytes[size_t(id)] = drafter_read_bytes(id);
           for (int id : embed_ids) step.step_read_bytes[size_t(id)] = double(embed_read_bytes(id));
           // Placement is free, as the knapsack's: retention is priced once, by the expert bonus (a previous decode
           // resident's swap saved over expert_swap_rounds).  Charging the move from the bound layout as well counts
@@ -1502,11 +1519,12 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const double gain = spec_reads * double(o.bytes) * per_byte_save;
             dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
           }
-          // 3. Drafter weights (P11: competes dynamically against experts & KV! Read 1 context + draft_steps times/round).
+          // 3. Drafter weights (P11: competes dynamically against experts & KV! Dense parts read whole; sparse lookup
+          //    parts such as selector codebooks use their declared read_in_place_bytes).
           for (int id : drafter_ids) {
             if (wp.keep[size_t(id)] == Keep::resident) continue;
             const ResourceObject& o = m.objects[size_t(id)];
-            const double gain = req.work.speculation ? (spec_reads * double(o.bytes) * per_byte_save) : 0.0;
+            const double gain = drafter_read_bytes(id) * per_byte_save;
             dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
           }
           // 4. Embedding table: its own step gathers a row a token (tiny read bytes -> naturally dead last in DP),
@@ -2050,7 +2068,9 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
               int keep_on_device = -1;
               for (const ResourceObject& o : m.objects) {
                 const size_t id = size_t(o.id);
-                if (o.kind != ObjectKind::head_weights && o.kind != ObjectKind::embed_weights) continue;
+                if (o.kind != ObjectKind::head_weights && o.kind != ObjectKind::embed_weights &&
+                    o.kind != ObjectKind::drafter_weights)
+                  continue;
                 if (o.bytes == 0 || wp.keep[id] != Keep::host_read || wp.host_tier[id] != int8_t(FLYX_RES_HOST_PINNED))
                   continue;
                 if (keep_on_device < 0 || o.bytes > m.objects[size_t(keep_on_device)].bytes) keep_on_device = o.id;

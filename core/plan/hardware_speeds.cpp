@@ -973,9 +973,12 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
       case interfaces::ObjectKind::dense_weights:
       case interfaces::ObjectKind::embed_weights:
       case interfaces::ObjectKind::head_weights:
-      case interfaces::ObjectKind::drafter_weights:
         dense_bytes += u.bytes;
         out.use_read_bytes[i] = double(u.bytes);
+        break;
+      case interfaces::ObjectKind::drafter_weights:
+        dense_bytes += in_place_or_bytes;
+        out.use_read_bytes[i] = double(in_place_or_bytes);
         break;
       case interfaces::ObjectKind::expert_group:
         expert_bytes += u.bytes;

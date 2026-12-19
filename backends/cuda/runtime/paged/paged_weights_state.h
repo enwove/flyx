@@ -153,9 +153,15 @@ void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes
 void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
                           cudaStream_t stream);
 
+struct DrafterPartSpec {
+  std::vector<int> blocks;
+  // True for the decode-only sparse selector codebook part (sel_pred + sel_succ) split off FLYX_BLOCK_DFLASH2.
+  bool dflash2_codebooks = false;
+};
+
 int mtp_part_block(const flyx_bmodel* m);
-std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m);
-int paged_sign_head_drafter_part(const flyx_bmodel* m, const std::vector<std::vector<int>>& part_blocks);
+std::vector<DrafterPartSpec> drafter_part_blocks(const flyx_bmodel* m);
+int paged_sign_head_drafter_part(const flyx_bmodel* m, const std::vector<DrafterPartSpec>& part_blocks);
 
 struct PagedSignHeadPlan {
   std::vector<int> head_ids;

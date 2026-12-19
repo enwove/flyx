@@ -832,6 +832,156 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
   }
 }
 
+void test_dflash2_host_codebooks_placement() {
+  auto make_rig = [](bool sparse_codebooks) {
+    MoeShape sh;
+    sh.layers = 8;
+    sh.experts = 32;
+    sh.top_k = 4;
+    sh.attention_every = 4;
+    sh.expert_bytes_per_layer = 256 * kMiB;  // 8 MiB per expert, 2048 MiB total experts
+    auto rig = std::make_unique<MoeRig>(sh, 19);
+
+    // Attach a DFlash2 drafter node whose selector codebooks match Qwen4's exact size (248320 * 256 * 2 * 2 = 242.5 MiB).
+    models::common::ModelTreeBuilder tb;
+    ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+    drafter.dims.hidden = 2048;
+    auto add_part = [&](int part, const char* name, uint64_t bytes, bool ctx, uint64_t sparse_step) {
+      WeightBlock w;
+      w.name = name;
+      w.kind = ObjectKind::drafter_weights;
+      w.part = part;
+      w.bytes = bytes;
+      w.read_by_context = ctx;
+      w.sparse_read_bytes_per_step = sparse_step;
+      drafter.weights.push_back(std::move(w));
+    };
+    const uint64_t kCodebookBytes = 2ull * 248320ull * 256ull * 2ull;  // 254,279,680 B (~242.5 MiB)
+    const uint64_t kSparseStep = uint64_t(1 + 16) * 256ull * 2ull;     // 8,704 B / draft step
+    add_part(0, "drafter 0 DFlash2 shared weights", 64 * kMiB, true, 0);
+    add_part(1, "drafter 0 DFlash2 layer 0", 48 * kMiB, false, 0);
+    add_part(2, "drafter 0 DFlash2 layer 1", 48 * kMiB, false, 0);
+    add_part(3, "drafter 0 DFlash2 selector codebooks", kCodebookBytes, false, sparse_codebooks ? kSparseStep : 0);
+    // Insert drafter before head (matching DecoderTreeBuilder layout).
+    auto& kids = rig->tree.children;
+    kids.insert(kids.end() - 1, std::move(drafter));
+
+    rig->req.work.round_width = 8;
+    rig->req.work.speculation = true;
+    rig->req.work.max_ctx = 8192;
+    rig->req.state.budgets.pinned_bytes = 6 * kGiB;
+    rig->req.state.budgets.ram_bytes = 16 * kGiB;
+    return rig;
+  };
+
+  auto find_part = [](const ResourceManifest& m, int part) -> int {
+    for (const auto& o : m.objects)
+      if (o.kind == ObjectKind::drafter_weights && o.part == part) return o.id;
+    return -1;
+  };
+  auto resident_expert_bytes = [](const UnifiedPlan& p) -> uint64_t {
+    uint64_t bytes = 0;
+    if (!p.manifest) return 0;
+    for (size_t i = 0; i < p.manifest->objects.size(); ++i) {
+      if (p.manifest->objects[i].kind == ObjectKind::expert_group && p.walk_plan.keep[i] == Keep::resident)
+        bytes += p.manifest->objects[i].bytes;
+    }
+    return bytes;
+  };
+
+  auto sparse_rig = make_rig(/*sparse_codebooks=*/true);
+  auto dense_rig = make_rig(/*sparse_codebooks=*/false);
+
+  // 1. Tight VRAM budget (fits dense weights + dense drafter parts + ~half the experts, not all experts + codebooks):
+  //    default tree planner places selector codebooks in pinned host_read and reclaims their VRAM for hot experts.
+  const uint64_t kTightVram = 2200 * kMiB;
+  {
+    UnifiedPlanner planner;
+    PlanRequest sr = sparse_rig->req;
+    sr.state.budgets.device_bytes = kTightVram;
+    sr.work.is_decode_round = true;
+    sr.work.rows = 8;
+    sr.work.pos_begin = 2048;
+    const UnifiedPlan sp = planner.solve_decode_layout(sr, sr.work.post_ctx(), /*use_cache=*/false);
+    check(sp.ok && sp.manifest, "tight VRAM DFlash2 decode plan ok: " + sp.error);
+    const int p0 = find_part(*sp.manifest, 0), p1 = find_part(*sp.manifest, 1), p2 = find_part(*sp.manifest, 2),
+              p3 = find_part(*sp.manifest, 3);
+    check(p0 >= 0 && p1 >= 0 && p2 >= 0 && p3 >= 0, "tight VRAM decode manifest has all 4 drafter parts");
+    check(sp.walk_plan.keep[size_t(p3)] == Keep::host_read &&
+              sp.walk_plan.host_tier[size_t(p3)] == FLYX_RES_HOST_PINNED,
+          "tight VRAM: DFlash2 selector codebooks placed in pinned Keep::host_read");
+    check(sp.walk_plan.keep[size_t(p0)] == Keep::resident && sp.walk_plan.keep[size_t(p1)] == Keep::resident &&
+              sp.walk_plan.keep[size_t(p2)] == Keep::resident,
+          "tight VRAM: dense DFlash2 parts stay Keep::resident");
+
+    // Compare against the unsplit/dense baseline (where codebooks have dense full-size read pricing):
+    // sparse codebook offloading reclaims ~242 MiB of VRAM for target experts.
+    PlanRequest dr = dense_rig->req;
+    dr.state.budgets.device_bytes = kTightVram;
+    dr.work.is_decode_round = true;
+    dr.work.rows = 8;
+    dr.work.pos_begin = 2048;
+    const UnifiedPlan dp = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+    check(dp.ok && dp.manifest, "tight VRAM dense-baseline plan ok: " + dp.error);
+    const uint64_t exp_sparse = resident_expert_bytes(sp);
+    const uint64_t exp_dense = resident_expert_bytes(dp);
+    check(exp_sparse >= exp_dense + 200 * kMiB,
+          "tight VRAM: offloading DFlash2 selector codebooks reclaims >= 200 MiB for hot target experts");
+  }
+
+  // 2. Tight VRAM with knapsack DP fallback (force_host_compute): same host_read placement for selector codebooks.
+  {
+    UnifiedPlanner planner;
+    PlanRequest sr = sparse_rig->req;
+    sr.state.budgets.device_bytes = kTightVram;
+    sr.work.force_host_compute = true;
+    sr.work.is_decode_round = true;
+    sr.work.rows = 8;
+    sr.work.pos_begin = 2048;
+    const UnifiedPlan sp = planner.solve_decode_layout(sr, sr.work.post_ctx(), /*use_cache=*/false);
+    check(sp.ok && sp.manifest, "tight VRAM DP-fallback DFlash2 decode plan ok: " + sp.error);
+    const int p0 = find_part(*sp.manifest, 0), p3 = find_part(*sp.manifest, 3);
+    check(p0 >= 0 && p3 >= 0 && sp.walk_plan.keep[size_t(p3)] == Keep::host_read &&
+              sp.walk_plan.host_tier[size_t(p3)] == FLYX_RES_HOST_PINNED &&
+              sp.walk_plan.keep[size_t(p0)] == Keep::resident,
+          "tight VRAM DP-fallback: selector codebooks in pinned Keep::host_read, dense shared part resident");
+  }
+
+  // 3. Ample VRAM budget: selector codebooks stay GPU-resident automatically (no hardcoded host placement).
+  {
+    UnifiedPlanner planner;
+    PlanRequest sr = sparse_rig->req;
+    sr.state.budgets.device_bytes = 8 * kGiB;
+    sr.work.is_decode_round = true;
+    sr.work.rows = 8;
+    sr.work.pos_begin = 2048;
+    const UnifiedPlan sp = planner.solve_decode_layout(sr, sr.work.post_ctx(), /*use_cache=*/false);
+    check(sp.ok && sp.manifest, "ample VRAM DFlash2 decode plan ok: " + sp.error);
+    const int p3 = find_part(*sp.manifest, 3);
+    check(p3 >= 0 && sp.walk_plan.keep[size_t(p3)] == Keep::resident,
+          "ample VRAM: DFlash2 selector codebooks automatically stay Keep::resident on GPU");
+  }
+
+  // 4. Prefill pass: selector codebooks are decode-only and never referenced or pulled during prefill.
+  {
+    UnifiedPlanner planner;
+    PlanRequest pr = sparse_rig->req;
+    pr.state.budgets.device_bytes = kTightVram;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 512;
+    pr.work.pos_begin = 0;
+    const UnifiedPlan pp = planner.plan(pr);
+    check(pp.ok && pp.manifest, "tight VRAM DFlash2 prefill plan ok: " + pp.error);
+    const int p3 = find_part(*pp.manifest, 3);
+    bool used_in_prefill = false;
+    for (const auto& st : pp.manifest->steps) {
+      for (const auto& u : st.uses)
+        if (u.object == p3) used_in_prefill = true;
+    }
+    check(p3 >= 0 && !used_in_prefill, "prefill pass never uses DFlash2 selector codebooks");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -850,6 +1000,7 @@ int main(int argc, char** argv) {
   }
   test_active_state_bytes_match_reference();
   test_walk_digest();
+  test_dflash2_host_codebooks_placement();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   if (dump) std::fclose(dump);
   return flyx::test::finish("unified_planner_test");

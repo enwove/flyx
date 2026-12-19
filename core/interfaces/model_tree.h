@@ -440,6 +440,9 @@ class WeightBlock {
   int expert_index = -1;  // >= 0 on an individual expert leaf
   double prior_heat = 0.0;  // model-declared routing prior weight for this expert (0 = uniform/unknown)
   int vocab_rows = 0;     // > 0 on embed_weights: total padded rows in token_embd.weight
+  // > 0 on sparse-lookup drafter_weights (e.g., DFlash2 selector codebooks): bytes read in place per draft step
+  // (0: whole object read in place).
+  uint64_t sparse_read_bytes_per_step = 0;
   // drafter_weights only: the drafter's prefill context step reads this part (false: only its draft round does, so
   // a prefill never pulls it).  Each drafter part is its own object (part = its index among the drafter's weights).
   bool read_by_context = true;
@@ -464,6 +467,10 @@ class WeightBlock {
     }
     if (kind == ObjectKind::embed_weights && vocab_rows > 0) {
       return (bytes / uint64_t(vocab_rows)) * uint64_t(std::max(step.rows, 0));
+    }
+    if (kind == ObjectKind::drafter_weights && sparse_read_bytes_per_step > 0 && bytes > 0) {
+      const uint64_t steps = uint64_t(std::max(step.rows, 1));
+      return sparse_read_bytes_per_step >= bytes / steps ? bytes : sparse_read_bytes_per_step * steps;
     }
     return 0;  // 0 in StepUse::read_in_place_bytes means full `bytes`
   }

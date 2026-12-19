@@ -341,16 +341,25 @@ class WeightLoader {
 
 // Bind a single block of `d` into `m->blocks[block_index]` (or return it without mutating `m->blocks` when
 // `commit == false`, used by measure_only sizing). Honors `m->slab_sink` for direct-to-VRAM, direct-to-Host, or
-// measure-only carving.
+// measure-only carving.  When `skip_selector_codebooks` is true on a FLYX_BLOCK_DFLASH2 block, sel_pred/sel_succ are
+// left unbound so they can live in their own paged drafter_weights slab (bind_dflash2_codebooks).
 Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_index, const StateMap& sm,
                         const DraftQuants& dq, DraftQuant hc_dq, bool is_draft,
                         const std::shared_ptr<const PagedExpertLayer>& deferred,
                         const EmbedBlock* tied_embed_src, int tied_embed_weight,
-                        const PleBlock* existing_ple);
+                        const PleBlock* existing_ple, bool skip_selector_codebooks = false);
+
+// Pack only sel_pred and sel_succ of FLYX_BLOCK_DFLASH2 `block_index` into `m->slab_sink`, writing the resulting
+// pointers into `target` (nullptr in measure_only mode).
+void bind_dflash2_codebooks(WeightLoader& L, const flyx_model_desc& d, int block_index, DFlashBlock* target);
 
 // Queue ahead all large 2D weight tensors read by block `block_index` (excluding routed MoE experts, which use
-// expert_ahead).
-void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host);
+// expert_ahead).  When `skip_selector_codebooks` is true on FLYX_BLOCK_DFLASH2, skips sel_pred/sel_succ.
+void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host,
+                             bool skip_selector_codebooks = false);
+
+// Queue ahead only sel_pred and sel_succ of FLYX_BLOCK_DFLASH2 `block_index`.
+void queue_dflash2_codebooks_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host);
 
 // Collect every relocatable weight pointer inside `blk` that lies within `[slab_base, slab_base + slab_bytes)`
 // as `{offset_from_base, setter}` fixups for PagedWeightsState.
