@@ -188,10 +188,11 @@ struct EngineOptions {
   // system says that pays and the file cache would not keep the file (0), never (-1), or on every load with every
   // range from the disk, none tested for the file cache (1: to measure the reads, and for tests).
   int load_reads = 0;
-  // FLYX_DECODE_STREAM=1: decode layouts may stream dense weights the device does not hold (Keep::streamed through the
-  // backend's decode dense ring, rounds without captured graphs) where that prices a faster round or the pinned
-  // budget cannot hold their host copies (core/plan/dense_offload.h).  Off: they are read in place, as before.
-  bool decode_stream = false;
+  // FLYX_DECODE_STREAM (default on; 0 disables): decode layouts may stream dense weights the device does not hold
+  // (Keep::streamed through the backend's decode dense ring, rounds without captured graphs) where that prices a
+  // faster round or the pinned budget cannot hold their host copies (core/plan/dense_offload.h).  Off: they are read
+  // in place, as before.
+  bool decode_stream = true;
   // FLYX_DECODE_STREAM=all: every dense layer streamed in decode, whatever fits (the tests' way to run streamed rounds
   // on models the device holds whole).
   bool decode_stream_all = false;

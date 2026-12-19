@@ -138,7 +138,7 @@ off the device in decode. The decode layout prices three paths for each one at t
 machine's measured rates and no row threshold (`core/plan/dense_offload.h`):
 
 - **read in place** (`Keep::host_read`, pinned memory): `max(bytes / mapped read rate, T_gpu(R))`;
-- **streamed** (`Keep::streamed`, `FLYX_DECODE_STREAM=1`): copied a layer ahead into a two-slot device ring while
+- **streamed** (`Keep::streamed`, on by default; `FLYX_DECODE_STREAM=0` disables): copied a layer ahead into a two-slot device ring while
   the layer before computes, `max(bytes / H2D rate, T_gpu(R))` on its own lane, plus the device room the ring takes
   from the least valuable resident weights; a pageable host copy also pays its staging (`bytes / stage rate`);
 - **the layer's MLP on the CPU** (`FLYX_RES_COMPUTE_CPU`, planner-only so far):
