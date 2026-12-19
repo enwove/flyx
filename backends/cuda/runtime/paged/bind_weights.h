@@ -124,8 +124,40 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
 // its layer's copy, binds the layer to its slot and copies the layer after it into the other; end binds the objects
 // back to their baselines.  No-ops unless the bound decode plan streams dense weights (paged_streamed_dense_decode).
 void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, size_t end, cudaStream_t st);
+bool decode_dense_will_switch(const flyx_bmodel* m, int block);
 void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st);
 void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st);
+
+// RAII scope guard pairing decode_dense_round_begin / decode_dense_round_end: finish() ends the round on the normal
+// path (propagating errors), while the destructor restores baselines and marks the round end on exception unwind.
+struct DecodeDenseRoundGuard {
+  flyx_bmodel* m = nullptr;
+  cudaStream_t st = nullptr;
+  bool active = false;
+
+  DecodeDenseRoundGuard(flyx_bmodel* model, const flyx_plan* p, size_t begin, size_t end, cudaStream_t stream,
+                        bool enable)
+      : m(model), st(stream), active(enable) {
+    if (active) decode_dense_round_begin(m, p, begin, end, st);
+  }
+  DecodeDenseRoundGuard(const DecodeDenseRoundGuard&) = delete;
+  DecodeDenseRoundGuard& operator=(const DecodeDenseRoundGuard&) = delete;
+
+  void finish() {
+    if (!active) return;
+    active = false;
+    decode_dense_round_end(m, st);
+  }
+
+  ~DecodeDenseRoundGuard() noexcept {
+    if (!active) return;
+    active = false;
+    try {
+      decode_dense_round_end(m, st);
+    } catch (...) {
+    }
+  }
+};
 
 // Tail-of-pass async decode-resident weight preload: overlaps mapping and H2D copy-back of decode-resident weights
 // whose layers have completed in the active prefill pass, strictly within idle VRAM headroom (dev_pool_.free_bytes()).

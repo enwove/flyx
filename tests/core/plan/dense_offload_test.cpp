@@ -616,19 +616,102 @@ void test_decode_30b_shape() {
 // read in place cannot all be pinned.  The layout moves dense layers to pageable (streamed) until what stays pinned
 // fits, or refuses with a reason: it never hands the bind a host_read object it must promote past the budget.
 void test_head_embed_tight_pinned() {
+  int solved = 0;
   for (uint64_t pinned_mib : {6144ull, 3072ull, 1536ull, 768ull}) {
     DenseRig rig(shape30b(280 * kMiB), machine(25.0, 20.0, 60.0, 200.0));
     rig.budgets(7 * kGiB, pinned_mib * kMiB, 14 * kGiB);
     rig.req.state.decode_streamed_weights = true;
     const UnifiedPlan p = rig.solve();
     const std::string what = "30B, 8G + 16G, " + std::to_string(pinned_mib) + " MiB pinned";
+    if (pinned_mib >= 3072ull) {
+      check(p.ok && census(p).streamed > 0 && census(p).pageable > 0,
+            what + ": reasonable pinned budget must solve via pageable streaming: " + p.error);
+    }
     if (!p.ok) {
       std::printf("%s: refused: %s\n", what.c_str(), p.error.c_str());
       check(!p.error.empty(), what + ": a refusal says why");
       continue;
     }
+    ++solved;
     check_30b_layout(p, 7 * kGiB, pinned_mib * kMiB, 14 * kGiB, what);
   }
+  check(solved >= 2, "tight pinned sweep: non-vacuous (solved " + std::to_string(solved) + " budgets)");
+
+  // Muse-30B-Q4_K shape (52 layers x 270 MiB, 936 MiB embed/head) on 8G + 32G with a tight 4 GiB pinned cap:
+  // spills overflow layers to pageable RAM and streams cleanly through the decode dense ring.
+  {
+    DenseRig muse(shape30b(270 * kMiB), machine(25.0, 20.0, 60.0, 200.0));
+    muse.budgets(7 * kGiB, 4096ull * kMiB, 30 * kGiB);
+    muse.req.state.decode_streamed_weights = true;
+    const UnifiedPlan p = muse.solve();
+    const std::string what = "Muse-30B-Q4_K (52 x 270 MiB), 8G + 32G, 4096 MiB pinned";
+    check_30b_layout(p, 7 * kGiB, 4096ull * kMiB, 30 * kGiB, what);
+    if (p.ok) {
+      const Census c = census(p);
+      check(c.streamed > 0 && c.pageable > 0, what + ": spills to pageable and streams");
+    }
+  }
+}
+
+void test_multi_session_keeps_batched_host_read() {
+  // 1. Direct choose_dense_paths physics:
+  //    fast_dma (26 GB/s H2D vs 13 GB/s mapped read) streams at decode_sessions=1, but at decode_sessions=2 batched
+  //    host_read shares one PCIe sweep across 2 sessions so pinned objects stay host_read.
+  const HardwareSpeeds fast_dma = machine(26.0, 13.0, 1.0, 1.0, false);
+  DenseChoiceRequest req;
+  for (int i = 0; i < 4; ++i) req.objects.push_back(layer_object(i, i, false));
+  req.rows = 1;
+  req.base_serial_ms = 4.0;
+  req.streaming_allowed = true;
+  req.arena_cost_ms = 0.5;
+
+  req.decode_sessions = 1;
+  const DenseChoice s1 = choose_dense_paths(req, fast_dma);
+  check(s1.any_streamed, "multi-session pricing: fast_dma at S=1 picks streamed");
+
+  req.decode_sessions = 2;
+  const DenseChoice s2 = choose_dense_paths(req, fast_dma);
+  check(!s2.any_streamed && count_path(s2, DensePath::host_read) == 4,
+        "multi-session pricing: fast_dma at S=2 keeps batched host_read");
+
+  // Pageable overflow still streams at S=2 (host_read cannot read pageable memory).
+  DenseChoiceRequest pg_req = req;
+  pg_req.objects[1].pageable = true;
+  const DenseChoice s2_pg = choose_dense_paths(pg_req, fast_dma);
+  check(s2_pg.any_streamed && s2_pg.path[1] == DensePath::streamed && std::isfinite(s2_pg.round_ms),
+        "multi-session pricing: pageable overflow still streams at S=2");
+
+  // force_streamed (FLYX_DECODE_STREAM=all) still streams all objects at S=2 for tests.
+  DenseChoiceRequest forced_req = req;
+  forced_req.force_streamed = true;
+  const DenseChoice s2_forced = choose_dense_paths(forced_req, fast_dma);
+  check(s2_forced.any_streamed && count_path(s2_forced, DensePath::streamed) == 4,
+        "multi-session pricing: force_streamed still streams at S=2");
+
+  // 2. End-to-end UnifiedPlanner with caching enabled: decode_sessions is part of the decode layout cache key,
+  //    so S=1 streams on 8G+32G fast_dma, S=2 misses the S=1 cache entry and keeps batched host_read, and S=2
+  //    under 8G+16G pageable overflow still streams cleanly.
+  DenseModel dm;
+  DenseRig rig(dm, fast_dma);
+  rig.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
+  rig.req.state.decode_streamed_weights = true;
+  UnifiedPlanner planner;
+
+  rig.req.state.decode_sessions = 1;
+  const UnifiedPlan p1 = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
+  check(p1.ok && census(p1).streamed > 0, "planner multi-session: 8G+32G fast_dma at S=1 streams");
+
+  rig.req.state.decode_sessions = 2;
+  const UnifiedPlan p2 = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
+  const Census c2 = census(p2);
+  check(p2.ok && c2.streamed == 0 && c2.host_read > 0,
+        "planner multi-session: 8G+32G fast_dma at S=2 keeps batched host_read (and misses S=1 cache)");
+
+  rig.budgets(7 * kGiB, 7 * kGiB, 14 * kGiB);
+  const UnifiedPlan p2_pg = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
+  const Census c2_pg = census(p2_pg);
+  check(p2_pg.ok && c2_pg.streamed > 0 && c2_pg.pageable > 0,
+        "planner multi-session: 8G+16G pageable overflow at S=2 still streams cleanly");
 }
 
 }  // namespace
@@ -677,5 +760,6 @@ int main() {
   test_decode_stream_all();
   test_decode_30b_shape();
   test_head_embed_tight_pinned();
+  test_multi_session_keeps_batched_host_read();
   return flyx::test::finish("dense_offload_test");
 }

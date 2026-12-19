@@ -840,6 +840,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   opt_ = opt;
   // The sessions this load commits to (N = max(1, the limit)): every budget from here prices them (prefill_budgets, the
   // end of the unified load); a closed model's bills go with it.
+  session_limit_ = session_limit;
   committed_sessions_.store(std::max(1, session_limit), std::memory_order_release);
   invalidate_session_bills();
   unmerged_chunk_ = 0;
@@ -3562,6 +3563,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.pageable_weights_only = pageable_weights_only;
     st.decode_streamed_weights = opt_.decode_stream;
     st.decode_stream_all = opt_.decode_stream && opt_.decode_stream_all;
+    st.decode_sessions = session_limit_ == 0 ? 2 : std::max(1, session_limit_);
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;

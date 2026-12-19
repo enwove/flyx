@@ -2750,6 +2750,28 @@ void test_decode_plan_streamed_refused() {
   EXPECT(msg.find("captured CUDA graphs") != std::string::npos);
   EXPECT(!rt.has_plan());
 
+  // Bad decode plan: head_weights marked streamed -> MUST throw std::invalid_argument (the decode dense ring only
+  // copies dense_weights, never head_weights).
+  {
+    flyx::plan::FlatResourcePlan bad_head;
+    hand_add_object(bad_head, "decode_streamed_head", FLYX_RES_OBJ_HEAD_WEIGHTS, /*key=*/902, 2 * g, /*resident=*/0,
+                    /*persistent=*/0, 2 * g, FLYX_RES_KEEP_STREAMED);
+    hand_step(bad_head, {}, {}, {}, {});
+    hand_finish(bad_head, 1, 0, 2 * g, /*phase=*/1);
+    std::string head_msg;
+    bool head_caught = false;
+    try {
+      publish_flat(rt, bad_head);
+    } catch (const std::invalid_argument& e) {
+      head_caught = true;
+      head_msg = e.what();
+    }
+    EXPECT(head_caught);
+    EXPECT(head_msg.find("decode plan") != std::string::npos);
+    EXPECT(head_msg.find("captured CUDA graphs") != std::string::npos);
+    EXPECT(!rt.has_plan());
+  }
+
   // Good decode plan: active KV marked resident -> succeeds and pins on fixed VA.
   flyx::plan::FlatResourcePlan ok_dec;
   hand_add_object(ok_dec, "decode_resident_kv", /*kind=*/5, /*key=*/901, 2 * g, /*resident=*/1, /*persistent=*/1,

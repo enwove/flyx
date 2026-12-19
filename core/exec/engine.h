@@ -839,6 +839,7 @@ class Engine {
   // The committed sessions' budget (exec::CommittedSessionBills): N from the load's session limit, the owners the
   // Session side notes, and B1/Bn cached per sizing.  session_bills_mu_ is a leaf: taken after session_mu_ (tried) and
   // never held while another engine lock is taken.
+  int session_limit_ = 1;  // raw limit passed to Engine::load (0 = server auto concurrency)
   std::atomic<int> committed_sessions_{1};
   std::atomic<int> paged_owners_{0};
   struct SessionBillCache {

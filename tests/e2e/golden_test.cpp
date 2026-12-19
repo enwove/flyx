@@ -3122,6 +3122,16 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
       check(same_dec && ds.from_graph == 0 && ds.without_graph > 0,
             "streamed decode (every dense layer through the decode dense ring): greedy tokens, rounds without graphs (" +
                 std::to_string(ds.from_graph) + " from a graph, " + std::to_string(ds.without_graph) + " without)");
+      // Seeded sampling matches plain non-streamed decoding bit-for-bit (Gate 4).
+      SamplingParams samp;
+      samp.temperature = 0.8f;
+      samp.top_p = 0.95f;
+      samp.seed = 42;
+      Session sp_plain(plain.get()), sp_dec(sdec.get());
+      init_checked(sp_plain);
+      init_checked(sp_dec);
+      check(gen(sp_dec, prompt, 12, nullptr, samp).tokens == gen(sp_plain, prompt, 12, nullptr, samp).tokens,
+            "streamed decode (plain): seeded sampling matches non-streamed decode");
     }
     batch_rounds(sdec.get(), {prompt, g["cases"][1]["prompt"].get<std::vector<int32_t>>()}, {0, 0},
                  "streamed decode: rounds of two sessions one after the other");
@@ -3890,6 +3900,57 @@ int main(int argc, char** argv) {
       check(gen(sd, prompt, N).tokens == want && gen(sdo, prompt, N).tokens == want &&
                 gen(sm, prompt, N).tokens == want,
             g_block + " and MTP with every dense layer streamed in decode, oracle drafts too: the reference's tokens");
+      if (k == 1) {
+        // Seeded sampling (temp > 0, fixed seed) matches non-streamed plain decoding bit-for-bit (Gate 4).
+        SamplingParams samp;
+        samp.temperature = 0.8f;
+        samp.top_p = 0.95f;
+        samp.seed = 42;
+        Session sp_plain(plain.get()), sp_dec(streamed_dec.get()), sp_mtp(streamed_mtp.get());
+        init_checked(sp_plain);
+        init_checked(sp_dec);
+        init_checked(sp_mtp);
+        const auto want_samp = gen(sp_plain, prompt, N, nullptr, samp).tokens;
+        check(gen(sp_dec, prompt, N, nullptr, samp).tokens == want_samp &&
+                  gen(sp_mtp, prompt, N, nullptr, samp).tokens == want_samp,
+              "streamed decode (" + g_block + " and MTP): seeded sampling matches non-streamed decode");
+
+        // Rewind inside the round window, checkpoint restore, and edited prompt match non-streamed decoding.
+        streamed_dec->api()->set_oracle(sdo.seq(), nullptr, 0);
+        auto p_rew = prompt;
+        p_rew.insert(p_rew.end(), want.begin(), want.begin() + N - 2);
+        check(gen(sdo, p_rew, 2).tokens == std::vector<int32_t>(want.end() - 2, want.end()),
+              "streamed decode (" + g_block + "): rewind inside the round window matches non-streamed decode");
+
+        auto p_ckpt = prompt;
+        p_ckpt.insert(p_ckpt.end(), want.begin(), want.begin() + 20);
+        check(gen(sd, p_ckpt, N - 20).tokens == std::vector<int32_t>(want.begin() + 20, want.end()),
+              "streamed decode (" + g_block + "): checkpoint restore + continuation matches non-streamed decode");
+
+        auto p_edit = prompt;
+        p_edit.back() = (p_edit.back() + 1) % 300;
+        Session plain_edit(plain.get());
+        init_checked(plain_edit);
+        check(gen(sd, p_edit, 16).tokens == gen(plain_edit, p_edit, 16).tokens,
+              "streamed decode (" + g_block + "): edited prompt matches non-streamed decode");
+
+        // Two concurrent sessions running drafter rounds match non-streamed decoding.
+        size_t drafter_idx = 0;
+        for (size_t i = 0; i < streamed_dec->widths().size(); ++i)
+          if (streamed_dec->round_drafters()[i] >= 0) {
+            drafter_idx = i;
+            break;
+          }
+        auto other = prompt;
+        other[0] = (other[0] + 7) % 300;
+        batch_rounds(streamed_dec.get(), {prompt, other}, {drafter_idx, drafter_idx},
+                     "streamed decode (" + g_block + "): two concurrent sessions running drafter rounds");
+        Session plain_other(plain.get()), dec_other(streamed_dec.get());
+        init_checked(plain_other);
+        init_checked(dec_other);
+        check(gen(dec_other, other, N).tokens == gen(plain_other, other, N).tokens,
+              "streamed decode (" + g_block + "): concurrent peer prompt matches non-streamed decode");
+      }
     }
 
     Session ss(spec.get());

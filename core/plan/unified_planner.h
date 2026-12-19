@@ -145,6 +145,9 @@ struct RuntimeStateSnapshot {
   // With decode_streamed_weights, every dense layer is streamed in decode, resident or not (FLYX_DECODE_STREAM=all: the
   // tests' way to run the streamed rounds on models the device holds whole).
   bool decode_stream_all = false;
+  // Concurrent decode sessions the scheduler may batch over a single host_read sweep (1: single-session CLI/bench;
+  // >= 2: multi-session server, priced by core/plan/dense_offload.h).
+  int decode_sessions = 1;
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
   bool weights_on_disk = false;
   std::unordered_set<uint64_t> fixed_host_pageable_keys;
@@ -418,6 +421,7 @@ class UnifiedPlanner {
     bool single_copy_experts = false;
     bool decode_streamed_weights = false;
     bool decode_stream_all = false;
+    int decode_sessions = 1;
     uint64_t dense_cpu_fits_hash = 0;  // PlanRequest::dense_cpu_fits, every field
     int round_width = 0;
     int widest_round_rows = 0;  // the rounds a pageable expert stage is priced for (WorkBatch::widest_round_rows)

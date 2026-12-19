@@ -164,7 +164,6 @@ void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, 
   r.cursor = 0;
   r.current = -1;
   r.current_slot = -1;
-  r.in_round = true;
   r.fallback = false;
   // The lane is idle between rounds (round_end waited for the ring's copies; a decode bind drained the tail preload):
   // a new schedule, so a stop an earlier one left does not drop this round's copies.
@@ -172,6 +171,17 @@ void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, 
   lane_of(m).arm();
   r.queued = false;
   if (!r.order.empty()) fill_slot(m, wst, r.order[0], 0, st);
+  r.in_round = true;
+}
+
+bool decode_dense_will_switch(const flyx_bmodel* m, int block) {
+  if (!m || !m->paged_streamed_dense_decode || !has_paged_weights(m)) return false;
+  const PagedWeightsState& wst = *m->paged_weights;
+  const DecodeDenseRing& r = wst.dense_ring;
+  if (!r.in_round) return false;
+  const auto it = wst.block_to_dense.find(block);
+  if (it == wst.block_to_dense.end() || r.member.count(it->second) == 0) return false;
+  return r.current != int(it->second);
 }
 
 void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st) {
@@ -210,18 +220,36 @@ void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st) {
   PagedWeightsState& wst = *m->paged_weights;
   DecodeDenseRing& r = wst.dense_ring;
   if (!r.in_round) return;
-  r.in_round = false;
+  // Always clear round state and rebind streamed dense objects back to their baseline pointers, even if waiting for
+  // an in-flight copy or recording the end-of-round mark throws.
+  struct RestoreBaselines {
+    PagedWeightsState& wst;
+    DecodeDenseRing& r;
+    ~RestoreBaselines() noexcept {
+      r.in_round = false;
+      for (size_t idx : r.objs) {
+        DenseObject& obj = wst.dense_objs[idx];
+        if (obj.baseline_base) bind_dense_at(obj, obj.baseline_base);
+      }
+      r.current = -1;
+      r.current_slot = -1;
+    }
+  } restore{wst, r};
   // A copy queued for an ordered layer the round did not reach completes before the round's end mark, so the next
   // round's copies (after the mark) never overwrite a slot mid-copy.
-  wait_queued(m, r, st);
-  (void)device_of(m).mark(PassMark::kDecodeRing, kRoundEndMark, st);
-  r.round_marked = true;
-  for (size_t idx : r.objs) {
-    DenseObject& obj = wst.dense_objs[idx];
-    if (obj.baseline_base) bind_dense_at(obj, obj.baseline_base);
+  std::exception_ptr wait_err;
+  try {
+    wait_queued(m, r, st);
+  } catch (...) {
+    wait_err = std::current_exception();
   }
-  r.current = -1;
-  r.current_slot = -1;
+  try {
+    (void)device_of(m).mark(PassMark::kDecodeRing, kRoundEndMark, st);
+    r.round_marked = true;
+  } catch (...) {
+    if (!wait_err) throw;
+  }
+  if (wait_err) std::rethrow_exception(wait_err);
 }
 
 }  // namespace flyx::cuda::paged

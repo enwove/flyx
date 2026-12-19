@@ -710,6 +710,7 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
                        (uint64_t(k.host_tiers_fixed) << 8) | (uint64_t(k.single_copy_experts) << 9) |
                        (uint64_t(k.pageable_weights_only) << 10) | (uint64_t(k.decode_streamed_weights) << 11) |
                        (uint64_t(k.decode_stream_all) << 12));
+  h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_sessions)));
   h = fnv1a_mix(h, k.dense_cpu_fits_hash);
   h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.widest_round_rows)));
@@ -851,6 +852,7 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   ckey.single_copy_experts = req.state.single_copy_experts;
   ckey.decode_streamed_weights = req.state.decode_streamed_weights;
   ckey.decode_stream_all = req.state.decode_stream_all;
+  ckey.decode_sessions = std::max(1, req.state.decode_sessions);
   {
     uint64_t h = req.dense_cpu_fits.empty() ? 0 : 14695981039346656037ull;
     for (const DenseCpuFit& f : req.dense_cpu_fits) {
@@ -1922,6 +1924,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       std::vector<int> ids;
       DenseChoiceRequest dc;
       dc.rows = dec_rows;
+      dc.decode_sessions = std::max(1, req.state.decode_sessions);
       dc.streaming_allowed = req.state.decode_streamed_weights;
       dc.allow_auto_cpu = req.work.allow_host_compute;
       dc.force_cpu = req.work.force_host_compute;

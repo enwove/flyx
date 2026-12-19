@@ -101,6 +101,10 @@ double dense_round_exposed_ms(const DenseRoundLanes& lanes);
 struct DenseChoiceRequest {
   std::vector<DenseOffloadObject> objects;
   int rows = 1;
+  // Concurrent decode sessions the scheduler may batch over a single host_read sweep.  When > 1 and every overflow
+  // object fits in pinned host memory, eager streamed decode disables batching (paying S rounds and S weight copies
+  // per batch) while batched host_read shares one PCIe weight read across S * R rows.
+  int decode_sessions = 1;
   // The step plan's serial time without the objects' link costs (its GPU work, other in-place reads): what the copy
   // lanes of streamed objects can hide under.
   double base_serial_ms = 0.0;

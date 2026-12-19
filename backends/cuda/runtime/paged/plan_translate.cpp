@@ -158,9 +158,10 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
                                   std::to_string(fo.kind));
     }
     const auto kind = static_cast<ObjectClass>(fo.kind);
-    // A dense-class weight (a layer's dense object, the output head) streamed by a decode plan: the decode rounds copy
-    // it into the dense decode ring a layer ahead and run without captured graphs (bind_weights.h decode_dense_*).
-    const bool decode_stream_class = kind == ObjectClass::dense_weights || kind == ObjectClass::head_weights;
+    // A dense layer weight streamed by a decode plan: the decode rounds copy it into the dense decode ring a layer
+    // ahead and run without captured graphs (bind_weights.h decode_dense_*).  head_weights is not streamed by the ring
+    // and must remain resident or host_read.
+    const bool decode_stream_class = kind == ObjectClass::dense_weights;
     if (plan.phase == 1u && (rt.active_classes_mask_ & object_class_bit(kind)) != 0 &&
         fo.keep == FLYX_RES_KEEP_STREAMED && !decode_stream_class) {
       throw std::invalid_argument(std::string("paged PagedRuntime::load_plan: decode plan marks active object '") +
@@ -312,14 +313,13 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   }
   size_t active_arena_end = tp.carried_bytes;
   bool has_unarena_step_pieces = false;
-  // A decode plan's streamed dense-class weights move through the dense decode ring, not the step lists: their pieces
+  // A decode plan's streamed dense_weights move through the dense decode ring, not the step lists: their pieces
   // are dropped here (the plan's walk states them so its arena and lanes are priced).
   const auto decode_streamed_piece = [&](const flyx_res_piece& fp) {
     if (plan.phase != 1u || fp.object < 0 || size_t(fp.object) >= tp.manifest_to_table.size()) return false;
     const int tid = tp.manifest_to_table[size_t(fp.object)];
     if (tid < 0 || size_t(tid) >= keep_by_tid.size() || keep_by_tid[size_t(tid)] != FLYX_RES_KEEP_STREAMED) return false;
-    const ObjectClass k = rt.table_.get(tid).kind;
-    return k == ObjectClass::dense_weights || k == ObjectClass::head_weights;
+    return rt.table_.get(tid).kind == ObjectClass::dense_weights;
   };
   auto translate_piece = [&](const flyx_res_piece& fp, bool is_pull, bool is_device_lifecycle) -> StepPiece {
     if (fp.object < 0 || size_t(fp.object) >= tp.manifest_to_table.size() ||
@@ -621,8 +621,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
                                     "' has no entry in resident[]");
       }
       if (!tp.keep_resident_holds && plan.phase == 1u && fo.resident == 0 && fo.keep == FLYX_RES_KEEP_STREAMED) {
-        const ObjectClass k = rt.table_.get(tid).kind;
-        if (k == ObjectClass::dense_weights || k == ObjectClass::head_weights) tp.decode_streamed_tids.insert(tid);
+        if (rt.table_.get(tid).kind == ObjectClass::dense_weights) tp.decode_streamed_tids.insert(tid);
       }
       if (!tp.keep_resident_holds && fo.resident == 0 && fo.keep == FLYX_RES_KEEP_HOST_READ) {
         tp.host_read_tids.insert(tid);

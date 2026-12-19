@@ -885,6 +885,7 @@ struct LoadOpts {
   int verbose = 0;           // EngineOptions::verbose: the backend's own report on stderr
   std::string lora{};        // EngineOptions::lora_file: a PEFT adapter's directory (--lora)
   std::string plan_file{};
+  bool decode_stream_all = false;  // EngineOptions::decode_stream + decode_stream_all (no global env mutation)
 };
 
 std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& backend, const LoadOpts& o = {}) {
@@ -914,6 +915,10 @@ std::unique_ptr<Engine> load_engine(const std::string& path, const std::string& 
   eo.verbose = o.verbose;
   eo.lora_file = o.lora;
   if (o.draft_trees) eo.draft_trees = eo.draft_trees_given = true;
+  if (o.decode_stream_all) {
+    eo.decode_stream = true;
+    eo.decode_stream_all = true;
+  }
   auto e = std::make_unique<Engine>();
   std::string err;
   if (!e->load(path, eo, &err)) throw std::runtime_error("load(" + backend + "): " + err);
@@ -3393,6 +3398,46 @@ int main(int argc, char** argv) {
       const auto cu_exact_sampled = fresh_gen(*cu_exact, prompt, 24, true);
       check(same_tokens(fresh_gen(*cu_exact_dspark, prompt, 24, true), cu_exact_sampled),
             "mixed-quant --activations exact Gate 4: DSpark sampled+penalties == cuda plain");
+
+      // Streamed decode dense ring (decode_stream_all, no env mutation): exercises cross-layer deferred post_conv /
+      // moe_sum / hc_scatter flush + expert_side join before slot switch on BF16 and mixed-quant Inkling-2 + drafters.
+      std::printf("Inkling-2 streamed decode dense ring Gate 4 (BF16 + DFlash2, mixed-quant + Q8 DSpark)\n");
+      {
+        auto cu_bf16_stream_plain = load_engine(bf16_gguf.string(), "cuda",
+                                                {.prefill_chunk = 32, .decode_stream_all = true});
+        auto cu_bf16_stream_df = load_engine(bf16_gguf.string(), "cuda",
+                                             {.speculative = true,
+                                              .prefill_chunk = 32,
+                                              .drafter = "dflash2",
+                                              .drafter_files = {dflash2_bf16.string()},
+                                              .decode_stream_all = true});
+        auto cu_mix_stream_plain = load_engine(mixed_gguf.string(), "cuda",
+                                               {.prefill_chunk = 32,
+                                                .backend_opts = "head_cert=0",
+                                                .decode_stream_all = true});
+        auto cu_mix_stream_dspark = load_engine(mixed_gguf.string(), "cuda",
+                                                {.speculative = true,
+                                                 .prefill_chunk = 32,
+                                                 .drafter = "dspark",
+                                                 .drafter_files = {dspark_q8.string()},
+                                                 .decode_stream_all = true});
+        check(same_tokens(fresh_gen(*cu_bf16_stream_plain, prompt, 24, false), cu_greedy),
+              "streamed decode Gate 4: BF16 Inkling-2 plain greedy == non-streamed plain");
+        check(same_tokens(fresh_gen(*cu_bf16_stream_plain, prompt, 24, true), cu_sampled),
+              "streamed decode Gate 4: BF16 Inkling-2 plain sampled+penalties == non-streamed plain");
+        check(same_tokens(fresh_gen(*cu_bf16_stream_df, prompt, 24, false), cu_greedy),
+              "streamed decode Gate 4: BF16 Inkling-2 DFlash2 greedy == non-streamed plain");
+        check(same_tokens(fresh_gen(*cu_bf16_stream_df, prompt, 24, true), cu_sampled),
+              "streamed decode Gate 4: BF16 Inkling-2 DFlash2 sampled+penalties == non-streamed plain");
+        check(same_tokens(fresh_gen(*cu_mix_stream_plain, prompt, 24, false), cu_mix_greedy),
+              "streamed decode Gate 4: mixed-quant Inkling-2 plain greedy == non-streamed plain");
+        check(same_tokens(fresh_gen(*cu_mix_stream_plain, prompt, 24, true), cu_mix_sampled),
+              "streamed decode Gate 4: mixed-quant Inkling-2 plain sampled+penalties == non-streamed plain");
+        check(same_tokens(fresh_gen(*cu_mix_stream_dspark, prompt, 24, false), cu_mix_greedy),
+              "streamed decode Gate 4: mixed-quant Inkling-2 Q8 DSpark greedy == non-streamed plain");
+        check(same_tokens(fresh_gen(*cu_mix_stream_dspark, prompt, 24, true), cu_mix_sampled),
+              "streamed decode Gate 4: mixed-quant Inkling-2 Q8 DSpark sampled+penalties == non-streamed plain");
+      }
       }  // core
 
       // ---- 5. FP8 KV, 2/3-bit StrataFlux, auto switch, host-RAM windowed prefill, and DSpark KV rings ----
