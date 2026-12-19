@@ -80,6 +80,31 @@ void reference_dense_mlp_scalar(int H, int I, int rows, const float* x_norm, con
   }
 }
 
+void test_isa_resolution_and_fallback() {
+  const Q4KPanelIsa all[] = {Q4KPanelIsa::scalar, Q4KPanelIsa::avx2, Q4KPanelIsa::avx_vnni,
+                             Q4KPanelIsa::avx512, Q4KPanelIsa::avx512_vnni, Q4KPanelIsa::auto_best};
+  check(q4k_panel_isa_available(Q4KPanelIsa::scalar), "scalar ISA is always available");
+  check(q4k_panel_isa_available(Q4KPanelIsa::auto_best), "auto_best ISA is always available");
+  const Q4KPanelIsa auto_isa = q4k_panel_resolve_isa(Q4KPanelIsa::auto_best);
+  check(auto_isa != Q4KPanelIsa::auto_best && q4k_panel_isa_available(auto_isa),
+        "auto_best resolves to an available concrete ISA");
+  for (Q4KPanelIsa isa : all) {
+    const Q4KPanelIsa resolved = q4k_panel_resolve_isa(isa);
+    check(resolved != Q4KPanelIsa::auto_best && q4k_panel_isa_available(resolved),
+          std::string("q4k_panel_resolve_isa(") + q4k_panel_isa_name(isa) + ") returns an available concrete ISA");
+    if (isa != Q4KPanelIsa::auto_best && q4k_panel_isa_available(isa)) {
+      check(resolved == isa, std::string("available explicit ISA preserved: ") + q4k_panel_isa_name(isa));
+    }
+  }
+  check(q4k_panel_isa_limit(0) == Q4KPanelIsa::scalar && q4k_panel_isa_limit(128) == Q4KPanelIsa::scalar,
+        "simd_bits < 256 resolves to scalar");
+  const Q4KPanelIsa lim256 = q4k_panel_isa_limit(256);
+  check((lim256 == Q4KPanelIsa::scalar || lim256 == Q4KPanelIsa::avx2 || lim256 == Q4KPanelIsa::avx_vnni) &&
+            q4k_panel_isa_available(lim256),
+        "simd_bits=256 resolves to available <=256-bit ISA");
+  check(q4k_panel_isa_limit(512) == auto_isa, "simd_bits=512 resolves to auto_best");
+}
+
 void test_dense_mlp_bit_exact() {
   struct Shape {
     int H;
@@ -119,8 +144,16 @@ void test_dense_mlp_bit_exact() {
     reference_dense_mlp_scalar(H, I, 16, x16.data(), raw_gate.data(), raw_up.data(), raw_down.data(), oracle16.data());
 
     // Row-count invariance & 0-ULP vs scalar oracle across R = 1, 4, 8, 16, stacked & separate, single & MT, all ISAs.
+    // Exercise every Q4KPanelIsa unconditionally (including ISAs absent on this host) to verify safe fallback with no SIGILL.
     for (Q4KPanelIsa isa : isas) {
-      if (!q4k_panel_isa_available(isa)) continue;
+      if (!q4k_panel_isa_available(isa)) {
+        std::vector<float> out_fb(size_t(4) * size_t(H), -4.f);
+        dense_cpu_mlp_run(stacked, x16.data(), H, 4, out_fb.data(), H, scratch, &pool, isa);
+        check(std::memcmp(out_fb.data(), oracle16.data(), size_t(4) * size_t(H) * sizeof(float)) == 0,
+              std::string("H=") + std::to_string(H) + " unavailable isa=" + q4k_panel_isa_name(isa) +
+                  " falls back safely at 0-ULP");
+        continue;
+      }
       for (int R : row_counts) {
         std::vector<float> out_stacked(size_t(R) * size_t(H), -1.f);
         std::vector<float> out_sep(size_t(R) * size_t(H), -2.f);
@@ -180,9 +213,39 @@ void test_dense_mlp_bit_exact() {
     check(std::memcmp(res_cpu.data(), res_ref.data(), size_t(4) * size_t(H) * sizeof(float)) == 0,
           "post_norm + residual + out_scale path matches oracle 0-ULP (H=" + std::to_string(H) + ")");
   }
+
+  // Exercise R > 64 (heap pointer-table path past kStackRows = 64 in dense_cpu_mlp_run).
+  {
+    const int H = 256, I = 256, R = 65;
+    const auto raw_gate = make_random_q4k(I, H, 0x4004ull);
+    const auto raw_up = make_random_q4k(I, H, 0x5005ull);
+    const auto raw_down = make_random_q4k(H, I, 0x6006ull);
+    std::vector<uint8_t> raw_stacked;
+    raw_stacked.reserve(raw_gate.size() + raw_up.size());
+    raw_stacked.insert(raw_stacked.end(), raw_gate.begin(), raw_gate.end());
+    raw_stacked.insert(raw_stacked.end(), raw_up.begin(), raw_up.end());
+    const DenseCpuMlpLayer layer =
+        repack_dense_cpu_mlp_layer(H, I, raw_stacked.data(), nullptr, raw_down.data(), &pool);
+    std::mt19937_64 rng(0x7007ull);
+    std::uniform_real_distribution<float> xdist(-2.5f, 2.5f);
+    std::vector<float> x65(size_t(R) * size_t(H));
+    for (float& v : x65) v = xdist(rng);
+    std::vector<float> oracle65(size_t(R) * size_t(H), 0.f);
+    std::vector<float> out65(size_t(R) * size_t(H), -5.f);
+    reference_dense_mlp_scalar(H, I, R, x65.data(), raw_gate.data(), raw_up.data(), raw_down.data(), oracle65.data());
+    dense_cpu_mlp_run(layer, x65.data(), H, R, out65.data(), H, scratch, &pool, Q4KPanelIsa::auto_best);
+    check(std::memcmp(out65.data(), oracle65.data(), size_t(R) * size_t(H) * sizeof(float)) == 0,
+          "R=65 (>kStackRows=64 heap pointer table) matches 32-stream scalar oracle 0-ULP");
+  }
 }
 
 void test_calibration_and_cache() {
+  const Q4KPanelRates rates_sc = measure_q4k_panel_rates(/*threads=*/2, CpuIsa::scalar, size_t(4) << 20);
+  check(rates_sc.bw_gbs > 0.01 && rates_sc.gflops > 0.01,
+        "measure_q4k_panel_rates(scalar) returns positive rates");
+  const Q4KPanelRates rates_av2 = measure_q4k_panel_rates(/*threads=*/2, CpuIsa::avx2, size_t(4) << 20);
+  check(rates_av2.bw_gbs > 0.01 && rates_av2.gflops > 0.01,
+        "measure_q4k_panel_rates(avx2) returns positive rates");
   const Q4KPanelRates rates = measure_q4k_panel_rates(/*threads=*/2, CpuIsa::avx512, size_t(32) << 20);
   std::printf("  measured Q4_K panel rates (2 threads, %s): %.2f GB/s cold-DRAM, %.2f GFLOP/s L2\n",
               q4k_panel_isa_name(q4k_panel_isa_limit(512)), rates.bw_gbs, rates.gflops);
@@ -236,6 +299,11 @@ void test_calibration_and_cache() {
 }  // namespace
 
 int main() {
+  const ColdCpu& cpu = cold_cpu();
+  std::printf("dense_cpu_mlp_test: avx2=%d avx_vnni=%d avx512=%d avx512_vnni=%d resolved_auto=%s\n", int(cpu.avx2),
+              int(cpu.avx_vnni), int(cpu.avx512), int(cpu.vnni),
+              q4k_panel_isa_name(q4k_panel_resolve_isa(Q4KPanelIsa::auto_best)));
+  test_isa_resolution_and_fallback();
   test_dense_mlp_bit_exact();
   test_calibration_and_cache();
   return flyx::test::finish("dense_cpu_mlp_test");

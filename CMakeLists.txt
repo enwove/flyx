@@ -366,8 +366,19 @@ set(FLYX_COLD_AVX512_SOURCES
     backends/cuda/runtime/offload/cold_q8_avx512.cpp
     backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp
     backends/cuda/runtime/offload/q4k_panel_avx512.cpp
-    backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp
-    backends/cuda/runtime/offload/dense_cpu_mlp.cpp)
+    backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp)
+# Guard against accidentally adding a baseline dispatcher (e.g. dense_cpu_mlp.cpp) to a per-ISA list, which would
+# compile unconditionally executed code with AVX2/AVX-512 flags and trap with SIGILL on CPUs lacking that ISA.
+foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES)
+  if(NOT src MATCHES "_avx(2|vnni)\\.cpp$")
+    message(FATAL_ERROR "FLYX_COLD_AVX2_SOURCES may only contain ISA-gated *_avx2.cpp / *_avxvnni.cpp files (got ${src})")
+  endif()
+endforeach()
+foreach(src IN LISTS FLYX_COLD_AVX512_SOURCES)
+  if(NOT src MATCHES "_avx512(vnni)?\\.cpp$")
+    message(FATAL_ERROR "FLYX_COLD_AVX512_SOURCES may only contain ISA-gated *_avx512.cpp / *_avx512vnni.cpp files (got ${src})")
+  endif()
+endforeach()
 add_library(flyx_cuda_cold_cpu STATIC
     backends/cuda/runtime/offload/cold_dot.cpp
     backends/cuda/runtime/offload/cold_q8.cpp
@@ -384,8 +395,9 @@ target_include_directories(flyx_cuda_cold_cpu PRIVATE ${CMAKE_SOURCE_DIR} ${CMAK
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(flyx_cuda_cold_cpu PUBLIC Threads::Threads)
 # Each instruction set's kernels are built for that set (backends/cuda/runtime/offload/cold_simd.h): every
-# instruction in them VEX or EVEX encoded, std::fma one instruction.  cold_dot.cpp and cold_q8.cpp stay baseline x86-64
-# and call into a set only where the CPU has it.  x86-64 only: elsewhere the set files compile to nothing.
+# instruction in them VEX or EVEX encoded, std::fma one instruction.  cold_dot.cpp, cold_q8.cpp, q4k_panel.cpp, and
+# dense_cpu_mlp.cpp stay baseline x86-64 and call into a set only where the CPU has it.  x86-64 only: elsewhere the
+# set files compile to nothing.
 set(FLYX_COLD_X86 OFF)
 if(MSVC)
   if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(x64|X64|AMD64|x86_64)$")

@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Pure-CPU dense Q4_K SwiGLU MLP execution (dense_cpu_mlp.h).
-// Compiled with -ffp-contract=off on GCC/Clang (FLYX_COLD_Q8_SOURCES) so situ_exact::situ matches CUDA __f*_rn 0-ULP.
+// Built for baseline x86-64 (or any other CPU) with -ffp-contract=off on GCC/Clang (FLYX_COLD_Q8_SOURCES) so
+// situ_exact::situ matches CUDA __f*_rn 0-ULP; enters per-ISA SIMD kernels only through q4k_panel.h dispatch.
 #include "backends/cuda/runtime/offload/dense_cpu_mlp.h"
 
 #include <algorithm>
