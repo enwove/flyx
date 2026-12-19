@@ -205,7 +205,8 @@ bool Generation::start() {
   started_ms_ = os::now_ms();
   std::string err;
   fresh_ = fresh_passes();
-  int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_, req_.prefix_reuse);
+  int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_, req_.prefix_reuse,
+                           req_.divergence_checkpoints);
   if (reused < 0) return fail(err, true);
   if (!encode_held(reused)) return false;
   result_.plan = e_->plan_facts(s_->plan());
@@ -273,6 +274,7 @@ bool Generation::admit(bool wait) {
       }
     }
     if (replay_ok) {
+      s_->set_prompt_boundaries(req_.checkpoints, req_.system_end);
       result_.usage.prompt_tokens = n_;
       result_.usage.reused_tokens = n_;
       if (req_.on_prefill) req_.on_prefill(n_, n_);
@@ -286,12 +288,14 @@ bool Generation::admit(bool wait) {
       return true;
     }
     std::string err;
-    reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false, fresh_, req_.prefix_reuse);
+    reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false, fresh_, req_.prefix_reuse,
+                         /*allow_divergence=*/false);
     if (reused < 0) return fail(err, true);
     if (!encode_held(reused)) return false;
     if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
       return fail(std::string("set_reply: ") + api_->last_error(), true);
   }
+  s_->set_prompt_boundaries(req_.checkpoints, req_.system_end);
   result_.usage.prompt_tokens = n_;
   result_.usage.reused_tokens = reused;
   if (e_->unified_loop_available()) unified_bind_session(reused);
@@ -306,6 +310,78 @@ bool Generation::admit(bool wait) {
   std::sort(cuts_.begin(), cuts_.end());
   cuts_.erase(std::unique(cuts_.begin(), cuts_.end()), cuts_.end());
   if (cuts_.size() > 2) cuts_.erase(cuts_.begin(), cuts_.end() - 2);
+  // Inject dynamic checkpoint cuts at the last occurrence of any learned mid-prompt divergence signature,
+  // preserving alignment, checkpoint_floor, media-span boundaries, round-tail semantics, and Class K long-pass
+  // invariants.  When a fresh prefill on align == 1 already ends in a <= FLYX_MAX_ROWS round tail, skip dynamic
+  // cuts so the trailing pass keeps its round-kernel bits and Session::round_tail contract.
+  const bool fresh_round_tail = align == 1 && fresh_.last >= 0 && n_ - fresh_.last <= FLYX_MAX_ROWS;
+  if (!fresh_round_tail && req_.prefix_reuse && req_.divergence_checkpoints &&
+      !s_->divergence_signatures().empty()) {
+    const auto matches = s_->divergence_signatures().find_last_matches(prompt, reused, n_);
+    if (!matches.empty()) {
+      const int base = e_->prefill_base();
+      const int floor = !s_->disk_cache() ? prefill_limits().checkpoint_floor : 0;
+      const size_t room = size_t(plan::PrefillPassInputs::kMaxCuts) > cuts_.size()
+                              ? size_t(plan::PrefillPassInputs::kMaxCuts) - cuts_.size()
+                              : 0;
+      std::vector<int> candidates;
+      candidates.reserve(matches.size());
+      for (int raw : matches) {
+        int at = raw;
+        if (base > FLYX_MAX_ROWS && n_ - at <= FLYX_MAX_ROWS) at = n_ - FLYX_MAX_ROWS - 1;
+        at = at / align * align;
+        if (at <= reused || at >= n_ || at < floor) continue;
+        if (vision::inside_media_span(req_.media_spans, at)) continue;
+        if (std::find(cuts_.begin(), cuts_.end(), at) != cuts_.end()) continue;
+        if (align <= FLYX_MAX_ROWS && base > FLYX_MAX_ROWS) {
+          int prev_b = reused, next_b = n_;
+          for (int c : cuts_) {
+            if (c < at && c > prev_b) prev_b = c;
+            if (c > at && c < next_b) next_b = c;
+          }
+          if (at - prev_b > base) {
+            const int rem = (at - prev_b) % base;
+            if (rem > 0 && rem <= FLYX_MAX_ROWS) {
+              const int snapped = (at - rem) / align * align;
+              if (snapped > prev_b && snapped >= floor && !vision::inside_media_span(req_.media_spans, snapped))
+                at = snapped;
+            }
+          }
+          if (at - prev_b <= FLYX_MAX_ROWS || next_b - at <= FLYX_MAX_ROWS) continue;
+          if (next_b < n_ && next_b - at > base) {
+            const int after_rem = (next_b - at) % base;
+            if (after_rem > 0 && after_rem <= FLYX_MAX_ROWS) continue;
+          }
+          if (std::find(cuts_.begin(), cuts_.end(), at) != cuts_.end()) continue;
+        }
+        candidates.push_back(at);
+      }
+      std::sort(candidates.begin(), candidates.end());
+      candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+      if (align <= FLYX_MAX_ROWS && base > FLYX_MAX_ROWS && candidates.size() > 1) {
+        std::vector<int> spaced;
+        for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+          if (spaced.empty()) {
+            spaced.push_back(*it);
+            continue;
+          }
+          const int gap = spaced.back() - *it;
+          const int rem = gap > base ? gap % base : 0;
+          if (gap > FLYX_MAX_ROWS && !(rem > 0 && rem <= FLYX_MAX_ROWS)) spaced.push_back(*it);
+        }
+        std::reverse(spaced.begin(), spaced.end());
+        candidates = std::move(spaced);
+      }
+      if (candidates.size() > room)
+        candidates.erase(candidates.begin(), candidates.end() - static_cast<std::ptrdiff_t>(room));
+      dynamic_cuts_ = std::move(candidates);
+      if (!dynamic_cuts_.empty()) {
+        cuts_.insert(cuts_.end(), dynamic_cuts_.begin(), dynamic_cuts_.end());
+        std::sort(cuts_.begin(), cuts_.end());
+        cuts_.erase(std::unique(cuts_.begin(), cuts_.end()), cuts_.end());
+      }
+    }
+  }
   // Only aligned passes can remove a cut without changing the recurrence. A local checkpoint whose
   // backing expires within this prompt cannot serve the next request. A shared or disk snapshot can.
   if (align > 1 && !cuts_.empty() && !s_->disk_cache()) {
@@ -404,7 +480,7 @@ bool Generation::prefill(bool wait) {
     } else {
       s_->advanced(prompt, pos_, media);
       if (checkpoint_due_)
-        s_->take_checkpoint(prompt, pos_, due_keep_, Session::Anchor::None, false, media);
+        s_->take_checkpoint(prompt, pos_, due_keep_, Session::Anchor::None, false, media, due_kind_);
     }
     result_.usage.prefill_ms = os::now_ms() - started_ms_;
     result_.usage.finish_reason = FLYX_FINISH_CANCEL;
@@ -508,14 +584,18 @@ bool Generation::prefill(bool wait) {
   const bool before_last = (((req_.prefill_only || ends_at_boundary_) && n_ % align == 0) || tail_here) && last &&
                            pos_ > result_.usage.reused_tokens;
   if (checkpoint_due_ || anchor != Session::Anchor::None || before_last) {
+    const CkptKind ck_kind = anchor == Session::Anchor::System ? CkptKind::kSystem
+                             : checkpoint_due_                 ? due_kind_
+                             : anchor == Session::Anchor::Prefix ? CkptKind::kMessage
+                                                               : CkptKind::kPromptEnd;
     if (!vision::inside_media_span(req_.media_spans, pos_)) {
       s_->advanced(prompt, pos_, media);
       const bool share = pos_ <= req_.share_system_prefix && req_.share_system_prefix < end;
       s_->take_checkpoint(prompt, pos_, (checkpoint_due_ && due_keep_) || (tail_keep && tail_here), anchor, share,
-                          media);
+                          media, ck_kind);
     } else if (checkpoint_due_ && crossed_cut_ >= 0) {
       // Pass ended inside a MediaSpan, but its intra-pass snapshot sits at crossed_cut_ (outside any span).
-      s_->take_checkpoint(prompt, pos_, due_keep_, anchor, false, media);
+      s_->take_checkpoint(prompt, pos_, due_keep_, anchor, false, media, ck_kind);
     }
     checkpoint_due_ = false;
     crossed_cut_ = -1;
@@ -639,16 +719,22 @@ bool Generation::prefill(bool wait) {
   s_->prefilled(pos_, end);
   pos_ = end;
   if (req_.on_prefill) req_.on_prefill(pos_, n_);
+  auto is_dynamic_cut = [&](int at) {
+    return std::find(dynamic_cuts_.begin(), dynamic_cuts_.end(), at) != dynamic_cuts_.end();
+  };
   if (!last) {
     checkpoint_due_ = crossed >= 0 || (cut_ < cuts_.size() && cuts_[cut_] == pos_);
     crossed_cut_ = crossed;
-    due_keep_ = (crossed >= 0 ? crossed : pos_) == keep_;
+    const int due_at = crossed >= 0 ? crossed : pos_;
+    due_keep_ = due_at == keep_;
+    due_kind_ = is_dynamic_cut(due_at) ? CkptKind::kDivergence : CkptKind::kMessage;
     return true;
   }
   // The question's checkpoint, kept through the tool calls that follow it, is the one taken at the prompt's end where
   // the last pass crossed the question's end, or where the question ends with the prompt (no generation prompt after
   // it: the next question's prompt differs from this conversation right there).
   end_keep_ = (crossed >= 0 && crossed == keep_) || keep_ == n_;
+  end_dynamic_ = crossed >= 0 && is_dynamic_cut(crossed);
   s_->advanced(prompt, n_, media);
   if (tail_start_ >= 0) s_->round_tail(tail_start_, n_);
   if (e_->options().lookup && !e_->lookup_widths().empty() && !req_.prefill_only &&
@@ -747,8 +833,12 @@ bool Generation::checkpoint_prompt_end() {
   // The last pass computed as a round: its start is the prompt's restore point (prefill()).  The checkpoint at the
   // end, its pre-head vector for the same prompt again (Session::round_tail), only where the backend replays a head;
   // one that fails fails as any other.
+  const CkptKind end_kind = end_dynamic_ ? CkptKind::kDivergence
+                            : end_keep_  ? CkptKind::kMessage
+                                         : CkptKind::kPromptEnd;
   if (tail_start_ >= 0)
-    return !api_->replay_head || s_->take_checkpoint(req_.prompt, n_, end_keep_, Session::Anchor::None, false, media);
+    return !api_->replay_head ||
+           s_->take_checkpoint(req_.prompt, n_, end_keep_, Session::Anchor::None, false, media, CkptKind::kPromptEnd);
   if (replayed_first_) {
     if (s_->touch_checkpoint(req_.prompt, n_, end_keep_, /*require_head=*/true, media)) return true;
     if (n_ % e_->prefill_align() != 0) return true;
@@ -756,7 +846,7 @@ bool Generation::checkpoint_prompt_end() {
   const bool crossed_interval = n_ / kAnchorTokens > result_.usage.reused_tokens / kAnchorTokens;
   return s_->take_checkpoint(req_.prompt, n_, end_keep_,
                              s_->disk_cache() && crossed_interval ? Session::Anchor::Prefix : Session::Anchor::None,
-                             false, media);
+                             false, media, end_kind);
 }
 
 bool Generation::finish_prefill() {

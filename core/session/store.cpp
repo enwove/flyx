@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <new>
 #include <random>
@@ -37,6 +38,53 @@ int snapshot_owner(std::string_view name) {
   return parsed.ec == std::errc{} && parsed.ptr == end ? pid : 0;
 }
 
+uint64_t mix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ull;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebull;
+  return x ^ (x >> 31);
+}
+
+// Fast 4-lane 64-bit checksum for verifying disk snapshot pieces against corruption or torn writes.
+uint64_t piece_hash(const void* data, size_t n) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  uint64_t h0 = 0x9e3779b97f4a7c15ull ^ uint64_t(n);
+  uint64_t h1 = 0xbf58476d1ce4e5b9ull + uint64_t(n);
+  uint64_t h2 = 0x94d049bb133111ebull ^ (uint64_t(n) << 17);
+  uint64_t h3 = 0xd6e8feb86659fd93ull - uint64_t(n);
+  size_t i = 0;
+  while (i + 32 <= n) {
+    uint64_t w0, w1, w2, w3;
+    std::memcpy(&w0, p + i, 8);
+    std::memcpy(&w1, p + i + 8, 8);
+    std::memcpy(&w2, p + i + 16, 8);
+    std::memcpy(&w3, p + i + 24, 8);
+    h0 = (h0 ^ w0) * 0x9e3779b185ebca87ull;
+    h0 = (h0 << 31) | (h0 >> 33);
+    h1 = (h1 ^ w1) * 0xc2b2ae3d27d4eb4full;
+    h1 = (h1 << 29) | (h1 >> 35);
+    h2 = (h2 ^ w2) * 0x165667b19e3779f9ull;
+    h2 = (h2 << 33) | (h2 >> 31);
+    h3 = (h3 ^ w3) * 0x85ebca77c2b2ae63ull;
+    h3 = (h3 << 27) | (h3 >> 37);
+    i += 32;
+  }
+  uint64_t h = mix64(h0 ^ (h1 << 1) ^ (h2 << 2) ^ (h3 << 3));
+  while (i + 8 <= n) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    h = mix64(h ^ w);
+    i += 8;
+  }
+  if (i < n) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, p + i, n - i);
+    h = mix64(h ^ tail ^ (uint64_t(n - i) << 56));
+  }
+  return mix64(h ^ uint64_t(n));
+}
+
 uint64_t reclaim_snapshots(const fs::path& dir) {
   uint64_t freed = 0;
   std::error_code ec;
@@ -45,8 +93,9 @@ uint64_t reclaim_snapshots(const fs::path& dir) {
     if (!fs::is_regular_file(it->symlink_status(file_error))) continue;
     const std::string name = from_path(it->path().filename());
     const size_t digits = name.find_first_not_of("0123456789");
-    if (digits == 0 || digits == name.npos || name.front() == '0' ||
-        name.compare(digits, name.npos, ".snapshot") != 0) continue;
+    const bool is_snap = digits != name.npos && (name.compare(digits, name.npos, ".snapshot") == 0 ||
+                                                 name.compare(digits, name.npos, ".snapshot.tmp") == 0);
+    if (digits == 0 || name.front() == '0' || !is_snap) continue;
     const auto bytes = it->file_size(file_error);
     if (!file_error && fs::remove(it->path(), file_error)) freed += bytes;
   }
@@ -140,7 +189,10 @@ void SnapshotStore::writer() {
     lock.unlock();
     const auto& s = batch.target;
     const size_t staged = batch.buffers.size();
+    const std::string tmp_path = s->path + ".tmp";
     if (batch.cancel) {
+      std::error_code ignored;
+      fs::remove(to_path(tmp_path), ignored);
       batch.buffers.clear();
       lock.lock();
       staged_ -= staged;
@@ -152,13 +204,33 @@ void SnapshotStore::writer() {
     std::string err;
     const size_t count = staged ? staged : s->at.size();
     if (disk_failed_.load()) err = kDiskFailed;
-    bool ok = err.empty() && f.open(s->path, s->bytes, &err);
+    if (err.empty()) {
+      std::error_code ec;
+      if (fs::exists(to_path(s->path), ec) || ec)
+        err = s->path + ": " + (ec ? ec.message() : "target already exists");
+    }
+    bool ok = err.empty() && f.open(tmp_path, s->bytes, &err);
     for (size_t i = 0; ok && i < count; ++i) {
-      const uint64_t off = uint64_t(batch.first + i) * s->piece;
+      const size_t piece_idx = batch.first + i;
+      const uint64_t off = uint64_t(piece_idx) * s->piece;
+      const size_t len = size_t(std::min(s->piece, s->bytes - off));
       const void* data = staged ? batch.buffers[i].get() : s->at[i];
-      ok = f.write_at(off, data, size_t(std::min(s->piece, s->bytes - off)), &err);
+      if (piece_idx < s->piece_hashes.size()) s->piece_hashes[piece_idx] = piece_hash(data, len);
+      ok = f.write_at(off, data, len, &err);
     }
     f.close();
+    if (ok && batch.last) {
+      std::error_code ec;
+      fs::rename(to_path(tmp_path), to_path(s->path), ec);
+      if (ec) {
+        ok = false;
+        err = s->path + ": " + ec.message();
+      }
+    }
+    if (!ok) {
+      std::error_code ignored;
+      fs::remove(to_path(tmp_path), ignored);
+    }
     batch.buffers.clear();
     lock.lock();
     staged_ -= staged;
@@ -215,18 +287,29 @@ bool SnapshotStore::available(const Entry& entry) {
   }
 }
 
+double SnapshotStore::entry_score(const Entry& e) const {
+  if (e.staging_only) return 0.0;
+  return CkptValueStats::score(e.prefix.size(), stats_.hit_rate(e.kind), e.bytes);
+}
+
+bool SnapshotStore::evict_before(const Entry& a, const Entry& b) const {
+  const double sa = entry_score(a), sb = entry_score(b);
+  if (sa != sb) return sa < sb;
+  return a.used < b.used;
+}
+
 bool SnapshotStore::disk_room(uint64_t bytes, const Entry* restore, const Entry* parent) {
   if (!disk_enabled() || bytes > disk_budget_) return false;
-  while (disk_bytes_ > disk_budget_ - bytes) {  // the least recently used there go
+  while (disk_bytes_ > disk_budget_ - bytes) {  // evict lowest-value leaves first, preserving lineage
     if (!disk_enabled()) return false;
-    size_t oldest = entries_.size();
+    size_t victim = entries_.size();
     for (size_t i = 0; i < entries_.size(); ++i) {
       const Entry* x = entries_[i].get();
       if (!x->file.empty() && !x->children && x != restore && x != parent &&
-          (oldest == entries_.size() || x->used < entries_[oldest]->used)) oldest = i;
+          (victim == entries_.size() || evict_before(*x, *entries_[victim]))) victim = i;
     }
-    if (oldest == entries_.size()) return false;  // the rest of the disk's budget is being written
-    drop(oldest);
+    if (victim == entries_.size()) return false;  // the rest of the disk's budget is being written
+    drop(victim);
   }
   return true;
 }
@@ -251,6 +334,7 @@ bool SnapshotStore::start_spill(Entry* e, const Entry* restore) {
   if (disk_dir_.empty() || e->spill || !e->file.empty() || e->pieces.empty() || !disk_room(e->bytes, restore)) return false;
   auto s = std::make_shared<Spill>();
   s->at.assign(e->at.begin(), e->at.end());
+  s->piece_hashes.assign(e->at.size(), 0);
   s->bytes = e->bytes;
   s->piece = e->piece;
   s->path = next_snapshot_path();
@@ -272,6 +356,7 @@ void SnapshotStore::reap() {
     if (state == 0) continue;
     if (state == 1) {  // on disk: its memory goes back to the spares
       e->file = e->spill->path;
+      e->piece_hashes = std::move(e->spill->piece_hashes);
       bytes_ -= e->bytes;
       recycle_pieces(e->pieces);
       e->at.clear();
@@ -319,18 +404,19 @@ void SnapshotStore::discard_failed_ranges() {
 
 void SnapshotStore::spill_some(const Entry* restore) {
   if (!disk_enabled()) return;
-  // The snapshots staying in memory, past three quarters of its budget: the least recently used start for the
-  // disk, all but the latest.
+  // The snapshots staying in memory, past three quarters of its budget: the lowest-value ones start for the
+  // disk, keeping the highest-value entries in RAM.
   uint64_t staying = 0;
   int count = 0;
   for (const auto& e : entries_)
     if (e->file.empty() && !e->spill) staying += e->bytes, ++count;
   while (staying > budget_ / 4 * 3 && count > 1) {
-    Entry* oldest = nullptr;
+    Entry* victim = nullptr;
     for (const auto& e : entries_)
-      if (e->file.empty() && !e->spill && e.get() != restore && (!oldest || e->used < oldest->used)) oldest = e.get();
-    if (!oldest || !start_spill(oldest, restore)) return;
-    staying -= oldest->bytes;
+      if (e->file.empty() && !e->spill && e.get() != restore && (!victim || evict_before(*e, *victim)))
+        victim = e.get();
+    if (!victim || !start_spill(victim, restore)) return;
+    staying -= victim->bytes;
     --count;
   }
 }
@@ -359,6 +445,7 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
   if (parent && parent->prefix.size() == prefix.size() && parent->media == media &&
       (staging_only || !parent->staging_only) && (!opts.has_head || parent->has_head)) {
     if (history) parent->history = std::move(history);
+    if (parent->kind == CkptKind::kOther && opts.kind != CkptKind::kOther) parent->kind = opts.kind;
     parent->in_pass = parent->in_pass || opts.in_pass;
     parent->used = ++clock_;
     *disk_tip = parent->disk_id;
@@ -386,6 +473,7 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
         entries_[i]->prefix == prefix && entries_[i]->media == media) {
       if (entries_[i]->has_head && !opts.has_head) {
         if (history) entries_[i]->history = std::move(history);
+        if (entries_[i]->kind == CkptKind::kOther && opts.kind != CkptKind::kOther) entries_[i]->kind = opts.kind;
         entries_[i]->in_pass = entries_[i]->in_pass || in_pass;
         entries_[i]->used = ++clock_;
         return true;
@@ -396,6 +484,7 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
     }
   auto e = std::make_unique<Entry>();
   e->piece = piece_;
+  e->kind = opts.kind;
   e->staging_only = staging_only;
   e->has_head = opts.has_head;
   e->in_pass = in_pass;
@@ -434,6 +523,7 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
   e->history = std::move(history);
   e->bytes = bytes;
   e->used = ++clock_;
+  if (!staging_only) stats_.note_created(e->kind);
   entries_.push_back(std::move(e));
   if (on_disk) *on_disk = direct;
   spill_some(restore);
@@ -466,6 +556,7 @@ bool SnapshotStore::put_on_disk(const flyx_backend_api* api, flyx_seq* seq, int 
   if (!head.get()) return *why = "no host memory for the snapshot header", false;
   auto job = std::make_shared<Spill>();
   job->path = next_snapshot_path();
+  job->piece_hashes.assign(n, 0);
   job->bytes = bytes;
   job->piece = piece_;
   disk_bytes_ += bytes;
@@ -526,9 +617,16 @@ int SnapshotStore::load_in_parts(const flyx_backend_api* api, flyx_seq* seq, con
     return *err = "no host memory to read a snapshot back from disk", -1;
   os::RandomAccessFile f;
   if (!f.open(e.file, e.bytes, err, os::RandomAccessFile::kReadExisting)) return -1;
+  const std::vector<uint64_t>* hashes = e.range_write ? &e.range_write->piece_hashes : &e.piece_hashes;
   auto read = [&](size_t i, void* p) {
     const uint64_t off = uint64_t(i) * e.piece;
-    return f.read_at(off, p, size_t(std::min(e.piece, e.bytes - off)), err);
+    const size_t len = size_t(std::min(e.piece, e.bytes - off));
+    if (!f.read_at(off, p, len, err)) return false;
+    if (hashes && i < hashes->size() && piece_hash(p, len) != (*hashes)[i]) {
+      *err = e.file + ": snapshot piece failed integrity check";
+      return false;
+    }
+    return true;
   };
   // Each call reads the header and sets the state the pieces it is given hold; the last one completes it.
   std::vector<void*> at(n, nullptr);
@@ -659,6 +757,10 @@ int SnapshotStore::load(const flyx_backend_api* api, flyx_seq* seq, const Entry&
       if (size_t(pos) != end) return *err = "the restored range did not end at its checkpoint", -1;
       part.used = ++clock_;
     }
+    if (!e->ever_hit) {
+      e->ever_hit = true;
+      stats_.note_hit(e->kind);
+    }
     return pos;
   }
   if (!e->file.empty()) {  // back from disk into memory first
@@ -669,7 +771,12 @@ int SnapshotStore::load(const flyx_backend_api* api, flyx_seq* seq, const Entry&
     bool ok = f.open(e->file, e->bytes, err, os::RandomAccessFile::kReadExisting);
     for (size_t i = 0; ok && i < pieces.size(); ++i) {
       const uint64_t off = uint64_t(i) * e->piece;
-      ok = f.read_at(off, pieces[i].get(), size_t(std::min(e->piece, e->bytes - off)), err);
+      const size_t len = size_t(std::min(e->piece, e->bytes - off));
+      ok = f.read_at(off, pieces[i].get(), len, err);
+      if (ok && i < e->piece_hashes.size() && piece_hash(pieces[i].get(), len) != e->piece_hashes[i]) {
+        *err = e->file + ": snapshot piece failed integrity check";
+        ok = false;
+      }
     }
     f.close();
     if (!ok) {
@@ -678,6 +785,7 @@ int SnapshotStore::load(const flyx_backend_api* api, flyx_seq* seq, const Entry&
     }
     remove_file(e->file, e->bytes);
     e->file.clear();
+    e->piece_hashes.clear();
     bytes_ += e->bytes;
     set_entry_pieces(e, std::move(pieces));
   }
@@ -685,24 +793,28 @@ int SnapshotStore::load(const flyx_backend_api* api, flyx_seq* seq, const Entry&
   const int pos = api->snapshot_load(seq, &src, e->bytes, anchor);
   if (pos < 0) return *err = api->last_error(), -1;
   e->used = ++clock_;
+  if (!e->ever_hit) {
+    e->ever_hit = true;
+    stats_.note_hit(e->kind);
+  }
   spill_some();
   return pos;
 }
 
 bool SnapshotStore::reclaim_pieces(const Entry* restore) {
-  // Wait for a pending write, else spill or evict the least recently used in-memory entry.
+  // Wait for a pending write, else spill or evict the lowest-value in-memory leaf entry.
   Entry* writing = nullptr;
-  size_t oldest = entries_.size();
+  size_t victim = entries_.size();
   for (size_t i = 0; i < entries_.size(); ++i) {
     Entry* e = entries_[i].get();
-    if (e->spill && (!writing || e->used < writing->used)) writing = e;
-    if (!e->pieces.empty() && !e->spill && e != restore &&
-        (oldest == entries_.size() || e->used < entries_[oldest]->used)) oldest = i;
+    if (e->spill && (!writing || evict_before(*e, *writing))) writing = e;
+    if (!e->pieces.empty() && !e->spill && !e->children && e != restore &&
+        (victim == entries_.size() || evict_before(*e, *entries_[victim]))) victim = i;
   }
   if (writing) wait_spill(writing);
-  else if (oldest == entries_.size()) return false;
+  else if (victim == entries_.size()) return false;
   else {
-    Entry* e = entries_[oldest].get();
+    Entry* e = entries_[victim].get();
     if (start_spill(e, restore)) wait_spill(e);
     else {
       // Trying to make disk room may have removed earlier entries.

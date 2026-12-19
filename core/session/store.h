@@ -33,6 +33,7 @@
 
 #include "core/interfaces/chat.h"
 #include "core/interfaces/vision.h"
+#include "core/session/ckpt_value.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx {
@@ -128,6 +129,8 @@ class SnapshotStore {
     std::vector<interfaces::MediaSpan> media{};
     std::vector<interfaces::RenderedImage> images{};
     PromptEncoding encoding{};  // how its prompt was read
+    std::vector<int32_t> checkpoints{};  // explicit message boundaries of the prompt
+    int32_t system_end = 0;
   };
   struct Spill;
   struct Entry {
@@ -138,10 +141,13 @@ class SnapshotStore {
     std::vector<void*> at;           // their addresses, for view()
     uint64_t bytes = 0, used = 0, piece = kPieceBytes;
     std::string file;                // set: on disk, its pieces gone back to the store
+    std::vector<uint64_t> piece_hashes;  // per-piece integrity checksums for spilled files on disk
     std::shared_ptr<Spill> spill;    // set: being written to disk (its pieces read until it is done)
     // A disk range contains the rows after its parent and its own final recurrent state.
     uint64_t disk_id = 0, parent = 0;
     size_t children = 0;  // only leaves can be evicted
+    CkptKind kind = CkptKind::kOther;
+    bool ever_hit = false;      // true once this entry has served at least one restore
     bool staging_only = false;  // decoded rows an eligible descendant can use, never themselves a prefill checkpoint
     bool has_head = false;      // snapshot holds the prompt-end pre-head hidden vector for replay_head
     bool in_pass = false;       // kept inside a longer prefill pass (kept_state_serves)
@@ -161,6 +167,7 @@ class SnapshotStore {
     bool in_pass = false;
     const Entry* restore = nullptr;
     const std::vector<interfaces::MediaSpan>* media = nullptr;
+    CkptKind kind = CkptKind::kOther;
   };
   // Keeps checkpoint `slot` of `seq`, which holds `prefix`, of the
   // conversation `opts.history`.  A snapshot of the same tokens is replaced (one kept inside a longer pass, either of
@@ -190,10 +197,13 @@ class SnapshotStore {
            size_t* failed_end = nullptr);
   // Waits for the snapshots being written to disk (tests; the store does when it needs their memory).
   void settle();
+  CkptValueStats& value_stats() { return stats_; }
+  const CkptValueStats& value_stats() const { return stats_; }
 
   // A snapshot being written to disk: the writer thread's job.
   struct Spill {
     std::vector<const void*> at;
+    std::vector<uint64_t> piece_hashes;
     uint64_t bytes = 0, piece = kPieceBytes;
     std::string path;
     std::string error;
@@ -204,6 +214,8 @@ class SnapshotStore {
   static size_t pieces_for(uint64_t bytes, uint64_t piece) {
     return static_cast<size_t>((bytes + piece - 1) / piece);
   }
+  double entry_score(const Entry& e) const;
+  bool evict_before(const Entry& a, const Entry& b) const;
   void recycle_pieces(std::vector<HostBuffer>& pieces);
   static void set_entry_pieces(Entry* e, std::vector<HostBuffer> pieces);
   std::string next_snapshot_path();
@@ -245,6 +257,7 @@ class SnapshotStore {
   };
   void enqueue(WriteBatch batch);
   uint64_t budget_ = 0, piece_ = kPieceBytes, bytes_ = 0, reserved_ = 0, clock_ = 0;
+  CkptValueStats stats_;
   std::vector<std::unique_ptr<Entry>> entries_;
   // Pieces of snapshots that went, kept for the next ones: page-locked memory costs about as much to get as to fill
   // the first time (the kernel faults and pins every page), nothing the next.

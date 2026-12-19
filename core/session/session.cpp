@@ -420,6 +420,7 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
   } else {
     cut_checkpoints(pos);
     state_pos_ = pos;
+    prompt_len_ = std::min(prompt_len_, pos);
     if (tokens_.size() > size_t(pos) + 1) tokens_.resize(size_t(pos) + 1);
     media_ = vision::slice_media_prefix(media_, size_t(pos));
     rounds_.cut(tokens_.size());
@@ -445,6 +446,9 @@ void Session::abandon(Parked& parked) {
 
 void Session::clear_live_state() {
   state_pos_ = 0;
+  prompt_len_ = 0;
+  prev_checkpoints_.clear();
+  prev_system_end_ = 0;
   tokens_.clear();
   media_.clear();
   rounds_.forget();
@@ -461,6 +465,9 @@ void Session::clear_history() {
 
 void Session::forget_state() {
   state_pos_ = 0;
+  prompt_len_ = 0;
+  prev_checkpoints_.clear();
+  prev_system_end_ = 0;
   tokens_.clear();
   media_.clear();
   rounds_.forget();
@@ -629,12 +636,18 @@ void Session::restored(int c) {
   canon_ = ck_[c].canon;
 }
 
+void Session::set_prompt_boundaries(const std::vector<int32_t>& checkpoints, int32_t system_end) {
+  prev_checkpoints_ = checkpoints;
+  prev_system_end_ = system_end;
+}
+
 void Session::advanced(const std::vector<int32_t>& prompt, int pos,
                        const std::vector<interfaces::MediaSpan>* media) {
   tokens_.assign(prompt.begin(), prompt.begin() + pos);
   if (media) media_ = vision::slice_media_prefix(*media, size_t(pos));
   else media_.clear();
   state_pos_ = pos;
+  prompt_len_ = pos;
 }
 
 void Session::record(const flyx_round_result& r, int round) {
@@ -649,6 +662,7 @@ void Session::rolled_back(int pos) {
   media_ = vision::slice_media_prefix(media_, size_t(pos));
   rounds_.cut(tokens_.size());
   state_pos_ = pos;
+  prompt_len_ = std::min(prompt_len_, pos);
   cut_checkpoints(pos);
 }
 
@@ -683,20 +697,37 @@ void Session::publish(const std::vector<int32_t>& prompt, const std::vector<int3
   }
 }
 
+std::vector<std::pair<int, CkptKind>> Session::checkpoints() const {
+  std::vector<std::pair<int, CkptKind>> out;
+  for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
+    if (ck_[c].valid) out.emplace_back(static_cast<int>(ck_[c].prefix.size()), ck_[c].kind);
+  }
+  return out;
+}
+
 int Session::checkpoint_slot() const {
   int slot = -1;
+  double slot_score = 0.0;
+  const CkptValueStats& stats = *ckpt_stats_;
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
     if (ck_[c].keep || ck_[c].system) continue;
     if (!ck_[c].valid) return c;
-    if (slot < 0 || ck_[c].stamp < ck_[slot].stamp) slot = c;
+    // Equal-size local slots: score by tokens_saved * hit_rate(kind), discounting round-tail
+    // checkpoints which serve only exact-length repeats, with LRU tie-breaking.
+    double score = CkptValueStats::score(ck_[c].prefix.size(), stats.hit_rate(ck_[c].kind));
+    if (ck_[c].tail_from >= 0) score *= 0.25;
+    if (slot < 0 || score < slot_score || (score == slot_score && ck_[c].stamp < ck_[slot].stamp)) {
+      slot = c;
+      slot_score = score;
+    }
   }
   return slot;
 }
 
 bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, Anchor anchor, bool share,
-                              const std::vector<interfaces::MediaSpan>* media) {
+                              const std::vector<interfaces::MediaSpan>* media, CkptKind kind) {
   const auto& pm = media ? *media : media_;
-  // An empty slot, else the least recently used one; a kept checkpoint stays.
+  // An empty slot, else the lowest-value evictable one; kept and system checkpoints stay.
   const int slot = checkpoint_slot();
   if (slot < 0) return false;
   // The backend may keep an earlier position (a chunk boundary a fresh prefill reproduces exactly).
@@ -714,6 +745,10 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
     keep = share = false;
     anchor = Anchor::None;
   }
+  CkptKind eff_kind = kind;
+  if (tail_from >= 0) eff_kind = CkptKind::kPromptEnd;
+  else if (anchor == Anchor::System) eff_kind = CkptKind::kSystem;
+  else if (eff_kind == CkptKind::kOther && (keep || anchor == Anchor::Prefix)) eff_kind = CkptKind::kMessage;
   if (keep)
     for (auto& c : ck_) c.keep = false;
   if (anchor == Anchor::System)
@@ -729,7 +764,9 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
     in_pass = in_pass || (c.valid && c.in_pass && c.prefix.size() == size_t(at) &&
                           std::equal(c.prefix.begin(), c.prefix.end(), prompt.begin()));
   ck_[slot] = {true, {prompt.begin(), prompt.begin() + at}, vision::slice_media_prefix(pm, size_t(at)),
-               ++ck_clock_, keep, anchor == Anchor::System, has_head, tail_from, std::min(canon_, at), in_pass};
+               ++ck_clock_, keep, anchor == Anchor::System, has_head, tail_from, std::min(canon_, at), in_pass,
+               eff_kind, false};
+  if (anchor != Anchor::Staging && at > 0) ckpt_stats_->note_created(eff_kind);
   if (in_pass)
     for (auto& c : ck_)
       if (c.valid && c.prefix == ck_[slot].prefix) c.in_pass = true;
@@ -737,7 +774,7 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
     std::string why;
     store_->put(api, seq_, slot, ck_[slot].prefix, &why,
                 {.disk_tip = &disk_tip_, .staging_only = anchor == Anchor::Staging, .has_head = has_head,
-                 .in_pass = in_pass, .media = &ck_[slot].media});
+                 .in_pass = in_pass, .media = &ck_[slot].media, .kind = eff_kind});
   } else if (share) {
     share_checkpoint(slot, true);
   }
@@ -791,43 +828,63 @@ void Session::share_checkpoint(int slot, bool spare_only, const SnapshotStore::E
                      !store_->fits_without_eviction(bytes))) return;
   std::string why;
   store_->put(e_->api(), seq_, slot, prefix, &why,
-              {.has_head = has_head, .in_pass = ck_[slot].in_pass, .restore = restore, .media = &media});
+              {.has_head = has_head, .in_pass = ck_[slot].in_pass, .restore = restore, .media = &media,
+               .kind = ck_[slot].kind});
 }
 
 int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore) {
-  // The checkpoints of the tokens this session holds now: the one kept through tool turns, and the newest.
+  // The checkpoints of the tokens this session holds now: the one kept through tool turns, the latest
+  // divergence-signature checkpoint (if distinct), and the newest.
   auto current = [&](int c) {
     const Ckpt& k = ck_[c];
     return k.valid && k.tail_from < 0 && k.prefix.size() >= kSnapshotWorth &&
            vision::media_prefix_equal(k.prefix, k.media, tokens_, media_);
   };
-  int kept = -1, newest = -1;
+  int kept = -1, divergence = -1, newest = -1;
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
     if (!current(c)) continue;
     if (ck_[c].keep) kept = c;
+    if (ck_[c].kind == CkptKind::kDivergence &&
+        (divergence < 0 || ck_[c].prefix.size() > ck_[divergence].prefix.size()))
+      divergence = c;
     if (newest < 0 || ck_[c].prefix.size() > ck_[newest].prefix.size()) newest = c;
   }
   int longest = 0;
   uint64_t current_tip = store_ == &store ? disk_tip_ : 0;
   why->clear();
   if (newest < 0) return 0;
-  // Both checkpoints describe the same conversation when this session gives up its slot.
+  // All saved checkpoints describe the same conversation when this session gives up its slot.
   auto history = history_text_.empty()
                      ? nullptr
                      : std::make_shared<const SnapshotStore::History>(
                            SnapshotStore::History{history_, history_text_, history_media_, history_images_,
-                                                  history_encoding_});
-  // Disk ranges build from the earlier checkpoint. In RAM the last insertion survives eviction,
-  // so give the protected question priority when the budget can hold only one of the two.
+                                                  history_encoding_, prev_checkpoints_, prev_system_end_});
+  // Disk ranges build from the earlier checkpoints forward; in RAM insert lowest-priority first so the
+  // protected question (and divergence checkpoint when two fit) survives a tight budget.
+  std::vector<int> slots;
   const bool disk = store.disk_enabled();
-  for (int c : {disk ? kept : newest, disk ? newest : kept}) {
-    if (c < 0 || (c == kept && kept == newest && longest > 0)) continue;
+  auto add_slot = [&](int c) {
+    if (c >= 0 && std::find(slots.begin(), slots.end(), c) == slots.end()) slots.push_back(c);
+  };
+  if (disk) {
+    add_slot(kept);
+    add_slot(divergence);
+    add_slot(newest);
+    std::sort(slots.begin(), slots.end(),
+              [&](int a, int b) { return ck_[a].prefix.size() < ck_[b].prefix.size(); });
+  } else {
+    add_slot(newest);
+    add_slot(divergence);
+    add_slot(kept);
+  }
+  for (int c : slots) {
     std::string w;
     bool on_disk = false;
     uint64_t tip = current_tip ? store.ancestor(current_tip, ck_[c].prefix.size()) : 0;
     const bool ok = store.put(e_->api(), seq_, c, ck_[c].prefix, &w,
                               {.history = history, .on_disk = &on_disk, .disk_tip = &tip, .has_head = ck_[c].has_head,
-                               .in_pass = ck_[c].in_pass, .restore = restore, .media = &ck_[c].media});
+                               .in_pass = ck_[c].in_pass, .restore = restore, .media = &ck_[c].media,
+                               .kind = ck_[c].kind});
     if (ok && (c == newest || !current_tip)) current_tip = tip;
     if (ok) longest = std::max(longest, static_cast<int>(ck_[c].prefix.size()));
     *why += (why->empty() ? "" : "; ") + (ok ? "kept " + std::to_string(ck_[c].prefix.size()) + " tokens " +
@@ -838,11 +895,43 @@ int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore
   return longest;
 }
 
+void Session::observe_divergence(const std::vector<int32_t>& prompt, const std::vector<interfaces::MediaSpan>& pm,
+                                 const std::vector<int32_t>& prev_tokens, size_t prev_prompt_len,
+                                 const std::vector<interfaces::MediaSpan>& prev_media,
+                                 const std::vector<int32_t>& prev_boundaries, int32_t prev_sys_end,
+                                 bool check_local_ckpts) const {
+  if (prev_prompt_len == 0 || prev_tokens.empty()) return;
+  const size_t prev_end = std::min(prev_prompt_len, prev_tokens.size());
+  const size_t d = vision::media_prefix_match(prev_tokens, prev_media, prompt, pm);
+  if (d < DivergenceTable::kMinDivergencePos || d >= prompt.size() || d + DivergenceTable::kSigLen > prev_end) return;
+  auto overlaps_media = [](const std::vector<interfaces::MediaSpan>& ms, size_t pos, size_t len) {
+    for (const auto& s : ms) {
+      const size_t sb = size_t(s.token_pos), se = sb + size_t(s.n_tokens);
+      if (pos < se && pos + len > sb) return true;
+    }
+    return false;
+  };
+  if (overlaps_media(prev_media, d, DivergenceTable::kSigLen) || overlaps_media(pm, d, DivergenceTable::kSigLen)) return;
+  // Diverging at an explicit message boundary of the previous prompt is a normal turn edit/branch, not mid-message.
+  if (prev_sys_end > 0 && d == size_t(prev_sys_end)) return;
+  if (std::find(prev_boundaries.begin(), prev_boundaries.end(), static_cast<int32_t>(d)) != prev_boundaries.end())
+    return;
+  const int32_t* sig = prev_tokens.data() + d;
+  const bool known = divergence_->contains(sig);
+  if (!known && check_local_ckpts) {
+    for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
+      if (ck_[c].valid && ck_[c].kind != CkptKind::kDivergence && ck_[c].prefix.size() == d) return;
+    }
+  }
+  divergence_->record(sig);
+}
+
 // A matching snapshot's restored position, or no value if none was tried. An incomplete read can already have
 // changed the sequence, so rewind it to zero before trying a shorter snapshot or starting a fresh prefill.
 std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, int limit, int floor,
                                          const std::vector<interfaces::MediaSpan>& media, std::string* how,
-                                         std::string* err, bool require_head, const FreshPasses* restart) {
+                                         std::string* err, bool require_head, const FreshPasses* restart,
+                                         bool observe_div) {
   if (!store_ || limit <= floor) return std::nullopt;
   // The longest snapshot in (lo, hi] a restart there serves, the first one tried and any fallback after a failed
   // read alike.
@@ -881,6 +970,10 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
     *how = "recomputed from the start after an incomplete snapshot: " + first_failure;
     return 0;
   }
+  if (observe_div && e->history && e->history->encoding.tokens > 0) {
+    observe_divergence(prompt, media, e->history->tokens, e->history->encoding.tokens, e->history->media,
+                       e->history->checkpoints, e->history->system_end, /*check_local_ckpts=*/false);
+  }
   // Positional storage is now the restored sequence's, even where a discarded sequence happened to have
   // identical tokens. Its old recurrent checkpoints must not be paired with these new bytes.
   for (auto& ck : ck_) ck = {};
@@ -888,6 +981,14 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
   canon_ = pos;  // a stored snapshot is a checkpoint (store.h)
   disk_tip_ = e->disk_id;
   state_pos_ = pos;
+  prompt_len_ = pos;
+  if (e->history) {
+    prev_checkpoints_ = e->history->checkpoints;
+    prev_system_end_ = e->history->system_end;
+  } else {
+    prev_checkpoints_.clear();
+    prev_system_end_ = 0;
+  }
   tokens_.assign(prompt.begin(), prompt.begin() + pos);
   media_ = e->media;
   rounds_.forget();
@@ -940,7 +1041,7 @@ void Session::park_for(const std::vector<int32_t>& prompt, std::string* why,
 // the number of prompt tokens already in the state, or -1.
 int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
                      const std::vector<interfaces::MediaSpan>* media, bool allow_replay, FreshPasses fresh,
-                     bool allow_reuse) {
+                     bool allow_reuse, bool allow_divergence) {
   static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : kEmptyMedia;
   const auto* api = e_->api();
@@ -968,6 +1069,12 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   }
   const int n = static_cast<int>(prompt.size());
   const int shared = static_cast<int>(common_prefix(prompt, &pm));
+  const bool observe_div = allow_divergence && allow_replay;
+  if (observe_div) {
+    divergence_->advance_turn();
+    observe_divergence(prompt, pm, tokens_, static_cast<size_t>(prompt_len_), media_, prev_checkpoints_,
+                       prev_system_end_, /*check_local_ckpts=*/true);
+  }
   // A prompt that shares rows of the state's round tail prefills them again, from its start, unless it is that tail's
   // own prompt again or its fresh prefill computes them as one round's pass from there too.  Where its fresh prefill
   // ends in a pass longer than a round's rows, from where its passes can all be so too (restart_serves): the latest
@@ -990,6 +1097,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   auto sync_prefix = [&](int pos) {
     tokens_.resize(size_t(pos));
     media_ = vision::slice_media_prefix(pm, size_t(pos));
+    prompt_len_ = std::min(prompt_len_, pos);
     rounds_.cut(tokens_.size());
   };
   bool device_reset = false;
@@ -1025,7 +1133,12 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     if (head_slot >= 0 && head_pos == n && api->restore(seq_, head_slot, 0) == n) {
       if (head_ready()) {
         state_pos_ = n;
+        prompt_len_ = n;
         ck_[head_slot].stamp = ++ck_clock_;
+        if (!ck_[head_slot].ever_hit) {
+          ck_[head_slot].ever_hit = true;
+          ckpt_stats_->note_hit(ck_[head_slot].kind);
+        }
         tokens_.assign(prompt.begin(), prompt.end());
         media_ = vision::slice_media_prefix(pm, size_t(n));
         cut_checkpoints(n);
@@ -1039,7 +1152,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
       device_reset = true;
     }
     // 4. Stored snapshot (host memory or disk) at prompt end with saved pre-head vector.
-    if (auto got = load_snapshot(prompt, n, n - 1, pm, how, err, /*require_head=*/true, restart)) {
+    if (auto got = load_snapshot(prompt, n, n - 1, pm, how, err, /*require_head=*/true, restart, observe_div)) {
       if (*got < 0) return -1;
       if (*got == n && head_ready()) return n;
       if (*got < n) return *got;
@@ -1052,7 +1165,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   const int L = std::min(common, n - 1);  // the last prompt token must run to produce the first output
   if (!device_reset && state_pos_ <= L) {
     // A stored snapshot may hold more of the prompt than the live state (any of it but the last token).
-    if (auto got = load_snapshot(prompt, n - 1, state_pos_, pm, how, err, false, restart)) return *got;
+    if (auto got = load_snapshot(prompt, n - 1, state_pos_, pm, how, err, false, restart, observe_div)) return *got;
     *how = state_pos_ == 0 ? (tokens_.empty() ? "cold start" : "nothing reusable") : "continued the live state";
     sync_prefix(state_pos_);
     return state_pos_;
@@ -1066,7 +1179,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
       cut_checkpoints(L);
       sync_prefix(L);
       // A stored snapshot may hold more of the prompt than the session shares with it (another conversation's).
-      if (auto got = load_snapshot(prompt, n - 1, L, pm, how, err, false, restart)) {
+      if (auto got = load_snapshot(prompt, n - 1, L, pm, how, err, false, restart, observe_div)) {
         if (*got > 0) *how += at;
         return *got;
       }
@@ -1078,7 +1191,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   const auto [best, best_pos] = checkpoint_for(prompt, L, pm, false, fresh, tail_again);
   state_pos_ = 0;
   // A stored snapshot may hold more of the prompt than any checkpoint here.
-  if (auto got = load_snapshot(prompt, n - 1, best_pos, pm, how, err, false, restart)) {
+  if (auto got = load_snapshot(prompt, n - 1, best_pos, pm, how, err, false, restart, observe_div)) {
     if (*got > 0) *how += at;
     return *got;
   }
@@ -1086,10 +1199,15 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   if (from_checkpoint) {
     state_pos_ = best_pos;
     ck_[best].stamp = ++ck_clock_;
+    if (!ck_[best].ever_hit) {
+      ck_[best].ever_hit = true;
+      ckpt_stats_->note_hit(ck_[best].kind);
+    }
     *how = "restored the checkpoint at token " + std::to_string(best_pos) + at;
   } else {
     *how = "recomputed from the start" + at + ", no checkpoint at or before it";
   }
+  prompt_len_ = state_pos_;
   tokens_.assign(prompt.begin(), prompt.begin() + state_pos_);
   media_ = vision::slice_media_prefix(pm, size_t(state_pos_));
   cut_checkpoints(state_pos_);

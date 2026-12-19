@@ -21,6 +21,8 @@
 #include "core/exec/engine.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/resources/ledger.h"
+#include "core/session/ckpt_value.h"
+#include "core/session/divergence.h"
 #include "core/session/store.h"
 #include "core/speculation/chooser.h"
 #include "flyx/backend_abi.h"
@@ -186,7 +188,10 @@ class Session {
   // replay_head) and prefills from token 0; the device is rewound there first.
   int prepare(const std::vector<int32_t>& prompt, std::string* how, std::string* err,
               const std::vector<interfaces::MediaSpan>* media = nullptr, bool allow_replay = true,
-              FreshPasses fresh = {}, bool allow_reuse = true);
+              FreshPasses fresh = {}, bool allow_reuse = true, bool allow_divergence = true);
+  // Explicit message boundaries of the prompt currently admitted on this session (for distinguishing
+  // mid-prompt divergences from ordinary message-boundary edits on the following turn).
+  void set_prompt_boundaries(const std::vector<int32_t>& checkpoints, int32_t system_end);
   // The rows of the first of passes, each of more than a round's rows and at most `chunk`, that prefill `rows` rows:
   // as many as it can take while the rest still go in such passes, 0 where no such passes can (numerics.md: K).
   static int first_long_pass(int64_t rows, int chunk);
@@ -198,6 +203,14 @@ class Session {
     if (store_ != store) disk_tip_ = 0;
     store_ = store;
   }
+  // Optional shared divergence-signature table and checkpoint hit-rate stats for a session group (PrefixCache).
+  // When null (standalone Session), falls back to the session's own private instances.
+  void set_divergence_table(DivergenceTable* table) { divergence_ = table ? table : &own_divergence_; }
+  void set_ckpt_value_stats(CkptValueStats* stats) { ckpt_stats_ = stats ? stats : &own_ckpt_stats_; }
+  DivergenceTable& divergence_signatures() { return *divergence_; }
+  const DivergenceTable& divergence_signatures() const { return *divergence_; }
+  CkptValueStats& ckpt_value_stats() { return *ckpt_stats_; }
+  const CkptValueStats& ckpt_value_stats() const { return *ckpt_stats_; }
   bool disk_cache() const { return store_ && store_->disk_enabled(); }
   uint64_t snapshot_store_reserved() const { return store_ ? store_->reserved() : 0; }
   // Before the session goes to another conversation: its checkpoints worth
@@ -230,7 +243,10 @@ class Session {
   // A marked system prefix can also be shared through spare RAM while this request is active.
   // Returns true when the backend captured the checkpoint.
   bool take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, Anchor anchor = Anchor::None,
-                       bool share = false, const std::vector<interfaces::MediaSpan>* media = nullptr);
+                       bool share = false, const std::vector<interfaces::MediaSpan>* media = nullptr,
+                       CkptKind kind = CkptKind::kOther);
+  // Valid local checkpoints currently held in this session's slots as (position, kind) pairs.
+  std::vector<std::pair<int, CkptKind>> checkpoints() const;
   // If a local checkpoint already holds prompt[0, pos) (and a prompt-end pre-head vector when `require_head`),
   // refresh its recency/keep state without copying device state again.  One that ends a round tail serves only a
   // prompt of pos tokens; keeping it keeps the checkpoint at the tail's start, where there is one.
@@ -304,7 +320,12 @@ class Session {
   std::optional<int> load_snapshot(const std::vector<int32_t>& prompt, int limit, int floor,
                                    const std::vector<interfaces::MediaSpan>& media, std::string* how,
                                    std::string* err, bool require_head = false,
-                                   const FreshPasses* restart = nullptr);
+                                   const FreshPasses* restart = nullptr, bool observe_divergence = false);
+  void observe_divergence(const std::vector<int32_t>& prompt, const std::vector<interfaces::MediaSpan>& pm,
+                          const std::vector<int32_t>& prev_tokens, size_t prev_prompt_len,
+                          const std::vector<interfaces::MediaSpan>& prev_media,
+                          const std::vector<int32_t>& prev_boundaries, int32_t prev_sys_end,
+                          bool check_local_ckpts) const;
   void cut_checkpoints(int pos);
   void clear_live_state();
   void clear_history();
@@ -330,6 +351,9 @@ class Session {
   std::vector<int32_t> tokens_;   // every token this session's state has seen or emitted
   std::vector<interfaces::MediaSpan> media_;  // media spans within tokens_
   int state_pos_ = 0;             // tokens processed into the device state
+  int prompt_len_ = 0;            // prompt tokens at the front of tokens_ (excludes decoded reply tokens)
+  std::vector<int32_t> prev_checkpoints_;  // explicit message boundaries of the previous prompt
+  int32_t prev_system_end_ = 0;
   int tail_from_ = -1, tail_to_ = -1;  // the state's round tail (round_tail); -1: none
   int canon_ = 0;                 // canonical()
   int pass_from_ = 0, pass_to_ = 0;  // the last prefill pass (prefilled())
@@ -348,6 +372,10 @@ class Session {
   int32_t paged_kv_ = FLYX_PAGED_KV_LIVE;  // paged_kv()
   bool paged_owner_ = false;               // paged_owner()
   SnapshotStore* store_ = nullptr;
+  DivergenceTable own_divergence_;
+  CkptValueStats own_ckpt_stats_;
+  DivergenceTable* divergence_ = &own_divergence_;
+  CkptValueStats* ckpt_stats_ = &own_ckpt_stats_;
   uint64_t disk_tip_ = 0;       // latest capture on this sequence's still-unchanged execution path
   struct Ckpt {
     bool valid = false;
@@ -360,6 +388,8 @@ class Session {
     int tail_from = -1;           // >= 0: it ends a round tail [tail_from, pos) (round_tail): for a prompt of pos tokens
     int canon = 0;                // the state's canonical() when it was taken, at most pos
     bool in_pass = false;         // kept inside a longer prefill pass, its rows past it that pass's (kept_state_serves)
+    CkptKind kind = CkptKind::kOther;
+    bool ever_hit = false;        // true once this slot has served at least one restore
   } ck_[FLYX_CHECKPOINTS];
   uint64_t ck_clock_ = 0;
 };

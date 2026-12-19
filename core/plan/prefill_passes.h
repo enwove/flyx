@@ -37,7 +37,7 @@ using PrefillPassLimitsReader = std::function<PrefillPassLimits()>;
 
 // Everything besides the solved shape that decides where the passes end.
 struct PrefillPassInputs {
-  static constexpr int kMaxCuts = 2;  // Generation keeps a prompt's last two checkpoint cuts
+  static constexpr int kMaxCuts = 4;  // up to 2 explicit message cuts + 2 dynamic divergence cuts
   int64_t begin = 0;                  // absolute position of the first remaining row (the state's position)
   int64_t end = 0;                    // absolute prompt end (exclusive)
   int align = 1;                      // prefill_align

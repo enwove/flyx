@@ -111,6 +111,8 @@ class PrefixCache {
   SnapshotStore* store_ = nullptr;
   uint64_t cache_limit_, cache_credit_;
   std::vector<Slot> slots_;
+  DivergenceTable divergence_;
+  CkptValueStats ckpt_stats_;
   uint64_t clock_ = 0;
   int next_id_ = 1;
   int reserved_ = 0;  // reserve()'s slot until a request takes it or it is released (0: none)

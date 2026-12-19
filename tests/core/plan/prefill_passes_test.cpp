@@ -330,8 +330,8 @@ void test_refusals() {
   CHECK(!in.add_cut(5000));
   CHECK(in.add_cut(2000));
   CHECK(!in.add_cut(1500));  // out of order
-  CHECK(in.add_cut(3000));
-  CHECK(!in.add_cut(4000));  // full
+  for (int i = 1; i < PrefillPassInputs::kMaxCuts; ++i) CHECK(in.add_cut(2000 + i * 500));
+  CHECK(!in.add_cut(4500));  // full
   in.cut_count = PrefillPassInputs::kMaxCuts + 1;
   CHECK(PrefillPassSplit::make(in, shape(4000, 1024), {}, &s, &err) == PrefillSplitStatus::invalid);
   PrefillPassInputs neg = inputs(0, 100);

@@ -109,6 +109,8 @@ struct GenerateRequest {
   // Bench --prompts per-request prefix reuse (default true): false prefills from token 0, skipping prefix-cache
   // lookup/reuse for this request (Session::prepare with allow_reuse=false).
   bool prefix_reuse = true;
+  // Learn and inject dynamic token-signature checkpoints on recurring mid-prompt divergences (default true).
+  bool divergence_checkpoints = true;
   // Monitoring: called as the prompt goes to the device with the tokens done
   // (the first call: those reused) and the prompt's length.
   std::function<void(int done, int total)> on_prefill;
@@ -326,6 +328,7 @@ class Generation {
   // prefill
   std::optional<flyx_seq_limits> prefill_limits_;
   std::vector<int> cuts_;          // prompt positions where a pass ends and a checkpoint is taken
+  std::vector<int> dynamic_cuts_;  // subset of cuts_ injected from learned divergence signatures
   size_t cut_ = 0;
   int pos_ = 0;                    // prompt tokens given to the device
   int keep_ = -1;                  // the cut whose checkpoint is kept
@@ -333,8 +336,10 @@ class Generation {
   bool checkpoint_due_ = false;    // the pass in flight ends at a cut, or crosses one: its checkpoint, once it has run
   int crossed_cut_ = -1;           // when >= 0, the intra-pass cut that checkpoint_due_ will capture
   bool due_keep_ = false;          // that checkpoint is the kept one (keep_)
+  CkptKind due_kind_ = CkptKind::kMessage;  // kind of the pending cut checkpoint
   bool end_keep_ = false;          // the last pass crossed keep_, or keep_ is the prompt's end: the checkpoint after
                                    // the first token is the kept one
+  bool end_dynamic_ = false;       // the last pass crossed a dynamic divergence cut
   bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
   int saved_prefill_chunk_ = 0;  // A positive width must be restored on completion, failure or destruction.
   void restore_forced_width();

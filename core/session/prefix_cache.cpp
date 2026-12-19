@@ -352,6 +352,8 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
         auto share = by_id(choice->share);
         if (share != slots_.end()) share->s->share_system_checkpoint(restore());
         session->set_store(store_);
+        session->set_divergence_table(&divergence_);
+        session->set_ckpt_value_stats(&ckpt_stats_);
         slots_.push_back({std::move(session), 0, next_id_++, {}});
         choice->reason = "new session " + std::to_string(slots_.back().id);
         return give(slots_.back());
@@ -446,6 +448,8 @@ Session* PrefixCache::reserve(const plan::SessionPlan& plan, std::string* err) {
   auto session = make_initial(plan, err);
   if (!session) return nullptr;
   session->set_store(store_);
+  session->set_divergence_table(&divergence_);
+  session->set_ckpt_value_stats(&ckpt_stats_);
   // Its use is a number no request's resume_assignment holds (history() matches those), the oldest of the slots.
   slots_.push_back({std::move(session), ++clock_, next_id_++, {}});
   reserved_ = slots_.back().id;
