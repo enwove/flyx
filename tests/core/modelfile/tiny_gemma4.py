@@ -49,6 +49,10 @@
     tiny_gemma4_hd512_f32.gguf, golden_gemma4_hd512_f32.json
                          the dense model in float32 with global heads of 512 as the dense and 26B-A4B checkpoints'
                          (one K/V head, v k's projection): the CUDA backend's kernels of their own for heads of 512
+    tiny_gemma4_hd512.gguf, golden_gemma4_hd512.json, tiny_gemma4_hd512_assistant/ (and .gguf), hf_gemma4_hd512/,
+    tiny_gemma4_hd512.flyx, tiny_gemma4_hd512_nvfp4.flyx
+                         the dense Q8_0 model with those heads of 512 and its assistant: the assistant's rounds on the
+                         CUDA kernels for heads of 512 every real Gemma 4's assistant drafts on
     tiny_gemma4_moe_hd512.gguf, golden_gemma4_moe_hd512.json
                          tiny_gemma4_moe.gguf's model with those heads of 512 (26B-A4B's)
     hf_gemma4_nvfp4/, tiny_gemma4_nvfp4.flyx

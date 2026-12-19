@@ -1868,7 +1868,11 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       const r = localRow(m), rel = j.kind === "dir" && m.path.length > j.path.length ? stripLeadSep(m.path.slice(j.path.length)) : m.file;
       return Object.assign(r, { sub: r.title === rel ? "" : rel });
     }).filter((r) => hit(r.title + " " + r.sub));
-    const folderMmproj = j ? j.models.filter((m) => m.kind === "mmproj" && hit(m.file + " " + (m.path || ""))) : [];
+    // A vision projector is offered beside a model that takes one (GET /v1/hub/dir's vision: its architecture's), as
+    // the Hub's files offer one: the model chosen, else any model here.
+    const chosen = allModels.find((m) => m.name === target);
+    const takesProjector = chosen ? chosen.vision !== false : !allModels.length || allModels.some((m) => m.vision !== false);
+    const folderMmproj = j && takesProjector ? j.models.filter((m) => m.kind === "mmproj" && hit(m.file + " " + (m.path || ""))) : [];
     const folderDrafters = j ? j.models.filter((m) => m.kind === "drafter" && hit(m.file + " " + (m.path || ""))) : [];
     const singleMmproj = j && j.kind === "file" && folderMmproj.length === 1 ? folderMmproj[0] : null;
     const singleDrafter = j && j.kind === "file" && folderDrafters.length === 1 ? folderDrafters[0] : null;
