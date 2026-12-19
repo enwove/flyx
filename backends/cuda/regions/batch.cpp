@@ -80,7 +80,7 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
     const float* a = b + gd.nv;
     const bool direct = ps.p->width == 0;  // plain decoding writes the next window and state in the pass
     const int next = direct ? kSlotNext : -1;
-    const GdnBufs& bf = sb.replay;
+    const GdnBufs bf = g.round_bufs(sb.replay);
     gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
              ps.rows, st);
     gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(v.L).tuning);

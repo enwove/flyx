@@ -3116,6 +3116,7 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
         mix(uint64_t(g.dk));
         mix(uint64_t(g.ck));
         mix(uint64_t(g.C()));
+        if (g.ssm) mix(0x53534d32ull);  // Mamba-2's state and window
         break;
       }
       case StatePart::sconv: {

@@ -38,6 +38,9 @@ inline double gelu_tanh(double v) {
   return 0.5 * v * (1.0 + std::tanh(kSqrt2OverPi * (v + 0.044715 * v * v * v)));
 }
 
+// Squared ReLU, a gateless expert's activation (flyx_moe_act FLYX_MOE_RELU2: Nemotron-H's).
+inline double relu2(double v) { return v < 0.0 ? 0.0 : v * v; }
+
 inline double quick_gelu(double v) { return v * sigmoid(1.702 * v); }
 
 inline double vact(double v, int kind) {

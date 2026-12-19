@@ -280,6 +280,7 @@ void run_shard_models() {
   test_moe_separate_gate_up();
   test_dspark();
   test_gemma4();
+  test_nemotron_h();
   test_prefill_shapes();
 }
 
@@ -309,6 +310,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "hc_prefill") == 0) filtered_test = test_hc_prefill_tma_mix;
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
     if (std::strcmp(argv[2], "gemma4") == 0) filtered_test = test_gemma4;
+    if (std::strcmp(argv[2], "nemotron_h") == 0) filtered_test = test_nemotron_h;
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
     if (std::strcmp(argv[2], "sampling") == 0) filtered_test = test_sampling_family;
@@ -325,7 +327,7 @@ int main(int argc, char** argv) {
                  "usage: cuda_op_test [--shard gemm|blocks|attention|models|gpt_oss|hybrid] "
                  "[--filter attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|hc|hc_prefill|gpt_oss|gemma4|moe_lora|prefill_shapes|sampling]\n");
+                 "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|hc|hc_prefill|gpt_oss|gemma4|nemotron_h|moe_lora|prefill_shapes|sampling]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -350,7 +352,8 @@ int main(int argc, char** argv) {
     // gpt_oss's takes the whole of it for its passes, QSA's prompt pass stages its output in 8 bits
     const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks_family &&
                        filtered_test != test_rel_attention && filtered_test != test_qsa_all &&
-                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
+                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss &&
+                       filtered_test != test_nemotron_h;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);

@@ -866,7 +866,7 @@ bool gdn_chunk_device() {
   return yes;
 }
 bool gdn_chunk_takes(const GdnDims& d) {
-  return d.dk == kDK && d.dv % kTakesDv == 0 && d.nk >= 1 && d.nv % d.nk == 0 && gdn_chunk_device();
+  return !d.ssm && d.dk == kDK && d.dv % kTakesDv == 0 && d.nk >= 1 && d.nv % d.nk == 0 && gdn_chunk_device();
 }
 int gdn_chunk_rows() { return 2 * kChunk; }
 
