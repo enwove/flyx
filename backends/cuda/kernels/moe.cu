@@ -1066,8 +1066,8 @@ __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, floa
                                       : situ_val(row[i], row[I + i], beta, linear_beta);
 }
 
-// The same rows -> mact's activation (kernels.cuh moe_act_base false: gpt-oss's, Gemma 4's GELU), pair r's expert
-// eidx[r] (its biases, where mact has them).
+// The same rows -> mact's activation (kernels.cuh moe_act_base false: gpt-oss's, Gemma 4's GELU, a gateless expert's
+// relu^2 of rows of up alone), pair r's expert eidx[r] (its biases, where mact has them).
 __global__ void k_moe_act_rows(const float* __restrict__ gu, int ld_gu, int I, MoeAct mact,
                                const int* __restrict__ eidx, float* __restrict__ out, int ld_out) {
   pdl_trigger();
@@ -1075,7 +1075,8 @@ __global__ void k_moe_act_rows(const float* __restrict__ gu, int ld_gu, int I, M
   const int r = blockIdx.y;
   if (i >= I) return;
   const float* row = gu + size_t(r) * ld_gu;
-  out[size_t(r) * ld_out + i] = moe_act_val(mact, row[i], row[I + i], mact.bias ? eidx[r] : 0, i, I);
+  const float u = mact.kind == FLYX_MOE_RELU2 ? 0.f : row[I + i];
+  out[size_t(r) * ld_out + i] = moe_act_val(mact, row[i], u, mact.bias ? eidx[r] : 0, i, I);
 }
 
 // Rows of float32 values as MXFP8 (ops/dtype/ref.h round_mxfp8, FLYX_ACT_MXFP8): per 32 values the exponent field of
@@ -1434,7 +1435,8 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-template <bool MINS>
+// RELU2: an expert with no gate, rows of up alone -> relu^2.
+template <bool MINS, bool RELU2>
 __global__ void __launch_bounds__(256)
     k_swiglu_moe_q8(const float* __restrict__ gu, int ld_gu, int I, int8_t* __restrict__ q8_a,
                     float* __restrict__ q8_d, float* __restrict__ q8_s) {
@@ -1451,7 +1453,7 @@ __global__ void __launch_bounds__(256)
     if (grp < units) {
       const size_t off = size_t(grp) * 32 + 4 * sub;
       const float* gs = gu + row_at + off;
-      const float* us = gs + I;
+      const float* us = RELU2 ? gs : gs + I;
       float4 g4, u4;
       if (aligned4) {
         g4 = *reinterpret_cast<const float4*>(gs);
@@ -1460,7 +1462,8 @@ __global__ void __launch_bounds__(256)
         g4 = make_float4(gs[0], gs[1], gs[2], gs[3]);
         u4 = make_float4(us[0], us[1], us[2], us[3]);
       }
-      v = make_float4(silu(g4.x) * u4.x, silu(g4.y) * u4.y, silu(g4.z) * u4.z, silu(g4.w) * u4.w);
+      if constexpr (RELU2) v = make_float4(relu2(g4.x), relu2(g4.y), relu2(g4.z), relu2(g4.w));
+      else v = make_float4(silu(g4.x) * u4.x, silu(g4.y) * u4.y, silu(g4.z) * u4.z, silu(g4.w) * u4.w);
     }
     float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
@@ -4179,10 +4182,16 @@ void check_bank(BankRange bank, const ExpertMat& weights, int rows, int k, const
     throw std::runtime_error("MoE bank requires grouped projection scratch for the entire tile");
 }
 
-void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st) {
+void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st,
+                   int act) {
   if (rows <= 0 || I <= 0) return;
   if (I % 32 != 0 || (mins && I % 128 != 0) || !sc.q8_a || !sc.q8_d || (mins && !sc.q8_s))
     throw std::runtime_error("swiglu_moe_q8: invalid dimensions or Q8 scratch");
+  if (act != FLYX_MOE_SWIGLU && act != FLYX_MOE_RELU2)
+    throw std::logic_error("swiglu_moe_q8: an activation other than SwiGLU or a gateless expert's");
+  const bool relu = act == FLYX_MOE_RELU2;
+  const auto kernel = mins ? (relu ? k_swiglu_moe_q8<true, true> : k_swiglu_moe_q8<true, false>)
+                           : (relu ? k_swiglu_moe_q8<false, true> : k_swiglu_moe_q8<false, false>);
   const int units = I >> 5;
   for (int at = 0; at < rows;) {
     const int count = std::min(rows - at, kMaxGridY);
@@ -4190,8 +4199,7 @@ void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch
     int8_t* a = sc.q8_a + size_t(at) * I;
     float* d = sc.q8_d + size_t(at) * units;
     float* s = sc.q8_s ? sc.q8_s + size_t(at) * units * 2 : nullptr;
-    if (mins) k_swiglu_moe_q8<true><<<count, 256, 0, st>>>(g, ld_gu, I, a, d, s);
-    else k_swiglu_moe_q8<false><<<count, 256, 0, st>>>(g, ld_gu, I, a, d, s);
+    kernel<<<count, 256, 0, st>>>(g, ld_gu, I, a, d, s);
     at += count;
   }
 }
@@ -4708,8 +4716,8 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
                              bf16* act_bf16, BankRange bank, int grouped_in) {
   if (!gt.group_base || gt.group_experts <= 0)
     throw std::logic_error("moe_bank_gate_up_grouped: missing ExpertGroupTable");
-  if (W_meta.N != 2 * I)
-    throw std::logic_error("moe_bank_gate_up_grouped: requires packed gate|up (N == 2*I)");
+  if (W_meta.N != 2 * I && (fuse_act || W_meta.N != I))
+    throw std::logic_error("moe_bank_gate_up_grouped: requires packed gate|up (N == 2*I), or unfused a gateless up");
   if (bank.first > 0) throw std::logic_error("moe_bank_gate_up_grouped: bank.first must be <= 0");
   // gate|up biases by the layer's experts: the ids of a bank of all of them (a gather's copies are slots)
   if (mact.bias && bank.first >= 0)

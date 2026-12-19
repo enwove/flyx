@@ -287,7 +287,8 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       gn.dims.gdn_conv = g.conv;
       ModelTreeBuilder::add_dense_weights(gn, lp + " gdn dense",
                         node_bytes(d, {g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias,
-                                       g.out_norm.w},
+                                       g.out_norm.w, g.rule == FLYX_GDN_RULE_SSM ? g.conv_b : -1,
+                                       g.rule == FLYX_GDN_RULE_SSM ? g.D : -1},
                                    spec.mixers[i]));
       gn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(gn));
@@ -321,6 +322,10 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       throw std::invalid_argument("decoder tree: layer " + lp + "'s mixer is neither attention nor GDN");
     }
 
+    if (spec.ffns[i] < 0) {  // a mixer alone (Nemotron-H's before an attention)
+      body.children.push_back(std::move(layer));
+      continue;
+    }
     const flyx_block& fb = d.blocks[spec.ffns[i]];
     if (fb.kind == FLYX_BLOCK_MLP) {
       const auto& f = fb.mlp;

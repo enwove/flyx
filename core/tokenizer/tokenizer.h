@@ -45,7 +45,7 @@ using interfaces::TextSpan;
 //              of newlines cut from the rest, nothing else split: Gemma 4's tokenizer splits nothing, but no token
 //              of its vocabulary mixes a newline with other text (load refuses a vocabulary with one), so no merge
 //              joins a piece to the next and the pieces merge as the whole text would
-enum class Pretokenizer { kQwen35, kQwen2, kMiniCPM5, kInkling2, kGemma4 };
+enum class Pretokenizer { kQwen35, kQwen2, kMiniCPM5, kInkling2, kTekken, kGemma4 };
 
 class Tokenizer {
  public:

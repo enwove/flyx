@@ -11,6 +11,7 @@
 #include "models/gemma4/gemma4.h"
 #include "models/gguf.h"
 #include "models/gpt_oss/gpt_oss.h"
+#include "models/nemotron_h/nemotron_h.h"
 #include "models/inkling2/inkling2.h"
 #include "models/llama/llama.h"
 #include "models/muse_glimmer/muse_glimmer.h"
@@ -619,6 +620,7 @@ constexpr ArchEntry kArchitectures[] = {
     {"gpt-oss", gpt_oss::open, true, false, false, nullptr},
     {"gemma4", gemma4::open, true, false, false, nullptr},
     {"muse-glimmer", muse_glimmer::open, true, true, false, nullptr},
+    {"nemotron_h_moe", nemotron_h::open, true, false, false, nullptr},
 };
 
 // Other names a GGUF's general.architecture gives a model one of the entries above reads, as llama.cpp names a
