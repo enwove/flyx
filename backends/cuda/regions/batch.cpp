@@ -825,6 +825,7 @@ SharedRows::SharedRows(const BatchPass& round)
     : bp(round), stack(shared_stack(round.seq[0].s->m)), all(round.seq[0]) {
   all.rows = bp.rows;
   all.v = bp.v;
+  all.direct_expert_epoch = bp.direct_expert_epoch;
   all.strata = kStrataNone;
   all.batch = &bp;
   res.x_cur = bp.v.b.x;

@@ -2871,12 +2871,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         bp.rows_graph = rows_only;  // (the capture of the rows alone refuses a sequence's own launch: own_launch)
         uint64_t direct_expert_epoch = 0;
         bp.direct_expert_epoch = &direct_expert_epoch;
-        // (each sequence's pass names it too: its own node runs its drafter's experts, and SharedRows::all, which
-        // runs the stack's MoE blocks, is a copy of the first)
-        for (Pass& ps : bp.seq) ps.direct_expert_epoch = bp.direct_expert_epoch;
         const bool ok = capture_graph(B.st, record, &c.graph);
         bp.direct_expert_epoch = nullptr;
-        for (Pass& ps : bp.seq) ps.direct_expert_epoch = nullptr;
         const GraphSize size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         bp.rows_graph = false;
         // A pass of the rows that came to a sequence's own launch after all (a layer that is not fused, a kernel
