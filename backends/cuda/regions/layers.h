@@ -32,11 +32,34 @@ bool residual16(const Pass& ps);
 // The model's part of it, decided once (flyx_bmodel::res16): open_model reports it (-v).
 bool residual16_model(flyx_bmodel* m);
 inline bf16* x16_of(const RowView& v) { return reinterpret_cast<bf16*>(v.b.x); }
+// A view of sc shifted by row_offset rows of width K (matching kernels/common/launch.cu split_out_slice): lets a
+// per-sequence fused producer write its rows directly into its slice of the shared batch staging buffer before one
+// batched gemm_presplit across all sequences.
+inline Scratch slice_scratch(const Scratch& sc, int row_offset, int K, bool q8) {
+  Scratch out = sc;
+  if (row_offset <= 0) return out;
+  const size_t off = size_t(row_offset) * size_t(K);
+  if (q8) {
+    if (out.q8) out.q8 += off;
+    if (out.q8_scale) out.q8_scale += off / 32;
+    if (out.q8_sums) out.q8_sums += off / 16;
+    out.q8_round_cap = out.q8_round_cap > off ? out.q8_round_cap - off : 0;
+  } else {
+    if (out.planes) out.planes += off;
+    out.planes_rows = std::max(0, out.planes_rows - row_offset);
+  }
+  return out;
+}
+bool can_stage_lin(const Lin& w, int K, int R, const Launch& L);
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused);
 void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int N, int H, bool fused);
+void attn_in_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool fused);
+void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* q, float* out,
+                    float* part, const Launch& L, bool split_q8 = false);
+void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split);
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
-                         int ld_proj, float* q, float* out, float* part, const Launch& L);
+                         int ld_proj, float* q, float* out, float* part, const Launch& L, bool split_q8 = false);
 // add16 (the generic ops of a pass with a bf16 residual, residual16_pass): the down or out projection into h (H
 // wide), then added to x with the sum rounded once to bf16 (add_rows_bf16), as the fused producers add it.
 // branch (Gemma 4's MLP beside its experts): post_norm(down's output) written there, x read alone.  pli (Gemma 4's

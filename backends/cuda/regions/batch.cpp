@@ -1,11 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A round of several sequences: each sequence drafts on its own buffers; the target's layers run on
-// all the rows, the weights read once; what reads a sequence's own state (the gated delta nets' convolution and
-// recurrence, rotary and the K/V append, attention, choosing and accepting tokens, the commit, the drafters'
-// contexts) runs on its slice of the rows, from and into its own state.  The 1..16-row kernels give a row the same
-// bits whatever the other rows are, so every sequence gets what a round of its own gives it.  When fused, each
-// sequence's GDN mixer runs gdn_round straight into its slice of the shared presplit buffer before one output GEMM;
-// attention writes its slice to act before the shared output GEMM (same bits as the generic path).
+// A round of several sequences: each sequence drafts on its own buffers (or lockstep/grouped for MTP and DFlash2);
+// the target's stateless layers (embeddings, per-layer inputs, MLPs, GPU-resident/mapped MoE, head, and the
+// projections of GDN and attention) run on all the rows, the weights read once; what reads a sequence's own state
+// (the gated delta nets' convolution and recurrence, rotary and the K/V append, attention, choosing and accepting
+// tokens, the commit, the drafters' contexts) runs on its slice of the rows, from and into its own state.  The
+// 1..16-row kernels give a row the same bits whatever the other rows are, so every sequence gets what a round of its
+// own gives it (Gate 4).  When fused, each sequence's GDN mixer, attention, MTP attention, and DFlash2 grouped
+// convolutions stage directly into their slice of the shared presplit buffer before one batched output GEMM (same bits
+// as the generic path, Gate 2).
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
@@ -17,7 +19,12 @@ void embed_rows(const BatchPass& bp, const EmbedBlock& e) {
     const Pass& ps = bp.seq[i];
     build_rows(ps.s->P, ps.s->drafts, -1, v.b.tokens + bp.first[i], ps.rows, v.L.st);
   }
-  embed_tokens(e, v.b.tokens, v.b.x, bp.rows, v.L.st);
+  if (e.has_norm) {
+    embed_tokens(e, v.b.tokens, v.b.h, bp.rows, v.L.st);
+    rmsnorm(v.b.h, e.hidden, e.norm.w, e.norm.offset, e.norm.eps, v.b.x, e.hidden, bp.rows, e.hidden, v.L.st);
+  } else {
+    embed_tokens(e, v.b.tokens, v.b.x, bp.rows, v.L.st);
+  }
 }
 
 void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
@@ -86,46 +93,32 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
 
 void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
   const RowView& v = bp.v;
-  const int H = a.hidden, R = bp.rows, nh = a.nh, nkv = a.nkv, hd = a.hd, w = nh * hd;
+  const int R = bp.rows, nh = a.nh, hd = a.hd, w = nh * hd;
   const int ldu = bp.seq[0].s->m->need.lora;
-  cudaStream_t st = v.L.st;
-  if (a.lora) {  // the producer's float32 rows, which the adapters read (attn_layer)
-    norm_project_adapted(v, R, a.norm, a.w_in, a.n_in(), H, fused, a.lora, 3, ldu);
-    const int out[3] = {a.q_width(), nkv * hd, nkv * hd};  // q's covers the gate's rows (with one)
-    lora_in_end(v, a.lora, 3, out, v.b.h, H, H, R, ldu, v.L);
-  } else {
-    norm_and_project(v, R, a.norm, a.w_in, a.n_in(), H, fused);
-  }
+  attn_in_project(v, a, R, ldu, fused);
+  bool any_reads_copy = false;
+  for (const Pass& ps : bp.seq)
+    if (ps.reads_copy(ps.s->kv[size_t(a.kv)])) {
+      any_reads_copy = true;
+      break;
+    }
+  const bool split_q8 = fused && !a.lora && !any_reads_copy && a.w_out.q8_inputs() && hd % 32 == 0 &&
+                        can_stage_lin(a.w_out, w, R, v.L);
+  const bool split = (fused && !a.w_out.q8_inputs() && !a.lora) || split_q8;
   for (size_t i = 0; i < bp.seq.size(); ++i) {  // rotary, the K/V append and attention: each sequence's own
     const Pass& ps = bp.seq[i];
-    flyx_seq* s = ps.s;
-    const KvBuf& kb = s->kv[size_t(a.kv)];
     const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
     float* q = v.b.qbuf + size_t(bp.first[i]) * w;
-    attn_prep(proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
-              a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, ps.rows, s->P, kPosPosition, false, q, kb.ref(), st, 0,
-              nullptr, 0, a.mrope());
-    if (ps.reads_cache(kb)) {
-      s->stage_before(kb, 0, ps.rows, st);  // all its positions in host memory
-      attention(q, kb.staged(), nh, nkv, hd, ps.rows, true, 0, 1.f / std::sqrt(float(hd)), s->P,
-                a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part,
-                round_splits(hd, nkv), v.L);
+    float* out = split ? nullptr : v.b.act + size_t(bp.first[i]) * w;
+    Scratch sc;
+    Launch seq_L = v.L;
+    if (split) {
+      sc = slice_scratch(*v.L.scratch, bp.first[i], w, split_q8);
+      seq_L.scratch = &sc;
     }
-    if (ps.reads_copy(kb)) {
-      s->check_strata_rows(ps.rows);
-      // A copy in host memory through the copy ring, its chunks copied on the batch's stream.
-      const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
-      StrataChunks chunks;
-      if (chunked) s->copy_chunks(kb, s->P, ps.rows, st, &chunks);
-      attention_strata(q, kb.ref(), s->strata, nh, nkv, hd, ps.rows, 1.f / std::sqrt(float(hd)), s->P,
-                       a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part,
-                       kRoundSplits, v.L, ps.strata == kStrataBoth ? s->strata_from : 0, nullptr, nullptr, {},
-                       chunked ? &chunks : nullptr);
-    }
+    attn_round_seq(ps, a, proj, v.ld_proj, q, out, v.b.part, seq_L, split_q8);
   }
-  if (a.lora) lora_begin(v, a.lora.a_out, a.lora.rank, v.b.act, w, w, R, ldu, v.L);
-  gemm(v.b.act, w, a.w_out, H, w, v.b.x, H, R, true, v.L);
-  if (a.lora) lora_out_end(v, a.lora, FLYX_LIN_O, v.b.act, w, w, H, R, ldu, v.L);
+  attn_out_project(v, a, R, ldu, split);
 }
 
 // The head over all the rows; each sequence's penalties and choice on its rows.
@@ -136,6 +129,7 @@ void head_rows(const BatchPass& bp, const HeadBlock& h) {
   const int V = h.vocab;
   cudaStream_t st = v.L.st;
   head_logits(h, v, 0, bp.rows, m->opt.kernels, false, m->opt.fusion);
+  if (h.softcap > 0.f) softcap_rows(v.logits, V, V, bp.rows, h.softcap, st);
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;
@@ -162,10 +156,12 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
   const Launch& L = v.L;
 
   int max_w = 0;
+  bool any_kv_kq = false;
   for (size_t idx : members) {
     const Pass& ps = bp.seq[idx];
     build_rows(ps.s->P, nullptr, 0, ps.s->drafter.step.mtok, 1, st);  // mtok[0] = anchor
     max_w = std::max(max_w, ps.p->nodes[0].arg0);
+    if (ps.s->kv[size_t(a.kv)].kq) any_kv_kq = true;
   }
 
   std::vector<size_t> active;
@@ -186,15 +182,25 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
     }
     gemm(v.b.mcat, 2 * H, b.fc, H, 2 * H, v.b.mx, H, A, false, L);
     norm_project(v.b.mx, v.b.h, v.b.proj, v.ld_proj, A, a.norm, a.w_in, a.n_in(), H, L, fused);
+    const bool split_o_q8 = fused && !any_kv_kq && a.w_out.q8_inputs() && a.hd % 32 == 0 &&
+                            can_stage_lin(a.w_out, q_w, A, L);
+    const bool split_o = (fused && !a.w_out.q8_inputs() && q_w % 64 == 0) || split_o_q8;
     for (int j = 0; j < A; ++j) {
       flyx_seq* s = bp.seq[active[size_t(j)]].s;
       const KvBuf& kv = s->kv[size_t(a.kv)];
       const float* proj_j = v.b.proj + size_t(j) * v.ld_proj;
       float* q_j = v.b.qbuf + size_t(j) * q_w;
-      float* act_j = v.b.act + size_t(j) * q_w;
-      mtp_draft_attention(s, a, kv, i - 1, proj_j, v.ld_proj, q_j, act_j, v.b.part, L);
+      float* act_j = split_o ? nullptr : v.b.act + size_t(j) * q_w;
+      Scratch sc;
+      Launch seq_L = L;
+      if (split_o) {
+        sc = slice_scratch(*L.scratch, j, q_w, split_o_q8);
+        seq_L.scratch = &sc;
+      }
+      mtp_draft_attention(s, a, kv, i - 1, proj_j, v.ld_proj, q_j, act_j, v.b.part, seq_L, split_o_q8);
     }
-    gemm(v.b.act, q_w, a.w_out, H, q_w, v.b.mx, H, A, true, L);
+    if (split_o) gemm_presplit(a.w_out, H, q_w, v.b.mx, H, A, true, L);
+    else gemm(v.b.act, q_w, a.w_out, H, q_w, v.b.mx, H, A, true, L);
     mlp_body(v.b.mx, f, A, v.b.h, v.b.proj, v.ld_proj, v.b.act, v.ld_act, L, fused);
     rmsnorm(v.b.mx, H, b.norm.w, b.norm.offset, b.norm.eps, v.b.h, H, A, H, st);
     if (A >= 2) {
@@ -257,19 +263,62 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
       continue;
     }
     const int R = static_cast<int>(n) * B;
+    // Precompute which sequences share the batched draft head + selector hidden projection (nr >= 2: tensor-core rough
+    // head, bit-identical across 2..FLYX_MAX_ROWS rows; nr == 1 uses the 1-row float32 table kernel and stays solo) so
+    // the final layer's fused grouped_conv_add_rmsnorm can write and stage directly into their destination rows.
+    size_t batched[FLYX_MAX_ROWS];
+    int batch_off[FLYX_MAX_ROWS];
+    int batch_idx[FLYX_MAX_ROWS];
+    size_t n_batched = 0;
+    int total_nr = 0;
+    for (size_t g = 0; g < n; ++g) {
+      batch_idx[g] = -1;
+      const Pass& ps = bp.seq[members[off + g]];
+      const int nr = std::min(ps.p->nodes[0].arg0, B - 1);
+      if (nr >= 2 && total_nr + nr <= FLYX_MAX_ROWS) {
+        batch_idx[g] = static_cast<int>(n_batched);
+        batched[n_batched] = g;
+        batch_off[n_batched] = total_nr;
+        ++n_batched;
+        total_nr += nr;
+      }
+    }
+    const bool sel_presplit = fused && b.layers() > 0 && n_batched >= 2 && can_stage_lin(b.sel_hid, H, total_nr, L);
     for (size_t g = 0; g < n; ++g) {
       flyx_seq* s = bp.seq[members[off + g]].s;
       build_rows(s->P, nullptr, b.mask_token, df.dtok + g * B, B, st);
     }
     embed_block_rows(E, df.dtok, df.dh, df.dx, H, R, st);
+    bool final_norm_done = false;
     for (int j = 0; j < b.layers(); ++j) {
       const auto& l = block<DFlashLayer>(m, b.first_layer + j);
-      rmsnorm(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, df.dh, H, R, H, st);
-      gemm(df.dh, H, l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
-      for (size_t g = 0; g < n; ++g)
-        grouped_conv(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, l.attn_base, H, Tp, b.conv_group,
-                     df.dhc + g * B * H, H, B, false, st);
-      gemm(df.dhc, H, l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, R, false, L);
+      const bool norm_ready = fused && j > 0;
+      if (fused && can_stage_lin(l.attn_proj, H, R, L)) {
+        if (!norm_ready)
+          rmsnorm_split(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, R, H, L, l.attn_proj.q8_inputs(), df.dh);
+        gemm_presplit(l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
+      } else {
+        if (!norm_ready) rmsnorm(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, df.dh, H, R, H, st);
+        gemm(df.dh, H, l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
+      }
+      if (fused && can_stage_lin(l.w_qkv, H, R, L)) {
+        const bool q8 = l.w_qkv.q8_inputs();
+        for (size_t g = 0; g < n; ++g) {
+          Scratch sc = slice_scratch(*L.scratch, int(g * B), H, q8);
+          Launch seq_L = L;
+          seq_L.scratch = &sc;
+          grouped_conv_split(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, l.attn_base, H, Tp,
+                             b.conv_group, B, seq_L, q8);
+        }
+        gemm_presplit(l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, R, false, L);
+      } else {
+        for (size_t g = 0; g < n; ++g)
+          grouped_conv(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, l.attn_base, H, Tp, b.conv_group,
+                       df.dhc + g * B * H, H, B, false, st);
+        gemm(df.dhc, H, l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, R, false, L);
+      }
+      const bool split_o_q8 = fused && l.w_o.q8_inputs() && hd % 32 == 0 && can_stage_lin(l.w_o, nh * hd, R, L);
+      const bool split_o = (fused && !l.w_o.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
       for (size_t g = 0; g < n; ++g) {
         flyx_seq* s = bp.seq[members[off + g]].s;
         const KvBuf& kv = s->kv[size_t(b.kv)];
@@ -277,19 +326,58 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
         float* q_g = df.dq + g * B * nh * hd;
         attn_prep(df.dproj + g * B * df.ld_dproj, df.ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w,
                   l.q_norm.offset, l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, q_g, kvr, st);
-        attention(q_g, kvr, nh, nkv, hd, B, b.causal, b.causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr,
-                  0, df.dact + g * B * df.ld_dact, df.ld_dact, v.b.part, kRoundSplits, L, 0, b.window);
+        Scratch sc;
+        Launch seq_L = L;
+        if (split_o) {
+          sc = slice_scratch(*L.scratch, int(g * B), nh * hd, split_o_q8);
+          seq_L.scratch = &sc;
+        }
+        attention(q_g, kvr, nh, nkv, hd, B, b.causal, b.causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
+                  split_o ? nullptr : df.dact + g * B * df.ld_dact, df.ld_dact, v.b.part, kRoundSplits, seq_L, 0,
+                  b.window, nullptr, nullptr, FlashForms{}, split_o_q8);
       }
-      gemm(df.dact, df.ld_dact, l.w_o, H, nh * hd, df.dtmp, H, R, false, L);
-      for (size_t g = 0; g < n; ++g)
-        grouped_conv(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H,
-                     Tp, b.conv_group, df.dx + g * B * H, H, B, true, st);
-      rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, R, H, st);
-      gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
-      for (size_t g = 0; g < n; ++g)
-        grouped_conv(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, l.mlp_base, H, Tp, b.conv_group,
-                     df.dhc + g * B * H, H, B, false, st);
-      gemm(df.dhc, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, R, false, L);
+      if (split_o) gemm_presplit(l.w_o, H, nh * hd, df.dtmp, H, R, false, L);
+      else gemm(df.dact, df.ld_dact, l.w_o, H, nh * hd, df.dtmp, H, R, false, L);
+      if (fused) {
+        const bool stage_mlp_proj = can_stage_lin(l.mlp_proj, H, R, L);
+        const bool q8 = l.mlp_proj.q8_inputs();
+        for (size_t g = 0; g < n; ++g) {
+          Scratch sc;
+          Launch seq_L = L;
+          if (stage_mlp_proj) {
+            sc = slice_scratch(*L.scratch, int(g * B), H, q8);
+            seq_L.scratch = &sc;
+          }
+          grouped_conv_add_rmsnorm(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG,
+                                   l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group, df.dx + g * B * H, H, B,
+                                   l.post_norm.w, l.post_norm.offset, l.post_norm.eps, 0, B, df.dh + g * B * H, H,
+                                   seq_L, stage_mlp_proj, q8);
+        }
+        if (stage_mlp_proj) gemm_presplit(l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
+        else gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
+      } else {
+        for (size_t g = 0; g < n; ++g)
+          grouped_conv(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H,
+                       Tp, b.conv_group, df.dx + g * B * H, H, B, true, st);
+        rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, R, H, st);
+        gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
+      }
+      if (fused && can_stage_lin(l.w_gu, H, R, L)) {
+        const bool q8 = l.w_gu.q8_inputs();
+        for (size_t g = 0; g < n; ++g) {
+          Scratch sc = slice_scratch(*L.scratch, int(g * B), H, q8);
+          Launch seq_L = L;
+          seq_L.scratch = &sc;
+          grouped_conv_split(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, l.mlp_base, H, Tp, b.conv_group,
+                             B, seq_L, q8);
+        }
+        gemm_presplit(l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, R, false, L);
+      } else {
+        for (size_t g = 0; g < n; ++g)
+          grouped_conv(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, l.mlp_base, H, Tp, b.conv_group,
+                       df.dhc + g * B * H, H, B, false, st);
+        gemm(df.dhc, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, R, false, L);
+      }
       if (fused) {
         swiglu_split(df.dproj, df.ld_dproj, I, R, L, l.w_down.q8_inputs());
         gemm_presplit(l.w_down, H, I, df.dtmp, H, R, false, L);
@@ -297,38 +385,60 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
         swiglu(df.dproj, df.ld_dproj, I, df.dact, df.ld_dact, R, st);
         gemm(df.dact, df.ld_dact, l.w_down, H, I, df.dtmp, H, R, false, L);
       }
-      for (size_t g = 0; g < n; ++g)
-        grouped_conv(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H,
-                     Tp, b.conv_group, df.dx + g * B * H, H, B, true, st);
-    }
-    // Batch the draft head and selector hidden projection across all sequences in this group with nr >= 2
-    // (solo nr >= 2 uses the tensor-core rough head k_gemm_sign_cols/k_gemm_sign, bit-identical across
-    // 2..FLYX_MAX_ROWS rows; nr == 1 uses the float32 1-row table kernel and stays solo).
-    size_t batched[FLYX_MAX_ROWS];
-    int batch_off[FLYX_MAX_ROWS];
-    size_t n_batched = 0;
-    int total_nr = 0;
-    for (size_t g = 0; g < n; ++g) {
-      const Pass& ps = bp.seq[members[off + g]];
-      const int nr = std::min(ps.p->nodes[0].arg0, B - 1);
-      if (nr >= 2 && total_nr + nr <= FLYX_MAX_ROWS) {
-        batched[n_batched] = g;
-        batch_off[n_batched] = total_nr;
-        ++n_batched;
-        total_nr += nr;
+      if (fused && j + 1 < b.layers()) {
+        const auto& nl = block<DFlashLayer>(m, b.first_layer + j + 1);
+        const bool stage_next = can_stage_lin(nl.attn_proj, H, R, L);
+        const bool q8 = nl.attn_proj.q8_inputs();
+        for (size_t g = 0; g < n; ++g) {
+          Scratch sc;
+          Launch seq_L = L;
+          if (stage_next) {
+            sc = slice_scratch(*L.scratch, int(g * B), H, q8);
+            seq_L.scratch = &sc;
+          }
+          grouped_conv_add_rmsnorm(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG,
+                                   l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group, df.dx + g * B * H, H, B, nl.norm.w,
+                                   nl.norm.offset, nl.norm.eps, 0, B, df.dh + g * B * H, H, seq_L, stage_next, q8);
+        }
+      } else if (fused) {
+        final_norm_done = true;
+        const bool sel_q8 = sel_presplit && b.sel_hid.q8_inputs();
+        for (size_t g = 0; g < n; ++g) {
+          const Pass& ps = bp.seq[members[off + g]];
+          const int nr = std::min(ps.p->nodes[0].arg0, B - 1);
+          const int bi = n_batched >= 2 ? batch_idx[g] : -1;
+          float* norm_dst = bi >= 0 ? df.dh + size_t(batch_off[bi]) * H : ps.s->drafter.block.dflash.dh;
+          const bool stage_sel = bi >= 0 && sel_presplit;
+          Scratch sc;
+          Launch seq_L = L;
+          if (stage_sel) {
+            sc = slice_scratch(*L.scratch, batch_off[bi], H, sel_q8);
+            seq_L.scratch = &sc;
+          }
+          grouped_conv_add_rmsnorm(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG,
+                                   l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group, df.dx + g * B * H, H, B, b.norm.w,
+                                   b.norm.offset, b.norm.eps, 1, nr, norm_dst, H, seq_L, stage_sel, sel_q8);
+        }
+      } else {
+        for (size_t g = 0; g < n; ++g)
+          grouped_conv(df.dtmp + g * B * H, H, df.ddelta + g * B * 2 * TG + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H,
+                       Tp, b.conv_group, df.dx + g * B * H, H, B, true, st);
       }
     }
     if (n_batched >= 2) {
-      for (size_t bi = 0; bi < n_batched; ++bi) {
-        const size_t g = batched[bi];
-        const Pass& ps = bp.seq[members[off + g]];
-        const int nr = std::min(ps.p->nodes[0].arg0, B - 1);
-        rmsnorm(df.dx + (g * B + 1) * H, H, b.norm.w, b.norm.offset, b.norm.eps, df.dh + size_t(batch_off[bi]) * H, H,
-                nr, H, st);
+      if (!final_norm_done) {
+        for (size_t bi = 0; bi < n_batched; ++bi) {
+          const size_t g = batched[bi];
+          const Pass& ps = bp.seq[members[off + g]];
+          const int nr = std::min(ps.p->nodes[0].arg0, B - 1);
+          rmsnorm(df.dx + (g * B + 1) * H, H, b.norm.w, b.norm.offset, b.norm.eps, df.dh + size_t(batch_off[bi]) * H, H,
+                  nr, H, st);
+        }
       }
+      if (sel_presplit) gemm_presplit(b.sel_hid, b.sel_rank, H, df.hid, b.sel_rank, total_nr, false, L);
       draft_head_pick(head, df.dh, total_nr, b.sel_topk, df.cand, df.unary,
                       pick_scratch(bp.seq[members[off]].s, v.logits), L);
-      gemm(df.dh, H, b.sel_hid, b.sel_rank, H, df.hid, b.sel_rank, total_nr, false, L);
+      if (!sel_presplit) gemm(df.dh, H, b.sel_hid, b.sel_rank, H, df.hid, b.sel_rank, total_nr, false, L);
       for (size_t bi = 0; bi < n_batched; ++bi) {
         const size_t g = batched[bi];
         const Pass& ps = bp.seq[members[off + g]];
@@ -341,21 +451,14 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
       }
     }
     for (size_t g = 0; g < n; ++g) {
-      if (n_batched >= 2) {
-        bool done = false;
-        for (size_t bi = 0; bi < n_batched; ++bi)
-          if (batched[bi] == g) {
-            done = true;
-            break;
-          }
-        if (done) continue;
-      }
+      if (n_batched >= 2 && batch_idx[g] >= 0) continue;
       const Pass& ps = bp.seq[members[off + g]];
       flyx_seq* s = ps.s;
       const int width = ps.p->nodes[0].arg0;
       const int nr = std::min(width, B - 1);
       float* own_dh = s->drafter.block.dflash.dh;
-      rmsnorm(df.dx + (g * B + 1) * H, H, b.norm.w, b.norm.offset, b.norm.eps, own_dh, H, nr, H, st);
+      if (!final_norm_done)
+        rmsnorm(df.dx + (g * B + 1) * H, H, b.norm.w, b.norm.offset, b.norm.eps, own_dh, H, nr, H, st);
       draft_head_pick(head, own_dh, nr, b.sel_topk, s->cand, s->unary, s, L);
       gemm(own_dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
       selector_walk(s->P, s->cand, s->unary, b.sel_topk, s->hid, b.sel_rank, b.sel_pred, b.sel_succ, width, s->oracle,
@@ -413,17 +516,34 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
 
 bool batch_takes(const flyx_plan* p) {
   for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
-    if (p->nodes[k].kind != FLYX_NODE_RUN) continue;
+    const flyx_node& n = p->nodes[k];
+    if (n.kind == FLYX_NODE_TAP) {
+      if (n.arg1 == FLYX_TAP_HC_MEAN) return false;
+      continue;
+    }
+    if (n.kind == FLYX_NODE_CONTEXT || n.kind == FLYX_NODE_ACCEPT || n.kind == FLYX_NODE_COMMIT) continue;
+    if (n.kind != FLYX_NODE_RUN) return false;  // RES_RESET, RES_MIX, LOOP_PRELUDE, LOOP_NEXT, etc.
     const Block* b = p->block[k];
     if (const auto* a = std::get_if<AttnBlock>(b)) {
-      // what attn_rows runs: q|k|v from w_in and the q and k norms (no biases, no v of k's projection or v norm, no
-      // K/V read from another block's), rope_table's rotary (no factors of the block's own), 1 / sqrt(hd) as the
-      // scores' scale, every key (no window or sinks), o added straight to x (no norm after it)
-      if (a->qkv_b || a->o_b || a->sinks || a->window > 0 || a->rope || a->v_from_k || a->v_eps > 0.f ||
-          a->kv_shared || a->post_norm.w || a->scale != 1.f / std::sqrt(float(a->hd)))
+      if (a->body_only || a->index_state >= 0) return false;
+    } else if (const auto* g = std::get_if<GdnBlock>(b)) {
+      if (g->body_only) return false;
+    } else if (const auto* f = std::get_if<MlpBlock>(b)) {
+      if (f->body_only) return false;
+    } else if (const auto* e = std::get_if<MoeBlock>(b)) {
+      // Stateless GPU-resident or GPU-mapped MoE blocks are bit-identical across R = 1..FLYX_MAX_ROWS rows (Gate 4).
+      // Reject per-sequence state (HC body, ShortConv, AttnRes, loop control) and CPU/hybrid/pageable cold paths.
+      if (e->body_only || e->post_conv || e->sconv >= 0 || e->res_query || e->loop_rank > 0 ||
+          e->paged_any_cpu_compute || e->paged_any_pageable_cold)
         return false;
-    } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<GdnBlock>(*b) &&
-               !std::holds_alternative<MlpBlock>(*b) && !std::holds_alternative<HeadBlock>(*b)) {
+      if (!e->paged_groups.empty() && !e->paged_all_resident && p->m) {
+        if (const auto* cpu = p->m->cpu_dispatch()) {
+          const ColdWorkPlan plan = cpu->plan_work(ColdWorkItem{CpuWorkKind::cold_expert, e, 1, false});
+          if (!plan.supported || plan.run_cpu_path || plan.hand_to_hybrid) return false;
+        }
+      }
+    } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<PerLayerInputBlock>(*b) &&
+               !std::holds_alternative<HeadBlock>(*b)) {
       return false;
     }
   }
@@ -500,6 +620,11 @@ void run_batch(const BatchPass& bp) {
     if (n.kind == FLYX_NODE_RUN) {
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
         embed_rows(bp, *e);
+      } else if (const auto* q = std::get_if<PerLayerInputBlock>(b)) {
+        Pass all = bp.seq[0];  // row by row: every row at once
+        all.rows = bp.rows;
+        all.v = bp.v;
+        per_layer_input_layer(all, *q);
       } else if (const auto* g = std::get_if<GdnBlock>(b)) {
         gdn_rows(bp, *g, fused);
       } else if (const auto* a = std::get_if<AttnBlock>(b)) {
@@ -509,6 +634,12 @@ void run_batch(const BatchPass& bp) {
         all.rows = bp.rows;
         all.v = bp.v;
         mlp_layer(all, *f, fused);
+      } else if (const auto* me = std::get_if<MoeBlock>(b)) {
+        Pass all = bp.seq[0];  // stateless GPU-resident/mapped experts: every row at once
+        all.rows = bp.rows;
+        all.v = bp.v;
+        all.direct_expert_epoch = bp.direct_expert_epoch;
+        moe_layer(all, *me, fused);
       } else if (!n.arg0) {
         head_rows(bp, std::get<HeadBlock>(*b));
       }

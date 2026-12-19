@@ -700,6 +700,8 @@ struct BatchRounds {
     size_t share = 0;    // in each of its sequences' graph_held
     unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
     uint64_t restart_gen[FLYX_MAX_ROWS]{};    // each sequence's restart_gen at capture (BatchKey::seqs' order)
+    uint64_t gather_gen = 0;                  // m->opened_epoch at capture (paged weights relayout)
+    uint64_t expert_base_epoch = 0;           // non-zero when a direct paged group loop baked host group bases
   };
   cudaStream_t st = nullptr;
   SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
@@ -2183,10 +2185,13 @@ struct BatchPass {
   std::vector<int> first;  // each sequence's first row in the batch
   RowView v;               // all the rows
   int rows = 0;
+  uint64_t* direct_expert_epoch = nullptr;  // set during graph capture if any MoE layer baked direct group bases
 };
 void run_batch(const BatchPass& bp);
-// Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,
-// sinks or window, MLPs and the head (a sparse MoE, gpt-oss's attention: each sequence's round alone).  Checked before
+// Whether run_batch computes a plan's target nodes: embeddings, per-layer inputs, gated delta nets, non-indexed
+// attention (including biases, sinks, windows, custom rotary/scale, v_from_k, v_norm, kv_shared, post_norm), MLPs,
+// stateless GPU-resident/mapped MoE blocks, and the head.  Stateful blocks (QSA, RelAttn, HC, PLE, post_conv/AttnRes/
+// loop MoE) and CPU/hybrid/pageable cold-expert MoE fall back to serial per-sequence rounds.  Checked before
 // anything of the batch is queued.
 bool batch_takes(const flyx_plan* p);
 

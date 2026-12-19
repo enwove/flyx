@@ -1259,20 +1259,135 @@ void drafters_beside_scaled_embedding() {
   }
 }
 
-// Sessions' rounds launch together only on the attention attn_rows runs: a plain block's, not one that reads
-// another block's K/V (kv_shared), whose w_in holds q alone.
+// Sessions' rounds launch together on every block run_batch supports (full AttnBlock parity, PerLayerInputBlock,
+// stateless GPU-resident/mapped MoeBlock) and refuse stateful blocks, indexed attention, and CPU/hybrid/pageable MoE.
 void batched_attention() {
+  float dummy_f = 1.f;
+  double dummy_d = 1.0;
   AttnBlock a;
   a.hd = 64;
   a.scale = 0.125f;  // 1 / sqrt(hd)
   Block blk = a;
   flyx_plan p{};
-  p.nodes = {flyx_node{FLYX_NODE_RUN, 0, 0}};
+  p.nodes = {flyx_node{FLYX_NODE_RUN, 0, 0, 0}};
   p.block = {&blk};
   require(batch_takes(&p), "a plain attention block's rounds are batched");
   a.kv_shared = true;
+  a.v_from_k = true;
+  a.v_eps = 1e-6f;
+  a.qkv_b = &dummy_f;
+  a.o_b = &dummy_f;
+  a.sinks = &dummy_f;
+  a.window = 128;
+  a.rope = &dummy_d;
+  a.scale = 1.f;
+  a.post_norm.w = &dummy_f;
+  a.gate = true;
   blk = a;
-  require(!batch_takes(&p), "an attention block reading another's K/V is not batched");
+  require(batch_takes(&p), "attention with biases, sinks, window, custom rope/scale, v_from_k, v_norm, kv_shared, "
+                           "post_norm and gate is batched");
+  a.body_only = true;
+  blk = a;
+  require(!batch_takes(&p), "a body_only attention block is not batched");
+  a.body_only = false;
+  a.index_state = 0;
+  blk = a;
+  require(!batch_takes(&p), "a QSA indexed attention block is not batched");
+
+  blk = PerLayerInputBlock{};
+  require(batch_takes(&p), "a PerLayerInputBlock is batched");
+
+  {
+    GdnBlock g;
+    blk = g;
+    require(batch_takes(&p), "a plain GdnBlock is batched");
+    g.body_only = true;
+    blk = g;
+    require(!batch_takes(&p), "a body_only GdnBlock is not batched");
+  }
+  {
+    MlpBlock f;
+    blk = f;
+    require(batch_takes(&p), "a plain MlpBlock is batched");
+    f.body_only = true;
+    blk = f;
+    require(!batch_takes(&p), "a body_only MlpBlock is not batched");
+  }
+
+  // Stateless GPU-resident and GPU-mapped MoE blocks are batched; stateful or CPU/hybrid/pageable MoE blocks are not.
+  {
+    MoeBlock e;
+    e.n_experts = 8;
+    e.top_k = 2;
+    e.mlp = 0;
+    e.router_in = &dummy_f;
+    e.expert_scale = &dummy_f;
+    e.post_norm.w = &dummy_f;
+    e.out_norm.w = &dummy_f;
+    e.down_b = &dummy_f;
+    e.router_logit_b = &dummy_f;
+    e.shared_inter = 64;
+    blk = e;
+    require(batch_takes(&p), "a stateless resident MoeBlock (Gemma 4 / gpt-oss / shared expert) is batched");
+
+    auto check_moe_refused = [&](auto mutate, const char* msg) {
+      MoeBlock bad = e;
+      mutate(bad);
+      blk = bad;
+      require(!batch_takes(&p), msg);
+    };
+    check_moe_refused([](MoeBlock& x) { x.body_only = true; }, "a body_only MoeBlock is not batched");
+    check_moe_refused([&](MoeBlock& x) { x.post_conv = &dummy_f; }, "a MoeBlock with post_conv is not batched");
+    check_moe_refused([](MoeBlock& x) { x.sconv = 0; }, "a MoeBlock with sconv state is not batched");
+    check_moe_refused([&](MoeBlock& x) { x.res_query = &dummy_f; }, "a MoeBlock with AttnRes is not batched");
+    check_moe_refused([](MoeBlock& x) { x.loop_rank = 1; }, "a MoeBlock with loop control is not batched");
+    check_moe_refused([](MoeBlock& x) { x.paged_any_cpu_compute = true; },
+                      "a MoeBlock with CPU cold experts is not batched");
+    check_moe_refused([](MoeBlock& x) { x.paged_any_pageable_cold = true; },
+                      "a MoeBlock with pageable cold experts is not batched");
+
+    // Paged MoE with ColdWorkExecutor policy checks.
+    flyx_bmodel m;
+    m.cpu_execution = std::make_unique<CpuExecution>();
+    p.m = &m;
+    MoeBlock paged_moe = e;
+    paged_moe.paged_groups.resize(1);
+    paged_moe.paged_all_resident = true;
+    blk = paged_moe;
+    require(batch_takes(&p), "an all-resident paged MoeBlock is batched");
+    paged_moe.paged_all_resident = false;
+    blk = paged_moe;
+    const void* key = &std::get<MoeBlock>(blk);
+    // No policy/mechanics registered -> default plan_work has run_cpu_path=true -> refused.
+    require(!batch_takes(&p), "a non-all-resident paged MoeBlock without mapped policy is not batched");
+    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_reads_ram, 0});
+    require(batch_takes(&p), "a paged GPU-mapped MoeBlock (gpu_reads_ram) is batched");
+    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_and_cpu, 128});
+    require(!batch_takes(&p), "a paged hybrid MoeBlock (gpu_and_cpu) is not batched");
+    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::cpu, 255});
+    require(!batch_takes(&p), "a paged CPU MoeBlock (cpu) is not batched");
+    p.m = nullptr;
+  }
+
+  blk = RelAttnBlock{};
+  require(!batch_takes(&p), "a RelAttnBlock is not batched");
+  blk = HcBlock{};
+  require(!batch_takes(&p), "an HcBlock is not batched");
+  blk = PleBlock{};
+  require(!batch_takes(&p), "a PleBlock is not batched");
+
+  // Stateful target nodes and HC mean taps are not batched.
+  blk = EmbedBlock{};
+  for (int kind : {FLYX_NODE_RES_RESET, FLYX_NODE_RES_MIX, FLYX_NODE_LOOP_PRELUDE, FLYX_NODE_LOOP_NEXT}) {
+    p.nodes = {flyx_node{kind, 0, 0, 0}};
+    p.block = {nullptr};
+    require(!batch_takes(&p), "a stateful residual/loop target node is not batched");
+  }
+  p.nodes = {flyx_node{FLYX_NODE_TAP, 0, 0, FLYX_TAP_HC_MEAN}};
+  p.block = {&blk};
+  require(!batch_takes(&p), "a FLYX_TAP_HC_MEAN tap node is not batched");
+  p.nodes = {flyx_node{FLYX_NODE_TAP, 0, 0, 0}};
+  require(batch_takes(&p), "a plain tap node is batched");
 }
 
 // A staging slot's chunk of GGML-block rows (pack_rows, expert_mat) is at most the slot in the file too, so the core's

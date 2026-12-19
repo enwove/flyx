@@ -241,7 +241,7 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
 // gemm_presplit: safe in both short prefill passes and 1..FLYX_MAX_ROWS rounds (L.round_rows only alters >16-row wide
 // rounds in linear.cpp; L.scratch->q8 and the planes are dedicated per-launch staging buffers never overwritten by
 // MoE/GDN/attention).
-static bool can_stage_lin(const Lin& w, int K, int R, const Launch& L) {
+bool can_stage_lin(const Lin& w, int K, int R, const Launch& L) {
   if (!L.scratch || R <= 0 || R > FLYX_MAX_ROWS) return false;
   if (w.round.f32 || w.round.b16) return false;
   const size_t need = size_t(R) * size_t(K);
@@ -588,7 +588,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
 // written, then attention over what the sequence keeps of the cache (its low-bit copy, its gathered window, or all
 // of it).  out null: the result stays in the split scratch for a fused output projection (gemm_presplit).
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
-                         int ld_proj, float* q, float* out, float* part, const Launch& L) {
+                         int ld_proj, float* q, float* out, float* part, const Launch& L, bool split_q8) {
   auto& sd = s->drafter.step;
   const int nh = a.nh, nkv = a.nkv, hd = a.hd;
   const float* gate = a.gate ? proj + a.nh * a.hd : nullptr;
@@ -597,6 +597,7 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
             nullptr, 0, a.mrope());
   s->stage_before(kv, pos_offset, 1, L.st);
   if (kv.kq) {  // its copy of every position, the last ones exact
+    if (split_q8) throw std::logic_error("cuda: low-bit copy MTP attention does not stage 8-bit inputs");
     params_at(s->P, sd.P_window, pos_offset, L.st);
     attention_strata(q, kv.ref(), sd.mtp_strata, nh, nkv, hd, 1, 1.f / std::sqrt(float(hd)), sd.P_window, gate,
                      ld_proj, out, nh * hd, part, kRoundSplits, L, 0, nullptr, s->P);
@@ -609,10 +610,10 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
     Launch after = L;
     after.opt = &in_order;
     attention(q, sd.mtp_window, nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), sd.P_window, gate, ld_proj,
-              out, nh * hd, part, kRoundSplits, after, pos_offset);
+              out, nh * hd, part, kRoundSplits, after, pos_offset, 0, nullptr, nullptr, FlashForms{}, split_q8);
   } else {
     attention(q, kv.staged(), nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), s->P, gate, ld_proj, out, nh * hd,
-              part, kRoundSplits, L, pos_offset);
+              part, kRoundSplits, L, pos_offset, 0, nullptr, nullptr, FlashForms{}, split_q8);
   }
 }
 
@@ -629,7 +630,9 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
   const KvBuf& kv = s->kv[size_t(a.kv)];
   const RowBufs& own = s->own;
   const int H = a.hidden, nh = a.nh, hd = a.hd;
-  const bool split_o = fused && !a.w_out.q8_inputs() && (nh * hd) % 64 == 0;
+  const bool split_o_q8 = fused && !kv.kq && a.w_out.q8_inputs() && hd % 32 == 0 &&
+                          can_stage_lin(a.w_out, nh * hd, 1, L);
+  const bool split_o = (fused && !a.w_out.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
   const int K = std::min(ops::kMtpCands, head.vocab);
   cudaStream_t st = L.st;
   if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
@@ -660,7 +663,8 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
         gemm(own.x, H, a.w_in, a.n_in(), H, own.proj, s->ld_proj, 1, false, L);
       mres.x_staged = false;
       mres.x_staged_moe_q8 = false;
-      mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L);
+      mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L,
+                          split_o_q8);
       if (split_o) gemm_presplit(a.w_out, H, nh * hd, own.x, H, 1, false, L);
       else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.x, H, 1, false, L);
       if (fused) {
@@ -718,7 +722,8 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
                b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st);
     gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.mx, H, 1, false, L);
     norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
-    mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L);
+    mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L,
+                        split_o_q8);
     if (split_o) gemm_presplit(a.w_out, H, nh * hd, own.mx, H, 1, true, L);
     else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
     mlp_body(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
@@ -1547,6 +1552,74 @@ void flush_strata(const Pass& ps, const KvBuf& kb, int nkv, const KvRef& kv) {
 }
 }  // namespace
 
+void attn_in_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool fused) {
+  const int H = a.hidden, nkv = a.nkv, hd = a.hd;
+  if (a.lora) {
+    norm_project_adapted(rv, R, a.norm, a.w_in, a.n_in(), H, fused, a.lora, 3, ldu);
+    const int out[3] = {a.q_width(), nkv * hd, nkv * hd};  // q's covers the gate's rows (with one)
+    lora_in_end(rv, a.lora, 3, out, rv.b.h, H, H, R, ldu, rv.L);
+  } else {
+    norm_and_project(rv, R, a.norm, a.w_in, a.n_in(), H, fused);
+  }
+}
+
+void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* q, float* out,
+                    float* part, const Launch& L, bool split_q8) {
+  flyx_seq* s = ps.s;
+  const int nh = a.nh, nkv = a.nkv, hd = a.hd, R = ps.rows;
+  cudaStream_t st = L.st;
+  const KvBuf& kb = s->kv[size_t(a.kv)];
+  // A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B) preps q alone, over what its source layer wrote
+  // this pass: no K/V heads and no cache to write.
+  const KvRef kv_write = a.kv_shared ? KvRef{} : kb.ref();
+  attn_prep(proj, ld_proj, 0, a.q_width(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta,
+            a.rot, nh, a.kv_shared ? 0 : nkv, hd, R, s->P, kPosPosition, false, q, kv_write, st, 0, nullptr, 0,
+            a.mrope(ps.pos_3d), a.qkv_b, nullptr, a.v_eps, a.rope);
+  const float* gate = a.gate ? proj + nh * hd : nullptr;
+  if (ps.reads_cache(kb)) {
+    const bool direct = s->reads_direct(kb, R, true);
+    if (!direct) s->stage_before(kb, 0, R, st);
+    const KvRef kv = direct ? kb.ref() : kb.staged();
+    attention(q, kv, nh, nkv, hd, R, true, 0, a.scale, s->P, gate, ld_proj, out, nh * hd, part,
+              round_splits(hd, nkv), L, 0, a.window, nullptr, a.sinks, FlashForms{}, split_q8);
+    if (!direct) s->stage_after(kb, st);
+  }
+  if (ps.reads_copy(kb)) {
+    // the copy's attention takes none of these (alloc_state keeps such caches exact)
+    if (a.sinks || a.window || a.rope)
+      throw std::logic_error("cuda: the low-bit copy of an attention with sinks, a window or proportional rotary");
+    if (split_q8)
+      throw std::logic_error("cuda: low-bit copy attention does not stage 8-bit inputs");
+    s->check_strata_rows(R);
+    // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
+    const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
+    StrataChunks chunks;
+    const int from = ps.strata == kStrataBoth ? s->strata_from : 0;
+    if (chunked) s->copy_chunks(kb, s->P, R, st, &chunks);
+    attention_strata(q, kb.ref(), s->strata, nh, nkv, hd, R, a.scale, s->P, gate, ld_proj, out, nh * hd, part,
+                     kRoundSplits, L, from, nullptr, nullptr, {}, chunked ? &chunks : nullptr);
+  }
+}
+
+void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split) {
+  const int H = a.hidden, w = a.nh * a.hd;
+  const Launch& L = rv.L;
+  if (a.lora) lora_begin(rv, a.lora.a_out, a.lora.rank, rv.b.act, w, w, R, ldu, L);
+  if (a.post_norm.w) {  // Gemma's: o's output (and bias) into h, free here, normed and added to x
+    // supported() refuses adapters on such a block at load, and a body (norm_add adds to x, which a body writes)
+    if (a.lora) throw std::logic_error("cuda: adapters on an attention block with a norm after o");
+    if (a.body_only) throw std::logic_error("cuda: an attention body (body_only) with a norm after o");
+    if (split) gemm_presplit(a.w_out, H, w, rv.b.h, H, R, false, L, a.o_b);
+    else gemm(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, L, a.o_b);
+    norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, L.st);
+  } else if (split) {  // the bias onto the residual after the GEMM's sums (in a Q8_0 pass, in its epilogue)
+    gemm_presplit(a.w_out, H, w, rv.b.x, H, R, !a.body_only, L, a.o_b);
+  } else {
+    gemm(rv.b.act, w, a.w_out, H, w, rv.b.x, H, R, !a.body_only, L, a.o_b);
+  }
+  if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, w, w, H, R, ldu, L);
+}
+
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
@@ -1582,14 +1655,11 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     if (!fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
     rmsnorm_split(x16_of(rv), H, a.norm.w, a.norm.offset, a.norm.eps, R, H, L, a.w_in.q8_inputs());
     gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
-  } else if (a.lora) {
-    norm_project_adapted(rv, R, a.norm, a.w_in, a.n_in(), H, fused, a.lora, 3, ldu);
-    const int out[3] = {a.q_width(), nkv * hd, nkv * hd};  // q's covers the gate's rows (with one)
-    lora_in_end(rv, a.lora, 3, out, rv.b.h, H, H, R, ldu, L);
-  } else if (fused && ps.res && ps.res->normed == &a) {  // the MoE before wrote the norm's 8-bit rows (moe_layer)
+  } else if (fused && ps.res && ps.res->normed == &a && !a.lora) {
+    // the MoE before wrote the norm's 8-bit rows (moe_layer)
     gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
   } else {
-    norm_and_project(rv, R, a.norm, a.w_in, a.n_in(), H, fused);
+    attn_in_project(rv, a, R, ldu, fused);
   }
   if (ps.res) ps.res->normed = nullptr;
   // A QSA indexer reads the input the projections read: a body's mixed rows (below), else the normed residual,
@@ -1600,10 +1670,20 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     norm_project(rv.b.x, rv.b.h, rv.b.index_proj, width, R, a.norm, a.index_in, width, H, L, fused);
   }
   const KvBuf& kb = s->kv[size_t(a.kv)];
+  const TreeRows* tree = tree_of(ps);
+  // Plain non-indexed rounds of up to FLYX_MAX_ROWS rows share the exact per-sequence round attention + output helper
+  // with batch.cpp's attn_rows(), keeping solo and batched decode bit-identical (Gate 4).
+  if (ps.round && !tree && a.index_state < 0 && !kb.qsa_host() && R <= FLYX_MAX_ROWS) {
+    const bool split_q8 = fused && !a.lora && !ps.reads_copy(kb) && a.w_out.q8_inputs() && hd % 32 == 0 &&
+                          can_stage_lin(a.w_out, nh * hd, R, L);
+    const bool split = (fused && !a.w_out.q8_inputs() && !a.lora) || split_q8;
+    attn_round_seq(ps, a, rv.b.proj, rv.ld_proj, rv.b.qbuf, split ? nullptr : rv.b.act, rv.b.part, L, split_q8);
+    attn_out_project(rv, a, R, ldu, split);
+    return;
+  }
   // A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B) preps q alone, over what its source layer wrote
   // this pass: no K/V heads and no cache to write (the bind gives it no k norm, bias or v norm either)
   KvRef kv = a.kv_shared ? KvRef{} : kb.ref();
-  const TreeRows* tree = tree_of(ps);
   const bool use_stage = !a.kv_shared && !tree && stage_strata(ps, kb, nkv, kv);
   // A QSA layer's K/V in host memory: the positions before a pass are there before its rows take their ring cells
   // (a round's rows before a prompt pass among them); a prompt pass's rows, final once written, go there after, by
@@ -1847,28 +1927,22 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       }
     }
   }
-  if (a.lora) lora_begin(rv, a.lora.a_out, a.lora.rank, rv.b.act, nh * hd, nh * hd, R, ldu, L);
   if (x16) {
+    if (a.lora) lora_begin(rv, a.lora.a_out, a.lora.rank, rv.b.act, nh * hd, nh * hd, R, ldu, L);
     if (a.o_b) throw std::logic_error("cuda: a bf16 residual's out projection with a bias");
     if (!split || !gemm_staged_bf16(a.w_out.q, a.w_out.s, a.w_out.rs, H, nh * hd, x16_of(rv), H, R, L, true))
       throw std::logic_error("cuda: a bf16 residual's out projection is a W4A4 GEMM");
-  } else if (a.post_norm.w) {  // Gemma's: o's output (and bias) into h, free here, normed and added to x
-    // supported() refuses adapters on such a block at load, and a body (norm_add adds to x, which a body writes)
-    if (a.lora) throw std::logic_error("cuda: adapters on an attention block with a norm after o");
-    if (a.body_only) throw std::logic_error("cuda: an attention body (body_only) with a norm after o");
-    if (split) gemm_presplit(a.w_out, H, nh * hd, rv.b.h, H, R, false, L, a.o_b);
-    else gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.h, H, R, false, L, a.o_b);
-    norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, st);
-  } else if (split) {  // the bias onto the residual after the GEMM's sums (in a Q8_0 pass, in its epilogue)
-    gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
-  } else if (residual16_pass(ps)) {  // fusion=0: as gemm_staged_bf16 adds it; h (H wide; qbuf in a pass) is free here
+    if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, nh * hd, nh * hd, H, R, ldu, L);
+  } else if (!a.post_norm.w && !split && residual16_pass(ps)) {
+    // fusion=0: as gemm_staged_bf16 adds it; h (H wide; qbuf in a pass) is free here
+    if (a.lora) lora_begin(rv, a.lora.a_out, a.lora.rank, rv.b.act, nh * hd, nh * hd, R, ldu, L);
     gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.h, H, R, false, L);
     add_rows_bf16(rv.b.x, H, rv.b.h, H, H, R, st);
     if (a.o_b) add_bias(rv.b.x, H, a.o_b, R, H, st);
+    if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, nh * hd, nh * hd, H, R, ldu, L);
   } else {
-    gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
+    attn_out_project(rv, a, R, ldu, split);
   }
-  if (a.lora) lora_out_end(rv, a.lora, FLYX_LIN_O, rv.b.act, nh * hd, nh * hd, H, R, ldu, L);
 }
 
 // Every layer's input of its own (Gemma 4's E2B / E4B): the tokens' table rows into pli, the embedded rows' projection

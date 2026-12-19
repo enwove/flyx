@@ -160,10 +160,10 @@ std::vector<int32_t> tokens_of(Engine& e, const std::vector<int32_t>& prompt, in
 }
 
 // Two sessions of one engine generating at once, their rounds launched together (launch_batch, as the scheduler
-// launches concurrent requests' rounds): each one's tokens, greedy, and how many rounds ran as a pair.
+// launches concurrent requests' rounds): each one's tokens, greedy or sampled, and how many rounds ran as a pair.
 std::pair<std::vector<int32_t>, std::vector<int32_t>> dual_batched(Engine& e, const std::vector<int32_t>& pa,
                                                                    const std::vector<int32_t>& pb, int n,
-                                                                   int* paired) {
+                                                                   int* paired, bool sampling = false) {
   Session sa(&e), sb(&e);
   std::string err;
   if (!sa.init(&err) || !sb.init(&err)) throw std::runtime_error("dual session init: " + err);
@@ -172,6 +172,7 @@ std::pair<std::vector<int32_t>, std::vector<int32_t>> dual_batched(Engine& e, co
   ra.prompt = pa, rb.prompt = pb;
   ra.max_new_tokens = rb.max_new_tokens = n;
   ra.ignore_eos = rb.ignore_eos = true;
+  if (sampling) ra.sampling = rb.sampling = {0.7f, 0.9f, 20, 123, 0.5f, 0.1f};
   Generation ga(&sa, ra, [&](std::string_view, const int32_t* ids, int cnt) {
     out_a.insert(out_a.end(), ids, ids + cnt);
     return true;
@@ -256,14 +257,14 @@ void one_session(Engine& e, Engine& fresh, const std::vector<int32_t>& prompt, c
         what + ": then the prompt with its last token edited, a fresh session's tokens");
 }
 
-// Two requests decoding at once, their rounds launched together (dual_batched; a backend may run each alone, as CUDA
-// does a model whose blocks are no batch's): the prompt and its reverse, each the tokens a fresh session of `plain`
-// gives it (e itself, or plain decoding's engine beside a drafter's).
-void two_sessions(Engine& e, Engine& plain, const std::vector<int32_t>& p, const std::string& what) {
+// Two requests decoding at once, their rounds launched together (dual_batched): the prompt and its reverse, each the
+// tokens a fresh session of `plain` gives it (e itself, or plain decoding's engine beside a drafter's).
+void two_sessions(Engine& e, Engine& plain, const std::vector<int32_t>& p, const std::string& what,
+                  bool sampling = false) {
   const std::vector<int32_t> q(p.rbegin(), p.rend());
   int paired = 0;
-  const auto [ta, tb] = dual_batched(e, p, q, 24, &paired);
-  check(paired > 0 && ta == tokens_of(plain, p, 24) && tb == tokens_of(plain, q, 24),
+  const auto [ta, tb] = dual_batched(e, p, q, 24, &paired, sampling);
+  check(paired > 0 && ta == tokens_of(plain, p, 24, sampling) && tb == tokens_of(plain, q, 24, sampling),
         what + ": two sessions' rounds launched together (" + std::to_string(paired) +
             " paired) give each session's own tokens");
 }
@@ -473,14 +474,13 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
     if (plain_mxfp8)
       check(tokens_of(*lookup_mxfp8, p, 24) == tokens_of(*plain_mxfp8, p, 24),
             "tiny gpt_oss, the experts' inputs in MXFP8: prompt lookup's rounds give plain decoding's tokens");
-    {  // two requests decoding at once (their rounds launched together: the backend runs each alone, gpt-oss's
-       // blocks being no batch's), each its own tokens, past the window's ring
-      std::vector<int32_t> q(p.rbegin(), p.rend());
-      int paired = 0;
-      const auto [ta, tb] = dual_batched(*plain, p, q, 24, &paired);
-      check(paired > 0 && ta == want && tb == tokens_of(*plain, q, 24),
-            "tiny gpt_oss: two sessions' rounds launched together (" + std::to_string(paired) +
-                " paired) give each session's own tokens");
+    {  // two requests decoding at once (truly batched in launch_batch: attention with biases/sinks/window + GPU MoE),
+       // each its own tokens, past the window's ring (greedy, sampled, bf16, MXFP8, and fusion=0)
+      two_sessions(*plain, *plain, p, "tiny gpt_oss");
+      two_sessions(*plain, *plain, p, "tiny gpt_oss (sampled)", true);
+      two_sessions(*plain_bf16, *plain_bf16, p, "tiny gpt_oss, bf16 inputs");
+      if (plain_mxfp8) two_sessions(*plain_mxfp8, *plain_mxfp8, p, "tiny gpt_oss, MXFP8 inputs");
+      if (unfused) two_sessions(*unfused, *plain, p, "tiny gpt_oss (fusion=0)");
     }
     if (plain_mxfp8_q8)
       check(tokens_of(*lookup_mxfp8_q8, p, 24) == tokens_of(*plain_mxfp8_q8, p, 24),
@@ -802,9 +802,11 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
     check(tokens_of(*lookup, p, 24, true) == tokens_of(*plain, p, 24, true),
           "tiny gemma4: prompt lookup preserves seeded sampling");
     two_sessions(*plain, *plain, p, "tiny gemma4");
+    two_sessions(*plain, *plain, p, "tiny gemma4 (sampled)", true);
     one_session(*plain, *plain, p, "tiny gemma4");
     if (unfused) {
       check(tokens_of(*unfused, p, 24) == want, "tiny gemma4: fusion=0 gives the fused kernels' tokens");
+      two_sessions(*unfused, *plain, p, "tiny gemma4 (fusion=0)");
       const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
       check(agree >= 20, "tiny gemma4: teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
                              " of 24 places (8-bit inputs)");
@@ -867,8 +869,11 @@ void gemma4_moe(const std::string& dir, const std::string& backend) {
     for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);
     const auto want = tokens_of(*m_plain, p, 24);
     check(tokens_of(*m_lookup, p, 24) == want, "tiny gemma4 MoE: prompt lookup's rounds give plain decoding's");
+    two_sessions(*m_plain, *m_plain, p, "tiny gemma4 MoE");
+    two_sessions(*m_plain, *m_plain, p, "tiny gemma4 MoE (sampled)", true);
     if (m_unfused) {
       check(tokens_of(*m_unfused, p, 24) == want, "tiny gemma4 MoE: fusion=0 gives the fused kernels' tokens");
+      two_sessions(*m_unfused, *m_plain, p, "tiny gemma4 MoE (fusion=0)");
       const int agree = forced_agreement(*m_plain, p, tokens_of(*m_ref, p, 24));
       check(agree >= 18, "tiny gemma4 MoE: teacher forced, the float64 backend's tokens at " +
                              std::to_string(agree) + " of 24 places (8-bit inputs)");
@@ -889,11 +894,12 @@ void gemma4_moe_nvfp4(const std::string& dir, const std::string& backend) {
     const auto want = item.at("tokens").get<std::vector<int32_t>>();
     if (backend == "cpu_ref") {
       check(same_tokens(tokens_of(*nv, p, int(want.size())), want), "tiny gemma4_moe_nvfp4: transformers' tokens");
-      continue;
+    } else {
+      const int agree = forced_agreement(*nv, p, want);
+      check(agree + 1 >= int(want.size()), "tiny gemma4_moe_nvfp4: transformers' tokens teacher forced, at " +
+                                           std::to_string(agree) + " of " + std::to_string(want.size()));
     }
-    const int agree = forced_agreement(*nv, p, want);
-    check(agree + 1 >= int(want.size()), "tiny gemma4_moe_nvfp4: transformers' tokens teacher forced, at " +
-                                         std::to_string(agree) + " of " + std::to_string(want.size()));
+    two_sessions(*nv, *nv, p, "tiny gemma4_moe_nvfp4");
   }
 }
 
@@ -1054,8 +1060,12 @@ void gemma4_e(const std::string& dir, const std::string& backend) {
     for (size_t i = 0; i < 2 * n; ++i) q.push_back(q[i % n]);  // the prompt three times over: lookup drafts
     const auto plain_q = tokens_of(*plain, q, 24);
     check(tokens_of(*lookup, q, 24) == plain_q, "tiny gemma4_e: prompt lookup's rounds give plain decoding's tokens");
-    if (unfused) check(tokens_of(*unfused, q, 24) == plain_q, "tiny gemma4_e: fusion=0 gives the fused kernels' tokens");
+    if (unfused) {
+      check(tokens_of(*unfused, q, 24) == plain_q, "tiny gemma4_e: fusion=0 gives the fused kernels' tokens");
+      two_sessions(*unfused, *plain, q, "tiny gemma4_e (fusion=0)");
+    }
     two_sessions(*plain, *plain, q, "tiny gemma4_e");
+    two_sessions(*plain, *plain, q, "tiny gemma4_e (sampled)", true);
     one_session(*plain, *plain, q, "tiny gemma4_e");
     const auto plain_p = tokens_of(*plain, p, 24);
     check(tokens_of(*mtp, p, 24) == plain_p, "tiny gemma4_e: its assistant's rounds give plain decoding's tokens");
@@ -1110,6 +1120,8 @@ void gemma4_head_dim_512(const std::string& dir, const std::string& backend) {
           const auto want = tokens_of(*plain, q, 24);
           check(tokens_of(*lookup, q, 24) == want, what + ": prompt lookup's rounds give plain decoding's tokens");
           check(tokens_of(*unfused, q, 24) == want, what + ": fusion=0 gives the fused kernels' tokens");
+          two_sessions(*plain, *plain, q, what);
+          two_sessions(*unfused, *plain, q, what + " (fusion=0)");
         }
       }
     }
@@ -1178,6 +1190,9 @@ void gemma4_placed(const std::string& dir) {
                 std::to_string(got.streamed_layers) + " streamed, " + std::to_string(got.host_expert_layers) +
                 " with experts on the host)");
       check(tokens(*placed) == want, what + (lookup ? ", prompt lookup's rounds" : "") + ": full residency's tokens");
+      if (!streamed_rule)
+        two_sessions(*placed, *resident, prompts[0],
+                     what + (lookup ? ", prompt lookup's rounds" : "") + " (batched mapped MoE)");
     }
   }
 }

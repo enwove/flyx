@@ -2381,6 +2381,7 @@ RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
   if (s.b.mx) s.b.mx += r * H;
   if (s.b.mhn) s.b.mhn += r * H;
   if (s.b.lora) s.b.lora += r * size_t(n.lora);
+  if (s.b.pli) s.b.pli += r * size_t(n.per_layer);
   s.logits += r * size_t(m->vocab);
   return s;
 }
@@ -2400,12 +2401,12 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   std::shared_lock residency(m->residency_mu);
   if (m->residency_failed) return fail("launch_batch: unusable weight residency");
   m->residency_barrier.store(nullptr);
-  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
-  // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
-  // models' rounds run one after the other, as do those of a block batch_takes refuses.
-  const bool serial = !m->batch || m->need.max_bank > 0 ||
-                      m->need.hc_streams > 0 || m->drafters.has(DrafterKind::kDSpark) || m->need.index_proj > 0 ||
-                      m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0 ||
+  // Offloaded models that need per-sequence CPU/hybrid/pageable cold experts or streamed dense weights submit on
+  // each sequence's stream, and run_batch has no QSA indexer, AttnRes bank, hyper-connections, DSpark or PLE:
+  // such models' rounds run one after the other, as do those of any plan batch_takes refuses.
+  const bool serial = !m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 ||
+                      m->drafters.has(DrafterKind::kDSpark) || m->need.index_proj > 0 || m->need.index_group ||
+                      m->need.ple_embed > 0 || m->paged_any_cpu_decode || m->paged_any_pageable_decode ||
                       m->paged_streamed_dense_decode || !batch_takes(plans[0]);
   // One by one, submit_round maps a load-time sequence's planes itself (phase 2, no paged weights) before its round.
   const bool maps_direct = serial && m->paged && m->paged->has_plan() && m->paged->plan_phase() == 2u &&
@@ -2482,6 +2483,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     bp.v.ld_feats = m->need.feats;
     bp.v.ld_ckv = m->need.ckv;
     bp.v.L = Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
+    bp.v.L.round_rows = true;
     BatchKey key;
     key.n = n;
     bool any_page_exact = false;
@@ -2520,11 +2522,16 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       run_batch(bp);
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
+    const uint64_t ggen = paged::has_paged_weights(m) ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
-    if (it != B.graphs.end()) {  // a member restarted since its capture (restart_gen): captured again, as its own rounds
-      bool restarted = false;
-      for (int i = 0; i < n; ++i) restarted = restarted || it->second.restart_gen[i] != seqs[ord[i]]->restart_gen;
-      if (restarted) {
+    if (it != B.graphs.end()) {
+      // A member restarted since its capture (restart_gen), or paged weights moved (gather_gen / expert_base_epoch):
+      // drop and capture again, as submit_round does for solo rounds.
+      bool stale = it->second.gather_gen != ggen ||
+                   (it->second.expert_base_epoch &&
+                    it->second.expert_base_epoch != m->expert_base_epoch.load(std::memory_order_relaxed));
+      for (int i = 0; i < n && !stale; ++i) stale = it->second.restart_gen[i] != seqs[ord[i]]->restart_gen;
+      if (stale) {
         bool synced = false;
         drop_batch_graph(B, it, &synced);
         it = B.graphs.end();
@@ -2543,7 +2550,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         cudaGraphExec_t exec = nullptr;
         std::vector<flyx_seq*> members;
         for (int i = 0; i < n; ++i) members.push_back(seqs[ord[i]]);
+        uint64_t direct_expert_epoch = 0;
+        bp.direct_expert_epoch = &direct_expert_epoch;
         const bool ok = capture_graph(B.st, record, &c.graph);
+        bp.direct_expert_epoch = nullptr;
         const GraphSize size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         // A share of what it takes in each sequence's room for graphs; no room: this batch without
         // (it comes kGraphWarmHits times more before the next capture).
@@ -2557,8 +2567,14 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           drop_batch_graph(B, victim, &synced);
         }
         if (room && instantiate(c, &exec)) {
-          it = B.graphs.emplace(key, BatchRounds::CachedGraph{exec, uint64_t(B.launched), share}).first;
-          for (int i = 0; i < n; ++i) it->second.restart_gen[i] = seqs[ord[i]]->restart_gen;
+          BatchRounds::CachedGraph cg;
+          cg.exec = exec;
+          cg.used = uint64_t(B.launched);
+          cg.share = share;
+          for (int i = 0; i < n; ++i) cg.restart_gen[i] = seqs[ord[i]]->restart_gen;
+          cg.gather_gen = ggen;
+          cg.expert_base_epoch = direct_expert_epoch;
+          it = B.graphs.emplace(key, cg).first;
           for (flyx_seq* s : members) {
             s->graph_held += share;
             note_graph(s, size);
