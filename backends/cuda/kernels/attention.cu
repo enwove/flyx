@@ -201,7 +201,8 @@ __global__ void __launch_bounds__(32 * kPrepPassWarps)
 // position + 1 keys), never by the rows it shares the launch with, so
 // verifying k rows gives each row the bits that decoding it alone gives.
 // window > 0: a row at position p sees only the keys j with |p - j| < window.
-// mma_from: a row of this many keys or more is attention_rows_mma's (head dim 512): it neither reads nor writes it.
+// mma_from: a row of this many active keys or more is attention_rows_mma's (head dim 512 or sliding window): it
+// neither reads nor writes it.
 // RT = 1 only for a tree round (its rows' round keys read from their ancestors' slots, tree_slot); RT = 4 has none of
 // that code.
 template <int HD, int RT>
@@ -225,16 +226,18 @@ __global__ void __launch_bounds__(128) k_attention(const float* q, const kv16* K
   for (int i = 0; i < RT; ++i) {
     const int p = base + (RT == 1 ? tree_depth(tree, r0 + i) : r0 + i), all = causal ? p + 1 : base + extra;
     const int first = window > 0 ? max(0, p - window + 1) : 0, total = window > 0 ? min(all, p + window) : all;
-    const int chunk = (total - first + splits - 1) / splits;
-    const bool own = window > 0 || all < mma_from;
+    const int len = max(0, total - first);
+    const int chunk = (len + splits - 1) / splits;
+    const bool own = i < nrows && len < mma_from;
     mine |= unsigned(own) << i;
     ks[i] = own ? min(total, first + split * chunk) : 0;
     ke[i] = own ? min(total, ks[i] + chunk) : 0;
-    if (i < nrows && ks[i] < ke[i]) {
+    if (own && ks[i] < ke[i]) {
       lo = min(lo, ks[i]);
       hi = max(hi, ke[i]);
     }
   }
+  if (!mine) return;
   const int orig_ks = ks[0], orig_ke = ke[0];
   if constexpr (RT == 1) {
     if (sw.state) {
@@ -688,7 +691,8 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
 template <bool TREE, bool SINKS>
 __global__ void k_attention_combine(const float* part, int nh, int hd, int splits, const float* gate, int ld_gate,
                                     Out out, int ld_out, const DevParams* P, int causal, int extra, int pos_add,
-                                    int from, const TreeRows* tree, const float* sinks, int short_per_head) {
+                                    int from, const TreeRows* tree, const float* sinks, int short_per_head,
+                                    int window) {
   pdl_trigger();
   constexpr int kFastSplits = 128;
   __shared__ float s_m[kFastSplits], s_l[kFastSplits], s_f[kFastSplits];
@@ -700,9 +704,12 @@ __global__ void k_attention_combine(const float* part, int nh, int hd, int split
   const int cores = min(splits, kAttnCoresSplits);
   int used = cores;
   if (from >= 0) {
-    const int at = TREE ? tree_depth(tree, r) : r;  // a tree's row: its depth's keys
-    const int total = causal ? P->position + pos_add + at + 1 : P->position + pos_add + extra;
-    used = total >= from ? attn_split_used(total, splits) : short_per_head ? cores : attn_split_used(total, cores);
+    const int p = P->position + pos_add + (TREE ? tree_depth(tree, r) : r);
+    const int all = causal ? p + 1 : P->position + pos_add + extra;
+    const int first = window > 0 ? max(0, p - window + 1) : 0;
+    const int end = window > 0 ? min(all, p + window) : all;
+    const int len = max(0, end - first);
+    used = len >= from ? attn_split_used(len, splits) : short_per_head ? cores : attn_split_used(len, cores);
   }
   pdl_wait();
   float L = 0.f, A = 0.f;
@@ -1008,10 +1015,13 @@ bool gqa_compiled(int hd, int g) {
 // per-head 10-20 us a layer, tensor cores 25-34; they cross near 16384 / nh keys (E2B's 8 heads over one KV head 2.3K,
 // 26B-A4B's 16 over 2 1.1K, 12B's 16 over 4 0.8K, 31B's 32 over 4 0.55K).  The layer's: one for every round.
 int per_head_keys_512(int nh) { return std::max(1, 16384 / std::max(nh, 1)); }
+// Sliding-window layers (hd <= 256): below 512 active keys per-head k_attention beats k_attention_rows_mma
+// (narrow windows such as window = 128 stay on k_attention; long windows switch to k_attention_rows_mma at 512).
+constexpr int kSwaRowsMmaFrom = 512;
 }  // namespace
 
 int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd) {
-  if (nkv > 0 && nh % nkv == 0 && gqa_compiled(hd, nh / nkv)) return opt.rows_mma_from;
+  if (nkv > 0 && nh % nkv == 0 && nh / nkv <= 8 && gqa_compiled(hd, nh / nkv)) return opt.rows_mma_from;
   return hd > 256 ? std::min(opt.rows_mma_from, per_head_keys_512(nh)) : 0;
 }
 
@@ -1069,18 +1079,24 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   dim3 grid(nh, std::min(splits, kAttnCoresSplits), ceil_div(rows, rt));
   const kv16* Kc = static_cast<const kv16*>(kv.k);
   const kv16* Vc = static_cast<const kv16*>(kv.v);
-  // A window (a drafter's, binary16 cache) takes the per-head kernel: its rows' keys start anywhere.  A row of `from`
-  // keys or more takes the tensor-core kernel (binary16 and FP8 caches), the others the float32 ones: by its own
-  // position, so decoding it alone and verifying it with others take the same kernel.  Both launch; each skips the
-  // other's rows.  FP8 caches take only the shapes the grouped kernel has (kv_fp8_supported).
+  // A row of `from` active keys or more takes the tensor-core kernel (binary16 and FP8 caches; sliding-window
+  // layers at head dim <= 256 switch at min(rows_mma_from, 512) active keys per row so narrow windows and short
+  // prompts stay on per-head k_attention while long windows run k_attention_rows_mma), the others the float32 ones:
+  // by its own active key count, so decoding it alone and verifying it with others take the same kernel.  Both launch
+  // only when from > 0 (and only when a row of the window can reach `from`); each skips the other's rows.  FP8 caches
+  // take only the shapes the grouped kernel has (kv_fp8_supported).
   int from = INT_MAX;
-  if (window == 0 && opts(L).rows_mma && opts(L).attention != kAttnPerHead) {
-    const int want = attention_rows_mma_from(opts(L), nh, nkv, hd);
-    if (attention_rows_mma(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits, L, pos_add, want,
-                           tree, sw))
+  if (opts(L).rows_mma && opts(L).attention != kAttnPerHead) {
+    const int want = (window > 0 && hd <= 256)
+                         ? (kv.fp8() ? 0 : std::min(opts(L).rows_mma_from, kSwaRowsMmaFrom))
+                         : attention_rows_mma_from(opts(L), nh, nkv, hd);
+    const bool swa_unreachable = window > 0 && (causal ? window : 2 * window - 1) < want;
+    if (!swa_unreachable &&
+        attention_rows_mma(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits, L, pos_add, want,
+                           tree, sw, window))
       from = want;
   }
-  bool short_per_head = false;  // rows below `from` on the per-head kernel (head dim 512)
+  bool short_per_head = false;  // rows below `from` on the per-head kernel (head dim 512 or sliding window)
   if (from > 0 && (window > 0 || !attention_gqa(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits,
                                                 st, pos_add, opts(L), from, tree, sw))) {
     short_per_head = true;
@@ -1111,7 +1127,7 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   auto combine = [&](auto tree_tag, auto sinks_tag) {
     launch_dependent(k_attention_combine<decltype(tree_tag)::value, decltype(sinks_tag)::value>, dim3(nh, rows),
                      dim3(hd), L, partial, nh, hd, splits, gate, ld_gate, o, ld_out, P, causal, extra, pos_add,
-                     used_from, tree, sinks, int(short_per_head));
+                     used_from, tree, sinks, int(short_per_head), window);
   };
   if (tree && sinks) combine(std::true_type{}, std::true_type{});
   else if (tree) combine(std::true_type{}, std::false_type{});

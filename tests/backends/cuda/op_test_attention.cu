@@ -331,8 +331,13 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
       }
   }
   // The rows of attention_rows_mma_from's keys or more on the tensor-core rows kernel (at head dim 512 from
-  // min(rows_mma_from, 16384 / nh) keys, one binary16 part of q and p), the others float32 sums over the keys
-  const bool tc_rows = window == 0 && ctx + rows >= attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  // min(rows_mma_from, 16384 / nh) keys, one binary16 part of q and p; sliding-window layers at head dim <= 256 from
+  // min(rows_mma_from, 512) active keys per row), the others float32 sums over the keys
+  const int swa_from = std::min(opts(TL).rows_mma_from, 512);
+  const int max_active = window > 0 ? std::min(ctx + rows, causal ? window : 2 * window - 1) : ctx + rows;
+  const bool tc_rows =
+      window > 0 ? (hd <= 256 ? max_active >= swa_from : max_active >= attention_rows_mma_from(opts(TL), nh, nkv, hd))
+                 : ctx + rows >= attention_rows_mma_from(opts(TL), nh, nkv, hd);
   expect("attention " + tag, down(dout, out.size()), out, rows_tolerance(tc_rows, 0, nh, nkv, hd, ctx));
   if (window > 0) {  // sliding-window ring buffer (KvRef::ring > 0): bit-identical to flat cache across ring wraps
     const int ring = window + rows + 7;
@@ -2128,6 +2133,346 @@ void test_attention_tree(int hd, int nh, int nkv, int ctx) {
     CK(cudaFree(dq));
   }
   for (void* p : std::initializer_list<void*>{dK, dV, dKr, dVr, P, dtree, part, part1, dout, d1}) CK(cudaFree(p));
+}
+
+namespace {
+
+// Sliding-window attention (k_attention_rows_mma for rounds R <= 16, k_flash_gqa EXT / k_flash_prefill_pipe for
+// prefill R = 100): verifies Gate 1 (vs float64 ops::attend_range / ops::attend_range_sink), ring-buffer wrap-around
+// bit-exactness (ring == window + 128 vs flat ring == 0), Gate 4 row-count independence (R = 1 vs R = 4, 8, 16),
+// per-head fallback (rows_mma = false), and prefill chunk invariance (splitting R = 100 across tile boundaries).
+void swa_case(int nh, int nkv, int hd, int window, int pos, bool sinks) {
+  constexpr int R_max = 100, R_round = 16;
+  const int ring = window + 128;
+  const int T = pos + R_max;
+  const int G = nh / nkv;
+  const int qw = nh * hd;
+  const double scale = 1.0 / std::sqrt(double(hd));
+  seed("attention_swa", nh, nkv, hd, window, pos, int(sinks));
+
+  Vec q = randv(size_t(R_max) * qw, 1.0);
+  Vec K = randv(size_t(T) * nkv * hd, 1.0), V = randv(size_t(T) * nkv * hd, 1.0);
+  for (double& x : q) x = double(float(x));
+  round_f16(K);
+  round_f16(V);
+  Vec sink = randv(size_t(nh), 2.0);
+  for (double& x : sink) x = double(float(x));
+
+  // Build ring cache [ring, nkv, hd] holding the last `ring` logical positions of [0, T).
+  // Since ring = window + 128 > window + R_max - 1, every row r in [0, R_max) sees its exact unoverwritten window.
+  const size_t kv_row = size_t(nkv) * hd;
+  Vec Kring(size_t(ring) * kv_row, 0.0), Vring(size_t(ring) * kv_row, 0.0);
+  for (int p = std::max(0, T - ring); p < T; ++p) {
+    const int cell = p % ring;
+    std::copy_n(&K[size_t(p) * kv_row], kv_row, &Kring[size_t(cell) * kv_row]);
+    std::copy_n(&V[size_t(p) * kv_row], kv_row, &Vring[size_t(cell) * kv_row]);
+  }
+
+  // Float64 reference for rows 0..15 (full round coverage) plus sampled rows across all tiles of R_max = 100
+  // (all 100 rows when work <= 2e8; rows 0..16, every 7th row, and 99 for window == 2048).
+  std::vector<int> ref_rows;
+  if (size_t(R_max) * size_t(nh) * size_t(window) * size_t(hd) <= 200000000ull) {
+    ref_rows.resize(R_max);
+    for (int r = 0; r < R_max; ++r) ref_rows[size_t(r)] = r;
+  } else {
+    for (int r = 0; r <= R_round; ++r) ref_rows.push_back(r);
+    for (int r = R_round + 7; r < R_max - 1; r += 7) ref_rows.push_back(r);
+    ref_rows.push_back(R_max - 1);
+  }
+  Vec want_ref(ref_rows.size() * qw);
+  for (size_t ri = 0; ri < ref_rows.size(); ++ri) {
+    const int r = ref_rows[ri], qpos = pos + r;
+    const int from = std::max(0, qpos + 1 - window);
+    for (int h = 0; h < nh; ++h) {
+      double* o = &want_ref[(ri * nh + h) * hd];
+      if (sinks)
+        ops::attend_range_sink(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, qpos + 1, nkv, hd, h / G,
+                               scale, sink[size_t(h)], o);
+      else
+        ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+    }
+  }
+  const Vec want16(want_ref.begin(), want_ref.begin() + ptrdiff_t(size_t(R_round) * qw));
+
+  kv16 *dK_flat = up_f16(K), *dV_flat = up_f16(V);
+  kv16 *dK_ring = up_f16(Kring), *dV_ring = up_f16(Vring);
+  float *dq = up(q), *ds = sinks ? up(sink) : nullptr;
+  float *dout_flat = dev<float>(size_t(R_max) * qw), *dout_ring = dev<float>(size_t(R_max) * qw);
+  float *dout_r1 = dev<float>(size_t(R_round) * qw);
+  float *dpart = dev<float>(attention_partial_floats(R_round, nh, hd, kRoundSplits));
+  DevParams* P = params(pos);
+  const KvRef kv_flat{dK_flat, dV_flat, nullptr, nullptr};
+  KvRef kv_ring{dK_ring, dV_ring, nullptr, nullptr};
+  kv_ring.ring = ring;
+
+  const std::string tag = "hd=" + std::to_string(hd) + " G=" + std::to_string(G) + " win=" + std::to_string(window) +
+                          " pos=" + std::to_string(pos) + (sinks ? " sinks" : "");
+  const int max_active = std::min(pos + R_round, window);
+  const bool any_mma = hd <= 256 && max_active >= std::min(opts(TL).rows_mma_from, 512);
+  const double round_tol = rows_tolerance(any_mma, 0, nh, nkv, hd, max_active);
+
+  // 1) Decode R = 1 row by row (rows 0..15) on both flat and ring caches (default crossover: k_attention below
+  //    512 active keys, k_attention_rows_mma at >= 512 active keys).
+  for (int r = 0; r < R_round; ++r) {
+    attention_split(dq + size_t(r) * qw, kv_flat, nh, nkv, hd, 1, true, 0, float(scale), P, nullptr, 0,
+                    dout_r1 + size_t(r) * qw, qw, dpart, kRoundSplits, TL, r, window, nullptr, SplitWindow{}, ds);
+  }
+  const Vec r1_flat = down(dout_r1, size_t(R_round) * qw);
+  for (int r = 0; r < R_round; ++r) {
+    attention_split(dq + size_t(r) * qw, kv_ring, nh, nkv, hd, 1, true, 0, float(scale), P, nullptr, 0,
+                    dout_r1 + size_t(r) * qw, qw, dpart, kRoundSplits, TL, r, window, nullptr, SplitWindow{}, ds);
+  }
+  const Vec r1_ring = down(dout_r1, size_t(R_round) * qw);
+  expect("swa R=1 flat vs f64 " + tag, r1_flat, want16, round_tol);
+  expect("swa R=1 ring == flat " + tag, r1_ring, r1_flat, 0.0);
+
+  // 2) Speculative round widths R in {4, 8, 16}: Gate 4 bit-identical to R = 1 on both flat and ring
+  //    (including rounds straddling the 512-key crossover within the same block).
+  for (int R : {4, 8, 16}) {
+    const size_t n = size_t(R) * qw;
+    const Vec r1_slice(r1_flat.begin(), r1_flat.begin() + ptrdiff_t(n));
+    attention_split(dq, kv_flat, nh, nkv, hd, R, true, 0, float(scale), P, nullptr, 0, dout_flat, qw, dpart,
+                    kRoundSplits, TL, 0, window, nullptr, SplitWindow{}, ds);
+    attention_split(dq, kv_ring, nh, nkv, hd, R, true, 0, float(scale), P, nullptr, 0, dout_ring, qw, dpart,
+                    kRoundSplits, TL, 0, window, nullptr, SplitWindow{}, ds);
+    expect("swa R=" + std::to_string(R) + " flat == R=1 " + tag, down(dout_flat, n), r1_slice, 0.0);
+    expect("swa R=" + std::to_string(R) + " ring == R=1 " + tag, down(dout_ring, n), r1_slice, 0.0);
+  }
+
+  // 2b) For narrow windows / short contexts below the 512 crossover, also explicitly exercise k_attention_rows_mma
+  //     via rows_mma_from = 0 (Gate 1 vs f64, ring == flat, and R=16 == R=1 bit-identical).
+  if (!any_mma && hd <= 256) {
+    KernelOptions o = opts(TL);
+    o.rows_mma_from = 0;
+    Launch Lm = TL;
+    Lm.opt = &o;
+    const double mma_tol = rows_tolerance(true, 0, nh, nkv, hd, max_active);
+    for (int r = 0; r < R_round; ++r) {
+      attention_split(dq + size_t(r) * qw, kv_flat, nh, nkv, hd, 1, true, 0, float(scale), P, nullptr, 0,
+                      dout_r1 + size_t(r) * qw, qw, dpart, kRoundSplits, Lm, r, window, nullptr, SplitWindow{}, ds);
+    }
+    const Vec mma_r1_flat = down(dout_r1, size_t(R_round) * qw);
+    attention_split(dq, kv_flat, nh, nkv, hd, R_round, true, 0, float(scale), P, nullptr, 0, dout_flat, qw, dpart,
+                    kRoundSplits, Lm, 0, window, nullptr, SplitWindow{}, ds);
+    attention_split(dq, kv_ring, nh, nkv, hd, R_round, true, 0, float(scale), P, nullptr, 0, dout_ring, qw, dpart,
+                    kRoundSplits, Lm, 0, window, nullptr, SplitWindow{}, ds);
+    expect("swa mma R=1 flat vs f64 " + tag, mma_r1_flat, want16, mma_tol);
+    expect("swa mma R=16 flat == R=1 " + tag, down(dout_flat, size_t(R_round) * qw), mma_r1_flat, 0.0);
+    expect("swa mma R=16 ring == R=1 " + tag, down(dout_ring, size_t(R_round) * qw), mma_r1_flat, 0.0);
+  }
+
+  // 3) Per-head float32 fallback (rows_mma = false) at R = 16 vs float64 and ring == flat.
+  {
+    KernelOptions o = opts(TL);
+    o.rows_mma = false;
+    Launch Lf = TL;
+    Lf.opt = &o;
+    attention_split(dq, kv_flat, nh, nkv, hd, R_round, true, 0, float(scale), P, nullptr, 0, dout_flat, qw, dpart,
+                    kRoundSplits, Lf, 0, window, nullptr, SplitWindow{}, ds);
+    attention_split(dq, kv_ring, nh, nkv, hd, R_round, true, 0, float(scale), P, nullptr, 0, dout_ring, qw, dpart,
+                    kRoundSplits, Lf, 0, window, nullptr, SplitWindow{}, ds);
+    const Vec got_f32 = down(dout_flat, size_t(R_round) * qw);
+    expect("swa R=16 per-head f32 vs f64 " + tag, got_f32, want16,
+           rows_tolerance(false, 0, nh, nkv, hd, std::min(pos + R_round, window)));
+    expect("swa R=16 per-head ring == flat " + tag, down(dout_ring, size_t(R_round) * qw), got_f32, 0.0);
+  }
+
+  // 4) Prefill R = 100 (k_flash_gqa EXT for hd=128/256 !sinks; k_flash_prefill_pipe for hd=64):
+  //    Gate 1 vs float64, ring == flat bit-identical, and chunk invariance across split boundaries.
+  {
+    const bool takes_flash = attention_flash_takes(kv_flat, hd, R_max, window, TL);
+    std::printf("  %-4s swa R=100 attention_flash_takes %s\n", takes_flash ? "ok" : "FAIL", tag.c_str());
+    g_fail += !takes_flash;
+    attention(dq, kv_flat, nh, nkv, hd, R_max, true, 0, float(scale), P, nullptr, 0, dout_flat, qw, nullptr, 0, TL, 0,
+              window, nullptr, ds);
+    attention(dq, kv_ring, nh, nkv, hd, R_max, true, 0, float(scale), P, nullptr, 0, dout_ring, qw, nullptr, 0, TL, 0,
+              window, nullptr, ds);
+    const Vec prefill_flat = down(dout_flat, size_t(R_max) * qw);
+    const Vec prefill_ring = down(dout_ring, size_t(R_max) * qw);
+    Vec got_sampled(ref_rows.size() * qw);
+    for (size_t ri = 0; ri < ref_rows.size(); ++ri) {
+      std::copy_n(prefill_flat.begin() + ptrdiff_t(size_t(ref_rows[ri]) * qw), qw,
+                  got_sampled.begin() + ptrdiff_t(ri * qw));
+    }
+    expect("swa R=100 prefill flat vs f64 " + tag, got_sampled, want_ref, 3e-3);
+    expect("swa R=100 prefill ring == flat " + tag, prefill_ring, prefill_flat, 0.0);
+
+    // Chunk invariance (numerics.md K): two passes via attention_flash with pos_add at warp/tile offsets,
+    // on both flat and ring caches, must match the single 100-row pass bit-for-bit.
+    float* dsplit = dev<float>(size_t(R_max) * qw);
+    for (bool use_ring : {false, true}) {
+      FlashWindow fw;
+      fw.sinks = ds;
+      fw.sliding = window;
+      fw.ring = use_ring ? ring : 0;
+      const KvRef& kv_use = use_ring ? kv_ring : kv_flat;
+      double worst = 0.0;
+      int worst_s = 0;
+      for (int s : {1, 7, 15, 16, 17, 37}) {
+        attention_flash(dq, kv_use, nh, nkv, hd, s, float(scale), P, nullptr, 0, dsplit, qw, TL, 0, fw);
+        attention_flash(dq + size_t(s) * qw, kv_use, nh, nkv, hd, R_max - s, float(scale), P, nullptr, 0,
+                        dsplit + size_t(s) * qw, qw, TL, s, fw);
+        const double err = relative_error(down(dsplit, size_t(R_max) * qw), prefill_flat);
+        if (err > worst) worst = err, worst_s = s;
+      }
+      const std::string what =
+          "swa R=100 prefill splits (" + std::string(use_ring ? "ring" : "flat") + "): same bits " + tag;
+      std::printf("  %-4s %-48s rel err %.2e (tol 0e+00)", worst == 0.0 ? "ok" : "FAIL", what.c_str(), worst);
+      if (worst != 0.0) std::printf(" (worst s=%d)", worst_s);
+      std::printf("\n");
+      if (worst != 0.0) ++g_fail;
+    }
+    CK(cudaFree(dsplit));
+  }
+
+  for (void* p : std::initializer_list<void*>{dK_flat, dV_flat, dK_ring, dV_ring, dq, ds, dout_flat, dout_ring, dout_r1,
+                                              dpart, P})
+    if (p) CK(cudaFree(p));
+}
+
+// Tree verification (TreeRows, 32 rows) with sliding window + ring wrap-around + optional sinks:
+// verifies Gate 1 vs float64 and Gate 4 (every tree row bit-identical to decoding its own path alone at R = 1).
+void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, bool force_mma = false) {
+  constexpr int rows = 32;
+  const int ring = window + 128;
+  const int T = pos + rows;
+  const int G = nh / nkv;
+  const int qw = nh * hd;
+  const double scale = 1.0 / std::sqrt(double(hd));
+  seed("attention_swa_tree", nh, nkv, hd, window, pos, int(sinks));
+
+  TreeRows t{};
+  t.n = rows;
+  int max_depth = 0;
+  for (int r = 1; r < rows; ++r) {
+    const int p = int(rng() % uint32_t(r));
+    t.depth[r] = t.depth[p] + 1;
+    max_depth = std::max(max_depth, int(t.depth[r]));
+    for (int d = 0; d < t.depth[r]; ++d) t.path[r][d] = t.path[p][d];
+    t.path[r][t.depth[r]] = static_cast<unsigned char>(r);
+  }
+
+  Vec q = randv(size_t(rows) * qw, 1.0);
+  Vec K = randv(size_t(T) * nkv * hd, 1.0), V = randv(size_t(T) * nkv * hd, 1.0);
+  for (double& x : q) x = double(float(x));
+  round_f16(K);
+  round_f16(V);
+  Vec sink = randv(size_t(nh), 2.0);
+  for (double& x : sink) x = double(float(x));
+
+  const size_t kv_row = size_t(nkv) * hd;
+  const size_t slot_bytes = kv_row * sizeof(kv16);
+  Vec Kring(size_t(ring) * kv_row, 0.0), Vring(size_t(ring) * kv_row, 0.0);
+  for (int p = std::max(0, T - ring); p < T; ++p) {
+    const int cell = p % ring;
+    std::copy_n(&K[size_t(p) * kv_row], kv_row, &Kring[size_t(cell) * kv_row]);
+    std::copy_n(&V[size_t(p) * kv_row], kv_row, &Vring[size_t(cell) * kv_row]);
+  }
+
+  // Float64 reference over each row's path keys within its sliding window.
+  Vec want(size_t(rows) * qw);
+  for (int r = 0; r < rows; ++r) {
+    const int qpos = pos + t.depth[r];
+    const int from = std::max(0, qpos + 1 - window);
+    const int len = qpos + 1 - from;
+    Vec Kr(size_t(len) * kv_row), Vr(size_t(len) * kv_row);
+    for (int j = 0; j < len; ++j) {
+      const int kpos = from + j;
+      const int src = kpos < pos ? kpos : pos + int(t.path[r][kpos - pos]);
+      std::copy_n(&K[size_t(src) * kv_row], kv_row, &Kr[size_t(j) * kv_row]);
+      std::copy_n(&V[size_t(src) * kv_row], kv_row, &Vr[size_t(j) * kv_row]);
+    }
+    for (int h = 0; h < nh; ++h) {
+      double* o = &want[(size_t(r) * nh + h) * hd];
+      if (sinks)
+        ops::attend_range_sink(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, len, nkv, hd, h / G, scale,
+                               sink[size_t(h)], o);
+      else
+        ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, len, nkv, hd, h / G, scale, o);
+    }
+  }
+
+  kv16 *dK = up_f16(Kring), *dV = up_f16(Vring), *dKr = up_f16(Kring), *dVr = up_f16(Vring);
+  float *dq = up(q), *ds = sinks ? up(sink) : nullptr;
+  float *dout = dev<float>(size_t(rows) * qw), *d1 = dev<float>(qw);
+  float *part = dev<float>(attention_partial_floats(rows, nh, hd, kRoundSplits));
+  float *part1 = dev<float>(attention_partial_floats(1, nh, hd, kRoundSplits));
+  DevParams* P = params(pos);
+  TreeRows* dtree = dev<TreeRows>(1);
+  CK(cudaMemcpy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  KvRef kv{dK, dV, nullptr, nullptr};
+  kv.ring = ring;
+  KvRef kvr{dKr, dVr, nullptr, nullptr};
+  kvr.ring = ring;
+
+  KernelOptions o = opts(TL);
+  if (force_mma) o.rows_mma_from = 0;
+  Launch LR = TL;
+  LR.opt = &o;
+  LR.round_rows = true;
+  attention(dq, kv, nh, nkv, hd, rows, true, 0, float(scale), P, nullptr, 0, dout, qw, part, kRoundSplits, LR, 0,
+            window, dtree, ds);
+  const Vec all = down(dout, size_t(rows) * qw);
+  const std::string tag = "hd=" + std::to_string(hd) + " G=" + std::to_string(G) + " win=" + std::to_string(window) +
+                          " pos=" + std::to_string(pos) + (sinks ? " sinks" : "") + (force_mma ? " mma" : "");
+  const int max_active = std::min(pos + max_depth + 1, window);
+  const bool any_mma = hd <= 256 && max_active >= std::min(o.rows_mma_from, 512);
+  expect("swa tree 32 rows vs f64 " + tag, all, want, rows_tolerance(any_mma, 0, nh, nkv, hd, max_active));
+
+  bool same = true;
+  for (int r = 0; r < rows; ++r) {
+    CK(cudaMemcpy(dKr, dK, size_t(ring) * slot_bytes, cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(dVr, dV, size_t(ring) * slot_bytes, cudaMemcpyDeviceToDevice));
+    for (int d = 0; d <= t.depth[r]; ++d) {
+      const int dst_slot = (pos + d) % ring;
+      const int src_slot = (pos + int(t.path[r][d])) % ring;
+      CK(cudaMemcpy(reinterpret_cast<char*>(dKr) + size_t(dst_slot) * slot_bytes,
+                    reinterpret_cast<char*>(dK) + size_t(src_slot) * slot_bytes, slot_bytes, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(reinterpret_cast<char*>(dVr) + size_t(dst_slot) * slot_bytes,
+                    reinterpret_cast<char*>(dV) + size_t(src_slot) * slot_bytes, slot_bytes, cudaMemcpyDeviceToDevice));
+    }
+    attention(dq + size_t(r) * qw, kvr, nh, nkv, hd, 1, true, 0, float(scale), P, nullptr, 0, d1, qw, part1,
+              kRoundSplits, LR, t.depth[r], window, nullptr, ds);
+    const Vec one = down(d1, qw);
+    same &= std::equal(one.begin(), one.end(), all.begin() + ptrdiff_t(size_t(r) * qw));
+  }
+  std::printf("  %-4s swa tree 32 rows == path alone R=1 %s\n", same ? "ok" : "FAIL", tag.c_str());
+  g_fail += !same;
+
+  for (void* p : std::initializer_list<void*>{dK, dV, dKr, dVr, dq, ds, dout, d1, part, part1, P, dtree})
+    if (p) CK(cudaFree(p));
+}
+
+}  // namespace
+
+void test_attention_swa() {
+  std::printf("sliding-window attention (grouped MMA + flash GQA EXT)\n");
+  // Muse Glimmer 1.5 SWA: hd=128, G=16 (32/2), window=128 and window=2048 across pos=0, window-10, ring+77,
+  // plus pos=504 (len=505..520 for R=16) straddling the 512-key k_attention / k_attention_rows_mma crossover.
+  for (int window : {128, 2048}) {
+    const int ring = window + 128;
+    for (int pos : {0, window - 10, ring + 77}) swa_case(32, 2, 128, window, pos, false);
+  }
+  swa_case(32, 2, 128, 2048, 504, false);
+  // Gemma 4 SWA: hd=256, G=4 (16/4) and G=8 (16/2), window=128 and window=2048 (including pos=504 crossover).
+  for (int nkv : {4, 2}) {
+    for (int pos : {0, 128 - 10, 128 + 128 + 77}) swa_case(16, nkv, 256, 128, pos, false);
+    for (int pos : {504, 2048 - 10, 2048 + 128 + 77}) swa_case(16, nkv, 256, 2048, pos, false);
+  }
+  // gpt-oss SWA: hd=64, G=8 (64/8), window=128, sinks=false and sinks=true.
+  for (bool sinks : {false, true}) {
+    for (int pos : {0, 128 - 10, 128 + 128 + 77}) swa_case(64, 8, 64, 128, pos, sinks);
+  }
+  // Minimum sliding window edge case (window = 1) with ring wrap-around.
+  swa_case(32, 2, 128, 1, 129 + 77, false);
+  // Tree verification (32 rows) with sliding window + ring wrap-around:
+  // window=2048 straddling the 512-key crossover at pos=509, plus window=128 on both default k_attention and
+  // forced rows_mma_from=0 (Muse Glimmer 1.5 G=16 and gpt-oss G=8+sinks).
+  swa_tree_case(32, 2, 128, 2048, 509, false, false);
+  swa_tree_case(32, 2, 128, 128, 256 + 77, false, false);
+  swa_tree_case(32, 2, 128, 128, 256 + 77, false, true);
+  swa_tree_case(64, 8, 64, 128, 256 + 77, true, false);
+  swa_tree_case(64, 8, 64, 128, 256 + 77, true, true);
 }
 
 }  // namespace flyx::optest

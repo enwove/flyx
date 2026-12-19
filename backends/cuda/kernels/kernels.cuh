@@ -1101,10 +1101,11 @@ bool attention_head_dim(int hd);
 // on the per-head kernel below them.
 bool attention_block_head_dim(int hd);
 // The keys from which attention_split runs a row on the tensor-core rows kernel (attention_rows_mma, where the options
-// turn it on; a row with a window takes the float32 kernels at every length), by the row's own key
-// count: rows_mma_from on the shapes the float32 grouped kernel takes; at head dim 512, which none takes,
-// min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross: attention.cu); 0 (every row) on the
-// others.
+// turn it on; sliding-window layers at head dim <= 256 switch at min(rows_mma_from, 512) active keys per row), by the
+// row's own active key count: rows_mma_from on the shapes the float32 grouped kernel takes with G <= 8; at head dim
+// 512, which none takes, min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross:
+// attention.cu); 0 (every row) on the others (including G = 16 at head dim 128, keeping k_attention_gqa<128, 16, 1>
+// for rows_attention=cores).
 int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an FP8 cache of this shape.
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
@@ -1528,11 +1529,13 @@ bool attention_flash(const float* q, const kv16* Kc, const kv16* Vc, int nh, int
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                      int pos_add = 0);
 // attention_split's partials on tensor cores (binary16 and FP8 caches; KernelOptions::rows_mma) for the rows of `from`
-// keys or more (the others' partials untouched): q and p as binary16 parts, the same splits; false (nothing launched):
-// a shape it does not take.
+// active keys or more (the others' partials untouched): q and p as binary16 parts, the same splits; window > 0 attends
+// to keys j with |p - j| < window, reading physical slots key % kv.ring when kv.ring > 0 (requires sink == 0); false
+// (nothing launched): a shape it does not take.
 bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra,
                         float scale, const DevParams* P, float* partial, int splits, const Launch& L, int pos_add,
-                        int from, const TreeRows* tree = nullptr, const SplitWindow& sw = SplitWindow{});
+                        int from, const TreeRows* tree = nullptr, const SplitWindow& sw = SplitWindow{},
+                        int window = 0);
 // A prefill's attention a window of keys at a time: the keys [k_lo, k_hi) of each row's (k_lo a multiple
 // of kFlashWindowAlign; kv need hold only those), carrying each (row, head)'s softmax state (its maximum, its four
 // lanes' sums, its deferred FP8 value-scale exponent bit-cast in slot 5 for grouped FP8 kernels, and its output,
@@ -1548,9 +1551,9 @@ struct FlashWindow {
   bool history = false;  // Every key in the window precedes the first query.
   const float* sinks = nullptr;  // [nh]: attention()'s sinks, joining the last window's denominators
   // A sliding window (attention()'s window, binary16 caches): a query at p attends to keys (p - sliding, p], held in
-  // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more).  The per-head kernels take it
-  // and sinks (k_flash_prefill_pipe for heads of 64 on binary16 caches, else k_flash_prefill's instance of their own),
-  // the grouped ones neither.
+  // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more).  Grouped binary16 prefill
+  // (k_flash_gqa EXT) takes sliding windows and rings without sinks at head dims 128 and 256 when nh % (4 * nkv) == 0;
+  // heads of 64 take k_flash_prefill_pipe; sinks and all other shapes take k_flash_prefill's EXT instance.
   int sliding = 0, ring = 0;
 };
 // forms: FlashForms, on binary16 caches and heads of 64 alone (attention_takes_forms).

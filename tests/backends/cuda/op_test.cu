@@ -20,6 +20,10 @@
 // The tests live a family a file (op_test_*.cu); main() runs them in this order.
 #include "tests/backends/cuda/op_test.cuh"
 
+namespace flyx::optest {
+void test_attention_swa();
+}  // namespace flyx::optest
+
 using namespace flyx::optest;
 
 namespace {
@@ -72,9 +76,11 @@ void test_attention_family() {
   test_attention(256, 64, 24, 4, 100, 2000, true, 1e7);  // the 27B's prefill chunk
   test_attention(128, 64, 48, 8, 9, 700, true, 1e6);     // G = 6 at head dim 128, rows not a multiple of two
   test_attention(128, 64, 64, 8, 16, 300, true, 1e6);    // G = 8
+  test_attention(128, 64, 32, 2, 100, 300, true, 1e6);   // G = 16 (Muse Glimmer 1.5 global: k_flash_gqa + rows_mma)
   test_attention(256, 64, 32, 4, 3, 300, true, 1e6);     // G = 8 at head dim 256
   // Sixteen query heads a KV head at head dim 128 (Muse Glimmer 1.5 30B's global layers: 32 over 2, NoPE):
-  // one row a block on the grouped kernel, 4 blocks of 4 heads on grouped flash prefill.
+  // attention_rows_mma from 0 keys by default (k_attention_gqa<128, 16, 1> under rows_attention=cores), 4 blocks of 4
+  // heads on grouped flash prefill.
   test_attention(128, 0, 32, 2, 16, 300, true, 5e5);
   test_attention(128, 0, 32, 2, 1, 1000, true, 5e5);
   test_attention(128, 0, 32, 2, 100, 200, true, 5e5);
@@ -113,6 +119,7 @@ void test_attention_family() {
   test_attention_fp8(256, 64, 24, 4, 70, 1000, 1e7);  // G = 6, rows in several tiles of 16, the last one short
   test_attention_fp8(256, 64, 24, 4, 17, 32, 1e7);  // 17 rows at 32: window [0, 16) ends in a 1-row tile
   test_attention_fp8(128, 64, 64, 8, 9, 300, 1e6);
+  test_attention_fp8(128, 64, 32, 2, 100, 300, 1e6);  // G = 16 at head dim 128: grouped flash + rows_mma
   test_attention_fp8(128, 64, 48, 8, 9, 700, 1e6);   // G = 6 at head dim 128: the grouped kernel, 3 heads a block
   test_attention_fp8(128, 0, 32, 2, 16, 300, 5e5);   // G = 16 at head dim 128 (Muse Glimmer 1.5 30B's global layers)
   test_attention_fp8(128, 0, 32, 2, 1, 1000, 5e5);
@@ -127,6 +134,7 @@ void test_attention_family() {
   test_attention_tree(128, 16, 2, 300);
   test_attention_tree(128, 16, 2, 8180);
   test_attention_tree(64, 16, 4, 1000);
+  test_attention_swa();
   std::printf("strata attention\n");
   test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile

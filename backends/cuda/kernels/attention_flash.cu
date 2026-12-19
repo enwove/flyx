@@ -841,17 +841,20 @@ constexpr bool flash_gqa_compiled(int cc) {
 template <int HD, int HB, bool FP8, bool History, bool Split, int CC>
 inline constexpr bool kFlashGqaCompiled = flash_gqa_compiled<HD, HB, FP8, History, Split>(CC);
 
-template <int HD, int HB, bool FP8, bool History = false, bool Split = false>
+template <int HD, int HB, bool FP8, bool History = false, bool Split = false, bool EXT = false>
 __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__ q, KvRef kv, int nh, int nkv,
                                                        int rows, float scale, const DevParams* P, int pos_add,
                                                        const float* __restrict__ gate, int ld_gate, Out out,
-                                                       int ld_out, FlashKeys win, FlashSplit split_k = {}) {
+                                                       int ld_out, std::conditional_t<EXT, FlashWindow, FlashKeys> win,
+                                                       FlashSplit split_k = {}) {
 #ifdef __CUDA_ARCH__
   if constexpr (!kFlashGqaCompiled<HD, HB, FP8, History, Split, __CUDA_ARCH__ / 10>) {
     __trap();
   } else {
 #endif
   static_assert(HD % 128 == 0, "gqa_swiz16 spans 8 16-byte chunks");
+  static_assert(!EXT || (!FP8 && !History && !Split),
+                "k_flash_gqa EXT supports binary16 non-history non-split sliding/ring prefill");
   pdl_trigger();
   constexpr int KT = kGqaKeys, LD = FP8 ? HD : HD + 8, NT = HD / 8, ST = KT / 8, KQ = HD / 16, QR = kGqaRows;
   constexpr int NBK = FP8 ? 0 : 2, NBV = FP8 ? 1 : 2;  // binary16 key and value tile buffers
@@ -897,8 +900,14 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
   const bool full_rows = History || Split || (wrow0 + QR <= rows);
   const int kend = base + last_row + 1;          // keys the block needs: [0, kend)
   const int kwin = History ? win.k_hi : min(kend, win.k_hi);  // this window's keys: [win.k_lo, kwin)
-  const int it0 = win.k_lo / KT, ntiles = (kwin + KT - 1) / KT;  // its tiles: [it0, ntiles)
-  auto load = [&](int buf, int k0) {  // past kwin: zeros
+  // EXT sliding window: start at the tile of KT keys (counted from position 0) holding the block's first row's
+  // first key, so a row's tiles do not depend on where its pass starts (numerics.md K); keys before kmin or at/past
+  // kwin are zero-filled and masked.
+  const int kmin = EXT && win.sliding ? max(win.k_lo, base + tile_first + 1 - win.sliding) : win.k_lo;
+  const int kfirst =
+      EXT && win.sliding ? max(win.k_lo, max(0, base + tile_first + 1 - win.sliding) / KT * KT) : win.k_lo;
+  const int it0 = kfirst / KT, ntiles = kwin > 0 ? (kwin + KT - 1) / KT : 0;  // its tiles: [it0, ntiles)
+  auto load = [&](int buf, int k0) {  // outside [kmin, kwin): zeros
     if constexpr (FP8) {
       for (int i = tid; i < 2 * KT * (HD / 16); i += 32 * HB) {
         const int v = i / (KT * (HD / 16)), r = (i / (HD / 16)) % KT, ch = i % (HD / 16), pos = k0 + r;
@@ -912,8 +921,9 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
     } else {
       for (int i = tid; i < KT * HD / 8; i += 32 * HB) {
         const int r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = k0 + r;
-        const bool ok = pos < kwin;
-        const size_t at = (size_t(ok ? pos : win.k_lo) * nkv + kvh) * HD + c;
+        const bool ok = (!EXT || pos >= kmin) && pos < kwin;
+        const int slot = ok ? (EXT && win.ring ? pos % win.ring : pos) : (EXT && win.ring ? 0 : win.k_lo);
+        const size_t at = (size_t(slot) * nkv + kvh) * HD + c;
         cp_async16(&Ks[buf][r][c], Kc + at, ok);
         cp_async16(&Vs[buf][r][c], Vc + at, ok);
       }
@@ -1034,7 +1044,9 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
             mma_f16(s[j + 1], qa[kq], b + 2);
           }
       }
-      const bool hist_tile = History || (full_rows && k0 + KT <= min(base + tile_first, kwin));
+      const bool hist_tile =
+          History || (full_rows && k0 + KT <= min(base + tile_first, kwin) &&
+                      (!EXT || !win.sliding || k0 > base + tile_last - win.sliding));
       float tile_vbig = 0.f;
       if constexpr (FP8) {
         if (hist_tile) {
@@ -1057,7 +1069,9 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
           for (int e = 0; e < 2; ++e) {
             const int key = k0 + j * 8 + 2 * t + e;
             float& v = s[j][2 * half + e];
-            v = (hist_tile || (row < rows && key <= qpos)) ? v * sl2 : -INFINITY;
+            const bool keep =
+                hist_tile || (row < rows && key <= qpos && (!EXT || !win.sliding || key > qpos - win.sliding));
+            v = keep ? (EXT ? __fmul_rn(v, sl2) : v * sl2) : -INFINITY;
             mx = fmaxf(mx, v);
           }
         // On long contexts the running maximum usually exceeds this tile in every lane.
@@ -1071,7 +1085,8 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
           alpha = mnew == -INFINITY ? 1.f : exp2f(m[half] - mnew);
         }
         m[half] = mnew;
-        l[half] *= alpha;  // Keep the multiplication beside the following sum to preserve its rounding.
+        if constexpr (EXT) l[half] = __fmul_rn(l[half], alpha);
+        else l[half] *= alpha;  // Keep the multiplication beside the following sum to preserve its rounding.
         float ocorr = 1.f;
         if constexpr (FP8) {
           int ve = ve_get(ve_pack, half);
@@ -1104,8 +1119,13 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
         if (__any_sync(0xffffffffu, oscale != 1.f)) {
 #pragma unroll
           for (int n = 0; n < NT; ++n) {
-            o[n][2 * half] *= oscale;
-            o[n][2 * half + 1] *= oscale;
+            if constexpr (EXT) {
+              o[n][2 * half] = __fmul_rn(o[n][2 * half], oscale);
+              o[n][2 * half + 1] = __fmul_rn(o[n][2 * half + 1], oscale);
+            } else {
+              o[n][2 * half] *= oscale;
+              o[n][2 * half + 1] *= oscale;
+            }
           }
         }
 #pragma unroll
@@ -1113,8 +1133,9 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = mnew == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
+            v = mnew == -INFINITY ? 0.f : exp2f(EXT ? __fsub_rn(v, mnew) : v - mnew);
+            if constexpr (EXT) l[half] = __fadd_rn(l[half], v);
+            else l[half] += v;
           }
       }
       if constexpr (FP8) {
@@ -1242,15 +1263,22 @@ __global__ void k_flash_gqa_combine(const float* __restrict__ partial, int nh, i
 }  // namespace
 
 // The grouped kernel with HB heads a block, G / HB blocks a KV head and row tile.
-template <int HD, int HB, bool FP8, bool History = false>
+template <int HD, int HB, bool FP8, bool History = false, bool EXT = false>
 void launch_flash_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, float scale, const DevParams* P,
                       int pos_add, const float* gate, int ld_gate, Out out, int ld_out, cudaStream_t st,
                       const FlashWindow& win) {
   constexpr size_t smem = gqa_smem<HD, FP8>();
-  static const bool attr = set_dynamic_smem(k_flash_gqa<HD, HB, FP8, History>, smem);
+  static const bool attr = set_dynamic_smem(k_flash_gqa<HD, HB, FP8, History, false, EXT>, smem);
   (void)attr;
-  k_flash_gqa<HD, HB, FP8, History><<<dim3(nkv, ceil_div(rows, kGqaRows), nh / nkv / HB), 32 * HB, smem, st>>>(
-      q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, flash_keys(win), FlashSplit{});
+  if constexpr (EXT) {
+    k_flash_gqa<HD, HB, FP8, History, false, true>
+        <<<dim3(nkv, ceil_div(rows, kGqaRows), nh / nkv / HB), 32 * HB, smem, st>>>(
+            q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win, FlashSplit{});
+  } else {
+    k_flash_gqa<HD, HB, FP8, History, false, false>
+        <<<dim3(nkv, ceil_div(rows, kGqaRows), nh / nkv / HB), 32 * HB, smem, st>>>(
+            q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, flash_keys(win), FlashSplit{});
+  }
 }
 
 bool attention_flash_gqa_split(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows,
@@ -1294,7 +1322,14 @@ void launch_flash_general(const float* q, KvRef kv, int nh, int nkv, int rows, f
                           const FlashWindow& win) {
   static const bool attr = set_dynamic_smem(k_flash_prefill<HD, FP8>, flash_smem<HD>());
   (void)attr;
-  if (win.sinks || win.sliding || win.ring) {  // the grouped kernels take none of them
+  if (win.sinks || win.sliding || win.ring) {
+    if constexpr (!FP8 && (HD == 256 || HD == 128)) {
+      if (!win.sinks && nkv > 0 && nh >= 4 * nkv && nh % (4 * nkv) == 0) {
+        launch_flash_gqa<HD, 4, false, false, true>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out,
+                                                    st, win);
+        return;
+      }
+    }
     static const bool ext_attr = set_dynamic_smem(k_flash_prefill<HD, FP8, true>, flash_smem<HD>());
     (void)ext_attr;
     k_flash_prefill<HD, FP8, true><<<dim3(nh, ceil_div(rows, 64)), 128, flash_smem<HD>(), st>>>(
@@ -1303,11 +1338,11 @@ void launch_flash_general(const float* q, KvRef kv, int nh, int nkv, int rows, f
   }
   if constexpr (HD == 256 || HD == 128) {
     // The query heads of a KV head together: Qwen3.5's 16 over 4 and Qwen3's 32 over 8 (G 4), Qwen3's 64 over 8
-    // (G 8: two blocks of 4), Muse Glimmer 1.5 30B's 32 over 2 at head dim 128 (G 16: four blocks of 4), the 27B's
-    // 24 over 4 (G 6: two blocks of 3, two blocks an SM; 21K tokens of its shape took 49.3 ms a layer against 51.9
-    // with one block of 6 and 54.8 with a block a head: cuda_bench flash 24 4).
+    // (G 8: two blocks of 4), Muse Glimmer 1.5 30B's 32 over 2 (G 16: four blocks of 4), the 27B's 24 over 4 (G 6:
+    // two blocks of 3, two blocks an SM; 21K tokens of its shape took 49.3 ms a layer against 51.9 with one block of
+    // 6 and 54.8 with a block a head: cuda_bench flash 24 4).
     // FP8 caches too (k_flash_prefill read and converted a tile once for every query head).
-    if (nh == 4 * nkv || nh == 8 * nkv || (HD == 128 && nh == 16 * nkv)) {
+    if (nkv > 0 && nh >= 4 * nkv && nh % (4 * nkv) == 0) {
       launch_flash_gqa<HD, 4, FP8>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, st, win);
       return;
     }
