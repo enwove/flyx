@@ -244,7 +244,7 @@ class Model : public interfaces::Model {
   std::vector<Drafter> passed_over_;  // choose_drafters': fallbacks past drafters_ (drafter_fallbacks)
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;
   std::vector<flyx_node> vision_nodes_;
-  bool kv_fp8_by_default_ = true;         // FP8 where a real model of the family showed no visible drop
+  bool kv_fp8_by_default_ = true;         // FP8 on every architecture whose global layers support FP8 K/V
   bool draft_trees_by_default_ = false;   // its tapped drafter drafts trees by default (drafts_trees_by_default)
   bool verify_scales_with_width_ = false; // sparse-MoE targets whose verify cost climbs steeply with verify width
 

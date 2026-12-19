@@ -89,7 +89,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
                     : "an FP8 KV cache needs head dim 256 or less with 1, 2 or 4 query heads per KV head, 6 at head "
-                      "dim 128 or 256, or 8 at head dim 64, 128 or 256 (binary16 K/V: --kv 16)");
+                      "dim 128 or 256, 8 at head dim 64, 128 or 256, or 16 at head dim 128 (binary16 K/V: --kv 16)");
   } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
     if (!attention_head_dim(r->hd) || r->nkv < 1 || r->nh % r->nkv || r->d_rel < 1 || r->conv < 2 || r->conv > 64)
       return no("rel_attn dimensions outside what the CUDA kernels take (head dim 32, 64, 128 or 256, conv 2..64)");

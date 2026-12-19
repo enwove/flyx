@@ -301,7 +301,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
     expect("V cache row by row: same bits " + tag, down_f16(dV1, kv_n), down_f16(dV, kv_n), 0);
   }
   expect("K cache " + tag, down_f16(dK, Kr.size()), Kr, 2e-3);
-  if (!rope_table(theta, rot)) {  // the rotary factors from rope_table (made once at load) give the pow's bits
+  if (rot > 0 && !rope_table(theta, rot)) {  // the rotary factors from rope_table (made once at load) give the pow's bits
     float* dq2 = dev<float>(q.size());
     kv16 *dK2 = up_f16(Kc), *dV2 = up_f16(Vc);
     rope_register(theta, rot);

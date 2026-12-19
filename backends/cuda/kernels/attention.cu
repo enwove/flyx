@@ -995,10 +995,12 @@ void launch_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal
 
 namespace {
 // The query heads a KV head has that the grouped kernel is compiled for: 1, 2 and 4 at every head dim; 6 (Qwen3.5's
-// 27B: 24 over 4) and 8 (Qwen3's 32B: 64 over 8; gpt-oss: 64 over 8 of 64 dims) at the head dims of real models.
+// 27B: 24 over 4), 8 (Qwen3's 32B: 64 over 8; gpt-oss: 64 over 8 of 64 dims) and 16 (Muse Glimmer 1.5 30B: 32 over 2
+// of 128 dims) at the head dims of real models.
 bool gqa_compiled(int hd, int g) {
   if (g == 1 || g == 2 || g == 4) return attention_head_dim(hd);
-  return (g == 6 && (hd == 128 || hd == 256)) || (g == 8 && (hd == 64 || hd == 128 || hd == 256));
+  return (g == 6 && (hd == 128 || hd == 256)) || (g == 8 && (hd == 64 || hd == 128 || hd == 256)) ||
+         (g == 16 && hd == 128);
 }
 // Head dim 512, which no float32 grouped kernel takes: a round's rows of fewer keys than this go to the per-head
 // kernel, which reads a row's keys once a query head, the others to the tensor-core one, which reads them once a KV
@@ -1041,7 +1043,7 @@ bool attention_gqa(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, 
   }
   FLYX_GQA(32, 1) FLYX_GQA(32, 2) FLYX_GQA(32, 4)
   FLYX_GQA(64, 1) FLYX_GQA(64, 2) FLYX_GQA(64, 4) FLYX_GQA(64, 8)
-  FLYX_GQA(128, 1) FLYX_GQA(128, 2) FLYX_GQA(128, 4) FLYX_GQA(128, 6) FLYX_GQA(128, 8)
+  FLYX_GQA(128, 1) FLYX_GQA(128, 2) FLYX_GQA(128, 4) FLYX_GQA(128, 6) FLYX_GQA(128, 8) FLYX_GQA(128, 16)
   FLYX_GQA(256, 1) FLYX_GQA(256, 2) FLYX_GQA(256, 4) FLYX_GQA(256, 6) FLYX_GQA(256, 8)
 #undef FLYX_GQA
   return false;

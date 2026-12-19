@@ -2053,15 +2053,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   opt_.max_ctx = target_ctx;
 
   // Resolve the cache precision once, before opening the model.
-  {
-    uint64_t weights = 0;
-    for (int i = 0; i < model_->desc().n_weights; ++i)
-      if (const auto* w = model_->desc().weights[i].t) weights += w->nbytes;
-    constexpr uint64_t kRoomyBytes = 32000000000ull;
-    roomy_ = device_.mem_free >= weights && device_.mem_free - weights >= kRoomyBytes;
-    if (opt_.kv == FLYX_KV_DEFAULT)
-      opt_.kv = roomy() || !model_->kv_fp8_by_default() ? FLYX_KV_16 : FLYX_KV_FP8;
-  }
+  if (opt_.kv == FLYX_KV_DEFAULT)
+    opt_.kv = model_->kv_fp8_by_default() ? FLYX_KV_FP8 : FLYX_KV_16;
 
   const auto* ple = interfaces::ple_table(file_);
   // The selected model, including its drafters, is fixed before backend open.

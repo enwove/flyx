@@ -73,6 +73,11 @@ void test_attention_family() {
   test_attention(128, 64, 48, 8, 9, 700, true, 1e6);     // G = 6 at head dim 128, rows not a multiple of two
   test_attention(128, 64, 64, 8, 16, 300, true, 1e6);    // G = 8
   test_attention(256, 64, 32, 4, 3, 300, true, 1e6);     // G = 8 at head dim 256
+  // Sixteen query heads a KV head at head dim 128 (Muse Glimmer 1.5 30B's global layers: 32 over 2, NoPE):
+  // one row a block on the grouped kernel, 4 blocks of 4 heads on grouped flash prefill.
+  test_attention(128, 0, 32, 2, 16, 300, true, 5e5);
+  test_attention(128, 0, 32, 2, 1, 1000, true, 5e5);
+  test_attention(128, 0, 32, 2, 100, 200, true, 5e5);
   // Qwen4's heads (16 over 2, 256 dims): a QSA prompt pass's dense rows on tensor cores, 1 to 16 of them
   for (int rows : {1, 2, 3, 7, 15, 16}) test_attention(256, 64, 16, 2, rows, 2048, true, 1e7);
   // Two query heads a KV head (Qwen3-0.6B, 1.7B): the per-head prefill kernel, a block a head, over several key tiles.
@@ -109,6 +114,9 @@ void test_attention_family() {
   test_attention_fp8(256, 64, 24, 4, 17, 32, 1e7);  // 17 rows at 32: window [0, 16) ends in a 1-row tile
   test_attention_fp8(128, 64, 64, 8, 9, 300, 1e6);
   test_attention_fp8(128, 64, 48, 8, 9, 700, 1e6);   // G = 6 at head dim 128: the grouped kernel, 3 heads a block
+  test_attention_fp8(128, 0, 32, 2, 16, 300, 5e5);   // G = 16 at head dim 128 (Muse Glimmer 1.5 30B's global layers)
+  test_attention_fp8(128, 0, 32, 2, 1, 1000, 5e5);
+  test_attention_fp8(128, 0, 32, 2, 100, 200, 5e5);
   test_attention_fp8(128, 64, 16, 8, 37, 300, 1e6);  // G = 2 at head dim 128 (Qwen3-0.6B, 1.7B): a block a head
   test_attention_fp8(256, 64, 8, 4, 37, 300, 1e7);   // G = 2 at head dim 256: a block a head
   test_attention_fp8(256, 64, 16, 2, 7, 2048, 1e7);  // Qwen4's heads, a few dense rows of a prompt pass

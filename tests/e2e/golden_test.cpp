@@ -3169,23 +3169,16 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   }
   int k = 0;
   std::string err;
-  {  // The K/V cache the caller does not choose: binary16 on a Llama (FP8 moves its next tokens visibly), on a gpt-oss
-     // (models/gpt_oss: until a real model's measures say FP8 costs nothing) and where the device has room for it
-     // (Engine::roomy: 32 GB left after the weights), else FP8
+  {  // The K/V cache the caller does not choose: FP8 on every architecture whose kernels support FP8 K/V
+     // (Model::kv_fp8_by_default), regardless of free GPU memory.
     EngineOptions o;
     o.backend = backend;
     o.max_ctx = 512;
     o.speculative = false;
     Engine e;
     check(e.load(model, o, &err), "default K/V cache: load: " + err);
-    const std::string arch = e.model_file().arch();
-    const bool llama = arch == "llama", oss = arch == "gpt-oss", roomy = e.roomy();
-    check(e.options().kv == (llama || oss || roomy ? FLYX_KV_16 : FLYX_KV_FP8),
-          std::string("default K/V cache: ") +
-              (llama   ? "binary16 on a Llama"
-               : oss   ? "binary16 on a gpt-oss"
-               : roomy ? "binary16 with room"
-                       : "FP8 on a Qwen3"));
+    check(e.model().kv_fp8_by_default() && e.options().kv == FLYX_KV_FP8,
+          "default K/V cache: FP8 on " + e.model_file().arch());
   }
   // A file held to its own plain decoding is held to it after a prompt's pass of more than 16 rows too, but where its
   // golden file says its passes round apart from its rounds ("own_through_passes": false: the tiny gpt-oss, whose
@@ -4762,6 +4755,7 @@ int main(int argc, char** argv) {
       EngineOptions hp_opt;
       hp_opt.backend = backend;
       hp_opt.backend_options = plain->options().backend_options;
+      hp_opt.kv = plain->options().kv;
       hp_opt.speculative = false;
       hp_opt.drafter = "none";
       hp_opt.max_ctx = 512;

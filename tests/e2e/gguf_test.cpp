@@ -447,6 +447,11 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
   const json golden = json::parse(f);
   auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
                                                                       .lookup = true});
+  {
+    auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
+    check(def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_FP8,
+          "tiny gpt_oss: default K/V cache resolves to FP8");
+  }
   auto plain_bf16 = engine(path, backend, {.activations = "bf16"});
   auto lookup_bf16 = engine(path, backend, {.speculative = true, .drafter = "none", .activations = "bf16",
                                             .lookup = true});
@@ -797,6 +802,11 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
   const json golden = json::parse(f);
   auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
                                                                       .lookup = true});
+  {
+    auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
+    check(!def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_16,
+          "tiny gemma4: default K/V cache stays binary16 (no head-dim-512 FP8 kernels yet)");
+  }
   std::unique_ptr<Engine> unfused, ref;
   if (backend != "cpu_ref") {
     unfused = engine(path, backend, {.options = "fusion=0"});
@@ -2540,6 +2550,11 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
   }
   auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
                                                                       .lookup = true});
+  {
+    auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
+    check(def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_FP8,
+          "tiny muse_glimmer: default K/V cache resolves to FP8");
+  }
   auto drafted = engine(path, backend, {.speculative = true, .drafter = "dflash2",
                                         .drafter_files = {dir + "/tiny_muse_glimmer_draft.gguf"}});
   {

@@ -138,7 +138,7 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
     projector = i;
   }
   trained_ctx_ = c.trained_ctx;
-  kv_fp8_by_default_ = false;  // binary16 K/V until a real model's measures say FP8 costs nothing
+  kv_fp8_by_default_ = true;  // sliding layers stay binary16; global layers use FP8 K/V (G=16 at hd=128)
   std::vector<Drafter> drafters;
   if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err, &passed_over_)) return false;
   drafters_reg_.validate_selected(file, drafters, target);
