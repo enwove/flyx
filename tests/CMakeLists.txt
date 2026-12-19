@@ -323,6 +323,9 @@ flyx_register_test(cold_expert_dot cold_dot_test)
 # The cold dots' instruction-set kernels against their scalar bits on every set this CPU has (cold_simd.h).
 flyx_add_unit_test(cold_simd_test backends/cuda/cold_simd_test.cpp flyx_cuda_cold_cpu NO_PCH)
 flyx_register_test(cold_simd cold_simd_test)
+# Q4_K 16-row panel SIMD kernels against float64 reference, scalar panel, and CUDA 32-stream oracle (q4k_panel.h).
+flyx_add_unit_test(q4k_panel_simd_test backends/cuda/q4k_panel_simd_test.cpp flyx_cuda_cold_cpu NO_PCH)
+flyx_register_test(q4k_panel_simd q4k_panel_simd_test)
 # cpu_gate_up_test was removed with the GPU-bits reproduction kernels in Gate 4 (its still-valid
 # assertions - the subnormal q8 truncation regression and float64 accuracy checks - moved into
 # cold_dot_test).

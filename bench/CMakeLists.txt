@@ -18,6 +18,8 @@ target_precompile_headers(kld REUSE_FROM flyx_test_pch)
 add_executable(resource_report resource/resource_report.cpp)  # a model's resource manifest walked on the CPU (JSON)
 target_link_libraries(resource_report PRIVATE flyx_core)
 target_precompile_headers(resource_report REUSE_FROM flyx_test_pch)
+add_executable(q4k_panel_bench microbench/q4k_panel_bench.cpp)  # CPU Q4_K 16-row panel SIMD vs un-repacked baselines
+target_link_libraries(q4k_panel_bench PRIVATE flyx_cuda_cold_cpu flyx_core)
 
 if(TARGET flyx_cuda_kernels)
   add_executable(cuda_bench microbench/cuda_bench.cu microbench/mlp_persistent.cu microbench/tune.cu

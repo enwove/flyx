@@ -358,14 +358,19 @@ target_precompile_headers(flyx_cli_objects REUSE_FROM flyx_app_support)
 set(FLYX_COLD_AVX2_SOURCES
     backends/cuda/runtime/offload/cold_dot_avx2.cpp
     backends/cuda/runtime/offload/cold_q8_avx2.cpp
-    backends/cuda/runtime/offload/cold_q8_avxvnni.cpp)
+    backends/cuda/runtime/offload/cold_q8_avxvnni.cpp
+    backends/cuda/runtime/offload/q4k_panel_avx2.cpp
+    backends/cuda/runtime/offload/q4k_panel_avxvnni.cpp)
 set(FLYX_COLD_AVX512_SOURCES
     backends/cuda/runtime/offload/cold_dot_avx512.cpp
     backends/cuda/runtime/offload/cold_q8_avx512.cpp
-    backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp)
+    backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp
+    backends/cuda/runtime/offload/q4k_panel_avx512.cpp
+    backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp)
 add_library(flyx_cuda_cold_cpu STATIC
     backends/cuda/runtime/offload/cold_dot.cpp
     backends/cuda/runtime/offload/cold_q8.cpp
+    backends/cuda/runtime/offload/q4k_panel.cpp
     ${FLYX_COLD_AVX2_SOURCES}
     ${FLYX_COLD_AVX512_SOURCES}
     backends/cuda/runtime/offload/cold_pool.cpp
@@ -392,7 +397,12 @@ set(FLYX_COLD_Q8_SOURCES
     backends/cuda/runtime/offload/cold_q8_avx2.cpp
     backends/cuda/runtime/offload/cold_q8_avxvnni.cpp
     backends/cuda/runtime/offload/cold_q8_avx512.cpp
-    backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp)
+    backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp
+    backends/cuda/runtime/offload/q4k_panel.cpp
+    backends/cuda/runtime/offload/q4k_panel_avx2.cpp
+    backends/cuda/runtime/offload/q4k_panel_avxvnni.cpp
+    backends/cuda/runtime/offload/q4k_panel_avx512.cpp
+    backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp)
 foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES FLYX_COLD_AVX512_SOURCES FLYX_COLD_Q8_SOURCES)
   set(FLYX_COLD_OPTIONS_${src} "")
 endforeach()
@@ -428,6 +438,8 @@ if(FLYX_COLD_X86)
   endforeach()
   list(APPEND FLYX_COLD_OPTIONS_backends/cuda/runtime/offload/cold_q8_avxvnni.cpp ${FLYX_COLD_AVXVNNI_FLAG})
   list(APPEND FLYX_COLD_OPTIONS_backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp ${FLYX_COLD_AVX512VNNI_FLAG})
+  list(APPEND FLYX_COLD_OPTIONS_backends/cuda/runtime/offload/q4k_panel_avxvnni.cpp ${FLYX_COLD_AVXVNNI_FLAG})
+  list(APPEND FLYX_COLD_OPTIONS_backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp ${FLYX_COLD_AVX512VNNI_FLAG})
 endif()
 # The CPU path's ggml dots give their scalar form's bits only with their roundings as written:
 # GCC and Clang in GNU mode would fuse a multiply and an add into one rounding, even across statements.
