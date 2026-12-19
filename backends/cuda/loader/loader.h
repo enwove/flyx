@@ -290,19 +290,30 @@ class WeightLoader {
   // and its view.
   void expert_parts(const std::vector<int>& ws, bool first_scales, std::vector<size_t>& part_rows,
                     std::vector<const flyx_tensor_view*>& part_views);
-  // Where a staging slot's packed rows r0 .. r0 + nr - 1 go: payloads, scales (null where none) and E8M0 exponents
-  // (null where none) in the slot, copied by the sink before the slot is reused (ordered on `st`, or done on return).
-  using ExpertChunkSink = std::function<void(size_t r0, size_t nr, const uint8_t* payload, const uint8_t* scales,
-                                             const uint8_t* e8, cudaStream_t st)>;
-  // copy's NVFP4 or GGML-block rows packed a slot at a time from the core's reads (or the mapping), each slot to sink:
-  // expert_mat's and expert_into's one packing.
+  // One contiguous range of rows [from, from + rows) inside a chunk, targeting either host memory (packed directly
+  // by the worker pool) or device memory (packed into LoadStaging and copied asynchronously on staging_->st).
+  struct ExpertChunkRun {
+    size_t from = 0;            // first row within the chunk [0, nr)
+    size_t rows = 0;            // row count
+    bool device = false;
+    uint8_t* data = nullptr;    // destination payload plane at this run's first row
+    uint8_t* scales = nullptr;  // destination scales plane at this run's first row (null when scales_row == 0)
+    uint8_t* e8 = nullptr;      // destination E8M0 plane at this run's first row (null when e8_row == 0)
+  };
+  using ExpertRunPlan = std::function<void(size_t r0, size_t nr, std::vector<ExpertChunkRun>& runs)>;
+  // copy's NVFP4 or GGML-block rows packed a staging slot at a time from the core's reads (or the mapping) into the
+  // runs `plan` supplies for each chunk: expert_mat's and expert_into's one packing.
   void pack_expert_chunks(const std::vector<int>& ws, const ExpertCopy& copy, const ExpertLayout& layout,
                           const std::vector<size_t>& part_rows,
-                          const std::vector<const flyx_tensor_view*>& part_views, const ExpertChunkSink& sink);
+                          const std::vector<const flyx_tensor_view*>& part_views, const ExpertRunPlan& plan);
   // reads_.ahead of each chunk (a stack's: of each part's run of it), where c.reads()
   void queue_expert_reads(const ExpertCopy& c);
   Lin pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out, const std::vector<RowOrder>& orders);
   void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
+  void parallel_memcpy(void* dst, const void* src, size_t bytes);
+  void copy_host_from_file(void* dst, const void* src, size_t bytes, bool use_reads);
+  void upload_f32_fill(float* dst, size_t count, float value, bool to_host);
+  void upload_nvfp4_planes(int w, const RowOrder& order, uint8_t* dst_q, uint8_t* dst_s, float* dst_rs, bool to_host);
 
   flyx_bmodel* m_ = nullptr;
   const flyx_weight* weights_ = nullptr;
