@@ -371,6 +371,7 @@ struct RoundGlu {
   const float* gu;
   int ld, I;
   int act = FLYX_MOE_SWIGLU;  // the gate's activation, as swiglu's
+  bool exact = false;         // moe_situ=exact: binary32 situ_exact::situ(g, u, 0, 0) matching CPU dense Q4_K MLP (0 ULP)
 };
 // A second stream a launch may fork work onto and join back from (a round's narrow GEMMs of a stack beside its wide
 // one, gemm_blocks_staged_runs; a captured round's graph runs them as parallel branches), with its two events.
@@ -1608,9 +1609,10 @@ int strata_words(int hd, int bits);  // 32-bit words of codes a position and hea
 void probe_gate(const int* open, cudaStream_t st);
 
 // out = act(a) * b, a and b are column blocks of the same rows (act: an MLP block's, flyx_moe_act FLYX_MOE_SWIGLU
-// for SiLU or FLYX_MOE_GELU_TANH for GELU's tanh form; device.cuh glu_act).
+// for SiLU or FLYX_MOE_GELU_TANH for GELU's tanh form; device.cuh glu_act; exact: binary32 situ_exact::situ for
+// FLYX_MOE_SWIGLU matching CPU dense Q4_K MLP at 0 ULP).
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st,
-            int act = FLYX_MOE_SWIGLU);
+            int act = FLYX_MOE_SWIGLU, bool exact = false);
 // x = (x + rmsnorm(y) (offset + w)) * scale (scale null: 1; on the device), n values of each of `rows` rows: a norm
 // after a projection, before the residual add (Gemma's), and its layer scalar.
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
@@ -2083,7 +2085,7 @@ struct LoraGlu {
   float scale = 1.f;
 };
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8 = false, float* also = nullptr,
-                  const LoraGlu& lora = {}, int act = FLYX_MOE_SWIGLU);  // act: as swiglu's
+                  const LoraGlu& lora = {}, int act = FLYX_MOE_SWIGLU, bool exact = false);  // act/exact: as swiglu's
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8 = false);
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,

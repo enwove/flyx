@@ -602,6 +602,49 @@ uint64_t expert_path_machine_key(const BackendOptions& o) {
   return expert_path_machine_id_from_string(path_machine_v3(o));
 }
 
+Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source) {
+  const int threads = effective_hybrid_threads(o);
+  const CpuIsa limit = hybrid_isa(o);
+  const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
+  {
+    std::lock_guard lock(g_rates_override_mu);
+    if (g_rates_override) {
+      if (source) *source = "override";
+      return {};
+    }
+  }
+  static std::mutex mu;
+  static std::vector<std::pair<uint64_t, Q4KPanelRates>> kept;
+  const std::string id = o.cpu_brand + "|" + std::to_string(threads) + "|" + q4k_panel_isa_name(isa);
+  const uint64_t key = q4k_panel_rates_key(id);
+  std::lock_guard lock(mu);
+  for (const auto& [k, r] : kept) {
+    if (k == key) {
+      if (source) *source = "kept";
+      return r;
+    }
+  }
+  Q4KPanelRates r;
+  const auto folder = expert_path_folder(o.expert_path_cache);
+  const auto file = folder.empty() ? folder : q4k_panel_rates_file(folder, key);
+  bool cached = false;
+  if (!file.empty()) {
+    if (const auto text = interfaces::read_small_file(file, 4u << 10)) {
+      cached = decode_q4k_panel_rates(*text, key, &r) && r.bw_gbs > 0.0 && r.gflops > 0.0;
+    }
+  }
+  if (!cached) {
+    r = measure_q4k_panel_rates(threads, limit);
+    if (!file.empty() && r.bw_gbs > 0.0 && r.gflops > 0.0) {
+      const std::string encoded = encode_q4k_panel_rates(key, r);
+      if (!encoded.empty()) (void)interfaces::write_file_atomic(file, encoded);
+    }
+  }
+  if (source) *source = cached ? "cached" : "measured";
+  if (r.bw_gbs > 0.0 && r.gflops > 0.0) kept.emplace_back(key, r);
+  return r;
+}
+
 static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 2, "nvfp4_decode_for's rounds (expert_path.cpp)");
 
 void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why) {
@@ -609,12 +652,20 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   // moe_vec (FLYX_MOE_VEC) names the vector rounds as moe_nvfp4_rounds=vec does.
   const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
   const bool file = nvfp4_expert_file(d);
+  const bool dense_q4k = !file && dense_q4k_file(d, o->packed_blocks);
   if (!o->moe_pairs_f16_given) o->kernels.moe_pairs_f16 = file;
   const Nvfp4Decode c = nvfp4_decode_for(file, rounds_given ? nvfp4_rounds_of(o->kernels) : -1,
                                          o->moe_situ_given ? int(o->kernels.moe_situ == kSituExact) : -1);
   if (!o->kernels.moe_vec) o->kernels.moe_nvfp4_rounds = c.rounds;
-  o->kernels.moe_situ = c.exact_situ ? kSituExact : kSituFast;
-  if (!why || !file) return;
+  o->kernels.moe_situ = (c.exact_situ || (!o->moe_situ_given && dense_q4k)) ? kSituExact : kSituFast;
+  if (!why) return;
+  if (!file) {
+    if (dense_q4k) {
+      *why = std::string("dense Q4_K SwiGLU (auto): moe_situ=") +
+             (o->kernels.moe_situ == kSituExact ? "exact" : "fast") + (o->moe_situ_given ? " (given)" : "");
+    }
+    return;
+  }
   const char* rounds[] = {"mma", "vec", "q8"};
   // q8exact: the auto bundle on an NVFP4 expert file (q8 rounds, exact SiTU). Unlike the old q8x it carries no
   // placement-invariance promise: the CPU path uses its own arithmetic (Gate 4: KL close, not bits).

@@ -366,11 +366,13 @@ set(FLYX_COLD_AVX512_SOURCES
     backends/cuda/runtime/offload/cold_q8_avx512.cpp
     backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp
     backends/cuda/runtime/offload/q4k_panel_avx512.cpp
-    backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp)
+    backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp
+    backends/cuda/runtime/offload/dense_cpu_mlp.cpp)
 add_library(flyx_cuda_cold_cpu STATIC
     backends/cuda/runtime/offload/cold_dot.cpp
     backends/cuda/runtime/offload/cold_q8.cpp
     backends/cuda/runtime/offload/q4k_panel.cpp
+    backends/cuda/runtime/offload/dense_cpu_mlp.cpp
     ${FLYX_COLD_AVX2_SOURCES}
     ${FLYX_COLD_AVX512_SOURCES}
     backends/cuda/runtime/offload/cold_pool.cpp
@@ -402,7 +404,8 @@ set(FLYX_COLD_Q8_SOURCES
     backends/cuda/runtime/offload/q4k_panel_avx2.cpp
     backends/cuda/runtime/offload/q4k_panel_avxvnni.cpp
     backends/cuda/runtime/offload/q4k_panel_avx512.cpp
-    backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp)
+    backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp
+    backends/cuda/runtime/offload/dense_cpu_mlp.cpp)
 foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES FLYX_COLD_AVX512_SOURCES FLYX_COLD_Q8_SOURCES)
   set(FLYX_COLD_OPTIONS_${src} "")
 endforeach()

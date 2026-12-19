@@ -22,6 +22,8 @@ namespace {
 // 7: prune unread CPU-visit (cpu_*_r1/r4) and concurrent hybrid (hybrid_link_*/hybrid_exact_*) probe fields.
 constexpr unsigned kVersion = 7;
 constexpr const char* kMagic = "flyx expert path rates";
+constexpr unsigned kQ4KCacheVersion = 1;
+constexpr const char* kQ4KMagic = "flyx q4k panel rates";
 // Upper bound for plausible GB/s rates (1 PB/s): orders of magnitude above hardware, well below binary64 overflow.
 constexpr double kMaxPlausibleRateGBs = 1e6;
 constexpr int kMaxRateThreads = 4096;
@@ -142,6 +144,45 @@ bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_bloc
   return nvfp4;
 }
 
+bool dense_q4k_file(const flyx_model_desc& d, std::optional<bool> packed_blocks) {
+  if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
+  if (packed_blocks && !*packed_blocks) return false;
+  std::vector<char> non_target(size_t(d.n_blocks), 0);
+  auto mark = [&](int bi) {
+    if (bi >= 0 && bi < d.n_blocks) non_target[size_t(bi)] = 1;
+  };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      mark(b.mtp.mlp);
+    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
+      for (int l = 0; l < b.kv_shared_mtp.layers; ++l) {
+        mark(b.kv_shared_mtp.first_layer + 2 * l);
+        mark(b.kv_shared_mtp.first_layer + 2 * l + 1);
+      }
+    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
+      mark(b.moe.mlp);
+    }
+  }
+  bool any_q4k_mlp = false;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (non_target[size_t(i)]) continue;
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MOE) return false;
+    if (b.kind != FLYX_BLOCK_MLP) continue;
+    const auto& f = b.mlp;
+    const bool has_lora = f.lora[0].rank > 0 || f.lora[1].rank > 0 || f.lora[2].rank > 0;
+    if (f.body_only || f.has_per_layer || has_lora || f.act != FLYX_MOE_SWIGLU || f.norm.w < 0) continue;
+    if (f.hidden <= 0 || f.inter <= 0 || (f.hidden % 256) != 0 || (f.inter % 256) != 0) continue;
+    auto is_q4k_q8 = [&](int w) {
+      if (w < 0 || w >= d.n_weights || !d.weights[w].t) return false;
+      return d.weights[w].t->dtype == FLYX_DT_GGML_Q4_K && d.weights[w].activations == FLYX_ACT_Q8;
+    };
+    if (is_q4k_q8(f.gate) && is_q4k_q8(f.up) && is_q4k_q8(f.down)) any_q4k_mlp = true;
+  }
+  return any_q4k_mlp;
+}
+
 Nvfp4Decode nvfp4_decode_for(bool nvfp4_file, int rounds_given, int situ_exact_given) {
   constexpr int kMma = 0, kQ8 = 2;  // kNvfp4RoundsMma, kNvfp4RoundsQ8 (kernels.cuh, not CUDA-free)
   Nvfp4Decode c;
@@ -253,6 +294,75 @@ bool decode_path_rates(const std::string& text, uint64_t key, PathRates* out) {
       !parse_strict_double(tok[1], &r.exact_vec_gflops) || !parse_strict_double(tok[2], &r.exact_q8_gflops))
     return false;
 
+  if (out) *out = r;
+  return true;
+}
+
+uint64_t q4k_panel_rates_key(const std::string& cpu_identity) {
+  return fingerprint_bytes(kFingerprintSeed ^ (uint64_t(kQ4KCacheVersion) << 8), cpu_identity.data(),
+                           cpu_identity.size());
+}
+
+std::filesystem::path q4k_panel_rates_file(const std::filesystem::path& folder, uint64_t key) {
+  char name[44];
+  std::snprintf(name, sizeof(name), "q4k-v%u-%016llx.txt", kQ4KCacheVersion, static_cast<unsigned long long>(key));
+  return folder / name;
+}
+
+std::string encode_q4k_panel_rates(uint64_t key, const Q4KPanelRates& r) {
+  if (!rate_valid(r.bw_gbs) || !rate_valid(r.gflops)) return {};
+  char body[256];
+  const int nb = std::snprintf(body, sizeof(body), "%s %u\nkey %016llx\nq4k %.4f %.4f\n", kQ4KMagic,
+                               kQ4KCacheVersion, static_cast<unsigned long long>(key), r.bw_gbs, r.gflops);
+  if (nb <= 0 || size_t(nb) >= sizeof(body)) return {};
+  const std::string text(body, size_t(nb));
+  char sum[40];
+  const int ns = std::snprintf(sum, sizeof(sum), "sum %016llx\n",
+                               static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, text.data(),
+                                                                                 text.size())));
+  if (ns <= 0 || size_t(ns) >= sizeof(sum)) return {};
+  return text + std::string(sum, size_t(ns));
+}
+
+bool decode_q4k_panel_rates(const std::string& text, uint64_t key, Q4KPanelRates* out) {
+  if (text.find('\0') != std::string::npos) return false;
+  const size_t at = text.rfind("sum ");
+  if (at == std::string::npos || (at > 0 && text[at - 1] != '\n')) return false;
+  const std::string_view body(text.data(), at);
+  std::string_view tail(text.data() + at, text.size() - at);
+  if (!tail.empty() && tail.back() == '\n') tail.remove_suffix(1);
+  if (!tail.empty() && tail.back() == '\r') tail.remove_suffix(1);
+  if (tail.size() <= 4 || tail.substr(0, 4) != "sum ") return false;
+  uint64_t sum = 0;
+  if (!parse_hex_u64(tail.substr(4), &sum) ||
+      sum != fingerprint_bytes(kFingerprintSeed, body.data(), body.size()))
+    return false;
+  std::string_view lines[3];
+  size_t pos = 0, n_lines = 0;
+  while (pos < body.size()) {
+    const size_t nl = body.find('\n', pos);
+    if (nl == std::string_view::npos || n_lines >= 3) return false;
+    std::string_view line = body.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    lines[n_lines++] = line;
+    pos = nl + 1;
+  }
+  if (n_lines != 3) return false;
+  const std::string_view magic(kQ4KMagic);
+  if (lines[0].size() <= magic.size() + 1 || lines[0].substr(0, magic.size()) != magic ||
+      lines[0][magic.size()] != ' ')
+    return false;
+  int version = 0;
+  if (!parse_strict_int(lines[0].substr(magic.size() + 1), &version) || version != int(kQ4KCacheVersion)) return false;
+  std::string_view tok[5];
+  uint64_t file_key = 0;
+  if (!split_line_tokens(lines[1], tok, 2) || tok[0] != "key" || !parse_hex_u64(tok[1], &file_key) ||
+      file_key != key)
+    return false;
+  Q4KPanelRates r;
+  if (!split_line_tokens(lines[2], tok, 3) || tok[0] != "q4k" || !parse_strict_double(tok[1], &r.bw_gbs) ||
+      !parse_strict_double(tok[2], &r.gflops))
+    return false;
   if (out) *out = r;
   return true;
 }

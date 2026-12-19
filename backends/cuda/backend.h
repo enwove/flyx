@@ -287,6 +287,8 @@ struct BackendOptions {
   // The CPU cold-expert workers (cold_pool.h) spin this long after a batch before they sleep; expert_threads sets
   // their number (0: the physical cores within the affinity and a CPU quota).
   int expert_cpu_spin_us = 2000;
+  // Dense Q4_K MLP CPU offload (-1: auto via planner when Gate 4 bit-exact, 0: off, 1: force CPU for overflow MLPs).
+  int dense_cpu = -1;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
   // off, 1 gate|up, 2 whole pairs).  threads: its workers (0: the cores but one, at most 16; explicit values capped
   // at 64); wait_us: how long a round waits for them before computing those experts itself.
@@ -991,6 +993,8 @@ struct flyx_bmodel : ModelAllocations {
   // True when the active decode plan streams dense weights through the decode dense ring: its rounds copy weights a
   // layer ahead on the host's schedule, so they run eagerly (no captured graph) and one sequence at a time.
   bool paged_streamed_dense_decode = false;
+  // True when the active decode plan executes >= 1 dense Q4_K MLP layer on CPU via cudaLaunchHostFunc (eager/serial).
+  bool paged_any_cpu_dense_decode = false;
   bool allows_graphs() const { return opt.graphs; }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
   flyx::cuda::VisionDiskStore vision_disk;  // auto-deleted temp file when vision=disk (0 VRAM, 0 locked host RAM)
@@ -1132,6 +1136,8 @@ struct flyx_bmodel : ModelAllocations {
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
   flyx::cuda::PathRates plan_rates{};
+  bool plan_q4k_rates_ready = false;
+  flyx::cuda::Q4KPanelRates plan_q4k_rates{};
   uint64_t plan_machine = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
   // bytes a second, 0 until one did.

@@ -747,6 +747,110 @@ void test_decode_stream_all() {
         "stream all without streamed decode: the earlier layout");
 }
 
+// Muse-Glimmer-1.5-30B Q4_K shape (52 dense layers x 259.7 MiB, of which 224.3 MiB = 86.4% is pure Q4_K MLP)
+// on 8 GB and 16 GB VRAM cards at R=1 and R=16: verifies UnifiedPlanner selects mixed DensePath::cpu +
+// DensePath::streamed with interleaved layer assignment and strictly beats both pure host_read and pure streamed.
+void test_muse_30b_mixed_cpu_streamed_overlap() {
+  DenseModel muse = shape30b(uint64_t(259.7 * double(kMiB)));
+  muse.mlp_num = 864;
+  muse.mlp_den = 1000;
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+
+  // Realistic PCIe 4.0 x16 (25 GB/s H2D, 20 GB/s mapped) and PCIe 5.0 x16 (48 GB/s H2D, 38 GB/s mapped, RTX 5070 Ti)
+  // paired with DDR5 AVX2/AVX-512 (60 GB/s cold-DRAM, 400 GFLOP/s L2).
+  const HardwareSpeeds pcie4 = machine(25.0, 20.0, 60.0, 400.0, /*bit_exact=*/true);
+  const HardwareSpeeds pcie5 = machine(48.0, 38.0, 60.0, 400.0, /*bit_exact=*/true);
+
+  struct Card {
+    const char* name;
+    HardwareSpeeds hw;
+    uint64_t vram, pinned, ram;
+    bool expect_mixed;
+  };
+  const Card cards[] = {
+      {"Muse-30B Q4_K 8GB+32GB (PCIe 4.0)", pcie4, 7 * kGiB, 14 * kGiB, 30 * kGiB, true},
+      {"Muse-30B Q4_K 16GB+32GB (PCIe 5.0)", pcie5, 11 * kGiB, 14 * kGiB, 30 * kGiB, true},
+      {"Muse-30B Q4_K 16GB+32GB (PCIe 4.0)", pcie4, 11 * kGiB, 14 * kGiB, 30 * kGiB, false},
+  };
+
+  for (const Card& card : cards) {
+    // 1. R=1 decode: compare pure host_read, pure streamed (no CPU fits), and CPU + streamed overlap.
+    DenseRig hr_rig(muse, card.hw);
+    hr_rig.budgets(card.vram, card.pinned, card.ram);
+    hr_rig.req.state.decode_streamed_weights = false;
+    const UnifiedPlan p_hr = hr_rig.solve();
+    check(p_hr.ok, std::string(card.name) + " R=1 pure host_read solves: " + p_hr.error);
+
+    DenseRig st_rig(muse, card.hw);
+    st_rig.budgets(card.vram, card.pinned, card.ram);
+    st_rig.req.state.decode_streamed_weights = true;
+    const UnifiedPlan p_st = st_rig.solve();
+    check(p_st.ok, std::string(card.name) + " R=1 streamed-only solves: " + p_st.error);
+
+    DenseRig mix_rig(muse, card.hw);
+    mix_rig.budgets(card.vram, card.pinned, card.ram);
+    mix_rig.req.state.decode_streamed_weights = true;
+    mix_rig.req.work.allow_host_compute = true;
+    for (int l = 0; l < muse.layers; ++l)
+      mix_rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+    const UnifiedPlan p_mix = mix_rig.solve();
+    check_30b_layout(p_mix, card.vram, card.pinned, card.ram, std::string(card.name) + " R=1 CPU+streamed");
+    const Census cm = census(p_mix);
+    std::printf("%s R=1: hybrid %.2f ms (res=%d cpu=%d streamed=%d) vs streamed-only %.2f ms vs host_read %.2f ms\n",
+                card.name, p_mix.exec_ms, cm.resident, cm.cpu, cm.streamed, p_st.exec_ms, p_hr.exec_ms);
+    check(cm.cpu > 0, std::string(card.name) + " R=1 assigns overflow dense MLPs to CPU");
+    check(p_mix.exec_ms < p_hr.exec_ms && p_mix.exec_ms < p_st.exec_ms,
+          std::string(card.name) + " R=1 strictly beats both pure host_read and pure streamed");
+    if (card.expect_mixed) {
+      check(cm.streamed > 0, std::string(card.name) + " R=1 selects mixed DensePath::cpu + DensePath::streamed");
+      // Verify Bresenham interleaving: transitions between CPU and streamed overflow layers >= 2 (not clumped!).
+      int transitions = 0;
+      int prev_kind = -1;
+      for (const auto& o : p_mix.manifest->objects) {
+        if (o.kind != ObjectKind::dense_weights) continue;
+        const size_t id = size_t(o.id);
+        if (p_mix.walk_plan.keep[id] == Keep::resident) continue;
+        const int cur_kind = (p_mix.walk_plan.keep[id] == Keep::streamed) ? 1 : 0;
+        if (prev_kind >= 0 && cur_kind != prev_kind) ++transitions;
+        prev_kind = cur_kind;
+      }
+      check(transitions >= 2, std::string(card.name) + " R=1 interleaves CPU and streamed layers for ring overlap (transitions=" +
+                                  std::to_string(transitions) + ")");
+    }
+
+    // 2. R=16 speculative verification round: planner adapts cleanly by roofline and beats pure host_read.
+    DenseRig r16_hr = hr_rig;
+    r16_hr.req.work.round_width = 15;
+    r16_hr.req.work.speculation = true;
+    const UnifiedPlan p16_hr = r16_hr.solve();
+
+    DenseRig r16_mix = mix_rig;
+    r16_mix.req.work.round_width = 15;
+    r16_mix.req.work.speculation = true;
+    const UnifiedPlan p16_mix = r16_mix.solve();
+    check_30b_layout(p16_mix, card.vram, card.pinned, card.ram, std::string(card.name) + " R=16");
+    check(p16_mix.ok && p16_hr.ok && p16_mix.exec_ms <= p16_hr.exec_ms,
+          std::string(card.name) + " R=16 beats or matches pure host_read");
+  }
+
+  // 3. Tight pinned budget (8GB VRAM + 16GB RAM = 7 GiB pinned) with CPU fits enabled: pinned fix-up spills
+  //    overflow layers (falling back to demoting excess CPU layers to pageable+streamed if needed) and solves cleanly!
+  {
+    DenseRig tight(muse, pcie4);
+    tight.budgets(7 * kGiB, 7 * kGiB, 14 * kGiB);
+    tight.req.state.decode_streamed_weights = true;
+    tight.req.work.allow_host_compute = true;
+    for (int l = 0; l < muse.layers; ++l)
+      tight.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+    const UnifiedPlan p_tight = tight.solve();
+    check_30b_layout(p_tight, 7 * kGiB, 7 * kGiB, 14 * kGiB, "Muse-30B Q4_K 8GB+16GB (7 GiB pinned) CPU+streamed");
+    const Census ct = census(p_tight);
+    check(ct.cpu > 0 && ct.streamed > 0 && ct.pageable > 0,
+          "8GB+16GB tight pinned mixes pinned CPU MLPs with pageable streamed layers");
+  }
+}
+
 int main() {
   test_prices_follow_formulas();
   test_lanes_identity();
@@ -761,5 +865,6 @@ int main() {
   test_decode_30b_shape();
   test_head_embed_tight_pinned();
   test_multi_session_keeps_batched_host_read();
+  test_muse_30b_mixed_cpu_streamed_overlap();
   return flyx::test::finish("dense_offload_test");
 }

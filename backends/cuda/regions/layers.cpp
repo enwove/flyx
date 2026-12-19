@@ -189,6 +189,8 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
     gemm(proj, ld_proj, f.w_pl_proj, H, P, h, H, R, false, L);
     norm_add(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, L.st);
   };
+  const bool exact_glu = R <= FLYX_MAX_ROWS && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
+                         f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
   if (fused) {
     rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
     // The activation in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
@@ -204,7 +206,7 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
     // its own input (the bits of swiglu_split), which the down GEMM takes.
     if (R <= 16 && f.w_gu.packed() && f.w_down.q8_inputs() &&
         gemm_blocks_round_glu_takes(f.w_gu.blk.data(), int(f.w_gu.blk.size()), R, I, L)) {
-      const RoundGlu glu{proj, ld_proj, I, f.act};
+      const RoundGlu glu{proj, ld_proj, I, f.act, exact_glu};
       Launch gu = L;
       gu.glu = &glu;
       gemm_presplit(f.w_gu, 2 * I, H, proj, ld_proj, R, false, gu);
@@ -216,14 +218,14 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
       return;
     }
     gemm_presplit(f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
-    swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs(), nullptr, {}, f.act);
+    swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs(), nullptr, {}, f.act, exact_glu);
     gemm_presplit(f.w_down, H, I, down_y, H, R, !post, L);
     finish();
     return;
   }
   rmsnorm(x, H, n.w, n.offset, n.eps, h, H, R, H, L.st);
   gemm(h, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
-  swiglu(proj, ld_proj, I, act, ld_act, R, L.st, f.act);
+  swiglu(proj, ld_proj, I, act, ld_act, R, L.st, f.act, exact_glu);
   // The fused gate|up GEMM keeps the activated rows (act(g) u) in bf16 (gemm_glu_staged); a down projection of NVFP4
   // inputs rounds them from those rows (gemm_on_glu), whatever the gate|up weights are.
   if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && prefill_rows_bf16(L, f.w_down.q, I))
@@ -1973,6 +1975,14 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
     return;
   }
   if (!f.lora) {
+    if (ps.round && f.paged_cpu_mlp && ps.rows >= 1 && ps.rows <= FLYX_MAX_ROWS) {
+      if (ps.res) {
+        ps.res->x_staged = false;
+        ps.res->x_staged_moe_q8 = false;
+      }
+      paged::execute_dense_cpu_mlp(ps.s->m, f, rv.b.x, ps.rows, rv.b.h, rv.L);
+      return;
+    }
     const bool staged = f.body_only && fused && ps.res && ps.res->x_staged &&
                         ps.res->x_staged_q8 == f.w_gu.q8_inputs() && can_stage_lin(f.w_gu, f.hidden, ps.rows, rv.L);
     if (ps.res) {

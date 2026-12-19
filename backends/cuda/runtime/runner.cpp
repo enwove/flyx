@@ -2057,7 +2057,7 @@ void prewarm_round_graphs(flyx_seq* s) {
   flyx_bmodel* m = s->m;
   if (m->skeleton != nullptr) return;
   if (s->copies > 0 || s->copy_ring > 0 || !s->page_layers.empty() || m->paged_any_pageable_decode ||
-      m->paged_streamed_dense_decode)
+      m->paged_streamed_dense_decode || m->paged_any_cpu_dense_decode)
     return;
   if (m->paged && (!m->paged->has_plan() || m->paged->plan_phase() != 1u)) return;
   if (device_lost()) return;
@@ -2256,7 +2256,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
     // A plan streaming dense weights copies them a layer ahead from the host on every round: eager too.
     const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows) || s->m->paged_any_pageable_decode ||
-                            s->m->paged_streamed_dense_decode;
+                            s->m->paged_streamed_dense_decode || s->m->paged_any_cpu_dense_decode;
     const uint64_t ggen = paged::has_paged_weights(s->m) ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
@@ -2458,13 +2458,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   std::shared_lock residency(m->residency_mu);
   if (m->residency_failed) return fail("launch_batch: unusable weight residency");
   m->residency_barrier.store(nullptr);
-  // Offloaded models that need per-sequence CPU/hybrid/pageable cold experts or streamed dense weights submit on
-  // each sequence's stream, and run_batch has no QSA indexer, AttnRes bank, hyper-connections, DSpark or PLE:
-  // such models' rounds run one after the other, as do those of any plan batch_takes refuses.
+  // Offloaded models that need per-sequence CPU/hybrid/pageable cold experts, CPU dense MLPs, or streamed dense
+  // weights submit on each sequence's stream, and run_batch has no QSA indexer, AttnRes bank, hyper-connections,
+  // DSpark or PLE: such models' rounds run one after the other, as do those of any plan batch_takes refuses.
   const bool serial = !m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 ||
                       m->drafters.has(DrafterKind::kDSpark) || m->need.index_proj > 0 || m->need.index_group ||
                       m->need.ple_embed > 0 || m->paged_any_cpu_decode || m->paged_any_pageable_decode ||
-                      m->paged_streamed_dense_decode || !batch_takes(plans[0]);
+                      m->paged_streamed_dense_decode || m->paged_any_cpu_dense_decode || !batch_takes(plans[0]);
   // One by one, submit_round maps a load-time sequence's planes itself (phase 2, no paged weights) before its round.
   const bool maps_direct = serial && m->paged && m->paged->has_plan() && m->paged->plan_phase() == 2u &&
                            !paged::has_paged_weights(m);
@@ -2595,7 +2595,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       }
     }
     if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs() && !m->paged_any_pageable_decode &&
-        !m->paged_streamed_dense_decode) {
+        !m->paged_streamed_dense_decode && !m->paged_any_cpu_dense_decode) {
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];

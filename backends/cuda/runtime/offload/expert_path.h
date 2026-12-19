@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 
+#include "backends/cuda/runtime/offload/q4k_panel.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::cuda {
@@ -44,6 +45,11 @@ std::string cold_refusal(const flyx_moe_block& f);
 // downs are NVFP4 in 11 layers), nor one of Q8_0 experts alone, nor flyx's own NVFP4 planes (FLYX_DT_NVFP4).
 // With the packed-blocks option supplied, also require Q8_0 experts to remain packed and take Q8 inputs.
 bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_blocks = std::nullopt);
+// Whether the model is a dense Q4_K SwiGLU model (no target MoE blocks; at least one target FLYX_BLOCK_MLP whose
+// gate, up and down weights are Q4_K with Q8 activations, hidden % 256 == 0, inter % 256 == 0, SwiGLU, no body_only,
+// per_layer, or LoRA).  resolve_nvfp4_decode auto-enables moe_situ=exact on such files so GPU round SwiGLU and CPU
+// Q4_K panel dense MLP agree at 0 ULP (Gate 4).
+bool dense_q4k_file(const flyx_model_desc& d, std::optional<bool> packed_blocks = std::nullopt);
 // The NVFP4 decode options a load leaves to auto (option values "auto", the default; resolve_nvfp4_decode in
 // expert_path_rates.cpp sets them): on an NVFP4 expert file the q8 rounds and the exact SiTU (the q8exact bundle),
 // elsewhere the tensor-core rounds and the fast SiTU.  An option given keeps its value; one left to auto follows the
@@ -67,9 +73,17 @@ std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint
 std::string encode_path_rates(uint64_t key, const PathRates& r);
 bool decode_path_rates(const std::string& text, uint64_t key, PathRates* r);
 
+// Lightweight versioned, checksummed cache for dense Q4_K 16-row panel CPU rates (no GPU probes needed).
+uint64_t q4k_panel_rates_key(const std::string& cpu_identity);
+std::filesystem::path q4k_panel_rates_file(const std::filesystem::path& folder, uint64_t key);
+std::string encode_q4k_panel_rates(uint64_t key, const Q4KPanelRates& r);
+bool decode_q4k_panel_rates(const std::string& text, uint64_t key, Q4KPanelRates* r);
+
 // This machine's rates: in memory after the first look this process, else the cache's file, else measured and written
 // there (expert_path_rates.cpp; needs the device).  source: "cached", "measured" or "kept" (this process's).
 PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr);
+// Cached CPU-only dense Q4_K 16-row panel rates (in-memory + disk cache beside expert_paths; ~0 ms after first load).
+Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source = nullptr);
 // Stable machine identity key for plan calibrations (needs the device; 0 if device properties cannot be queried).
 uint64_t expert_path_machine_key(const BackendOptions& o);
 

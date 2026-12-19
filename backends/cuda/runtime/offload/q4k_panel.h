@@ -79,6 +79,7 @@ enum class Q4KPanelIsa { auto_best, scalar, avx2, avx_vnni, avx512, avx512_vnni 
 bool q4k_panel_isa_available(Q4KPanelIsa isa);
 Q4KPanelIsa q4k_panel_resolve_isa(Q4KPanelIsa isa);
 Q4KPanelIsa q4k_panel_isa_from_cpu_isa(CpuIsa limit);
+Q4KPanelIsa q4k_panel_isa_limit(int simd_bits);
 const char* q4k_panel_isa_name(Q4KPanelIsa isa);
 
 // Repack raw GGML block_q4_K matrix [rows, cols] (row-major, cols % 256 == 0) into 16-row panels.

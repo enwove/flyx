@@ -8,6 +8,7 @@
 #include <type_traits>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/norm.cuh"
 
@@ -209,11 +210,16 @@ __device__ __forceinline__ float lora_dot(const float* u, const bf16* b, int ran
   return p[0];
 }
 
+__device__ __forceinline__ float eval_glu_act(int act, bool exact, float g, float u) {
+  if (exact && act == FLYX_MOE_SWIGLU) return situ_exact::situ(g, u, 0.f, 0.f);
+  return glu_act(act, g) * u;
+}
+
 // One row's pair i, i + 1.  G > 0: the adapters' second products (LoraGlu) added to gate and up first, as lora_up adds
 // them to the rows (y + its sum).
 template <int G>
 __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const Out& o, int ld_out, const LoraGlu& lg,
-                                           int row, int i, int act) {
+                                           int row, int i, int act, bool exact) {
   const float* r = gu + size_t(row) * ld;
   auto adapt = [&](float& g, float& u, int at) {
     if constexpr (G > 0) {
@@ -225,7 +231,7 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   if (i + 1 >= I) {
     float g = r[i], u = r[I + i];
     adapt(g, u, i);
-    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i, glu_act(act, g) * u);
+    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i, eval_glu_act(act, exact, g, u));
     return;
   }
   float g0, g1, u0, u1;
@@ -238,8 +244,8 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   }
   adapt(g0, u0, i);
   adapt(g1, u1, i + 1);
-  const float a = glu_act(act, g0) * u0;
-  const float b = glu_act(act, g1) * u1;
+  const float a = eval_glu_act(act, exact, g0, u0);
+  const float b = eval_glu_act(act, exact, g1, u1);
   if (o.also && !o.q8) {  // (put_q8_pairs writes its own)
     o.also[size_t(row) * I + i] = a;
     o.also[size_t(row) * I + i + 1] = b;
@@ -266,14 +272,14 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
 // pair of values a thread a row.
 template <int G = 0, int RT = 1>
 __global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int rows, LoraGlu lg = {},
-                         int act = FLYX_MOE_SWIGLU) {
+                         int act = FLYX_MOE_SWIGLU, bool exact = false) {
   pdl_trigger();
   const int i = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
   if (i >= I) return;
   for (int t = 0; t < RT; ++t) {
     const int row = int(blockIdx.x) * RT + t;
     if (row >= rows) break;
-    swiglu_row<G>(gu, ld, I, o, ld_out, lg, row, i, act);
+    swiglu_row<G>(gu, ld, I, o, ld_out, lg, row, i, act, exact);
   }
 }
 
@@ -410,9 +416,9 @@ void build_rows(const DevParams* P, const int* drafts, int fill, int* tokens, in
   k_build_rows<<<1, 32, 0, st>>>(P, drafts, fill, tokens, rows);
 }
 
-void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st, int act) {
+void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st, int act, bool exact) {
   k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, st>>>(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows,
-                                                            LoraGlu{}, act);
+                                                            LoraGlu{}, act, exact);
 }
 
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
@@ -451,11 +457,11 @@ void add_rows_bf16(float* x, int ld, const float* y, int ldy, int n, int rows, c
 }
 
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8, float* also,
-                  const LoraGlu& lora, int act) {
+                  const LoraGlu& lora, int act, bool exact) {
   Out o = split_out(L, rows, I, q8);
   o.also = also;
   if (!lora.rank) {
-    k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows, LoraGlu{}, act);
+    k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows, LoraGlu{}, act, exact);
     return;
   }
   if (act != FLYX_MOE_SWIGLU)

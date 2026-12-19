@@ -196,7 +196,10 @@ extern "C" {
  * blocks' FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO, flyx_vit_attn_block::window (in place of pad1),
  * FLYX_VMERGE_SPATIAL_INTERLEAVE and flyx_vision_merge_block's fc2_out, act2, fc3 / fc3_b and out_norm;
  * flyx_head_block::logit_scale (in place of pad0) and flyx_dflash2_block::embed_raw. */
-#define FLYX_BACKEND_ABI_VERSION 133u
+/* ABI 134: FLYX_COLD_CAP_DENSE_MLP_CPU (bit 6) and FLYX_COLD_CAP_DENSE_MLP_EXACT (bit 7) on cold_layer_caps so
+ * per-physical-layer capabilities report both cold routed experts (bits 0-5) and CPU-executable dense MLPs (bits 6-7)
+ * without adding a new callback. */
+#define FLYX_BACKEND_ABI_VERSION 134u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1903,17 +1906,20 @@ typedef enum {
   FLYX_RES_COMPUTE_CPU = 2
 } flyx_res_compute_target;
 
-/* ABI 112: flyx_backend_api::cold_layer_caps bits for one physical layer's cold routed experts. A CPU bit is structure
- * only (shapes, dtypes, activation, worker slot): it does not mean workers or scratch exist yet; the backend prepares
- * those when a plan first hands it the layer and refuses that plan, changing nothing bound, if it cannot. The exact,
- * mapped and gather bits are evidence, set only where the backend holds it. */
+/* ABI 112 / ABI 134: flyx_backend_api::cold_layer_caps bits for one physical layer's cold routed experts (bits 0-5)
+ * and dense MLP (bits 6-7). A CPU bit is structure only (shapes, dtypes, activation, worker slot): it does not mean
+ * workers or scratch exist yet; the backend prepares those when a plan first hands it the layer and refuses that plan,
+ * changing nothing bound, if it cannot. The exact, mapped and gather bits are evidence, set only where the backend
+ * holds it. */
 enum {
-  FLYX_COLD_CAP_CPU_GATE_UP = 1u << 0,  /* the CPU can run the cold experts' gate|up (the GPU finishes each pair) */
-  FLYX_COLD_CAP_CPU_WHOLE = 1u << 1,    /* the CPU can run whole cold pairs (gate|up, activation and down) */
-  FLYX_COLD_CAP_CPU_EXACT = 1u << 2,    /* the layer's CPU arithmetic is the GPU kernel's, bit for bit */
-  FLYX_COLD_CAP_GPU_MAPPED = 1u << 3,   /* the GPU reads the cold experts in place from mapped host memory */
-  FLYX_COLD_CAP_GATHER_R1 = 1u << 4,    /* a measured side-stream gather serves one-row rounds */
-  FLYX_COLD_CAP_GATHER_MULTI = 1u << 5  /* a measured side-stream gather serves multi-row rounds */
+  FLYX_COLD_CAP_CPU_GATE_UP = 1u << 0,     /* the CPU can run the cold experts' gate|up (the GPU finishes each pair) */
+  FLYX_COLD_CAP_CPU_WHOLE = 1u << 1,       /* the CPU can run whole cold pairs (gate|up, activation and down) */
+  FLYX_COLD_CAP_CPU_EXACT = 1u << 2,       /* the layer's CPU expert arithmetic is the GPU kernel's, bit for bit */
+  FLYX_COLD_CAP_GPU_MAPPED = 1u << 3,      /* the GPU reads the cold experts in place from mapped host memory */
+  FLYX_COLD_CAP_GATHER_R1 = 1u << 4,       /* a measured side-stream gather serves one-row rounds */
+  FLYX_COLD_CAP_GATHER_MULTI = 1u << 5,    /* a measured side-stream gather serves multi-row rounds */
+  FLYX_COLD_CAP_DENSE_MLP_CPU = 1u << 6,   /* ABI 134: the CPU can run the layer's dense MLP (gate, up, act, down) */
+  FLYX_COLD_CAP_DENSE_MLP_EXACT = 1u << 7  /* ABI 134: the dense MLP's CPU arithmetic is the GPU kernel's, bit for bit */
 };
 
 typedef enum {
@@ -2332,10 +2338,11 @@ typedef struct flyx_backend_api {
                                    uint64_t* carried_bytes_per_row);
   /* ABI 111: optional. Return separated compute / H2D / D2H / stage telemetry from the last paged pass. */
   int (*last_pass_telemetry)(flyx_bmodel* m, flyx_pass_telemetry* out);
-  /* ABI 112: optional, read-only (no pool, worker, scratch or measurement starts). For each physical layer p <
-   * capacity, out_caps[p] = the FLYX_COLD_CAP_* bits the weights bound now can execute for that layer's cold routed
-   * experts; *out_n_layers = the physical layers it knows (0 before any binding: nothing is executable yet). A layer
-   * it does not know, or one without routed experts, gets 0. Returns 0 on success, negative on error. */
+  /* ABI 112 / ABI 134: optional, read-only (no pool, worker, scratch or measurement starts). For each physical layer
+   * p < capacity, out_caps[p] = the FLYX_COLD_CAP_* bits the weights bound now can execute for that layer's cold
+   * routed experts (bits 0-5) and dense MLP (bits 6-7); *out_n_layers = the physical layers it knows (0 before any
+   * binding: nothing is executable yet). A layer it does not know, or one with neither routed experts nor an eligible
+   * dense MLP, gets 0. Returns 0 on success, negative on error. */
   int (*cold_layer_caps)(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
   /* ABI 113: optional, read-only (seq_size's dry build: no sequence, claim, mapping or device work).  *out as seq_size
    * fills it for `layout` (paged_kv included), and for each of the target's K/V caches i < min(n, out->n_kv_home), in

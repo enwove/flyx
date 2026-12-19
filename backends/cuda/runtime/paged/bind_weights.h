@@ -14,6 +14,8 @@
 struct flyx_bmodel;
 
 namespace flyx::cuda {
+struct Launch;
+struct MlpBlock;
 struct MoeBlock;
 struct PagedSeparateLayer;  // regions/paged_separate_gather.h
 }
@@ -81,6 +83,12 @@ bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1
 // no bias; stacked gate|up or separately stored gate and up with matching bit-exact dtypes). Reads described_experts
 // metadata when skeleton weights are not yet bound. The caller adds exact SiTU.
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
+
+// Gate 4 / capability check for one dense Q4_K SwiGLU MLP block (dense_cpu_mlp_runtime.cpp).
+bool dense_mlp_cpu_fit(const MlpBlock& f, bool exact_situ, int act_group, int act_fp4, bool* out_exact = nullptr);
+
+// Dispatches a decode round's CPU-assigned dense Q4_K MLP block (GPU RMSNorm -> CPU Q4_K panel MLP -> GPU post_norm/add).
+void execute_dense_cpu_mlp(flyx_bmodel* m, const MlpBlock& f, float* x, int rows, float* h, const Launch& L);
 
 // ABI 112 cold_layer_caps, read-only (no worker, scratch or measurement starts): FLYX_COLD_CAP_* bits of each bound
 // paged expert layer at its physical layer; *out_n_layers 0 before weights migrate.

@@ -208,7 +208,32 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
       best_k = order.size();
       best = round_of(ser, dma, rem_pcie, stage, first, !order.empty() || any);
     }
-    for (size_t k = 0; k < best_k; ++k) streamed[order[k]] = 1;
+    if (best_k > 0 && best_k < order.size()) {
+      // Interleave streamed and CPU/host_read selections across identical-cost tied layers at the best_k cut via
+      // Bresenham spacing so the 2-slot decode dense ring overlaps each streamed layer's PCIe DMA with neighboring
+      // CPU MLPs instead of clumping all streamed layers consecutively with zero overlap.
+      const auto same_cost = [&](size_t a, size_t b) {
+        auto close = [](double x, double y) {
+          return std::fabs(x - y) <= 1e-9 * std::max({1.0, std::fabs(x), std::fabs(y)});
+        };
+        return close(serial[a], serial[b]) && close(price[a].gpu_ms, price[b].gpu_ms) &&
+               close(price[a].dma_ms, price[b].dma_ms) && close(price[a].stage_ms, price[b].stage_ms) &&
+               close(serial_pcie[a], serial_pcie[b]) && close(one_pull(a), one_pull(b));
+      };
+      const size_t pivot = order[best_k - 1];
+      size_t tie_lo = best_k - 1;
+      while (tie_lo > 0 && same_cost(order[tie_lo - 1], pivot)) --tie_lo;
+      size_t tie_hi = best_k;
+      while (tie_hi < order.size() && same_cost(order[tie_hi], pivot)) ++tie_hi;
+      for (size_t k = 0; k < tie_lo; ++k) streamed[order[k]] = 1;
+      const size_t M = tie_hi - tie_lo;
+      const size_t K = best_k - tie_lo;
+      for (size_t j = 0; j < M; ++j) {
+        if (((j + 1) * K) / M > (j * K) / M) streamed[order[tie_lo + j]] = 1;
+      }
+    } else {
+      for (size_t k = 0; k < best_k; ++k) streamed[order[k]] = 1;
+    }
   }
   for (size_t i = 0; i < n; ++i) {
     out.path[i] = streamed[i] ? DensePath::streamed : serial_path[i];

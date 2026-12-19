@@ -338,6 +338,12 @@ if(NOT MSVC)
   target_compile_options(q4k_panel_simd_test PRIVATE -ffp-contract=off)
 endif()
 flyx_register_test(q4k_panel_simd q4k_panel_simd_test)
+# Dense Q4_K SwiGLU CPU MLP engine (0-ULP vs scalar 32-stream oracle, stacked & separate, R=1..16, calibration & cache).
+flyx_add_unit_test(dense_cpu_mlp_test backends/cuda/dense_cpu_mlp_test.cpp flyx_cuda_cold_cpu NO_PCH)
+if(NOT MSVC)
+  target_compile_options(dense_cpu_mlp_test PRIVATE -ffp-contract=off)
+endif()
+flyx_register_test(dense_cpu_mlp dense_cpu_mlp_test)
 # cpu_gate_up_test was removed with the GPU-bits reproduction kernels in Gate 4 (its still-valid
 # assertions - the subnormal q8 truncation regression and float64 accuracy checks - moved into
 # cold_dot_test).

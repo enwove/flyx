@@ -386,6 +386,30 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
     if (st->paged_gather_measured && multi) bits |= FLYX_COLD_CAP_GATHER_MULTI;
     out_caps[p] = bits;
   }
+  // ABI 134: per-physical-layer dense Q4_K SwiGLU MLP CPU capability (bits 6-7).
+  for (const DenseObject& obj : st->dense_objs) {
+    if (obj.kind != ObjectClass::dense_weights || obj.layer_index < 0 || obj.blocks.empty()) continue;
+    bool has_mlp = false;
+    bool all_exec = true;
+    bool all_exact = true;
+    for (int blk : obj.blocks) {
+      if (blk < 0 || size_t(blk) >= m->blocks.size()) continue;
+      const auto* mlp = std::get_if<MlpBlock>(&m->blocks[size_t(blk)]);
+      if (!mlp) continue;
+      has_mlp = true;
+      bool mlp_exact = false;
+      const bool exec =
+          dense_mlp_cpu_fit(*mlp, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4, &mlp_exact);
+      all_exec = all_exec && exec;
+      all_exact = all_exact && mlp_exact;
+    }
+    if (!has_mlp || !all_exec) continue;
+    const uint32_t p = uint32_t(obj.layer_index);
+    n = std::max(n, p + 1u);
+    if (p >= capacity) continue;
+    out_caps[p] |= FLYX_COLD_CAP_DENSE_MLP_CPU;
+    if (all_exact) out_caps[p] |= FLYX_COLD_CAP_DENSE_MLP_EXACT;
+  }
   *out_n_layers = n;
   return 0;
 }
@@ -393,56 +417,100 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
 void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_res_object* objects, uint32_t n_objects,
                               uint32_t n_cold_splits, const char* op_name) {
   if (!m || n_objects == 0 || !objects) return;
-  std::vector<int> layers;
+  std::vector<int> expert_layers;
+  std::vector<int> dense_layers;
   for (uint32_t i = 0; i < n_objects; ++i) {
     const flyx_res_object& o = objects[i];
     if (o.compute_target != FLYX_RES_COMPUTE_CPU) continue;
-    if (o.kind != FLYX_RES_OBJ_EXPERT_GROUP || o.owner_kind != FLYX_RES_OWNER_LAYER || o.owner_index < 0) {
+    if (o.owner_kind == FLYX_RES_OWNER_LAYER && o.owner_index >= 0 && o.kind == FLYX_RES_OBJ_EXPERT_GROUP) {
+      expert_layers.push_back(o.owner_index);
+    } else if (o.owner_kind == FLYX_RES_OWNER_LAYER && o.owner_index >= 0 && o.kind == FLYX_RES_OBJ_DENSE_WEIGHTS) {
+      dense_layers.push_back(o.owner_index);
+    } else {
       throw std::invalid_argument(std::string("object ") + (o.name ? o.name : "?") +
-                                  " asks for CPU compute, which only a layer's routed experts have");
+                                  " asks for CPU compute, which only a layer's routed experts or dense MLP have");
     }
-    layers.push_back(o.owner_index);
   }
-  if (layers.empty()) {
+  if (expert_layers.empty()) {
     if (PagedWeightsState* st = m->paged_weights.get(); st && st->workers()) st->hybrid_planes_pending = true;
-    return;
   }
-  std::sort(layers.begin(), layers.end());
-  layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
+  if (expert_layers.empty() && dense_layers.empty()) return;
   PagedWeightsState* st = m->paged_weights.get();
-  if (!st || !st->migrated || st->expert_layers.empty()) {
-    throw std::runtime_error("the plan hands cold experts to the CPU before any paged expert layer is bound");
+  if (!st || !st->migrated) {
+    throw std::runtime_error("the plan hands cold weights to the CPU before paged weights are bound");
   }
   auto layer_text = [](int p) { return "layer " + std::to_string(p); };
-  for (int p : layers) {
-    const auto it = st->phys_to_expert.find(p);
-    if (it == st->phys_to_expert.end()) {
-      throw std::runtime_error("the plan hands " + layer_text(p) + "'s cold experts to the CPU, but no paged expert " +
-                               layer_text(p) + " is bound");
+  if (!expert_layers.empty()) {
+    std::sort(expert_layers.begin(), expert_layers.end());
+    expert_layers.erase(std::unique(expert_layers.begin(), expert_layers.end()), expert_layers.end());
+    if (st->expert_layers.empty()) {
+      throw std::runtime_error("the plan hands cold experts to the CPU before any paged expert layer is bound");
     }
-    const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, *st, it->second);
-    if (!fit.gate_up) {
-      throw std::runtime_error("the plan hands " + layer_text(p) + "'s cold experts to the CPU, which cannot run them: " +
-                               fit.why);
-    }
-  }
-  if (m->verbose && n_cold_splits)
-    std::fprintf(stderr, "flyx-cuda: routed CPU split for %zu cold layers (%s)\n", layers.size(),
-                 op_name ? op_name : "?");
-  std::string why;
-  if (!ensure_paged_hybrid_pool(m, *st, &why)) {
-    throw std::runtime_error("the plan hands cold experts to the CPU, but " + why);
-  }
-  // Always re-sync readable slabs and pre-repacked Q4_K panels after load_plan updates compute_target (unchanged
-  // panels are retained in O(N) hash checks with zero repacking).
-  st->hybrid_planes_pending = true;
-  for (int p : layers) {
-    for (int blk : st->expert_layers[st->phys_to_expert.at(p)].moe_blocks) {
-      if (!std::get<MoeBlock>(m->blocks[size_t(blk)]).paged_hybrid_ready) {
+    for (int p : expert_layers) {
+      const auto it = st->phys_to_expert.find(p);
+      if (it == st->phys_to_expert.end()) {
+        throw std::runtime_error("the plan hands " + layer_text(p) + "'s cold experts to the CPU, but no paged expert " +
+                                 layer_text(p) + " is bound");
+      }
+      const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, *st, it->second);
+      if (!fit.gate_up) {
         throw std::runtime_error("the plan hands " + layer_text(p) +
-                                 "'s cold experts to the CPU, but the CPU workers attached at load do not serve it");
+                                 "'s cold experts to the CPU, which cannot run them: " + fit.why);
       }
     }
+    if (m->verbose && n_cold_splits)
+      std::fprintf(stderr, "flyx-cuda: routed CPU split for %zu cold layers (%s)\n", expert_layers.size(),
+                   op_name ? op_name : "?");
+    std::string why;
+    if (!ensure_paged_hybrid_pool(m, *st, &why)) {
+      throw std::runtime_error("the plan hands cold experts to the CPU, but " + why);
+    }
+    // Always re-sync readable slabs and pre-repacked Q4_K panels after load_plan updates compute_target (unchanged
+    // panels are retained in O(N) hash checks with zero repacking).
+    st->hybrid_planes_pending = true;
+    for (int p : expert_layers) {
+      for (int blk : st->expert_layers[st->phys_to_expert.at(p)].moe_blocks) {
+        if (!std::get<MoeBlock>(m->blocks[size_t(blk)]).paged_hybrid_ready) {
+          throw std::runtime_error("the plan hands " + layer_text(p) +
+                                   "'s cold experts to the CPU, but the CPU workers attached at load do not serve it");
+        }
+      }
+    }
+  }
+  if (!dense_layers.empty()) {
+    std::sort(dense_layers.begin(), dense_layers.end());
+    dense_layers.erase(std::unique(dense_layers.begin(), dense_layers.end()), dense_layers.end());
+    const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
+    int max_hidden = 0;
+    int max_inter = 0;
+    for (int p : dense_layers) {
+      const auto it = st->phys_to_dense.find(p);
+      if (it == st->phys_to_dense.end()) {
+        throw std::runtime_error("the plan hands " + layer_text(p) + "'s dense MLP to the CPU, but no paged dense " +
+                                 layer_text(p) + " is bound");
+      }
+      const DenseObject& obj = st->dense_objs[it->second];
+      bool found_mlp = false;
+      for (int blk : obj.blocks) {
+        if (blk < 0 || size_t(blk) >= m->blocks.size()) continue;
+        const auto* mlp = std::get_if<MlpBlock>(&m->blocks[size_t(blk)]);
+        if (!mlp) continue;
+        found_mlp = true;
+        if (!dense_mlp_cpu_fit(*mlp, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4)) {
+          throw std::runtime_error("the plan hands " + layer_text(p) +
+                                   "'s dense MLP to the CPU, which cannot run its dtype, shape, or flags");
+        }
+        max_hidden = std::max(max_hidden, mlp->hidden);
+        max_inter = std::max(max_inter, mlp->inter);
+      }
+      if (!found_mlp) {
+        throw std::runtime_error("the plan hands " + layer_text(p) +
+                                 "'s dense weights to the CPU, but the layer has no dense MLP block");
+      }
+    }
+    if (!st->dense_cpu_mlp) st->dense_cpu_mlp = std::make_unique<DenseCpuMlpRuntime>();
+    st->dense_cpu_mlp->ensure_ready(effective_hybrid_threads(m->opt), m->opt.expert_cpu_spin_us, m->opt.expert_simd,
+                                    FLYX_MAX_ROWS, max_hidden, max_inter);
   }
 }
 

@@ -303,6 +303,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_split") == 0) filtered_test = sweep_hybrid_split;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
+    if (std::strcmp(argv[2], "dense_cpu_mlp_exact") == 0) filtered_test = test_dense_cpu_mlp_exact;
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks_family;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
@@ -312,6 +313,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
     if (std::strcmp(argv[2], "sampling") == 0) filtered_test = test_sampling_family;
+    if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
     if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;

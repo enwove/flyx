@@ -45,6 +45,7 @@
 #include <type_traits>
 
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/gemm_blocks_ops.h"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
 #include "flyx/gemm_tables.inc"
@@ -213,6 +214,7 @@ struct RoundGluArgs {
   int ld = 0, I = 0, col0 = 0;
   Out o{nullptr, nullptr, nullptr, nullptr};
   int act = FLYX_MOE_SWIGLU;  // the gate's activation (RoundGlu::act)
+  bool exact = false;         // RoundGlu::exact (situ_exact::situ for SwiGLU)
 };
 
 // The launch's column of a GLU's group g whose j-th column (0..63: 32 of gate, then 32 of up; the up run alone:
@@ -410,7 +412,10 @@ __device__ __forceinline__ void round_glu(const Tables& T, const typename F::Loc
     if (w == k % NW) {
       for (int r = 0; r < rows; ++r) {
         const float gate = both ? s[r * 64 + lane] : __ldcg(glu.gu + size_t(r) * glu.ld + 32 * g + lane);
-        put_q8(glu.o, r, g, glu_act(glu.act, gate) * s[r * 64 + 32 + lane]);
+        const float up_v = s[r * 64 + 32 + lane];
+        const float act_v = (glu.exact && glu.act == FLYX_MOE_SWIGLU) ? situ_exact::situ(gate, up_v, 0.f, 0.f)
+                                                                      : glu_act(glu.act, gate) * up_v;
+        put_q8(glu.o, r, g, act_v);
       }
     }
   }
@@ -1602,6 +1607,7 @@ inline RoundGluArgs round_glu_args(const Launch& L, const BlockMat& W, const flo
   g.I = u.I;
   g.col0 = int(col0);
   g.act = u.act;
+  g.exact = u.exact;
   g.o.q8 = sc.q8_glu;
   g.o.q8_d = sc.q8_glu_scale;
   g.o.q8_sums = sc.q8_glu_sums;

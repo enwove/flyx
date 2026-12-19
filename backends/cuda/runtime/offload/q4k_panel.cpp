@@ -12,6 +12,7 @@
 #include <cstring>
 #include <new>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #include "ops/dtype/ggml.h"
@@ -304,6 +305,12 @@ const char* q4k_panel_isa_name(Q4KPanelIsa isa) {
     case Q4KPanelIsa::avx512_vnni: return "avx512_vnni";
   }
   return "unknown";
+}
+
+Q4KPanelIsa q4k_panel_isa_limit(int simd_bits) {
+  if (simd_bits >= 512) return q4k_panel_isa_from_cpu_isa(CpuIsa::avx512);
+  if (simd_bits >= 256) return q4k_panel_isa_from_cpu_isa(CpuIsa::avx2);
+  return Q4KPanelIsa::scalar;
 }
 
 Q4KPanelMatrix repack_q4k_panels_split(const uint8_t* payload, size_t payload_stride, const uint8_t* scales,

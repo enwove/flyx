@@ -473,7 +473,7 @@ void test_epoch_recompute_from_position() {
 // Prefetch is optional. Require the current ABI regardless of which optional hooks are present.
 void test_optional_prefetch_inputs() {
   Fixture f;
-  CHECK(FLYX_BACKEND_ABI_VERSION == 133u);
+  CHECK(FLYX_BACKEND_ABI_VERSION == 134u);
   CHECK(f.api.prefetch_inputs == nullptr);
   CHECK(flyx_backend_abi_compatible(&f.api) != 0);
 

@@ -2034,13 +2034,21 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const WalkResult hw = walk(m, wp, wopt);
             if (!hw.valid || hw.host_peak_bytes <= home_b.pinned_bytes) break;
             int pick = -1;
+            int pick_cpu = -1;
             for (const ResourceObject& o : m.objects) {
               const size_t id = size_t(o.id);
               if (!is_dense_class(o.kind) || o.bytes == 0 || wp.keep[id] == Keep::resident) continue;
-              if (wp.host_tier[id] != int8_t(FLYX_RES_HOST_PINNED) || wp.compute_target[id] == FLYX_RES_COMPUTE_CPU)
-                continue;
+              if (wp.host_tier[id] != int8_t(FLYX_RES_HOST_PINNED)) continue;
               if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
-              pick = o.id;  // the last such object in manifest order
+              if (wp.compute_target[id] == FLYX_RES_COMPUTE_CPU) {
+                pick_cpu = o.id;
+              } else {
+                pick = o.id;  // the last non-CPU pinned dense object in manifest order
+              }
+            }
+            if (pick < 0 && pick_cpu >= 0) {
+              pick = pick_cpu;
+              dense_cpu_objects.erase(pick);
             }
             if (pick < 0) {
               // No dense copy is left pinned, yet a weight the ring cannot stream (the head, the embed) is still read

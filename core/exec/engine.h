@@ -713,6 +713,7 @@ class Engine {
   bool seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                 std::string* err);
   void refresh_cold_layer_caps();
+  void rebuild_dense_cpu_fits();
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // The prompt the load's rounds are timed on and its prefill warm-up runs on, its last 64
@@ -745,6 +746,8 @@ class Engine {
     drafter_ = "none";
     cached_allow_host_compute_ = true;
     cached_force_host_compute_ = false;
+    cached_disable_dense_cpu_ = false;
+    cached_dense_cpu_fits_.clear();
     cached_explicit_pinned_mb_ = -1;
     cached_decode_round_width_ = 0;
     cached_widest_round_rows_ = 0;
@@ -755,6 +758,8 @@ class Engine {
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
   bool cached_allow_host_compute_ = true;
   bool cached_force_host_compute_ = false;
+  bool cached_disable_dense_cpu_ = false;
+  std::vector<plan::DenseCpuFit> cached_dense_cpu_fits_;
   int64_t cached_explicit_pinned_mb_ = -1;
   int cached_decode_round_width_ = 0;
   int cached_widest_round_rows_ = 0;

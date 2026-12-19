@@ -23,19 +23,6 @@ namespace {
 // The hybrid's mode now for rounds of `rows` (the online take may choose it per row class: HybridPool::down_mode).
 int hybrid_mode_of(const HybridPool* pool, int rows) { return pool ? (pool->down_mode(rows) ? 2 : 1) : 0; }
 
-Q4KPanelRates cached_q4k_panel_rates(int threads, CpuIsa isa) {
-  static std::mutex mu;
-  static std::map<std::pair<int, int>, Q4KPanelRates> cache;
-  const std::pair<int, int> key{threads, int(isa)};
-  {
-    std::lock_guard<std::mutex> lock(mu);
-    if (const auto it = cache.find(key); it != cache.end()) return it->second;
-  }
-  const Q4KPanelRates measured = measure_q4k_panel_rates(threads, isa);
-  std::lock_guard<std::mutex> lock(mu);
-  return cache.emplace(key, measured).first->second;
-}
-
 void scan_moe_dtypes(const MoeBlock& moe, bool* has_q4k, bool* has_nvfp4) {
   auto check_mat = [&](const ExpertMat& mat, ExpertMatPlanes planes) {
     if (planes.blk_data) {
@@ -68,30 +55,78 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   out->capture_seconds = double(m->graph_capture_ns.load(std::memory_order_relaxed)) * 1e-9;
   const bool has_paged_moe =
       std::any_of(m->blocks.begin(), m->blocks.end(), [](const Block& b) { return std::holds_alternative<MoeBlock>(b); });
-  if (!has_paged_moe) return 0;  // nothing offloaded: no choice to report
+  // Identify non-target (drafter / MoE-beside) MLP blocks so target dense Q4_K SwiGLU models also report calibrated
+  // CPU panel rates and Gate 4 exactness even when they have no MoE layers.
+  std::vector<uint8_t> non_target_blk(m->blocks.size(), 0);
+  auto mark_non_target = [&](int bi) {
+    if (bi >= 0 && size_t(bi) < non_target_blk.size()) non_target_blk[size_t(bi)] = 1;
+  };
+  for (const auto& b : m->blocks) {
+    if (const auto* mtp = std::get_if<MtpBlock>(&b)) {
+      mark_non_target(mtp->mlp);
+    } else if (const auto* kmtp = std::get_if<KvSharedMtpBlock>(&b)) {
+      for (int l = 0; l < kmtp->layers; ++l) {
+        mark_non_target(kmtp->first_layer + 2 * l);
+        mark_non_target(kmtp->first_layer + 2 * l + 1);
+      }
+    } else if (const auto* moe = std::get_if<MoeBlock>(&b); moe && moe->mlp >= 0) {
+      mark_non_target(moe->mlp);
+    }
+  }
+  const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
+  bool has_dense_q4k = false;
+  bool any_dense_q4k_exact = false;
+  for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+    if (non_target_blk[bi]) continue;
+    const auto* mlp = std::get_if<MlpBlock>(&m->blocks[bi]);
+    if (!mlp) continue;
+    bool mlp_exact = false;
+    if (paged::dense_mlp_cpu_fit(*mlp, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4, &mlp_exact)) {
+      has_dense_q4k = true;
+      any_dense_q4k_exact = any_dense_q4k_exact || mlp_exact;
+    }
+  }
+  if (!has_paged_moe && !has_dense_q4k) return 0;  // nothing offloaded to CPU: no choice to report
   try {
+    out->exact_situ = exact_situ;
+    if (!has_paged_moe) {
+      // Pure dense Q4_K model: calibrate CPU 16-row panel DRAM BW & L2 compute ceiling via cached_q4k_panel_rates()
+      // (no MoE NVFP4 probes needed; < 1 ms on cached loads).
+      out->rounds = kNvfp4RoundsQ8;
+      out->cpu_gpu_order = any_dense_q4k_exact;
+      Q4KPanelRates qr{};
+      uint64_t machine = 0;
+      const int eff_threads = effective_hybrid_threads(m->opt);
+      {
+        std::lock_guard<std::mutex> lock(m->plan_rates_mu);
+        if (!m->plan_q4k_rates_ready) {
+          m->plan_q4k_rates = cached_q4k_panel_rates(m->opt);
+          if (m->plan_machine == 0) m->plan_machine = expert_path_machine_key(m->opt);
+          m->plan_q4k_rates_ready = true;
+        }
+        qr = m->plan_q4k_rates;
+        machine = m->plan_machine;
+        out->cold_worker_threads = eff_threads;
+      }
+      out->machine = machine;
+      out->hybrid_dot[kNvfp4RoundsQ8] = qr.bw_gbs * 1e9;
+      out->cpu_cold_flops[kNvfp4RoundsQ8] = qr.gflops * 1e9;
+      out->hybrid_threads = eff_threads;
+      return 0;
+    }
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
-    out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
     // Split-plane CPU cold kernels (cold_q8.cpp for NVFP4/Q8_0, q4k_panel.cpp panel_cu32 for Q4_K) reproduce GPU
     // k_moe_blocks_q8_dp4a bit-for-bit (0 ULP, 32-stream warp xor-tree). Report cpu_gpu_order=true only when every
     // target MoE block in the model uses one of those bit-exact dtypes with exact SiTU/SwiGLU and no biases
     // (draft-only MTP MoE blocks stay resident as drafter_weights and never run on the cold CPU path, matching
     // nvfp4_expert_file). The per-block rule is cold_layer_caps' CPU_EXACT bit's (ABI 112), so global and per-layer
     // evidence agree.
-    std::vector<uint8_t> draft_moe(m->blocks.size(), 0);
-    for (const auto& b : m->blocks) {
-      if (const auto* mtp = std::get_if<MtpBlock>(&b);
-          mtp && mtp->mlp >= 0 && size_t(mtp->mlp) < m->blocks.size() &&
-          std::holds_alternative<MoeBlock>(m->blocks[size_t(mtp->mlp)])) {
-        draft_moe[size_t(mtp->mlp)] = 1;
-      }
-    }
     bool all_moe_bit_exact = out->exact_situ;
     bool any_moe = false;
     bool has_q4k_moe = false;
     bool has_nvfp4_moe = false;
     for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
-      if (draft_moe[bi] || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
+      if (non_target_blk[bi] || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
       const auto& moe = std::get<MoeBlock>(m->blocks[bi]);
       any_moe = true;
       scan_moe_dtypes(moe, &has_q4k_moe, &has_nvfp4_moe);
@@ -129,11 +164,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     // sees the true ~45-51 GB/s panel streaming rate and multi-row GFLOP/s instead of the NVFP4 probe or zero.
     if (has_q4k_moe && !expert_path_rates_overridden() && out->rounds >= 0 && out->rounds < 3 &&
         (!has_nvfp4_moe || out->rounds == kNvfp4RoundsMma)) {
-      const CpuIsa widest = cold_fast_isa();
-      const CpuIsa q4k_isa = m->opt.expert_simd >= 512 ? widest
-                             : m->opt.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2)
-                                                         : CpuIsa::scalar;
-      const Q4KPanelRates qr = cached_q4k_panel_rates(out->cold_worker_threads, q4k_isa);
+      const Q4KPanelRates qr = cached_q4k_panel_rates(m->opt);
       if (qr.bw_gbs > 0.0) out->hybrid_dot[out->rounds] = qr.bw_gbs * 1e9;
       if (qr.gflops > 0.0) out->cpu_cold_flops[out->rounds] = qr.gflops * 1e9;
     }

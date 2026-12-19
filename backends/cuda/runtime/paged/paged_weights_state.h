@@ -8,6 +8,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/offload/dense_cpu_mlp_runtime.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 
@@ -42,6 +43,7 @@ struct DenseObject {
   uint8_t* baseline_base = nullptr;  // fixed-VA / host_read baseline set by bind_paged_weights
   uint8_t* last_bound_base = nullptr;
   bool currently_resident = false;
+  bool currently_cpu_mlp = false;
   bool test_gpu_accessible = false;  // used only by synthetic from_test fixtures
 };
 
@@ -273,6 +275,7 @@ struct PagedWeightsState {
   bool has_decode_sig = false;
   bool initial_high_zone_populated = false;
   std::vector<uint8_t*> last_decode_dense_bases;
+  std::vector<uint8_t> last_decode_dense_cpu;
   std::vector<const uint8_t*> last_decode_expert_bases;
   std::vector<uint8_t> last_decode_expert_gather;
   bool paged_gather_measured = false;
@@ -295,6 +298,7 @@ struct PagedWeightsState {
   size_t pageable_decode_buf_bytes = 0;
   size_t pageable_stage_planned = 0;  // what the bound plan's rounds take: take_pageable_stage holds it
   DecodeDenseRing dense_ring;
+  std::unique_ptr<DenseCpuMlpRuntime> dense_cpu_mlp;
   size_t last_retier_moves = 0;
   size_t last_retier_bytes = 0;
   double last_retier_ms = 0.0;
@@ -342,6 +346,7 @@ struct PagedWeightsState {
       pool->clear_planes();
       if (owner_model->cpu_execution) owner_model->cpu_execution->stop();
     }
+    dense_cpu_mlp.reset();
     dense_ring.destroy();
     pageable_decode_vmm.release();
     if (pageable_decode_raw) {
