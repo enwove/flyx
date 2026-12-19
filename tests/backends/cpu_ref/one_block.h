@@ -7,6 +7,7 @@
 #include <limits>
 #include <vector>
 
+#include "core/interfaces/abi_checks.h"
 #include "include/flyx/backend_abi.h"
 
 namespace flyx::test::cpu_ref {
@@ -555,6 +556,109 @@ inline const std::vector<GdpRuleCase>& gdp_rule_cases() {
        },
        "gdn block 0: Mamba-2 (FLYX_GDN_RULE_SSM) beside updates > 1, q, k and v apart, decay_min, gate_first or "
        "out_norm_heads"},
+  };
+  return cases;
+}
+
+// An attention block with DeepSeek's lightning indexer (ABI 142 index_mode DSA) as NemoChonk's has it, at these tests'
+// sizes (MQA without rotary, 2 index heads of 16, a budget of 4 positions), between an embedding and a head, with its
+// K/V and INDEXER states; and spare tensors of the shapes its rule cases (dsa_cases) set.
+struct DsaModel : OneBlock {
+  enum { kEmbed, kAttn, kHead, kBlocks };
+  enum { kKv, kIndexer, kStates };
+  static constexpr int kVocab = 16, kIndexHeads = 2, kIndexDim = 16, kBudget = 4;
+  std::vector<flyx_block> blocks = std::vector<flyx_block>(kBlocks);
+  int head_norm = -1, index_norm = -1, sinks = -1;  // [kHead], [kIndexDim], [n_heads]
+  flyx_lora q_adapter{};
+
+  DsaModel() {
+    blocks[kEmbed].kind = FLYX_BLOCK_EMBED;
+    blocks[kEmbed].embed.hidden = kHidden;
+    blocks[kEmbed].embed.vocab = kVocab;
+    blocks[kEmbed].embed.table = tensor(kVocab, kHidden);
+    blocks[kAttn] = make_attn();
+    flyx_attn_block& a = blocks[kAttn].attn;
+    a.rot_dim = 0;
+    a.kv = kKv;
+    a.has_indexer = 1;
+    a.index_q = tensor(kIndexHeads * kIndexDim, kHidden);
+    a.index_k = tensor(kIndexDim, kHidden);
+    a.index_heads = kIndexHeads;
+    a.index_kv_heads = 1;
+    a.index_dim = kIndexDim;
+    a.group_size = 1;
+    a.token_budget = kBudget;
+    a.index_state = kIndexer;
+    a.index_q_norm = a.index_k_norm = flyx_norm{-1, 0, 0.0, 1e-6};
+    a.index_mode = FLYX_INDEX_DSA;
+    a.index_w = tensor(kIndexHeads, kHidden);
+    a.index_key_bits = 16;
+    a.index_q_in = flyx_vnorm{FLYX_NORM_LAYER, tensor(kHidden), tensor(kHidden), 0, 0.0, 1e-6};
+    a.index_k_out = flyx_vnorm{FLYX_NORM_LAYER, tensor(kIndexDim), tensor(kIndexDim), 0, 0.0, 1e-6};
+    blocks[kHead].kind = FLYX_BLOCK_HEAD;
+    blocks[kHead].head.hidden = kHidden;
+    blocks[kHead].head.vocab = kVocab;
+    blocks[kHead].head.norm = norm();
+    blocks[kHead].head.w = tensor(kVocab, kHidden);
+    head_norm = tensor(kHead);
+    index_norm = tensor(kIndexDim);
+    sinks = tensor(2);
+    q_adapter = adapter(kHidden, 2 * kHead);
+    states.resize(kStates);
+    states[kKv] = kv_state();
+    states[kIndexer].kind = FLYX_STATE_INDEXER;
+    states[kIndexer].layers = 1;
+    states[kIndexer].n_kv = 1;
+    states[kIndexer].head_dim = kIndexDim;
+    done();
+    desc.vocab = kVocab;
+    desc.n_blocks = kBlocks;
+    desc.blocks = blocks.data();
+  }
+  flyx_attn_block& attn() { return blocks[kAttn].attn; }
+};
+
+// One of ABI 142's DSA rules (backend_abi.h flyx_attn_block) broken alone on DsaModel, and the reason a backend that
+// runs DSA refuses it with (core/interfaces/abi_checks.h, after "attn block 1: "); null where the model opens.
+struct DsaCase {
+  const char* what;
+  void (*set)(DsaModel&);
+  const char* reason;
+};
+
+inline const std::vector<DsaCase>& dsa_cases() {
+  namespace rules = flyx::interfaces::abi_checks;
+  using M = DsaModel;
+  static const std::vector<DsaCase> cases = {
+      {"NemoChonk's DSA attention", [](M&) {}, nullptr},
+      {"its index keys kept in float32", [](M& m) { m.attn().index_key_bits = 32; }, nullptr},
+      {"an index mode past DSA", [](M& m) { m.attn().index_mode = 2; }, rules::kIndexMode},
+      {"DSA without an indexer", [](M& m) { m.attn().has_indexer = 0; }, rules::kDsaIndexer},
+      {"DSA without head weights", [](M& m) { m.attn().index_w = -1; }, rules::kDsaIndexW},
+      {"DSA keys of 8 bits", [](M& m) { m.attn().index_key_bits = 8; }, rules::kDsaKeyBits},
+      {"DSA keys of no width (0)", [](M& m) { m.attn().index_key_bits = 0; }, rules::kDsaKeyBits},
+      {"DSA's query input an RMSNorm", [](M& m) { m.attn().index_q_in.kind = FLYX_NORM_RMS; }, rules::kDsaNorms},
+      {"DSA's query input without its bias", [](M& m) { m.attn().index_q_in.b = -1; }, rules::kDsaNorms},
+      {"DSA's key norm without its weight", [](M& m) { m.attn().index_k_out.w = -1; }, rules::kDsaNorms},
+      {"DSA over groups of 2 positions", [](M& m) { m.attn().group_size = 2; }, rules::kDsaGroup},
+      {"DSA of 2 index K/V heads", [](M& m) { m.attn().index_kv_heads = 2; }, rules::kDsaIndexKvHeads},
+      {"DSA beside rotary dims", [](M& m) { m.attn().rot_dim = kHead; }, rules::kDsaRotary},
+      {"DSA beside interleaved rotary", [](M& m) { m.attn().rope_kind = FLYX_ROPE_INTERLEAVED; }, rules::kDsaRotary},
+      {"DSA beside YaRN", [](M& m) { m.attn().yarn.factor = 2.0; }, rules::kDsaRotary},
+      {"DSA beside 3D rotary", [](M& m) { m.attn().mrope_section[0] = 8; }, rules::kDsaRotary},
+      {"DSA beside a q norm", [](M& m) { m.attn().q_norm.w = m.head_norm; }, rules::kDsaQkNorm},
+      {"DSA beside a k norm", [](M& m) { m.attn().k_norm.w = m.head_norm; }, rules::kDsaQkNorm},
+      {"DSA beside sinks", [](M& m) { m.attn().sinks = m.sinks; }, rules::kDsaSinks},
+      {"DSA beside a window", [](M& m) { m.attn().window = 4; }, rules::kDsaWindow},
+      {"DSA beside another block's K/V",
+       [](M& m) {
+         m.attn().kv_shared = 1;
+         m.attn().k = m.attn().v = -1;
+       },
+       rules::kDsaKvShared},
+      {"DSA beside an adapter on q", [](M& m) { m.attn().lora[FLYX_LIN_Q] = m.q_adapter; }, rules::kDsaAdapters},
+      {"DSA beside an index query norm", [](M& m) { m.attn().index_q_norm.w = m.index_norm; }, rules::kDsaIndexNorms},
+      {"DSA beside an index key norm", [](M& m) { m.attn().index_k_norm.w = m.index_norm; }, rules::kDsaIndexNorms},
   };
   return cases;
 }

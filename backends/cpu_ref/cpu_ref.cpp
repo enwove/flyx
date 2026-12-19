@@ -43,8 +43,9 @@ namespace {
 thread_local std::string g_error;
 
 // What cpu_ref runs of ABI 142's modes and fields: each unit's ops commit sets its own, and checks its rules in
-// open_model with core/interfaces/abi_checks.h's strings.
-constexpr flyx::interfaces::abi_checks::Implemented kImplemented{.hc_read_write = true, .gated_delta_product = true};
+// open_model with core/interfaces/abi_checks.h's strings (DSA: index_mode_refusal).
+constexpr flyx::interfaces::abi_checks::Implemented kImplemented{
+    .hc_read_write = true, .gated_delta_product = true, .dsa = true};
 
 int fail(const std::string& msg) {
   g_error = msg;
@@ -868,8 +869,56 @@ void q_proj(const RefModel* M, const flyx_attn_block& B, const double* h, int R,
   }
 }
 
-// Retain raw keys and their RoPE coordinates. Pool before normalization and rotate at each group's first token.
+// DeepSeek's lightning indexer (index_mode DSA, backend_abi.h) for the row at pos, x its normed input: the row's index
+// key written to index_state first (D of a position's D + 3 values; the 3 coordinates QSA keeps stay unused), so it
+// competes; then every position while there are no more than token_budget (empty: dense), else the token_budget best
+// by ops::dsa_score.
+std::vector<int> dsa_positions(RefSeq* s, const flyx_attn_block& b, const double* x, int pos) {
+  const RefModel* M = s->m;
+  const int D = b.index_dim, Q = b.index_heads, H = b.hidden;
+  double* keys = s->K[b.index_state][0].data();
+  auto key = [&](int t) { return keys + size_t(t) * (D + 3); };
+  Vec projected(D);
+  lin(M, b.index_k, x, 1, H, D, projected.data(), s->rows);
+  dsa_key(projected.data(), M->vec(b.index_k_out.w).data(), M->vec(b.index_k_out.b).data(), b.index_k_out.eps, D,
+          b.index_key_bits, key(pos));
+  if (pos + 1 <= b.token_budget) return {};
+  Vec normed(H), queries(size_t(Q) * D), weights(Q), scores(size_t(pos) + 1);
+  vnorm(M, b.index_q_in, x, H, normed.data());
+  lin(M, b.index_q, normed.data(), 1, H, Q * D, queries.data(), s->rows);
+  lin(M, b.index_w, x, 1, H, Q, weights.data(), s->rows);
+  for (double& w : weights) w /= std::sqrt(double(D) * Q);
+  for (int t = 0; t <= pos; ++t) scores[size_t(t)] = dsa_score(queries.data(), weights.data(), key(t), Q, D);
+  return qsa_positions(scores, pos + 1, 1, b.token_budget);
+}
+
+// An attention block's index_mode against backend_abi.h's rules for DSA, in core/interfaces/abi_checks.h's words (the
+// CUDA backend's); null where it opens.  QSA reads none of DSA's fields.
+const char* index_mode_refusal(const flyx_attn_block& b) {
+  namespace rules = flyx::interfaces::abi_checks;
+  if (b.index_mode != FLYX_INDEX_QSA && b.index_mode != FLYX_INDEX_DSA) return rules::kIndexMode;
+  if (b.index_mode == FLYX_INDEX_QSA) return nullptr;
+  auto layer_norm = [](const flyx_vnorm& n) { return n.kind == FLYX_NORM_LAYER && n.w >= 0 && n.b >= 0; };
+  if (!b.has_indexer) return rules::kDsaIndexer;
+  if (b.index_w < 0) return rules::kDsaIndexW;
+  if (b.index_key_bits != 16 && b.index_key_bits != 32) return rules::kDsaKeyBits;
+  if (!layer_norm(b.index_q_in) || !layer_norm(b.index_k_out)) return rules::kDsaNorms;
+  if (b.group_size != 1) return rules::kDsaGroup;
+  if (b.index_kv_heads != 1) return rules::kDsaIndexKvHeads;
+  if (b.rot_dim != 0 || b.rope_kind != FLYX_ROPE_PLAIN || rope_yarn_active(b.yarn) || has_mrope(b))
+    return rules::kDsaRotary;
+  if (b.q_norm.w >= 0 || b.k_norm.w >= 0) return rules::kDsaQkNorm;
+  if (b.sinks >= 0) return rules::kDsaSinks;
+  if (b.window != 0) return rules::kDsaWindow;
+  if (b.kv_shared) return rules::kDsaKvShared;
+  if (any_adapter(b.lora, 4)) return rules::kDsaAdapters;
+  if (b.index_q_norm.w >= 0 || b.index_k_norm.w >= 0) return rules::kDsaIndexNorms;
+  return nullptr;
+}
+
+// QSA: retain raw keys and their RoPE coordinates. Pool before normalization and rotate at each group's first token.
 std::vector<int> index_positions(RefSeq* s, const flyx_attn_block& b, const double* x, int pos, const int32_t* coords) {
+  if (b.index_mode == FLYX_INDEX_DSA) return dsa_positions(s, b, x, pos);
   const int D = b.index_dim, Q = b.index_heads, G = b.group_size;
   auto& keys = s->K[b.index_state][0];
   auto raw = [&](int i) { return keys.data() + size_t(i) * (D + 3); };
@@ -2864,6 +2913,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (k < FLYX_BLOCK_EMBED || k > FLYX_BLOCK_PER_LAYER_INPUT ||
           (k > FLYX_BLOCK_DFLASH2_LAYER && k < FLYX_BLOCK_VISION_STEM))  // 9 and 10: no block kind
         throw std::runtime_error("block kind " + std::to_string(k) + ": not implemented by cpu_ref");
+      if (const char* why = k == FLYX_BLOCK_ATTN ? index_mode_refusal(b.attn) : nullptr)
+        throw std::runtime_error(flyx::interfaces::abi_checks::block_refusal(k, i, why));
       if (k == FLYX_BLOCK_ATTN && b.attn.kv_shared && (b.attn.k >= 0 || b.attn.v >= 0 || b.attn.v_from_k))
         throw std::runtime_error("an attention block reading another's K/V with a k or v projection of its own");
       // an MLP's activation: a flyx_moe_act without parameters (an MoE block holds SITU's and SWIGLU_OAI's)

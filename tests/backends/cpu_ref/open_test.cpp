@@ -11,7 +11,7 @@
 // ExtendedKinds); the ones it runs held to their rules instead: a wide residual of HC READ and WRITE opens, and each
 // rule broken alone is refused in core/interfaces/abi_checks.h's words (one_block.h WideResidual, hc_rule_cases);
 // the gated delta product (one_block.h GatedDeltaProduct): what opens, its state's width, and each of its rules
-// broken alone, refused in those words.
+// broken alone, refused in those words; DSA's, each rule in those words (one_block.h dsa_cases).
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -28,7 +28,7 @@ namespace {
 namespace checks = flyx::interfaces::abi_checks;
 
 // What the reference runs of ABI 142's modes (backends/cpu_ref/cpu_ref.cpp kImplemented): its gate refuses the rest.
-constexpr checks::Implemented kReferenceRuns{.hc_read_write = true, .gated_delta_product = true};
+constexpr checks::Implemented kReferenceRuns{.hc_read_write = true, .gated_delta_product = true, .dsa = true};
 
 using flyx::test::check;
 using flyx::test::cpu_ref::kHead;
@@ -264,6 +264,7 @@ int main() {
   // alone, is refused in core/interfaces/abi_checks.h's words where the reference does not run it yet, and held to
   // its rules where it does (below), never refused as not implemented.
   {
+    namespace rules = flyx::interfaces::abi_checks;
     using flyx::test::cpu_ref::ExtendedKinds;
     const ExtendedKinds zeroed;
     const std::string why = refusal(zeroed);
@@ -279,6 +280,27 @@ int main() {
         check(got.find(checks::kNotImplemented) == std::string::npos,
               std::string(c.what) + ": run, so not refused as not implemented (" + got + ")");
     }
+    // DSA (the reference runs it): NemoChonk's attention opens, and each rule broken alone is refused by name.
+    using flyx::test::cpu_ref::DsaModel;
+    for (const flyx::test::cpu_ref::DsaCase& c : flyx::test::cpu_ref::dsa_cases()) {
+      DsaModel model;
+      c.set(model);
+      const std::string got = refusal(model);
+      if (!c.reason)
+        check(got.empty(), std::string(c.what) + ": opens" + (got.empty() ? "" : " (refused: " + got + ")"));
+      else
+        check(got == rules::block_refusal(FLYX_BLOCK_ATTN, DsaModel::kAttn, c.reason),
+              std::string(c.what) + ": refused (" + got + ")");
+    }
+    // QSA reads none of DSA's fields: an index_key_bits of 8, no head weights and no LayerNorms beside it open.
+    DsaModel qsa;
+    qsa.attn().index_mode = FLYX_INDEX_QSA;
+    qsa.attn().index_key_bits = 8;
+    qsa.attn().index_w = -1;
+    qsa.attn().index_q_in = qsa.attn().index_k_out = flyx_vnorm{};
+    const std::string qsa_why = refusal(qsa);
+    check(qsa_why.empty(), "QSA beside DSA's fields, unread: opens" +
+                               (qsa_why.empty() ? std::string() : " (refused: " + qsa_why + ")"));
     // An MTP layer over an MoE without hyper-connections (ABI 142 allows it, 2.8) names no new field: the reference
     // refuses it by its own rule, as before ABI 142, until the commit that runs it.
     ExtendedKinds moe_mtp;
