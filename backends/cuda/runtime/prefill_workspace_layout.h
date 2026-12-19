@@ -181,6 +181,10 @@ struct PrefillWorkspaceSpec {
   // Per-pass precomputed state & staging inputs.
   size_t part_floats = 0;               // prefill attention partials (prefill_part_floats)
   size_t gdn_pre_floats = 0;            // max GDN prefill chunk scratch floats across GDN states
+  // A gated delta product's (a GDN state with updates > 1) part of slot a: its pseudo set and those rows' outputs
+  // (RowBufs::gdp_pseudo, gdp_out), and the token set a fusion=0 pass spreads into them (RowBufs::pre, at slot a's
+  // start; 0 where no pass spreads: fused, or no chunked prefill), which puts them after it.
+  size_t gdp_pseudo_floats = 0, gdp_out_floats = 0, gdp_token_floats = 0;
   size_t decode_once_codes_bytes = 0;   // conditional decode-once weight codes staging
   size_t decode_once_scales_bytes = 0;  // conditional decode-once weight scales staging
   int dflash_stage_taps = 0;            // DFlash2/DSpine tap count for drafter_context staging
@@ -257,6 +261,10 @@ struct PrefillWorkspaceLayout {
   BufferSpan ple_input{};
   BufferSpan hc_norm{};
 
+  // A gated delta product's pseudo set and outputs, in slot a (PrefillWorkspaceSpec::gdp_pseudo_floats).
+  BufferSpan gdp_pseudo{};
+  BufferSpan gdp_out{};
+
   // Binding flags preserving carried RowBufs fields while clearing op-owned optional pointers cleanly.
   bool bind_gdn_pre = false;
   bool bind_part_cap = false;
@@ -318,6 +326,8 @@ struct PrefillWorkspaceLayout {
     bump(ple_embed);
     bump(ple_input);
     bump(hc_norm);
+    bump(gdp_pseudo);
+    bump(gdp_out);
     return hi;
   }
 };
@@ -616,7 +626,17 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
   }
   if (spec.rel_q > 0 || spec.moe_experts > 0) out.post_raw = cur.take_floats(size_t(R) * size_t(H));
 
-  const size_t pre_floats = spec.gdn_pre_floats;
+  // Slot a's GDN term: the prefill set (RowBufs::pre) at its start, a gated delta product's pseudo set and outputs at
+  // gdp_at (after the token set where a fusion=0 pass spreads from one).
+  const size_t gdp_at = spec.gdp_token_floats > 0 ? WorkspaceCursor::align_f(spec.gdp_token_floats) : 0;
+  const size_t gdp_floats = spec.gdp_pseudo_floats + spec.gdp_out_floats;
+  const size_t pre_floats = std::max(spec.gdn_pre_floats, gdp_floats > 0 ? gdp_at + gdp_floats : size_t(0));
+  auto place_gdp = [&](BufferSpan base_a) {
+    out.gdp_pseudo =
+        WorkspaceCursor::at_nonzero(base_a, gdp_at * sizeof(float), spec.gdp_pseudo_floats * sizeof(float));
+    out.gdp_out = WorkspaceCursor::at_nonzero(base_a, (gdp_at + spec.gdp_pseudo_floats) * sizeof(float),
+                                              spec.gdp_out_floats * sizeof(float));
+  };
   const int mcat_rows = spec.hc_streams > 0 ? std::max(R, spec.hc_streams) : R;
   size_t slot_p = size_t(R) * size_t(spec.proj);
   if (spec.mtp) slot_p = std::max(slot_p, WorkspaceCursor::align_f(size_t(mcat_rows) * 2 * size_t(H)) + size_t(R) * size_t(H));
@@ -679,6 +699,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     if (spec.index_proj > 0)
       out.index_proj = WorkspaceCursor::at_nonzero(overlay, p_bytes + act_only_bytes, index_proj_bytes);
     out.bind_gdn_pre = true;
+    place_gdp(base_a);
     if (spec.mtp) out.mx = base_a;
     if (spec.has_feats) out.cx = base_a;
     if (spec.ple_heads > 0) out.ple_embed = out.ple_input = base_a;
@@ -766,6 +787,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
   if (spec.has_feats) out.ckv = base_p;
   out.act = base_a;
   out.bind_gdn_pre = true;
+  place_gdp(base_a);
   if (spec.mtp) out.mx = base_a;
   if (spec.has_feats) out.cx = base_a;
   if (spec.ple_heads > 0) out.ple_embed = out.ple_input = base_a;
@@ -800,6 +822,9 @@ struct PrefillStepFloorPolicy {
   bool has_hc_collapse_step = false;
   bool has_paged_drafter_context = false;
   bool has_generic_drafter_context = false;
+  // A gated delta product's fusion=0 passes spread from a token set (PrefillWorkspaceSpec::gdp_token_floats) that
+  // the models' generic sizing, which quotes the fused pass, does not hold.
+  bool gdp_token_set = false;
 };
 
 // Computes ABI 113 prefill_workspace_minimum bytes using caller-provided layout queries (each delegating to
@@ -811,7 +836,7 @@ inline uint64_t compute_prefill_workspace_minimum(int32_t rows, int32_t step_kin
                                                   DrafterCtxFn&& drafter_ctx_bytes) {
   const bool decode_once = rows > FLYX_MAX_ROWS && rows >= policy.decode_once_from;
   const bool staging = policy.load_q8 || decode_once || policy.nvfp4_pass_bf16;
-  if (!policy.split_attention && !staging) return 0;
+  if (!policy.split_attention && !staging && !policy.gdp_token_set) return 0;
   uint64_t floor_bytes = 0;
   const bool any = step_kind == -1;
   if (any || step_kind == FLYX_RES_STEP_LAYER) floor_bytes = layer_max();

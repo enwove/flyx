@@ -3966,13 +3966,16 @@ void layer_major_carried_enclosing_rows() {
                 pre.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd.nk, gd.nv, gd.dk, gd.dv),
             "GdnBufs::o_v() matches BF16 T/A chunk scratch and op_sizing::gdn_prefill_floats");
   }
-  // A gated delta product's prefill set (3 updates a row: its u values, keys and betas beside q and g), core's term.
+  // A gated delta product's prefill (3 updates a token): gdn_chunk's pseudo-rows, a set at one update of 3 rows a
+  // token (GdnBufs::pseudo), and those rows' outputs (RowBufs::gdp_out) are core's term.
   GdnDims gd3{24, 24, 128, 64, 4};
   gd3.updates = 3;
   for (const int rows : {1, 64, 8192, 16384}) {
-    const GdnBufs pre = GdnBufs::prefill(std::max(rows, gdn_chunk_rows()), gd3);
-    require(pre.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd3.nk, gd3.nv, gd3.dk, gd3.dv, 3),
-            "a gated delta product's GdnBufs::prefill matches op_sizing::gdn_prefill_floats at 3 updates");
+    const GdnBufs ps = GdnBufs::pseudo(std::max(rows, gdn_chunk_rows()), gd3);
+    require(ps.d.updates == 1 && ps.rows_cap == 3 * std::max(rows, gdn_chunk_rows()) &&
+                ps.floats() + size_t(ps.rows_cap) * size_t(gd3.nv) * size_t(gd3.dv) ==
+                    interfaces::op_sizing::gdn_prefill_floats(rows, gd3.nk, gd3.nv, gd3.dk, gd3.dv, 3),
+            "a gated delta product's GdnBufs::pseudo and its outputs match op_sizing::gdn_prefill_floats at 3 updates");
   }
 }
 

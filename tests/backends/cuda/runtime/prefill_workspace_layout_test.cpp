@@ -8,11 +8,12 @@
 //     dead loop_msg[0..3*R*H) reuse, HC norm overlay, QSA index_proj in slot a, PLE slot-a sharing).
 //   * Byte-for-byte identity between core/interfaces/op_sizing.h manifest formulas (generic_workspace_bytes,
 //     generic_workspace_parts, head_op_workspace_bytes, drafter_context_workspace_bytes) and
-//     layout_prefill_workspace() across dense Qwen3/Muse, GDN Qwen3.5, Qwen4Exp HC+QSA+PLE+MoE, Inkling-2 looped
-//     ShortConv+RelAttn+MoE, Gemma 4 hd=512, and gpt-oss MXFP4 MoE shapes across small/medium/wide row counts.
+//     layout_prefill_workspace() across dense Qwen3/Muse, GDN Qwen3.5, NemoChonk's gated delta product (u = 3),
+//     Qwen4Exp HC+QSA+PLE+MoE, Inkling-2 looped ShortConv+RelAttn+MoE, Gemma 4 hd=512, and gpt-oss MXFP4 MoE shapes
+//     across small/medium/wide row counts.
 //   * Byte-for-byte identity between compute_prefill_workspace_minimum() and layout_prefill_workspace() /
-//     layer_max across split attention, load_q8, decode-once crossovers, NVFP4 whole-pass bf16 staging, HC expand /
-//     collapse, and paged/generic drafter contexts.
+//     layer_max across split attention, load_q8, decode-once crossovers, NVFP4 whole-pass bf16 staging, a gated
+//     delta product's fusion=0 token set, HC expand / collapse, and paged/generic drafter contexts.
 #include "backends/cuda/runtime/prefill_workspace_layout.h"
 
 #include <algorithm>
@@ -147,6 +148,8 @@ PrefillWorkspaceLayout verify_layout(const PrefillWorkspaceSpec& spec, const std
   check_span(lay.ple_embed, "ple_embed");
   check_span(lay.ple_input, "ple_input");
   check_span(lay.hc_norm, "hc_norm");
+  check_span(lay.gdp_pseudo, "gdp_pseudo");
+  check_span(lay.gdp_out, "gdp_out", false);  // right after the pseudo set: 8-byte aligned, as gdn_chunk's out
   return lay;
 }
 
@@ -201,6 +204,11 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.decode_once_scales_bytes = size_t(d.decode_once_scales_bytes);
   s.part_floats = manifest_prefill_part_floats(rows, d);
   s.gdn_pre_floats = size_t(os::gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates));
+  if (d.gdn_updates > 1 && d.gdn_nk > 0 && rows > 0) {  // a gated delta product's pseudo set (u rows a token), outputs
+    const int rg = std::max(rows, 2 * os::kGdnChunkSize);
+    s.gdp_pseudo_floats = size_t(os::gdn_prefill_floats(d.gdn_updates * rg, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv));
+    s.gdp_out_floats = size_t(d.gdn_updates) * size_t(rg) * size_t(d.gdn_nv) * size_t(d.gdn_dv);
+  }
   s.dflash_stage_taps = stage_taps;
   s.dflash_target_hidden = stage_taps > 0 ? d.hidden : 0;
   s.rows = rows;
@@ -224,6 +232,15 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.moe_stage.moe_mmq_inputs =
       d.moe_experts > 0 ? std::max(size_t(d.hidden), size_t(d.moe_topk) * size_t(d.moe_inter)) : 0;
   return s;
+}
+
+// A gated delta product's token set at u updates, which a fusion=0 pass spreads into the pseudo-rows (CUDA's
+// GdnBufs::prefill, written out): the chunked prefill's scratch, then a token's u values, q, u keys, u betas and g.
+size_t gdp_token_set_floats(int rows, int nk, int nv, int dk, int dv, int u) {
+  const uint64_t rg = uint64_t(std::max(rows, 2 * os::kGdnChunkSize)), kd = uint64_t(nk) * uint64_t(dk);
+  const uint64_t vd = uint64_t(nv) * uint64_t(dv), c = uint64_t(os::kGdnChunkSize), n = uint64_t(nv), x = uint64_t(u);
+  const uint64_t chunks = (rg + 2 * c - 2) / c;
+  return size_t(chunks * n * (c * c + 2 * c) + rg * (x * vd + kd + x * kd + x * n + n));
 }
 
 // ---- Test 1: Dense Qwen3 / Muse-like models -----------------------------------------------------
@@ -340,8 +357,10 @@ void test_gdn_and_qwen4exp_family() {
     }
   }
 
-  // NemoChonk Nano's gated delta product (3 updates a token): slot a holds the prefill set of u values, keys and betas
-  // a row, wider than the same heads' at one update
+  // NemoChonk Nano's gated delta product (3 updates a token): slot a holds the prefill on gdn_chunk's pseudo-rows, a
+  // set at one update of 3 rows a token and those rows' outputs (core's term, op_sizing::gdn_prefill_floats), wider
+  // than the same heads' set at one update; a fusion=0 pass's token set (GdnBufs::prefill at 3 updates) goes first, the
+  // pseudo set after it (prefill_workspace_minimum's extra).
   {
     os::GenericWorkspaceDims d{};
     d.hidden = 3072;
@@ -360,12 +379,27 @@ void test_gdn_and_qwen4exp_family() {
       const PrefillWorkspaceLayout lay = verify_layout(spec, tag);
       check(lay.total_bytes == os::generic_workspace_bytes(R, d, true),
             tag + ": exact match with op_sizing::generic_workspace_bytes");
+      const uint64_t rg = uint64_t(std::max(R, 2 * os::kGdnChunkSize)), vd = 24 * 64;
+      check(spec.gdp_pseudo_floats + spec.gdp_out_floats == spec.gdn_pre_floats && spec.gdp_out_floats == 3 * rg * vd,
+            tag + ": core's term is the pseudo set and its outputs");
+      check(lay.gdp_pseudo.offset == lay.act.offset && lay.gdp_out.offset == lay.gdp_pseudo.end() &&
+                lay.gdp_out.end() == lay.act.offset + spec.gdn_pre_floats * sizeof(float),
+            tag + ": the pseudo set at slot a's start, its outputs right after it");
       os::GenericWorkspaceDims one = d;
       one.gdn_updates = 1;
       const auto one_lay = cuda::layout_prefill_workspace(spec_from_generic_dims(one, R, WorkspaceOpKind::generic));
       check(spec.gdn_pre_floats > os::gdn_prefill_floats(R, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv) &&
                 lay.total_bytes > one_lay.total_bytes,
-            tag + ": the u = 3 prefill set is wider than one update's");
+            tag + ": the pseudo-rows are wider than one update's set");
+      PrefillWorkspaceSpec spread = spec;
+      spread.gdp_token_floats = gdp_token_set_floats(R, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates);
+      const PrefillWorkspaceLayout slay = verify_layout(spread, tag + ".fusion0");
+      const size_t tok_bytes = WorkspaceCursor::align_f(spread.gdp_token_floats) * sizeof(float);
+      check(slay.total_bytes == lay.total_bytes + tok_bytes,
+            tag + ": fusion=0 adds the token set, 256-byte aligned, and nothing else");
+      check(slay.gdp_pseudo.offset == slay.act.offset + tok_bytes &&
+                slay.gdp_out.offset == slay.gdp_pseudo.end() && slay.gdp_pseudo.bytes == lay.gdp_pseudo.bytes,
+            tag + ": fusion=0's pseudo set after the token set at slot a's start");
     }
   }
 
@@ -787,6 +821,59 @@ void test_prefill_workspace_minimum_exactness() {
       check(eval(R, FLYX_RES_STEP_DRAFTER_CONTEXT, nv) == want,
             "nvfp4_pass_bf16 + generic MTP/EAGLE-4: DRAFTER_CONTEXT == exact generic layout bytes");
       check(eval(R, FLYX_RES_STEP_HEAD, nv) == 0, "nvfp4_pass_bf16 without HC/load_q8: HEAD == 0");
+    }
+  }
+
+  // 6. A gated delta product's fusion=0 token set (the models' sizing quotes the fused pass): a layer step names its
+  //    widest carve, the embedding's and the head's steps their HC generic carve, each the fused carve plus the
+  //    token set; a paged drafter's context and a round name none.  Without it (fused), nothing names a floor.
+  {
+    os::GenericWorkspaceDims g{};
+    g.hidden = 3072;
+    g.k_max = 3072;
+    g.proj = 24 * 128 + 3 * (24 * 128 + 24 * 64) + 24 * 64 + 4 * 24;
+    g.act = 3072;
+    g.gdn_o = 24 * 64;
+    g.gdn_nk = g.gdn_nv = 24;
+    g.gdn_dk = 128;
+    g.gdn_dv = 64;
+    g.gdn_updates = 3;
+    g.q8_parts = true;
+    for (int hc : {0, 4}) {
+      g.hc_streams = hc;
+      for (int R : {1, 17, 256, 4096}) {
+        const std::string tag = "gdp token set[hc=" + std::to_string(hc) + ",R=" + std::to_string(R) + "]";
+        PrefillWorkspaceSpec spread = spec_from_generic_dims(g, R, WorkspaceOpKind::generic);
+        spread.gdp_token_floats = gdp_token_set_floats(R, g.gdn_nk, g.gdn_nv, g.gdn_dk, g.gdn_dv, g.gdn_updates);
+        const uint64_t want = verify_layout(spread, tag).total_bytes;
+        const uint64_t fused =
+            cuda::layout_prefill_workspace(spec_from_generic_dims(g, R, WorkspaceOpKind::generic)).total_bytes;
+        const auto carve = [&] { return want; };
+        const auto head1 = [&]() -> uint64_t {
+          return cuda::layout_prefill_workspace(spec_from_generic_dims(g, 1, WorkspaceOpKind::head)).total_bytes;
+        };
+        const auto ctx = [&]() -> uint64_t {
+          return cuda::layout_prefill_workspace(spec_from_generic_dims(g, R, WorkspaceOpKind::drafter_context, 3))
+              .total_bytes;
+        };
+        const auto floor_of = [&](int32_t kind, const PrefillStepFloorPolicy& pol) {
+          return cuda::compute_prefill_workspace_minimum(R, kind, pol, carve, carve, head1, ctx);
+        };
+        PrefillStepFloorPolicy fused_pol{};
+        fused_pol.has_hc_expand_step = fused_pol.has_hc_collapse_step = hc > 0;
+        fused_pol.has_paged_drafter_context = true;
+        check(floor_of(-1, fused_pol) == 0, tag + ": the fused pass names no floor");
+        PrefillStepFloorPolicy tok = fused_pol;
+        tok.gdp_token_set = true;
+        check(want == fused + WorkspaceCursor::align_f(spread.gdp_token_floats) * sizeof(float),
+              tag + ": the carve is the fused carve plus the token set");
+        check(floor_of(FLYX_RES_STEP_LAYER, tok) == want, tag + ": LAYER == the carve with the token set");
+        check(floor_of(FLYX_RES_STEP_EMBED, tok) == (hc ? want : 0), tag + ": EMBED == the HC generic carve, or 0");
+        check(floor_of(FLYX_RES_STEP_HEAD, tok) == (hc ? want : 0), tag + ": HEAD == the HC generic carve, or 0");
+        check(floor_of(FLYX_RES_STEP_DRAFTER_CONTEXT, tok) == 0 && floor_of(FLYX_RES_STEP_DRAFTER_ROUND, tok) == 0,
+              tag + ": a paged drafter's context and a round name 0");
+        check(floor_of(-1, tok) == want, tag + ": kind=-1 == max across step kinds");
+      }
     }
   }
 }

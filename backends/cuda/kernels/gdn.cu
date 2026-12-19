@@ -2267,7 +2267,7 @@ bool launch_gdn_conv_prep(const TIn* mixed, int ld_mixed, const TIn* b, const TI
       return true;
     }
   }
-  // one update a row: a gated delta product's prefill takes gdn_conv and gdn_prep
+  // one update a row: a gated delta product's prefill takes gdp_conv_prep (gdn_chunk's pseudo-rows)
   if (bufs.slot_stride != 0 || d.dk < 1 || d.dk > 128 || d.ck < 1 || d.ck > 8 || d.updates != 1) return false;
   if (rows <= 0) return true;
   if (r_step <= 0) r_step = gdn_conv_prep_rows(rows);
@@ -2632,6 +2632,225 @@ void gdp_gated_norm(const float* o, int ld_o, const float* z, int ld_z, const fl
 void gdp_gated_norm_split(const float* o, int ld_o, const float* z, int ld_z, const float* w, float eps, int rows,
                           GdnDims d, const Launch& L, bool q8) {
   launch_gdp_gated_norm(o, ld_o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), rows, d, L.st);
+}
+
+// ---- the gated delta product's prefill on gdn_chunk's pseudo-rows (ABI 142) ----------------------------------------
+namespace {
+// k_gdn_conv_prep at U updates a token, written as the pseudo-rows (token r's update j is row U r + j of `pseudo`).
+// grid (U nk + ceil(U vd / 128) + 1, ceil(rows / r_step)), block 128: block x < U nk takes key head x % nk of update
+// x / nk (and, where x < nk, q's head x: to the token's last row, zeros to its others), the next ceil(U vd / 128) the
+// U values (a token's, update-major, are its rows' in order), the last the betas and g (g on the token's first row,
+// zeros on the others).  Each value comes from k_gdn_conv_prep's operations in its order (the shared stream and gates,
+// k_gdn_prep's sums), so the bits are gdn_conv and gdn_prep's followed by gdp_spread's copies.
+template <int CK, int U>
+__global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
+    k_gdp_conv_prep(const float* __restrict__ mixed, int ld_mixed, const float* __restrict__ b,
+                    const float* __restrict__ a, int ld_ba, const float* __restrict__ conv_w, float* __restrict__ win,
+                    size_t win_stride, int win_sel, int win_out_sel, GdnDims d, GdnBufs pseudo,
+                    const float* __restrict__ A_log, const float* __restrict__ dt_bias, const DevParams* P, int rows,
+                    int r_step, int snap_sel, int snap_row) {
+  pdl_trigger();
+  constexpr int kPipe = 4;  // rows whose inputs load together
+  const int C = d.C(), ck = CK > 0 ? CK : d.ck;
+  const int kd = d.nk * d.dk, vd = d.nv * d.dv, keys = U * d.nk, v_blocks = (U * vd + 127) / 128;
+  const int bx = blockIdx.x, i = threadIdx.x;
+  const int r0 = int(blockIdx.y) * r_step, n = min(r_step, rows - r0);
+  float* __restrict__ B = pseudo.base;
+  if (bx == keys + v_blocks) {  // gates: (token, head) pairs across the block
+    for (int e = i; e < n * d.nv; e += blockDim.x) {
+      const int r = r0 + e / d.nv, h = e % d.nv;
+      const size_t at = size_t(U) * r * d.nv + h;  // row U r, head h
+      float* beta = B + pseudo.o_beta() + at;
+      float* g = B + pseudo.o_g() + at;
+      gdn_gates(in_value(b + size_t(r) * ld_ba + h), in_value(a + size_t(r) * ld_ba + h), A_log[h], dt_bias[h],
+                d.g_min, beta, g);
+#pragma unroll
+      for (int j = 1; j < U; ++j) {
+        beta[size_t(j) * d.nv] = sigm(in_value(b + size_t(r) * ld_ba + size_t(j) * d.nv + h));
+        g[size_t(j) * d.nv] = 0.f;
+      }
+    }
+    return;
+  }
+  const float* w = win + size_t(slot_of(P, win_sel)) * win_stride;
+  float* w_out = win_out_sel >= 0 && blockIdx.y == 0 ? win + size_t(slot_of(P, win_out_sel)) * win_stride : nullptr;
+  const int snap_local = (snap_sel >= 0 && int(blockIdx.y) == max(snap_row - 1, 0) / r_step) ? (snap_row - r0) : -1;
+  float* ws = snap_local >= 0 ? win + size_t(slot_of(P, snap_sel)) * win_stride : nullptr;
+
+  if (bx >= keys) {  // value channels: k_gdn_conv's loop
+    const int v = (bx - keys) * 128 + i, c = (U + 1) * kd + v;
+    if (v >= U * vd) return;
+    GdnConvStream<CK> st;
+    gdn_conv_start(st, mixed, ld_mixed, conv_w, w, C, ck, c, r0);
+    if (snap_local == 0) st.store_window(ws, C, ck, c);
+    float* out = B + pseudo.o_v() + size_t(r0) * U * vd + v;
+    float xv[kPipe];
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k)
+      if (k < n) xv[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + c);
+    for (int rb = 0; rb < n; rb += kPipe) {
+      float nx[kPipe];  // the next rows' inputs load while these compute
+#pragma unroll
+      for (int k = 0; k < kPipe; ++k)
+        if (rb + kPipe + k < n) nx[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + c);
+#pragma unroll
+      for (int k = 0; k < kPipe; ++k) {
+        const int r = rb + k;
+        if (r < n) {
+          out[size_t(r) * U * vd] = st.step(xv[k], ck);
+          if (r + 1 == snap_local) st.store_window(ws, C, ck, c);
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kPipe; ++k) xv[k] = nx[k];
+    }
+    if (w_out) gdn_conv_advance(st, w_out, mixed, ld_mixed, C, ck, c, rows, r_step);
+    return;
+  }
+
+  // Key head bx % nk of update bx / nk, and q's head bx where bx < nk (uniform across the block): dim i, normalised as
+  // k_gdn_prep (4 warps, double-buffered partial sums: 1 barrier per kPipe rows, the same bits).
+  __shared__ float sq[2][kPipe][4], sk[2][kPipe][4];
+  const int lane = i & 31, warp = i >> 5;
+  const bool dim = i < d.dk, with_q = bx < d.nk;
+  const int cq = bx * d.dk + i, ckey = kd + bx * d.dk + i;
+  const float inv_sq_dk = __frsqrt_rn(float(d.dk));
+  GdnConvStream<CK> sq_st, sk_st;
+  if (dim) {
+    if (with_q) gdn_conv_start(sq_st, mixed, ld_mixed, conv_w, w, C, ck, cq, r0);
+    gdn_conv_start(sk_st, mixed, ld_mixed, conv_w, w, C, ck, ckey, r0);
+    if (snap_local == 0) {
+      if (with_q) sq_st.store_window(ws, C, ck, cq);
+      sk_st.store_window(ws, C, ck, ckey);
+    }
+  }
+  float* qn = pseudo.qn_ptr(B) + size_t(r0) * U * kd + cq;                // the token's first row; q on its last
+  float* kn = B + pseudo.o_kn() + size_t(r0) * U * kd + size_t(bx) * d.dk + i;  // row U r + bx / nk, head bx % nk
+  float xq[kPipe] = {}, xk[kPipe] = {};
+#pragma unroll
+  for (int k = 0; k < kPipe; ++k)
+    if (dim && k < n) {
+      if (with_q) xq[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + cq);
+      xk[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + ckey);
+    }
+  for (int rb = 0; rb < n; rb += kPipe) {
+    float nq[kPipe] = {}, nk[kPipe] = {};
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k)
+      if (dim && rb + kPipe + k < n) {
+        if (with_q) nq[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + cq);
+        nk[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + ckey);
+      }
+    const int sb = (rb / kPipe) & 1;
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) {
+      const int r = rb + k;
+      if (r < n) {
+        float q = 0.f, kv = 0.f;
+        if (dim) {
+          if (with_q) q = sq_st.step(xq[k], ck);
+          kv = sk_st.step(xk[k], ck);
+          if (r + 1 == snap_local) {
+            if (with_q) sq_st.store_window(ws, C, ck, cq);
+            sk_st.store_window(ws, C, ck, ckey);
+          }
+        }
+        xq[k] = q;
+        xk[k] = kv;
+        const float wk = warp_sum(__fmul_rn(kv, kv));
+        if (lane == 0) sk[sb][k][warp] = wk;
+        if (with_q) {
+          const float wq = warp_sum(__fmul_rn(q, q));
+          if (lane == 0) sq[sb][k][warp] = wq;
+        }
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) {
+      const int r = rb + k;
+      if (dim && r < n) {
+        const float ik = rsqrtf(((sk[sb][k][0] + sk[sb][k][2]) + (sk[sb][k][1] + sk[sb][k][3])) + 1e-6f);
+        kn[size_t(r) * U * kd] = xk[k] * ik;
+        if (with_q) {
+          const float iq = rsqrtf(((sq[sb][k][0] + sq[sb][k][2]) + (sq[sb][k][1] + sq[sb][k][3])) + 1e-6f);
+          float* qr = qn + size_t(r) * U * kd;
+#pragma unroll
+          for (int j = 0; j + 1 < U; ++j) qr[size_t(j) * kd] = 0.f;
+          qr[size_t(U - 1) * kd] = xq[k] * iq * inv_sq_dk;
+        }
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) xq[k] = nq[k], xk[k] = nk[k];
+  }
+  if (w_out && dim) {
+    if (with_q) gdn_conv_advance(sq_st, w_out, mixed, ld_mixed, C, ck, cq, rows, r_step);
+    gdn_conv_advance(sk_st, w_out, mixed, ld_mixed, C, ck, ckey, rows, r_step);
+  }
+}
+
+// One block a pseudo-row p = u t + j (u: the token set's updates), block 128: its key, value and beta from the token
+// set's same index, g token t's on j = 0 (else 0), q token t's on j = u - 1 (else 0).
+__global__ void __launch_bounds__(128) k_gdp_spread(GdnBufs tok, GdnBufs pseudo) {
+  pdl_trigger();
+  const GdnDims d = pseudo.d;
+  const int u = tok.d.updates, p = int(blockIdx.x), t = p / u, j = p - t * u;
+  const int kd = d.nk * d.dk, vd = d.nv * d.dv;
+  const float* T = tok.base;
+  float* B = pseudo.base;
+  const float* tk = T + tok.o_kn() + size_t(p) * kd;
+  const float* tq = tok.qn_ptr(T) + size_t(t) * kd;
+  float* k = B + pseudo.o_kn() + size_t(p) * kd;
+  float* q = pseudo.qn_ptr(B) + size_t(p) * kd;
+  for (int e = threadIdx.x; e < kd; e += blockDim.x) {
+    k[e] = tk[e];
+    q[e] = j == u - 1 ? tq[e] : 0.f;
+  }
+  const float* tv = T + tok.o_v() + size_t(p) * vd;
+  float* v = B + pseudo.o_v() + size_t(p) * vd;
+  for (int e = threadIdx.x; e < vd; e += blockDim.x) v[e] = tv[e];
+  for (int e = threadIdx.x; e < d.nv; e += blockDim.x) {
+    B[pseudo.o_beta() + size_t(p) * d.nv + e] = T[tok.o_beta() + size_t(p) * d.nv + e];
+    B[pseudo.o_g() + size_t(p) * d.nv + e] = j == 0 ? T[tok.o_g() + size_t(t) * d.nv + e] : 0.f;
+  }
+}
+
+// Whether `pseudo` is a prefill set of d's heads at one update with room for u rows a token of `rows` tokens.
+bool pseudo_set_of(const GdnDims& d, const GdnBufs& pseudo, int rows) {
+  const GdnDims& p = pseudo.d;
+  return pseudo.slot_stride == 0 && p.updates == 1 && p.nk == d.nk && p.nv == d.nv && p.dk == d.dk && p.dv == d.dv &&
+         int64_t(rows) * d.updates <= int64_t(pseudo.rows_cap);
+}
+}  // namespace
+
+bool gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
+                   float* win, size_t win_stride, int win_sel, int win_out_sel, GdnDims d, GdnBufs pseudo,
+                   const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
+                   int snap_sel, int snap_row) {
+  constexpr int U = 3;  // the instance NemoChonk's blocks take (plan.cpp supported(): 1 or 3 updates)
+  if (d.updates != U || d.dk < 1 || d.dk > 128 || d.ck < 1 || d.ck > 8 || !pseudo_set_of(d, pseudo, rows))
+    return false;
+  if (rows <= 0) return true;
+  const int r_step = std::max(gdn_conv_prep_rows(rows), 8);  // >= ck - 1: only the first block reads the window
+  if (snap_row < 0 || snap_row > rows) snap_sel = -1;
+  const dim3 grid(U * d.nk + ceil_div(U * d.nv * d.dv, 128) + 1, ceil_div(rows, r_step));
+  if (d.ck == 4)
+    k_gdp_conv_prep<4, U><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                                win_out_sel, d, pseudo, A_log, dt_bias, P, rows, r_step, snap_sel,
+                                                snap_row);
+  else
+    k_gdp_conv_prep<0, U><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                                win_out_sel, d, pseudo, A_log, dt_bias, P, rows, r_step, snap_sel,
+                                                snap_row);
+  return true;
+}
+
+void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st) {
+  if (tok.slot_stride != 0 || tok.d.updates < 1 || rows > tok.rows_cap || !pseudo_set_of(tok.d, pseudo, rows))
+    throw std::logic_error("gdp_spread: a prefill set into a prefill set of its heads at one update, u rows a token");
+  if (rows <= 0) return;
+  k_gdp_spread<<<unsigned(rows) * unsigned(tok.d.updates), 128, 0, st>>>(tok, pseudo);
 }
 
 }  // namespace flyx::cuda

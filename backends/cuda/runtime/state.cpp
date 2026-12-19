@@ -354,6 +354,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.proj = std::max(n.proj, g->n_in());
       n.act = std::max(n.act, g->v_width());
       n.gdn_o = std::max(n.gdn_o, g->v_width());
+      if (g->gd.updates > 1) n.gdp = true;
       n.lora = std::max(n.lora, 4 * g->lora.rank);  // qkv|z|b|a's
       lora_part(4, g->lora.rank, g->hidden, g->v_width());
       if (g->w_in.q8_inputs() || g->w_out.q8_inputs()) n.q8 = true;
@@ -1008,6 +1009,16 @@ size_t prefill_part_floats(const flyx_bmodel* m, int R, int enclosing_rows) {
   return part;
 }
 
+// Whether a gated delta product's prefill passes spread a token set into gdn_chunk's pseudo-rows (gdn_layer):
+// fusion=0, where gdn_chunk takes them.  The fused pass writes the pseudo-rows from the in-projection's rows, and
+// without the chunked prefill the recurrence reads the token set at slot a's start.
+bool gdp_spreads(const flyx_bmodel* m) {
+  if (!m->need.gdp || m->opt.fusion) return false;
+  for (const GdnDims& gd : m->states.gdn)
+    if (gd.updates > 1 && gdn_chunk_takes(gd.one_update())) return true;
+  return false;
+}
+
 static_assert(sizeof(MoeTask) == ws_sizing::kMoeTaskBytes, "MoeTask size must match op_sizing::kMoeTaskBytes");
 static_assert(kMoeTaskClasses == ws_sizing::kMoeTaskClasses, "kMoeTaskClasses must match op_sizing");
 static_assert(kLoopGates == ws_sizing::kLoopControlGates, "kLoopGates must match op_sizing");
@@ -1076,8 +1087,20 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   }
   if (kind == WorkspaceOpKind::generic && !m->states.gdn.empty()) {
     const int Rg = std::max(R, gdn_chunk_rows());
-    for (const GdnDims& gd : m->states.gdn)
-      spec.gdn_pre_floats = std::max(spec.gdn_pre_floats, GdnBufs::prefill(Rg, gd).floats());
+    const bool spread = gdp_spreads(m);
+    for (const GdnDims& gd : m->states.gdn) {
+      const size_t set = GdnBufs::prefill(Rg, gd).floats();
+      spec.gdn_pre_floats = std::max(spec.gdn_pre_floats, set);
+      if (spread) spec.gdp_token_floats = std::max(spec.gdp_token_floats, set);
+      if (gd.updates > 1) {
+        // a gated delta product's pseudo set and outputs; their sum is core's term (op_sizing::gdn_prefill_floats)
+        const GdnBufs pseudo = GdnBufs::pseudo(Rg, gd);
+        spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, pseudo.floats());
+        spec.gdp_out_floats = std::max(spec.gdp_out_floats, size_t(pseudo.rows_cap) * size_t(gd.nv) * size_t(gd.dv));
+        spec.gdn_pre_floats = std::max(
+            spec.gdn_pre_floats, size_t(ws_sizing::gdn_prefill_floats(R, gd.nk, gd.nv, gd.dk, gd.dv, gd.updates)));
+      }
+    }
   }
   if (kind == WorkspaceOpKind::drafter_context) {
     if (const int at = m->drafters.dflash_block(); at >= 0) {
@@ -1164,8 +1187,19 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
   if (lay.attn_state.valid()) b->attn_state = lay.attn_state.ptr<float>(base);
   if (lay.split_state.valid()) b->split_state = lay.split_state.ptr<float>(base);
   if (lay.bind_gdn_pre && !m->states.gdn.empty()) {
-    b->pre = GdnBufs::prefill(std::max(spec.rows, gdn_chunk_rows()), m->states.gdn[0]);
+    const int Rg = std::max(spec.rows, gdn_chunk_rows());
+    b->pre = GdnBufs::prefill(Rg, m->states.gdn[0]);
     b->pre.base = lay.act.ptr<float>(base);
+    b->gdp_pseudo = {};
+    b->gdp_out = nullptr;
+    for (const GdnDims& gd : m->states.gdn) {
+      if (gd.updates > 1 && lay.gdp_pseudo.valid()) {  // a gated delta product's pseudo set and outputs (gdn_layer)
+        b->gdp_pseudo = GdnBufs::pseudo(Rg, gd);
+        b->gdp_pseudo.base = lay.gdp_pseudo.ptr<float>(base);
+        b->gdp_out = lay.gdp_out.ptr<float>(base);
+        break;
+      }
+    }
   }
   if (lay.moe_idx.valid()) b->moe_idx = lay.moe_idx.ptr<int>(base);
   if (lay.bind_lora_ids_clear || lay.lora_ids.valid()) b->lora_ids = lay.lora_ids.ptr<int>(base);
@@ -1262,7 +1296,7 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   if (enclosing_rows < 0) return fail("prefill_workspace_minimum: enclosing rows must not be negative");
   if (step_kind < -1 || step_kind > FLYX_RES_STEP_DRAFTER_ROUND)
     return fail("prefill_workspace_minimum: unknown step kind");
-  // Four of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
+  // Five of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
   // other mode, model and width names 0 (the manifest stands).  Whether one applies is read from what the load
   // settled (RowNeeds::load_q8, decode_once_from) in O(1); how much is the real carve of the step's ops at its rows
   // (carve_prefill_workspace, the function the pass carves by), never an estimate.
@@ -1288,6 +1322,10 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   //   without sm_120a's FP4 tensor cores), where the models' sizing, which cannot see the GPU, quotes the FP4
   //   planes and 256-row chunks of sm_120a (op_sizing::moe_stage_bytes): the stage lands in the carve of every op
   //   that takes the MoE's scratch, so the same kinds as decode-once name their carve.
+  // * A gated delta product's fusion=0 passes (gdp_spreads): gdn_conv and gdn_prep's token set beside the pseudo set
+  //   it is spread into, where the models' sizing quotes the fused pass's (the pseudo set and its outputs).  It lands
+  //   in the generic carve, so a layer step names its widest carve, and the embedding's and the head's steps their HC
+  //   generic carve.
   // -1 (any step) names the largest of its kinds' floors.
   PrefillStepFloorPolicy policy;
   policy.split_attention = m->opt.kernels.attention == kAttnSplit;
@@ -1299,6 +1337,7 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   policy.has_paged_drafter_context = has_paged_drafter_context(m);
   policy.has_generic_drafter_context =
       paged::paged_mtp_part_block(m) >= 0 || m->drafters.has(DrafterKind::kEagle4);
+  policy.gdp_token_set = gdp_spreads(m);
   *out_bytes = compute_prefill_workspace_minimum(
       rows, step_kind, policy, [&] { return uint64_t(prefill_max_workspace_bytes(m, rows, enclosing_rows)); },
       [&] {

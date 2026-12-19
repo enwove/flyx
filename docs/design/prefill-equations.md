@@ -154,3 +154,28 @@ the KV pricing grid. Stable order gives an exact tie to the earlier layer.
 The curve is accumulated in layer order to preserve floating-point results.
 A discontinuous gain, an ambiguous near tie, a sampled curve or a mixed cost
 retains the grouped dynamic program and residual placement.
+
+## Gated delta product rows
+
+A gated delta product takes u = 3 delta steps a token (ABI 142). Its prefill pass
+runs the chunked GDN recurrence on pseudo-rows: token t becomes rows 3t, 3t + 1
+and 3t + 2 of one update each. Row 3t + j holds the token's key k_j, value v_j and
+beta b_j. Row 3t holds its decay g, the others 0. Row 3t + 2 holds its q, the others 0.
+
+    S = exp(g) S                        row 3t
+    S = S + b_j (v_j - S k_j) k_j^T     row 3t + j, j = 0, 1, 2
+    o = S q                             row 3t + 2
+
+This is the token's step: one decay, then the three updates in order. A pass of R
+tokens from position p runs 3R rows from position 3p. Class K (numerics.md) needs
+chunk starts at multiples of 32. 3p is one exactly when p is, since 3 and 32 are
+coprime. A snapshot at token s is the one at row 3s under the same condition. So
+the prefill alignment and the checkpoints stay at 32 tokens.
+
+With Rg = max(R, 64), the pass's scratch is the set at one update for 3 Rg rows,
+then their outputs, 3 Rg nv dv floats (op_sizing::gdn_prefill_floats). The fused
+pass writes the rows from the in-projection (gdp_conv_prep). A fusion=0 pass
+spreads the token set of gdn_conv and gdn_prep into them (gdp_spread), which CUDA's
+prefill_workspace_minimum reports beyond the models' sizing. Where gdn_chunk does
+not run (gdn_chunk_device, other dims) the three-update recurrence runs token by
+token on the token set.

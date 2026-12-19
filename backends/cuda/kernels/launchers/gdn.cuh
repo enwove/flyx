@@ -25,6 +25,12 @@ struct GdnDims {
   int norm_per_head = 0;    // the gated norm's weight is [nv dv], a head's own
   // Conv channels a row: q (nk dk), then u keys (u nk dk), then u values (u nv dv), update-major.
   __host__ __device__ int C() const { return nk * dk + updates * (nk * dk + nv * dv); }
+  // The same heads at one update a row: a gated delta product's prefill rows on gdn_chunk (GdnBufs::pseudo).
+  __host__ __device__ GdnDims one_update() const {
+    GdnDims d = *this;
+    d.updates = 1;
+    return d;
+  }
   __host__ __device__ int rep() const { return nv / nk; }  // value heads to a key head
   // The key head value head h reads; value head i (0 .. rep() - 1) of key head kh; whether h is a key head's first.
   __host__ __device__ int key_head(int h) const { return tiled ? h % nk : h / rep(); }
@@ -62,6 +68,9 @@ struct GdnBufs {
   __host__ __device__ float* qn_ptr(float* slot) const { return qn ? qn : slot + o_qn(); }
   __host__ __device__ const float* qn_ptr(const float* slot) const { return qn ? qn : slot + o_qn(); }
   static GdnBufs prefill(int rows, GdnDims dims) { return {nullptr, 0, rows, dims, nullptr}; }
+  // A gated delta product's prefill set on gdn_chunk's pseudo-rows (gdp_conv_prep, gdp_spread): the token rows' u
+  // updates as u rows each of a prefill set at one update, rows_cap u rows.
+  static GdnBufs pseudo(int rows, GdnDims dims) { return prefill(dims.updates * rows, dims.one_update()); }
   static GdnBufs round(int rows, GdnDims dims) {
     GdnBufs b{nullptr, 1, rows, dims, nullptr};
     b.slot_stride = (b.floats() + 3) / 4 * 4;
@@ -196,6 +205,22 @@ void gdp_gated_norm(const float* o, int ld_o, const float* z, int ld_z, const fl
 // which needs dv % 32 == 0).
 void gdp_gated_norm_split(const float* o, int ld_o, const float* z, int ld_z, const float* w, float eps, int rows,
                           GdnDims d, const Launch& L, bool q8 = false);
+// A gated delta product's prefill on gdn_chunk's pseudo-rows: token t's update j (d.updates u) is row u t + j of
+// `pseudo` (GdnBufs::pseudo: a prefill set at one update, d.one_update()), holding update j's key, value and beta, the
+// token's g on row u t (0 on the others) and its q on row u t + u - 1 (0 on the others), so that gdn_chunk over u rows
+// from position u pos0 takes the token's u steps after one decay and reads its output on its last row.
+// gdp_conv_prep: the conv (+SiLU) of the rows' d.C() channels against win (slot win_sel; the advanced window to
+// win_out_sel; with snap_sel >= 0 the window before row snap_row also to that slot), then gdn_prep's arithmetic,
+// written as those rows: the bits of gdn_conv and gdn_prep at d followed by gdp_spread.  false where it does not take
+// the shape (updates other than 3, dk > 128, ck > 8; a set of slots, other heads or too few rows; nothing launched).
+bool gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
+                   float* win, size_t win_stride, int win_sel, int win_out_sel, GdnDims d, GdnBufs pseudo,
+                   const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
+                   int snap_sel = -1, int snap_row = -1);
+// gdn_conv and gdn_prep's prefill set at d (`tok`, slot_stride 0) copied into `pseudo` as those rows: keys, values
+// and betas as they are (a token's u of each are already its u rows' in order), g and q to their rows.  Exact; throws
+// where the sets do not match.
+void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st);
 // ---- end of ABI 142: GDP ----
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8 = false);

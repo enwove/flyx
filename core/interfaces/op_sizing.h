@@ -370,16 +370,25 @@ inline uint64_t flash_state_bytes(int rows, int n_heads, int head_dim) {
 
 inline uint64_t split_state_floats(int head_dim) { return head_dim > 0 ? 4ull * uint64_t(head_dim + 40) : 0; }
 
-// Chunked GDN prefill scratch floats (T and A stored as bf16 plus fp32 gam and beta), then a row's inputs of the
-// recurrence: u values, q, u keys, u betas and g at u = max(updates, 1) delta steps a token (CUDA's GdnBufs::prefill).
+namespace detail {
+// A GDN prefill set of rg rows at one update a row (CUDA's GdnBufs::prefill): the chunked prefill's scratch (T and A
+// stored as bf16 plus fp32 gam and beta), then a row's value, q, key, beta and g.
+inline uint64_t gdn_set_floats(uint64_t rg, int nk, int nv, int dk, int dv) {
+  const uint64_t max_chunks = (rg + 2ull * kGdnChunkSize - 2ull) / uint64_t(kGdnChunkSize);
+  const uint64_t o_v = max_chunks * uint64_t(nv) * (uint64_t(kGdnChunkSize) * kGdnChunkSize + 2ull * kGdnChunkSize);
+  const uint64_t kd = uint64_t(nk) * uint64_t(dk);
+  return o_v + rg * (uint64_t(nv) * uint64_t(dv) + 2ull * kd + 2ull * uint64_t(nv));
+}
+}  // namespace detail
+
+// A prefill pass's GDN scratch floats, rows rounded up to 2 kGdnChunkSize: the set at one update a token; at u =
+// updates > 1 (a gated delta product) a token's u steps as u rows of the set at one update (gdn_chunk's pseudo-rows,
+// CUDA's GdnBufs::pseudo), then those rows' outputs [u rows][nv dv] (RowBufs::gdp_out).
 inline uint64_t gdn_prefill_floats(int rows, int nk, int nv, int dk, int dv, int updates = 1) {
   if (rows <= 0 || nk <= 0 || nv <= 0 || dk <= 0 || dv <= 0) return 0;
   const uint64_t u = uint64_t(std::max(updates, 1));
   const uint64_t rg = uint64_t(std::max(rows, 2 * kGdnChunkSize));
-  const uint64_t max_chunks = (rg + 2ull * kGdnChunkSize - 2ull) / uint64_t(kGdnChunkSize);
-  const uint64_t o_v = max_chunks * uint64_t(nv) * (uint64_t(kGdnChunkSize) * kGdnChunkSize + 2ull * kGdnChunkSize);
-  const uint64_t kd = uint64_t(nk) * uint64_t(dk);
-  return o_v + rg * (u * uint64_t(nv) * uint64_t(dv) + kd + u * kd + u * uint64_t(nv) + uint64_t(nv));
+  return detail::gdn_set_floats(u * rg, nk, nv, dk, dv) + (u > 1 ? u * rg * uint64_t(nv) * uint64_t(dv) : 0ull);
 }
 
 // Decode-once Q8 weight staging sub-block size (0 where the dtype does not use decode-once staging).

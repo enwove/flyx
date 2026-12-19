@@ -5,7 +5,8 @@
 // random weights.  A prompt prefilled in one pass and in two gives the same bits; plain rounds (each folding its row
 // at commit), a round of two given drafts of which one is accepted (two rows folded) and a rewind into a round of
 // three rows (one folded) each continue from the state the formulas give.  The same with one update and one key head
-// for two value heads.
+// for two value heads.  A float32 backend also runs 3 updates on heads of 128 and 64 dims (the CUDA backend's prefill
+// on gdn_chunk's pseudo-rows), fused and under fusion=0.
 //
 //   cpu_ref_gdp_test [BACKEND]   (cpu_ref; cuda: the CUDA backend's float32 kernels on weights whose values are bf16
 //                                 values, which it holds exactly, against the same formulas)
@@ -39,11 +40,12 @@ constexpr double kFloor = -2.0, kNormEps = 1e-6, kL2Eps = 1e-6;
 struct GdpModel : OneBlock {
   enum { kEmbed, kGdn, kHead, kBlocks };
   std::vector<flyx_block> blocks = std::vector<flyx_block>(kBlocks);
-  int updates, nk, nv;
+  int updates, nk, nv, dk, dv;  // dk, dv: a key's and a value's dims
 
   // bf16_values: every weight's value a bf16 value (a backend that holds its linears in bf16 holds them exactly).
-  GdpModel(int u, int key_heads, int value_heads, uint64_t seed, bool bf16_values = false)
-      : updates(u), nk(key_heads), nv(value_heads) {
+  GdpModel(int u, int key_heads, int value_heads, uint64_t seed, bool bf16_values = false, int key_dim = kDk,
+           int value_dim = kDv)
+      : updates(u), nk(key_heads), nv(value_heads), dk(key_dim), dv(value_dim) {
     std::mt19937_64 rng(seed);
     std::uniform_real_distribution<double> U(-1.0, 1.0);
     auto fill = [&](int t, double lo, double hi) {
@@ -51,14 +53,14 @@ struct GdpModel : OneBlock {
       return t;
     };
     const double proj = 1.0 / std::sqrt(double(kHidden));
-    const int K = nk * kDk, V = nv * kDv;
+    const int K = nk * dk, V = nv * dv;
     blocks[kEmbed].kind = FLYX_BLOCK_EMBED;
     blocks[kEmbed].embed.hidden = kHidden;
     blocks[kEmbed].embed.vocab = kVocab;
     blocks[kEmbed].embed.table = fill(tensor(kVocab, kHidden), -1.0, 1.0);
     blocks[kGdn].kind = FLYX_BLOCK_GDN;
     flyx_gdn_block& g = blocks[kGdn].gdn;
-    g.hidden = kHidden, g.nk = nk, g.nv = nv, g.dk = kDk, g.dv = kDv, g.conv = kConv;
+    g.hidden = kHidden, g.nk = nk, g.nv = nv, g.dk = dk, g.dv = dv, g.conv = kConv;
     g.norm = flyx_norm{fill(tensor(kHidden), 0.8, 1.2), 0, 0.0, kNormEps};
     g.out_norm = flyx_norm{fill(tensor(V), 0.5, 1.5), 0, 0.0, kNormEps};  // a value head's own dv weights
     g.qkv = -1;
@@ -84,7 +86,7 @@ struct GdpModel : OneBlock {
     flyx_state s{};
     s.kind = FLYX_STATE_GDN;
     s.layers = 1;
-    s.nk = nk, s.nv = nv, s.dk = kDk, s.dv = kDv, s.conv = kConv;
+    s.nk = nk, s.nv = nv, s.dk = dk, s.dv = dv, s.conv = kConv;
     s.head_order = FLYX_GDN_HEADS_GROUPED;
     s.updates = u;
     states.push_back(s);
@@ -119,7 +121,7 @@ double softplus(double v) { return v > 20.0 ? v : std::log1p(std::exp(v)); }
 class Reference {
  public:
   explicit Reference(const GdpModel& m)
-      : m_(&m), S_(size_t(m.nv) * kDv * kDk, 0.0), win_(size_t(kConv - 1) * channels(), 0.0) {}
+      : m_(&m), S_(size_t(m.nv) * m.dv * m.dk, 0.0), win_(size_t(kConv - 1) * channels(), 0.0) {}
 
   int floored = 0, decays = 0;  // the decays the floor raised, of all
 
@@ -127,7 +129,7 @@ class Reference {
   Vec step(int token) {
     const GdpModel& m = *m_;
     const flyx_gdn_block& g = m.blocks[GdpModel::kGdn].gdn;
-    const int u = m.updates, nk = m.nk, nv = m.nv, K = nk * kDk, V = nv * kDv, C = channels();
+    const int u = m.updates, nk = m.nk, nv = m.nv, dk = m.dk, dv = m.dv, K = nk * dk, V = nv * dv, C = channels();
     Vec x(kHidden), h(kHidden);
     const int table = m.blocks[GdpModel::kEmbed].embed.table;
     for (int c = 0; c < kHidden; ++c) x[size_t(c)] = m.w(table, size_t(token) * kHidden + c);
@@ -149,8 +151,8 @@ class Reference {
     std::copy(win_.begin() + C, win_.end(), win_.begin());
     std::copy(raw.begin(), raw.end(), win_.end() - C);
     for (int hk = 0; hk < nk; ++hk) {  // q and every step's key, L2-normed
-      l2(&conv[size_t(hk) * kDk]);
-      for (int j = 0; j < u; ++j) l2(&conv[size_t(K) + (size_t(j) * nk + hk) * kDk]);
+      l2(&conv[size_t(hk) * dk]);
+      for (int j = 0; j < u; ++j) l2(&conv[size_t(K) + (size_t(j) * nk + hk) * dk]);
     }
     Vec y(static_cast<size_t>(V));
     for (int hv = 0; hv < nv; ++hv) {
@@ -158,26 +160,26 @@ class Reference {
       double gd = m.w(g.A_log, size_t(hv)) * softplus(a[size_t(hv)] + m.w(g.dt_bias, size_t(hv)));
       ++decays;
       if (gd < kFloor) gd = kFloor, ++floored;
-      double* S = &S_[size_t(hv) * kDv * kDk];
-      for (size_t e = 0; e < size_t(kDv) * kDk; ++e) S[e] *= std::exp(gd);
+      double* S = &S_[size_t(hv) * dv * dk];
+      for (size_t e = 0; e < size_t(dv) * dk; ++e) S[e] *= std::exp(gd);
       for (int j = 0; j < u; ++j) {
-        const double* k = &conv[size_t(K) + (size_t(j) * nk + hk) * kDk];
-        const double* v = &conv[size_t(K) + size_t(u) * K + (size_t(j) * nv + hv) * kDv];
+        const double* k = &conv[size_t(K) + (size_t(j) * nk + hk) * dk];
+        const double* v = &conv[size_t(K) + size_t(u) * K + (size_t(j) * nv + hv) * dv];
         const double beta = sigmoid(b[size_t(j) * nv + hv]);
-        for (int r = 0; r < kDv; ++r) {
+        for (int r = 0; r < dv; ++r) {
           double err = v[r];
-          for (int i = 0; i < kDk; ++i) err -= S[size_t(r) * kDk + i] * k[i];
-          for (int i = 0; i < kDk; ++i) S[size_t(r) * kDk + i] += beta * err * k[i];
+          for (int i = 0; i < dk; ++i) err -= S[size_t(r) * dk + i] * k[i];
+          for (int i = 0; i < dk; ++i) S[size_t(r) * dk + i] += beta * err * k[i];
         }
       }
-      const double* q = &conv[size_t(hk) * kDk];
-      Vec gated(static_cast<size_t>(kDv));
-      for (int r = 0; r < kDv; ++r) {
+      const double* q = &conv[size_t(hk) * dk];
+      Vec gated(static_cast<size_t>(dv));
+      for (int r = 0; r < dv; ++r) {
         double o = 0;
-        for (int i = 0; i < kDk; ++i) o += S[size_t(r) * kDk + i] * q[i];
-        gated[size_t(r)] = o / std::sqrt(double(kDk)) * silu(z[size_t(hv) * kDv + r]);
+        for (int i = 0; i < dk; ++i) o += S[size_t(r) * dk + i] * q[i];
+        gated[size_t(r)] = o / std::sqrt(double(dk)) * silu(z[size_t(hv) * dv + r]);
       }
-      rms(gated.data(), kDv, g.out_norm.w, size_t(hv) * kDv, &y[size_t(hv) * kDv]);  // its head's weights
+      rms(gated.data(), dv, g.out_norm.w, size_t(hv) * dv, &y[size_t(hv) * dv]);  // its head's weights
     }
     Vec out(static_cast<size_t>(kHidden));
     matvec(g.out, kHidden, y, out.data());
@@ -190,7 +192,7 @@ class Reference {
   }
 
  private:
-  int channels() const { return m_->nk * kDk + m_->updates * (m_->nk * kDk + m_->nv * kDv); }
+  int channels() const { return m_->nk * m_->dk + m_->updates * (m_->nk * m_->dk + m_->nv * m_->dv); }
   void matvec(int t, int rows, const Vec& x, double* y) const {
     const size_t n = x.size();
     for (int r = 0; r < rows; ++r) {
@@ -205,10 +207,10 @@ class Reference {
     const double scale = 1.0 / std::sqrt(ss / n + kNormEps);
     for (int i = 0; i < n; ++i) y[i] = x[i] * scale * m_->w(w, w_at + size_t(i));
   }
-  static void l2(double* x) {
+  void l2(double* x) const {
     double ss = 0;
-    for (int i = 0; i < kDk; ++i) ss += x[i] * x[i];
-    for (int i = 0; i < kDk; ++i) x[i] /= std::sqrt(ss + kL2Eps);
+    for (int i = 0; i < m_->dk; ++i) ss += x[i] * x[i];
+    for (int i = 0; i < m_->dk; ++i) x[i] /= std::sqrt(ss + kL2Eps);
   }
 
   const GdpModel* m_;
@@ -302,9 +304,11 @@ std::string place_resident(const flyx_backend_api* api, flyx_bmodel* bm, Placed*
 class Run {
  public:
   // place: the backend takes its weights through resource plans (place_resident), entered before each prefill and
-  // each round.
-  Run(const flyx_backend_api* api, const GdpModel& m, bool place) : api_(api), place_(place) {
+  // each round; options: the backend's ("key=value,...").
+  Run(const flyx_backend_api* api, const GdpModel& m, bool place, const char* options = nullptr)
+      : api_(api), place_(place) {
     flyx_open_options opts{};
+    opts.options = options;
     if (api_->open(&m.desc, &opts, &bm_) != 0) {
       error = std::string("open: ") + api_->last_error();
       return;
@@ -496,6 +500,50 @@ void run_model(const flyx_backend_api* api, int updates, int nk, int nv, bool fl
   check(errors.empty(), at + "every call succeeds" + (errors.empty() ? "" : " (" + errors + ")"));
 }
 
+// A backend that prefills on gdn_chunk's pseudo-rows (the CUDA backend: dk 128, dv 64 on a GPU gdn_chunk_device
+// takes; elsewhere the recurrence token by token): a prompt of 11 tokens in one pass (33 pseudo-rows, two chunks), its
+// last row's logits and the plain rounds after it against the formulas within the chunked recurrence's tolerance
+// (numerics.md: gdn_chunk, bf16 products), and under fusion=0 (gdn_conv and gdn_prep's token set spread into the rows)
+// the bits of the fused pass (gdp_conv_prep).
+void run_chunked(const flyx_backend_api* api) {
+  const std::string at = "updates 3, 2 key and 2 value heads of 128 and 64 dims: ";
+  const GdpModel model(3, 2, 2, 20261219u + 128u, true, 128, 64);
+  const double kTol = 1e-2;
+  Run fused(api, model, true), unfused(api, model, true, "fusion=0");
+  if (!fused.error.empty() || !unfused.error.empty()) {
+    check(false, at + "the backend runs it (" + fused.error + unfused.error + ")");
+    return;
+  }
+  Reference ref(model);
+  std::mt19937_64 rng(11);
+  std::vector<int32_t> prompt(11);
+  for (int32_t& t : prompt) t = int32_t(rng() % kVocab);
+  Vec want;
+  for (const int32_t t : prompt) want = ref.step(t);
+  const int anchor = fused.prefill(prompt.data(), 11, true), anchor2 = unfused.prefill(prompt.data(), 11, true);
+  const Vec got = fused.logits(0);
+  check(error(got, want) <= kTol && anchor == argmax(want),
+        at + "the prompt's last row: the formulas' logits (max error " + sci(error(got, want)) + ") and token");
+  check(same_bits(unfused.logits(0), got) && anchor2 == anchor, at + "fusion=0: the fused pass's logits' bits");
+  int a = anchor;
+  double worst = 0;
+  bool same = true;
+  for (int i = 0; i < 4; ++i) {  // plain rounds from the pass's state
+    const flyx_round_result r = fused.round(), r2 = unfused.round();
+    want = ref.step(a);
+    const Vec l = fused.logits(0);
+    worst = std::max(worst, error(l, want));
+    same = same && same_bits(unfused.logits(0), l) && r2.tokens[0] == r.tokens[0];
+    check(r.n_tokens == 1 && r.tokens[0] == argmax(want), at + "plain round " + std::to_string(i) +
+                                                             ": the formulas' token");
+    a = r.tokens[0];
+  }
+  check(worst <= kTol, at + "plain rounds: the formulas' logits (max error " + sci(worst) + ")");
+  check(same, at + "plain rounds under fusion=0: the fused pass's bits");
+  const std::string errors = fused.error + unfused.error;
+  check(errors.empty(), at + "every call succeeds" + (errors.empty() ? "" : " (" + errors + ")"));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -511,5 +559,6 @@ int main(int argc, char** argv) {
     return std::fprintf(stderr, "%s: %s\n", eo.backend.c_str(), err.c_str()), 1;
   run_model(api, 3, 2, 2, float32);
   run_model(api, 1, 1, 2, float32);
+  if (float32) run_chunked(api);
   return flyx::test::finish(float32 ? "cpu_ref_gdp_test " + eo.backend : std::string("cpu_ref_gdp_test"));
 }

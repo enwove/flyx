@@ -1394,9 +1394,11 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   for (int i = 0; i < desc->n_weights; ++i)
     m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8 ||
                  desc->weights[i].activations == FLYX_ACT_MXFP8_Q8;
-  // Prefill passes must start at multiples of the chunk to reproduce a longer pass (numerics.md: K).
+  // Prefill passes must start at multiples of the chunk to reproduce a longer pass (numerics.md: K).  A gated delta
+  // product's pass runs gdn_chunk on u rows a token from position u pos0: a chunk boundary exactly where pos0 is one
+  // (u 3, coprime to the chunk).
   bool chunked = !m->states.gdn.empty();
-  for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd);
+  for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd.one_update());
   m->prefill_align = chunked ? gdn_chunk_align() : 1;
   // Wide lookup rounds (up to FLYX_MAX_WIDE_ROWS rows, every row the 1..16-row bits): wide=1, or wide=auto where
   // every projection of the stack is NVFP4 (17..64-row GEMMs that read the weights once) and 24 GB of the GPU stay

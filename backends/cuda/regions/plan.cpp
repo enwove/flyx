@@ -148,10 +148,12 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (g->gd.updates != 1 && g->gd.updates != 3)  // the recurrence's instances (gdn.cu: U 1 and 3)
       return no("a gated delta product of " + std::to_string(g->gd.updates) +
                 " updates (the CUDA kernels take 1 and 3)");
-    // gdp_gated_norm: a warp a value head, up to 4 values a lane; 8-bit rows a group of 32 within a head
-    if ((g->gd.gate_first || g->gd.norm_per_head) && (g->gd.dv > 128 || (g->gd.dv % 32 && g->w_out.q8_inputs())))
-      return no("a gated delta net's gate before its norm or norm per head beside a value head dim over 128, or "
-                "one not a multiple of 32 beside 8-bit out-projection inputs");
+    // gdp_gated_norm (a gated delta product's prefill reads its outputs from gdn_chunk's pseudo-rows with it): a warp a
+    // value head, up to 4 values a lane; 8-bit rows a group of 32 within a head
+    if ((g->gd.updates > 1 || g->gd.gate_first || g->gd.norm_per_head) &&
+        (g->gd.dv > 128 || (g->gd.dv % 32 && g->w_out.q8_inputs())))
+      return no("a gated delta product, or a gated delta net's gate before its norm or norm per head, beside a value "
+                "head dim over 128, or one not a multiple of 32 beside 8-bit out-projection inputs");
   } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
     if (t->norm_emb.offset != t->norm_hidden.offset || t->norm_emb.eps != t->norm_hidden.eps)
       return no("the MTP gather takes one offset and eps for its two norms");
