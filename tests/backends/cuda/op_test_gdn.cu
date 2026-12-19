@@ -255,6 +255,136 @@ void test_sparse_index() {
   }
   ops::rmsnorm(want_g0.data(), w1.data(), D, 1e-6, 0, want_g0.data());
   expect("compact_index materialized group 0", down(static_cast<const float*>(c2.groups), D), want_g0, 2e-6);
+
+  // Multi-row qsa_write_index (k_write_index_pass parallelized across dim3(heads+1, gy)) + PDL chaining across
+  // qsa_write_index / qsa_score_groups / qsa_select_groups: 0-ULP bit-exact vs R = 1 across R = 1, 8, 16, 64, 256.
+  {
+    constexpr int wD = 128, wQ = 4, wG = 4, wKeep = 8, wRot = 64, wBase = 41, wRing = 32, wMaxG = 128, wMaxR = 256;
+    seed("qsa_write_index_pass_gate4", wD, wQ, wMaxR);
+    Vec w_qn = randv(wD, 0.5), w_kn = randv(wD, 0.5);
+    float* d_wqn = up(w_qn);
+    float* d_wkn = up(w_kn);
+    MRoPE w_mr{};
+    w_mr.interleaved = 1;
+    w_mr.sec[0] = 11;
+    w_mr.sec[1] = 11;
+    w_mr.sec[2] = 10;
+    SparseIndex wix{wD, wQ, wG, wKeep, wRot, 1e7, w_mr, d_wqn, d_wkn, 1e-6f, 1.f};
+    const size_t row_elems = size_t(wQ + 1) * wD;
+    Vec pre_rows = randv(size_t(wBase) * row_elems), test_rows = randv(size_t(wMaxR) * row_elems);
+    float* d_pre_in = up(pre_rows);
+    float* d_test_in = up(test_rows);
+
+    IndexCache c_pre = make_index_cache(wMaxG, wRing, wD, kIndexFp8);
+    for (int r = 0; r < wBase; ++r) {
+      DevParams* pr = params(r);
+      qsa_write_index(wix, d_pre_in + size_t(r) * row_elems, c_pre, 1, pr, nullptr, 0);
+      CK(cudaFree(pr));
+    }
+
+    // Build R = 1 single-row reference across all 256 rows and capture raw-ring snapshots at each tested width.
+    IndexCache c_ref = make_index_cache(wMaxG, wRing, wD, kIndexFp8);
+    const size_t grp_bytes = size_t(wMaxG) * wD;
+    const size_t raw_floats = size_t(wRing) * (wD + 3);
+    CK(cudaMemcpy(c_ref.groups, c_pre.groups, grp_bytes, cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(c_ref.group_scales, c_pre.group_scales, size_t(wMaxG) * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(c_ref.raw, c_pre.raw, raw_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+    float* d_proj_ref = dev<float>(size_t(wMaxR) * row_elems);
+    CK(cudaMemcpy(d_proj_ref, d_test_in, size_t(wMaxR) * row_elems * sizeof(float), cudaMemcpyDeviceToDevice));
+    const int widths[5] = {1, 8, 16, 64, 256};
+    std::vector<std::vector<uint32_t>> raw_snaps(5);
+    for (int r = 0; r < wMaxR; ++r) {
+      DevParams* pr = params(wBase + r);
+      qsa_write_index(wix, d_proj_ref + size_t(r) * row_elems, c_ref, 1, pr, nullptr, 0);
+      CK(cudaFree(pr));
+      for (int wi = 0; wi < 5; ++wi) {
+        if (r + 1 == widths[wi]) {
+          CK(cudaDeviceSynchronize());
+          raw_snaps[wi].resize(raw_floats);
+          CK(cudaMemcpy(raw_snaps[wi].data(), c_ref.raw, raw_floats * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        }
+      }
+    }
+    CK(cudaDeviceSynchronize());
+    std::vector<uint32_t> h_proj_ref(size_t(wMaxR) * row_elems), h_sc_ref(wMaxG);
+    std::vector<uint8_t> h_grp_ref(grp_bytes);
+    CK(cudaMemcpy(h_proj_ref.data(), d_proj_ref, h_proj_ref.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_grp_ref.data(), c_ref.groups, grp_bytes, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_sc_ref.data(), c_ref.group_scales, size_t(wMaxG) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+    IndexCache c_got = make_index_cache(wMaxG, wRing, wD, kIndexFp8);
+    float* d_proj_got = dev<float>(size_t(wMaxR) * row_elems);
+    const int sc_stride = wMaxG;
+    float* d_scores_a = dev<float>(size_t(16) * sc_stride);
+    float* d_scores_b = dev<float>(size_t(16) * sc_stride);
+    int* d_sel_a = dev<int>(size_t(16) * wKeep);
+    int* d_sel_b = dev<int>(size_t(16) * wKeep);
+    DevParams* p_base = params(wBase);
+    KernelOptions ko_pdl = opts(TL);
+    ko_pdl.pdl = true;
+    Launch L_pdl = TL;
+    L_pdl.opt = &ko_pdl;
+
+    for (int wi = 0; wi < 5; ++wi) {
+      const int nr = widths[wi];
+      for (bool use_pdl : {false, true}) {
+        CK(cudaMemcpy(c_got.groups, c_pre.groups, grp_bytes, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(c_got.group_scales, c_pre.group_scales, size_t(wMaxG) * sizeof(float), cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(c_got.raw, c_pre.raw, raw_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(d_proj_got, d_test_in, size_t(nr) * row_elems * sizeof(float), cudaMemcpyDeviceToDevice));
+        qsa_write_index(wix, d_proj_got, c_got, nr, p_base, nullptr, 0, use_pdl ? &L_pdl : nullptr);
+        CK(cudaDeviceSynchronize());
+        std::vector<uint32_t> h_proj_got(size_t(nr) * row_elems), h_raw_got(raw_floats), h_sc_got(wMaxG);
+        std::vector<uint8_t> h_grp_got(grp_bytes);
+        CK(cudaMemcpy(h_proj_got.data(), d_proj_got, h_proj_got.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_raw_got.data(), c_got.raw, raw_floats * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_grp_got.data(), c_got.groups, grp_bytes, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_sc_got.data(), c_got.group_scales, size_t(wMaxG) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        const int g_end = (wBase + nr) / wG;
+        const bool proj_ok = std::equal(h_proj_got.begin(), h_proj_got.end(), h_proj_ref.begin());
+        const bool grp_ok = std::equal(h_grp_got.begin(), h_grp_got.begin() + size_t(g_end) * wD, h_grp_ref.begin()) &&
+                            std::equal(h_sc_got.begin(), h_sc_got.begin() + g_end, h_sc_ref.begin());
+        const bool raw_ok = (h_raw_got == raw_snaps[wi]);
+        const bool ok = proj_ok && grp_ok && raw_ok;
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "qsa_write_index pass R=%d pdl=%d == R=1 bit-exact", nr, int(use_pdl));
+        std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", msg);
+        if (!ok) ++g_fail;
+      }
+      if (nr <= 16) {
+        qsa_score_and_select(wix, d_proj_got, c_got, 0, nr, d_scores_a, sc_stride, d_sel_a, p_base, nullptr, 0, false,
+                             nullptr, nullptr);
+        qsa_score_and_select(wix, d_proj_got, c_got, 0, nr, d_scores_b, sc_stride, d_sel_b, p_base, nullptr, 0, false,
+                             nullptr, &L_pdl);
+        CK(cudaDeviceSynchronize());
+        std::vector<uint32_t> sa(size_t(nr) * sc_stride), sb(size_t(nr) * sc_stride);
+        CK(cudaMemcpy(sa.data(), d_scores_a, sa.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(sb.data(), d_scores_b, sb.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        const auto ia = down_i(d_sel_a, size_t(nr) * wKeep), ib = down_i(d_sel_b, size_t(nr) * wKeep);
+        bool ss_ok = true;
+        for (int r = 0; r < nr; ++r) {
+          const int ng = (wBase + r + 1) / wG;
+          if (ng > wKeep) {
+            for (int g = 0; g < ng; ++g)
+              if (sa[size_t(r) * sc_stride + g] != sb[size_t(r) * sc_stride + g]) ss_ok = false;
+          }
+          const int cnt = std::min(wKeep, ng);
+          for (int k = 0; k < cnt; ++k)
+            if (ia[size_t(r) * wKeep + k] != ib[size_t(r) * wKeep + k]) ss_ok = false;
+        }
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "qsa_score_and_select R=%d pdl==non-pdl bit-exact", nr);
+        std::printf("  %-4s %-48s\n", ss_ok ? "ok" : "FAIL", msg);
+        if (!ss_ok) ++g_fail;
+      }
+    }
+
+    for (void* ptr : std::initializer_list<void*>{d_wqn, d_wkn, d_pre_in, d_test_in, d_proj_ref, d_proj_got,
+                                                c_pre.groups, c_pre.group_scales, c_pre.raw, c_ref.groups,
+                                                c_ref.group_scales, c_ref.raw, c_got.groups, c_got.group_scales,
+                                                c_got.raw, d_scores_a, d_scores_b, d_sel_a, d_sel_b, p_base})
+      if (ptr) CK(cudaFree(ptr));
+  }
 }
 
 // Full Qwen4 shape (indexer heads 4 x 128, attention 16 x 256 over 2 K/V heads, groups of 4), 16 groups kept, at
@@ -3554,7 +3684,10 @@ void test_hc() {
         }
         if (r_rows > 1) {
           auto* d_mix_r1 = dev<float>(size_t(hidden));
-          bool all_rows_exact = true;
+          auto* d_mix_noq8 = dev<float>(size_t(r_rows) * hidden);
+          hc_up_mix_q8(d_sact, up_q8, d_srms, d_mix_noq8, r_rows, streams, hidden, rank, L, false, false, nullptr,
+                       false);
+          bool all_rows_exact = same_f32_bits(d_mix_noq8, d_mix_q8, size_t(r_rows) * hidden);
           for (int r = 0; r < r_rows; ++r) {
             hc_up_mix_q8(d_sact + size_t(r) * rank, up_q8, d_srms + size_t(r) * wide, d_mix_r1, 1, streams, hidden,
                          rank, L, false, false, nullptr, false);
@@ -3562,6 +3695,20 @@ void test_hc() {
           }
           check_flag(all_rows_exact,
                      tag + " hc_up_mix_q8 Gate 4 every row == R=1 bit-exact (R=" + std::to_string(r_rows) + ")");
+          // Verify PDL-enabled path matches non-PDL bit-for-bit on x and staged linear/MoE Q8.
+          KernelOptions ko_pdl = opts(L);
+          ko_pdl.pdl = true;
+          Launch L_pdl = L;
+          L_pdl.opt = &ko_pdl;
+          auto* d_mix_pdl = dev<float>(size_t(r_rows) * hidden);
+          hc_up_mix_q8(d_sact, up_q8, d_srms, d_mix_pdl, r_rows, streams, hidden, rank, L_pdl, true, true, &msc, true);
+          const Q8Rows got_pdl_q8 = read_q8(sc, r_rows, hidden);
+          blocks_stage(d_mix_q8, hidden, hidden, r_rows, L, true);
+          check_flag(same_f32_bits(d_mix_pdl, d_mix_q8, size_t(r_rows) * hidden) &&
+                         got_pdl_q8 == read_q8(sc, r_rows, hidden),
+                     tag + " hc_up_mix_q8 PDL == non-PDL bit-exact");
+          CK(cudaFree(d_mix_pdl));
+          CK(cudaFree(d_mix_noq8));
           CK(cudaFree(d_mix_r1));
         }
 
@@ -3607,7 +3754,7 @@ void test_hc() {
     run_hc_shape(4, 4, 2048, 512, true, "hc qwen4(R=4,H=2048)");
     run_hc_shape(2, 8, 64, 96, true, "hc streams8(R=2,C=8,H=64)");
     run_hc_shape(11, 8, 64, 96, true, "hc streams8(R=11,C=8,H=64)");
-    for (int r_rows : {1, 2, 4, 8, 15, 16})
+    for (int r_rows : {1, 2, 4, 8, 12, 15, 16})
       run_hc_shape(r_rows, 4, 2048, 256, true, "hc qwen4(R=" + std::to_string(r_rows) + ",H=2048,rk=256)");
     run_hc_shape(2, 2, 5632, 0, false, "hc wide(R=2,H=5632)");
 
@@ -3678,9 +3825,10 @@ void test_hc() {
       }
     }
 
-    // Non-multiple-of-32 hidden (H=48) without Q8 staging: ensures warp shuffles never diverge on tail lanes.
-    {
-      const int th = 48, tc = 4, trk = 64, tr = 2, tw = tc * th;
+    // Non-multiple-of-32 and non-multiple-of-16 hidden (H=48, H=50) without Q8 staging: ensures both COLS=16/NW=16
+    // (R<=4) and COLS=32/NW=32 (R>=5) handle partial tails cleanly with Gate 4 bit-identity across R=1, R=4, R=12.
+    for (const int th : {48, 50}) {
+      const int tc = 4, trk = 64, tr = 12, tw = tc * th;
       Vec t_act = randv(size_t(tr) * trk), t_norm = randv(size_t(tr) * tw), t_upw = randv(size_t(tw) * trk, 0.25);
       round_bf16(t_upw);
       auto* d_ta = up(t_act);
@@ -3691,7 +3839,10 @@ void test_hc() {
       quantize_q8_0(d_tu, tw, trk, d_tpay, d_tsc, 0);
       const BlockMat t_up_q8{d_tpay, d_tsc, FLYX_DT_GGML_Q8_0, tw, true};
       auto* d_tout = dev<float>(size_t(tr) * th);
+      auto* d_tr4 = dev<float>(size_t(4) * th);
+      auto* d_tr1 = dev<float>(size_t(th));
       hc_up_mix_q8(d_ta, t_up_q8, d_tn, d_tout, tr, tc, th, trk, TL, false, false, nullptr, false);
+      hc_up_mix_q8(d_ta, t_up_q8, d_tn, d_tr4, 4, tc, th, trk, TL, false, false, nullptr, false);
       std::vector<int8_t> h_pay(size_t(tw) * trk);
       std::vector<uint16_t> h_sc(size_t(tw) * (trk / 32));
       CK(cudaMemcpy(h_pay.data(), d_tpay, h_pay.size(), cudaMemcpyDeviceToHost));
@@ -3711,13 +3862,23 @@ void test_hc() {
             ref_tail[size_t(r) * th + i] += t_norm[size_t(r) * tw + row] * ops::sigmoid(dot) / tc;
           }
       }
-      expect("hc_up_mix_q8 tail(H=48) vs float64", down(d_tout, ref_tail.size()), ref_tail, 1e-5);
+      const std::string ttag = "hc_up_mix_q8 tail(H=" + std::to_string(th) + ")";
+      expect(ttag + " vs float64", down(d_tout, ref_tail.size()), ref_tail, 1e-5);
+      bool tail_r1_exact = same_f32_bits(d_tr4, d_tout, size_t(4) * th);
+      for (int r = 0; r < tr; ++r) {
+        hc_up_mix_q8(d_ta + size_t(r) * trk, t_up_q8, d_tn + size_t(r) * tw, d_tr1, 1, tc, th, trk, TL, false, false,
+                     nullptr, false);
+        tail_r1_exact = tail_r1_exact && same_f32_bits(d_tr1, d_tout + size_t(r) * th, size_t(th));
+      }
+      check_flag(tail_r1_exact, ttag + " Gate 4 R=12 == R=4 == R=1 bit-exact");
       CK(cudaFree(d_ta));
       CK(cudaFree(d_tn));
       CK(cudaFree(d_tu));
       CK(cudaFree(d_tpay));
       CK(cudaFree(d_tsc));
       CK(cudaFree(d_tout));
+      CK(cudaFree(d_tr4));
+      CK(cudaFree(d_tr1));
     }
 
     // Precondition checks: non-multiple-of-32 hidden or rank and invalid Q8/scratch arguments rejected cleanly.
