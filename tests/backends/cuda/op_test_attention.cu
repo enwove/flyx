@@ -1667,6 +1667,8 @@ void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8)
 // warps, 12 two of them) and a warp each: the same partials, pair scores and output bits.
 // test_strata holds both against float64 at some of these shapes; here each row count, at a context that ends inside
 // a tile.
+void strata_g16_unpacked_case();
+
 void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx) {
   seed("strata_cta2_rows", hd, nh, nkv, ctx);
   constexpr int kMostRows = 16, bits = 2, slots = 64;
@@ -1728,6 +1730,138 @@ void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx) {
   std::printf("  %-4s strata 2-bit scan, CTA-packed and a warp each, rows %s: the same bits (hd %d G %d ctx %d)\n",
               same ? "ok" : "FAIL", rows_seen.c_str(), hd, G, ctx);
   if (!same) ++g_fail;
+  if (hd == 128 && nh == 32 && nkv == 2) {
+    strata_g16_unpacked_case();
+  }
+}
+
+// Gate 4 regression for G = 16 (> 8 query heads per KV head) when a multi-row speculative round straddles a split
+// boundary (!packed: ctx = 127 straddles 128->129 with empty+nonempty rows in split 1; ctx = 255 straddles 256->257
+// with distinct my_cks [128,256) vs [96,192) in split 1 and empty+nonempty rows in split 2). Verifies 0-ULP bit
+// identity of part, lse, and out against R = 1 row-by-row (for both 1-warp and CTA-packed scans, 2-bit and 3-bit),
+// plus agreement with float64 exact attention when every pair is refined.
+void strata_g16_unpacked_case() {
+  constexpr int hd = 128, nh = 32, nkv = 2, G = nh / nkv, kMostRows = 16, slots = 64, rot = 64;
+  const int ld = 2 * nh * hd + 2 * nkv * hd;
+  const double scale = 1.0 / std::sqrt(double(hd));
+  for (int ctx : {127, 255}) {
+    const int total = ctx + kMostRows, cap = total + 16;
+    const size_t nv = size_t(cap) * nkv * hd;
+    for (int bits : {2, 3}) {
+      seed("strata_g16_unpacked", ctx, bits);
+      const int words = strata_words(hd, bits);
+      const size_t ncode = size_t(strata_positions(cap)) * nkv * words;
+      Vec qkv = randv(size_t(total) * ld), qn = randv(hd, 0.2), kn = randv(hd, 0.2);
+      kv16 *dK = dev<kv16>(nv), *dV = dev<kv16>(nv);
+      uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
+      __half2 *dkqs = dev<__half2>(size_t(cap) * nkv), *dvqs = dev<__half2>(size_t(cap) * nkv);
+      const KvRef kv{dK, dV, nullptr, nullptr, dkq, dvq, dkqs, dvqs, bits, words, 0};
+      float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(size_t(total) * nh * hd);
+      DevParams* P0 = params(0);
+      attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, 1.0f, 1e-6f, 1e7, rot, nh, nkv, hd, total,
+                P0, kPosPosition, false, dq, kv, 0);
+      CK(cudaDeviceSynchronize());
+
+      const Vec qall = down(dq, size_t(total) * nh * hd);
+      const Vec Kr = down_f16(dK, nv), Vr = down_f16(dV, nv);
+      const float* dqr = dq + size_t(ctx) * nh * hd;
+
+      // how = {0, 0, 0, 0} (copy alone) and {1, 1, 0, 0} (every pair refined) both run the full scan writing part and
+      // lse while skipping multi-chunk candidate gathering, staying compatible across StrataScratch layouts.
+      StrataScratch sc{};
+      sc.lse_stride = ((cap + 1) / 2 + 7) / 8 * 8;
+      sc.sel_stride = std::max(1, (cap + 1) / 2);
+      sc.chunks = 1;
+      sc.lse = dev<__half>(size_t(kMostRows) * nh * sc.lse_stride);
+      sc.sel = dev<int>(size_t(kMostRows) * nkv * sc.sel_stride);
+      sc.sel_n = dev<int>(size_t(kMostRows) * nkv);
+      sc.delta = dev<float>(size_t(kMostRows) * nkv * kStrataSlices * G * (2 * hd + 1));
+      sc.qr = dev<float>(size_t(kMostRows) * nh * hd);
+
+      const size_t row_out = size_t(nh) * hd;
+      const size_t row_part = attention_partial_floats(1, nh, hd, slots);
+      const size_t row_lse = size_t(nh) * sc.lse_stride;
+      float* part = dev<float>(size_t(kMostRows) * row_part);
+      float* dout = dev<float>(size_t(kMostRows) * row_out);
+      DevParams* P = params(ctx);
+      std::vector<DevParams*> P_row(kMostRows, nullptr);
+      for (int r = 0; r < kMostRows; ++r) P_row[r] = params(ctx + r);
+
+      auto run_one = [&](int rows, const DevParams* dp, const float* q_ptr, StrataSel how, bool cta2,
+                         std::vector<uint32_t>& out_bits, std::vector<uint32_t>& part_bits,
+                         std::vector<uint16_t>& lse_bits) {
+        sc.how = how;
+        KernelOptions options;
+        options.strata_cta2 = cta2;
+        Launch launch = TL;
+        launch.opt = &options;
+        const size_t n_out = size_t(rows) * row_out;
+        const size_t n_part = size_t(rows) * row_part;
+        const size_t n_lse = size_t(rows) * row_lse;
+        CK(cudaMemset(dout, 0x5a, n_out * sizeof(float)));
+        CK(cudaMemset(part, 0x5a, n_part * sizeof(float)));
+        CK(cudaMemset(sc.lse, 0x7f, n_lse * sizeof(__half)));
+        CK(cudaMemset(sc.sel, 0xff, size_t(rows) * nkv * sc.sel_stride * sizeof(int)));
+        CK(cudaMemset(sc.sel_n, 0xff, size_t(rows) * nkv * sizeof(int)));
+        attention_strata(q_ptr, kv, sc, nh, nkv, hd, rows, float(scale), dp, nullptr, 0, dout, nh * hd, part, slots,
+                         launch);
+        CK(cudaDeviceSynchronize());
+        out_bits.resize(n_out);
+        part_bits.resize(n_part);
+        lse_bits.resize(n_lse);
+        CK(cudaMemcpy(out_bits.data(), dout, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(part_bits.data(), part, n_part * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(lse_bits.data(), sc.lse, n_lse * sizeof(__half), cudaMemcpyDeviceToHost));
+      };
+
+      for (int mode = 0; mode < 2; ++mode) {
+        const StrataSel how = mode == 0 ? StrataSel{0, 0, 0, 0} : StrataSel{1, 1, 0, 0};
+        std::vector<uint32_t> ref_out(size_t(kMostRows) * row_out), ref_part(size_t(kMostRows) * row_part);
+        std::vector<uint16_t> ref_lse(size_t(kMostRows) * row_lse);
+        std::vector<uint32_t> o1, p1;
+        std::vector<uint16_t> l1;
+        for (int r = 0; r < kMostRows; ++r) {
+          run_one(1, P_row[r], dqr + size_t(r) * row_out, how, false, o1, p1, l1);
+          std::copy(o1.begin(), o1.end(), ref_out.begin() + ptrdiff_t(size_t(r) * row_out));
+          std::copy(p1.begin(), p1.end(), ref_part.begin() + ptrdiff_t(size_t(r) * row_part));
+          std::copy(l1.begin(), l1.end(), ref_lse.begin() + ptrdiff_t(size_t(r) * row_lse));
+        }
+
+        for (int cm = 0; cm < (bits == 2 ? 2 : 1); ++cm) {
+          const bool cta2 = bits == 2 ? (cm == 1) : true;
+          bool same_part = true, same_lse = true, same_out = true;
+          for (int rows : {3, 5, 8, 16}) {
+            std::vector<uint32_t> got_out, got_part;
+            std::vector<uint16_t> got_lse;
+            run_one(rows, P, dqr, how, cta2, got_out, got_part, got_lse);
+            same_part &= std::equal(got_part.begin(), got_part.end(), ref_part.begin());
+            same_lse &= std::equal(got_lse.begin(), got_lse.end(), ref_lse.begin());
+            same_out &= std::equal(got_out.begin(), got_out.end(), ref_out.begin());
+          }
+          const bool ok = same_part && same_lse && same_out;
+          std::printf("  %-4s strata G=16 unpacked R={3,5,8,16} == R=1 (ctx %d %db cta2=%d %s: part=%d lse=%d out=%d)\n",
+                      ok ? "ok" : "FAIL", ctx, bits, int(cta2), mode == 0 ? "copy" : "all", int(same_part),
+                      int(same_lse), int(same_out));
+          if (!ok) ++g_fail;
+        }
+
+        if (mode == 1) {
+          Vec exact(size_t(kMostRows) * row_out);
+          for (int r = 0; r < kMostRows; ++r)
+            for (int h = 0; h < nh; ++h)
+              ops::attend(&qall[(size_t(ctx + r) * nh + h) * hd], Kr.data(), Vr.data(), ctx + r + 1, nkv, hd, h / G,
+                          scale, &exact[(size_t(r) * nh + h) * hd]);
+          const std::string tag = "ctx " + std::to_string(ctx) + " " + std::to_string(bits) + "b G=16 R=16";
+          expect("strata G=16 unpacked all-refined vs f64 " + tag, down(dout, exact.size()), exact, 6e-3);
+        }
+      }
+
+      for (DevParams* pr : P_row) CK(cudaFree(pr));
+      for (void* ptr : std::initializer_list<void*>{dK, dV, dkq, dvq, dkqs, dvqs, dqkv, dqn, dkn, dq, P0, P, sc.lse,
+                                                    sc.sel, sc.sel_n, sc.delta, sc.qr, part, dout})
+        if (ptr) CK(cudaFree(ptr));
+    }
+  }
 }
 
 void test_pageable_kv_ops() {

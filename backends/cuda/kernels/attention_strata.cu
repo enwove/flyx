@@ -510,9 +510,10 @@ __device__ __forceinline__ void scan_setup_packed_cols(int global_warp, int t, i
 }
 
 template <int HD>
-__device__ __forceinline__ void scan_zero_empty_row(float* __restrict__ part, int tail_row, int nh, int kvh, int G,
-                                                    int split, int splits, int lane) {
-  for (int h = 0; h < G; ++h) {
+__device__ __forceinline__ void scan_zero_empty_heads(float* __restrict__ part, int tail_row, int head_base, int nh,
+                                                      int kvh, int G, int split, int splits, int lane) {
+  const int h_end = min(head_base + 8, G);
+  for (int h = head_base; h < h_end; ++h) {
     const size_t base = ((size_t(tail_row) * nh + kvh * G + h) * splits + split) * (HD + 2);
     for (int e = lane; e < HD + 2; e += 32) part[base + e] = e == 0 ? -INFINITY : 0.f;
   }
@@ -520,9 +521,9 @@ __device__ __forceinline__ void scan_zero_empty_row(float* __restrict__ part, in
 
 template <int HD, int BITS, class Store>
 __device__ __forceinline__ void scan_load_query(const float* qr, bool packed, bool my_active, int global_warp,
-                                                int tail_row, int total_cols, int G, int nh, int kvh, int g, int t,
-                                                float scale, Store store, float (&cs)[2], float (&qoff)[2],
-                                                float (&qsum)[2]) {
+                                                int tail_row, int head_base, int total_cols, int G, int nh, int kvh,
+                                                int g, int t, float scale, Store store, float (&cs)[2],
+                                                float (&qoff)[2], float (&qsum)[2]) {
   bool qok;
   int qrow, qh;
   if (packed) {
@@ -531,9 +532,10 @@ __device__ __forceinline__ void scan_load_query(const float* qr, bool packed, bo
     qrow = qok ? cg / G : 0;
     qh = qok ? cg - qrow * G : 0;
   } else {
-    qok = my_active && g < G;
+    const int c = head_base + g;
+    qok = my_active && c < G;
     qrow = my_active ? tail_row : 0;
-    qh = qok ? g : 0;
+    qh = qok ? c : 0;
   }
   const float* qp = qr + (size_t(qrow) * nh + kvh * G + qh) * HD;
   scan_pack_query<HD, BITS>(qp, qok, t, scale, store, cs, qoff, qsum);
@@ -821,8 +823,8 @@ template <int HD, int BITS, bool FullAligned, bool Compact = false>
 __device__ __forceinline__ void strata_scan_1w_body(
     const float* qr, KvRef kv, int nh, int nkv, int G, int rows, float scale, float* __restrict__ part,
     __half* __restrict__ lse, int lse_stride, int split, int splits, int kvh, int global_warp, bool packed,
-    int tail_row, int my_cks, int max_cke_warp, const bool (&cok)[2], const int (&lse_rh)[2], const int (&cke)[2],
-    int pos0 = 0, RelStrata rel = {}) {
+    int tail_row, int head_base, int my_cks, int max_cke_warp, const bool (&cok)[2], const int (&lse_rh)[2],
+    const int (&cke)[2], int pos0 = 0, RelStrata rel = {}) {
   constexpr StrataLayout L(HD, BITS);
   constexpr int KS = HD / 16, SUB = kScanTile / 16;
   constexpr int KWL = L.kown + (L.kleft ? 1 : 0), VWL = L.vown + (L.vleft ? 1 : 0);
@@ -837,8 +839,8 @@ __device__ __forceinline__ void strata_scan_1w_body(
       bq[ks][0] = p0;
       bq[ks][1] = p1;
     };
-    scan_load_query<HD, BITS>(qr, packed, true, global_warp, tail_row, total_cols, G, nh, kvh, g, t, scale, store, cs,
-                              qoff, qsum);
+    scan_load_query<HD, BITS>(qr, packed, true, global_warp, tail_row, head_base, total_cols, G, nh, kvh, g, t, scale,
+                              store, cs, qoff, qsum);
   }
   float o[KS][4];
 #pragma unroll
@@ -971,34 +973,40 @@ __global__ void __launch_bounds__(32)
       scan_setup_packed_cols<true>(global_warp, t, total_cols, G, nh, kvh, P->position, split, splits, end, cok, lse_rh,
                                    cke);
       strata_scan_1w_body<HD, BITS, true, Compact>(
-          qr, kv, nh, nkv, G, rows, scale, part, lse, lse_stride, split, splits, kvh, global_warp, true, 0, b0, end,
+          qr, kv, nh, nkv, G, rows, scale, part, lse, lse_stride, split, splits, kvh, global_warp, true, 0, 0, b0, end,
           cok, lse_rh, cke);
       return;
     }
   }
 
-  const int passes = packed ? 1 : ((rows + total_warps - 1) / total_warps);
+  // Unpacked rounds (!packed, e.g. straddling a split boundary) assign one 8-head warp task per (row, head_group)
+  // so G > 8 (such as G = 16) covers every query head with R = 1's exact warp-to-column mapping (rule 4).
+  const int wpr = (G + 7) / 8;
+  const int total_tasks = rows * wpr;
+  const int passes = packed ? 1 : ((total_tasks + total_warps - 1) / total_warps);
   for (int pass = 0; pass < passes; ++pass) {
     bool cok[2];
     int lse_rh[2], cke[2];
-    int my_cks = b0, max_cke_warp = end, tail_row = 0;
+    int my_cks = b0, max_cke_warp = end, tail_row = 0, head_base = 0;
     if (packed) {
       scan_setup_packed_cols<false>(global_warp, t, total_cols, G, nh, kvh, P->position, split, splits, 0, cok, lse_rh,
                                     cke);
     } else {
-      tail_row = global_warp + pass * total_warps;
-      if (tail_row >= rows) break;
+      const int task = global_warp + pass * total_warps;
+      if (task >= total_tasks) break;
+      tail_row = task / wpr;
+      head_base = (task - tail_row * wpr) * 8;
       int rb, re;
       attn_split_range(P->position + tail_row + 1, split, splits, &rb, &re);
       if (rb >= re) {
-        scan_zero_empty_row<HD>(part, tail_row, nh, kvh, G, split, splits, lane);
+        scan_zero_empty_heads<HD>(part, tail_row, head_base, nh, kvh, G, split, splits, lane);
         continue;
       }
       my_cks = rb;
       max_cke_warp = re;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        const int c = 2 * t + j;
+        const int c = head_base + 2 * t + j;
         cok[j] = c < G;
         lse_rh[j] = tail_row * nh + kvh * G + (cok[j] ? c : 0);
         cke[j] = cok[j] ? re : 0;
@@ -1006,7 +1014,7 @@ __global__ void __launch_bounds__(32)
     }
     strata_scan_1w_body<HD, BITS, false, Compact>(
         qr, kv, nh, nkv, G, rows, scale, part, lse, lse_stride, split, splits, kvh, global_warp, packed, tail_row,
-        my_cks, max_cke_warp, cok, lse_rh, cke, P->position, rel);
+        head_base, my_cks, max_cke_warp, cok, lse_rh, cke, P->position, rel);
   }
 }
 
@@ -1048,7 +1056,9 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
 
   int b0 = 0, packed_end = 0;
   const bool packed = strata_split_same_cks(P->position, rows, split, splits, &b0, &packed_end);
-  const int passes = packed ? 1 : ((rows + total_warps - 1) / total_warps);
+  const int wpr = (G + 7) / 8;
+  const int total_tasks = rows * wpr;
+  const int passes = packed ? 1 : ((total_tasks + total_warps - 1) / total_warps);
 
   const size_t stride16 = Compact ? size_t(nkv) * 384 : size_t(nkv) * 16 * kv.words;
   const uint32_t* kb = kv.kq + (Compact ? size_t(kvh) * 384 : size_t(kvh) * 16 * kv.words);
@@ -1056,7 +1066,7 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
   const __half2 k1024 = __float2half2_rn(1024.f);
 
   for (int pass = 0; pass < passes; ++pass) {
-    const int tail_row = global_warp + pass * total_warps;
+    int tail_row = 0, head_base = 0;
     int my_cks = b0;
     int cke[2] = {0, 0};
     bool cok[2];
@@ -1071,18 +1081,21 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
       max_cke_cta = packed_end;
       t1_cta = (max_cke_cta - 1) / kScanTile;
     } else {
-      my_active = tail_row < rows;
+      const int task = global_warp + pass * total_warps;
+      my_active = task < total_tasks;
       int re = 0;
       if (my_active) {
+        tail_row = task / wpr;
+        head_base = (task - tail_row * wpr) * 8;
         attn_split_range(P->position + tail_row + 1, split, splits, &my_cks, &re);
         if (my_cks >= re) {
-          scan_zero_empty_row<HD>(part, tail_row, nh, kvh, G, split, splits, lane);
+          scan_zero_empty_heads<HD>(part, tail_row, head_base, nh, kvh, G, split, splits, lane);
           my_active = false;
         }
       }
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        const int c = 2 * t + j;
+        const int c = head_base + 2 * t + j;
         cok[j] = my_active && c < G;
         lse_rh[j] = (my_active ? tail_row : 0) * nh + kvh * G + (cok[j] ? c : 0);
         cke[j] = cok[j] ? re : 0;
@@ -1090,10 +1103,11 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
       t0_cta = INT_MAX;
       t1_cta = -1;
       max_cke_cta = 0;
-      const int cta_row0 = int(blockIdx.x) * W + pass * total_warps;
+      const int cta_task0 = int(blockIdx.x) * W + pass * total_warps;
       for (int w = 0; w < W; ++w) {
-        const int rw = cta_row0 + w;
-        if (rw >= rows) break;
+        const int tw = cta_task0 + w;
+        if (tw >= total_tasks) break;
+        const int rw = tw / wpr;
         int rb, r_end;
         attn_split_range(P->position + rw + 1, split, splits, &rb, &r_end);
         if (rb < r_end) {
@@ -1119,8 +1133,8 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
           s_bq[warp][ks - (KS - BQ_SMEM)][lane] = make_uint2(p0, p1);
         }
       };
-      scan_load_query<HD, BITS>(qr, packed, my_active, global_warp, tail_row, total_cols, G, nh, kvh, g, t, scale,
-                                store, cs, qoff, qsum);
+      scan_load_query<HD, BITS>(qr, packed, my_active, global_warp, tail_row, head_base, total_cols, G, nh, kvh, g, t,
+                                scale, store, cs, qoff, qsum);
     }
 
     float o[KS][4];
