@@ -889,7 +889,7 @@ void padded_four_dim_tensors() {
   };
   std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
   append_u32(&buf, 3);  // version
-  append_u64(&buf, 5);  // 5 tensors
+  append_u64(&buf, 7);  // 7 tensors
   append_u64(&buf, 1);  // 1 kv pair: general.architecture
   append_str(&buf, "general.architecture");
   append_u32(&buf, 8);  // GGUF_TYPE_STRING
@@ -904,12 +904,16 @@ void padded_four_dim_tensors() {
   // - 3D stack padded to 4 dims: (8, 4, 2, 1) -> [2, 4, 8]
   // - Genuine 4D conv kernel: (2, 2, 3, 4) -> [4, 3, 2, 2]
   // - Genuine 2D leading-1 matrix (rank=2): (8, 1) -> [1, 8]
+  // - A single value padded to 4 dims: (1, 1, 1, 1) -> [1]
+  // - Genuine 3D leading-1 stack (rank=3): (3, 2, 1) -> [1, 2, 3]
   const Spec specs[] = {
       {"pad1d", {8, 1, 1, 1}},
       {"pad2d", {8, 4, 1, 1}},
       {"pad3d", {8, 4, 2, 1}},
       {"conv4d", {2, 2, 3, 4}},
       {"row1_2d", {8, 1}},
+      {"pad0d", {1, 1, 1, 1}},
+      {"row1_3d", {3, 2, 1}},
   };
   uint64_t off = 0;
   std::vector<uint64_t> bytes;
@@ -950,6 +954,8 @@ void padded_four_dim_tensors() {
     expect_shape("pad3d", {2, 4, 8});
     expect_shape("conv4d", {4, 3, 2, 2});
     expect_shape("row1_2d", {1, 8});
+    expect_shape("pad0d", {1});
+    expect_shape("row1_3d", {1, 2, 3});
   }
   fs::remove_all(tmp, ec);
 }
