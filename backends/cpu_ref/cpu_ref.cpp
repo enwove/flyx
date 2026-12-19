@@ -46,7 +46,7 @@ thread_local std::string g_error;
 // open_model with core/interfaces/abi_checks.h's strings (DSA: index_mode_refusal).
 constexpr flyx::interfaces::abi_checks::Implemented kImplemented{
     .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
-    .relu2 = true, .latent_moe = true};
+    .relu2 = true, .latent_moe = true, .mtp_moe_side = true};
 
 int fail(const std::string& msg) {
   g_error = msg;
@@ -872,27 +872,37 @@ void q_proj(const RefModel* M, const flyx_attn_block& B, const double* h, int R,
   }
 }
 
-// DeepSeek's lightning indexer (index_mode DSA, backend_abi.h) for the row at pos, x its normed input: the row's index
-// key written to index_state first (D of a position's D + 3 values; the 3 coordinates QSA keeps stay unused), so it
-// competes; then every position while there are no more than token_budget (empty: dense), else the token_budget best
-// by ops::dsa_score.
-std::vector<int> dsa_positions(RefSeq* s, const flyx_attn_block& b, const double* x, int pos) {
+// DeepSeek's lightning indexer (index_mode DSA, backend_abi.h), x the normed input of the row at pos, the engine's
+// GEMMs taking gemm_rows rows at once.  dsa_write_key: the row's index key, written to index_state (D of a position's
+// D + 3 values; the 3 coordinates QSA keeps stay unused).  dsa_select, the key written (so it competes): every position
+// while there are no more than token_budget (empty: dense), else the token_budget best by ops::dsa_score.
+void dsa_write_key(RefSeq* s, const flyx_attn_block& b, const double* x, int pos, int gemm_rows) {
+  const RefModel* M = s->m;
+  const int D = b.index_dim;
+  Vec projected(D);
+  lin(M, b.index_k, x, 1, b.hidden, D, projected.data(), gemm_rows);
+  dsa_key(projected.data(), M->vec(b.index_k_out.w).data(), M->vec(b.index_k_out.b).data(), b.index_k_out.eps, D,
+          b.index_key_bits, s->K[b.index_state][0].data() + size_t(pos) * (D + 3));
+}
+
+std::vector<int> dsa_select(RefSeq* s, const flyx_attn_block& b, const double* x, int pos, int gemm_rows) {
+  if (pos + 1 <= b.token_budget) return {};
   const RefModel* M = s->m;
   const int D = b.index_dim, Q = b.index_heads, H = b.hidden;
-  double* keys = s->K[b.index_state][0].data();
-  auto key = [&](int t) { return keys + size_t(t) * (D + 3); };
-  Vec projected(D);
-  lin(M, b.index_k, x, 1, H, D, projected.data(), s->rows);
-  dsa_key(projected.data(), M->vec(b.index_k_out.w).data(), M->vec(b.index_k_out.b).data(), b.index_k_out.eps, D,
-          b.index_key_bits, key(pos));
-  if (pos + 1 <= b.token_budget) return {};
+  const double* keys = s->K[b.index_state][0].data();
   Vec normed(H), queries(size_t(Q) * D), weights(Q), scores(size_t(pos) + 1);
   vnorm(M, b.index_q_in, x, H, normed.data());
-  lin(M, b.index_q, normed.data(), 1, H, Q * D, queries.data(), s->rows);
-  lin(M, b.index_w, x, 1, H, Q, weights.data(), s->rows);
+  lin(M, b.index_q, normed.data(), 1, H, Q * D, queries.data(), gemm_rows);
+  lin(M, b.index_w, x, 1, H, Q, weights.data(), gemm_rows);
   for (double& w : weights) w /= std::sqrt(double(D) * Q);
-  for (int t = 0; t <= pos; ++t) scores[size_t(t)] = dsa_score(queries.data(), weights.data(), key(t), Q, D);
+  for (int t = 0; t <= pos; ++t)
+    scores[size_t(t)] = dsa_score(queries.data(), weights.data(), keys + size_t(t) * (D + 3), Q, D);
   return qsa_positions(scores, pos + 1, 1, b.token_budget);
+}
+
+std::vector<int> dsa_positions(RefSeq* s, const flyx_attn_block& b, const double* x, int pos) {
+  dsa_write_key(s, b, x, pos, s->rows);
+  return dsa_select(s, b, x, pos, s->rows);
 }
 
 // An attention block's index_mode against backend_abi.h's rules for DSA, in core/interfaces/abi_checks.h's words (the
@@ -961,6 +971,19 @@ void round_kv_nvfp4(int nkv, int hd, double* row_vals) {
   flyx::ops::kv_nvfp4_unpack(packed.data(), inv.data(), nkv, hd, row_vals);
 }
 
+// The K and V rows (width values a position) of the positions a row selected (index_positions), in their order.
+void gather_rows(const Vec& KC, const Vec& VC, const std::vector<int>& selected, int width, Vec* k, Vec* v) {
+  k->clear();
+  v->clear();
+  k->reserve(selected.size() * width);
+  v->reserve(selected.size() * width);
+  for (int i : selected) {
+    auto at = size_t(i) * width;
+    k->insert(k->end(), KC.data() + at, KC.data() + at + width);
+    v->insert(v->end(), VC.data() + at, VC.data() + at + width);
+  }
+}
+
 void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
   const auto* M = s->m;
   const int H = B.hidden, nh = B.n_heads, nkv = B.n_kv, hd = B.head_dim, R = s->rows;
@@ -1018,16 +1041,7 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
     const int rope_pos = pos + (has_mrope(B) ? s->rope_delta : 0);
     Vec selected_k, selected_v;
     const auto selected = B.has_indexer ? index_positions(s, B, h.data() + size_t(r) * H, pos, p3) : std::vector<int>{};
-    if (!selected.empty()) {
-      const int width = nkv * hd;
-      selected_k.reserve(selected.size() * width);
-      selected_v.reserve(selected.size() * width);
-      for (int i : selected) {
-        auto at = size_t(i) * width;
-        selected_k.insert(selected_k.end(), KC.data() + at, KC.data() + at + width);
-        selected_v.insert(selected_v.end(), VC.data() + at, VC.data() + at + width);
-      }
-    }
+    gather_rows(KC, VC, selected, nkv * hd, &selected_k, &selected_v);
     for (int hh = 0; hh < nh; ++hh) {
       prep_head(M, B, B.q_norm, &qg[size_t(r) * qw + q_at(B, hh)], rope_pos, q.data(), p3);
       const int from = B.window > 0 ? std::max(0, pos + 1 - B.window) : 0;  // a sliding window's first position
@@ -1971,8 +1985,8 @@ void mtp_input(RefSeq* s, const flyx_mtp_block& B, const double* h, int tok, dou
   lin(M, B.fc, cat.data(), 1, 2 * H, H, x, gemm_rows);
 }
 
-// Writes the K/V entry at pos from layer input x; q (nh*hd, normed and rotated) and gate if given.  The engine's
-// GEMMs take gemm_rows rows at once.
+// Writes the K/V entry at pos from layer input x, and a DSA indexer's key; q (nh*hd, normed and rotated) and gate if
+// given.  The engine's GEMMs take gemm_rows rows at once.
 void mtp_qkv(RefSeq* s, const flyx_attn_block& A, const double* x, int pos, double* q, double* gate,
              int gemm_rows, const int32_t* pos_3d = nullptr) {
   const auto* M = s->m;
@@ -1995,6 +2009,7 @@ void mtp_qkv(RefSeq* s, const flyx_attn_block& A, const double* x, int pos, doub
     round_kv_nvfp4(nkv, hd, &mK[size_t(pos) * nkv * hd]);
     round_kv_nvfp4(nkv, hd, &mV[size_t(pos) * nkv * hd]);
   }
+  if (A.has_indexer && A.index_mode == FLYX_INDEX_DSA) dsa_write_key(s, A, h.data(), pos, gemm_rows);
   if (!q) return;
   q_proj(M, A, h.data(), 1, qg.data(), gemm_rows);
   for (int hh = 0; hh < nh; ++hh) {
@@ -2003,7 +2018,10 @@ void mtp_qkv(RefSeq* s, const flyx_attn_block& A, const double* x, int pos, doub
   }
 }
 
-// Drafts `width` tokens from the anchor, one MTP step each.
+// Drafts `width` tokens from the anchor, one MTP step each.  A DSA indexer on the layer's attention picks the
+// positions a step attends to as attn_mixer's does (all of them while there are no more than its budget).  An MoE adds
+// the MLP beside its experts to theirs, as moe_ffn does; with has_side (no hyper-connections) its experts route from
+// side_norm(x0), x0 the step's rows after fc.
 void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
   const auto* M = s->m;
   const auto& A = M->block(B.attn).attn;
@@ -2012,9 +2030,11 @@ void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
   const int H = A.hidden, nh = A.n_heads, nkv = A.n_kv, hd = A.head_dim, V = head.vocab;
   const int C = B.has_hc ? M->block(B.hc_attn).hc.streams : 1, W = C * H;
   const int p = s->position;
+  const bool dsa = A.has_indexer && A.index_mode == FLYX_INDEX_DSA;
   Vec h(s->hidden_at.begin() + size_t(p - 1) * W, s->hidden_at.begin() + size_t(p) * W);
   Vec x(H), q(size_t(nh) * hd), gate(size_t(nh) * hd), o(size_t(nh) * hd), y(H), tn(H), logits(V);
-  Vec res_hc(W), inj(C), head_in(H);
+  Vec res_hc(W), inj(C), head_in(H), side(B.has_side ? H : 0), normed(dsa ? H : 0), beside(H);
+  Vec selected_k, selected_v;
   Vec g, u;
   if (fblk.kind == FLYX_BLOCK_MLP) {
     g.resize(size_t(fblk.mlp.inter));
@@ -2029,13 +2049,24 @@ void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
       hc_mix_row(M, M->block(B.hc_attn).hc, res_hc.data(), x.data(), inj.data(), 1);
     } else {
       mtp_input(s, B, h.data(), tok, x.data(), 1);  // a draft step: one row
+      if (B.has_side) norm(M, B.side_norm, x.data(), H, side.data());
     }
     mtp_qkv(s, A, x.data(), pos, q.data(), gate.data(), 1);
     const Vec& mK = s->K[size_t(A.kv)][0];
     const Vec& mV = s->V[size_t(A.kv)][0];
+    std::vector<int> selected;
+    if (dsa) {  // the step's key is written (mtp_qkv): it competes
+      norm(M, A.norm, x.data(), H, normed.data());
+      selected = dsa_select(s, A, normed.data(), pos, 1);
+      gather_rows(mK, mV, selected, nkv * hd, &selected_k, &selected_v);
+    }
     for (int hh = 0; hh < nh; ++hh)
-      attend(&q[size_t(hh) * hd], mK.data(), mV.data(), pos + 1, nkv, hd, hh / (nh / nkv), 1.0 / std::sqrt(double(hd)),
-             &o[size_t(hh) * hd]);
+      if (!selected.empty())
+        attend(&q[size_t(hh) * hd], selected_k.data(), selected_v.data(), int(selected.size()), nkv, hd,
+               hh / (nh / nkv), 1.0 / std::sqrt(double(hd)), &o[size_t(hh) * hd]);
+      else
+        attend(&q[size_t(hh) * hd], mK.data(), mV.data(), pos + 1, nkv, hd, hh / (nh / nkv),
+               1.0 / std::sqrt(double(hd)), &o[size_t(hh) * hd]);
     if (A.gate)
       for (int k = 0; k < nh * hd; ++k) o[k] *= sigmoid(gate[k]);
     lin(M, A.o, o.data(), 1, nh * hd, H, y.data(), 1);
@@ -2049,7 +2080,11 @@ void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
       const auto& F = fblk.moe;
       if (F.body_only) tn = x;
       else norm(M, F.norm, x.data(), H, tn.data());
-      moe_row(M, F, x.data(), tn.data(), y.data(), 1);
+      moe_row(M, F, x.data(), tn.data(), y.data(), 1, B.has_side ? side.data() : nullptr);
+      if (F.has_mlp) {  // mlp_out norms its own input
+        mlp_out(M, M->block(F.mlp).mlp, x.data(), 1, beside.data());
+        for (int c = 0; c < H; ++c) y[c] += beside[c];
+      }
     } else {
       const auto& F = fblk.mlp;
       const int I = F.inter;
@@ -2709,6 +2744,13 @@ const char* mlp_relu2_rule(const flyx_mlp_block& f) {
   return nullptr;
 }
 
+// The MLP block beside the experts of an MTP layer's MoE (has_mlp), a block of that layer; -1 where it has none.
+int mtp_beside_mlp(const flyx_model_desc& d, const flyx_mtp_block& t) {
+  if (t.mlp < 0 || t.mlp >= d.n_blocks || d.blocks[t.mlp].kind != FLYX_BLOCK_MOE) return -1;
+  const flyx_moe_block& e = d.blocks[t.mlp].moe;
+  return e.has_mlp && e.mlp >= 0 && e.mlp < d.n_blocks ? e.mlp : -1;
+}
+
 // Whether the side rows MoE block i reads (routed_from_side) are written before it in its layer (design 5.9): by an
 // HC READ with has_side between it and its layer's mixer, or the READ that leads the mixer; or, where i is an MTP
 // layer's MoE, by that MTP block's side norm (has_side).
@@ -2844,7 +2886,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       std::unordered_set<int> drafting;
       for (const flyx_block& b : m->blocks)
         if (b.kind == FLYX_BLOCK_MTP) {
-          drafting.insert({b.mtp.attn, b.mtp.mlp});
+          drafting.insert({b.mtp.attn, b.mtp.mlp, mtp_beside_mlp(*desc, b.mtp)});
           if (b.mtp.has_hc) drafting.insert({b.mtp.hc_attn, b.mtp.hc_ffn, b.mtp.hc_head});
         } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
           for (int j = 0; j < 2 * b.kv_shared_mtp.layers; ++j) drafting.insert(b.kv_shared_mtp.first_layer + j);
@@ -3207,10 +3249,27 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       for (int j = 0; j < 4; ++j) any = any || desc->blocks[t.attn].attn.lora[j].rank;
       if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MLP)
         for (int j = 0; j < 3; ++j) any = any || desc->blocks[t.mlp].mlp.lora[j].rank;
-      if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MOE)
-        for (int j = 0; j < 3; ++j) any = any || desc->blocks[t.mlp].moe.lora[j].rank;
+      if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MOE) {
+        const flyx_moe_block& e = desc->blocks[t.mlp].moe;
+        for (int j = 0; j < 3; ++j) any = any || e.lora[j].rank;
+        if (e.has_mlp)  // the MLP beside its experts (checked above: an MLP block)
+          for (int j = 0; j < 3; ++j) any = any || desc->blocks[e.mlp].mlp.lora[j].rank;
+      }
       if (any)
         throw std::runtime_error("an MTP layer with adapters");
+      // Its side rows (2.8): side_norm(x0), which its MoE routes from, without hyper-connections.
+      auto refuse = [&](const char* reason) {
+        throw std::runtime_error(flyx::interfaces::abi_checks::block_refusal(FLYX_BLOCK_MTP, i, reason));
+      };
+      namespace ac = flyx::interfaces::abi_checks;
+      if (t.has_side != 0 && t.has_side != 1) refuse(ac::kMtpHasSide);
+      if (t.has_side) {
+        if (t.side_norm.w < 0 || t.side_norm.w >= desc->n_weights || !desc->weights[t.side_norm.w].t)
+          refuse(ac::kMtpSideNorm);
+        if (t.has_hc) refuse(ac::kMtpSideHc);
+        if (desc->blocks[t.mlp].kind != FLYX_BLOCK_MOE || !desc->blocks[t.mlp].moe.routed_from_side)
+          refuse(ac::kMtpSideReader);
+      }
       if (t.has_hc) {
         if (t.hc_attn < 0 || t.hc_attn >= desc->n_blocks || t.hc_ffn < 0 || t.hc_ffn >= desc->n_blocks ||
             t.hc_head < 0 || t.hc_head >= desc->n_blocks ||
@@ -3232,9 +3291,13 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         if ((f.kind == FLYX_BLOCK_MLP && !f.mlp.body_only) || (f.kind == FLYX_BLOCK_MOE && !f.moe.body_only))
           throw std::runtime_error("an HC MTP layer's MLP or MoE block must be body_only");
       } else {
-        if (t.norm.w < 0 || t.mlp < 0 || t.mlp >= desc->n_blocks || desc->blocks[t.mlp].kind != FLYX_BLOCK_MLP ||
-            desc->blocks[t.mlp].mlp.body_only)
-          throw std::runtime_error("non-HC MTP block requires an MLP block (not body_only) and output norm");
+        // Without hyper-connections its FFN is an MLP block or an MoE block (2.8), each norming its own input.
+        const flyx_block* f = t.mlp >= 0 && t.mlp < desc->n_blocks ? &desc->blocks[t.mlp] : nullptr;
+        const bool mlp = f && f->kind == FLYX_BLOCK_MLP && !f->mlp.body_only;
+        const bool moe = f && f->kind == FLYX_BLOCK_MOE && !f->moe.body_only;
+        if (t.norm.w < 0 || (!mlp && !moe))
+          throw std::runtime_error("non-HC MTP block requires an MLP or MoE block (not body_only) and output norm");
+        if (moe && f->moe.norm.w < 0) refuse(ac::kMtpMoeNorm);
       }
     }
     {
@@ -3245,6 +3308,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         if (b.kind == FLYX_BLOCK_MTP) {
           drafter[size_t(b.mtp.attn)] = 1;
           drafter[size_t(b.mtp.mlp)] = 1;
+          if (const int beside = mtp_beside_mlp(*desc, b.mtp); beside >= 0) drafter[size_t(beside)] = 1;
           if (b.mtp.has_hc) {
             drafter[size_t(b.mtp.hc_attn)] = 1;
             drafter[size_t(b.mtp.hc_ffn)] = 1;
