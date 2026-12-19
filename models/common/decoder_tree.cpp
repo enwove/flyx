@@ -239,12 +239,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   };
   // The head runs on the pass's last row, a round's every row.
   auto head_ws = [H = d.hidden, ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-    const int hr = prefill ? 1 : rows;
-    uint64_t b = op_sizing::gemm_scratch_bytes(hr, H, ws.q8_parts, /*f32_rows=*/false, ws.need_glu);
-    b = align256(b) + uint64_t(hr) * uint64_t(H) * sizeof(float);
-    if (ws.lora > 0) b = align256(b) + uint64_t(hr) * uint64_t(ws.lora) * sizeof(float);
-    if (ws.lora_part > 0) b = align256(b) + uint64_t(std::min(hr, 256)) * uint64_t(ws.lora_part) * sizeof(float);
-    b = align256(b);
+    const uint64_t b = op_sizing::head_workspace_bytes(rows, H, ws, prefill);
     return {{"head", b, {{"head", b}}}};
   };
 

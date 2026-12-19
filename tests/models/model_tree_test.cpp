@@ -265,6 +265,33 @@ void test_op_sizing_formulas() {
                 op_sizing::generic_workspace_bytes(3, no_mtp_flat, false),
         "a round's workspace widens only for a pass narrower than the HC streams beside an MTP (its HC norm is the "
         "arena's)");
+
+  // LoRA down-projection partial buffer caps at kLoraEarlyRows (128, matching CUDA kLoraEarlyRows), and
+  // head_workspace_bytes scores 1 row in prefill and all rows in decode.
+  {
+    op_sizing::GenericWorkspaceDims ld{};
+    ld.hidden = 1024;
+    ld.k_max = 1024;
+    ld.proj = 2048;
+    ld.act = 1024;
+    ld.q = 1024;
+    ld.n_heads = 8;
+    ld.head_dim = 128;
+    ld.lora = 24;
+    ld.lora_part = op_sizing::lora_down_part_floats(24, 1024, 1);
+    op_sizing::GenericWorkspaceDims no_lp = ld;
+    no_lp.lora_part = 0;
+    const uint64_t lp_128 = op_sizing::align_up(uint64_t(op_sizing::kLoraEarlyRows) * uint64_t(ld.lora_part) * 4, 256);
+    check(op_sizing::kLoraEarlyRows == 128 &&
+              op_sizing::generic_workspace_bytes(512, ld, true) ==
+                  op_sizing::generic_workspace_bytes(512, no_lp, true) + lp_128,
+          "generic_workspace_bytes caps LoRA down partials at kLoraEarlyRows (128)");
+    check(op_sizing::head_workspace_bytes(4096, 1024, ld, true) ==
+                  op_sizing::head_workspace_bytes(1, 1024, ld, true) &&
+              op_sizing::head_workspace_bytes(8, 1024, ld, false) >
+                  op_sizing::head_workspace_bytes(1, 1024, ld, false),
+          "head_workspace_bytes uses 1 row in prefill and all rows in decode");
+  }
 }
 
 void test_tree_structure_and_time_hook() {

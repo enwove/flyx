@@ -354,6 +354,9 @@ flyx_add_unit_test(step_spans_test backends/cuda/regions/step_spans_test.cpp)
 flyx_register_test(step_spans step_spans_test)
 flyx_add_unit_test(step_preflight_test backends/cuda/runtime/paged/step_preflight_test.cpp)
 flyx_register_test(step_preflight step_preflight_test)
+# Single-source-of-truth CUDA prefill workspace layout exactness & step floors across all model families (pure CPU).
+flyx_add_unit_test(prefill_workspace_layout_test backends/cuda/runtime/prefill_workspace_layout_test.cpp)
+flyx_register_test(prefill_workspace_layout prefill_workspace_layout_test)
 flyx_add_unit_test(slot_owner_test backends/cuda/runtime/paged/slot_owner_test.cpp)
 flyx_register_test(slot_owner slot_owner_test)
 # A visit's K/V plane objects against the cache a sequence sizes: slots per plane, ring exact (pure CPU, no CUDA).

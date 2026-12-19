@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "backends/cuda/runtime/paged/slot_owner.h"
+#include "backends/cuda/runtime/prefill_workspace_layout.h"
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/drafter_family.h"
 #include "backends/cuda/loader/weight_layout.h"
@@ -516,7 +517,7 @@ struct RowBufs {
 
 // RowBufs::lora_part: the slices' sums of lora_down_rows (an adapter's first product) for up to these rows, which it
 // may split over K (more rows: each block every slice, the same bits).
-constexpr int kLoraEarlyRows = 128;
+constexpr int kLoraEarlyRows = flyx::interfaces::op_sizing::kLoraEarlyRows;
 // Widths of the row buffers (floats per row), from the blocks (runtime/state.cpp).
 struct RowNeeds {
   int proj = 0, act = 0, gdn_o = 0, q = 0;  // projections, activations, GDN output, attention queries
@@ -2221,8 +2222,8 @@ LayerMajor prefill_layout(const flyx_bmodel* m, int rows, int sub_rows, LayerMaj
 size_t prefill_carried_bytes(const flyx_bmodel* m, int rows, const LayerMajor& lm, uint64_t* carried_bytes_per_row);
 size_t prefill_layout_bytes(const flyx_bmodel* m, int rows, const LayerMajor& lm, uint64_t* carried_bytes_per_row);
 
-// Class 1 (paged per-layer workspace): op-specific temporary workspace views over one fixed-VA range in PagedRuntime.
-enum class WorkspaceOpKind : uint8_t { generic = 0, embed, rel_attn, moe, res_mix, head, tap, drafter_context };
+// Class 1 (paged per-layer workspace): op-specific temporary workspace views over one fixed-VA range in PagedRuntime
+// (WorkspaceOpKind and layout_prefill_workspace live in runtime/prefill_workspace_layout.h).
 size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
                                bool has_loop, int moe_experts, void* base, RowBufs* b);
 size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_rows);

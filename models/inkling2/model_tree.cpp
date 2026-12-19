@@ -56,12 +56,12 @@ std::vector<WorkspaceItem> loop_control_items(int rows, int hidden, int loop_ran
   };
 }
 
-// The model's adapters (LoRA) on `r` rows: their projections, and their partials (at most 128 rows at a time).
+// The model's adapters (LoRA) on `r` rows: their projections, and their partials (at most kLoraEarlyRows rows at a time).
 void add_adapter_items(std::vector<WorkspaceItem>* items, uint64_t r, int lora_floats, int lora_part_floats) {
   if (lora_floats > 0) items->push_back({"adapter projections", align256(r * u(lora_floats) * sizeof(float))});
   if (lora_part_floats > 0)
-    items->push_back(
-        {"adapter partials", align256(std::min<uint64_t>(r, 128) * u(lora_part_floats) * sizeof(float))});
+    items->push_back({"adapter partials",
+                      align256(std::min<uint64_t>(r, op_sizing::kLoraEarlyRows) * u(lora_part_floats) * sizeof(float))});
 }
 
 // Compute attention leaf workspace ops using shared op_sizing functions (zero magic constants).
@@ -550,21 +550,22 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
   int model_lora_floats = 0;
   int model_lora_part_floats = 0;
   bool model_has_moe_lora = false;
-  const auto ceil_div_i = [](int num, int den) { return (num + den - 1) / den; };
   for (const auto& [p, spec_l] : phys_specs) {
     (void)p;
     const int q_dim = spec_l.n_heads * spec_l.head_dim;
     model_k_max = std::max({model_k_max, q_dim, spec_l.inter, 2 * H, spec_l.lora_rank, spec_l.moe_lora_rank});
     if (spec_l.lora_rank > 0) {
       model_lora_floats = std::max(model_lora_floats, 3 * spec_l.lora_rank);
-      model_lora_part_floats = std::max({model_lora_part_floats, ceil_div_i(H, 256) * 3 * spec_l.lora_rank,
-                                         ceil_div_i(q_dim, 256) * spec_l.lora_rank});
+      model_lora_part_floats = std::max({model_lora_part_floats,
+                                         op_sizing::lora_down_part_floats(3 * spec_l.lora_rank, H, 1),
+                                         op_sizing::lora_down_part_floats(spec_l.lora_rank, q_dim, 1)});
     }
     if (spec_l.moe_lora_rank > 0) {
       model_has_moe_lora = true;
       model_lora_floats = std::max(model_lora_floats, 2 * spec_l.moe_lora_rank);
-      model_lora_part_floats = std::max({model_lora_part_floats, ceil_div_i(H, 256) * 2 * spec_l.moe_lora_rank,
-                                         ceil_div_i(H, 256) * spec_l.moe_lora_rank});
+      model_lora_part_floats = std::max({model_lora_part_floats,
+                                         op_sizing::lora_down_part_floats(2 * spec_l.moe_lora_rank, H, 1),
+                                         op_sizing::lora_down_part_floats(spec_l.moe_lora_rank, H, 1)});
     }
   }
   if (unfolded.head_node && unfolded.head_node->dims.lora_rank > 0) {
