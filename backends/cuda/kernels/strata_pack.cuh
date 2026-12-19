@@ -77,6 +77,11 @@ __device__ __forceinline__ void pack_strata_words(const StrataLayout& L, int wor
 }
 
 // A padded CTA keeps all lanes in the reductions and barriers, with neutral values outside the head.
+// Every sum, difference, product and quotient rounds on its own (none fuses into a multiply-add, a caller's
+// dequantizing product included), so write_strata_codes_warp128 and every caller give the same codes from the same
+// values whatever the surrounding code fuses.  The transform's scale is 1 / sqrt(hd) by two correctly rounded
+// operations, not rsqrtf: the GPU's rsqrtf of a run-time 128 is an ulp below the value a compiler folds
+// rsqrtf(128.f) to (nvcc 13.5, sm_120), which would move a few codes of one path against the other.
 template <bool Compact, bool Padded = true>
 __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, int pos, int kh, int d, int strata_base,
                                                    float ko, float vo, float* sh) {
@@ -88,8 +93,8 @@ __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, in
   for (int len = 1; len < 32; len <<= 1) {
     const float ok = __shfl_xor_sync(0xffffffffu, fk, len);
     const float ov = __shfl_xor_sync(0xffffffffu, fv, len);
-    fk = (d & len) ? (ok - fk) : (fk + ok);
-    fv = (d & len) ? (ov - fv) : (fv + ov);
+    fk = (d & len) ? __fsub_rn(ok, fk) : __fadd_rn(fk, ok);
+    fv = (d & len) ? __fsub_rn(ov, fv) : __fadd_rn(fv, ov);
   }
   if (hd > 32) {
     if (live) {
@@ -102,44 +107,47 @@ __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, in
       if (d < half_hd) {
         const int lo = ((d & ~(len - 1)) << 1) | (d & (len - 1));
         const float ak = xk[lo], bk = xk[lo + len];
-        xk[lo] = ak + bk;
-        xk[lo + len] = ak - bk;
+        xk[lo] = __fadd_rn(ak, bk);
+        xk[lo + len] = __fsub_rn(ak, bk);
         const float av = xv[lo], bv = xv[lo + len];
-        xv[lo] = av + bv;
-        xv[lo + len] = av - bv;
+        xv[lo] = __fadd_rn(av, bv);
+        xv[lo + len] = __fsub_rn(av, bv);
       }
       __syncthreads();
     }
     if (live) {  // The last butterfly stays in registers.
       const float sk = xk[d], pk = xk[d ^ half_hd];
-      fk = (d & half_hd) ? (pk - sk) : (sk + pk);
+      fk = (d & half_hd) ? __fsub_rn(pk, sk) : __fadd_rn(sk, pk);
       const float sv = xv[d], pv = xv[d ^ half_hd];
-      fv = (d & half_hd) ? (pv - sv) : (sv + pv);
+      fv = (d & half_hd) ? __fsub_rn(pv, sv) : __fadd_rn(sv, pv);
     }
   }
-  const float inv_s = rsqrtf(float(hd));
-  const float xrk = live ? fk * inv_s : 0.f, xrv = live ? fv * inv_s : 0.f;
+  const float inv_s = __fdiv_rn(1.f, __fsqrt_rn(float(hd)));
+  const float xrk = live ? __fmul_rn(fk, inv_s) : 0.f;
+  const float xrv = live ? __fmul_rn(fv, inv_s) : 0.f;
   const int top = (1 << kv.bits) - 1;
   float lok, stepk, lov, stepv;
   if (kv.grid) {
     float ms[2] = {xrk, xrv};
     block_sum_n(ms);
-    const float mk = ms[0] / float(hd), mv = ms[1] / float(hd);
-    float vs[2] = {live ? (xrk - mk) * (xrk - mk) : 0.f, live ? (xrv - mv) * (xrv - mv) : 0.f};
+    const float mk = __fdiv_rn(ms[0], float(hd));
+    const float mv = __fdiv_rn(ms[1], float(hd));
+    float vs[2] = {live ? __fmul_rn(__fsub_rn(xrk, mk), __fsub_rn(xrk, mk)) : 0.f,
+                   live ? __fmul_rn(__fsub_rn(xrv, mv), __fsub_rn(xrv, mv)) : 0.f};
     block_sum_n(vs);
     const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
-    stepk = c * sqrtf(vs[0] / float(hd));
-    stepv = c * sqrtf(vs[1] / float(hd));
-    lok = mk - float((top + 1) / 2) * stepk;
-    lov = mv - float((top + 1) / 2) * stepv;
+    stepk = __fmul_rn(c, sqrtf(__fdiv_rn(vs[0], float(hd))));
+    stepv = __fmul_rn(c, sqrtf(__fdiv_rn(vs[1], float(hd))));
+    lok = __fsub_rn(mk, __fmul_rn(float((top + 1) / 2), stepk));
+    lov = __fsub_rn(mv, __fmul_rn(float((top + 1) / 2), stepv));
   } else {
     float mm[4] = {live ? xrk : -INFINITY, live ? -xrk : -INFINITY, live ? xrv : -INFINITY,
                    live ? -xrv : -INFINITY};
     block_max_n(mm);
     lok = -mm[1];
-    stepk = (mm[0] - lok) / float(top + 1);
+    stepk = __fdiv_rn(__fsub_rn(mm[0], lok), float(top + 1));
     lov = -mm[3];
-    stepv = (mm[2] - lov) / float(top + 1);
+    stepv = __fdiv_rn(__fsub_rn(mm[2], lov), float(top + 1));
   }
   const __half2 gridk = __floats2half2_rn(lok, stepk);
   const __half2 gridv = __floats2half2_rn(lov, stepv);
@@ -151,8 +159,8 @@ __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, in
   uint8_t* codes_k = reinterpret_cast<uint8_t*>(xk);
   uint8_t* codes_v = codes_k + hd;
   if (live) {
-    codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf((xrk - lok) / stepk)))) : 0);
-    codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf((xrv - lov) / stepv)))) : 0);
+    codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf(__fdiv_rn(__fsub_rn(xrk, lok), stepk))))) : 0);
+    codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf(__fdiv_rn(__fsub_rn(xrv, lov), stepv))))) : 0);
   }
   __syncthreads();
   if (!live) return;

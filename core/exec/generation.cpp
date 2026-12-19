@@ -1075,8 +1075,8 @@ bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
   return !out->empty();
 }
 
-void Generation::commit_round(const RoundChoice& choice, NextRound* out) {
-  s_->rounds().commit(choice, in_flight_);
+void Generation::commit_round(const RoundChoice& choice, NextRound* out, int room) {
+  s_->rounds().commit(choice, in_flight_, room);
   RoundChoice round = choice;
   prepare_round(&round, every_, false, &out->g, &out->plan);
   out->round = round;

@@ -1,9 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Caches kept as a ring of slots that every checkpoint copies to host memory (backends/cuda/runtime/window_ring.h):
-// their slots at the cache's edges and for the windows options may give, and, on a model of the device's ring
-// (KvRef::slot_of: a sink kept for good, the other positions in turn), what they hold through prefill passes, rounds,
-// checkpoints, restores and rewinds as runtime/runner.cpp drives them.  The MTP layer's entries (a position behind the
-// sequence's) as a sliding-window layer's rows.
+// Caches kept as a ring of slots whose sink and window every checkpoint copies to host memory
+// (backends/cuda/runtime/window_ring.h): their slots at the cache's edges and for the windows options may give, and,
+// on a model of the device's ring (KvRef::slot_of: a sink kept for good, the other positions in turn), what they hold
+// through prefill passes, rounds, checkpoints, restores and rewinds as runtime/runner.cpp drives them, and what a
+// checkpoint's copy holds: the sink's positions and the window before its position, restored into the ring it came
+// from or loaded into one of other slots, and made at the checkpoint or as many rows later as the ring keeps it.  The
+// MTP layer's entries (a position behind the sequence's) as a sliding-window layer's rows.
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "tests/common/check.h"
@@ -15,8 +17,15 @@
 
 namespace {
 
+using flyx::cuda::RingRuns;
 using flyx::cuda::window_ring_floor;
+using flyx::cuda::window_ring_keep;
+using flyx::cuda::window_ring_keep_rows;
+using flyx::cuda::window_ring_keeps;
+using flyx::cuda::window_ring_room;
+using flyx::cuda::window_ring_runs;
 using flyx::cuda::window_ring_slots;
+using flyx::cuda::WindowKeep;
 
 // What a ring of `ring` slots holds, slot by slot, as the device writes it: positions [0, sink) in their own slots,
 // the others in turn in the rest.
@@ -33,10 +42,32 @@ struct Ring {
       if (held[size_t(slot(p))] != p) return false;
     return true;
   }
-  // A checkpoint's copy (copy_checkpoint_state): the slots before min(pos, ring), as they are; a restore puts them
-  // back.
-  std::vector<int> copy(int pos) const { return {held.begin(), held.begin() + std::min(pos, ring)}; }
-  void restore(const std::vector<int>& c) { std::copy(c.begin(), c.end(), held.begin()); }
+  // A checkpoint's copy at pos (copy_checkpoint_state): what the slots of the sink's positions and of the `window`
+  // before pos hold, in the order of those positions (window_ring_keep, window_ring_runs).  A restore, or a
+  // snapshot's load into a ring of other slots, puts them where this ring keeps those positions.
+  struct Copy {
+    int pos = 0, window = 0;
+    std::vector<int> held;
+  };
+  Copy copy(int pos, int window) const {
+    Copy c{pos, window, {}};
+    const WindowKeep keep = window_ring_keep(pos, sink, window);
+    c.held.assign(held.begin(), held.begin() + keep.sink_n);
+    const RingRuns runs = window_ring_runs(keep.lo, keep.n, ring, sink);
+    for (int j = 0; j < 2; ++j)
+      c.held.insert(c.held.end(), held.begin() + runs.slot[j], held.begin() + runs.slot[j] + runs.n[j]);
+    return c;
+  }
+  void restore(const Copy& c) {
+    const WindowKeep keep = window_ring_keep(c.pos, sink, c.window);
+    std::copy(c.held.begin(), c.held.begin() + keep.sink_n, held.begin());
+    const RingRuns runs = window_ring_runs(keep.lo, keep.n, ring, sink);
+    auto from = c.held.begin() + keep.sink_n;
+    for (int j = 0; j < 2; ++j) {
+      std::copy(from, from + runs.n[j], held.begin() + runs.slot[j]);
+      from += runs.n[j];
+    }
+  }
 };
 
 // A layer the ring holds, from the sequence's side.  A sliding-window layer's row at p reads [p - window + 1, p], a
@@ -100,7 +131,7 @@ void mtp_checkpoints() {
       mtp.wrote(r, p, rows);
       mtp.wrote(old, p, rows);
     }
-    const std::vector<int> after_pass = r.copy(2 * rows);  // a checkpoint where the passes end
+    const Ring::Copy after_pass = r.copy(2 * rows, window);  // a checkpoint where the passes end
     // A pass of 4096 rows from 8192 that keeps the state at its first boundary past it (prefill_snapshot: a message
     // boundary inside the pass): the ring's at its end.
     const int mid = 2 * rows + 64;
@@ -108,7 +139,11 @@ void mtp_checkpoints() {
     mtp.wrote(old, 2 * rows, rows);
     check(mtp.reads(r, mid) && !mtp.reads(old, mid),
           "a checkpoint inside a pass of 4096 rows: its window held" + at + "; the ring the MTP layer had lost it");
-    const std::vector<int> inside = r.copy(mid);
+    const Ring::Copy inside = r.copy(mid, window);
+    check(int(inside.held.size()) == sink + window && int(after_pass.held.size()) == sink + window &&
+              window_ring_keep_rows(n, sink, window) == sink + window,
+          "  a checkpoint's copy: the sink and the window (" + std::to_string(sink + window) + " of the ring's " +
+              std::to_string(n) + " slots), whatever the passes' rows");
     // The reply's rounds (16 rows from wherever the last accepted), then the next turn's prompt: past the ring.
     int pos = 3 * rows;
     for (int i = 0; i < 300; ++i) {
@@ -128,6 +163,13 @@ void mtp_checkpoints() {
     r.restore(inside);
     check(older && mtp.reads(r, mid), "  the older restored after it, then it again: each one's window");
     check(r.has(0, sink), "  its first positions kept through every wrap");
+    // The same copies loaded into a ring of other slots (a session whose passes take 1024 rows): the window there.
+    Ring other(window_ring_slots(window, sink, 1024, wide, 1 << 18), sink);
+    other.restore(inside);
+    const bool loaded = mtp.reads(other, mid);
+    other.restore(after_pass);
+    check(loaded && mtp.reads(other, 2 * rows) && other.ring != r.ring,
+          "  loaded into a ring of " + std::to_string(other.ring) + " slots: each one's window");
   }
 }
 
@@ -188,7 +230,7 @@ void rewinds() {
     }
     // A restore: the ring as the checkpoint copied it, ring_hi its position.  Rewinds into the rounds after it held.
     const int at = pos;
-    const std::vector<int> ckp = r.copy(at);
+    const Ring::Copy ckp = r.copy(at, L.window);
     pass(c.rows_cap);
     pass(c.rows_cap);
     r.restore(ckp);
@@ -205,6 +247,60 @@ void rewinds() {
                 "back as a rewind reaches at or past it");
   }
 }
+
+// A checkpoint's copy against the ring it is taken from, at every position of sequences written in order: the sink's
+// positions and the window before the position, each where slot_of keeps it, in one run of slots or in two.  Made
+// later, the rows from its position on written meanwhile (a checkpoint inside a pass, prefill_snapshot's, the pass
+// gone on by as many rows as ring_snap_cap allows; a checkpoint whose rings go to host memory after the passes and
+// rounds that follow it, flyx_seq::ckp_late), it is the same copy up to window_ring_room rows, the slots before the
+// window holding the last of them, and no longer with one row more: what window_ring_keeps says, by which a launch
+// sends the copy ahead of it and a copy that comes too late is not made.
+void copies() {
+  struct Case {
+    int window, sink, rows_cap;
+  };
+  const Case cases[] = {{8, 0, 32}, {96, 16, 128}, {96, 0, 128}, {1024, 0, 6016}, {4096, 64, 4096}};
+  bool exact = true, wrapped = false, lagged = true, stale = false, tight = true;
+  int whole = 0;  // the copies of a whole window, which a row past the room changes
+  for (const Case& c : cases) {
+    const int n = window_ring_slots(c.window, c.sink, c.rows_cap, 16, 1 << 20);
+    const int room = window_ring_room(n, c.sink, c.window);
+    exact = exact && room == n - c.window - c.sink &&
+            room >= std::max(c.rows_cap, FLYX_ROUND_SLOTS * FLYX_MAX_ROWS + 16);
+    Ring r(n, c.sink);
+    const int step = c.rows_cap > 512 ? 331 : 7;
+    for (int pos = 0; pos < 3 * n; pos += step) {
+      r.write(pos, pos + step);
+      const int at = pos + step;
+      const WindowKeep keep = window_ring_keep(at, c.sink, c.window);
+      const Ring::Copy copy = r.copy(at, c.window);
+      exact = exact && keep.sink_n == std::min(at, c.sink) && keep.lo == std::max(c.sink, at - c.window) &&
+              keep.n == std::max(0, at - keep.lo) && int(copy.held.size()) == keep.rows() &&
+              keep.rows() <= window_ring_keep_rows(n, c.sink, c.window);
+      for (int j = 0; exact && j < keep.rows(); ++j)
+        exact = copy.held[size_t(j)] == (j < keep.sink_n ? j : keep.lo + (j - keep.sink_n));
+      wrapped = wrapped || window_ring_runs(keep.lo, keep.n, n, c.sink).n[1] > 0;
+      // A checkpoint at `at` copied after the rows up to at + room were written: its window still there.  The row at
+      // at + room takes the slot of the window's first position.
+      Ring later = r;
+      later.write(at, at + room);
+      const Ring::Copy late = later.copy(at, c.window);
+      lagged = lagged && late.held == copy.held && window_ring_keeps(at, room, at + room);
+      stale = stale || (keep.lo > c.sink && !later.has(keep.lo - 1, keep.lo));
+      if (at - c.window < c.sink) continue;
+      later.write(at + room, at + room + 1);
+      tight = tight && later.copy(at, c.window).held != copy.held && !later.has(keep.lo, keep.lo + 1) &&
+              !window_ring_keeps(at, room, at + room + 1);
+      ++whole;
+    }
+  }
+  check(exact, "a checkpoint's copy: the sink's positions and the window before its position, in order");
+  check(wrapped, "  from two runs of slots where the window wraps");
+  check(lagged && stale, "  made after the rows of the ring's room past its position (the slots beside its sink and "
+                         "window): the same copy, the position before its window overwritten, and kept by the rule");
+  check(tight && whole > 0, "  made a row later than that: the window's first position gone, and not kept by the "
+                            "rule (" + std::to_string(whole) + " copies)");
+}
 }  // namespace
 
 int main() {
@@ -218,5 +314,6 @@ int main() {
   slots();
   mtp_checkpoints();
   rewinds();
+  copies();
   return flyx::test::finish("window_ring_test");
 }

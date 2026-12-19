@@ -251,6 +251,12 @@ class Scheduler {
   std::deque<std::shared_ptr<Job>> queue_;
   // The scheduler thread changes it under mu_; other threads read it under mu_.
   std::vector<std::unique_ptr<Running>> running_;
+  // The batches of several sessions' rounds launch_rounds() gave the backend, and those of them it refused, whose
+  // sessions' rounds then went out one at a time (the scheduler thread only; -v says both as the scheduler ends).
+  long shared_rounds_ = 0, refused_rounds_ = 0;
+  HostTurn turn_;  // the host's turn between rounds of several sessions (the scheduler thread only)
+  // launch_rounds()' launches of rounds of several sessions, and those of them with none in flight behind them
+  long launches_ = 0, alone_launches_ = 0;
   // Reusable scratch buffers for launch_rounds() (scheduler thread only), avoiding per-round heap allocations.
   std::vector<Generation*> batch_ready_;
   std::vector<std::vector<RoundCandidate>> batch_cands_;
