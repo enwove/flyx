@@ -2940,6 +2940,8 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
            (block.vision_merge.fc2_out > 0 &&
             (block.vision_merge.fc1 < 0 || block.vision_merge.fc2 < 0 || block.vision_merge.fc3 < 0))))
         return fail("vision program: a projector's third linear without its first two");
+      if (k == FLYX_BLOCK_VISION_MERGE && !flyx::ops::vision_merge_supported(block.vision_merge.merge_mode))
+        return fail("vision program: unsupported merge mode");
       if (k < FLYX_BLOCK_VISION_STEM || k > FLYX_BLOCK_VISION_MERGE)
         return fail("vision program: non-vision block kind " + std::to_string(k));
     }
@@ -3222,15 +3224,14 @@ void run_vit_attn(const RefModel* M, const flyx_vit_attn_block& B, VisionState* 
       }
     }
   }
-  if (B.rope_mode == FLYX_VROPE_AXIAL_2D || B.rope_mode == FLYX_VROPE_PAIRWISE_WH) {
+  if (B.rope_mode != FLYX_VROPE_NONE) {
     std::vector<int32_t> ch, cw;
-    const bool pairwise = B.rope_mode == FLYX_VROPE_PAIRWISE_WH;
     vision_spatial_coords(vs->grid_thw, vs->n_grids, B.merge_size, &ch, &cw, !vs->class_segments.empty());
     if (int(ch.size()) != N) throw std::runtime_error("vit_attn: grid_thw patch count mismatch");
     for (int r = 0; r < N; ++r)
       for (int hh = 0; hh < nh; ++hh) {
-        rope_2d_axial(&Q[(size_t(r) * nh + hh) * hd], ch[size_t(r)], cw[size_t(r)], B.theta, hd, pairwise);
-        rope_2d_axial(&K[(size_t(r) * nh + hh) * hd], ch[size_t(r)], cw[size_t(r)], B.theta, hd, pairwise);
+        rope_2d_axial(&Q[(size_t(r) * nh + hh) * hd], ch[size_t(r)], cw[size_t(r)], B.theta, hd, B.rope_mode);
+        rope_2d_axial(&K[(size_t(r) * nh + hh) * hd], ch[size_t(r)], cw[size_t(r)], B.theta, hd, B.rope_mode);
       }
   }
   Vec out(size_t(N) * proj_w, 0.0);

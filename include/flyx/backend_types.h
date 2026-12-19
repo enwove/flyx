@@ -171,6 +171,16 @@ typedef enum {
   FLYX_VACT_QUICK_GELU = 4   /* x * sigmoid(1.702 * x) */
 } flyx_vact_kind;
 
+typedef enum {
+  FLYX_VROPE_NONE = 0,
+  FLYX_VROPE_AXIAL_2D = 1,   /* 2D axial RoPE over patch (h, w) in spatial-merge order (first half H, second half W) */
+  FLYX_VROPE_PAIRWISE_WH = 2, /* adjacent pairs, width then height, one-based patch coordinates */
+  FLYX_VROPE_PAIRWISE_HW_INTERLEAVED = 3 /* adjacent pairs, zero-based patch coordinates, the two axes on interleaved
+                                          * frequencies: pair i < head_dim / 4 turns by the row at
+                                          * theta^(-4 i / head_dim), pair head_dim / 4 + j by the column at
+                                          * theta^(-(4 j + 2) / head_dim) (Pixtral) */
+} flyx_vrope_kind;
+
 /* An expert's activation on its gate and up rows (ABI 86), and an MLP block's (ABI 91: SWIGLU or GELU_TANH,
  * flyx_mlp_block.act).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's (situ_beta, situ_linear_beta).  SWIGLU_OAI
  * (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit, act_limit), (u + 1) * g * sigmoid(act_alpha * g).

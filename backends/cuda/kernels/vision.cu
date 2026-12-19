@@ -234,22 +234,26 @@ __global__ void k_vision_pos_embed_bilinear_add(float* x, const float* pos, int 
   }
 }
 
-// 2D axial Vision RoPE (ops/rope/ref.h rope_2d_axial): grid (rows), block 256.
+// 2D Vision RoPE (ops/rope/ref.h rope_2d_axial, mode a flyx_vrope_kind): grid (rows), block 256.
 // Caches cos/sin for all half = hd / 2 pairs in shared memory once per row, then rotates all nh Q and K heads.
 __global__ void __launch_bounds__(256) k_vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd,
                                                         double theta, const int32_t* coords_h,
-                                                        const int32_t* coords_w, bool pairwise_wh) {
+                                                        const int32_t* coords_w, int mode) {
   pdl_trigger();
   extern __shared__ float cs[];  // [2 * half]: cos[0..half-1], sin[0..half-1]
   const int r = blockIdx.x;
   const int half = hd / 2;
   const int quarter = half / 2;
   const int ph = coords_h[r], pw = coords_w[r];
+  const bool pairwise = mode == FLYX_VROPE_PAIRWISE_WH || mode == FLYX_VROPE_PAIRWISE_HW_INTERLEAVED;
   for (int i = threadIdx.x; i < half; i += blockDim.x) {
     const bool second_axis = i >= quarter;
     const int j = second_axis ? i - quarter : i;
-    const int coord = pairwise_wh ? (second_axis ? ph : pw) + 1 : (second_axis ? pw : ph);
-    const double inv = pow(theta, -2.0 * j / double(half));
+    int coord = second_axis ? pw : ph;
+    int exponent = 2 * j;
+    if (mode == FLYX_VROPE_PAIRWISE_WH) coord = (second_axis ? ph : pw) + 1;
+    if (mode == FLYX_VROPE_PAIRWISE_HW_INTERLEAVED && second_axis) exponent += 1;
+    const double inv = pow(theta, -double(exponent) / double(half));
     float c, s;
     rope_cs_inv(coord, inv, &c, &s);
     cs[i] = c;
@@ -263,8 +267,8 @@ __global__ void __launch_bounds__(256) k_vision_rope_2d(float* qkv, int ld, int 
     const int i = idx - h * half;
     const float c = cs[i], s = cs[half + i];
     float* q = row + q_off + h * hd;
-    const int a0 = pairwise_wh ? 2 * i : i;
-    const int a1 = pairwise_wh ? a0 + 1 : i + half;
+    const int a0 = pairwise ? 2 * i : i;
+    const int a1 = pairwise ? a0 + 1 : i + half;
     const float q1 = q[a0], q2 = q[a1];
     q[a0] = q1 * c - q2 * s;
     q[a1] = q2 * c + q1 * s;
@@ -485,10 +489,10 @@ void vision_interleave_blocks(const float* x, int n_blocks, int group, int hidde
 }
 
 void vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd, double theta, const int32_t* coords_h,
-                    const int32_t* coords_w, int rows, cudaStream_t st, bool pairwise_wh) {
+                    const int32_t* coords_w, int rows, cudaStream_t st, int mode) {
   if (rows <= 0 || nh <= 0 || hd <= 0) return;
   const size_t shared = size_t(hd) * sizeof(float);  // 2 * (hd / 2) floats
-  k_vision_rope_2d<<<rows, 256, shared, st>>>(qkv, ld, q_off, k_off, nh, hd, theta, coords_h, coords_w, pairwise_wh);
+  k_vision_rope_2d<<<rows, 256, shared, st>>>(qkv, ld, q_off, k_off, nh, hd, theta, coords_h, coords_w, mode);
 }
 
 void vision_attention(const float* qkv, int ld, int q_off, int k_off, int v_off, int nh, int hd,

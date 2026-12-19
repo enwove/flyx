@@ -1280,6 +1280,7 @@ VisionArena size_vision_arena(const flyx_plan* p, int N, int patches) {
     }
   };
 
+  int merge_rows = patches;  // the rows a merge block reads: the patches, then the rows the merge before it left
   for (const Block* blk : p->block) {
     if (const auto* st = std::get_if<VisionStemBlock>(blk)) {
       x_floats = std::max(x_floats, size_t(N) * size_t(st->hidden));
@@ -1324,7 +1325,8 @@ VisionArena size_vision_arena(const flyx_plan* p, int N, int patches) {
       note_lin(vf->w_fc2);
     } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
       const int ms = std::max(1, vm->merge_size), grp = ms * ms;
-      const int out_r = vm->merge_mode != FLYX_VMERGE_NONE ? (patches / grp) : patches;
+      const int out_r = vm->merge_mode != FLYX_VMERGE_NONE ? (merge_rows / grp) : merge_rows;
+      merge_rows = out_r;
       const bool spatial =
           vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT || vm->merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE;
       const int merged = spatial ? vm->in_hidden * grp : vm->in_hidden;
@@ -1992,9 +1994,8 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         };
         head_norm(va->q_norm, 0);
         head_norm(va->k_norm, pw);
-        if (va->rope_mode == FLYX_VROPE_AXIAL_2D || va->rope_mode == FLYX_VROPE_PAIRWISE_WH)
-          vision_rope_2d(b1, 3 * pw, 0, pw, va->nh, va->hd, va->theta, d_ch, d_cw, cur_rows, sg.st,
-                         va->rope_mode == FLYX_VROPE_PAIRWISE_WH);
+        if (va->rope_mode != FLYX_VROPE_NONE)
+          vision_rope_2d(b1, 3 * pw, 0, pw, va->nh, va->hd, va->theta, d_ch, d_cw, cur_rows, sg.st, va->rope_mode);
         const float scale = 1.f / std::sqrt(float(va->hd));
         if (va->window > 0) {  // by window: the rows gathered into b2, attended into h, put back in their order in b2
           vision_permute_rows(b1, 3 * pw, d_win_order, cur_rows, 3 * pw, b2, 3 * pw, false, sg.st);

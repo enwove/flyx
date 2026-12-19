@@ -284,6 +284,8 @@ ABI 140 adds no callback and makes `prefill_ex` one every backend has: the core 
 
 ABI 141 adds `flyx_backend_abilities::context_kept_rows`: the rows of a round's taps a sequence keeps for a drafter whose context step reads a row's taps alone (a DFlash2 or DSpine block). A round that does not draft keeps its rows' taps in place of that step, and the next round that drafts, or one whose rows would overrun the kept ones, first runs the step over every row kept; the drafter's K/V rows are the bits an eager step writes. The core prices that drafter's context weights by the rounds that draft (`ResourceObject::context_may_wait`), so a plain or a lookup round reads them once in `context_kept_rows` rows wherever they live.
 
+Within ABI 141, NemoChonk's vision tower (Mistral 3's Pixtral) adds a rotary mode both backends implement and refuse past: `FLYX_VROPE_PAIRWISE_HW_INTERLEAVED` (3), adjacent pairs turned by the zero-based patch row on the even frequencies and the column on the odd ones. Its patch merger is the channel-interleaved spatial merge (`FLYX_VMERGE_SPATIAL_INTERLEAVE`), each merge window unfolded channel by channel. An unknown merge mode fails the lowering.
+
 ## 6. Core Invariants
 
 1. **Pure-function token choice (`ops/sampling/sampling.h`):** Token choice is a pure function of `(logits, sampling_params, seed, position, reply_counts)` using greedy argmax or Gumbel-max keyed by `(seed, position, token)`. A speculative draft is accepted if and only if it equals that exact choice, guaranteeing identical output distribution and identical tokens for plain vs speculative decoding (including under presence/frequency penalties).

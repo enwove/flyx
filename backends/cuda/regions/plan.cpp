@@ -208,7 +208,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* va = std::get_if<VitAttnBlock>(&blk)) {
     if (va->nh < 1 || va->hd < 1 || va->hd > 256 || va->hidden % 8 || (va->nh * va->hd) % 8)
       return no("vit_attn dimensions outside what the CUDA kernels support (head_dim <= 256, widths multiple of 8)");
-    if ((va->rope_mode == FLYX_VROPE_AXIAL_2D || va->rope_mode == FLYX_VROPE_PAIRWISE_WH) && va->hd % 4 != 0)
+    if (va->rope_mode != FLYX_VROPE_NONE && va->hd % 4 != 0)
       return no("vit_attn 2D axial RoPE requires head_dim divisible by 4");
   } else if (const auto* vf = std::get_if<VitMlpBlock>(&blk)) {
     if (vf->hidden % 8 || vf->inter % 8)
@@ -2004,6 +2004,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         if (window && window != attn->window) return fail("lower: attention windows of more than one size");
         window = attn->window;
       }
+      if (const auto* merge = std::get_if<VisionMergeBlock>(b); merge && !ops::vision_merge_supported(merge->merge_mode))
+        return fail("lower: unsupported merge mode");
       p->block.push_back(b);
       p->impl.push_back(&kGeneric);
     }

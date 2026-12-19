@@ -38,9 +38,10 @@ void vision_permute_rows(const float* src, int ld_src, const int32_t* order, int
                          bool scatter, cudaStream_t st);
 // merge_size^2 consecutive rows as one row of their channels interleaved: out[b, c * group + j] = x[b * group + j, c].
 void vision_interleave_blocks(const float* x, int n_blocks, int group, int hidden, float* out, cudaStream_t st);
-// 2D axial Vision RoPE in-place on Q and K heads inside qkv [rows, ld] at offsets q_off, k_off.
+// 2D Vision RoPE (mode: a flyx_vrope_kind other than NONE) in-place on Q and K heads inside qkv [rows, ld] at offsets
+// q_off, k_off.
 void vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd, double theta, const int32_t* coords_h,
-                    const int32_t* coords_w, int rows, cudaStream_t st, bool pairwise_wh = false);
+                    const int32_t* coords_w, int rows, cudaStream_t st, int mode);
 // Bidirectional block-diagonal vision attention (arbitrary hd <= 256, float32 online softmax) over cu_seqlens segments.
 void vision_attention(const float* qkv, int ld, int q_off, int k_off, int v_off, int nh, int hd,
                       const int32_t* cu_seqlens, int n_segs, int rows, float scale, float* out, int ld_out,

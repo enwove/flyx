@@ -614,17 +614,12 @@ typedef enum {
 } flyx_vpos_kind;
 
 typedef enum {
-  FLYX_VROPE_NONE = 0,
-  FLYX_VROPE_AXIAL_2D = 1,   /* 2D axial RoPE over patch (h, w) in spatial-merge order (first half H, second half W) */
-  FLYX_VROPE_PAIRWISE_WH = 2 /* adjacent pairs, width then height, one-based patch coordinates */
-} flyx_vrope_kind;
-
-typedef enum {
   FLYX_VMERGE_NONE = 0,
   FLYX_VMERGE_SPATIAL_CONCAT = 1, /* merge_size^2 consecutive rows concatenated -> [N / m^2, hidden * m^2] */
   FLYX_VMERGE_AVG_POOL_2D = 2,    /* 2D average pool merge_size x merge_size per grid -> [N / m^2, hidden] */
   FLYX_VMERGE_SPATIAL_INTERLEAVE = 3 /* merge_size^2 consecutive rows interleaved channel by channel ->
-                                      * [N / m^2, hidden * m^2], out[c * m^2 + j] = row j's c (Muse Glimmer) */
+                                      * [N / m^2, hidden * m^2], out[c * m^2 + j] = row j's c (Muse Glimmer; Mistral
+                                      * 3's patch merger, each m x m window unfolded) */
 } flyx_vmerge_kind;
 
 /* Patch embedding linear (single weight or split temporal pair W0|W1 as in GGUF mmproj),
@@ -651,7 +646,8 @@ typedef struct {
 typedef struct {
   int32_t hidden, n_heads, head_dim;
   int32_t rope_mode;         /* flyx_vrope_kind */
-  int32_t merge_size;        /* spatial merge factor for AXIAL_2D coordinates */
+  int32_t merge_size;        /* spatial merge factor: the patches' order, whose (row, column) the 2D rotaries and the
+                              * windows take */
   int32_t pad0;
   double theta;              /* 2D RoPE base (e.g. 10000.0) */
   flyx_vnorm norm;           /* pre-attention norm */
