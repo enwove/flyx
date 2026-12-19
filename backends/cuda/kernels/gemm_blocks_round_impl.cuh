@@ -1109,7 +1109,7 @@ static_assert(SplitLayout<FIQ2_S, 16, true>(19968).bytes == 96896, "IQ2_S Q8Loca
 // the same 8 weights of a group as with the rows there), the rows its second (the round's 8, row g a lane's): no
 // MMA multiplies rows of zeros, and a lane's sums are its own columns', whose factors it decoded itself (no
 // shuffles).  Every sum is a stream's of the same groups in the same order, so the bits are the same.
-// GROUP: a group launch's runs (G; W, D, N, y and ldy unused): the tiles are the runs' in order, ceil(N / TW) of
+// GROUP: a group launch's runs (runs; W, D, N, y and ldy unused): the tiles are the runs' in order, ceil(N / TW) of
 // each, a tile's columns its run's, on the rows of the run's input (the block holds its set's share of every
 // input's rows), into the run's own rows.  A tile's sums are those of its run's own launch: the same bits.
 // R 32 and more (a wide round's rows, 16 a slice): a group's codes are decoded once and multiplied by each slice's 16
