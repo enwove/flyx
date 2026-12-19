@@ -191,9 +191,16 @@ void test_quantizers(std::mt19937& rng) {
       for (int i = 0; i < 16; ++i) s0 += ref_q[i];
       for (int i = 16; i < 32; ++i) s1 += ref_q[i];
       const float ref_ds = (ref_d * float(s0)) + (ref_d * float(s1));
-      ref_q8_ok = ref_q8_ok && same_bits(ref_d, qcu_fin[size_t(sb)].d[g]) &&
-                  same_bits(ref_ds, qcu_fin[size_t(sb)].ds_sum[g]) &&
-                  std::memcmp(ref_q, qcu_fin[size_t(sb)].q[g], 32) == 0;
+      const bool d_ok = same_bits(ref_d, qcu_fin[size_t(sb)].d[g]);
+      const bool ds_ok = same_bits(ref_ds, qcu_fin[size_t(sb)].ds_sum[g]);
+      const bool q_ok = std::memcmp(ref_q, qcu_fin[size_t(sb)].q[g], 32) == 0;
+      if (!(d_ok && ds_ok && q_ok) && ref_q8_ok) {
+        std::printf("  quantize_q8_cuda diff at sb=%d g=%d: d_ok=%d ds_ok=%d q_ok=%d (ref_d=%.9g got_d=%.9g "
+                    "ref_ds=%.9g got_ds=%.9g s0=%d s1=%d)\n",
+                    sb, g, int(d_ok), int(ds_ok), int(q_ok), ref_d, qcu_fin[size_t(sb)].d[g], ref_ds,
+                    qcu_fin[size_t(sb)].ds_sum[g], s0, s1);
+      }
+      ref_q8_ok = ref_q8_ok && d_ok && ds_ok && q_ok;
     }
   }
   test::check(ref_q8_ok, "quantize_q8_cuda matches ops::round_q8_group + CUDA ds.x+ds.y bit-for-bit");
