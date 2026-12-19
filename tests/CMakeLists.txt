@@ -223,6 +223,7 @@ flyx_add_unit_test(qwen35_format_test models/formats/qwen35_test.cpp)
 flyx_add_unit_test(harmony_format_test models/formats/harmony_test.cpp)
 flyx_add_unit_test(gemma4_format_test models/formats/gemma4_test.cpp)
 flyx_add_unit_test(muse_glimmer_format_test models/formats/muse_glimmer_test.cpp)
+flyx_add_unit_test(mistral_format_test models/formats/mistral_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp NO_PCH flyx_xgrammar)
 flyx_add_unit_test(jinja_local_changes_test third_party/jinja/local_changes_test.cpp NO_PCH flyx_jinja)
@@ -637,7 +638,8 @@ flyx_add_py_test(model_timestamps ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/m
                  FIXTURES assets)
 
 add_test(NAME chat COMMAND chat_test ${ASSETS}/tiny.flyx ${ASSETS}/chat_cases.json
-                                     ${CMAKE_SOURCE_DIR}/tests/core/render/templates ${ASSETS}/gemma4_tok.gguf)
+                                     ${CMAKE_SOURCE_DIR}/tests/core/render/templates ${ASSETS}/gemma4_tok.gguf
+                                     ${ASSETS}/tekken_tok.gguf)
 # The tokenizer's BPE against the rule a pass per merge, and the .flyx reader on wrong files: on files the tests
 # write themselves (no model, no Python).
 add_test(NAME bpe_merges COMMAND merge_test ${CMAKE_BINARY_DIR})
@@ -674,11 +676,15 @@ add_test(NAME chat_harmony COMMAND harmony_format_test)
 add_test(NAME chat_muse_glimmer COMMAND muse_glimmer_format_test)
 # Gemma 4's replies read back, and the chat of its own template: its thinking marks, its reply tokens and grammar.
 add_test(NAME chat_gemma4 COMMAND gemma4_format_test ${CMAKE_SOURCE_DIR}/tests/core/render/templates/gemma4.jinja)
+# Mistral's (NemoChonk's) replies read back at every split of their text, and the chat of a template in its prompt's
+# shape: its thinking marks, its reply tokens and grammar, thinking off as its least effort.
+add_test(NAME chat_mistral COMMAND mistral_format_test)
 # Qwen3.5's own renderer against the Jinja engine on generated conversations, and its calls read back.
 add_test(NAME chat_qwen35 COMMAND qwen35_format_test ${ASSETS}/tiny.flyx
                                   ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja)
-# Reply grammars (tool_choice, response_format) in both call languages and in Gemma 4's, on the tiny model's tokenizer.
-add_test(NAME reply_grammars COMMAND grammar_test ${ASSETS}/tiny.flyx)
+# Reply grammars (tool_choice, response_format) in both call languages, in Gemma 4's and in Mistral's, on the tiny
+# model's tokenizer; Mistral's marks also as the control tokens of the Tekken fixture.
+add_test(NAME reply_grammars COMMAND grammar_test ${ASSETS}/tiny.flyx ${ASSETS}/tekken_tok.gguf)
 flyx_register_test(xgrammar_local_changes xgrammar_local_changes_test)
 flyx_register_test(jinja_local_changes jinja_local_changes_test)
 add_test(NAME telemetry COMMAND telemetry_test)
@@ -1003,8 +1009,9 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      session_host_budget generation_edges abi_trace elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
-# chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf).
-set_property(TEST chat APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)
+# chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf), chat's Mistral case and reply_grammars' marks the
+# Tekken fixture (tekken_tok.gguf).
+set_property(TEST chat reply_grammars APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)
 # Its section 14 packs a file from the GGUF assets.
 set_tests_properties(elastic_load PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 

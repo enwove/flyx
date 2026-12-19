@@ -264,7 +264,7 @@ add_library(flyx_models OBJECT models/model.cpp
             models/formats/formats.cpp models/formats/pytext.cpp models/formats/calls.cpp
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp
             models/formats/harmony.cpp models/formats/muse_glimmer.cpp
-            models/formats/gemma4.cpp)
+            models/formats/gemma4.cpp models/formats/mistral.cpp)
 target_include_directories(flyx_models PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_sources(flyx_core PRIVATE $<TARGET_OBJECTS:flyx_models>)

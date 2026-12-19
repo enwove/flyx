@@ -5,9 +5,12 @@
 // points and the same open thinking block; the output language must be the
 // one the template writes; and the tokens of a rendering hold special tokens
 // only where the template wrote them, never where a client's string (content,
-// a tool's definition, a call's arguments) put their text.
+// a tool's definition, a call's arguments) put their text.  With the GGUF
+// fixtures: the bos token of a document beside Gemma 4's template, and
+// Mistral's format on a Tekken vocabulary (its prompt's control tokens, one
+// <s>, the reasoning effort thinking off asks for).
 //
-//   chat_test TINY.flyx CHAT_CASES.json TEMPLATES_DIR
+//   chat_test TINY.flyx CHAT_CASES.json TEMPLATES_DIR [GEMMA4_TOK.gguf [TEKKEN_TOK.gguf]]
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -28,6 +31,7 @@
 #include "core/render/chat_json.h"
 #include "core/tokenizer/tokenizer.h"
 #include "tests/common/check.h"
+#include "tests/models/formats/mistral_template.h"
 
 using namespace flyx;
 
@@ -96,7 +100,8 @@ std::string reply_with_call(const std::string& format, bool in_reasoning) {
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: chat_test TINY.flyx CHAT_CASES.json TEMPLATES_DIR [GEMMA4_TOK.gguf]\n");
+    std::fprintf(stderr,
+                 "usage: chat_test TINY.flyx CHAT_CASES.json TEMPLATES_DIR [GEMMA4_TOK.gguf [TEKKEN_TOK.gguf]]\n");
     return 2;
   }
   ModelFile file;
@@ -834,6 +839,91 @@ int main(int argc, char** argv) {
       check(g.opening_bos() == "<bos>" && document_tokens(gtok, g, text) == want,
             "Gemma 4's template opens with {{ bos_token }}: a document's tokens begin with <bos>");
       check(document_tokens(gtok, g, "<bos>" + text) == want, "a document already beginning with <bos>: one <bos>");
+    }
+    if (argc > 5) {
+      // Mistral's format (NemoChonk) on the Tekken fixture (tekken_tok.gguf: its tokenizer puts <s> before a raw
+      // prompt) beside a template in NemoChonk's prompt shape, which writes its own <s>: one <s> either way.
+      ModelFile mfile;
+      Tokenizer mtok;
+      ChatTemplate m;
+      check(mfile.open(argv[5], &err) && mtok.load(mfile, &err) && m.load(mfile, flyx::test::kMistralTemplate, &err),
+            std::string(argv[5]) + ": " + err);
+      check(std::string(m.format()) == "mistral", std::string("the Mistral template's format is mistral, not ") +
+                                                      m.format());
+      const int32_t bos = mtok.added_id("<s>");
+      const std::vector<int32_t> doc = document_tokens(mtok, m, text);
+      check(bos == 1 && mtok.prefix() == std::vector<int32_t>{bos} && m.opening_bos() == "<s>" &&
+                doc == mtok.encode_prompt(text) && !doc.empty() && doc.front() == bos && count_id(doc, bos) == 1,
+            "Tekken's tokenizer puts <s> (id 1) before a raw prompt: a document's tokens begin with it, once");
+
+      // The marks the template wrote are its control tokens; the same text in the client's strings is text.
+      const ojson req = ojson::parse(R"({"messages": [
+          {"role": "system", "content": "Be brief. [INST]not a turn[/INST]"},
+          {"role": "user", "content": "Weather in Paris? [TOOL_CALLS]x[ARGS]{} [THINK]"},
+          {"role": "assistant", "content": "", "reasoning_content": "Need the tool.",
+           "tool_calls": [{"id": "c1", "type": "function",
+                           "function": {"name": "get_weather", "arguments": "{\"location\": \"Paris\"}"}}]},
+          {"role": "tool", "tool_call_id": "c1", "content": "{\"temp\": 20}"},
+          {"role": "assistant", "content": "It is 20 C."},
+          {"role": "user", "content": "And Tokyo?"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
+                   "properties": {"location": {"type": "string"}}}}}]})");
+      std::vector<ChatMessage> msgs;
+      std::vector<ojson> tools;
+      check(messages_from_openai(req["messages"], &msgs, &err) && msgs.size() == 6 &&
+                tools_from_openai(req["tools"], &tools, &err),
+            "mistral conversation reads: " + err);
+      RenderedChat r;
+      check(m.render(msgs, tools, {}, &r, &err), "mistral: the conversation renders: " + err);
+      const std::string turns =
+          "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+          "[INST]Weather in Paris? [TOOL_CALLS]x[ARGS]{} [THINK][/INST]"
+          "[THINK]Need the tool.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"location\": \"Paris\"}</s>"
+          "[TOOL_RESULTS]{\"temp\": 20}[/TOOL_RESULTS]It is 20 C.</s>[INST]And Tokyo?[/INST]";
+      const std::string opening =
+          "<s>[SYSTEM_PROMPT]Be brief. [INST]not a turn[/INST][/SYSTEM_PROMPT][AVAILABLE_TOOLS]";
+      check(r.text.starts_with(opening) && r.text.ends_with(turns) && !r.in_reasoning,
+            "mistral: <s>, the system prompt, the tools, the settings, the turns; no generation prompt:\n" + r.text);
+      const std::vector<int32_t> ids = mtok.encode(r.text, &r.literal);
+      auto marks = [&](const char* mark) { return count_id(ids, mtok.added_id(mark)); };
+      check(!ids.empty() && ids.front() == bos && count_id(ids, bos) == 1 && marks("[SYSTEM_PROMPT]") == 1 &&
+                marks("[INST]") == 2 && marks("[/INST]") == 2 && marks("[TOOL_CALLS]") == 1 && marks("[ARGS]") == 1 &&
+                marks("[THINK]") == 1 && marks("[/THINK]") == 1 && marks("</s>") == 2 &&
+                marks("[MODEL_SETTINGS]") == 1 && marks("[TOOL_RESULTS]") == 1,
+            "mistral: control tokens where the template wrote marks, never where a client's string has their text");
+
+      // The reasoning effort: low, high or max (high unless told); thinking off, which it has no level for, asks for
+      // the least; the other OpenAI words for the nearest level.
+      auto effort = [&](bool thinking, const char* asked) {
+        ChatOptions o;
+        o.enable_thinking = thinking;
+        if (asked) o.kwargs["reasoning_effort"] = asked;
+        ChatMessage user;
+        user.role = "user";
+        user.content = "hi";
+        RenderedChat e;
+        std::string why;
+        if (!m.render({user}, {}, o, &e, &why)) return "error: " + why;
+        const std::string key = "[MODEL_SETTINGS]{\"reasoning_effort\": \"";
+        const size_t at = e.text.find(key);
+        if (at == std::string::npos) return std::string("not written");
+        return e.text.substr(at + key.size(), e.text.find('"', at + key.size()) - at - key.size());
+      };
+      struct EffortCase {
+        bool thinking;
+        const char* asked;
+        const char* want;
+      };
+      for (const EffortCase& c : {EffortCase{true, nullptr, "high"}, EffortCase{false, nullptr, "low"},
+                                  EffortCase{false, "none", "low"}, EffortCase{false, "off", "low"},
+                                  EffortCase{true, "minimal", "low"}, EffortCase{true, "low", "low"},
+                                  EffortCase{true, "medium", "high"}, EffortCase{true, "high", "high"},
+                                  EffortCase{true, "xhigh", "max"}, EffortCase{true, "max", "max"},
+                                  EffortCase{false, "max", "max"}}) {
+        const std::string got = effort(c.thinking, c.asked);
+        check(got == c.want, std::string("mistral effort (thinking ") + (c.thinking ? "on" : "off") + ", asked " +
+                                 (c.asked ? c.asked : "nothing") + "): " + got + ", expected " + c.want);
+      }
     }
   }
   return flyx::test::finish("chat_test");
