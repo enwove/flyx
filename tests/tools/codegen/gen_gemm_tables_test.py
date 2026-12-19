@@ -401,6 +401,26 @@ if text:
     check(kib == ["16", "16", "0", "0"],
           "nvfp4_planes_kib: the table's own, the inherited one, an inheriting table's own, none", kib)
 
+# Where the dense W4A4 GEMM takes its TMA pipeline, by GPU: a table's own rows alone (not inherited), else -1.
+text, err = generate({"a": 'sku = "a"\nw4a4_tma_rows = 385\n', "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\n'})
+check(text is not None, "tables that say w4a4_tma_rows generate", err)
+if text:
+    m = re.search(r"kW4a4TmaRows\[\] = \{([^}]*)\}", text)
+    got = m.group(1).split(", ") if m else None
+    check(got == ["385", "-1", "-1"], "w4a4_tma_rows: the table's own, not inherited, none", got)
+
+# Where a Q8_0 pass takes the per-row INT8 GEMM, by GPU: a table's own [[i8_row_tma]] rules alone, the rest rows -1.
+text, err = generate({"a": 'sku = "a"\n[[i8_row_tma]]\nrows = 768\nn_min = 1024\nk_min = 4096\n'
+                           '[[i8_row_tma]]\nrows = 1024\nn_min = 2048\nk_min = 1024\n',
+                      "b": 'sku = "b"\ninherit = "a"\n'})
+check(text is not None, "tables that say i8_row_tma generate", err)
+if text:
+    m = re.search(r"kI8RowRules\[\]\[kI8RowRuleCount\] = \{(.*)\};", text)
+    got = m.group(1) if m else None
+    none = "{-1, 0, 0}"
+    check(got == "{{768, 1024, 4096}, {1024, 2048, 1024}, %s, %s}, {%s, %s, %s, %s}" % ((none,) * 6),
+          "i8_row_tma: the table's own rules in order, not inherited", got)
+
 # The 1..16-row bf16 GEMM's carveout by rule: a bf16 rule, of a shape or of the rules for shapes no table lists, says
 # skinny_l1 itself (1, 0) or leaves it to the table of the GPU that runs it (-1); a rule of the family may serve a box
 # of shapes alone, before the rule for every shape at its rows, in a configuration of its own too.
@@ -917,6 +937,12 @@ refusals = {
         "without a box of shapes cover rows 1..16 once"),
     "nvfp4_planes_kib that is not KiB": ('nvfp4_planes_kib = true\n', "nvfp4_planes_kib takes KiB"),
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
+    "w4a4_tma_rows within a round's rows": ('w4a4_tma_rows = 16\n', "w4a4_tma_rows takes a prompt pass's rows"),
+    "w4a4_tma_rows that is not rows": ('w4a4_tma_rows = true\n', "w4a4_tma_rows takes a prompt pass's rows"),
+    "i8_row_tma without its columns": ('[[i8_row_tma]]\nrows = 1024\nk_min = 512\n', "[[i8_row_tma]] takes"),
+    "i8_row_tma within a round's rows": ('[[i8_row_tma]]\nrows = 8\nn_min = 0\nk_min = 0\n', "[[i8_row_tma]] takes"),
+    "i8_row_tma as one table": ('[i8_row_tma]\nrows = 1024\nn_min = 0\nk_min = 0\n', "[[i8_row_tma]] takes"),
+    "i8_row_tma past four rules": ("[[i8_row_tma]]\nrows = 1024\nn_min = 0\nk_min = 0\n" * 5, "[[i8_row_tma]] takes"),
     "a drafting rule that names its chunks": (
         "[rules]\nbf16_draft = [{ rows = [17, 64], nt = 1, chunks = 4, unroll = 4, parts = 1 }]\n",
         "names rows, nt and unroll alone"),

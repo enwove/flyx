@@ -16,6 +16,33 @@ pdl = true
 # Inkling Q2_K_XL, 64 and 96 of 128 experts, 9800X3D: the CPU led at 8 and 16 rows,
 # staged GPU GEMMs led at 32 and 64 (docs/design/weight-offload.md).
 expert_prefill_rows = 32
+# The dense W4A4 GEMM's TMA pipeline (256 x 128 tiles, configuration 4) from 385 rows instead of 513: against the 128 x
+# 128 tiles of two 256-value stages (configuration 3) it ran 1.08-1.76x as fast at 416, 448, 480 and 512 rows on every
+# shape of Qwen3.5-4B and Qwen3.8-27B NVFP4 (`cuda_bench w4a4 256,320,384,416,448,480,512`, two runs, RTX 5070 Ti,
+# driver 610.88, CUDA 13.0.88), where a fourth tile of 128 rows starts; at 384 rows and fewer it lost on the 2560- and
+# 5120-column layers (0.74-0.81x).  The same bits.
+w4a4_tma_rows = 385
+
+# A Q8_0 prompt pass of 8-bit inputs on the per-row INT8 TMA GEMM (its weights requantized per row each call) where a
+# rule below takes the layer, instead of from 512 rows on every layer.  `cuda_bench qwen4 --ops q8_prefill --rows
+# 256,512,768,1024,2048,4096,8192,16384` (Qwen4-35B-A3B NVFP4's Q8_0 projections, RTX 5070 Ti, driver 610.88, CUDA
+# 13.0.88, two runs a side) had it slower than the Q8_0 kernels at 512 rows on every layer but the out-projection
+# (K 4096), and at 768 on the GDN in-projection and q|k|v (1.05-1.15x the time); on the shared expert (1024 and 2048
+# columns, K 2048 and 512) up to 1024 rows (1.06-1.18x at 1024); and at every row count on the HC up projection (K 256)
+# and from 4096 rows on the HC down | inject (260 columns: 1.22-1.42x).  Elsewhere it took 0.68-0.94x.  Other bits than
+# the Q8_0 kernels (a row's, by its pass's rows and its layer's shape).
+[[i8_row_tma]]
+rows = 768
+n_min = 1024
+k_min = 4096
+[[i8_row_tma]]
+rows = 1024
+n_min = 2048
+k_min = 1024
+[[i8_row_tma]]
+rows = 2048
+n_min = 1024
+k_min = 512
 
 # The sections below choose between kernels or shapes that give a row the same bits (tests/backends/cuda,
 # test_prefill_shapes), measured with `cuda_bench inkling` on Inkling-2-Mini NVFP4's shapes (RTX 5070 Ti, 70 SMs,

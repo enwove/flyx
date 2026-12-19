@@ -727,7 +727,8 @@ namespace {
 // (QSA out_proj, shared expert down, etc.).  Returns false (nothing launched) if shapes, alignment or scratch don't fit.
 bool try_gemm_i8_row_tma_f32(const float* x, int ldx, const BlockMat& W, int K, float* y, int ldy, int rows,
                              bool accumulate, const Launch& L) {
-  if (W.dtype != FLYX_DT_GGML_Q8_0 || !W.q8 || rows < 512 || L.round_rows || ldx != K || !opts(L).q8_tma ||
+  if (W.dtype != FLYX_DT_GGML_Q8_0 || !W.q8 || L.round_rows || !gemm_i8_row_takes(opts(L).tuning, rows, W.rows, K) ||
+      ldx != K || !opts(L).q8_tma ||
       opts(L).act_group > 32 || opts(L).act_fp4 != 0 || !gemm_i8_row_tma_supported())
     return false;
   if (K < 64 || (K & 63) != 0 || K > 131008 || W.rows < 1 || ldy < W.rows || !x || !y || !W.data || !W.scales ||

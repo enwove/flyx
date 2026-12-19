@@ -1149,14 +1149,14 @@ inline bool side_by_side(int64_t tiles, int runs, int slots) {
   return double(side) / runs < 0.9 * double(turn);
 }
 
-// Wave 12A: per-row INT8 TMA GEMM for large prefill Q8_0 passes (rows >= 512, not a round), repacking A and W in one
+// Wave 12A: per-row INT8 TMA GEMM for large prefill Q8_0 passes (gemm_i8_row_takes, not a round), repacking A and W in one
 // pass into unused Scratch space (above live sc.q8 and above sc.q8_scale up to end of run_sums / glu, 0 extra VRAM,
 // never mutating sc.q8 or sc.q8_scale).  Returns false (nothing launched) if scratch or shapes don't fit.
 template <bool OUT_BF16>
 bool try_gemm_i8_row_tma(const Scratch& sc, const BlockMat& W, int K, float* y, bf16* y16, int ldy, int rows,
                          bool accumulate, const Launch& L) {
-  if (rows < 512 || L.round_rows || !opts(L).q8_tma || opts(L).act_group > 32 || opts(L).act_fp4 != 0 ||
-      !gemm_i8_row_tma_supported())
+  if (L.round_rows || !gemm_i8_row_takes(opts(L).tuning, rows, W.rows, K) || !opts(L).q8_tma ||
+      opts(L).act_group > 32 || opts(L).act_fp4 != 0 || !gemm_i8_row_tma_supported())
     return false;
   if (K < 64 || (K & 63) != 0 || W.rows < 1 || !W.data || !W.scales || !sc.q8 || !sc.q8_scale || !sc.run_sums)
     return false;

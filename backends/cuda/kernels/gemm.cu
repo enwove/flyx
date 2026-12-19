@@ -222,6 +222,18 @@ bool gemm_tuning_compiled_for(int tuning, int cc) {
 int gemm_tuning_expert_prefill(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? tables::kExpertPrefillRows[tuning] : -1;
 }
+int gemm_w4a4_cfg(int tuning, int M, int K) {
+  const int from = tuning >= 0 && tuning < tables::kSkuCount ? tables::kW4a4TmaRows[tuning] : -1;
+  return from > 0 && M >= from && K % 256 == 0 ? 4 : -1;
+}
+bool gemm_i8_row_takes(int tuning, int rows, int N, int K) {
+  if (tuning < 0 || tuning >= tables::kSkuCount || tables::kI8RowRules[tuning][0].rows < 0) return rows >= 512;
+  for (const tables::I8RowRule& r : tables::kI8RowRules[tuning]) {
+    if (r.rows < 0) break;
+    if (rows >= r.rows && N >= r.n_min && K >= r.k_min) return true;
+  }
+  return false;
+}
 bool gemm_tuning_pdl(int tuning) { return tuning >= 0 && tuning < tables::kSkuCount && tables::kSkus[tuning].pdl; }
 
 bool gemm_tuning_skinny_l1(int tuning) {

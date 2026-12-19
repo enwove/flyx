@@ -77,6 +77,19 @@ And where the 1..16-row GEMMs' input planes start in a session's round set when
 every projection is NVFP4 (those GEMMs read the high plane alone):
 ``nvfp4_planes_kib = 16``, KiB into the round set's scratch, inherited the same
 way, else 0 (lay_out in kernels/common/launch.cu); it changes no bit either.
+``w4a4_tma_rows = 385``: the least rows of a prompt pass from which the dense
+W4A4 GEMM (gemm_w4a4.cu) takes its warp-specialized TMA pipeline (configuration
+4, where K % 256 == 0) instead of the 128 x 128 tiles, the named SKU's alone
+(not inherited; else the kernel's own cut, 513 rows); every configuration gives
+a row the same bits.
+``[[i8_row_tma]] rows = 1024, n_min = 2048, k_min = 1024``, up to four:
+where a Q8_0 prompt pass of 8-bit inputs takes the per-row INT8 TMA GEMM (its
+weights requantized per row on each call, gemm_blocks_impl.cuh
+try_gemm_i8_row_tma) rather than the Q8_0 TMA kernel: a layer any rule takes,
+from its rows on, of at least n_min columns and k_min of K; the named SKU's
+alone (else the kernel's own cut, 512 rows).  The per-row path rounds
+otherwise, so this moves bits by a pass's rows and its layer's shape alone,
+whatever the drafter.
 
 Checked here: every rule names a compiled configuration; the rules of a shape
 cover rows 1..16 once; an NVFP4 shape uses one K partition (span, chunks) for
@@ -152,6 +165,7 @@ import sys
 import tomllib
 
 INF = 2**31 - 1
+I8_ROW_RULES = 4  # a GPU's [[i8_row_tma]] rules at most
 BF16_KEYS = ("nt", "warps", "unroll")
 # A bf16 family rule's box of shapes, with what a bound left out says: more than n_min and at most n_max columns, K
 # more than k_min and at most k_max.
@@ -1133,7 +1147,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, built=No
 
 def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
          expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), blocks_decode_once=(),
-         prefill_shapes=None, gdn_round=(), built=None) -> str:
+         prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=()) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku); built: the
     compute capabilities the build compiles device code for (parse_built_archs; None: unknown)."""
     out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
@@ -1180,6 +1194,19 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("};")
     rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
     out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
+    out.append("// The least rows of a pass the dense W4A4 GEMM takes its TMA pipeline from (-1: the kernel's own cut).")
+    tma_by_sku = list(w4a4_tma) or [-1] * max(1, len(skus))
+    out.append("inline constexpr int kW4a4TmaRows[] = {" + ", ".join(map(str, tma_by_sku)) + "};")
+    out.append("// Where a Q8_0 prompt pass takes the per-row INT8 GEMM: any rule's rows, n_min and k_min (rows -1 ends a")
+    out.append("// GPU's rules; none: the kernel's own cut).")
+    out.append("struct I8RowRule { int rows, n_min, k_min; };")
+    out.append(f"inline constexpr int kI8RowRuleCount = {I8_ROW_RULES};")
+    i8_by_sku = list(i8_row) or [[]] * max(1, len(skus))
+    def i8_rules(rs):
+        rs = list(rs) + [(-1, 0, 0)] * (I8_ROW_RULES - len(rs))
+        return "{" + ", ".join("{%d, %d, %d}" % r for r in rs) + "}"
+    out.append("inline constexpr I8RowRule kI8RowRules[][kI8RowRuleCount] = {" +
+               ", ".join(i8_rules(rs) for rs in i8_by_sku) + "};")
     out.append(f"inline constexpr int kSkuCount = {len(skus)};")
     def emit_table(struct_name, fields, array_name, entries, *, qual="constexpr", empty=None, count=None,
                    struct_comment="", array_comment=None):
@@ -1439,6 +1466,7 @@ def main(argv=None) -> int:
 
     skus, sku_archs, rules, families, archs, flash_gqa, strata_placement = [], [], [], [], [], [], []
     expert_prefill, attention_rows, flash_gqa_split, gdn, gdn_round, blocks_decode_once = [], [], [], [], [], []
+    w4a4_tma, i8_row = [], []
     prefill_shapes = {section: [] for section in PREFILL_SHAPE_SECTIONS}
     tables = [(p, _load_toml(p)) for p in sorted(a.tables)]
     names = [t["sku"] for _, t in tables]
@@ -1463,6 +1491,18 @@ def main(argv=None) -> int:
         if type(rows) is not int or ("expert_prefill_rows" in t and rows < 2):
             raise SystemExit(f"{path}: expert_prefill_rows takes an integer of at least two")
         expert_prefill.append(rows)
+        tma_rows = t.get("w4a4_tma_rows", -1)
+        if type(tma_rows) is not int or ("w4a4_tma_rows" in t and not 17 <= tma_rows <= INF):
+            raise SystemExit(f"{path}: w4a4_tma_rows takes a prompt pass's rows (at least 17)")
+        w4a4_tma.append(tma_rows)
+        i8 = t.get("i8_row_tma", [])
+        if (not isinstance(i8, list) or not len(i8) <= I8_ROW_RULES
+                or any(not isinstance(r, dict) or set(r) != {"rows", "n_min", "k_min"}
+                       or any(type(r[f]) is not int for f in r) or not 17 <= r["rows"] <= INF
+                       or not 0 <= r["n_min"] <= INF or not 0 <= r["k_min"] <= INF for r in i8)):
+            raise SystemExit(f"{path}: [[i8_row_tma]] takes up to {I8_ROW_RULES} rules of rows (at least 17), "
+                             "n_min and k_min")
+        i8_row.append([(r["rows"], r["n_min"], r["k_min"]) for r in i8])
         kib = t.get("nvfp4_planes_kib")
         if kib is not None and (isinstance(kib, bool) or not isinstance(kib, int) or not 0 <= kib <= 1024):
             raise SystemExit(f"{path}: nvfp4_planes_kib takes KiB from 0 to 1024, not {kib!r}")
@@ -1522,7 +1562,8 @@ def main(argv=None) -> int:
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill,
-                attention_rows, flash_gqa_split, gdn, blocks_decode_once, prefill_shapes, gdn_round, built)
+                attention_rows, flash_gqa_split, gdn, blocks_decode_once, prefill_shapes, gdn_round, built,
+                w4a4_tma, i8_row)
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:

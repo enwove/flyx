@@ -1344,7 +1344,8 @@ void bench_w4a4(const char* rows_arg) {
       }, 10) : 1e30;
       const double b = time_ms([&] {
         quantize_rows_nvfp4(x, sh.K, rows, sh.K, aq, as, ainv, 0);
-        gemm_w4a4(aq, as, ainv, q, sc, rs, sh.N, sh.K, y, sh.N, rows, true, 0);
+        gemm_w4a4(aq, as, ainv, q, sc, rs, sh.N, sh.K, y, sh.N, rows, true, 0,
+                  gemm_w4a4_cfg(g_bench_opts.tuning, rows, sh.K));
       }, 10);
       std::printf("%-12s r%-5d %6.1f | %6.1f |", sh.name, rows, tf / (a / 1e3), tf / (b / 1e3));
       for (int cfg = 0; cfg < 5; ++cfg) {

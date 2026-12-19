@@ -631,8 +631,9 @@ void w4a4_rows(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, cons
                int ldy, int M, bool accumulate, const Launch& L, bool glu = false) {
   const Scratch& sc = scratch(L);
   quantize_rows_nvfp4(x, ldx, M, K, sc.q4, sc.q4_scale, sc.q4_inv, L.st);
-  gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, y, ldy, M, accumulate, L.st, -1, glu ? sc.glu : nullptr,
-            glu ? sc.glu_amax : nullptr, nullptr, glu ? L.glu_act : 0);
+  gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, y, ldy, M, accumulate, L.st,
+            gemm_w4a4_cfg(opts(L).tuning, M, K), glu ? sc.glu : nullptr, glu ? sc.glu_amax : nullptr, nullptr,
+            glu ? L.glu_act : 0);
 }
 // float32 rows x [M][ldx] as bf16 in abuf, the bf16 tensor cores' input.
 const bf16* to_abuf(const float* x, int ldx, int K, int M, const Launch& L) {
@@ -687,8 +688,8 @@ bool gemm_staged_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N
   const Scratch& sc = scratch(L);
   if (!prefill_rows_bf16(L, Q, K)) return false;
   quantize_rows_nvfp4(sc.af32, K, M, K, sc.q4, sc.q4_scale, sc.q4_inv, L.st);
-  gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, nullptr, ldy, M, accumulate, L.st, -1, nullptr, nullptr,
-            y16);
+  gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, nullptr, ldy, M, accumulate, L.st,
+            gemm_w4a4_cfg(opts(L).tuning, M, K), nullptr, nullptr, y16);
   return true;
 }
 
@@ -697,8 +698,8 @@ bool gemm_on_glu_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N
   const Scratch& sc = scratch(L);
   if (!sc.glu_w4a4 || !Q || !w4a4(L, K)) return false;
   quantize_rows_nvfp4_bf16(sc.glu, K, M, K, sc.glu_amax, sc.q4, sc.q4_scale, sc.q4_inv, L.st);
-  gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, nullptr, ldy, M, accumulate, L.st, -1, nullptr, nullptr,
-            y16);
+  gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, nullptr, ldy, M, accumulate, L.st,
+            gemm_w4a4_cfg(opts(L).tuning, M, K), nullptr, nullptr, y16);
   return true;
 }
 
@@ -724,7 +725,8 @@ void gemm_on_glu(const bf16* W, const uint8_t* Q, const uint8_t* S, const float*
   if (Q && w4a4(L, K)) {  // the down weights' inputs: the rows' maxima where the W4A4 gate|up GEMM left them
     quantize_rows_nvfp4_bf16(sc.glu, K, M, K, sc.glu_w4a4 ? sc.glu_amax : nullptr, sc.q4, sc.q4_scale, sc.q4_inv,
                              L.st);
-    return gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, y, ldy, M, accumulate, L.st);
+    return gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, y, ldy, M, accumulate, L.st,
+                     gemm_w4a4_cfg(opts(L).tuning, M, K));
   }
   tc_rows(-1, sc.glu, W, Q, S, RS, N, K, y, ldy, M, accumulate, L);
 }
