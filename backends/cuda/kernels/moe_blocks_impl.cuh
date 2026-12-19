@@ -178,8 +178,8 @@ __device__ __forceinline__ void moe_dp4a_tile(
   for (int b = 0; b < BT; ++b) rids[b] = b < nb ? s_rids[b] : 0;
 
   typename F::Unit raw[U][NC];
-  uint32_t d0[EXT_SCALE ? U : 1][EXT_SCALE ? NC : 1];
-  uint32_t d1[EXT_SCALE && F::kScales > 1 ? U : 1][EXT_SCALE && F::kScales > 1 ? NC : 1];
+  [[maybe_unused]] uint32_t d0[EXT_SCALE ? U : 1][EXT_SCALE ? NC : 1];
+  [[maybe_unused]] uint32_t d1[EXT_SCALE && F::kScales > 1 ? U : 1][EXT_SCALE && F::kScales > 1 ? NC : 1];
   auto load = [&](int slot, int u) {
     const size_t blk = size_t(u / GROUPS);
 #pragma unroll
@@ -315,7 +315,7 @@ __device__ __forceinline__ void resolve_expert_group_gu(const ExpertGroupTable& 
                                                         const uint16_t* __restrict__& D_up,
                                                         const float* __restrict__& RS_up, MoeAct& mact, int I) {
   if (gt.group_base) {
-    const int layer_e = e;
+    [[maybe_unused]] const int layer_e = e;
     const int g = e / gt.group_experts;
     const uint8_t* gb = gt.group_base[g];
     W = gb + gt.data_off;
@@ -340,9 +340,156 @@ __device__ __forceinline__ void resolve_expert_group_gu(const ExpertGroupTable& 
 
 struct EmptyLocal {};
 
+// Multi-row coalesced dp4a tile for kNoLocalTable<F> tasks with 5..16 rows (bm = 16): reads each weight block once
+// across all nb rows (100% coalesced 32-lane warp loads, sequential column & gate/up passes so registers stay <= 64
+// with zero spills), producing 0-ULP bit-identical sums to moe_dp4a_tile (BT = 1).
+template <class F, bool FUSE_ACT, int C, int U, int BT, int WARPS = kMoeDp4aWarps, bool MACT = false>
+__device__ __forceinline__ void moe_dp4a_tile_multi(
+    const Tables& T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d, const float* __restrict__ q8_s,
+    const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, const float* __restrict__ RS,
+    const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up, const float* __restrict__ RS_up, int N_exp,
+    int I_or_H, int K, int e, int nb, const int* s_pids, const int* s_rids, float* s_gate, float situ_beta,
+    float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16, bool exact_situ,
+    const MoeAct& mact) {
+  static_assert(kNoLocalTable<F>, "moe_dp4a_tile_multi requires kNoLocalTable<F>");
+  static constexpr int GROUPS = F::kValues / 32, SUB = F::kSub;
+  static constexpr bool MINS = F::kFlatRun != 0;
+  static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
+
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int N_work = FUSE_ACT ? I_or_H : N_exp;
+  const int col0 = (int(blockIdx.y) * WARPS + warp) * C;
+  if (col0 >= N_work) return;
+
+  const float rs = RS ? RS[e] : 1.f;
+  const float rs_u = W_up ? (RS_up ? RS_up[e] : 1.f) : rs;
+  const int units = K >> 5;
+  const size_t blocks = size_t(K / F::kValues);
+  const int G = lane % GROUPS;
+  const EmptyLocal local{};
+
+#pragma unroll 1
+  for (int c = 0; c < C; ++c) {
+    const int col = col0 + c;
+    if (col >= N_work) break;
+    constexpr int PARTS = FUSE_ACT ? 2 : 1;
+#pragma unroll 1
+    for (int part = 0; part < PARTS; ++part) {
+      const uint8_t* wn;
+      const uint16_t* dn;
+      if (part == 0) {
+        const size_t r0 = size_t(e) * N_exp + min(col, N_exp - 1);
+        wn = W + r0 * blocks * F::kStride;
+        dn = D + r0 * blocks * F::kScales;
+      } else if (W_up) {
+        const size_t r0 = size_t(e) * N_exp + min(col, N_exp - 1);
+        wn = W_up + r0 * blocks * F::kStride;
+        dn = D_up + r0 * blocks * F::kScales;
+      } else {
+        const size_t r1 = size_t(e) * N_exp + min(col + I_or_H, N_exp - 1);
+        wn = W + r1 * blocks * F::kStride;
+        dn = D + r1 * blocks * F::kScales;
+      }
+
+      typename F::Unit raw[U];
+      [[maybe_unused]] uint32_t d0[EXT_SCALE ? U : 1];
+      [[maybe_unused]] uint32_t d1[EXT_SCALE && F::kScales > 1 ? U : 1];
+      auto load = [&](int slot, int u) {
+        const size_t blk = size_t(u / GROUPS);
+        raw[slot] = block_unit<F>(wn, dn, blk, G);
+        if constexpr (EXT_SCALE) {
+          d0[slot] = dn[blk * F::kScales];
+          if constexpr (F::kScales > 1) d1[slot] = dn[blk * F::kScales + 1];
+        }
+      };
+#pragma unroll
+      for (int i = 0; i < U; ++i)
+        if (lane + 32 * i < units) load(i, lane + 32 * i);
+
+      float acc[BT];
+#pragma unroll
+      for (int b = 0; b < BT; ++b) acc[b] = 0.f;
+
+      for (int u0 = lane; u0 < units; u0 += 32 * U) {
+#pragma unroll
+        for (int i = 0; i < U; ++i) {
+          const int u = u0 + 32 * i;
+          if (u >= units) break;
+          uint32_t w[8];
+          float f[2], m[2];
+          F::unit_codes(T, local, raw[i], G, w);
+          float sd0 = 0.f, sd1 = 0.f;
+          if constexpr (EXT_SCALE) {
+            sd0 = scale_bits<F>(d0[i]);
+            if constexpr (F::kScales > 1) sd1 = scale_bits<F>(d1[i]);
+          }
+          F::unit_factors(raw[i], G, sd0, sd1, f, m);
+#pragma unroll
+          for (int b = 0; b < BT; ++b) {
+            if (b >= nb) break;
+            const int rid = s_rids[b];
+            const size_t group = size_t(rid) * units + u;
+            const int8_t* ar = q8_a + size_t(rid) * K + size_t(u) * 32;
+            const uint4 lo = *reinterpret_cast<const uint4*>(ar);
+            int s0 = 0;
+            s0 = __dp4a(int(w[0]), int(lo.x), s0);
+            s0 = __dp4a(int(w[1]), int(lo.y), s0);
+            s0 = __dp4a(int(w[2]), int(lo.z), s0);
+            s0 = __dp4a(int(w[3]), int(lo.w), s0);
+            const uint4 hi = *reinterpret_cast<const uint4*>(ar + 16);
+            int s1 = (SUB == 32) ? s0 : 0;
+            s1 = __dp4a(int(w[4]), int(hi.x), s1);
+            s1 = __dp4a(int(w[5]), int(hi.y), s1);
+            s1 = __dp4a(int(w[6]), int(hi.z), s1);
+            s1 = __dp4a(int(w[7]), int(hi.w), s1);
+            if constexpr (SUB == 32) s0 = s1;
+            const float dx = q8_d[group];
+            float& ac = acc[b];
+            ac = fmaf(float(s0), dx * f[0], ac);
+            if constexpr (MINS) {
+              const float2 ds = *reinterpret_cast<const float2*>(q8_s + group * 2);
+              ac = fmaf(SUB == 16 ? ds.x : (ds.x + ds.y), m[0], ac);
+              if constexpr (SUB == 16) {
+                ac = fmaf(float(s1), dx * f[1], ac);
+                ac = fmaf(ds.y, m[1], ac);
+              }
+            } else if constexpr (SUB == 16) {
+              ac = fmaf(float(s1), dx * f[1], ac);
+            }
+          }
+          if (u + 32 * U < units) load(i, u + 32 * U);
+        }
+      }
+
+      const float part_rs = part ? rs_u : rs;
+#pragma unroll
+      for (int b = 0; b < BT; ++b) {
+        if (b >= nb) break;
+        const float val = warp_tree_sum(acc[b]) * part_rs;
+        if (lane == 0) {
+          if constexpr (FUSE_ACT) {
+            if (part == 0) {
+              s_gate[warp * 16 + b] = val;
+            } else {
+              const float v = moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, s_gate[warp * 16 + b], val, e,
+                                                  col, I_or_H, exact_situ);
+              const size_t out_row = size_t(s_pids[b]) * ld_out;
+              if (act_bf16) act_bf16[out_row + col] = __float2bfloat16_rn(v);
+              else out[out_row + col] = v;
+            }
+          } else {
+            out[size_t(s_pids[b]) * ld_out + col] = val;
+          }
+        }
+      }
+    }
+  }
+}
+
 // MACT: gpt-oss's fused activation (moe_dp4a_tile), mact at the end where the other instances read no MoeAct.
+// MAX_NB: upper bound on tk.nb handled by this launch (4 for standard bm=4; 16 for bm=16 single-launch coalesced dp4a).
 template <class F, bool FUSE_ACT, bool IS_DOWN, bool DIRECT_R1, int CFG, int C, int U, bool EXPLICIT_CONFIG,
-          bool MACT = false>
+          bool MACT = false, int MAX_NB = 4>
 __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoeDp4aWarps))
     k_moe_blocks_q8_dp4a(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
                          const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
@@ -396,6 +543,28 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
                                                                situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0,
                                                                mact);
         return;
+      }
+      if constexpr (MAX_NB > 4) {
+        if (nb > 4) {
+          __shared__ int s_pids[16];
+          __shared__ int s_rids[16];
+          __shared__ float s_gate[FUSE_ACT ? WARPS * 16 : 1];
+          if (int(threadIdx.x) < nb) {
+            const int pid = __ldg(pairs + tk.p0 + int(threadIdx.x));
+            s_pids[threadIdx.x] = pid;
+            s_rids[threadIdx.x] = IS_DOWN ? pid : (pid / top_k);
+          }
+          __syncthreads();
+          if (nb <= 8)
+            moe_dp4a_tile_multi<F, FUSE_ACT, C, 1, 8, WARPS, MACT>(
+                T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I_or_H, K, e, nb, s_pids, s_rids, s_gate,
+                situ_beta, situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0, mact);
+          else
+            moe_dp4a_tile_multi<F, FUSE_ACT, C, 1, 16, WARPS, MACT>(
+                T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I_or_H, K, e, nb, s_pids, s_rids, s_gate,
+                situ_beta, situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0, mact);
+          return;
+        }
       }
 #pragma unroll
       for (int b = 0; b < BT; ++b) {
@@ -462,25 +631,67 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
 }
 
 // Fused gate|up dp4a -> Q8 activation output for kNoLocalTable<F> types (32 cols/CTA = 1 Q8_0 group/CTA, I % 32 == 0).
-// Each warp computes C = 1 gate/up column pair per pass across PASSES = 32 / WARPS passes, matching k_moe_blocks_q8_dp4a's
-// register footprint (zero spills, full occupancy) while keeping q8_a hot in L1 across passes. Reduces max|v|/127 in
-// shared memory and writes coalesced int8 codes, float scales, and optional half-group sums bit-identically to
-// k_moe_blocks_q8_dp4a + k_moe_stage_q8.
-template <class F, int U, int BT, int WARPS>
+// Sequential gate (part=0) then up (part=1) passes across PASSES = 32 / WARPS passes reuse smem act[b][local_col] for
+// intermediate gate sums (zero extra SMEM or barriers) while halving raw/acc registers so __launch_bounds__(512, 2)
+// holds <= 64 regs/thread (2 CTAs/SM, 0 spills) across BT = 1, 2, 4, 8, 16 (single-launch bm=16, 100% coalesced).
+// Staged q8 activations are cooperatively cached in dynamic SMEM whenever they fit within 48 KiB (keeping 2 CTAs/SM
+// on sm_80..sm_120 without opt-in SMEM), and all <= 16 rows quantize in parallel (1 warp per row).
+constexpr size_t kQ8OutMaxCacheSmem = 48 * 1024;
+
+struct MoeQ8OutLayout {
+  uint32_t rids_off;
+  uint32_t act_off;
+  uint32_t lo_off;
+  uint32_t hi_off;
+  uint32_t qd_off;
+  uint32_t qs_off;
+  uint32_t bytes;
+  int cache_rows;
+};
+
+template <class F>
+inline MoeQ8OutLayout moe_q8out_layout(int bt_cap, int K) {
+  auto a16 = [](size_t n) { return uint32_t((n + 15u) & ~size_t(15u)); };
+  const int units = K >> 5;
+  MoeQ8OutLayout l{};
+  l.rids_off = a16(size_t(bt_cap) * sizeof(int));
+  l.act_off = l.rids_off + a16(size_t(bt_cap) * sizeof(int));
+  const uint32_t base = l.act_off + a16(size_t(bt_cap) * 32u * sizeof(float));
+  const size_t n_u = size_t(bt_cap) * size_t(units);
+  const size_t lo_off = base;
+  const size_t hi_off = lo_off + ((n_u * sizeof(uint4) + 15u) & ~size_t(15u));
+  const size_t qd_off = hi_off + ((n_u * sizeof(uint4) + 15u) & ~size_t(15u));
+  const size_t qs_off = qd_off + ((n_u * sizeof(float) + 15u) & ~size_t(15u));
+  const size_t full = qs_off + (F::kFlatRun != 0 ? ((n_u * sizeof(float2) + 15u) & ~size_t(15u)) : 0u);
+  if (full <= kQ8OutMaxCacheSmem) {
+    l.lo_off = uint32_t(lo_off);
+    l.hi_off = uint32_t(hi_off);
+    l.qd_off = uint32_t(qd_off);
+    l.qs_off = uint32_t(qs_off);
+    l.bytes = uint32_t(full);
+    l.cache_rows = bt_cap;
+  } else {
+    l.bytes = base;
+    l.cache_rows = 0;
+  }
+  return l;
+}
+
+template <class F, int U, int BT, int WARPS, bool CACHE_SMEM>
 __device__ __forceinline__ void moe_dp4a_tile_q8out(
     const Tables& T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
     const float* __restrict__ q8_s, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
     const float* __restrict__ RS, const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up,
-    const float* __restrict__ RS_up, int N_exp, int I, int K, int e, int nb, const int* pids, const int* rids_in,
-    float situ_beta, float situ_linear_beta, MoeQ8Out q8_out, bool exact_situ, const MoeAct& mact,
-    float (*s_act)[32]) {
+    const float* __restrict__ RS_up, int N_exp, int I, int K, int e, int nb, const int* s_pids, const int* s_rids,
+    float* s_act, const uint4* s_lo, const uint4* s_hi, const float* s_qd, const float2* s_qs, float situ_beta,
+    float situ_linear_beta, MoeQ8Out q8_out, bool exact_situ, const MoeAct& mact) {
   static constexpr int PASSES = 32 / WARPS;
   static_assert(WARPS * PASSES == 32 && WARPS >= BT && kNoLocalTable<F>,
                 "q8out CTA covers one 32-column Q8 group without local tables");
   static constexpr int GROUPS = F::kValues / 32, SUB = F::kSub;
   static constexpr bool MINS = F::kFlatRun != 0;
   static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
-  static constexpr int NC = 2;
+  static constexpr int UU = (BT >= 8) ? 1 : U;
 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int grp = int(blockIdx.y);
@@ -492,103 +703,87 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
   const int G = lane % GROUPS;
   const EmptyLocal local{};
 
-  int rids[BT];
-#pragma unroll
-  for (int b = 0; b < BT; ++b) rids[b] = b < nb ? rids_in[b] : 0;
-
   struct Activation {
     uint4 lo, hi;
     float dx;
     float2 ds;
   };
-  auto activation = [&](int rid, int u) {
-    const size_t group = size_t(rid) * units + u;
-    const int8_t* ar = q8_a + size_t(rid) * K + size_t(u) * 32;
-    Activation x{*reinterpret_cast<const uint4*>(ar), *reinterpret_cast<const uint4*>(ar + 16), q8_d[group], {}};
-    if constexpr (MINS) x.ds = *reinterpret_cast<const float2*>(q8_s + group * 2);
-    return x;
-  };
-  // For single-row tasks (nb == 1, >80% of decode MoE tasks) with K <= 2048 (units <= 64), hold the row's two
-  // per-lane Q8 activation blocks in registers across all PASSES instead of reloading q8_a/q8_d every pass.
-  Activation cached[BT == 1 ? 2 : 1];
-  const bool cache_act = (BT == 1) && (units <= 64);
-  if constexpr (BT == 1) {
-    if (cache_act) {
-      if (lane < units) cached[0] = activation(rids[0], lane);
-      if (lane + 32 < units) cached[1] = activation(rids[0], lane + 32);
+  auto get_act = [&](int b, int u) -> Activation {
+    if constexpr (CACHE_SMEM) {
+      const int idx = b * units + u;
+      Activation x{s_lo[idx], s_hi[idx], s_qd[idx], {}};
+      if constexpr (MINS) x.ds = s_qs[idx];
+      return x;
+    } else {
+      const int rid = s_rids[b];
+      const size_t group = size_t(rid) * units + u;
+      const int8_t* ar = q8_a + size_t(rid) * K + size_t(u) * 32;
+      Activation x{*reinterpret_cast<const uint4*>(ar), *reinterpret_cast<const uint4*>(ar + 16), q8_d[group], {}};
+      if constexpr (MINS) x.ds = *reinterpret_cast<const float2*>(q8_s + group * 2);
+      return x;
     }
-  }
+  };
 
 #pragma unroll 1
-  for (int p = 0; p < PASSES; ++p) {
-    const int local_col = p * WARPS + warp;
-    const int col = col_base + local_col;
-    const size_t r0 = size_t(e) * N_exp + col;
-    const uint8_t* wn[NC];
-    const uint16_t* dn[NC];
-    wn[0] = W + r0 * blocks * F::kStride;
-    dn[0] = D + r0 * blocks * F::kScales;
-    if (W_up) {
-      wn[1] = W_up + r0 * blocks * F::kStride;
-      dn[1] = D_up + r0 * blocks * F::kScales;
-    } else {
-      const size_t r1 = size_t(e) * N_exp + (col + I);
-      wn[1] = W + r1 * blocks * F::kStride;
-      dn[1] = D + r1 * blocks * F::kScales;
-    }
-
-    typename F::Unit raw[U][NC];
-    [[maybe_unused]] uint32_t d0[EXT_SCALE ? U : 1][EXT_SCALE ? NC : 1];
-    [[maybe_unused]] uint32_t d1[EXT_SCALE && F::kScales > 1 ? U : 1][EXT_SCALE && F::kScales > 1 ? NC : 1];
-    auto load = [&](int slot, int u) {
-      const size_t blk = size_t(u / GROUPS);
-#pragma unroll
-      for (int c = 0; c < NC; ++c) {
-        raw[slot][c] = block_unit<F>(wn[c], dn[c], blk, G);
-        if constexpr (EXT_SCALE) {
-          d0[slot][c] = dn[c][blk * F::kScales];
-          if constexpr (F::kScales > 1) d1[slot][c] = dn[c][blk * F::kScales + 1];
-        }
+  for (int part = 0; part < 2; ++part) {
+    const float part_rs = part ? rs_u : rs;
+#pragma unroll 1
+    for (int p = 0; p < PASSES; ++p) {
+      const int local_col = p * WARPS + warp;
+      const int col = col_base + local_col;
+      const uint8_t* wn;
+      const uint16_t* dn;
+      if (part == 0) {
+        const size_t r0 = size_t(e) * N_exp + col;
+        wn = W + r0 * blocks * F::kStride;
+        dn = D + r0 * blocks * F::kScales;
+      } else if (W_up) {
+        const size_t r0 = size_t(e) * N_exp + col;
+        wn = W_up + r0 * blocks * F::kStride;
+        dn = D_up + r0 * blocks * F::kScales;
+      } else {
+        const size_t r1 = size_t(e) * N_exp + (col + I);
+        wn = W + r1 * blocks * F::kStride;
+        dn = D + r1 * blocks * F::kScales;
       }
-    };
-#pragma unroll
-    for (int i = 0; i < U; ++i)
-      if (lane + 32 * i < units) load(i, lane + 32 * i);
 
-    float acc[BT][NC];
-#pragma unroll
-    for (int b = 0; b < BT; ++b)
-#pragma unroll
-      for (int c = 0; c < NC; ++c) acc[b][c] = 0.f;
-
-    for (int u0 = lane; u0 < units; u0 += 32 * U) {
-#pragma unroll
-      for (int i = 0; i < U; ++i) {
-        const int u = u0 + 32 * i;
-        if (u >= units) break;
-        Activation xs[BT];
-        if constexpr (BT == 1) {
-          xs[0] = cache_act ? (u < 32 ? cached[0] : cached[1]) : activation(rids[0], u);
-        } else {
-#pragma unroll
-          for (int b = 0; b < BT; ++b)
-            if (b < nb) xs[b] = activation(rids[b], u);
+      typename F::Unit raw[UU];
+      [[maybe_unused]] uint32_t d0[EXT_SCALE ? UU : 1];
+      [[maybe_unused]] uint32_t d1[EXT_SCALE && F::kScales > 1 ? UU : 1];
+      auto load = [&](int slot, int u) {
+        const size_t blk = size_t(u / GROUPS);
+        raw[slot] = block_unit<F>(wn, dn, blk, G);
+        if constexpr (EXT_SCALE) {
+          d0[slot] = dn[blk * F::kScales];
+          if constexpr (F::kScales > 1) d1[slot] = dn[blk * F::kScales + 1];
         }
+      };
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
+      for (int i = 0; i < UU; ++i)
+        if (lane + 32 * i < units) load(i, lane + 32 * i);
+
+      float acc[BT];
+#pragma unroll
+      for (int b = 0; b < BT; ++b) acc[b] = 0.f;
+
+      for (int u0 = lane; u0 < units; u0 += 32 * UU) {
+#pragma unroll
+        for (int i = 0; i < UU; ++i) {
+          const int u = u0 + 32 * i;
+          if (u >= units) break;
           uint32_t w[8];
           float f[2], m[2];
-          F::unit_codes(T, local, raw[i][c], G, w);
+          F::unit_codes(T, local, raw[i], G, w);
           float sd0 = 0.f, sd1 = 0.f;
           if constexpr (EXT_SCALE) {
-            sd0 = scale_bits<F>(d0[i][c]);
-            if constexpr (F::kScales > 1) sd1 = scale_bits<F>(d1[i][c]);
+            sd0 = scale_bits<F>(d0[i]);
+            if constexpr (F::kScales > 1) sd1 = scale_bits<F>(d1[i]);
           }
-          F::unit_factors(raw[i][c], G, sd0, sd1, f, m);
+          F::unit_factors(raw[i], G, sd0, sd1, f, m);
 #pragma unroll
           for (int b = 0; b < BT; ++b) {
             if (b >= nb) break;
-            const Activation& x = xs[b];
+            const Activation x = get_act(b, u);
             int s0 = 0;
             s0 = __dp4a(int(w[0]), int(x.lo.x), s0);
             s0 = __dp4a(int(w[1]), int(x.lo.y), s0);
@@ -600,7 +795,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
             s1 = __dp4a(int(w[6]), int(x.hi.z), s1);
             s1 = __dp4a(int(w[7]), int(x.hi.w), s1);
             if constexpr (SUB == 32) s0 = s1;
-            float& ac = acc[b][c];
+            float& ac = acc[b];
             ac = fmaf(float(s0), x.dx * f[0], ac);
             if constexpr (MINS) ac = fmaf(SUB == 16 ? x.ds.x : (x.ds.x + x.ds.y), m[0], ac);
             if constexpr (SUB == 16) {
@@ -608,35 +803,31 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
               if constexpr (MINS) ac = fmaf(x.ds.y, m[1], ac);
             }
           }
+          if (u + 32 * UU < units) load(i, u + 32 * UU);
         }
-        if (u + 32 * U < units) load(i, u + 32 * U);
       }
-    }
 
 #pragma unroll
-    for (int b = 0; b < BT; ++b) {
-      if (b >= nb) break;
-      const float g = warp_tree_sum(acc[b][0]) * rs;
-      const float u = warp_tree_sum(acc[b][1]) * rs_u;
-      if (lane == 0) {
-        s_act[b][local_col] =
-            moe_act_round<false>(mact, situ_beta, situ_linear_beta, g, u, e, col, I, exact_situ);
+      for (int b = 0; b < BT; ++b) {
+        if (b >= nb) break;
+        const float val = warp_tree_sum(acc[b]) * part_rs;
+        if (lane == 0) {
+          float& slot = s_act[b * 32 + local_col];
+          if (part == 0) {
+            slot = val;
+          } else {
+            slot = moe_act_round<false>(mact, situ_beta, situ_linear_beta, slot, val, e, col, I, exact_situ);
+          }
+        }
       }
     }
   }
   __syncthreads();
 
   if (warp < nb) {
-    int pid;
-    if constexpr (BT == 1) {
-      pid = pids[0];
-    } else if constexpr (BT == 2) {
-      pid = (warp == 0) ? pids[0] : pids[1];
-    } else {
-      pid = (warp == 0) ? pids[0] : ((warp == 1) ? pids[1] : ((warp == 2) ? pids[2] : pids[3]));
-    }
+    const int pid = s_pids[warp];
     const int i_units = I >> 5;
-    const float v = s_act[warp][lane];
+    const float v = s_act[warp * 32 + lane];
     float mx = fabsf(v);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
@@ -653,8 +844,8 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
   }
 }
 
-template <class F, bool DIRECT_R1, int U = 1>
-__global__ void __launch_bounds__(32 * 16)
+template <class F, bool DIRECT_R1, int U = 2, int MAX_BT = 4, bool CACHE_SMEM = true>
+__global__ void __launch_bounds__(32 * 16, 2)
     k_moe_blocks_q8_dp4a_q8out(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
                                const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
                                const uint16_t* __restrict__ D, const float* __restrict__ RS,
@@ -664,15 +855,26 @@ __global__ void __launch_bounds__(32 * 16)
                                const int* __restrict__ n_tasks, const int* __restrict__ pairs, int top_k,
                                float situ_beta, float situ_linear_beta, MoeQ8Out q8_out, int exact_situ,
                                int bank_first, int bank_count, MoeAct mact, ExpertGroupTable gt,
-                               ExpertGroupTable gt_up) {
+                               ExpertGroupTable gt_up, MoeQ8OutLayout lay) {
   static_assert(kNoLocalTable<F>, "k_moe_blocks_q8_dp4a_q8out requires kNoLocalTable<F>");
+  static constexpr bool MINS = F::kFlatRun != 0;
+  static constexpr int WARPS = 16;
   pdl_wait();
   pdl_trigger();
-  constexpr int BT = DIRECT_R1 ? 1 : 4;
-  constexpr int WARPS = 16;
-  __shared__ float s_act[BT][32];
-  int pids[BT], rids[BT];
+
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  int* s_pids = reinterpret_cast<int*>(smem_raw);
+  int* s_rids = reinterpret_cast<int*>(smem_raw + lay.rids_off);
+  float* s_act = reinterpret_cast<float*>(smem_raw + lay.act_off);
+  uint4* s_lo = reinterpret_cast<uint4*>(smem_raw + lay.lo_off);
+  uint4* s_hi = reinterpret_cast<uint4*>(smem_raw + lay.hi_off);
+  float* s_qd = reinterpret_cast<float*>(smem_raw + lay.qd_off);
+  float2* s_qs = reinterpret_cast<float2*>(smem_raw + lay.qs_off);
+
+  const int tid = int(threadIdx.x);
+  const int units = K >> 5;
   int e, nb;
+
   if constexpr (DIRECT_R1) {
     const int by = int(blockIdx.x);
     e = eidx[by];
@@ -682,43 +884,83 @@ __global__ void __launch_bounds__(32 * 16)
       if (e < 0 || e >= bank_count) return;
     }
     nb = 1;
-    pids[0] = by;
-    rids[0] = 0;
+    if (tid == 0) {
+      s_pids[0] = by;
+      s_rids[0] = 0;
+    }
+    if constexpr (CACHE_SMEM) {
+      for (int u = tid; u < units; u += WARPS * 32) {
+        const int8_t* ar = q8_a + size_t(u) * 32;
+        s_lo[u] = *reinterpret_cast<const uint4*>(ar);
+        s_hi[u] = *reinterpret_cast<const uint4*>(ar + 16);
+        s_qd[u] = q8_d[u];
+        if constexpr (MINS) s_qs[u] = *reinterpret_cast<const float2*>(q8_s + size_t(u) * 2);
+      }
+    }
+    __syncthreads();
     resolve_expert_group_gu<false, true>(gt, gt_up, e, W, D, RS, W_up, D_up, RS_up, mact, I);
+    moe_dp4a_tile_q8out<F, U, 1, WARPS, CACHE_SMEM>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e,
+                                                    1, s_pids, s_rids, s_act, s_lo, s_hi, s_qd, s_qs, situ_beta,
+                                                    situ_linear_beta, q8_out, exact_situ != 0, mact);
   } else {
     const int tid_y = int(blockIdx.x);
     if (tid_y >= *n_tasks) return;
     const MoeTask tk = tasks[tid_y];
     e = tk.expert;
     nb = tk.nb;
+    if (tid < nb) {
+      const int pid = __ldg(pairs + tk.p0 + tid);
+      s_pids[tid] = pid;
+      s_rids[tid] = pid / top_k;
+    }
+    if constexpr (CACHE_SMEM) {
+      const int total = nb * units;
+      for (int idx = tid; idx < total; idx += WARPS * 32) {
+        const int b = idx / units;
+        const int u = idx - b * units;
+        const int rid = __ldg(pairs + tk.p0 + b) / top_k;
+        const size_t group = size_t(rid) * units + u;
+        const int8_t* ar = q8_a + size_t(rid) * K + size_t(u) * 32;
+        s_lo[idx] = *reinterpret_cast<const uint4*>(ar);
+        s_hi[idx] = *reinterpret_cast<const uint4*>(ar + 16);
+        s_qd[idx] = q8_d[group];
+        if constexpr (MINS) s_qs[idx] = *reinterpret_cast<const float2*>(q8_s + group * 2);
+      }
+    }
+    __syncthreads();
     resolve_expert_group_gu<false, true>(gt, gt_up, e, W, D, RS, W_up, D_up, RS_up, mact, I);
     if (nb == 1) {
-      const int pid = __ldg(pairs + tk.p0);
-      pids[0] = pid;
-      rids[0] = pid / top_k;
-      moe_dp4a_tile_q8out<F, U, 1, WARPS>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e, 1, pids,
-                                          rids, situ_beta, situ_linear_beta, q8_out, exact_situ != 0, mact, s_act);
+      moe_dp4a_tile_q8out<F, U, 1, WARPS, CACHE_SMEM>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e,
+                                                      1, s_pids, s_rids, s_act, s_lo, s_hi, s_qd, s_qs, situ_beta,
+                                                      situ_linear_beta, q8_out, exact_situ != 0, mact);
       return;
     }
     if (nb == 2) {
-      const int p0 = __ldg(pairs + tk.p0), p1 = __ldg(pairs + tk.p0 + 1);
-      pids[0] = p0;
-      pids[1] = p1;
-      rids[0] = p0 / top_k;
-      rids[1] = p1 / top_k;
-      moe_dp4a_tile_q8out<F, U, 2, WARPS>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e, 2, pids,
-                                          rids, situ_beta, situ_linear_beta, q8_out, exact_situ != 0, mact, s_act);
+      moe_dp4a_tile_q8out<F, U, 2, WARPS, CACHE_SMEM>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e,
+                                                      2, s_pids, s_rids, s_act, s_lo, s_hi, s_qd, s_qs, situ_beta,
+                                                      situ_linear_beta, q8_out, exact_situ != 0, mact);
       return;
     }
-#pragma unroll
-    for (int b = 0; b < BT; ++b) {
-      const int pid = b < nb ? __ldg(pairs + tk.p0 + b) : 0;
-      pids[b] = pid;
-      rids[b] = pid / top_k;
+    if (nb <= 4 || MAX_BT <= 4) {
+      moe_dp4a_tile_q8out<F, U, 4, WARPS, CACHE_SMEM>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e,
+                                                      nb, s_pids, s_rids, s_act, s_lo, s_hi, s_qd, s_qs, situ_beta,
+                                                      situ_linear_beta, q8_out, exact_situ != 0, mact);
+      return;
+    }
+    if constexpr (MAX_BT >= 8) {
+      if (nb <= 8 || MAX_BT <= 8) {
+        moe_dp4a_tile_q8out<F, U, 8, WARPS, CACHE_SMEM>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K,
+                                                        e, nb, s_pids, s_rids, s_act, s_lo, s_hi, s_qd, s_qs, situ_beta,
+                                                        situ_linear_beta, q8_out, exact_situ != 0, mact);
+        return;
+      }
+    }
+    if constexpr (MAX_BT >= 16) {
+      moe_dp4a_tile_q8out<F, U, 16, WARPS, CACHE_SMEM>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e,
+                                                       nb, s_pids, s_rids, s_act, s_lo, s_hi, s_qd, s_qs, situ_beta,
+                                                       situ_linear_beta, q8_out, exact_situ != 0, mact);
     }
   }
-  moe_dp4a_tile_q8out<F, U, BT, WARPS>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e, nb, pids,
-                                       rids, situ_beta, situ_linear_beta, q8_out, exact_situ != 0, mact, s_act);
 }
 
 // ---- Half-warp down tile (K <= 512: at most 16 units a column) ------------------------------
@@ -871,11 +1113,178 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const int8_t
   }
 }
 
+// Shared-memory activation layout for multi-row half-warp down tiles (5 <= nb <= 16, K <= 512: <= 9.3 KiB SMEM).
+struct MoeDp4aHalfLayout {
+  size_t lo_off;
+  size_t hi_off;
+  size_t qd_off;
+  size_t qs_off;
+  size_t bytes;
+};
+
+template <class F>
+inline MoeDp4aHalfLayout moe_dp4a_half_layout(int bt_cap, int K) {
+  auto a16 = [](size_t n) { return (n + 15u) & ~size_t(15u); };
+  const int units = K >> 5;
+  const size_t n_u = size_t(bt_cap) * size_t(units);
+  MoeDp4aHalfLayout l{};
+  l.lo_off = a16(size_t(bt_cap) * sizeof(int));
+  l.hi_off = l.lo_off + a16(n_u * sizeof(uint4));
+  l.qd_off = l.hi_off + a16(n_u * sizeof(uint4));
+  l.qs_off = l.qd_off + a16(n_u * sizeof(float));
+  l.bytes = l.qs_off + (F::kFlatRun != 0 ? a16(n_u * sizeof(float2)) : 0u);
+  return l;
+}
+
+// Multi-row half-warp down tile (3 <= nb <= 16, K <= 512): cooperatively stages nb * units (<= 256 units) into
+// dynamic SMEM (<= 9.3 KiB), decodes each weight block once across all nb rows with 100% coalesced half-warp loads
+// and hardware SMEM broadcast, keeping <= 64 regs/thread (4 CTAs/SM, 0 spills) and 0-ULP bit-identity to BT=1.
+template <class F, int C, int BT, int WARPS, bool PDL_PRELOAD = false>
+__device__ __forceinline__ void moe_dp4a_tile_half_smem(
+    const Tables& T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d, const float* __restrict__ q8_s,
+    const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int K,
+    int e, int nb, const int* __restrict__ pairs, int p0, float* __restrict__ out, int ld_out,
+    const MoeDp4aHalfLayout& lay) {
+  static_assert(F::kValues == 32 && kNoLocalTable<F>, "a unit is one block, decoded without shared tables");
+  static constexpr int SUB = F::kSub;
+  static constexpr bool MINS = F::kFlatRun != 0;
+  static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
+
+  const int tid = int(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31;
+  const int half = lane >> 4, hlane = lane & 15;
+  const int warp_col0 = (int(blockIdx.y) * WARPS + warp) * (2 * C);
+  const int col0 = warp_col0 + half * C;
+  const int units = K >> 5;
+  const float rs = RS ? RS[e] : 1.f;
+
+  auto load_col = [&](int c, typename F::Unit& raw, uint32_t& d0, uint32_t& d1) {
+    const int n0 = min(col0 + c, N_exp - 1);
+    const size_t r0 = size_t(e) * N_exp + n0;
+    const uint8_t* wn = W + r0 * size_t(units) * F::kStride;
+    const uint16_t* dn = D + r0 * size_t(units) * F::kScales;
+    raw = block_unit<F>(wn, dn, size_t(hlane), 0);
+    if constexpr (EXT_SCALE) {
+      d0 = dn[size_t(hlane) * F::kScales];
+      if constexpr (F::kScales > 1) d1 = dn[size_t(hlane) * F::kScales + 1];
+    }
+  };
+
+  typename F::Unit cur_raw{};
+  [[maybe_unused]] uint32_t cur_d0 = 0, cur_d1 = 0;
+  if constexpr (PDL_PRELOAD) {
+    if (warp_col0 < N_exp && hlane < units) load_col(0, cur_raw, cur_d0, cur_d1);
+    pdl_wait();
+    pdl_trigger();
+  }
+
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  int* s_pids = reinterpret_cast<int*>(smem_raw);
+  uint4* s_lo = reinterpret_cast<uint4*>(smem_raw + lay.lo_off);
+  uint4* s_hi = reinterpret_cast<uint4*>(smem_raw + lay.hi_off);
+  float* s_qd = reinterpret_cast<float*>(smem_raw + lay.qd_off);
+  float2* s_qs = reinterpret_cast<float2*>(smem_raw + lay.qs_off);
+
+  if (tid < nb) s_pids[tid] = __ldg(pairs + p0 + tid);
+  const int total = nb * units;
+  for (int idx = tid; idx < total; idx += WARPS * 32) {
+    const int b = idx / units;
+    const int u = idx - b * units;
+    const int rid = __ldg(pairs + p0 + b);
+    const size_t group = size_t(rid) * units + u;
+    const int8_t* ar = q8_a + size_t(rid) * K + size_t(u) * 32;
+    s_lo[idx] = *reinterpret_cast<const uint4*>(ar);
+    s_hi[idx] = *reinterpret_cast<const uint4*>(ar + 16);
+    s_qd[idx] = q8_d[group];
+    if constexpr (MINS) s_qs[idx] = *reinterpret_cast<const float2*>(q8_s + group * 2);
+  }
+  __syncthreads();
+  if (warp_col0 >= N_exp) return;
+
+  const EmptyLocal local{};
+  if constexpr (!PDL_PRELOAD) {
+    if (hlane < units) load_col(0, cur_raw, cur_d0, cur_d1);
+  }
+
+#pragma unroll
+  for (int cg = 0; cg < C; ++cg) {
+    typename F::Unit next_raw{};
+    [[maybe_unused]] uint32_t next_d0 = 0, next_d1 = 0;
+    if constexpr (C > 1) {
+      if (cg + 1 < C && hlane < units) load_col(cg + 1, next_raw, next_d0, next_d1);
+    }
+
+    float acc[BT];
+#pragma unroll
+    for (int b = 0; b < BT; ++b) acc[b] = 0.f;
+
+    if (hlane < units) {
+      uint32_t w[8];
+      float f[2], m[2];
+      F::unit_codes(T, local, cur_raw, 0, w);
+      float sd0 = 0.f, sd1 = 0.f;
+      if constexpr (EXT_SCALE) {
+        sd0 = scale_bits<F>(cur_d0);
+        if constexpr (F::kScales > 1) sd1 = scale_bits<F>(cur_d1);
+      }
+      F::unit_factors(cur_raw, 0, sd0, sd1, f, m);
+#pragma unroll
+      for (int b = 0; b < BT; ++b) {
+        if (b >= nb) break;
+        const int idx = b * units + hlane;
+        const uint4 lo = s_lo[idx];
+        const uint4 hi = s_hi[idx];
+        const float dx = s_qd[idx];
+        float2 ds{};
+        if constexpr (MINS) ds = s_qs[idx];
+        int s0 = 0;
+        s0 = __dp4a(int(w[0]), int(lo.x), s0);
+        s0 = __dp4a(int(w[1]), int(lo.y), s0);
+        s0 = __dp4a(int(w[2]), int(lo.z), s0);
+        s0 = __dp4a(int(w[3]), int(lo.w), s0);
+        int s1 = (SUB == 32) ? s0 : 0;
+        s1 = __dp4a(int(w[4]), int(hi.x), s1);
+        s1 = __dp4a(int(w[5]), int(hi.y), s1);
+        s1 = __dp4a(int(w[6]), int(hi.z), s1);
+        s1 = __dp4a(int(w[7]), int(hi.w), s1);
+        if constexpr (SUB == 32) s0 = s1;
+        float& ac = acc[b];
+        ac = fmaf(float(s0), dx * f[0], ac);
+        if constexpr (MINS) ac = fmaf(SUB == 16 ? ds.x : (ds.x + ds.y), m[0], ac);
+        if constexpr (SUB == 16) {
+          ac = fmaf(float(s1), dx * f[1], ac);
+          if constexpr (MINS) ac = fmaf(ds.y, m[1], ac);
+        }
+      }
+    }
+
+    const int col = col0 + cg;
+#pragma unroll
+    for (int b = 0; b < BT; ++b) {
+      if (b >= nb) break;
+      const float g = half_warp_tree_sum(acc[b]) * rs;
+      if (hlane == 0 && col < N_exp) out[size_t(s_pids[b]) * ld_out + col] = g;
+    }
+
+    if constexpr (C > 1) {
+      if (cg + 1 < C) {
+        cur_raw = next_raw;
+        if constexpr (EXT_SCALE) {
+          cur_d0 = next_d0;
+          if constexpr (F::kScales > 1) cur_d1 = next_d1;
+        }
+      }
+    }
+  }
+}
+
 // The down projection's original tile where K <= 512 (launch_dp4a_q8): grid (pairs or tasks, column groups of
 // WARPS x 2 C), as k_moe_blocks_q8_dp4a's tables-free instances; a down pair's staged row is the pair itself.
 // PDL_PRELOAD: tasks/pairs/eidx were written before the immediately preceding gate|up or q8-stage kernel, so the
-// CTA resolves its expert and issues all W/D/RS loads into registers before pdl_wait().
-template <class F, bool DIRECT_R1, int C, bool PDL_PRELOAD = false>
+// CTA resolves its expert and issues W/D/RS loads into registers before pdl_wait().
+// MAX_BT > 4 (8 or 16): single-launch bm=16 support using moe_dp4a_tile_half_smem for nb >= 3 (nb <= 2 stays on the
+// zero-SMEM register path).
+template <class F, bool DIRECT_R1, int C, bool PDL_PRELOAD = false, int MAX_BT = 4>
 __global__ void __launch_bounds__(32 * (DIRECT_R1 ? 4 : kMoeDp4aWarps))
     k_moe_blocks_q8_dp4a_half(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
                               const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
@@ -883,7 +1292,7 @@ __global__ void __launch_bounds__(32 * (DIRECT_R1 ? 4 : kMoeDp4aWarps))
                               const int* __restrict__ eidx, const MoeTask* __restrict__ tasks,
                               const int* __restrict__ n_tasks, const int* __restrict__ pairs,
                               float* __restrict__ out, int ld_out, int bank_first, int bank_count,
-                              ExpertGroupTable gt) {
+                              ExpertGroupTable gt, MoeDp4aHalfLayout lay) {
   constexpr int WARPS = DIRECT_R1 ? 4 : kMoeDp4aWarps;
   if constexpr (!PDL_PRELOAD) {
     pdl_wait();
@@ -932,11 +1341,27 @@ __global__ void __launch_bounds__(32 * (DIRECT_R1 ? 4 : kMoeDp4aWarps))
                                                       ld_out);
       return;
     }
-    constexpr int BT = 4;
-    int pids[BT];
+    if constexpr (MAX_BT <= 4) {
+      constexpr int BT = 4;
+      int pids[BT];
 #pragma unroll
-    for (int b = 0; b < BT; ++b) pids[b] = b < nb ? __ldg(pairs + tk.p0 + b) : 0;
-    moe_dp4a_tile_half<F, C, BT, WARPS, PDL_PRELOAD>(T, q8_a, q8_d, q8_s, W, D, RS, N_exp, K, e, nb, pids, out, ld_out);
+      for (int b = 0; b < BT; ++b) pids[b] = b < nb ? __ldg(pairs + tk.p0 + b) : 0;
+      moe_dp4a_tile_half<F, C, BT, WARPS, PDL_PRELOAD>(T, q8_a, q8_d, q8_s, W, D, RS, N_exp, K, e, nb, pids, out,
+                                                       ld_out);
+    } else {
+      if (nb <= 4) {
+        moe_dp4a_tile_half_smem<F, C, 4, WARPS, PDL_PRELOAD>(T, q8_a, q8_d, q8_s, W, D, RS, N_exp, K, e, nb, pairs,
+                                                             tk.p0, out, ld_out, lay);
+        return;
+      }
+      if (nb <= 8 || MAX_BT <= 8) {
+        moe_dp4a_tile_half_smem<F, C, 8, WARPS, PDL_PRELOAD>(T, q8_a, q8_d, q8_s, W, D, RS, N_exp, K, e, nb, pairs,
+                                                             tk.p0, out, ld_out, lay);
+        return;
+      }
+      moe_dp4a_tile_half_smem<F, C, 16, WARPS, PDL_PRELOAD>(T, q8_a, q8_d, q8_s, W, D, RS, N_exp, K, e, nb, pairs,
+                                                            tk.p0, out, ld_out, lay);
+    }
   }
 }
 
@@ -1022,8 +1447,10 @@ __device__ __forceinline__ MoeBlockAhead<F> moe_block_ahead(const uint8_t* __res
                                                             const uint16_t* __restrict__ dn, int blk, int t4) {
   MoeBlockAhead<F> a;
   a.raw = block_load<F>(wn, dn, size_t(blk), t4);
-  a.s0 = scale_of<F>(dn, size_t(blk) * F::kScales);
-  a.s1 = F::kScales > 1 ? scale_of<F>(dn, size_t(blk) * F::kScales + 1) : 0.f;
+  if constexpr (!kNoExternalScale<F>) {
+    a.s0 = scale_of<F>(dn, size_t(blk) * F::kScales);
+    a.s1 = F::kScales > 1 ? scale_of<F>(dn, size_t(blk) * F::kScales + 1) : 0.f;
+  }
   return a;
 }
 // The 8 units of a span a stream group takes (8 sg + s, s < 8, of span j: 8 / GROUPS blocks from base_blk, those
@@ -1047,8 +1474,10 @@ __device__ __forceinline__ void moe_unit_walk(const Tables& T, const typename F:
     if constexpr (BPW > 1) {
       if (bi + 1 < BPW && b_idx + 1 < blocks) {
         cur = block_load<F>(wn, dn, size_t(b_idx + 1), t4);
-        s0_cur = scale_of<F>(dn, size_t(b_idx + 1) * F::kScales);
-        s1_cur = F::kScales > 1 ? scale_of<F>(dn, size_t(b_idx + 1) * F::kScales + 1) : 0.f;
+        if constexpr (!kNoExternalScale<F>) {
+          s0_cur = scale_of<F>(dn, size_t(b_idx + 1) * F::kScales);
+          s1_cur = F::kScales > 1 ? scale_of<F>(dn, size_t(b_idx + 1) * F::kScales + 1) : 0.f;
+        }
       }
     }
 #pragma unroll
@@ -2397,7 +2826,7 @@ struct MoeDp4aTile {
 
 // The dp4a kernel in configuration `cfg` (moe.cu's moe_dp4a_cfg: the options', the rules' or the original tiles;
 // always one this build compiles for the type, op and row band, moe_dp4a_cfg_compiled).
-template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false>
+template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false, int MAX_NB = 4>
 void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, int K, const int* eidx, int rows,
                     int top_k, MoeAct mact, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
                     const Launch& L, bf16* act_bf16, bool exact_situ = false, BankRange bank = {},
@@ -2421,32 +2850,52 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
       if constexpr (CFG == tables::kMoeDp4aOriginal && !FUSE_ACT && IS_DOWN && !MACT && F::kValues == 32 &&
                     kNoLocalTable<F>) {
         if (K <= 32 * 16) {
-          constexpr int C = 2;
-          constexpr int WARPS = DIRECT_R1 ? 4 : kMoeDp4aWarps;
+          static constexpr int C = 2;
+          static constexpr int WARPS = DIRECT_R1 ? 4 : kMoeDp4aWarps;
           const int nx = ceil_div(N_exp, WARPS * 2 * C), ny = DIRECT_R1 ? top_k : max_tiles;
-          if (pdl_preload)
-            launch_dependent(k_moe_blocks_q8_dp4a_half<F, DIRECT_R1, C, true>, dim3(ny, nx), dim3(32 * WARPS), L, T,
-                             sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, N_exp, K, eidx, sc->tasks,
-                             sc->n_tasks, sc->pairs, out, ld_out, bank_first, bank_count, gt_val);
-          else
-            launch_dependent(k_moe_blocks_q8_dp4a_half<F, DIRECT_R1, C, false>, dim3(ny, nx), dim3(32 * WARPS), L, T,
-                             sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, N_exp, K, eidx, sc->tasks,
-                             sc->n_tasks, sc->pairs, out, ld_out, bank_first, bank_count, gt_val);
+          auto go_half = [&](auto direct_c, auto max_bt_c, size_t smem, MoeDp4aHalfLayout lay) {
+            constexpr bool DR1 = decltype(direct_c)::value;
+            constexpr int MBT = decltype(max_bt_c)::value;
+            constexpr int WRS = DR1 ? 4 : kMoeDp4aWarps;
+            if (pdl_preload)
+              launch_dependent_smem(k_moe_blocks_q8_dp4a_half<F, DR1, 2, true, MBT>, dim3(ny, nx),
+                                    dim3(32 * WRS), smem, L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data,
+                                    W.blk.scales, W.rs, N_exp, K, eidx, sc->tasks, sc->n_tasks, sc->pairs, out, ld_out,
+                                    bank_first, bank_count, gt_val, lay);
+            else
+              launch_dependent_smem(k_moe_blocks_q8_dp4a_half<F, DR1, 2, false, MBT>, dim3(ny, nx),
+                                    dim3(32 * WRS), smem, L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data,
+                                    W.blk.scales, W.rs, N_exp, K, eidx, sc->tasks, sc->n_tasks, sc->pairs, out, ld_out,
+                                    bank_first, bank_count, gt_val, lay);
+          };
+          if constexpr (!DIRECT_R1 && MAX_NB > 4) {
+            if (rows > 8) {
+              const auto lay = moe_dp4a_half_layout<F>(std::min(rows, 16), K);
+              go_half(direct, std::integral_constant<int, 16>{}, lay.bytes, lay);
+              return true;
+            }
+            if (rows > 4) {
+              const auto lay = moe_dp4a_half_layout<F>(std::min(rows, 8), K);
+              go_half(direct, std::integral_constant<int, 8>{}, lay.bytes, lay);
+              return true;
+            }
+          }
+          go_half(direct, std::integral_constant<int, 4>{}, 0, MoeDp4aHalfLayout{});
           return true;
         }
       }
       constexpr int requested_c = decltype(tile)::columns, requested_u = decltype(tile)::units;
       constexpr int default_c = FUSE_ACT ? 1 : (kNoLocalTable<F> && DIRECT_R1 ? 1 : 2);
       constexpr int C = requested_c ? requested_c : default_c;
-      constexpr int default_u =
-          kNoLocalTable<F> ? (!FUSE_ACT ? 2 : 1) : (DIRECT_R1 && sizeof(typename F::Unit) <= 32 ? 2 : 1);
+      constexpr int default_u = kNoLocalTable<F> ? ((!FUSE_ACT || sizeof(typename F::Unit) <= 24) ? 2 : 1)
+                                                 : (DIRECT_R1 && sizeof(typename F::Unit) <= 32 ? 2 : 1);
       constexpr int U = requested_u ? requested_u : default_u;
       constexpr bool EXPLICIT_CONFIG = requested_c != 0 || requested_u != 0;
       constexpr int WARPS = kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoeDp4aWarps;
       const int nx = ceil_div(N_work, WARPS * C), ny = DIRECT_R1 ? top_k : max_tiles;
       const dim3 grid = kNoLocalTable<F> ? dim3(ny, nx) : dim3(nx, ny);
-      launch_dependent(k_moe_blocks_q8_dp4a<F, FUSE_ACT, IS_DOWN, DIRECT_R1, CFG, C, U, EXPLICIT_CONFIG, MACT>, grid,
-                       dim3(32 * WARPS), L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs,
+      launch_dependent(k_moe_blocks_q8_dp4a<F, FUSE_ACT, IS_DOWN, DIRECT_R1, CFG, C, U, EXPLICIT_CONFIG, MACT, MAX_NB>,
+                       grid, dim3(32 * WARPS), L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs,
                        w_up_d, d_up_d, rs_up_d, N_exp, I_or_H, K, eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k,
                        moe_blocks_beta(mact), moe_situ_linear_beta(mact), out, ld_out, act_bf16, int(exact_situ),
                        bank_first, bank_count, mact, gt_val, gt_up_val);
@@ -2455,7 +2904,10 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
       return false;
     }
   };
-  auto launch = [&](auto tile) { return rows == 1 ? run(tile, std::true_type{}) : run(tile, std::false_type{}); };
+  auto launch = [&](auto tile) {
+    if constexpr (MAX_NB > 4) return run(tile, std::false_type{});
+    else return rows == 1 ? run(tile, std::true_type{}) : run(tile, std::false_type{});
+  };
   switch (cfg) {
 #define X(i, C, U)                                        \
   case i:                                                 \
@@ -2469,7 +2921,7 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
                            std::to_string(F::kDtype));
 }
 
-template <class F, int U = 1>
+template <class F, int U = 2, int MAX_BT = 16>
 void launch_dp4a_q8_q8out(const Tables& T, const ExpertMat& W, int I, int K, const int* eidx, int rows, int top_k,
                           MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
                           bool exact_situ = false, BankRange bank = {}, const ExpertMat* W_up = nullptr,
@@ -2484,17 +2936,39 @@ void launch_dp4a_q8_q8out(const Tables& T, const ExpertMat& W, int I, int K, con
   const ExpertGroupTable gt_val = gt ? *gt : ExpertGroupTable{};
   const ExpertGroupTable gt_up_val = gt_up ? *gt_up : ExpertGroupTable{};
   const int nx = I >> 5;
+  auto go = [&](auto direct_c, auto max_bt_c, int grid_x, int bt_cap) {
+    constexpr bool DIRECT = decltype(direct_c)::value;
+    constexpr int MBT = decltype(max_bt_c)::value;
+    const auto lay = moe_q8out_layout<F>(bt_cap, K);
+    if (lay.cache_rows > 0)
+      launch_dependent_smem(k_moe_blocks_q8_dp4a_q8out<F, DIRECT, U, MBT, true>, dim3(grid_x, nx), dim3(32 * 16),
+                            lay.bytes, L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, w_up_d,
+                            d_up_d, rs_up_d, N_exp, I, K, eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k,
+                            moe_blocks_beta(mact), moe_situ_linear_beta(mact), q8_out, int(exact_situ), bank_first,
+                            bank_count, mact, gt_val, gt_up_val, lay);
+    else
+      launch_dependent_smem(k_moe_blocks_q8_dp4a_q8out<F, DIRECT, U, MBT, false>, dim3(grid_x, nx), dim3(32 * 16),
+                            lay.bytes, L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, w_up_d,
+                            d_up_d, rs_up_d, N_exp, I, K, eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k,
+                            moe_blocks_beta(mact), moe_situ_linear_beta(mact), q8_out, int(exact_situ), bank_first,
+                            bank_count, mact, gt_val, gt_up_val, lay);
+  };
   if (rows == 1) {
-    launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, true, U>, dim3(top_k, nx), dim3(32 * 16), L, T, sc->q8_a, sc->q8_d,
-                     sc->q8_s, W.blk.data, W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, N_exp, I, K, eidx, sc->tasks,
-                     sc->n_tasks, sc->pairs, top_k, moe_blocks_beta(mact), moe_situ_linear_beta(mact), q8_out,
-                     int(exact_situ), bank_first, bank_count, mact, gt_val, gt_up_val);
-  } else {
-    launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, false, U>, dim3(max_tiles, nx), dim3(32 * 16), L, T,
-                     sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, N_exp, I, K,
-                     eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k, moe_blocks_beta(mact), moe_situ_linear_beta(mact),
-                     q8_out, int(exact_situ), bank_first, bank_count, mact, gt_val, gt_up_val);
+    go(std::true_type{}, std::integral_constant<int, 1>{}, top_k, 1);
+    return;
   }
+  if constexpr (MAX_BT >= 16) {
+    if (rows > 4) {
+      go(std::false_type{}, std::integral_constant<int, 16>{}, max_tiles, std::min(rows, 16));
+      return;
+    }
+  } else if constexpr (MAX_BT >= 8) {
+    if (rows > 4) {
+      go(std::false_type{}, std::integral_constant<int, 8>{}, max_tiles, std::min(rows, 8));
+      return;
+    }
+  }
+  go(std::false_type{}, std::integral_constant<int, 4>{}, max_tiles, std::min(rows, 4));
 }
 
 // run(std::bool_constant<own>): an expert kernel's launch, own for the instances that read a MoeAct or down biases

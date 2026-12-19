@@ -144,6 +144,7 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
     CK(cudaEventCreate(&ev0));
     CK(cudaEventCreate(&ev1));
     Launch L{pst, nullptr, &m->opt.kernels, nullptr, nullptr};
+    L.round_rows = true;
 
     // The shapes the class's rounds gather (the same predicate as the layer's round): a refused shape is not timed
     // and keeps a zero rate, so no layer of it is ever priced as gathering.
@@ -425,7 +426,7 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
       const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
       if (moe.act.bias || moe.down_b || moe.lora) continue;
       if (separate) {
-        if (const char* why = paged_separate_gather_shape_refusal(probe_separate_layer(el, moe))) {
+        if (const char* why = paged_separate_gather_shape_refusal(probe_separate_layer(el, moe), &m->opt.kernels)) {
           why_none = why;
           continue;
         }
@@ -605,7 +606,7 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
     if (separate && !want_all_res && !el.biased && !el.moe_blocks.empty()) {
       const PagedSeparateLayer sl =
           paged_separate_layer(std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]));
-      if (const char* why = paged_separate_gather_shape_refusal(sl)) {
+      if (const char* why = paged_separate_gather_shape_refusal(sl, &m->opt.kernels)) {
         r1_fits = multi_fits = false;
         class_refusal[1] = why;
       } else {
@@ -735,7 +736,7 @@ int reserve_separate_gather_rows_for(const flyx_bmodel* m, const PagedWeightsSta
   const MoeBlock& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
   if (moe.paged_groups.empty()) return 0;
   const PagedSeparateLayer sl = paged_separate_layer(moe);
-  if (paged_separate_gather_shape_refusal(sl)) return 0;
+  if (paged_separate_gather_shape_refusal(sl, &m->opt.kernels)) return 0;
   const int K = std::max(el.top_k, 1);
   if (!separate_gather_fits(m, sl, K)) return 0;
   const bool measured = st.sep_gather.probed;
