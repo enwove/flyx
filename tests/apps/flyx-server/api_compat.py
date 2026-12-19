@@ -113,19 +113,38 @@ def check_compat(url):
     })
     assert st == 200, (st, r)
 
-    # 3. /v1/responses reasoning.effort and validation
+    # 3. /v1/responses reasoning.effort, empty-thinking fast path, chained input move-restore, and validation
     st, r_none = cl.post("/v1/responses", {"model": MODEL_NAME, "input": "hi", "max_output_tokens": 1,
                                            "reasoning": {"effort": "none"}})
     st2, r_high = cl.post("/v1/responses", {"model": MODEL_NAME, "input": "hi", "max_output_tokens": 1,
                                             "reasoning": {"effort": "high"}})
     assert st == 200 and st2 == 200, (st, r_none, st2, r_high)
     assert r_high["usage"]["input_tokens"] > r_none["usage"]["input_tokens"], (r_none, r_high)
+    assert r_none["usage"]["output_tokens_details"]["reasoning_tokens"] == 0, r_none
+    # Chained continuation with list input borrows items into the combined array and restores body for RequestLog + store.
+    follow_input = [{"type": "message", "role": "user", "content": "follow up"}]
+    st_f, r_follow = cl.post("/v1/responses", {"model": MODEL_NAME, "previous_response_id": r_none["id"],
+                                               "input": follow_input, "max_output_tokens": 1, "temperature": 0})
+    assert st_f == 200 and r_follow["previous_response_id"] == r_none["id"], (st_f, r_follow)
+    st_ii, ii = cl.get(f"/v1/responses/{r_follow['id']}/input_items")
+    assert st_ii == 200 and len(ii["data"]) == 1 and ii["data"][0]["content"][0]["text"] == "follow up", (st_ii, ii)
+    st_rq, rq_log = cl.get("/v1/requests?limit=5")
+    assert st_rq == 200, (st_rq, rq_log)
+    logged_follow = next((e for e in rq_log["requests"] if e["id"] == r_follow["id"]), None)
+    assert logged_follow and logged_follow["request"]["input"][0]["content"] == "follow up", logged_follow
+    # store: false continuation succeeds without storing the response.
+    st_ns, r_ns = cl.post("/v1/responses", {"model": MODEL_NAME, "previous_response_id": r_none["id"],
+                                            "input": follow_input, "store": False, "max_output_tokens": 1})
+    assert st_ns == 200, (st_ns, r_ns)
+    st_404, _ = cl.get(f"/v1/responses/{r_ns['id']}")
+    assert st_404 == 404, st_404
     for bad in ({"reasoning": "high"}, {"reasoning": {"effort": "turbo"}},
                 {"reasoning": {"effort": 42}}, {"chat_template_kwargs": 123},
                 {"max_output_tokens": 0}, {"max_output_tokens": -1}, {"max_output_tokens": "10"},
                 {"previous_response_id": 123}, {"instructions": 123},
                 {"include": "reasoning.encrypted_content"}, {"include": [123]},
-                {"metadata": "bad"}, {"text": "bad"}, {"text": {"format": "json_object"}}):
+                {"metadata": "bad"}, {"text": "bad"}, {"text": {"format": "json_object"}},
+                {"ignore_eos": "true"}):
         body = {"model": MODEL_NAME, "input": "hi", "max_output_tokens": 1}
         body.update(bad)
         st, r = cl.post("/v1/responses", body)
@@ -218,6 +237,52 @@ def check_compat(url):
             assert st == 400 and r["error"]["type"] == "invalid_request_error" and \
                 r["error"]["message"] == "chat_template_kwargs enable_thinking must be true or false", \
                 (path, kwargs, extra, st, r)
+
+    # chat_template_kwargs.reasoning_effort wins over output_config.effort, and chat_template_kwargs.enable_thinking=False
+    # suppresses output_config.effort (single-pass read_chat_options in anthropic_messages.cpp).
+    st, c_kw_low = cl.post("/v1/messages/count_tokens", {
+        "model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}],
+        "thinking": {"type": "adaptive"}, "output_config": {"effort": "max"},
+        "chat_template_kwargs": {"reasoning_effort": "low"},
+    })
+    assert st == 200 and c_kw_low["input_tokens"] == c_low["input_tokens"], (st, c_kw_low, c_low)
+    st, c_kw_off = cl.post("/v1/messages/count_tokens", {
+        "model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}],
+        "thinking": {"type": "adaptive"}, "output_config": {"effort": "max"},
+        "chat_template_kwargs": {"enable_thinking": False},
+    })
+    assert st == 200 and c_kw_off["input_tokens"] == counted["disabled"], (st, c_kw_off, counted)
+    # Invalid chat_template_kwargs still fails before output_config.effort validation.
+    st, err_prec = cl.post("/v1/messages", {
+        "model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1,
+        "thinking": {"type": "adaptive"}, "output_config": {"effort": "turbo"},
+        "chat_template_kwargs": {"enable_thinking": "no"},
+    })
+    assert st == 400 and err_prec["error"]["message"] == "chat_template_kwargs enable_thinking must be true or false", (
+        st, err_prec)
+
+    # Shared job_error classification preserves exact HTTP 400 status and wire payloads across Chat, Completions,
+    # Responses, and Anthropic Messages when the prompt exceeds context length.
+    overflow_text = "word " * 5000
+    st, r = cl.post("/v1/chat/completions", {"model": MODEL_NAME, "messages": [{"role": "user", "content": overflow_text}],
+                                             "max_tokens": 1})
+    assert st == 400 and r["error"]["type"] == "invalid_request_error" and r["error"]["param"] == "messages" and \
+        r["error"]["code"] == "context_length_exceeded" and \
+        "maximum context length is " in r["error"]["message"] and \
+        "your messages resulted in " in r["error"]["message"], (st, r)
+    st, r = cl.post("/v1/completions", {"model": MODEL_NAME, "prompt": overflow_text, "max_tokens": 1})
+    assert st == 400 and r["error"]["type"] == "invalid_request_error" and r["error"]["param"] == "prompt" and \
+        r["error"]["code"] == "context_length_exceeded" and \
+        "your prompt resulted in " in r["error"]["message"], (st, r)
+    st, r = cl.post("/v1/responses", {"model": MODEL_NAME, "input": overflow_text, "max_output_tokens": 1})
+    assert st == 400 and r["error"]["type"] == "invalid_request_error" and r["error"]["param"] == "input" and \
+        r["error"]["code"] == "context_length_exceeded" and \
+        r["error"]["message"].startswith("Your input exceeds the context window of this model: "), (st, r)
+    st, r = cl.post("/v1/messages", {"model": MODEL_NAME, "messages": [{"role": "user", "content": overflow_text}],
+                                     "max_tokens": 1})
+    assert st == 400 and r["type"] == "error" and r["error"]["type"] == "invalid_request_error" and \
+        r["error"]["message"].startswith("prompt is too long: ") and \
+        r["error"]["message"].endswith(" maximum"), (st, r)
 
     for bad in ({"thinking": "enabled"}, {"thinking": {"type": 123}},
                 {"output_config": {"effort": "turbo"}}, {"output_config": {"effort": 42}},

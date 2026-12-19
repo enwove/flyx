@@ -132,12 +132,15 @@ void stream_events(httplib::Response& res, const std::shared_ptr<Job>& job, std:
     if (rec) rec->see(ev);
     ending->ended = ending->ended || ev.kind == JobEvent::kDone || ev.kind == JobEvent::kError;
   };
-  // The client is gone: the job cancelled, its events read to the terminal one, the request logged.
+  // The client is gone: cancel the job; when request logging is on, drain to the terminal event so usage and timing
+  // are recorded before releasing the worker thread.
   auto abandon = [job, rec, ending, see] {
     job->cancel();
-    for (JobEvent ev; !ending->ended;)
-      if (job->next(&ev, 1000)) see(ev);
-    if (rec && !ending->logged) rec->finish();
+    if (rec) {
+      for (JobEvent ev; !ending->ended;)
+        if (job->next(&ev, 1000)) see(ev);
+      if (!ending->logged) rec->finish();
+    }
     ending->logged = true;
   };
   res.set_chunked_content_provider(

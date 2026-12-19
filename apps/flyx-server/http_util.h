@@ -45,11 +45,31 @@ inline std::string json_str(const ojson& j, const char* key) {
   return (it != j.end() && it->is_string()) ? it->get<std::string>() : std::string();
 }
 void send_json(httplib::Response& res, int status, const ojson& body);
+ojson openai_error_body(const std::string& msg, const char* type = "invalid_request_error",
+                        const ojson& param = nullptr, const ojson& code = nullptr);
+ojson anthropic_error_body(const std::string& msg, const char* type = "invalid_request_error");
 void send_openai_error(httplib::Response& res, int status, const std::string& msg,
                        const char* type = "invalid_request_error", const ojson& param = nullptr,
                        const ojson& code = nullptr);
 void send_anthropic_error(httplib::Response& res, int status, const std::string& msg,
                           const char* type = "invalid_request_error");
+
+// Shared classification of a terminal JobEvent error across OpenAI Chat, Responses, and Anthropic handlers:
+// each wire endpoint formats its own JSON envelope and wording from this classification.
+struct ClassifiedJobError {
+  enum class Kind {
+    kContextLength,   // 400: prompt longer than the loaded context (ev.prompt_tokens > 0)
+    kSuperseded,      // 409: replaced by a newer request for the same conversation
+    kInvalidRequest,  // 400: tools or schema no grammar can be made from
+    kUnavailable,     // 503: server stopped serving or queue wait expired
+    kServer,          // 500: internal server error
+  };
+  Kind kind = Kind::kServer;
+  int status = 500;
+  const char* openai_type = "server_error";
+  const char* anthropic_type = "api_error";
+};
+ClassifiedJobError classify_job_error(const JobEvent& ev);
 
 bool sse_data(httplib::DataSink& sink, const ojson& payload);
 bool sse_event(httplib::DataSink& sink, std::string_view event, const ojson& payload);
@@ -165,6 +185,15 @@ bool read_stop(const ojson& v, std::vector<std::string>* out, std::string* err);
 // (Anthropic's metadata.user_id is not read: it names a user, who can hold many conversations at once.)
 inline constexpr size_t kMaxSessionValue = 512;
 std::string session_key(const httplib::Request& req, const ojson* body);
+
+// Conversation identity used by the replacement rule (docs/server.md, Session affinity): each API keeps its own
+// namespace prefix so opaque client ids cannot collide across protocols.
+enum class ConversationScope {
+  kChat,       // /v1/chat/completions: "chat:" + session_key
+  kResponses,  // /v1/responses: "responses:" + thread-id header
+  kMessages,   // /v1/messages: "messages:" + len(session) + ":" + x-claude-code-session-id + x-claude-code-agent-id
+};
+std::string conversation_id(const httplib::Request& req, std::string_view session_key, ConversationScope scope);
 
 // How a request's documents are read for the model served now: a scanned PDF page as its image where it reads images.
 document::Options document_options(Server* s);

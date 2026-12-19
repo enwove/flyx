@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <initializer_list>
 
-#include "apps/common/chat_options.h"
 #include "apps/flyx-server/server.h"
 #include "core/render/chat_json.h"
 
@@ -23,34 +22,24 @@ void conflict(httplib::Response& res) {
   send_anthropic_error(res, 409, kSupersededMessage, "conflict_error");
 }
 
-ojson error_body(const char* type, const std::string& msg) {
-  return {{"type", "error"}, {"error", {{"type", type}, {"message", msg}}}};
-}
-
 // A job's error and its status: a prompt longer than the context is the request's (400, worded as the Messages API
 // words it: clients look for "prompt is too long" to compact the conversation), as tools or a schema no grammar can
 // be made from are (400); one the server stopped serving before it ran is to be sent again (503); any other is the
 // server's (500).
 int job_error(const JobEvent& ev, ojson* body) {
-  if (ev.superseded) {
-    *body = error_body("conflict_error", kSupersededMessage);
-    return 409;
+  const ClassifiedJobError c = classify_job_error(ev);
+  if (c.kind == ClassifiedJobError::Kind::kSuperseded) {
+    *body = anthropic_error_body(kSupersededMessage, c.anthropic_type);
+    return c.status;
   }
-  if (ev.prompt_tokens > 0) {
-    *body = error_body("invalid_request_error", "prompt is too long: " + std::to_string(ev.prompt_tokens) +
-                                                    " tokens > " + std::to_string(ev.prompt_limit) + " maximum");
-    return 400;
+  if (c.kind == ClassifiedJobError::Kind::kContextLength) {
+    *body = anthropic_error_body("prompt is too long: " + std::to_string(ev.prompt_tokens) + " tokens > " +
+                                     std::to_string(ev.prompt_limit) + " maximum",
+                                 c.anthropic_type);
+    return c.status;
   }
-  if (ev.invalid_request) {
-    *body = error_body("invalid_request_error", ev.text);
-    return 400;
-  }
-  if (ev.unavailable) {
-    *body = error_body("overloaded_error", ev.text);
-    return 503;
-  }
-  *body = error_body("api_error", ev.text);
-  return 500;
+  *body = anthropic_error_body(ev.text, c.anthropic_type);
+  return c.status;
 }
 
 void send_job_error(httplib::Response& res, const JobEvent& ev) {
@@ -133,15 +122,10 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
     // say what a request that names nothing gets.
     request_kwargs["enable_thinking"] = false;
   }
-  // Whether the reply thinks, as read_chat_options will resolve it below: the server's defaults (--no-think,
-  // --chat-template-kwargs), this request's thinking, its own chat_template_kwargs, which are checked first (an
-  // enable_thinking that is not a boolean is the request's fault, as read_chat_options says).
-  ojson asked = request_kwargs;
-  if (const auto kw = body.find("chat_template_kwargs"); kw != body.end() && !kw->is_null()) {
-    if (!apps::valid_chat_kwargs(*kw, err)) return *err = "chat_template_kwargs " + *err, false;
-    asked.update(*kw);
-  }
-  const bool thinking_off = !apps::resolve_chat_options(s->cfg.chat_defaults, asked).enable_thinking;
+  // Validate chat_template_kwargs and resolve chat options once: the server's defaults (--no-think,
+  // --chat-template-kwargs), this request's thinking, and its own chat_template_kwargs.
+  if (!read_chat_options(body, s->cfg.chat_defaults, request_kwargs, &in->chat_options, err)) return false;
+  const bool thinking_off = !in->chat_options.enable_thinking;
   // "enabled" asks for thinking, which a format without any cannot give (render_request refuses it before anything
   // streams), unless chat_template_kwargs turn thinking off; "adaptive" leaves it to the model (Claude Code sends it
   // with every request) and "disabled" asks for none, so both are taken whatever the format.
@@ -153,11 +137,11 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
       if (effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max")
         return *err = "output_config.effort must be low, medium, high, xhigh, or max", false;
       // The effort of the thinking: none to give it with thinking off (a template that reads an effort, Inkling-2's,
-      // would take it for thinking on).
-      if (!thinking_off) request_kwargs["reasoning_effort"] = effort;
+      // would take it for thinking on). An explicit chat_template_kwargs.reasoning_effort still wins over effort.
+      if (!thinking_off && !request_kwargs.contains("reasoning_effort"))
+        in->chat_options.kwargs["reasoning_effort"] = effort;
     }
   }
-  if (!read_chat_options(body, s->cfg.chat_defaults, request_kwargs, &in->chat_options, err)) return false;
   if (!read_optional_token_limit(body, "max_tokens", true, &in->gen.prefill_only, &in->gen.max_new_tokens, err))
     return false;
   if (body.contains("stop_sequences") && !read_stop(body["stop_sequences"], &in->gen.stop, err)) return false;
@@ -176,12 +160,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
   Request in;
   in.label = "messages";
   in.session_key = session_key(req, &body);
-  const std::string session = req.get_header_value("x-claude-code-session-id");
-  if (!session.empty()) {
-    // The length separates the two opaque values even if either contains a delimiter.
-    in.conversation_id = "messages:" + std::to_string(session.size()) + ":" + session +
-                         req.get_header_value("x-claude-code-agent-id");
-  }
+  in.conversation_id = conversation_id(req, in.session_key, ConversationScope::kMessages);
   std::string err;
   if (!read_request(s, body, &in, &err)) return send_anthropic_error(res, 400, err);
   bool stream = false;
@@ -344,7 +323,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
             // A superseded live stream ends with the normal message_delta + message_stop terminal sequence
             // (not an SSE error event) so Anthropic SDK clients do not auto-retry the replaced request.
             if (r.usage.finish_reason == FLYX_FINISH_CANCEL && !ev.superseded) {
-              event("error", error_body("overloaded_error", "request cancelled"));
+              event("error", anthropic_error_body("request cancelled", "overloaded_error"));
               return true;
             }
             ok = close() &&

@@ -30,23 +30,25 @@ namespace {
 // A job's error (code, message) and its status: a prompt longer than the context is the request's (400,
 // context_length_exceeded, as clients look for), as tools or a schema no grammar can be made from are (400); one the
 // server stopped serving before it ran is to be sent again (503); any other is the server's (500).
-int job_error(const JobEvent& ev, std::string* code, std::string* msg) {
-  if (ev.prompt_tokens > 0) {
+int job_error(const JobEvent& ev, std::string* code, std::string* msg, const char** type = nullptr) {
+  const ClassifiedJobError c = classify_job_error(ev);
+  if (type) *type = c.openai_type;
+  if (c.kind == ClassifiedJobError::Kind::kContextLength) {
     *code = "context_length_exceeded";
     *msg = "Your input exceeds the context window of this model: " + std::to_string(ev.prompt_tokens) +
            " tokens, at most " + std::to_string(ev.prompt_limit) + ". Please adjust your input and try again.";
-    return 400;
+    return c.status;
   }
-  *code = ev.invalid_request ? "invalid_request_error" : "server_error";
+  *code = c.openai_type;
   *msg = ev.text;
-  return ev.invalid_request ? 400 : ev.unavailable ? 503 : 500;
+  return c.status;
 }
 
 void send_job_error(httplib::Response& res, const JobEvent& ev) {
   std::string code, msg;
-  const int status = job_error(ev, &code, &msg);
-  send_openai_error(res, status, msg, status == 400 ? "invalid_request_error" : "server_error",
-                    ev.prompt_tokens > 0 ? ojson("input") : ojson(nullptr), code);
+  const char* type = nullptr;
+  const int status = job_error(ev, &code, &msg, &type);
+  send_openai_error(res, status, msg, type, ev.prompt_tokens > 0 ? ojson("input") : ojson(nullptr), code);
 }
 
 // A job a newer request for its conversation replaced while it waited in the queue ends as one replaced while it ran
@@ -210,12 +212,12 @@ class Output {
 };
 
 // The finished response: status, output items and usage.
-ojson finished(ojson r, const Output& out, const GenerateResult& g, const Scheduler& sched) {
+ojson finished(ojson r, Output&& out, const GenerateResult& g, const Scheduler& sched) {
   const bool complete = g.usage.finish_reason == FLYX_FINISH_STOP;
   r["status"] = complete ? "completed" : "incomplete";
   if (complete) r["completed_at"] = unix_now();
   if (g.usage.finish_reason == FLYX_FINISH_LENGTH) r["incomplete_details"] = {{"reason", "max_output_tokens"}};
-  r["output"] = out.items;
+  r["output"] = std::move(out.items);
   const int produced = output_tokens(g.usage, g.stop_token);
   const int thinking = out.thinking.empty() ? 0 : std::min(produced, sched.count_text_tokens(out.thinking));
   r["usage"] = with_capped_images(
@@ -310,20 +312,29 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
   ojson wrapped;
   if (supplied->is_string()) wrapped = ojson::array({{{"type", "message"}, {"role", "user"}, {"content", *supplied}}});
   ojson& input = supplied->is_array() ? *supplied : wrapped;
+  // Borrow input items into the combined array without deep-copying, then move them back so body stays intact for
+  // the request log and ResponseStore persistence.
+  const size_t history_size = items.size();
   if (!previous.empty()) {
-    for (const auto& i : input) items.push_back(i);
+    auto& combined = items.get_ref<ojson::array_t&>();
+    combined.reserve(history_size + input.size());
+    for (auto& i : input) combined.push_back(std::move(i));
   }
 
   Request in;
   in.label = "responses";
   in.session_key = session_key(req, &body);
-  const std::string thread = req.get_header_value("thread-id");
-  if (!thread.empty()) in.conversation_id = "responses:" + thread;
+  in.conversation_id = conversation_id(req, in.session_key, ConversationScope::kResponses);
   in.join_leading_system = true;
   ResponsesNamespaces namespaces;
   if (!messages_from_responses(instructions, previous.empty() ? input : items, &in.messages, &err,
                                document_options(s)))
     return send_openai_error(res, 400, err);
+  if (!previous.empty()) {
+    auto& combined = items.get_ref<ojson::array_t&>();
+    for (size_t k = 0; k < input.size(); ++k) input[k] = std::move(combined[history_size + k]);
+    items = ojson();  // release copied history items before admission wait
+  }
   if (body.contains("tools") && !tools_from_responses(body["tools"], &in.tools, &err, &namespaces))
     return send_openai_error(res, 400, err);
   if (!rules_from_responses(body, in.tools, &in.rules, &err, namespaces)) return send_openai_error(res, 400, err);
@@ -344,6 +355,7 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
   if (!read_optional_token_limit(body, "max_output_tokens", false, nullptr, &in.gen.max_new_tokens, &err))
     return send_openai_error(res, 400, err);
   if (body.contains("stop") && !read_stop(body["stop"], &in.gen.stop, &err)) return send_openai_error(res, 400, err);
+  if (!read_ignore_eos(body, &in, &err)) return send_openai_error(res, 400, err);
 
   bool encrypted = false;
   if (const auto inc = body.find("include"); inc != body.end() && !inc->is_null()) {
@@ -399,8 +411,8 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
 
   std::shared_ptr<Scheduler> sched = ad.served.sched;
   // The request log has read the original body. Only a persisted response still needs its own input.
-  auto keep_it = [store, previous, input = keep ? std::move(input) : ojson(nullptr)](const ojson& done) mutable {
-    if (input.is_array()) store->put({done, stored_input(std::move(input)), previous});
+  auto store_response = [store, previous, input = keep ? std::move(input) : ojson(nullptr)](ojson done) mutable {
+    if (input.is_array()) store->put({std::move(done), stored_input(std::move(input)), previous});
   };
 
   if (!stream) {
@@ -413,12 +425,15 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
     superseded_as_cancelled(&end);
     if (end.kind == JobEvent::kError) return send_job_error(res, end);
     out.close(end.result.usage.finish_reason == FLYX_FINISH_STOP);
-    ojson done = finished(std::move(r), out, end.result, *sched);
-    keep_it(done);
-    return send_json(res, 200, done);
+    ojson done = finished(std::move(r), std::move(out), end.result, *sched);
+    // send_json fills res.body in memory before the handler returns, so store_response still runs before any wire
+    // bytes are sent while moving `done` without a deep copy.
+    send_json(res, 200, done);
+    if (keep) store_response(std::move(done));
+    return;
   }
 
-  auto write_stream = [r = std::move(r), encrypted, sched, keep_it = std::move(keep_it),
+  auto write_stream = [r = std::move(r), encrypted, keep, sched, store_response = std::move(store_response),
                        namespaces = std::move(namespaces)](httplib::DataSink& sink, auto& next) mutable {
     int seq = 0;
     auto write = [&](const std::string& type, const ojson& payload) {
@@ -464,20 +479,24 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
         ok = out.call(ev.call);
       } else if (ev.kind == JobEvent::kError) {
         out.close(false);
-        ojson failed = r;
+        ojson failed = std::move(r);
         failed["status"] = "failed";
         std::string code, msg;
         job_error(ev, &code, &msg);
         failed["error"] = {{"code", code}, {"message", msg}};
-        failed["output"] = out.items;
-        write("response.failed", {{"response", failed}});
+        failed["output"] = std::move(out.items);
+        write("response.failed", {{"response", std::move(failed)}});
         return true;
       } else {
         const bool complete = ev.result.usage.finish_reason == FLYX_FINISH_STOP;
         ok = out.close(complete);
-        ojson done = finished(r, out, ev.result, *sched);
-        keep_it(done);
-        if (ok) write(complete ? "response.completed" : "response.incomplete", {{"response", done}});
+        ojson done = finished(std::move(r), std::move(out), ev.result, *sched);
+        if (ok) {
+          if (keep) store_response(done);
+          write(complete ? "response.completed" : "response.incomplete", {{"response", std::move(done)}});
+        } else if (keep) {
+          store_response(std::move(done));
+        }
         return true;
       }
     }

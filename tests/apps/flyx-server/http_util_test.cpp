@@ -806,6 +806,94 @@ void test_gzip_embedded() {
   check(!gunzip_embedded(kHelloGz, 10, 20, &out), "gunzip_embedded rejects truncated stream");
 }
 
+void test_classify_job_error() {
+  using K = ClassifiedJobError::Kind;
+  {
+    flyx::JobEvent ev{flyx::JobEvent::kError, "too long", {}, {}, 0};
+    ev.prompt_tokens = 5000;
+    ev.prompt_limit = 4096;
+    const auto c = classify_job_error(ev);
+    check(c.kind == K::kContextLength && c.status == 400 && std::string(c.openai_type) == "invalid_request_error" &&
+              std::string(c.anthropic_type) == "invalid_request_error",
+          "classify_job_error maps prompt_tokens > 0 to 400 kContextLength");
+  }
+  {
+    flyx::JobEvent ev{flyx::JobEvent::kError, "cancelled", {}, {}, 0};
+    ev.superseded = true;
+    const auto c = classify_job_error(ev);
+    check(c.kind == K::kSuperseded && c.status == 409 && std::string(c.openai_type) == "conflict_error" &&
+              std::string(c.anthropic_type) == "conflict_error",
+          "classify_job_error maps superseded to 409 kSuperseded");
+    // Superseded takes precedence over unavailable (e.g. closing while superseded in queue).
+    ev.unavailable = true;
+    const auto both = classify_job_error(ev);
+    check(both.kind == K::kSuperseded && both.status == 409,
+          "classify_job_error prioritizes superseded over unavailable");
+  }
+  {
+    flyx::JobEvent ev{flyx::JobEvent::kError, "bad schema", {}, {}, 0};
+    ev.invalid_request = true;
+    const auto c = classify_job_error(ev);
+    check(c.kind == K::kInvalidRequest && c.status == 400 && std::string(c.openai_type) == "invalid_request_error" &&
+              std::string(c.anthropic_type) == "invalid_request_error",
+          "classify_job_error maps invalid_request to 400 kInvalidRequest");
+  }
+  {
+    flyx::JobEvent ev{flyx::JobEvent::kError, "server shutting down", {}, {}, 0};
+    ev.unavailable = true;
+    const auto c = classify_job_error(ev);
+    check(c.kind == K::kUnavailable && c.status == 503 && std::string(c.openai_type) == "server_error" &&
+              std::string(c.anthropic_type) == "overloaded_error",
+          "classify_job_error maps unavailable to 503 kUnavailable");
+  }
+  {
+    flyx::JobEvent ev{flyx::JobEvent::kError, "unexpected", {}, {}, 0};
+    const auto c = classify_job_error(ev);
+    check(c.kind == K::kServer && c.status == 500 && std::string(c.openai_type) == "server_error" &&
+              std::string(c.anthropic_type) == "api_error",
+          "classify_job_error falls back to 500 kServer");
+  }
+  const flyx::ojson oa = openai_error_body("bad", "invalid_request_error", "messages", "context_length_exceeded");
+  check(oa == flyx::ojson{{"error",
+                           {{"message", "bad"},
+                            {"type", "invalid_request_error"},
+                            {"param", "messages"},
+                            {"code", "context_length_exceeded"}}}},
+        "openai_error_body formats OpenAI wire envelope");
+  const flyx::ojson an = anthropic_error_body("busy", "overloaded_error");
+  check(an == flyx::ojson{{"type", "error"}, {"error", {{"type", "overloaded_error"}, {"message", "busy"}}}},
+        "anthropic_error_body formats Anthropic wire envelope");
+}
+
+void test_conversation_id() {
+  httplib::Request empty;
+  check(conversation_id(empty, "", ConversationScope::kChat).empty(), "chat conversation_id empty without session_key");
+  check(conversation_id(empty, "abc123", ConversationScope::kChat) == "chat:abc123",
+        "chat conversation_id prefixes session_key");
+  check(conversation_id(empty, "abc123", ConversationScope::kResponses).empty(),
+        "responses conversation_id ignores session_key when thread-id is absent");
+  httplib::Request resp_req;
+  resp_req.set_header("thread-id", "messages:1:s");
+  check(conversation_id(resp_req, "abc123", ConversationScope::kResponses) == "responses:messages:1:s",
+        "responses conversation_id prefixes thread-id without colliding with messages scope");
+
+  httplib::Request msg_no_sess;
+  msg_no_sess.set_header("x-claude-code-agent-id", "worker");
+  msg_no_sess.set_header("x-flyx-session-id", "abc123");
+  check(conversation_id(msg_no_sess, "abc123", ConversationScope::kMessages).empty(),
+        "messages conversation_id requires x-claude-code-session-id");
+
+  httplib::Request msg_a, msg_b;
+  msg_a.set_header("x-claude-code-session-id", "one:two");
+  msg_a.set_header("x-claude-code-agent-id", "three");
+  msg_b.set_header("x-claude-code-session-id", "one");
+  msg_b.set_header("x-claude-code-agent-id", "two:three");
+  const std::string id_a = conversation_id(msg_a, "", ConversationScope::kMessages);
+  const std::string id_b = conversation_id(msg_b, "", ConversationScope::kMessages);
+  check(id_a == "messages:7:one:twothree" && id_b == "messages:3:onetwo:three" && id_a != id_b,
+        "messages conversation_id length-separates opaque session and agent ids");
+}
+
 }  // namespace
 
 int main() {
@@ -822,5 +910,7 @@ int main() {
   test_read_ignore_eos();
   test_append_json_string();
   test_gzip_embedded();
+  test_classify_job_error();
+  test_conversation_id();
   return flyx::test::finish("http_util_test");
 }

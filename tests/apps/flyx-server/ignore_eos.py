@@ -24,6 +24,11 @@ def chat(content, **extra):
                  "chat_template_kwargs": {"enable_thinking": False}, "temperature": 0, "max_tokens": LIMIT}, **extra)
 
 
+def responses(content, **extra):
+    return dict({"model": MODEL, "input": content, "reasoning": {"effort": "none"},
+                 "temperature": 0, "max_output_tokens": LIMIT}, **extra)
+
+
 def streamed_messages(client, body):
     text, usage, stop = "", {}, None
     for name, data in client.stream("/v1/messages", dict(body, stream=True)):
@@ -35,10 +40,21 @@ def streamed_messages(client, body):
     return text, usage, stop
 
 
+def streamed_responses(client, body):
+    text, done = "", None
+    for name, data in client.stream("/v1/responses", dict(body, stream=True)):
+        assert name != "http_error", data
+        if data["type"] == "response.output_text.delta":
+            text += data["delta"]
+        elif data["type"] in ("response.completed", "response.incomplete"):
+            done = data["response"]
+    return text, done
+
+
 def check(url):
     client = Client(url, None)
     for path, body in (("/v1/messages", messages("hi")), ("/v1/chat/completions", chat("hi")),
-                       ("/v1/messages/count_tokens", messages("hi"))):
+                       ("/v1/responses", responses("hi")), ("/v1/messages/count_tokens", messages("hi"))):
         for bad in ("true", 1, [], {}):
             status, err = client.post(path, dict(body, ignore_eos=bad))
             text = str(err)
@@ -58,6 +74,15 @@ def check(url):
         choice = r["choices"][0]
         assert status == 200 and choice["finish_reason"] == "length", r
         assert r["usage"]["completion_tokens"] == LIMIT, r
+        status, r = client.post("/v1/responses", responses(content, ignore_eos=True))
+        assert status == 200 and r["status"] == "incomplete" and \
+            r["incomplete_details"] == {"reason": "max_output_tokens"} and \
+            r["usage"]["output_tokens"] == LIMIT, r
+        r_text, r_done = streamed_responses(client, responses(content, ignore_eos=True))
+        assert r_done and r_done["status"] == "incomplete" and r_done["usage"]["output_tokens"] == LIMIT, r_done
+        want_text = "".join(p.get("text", "") for item in r["output"] if item["type"] == "message"
+                            for p in item.get("content", []))
+        assert r_text == want_text, "streamed and whole responses replies agree"
     print("ok ignore_eos runs every reply to max_tokens", flush=True)
 
 

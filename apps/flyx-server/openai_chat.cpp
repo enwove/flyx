@@ -10,10 +10,6 @@
 namespace flyx::server {
 namespace {
 
-ojson error_body(const std::string& msg, const char* type, const ojson& param = nullptr, const ojson& code = nullptr) {
-  return {{"error", {{"message", msg}, {"type", type}, {"param", param}, {"code", code}}}};
-}
-
 std::string make_sse_prefix(const std::string& id, std::string_view object_type, long long created,
                             const std::string& model, std::string_view choices_tail) {
   std::string out = "data: {\"id\":";
@@ -31,17 +27,17 @@ std::string make_sse_prefix(const std::string& id, std::string_view object_type,
 // the server's (500).
 // `what` is what the prompt came in ("messages", "prompt").
 int job_error(const JobEvent& ev, const char* what, ojson* body) {
-  if (ev.prompt_tokens > 0) {
-    *body = error_body("This model's maximum context length is " + std::to_string(ev.prompt_limit) +
-                           " tokens. However, your " + what + " resulted in " + std::to_string(ev.prompt_tokens) +
-                           " tokens. Please reduce the length of the " + what + ".",
-                       "invalid_request_error", what, "context_length_exceeded");
-    return 400;
+  const ClassifiedJobError c = classify_job_error(ev);
+  if (c.kind == ClassifiedJobError::Kind::kContextLength) {
+    *body = openai_error_body("This model's maximum context length is " + std::to_string(ev.prompt_limit) +
+                                  " tokens. However, your " + what + " resulted in " +
+                                  std::to_string(ev.prompt_tokens) + " tokens. Please reduce the length of the " +
+                                  what + ".",
+                              c.openai_type, what, "context_length_exceeded");
+    return c.status;
   }
-  if (ev.superseded) return *body = error_body(ev.text, "conflict_error"), 409;
-  if (ev.invalid_request) return *body = error_body(ev.text, "invalid_request_error"), 400;
-  *body = error_body(ev.text, "server_error");
-  return ev.unavailable ? 503 : 500;
+  *body = openai_error_body(ev.text, c.openai_type);
+  return c.status;
 }
 
 void send_job_error(httplib::Response& res, const JobEvent& ev, const char* what) {
@@ -148,7 +144,7 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
   in.session_key = session_key(req, &body);
   // A named session is the conversation for the replacement rule too: two clients of one text are two
   // conversations once each names its own (docs/server.md, Session affinity).
-  if (!in.session_key.empty()) in.conversation_id = "chat:" + in.session_key;
+  in.conversation_id = conversation_id(req, in.session_key, ConversationScope::kChat);
   std::string err;
   bool stream = false, include_usage = false;
   if (!body.contains("messages") ||

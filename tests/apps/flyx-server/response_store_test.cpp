@@ -1,6 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Responses retained for continuation: DELETE, FIFO eviction and the serialized byte budget.
+#include <climits>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 
 #include "apps/flyx-server/response_store.h"
 
@@ -70,5 +74,88 @@ int main() {
   cyclic.put(entry("p", "q"));  // replace creates a cycle p -> q -> p
   check(!cyclic.conversation("q", &items, &missing) && !missing.empty(),
         "a cycle in previous_response_id terminates instead of looping");
+
+  // Fast recursive JSON byte estimator matches compact dump().size() without string allocations.
+  auto check_exact_size = [&](const ResponseStore::Json& j, const char* what) {
+    bool valid = false;
+    const size_t est = ResponseStore::estimate_json_bytes(j, &valid);
+    const size_t want = j.dump().size();
+    check(valid && est == want, what);
+  };
+  check_exact_size(nullptr, "estimate null");
+  check_exact_size(true, "estimate true");
+  check_exact_size(false, "estimate false");
+  for (int64_t v : {int64_t(0), int64_t(1), int64_t(-1), int64_t(42), int64_t(-9876543210LL),
+                    std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()})
+    check_exact_size(ResponseStore::Json(v), "estimate int64");
+  for (uint64_t v : {uint64_t(0), uint64_t(9999999999999ULL), std::numeric_limits<uint64_t>::max()})
+    check_exact_size(ResponseStore::Json(v), "estimate uint64");
+  for (double v : {0.0, -0.0, 1.0, -42.0, 0.6, 0.7, double(0.7f), -123.456,
+                   std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+                   -std::numeric_limits<double>::infinity()})
+    check_exact_size(ResponseStore::Json(v), "estimate double");
+  {
+    // Scientific-notation doubles stay strictly bounded near dump().size().
+    for (double v : {1e20, -1e20, 1e-10, 1.23456789e-30}) {
+      bool valid = false;
+      const ResponseStore::Json j(v);
+      const size_t est = ResponseStore::estimate_json_bytes(j, &valid);
+      const size_t want = j.dump().size();
+      const size_t diff = est > want ? est - want : want - est;
+      check(valid && diff <= 4, "estimate scientific double bounded");
+    }
+  }
+  {
+    std::string all_ascii;
+    for (int b = 0; b < 128; ++b) {
+      check_exact_size(ResponseStore::Json(std::string(1, static_cast<char>(b))), "estimate single ASCII byte");
+      all_ascii.push_back(static_cast<char>(b));
+    }
+    check_exact_size(ResponseStore::Json(all_ascii), "estimate all ASCII 0..127");
+  }
+  check_exact_size(ResponseStore::Json(""), "estimate empty string");
+  check_exact_size(ResponseStore::Json("UTF-8: caf\xc3\xa9 \xe4\xb8\xad\xe6\x96\x87 \xf0\x9f\x9a\x80"),
+                   "estimate valid multibyte UTF-8");
+  check_exact_size(ResponseStore::Json::array(), "estimate empty array");
+  check_exact_size(ResponseStore::Json::object(), "estimate empty object");
+  {
+    const ResponseStore::Json nested = {
+        {"id", "resp_123"},
+        {"temperature", 0.7},
+        {"top_p", 1.0},
+        {"store", true},
+        {"error", nullptr},
+        {"output", ResponseStore::Json::array({{{"type", "message"},
+                                                {"content", ResponseStore::Json::array({{{"type", "output_text"},
+                                                                                         {"text", "hi \"there\"\n\t\\ \x01 \xf0\x9f\x9a\x80"}}})}}})},
+        {"usage", {{"input_tokens", 12}, {"output_tokens", 34}, {"total_tokens", 46}}},
+    };
+    check_exact_size(nested, "estimate nested Responses payload");
+  }
+  // Invalid UTF-8 in values or keys is flagged so put() normalizes via replacement.
+  for (const std::string& bad : {std::string("\x80"), std::string("\xc0\xaf"), std::string("\xe2\x82"),
+                                 std::string("\xed\xa0\x80"), std::string("\xf4\x90\x80\x80")}) {
+    bool valid = true;
+    const size_t est = ResponseStore::estimate_json_bytes(ResponseStore::Json(bad), &valid);
+    check(!valid && est == 0, "invalid UTF-8 string value flagged");
+    ResponseStore::Json obj = ResponseStore::Json::object();
+    obj[bad] = 1;
+    valid = true;
+    const size_t key_est = ResponseStore::estimate_json_bytes(obj, &valid);
+    check(!valid && key_est == 0, "invalid UTF-8 object key flagged");
+  }
+  {
+    // Nested invalid UTF-8 object key normalizes cleanly inside ResponseStore::put().
+    auto bad_key = entry("k");
+    ResponseStore::Json meta = ResponseStore::Json::object();
+    meta[std::string("k\xe2\x82")] = "v";
+    bad_key.response["metadata"] = std::move(meta);
+    const std::string wire = bad_key.response.dump(-1, ' ', false, ResponseStore::Json::error_handler_t::replace);
+    const auto want = ResponseStore::Json::parse(wire);
+    ResponseStore key_store(bad_key.input.dump().size() + wire.size());
+    key_store.put(std::move(bad_key));
+    const auto got = key_store.get("k");
+    check(got && got->response == want, "invalid UTF-8 object key normalized identically to HTTP wire JSON");
+  }
   return failures ? 1 : 0;
 }

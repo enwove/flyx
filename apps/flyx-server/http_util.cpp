@@ -55,13 +55,30 @@ void send_json(httplib::Response& res, int status, const ojson& body) {
   res.set_content(dump_json(body), "application/json");
 }
 
+ojson openai_error_body(const std::string& msg, const char* type, const ojson& param, const ojson& code) {
+  return {{"error", {{"message", msg}, {"type", type}, {"param", param}, {"code", code}}}};
+}
+
+ojson anthropic_error_body(const std::string& msg, const char* type) {
+  return {{"type", "error"}, {"error", {{"type", type}, {"message", msg}}}};
+}
+
 void send_openai_error(httplib::Response& res, int status, const std::string& msg, const char* type, const ojson& param,
                        const ojson& code) {
-  send_json(res, status, {{"error", {{"message", msg}, {"type", type}, {"param", param}, {"code", code}}}});
+  send_json(res, status, openai_error_body(msg, type, param, code));
 }
 
 void send_anthropic_error(httplib::Response& res, int status, const std::string& msg, const char* type) {
-  send_json(res, status, {{"type", "error"}, {"error", {{"type", type}, {"message", msg}}}});
+  send_json(res, status, anthropic_error_body(msg, type));
+}
+
+ClassifiedJobError classify_job_error(const JobEvent& ev) {
+  using K = ClassifiedJobError::Kind;
+  if (ev.prompt_tokens > 0) return {K::kContextLength, 400, "invalid_request_error", "invalid_request_error"};
+  if (ev.superseded) return {K::kSuperseded, 409, "conflict_error", "conflict_error"};
+  if (ev.invalid_request) return {K::kInvalidRequest, 400, "invalid_request_error", "invalid_request_error"};
+  if (ev.unavailable) return {K::kUnavailable, 503, "server_error", "overloaded_error"};
+  return {K::kServer, 500, "server_error", "api_error"};
 }
 
 bool sse_data(httplib::DataSink& sink, const ojson& payload) {
@@ -391,6 +408,31 @@ std::string session_key(const httplib::Request& req, const ojson* body) {
                              std::to_string(agent.size()) + ":" + agent;
   h.update(framed.data(), framed.size());
   return h.hex().substr(0, 32);
+}
+
+std::string conversation_id(const httplib::Request& req, std::string_view session_key, ConversationScope scope) {
+  switch (scope) {
+    case ConversationScope::kChat: {
+      if (session_key.empty()) return {};
+      std::string out;
+      out.reserve(5 + session_key.size());
+      out.append("chat:", 5);
+      out.append(session_key);
+      return out;
+    }
+    case ConversationScope::kResponses: {
+      const std::string thread = req.get_header_value("thread-id");
+      return thread.empty() ? std::string{} : "responses:" + thread;
+    }
+    case ConversationScope::kMessages: {
+      const std::string session = req.get_header_value("x-claude-code-session-id");
+      if (session.empty()) return {};
+      // The length separates the two opaque values even if either contains a delimiter.
+      return "messages:" + std::to_string(session.size()) + ":" + session +
+             req.get_header_value("x-claude-code-agent-id");
+    }
+  }
+  return {};
 }
 
 std::string cors_origin_of(std::string_view value) {
@@ -1042,6 +1084,7 @@ JobEvent collect_events(const std::shared_ptr<Job>& job, const httplib::Request&
   using Clock = std::chrono::steady_clock;
   constexpr auto interval = std::chrono::milliseconds(500);
   auto check_at = Clock::now() + interval;
+  bool cancelled = false;
   JobEvent ev;
   while (true) {
     if (job->next(&ev, static_cast<int>(interval.count()))) {
@@ -1052,13 +1095,15 @@ JobEvent collect_events(const std::shared_ptr<Job>& job, const httplib::Request&
       }
       consume(ev);
     }
-    const auto now = Clock::now();
-    if (now >= check_at) {
-      if (req.is_connection_closed()) {
-        job->cancel();
-        check_at = Clock::time_point::max();  // drain the terminal event without cancelling again
-      } else {
-        check_at = now + interval;
+    if (!cancelled) {
+      const auto now = Clock::now();
+      if (now >= check_at) {
+        if (req.is_connection_closed && req.is_connection_closed()) {
+          job->cancel();
+          cancelled = true;  // drain the terminal event without polling or cancelling again
+        } else {
+          check_at = now + interval;
+        }
       }
     }
   }
