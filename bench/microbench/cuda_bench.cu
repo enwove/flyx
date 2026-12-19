@@ -454,7 +454,10 @@ void bench_moe_prefill(int argc, char** argv) {
   KernelOptions options = g_bench_opts;
   options.moe_mmq = kernel == "mmq";
   options.moe_nvfp4 = kernel == "fp4" ? 2 : kernel == "mmq" ? 1 : 0;  // NVFP4: FP4 or bf16 inputs, or the 16-row
-  const Launch launch{st, nullptr, &options};
+  // A prompt pass's launch scratch (its zero-between-launches counters: the experts' tile queue), the rest unused.
+  const size_t scratch_size = scratch_bytes(16, int(std::max(H, I)));
+  const Scratch scratch = scratch_in(mem.alloc<uint8_t>(scratch_size), scratch_size, 16, int(std::max(H, I)));
+  const Launch launch{st, &scratch, &options};
   auto hash_of = [&](const float* p, size_t n) {
     std::vector<float> host(n);
     CK(cudaMemcpy(host.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));

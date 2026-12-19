@@ -68,6 +68,7 @@ struct TileMeta {
   int e;                  // the expert (MACT's)
   int nb;                 // the task's rows
   int n0;                 // the tile's first output column
+  int live;               // 0: the block's tiles are done (the consumers stop)
 };
 
 template <int TERMS, int M_ROWS>
@@ -97,6 +98,7 @@ struct Smem {
   TileMeta<M_ROWS> meta[2];
   int total_tiles;  // the live (task, column tile) pairs of the launch
   int n_tiles;      // the column tiles of a task
+  int claim[2];     // the tile the producer took for meta[b]
 };
 static_assert(Smem<2, 128>::kEpiWarpBytes % 16 == 0 && Smem<2, 64>::kEpiWarpBytes % 16 == 0);
 static_assert((Smem<2, 128>::kEpiH * 2) % 16 == 0 && (Smem<2, 64>::kEpiH * 2) % 16 == 0);
@@ -160,6 +162,15 @@ __device__ __forceinline__ int ring_stage(int it, int ktiles, int kt) {
 template <int kStages>
 __device__ __forceinline__ uint32_t ring_phase(int it, int ktiles, int kt) {
   return ((uint32_t(it) * uint32_t(ktiles) + uint32_t(kt)) / uint32_t(kStages)) & 1u;
+}
+// A block's last claim of queue (k_moe_w4a4_tiles) made: the last block of the grid zeroes the queue.  Its claims
+// come before its count (the fence), so the last block's stores follow every claim of the grid.
+__device__ __forceinline__ void queue_done(int* queue) {
+  __threadfence();
+  if (atomicAdd(&queue[1], 1) == int(gridDim.x) - 1) {
+    atomicExch(&queue[0], 0);
+    atomicExch(&queue[1], 0);
+  }
 }
 __device__ __forceinline__ void mbar_arrive_copies(uint64_t* b) {
   asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(saddr_u32(b)) : "memory");
@@ -259,7 +270,12 @@ __global__ void __launch_bounds__(128) k_moe_quant_a4(const float* x, int ldx, i
 // planes' row of a pair (gate|up: its token row, down: the pair).  K % 128 == 0.
 //
 // Persistent: a grid of at most one block an SM walks the live (task, column tile) pairs, tile t = task * n_tiles +
-// column tile, block x taking t = x, x + grid, ...  (a task's column tiles run side by side, its A rows hot in L2).
+// column tile (a task's column tiles run side by side, its A rows hot in L2), block x taking t = x first, then, with
+// queue, the next tile not yet taken (grid + queue[0]++: a block that finishes early takes more, the tiles' rows
+// differing from task to task), without it t = x + grid, x + 2 grid, ...  queue (two ints, zero at the launch): the
+// tiles taken past the first wave and the blocks done; the last block done zeroes both, so the next launch on the
+// stream finds them so (Scratch::round_count's first two, which every user leaves at zero).  Which block computes a
+// tile changes none of its bits.
 // The producer warpgroup and the consumer warps walk the same tiles: one ring of kStages stages over every tile's
 // K stages (the producer loads the next tile's first stages while the consumers finish this one's), and two TileMeta
 // slots handed over through meta_full / meta_empty.  No block-wide barrier after the mbarriers' set-up; a warp with
@@ -282,7 +298,7 @@ __global__ void __launch_bounds__(kThreads, 1)
                      int N_exp, int I_or_H, int K, const MoeTask* tasks, const int* n_tasks, int max_tasks,
                      const int* pairs, int pairs_a_row, float situ_beta, float situ_linear_beta,
                      float* __restrict__ out, int ld_out, OptArg<MACT, MoeAct> mact,
-                     OptArg<GROUPED, ExpertGroupTable> gt, OptArg<SEP_UP, ExpertGroupTable> gt_up) {
+                     OptArg<GROUPED, ExpertGroupTable> gt, OptArg<SEP_UP, ExpertGroupTable> gt_up, int* queue) {
   static_assert(!MACT || (PAIRED && FUSE && !OUT16));
   static_assert(!SEP_UP || (PAIRED && FUSE && GROUPED && !OUT16));
   static_assert(!FUSE || PAIRED);
@@ -307,7 +323,10 @@ __global__ void __launch_bounds__(kThreads, 1)
   {
     const int n_tiles = ((PAIRED ? I_or_H : N_exp) + kTileN - 1) / kTileN;
     const int total_tiles = min(*n_tasks, max_tasks) * n_tiles;
-    if (cta_x() >= total_tiles) return;  // the whole block: no tile, no shared memory or mbarrier touched
+    if (cta_x() >= total_tiles) {  // the whole block: no tile, no shared memory or mbarrier touched
+      if (queue && threadIdx.x == 0) queue_done(queue);
+      return;
+    }
     if (threadIdx.x == 0) {
 #pragma unroll
       for (int s = 0; s < kStages; ++s) {
@@ -343,15 +362,26 @@ __global__ void __launch_bounds__(kThreads, 1)
     // Only it (and a tile's kt) live through the tiles: the tile, the launch's tiles and the ring's stage are worked
     // out again where used.
 #pragma unroll 1
-    for (int it = 0; cta_x() + it * grid_x() < sm.total_tiles; ++it) {
+    for (int it = 0;; ++it) {
       const int mb = it & 1;
       Meta& mt = sm.meta[mb];
       // meta[mb]'s use it >> 1 waits for the consumers' reads of use (it >> 1) - 1 (parity 1 on a fresh barrier:
       // passes at once for it 0 and 1).
       mbar_wait(&sm.meta_empty[mb], 1u ^ (uint32_t(it >> 1) & 1u));
+      // The tile: thread 0 takes it, the producer's barrier hands it to the rest (claim[mb] is written again at it + 2,
+      // past it + 1's barrier, which every producer thread reaches after this one's reads).
+      if (tid_x() == 0)
+        sm.claim[mb] = it == 0 ? cta_x() : queue ? grid_x() + atomicAdd(&queue[0], 1) : cta_x() + it * grid_x();
+      asm volatile("bar.sync 2, %0;" ::"n"(kProducerThreads) : "memory");
+      if (sm.claim[mb] >= sm.total_tiles) {
+        if (tid_x() == 0) mt.live = 0;
+        mbar_arrive(&sm.meta_full[mb]);  // the consumers read live 0 and stop
+        if (queue && tid_x() == 0) queue_done(queue);
+        break;
+      }
       {
         const int tid = tid_x();
-        const int tile = cta_x() + it * grid_x(), n_tiles = sm.n_tiles;
+        const int tile = sm.claim[mb], n_tiles = sm.n_tiles;
         const int task = tile / n_tiles;
         const MoeTask tk = tasks[task];
 #pragma unroll
@@ -361,6 +391,7 @@ __global__ void __launch_bounds__(kThreads, 1)
           mt.row[r] = pid < 0 ? -1 : pid / pairs_a_row;
         }
         if (tid == 0) {
+          mt.live = 1;
           mt.e = tk.expert;
           mt.nb = tk.nb;
           mt.n0 = (tile - task * n_tiles) * kTileN;
@@ -484,10 +515,11 @@ __global__ void __launch_bounds__(kThreads, 1)
   // Only it (and kt) live through a tile's K stages (the 128-row tiles' accumulators and fragments fill the
   // registers): the tile, the launch's tiles, the ring's stage and the TileMeta fields are worked out again where used.
 #pragma unroll 1
-  for (int it = 0; cta_x() + it * grid_x() < sm.total_tiles; ++it) {
+  for (int it = 0;; ++it) {
     const int mb = it & 1;
     const Meta& mt = sm.meta[mb];
     mbar_wait(&sm.meta_full[mb], uint32_t(it >> 1) & 1u);
+    if (!mt.live) break;
     const int slices = warp_slices(mt);
 
     if (slices <= 0) {
@@ -1092,6 +1124,8 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
   const long long tiles = (long long)ceil_div(N_work, paired ? kBN / 2 : kBN) * max_tasks;
   const dim3 grid(unsigned(tiles < 1 ? 1 : (tiles < device_sm_count() ? tiles : device_sm_count())));
   const size_t smem = sizeof(Smem<TERMS, M_ROWS>);
+  // The tile queue (k_moe_w4a4_tiles): the launch's scratch's zero-between-launches counters, a side launch's its own.
+  int* queue = L.scratch && L.scratch->round_count && L.scratch->round_count_cap >= 2 ? L.scratch->round_count : nullptr;
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
   const ExpertGroupTable tbl = gt ? *gt : ExpertGroupTable{};
   const ExpertGroupTable tbl_up = gt_up ? *gt_up : ExpertGroupTable{};
@@ -1106,7 +1140,7 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
     launch_dependent_smem(k_moe_w4a4_tiles<TERMS, P, O16, MA, G, M_ROWS, SU, F, AB>, grid, dim3(kThreads), smem, L, q,
                           s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K, sc->tasks, sc->n_tasks, max_tasks,
                           sc->pairs, is_down ? 1 : top_k, beta, lbeta, out, ld_out, opt_arg<MA>(mact), opt_arg<G>(tbl),
-                          opt_arg<SU>(tbl_up));
+                          opt_arg<SU>(tbl_up), queue);
   };
   auto dispatch = [&](auto grp, auto ab_tag) {
     constexpr bool G = decltype(grp)::value;
