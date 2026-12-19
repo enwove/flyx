@@ -926,8 +926,8 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
     std::printf("  --   a tree round before strata's switch: the file reads every position\n");
     return;
   }
-  // Auto takes no switch only where strata's kernels do not take the model's attention (the tiny Llama's 8 query
-  // heads a KV head), where an explicit strata is refused; there auto reads every position exactly.
+  // Auto takes no switch only where strata's kernels do not take the model's attention (gpt-oss's sinks), where an
+  // explicit strata is refused; there auto reads every position exactly.
   flyx_seq_size size{};
   const bool no_switch =
       e->api()->seq_size(e->bmodel(), &e->kv_layout(), &size) == 0 && size.strata_from >= o.max_ctx;
@@ -935,18 +935,14 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
   seven.method_arg = 7;
   check(e->api()->seq_size(e->bmodel(), &seven, &size) != 0, "auto with a copy of 7 bits: refused, switch or not");
   // What to expect apart from the backend's own say (strata_supported and the copy's sinks, which auto and an explicit
-  // strata both read): of the models this runs on, the tiny Llama's attention (MiniCPM5-1B's: 8 query heads a KV head
-  // of 128) has no strata kernels, and the tiny gpt-oss's has sinks, which the copy's kernels do not take.
+  // strata both read): of the models this runs on, the tiny gpt-oss has sinks, which the copy's kernels do not take
+  // (hd=128 G=8/16 gained strata kernels in attention_strata.cu).
   bool kernels = true;
   const flyx_model_desc& d = e->model().desc();
   for (int i = 0; i < d.n_blocks; ++i)
-    if (const flyx_block& b = d.blocks[i];
-        b.kind == FLYX_BLOCK_ATTN &&
-        ((b.attn.head_dim == 128 && b.attn.n_heads == 8 * b.attn.n_kv) || b.attn.sinks >= 0))
-      kernels = false;
+    if (const flyx_block& b = d.blocks[i]; b.kind == FLYX_BLOCK_ATTN && b.attn.sinks >= 0) kernels = false;
   check(no_switch != kernels, kernels ? "a model strata has kernels for: auto switches"
-                                     : "a model strata has no kernels for (the tiny Llama's heads, gpt-oss's sinks): "
-                                       "auto takes no switch");
+                                     : "a model strata has no kernels for (gpt-oss's sinks): auto takes no switch");
   EngineOptions strata = o;
   strata.kv_method = "strata";
   std::string why;
