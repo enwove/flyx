@@ -34,6 +34,47 @@ bool windows_hosts_gpu();
 // test added, changed or reordered leaves the other tests' inputs as they were.  FLYX_OPS_SEED=S gives every
 // test other inputs (a tolerance is for any inputs, not for one set).
 inline std::mt19937 rng;
+
+// cuda_op_test --bits FILE: every buffer a test copies back from the device, which is how every output reaches the
+// check, is hashed (FNV-1a 64) into FILE as "<seed key> #<n> <hash>", n counting the copies since the test's seed().
+// A change that must leave existing kernels' bits alone (a template's new parameter, a launcher's new mode) shows it
+// with equal files from the tree before and after, on one GPU and build configuration (tools/compare_bits.py).
+inline FILE* g_bits = nullptr;
+inline std::string g_bits_key = "(before the first seed)";
+inline int g_bits_copies = 0;
+inline void record_bits(const void* p, size_t bytes) {
+  if (!g_bits) return;
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < bytes; ++i) h = (h ^ static_cast<const unsigned char*>(p)[i]) * 1099511628211ull;
+  std::fprintf(g_bits, "%s #%d %016llx\n", g_bits_key.c_str(), g_bits_copies++, static_cast<unsigned long long>(h));
+}
+// The copy's destination is host memory (cudaMemcpyDefault names no direction).
+inline bool to_host(void* dst, cudaMemcpyKind kind) {
+  if (kind == cudaMemcpyDeviceToHost) return true;
+  if (kind != cudaMemcpyDefault) return false;
+  cudaPointerAttributes a{};
+  if (cudaPointerGetAttributes(&a, dst) != cudaSuccess) {
+    cudaGetLastError();  // an unregistered host pointer, on older runtimes
+    return true;
+  }
+  return a.type == cudaMemoryTypeHost || a.type == cudaMemoryTypeUnregistered;
+}
+inline cudaError_t copy_recorded(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+  const cudaError_t e = cudaMemcpy(dst, src, bytes, kind);
+  if (e == cudaSuccess && g_bits && to_host(dst, kind)) record_bits(dst, bytes);
+  return e;
+}
+inline cudaError_t copy_async_recorded(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind,
+                                       cudaStream_t stream = 0) {
+  const cudaError_t e = cudaMemcpyAsync(dst, src, bytes, kind, stream);
+  if (e == cudaSuccess && g_bits && to_host(dst, kind)) {
+    const cudaError_t s = cudaStreamSynchronize(stream);  // the bytes are there once the copy is
+    if (s != cudaSuccess) return s;
+    record_bits(dst, bytes);
+  }
+  return e;
+}
+
 template <class... A>
 inline void seed(const char* test, A... params) {
   std::string key = test;
@@ -42,7 +83,18 @@ inline void seed(const char* test, A... params) {
   uint32_t h = 2166136261u;
   for (const unsigned char c : key) h = (h ^ c) * 16777619u;
   rng.seed(h);
+  g_bits_key = key;
+  g_bits_copies = 0;
 }
+
+}  // namespace flyx::optest
+
+// Every device-to-host copy in the tests goes through the recording copies (--bits), the tests' own calls included:
+// defined after the wrappers, whose own calls are the runtime's.
+#define cudaMemcpy(...) ::flyx::optest::copy_recorded(__VA_ARGS__)
+#define cudaMemcpyAsync(...) ::flyx::optest::copy_async_recorded(__VA_ARGS__)
+
+namespace flyx::optest {
 
 #define CK(x)                                                                          \
   do {                                                                                 \

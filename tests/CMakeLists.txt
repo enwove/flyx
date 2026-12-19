@@ -913,6 +913,8 @@ flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.
 # tools/check_ptx.py's scan on PTX the test writes (a read no path has written found, the reads some path has written
 # not) and its PTX commands from a build tree's compile command: no toolkit.  The scan of a build is docs/testing.md's.
 flyx_add_py_test(check_ptx ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_ptx_test.py LABELS tools smoke)
+# tools/compare_bits.py, which compares two `cuda_op_test --bits` runs, on files the test writes.
+flyx_add_py_test(compare_bits ${CMAKE_CURRENT_SOURCE_DIR}/tools/compare_bits_test.py LABELS tools smoke)
 # The release ZIP, made by the first PowerShell found (Windows PowerShell, which packaging/package_windows.ps1 runs in),
 # expands with the Expand-Archive of each one installed.
 set(FLYX_POWERSHELLS)

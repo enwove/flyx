@@ -16,6 +16,9 @@
 //   cuda_op_test --filter gemma4                    Gemma 4's norms after projections, scales, GELU (tanh),
 //                                                   attn_prep, per-layer inputs, clustered head and experts
 //   cuda_op_test --filter moe_lora                  routed experts' adapters (Inkling-2's)
+//   cuda_op_test --bits FILE [--shard S | --filter F]
+//                                                   also every copy back from the device hashed into FILE
+//                                                   (tools/compare_bits.py compares two runs)
 //
 // Inputs are random; weights and caches go through bf16 on both sides, so
 // the remaining difference is float32 arithmetic (and bf16 activations in the
@@ -250,6 +253,7 @@ void test_sampling_family() {
 }
 
 int report_result() {
+  if (g_bits) std::fclose(g_bits);
   std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
   return g_fail ? 1 : 0;
 }
@@ -380,6 +384,18 @@ void run_shard_hybrid() { test_hybrid_gate_up(); }
 }  // namespace
 
 int main(int argc, char** argv) {
+  // --bits FILE (anywhere among the arguments): the hashes of every copy back from the device go to FILE.
+  for (int i = 1; i + 1 < argc; ++i) {
+    if (std::strcmp(argv[i], "--bits") != 0) continue;
+    g_bits = std::fopen(argv[i + 1], "w");
+    if (!g_bits) {
+      std::fprintf(stderr, "cuda_op_test: cannot write %s\n", argv[i + 1]);
+      return 2;
+    }
+    for (int j = i + 2; j < argc; ++j) argv[j - 2] = argv[j];
+    argc -= 2;
+    break;
+  }
   void (*filtered_test)() = nullptr;
   void (*shard_fn)() = nullptr;
   if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
@@ -419,7 +435,8 @@ int main(int argc, char** argv) {
   }
   if (argc != 1 && !filtered_test && !shard_fn) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--shard gemm|blocks|attention|models|gpt_oss|hybrid] [--filter inkling2_rounds|"
+                 "usage: cuda_op_test [--bits FILE] [--shard gemm|blocks|attention|models|gpt_oss|hybrid] "
+                 "[--filter inkling2_rounds|"
                  "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
