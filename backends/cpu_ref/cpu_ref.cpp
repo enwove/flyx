@@ -44,7 +44,7 @@ thread_local std::string g_error;
 
 // What cpu_ref runs of ABI 142's modes and fields: each unit's ops commit sets its own, and checks its rules in
 // open_model with core/interfaces/abi_checks.h's strings.
-constexpr flyx::interfaces::abi_checks::Implemented kImplemented{.hc_read_write = true};
+constexpr flyx::interfaces::abi_checks::Implemented kImplemented{.hc_read_write = true, .gated_delta_product = true};
 
 int fail(const std::string& msg) {
   g_error = msg;
@@ -663,11 +663,12 @@ void ple_layer(RefSeq* s, const flyx_ple_block& b, bool verify) {
   if (!verify) slot.sc[b.state] = std::move(win);
 }
 
-// A gated delta net's rows kept for a fold (fold_into), zeroed.
-void keep_gdn_rows(Slot& sl, int L, int rows, int nv, int dk, int dv, int cdim) {
-  sl.k[L].assign(size_t(rows) * nv * dk, 0);
-  sl.v[L].assign(size_t(rows) * nv * dv, 0);
-  sl.beta[L].assign(size_t(rows) * nv, 0);
+// A gated delta net's rows kept for a fold (fold_into), zeroed: a row's u steps per value head, k [u][dk], v [u][dv],
+// beta [u].
+void keep_gdn_rows(Slot& sl, int L, int rows, int nv, int dk, int dv, int cdim, int u = 1) {
+  sl.k[L].assign(size_t(rows) * nv * u * dk, 0);
+  sl.v[L].assign(size_t(rows) * nv * u * dv, 0);
+  sl.beta[L].assign(size_t(rows) * nv * u, 0);
   sl.g[L].assign(size_t(rows) * nv, 0);
   sl.mixed[L].assign(size_t(rows) * cdim, 0);
 }
@@ -718,26 +719,39 @@ void ssm_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
   }
 }
 
+// ABI 142: a gated delta product of u = max(updates, 1) delta steps a token (u > 1: nk == nv, no adapters, a SiLU
+// gate; check_gated_delta_product), its channels [q | k (u nk dk) | v (u nv dv)] with k's, v's and b's rows
+// update-major; q, k and v projected apart where qkv is -1; a decay floor; the gate before the norm; a norm per head.
+// At u = 1 with none of them, the gated delta net as before ABI 142, step for step.
 void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
   if (B.rule == FLYX_GDN_RULE_SSM) return ssm_mixer(s, B, verify);
   const auto* M = s->m;
   const int L = B.state;
   const int H = B.hidden, nk = B.nk, nv = B.nv, dk = B.dk, dv = B.dv, ck = B.conv;
+  const int u = std::max(B.updates, 1);
   const int kd = nk * dk, cdim = flyx_gdn_channels(&B), rep = nv / nk;
   Slot& sl = s->slot[cur_slot(s)];
   Vec S = sl.S[L], win = sl.conv[L];  // copies; written back only for prefill
-  if (verify) keep_gdn_rows(sl, L, s->rows, nv, dk, dv, cdim);
+  if (verify) keep_gdn_rows(sl, L, s->rows, nv, dk, dv, cdim, u);
   const Vec& cw = M->vec(B.conv_w);
   const Vec& alog = M->vec(B.A_log);
   const Vec& dtb = M->vec(B.dt_bias);
-  Vec h(H), mixed(cdim), conv(cdim), z(nv * dv), b(nv), a(nv), o(nv * dv), y(H);
+  const Vec* out_w = B.out_norm.w >= 0 ? &M->vec(B.out_norm.w) : nullptr;  // [dv], or [nv dv] (out_norm_heads)
+  Vec h(H), mixed(cdim), conv(cdim), z(nv * dv), b(size_t(u) * nv), a(nv), o(nv * dv), y(H);
+  Vec ks(size_t(u) * dk), vs(size_t(u) * dv), betas(u), head_w(dv);  // a value head's steps; its norm's weights
   for (int r = 0; r < s->rows; ++r) {
     double* xr = &s->x[size_t(r) * H];
     if (B.body_only) std::copy_n(xr, H, h.data());
     else norm(M, B.norm, xr, H, h.data());
-    lin(M, B.qkv, h.data(), 1, H, cdim, mixed.data(), s->rows);
+    if (B.qkv >= 0) {
+      lin(M, B.qkv, h.data(), 1, H, cdim, mixed.data(), s->rows);
+    } else {  // q, k and v apart: their rows the channels' in that order
+      lin(M, B.q, h.data(), 1, H, kd, mixed.data(), s->rows);
+      lin(M, B.k, h.data(), 1, H, u * kd, mixed.data() + kd, s->rows);
+      lin(M, B.v, h.data(), 1, H, u * nv * dv, mixed.data() + size_t(u + 1) * kd, s->rows);
+    }
     lin(M, B.z, h.data(), 1, H, nv * dv, z.data(), s->rows);
-    lin(M, B.b, h.data(), 1, H, nv, b.data(), s->rows);
+    lin(M, B.b, h.data(), 1, H, u * nv, b.data(), s->rows);
     lin(M, B.a, h.data(), 1, H, nv, a.data(), s->rows);
     // ABI 50: the block's own adapters, in the weights' head order (open reorders them)
     lora(M, B.lora[FLYX_GDN_LIN_QKV], h.data(), 1, H, cdim, mixed.data());
@@ -747,38 +761,42 @@ void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
     bool adapted = false;
     for (const flyx_lora& l : B.lora) adapted = adapted || l.rank > 0;
     // NVFP4 inputs in a pass: the engine holds the in-projection's rows in bf16 (as vLLM and SGLang do); beside
-    // adapters, whose products it adds in float32, in float32
-    if (s->rows > FLYX_MAX_ROWS && M->a4.count(M->w(B.qkv)) && !adapted)
+    // adapters, whose products it adds in float32, and in a gated delta product's pass (u > 1), in float32
+    if (u == 1 && s->rows > FLYX_MAX_ROWS && M->a4.count(M->w(B.qkv >= 0 ? B.qkv : B.q)) && !adapted)
       for (Vec* v : {&mixed, &z, &b, &a})
         for (double& e : *v) e = flyx::ops::round_bf16(e);
     conv_row(win.data(), mixed.data(), cw.data(), cdim, ck, conv.data());
     conv_push(win.data(), mixed.data(), cdim, ck);
-    for (int kh = 0; kh < nk; ++kh) {
+    for (int kh = 0; kh < nk; ++kh) {  // q's head and every step's key of that head
       l2norm(&conv[size_t(kh) * dk], dk, 1e-6);
-      l2norm(&conv[kd + size_t(kh) * dk], dk, 1e-6);
+      for (int j = 0; j < u; ++j) l2norm(&conv[kd + (size_t(j) * nk + kh) * dk], dk, 1e-6);
       for (int i = 0; i < dk; ++i) conv[size_t(kh) * dk + i] /= std::sqrt(double(dk));
     }
     for (int vh = 0; vh < nv; ++vh) {
       const int kh = B.head_order == FLYX_GDN_HEADS_TILED ? vh % nk : vh / rep;
-      double beta = sigmoid(b[vh]);
-      const double neg_exp = B.decay == FLYX_GDN_DECAY_NEG_EXP ? alog[vh] : -std::exp(alog[vh]);
-      double g = neg_exp * softplus(a[vh] + dtb[vh]);
-      const double* q = &conv[size_t(kh) * dk];
-      const double* k = &conv[kd + size_t(kh) * dk];
-      const double* v = &conv[2 * kd + size_t(vh) * dv];
-      gdn_row(&S[size_t(vh) * dv * dk], q, k, v, beta, g, dk, dv, &o[size_t(vh) * dv]);
+      const double g = gdn_decay(a[vh], dtb[vh], alog[vh], B.decay, B.decay_min);
+      for (int j = 0; j < u; ++j) {  // step j's key, value and beta, gathered from the update-major channels
+        std::copy_n(&conv[kd + (size_t(j) * nk + kh) * dk], dk, &ks[size_t(j) * dk]);
+        std::copy_n(&conv[size_t(u + 1) * kd + (size_t(j) * nv + vh) * dv], dv, &vs[size_t(j) * dv]);
+        betas[j] = sigmoid(b[size_t(j) * nv + vh]);
+      }
+      double* ov = &o[size_t(vh) * dv];
+      gdn_product_row(&S[size_t(vh) * dv * dk], &conv[size_t(kh) * dk], ks.data(), vs.data(), betas.data(), g, u,
+                      dk, dv, ov);
       if (verify) {
-        std::copy(k, k + dk, &sl.k[L][(size_t(r) * nv + vh) * dk]);
-        std::copy(v, v + dv, &sl.v[L][(size_t(r) * nv + vh) * dv]);
-        sl.beta[L][size_t(r) * nv + vh] = beta;
-        sl.g[L][size_t(r) * nv + vh] = g;
+        const size_t at = size_t(r) * nv + vh;
+        std::copy_n(ks.data(), size_t(u) * dk, &sl.k[L][at * u * dk]);
+        std::copy_n(vs.data(), size_t(u) * dv, &sl.v[L][at * u * dv]);
+        std::copy_n(betas.data(), u, &sl.beta[L][at * u]);
+        sl.g[L][at] = g;
       }
-      Vec tmp(static_cast<size_t>(dv));
-      norm(M, B.out_norm, &o[size_t(vh) * dv], dv, tmp.data());
-      for (int j = 0; j < dv; ++j) {
-        const size_t i = size_t(vh) * dv + j;
-        o[i] = tmp[j] * (B.out_gate_act ? sigmoid(z[i]) : silu(z[i]));
+      const double* wv = nullptr;  // the head's norm weights with the norm's offset in them (rmsnorm's offset + w)
+      if (out_w) {
+        const double* w = out_w->data() + (B.out_norm_heads ? size_t(vh) * dv : 0);
+        for (int j = 0; j < dv; ++j) head_w[j] = B.out_norm.offset + w[j];
+        wv = head_w.data();
       }
+      gdn_out_norm(ov, &z[size_t(vh) * dv], wv, dv, B.out_norm.eps, B.gate_first != 0, B.out_gate_act != 0, ov);
     }
     if (verify) std::copy(mixed.begin(), mixed.end(), &sl.mixed[L][size_t(r) * cdim]);
     lin(M, B.out, o.data(), 1, nv * dv, H, y.data(), s->rows);
@@ -788,6 +806,41 @@ void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
   if (!verify) {
     sl.S[L] = std::move(S);
     sl.conv[L] = std::move(win);
+  }
+}
+
+// The gated delta product's open rules (ABI 142: flyx_gdn_block's and flyx_state's updates, q, k, v, decay_min,
+// gate_first and out_norm_heads), in core/interfaces/abi_checks.h's words, as the CUDA backend checks them.
+void check_gated_delta_product(const flyx_model_desc& d) {
+  namespace ac = flyx::interfaces::abi_checks;
+  for (int i = 0; i < d.n_states; ++i)
+    if (d.states[i].kind == FLYX_STATE_GDN && d.states[i].updates < 0)
+      throw std::runtime_error(ac::state_refusal(FLYX_STATE_GDN, i, ac::kGdnUpdatesRange));
+  std::unordered_map<int, double> floor_of;  // a GDN state's decay_min: its first block's
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_GDN) continue;
+    const flyx_gdn_block& g = d.blocks[i].gdn;
+    auto refuse = [i](const char* reason) {
+      throw std::runtime_error(ac::block_refusal(FLYX_BLOCK_GDN, i, reason));
+    };
+    if (g.updates < 0) refuse(ac::kGdnUpdatesRange);
+    if (g.rule == FLYX_GDN_RULE_SSM &&
+        (g.updates > 1 || g.qkv < 0 || g.decay_min != 0.0 || g.gate_first != 0 || g.out_norm_heads != 0))
+      refuse(ac::kGdnSsm);
+    if (g.updates > 1) {  // a key head for each value head, no adapters, a SiLU gate
+      if (g.nk != g.nv) refuse(ac::kGdnUpdatesHeads);
+      if (any_adapter(g.lora, FLYX_GDN_LINS)) refuse(ac::kGdnUpdatesAdapters);
+      if (g.out_gate_act != 0) refuse(ac::kGdnUpdatesSigmoid);
+    }
+    if (g.state >= 0 && g.state < d.n_states && d.states[g.state].kind == FLYX_STATE_GDN &&
+        std::max(g.updates, 1) != std::max(d.states[g.state].updates, 1))
+      refuse(ac::kGdnUpdatesState);
+    if (g.qkv < 0 && (g.q < 0 || g.k < 0 || g.v < 0)) refuse(ac::kGdnApart);
+    if (!std::isfinite(g.decay_min) || g.decay_min > 0.0) refuse(ac::kGdnDecayMin);
+    if (const auto [at, first] = floor_of.emplace(g.state, g.decay_min); !first && at->second != g.decay_min)
+      refuse(ac::kGdnDecayMinState);
+    if ((g.gate_first != 0 && g.gate_first != 1) || (g.out_norm_heads != 0 && g.out_norm_heads != 1))
+      refuse(ac::kGdnFlags);
   }
 }
 
@@ -2284,15 +2337,15 @@ void fold_into(RefSeq* s, int from, int to, int rows) {
   for (size_t L = 0; L < states.size(); ++L) {
     const auto& st = states[L];
     if (st.kind == FLYX_STATE_GDN) {
-      const int nv = st.nv, dk = st.dk, dv = st.dv, cdim = cdim_of(st);
+      const int nv = st.nv, dk = st.dk, dv = st.dv, cdim = cdim_of(st), u = std::max(st.updates, 1);
       Vec S = a.S[L], win = a.conv[L];
       for (int r = 0; r < rows; ++r) {
-        for (int vh = 0; vh < nv; ++vh) {
+        for (int vh = 0; vh < nv; ++vh) {  // the row's u steps of value head vh, as its mixer stored them
           const size_t at = size_t(r) * nv + vh;
           double* Sh = &S[size_t(vh) * dv * dk];
-          const double *k = &a.k[L][at * dk], *v = &a.v[L][at * dv];  // q, unread without an output: k
+          const double *k = &a.k[L][at * u * dk], *v = &a.v[L][at * u * dv];  // q, unread without an output: k
           if (st.gdn_rule == FLYX_GDN_RULE_SSM) ssm_row(Sh, k, k, v, a.beta[L][at], a.g[L][at], 0.0, dk, dv, nullptr);
-          else gdn_row(Sh, k, k, v, a.beta[L][at], a.g[L][at], dk, dv, nullptr);
+          else gdn_product_row(Sh, k, k, v, &a.beta[L][at * u], a.g[L][at], u, dk, dv, nullptr);
         }
         conv_push(win.data(), &a.mixed[L][size_t(r) * cdim], cdim, st.conv);
       }
@@ -2570,6 +2623,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     if (const std::string why = flyx::interfaces::abi_checks::unimplemented(*desc, kImplemented); !why.empty())
       throw std::runtime_error(why);
     check_hc_read_write(*desc);  // and the rules of those it runs: HC READ and WRITE
+    check_gated_delta_product(*desc);
     // The vision linears (vision_lins), and those quantized at load as vision_quant asks (vision_lin_w): all of them
     // under q8 and nvfp4 but a merge block's that holds its own exact (exact_weights).  The others are held as the
     // CUDA backend's exact path holds them: a float matrix as bf16.
@@ -3919,10 +3973,13 @@ using flyx::backends::SnapshotHeader;
 
 uint64_t layout_hash(const RefModel* m) {
   uint64_t h = flyx::backends::kFnv1aOffset;  // FNV-1a over the state table, eight bytes a field
-  for (const auto& st : m->states)
+  for (const auto& st : m->states) {
     for (int32_t v : {st.kind, st.layers, st.n_kv, st.head_dim, st.nk, st.nv, st.dk, st.dv, st.conv, st.width,
                       st.window, st.channels})
       flyx::backends::fnv1a64_mix(&h, uint64_t(uint32_t(v)));
+    if (st.kind == FLYX_STATE_GDN && st.updates > 1)  // a gated delta product's (ABI 142): its window is wider
+      flyx::backends::fnv1a64_mix(&h, uint64_t(uint32_t(st.updates)));
+  }
   return h;
 }
 

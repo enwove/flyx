@@ -9,6 +9,7 @@
 #   ops/draft/           a drafter's tree (best_first_tree): its trunk the walk's chain, at most 7 drafts, then branches
 #                        best first, greedy and sampled, over blocks narrower and wider than the tree
 #   ops/hc/              a wide residual's static read and write (HC READ and WRITE) vs rows computed by hand
+#   ops/gdn/             the gated delta product (u steps a token) vs its steps written out and gdn_row's pseudo-rows
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
 #   models/              a model's description from a GGUF file means the one from its .flyx file
 #   models/drafters/     the DFlash2 drafter the architectures share: its config, the dense targets that take one
@@ -324,6 +325,9 @@ add_test(NAME draft_tree COMMAND draft_tree_test)
 # A wide residual's static read and write (ops/hc/ref.h, ABI 142 HC READ and WRITE).
 flyx_add_unit_test(hc_ops_test ops/hc/hc_test.cpp)
 add_test(NAME hc_ops COMMAND hc_ops_test)
+# The gated delta product's float64 reference (ABI 142): u steps a token, its pseudo-rows, the floor, the gated norm.
+flyx_add_unit_test(gdn_product_test ops/gdn/product_test.cpp)
+add_test(NAME gdn_product COMMAND gdn_product_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
 add_test(NAME direct_file COMMAND direct_file_test)
 flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
@@ -333,6 +337,10 @@ add_test(NAME packed_rows COMMAND packed_rows_test)
 flyx_add_unit_test(cpu_ref_open_test backends/cpu_ref/open_test.cpp)
 add_dependencies(cpu_ref_open_test flyx-cpu_ref)
 add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)
+# The reference's gated delta product (ABI 142) through the backend ABI against its formulas: passes, rounds, folds.
+flyx_add_unit_test(cpu_ref_gdp_test backends/cpu_ref/gdp_test.cpp)
+add_dependencies(cpu_ref_gdp_test flyx-cpu_ref)
+add_test(NAME cpu_ref_gdp COMMAND cpu_ref_gdp_test)
 # ABI 113 on the reference: paged_kv modes and seq_kv_geometry from its own facts (no paged slots).
 flyx_add_unit_test(cpu_ref_seq_geometry_test backends/cpu_ref/seq_geometry_test.cpp)
 add_dependencies(cpu_ref_seq_geometry_test flyx-cpu_ref)

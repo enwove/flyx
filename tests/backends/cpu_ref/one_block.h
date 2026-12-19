@@ -4,6 +4,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "include/flyx/backend_abi.h"
@@ -456,6 +457,104 @@ inline const std::vector<HcRuleCase>& hc_rule_cases() {
        ""},
       {"a WRITE's norm, which it never reads", [](M& m) { m.blocks[M::kWrite1].hc.norm = m.blocks[M::kRead1].hc.norm; },
        ""},
+  };
+  return cases;
+}
+
+// Two gated delta product blocks (ABI 142), each on a GDN state of its own: NemoChonk's mixer in small (updates u, two
+// key and two value heads of 32 over 64, q, k and v apart, the decay floor -20, the gate before a norm per value head),
+// with an adapter's weights made for the adapters' case.  What both backends open (updates 0, 1 or 3), and the model
+// each rule's case breaks (gdp_rule_cases).  Opened, never run.
+struct GatedDeltaProduct : OneBlock {
+  static constexpr int kHeads = 2, kDk = 32, kDv = 32, kConv = 4;
+  std::vector<flyx_block> blocks = std::vector<flyx_block>(2);
+  flyx_lora z_adapter{};
+
+  explicit GatedDeltaProduct(int updates = 3) {
+    const int u = updates > 1 ? updates : 1, K = kHeads * kDk, V = kHeads * kDv;
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_GDN;
+    flyx_gdn_block& g = b.gdn;
+    g.hidden = kHidden, g.nk = g.nv = kHeads, g.dk = kDk, g.dv = kDv, g.conv = kConv;
+    g.norm = norm();
+    g.out_norm = flyx_norm{tensor(V), 0, 0.0, 1e-6};
+    g.qkv = -1;
+    g.q = tensor(K, kHidden), g.k = tensor(u * K, kHidden), g.v = tensor(u * V, kHidden);
+    g.z = tensor(V, kHidden), g.b = tensor(u * kHeads, kHidden), g.a = tensor(kHeads, kHidden);
+    g.out = tensor(kHidden, V), g.conv_w = tensor(K + u * (K + V), kConv);
+    g.A_log = tensor(kHeads), g.dt_bias = tensor(kHeads);
+    g.updates = updates, g.decay_min = -20.0, g.gate_first = 1, g.out_norm_heads = 1;
+    z_adapter = adapter(kHidden, V);
+    for (int i = 0; i < 2; ++i) {
+      blocks[size_t(i)] = b;
+      blocks[size_t(i)].gdn.state = i;
+      flyx_state s{};
+      s.kind = FLYX_STATE_GDN;
+      s.layers = 1;
+      s.nk = s.nv = kHeads, s.dk = kDk, s.dv = kDv, s.conv = kConv;
+      s.updates = updates;
+      states.push_back(s);
+    }
+    done();
+    desc.n_blocks = int(blocks.size());
+    desc.blocks = blocks.data();
+  }
+};
+
+// One rule of the gated delta product (ABI 142, backend_abi.h's flyx_gdn_block and flyx_state) broken alone on
+// GatedDeltaProduct (u 3), and the refusal both backends give it (core/interfaces/abi_checks.h).
+struct GdpRuleCase {
+  const char* what;
+  void (*set)(GatedDeltaProduct&);
+  const char* refusal;
+};
+
+inline const std::vector<GdpRuleCase>& gdp_rule_cases() {
+  using M = GatedDeltaProduct;
+  static const std::vector<GdpRuleCase> cases = {
+      {"a block's updates below 0", [](M& m) { m.blocks[0].gdn.updates = -1; }, "gdn block 0: updates below 0"},
+      {"a GDN state's updates below 0", [](M& m) { m.states[0].updates = -1; }, "gdn state 0: updates below 0"},
+      {"updates 3 beside one key head for two value heads",
+       [](M& m) {
+         m.blocks[0].gdn.nk = 1;
+         m.states[0].nk = 1;
+       },
+       "gdn block 0: updates > 1 beside nk != nv"},
+      {"updates 3 beside an adapter", [](M& m) { m.blocks[0].gdn.lora[FLYX_GDN_LIN_Z] = m.z_adapter; },
+       "gdn block 0: updates > 1 beside adapters"},
+      {"updates 3 beside a sigmoid output gate", [](M& m) { m.blocks[0].gdn.out_gate_act = 1; },
+       "gdn block 0: updates > 1 beside a sigmoid output gate (out_gate_act 1)"},
+      {"updates 3 on a state of one update", [](M& m) { m.states[0].updates = 1; },
+       "gdn block 0: updates differ from its state's"},
+      {"updates 1 on a state of 3", [](M& m) { m.blocks[1].gdn.updates = 1; },
+       "gdn block 1: updates differ from its state's"},
+      {"qkv -1 without q", [](M& m) { m.blocks[0].gdn.q = -1; }, "gdn block 0: qkv -1 without each of q, k and v"},
+      {"qkv -1 without k", [](M& m) { m.blocks[0].gdn.k = -1; }, "gdn block 0: qkv -1 without each of q, k and v"},
+      {"qkv -1 without v", [](M& m) { m.blocks[1].gdn.v = -1; }, "gdn block 1: qkv -1 without each of q, k and v"},
+      {"a decay floor above 0", [](M& m) { m.blocks[0].gdn.decay_min = 0.5; },
+       "gdn block 0: decay_min above 0 or not finite"},
+      {"a decay floor of NaN", [](M& m) { m.blocks[0].gdn.decay_min = std::numeric_limits<double>::quiet_NaN(); },
+       "gdn block 0: decay_min above 0 or not finite"},
+      {"a decay floor of -infinity",
+       [](M& m) { m.blocks[0].gdn.decay_min = -std::numeric_limits<double>::infinity(); },
+       "gdn block 0: decay_min above 0 or not finite"},
+      {"two blocks on one state with floors apart",
+       [](M& m) {
+         m.blocks[1].gdn.state = 0;
+         m.blocks[1].gdn.decay_min = -10.0;
+       },
+       "gdn block 1: decay_min differs from another block's on its state"},
+      {"gate_first 2", [](M& m) { m.blocks[0].gdn.gate_first = 2; },
+       "gdn block 0: gate_first or out_norm_heads not 0 or 1"},
+      {"out_norm_heads -1", [](M& m) { m.blocks[0].gdn.out_norm_heads = -1; },
+       "gdn block 0: gate_first or out_norm_heads not 0 or 1"},
+      {"Mamba-2's rule on updates 3",
+       [](M& m) {
+         m.blocks[0].gdn.rule = FLYX_GDN_RULE_SSM;
+         m.states[0].gdn_rule = FLYX_GDN_RULE_SSM;
+       },
+       "gdn block 0: Mamba-2 (FLYX_GDN_RULE_SSM) beside updates > 1, q, k and v apart, decay_min, gate_first or "
+       "out_norm_heads"},
   };
   return cases;
 }

@@ -9,7 +9,10 @@
 // once open (BesideExpertsModel); and backend ABI 142's modes and fields, each one the reference does not run yet
 // refused as not implemented, beside blocks built zeroed of the kinds it extends, which open as before (one_block.h
 // ExtendedKinds); the ones it runs held to their rules instead: a wide residual of HC READ and WRITE opens, and each
-// rule broken alone is refused in core/interfaces/abi_checks.h's words (one_block.h WideResidual, hc_rule_cases).
+// rule broken alone is refused in core/interfaces/abi_checks.h's words (one_block.h WideResidual, hc_rule_cases);
+// the gated delta product (one_block.h GatedDeltaProduct): what opens, its state's width, and each of its rules
+// broken alone, refused in those words.
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -25,7 +28,7 @@ namespace {
 namespace checks = flyx::interfaces::abi_checks;
 
 // What the reference runs of ABI 142's modes (backends/cpu_ref/cpu_ref.cpp kImplemented): its gate refuses the rest.
-constexpr checks::Implemented kReferenceRuns{.hc_read_write = true};
+constexpr checks::Implemented kReferenceRuns{.hc_read_write = true, .gated_delta_product = true};
 
 using flyx::test::check;
 using flyx::test::cpu_ref::kHead;
@@ -298,6 +301,52 @@ int main() {
       const std::string got = refusal(model);
       const std::string as_said = got.empty() ? std::string(": opens") : ": refused (" + got + ")";
       check(got == c.refusal, std::string(c.what) + as_said);
+    }
+  }
+  // The gated delta product (ABI 142), which the reference runs: two blocks of 3 updates (q, k and v apart, the decay
+  // floor, the gate before a norm per value head) open, as do 1 and 0 updates with those fields; its states' windows
+  // are nk dk + u (nk dk + nv dv) wide (flyx_gdn_state_channels); each rule broken alone is refused in
+  // core/interfaces/abi_checks.h's words, as the CUDA backend refuses it.
+  {
+    using flyx::test::cpu_ref::GatedDeltaProduct;
+    for (const int updates : {3, 1, 0}) {
+      const GatedDeltaProduct model(updates);
+      const std::string why = refusal(model);
+      check(why.empty(), "two gated delta product blocks (updates " + std::to_string(updates) +
+                             "), q, k and v apart, a floor, the gate first, a norm per head: open" +
+                             (why.empty() ? "" : " (refused: " + why + ")"));
+    }
+    {
+      GatedDeltaProduct shared;  // one state, one floor
+      shared.blocks[1].gdn.state = 0;
+      const std::string why = refusal(shared);
+      check(why.empty(), "two gated delta product blocks on one state with one floor: open" +
+                             (why.empty() ? std::string() : " (refused: " + why + ")"));
+    }
+    // A session's host bytes: the two states' FLYX_ROUND_SLOTS slots, each a window of conv - 1 rows of the channels
+    auto host_bytes = [&](const GatedDeltaProduct& m) -> uint64_t {
+      flyx_open_options opts{};
+      flyx_bmodel* bm = nullptr;
+      if (api->open(&m.desc, &opts, &bm) != 0) return 0;
+      flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+      flyx_seq_size size{};
+      const bool ok = api->seq_size(bm, &layout, &size) == 0;
+      api->close(bm);
+      return ok ? size.host : 0;
+    };
+    constexpr int K = GatedDeltaProduct::kHeads * GatedDeltaProduct::kDk;
+    constexpr int V = GatedDeltaProduct::kHeads * GatedDeltaProduct::kDv;
+    const uint64_t one = host_bytes(GatedDeltaProduct(1)), three = host_bytes(GatedDeltaProduct(3));
+    const uint64_t wider = uint64_t(2) * FLYX_ROUND_SLOTS * (GatedDeltaProduct::kConv - 1) * (2 * (K + V)) *
+                           sizeof(double);  // 3 updates' channels K + 3 (K + V), one's 2 K + V
+    check(one > 0 && three == one + wider, "a session of 3 updates holds windows of nk dk + 3 (nk dk + nv dv) "
+                                           "channels: " + std::to_string(three - one) + " bytes more than one "
+                                           "update's (" + std::to_string(wider) + ")");
+    for (const flyx::test::cpu_ref::GdpRuleCase& c : flyx::test::cpu_ref::gdp_rule_cases()) {
+      GatedDeltaProduct model;
+      c.set(model);
+      const std::string got = refusal(model);
+      check(got == c.refusal, std::string(c.what) + ": refused (" + got + ")");
     }
   }
   return flyx::test::finish("cpu_ref_open_test");
