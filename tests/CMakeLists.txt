@@ -32,7 +32,7 @@
 #   apps/common/         numbers given on the command line, the drafters fetched beside a model
 #   bench/ab/            two builds' records of one prompt set compared answer for answer, round for round
 #                        (same_runs.py)
-#   python/reference/    the Python reference vs transformers
+#   python/reference/    the Python reference vs transformers; NemoChonk's (no transformers model) against itself
 #   python/convert/      the converter: configs and tokenizer pipelines it refuses, a post-processor's prefix; a
 #                        V-LoRA's export and what is refused of it; a V-LoRA file's tensors are its sources'
 #                        (check_lora_convert.py)
@@ -574,6 +574,9 @@ flyx_add_py_test(eagle4_reference ${CMAKE_SOURCE_DIR}/tests/python/reference/eag
 flyx_add_py_test(draft_reference ${CMAKE_SOURCE_DIR}/tests/python/reference/draft_test.py ARGS ${ASSETS} FIXTURES assets)
 flyx_add_py_test(reference_vs_transformers ${CMAKE_SOURCE_DIR}/tests/python/reference/check_vs_hf.py
                  ARGS ${ASSETS}/hf_target ${ASSETS}/tiny.flyx FIXTURES assets)
+# NemoChonk's float64 reference against itself: the GDP's delta rules as one product, prompts cut anywhere, the MTP's
+# recursion, greedy with MTP drafts as plain (no model file).
+flyx_add_py_test(nemochonk_reference ${CMAKE_SOURCE_DIR}/tests/python/reference/nemochonk_test.py)
 add_test(NAME tokenizer COMMAND tokenizer_test ${ASSETS}/tiny.flyx ${ASSETS}/tokenizer_cases.json)
 # MiniCPM5's pre-tokenizer (numbers in groups of three first), on the tiny Llama's tokenizer, against tokenizers.
 add_test(NAME tokenizer_minicpm5
