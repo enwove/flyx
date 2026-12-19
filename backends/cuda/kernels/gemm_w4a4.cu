@@ -25,6 +25,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/nvfp4_rows.cuh"
 
 namespace flyx::cuda {
 namespace {
@@ -192,8 +193,8 @@ __global__ void __launch_bounds__(kThreads) k_gemm_w4a4(const uint8_t* __restric
   }
 }
 
-// One row per block (128 threads): the row scale, then 16-value blocks; from the float32 values, one rounding
-// (bf16 first before).
+// One row per block (128 threads), two reads of the row: the row scale, then 16-value blocks; from the float32 values,
+// one rounding (bf16 first before).  Rows the coalesced quantizer (nvfp4_rows.cuh) does not take; the same bytes.
 __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restrict__ x, int ldx, int K,
                                                           uint8_t* __restrict__ q, uint8_t* __restrict__ s,
                                                           float* __restrict__ inv) {
@@ -221,11 +222,12 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restric
     for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
     const uint8_t sc = nvfp4_block_scale(bmax, gs);
     const float sv = e4m3_to_float(sc), f = sv > 0.f ? __fdiv_rn(gs, sv) : 0.f;
-    uint32_t lo = 0, hi = 0;
-#pragma unroll
-    for (int e = 0; e < 8; ++e) lo |= uint32_t(e2m1_nearest(__fmul_rn(v[e], f))) << (4 * e);
-#pragma unroll
-    for (int e = 0; e < 8; ++e) hi |= uint32_t(e2m1_nearest(__fmul_rn(v[8 + e], f))) << (4 * e);
+    const uint32_t lo = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
+                                                       __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
+                                                       __fmul_rn(v[6], f), __fmul_rn(v[7], f));
+    const uint32_t hi = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f),
+                                                       __fmul_rn(v[11], f), __fmul_rn(v[12], f), __fmul_rn(v[13], f),
+                                                       __fmul_rn(v[14], f), __fmul_rn(v[15], f));
     *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
     s[size_t(r) * (K / 16) + b] = sc;
   }
@@ -269,11 +271,12 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4_bf16(const bf16* __res
     for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
     const uint8_t sc = nvfp4_block_scale(bmax, gs);
     const float sv = e4m3_to_float(sc), f = sv > 0.f ? __fdiv_rn(gs, sv) : 0.f;
-    uint32_t lo = 0, hi = 0;
-#pragma unroll
-    for (int e = 0; e < 8; ++e) lo |= uint32_t(e2m1_nearest(__fmul_rn(v[e], f))) << (4 * e);
-#pragma unroll
-    for (int e = 0; e < 8; ++e) hi |= uint32_t(e2m1_nearest(__fmul_rn(v[8 + e], f))) << (4 * e);
+    const uint32_t lo = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
+                                                       __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
+                                                       __fmul_rn(v[6], f), __fmul_rn(v[7], f));
+    const uint32_t hi = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f),
+                                                       __fmul_rn(v[11], f), __fmul_rn(v[12], f), __fmul_rn(v[13], f),
+                                                       __fmul_rn(v[14], f), __fmul_rn(v[15], f));
     *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
     s[size_t(r) * (K / 16) + b] = sc;
   }
@@ -707,12 +710,36 @@ bool gemm_w4a4_supported() {
   return ok;
 }
 
+namespace {
+// The single-pass quantizer (nvfp4_rows.cuh) where a row's 128-value chunks fit its warps' registers (K % 128 == 0,
+// K <= 18432: every hidden and FFN width of the models run), its rows 16-byte aligned: one read of a row instead of
+// two, and as many warps a row as keep a warp's chunks few.  false: nothing launched.
+template <typename InT>
+bool quantize_rows_coalesced(const InT* x, int ldx, int M, int K, uint8_t* q, uint8_t* s, float* inv,
+                             cudaStream_t st) {
+  if (M < 1 || K % 128 || K > 18432 || ldx % 4 || (reinterpret_cast<uintptr_t>(x) & 15)) return false;
+  using nvfp4_rows::k_nvfp4_rows_coalesced;
+  const unsigned m = unsigned(M);
+  if (K <= 512) k_nvfp4_rows_coalesced<1, 4, 1, 4, InT><<<(m + 3) / 4, 128, 0, st>>>(x, ldx, M, K, q, s, inv);
+  else if (K <= 1536) k_nvfp4_rows_coalesced<1, 6, 2, 2, InT><<<(m + 1) / 2, 128, 0, st>>>(x, ldx, M, K, q, s, inv);
+  else if (K <= 2560) k_nvfp4_rows_coalesced<1, 10, 2, 2, InT><<<(m + 1) / 2, 128, 0, st>>>(x, ldx, M, K, q, s, inv);
+  else if (K <= 4096) k_nvfp4_rows_coalesced<1, 8, 4, 1, InT><<<m, 128, 0, st>>>(x, ldx, M, K, q, s, inv);
+  else if (K <= 8192) k_nvfp4_rows_coalesced<1, 8, 8, 1, InT><<<m, 256, 0, st>>>(x, ldx, M, K, q, s, inv);
+  else k_nvfp4_rows_coalesced<1, 9, 16, 1, InT><<<m, 512, 0, st>>>(x, ldx, M, K, q, s, inv);
+  return true;
+}
+}  // namespace
+
 void quantize_rows_nvfp4(const float* x, int ldx, int M, int K, uint8_t* q, uint8_t* s, float* inv, cudaStream_t st) {
+  if (quantize_rows_coalesced(x, ldx, M, K, q, s, inv, st)) return;
   k_quant_rows_nvfp4<<<M, 128, 0, st>>>(x, ldx, K, q, s, inv);
 }
 
+// amax (the gate|up GEMM's largest |stored value| a row) is the largest |value| of those same bf16 rows, which the
+// coalesced quantizer finds anyway on its one read: the same row scale either way.
 void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float* amax, uint8_t* q, uint8_t* s,
                               float* inv, cudaStream_t st) {
+  if (quantize_rows_coalesced(x, ldx, M, K, q, s, inv, st)) return;
   k_quant_rows_nvfp4_bf16<<<M, 128, 0, st>>>(x, ldx, K, amax, q, s, inv);
 }
 

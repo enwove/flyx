@@ -1289,13 +1289,27 @@ void bench_tcg(int argc, char** argv) {
 // NVFP4 prefill GEMMs: bf16 activations on bf16 tensor cores (gemm_fp4_tc,
 // configuration 0, the one used) against NVFP4 activations on FP4 tensor
 // cores (quantize_rows_nvfp4 + gemm_w4a4), TFLOPS.
-void bench_w4a4() {
+// cuda_bench w4a4 [ROWS,ROWS,...]: each shape at those rows (512, 1024, 2048, 4096; at most 4096), the clocks settled
+// on the first shape first; the quantization's us alone (quantize_rows_nvfp4) beside the GEMMs.
+void bench_w4a4(const char* rows_arg) {
   header();
   if (!gemm_w4a4_supported()) {
     std::printf("no W4A4 GEMM on this device or build\n");
     return;
   }
-  std::printf("NVFP4 prefill GEMM TFLOPS: bf16 activations | W4A4 with quantization | W4A4 GEMM alone\n");
+  std::vector<int> row_list = {512, 1024, 2048, 4096};
+  if (rows_arg) {
+    row_list.clear();
+    for (const char* p = rows_arg; *p;) {
+      const int r = std::atoi(p);
+      if (r >= 1 && r <= 4096) row_list.push_back(r);
+      while (*p && *p != ',') ++p;
+      if (*p == ',') ++p;
+    }
+  }
+  std::printf("NVFP4 prefill GEMM TFLOPS: bf16 activations | W4A4 with quantization (the engine's tiles) | W4A4 GEMM alone"
+              " | quantization us\n");
+  bool warmed = false;
   const Shape shapes[] = {{"gdn in", 12352, 2560},      {"attn in", 10240, 2560},     {"mlp gate|up", 18432, 2560},
                           {"mlp down", 2560, 9216},      {"out", 2560, 4096},          {"27B gdn in", 16480, 5120},
                           {"27B attn in", 14336, 5120},  {"27B gate|up", 34816, 5120}, {"27B down", 5120, 17408},
@@ -1317,7 +1331,12 @@ void bench_w4a4() {
     CK(cudaMalloc(&as, size_t(kMaxRows) * sh.K / 16));
     CK(cudaMalloc(&ainv, kMaxRows * 4));
     CK(cudaMalloc(&y, size_t(kMaxRows) * sh.N * 4));
-    for (int rows : {512, 1024, 2048, kMaxRows}) {
+    if (!warmed) {  // the clocks up before the first timing
+      for (int i = 0; i < 200; ++i) gemm_w4a4(aq, as, ainv, q, sc, rs, sh.N, sh.K, y, sh.N, kMaxRows, true, 0);
+      CK(cudaDeviceSynchronize());
+      warmed = true;
+    }
+    for (int rows : row_list) {
       const double tf = 2.0 * rows * sh.N * sh.K / 1e12;
       // The bf16 path's scratch holds 2048 rows of the longest K.
       const double a = rows <= 2048 ? time_ms([&] {
@@ -1332,7 +1351,8 @@ void bench_w4a4() {
         const double c = time_ms([&] { gemm_w4a4(aq, as, ainv, q, sc, rs, sh.N, sh.K, y, sh.N, rows, true, 0, cfg); }, 10);
         std::printf(" cfg%d %6.1f", cfg, tf / (c / 1e3));
       }
-      std::printf("   (%.0f -> %.0f us)\n", a * 1e3, b * 1e3);
+      const double qt = time_ms([&] { quantize_rows_nvfp4(x, sh.K, rows, sh.K, aq, as, ainv, 0); }, 10);
+      std::printf(" | q %5.1f us  (%.0f -> %.0f us)\n", qt * 1e3, a * 1e3, b * 1e3);
     }
     for (void* p : {(void*)q, (void*)sc, (void*)rs, (void*)x, (void*)aq, (void*)as, (void*)ainv, (void*)y})
       cudaFree(p);
@@ -3943,7 +3963,7 @@ int main(int argc, char** argv) {
                                        argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 4,
                                        argc > 6 ? std::atoi(argv[6]) : 256);
   else if (what == "mlp") bench_mlp();
-  else if (what == "w4a4") bench_w4a4();
+  else if (what == "w4a4") bench_w4a4(argc > 2 ? argv[2] : nullptr);
   else if (what == "flash") bench_flash(argc, argv);
   else if (what == "strata") bench_strata(argc, argv);
   else if (what == "attnhost") bench_attn_host(argc, argv);

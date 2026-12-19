@@ -64,6 +64,87 @@ void test_quantize_nvfp4() {
   if (!same) ++g_fail;
 }
 
+// quantize_rows_nvfp4(_bf16) on every width its kernels split by (the coalesced quantizer's register budgets, and the
+// two-pass kernels it leaves: K % 128 != 0, rows not 16-byte aligned, K past 18432): the codes, block scales and row
+// factors of the host's rounding, bit for bit, from float32 rows and from bf16 rows with and without their maxima.
+void test_quantize_rows_nvfp4_widths() {
+  std::printf("nvfp4 row quantization (every width)\n");
+  if (!gemm_w4a4_supported()) {
+    std::printf("  (not on this device or build)\n");
+    return;
+  }
+  struct Case {
+    int K, ld;
+  };
+  const Case cases[] = {{128, 128},     {384, 400},     {640, 640},     {1152, 1152}, {1536, 1536},
+                        {2560, 2560},   {2688, 2688},   {4096, 4100},   {6144, 6144}, {8192, 8192},
+                        {9216, 9216},   {17408, 17408}, {18432, 18432}, {18560, 18560}, {2576, 2576},
+                        {512, 514}};
+  for (const Case& c : cases) {
+    const int M = 37, K = c.K, ld = c.ld;
+    seed("nvfp4 rows", M, K, ld);
+    Vec x = randv(size_t(M) * ld);
+    for (int k = 0; k < K; ++k) {
+      if ((k / 16) % 2) x[size_t(M - 1) * ld + k] *= 1e-6;  // e4m3's subnormal block scales
+      x[size_t(M - 2) * ld + k] *= std::ldexp(1.0, -(k % 30));
+      x[size_t(M - 3) * ld + k] = 0.0;                      // an all-zero row
+      if (k % 5 == 0) x[size_t(M - 4) * ld + k] = -1e-30;   // values rounding to -0
+    }
+    x[size_t(3) * ld + 7] = -0.0;
+    // as bf16 values, so the float32 and the bf16 rows hold the same numbers
+    std::vector<uint16_t> xb(x.size());
+    std::vector<float> xf(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+      xb[i] = to_bf16(float(x[i]));
+      const uint32_t u = uint32_t(xb[i]) << 16;
+      std::memcpy(&xf[i], &u, 4);
+    }
+    std::vector<uint8_t> qh(size_t(M) * K / 2, 0), sh(size_t(M) * K / 16);
+    std::vector<float> invh(M), amax(M, 0.f);
+    for (int r = 0; r < M; ++r) {
+      const float* xr = xf.data() + size_t(r) * ld;
+      for (int k = 0; k < K; ++k) amax[r] = std::max(amax[r], std::fabs(xr[k]));
+      const float gs = amax[r] > 0.f ? kNvfp4RowRange / amax[r] : 1.f;
+      invh[r] = 1.f / gs;
+      for (int b = 0; b < K / 16; ++b) {
+        float bmax = 0.f;
+        for (int e = 0; e < 16; ++e) bmax = std::max(bmax, std::fabs(xr[16 * b + e]));
+        const uint8_t sc = nvfp4_block_scale(bmax, gs);
+        sh[size_t(r) * (K / 16) + b] = sc;
+        const float sv = float(ops::e4m3_to_double(sc)), f = sv > 0.f ? gs / sv : 0.f;
+        for (int e = 0; e < 16; ++e)
+          qh[size_t(r) * (K / 2) + 8 * b + e / 2] |= uint8_t(e2m1_nearest(xr[16 * b + e] * f) << (4 * (e & 1)));
+      }
+    }
+    float* dx = dev<float>(xf.size());
+    CK(cudaMemcpy(dx, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
+    bf16* dxb = dev<bf16>(xb.size());
+    CK(cudaMemcpy(dxb, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice));
+    float* damax = dev<float>(M);
+    CK(cudaMemcpy(damax, amax.data(), M * 4, cudaMemcpyHostToDevice));
+    uint8_t *dq = dev<uint8_t>(qh.size()), *ds = dev<uint8_t>(sh.size());
+    float* dinv = dev<float>(M);
+    for (int from = 0; from < 3; ++from) {
+      CK(cudaMemset(dq, 0xa5, qh.size()));
+      CK(cudaMemset(ds, 0xa5, sh.size()));
+      if (from == 0) quantize_rows_nvfp4(dx, ld, M, K, dq, ds, dinv, 0);
+      else quantize_rows_nvfp4_bf16(dxb, ld, M, K, from == 1 ? damax : nullptr, dq, ds, dinv, 0);
+      CK(cudaDeviceSynchronize());
+      std::vector<uint8_t> qd(qh.size()), sd(sh.size());
+      std::vector<float> invd(M);
+      CK(cudaMemcpy(qd.data(), dq, qd.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(sd.data(), ds, sd.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(invd.data(), dinv, M * 4, cudaMemcpyDeviceToHost));
+      const bool same = qd == qh && sd == sh && std::memcmp(invd.data(), invh.data(), M * 4) == 0;
+      char what[96];
+      std::snprintf(what, sizeof what, "K %d, ld %d, %s: the host's bits", K, ld,
+                    from == 0 ? "float32" : from == 1 ? "bf16, maxima given" : "bf16, maxima found");
+      std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", what);
+      if (!same) ++g_fail;
+    }
+  }
+}
+
 void test_gemm_w4a4(int M, int N, int K) {
   std::printf("W4A4 prefill GEMM (%d x %d x %d)\n", M, N, K);
   seed("w4a4", M, N, K);

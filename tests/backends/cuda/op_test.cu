@@ -179,6 +179,7 @@ void run_shard_gemm() {
   test_gemm_tables_compiled();
   test_gemm_tuning_auto();
   test_quantize_nvfp4();
+  test_quantize_rows_nvfp4_widths();
   test_gemm_w4a4(200, 384, 512);   // rows and columns not multiples of the 128 x 128 tile
   test_gemm_w4a4(256, 256, 2560);
   test_gemm_w4a4(130, 256, 384);   // K no multiple of 256: the 128-value stages
