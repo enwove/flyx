@@ -137,7 +137,11 @@ A dense model larger than the GPU leaves some layers' dense objects (a layer's a
 off the device in decode. The decode layout prices three paths for each one at the round's rows `R`, from the
 machine's measured rates and no row threshold (`core/plan/dense_offload.h`):
 
-- **read in place** (`Keep::host_read`, pinned memory): `max(bytes / mapped read rate, T_gpu(R))`;
+- **read in place** (`Keep::host_read`, pinned memory): `max(bytes / mapped read rate, T_gpu(R))`, where the
+  mapped read rate is the backend's own: the model's round GEMV timed on host pages mapped as the weights are
+  (`flyx_plan_facts::host_read_measured`, cached per machine and weight shape in `dense-read-v1-*.txt` beside the
+  expert path rates), else the generic mapped read. The read crosses the link the copies cross, so it is priced on
+  the H2D lane too;
 - **streamed** (`Keep::streamed`, on by default; `FLYX_DECODE_STREAM=0` disables): copied a layer ahead into a two-slot device ring while
   the layer before computes, `max(bytes / H2D rate, T_gpu(R))` on its own lane, plus the device room the ring takes
   from the least valuable resident weights; a pageable host copy also pays its staging (`bytes / stage rate`);
@@ -163,7 +167,17 @@ arena: the plan streams nothing else and keeps its workspace out of it): `Unifie
 256-byte strides of the largest streamed layer in pool granules, is inside `held_peak_bytes`, so the device budget
 holds it. When the pinned budget cannot hold a weight the ring does not stream (the head, the embed) once no dense
 copy is left pinned, that weight goes resident and resident dense layers stream from pageable memory for its room;
-the bind never has to pin a read-in-place weight past the budget.
+the bind never has to pin a read-in-place weight past the budget. The residents that make the ring's room are
+never the drafter's weights, which every draft step reads and a single-copy load keeps on the device alone.
+
+A coalesced stream over host pages is no measure of what a GEMV reading them in place gets. On an RTX 5060 Ti 8 GB
+under Windows (driver 610.88, PCIe 26.1 GB/s H2D), Muse Glimmer 1.5 30B INT4 Q4_K's round GEMV reads its layers
+in place at 12.6 GB/s where the coalesced read reaches 26.1. Priced at 26.1, the 41 overflow layers looked as fast
+read in place as copied, and the decode stayed at 1.18 tok/s. Priced at the measured rate (both the dense chooser
+and the decode layout's own round price, so the two layouts compare alike), they stream:
+`flyx bench Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --prompts bench/prompts/chat_short.jsonl --limit 2 -n 64 --ctx 2048
+--ram-reserve 0 [--no-spec | --drafter-file dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf]` decodes 1.18 -> 2.0 tok/s
+plain and 2.54 -> 5.8 tok/s with DFlash2 (prefill 5.1 -> 0.75 s), every token as before.
 
 ## Disk caches
 

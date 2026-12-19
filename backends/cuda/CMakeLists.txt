@@ -129,6 +129,7 @@ set(FLYX_CUDA_HOST_SOURCES
   loader/weight_layout.cpp loader/expert_planes.cpp
   loader/draft_experts.cpp loader/weights.cpp
   runtime/offload/expert_path_rates.cpp
+  runtime/offload/dense_read.cpp
   runtime/offload/ddr_envelope.cpp
   runtime/cpu_execution.cpp
   runtime/runner.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp

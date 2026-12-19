@@ -2011,6 +2011,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const size_t rid = size_t(order[next++].first);
             if (wp.keep[rid] != Keep::resident) continue;
             const ResourceObject& ro = m.objects[rid];
+            // The drafter's weights stay: a single-copy load holds them on the device alone (nothing to stream or
+            // read in place), and every draft step reads them.
+            if (ro.kind == ObjectKind::drafter_weights || req.state.session_resident_keys.count(object_key_of(ro)) != 0)
+              continue;
             if (is_dense_class(ro.kind)) {
               wp.keep[rid] = Keep::streamed;
               locs[rid] = ObjectLocation::streamed;
@@ -2329,6 +2333,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         std::vector<int> step_cpu_dense;
         uint64_t cpu_cold_bytes = 0;
         uint64_t pcie_weight_bytes = 0;
+        uint64_t dense_host_read_bytes = 0;  // dense layers and the head read in place: the round GEMV's own rate
         uint64_t pcie_kv_pinned_bytes = 0;
         uint64_t pcie_kv_pageable_bytes = 0;
         bool step_has_pageable_kv = false;
@@ -2385,6 +2390,9 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const double hit = 1.0 - std::pow(1.0 - std::clamp(obj_sh, 0.0, 1.0), routes);
             const double copy_ms = req.speeds->pcie_transfer_ms(obj.bytes, /*host_to_device=*/true, /*pinned=*/false);
             step_sum += hit * (copy_ms + kExpertPageableLaunchMs);
+          } else if (req.speeds->dense_host_read_bytes_per_ms > 0.0 &&
+                     (kind == ObjectKind::dense_weights || kind == ObjectKind::head_weights)) {
+            dense_host_read_bytes += b;
           } else {
             pcie_weight_bytes += b;
           }
@@ -2396,7 +2404,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(d.bytes));
           w.compute_flops = std::max(w.attn_flops, w.compute_flops - double(dec_rows) * d.flops_per_row);
         }
-        w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(cpu_cold_bytes + pcie_weight_bytes));
+        w.weight_read_bytes =
+            std::max(0.0, w.weight_read_bytes - double(cpu_cold_bytes + pcie_weight_bytes + dense_host_read_bytes));
         w.kv_read_bytes = std::max(0.0, w.kv_read_bytes - double(pcie_kv_pinned_bytes + pcie_kv_pageable_bytes));
         if (cpu_cold_bytes > 0) {
           // The adaptive quote already includes GPU reads of untaken candidates and the overlapping CPU branch.
@@ -2419,6 +2428,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
               /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
           step_sum += std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
         }
+        // The same rate choose_dense_paths prices host_read with, so the legacy and dense solves compare alike.
+        step_sum += double(dense_host_read_bytes) / dense_rates.mapped_bytes_per_ms;
         step_sum += req.speeds->price_host_read_ms(pcie_kv_pinned_bytes + pcie_kv_pageable_bytes);
         if (pcie_kv_pageable_bytes > 0) {
           step_sum += double(pcie_kv_pageable_bytes) / r_stage_host;

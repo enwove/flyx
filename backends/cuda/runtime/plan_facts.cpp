@@ -13,6 +13,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
+#include "backends/cuda/runtime/offload/dense_read.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/q4k_panel.h"
@@ -68,6 +69,14 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   out->capture_seconds = double(m->graph_capture_ns.load(std::memory_order_relaxed)) * 1e-9;
   const bool has_paged_moe =
       std::any_of(m->blocks.begin(), m->blocks.end(), [](const Block& b) { return std::holds_alternative<MoeBlock>(b); });
+  try {
+    // The dense layers' in-place read, whatever the model's experts: a layout may leave any dense layer in host memory.
+    out->host_read_measured = dense_read_rate(m->blocks, m->opt) * 1e9;
+  } catch (const CudaContextFatal& e) {
+    return fail_exception(e, "plan_facts: ");
+  } catch (const std::exception&) {
+    out->host_read_measured = 0;  // no rate: the generic mapped read prices the dense layers
+  }
   if (!has_paged_moe) return 0;  // nothing offloaded: no choice to report
   try {
     out->rounds = nvfp4_rounds_of(m->opt.kernels);

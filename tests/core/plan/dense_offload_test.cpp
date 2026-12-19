@@ -9,7 +9,8 @@
 //   - UnifiedPlanner::solve_decode_layout on a 30B dense model (64 layers, 18 GB Q4_K-sized and 12 GB IQ3_XXS-sized):
 //     8 GB VRAM + 16 GB RAM (7 GB pinned) fits only by streaming pageable dense layers; 8 GB + 32 GB (13 GB pinned)
 //     streams over a fast H2D link and keeps reading in place where the link gives the copy no edge; a 16 GB card
-//     holding a 12 GB model keeps the legacy layout bit for bit; the same model and machine put dense MLPs on the CPU
+//     holding a 12 GB model keeps the legacy layout bit for bit; a measured dense read below the link's mapped rate
+//     prices the in-place reads and streams; the same model and machine put dense MLPs on the CPU
 //     for 1-row rounds and stream them for 8-row verify rounds.
 #include <algorithm>
 #include <cmath>
@@ -452,6 +453,53 @@ void test_decode_8g32g() {
         "8G + 32G, an even link: the read-in-place layout is kept, identical to the legacy one");
 }
 
+// The backend's measured dense read (a round's GEMV on host pages) below the generic mapped rate, as an RTX 5060 Ti
+// under Windows reads them (13 GB/s beside a 26 GB/s link): the chooser and the layout's own price both take it, so
+// overflow layers stream where the link alone would say no.
+void test_measured_dense_rate() {
+  HardwareSpeeds sp = machine(26.0, 26.0, 1.0, 1.0, false);
+  check(near(DenseRates::of(sp).mapped_bytes_per_ms, 26.0e6), "unmeasured: the mapped read prices dense layers");
+  sp.dense_host_read_bytes_per_ms = 13.0e6;
+  check(near(DenseRates::of(sp).mapped_bytes_per_ms, 13.0e6), "measured: the GEMV's rate prices dense layers");
+  // A measured in-place read holds the link for its whole read, twice a copy's time here: every layer streams.
+  DenseChoiceRequest req;
+  for (int i = 0; i < 8; ++i) req.objects.push_back(layer_object(i, i, false));
+  req.rows = 1;
+  req.base_serial_ms = 1.0;
+  req.streaming_allowed = true;
+  req.arena_held = true;
+  const DenseChoice c = choose_dense_paths(req, sp);
+  const double link_ms = 8.0 * double(280 * kMiB) / 26.0e6;
+  check(count_path(c, DensePath::streamed) == 8, "a slow in-place read holds the link: every layer streams");
+  check(c.round_ms >= link_ms * (1.0 - 1e-9) && c.round_ms < 0.6 * c.host_read_round_ms,
+        "the streamed round is the copies' link time, about half the in-place reads'");
+  // The decode layout: unmeasured, an even link keeps the legacy layout; measured, overflow layers stream and the
+  // legacy layout is priced at the same rate (it would otherwise look twice as fast as it runs).
+  DenseModel dm;
+  DenseRig even(dm, machine(26.0, 26.0, 40.0, 200.0, false));
+  even.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
+  even.req.state.decode_streamed_weights = true;
+  const UnifiedPlan e = even.solve();
+  check(e.ok && census(e).streamed == 0, "unmeasured even link: overflow layers are read in place");
+  HardwareSpeeds measured = machine(26.0, 26.0, 40.0, 200.0, false);
+  measured.dense_host_read_bytes_per_ms = 13.0e6;
+  DenseRig rig(dm, measured);
+  rig.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
+  const UnifiedPlan legacy = rig.solve();
+  rig.req.state.decode_streamed_weights = true;
+  const UnifiedPlan p = rig.solve();
+  check(legacy.ok && p.ok, "measured dense rate: both layouts solve: " + p.error);
+  if (!legacy.ok || !p.ok) return;
+  const Census lc = census(legacy), pc = census(p);
+  std::printf("measured dense rate 13 GB/s beside a 26 GB/s link: legacy %d read in place %.2f ms; streamed %d, "
+              "%d read in place, %.2f ms\n",
+              lc.host_read, legacy.exec_ms, pc.streamed, pc.host_read, p.exec_ms);
+  check(lc.host_read > 0 && legacy.exec_ms > e.exec_ms,
+        "measured: the legacy layout's in-place reads are priced at the GEMV's rate");
+  check(pc.streamed > 0 && p.exec_ms < legacy.exec_ms, "measured: overflow layers stream, a faster round");
+  check_step_lists(p, "measured dense rate");
+}
+
 void test_decode_16g_identity() {
   DenseModel dm;
   dm.layer_bytes = 180 * kMiB;  // 12 GB-class
@@ -755,6 +803,7 @@ int main() {
   test_pageable_and_streaming();
   test_decode_8g16g();
   test_decode_8g32g();
+  test_measured_dense_rate();
   test_decode_16g_identity();
   test_decode_rows_crossover();
   test_decode_stream_all();
