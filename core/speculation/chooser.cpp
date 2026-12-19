@@ -103,7 +103,6 @@ void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
   miss_ = kLookPriorMisses;
   if (shared_) shared_->lookup_seen(&look_, &miss_);
   probed_ = false;
-  spec_.reply();  // after the prompt's prefill no drafter's state follows a round
 }
 
 const flyx_stop_policy* RoundChooser::stop_policy(int drafter) const {
@@ -188,7 +187,7 @@ bool RoundChooser::Priced::learned(size_t round) const {
 }
 
 bool RoundChooser::looks_up(size_t context) const {
-  return lookup_on_ && context >= rests_until_ && !spec_.keeps_state(size_t(spec_.peek(int(context))));
+  return lookup_on_ && context >= rests_until_;
 }
 
 void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight, std::vector<RoundCandidate>* out) {
@@ -211,11 +210,8 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
     }
     return;
   }
-  // A round that runs alone: a tree's (launch_batch), or one of more rows than a round of several sessions holds.  (A
-  // drafter's warm-up is no tree: it may go out with other sessions' rounds, its canvas pass a sequence at a time.)
-  auto alone = [&](size_t i) {
-    return ((*widths_)[i] > 0 && spec_.is_tree(i)) || (*widths_)[i] + 1 > FLYX_MAX_ROWS;
-  };
+  // A round that runs alone: a tree's (launch_batch), or one of more rows than a round of several sessions holds.
+  auto alone = [&](size_t i) { return spec_.is_tree(i) || (*widths_)[i] + 1 > FLYX_MAX_ROWS; };
   if (!cycle_.empty()) {
     const size_t i = cycle_[cycled_ % cycle_.size()];
     out->push_back({{false, i, (*widths_)[i], (*drafters_)[i]}, spec_.round_tokens(i), spec_.cost(i, context_),
@@ -243,16 +239,15 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
     pref = wider;
   }
   const int pref_drafter = (*drafters_)[pref];
-  // An intra-round stopping plan (adaptive) for a model drafter's chains; never DV's, whose rounds are trees and its
-  // warm-up, and whose canvas follows its own rounds (keeps_state).  A run widened past what the drafter's adaptive
-  // round reaches (e.g., a stretched DFlash2 width past its trained block) keeps its fixed width while the run holds.
+  // An intra-round stopping plan (adaptive) for a model drafter's chains (never a tree's).  A run widened past what the
+  // drafter's adaptive round reaches (e.g., a stretched DFlash2 width past its trained block) keeps its fixed width while the run holds.
   const bool in_wide_run =
       widened || (!forced && run_drafter_ >= 0 && run_drafter_ == pref_drafter &&
                   size_t(pref_drafter) < stoppers_.size() && run_width_ > stoppers_[size_t(pref_drafter)].max_width());
   const bool past_adaptive = in_wide_run && pref_drafter >= 0 && size_t(pref_drafter) < stoppers_.size() &&
                              (*widths_)[pref] > stoppers_[size_t(pref_drafter)].max_width();
-  const bool use_adaptive = !forced && adaptive_on_ && !spec_.is_tree(pref) && !spec_.keeps_state(pref) &&
-                            adaptive_for(pref_drafter) && !past_adaptive;
+  const bool use_adaptive =
+      !forced && adaptive_on_ && !spec_.is_tree(pref) && adaptive_for(pref_drafter) && !past_adaptive;
   if (use_adaptive) {
     // Scored as the widest plan it reaches where the controller prefers a wider one: it verifies no more drafts.
     const int reach = stoppers_[size_t(pref_drafter)].max_width();
@@ -269,10 +264,10 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
     out->push_back({{false, pref, (*widths_)[pref], pref_drafter, false}, spec_.round_tokens(pref),
                     spec_.cost(pref, context_), !alone(pref), true});
   }
-  // Probes, plain-best rounds and a drafter's that keeps a state keep their exact solo choice.
-  if (forced || pref_drafter < 0 || spec_.keeps_state(pref)) return;
+  // Probes and plain-best rounds keep their exact solo choice.
+  if (forced || pref_drafter < 0) return;
   for (size_t i = 0; i < widths_->size(); ++i) {
-    if (i == pref || alone(i) || spec_.keeps_state(i)) continue;  // DV's rounds never in place of another's
+    if (i == pref || alone(i)) continue;
     const int d = (*drafters_)[i];
     // For an untried drafter, keep only its own widths so it still drafts once on round 1; otherwise also allow plain.
     if (d != pref_drafter && (untried || d >= 0)) continue;
@@ -285,7 +280,6 @@ void RoundChooser::commit(const RoundChoice& choice, int in_flight) {
   if (choice.lookup) {
     lookup_mode_ = true;
     probed_ = true;
-    spec_.restart();  // a round of none of the controller's plans: a drafter's state that follows its own is behind
     return;
   }
   if (in_flight == 0) lookup_mode_ = false;
@@ -401,10 +395,9 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
                                                  round.adaptive && ms > 0);
       }
     }
-    // The runs are a model drafter's chains (DFlash2's block): no tree's, and none of DV, whose canvas follows its
-    // own rounds.  An adaptive round whose chosen checkpoint reaches kRunWidth can also trigger run widening.
-    const bool chains = !round.lookup && !spec_.is_tree(round.index) && round.drafter >= 0 &&
-                        !spec_.keeps_state(round.index);
+    // The runs are a model drafter's chains (DFlash2's block): no tree's.  An adaptive round whose chosen checkpoint
+    // reaches kRunWidth can also trigger run widening.
+    const bool chains = !round.lookup && !spec_.is_tree(round.index) && round.drafter >= 0;
     const int eff_w = round.adaptive && actual_width >= 0 ? actual_width : round.width;
     const int at = static_cast<int>(tokens.size());
     if (chains && !round.adaptive && round.width > kRunWidth) {  // a wider round against the narrow one

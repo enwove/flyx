@@ -133,7 +133,7 @@ int attention_layers(const Qwen4Trunk& t) {
   return n;
 }
 
-// The geometry CUDA's build_seq gives a session of `max_ctx` without EAGLE-4 or DV (cap = max_ctx + max(2
+// The geometry CUDA's build_seq gives a session of `max_ctx` without EAGLE-4 (cap = max_ctx + max(2
 // FLYX_MAX_ROWS, wide_rows)), every target cache at `home`.
 Geometry session(const Qwen4Trunk& t, int64_t max_ctx, KvHome home = KvHome::paged, int wide_rows = FLYX_MAX_ROWS,
                  int rows_cap = kRowsCap) {

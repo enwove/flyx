@@ -190,7 +190,9 @@ extern "C" {
  * prefetch for what a request's inputs will read off the device, PLE n-gram rows and token-embedding rows of a prompt
  * range (now for prompts with images too) and the disk-offloaded vision encoder's weights before an image's CPU
  * decode. */
-#define FLYX_BACKEND_ABI_VERSION 131u
+/* ABI 132: the DV drafter removed: its two block kinds with their structs and tree enum, its canvas state kind, and
+ * flyx_state::slots / topk / rank (the canvas's alone). */
+#define FLYX_BACKEND_ABI_VERSION 132u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -401,7 +403,7 @@ typedef struct {
 } flyx_vnorm;
 
 /* A low-rank adapter on a linear y = W x (ABI 42): y = W x + scale b (a x), a [rank, in], b [out, rank], both bf16
- * (ABI 43: the scale; DV's canvas adapters have none, scale 1); a target's own may also be f16 or f32 (ABI 50: a PEFT
+ * (ABI 43: the scale); a target's own may also be f16 or f32 (ABI 50: a PEFT
  * adapter given beside the model), which the backends run as bf16.  rank 0: none, as a block built zeroed has. */
 typedef struct {
   int32_t a, b, rank;
@@ -432,11 +434,6 @@ typedef enum {
   FLYX_STATE_KV = 1,     /* `layers` K/V caches of n_kv x head_dim per position */
   FLYX_STATE_GDN = 2,    /* gated delta net: state [nv][dv][dk], conv window [conv - 1][2 nk dk + nv dv] */
   FLYX_STATE_RING = 3,   /* `width` floats per position, kept for the positions a rollback can reach */
-  /* DV's canvas (ABI 42, flyx_dv_block): per slot of `slots`, its next input token, its expected embedding (`width`
-   * floats), its top `topk` candidates with their log-probabilities and its selector projection (`rank` floats); and
-   * the position the canvas follows.  Not positional and not kept in checkpoints: a prefill, rewind or restore leaves
-   * it unknown, and the drafter starts it over (only drafting reads it). */
-  FLYX_STATE_CANVAS = 4,
   /* Causal short-convolution recurrent history (ABI 45): `conv - 1` rows of `channels` float32 values per logical
    * layer; folded to accepted rows at commit, rewound inside FLYX_ROUND_SLOTS, and saved in checkpoints/snapshots. */
   FLYX_STATE_SHORTCONV = 5,
@@ -452,9 +449,8 @@ typedef struct {
   int32_t draft;                       /* only drafting reads it, so it never changes the output */
   int32_t layers, n_kv, head_dim;      /* KV */
   int32_t nk, nv, dk, dv, conv;        /* GDN; SHORTCONV uses conv */
-  int32_t width;                       /* RING; CANVAS: the hidden size */
+  int32_t width;                       /* RING */
   int32_t head_order;                  /* GDN: flyx_gdn_head_order */
-  int32_t slots, topk, rank;           /* CANVAS (ABI 42): slots, candidates a slot keeps, the selector's rank */
   int32_t window;                      /* KV (ABI 45): sliding window size (> 0: fixed ring); 0 = full context */
   int32_t channels;                    /* SHORTCONV (ABI 45): channel count per logical layer */
   int32_t pad0;
@@ -493,8 +489,6 @@ typedef enum {
   FLYX_BLOCK_MTP = 6,
   FLYX_BLOCK_DFLASH2 = 7,
   FLYX_BLOCK_DFLASH2_LAYER = 8,
-  FLYX_BLOCK_DV = 9,           /* ABI 42 */
-  FLYX_BLOCK_DV_LAYER = 10,    /* ABI 42 */
   FLYX_BLOCK_VISION_STEM = 11, /* ABI 44: patch embed + optional bias + optional pos embed / cls */
   FLYX_BLOCK_VIT_ATTN = 12,    /* ABI 44: bidirectional ViT self-attention */
   FLYX_BLOCK_VIT_MLP = 13,     /* ABI 44: ViT FFN (2-layer standard or 3-layer gated) */
@@ -874,70 +868,6 @@ typedef struct {
                                         * the backend choose, or request EXACT (as stored), Q8 or NVFP4 */
 } flyx_kv_shared_mtp_block;
 
-/* The tree DV drafts (flyx_dv_block.tree; ops/draft/ref.h). */
-typedef enum {
-  FLYX_DV_TREE_BEAM = 0,  /* beam_tree, bifill-dv's DYN=T:W[:cov]: the `beam` best nodes a depth, then the T best */
-  FLYX_DV_TREE_POOL = 1   /* pool_tree, ST T/R/1: rank tuples leaving the selector's best path once at rank <= R */
-} flyx_dv_tree;
-
-/* A layer of DV's canvas (ABI 42): the target's attention block `attn` and MLP block `mlp` run the canvas rows with
- * their base weights (never an adapter of the target's own), these norms in place of the blocks' norms, and an
- * adapter on each of the layer's linears (lora[flyx_linear]). */
-typedef struct {
-  int32_t attn, mlp;                   /* blocks of the target (FLYX_BLOCK_ATTN, FLYX_BLOCK_MLP) */
-  flyx_norm norm, post_norm;           /* before the attention and before the MLP */
-  flyx_lora lora[FLYX_LINS];
-} flyx_dv_layer_block;
-
-/* DV, bifill-dv's drafter (ABI 42; docs/design/dv.md, python/reference/flyx_ref/dv.py): `slots` canvas rows after a
- * round's anchor run the target's layers (DV_LAYER blocks, one per target layer) in a pass of their own, and a
- * selector grows the next round's tree from what they predict.  Its rounds are trees of drafts, chosen every round
- * beside rounds of other kinds (the engine's plain decoding and lookup rounds; pinned: alone).
- *   CONTEXT in a prefill program: the canvas starts over (every slot MASK, z = 0).
- *   CONTEXT in a round, after ACCEPT: the canvas pass.  With s the round's first position (its anchor's), slot w is
- *     a row at position s + 1 + w that sees the cache up to s, the anchor included, and every slot (causal: the
- *     slots up to itself), never the tree.  Its input is
- *       x_w = (cv_w == mask_token ? mask_emb : embedding[cv_w]) + res_out (silu(g) * u),  [u | g] = res_in z_w,
- *     cv_w and z_w the slot's input token and expected embedding (0 for a new slot); after the layers, norm and the
- *     head's weight give its logits: its `topk` best tokens (ties to the lower id), their probabilities p under the
- *     whole vocabulary, z' = sum over the first res_k of p_k embedding[i_k], and h, its normed hidden state.  The
- *     canvas then slides by the n tokens the round committed: slot w takes slot w + n's (none past the canvas: MASK,
- *     z = 0, no candidates), its input the top token where that has probability >= fill, else MASK.
- *   DRAFT (arg1 = FLYX_DRAFT_TREE): the round's tree of arg0 drafts from the slid canvas.  Depth d + 1 is slot d's
- *     candidates, scored by the selector after each candidate of slot d - 1 (the anchor for slot 0):
- *       S(prev, b) = (sel_alpha log max(p_b, 1e-9) + <A embedding[prev] * H h, B embedding[cand_b]> / sqrt(sel_rank))
- *                    / sel_temp,
- *     log-softmax over the slot's candidates, and the tree `tree` names (ops/draft/ref.h).  A canvas that is not the
- *     one the round before left (after a prefill, a rewind, a restore, a round of another kind) drafts arg0 MASKs
- *     under the anchor instead and starts over.
- * Only drafting reads the canvas and these weights: they never change the output. */
-typedef struct {
-  int32_t hidden, vocab;
-  int32_t slots;                       /* N canvas rows */
-  int32_t tree;                        /* flyx_dv_tree */
-  int32_t tree_width;                  /* T: the drafts a tree holds at most (a round's DRAFT asks for arg0 <= T) */
-  int32_t beam;                        /* BEAM: nodes kept a depth */
-  int32_t cov;                         /* BEAM: an edge into slot d adds log max(sum_k exp(lp_k), 1e-6), lp_k =
-                                          log max(p_k, 1e-9) over its topk candidates (ops::slot_coverage) */
-  int32_t pool_ranks;                  /* POOL: the ranks a deviation from the selector's best path reaches */
-  int32_t topk;                        /* candidates a slot keeps: 16 (bifill-dv's; the only count models/ give) */
-  int32_t res_k;                       /* candidates z' sums: 16, the first res_k of the topk */
-  int32_t mask_token;
-  int32_t causal;                      /* a slot sees only the slots up to itself */
-  float fill;                          /* a slot's top token is its next input from this probability on */
-  float sel_temp;                      /* the selector's scores are divided by it (1: bifill-dv's) */
-  int32_t embed, head;                 /* the target's blocks: the canvas reads the table and the head's weight */
-  int32_t first_layer, layers;         /* DV_LAYER blocks, the target's layers in order */
-  flyx_norm norm;                      /* the canvas's final norm, in place of the head's */
-  int32_t mask_emb;                    /* [hidden] */
-  int32_t res_in;                      /* [2 hidden, hidden]: u's rows, then g's */
-  int32_t res_out;                     /* [hidden, hidden] */
-  int32_t sel_rank;
-  int32_t sel_a, sel_h, sel_b;         /* [sel_rank, hidden], float32 */
-  int32_t sel_alpha;                   /* [1], float32 */
-  int32_t canvas;                      /* state: FLYX_STATE_CANVAS */
-} flyx_dv_block;
-
 /* ---- Composable Vision Encoder Blocks (ABI 44) ----------------------------------
  * Parameterized building blocks shared across vision-language architectures
  * (Qwen3.5/3.8, SigLIP/Gemma3, Pixtral, InternVL, Llama4): adding a new VLM
@@ -1172,8 +1102,6 @@ typedef struct {
     flyx_mtp_block mtp;
     flyx_dflash2_block dflash2;
     flyx_dflash2_layer_block dflash2_layer;
-    flyx_dv_block dv;                  /* ABI 42 */
-    flyx_dv_layer_block dv_layer;      /* ABI 42 */
     flyx_vision_stem_block vision_stem;   /* ABI 44 */
     flyx_vit_attn_block vit_attn;         /* ABI 44 */
     flyx_vit_mlp_block vit_mlp;           /* ABI 44 */
@@ -1213,8 +1141,7 @@ typedef enum {
                              * the norm of the drafter's head block first (DSpark: ABI 45, DFlash2: ABI 46) */
   FLYX_NODE_DRAFT,       /* drafter `block` proposes arg0 tokens after the anchor; arg1 = FLYX_DRAFT_TREE: a
                              * tree of them, which the round verifies as a tree (ABI 24) */
-  FLYX_NODE_CONTEXT,     /* drafter `block` takes the pass's rows (a round's: the accepted ones) as context; DV's
-                             * (ABI 42): its canvas pass in a round, starting its canvas over in a prefill */
+  FLYX_NODE_CONTEXT,     /* drafter `block` takes the pass's rows (a round's: the accepted ones) as context */
   FLYX_NODE_ACCEPT,      /* compare drafts with the target's choices, advance, emit */
   FLYX_NODE_COMMIT,      /* fold recurrent state to the accepted rows */
   FLYX_NODE_GIVEN,       /* the launch's drafts (gen.drafts) are the round's arg0 drafts; no drafter runs (block -1);
@@ -1248,7 +1175,7 @@ typedef enum {
 #define FLYX_GIVEN_TREE 1
 /* FLYX_NODE_DRAFT's arg1: the drafter proposes its arg0 drafts as a tree, best first by its own scores (each node
  * the most likely continuation of one already in the tree), and the round verifies the tree.  A backend refuses a
- * drafter that cannot (ABI 24).  DV drafts nothing but trees, its own (flyx_dv_block, ABI 42). */
+ * drafter that cannot (ABI 24). */
 #define FLYX_DRAFT_TREE 1
 
 typedef struct { int32_t kind, block, arg0, arg1; } flyx_node;

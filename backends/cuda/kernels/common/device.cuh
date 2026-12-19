@@ -14,7 +14,7 @@
 
 namespace flyx::cuda {
 
-// Most candidates a row has in topk_rows' per-thread lists (DV's slots; topk_rows past it: k_topk_wide).
+// Most candidates a row has in topk_rows' per-thread lists (topk_rows past it: k_topk_wide).
 constexpr int kTopMax = 16;
 
 // A block drafter's binary16 K/V cache value (ops/dtype/ref.h round_kv16): round to nearest, saturating at the

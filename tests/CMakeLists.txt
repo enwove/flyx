@@ -5,18 +5,15 @@
 #                        the .flyx reader on files that are wrong (write_flyx.h writes them)
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
 #                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
-#   ops/                 the float64 references' sums side by side: each output the bits of its sum alone; DV's
-#                        trees, selector table (ops/draft/) and canvas (ops/canvas/) vs the Python reference
-#   models/              a model's description from a GGUF file means the one from its .flyx file; DV's description
-#                        (blocks, state, programs, the drafter chosen) from the tiny Llama's DV file
+#   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
+#   models/              a model's description from a GGUF file means the one from its .flyx file
 #   models/drafters/     the DFlash2 drafter the architectures share: its config, the dense targets that take one
 #                        from a GGUF drafter file, drafter files that are refused
 #   core/exec/           telemetry (what the server reports to monitors), the request pipeline, a reply's text,
 #                        the scheduler (requests taking turns), the C API
 #   core/render/         chat templates vs transformers
 #   core/speculation/    which round a session launches next (the drafter's widths, lookup rounds)
-#   core/plan/           the memory budget (a context shrinks to what fits); the round plans of a drafter that drafts
-#                        alone (DV)
+#   core/plan/           the memory budget (a context shrinks to what fits); the round plans
 #   models/formats/      chat formats: reading replies back; renderers written for a template vs the Jinja engine;
 #                        reply grammars
 #   backends/cuda/       every CUDA kernel vs the float64 ops (ops/); a DFlash2 drafter's context ring (its slots,
@@ -25,20 +22,17 @@
 #   backends/cpu_ref/    the MLP and attention blocks the float64 backend refuses at open, as the CUDA backend does at
 #                        load; a session's allocation failed back to its caller
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
-#                        models and their golden outputs), and a real model vs transformers; a drafter on a
-#                        prompt set vs plain decoding and bifill-dv's references (check_dv.py: its counting and
-#                        scoring, and its rounds against the teacher-forced reference's, tested in check_dv_test.py)
+#                        models and their golden outputs), and a real model vs transformers
 #   apps/flyx-server/    the stored responses and the HTTP API (run against a live server)
 #   apps/flyx-cli/       the command line's file paths and flags, flyx bench on a prompt set (the tiny model),
 #                        flyx monitor's frame (a stand-in server)
 #   apps/common/         numbers given on the command line, the drafters fetched beside a model
 #   bench/ab/            two builds' records of one prompt set compared answer for answer, round for round
 #                        (same_runs.py)
-#   python/reference/    the Python reference vs transformers; its DV drafting emits plain decoding's tokens, its
-#                        canvas is transformers', the DV runners' results files keep their settings (free and
-#                        teacher-forced)
-#   python/convert/      the converter: configs and tokenizer pipelines it refuses, a post-processor's prefix; DV's
-#                        export and what is refused of it; a DV file's tensors are its sources' (check_dv_convert.py)
+#   python/reference/    the Python reference vs transformers
+#   python/convert/      the converter: configs and tokenizer pipelines it refuses, a post-processor's prefix; a
+#                        V-LoRA's export and what is refused of it; a V-LoRA file's tensors are its sources'
+#                        (check_lora_convert.py)
 #
 # Labels (docs/testing.md; the test presets in CMakePresets.json select by them).  Every test has one tier, what it
 # needs and so about what it costs:
@@ -46,10 +40,9 @@
 #   golden  a whole golden_test or gguf_e2e_test run  tools   a bench or tools script's own test (not the engine's)
 # and any of these aspects: gpu (a CUDA device: every test of the CUDA block below, and the ones above it that take
 # the CUDA backend too), gpu_serial (the device's free memory measured: runs alone), smoke (a golden or GPU test the
-# quick preset runs anyway), dv (DV's, not in production: tests/dv.cmake's, registered with FLYX_TEST_DV alone), server
-# (starts flyx serve).  The registering functions below label what they know; flyx_finish_test_labels() (each
+# quick preset runs anyway), server (starts flyx serve).  The registering functions below label what they know; flyx_finish_test_labels() (each
 # directory's end) gives a test without a tier one (tiny with a fixture, else unit), adds quick (unit and tiny tests
-# that need neither the GPU nor DV, and the smoke ones), unsets the shell's settings the test presets clear, and
+# that do not need the GPU, and the smoke ones), unsets the shell's settings the test presets clear, and
 # refuses the configure where a test breaks these rules.
 # The labels it cannot infer are at this file's end.
 # Labels are only ever appended (set_property(TEST ... APPEND PROPERTY LABELS ...)): one set elsewhere stays.
@@ -83,7 +76,7 @@ endfunction()
 # settings unset, the rules.
 function(flyx_finish_test_labels)
   set(tier_labels unit tiny golden tools)
-  set(aspect_labels gpu gpu_serial smoke dv server)
+  set(aspect_labels gpu gpu_serial smoke server)
   flyx_test_cleared_env(cleared_env)
   get_property(tests DIRECTORY PROPERTY TESTS)
   set(errors "")
@@ -106,11 +99,6 @@ function(flyx_finish_test_labels)
     get_test_property(${t} FIXTURES_REQUIRED fixtures)
     get_test_property(${t} FIXTURES_SETUP setups)
     get_test_property(${t} RUN_SERIAL serial)
-    # DV's tests are tests/dv.cmake's (labelled dv there): one named as DV's (dv, _dv, dv31_, ...) or needing DV's
-    # assets elsewhere would run without FLYX_TEST_DV and in every preset.
-    if(NOT "dv" IN_LIST labels AND (t MATCHES "(^|_)dv([0-9_]|$)" OR "dv_assets" IN_LIST fixtures))
-      string(APPEND errors "  ${t}: a DV test (by its name or DV's assets) outside tests/dv.cmake\n")
-    endif()
     set(tier ${labels})
     list(FILTER tier INCLUDE REGEX "^(unit|tiny|golden|tools)$")
     list(LENGTH tier n)
@@ -136,9 +124,6 @@ function(flyx_finish_test_labels)
     if("gpu_serial" IN_LIST labels AND NOT "gpu" IN_LIST labels)
       string(APPEND errors "  ${t}: gpu_serial outside a GPU test\n")
     endif()
-    if("smoke" IN_LIST labels AND "dv" IN_LIST labels)
-      string(APPEND errors "  ${t}: smoke on a DV test (quick runs no DV)\n")
-    endif()
     # A slot of the GPU (tests/gpu_resources.json, the presets' resourceSpecFile): CPU tests run beside the GPU's at
     # any -j, the GPU's bounded on their own.  Without a resource spec (no preset) ctest ignores it.  And
     # gpu_preflight before it (the GPU not already in use by another program), which takes no slot itself.
@@ -146,8 +131,7 @@ function(flyx_finish_test_labels)
       set_property(TEST ${t} PROPERTY RESOURCE_GROUPS "gpus:1")
       set_property(TEST ${t} APPEND PROPERTY FIXTURES_REQUIRED gpu_preflight)
     endif()
-    if("smoke" IN_LIST labels OR (tier MATCHES "^(unit|tiny)$" AND NOT "gpu" IN_LIST labels
-                                  AND NOT "dv" IN_LIST labels))
+    if("smoke" IN_LIST labels OR (tier MATCHES "^(unit|tiny)$" AND NOT "gpu" IN_LIST labels))
       set_property(TEST ${t} APPEND PROPERTY LABELS quick)
     endif()
   endforeach()
@@ -396,7 +380,6 @@ flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
 flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp NO_PCH)
-target_compile_definitions(llama_models_test PRIVATE FLYX_ENABLE_DV=$<BOOL:${FLYX_ENABLE_DV}>)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
 flyx_add_unit_test(vision_test e2e/vision_test.cpp)
 add_dependencies(vision_test flyx-cpu_ref)
@@ -491,7 +474,7 @@ target_link_libraries(capi_test PRIVATE flyx_core)
 
 # Tiny random model (BF16 and an NVFP4 copy) + golden outputs from the Python
 # reference (needs torch, transformers, tokenizers, safetensors).  Generated
-# once per build tree.  DV's (make_tiny.py --group dv) are tests/dv.cmake's.
+# once per build tree.
 set(ASSETS ${CMAKE_BINARY_DIR}/assets)
 add_test(NAME make_assets
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_tiny.py ${ASSETS} --group core)
@@ -666,8 +649,9 @@ add_test(NAME http_util COMMAND http_util_test)
 add_test(NAME round_chooser COMMAND chooser_test)
 # A long prompt's lookup index that host memory refuses: no lookup rounds, nothing thrown to the scheduler (no model).
 add_test(NAME lookup_memory COMMAND lookup_memory_test)
-# Round costs timed at load at two contexts: what a device takes, not what another program's work made them (no model).
-add_test(NAME round_costs_plausible COMMAND calibrate_test)
+# Round costs timed at load: a round counted timed only where every read of its launches succeeded, the scratch
+# sequence's layout and the calibration bindings (no model).
+add_test(NAME round_calibration COMMAND calibrate_test)
 # Round costs learned from the rounds read, and the controller choosing by them at the context (no model).
 add_test(NAME round_costs_learned COMMAND round_costs_test)
 # A drafter's stopping policy: live round costs in, what it learned kept, a round's real time its throughput (no model).
@@ -741,8 +725,7 @@ set_tests_properties(exec_plan_trace PROPERTIES FIXTURES_REQUIRED assets)
 # file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
 # with 32 and 64 GB of RAM (no model, no GPU).
 add_test(NAME file_fit COMMAND file_fit_test)
-# The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
-# alone) where the backend runs them, else as without it.
+# The round plans: plain decoding's, lookup's and a drafter's where the backend runs them.
 add_test(NAME round_plans COMMAND plans_test)
 # A reply's text: characters shown whole, stop strings, which tokens count as shown (the tiny model's tokenizer).
 add_test(NAME reply_text COMMAND reply_text_test ${ASSETS}/tiny.flyx)
@@ -763,13 +746,12 @@ add_test(NAME ref_sums COMMAND sums_test)
 add_test(NAME vision COMMAND vision_test)
 set_tests_properties(vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:vision_test>")
 # The target's own adapters (a V-LoRA, ABI 43) from the tiny Llama's V-LoRA files (models/llama): on every linear of
-# every layer, their rank and scale; headers and tensors that do not fit refused.  nodv: without tiny_llama_dv_lora.flyx
-# (DV's assets: llama_models_dv in tests/dv.cmake runs the rest).
-add_test(NAME llama_models COMMAND llama_models_test ${ASSETS} nodv)
-# A V-LoRA alone (scale 0.5): its tensors are export_dv.py --vlora's (bifill-dv's checkpoint's, byte for byte), as the
-# reference loads them.
-flyx_add_py_test(lora_convert ${CMAKE_SOURCE_DIR}/tests/python/convert/check_dv_convert.py PY_FLAGS -I
-                 ARGS ${ASSETS}/tiny_llama_lora.flyx ${ASSETS}/dv_tiny/export_vlora --vlora ${ASSETS}/dv_tiny/vlora16.pt
+# every layer, their rank and scale; headers and tensors that do not fit refused.
+add_test(NAME llama_models COMMAND llama_models_test ${ASSETS})
+# A V-LoRA alone (scale 0.5): its tensors are export_vlora.py's (its checkpoint's in bf16, byte for byte), the target's
+# the Hugging Face directory's.
+flyx_add_py_test(lora_convert ${CMAKE_SOURCE_DIR}/tests/python/convert/check_lora_convert.py PY_FLAGS -I
+                 ARGS ${ASSETS}/tiny_llama_lora.flyx ${ASSETS}/vlora_tiny/export_vlora --vlora ${ASSETS}/vlora_tiny/vlora16.pt
                       --hf ${ASSETS}/hf_llama
                  FIXTURES assets)
 # The bf16 prefill residual's decision on each backend (-v): taken by an all-W4A4 stack, never with adapters.
@@ -1172,9 +1154,6 @@ if(TARGET flyx-cuda)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
   endif()
-  if(FLYX_ENABLE_DV)
-    target_sources(cuda_op_test PRIVATE backends/cuda/op_test_dv.cu)
-  endif()
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels flyx_cuda_cold_cpu)
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
@@ -1318,20 +1297,6 @@ foreach(t IN LISTS flyx_dir_targets)
     flyx_program(${t})
   endif()
 endforeach()
-
-# DV (not in production): its tests and assets only with FLYX_TEST_DV (the *-full configure presets).  Without it,
-# dv_not_configured stands in for them: skipped, but failed where a test preset asks for DV (FLYX_TEST_REQUIRE_DV: the
-# full presets), so that a full run in a tree configured without DV fails instead of passing short.
-if(FLYX_TEST_DV)
-  include(${CMAKE_CURRENT_SOURCE_DIR}/dv.cmake)
-else()
-  string(CONCAT flyx_dv_off "import os, sys; print('DV tests are not registered in this tree: configure it with "
-                "-DFLYX_TEST_DV=ON (cmake --preset dev-full, cpu-full, ...-windows-full)'); "
-                "sys.exit(1 if os.environ.get('FLYX_TEST_REQUIRE_DV') else 77)")
-  add_test(NAME dv_not_configured COMMAND ${Python3_EXECUTABLE} -c "${flyx_dv_off}")
-  set_tests_properties(dv_not_configured PROPERTIES SKIP_RETURN_CODE 77)
-  set_property(TEST dv_not_configured APPEND PROPERTY LABELS unit dv)
-endif()
 
 # Labels flyx_finish_test_labels cannot infer (the registering functions give golden, gpu_serial, server and tools;
 # the CUDA block gpu).  smoke: the golden and GPU tests quick runs too.  quick takes as long as its longest tests,

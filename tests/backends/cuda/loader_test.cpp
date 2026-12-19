@@ -52,11 +52,6 @@
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
 namespace flyx::cuda {
-#if FLYX_ENABLE_DV
-// regions/plan.cpp: whether lower() takes a DV node, which it asks of each one (no header declares it)
-bool dv_runs(const flyx_bmodel* m, const DvBlock& v, const flyx_node& n, std::string* why);
-#endif
-
 namespace {
 bool refuse_room = false;
 bool room_error = false;  // the room check fails otherwise than for want of memory
@@ -1231,69 +1226,7 @@ void mtp_layer_stages() {
   mlp_refused(g, "an MTP layer's MLP with a per-layer stage is refused");
 }
 
-#if FLYX_ENABLE_DV
-// DV's canvas pass runs the target's attention and MLP blocks its own way (dv_context): where a block has a stage
-// that pass does not run, lower goes without DV and says why (dv_runs), as it does for an output gate; the model
-// still loads.
-void dv_canvas_stages() {
-  flyx_bmodel m;
-  AttnBlock a;
-  a.hidden = a.hd = 64;
-  a.nh = a.nkv = 1;
-  a.scale = 0.125f;  // 1 / sqrt(hd)
-  MlpBlock f;
-  f.hidden = f.inter = 64;
-  DvLayer l;
-  l.attn = 0;
-  l.mlp = 1;
-  DvBlock v;
-  v.first_layer = 2;
-  v.n_layers = 1;
-  const flyx_node canvas{FLYX_NODE_CONTEXT, 3, 0, 0};
-  std::string why;
-  static float one = 1.f;  // only the pointers' presence is read
-  static const double still = 0.0;
-  auto runs = [&](const AttnBlock& attn, const MlpBlock& mlp) {
-    m.blocks = {attn, mlp, l, v};
-    return dv_runs(&m, v, canvas, &why);
-  };
-  require(runs(a, f), "DV's canvas pass over a plain attention and MLP block");
-  AttnBlock b = a;
-  b.gate = true;
-  require(!runs(b, f) && why.find("without an output gate") != std::string::npos,
-          "DV's canvas pass over an attention with an output gate is not run");
-  auto not_run = [&](const AttnBlock& attn, const MlpBlock& mlp, const char* what) {
-    require(!runs(attn, mlp) && why.find("DV's canvas pass runs attention with plain rotary") != std::string::npos,
-            what);
-  };
-  b = a;
-  b.rope = &still;
-  not_run(b, f, "DV's canvas pass over an attention with proportional rotary is not run");
-  b = a;
-  b.v_from_k = true;
-  not_run(b, f, "DV's canvas pass over an attention whose v is k's projection is not run");
-  b = a;
-  b.v_eps = 1e-6f;
-  not_run(b, f, "DV's canvas pass over an attention with a v norm is not run");
-  b = a;
-  b.kv_shared = true;
-  not_run(b, f, "DV's canvas pass over an attention reading another block's K/V is not run");
-  b = a;
-  b.post_norm.w = &one;
-  not_run(b, f, "DV's canvas pass over an attention with a norm after o is not run");
-  b = a;
-  b.scale = 1.f;
-  not_run(b, f, "DV's canvas pass over an attention with a scale of its own is not run");
-  MlpBlock g = f;
-  g.act = FLYX_MOE_GELU_TANH;
-  not_run(a, g, "DV's canvas pass over a GELU MLP is not run");
-  g = f;
-  g.post_norm.w = &one;
-  not_run(a, g, "DV's canvas pass over an MLP with a norm after down is not run");
-}
-#endif
-
-// MTP's, EAGLE-4's and DV's drafts gather the target's embedding rows as stored: each is refused beside an embedding
+// MTP's and EAGLE-4's drafts gather the target's embedding rows as stored: each is refused beside an embedding
 // with a scale (Gemma's), and opens beside one without.
 void drafters_beside_scaled_embedding() {
   flyx_bmodel m;
@@ -1315,12 +1248,6 @@ void drafters_beside_scaled_embedding() {
   g.n_cands = 64;
   g.embed = 0;
   g.attn = a;
-#if FLYX_ENABLE_DV
-  DvBlock v;
-  v.hidden = 64;
-  v.topk = v.res_k = 16;
-  v.embed = 0;
-#endif
   std::string why;
   for (const bool with_scale : {false, true}) {
     e.scale = with_scale ? 8.f : 1.f;
@@ -1329,10 +1256,6 @@ void drafters_beside_scaled_embedding() {
                                                              : "an MTP layer beside an embedding as stored opens");
     require(supported(&m, g, &why) != with_scale, with_scale ? "EAGLE-4 beside a scaled embedding is refused"
                                                              : "EAGLE-4 beside an embedding as stored opens");
-#if FLYX_ENABLE_DV
-    require(supported(&m, v, &why) != with_scale, with_scale ? "DV beside a scaled embedding is refused"
-                                                             : "DV beside an embedding as stored opens");
-#endif
   }
 }
 
@@ -1939,7 +1862,7 @@ void new_kinds_in_descriptor_checks() {
   a.blocks = &assistant;
   a.n_blocks = 1;
   const char* drafter = layer_major_refusal(a);
-  require(drafter && std::string(drafter) == "an MTP, EAGLE-4 or DV drafter",
+  require(drafter && std::string(drafter) == "an MTP or EAGLE-4 drafter",
           "layer-major passes are refused beside a kv-shared MTP drafter, as beside MTP");
   flyx_block inputs{};
   inputs.kind = FLYX_BLOCK_PER_LAYER_INPUT;
@@ -5368,9 +5291,6 @@ int main(int argc, char** argv) {
     sparse_attention_head_dim();
     post_norm_adapters();
     mtp_layer_stages();
-#if FLYX_ENABLE_DV
-    dv_canvas_stages();
-#endif
     drafters_beside_scaled_embedding();
     batched_attention();
     staging_width();

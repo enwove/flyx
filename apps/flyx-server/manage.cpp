@@ -3,7 +3,7 @@
 //
 //   GET /v1/load          the load's state (ModelHost::status; also telemetry's "load")
 //   POST /v1/load         {"model": PATH or HUB NAME, "drafters": [...], "lora": DIR or HUB NAME, "ctx": N,
-//                         "drafter": "mtp|dflash2|dflash|dspark|dspine|eagle4|dv|all|none", "speculative": BOOL,
+//                         "drafter": "mtp|dflash2|dflash|dspark|dspine|eagle4|all|none", "speculative": BOOL,
 //                         "prefer": "context|quality", "kv": "fp8|16", "name": ID}
 //                         -> 202 and the state; 409 while one loads
 //   DELETE /v1/load       stops a fetch under way (what came stays for the next try)

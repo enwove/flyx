@@ -137,8 +137,6 @@ inline void destroy_side(SideStream& s) {
 // The CUDA backend's options (flyx_open_options::options, "key=value,..."):
 //   profile=1             time every node of every pass, printed when the session ends (no graphs)
 //   graphs=0              launch a round's kernels one by one instead of replaying its graph
-//   dv_conditional=0      a DV round's canvas pass inline in the round's graph, not the body of a conditional node that
-//                         skips it after a no-op round (measurement and tests: what the conditional node takes)
 //   fusion=0              the generic implementation of every region, no fused overrides
 //   gdn_round=0           a GDN layer's round as four kernels, not one
 //   gdn_round_cluster=0   that one kernel as one CTA a head, not a cluster of blocks (sm_90 and later; the same bits,
@@ -247,7 +245,6 @@ struct BackendOptions {
   bool profile = false, graphs = true, fusion = true;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
-  bool dv_conditional = true;  // option dv_conditional=0 clears it: DV's canvas pass inline in a round's graph
   bool stage_dma = true;
   // A fused prefill pass of more than FLYX_MAX_ROWS rows keeps its hyper-connection streams in bf16 (hc_wide16_pass):
   // option hc_wide16=0 clears it (float32 streams, the bits of every other pass).
@@ -586,7 +583,7 @@ struct LoadTimes {
 // kGraphParamCost times each byte past them (4 KB of parameters: 11.5 KiB a node); a copy node between device buffers
 // GraphPrices::copy (100 of them: 5.8 KiB a node), one to or from host memory nothing (100 to or from pinned or
 // host-mapped memory take no more than the graph's own 96 KiB, as do 100 memsets); a memset node kGraphSetBytes; any
-// other kGraphOtherBytes, and the graphs it holds (a conditional node's bodies: DV's canvas pass, regions/layers.cpp;
+// other kGraphOtherBytes, and the graphs it holds (a conditional node's bodies;
 // a child graph) each a graph of its own, its nodes priced the same way (a conditional node with a body of 1, 100 and
 // 400 kernels: 192, 256 and 1440 KiB a graph, 96 and 128 KiB more than a chain of 1 and 400); the graph itself
 // kGraphBytes (96 KiB for a graph of one node); and its branches past a node's first (a side stream's forks), the
@@ -1009,7 +1006,6 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::StateTable states;
   int hidden = 0, vocab = 0;  // the residual stream's width, the vocabulary
   flyx::cuda::ModelDrafters drafters;  // the step and block drafters' head blocks (drafter_family.h)
-  int dv_block = -1;                   // the DV drafter, -1: none
   int head_block = -1;                 // the head they read
   // The MTP layer's own device allocations: those bind() made while it bound the blocks of the MTP layer's
   // drafter_weights parts unpacked (paged weights; mtp_part_blocks_of).  The only planes bind_weights moves into
@@ -1447,25 +1443,6 @@ struct flyx_seq {
   int top_rows = 0;
   float* cz = nullptr;  // sampling scratch: head rows x vocab
   int* ci = nullptr;
-  // DV (docs/design/dv.md): the canvas the next round's tree grows from, what the canvas pass after a round leaves,
-  // the round's selector table [depths][16][16], and that pass's rows (`slots` of them, a pass of its own: their
-  // buffers, logits, attention partials and GEMM scratch), whose K/V go to the caches' scratch slots [s0, s0 + slots)
-  // past the text's.  All on the device: a round's graph reads and writes them, two rounds in flight.
-  struct DvRows {
-    flyx::cuda::DvCanvas canvas{};
-    flyx::cuda::DvStats stats{};
-    float* table = nullptr;
-    float *x = nullptr, *h = nullptr, *proj = nullptr, *act = nullptr, *q = nullptr, *lora = nullptr, *ug = nullptr,
-          *logits = nullptr, *part = nullptr;
-    // The adapters' products in bf16, as the drafting GEMMs write them for their b (ld_lora).
-    flyx::cuda::bf16* lora16 = nullptr;
-    // A round graph's canvas pass, captured on a stream of its own as the body of a conditional node that skips it
-    // after a no-op round (dv_context_unless_noop); off where the driver refused such a graph.
-    cudaStream_t body = nullptr;
-    bool skip_noop = true;
-    int ld_lora = 0, splits = 0, s0 = -1;
-    flyx::cuda::Scratch scratch{};
-  } dv;
   int ld_proj = 0, ld_act = 0, ld_feats = 0, ld_ckv = 0;
 
   // host mirror (valid whenever nothing is in flight)
@@ -1598,7 +1575,6 @@ struct flyx_seq {
     for (auto e : stage_free)
       if (e) cudaEventDestroy(e);
     flyx::cuda::destroy_side(stage_side);
-    if (dv.body) cudaStreamDestroy(dv.body);
     flyx::cuda::destroy_side(side);
     if (expert_read) cudaEventDestroy(expert_read);
     flyx::cuda::destroy_side(expert_side);
@@ -1872,8 +1848,6 @@ struct flyx_seq {
   // attention, waits for its copy and copies the pass's own rows (all of them without stage_begin: a batch's pass);
   // stage_after marks the staging free and starts the copy of the next one that uses it; stage_end joins the stream
   // back.
-  // stage_text, for a pass after the round's attentions (DV's canvas, whose own rows go to the staging past the
-  // text): the positions in host memory before P->position, at once.
   struct StageItem {
     int kv = -1;        // the cache (index in kv)
     bool copy = false;  // a chunk of its low-bit copy (copy_plan's `chunk`, in ring buffer `slot`), else its views
@@ -1936,7 +1910,6 @@ struct flyx_seq {
   void stage_before(const flyx::cuda::KvBuf& kb, int pos_add, int span, cudaStream_t st);
   void stage_after(const flyx::cuda::KvBuf& kb, cudaStream_t st);
   void stage_end(cudaStream_t st);
-  void stage_text(const flyx::cuda::KvBuf& kb, cudaStream_t st);
   void create_stage_stream();
   std::vector<void*> host_allocs;
   // The host arena where the driver's own allocation was refused (host_arena_alloc): pages of the process's own,
@@ -2171,11 +2144,6 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
 // The host bytes a position of the target's hosted QSA layers takes under these options (ABI 129:
 // flyx_backend_api::qsa_host_bytes_per_position): pure host, no device.
 int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t* out_bytes);
-// The DV block i's selector token tables (DvBlock::sel_ta, sel_tb: [vocab][sel_rank] float32 each, counted with the
-// weights), made once, when lowering a plan that drafts with them: past bind, where out of GPU memory is no refusal
-// of the model but a plan the engine lowers again once the backend has given back what it keeps for speed (trim).
-void make_dv_tables(flyx_bmodel* m, int i);
-bool build_dv_tables_into(flyx_bmodel* m, int i, float* dst_ta, float* dst_tb, bool to_device);
 
 // loader/weights.cpp
 bool want_sign_head(const HeadBlock& h, const BackendOptions& o);
@@ -2230,7 +2198,7 @@ int max_drafts(const Block& drafter);  // most drafts a round of this drafter ca
 // runs on the buffers then.
 int ensure_prefill_rows(flyx_bmodel* m, int rows);
 bool layer_major_model_takes(flyx_bmodel* m, std::string* why = nullptr);
-// Why a description's topology runs no layer-major pass ("an MTP, EAGLE-4 or DV drafter", "per-layer inputs",
+// Why a description's topology runs no layer-major pass ("an MTP or EAGLE-4 drafter", "per-layer inputs",
 // "adapters"); nullptr where it may.  The load keeps it as flyx_bmodel::layer_major_model_refusal.
 const char* layer_major_refusal(const flyx_model_desc& d);
 int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out);
@@ -2368,11 +2336,8 @@ void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true);
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
 void sync_stream(flyx_seq* s);
-void set_params(flyx_seq* s, int position, int anchor, int round);  // and forget_canvas
+void set_params(flyx_seq* s, int position, int anchor, int round);
 void reset_state(flyx_seq* s, int anchor);
-// DV's canvas follows no round (DvCanvas::next_start = -1): its next round drafts DV's first tree and its canvas pass
-// starts from MASK (a prefill's CONTEXT, a rewind, a restore, a snapshot load); queued on st.
-void forget_canvas(flyx_seq* s, cudaStream_t st);
 int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample);
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
 int vision_room(flyx_plan* p, int32_t* out_patches);

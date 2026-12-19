@@ -13,8 +13,7 @@ token for token.
 3. [Speculative drafters on the RTX PRO 6000](#3-speculative-drafters-on-the-rtx-pro-6000): DSpine, DFlash2, DFlash and MTP on Qwen3.8-27B and Qwen3-8B; EAGLE-4; against Tencent's and SGLang's implementations; Gemma 4's assistants as stored or in NVFP4 (and on an H100).
 4. [gpt-oss-20b against llama.cpp, vLLM and SGLang](#4-gpt-oss-20b-against-llamacpp-vllm-and-sglang-rtx-pro-6000-rtx-5090): prefill, decode and accuracy for each activation format.
 5. [Gemma 4 against llama.cpp, vLLM and SGLang](#5-gemma-4-against-llamacpp-vllm-and-sglang-rtx-pro-6000): every size and format each engine serves, short prompts and a 200K-token one, plain and with Google's assistant.
-6. [MiniCPM5-1B with DV](#6-minicpm5-1b-with-dv-rtx-5060-ti-8-gb): DV drafting from private drafter inputs.
-7. [Benchmarking tools in this repo](#7-benchmarking-tools-in-this-repo).
+6. [Benchmarking tools in this repo](#6-benchmarking-tools-in-this-repo).
 
 ---
 
@@ -886,64 +885,7 @@ python -I bench/ab/server_bench.py flyx_S.json --api sglang --json sglang_S.json
 
 ---
 
-## 6. MiniCPM5-1B with DV (RTX 5060 Ti 8 GB)
-
-Build flyx with `-DFLYX_ENABLE_DV=ON` to run this benchmark.
-
-Hardware: RTX 5060 Ti 8 GB, driver `610.88`, CUDA `13.5`, Windows 11 (native, MSVC), the desktop holding about 3.3 GB of the GPU. Model: `openbmb/MiniCPM5-1B` in BF16, its DV files made from bifill-dv's checkpoints on Hugging Face (`panmz/bifill-dv`, a private repository: without access to it the DV rows below cannot be reproduced; [models](models.md) has the commands, [DV](design/dv.md#the-description-and-the-file-abi-42) the files), binary16 K/V (`--kv 16`). Prompts: GSM8K's first 100 test questions as bifill-dv prompts them (`gsm8k_test.jsonl`, made from the public `openai/gsm8k` as below; the instruction below after each), greedy, at most 512 new tokens. Every DV run generates plain decoding's tokens for all 100 (`tests/e2e/check_dv.py`).
-
-`gsm8k_test.jsonl` is GSM8K's test split, one `{"question", "answer"}` object a line in the dataset's order, as bifill-dv writes it (sha256 `ca6e7c5108b7ab7bc920c707e021b21bd9bdaf725e48a179b781ce4be1e9ad13`, its lines ending in CRLF; with LF line ends the same prompts, sha256 `752adc99f23132275139f1f7be57126b08735a55daf0c56859ee6df70abafbac`):
-
-```python
-import json
-from datasets import load_dataset  # pip install datasets
-with open("gsm8k_test.jsonl", "w", encoding="utf-8", newline="\r\n") as f:
-    for r in load_dataset("openai/gsm8k", "main", split="test"):
-        f.write(json.dumps({"question": r["question"], "answer": r["answer"]}, ensure_ascii=False) + "\n")
-```
-
-| File | Drafter | Decode `tok/s` | Tokens / round |
-|---|---|---:|---:|
-| `minicpm5-1b.flyx` | none (`--no-lookup`) | 226.7 | 1.00 |
-| `minicpm5-1b-dv-res2.flyx` (beam 31:8:cov) | DV, 31 drafts every round (`--width 31`) | 320.1 | 5.02 |
-| `minicpm5-1b-dv-res2.flyx` | DV, rounds chosen per round | **338.7** | 4.30 |
-| `minicpm5-1b-dv-b2h.flyx` (with its V-LoRA) | none (`--drafter none --no-lookup`) | 179.2 | 1.00 |
-| `minicpm5-1b-dv-b2h.flyx` | DV, 31 drafts every round (`--width 31`) | 387.2 | 7.08 |
-| `minicpm5-1b-dv-b2h.flyx` | DV, rounds chosen per round | **426.1** | 6.37 |
-
-Commands:
-
-```sh
-S='\nPlease reason step by step, and put your final answer within \boxed{}.'
-C="--prompts gsm8k_test.jsonl --kv 16 --ctx 2048 --limit 100"
-flyx bench minicpm5-1b.flyx $C --suffix "$S" --no-lookup --json plain.json
-flyx bench minicpm5-1b-dv-res2.flyx $C --suffix "$S" --drafter dv --width 31 --json dv31.json
-flyx bench minicpm5-1b-dv-res2.flyx $C --suffix "$S" --drafter dv --json dv.json
-flyx bench minicpm5-1b-dv-b2h.flyx $C --suffix "$S" --drafter none --no-lookup --json b2h_plain.json
-flyx bench minicpm5-1b-dv-b2h.flyx $C --suffix "$S" --drafter dv --width 31 --json b2h31.json
-flyx bench minicpm5-1b-dv-b2h.flyx $C --suffix "$S" --drafter dv --json b2h.json
-python -I tests/e2e/check_dv.py --drafted dv31.json --plain plain.json --same-target
-python -I tests/e2e/check_dv.py --drafted dv.json --plain plain.json --same-target
-python -I tests/e2e/check_dv.py --drafted b2h31.json --plain b2h_plain.json --same-target
-python -I tests/e2e/check_dv.py --drafted b2h.json --plain b2h_plain.json --same-target
-```
-
-`check_dv.py` passes for each DV run against the plain run of its file's target (`plain.json` for the `-dv-res2`
-file, `b2h_plain.json` for the `-dv-b2h` file): the same generated tokens for every question.
-
-After long prompts (the three `bench/prompts/summarize_*.txt`, 3110 to 5949 tokens; 200 tokens, a new engine each) `minicpm5-1b-dv-res2.flyx`'s DV of 31 drafts every round gives 1.75 to 1.95 tokens a round and decodes at 0.31 to 0.42 times plain decoding; with its rounds chosen per round it runs plain decoding's and lookup rounds there (1.00 to 1.02 tokens a round), at about plain decoding's speed. Every text is plain decoding's. DV drafts only when named.
-
-```sh
-for p in bench/prompts/summarize_*.txt; do
-  flyx run minicpm5-1b.flyx -f $p --chat --no-think -n 200 --kv 16 --ctx 8192 --no-spec --no-lookup
-  flyx run minicpm5-1b-dv-res2.flyx -f $p --chat --no-think -n 200 --kv 16 --ctx 8192 --drafter dv --width 31
-  flyx run minicpm5-1b-dv-res2.flyx -f $p --chat --no-think -n 200 --kv 16 --ctx 8192 --drafter dv
-done
-```
-
----
-
-## 7. Benchmarking tools in this repo
+## 6. Benchmarking tools in this repo
 
 | Tool | Purpose & Command |
 |---|---|
@@ -952,15 +894,13 @@ done
 | `bench/ab/ab.sh` | Interleaved A/B comparison across builds or env vars: `bench/ab/ab.sh decode\|prefill MODEL A B`. |
 | `bench/drafters_27b.sh` + `bench/drafters_table.py` | Multi-workload drafter comparison across `code`, `cache`, `list` and `reason` prompts. |
 | `bench/tiers/run_tiers.sh` + `bench/tiers/tiers_table.py` | One model's quantization tiers against its drafters on those workloads: decode speed, size, peak VRAM, KL against the unquantized model, every drafted text checked against plain decoding; every tier and drafter loaded on a real card of each size, with a display and headless, at each RAM size (`--vram-reserve`; `--ram-reserve` with `--kv-ram auto`, so that K/V and streamed layers share half of it) for the context it gets and timed there (flyx streams layers from RAM to hold a context the card cannot), and two tiers to offer per card, drafted at 100 tok/s or faster (the best KL with 32K of context, the best with the model's own), several models' merged into one card table by perplexity; the recommended tiers packed with their drafters in order (`flyx pack`), checked to decode as their GGUFs do and to load on a real card as measured, and the repository's `flyx-tiers.json` that `flyx run` picks a card's tier by. A configuration file per model (`bench/tiers/models/`); the steps and checks are [`bench/tiers/README.md`](../bench/tiers/README.md). |
-| `bench/prompts/` | Fixed prefill prompt fixtures (`p512.txt`, `long.txt`, `prompt_6k.txt`), and the long chat prompts and the prompt sets DV is measured on. |
+| `bench/prompts/` | Fixed prefill prompt fixtures (`p512.txt`, `long.txt`, `prompt_6k.txt`) and long chat prompts. |
 | `bench/replay/agent_replay.py` | Multi-turn tool-using OpenAI replay measuring recomputed prompt tokens and TTFT p50/p95. |
 | `bench/replay/record_proxy.py`, `bench/replay/fetch_prompts.py` | A real Claude Code session recorded: a proxy between Claude Code and `flyx serve` that passes every stream through as it comes and writes each `/v1/messages` request (its `kind`: main, auxiliary, subagent, compaction, `count_tokens`) to a JSONL trace (`record_proxy.py --upstream URL --out trace.jsonl`); `fetch_prompts.py record --prompt NAME --upstream URL --out trace.jsonl` runs a multi-turn `claude -p` session on one of five coding prompts of `abilzerian/LLM-Prompt-Library` (MIT; fetched at a pinned commit, SHA-256 checked, into a cache outside the repository, never kept here) in a clone of this repository at a fixed commit. |
 | `bench/replay/trace_replay.py` | Such a trace replayed as a deterministic benchmark: every request sent again with `max_tokens` N, `ignore_eos`, a fixed `seed` (preserving realistic recorded/default sampling and `thinking`; optional `--greedy`), streamed; per turn TTFT, engine prefill and decode (the request log's, by message id), e2e, tokens and a SHA-256 of the reply; `--abba --runs 5 --a-cmd ... --b-cmd ...` runs two builds on fresh servers in ABBA order; `--compare A B [--aa-baseline X Y]` fails when any reply differs and calls a regression where a median (TTFT, prefill, decode tok/s, e2e) is worse by more than max(A/A noise, `--threshold-pct` 1%), with a markdown table for a PR. |
 | `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `planes`, `planes4`, `fp4`, `decode`, `tc`, `tcg`, `w4a4`, `place`, `pick`, `gdn`, `attn`, `flash`, `mlp`, `blocks`, `q8runs`, `rounds`, `moe`, `moe_pass`, `route`, `moe_prefill`, `strata`, `mma`, `host_read`, `graphs`; `cuda_bench tcg [ROWS...]`: the prefill GEMM's configurations on Gemma 4's dense shapes at a short prompt's rows; `cuda_bench moe_prefill [gptoss\|q8_0\|mxfp4\|bf16] [ROWS...]`: experts in prefill passes, each model's activation fused, Gemma 4 26B-A4B's and gpt-oss-20b's; `cuda_bench place KMAX [unlisted:]NxK...`: the 1..16-row GEMMs at 8 placements of a session's scratch, with the driver's shared memory carveout and with `skinny_l1`, the one the table's rule gives marked; `unlisted:` as a shape no table lists) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's bf16 GEMMs alone, for a table that inherits the rest). |
 | `tree_bench` | Speculative tree verification latency and acceptance: `tree_bench MODEL [--ctx-at P] [--widths 1,15,31,63] [--drafted T]` (every width timed from the same context; trees of up to 63 drafts where the backend lowers them). |
-| `flyx bench --prompts` | A prompt set (`{"question"}`, `{"messages"}` or `{"ids"}` a line), every prompt's tokens and rounds in the `--json` record: `flyx bench MODEL --prompts FILE.jsonl [--suffix S] [--limit N] --json OUT.json`; `tests/e2e/check_dv.py` scores and compares such records. |
+| `flyx bench --prompts` | A prompt set (`{"question"}`, `{"messages"}` or `{"ids"}` a line), every prompt's tokens and rounds in the `--json` record: `flyx bench MODEL --prompts FILE.jsonl [--suffix S] [--limit N] --json OUT.json`. |
 | `bench/ab/paired_records.sh`, `bench/ab/summarize_records.py`, `bench/ab/same_runs.py` | Two builds' `flyx bench --prompts` runs in turns (waiting for a quiet GPU), their medians, and whether two runs give the same answers and rounds. |
 | `bench/ab/server_bench.py` | A `flyx bench --prompts` record's prompts, token for token, through an SGLang, vLLM or llama.cpp server: its decode tok/s as flyx counts it, its time to the first token, its tokens a round (SGLang's), and how many answers are the record's (sections 3, 4 and 5). |
-| `bench/replay/dv_choice` | DV's per-round choice replayed on recorded rounds (`bench/replay/dv_traces/`), each constant set otherwise: `python -I bench/replay/dv_choice.py table BUILD/bin/dv_choice`. |
-| `bench/trace/dv_round_kernels.py` | Where a DV round's time goes, from an `nsys` trace of DV's rounds with graphs off. |
 | `bench/trace/` | CUPTI kernel timeline analysis (`gaps.py`, `layer_times.py`, `per_matrix.py`, `prefill_kinds.py`). |

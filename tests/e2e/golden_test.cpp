@@ -10,8 +10,8 @@
 // drafter (golden "plain_only": the tiny Qwen3, the tiny Llama) runs the plain paths.
 // --device-memory: only that sessions and engines give their device memory
 // back, and that sessions' round graphs stay inside what they lease
-// (device_memory, graph_memory below); --device-memory=graphs, =rooms, =tiers,
-// =dvgraphs: the latter alone, on any model (golden_test ASSET_DIR cuda VARIANT
+// (device_memory, graph_memory below); --device-memory=graphs, =rooms, =tiers:
+// the latter alone, on any model (golden_test ASSET_DIR cuda VARIANT
 // MODEL --device-memory=graphs).  --copy-ring: strata's copies in host memory
 // read through the copy ring at long contexts alone (copy_ring_rounds).
 #include <algorithm>
@@ -908,8 +908,8 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
     check(false, "a tree round before strata's switch: load: " + err);
     return;
   }
-  if (e->kv_layout().method == FLYX_KV_READ_ALL) {  // a file that holds DV: every position read, no switch
-    std::printf("  --   a tree round before strata's switch: the file reads every position (it holds DV)\n");
+  if (e->kv_layout().method == FLYX_KV_READ_ALL) {  // every position read, no switch
+    std::printf("  --   a tree round before strata's switch: the file reads every position\n");
     return;
   }
   // Auto takes no switch only where strata's kernels do not take the model's attention (the tiny Llama's 8 query
@@ -1003,21 +1003,18 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
 
 // Adaptive stopping (FLYX_ADAPTIVE) on and off, every drafter the file has, its rounds chosen every round: the same
 // tokens, greedy and sampled (gate 4).  A sequential drafter's chains (MTP) take an adaptive plan where the backend
-// lowers one (CUDA 12.4 and graphs); a block drafter (DFlash2) and DV, which drafts trees, take none
-// (Model::adaptive_checkpoints), so beside DV alone adaptive stopping is inactive.  Off, no drafter has a plan.
+// lowers one (CUDA 12.4 and graphs); a block drafter (DFlash2) takes none (Model::adaptive_checkpoints).  Off, no
+// drafter has a plan.
 void adaptive_stopping(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
   auto on = make(model, backend, true, "all", false, "", false, 512, -1, false, -1, "exact", -1, 16, 1);
   auto off = make(model, backend, true, "all", false, "", false, 512, -1, false, -1, "exact", -1, 16, 0);
   int planned = 0;
-  bool trees_none = true, off_none = true;
+  bool off_none = true;
   for (int d = 0; d < on->model().drafters(); ++d) {
     planned += on->adaptive_plan(d) != nullptr;
     off_none = off_none && off->adaptive_plan(d) == nullptr;
-    const auto& cps = on->adaptive_checkpoints();
-    if (on->model().drafts_trees(d))
-      trees_none = trees_none && !on->adaptive_plan(d) && (size_t(d) >= cps.size() || cps[size_t(d)].empty());
   }
-  check(trees_none && off_none, "adaptive stopping: no plan for a drafter of trees (DV), and none with it off");
+  check(off_none, "adaptive stopping: no plan with it off");
   SamplingParams sampled;
   sampled.temperature = 0.8f;
   sampled.seed = 7;
@@ -1285,79 +1282,6 @@ void rewind_prefill_rewind(const std::string& model, const std::string& backend,
   const int rw2 = ok ? api->rewind(s.seq(), l0 + 3, alt[2]) : -1;
   check(ok && rw1 == 1 && rw2 == 0,
         "rewind clamps round slot rows so prefill + second rewind past the cut refuses stale GDN replay");
-}
-
-// A chat whose last message boundary falls inside a prefill pass (the golden engines' passes are 16 rows, the boundary
-// off their multiples), its checkpoint kept, then restored by the next turn, whose last message differs: plain
-// decoding's tokens, the fresh prefill's first token first, and the boundary's tokens reused.  On a file with DV the
-// next turn drafts with DV where the backend runs it (pinned: every round DV's), its drafts round for round those of a
-// fresh session's prefill of the same turn (the canvas the prefill after the restore starts over is the fresh one's).
-// A Llama's prefill_align is 1 (cuda: no GDN state; cpu_ref: row by row): Generation::prefill ends a pass at
-// the boundary, and the checkpoint holds the whole state there, DV's canvas and a V-LoRA's rows among it
-// (prefill_snapshot, a checkpoint kept inside a pass, is for prefill_align > 1: mid_pass_checkpoint).
-void dv_chat_checkpoint(const std::string& model, const std::string& backend, const std::vector<int32_t>& base,
-                        bool dv_runs) {
-  int pin = 0;
-  if (dv_runs) {
-    auto chosen = make(model, backend, true, "dv", false, "", false, 512, -1);
-    for (size_t i = 0; i < chosen->widths().size(); ++i)
-      if (chosen->round_drafters()[i] >= 0) pin = std::max(pin, chosen->widths()[i]);
-  }
-  auto e = dv_runs ? make(model, backend, true, "dv", false, "", false, 512, pin)
-                   : make(model, backend, true, "all", false, "", false, 512, -1);  // DV's blocks taken, not run
-  auto plain = make(model, backend, false);
-  const int chunk = e->prefill_chunk(), align = e->prefill_align(), vocab = e->model().desc().vocab;
-  std::vector<int32_t> p;
-  while (int(p.size()) < 3 * chunk + 5) p.insert(p.end(), base.begin(), base.end());
-  p.resize(size_t(3 * chunk + 5));
-  const int c0 = chunk + 3, c = 2 * chunk + 5;  // message boundaries; the last inside the pass from 2 chunk + 3
-  auto q = std::vector<int32_t>(p.begin(), p.begin() + c);  // the next turn: its last message another
-  for (size_t i = 0; q.size() < p.size(); ++i) q.push_back(base[base.size() - 1 - i % base.size()]);
-  if (q[size_t(c)] == p[size_t(c)]) q[size_t(c)] = (q[size_t(c)] + 1) % vocab;
-  const int N = 24;
-  auto run = [&](Session& s, const std::vector<int32_t>& prompt, std::vector<flyx_round_result>* trace, int* reused) {
-    GenerateRequest rq;
-    rq.prompt = prompt;
-    rq.checkpoints = {c0, c};
-    rq.max_new_tokens = N;
-    rq.ignore_eos = true;
-    GenerateResult res;
-    std::string err;
-    std::vector<int32_t> t;
-    s.trace = trace;
-    if (generate(s, rq, [&](std::string_view, const int32_t* x, int nx) {
-          t.insert(t.end(), x, x + nx);
-          return true;
-        }, &res, &err) != 0)
-      check(false, "a chat's checkpoint inside a pass: generate: " + err);
-    s.trace = nullptr;
-    if (reused) *reused = res.usage.reused_tokens;
-    return t;
-  };
-  Session s(e.get()), fresh_dv(e.get()), fresh_p(plain.get()), fresh_q(plain.get());
-  if (!init_checked(s) || !init_checked(fresh_dv) || !init_checked(fresh_p) || !init_checked(fresh_q)) return;
-  const auto first = run(s, p, nullptr, nullptr);
-  std::vector<flyx_round_result> trace;
-  int reused = -1;
-  const auto got = run(s, q, &trace, &reused);
-  const auto want_p = run(fresh_p, p, nullptr, nullptr), want_q = run(fresh_q, q, nullptr, nullptr);
-  std::vector<flyx_round_result> fresh_trace;
-  run(fresh_dv, q, &fresh_trace, nullptr);
-  int drafted = 0;
-  bool same_drafts = trace.size() == fresh_trace.size();
-  for (size_t i = 0; i < trace.size(); ++i) {
-    drafted += trace[i].n_drafts > 0;
-    same_drafts = same_drafts && i < fresh_trace.size() && trace[i].n_drafts == fresh_trace[i].n_drafts &&
-                  std::equal(trace[i].drafts, trace[i].drafts + trace[i].n_drafts, fresh_trace[i].drafts);
-  }
-  check(first == want_p && got == want_q && !got.empty() && reused == c && same_drafts && (!dv_runs || drafted > 0),
-        "a chat's last message boundary inside a prefill pass (" + std::to_string(c) + " of " +
-            std::to_string(p.size()) + ", passes of " + std::to_string(chunk) + ", prefill_align " +
-            std::to_string(align) + "): its checkpoint restored by the next turn (" + std::to_string(reused) +
-            " reused), then " +
-            (dv_runs ? "DV's rounds (" + std::to_string(drafted) + " drafted, a fresh session's drafts)"
-                     : std::string("plain rounds")) +
-            ": plain decoding's tokens, the fresh prefill's first token first");
 }
 
 // Mixed golden suites also exercise targets without a ModelTree. Check the refusal until the
@@ -2803,1031 +2727,6 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
                                              std::to_string(trunks) + " of " + std::to_string(prompts) + " prompts)");
 }
 
-// DV's rounds launched one at a time on session s from the end of its prompt (its first token decoded): round k
-// (0: DV's first, a star of MASKs) verifies, every `every` rounds from round `first`, the chain make_tiny.py's
-// dv_chains plants there (the test's oracle: its first a drafts are plain decoding's tokens `want`, the others one past
-// theirs, a from `chains` in turn, the file's own in `file_chains` where it has them), else DV's tree; until the rounds
-// have emitted `want` (or `most` rounds).
-std::vector<flyx_round_result> dv_chain_rounds(Engine* e, Session& s, size_t plan, size_t prompt_len,
-                                               const std::vector<int32_t>& want, const json& golden,
-                                               const std::string& file, int most) {
-  const auto* api = e->api();
-  const bool own = golden.contains("file_chains") && golden["file_chains"].contains(file);
-  const auto chains = (own ? golden["file_chains"][file] : golden["chains"]).get<std::vector<int>>();
-  const int every = golden["every"].get<int>(), first = golden["first"].get<int>();
-  const int vocab = e->model().desc().vocab, width = e->widths()[plan];
-  const int32_t P = static_cast<int32_t>(prompt_len), N = static_cast<int32_t>(want.size());
-  flyx_gen_params g{};
-  g.top_p = 1.f;
-  std::vector<flyx_round_result> out;
-  for (int k = 0, position = P; k < most && position < P + N; ++k) {
-    std::vector<int32_t> oracle;  // by position; past the case's tokens 0, as the chain reads past the oracle
-    if (k % every == first) {
-      const int a = chains[size_t(k / every) % chains.size()];
-      oracle.assign(size_t(P + N), 0);
-      for (int t = 0; t < width && position + 1 + t < P + N; ++t) {
-        const int32_t truth = want[size_t(position + 1 + t - P)];
-        oracle[size_t(position + 1 + t)] = t < a ? truth : (truth + 1) % vocab;
-      }
-    }
-    flyx_round_result r{};
-    if (api->set_oracle(s.seq(), oracle.empty() ? nullptr : oracle.data(), static_cast<int32_t>(oracle.size())) != 0 ||
-        api->launch(e->round_plan(plan), s.seq(), &g) != 0 || api->read(s.seq(), &r) != 0) {
-      check(false, std::string("DV rounds one at a time: ") + api->last_error());
-      break;
-    }
-    out.push_back(r);
-    position = r.position;
-  }
-  api->set_oracle(s.seq(), nullptr, 0);
-  return out;
-}
-
-// DV's first two trees after a fresh start at each point k of a case (make_tiny.py dv_fresh): a session of its own
-// from the prompt and tokens[:k], so that the round of DV's star runs one canvas pass from MASK, the round after it
-// drafts from that pass alone (first), and the one after that from the canvas it slid (second: the canvas's input
-// from its guesses and expected embeddings, the slide).  A tree's start: the position its round starts at; -1 where
-// the prefill and the star did not give tokens[k] and tokens[k + 1] (the text after is not the reference's).
-struct DvTrees {
-  std::vector<int> start;
-  std::vector<std::vector<int32_t>> drafts, parents;
-  void add(const std::vector<flyx_round_result>& trace, size_t i, bool ok) {
-    ok = ok && trace.size() > i;
-    const flyx_round_result* r = ok ? &trace[i] : nullptr;
-    start.push_back(ok ? r->position - r->n_tokens : -1);
-    drafts.emplace_back(ok ? std::vector<int32_t>(r->drafts, r->drafts + r->n_drafts) : std::vector<int32_t>());
-    parents.emplace_back(ok ? std::vector<int32_t>(r->parents, r->parents + r->n_drafts) : std::vector<int32_t>());
-  }
-};
-struct DvFresh {
-  DvTrees first, second;
-};
-DvFresh dv_fresh(Engine* e, const std::vector<int32_t>& prompt, const std::vector<int32_t>& tokens, int width) {
-  DvFresh f;
-  for (size_t k = 0; k + 2 < tokens.size(); ++k) {
-    std::vector<int32_t> p = prompt;
-    p.insert(p.end(), tokens.begin(), tokens.begin() + std::ptrdiff_t(k));
-    Session s(e);
-    std::string err;
-    init_checked(s);
-    std::vector<flyx_round_result> trace;
-    const Out o = gen(s, p, width + 3, &trace);  // past the second tree's round whatever the first accepts
-    const bool ok = o.tokens.size() >= 2 && o.tokens[0] == tokens[k] && o.tokens[1] == tokens[k + 1];
-    f.first.add(trace, 2, ok);
-    f.second.add(trace, 3, ok);
-  }
-  return f;
-}
-
-// How many of DV's fresh trees (and their drafts) are another run's: the trees of rounds that start where the other
-// run's do (in step), the same draft for draft and parent for parent, and their drafts the same place by place.
-struct FreshSame {
-  int samples = 0, in_step = 0, trees = 0, drafts = 0, drafts_same = 0;
-  void add(const DvTrees& a, const DvTrees& b) {
-    for (size_t i = 0; i < a.drafts.size() && i < b.drafts.size(); ++i) {
-      ++samples;
-      if (a.start[i] < 0 || a.start[i] != b.start[i]) continue;
-      ++in_step;
-      trees += a.drafts[i] == b.drafts[i] && a.parents[i] == b.parents[i];
-      for (size_t j = 0; j < b.drafts[i].size(); ++j, ++drafts)
-        drafts_same += j < a.drafts[i].size() && a.drafts[i][j] == b.drafts[i][j];
-    }
-  }
-  // The reference's trees ({start, drafts, parents} a start).
-  static DvTrees of(const json& ref, const char* which) {
-    DvTrees t;
-    for (const auto& r : ref) {
-      const json& x = r[which];
-      t.start.push_back(x["start"].get<int>());
-      t.drafts.push_back(x["drafts"].get<std::vector<int32_t>>());
-      t.parents.push_back(x["parents"].get<std::vector<int32_t>>());
-    }
-    return t;
-  }
-  std::string str() const {
-    return std::to_string(trees) + " of " + std::to_string(in_step) + " trees (" + std::to_string(drafts_same) +
-           " of " + std::to_string(drafts) + " drafts), " + std::to_string(in_step) + " of " +
-           std::to_string(samples) + " in step";
-  }
-};
-
-// DV's rounds chosen among plain decoding's on a backend that runs them: the rounds to choose from
-// (plain decoding, DV's trees of 15 and of the file's width, its warm-up: plain decoding and the canvas pass), and, on
-// a case's prompt, rounds that mix them (the test's cycles, two in flight, with graphs and without) give plain
-// decoding's tokens (gate 4); a DV round after a round of another kind drafts DV's first tree (its star: the canvas
-// forgotten), after its warm-up the tree a DV round after its star drafts, draft for draft (the warm-up leaves the
-// canvas DV's first round leaves), in rounds of several sequences too (launch_batch: each tree after its warm-up's
-// alone); a stop string, a rewind into the rounds and a checkpoint restored with rounds mixed; the controller's own
-// choice (graphs on) the same tokens; sampled for one seed and with penalties, rounds mixed and chosen, plain
-// decoding's sampled tokens (gate 4); and (`more`) on FP8 K/V and with the K/V in host memory (binary16 and FP8),
-// rounds mixed and chosen, plain decoding's tokens; and beside lookup rounds on a text that repeats, the rounds chosen
-// at the test's costs: no lookup round while DV drafts, lookup rounds after it leaves, no DV tree on a canvas a lookup
-// round left behind, and on the backend a lookup round between DV's rounds leaving the canvas behind (the next tree its
-// star), DV's warm-up after it bringing it along: plain decoding's tokens; beside wide lookup rounds (wide=1) the same.
-// With wide=0 DV's trees past 15 drafts are refused and its trees of 15 run.
-void dv_mixed(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt,
-              const std::vector<int32_t>& want, const std::vector<int32_t>& longer, int mask, const std::string& at,
-              bool more) {
-  auto e = make(model, backend, true, "dv", false, "", false, 512, -1);
-  auto eager = make(model, backend, true, "dv", false, "graphs=0", false, 512, -1);
-  size_t plain = 0, warm = 0, narrow = 0, wide = 0;
-  int widest = 0, narrowest = 1 << 30;
-  bool named = true, bare = true;
-  for (size_t i = 0; i < e->widths().size(); ++i) {
-    const int d = e->round_drafters()[i], w = e->widths()[i];
-    if (d < 0) plain = i;
-    else if (w == 0) warm = i, named = named && e->round_name(i) == "dv warm-up";
-    else {
-      bare = bare && e->round_trees()[i] && e->round_trunks()[i] < 0;
-      if (w > widest) widest = w, wide = i;
-      if (w < narrowest) narrowest = w, narrow = i;
-    }
-  }
-  const flyx_model_desc& desc = e->model().desc();
-  const int file_width = std::min(FLYX_MAX_WIDE_ROWS - 1, desc.blocks[desc.n_blocks - 1].dv.tree_width);
-  const std::vector<int> expect_widths = file_width > FLYX_MAX_ROWS - 1
-                                             ? std::vector<int>{0, FLYX_MAX_ROWS - 1, file_width, 0}
-                                             : std::vector<int>{0, file_width, 0};
-  check(e->widths() == expect_widths && named && bare && e->refused().empty() && e->widths()[warm] == 0 &&
-            e->round_drafters()[warm] == 0 && e->round_drafters()[plain] == -1,
-        at + "the rounds to choose from: plain decoding, DV's trees of 15 and of the file's width, its warm-up (" +
-            std::to_string(e->widths().size()) + " rounds)");
-  // Without wide rows (backend option wide=0) a round verifies 16 rows: DV's trees of the file's width past 15 are
-  // refused and said, its trees of 15 run: plain decoding's tokens.
-  if (file_width > FLYX_MAX_ROWS - 1) {
-    auto x0 = make(model, backend, true, "dv", false, "wide=0", false, 512, -1);
-    const std::string refused = x0->refused();
-    const bool said = refused.find("dv " + std::to_string(file_width) + ":") != std::string::npos;
-    std::vector<int32_t> got;
-    {
-      Session s(x0.get());
-      init_checked(s);
-      got = gen(s, prompt, static_cast<int>(want.size())).tokens;
-    }
-    check(said && x0->widths() == std::vector<int>({0, FLYX_MAX_ROWS - 1, 0}) && got == want,
-          at + "wide=0: DV's trees of " + std::to_string(file_width) + " refused (" + refused +
-              "), its trees of 15 and its warm-up beside plain decoding: plain decoding's tokens");
-  }
-  // Their costs at the context they run at: timed at load at the prompt's context and again
-  // after a longer one where the context takes it (2048 tokens: at 1024), not where it does not (512).
-  if (more) {
-    auto at_context = make(model, backend, true, "dv", false, "", false, 2048, -1);
-    check(at_context->round_ms_again_at() > at_context->round_ms_at() && e->round_ms_again_at() == 0,
-          at + "  DV's rounds timed again after " + std::to_string(at_context->round_ms_again_at()) + " tokens of "
-               "context (" + std::to_string(at_context->round_ms_at()) + " first), not at a context of 512");
-  }
-  const int N = static_cast<int>(want.size());
-  std::string err;
-  // A run of the case's prompt with rounds launched as `cycle` says (empty: as the controller chooses), two in flight;
-  // its ring entries and the round each was.
-  struct Run {
-    std::vector<int32_t> tokens;
-    std::vector<flyx_round_result> trace;
-    std::vector<int> rounds;
-    std::string stop;
-  };
-  auto run = [&](Engine* x, const std::vector<size_t>& cycle, const std::vector<int32_t>& p, int n,
-                 const std::vector<std::string>& stop = {}, const SamplingParams& sampling = SamplingParams{},
-                 const std::function<void(RoundChooser&)>& setup = nullptr) {
-    Run r;
-    Session s(x);
-    init_checked(s);
-    s.rounds().cycle(cycle);
-    if (setup) setup(s.rounds());
-    s.trace = &r.trace;
-    s.trace_rounds = &r.rounds;
-    GenerateRequest rq;
-    rq.prompt = p;
-    rq.max_new_tokens = n;
-    rq.ignore_eos = true;
-    rq.stop = stop;
-    rq.sampling = sampling;
-    GenerateResult res;
-    if (generate(s, rq, [&](std::string_view, const int32_t* t, int nt) {
-          r.tokens.insert(r.tokens.end(), t, t + nt);
-          return true;
-        }, &res, &err) != 0)
-      check(false, at + "mixed rounds: generate: " + err);
-    s.trace = nullptr;
-    s.trace_rounds = nullptr;
-    r.stop = res.stop_string;
-    return r;
-  };
-  auto star = [&](const flyx_round_result& r) {
-    bool all = r.n_drafts > 0;
-    for (int j = 0; j < r.n_drafts; ++j) all = all && r.drafts[j] == mask && r.parents[j] == -1;
-    return all;
-  };
-  // Every DV round after the prefill or a round of another kind drafts its star; after its warm-up or its own round,
-  // a tree grown from the canvas (not the star).
-  auto canvas_followed = [&](const Run& r, int* stars, int* grown) {
-    bool ok = r.trace.size() == r.rounds.size();
-    *stars = *grown = 0;
-    for (size_t i = 1; ok && i < r.trace.size(); ++i) {
-      const int k = r.rounds[i], before = r.rounds[i - 1];
-      if (k < 0 || e->widths()[size_t(k)] == 0 || e->round_drafters()[size_t(k)] < 0) continue;
-      const bool follows = before >= 0 && e->round_drafters()[size_t(before)] >= 0;
-      if (follows) ok = ok && !star(r.trace[i]), ++*grown;
-      else ok = ok && star(r.trace[i]), ++*stars;
-    }
-    return ok;
-  };
-  const std::vector<std::vector<size_t>> cycles = {
-      {warm, wide, wide, plain, narrow, plain, plain, warm, narrow, wide},
-      {wide, plain, narrow, warm, narrow, plain, wide, wide},
-      {plain, warm, narrow, wide, narrow, narrow, wide, plain, plain, plain, warm, wide}};
-  int stars = 0, grown = 0;
-  bool tokens = true, followed = true;
-  for (const auto& cycle : cycles) {
-    const Run r = run(e.get(), cycle, prompt, N);
-    int s = 0, g = 0;
-    tokens = tokens && r.tokens == want;
-    followed = followed && canvas_followed(r, &s, &g);
-    stars += s;
-    grown += g;
-  }
-  check(tokens, at + "rounds mixed (three cycles of plain decoding, DV's trees and its warm-up, two in flight): plain "
-                     "decoding's tokens");
-  check(followed && stars > 0 && grown > 0,
-        at + "  a DV round after another kind of round drafts its star (" + std::to_string(stars) + "), after its "
-             "warm-up or its own a grown tree (" + std::to_string(grown) + ")");
-  // The warm-up leaves the canvas DV's first round leaves: the same rounds with the warm-up for the star give the same
-  // trees after it, round for round, and the same tokens.
-  {
-    const std::vector<size_t> with_warm = {plain, warm, wide, wide, narrow};
-    const std::vector<size_t> with_star = {plain, wide, wide, wide, narrow};
-    const Run a = run(e.get(), with_warm, prompt, N), b = run(e.get(), with_star, prompt, N);
-    bool same = a.tokens == want && b.tokens == want && a.trace.size() == b.trace.size();
-    int compared = 0;
-    for (size_t i = 1; same && i < a.trace.size(); ++i) {
-      const flyx_round_result &x = a.trace[i], &y = b.trace[i];
-      same = same && x.position == y.position && x.n_tokens == y.n_tokens;
-      if (!same || a.rounds[i] != b.rounds[i]) continue;  // the warm-up and the star
-      if (e->round_drafters()[size_t(a.rounds[i])] < 0) continue;
-      same = same && x.n_drafts == y.n_drafts && x.n_accepted == y.n_accepted &&
-             std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts) &&
-             std::equal(x.parents, x.parents + x.n_drafts, y.parents);
-      ++compared;
-    }
-    check(same && compared > 0, at + "  its warm-up and its star leave the same canvas: the trees after them the same, "
-                                     "round for round (" + std::to_string(compared) + " trees)");
-  }
-  // Its warm-ups in rounds of several sequences (launch_batch, as a --cycle naming them has the scheduler launch them):
-  // each sequence's canvas pass its own, a sequence at a time, so the tree each drafts after it is the one it drafts
-  // after its warm-up alone, draft for draft, round after round (past BatchRounds::kGraphWarmHits from the batch's
-  // graph).  The reply's tokens are plain decoding's whatever the canvas holds; the trees after it are not.
-  {
-    const auto* api = e->api();
-    std::vector<int32_t> other = prompt;
-    other.insert(other.end(), longer.begin(),
-                 longer.begin() + std::min<std::ptrdiff_t>(8, std::ptrdiff_t(longer.size())));
-    const std::vector<std::vector<int32_t>> prompts = {prompt, other, prompt};
-    const size_t n = prompts.size();
-    std::vector<std::unique_ptr<Session>> alone, together;
-    std::vector<flyx_seq*> seqs;
-    std::vector<Session*> members;
-    bool made = true;  // six sessions: an engine with room for fewer refuses one
-    for (const auto& p : prompts) {
-      for (auto* v : {&alone, &together}) {
-        v->push_back(std::make_unique<Session>(e.get()));
-        made = made && v->back()->init(&err);
-        if (made) gen(*v->back(), p, 1);  // at the end of its prompt, its first token the next input
-      }
-      seqs.push_back(together.back()->seq());
-      members.push_back(together.back().get());
-    }
-    if (!made) std::printf("  %swarm-ups in rounds of several sequences: a session: %s\n", at.c_str(), err.c_str());
-    flyx_plan* const warm_plan = e->round_plan(warm);
-    flyx_plan* const tree_plan = e->round_plan(narrow);
-    const std::vector<flyx_plan*> warms(n, warm_plan);
-    flyx_gen_params g{};
-    g.top_p = 1.f;
-    const std::vector<const flyx_gen_params*> gens(n, &g);
-    auto same_entry = [](const flyx_round_result& x, const flyx_round_result& y) {
-      return x.n_tokens == y.n_tokens && x.n_accepted == y.n_accepted && x.position == y.position &&
-             x.stopped == y.stopped && x.n_drafts == y.n_drafts &&
-             std::equal(x.tokens, x.tokens + x.n_tokens, y.tokens) &&
-             std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts) &&
-             std::equal(x.parents, x.parents + x.n_drafts, y.parents);
-    };
-    bool ok = made;
-    int trees = 0, same = 0, grown = 0;
-    std::string why;
-    for (int r = 0; r < 12 && ok; ++r) {
-      std::vector<flyx_round_result> a(n), b(n), ta(n), tb(n);
-      // Every round under its session's own decode home, the batch under the Scheduler's (launch_on, launch_together).
-      for (size_t i = 0; i < n && ok; ++i)
-        ok = launch_on(e.get(), warm_plan, *alone[i], &g, &why) && api->read(alone[i]->seq(), &a[i]) == 0 &&
-             launch_on(e.get(), tree_plan, *alone[i], &g, &why) && api->read(alone[i]->seq(), &ta[i]) == 0;
-      ok = ok && launch_together(e.get(), warms, members, gens, &why);
-      for (size_t i = 0; i < n && ok; ++i) ok = api->read(seqs[i], &b[i]) == 0;
-      for (size_t i = 0; i < n && ok; ++i)
-        ok = launch_on(e.get(), tree_plan, *members[i], &g, &why) && api->read(seqs[i], &tb[i]) == 0;
-      if (!ok)
-        std::printf("  %swarm-ups in rounds of several sequences: %s\n", at.c_str(),
-                    why.empty() ? api->last_error() : why.c_str());
-      for (size_t i = 0; ok && i < n; ++i, ++trees) {
-        same += same_entry(a[i], b[i]) && same_entry(ta[i], tb[i]);
-        grown += !star(ta[i]) && !star(tb[i]);
-      }
-    }
-    check(ok && trees > 0 && same == trees && grown == trees,
-          at + "  its warm-ups in rounds of several sequences (launch_batch): the tree after each its warm-up's "
-               "alone, grown, draft for draft (" + std::to_string(same) + " of " + std::to_string(trees) + ")");
-  }
-  // Graphs off (every node its own launch): the same rounds, tree for tree.
-  {
-    const Run a = run(e.get(), cycles[0], prompt, N), b = run(eager.get(), cycles[0], prompt, N);
-    bool same = a.tokens == want && b.tokens == want && a.trace.size() == b.trace.size();
-    for (size_t i = 1; same && i < a.trace.size(); ++i)
-      same = a.trace[i].n_drafts == b.trace[i].n_drafts &&
-             std::equal(a.trace[i].drafts, a.trace[i].drafts + a.trace[i].n_drafts, b.trace[i].drafts);
-    check(same, at + "  with the backend's graphs off: the same rounds, draft for draft");
-  }
-  // The controller's own choice: plain decoding's tokens, and its rounds' canvas followed.
-  {
-    const Run r = run(e.get(), {}, prompt, N);
-    int s = 0, g = 0;
-    check(r.tokens == want && canvas_followed(r, &s, &g),
-          at + "rounds the controller chooses: plain decoding's tokens, every DV tree on a canvas that followed (" +
-              std::to_string(g) + " grown, " + std::to_string(s) + " stars)");
-  }
-  // Sampled for one seed, with top-p and top-k, and with penalties: the three cycles' rounds and the controller's give
-  // plain decoding's sampled tokens.
-  {
-    auto plain_e = make(model, backend, false);
-    for (const SamplingParams& sp : {SamplingParams{0.8f, 1.f, 0, 11}, SamplingParams{1.0f, 0.9f, 40, 12345},
-                                     SamplingParams{1.0f, 0.9f, 40, 4711, 1.5f, 0.25f}}) {
-      const Run base = run(plain_e.get(), {}, prompt, N, {}, sp);
-      bool same = base.tokens.size() == size_t(N);
-      int stars = 0, grown = 0;
-      for (const auto& cycle : cycles) {
-        const Run r = run(e.get(), cycle, prompt, N, {}, sp);
-        int s = 0, g = 0;
-        same = same && r.tokens == base.tokens && canvas_followed(r, &s, &g);
-        stars += s, grown += g;
-      }
-      same = same && run(e.get(), {}, prompt, N, {}, sp).tokens == base.tokens;
-      check(same && grown > 0, at + "  sampled (seed " + std::to_string(sp.seed) +
-                                   (sp.presence_penalty != 0 ? ", penalties" : "") + "), rounds mixed and chosen: "
-                                   "plain decoding's tokens (" + first_difference(run(e.get(), {}, prompt, N, {}, sp)
-                                                                                      .tokens, base.tokens) + ")");
-    }
-  }
-  // FP8 K/V, the K/V in host memory (binary16, and FP8 with its scales beside it), and lookup rounds among the
-  // controller's: plain decoding's tokens on the same caches, rounds mixed and chosen.
-  if (more) {
-    const std::vector<int32_t> want8 = run(make(model, backend, false, "", true).get(), {}, prompt, N).tokens;
-    // One engine at a time (the test's processes run beside the other GPU tests).
-    auto mixed_on = [&](std::unique_ptr<Engine> x, const std::vector<int32_t>& tokens, const std::string& what) {
-      bool same = tokens.size() == size_t(N) && run(x.get(), {}, prompt, N).tokens == tokens;
-      for (const auto& cycle : cycles) same = same && run(x.get(), cycle, prompt, N).tokens == tokens;
-      check(same, at + "  " + what + ", rounds mixed and chosen: plain decoding's tokens");
-    };
-    mixed_on(make(model, backend, true, "dv", true, "", false, 512, -1), want8, "FP8 K/V");
-    mixed_on(make(model, backend, true, "dv", false, "", false, 512, -1, false, 0), want, "K/V in host memory");
-    mixed_on(make(model, backend, true, "dv", true, "", false, 512, -1, false, 0), want8, "FP8 K/V in host memory");
-  }
-  // DV beside lookup rounds (no lookup round while DV runs or would be entered; a lookup round leaves
-  // the canvas behind).  The prompt is plain decoding's continuation twice, so that the text a reply writes repeats
-  // what came before (a reply with no drafter has lookup rounds), and the session's costs are the test's, so that
-  // its rounds do not depend on a load's timings: plain decoding and DV's warm-up 1 ms, DV's trees 0.5 ms (a little
-  // more the wider: DV is entered on the guess of its tokens and stays) or 3 ms (entered, and left after trees of
-  // fewer tokens than that pays for).
-  if (more) {
-    std::vector<int32_t> again = longer;
-    again.insert(again.end(), longer.begin(), longer.end());
-    const int n = 128;
-    const std::vector<int32_t> want_again = run(make(model, backend, false).get(), {}, again, n).tokens;
-    auto count = [](const Run& r, int round) { return int(std::count(r.rounds.begin(), r.rounds.end(), round)); };
-    auto kinds = [&](const Run& r) {  // a letter a round: L lookup, p plain, w warm-up, n and W DV's trees
-      std::string k;
-      for (int i : r.rounds)
-        k += i == -1 ? 'L' : i < 0 ? '.' : i == int(plain) ? 'p' : i == int(warm) ? 'w' : i == int(narrow) ? 'n' : 'W';
-      return k;
-    };
-    const Run looked = run(make(model, backend, true, "none", false, "", true).get(), {}, again, n);
-    check(looked.tokens == want_again && count(looked, -1) > 0,
-          at + "  the text repeats: a reply without a drafter has lookup rounds (" + std::to_string(count(looked, -1)) +
-              ")");
-    auto x = make(model, backend, true, "dv", false, "", true, 512, -1);
-    auto costs = [&](double tree) {
-      std::vector<double> ms(x->widths().size(), 1.0);
-      for (size_t i = 0; i < ms.size(); ++i)
-        if (x->round_drafters()[i] >= 0 && x->widths()[i] > 0) ms[i] = tree + 0.02 * x->widths()[i];
-      return ms;
-    };
-    const std::vector<double> stays = costs(0.5), leaves = costs(3.0);
-    SharedTokens shared;  // the engine's means and credit: the test's, new for each reply
-    auto given = [&](const std::vector<double>* ms) {
-      return std::function<void(RoundChooser&)>([&, ms](RoundChooser& c) {
-        shared.resize(ms->size());
-        c.configure(&x->widths(), &x->round_drafters(), ms, &x->lookup_widths(), &x->round_trunks(), nullptr,
-                    nullptr, nullptr, 0, &shared);
-      });
-    };
-    // DV stays: its warm-up the reply's first round, its trees every round after it, no lookup round.
-    {
-      const Run r = run(x.get(), {}, again, n, {}, SamplingParams{}, given(&stays));
-      int s = 0, g = 0;
-      const bool followed = canvas_followed(r, &s, &g);
-      const int trees = static_cast<int>(r.rounds.size()) - 1 - count(r, int(warm));  // the prefill's entry first
-      const bool ok = r.tokens == want_again && followed && s == 0 && r.rounds.size() > 2 &&
-                      r.rounds[1] == int(warm) && count(r, -1) == 0 && g == trees;
-      check(ok, at + "  lookup rounds on, DV drafting: plain decoding's tokens, its warm-up first and its trees after "
-                     "it, no lookup round (" + std::to_string(g) + " trees" + (ok ? "" : ": " + kinds(r)) + ")");
-    }
-    // DV leaves: lookup rounds after it, and no DV tree on a canvas a lookup round or another left behind.
-    {
-      const Run r = run(x.get(), {}, again, n, {}, SamplingParams{}, given(&leaves));
-      int s = 0, g = 0;
-      const bool followed = canvas_followed(r, &s, &g);
-      const bool ok = r.tokens == want_again && followed && s == 0 && g > 0 && r.rounds.size() > 1 &&
-                      r.rounds[1] == int(warm) && count(r, -1) > 0;
-      check(ok, at + "  lookup rounds on, DV left: plain decoding's tokens, lookup rounds after DV's, every DV tree "
-                     "after its warm-up or its own (" + std::to_string(g) + " trees, " + std::to_string(count(r, -1)) +
-                     " lookup rounds" + (ok ? "" : ": " + kinds(r)) + ")");
-    }
-    // DV beside wide lookup rounds (backend option wide=1: lookup rounds up to 63 drafts), DV left: after lookup rounds
-    // of 15 accepted whole, lookup rounds of more (the reply alone: never batched), each leaving the canvas behind as
-    // any lookup round does: plain decoding's tokens, every DV tree after its warm-up or its own.
-    {
-      auto xw = make(model, backend, true, "dv", false, "wide=1", true, 512, -1);
-      std::vector<double> ms(xw->widths().size(), 1.0);
-      for (size_t i = 0; i < ms.size(); ++i)
-        if (xw->round_drafters()[i] >= 0 && xw->widths()[i] > 0) ms[i] = 3.0 + 0.02 * xw->widths()[i];
-      SharedTokens sw;
-      const Run r = run(xw.get(), {}, again, n, {}, SamplingParams{}, [&](RoundChooser& c) {
-        sw.resize(ms.size());
-        c.configure(&xw->widths(), &xw->round_drafters(), &ms, &xw->lookup_widths(), &xw->round_trunks(), nullptr,
-                    nullptr, nullptr, 0, &sw);
-      });
-      int s = 0, g = 0, wide_lookups = 0;
-      const bool followed = canvas_followed(r, &s, &g);
-      for (size_t i = 0; i < r.trace.size() && i < r.rounds.size(); ++i)
-        wide_lookups += r.rounds[i] == -1 && r.trace[i].n_drafts > FLYX_MAX_ROWS - 1;
-      // Wide rounds follow two lookup rounds of 15 accepted whole: a reply whose text gives fewer than three lookup
-      // rounds (the V-LoRA files' continuations repeat less) has none to show.
-      const int lookups = count(r, -1);
-      const bool ok = r.tokens == want_again && followed && s == 0 && (wide_lookups > 0 || lookups < 3) &&
-                      xw->lookup_widths().back() == FLYX_MAX_WIDE_ROWS - 1;
-      check(ok, at + "  wide lookup rounds on (wide=1), DV left: plain decoding's tokens, " +
-                    std::to_string(wide_lookups) + " of " + std::to_string(lookups) + " lookup rounds of more than 15 "
-                    "drafts, every DV tree after its warm-up or its own (" + std::to_string(g) + " trees" +
-                    (ok ? "" : ": " + kinds(r)) + ")");
-    }
-    // On the backend, rounds launched one at a time: a lookup round leaves the canvas behind (DV's next tree its
-    // star), and DV's warm-up after it brings the canvas along (the tree after it grown); plain decoding's tokens.
-    {
-      Session s(x.get());
-      init_checked(s);
-      GenerateRequest rq;
-      rq.prompt = again;
-      rq.max_new_tokens = 1;
-      rq.ignore_eos = true;
-      std::vector<int32_t> got;
-      GenerateResult res;
-      bool ok = generate(s, rq, [&](std::string_view, const int32_t* t, int nt) {
-                  got.insert(got.end(), t, t + nt);
-                  return true;
-                }, &res, &err) == 0 && got.size() == 1;
-      const int lookup_width = x->lookup_widths().empty() ? 0 : x->lookup_widths().back();
-      std::vector<flyx_round_result> rounds;
-      auto launch = [&](flyx_plan* plan, bool looked_up) {
-        flyx_gen_params g{};
-        std::vector<int32_t> drafts;
-        if (looked_up) {  // plain decoding's next tokens, as a lookup round of the widest given width drafts them
-          drafts.assign(want_again.begin() + std::ptrdiff_t(got.size()),
-                        want_again.begin() + std::ptrdiff_t(got.size() + size_t(lookup_width)));
-          g.drafts = drafts.data();
-          g.n_drafts = lookup_width;
-          g.drafts_at = static_cast<int32_t>(again.size() + got.size());
-        }
-        flyx_round_result r{};
-        ok = ok && x->api()->launch(plan, s.seq(), &g) == 0 && x->api()->read(s.seq(), &r) == 0;
-        got.insert(got.end(), r.tokens, r.tokens + r.n_tokens);
-        rounds.push_back(r);
-      };
-      ok = ok && lookup_width > 0 && got.size() + size_t(lookup_width) + 40 < want_again.size();
-      if (ok) {
-        launch(x->round_plan(warm), false);
-        launch(x->round_plan(narrow), false);
-        launch(x->lookup_plan(x->lookup_widths().size() - 1), true);
-        launch(x->round_plan(narrow), false);
-        launch(x->round_plan(warm), false);
-        launch(x->round_plan(narrow), false);
-      }
-      got.resize(std::min(got.size(), want_again.size()));
-      ok = ok && rounds.size() == 6 && std::equal(got.begin(), got.end(), want_again.begin());
-      check(ok && !star(rounds[1]) && rounds[2].n_accepted == lookup_width && star(rounds[3]) && !star(rounds[5]),
-            at + "  rounds launched one at a time: DV's warm-up and a tree grown, a lookup round (" +
-                 std::to_string(ok ? rounds[2].n_accepted : -1) + " drafts accepted), DV's tree after it its star, "
-                 "after its warm-up again a grown tree: plain decoding's tokens");
-    }
-  }
-  // A stop string ends the output before it, rounds mixed.
-  {
-    const auto& tk = e->tokenizer();
-    const std::string full = tk.decode(want), stop = tk.decode({want.begin() + 10, want.begin() + 12});
-    const Run r = run(e.get(), cycles[1], prompt, N, {stop});
-    check(!stop.empty() && tk.decode(r.tokens) == full.substr(0, full.find(stop)) && r.stop == stop,
-          at + "  a stop string, rounds mixed: the output before it");
-  }
-  // The session again, rounds mixed: continued from inside its last rounds (a rewind) and from the end of its prompt
-  // (the checkpoint there restored): plain decoding's tokens.
-  {
-    Session s(e.get());
-    init_checked(s);
-    s.rounds().cycle(cycles[2]);
-    auto gen_tokens = [&](const std::vector<int32_t>& p, int n) {
-      GenerateRequest rq;
-      rq.prompt = p;
-      rq.max_new_tokens = n;
-      rq.ignore_eos = true;
-      std::vector<int32_t> t;
-      GenerateResult res;
-      if (generate(s, rq, [&](std::string_view, const int32_t* x, int nx) {
-            t.insert(t.end(), x, x + nx);
-            return true;
-          }, &res, &err) != 0)
-        check(false, at + "mixed rounds: generate: " + err);
-      return std::make_pair(t, res.usage.reused_tokens);
-    };
-    const auto first = gen_tokens(prompt, N);
-    auto p2 = prompt;
-    p2.insert(p2.end(), want.begin(), want.begin() + N - 2);
-    const auto cont = gen_tokens(p2, 8);
-    auto p3 = prompt;
-    p3.insert(p3.end(), want.begin(), want.begin() + 20);
-    const auto earlier = gen_tokens(p3, N - 20);
-    const bool ok2 =
-        cont.first.size() == 8 && std::equal(cont.first.begin(), cont.first.end(), longer.begin() + (N - 2));
-    const bool ok3 = std::equal(earlier.first.begin(), earlier.first.end(), longer.begin() + 20) &&
-                     earlier.first.size() == size_t(N - 20);
-    check(first.first == want && ok2 && ok3 && cont.second > int(prompt.size()),
-          at + "  the session continued from inside its rounds (" + std::to_string(cont.second) + " reused) and from "
-               "an earlier point (" + std::to_string(earlier.second) + "), rounds mixed: plain decoding's tokens");
-  }
-}
-
-// DV's rounds (docs/design/dv.md) on a backend that runs them, the tiny Llama's DV (a beam tree, fill 0.9; a pool tree,
-// fill 0.4, a causal canvas that keeps its own guesses as inputs; 32 slots, a beam of 8 with coverage; 32 slots and
-// trees of 31 drafts, rounds of 32 verify rows, a beam of 8 with coverage and a pool of 7 ranks, the beam's also beside
-// a V-LoRA (the target's adapters on the 32 rows); the same two trees on 16 slots from a flatter selector, trees that
-// take the beam's 8 nodes a depth and the pool's 7th rank; the beam of 15 beside a V-LoRA: make_tiny.py): they give
-// plain decoding's tokens (gate 4) greedy, sampled for one seed, with penalties, on FP8 K/V, with the K/V in host
-// memory, with the test's chains (long accepted runs: the canvas slides past every slot); after a rewind into the last
-// DV round, and to where the last slide left the canvas with another token next, and a checkpoint restored there (DV
-// starts over: its first tree), a checkpoint restore, an edited prompt (drafts and all, a fresh session's), a snapshot
-// through host memory, and with a stop string; and their drafts are the float64 reference's rounding what this backend
-// rounds (golden_llama_dv.json, make_tiny.py: flyx_ref/dv.py on the file as stored), round for round, with chains
-// planted every third round so that the canvas slides by 1 to 16 (to 32, past every slot, with trees of 31; the tree
-// after a slide past every slot the reference's exactly), and the first two trees after a fresh start at every point,
-// binary16 and FP8 K/V; with the K/V in host memory (binary16, and FP8 with its scales staged beside it), the trees
-// drafted with them on the GPU.
-void dv_rounds(const json& g, const std::string& model, const std::string& backend) {
-  namespace fs = std::filesystem;
-  std::ifstream rf(fs::path(model).parent_path() / "golden_llama_dv.json");
-  const json golden = rf ? json::parse(rf) : json();
-  const std::string file = fs::path(model).filename().string();
-  const json* reference = golden.contains("files") && golden["files"].contains(file) ? &golden["files"][file] : nullptr;
-  auto json_at = [&](const char* part) {
-    return golden.contains(part) && golden[part].contains(file) ? &golden[part][file] : nullptr;
-  };
-  const json *fresh_ref = json_at("fresh"), *fp8_ref = json_at("fp8");
-  // DV's rounds alone, its file's width every round (pinned: the rounds its references draft, held to them below);
-  // its rounds chosen among plain decoding's: dv_mixed.
-  int pin = 0;
-  {
-    auto chosen = make(model, backend, true, "dv", false, "", false, 512, -1);
-    for (size_t i = 0; i < chosen->widths().size(); ++i)
-      if (chosen->round_drafters()[i] >= 0) pin = std::max(pin, chosen->widths()[i]);
-    // Prewarms after rounds chosen among plain decoding's, as a server's (its default)
-    prefill_only_checks(chosen.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
-  }
-  auto dv = make(model, backend, true, "dv", false, "", false, 512, pin);
-  auto dv8 = make(model, backend, true, "dv", true, "", false, 512, pin);
-  auto dv_host = make(model, backend, true, "dv", false, "", false, 512, pin, false, 0);  // K/V all in host memory
-  auto dv8_host = make(model, backend, true, "dv", true, "", false, 512, pin, false, 0);  // FP8 K/V, all there too
-  auto plain = make(model, backend, false);
-  auto plain8 = make(model, backend, false, "", true);
-  check(backend != "cuda" || (dv_host->kv_layout().device_positions == 0 &&
-                               dv8_host->kv_layout().device_positions == 0),
-        "DV, K/V all in host memory: placed so (" + std::to_string(dv_host->kv_layout().device_positions) + " and " +
-            std::to_string(dv8_host->kv_layout().device_positions) + " FP8 on the GPU)");
-  // Trees of drafts read every position: at the load's default method DV's rounds read the caches
-  // exactly, and strata, which reads chains of drafts only, is refused at load.
-  {
-    auto dv_auto = make(model, backend, true, "dv", false, "", false, 512, -1, false, -1, "auto");
-    EngineOptions o;
-    o.backend = backend;
-    o.drafter = "dv";
-    o.kv_method = "strata";
-    o.kv = FLYX_KV_16;
-    o.max_ctx = 512;
-    Engine strata;
-    std::string why;
-    const bool loaded = strata.load(model, o, &why);
-    check(dv_auto->kv_layout().method == FLYX_KV_READ_ALL && !loaded &&
-              why.find("strata attention reads chains of drafts only") != std::string::npos,
-          "DV: the default K/V method reads every position (method " +
-              std::to_string(dv_auto->kv_layout().method) + "), strata refused (" +
-              (loaded ? std::string("loaded") : why) + ")");
-    // The method is the file's, not the drafter's (gate 4): with the K/V past 64 positions in host memory, where auto
-    // reads strata past its switch, the file decoded without DV reads every position too, so naming DV changes no
-    // token.  (The tiny Llama's 8 query heads a KV head are more than strata takes, so its tokens would not tell: the
-    // decision is what is checked.)
-    auto dv_spilled = make(model, backend, true, "dv", false, "", false, 512, -1, false, 64, "auto");
-    auto none_spilled = make(model, backend, false, "", false, "", false, 512, kReferenceWidth, false, 64, "auto");
-    check(dv_spilled->kv_layout().method == FLYX_KV_READ_ALL && none_spilled->kv_layout().method == FLYX_KV_READ_ALL,
-          "a DV file, K/V past 64 positions in host memory, auto: every position read with DV (method " +
-              std::to_string(dv_spilled->kv_layout().method) + ") and without (" +
-              std::to_string(none_spilled->kv_layout().method) + ")");
-  }
-  // Prompts passed with no token generated (prewarms), after DV's rounds left their tree rows past the position and
-  // its canvas behind: what a cold session gives, the prompt's state reused.
-  prefill_only_checks(dv.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
-  const int slots = dv->model_file().header()["dv"]["slots"].get<int>();
-  // The generic regions (gate 2): past 16 slots the CUDA canvas pass groups its GEMMs (gemm_draft), which fusion=0
-  // runs one by one; the same sums, so the same trees.
-  auto dv_generic =
-      backend == "cuda" && slots > 16 ? make(model, backend, true, "dv", false, "fusion=0", false, 512, pin) : nullptr;
-  size_t plan = dv->widths().size();
-  for (size_t i = 0; i < dv->widths().size(); ++i)
-    if (dv->round_drafters()[i] >= 0) plan = i;
-  check(plan < dv->widths().size() && dv->widths().size() == 1 && dv->round_trees()[plan] &&
-            std::string(dv->drafter()) == "dv" && dv->refused().empty(),
-        "DV: its rounds alone, a tree of " + std::to_string(plan < dv->widths().size() ? dv->widths()[plan] : 0) +
-            " drafts");
-  if (plan == dv->widths().size()) return;
-  const int width = dv->widths()[plan];
-  const int mask = dv->model_file().header()["dv"]["mask_token"].get<int>();
-  const int vocab = dv->model().desc().vocab;
-  std::string err;
-  // A request's tokens and its rounds' ring entries (the prefill's first), the test's oracle set when given.
-  auto decode = [&](Engine* e, const GenerateRequest& rq, const std::vector<int32_t>* oracle = nullptr,
-                    std::vector<flyx_round_result>* trace = nullptr, Session* on = nullptr) {
-    Session own(e);
-    Session& s = on ? *on : own;
-    if (!on && !init_checked(s)) return std::vector<int32_t>{};
-    if (oracle) e->api()->set_oracle(s.seq(), oracle->data(), static_cast<int32_t>(oracle->size()));
-    std::vector<int32_t> toks;
-    GenerateResult res;
-    s.trace = trace;
-    if (generate(s, rq, [&](std::string_view, const int32_t* t, int nt) {
-          toks.insert(toks.end(), t, t + nt);
-          return true;
-        }, &res, &err) != 0)
-      check(false, "DV: generate: " + err);
-    s.trace = nullptr;
-    if (oracle) e->api()->set_oracle(s.seq(), nullptr, 0);
-    return toks;
-  };
-  int compared = 0, in_sync = 0, trees = 0, trees_same = 0, drafts = 0, drafts_same = 0, fixed = 0, fixed_same = 0;
-  int emptied = 0, emptied_same = 0;  // trees after a round that slid the canvas past every slot
-  FreshSame fresh16, fresh16_second, fresh8, fresh8_second, fresh_host, fresh8_host, fresh_generic;
-  int fp8_tokens = 0;
-  bool host_tokens = true, host8_tokens = true;
-  int k = 0;
-  for (const auto& c : g["cases"]) {
-    const auto prompt = c["prompt"].get<std::vector<int32_t>>();
-    const auto want = c["tokens"].get<std::vector<int32_t>>();
-    const int N = static_cast<int>(want.size()), P = static_cast<int>(prompt.size());
-    const std::string at = "DV, case " + std::to_string(k) + ": ";
-    // plain decoding past the case's tokens: what every run below must give, whatever it drafts
-    GenerateRequest rq;
-    rq.prompt = prompt;
-    rq.max_new_tokens = N + 40;
-    rq.ignore_eos = true;
-    const auto longer = decode(plain.get(), rq);
-    rq.max_new_tokens = N;
-    if (k < 2) dv_mixed(model, backend, prompt, want, longer, mask, at, k == 0);
-    std::vector<flyx_round_result> trace;
-    Session sd(dv.get());
-    init_checked(sd);
-    const auto greedy = decode(dv.get(), rq, nullptr, &trace, &sd);
-    bool drafted = trace.size() > 2, first_star = trace.size() > 1;
-    int accepted = 0;
-    for (size_t i = 1; i < trace.size(); ++i) {
-      drafted = drafted && trace[i].n_drafts == width;
-      accepted += trace[i].n_accepted;
-    }
-    for (int j = 0; first_star && j < width; ++j) first_star = trace[1].drafts[j] == mask && trace[1].parents[j] == -1;
-    check(greedy == want && drafted && first_star,
-          at + "greedy: the reference's tokens; " + std::to_string(trace.size() - 1) + " rounds of " +
-              std::to_string(width) + " drafts each (" + std::to_string(accepted) +
-              " accepted), the first DV's star of MASKs (" + first_difference(greedy, want) + ")");
-    // Long accepted runs: the test's oracle, a chain of plain decoding's tokens every round (every draft accepted:
-    // 15, or 31).
-    {
-      std::vector<int32_t> oracle(prompt.begin(), prompt.end());
-      oracle.insert(oracle.end(), longer.begin(), longer.end());
-      std::vector<flyx_round_result> to;
-      const auto o = decode(dv.get(), rq, &oracle, &to);
-      bool all = to.size() > 1;
-      for (size_t i = 1; i < to.size(); ++i) all = all && to[i].n_accepted == width;
-      check(o == want && all, at + "a chain of plain decoding's tokens every round: the tokens, " +
-                                  std::to_string(width) + " accepted every round (" + std::to_string(to.size() - 1) +
-                                  " rounds)");
-    }
-    // The reference's drafts, round for round, while the rounds start where the reference's do.
-    if (reference && k < static_cast<int>(reference->size())) {
-      const json& ref = (*reference)[size_t(k)];
-      Session sm(dv.get());
-      init_checked(sm);
-      std::vector<int32_t> first;
-      GenerateRequest one = rq;
-      one.max_new_tokens = 1;
-      first = decode(dv.get(), one, nullptr, nullptr, &sm);
-      const auto run = dv_chain_rounds(dv.get(), sm, plan, prompt.size(), want, golden, file, 4 * N);
-      const int every = golden["every"].get<int>(), chain = golden["first"].get<int>();
-      std::vector<int32_t> got = first;  // the tokens from position P on
-      for (const flyx_round_result& x : run) got.insert(got.end(), x.tokens, x.tokens + x.n_tokens);
-      for (size_t r = 0; r < run.size() && r < ref.size(); ++r) {
-        const flyx_round_result& x = run[r];
-        const json& y = ref[r];
-        ++compared;
-        if (x.position - x.n_tokens != y["pos"].get<int>()) break;
-        ++in_sync;
-        const auto d = y["drafts"].get<std::vector<int32_t>>(), p = y["parents"].get<std::vector<int32_t>>();
-        bool same = x.n_drafts == static_cast<int>(d.size()) && x.n_accepted == y["accepted"].get<int>();
-        int ds = 0;
-        for (size_t j = 0; j < d.size() && j < size_t(x.n_drafts); ++j) {
-          ds += x.drafts[j] == d[j];
-          same = same && x.drafts[j] == d[j] && x.parents[j] == p[j];
-        }
-        if (r > 0 && static_cast<int>(r) % every != chain) {
-          ++trees;
-          trees_same += same;
-          drafts += static_cast<int>(d.size());
-          drafts_same += ds;
-          if (ref[r - 1]["accepted"].get<int>() + 1 >= slots) {
-            ++emptied;
-            emptied_same += same;
-          }
-          if (!same && trees - trees_same <= 3)
-            std::printf("       %s round %zu at %d: drafts %s, the reference's %s\n", file.c_str(), r,
-                        y["pos"].get<int>(), str(std::vector<int32_t>(x.drafts, x.drafts + x.n_drafts), 15).c_str(),
-                        str(d, 15).c_str());
-        } else {
-          ++fixed;
-          fixed_same += same;
-        }
-      }
-      check(got.size() >= want.size() && std::equal(want.begin(), want.end(), got.begin()),
-            at + "rounds one at a time, chains planted: the reference's tokens (" + std::to_string(run.size()) +
-                " rounds)");
-      // Rewound into the last of them: DV starts over (its first tree), and its rounds go on as plain decoding.
-      if (!run.empty()) {
-        const auto* api = dv->api();
-        const int32_t pos = run.back().position - 2;
-        bool ok = api->rewind(sm.seq(), pos, got[size_t(pos - P)]) == 1;
-        flyx_gen_params pg{};
-        pg.top_p = 1.f;
-        std::vector<int32_t> again;
-        bool star = true;
-        for (int r = 0; ok && r < 6; ++r) {
-          flyx_round_result x{};
-          ok = api->launch(dv->round_plan(plan), sm.seq(), &pg) == 0 && api->read(sm.seq(), &x) == 0;
-          for (int j = 0; r == 0 && j < x.n_drafts; ++j) star = star && x.drafts[j] == mask;
-          again.insert(again.end(), x.tokens, x.tokens + x.n_tokens);
-        }
-        const size_t from = size_t(pos - P) + 1;
-        ok = ok && from + again.size() <= longer.size() &&
-             std::equal(again.begin(), again.end(), longer.begin() + std::ptrdiff_t(from));
-        check(ok && star, at + "rewound into the last DV round: DV's first tree, then plain decoding's tokens (" +
-                              std::to_string(again.size()) + ")");
-        // Where the canvas's last slide left it, another token next: rewound to the position it stands at (rewind's
-        // first branch), and a checkpoint taken there restored.  The canvas follows that position but not the text
-        // the round would draft after, and DV starts over (set_params forgets it); else its tree grows from it.
-        auto star_after = [&](const std::function<bool(int32_t position, int32_t other)>& reset) {
-          flyx_round_result x{}, y{};
-          if (!ok || api->launch(dv->round_plan(plan), sm.seq(), &pg) != 0 || api->read(sm.seq(), &x) != 0 ||
-              !reset(x.position, (x.tokens[x.n_tokens - 1] + 1) % vocab) ||
-              api->launch(dv->round_plan(plan), sm.seq(), &pg) != 0 || api->read(sm.seq(), &y) != 0)
-            return false;
-          bool first = y.n_drafts == width;
-          for (int j = 0; j < y.n_drafts; ++j) first = first && y.drafts[j] == mask && y.parents[j] == -1;
-          return first;
-        };
-        check(star_after([&](int32_t at_pos, int32_t other) { return api->rewind(sm.seq(), at_pos, other) == 1; }),
-              at + "rewound to where the last slide left the canvas, another token next: DV's first tree");
-        const int slot = FLYX_CHECKPOINTS - 1;
-        check(star_after([&](int32_t at_pos, int32_t other) {
-                return api->checkpoint(sm.seq(), slot) == at_pos && api->restore(sm.seq(), slot, other) == at_pos;
-              }),
-              at + "a checkpoint where the last slide left the canvas restored, another token next: DV's first tree");
-      }
-    }
-    // Sampled for one seed, with and without top-p/top-k, and with penalties (greedy, sampled; with the chains of
-    // plain decoding's tokens too, whose rows count the drafts before them): plain decoding's tokens.
-    for (auto sp : {SamplingParams{0.8f, 1.f, 0, 11}, SamplingParams{1.0f, 0.9f, 40, 12345},
-                    SamplingParams{0.f, 1.f, 0, 0, 1.5f, 0.25f}, SamplingParams{1.0f, 0.9f, 40, 4711, 1.5f, 0.25f}}) {
-      GenerateRequest sr = rq;
-      sr.sampling = sp;
-      const auto a = decode(plain.get(), sr), b = decode(dv.get(), sr);
-      std::string what = sp.temperature > 0 ? "sampled (T=" + std::to_string(sp.temperature).substr(0, 3) + ")"
-                                            : std::string("greedy");
-      if (sp.presence_penalty != 0) {
-        what += ", penalties";
-        std::vector<int32_t> oracle(prompt.begin(), prompt.end());  // plain decoding's tokens under them
-        oracle.insert(oracle.end(), a.begin(), a.end());
-        check(decode(dv.get(), sr, &oracle) == a, at + what + ", chains of plain decoding's tokens: the same");
-      }
-      check(static_cast<int>(a.size()) == N && b == a, at + what + ": DV == plain (" + first_difference(b, a) + ")");
-    }
-    {
-      Session a8(plain8.get()), b8(dv8.get());
-      init_checked(a8);
-      init_checked(b8);
-      const auto t8 = gen(a8, prompt, N).tokens;
-      check(static_cast<int>(t8.size()) == N && gen(b8, prompt, N).tokens == t8, at + "FP8 K/V: DV == plain");
-      Session c8(dv8_host.get());
-      init_checked(c8);
-      host8_tokens = host8_tokens && gen(c8, prompt, N).tokens == t8;
-      // DV's first tree after a fresh start at each point, against the e4m3 reference's along its own tokens (FP8
-      // caches may change plain decoding's; the GPU's tokens are compared with them, starts out of step not counted).
-      if (fp8_ref && k < static_cast<int>(fp8_ref->size())) {
-        const auto t8_ref = (*fp8_ref)[size_t(k)]["tokens"].get<std::vector<int32_t>>();
-        fp8_tokens += t8 == t8_ref;
-        const json& ref8 = (*fp8_ref)[size_t(k)]["fresh"];
-        const DvFresh f8 = dv_fresh(dv8.get(), prompt, t8_ref, width);
-        fresh8.add(f8.first, FreshSame::of(ref8, "first"));
-        fresh8_second.add(f8.second, FreshSame::of(ref8, "second"));
-        if (k == 0) {  // the K/V's home: every tree the device's, on the first case (as below)
-          const DvFresh fh8 = dv_fresh(dv8_host.get(), prompt, t8_ref, width);
-          fresh8_host.add(fh8.first, f8.first);
-          fresh8_host.add(fh8.second, f8.second);
-        }
-      }
-    }
-    // DV's first tree after a fresh start at each point: the reference's; with the K/V in host memory (the canvas
-    // reads the text through the stagings), the tokens and every tree this GPU drafts with them on the device.  Those,
-    // and the generic regions' trees, are held to the device's own exactly: on the first case (its 46 fresh starts),
-    // the reference's on every case.
-    if (fresh_ref && k < static_cast<int>(fresh_ref->size())) {
-      const DvFresh f = dv_fresh(dv.get(), prompt, want, width);
-      fresh16.add(f.first, FreshSame::of((*fresh_ref)[size_t(k)], "first"));
-      fresh16_second.add(f.second, FreshSame::of((*fresh_ref)[size_t(k)], "second"));
-      if (k == 0) {
-        const DvFresh fh = dv_fresh(dv_host.get(), prompt, want, width);
-        fresh_host.add(fh.first, f.first);
-        fresh_host.add(fh.second, f.second);
-        if (dv_generic) {
-          const DvFresh fg = dv_fresh(dv_generic.get(), prompt, want, width);
-          fresh_generic.add(fg.first, f.first);
-          fresh_generic.add(fg.second, f.second);
-        }
-      }
-      Session sh(dv_host.get());
-      init_checked(sh);
-      host_tokens = host_tokens && gen(sh, prompt, N).tokens == want;
-    }
-    // The session again: continued (a rewind inside its last rounds), from an earlier point (the end-of-prompt
-    // checkpoint), with the prompt edited; each time its tokens and DV's drafts are a fresh session's (and, continuing
-    // the case, plain decoding's tokens).
-    auto as_fresh = [&](const std::vector<int32_t>& p, int n, bool continues, const std::string& what) {
-      std::vector<flyx_round_result> ta, tb;
-      const Out oa = gen(sd, p, n, &ta);
-      Session fresh(dv.get());
-      init_checked(fresh);
-      const Out ob = gen(fresh, p, n, &tb);
-      int same = 0, total = 0;
-      for (size_t i = 1; i < ta.size() && i < tb.size(); ++i)
-        for (int j = 0; j < ta[i].n_drafts && j < tb[i].n_drafts; ++j, ++total)
-          same += ta[i].drafts[j] == tb[i].drafts[j];
-      const bool tokens = !continues || (oa.tokens.size() == size_t(n) &&
-                                         std::equal(oa.tokens.begin(), oa.tokens.end(),
-                                                    longer.begin() + std::ptrdiff_t(p.size() - prompt.size())));
-      check(tokens && oa.tokens == ob.tokens && ta.size() == tb.size() && same == total && total > 0,
-            at + what + ": " + (continues ? "plain decoding's tokens, " : "") +
-                "a fresh session's tokens and drafts (" + std::to_string(same) + " / " + std::to_string(total) + ", " +
-                std::to_string(oa.usage.reused_tokens) + " of " + std::to_string(p.size()) + " reused)");
-    };
-    auto p2 = prompt;
-    p2.insert(p2.end(), want.begin(), want.begin() + N - 2);
-    as_fresh(p2, 8, true, "continued from inside its last rounds");
-    auto p3 = prompt;
-    p3.insert(p3.end(), want.begin(), want.begin() + 20);
-    as_fresh(p3, N - 20, true, "continued from an earlier point");
-    auto p4 = prompt;
-    p4.back() = (p4.back() + 1) % vocab;
-    as_fresh(p4, 16, false, "edited prompt");
-    if (k == 0) {
-      // A snapshot through host memory: loaded, DV starts over as in a fresh session.
-      auto other = make((fs::path(model).parent_path() / "tiny_qwen3.flyx").string(), backend, false);
-      snapshot_through_host(dv.get(), other.get(), prompt, "DV, snapshot", true);
-      // A stop string ends the output before it.
-      const auto& tk = dv->tokenizer();
-      const std::string full = tk.decode(want), stop = tk.decode({want.begin() + 10, want.begin() + 12});
-      GenerateRequest sr = rq;
-      sr.stop = {stop};
-      Session s(dv.get());
-      init_checked(s);
-      std::string shown;
-      GenerateResult res;
-      generate(s, sr, [&](std::string_view t, const int32_t*, int) {
-        shown += t;
-        return true;
-      }, &res, &err);
-      check(!stop.empty() && shown == full.substr(0, full.find(stop)) && res.stop_string == stop &&
-                res.usage.finish_reason == FLYX_FINISH_STOP,
-            "DV: a stop string ends the output before it");
-    }
-    ++k;
-  }
-  std::printf("       DV's trees after fresh starts against the reference, the first and the second: binary16 K/V %s; "
-              "%s; FP8 K/V %s; %s (%d of %zu cases' tokens the e4m3 reference's); K/V in host memory against on the "
-              "GPU %s\n", fresh16.str().c_str(), fresh16_second.str().c_str(), fresh8.str().c_str(),
-              fresh8_second.str().c_str(), fp8_tokens, fp8_ref ? fp8_ref->size() : size_t(0), fresh_host.str().c_str());
-  check(host_tokens && fresh_host.samples > 0 && fresh_host.trees == fresh_host.samples,
-        "DV, K/V all in host memory: the reference's tokens, and every fresh tree the one drafted with the K/V on the "
-        "GPU (" + fresh_host.str() + ")");
-  if (dv_generic)
-    check(fresh_generic.samples > 0 && fresh_generic.trees == fresh_generic.samples,
-          "DV past 16 slots, the generic regions (fusion=0: the canvas's GEMMs one by one, not grouped): every fresh "
-          "tree the fused regions' (" + fresh_generic.str() + ")");
-  check(host8_tokens && fresh8_host.samples > 0 && fresh8_host.trees == fresh8_host.samples,
-        "DV, FP8 K/V all in host memory (the scales past the device part staged with it): plain decoding's tokens, "
-        "and every fresh tree the one drafted with the K/V on the GPU (" + fresh8_host.str() + ")");
-  // The reference rounds what this backend rounds (golden_llama_dv.json), so a canvas of 8 slots leaves float32's order
-  // of sums between them, and a tree that turns on it now and then: the first trees after fresh starts are the
-  // reference's 184 of 184 on both 8-slot files, the second ones 180 and 183 (FP8 K/V 183 and 180, 148 and 156, whose
-  // codes 1/16 apart turn on it more), where coverage left out moves 9 of the beam file's first trees, and a wrong
-  // canvas pass, key map, scale or selector all.  Past 16 slots trees deep in a beam of 8 over 15 depths of a random
-  // canvas turn on sibling values float32 cannot tell apart: the reference in float32 keeps 108 of its 184 first
-  // trees in float64 and 85% of their drafts, this backend 106 and 85% (second 74%; FP8 K/V 84% and 67%), a causal
-  // canvas run as a full one 5% of the drafts, so there the drafts are held, at what float32 leaves less a margin.
-  // Trees of 31 drafts over 31 depths turn on such values more: the reference in float32 keeps 55 (beam of 8) and 76
-  // (pool of 7 ranks) of its 184 first trees in float64, 73% and 78% of their drafts, and 56% and 58% of the second
-  // trees' drafts; this backend 72% and 77%, 54% and 57% (FP8 K/V 72% and 75%, 49% and 54%).  The beam's beside a
-  // V-LoRA (tiny_llama_dv31_lora.flyx, its 6 cases' 276 trees): the reference in float32 69.4% and 52.0%, this
-  // backend 67.2% and 56.2% (FP8 K/V 70.2% and 47.8%).  Run as a full canvas, a causal one keeps 6% of the first
-  // trees' drafts (beam and pool), a fill of 0.4 for 0.9 2% of the second trees',
-  // coverage left out of the beam 62% of the first trees'.  Those trees rarely reach the beam's nodes past the fourth
-  // or the pool's ranks past the third, so the trees of 31 are held whole on 16 slots, from a flatter selector
-  // (tiny_llama_dv31_wide*.flyx): the first and second trees the reference's 184 and 184 (beam), 184 and 182 (pool),
-  // where a beam of 7 leaves 43 and 47 of the first and second, a beam of 4 4 and 1, coverage left out 100 and 120, a
-  // pool of 6 ranks 120 and 135, of 3 ranks 24 and 34, of 1 1 and 0.  With FP8 K/V their flat tables turn on e4m3's
-  // codes more: the e4m3 reference in float32 keeps 109 (beam) and 128 (pool) of the float64 one's 184 second trees,
-  // 87.6% and 89.2% of their drafts, this backend 108 and 142, 89.9% and 92.3%; held there at half the trees.
-  auto held = [&](const FreshSame& f, int tree_pct, int draft_pct, int draft_pct_wide, int draft_pct_deep,
-                  int step_pct, const std::string& what) {
-    const bool narrow = slots <= 16;
-    const int dp = narrow ? draft_pct : width >= FLYX_MAX_ROWS ? draft_pct_deep : draft_pct_wide;
-    check(f.samples > 0 && f.in_step * 100 >= f.samples * step_pct &&
-              (!narrow || f.trees * 100 >= f.in_step * tree_pct) && f.drafts_same * 100 >= f.drafts * dp,
-          what + ": " + f.str() + " (" + (narrow ? std::to_string(tree_pct) + "% of the trees, " : std::string()) +
-              std::to_string(dp) + "% of the drafts, " + std::to_string(step_pct) + "% in step)");
-  };
-  check(fresh_ref && fp8_ref, "DV: the reference's fresh starts for " + file);
-  held(fresh16, 98, 99, 70, 65, 100, "DV's first trees after fresh starts are the reference's");
-  held(fresh16_second, 95, 98, 60, 45, 95, "DV's second trees after fresh starts are the reference's");
-  // Beside a V-LoRA (tiny_llama_dv_lora.flyx) the FP8 trees turn on float32's rounding more: the e4m3 reference in
-  // float32 keeps 254 and 217 of the float64 one's 276 first and second trees (97.2% and 92.3% of their drafts; on
-  // tiny_llama_dv.flyx, 182 and 157 of 184), this backend 249 and 192 (96.2% and 86.9%); held there at what float32
-  // leaves less a margin (binary16 K/V as every file: 275 and 267 of 276).
-  const json& header = dv->model_file().header();
-  const bool vlora = header.contains("lora") && !header["lora"].is_null();
-  held(fresh8, vlora ? 85 : 95, vlora ? 94 : 98, 70, 65, 90,
-       "FP8 K/V: DV's first trees after fresh starts are the e4m3 reference's");
-  held(fresh8_second, width >= FLYX_MAX_ROWS ? 50 : vlora ? 60 : 70, 85, 55, 40, 90,
-       "FP8 K/V: DV's second trees after fresh starts are the e4m3 reference's");
-  if (reference) {
-    // Round for round, a tree that differs once changes the canvas the next rounds slide from, and where it accepts
-    // another number of drafts the case's rounds go on out of step: on the beam file (fill 0.9) this backend's trees
-    // are the reference's in 47 of 48 rounds (713 of 720 drafts), on the pool file, whose causal canvas keeps its own
-    // guesses as inputs (fill 0.4) and so carries such a change on, in 32 of 43 (544 of 645; 72 of 73 rounds in
-    // step); a canvas pass, key map, slide, fill or selector that is wrong leaves 10 of 48 or fewer (mutations on the
-    // beam file: the last slot unseen, causal flipped, the target's norm for ln1c, no o adapter, fill halved, alpha 0,
-    // a slide one short; 451 of 720 drafts at most); the trees of 31 on 16 slots 57 and 59 of 72 (2029 and 2031 of 2232
-    // drafts), a beam of 7 or a pool of 6 ranks 8 and 35.  Past 16 slots the trees differ from the first round that
-    // turns on a near tie (1 of 43 the same; with trees of 31, 9 and 12 of 40), and the rounds are held to their stars
-    // and chains in step, and to the trees after a slide past every slot (below).
-    std::printf("       DV's trees against the float64 reference: %d of %d rounds the same (%d of %d drafts); the "
-                "star and the chains %d of %d; after a slide past every slot %d of %d; %d of %d rounds in step\n",
-                trees_same, trees, drafts_same, drafts, fixed_same, fixed, emptied_same, emptied, in_sync, compared);
-    check(in_sync * 10 >= compared * 9 && fixed_same == fixed && trees >= 36 &&
-              (slots > 16 || (trees_same * 10 >= trees * 7 && drafts_same * 100 >= drafts * 80)),
-          "DV's drafts, round for round, are the float64 reference's: " + std::to_string(trees_same) + " of " +
-              std::to_string(trees) + " trees, " + std::to_string(drafts_same) + " of " + std::to_string(drafts) +
-              " drafts" + (slots > 16 ? " (not held past 16 slots)" : " (70% and 80% at least)") + "; " +
-              std::to_string(fixed) + " stars and chains, all; " + std::to_string(in_sync) + " of " +
-              std::to_string(compared) + " rounds in step (90%)");
-    // A chain that slides the canvas past every slot (where the file's chains reach that far: a canvas no longer
-    // than the tree's rows) leaves the next tree no candidates: every node is worth a slot past the canvas's
-    // constant and drafts MASK, its shape the order of ties, so it is the reference's whatever the slots' sums, held
-    // at every number of slots.  A slide that keeps a slot's candidates or guesses, or a tree that takes them, fails:
-    // a slide past every slot that leaves the canvas as it was keeps none of these trees on any file whose chains
-    // slide it so, and on the 32-slot files of trees of 31 fails nothing else (their own trees not held).
-    check((emptied > 0 || slots > width + 1) && emptied_same == emptied,
-          "DV's trees after a chain that slid the canvas past every slot are the float64 reference's: " +
-              std::to_string(emptied_same) + " of " + std::to_string(emptied));
-  } else {
-    check(false, "DV: no reference rounds for " + file + " in golden_llama_dv.json");
-  }
-}
-
 // Repeated-prompt end-checkpoint first-token replay: live state, rollback window, local checkpoint restore,
 // RAM/disk SnapshotStore restore, changed sampling/penalties/grammar/thinking mask, edited-prompt fallback,
 // and speculative drafter parity.
@@ -4208,86 +3107,31 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   // the kernels of a round's 1..16 rows): GEMMs of more rows, the prefill MLP's own epilogue (without adapters).
   auto passes64 = make(model, backend, false, "", false, "", false, 512, kReferenceWidth, false, -1, "exact", -1, 64);
   std::printf("backend %s, model %s, no drafter\n", plain->backend_name().c_str(), model.c_str());
-  // A file with a drafter of its own (the tiny Llama's DV, tiny_llama_dv.flyx, which the default does not choose:
-  // models/model.cpp): with every drafter it has (--drafter all), as the engine takes them (DV's rounds where the
-  // backend runs them, which the CUDA backend must, else decoding as without it: no drafter in use, and why), and
-  // with --drafter none; both must give the reference's tokens.  Named (--drafter dv), a drafter the backend does not
-  // run fails the load.
+  // A file with a drafter of its own: with every drafter it has (--drafter all), as the engine takes them, and with
+  // --drafter none; both must give the reference's tokens.
   std::vector<std::unique_ptr<Engine>> drafting;
-  bool dv_drafts = false;  // the file's DV, whose rounds this backend runs (dv_rounds below)
-  bool dv_file = false;    // the file has DV, run or not (dv_chat_checkpoint below)
   auto d = make(model, backend, true, "all", false, "", required.empty(), 512, required.empty() ? -1 : kReferenceWidth);
-  if (!required.empty())
-    check(d->drafter() == required && d->refused().empty(), "the backend runs the fixture's " + required + " drafter");
+  if (!required.empty()) check(d->drafter() == required, "the backend runs the fixture's " + required + " drafter");
   if (d->model().drafters() > 0) {
     std::string rounds;
     for (size_t i = 0; i < d->widths().size(); ++i) rounds += (i ? ", " : "") + d->round_name(i);
     const std::string mine = d->model().drafter();
-    std::printf("drafter %s of the file's %s: rounds %s%s\n", d->drafter(), mine.c_str(), rounds.c_str(),
-                d->refused().empty() ? "" : (" (refused: " + d->refused() + ")").c_str());
-    const bool runs = std::string(d->drafter()) == mine;
+    std::printf("drafter %s of the file's %s: rounds %s\n", d->drafter(), mine.c_str(), rounds.c_str());
     bool drafts = false;
     for (int r : d->round_drafters()) drafts |= r >= 0;
-    const bool none = std::string(d->drafter()) == "none" && !drafts && !d->refused().empty();
-    check(runs ? drafts : none,
+    check(std::string(d->drafter()) == mine && drafts,
           "the drafter in use is the one whose rounds run (" + std::string(d->drafter()) + ")");
-    // DV's rounds are the CUDA backend's (dv_rounds below holds them to the reference): a refusal there is a failure,
-    // not a file decoded as without DV.
-    if (backend == "cuda" && mine == "dv")
-      check(runs && d->refused().empty(), "the CUDA backend runs DV's rounds (" + std::string(d->drafter()) +
-                                              (d->refused().empty() ? "" : ": " + d->refused()) + ")");
-    dv_drafts = runs && mine == "dv";
-    dv_file = mine == "dv";
     EngineOptions o;
     o.backend = backend;
     o.max_ctx = 512;
-    // The file's drafters by name: one ("dv"), or all of them where it has several ("mtp+dflash2": the tiny Qwen3.5's).
+    // The file's drafters by name: one, or all of them where it has several ("mtp+dflash2": the tiny Qwen3.5's).
     o.drafter = mine.find('+') == std::string::npos ? mine : "all";
     o.lora_file = g_lora_file;
     std::string why;
     Engine named;
-    const bool loaded = named.load(model, o, &why);
-    check(runs ? loaded : !loaded && why.find("does not run its rounds") != std::string::npos,
-          "--drafter " + mine + (runs ? ": loads" : ": refused, the load fails (" + why + ")"));
+    check(named.load(model, o, &why), "--drafter " + mine + ": loads (" + why + ")");
     drafting.push_back(std::move(d));
     drafting.push_back(make(model, backend, true, "none", false, "", true, 512, -1));
-    // On the GPU, DV's weights once each and as its kernels read them: the canvas's norms float, its adapters, MASK
-    // embedding and residual context bf16 as stored, the selector's matrices float32 (alpha a number on the host),
-    // and, made when its rounds are lowered, its token tables A E and B E, [vocab][rank] float32 each.
-    flyx_memory_info with{}, without{};
-    const Engine &a = *drafting[0], &b = *drafting[1];
-    if (dv_file && backend == "cuda") {
-      uint64_t want = 0, dv_tables = 0;
-      const flyx_model_desc& desc = a.model().desc();
-      for (int i = 0; i < desc.n_weights; ++i) {
-        const flyx_tensor_view* t = desc.weights[i].t;
-        const std::string name = t ? t->name : "";
-        if (name.rfind("dv.", 0) != 0 || name == "dv.sel.alpha") continue;
-        uint64_t n = 1;
-        for (int k = 0; k < t->ndim; ++k) n *= uint64_t(t->shape[k]);
-        const bool norm = t->ndim == 1 && name != "dv.mask_emb";
-        want += n * (norm || t->dtype == FLYX_DT_F32 ? 4 : 2);
-        if (name == "dv.sel.A") dv_tables += 2 * uint64_t(desc.vocab) * uint64_t(t->shape[0]) * 4;
-      }
-      const bool measured = a.api()->memory && a.api()->memory(a.bmodel(), &with) == 0 &&
-                            b.api()->memory(b.bmodel(), &without) == 0;
-      check(measured, "DV and plain memory reports");
-      // DV's tables move with its paged weights. Only fixed allocations (e.g. target LoRA) count in memory().weights.
-      if (with.paged_device || without.paged_device) {
-        const auto [target, draft] = pool_weights(a, true);
-        const auto [plain_target, plain_draft] = pool_weights(b, false);
-        check(target > 0 && target == plain_target && plain_draft == 0 && draft == want + dv_tables &&
-                  target + draft <= with.paged_device && plain_target <= without.paged_device &&
-                  with.weights == without.weights,
-              "DV adds only its paged weights and selector tables: " + std::to_string(draft) +
-                  " bytes, expected " + std::to_string(want + dv_tables));
-      } else {
-        check(with.weights >= without.weights + want + dv_tables,
-              "DV adds at least its weights and selector tables to the device allocations: " +
-                  std::to_string(with.weights - without.weights) + " bytes, expected " +
-                  std::to_string(want + dv_tables));
-      }
-    }
   }
   int k = 0;
   std::string err;
@@ -4439,9 +3283,6 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
       tree_round_before_strata(model, backend, prompt);
     }
   }
-  if (dv_drafts) dv_rounds(g, model, backend);
-  if (dv_file)
-    dv_chat_checkpoint(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>(), dv_drafts);
   context_end(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   adaptive_stopping(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   if (backend == "cuda") wide_rounds(model, backend, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
@@ -4475,9 +3316,9 @@ bool batched(Engine* e, flyx_plan* p, const std::vector<Session*>& sessions, int
 
 // The device memory this process holds: its own share where the system tells it (flyx_memory_info::process: Windows'
 // count, which no other program moves), else what the whole device has in use.  The graph tests below measured the
-// device's free memory, and on a desktop that moves under them: over eight runs of graph_dv_rounds on an RTX 5070 Ti
-// the conditional bodies took 18,432 KiB by the process's share every time and 4,288 to 32,576 KiB by the free memory
-// (one of them past the bound).
+// device's free memory, and on a desktop that moves under them: over eight runs of a graph test on an RTX 5070 Ti
+// the graphs took 18,432 KiB by the process's share every time and 4,288 to 32,576 KiB by the free memory (one of them
+// past the bound).
 int64_t device_held(Engine* e) {
   flyx_memory_info mi{};
   e->api()->memory(e->bmodel(), &mi);
@@ -4505,8 +3346,7 @@ bool looked_up(Engine* e, Session& s) {
 // engine has (every round plan in turn, drafted trees among them where the K/V are read exactly, every lookup round,
 // the rounds the engine chooses on a text that repeats; sampled, with a penalty, with relaxed acceptance: graphs
 // of other heads, for which a session gives up the ones it ran least lately; rounds of two sessions batched, past the
-// hits that capture their graph, a DV file's warm-ups among them; a DV file's rounds hold its canvas pass as the body
-// of a conditional node, counted by the body's nodes), with the K/V on the GPU and MTP's window (mtp_window=32: its
+// hits that capture their graph), with the K/V on the GPU and MTP's window (mtp_window=32: its
 // draft steps read the last 32 positions past 256), and with the K/V and every layer's low-bit copy in host memory,
 // across auto's switch:
 //   * the room what the lease with graphs has more than the lease without (the backend's own figure), and the rounds
@@ -4523,8 +3363,7 @@ bool looked_up(Engine* e, Session& s) {
 // Case `which` of the two (each in a process of its own: the driver keeps a destroyed graph's memory for the next ones,
 // which would take none of the device's), one engine at a time (a real model's two would not fit beside each other).
 // `tight`: those two, where the model's graphs are as large as the prices are tight
-// for (the tiny Llama's rounds are smaller: plain decoding's alone leased 3.9 times what they took; graph_dv_rounds
-// holds DV's own graphs to it instead).
+// for (the tiny Llama's rounds are smaller: plain decoding's alone leased 3.9 times what they took).
 void graph_memory(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt,
                   const std::string& drafter, int which, bool tight = true) {
   constexpr uint64_t kGraphParamBound = 1024;
@@ -4590,12 +3429,6 @@ void graph_memory(const std::string& model, const std::string& backend, const st
       for (size_t i = 1; i < kept.size(); i += 2)
         check(batched(e.get(), e->round_plan(0), {kept[i - 1].get(), kept[i].get()}, kBatched),
               std::string("graph memory, ") + c.what + ": rounds of two sessions batched");
-      // A DV file's warm-ups batched too (each sequence's canvas pass its own, launch_batch): their batch graphs.
-      for (size_t r = 0; r < e->widths().size(); ++r)
-        if (e->round_name(r) == "dv warm-up")
-          for (size_t i = 1; i < kept.size(); i += 2)
-            check(batched(e.get(), e->round_plan(r), {kept[i - 1].get(), kept[i].get()}, kBatched),
-                  std::string("graph memory, ") + c.what + ": DV's warm-ups of two sessions batched");
       for (auto& s : kept) {
         const flyx_graph_stats st = graph_stats(e.get(), *s);
         t.held += int64_t(st.held);
@@ -4729,106 +3562,6 @@ void graph_switching(const std::string& model, const std::string& backend, const
             " the first time, then " + std::to_string(captured) + "; rounds without a graph then " +
             std::to_string(without) + " (" + std::to_string(last.held >> 10) + " KiB held of " +
             std::to_string(last.room >> 10) + ")");
-}
-
-// DV's round graphs: n sessions each having run DV's rounds only (its trees and its warm-up, a graph each) on three
-// engines: graphs off, the canvas pass inline in each round's graph (backend option dv_conditional=0), and the pass the
-// body of a conditional node (the default: regions/layers.cpp dv_context_unless_noop).  Every engine's sessions are
-// kept till the end: the driver keeps a destroyed graph's memory for the next ones, and the memory a set of sessions
-// gave back made the next set's graphs look smaller (about 20 MiB of 64 sessions' here).  What each engine with
-// graphs took of the device's memory past the sessions without:
-//   * within what its graphs are counted at (graph_stats' held: graph_size), give or take the driver's last piece of
-//     2 MiB and 2 MiB for other programs; and not a loose count: under twice what they took;
-//   * the conditional nodes and their bodies on their own: what the conditional engine's graphs took past the inline
-//     ones within what they are counted at past them, give or take the same.  A body counted without its nodes (most
-//     of a DV round's kernels) or without its own graph (kGraphBytes) falls short of that.
-// n from the device's free memory (three engines' sessions and graphs, kSpare left for the system) and each engine's
-// budget, at most kMost; under kFloor, where a body counted without its own graph would fall short by less than the
-// slack, it says so and checks nothing.
-void graph_dv_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
-  constexpr int kMost = 64, kFloor = 32, kCtx = 256;
-  constexpr int64_t kMiB = 1 << 20, kPiece = 2 * kMiB, kOthers = 2 * kMiB;
-  constexpr int64_t kSessionMore = 4 * kMiB;  // a session's graphs and its arenas' rounding past its lease, for n
-  constexpr int64_t kSpare = 1024 * kMiB;     // Windows pages GPU memory out before the GPU is full (plan/budget.cpp)
-  struct Run {
-    std::unique_ptr<Engine> e;
-    std::vector<std::unique_ptr<Session>> kept;  // before the engine goes
-    int64_t device = 0, held = 0, captured = 0, from_graph = 0, graphs = 0;
-    std::string rounds;
-  };
-  auto engine = [&](const std::string& options) {
-    return make(model, backend, true, "dv", false, options, false, kCtx, -1);
-  };
-  auto free_now = [](Engine* e) {
-    flyx_memory_info mi{};
-    e->api()->memory(e->bmodel(), &mi);
-    return int64_t(mi.free);
-  };
-  // n sessions of t's engine, each cycling through DV's rounds; the device memory they took (the engine's own before
-  // them not counted) and their graphs' figures.
-  auto take = [&](Run& t, int n) {
-    Engine* e = t.e.get();
-    std::vector<size_t> dv;
-    for (size_t r = 0; r < e->widths().size(); ++r)
-      if (e->round_name(r).rfind("dv ", 0) == 0) {
-        dv.push_back(r);
-        t.rounds += (t.rounds.empty() ? "" : ", ") + e->round_name(r);
-      }
-    if (dv.empty()) return;
-    t.graphs = int64_t(n) * int64_t(dv.size());
-    const int64_t held0 = device_held(e);
-    for (int i = 0; i < n; ++i) {
-      t.kept.push_back(std::make_unique<Session>(e));
-      Session& s = *t.kept.back();
-      if (!init_checked(s)) break;
-      s.rounds().cycle(dv);
-      gen(s, prompt, int(12 * dv.size()));
-    }
-    for (auto& s : t.kept) {
-      const flyx_graph_stats st = graph_stats(e, *s);
-      t.held += int64_t(st.held);
-      t.captured += int64_t(st.captured);
-      t.from_graph += int64_t(st.from_graph);
-    }
-    t.device = device_held(e) - held0;
-  };
-  // The three engines first, each one's budget from the device's free memory before any session.
-  Run off, flat, cond;
-  off.e = engine("graphs=0");
-  flat.e = engine("dv_conditional=0");
-  cond.e = engine("");
-  const int64_t each = int64_t(off.e->session_bytes()) + kSessionMore;
-  const int n = int(std::min<int64_t>({(free_now(off.e.get()) - kSpare) / (3 * each), kMost,
-                                       off.e->sessions_that_fit(), flat.e->sessions_that_fit(),
-                                       cond.e->sessions_that_fit()}));
-  if (n < kFloor) {
-    std::printf("  skip DV's round graphs: the device's free memory holds %d sessions of %lld MiB on each of three "
-                "engines, under the %d that tell a body's own graph from the slack\n",
-                n, static_cast<long long>(each >> 20), kFloor);
-    return;
-  }
-  take(off, n);
-  take(flat, n);
-  take(cond, n);
-  const std::string at = "DV's round graphs (" + cond.rounds + "; " + std::to_string(n) + " sessions): ";
-  const auto kib = [](int64_t b) { return std::to_string(b >> 10) + " KiB"; };
-  check(!cond.rounds.empty() && off.held == 0 && flat.captured == flat.graphs && cond.captured == cond.graphs &&
-            flat.from_graph > 0 && cond.from_graph > 0,
-        at + "a graph each round, each session (" + std::to_string(flat.captured) + " inline and " +
-            std::to_string(cond.captured) + " conditional made of " + std::to_string(cond.graphs) + "; " +
-            std::to_string(flat.from_graph) + " and " + std::to_string(cond.from_graph) + " rounds from them)");
-  for (const Run* t : {&flat, &cond}) {
-    const std::string what = at + (t == &flat ? "the canvas passes inline: " : "the canvas passes conditional: ");
-    const int64_t graphs = t->device - off.device;
-    check(graphs > 0 && graphs <= t->held + kPiece + kOthers,
-          what + "they took " + kib(graphs) + " of the device's memory past their arenas, within the " +
-              kib(t->held) + " they are counted at");
-    check(t->held < 2 * std::max(graphs, kPiece), what + "counted under twice what they took");
-  }
-  const int64_t body = cond.device - flat.device, counted = cond.held - flat.held;
-  check(counted > 0 && body <= counted + kPiece + kOthers,
-        at + "the conditional nodes and their bodies took " + kib(body) + " past the passes inline, within the " +
-            kib(counted) + " they are counted at past them");
 }
 
 // What seq_size counts for round plans no session ran yet: a greedy round of each captured on a sequence of its own
@@ -4999,10 +3732,10 @@ int main(int argc, char** argv) {
     args.erase(args.begin() + ptrdiff_t(i));
   }
   const bool memory_mode = memory_checks.empty() || memory_checks == "sessions" || memory_checks == "graphs" ||
-                           memory_checks == "rooms" || memory_checks == "tiers" || memory_checks == "dvgraphs";
+                           memory_checks == "rooms" || memory_checks == "tiers";
   if (args.size() < 3 || !memory_mode) {
     std::fprintf(stderr, "usage: golden_test ASSET_DIR BACKEND [VARIANT [MODEL [LORA_DIR|- [REQUIRED_DRAFTER]]]] "
-                         "[--device-memory[=graphs|rooms|tiers|dvgraphs]] [--copy-ring]  (--device-memory: the device "
+                         "[--device-memory[=graphs|rooms|tiers]] [--copy-ring]  (--device-memory: the device "
                          "memory checks alone; --copy-ring: the copy ring's at long contexts alone)\n");
     return 2;
   }
@@ -5038,9 +3771,8 @@ int main(int argc, char** argv) {
     if (memory_checks == "sessions") return device_memory(model, backend, prompt);
     // The round graphs alone, on any model given, every drafter it has: the K/V on the GPU (graphs; rooms: without
     // the rooms' bound from above, for a model of smaller graphs), or the K/V and the copies in host memory across
-    // auto's switch (tiers); dvgraphs: a DV file's round graphs, its canvas pass conditional and inline.
-    if (memory_checks == "dvgraphs") graph_dv_rounds(model, backend, prompt);
-    else graph_memory(model, backend, prompt, "all", memory_checks == "tiers" ? 1 : 0, memory_checks != "rooms");
+    // auto's switch (tiers).
+    graph_memory(model, backend, prompt, "all", memory_checks == "tiers" ? 1 : 0, memory_checks != "rooms");
     return flyx::test::finish("golden_test");
   }
   if (g.value("plain_only", false)) return plain_only(g, model, backend, args.size() > 6 ? args[6] : "");
@@ -5068,12 +3800,11 @@ int main(int argc, char** argv) {
   // Stream target layers past the first beside this drafter, including its oracle runs.
   auto streamed = backend == "cuda" ? streamed_prefill(model, spec->options(), true) : nullptr;
   std::printf("backend %s, drafts per round %d\n", spec->backend_name().c_str(), spec->width());
-  // Without a drafter whose state follows its own rounds only, the rounds are timed once at load at the prompt's
-  // context, a round costing the same at any context: no second timing however long the context
-  // may be, no cost per token of it.
+  // The rounds are timed once at load at the prompt's context, a round costing the same at any context: no cost per
+  // token of it however long the context may be.
   {
     auto longer = make(model, backend, true, "all", false, "", false, 2048, -1);
-    bool once = longer->widths().size() > 1 && longer->round_ms_again_at() == 0;
+    bool once = longer->widths().size() > 1;
     for (double ms : longer->round_ms_per_token()) once = once && ms == 0;
     check(once, "the rounds of every drafter (" + std::string(longer->drafter()) + ", " +
                     std::to_string(longer->widths().size()) + " rounds) timed once at load, at the prompt's context, "

@@ -128,7 +128,7 @@ int mtp_part_block(const flyx_bmodel* m) {
 }
 
 // The blocks of each drafter_weights part, in the models' binding order (models/drafters/drafter_tree.h,
-// drafter_weight_parts): every drafter family (MTP, KV-shared MTP, EAGLE-4, DFlash2, DSpine, DSpark, DV) in block
+// drafter_weight_parts): every drafter family (MTP, KV-shared MTP, EAGLE-4, DFlash2, DSpine, DSpark) in block
 // order, each one's own header/context part first and then its layer parts.  Part k of the manifest is entry k.
 std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m) {
   int target_embed = -1, target_head = -1;
@@ -141,7 +141,6 @@ std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m) {
     if (t.kind == DrafterKind::kMtp) at = mtp_part_block(m);  // an MTP layer whose weights are parts, else none
     if (at >= 0) heads.push_back(at);
   });
-  if (m->dv_block >= 0) heads.push_back(m->dv_block);
   std::sort(heads.begin(), heads.end());
   std::vector<std::vector<int>> out;
   for (int h : heads) {
@@ -183,8 +182,6 @@ std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m) {
       for (int j = 0; j < ds->layers(); ++j) out.push_back({ds->first_layer + j});
     } else if (const auto* df = std::get_if<DFlashBlock>(&m->blocks[size_t(h)])) {
       for (int j = 0; j < df->layers(); ++j) out.push_back({df->first_layer + j});
-    } else if (const auto* v = std::get_if<DvBlock>(&m->blocks[size_t(h)])) {
-      for (int j = 0; j < v->n_layers; ++j) out.push_back({v->first_layer + j});
     }
   }
   return out;
@@ -205,8 +202,7 @@ int paged_sign_head_drafter_part(const flyx_bmodel* m, const std::vector<std::ve
         has_context_header = true;
       }
       if (std::holds_alternative<DFlashLayer>(blk) || std::holds_alternative<KvSharedMtpBlock>(blk) ||
-          std::holds_alternative<DvBlock>(blk) || std::holds_alternative<MlpBlock>(blk) ||
-          std::holds_alternative<MoeBlock>(blk)) {
+          std::holds_alternative<MlpBlock>(blk) || std::holds_alternative<MoeBlock>(blk)) {
         has_decode_only = true;
       }
       if (const auto* hc = std::get_if<HcBlock>(&blk); hc && hc->phase == FLYX_HC_COLLAPSE) {
@@ -278,17 +274,6 @@ size_t advance_paged_sign_head_tail(const flyx_bmodel* m, size_t base_cursor, co
   return cursor;
 }
 
-size_t advance_paged_dv_tables_tail(const flyx_bmodel* m, size_t base_cursor) {
-  if (!m || m->dv_block < 0 || size_t(m->dv_block) >= m->blocks.size()) return base_cursor;
-  const auto* v = std::get_if<DvBlock>(&m->blocks[size_t(m->dv_block)]);
-  if (!v || v->vocab <= 0 || v->sel_rank <= 0) return base_cursor;
-  auto align256 = [](size_t x) -> size_t { return (x + 255) & ~size_t(255); };
-  const size_t one_bytes = size_t(v->vocab) * size_t(v->sel_rank) * sizeof(float);
-  size_t cursor = align256(base_cursor) + one_bytes;
-  cursor = align256(cursor) + one_bytes;
-  return cursor;
-}
-
 EmbedDrafterReaders embed_drafter_readers(const flyx_bmodel* m, int embed) {
   EmbedDrafterReaders out;
   if (embed < 0) return out;
@@ -300,9 +285,7 @@ EmbedDrafterReaders embed_drafter_readers(const flyx_bmodel* m, int embed) {
             if constexpr (std::is_same_v<std::decay_t<decltype(b.embed)>, int>) {
               if (b.embed != embed) return;
               out.rounds = true;
-              if constexpr (std::is_same_v<B, MtpBlock> || std::is_same_v<B, Eagle4Block> ||
-                            std::is_same_v<B, DvBlock>)
-                out.context = true;
+              if constexpr (std::is_same_v<B, MtpBlock> || std::is_same_v<B, Eagle4Block>) out.context = true;
             }
           }
         },

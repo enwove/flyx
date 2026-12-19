@@ -431,7 +431,7 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   target.dspark_taps = true;
 
   std::vector<int> unclaimed;
-  drafters_reg_.scan(file, target, nullptr, /*has_dv=*/false, &unclaimed);
+  drafters_reg_.scan(file, target, nullptr, &unclaimed);
   int projector = -1;
   for (int i : unclaimed) {
     if (is_lora_companion(file, i)) continue;  // find_lora's
@@ -819,9 +819,6 @@ void Inkling2::ensure_model_tree() const {
           fi = std::max(fi, d.blocks[g.first_layer + 2 * i + 1].mlp.inter);
         }
         merge_drafter_dims(g.hidden, nh, nkv, hd, fi, 1, 0);
-      } else if (blk.kind == FLYX_BLOCK_DV) {
-        const auto& v = blk.dv;
-        merge_drafter_dims(v.hidden, 0, 0, 0, 0, v.slots, 0);
       }
     }
     // All drafters' weights, one object per drafter_weights part in the binding's order.

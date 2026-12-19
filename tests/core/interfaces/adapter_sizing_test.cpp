@@ -7,8 +7,7 @@
 //   * a rank that is a multiple of 8 unpadded; a zeroed linear (rank 0, a = b = 0) zeros; no adapter, no bytes;
 //   * a routed experts' stack: gate|up a's stacked, down's a widened per expert, the b's widened, a missing linear zeros;
 //   * the head's adapter over the padded vocabulary;
-//   * a piece of the same weights (a looped layer's visits) counted once, a piece of zeros alone every time; DV's
-//     canvas adapters left out where asked.
+//   * a piece of the same weights (a looped layer's visits) counted once, a piece of zeros alone every time.
 // CPU only, headers only.
 #include <cstdint>
 #include <deque>
@@ -149,11 +148,6 @@ void head_and_dedupe() {
   for (auto& l : a.attn.lora) l = {-1, -1, 0, 0.0f};
   a.attn.lora[FLYX_LIN_Q] = {dd.w({r, H}), dd.w({128, r}), r, 1.0f};
   const int v0 = dd.add(a), v1 = dd.add(a);
-  // A DV layer's canvas adapters.
-  flyx_block dv{};
-  dv.kind = FLYX_BLOCK_DV_LAYER;
-  for (int i = 0; i < FLYX_LINS; ++i) dv.dv_layer.lora[i] = {dd.w({4, H}), dd.w({H, 4}), 4, 1.0f};
-  const int dvb = dd.add(dv);
   const flyx_model_desc d = dd.view();
   check(as::block_elems(d, head) == round128(uint64_t(r) * H) + round128(uint64_t(Vpad) * r),
         "the head's adapter: a, then b over the padded vocabulary");
@@ -162,11 +156,8 @@ void head_and_dedupe() {
   const uint64_t a_in = round128(3ull * r * H), o_a = round128(uint64_t(r) * 128), q_b = round128(128ull * r),
                  k_b = round128(64ull * r), v_b = k_b, o_b = round128(uint64_t(H) * r);
   check(as::block_elems(d, v0) == a_in + o_a + q_b + k_b + v_b + o_b, "a visit's pieces");
-  const uint64_t dv_elems = as::block_elems(d, dvb);
   const uint64_t once = as::block_elems(d, head) + (a_in + q_b) + 2 * (o_a + k_b + v_b + o_b);
-  check(as::carve_elems(d, /*include_dv=*/false) == once,
-        "a looped layer's weight pieces counted once, its zero pieces every visit");
-  check(as::carve_elems(d) == once + dv_elems && dv_elems > 0, "DV's canvas adapters in the carve where asked");
+  check(as::carve_elems(d) == once, "a looped layer's weight pieces counted once, its zero pieces every visit");
   check(as::block_elems(d, v1) == as::block_elems(d, v0), "each visit on its own: the same pieces");
 }
 

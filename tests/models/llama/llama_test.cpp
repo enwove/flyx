@@ -1,10 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The Llama description's own adapters (models/llama, ABI 43: a V-LoRA) from the tiny Llama's V-LoRA files
-// (make_tiny.py: tiny_llama_lora.flyx, rank 16 and scale 0.5 on tiny_llama.flyx's weights; tiny_llama_dv_lora.flyx,
-// tiny_llama_dv.flyx's drafter beside a V-LoRA of rank 32 and scale 1): on every attention block its q, k, v and o
-// adapters and on every MLP block its gate, up and down ones, each weight the file's tensor of that name and shape,
-// the header's rank and scale; the target otherwise tiny_llama.flyx's, block for block; DV's canvas layers keep their
-// own adapters (scale 1) and run the target's blocks; the same with --drafter none.  Headers and tensors that do not
+// (make_tiny.py: tiny_llama_lora.flyx, rank 16 and scale 0.5 on tiny_llama.flyx's weights): on every attention block
+// its q, k, v and o adapters and on every MLP block its gate, up and down ones, each weight the file's tensor of that
+// name and shape, the header's rank and scale; the target otherwise tiny_llama.flyx's, block for block.  Headers and
+// tensors that do not
 // fit refused with a message: a section without its tensors, of another rank, a scale of 0 or not finite, adapters
 // without the section.  The files are .flyx format 2, requiring their adapters ("requires": ["lora"]), which a build
 // of format 1 only refuses instead of decoding the plain model; adapters the file does not require, a part this
@@ -143,19 +142,14 @@ std::string with_header(const std::string& path, const std::string& out, const s
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 2) {
-    std::fprintf(stderr, "usage: llama_models_test ASSET_DIR [nodv]\n");
+    std::fprintf(stderr, "usage: llama_models_test ASSET_DIR\n");
     return 2;
   }
   const std::string dir = argv[1], path = dir + "/tiny_llama_lora.flyx";
-  // nodv: without tiny_llama_dv_lora.flyx, one of DV's assets (make_tiny.py --group dv: FLYX_TEST_DV's tests alone)
-  const bool with_dv = !(argc > 2 && std::string(argv[2]) == "nodv");
-  // The copies with_header writes: a file for each of the two runs, which ctest starts at once on the same ASSET_DIR
-  // (llama_models with nodv, llama_models_dv without).
-  const std::string changed = dir + (with_dv ? "/lora_changed.flyx" : "/lora_changed_nodv.flyx");
-  ModelFile f, fd, fp;
+  const std::string changed = dir + "/lora_changed.flyx";  // the copies with_header writes
+  ModelFile f, fp;
   std::string error;
-  if (!f.open(path, &error) || (with_dv && !fd.open(dir + "/tiny_llama_dv_lora.flyx", &error)) ||
-      !fp.open(dir + "/tiny_llama.flyx", &error)) {
+  if (!f.open(path, &error) || !fp.open(dir + "/tiny_llama.flyx", &error)) {
     std::printf("FAIL open: %s\n", error.c_str());
     return 1;
   }
@@ -164,12 +158,8 @@ int main(int argc, char** argv) {
   check(plain && m, "tiny_llama.flyx and tiny_llama_lora.flyx open: " + error);
   if (!plain || !m) return 1;
   check(m->drafters() == 0, "a V-LoRA alone: no drafter");
-  for (const std::string name : {"tiny_llama_lora.flyx", "tiny_llama_dv_lora.flyx"}) {
-    if (!with_dv && name != "tiny_llama_lora.flyx") continue;
-    check(format_of(dir + "/" + name) == 2 && (name == "tiny_llama_lora.flyx" ? f : fd).header().at("requires") ==
-                                                  json::array({"lora"}),
-          name + ": .flyx format 2, requiring its adapters (a build of format 1 only refuses it)");
-  }
+  check(format_of(path) == 2 && f.header().at("requires") == json::array({"lora"}),
+        "tiny_llama_lora.flyx: .flyx format 2, requiring its adapters (a build of format 1 only refuses it)");
   check(format_of(dir + "/tiny_llama.flyx") == 1 && !fp.header().contains("requires"),
         "tiny_llama.flyx: format 1, nothing required (every build reads it)");
   adapters(*m, *plain, 16, 0.5f, "tiny_llama_lora.flyx");
@@ -181,43 +171,6 @@ int main(int argc, char** argv) {
       if (b.kind == FLYX_BLOCK_MLP) none = none && b.mlp.lora[0].rank == 0 && b.mlp.lora[2].rank == 0;
     }
     check(none, "tiny_llama.flyx: no adapters (rank 0, as its blocks are built zeroed)");
-  }
-#if !FLYX_ENABLE_DV
-  {
-    // A disabled drafter must not require any of its configuration or weights.
-    const auto why = with_header(dir + "/tiny_llama.flyx", changed, [](json& h) { h["dv"] = json::object(); });
-    ModelFile embedded;
-    if (!why.empty() || !embedded.open(changed, &error)) {
-      check(false, "embedded DV: " + (why.empty() ? error : why));
-    } else {
-      const auto all = open(embedded, "all", &error);
-      check(all && all->drafters() == 0 && all->file_drafts_trees() && all->desc().n_blocks == plain->desc().n_blocks,
-            "all skips disabled DV and keeps the file's exact reads");
-      check(!open(embedded, "dv", &error) && error.find("FLYX_ENABLE_DV=ON") != std::string::npos,
-            "explicit DV explains how to enable it");
-    }
-  }
-#endif
-  if (with_dv) {
-    const auto dv = open(fd, "dv", &error);
-    const auto dv_none = open(fd, "none", &error);
-    check(dv && dv_none && dv->drafters() == 1 && std::string(dv->drafter()) == "dv" && dv_none->drafters() == 0,
-          "tiny_llama_dv_lora.flyx: DV with --drafter dv, none with --drafter none (" + error + ")");
-    if (dv && dv_none) {
-      adapters(*dv, *plain, 32, 1.f, "tiny_llama_dv_lora.flyx, DV");
-      adapters(*dv_none, *plain, 32, 1.f, "tiny_llama_dv_lora.flyx, --drafter none");
-      const flyx_model_desc& d = dv->desc();
-      const flyx_dv_block& v = d.blocks[d.n_blocks - 1].dv;
-      bool canvas = d.blocks[d.n_blocks - 1].kind == FLYX_BLOCK_DV && v.layers == LAYERS;
-      for (int j = 0; canvas && j < v.layers; ++j) {
-        const flyx_dv_layer_block& l = d.blocks[v.first_layer + j].dv_layer;
-        canvas = d.blocks[l.attn].kind == FLYX_BLOCK_ATTN && d.blocks[l.mlp].kind == FLYX_BLOCK_MLP &&
-                 std::string(name_of(d, l.lora[FLYX_LIN_Q].a)) == "dv.L" + std::to_string(j) + ".q.lora_a" &&
-                 l.lora[FLYX_LIN_DOWN].scale == 1.f && l.lora[FLYX_LIN_Q].rank == 32;
-      }
-      check(canvas, "DV's canvas layers: the target's blocks (whose adapters the canvas never runs) and their own "
-                    "adapters, scale 1");
-    }
   }
 
   struct Bad {

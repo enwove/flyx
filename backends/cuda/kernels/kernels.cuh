@@ -400,8 +400,8 @@ struct Launch {
   // bits and a pass of 16 rows or fewer takes the rounds' kernels however many pairs (moe.cu's moe_mma_rows,
   // numerics class K).
   int pass_rows = 0;
-  // A pass only drafting reads (DV's canvas): a bf16 GEMM of 17..64 rows takes bf16 inputs on k_gemm_skinny_mt,
-  // deterministic, not a row's bits alone.
+  // A pass only drafting reads: a bf16 GEMM of 17..64 rows takes bf16 inputs on k_gemm_skinny_mt, deterministic, not
+  // a row's bits alone.
   bool draft = false;
   // A gate|up GEMM's epilogue activation (gemm_glu_staged), as swiglu's.  The last member: a braced Launch names the
   // ones before it by place.
@@ -1131,22 +1131,13 @@ bool attention_head_dim(int hd);
 // on the per-head kernel below them.
 bool attention_block_head_dim(int hd);
 // The keys from which attention_split runs a row on the tensor-core rows kernel (attention_rows_mma, where the options
-// turn it on; a row with a window or on a canvas takes the float32 kernels at every length), by the row's own key
+// turn it on; a row with a window takes the float32 kernels at every length), by the row's own key
 // count: rows_mma_from on the shapes the float32 grouped kernel takes; at head dim 512, which none takes,
 // min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross: attention.cu); 0 (every row) on the
 // others.
 int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an FP8 cache of this shape.
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
-
-// DV's canvas pass (ops/canvas/ref.h, plan: the CONTEXT pass after a round): its row w sits at position
-// P->start + 1 + w, after the round's anchor, and keeps its K/V in the cache's scratch slot s0 + w past the text.  Its
-// keys are the text [0, P->start] (the anchor's included) and the canvas's own slots, every one of them or, when
-// causal, those up to its own (attention: rows + `extra`'s keys as for a chain, positions after P->start read from
-// s0 on); never a round's tree slots.  s0 < 0: no canvas (every other pass).
-struct CanvasKeys {
-  int s0 = -1;
-};
 
 // YaRN rotary frequency scaling (ABI 76): active when factor > 1.0 (default: inactive / plain RoPE).
 struct RopeYaRN {
@@ -1473,17 +1464,15 @@ void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
                cudaStream_t st, int pos_add = 0);
 // strata_base: 16-aligned base slot subtracted from Strata output offsets (requires kv.ring == 0 and slot >= strata_base)
 // so prefill can stage host-pinned Strata writes contiguously from offset 0 before flushing via cudaMemcpyAsync.
-// tree: rotary positions by depth, K/V by row.  canvas (no tree): row r rotated to P->start + 1 + pos_add + r (pos_sel
-// unused), its K/V written to slot canvas.s0 + pos_add + r.
+// tree: rotary positions by depth, K/V by row.
 // rope_cs: no q, but the rows' rotary factors ([rows][hd]: each pair's cosine, then their sines) for the attention to
 // make q itself (FlashForms::cs), where a pass's kernel takes the heads (more than 16 rows of nh + nkv <= 96 heads of
 // 64 dims with no norm of q, k or v, rotated whole by a registered table (rope, or rope_register's) into a binary16
-// cache with no low-bit copy; no tree, canvas or MRoPE): true then, else q in q_out as without it.
+// cache with no low-bit copy; no tree or MRoPE): true then, else q in q_out as without it.
 bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm, const float* k_norm,
                float norm_offset, float eps, double theta, int rot_dim, int nh, int nkv, int hd, int rows,
                const DevParams* P, int pos_sel, bool skip_if_noop, float* q_out, KvRef kv, cudaStream_t st,
-               int pos_add = 0, const TreeRows* tree = nullptr, int strata_base = 0, CanvasKeys canvas = {},
-               MRoPE mrope = {},
+               int pos_add = 0, const TreeRows* tree = nullptr, int strata_base = 0, MRoPE mrope = {},
                const float* bias = nullptr,  // bias: added to the qkv row as read (at q_off, k_off, v_off: its layout)
                float* rope_cs = nullptr,
                float v_eps = 0.f,  // > 0: each head's v RMS-normed without a weight at this eps (Gemma 4)
@@ -1509,11 +1498,9 @@ void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, 
                float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0, bool q8 = false);
 // tree (rows <= FLYX_MAX_WIDE_ROWS, causal): row r at position base + its depth, its round's keys its ancestors'
 // (TreeRows); never the prefill kernels.
-// canvas (no tree, no window): a canvas pass's rows (CanvasKeys; base = P->start + 1 + pos_add), on the float32 kernels
-// at every length (attention_split's, never the tensor-core ones).
 // sinks [nh] (null: none): a logit per head in the denominator of each of its rows' softmax (gpt-oss).
 // forms: what the prefill kernel for heads of 64 on binary16 caches reads and writes besides float32 (FlashForms),
-// which a caller asks for where attention_takes_forms says a pass's causal rows with no canvas run on it.
+// which a caller asks for where attention_takes_forms says a pass's causal rows run on it.
 struct FlashForms {
   // cs set: q is the projection's rows (q's columns first, ld_q apart), from which the kernel makes q as attn_prep does
   // (q_bias added, each pair rotated by the row's factors that attn_prep left in cs: its rope_cs)
@@ -1525,8 +1512,8 @@ struct FlashForms {
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-               CanvasKeys canvas = {}, const float* sinks = nullptr, FlashForms forms = {}, bool q8 = false);
-// Whether attention() gives a pass's causal rows (no canvas) to the tensor-core prefill kernels: more rows than a round
+               const float* sinks = nullptr, FlashForms forms = {}, bool q8 = false);
+// Whether attention() gives a pass's causal rows to the tensor-core prefill kernels: more rows than a round
 // has (no Launch::round_rows), unless the options ask for the float32 kernel, of a shape attention_flash takes
 // (attention_head_dim's head dims on binary16 or FP8 caches, a sliding window on binary16 ones that keep no first
 // positions for good; 512 on binary16 caches with no window).  Those kernels write the out projection's input where
@@ -1566,8 +1553,7 @@ void attention_split(const float* q, const kv16* Kc, const kv16* Vc, int nh, int
 void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial,
                      int splits, const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-                     CanvasKeys canvas = {}, const SplitWindow& sw = SplitWindow{}, const float* sinks = nullptr,
-                     bool q8 = false);
+                     const SplitWindow& sw = SplitWindow{}, const float* sinks = nullptr, bool q8 = false);
 bool attention_flash(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                      int pos_add = 0);
@@ -2025,86 +2011,6 @@ void compact_kv(const KvRows* table, int n, int most_row_bytes, const DevParams*
                 cudaStream_t st);
 void compact_rows(void* rows, size_t ld_words, int words, const DevParams* P, const TreeRows* tree, cudaStream_t st);
 
-// ---- DV drafter (bifill-dv's: docs/prior-art.md; ops/canvas/ref.h, ops/draft/ref.h) --------------------------------
-// A round's tree (DRAFT, before the round's pass) grows from what the canvas pass after the round before left (a pass
-// of N rows of its own, CanvasKeys), slid by the tokens that round committed.  Every slot keeps its kDvTop best.
-constexpr int kDvTop = 16;
-constexpr int kDvMaxDepths = 63, kDvMaxBeam = 32, kDvMaxWidth = 63;  // the trees' limits (depths <= N - 1)
-// What a canvas pass leaves for its N slots (canvas_stats): ids [N][16], the slot's 16 best tokens high to low (ties
-// to the lower id); p [N][16], their probabilities under the whole vocabulary; lse [N], the log-sum-exp of its logits;
-// mass [N], the 16's sum of p; zn [N][hidden], its expected embedding sum_c p_c E[ids_c]; hid [N][rank], what the
-// selector reads of its final-normed hidden state h: H h / sqrt(rank).  part_i, part_v [N][kDvParts][16]:
-// canvas_stats' scratch (each part of the vocabulary's best 16).
-constexpr int kDvParts = 16;
-struct DvStats {
-  int* ids;
-  float *p, *lse, *mass, *zn, *hid;
-  int* part_i = nullptr;
-  float* part_v = nullptr;
-};
-// The canvas as the next round reads it (dv_slide writes it, ops::slide): cv [N] each slot's next input (the mask
-// token: its guess was not kept) and z [N][hidden] its residual context; cand [N][16], logp [N][16] = log max(p, 1e-9),
-// cov [N] = log max(sum_c exp(logp_c), 1e-6) (DYN's cov term, ops::slot_coverage), live [N] (0: past the pass's slots,
-// no candidates) and hid [N][rank] for the tree; next_start [1], the position of the round they are for.  A round at
-// another position (-1 after a prefill, rewind or restore) drafts DV's first tree, every draft the mask token under
-// the anchor, and its canvas pass starts from mask inputs and z = 0.
-struct DvCanvas {
-  int* cv;
-  float* z;
-  int* cand;
-  float *logp, *cov;
-  int* live;
-  float* hid;
-  int* next_start;
-};
-// The selector's token tables, once at load: TA[t] = A E[t] and TB[t] = B E[t], [vocab][rank] float32, from its
-// float32 A, B [rank][hidden] and the target's bf16 embedding E [vocab][hidden]; each value one fma after another in
-// the order of hidden, from 0 (the same whatever the tiling).
-void dv_selector_tables(const float* A, const float* B, int rank, const bf16* E, int vocab, int hidden, float* TA,
-                        float* TB, cudaStream_t st);
-// A canvas pass's input rows (ops::canvas_input), slots rows of x [slots][hidden]:
-//   x_w = (cv_w == mask ? mask_emb : E[cv_w]) + res_out (silu(g) * u),   [u | g] = res_in z_w,
-// from the canvas's cv and z; in a round not at c.next_start (P->start: the pass runs after the round) every slot
-// mask_emb.  The products are a round's gemm() (the 1..16-row kernels' arithmetic: a slot's bits whatever the slots);
-// silu(g) * u and the sum are this file's kernels.  ug: scratch [slots][2 hidden]; res_in [2 hidden][hidden] bf16,
-// res_out [hidden][hidden] bf16, mask_emb [hidden] bf16.
-void canvas_input(const DevParams* P, const DvCanvas& c, int slots, int mask, const bf16* E, const bf16* mask_emb,
-                  const bf16* res_in, const bf16* res_out, int hidden, float* ug, float* x, const Launch& L);
-// What a canvas pass leaves (ops::canvas_stats, DvStats) from its slots' logits [slots][ld] (vocab of them), their
-// final-normed rows h [slots][ldh] and the selector's H [rank][hidden] (float32): the top 16 the best of the best 16 of
-// kDvParts parts of the vocabulary (the row's own); sums in float32 in a fixed order (p = exp((l - max) - log sum
-// exp(l - max)), zn's and hid's terms in the order of c and of hidden).
-void canvas_stats(const float* logits, int ld, int vocab, const bf16* E, const float* h, int ldh, int hidden,
-                  const float* H, int rank, int slots, const DvStats& s, cudaStream_t st);
-// The canvas after a round (ops::slide): slot w takes the pass's slot w + n, n = P->position - P->start the tokens the
-// round committed; its guess becomes its next input from probability `fill` on; next_start = P->position.  Nothing
-// after a no-op round (P->noop).
-void dv_slide(const DevParams* P, const DvStats& s, int slots, int hidden, int rank, float fill, int mask,
-              const DvCanvas& c, cudaStream_t st);
-// A round graph's conditional node around its canvas pass: set to 1, or 0 after a no-op round (P->noop), whose pass
-// would leave the canvas as it was (dv_slide).
-void dv_live(cudaGraphConditionalHandle h, const DevParams* P, cudaStream_t st);
-// A round's selector table (ops::selector_table, float32) over the first `depths` slots: table[(d * 16 + i) * 16 + b],
-// candidate b of slot d after candidate i of slot d - 1 (slot 0: after P->anchor, its 16 rows the same) from the
-// selector's tables TA, TB [vocab][rank]: S = (sum_j TA[prev]_j hid_j TB[cand_b]_j + alpha logp_b) / temp, table =
-// S - log sum_b exp S.  Nothing in a round not at c.next_start.
-void dv_selector_table(const DevParams* P, const DvCanvas& c, const float* TA, const float* TB, int rank, float alpha,
-                       float temp, int depths, float* table, cudaStream_t st);
-// DV's trees of `width` drafts on that table, depths <= kDvMaxDepths: dv_tree_beam is ops::beam_tree<float> (DYN
-// width:beam[:cov], beam <= kDvMaxBeam, with c.cov as the bonus when cov), dv_tree_pool ops::pool_tree<float> (ST
-// width/ranks/1, ranks < 16), bit for bit, with c.cand and c.live.  They write drafts [width], parents [width] (null:
-// not written; -1 the anchor) and the round's TreeRows (null: not written; width + 1 rows) as selector_tree does.
-// A round not at c.next_start drafts DV's first tree (width mask tokens under the anchor); with the test's drafts
-// (P->oracle_len), a chain of them.  One block each; a pool that does not fit a block's shared memory (ST 31/7/1:
-// 26 KB) is refused, as are shapes past the limits.
-// Whether they take a tree of `kind` (flyx_dv_tree) of `width` drafts over `depths` slots, `fan` its beam or its
-// pool's ranks (no: why): lowering asks, so that a round they would refuse mid-generation is no plan.
-bool dv_tree_takes(int kind, int width, int fan, int depths, std::string* why);
-void dv_tree_beam(const DevParams* P, const DvCanvas& c, const float* table, int width, int beam, bool cov, int depths,
-                  int mask, const int* oracle, int* drafts, int* parents, TreeRows* tree, cudaStream_t st);
-void dv_tree_pool(const DevParams* P, const DvCanvas& c, const float* table, int width, int ranks, int depths,
-                  int mask, const int* oracle, int* drafts, int* parents, TreeRows* tree, cudaStream_t st);
-
 // ---- MTP drafter ------------------------------------------------------------------
 constexpr int kHring = 64;  // target hidden kept for the last kHring positions (MTP input after a rollback)
 
@@ -2216,7 +2122,7 @@ void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* 
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
 // A low-rank adapter's first product beside a linear (backend_abi.h flyx_lora): u [rows][ldu] = scale (x a^T), a
 // [n, K] bf16 (the a's of the linears that read x, stacked), on the float32 rows the linear read, through gemm() (a
-// prefill pass's past kLoraEarlyRows rows, DV's canvas).  The second product, y += u b^T, is gemm() on u, or lora_up /
+// prefill pass's past kLoraEarlyRows rows).  The second product, y += u b^T, is gemm() on u, or lora_up /
 // lora_up_rows.  The scale is one float32 product after the sums (none for scale 1).
 void lora_down(const float* x, int ldx, const bf16* a, int n, int K, float scale, float* u, int ldu, int rows,
                const Launch& L);

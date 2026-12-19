@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // cuda_bench graphs [K]: what an instantiated CUDA graph takes of the device's memory, by the nodes it holds (the
-// numbers behind backends/cuda/backend.h's kGraph*Bytes; a node count takes in a conditional node's body, "if body":
-// as DV's canvas pass, regions/layers.cpp).  Each graph is captured on a stream and instantiated K times (default 64;
+// numbers behind backends/cuda/backend.h's kGraph*Bytes; a node count takes in a conditional node's body, "if body").  Each graph is captured on a stream and instantiated K times (default 64;
 // one with a conditional node is captured anew each time, as its handle is its own) between two cudaMemGetInfo calls,
 // three times; the median over K is printed.  Every instantiation is
 // kept to the end: the driver keeps a destroyed graph's memory for the next, which would then take none (the last
@@ -109,7 +108,7 @@ cudaGraph_t capture(const std::string& kind, int n, int grid, bool fan, float* d
   CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
   if (kind == "if body") {
     // A kernel (`fan`: n of them), then a conditional node (an if) whose body holds the n kernels, captured into it on
-    // a second stream, as regions/layers.cpp makes DV's canvas pass the body of one (dv_context_unless_noop).
+    // a second stream.
     for (int i = 0; i < (fan ? n : 1); ++i) k_params<16><<<grid, 32, 0, st>>>({dev, {}});
     cudaStreamCaptureStatus capturing{};
     cudaGraph_t graph = nullptr;

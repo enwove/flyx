@@ -25,11 +25,6 @@
 // its context brings lookup back).  A lookup round
 // that accepts fewer than kLookupWorth drafts cost more than the drafter's
 // round would have (a chance match): lookup then rests for kLookupRest tokens.
-// Nor is a round looked up (of any width) where the controller would run a drafter whose state
-// follows its own rounds only (DV's canvas, SpecController): a lookup round would
-// leave that state behind, and the drafter's next round would have to warm it up
-// again.
-//
 // The generation loop launches what next() names and reports each result; it
 // holds no speculation policy of its own.
 #pragma once
@@ -136,9 +131,8 @@ class RoundChooser {
   // Candidate rounds for joint scheduling across concurrent sessions.  Does not
   // advance chooser counters; follow with commit() for the chosen candidate.
   // If lookup candidates are returned, drafts() holds the lookup proposal until
-  // the next call.  A tree round (DV's among them) never shares a round with
-  // other sessions' (batchable false), and a drafter's round that keeps a
-  // state is never offered in place of the preferred.
+  // the next call.  A tree round never shares a round with other sessions'
+  // (batchable false).
   void candidates(const std::vector<int32_t>& tokens, int in_flight, std::vector<RoundCandidate>* out);
   // Commits one of the candidates returned by candidates().
   void commit(const RoundChoice& choice, int in_flight);
@@ -167,20 +161,10 @@ class RoundChooser {
               bool learn, int trunk_accepted = 0, int actual_width = -1, const float* draft_prob = nullptr,
               const float* draft_margin = nullptr, double ms = 0, bool costs_learned = false);
 
-  // The sequence was cut back to n tokens (a rollback, a new prompt): no
-  // drafter's state follows a round any more.
-  void cut(size_t n) {
-    lookup_.cut(n);
-    spec_.restart();
-  }
+  // The sequence was cut back to n tokens (a rollback, a new prompt).
+  void cut(size_t n) { lookup_.cut(n); }
   // The sequence is gone (after an error).
-  void forget() {
-    lookup_.reset();
-    spec_.restart();
-  }
-  // The session's rounds go out with other sessions' (the scheduler's rounds of several sessions) or alone again: a
-  // drafter whose rounds run alone (DV) does not draft meanwhile (SpecController::batched).
-  void batched(bool on) { spec_.batched(on); }
+  void forget() { lookup_.reset(); }
 
  private:
   void trace_choice(const RoundChoice& choice, int context, int in_flight) const;

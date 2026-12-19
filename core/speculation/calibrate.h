@@ -76,13 +76,6 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
                 double* prefill_ms = nullptr, const flyx_seq_layout* layout = nullptr,
                 ScratchTimes* times = nullptr, const CalibrationBindings* bindings = nullptr);
 
-// Whether costs of the same rounds timed at two contexts (`at_short`, `at_long`: ms a round, one each) are what a
-// device takes, not what another program's work on the machine made them: plain decoding's round (`plain`: one row,
-// nothing else) the cheapest at each context, and no round cheaper after the longer one (a round's attention reads
-// every key), each within `tolerance` of the other round's cost for the timings' own spread.
-bool costs_plausible(const std::vector<double>& at_short, const std::vector<double>& at_long, size_t plain,
-                     double tolerance = 0.02);
-
 // Each of `rounds` once on a scratch sequence that first prefills `prompt` (in passes of `chunk` tokens, the prefill
 // plan's rows), untimed: a kernel's first launch loads its module (CUDA loads them as first used), which would
 // otherwise wait in a request's first rounds.  Returns 0, or the backend's status where the scratch sequence, the

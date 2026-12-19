@@ -235,10 +235,10 @@ def check_compat(url):
         body.update(bad)
         st, err = cl.post("/v1/load", body)
         assert st == 400 and err["error"]["type"] == "invalid_request_error", (bad, st, err)
-    # a drafter of the wrong type is told the same choices as an unknown one's, dspark and dv among them
+    # a drafter of the wrong type is told the same choices as an unknown one's, dspark among them
     for bad in (123, "eagle"):
         st, err = cl.post("/v1/load", {"model": "dummy.flyx", "drafter": bad})
-        want = '"drafter": mtp, dflash2, dflash, dspark, dspine, eagle4, dv, all or none'
+        want = '"drafter": mtp, dflash2, dflash, dspark, dspine, eagle4, all or none'
         assert st == 400 and err["error"]["message"] == want, (bad, st, err)
 
     # 6. Unloaded model -> GET /v1/models/:id returns 404; the telemetry keeps what the server counted (the totals,

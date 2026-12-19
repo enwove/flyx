@@ -32,8 +32,6 @@ void Plans::clear_handles() {
   tree_widths.clear();
   adaptive.clear();
   adaptive_checkpoints.clear();
-  refused.clear();
-  refused_drafter = -1;
   oom = false;
   prefill = nullptr;
   vision = nullptr;
@@ -47,8 +45,6 @@ int expected_round_rows(const interfaces::Model& model, bool speculative, int fi
     if (widths.empty()) continue;
     if (fixed_width > 0) {
       const int draft = std::max(0, std::min(fixed_width, widths.back()));
-      // build() pins exclusively to the first tree-only drafter when fixed_width > 0, discarding other drafters.
-      if (model.drafts_trees(d)) return draft + 1;
       rows = std::max(rows, draft + 1);
     } else if (adaptive) {
       const std::vector<int> cps = model.adaptive_checkpoints(d);

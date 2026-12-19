@@ -390,7 +390,7 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
   const bool split_o_q8 = fused && l.w_o.q8_inputs() && hd % 32 == 0 && can_stage_lin(l.w_o, nh * hd, B, L);
   const bool split_o = (fused && !l.w_o.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
   attention(df.dq, kvr, nh, nkv, hd, B, causal, causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
-            split_o ? nullptr : df.dact, df.ld_dact, s->own.part, kRoundSplits, L, 0, b.window, nullptr, CanvasKeys{},
+            split_o ? nullptr : df.dact, df.ld_dact, s->own.part, kRoundSplits, L, 0, b.window, nullptr,
             nullptr, FlashForms{}, split_o_q8);
   float* const o_out = conv ? df.dtmp : df.dx;  // without convolutions the projection adds into the residual
   if (split_o) gemm_presplit(l.w_o, H, nh * hd, o_out, H, B, !conv, L);
@@ -595,7 +595,7 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
   const float* gate = a.gate ? proj + a.nh * a.hd : nullptr;
   attn_prep(proj, ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
             a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, q, kv.ref(), L.st, pos_offset,
-            nullptr, 0, CanvasKeys{}, a.mrope());
+            nullptr, 0, a.mrope());
   s->stage_before(kv, pos_offset, 1, L.st);
   if (kv.kq) {  // its copy of every position, the last ones exact
     params_at(s->P, sd.P_window, pos_offset, L.st);
@@ -757,7 +757,7 @@ void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L,
     gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, 1, false, L);
     attn_prep(own.proj, s->ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr, 0.f, 0.f, a.theta,
               a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, i - 1, nullptr, 0,
-              CanvasKeys{}, a.mrope());
+              a.mrope());
     s->stage_before(kv, i - 1, 1, st);
     attention(own.qbuf, kv.staged(), nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, own.act,
               nh * hd, own.part, kRoundSplits, L, i - 1, b.window);
@@ -807,7 +807,7 @@ static void eagle4_tree_step(flyx_seq* s, const Eagle4Block& b, const int* tok, 
   CK(cudaMemcpyAsync(own.mx, h, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice, st));
   gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, rows, false, L);
   attn_prep(own.proj, s->ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr, 0.f, 0.f, a.theta, a.rot,
-            nh, nkv, hd, rows, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, f0 - 1, prep, 0, CanvasKeys{},
+            nh, nkv, hd, rows, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, f0 - 1, prep, 0,
             a.mrope());
   attention(own.qbuf, kv.ref(), nh, nkv, hd, rows, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, own.act,
             nh * hd, own.part, kRoundSplits, L, att ? -1 : f0 - 1, b.window, att);
@@ -867,7 +867,7 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
       norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
       attn_prep(own.proj, s->ld_proj, 0, a.q_width(), a.q_width(), a.q_norm.w, nullptr, a.q_norm.offset,
                 a.q_norm.eps, a.theta, a.rot, nh, 0, hd, 1, s->P, kPosPosition, false, own.qbuf, KvRef{}, st, 0,
-                nullptr, 0, CanvasKeys{}, a.mrope(), nullptr, nullptr, 0.f, a.rope);
+                nullptr, 0, a.mrope(), nullptr, nullptr, 0.f, a.rope);
       s->stage_before(kb, -1, 1, st);
       attention(own.qbuf, kb.staged(), nh, a.nkv, hd, 1, true, 0, a.scale, s->P, nullptr, 0, own.act, nh * hd,
                 own.part, round_splits(hd, a.nkv), L, -1, a.window > 0 ? a.window - 1 : 0);
@@ -946,7 +946,7 @@ void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
   const int n_in = a.n_in();
   gemm(rv.b.mcat, 2 * H, a.w_in, n_in, 2 * H, rv.b.act, n_in, R, false, L);
   attn_prep(rv.b.act, n_in, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr, 0.f, 0.f, a.theta, a.rot, nh,
-            nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0, CanvasKeys{}, a.mrope());
+            nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0, a.mrope());
 }
 
 // After a pass: keep the rows' normalised target hidden and write the MTP K/V
@@ -1049,12 +1049,12 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
           attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd,
                     a.q_norm.w, a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, cnt,
                     s->P_shift, sel, ps.round, rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0,
-                    CanvasKeys{}, a.mrope(mpos));
+                    a.mrope(mpos));
         }
       } else {
         attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w,
                   a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf,
-                  kv.ref(), st, -1, nullptr, 0, CanvasKeys{}, a.mrope(ps.mtp_pos_3d));
+                  kv.ref(), st, -1, nullptr, 0, a.mrope(ps.mtp_pos_3d));
       }
     };
     mtp_attn_prep();
@@ -1082,12 +1082,12 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
       const int32_t* mpos = ps.mtp_pos_3d ? ps.mtp_pos_3d + size_t(r0) * 3 : nullptr;
       attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w,
                 a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, cnt, s->P_shift, sel, ps.round,
-                rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0, CanvasKeys{}, a.mrope(mpos));
+                rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0, a.mrope(mpos));
     }
   } else {
     attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
               a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0,
-              CanvasKeys{}, a.mrope(ps.mtp_pos_3d));
+              a.mrope(ps.mtp_pos_3d));
   }
 }
 
@@ -1357,7 +1357,7 @@ void attn_windows(const Pass& ps, const AttnBlock& a, const KvBuf& kb, int windo
       sw.state = planes[launches & 1];
       sw.carry = planes[(launches + 1) & 1];
       attention_split(q, kv, nh, nkv, hd, R, true, 0, scale, s->P, gate, rv.ld_proj, out, ld_out, rv.b.part,
-                      kPrefillSplits, rv.L, 0, 0, nullptr, {}, sw, a.sinks);
+                      kPrefillSplits, rv.L, 0, 0, nullptr, sw, a.sinks);
       sw.first = false;
       ++launches;
     };
@@ -1623,7 +1623,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   FlashForms forms;
   if (attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
                 a.q_norm.eps, a.theta, a.rot, nh, a.kv_shared ? 0 : nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf,
-                kv, st, 0, tree, use_stage ? s->position : 0, CanvasKeys{}, a.mrope(ps.pos_3d), a.qkv_b,
+                kv, st, 0, tree, use_stage ? s->position : 0, a.mrope(ps.pos_3d), a.qkv_b,
                 forms_take && !a.kv_shared ? rv.b.qbuf : nullptr, a.v_eps, a.rope)) {
     forms.cs = rv.b.qbuf;
     forms.q_bias = a.qkv_b;
@@ -1809,7 +1809,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       }
       if (!split_prefill)
         attention(q_rows, kv, nh, nkv, hd, R, true, 0, scale, s->P, gate, rv.ld_proj, out, nh * hd, rv.b.part,
-                  ps.round ? round_splits(hd, nkv) : kPrefillSplits, L, 0, a.window, tree, CanvasKeys{}, a.sinks,
+                  ps.round ? round_splits(hd, nkv) : kPrefillSplits, L, 0, a.window, tree, a.sinks,
                   forms, split_q8);
       if (!direct) s->stage_after(kb, st);
     }
@@ -4857,181 +4857,6 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
                ps.round ? kPosStart : kPosPosition, ps.round, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
 }
 
-#if FLYX_ENABLE_DV
-// The selector's table over the slots the tree reaches (slots - 1 at most: the last slot never has candidates after
-// a slide), then the tree.  A canvas that follows another round drafts DV's first tree; the test's oracle a chain.
-void dv_draft(flyx_seq* s, const DvBlock& v, int width, const Launch& L) {
-  flyx_seq::DvRows& d = s->dv;
-  const int depths = std::min(v.slots - 1, width);
-  cudaStream_t st = L.st;
-  dv_selector_table(s->P, d.canvas, v.sel_ta, v.sel_tb, v.sel_rank, v.sel_alpha, v.sel_temp, depths, d.table, st);
-  if (v.tree == FLYX_DV_TREE_BEAM)
-    dv_tree_beam(s->P, d.canvas, d.table, width, v.beam, v.cov, depths, v.mask_token, s->oracle, s->drafts, nullptr,
-                 s->tree, st);
-  else
-    dv_tree_pool(s->P, d.canvas, d.table, width, v.pool_ranks, depths, v.mask_token, s->oracle, s->drafts, nullptr,
-                 s->tree, st);
-}
-
-// The canvas pass: slot w a row at P->start + 1 + w (P->start the round's anchor, its K/V written by the round's
-// pass and never moved by the compaction), through the target's attention and MLP blocks with their base weights
-// (never an adapter of the target's own: bifill-dv's canvas rows call the base linears) and the layer's canvas
-// norms; each linear's adapter as two more GEMMs whose product adds to the base's (y = W x + scale b (a x)).  Its K/V
-// go to the scratch slots, its attention reads the text up to the anchor and those slots (CanvasKeys), never the
-// low-bit copy.  K/V in tiers: through the
-// views, the text's host part staged once a layer (stage_text) and the slots written to the staging itself (only this
-// pass reads them); read in place, every canvas row fetched each of the text's keys over the bus (MiniCPM5-1B, 4273
-// tokens in host memory: a round of 221 ms, 35 staged).  Then fnormc, the head's weight over the slots in float32,
-// what they leave, and the slide.
-// The pass's GEMMs past 16 rows take bf16 inputs (Launch::draft): only drafting reads the canvas, which must be
-// deterministic, not row-count invariant (numerics.md).  Past 16 slots and up to 64, on bf16 weights, each input is
-// rounded to bf16 once (by its producer: rmsnorm_split, swiglu_split, the adapters' a; the attention's output by
-// stage_bf16) and a layer's GEMMs on the same rows go in one launch each (gemm_draft): a base weight with its adapter's
-// a, the adapters' b side by side.  A fused region as the others are: the arithmetic of each GEMM on its own (one part,
-// the chunks K gives it, whatever the table), so option fusion=0 runs them one by one for the same canvas.
-namespace {
-MtOut draft_out(const Lin& W, int N, float* y, int ldy, bool accumulate, int x_col = 0) {
-  return MtOut{W.w, y, nullptr, N, ldy, x_col, int(accumulate), 0};
-}
-MtOut draft_out16(const Lin& W, int N, bf16* y16, int ldy) { return MtOut{W.w, nullptr, y16, N, ldy, 0, 0, 0}; }
-MtGroups draft_group(std::initializer_list<MtOut> outs) {
-  MtGroups g;
-  for (const MtOut& o : outs) g.g[g.n++] = o;
-  return g;
-}
-bool bf16_lin(const Lin& W) { return W.w && !W.q && !W.packed(); }
-bool drafts_grouped(const flyx_bmodel* m, const DvBlock& v) {
-  if (!m->opt.fusion || v.slots <= 16 || v.slots > 64) return false;
-  for (int j = 0; j < v.n_layers; ++j) {
-    const DvLayer& l = block<DvLayer>(m, v.first_layer + j);
-    const AttnBlock& a = block<AttnBlock>(m, l.attn);
-    const MlpBlock& f = block<MlpBlock>(m, l.mlp);
-    if (l.scale != 1.f) return false;  // the a's write bf16 products, no scale step (bifill-dv's adapters have none)
-    for (const Lin* W : {&a.w_in, &a.w_out, &f.w_gu, &f.w_down, &l.a_qkv, &l.a_o, &l.a_gu, &l.a_down, &l.b_q, &l.b_k,
-                         &l.b_v, &l.b_o, &l.b_gate, &l.b_up, &l.b_down})
-      if (!bf16_lin(*W)) return false;
-    if (a.hidden % 32 || a.nh * a.hd % 32 || f.inter % 32 || l.rank % 32) return false;
-  }
-  return true;
-}
-}  // namespace
-
-void dv_context(const Pass& ps, const DvBlock& v) {
-  auto* s = ps.s;
-  const auto* m = s->m;
-  flyx_seq::DvRows& d = s->dv;
-  const auto& E = block<EmbedBlock>(m, v.embed);
-  const auto& head = block<HeadBlock>(m, v.head);
-  const int N = v.slots, H = v.hidden, ldp = m->need.proj, lda = m->need.act, ldl = d.ld_lora;
-  Launch L{ps.v.L.st, &d.scratch, ps.v.L.opt, nullptr, ps.v.L.side};
-  L.draft = true;
-  cudaStream_t st = L.st;
-  const CanvasKeys keys{d.s0};
-  const bool grouped = drafts_grouped(m, v);
-  const bf16* rows16 = d.scratch.abuf;  // where the producers leave a grouped GEMM's bf16 input
-  canvas_input(s->P, d.canvas, N, v.mask_token, E.table, v.mask_emb, v.res_in.w, v.res_out.w, H, d.ug, d.x, L);
-  for (int j = 0; j < v.n_layers; ++j) {
-    const DvLayer& l = block<DvLayer>(m, v.first_layer + j);
-    const AttnBlock& a = block<AttnBlock>(m, l.attn);
-    const MlpBlock& f = block<MlpBlock>(m, l.mlp);
-    const int r = l.rank, nh = a.nh, nkv = a.nkv, hd = a.hd, qw = nh * hd, kvw = nkv * hd, I = f.inter;
-    const KvBuf& kb = s->kv[size_t(a.kv)];
-    const KvRef kv = kb.staged();  // the views, FP8 scales past the device part in their staging
-    if (grouped) {
-      rmsnorm_split(d.x, H, l.norm.w, l.norm.offset, l.norm.eps, N, H, L, false);
-      gemm_draft(rows16, H, H, draft_group({draft_out(a.w_in, a.n_in(), d.proj, ldp, false),
-                                            draft_out16(l.a_qkv, 3 * r, d.lora16, ldl)}), N, L);
-      gemm_draft(d.lora16, ldl, r, draft_group({draft_out(l.b_q, qw, d.proj, ldp, true),
-                                                draft_out(l.b_k, kvw, d.proj + qw, ldp, true, r),
-                                                draft_out(l.b_v, kvw, d.proj + qw + kvw, ldp, true, 2 * r)}), N, L);
-    } else {
-      rmsnorm(d.x, H, l.norm.w, l.norm.offset, l.norm.eps, d.h, H, N, H, st);
-      gemm(d.h, H, a.w_in, a.n_in(), H, d.proj, ldp, N, false, L);
-      lora_down(d.h, H, l.a_qkv.w, 3 * r, H, l.scale, d.lora, ldl, N, L);
-      gemm(d.lora, ldl, l.b_q, qw, r, d.proj, ldp, N, true, L);
-      gemm(d.lora + r, ldl, l.b_k, kvw, r, d.proj + qw, ldp, N, true, L);
-      gemm(d.lora + 2 * r, ldl, l.b_v, kvw, r, d.proj + qw + kvw, ldp, N, true, L);
-    }
-    attn_prep(d.proj, ldp, 0, qw, qw + kvw, a.q_norm.w, a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh,
-              nkv, hd, N, s->P, kPosStart, false, d.q, kv, st, 0, nullptr, 0, keys, a.mrope());
-    s->stage_text(kb, st);
-    attention(d.q, kv, nh, nkv, hd, N, v.causal, N, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, d.act, qw, d.part,
-              d.splits, L, 0, 0, nullptr, keys);
-    if (grouped) {
-      gemm_draft(stage_bf16(d.act, qw, N, qw, L), qw, qw,
-                 draft_group({draft_out(a.w_out, H, d.x, H, true), draft_out16(l.a_o, r, d.lora16, ldl)}), N, L);
-      gemm_draft(d.lora16, ldl, r, draft_group({draft_out(l.b_o, H, d.x, H, true)}), N, L);
-      rmsnorm_split(d.x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, N, H, L, false);
-      gemm_draft(rows16, H, H, draft_group({draft_out(f.w_gu, 2 * I, d.proj, ldp, false),
-                                            draft_out16(l.a_gu, 2 * r, d.lora16, ldl)}), N, L);
-      gemm_draft(d.lora16, ldl, r, draft_group({draft_out(l.b_gate, I, d.proj, ldp, true),
-                                                draft_out(l.b_up, I, d.proj + I, ldp, true, r)}), N, L);
-      swiglu_split(d.proj, ldp, I, N, L, false);
-      gemm_draft(rows16, I, I, draft_group({draft_out(f.w_down, H, d.x, H, true),
-                                            draft_out16(l.a_down, r, d.lora16, ldl)}), N, L);
-      gemm_draft(d.lora16, ldl, r, draft_group({draft_out(l.b_down, H, d.x, H, true)}), N, L);
-      continue;
-    }
-    gemm(d.act, qw, a.w_out, H, qw, d.x, H, N, true, L);
-    lora_down(d.act, qw, l.a_o.w, r, qw, l.scale, d.lora, ldl, N, L);
-    gemm(d.lora, ldl, l.b_o, H, r, d.x, H, N, true, L);
-    rmsnorm(d.x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, d.h, H, N, H, st);
-    gemm(d.h, H, f.w_gu, 2 * I, H, d.proj, ldp, N, false, L);
-    lora_down(d.h, H, l.a_gu.w, 2 * r, H, l.scale, d.lora, ldl, N, L);
-    gemm(d.lora, ldl, l.b_gate, I, r, d.proj, ldp, N, true, L);
-    gemm(d.lora + r, ldl, l.b_up, I, r, d.proj + I, ldp, N, true, L);
-    swiglu(d.proj, ldp, I, d.act, lda, N, st);
-    gemm(d.act, lda, f.w_down, H, I, d.x, H, N, true, L);
-    lora_down(d.act, lda, l.a_down.w, r, I, l.scale, d.lora, ldl, N, L);
-    gemm(d.lora, ldl, l.b_down, H, r, d.x, H, N, true, L);
-  }
-  rmsnorm(d.x, H, v.norm.w, v.norm.offset, v.norm.eps, d.h, H, N, H, st);
-  gemm(d.h, H, head.w, v.vocab, H, d.logits, v.vocab, N, false, L);
-  canvas_stats(d.logits, v.vocab, v.vocab, E.table, d.h, H, H, v.sel_h, v.sel_rank, N, d.stats, st);
-  dv_slide(s->P, d.stats, N, H, v.sel_rank, v.fill, v.mask_token, d.canvas, st);
-}
-
-// The canvas pass of a round captured as a graph, as the body of a conditional node that dv_live sets from P->noop: a
-// round launched behind the one that ended the reply (it commits nothing, and its pass would leave the canvas as it
-// was) skips it (the reply's last round else costs a canvas pass more).  Launched eagerly, it runs (dv_slide moves
-// nothing then).
-void dv_context_unless_noop(const Pass& ps, const DvBlock& v) {
-  auto* s = ps.s;
-  cudaStream_t st = ps.v.L.st;
-  cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
-  cudaGraph_t graph = nullptr;
-  const cudaGraphNode_t* deps = nullptr;
-  size_t n_deps = 0;
-  if (!s->dv.body || !s->dv.skip_noop || cudaStreamIsCapturing(st, &capturing) != cudaSuccess ||
-      capturing != cudaStreamCaptureStatusActive)
-    return dv_context(ps, v);
-  cudaGraphConditionalHandle live{};
-  CK(cudaStreamGetCaptureInfo(st, &capturing, nullptr, &graph));
-  CK(cudaGraphConditionalHandleCreate(&live, graph, 0, 0));
-  dv_live(live, s->P, st);
-  CK(cudaStreamGetCaptureInfo(st, &capturing, nullptr, &graph, &deps, nullptr, &n_deps));
-  cudaGraphNodeParams cond{};
-  cond.type = cudaGraphNodeTypeConditional;
-  cond.conditional.handle = live;
-  cond.conditional.type = cudaGraphCondTypeIf;
-  cond.conditional.size = 1;
-  cudaGraphNode_t node = nullptr;
-  CK(cudaGraphAddNode(&node, graph, deps, nullptr, n_deps, &cond));
-  CK(cudaStreamUpdateCaptureDependencies(st, &node, nullptr, 1, cudaStreamSetCaptureDependencies));
-  CK(cudaStreamBeginCaptureToGraph(s->dv.body, cond.conditional.phGraph_out[0], nullptr, nullptr, 0,
-                                   cudaStreamCaptureModeThreadLocal));
-  Pass body = ps;
-  body.v.L.st = s->dv.body;
-  cudaGraph_t captured = nullptr;
-  try {
-    dv_context(body, v);
-  } catch (...) {
-    cudaStreamEndCapture(s->dv.body, &captured);
-    throw;
-  }
-  CK(cudaStreamEndCapture(s->dv.body, &captured));
-}
-#endif
 
 void compact_path(const Pass& ps) {
   const RowView& rv = ps.v;

@@ -4,8 +4,7 @@
 // kv_shared_mtp_draft); block drafters (DFlash2, DSpark, DSpine) draft a block of rows in one pass over their layers
 // (draft_block, dspark_draft, dspine_block).  ModelDrafters is the model's table of their head blocks
 // (flyx_bmodel::drafters, filled by loader/bind.cpp shape_blocks), SeqDrafterState a sequence's scratch for them
-// (flyx_seq::drafter, sized by runtime/state.cpp build_seq).  DV keeps its own index and state (flyx_bmodel::dv_block,
-// flyx_seq::dv): its canvas is neither paradigm.
+// (flyx_seq::drafter, sized by runtime/state.cpp build_seq).
 #pragma once
 
 #include <algorithm>
@@ -46,7 +45,7 @@ inline constexpr DrafterTraits kDrafterTraits[kDrafterCount] = {
 
 constexpr const DrafterTraits& drafter_traits(DrafterKind k) { return kDrafterTraits[int(k)]; }
 
-// The drafter whose head block `b` is: null for a drafter's layer blocks, DV's, and every target block.
+// The drafter whose head block `b` is: null for a drafter's layer blocks and every target block.
 inline const DrafterTraits* drafter_of(const Block& b) {
   if (std::holds_alternative<MtpBlock>(b)) return &drafter_traits(DrafterKind::kMtp);
   if (std::holds_alternative<KvSharedMtpBlock>(b)) return &drafter_traits(DrafterKind::kKvSharedMtp);

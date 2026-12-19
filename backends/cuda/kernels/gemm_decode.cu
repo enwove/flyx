@@ -319,7 +319,7 @@ __device__ __forceinline__ void split8(const float* p, bool ok, uint4& hi, uint4
 // in order, the parts smallest first, the chunks added in order; the rows beside it in a tile change nothing), so
 // every row gets the bits of the 1..16-row kernel; it splits the float32 rows xf itself (split8: a third fewer bytes
 // than the planes, which every block reads).  PARTS == 1 multiplies bf16 rows x.hi, over CH chunks of any count: what
-// a pass only drafting reads takes (DV's canvas), deterministic but not those bits.  Several weights on the same rows
+// a pass only drafting reads takes, deterministic but not those bits.  Several weights on the same rows
 // go in one launch (MtGroups: a drafting pass's base weight and its adapter's a, or the adapters' b side by side):
 // each block computes 8 NT columns of one of them, from its own columns of the input.  More than 64 rows (three parts:
 // a round's, DSpine's walk) go in one launch too: blockIdx.y the block's 64 of them, every row's arithmetic the same.

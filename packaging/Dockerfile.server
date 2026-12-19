@@ -53,7 +53,7 @@ COPY . .
 # fatbins, tuning candidates pruned to what the GPU tables actually select.
 RUN cmake -S . -B /flyx-build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
-      -DFLYX_TESTS=OFF -DFLYX_TEST_DV=OFF \
+      -DFLYX_TESTS=OFF \
       -DFLYX_CUDA="${FLYX_CUDA}" \
       -DFLYX_STATIC_RUNTIME=ON -DFLYX_CUDA_LINEINFO=OFF -DFLYX_CUDA_COMPRESS=size \
       -DFLYX_TUNE_CANDIDATES=OFF -DFLYX_CUDA_ARCHS="${FLYX_CUDA_ARCHS}" \

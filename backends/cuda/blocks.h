@@ -336,38 +336,6 @@ struct DFlashBlock {
   }
 };
 
-// DV (backend_abi.h flyx_dv_block, docs/design/dv.md): `slots` canvas rows run the target's attention and MLP blocks
-// (their base weights) with a layer's own norms and a low-rank adapter on each linear, y = W x + b (a x).  The
-// adapters that read one input are stacked: a_qkv [3 rank, hidden] for q | k | v, a_gu [2 rank, hidden] for gate | up.
-struct DvLayer {
-  int attn = -1, mlp = -1;                    // the target's blocks (AttnBlock, MlpBlock)
-  int rank = 0;
-  float scale = 1.f;                          // the adapters' (bifill-dv's: 1)
-  Norm norm, post_norm;                       // ln1c, ln2c
-  Lin a_qkv, a_o, a_gu, a_down;               // the adapters' a
-  Lin b_q, b_k, b_v, b_o, b_gate, b_up, b_down;  // and b
-};
-// The drafter: the canvas's final norm, MASK embedding, residual context (res_in [2 hidden, hidden]: u then g;
-// res_out [hidden, hidden]), the selector (A, H, B [sel_rank, hidden], float32) and the tree it drafts.  The
-// selector's token tables A E and B E are made when a plan first drafts with them (make_dv_tables) and counted with
-// the weights; a sequence keeps the canvas (flyx_seq::dv).
-struct DvBlock {
-  int hidden = 0, vocab = 0, slots = 0;
-  int tree = FLYX_DV_TREE_BEAM, tree_width = 0, beam = 0, pool_ranks = 0;
-  bool cov = false, causal = false;
-  int topk = 0, res_k = 0, mask_token = 0;
-  float fill = 0.f, sel_alpha = 0.f, sel_temp = 1.f;
-  int embed = -1, head = -1;
-  int first_layer = -1, n_layers = 0;         // blocks (DvLayer)
-  Norm norm;                                  // fnormc
-  const bf16* mask_emb = nullptr;             // [hidden], bf16 as stored (the canvas input reads it so)
-  Lin res_in, res_out;
-  int sel_rank = 0;
-  float *sel_a = nullptr, *sel_h = nullptr, *sel_b = nullptr;
-  float *sel_ta = nullptr, *sel_tb = nullptr;  // [vocab][sel_rank]: A E[t] and B E[t] for every token t
-  bool sel_tables_paged = false;  // true when sel_ta/sel_tb live in the paged drafter_weights slab tail
-};
-
 // Float32 vision vector/table (patch_w, pos_w, norms, biases, layer_scale), on GPU, pinned host RAM, or disk.
 struct VisionVec {
   float* ptr = nullptr;
@@ -633,9 +601,9 @@ struct DSparkBlock {
 };
 
 using Block = std::variant<EmbedBlock, AttnBlock, GdnBlock, MlpBlock, HeadBlock, MtpBlock, DFlashBlock, DFlashLayer,
-                           DvBlock, DvLayer, VisionStemBlock, VitAttnBlock, VitMlpBlock, VisionMergeBlock,
-                           RelAttnBlock, MoeBlock, DSparkBlock, DSparkLayer, Eagle4Block, HcBlock, PleBlock,
-                           KvSharedMtpBlock, PerLayerInputBlock>;
+                           VisionStemBlock, VitAttnBlock, VitMlpBlock, VisionMergeBlock, RelAttnBlock, MoeBlock,
+                           DSparkBlock, DSparkLayer, Eagle4Block, HcBlock, PleBlock, KvSharedMtpBlock,
+                           PerLayerInputBlock>;
 
 // ---- a sequence's state, as the table declares it -------------------------------------------
 struct KvBuf {

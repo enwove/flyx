@@ -539,7 +539,6 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("expert_cpu_spin_us", &BackendOptions::expert_cpu_spin_us),
       flag_opt("profile", &BackendOptions::profile),
       flag_opt("graphs", &BackendOptions::graphs),
-      flag_opt("dv_conditional", &BackendOptions::dv_conditional),
       flag_opt("fusion", &BackendOptions::fusion),
       kernel_flag_opt("gdn_round", &KernelOptions::gdn_round),
       kernel_flag_opt("gdn_round_cluster", &KernelOptions::gdn_round_cluster),
@@ -1331,12 +1330,6 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
     const bool roomy = have_free && free_b >= size_t(24) * 1000000000;
     if (m->opt.wide == 2 || (m->need.fp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::fp4
   }
-  // A model that holds DV drafts its file's tree every round (docs/design/dv.md): where wide=auto gives no wide
-  // rows, it has those of DV's widest round (its tree's drafts and the anchor); wide=0 keeps 16, and DV's rounds of
-  // more drafts are refused (said at load).
-  if (m->opt.wide == 0 && m->dv_block >= 0)
-    m->wide_rows = std::max(m->wide_rows,
-                            std::min(FLYX_MAX_WIDE_ROWS, block<DvBlock>(m, m->dv_block).tree_width + 1));
 }
 
 static void advance_placement_epoch(flyx_bmodel& model) {
@@ -1566,8 +1559,8 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     bool drafter = false;
     for (int i = 0; i < desc->n_blocks; ++i)
       for (int k : {FLYX_BLOCK_MTP, FLYX_BLOCK_KV_SHARED_MTP, FLYX_BLOCK_DFLASH2, FLYX_BLOCK_DFLASH2_LAYER,
-                    FLYX_BLOCK_DV, FLYX_BLOCK_DV_LAYER, FLYX_BLOCK_DSPARK, FLYX_BLOCK_DSPARK_LAYER,
-                    FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPINE_LAYER, FLYX_BLOCK_EAGLE4})
+                    FLYX_BLOCK_DSPARK, FLYX_BLOCK_DSPARK_LAYER, FLYX_BLOCK_DSPINE, FLYX_BLOCK_DSPINE_LAYER,
+                    FLYX_BLOCK_EAGLE4})
         drafter = drafter || desc->blocks[i].kind == k;
     m.reset();
     if (device_lost()) return fail_device_lost();

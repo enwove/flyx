@@ -2090,7 +2090,6 @@ const char* node_label(const flyx_node& n, const flyx_block* b, int phase) {
       if (b->kind == FLYX_BLOCK_KV_SHARED_MTP) return "draft kv_shared_mtp";
       return b->kind == FLYX_BLOCK_DSPARK ? "draft dspark" : b->kind == FLYX_BLOCK_DSPINE ? "draft dspine" : "draft dflash2";
     case FLYX_NODE_CONTEXT:
-      if (b->kind == FLYX_BLOCK_DV) return "context dv";
       if (b->kind == FLYX_BLOCK_MTP) return "context mtp";
       if (b->kind == FLYX_BLOCK_EAGLE4) return "context eagle4";
       if (b->kind == FLYX_BLOCK_KV_SHARED_MTP) return "context kv_shared_mtp";
@@ -2196,7 +2195,6 @@ void run_nodes(RefPlan* p, RefSeq* s) {
         else draft_block(s, b->dflash2, n.arg0);
         break;
       case FLYX_NODE_CONTEXT: {
-        if (b->kind == FLYX_BLOCK_DV) break;  // a prefill's (lower): DV's canvas starts over, and there is none here
         const int rows = p->phase == FLYX_PHASE_PREFILL ? s->rows : s->noop ? 0 : s->last_n + 1;
         if (rows == 0) break;
         if (b->kind == FLYX_BLOCK_MTP) mtp_context(s, b->mtp, rows);
@@ -2524,8 +2522,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     for (int i = 0; i < desc->n_blocks; ++i) {
       const flyx_block& b = desc->blocks[i];
       const int k = b.kind;
-      // DV's blocks (ABI 42) are taken and never run: such a model decodes here as without DV (lower).
-      if (k < FLYX_BLOCK_EMBED || k > FLYX_BLOCK_PER_LAYER_INPUT)
+      if (k < FLYX_BLOCK_EMBED || k > FLYX_BLOCK_PER_LAYER_INPUT ||
+          (k > FLYX_BLOCK_DFLASH2_LAYER && k < FLYX_BLOCK_VISION_STEM))  // 9 and 10: no block kind
         throw std::runtime_error("block kind " + std::to_string(k) + ": not implemented by cpu_ref");
       if (k == FLYX_BLOCK_ATTN && b.attn.kv_shared && (b.attn.k >= 0 || b.attn.v >= 0 || b.attn.v_from_k))
         throw std::runtime_error("an attention block reading another's K/V with a k or v projection of its own");
@@ -2746,7 +2744,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     }
     int n_rings = 0;
     for (const auto& st : m->states) {
-      if (st.kind < FLYX_STATE_KV || st.kind > FLYX_STATE_PLE)  // DV's canvas: never kept (no DV rounds here)
+      if (st.kind < FLYX_STATE_KV || st.kind > FLYX_STATE_PLE ||
+          (st.kind > FLYX_STATE_RING && st.kind < FLYX_STATE_SHORTCONV))  // 4: no state kind
         throw std::runtime_error("state kind " + std::to_string(st.kind) + ": not implemented by cpu_ref");
       if (st.kind == FLYX_STATE_RING) {
         if (++n_rings > 1) throw std::runtime_error("more than one hidden ring");
@@ -2811,13 +2810,6 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
                       n.kind == FLYX_NODE_RES_RESET || n.kind == FLYX_NODE_LOOP_PRELUDE ||
                       n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
     if (!none && (n.block < 0 || n.block >= int(m->blocks.size()))) return fail("node names block " + std::to_string(n.block));
-    // DV's rounds are trees (a tree round is not in this backend either), and its canvas pass is not: a model with
-    // DV decodes here as without it (plain decoding and lookup rounds, plan::build), its prefill's CONTEXT (the canvas
-    // starting over) a step with nothing to do.  Its rounds are checked against this backend's plain decoding on the
-    // CUDA backend (docs/design/dv.md).
-    if (!none && m->block(n.block).kind == FLYX_BLOCK_DV &&
-        (n.kind == FLYX_NODE_DRAFT || prog->phase == FLYX_PHASE_ROUND))
-      return fail("DV's rounds (its tree and its canvas pass): not in this backend");
     if (n.kind == FLYX_NODE_GIVEN) most = FLYX_MAX_ROWS - 1;
     if (n.kind == FLYX_NODE_GIVEN && n.arg1 == FLYX_GIVEN_TREE) given_tree = true;
     if (n.kind == FLYX_NODE_DRAFT && n.arg1 != 0)

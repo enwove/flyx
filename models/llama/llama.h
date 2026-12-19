@@ -3,8 +3,7 @@
 // and programs: Llama itself (arch "llama": MiniCPM5) and Qwen3 (arch "qwen3"),
 // which adds per-head q/k norms.  Written only from block kinds the backends
 // already run: Qwen3 changed no backend (stage 3); Llama's
-// attention names no q/k norm, which the backends take as none.  One drafter:
-// DV, in a Llama .flyx file (models/dv.h).
+// attention names no q/k norm, which the backends take as none.
 #pragma once
 
 #include <memory>

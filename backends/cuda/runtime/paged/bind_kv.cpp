@@ -649,7 +649,7 @@ bool paged_range_unmapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes
 
 namespace {
 
-void append_kv_active_spans(const KvBuf& kb, int64_t active_slots, int dv_s0, size_t scale_off,
+void append_kv_active_spans(const KvBuf& kb, int64_t active_slots, size_t scale_off,
                             std::vector<std::pair<size_t, size_t>>& out) {
   out.clear();
   if (active_slots <= 0 || kb.row == 0) return;
@@ -658,14 +658,6 @@ void append_kv_active_spans(const KvBuf& kb, int64_t active_slots, int dv_s0, si
   const size_t srow = size_t(std::max(kb.nkv, 0)) * sizeof(float);
   if (scale_off > 0 && srow > 0) {
     out.push_back({scale_off, slots * srow});
-  }
-  if (dv_s0 >= 0 && kb.ring == 0 && dv_s0 < kb.cap) {
-    const size_t dv_off = size_t(dv_s0) * kb.row;
-    const size_t dv_len = size_t(kb.cap - dv_s0) * kb.row;
-    if (dv_len > 0) out.push_back({dv_off, dv_len});
-    if (scale_off > 0 && srow > 0) {
-      out.push_back({scale_off + size_t(dv_s0) * srow, size_t(kb.cap - dv_s0) * srow});
-    }
   }
 }
 
@@ -795,7 +787,7 @@ bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why, int
         size_t scale_off;
       } planes[] = {{kb.paged_k_id, kb.paged_k_scale_off}, {kb.paged_v_id, kb.paged_v_scale_off}};
       for (const auto& p : planes) {
-        append_kv_active_spans(kb, active_slots, s->dv.s0, p.scale_off, spans);
+        append_kv_active_spans(kb, active_slots, p.scale_off, spans);
         for (const auto& [off, len] : spans) {
           if (!backed(p.id, off, len, /*allow_pageable=*/pageable_staged)) return unbacked(p.id, off, len);
         }
@@ -865,9 +857,9 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
         draft_active && SparseKvFetcher::classify(rt, kb) == flyx::interfaces::SparseKvTier::pageable_staged;
     const int64_t active_slots =
         kb.ring > 0 ? int64_t(kb.ring) : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), target_end);
-    append_kv_active_spans(kb, active_slots, s->dv.s0, kb.paged_k_scale_off, spans);
+    append_kv_active_spans(kb, active_slots, kb.paged_k_scale_off, spans);
     for (const auto& [off, len] : spans) ensure_span(kb.paged_k_id, off, len, pageable_staged);
-    append_kv_active_spans(kb, active_slots, s->dv.s0, kb.paged_v_scale_off, spans);
+    append_kv_active_spans(kb, active_slots, kb.paged_v_scale_off, spans);
     for (const auto& [off, len] : spans) ensure_span(kb.paged_v_id, off, len, pageable_staged);
   }
   for (const ShortConvBuf& sc : s->sconv) {
@@ -895,7 +887,7 @@ bool trim_paged_kv_tail(const flyx_bmodel* m, flyx_seq* s, int64_t active_pos) {
       size_t scale_off;
     } planes[] = {{kb.paged_k_id, kb.paged_k_scale_off}, {kb.paged_v_id, kb.paged_v_scale_off}};
     for (const auto& p : planes) {
-      append_kv_active_spans(kb, clamped_slots, s->dv.s0, p.scale_off, keep);
+      append_kv_active_spans(kb, clamped_slots, p.scale_off, keep);
       if (rt.is_resident_object(p.id)) {
         if (rt.trim_resident_object_spans(p.id, keep)) changed = true;
       }
@@ -1064,25 +1056,6 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
       if (tid < 0 || plane.need == 0) continue;
       rt.ensure_direct_span(tid, off, plane.need, stream, /*zero=*/false);
       any = true;
-    }
-    if (s->dv.s0 >= 0 && kb.ring == 0 && s->dv.s0 < s->cap) {
-      const size_t dv_off = size_t(s->dv.s0) * kb.row;
-      const size_t dv_need = size_t(s->cap - s->dv.s0) * kb.row;
-      const size_t dv_soff = size_t(s->dv.s0) * size_t(kb.nkv) * sizeof(float);
-      const size_t dv_sneed = size_t(s->cap - s->dv.s0) * size_t(kb.nkv) * sizeof(float);
-      const struct {
-        const void* ptr;
-        size_t extra_off;
-        size_t need;
-      } dv_planes[] = {{kb.k, dv_off, dv_need}, {kb.v, dv_off, dv_need},
-                       {kb.ks, dv_soff, dv_sneed}, {kb.vs, dv_soff, dv_sneed}};
-      for (const auto& plane : dv_planes) {
-        size_t base_off = 0;
-        const int tid = find_containing(table, plane.ptr, &base_off);
-        if (tid < 0 || plane.need == 0) continue;
-        rt.ensure_direct_span(tid, base_off + plane.extra_off, plane.need, stream, /*zero=*/false);
-        any = true;
-      }
     }
   }
   for (const ShortConvBuf& sc : s->sconv) {

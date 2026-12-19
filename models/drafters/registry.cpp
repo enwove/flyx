@@ -34,13 +34,12 @@ DirectoryDraft directory_draft(const ModelFile::Contents& raw) {
   return dflash_directory(raw);
 }
 
-void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, const MtpHooks* mtp, bool has_dv,
+void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, const MtpHooks* mtp,
                            std::vector<int>* unclaimed) {
   *this = DrafterRegistry();
   if (unclaimed) unclaimed->clear();
 
   const json& hdr = file.header();
-  sources_.dv = has_dv;
   if (mtp && mtp->embedded) sources_.mtp = true;
   if (hdr.is_object() && hdr.contains("draft") && hdr["draft"].is_object()) {
     sources_.block = block_drafter_kind(hdr["draft"]);

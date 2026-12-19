@@ -1,6 +1,6 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""The records bench/ab/paired_records.sh leaves: per run, decode tok/s, a round's ms, tokens per forward (bifill-dv's
-count and flyx bench's), over the first N prompts or all; and which runs another program's GPU work ran beside.
+"""The records bench/ab/paired_records.sh leaves: per run, decode tok/s, a round's ms, tokens per round (flyx bench's
+count), over the first N prompts or all; and which runs another program's GPU work ran beside.
 
     python -I bench/ab/summarize_records.py DIR [--first N] [--alone-below MIB]
 
@@ -15,17 +15,11 @@ from __future__ import annotations
 import argparse
 import datetime
 import glob
-import importlib.util
 import json
 import os
 import re
 import statistics
 import sys
-
-ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
-spec = importlib.util.spec_from_file_location("check_dv", os.path.join(ROOT, "tests/e2e/check_dv.py"))
-check_dv = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(check_dv)
 
 STAMP = "%Y/%m/%d %H:%M:%S"
 
@@ -60,6 +54,23 @@ def samples_of(path: str) -> list:
     return out
 
 
+def per_prompt(record) -> dict:
+    """Each prompt's tokens, rounds and decode time (flyx bench's record), by prompt index."""
+    return {p["i"]: {"ids": p["ids"], "new": p["new_tokens"], "rounds": p["rounds"], "decode_ms": p["decode_ms"]}
+            for p in record["prompts"]}
+
+
+def tokens_per_round(rows) -> float:
+    rounds = sum(r["rounds"] for r in rows)
+    return sum(r["new"] - 1 for r in rows) / rounds if rounds else 0.0
+
+
+def decode_rate(rows) -> float:
+    """Decode tok/s over the rows: their tokens after the first over their decode time."""
+    ms = sum(r["decode_ms"] for r in rows)
+    return sum(r["new"] - 1 for r in rows) * 1000.0 / ms if ms else 0.0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("dir")
@@ -78,23 +89,23 @@ def main(argv=None) -> int:
         except ValueError:
             print(f"{os.path.basename(path)}: not a whole record (a run still writing it?), left out")
             continue
-        per = check_dv.per_prompt(rec)
+        per = per_prompt(rec)
         sel = [per[i] for i in sorted(per) if not a.first or i < a.first]
         when = runs.get((side, name, int(pair)))
         during = [mib for t, mib in samples if when and when[0] <= t <= when[1]]
         peak = max(during) if during else None
         shared = bool(a.alone_below and peak is not None and peak >= a.alone_below)
         rounds = sum(r["rounds"] for r in sel)
-        rows.append({"name": name, "side": side, "pair": int(pair), "rate": check_dv.decode_rate(sel),
+        rows.append({"name": name, "side": side, "pair": int(pair), "rate": decode_rate(sel),
                      "round_ms": sum(r["decode_ms"] for r in sel) / rounds if rounds else 0.0,
-                     "tpf": check_dv.tpf_bifill(sel), "tpf_flyx": check_dv.tpf_flyx(sel), "n": len(sel),
+                     "tpr": tokens_per_round(sel), "n": len(sel),
                      "peak": peak, "shared": shared})
         answers.setdefault(name, {}).setdefault(side, []).append({i: r["ids"] for i, r in per.items()})
-    print(f"{'config':10s} side pair prompts  tok/s  ms/round  TPF(bifill) TPF(flyx)  GPU MiB peak")
+    print(f"{'config':10s} side pair prompts  tok/s  ms/round  tok/round  GPU MiB peak")
     for r in sorted(rows, key=lambda r: (r["name"], r["side"], r["pair"])):
         peak = "-" if r["peak"] is None else str(r["peak"])
         print(f"{r['name']:10s} {r['side']:4s} {r['pair']:4d} {r['n']:7d} {r['rate']:6.1f} {r['round_ms']:9.2f} "
-              f"{r['tpf']:11.4f} {r['tpf_flyx']:9.4f}  {peak}{'  shared' if r['shared'] else ''}")
+              f"{r['tpr']:9.4f}  {peak}{'  shared' if r['shared'] else ''}")
     print()
     for name in sorted({r["name"] for r in rows}):
         med = {}

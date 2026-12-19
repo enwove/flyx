@@ -9,7 +9,7 @@ Fixed prefill prompt fixtures for reproducible `flyx` benchmarks and A/B runs.
 | `prompt_6k.txt` | 20,889 | 5,760 | `a2715ef912616413e720d5ad6d59bb5f` | Technical architecture prose fixture |
 | `make_coding_prompt.py` | script | `1K–256K` | — | Deterministic long-context coding & NIAH prompt generator built from tracked repo sources |
 
-Long chat prompts for DV's measurements after long prompts (`flyx run MODEL -f FILE --chat --no-think`, the file one
+Long chat prompts for measurements after long prompts (`flyx run MODEL -f FILE --chat --no-think`, the file one
 user message): `Summarize this document in a few paragraphs.`, a blank line, then an earlier draft of one of flyx's
 design documents, byte for byte as the measurements ran them (they are prompt text, not documentation: what they say
 of decisions, records and commits is part of the text).
@@ -33,15 +33,6 @@ thinking off):
 from public evaluation sets downloaded with `hf download` (the revisions that section names): the first 30 of GSM8K, MATH-500, HumanEval, MBPP and
 MT-Bench's first turns, as questions (`python -I bench/prompts/eval_sets.py HF_DIR OUT`), and with `--think` the
 first four as token ids with thinking on.
-
-`dv_sets.py` writes the sets DV's per-round choice was tuned on from GSM8K's test split (`gsm8k_test.jsonl`, not
-kept here: the public `openai/gsm8k`, config `main`, split `test`, one `{"question", "answer"}` object a line in the
-dataset's order, `json.dumps(..., ensure_ascii=False)`, lines ending in CRLF as bifill-dv's `data/gsm8k_test.jsonl`,
-sha256 `ca6e7c5108b7ab7bc920c707e021b21bd9bdaf725e48a179b781ce4be1e9ad13`; [benchmarks](../../docs/benchmarks.md) has
-the recipe), byte for byte, each checked against its MD5:
-`python -I bench/prompts/dv_sets.py gsm8k_test.jsonl OUT` writes `fs4.jsonl` and `fs10.jsonl` (GSM8K as a 4- and
-10-shot multi-turn chat), `gsm30.jsonl` (the first 30 questions), `chat_then_gsm.jsonl` (`chat_short.jsonl`, then those
-30) and `gsm_long.jsonl` (the 30 with the summarize prompts after every tenth).
 
 ## Usage
 

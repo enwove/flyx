@@ -6,12 +6,10 @@
 # no GPU runner.
 #
 #   bash tools/ci/gpu.sh            # MODELS=~/models by default
-#   FULL=1 bash tools/ci/gpu.sh     # DV's tests too (AGENTS.md gate 3)
 #
-# The dev preset's CUDA build and ctest's gpu preset: every test but DV's
-# (kernel tests, golden tests on CUDA fused and unfused, the CPU tests), after
-# gpu_preflight (the GPU not already in use); FULL=1 configures dev-full and
-# runs the full preset instead.  Then the real-model check against
+# The dev preset's CUDA build and ctest's gpu preset: every test (kernel
+# tests, golden tests on CUDA fused and unfused, the CPU tests), after
+# gpu_preflight (the GPU not already in use).  Then the real-model check against
 # transformers, the HTTP API check and the benchmark.  Output in logs/ci/:
 # gpu.log, ctest.xml (JUnit), bench.txt.
 set -euo pipefail
@@ -23,7 +21,6 @@ BUILD=${BUILD:-$HOME/flyx-build}
 MODEL=${MODEL:-$MODELS/qwen35-4b-nvfp4.flyx}
 MODEL_BF16=${MODEL_BF16:-$MODELS/qwen35-4b.flyx}
 CONFIGURE=dev TESTS=gpu
-if [[ -n "${FULL:-}" ]]; then CONFIGURE=dev-full TESTS=full; fi
 echo "== flyx CI, gpu tier, $(git rev-parse --short HEAD), $(date -u +%Y-%m-%dT%H:%MZ)"
 nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total --format=csv,noheader
 cmake --preset "$CONFIGURE" -B "$BUILD"

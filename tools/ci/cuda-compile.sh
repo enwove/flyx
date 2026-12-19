@@ -5,7 +5,6 @@
 # microbenchmarks) compiled, and nothing run: the hosted runners have no GPU.
 #
 #   bash tools/ci/cuda-compile.sh            # configure preset dev
-#   bash tools/ci/cuda-compile.sh dev-full   # dev's build tree with DV's tests registered (nightly)
 #
 # nvcc is $CUDACXX, else the one on PATH (the hosted workflow installs CUDA 13.0's from PyPI, as
 # tools/quickstart.sh does).  One architecture, FLYX_CUDA_ARCHS (default 120-real): device code under another
@@ -15,8 +14,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 PRESET=${1:-dev}
 case "$PRESET" in
-  dev | dev-full) ;;
-  *) echo "usage: bash tools/ci/cuda-compile.sh [dev|dev-full]" >&2; exit 2 ;;
+  dev) ;;
+  *) echo "usage: bash tools/ci/cuda-compile.sh [dev]" >&2; exit 2 ;;
 esac
 BUILD=${BUILD:-$HOME/flyx-build-cuda-compile}
 NVCC=${CUDACXX:-$(command -v nvcc || true)}

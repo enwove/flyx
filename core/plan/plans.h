@@ -13,10 +13,9 @@ namespace flyx::plan {
 struct Plans {
   flyx_plan* prefill = nullptr;   // prompt rows, prefill_chunk at a time
   flyx_plan* vision = nullptr;    // optional vision encoder (FLYX_PHASE_VISION)
-  // The rounds to choose from: plain decoding, then each drafter's widths, ascending (a drafter that drafts nothing
-  // but trees: those the backend lowers, then its warm-up, a round of 0 drafts of it, Model::restarts), then the
-  // trees its drafter drafts (draft_tree_widths(), where the backend has them).
-  std::vector<int> widths;           // drafts a round verifies (0 = plain decoding, or a drafter's warm-up)
+  // The rounds to choose from: plain decoding, then each drafter's widths, ascending, then the trees its drafter
+  // drafts (draft_tree_widths(), where the backend has them).
+  std::vector<int> widths;           // drafts a round verifies (0 = plain decoding)
   std::vector<int> drafters;         // the drafter that drafts them (-1: none)
   std::vector<bool> drafter_trees;   // the drafter drafts them as a tree (FLYX_DRAFT_TREE)
   std::vector<flyx_plan*> rounds;    // one per round
@@ -31,10 +30,6 @@ struct Plans {
   // Optional intra-round adaptive confidence-stopping plan per drafter (indexed by drafter d; null if unsupported).
   std::vector<flyx_plan*> adaptive;
   std::vector<std::vector<int>> adaptive_checkpoints;
-  // A tree drafter's widths (and warm-up) the backend refused, each with why ("dv 31: why; dv 15: why"); empty: none.
-  std::string refused;
-  // That drafter when the backend lowered none of its widths (the rounds are then the ones without it); else -1.
-  int refused_drafter = -1;
   // True when build() failed due to device memory exhaustion (FLYX_ERR_OOM).
   bool oom = false;
 

@@ -2,8 +2,7 @@
 """flyx bench --prompts on the tiny model (float64 backend): each line's prompt as the template renders it (a question
 with --suffix the same as its message written out; token ids as given), every prompt's generated tokens and rounds in
 the record (a round whose last token, the end token, was a draft marked so), the drafted run's answers those of plain
-decoding (tests/e2e/check_dv.py, which refuses a drafted run as plain decoding), the record on stdout with --json
-alone, a bad line refused by its number before any prompt runs, and an output file that cannot be written before the
+decoding, the record on stdout with --json alone, a bad line refused by its number before any prompt runs, and an output file that cannot be written before the
 model loads; the built-in prompts' --json as before; --cycle's rounds past the engine's refused at load; both
 records preserve the empty load_adjustments field.
 
@@ -12,8 +11,6 @@ records preserve the empty load_adjustments field.
 """
 from __future__ import annotations
 
-import contextlib
-import io
 import json
 import os
 import subprocess
@@ -21,10 +18,8 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "e2e"))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "common"))
 
-import check_dv  # noqa: E402
 from check import check, finish  # noqa: E402
 
 FLYX, ASSETS, TEMPLATE = sys.argv[1:4]
@@ -42,11 +37,6 @@ STOP_ANSWER = [319, 319, 106, 106, 106, 106, 106] + [407] * 8 + [0]
 
 def flyx(*args):
     return subprocess.run([FLYX, *args], capture_output=True, text=True, encoding="utf8")
-
-
-def check_dv_quietly(argv):
-    with contextlib.redirect_stdout(io.StringIO()):
-        return check_dv.main(argv)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -104,13 +94,10 @@ with tempfile.TemporaryDirectory() as tmp:
     check(ps[3]["ids"] == STOP_ANSWER and [step[:3] for step in ps[3]["trace"]] == [[15, 14, 1]],
           "the end token accepted as a draft: the round's 15 tokens, 14 accepted drafts, its last token a draft",
           (ps[3]["ids"], ps[3]["trace"]))
-    rows = check_dv.per_prompt(rec)
-    check(rows[3]["len"] == 16 and rows[3]["need"] == 1,
-          "check_dv: one forward commits all 16 tokens (bifill-dv counts the end token among the drafts)", rows[3])
-    check(check_dv.per_prompt(json.load(open(plain, encoding="utf8")))[3]["need"] == 16, "check_dv: plain needs 16")
-    check(check_dv_quietly(["--drafted", drafted, "--plain", plain]) == 0, "check_dv: the drafted answers are plain's")
-    check(check_dv_quietly(["--drafted", drafted, "--plain", drafted]) == 1,
-          "check_dv: a drafted record given as plain decoding fails")
+    plain_rec = json.load(open(plain, encoding="utf8"))
+    check([p["ids"] for p in ps] == [p["ids"] for p in plain_rec["prompts"]], "the drafted answers are plain's")
+    check(all(step[1] == 0 for p in plain_rec["prompts"] for step in p["trace"]),
+          "plain decoding: no round accepts a draft", [p["trace"] for p in plain_rec["prompts"]])
 
     r = flyx("bench", MODEL, "--prompts", prompt_set, "--limit", "1", "--backend", "cpu_ref", "--json")
     try:

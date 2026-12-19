@@ -178,7 +178,7 @@ print(reply["content"])
 | Arquitecturas | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, texto y visión), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, MoE disperso), gpt-oss-20b / 120b (`gpt-oss`, MoE disperso, GGUF), Gemma 4 31B / 12B, 26B-A4B (MoE disperso), E2B / E4B (`gemma4`, GGUF y `.flyx`; su asistente como drafter MTP), Llama (MiniCPM5-1B) | Llama solo desde `.flyx`; Gemma 4 en CUDA: 12B, 31B y 26B-A4B; E2B / E4B y el asistente, por ahora solo en la referencia de CPU ([detalles](../models.md#gemma-4-on-cuda)) |
 | Drafters especulativos | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, búsqueda en el prompt | MTP y DSpark se acoplan automáticamente; DFlash2, DFlash, DSpine y EAGLE-4 son archivos complementarios (`--drafter-file`, o **Draft with it** en el panel) |
 | Visión | Entrada de imágenes con un proyector `mmproj`, descargado automáticamente del repositorio del modelo en el Hub | Qwen3.5 / Qwen3.8 / Qwen4Exp / Inkling-2-Mini |
-| Formatos de modelo | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; formato 2 con adaptadores LoRA propios del objetivo, V-LoRA, sin fusionar; drafter DV opcional (`-DFLYX_ENABLE_DV=ON` al compilar, `--drafter dv` o `all` al ejecutar), [diseño](../design/dv.md)) | Guarda todas las partes de un GGUF dividido en la misma carpeta. |
+| Formatos de modelo | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; formato 2 con adaptadores LoRA propios del objetivo, V-LoRA, sin fusionar) | Guarda todas las partes de un GGUF dividido en la misma carpeta. |
 | GPUs | Series RTX 30 / 40 / 50, L4, L40S, A100, H100 (`sm_80`–`sm_120`; `sm_100` en la versión de Linux) | Una GPU por proceso (`CUDA_VISIBLE_DEVICES`); controlador ≥ 580 |
 | Plataformas | Windows (MSVC nativo), Linux, WSL2 | `.exe` único / ZIP / wheel en Windows; tar.gz / wheel `manylinux` en Linux |
 
@@ -188,7 +188,7 @@ Para agentes de IA, comienza por [llms.txt](../../llms.txt).
 
 - **Uso e integración:** [docs/server.md](../server.md) · [docs/models.md](../models.md) · [docs/monitor.md](../monitor.md) · [docs/benchmarks.md](../benchmarks.md)
 - **Compilación y pruebas:** [docs/building.md](../building.md) · [docs/testing.md](../testing.md)
-- **Diseño y contratos:** [docs/design/architecture.md](../design/architecture.md) · [docs/design/numerics.md](../design/numerics.md) · [docs/design/gguf.md](../design/gguf.md) · [docs/design/tree-verification.md](../design/tree-verification.md) · [docs/design/dv.md](../design/dv.md)
+- **Diseño y contratos:** [docs/design/architecture.md](../design/architecture.md) · [docs/design/numerics.md](../design/numerics.md) · [docs/design/gguf.md](../design/gguf.md) · [docs/design/tree-verification.md](../design/tree-verification.md)
 - **Contribución y gobernanza:** [AGENTS.md](../../AGENTS.md) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [SECURITY.md](../../SECURITY.md) · [docs/prior-art.md](../prior-art.md)
 
 ## Contacto

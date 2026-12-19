@@ -56,8 +56,6 @@ int main() {
   // its block's widths the step checkpoints (no 2).
   expect(Drafter::kDSpark, {1, 2, 3, 5, 7}, 7, true, FLYX_STOP_STEP_EARLIER, {1, 3, 5, 7}, "DSpark on a sparse MoE");
   expect(Drafter::kDSpark, {3, 7}, 7, false, FLYX_STOP_NONE, {}, "DSpark on a dense target: fixed widths");
-  // DV: trees over its canvas, never a chain to stop.
-  expect(Drafter::kDv, {15, 31}, 31, true, FLYX_STOP_NONE, {}, "DV: no adaptive rounds");
   expect(Drafter::kNone, {1, 3}, 3, true, FLYX_STOP_NONE, {}, "no drafter");
   // Every adaptive plan's checkpoints fit the policy's buckets, and only a block may start at 0.
   for (Drafter d : {Drafter::kMtp, Drafter::kDFlash2, Drafter::kDFlash, Drafter::kDSpark, Drafter::kDSpine,

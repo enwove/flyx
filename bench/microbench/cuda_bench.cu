@@ -50,7 +50,7 @@
 //   cuda_bench graphs [K]  what an instantiated graph takes of the device's memory, by the nodes it holds (graphs.cu)
 //   cuda_bench paging KIND STEP [PIECE [FILL_TO]]  where the driver stops keeping allocations of a size on the GPU
 //                          (Windows pages them to host memory), one cudaMalloc or VMM pieces a step (paging.cu)
-//   cuda_bench mt [ROWS]   bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers, DV's adapters and head: the prefill
+//   cuda_bench mt [ROWS]   bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers and head: the prefill
 //                          kernel, the 1..16-row kernel a tile of 16 rows at a time, and every k_gemm_skinny_mt
 //                          configuration (bf16_mt), us and GB/s of weights
 //   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM (this GPU's table's configuration)
@@ -3622,13 +3622,9 @@ void bench_stream() {
   cudaFree(out);
 }
 
-// MiniCPM5-1B's bf16 GEMMs and DV's rank-256 adapters on them (dv.md): what a tree round's verify pass
-// and a canvas pass of 32 slots run over 17..64 rows.
-const Shape kRowsShapes[] = {{"w_in q|k|v", 2560, 1536}, {"w_out", 1536, 2048},    {"w_gu", 9216, 1536},
-                             {"w_down", 1536, 4608},     {"head", 130560, 1536},    {"a_qkv", 768, 1536},
-                             {"a_o", 256, 2048},         {"a_gu", 512, 1536},       {"a_down", 256, 4608},
-                             {"b_q", 2048, 256},         {"b_k, b_v", 256, 256},    {"b_o, b_down", 1536, 256},
-                             {"b_gate, b_up", 4608, 256}};
+// MiniCPM5-1B's bf16 GEMMs: what a tree round's verify pass runs over 17..64 rows.
+const Shape kRowsShapes[] = {{"w_in q|k|v", 2560, 1536}, {"w_out", 1536, 2048}, {"w_gu", 9216, 1536},
+                             {"w_down", 1536, 4608},     {"head", 130560, 1536}};
 
 void bench_mt(int argc, char** argv) {
   header();

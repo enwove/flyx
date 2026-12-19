@@ -19,7 +19,7 @@ namespace flyx::models::drafters {
 // Widens `ws` to what the drafter blocks of `d` (MTP, EAGLE-4, DFlash2, DSpine, DSpark) run in it.
 void widen_workspace(const flyx_model_desc& d, interfaces::op_sizing::GenericWorkspaceDims* ws);
 
-// One weight object of the paged drafters (DFlash2, DSpine, DSpark, EAGLE-4, MTP, KV-shared MTP, and DV): a drafter
+// One weight object of the paged drafters (DFlash2, DSpine, DSpark, EAGLE-4, MTP, KV-shared MTP): a drafter
 // block's own weights (its header: tapped-feature projection, stacked context K/V, bridge/selector/Markov/codebook,
 // norms) or one of its layers' (attention, MLP/MoE, convs, LoRA adapters), each a drafter_weights object of the
 // manifest with part = its index in drafter_weight_parts' order.  That order is the binding's: the CUDA backend

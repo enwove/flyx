@@ -4,25 +4,18 @@ and write golden outputs from the reference.  Used by the C++ tests.  Also a
 tiny Qwen3 (a second architecture) with golden outputs
 from transformers itself.
 
-    python tests/e2e/make_tiny.py OUT_DIR [--group core|dv|all]      (all, the default: core, then dv)
-    python tests/e2e/make_tiny.py --digest [--group core|dv|all]
+    python tests/e2e/make_tiny.py OUT_DIR [--group core]
+    python tests/e2e/make_tiny.py --digest [--group core]
 
 Outputs in OUT_DIR: hf_target/, hf_draft/, tiny.flyx, golden.json, peft_qwen35/ and golden_qwen35_lora.json (a LoRA
 adapter for it as Hugging Face PEFT saves one: make_qwen35_peft), tokenizer_cases.json, chat_cases.json, hf_qwen3/, tiny_qwen3.flyx,
 golden_qwen3.json, peft_qwen3/ and golden_qwen3_lora.json (a LoRA adapter for it as Hugging Face PEFT
 saves one, on some of its linears and layers: make_qwen3_peft), hf_llama/, tiny_llama.flyx, golden_llama.json (a Llama
 without q/k norms, MiniCPM5's layers, with golden outputs from
-transformers), tiny_llama_dv.flyx (the same with a tiny DV drafter: dv_tiny/
-holds its bifill-dv checkpoints and what export_dv.py made of them),
-tiny_llama_dv_pool.flyx (the same drafter with a pool tree and a causal canvas, dv_tiny/export_pool),
-tiny_llama_dv32.flyx (32 slots, dv_tiny/export_32), tiny_llama_dv31.flyx and tiny_llama_dv31_pool.flyx (32 slots,
-trees of 31 drafts: dv_tiny/export_31, export_31_pool), tiny_llama_dv31_wide.flyx and tiny_llama_dv31_wide_pool.flyx
-(16 slots, trees of 31 drafts from a flatter selector: dv_tiny/export_31w, export_31w_pool), golden_llama_dv.json (the
-float64 reference's DV rounds on those files, for the CUDA backend's),
-tiny_llama_nvfp4.flyx and golden_llama_nvfp4.json (its linears in NVFP4: prompts alone, the file held to its own
-plain decoding), tiny_llama_lora.flyx, golden_llama_lora.json, tiny_llama_dv_lora.flyx, tiny_llama_dv31_lora.flyx,
-golden_llama_dv_lora.json, tiny_llama_nvfp4_lora.flyx and golden_llama_nvfp4_lora.json (the tiny Llama with a V-LoRA
-of its own, beside DV's trees of 15 and of 31 drafts in the second and third: make_llama_lora, make_llama_dv_lora),
+transformers), tiny_llama_nvfp4.flyx and golden_llama_nvfp4.json (its linears in NVFP4: prompts alone, the file held to its own
+plain decoding), tiny_llama_lora.flyx, golden_llama_lora.json, tiny_llama_nvfp4_lora.flyx and
+golden_llama_nvfp4_lora.json (the tiny Llama with a V-LoRA of its own: make_llama_lora; vlora_tiny/ holds its
+checkpoint and what export_vlora.py made of it),
 tokenizer_cases_minicpm5.json (its tokenizer: MiniCPM5's
 pre-tokenizer, and the <s> its post-processor puts before a text),
 tiny_gdn128.flyx, golden_gdn128.json, tiny_w4a4.flyx
@@ -33,9 +26,8 @@ and with a sliding window of 8
 (hf_draft_window/: tiny_window.flyx with the target, golden_window.json,
 and alone, tiny_draft_window.flyx; cut to its first layer, hf_draft_1layer/ and
 tiny_draft_1layer.flyx), and with that window and causal attention within its block, as RadixArk's Qwen4-35B-A3B
-drafter's (hf_draft_causal/: tiny_causal.flyx with the target, golden_causal.json, and alone, tiny_draft_causal.flyx).  dv_cases.json: DV's trees, selector tables and
-canvas steps from the Python reference, for the float64 references in ops/
-(tests/ops/draft/dv_tree_test.cpp, tests/ops/canvas/canvas_test.cpp).  tiny_dspine.flyx and golden_dspine.json: the
+drafter's (hf_draft_causal/: tiny_causal.flyx with the target, golden_causal.json, and alone, tiny_draft_causal.flyx).
+tiny_dspine.flyx and golden_dspine.json: the
 tiny Qwen3.5 with a tiny DSpine drafter (hf_dspine/, as tencent publishes them) in place of DFlash2's;
 tiny_dspine_window.flyx and golden_dspine_window.json the same with a sliding window of 8; tiny_draft_dspine.flyx the
 DSpine drafter alone; tiny_qwen3_dspine.flyx the tiny Qwen3 with a DSpine drafter (its tokens golden_qwen3.json's);
@@ -53,15 +45,9 @@ tiny_eagle4_nvfp4.flyx and golden_eagle4_nvfp4.json the drafter
 beside the NVFP4 copy; tiny_qwen3_eagle4.flyx the tiny Qwen3 with one of its own, its tokens golden_qwen3.json's,
 golden_qwen3_eagle4.json its rounds from transformers' own hidden states (write_hf_drafts).
 
-Two groups, each with its outputs (OUTPUTS), digest and stamp: dv (DV's: dv_cases.json, the tiny Llama's DV files,
-golden_llama_dv.json, the DV files beside a V-LoRA and golden_llama_dv_lora.json; FLYX_TEST_DV's tests/dv.cmake makes
-them, make_dv_assets) and core (every other one, make_assets).  dv is made from core's files, after them.  Every random
-weight of core's is drawn from the generator its models share, and dv's from generators of their own, so core's files
-are the bytes they are whether dv's are made after them, later, or never.
-
-A group is made again only when what it is made from changed (its digest in OUT_DIR/.inputs-<group>): core's, this
-script, the reference and the converter, the chat cases and their templates, the versions of the packages that build
-them; dv's, core's digest and tests/python/reference/dv_test.py (whose random_dv draws the tiny DV).
+One group, core (its outputs OUTPUTS["core"], made by make_assets), with its digest and stamp: it is made again only
+when what it is made from changed (its digest in OUT_DIR/.inputs-core): this script, the reference and the converter,
+the chat cases and their templates, the versions of the packages that build them.
 """
 from __future__ import annotations
 
@@ -75,7 +61,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "..")
 STAMP = ".inputs-"  # + the group
-GROUPS = ("core", "dv")
+GROUPS = ("core",)
 OUTPUTS = {
     "core": ("tiny_dspark.flyx", "golden_dspark.json", "tiny_dspark_qwen3.flyx", "tiny.flyx", "tiny_nvfp4.flyx", "tiny_qwen3.flyx", "tiny_gdn128.flyx", "tiny_w4a4.flyx",
              "golden.json", "golden_nvfp4.json", "golden_qwen3.json", "golden_gdn128.json", "tokenizer_cases.json",
@@ -94,10 +80,6 @@ OUTPUTS = {
              "tiny_draft_eagle4.flyx", "tiny_eagle4_window.flyx", "golden_eagle4_window.json",
              "tiny_draft_eagle4_window.flyx", "tiny_eagle4_nvfp4.flyx", "golden_eagle4_nvfp4.json",
              "tiny_qwen3_eagle4.flyx", "golden_qwen3_eagle4.json"),
-    "dv": ("dv_cases.json", "tiny_llama_dv.flyx", "tiny_llama_dv_pool.flyx", "tiny_llama_dv32.flyx",
-           "tiny_llama_dv31.flyx", "tiny_llama_dv31_pool.flyx", "tiny_llama_dv31_wide.flyx",
-           "tiny_llama_dv31_wide_pool.flyx", "golden_llama_dv.json", "tiny_llama_dv_lora.flyx",
-           "golden_llama_dv_lora.json", "tiny_llama_dv31_lora.flyx"),
 }
 
 
@@ -105,22 +87,17 @@ def inputs_digest(group: str) -> str:
     """What a group's assets are made from (the module docstring)."""
     from importlib import metadata
     h = hashlib.sha256()
-    if group == "dv":
-        h.update(inputs_digest("core").encode() + b"\0")
-        files = [os.path.join(ROOT, "tests", "python", "reference", "dv_test.py")]  # its random_dv makes the tiny DV
-    else:
-        files = [os.path.abspath(__file__), os.path.join(ROOT, "tests", "core", "render", "chat_cases.py")]
-        for sub in (("python", "reference"), ("python", "convert"), ("tests", "core", "render", "templates")):
-            for d, dirs, names in os.walk(os.path.join(ROOT, *sub)):
-                dirs[:] = sorted(x for x in dirs if x != "__pycache__")
-                files += [os.path.join(d, n) for n in sorted(names)]
+    files = [os.path.abspath(__file__), os.path.join(ROOT, "tests", "core", "render", "chat_cases.py")]
+    for sub in (("python", "reference"), ("python", "convert"), ("tests", "core", "render", "templates")):
+        for d, dirs, names in os.walk(os.path.join(ROOT, *sub)):
+            dirs[:] = sorted(x for x in dirs if x != "__pycache__")
+            files += [os.path.join(d, n) for n in sorted(names)]
     for f in files:
         h.update(os.path.relpath(f, ROOT).replace(os.sep, "/").encode() + b"\0")
         with open(f, "rb") as fh:
             h.update(fh.read())
-    if group == "core":
-        for pkg in ("torch", "transformers", "tokenizers", "safetensors", "jinja2"):
-            h.update(f"{pkg} {metadata.version(pkg)}\0".encode())
+    for pkg in ("torch", "transformers", "tokenizers", "safetensors", "jinja2"):
+        h.update(f"{pkg} {metadata.version(pkg)}\0".encode())
     return h.hexdigest()
 
 
@@ -134,7 +111,7 @@ def up_to_date(out: str, group: str) -> bool:
 
 
 def arguments(argv: list) -> tuple:
-    """OUT_DIR (or --digest) and the groups --group names: all (the default) is core, then dv."""
+    """OUT_DIR (or --digest) and the groups --group names (all, the default: every group)."""
     group = "all"
     if "--group" in argv:
         i = argv.index("--group")
@@ -157,9 +134,6 @@ if __name__ == "__main__":
     if not ARG_GROUPS:
         print("assets up to date: nothing they are made from changed")
         sys.exit(0)
-    if ARG_GROUPS == ("dv",) and not up_to_date(ARG_OUT, "core"):
-        sys.exit(f"{ARG_OUT}: DV's assets are made from core's, which are not up to date there: make them first "
-                 "(--group core)")
 
 import torch  # noqa: E402
 
@@ -169,7 +143,6 @@ sys.path.insert(0, os.path.join(ROOT, "python", "convert"))
 from flyx_convert import convert, convert_draft  # noqa: E402
 from flyx_convert.fileformat import Reader  # noqa: E402
 from flyx_convert.tokenizer_export import MINICPM5_NUMBERS, MINICPM5_SPLIT, QWEN35_SPLIT  # noqa: E402
-from flyx_ref import dv  # noqa: E402
 from flyx_ref import greedy_plain, greedy_spec, greedy_spec_mtp  # noqa: E402
 from flyx_ref.load import load, make_draft as reference_draft  # noqa: E402
 
@@ -355,7 +328,7 @@ def write_hf_drafts(hf_dir: str, flyx_path: str, golden_json: str, out_json: str
 
 def write_golden_hf(hf_dir: str, out_json: str, prompts, n=48, min_margin=0.02, lora=None):
     """Greedy tokens from transformers itself (float64 weights and activations), prompts with clear margins.  lora:
-    (an export_dv.py --vlora directory's tensors, or make_qwen3_peft's, and its scale): the target's own adapters merged into its weights in
+    (an export_vlora.py directory's tensors, or make_qwen3_peft's, and its scale): the target's own adapters merged into its weights in
     float64, W + scale B A (the same model as the engine's unmerged one, to float64's rounding)."""
     from transformers import AutoModelForCausalLM
     model = AutoModelForCausalLM.from_pretrained(hf_dir, dtype=torch.float64).eval()
@@ -749,13 +722,13 @@ def main(out: str, groups: tuple):
         if os.path.exists(os.path.join(out, STAMP + g)):
             os.remove(os.path.join(out, STAMP + g))  # a run that fails leaves no stamp
     for g in groups:
-        {"core": make_core, "dv": make_dv}[g](out)
+        {"core": make_core}[g](out)
         with open(os.path.join(out, STAMP + g), "w", encoding="utf-8") as f:
             f.write(made_from[g] + "\n")
 
 
 def make_core(out: str):
-    """Every asset but DV's (OUTPUTS["core"])."""
+    """Every asset (OUTPUTS["core"])."""
     gen = torch.Generator().manual_seed(1234)
     tdir, ddir = os.path.join(out, "hf_target"), os.path.join(out, "hf_draft")
     os.makedirs(tdir, exist_ok=True); os.makedirs(ddir, exist_ok=True)
@@ -957,7 +930,7 @@ def make_core(out: str):
     # The same NVFP4 linears with tiny_llama_lora.flyx's V-LoRA (bf16 adapters beside NVFP4 weights), held to its own
     # plain decoding as the file without it is.
     convert(lq, os.path.join(out, "tiny_llama_nvfp4_lora.flyx"), None, log=lambda *_: None, activations="bf16",
-            lora_dir=os.path.join(out, "dv_tiny", "export_vlora"))
+            lora_dir=os.path.join(out, "vlora_tiny", "export_vlora"))
     with open(os.path.join(out, "golden_llama.json"), encoding="utf-8") as f:
         lprompts = [c["prompt"] for c in json.load(f)["cases"]]
     for name in ("golden_llama_nvfp4.json", "golden_llama_nvfp4_lora.json"):
@@ -986,110 +959,25 @@ def make_core(out: str):
           f"tiny_eagle4_nvfp4.flyx, golden_eagle4_nvfp4.json, tiny_qwen3_eagle4.flyx, golden_qwen3_eagle4.json")
 
 
-def make_dv(out: str):
-    """DV's assets (OUTPUTS["dv"]) from core's files: the tiny Llama (hf_llama/, golden_llama.json) and the golden
-    files' prompts (golden.json's, then MORE).  Every random number here is a generator's of its own (seeds 77, 32,
-    33): core's files stay the bytes they are."""
-    ldir = os.path.join(out, "hf_llama")
-    with open(os.path.join(out, "golden.json"), encoding="utf-8") as f:
-        prompts = [c["prompt"] for c in json.load(f)["cases"]]
-    assert len(prompts) == 4 and prompts[3] == [5, 17, 33, 9], "golden.json: not make_core's four prompts"
-    write_dv_cases(os.path.join(out, "dv_cases.json"))
-    make_llama_dv(out, ldir)
-    ndl = make_llama_dv_lora(out, ldir, prompts + [list(p) for p in MORE])
-    cases = {name: json.load(open(os.path.join(out, golden), encoding="utf-8"))["cases"]
-             for name, golden in (("", "golden_llama.json"), ("tiny_llama_dv_lora.flyx", "golden_llama_dv_lora.json"),
-                                  ("tiny_llama_dv31_lora.flyx", "golden_llama_dv_lora.json"))}
-    nd = write_dv_rounds(out, cases)
-    print(f"wrote {out}: dv_cases.json, tiny_llama_dv.flyx, tiny_llama_dv_pool.flyx, tiny_llama_dv32.flyx, "
-          f"tiny_llama_dv31.flyx, tiny_llama_dv31_pool.flyx, tiny_llama_dv31_wide.flyx, "
-          f"tiny_llama_dv31_wide_pool.flyx, golden_llama_dv.json ({nd} rounds), tiny_llama_dv_lora.flyx, "
-          f"tiny_llama_dv31_lora.flyx, "
-          f"golden_llama_dv_lora.json ({ndl} prompts)")
+VLORA_LINEARS = ("q", "k", "v", "o", "gate", "up", "down")  # a layer's adapters, in the checkpoint's order
 
 
-def make_llama_dv(out: str, ldir: str):
-    """The tiny Llama with a tiny DV drafter (8 slots, adapter rank 32 and selector rank 16: ranks a reader that mixes
-    them up gets wrong; a beam tree of 15 drafts, the tokenizer's <|mask|> as MASK), its random weights as
-    tests/python/reference/dv_test.py makes them, through the converter's whole path: bifill-dv's checkpoints
-    (dv_tiny/canvas.pt, selector.pt), python/convert/export_dv.py (dv_tiny/export/), flyx_convert --dv
-    (tiny_llama_dv.flyx); and the same drafter with a pool tree, ST 15/3/1 (dv_tiny/export_pool/,
-    tiny_llama_dv_pool.flyx: its tree fields are where another drafter's block has others, so a reader that takes its
-    block for another kind's gets numbers a beam tree's zeros hide).  Its own generator: nothing above changes.  The
-    selector's A, H and B are a quarter of random_dv's, so that its scores (their bilinear term near 16) and alpha
-    log p (a few) both decide the trees golden_test holds the CUDA rounds' to: at random_dv's scale the bilinear term
-    near 1e3 decides them alone (alpha 0 moves 2 of 48 of the reference's trees; at a quarter, 38).  The pool file's
-    fill is 0.4, where a random canvas keeps most of its top tokens (probabilities near 0.15 to 0.99) as its next
-    inputs, so that its rounds run the canvas input's token path; the beam file's, bifill-dv's 0.9, keeps none.  The
-    pool file's canvas is causal (dv_tiny/canvas_causal.pt: a slot sees the slots before it alone).
-    tiny_llama_dv32.flyx (dv_tiny/export_32/): the beam file's canvas with 32 slots, MiniCPM5's (more than 16: the
-    CUDA backend's prefill GEMMs, two chunks of the canvas input, 32 rows of canvas attention; not causal, so that the
-    slots past the 15 a tree reaches change it), and a beam of 8 with coverage over its 15 depths.
-    tiny_llama_dv31.flyx and tiny_llama_dv31_pool.flyx (dv_tiny/export_31, export_31_pool): the same canvas of 32 slots
-    drafting MiniCPM5-1B's DV files' trees, 31 drafts a round over 31 depths (rounds of 32 verify rows, wide rows):
-    a beam of 8 with coverage (DYN 31:8:cov, the res2 file's) and a pool of 7 ranks (ST 31/7/1, the dp9k file's),
-    bifill-dv's fill 0.9.  On this canvas the selector's tables are steep: a tree of 31 grows deep and narrow, the
-    beam's nodes past the fourth and the pool's ranks past the third hardly ever among the 31 best (the CUDA backend's
-    first trees after fresh starts, drafting a beam of 7 or 4 or a pool of 6, 3 or 1 ranks from these files, keep 72%
-    to 77% of the float64 reference's drafts, as with the files' own trees), and past 16 slots the trees turn on the
-    canvas's bf16 inputs (their drafts are held, not the trees).
-    tiny_llama_dv31_wide.flyx and tiny_llama_dv31_wide_pool.flyx (dv_tiny/export_31w, export_31w_pool) hold those
-    trees whole: the same two trees of 31 on 16 slots (15 depths; the canvas's GEMMs keep float32's sums there), from
-    a selector whose scores are an eighth of the one above (dv_tiny/selector_wide.pt: H and alpha divided by 8, exactly
-    a temperature of 8), whose flat tables fill the beam's 8 nodes a depth and reach the pool's 7th rank: of the
-    float64 reference's 184 first trees after fresh starts a beam of 7 leaves 43 as they are, coverage left out 100, a
-    pool of 6 ranks 120, while the reference in float32 keeps 183 and 184."""
-    import export_dv
-    sys.path.insert(0, os.path.join(ROOT, "tests", "python", "reference"))
-    from dv_test import random_dv
-    cfg, _ = dv.hf_llama(ldir)
-    W = random_dv(cfg, rank=32, sel_rank=16, gen=torch.Generator().manual_seed(32))
-    adapter = {"norm": W["dv.fnormc"], "mask_emb": W["dv.mask_emb"], "res_in.weight": W["dv.res_in"],
-               "res_out.weight": W["dv.res_out"]}
-    for layer in range(cfg.layers):
-        p = f"layers.{layer}."
-        adapter[p + "ln1"], adapter[p + "ln2"] = W[f"dv.L{layer}.ln1c"], W[f"dv.L{layer}.ln2c"]
-        for n, _ in dv._LINEARS:
-            adapter[p + n + ".A"], adapter[p + n + ".B"] = W[f"dv.L{layer}.{n}.lora_a"], W[f"dv.L{layer}.{n}.lora_b"]
-    canvas = {"cfg": {"n": 8, "rank": 32, "residual": True, "res_k": 16, "canvas_causal": False, "mixers": [],
-                      "tau": 0.9}, "adapter": adapter}
-    selector = {"sel": {"A.weight": W["dv.sel.A"] / 4, "H.weight": W["dv.sel.H"] / 4, "B.weight": W["dv.sel.B"] / 4,
-                        "alpha": W["dv.sel.alpha"].reshape(())}, "r": 16}
-    ddir = os.path.join(out, "dv_tiny")
-    os.makedirs(ddir, exist_ok=True)
-    torch.save(canvas, os.path.join(ddir, "canvas.pt"))
-    torch.save(selector, os.path.join(ddir, "selector.pt"))
-    wide = dict(selector, sel=dict(selector["sel"], **{"H.weight": selector["sel"]["H.weight"] / 8,
-                                                       "alpha": selector["sel"]["alpha"] / 8}))
-    torch.save(wide, os.path.join(ddir, "selector_wide.pt"))
-    causal = dict(canvas, cfg=dict(canvas["cfg"], canvas_causal=True))
-    torch.save(causal, os.path.join(ddir, "canvas_causal.pt"))
-    for pt, sel, slots, tree, fill, export, name in (
-            ("canvas.pt", "selector.pt", 8, "beam:15:4:cov", "0.9", "export", "tiny_llama_dv.flyx"),
-            ("canvas_causal.pt", "selector.pt", 8, "pool:15:3:1", "0.4", "export_pool", "tiny_llama_dv_pool.flyx"),
-            ("canvas.pt", "selector.pt", 32, "beam:15:8:cov", "0.9", "export_32", "tiny_llama_dv32.flyx"),
-            ("canvas.pt", "selector.pt", 32, "beam:31:8:cov", "0.9", "export_31", "tiny_llama_dv31.flyx"),
-            ("canvas.pt", "selector.pt", 32, "pool:31:7:1", "0.9", "export_31_pool", "tiny_llama_dv31_pool.flyx"),
-            ("canvas.pt", "selector_wide.pt", 16, "beam:31:8:cov", "0.9", "export_31w", "tiny_llama_dv31_wide.flyx"),
-            ("canvas.pt", "selector_wide.pt", 16, "pool:31:7:1", "0.9", "export_31w_pool",
-             "tiny_llama_dv31_wide_pool.flyx")):
-        export_dv.main(["--canvas", os.path.join(ddir, pt), "--selector", os.path.join(ddir, sel),
-                        "--slots", str(slots), "--tree", tree, "--fill", fill, "--mask-token", "<|mask|>",
-                        "-o", os.path.join(ddir, export)])
-        convert(ldir, os.path.join(out, name), None, log=lambda *_: None, dv_dir=os.path.join(ddir, export))
-
-
-def random_vlora(cfg, rank: int, seed: int) -> dict:
-    """A V-LoRA for the tiny Llama in bifill-dv's raft.py checkpoint format ({'lora': per layer q, k, v, o, gate, up,
-    down of {'A' [rank, in], 'B' [out, rank]} float32, 'cfg': {'r'}}), its product about half the linear's, so that
-    it moves the tokens (a missing adapter, a wrong one or a wrong scale changes them)."""
+def random_vlora(ldir: str, rank: int, seed: int) -> dict:
+    """A V-LoRA for the tiny Llama (ldir, its Hugging Face directory) in the checkpoint format export_vlora.py reads
+    ({'lora': per layer q, k, v, o, gate, up, down of {'A' [rank, in], 'B' [out, rank]} float32, 'cfg': {'r'}}), its
+    product about half the linear's, so that it moves the tokens (a missing adapter, a wrong one or a wrong scale
+    changes them)."""
+    with open(os.path.join(ldir, "config.json"), encoding="utf-8") as f:
+        c = json.load(f)
+    hidden, inter, heads = c["hidden_size"], c["intermediate_size"], c["num_attention_heads"]
+    head_dim = c.get("head_dim") or hidden // heads
     gen = torch.Generator().manual_seed(seed)
-    q, kv = cfg.n_heads * cfg.head_dim, cfg.n_kv * cfg.head_dim
-    dims = {"q": (q, cfg.hidden), "k": (kv, cfg.hidden), "v": (kv, cfg.hidden), "o": (cfg.hidden, q),
-            "gate": (cfg.inter, cfg.hidden), "up": (cfg.inter, cfg.hidden), "down": (cfg.hidden, cfg.inter)}
+    q, kv = heads * head_dim, c["num_key_value_heads"] * head_dim
+    dims = {"q": (q, hidden), "k": (kv, hidden), "v": (kv, hidden), "o": (hidden, q),
+            "gate": (inter, hidden), "up": (inter, hidden), "down": (hidden, inter)}
     lora = []
-    for _ in range(cfg.layers):
-        for n, _blk in dv._LINEARS:
+    for _ in range(c["num_hidden_layers"]):
+        for n in VLORA_LINEARS:
             out, inp = dims[n]
             lora.append({"A": torch.randn(rank, inp, generator=gen) / math.sqrt(inp),
                          "B": 0.5 * torch.randn(out, rank, generator=gen) / math.sqrt(rank)})
@@ -1101,7 +989,7 @@ def vlora_golden(out: str, ldir: str, prompts, export: str, scale: float, golden
     case's tokens from the plain model's (golden_llama.json's).  Returns the prompts it kept."""
     from safetensors.torch import load_file
     base = [c["tokens"] for c in json.load(open(os.path.join(out, "golden_llama.json"), encoding="utf-8"))["cases"]]
-    tensors = load_file(os.path.join(out, "dv_tiny", export, "vlora.safetensors"))
+    tensors = load_file(os.path.join(out, "vlora_tiny", export, "vlora.safetensors"))
     kept = write_golden_hf(ldir, os.path.join(out, golden), prompts, lora=(tensors, scale))
     tokens = [c["tokens"] for c in json.load(open(os.path.join(out, golden), encoding="utf-8"))["cases"]]
     if not set(map(tuple, tokens)).isdisjoint(set(map(tuple, base))):
@@ -1111,50 +999,20 @@ def vlora_golden(out: str, ldir: str, prompts, export: str, scale: float, golden
 
 def make_llama_lora(out: str, ldir: str, prompts) -> int:
     """The tiny Llama with a V-LoRA (the target's own adapters, unmerged, on every linear of every pass: ABI 43)
-    through the converter's whole path: bifill-dv's checkpoint format (dv_tiny/vlora16.pt; random_vlora),
-    python/convert/export_dv.py --vlora (dv_tiny/export_vlora/: rank 16 with --vlora-scale 0.5, so that the scale's
+    through the converter's whole path: a V-LoRA checkpoint (vlora_tiny/vlora16.pt; random_vlora),
+    python/convert/export_vlora.py (vlora_tiny/export_vlora/: rank 16 with --vlora-scale 0.5, so that the scale's
     path is held too), flyx_convert --lora: tiny_llama_lora.flyx; and its golden tokens from transformers in float64
     with the adapters merged (golden_llama_lora.json; vlora_golden), which the V-LoRA changes.  Returns the prompts it
-    kept.  Its own generator: nothing above changes.  DV beside a V-LoRA is make_llama_dv_lora's."""
-    import export_dv
-    cfg, _ = dv.hf_llama(ldir)
-    ddir = os.path.join(out, "dv_tiny")
+    kept.  Its own generator: nothing above changes."""
+    import export_vlora
+    ddir = os.path.join(out, "vlora_tiny")
     os.makedirs(ddir, exist_ok=True)
-    torch.save(random_vlora(cfg, 16, 16), os.path.join(ddir, "vlora16.pt"))
-    export_dv.main(["--vlora", os.path.join(ddir, "vlora16.pt"), "--vlora-scale", "0.5",
+    torch.save(random_vlora(ldir, 16, 16), os.path.join(ddir, "vlora16.pt"))
+    export_vlora.main(["--vlora", os.path.join(ddir, "vlora16.pt"), "--vlora-scale", "0.5",
                     "-o", os.path.join(ddir, "export_vlora")])
     convert(ldir, os.path.join(out, "tiny_llama_lora.flyx"), None, log=lambda *_: None,
             lora_dir=os.path.join(ddir, "export_vlora"))
     return vlora_golden(out, ldir, prompts, "export_vlora", 0.5, "golden_llama_lora.json")
-
-
-def make_llama_dv_lora(out: str, ldir: str, prompts) -> int:
-    """DV beside a V-LoRA (make_dv, after make_llama_dv): a V-LoRA of rank 32 and bifill-dv's scale 1
-    (dv_tiny/vlora32.pt; random_vlora) through export_dv.py: dv_tiny/export_dv_lora/ (tiny_llama_dv.flyx's canvas and
-    selector, 8 slots, beam:15:4:cov) and dv_tiny/export_dv31_lora/ (tiny_llama_dv31.flyx's DV, 32 slots and trees of
-    31 drafts, beam:31:8:cov: rounds of 32 verify rows whose adapter GEMMs run beside the canvas's grouped ones,
-    MiniCPM5-1B's g_b2h line), flyx_convert --dv: tiny_llama_dv_lora.flyx and tiny_llama_dv31_lora.flyx; and their
-    golden tokens (golden_llama_dv_lora.json, which both files share; vlora_golden).  Returns the prompts it kept.
-    Its own generator."""
-    import export_dv
-    cfg, _ = dv.hf_llama(ldir)
-    ddir = os.path.join(out, "dv_tiny")
-    torch.save(random_vlora(cfg, 32, 33), os.path.join(ddir, "vlora32.pt"))
-    export_dv.main(["--canvas", os.path.join(ddir, "canvas.pt"), "--selector", os.path.join(ddir, "selector.pt"),
-                    "--slots", "8", "--tree", "beam:15:4:cov", "--fill", "0.9", "--mask-token", "<|mask|>",
-                    "--vlora", os.path.join(ddir, "vlora32.pt"), "-o", os.path.join(ddir, "export_dv_lora")])
-    export_dv.main(["--canvas", os.path.join(ddir, "canvas.pt"), "--selector", os.path.join(ddir, "selector.pt"),
-                    "--slots", "32", "--tree", "beam:31:8:cov", "--fill", "0.9", "--mask-token", "<|mask|>",
-                    "--vlora", os.path.join(ddir, "vlora32.pt"), "-o", os.path.join(ddir, "export_dv31_lora")])
-    # Both DV files with the V-LoRA of rank 32 are held to golden_llama_dv_lora.json's tokens: their adapters' bytes.
-    with open(os.path.join(ddir, "export_dv_lora", "vlora.safetensors"), "rb") as a, \
-            open(os.path.join(ddir, "export_dv31_lora", "vlora.safetensors"), "rb") as b:
-        if a.read() != b.read():
-            raise RuntimeError("export_dv31_lora: its V-LoRA is not export_dv_lora's, whose golden tokens it takes")
-    for export, name in (("export_dv_lora", "tiny_llama_dv_lora.flyx"),
-                         ("export_dv31_lora", "tiny_llama_dv31_lora.flyx")):
-        convert(ldir, os.path.join(out, name), None, log=lambda *_: None, dv_dir=os.path.join(ddir, export))
-    return vlora_golden(out, ldir, prompts, "export_dv_lora", 1.0, "golden_llama_dv_lora.json")
 
 
 def _save_and_check_peft(out: str, hf_dir: str, peft_name: str, saved: dict, tensors: dict, cfg: dict,
@@ -1243,91 +1101,6 @@ def make_qwen35_peft(out: str, tdir: str, prompts) -> int:
                                 "golden_qwen35_lora.json", "golden.json", prompts, alpha / rank, min_margin=0.05)
 
 
-# golden_test's DV rounds (tests/e2e/golden_test.cpp, dv_rounds): every third round from the second (rounds 1, 4, 7,
-# ... counting the first, DV's star of MASKs, as round 0) verifies a chain instead of DV's tree, the CUDA backend's
-# test chain (set_oracle): its first a drafts plain decoding's tokens, the others not (each one past its token), a
-# taking DV_CHAINS in turn (a file of DV_CHAINS_BY_FILE its own); so the canvas slides by 1 + a after them, 16 (past
-# every slot) included.  golden_test builds the same chains.  A draft whose position is past the case's tokens is
-# token 0 (the backend's chain past the oracle).
-DV_CHAINS = (1, 3, 6, 2, 7, 4, 15, 5, 0)
-DV_CHAIN_EVERY, DV_CHAIN_FIRST = 3, 1
-# Trees of 31 drafts on 32 slots: a chain of all 31 accepted early enough in a case of 48 tokens to be taken whole, so
-# that the canvas slides past every slot (32) and the round after it drafts from a canvas with none; chains of none
-# and few accepted around it, so that a case still has ten trees of DV's own (40 in all, golden_test's floor 36).
-DV_CHAINS_31 = (0, 0, 31, 0, 1, 0, 2)
-# The same on 16 slots: a chain of 15 accepted slides the canvas by 16, every slot.
-DV_CHAINS_31_WIDE = (0, 0, 15, 0, 1, 0, 2)
-DV_CHAINS_BY_FILE = {"tiny_llama_dv31.flyx": DV_CHAINS_31, "tiny_llama_dv31_pool.flyx": DV_CHAINS_31,
-                     "tiny_llama_dv31_lora.flyx": DV_CHAINS_31, "tiny_llama_dv31_wide.flyx": DV_CHAINS_31_WIDE,
-                     "tiny_llama_dv31_wide_pool.flyx": DV_CHAINS_31_WIDE}
-
-
-def dv_chains(prompt_len: int, plain: list, width: int, vocab: int, chains=DV_CHAINS):
-    """The reference's oracle for those rounds (flyx_ref/dv.py Dv.generate): the chain's (drafts, parents, depths),
-    else DV's own tree."""
-    calls = [0]
-
-    def oracle(pos, drafts, parents, depths):
-        k = calls[0]
-        calls[0] += 1
-        if k % DV_CHAIN_EVERY != DV_CHAIN_FIRST:
-            return drafts
-        a = chains[(k // DV_CHAIN_EVERY) % len(chains)]
-        chain = []
-        for t in range(width):
-            at = pos + 1 + t - prompt_len  # plain decoding's token at the draft's position
-            chain.append(0 if at >= len(plain) else plain[at] if t < a else (plain[at] + 1) % vocab)
-        return chain, list(range(-1, width - 1)), list(range(1, width + 1))
-    return oracle
-
-
-def dv_fresh(model, prompt: list, tokens: list) -> list:
-    """DV's first two trees after a fresh start at each point of a case: from position len(prompt) + k,
-    k < len(tokens) - 2, the prompt and tokens[:k] prefilled, tokens[k] the anchor, the round of DV's star (one canvas
-    pass from MASK), the tree of the round after it (first: from that pass alone) and of the one after that (second:
-    from the canvas it slid, its guesses and expected embeddings as inputs).  Each: the position its round starts at,
-    its drafts and parents."""
-    out = []
-    for k in range(len(tokens) - 2):
-        rounds = model.generate(prompt + tokens[:k], model.dv.width + 3, rounds=3)["rounds"]
-        out.append({w: {"start": r["pos"], "drafts": r["drafts"], "parents": r["parents"]}
-                    for w, r in (("first", rounds[1]), ("second", rounds[2]))})
-    return out
-
-
-def write_dv_rounds(out: str, cases: dict) -> int:
-    """golden_llama_dv.json: per DV file, flyx_ref/dv.py in float64 on the file as stored (from_flyx), rounding what
-    the CUDA backend rounds (dv.round_kv: binary16 K and V; past 16 slots, the canvas's linears' inputs in bf16, its
-    prefill GEMMs), so that only the order of float32's sums is left between the two: per case the rounds of DV with
-    the chains above (files: each one's position, its anchor's, drafts, parents and drafts accepted; the reference must
-    emit the case's tokens, transformers', which the CUDA backend's rounds emit too) and DV's first tree after a fresh
-    start at each point (fresh, dv_fresh); and the same fresh starts with FP8 caches (fp8: the e4m3 reference's own
-    greedy tokens, which FP8 caches may change, and its trees along them).  cases: a file's golden cases (its
-    transformers tokens: tiny_llama_dv_lora.flyx's and tiny_llama_dv31_lora.flyx's with their V-LoRA), the others'
-    under "".
-
-    A file's cases are independent of each other and of the other files', and nearly all of this group's time (a fresh
-    start at every point of every case, twice over: three forwards each; the script took the hosted CPU runner 41
-    minutes with them one after another, each fresh start then running on to width + 3 tokens), so each case is a
-    process's own job (dv_case_rounds, in_processes), and their rows are put together in the files' and the cases'
-    order: the bytes one process writes."""
-    rows = {"chains": list(DV_CHAINS), "every": DV_CHAIN_EVERY, "first": DV_CHAIN_FIRST,
-            "file_chains": {k: list(v) for k, v in DV_CHAINS_BY_FILE.items()}, "files": {}, "fresh": {}, "fp8": {}}
-    jobs = [(out, name, c) for name in DV_ROUND_FILES for c in cases.get(name, cases[""])]
-    done = in_processes([(dv_case_rounds, (job,)) for job in jobs])
-    for name in DV_ROUND_FILES:
-        rows["files"][name], rows["fresh"][name], rows["fp8"][name] = [], [], []
-    n = 0
-    for (_, name, _), (runs, fresh, fp8_run, count) in zip(jobs, done):
-        rows["files"][name].append(runs)
-        rows["fresh"][name].append(fresh)
-        rows["fp8"][name].append(fp8_run)
-        n += count
-    with open(os.path.join(out, "golden_llama_dv.json"), "w", encoding="utf-8") as f:
-        json.dump(rows, f, indent=0)
-    return n
-
-
 def usable_cpus() -> int:
     """The processors this process may run on: its affinity, at most its cgroup's CPU quota (cgroup v2 cpu.max, v1
     cpu.cfs_quota_us).  A container sees the host's processors (os.cpu_count, the affinity too) but runs on its quota:
@@ -1371,32 +1144,6 @@ def call(job: tuple):
     return fn(*args)
 
 
-DV_ROUND_FILES = ("tiny_llama_dv.flyx", "tiny_llama_dv_pool.flyx", "tiny_llama_dv32.flyx", "tiny_llama_dv31.flyx",
-                  "tiny_llama_dv31_pool.flyx", "tiny_llama_dv31_wide.flyx", "tiny_llama_dv31_wide_pool.flyx",
-                  "tiny_llama_dv_lora.flyx", "tiny_llama_dv31_lora.flyx")
-
-
-def dv_case_rounds(job: tuple) -> tuple:
-    """One case of one DV file for golden_llama_dv.json (write_dv_rounds): its rounds, its fresh starts, the same with
-    FP8 caches, and how many rounds that is.  A function of the file and the case alone (the reference from the file
-    anew, no random numbers), so it gives the same rows in a process of its own, whatever ran there before."""
-    out, name, c = job
-    cfg, W, dvc = dv.from_flyx(os.path.join(out, name))
-    canvas_round = torch.bfloat16 if dvc.slots > 16 else None
-    model = dv.Dv(cfg, W, dvc, torch.float64, kv_round=torch.float16, canvas_round=canvas_round)
-    fp8 = dv.Dv(cfg, W, dvc, torch.float64, kv_round="e4m3", canvas_round=canvas_round)
-    r = model.generate(c["prompt"], len(c["tokens"]),
-                       oracle=dv_chains(len(c["prompt"]), c["tokens"], dvc.width, cfg.vocab,
-                                        DV_CHAINS_BY_FILE.get(name, DV_CHAINS)))
-    if r["ids"] != c["tokens"]:
-        raise RuntimeError(f"{name}: DV's float64 reference does not emit the golden tokens")
-    runs = [{k: rd[k] for k in ("pos", "drafts", "parents", "accepted")} for rd in r["rounds"]]
-    fresh = dv_fresh(model, c["prompt"], c["tokens"])
-    tokens8 = fp8.plain(c["prompt"], len(c["tokens"]))
-    fp8_run = {"tokens": tokens8, "fresh": dv_fresh(fp8, c["prompt"], tokens8)}
-    return runs, fresh, fp8_run, len(r["rounds"]) + 2 * len(fresh) + 2 * len(fp8_run["fresh"])
-
-
 def write_chat_cases(tok_dir: str, out_json: str) -> int:
     """Every conversation of chat_cases.py through each template fixture, rendered by transformers."""
     from transformers import PreTrainedTokenizerFast
@@ -1412,130 +1159,6 @@ def write_chat_cases(tok_dir: str, out_json: str) -> int:
                              "thinking": thinking, **chat_cases.expected(tok, src, msgs, tools, thinking)})
     json.dump(rows, open(out_json, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
     return len(rows)
-
-
-def splitmix_uniform(seed: int, n: int):
-    """u_i = (splitmix64(seed * 2^32 + i) >> 11) * 2^-53 for i < n: doubles in [0, 1) that
-    tests/ops/draft/dv_tree_test.cpp makes again bit for bit, so its random tables need not be written out."""
-    import numpy as np
-    u64 = np.uint64
-    z = u64(seed) * u64(1 << 32) + np.arange(n, dtype=np.uint64) + u64(0x9E3779B97F4A7C15)
-    z = (z ^ (z >> u64(30))) * u64(0xBF58476D1CE4E5B9)
-    z = (z ^ (z >> u64(27))) * u64(0x94D049BB133111EB)
-    return ((z ^ (z >> u64(31))) >> u64(11)).astype(np.float64) * 2.0 ** -53
-
-
-def dv_tree_table(seed: int, depths: int, k: int, ties: bool):
-    """A tree case's inputs as dv_tree_test.cpp makes them: the table, log-probabilities in [-8, 0] (ties: multiples
-    of 1/4), and each slot's candidates' log-probabilities, multiples of 1/16 in (-19, -3] (every third slot's below
-    -20, so that its top-k mass falls under cov's floor of 1e-6)."""
-    import numpy as np
-    n = depths * k * k
-    u = splitmix_uniform(seed, n + depths * k)
-    t = -np.floor(u[:n] * 8) / 4 if ties else -8 * u[:n]
-    logp = (-np.floor(u[n:] * 256) / 16 - 3).reshape(depths, k)
-    logp[2::3] -= 17
-    return torch.from_numpy(t.reshape(depths, k, k).copy()), torch.from_numpy(logp.copy())
-
-
-def write_dv_cases(out_json):
-    """DV's pieces from the Python reference (flyx_ref/dv.py, float64), for the float64 references in ops/: trees
-    from 1000 random tables of each kind (beam, pool) plus edge cases, selector tables, canvas inputs, statistics and
-    slides.  The trees' tables and log-probabilities are not written out: dv_tree_test.cpp makes them again from each
-    case's seed.  cov's term is, as the reference computes it from the log-probabilities."""
-    gen = torch.Generator().manual_seed(77)
-    ri = lambda lo, hi: int(torch.randint(lo, hi + 1, (1,), generator=gen))  # noqa: E731
-    mask = -7
-
-    def tree_case(kind, seed, width, depths, k, ties, live_depths, cov=False, beam=0, ranks=0):
-        table, logp = dv_tree_table(seed, depths, k, ties)
-        cand = torch.arange(depths * k).reshape(depths, k) + 1000
-        live = torch.arange(depths) < live_depths
-        case = {"tree": kind, "seed": seed, "width": width, "depths": depths, "k": k, "ties": ties,
-                "live_depths": live_depths, "cov": cov, "beam": beam, "ranks": ranks, "mask": mask}
-        if kind == "beam":
-            drafts, parents, _ = dv.beam_tree(dv.beam_edges(table, logp, live, cov), cand, width, beam, mask)
-            if cov:   # cov's term a slot, as beam_edges adds it to every edge into the slot (0 + term: exact)
-                zero, every = torch.zeros(depths, 1, 1, dtype=logp.dtype), torch.ones(depths, dtype=torch.bool)
-                case["coverage"] = dv.beam_edges(zero, logp, every, True)[:, 0, 0].tolist()
-        else:
-            drafts, parents, _ = dv.pool_tree(table, cand, live, width, ranks, mask)
-        assert all(p < i for i, p in enumerate(parents.tolist()))
-        return dict(case, drafts=drafts.tolist(), parents=parents.tolist())
-
-    trees = []
-    for c in range(1000):
-        k = 16 if c % 4 else ri(1, 16)
-        depths, beam = ri(1, 31), ri(1, 20)
-        width = ri(1, min(31, depths * beam))
-        live = depths if c % 3 else ri(0, depths)
-        trees.append(tree_case("beam", 1000 + c, width, depths, k, c % 5 == 0, live, cov=c % 2 == 0, beam=beam))
-    for c in range(1000):
-        k = 16 if c % 4 else ri(2, 16)
-        depths, ranks = ri(1, 31), ri(1, min(7, k - 1))
-        width = ri(1, min(31, sum(1 + d * ranks for d in range(1, depths + 1))))
-        live = depths if c % 3 else ri(0, depths)
-        trees.append(tree_case("pool", 5000 + c, width, depths, k, c % 5 == 0, live, ranks=ranks))
-    # DYN 31:8:cov on 32 slots with 4 past the canvas; beams wider than a depth's children (padded: MASK drafts);
-    # every slot past the canvas; ties everywhere; ST 31/7/1 with slots past the canvas, in ties, nearly all dead
-    edges = [tree_case("beam", 1, 31, 31, 16, False, 27, cov=True, beam=8),
-             tree_case("beam", 2, 8, 1, 4, False, 1, beam=8),
-             tree_case("beam", 3, 20, 3, 4, True, 3, beam=12),
-             tree_case("beam", 4, 31, 31, 16, False, 0, cov=True, beam=8),
-             tree_case("beam", 5, 31, 31, 16, True, 31, beam=8),
-             tree_case("pool", 6, 31, 31, 16, False, 25, ranks=7),
-             tree_case("pool", 7, 31, 31, 16, True, 31, ranks=7),
-             tree_case("pool", 8, 15, 2, 8, False, 1, ranks=7),
-             tree_case("pool", 9, 31, 31, 16, False, 0, ranks=7)]
-    for e in edges:
-        e["edge"] = True
-
-    def r(*shape):
-        return torch.randn(*shape, generator=gen, dtype=torch.float64)
-
-    tables = []
-    for c in range(20):
-        V, D, rank, S, k = 40, 24, 8, 6, 16
-        E, A, H, B, h = r(V, D), r(rank, D) / 5, r(rank, D) / 5, r(rank, D) / 5, r(S, D)
-        cand = torch.stack([torch.randperm(V, generator=gen)[:k] for _ in range(S)])
-        logp = (torch.rand(S, k, generator=gen, dtype=torch.float64) * 1.2).clamp(max=1.0).log()
-        alpha, temp, anchor = 0.85 + 0.1 * c, 1.0 if c % 2 else 0.7, ri(0, V - 1)
-        sel = dv.Selector(E, A, H, B, torch.tensor(alpha, dtype=torch.float64), temp)
-        table = dv.selector_table(sel, anchor, cand, logp, h)
-        tables.append({"vocab": V, "hidden": D, "rank": rank, "slots": S, "k": k, "embed": E.flatten().tolist(),
-                       "A": A.flatten().tolist(), "H": H.flatten().tolist(), "B": B.flatten().tolist(),
-                       "h": h.flatten().tolist(), "cand": cand.flatten().tolist(), "logp": logp.flatten().tolist(),
-                       "alpha": alpha, "temp": temp, "anchor": anchor, "table": table.flatten().tolist()})
-
-    canvases = []
-    for c in range(20):
-        V, D, N, k, width = 50, 12, 8, 16, 5
-        cmask = V - 1
-        E, mask_emb, res_in, res_out = r(V, D), r(D), r(2 * D, D) / 3, r(D, D) / 3
-        tokens = torch.randint(0, V, (N,), generator=gen)
-        tokens[torch.rand(N, generator=gen) < 0.4] = cmask
-        z = r(N, D) * (torch.rand(N, 1, generator=gen) < 0.7)
-        logits = r(N, V) * 3
-        if c % 2:
-            logits = (logits * 4).round() / 4          # ties within the top k and at its edge
-        hid = r(N, width)
-        n, fill = ri(1, N), [0.9, 0.3, 0.05, 1.0][c % 4]
-        x = dv.canvas_input(tokens, z, E, mask_emb, res_in, res_out, cmask)
-        st = dv.canvas_stats(logits, E, k)
-        sl = dv.slide(st, hid, n, fill, cmask)
-        canvases.append({"vocab": V, "hidden": D, "slots": N, "k": k, "width": width, "mask": cmask,
-                         "embed": E.flatten().tolist(), "mask_emb": mask_emb.tolist(),
-                         "res_in": res_in.flatten().tolist(), "res_out": res_out.flatten().tolist(),
-                         "tokens": tokens.tolist(), "z": z.flatten().tolist(), "x": x.flatten().tolist(),
-                         "logits": logits.flatten().tolist(), "ids": st["ids"].flatten().tolist(),
-                         "p": st["p"].flatten().tolist(), "lse": st["lse"].tolist(),
-                         "mass": st["p"].sum(-1).tolist(), "zn": st["zn"].flatten().tolist(),
-                         "hid": hid.flatten().tolist(), "n": n, "fill": fill,
-                         "slid": {"cv": sl["cv"].tolist(), "z": sl["z"].flatten().tolist(),
-                                  "cand": sl["cand"].flatten().tolist(), "logp": sl["logp"].flatten().tolist(),
-                                  "live": sl["ok"].int().tolist(), "hid": sl["hid"].flatten().tolist()}})
-    with open(out_json, "w", encoding="utf-8") as f:
-        json.dump({"trees": trees + edges, "tables": tables, "canvases": canvases}, f, separators=(",", ":"))
 
 
 PENALTY = (1.5, 0.25)  # presence, frequency: the golden cases with penalties

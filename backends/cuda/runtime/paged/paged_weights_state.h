@@ -163,10 +163,9 @@ struct PagedSignHeadPlan {
 PagedSignHeadPlan plan_paged_sign_heads(const flyx_bmodel* m);
 std::pair<size_t, size_t> sign_head_plane_bytes(int N, int K);
 size_t advance_paged_sign_head_tail(const flyx_bmodel* m, size_t base_cursor, const PagedSignHeadPlan& plan);
-size_t advance_paged_dv_tables_tail(const flyx_bmodel* m, size_t base_cursor);
 
 // Whether a drafter block reads embedding block `embed` (its `embed` names it), and whether in its prefill context too
-// (mtp_context, eagle4_context and dv_context gather its rows; the others read it in draft rounds only).
+// (mtp_context and eagle4_context gather its rows; the others read it in draft rounds only).
 struct EmbedDrafterReaders {
   bool rounds = false, context = false;
 };

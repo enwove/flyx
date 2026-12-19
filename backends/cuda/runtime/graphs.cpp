@@ -119,8 +119,8 @@ bool host_copy(cudaGraphNode_t node) {
 
 namespace {
 
-// g's nodes into out, each priced by its kind; the graphs a node holds (a conditional node's bodies, as DV's canvas
-// pass is one: regions/layers.cpp dv_context_unless_noop; a child graph) each a graph of its own, kGraphBytes and its
+// g's nodes into out, each priced by its kind; the graphs a node holds (a conditional node's bodies; a child graph)
+// each a graph of its own, kGraphBytes and its
 // nodes the same way (cuda_bench graphs: a body of 400 kernels takes 128 KiB more than a chain of 400).
 void add_nodes(cudaGraph_t g, const GraphPrices& price, GraphSize& out) {
   size_t n = 0;
@@ -177,7 +177,7 @@ void add_nodes(cudaGraph_t g, const GraphPrices& price, GraphSize& out) {
         unsigned body_count = 0;
         cudaGraph_t* bodies = nullptr;
         if (!conditional_bodies(node, &body_count, &bodies)) {
-          ++out.bodies_unknown;  // priced as its node alone: launch and the count capture DV's round again flat
+          ++out.bodies_unknown;  // priced as its node alone
           continue;
         }
         for (unsigned b = 0; b < body_count; ++b) {

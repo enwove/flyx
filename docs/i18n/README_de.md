@@ -178,7 +178,7 @@ print(reply["content"])
 | Architekturen | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, Text und Vision), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, Sparse MoE), gpt-oss-20b / 120b (`gpt-oss`, Sparse MoE, GGUF), Gemma 4 31B / 12B, 26B-A4B (Sparse MoE), E2B / E4B (`gemma4`, GGUF und `.flyx`; sein Assistent als MTP-Drafter), Llama (MiniCPM5-1B) | Llama nur aus `.flyx`; Gemma 4 auf CUDA: 12B, 31B und 26B-A4B; E2B / E4B und der Assistent vorerst nur auf der CPU-Referenz ([Details](../models.md#gemma-4-on-cuda)) |
 | Spekulative Drafter | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, Prompt-Lookup | MTP und DSpark werden automatisch angehängt; DFlash2, DFlash, DSpine und EAGLE-4 sind Begleitdateien (`--drafter-file` oder **Draft with it** im Dashboard) |
 | Vision | Bildeingabe mit einem `mmproj`-Projektor, automatisch aus dem Hub-Repository des Modells geladen | Qwen3.5 / Qwen3.8 / Qwen4Exp / Inkling-2-Mini |
-| Modellformate | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; Format 2 mit eigenen LoRA-Adaptern des Zielmodells, V-LoRA, ungemergt ausgeführt; optionaler DV-Drafter (`-DFLYX_ENABLE_DV=ON` beim Kompilieren, `--drafter dv` oder `all` zur Laufzeit), [Design](../design/dv.md)) | Alle Teile eines geteilten GGUF müssen im selben Ordner liegen. |
+| Modellformate | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; Format 2 mit eigenen LoRA-Adaptern des Zielmodells, V-LoRA, ungemergt ausgeführt) | Alle Teile eines geteilten GGUF müssen im selben Ordner liegen. |
 | GPUs | RTX-30-/40-/50-Serie, L4, L40S, A100, H100 (`sm_80`–`sm_120`; `sm_100` im Linux-Release) | Eine GPU pro Prozess (`CUDA_VISIBLE_DEVICES`); Treiber ≥ 580 |
 | Plattformen | Windows (natives MSVC), Linux, WSL2 | Einzelne `.exe` / ZIP / Wheel unter Windows; Tarball / `manylinux`-Wheel unter Linux |
 
@@ -188,7 +188,7 @@ Für KI-Agenten empfiehlt sich der Einstieg über [llms.txt](../../llms.txt).
 
 - **Nutzung & Integration:** [docs/server.md](../server.md) · [docs/models.md](../models.md) · [docs/monitor.md](../monitor.md) · [docs/benchmarks.md](../benchmarks.md)
 - **Build & Tests:** [docs/building.md](../building.md) · [docs/testing.md](../testing.md)
-- **Design & Verträge:** [docs/design/architecture.md](../design/architecture.md) · [docs/design/numerics.md](../design/numerics.md) · [docs/design/gguf.md](../design/gguf.md) · [docs/design/tree-verification.md](../design/tree-verification.md) · [docs/design/dv.md](../design/dv.md)
+- **Design & Verträge:** [docs/design/architecture.md](../design/architecture.md) · [docs/design/numerics.md](../design/numerics.md) · [docs/design/gguf.md](../design/gguf.md) · [docs/design/tree-verification.md](../design/tree-verification.md)
 - **Mitwirken & Governance:** [AGENTS.md](../../AGENTS.md) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [SECURITY.md](../../SECURITY.md) · [docs/prior-art.md](../prior-art.md)
 
 ## Kontakt

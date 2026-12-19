@@ -37,14 +37,12 @@ std::string node_name(const flyx_node& n, const Block* b) {
       return "head + choose";
     case FLYX_NODE_TAP: return "tap";
     case FLYX_NODE_DRAFT:
-      if (std::holds_alternative<DvBlock>(*b)) return "dv tree";
       if (std::holds_alternative<DSparkBlock>(*b)) return "dspark block";
       if (const auto* d = std::get_if<DFlashBlock>(b)) return std::string(d->name()) + " block";
       if (std::holds_alternative<Eagle4Block>(*b)) return "eagle4 draft";
       if (std::holds_alternative<KvSharedMtpBlock>(*b)) return "kv-shared mtp draft";
       return "mtp draft";
     case FLYX_NODE_CONTEXT:
-      if (std::holds_alternative<DvBlock>(*b)) return "dv canvas";
       if (std::holds_alternative<DSparkBlock>(*b)) return "dspark context";
       if (const auto* d = std::get_if<DFlashBlock>(b)) return std::string(d->name()) + " context";
       if (std::holds_alternative<Eagle4Block>(*b)) return "eagle4 context";
@@ -64,8 +62,8 @@ std::string node_name(const flyx_node& n, const Block* b) {
 // ---- which blocks the kernels take ----------------------------------------------------------
 bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
-  // The drafts that gather the target's embedding rows themselves (mtp_gather: MTP's and EAGLE-4's; canvas_input:
-  // DV's) take them as stored: beside an embedding with a scale (Gemma's) they would draft from rows it never reads.
+  // The drafts that gather the target's embedding rows themselves (mtp_gather: MTP's and EAGLE-4's) take them as
+  // stored: beside an embedding with a scale (Gemma's) they would draft from rows it never reads.
   auto scaled = [&](int embed) { return block<EmbedBlock>(m, embed).scale != 1.f; };
   if (const auto* a = std::get_if<AttnBlock>(&blk)) {
     if (!attention_block_head_dim(a->hd) || a->rot > a->hd || a->rot % 2 || a->nkv < 1 || a->nh % a->nkv)
@@ -186,11 +184,6 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
         ds->hidden != m->hidden || ds->markov_rank < 1)
       return no("DSpark drafter dimensions outside what the CUDA kernels support");
     if (m->states.ring_width != ds->hidden) return no("DSpark ring width differs from hidden size");
-  } else if (const auto* v = std::get_if<DvBlock>(&blk)) {
-    if (!FLYX_ENABLE_DV) return no("DV is disabled in this build");
-    if (v->hidden != m->hidden || v->topk != 16 || v->res_k != 16)  // a slot's 16 candidates (DV's kernels: kDvTop)
-      return no("DV dimensions outside what the CUDA backend takes (its hidden size, 16 candidates a slot)");
-    if (scaled(v->embed)) return no("a DV drafter beside a scaled embedding (its canvas reads the rows unscaled)");
   } else if (const auto* va = std::get_if<VitAttnBlock>(&blk)) {
     if (va->nh < 1 || va->hd < 1 || va->hd > 256 || va->hidden % 8 || (va->nh * va->hd) % 8)
       return no("vit_attn dimensions outside what the CUDA kernels support (head_dim <= 256, widths multiple of 8)");
@@ -334,7 +327,7 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
     return nullptr;
   }
   const Block* b = &m->blocks[size_t(n.block)];
-  const bool drafter = drafter_of(*b) || std::holds_alternative<DvBlock>(*b);
+  const bool drafter = drafter_of(*b);
   bool fits = false;
   switch (n.kind) {
     case FLYX_NODE_RUN:
@@ -1603,9 +1596,6 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       else if (const auto* e = std::get_if<Eagle4Block>(b))
         n.arg1 == FLYX_DRAFT_TREE ? eagle4_draft_tree(s, *e, n.arg0, rv.L) : eagle4_draft(s, *e, n.arg0, rv.L);
       else if (const auto* g = std::get_if<KvSharedMtpBlock>(b)) kv_shared_mtp_draft(s, *g, n.arg0, rv.L);
-#if FLYX_ENABLE_DV
-      else if (const auto* v = std::get_if<DvBlock>(b)) dv_draft(s, *v, n.arg0, rv.L);
-#endif
       else if (const auto* ds = std::get_if<DSparkBlock>(b)) dspark_draft(s, *ds, n.arg0, rv.L);
       else draft_block(s, std::get<DFlashBlock>(*b), n.arg0, rv.L, n.arg1 == FLYX_DRAFT_TREE);
       break;
@@ -1613,10 +1603,6 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       if (const auto* t = std::get_if<MtpBlock>(b)) mtp_context(ps, *t);
       else if (const auto* e = std::get_if<Eagle4Block>(b)) eagle4_context(ps, *e);
       else if (const auto* g = std::get_if<KvSharedMtpBlock>(b)) kv_shared_mtp_context(ps, *g);
-#if FLYX_ENABLE_DV
-      else if (const auto* v = std::get_if<DvBlock>(b); v && ps.round) dv_context_unless_noop(ps, *v);
-      else if (v) forget_canvas(s, st);  // a prefill's: the canvas starts over
-#endif
       else if (const auto* ds = std::get_if<DSparkBlock>(b)) dspark_context(ps, *ds);
       else draft_context(ps, std::get<DFlashBlock>(*b));
       break;
@@ -1714,31 +1700,6 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
   }
 }
 
-#if FLYX_ENABLE_DV
-// Whether this backend runs a DV node: the tree a round asks for (dv_tree_takes: the kernels' limits) and, after the
-// round, the canvas pass through the target's blocks (no: why).  Asked by lower, never by supported(): a round the
-// kernels cannot draft is a plan the engine goes without (it decodes without DV and says why), not a model that does
-// not load.
-bool dv_runs(const flyx_bmodel* m, const DvBlock& v, const flyx_node& n, std::string* why) {
-  if (n.kind == FLYX_NODE_DRAFT) {
-    if (n.arg1 != FLYX_DRAFT_TREE) return *why = "DV drafts trees only", false;
-    const int depths = std::min(v.slots - 1, n.arg0);
-    return dv_tree_takes(v.tree, n.arg0, v.tree == FLYX_DV_TREE_BEAM ? v.beam : v.pool_ranks, depths, why);
-  }
-  for (int j = 0; j < v.n_layers; ++j) {
-    const DvLayer& l = block<DvLayer>(m, v.first_layer + j);
-    const AttnBlock& a = block<AttnBlock>(m, l.attn);
-    if (a.gate) return *why = "DV's canvas pass runs attention without an output gate", false;
-    // dv_context: q|k|v at w_in's three offsets, rope_table's rotary, 1 / sqrt(hd), o and down added as they are
-    if (a.rope || a.v_from_k || a.v_eps > 0.f || a.kv_shared || a.post_norm.w ||
-        a.scale != 1.f / std::sqrt(float(a.hd)) || !block<MlpBlock>(m, l.mlp).plain())
-      return *why = "DV's canvas pass runs attention with plain rotary, its own k and v, 1 / sqrt(head dim) and no "
-                    "norm after o, and a SwiGLU MLP with no norm after down, out scale or per-layer stage",
-             false;
-  }
-  return true;
-}
-#endif
 
 namespace {
 // The AttnRes bank's, the prelude's and the loop bank's deepest entries a prefill plan keeps (the counters
@@ -1911,27 +1872,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     std::string err;
     const Block* b = block_of(m, n, &err);
     if (!err.empty()) return fail("lower: " + err);
-#if FLYX_ENABLE_DV
-    if (const auto* v = b ? std::get_if<DvBlock>(b) : nullptr) {
-      if (std::string why; (n.kind == FLYX_NODE_DRAFT || prog->phase == FLYX_PHASE_ROUND) && !dv_runs(m, *v, n, &why))
-        return fail("lower: " + why);
-      if (n.kind == FLYX_NODE_DRAFT) {
-        try {
-          make_dv_tables(m, n.block);  // out of GPU memory: the engine has the backend trim, and lowers again
-        } catch (const OutOfDeviceMemory& e) {
-          return fail_oom(std::string("lower: DV's selector tables: ") + e.what());
-        } catch (const std::exception& e) {
-          return fail(std::string("lower: DV's selector tables: ") + e.what());
-        }
-      }
-    }
-#endif
     if (n.kind == FLYX_NODE_RES_RESET && n.arg0 > m->need.max_bank)
       return fail("lower: RES_RESET bank depth exceeds model max_bank");
     if (n.kind == FLYX_NODE_GIVEN) most = m->wide_rows - 1;
-    // A wide round's drafts are given (a chain or a tree), or DV's tree (its kernels draft up to 63).
-    if (wide && n.kind == FLYX_NODE_DRAFT && !(b && std::holds_alternative<DvBlock>(*b)))
-      return fail("lower: a wide round verifies given drafts or DV's tree");
+    // A wide round's drafts are given (a chain or a tree).
+    if (wide && n.kind == FLYX_NODE_DRAFT) return fail("lower: a wide round verifies given drafts");
     if (n.kind == FLYX_NODE_GIVEN && n.arg1 == FLYX_GIVEN_TREE) p->tree = true;
     if (n.kind == FLYX_NODE_RUN && b) {
       if (const auto* a = std::get_if<AttnBlock>(b)) {
@@ -1941,20 +1886,19 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       }
     }
     if (n.kind == FLYX_NODE_DRAFT && n.arg1 == FLYX_DRAFT_TREE) {
-      // The DFlash2 block's candidates make a tree (ops/draft/ref.h), DV's selector its own (its tree's T at
-      // most); MTP drafts one token a step, DSpine and DFlash (one candidate a row) chains.
-      const auto* v = std::get_if<DvBlock>(b);
+      // The DFlash2 block's candidates make a tree (ops/draft/ref.h); MTP drafts one token a step, DSpine and DFlash
+      // (one candidate a row) chains.
       const auto* f = std::get_if<DFlashBlock>(b);
       const DrafterTraits* t = drafter_of(*b);
       const bool eagle = t && t->kind == DrafterKind::kEagle4;
-      if (!v && !(t && t->has_tree && (!f || f->sel_topk > 1)))
-        return fail("lower: only DFlash2's block (of more than one candidate a row), EAGLE-4 and DV draft trees");
+      if (!(t && t->has_tree && (!f || f->sel_topk > 1)))
+        return fail("lower: only DFlash2's block (of more than one candidate a row) and EAGLE-4 draft trees");
       // EAGLE-4's trees verify its chain of kEagleTrunk and branches beside it: of 15 drafts (narrower ones are its
       // chain with a branch or none, which its chains price better)
       if (eagle && prog->width < FLYX_MAX_ROWS - 1)
         return fail("lower: EAGLE-4 drafts trees of " + std::to_string(FLYX_MAX_ROWS - 1) + " drafts");
       p->tree = p->drafted_tree = p->has_draft = true;
-      most = v ? max_drafts(*b) : FLYX_MAX_ROWS - 1;
+      most = FLYX_MAX_ROWS - 1;
     } else if (n.kind == FLYX_NODE_DRAFT) {
       if (n.arg1 != 0) return fail("lower: unknown draft node option " + std::to_string(n.arg1));
       p->has_draft = true;

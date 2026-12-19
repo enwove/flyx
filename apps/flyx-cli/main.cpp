@@ -87,7 +87,7 @@ struct Args {
   SamplingParams sampling;  // greedy unless --temperature
 };
 
-// A prompt set's answers get as many tokens as bifill-dv's GSM8K runs gave theirs (the references DV is held to).
+// The most tokens a prompt set's answers get.
 constexpr int kPromptSetMaxNew = 512;
 
 // The usage: asked for (--help) it goes to stdout and the exit status is 0; printed for a command line that names
@@ -666,7 +666,7 @@ bool prompt_set_request(const ojson& j, const std::string& suffix, Request* rq, 
 // Whether a round's last token was one of its drafts.  A draft that is the target's choice and a stop token ends the
 // round with itself, and the ring counts it among the round's tokens but not its accepted drafts
 // (ops::accepted_drafts, ops::accept_tree), as it counts the target's own token after the drafts it accepted; other
-// counts (bifill-dv's: check_dv.py) take it for an accepted draft.  The last token was a draft when a child of the
+// counts take it for an accepted draft.  The last token was a draft when a child of the
 // last accepted draft (of the anchor when none was) carries it: siblings are distinct tokens, and a child that
 // carries the target's choice is taken unless it stops the reply.
 bool last_token_drafted(const flyx_round_result& r) {
@@ -687,7 +687,7 @@ bool last_token_drafted(const flyx_round_result& r) {
 // token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
 // the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was] (the
 // ring's, as `run --rounds` writes them; the round an index into the record's "rounds", -1 a lookup round), for
-// scoring the answers and counting rounds the way other implementations count theirs (tests/e2e/check_dv.py).  When
+// scoring the answers and counting rounds the way other implementations count theirs.  When
 // a prompt fails to run, the record still has the prompts before it, and the error.
 nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
   std::vector<std::string> round_names;
@@ -698,7 +698,6 @@ nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
                            {"max_new_tokens", max_new},
                            {"ctx", e.options().max_ctx},
                            {"drafter", e.drafter()},
-                           {"drafter_refused", e.refused()},
                            {"widths", e.widths()},
                            {"rounds", round_names},
                            {"round_ms", e.round_ms()},

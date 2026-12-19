@@ -232,7 +232,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     return build_assistant(tables_, file, companion, target, at);
   };
   std::vector<int> unclaimed;
-  drafters_reg_.scan(file, target, &hooks, /*has_dv=*/false, &unclaimed);
+  drafters_reg_.scan(file, target, &hooks, &unclaimed);
   if (!unclaimed.empty())
     return *err = "companion file " + std::to_string(unclaimed.front() + 1) +
                   ": holds no drafter a Gemma 4 model takes (its assistant, or none)",

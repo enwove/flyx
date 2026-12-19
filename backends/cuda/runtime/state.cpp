@@ -459,7 +459,6 @@ int max_drafts(const Block& drafter) {
   if (const auto* d = std::get_if<DFlashBlock>(&drafter))
     return d->dspine ? d->block - 1 : std::max(d->block, FLYX_MAX_ROWS) - 1;
   if (const auto* ds = std::get_if<DSparkBlock>(&drafter)) return ds->block - 1;
-  if (const auto* v = std::get_if<DvBlock>(&drafter)) return v->tree_width;
   return drafter_paradigm(drafter) == DrafterParadigm::kStep ? FLYX_MAX_ROWS - 1 : 0;  // a step a draft
 }
 
@@ -735,8 +734,8 @@ const char* layer_major_refusal(const flyx_model_desc& d) {
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
     if ((b.kind == FLYX_BLOCK_MTP && !b.mtp.has_hc) || b.kind == FLYX_BLOCK_KV_SHARED_MTP ||
-        b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_DV)
-      return "an MTP, EAGLE-4 or DV drafter";
+        b.kind == FLYX_BLOCK_EAGLE4)
+      return "an MTP or EAGLE-4 drafter";
     // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
     // at a time.
     if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";
@@ -3624,7 +3623,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
     } else {
       const bool linear_demand =
-          (k.layers == 1 && positions == s->cap && !b.swa_ring && !b.ring && !qsa && s->dv.s0 < 0);
+          (k.layers == 1 && positions == s->cap && !b.swa_ring && !b.ring && !qsa);
       const size_t plane_row = size_t(k.nkv) * size_t(k.hd) * elem;
       if (linear_demand) {
         b.k = alloc_demand_dev(plane_row, positions, /*group=*/1, /*pad_slots=*/0, /*zero_on_grow=*/false,
@@ -3659,7 +3658,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
     } else if (k.fp8) {
       const bool linear_demand =
-          (k.layers == 1 && positions == s->cap && !b.swa_ring && !b.ring && !qsa && s->dv.s0 < 0);
+          (k.layers == 1 && positions == s->cap && !b.swa_ring && !b.ring && !qsa);
       if (linear_demand) {
         b.ks = static_cast<float*>(alloc_demand_dev(size_t(k.nkv) * sizeof(float), positions, /*group=*/1,
                                                     /*pad_slots=*/0, /*zero_on_grow=*/false, "linear kv K scales"));
@@ -4060,60 +4059,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   if (s->dry) s->dry_host_bytes = size_add(s->dry_host_bytes, size_mul(FLYX_CHECKPOINTS, s->ckp_slot_bytes));
 }
 
-#if FLYX_ENABLE_DV
-// DV's canvas, what its pass leaves, the round's selector table and the canvas pass's rows (flyx_seq::DvRows), for
-// a canvas of v.slots slots: in s->alloc's memory, so seq_bytes counts them.
-void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
-  const RowNeeds& n = m->need;
-  const size_t N = size_t(v.slots), H = size_t(v.hidden), R = size_t(v.sel_rank), K = size_t(kDvTop);
-  flyx_seq::DvRows& d = s->dv;
-  DvCanvas& c = d.canvas;
-  c.cv = s->alloc<int>(N);
-  c.z = s->alloc<float>(N * H);
-  c.cand = s->alloc<int>(N * K);
-  c.logp = s->alloc<float>(N * K);
-  c.cov = s->alloc<float>(N);
-  c.live = s->alloc<int>(N);
-  c.hid = s->alloc<float>(N * R);
-  c.next_start = s->alloc<int>(1);
-  DvStats& st = d.stats;
-  st.ids = s->alloc<int>(N * K);
-  st.p = s->alloc<float>(N * K);
-  st.lse = s->alloc<float>(N);
-  st.mass = s->alloc<float>(N);
-  st.zn = s->alloc<float>(N * H);
-  st.hid = s->alloc<float>(N * R);
-  st.part_i = s->alloc<int>(N * kDvParts * K);
-  st.part_v = s->alloc<float>(N * kDvParts * K);
-  d.table = s->alloc<float>(std::max<size_t>(N - 1, 1) * K * K);  // a tree reaches slots - 1 slots at most
-  // The pass's rows: the target's attention and MLP blocks' widths (RowNeeds), each linear's adapter product (q|k|v's
-  // three side by side the widest), the residual context's [u | g], the head's logits, the attention's partials.
-  int rank = 0, nh = 0, hd = 0;
-  for (int j = 0; j < v.n_layers; ++j) {
-    const DvLayer& l = block<DvLayer>(m, v.first_layer + j);
-    const AttnBlock& a = block<AttnBlock>(m, l.attn);
-    rank = std::max(rank, l.rank);
-    nh = std::max(nh, a.nh);
-    hd = std::max(hd, a.hd);
-  }
-  d.ld_lora = 3 * rank;
-  d.splits = kAttnCoresSplits;  // the float32 kernels' most: a canvas row takes no others (attention_split)
-  d.x = s->alloc<float>(N * H);
-  d.h = s->alloc<float>(N * H);
-  d.proj = s->alloc<float>(N * size_t(n.proj));
-  d.act = s->alloc<float>(N * size_t(n.act));
-  d.q = s->alloc<float>(N * size_t(n.q));
-  d.lora = s->alloc<float>(N * size_t(d.ld_lora));
-  d.lora16 = s->alloc<bf16>(N * size_t(d.ld_lora));
-  d.ug = s->alloc<float>(N * 2 * H);
-  d.logits = s->alloc<float>(N * size_t(v.vocab));
-  d.part = s->alloc<float>(attention_partial_floats(v.slots, nh, hd, d.splits));
-  // The GEMM inputs of `slots` rows (prefill's kernels past 16 rows); K up to the adapters' rank too.
-  const int k_max = std::max(n.k_max, (rank + 63) / 64 * 64);
-  const size_t bytes = scratch_bytes(v.slots, k_max, n.q8, false);
-  d.scratch = scratch_carve(s->alloc<unsigned char>(bytes), bytes, v.slots, k_max, n.q8, false);
-}
-#endif
 
 static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   const int k = m->cpu_execution ? m->cpu_execution->max_k() : 0;
@@ -4148,15 +4093,10 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const int dflash_at = m->drafters.dflash_block(), dspark_at = m->drafters.block_of(DrafterKind::kDSpark);
   const DFlashBlock* d = dflash_at >= 0 ? &block<DFlashBlock>(m, dflash_at) : nullptr;
   const DSparkBlock* ds = dspark_at >= 0 ? &block<DSparkBlock>(m, dspark_at) : nullptr;
-  const DvBlock* dv = FLYX_ENABLE_DV && m->dv_block >= 0 ? &block<DvBlock>(m, m->dv_block) : nullptr;
   s->m = m;
   s->max_ctx = max_ctx;
   // past the context: a round's rows, and EAGLE-4's tree nodes (P->position - 1 + node, eagle4_draft_tree)
   s->cap = max_ctx + std::max({2 * FLYX_MAX_ROWS, m->wide_rows, m->drafters.tree_slots()});
-  if (dv) {  // DV's canvas K/V: scratch slots past every position a round writes
-    s->dv.s0 = s->cap;
-    s->cap += dv->slots;
-  }
   // A layer-major pass writes its rows to a ring a sub-pass at a time (LayerMajor): the rings hold a sub-pass's rows.
   s->pass_cap = prefill_rows;
   s->rows_cap = sub_rows ? std::min(prefill_rows, std::max(sub_rows, FLYX_MAX_ROWS)) : prefill_rows;
@@ -4175,8 +4115,6 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       create_side(&s->gather_side);
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
     }
-    if (dv) CK(create_stream_flags(&s->dv.body, cudaStreamNonBlocking));
-    s->dv.skip_noop = m->opt.dv_conditional;
     for (auto& e : s->ev) CK(create_event_flags(&e, cudaEventDisableTiming));
     CK(create_event_flags(&s->idle_ev, cudaEventDisableTiming));
     CK(create_event_flags(&s->ready_ev, cudaEventDisableTiming));
@@ -4425,10 +4363,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->draft_margin = s->alloc<float>(FLYX_MAX_ROWS);
   s->stop_dev = s->alloc<flyx_stop_policy>(1);
   s->stop_state = s->alloc<DevStopState>(1);
-#if FLYX_ENABLE_DV
-  if (dv) alloc_dv(m, *dv, s);
-#endif
-  if (!s->dry) set_params(s, 0, 0, 0);  // the device arena is already zeroed on s->st; DV's canvas: none to follow
+  if (!s->dry) set_params(s, 0, 0, 0);  // the device arena is already zeroed on s->st
 }
 
 void seq_free(flyx_seq* s) {

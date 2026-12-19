@@ -1678,41 +1678,6 @@ void flyx_seq::stage_after(const KvBuf& kb, cudaStream_t s) {
   ++stage_next;
 }
 
-void flyx_seq::stage_text(const KvBuf& kb, cudaStream_t s) {
-  if (!kb.vk) return;
-  // After every attention of the round's order: no copy of the stage stream still writes a staging.
-  if (stage_on && stage_next < stage_order.size())
-    throw std::logic_error("cuda: the text staged for a pass before the round's attentions are done");
-  // The whole text and the canvas's slots past it (DvRows::s0) go through the staging: one as large as the host part.
-  // Strata attention's stagings of a fixed size hold fewer, but DV's trees never read through them
-  // (the engine reads every position for trees).
-  if (stage_window > 0) throw std::logic_error("cuda: DV's canvas pass over stagings of a fixed size (strata's)");
-  if (kb.pageable) {
-    const int h0 = kb.device_positions;
-    const int h1 = std::min(kb.staged_cap(), position);
-    if (h1 > h0) {
-      const size_t n = size_t(h1 - h0);
-      CK(cudaMemcpyAsync(static_cast<uint8_t*>(kb.vk) + size_t(h0) * kb.row, kb.k_page, n * kb.row,
-                         cudaMemcpyHostToDevice, s));
-      CK(cudaMemcpyAsync(static_cast<uint8_t*>(kb.vv) + size_t(h0) * kb.row, kb.v_page, n * kb.row,
-                         cudaMemcpyHostToDevice, s));
-      if (kb.ks_page) {
-        const size_t sb = n * size_t(kb.nkv) * sizeof(float);
-        CK(cudaMemcpyAsync(kb.vks, kb.ks_page, sb, cudaMemcpyHostToDevice, s));
-        CK(cudaMemcpyAsync(kb.vvs, kb.vs_page, sb, cudaMemcpyHostToDevice, s));
-      }
-    }
-    KvStageScales sc;
-    if (kb.ks_page)
-      sc = {kb.ks, kb.vs, kb.scales_from(kb.vks, kb.device_positions), kb.scales_from(kb.vvs, kb.device_positions),
-            kb.nkv};
-    kv_stage_ring(kb.k, kb.vk, kb.v, kb.vv, kb.row, kb.device_positions, kb.page_ring_base, kb.page_ring,
-                  std::max(kb.device_positions, position), kb.staged_cap(), P, 0, 0, kStageAll, kStageBlocksAll, s, sc);
-    return;
-  }
-  kb.stage(P, 0, 0, kStageAll, kStageBlocksAll, s);
-}
-
 void flyx_seq::stage_end(cudaStream_t s) {
   if (!stage_on) return;
   stage_on = false;

@@ -744,7 +744,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   };
 
   std::vector<int> unclaimed;
-  drafters_reg_.scan(file, target, &mtp_hooks, /*has_dv=*/false, &unclaimed);
+  drafters_reg_.scan(file, target, &mtp_hooks, &unclaimed);
 
   vision::Qwen3VlConfig vision_cfg{};
   for (int i : unclaimed) {

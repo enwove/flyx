@@ -396,9 +396,6 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
   p.seq_no = s->seq_no;
   p.rope_delta = s->rope_delta;
   CK(cudaMemcpyAsync(s->P, &p, offsetof(DevParams, oracle_len), cudaMemcpyHostToDevice, s->st));
-  // A rewind, restore or snapshot load: the canvas no longer follows the text (a prompt edited back to the position
-  // a slide left would draft from a canvas of text no longer there).
-  forget_canvas(s, s->st);
   s->position = position;
   s->kept_state = position > 0;
   s->round = round;
@@ -408,10 +405,6 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
     }
   }
   s->update_write_hi();
-}
-
-void forget_canvas(flyx_seq* s, cudaStream_t st) {
-  if (s->dv.canvas.next_start) CK(cudaMemsetAsync(s->dv.canvas.next_start, 0xff, sizeof(int), st));  // -1
 }
 
 // Empty recurrent state; the positional state (K/V caches, the hidden ring) needs no reset.
@@ -1971,20 +1964,12 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 // A flat round's graph (r: a round as it runs, at one width).
 GraphSize flat_round_graph_size(flyx_seq* s, const RoundPass& r) {
   if (!s->m->allows_graphs()) return {};
-  // As launch: a conditional canvas pass the driver refuses, or whose body it does not give, counted inline.
-  for (;;) {
-    Captured c;
-    const bool ok = capture_graph(s->st, [&] { forward(r.ps, r.prefix); copy_ring(s); }, &c.graph);
-    const GraphSize size = ok ? graph_size(c.graph, s->m->graph_prices) : GraphSize{};
-    if ((!ok || size.bodies_unknown) && s->dv.body && s->dv.skip_noop) {
-      s->dv.skip_noop = false;
-      continue;
-    }
-    if (!ok) return {};
-    load_graph_kernels(c.graph);  // its kernels' modules load with the model, not in the first request's rounds
-    say_graph(s->m, "counted round", r.ps.rows, r.key.second, size);
-    return size;
-  }
+  Captured c;
+  if (!capture_graph(s->st, [&] { forward(r.ps, r.prefix); copy_ring(s); }, &c.graph)) return {};
+  const GraphSize size = graph_size(c.graph, s->m->graph_prices);
+  load_graph_kernels(c.graph);  // its kernels' modules load with the model, not in the first request's rounds
+  say_graph(s->m, "counted round", r.ps.rows, r.key.second, size);
+  return size;
 }
 
 }  // namespace
@@ -2082,7 +2067,7 @@ void prewarm_round_graphs(flyx_seq* s) {
         }, &c.graph);
         if (captured) size = graph_size(c.graph, m->graph_prices);
       }
-      if (!captured || (size.bodies_unknown && s->dv.body && s->dv.skip_noop)) continue;
+      if (!captured) continue;
       plan_counted(m, p, size.bytes);
       if (!make_graph_room(s, size.bytes)) continue;
       cudaGraphExec_t exec = nullptr;
@@ -2246,67 +2231,57 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     // the place of are by then ones the session ran lately, or not.
     if (it == s->graph.end() && !page_exact && s->graphs && s->m->allows_graphs() && s->seq_no >= s->graph_retry) {
       cudaGraphExec_t exec = nullptr;
-      // A driver that refuses DV's conditional canvas pass (dv_context_unless_noop), in the capture or the
-      // instantiation, or does not give its body to count (graph_size), gets the round with the pass inline.
       const auto capture_started = std::chrono::steady_clock::now();
       r.ps.direct_expert_epoch = &direct_expert_epoch;
-      for (bool again = true; again;) {
-        again = false;
-        bool failed = false;
-        Captured c;
-        GraphSize size{};
-        bool captured = false;
-        // CUDA forbids host nodes (cudaLaunchHostFunc, used by pageable K/V gathers) inside conditional IF graph
-        // bodies: an adaptive round that cannot stop on the device (launched as that changed) runs whole, captured as
-        // any round.
-        const bool use_cond = device_stops;
+      bool failed = false;
+      Captured c;
+      GraphSize size{};
+      bool captured = false;
+      // CUDA forbids host nodes (cudaLaunchHostFunc, used by pageable K/V gathers) inside conditional IF graph
+      // bodies: an adaptive round that cannot stop on the device (launched as that changed) runs whole, captured as
+      // any round.
+      const bool use_cond = device_stops;
 #if CUDART_VERSION >= 12040
-        if (use_cond) {
-          captured = adaptive_graph::capture(p, s, r, &c.graph, &size);
-        } else
+      if (use_cond) {
+        captured = adaptive_graph::capture(p, s, r, &c.graph, &size);
+      } else
 #endif
-        {
-          captured = capture_graph(s->st, record, &c.graph);
-          if (captured) size = graph_size(c.graph, s->m->graph_prices);
-        }
-        if (!captured || (size.bodies_unknown && s->dv.body && s->dv.skip_noop)) {
-          failed = true;
+      {
+        captured = capture_graph(s->st, record, &c.graph);
+        if (captured) size = graph_size(c.graph, s->m->graph_prices);
+      }
+      if (!captured) {
+        failed = true;
+      } else {
+        plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes);  // the plan's first graph: its count
+        if (!make_graph_room(s, size.bytes)) {
+          s->graph_retry = s->seq_no + kGraphRecent;
+          if (s->m->verbose && !s->graph_short)
+            std::fprintf(stderr, "flyx-cuda: a round without its graph: %.2f MiB needed, %.2f of the session's "
+                                 "%.2f held by graphs it ran lately\n", size.bytes / 1048576.0,
+                         double(s->graph_held) / 1048576.0, graph_keep(*s) / 1048576.0);
+          s->graph_short = true;
+        } else if (instantiate(c, &exec)) {
+          it = s->graph
+                   .emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen, direct_expert_epoch,
+                                                      s->restart_gen})
+                   .first;
+          s->graph_held += size.bytes;
+          note_graph(s, size);
+          say_graph(s->m, use_cond ? "adaptive round" : "round", ps.rows, key.second, size);
         } else {
-          plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes);  // the plan's first graph: its count
-          if (!make_graph_room(s, size.bytes)) {
-            s->graph_retry = s->seq_no + kGraphRecent;
-            if (s->m->verbose && !s->graph_short)
-              std::fprintf(stderr, "flyx-cuda: a round without its graph: %.2f MiB needed, %.2f of the session's "
-                                   "%.2f held by graphs it ran lately\n", size.bytes / 1048576.0,
-                           double(s->graph_held) / 1048576.0, graph_keep(*s) / 1048576.0);
-            s->graph_short = true;
-          } else if (instantiate(c, &exec)) {
-            it = s->graph
-                     .emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen, direct_expert_epoch,
-                                                        s->restart_gen})
-                     .first;
-            s->graph_held += size.bytes;
-            note_graph(s, size);
-            say_graph(s->m, use_cond ? "adaptive round" : "round", ps.rows, key.second, size);
-          } else {
-            failed = true;
-          }
+          failed = true;
         }
-        if (failed && s->dv.body && s->dv.skip_noop) {
-          again = true;
-          s->dv.skip_noop = false;
-          if (s->m->verbose)
-            std::fprintf(stderr, "flyx-cuda: a round graph with a conditional canvas pass failed: the pass inline\n");
-        } else if (failed && use_cond) {
-          // This round eagerly and whole (below); seq_stops_on_device says 0 from here, so the core's next rounds
-          // are fixed widths.
-          s->stop_graph_failed = true;
-          if (s->m->verbose)
-            std::fprintf(stderr, "flyx-cuda: adaptive graph capture failed, running fixed widths in its place\n");
-        } else if (failed) {
-          s->graphs = false;
-          if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
-        }
+      }
+      if (failed && use_cond) {
+        // This round eagerly and whole (below); seq_stops_on_device says 0 from here, so the core's next rounds
+        // are fixed widths.
+        s->stop_graph_failed = true;
+        if (s->m->verbose)
+          std::fprintf(stderr, "flyx-cuda: adaptive graph capture failed, running fixed widths in its place\n");
+      } else if (failed) {
+        s->graphs = false;
+        if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
       }
       record_capture_time(capture_started);
     }
@@ -2563,22 +2538,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         cudaGraphExec_t exec = nullptr;
         std::vector<flyx_seq*> members;
         for (int i = 0; i < n; ++i) members.push_back(seqs[ord[i]]);
-        // DV's canvas passes inline in every member's rounds from now on (as launch does for one sequence): where a
-        // conditional one was refused or its body not given, before the batches give up their graphs.
-        auto inline_canvas = [&] {
-          bool any = false;
-          for (flyx_seq* q : members)
-            if (q->dv.body && q->dv.skip_noop) q->dv.skip_noop = false, any = true;
-          return any;
-        };
-        bool ok = capture_graph(B.st, record, &c.graph);
-        GraphSize size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
-        if ((!ok || size.bodies_unknown) && inline_canvas()) {
-          if (c.graph) cudaGraphDestroy(c.graph);
-          c.graph = nullptr;
-          ok = capture_graph(B.st, record, &c.graph);
-          size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
-        }
+        const bool ok = capture_graph(B.st, record, &c.graph);
+        const GraphSize size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         // A share of what it takes in each sequence's room for graphs; no room: this batch without
         // (it comes kGraphWarmHits times more before the next capture).
         const size_t share = (size.bytes + size_t(n) - 1) / size_t(n);
@@ -2598,8 +2559,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
             note_graph(s, size);
           }
           say_graph(m, "batch round", rows, 0, size);
-        } else if ((!ok || room) && !inline_canvas()) {  // refused (no room: this batch without); a conditional
-          B.graphs_ok = false;                              // canvas pass: the next capture with it inline
+        } else if (!ok || room) {  // refused (no room: this batch without)
+          B.graphs_ok = false;
           if (m->verbose) std::fprintf(stderr, "flyx-cuda: batch graph capture failed, running batches eagerly\n");
         }
         m->graph_captures.fetch_add(1, std::memory_order_relaxed);
@@ -3670,7 +3631,6 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     }
     if (!hb) return 1;
     set_gen(s, sample);
-    forget_canvas(s, s->st);
     RowView rv = rows_of(s, nullptr);
     CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
     const int V = hb->vocab;

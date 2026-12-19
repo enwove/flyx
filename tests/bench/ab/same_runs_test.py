@@ -31,8 +31,8 @@ def record(n, three_fields=True, kv="16"):
         trace = [[1, 0, 0], [3, 2, 1]] if three_fields else [[1, 0], [3, 2]]
         prompts.append({"i": i, "prompt_ids": [1, 5 + i], "ids": ids, "trace": trace, "new_tokens": len(ids),
                         "decode_ms": 4.0})
-    return {"model": "m.flyx", "prompt_set": "p.jsonl", "suffix": "", "kv": kv, "ctx": 2048, "drafter": "dv",
-            "lookup": False, "eos_ids": [2], "max_new_tokens": 512, "rounds": ["dv tree 15"], "prompts": prompts}
+    return {"model": "m.flyx", "prompt_set": "p.jsonl", "suffix": "", "kv": kv, "ctx": 2048, "drafter": "dflash2",
+            "lookup": False, "eos_ids": [2], "max_new_tokens": 512, "rounds": ["dflash2 tree 15"], "prompts": prompts}
 
 
 def run(new, old, *flags):

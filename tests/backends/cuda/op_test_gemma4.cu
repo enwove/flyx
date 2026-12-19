@@ -132,7 +132,7 @@ void prep_case(bool global) {
   KvRef kv{k16, v16, nullptr, nullptr};
   if (!global) rope_register(theta, hd);
   attn_prep(d_qkv, ld, 0, k_off, v_off, d_qw, d_kw, 0.f, float(eps), theta, hd, nh, nkv, hd, R, dP, kPosPosition,
-            false, d_q, kv, 0, 0, nullptr, 0, CanvasKeys{}, MRoPE{}, nullptr, nullptr, float(eps), d_inv);
+            false, d_q, kv, 0, 0, nullptr, 0, MRoPE{}, nullptr, nullptr, float(eps), d_inv);
   const std::string what = global ? "global layer (proportional rotary, v from k)" : "sliding layer";
   expect(what + ": q", down(d_q, want_q.size()), want_q, 2e-6);
   auto cache = [&](const kv16* c) {

@@ -5,8 +5,7 @@ name: CUDA compile
 # the microbenchmarks), so that a change that breaks its build shows on the pull request and not later on a
 # maintainer's machine.  On a pull request only when it changes what that build compiles or how it is configured:
 # the backend, the ops and microbenchmarks, the op tests, the interfaces and headers the backend includes
-# (AGENTS.md's layering), the tables generated into it, the CMake files.  Every night from nightly.yml, with DV's
-# tests registered too (preset dev-full).
+# (AGENTS.md's layering), the tables generated into it, the CMake files.  Every night from nightly.yml.
 on:
   pull_request:
     paths:
@@ -23,11 +22,6 @@ on:
       - ".github/workflows/cuda-compile.yml"
       - "tools/ci/cuda-compile.sh"
   workflow_call:
-    inputs:
-      full:
-        description: "configure preset dev-full (DV's tests registered too) instead of dev"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -94,10 +88,10 @@ jobs:
           ln -sfn libcudart.so.13 "$CU/lib/libcudart.so"   # CMake looks for the unversioned name
           echo "CUDACXX=$CU/bin/nvcc" >> "$GITHUB_ENV"
 
-      - name: Compile (${{ inputs.full && 'dev-full' || 'dev' }} preset, FLYX_CUDA_ARCHS=120-real)
+      - name: Compile (dev preset, FLYX_CUDA_ARCHS=120-real)
         run: |
           ccache --zero-stats
-          bash tools/ci/cuda-compile.sh ${{ inputs.full && 'dev-full' || 'dev' }}
+          bash tools/ci/cuda-compile.sh dev
 
       - name: Compiler cache statistics
         if: always()

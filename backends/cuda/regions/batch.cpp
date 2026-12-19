@@ -104,7 +104,7 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
     float* q = v.b.qbuf + size_t(bp.first[i]) * w;
     attn_prep(proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
               a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, ps.rows, s->P, kPosPosition, false, q, kb.ref(), st, 0,
-              nullptr, 0, CanvasKeys{}, a.mrope());
+              nullptr, 0, a.mrope());
     if (ps.reads_cache(kb)) {
       s->stage_before(kb, 0, ps.rows, st);  // all its positions in host memory
       attention(q, kb.staged(), nh, nkv, hd, ps.rows, true, 0, 1.f / std::sqrt(float(hd)), s->P,
@@ -390,7 +390,7 @@ void mtp_context_rows(const BatchPass& bp, const MtpBlock& b, bool fused) {
     const KvBuf& kv = ps.s->kv[size_t(a.kv)];
     attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
               a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, ps.rows, ps.s->P, kPosStart, true, rv.b.qbuf, kv.ref(), st,
-              -1, nullptr, 0, CanvasKeys{}, a.mrope());
+              -1, nullptr, 0, a.mrope());
   }
 }
 
@@ -545,8 +545,8 @@ void run_batch(const BatchPass& bp) {
       continue;
     }
     // Share MTP's (but an MTP layer's on hyper-connection streams) and DFlash2's context GEMMs across all batch rows;
-    // the other drafters' contexts (DV's canvas pass, a warm-up's: its trees run alone; DSpark's per-layer K/V +
-    // Markov context update; HC MTP's; EAGLE-4's; Gemma 4's assistant's) run a sequence at a time below.
+    // the other drafters' contexts (DSpark's per-layer K/V + Markov context update; HC MTP's; EAGLE-4's; Gemma 4's
+    // assistant's) run a sequence at a time below.
     if (n.kind == FLYX_NODE_CONTEXT) {
       if (const auto* t = std::get_if<MtpBlock>(b); t && !t->has_hc) {
         mtp_context_rows(bp, *t, fused);
@@ -557,7 +557,7 @@ void run_batch(const BatchPass& bp) {
         continue;
       }
     }
-    // Accept, commit, DV's canvas pass: each sequence's own, by its own plan's node (accept takes its width).
+    // Accept, commit: each sequence's own, by its own plan's node (accept takes its width).
     for (size_t i = 0; i < bp.seq.size(); ++i) {
       Pass ps = bp.seq[i];
       ps.draft_conf = has_conf[i];

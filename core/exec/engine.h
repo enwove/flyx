@@ -66,11 +66,9 @@ struct EngineOptions {
   std::string backend;       // empty = auto
   std::string backend_dir;   // empty = next to the executable
   bool speculative = true;
-  // interfaces::kDrafterModes ("mtp" | "dflash2" | "dflash" | "dspark" | "dspine" | "eagle4" | "dv" | "all" |
-  // "none") | empty = the drafter files' drafters and the model file's MTP layer, else its block drafter
-  // (models/model.h: choose_drafters); its DV drafter only when named ("dv", "all").  With several, the drafter is
-  // chosen every round; DV is never beside another drafter, its rounds chosen against plain decoding's and lookup's
-  // every round (docs/design/dv.md).
+  // interfaces::kDrafterModes ("mtp" | "dflash2" | "dflash" | "dspark" | "dspine" | "eagle4" | "all" | "none") |
+  // empty = the drafter files' drafters and the model file's MTP layer, else its block drafter (models/model.h:
+  // choose_drafters).  With several, the drafter is chosen every round.
   std::string drafter;
   // The most tokens a reply takes where its request names no limit (serve --max-tokens); 0: the model file's own
   // (ModelFile::max_new_tokens), else up to the end of the context, as other servers do.
@@ -329,23 +327,18 @@ class Engine {
     return true;
   }
   const interfaces::Model& model() const { return *model_; }
-  // The drafters in use ("mtp+dflash2", "none"): the model's, but one whose rounds the backend runs at no width (DV on
-  // a backend without its kernels: refused() says why).
+  // The drafters in use ("mtp+dflash2", "none").
   const char* drafter() const { return drafter_.c_str(); }
   // Effective drafter weight precision ("nvfp4", "q8", "exact"; empty when no neural drafter is active).
   const std::string& draft_weights() const { return active_draft_weights_; }
   // Automatic VRAM-saving adjustments applied during load() (empty when requested settings fit as-is).
-  // Widths of a drafter the backend did not lower, each with why ("dv 31: ..."); empty: none.
-  const std::string& refused() const { return plans_.refused; }
   const EngineOptions& options() const { return opt_; }
   int width() const { return plans_.widest(); }  // the widest round
   // The rounds to choose from: round i verifies widths()[i] drafts of drafter round_drafters()[i] (-1: none), as a
   // tree when round_trees()[i], and costs round_ms()[i] at a context of round_ms_at() tokens and
-  // round_ms_per_token()[i] more for every token past it (from a second timing at round_ms_again_at() tokens where a
-  // drafter's state follows its own rounds only; 0 otherwise, a round costing the same at any context); round_name(i)
-  // says so ("mtp 3", "0", "dflash2 tree 11", "dv tree 31", "dv warm-up": a round of no drafts of a drafter,
-  // Model::restarts).  round_trunks()[i]: a tree's trunk, the drafter's chain its first drafts are (its widest chain's
-  // width); 0 for a chain; -1 for a tree without one (a drafter that drafts nothing but trees: SpecController).
+  // round_ms_per_token()[i] more for every token past it (0 at load, a round costing the same at any context: RoundCosts
+  // learns more); round_name(i) says so ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's trunk, the
+  // drafter's chain its first drafts are (its widest chain's width); 0 for a chain.
   const std::vector<int>& widths() const { return plans_.widths; }
   const std::vector<int>& round_drafters() const { return plans_.drafters; }
   const std::vector<bool>& round_trees() const { return plans_.drafter_trees; }
@@ -353,9 +346,8 @@ class Engine {
   const std::vector<double>& round_ms() const { return round_ms_; }
   const std::vector<double>& round_ms_per_token() const { return round_ms_per_token_; }
   int round_ms_at() const { return round_ms_at_; }
-  int round_ms_again_at() const { return round_ms_again_at_; }
-  // What the trees without a trunk of this engine's sessions gave a round: the means every reply's estimate of them
-  // starts from (a session's first reply's too); and the engine's credit for probing DV (SharedTokens, SpecController).
+  // What this engine's sessions' trees gave a round beyond their trunks, and their lookup rounds' acceptance: the
+  // means every reply's estimate of them starts from (a session's first reply's too; SharedTokens, SpecController).
   SharedTokens* round_tokens() const { return &round_tokens_; }
   // What the rounds and the lookup rounds cost at a context, learned from the rounds this engine's sessions read
   // (RoundCosts: round_ms() and lookup_ms() their start); null where EngineOptions::learn_costs is off, or with one
@@ -716,7 +708,7 @@ class Engine {
   mutable std::mutex generations_mu_;               // a generation's beginning and end, while_sole_generation
   mutable std::atomic<int> generations_{0};         // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
-  int round_ms_at_ = 0, round_ms_again_at_ = 0;
+  int round_ms_at_ = 0;
   void clear_model_placement() {
     resource_plan_bm_ = nullptr;
     active_resource_phase_ = -1;

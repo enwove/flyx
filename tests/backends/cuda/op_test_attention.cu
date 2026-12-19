@@ -1952,7 +1952,7 @@ void test_pageable_kv_ops() {
         sw.last = false;
         swap_state();
         attention_split(dq, full, nh, nkv, hd, rows, true, 0, scale, P, dgate, nh * hd, dgot, nh * hd, part, splits, L,
-                        0, 0, nullptr, {}, sw);
+                        0, 0, nullptr, sw);
         sw.first = false;
         const int nwin = (end - from + win_len - 1) / win_len;
         for (int wi = 0; wi < nwin; ++wi) {
@@ -1975,7 +1975,7 @@ void test_pageable_kv_ops() {
           sw.last = (wi + 1 == nwin);
           swap_state();
           attention_split(dq, wkv, nh, nkv, hd, rows, true, 0, scale, P, dgate, nh * hd, dgot, nh * hd, part, splits, L,
-                          0, 0, nullptr, {}, sw);
+                          0, 0, nullptr, sw);
         }
         CK(cudaMemcpy(got_bits.data(), dgot, got_bits.size() * sizeof(float), cudaMemcpyDeviceToHost));
         const bool ok_sw = (got_bits == ref_bits);

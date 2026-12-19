@@ -5,24 +5,21 @@ test of it. The GPU suite runs on a maintainer's machine (`tools/ci/gpu.sh`, bel
 
 | Workflow | Check | When | What |
 |---|---|---|---|
-| [`ci.yml`](../../.github/workflows/ci.yml) | `cpu` | every pull request, every push to `main` | `tools/ci/cpu.sh`: the `cpu` preset's build and every test but DV's (`ctest --preset cpu`), the static checks |
-| [`cpu-full.yml`](../../.github/workflows/cpu-full.yml) | `cpu-dv` | a pull request that changes DV's code (AGENTS.md gate 3's paths) | `tools/ci/cpu.sh cpu-full -L '^dv$'`: DV's tests (`FLYX_TEST_DV`) |
+| [`ci.yml`](../../.github/workflows/ci.yml) | `cpu` | every pull request, every push to `main` | `tools/ci/cpu.sh`: the `cpu` preset's build and every test (`ctest --preset cpu`), the static checks |
 | [`cuda-compile.yml`](../../.github/workflows/cuda-compile.yml) | `cuda-compile` | a pull request that changes what the CUDA build compiles or how (its `paths`: `backends/cuda`, `ops`, `bench/microbench`, `tests/backends/cuda`, `core/interfaces`, `include`, `tools/codegen`, CMake files) | `tools/ci/cuda-compile.sh`: the `dev` preset with CUDA 13.0's `nvcc` from PyPI, `FLYX_CUDA_ARCHS=120-real`, compiled, nothing run |
-| [`nightly.yml`](../../.github/workflows/nightly.yml) | `cpu-full`, `cuda-compile`, `windows-cpu` | every night (18:17 UTC) on `main`; by hand (Actions, Nightly, Run workflow) | every test of `cpu-full`, DV's included; the CUDA build with `dev-full`; on Windows the `cpu-windows` build, its quick tier, then the rest |
+| [`nightly.yml`](../../.github/workflows/nightly.yml) | `cuda-compile`, `windows-cpu` | every night (18:17 UTC) on `main`; by hand (Actions, Nightly, Run workflow) | the CUDA build with `dev`; on Windows the `cpu-windows` build, its quick tier, then the rest |
 | [`release-smoke.yml`](../../.github/workflows/release-smoke.yml) | `checksums`, `linux`, `windows` | a release published; by hand with its tag | the release's assets as people download them, on machines without a GPU (below) |
 
-A pull request's `cpu-dv` and `cuda-compile` checks appear only when it touches their paths. A change to code DV
-shares with the rest (the round graphs, the kernels) runs no DV test on its pull request: gate 3 asks for DV's
-tests only when DV's own files change, and the nightly `cpu-full` is where DV breaking shows. The nightly
-`cuda-compile` uses `dev-full` to compile the DV kernels too.
+A pull request's `cuda-compile` check appears only when it touches its paths; the nightly `cuda-compile` compiles
+`main` whatever changed.
 
 ## Scripts
 
 | Script | Runs | Output in `logs/ci/` (gitignored) |
 |---|---|---|
-| `tools/ci/cpu.sh [cpu\|cpu-full] [ctest arguments]` | configure the preset, build (`cpu-full` is `cpu`'s build tree with DV's tests registered), `ctest --preset` it | `<preset>.log`, `ctest.xml` (JUnit) |
-| `tools/ci/cuda-compile.sh [dev\|dev-full]` | configure the preset into `$BUILD` (default `~/flyx-build-cuda-compile`) with `$CUDACXX` and `FLYX_CUDA_ARCHS` (default `120-real`), build, check that the CUDA backend, `cuda_op_test` and `cuda_bench` were built | `cuda-compile.log` |
-| `tools/ci/gpu.sh` (`FULL=1`: DV's tests too) | a maintainer's machine with an NVIDIA GPU and the converted models under `$MODELS` (`tools/quickstart.sh` provisions both): the `dev` preset's CUDA build, `ctest --preset gpu` (every test but DV's, after `gpu_preflight`; `FULL=1`: `dev-full` and `ctest --preset full`), the real-model check against `transformers`, the HTTP API suite, `flyx bench`. **No workflow runs it**: there is no GPU runner | `gpu.log`, `ctest.xml` (JUnit), `bench.txt` |
+| `tools/ci/cpu.sh [cpu] [ctest arguments]` | configure the preset, build, `ctest --preset` it | `<preset>.log`, `ctest.xml` (JUnit) |
+| `tools/ci/cuda-compile.sh [dev]` | configure the preset into `$BUILD` (default `~/flyx-build-cuda-compile`) with `$CUDACXX` and `FLYX_CUDA_ARCHS` (default `120-real`), build, check that the CUDA backend, `cuda_op_test` and `cuda_bench` were built | `cuda-compile.log` |
+| `tools/ci/gpu.sh` | a maintainer's machine with an NVIDIA GPU and the converted models under `$MODELS` (`tools/quickstart.sh` provisions both): the `dev` preset's CUDA build, `ctest --preset gpu` (every test, after `gpu_preflight`), the real-model check against `transformers`, the HTTP API suite, `flyx bench`. **No workflow runs it**: there is no GPU runner | `gpu.log`, `ctest.xml` (JUnit), `bench.txt` |
 | `tools/check_test_tiers.py JUNIT.xml... [--build DIR] [--warn-only]` | names every test labelled `quick` that took longer than 20 s in the reports (fixture setups such as `make_assets` apart); the nightly runs warn | |
 | `tools/ci/release_smoke.sh`, `tools/ci/release_smoke_windows.ps1`, `tools/ci/tiny_model.py`, `tools/ci/release_smoke_report.py` | the release smoke test's pieces (below) | |
 
@@ -40,12 +37,10 @@ it goes by a compiler file's time, and pip installs `nvcc` anew on every run. A 
 once it has started; a pull request's newer push cancels its older run.
 
 The tests' fixtures (`tests/e2e/make_tiny.py`) are made again only when what they are made from changed (the Python
-reference, the converter, the chat templates, the versions of the packages that build them). Each group, core's and
-DV's, has its own digest (`python tests/e2e/make_tiny.py --digest --group core|dv`) and stamp in the assets directory
-(`.inputs-core`, `.inputs-dv`). The `cpu` job caches the assets as `fixtures-core-<os>-<core digest>`; `cpu-full`
-as `fixtures-all-<os>-<core digest>-<dv digest>`, restoring either kind, and saves only when both stamps match. A
-stamp, not the cache's name, decides on every run what is made again, so a cache made from other inputs is made
-over, never trusted.
+reference, the converter, the chat templates, the versions of the packages that build them): their digest
+(`python tests/e2e/make_tiny.py --digest --group core`) and stamp in the assets directory (`.inputs-core`). The `cpu`
+job caches the assets as `fixtures-core-<os>-<core digest>`. A stamp, not the cache's name, decides on every run what
+is made again, so a cache made from other inputs is made over, never trusted.
 
 ## Release smoke test
 

@@ -290,7 +290,7 @@ void test_gemm_round() {
         std::printf("  %-4s one part, every configuration: the same bits run to run, %s\n", again ? "ok" : "FAIL",
                     tag.c_str());
         g_fail += !again;
-        // Weights on the same bf16 rows in one launch (gemm_draft, as DV's canvas pass groups them): each its own
+        // Weights on the same bf16 rows in one launch (gemm_draft): each its own
         // columns of the input, plain, accumulating and in bf16, the bits of each launched alone.
         Vec x2(size_t(n) * 2 * s.K);
         for (int r = 0; r < n; ++r)
@@ -331,10 +331,10 @@ void test_gemm_round() {
   }
 }
 
-// A drafting pass's GEMMs (DV's canvas) under every tuning table (the defaults and each GPU's): the K partition is
-// K's alone (gemm_draft_chunks) at every row count of 17..64, whatever the shape; and the weights gemm_draft takes in
-// one launch, of other shapes than the first (MiniCPM5-1B's canvas groups, which run in the first weight's tile and
-// unroll), each give the bits gemm() of a drafting pass gives it alone (what option fusion=0 runs): plain,
+// A drafting pass's GEMMs under every tuning table (the defaults and each GPU's): the K partition is K's alone
+// (gemm_draft_chunks) at every row count of 17..64, whatever the shape; and the weights gemm_draft takes in one launch,
+// of other shapes than the first (MiniCPM5-1B's layers with rank-256 adapters, which run in the first weight's tile
+// and unroll), each give the bits gemm() of a drafting pass gives it alone (what option fusion=0 runs): plain,
 // accumulating and rounded to bf16.
 void test_gemm_draft_tables() {
   std::printf("a drafting pass's GEMMs under every tuning table\n");
@@ -369,7 +369,7 @@ void test_gemm_draft_tables() {
                                [&](int t) { return !gemm_tuning_compiled_for(t, prop.major * 10 + prop.minor); }),
                 tunings.end());
 
-  // MiniCPM5-1B's canvas launches (layers.cpp, dv_context): a weight's out in float32, plain or accumulating, and an
+  // MiniCPM5-1B's layers with rank-256 adapters, grouped: a weight's out in float32, plain or accumulating, and an
   // adapter's a rounded to bf16; the adapters' b, each from its own columns of the rows.
   struct W { int N, x_col; bool acc, b16; };
   struct G { const char* what; int K, ldx; std::vector<W> w; };

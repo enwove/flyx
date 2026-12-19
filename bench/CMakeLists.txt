@@ -3,8 +3,7 @@
 #   microbench/  kernel timings (cuda_bench; the numbers behind the tuning tables)
 #   ab/          A/B runs of two builds or two option sets, alternating
 #   external/    other engines run the same way (llama.cpp)
-#   replay/      multi-turn agent sessions against an OpenAI-compatible server; the speculation controller's choices
-#                replayed on recorded rounds (dv_choice)
+#   replay/      multi-turn agent sessions against an OpenAI-compatible server
 #   trace/       kernel timelines of unchanged programs (CUPTI), and where a round's time goes
 #   tree/        what a round verifying a tree of drafts costs, by width and shape (tree_bench)
 add_executable(tree_bench tree/tree_bench.cpp)
@@ -19,26 +18,6 @@ target_precompile_headers(kld REUSE_FROM flyx_test_pch)
 add_executable(resource_report resource/resource_report.cpp)  # a model's resource manifest walked on the CPU (JSON)
 target_link_libraries(resource_report PRIVATE flyx_core)
 target_precompile_headers(resource_report REUSE_FROM flyx_test_pch)
-
-if(FLYX_ENABLE_DV)
-  # DV's rounds chosen by SpecController, replayed on pinned runs' rounds: core's controller, built with
-  # its public constants as variables the replay sets (replay/tunable_controller.cmake writes that copy).  Another
-  # revision's rule: FLYX_DV_CHOICE_SRC a folder holding its core/speculation/controller.{h,cpp}.
-  set(FLYX_DV_CHOICE_SRC ${PROJECT_SOURCE_DIR} CACHE PATH "the tree whose core/speculation/controller is replayed")
-  set(dv_choice_dir ${CMAKE_CURRENT_BINARY_DIR}/dv_choice)
-  add_custom_command(
-    OUTPUT ${dv_choice_dir}/core/speculation/controller.h ${dv_choice_dir}/core/speculation/controller.cpp
-           ${dv_choice_dir}/dv_choice_knobs.inc
-    COMMAND ${CMAKE_COMMAND} -DSRC=${FLYX_DV_CHOICE_SRC} -DOUT=${dv_choice_dir}
-            -P ${CMAKE_CURRENT_SOURCE_DIR}/replay/tunable_controller.cmake
-    DEPENDS ${FLYX_DV_CHOICE_SRC}/core/speculation/controller.h ${FLYX_DV_CHOICE_SRC}/core/speculation/controller.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/replay/tunable_controller.cmake
-    COMMENT "SpecController with its constants as variables, for dv_choice")
-  add_executable(dv_choice replay/dv_choice.cpp ${dv_choice_dir}/core/speculation/controller.cpp
-                           ${dv_choice_dir}/dv_choice_knobs.inc)
-  target_include_directories(dv_choice BEFORE PRIVATE ${dv_choice_dir})
-  target_include_directories(dv_choice PRIVATE ${PROJECT_SOURCE_DIR}/include)
-endif()
 
 if(TARGET flyx_cuda_kernels)
   add_executable(cuda_bench microbench/cuda_bench.cu microbench/mlp_persistent.cu microbench/tune.cu

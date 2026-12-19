@@ -23,7 +23,6 @@ namespace {
 // these traits plus target properties (verify_scales_with_width) rather than per-drafter branches.
 struct DrafterTraits {
   bool sequential;        // drafts one token per step; stopping early saves both draft and verify work
-  bool tree_only;         // drafts trees over a persistent canvas (DV)
   bool block;             // a parallel block drafter (models/drafters/registry.h)
   bool tapped;            // drafts from the target's taps in the registry's slot without being a block (EAGLE-4)
   bool trees_by_default;  // its trees beside its chains pay on attention-only targets (drafts_trees_by_default)
@@ -39,7 +38,6 @@ struct DrafterTraits {
   //   has.
   // - FLYX_STOP_BLOCK: a block drafted in one pass (DFlash2, DFlash, DSpine): the stop chooses how much of it to
   //   verify, none of it included (its first checkpoint 0).
-  // - FLYX_STOP_NONE: trees over a canvas (DV), no chain to stop.
   flyx_stop_mode stop;
 };
 
@@ -65,7 +63,6 @@ constexpr DrafterInfo kDrafters[] = {
       .trees_beside_recurrence = true,
       .widest_trees = true,
       .stop = FLYX_STOP_STEP}},
-    {Drafter::kDv, interfaces::DrafterMode::kDv, "DV", {.tree_only = true, .stop = FLYX_STOP_NONE}},
 };
 
 const DrafterInfo* info(Drafter d) {
@@ -113,16 +110,10 @@ bool drafts_trees_by_default(Drafter d, bool recurrent) {
 // - Parallel block drafters: {1, 2, 3, 5, 7} when target verify cost scales steeply with width (e.g. sparse MoE, where
 //   each draft row reads its own experts: one or two drafts often pay where three do not), {3, 7} on dense targets,
 //   plus FLYX_MAX_ROWS - 1 when its block stretches past max_drafts (DrafterReach::stretch).
-// - Tree-only drafters (DV): up to FLYX_MAX_WIDE_ROWS - 1 (plus 15 when wider).
 std::vector<int> Model::draft_widths(int d) const {
   const DrafterBlock& b = drafters_.at(size_t(d));
   if (b.max_drafts <= 0) return {};
   const DrafterTraits tr = drafter_traits(b.kind);
-  if (tr.tree_only) {
-    const int widest = std::min(FLYX_MAX_WIDE_ROWS - 1, b.max_drafts);
-    if (widest > FLYX_MAX_ROWS - 1) return {FLYX_MAX_ROWS - 1, widest};
-    return {widest};
-  }
   const int widest = b.stretch ? b.max_drafts : std::min(FLYX_MAX_ROWS - 1, b.max_drafts);
   const std::vector<int> ladder = tr.sequential                ? std::vector<int>{1, 3, 5, 7}
                                   : verify_scales_with_width_ ? std::vector<int>{1, 2, 3, 5, 7}
@@ -178,11 +169,7 @@ int Model::block_drafts(int d) const {
   return drafter_traits(b.kind).sequential ? std::min(FLYX_SEQUENTIAL_TRUNK, b.max_drafts) : b.max_drafts;
 }
 
-bool Model::drafts_trees(int d) const { return drafter_traits(drafters_.at(size_t(d)).kind).tree_only; }
-
 bool Model::widest_trees(int d) const { return drafter_traits(drafters_.at(size_t(d)).kind).widest_trees; }
-
-bool Model::restarts(int d) const { return drafter_traits(drafters_.at(size_t(d)).kind).tree_only; }
 
 std::vector<std::string> Model::drafter_fallbacks() const {
   std::vector<std::string> modes;
@@ -214,28 +201,22 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
   if (!interfaces::parse_drafter_mode(o.drafter, &mode))
     return *err = "unknown drafter '" + o.drafter + "' (" + interfaces::drafter_mode_words() + ")", false;
   if (!o.speculative || mode == interfaces::DrafterMode::kNone) return true;
-  bool mtp = false, block = false, dspark_gguf = false, dv = false;
+  bool mtp = false, block = false, dspark_gguf = false;
   const bool has_block = has.block != Drafter::kNone;
   switch (mode) {
     case interfaces::DrafterMode::kMtp:
       if (!has.mtp) return *err = "the model file has no MTP layer", false;
       mtp = true;
       break;
-    case interfaces::DrafterMode::kDv:
-      if (!FLYX_ENABLE_DV) return *err = "DV is disabled in this build (configure with -DFLYX_ENABLE_DV=ON)", false;
-      if (!has.dv) return *err = "the model file has no DV drafter", false;
-      dv = true;
-      break;
     case interfaces::DrafterMode::kAll:
       mtp = has.mtp;
       block = has_block;
       dspark_gguf = has.dspark_gguf;
-      dv = FLYX_ENABLE_DV && has.dv;
       break;
     case interfaces::DrafterMode::kAuto: {
       // Every drafter given in a file of its own; of the model file's own, the MTP layer if it has one, else its block
       // drafter (MTP was measured faster on the 4B than DFlash2, 462 against 341 tok/s: a file with both keeps it until
-      // choosing between them every round is measured there).  DV only when named (dv, all).
+      // choosing between them every round is measured there).
       const bool own_mtp = has.mtp && !has.mtp_beside, own_block = has_block && !has.block_beside;
       mtp = has.mtp_beside || own_mtp;
       block = has.block_beside || (own_block && !own_mtp);
@@ -261,13 +242,9 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
                   "(eagle4 or dspark)",
            false;
   if ((block && has.block == Drafter::kEagle4) || dspark_gguf) mtp = false;
-  // DV's canvas follows its own rounds only, and the controller weighs its warm-up against plain decoding's and
-  // lookup's rounds alone: no drafter beside it.
-  if (dv && (mtp || block || dspark_gguf)) return *err = "DV drafts alone: not beside another drafter", false;
   if (mtp) out->push_back(Drafter::kMtp);
   if (block) out->push_back(has.block);  // its drafter of the target's taps
   if (dspark_gguf) out->push_back(Drafter::kDSpark);
-  if (dv) out->push_back(Drafter::kDv);
   // The model file's own drafter of the target's taps where AUTO keeps its MTP layer instead: the load tries it where
   // the MTP layer does not fit (Model::drafter_fallbacks).
   if (passed_over && mode == interfaces::DrafterMode::kAuto && mtp && !block && has_block && !has.block_beside)

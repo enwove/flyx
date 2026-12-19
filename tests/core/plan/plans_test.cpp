@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Exercise the load's plan builder with a chain drafter and a tree-only drafter that needs a warm-up round.
-// Check refusal, narrower widths, optional plans and OOM propagation with a backend that only lowers programs.
+// Exercise the load's plan builder with a chain drafter.  Check refusal, optional plans and OOM propagation with a
+// backend that only lowers programs.
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -22,7 +22,6 @@ namespace {
 
 constexpr int kDrafterBlock = 7;
 bool g_takes_drafter = true;  // the backend lowers the drafter's DRAFT nodes
-bool g_takes_warm_up = true;  // ... and its CONTEXT node in a round of no drafts (its warm-up)
 std::vector<int> g_refuses;   // ... but not of these widths
 std::string g_why = "no rounds of this drafter here";
 int g_fail_rc = -1;
@@ -47,10 +46,6 @@ int lower(flyx_bmodel*, const flyx_program* p, flyx_plan** out) {
       if (!g_takes_drafter || std::count(g_refuses.begin(), g_refuses.end(), p->width))
         return g_error = g_why, g_fail_rc;
     }
-    if (p->nodes[i].kind == FLYX_NODE_CONTEXT && p->phase == FLYX_PHASE_ROUND && p->width == 0) {
-      block = p->nodes[i].block;  // a warm-up
-      if (!g_takes_drafter || !g_takes_warm_up) return g_error = g_why, g_fail_rc;
-    }
   }
   *out = new flyx_plan{p->width, block, tree};
   return 0;
@@ -73,41 +68,31 @@ flyx_backend_api fake_backend() {
   return api;
 }
 
-// A model with one drafter of widths {3, 7, 15}, or (sole) one that drafts trees of 15 (or of `widths`) and nothing
-// else between.
+// A model with one drafter of widths {3, 7, 15}.
 class FakeModel final : public interfaces::Model {
  public:
-  explicit FakeModel(bool sole, std::vector<int> widths = {15}) : sole_(sole), widths_(std::move(widths)) {}
   const flyx_model_desc& desc() const override { return desc_; }
   int drafters() const override { return 1; }
-  const char* drafter_name(int) const override { return sole_ ? "dv" : "mtp"; }
+  const char* drafter_name(int) const override { return "mtp"; }
   const char* drafter() const override { return drafter_name(0); }
-  std::vector<int> draft_widths(int) const override {
-    return sole_ ? widths_ : std::vector<int>{3, 7, 15};
-  }
-  std::vector<int> adaptive_checkpoints(int) const override { return sole_ ? std::vector<int>{} : std::vector<int>{3, 7}; }
-  flyx_stop_mode stop_mode(int) const override { return sole_ ? FLYX_STOP_NONE : FLYX_STOP_STEP; }
+  std::vector<int> draft_widths(int) const override { return {3, 7, 15}; }
+  std::vector<int> adaptive_checkpoints(int) const override { return {3, 7}; }
+  flyx_stop_mode stop_mode(int) const override { return FLYX_STOP_STEP; }
   int trained_ctx() const override { return 0; }
-  int block_drafts(int) const override { return sole_ ? 0 : 15; }  // one pass: its widest chain; trees only: none
-  bool drafts_trees(int) const override { return sole_; }
-  bool restarts(int) const override { return sole_; }
+  int block_drafts(int) const override { return 15; }  // one pass: its widest chain
   bool kv_fp8_by_default() const override { return false; }
   std::vector<flyx_node> vision_program() const override { return {{FLYX_NODE_RUN, 0, 0, 0}}; }
   std::vector<flyx_node> prefill_program() const override { return {{FLYX_NODE_RUN, 0, 0, 0}}; }
   std::vector<flyx_node> round_program(int width, int d, bool given) const override {
     std::vector<flyx_node> p;
     if (given && width > 0) p.push_back({FLYX_NODE_GIVEN, -1, width, 0});
-    if (!given && width > 0 && d >= 0)
-      p.push_back({FLYX_NODE_DRAFT, kDrafterBlock, width, sole_ ? FLYX_DRAFT_TREE : 0});
+    if (!given && width > 0 && d >= 0) p.push_back({FLYX_NODE_DRAFT, kDrafterBlock, width, 0});
     p.push_back({FLYX_NODE_RUN, 0, 0, 0});
     p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
-    if (sole_ && !given && d >= 0) p.push_back({FLYX_NODE_CONTEXT, kDrafterBlock, 0, 0});
     return p;
   }
 
  private:
-  bool sole_;
-  std::vector<int> widths_;
   flyx_model_desc desc_{};
 };
 
@@ -119,9 +104,8 @@ struct Built {
 
 Built build(const interfaces::Model& m, int fixed_width, bool given, bool draft_trees, bool takes,
             std::vector<int> refuses = {}, const std::string& why = "no rounds of this drafter here",
-            bool warm_up = true, int fail_rc = -1) {
+            int fail_rc = -1) {
   g_takes_drafter = takes;
-  g_takes_warm_up = warm_up;
   g_refuses = std::move(refuses);
   g_why = why;
   g_fail_rc = fail_rc;
@@ -142,7 +126,7 @@ std::string str(const std::vector<int>& v) {
 int main() {
   flyx::test::print_passes = true;
   const flyx_backend_api api = fake_backend();
-  const FakeModel dv(true), chain(false);
+  const FakeModel chain;
   {
     flyx_backend_api limited = api;
     limited.abi_version = FLYX_BACKEND_ABI_VERSION;
@@ -172,103 +156,17 @@ int main() {
     plan::free_plans(&api, &b.plans);
   }
   g_oom_plan = OptionalPlan::none;
-  const std::vector<int> kWarm = {0, 15, 0}, kWho = {-1, 0, 0};
-  {
-    Built b = build(dv, -1, true, true, true);
-    auto& p = b.plans;
-    check(b.ok && p.widths == kWarm && p.drafters == kWho && p.drafter_trees == std::vector<bool>{false, true, false} &&
-              p.rounds.size() == 3 && p.rounds[1]->tree == FLYX_DRAFT_TREE &&
-              p.rounds[1]->drafter_block == kDrafterBlock && p.rounds[2]->width == 0 &&
-              p.rounds[2]->drafter_block == kDrafterBlock && p.rounds[0]->drafter_block < 0,
-          "a tree drafter the backend runs: plain decoding, its tree of 15, its warm-up " + str(p.widths));
-    check(p.given_widths == all_given() && p.refused.empty() && p.refused_drafter < 0,
-          "  lookup rounds beside them, nothing refused");
-    check(p.tree_widths == std::vector<int>{3, 7, 15}, "  given trees still lowered (tests use them)");
-    plan::free_plans(&api, &p);
-  }
-  {
-    Built b = build(dv, 15, true, false, true);
-    check(b.ok && b.plans.widths == std::vector<int>{15} && b.plans.given.empty() && b.plans.rounds.size() == 1,
-          "--width 15: its round alone, no warm-up or lookup round " + str(b.plans.widths));
-    plan::free_plans(&api, &b.plans);
-    b = build(dv, 0, true, false, true);
-    check(b.ok && b.plans.widths == std::vector<int>{0} && b.plans.drafters == std::vector<int>{-1} &&
-              b.plans.given_widths == all_given() && b.plans.refused.empty(),
-          "--width 0: plain decoding (and lookup), the drafter not tried");
-    plan::free_plans(&api, &b.plans);
-    b = build(dv, 7, true, false, true);
-    check(b.ok && b.plans.widths == std::vector<int>{7} && b.plans.drafters == std::vector<int>{0} &&
-              b.plans.rounds.size() == 1 && b.plans.rounds[0]->width == 7 && b.plans.rounds[0]->tree,
-          "--width 7: a tree of 7, below its widest " + str(b.plans.widths));
-    plan::free_plans(&api, &b.plans);
-    b = build(dv, 31, true, false, true);
-    check(b.ok && b.plans.widths == std::vector<int>{15}, "--width 31: its widest, 15 " + str(b.plans.widths));
-    plan::free_plans(&api, &b.plans);
-  }
-  {  // Two widths, the backend refusing the wider (rounds of more than 16 rows on a backend without them).
-    const FakeModel dv2(true, {15, 31});
-    Built b = build(dv2, -1, true, false, true);
-    auto& p = b.plans;
-    check(b.ok && p.widths == std::vector<int>{0, 15, 31, 0} && p.drafters == std::vector<int>{-1, 0, 0, 0} &&
-              p.drafter_trees == std::vector<bool>{false, true, true, false} && p.rounds[2]->width == 31,
-          "widths {15, 31}: plain decoding, both trees, the warm-up " + str(p.widths));
-    plan::free_plans(&api, &p);
-    b = build(dv2, -1, true, false, true, {31}, "lower: 32 rows");
-    check(b.ok && p.widths == kWarm && p.drafter_trees == std::vector<bool>{false, true, false} &&
-              p.given_widths == all_given() && p.refused_drafter < 0,
-          "widths {15, 31}, 31 refused: rounds of 15 and the warm-up " + str(p.widths));
-    check(p.refused == "dv 31: lower round: lower: 32 rows", "  and the width refused said: " + p.refused);
-    plan::free_plans(&api, &p);
-    b = build(dv2, 31, true, false, true, {31}, "lower: 32 rows");
-    check(b.ok && p.widths == std::vector<int>{15} && p.drafters == std::vector<int>{0} && p.given.empty() &&
-              p.refused == "dv 31: lower round: lower: 32 rows",
-          "  --width 31, refused: its widest the backend runs, 15 " + str(p.widths) + " (" + p.refused + ")");
-    plan::free_plans(&api, &p);
-    b = build(dv2, 20, true, false, true);
-    check(b.ok && p.widths == std::vector<int>{20}, "  --width 20: a tree of 20 " + str(p.widths));
-    plan::free_plans(&api, &p);
-    b = build(dv2, -1, true, false, false);
-    check(b.ok && p.widths == std::vector<int>{0} && p.refused_drafter == 0 &&
-              p.refused == "dv 15: lower round: no rounds of this drafter here; dv 31: lower round: no rounds of this "
-                           "drafter here",
-          "  both refused: as without it, both said (" + p.refused + ")");
-    plan::free_plans(&api, &p);
-    b = build(dv2, -1, true, false, true, {}, "no canvas pass after plain decoding here", false);
-    check(b.ok && p.widths == std::vector<int>{0} && p.drafters == std::vector<int>{-1} && p.refused_drafter == 0 &&
-              p.given_widths == all_given() &&
-              p.refused == "dv warm-up: lower round: no canvas pass after plain decoding here",
-          "  its warm-up refused: as without it (its rounds after others' would draft nothing), said (" + p.refused +
-              ")");
-    plan::free_plans(&api, &p);
-  }
   {  // Out of GPU memory is no refusal: the load gives back what the backend keeps for speed, then builds again.
-    Built b = build(dv, -1, true, false, false, {}, "out of GPU memory: 300 MiB asked", true, FLYX_ERR_OOM);
-    check(!b.ok && b.plans.oom && b.err.find("out of GPU memory") != std::string::npos && b.plans.refused_drafter < 0,
-          "a tree drafter refused for want of GPU memory: the build fails (" + b.err + ")");
-    plan::free_plans(&api, &b.plans);
-    b = build(dv, -1, true, false, true, {}, "out of GPU memory: 20 MiB asked", false, FLYX_ERR_OOM);
+    Built b = build(chain, -1, true, false, false, {}, "out of GPU memory: 300 MiB asked", FLYX_ERR_OOM);
     check(!b.ok && b.plans.oom && b.err.find("out of GPU memory") != std::string::npos,
-          "  its warm-up refused for want of GPU memory: the build fails (" + b.err + ")");
+          "a drafter refused for want of GPU memory: the build fails (" + b.err + ")");
     plan::free_plans(&api, &b.plans);
-  }
-  {
-    Built b = build(dv, -1, true, true, false);
-    auto& p = b.plans;
-    check(b.ok && p.widths == std::vector<int>{0} && p.drafters == std::vector<int>{-1} &&
-              p.drafter_trees == std::vector<bool>{false} && p.rounds.size() == 1 && p.rounds[0]->drafter_block < 0,
-          "a tree drafter the backend refuses: plain decoding " + str(p.widths));
-    check(p.given_widths == all_given(), "  with lookup rounds, as without the drafter");
-    check(p.refused == "dv 15: lower round: no rounds of this drafter here" && p.refused_drafter == 0,
-          "  and why: " + p.refused);
-    check(b.err.empty(), "  no error left behind");
-    plan::free_plans(&api, &p);
   }
   {
     Built b = build(chain, -1, true, false, true);
     check(b.ok && b.plans.prefill && b.plans.vision && b.plans.adaptive.size() == 1 && b.plans.adaptive[0],
           "the load lowers prefill, vision and adaptive rounds");
-    check(b.ok && b.plans.widths == std::vector<int>{0, 3, 7, 15} && b.plans.given_widths == all_given() &&
-              b.plans.refused.empty(),
+    check(b.ok && b.plans.widths == std::vector<int>{0, 3, 7, 15} && b.plans.given_widths == all_given(),
           "a drafter of the usual kind: plain decoding, its widths and lookup " + str(b.plans.widths));
     plan::free_plans(&api, &b.plans);
     b = build(chain, -1, true, false, false);

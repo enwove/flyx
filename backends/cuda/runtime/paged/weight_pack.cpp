@@ -751,47 +751,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   const LoadTimes lt = L.times();
   L.finish();
 
-#if FLYX_ENABLE_DV
-  if (m->dv_block >= 0) {
-    // Precompute DV selector token tables (sel_ta, sel_tb) directly into DV header drafter_weights tail so they move
-    // with the drafter slab instead of allocating fixed VRAM.
-    auto& v = std::get<DvBlock>(m->blocks[size_t(m->dv_block)]);
-    DenseObject* dv_obj = nullptr;
-    if (auto it = st.block_to_dense.find(m->dv_block); it != st.block_to_dense.end())
-      dv_obj = &st.dense_objs[it->second];
-    if (dv_obj && v.vocab > 0 && v.sel_rank > 0) {
-      const auto& rec = tbl.get(dv_obj->tid);
-      const bool on_device = rt.is_resident_object(dv_obj->tid);
-      uint8_t* const base = on_device ? tbl.current_device_base_ptr(dv_obj->tid) : rec.host_ptr();
-      const size_t slab_bytes = rec.logical_bytes;
-      const size_t orig_tail = dv_obj->packed_bytes;
-      const size_t needed_end = advance_paged_dv_tables_tail(m, dv_obj->packed_bytes);
-      if (base && needed_end <= slab_bytes) {
-        auto align256 = [](size_t x) -> size_t { return (x + 255) & ~size_t(255); };
-        const size_t one_bytes = size_t(v.vocab) * size_t(v.sel_rank) * sizeof(float);
-        const size_t ta_off = align256(dv_obj->packed_bytes);
-        const size_t tb_off = align256(ta_off + one_bytes);
-        if (build_dv_tables_into(m, m->dv_block, reinterpret_cast<float*>(base + ta_off),
-                                 reinterpret_cast<float*>(base + tb_off), on_device)) {
-          v.sel_ta = reinterpret_cast<float*>(base + ta_off);
-          v.sel_tb = reinterpret_cast<float*>(base + tb_off);
-          v.sel_tables_paged = true;
-          DvBlock* vp = &v;
-          dv_obj->fixups.push_back({ta_off, [vp](uint8_t* p) { vp->sel_ta = reinterpret_cast<float*>(p); }});
-          dv_obj->fixups.push_back({tb_off, [vp](uint8_t* p) { vp->sel_tb = reinterpret_cast<float*>(p); }});
-          dv_obj->packed_bytes = tb_off + one_bytes;
-          dense_bytes_total += 2 * one_bytes;
-          if (on_device && rec.has_host_backing() && rec.host_ptr() && dv_obj->packed_bytes > orig_tail) {
-            CK(cudaMemcpyAsync(rec.host_ptr() + orig_tail, base + orig_tail, dv_obj->packed_bytes - orig_tail,
-                               cudaMemcpyDeviceToHost, st.copy_stream));
-            CK(cudaStreamSynchronize(st.copy_stream));
-          }
-        }
-      }
-    }
-  }
-#endif
-
   auto head_weight_gpu_ok = [&](int hid) -> bool {
     if (auto tit = tied_head_to_embed.find(hid); tit != tied_head_to_embed.end()) {
       auto eit = block_gpu_ok.find(tit->second);
@@ -1052,9 +1011,6 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
         if (fo.part >= 0 && size_t(fo.part) < drafter_parts.size()) {
           const auto& pblks = drafter_parts[size_t(fo.part)];
           uint64_t bytes = measure_blocks(pblks, false);
-          if (m->dv_block >= 0 && std::find(pblks.begin(), pblks.end(), m->dv_block) != pblks.end()) {
-            bytes = advance_paged_dv_tables_tail(m, size_t(bytes));
-          }
           if (fo.part == sh_part && (!sh_plan.head_ids.empty() || sh_plan.dspark_markov)) {
             bytes = advance_paged_sign_head_tail(m, size_t(bytes), sh_plan);
           }

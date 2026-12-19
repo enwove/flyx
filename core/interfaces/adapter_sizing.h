@@ -3,7 +3,7 @@
 // one formula for the CUDA backend's carve (bind), its load estimate, the models' trees and the core's opening
 // entries, so that none of them counts an adapter at its stored size while the load holds it padded.
 //
-// As uploaded (backends/cuda/loader/bind.cpp block_adapters / moe_adapters / dv_adapters, which check their own
+// As uploaded (backends/cuda/loader/bind.cpp block_adapters / moe_adapters, which check their own
 // pieces against this at every load): a block's rank padded to a multiple of 8, the a's rows past the stored rank and
 // the b's columns zeros; a linear of an adapted block with no adapter of its own as zeros of its shape; each piece on
 // 128 bf16 elements (256 bytes).  A piece of the same weights (a looped layer's visits share their physical layer's
@@ -111,29 +111,12 @@ inline std::vector<Piece> moe_pieces(const flyx_moe_block& b) {
   return pieces;
 }
 
-// A DV layer's canvas adapters as stored: the a's that read one input stacked (q|k|v, gate|up), then each b.
-inline std::vector<Piece> dv_pieces(const flyx_model_desc& d, const flyx_dv_layer_block& b) {
-  const flyx_lora* a = b.lora;
-  const std::vector<std::vector<int>> groups = {
-      {a[FLYX_LIN_Q].a, a[FLYX_LIN_K].a, a[FLYX_LIN_V].a}, {a[FLYX_LIN_O].a}, {a[FLYX_LIN_GATE].a, a[FLYX_LIN_UP].a},
-      {a[FLYX_LIN_DOWN].a}, {a[FLYX_LIN_Q].b}, {a[FLYX_LIN_K].b}, {a[FLYX_LIN_V].b}, {a[FLYX_LIN_O].b},
-      {a[FLYX_LIN_GATE].b}, {a[FLYX_LIN_UP].b}, {a[FLYX_LIN_DOWN].b}};
-  std::vector<Piece> pieces;
-  for (const auto& ws : groups) {
-    Piece p;
-    for (int w : ws) p.push_back(Part{w, numel(d, w)});
-    pieces.push_back(std::move(p));
-  }
-  return pieces;
-}
-
 // The pieces a block's adapters are carved as (empty: the block has none).  A relative attention's linears in their
 // upload order: q, gate and rel (which read the q input), then k, v and o.
 inline std::vector<Piece> block_pieces(const flyx_model_desc& d, int block) {
   if (block < 0 || block >= d.n_blocks) return {};
   const flyx_block& b = d.blocks[block];
   switch (b.kind) {
-    case FLYX_BLOCK_DV_LAYER: return dv_pieces(d, b.dv_layer);
     case FLYX_BLOCK_ATTN: {
       const auto& x = b.attn;
       const int q = x.n_heads * x.head_dim, kv = x.n_kv * x.head_dim, qg = x.gate != FLYX_GATE_NONE ? 2 * q : q;
@@ -184,8 +167,7 @@ inline uint64_t block_elems(const flyx_model_desc& d, int block) {
 inline uint64_t block_bytes(const flyx_model_desc& d, int block) { return block_elems(d, block) * kElementBytes; }
 
 // The carve's elements: every block's pieces, a piece of weights another block's piece already names counted once (a
-// piece of zeros alone each time).  include_dv: a DV layer's canvas adapters too (the carve holds them; a load estimate
-// that bills them as DV's leaves them out).
+// piece of zeros alone each time).
 class Carve {
  public:
   using Key = std::vector<std::array<uint64_t, 4>>;
@@ -212,16 +194,12 @@ class Carve {
   uint64_t elems_ = 0;
 };
 
-inline uint64_t carve_elems(const flyx_model_desc& d, bool include_dv = true) {
+inline uint64_t carve_elems(const flyx_model_desc& d) {
   Carve c;
-  for (int i = 0; i < d.n_blocks; ++i) {
-    if (!include_dv && d.blocks[i].kind == FLYX_BLOCK_DV_LAYER) continue;
+  for (int i = 0; i < d.n_blocks; ++i)
     for (const Piece& p : block_pieces(d, i)) c.add(p);
-  }
   return c.elems();
 }
-inline uint64_t carve_bytes(const flyx_model_desc& d, bool include_dv = true) {
-  return carve_elems(d, include_dv) * kElementBytes;
-}
+inline uint64_t carve_bytes(const flyx_model_desc& d) { return carve_elems(d) * kElementBytes; }
 
 }  // namespace flyx::interfaces::adapter_sizing

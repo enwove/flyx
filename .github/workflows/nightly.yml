@@ -1,9 +1,8 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 name: Nightly
 
-# What pull requests do not run, once a night on main (tools/ci/README.md): every test of the cpu-full preset,
-# DV's included (a pull request runs them only when it changes DV's own files); the CPU tests on Windows; the CUDA
-# build with DV's tests registered, compiled and not run.
+# What pull requests do not run, once a night on main (tools/ci/README.md): the CPU tests on Windows; the CUDA build,
+# compiled and not run (a pull request compiles it only when it changes what that build compiles).
 on:
   schedule:
     - cron: "17 18 * * *"  # 18:17 UTC, off the hour (scheduled runs at :00 queue the longest)
@@ -17,16 +16,8 @@ permissions:
   contents: read
 
 jobs:
-  cpu-full:
-    uses: ./.github/workflows/cpu-full.yml
-    with:
-      all: true
-
-  # dev-full also compiles the DV kernels omitted from pull request builds.
   cuda-compile:
     uses: ./.github/workflows/cuda-compile.yml
-    with:
-      full: true
 
   windows-cpu:
     name: Windows CPU, quick tier then the rest (cpu-windows)
@@ -93,13 +84,12 @@ jobs:
           ctest --preset cpu-quick-windows --output-junit "$PWD/logs/ci/ctest-quick.xml"
           "== quick tier: $([int]$t.Elapsed.TotalSeconds)s"
 
-      # The tests of the cpu-windows preset (every test but DV's) the quick tier did not run.  By the tree, not the
-      # preset: an -LE given with a preset that excludes a label itself drops both exclusions (CTest 4.4).
+      # The tests of the cpu-windows preset the quick tier did not run.  By the tree, not the preset.
       - name: The rest of the cpu-windows preset
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $t = [Diagnostics.Stopwatch]::StartNew()
-          ctest --test-dir "$env:USERPROFILE/flyx-build-cpu" -j 8 --output-on-failure -LE '^(quick|dv)$' `
+          ctest --test-dir "$env:USERPROFILE/flyx-build-cpu" -j 8 --output-on-failure -LE '^quick$' `
             --output-junit "$PWD/logs/ci/ctest-rest.xml"
           "== the rest: $([int]$t.Elapsed.TotalSeconds)s"
 

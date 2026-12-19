@@ -843,7 +843,7 @@ void attention_case(int nh, int nkv, int hd, int base, int R, int window, int ri
   DevParams* dP = dev<DevParams>(1);
   CK(cudaMemcpy(dP, &P, sizeof(P), cudaMemcpyHostToDevice));
   attention(dq, kv, nh, nkv, hd, R, true, 0, float(scale), dP, nullptr, 0, d_out, nh * hd, d_part, splits, TL, 0,
-            window, nullptr, CanvasKeys{}, ds);
+            window, nullptr, ds);
   const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + "x" + std::to_string(hd) + " pos " +
                           std::to_string(base) + " rows " + std::to_string(R) +
                           (window ? " window " + std::to_string(window) + " ring " + std::to_string(ring) : "") +
@@ -859,7 +859,7 @@ void attention_case(int nh, int nkv, int hd, int base, int R, int window, int ri
     FlashForms forms;
     forms.q8 = true;
     attention(dq, kv, nh, nkv, hd, R, true, 0, float(scale), dP, nullptr, 0, nullptr, nh * hd, d_part, splits, TL, 0,
-              window, nullptr, CanvasKeys{}, ds, forms);
+              window, nullptr, ds, forms);
     const bool same8 = q8_rows(R, nh * hd) == staged;
     const std::string what = "attention " + tag + " in 8 bits: blocks_stage's rows";
     std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", what.c_str());
@@ -872,9 +872,9 @@ void attention_case(int nh, int nkv, int hd, int base, int R, int window, int ri
     DevParams* dP2 = dev<DevParams>(1);
     CK(cudaMemcpy(dP2, &P2, sizeof(P2), cudaMemcpyHostToDevice));
     attention(dq, kv, nh, nkv, hd, split, true, 0, float(scale), dP, nullptr, 0, d_two, nh * hd, d_part, splits, TL, 0,
-              window, nullptr, CanvasKeys{}, ds);
+              window, nullptr, ds);
     attention(dq + size_t(split) * nh * hd, kv, nh, nkv, hd, R - split, true, 0, float(scale), dP2, nullptr, 0,
-              d_two + size_t(split) * nh * hd, nh * hd, d_part, splits, TL, 0, window, nullptr, CanvasKeys{}, ds);
+              d_two + size_t(split) * nh * hd, nh * hd, d_part, splits, TL, 0, window, nullptr, ds);
     expect("attention " + tag + " as passes of " + std::to_string(split) + " and " + std::to_string(R - split) +
                " rows: the same bits",
            down(d_two, want.size()), whole, 0.0);
@@ -1163,11 +1163,11 @@ void prep_pass_case(int R, int base, int ring) {
   KvRef pass{k1, v1, nullptr, nullptr}, rows16{k2, v2, nullptr, nullptr}, kv_cs{k3, v3, nullptr, nullptr};
   pass.ring = rows16.ring = kv_cs.ring = ring;
   attn_prep(d_qkv, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, 0.f, 150000.0, hd, nh, nkv, hd, R, dP,
-            kPosPosition, false, q1, pass, 0, 0, nullptr, 0, CanvasKeys{}, mrope, d_bias);
+            kPosPosition, false, q1, pass, 0, 0, nullptr, 0, mrope, d_bias);
   for (int r0 = 0; r0 < R; r0 += FLYX_MAX_ROWS)
     attn_prep(d_qkv + size_t(r0) * ld, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, 0.f, 150000.0, hd, nh,
               nkv, hd, std::min(FLYX_MAX_ROWS, R - r0), dP, kPosPosition, false, q2 + size_t(r0) * nh * hd, rows16,
-              0, r0, nullptr, 0, CanvasKeys{}, mrope, d_bias);
+              0, r0, nullptr, 0, mrope, d_bias);
   const std::string tag = "rows " + std::to_string(R) + " pos " + std::to_string(base) +
                           (ring ? " ring " + std::to_string(ring) : "");
   const Vec q32 = down(q1, size_t(R) * nh * hd);
@@ -1176,7 +1176,7 @@ void prep_pass_case(int R, int base, int ring) {
   expect("attn_prep of a pass: K as 16 rows at a time " + tag, K, down_f16(k2, size_t(slots) * nkv * hd), 0.0);
   expect("attn_prep of a pass: V as 16 rows at a time " + tag, V, down_f16(v2, size_t(slots) * nkv * hd), 0.0);
   const bool wrote_cs = attn_prep(d_qkv, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, 0.f, 150000.0, hd,
-                                  nh, nkv, hd, R, dP, kPosPosition, false, q2, kv_cs, 0, 0, nullptr, 0, CanvasKeys{},
+                                  nh, nkv, hd, R, dP, kPosPosition, false, q2, kv_cs, 0, 0, nullptr, 0,
                                   mrope, d_bias, d_cs);
   std::printf("  %-4s %-48s\n", wrote_cs ? "ok" : "FAIL", ("attn_prep of a pass writes rope_cs " + tag).c_str());
   g_fail += !wrote_cs;
@@ -1201,13 +1201,13 @@ void prep_pass_case(int R, int base, int ring) {
           *o2 = dev<float>(q32.size());
     const float scale = 0.125f * 1.35f;
     attention(q1, pass, nh, nkv, hd, R, true, 0, scale, dP, nullptr, 0, o1, nh * hd, d_part, kPrefills, TL, 0, window,
-              nullptr, CanvasKeys{}, ds);
+              nullptr, ds);
     FlashForms forms;
     forms.cs = d_cs;
     forms.q_bias = d_bias;
     forms.ld_q = ld;
     attention(d_qkv, pass, nh, nkv, hd, R, true, 0, scale, dP, nullptr, 0, o2, nh * hd, d_part, kPrefills, TL, 0,
-              window, nullptr, CanvasKeys{}, ds, forms);
+              window, nullptr, ds, forms);
     expect("attention on the projection's rows (rope_cs): attn_prep's q's rows " + tag, down(o2, q32.size()),
            down(o1, q32.size()), 0.0);
     if (scratch_holds(size_t(R) * nh * hd, "attention on the projection's rows in 8 bits " + tag)) {
@@ -1215,7 +1215,7 @@ void prep_pass_case(int R, int base, int ring) {
       const Q8Rows staged = q8_rows(R, nh * hd);
       forms.q8 = true;
       attention(d_qkv, pass, nh, nkv, hd, R, true, 0, scale, dP, nullptr, 0, nullptr, nh * hd, d_part, kPrefills, TL,
-                0, window, nullptr, CanvasKeys{}, ds, forms);
+                0, window, nullptr, ds, forms);
       const bool same8 = q8_rows(R, nh * hd) == staged;
       const std::string what = "attention on the projection's rows in 8 bits: blocks_stage's " + tag;
       std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", what.c_str());
@@ -1294,7 +1294,7 @@ void yarn_case() {
   for (bool table : {false, true}) {
     if (table) rope_register(theta, hd, mrope.yarn);
     attn_prep(d_qkv, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, 0.f, theta, hd, nh, nkv, hd, R, dP,
-              kPosPosition, false, d_q, kv, 0, 0, nullptr, 0, CanvasKeys{}, mrope, d_bias);
+              kPosPosition, false, d_q, kv, 0, 0, nullptr, 0, mrope, d_bias);
     const std::string how = table ? "rope_register's table" : "no table";
     expect("YaRN rotary of q (" + how + ")", down(d_q, want_q.size()), want_q, 2e-6);
     CK(cudaMemcpy(got16.data(), k16 + size_t(base) * nkv * hd, got16.size() * sizeof(kv16), cudaMemcpyDeviceToHost));
@@ -1856,7 +1856,7 @@ void tree_prep_case(int R, int base) {
   auto prep = [&](int r0, int rows, float* q, kv16* k, kv16* v, int pos_add, const TreeRows* tree) {
     attn_prep(d_qkv + size_t(r0) * ld, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, 0.f, 150000.0, hd, nh,
               nkv, hd, rows, dP, kPosPosition, false, q + size_t(r0) * nh * hd, KvRef{k, v, nullptr, nullptr}, 0,
-              pos_add, tree, 0, CanvasKeys{}, mrope, d_bias);
+              pos_add, tree, 0, mrope, d_bias);
   };
   prep(0, R, q1, k1, v1, 0, d_tree);
   std::vector<TreeRows*> parts;

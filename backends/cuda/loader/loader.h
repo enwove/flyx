@@ -77,7 +77,7 @@ struct DraftQuants {
 // The state indices of the description -> this backend's tables.
 struct StateMap {
   std::vector<int> kv, gdn, sconv, index;  // per description state: index in StateTable::kv / ::gdn / ::sconv, else -1
-  std::vector<bool> ring, canvas;
+  std::vector<bool> ring;
 };
 
 // Metadata retained by bind_skeleton() until materialize_from_disk() writes all paged weight objects directly from

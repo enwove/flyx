@@ -336,16 +336,6 @@ int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
   return fatal;
 }
 
-bool costs_plausible(const std::vector<double>& at_short, const std::vector<double>& at_long, size_t plain,
-                     double tolerance) {
-  if (at_short.size() != at_long.size() || plain >= at_short.size()) return false;
-  for (size_t i = 0; i < at_short.size(); ++i)
-    if (at_long[i] < at_short[i] * (1 - tolerance) || at_short[plain] > at_short[i] * (1 + tolerance) ||
-        at_long[plain] > at_long[i] * (1 + tolerance))
-      return false;
-  return true;
-}
-
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain,
                 uint64_t keep_free, uint64_t* short_by, double* prefill_ms, ScratchTimes* times,

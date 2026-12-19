@@ -299,7 +299,7 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   };
 
   std::vector<int> unclaimed;
-  drafters_reg_.scan(file, target, &mtp_hooks, /*has_dv=*/false, &unclaimed);
+  drafters_reg_.scan(file, target, &mtp_hooks, &unclaimed);
   take_vision_companions(file, unclaimed, &c, o.vision);
   if (c.vision.enabled && !c.mrope_interleaved) {
     // Qwen3.5 / Qwen3.8 checkpoints converted to .flyx before mrope_section was serialized use rot_dim=64 [11, 11, 10].

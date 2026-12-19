@@ -1,23 +1,19 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""HuggingFace Qwen3.5 / Qwen3.8 or Qwen3 (+ optional drafter), Llama (+ optional DV) or Gemma 4 -> one .flyx file.
+"""HuggingFace Qwen3.5 / Qwen3.8 or Qwen3 (+ optional drafter), Llama or Gemma 4 -> one .flyx file.
 
     python -m flyx_convert --model Qwen3.5-4B/ --draft Qwen3.5-4B-DFlash2/ -o qwen35-4b.flyx
     python -m flyx_convert --draft Qwen3.8-27B-DFlash2/ -o qwen38-27b-dflash2.flyx   # a drafter file
     python -m flyx_convert --draft Qwen3.8-27B-DSpine-b16/ -o qwen38-27b-dspine.flyx  # a DSpine drafter file
     python -m flyx_convert --draft Qwen3.8-27B-EAGLE4/ -o qwen38-27b-eagle4.flyx       # an EAGLE-4 drafter file
     python -m flyx_convert --model MiniCPM5-1B/ -o minicpm5-1b.flyx                     # Llama, no drafter
-    python -m flyx_convert --model MiniCPM5-1B/ --dv minicpm5-dv/ -o minicpm5-1b-dv-res2.flyx  # Llama with DV
     python -m flyx_convert --model MiniCPM5-1B/ --lora minicpm5-vlora/ -o minicpm5-1b-vlora.flyx  # its V-LoRA
     python -m flyx_convert --model gemma-4-31B-it/ -o gemma-4-31b-it.flyx               # Gemma 4, no drafter
 
 A drafter file holds a drafter (DFlash2, DSpine: dspine.py, or EAGLE-4: eagle4.py) alone: the engine takes
 it beside a model of any format, a GGUF included (--drafter-file).
 
-A DV drafter (bifill-dv's canvas and selector, docs/design/dv.md) comes from
-the directory python/convert/export_dv.py writes, for a Llama (dv.py); the
-target's own adapters (a V-LoRA, lora.py) from export_dv.py --vlora's, for a
-Llama or a Qwen3: with --dv, the V-LoRA of the DV's directory when it has one
-(the canvas and selector were made for that target), with --lora one alone.
+The target's own adapters (a V-LoRA, lora.py) come from the directory
+python/convert/export_vlora.py writes, for a Llama or a Qwen3 (--lora).
 
 Qwen3 (dense) and Llama (MiniCPM5: Llama's layers without q/k norms) convert
 the same way; Qwen3's Qwen2 pre-tokenizer split, Qwen3.5's and
@@ -27,7 +23,7 @@ MiniCPM5's (numbers in groups of three first) are supported
 Gemma 4 (dense, 26B-A4B with its experts in BF16, E2B and E4B; BF16, or
 NVIDIA's ModelOpt NVFP4 checkpoints) converts alone, its SentencePiece
 tokenizer with it: its assistant is read from its own directory beside the
-file (--drafter-file), and a drafter, DV or V-LoRA written into it is refused.
+file (--drafter-file), and a drafter or V-LoRA written into it is refused.
 gpt-oss runs from llama.cpp's GGUF files, which need no conversion.
 
 Weights are copied as stored (BF16 stays BF16).  Tensor names become the
@@ -52,10 +48,9 @@ import sys
 import numpy as np
 
 from .dspine import canonical_dspine_config, check_dspine, dspine_tensors
-from .dv import add_dv
 from .eagle4 import canonical_eagle4_config, check_eagle4, eagle4_tensors
 from .fileformat import NUMPY, Writer
-from .lora import add_lora, has_lora
+from .lora import add_lora
 from .rules import ATTN_LAYER_KEYS, DRAFT_LAYER_RULES, DRAFT_SKIP, check_tensors, layer_fields, map_name
 from .tokenizer_export import export as export_tokenizer
 
@@ -588,25 +583,19 @@ def _base_models(model_dir: str) -> list[str]:
 
 
 def convert(model_dir: str, out: str, draft_dir: str | None = None, log=print, activations: str | None = None,
-            dv_dir: str | None = None, lora_dir: str | None = None, repo: str | None = None) -> None:
+            lora_dir: str | None = None, repo: str | None = None) -> None:
     """activations: what the file says its NVFP4 weights' inputs are in prefill passes ("nvfp4", "bf16"); None: what
-    the checkpoint is calibrated for (ModelOpt's NVFP4: nvfp4).  dv_dir: a DV drafter (export_dv.py's directory),
-    with the V-LoRA it holds; lora_dir: a V-LoRA alone (export_dv.py --vlora's).  repo: the Hub repository the model
-    is ("org/name"), the file's source.repo; None: not said."""
+    the checkpoint is calibrated for (ModelOpt's NVFP4: nvfp4).  lora_dir: a V-LoRA (export_vlora.py's directory).
+    repo: the Hub repository the model is ("org/name"), the file's source.repo; None: not said."""
     hf_cfg = _read_config(os.path.join(model_dir, "config.json"))
     tc = _text_config(hf_cfg)
     arch = arch_of(hf_cfg)
     cfg = canonical_target_config(tc) if arch == "qwen35" else canonical_gemma4_config(tc) if arch == "gemma4" \
         else canonical_dense_config(tc)
-    if arch == "gemma4" and (draft_dir or dv_dir or lora_dir):
+    if arch == "gemma4" and (draft_dir or lora_dir):
         raise ValueError("a drafter or an adapter beside a Gemma 4 model is not supported yet")
     if arch == "llama" and draft_dir:
         raise ValueError("a block drafter goes in a Qwen3.5 or Qwen3 model's file (beside a Llama: --draft alone)")
-    if arch != "llama" and dv_dir:
-        raise ValueError("a DV drafter is only supported for Llama (MiniCPM5)")
-    if lora_dir and has_lora(dv_dir):
-        raise ValueError(f"two V-LoRAs: {dv_dir}'s and {lora_dir}'s")
-    lora_dir = lora_dir or (dv_dir if has_lora(dv_dir) else None)
     if lora_dir and arch not in ("llama", "qwen3"):
         raise ValueError("a V-LoRA is only supported for Llama and Qwen3")
     w = Writer()
@@ -671,10 +660,9 @@ def convert(model_dir: str, out: str, draft_dir: str | None = None, log=print, a
         w.add_blob("chat_template.jinja", template.encode())
     added = {a["content"]: a["id"] for a in json.loads(blobs["tokenizer.added"])}
     eos = _eos_ids(model_dir, tc, added)
-    dv = add_dv(w, dv_dir, cfg, added, log) if dv_dir else None
     lora = add_lora(w, lora_dir, cfg, log) if lora_dir else None
     w.meta = {
-        "arch": arch, "config": cfg, "draft": draft, "mtp": mtp, "dv": dv, "lora": lora, "quant": quant,
+        "arch": arch, "config": cfg, "draft": draft, "mtp": mtp, "lora": lora, "quant": quant,
         "tokenizer": tok_info,
         "generation": _generation(model_dir, eos),
         # The engine reads the template (blob above) and recognises its output
@@ -683,7 +671,6 @@ def convert(model_dir: str, out: str, draft_dir: str | None = None, log=print, a
         "source": {"model": os.path.basename(os.path.normpath(model_dir)), "repo": repo,
                    "base_models": _base_models(model_dir),
                    "draft": os.path.basename(os.path.normpath(draft_dir)) if draft_dir else None,
-                   "dv": os.path.basename(os.path.normpath(dv_dir)) if dv_dir else None,
                    "lora": os.path.basename(os.path.normpath(lora_dir)) if lora_dir else None},
     }
     sampling = _generation_sampling(_read_optional_config(os.path.join(model_dir, "generation_config.json")))
@@ -692,7 +679,7 @@ def convert(model_dir: str, out: str, draft_dir: str | None = None, log=print, a
     if lora:  # a reader that dropped the adapters would decode the plain model: format 2, which earlier builds refuse
         w.meta["requires"] = ["lora"]
     w.write(out)
-    log(f"wrote {out}: {len(w.entries)} entries, draft={draft['kind'] if draft else 'dv' if dv else 'none'}, "
+    log(f"wrote {out}: {len(w.entries)} entries, draft={draft['kind'] if draft else 'none'}, "
         f"mtp={mtp['layers'] if mtp else 0} layer(s), lora={lora['rank'] if lora else 'none'}, "
         f"weights={quant['format'] if quant else 'as stored'}, eos={eos}")
 
@@ -881,9 +868,7 @@ def main(argv=None):
     ap.add_argument("--draft", help="drafter directory: DFlash2 (speculators' or z-lab's), DFlash, DSpark, DSpine or "
                                     "EAGLE-4 (optional; not beside Gemma 4, whose assistant goes beside the file: "
                                     "--drafter-file)")
-    ap.add_argument("--dv", help="DV drafter directory, as python/convert/export_dv.py writes it (optional; Llama), "
-                                 "with the V-LoRA it holds")
-    ap.add_argument("--lora", help="a V-LoRA alone: the directory export_dv.py --vlora writes (optional; Llama, Qwen3)")
+    ap.add_argument("--lora", help="a V-LoRA: the directory python/convert/export_vlora.py writes (optional; Llama, Qwen3)")
     ap.add_argument("--repo", help="the Hub repository --model is (org/name), kept as the file's source.repo: the "
                                    "drafters made for it are offered as such (optional)")
     ap.add_argument("-o", "--out", required=True)
@@ -899,9 +884,9 @@ def main(argv=None):
         print(message.encode(encoding, errors="backslashreplace").decode(encoding))
 
     if a.model:
-        convert(a.model, a.out, a.draft, log=log, activations=a.activations, dv_dir=a.dv, lora_dir=a.lora,
+        convert(a.model, a.out, a.draft, log=log, activations=a.activations, lora_dir=a.lora,
                 repo=a.repo)
-    elif a.draft and not a.activations and not a.dv and not a.lora and not a.repo:
+    elif a.draft and not a.activations and not a.lora and not a.repo:
         convert_draft(a.draft, a.out, log=log)
     else:
         ap.error("--model, or --draft alone")

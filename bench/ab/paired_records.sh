@@ -3,7 +3,7 @@
 #
 # Two builds' `flyx bench --json` records of the same commands, the builds taking turns (A then B in odd pairs, B
 # then A in even ones), every run's record kept: what bench/ab/summarize_records.py reads (decode tok/s, a round's
-# ms, tokens per forward, the same answers on both sides).  On a GPU other programs use as well: nvidia-smi's line
+# ms, tokens per round, the same answers on both sides).  On a GPU other programs use as well: nvidia-smi's line
 # before every run; with QUIET_MIB set, each run first waits (up to 30 minutes) until the GPU's memory in use is
 # below that many MiB; and beside the runs a sample a minute of the GPU's memory and load (sampler.log, nvidia-smi's
 # own timestamps), by which the summary tells which runs another program's GPU work came back during.
@@ -11,7 +11,7 @@
 #   [QUIET_MIB=2200] bash bench/ab/paired_records.sh OUT PAIRS A_BIN B_BIN CONFIG... -- BENCH_ARGS...
 #
 # A_BIN, B_BIN: the builds' bin directories (flyx or flyx.exe in each).  CONFIG: NAME=MODEL[,ARG...], the model file
-# and that configuration's own flyx bench arguments, comma-separated (res2=minicpm5-1b-dv-res2.flyx,--drafter,dv).
+# and that configuration's own flyx bench arguments, comma-separated (mtp=qwen35-4b.flyx,--drafter,mtp).
 # BENCH_ARGS: the arguments every run takes (--prompts, --suffix, --kv, --ctx, --limit ...).  Records:
 # OUT/<a|b>_<NAME>_<pair>.json; OUT/runs.log the runs' start and end (and their last lines of output).
 set -uo pipefail

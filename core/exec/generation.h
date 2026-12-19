@@ -214,20 +214,14 @@ class Generation {
   // which go out together (core/speculation/batch_schedule.h), has each take its pick
   // (commit_round: its plan and parameters), launches them together (launch_batch) and tells
   // each (launched, or launch_failed).  Reading the results stays the generation's.  A tree
-  // runs alone; DV's warm-up (no tree) may go out beside other sessions' warm-ups, its canvas
-  // pass a sequence at a time (the backend's).  DV does not draft while batched, so only a
-  // --cycle that names its warm-up batches it: plain rounds of several sessions read the
-  // weights once for all of them.
+  // runs alone: plain rounds of several sessions read the weights once for all of them.
   struct NextRound {
     flyx_plan* plan = nullptr;
     flyx_gen_params g{};  // its mask and given drafts point into this generation, valid until it advances
     RoundChoice round{};
     int rows = 0;
   };
-  void set_batched(bool on) {
-    batched_ = on;
-    s_->rounds().batched(on);
-  }
+  void set_batched(bool on) { batched_ = on; }
   // Whether this generation has the device to itself (the scheduler's only one running): only then does the clock
   // between its reads tell what its rounds cost (Engine::round_costs).  A generation run alone is (generate()).  Either
   // way past a change, the next round read is not timed: the other's work may still be on the device when it runs.

@@ -31,9 +31,8 @@ using interfaces::ModelOptions;
 // The drafters the architectures here can have.  Only models/ knows them by
 // name: the engine sees drafters by number and the round widths each offers
 // (draft_widths).  DFlash2, DFlash, DSpark and DSpine (models/drafters/) draft a block at once, EAGLE-4 (there too) a
-// step a draft from the target's taps; DV (models/dv.h)
-// drafts trees, and its canvas follows its own rounds only (Model::restarts).
-enum class Drafter { kNone, kMtp, kDFlash2, kDv, kDSpark, kDSpine, kDFlash, kEagle4 };
+// step a draft from the target's taps.
+enum class Drafter { kNone, kMtp, kDFlash2, kDSpark, kDSpine, kDFlash, kEagle4 };
 const char* drafter_name(Drafter d);   // --drafter's word for it ("none" for kNone)
 const char* drafter_title(Drafter d);  // its name in messages ("DFlash2", "DSpark")
 Drafter drafter_named(std::string_view name);  // kNone when no drafter is called so
@@ -69,16 +68,14 @@ struct DrafterSources {
   Drafter block = Drafter::kNone;
   bool block_beside = false;               // ... from a drafter file
   bool dspark_gguf = false;                // llama.cpp's DSpark GGUF beside it (its own block): kDSpark beside `block`
-  bool dv = false;                         // the model file has a DV drafter
 };
 
 // The drafters a model holds, the MTP layer first: the one
 // named; "all": every one it has; none named: every drafter given in a file of
 // its own, and of the model file's own the MTP layer if it has one, else its
 // block drafter (a file with both keeps the one measured faster on it, until
-// choosing between them is measured there); its DV drafter only when named
-// ("dv", "all"); none when the options say so.  DV drafts alone:
-// beside another drafter it is refused; EAGLE-4 and a DSpark GGUF both given
+// choosing between them is measured there); none when the options say so.
+// EAGLE-4 and a DSpark GGUF both given
 // are refused unless one is named.  passed_over: the model file's own drafter
 // none named passed over for its MTP layer (Model::drafter_fallbacks).
 bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err,
@@ -211,11 +208,8 @@ class Model : public interfaces::Model {
   bool drafts_sequentially(int d) const override;
   int block_drafts(int d) const override;
   int trained_ctx() const override { return trained_ctx_; }
-  bool drafts_trees(int d) const override;
   bool widest_trees(int d) const override;
-  bool file_drafts_trees() const override { return file_drafts_trees_; }
   bool draft_trees_by_default() const override { return draft_trees_by_default_; }
-  bool restarts(int d) const override;
   bool kv_fp8_by_default() const override { return kv_fp8_by_default_; }
   const interfaces::VisionAdapter* vision() const override { return vision_adapter_.get(); }
   std::shared_ptr<const interfaces::VisionAdapter> vision_shared() const override { return vision_adapter_; }
@@ -235,7 +229,7 @@ class Model : public interfaces::Model {
 
   struct DrafterBlock {
     Drafter kind;
-    int block;       // its FLYX_BLOCK_MTP / FLYX_BLOCK_DFLASH2 / FLYX_BLOCK_DSPINE / FLYX_BLOCK_DSPARK / FLYX_BLOCK_DV block
+    int block;       // its FLYX_BLOCK_MTP / FLYX_BLOCK_DFLASH2 / FLYX_BLOCK_DSPINE / FLYX_BLOCK_DSPARK block
     int max_drafts;  // the most it proposes in a round as trained
     bool stretch;    // its block drafts past them, up to a round's rows (DrafterReach)
   };
@@ -245,7 +239,6 @@ class Model : public interfaces::Model {
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;
   std::vector<flyx_node> vision_nodes_;
   bool kv_fp8_by_default_ = true;         // FP8 where a real model of the family showed no visible drop
-  bool file_drafts_trees_ = false;        // the target file holds DV
   bool draft_trees_by_default_ = false;   // its tapped drafter drafts trees by default (drafts_trees_by_default)
   bool verify_scales_with_width_ = false; // sparse-MoE targets whose verify cost climbs steeply with verify width
 

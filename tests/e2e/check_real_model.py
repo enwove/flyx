@@ -23,10 +23,10 @@
    torch has no GPU).
    Two bf16 implementations drift apart eventually; the report shows where the
    first difference happens and how close the top-2 logits were there (a near
-   tie is expected noise, a large gap is a bug).  --lora: bifill-dv's V-LoRA
-   checkpoint (the one the file holds) on transformers' linears as its
-   evalgen.py VLORA runs it: each linear plus B (A x), unmerged, A and B rounded
-   to bf16 as it casts them (--lora-scale: raft.py's none, 1).
+   tie is expected noise, a large gap is a bug).  --lora: the V-LoRA
+   checkpoint the file holds (export_vlora.py's input) on transformers'
+   linears: each linear plus scale B (A x), unmerged, A and B rounded to bf16
+   as the file holds them (--lora-scale, default 1).
 4. draft acceptance: tokens per round with each drafter (about 1.0 means the drafter is broken)
 """
 from __future__ import annotations
@@ -69,9 +69,9 @@ PROMPTS = [
 
 
 def with_lora(hf, ck, scale):
-    """bifill-dv's V-LoRA (raft.py: ck['lora'], per layer q, k, v, o, gate, up, down of {'A', 'B'}) on hf's linears as
-    its evalgen.py VLORA puts it there (raft.py WithLoRA, unmerged: base(x) + B (A x)), A and B rounded to bf16 as it
-    casts them, then to the model's dtype.  Returns the linears wrapped."""
+    """A V-LoRA checkpoint (ck['lora'], per layer q, k, v, o, gate, up, down of {'A', 'B'}) on hf's linears, unmerged
+    (base(x) + scale B (A x)), A and B rounded to bf16 as the file holds them, then to the model's dtype.  Returns the
+    linears wrapped."""
     import torch
     import torch.nn.functional as F
 
@@ -121,9 +121,9 @@ def main():
                          "--drafters eagle4")
     ap.add_argument("--hf-dtype", choices=("bfloat16", "float32"), default="bfloat16",
                     help="transformers' weights and activations")
-    ap.add_argument("--lora", help="bifill-dv's V-LoRA checkpoint (raft.py's) the model file holds: on transformers' "
-                                   "linears too, unmerged (read with torch.load(weights_only=True))")
-    ap.add_argument("--lora-scale", type=float, default=1.0, help="its scale (raft.py's: none, %(default)s)")
+    ap.add_argument("--lora", help="the V-LoRA checkpoint the model file holds (export_vlora.py's input): on "
+                                   "transformers' linears too, unmerged (read with torch.load(weights_only=True))")
+    ap.add_argument("--lora-scale", type=float, default=1.0, help="its scale (default %(default)s)")
     a = ap.parse_args()
     bindir = os.path.dirname(os.path.abspath(a.lib))
 

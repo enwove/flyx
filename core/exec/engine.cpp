@@ -193,14 +193,6 @@ uint64_t open_file_bytes(const flyx_model_desc& d, const std::vector<const os::M
   return n;
 }
 
-// The context a round's cost is measured at a second time (its cost per token of context from the two): 1024
-// tokens, a multiple of the prefill alignment (a checkpoint there brings the scratch sequence back), where the
-// context takes it; 0: none (a context too short to tell).
-int long_calibration(int max_ctx, int align) {
-  const int at = std::min(1024, max_ctx - 640) / align * align;
-  return at >= 256 ? at : 0;
-}
-
 }  // namespace
 
 bool recommended_drafters(const nlohmann::json& d, std::vector<std::string>* out) {
@@ -571,14 +563,11 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   round_ms_per_token_.assign(n_plans, 0.0);
   round_tokens_.resize(n_plans);
   round_ms_at_ = 64;
-  round_ms_again_at_ = 0;
   round_trunks_.assign(n_plans, 0);
   for (size_t i = 0; i < n_plans; ++i) {
     if (plans_.drafter_trees[i]) {
       const int chain = model_->block_drafts(plans_.drafters[i]);
-      round_trunks_[i] = model_->drafts_trees(plans_.drafters[i])
-                             ? -1
-                             : std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
+      round_trunks_[i] = std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
     }
   }
   scratch_keep_ = scratch_short_ = 0;
@@ -609,8 +598,8 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
 
   // The target's share of a round: the decode placement's layers priced as the planner prices them
   // (plan::price_decode_round: heat-skewed distinct expert reads, the CPU/GPU split's overlap, native sparse K/V).
-  // Without a restarting drafter (can_seed_rounds excludes restarting drafters), round_ms_per_token_ stays 0.0 to
-  // match time_load_rounds()'s contract; RoundCosts::observe() learns any context growth online.
+  // round_ms_per_token_ stays 0.0 to match time_load_rounds()'s contract; RoundCosts::observe() learns any context
+  // growth online.
   const double hbm_bpms = std::max(hardware_speeds_.gpu_hbm_bytes_per_ms, 50.0e6);
   const double launch_ms = std::max(hardware_speeds_.gpu_launch_overhead_ms, 0.002);
   plan::DecodeRoundModel round_model;
@@ -691,16 +680,13 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   round_timed_.assign(plans_.widths.size(), false);
   round_ms_per_token_.assign(plans_.widths.size(), 0.0);
   round_tokens_.resize(plans_.widths.size());
-  round_ms_at_ = round_ms_again_at_ = 0;
+  round_ms_at_ = 0;
   round_trunks_.assign(plans_.widths.size(), 0);
-  // A tree's trunk: the chain one pass of its drafter's block makes (ops/draft/ref.h); a drafter that drafts nothing
-  // but trees has none.
+  // A tree's trunk: the chain one pass of its drafter's block makes (ops/draft/ref.h).
   for (size_t i = 0; i < plans_.widths.size(); ++i)
     if (plans_.drafter_trees[i]) {
       const int chain = model_->block_drafts(plans_.drafters[i]);
-      round_trunks_[i] = model_->drafts_trees(plans_.drafters[i])
-                             ? -1
-                             : std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
+      round_trunks_[i] = std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
     }
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
@@ -722,75 +708,23 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   }
   lookup_ms_.clear();
   if (plans_.widths.size() > 1 || !plans_.given.empty()) {
-    // Where a drafter's state follows its own rounds only (DV's canvas: its warm-up among the rounds), the controller
-    // enters and leaves it by the rounds' costs at the context they run at: every round timed
-    // twice, the faster kept, and again after a longer context.  Other models' rounds are timed once at the prompt's
-    // context, the costs their choice was measured with: timed so too, Qwen3.5-4B NVFP4's (plain decoding and MTP 1 to
-    // 7) took 3.8 s of a 5.6 s load instead of 1.2 of 3.1, the costs at 1024 tokens within 0.4 ms of those at 64.
-    bool restarting = false;
-    for (size_t i = 0; i < plans_.widths.size(); ++i)
-      restarting = restarting || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
-    std::vector<spec::TimedGroup> groups = {
-        {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
+    // Every round timed once at the prompt's context, the costs their choice was measured with (timed twice and again
+    // after a longer context, Qwen3.5-4B NVFP4's rounds, plain decoding and MTP 1 to 7, took 3.8 s of a 5.6 s load
+    // instead of 1.2 of 3.1, the costs at 1024 tokens within 0.4 ms of those at 64).
+    std::vector<spec::TimedGroup> groups = {{&plans_.rounds, &labels, "round", &round_ms_, 1, &round_timed_}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
                                          plain_round(), scratch_keep_, &scratch_short_, &prefill_ms, nullptr,
                                          nullptr, bindings))
       return round_refused(rc, err);
     round_ms_at_ = static_cast<int>(prompt.size());
-    // And after a longer context: a round's attention reads every key, the more the more rows it has (DV's 32 verify
-    // rows and 32 canvas rows a round of 31).  Its cost per token of context past the first.
-    const int longer = restarting ? long_calibration(opt_.max_ctx, prefill_align_) : 0;
-    if (longer > round_ms_at_ && !prompt.empty()) {
-      std::vector<int32_t> context;  // the prompt repeated, its last copy whole: both timings draft after its end
-      context.reserve(static_cast<size_t>(longer) + prompt.size());
-      while (static_cast<int>(context.size()) < longer) context.insert(context.end(), prompt.begin(), prompt.end());
-      context.erase(context.begin(), context.end() - longer);
-      const std::string what = "round at " + std::to_string(longer) + " tokens";
-      std::vector<bool> timed_again;  // the last time_at's rounds that were timed
-      auto time_at = [&](const std::vector<int32_t>& tokens, const std::string& label) {
-        std::vector<double> ms;
-        spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, tokens,
-                          {{&plans_.rounds, &labels, label.c_str(), &ms, 2, &timed_again}}, opt_.verbose, SIZE_MAX,
-                          scratch_keep_, nullptr, nullptr, nullptr, nullptr, bindings);
-        return ms;
-      };
-      std::vector<double> at = time_at(context, what);
-      // Timings another program's work disturbed would steer the choice for the engine's life (a busy CPU delays a
-      // round's launch or its wait now and then, by a round's time or more: plain decoding once timed 14.6 ms at 1024
-      // tokens against 4.4 at 64): timed again, twice at most, the faster of each timing kept, until they are what a
-      // device takes (spec::costs_plausible); else said, the output the same either way.
-      size_t plain = plans_.widths.size();
-      for (size_t i = 0; i < plans_.widths.size(); ++i)
-        if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
-      bool plausible = plain == plans_.widths.size() || spec::costs_plausible(round_ms_, at, plain);
-      for (int again = 0; again < 2 && !plausible; ++again) {
-        // A timing that failed again is no measurement (time_rounds' 1.0): the round keeps the one it has.
-        const std::vector<double> near = time_at(prompt, "round (again)");
-        const std::vector<bool> near_timed = timed_again;
-        const std::vector<double> far = time_at(context, what + " (again)");
-        for (size_t i = 0; i < at.size(); ++i) {
-          if (near_timed[i]) round_ms_[i] = round_timed_[i] ? std::min(round_ms_[i], near[i]) : near[i];
-          round_timed_[i] = round_timed_[i] || near_timed[i];
-          if (timed_again[i]) at[i] = std::min(at[i], far[i]);
-        }
-        plausible = spec::costs_plausible(round_ms_, at, plain);
-      }
-      if (!plausible)
-        log::warn("flyx: the rounds' costs timed at load disagree with each other (another program busy on this "
-                  "machine?): rounds may be chosen where they do not pay; the output is the same");
-      for (size_t i = 0; i < at.size(); ++i)
-        round_ms_per_token_[i] = std::max(0.0, (at[i] - round_ms_[i]) / (longer - round_ms_at_));
-      round_ms_again_at_ = longer;
-    }
   } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,
                                               plain_round(), scratch_keep_, &scratch_short_, &prefill_ms,
                                               nullptr, nullptr, bindings)) {
     return round_refused(rc, err);
   }
-  // A round can find the device's context failed with no status saying so here: the timings at a longer context
-  // (time_at, and their retimings) keep none, and a round whose failure keeps its stand-in passes on its own status.
-  // Nothing more runs on such a device.
+  // A round can find the device's context failed with no status saying so here: a round whose failure keeps its
+  // stand-in passes on its own status.  Nothing more runs on such a device.
   if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
   // where they choose (one plan and no lookup: nothing timed, nothing to learn).  A drafter's wider chain costs no
@@ -1020,13 +954,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   tiers.gpu = opt_.kv_gpu;
   tiers.ram = opt_.kv_ram;
   tiers.copy_gpu = opt_.kv_copy_gpu;
-  if (strata) {
-    for (int d = 0; d < model_->drafters(); ++d)
-      if (model_->drafts_trees(d))
-        return *err = std::string(model_->drafter_name(d)) + ": strata attention reads chains of drafts only", false;
-  }
-  // AUTO must read the same positions even if the file's tree drafter is disabled or refused.
-  const bool exact = opt_.draft_trees || (!strata && model_->file_drafts_trees());
+  const bool exact = opt_.draft_trees;
   if (!exact && kv_method.kind != interfaces::KvMethodKind::kExact) {
     tiers.method = strata ? FLYX_KV_STRATA : FLYX_KV_AUTO;
     tiers.method_arg = kv_method.bits;
@@ -1080,7 +1008,6 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
 std::string Engine::round_name(size_t i) const {
   const int d = plans_.drafters[i];
   const std::string width = std::to_string(plans_.widths[i]);
-  if (d >= 0 && plans_.widths[i] == 0) return std::string(model_->drafter_name(d)) + " warm-up";
   return d < 0 ? width : std::string(model_->drafter_name(d)) + (plans_.drafter_trees[i] ? " tree " : " ") + width;
 }
 
@@ -2184,12 +2111,6 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       return fail_load(lower_err);
     }
   }
-  // A tree-only drafter runs alone. If no width lowered, "all" can still use the plain and lookup
-  // rounds already built. A named drafter is required. OOM always fails in build().
-  const int refused = plans_.refused_drafter;
-  if (refused >= 0 && opt_.drafter != "all")
-    return fail_load(std::string("--drafter ") + model_->drafter_name(refused) +
-                     ": the backend does not run its rounds (" + plans_.refused + ")");
   for (const size_t i : opt_.cycle) {
     if (i < plans_.widths.size()) continue;
     std::string why = "--cycle " + std::to_string(i) + ": the rounds are";
@@ -2197,7 +2118,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       why += (k ? ", " : " ") + std::to_string(k) + " (" + round_name(k) + ")";
     return fail_load(why);
   }
-  drafter_ = refused >= 0 ? "none" : model_->drafter();
+  drafter_ = model_->drafter();
   if (drafter_ == "none") active_draft_weights_.clear();
 
   // 3. Build un-tiered session layout and reserve VAs + probe exact packed object bytes (phase=3).
@@ -2863,10 +2784,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     return unified_planner_.plan(pf_req);
   };
 
-  bool has_restarting_drafter = false;
-  for (size_t i = 0; i < plans_.widths.size(); ++i)
-    has_restarting_drafter = has_restarting_drafter || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
-  const bool can_seed_rounds = calibrate_after_pack && unified_manifest_load_ && !has_restarting_drafter &&
+  const bool can_seed_rounds = calibrate_after_pack && unified_manifest_load_ &&
                                hardware_speeds_.valid() && step_work_model_ && step_work_model_->valid();
 
   plan::LoadPlacementInput load{manifest, resources.max_obj_bytes, decode_off_gpu_keys_, session_pinned_keys_,

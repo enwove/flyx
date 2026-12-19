@@ -127,80 +127,15 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
     }
     return true;
   };
-  int pinned = -1;
-  auto lower_trees = [&](int d) {
-    const std::vector<int> drafts = model.draft_widths(d);
-    std::vector<int> tries = drafts;
-    if (fixed_width > 0) {
-      tries.clear();
-      for (auto w = drafts.rbegin(); w != drafts.rend(); ++w)
-        if (std::find(tries.begin(), tries.end(), std::min(fixed_width, *w)) == tries.end())
-          tries.push_back(std::min(fixed_width, *w));
-    }
-    std::vector<flyx_plan*> lowered;
-    std::vector<int> widths;
-    auto free_lowered = [&] {
-      for (auto* p : lowered) api->plan_free(p);
-      lowered.clear();
-    };
-    auto refuse = [&](int k, const std::string& e) {
-      out->refused += (out->refused.empty() ? "" : "; ") + std::string(model.drafter_name(d)) + " " +
-                      (k > 0 ? std::to_string(k) : std::string("warm-up")) + ": " + e;
-    };
-    for (int k : tries) {
-      if (auto why = probe_round(k, d, false, &lowered, true)) {
-        if (why->oom) return free_lowered(), out->oom = true, *err = why->msg, false;
-        refuse(k, why->msg);
-        continue;
-      }
-      widths.push_back(k);
-      if (fixed_width > 0) break;
-    }
-    if (!widths.empty() && fixed_width < 0 && model.restarts(d)) {
-      if (auto why = probe_round(0, d, false, &lowered, false)) {
-        if (why->oom) return free_lowered(), out->oom = true, *err = why->msg, false;
-        refuse(0, why->msg);
-        widths.clear();
-      } else {
-        widths.push_back(0);
-      }
-    }
-    if (widths.empty()) {
-      free_lowered();
-      out->refused_drafter = d;
-      return true;
-    }
-    for (size_t j = 0; j < widths.size(); ++j) {
-      add(widths[j], d);
-      out->drafter_trees.back() = widths[j] > 0;
-      out->rounds.push_back(lowered[j]);
-    }
-    if (fixed_width > 0) pinned = d;
-    return true;
-  };
   auto add_round = [&](int k, int d) {
     add(k, d);
     return lower_round(k, d, false, &out->rounds);
   };
   if (fixed_width < 0 && !add_round(0, -1)) return false;
   if (fixed_width != 0)
-    for (int d = 0; d < model.drafters() && pinned < 0; ++d) {
+    for (int d = 0; d < model.drafters(); ++d) {
       const std::vector<int> drafts = model.draft_widths(d);
       if (drafts.empty()) continue;
-      if (model.drafts_trees(d)) {
-        if (!lower_trees(d)) return false;
-        if (pinned >= 0) {
-          const int width = out->widths.back();
-          out->widths.assign(1, width);
-          out->drafters.assign(1, d);
-          out->drafter_trees.assign(1, true);
-          flyx_plan* keep = out->rounds.back();
-          out->rounds.pop_back();
-          for (auto* p : out->rounds) api->plan_free(p);
-          out->rounds.assign(1, keep);
-        }
-        continue;
-      }
       if (fixed_width > 0) {
         if (!add_round(std::min(fixed_width, drafts.back()), d)) return false;
       } else {
@@ -212,7 +147,6 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
   if (draft_trees && fixed_width < 0)
     for (int d = 0; d < model.drafters(); ++d)
       for (int k : draft_tree_widths()) {
-        if (model.drafts_trees(d)) break;
         if (model.widest_trees(d) && k != FLYX_MAX_ROWS - 1) continue;
         if (auto why = probe_round(k, d, false, &out->rounds, true)) {
           if (why->oom) return out->oom = true, *err = why->msg, false;
@@ -221,9 +155,6 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
         add(k, d);
         out->drafter_trees.back() = true;
       }
-  if (pinned >= 0) {
-    return lower_given_trees();
-  }
   if (given) {
     for (int k : given_widths()) {
       if (!lower_round(k, -1, true, &out->given)) return false;

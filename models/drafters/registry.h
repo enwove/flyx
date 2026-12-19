@@ -28,8 +28,7 @@ class DrafterRegistry {
   // Inspect embedded drafters in `file` and claim any drafter companions: a companion made for another model is
   // refused here, chosen or not; what a claimed drafter's own config says is read when it is chosen (below).
   // Non-drafter companion indices (such as clip/mmproj vision projectors) are appended to `unclaimed`.
-  void scan(const ModelFile& file, const TargetSpec& target, const MtpHooks* mtp, bool has_dv,
-            std::vector<int>* unclaimed);
+  void scan(const ModelFile& file, const TargetSpec& target, const MtpHooks* mtp, std::vector<int>* unclaimed);
 
   const DrafterSources& sources() const { return sources_; }
   int mtp_companion() const { return mtp_companion_; }

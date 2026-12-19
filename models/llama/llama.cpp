@@ -6,13 +6,11 @@
 // attention blocks name no q/k norm.  A .flyx file has the
 // config in its header and the names python/convert writes; a GGUF file
 // llama.cpp's metadata keys and tensor names, the same layout otherwise (Qwen3
-// only: llama.cpp's converter reorders a Llama's q and k rows).  A Llama
-// .flyx file may hold a DV drafter (models/dv.h; python/convert --dv), whose
-// canvas runs this model's own attention and MLP blocks, and a .flyx file of
-// either may hold the target's own adapters (a V-LoRA, python/convert --lora:
+// only: llama.cpp's converter reorders a Llama's q and k rows).  A .flyx file
+// of either may hold the target's own adapters (a V-LoRA, python/convert --lora:
 // the header's "lora" section), on every linear of every layer, in every pass.
 // A model of either takes a DFlash2 or DSpine drafter made for it (models/drafters/):
-// its taps and context nodes go into the programs here; DV still drafts alone.
+// its taps and context nodes go into the programs here.
 #include "models/llama/llama.h"
 
 #include <algorithm>
@@ -21,7 +19,6 @@
 
 #include "models/common/decoder_tree_model.h"
 #include "models/drafters/registry.h"
-#include "models/dv.h"
 #include "models/gguf.h"
 
 namespace flyx::models::llama {
@@ -130,17 +127,12 @@ class Llama final : public common::DecoderTreeModel {
 
   int embed_ = -1, head_ = -1;
   std::vector<int> layers_;  // per layer: attention block, MLP block
-  int dv_block_ = -1;        // DV, when it drafts
   drafters::DrafterRegistry drafters_reg_;
 };
 
 bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
   const bool qwen3 = file.arch() == "qwen3", qk_norm = qwen3;  // Qwen3 normalises each head's q and k
   const char* family = qwen3 ? "Qwen3" : "Llama";
-  // DV: in a Llama .flyx file of its own (python/convert --dv).
-  const auto& header = file.header();
-  const bool has_dv = header.contains("dv") && header.at("dv").is_object();
-  if (has_dv && (qwen3 || GgufMeta::is(file))) return *err = "a DV drafter in a file that is not a Llama .flyx", false;
   // MiniCPM5-1B's next tokens move visibly with an FP8 cache (KL 0.0064, top-1 97.2%): binary16 unless
   // the caller asks for FP8.
   kv_fp8_by_default_ = qwen3;
@@ -156,7 +148,6 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   const CompanionLora peft = find_lora(
       file, {"attn.q", "attn.k", "attn.v", "attn.o", "mlp.gate", "mlp.up", "mlp.down"}, c.layers);
   if (peft && lora.rank) return *err = "a LoRA adapter (--lora) beside a file with adapters of its own", false;
-  if (peft && has_dv) return *err = "a LoRA adapter (--lora) beside a DV drafter", false;
   trained_ctx_ = c.trained_ctx;
 
   drafters::TargetSpec target{};
@@ -167,7 +158,7 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   target.gguf = c.gguf;
 
   std::vector<int> unclaimed;
-  drafters_reg_.scan(file, target, /*mtp=*/nullptr, has_dv, &unclaimed);
+  drafters_reg_.scan(file, target, /*mtp=*/nullptr, &unclaimed);
   // a PEFT adapter beside the model (--lora) is no drafter: find_lora read it above
   unclaimed.erase(std::remove_if(unclaimed.begin(), unclaimed.end(), [&](int i) { return is_lora_companion(file, i); }),
                   unclaimed.end());
@@ -182,15 +173,12 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   std::vector<Drafter> drafters;
   if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err, &passed_over_)) return false;
   drafters_reg_.validate_selected(file, drafters, target);
-  // Only embedded DV requires exact reads independently of selection. Optional trees use the target's AUTO switch.
-  file_drafts_trees_ = has_dv;
   draft_trees_by_default_ = std::any_of(drafters.begin(), drafters.end(),
                                         [](Drafter d) { return drafts_trees_by_default(d, false); });
   if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
 
   const int H = c.hidden, layers = c.layers, V = c.vocab, I = c.inter;
   const int nh = c.n_heads, nkv = c.n_kv, hd = c.head_dim;
-  const double eps = c.eps;
   auto n = [&](const std::string& name) { return c.gguf ? gguf_name(name) : name; };  // the file's name for a tensor
   Tables& T = tables_;
   // A linear's adapter: its a [rank, in] and b [out, rank] beside the linear's weight (python/convert --lora), bf16;
@@ -237,27 +225,6 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
     }
   }
   for (Drafter kind : drafters) {
-#if FLYX_ENABLE_DV
-    if (kind == Drafter::kDv) {
-      dv::Target t;
-      t.hidden = H;
-      t.vocab = V;
-      t.n_heads = nh;
-      t.n_kv = nkv;
-      t.head_dim = hd;
-      t.inter = I;
-      t.eps = eps;
-      t.embed = embed_;
-      t.head = head_;
-      for (size_t i = 0; i < layers_.size(); i += 2) {
-        t.attn.push_back(layers_[i]);
-        t.mlp.push_back(layers_[i + 1]);
-      }
-      dv_block_ = dv::describe(T, file, t);
-      add_drafter(Drafter::kDv, dv_block_, {T.at(dv_block_).dv.tree_width, false});
-      continue;
-    }
-#endif
     DrafterReach reach;
     const int blk = drafters_reg_.attach(kind, file, T, target, /*mtp=*/nullptr, &reach);
     add_drafter(kind, blk, reach);
@@ -291,22 +258,11 @@ std::vector<flyx_node> Llama::prefill_program() const {
   add_layers(&p);
   drafters_reg_.emit_contexts(&p);
   p.push_back({FLYX_NODE_RUN, head_, 1, 0});
-  if (dv_block_ >= 0) p.push_back({FLYX_NODE_CONTEXT, dv_block_, 0, 0});  // DV's canvas starts over
   return p;
 }
 
-// Plain decoding, a round of given drafts, a block drafter's round, or DV's round or warm-up (width 0; models/dv.h).
-// Only DV's rounds run its canvas: a round of another kind leaves it behind, and DV's next round starts it over.
+// Plain decoding, a round of given drafts or a block drafter's round.
 std::vector<flyx_node> Llama::round_program(int width, int d, bool given) const {
-#if FLYX_ENABLE_DV
-  if (!given && d >= 0 && drafters_.at(size_t(d)).kind == Drafter::kDv) {
-    std::vector<flyx_node> verify;
-    verify.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-    for (int b : layers_) verify.push_back({FLYX_NODE_RUN, b, 0, 0});
-    verify.push_back({FLYX_NODE_RUN, head_, 0, 0});
-    return dv::round_program(drafters_.at(size_t(d)).block, width, verify);
-  }
-#endif
   std::vector<flyx_node> p;
   if (width > 0)
     p.push_back(given ? flyx_node{FLYX_NODE_GIVEN, -1, width, 0}

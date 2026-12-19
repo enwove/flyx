@@ -5,9 +5,9 @@
 // the same conversation again cancels the running one, while raw prompts of
 // different clients that are the same or extend one another all run (raw-clients);
 // a queued job can be cancelled; a prompt longer than the context is refused
-// when it starts.  With `dv`, a DV file's rounds in requests at once (dv_main).
+// when it starts.
 //
-//   scheduler_test MODEL.flyx BACKEND [dv | queue | history | raw-clients | session-keys | ...]
+//   scheduler_test MODEL.flyx BACKEND [queue | history | raw-clients | session-keys | ...]
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -1169,97 +1169,6 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
   refuse_from = refuse_count = 0;
 }
 
-// A DV file's rounds in requests that run at once: every round DV's warm-up (EngineOptions::cycle),
-// so that the sessions' rounds of several sessions are all warm-ups (launch_batch: plain decoding's rows together,
-// the canvas pass a sequence at a time); a cycle of its warm-up, its trees and plain decoding (the trees alone, the
-// others together where they meet); and the rounds chosen (DV does not draft while the rounds are batched).  Greedy,
-// sampled for one seed and with penalties, each request gives plain decoding's text, alone and beside the others.
-int dv_main(const char* model, const char* backend) {
-  EngineOptions eo;
-  eo.backend = backend;
-  eo.max_ctx = 1024;
-  eo.prefill_chunk = 16;
-  eo.kv = FLYX_KV_16;
-  eo.drafter = "dv";
-  size_t plain = 0, warm = 0, narrow = 0, wide = 0;
-  {
-    Engine e;
-    std::string err;
-    if (!e.load(model, eo, &err)) {
-      std::printf("load failed: %s\n", err.c_str());
-      return 1;
-    }
-    int lo = 1 << 30, hi = 0;
-    for (size_t i = 0; i < e.widths().size(); ++i) {
-      const int w = e.widths()[i];
-      if (e.round_drafters()[i] < 0) plain = i;
-      else if (w == 0) warm = i;
-      else if (w < lo) lo = w, narrow = i;
-      if (e.round_drafters()[i] >= 0 && w > hi) hi = w, wide = i;
-    }
-    check(e.widths().size() == 4 && e.round_drafters()[warm] == 0 && lo < hi,
-          "DV's rounds: plain decoding, its warm-up, trees of " + std::to_string(lo) + " and " + std::to_string(hi));
-  }
-  SchedulerOptions so;
-  so.max_sessions = 3;
-  so.verbose = std::getenv("FLYX_TEST_VERBOSE") ? 1 : 0;
-  EngineOptions warmed = eo, cycled = eo, plain_eo = eo;
-  warmed.cycle = {warm};
-  cycled.cycle = {warm, plain, warm, narrow, warm, wide, plain, plain, warm, narrow, narrow, wide};
-  plain_eo.speculative = false;
-  plain_eo.drafter = "none";
-  for (EngineOptions* o : {&eo, &warmed, &cycled, &plain_eo}) o->verbose = so.verbose;  // the backend's batch count
-  Scheduler sched_plain(model, plain_eo, so), sched_warmed(model, warmed, so), sched_cycled(model, cycled, so),
-      sched_chosen(model, eo, so);
-  std::string err;
-  for (Scheduler* sched : {&sched_plain, &sched_warmed, &sched_cycled, &sched_chosen})
-    if (!sched->ok(&err)) {
-      std::printf("load failed: %s\n", err.c_str());
-      return 1;
-    }
-  const int N = 40;
-  const std::vector<std::string> prompts = {"alpha beta gamma delta " + words("one two three", 4),
-                                            "The quick brown fox " + words("jumps over", 6),
-                                            "An unrelated request " + words("of its own", 6)};
-  const std::vector<SamplingParams> samplings = {SamplingParams{}, SamplingParams{0.9f, 0.9f, 40, 4242},
-                                                 SamplingParams{0.8f, 1.f, 0, 7, 1.5f, 0.25f}};
-  const char* kinds[] = {"greedy", "sampled for one seed", "sampled, with penalties"};
-  for (size_t s = 0; s < samplings.size(); ++s) {
-    auto request = [&](Scheduler& sched, size_t k) {
-      Request rq = raw(sched, "p" + std::to_string(k), prompts[k], N);
-      rq.gen.sampling = samplings[s];
-      return rq;
-    };
-    std::vector<std::string> want;
-    for (size_t k = 0; k < prompts.size(); ++k) {
-      auto r = send(sched_plain, request(sched_plain, k));
-      r->wait();
-      want.push_back(r->text);
-    }
-    for (Scheduler* sched : {&sched_warmed, &sched_cycled, &sched_chosen}) {
-      const std::string which = sched == &sched_warmed   ? "every round DV's warm-up"
-                                : sched == &sched_cycled ? "rounds cycled (warm-ups, trees, plain)"
-                                                   : "rounds chosen";
-      bool alone = true, together = true, ended = true;
-      for (size_t k = 0; k < prompts.size(); ++k) {
-        auto r = send(*sched, request(*sched, k));
-        r->wait();
-        alone = alone && r->text == want[k];
-      }
-      std::vector<std::unique_ptr<Reply>> at_once;
-      for (size_t k = 0; k < prompts.size(); ++k) at_once.push_back(send(*sched, request(*sched, k)));
-      for (size_t k = 0; k < prompts.size(); ++k) {
-        at_once[k]->wait();
-        ended = ended && at_once[k]->done;
-        together = together && at_once[k]->text == want[k];
-      }
-      check(!want[0].empty() && alone && ended && together,
-            std::string("DV, ") + kinds[s] + ", " + which + ": plain decoding's text alone and three at once");
-    }
-  }
-  return flyx::test::finish("scheduler_test (DV)");
-}
-
 // Observe every publication and launch in scheduler order.
 struct FusedLaunchLog {
   std::vector<size_t> published;          // the items whose home was published, in call order
@@ -1311,10 +1220,9 @@ int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   check_fused_batch_publisher();  // no model: every mode checks it
   if (argc < 3) {
-    std::fprintf(stderr, "usage: scheduler_test MODEL.flyx BACKEND [dv]\n");
+    std::fprintf(stderr, "usage: scheduler_test MODEL.flyx BACKEND [mode]\n");
     return 2;
   }
-  if (argc > 3 && std::string(argv[3]) == "dv") return dv_main(argv[1], argv[2]);
   EngineOptions eo;
   eo.backend = argv[2];
   eo.max_ctx = 2048;

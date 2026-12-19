@@ -3,7 +3,7 @@
 // state table (blocks.h), one block for each of the description's, with the
 // weights uploaded as the kernels want them: projections that share an input
 // stacked (q|k|v, gate|up, the GDN in-projection, every DFlash2 layer's
-// context k|v, DV's adapters on one input), norms as float.  Knows block
+// context k|v), norms as float.  Knows block
 // kinds, not models.
 #include "backends/common/target_stacks.h"
 #include "backends/cuda/loader/draft_experts.h"
@@ -91,7 +91,6 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
     sm.gdn.push_back(-1);
     sm.sconv.push_back(-1);
     sm.ring.push_back(false);
-    sm.canvas.push_back(false);
     switch (s.kind) {
       case FLYX_STATE_KV:
         sm.kv.back() = int(m->states.kv.size());
@@ -126,10 +125,6 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
         m->states.ring_width = s.width;
         sm.ring.back() = true;
         break;
-      case FLYX_STATE_CANVAS:  // DV's: a sequence keeps one once DV's rounds run here (docs/design/dv.md)
-        expect(s.slots >= 2 && s.width == d.hidden && s.topk == 16 && s.rank >= 1, "a DV canvas of these sizes");
-        sm.canvas.back() = true;
-        break;
       default: throw std::runtime_error("state kind " + std::to_string(s.kind) + ": not implemented by this backend");
     }
   }
@@ -153,27 +148,6 @@ struct AdapterPart {
   size_t depth = 0;  // an expert stack's a [E, rank, K]: each expert's rows as uploaded, past its stored rank's zeros
 };
 using AdapterPiece = std::vector<AdapterPart>;
-
-AdapterPiece weights_piece(const WeightLoader& L, const std::vector<int>& ws) {
-  AdapterPiece p;
-  for (int w : ws) p.push_back({w, WeightLoader::numel(L.t(w)), {}, {}});
-  return p;
-}
-
-// A DV layer's adapters as uploaded, in order: the a's that read one input stacked (q|k|v, gate|up), then each b.
-std::vector<AdapterPiece> dv_adapters(const WeightLoader& L, const flyx_dv_layer_block& b) {
-  const flyx_lora* a = b.lora;
-  std::vector<AdapterPiece> pieces;
-  for (const std::vector<int>& ws : std::vector<std::vector<int>>{
-           {a[FLYX_LIN_Q].a, a[FLYX_LIN_K].a, a[FLYX_LIN_V].a},
-           {a[FLYX_LIN_O].a},
-           {a[FLYX_LIN_GATE].a, a[FLYX_LIN_UP].a},
-           {a[FLYX_LIN_DOWN].a},
-           {a[FLYX_LIN_Q].b}, {a[FLYX_LIN_K].b}, {a[FLYX_LIN_V].b}, {a[FLYX_LIN_O].b},
-           {a[FLYX_LIN_GATE].b}, {a[FLYX_LIN_UP].b}, {a[FLYX_LIN_DOWN].b}})
-    pieces.push_back(weights_piece(L, ws));
-  return pieces;
-}
 
 // A block's adapted rank: its linears' with an adapter, one rank and scale (0: none on any), the scale to *scale.
 int block_rank(const flyx_lora* l, int n, float* scale_out = nullptr) {
@@ -253,8 +227,8 @@ std::vector<AdapterPiece> block_adapters(const WeightLoader& L, const flyx_lora*
 }
 
 // Every adapter in one allocation, carved in order (each piece on 256 bytes, as cudaMalloc places them): past 1 MiB,
-// Windows' driver gives an allocation whole 2 MiB, and DV's adapters of rank 256 are 1.1 to 2.3 MiB each (MiniCPM5-1B:
-// one allocation each took 190 MiB more than their 0.37 GB, which memory() never counted); a V-LoRA's of rank 64 are
+// Windows' driver gives an allocation whole 2 MiB (adapters of rank 256 of 1.1 to 2.3 MiB each, one allocation each,
+// took 190 MiB more than their 0.37 GB on MiniCPM5-1B, which memory() never counted); a V-LoRA's of rank 64 are
 // 264 pieces of 32 KiB to 0.6 MiB.
 // A piece of the same weights (the blocks of a looped layer's visits share their physical layer's adapters) is
 // uploaded once: the first take's.
@@ -882,111 +856,6 @@ DFlashBlock dspine(WeightLoader& L, const flyx_model_desc& d, const flyx_dspine_
   return f;
 }
 
-#if FLYX_ENABLE_DV
-// A DV canvas layer: the target blocks it runs, its norms, its adapters (one rank, on every linear) uploaded in
-// bf16 with the a's that read one input stacked, carved from `carve`.
-DvLayer dv_layer(WeightLoader& L, const flyx_model_desc& d, const flyx_dv_layer_block& b, AdapterCarve& carve) {
-  DvLayer l;
-  expect(b.attn >= 0 && b.attn < d.n_blocks && d.blocks[b.attn].kind == FLYX_BLOCK_ATTN && b.mlp >= 0 &&
-             b.mlp < d.n_blocks && d.blocks[b.mlp].kind == FLYX_BLOCK_MLP,
-         "a DV layer names no attention and MLP block of the target");
-  const flyx_attn_block& at = d.blocks[b.attn].attn;
-  const flyx_mlp_block& f = d.blocks[b.mlp].mlp;
-  const int q = at.n_heads * at.head_dim, kv = at.n_kv * at.head_dim;
-  const int in[FLYX_LINS] = {at.hidden, at.hidden, at.hidden, q, f.hidden, f.hidden, f.inter};
-  const int out[FLYX_LINS] = {q, kv, kv, at.hidden, f.inter, f.inter, f.hidden};
-  l.attn = b.attn;
-  l.mlp = b.mlp;
-  l.rank = b.lora[0].rank;
-  l.scale = b.lora[0].scale;
-  expect(std::isfinite(l.scale), "a DV adapter's scale is not finite");
-  for (int i = 0; i < FLYX_LINS; ++i) {
-    const flyx_lora& a = b.lora[i];
-    expect(a.a >= 0 && a.b >= 0 && a.rank == l.rank && l.rank >= 1 && a.scale == l.scale,
-           "a DV layer without an adapter of one rank and scale on every linear");
-    const flyx_tensor_view *ta = L.t(a.a), *tb = L.t(a.b);
-    expect(ta->ndim == 2 && tb->ndim == 2 && ta->shape[0] == l.rank && ta->shape[1] == in[i] &&
-               tb->shape[0] == out[i] && tb->shape[1] == l.rank,
-           std::string(ta->name) + ": a DV adapter of another shape than its linear's");
-  }
-  l.norm = norm(L, b.norm);
-  l.post_norm = norm(L, b.post_norm);
-  Lin* to[] = {&l.a_qkv, &l.a_o, &l.a_gu, &l.a_down, &l.b_q, &l.b_k, &l.b_v, &l.b_o, &l.b_gate, &l.b_up, &l.b_down};
-  const auto pieces = dv_adapters(L, b);
-  if (L.model()->slab_sink) {
-    for (size_t i = 0; i < pieces.size(); ++i) {
-      const size_t n = AdapterCarve::piece(pieces[i]);
-      bf16* p = L.model()->alloc<bf16>(n);
-      if (!L.model()->slab_sink->measure_only) {
-        size_t off = 0;
-        for (const AdapterPart& part : pieces[i]) {
-          L.put_bf16(p + off, part.w, part.rows);
-          off += part.n;
-        }
-      }
-      *to[i] = Lin{p};
-    }
-  } else {
-    for (size_t i = 0; i < pieces.size(); ++i) *to[i] = Lin{carve.take(L, pieces[i])};
-  }
-  return l;
-}
-
-// DV: the canvas's final norm as float, its MASK embedding and residual context in bf16 (stored so: the canvas runs
-// in the model's dtype), the selector in float32.
-// The selector's tables [vocab, sel_rank] are made from these and the embedding when a plan first drafts with them
-// (make_dv_tables).
-DvBlock dv(WeightLoader& L, const flyx_model_desc& d, const flyx_dv_block& b, const StateMap& sm) {
-  DvBlock v;
-  expect(b.hidden == d.hidden && b.vocab == d.vocab, "a DV of another hidden size or vocabulary than the target's");
-  v.hidden = b.hidden;
-  v.vocab = b.vocab;
-  v.slots = b.slots;
-  v.tree = b.tree;
-  v.tree_width = b.tree_width;
-  v.beam = b.beam;
-  v.cov = b.cov != 0;
-  v.pool_ranks = b.pool_ranks;
-  v.topk = b.topk;
-  v.res_k = b.res_k;
-  v.mask_token = b.mask_token;
-  v.causal = b.causal != 0;
-  v.fill = b.fill;
-  v.sel_temp = b.sel_temp;
-  v.embed = b.embed;
-  v.head = b.head;
-  v.first_layer = b.first_layer;
-  v.n_layers = b.layers;
-  for (int j = 0; j < b.layers; ++j)
-    expect(b.first_layer >= 0 && b.first_layer + j < d.n_blocks &&
-               d.blocks[b.first_layer + j].kind == FLYX_BLOCK_DV_LAYER,
-           "DV's layers are not its layer blocks");
-  v.norm = norm(L, b.norm);
-  expect(L.t(b.mask_emb)->ndim == 1 && L.t(b.mask_emb)->shape[0] == b.hidden, "DV's MASK embedding is [hidden]");
-  v.mask_emb = L.mat(b.mask_emb);
-  v.res_in = Lin{L.mat(b.res_in)};
-  v.res_out = Lin{L.mat(b.res_out)};
-  v.sel_rank = b.sel_rank;
-  for (int w : {b.sel_a, b.sel_h, b.sel_b})
-    expect(L.t(w)->dtype == FLYX_DT_F32 && L.t(w)->ndim == 2 && L.t(w)->shape[0] == b.sel_rank &&
-               L.t(w)->shape[1] == b.hidden,
-           std::string(L.t(w)->name) + ": the DV selector's A, H and B are float32 [rank, hidden]");
-  v.sel_a = L.vec(b.sel_a);
-  v.sel_h = L.vec(b.sel_h);
-  v.sel_b = L.vec(b.sel_b);
-  if (L.model()->slab_sink && L.model()->slab_sink->measure_only) {
-    v.sel_alpha = 0.f;
-  } else {
-    const std::vector<float> alpha = L.host_f32(b.sel_alpha);
-    expect(alpha.size() == 1, "the DV selector's alpha is one number");
-    v.sel_alpha = alpha[0];
-  }
-  expect(b.canvas >= 0 && b.canvas < int(sm.canvas.size()) && sm.canvas[size_t(b.canvas)], "DV names no canvas state");
-  const flyx_state& c = d.states[b.canvas];
-  expect(c.slots == b.slots && c.topk == b.topk && c.rank == b.sel_rank, "DV and its canvas differ in shape");
-  return v;
-}
-#endif
 
 LoopWeights loop_weights(WeightLoader& L, int down, int gain, int forget, int hidden, int rank) {
   auto shaped = [&](int w, int N, int K) {
@@ -2352,45 +2221,6 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         put_block(m, i, std::move(e));
         break;
       }
-#if FLYX_ENABLE_DV
-      case FLYX_BLOCK_DV: {
-        const flyx_dv_block& x = b.dv;
-        DvBlock v;
-        v.hidden = x.hidden;
-        v.vocab = x.vocab;
-        v.slots = x.slots;
-        v.tree = x.tree;
-        v.tree_width = x.tree_width;
-        v.beam = x.beam;
-        v.cov = x.cov != 0;
-        v.pool_ranks = x.pool_ranks;
-        v.topk = x.topk;
-        v.res_k = x.res_k;
-        v.mask_token = x.mask_token;
-        v.causal = x.causal != 0;
-        v.fill = x.fill;
-        v.sel_temp = x.sel_temp;
-        v.sel_rank = x.sel_rank;
-        v.embed = x.embed;
-        v.head = x.head;
-        v.first_layer = x.first_layer;
-        v.n_layers = x.layers;
-        m->dv_block = i;
-        if (m->head_block < 0) m->head_block = v.head;
-        put_block(m, i, std::move(v));
-        break;
-      }
-      case FLYX_BLOCK_DV_LAYER: {
-        const flyx_dv_layer_block& x = b.dv_layer;
-        DvLayer l;
-        l.attn = x.attn;
-        l.mlp = x.mlp;
-        l.rank = x.lora[0].rank;
-        l.scale = x.lora[0].scale;
-        put_block(m, i, std::move(l));
-        break;
-      }
-#endif
       // The vision encoder's blocks keep no state in a text session and no pass buffer past the multimodal staging
       // (prefill_rows_bytes); their weights are the estimate's vision bytes.  Unsized, every model loaded with its
       // projector lost the session and pass sizing: Qwen4-35B-A3B with MTP priced at the runtime floor, its session
@@ -2595,12 +2425,6 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
       t.post_proj = L.lin_quant(g.post_proj, dq.mtp);
       return Block{std::move(t)};
     }
-#if FLYX_ENABLE_DV
-    case FLYX_BLOCK_DV:
-      return Block{dv(L, d, b.dv, sm)};
-    case FLYX_BLOCK_DV_LAYER:
-      return Block{dv_layer(L, d, b.dv_layer, carve)};
-#endif
     default:
       throw std::runtime_error("bind_single_block: unsupported block kind " + std::to_string(b.kind));
   }
@@ -2673,14 +2497,6 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       q(b.dspark_layer.k_ctx); q(b.dspark_layer.v_ctx);
       q(b.dspark_layer.gate); q(b.dspark_layer.up); q(b.dspark_layer.down);
       break;
-#if FLYX_ENABLE_DV
-    case FLYX_BLOCK_DV:
-      q(b.dv.mask_emb); q(b.dv.res_in); q(b.dv.res_out); q(b.dv.sel_a); q(b.dv.sel_h); q(b.dv.sel_b);
-      break;
-    case FLYX_BLOCK_DV_LAYER:
-      for (int li = 0; li < FLYX_LINS; ++li) { q(b.dv_layer.lora[li].a); q(b.dv_layer.lora[li].b); }
-      break;
-#endif
     default: break;
   }
 }
@@ -2849,22 +2665,6 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
     track_lin(g->post_proj);
     track_lin(g->centroids);
     track(g->token_order);
-  } else if (auto* v = std::get_if<DvBlock>(&blk)) {
-    track_norm(v->norm);
-    track(v->mask_emb);
-    track_lin(v->res_in);
-    track_lin(v->res_out);
-    track(v->sel_a);
-    track(v->sel_h);
-    track(v->sel_b);
-    track(v->sel_ta);
-    track(v->sel_tb);
-  } else if (auto* vl = std::get_if<DvLayer>(&blk)) {
-    track_norm(vl->norm);
-    track_norm(vl->post_norm);
-    for (Lin* x : {&vl->a_qkv, &vl->a_o, &vl->a_gu, &vl->a_down, &vl->b_q, &vl->b_k, &vl->b_v, &vl->b_o, &vl->b_gate,
-                   &vl->b_up, &vl->b_down})
-      track_lin(*x);
   }
 }
 
@@ -3062,7 +2862,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
       }
     }
   }
-  // Force EVERY in-model drafter block (MTP, KV-shared MTP, DFlash2, DSpine, DSpark, EAGLE-4, DV and all of their
+  // Force EVERY in-model drafter block (MTP, KV-shared MTP, DFlash2, DSpine, DSpark, EAGLE-4 and all of their
   // layer/child/dedicated-IO blocks) into paged drafter_weights: zero silent fallback to fixed VRAM.
   const std::vector<char> mtp_parts = mtp_part_blocks_of(sd);
   for (int i = 0; i < sd.n_blocks; ++i) {
@@ -3070,7 +2870,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
     const int k = b.kind;
     if (mtp_parts[size_t(i)] || k == FLYX_BLOCK_DSPARK || k == FLYX_BLOCK_DSPARK_LAYER ||
         k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DFLASH2_LAYER || k == FLYX_BLOCK_DSPINE ||
-        k == FLYX_BLOCK_DSPINE_LAYER || k == FLYX_BLOCK_EAGLE4 || k == FLYX_BLOCK_DV || k == FLYX_BLOCK_DV_LAYER) {
+        k == FLYX_BLOCK_DSPINE_LAYER || k == FLYX_BLOCK_EAGLE4) {
       sk.block_is_paged[size_t(i)] = 1;
     } else if (k == FLYX_BLOCK_KV_SHARED_MTP) {
       const auto& g = b.kv_shared_mtp;
@@ -3085,8 +2885,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   auto is_drafter_kind = [](int k) {
     return k == FLYX_BLOCK_MTP || k == FLYX_BLOCK_KV_SHARED_MTP || k == FLYX_BLOCK_EAGLE4 ||
            k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DFLASH2_LAYER || k == FLYX_BLOCK_DSPINE ||
-           k == FLYX_BLOCK_DSPINE_LAYER || k == FLYX_BLOCK_DSPARK || k == FLYX_BLOCK_DSPARK_LAYER ||
-           k == FLYX_BLOCK_DV || k == FLYX_BLOCK_DV_LAYER;
+           k == FLYX_BLOCK_DSPINE_LAYER || k == FLYX_BLOCK_DSPARK || k == FLYX_BLOCK_DSPARK_LAYER;
   };
   for (int i = 0; i < sd.n_blocks; ++i) {
     if ((sk.is_draft[size_t(i)] || is_drafter_kind(sd.blocks[i].kind)) && !sk.block_is_paged[size_t(i)]) {
@@ -3276,23 +3075,6 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         fill_lin_w(g->centroids, gb.centroids);
         g->token_order = reinterpret_cast<int*>(const_cast<uint8_t*>(kShaped));
       }
-#if FLYX_ENABLE_DV
-    } else if (auto* v = std::get_if<DvBlock>(&blk)) {
-      v->norm = fill_norm(b.dv.norm);
-      v->mask_emb = sent_b;
-      v->res_in = Lin{sent_b};
-      v->res_out = Lin{sent_b};
-      v->sel_a = sent_f;
-      v->sel_h = sent_f;
-      v->sel_b = sent_f;
-      v->sel_tables_paged = true;
-    } else if (auto* vl = std::get_if<DvLayer>(&blk)) {
-      vl->norm = fill_norm(b.dv_layer.norm);
-      vl->post_norm = fill_norm(b.dv_layer.post_norm);
-      for (Lin* x : {&vl->a_qkv, &vl->a_o, &vl->a_gu, &vl->a_down, &vl->b_q, &vl->b_k, &vl->b_v, &vl->b_o, &vl->b_gate,
-                     &vl->b_up, &vl->b_down})
-        *x = Lin{sent_b};
-#endif
     }
   }
 
@@ -3303,7 +3085,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   assign_feature_taps(m->blocks, m->hidden);
 
   // Record active_draft_weights from shaped drafter linears: the first drafter the model holds of KV-shared MTP,
-  // EAGLE-4, DFlash2 or DSpine, DSpark, MTP (a model drafts with one of them beside an MTP layer), else DV's.
+  // EAGLE-4, DFlash2 or DSpine, DSpark, MTP (a model drafts with one of them beside an MTP layer).
   const ModelDrafters& dr = m->drafters;
   const int active_draft = dr.has(DrafterKind::kKvSharedMtp) ? dr.block_of(DrafterKind::kKvSharedMtp)
                            : dr.has(DrafterKind::kEagle4)    ? dr.block_of(DrafterKind::kEagle4)
@@ -3311,7 +3093,6 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
                            : dr.has(DrafterKind::kDSpark)    ? dr.block_of(DrafterKind::kDSpark)
                                                              : dr.block_of(DrafterKind::kMtp);
   if (active_draft >= 0) m->active_draft_weights = held_precision(drafter_lins(m, active_draft));
-  else if (m->dv_block >= 0) m->active_draft_weights = "exact";
 
   // Bind fixed (non-paged) weights and stores immediately so free VRAM is exact before solving plan_0.
   WeightLoader L(m, sd);
@@ -3327,7 +3108,6 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
     const flyx_block& b = sd.blocks[i];
     std::vector<AdapterPiece> pieces;
     int in[kRelLoras], out[kRelLoras];
-    if (b.kind == FLYX_BLOCK_DV_LAYER && !sk.block_is_paged[size_t(i)]) pieces = dv_adapters(L, b.dv_layer);
     if (b.kind == FLYX_BLOCK_ATTN) attn_dims(b.attn, in, out), pieces = block_adapters(L, b.attn.lora, 4, in, out);
     if (b.kind == FLYX_BLOCK_MLP) mlp_dims(b.mlp, in, out), pieces = block_adapters(L, b.mlp.lora, 3, in, out);
     if (b.kind == FLYX_BLOCK_GDN) gdn_dims(b.gdn, in, out), pieces = block_adapters(L, b.gdn.lora, 5, in, out);
@@ -3411,7 +3191,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
     }
   }
 
-  // 2. Non-paged fixed blocks (MTP MoE, Vision*, DSpine, EAGLE4, DV, KV_SHARED_MTP, PerLayerInput, non-packable MoE).
+  // 2. Non-paged fixed blocks (MTP MoE, Vision*, DSpine, EAGLE4, KV_SHARED_MTP, PerLayerInput, non-packable MoE).
   for (int i = 0; i < sd.n_blocks; ++i) {
     if (sk.block_is_paged[size_t(i)]) continue;
     const flyx_block& b = sd.blocks[i];
@@ -3440,10 +3220,6 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         put_block(m, i, std::move(p));
         break;
       }
-#if FLYX_ENABLE_DV
-      case FLYX_BLOCK_DV: put_block(m, i, dv(L, sd, b.dv, sk.sm)); break;
-      case FLYX_BLOCK_DV_LAYER: put_block(m, i, dv_layer(L, sd, b.dv_layer, *carve_sp)); break;
-#endif
       default:
         // Any remaining non-paged block (e.g. non-paged ATTN/MLP/HC of an unpaged MTP, DSpine's and EAGLE-4's blocks)
         // bound directly.
@@ -3534,14 +3310,6 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         case FLYX_BLOCK_KV_SHARED_MTP:
           mark_w(b.kv_shared_mtp.token_order);
           break;
-#if FLYX_ENABLE_DV
-        case FLYX_BLOCK_DV:
-          mark_w(b.dv.norm.w); mark_w(b.dv.mask_emb); mark_w(b.dv.sel_alpha);
-          break;
-        case FLYX_BLOCK_DV_LAYER:
-          mark_w(b.dv_layer.norm.w); mark_w(b.dv_layer.post_norm.w);
-          break;
-#endif
         default: break;
       }
     }
@@ -3693,90 +3461,5 @@ int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_opt
   return fail_exception(error, "qsa_host_bytes_per_position: ");
 }
 
-#if FLYX_ENABLE_DV
-void make_dv_tables(flyx_bmodel* m, int i) {
-  DvBlock& v = block<DvBlock>(m, i);
-  if (v.sel_ta || v.sel_tables_paged) return;
-  const size_t n = size_t(v.vocab) * size_t(v.sel_rank);
-  float* t = m->alloc<float>(2 * n);  // out of GPU memory: lowering fails, and the engine has the backend trim
-  dv_selector_tables(v.sel_a, v.sel_b, v.sel_rank, block<EmbedBlock>(m, v.embed).table, v.vocab, v.hidden, t, t + n,
-                     nullptr);
-  CK(cudaDeviceSynchronize());  // before any session's stream (non-blocking) reads them
-  v.sel_ta = t;
-  v.sel_tb = t + n;
-}
-
-bool build_dv_tables_into(flyx_bmodel* m, int i, float* dst_ta, float* dst_tb, bool to_device) {
-  if (!m || i < 0 || size_t(i) >= m->blocks.size() || !dst_ta || !dst_tb) return false;
-  const DvBlock& v = block<DvBlock>(m, i);
-  const EmbedBlock& E = block<EmbedBlock>(m, v.embed);
-  if (!v.sel_a || !v.sel_b || !E.table || v.vocab <= 0 || v.sel_rank <= 0 || v.hidden <= 0) return false;
-  struct DevGuard {
-    void* p = nullptr;
-    ~DevGuard() { if (p) cudaFree(p); }
-  };
-  auto is_dev = [](const void* p) {
-    cudaPointerAttributes attr{};
-    if (cudaPointerGetAttributes(&attr, p) != cudaSuccess) {
-      cudaGetLastError();
-      return false;
-    }
-    return attr.type == cudaMemoryTypeDevice;
-  };
-  const size_t ab_bytes = size_t(v.sel_rank) * size_t(v.hidden) * sizeof(float);
-  DevGuard a_g, b_g, e_g, ta_g, tb_g;
-  const float* da = v.sel_a;
-  const float* db = v.sel_b;
-  if (!is_dev(da)) {
-    if (cuda_alloc_device(&a_g.p, ab_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
-    CK(cudaMemcpy(a_g.p, da, ab_bytes, cudaMemcpyHostToDevice));
-    da = static_cast<const float*>(a_g.p);
-  }
-  if (!is_dev(db)) {
-    if (cuda_alloc_device(&b_g.p, ab_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
-    CK(cudaMemcpy(b_g.p, db, ab_bytes, cudaMemcpyHostToDevice));
-    db = static_cast<const float*>(b_g.p);
-  }
-  const bool e_on_dev = is_dev(E.table);
-  if (e_on_dev && to_device) {
-    dv_selector_tables(da, db, v.sel_rank, E.table, v.vocab, v.hidden, dst_ta, dst_tb, nullptr);
-    CK(cudaDeviceSynchronize());
-    return true;
-  }
-  constexpr int kRun = 4096;
-  const int chunk = std::min(kRun, v.vocab);
-  if (!e_on_dev) {
-    if (cuda_alloc_device(&e_g.p, size_t(chunk) * size_t(v.hidden) * sizeof(bf16)) != cudaSuccess) {
-      cudaGetLastError();
-      return false;
-    }
-  }
-  if (!to_device) {
-    const size_t out_bytes = size_t(chunk) * size_t(v.sel_rank) * sizeof(float);
-    if (cuda_alloc_device(&ta_g.p, out_bytes) != cudaSuccess || cuda_alloc_device(&tb_g.p, out_bytes) != cudaSuccess) {
-      cudaGetLastError();
-      return false;
-    }
-  }
-  for (int r0 = 0; r0 < v.vocab; r0 += chunk) {
-    const int n = std::min(chunk, v.vocab - r0);
-    const bf16* de = E.table + size_t(r0) * size_t(v.hidden);
-    if (!e_on_dev) {
-      CK(cudaMemcpy(e_g.p, de, size_t(n) * size_t(v.hidden) * sizeof(bf16), cudaMemcpyHostToDevice));
-      de = static_cast<const bf16*>(e_g.p);
-    }
-    float* ota = to_device ? (dst_ta + size_t(r0) * size_t(v.sel_rank)) : static_cast<float*>(ta_g.p);
-    float* otb = to_device ? (dst_tb + size_t(r0) * size_t(v.sel_rank)) : static_cast<float*>(tb_g.p);
-    dv_selector_tables(da, db, v.sel_rank, de, n, v.hidden, ota, otb, nullptr);
-    if (!to_device) {
-      const size_t bytes = size_t(n) * size_t(v.sel_rank) * sizeof(float);
-      CK(cudaMemcpy(dst_ta + size_t(r0) * size_t(v.sel_rank), ota, bytes, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(dst_tb + size_t(r0) * size_t(v.sel_rank), otb, bytes, cudaMemcpyDeviceToHost));
-    }
-  }
-  CK(cudaDeviceSynchronize());
-  return true;
-}
-#endif
 
 }  // namespace flyx::cuda

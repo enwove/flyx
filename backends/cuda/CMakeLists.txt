@@ -97,10 +97,6 @@ function(flyx_configure_cuda_lib target archs)
 endfunction()
 
 add_library(flyx_cuda_kernels STATIC ${FLYX_CUDA_KERNEL_SOURCES})
-target_compile_definitions(flyx_cuda_kernels INTERFACE FLYX_ENABLE_DV=$<BOOL:${FLYX_ENABLE_DV}>)
-if(FLYX_ENABLE_DV)
-  target_sources(flyx_cuda_kernels PRIVATE kernels/dv.cu)
-endif()
 flyx_configure_cuda_lib(flyx_cuda_kernels "${FLYX_CUDA_ARCHS}" USES_TABLES)
 
 set(flyx_compat_archs ${FLYX_CUDA_ARCHS})

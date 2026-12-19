@@ -7,8 +7,7 @@
 // and from the same timings the bf16 and nvfp4 rules for shapes no table lists; with NxK arguments, those bf16 GEMMs
 // alone, shape by shape, for a table that inherits the rest: a model's GEMMs as the engine runs them,
 // --backend-opt log_shapes), rows (bf16 GEMMs of 17..64 rows on
-// MiniCPM5-1B's layers, DV's adapters and head: bf16_rows, a round's in three parts, and bf16_draft, a drafting pass's
-// in one, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML block kernels'
+// MiniCPM5-1B's layers and head: bf16_rows, a round's in three parts, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML block kernels'
 // rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full staged
 // window), and moe_gate_up (MoE layers' fused gate|up GEMMs on dp4a: a moe_dp4a configuration by block type and rows).
 // FILE: GGUF files; the
@@ -1103,32 +1102,23 @@ int tune_strata_placement(const char* file) {
   }
   return 0;
 }
-// ---- bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (rows): bf16_rows and bf16_draft --------------------------------
-// MiniCPM5-1B's layers and head, what a tree round of more than 16 rows verifies (bf16_rows), and the
-// shapes the first weight of each of a DV canvas pass's launches has (bf16_draft: dv_context's gemm_draft picks its
-// tile and unroll by it; the chunks are K's, gemm_draft_chunks, so only those configurations are measured).
+// ---- bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (rows): bf16_rows -----------------------------------------------
+// MiniCPM5-1B's layers and head, what a tree round of more than 16 rows verifies (bf16_rows, three parts).  No pass
+// runs the one-part family (bf16_draft) now: its tables' rules stay as measured.
 struct MtShape {
-  const char* family;
   int N, K;
   const char* what;
 };
-const MtShape kMtShapes[] = {
-    {"bf16_rows", 2560, 1536, "MiniCPM5-1B q|k|v"},        {"bf16_rows", 1536, 2048, "MiniCPM5-1B out"},
-    {"bf16_rows", 9216, 1536, "MiniCPM5-1B gate|up"},      {"bf16_rows", 1536, 4608, "MiniCPM5-1B down"},
-    {"bf16_rows", 130560, 1536, "MiniCPM5-1B head"},       {"bf16_draft", 2560, 1536, "DV canvas q|k|v (and a)"},
-    {"bf16_draft", 2048, 256, "DV canvas b of q, k, v"},   {"bf16_draft", 1536, 2048, "DV canvas out (and a)"},
-    {"bf16_draft", 1536, 256, "DV canvas b of out, down"}, {"bf16_draft", 9216, 1536, "DV canvas gate|up (and a)"},
-    {"bf16_draft", 4608, 256, "DV canvas b of gate, up"},  {"bf16_draft", 1536, 4608, "DV canvas down (and a)"},
-    {"bf16_draft", 130560, 1536, "DV canvas head"}};
+const MtShape kMtShapes[] = {{2560, 1536, "MiniCPM5-1B q|k|v"},   {1536, 2048, "MiniCPM5-1B out"},
+                             {9216, 1536, "MiniCPM5-1B gate|up"}, {1536, 4608, "MiniCPM5-1B down"},
+                             {130560, 1536, "MiniCPM5-1B head"}};
 const int kMtBands[3][3] = {{17, 32, 32}, {33, 48, 48}, {49, 64, 64}};  // lo, hi, rows measured
 
-// Per shape and band of rows the fastest configuration of its family's parts (a drafting pass's: of its K's chunks);
-// returns ms[shape][configuration][band] (infinite where it may not serve).
+// Per shape and band of rows the fastest configuration of three parts; returns ms[shape][configuration][band]
+// (infinite where it may not serve).
 std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
   std::vector<std::vector<std::array<double, 3>>> all;
   for (const MtShape& s : kMtShapes) {
-    const int parts = std::strcmp(s.family, "bf16_rows") == 0 ? 3 : 1;
-    const bool draft = parts == 1;
     const size_t bytes = size_t(s.N) * s.K * 2;
     const size_t copies = std::max<size_t>(1, (512ull << 20) / bytes + 1);
     std::vector<bf16*> w(copies);
@@ -1144,7 +1134,7 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
     size_t it = 0;
     for (int c = 0; c < kMtConfigCount; ++c) {
       ms[c].fill(1e30);
-      if (kMtConfigs[c].parts != parts || (draft && kMtConfigs[c].chunks != gemm_draft_chunks(s.K))) continue;
+      if (kMtConfigs[c].parts != 3) continue;
       for (int b = 0; b < 3; ++b) {
         std::vector<double> runs;
         for (int rep = 0; rep < 5; ++rep)
@@ -1161,16 +1151,13 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
       for (int c = 1; c < kMtConfigCount; ++c)
         if (ms[c][b] < ms[pick[b]][b]) pick[b] = c;
     }
-    std::printf("\n[[gemm]]  # %s\nformat = \"%s\"\nn = %d\nk = %d\nrules = [\n", s.what, s.family, s.N, s.K);
+    std::printf("\n[[gemm]]  # %s\nformat = \"bf16_rows\"\nn = %d\nk = %d\nrules = [\n", s.what, s.N, s.K);
     for (int b = 0; b < 3;) {
       int e = b;
       while (e + 1 < 3 && pick[e + 1] == pick[b]) ++e;
       const MtConfig& c = kMtConfigs[pick[b]];
-      if (draft)
-        std::printf("  { rows = [%d, %d], nt = %d, unroll = %d },  #", kMtBands[b][0], kMtBands[e][1], c.nt, c.unroll);
-      else
-        std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d, parts = %d },  #", kMtBands[b][0],
-                    kMtBands[e][1], c.nt, c.chunks, c.unroll, c.parts);
+      std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d, parts = %d },  #", kMtBands[b][0],
+                  kMtBands[e][1], c.nt, c.chunks, c.unroll, c.parts);
       for (int k = b; k <= e; ++k)
         std::printf(" r%d %.0f (%.1f us)", kMtBands[k][2], bytes / 1e9 / (ms[pick[b]][k] / 1e3), ms[pick[b]][k] * 1e3);
       std::printf("\n");
@@ -1186,61 +1173,33 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
   return all;
 }
 
-// The configuration of bf16_mt with this tile, chunks, unroll and parts, or -1.
-int mt_config(int nt, int chunks, int unroll, int parts) {
-  for (int c = 0; c < kMtConfigCount; ++c)
-    if (kMtConfigs[c].nt == nt && kMtConfigs[c].chunks == chunks && kMtConfigs[c].unroll == unroll &&
-        kMtConfigs[c].parts == parts)
-      return c;
-  return -1;
-}
-
-// The bf16_rows and bf16_draft rules for shapes no table lists: per band the configuration least slower than each
-// shape's best on average over the family's shapes.  A drafting pass's rule names a tile and unroll, which serve each
-// shape in its K's chunks: a pair compiled in both partitions (gen_gemm_tables.py checks the same).
+// The bf16_rows rules for shapes no table lists: per band the configuration least slower than each shape's best on
+// average over the shapes.
 void print_mt_rules(const std::vector<std::vector<std::array<double, 3>>>& ms) {
-  const int partitions[2] = {gemm_draft_chunks(32), gemm_draft_chunks(1 << 20)};  // a short K's, a long K's
-  for (const char* family : {"bf16_rows", "bf16_draft"}) {
-    const bool draft = std::strcmp(family, "bf16_draft") == 0;
-    // The configuration candidate c gives shape i: c itself, or a drafting pass's c's tile and unroll in the chunks of
-    // the shape's K (-1: not compiled).
-    auto serves = [&](int c, size_t i) {
-      const MtConfig& m = kMtConfigs[c];
-      return draft ? mt_config(m.nt, gemm_draft_chunks(kMtShapes[i].K), m.unroll, 1) : c;
-    };
-    int pick[3];
-    for (int b = 0; b < 3; ++b) {
-      double best_s = 1e300;
-      pick[b] = -1;
-      for (int c = 0; c < kMtConfigCount; ++c) {
-        const MtConfig& m = kMtConfigs[c];
-        if (draft && (m.parts != 1 || m.chunks != partitions[0] || mt_config(m.nt, partitions[1], m.unroll, 1) < 0))
-          continue;
-        double s = 0;
-        for (size_t i = 0; i < std::size(kMtShapes); ++i) {
-          if (std::strcmp(kMtShapes[i].family, family)) continue;
-          double best = 1e300;
-          for (const auto& t : ms[i]) best = std::min(best, t[b]);
-          const int ci = serves(c, i);
-          s += ci < 0 ? 1e30 : ms[i][ci][b] / best;
-        }
-        if (s < best_s) best_s = s, pick[b] = c;
+  int pick[3];
+  for (int b = 0; b < 3; ++b) {
+    double best_s = 1e300;
+    pick[b] = -1;
+    for (int c = 0; c < kMtConfigCount; ++c) {
+      double s = 0;
+      for (size_t i = 0; i < std::size(kMtShapes); ++i) {
+        double best = 1e300;
+        for (const auto& t : ms[i]) best = std::min(best, t[b]);
+        s += ms[i][c][b] / best;
       }
+      if (s < best_s) best_s = s, pick[b] = c;
     }
-    std::printf("%s = [\n", family);
-    for (int b = 0; b < 3;) {
-      int e = b;
-      while (e + 1 < 3 && pick[e + 1] == pick[b]) ++e;
-      const MtConfig& c = kMtConfigs[pick[b]];
-      if (draft)
-        std::printf("  { rows = [%d, %d], nt = %d, unroll = %d },\n", kMtBands[b][0], kMtBands[e][1], c.nt, c.unroll);
-      else
-        std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d, parts = %d },\n", kMtBands[b][0],
-                    kMtBands[e][1], c.nt, c.chunks, c.unroll, c.parts);
-      b = e + 1;
-    }
-    std::printf("]\n");
   }
+  std::printf("bf16_rows = [\n");
+  for (int b = 0; b < 3;) {
+    int e = b;
+    while (e + 1 < 3 && pick[e + 1] == pick[b]) ++e;
+    const MtConfig& c = kMtConfigs[pick[b]];
+    std::printf("  { rows = [%d, %d], nt = %d, chunks = %d, unroll = %d, parts = %d },\n", kMtBands[b][0],
+                kMtBands[e][1], c.nt, c.chunks, c.unroll, c.parts);
+    b = e + 1;
+  }
+  std::printf("]\n");
 }
 
 

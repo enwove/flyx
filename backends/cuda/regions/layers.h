@@ -163,11 +163,6 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused = false);
 void per_layer_input_layer(const Pass& ps, const PerLayerInputBlock& q);
 void head(const Pass& ps, const HeadBlock& h, bool last_only);  // logits and the token choice
 void draft_context(const Pass& ps, const DFlashBlock& b, bool fused = false);  // DFlash2 context K/V from the target taps
-// DV (docs/design/dv.md): the round's tree of `width` drafts from the canvas (DRAFT), the TreeRows with them; after
-// the round's accept, the canvas pass and the slide by the tokens it committed (CONTEXT).
-void dv_draft(flyx_seq* s, const DvBlock& v, int width, const Launch& L);
-void dv_context(const Pass& ps, const DvBlock& v);
-void dv_context_unless_noop(const Pass& ps, const DvBlock& v);
 void commit(const Pass& ps);  // fold the accepted rows into the recurrent state
 // A tree round's tree (null: a chain round's pass).
 inline const TreeRows* tree_of(const Pass& ps) { return ps.round && ps.p->tree ? ps.s->tree : nullptr; }

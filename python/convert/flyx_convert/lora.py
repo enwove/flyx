@@ -1,7 +1,7 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""A target's own adapters (a V-LoRA, docs/design/dv.md) in a .flyx file: a rank-r LoRA on every linear of every
+"""A target's own adapters (a V-LoRA) in a .flyx file: a rank-r LoRA on every linear of every
 layer, ``y = W x + scale b (a x)`` in every pass the target runs, as ``target.L{l}.{attn,mlp}.<linear>.lora_{a,b}``
-and the header's ``lora`` section, from the directory python/convert/export_dv.py --vlora writes:
+and the header's ``lora`` section, from the directory python/convert/export_vlora.py writes:
 
     vlora.safetensors     L{l}.{q,k,v,o,gate,up,down}.lora_a [rank, in] and .lora_b [out, rank]      bfloat16
     vlora.json            kind "lora", layers, rank, scale, source {vlora, sha256, ...}
@@ -14,17 +14,42 @@ from __future__ import annotations
 import json
 import math
 import os
+import struct
 
 import numpy as np
 
-from .dv import LINEARS, _SafeTensorsFile
+from .fileformat import NUMPY
+
+LINEARS = ("q", "k", "v", "o", "gate", "up", "down")
+ST_DTYPES = {"BF16": "bf16", "F16": "f16", "F32": "f32", "F64": "f64"}
 
 BLOCK = {"q": "attn", "k": "attn", "v": "attn", "o": "attn", "gate": "mlp", "up": "mlp", "down": "mlp"}
 FILES = ("vlora.safetensors", "vlora.json")
 
 
-def has_lora(directory: str | None) -> bool:
-    return bool(directory) and os.path.exists(os.path.join(directory, "vlora.json"))
+class _SafeTensorsFile:
+    """One safetensors file's tensors as raw bytes (no dtype conversion)."""
+
+    def __init__(self, path: str):
+        self.path = path
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(n))
+        self.index = {}
+        for name, rec in hdr.items():
+            if name == "__metadata__":
+                continue
+            if rec["dtype"] not in ST_DTYPES:
+                raise ValueError(f"{path}: {name} is {rec['dtype']}, not a float type")
+            self.index[name] = (8 + n + rec["data_offsets"][0], rec["data_offsets"][1] - rec["data_offsets"][0],
+                                ST_DTYPES[rec["dtype"]], rec["shape"])
+
+    def read(self, name: str):
+        off, size, dtype, shape = self.index[name]
+        with open(self.path, "rb") as f:
+            f.seek(off)
+            buf = f.read(size)
+        return np.frombuffer(buf, dtype=NUMPY[dtype]).reshape(shape), dtype
 
 
 def lora_shapes(cfg: dict, rank: int) -> dict:
@@ -52,7 +77,7 @@ def read_lora_meta(lora_dir: str) -> dict:
 
 
 def add_lora(w, lora_dir: str, cfg: dict, log=print) -> dict:
-    """export_dv.py --vlora's directory -> the target's adapters in w (as stored, bfloat16) and the header's lora
+    """export_vlora.py's directory -> the target's adapters in w (as stored, bfloat16) and the header's lora
     section.  Refuses adapters made for another model (layers, shapes), of ranks apart, a missing or unknown tensor,
     one that is not bfloat16, and a scale that is not a finite number other than 0."""
     meta = read_lora_meta(lora_dir)

@@ -4,13 +4,6 @@ project(flyx VERSION 0.4.0 LANGUAGES C CXX)
 
 option(FLYX_CUDA "Build the CUDA backend (needs CUDA 13)" ON)
 option(FLYX_TESTS "Build tests" ON)
-option(FLYX_ENABLE_DV "Build the experimental DV drafter and CUDA kernels" OFF)
-option(FLYX_TEST_DV "Build DV and register its tests and assets" OFF)
-if(FLYX_TEST_DV)
-  # A full preset enables DV for this configure only. Switching back restores the user's build option.
-  set(FLYX_ENABLE_DV ON)
-endif()
-option(FLYX_TEST_DV_KNOWN_RED "Run DV's tests known to fail in a tree on Linux (tests/dv.cmake)" OFF)
 option(FLYX_COMPILER_CACHE "Compile through sccache or ccache when one is installed" ON)
 
 # A compiler cache, when installed: a source it has compiled before with the same flags (another commit's tree, a
@@ -270,10 +263,6 @@ add_library(flyx_models OBJECT models/model.cpp
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp
             models/formats/harmony.cpp
             models/formats/gemma4.cpp)
-target_compile_definitions(flyx_models PRIVATE FLYX_ENABLE_DV=$<BOOL:${FLYX_ENABLE_DV}>)
-if(FLYX_ENABLE_DV)
-  target_sources(flyx_models PRIVATE models/dv.cpp)
-endif()
 target_include_directories(flyx_models PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_sources(flyx_core PRIVATE $<TARGET_OBJECTS:flyx_models>)

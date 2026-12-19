@@ -364,7 +364,7 @@ void test_fused_producers() {
 
 // A linear with a low-rank adapter (ABI 43, a V-LoRA: lora_down, then gemm on its product, accumulating): against
 // ops::linear and ops::linear_lora in float64 (1..16 rows: the inputs as three bf16 parts, float32's; a prefill pass's:
-// bf16 inputs on the tensor cores, which the reference rounds first, u included).  Scale 1 (bifill-dv's) and another.
+// bf16 inputs on the tensor cores, which the reference rounds first, u included).  Scale 1 and another.
 void test_lora() {
   std::printf("adapters (lora_down)\n");
   const int H = 256, N = 192;

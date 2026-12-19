@@ -332,24 +332,6 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                        l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down}),
                   /*read_by_ctx=*/true);
       }
-    } else if (blk.kind == FLYX_BLOCK_DV) {
-      const auto& v = blk.dv;
-      DrafterWeightPart h =
-          make_header(b, "DV shared weights",
-                      norm(v.norm) + sum({v.mask_emb, v.res_in, v.res_out, v.sel_a, v.sel_h, v.sel_b}),
-                      /*read_by_ctx=*/false);  // DV runs only in decode rounds (never during prefill)
-      if (v.vocab > 0 && v.sel_rank > 0) {
-        // Precomputed selector token tables sel_ta / sel_tb [2][vocab, sel_rank] float32.
-        h.bytes += aligned_buf(2 * uint64_t(v.vocab) * uint64_t(v.sel_rank) * sizeof(float));
-      }
-      h.draft_embed_read = draft_read(v.embed, v.head);
-      out.push_back(std::move(h));
-      for (int i = 0; i < v.layers; ++i) {
-        const auto& l = d.blocks[v.first_layer + i].dv_layer;
-        uint64_t layer_bytes = norm(l.norm) + norm(l.post_norm);
-        for (int li = 0; li < FLYX_LINS; ++li) layer_bytes += bytes(l.lora[li].a) + bytes(l.lora[li].b);
-        add_layer(b, "DV", i, v.first_layer + i, layer_bytes, /*read_by_ctx=*/false);
-      }
     }
   }
   return out;
@@ -432,10 +414,6 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
                  sp.vocab_out > 0 ? sp.vocab_out : vocab_out);
       dr.dims.loop_rank = std::max(dr.dims.loop_rank, sp.markov_rank);
       for (int i = 0; i < sp.layers; ++i) add_kv(sp.n_kv, sp.head_dim, d.blocks[sp.first_layer + i].dspark_layer.window);
-    } else if (blk.kind == FLYX_BLOCK_DV) {
-      const auto& v = blk.dv;
-      window_ctx_only = false;
-      merge_dims(v.hidden, 0, 0, 0, 0, v.layers, v.slots, v.vocab > 0 ? v.vocab : vocab_out);
     }
   }
   if (!any) return false;

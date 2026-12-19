@@ -74,24 +74,13 @@ class Model {
   // The context the model was made for, as its file says (a GGUF's <arch>.context_length, a .flyx config's max_pos);
   // 0: the file does not say.  --ctx max goes no further.
   virtual int trained_ctx() const = 0;
-  // Drafter d's rounds are always a tree of its drafts: its round programs say so themselves (FLYX_DRAFT_TREE), and
-  // no chain of its drafts is a trunk the tree grows from (DV's).
-  virtual bool drafts_trees(int) const { return false; }
   // Drafter d's trees beside its chains are of FLYX_MAX_ROWS - 1 drafts only (EAGLE-4's: its chain of 7 and the
   // branches beside it), none narrower.
   virtual bool widest_trees(int) const { return false; }
-  // The target file requires exact reads even in plain decoding (embedded DV).
-  virtual bool file_drafts_trees() const { return false; }
   // Draft trees (FLYX_DRAFT_TREE rounds beside the chains, the chooser taking them where they pay) unless the caller
   // says otherwise: a chosen drafter's whose trees verify more tokens a round than its chains on the targets it is
   // made for (DSpark's, EAGLE-4's).
   virtual bool draft_trees_by_default() const { return false; }
-  // Drafter d keeps a state that follows its own rounds only (DV's canvas): a round of another kind, a prefill, a
-  // rewind or a restore leaves it behind, and its next round drafts from a state that starts over (DV's first tree,
-  // its star of MASKs, which commits one token).  round_program(0, d, false) is then its warm-up: plain decoding that
-  // brings the state along (DV: the round's canvas pass), which the engine runs before the drafter's first round
-  // after any other (core/speculation/controller.h).
-  virtual bool restarts(int) const { return false; }
   // The target's K/V caches in FP8 when the caller does not say: only where a real model of the family showed no
   // visible drop against binary16 (AGENTS.md rule 5), binary16 otherwise (Llama).
   virtual bool kv_fp8_by_default() const = 0;
@@ -101,8 +90,7 @@ class Model {
   // One round verifying `width` drafts (0 = plain decoding, one token per
   // round): drafter `d`'s, or, when `given`, the launch's (FLYX_NODE_GIVEN).
   // Every drafter takes the accepted rows as context, so the next round may
-  // draft with any of them, but one whose state follows its own rounds only
-  // (restarts): its round of width 0 is its warm-up.
+  // draft with any of them.
   virtual std::vector<flyx_node> round_program(int width, int d, bool given) const = 0;
 
   // Optional multimodal vision encoder (null / empty for text-only models or when ModelOptions::vision == false).
