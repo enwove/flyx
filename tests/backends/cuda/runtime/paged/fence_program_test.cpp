@@ -2303,6 +2303,46 @@ void background_lane() {
     check(!lane.drain(false, &done) && done.size() == 8 && sim.threads.load() == 1,
           "background lane: a later schedule runs on the same thread");
   }
+  // Unreported copies (the decode dense ring's layer copies, decode_dense_ring.cpp): wait_idle waits for them, pinned
+  // and pageable, after their events, and leaves drain's completions (reported restores queued beside them) to drain.
+  {
+    SimBackground sim(kGranule, rate);
+    BackgroundLane lane(&sim);
+    sim.lane = &lane;
+    lane.arm();
+    BgJobs restores(rng, sim, 3, kGranule, 6);
+    BgJobs ring(rng, sim, 6, kGranule, 24, 200);
+    void* const slot_freed = reinterpret_cast<void*>(uintptr_t(0x51));
+    void* const round_end = reinterpret_cast<void*>(uintptr_t(0x52));
+    size_t ring_bytes = 0;
+    for (size_t i = 0; i < ring.jobs.size(); ++i) {
+      RestoreJob& j = ring.jobs[i];
+      j.report = false;
+      j.pinned = i % 2 == 0;  // a pageable layer every other one: staged through the host on the lane's thread
+      j.after = {slot_freed, round_end};
+      ring_bytes += j.bytes;
+    }
+    lane.submit(restores.jobs);
+    bool one_at_a_time = true;
+    for (size_t i = 0; i < ring.jobs.size(); ++i) {
+      lane.submit({ring.jobs[i]});  // the ring keeps one copy in flight: queued, waited for, the next queued
+      one_at_a_time = !lane.wait_idle() && ring.landed(i) && one_at_a_time;
+    }
+    check(one_at_a_time, "background lane: wait_idle returns once an unreported copy's bytes, pinned or pageable, landed");
+    long ring_waits = 0;
+    for (void* ev : sim.waited) ring_waits += ev == slot_freed || ev == round_end;
+    check(ring_waits == long(2 * ring.jobs.size()), "background lane: an unreported copy follows its events");
+    check(sim.bytes.load() >= ring_bytes, "background lane: the lane moved every byte of the unreported copies");
+    std::vector<RestoreDone> done;
+    check(!lane.drain(false, &done) && done.size() == restores.jobs.size() &&
+              std::all_of(done.begin(), done.end(), [](const RestoreDone& d) { return d.tid < 200; }),
+          "background lane: drain lists the reported restores, none of the unreported copies (wait_idle left them)");
+    sim.fail_next.store(true);
+    lane.arm();
+    lane.submit({ring.jobs[0]});
+    check(lane.wait_idle() != nullptr, "background lane: wait_idle returns the error an unreported copy met");
+    check(!lane.wait_idle(), "background lane: the error is returned once");
+  }
   // Critical first: no background copy starts while a critical copy is being issued; the hold is waited out.
   {
     SimBackground sim(kGranule, rate);

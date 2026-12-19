@@ -270,6 +270,10 @@ flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
 flyx_add_unit_test(residency_identity_test core/plan/residency_identity_test.cpp)
 flyx_add_unit_test(step_position_pricing_test core/plan/step_position_pricing_test.cpp)
 flyx_add_unit_test(host_tier_allocator_test core/plan/host_tier_allocator_test.cpp)
+# Overflow dense weights (core/plan/dense_offload.h): the three continuous paths' prices, both extreme hardware ratios and
+# the R crossover, Gate 4, and decode layouts of a 30B dense model on 8 GB / 16 GB cards (pure CPU).
+flyx_add_unit_test(dense_offload_test core/plan/dense_offload_test.cpp)
+flyx_register_test(dense_offload dense_offload_test)
 flyx_register_test(host_tier_allocator host_tier_allocator_test)
 flyx_add_unit_test(stream_arena_test core/plan/stream_arena_test.cpp)
 flyx_add_unit_test(inkling2_manifest_test models/inkling2_manifest_test.cpp)

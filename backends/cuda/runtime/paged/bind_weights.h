@@ -119,6 +119,14 @@ void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st);
 void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const int* moe_idx_dev, int n_pairs,
                                    cudaStream_t st);
 
+// The decode dense ring (decode_dense_ring.cpp) for a round's nodes [begin, end) of `p` on compute stream `st`: begin
+// orders the round's streamed dense objects and copies the first two; acquire, ahead of a node of `block`, waits for
+// its layer's copy, binds the layer to its slot and copies the layer after it into the other; end binds the objects
+// back to their baselines.  No-ops unless the bound decode plan streams dense weights (paged_streamed_dense_decode).
+void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, size_t end, cudaStream_t st);
+void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st);
+void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st);
+
 // Tail-of-pass async decode-resident weight preload: overlaps mapping and H2D copy-back of decode-resident weights
 // whose layers have completed in the active prefill pass, strictly within idle VRAM headroom (dev_pool_.free_bytes()).
 void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists);

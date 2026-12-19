@@ -146,6 +146,7 @@
         "FLYX_PLAN": "",
         "FLYX_PLAN_CALIBRATION": "",
         "FLYX_LOAD_READS": "",
+        "FLYX_DECODE_STREAM": "",
         "FLYX_USE_NEW_PLANNER": "",
         "FLYX_API_KEY": "",
         "FLYX_KEY": "",

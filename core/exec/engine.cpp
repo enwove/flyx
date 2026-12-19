@@ -276,6 +276,12 @@ void apply_environment(EngineOptions* o) {
   else if (v == "on") o->load_reads = 1;
   else if (v == "auto") o->load_reads = 0;
   if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
+  if (const std::string v = os::getenv_str(env::kDecodeStream); v == "all") {
+    o->decode_stream = o->decode_stream_all = true;
+  } else if (const auto b = os::env_bool(env::kDecodeStream)) {
+    o->decode_stream = *b;
+    o->decode_stream_all = false;
+  }
 }
 
 namespace {
@@ -3525,6 +3531,8 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.vmm_cost = resource_vmm_cost_;
     st.max_prefill_rows = snapshot_max_prefill_rows;
     st.pageable_weights_only = explicit_pinned_mb(opt_) == 0;
+    st.decode_streamed_weights = opt_.decode_stream;
+    st.decode_stream_all = opt_.decode_stream && opt_.decode_stream_all;
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;

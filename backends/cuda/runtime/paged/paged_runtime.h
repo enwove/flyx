@@ -69,6 +69,10 @@ class PagedRuntime {
   // these expose where a pin lives and how large it is, and load_resident_contents fills it from a host buffer.
   bool is_resident_object(int tid) const;
   bool is_host_read_object(int tid) const { return host_read_tids_.count(tid) != 0; }
+  // A decode plan's streamed dense-class weights (dense_weights, head_weights kept streamed in phase 1): the decode
+  // rounds copy each into the dense decode ring a layer ahead (bind_weights.h decode_dense_*), outside the step lists.
+  bool is_decode_streamed_object(int tid) const { return decode_streamed_tids_.count(tid) != 0; }
+  bool has_decode_streamed_weights() const { return plan_phase_ == 1u && !decode_streamed_tids_.empty(); }
   uint64_t kv_draft_epoch(int tid) const {
     const auto it = kv_draft_epoch_.find(tid);
     return it != kv_draft_epoch_.end() ? it->second : 0;
@@ -373,6 +377,7 @@ class PagedRuntime {
   void rebuild_resident_bytes_index();
   std::vector<StepPiece> last_decode_resident_holds_;
   std::unordered_set<int> host_read_tids_;                // active-class objects placed in Keep::host_read (GPU-accessible pinned host)
+  std::unordered_set<int> decode_streamed_tids_;          // phase 1: dense-class weights the decode rounds stream
   std::unordered_map<int, uint64_t> kv_draft_epoch_;      // bumped whenever a kv_draft object's backing changes or is clobbered
   uint64_t next_kv_draft_epoch_ = 1;
   std::unordered_set<int> session_resident_tids_;         // objects kept resident in every session phase (no host copy)

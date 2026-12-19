@@ -93,6 +93,9 @@ struct RestoreJob {
   size_t pool_offset = ~size_t(0);  // echoed in RestoreDone
   bool pinned = true;               // a DMA-able source: chunked on the lane; else a pageable copy through the host
   bool low_zone = false;            // stop_low_zone takes it back unless its first chunk went
+  // Listed in drain's completions (a restore the caller publishes).  False: a copy its caller waits for with
+  // wait_idle and publishes nothing for (the decode dense ring's layer copies).
+  bool report = true;
   std::vector<void*> after;
   TransferTicket ticket;  // the queue's order (push_by_deadline)
 };
@@ -161,6 +164,10 @@ class BackgroundLane {
   // Low-zone stop (when asked) and flush, then waits until the lane is idle: the jobs it finished, and the first error
   // its thread met (the caller rethrows it after its own cleanup).
   std::exception_ptr drain(bool stop_low_zone, std::vector<RestoreDone>* done);
+  // Flush, then waits until the lane is idle (every job issued whole) without taking drain's completions: the first
+  // error its thread met (the caller rethrows it).  The lane's copies are on the device once a stream waits for the
+  // lane (order_after_background).
+  std::exception_ptr wait_idle();
   // Drops the queue, stops what runs, waits until the lane is idle; forgets completions and errors.
   void cancel() noexcept;
   // cancel(), then waits until the device completed every copy the lane issued (errors ignored): for teardown.

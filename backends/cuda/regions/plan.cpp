@@ -1055,6 +1055,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   // The node after the last a split round's part runs is the other part's: what a node reads of the next one (its
   // fusions and warm-ups) is the whole round's.
   const size_t look_end = carry ? ps.p->nodes.size() : end;
+  // A decode plan streaming dense weights: each streamed layer copied a layer ahead into the decode dense ring, bound
+  // ahead of its first node (bind_weights.h decode_dense_*).
+  const bool dense_ring = ps.round && s->m->paged_streamed_dense_decode;
+  if (dense_ring) paged::decode_dense_round_begin(bm, ps.p, begin, end, cur.v.L.st);
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
@@ -1123,6 +1127,8 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
                            std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
                               ? &std::get<AttnBlock>(*ps.p->block[i + 1])
                               : nullptr;
+    // After before_node: the deferred work of the layer before is submitted ahead of the refill of its slot.
+    if (dense_ring) paged::decode_dense_acquire(bm, nd.block, cur.v.L.st);
     ps.p->impl[i]->fn(cur, nd, blk);
     if (closes_step) {
       close_step();
@@ -1139,6 +1145,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   flush_pending_post_conv(cur, true);
   s->qsa_stage_end(ps.v.L.st);
   s->stage_end(ps.v.L.st);
+  if (dense_ring) paged::decode_dense_round_end(bm, cur.v.L.st);
   if (head) {
     // The tail's own row scope binds its banks: a head holding paged rows' state would hand it a dead scope's.
     if (res_state.paged_rows) throw std::logic_error("cuda: a split round with paged row banks");

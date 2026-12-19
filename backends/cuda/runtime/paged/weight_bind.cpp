@@ -723,6 +723,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   if (!st.from_test) {
     m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
     m->paged_any_pageable_decode = (rt.plan_phase() == 1u) && any_pageable_decode_model;
+    plan_decode_dense_ring(m, st);
     // The decode plan's stage, taken by its publish once the pool gave back the pages the plan does not hold
     // (take_pageable_stage); any other plan holds none.
     st.pageable_stage_planned = rt.plan_phase() == 1u ? stage_need : 0;
@@ -1020,11 +1021,17 @@ bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index) {
 }
 
 void release_pageable_stage(flyx_bmodel* m) {
-  if (m && m->paged_weights) hold_pageable_stage(m, *m->paged_weights, 0);
+  if (m && m->paged_weights) {
+    hold_pageable_stage(m, *m->paged_weights, 0);
+    hold_decode_dense_ring(m, *m->paged_weights, 0);
+  }
 }
 
 void take_pageable_stage(flyx_bmodel* m) {
   if (!m || !m->paged_weights) return;
+  // The dense ring first: a plan streaming dense weights cannot run a round without it (its allocation failing fails
+  // the publish).
+  hold_decode_dense_ring(m, *m->paged_weights, m->paged_weights->dense_ring.planned_bytes);
   const size_t want = m->paged_weights->pageable_stage_planned;
   if (want == 0) {
     hold_pageable_stage(m, *m->paged_weights, 0);
@@ -1061,6 +1068,8 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   cancel_tail_decode_preload(m);
   m->paged_any_pageable_decode = false;
   m->paged_any_cpu_decode = false;
+  m->paged_streamed_dense_decode = false;
+  m->paged_weights->dense_ring.planned_bytes = 0;
   m->paged_weights->resident_populated.clear();
   m->paged_weights->has_decode_sig = false;
   m->paged_weights->initial_high_zone_populated = false;

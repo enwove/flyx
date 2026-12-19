@@ -498,6 +498,14 @@ std::exception_ptr BackgroundLane::drain(bool stop_low_zone, std::vector<Restore
   return std::exchange(error_, nullptr);
 }
 
+std::exception_ptr BackgroundLane::wait_idle() {
+  if (!running_) return nullptr;
+  flush_.store(true, std::memory_order_release);
+  std::unique_lock<std::mutex> lock(mu_);
+  idle_cv_.wait(lock, [&] { return queue_.empty() && in_flight_ == 0; });
+  return std::exchange(error_, nullptr);
+}
+
 void BackgroundLane::cancel() noexcept {
   cancel_.store(true, std::memory_order_release);
   stop_low_zone_.store(true, std::memory_order_release);
@@ -555,7 +563,7 @@ void BackgroundLane::run() {
     }
     std::lock_guard<std::mutex> lock(mu_);
     if (error && !error_) error_ = error;
-    if (whole && !error) done_.push_back({job.tid, job.bytes, job.pool_offset});
+    if (whole && !error && job.report) done_.push_back({job.tid, job.bytes, job.pool_offset});
     --in_flight_;
     if (queue_.empty() && in_flight_ == 0) {
       // Idle: what is queued drains by itself; the next copy opens a new chunk (an open one would time the gap).

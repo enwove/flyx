@@ -197,6 +197,7 @@ add_library(flyx_core STATIC
   core/plan/host_keep.cpp
   core/plan/hand_plan.cpp
   core/plan/hardware_speeds.cpp
+  core/plan/dense_offload.cpp
   core/plan/host_tier_allocator.cpp
   core/plan/step_work.cpp
   core/plan/decode_round_cost.cpp

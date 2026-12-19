@@ -79,6 +79,7 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.retire_resident_holds();
   rt.last_decode_resident_holds_.clear();
   rt.host_read_tids_.clear();
+  rt.decode_streamed_tids_.clear();
   rt.kv_draft_epoch_.clear();
   rt.session_resident_tids_.clear();
   rt.first_pack_candidates_.clear();
@@ -1666,6 +1667,7 @@ void PhaseSwitch::commit_bindings() {
     }
     const auto prev_host_read_tids = std::move(rt_.host_read_tids_);
     rt_.host_read_tids_ = std::move(tp_.host_read_tids);
+    rt_.decode_streamed_tids_ = std::move(tp_.decode_streamed_tids);
 
     rt_.resident_holds_ = std::move(planned_resident_holds_);
     rt_.rebuild_resident_bytes_index();

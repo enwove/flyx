@@ -362,7 +362,7 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   // (adaptive_graph::can_stop, a PLE store off the device included; auto spill: while no layer is pageable); elsewhere
   // the core runs fixed widths in its place (seq_stops_on_device) and the plan holds no graph.
   const bool may_stop_on_device = s.graphs && !s.stop_graph_failed && (s.page_layers.empty() || s.page_spill_auto) &&
-                                  !m->paged_any_pageable_decode;
+                                  !m->paged_any_pageable_decode && !m->paged_streamed_dense_decode;
   // When a drafter has an on-device adaptive graph that covers its verify checkpoints, flat non-adaptive plans for the
   // same drafter within that width are subsumed (if a session's rounds stop stopping on the device, make_room evicts
   // the adaptive graph).

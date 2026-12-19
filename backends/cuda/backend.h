@@ -931,6 +931,8 @@ struct ModelAllocations {
   // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): backed by DevicePool
   // when VMM is active; mirrored here for diagnostics.
   std::atomic<size_t> pageable_stage_bytes{0};
+  // Device bytes of the decode dense ring (paged/decode_dense_ring.cpp) when no DevicePool backs it (0 otherwise).
+  std::atomic<size_t> dense_ring_bytes{0};
   // Backend's own counters for paged weight host slabs (updated by HostSlab::allocate/release).
   std::atomic<size_t> pinned_weight_bytes{0};
   std::atomic<size_t> pageable_weight_bytes{0};
@@ -988,6 +990,9 @@ struct flyx_bmodel : ModelAllocations {
   std::unique_ptr<flyx::cuda::SkeletonData, flyx::cuda::SkeletonDataDeleter> skeleton;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
   bool paged_any_cpu_decode = false;       // true when active decode plan binds >= 1 CPU-computed cold expert layer
+  // True when the active decode plan streams dense weights through the decode dense ring: its rounds copy weights a
+  // layer ahead on the host's schedule, so they run eagerly (no captured graph) and one sequence at a time.
+  bool paged_streamed_dense_decode = false;
   bool allows_graphs() const { return opt.graphs; }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
   flyx::cuda::VisionDiskStore vision_disk;  // auto-deleted temp file when vision=disk (0 VRAM, 0 locked host RAM)

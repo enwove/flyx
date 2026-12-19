@@ -766,6 +766,20 @@ std::unique_ptr<Engine> streamed_prefill(const std::string& model, EngineOptions
   return e;
 }
 
+// Every dense layer streamed in decode (FLYX_DECODE_STREAM=all): the rounds copy each layer a layer ahead into the
+// backend's decode dense ring (two device slots) and run without captured graphs.
+std::unique_ptr<Engine> streamed_decode(const std::string& model, EngineOptions opt) {
+  opt.decode_stream = true;
+  opt.decode_stream_all = true;
+  auto e = std::make_unique<Engine>();
+  std::string err;
+  if (!e->load(model, opt, &err)) {
+    std::fprintf(stderr, "streamed decode load failed: %s\n", err.c_str());
+    std::exit(1);
+  }
+  return e;
+}
+
 void prefill_only_checks(Engine* e, const std::vector<int32_t>& base) {
   const int align = e->prefill_align();
   const int boundary = (64 + align - 1) / align * align;
@@ -4200,6 +4214,18 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     check(same && gs.from_graph > 0, "streamed prefill beside host K/V: greedy tokens from round graphs (" +
                                          std::to_string(gs.from_graph) + " from a graph, " +
                                          std::to_string(gs.without_graph) + " without)");
+    auto sdec = streamed_decode(model, plain->options());
+    {
+      Session s(sdec.get());
+      init_checked(s);
+      const bool same_dec = gen(s, prompt, 12).tokens == expected;
+      const flyx_graph_stats ds = graph_stats(sdec.get(), s);
+      check(same_dec && ds.from_graph == 0 && ds.without_graph > 0,
+            "streamed decode (every dense layer through the decode dense ring): greedy tokens, rounds without graphs (" +
+                std::to_string(ds.from_graph) + " from a graph, " + std::to_string(ds.without_graph) + " without)");
+    }
+    batch_rounds(sdec.get(), {prompt, g["cases"][1]["prompt"].get<std::vector<int32_t>>()}, {0, 0},
+                 "streamed decode: rounds of two sessions one after the other");
   }
   prefill_only_checks(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   repeated_prompt_replay(plain.get(), nullptr, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
@@ -5067,6 +5093,9 @@ int main(int argc, char** argv) {
   auto mtp8 = make(model, backend, true, "mtp", true);
   // Stream target layers past the first beside this drafter, including its oracle runs.
   auto streamed = backend == "cuda" ? streamed_prefill(model, spec->options(), true) : nullptr;
+  // Every dense layer streamed in decode beside this drafter (its verify rounds' rows) and beside MTP.
+  auto streamed_dec = backend == "cuda" ? streamed_decode(model, spec->options()) : nullptr;
+  auto streamed_mtp = backend == "cuda" ? streamed_decode(model, make(model, backend, true, "mtp")->options()) : nullptr;
   std::printf("backend %s, drafts per round %d\n", spec->backend_name().c_str(), spec->width());
   // Without a drafter whose state follows its own rounds only, the rounds are timed once at load at the prompt's
   // context, a round costing the same at any context: no second timing however long the context
@@ -5119,6 +5148,17 @@ int main(int argc, char** argv) {
       streamed->api()->set_oracle(sto.seq(), oracle.data(), static_cast<int32_t>(oracle.size()));
       check(gen(st, prompt, N).tokens == want && gen(sto, prompt, N).tokens == want,
             g_block + " beside streamed prefill layers, oracle drafts too: the reference's tokens");
+    }
+    if (streamed_dec) {
+      Session sd(streamed_dec.get()), sdo(streamed_dec.get()), sm(streamed_mtp.get());
+      init_checked(sd);
+      init_checked(sdo);
+      init_checked(sm);
+      const auto oracle = c["oracle"].get<std::vector<int32_t>>();
+      streamed_dec->api()->set_oracle(sdo.seq(), oracle.data(), static_cast<int32_t>(oracle.size()));
+      check(gen(sd, prompt, N).tokens == want && gen(sdo, prompt, N).tokens == want &&
+                gen(sm, prompt, N).tokens == want,
+            g_block + " and MTP with every dense layer streamed in decode, oracle drafts too: the reference's tokens");
     }
 
     Session ss(spec.get());

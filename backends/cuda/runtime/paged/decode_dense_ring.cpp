@@ -1,0 +1,227 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The decode dense ring (bind_weights.h decode_dense_*): a decode plan's streamed dense weights (Keep::streamed
+// dense_weights in phase 1) copied a layer ahead into one of two device slots, the layer's blocks bound to the slot
+// for its nodes.
+//
+// Every copy is the paged runtime's TransferEngine's: a restore job on its background lane (no report: the ring
+// publishes nothing), which issues a pinned source in paced chunks on the tail stream and stages a pageable one
+// through the host's ring on the lane's own thread, yielding to critical copies (CriticalHold).  So the compute thread
+// never stages bytes itself: while the lane copies layer i+1 it launches layer i's nodes, and it waits (wait_idle,
+// then order_after_background) only when it reaches layer i+1.  A copy follows the compute stream's marks
+// (PassMark::kDecodeRing) of its slot's last reader and of the last round's end, whichever sequence's stream ran it.
+//
+// The bytes are the object's host copy, read whole: the kernels see the same packed bytes a resident or host_read
+// binding gives them, so a streamed round computes what any other placement does (Gate 4).
+#include "backends/cuda/runtime/paged/paged_weights_state.h"
+
+#include "backends/cuda/runtime/cuda_alloc.h"
+#include "backends/cuda/runtime/paged/cuda_transfer_backend.h"
+#include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/transfer_engine.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <exception>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace flyx::cuda::paged {
+
+namespace {
+
+constexpr size_t kSlotAlign = 256;
+constexpr size_t kRoundEndMark = 2;  // PassMark::kDecodeRing steps: 0 and 1 the slots' last readers, 2 a round's end
+
+size_t slot_stride(const DecodeDenseRing& r) { return (r.slot_bytes + kSlotAlign - 1) / kSlotAlign * kSlotAlign; }
+
+BackgroundLane& lane_of(flyx_bmodel* m) { return m->paged->transfers().background(); }
+CudaTransferBackend& device_of(flyx_bmodel* m) { return m->paged->lanes().backend; }
+
+void bind_dense_at(DenseObject& obj, uint8_t* base) {
+  if (obj.last_bound_base == base) return;
+  for (const auto& fix : obj.fixups) fix.set(base + fix.offset);
+  obj.last_bound_base = base;
+}
+
+// The copy the ring queued: every byte issued by the lane, then `st`'s later work follows it on the device.
+void wait_queued(flyx_bmodel* m, DecodeDenseRing& r, cudaStream_t st) {
+  if (!r.queued) return;
+  r.queued = false;
+  if (std::exception_ptr err = lane_of(m).wait_idle()) std::rethrow_exception(err);
+  device_of(m).order_after_background(st);
+}
+
+// Queues dense object `idx`'s copy into slot `slot` on the lane, after the compute stream `compute` passed what was
+// submitted so far (the nodes of the layer the slot held) and the last round's end.
+void fill_slot(flyx_bmodel* m, PagedWeightsState& st, size_t idx, int slot, cudaStream_t compute) {
+  DecodeDenseRing& r = st.dense_ring;
+  if (r.queued) throw std::logic_error("paged decode dense ring: a copy queued while another is in flight");
+  DenseObject& obj = st.dense_objs[idx];
+  const ObjectRecord& rec = m->paged->objects().get(obj.tid);
+  const uint8_t* src = rec.host_ptr();
+  if (!src) throw std::logic_error("paged decode dense ring: streamed dense object '" + rec.name + "' has no host copy");
+  if (obj.packed_bytes > r.slot_bytes)
+    throw std::logic_error("paged decode dense ring: '" + rec.name + "' is larger than the ring's slots");
+  CudaTransferBackend& dev = device_of(m);
+  RestoreJob job;
+  job.tid = obj.tid;
+  job.dst = r.base + size_t(slot) * slot_stride(r);
+  job.src = src;
+  job.bytes = obj.packed_bytes;
+  job.pool_offset = ObjectRecord::kNoPoolOffset;
+  job.pinned = rec.is_host_gpu_accessible();
+  job.report = false;
+  job.after.push_back(dev.mark(PassMark::kDecodeRing, size_t(slot), compute));
+  if (r.round_marked) job.after.push_back(dev.mark_event(PassMark::kDecodeRing, kRoundEndMark));
+  std::vector<RestoreJob> jobs;
+  jobs.push_back(std::move(job));
+  lane_of(m).submit(std::move(jobs));
+  r.queued = true;
+  r.slot_obj[slot] = int(idx);
+  ++r.copies;
+  if (!rec.is_host_gpu_accessible()) ++r.pageable_copies;
+  r.copied_bytes += obj.packed_bytes;
+}
+
+}  // namespace
+
+void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st) {
+  DecodeDenseRing& r = st.dense_ring;
+  r.objs.clear();
+  r.member.clear();
+  r.slot_bytes = 0;
+  if (m->paged && m->paged->has_decode_streamed_weights()) {
+    for (size_t i = 0; i < st.dense_objs.size(); ++i) {
+      const DenseObject& obj = st.dense_objs[i];
+      if (obj.kind != ObjectClass::dense_weights || !m->paged->is_decode_streamed_object(obj.tid)) continue;
+      r.objs.push_back(i);
+      r.member.insert(i);
+      r.slot_bytes = std::max(r.slot_bytes, obj.packed_bytes);
+    }
+  }
+  m->paged_streamed_dense_decode = !r.objs.empty();
+  r.planned_bytes = r.objs.empty() ? 0 : 2 * slot_stride(r);
+}
+
+void hold_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st, size_t bytes) {
+  DecodeDenseRing& r = st.dense_ring;
+  if (r.held_bytes == bytes && (bytes == 0 || r.base)) return;
+  if (r.base && m->paged) {
+    // Nothing reads or writes the slots once they go: the lane's copies issued and complete, the last round's nodes
+    // complete.
+    r.queued = false;
+    std::exception_ptr err = lane_of(m).wait_idle();
+    device_of(m).bg_sync();
+    if (r.round_marked) CK(cudaEventSynchronize(device_of(m).mark_event(PassMark::kDecodeRing, kRoundEndMark)));
+    if (err) std::rethrow_exception(err);
+    if (m->verbose && r.copies)
+      std::fprintf(stderr,
+                   "flyx-cuda: decode dense ring released: %llu layer copies (%llu pageable), %.2f GiB through the "
+                   "transfer engine's background lane\n",
+                   static_cast<unsigned long long>(r.copies), static_cast<unsigned long long>(r.pageable_copies),
+                   double(r.copied_bytes) / double(1ull << 30));
+  }
+  r.vmm.release();
+  if (r.raw) {
+    CK(cudaFree(r.raw));
+    r.raw = nullptr;
+  }
+  r.base = nullptr;
+  r.held_bytes = 0;
+  r.slot_obj[0] = r.slot_obj[1] = -1;
+  r.round_marked = false;  // the slots are new: no round read them
+  r.copies = r.pageable_copies = r.copied_bytes = 0;
+  m->dense_ring_bytes.store(0, std::memory_order_relaxed);
+  if (bytes == 0) return;
+  if (m->paged && vmm_supported()) {
+    r.vmm.allocate(&m->paged->device_pool(), bytes);
+    r.base = r.vmm.bytes_ptr();  // accounted inside m->paged_dev_bytes through the pool
+  } else {
+    r.raw = device_malloc(bytes);
+    r.base = static_cast<uint8_t*>(r.raw);
+    m->dense_ring_bytes.store(bytes, std::memory_order_relaxed);
+  }
+  r.held_bytes = bytes;
+  if (m->verbose)
+    std::fprintf(stderr, "flyx-cuda: decode dense ring %zu streamed layers, 2 x %.1f MiB\n", r.objs.size(),
+                 double(slot_stride(r)) / double(1 << 20));
+}
+
+void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, size_t end, cudaStream_t st) {
+  if (!m->paged_streamed_dense_decode || !has_paged_weights(m)) return;
+  PagedWeightsState& wst = *m->paged_weights;
+  DecodeDenseRing& r = wst.dense_ring;
+  if (!r.base || r.held_bytes < r.planned_bytes)
+    throw std::logic_error("paged decode dense ring: a round of a plan streaming dense weights without its ring");
+  r.order.clear();
+  for (size_t i = begin; i < end && i < p->nodes.size(); ++i) {
+    if (p->nodes[i].kind != FLYX_NODE_RUN || !p->block[i]) continue;
+    const auto it = wst.block_to_dense.find(p->nodes[i].block);
+    if (it == wst.block_to_dense.end() || r.member.count(it->second) == 0) continue;
+    if (r.order.empty() || r.order.back() != it->second) r.order.push_back(it->second);
+  }
+  r.cursor = 0;
+  r.current = -1;
+  r.current_slot = -1;
+  r.in_round = true;
+  r.fallback = false;
+  // The lane is idle between rounds (round_end waited for the ring's copies; a decode bind drained the tail preload):
+  // a new schedule, so a stop an earlier one left does not drop this round's copies.
+  if (std::exception_ptr err = lane_of(m).wait_idle()) std::rethrow_exception(err);
+  lane_of(m).arm();
+  r.queued = false;
+  if (!r.order.empty()) fill_slot(m, wst, r.order[0], 0, st);
+}
+
+void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st) {
+  if (!m->paged_streamed_dense_decode || !has_paged_weights(m)) return;
+  PagedWeightsState& wst = *m->paged_weights;
+  DecodeDenseRing& r = wst.dense_ring;
+  if (!r.in_round) return;
+  const auto it = wst.block_to_dense.find(block);
+  if (it == wst.block_to_dense.end() || r.member.count(it->second) == 0) return;
+  const size_t idx = it->second;
+  if (r.current >= 0 && size_t(r.current) == idx) return;
+  int slot = -1;
+  if (!r.fallback && r.cursor < r.order.size() && r.order[r.cursor] == idx && r.slot_obj[r.cursor % 2] == int(idx)) {
+    slot = int(r.cursor % 2);
+    ++r.cursor;
+    wait_queued(m, r, st);  // the copy queued for this layer
+  } else {
+    // A visit the round's order did not foresee (a node skipped or repeated): every later layer is copied when it is
+    // reached, into the slot the current one does not hold.
+    r.fallback = true;
+    wait_queued(m, r, st);
+    slot = r.current_slot >= 0 ? 1 - r.current_slot : 0;
+    fill_slot(m, wst, idx, slot, st);
+    wait_queued(m, r, st);
+  }
+  bind_dense_at(wst.dense_objs[idx], r.base + size_t(slot) * slot_stride(r));
+  r.current = int(idx);
+  r.current_slot = slot;
+  // The layer after this one lands in the other slot while this one computes: the compute stream has submitted every
+  // node of the layer that slot held.
+  if (!r.fallback && r.cursor < r.order.size()) fill_slot(m, wst, r.order[r.cursor], int(r.cursor % 2), st);
+}
+
+void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st) {
+  if (!m->paged_streamed_dense_decode || !has_paged_weights(m)) return;
+  PagedWeightsState& wst = *m->paged_weights;
+  DecodeDenseRing& r = wst.dense_ring;
+  if (!r.in_round) return;
+  r.in_round = false;
+  // A copy queued for an ordered layer the round did not reach completes before the round's end mark, so the next
+  // round's copies (after the mark) never overwrite a slot mid-copy.
+  wait_queued(m, r, st);
+  (void)device_of(m).mark(PassMark::kDecodeRing, kRoundEndMark, st);
+  r.round_marked = true;
+  for (size_t idx : r.objs) {
+    DenseObject& obj = wst.dense_objs[idx];
+    if (obj.baseline_base) bind_dense_at(obj, obj.baseline_base);
+  }
+  r.current = -1;
+  r.current_slot = -1;
+}
+
+}  // namespace flyx::cuda::paged

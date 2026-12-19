@@ -81,6 +81,7 @@ struct TranslatedPlan {
   std::vector<StepPiece> fixed_resident;
   std::vector<PagedRuntime::PoolSlot> pool_slots;
   std::unordered_set<int> host_read_tids;
+  std::unordered_set<int> decode_streamed_tids;  // phase 1: dense-class weights kept streamed (decode dense ring)
   std::vector<int> host_read_kv_tids;
   std::unordered_set<int> session_resident;
   std::unordered_set<int> first_pack_cands;

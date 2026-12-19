@@ -25,6 +25,7 @@
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/dense_offload.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/kv_geometry_key.h"
 #include "core/plan/pageable_stage.h"
@@ -137,6 +138,13 @@ struct RuntimeStateSnapshot {
   }
   // The load delivered resident groups without host copies. Returning to decode must preserve that policy.
   bool single_copy_experts = false;
+  // The decode layouts may stream the dense layers the device does not hold (Keep::streamed: the backend's decode
+  // dense ring copies each a layer ahead, pageable host copies through its pinned ring; such rounds run eagerly,
+  // without captured graphs).  Off: a decode layout never streams a weight (core/plan/dense_offload.h).
+  bool decode_streamed_weights = false;
+  // With decode_streamed_weights, every dense layer is streamed in decode, resident or not (FLYX_DECODE_STREAM=all: the
+  // tests' way to run the streamed rounds on models the device holds whole).
+  bool decode_stream_all = false;
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
   bool weights_on_disk = false;
   std::unordered_set<uint64_t> fixed_host_pageable_keys;
@@ -191,6 +199,9 @@ struct UnifiedPlan {
   std::unordered_set<uint64_t> host_compute_keys;
   std::unordered_set<uint64_t> off_gpu_keys;
   uint64_t held_peak_bytes = 0;
+  // A decode plan's dense ring (the backend's decode dense ring: two pool-granule slots of its largest streamed dense
+  // object), inside held_peak_bytes in place of the walk's arena share, which phase 1 does not map; 0 without one.
+  uint64_t decode_ring_bytes = 0;
   HandPlan hand_plan;
   // Move from the bound layout (RuntimeStateSnapshot::active_weights) into this plan, priced before the plan won any
   // comparison and the same in every entry (solver, stay, hand plan, first decode round); move_in_ms = move_in.ms.
@@ -260,6 +271,9 @@ struct PlanRequest {
   const HardwareSpeeds* speeds = nullptr;
   const ExpertHeatTable* expert_heat = nullptr;  // optional per-expert hotness table (prior + online prompt/decode)
   WorkBatch work;
+  // What the CPU can run of each physical layer's dense MLP (core/plan/dense_offload.h DenseCpuFit; empty or a layer
+  // absent: no CPU path).  The backend's evidence: an automatic choice needs its bit_exact (Gate 4).
+  std::vector<DenseCpuFit> dense_cpu_fits;
   BuildManifestForRequestFn build_manifest;
   EstimateWorkForStepFn estimate_step_work;
   // Set: every shape's budgets come from it, and nullopt means that shape is unavailable (an automatic candidate is
@@ -402,6 +416,9 @@ class UnifiedPlanner {
     bool host_tiers_fixed = false;
     bool pageable_weights_only = false;
     bool single_copy_experts = false;
+    bool decode_streamed_weights = false;
+    bool decode_stream_all = false;
+    uint64_t dense_cpu_fits_hash = 0;  // PlanRequest::dense_cpu_fits, every field
     int round_width = 0;
     int widest_round_rows = 0;  // the rounds a pageable expert stage is priced for (WorkBatch::widest_round_rows)
     int expert_group_size = 8;

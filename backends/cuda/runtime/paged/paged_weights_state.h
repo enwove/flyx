@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -201,6 +202,47 @@ struct PagedProfileRecorder {
   }
 };
 
+// The decode dense ring (decode_dense_ring.cpp): two device slots the decode rounds copy a streamed dense object into
+// a layer ahead of its nodes.  The copies are the paged runtime's TransferEngine's: restores on its background lane
+// (pinned sources chunked on the tail stream, pageable ones staged through the host on the lane's thread), after the
+// compute-stream marks (PassMark::kDecodeRing) of the slot's last reader and of the last round's end.
+struct DecodeDenseRing {
+  std::vector<size_t> objs;             // dense_objs indices the bound decode plan streams
+  std::unordered_set<size_t> member;
+  size_t slot_bytes = 0;                // the largest streamed object
+  size_t planned_bytes = 0;             // both slots (take_pageable_stage holds them)
+  PoolVmmBuf vmm;
+  void* raw = nullptr;
+  uint8_t* base = nullptr;
+  size_t held_bytes = 0;
+  // The last round's end was marked (sequences' rounds run on their own streams: a round's copies follow it).
+  bool round_marked = false;
+  int slot_obj[2] = {-1, -1};
+  bool queued = false;                  // a copy submitted to the lane and not yet waited for
+  // The round in flight: its streamed objects in node order and the next one to acquire.
+  std::vector<size_t> order;
+  size_t cursor = 0;
+  int current = -1;
+  int current_slot = -1;
+  bool in_round = false;
+  bool fallback = false;
+  uint64_t copies = 0;
+  uint64_t copied_bytes = 0;
+  uint64_t pageable_copies = 0;
+  // The device memory only: the lane's copies into it were waited for and synchronized by hold_decode_dense_ring
+  // (a teardown without it synchronizes the device first).
+  void destroy() noexcept {
+    if (base) (void)cudaDeviceSynchronize();
+    vmm.release();
+    if (raw) (void)cudaFree(raw);
+    raw = nullptr;
+    base = nullptr;
+    held_bytes = 0;
+    round_marked = false;
+    queued = false;
+  }
+};
+
 struct PagedWeightsState {
   bool migrated = false;
   bool from_test = false;
@@ -249,6 +291,7 @@ struct PagedWeightsState {
   uint8_t* pageable_decode_buf = nullptr;
   size_t pageable_decode_buf_bytes = 0;
   size_t pageable_stage_planned = 0;  // what the bound plan's rounds take: take_pageable_stage holds it
+  DecodeDenseRing dense_ring;
   size_t last_retier_moves = 0;
   size_t last_retier_bytes = 0;
   double last_retier_ms = 0.0;
@@ -289,6 +332,7 @@ struct PagedWeightsState {
       pool->clear_planes();
       if (owner_model->cpu_execution) owner_model->cpu_execution->stop();
     }
+    dense_ring.destroy();
     pageable_decode_vmm.release();
     if (pageable_decode_raw) {
       (void)cudaFree(pageable_decode_raw);
@@ -312,6 +356,10 @@ struct PagedWeightsState {
 };
 
 void hold_pageable_stage(flyx_bmodel* m, PagedWeightsState& st, size_t bytes);
+// decode_dense_ring.cpp: the bound decode plan's streamed dense objects and their ring's size (bind), and the ring held
+// (take_pageable_stage) or given back (release_pageable_stage; bytes 0).
+void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st);
+void hold_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st, size_t bytes);
 
 // Cross-TU internal helpers implemented in sibling TUs:
 // cold_cpu_experts.cpp

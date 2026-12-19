@@ -131,6 +131,40 @@ A plan can keep dense weights resident or stream them for the steps that need th
 object still needs device space during use. The plan must fit at peak occupancy, including workspace
 and prefetched objects. Use dense-weight rules in a plan for explicit placement. `--gpu-layers` is retired.
 
+### Dense weights off the GPU
+
+A dense model larger than the GPU leaves some layers' dense objects (a layer's attention, MLP and norms, one object)
+off the device in decode. The decode layout prices three paths for each one at the round's rows `R`, from the
+machine's measured rates and no row threshold (`core/plan/dense_offload.h`):
+
+- **read in place** (`Keep::host_read`, pinned memory): `max(bytes / mapped read rate, T_gpu(R))`;
+- **streamed** (`Keep::streamed`, `FLYX_DECODE_STREAM=1`): copied a layer ahead into a two-slot device ring while
+  the layer before computes, `max(bytes / H2D rate, T_gpu(R))` on its own lane, plus the device room the ring takes
+  from the least valuable resident weights; a pageable host copy also pays its staging (`bytes / stage rate`);
+- **the layer's MLP on the CPU** (`FLYX_RES_COMPUTE_CPU`, planner-only so far):
+  `max(MLP bytes / CPU rate, flops(R) / CPU FLOP rate)` plus the activations' round trip and a wake, the
+  attention read in place. An automatic choice needs both the layer's and the machine's evidence that the CPU's
+  sums are the GPU's bits (Gate 4); `force_host_compute` takes it wherever it runs.
+
+The planner takes the cheapest round: every prefix of the overflow layers sorted by what streaming saves a DMA
+millisecond is priced, the arena's cost paid once. A pinned budget too small for every overflow copy puts the
+rest in pageable memory, and a pageable dense copy is always streamed (no kernel reads pageable memory in place).
+A layout with nothing dense off the device, or `FLYX_DECODE_STREAM` off with no CPU path, is the earlier one bit
+for bit. Rounds of a plan that streams dense weights run eagerly (no captured graph) and one sequence at a time;
+the ring copies the object's own packed bytes, so the tokens are those of any other placement.
+
+The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no
+completion (`RestoreJob::report`), a pinned source in paced chunks on the tail stream and a pageable one staged
+through the host's ring on the lane's own thread, so the compute thread launches layer `i` while layer `i + 1`
+copies and waits (`BackgroundLane::wait_idle`, then a stream wait) only when it reaches it. Each copy follows the
+compute stream's marks of its slot's last reader and of the last round's end (`PassMark::kDecodeRing`), whichever
+sequence's stream ran it. On the device the ring takes the walk's arena share of the decode peak (phase 1 maps no
+arena: the plan streams nothing else and keeps its workspace out of it): `UnifiedPlan::decode_ring_bytes`, two
+256-byte strides of the largest streamed layer in pool granules, is inside `held_peak_bytes`, so the device budget
+holds it. When the pinned budget cannot hold a weight the ring does not stream (the head, the embed) once no dense
+copy is left pinned, that weight goes resident and resident dense layers stream from pageable memory for its room;
+the bind never has to pin a read-in-place weight past the budget.
+
 ## Disk caches
 
 The runtime can reuse measurements and planner data across loads. `FLYX_STRATA_PROFILE_DIR` selects

@@ -31,8 +31,10 @@
 
 namespace flyx::cuda::paged {
 
-// The compute step and the write-backs a background restore into a released slot follows (phase_copies.cpp).
-enum class PassMark : uint8_t { kCompute = 0, kWriteBack = 1 };
+// The compute step and the write-backs a background restore into a released slot follows (phase_copies.cpp); a decode
+// round's points the decode dense ring's layer copies follow (decode_dense_ring.cpp: a slot's last reader, the round's
+// end).
+enum class PassMark : uint8_t { kCompute = 0, kWriteBack = 1, kDecodeRing = 2 };
 
 class CudaTransferBackend final : public TransferBackend, public BackgroundDevice {
  public:
@@ -115,7 +117,7 @@ class CudaTransferBackend final : public TransferBackend, public BackgroundDevic
   // The background lane's chunk slots: each one's start (timed) and end (blocking sync), on the tail stream.
   CudaEvent bg_start_[2], bg_end_[2];
   CudaEvent bg_after_;
-  std::vector<CudaEvent> marks_[2];
+  std::vector<CudaEvent> marks_[3];
   std::vector<std::unique_ptr<CudaEvent>> free_events_;
   std::unordered_map<uint64_t, std::unique_ptr<CudaEvent>> live_events_;
 
