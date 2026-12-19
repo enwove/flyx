@@ -583,7 +583,7 @@ void test_blocks() {
       {  // every round kernel (dp4a, the integer tensor cores either way round, the streams split among blocks either way
          // round, among a block's warps) at every row count: those bits
         bool same = true;
-        for (int kernel : {0, 1, 2, 3, 4, 5})
+        for (int kernel : {0, 1, 2, 3, 4, 5, 6, 7})
           for (int rows : {1, 3, 8, 9, 16}) {
             if (!gemm_blocks_round_kernel_compiled(W8.dtype, kernel, rows)) continue;
             CK(cudaMemset(dy, 0xFF, size_t(rows) * N * 4));
@@ -668,7 +668,7 @@ void test_blocks() {
           expect(tag + std::to_string(rows) + " rows of a longer row, inputs in 8 bits: the bits of 11", round8(rows),
                  Vec(r11.begin(), r11.begin() + size_t(rows) * N2), 0);
         bool same = true;  // every round kernel
-        for (int kernel : {0, 1, 2, 3, 4, 5})
+        for (int kernel : {0, 1, 2, 3, 4, 5, 6, 7})
           for (int rows : {2, R2}) {
             if (!gemm_blocks_round_kernel_compiled(W8.dtype, kernel, rows)) continue;
             CK(cudaMemset(dy2, 0xFF, want8.size() * sizeof(float)));
@@ -979,6 +979,138 @@ void test_blocks() {
     std::printf("  %-4s MXFP4 exponents 0..255: the codes with or without the scales, the scales 2^(e - 128), the E8M0 "
                 "plane e\n", ok ? "ok" : "FAIL");
     g_fail += !ok;
+  }
+
+  // Wide-K round verification (K = 19968, Muse 30B MLP down width: 78 blocks of 256, 20 spans with a short last span
+  // of 16 groups): verifies S=1 -> S=2 windowed SMEM fallback (including U=4 -> WU=2 clamp), SplitLayout::fit
+  // (Q4_K/Q5_K/Q2_K/IQ3_XXS fitting under 99 KiB at R=16), and WarpsType (warps / warps8) for IQ2_S, IQ2_XS,
+  // IQ3_XXS, IQ3_S — all 0-ULP bit-identical across R = 1, 4, 8, 12, 16 and vs float64 linear_a8.
+  {
+    std::printf("GGML block weights, wide-K (K=19968) rounds: S=1->S=2, SplitLayout, IQ warps/warps8\n");
+    seed("blocks_wide_k_19968");
+    constexpr int K = 19968, N = 101, R = 16;
+    const size_t sc_bytes = scratch_bytes(R, K, true, false, true, true, 0);
+    unsigned char* sc_mem = dev<unsigned char>(sc_bytes);
+    Scratch sc = scratch_in(sc_mem, sc_bytes, R, K, true, false, 0);
+    Launch L = TL;
+    L.scratch = &sc;
+    const Vec x = randv(size_t(R) * K), y0 = randv(size_t(R) * N);
+    const std::vector<float> y0f = as_f32(y0);
+    float* dx = up(x);
+    float* dy = dev<float>(size_t(R) * N);
+    auto down_f32 = [&](int rows) {
+      CK(cudaDeviceSynchronize());
+      std::vector<float> out(size_t(rows) * N);
+      CK(cudaMemcpy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      return out;
+    };
+    const int wide_types[] = {FLYX_DT_GGML_Q4_K,    FLYX_DT_GGML_Q5_K,   FLYX_DT_GGML_Q6_K,
+                              FLYX_DT_GGML_Q2_K,    FLYX_DT_GGML_IQ2_S,  FLYX_DT_GGML_IQ2_XS,
+                              FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S};
+    for (int dt : wide_types) {
+      const BlockType& bt = block_type(dt);
+      const std::string tag = std::string(bt.name) + " K=19968 ";
+      const bool expect_warps = dt != FLYX_DT_GGML_Q2_K;
+      const bool warps_ok = gemm_blocks_round_warps_takes(dt) == expect_warps;
+      if (!warps_ok) {
+        std::printf("  FAIL %swarps_takes=%d (expected %d)\n", tag.c_str(), int(gemm_blocks_round_warps_takes(dt)),
+                    int(expect_warps));
+        ++g_fail;
+      }
+      const auto file = random_blocks(bt, size_t(N) * (K / 256));
+      flyx_tensor_view view{};
+      view.dtype = bt.dtype, view.ndim = 2, view.shape[0] = N, view.shape[1] = K;
+      view.data = file.data(), view.nbytes = file.size();
+      BlockMat W = up_blocks(bt.dtype, file, N);
+      W.q8 = true;
+      Vec want(size_t(R) * N);
+      ops::linear_a8(x.data(), R, K, &view, N, want.data());
+
+      // Baseline: unstaged S=0 R=16 dp4a configuration where compiled, else default 16-row dispatch.
+      int base_cfg = -1;
+      for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
+        if (kBlocksRoundConfigs[c].rows == 16 && kBlocksRoundConfigs[c].staged == 0 &&
+            gemm_blocks_round_cfg_compiled(W.dtype, c)) {
+          base_cfg = c;
+          break;
+        }
+      }
+      blocks_stage(dx, K, K, R, L, true);
+      CK(cudaMemset(dy, 0xFF, size_t(R) * N * sizeof(float)));
+      if (base_cfg >= 0) gemm_blocks_round_q8_cfg(base_cfg, W, K, dy, N, R, false, L);
+      else gemm_blocks_staged(W, K, dy, N, R, false, L);
+      CK(cudaGetLastError());
+      const std::vector<float> ref16_f = down_f32(R);
+      const Vec ref16(ref16_f.begin(), ref16_f.end());
+      expect(tag + "16 rows vs float64 linear_a8", ref16, want, 2e-5);
+
+      CK(cudaMemcpy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      if (base_cfg >= 0) gemm_blocks_round_q8_cfg(base_cfg, W, K, dy, N, R, true, L);
+      else gemm_blocks_staged(W, K, dy, N, R, true, L);
+      CK(cudaGetLastError());
+      const std::vector<float> ref16_acc = down_f32(R);
+
+      bool cfgs_ok = true, kernels_ok = true, acc_ok = true;
+      int cfg_launches = 0, kernel_launches = 0;
+      for (int rows : {1, 4, 8, 12, 16}) {
+        blocks_stage(dx, K, K, rows, L, true);
+        for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
+          if (rows > kBlocksRoundConfigs[c].rows || !gemm_blocks_round_cfg_compiled(W.dtype, c)) continue;
+          CK(cudaMemset(dy, 0xFF, size_t(rows) * N * sizeof(float)));
+          gemm_blocks_round_q8_cfg(c, W, K, dy, N, rows, false, L);
+          CK(cudaGetLastError());
+          const auto got = down_f32(rows);
+          const bool eq = std::memcmp(got.data(), ref16_f.data(), got.size() * sizeof(float)) == 0;
+          if (!eq && cfgs_ok)
+            std::printf("    first diff: %scfg=%d (R=%d C=%d S=%d P=%d) at rows=%d\n", tag.c_str(), c,
+                        kBlocksRoundConfigs[c].rows, kBlocksRoundConfigs[c].columns, kBlocksRoundConfigs[c].staged,
+                        kBlocksRoundConfigs[c].parts, rows);
+          cfgs_ok = cfgs_ok && eq;
+          ++cfg_launches;
+        }
+        for (int kernel : {0, 1, 2, 3, 4, 5, 6, 7}) {
+          if (!gemm_blocks_round_kernel_compiled(W.dtype, kernel, rows)) continue;
+          CK(cudaMemset(dy, 0xFF, size_t(rows) * N * sizeof(float)));
+          gemm_blocks_round_q8_kernel(kernel, W, K, dy, N, rows, false, L);
+          CK(cudaGetLastError());
+          const auto got = down_f32(rows);
+          const bool eq = std::memcmp(got.data(), ref16_f.data(), got.size() * sizeof(float)) == 0;
+          if (!eq && kernels_ok)
+            std::printf("    first diff: %skernel=%d at rows=%d\n", tag.c_str(), kernel, rows);
+          kernels_ok = kernels_ok && eq;
+          ++kernel_launches;
+        }
+      }
+      // Accumulate bit-identity at R=16 across split, warps, warps8, and staged=1 (S=1->S=2 fallback).
+      blocks_stage(dx, K, K, R, L, true);
+      for (int kernel : {3, 5, 6, 7}) {
+        if (!gemm_blocks_round_kernel_compiled(W.dtype, kernel, R)) continue;
+        CK(cudaMemcpy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        gemm_blocks_round_q8_kernel(kernel, W, K, dy, N, R, true, L);
+        CK(cudaGetLastError());
+        const auto got = down_f32(R);
+        acc_ok = acc_ok && std::memcmp(got.data(), ref16_acc.data(), got.size() * sizeof(float)) == 0;
+      }
+      for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
+        if (kBlocksRoundConfigs[c].rows != 16 || kBlocksRoundConfigs[c].staged != 1 ||
+            !gemm_blocks_round_cfg_compiled(W.dtype, c))
+          continue;
+        CK(cudaMemcpy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        gemm_blocks_round_q8_cfg(c, W, K, dy, N, R, true, L);
+        CK(cudaGetLastError());
+        const auto got = down_f32(R);
+        acc_ok = acc_ok && std::memcmp(got.data(), ref16_acc.data(), got.size() * sizeof(float)) == 0;
+      }
+      const bool all_ok = warps_ok && cfgs_ok && kernels_ok && acc_ok;
+      std::printf("  %-4s %s0-ULP across %d dp4a cfgs (S=1->S=2), %d tc/split/warps kernels, acc=%s\n",
+                  all_ok ? "ok" : "FAIL", tag.c_str(), cfg_launches, kernel_launches, acc_ok ? "ok" : "FAIL");
+      g_fail += !all_ok;
+      CK(cudaFree(const_cast<uint8_t*>(W.data)));
+      CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+    }
+    CK(cudaFree(dx));
+    CK(cudaFree(dy));
+    CK(cudaFree(sc_mem));
   }
 }
 
