@@ -61,9 +61,12 @@ DensePathPrice price_dense_paths(const DenseOffloadObject& o, int rows, const Ha
     const uint64_t handoff = uint64_t(2) * uint64_t(R) * uint64_t(o.cpu.hidden) * sizeof(float);
     const double cpu = speeds.price_host_compute_ms(o.cpu.mlp_bytes, handoff, double(R) * o.cpu.mlp_flops_per_row);
     const double rest_flops = std::max(0.0, o.flops_per_row - o.cpu.mlp_flops_per_row);
-    p.cpu_ms = visits * (cpu + read_of(double(o.bytes - o.cpu.mlp_bytes), rest_flops));
+    const double rest = double(o.bytes - o.cpu.mlp_bytes);
+    p.cpu_ms = visits * (cpu + read_of(rest, rest_flops));
+    p.cpu_streamed_ms = visits * (cpu + gpu_of(rest, rest_flops));
   } else {
     p.cpu_ms = kInf;
+    p.cpu_streamed_ms = kInf;
   }
   return p;
 }
@@ -128,15 +131,29 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
   // A forced CPU object stays on the CPU: the user's choice is not traded for a stream.
   const auto movable = [&](size_t i) { return !(req.force_cpu && serial_path[i] == DensePath::cpu); };
   std::vector<uint8_t> streamed(n, 0);
+  // What a round that streams saves on the serial lane by copying the CPU objects' rests beside the kernels: those
+  // not streamed themselves, whose rest the largest streamed object's room holds.  The link carries each rest either
+  // way (serial_pcie), so the copy lanes stay as they are.
+  const auto ring_saving = [&](const std::vector<uint8_t>& moved, uint64_t largest_streamed) {
+    double saved = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      const DenseOffloadObject& o = req.objects[i];
+      if (moved[i] || serial_path[i] != DensePath::cpu || o.bytes - o.cpu.mlp_bytes > largest_streamed) continue;
+      saved += std::max(0.0, price[i].cpu_ms - price[i].cpu_streamed_ms);
+    }
+    return saved;
+  };
   // Every non-streamed object's share of the PCIe H2D link: host_read transfers the whole object over PCIe, and a CPU
   // MLP still transfers its non-MLP weights over PCIe.  Streamed DMA shares the same PCIe H2D link, so total link time
   // when streaming is dma + rem_pcie (never double-counting the bus by overlapping host_read with DMA).
   std::vector<double> serial_pcie(n, 0.0);
   double serial_total = req.base_serial_ms, dma_total = 0.0, rem_pcie_total = 0.0, stage_total = 0.0, first_pull = 0.0;
+  uint64_t largest_streamed = 0;
   const auto one_pull = [&](size_t i) { return price[i].dma_ms / double(std::max(req.objects[i].visits, 1)); };
   for (size_t i = 0; i < n; ++i) {
     if (req.objects[i].pageable) {
       streamed[i] = 1;
+      largest_streamed = std::max(largest_streamed, req.objects[i].bytes);
       serial_total += price[i].gpu_ms;
       dma_total += price[i].dma_ms;
       stage_total += price[i].stage_ms;
@@ -185,20 +202,27 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
     batched_serial_total = sum;
   }
   bool any = any_pageable;
-  double best = round_of(serial_total, dma_total, rem_pcie_total, stage_total, first_pull, any);
+  double best = round_of(serial_total - (any ? ring_saving(streamed, largest_streamed) : 0.0), dma_total,
+                         rem_pcie_total, stage_total, first_pull, any);
   double best_compare = (!any_pageable && S > 1) ? batched_serial_total : best;
 
   if (req.streaming_allowed) {
-    // Densest serial saving per DMA millisecond first; ties keep the object order.
+    // Densest serial saving per DMA millisecond first, a CPU object's serial cost the one it has in a round that
+    // streams; ties keep the object order.
     std::vector<size_t> order;
     for (size_t i = 0; i < n; ++i)
       if (!streamed[i] && std::isfinite(serial[i]) && movable(i)) order.push_back(i);
-    const auto saving = [&](size_t i) { return (serial[i] - price[i].gpu_ms) / std::max(price[i].dma_ms, 1e-12); };
+    const auto saving = [&](size_t i) {
+      const double ser_i = serial_path[i] == DensePath::cpu ? price[i].cpu_streamed_ms : serial[i];
+      return (ser_i - price[i].gpu_ms) / std::max(price[i].dma_ms, 1e-12);
+    };
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return saving(a) > saving(b); });
     // Every prefix of that order is a candidate (the arena's cost is paid once, so a single move can lose where many
     // win): the cheapest prefix is taken, the shortest among equals.
     size_t best_k = 0;
     double ser = serial_total, dma = dma_total, rem_pcie = rem_pcie_total, stage = stage_total, first = first_pull;
+    std::vector<uint8_t> moved = streamed;
+    uint64_t largest = largest_streamed;
     for (size_t k = 0; k < order.size(); ++k) {
       const size_t i = order[k];
       ser = ser - serial[i] + price[i].gpu_ms;
@@ -206,7 +230,9 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
       rem_pcie = std::max(0.0, rem_pcie - serial_pcie[i]);
       stage += price[i].stage_ms;
       first = std::max(first, one_pull(i));
-      const double r = round_of(ser, dma, rem_pcie, stage, first, true);
+      moved[i] = 1;
+      largest = std::max(largest, req.objects[i].bytes);
+      const double r = round_of(ser - ring_saving(moved, largest), dma, rem_pcie, stage, first, true);
       if (r < best_compare) {
         best_compare = r;
         best = r;
@@ -215,7 +241,8 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
     }
     if (req.force_streamed) {
       best_k = order.size();
-      best = round_of(ser, dma, rem_pcie, stage, first, !order.empty() || any);
+      const bool streams = !order.empty() || any;
+      best = round_of(ser - (streams ? ring_saving(moved, largest) : 0.0), dma, rem_pcie, stage, first, streams);
     }
     if (best_k > 0 && best_k < order.size()) {
       // Interleave streamed and CPU/host_read selections across identical-cost tied layers at the best_k cut via

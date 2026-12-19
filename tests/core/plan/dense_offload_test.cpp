@@ -6,6 +6,8 @@
 //     row threshold;
 //   - Gate 4: an automatic choice runs a dense MLP on the CPU only with bit-exact evidence; a forced one with any CPU dot;
 //   - pageable copies are always streamed, and the lanes' round prices exactly the serial sum with no copy beside it;
+//   - in a round that streams, a CPU layer's attention is read from device memory where the streamed layers' room
+//     holds it (T_cpu_streamed(R)), and in place where it does not;
 //   - UnifiedPlanner::solve_decode_layout on a 30B dense model (64 layers, 18 GB Q4_K-sized and 12 GB IQ3_XXS-sized):
 //     8 GB VRAM + 16 GB RAM (7 GB pinned) fits only by streaming pageable dense layers; 8 GB + 32 GB (13 GB pinned)
 //     streams over a fast H2D link and keeps reading in place where the link gives the copy no edge; a 16 GB card
@@ -105,6 +107,12 @@ void test_prices_follow_formulas() {
     check(near(p.gpu_ms, gpu), "T_gpu(R) = max(bytes / hbm, flops(R) / gpu_flops(R)) at R=" + std::to_string(R));
     check(near(p.host_read_ms, hr), "T_host_read(R) = max(bytes / host_read, T_gpu flops) at R=" + std::to_string(R));
     check(near(p.cpu_ms, cpu), "T_cpu(R) = CPU roofline + handoff + the rest in place at R=" + std::to_string(R));
+    const double cpu_streamed =
+        sp.price_host_compute_ms(o.cpu.mlp_bytes, handoff, double(R) * o.cpu.mlp_flops_per_row) +
+        std::max(double(o.bytes - o.cpu.mlp_bytes) / r.hbm_bytes_per_ms,
+                 double(R) * (o.flops_per_row - o.cpu.mlp_flops_per_row) / gf);
+    check(near(p.cpu_streamed_ms, cpu_streamed),
+          "T_cpu_streamed(R) = CPU roofline + handoff + the rest from device memory at R=" + std::to_string(R));
     check(near(p.dma_ms, double(o.bytes) / r.h2d_bytes_per_ms) && p.stage_ms == 0.0,
           "a pinned streamed object's lanes: bytes / h2d, no staging");
     check(near(p.streamed_ms(), std::max(p.dma_ms, p.gpu_ms)), "T_streamed(R) = max(lanes, T_gpu(R))");
@@ -112,7 +120,8 @@ void test_prices_follow_formulas() {
   DenseOffloadObject pg = o;
   pg.pageable = true;
   const DensePathPrice pp = price_dense_paths(pg, 1, sp, r);
-  check(pp.host_read_ms == kInf && pp.cpu_ms == kInf, "a pageable copy is never read in place nor by the CPU");
+  check(pp.host_read_ms == kInf && pp.cpu_ms == kInf && pp.cpu_streamed_ms == kInf,
+        "a pageable copy is never read in place nor by the CPU");
   check(near(pp.stage_ms, double(o.bytes) / r.stage_bytes_per_ms), "a pageable copy's staging lane: bytes / stage");
   // CPU cost rises with R (FLOP ceiling), the link costs of reading in place and streaming do not until the GEMM
   // binds: the formulas alone make the crossover.
@@ -214,6 +223,55 @@ void test_gate4() {
   req.force_cpu = true;
   req.streaming_allowed = true;
   check(choose_dense_paths(req, fast_link).path[0] != DensePath::cpu, "forced: a layer with no CPU dot stays on the GPU");
+}
+
+void test_cpu_rests_ride_the_ring() {
+  // A link that copies a layer's attention well inside its MLP's CPU time, and a CPU wide enough for the MLPs.
+  const HardwareSpeeds sp = machine(50.0, 10.0, 100.0, 2000.0);
+  const DenseRates r = DenseRates::of(sp);
+  const DenseOffloadObject o = layer_object(0, 0);
+  const DensePathPrice p = price_dense_paths(o, 1, sp, r);
+  const double rest_dma = double(o.bytes - o.cpu.mlp_bytes) / r.h2d_bytes_per_ms;
+  DenseChoiceRequest req;
+  for (int i = 0; i < 4; ++i) req.objects.push_back(layer_object(i, i));
+  req.rows = 1;
+  req.base_serial_ms = 2.0;
+  req.streaming_allowed = true;
+  req.arena_cost_ms = 0.5;
+  req.allow_auto_cpu = true;
+  const DenseChoice c = choose_dense_paths(req, sp);
+  check(count_path(c, DensePath::streamed) == 1 && count_path(c, DensePath::cpu) == 3,
+        "one layer streamed, the other three's MLPs on the CPU");
+  // The three CPU layers' attention from device memory, its copies on the H2D lane beside the streamed layer's.
+  const double ser = req.base_serial_ms + p.gpu_ms + 3.0 * p.cpu_streamed_ms;
+  const double pcie = p.dma_ms + 3.0 * rest_dma;
+  check(near(c.round_ms, std::max(ser, pcie) + p.dma_ms + req.arena_cost_ms),
+        "a round that streams prices its CPU layers' rests through the ring");
+  check(c.round_ms < req.base_serial_ms + 4.0 * p.cpu_ms, "and beats reading every CPU layer's attention in place");
+
+  // Forced onto the CPU beside one pageable layer: a layer whose rest is larger than the streamed layer keeps reading
+  // it in place (the ring's slots do not hold it), the other rides the ring.
+  DenseChoiceRequest forced;
+  DenseOffloadObject big = layer_object(0, 0);
+  big.bytes = 2048 * kMiB;
+  DenseOffloadObject small = layer_object(1, 1);
+  DenseOffloadObject pg = layer_object(2, 2);
+  pg.pageable = true;
+  forced.objects = {big, small, pg};
+  forced.rows = 1;
+  forced.base_serial_ms = 2.0;
+  forced.streaming_allowed = true;
+  forced.arena_cost_ms = 0.5;
+  forced.force_cpu = true;
+  const DenseChoice f = choose_dense_paths(forced, sp);
+  check(f.path[0] == DensePath::cpu && f.path[1] == DensePath::cpu && f.path[2] == DensePath::streamed,
+        "forced: both MLPs on the CPU, the pageable layer streamed");
+  const DensePathPrice pb = price_dense_paths(big, 1, sp, r), ps = price_dense_paths(small, 1, sp, r),
+                       pp = price_dense_paths(pg, 1, sp, r);
+  const double f_ser = forced.base_serial_ms + pp.gpu_ms + pb.cpu_ms + ps.cpu_streamed_ms;
+  const double f_pcie = pp.dma_ms + double(big.bytes - big.cpu.mlp_bytes) / r.h2d_bytes_per_ms + rest_dma;
+  check(near(f.round_ms, std::max({f_ser, f_pcie, pp.stage_ms}) + pp.dma_ms + forced.arena_cost_ms),
+        "a rest larger than the largest streamed layer is read in place");
 }
 
 void test_pageable_and_streaming() {
@@ -905,6 +963,7 @@ int main() {
   test_extreme_ratios_and_crossover();
   test_gate4();
   test_pageable_and_streaming();
+  test_cpu_rests_ride_the_ring();
   test_decode_8g16g();
   test_decode_8g32g();
   test_measured_dense_rate();

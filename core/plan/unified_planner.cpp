@@ -2355,6 +2355,13 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       // Each step's serial time (its share of step_sum), for the copy lanes a streamed plan runs beside the steps.
       std::vector<double> step_serial_ms(m.steps.size(), 0.0);
       const DenseRates dense_rates = DenseRates::of(*req.speeds);
+      // A CPU dense object's rest rides the decode dense ring where its slots (the largest streamed dense layer) hold
+      // it (dense_offload.h T_cpu_streamed): copied while the step before computes.
+      uint64_t ring_largest = 0;
+      for (const ResourceObject& o : m.objects)
+        if (o.kind == ObjectKind::dense_weights && wp.keep[size_t(o.id)] == Keep::streamed)
+          ring_largest = std::max(ring_largest, o.bytes);
+      std::vector<double> ring_rest_dma_ms(m.steps.size(), 0.0);
       for (size_t s = 0; s < m.steps.size(); ++s) {
         const double step_before = step_sum;
         StepWorkEstimate w = data.step_work[s];
@@ -2426,9 +2433,14 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           }
         }
         for (int id : step_cpu_dense) {
-          // One visit of T_cpu(R): the MLP on the CPU, the rest read in place; its bytes and FLOPs leave the GPU's.
+          // One visit of T_cpu(R): the MLP on the CPU, the rest read in place or from the ring; its bytes and FLOPs
+          // leave the GPU's.
           const DenseOffloadObject& d = dense_cpu_objects.at(id);
-          step_sum += price_dense_paths(d, dec_rows, *req.speeds, dense_rates).cpu_ms / double(std::max(d.visits, 1));
+          const DensePathPrice dp = price_dense_paths(d, dec_rows, *req.speeds, dense_rates);
+          const uint64_t rest = d.bytes - d.cpu.mlp_bytes;
+          const bool rides = ring_largest > 0 && rest <= ring_largest;
+          step_sum += (rides ? dp.cpu_streamed_ms : dp.cpu_ms) / double(std::max(d.visits, 1));
+          if (rides) ring_rest_dma_ms[s] += double(rest) / dense_rates.h2d_bytes_per_ms;
           w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(d.bytes));
           w.compute_flops = std::max(w.attn_flops, w.compute_flops - double(dec_rows) * d.flops_per_row);
         }
@@ -2490,6 +2502,11 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         }
         lanes.first_dma_ms = bytes_of(wr.pull_before_first) / dense_rates.h2d_bytes_per_ms +
                              bytes_of(wr.stage_before_first) / dense_rates.stage_bytes_per_ms;
+        for (size_t s = 0; s < m.steps.size(); ++s) {
+          if (ring_rest_dma_ms[s] <= 0.0) continue;
+          if (s == 0) lanes.first_dma_ms += ring_rest_dma_ms[s];
+          else lanes.dma_ms[s - 1] += ring_rest_dma_ms[s];
+        }
         step_sum += dense_round_exposed_ms(lanes);
         step_sum += double(m.steps.size()) * req.speeds->gpu_launch_overhead_ms;
       }

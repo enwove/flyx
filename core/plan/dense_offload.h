@@ -12,8 +12,11 @@
 //              DMA that overlaps the previous step's kernels; a pageable copy is first staged into the pinned ring:
 //                T_streamed(R) = max(bytes / h2d_bw, bytes / stage_bw (pageable), T_gpu(R)) + the arena's cost
 //   cpu        pinned host copy; the CPU runs the object's MLP (its gate|up, activation and down) in place from host
-//              memory, the GPU the rest (read in place), the [R, H] rows handed over each way:
+//              memory, the GPU the rest, the [R, H] rows handed over each way.  The rest is read in place, or, in a
+//              step plan that streams dense objects, copied through their arena beside the kernels where its slots
+//              hold it (the backend's decode dense ring takes it along) and read from device memory:
 //                T_cpu(R) = max(mlp_bytes / cpu_bw, flops(R) / cpu_flops) + handoff(R) + wake + T_host_read(rest)
+//                T_cpu_streamed(R) = the same with T_gpu(rest) for T_host_read(rest), rest / h2d_bw on the H2D lane
 //   where T_gpu(R) = max(bytes / hbm_bw, flops(R) / gpu_flops(R)) on the measured GEMM curve.
 // No row count is a threshold anywhere: which path wins at which R follows from the measured rates alone (a slow link
 // and a wide CPU can keep the CPU ahead at 8 rows; a fast link and a slow CPU keep the GPU ahead at 1).
@@ -72,6 +75,7 @@ struct DensePathPrice {
   double gpu_ms = 0.0;        // T_gpu(R): its GEMMs reading it from device memory (resident or streamed)
   double host_read_ms = 0.0;  // T_host_read(R), serial
   double cpu_ms = 0.0;        // T_cpu(R), serial: the MLP on the CPU and the rest read in place
+  double cpu_streamed_ms = 0.0;  // T_cpu_streamed(R), serial: the MLP on the CPU and the rest from device memory
   double dma_ms = 0.0;        // streamed: bytes / h2d_bw, the H2D lane
   double stage_ms = 0.0;      // streamed from pageable memory: bytes / stage_bw, the CPU staging lane
   double streamed_ms() const { return std::max({dma_ms, stage_ms, gpu_ms}); }  // T_streamed(R), the arena aside
@@ -131,7 +135,9 @@ struct DenseChoice {
 // memory in place); every other one takes the cheaper of T_host_read(R) and an allowed T_cpu(R) on the serial lane.
 // Ordered by serial saving per lane millisecond, every prefix of them moved to the copy lanes (their serial cost
 // becoming T_gpu(R)) is priced, the arena's cost paid once, and the cheapest round taken (the shortest prefix among
-// equals; force_streamed: all of them).  base_serial_ms is the step plan's serial time without the objects' own terms.
+// equals; force_streamed: all of them).  In a round that streams, a CPU object whose rest is no larger than the
+// largest streamed object costs T_cpu_streamed(R); its link time is the rest's either way.  base_serial_ms is the step
+// plan's serial time without the objects' own terms.
 // Deterministic: ties keep the object order.  Without streaming_allowed a pageable object leaves the choice infeasible
 // (round_ms +inf).
 DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpeeds& speeds);

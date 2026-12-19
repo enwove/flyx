@@ -145,10 +145,11 @@ machine's measured rates and no row threshold (`core/plan/dense_offload.h`):
 - **streamed** (`Keep::streamed`, on by default; `FLYX_DECODE_STREAM=0` disables): copied a layer ahead into a two-slot device ring while
   the layer before computes, `max(bytes / H2D rate, T_gpu(R))` on its own lane, plus the device room the ring takes
   from the least valuable resident weights; a pageable host copy also pays its staging (`bytes / stage rate`);
-- **the layer's MLP on the CPU** (`FLYX_RES_COMPUTE_CPU`, planner-only so far):
+- **the layer's MLP on the CPU** (`FLYX_RES_COMPUTE_CPU`):
   `max(MLP bytes / CPU rate, flops(R) / CPU FLOP rate)` plus the activations' round trip and a wake, the
-  attention read in place. An automatic choice needs both the layer's and the machine's evidence that the CPU's
-  sums are the GPU's bits (Gate 4); `force_host_compute` takes it wherever it runs.
+  attention read in place, or, in a round that streams dense layers, copied through their ring and read from device
+  memory (`T_gpu` of the rest, its copy on the H2D lane). An automatic choice needs both the layer's and the
+  machine's evidence that the CPU's sums are the GPU's bits (Gate 4); `force_host_compute` takes it wherever it runs.
 
 The planner takes the cheapest round: every prefix of the overflow layers sorted by what streaming saves a DMA
 millisecond is priced, the arena's cost paid once. A pinned budget too small for every overflow copy puts the
@@ -169,6 +170,13 @@ holds it. When the pinned budget cannot hold a weight the ring does not stream (
 copy is left pinned, that weight goes resident and resident dense layers stream from pageable memory for its room;
 the bind never has to pin a read-in-place weight past the budget. The residents that make the ring's room are
 never the drafter's weights, which every draft step reads and a single-copy load keeps on the device alone.
+
+A layer whose MLP the CPU computes rides the ring of a plan that streams dense layers. Packing records where its
+gate|up and down blocks lie in the object (`DenseObject::cpu_lo`, `cpu_hi`: nothing else a pointer reaches among
+them); the ring copies the bytes before and after them, one after the other, into a slot, and binds those blocks to
+the pinned host copy the CPU reads them from. Only a rest the streamed layers' slots hold rides along, so the ring is
+the size the plan priced, and the planner prices such a layer's attention from device memory only where the same
+holds.
 
 A coalesced stream over host pages is no measure of what a GEMV reading them in place gets. On an RTX 5060 Ti 8 GB
 under Windows (driver 610.88, PCIe 26.1 GB/s H2D), Muse Glimmer 1.5 30B INT4 Q4_K's round GEMV reads its layers
