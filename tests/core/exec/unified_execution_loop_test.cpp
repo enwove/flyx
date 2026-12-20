@@ -2690,7 +2690,7 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(cand_plan.ok);
   CHECK(planner.decode_layout_cache_misses() == misses_before);  // zero cache mutation!
 
-  CHECK(cand_plan.manifest != nullptr && cand_plan.shape.rows == 4);
+  CHECK(cand_plan.manifest != nullptr && cand_plan.shape.rows == 1 && cand_plan.manifest_req.round_rows == 4);
   const std::unordered_set<uint64_t> no_pg;
 
   // A second interval independently confirms the new hot set. The first is never billed as rent.

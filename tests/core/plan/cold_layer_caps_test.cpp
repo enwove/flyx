@@ -213,12 +213,19 @@ void test_split_after_spill() {
   HardwareProbe sp = cpu_favoured_speeds();
   sp.cold_layer_caps.assign(kLayers, kAll);
   for (bool force : {false, true}) {
-    for (int pin_mb : {64, 192, 256, 8192}) {
+    for (int pin_mb : {64, 96, 192, 256, 8192}) {
       Planner planner;
       auto req = decode_request(&sp, kTightDevice, force);
       req.state.budgets.pinned_bytes = uint64_t(pin_mb) << 20;
       const Plan p = planner.plan(flyx::test::row_at(req, 1024, false));
+      // The 512 MiB stage plus 160 MiB of weights and 48 MiB of KV cannot fit in 640 + 64 MiB.
+      if (pin_mb == 64) {
+        check(!p.ok && !p.error.empty(), "reject the layout when neither tier can take the remaining bytes");
+        continue;
+      }
       check(p.ok && p.manifest, "decode with a constrained pinned tier");
+      check(p.walk_result.host_peak_bytes <= req.state.budgets.pinned_bytes &&
+                walk_device_need(p.walk_result) <= kTightDevice, "the pool, stage and host tiers all fit");
       if (!p.ok || !p.manifest) continue;
       const auto& w = p.walk_plan;
       const auto t = targets_of(p);
@@ -240,7 +247,7 @@ void test_split_after_spill() {
         check(priced == (!force && t.cpu[l] > 0), "only layers with automatic CPU work publish prices");
         check(force ? t.cpu[l] == pinned[l] : t.cpu[l] <= pinned[l], "CPU targets respect final host tiers");
       }
-      if (pin_mb == 64) check(!eligible && staged && w.cold_splits.empty(), "full spill drops every split");
+      if (pin_mb == 96) check(!eligible && staged && w.cold_splits.empty(), "full spill drops every split");
       if (pin_mb == 192 || pin_mb == 256) check(eligible && staged, "partial spill exercises both tiers");
       if (pin_mb == 8192) check(eligible && !staged, "unconstrained baseline");
     }
@@ -278,9 +285,9 @@ void test_pageable_pricing() {
     check(p.ok && p.exec_ms > 0, "priced a decode round");
     return p.exec_ms;
   };
-  const double spilled = cost(2e6, true, 64);
-  check(spilled == cost(2e6, false, 64), "a fully staged layer cannot incur an extra CPU split charge");
-  check(spilled < cost(1e6, true, 64), "pageable slabs pay the staged transfer rate");
+  const double spilled = cost(2e6, true, 96);
+  check(spilled == cost(2e6, false, 96), "a fully staged layer cannot incur an extra CPU split charge");
+  check(spilled < cost(1e6, true, 96), "pageable slabs pay the staged transfer rate");
   check(cost(2e6, true, 8192) == cost(1e6, true, 8192), "pinned expert groups do not pay for staging");
 }
 

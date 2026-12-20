@@ -327,6 +327,7 @@ struct PlanQuote {
 
   PlanQuoteKeys keys;
   std::vector<PassPrice> passes;
+  std::vector<double> exposed_ms;
   FirstPass first;
 
   int pull_ahead_limit = 0;

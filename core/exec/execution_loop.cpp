@@ -462,7 +462,7 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const pl
   // The solved layout owns its manifest, including the actual index mode and
   // session binding.
   const int64_t active_ctx = std::max<int64_t>(post_ctx, 1);
-  return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, held_out, *ctx_.speeds,
+  return plan::evaluate_mid_decode_rebalance(ctx_.allocator->active_layers(), cand, held_out, *ctx_.speeds,
                                              state.fixed_host_pageable_keys, active_ctx, ctx_.estimate_step_work,
                                              current.rounds - prefix.rounds, remaining_rounds_cap, publish_overhead_ms_,
                                              prefix.validated_ms);

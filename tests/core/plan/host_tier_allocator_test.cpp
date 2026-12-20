@@ -1189,8 +1189,17 @@ void test_decode_pageable_expert_stage() {
     CHECK(blind.walk_result.pageable_stage_bytes == stage_by_hand(pm, blind.walk_plan, -1));
     CHECK(walk_device_need(blind.walk_result) <= (704ull << 20));
   }
+  // Pinned groups are read in place. A partial layout can therefore fit exactly at 512 MiB.
   const Plan blind_tight = plan_with(512, 64, 4, false);
-  CHECK(!blind_tight.ok && blind_tight.error.find("pageable expert groups") != std::string::npos);
+  CHECK(blind_tight.ok && blind_tight.walk_result.host_peak_bytes <= (64ull << 20));
+  if (blind_tight.ok) {
+    const auto& walk = blind_tight.walk_result;
+    CHECK(walk.pageable_stage_bytes == stage_by_hand(manifest_of(blind_tight), blind_tight.walk_plan, -1));
+    CHECK(walk_device_need(walk) <= (512ull << 20));
+  }
+  // Even putting all 64 MiB of pinned room into the largest layer leaves at least 448 MiB on device.
+  const Plan no_room = plan_with(447, 64, 4, false);
+  CHECK(!no_room.ok && no_room.error.find("pageable expert groups") != std::string::npos);
   // Pinned RAM holds every cold group: nothing pageable, no stage.
   const Plan roomy = plan_with(512, 4096, 4, true);
   // Same planner, same ample host budget, same placement. Only the ownership inherited from load changes.

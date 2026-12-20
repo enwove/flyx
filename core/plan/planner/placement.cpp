@@ -75,11 +75,12 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       rep.fail_kind = ResidencyFailKind::other;
       auto reject = [&](std::string why) {
         rep.error = std::move(why);
+        if (!best.ok) best.error = rep.error;
         complete = false;
       };
       if (in.max_walks && used >= in.max_walks) {
         rep.budget_exhausted = exhausted = true;
-        reject("walk budget exhausted");
+        reject("walk budget was exhausted");
         continue;
       }
       try {
@@ -185,9 +186,16 @@ PlacementResult choose_placement(const PlacementInput& in) try {
     best.error = "invalid manifest reference";
     return best;
   }
-  auto pricing = in.build_pricing ? in.build_pricing(in.shape, m) : nullptr;
+  std::shared_ptr<const PassPricing> pricing;
+  try {
+    if (in.build_pricing) pricing = in.build_pricing(in.shape, m);
+  } catch (const std::exception& e) {
+    best.fail_kind = ResidencyFailKind::other;
+    best.error = std::string("prefill pricing callback threw: ") + e.what();
+    return best;
+  }
   if (in.build_pricing && (!pricing || !pricing->ok())) {
-    best.error = pricing ? pricing->error() : "pricing callback answered nothing";
+    best.error = "prefill pricing: " + (pricing ? pricing->error() : std::string("callback answered nothing"));
     best.fail_kind = ResidencyFailKind::other;
     return best;
   }
@@ -213,6 +221,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
   const bool can_stream = req && in.access.streams(ObjectKind::dense_weights) && req->state.decode_streamed_weights;
   const bool force_stream = can_stream && req->state.decode_stream_all;
   auto pin = in.budgets.pinned_bytes;
+  std::vector<uint8_t> native_sparse;
   auto sizes = active_state_committed_bytes_all(m, opts.held_granule_bytes);
   for (auto& o : m.objects) {
     int id = o.id;
@@ -224,7 +233,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
         double share = req && req->expert_heat
                            ? req->expert_heat->heat_share(o.owner.index, o.expert_first, o.expert_count)
                            : o.prior_heat;
-        if (share > 0) rank *= 1. - std::pow(std::max(0., 1. - share), rows);
+        if (share > 0 || (req && req->expert_heat && req->expert_heat->has_signal(o.owner.index))) rank *= 1. - std::pow(std::max(0., 1. - share), rows);
       }
       if (o.kind == ObjectKind::embed_weights) {
         rank = 0;
@@ -232,7 +241,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
           for (auto& u : m.steps[t].uses)
             if (u.object == id)
               rank += double(u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes) / std::max(1., double(o.bytes));
-      } else if (h.first_use() == 0)
+      } else if (h.first_use() == 0 && !mapped_weights)
         rank += 1.;
       if (req && req->state.prev_decode_resident_keys.contains(object_key_of(o)))
         rank += 1. / req->amortization.expert_swap_rounds;
@@ -277,13 +286,30 @@ PlacementResult choose_placement(const PlacementInput& in) try {
           for (auto& u : m.steps[t].uses) {
             if (u.object != id) continue;
             reads += double(u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes);
-            if (in.access.stages(o.kind) && u.read_in_place_bytes && u.read_in_place_bytes < u.bytes) sparse = true;
+            if (in.access.rows && u.read_in_place_bytes && u.read_in_place_bytes < u.bytes) sparse = true;
           }
-        base.host_pageable[id] = o.kind == ObjectKind::kv_exact &&
-                                 (sparse || (req && base.keep[id] == Keep::streamed)) &&
+        bool stage = req && base.keep[id] == Keep::streamed;
+        if (sparse && o.kind == ObjectKind::kv_exact) {
+          if (!in.access.stages(o.kind)) {
+            if (native_sparse.empty()) native_sparse.resize(n);
+            native_sparse[id] = 1;
+          } else {
+            stage = true;
+            if (req && req->speeds && req->speeds->vmm && req->speeds->vmm->valid()) {
+              const auto& v = *req->speeds->vmm;
+              const double pin_ms = ceil_granules(sizes[id], v.granule_bytes) *
+                    (v.map_ms_per_granule + v.unmap_ms_per_granule + v.access_ms_per_granule);
+              const double saved = reads / std::max(1., req->speeds->stage_bytes_per_ms) + kKvHostGatherCallbackMs;
+              stage = saved * req->amortization.kv_pin_rounds <= pin_ms;
+            }
+          }
+        }
+        base.host_pageable[id] = o.kind == ObjectKind::kv_exact && stage &&
                                  !flag(in.pinned_in_other_phase, id);
         priority[id] = base.host_pageable[id] ? 0. : reads / std::max(1., double(sizes[id]));
         if (priority[id] >= 1) priority[id] += 1;
+        if (flag(in.decode_resident_in_other_phase, id) && o.kind == ObjectKind::kv_exact)
+          priority[id] += m.steps.size() + 1;
         if (base.keep[id] == Keep::host_read && o.kind == ObjectKind::kv_draft) priority[id] += m.steps.size();
         if (!req && base.keep[id] == Keep::streamed) {
           // A prebuilt walk has no session allocator. Keep the supplied
@@ -300,7 +326,21 @@ PlacementResult choose_placement(const PlacementInput& in) try {
     if (!in.access.streams(o.kind) && !weight && base.keep[id] == Keep::streamed) base.keep[id] = Keep::lent;
     if (flag(in.pinned_in_other_phase, id)) base.host_pageable[id] = 0;
   }
-  std::stable_sort(candidates.begin(), candidates.end(), [&](int a, int b) { return priority[a] > priority[b]; });
+  // Enumerate larger objects first, preserving manifest order on ties.
+  if (!native_sparse.empty()) {
+    uint64_t total = 0;
+    for (auto& o : m.objects) total += sizes[o.id];
+    if (in.budgets.device_bytes && total > in.budgets.device_bytes)
+      std::erase_if(candidates, [&](int id) { return native_sparse[id] != 0; });
+  }
+  if (!req && in.certify_small_domain && candidates.size() <= 9)
+    std::stable_sort(candidates.begin(), candidates.end(), [&](int a, int b) { return sizes[a] > sizes[b]; });
+  else
+    std::stable_sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+      if (priority[a] != priority[b]) return priority[a] > priority[b];
+      // Spread equally valuable groups across layers to reduce the largest staged layer.
+      return in.access.stage_rows && m.objects[a].expert_first < m.objects[b].expert_first;
+    });
   auto depth = in.candidate_pull_ahead, stage = in.candidate_stage_ahead;
   const int max_depth = std::min(std::max(1, int(m.steps.size())), pricing->max_pull_ahead());
   if (depth.empty()) depth = {1};
@@ -315,7 +355,18 @@ PlacementResult choose_placement(const PlacementInput& in) try {
   unique(stage);
   if (depth.empty()) {
     best.fail_kind = ResidencyFailKind::other;
-    best.error = "no legal pull_ahead in [1, " + std::to_string(max_depth) + "]";
+    best.error = "pull_ahead candidates {";
+    for (size_t i = 0; i < in.candidate_pull_ahead.size(); ++i)
+      best.error += (i ? ", " : "") + std::to_string(in.candidate_pull_ahead[i]);
+    best.error += "} outside [1, " + std::to_string(max_depth) + "], source manifest: " +
+                  std::to_string(m.steps.size()) + " steps";
+    for (int i = 0; i < pricing->passes(); ++i) {
+      if (int(pricing->manifest(i)->steps.size()) != max_depth) continue;
+      auto& pass = pricing->pass(i);
+      best.error += ", pass " + std::to_string(i) + " [" + std::to_string(pass.pos) + ", " +
+                    std::to_string(pass.end()) + ")";
+      break;
+    }
     return best;
   }
   if (stage.empty()) {
@@ -336,12 +387,16 @@ PlacementResult choose_placement(const PlacementInput& in) try {
   auto cap = in.budgets.device_bytes;
   uint64_t workspace = 0;
   for (const auto& step : m.steps) workspace = std::max(workspace, step.workspace_bytes());
-  bool exact = in.certify_small_domain && candidates.size() <= 9;
+  bool exact = in.certify_small_domain && candidates.size() <= 9 &&
+               (!req || in.decode_resident_in_other_phase.empty() ||
+                std::none_of(m.objects.begin(), m.objects.end(), [](auto& o) { return o.kind == ObjectKind::kv_exact; }));
   WalkBudget budget{in.max_walks};
   PlanQuoteKeys incumbent{};
   uint64_t deficit = 0, last_held = 0;
   bool exhaustive = exact;
-  auto trial = [&](WalkPlan wp) {
+  std::vector<double> wait;
+  uint64_t spill = 0;
+  auto trial = [&](WalkPlan wp, bool measure = false) {
     deficit = last_held = 0;
     if (!budget.take()) return false;
     if (in.single_copy_experts)
@@ -349,6 +404,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
         if (o.kind == ObjectKind::expert_group && wp.keep[o.id] == Keep::resident)
           wp.ownership[o.id] = OwnershipPolicy::single_copy;
     HostTierRequest tiers;
+    std::unordered_map<int, int> expert_rank;
     if (!in.manual && pin && in.fixed_host_pageable.empty()) {
       tiers.num_objects = n;
       tiers.pinned_budget_bytes = pin;
@@ -370,9 +426,45 @@ PlacementResult choose_placement(const PlacementInput& in) try {
         c.needs_ring = keep == Keep::streamed || (can_stream && o.kind == ObjectKind::dense_weights);
         c.startup_critical = c.needs_ring && c.first_use_step >= 0 && c.first_use_step < wp.pull_ahead;
         c.pinned_benefit_ms = priority[id] * c.logical_bytes;
+        if (o.kind == ObjectKind::expert_group && in.access.stage_rows)
+          c.pinned_benefit_ms /= 1. + expert_rank[o.owner.index]++;
         c.must_be_pinned = flag(in.pinned_in_other_phase, id) ||
                            (keep == Keep::host_read && !c.needs_ring && !in.access.stages(o.kind));
       }
+      auto homes = HostTierAllocator::solve(tiers);
+      if (homes.feasible)
+        for (auto& c : tiers.candidates) wp.host_pageable[c.id] = homes.is_pageable[c.id];
+    }
+    if (!in.manual && pin && !in.fixed_host_pageable.empty() && !in.access.host_compute) {
+      // A fixed pageable backing may not be promoted. Allocate the residual
+      // pinned space among eligible streams, charging the bounce ring once.
+      HostTierRequest fixed;
+      fixed.num_objects = n;
+      fixed.granule_bytes = 1;
+      fixed.pinned_budget_bytes = pin;
+      fixed.pull_ahead = wp.pull_ahead;
+      std::map<int, uint64_t> staged;
+      for (auto& o : m.objects) {
+        int id = o.id;
+        if (wp.keep[id] != Keep::streamed || !is_weight_object_kind(o.kind)) continue;
+        if (wp.host_pageable[id]) {
+          fixed.locked_max_pageable_piece = std::max(fixed.locked_max_pageable_piece, o.bytes);
+          continue;
+        }
+        auto& c = fixed.candidates.emplace_back();
+        c.id = id;
+        c.logical_bytes = o.bytes;
+        c.needs_ring = true;
+        c.must_be_pinned = flag(in.pinned_in_other_phase, id);
+        c.first_use_step = timeline[id].first_use();
+        // Pin each layer's prefix in turn so a single transfer deadline
+        // cannot absorb all pageable reads and inflate the bounce ring.
+        auto& prefix = staged[c.first_use_step];
+        c.pinned_benefit_ms = (id < int(in.move_in_source.size()) && in.move_in_source[id] == kMoveInDeviceOnly)
+                                  ? 0 : double(o.bytes) / (1. + double(prefix));
+        prefix += o.bytes;
+      }
+      tiers = std::move(fixed);
       auto homes = HostTierAllocator::solve(tiers);
       if (homes.feasible)
         for (auto& c : tiers.candidates) wp.host_pageable[c.id] = homes.is_pageable[c.id];
@@ -440,7 +532,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       for (size_t i = 0; i < n; ++i) wp.host_tier[i] = resolved_host_tier(wp, int(i));
     }
     if (!in.manual && wp.stage_ahead > 0 &&
-        std::none_of(wp.host_pageable.begin(), wp.host_pageable.end(), [](auto x) { return x != 0; }))
+        std::none_of(m.objects.begin(), m.objects.end(), [&](auto& o) { return wp.keep[o.id] == Keep::streamed && wp.host_pageable[o.id]; }))
       wp.stage_ahead = 0;
     auto walked = walk(m, wp, opts, &timeline);
     if (!walked.valid) {
@@ -449,7 +541,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
     }
     auto fail = [&](ResidencyFailKind kind, const std::string& why) {
       if (!best.ok &&
-          (best.error.empty() || best.fail_kind != ResidencyFailKind::vram || kind == ResidencyFailKind::vram)) {
+          (best.error.empty() || best.fail_kind == ResidencyFailKind::vram || kind != ResidencyFailKind::vram)) {
         best.fail_kind = kind;
         best.error = why;
         // A capacity query must distinguish a measured shortfall from an
@@ -491,6 +583,10 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       walked = walk(m, wp, opts, &timeline);
       if (!walked.valid) return fail(ResidencyFailKind::other, walked.error);
       priced = pricing->quote(src, &walked, &opts, &budget, false);
+    }
+    if (measure) {
+      wait = std::move(priced.exposed_ms);
+      spill = walked.pageable_bytes;
     }
     last_held = walked.held_peak_bytes;
     if (!priced.feasible) {
@@ -550,7 +646,11 @@ PlacementResult choose_placement(const PlacementInput& in) try {
         trial(base);
         continue;
       }
-      const bool try_all = !exact || bool(req);
+      const bool try_all = bool(req) &&
+        (exact || !cap || std::accumulate(m.objects.begin(), m.objects.end(), uint64_t(0),
+            [&](uint64_t sum, const auto& o) {
+              return sum + ((is_weight_object_kind(o.kind) && (opts.stream_arena_kind_mask & AccessRules::bit(o.kind))) ? o.bytes : 0);
+            }) <= cap);
       if (try_all && !(req && req->work.force_host_compute)) {
         auto local = base;
         for (int id : candidates) place(local, id);
@@ -569,7 +669,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
           auto choice = base;
           uint64_t minimum = workspace;
           for (size_t j = 0; j < candidates.size(); j++) {
-            if (!(mask & (size_t(1) << (candidates.size() - 1 - j)))) continue;
+            if (!(mask & (size_t(1) << j))) continue;
             const int id = candidates[j];
             place(choice, id);
             auto& o = m.objects[id];
@@ -584,7 +684,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       // Preserve live placements as candidates. The two extremes alone
       // would unnecessarily evict unrelated resident weights every time
       // switching one group costs more than reading it from the host.
-      if (req && req->state.active_weights && !budget.exhausted) {
+      if (req && in.price_move_in && req->state.active_weights && !budget.exhausted) {
         auto current = base;
         size_t retained = 0;
         for (int id : candidates) {
@@ -598,7 +698,30 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       }
       // The packed size of a stage depends on which expert groups remain
       // pageable. Re-price the actual residual stage after each reduction.
-      trial(base);
+      const bool floor_fits = trial(base, true);
+      auto order = candidates;
+      if (!req) {
+        // A promotion can save only exposed transfer time, and the move
+        // into the pool is paid once over the entire schedule.
+        auto benefit = [&](int id) {
+          auto& obj = m.objects[id];
+          if (!is_weight_object_kind(obj.kind)) return priority[id];
+          const double transfer = double(obj.bytes) / std::max(1., in.speeds.pcie_h2d_bytes_per_ms);
+          double gain = 0;
+          for (int use : timeline[id].pulls) {
+            const size_t due = use < pull ? 0 : use;
+            if (due < wait.size()) gain += std::min(transfer, wait[due]);
+          }
+          gain *= pricing->passes();
+          if (in.price_move_in && size_t(id) < in.move_in_source.size()) {
+            if (in.move_in_source[id] == kMoveInNoDeviceCopy) gain -= transfer;
+            if (in.move_in_source[id] == kMoveInDeviceOnly) gain += transfer;
+          }
+          return gain / std::max(transfer, 1e-12);
+        };
+        for (int id : order) priority[id] = benefit(id);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return priority[a] > priority[b]; });
+      }
       // When a dense stream is optional, the all-host trial may need
       // a ring that disappears as soon as enough weights fit in VRAM.
       const auto reserved = can_stream ? workspace : last_held;
@@ -607,13 +730,24 @@ PlacementResult choose_placement(const PlacementInput& in) try {
         auto partial = base;
         uint64_t used = 0;
         size_t placed = 0;
-        for (int id : candidates)
+        auto spare = in.decode_held_peak_bytes ? in.decode_held_peak_bytes - std::min(last_held, in.decode_held_peak_bytes) : room;
+        auto relief = in.fixed_host_pageable.empty() ? spill : 0;
+        if (!in.decode_resident_in_other_phase.empty() && !in.fixed_host_pageable.empty() &&
+            std::none_of(in.fixed_host_pageable.begin(), in.fixed_host_pageable.end(), [](auto x) { return x; }))
+          relief = spill;
+        for (int id : order)
           if (sizes[id] <= room - used) {
+            if (!req && floor_fits) {
+              if (priority[id] < -1e-9) continue;
+              if (priority[id] < 1e-9 && !in.price_move_in &&
+                  (!relief || used + sizes[id] > spare || flag(in.moves_off_device_in_other_phase, id))) continue;
+            }
+            relief -= std::min(relief, sizes[id]);
             place(partial, id);
             used += sizes[id];
             ++placed;
           }
-        if (placed == candidates.size() && !(req && req->work.force_host_compute)) break;
+        if (placed == candidates.size() && req && !req->work.force_host_compute) break;
         if (!used || trial(std::move(partial)) || !deficit) break;
         room = used - std::min(used, deficit);
       }
@@ -621,8 +755,11 @@ PlacementResult choose_placement(const PlacementInput& in) try {
   best.walks_evaluated = budget.walks_used;
   best.budget_exhausted = budget.exhausted;
   best.exact = exhaustive && !budget.exhausted;
-  best.search_method = best.exact ? "exact_subsets" : "ranked";
+  best.search_method = best.exact ? "exact_subsets" : "analytical";
   if (!best.ok) {
+    if (budget.exhausted) best.error = "walk budget was exhausted";
+    if (best.exact && pricing->passes() > 1)
+      best.error = "required to fit every one of the work's " + std::to_string(pricing->passes()) + " passes: " + best.error;
     best.error = (best.exact ? "no feasible plan fits: " : "incomplete search, not a proof: ") + best.error;
     return best;
   }

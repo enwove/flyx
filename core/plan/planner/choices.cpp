@@ -188,7 +188,11 @@ SteadyKnapsackResult solve_steady_knapsack_dp(const std::vector<KnapsackGroup>& 
   SteadyKnapsackResult r;
   if (max <= 0) return r;
   r.capacity_bytes = cap;
+  uint64_t quantum = 0;
+  for (const auto& g : groups)
+    for (const auto& c : g.choices) quantum = std::gcd(quantum, c.bytes);
   r.step_bytes = std::max<uint64_t>(1, ceil_granules(cap, max));
+  if (quantum) r.step_bytes = ceil_granules(r.step_bytes, quantum) * quantum;
   r.buckets = int(cap / r.step_bytes);
   std::vector<std::vector<int>> trace(groups.size(), std::vector<int>(r.buckets + 1, -1));
   r.dp_curve_ms.resize(r.buckets + 1);

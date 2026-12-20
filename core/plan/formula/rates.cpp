@@ -53,25 +53,29 @@ double HardwareProbe::effective_host_ddr_bytes_per_ms() const {
       observe(point.cpu_read_bytes_per_ms + point.gpu_read_bytes_per_ms);
   return rate;
 }
-double HardwareProbe::query_metric(MetricId id) const {
-  const double values[] = {pcie_h2d_bytes_per_ms,
-                           pcie_d2h_bytes_per_ms,
-                           stage_bytes_per_ms,
-                           decode_copy_bytes_per_ms,
-                           gpu_hbm_bytes_per_ms,
-                           gpu_compute_flops_per_ms,
-                           gpu_attn_flops_per_ms,
-                           gpu_launch_overhead_ms,
-                           pcie_mapped_bytes_per_ms,
-                           gather_overhead_ms,
-                           gather_save_per_cold_ms,
-                           cpu_cold_bytes_per_ms,
-                           cpu_cold_flops_per_ms,
-                           effective_host_ddr_bytes_per_ms(),
-                           vmm ? vmm->access_ms_per_granule + vmm->map_ms_per_granule + vmm->unmap_ms_per_granule : 0,
-                           kv_index_scan_overhead_ms,
-                           host_pin_alloc_bytes_per_ms};
-  return size_t(id) < std::size(values) ? values[size_t(id)] : 0;
+double HardwareProbe::query_metric(interfaces::MetricId id) const {
+  using interfaces::MetricId;
+  switch (id) {
+    case MetricId::kPcieH2dBpms: return pcie_h2d_bytes_per_ms;
+    case MetricId::kPcieD2hBpms: return pcie_d2h_bytes_per_ms;
+    case MetricId::kHostStage1tBpms: return stage_bytes_per_ms;
+    case MetricId::kHostCopyMtBpms: return decode_copy_bytes_per_ms;
+    case MetricId::kGpuHbmBpms: return gpu_hbm_bytes_per_ms;
+    case MetricId::kGpuGemmFlopsPms: return gpu_compute_flops_per_ms;
+    case MetricId::kGpuAttnFlopsPms: return gpu_attn_flops_per_ms;
+    case MetricId::kGpuLaunchOvhMs: return gpu_launch_overhead_ms;
+    case MetricId::kPcieMappedReadBpms: return pcie_mapped_bytes_per_ms > 0.0 ? pcie_mapped_bytes_per_ms : host_read_bytes_per_ms;
+    case MetricId::kGpuGatherOvhMs: return gather_overhead_ms;
+    case MetricId::kGpuGatherSavePerColdMs: return gather_save_per_cold_ms;
+    case MetricId::kCpuColdBwBpms: return cpu_cold_bytes_per_ms;
+    case MetricId::kCpuColdFlopsPms: return cpu_cold_flops_per_ms;
+    case MetricId::kDdrContentionCurve: return double(ddr_contention_curve.size());
+    case MetricId::kVmmGranuleCost: return vmm ? vmm->map_ms_per_granule : 0.0;
+    case MetricId::kKvIndexScanOvhMs: return kv_index_scan_overhead_ms;
+    case MetricId::kHostPinAllocBpms: return host_pin_alloc_bytes_per_ms;
+    case MetricId::kCount: return 0.0;
+  }
+  return 0.0;
 }
 double HardwareProbe::effective_flops_per_ms(int rows) const {
   const ComputeAnchor* last = nullptr;
@@ -79,7 +83,7 @@ double HardwareProbe::effective_flops_per_ms(int rows) const {
     if (a.flops_per_ms > 0) {
       if (a.rows >= rows) {
         if (!last || a.rows == last->rows) return a.flops_per_ms;
-        return std::lerp(last->flops_per_ms, a.flops_per_ms, double(rows - last->rows) / (a.rows - last->rows));
+        return std::lerp(last->flops_per_ms, a.flops_per_ms, std::log(double(rows) / last->rows) / std::log(double(a.rows) / last->rows));
       }
       last = &a;
     }
@@ -126,11 +130,11 @@ ColdMoeCost HardwareProbe::price_cold_moe_ms(int rows, double hot, double bytes,
   ColdMoeCost c;
   double gpu = time_for(flops, effective_flops_per_ms(rows)), read = time_for(bytes, mapped_read_bytes_per_ms());
   c.gpu_mapped_ms = hot + std::max(gpu, read);
-  c.gpu_gather_ms = std::max(hot, time_for(bytes, pcie_h2d_bytes_per_ms)) + gpu + gather_overhead_ms;
+  c.gpu_gather_ms = c.gpu_mapped_ms + gather_overhead_ms;
   if (gather_save_per_cold_ms > 0)
     c.gpu_gather_ms = std::max(hot + gpu, c.gpu_mapped_ms + gather_overhead_ms - count * gather_save_per_cold_ms);
   c.cpu_overlap_ms = c.hybrid_split_ms = INFINITY;
-  if ((cpu || force) && cpu_cold_bytes_per_ms > 0) {
+  if (((cpu && cpu_cold_bit_exact_with_gpu) || force) && cpu_cold_bytes_per_ms > 0) {
     c.cpu_overlap_ms = std::max(hot, price_host_compute_ms(uint64_t(bytes), hand, flops));
     for (auto& pt : ddr_contention_curve) {
       if (pt.cpu_read_bytes_per_ms <= 0 || pt.gpu_read_bytes_per_ms <= 0 || count <= 1) continue;
@@ -181,16 +185,38 @@ double HardwareProbe::pcie_transfer_ms(uint64_t n, bool to, bool pinned) const {
   return time_for(double(n), to ? pcie_h2d_bytes_per_ms : positive(pcie_d2h_bytes_per_ms, pcie_h2d_bytes_per_ms)) +
          (pinned ? 0 : time_for(double(n), positive(decode_copy_bytes_per_ms, stage_bytes_per_ms)));
 }
-TransitionTiming HardwareProbe::price_transition_components(const TransitionBytes& b) const {
-  TransitionTiming t;
-  t.decode_copy_back_ms =
-      pcie_transfer_ms(b.h2d_pinned_bytes, true, true) + pcie_transfer_ms(b.h2d_pageable_bytes, true, false);
-  t.kv_reload_ms = pcie_transfer_ms(b.kv_reload_bytes, true, true);
-  t.d2h_ms = pcie_transfer_ms(b.d2h_bytes, false, true) + pcie_transfer_ms(b.d2h_pageable_bytes, false, false);
-  t.stage_ring_alloc_ms = time_for(double(b.stage_ring_alloc_bytes), host_pin_alloc_bytes_per_ms);
-  t.vmm_ms = query_metric(MetricId::kVmmGranuleCost) * b.vmm_granules;
-  t.total_ms = t.decode_copy_back_ms + t.kv_reload_ms + t.d2h_ms + t.stage_ring_alloc_ms + t.vmm_ms;
-  return t;
+TransitionTiming HardwareProbe::price_transition_components(const TransitionBytes& tr) const {
+  TransitionTiming out;
+  const double r_h2d = std::max(pcie_h2d_bytes_per_ms, 1e-6);
+  const double r_d2h = std::max(pcie_d2h_bytes_per_ms > 1e-6 ? pcie_d2h_bytes_per_ms : r_h2d, 1e-6);
+  const double r_copy_raw =
+      (decode_copy_bytes_per_ms > 1e-6) ? decode_copy_bytes_per_ms
+                                            : ((stage_bytes_per_ms > 1e-6) ? stage_bytes_per_ms : r_h2d);
+  if (tr.h2d_pageable_bytes > 0) {
+    out.decode_copy_back_ms += double(tr.h2d_pageable_bytes) / std::min(r_copy_raw, r_h2d);
+  }
+  if (tr.h2d_pinned_bytes > 0) {
+    out.decode_copy_back_ms += double(tr.h2d_pinned_bytes) / r_h2d;
+  }
+  if (tr.kv_reload_bytes > 0) {
+    out.kv_reload_ms = double(tr.kv_reload_bytes) / r_h2d;
+  }
+  // A pageable D2H lands in a pinned bounce first, then the CPU copies it out: the slower of the two rates.
+  out.d2h_ms = (tr.d2h_bytes > 0 ? double(tr.d2h_bytes) / r_d2h : 0.0) +
+               (tr.d2h_pageable_bytes > 0 ? double(tr.d2h_pageable_bytes) / std::min(r_copy_raw, r_d2h) : 0.0);
+  if (tr.vmm_granules > 0 && vmm.has_value() && vmm->valid()) {
+    out.vmm_ms =
+        double(tr.vmm_granules) * (vmm->map_ms_per_granule + vmm->unmap_ms_per_granule + vmm->access_ms_per_granule);
+  }
+  if (tr.stage_ring_alloc_bytes > 0 && host_pin_alloc_bytes_per_ms > 1e-6) {
+    out.stage_ring_alloc_ms = double(tr.stage_ring_alloc_bytes) / host_pin_alloc_bytes_per_ms;
+  }
+  // H2D and D2H share no PCIe direction (full duplex), but every pageable byte, either way, crosses the one CPU copy.
+  const uint64_t bounce_bytes = tr.h2d_pageable_bytes + tr.d2h_pageable_bytes;
+  const double cpu_bounce_ms = bounce_bytes > 0 ? double(bounce_bytes) / r_copy_raw : 0.0;
+  const double xfer_ms = std::max({out.decode_copy_back_ms + out.kv_reload_ms, out.d2h_ms, cpu_bounce_ms});
+  out.total_ms = xfer_ms + out.vmm_ms + out.stage_ring_alloc_ms;
+  return out;
 }
 double HardwareProbe::price_transition_ms(const TransitionBytes& b) const {
   return price_transition_components(b).total_ms;
@@ -297,86 +323,261 @@ DecodeRoundRegression::Fit DecodeRoundRegression::fit(const Rates& prior) const 
   }
   return out;
 }
-bool HardwareProbe::ingest(const ExecutionMetrics& m, bool bump) {
-  auto& reconciler = m.is_decode_round ? decode_reconciler : prefill_reconciler;
-  reconciler.observe(m.predicted_ms, m.actual_ms);
-  bool changed = false;
-  // Preserve the base of a batch even when a launch defers invalidation.
-  if (!version_anchor_h2d) version_anchor_h2d = pcie_h2d_bytes_per_ms;
-  if (!version_anchor_d2h) version_anchor_d2h = pcie_d2h_bytes_per_ms;
-  if (!version_anchor_stage) version_anchor_stage = stage_bytes_per_ms;
-  if (!version_anchor_compute) version_anchor_compute = gpu_compute_flops_per_ms;
-  if (!version_anchor_hbm) version_anchor_hbm = gpu_hbm_bytes_per_ms;
-  auto learn = [&](SpeedParam p, double& rate, double sample) {
-    if (!ok(sample)) return;
-    auto& stamp = param_stamps[size_t(p)];
-    if (!stamp.anchor) stamp.anchor = positive(param_value(p), sample);
-    double clipped = std::clamp(sample, kObservedFloor * stamp.anchor, kObservedCeil * stamp.anchor);
-    double alpha = (p == SpeedParam::gpu_compute && !online_wide_samples) ? .55 : .15;
-    rate = std::lerp(positive(rate, param_value(p)), clipped, alpha);
-    stamp_observed(p);
-    changed = true;
-  };
-  learn(SpeedParam::pcie_h2d, pcie_h2d_bytes_per_ms, time_for(double(m.h2d_bytes), m.h2d_ms));
-  learn(SpeedParam::pcie_d2h, pcie_d2h_bytes_per_ms, time_for(double(m.d2h_bytes), m.d2h_ms));
-  if (m.stage_exclusive) learn(SpeedParam::stage, stage_bytes_per_ms, time_for(double(m.stage_bytes), m.stage_ms));
-  if (m.is_decode_round && m.decode_features && ok(m.compute_ms)) {
-    auto fit = decode_regression.observe(
-        {m.hbm_bytes, m.host_read_bytes, m.cpu_cold_bytes}, m.compute_ms,
-        {param_anchor(SpeedParam::hbm), param_anchor(SpeedParam::host_read), param_anchor(SpeedParam::cpu_cold)});
-    if (m.hbm_bytes < 0 || m.host_read_bytes < 0 || m.cpu_cold_bytes < 0 ||
-        !std::isfinite(m.hbm_bytes + m.host_read_bytes + m.cpu_cold_bytes))
-      return false;
-    ++decode_regression_samples;
-    if (fit.identified[0]) learn(SpeedParam::hbm, gpu_hbm_bytes_per_ms, fit.rate_bytes_per_ms[0]);
-    if (fit.identified[1]) learn(SpeedParam::host_read, fitted_host_read_bytes_per_ms, fit.rate_bytes_per_ms[1]);
-    if (fit.identified[2]) learn(SpeedParam::cpu_cold, fitted_cpu_cold_bytes_per_ms, fit.rate_bytes_per_ms[2]);
-  } else if (m.compute_events && !m.host_in_kernels && !m.cpu_in_kernels && m.compute_ms > 0) {
-    if (m.is_decode_round)
-      learn(SpeedParam::hbm, gpu_hbm_bytes_per_ms, m.total_weight_bytes / m.compute_ms);
-    else if (m.total_flops > 0) {
-      const double previous = gpu_compute_flops_per_ms;
-      learn(SpeedParam::gpu_compute, gpu_compute_flops_per_ms, m.total_flops / m.compute_ms);
-      if (previous > 0)
-        for (auto& anchor : gemm_anchors) anchor.flops_per_ms *= gpu_compute_flops_per_ms / previous;
-      ++online_wide_samples;
+namespace {
+constexpr double kMinRate = 1e-6;
+constexpr double kOnlineEwmaAlpha = 0.20;
+
+double safe_rate(double bytes_or_flops, double ms) {
+  if (!(bytes_or_flops > 0.0) || !(ms > 1e-6) || !std::isfinite(bytes_or_flops) || !std::isfinite(ms)) return 0.0;
+  return bytes_or_flops / ms;
+}
+
+double blend_rate(double cur, double obs, double alpha) {
+  if (!(obs > kMinRate) || !std::isfinite(obs)) return cur;
+  if (!(cur > kMinRate) || !std::isfinite(cur)) return obs;
+  const double log_ratio = std::log(obs / cur);
+  constexpr double kHuberDelta = 0.65;
+  const double huber_err =
+      (std::fabs(log_ratio) <= kHuberDelta) ? log_ratio : std::copysign(kHuberDelta, log_ratio);
+  const double step = std::clamp(alpha * huber_err, -0.35, 0.35);
+  return std::max(cur * std::exp(step), kMinRate);
+}
+constexpr int kWideCalibrationRows = 512;  // a pass this wide rescales the GEMM curve; a narrower one refines an anchor
+constexpr double kMaxHeldShare = 0.25;
+constexpr double kVersionDrift = 0.15;
+constexpr size_t kMaxGemmAnchors = 16;
+
+bool rate_drifted(double cur, double anchor) {
+  return cur > 0.0 && anchor > 0.0 && std::abs(cur - anchor) / anchor >= kVersionDrift;
+}
+
+void note_version_price(std::vector<ComputeAnchor>* snap, int rows, double flops_per_ms) {
+  for (const auto& s : *snap) {
+    if (s.rows == rows) return;
+  }
+  snap->push_back({rows, flops_per_ms});
+}
+
+bool anchors_drifted(const std::vector<ComputeAnchor>& cur, const std::vector<ComputeAnchor>& snap) {
+  for (const auto& a : cur) {
+    for (const auto& s : snap) {
+      if (s.rows == a.rows && rate_drifted(a.flops_per_ms, s.flops_per_ms)) return true;
     }
   }
-  if (changed) {
-    ++online_samples;
-    ++price_revision;
-    if (bump) commit_version_if_drifted();
-  }
-  return changed;
+  return false;
 }
-bool HardwareProbe::commit_version_if_drifted() {
-  auto drift = [](double x, double y) { return x > 0 && y > 0 && std::abs(x - y) > .1 * y; };
-  bool change = drift_detected() || drift(fitted_host_read_bytes_per_ms, host_read_bytes_per_ms) ||
-                drift(fitted_cpu_cold_bytes_per_ms, cpu_cold_bytes_per_ms);
-  auto check = [&](double& old, double live) {
-    if (old > 0 && std::abs(live - old) > .1 * old) change = true;
-    if (!old) old = live;
+
+}  // namespace
+
+bool HardwareProbe::ingest(const ExecutionMetrics& m, bool allow_version_bump) {
+  auto seed = [](double cur, double* anchor) {
+    if (!(*anchor > 0.0)) *anchor = cur;
   };
-  check(version_anchor_h2d, pcie_h2d_bytes_per_ms);
-  check(version_anchor_d2h, pcie_d2h_bytes_per_ms);
-  check(version_anchor_stage, stage_bytes_per_ms);
-  check(version_anchor_compute, gpu_compute_flops_per_ms);
-  check(version_anchor_hbm, gpu_hbm_bytes_per_ms);
-  if (change) {
-    if (fitted_host_read_bytes_per_ms > 0) host_read_bytes_per_ms = fitted_host_read_bytes_per_ms;
-    if (fitted_cpu_cold_bytes_per_ms > 0) cpu_cold_bytes_per_ms = fitted_cpu_cold_bytes_per_ms;
-    ++version;
-    version_anchor_h2d = pcie_h2d_bytes_per_ms;
-    version_anchor_d2h = pcie_d2h_bytes_per_ms;
-    version_anchor_stage = stage_bytes_per_ms;
-    version_anchor_hbm = gpu_hbm_bytes_per_ms;
-    version_anchor_compute = gpu_compute_flops_per_ms;
-    version_anchor_gemm = gemm_anchors;
-    decode_reconciler.reset();
-    prefill_reconciler.reset();
+  seed(pcie_h2d_bytes_per_ms, &version_anchor_h2d);
+  seed(pcie_d2h_bytes_per_ms, &version_anchor_d2h);
+  seed(stage_bytes_per_ms, &version_anchor_stage);
+  seed(gpu_hbm_bytes_per_ms, &version_anchor_hbm);
+  seed(gpu_compute_flops_per_ms, &version_anchor_compute);
+  for (const auto& a : gemm_anchors) note_version_price(&version_anchor_gemm, a.rows, a.flops_per_ms);
+
+  if (m.predicted_ms > 0.0 && m.actual_ms > 0.0) {
+    (m.is_decode_round ? decode_reconciler : prefill_reconciler).observe(m.predicted_ms, m.actual_ms);
   }
-  return change;
+
+  bool updated = false;
+  auto refit = [&](double* rate, double next, SpeedParam p) {
+    if (next != *rate) {
+      *rate = next;
+      updated = true;
+      stamp_observed(p);
+    }
+  };
+  bool fitted_moved = false;
+  auto refit_fitted = [&](double* fitted, double live, double target, SpeedParam p) {
+    const double base = *fitted > 0.0 ? *fitted : live;
+    const double next = blend_rate(base, target, kOnlineEwmaAlpha);
+    if (next != *fitted) {
+      *fitted = next;
+      fitted_moved = true;
+      stamp_observed(p);
+    }
+  };
+  auto sane = [&](double obs, SpeedParam p) {
+    const double anchor = param_anchor(p);
+    return anchor > kMinRate ? std::clamp(obs, anchor * kObservedFloor, anchor * kObservedCeil) : obs;
+  };
+  // A copy sharing DDR or the link with a kernel cannot calibrate its isolated rate.
+  const bool link_alone = m.stage_bytes == 0 && !m.host_in_kernels;
+  if (link_alone && m.h2d_bytes >= (1ull << 20) && m.h2d_ms > 0.05) {
+    const double obs = safe_rate(double(m.h2d_bytes), m.h2d_ms);
+    if (obs > 0.0) {
+      refit(&pcie_h2d_bytes_per_ms, blend_rate(pcie_h2d_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::pcie_h2d);
+    }
+  }
+  if (link_alone && m.d2h_bytes >= (1ull << 20) && m.d2h_ms > 0.05) {
+    const double obs = safe_rate(double(m.d2h_bytes), m.d2h_ms);
+    if (obs > 0.0) {
+      refit(&pcie_d2h_bytes_per_ms, blend_rate(pcie_d2h_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::pcie_d2h);
+    }
+  }
+  if (m.stage_exclusive && m.stage_bytes >= (1ull << 20) && m.stage_ms > 0.05) {
+    const double obs = safe_rate(double(m.stage_bytes), m.stage_ms);
+    if (obs > 0.0) refit(&stage_bytes_per_ms, blend_rate(stage_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::stage);
+  }
+
+  if (m.is_decode_round && m.decode_features) {
+    if (!ok(m.compute_ms) || m.hbm_bytes < 0 || m.host_read_bytes < 0 || m.cpu_cold_bytes < 0 ||
+        !std::isfinite(m.hbm_bytes + m.host_read_bytes + m.cpu_cold_bytes)) return false;
+    const std::array<double, DecodeRoundRegression::kRates> priors = {
+        param_anchor(SpeedParam::hbm), param_anchor(SpeedParam::host_read), param_anchor(SpeedParam::cpu_cold)};
+    const DecodeRoundRegression::Fit fit =
+        decode_regression.observe({m.hbm_bytes, m.host_read_bytes, m.cpu_cold_bytes}, m.compute_ms, priors);
+    ++decode_regression_samples;
+    if (fit.identified[0]) {
+      const double target = sane(fit.rate_bytes_per_ms[0], SpeedParam::hbm);
+      refit(&gpu_hbm_bytes_per_ms, blend_rate(gpu_hbm_bytes_per_ms, target, kOnlineEwmaAlpha), SpeedParam::hbm);
+    }
+    if (fit.identified[1]) {
+      refit_fitted(&fitted_host_read_bytes_per_ms, host_read_bytes_per_ms,
+                   sane(fit.rate_bytes_per_ms[1], SpeedParam::host_read), SpeedParam::host_read);
+    }
+    if (fit.identified[2]) {
+      refit_fitted(&fitted_cpu_cold_bytes_per_ms, cpu_cold_bytes_per_ms,
+                   sane(fit.rate_bytes_per_ms[2], SpeedParam::cpu_cold), SpeedParam::cpu_cold);
+    }
+  } else if (m.is_decode_round) {
+    if (!m.host_in_kernels && m.total_weight_bytes > 0.0 && m.compute_ms > 0.1 && m.rows > 0) {
+      const double obs_bw = safe_rate(m.total_weight_bytes, m.compute_ms);
+      if (obs_bw > 0.0) {
+        refit(&gpu_hbm_bytes_per_ms, blend_rate(gpu_hbm_bytes_per_ms, obs_bw, kOnlineEwmaAlpha), SpeedParam::hbm);
+      }
+    }
+  } else if (m.compute_events && m.host_in_kernels && !m.cpu_in_kernels && m.host_read_bytes >= double(1ull << 20) &&
+             m.compute_ms > 0.1 && m.rows > 0 && m.total_flops >= 0.0 && std::isfinite(m.total_flops) &&
+             std::isfinite(m.compute_ms) && std::isfinite(m.host_read_bytes)) {
+    const double attn = std::clamp(m.attn_flops, 0.0, m.total_flops);
+    const double gemm = m.total_flops - attn;
+    const bool has_tail = m.tail_rows > 0 && m.tail_rows < m.rows;
+    const double tail = has_tail ? std::clamp(m.tail_flops, 0.0, gemm) : 0.0;
+    const double gemm_rate = std::max(effective_flops_per_ms(m.rows), kMinRate);
+    const double attn_rate = (gpu_attn_flops_per_ms > kMinRate) ? gpu_attn_flops_per_ms : gemm_rate;
+    const double held_ms = (gemm - tail) / gemm_rate +
+                           (tail > 0.0 ? tail / std::max(effective_flops_per_ms(m.tail_rows), kMinRate) : 0.0) +
+                           attn / std::max(attn_rate, kMinRate) +
+                           std::max(0.0, m.held_hbm_bytes) / std::max(gpu_hbm_bytes_per_ms, kMinRate);
+    if (held_ms <= kMaxHeldShare * m.compute_ms) {
+      const double obs = safe_rate(m.host_read_bytes, m.compute_ms - held_ms);
+      if (obs > 0.0) {
+        refit_fitted(&fitted_host_read_bytes_per_ms, host_read_bytes_per_ms, sane(obs, SpeedParam::host_read),
+                     SpeedParam::host_read);
+      }
+    }
+  } else if (m.compute_events && !m.host_in_kernels && m.compute_ms > 0.1 && m.rows > 0 && m.total_flops > 0.0 &&
+             std::isfinite(m.total_flops) && std::isfinite(m.compute_ms)) {
+    const double attn = std::clamp(m.attn_flops, 0.0, m.total_flops);
+    const double gemm = m.total_flops - attn;
+    const bool has_tail = m.tail_rows > 0 && m.tail_rows < m.rows;
+    const double tail = has_tail ? std::clamp(m.tail_flops, 0.0, gemm) : 0.0;
+    const double gemm_rate = effective_flops_per_ms(m.rows);
+    const double attn_rate = (gpu_attn_flops_per_ms > kMinRate) ? gpu_attn_flops_per_ms : gemm_rate;  // as priced
+    const double held_ms = (attn > 0.0 ? attn / std::max(attn_rate, kMinRate) : 0.0) +
+                           std::max(0.0, m.held_hbm_bytes) / std::max(gpu_hbm_bytes_per_ms, kMinRate);
+    const double gemm_ms = m.compute_ms - held_ms;
+    const double priced_gemm_ms =
+        (gemm - tail) / std::max(gemm_rate, kMinRate) +
+        (tail > 0.0 ? tail / std::max(effective_flops_per_ms(m.tail_rows), kMinRate) : 0.0);
+    const double scale = (gemm > 0.0 && gemm_rate > kMinRate && held_ms <= kMaxHeldShare * m.compute_ms)
+                             ? priced_gemm_ms / gemm_ms
+                             : 0.0;
+    if (scale > 0.0 && std::isfinite(scale)) {
+      if (m.rows >= kWideCalibrationRows) {
+        const double old_compute = gpu_compute_flops_per_ms;
+        const double implied_peak = old_compute * scale;
+        const double alpha = (online_wide_samples == 0) ? 0.55 : kOnlineEwmaAlpha;
+        const double new_compute =
+            (online_wide_samples == 0)
+                ? std::max(old_compute * (1.0 - alpha) +
+                               std::clamp(implied_peak, old_compute * 0.25, old_compute * 4.0) * alpha,
+                           kMinRate)
+                : std::max(blend_rate(old_compute, implied_peak, alpha), kMinRate);
+        refit(&gpu_compute_flops_per_ms, new_compute, SpeedParam::gpu_compute);
+        const double ratio = new_compute / old_compute;
+        for (auto& a : gemm_anchors) {
+          const double next = std::max(a.flops_per_ms * ratio, kMinRate);
+          if (next != a.flops_per_ms) {
+            a.flops_per_ms = next;
+            updated = true;
+          }
+        }
+        ++online_wide_samples;  // a wide pass seen, whether or not it moved the curve
+      } else if (!has_tail) {
+        const double obs = gemm / gemm_ms;
+        size_t i = 0;  // gemm_anchors is sorted by rows
+        while (i < gemm_anchors.size() && gemm_anchors[i].rows < m.rows) ++i;
+        bool touched = false, inserted = false;
+        double before = 0.0;  // an existing anchor's rate before the sample
+        if (i < gemm_anchors.size() && gemm_anchors[i].rows == m.rows) {
+          before = gemm_anchors[i].flops_per_ms;
+          gemm_anchors[i].flops_per_ms = blend_rate(before, obs, kOnlineEwmaAlpha);
+          touched = true;
+        } else if (i < gemm_anchors.size() && gemm_anchors.size() < kMaxGemmAnchors) {  // a wider anchor exists
+          note_version_price(&version_anchor_gemm, m.rows, gemm_rate);
+          gemm_anchors.insert(gemm_anchors.begin() + std::ptrdiff_t(i),
+                              ComputeAnchor{m.rows, blend_rate(gemm_rate, obs, kOnlineEwmaAlpha)});
+          touched = inserted = true;
+        }
+        if (touched) {
+          const double lo = (i > 0) ? gemm_anchors[i - 1].flops_per_ms : kMinRate;
+          const double hi = (i + 1 < gemm_anchors.size()) ? gemm_anchors[i + 1].flops_per_ms
+                                                          : std::numeric_limits<double>::infinity();
+          gemm_anchors[i].flops_per_ms = std::max(std::min(std::max(gemm_anchors[i].flops_per_ms, lo), hi), kMinRate);
+          if (inserted || gemm_anchors[i].flops_per_ms != before) {
+            updated = true;
+            stamp_observed(SpeedParam::gpu_compute);  // the curve's shape at a width, its peak unchanged
+          }
+        }
+      }
+    }
+  }
+
+  if (updated || fitted_moved) ++online_samples;
+  if (updated) ++price_revision;
+  if (allow_version_bump && (updated || fitted_moved)) commit_version_if_drifted();
+  return updated || fitted_moved;
 }
+
+bool HardwareProbe::commit_version_if_drifted() {
+  const bool significant = rate_drifted(pcie_h2d_bytes_per_ms, version_anchor_h2d) ||
+                           rate_drifted(pcie_d2h_bytes_per_ms, version_anchor_d2h) ||
+                           rate_drifted(stage_bytes_per_ms, version_anchor_stage) ||
+                           rate_drifted(gpu_hbm_bytes_per_ms, version_anchor_hbm) ||
+                           rate_drifted(gpu_compute_flops_per_ms, version_anchor_compute) ||
+                           anchors_drifted(gemm_anchors, version_anchor_gemm) ||
+                           rate_drifted(fitted_host_read_bytes_per_ms, host_read_bytes_per_ms) ||
+                           rate_drifted(fitted_cpu_cold_bytes_per_ms, cpu_cold_bytes_per_ms);
+  if (!significant) return false;
+  bool repriced = false;
+  if (fitted_host_read_bytes_per_ms > 0.0 && fitted_host_read_bytes_per_ms != host_read_bytes_per_ms) {
+    host_read_bytes_per_ms = fitted_host_read_bytes_per_ms;
+    repriced = true;
+  }
+  if (fitted_cpu_cold_bytes_per_ms > 0.0 && fitted_cpu_cold_bytes_per_ms != cpu_cold_bytes_per_ms) {
+    cpu_cold_bytes_per_ms = fitted_cpu_cold_bytes_per_ms;
+    repriced = true;
+  }
+  if (repriced) ++price_revision;
+  version_anchor_h2d = pcie_h2d_bytes_per_ms;
+  version_anchor_d2h = pcie_d2h_bytes_per_ms;
+  version_anchor_stage = stage_bytes_per_ms;
+  version_anchor_hbm = gpu_hbm_bytes_per_ms;
+  version_anchor_compute = gpu_compute_flops_per_ms;
+  version_anchor_gemm = gemm_anchors;
+  ++version;
+  decode_reconciler.reset();
+  prefill_reconciler.reset();
+  return true;
+}
+
 bool SpeedFeedbackQueue::push(const ExecutionMetrics& m) {
   std::lock_guard lock(mu_);
   if (q_.size() >= capacity_) {

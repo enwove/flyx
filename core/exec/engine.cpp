@@ -620,6 +620,18 @@ bool Engine::seed_unified_round_costs(const plan::Plan& decode_plan, const inter
     round_model.walk = &decode_plan.walk_plan;
     round_model.locations = &decode_plan.object_locations;
   }
+  // predict_draft_ms adds the chosen drafter separately. Price only target
+  // steps here, keeping the original object indices for the placement.
+  const auto draft_step = [](const auto& s) {
+    return s.kind == interfaces::StepKind::drafter_context || s.kind == interfaces::StepKind::drafter_round;
+  };
+  std::optional<interfaces::ResourceManifest> target_only;
+  const auto& steps = round_model.manifest->steps;
+  if (std::any_of(steps.begin(), steps.end(), draft_step)) {
+    target_only = *round_model.manifest;
+    std::erase_if(target_only->steps, draft_step);
+    round_model.manifest = &*target_only;
+  }
   if (step_work_model_) round_model.estimate = step_work_model_->make_planner_callback();
   round_model.heat = &expert_heat_;
   round_model.speeds = &hardware_speeds_;
@@ -2916,6 +2928,15 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     steady_decode_budgets_ = hreq.state.budgets;
     bump_decode_state_epoch();
     load_decode_plan = unified_planner_.plan(hreq);
+    // Materializing the weights can reduce live host or device room. Resolve --ctx max
+    // against that footprint before the first round has to fit.
+    if (!load_decode_plan.ok && opt_.ctx_max && load_decode_plan.walk_result.valid) {
+      if (!reconcile_post_publish_context(full_session_.layout.copy_host, err)) return false;
+      load_bound_model.session.kv_geometry = load_kv_geometry_.get();
+      load_dec_work = work_batch(1, 0);
+      hreq.work = load_dec_work;
+      load_decode_plan = unified_planner_.plan(hreq);
+    }
     if (opt_.verbose && !hardware_speeds_.cold_layer_caps.empty()) {
       int eligible = 0, exact = 0, whole = 0;
       for (int layer = 0; layer < int(hardware_speeds_.cold_layer_caps.size()); ++layer) {

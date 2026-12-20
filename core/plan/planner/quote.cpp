@@ -160,7 +160,7 @@ void PassPricing::build(const PassPricingInputs& in) {
     if (!f.manifest || !f.manifest->refusal.empty()) {
       refuse("pass " + std::to_string(pass.index) + " [" + std::to_string(pass.pos) + ", " +
              std::to_string(pass.end()) +
-             "): " + (f.manifest ? "manifest refused: " + f.manifest->refusal : "missing manifest"));
+             "): " + (f.manifest ? "manifest refused: " + f.manifest->refusal : "has no manifest"));
       return;
     }
     f.budgets = in.budgets;
@@ -186,7 +186,7 @@ void PassPricing::build(const PassPricingInputs& in) {
       f.speeds = *in.source_speeds;
     else if (!build_step_speeds_from_hardware(m, *in.speeds, estimate, &f.speeds, &error_, in.heat))
       return;
-    if (in.source_speeds) wopt_.stage_bw_bytes_per_ms = f.speeds.stage_bytes_per_ms;
+    wopt_.stage_bw_bytes_per_ms = f.speeds.stage_bytes_per_ms;
     if (in.contract.phase && in.kv_geometry) {
       auto& g = *in.kv_geometry;
       f.hosted.bytes = uint64_t(g.hosted_fetch_bytes(hosted_sparse_prefix(m, g), pass.pos, in.launch_rows, true));
@@ -263,7 +263,7 @@ PlanQuote PassPricing::quote(const WalkSource& src, const WalkResult* walked, co
   q.fail_kind = ResidencyFailKind::none;
   for (auto& f : passes_) {
     auto& m = *f.manifest;
-    auto& pp = q.passes.emplace_back();
+    PassPrice pp;
     pp.pass = f.pass;
     PassProjection projection;
     const bool direct = !retain_first && src.manifest == &m && !facts_.fixed &&
@@ -274,14 +274,14 @@ PlanQuote PassPricing::quote(const WalkSource& src, const WalkResult* walked, co
                        ? project_by_index_map(src, m, f.from_source, src.kv_indexed, facts_)
                        : project_pass_walk_plan(src, m, src.kv_indexed, facts_);
       if (!projection.ok) {
-        q.error = projection.error;
+        q.error = "pass " + std::to_string(f.pass.index) + ": " + projection.error;
         return q;
       }
     }
     const auto& plan = direct ? *src.walk_plan : projection.wp;
     auto opts = wopt_;
     opts.carried_prefill_bytes = f.budgets.carried_prefill_bytes;
-    bool reuse = walked && original && src.manifest == &m && (direct || projection.same_as_source) &&
+    bool reuse = passes_.size() == 1 && walked && original && src.manifest == &m && (direct || projection.same_as_source) &&
                  original->held_granule_bytes == opts.held_granule_bytes &&
                  original->include_workspace_in_arena == opts.include_workspace_in_arena &&
                  original->stage_bw_bytes_per_ms == opts.stage_bw_bytes_per_ms &&
@@ -293,7 +293,7 @@ PlanQuote PassPricing::quote(const WalkSource& src, const WalkResult* walked, co
     WalkResult temp;
     if (!reuse) {
       if (budget && !budget->take()) {
-        q.error = "walk budget exhausted";
+        q.error = "walk budget was exhausted";
         q.budget_exhausted = true;
         return q;
       }
@@ -304,7 +304,7 @@ PlanQuote PassPricing::quote(const WalkSource& src, const WalkResult* walked, co
     }
     auto& w = reuse ? *walked : temp;
     if (!w.valid) {
-      q.error = w.error;
+      q.error = "pass " + std::to_string(f.pass.index) + ": walk refused: " + w.error;
       return q;
     }
     DecodeTransitionContext back{decode_resident_, decode_held_peak_bytes_, opts.held_granule_bytes};
@@ -317,6 +317,8 @@ PlanQuote PassPricing::quote(const WalkSource& src, const WalkResult* walked, co
       q.error = t.error;
       return q;
     }
+    if (!f.pass.index)
+      for (auto& step : t.steps) q.exposed_ms.push_back(step.exposed_transfer_ms);
     pp.priced = q.fail_pass < 0;
     pp.fits = true;
     pp.pass_ms = t.pass_ms + f.hosted_serial_ms;
@@ -349,6 +351,7 @@ PlanQuote PassPricing::quote(const WalkSource& src, const WalkResult* walked, co
     q.pinned_fits &=
         fits(pp.pinned_peak_bytes, f.budgets.pinned_bytes, ResidencyFailKind::pinned, "pinned budget exceeded");
     q.ram_fits &= fits(pp.private_ram_bytes, f.budgets.ram_bytes, ResidencyFailKind::ram, "RAM budget exceeded");
+    q.passes.push_back(pp);
     if (!retain_first && q.fail_pass >= 0 && q.fail_kind != ResidencyFailKind::pinned) {
       q.valid = true;
       return q;
@@ -378,6 +381,7 @@ PlanQuote PassPricing::quote(const WalkSource& src, const WalkResult* walked, co
       if (price_move_in_) {
         q.move_in = count_move_in(m, plan, move_in_source_, must_be_resident_, move_in_outside_, move_in_granule_bytes_,
                                   opts.pack_resident_weights_in_pool);
+        q.move_in.stage_ring_alloc_bytes = w.stage_ring_bytes;
         q.move_in.ms = price_move_in_ms(q.move_in, f.speeds);
       }
       if (retain_first) q.first = {f.pass, f.manifest, std::move(projection), w, reuse};

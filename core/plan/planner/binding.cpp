@@ -490,123 +490,371 @@ uint64_t compute_plan_layout_hash(const ResourceManifest& m, const WalkPlan& w, 
                                   uint32_t mask, bool indexed) {
   return pass_layout_hash(m, w, s, phase, mask, indexed);
 }
-ProjectionIndexMap build_projection_index_map(const ResourceManifest* src, const ResourceManifest& dst) {
-  ProjectionIndexMap map;
-  map.source = src;
-  map.target = &dst;
-  std::unordered_map<uint64_t, int> ids;
-  if (src)
-    for (auto& o : src->objects)
-      if (!ids.emplace(object_key_of(o), o.id).second) map.source_error = "source objects share one stable key";
-  std::unordered_set<uint64_t> used;
-  map.identity = src && src->objects.size() == dst.objects.size();
-  for (auto& o : dst.objects) {
-    auto key = object_key_of(o);
-    map.target_keys.push_back(key);
-    if (!used.insert(key).second) map.target_error = "target objects share one stable key";
-    int id = ids.contains(key) ? ids.at(key) : -1;
-    map.from.push_back(id);
-    map.identity &= id == o.id;
-    map.matched += id >= 0;
-  }
-  map.same_keys = src && size_t(map.matched) == dst.objects.size() && ids.size() == dst.objects.size();
-  return map;
+namespace {
+
+using interfaces::ObjectKind;
+using interfaces::ResourceManifest;
+using interfaces::ResourceObject;
+
+bool has(const std::unordered_set<uint64_t>* s, uint64_t k) { return s && s->count(k) != 0; }
+
+bool tier_open(const WalkPlan& wp, size_t id) {
+  return id >= wp.host_tier.size() || wp.host_tier[id] == int8_t(FLYX_RES_HOST_UNSPECIFIED);
 }
-PassProjection project_by_index_map(const WalkSource& src, const ResourceManifest& dst, const ProjectionIndexMap& map,
-                                    bool indexed, const HostTierFacts& facts) {
-  PassProjection result;
-  auto& p = result.wp;
-  auto refuse = [&](std::string why) {
-    result.error = std::move(why);
-    return result;
+
+bool host_copy_pageable(const WalkPlan& wp, size_t id) {
+  if (!tier_open(wp, id)) return wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
+  return id < wp.host_pageable.size() && wp.host_pageable[id] != 0;
+}
+
+struct RulePlace {
+  Keep keep = Keep::streamed;
+  uint8_t compute = FLYX_RES_COMPUTE_GPU;
+  bool decided = false;  // a key set or the object's kind decides it (otherwise: the floor, streamed)
+};
+
+RulePlace rule_place(const ResourceObject& o, uint64_t k, int phase, bool kv_indexed, const WalkSource& src) {
+  if (has(src.resident_keys, k)) return {Keep::resident, FLYX_RES_COMPUTE_GPU, true};
+  if (has(src.host_read_keys, k)) {
+    return {Keep::host_read,
+            uint8_t(has(src.host_compute_keys, k) ? FLYX_RES_COMPUTE_CPU : FLYX_RES_COMPUTE_GPU_HOST_READ), true};
+  }
+  switch (o.kind) {
+    case ObjectKind::graph:
+      return {Keep::resident, FLYX_RES_COMPUTE_GPU, true};  // exists only on the device
+    case ObjectKind::kv_draft:
+      if (!kv_indexed) return {Keep::lent, FLYX_RES_COMPUTE_GPU, true};
+      break;
+    case ObjectKind::row_result:
+    case ObjectKind::feature_tap:
+    case ObjectKind::staging:  // as the planner's stay-at-home and decode layouts place them
+      return {phase == 1 ? Keep::lent : Keep::streamed, FLYX_RES_COMPUTE_GPU, true};
+    default:
+      break;
+  }
+  return {Keep::streamed, FLYX_RES_COMPUTE_GPU, has(src.off_gpu_keys, k)};
+}
+
+OwnershipPolicy rule_ownership(const ResourceObject& o, Keep keep) {
+  const bool device_only = o.kind == ObjectKind::graph || o.kind == ObjectKind::staging;
+  const bool on_one_side = keep == Keep::resident || keep == Keep::host_read;
+  return (!device_only && on_one_side) ? OwnershipPolicy::single_copy : OwnershipPolicy::keep_host_for_streaming;
+}
+
+bool arrays_sized(const WalkPlan& wp, size_t n, const char** which) {
+  auto ok = [&](size_t size, const char* name) {
+    if (size == 0 || size == n) return true;
+    *which = name;
+    return false;
   };
-  if (&dst != map.target || src.manifest != map.source) return refuse("projection index mismatch");
-  if (!map.target_error.empty()) return refuse(map.target_error);
-  if (!map.source_error.empty()) return refuse(map.source_error);
-  if (src.kv_indexed != indexed) return refuse("kv_indexed mismatch");
-  const auto* w = src.walk_plan;
-  const bool own = !src.manifest && w && w->keep.size() == dst.objects.size() && src.layout_hash &&
-                   src.layout_hash == pass_layout_hash(dst, *w, src.shape, src.phase, src.hashed_classes_mask, indexed);
-  if (own) {
-    p = *w;
-    result.per_id_adopted = true;
-    result.source = ProjectionSource::own;
-  } else if (w && src.manifest && src.manifest->objects.size() == w->keep.size()) {
-    result.missing = int(dst.objects.size()) - map.matched;
-    result.dropped = int(w->keep.size()) - map.matched;
-    result.source = map.identity ? ProjectionSource::own : ProjectionSource::by_key;
-    p.pull_ahead = w->pull_ahead;
-    p.stage_ahead = w->stage_ahead;
-    p.cold_splits = w->cold_splits;
-    auto remap = [&](auto& x, auto& y, auto fallback) {
-      if (x.empty()) return;
-      for (int id : map.from) y.push_back(size_t(id) < x.size() ? x[id] : fallback);
-    };
-    remap(w->keep, p.keep, Keep::streamed);
-    remap(w->hold_between_uses, p.hold_between_uses, uint8_t{});
-    remap(w->host_pageable, p.host_pageable, uint8_t{});
-    remap(w->host_file_backed, p.host_file_backed, uint8_t{});
-    remap(w->compute_target, p.compute_target, uint8_t{});
-    remap(w->moves_off_device_in_other_phase, p.moves_off_device_in_other_phase, uint8_t{});
-    remap(w->ownership, p.ownership, OwnershipPolicy::keep_host_for_streaming);
-    remap(w->host_tier, p.host_tier, int8_t(FLYX_RES_HOST_UNSPECIFIED));
-    result.per_id_adopted = true;
-  } else if (src.hand_plan) {
-    result.source = ProjectionSource::hand_rules;
-    if (!build_hand_plan_walk(*src.hand_plan, dst, &p, &result.error)) return result;
-  } else {
-    if (!src.resident_keys) return refuse("no walk or object keys");
-    result.source = ProjectionSource::key_sets;
-    p = floor_plan(dst);
-    for (auto& o : dst.objects) {
-      auto key = object_key_of(o);
-      if (src.resident_keys->count(key))
-        p.keep[o.id] = Keep::resident;
-      else if ((is_weight_object_kind(o.kind) || o.persistent) &&
-               !(src.off_gpu_keys && src.off_gpu_keys->contains(key)) &&
-               !(src.host_read_keys && src.host_read_keys->contains(key)))
-        ++result.missing;
-      if (src.host_read_keys && src.host_read_keys->count(key)) p.keep[o.id] = Keep::host_read;
-      if (src.host_compute_keys && src.host_compute_keys->count(key)) {
-        p.compute_target.resize(dst.objects.size());
-        p.compute_target[o.id] = FLYX_RES_COMPUTE_CPU;
+  return ok(wp.hold_between_uses.size(), "hold_between_uses") && ok(wp.host_pageable.size(), "host_pageable") &&
+         ok(wp.host_file_backed.size(), "host_file_backed") &&
+         ok(wp.moves_off_device_in_other_phase.size(), "moves_off_device_in_other_phase") &&
+         ok(wp.compute_target.size(), "compute_target") && ok(wp.ownership.size(), "ownership") &&
+         ok(wp.host_tier.size(), "host_tier");
+}
+
+template <class T>
+void carry(const std::vector<T>& src, const std::vector<int>& from, T fill, std::vector<T>* dst) {
+  dst->clear();
+  if (src.empty()) return;
+  dst->assign(from.size(), fill);
+  for (size_t t = 0; t < from.size(); ++t) {
+    if (from[t] >= 0) (*dst)[t] = src[size_t(from[t])];
+  }
+}
+
+bool project_by_manifest(const WalkSource& src, const ResourceManifest& target, const ProjectionIndexMap& map,
+                         bool kv_indexed, PassProjection* out) {
+  const WalkPlan& sw = *src.walk_plan;
+  const std::vector<uint64_t>& tkeys = map.target_keys;
+  const size_t S = src.manifest->objects.size();
+  const size_t N = target.objects.size();
+  if (!map.source_error.empty()) {
+    out->error = map.source_error;
+    return false;
+  }
+  const char* bad = nullptr;
+  if (!arrays_sized(sw, S, &bad) || (!sw.keep.empty() && sw.keep.size() != S)) {
+    out->error = std::string("walk projection: the source walk plan's ") + (bad ? bad : "keep") +
+                 " is not sized for its manifest (" + std::to_string(S) + " objects)";
+    return false;
+  }
+
+  std::vector<int> same;
+  if (map.same_keys) {
+    same.resize(N);
+    for (size_t t = 0; t < N; ++t) same[t] = int(t);
+  }
+  const std::vector<int>& from = map.same_keys ? same : map.from;
+  out->source = map.identity ? ProjectionSource::own : ProjectionSource::by_key;
+  out->dropped = int(S) - map.matched;
+  out->per_id_adopted = true;
+
+  const bool keep_decided = sw.keep.size() == S && S > 0;
+  WalkPlan& wp = out->wp;
+  wp.keep.assign(N, Keep::streamed);
+  std::vector<uint8_t> rule_compute(N, FLYX_RES_COMPUTE_GPU);
+  for (size_t t = 0; t < N; ++t) {
+    if (from[t] >= 0 && keep_decided) {
+      wp.keep[t] = sw.keep[size_t(from[t])];
+    } else {
+      const RulePlace r = rule_place(target.objects[t], tkeys[t], src.phase, kv_indexed, src);
+      rule_compute[t] = r.compute;
+      wp.keep[t] = r.keep;
+      if (from[t] < 0 || !r.decided) ++out->missing;
+    }
+  }
+
+  carry(sw.hold_between_uses, from, uint8_t(0), &wp.hold_between_uses);
+  carry(sw.host_pageable, from, uint8_t(0), &wp.host_pageable);
+  carry(sw.host_file_backed, from, uint8_t(0), &wp.host_file_backed);
+  carry(sw.moves_off_device_in_other_phase, from, uint8_t(0), &wp.moves_off_device_in_other_phase);
+  carry(sw.host_tier, from, int8_t(FLYX_RES_HOST_UNSPECIFIED), &wp.host_tier);
+  if (!sw.compute_target.empty()) {
+    carry(sw.compute_target, from, uint8_t(FLYX_RES_COMPUTE_GPU), &wp.compute_target);
+    for (size_t t = 0; t < N; ++t) {
+      if (from[t] < 0) wp.compute_target[t] = rule_compute[t];
+    }
+  } else if (!keep_decided) {
+    wp.compute_target = rule_compute;  // the CPU targets the key sets name
+  }
+  if (!sw.ownership.empty()) {
+    carry(sw.ownership, from, OwnershipPolicy::keep_host_for_streaming, &wp.ownership);
+    for (size_t t = 0; t < N; ++t) {
+      if (from[t] < 0) wp.ownership[t] = rule_ownership(target.objects[t], wp.keep[t]);
+    }
+  }
+  if (!keep_decided) {
+    for (size_t t = 0; t < wp.host_tier.size(); ++t) {
+      if (wp.host_tier[t] == int8_t(FLYX_RES_HOST_NONE) &&
+          (wp.keep[t] == Keep::streamed || wp.keep[t] == Keep::host_read)) {
+        wp.host_tier[t] = int8_t(FLYX_RES_HOST_UNSPECIFIED);
       }
     }
   }
-  if (result.source == ProjectionSource::key_sets && w && w->keep == p.keep && !result.missing) {
-    p = *w;
-    result.per_id_adopted = true;
-  }
-  for (auto& o : dst.objects) {
-    auto key = object_key_of(o);
-    int i = o.id;
-    bool weight = is_weight_object_kind(o.kind);
-    if (!src.phase && weight && p.keep[i] == Keep::resident && (src.hand_plan || p.ownership.empty()) &&
-        (p.ownership.empty() || p.ownership[i] != OwnershipPolicy::single_copy) && facts.other_phase_off_gpu_keys &&
-        facts.other_phase_off_gpu_keys->count(key)) {
-      p.moves_off_device_in_other_phase.resize(dst.objects.size());
-      result.retiered |= !p.moves_off_device_in_other_phase[i];
-      p.moves_off_device_in_other_phase[i] = 1;
-    }
-    if (!p.host_tier.empty() && p.host_tier[i] != FLYX_RES_HOST_UNSPECIFIED) continue;
-    bool page = !p.host_pageable.empty() && p.host_pageable[i];
-    if (weight && facts.fixed)
-      page = p.keep[i] != Keep::host_read && facts.fixed_pageable_keys && facts.fixed_pageable_keys->count(key);
-    if ((weight || src.phase) && facts.session_pinned_keys && facts.session_pinned_keys->contains(key)) page = false;
-    if (page != (!p.host_pageable.empty() && p.host_pageable[i])) {
-      result.retiered = true;
-      p.host_pageable.resize(dst.objects.size());
-      p.host_pageable[i] = page;
-    }
-  }
-  if (result.retiered && std::none_of(p.host_pageable.begin(), p.host_pageable.end(), [](auto b) { return b != 0; }))
-    p.stage_ahead = 0;
-  result.same_as_source = (own || map.identity) && w && same_walk_plan(*w, p);
-  result.ok = true;
-  return result;
+  return true;
 }
-PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManifest& dst, bool indexed,
+
+void project_by_key_sets(const WalkSource& src, const ResourceManifest& target, const std::vector<uint64_t>& tkeys,
+                         bool kv_indexed, PassProjection* out) {
+  const WalkPlan& sw = *src.walk_plan;
+  const size_t N = target.objects.size();
+  out->source = ProjectionSource::key_sets;
+  std::vector<Keep> keep(N);
+  std::vector<uint8_t> compute(N);
+  int undecided = 0;
+  for (size_t t = 0; t < N; ++t) {
+    const RulePlace r = rule_place(target.objects[t], tkeys[t], src.phase, kv_indexed, src);
+    keep[t] = r.keep;
+    compute[t] = r.compute;
+    if (!r.decided) ++undecided;
+  }
+  const char* bad = nullptr;
+  bool agree = sw.keep.size() == N && arrays_sized(sw, N, &bad);
+  for (size_t t = 0; agree && t < N; ++t) {
+    if (sw.keep[t] != keep[t]) agree = false;
+    if (keep[t] == Keep::host_read) {
+      const uint8_t c = t < sw.compute_target.size() ? sw.compute_target[t] : uint8_t(FLYX_RES_COMPUTE_GPU_HOST_READ);
+      if (c != compute[t]) agree = false;
+    }
+  }
+  WalkPlan& wp = out->wp;
+  if (agree) {
+    const int pull = wp.pull_ahead, stage = wp.stage_ahead;
+    wp = sw;
+    wp.pull_ahead = pull;
+    wp.stage_ahead = stage;
+    out->per_id_adopted = true;
+    return;
+  }
+  wp.keep = std::move(keep);
+  wp.compute_target = std::move(compute);
+  if (!sw.ownership.empty()) {
+    wp.ownership.resize(N);
+    for (size_t t = 0; t < N; ++t) wp.ownership[t] = rule_ownership(target.objects[t], wp.keep[t]);
+  }
+  out->missing = undecided;
+  out->per_id_adopted = false;
+}
+
+bool apply_host_tier_facts(const ResourceManifest& target, const std::vector<uint64_t>& tkeys, int phase, bool manual,
+                           const HostTierFacts& f, WalkPlan* wp) {
+  const size_t N = target.objects.size();
+  bool tier_changed = false;
+  auto set_pageable = [&](size_t id, uint8_t v) {
+    const uint8_t cur = id < wp->host_pageable.size() ? wp->host_pageable[id] : 0;
+    if (cur == v) return;
+    if (wp->host_pageable.size() != N) wp->host_pageable.assign(N, 0);  // empty: every host copy pinned
+    wp->host_pageable[id] = v;
+    tier_changed = true;
+  };
+  if (f.session_pinned_keys && !f.session_pinned_keys->empty() && !wp->host_pageable.empty()) {
+    for (size_t id = 0; id < N; ++id) {
+      if (!tier_open(*wp, id) || wp->host_pageable[id] == 0 || !has(f.session_pinned_keys, tkeys[id])) continue;
+      if (phase == 0 && target.objects[id].kind == ObjectKind::kv_exact) continue;
+      set_pageable(id, 0);
+    }
+  }
+  if (f.fixed) {
+    for (size_t id = 0; id < N; ++id) {
+      if (!tier_open(*wp, id) || target.objects[id].kind == ObjectKind::kv_exact) continue;
+      const bool pageable = id < wp->keep.size() && wp->keep[id] != Keep::host_read &&
+                            has(f.fixed_pageable_keys, tkeys[id]);
+      set_pageable(id, pageable ? 1 : 0);
+    }
+  }
+  bool changed = tier_changed;
+  if (tier_changed && wp->stage_ahead != 0) {
+    bool any_staged = false;
+    for (size_t id = 0; id < N && !any_staged; ++id) {
+      any_staged = wp->keep[id] == Keep::streamed && host_copy_pageable(*wp, id);
+    }
+    if (!any_staged) wp->stage_ahead = 0;  // nothing left to stage
+  }
+  const bool undecided = wp->moves_off_device_in_other_phase.empty() && wp->ownership.empty();
+  if (phase == 0 && (undecided || manual) && f.other_phase_off_gpu_keys && !f.other_phase_off_gpu_keys->empty()) {
+    std::vector<uint8_t>& moves = wp->moves_off_device_in_other_phase;
+    for (size_t id = 0; id < N; ++id) {
+      if (wp->keep[id] != Keep::resident || !has(f.other_phase_off_gpu_keys, tkeys[id])) continue;
+      if (id < wp->ownership.size() && wp->ownership[id] == OwnershipPolicy::single_copy) continue;
+      if (id < moves.size() && moves[id] != 0) continue;
+      if (moves.size() != N) moves.assign(N, 0);
+      moves[id] = 1;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+}  // namespace
+ProjectionIndexMap build_projection_index_map(const ResourceManifest* source, const ResourceManifest& target) {
+  ProjectionIndexMap map;
+  map.source = source;
+  map.target = &target;
+  const size_t N = target.objects.size();
+  map.target_keys.resize(N);
+  {
+    ManifestKeys seen(N);
+    for (size_t i = 0; i < N; ++i) {
+      const ResourceObject& o = target.objects[i];
+      if (o.id != int(i)) {
+        map.target_error = "walk projection: target manifest object ids are not positions";
+        return map;
+      }
+      map.target_keys[i] = object_key_of(o);
+      if (!seen.insert(map.target_keys[i])) {
+        map.target_error = "walk projection: two target objects share one stable key (" + o.name + ")";
+        return map;
+      }
+    }
+  }
+  if (!source) return map;
+  const auto& objects = source->objects;
+  map.same_keys = objects.size() == N &&
+                  (source == &target || std::equal(objects.begin(), objects.end(), target.objects.begin(),
+                                                   [](const auto& a, const auto& b) {
+                                                     return a.id == b.id && object_key_of(a) == object_key_of(b);
+                                                   }));
+  if (map.same_keys) {
+    map.identity = true;
+    map.matched = int(N);
+    return map;
+  }
+  const size_t S = objects.size();
+  ManifestKeyIndex source_id(S);
+  for (size_t i = 0; i < S; ++i) {
+    const ResourceObject& o = objects[i];
+    if (o.id != int(i)) {
+      map.source_error = "walk projection: source manifest object ids are not positions";
+      return map;
+    }
+    if (!source_id.insert(object_key_of(o), int(i))) {
+      map.source_error = "walk projection: two source objects share one stable key (" + o.name + ")";
+      return map;
+    }
+  }
+  map.from.assign(N, -1);
+  map.identity = S == N;
+  for (size_t t = 0; t < N; ++t) {
+    const int id = source_id.find(map.target_keys[t]);
+    if (id < 0) {
+      map.identity = false;
+      continue;
+    }
+    map.from[t] = id;
+    ++map.matched;
+    if (id != int(t)) map.identity = false;
+  }
+  return map;
+}
+
+PassProjection project_by_index_map(const WalkSource& src, const ResourceManifest& target,
+                                    const ProjectionIndexMap& map, bool target_kv_indexed, const HostTierFacts& facts) {
+  PassProjection out;
+  if (!src.walk_plan) {
+    out.error = "walk projection: no source walk plan";
+    return out;
+  }
+  if (map.target != &target || map.source != src.manifest) {
+    out.error = "walk projection: the index map was built for other manifests";
+    return out;
+  }
+  if (!map.target_error.empty()) {
+    out.error = map.target_error;
+    return out;
+  }
+  const WalkPlan& sw = *src.walk_plan;
+  const size_t N = target.objects.size();
+  const std::vector<uint64_t>& tkeys = map.target_keys;
+  out.wp.cold_splits = sw.cold_splits;
+  out.wp.pull_ahead = sw.pull_ahead;
+  out.wp.stage_ahead = sw.stage_ahead;
+
+  const char* bad = nullptr;
+  if (src.manifest) {
+    const bool aligned = map.same_keys && N && sw.keep.size() == N && arrays_sized(sw, N, &bad);
+    if (aligned) {
+      out.source = ProjectionSource::own;
+      out.wp = sw;
+      out.per_id_adopted = true;
+    } else if (!project_by_manifest(src, target, map, target_kv_indexed, &out)) {
+      return out;
+    }
+  } else if (sw.keep.size() == N && N > 0 && arrays_sized(sw, N, &bad) &&
+             compute_plan_layout_hash(target, sw, src.shape, src.phase, src.hashed_classes_mask, src.kv_indexed) ==
+                 src.layout_hash) {
+    out.source = ProjectionSource::own;
+    out.wp = sw;
+    out.per_id_adopted = true;
+  } else if (src.hand_plan) {
+    WalkPlan wp = floor_plan(target);
+    std::string why;
+    if (!build_hand_plan_walk(*src.hand_plan, target, &wp, &why)) {
+      out.error = "walk projection: the manual plan does not apply to this pass: " + why;
+      return out;
+    }
+    out.source = ProjectionSource::hand_rules;
+    out.wp = std::move(wp);
+  } else {
+    project_by_key_sets(src, target, tkeys, target_kv_indexed, &out);
+  }
+
+  out.retiered = apply_host_tier_facts(target, tkeys, src.phase, src.hand_plan != nullptr, facts, &out.wp);
+  out.same_as_source = out.source == ProjectionSource::own && same_walk_plan(out.wp, sw);
+  out.ok = true;
+  return out;
+}
+
+PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManifest& target, bool target_kv_indexed,
                                       const HostTierFacts& facts) {
-  return project_by_index_map(src, dst, build_projection_index_map(src.manifest, dst), indexed, facts);
+  if (!src.walk_plan) {
+    PassProjection out;
+    out.error = "walk projection: no source walk plan";
+    return out;
+  }
+  return project_by_index_map(src, target, build_projection_index_map(src.manifest, target), target_kv_indexed,
+                              facts);
 }
+
 }  // namespace flyx::plan

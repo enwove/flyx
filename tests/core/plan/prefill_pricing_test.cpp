@@ -432,7 +432,7 @@ void test_single_pass_equals_one_walk() {
 
   for (int reuse = 0; reuse < 3; ++reuse) {
     WalkOptions other = opt;
-    other.stage_bw_bytes_per_ms = 5.0 * double(kMiB);  // the solver's own walk options set it
+    other.stage_bw_bytes_per_ms += double(kMiB);  // always differ from the quoted hardware rate
     const PlanQuote q = reuse == 0   ? pricing.quote(source_of(m, wp))
                            : reuse == 1 ? pricing.quote(source_of(m, wp), &wr, &opt)
                                         : pricing.quote(source_of(m, wp), &wr, &other);

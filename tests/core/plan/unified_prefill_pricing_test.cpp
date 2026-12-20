@@ -742,10 +742,11 @@ void test_wide_cache_checks_every_pass() {
   in.limits = PassLimits{INT32_MAX, INT32_MAX};
   check(in.add_cut(1000), "the cut is accepted");
   rig.req.work.passes = in;
+  uint64_t limit = kMiB;
   std::optional<Shape> squeezed;
-  rig.req.budget_for_shape = [&squeezed](const Shape& sh) -> std::optional<Limits> {
+  rig.req.budget_for_shape = [&squeezed, &limit](const Shape& sh) -> std::optional<Limits> {
     Limits b = ample();
-    if (squeezed && same_shape(sh, *squeezed)) b.device_bytes = kMiB;
+    if (squeezed && same_shape(sh, *squeezed)) b.device_bytes = limit;
     return b;
   };
   Planner planner;
@@ -774,6 +775,22 @@ void test_wide_cache_checks_every_pass() {
     }
     check(!runs_squeezed, "the re-solve runs no pass of the squeezed shape");
   }
+  // The cut makes a 1000-row first pass and a larger 2000-row tail. The
+  // first peak still fits after the change, but the cached tail no longer does.
+  squeezed.reset();
+  rig.req.candidate_shapes = {Shape{3000, ManifestOrder::pass_by_pass, 0, 2048}};
+  Planner fixed;
+  const Plan full = fixed.plan(rig.req);
+  const auto ref = reference_quote(rig.req, full);
+  check(full.ok && ref.ok && ref.quote.passes.size() == 2, "two passes with individual prices");
+  if (!full.ok || !ref.ok || ref.quote.passes.size() != 2) return;
+  const auto& tail = ref.quote.passes.back();
+  limit = tail.device_need_bytes;
+  squeezed = pass_shape(tail.pass);
+  check(limit > ref.quote.passes.front().device_need_bytes, "the tail has a higher peak");
+  check(fixed.plan(rig.req).cache_hit, "the exact tail peak fits");
+  --limit;
+  check(!fixed.plan(rig.req).cache_hit, "one byte below the tail peak requires replanning");
 }
 
 // seq_limits: plan() has no reader.  A split needing limits nobody froze is priced as PassLimits{} and never

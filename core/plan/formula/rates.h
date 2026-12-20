@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <deque>
 
 #include "core/interfaces/hardware_metrics.h"
 #include "core/interfaces/layer_work.h"

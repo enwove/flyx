@@ -503,6 +503,23 @@ void test_hand_filled_and_overwritten_times_stand() {
   CHECK(!refused.valid && refused.error.find("step_parts") != std::string::npos);
 }
 
+void test_fractional_expert_bank() {
+  Case c;
+  c.step(StepKind::layer, 512);
+  StepWorkEstimate w;
+  for (int i = 0; i < 256; ++i) {
+    c.use(c.add(ObjectKind::expert_group, MiB(4), Keep::host_read), MiB(4));
+    w.use_read_bytes.push_back(0.8 * MiB(4));
+  }
+  w.weight_read_bytes = 0.8 * MiB(1024);
+  StepCosts sp;
+  std::string err;
+  CHECK(build_step_speeds_from_hardware(c.m, clean_hw(), fixed_work({w}), &sp, &err));
+  w.use_read_bytes.back() += 1;
+  CHECK(!build_step_speeds_from_hardware(c.m, clean_hw(), fixed_work({w}), &sp, &err) &&
+        err.find("more than weight_read_bytes") != std::string::npos);
+}
+
 void test_malformed_splits_are_refused() {
   const Case c = mixed_step_case(Keep::host_read);
   auto refused = [&](StepWorkEstimate w, const char* why) {
@@ -712,7 +729,9 @@ std::shared_ptr<ExactStepWorkModel> exact_model() {
   d.vocab = 1000;
   d.blocks = blocks.data();
   d.n_blocks = int32_t(blocks.size());
-  return ExactStepWorkModel::from_desc(d, {}, /*kv_fp8=*/false);
+  const auto model = ExactStepWorkModel::from_desc(d, {}, /*kv_fp8=*/false);
+  CHECK(model->visit_count() == 1 && model->visits()[0].dense_launches == 8);
+  return model;
 }
 
 void state_prefill(Case& c, int64_t pos) {
@@ -1013,6 +1032,7 @@ int main() {
   test_activations_are_never_credited();
   test_unattributed_estimates_keep_both_reads();
   test_hand_filled_and_overwritten_times_stand();
+  test_fractional_expert_bank();
   test_malformed_splits_are_refused();
   test_contended_read_then_the_lighter_kernel();
   test_random_manifests();

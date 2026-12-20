@@ -3,6 +3,8 @@
 
 #include "core/interfaces/model.h"
 #include <bit>
+#include <cmath>
+#include <limits>
 #include <numeric>
 namespace flyx::plan {
 using namespace interfaces;
@@ -15,6 +17,19 @@ uint64_t mix(uint64_t x) {
 }
 int width(const Shape& s) { return s.pass_rows > 0 ? std::min(s.rows, s.pass_rows) : s.rows; }
 auto shape_key(const Shape& s) { return std::tuple(s.rows, s.pass_rows, s.sub_rows, s.order); }
+bool peaks_serve(uint64_t device_need_bytes, uint64_t pinned_peak_bytes, uint64_t private_ram_bytes,
+                 const Limits& solved, const Limits& live, uint64_t band) {
+  auto fits = [](uint64_t need, uint64_t cap) { return cap == 0 || need <= cap; };
+  auto grew = [band](uint64_t was, uint64_t now) {
+    if (was == 0) return false;  // solved without a limit: no larger budget exists
+    if (now == 0) return true;   // a limit lifted
+    return now > was && now - was > band;
+  };
+  return fits(device_need_bytes, live.device_bytes) && fits(pinned_peak_bytes, live.pinned_bytes) &&
+         fits(private_ram_bytes, live.ram_bytes) && !grew(solved.device_bytes, live.device_bytes) &&
+         !grew(solved.pinned_bytes, live.pinned_bytes) && !grew(solved.ram_bytes, live.ram_bytes);
+}
+double versioned_rate(double live, double anchor) { return anchor > 0.0 ? anchor : live; }
 }  // namespace
 int WorkBatch::program_rows() const { return std::clamp(round_width, 0, INT_MAX - 1) + 1; }
 int64_t WorkBatch::post_ctx() const { return advance(std::max<int64_t>(pos_begin, 0), std::max(1, rows)); }
@@ -89,7 +104,7 @@ uint64_t WorkBatch::layout_key() const {
     add(x.fresh_cut);
     add(x.fresh_last);
     add(x.cut_count);
-    for (auto cut : x.cuts) add(cut);
+    for (int i = 0; i < x.cut_count && i < int(x.cuts.size()); ++i) add(x.cuts[i]);
     if (x.limits) {
       add(x.limits->max_rows);
       add(x.limits->max_snap_lag);
@@ -104,7 +119,7 @@ uint64_t Planner::fingerprint(const PlanRequest& r, uint64_t resident) {
   auto add = [&](uint64_t x) { v = mix(v + x + 0x9e3779b97f4a7c15ULL); };
   if (!steady) add(r.reusable_tree_manifest);
   if (r.estimate_step_work) add(r.estimate_step_work.target_type().hash_code());
-  if (r.bound_model) {
+  if (r.bound_model && (!r.build_manifest || r.bound_model->session.kv_geometry)) {
     // A manifest provider can bind the same model before and after loading
     // its session tree. Only direct generation depends on the tree address.
     if (!r.build_manifest) {
@@ -116,11 +131,44 @@ uint64_t Planner::fingerprint(const PlanRequest& r, uint64_t resident) {
     add(quote.hosted_prompt_row_bytes);
     add(geometries.key_of(r.bound_model->session.kv_geometry).hash);
   }
-  if (r.build_manifest) add(r.build_manifest.target_type().hash_code());
+  if (!steady && r.build_manifest) add(r.build_manifest.target_type().hash_code());
   add(uintptr_t(r.speeds));
   add(uintptr_t(r.expert_heat));
   add(r.speeds ? r.speeds->version : 0);
   add(r.expert_heat ? r.expert_heat->version() : 0);
+  if (!steady && r.speeds) add(r.speeds->price_revision);
+  if (steady || a.vmm_cost) {
+    static const HardwareProbe kNoSpeeds{};
+    const HardwareProbe& sp = r.speeds ? *r.speeds : kNoSpeeds;
+    const VmmCostModel sp_vmm = sp.vmm.value_or(VmmCostModel{});
+    const VmmCostModel st_vmm = r.state.vmm_cost.value_or(VmmCostModel{});
+    const double rates[] = {
+        versioned_rate(sp.pcie_h2d_bytes_per_ms, sp.version_anchor_h2d),
+        versioned_rate(sp.pcie_d2h_bytes_per_ms, sp.version_anchor_d2h),
+        versioned_rate(sp.stage_bytes_per_ms, sp.version_anchor_stage),
+        versioned_rate(sp.gpu_hbm_bytes_per_ms, sp.version_anchor_hbm),
+        versioned_rate(sp.gpu_compute_flops_per_ms, sp.version_anchor_compute),
+        sp.decode_copy_bytes_per_ms,
+        sp.host_read_bytes_per_ms,
+        sp.pcie_mapped_bytes_per_ms,
+        sp.cpu_cold_bytes_per_ms,
+        sp.cpu_cold_flops_per_ms,
+        sp.gpu_attn_flops_per_ms,
+        sp.gpu_launch_overhead_ms,
+        sp.kv_index_scan_overhead_ms,
+        sp.gather_overhead_ms,
+        sp.gather_save_per_cold_ms,
+        sp_vmm.map_ms_per_granule,
+        sp_vmm.unmap_ms_per_granule,
+        sp_vmm.access_ms_per_granule,
+        st_vmm.map_ms_per_granule,
+        st_vmm.unmap_ms_per_granule,
+        st_vmm.access_ms_per_granule,
+    };
+    for (auto rate : rates) add(std::bit_cast<uint64_t>(rate));
+    add(sp_vmm.granule_bytes);
+    add(st_vmm.granule_bytes);
+  }
   add(resident);
   if (a.decode_budgets) {
     add(a.decode_budgets->device_bytes);
@@ -144,9 +192,12 @@ uint64_t Planner::fingerprint(const PlanRequest& r, uint64_t resident) {
   add(a.decode_sessions);
   add(a.host_tiers_fixed);
   add(a.pageable_weights_only);
-  add(a.budgets.device_bytes);
-  add(a.budgets.ram_bytes);
-  add(a.budgets.pinned_bytes);
+  if (steady) {
+    add(a.budgets.device_bytes);
+    add(a.budgets.ram_bytes);
+    add(a.budgets.pinned_bytes);
+  }
+  if (!steady) add(bool(r.budget_for_shape));
   add(a.budgets.carried_prefill_bytes);
   add(a.active_kv_indexed);
   add(a.weights_on_disk);
@@ -159,13 +210,6 @@ uint64_t Planner::fingerprint(const PlanRequest& r, uint64_t resident) {
     add(a.min_shape_rows);
     add(a.allow_layer_by_layer);
     add(a.active_layout_hash);
-    if (a.active_weights) {
-      add(a.active_weights->known_classes_mask);
-      uint64_t layout = 0;
-      for (const auto& [key, weight] : a.active_weights->resident)
-        layout ^= mix(key + mix(weight.bytes) + weight.single_copy);
-      add(layout);
-    }
   }
   for (auto& s : r.candidate_shapes) {
     add(s.rows);
@@ -243,27 +287,91 @@ Plan Planner::plan(const PlanRequest& r) {
   const bool live_limits = w.passes && !range.limits && range.base_chunk > 0 && w.rows > range.base_chunk;
   const bool reusable = r.use_cache && !live_limits && !r.hand_plan_override && !r.evaluated_shapes;
   if ((!r.build_manifest && (!r.bound_model || !r.bound_model->model)) || w.rows <= 0 || !r.amortization.valid()) {
-    best.error = "missing model manifest or invalid work";
+    best.error = !r.amortization.valid() ? "invalid Amortization" : "missing model manifest or invalid work";
     return best;
   }
+  static const auto fallback_rates = HardwareProbe::conservative_defaults();
+  const auto& hw = r.speeds ? *r.speeds : fallback_rates;
+  const bool retain_live = steady && state.active_phase < 0 && state.active_weights &&
+                           !state.active_weights->resident.empty() && !state.weights_on_disk;
+  const auto granule = move_in_granule_bytes(state.vmm_cost, state.held_granule_bytes);
+  auto source = [&](const ResourceManifest& pass) {
+    std::vector<uint8_t> codes(pass.objects.size(), kMoveInNoDeviceCopy);
+    for (auto& o : pass.objects) {
+      if (!is_weight_object_kind(o.kind)) continue;
+      auto& kind = codes[o.id];
+      const auto bit = 1u << uint32_t(o.kind);
+      if (!(state.active_classes_mask & bit)) kind = kMoveInUnpriced;
+      else if (state.weights_on_disk) kind = kMoveInDisk;
+      else if (!state.active_weights) kind = kMoveInUnknown;
+      else if (auto it = state.active_weights->resident.find(object_key_of(o));
+               it != state.active_weights->resident.end())
+        kind = it->second.single_copy ? kMoveInDeviceOnly : kMoveInDeviceCopy;
+      else if (!(state.active_weights->known_classes_mask & bit)) kind = kMoveInUnknown;
+    }
+    return codes;
+  };
+  auto locked = [&](const ResourceManifest& pass) {
+    std::vector<uint8_t> fixed;
+    if (state.session_resident_keys.empty()) return fixed;
+    fixed.resize(pass.objects.size());
+    for (auto& o : pass.objects) fixed[o.id] = state.session_resident_keys.contains(object_key_of(o));
+    return fixed;
+  };
+  auto outside = [&](const ResourceManifest& pass) {
+    MoveInCost c;
+    if (!state.active_weights || state.weights_on_disk || state.active_weights->resident.empty()) return c;
+    std::unordered_set<uint64_t> named;
+    for (auto& o : pass.objects) named.insert(object_key_of(o));
+    for (const auto& [key, src] : state.active_weights->resident) {
+      const auto kind = key >> 56;
+      if (named.contains(key) || state.session_resident_keys.contains(key) ||
+          (kind < 32 && !(state.active_classes_mask & (1u << kind)))) continue;
+      c.leave_bytes += src.bytes;
+      ++c.left_objects;
+      if (src.single_copy) {
+        c.estimated = true;
+        c.d2h_bytes += src.bytes;
+      }
+    }
+    return c;
+  };
+  // A reusable layout has a per-round price. Its one-time entry cost belongs to the caller's live snapshot.
+  auto price_entry = [&] {
+    if (!steady || retain_live || !best.ok || state.weights_on_disk ||
+        (state.active_phase == 1 && best.layout_hash == state.active_layout_hash)) return;
+    const auto& m = *best.manifest;
+    best.move_in = count_move_in(m, best.walk_plan, source(m), locked(m), outside(m), granule, true);
+    best.move_in.ms = price_move_in_ms(best.move_in, hw);
+    best.move_in_ms = best.move_in.ms;
+    best.total_cost_ms = costs.total_ms(best.exec_ms + best.move_to_decode_ms, best.move_in_ms, best.passes.passes());
+  };
   const auto key = reusable ? fingerprint(r, resident_key_hash(state.prev_decode_resident_keys)) : 0;
   if (reusable) {
     auto it = cache.find(key);
     if (it != cache.end()) {
       bool fits = !steady || state.active_phase != 1 || !state.active_layout_hash ||
                   it->second.result->layout_hash == state.active_layout_hash;
-      if (r.budget_for_shape)
-        for (auto& [s, b] : it->second.parts) {
-          auto now = r.budget_for_shape(s);
-          if (!now || now->device_bytes != b.device_bytes || now->ram_bytes != b.ram_bytes ||
-              now->pinned_bytes != b.pinned_bytes || now->carried_prefill_bytes != b.carried_prefill_bytes) {
+      const auto& e = it->second;
+      if (steady && (e.source || retain_live))
+        fits &= retain_live && e.source && *e.source == *state.active_weights;
+      if (!steady) {
+        const auto& plan = *e.result;
+        fits &= e.source == state.active_weights ||
+                (e.source && state.active_weights && *e.source == *state.active_weights);
+        for (const auto& [shape, solved, peak] : e.parts) {
+          auto live = r.budget_for_shape ? r.budget_for_shape(shape) : std::optional(state.budgets);
+          if (!live || solved.carried_prefill_bytes != live->carried_prefill_bytes ||
+              !peaks_serve(peak.device_bytes, peak.pinned_bytes, peak.ram_bytes, solved, *live, plan.walk_granule_bytes)) {
             fits = false;
             break;
           }
         }
+      }
       if (fits) {
         ++hit[steady];
         best = *it->second.result;
+        if (r.bound_model) best.manifest_req.kv_geometry = r.bound_model->session.kv_geometry;
         // The layout is bucketed, the execution cursor is always exact.
         if (best.passes.inputs().begin != range.begin &&
             PassSplit::make(range, best.shape, {}, &best.passes, &best.error) != SplitStatus::ok)
@@ -272,14 +380,26 @@ Plan Planner::plan(const PlanRequest& r) {
         best.cache_hit = true;
         best.solver_walks_evaluated = 0;
         best.depth_probe_walks = 0;
+        price_entry();
         return best;
       }
     }
   }
-  ++miss[steady];
-  HardwareProbe fallback_rates;
-  if (!r.speeds) fallback_rates = HardwareProbe::conservative_defaults();
-  const auto& hw = r.speeds ? *r.speeds : fallback_rates;
+  if (r.use_cache) ++miss[steady];
+  Plan home;
+  // If only a live weight snapshot is available, derive the return placement with the same solver.
+  if (!steady && !r.hand_plan_override && state.prev_decode_resident_keys.empty() && state.active_weights) {
+    auto next = r;
+    next.state.active_weights.reset();
+    next.work.rows = 1;
+    next.work.passes.reset();
+    next.work.pos_begin = end - 1;
+    next.candidate_shapes.clear();
+    next.evaluated_shapes = nullptr;
+    next.search = {};
+    next.budget_for_shape = {};
+    home = plan(next);
+  }
   std::vector<Shape> shapes = r.candidate_shapes;
   if (r.hand_plan_override) {
     auto shape = r.hand_plan_override->shape;
@@ -288,7 +408,8 @@ Plan Planner::plan(const PlanRequest& r) {
     shape.sub_rows = std::min(shape.sub_rows, shape.pass_rows);
     shapes = {shape};
   }
-  if (shapes.empty()) {
+  const bool automatic = shapes.empty();
+  if (automatic) {
     int max_rows = state.max_pass_rows;
     if (w.passes && w.passes->limits && w.passes->limits->max_rows > 0) {
       int limit = std::max(w.passes->base_chunk, w.passes->limits->max_rows);
@@ -296,16 +417,23 @@ Plan Planner::plan(const PlanRequest& r) {
     }
     shapes = default_candidate_shapes(w.rows, state.min_shape_rows, max_rows);
   }
+  // A layer-major pass can keep one set of weights between slices. When the row
+  // limit already requires slicing, try that schedule before repeating the whole program.
+  if (automatic && !r.evaluated_shapes && state.allow_layer_by_layer && !shapes.empty() && width(shapes.front()) < w.rows) {
+    auto first = std::find_if(shapes.begin(), shapes.end(), [](auto& s) { return s.order == ManifestOrder::layer_by_layer; });
+    if (first != shapes.end()) std::rotate(shapes.begin(), first, first + 1);
+  }
+  // A single scheduled pass can be certified with one walk. A chain of
+  // smaller passes cannot spend a partial quote as a feasible result.
+  if (automatic && r.search.max_walks == 1)
+    std::stable_partition(shapes.begin(), shapes.end(), [](auto& s) { return width(s) == s.rows; });
   std::map<decltype(shape_key({})), std::optional<Limits>> limits;
   Entry entry;
   auto budget = [&](const Shape& s) {
     if (steady || !r.budget_for_shape)
       return std::optional<Limits>(steady && state.decode_budgets ? *state.decode_budgets : state.budgets);
     auto [it, added] = limits.try_emplace(shape_key(s));
-    if (added) {
-      it->second = r.budget_for_shape(s);
-      if (it->second) entry.parts.emplace_back(s, *it->second);
-    }
+    if (added) it->second = r.budget_for_shape(s);
     return it->second;
   };
   std::vector<bool> indexing{false};
@@ -331,10 +459,27 @@ Plan Planner::plan(const PlanRequest& r) {
   };
   size_t remaining = r.search.max_walks, total_walks = 0;
   bool exhausted = false;
+  const bool adaptive = automatic && !r.evaluated_shapes && r.search.candidate_pull_ahead.empty() &&
+                        r.search.candidate_stage_ahead.empty();
+  bool stop_slicing = false;
+  double last_slice_ms = std::numeric_limits<double>::infinity();
   if (r.evaluated_shapes) r.evaluated_shapes->clear();
   for (auto& shape : shapes)
     for (bool indexed : indexing) {
       if (!shape.pass_rows) shape.pass_rows = shape.rows;
+      if (adaptive && best.ok && !steady) {
+        if (!best.walk_result.h2d_total && !best.walk_result.d2h_total && !best.walk_result.host_read_total &&
+            best.move_in_ms == 0 && width(best.shape) == w.rows) continue;
+        if (shape.order == ManifestOrder::layer_by_layer && stop_slicing) continue;
+        if (shape.order == ManifestOrder::pass_by_pass && state.allow_layer_by_layer &&
+            width(shape) < width(shapes.front()) &&
+            (!best.walk_result.pageable_bytes || best.shape.order == ManifestOrder::layer_by_layer)) continue;
+      }
+      // Further halvings multiply the number of full-program passes and manifests.
+      // Keep the wider candidates once one fits. Explicit searches still visit every shape.
+      if (adaptive && best.ok &&
+          shape.order == ManifestOrder::pass_by_pass && width(shape) < width(shapes.front()) / 2)
+        continue;
       if (!state.allow_layer_by_layer && shape.order == ManifestOrder::layer_by_layer) continue;
       ShapeCandidateSummary summary;
       summary.shape = shape;
@@ -354,7 +499,7 @@ Plan Planner::plan(const PlanRequest& r) {
       }
       auto cap = budget(shape);
       if (!cap) {
-        record("shape budget unavailable");
+        record("no budget for shape");
         continue;
       }
       auto mr = manifest_request(w, shape, r.bound_model, end, indexed);
@@ -388,7 +533,7 @@ Plan Planner::plan(const PlanRequest& r) {
       in.single_copy_experts = state.single_copy_experts;
       in.include_lent_in_arena = pass_walk_options(in.contract).include_lent_in_arena;
       in.pack_resident_weights_in_pool = true;
-      in.held_granule_bytes = move_in_granule_bytes(state.vmm_cost, state.held_granule_bytes);
+      in.held_granule_bytes = granule;
       in.candidate_pull_ahead = r.search.candidate_pull_ahead;
       in.candidate_stage_ahead = r.search.candidate_stage_ahead;
       in.max_walks = remaining;
@@ -418,11 +563,14 @@ Plan Planner::plan(const PlanRequest& r) {
         auto k = object_key_of(o);
         bool weight = is_weight_object_kind(o.kind);
         in.must_be_resident.push_back(state.session_resident_keys.contains(k));
+        if (!steady && (home.ok || state.decode_budgets))
+          in.decode_resident_in_other_phase.push_back(home.ok ? home.resident_keys.contains(k) :
+              (state.prev_decode_resident_keys.empty() || state.prev_decode_resident_keys.contains(k)));
         in.pinned_in_other_phase.push_back(state.session_pinned_keys.contains(k));
         in.moves_off_device_in_other_phase.push_back(state.other_phase_off_gpu_keys.contains(k));
         if (state.weight_tiers_fixed()) in.fixed_host_pageable.push_back(weight && state.pageable_weight(k));
       }
-      in.price_move_in = bool(state.active_weights);
+      in.price_move_in = (!steady || retain_live) && bool(state.active_weights);
       PassSplit split;
       if (PassSplit::make(range, shape, [] { return PassLimits{}; }, &split, &summary.error) != SplitStatus::ok) {
         record(summary.error);
@@ -450,28 +598,19 @@ Plan Planner::plan(const PlanRequest& r) {
       pi.estimate_step_work = r.estimate_step_work;
       pi.speeds = &hw;
       pi.heat = r.expert_heat;
-      if (!steady) pi.decode_resident_keys = &state.prev_decode_resident_keys;
+      if (!steady) {
+        pi.decode_resident_keys = home.ok ? &home.resident_keys : &state.prev_decode_resident_keys;
+        pi.decode_held_peak_bytes = home.held_peak_bytes;
+      }
       pi.facts.session_pinned_keys = &state.session_pinned_keys;
       pi.facts.other_phase_off_gpu_keys = &state.other_phase_off_gpu_keys;
       pi.facts.fixed = state.host_tiers_fixed;
       pi.facts.fixed_pageable_keys = &state.fixed_host_pageable_keys;
-      if (state.active_weights || state.weights_on_disk || !steady)
-        pi.move_in_source = [&](const ResourceManifest& pass) {
-          std::vector<uint8_t> source(pass.objects.size(), kMoveInNoDeviceCopy);
-          for (auto& o : pass.objects)
-            if (is_weight_object_kind(o.kind)) {
-              auto& kind = source[o.id];
-              kind = state.weights_on_disk ? kMoveInDisk : kMoveInUnknown;
-              if (state.active_weights) {
-                const auto& active = state.active_weights->resident;
-                if (auto it = active.find(object_key_of(o)); it != active.end())
-                  kind = it->second.single_copy ? kMoveInDeviceOnly : kMoveInDeviceCopy;
-                else if (!state.weights_on_disk)
-                  kind = kMoveInNoDeviceCopy;
-              }
-            }
-          return source;
-        };
+      if (!steady || retain_live) {
+        pi.move_in_source = source;
+        pi.must_be_resident = locked;
+        pi.move_in_outside = outside;
+      }
       auto pricing = std::make_shared<PassPricing>(pi);
       in.build_pricing = [&](auto&, auto&) { return pricing; };
       // All legal host paths and depths compete on this exact pass schedule.
@@ -490,7 +629,7 @@ Plan Planner::plan(const PlanRequest& r) {
       };
       consider();
       if (in.access.maps(ObjectKind::expert_group) && in.weight_fallback == Keep::streamed && !in.manual &&
-          (state.decode_budgets || !state.current_layers.empty()) && (!result.ok || result.walk_result.h2d_total) &&
+          (state.decode_budgets || !state.current_layers.empty()) && (!result.ok || result.walk_result.h2d_total || result.walk_result.d2h_total) &&
           (!remaining || remaining > walks)) {
         in.weight_fallback = Keep::host_read;
         if (remaining) in.max_walks = remaining - walks;
@@ -499,7 +638,8 @@ Plan Planner::plan(const PlanRequest& r) {
       Plan p;
       if (result.ok && !in.manual && !state.weights_on_disk && r.search.allow_depth_proposal && !r.search.max_walks &&
           r.search.candidate_pull_ahead.empty() && r.search.candidate_stage_ahead.empty() &&
-          r.candidate_shapes.empty() && result.walk_result.h2d_total) {
+          r.candidate_shapes.empty() && result.walk_result.h2d_total &&
+          (!best.ok || result.timing.total_ms - result.timing.exposed_transfer_total_ms < best.total_cost_ms)) {
         auto proposal =
             propose_deeper_depth(*m, result.walk_plan, result.walk_result, in.speeds, pricing->max_pull_ahead());
         if (proposal) {
@@ -534,6 +674,7 @@ Plan Planner::plan(const PlanRequest& r) {
       }
       auto& time = result.timing;
       auto cost = time.total_ms;
+      summary.pageable_bytes = result.walk_result.pageable_bytes;
       summary.total_ms = cost;
       summary.pass_ms = time.pass_ms;
       summary.feasible = true;
@@ -549,7 +690,40 @@ Plan Planner::plan(const PlanRequest& r) {
       summary.h2d_total_bytes = result.walk_result.h2d_total;
       summary.d2h_total_bytes = result.walk_result.d2h_total;
       record({});
-      if (best.ok && cost >= best.total_cost_ms) continue;
+      if (shape.order == ManifestOrder::layer_by_layer) {
+        stop_slicing = cost >= last_slice_ms;
+        last_slice_ms = cost;
+      }
+      bool better = !best.ok || cost < best.total_cost_ms;
+      if (steady && best.ok && indexed != best.kv_indexed && state.active_phase == 1) {
+        TransitionBytes tr;
+        for (const auto& o : m->objects)
+          if (o.kind == ObjectKind::kv_exact) tr.h2d_pinned_bytes += o.bytes;
+        tr.d2h_bytes = tr.h2d_pinned_bytes;
+        tr.vmm_granules = ceil_granules(tr.d2h_bytes, granule);
+        if (std::abs(cost - best.total_cost_ms) * r.amortization.kv_switch_rounds <= hw.price_transition_ms(tr))
+          better = indexed == state.active_kv_indexed;
+      }
+      if (!better) continue;
+      // Store the winning schedule's actual high-water marks. A tail can have
+      // different limits and a larger KV footprint than the first pass.
+      if (reusable && !steady) {
+        entry.parts = {{shape, *cap, {}}};
+        for (const auto& pass : result.pass_quote->passes) {
+          auto part = pass_shape(pass.pass);
+          auto it = std::find_if(entry.parts.begin(), entry.parts.end(), [&](auto& e) {
+            return !r.budget_for_shape || shape_key(e.shape) == shape_key(part);
+          });
+          if (it == entry.parts.end()) {
+            entry.parts.push_back({part, *budget(part), {}});
+            it = entry.parts.end() - 1;
+          }
+          auto& peak = it->peak;
+          peak.device_bytes = std::max(peak.device_bytes, pass.device_need_bytes);
+          peak.pinned_bytes = std::max(peak.pinned_bytes, pass.pinned_peak_bytes);
+          peak.ram_bytes = std::max(peak.ram_bytes, pass.private_ram_bytes);
+        }
+      }
       p.passes = split;
       p.ok = true;
       p.phase = in.contract.phase;
@@ -586,16 +760,19 @@ Plan Planner::plan(const PlanRequest& r) {
   best.solver_budget_exhausted = exhausted;
   if (exhausted) best.solver_exact = false;
   if (!best.ok) {
+    if (exhausted) best.error = "walk budget exhausted: " + best.error;
     if (best.error.empty()) best.error = "no feasible row shape";
     return best;
   }
   if (reusable) {
     if (cache.size() >= 32) cache.clear();
+    if (!steady || retain_live) entry.source = state.active_weights;
     entry.result = std::make_shared<const Plan>(best);
     best.cached = entry.result;
     cache[key] = entry;
     if (steady) cache[fingerprint(r, resident_key_hash(best.resident_keys))] = std::move(entry);
   }
+  price_entry();
   return best;
 }
 }  // namespace flyx::plan

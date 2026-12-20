@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <bit>
 
 #include <algorithm>
 #include <array>
@@ -451,23 +452,136 @@ uint64_t unscoped_object_key_of(const interfaces::ResourceObject&);
 bool is_weight_object_kind(interfaces::ObjectKind);
 uint64_t ceil_granules(uint64_t bytes, uint64_t granule);
 
-class PieceFifo {
-  std::map<std::tuple<int, int, uint64_t, uint64_t>, std::deque<int>> runs;
-  static auto key(Piece p) { return std::tuple(p.object, p.slice, p.offset, p.bytes); }
-
+class ManifestKeys {
  public:
-  explicit PieceFifo(const interfaces::ResourceManifest&) {}
-  bool empty() const { return runs.empty(); }
-  void push(Piece p, int id) { runs[key(p)].push_back(id); }
-  int pop(Piece p) {
-    auto i = runs.find(key(p));
-    if (i == runs.end()) return -1;
-    auto& ids = i->second;
-    int id = ids.front();
-    ids.pop_front();
-    if (ids.empty()) runs.erase(i);
-    return id;
+  explicit ManifestKeys(size_t objects) : table_(std::bit_ceil(2 * objects + 1)) {}
+
+  bool insert(uint64_t key) {
+    if (!key) {
+      if (zero_) return false;
+      zero_ = true;
+      return true;
+    }
+    const size_t mask = table_.size() - 1;
+    size_t i = size_t(((key ^ (key >> 32)) * 0x9e3779b97f4a7c15ull) >> 16) & mask;
+    while (table_[i]) {
+      if (table_[i] == key) return false;
+      i = (i + 1) & mask;
+    }
+    table_[i] = key;
+    return true;
   }
+
+ private:
+  std::vector<uint64_t> table_;
+  bool zero_ = false;
+};
+
+// ManifestKeys that also maps each key to a non-negative value (an object id): the first insert of a key wins.
+class ManifestKeyIndex {
+ public:
+  explicit ManifestKeyIndex(size_t objects) : keys_(std::bit_ceil(2 * objects + 1)), values_(keys_.size(), -1) {}
+
+  bool insert(uint64_t key, int value) {
+    if (!key) {
+      if (zero_value_ >= 0) return false;
+      zero_value_ = value;
+      return true;
+    }
+    const size_t i = slot(key);
+    if (keys_[i]) return false;
+    keys_[i] = key;
+    values_[i] = value;
+    return true;
+  }
+
+  // The value inserted with `key`, or -1.
+  int find(uint64_t key) const {
+    if (!key) return zero_value_;
+    const size_t i = slot(key);
+    return keys_[i] ? values_[i] : -1;
+  }
+
+ private:
+  // The slot holding `key`, or the empty slot where it would go.
+  size_t slot(uint64_t key) const {
+    const size_t mask = keys_.size() - 1;
+    size_t i = size_t(((key ^ (key >> 32)) * 0x9e3779b97f4a7c15ull) >> 16) & mask;
+    while (keys_[i] && keys_[i] != key) i = (i + 1) & mask;
+    return i;
+  }
+
+  std::vector<uint64_t> keys_;
+  std::vector<int> values_;
+  int zero_value_ = -1;
+};
+
+
+class PieceFifo {
+ public:
+  explicit PieceFifo(const interfaces::ResourceManifest& manifest) : object_count_(manifest.objects.size()) {}
+
+  bool empty() const { return pending_ == 0; }
+
+  // IDs are nonnegative indices in the caller's list of jobs or lifetimes.
+  void push(const Piece& p, int id) {
+    if (by_object_.empty() && size_t(p.object) < object_count_) by_object_.resize(object_count_);
+    Queue& q = size_t(p.object) < object_count_ ? by_object_[size_t(p.object)] : synthetic_[p.object];
+    int i = free_;
+    if (i < 0) {
+      i = int(slots_.size());
+      slots_.push_back({p, id});
+    } else {
+      free_ = slots_[size_t(i)].next;
+      slots_[size_t(i)] = {p, id};
+    }
+    if (q.last < 0) q.first = i;
+    else slots_[size_t(q.last)].next = i;
+    q.last = i;
+    ++pending_;
+  }
+
+  int pop(const Piece& p) {
+    if (empty()) return -1;
+    if (size_t(p.object) < by_object_.size()) return pop(by_object_[size_t(p.object)], p);
+    auto it = synthetic_.find(p.object);
+    return it == synthetic_.end() ? -1 : pop(it->second, p);
+  }
+
+ private:
+  struct Queue {
+    int first = -1, last = -1;
+  };
+  struct Entry {
+    Piece piece;
+    int id;
+    int next = -1;
+  };
+
+  int pop(Queue& q, const Piece& p) {
+    int prev = -1;
+    for (int i = q.first; i >= 0; i = slots_[size_t(i)].next) {
+      Entry& e = slots_[size_t(i)];
+      if (e.piece == p) {
+        if (prev < 0) q.first = e.next;
+        else slots_[size_t(prev)].next = e.next;
+        if (q.last == i) q.last = prev;
+        e.next = free_;
+        free_ = i;
+        --pending_;
+        return e.id;
+      }
+      prev = i;
+    }
+    return -1;
+  }
+
+  const size_t object_count_;
+  size_t pending_ = 0;
+  std::vector<Queue> by_object_;
+  std::unordered_map<int, Queue> synthetic_;  // synthetic keys outside the manifest
+  std::vector<Entry> slots_;
+  int free_ = -1;
 };
 
 class UseTimeline {

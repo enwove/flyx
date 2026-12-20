@@ -49,7 +49,9 @@ struct ActiveWeightLayout {
     uint64_t bytes = 0;
 
     bool single_copy = false;
+    bool operator==(const Entry&) const = default;
   };
+  bool operator==(const ActiveWeightLayout&) const = default;
   uint32_t known_classes_mask = 0;
   std::unordered_map<uint64_t, Entry> resident;
 };
@@ -238,7 +240,12 @@ class Planner {
   KvGeometryInterner geometries;
   struct Entry {
     std::shared_ptr<const Plan> result;
-    std::vector<std::pair<Shape, Limits>> parts;
+    std::shared_ptr<const ActiveWeightLayout> source;
+    struct Part {
+      Shape shape;
+      Limits solved, peak;
+    };
+    std::vector<Part> parts;
   };
   std::unordered_map<uint64_t, Entry> cache;
   std::array<uint64_t, 2> hit{}, miss{};

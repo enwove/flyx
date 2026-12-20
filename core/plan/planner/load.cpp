@@ -1,5 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/planner/planner.h"
+#include <cmath>
+#include <numeric>
 
 namespace flyx::plan {
 using namespace interfaces;
@@ -143,6 +145,15 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const Plan* init
   uint64_t allowance = room - std::min(room, host);
   if (in.dual_copy_cap_bytes) allowance = std::min(in.dual_copy_cap_bytes, allowance);
   if (in.hand) allowance = 0;
+  // Dual copies are optional. Subtract the private backing of KV and cold
+  // weights before spending any remaining RAM on warm copies.
+  if (in.budgets.ram_bytes && allowance) {
+    auto floor = p;
+    for (auto& slot : r.pool_layout.slots) floor.ownership[slot.object_id] = OwnershipPolicy::single_copy;
+    auto minimum = walk(m, floor, in.options);
+    auto need = minimum.host_peak_bytes + minimum.private_pageable_bytes;
+    allowance = std::min(allowance, in.budgets.ram_bytes - std::min(need, in.budgets.ram_bytes));
+  }
   tag_dual_copy(r.pool_layout, allowance);
   for (auto& slot : r.pool_layout.slots) {
     auto& o = m.objects[slot.object_id];
@@ -174,7 +185,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const Plan* init
     r.error = "load pinned memory budget exceeded, need " + std::to_string(r.walk.host_peak_bytes) + ", available " +
               std::to_string(cap);
   else if (in.budgets.ram_bytes && r.walk.host_peak_bytes + r.walk.private_pageable_bytes > in.budgets.ram_bytes)
-    r.error = "RAM budget exceeded";
+    r.error = "RAM budget exceeded at load, needed " + std::to_string(r.walk.host_peak_bytes + r.walk.private_pageable_bytes) + " of " + std::to_string(in.budgets.ram_bytes) + " private " + std::to_string(r.walk.private_pageable_bytes);
   return r;
 }
 RebalanceEval evaluate_mid_decode_rebalance(const std::vector<LayerResidency2D>& current, const Plan& candidate,
@@ -186,12 +197,14 @@ RebalanceEval evaluate_mid_decode_rebalance(const std::vector<LayerResidency2D>&
   if (!candidate.manifest || !candidate.ok) return e;
   auto& m = *candidate.manifest;
   uint64_t total = 0, hot = 0, next = 0;
-  ExpertHeatTable sampled;
-  for (auto& [id, v] : hits) {
-    sampled.observe_decode(id, v);
-    for (auto n : v) total += n;
+  std::map<int, uint64_t> totals;
+  for (const auto& [layer, v] : hits) {
+    totals[layer] = std::accumulate(v.begin(), v.end(), uint64_t{});
+    total += totals[layer];
   }
   if (!total) return e;
+  const int rows = std::max(1, candidate.manifest_req.round_rows);
+  std::vector<double> savings(m.objects.size());
   TransitionBytes tr;
   for (auto& o : m.objects)
     if (o.kind == ObjectKind::expert_group) {
@@ -207,17 +220,24 @@ RebalanceEval evaluate_mid_decode_rebalance(const std::vector<LayerResidency2D>&
           break;
         }
       bool now = candidate.resident_keys.contains(object_key_of(o));
-      for (uint32_t i = o.expert_first; i < o.expert_first + o.expert_count && i < it->second.size(); i++) {
-        if (was) hot += it->second[i];
-        if (now) next += it->second[i];
-      }
+      uint64_t count = 0;
+      for (uint32_t i = o.expert_first; i < o.expert_first + o.expert_count && i < it->second.size(); ++i)
+        count += it->second[i];
+      if (was) hot += count;
+      if (now) next += count;
       if (was == now) continue;
+      if (count) {
+        const double reads = 1. - std::pow(1. - double(count) / totals.at(layer), rows);
+        const double saved = hw.price_host_read_ms(o.bytes) - double(o.bytes) / std::max(1., hw.gpu_hbm_bytes_per_ms);
+        savings[o.id] = (now ? 1 : -1) * reads * saved;
+      }
       if (now) {
         e.added_bytes += o.bytes;
         e.added_experts += o.expert_count;
         (page.contains(object_key_of(o)) ? tr.h2d_pageable_bytes : tr.h2d_pinned_bytes) += o.bytes;
       } else {
         e.evicted_bytes += o.bytes;
+        tr.d2h_bytes += o.bytes;
         e.evicted_experts += o.expert_count;
       }
     }
@@ -225,12 +245,12 @@ RebalanceEval evaluate_mid_decode_rebalance(const std::vector<LayerResidency2D>&
   e.new_hit_rate = double(next) / total;
   e.transfer_ms = hw.price_transition_ms(tr);
   e.swap_cost_ms = e.transfer_ms + overhead;
-  auto price = price_rows({&m, &candidate.walk_plan, &candidate.object_locations, estimate, &sampled, &hw},
-                          candidate.manifest_req.round_rows, ctx);
-  e.validated_ms = price.ms;
-  e.saving_per_round_ms = (e.new_hit_rate - e.cur_hit_rate) * price.cold_ms / std::max(1e-8, 1 - e.new_hit_rate);
-  e.worth_swapping =
-      e.saving_per_round_ms > 0 && e.saving_per_round_ms * std::min(elapsed, cap) > e.swap_cost_ms + previous;
+  // Charge each visit using only routes withheld from the placement search.
+  for (const auto& step : m.steps)
+    for (const auto& use : step.uses) e.saving_per_round_ms += savings[use.object];
+  e.validated_ms = std::max(0., previous + elapsed * e.saving_per_round_ms);
+  e.worth_swapping = e.saving_per_round_ms > 0 && e.validated_ms > e.swap_cost_ms &&
+                     (cap <= 0 || cap * e.saving_per_round_ms >= 1.5 * e.swap_cost_ms);
   return e;
 }
 }  // namespace flyx::plan
