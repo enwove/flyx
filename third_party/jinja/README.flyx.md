@@ -67,6 +67,13 @@ nlohmann/json is ours (`third_party/nlohmann`). Differences from upstream:
   `core/render/chat.cpp` makes one for such a JSON number
   (`tests/core/render/chat_cases.py`, the 64-bit id case).  Marked `flyx:`
   in the source.
+* `jinja/lexer.cpp`: `lstrip_blocks` trims the start of a template only
+  where whitespace alone stands before its first block or comment tag;
+  upstream trimmed it whatever the template's first character was, so
+  `a{% if x %}` lost its `a`, `x   {% if x %}` its `x   ` and a template
+  opening with a newline before a tag its newline (Jinja2 keeps all three).
+  `tests/third_party/jinja/local_changes_test.cpp`.  Marked `flyx:` in the
+  source; a candidate to send upstream.
 
 Everything else is byte-for-byte upstream.
 
