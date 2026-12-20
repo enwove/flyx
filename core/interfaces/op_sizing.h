@@ -664,6 +664,16 @@ inline uint64_t head_workspace_bytes(int rows, int hidden, const GenericWorkspac
   return head_op_workspace_bytes(prefill ? 1 : rows, hidden, d, prefill);
 }
 
+// The rows at the end of a prefill pass (a chunk of `pass_rows`) a sliding block drafter's context runs on, beside a
+// context ring of `ring` slots (0: none, every row): of a pass past the ring its last `ring` rows alone.  Every earlier
+// row's slot (position % ring) a later row of the same pass overwrites, and each row's context K and V come from its
+// own taps alone, so the ring ends the pass with the same bits either way.  The one rule for the rows of the
+// manifest's drafter_context steps (and of the feature taps it sizes), of the backend's step needs and of what its
+// context kernels run, so the step quotes, the plan packs and the pass carves the same width for any pass.
+constexpr int ring_context_rows(int pass_rows, int64_t ring) {
+  return ring > 0 && pass_rows > ring ? int(ring) : pass_rows;
+}
+
 // Exact workspace bytes for a block-drafter context step.
 inline uint64_t drafter_context_workspace_bytes(int rows, const GenericWorkspaceDims& d, int stage_taps) {
   if (rows <= 0 || d.hidden <= 0) return 0;

@@ -62,6 +62,7 @@
 #include "tests/common/check.h"
 #include "tests/common/gpu.h"
 #include "tests/common/placement_plan.h"
+#include "tests/common/unified_pass.h"
 #include "tests/common/wide_rounds.h"
 #include "tests/e2e/e2e_common.h"
 
@@ -2652,6 +2653,69 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
       check(agree >= 18, "tiny muse_glimmer: teacher forced, the float64 backend's tokens at " +
                              std::to_string(agree) + " of 24 places (8-bit inputs)");
     }
+  }
+  // A prompt pass wider than the session's sliding-window ring holds past its window (128 slots, 120 rows: the pass
+  // runs through its pass ring) and than DFlash2's context ring, published the way a request's is (the planner's solve
+  // and the allocator's publish, then the backend's step preflight against the plan's steps): the drafter's context
+  // step is priced, packed and carved for the ring's last rows alone (op_sizing::ring_context_rows; a carve of the
+  // whole pass past the plan's bytes refused every such pass with drafter_context "carves ... past ... its plan
+  // packed"), and the pass chooses plain decoding's token.
+  if (backend != "cpu_ref") {
+    constexpr int kWide = 640;
+    const std::string draft_file = dir + "/tiny_muse_glimmer_draft.gguf";
+    auto narrow_plain = engine(path, backend, {.max_ctx = 1024});
+    auto narrow_drafted =
+        engine(path, backend, {.speculative = true, .max_ctx = 1024, .drafter = "dflash2", .drafter_files = {draft_file}});
+    std::vector<int32_t> wide_prompt;
+    for (size_t c = 0; wide_prompt.size() < size_t(kWide); ++c) {
+      const auto p = golden.at("cases").at(c % golden.at("cases").size()).at("prompt").get<std::vector<int32_t>>();
+      wide_prompt.insert(wide_prompt.end(), p.begin(), p.end());
+    }
+    wide_prompt.resize(size_t(kWide));
+    struct WidePass {
+      int token = -1;
+      std::string error;
+    };
+    auto wide_pass = [&](Engine& e, const char* what) {
+      WidePass out;
+      const auto* api = e.api();
+      Session t(&e);
+      std::string err;
+      if (!t.init(&err)) return out.error = what + std::string(": Session::init: ") + err, out;
+      flyx_seq_limits lim{};
+      flyx_seq_size sz{};
+      if (!api->seq_limits || api->seq_limits(t.seq(), 0, &lim) != 0 || lim.max_rows < kWide ||
+          api->seq_size(e.bmodel(), &e.kv_layout(), &sz) != 0 || sz.rows_cap >= kWide)
+        return out.error = what + std::string(": a session whose passes are narrower than its max_rows (") +
+                           std::to_string(lim.max_rows) + ", rows_cap " + std::to_string(sz.rows_cap) + ")",
+               out;
+      if (e.has_drafter() && !(sz.draft_ring_slots > 0 && sz.draft_ring_slots < kWide))
+        return out.error = what + std::string(": the drafter's context ring of ") +
+                           std::to_string(sz.draft_ring_slots) + " slots is not narrower than the pass",
+               out;
+      try {
+        std::lock_guard<std::recursive_mutex> rlock(e.resource_plan_mu());
+        flyx_plan* pass = test::publish_unified_pass(e, t, 0, kWide, std::string("tiny muse_glimmer ") + what, kWide);
+        flyx_gen_params g{};
+        g.top_p = 1.f;
+        flyx_round_result rr{};
+        if (api->prefill(pass, t.seq(), wide_prompt.data(), kWide, &g) != 0 || api->read(t.seq(), &rr) != 0 ||
+            rr.n_tokens < 1)
+          return out.error = what + std::string(": the wide pass: ") + api->last_error(), out;
+        out.token = rr.tokens[0];
+      } catch (const std::exception& ex) {
+        out.error = ex.what();
+      }
+      return out;
+    };
+    const WidePass plain_wide = wide_pass(*narrow_plain, "plain");
+    const WidePass drafted_wide = wide_pass(*narrow_drafted, "DFlash2");
+    check(plain_wide.error.empty() && plain_wide.token >= 0,
+          "tiny muse_glimmer: a published 640-row pass past the sliding window's ring room runs (" + plain_wide.error +
+              ")");
+    check(drafted_wide.error.empty() && drafted_wide.token == plain_wide.token,
+          "tiny muse_glimmer + DFlash2: a published 640-row pass past the window's ring room and the context ring "
+          "runs, and chooses plain decoding's token (" + drafted_wide.error + ")");
   }
   // Global layer Strata KV support (like Qwen3.5/3.8): verify FLYX_KV_AUTO switches at strata_from=0 on CUDA,
   // paged kv_draft is declared for global layers, and Gate 4 holds between plain and DFlash2 under Strata.

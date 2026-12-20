@@ -4,6 +4,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "core/interfaces/op_sizing.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -18,6 +19,15 @@ bool contains_tid(const std::vector<int>& list, int tid) {
 
 void push_unique_tid(std::vector<int>& list, int tid) {
   if (tid >= 0 && !contains_tid(list, tid)) list.push_back(tid);
+}
+
+// The slots of the ring a block drafter's (DFlash2's, DSpine's) context cache keeps in `s`: 0 without one (no such
+// drafter, a cache without a window, dflash_ring=0).
+int block_context_ring(const flyx_bmodel* m, const flyx_seq* s) {
+  const int at = m && s ? m->drafters.dflash_block() : -1;
+  if (at < 0) return 0;
+  const DFlashBlock& b = block<DFlashBlock>(m, at);
+  return b.kv >= 0 && size_t(b.kv) < s->kv.size() ? s->kv[size_t(b.kv)].ring : 0;
 }
 
 // The prefill program's taps: (block, slot) -> manifest tap index (the order of the program's distinct taps, each the
@@ -239,7 +249,9 @@ std::vector<const float*> PagedRowState::taps_for_block(int block_idx) const {
 PagedTapWindow paged_tap_window(const flyx_bmodel* m, const flyx_seq* s, const flyx_plan* p, int pass_rows,
                                 int plan_chunk) {
   PagedTapWindow w;
-  w.rows = pass_rows;
+  // Without paged taps: the rows the block drafter's context runs on (draft_context), as its manifest prices them.
+  w.rows = interfaces::op_sizing::ring_context_rows(pass_rows, block_context_ring(m, s));
+  w.start = pass_rows - w.rows;
   if (!m || !m->paged || !p || pass_rows <= 0 || !paged::has_paged_feature_taps(m)) return w;
   const int taps = tap_slot_table(p, nullptr);
   if (taps <= 0) return w;
@@ -292,7 +304,7 @@ PagedTapWindow paged_tap_window(const flyx_bmodel* m, const flyx_seq* s, const f
     throw std::logic_error("paged_tap_window: feature taps of " + std::to_string(kept) + " rows for a pass of " +
                            std::to_string(pass_rows) + ", beside a drafter that reads every row's taps");
   const DFlashBlock& b = block<DFlashBlock>(m, m->drafters.dflash_block());
-  const int ring = s && b.kv >= 0 && size_t(b.kv) < s->kv.size() ? s->kv[size_t(b.kv)].ring : 0;
+  const int ring = block_context_ring(m, s);
   if (b.window <= 0 || ring <= 0 || kept < ring)
     throw std::logic_error(
         "paged_tap_window: feature taps of the last " + std::to_string(kept) + " rows of a pass of " +

@@ -646,7 +646,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     const int S = int(co.rows.size());
     const std::string cn = chunks > 1 ? " chunk " + std::to_string(c) : "";
     const uint64_t chunk_hv_bytes = hv_hidden.capacity_bytes(req, co.chunk_rows);
-    co.tap_rows = tap_ring_rows > 0 ? int(std::min<int64_t>(co.chunk_rows, tap_ring_rows)) : co.chunk_rows;
+    co.tap_rows = op_sizing::ring_context_rows(co.chunk_rows, tap_ring_rows);
     co.tap_start = co.chunk_rows - co.tap_rows;
 
     co.hidden.assign(size_t(V) + 1, -1);

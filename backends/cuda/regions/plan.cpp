@@ -622,11 +622,11 @@ NodeOp node_op(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int 
   return op;
 }
 
-// The rows a node runs on in a (sub-)pass of `rows` from pass row `first`: a paged DFlash2/DSpine context, the rows its
-// tap window holds (draft_context; 0: the slice opens no context step, as its manifest has none), else every row.
+// The rows a node runs on in a (sub-)pass of `rows` from pass row `first`: a DFlash2/DSpine context, the rows of its
+// pass's tap window (draft_context; paged taps or not, the last op_sizing::ring_context_rows of the pass beside a
+// context ring; 0: the slice opens no context step, as its manifest has none), else every row.
 int node_rows(const PagedTapWindow& taps, const flyx_node& nd, const Block* blk, int first, int rows) {
-  if (!taps.active() || nd.kind != FLYX_NODE_CONTEXT || !blk || !std::holds_alternative<DFlashBlock>(*blk))
-    return rows;
+  if (nd.kind != FLYX_NODE_CONTEXT || !blk || !std::holds_alternative<DFlashBlock>(*blk)) return rows;
   return tap_slice_rows(taps, first, rows, 0).rows;
 }
 

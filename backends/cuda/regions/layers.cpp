@@ -5502,13 +5502,20 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
   const PagedRowState* paged =
       !ps.round && ps.res && ps.res->paged_rows && !ps.res->paged_rows->tap_ptrs.empty() ? ps.res->paged_rows : nullptr;
   // The pass's rows the context runs on, [first, R): a paged tap window's (the taps hold none before it), and of a
-  // prefill past its ring the last ring rows alone -- every earlier row's slot (pos % ring) a later row of the same
-  // pass overwrites, and each row's K and V its own taps' alone, so the ring holds the same bits either way.
+  // prefill past its ring the last ring rows of the whole pass alone (op_sizing::ring_context_rows; of a layer-major
+  // sub-pass, those of its enclosing pass in it) -- every earlier row's slot (pos % ring) a later row of the same pass
+  // overwrites, and each row's K and V its own taps' alone, so the ring holds the same bits either way.  The rows
+  // node_rows priced this node's step and carve for (regions/plan.cpp), as the manifest's drafter_context step.
   int first = paged ? paged->tap_skip_rows : 0;
   if (paged && (paged->tap_rows <= 0 || first + paged->tap_rows != R))
     throw std::logic_error("draft_context: a paged context step over rows its taps do not hold");
-  if (!ps.round && kv.ring > 0 && R - first > kv.ring) first = R - kv.ring;
+  if (!ps.round) {
+    const int pass_rows = ps.enclosing_rows > 0 ? ps.enclosing_rows : R;
+    const int at = ps.enclosing_rows > 0 ? int(s->position - ps.enclosing_position) : 0;  // the sub-pass's first row
+    first = std::max(first, pass_rows - interfaces::op_sizing::ring_context_rows(pass_rows, kv.ring) - at);
+  }
   const int n = R - first;
+  if (n <= 0) return;  // a sub-pass before the rows the ring keeps (node_runs_for_sub runs none)
   if (paged) {
     const auto taps = paged->taps_for_block(s->m->drafters.dflash_block());
     if (int(taps.size()) != b.n_taps) {
