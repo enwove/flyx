@@ -1220,6 +1220,8 @@ if(TARGET flyx-cuda)
   foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid)
     add_test(NAME cuda_ops_${shard} COMMAND cuda_op_test --shard ${shard})
   endforeach()
+  # The run's long families (test_inkling2_rounds in op_test.cu), which no part has: not a smoke test.
+  add_test(NAME cuda_ops_inkling2_rounds COMMAND cuda_op_test --filter inkling2_rounds)
   add_dependencies(inkling2_test flyx-cuda)
   # The CUDA run in parts for parallel GPU slots (inkling2_cuda_<section>, --section) with programmatic dependent
   # launch on in every CUDA load, and inkling2_cuda_no_pdl the whole run with it off (golden_cuda_pdl's and
@@ -1378,10 +1380,10 @@ endforeach()
 
 # Labels flyx_finish_test_labels cannot infer (the registering functions give golden, gpu_serial, server and tools;
 # the CUDA block gpu).  smoke: the golden and GPU tests quick runs too.  quick takes as long as its longest tests,
-# golden_cuda_pdl (24 to 30 s) and the sharded cuda_ops_* / inkling2_cuda_{core,strata} suites: the others a few
+# golden_cuda_pdl (24 to 30 s) and the six cuda_ops_<shard> / inkling2_cuda_{core,strata} suites: the others a few
 # seconds each, so that they run beside those (the gguf_cuda runs, as long as them or longer, would set quick's time
 # instead).  The second architecture against transformers (gate 3, from its .flyx and its GGUF file), and on the GPU
-# every kernel against float64 (gate 1, sharded into cuda_ops_{gemm,blocks,attention,models}), the tiny Qwen3.5 (MTP,
+# every kernel but the long families' against float64 (gate 1, sharded into cuda_ops_<shard>), the tiny Qwen3.5 (MTP,
 # DFlash2, sampling: gates 3 and 4), Qwen3 against transformers fused and generic (gates 2 and 3), Llama against
 # transformers and its NVFP4 copy (NVFP4 on CUDA: gate 3), packed GGML blocks in tree rounds, Inkling-2 (core gates
 # 2/3/4 and FP8/StrataFlux, sharded in inkling2_cuda_core and inkling2_cuda_strata; the wider Inkling-2 suites run in

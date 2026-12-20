@@ -2949,7 +2949,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // top of that, so the failure is each sequence's own, as a serial batch's member's is (launch_serial_batch): its
   // read reports it after its rounds before, and its state is unknown past its position until a rewind, a restore
   // or a snapshot load recovers it (validate_round refuses its rounds till then).  Nothing of the round still runs
-  // when a sequence recovers: fail_exception waited for the device, or found it lost.
+  // when a sequence recovers where fail_exception waited for the device or found it lost; a device short of memory
+  // can refuse that wait (context_failed), and work of the round may then still run on the batch's streams.
   for (int i = 0; i < n; ++i) {
     seqs[i]->failed_launch = g_error;
     seqs[i]->unread_dropped = true;

@@ -817,6 +817,14 @@ struct BatchRounds {
   long launched = 0, captured = 0, rows = 0, sequences = 0, graphed = 0, by_sequence = 0;
   long draft_seqs = 0, draft_groups = 0, draft_side = 0;
   std::mutex mu;
+  // seq_sides idle, for seq_free, drain_model_weight_streams and enter_pass_plan, which wait for streams before what
+  // the streams' launches read is unmapped or given back: a round that fails between the fork and the round's wait
+  // for the joins leaves launches on them that no stream waits for, and fail_exception's wait for the device may
+  // have been refused (context_failed).  The caller holds mu, or the model's residency_mu exclusive: a round, which
+  // makes these streams and captures on them (abreast), holds mu and residency_mu shared.
+  void drain_seq_sides() const {
+    for (const SideStream& s : seq_sides) CK(cudaStreamSynchronize(s.st));
+  }
   ~BatchRounds() {
     for (auto& g : graphs) cudaGraphExecDestroy(g.second.exec);
     for (cudaEvent_t e : seq_ev)

@@ -591,9 +591,9 @@ bool rel_one_launch(const BatchPass& bp) {
     if (!a) continue;
     if (!fused || !kv_conv_in_prep(*a) || !a->post_conv || !post_conv_pends(bp.v.b, a->hidden)) return false;
     if (a->hd != 32 && a->hd != 64 && a->hd != 128 && a->hd != 256) return false;
-    const bool far = a->window <= 0 && a->rel_extent > 0 && ko.attn_round_far > 0 && a->hd == 128 && a->nkv > 0 &&
-                     a->nh == 3 * a->nkv && a->d_rel == 16 && ko.attention != kAttnPerHead;
-    if (!far) continue;
+    const bool far_tiles = a->window <= 0 && a->rel_extent > 0 && ko.attn_round_far > 0 && a->hd == 128 &&
+                           a->nkv > 0 && a->nh == 3 * a->nkv && a->d_rel == 16 && ko.attention != kAttnPerHead;
+    if (!far_tiles) continue;
     bool ring = false, slot = false;
     for (const Pass& q : bp.seq) (q.s->kv[size_t(a->kv)].ref().ring > 0 ? ring : slot) = true;
     if (ring && slot) return false;

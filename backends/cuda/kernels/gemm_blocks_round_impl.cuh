@@ -2602,9 +2602,10 @@ bool launch_group_split(const RoundGroupRun* runs, int n, int inputs, int K, int
 }
 
 // A group's runs of type F in one launch: kernel 0 dp4a in configuration cfg, 3 the streams split among blocks, 4
-// the same with the columns in the MMA's first operand (up to 8 rows; more: kernel 3).  A wide round's 17 to
-// kRoundWideRows rows: kernel 3 alone (the caller asks gemm_blocks_round_kernel_compiled first, as for
-// launch_round_wide).  false: nothing run.
+// the same with the columns in the MMA's first operand (up to 8 rows; more: kernel 3; a launch without room: kernel
+// 3 where the loaded code's architecture has it).  A wide round's 17 to kRoundWideRows rows: kernel 3 alone.  The
+// caller asks gemm_blocks_round_kernel_compiled for kernel 3 or 4 first (as for launch_round_wide): a pruned
+// build's instance for another architecture traps.  false: nothing run.
 template <class F>
 bool launch_group_kernel(int kernel, int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
                          const Launch& L, bool asked) {
@@ -2621,6 +2622,8 @@ bool launch_group_kernel(int kernel, int cfg, const RoundGroupRun* runs, int n, 
     if constexpr (round_tc_active<F, 5>(0)) {
       if (launch_group_split<F, 8, kSplitWarps, true>(runs, n, inputs, K, rows, L, asked)) return true;
     }
+    // (kernel 3 in its place: the caller asked for kernel 4 alone)
+    if (!gemm_blocks_round_kernel_compiled(F::kDtype, 3, rows)) return false;
   }
   if (rows <= 8) {
     if constexpr (round_tc_active<F, 3>(0)) {

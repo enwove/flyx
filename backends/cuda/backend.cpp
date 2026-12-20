@@ -1923,6 +1923,7 @@ static void drain_model_weight_streams(flyx_bmodel* m) {
   if (m->batch) {
     if (m->batch->st) CK(cudaStreamSynchronize(m->batch->st));
     if (m->batch->side.st) CK(cudaStreamSynchronize(m->batch->side.st));
+    m->batch->drain_seq_sides();
   }
   std::lock_guard<std::mutex> slock(m->active_seqs_mu);
   for (flyx_seq* seq : m->active_seqs) {
@@ -2101,11 +2102,12 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
       for (const auto* seq : m->active_seqs) {
         if (!seq || !seq->kept_state) continue;
         if (seq->session_id != plan->session_id && m->paged->direct_seq() != seq) continue;
-        for (cudaStream_t st : {seq->st, seq->side.st, seq->expert_side.st, seq->gather_side.st})
+        for (cudaStream_t st : {seq->st, seq->side.st, seq->expert_side.st, seq->ahead_side.st, seq->gather_side.st})
           if (st) CK(cudaStreamSynchronize(st));
         preserve_resident_kv = true;
       }
     }
+    if (m->batch) m->batch->drain_seq_sides();
     try {
       paged::prepare_cpu_cold_experts(m, plan->objects, plan->n_objects, plan->n_cold_splits, op);
     } catch (const std::exception& e) {

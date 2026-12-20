@@ -2,14 +2,14 @@
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
 //   cuda_op_test            run all checks but the sweep of the hybrid experts' split (--filter hybrid_split), exit
-//                           1 on any failure (ctest runs it in parts, cuda_ops_<shard>)
+//                           1 on any failure (ctest runs it in parts: cuda_ops_<shard>, cuda_ops_inkling2_rounds)
 //   cuda_op_test --smoke    every family without its long cases, and without the long families (a run by
 //                           hand: no ctest test runs it)
 //   cuda_op_test --shard gemm|blocks|attention|models|gpt_oss|hybrid [--smoke]
-//                           a part of the run (or of the smoke run), for parallel GPU slots: the parts make the run
-//                           (ctest's cuda_ops_<shard>, without --smoke)
+//                           a part of the run (or of the smoke run), for parallel GPU slots: the parts and the long
+//                           families make the run (ctest's cuda_ops_<shard>, without --smoke)
 //   cuda_op_test --filter NAME --smoke             a filter's tests with g_long_cases false
-//   cuda_op_test --filter inkling2_rounds          the long families
+//   cuda_op_test --filter inkling2_rounds          the long families (ctest's cuda_ops_inkling2_rounds)
 //   cuda_op_test --filter attention                 the attention kernels, fp8 grouped and split-KV included
 //   cuda_op_test --filter ple                      hash, packed row decoding and PLE fusion
 //   cuda_op_test --filter attn_res_mix              AttnRes mixes (standalone)
@@ -61,9 +61,10 @@ void test_sublayer_boundary() {
   if (g_long_cases) test_inkling2_sublayer_seqs();
 }
 
-// The run's long families (docs/testing.md).  --smoke runs every family but these, and the others without
-// their long cases (g_long_cases); --filter inkling2_rounds runs these alone.  A new long family goes into this
-// list (or one like it), not among main()'s calls; a long case of a family that stays goes under g_long_cases.
+// The run's long families (docs/testing.md): no part of the run has them (ctest's parts are smoke tests, which
+// quick takes), the whole run takes them after its parts.  --smoke runs every family but these, and the others
+// without their long cases (g_long_cases); --filter inkling2_rounds runs these alone.  A new long family goes into
+// this list (or one like it), not into a part's; a long case of a family that stays goes under g_long_cases.
 void test_inkling2_rounds() {
   test_inkling2_sublayer_seqs();
   test_inkling2_rel_seqs();
@@ -350,7 +351,6 @@ void run_shard_models() {
   test_inkling2_rel_prep_kv_sc();
   test_inkling2_materialize_strata();
   test_inkling2_rel_attn();
-  if (g_long_cases) test_inkling2_rounds();  // the long families: a smoke run leaves them out
   test_inkling2_rel_strata();
   test_inkling2_moe();
   test_moe_prompt_fast();
@@ -479,6 +479,7 @@ int main(int argc, char** argv) {
     run_shard_models();
     run_shard_gpt_oss();
     run_shard_hybrid();
+    if (g_long_cases) test_inkling2_rounds();  // the long families: a smoke run leaves them out
   }
   if (smoke)
     std::printf("cuda_op_test --smoke: the long families and the families' long cases did not run (the run without "

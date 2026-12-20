@@ -1349,15 +1349,15 @@ int main() {
   // average; a launch with rounds in flight, or after a wait of a round of one row or more, or with no round read
   // since the last (a session alone), teaches nothing; a round's end is seen half the scheduler's sleep after it.
   {
-    const auto near = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+    const auto same_ms = [](double a, double b) { return std::abs(a - b) < 1e-9; };
     HostTurn t;
     bool ok = t.ms() == 0.0;
     t.slept(0.2);
-    ok = ok && near(t.ms(), HostTurn::kSeenInSleep * 0.2);
+    ok = ok && same_ms(t.ms(), HostTurn::kSeenInSleep * 0.2);
     t.read(10.0);
     t.read(11.0);  // not the first since the launch
     t.launched(12.0, true, 5.0);
-    ok = ok && near(t.ms(), 2.0 + HostTurn::kSeenInSleep * 0.2);
+    ok = ok && same_ms(t.ms(), 2.0 + HostTurn::kSeenInSleep * 0.2);
     t.read(20.0);
     t.launched(30.0, true, 5.0);  // a pause, no turn
     t.read(40.0);
@@ -1365,13 +1365,13 @@ int main() {
     t.read(50.0);
     t.forget_read();  // a session ran alone
     t.launched(51.0, true, 5.0);
-    ok = ok && near(t.ms(), 2.0 + HostTurn::kSeenInSleep * 0.2);
+    ok = ok && same_ms(t.ms(), 2.0 + HostTurn::kSeenInSleep * 0.2);
     t.read(60.0);
     t.launched(63.0, true, 5.0);
     t.slept(0.4);
     const double host = HostTurn::kKeep * 2.0 + HostTurn::kTake * 3.0;
     const double sleep = HostTurn::kKeep * 0.2 + HostTurn::kTake * 0.4;
-    ok = ok && near(t.ms(), host + HostTurn::kSeenInSleep * sleep);
+    ok = ok && same_ms(t.ms(), host + HostTurn::kSeenInSleep * sleep);
     check(ok, "HostTurn: the host's part of a launch with none in flight behind it and half the sleep (" +
                   std::to_string(t.ms()) + " ms)");
   }

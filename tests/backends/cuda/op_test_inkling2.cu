@@ -678,9 +678,13 @@ bool wddm_device() {
 // Whether a dependent launched after rows_late starts before the rows are written: so on sm_90 and later, where the
 // checks on rows written late then tell a kernel that reads them before it waits; never before sm_90, where every
 // launch is an ordinary one.  (Three tries, the rows written ten times later in each: the first launch of a kernel
-// loads it, and a busy host may launch the dependent late.)  Under WDDM a dependent that starts after the rows is
-// said and passed over: the checks on rows written late then hold the bits alone, not that a kernel waits.
+// loads it, and a busy host may launch the dependent late.)  Not asked under WDDM, where the driver may run a
+// dependent after the rows: the checks on rows written late then hold the bits alone, not that a kernel waits.
 void expect_dependents_start_early() {
+  if (wddm_device()) {
+    std::printf("  skip a dependent starts before the kernel before it has written its rows: not asked under WDDM\n");
+    return;
+  }
   float* dst = dev<float>(64);
   float* src = dev<float>(64);
   int* saw = dev<int>(1);
@@ -692,15 +696,10 @@ void expect_dependents_start_early() {
     if (early || !sm90_or_newer()) break;
   }
   const bool ok = early == sm90_or_newer();
-  if (!ok && wddm_device()) {
-    std::printf("  skip a dependent starts before the kernel before it has written its rows: under WDDM the driver "
-                "ran it after them\n");
-  } else {
-    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL",
-                sm90_or_newer() ? "a dependent starts before the kernel before it has written its rows"
-                                : "before sm_90 no launch starts before the kernel before it ends");
-    if (!ok) ++g_fail;
-  }
+  std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL",
+              sm90_or_newer() ? "a dependent starts before the kernel before it has written its rows"
+                              : "before sm_90 no launch starts before the kernel before it ends");
+  if (!ok) ++g_fail;
   cudaFree(dst);
   cudaFree(src);
   cudaFree(saw);

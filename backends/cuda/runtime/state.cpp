@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 
 void flyx_seq::DemandBufDeleter::operator()(flyx::cuda::VmmDemandBuf* p) const noexcept { delete p; }
 
@@ -4073,7 +4074,12 @@ void seq_free(flyx_seq* s) {
                          "held of its room's %.2f\n", (unsigned long long)s->graph_stats.from_graph,
                  (unsigned long long)s->graph_stats.without_graph, (unsigned long long)s->graph_stats.captured,
                  double(s->graph_held) / 1048576.0, graph_room(*s) / 1048576.0);
-  // The graphs of batch rounds it ran in hold its buffers: they go first, once the batch's stream is done.
+  // The graphs of batch rounds it ran in hold its buffers: they go first, once the batch's stream is done.  The wait
+  // for the batch's seq_sides is here too, under the batch's mutex (drain_seq_sides) and not under prefill_mu: a
+  // round takes graph_mu under the batch's mutex (target_class, make_batch_room), and seq_size's count of the round
+  // graphs takes prefill_mu under graph_mu.  What the wait throws is rethrown where the session's pages are retired
+  // below, and let go where the session has none to retire.
+  std::exception_ptr sides_failed;
   if (s && s->m && s->m->batch) {
     BatchRounds& B = *s->m->batch;
     std::lock_guard<std::mutex> lock(B.mu);
@@ -4097,6 +4103,12 @@ void seq_free(flyx_seq* s) {
         }
       it = uses ? B.hits.erase(it) : std::next(it);
     }
+    try {
+      B.drain_seq_sides();
+    } catch (const std::exception&) {
+      (void)cudaGetLastError();  // what CK left as the runtime's last error, as for the QSA caches above
+      sides_failed = std::current_exception();
+    }
   }
   if (s && s->m && !s->capture_only) {
     flyx_bmodel* const bm = s->m;
@@ -4108,8 +4120,9 @@ void seq_free(flyx_seq* s) {
     }
     if (bm->paged && (s->session_id || s->binds_paged_slots() || !s->demand_bufs.empty())) {
       try {
-        for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->gather_side.st,
-                                s->qsa_side.st, s->qsa_stage_side.st, s->ple_prefetch.side()})
+        if (sides_failed) std::rethrow_exception(sides_failed);
+        for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->ahead_side.st,
+                                s->gather_side.st, s->qsa_side.st, s->qsa_stage_side.st, s->ple_prefetch.side()})
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);
