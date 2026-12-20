@@ -259,8 +259,9 @@ __global__ void __launch_bounds__(128)
 
 // Prefill attention for head dim 64 on binary16 caches (gpt-oss's 64 heads of 64 over 8 KV heads), k_flash_prefill's
 // tiles of 64 keys on absolute positions, scheduled for long passes: a block 128 query rows of one head (8 warps of 16,
-// each key and value tile read from L2 once for all of them), the blocks with the most keys first, q times
-// scale * log2(e) in registers (the scores in log2 units: no product a score), a key tile's two B fragments in one
+// each key and value tile read from L2 once for all of them), the blocks with the most keys first, unscaled q rounded
+// to binary16 in registers as k_flash_prefill rounds it (with scores scaled by scale * log2(e) in float32 via
+// __fmul_rn after Q K^T, avoiding FP16 subnormal/precision loss on small q * sl2), a key tile's two B fragments in one
 // ldmatrix (and a value tile's).  The tiles are double-buffered with one barrier a tile: past it every thread's loads
 // of the tile are in and every warp is done with the other buffer, which the next tile's loads take behind this tile's
 // Q K^T (FlashAttention-2's order).  The tiles every row of the block sees whole (a block of rows all in the pass,
@@ -299,7 +300,7 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
   const int g = lane >> 2, t = lane & 3;
   const int kvh = h / (nh / nkv);
   const int base = P->position + pos_add;
-  const float sl2 = scale * 1.4426950408889634f;  // q times it: the scores in log2 units
+  const float sl2 = scale * 1.4426950408889634f;  // applied in float32 after Q K^T: scores in log2 units
   kv16(*Qs)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw);  // q's rows, in binary16, before the tiles
   if (cs) {  // q from the projection's rows as attn_prep makes it (FlashForms::cs), then as below: a thread pairs
              // 4 g .. 4 g + 3 (and their partners + 32) of 4 rows 32 apart, 16 bytes a load, every load issued first
@@ -336,8 +337,8 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
           lo = __fmaf_rn(a, c[e], -__fmul_rn(b, sn[e]));
           hi = __fmaf_rn(b, c[e], __fmul_rn(a, sn[e]));
         }
-        Qs[r][4 * g + e] = __float2half_rn(lo * sl2);
-        Qs[r][HD / 2 + 4 * g + e] = __float2half_rn(hi * sl2);
+        Qs[r][4 * g + e] = __float2half_rn(lo);
+        Qs[r][HD / 2 + 4 * g + e] = __float2half_rn(hi);
       }
     }
   } else {
@@ -345,7 +346,7 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
       const int r = i / (HD / 2), c = 2 * (i % (HD / 2));
       float2 v = make_float2(0.f, 0.f);
       if (r0 + r < rows) v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + h) * HD + c);
-      *reinterpret_cast<__half2*>(&Qs[r][c]) = __floats2half2_rn(v.x * sl2, v.y * sl2);
+      *reinterpret_cast<__half2*>(&Qs[r][c]) = __floats2half2_rn(v.x, v.y);
     }
   }
   __syncthreads();
@@ -425,7 +426,12 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
       if (kWhole && k0 + 2 * KT <= kwin) load_whole(buf ^ 1, k0 + KT);
       else load(buf ^ 1, k0 + KT);
     }
-    if (!full) {  // rows g and g + 8 of the warp's 16
+    if (full) {
+#pragma unroll
+      for (int j = 0; j < ST; ++j)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) s[j][e] = __fmul_rn(s[j][e], sl2);
+    } else {  // rows g and g + 8 of the warp's 16
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
         const int row = wrow0 + g + 8 * half, qpos = base + row;
@@ -435,7 +441,8 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
           for (int e = 0; e < 2; ++e) {
             const int key = k0 + j * 8 + 2 * t + e;
             float& v = s[j][2 * half + e];
-            v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? v : -INFINITY;
+            v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? __fmul_rn(v, sl2)
+                                                                                           : -INFINITY;
           }
       }
     }

@@ -1230,6 +1230,86 @@ void prep_pass_case(int R, int base, int ring) {
     CK(cudaFree(p));
 }
 
+// Regression: k_flash_prefill_pipe rounds unscaled q to binary16 and scales scores by scale * log2(e) in float32
+// (__fmul_rn) after Q K^T (matching k_flash_prefill / k_flash_gqa / k_flash_prefill512).  Pre-multiplying q * sl2
+// before binary16 rounding pushed small-magnitude queries into binary16 subnormals and added rounding drift across
+// full (kWhole) and masked loops.
+void flash_pipe_small_q_case() {
+  // 1) Small-magnitude normal binary16 queries (|q| ~ 1.5e-4, above 6.1e-5 min normal; q * sl2 ~ 2.7e-5 would fall
+  //    into binary16 subnormals) across both kWhole (full) and masked tiles, with split-pass 0-ULP invariance.
+  {
+    const int nh = 16, nkv = 2, hd = 64, base = 128, R = 160, T = base + R, qw = nh * hd;
+    seed("flash_pipe_small_q", nh, nkv, hd, base, R);
+    const Vec q = randv(size_t(R) * qw, 1.5e-4);
+    Vec K = randv(size_t(T) * nkv * hd, 4000.0), V = randv(size_t(T) * nkv * hd, 1.0);
+    round_f16(K);
+    round_f16(V);
+    kv16 *dk = up_f16(K), *dv = up_f16(V);
+    KvRef kv{dk, dv, nullptr, nullptr};
+    float *dq = up(q), *d_one = dev<float>(size_t(R) * qw), *d_split = dev<float>(size_t(R) * qw);
+    const float scale = 0.125f;
+    DevParams* dP = params(base);
+    attention_flash(dq, kv, nh, nkv, hd, R, scale, dP, nullptr, 0, d_one, qw, TL, 0);
+    const Vec one = down(d_one, size_t(R) * qw);
+    Vec want(size_t(R) * qw);
+    for (int r = 0; r < R; ++r)
+      for (int h = 0; h < nh; ++h)
+        ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), 0, base + r + 1, nkv, hd, h / (nh / nkv),
+                          scale, &want[(size_t(r) * nh + h) * hd]);
+    expect("flash pipe small-Q (unscaled f16 Q, fp32 * sl2) vs float64", one, want, 2e-3);
+    // Split across kWhole and masked boundaries: 0-ULP bit-identical.
+    const int cuts[] = {0, 37, 129, R};
+    for (int i = 0; i < 3; ++i) {
+      const int s = cuts[i], rows = cuts[i + 1] - s;
+      DevParams* ps = params(base + s);
+      attention_flash(dq + size_t(s) * qw, kv, nh, nkv, hd, rows, scale, ps, nullptr, 0, d_split + size_t(s) * qw, qw,
+                      TL, 0);
+      CK(cudaFree(ps));
+    }
+    expect("flash pipe small-Q split passes (kWhole vs masked): same bits", down(d_split, size_t(R) * qw), one, 0.0);
+    for (void* p : {static_cast<void*>(dk), static_cast<void*>(dv), static_cast<void*>(dq), static_cast<void*>(d_one),
+                    static_cast<void*>(d_split), static_cast<void*>(dP)})
+      CK(cudaFree(p));
+  }
+  // 2) Qwen4 plain MoE shape (nh=16, nkv=2, hd=64, base=0, R=24, gated): float64 accuracy and split-pass 0-ULP parity.
+  {
+    const int nh = 16, nkv = 2, hd = 64, R = 24, qw = nh * hd;
+    seed("flash_pipe_qwen4_plain_moe", nh, nkv, hd, R);
+    const Vec q = randv(size_t(R) * qw, 1.0), gate = randv(size_t(R) * qw, 1.0);
+    Vec K = randv(size_t(R) * nkv * hd, 1.0), V = randv(size_t(R) * nkv * hd, 1.0);
+    round_f16(K);
+    round_f16(V);
+    kv16 *dk = up_f16(K), *dv = up_f16(V);
+    KvRef kv{dk, dv, nullptr, nullptr};
+    float *dq = up(q), *dg = up(gate), *d_one = dev<float>(size_t(R) * qw), *d_split = dev<float>(size_t(R) * qw);
+    const float scale = 0.125f;
+    DevParams* dP = params(0);
+    attention_flash(dq, kv, nh, nkv, hd, R, scale, dP, dg, qw, d_one, qw, TL, 0);
+    const Vec one = down(d_one, size_t(R) * qw);
+    Vec want(size_t(R) * qw);
+    for (int r = 0; r < R; ++r)
+      for (int h = 0; h < nh; ++h) {
+        double* o = &want[(size_t(r) * nh + h) * hd];
+        ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), 0, r + 1, nkv, hd, h / (nh / nkv), scale,
+                          o);
+        for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
+      }
+    expect("flash pipe 16/2x64 R=24 gated vs float64", one, want, 3e-3);
+    const int cuts[] = {0, 7, 17, R};
+    for (int i = 0; i < 3; ++i) {
+      const int s = cuts[i], rows = cuts[i + 1] - s;
+      DevParams* ps = params(s);
+      attention_flash(dq + size_t(s) * qw, kv, nh, nkv, hd, rows, scale, ps, dg + size_t(s) * qw, qw,
+                      d_split + size_t(s) * qw, qw, TL, 0);
+      CK(cudaFree(ps));
+    }
+    expect("flash pipe 16/2x64 R=24 gated split passes: same bits", down(d_split, size_t(R) * qw), one, 0.0);
+    for (void* p : {static_cast<void*>(dk), static_cast<void*>(dv), static_cast<void*>(dq), static_cast<void*>(dg),
+                    static_cast<void*>(d_one), static_cast<void*>(d_split), static_cast<void*>(dP)})
+      CK(cudaFree(p));
+  }
+}
+
 // A ring of fewer slots than a tile's 64 keys at gpt-oss's heads: refused (window_ring_slots gives whole tiles).
 void flash_pipe_short_ring_case() {
   const int nh = 64, nkv = 8, hd = 64, R = 32, ring = 48, qw = nh * hd;
@@ -2047,6 +2127,7 @@ void test_gpt_oss() {
   flash_pipe_case(2000, 500, 128, 128 + 500 + 37, true, false);  // a sliding window over a ring tiles wrap inside
   flash_pipe_case(300, 256, 128, 448, true, true);               // a ring of whole tiles (window_ring_slots')
   flash_pipe_case(700, 300, 128, 0, true, false);                // a sliding window on a slot a position (no ring)
+  flash_pipe_small_q_case();
   flash_pipe_short_ring_case();
   yarn_case();
   route_case();
