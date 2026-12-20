@@ -1863,6 +1863,8 @@ bool attn_window_ring(const flyx_bmodel* m, int kv) {
   return false;
 }
 
+}  // namespace
+
 namespace {
 const PassRingCache* pass_ring_cache(const flyx_bmodel* m, int kv) {
   for (const PassRingCache& c : m->need.pass_rings)
@@ -1964,6 +1966,8 @@ void window_pass_ring_end(const flyx_seq* s, int kv, const KvRef& ring, int rows
     copy_ring_positions(ring.vs, ring.ring, cache.vs, slots, p.scale_row, at.back_first, at.back_count, st);
   }
 }
+
+namespace {
 
 // Whether that cache goes to host memory (BackendOptions::qsa_host): asked for, or (auto) where the layout puts
 // positions in host memory, for a context past the positions below sink.  The layout's device part sets nothing
