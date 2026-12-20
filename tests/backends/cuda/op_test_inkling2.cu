@@ -7925,7 +7925,8 @@ void test_moe_prompt_fast() {
         bf16* dw = up_bf16(w);
         const size_t q_e = size_t(N) * (K / 2), s_e = size_t(N) * (K / 16);
         uint8_t *dq = dev<uint8_t>(size_t(E4) * q_e), *ds = dev<uint8_t>(size_t(E4) * s_e);
-        float* drs = dev<float>(size_t(E4));
+        // quantize_nvfp4 writes a scale a row: an expert's is its first row's, and the last expert's N go past E4.
+        float* drs = dev<float>(size_t(E4) + N);
         for (int e = 0; e < E4; ++e)
           quantize_nvfp4(dw + size_t(e) * N * K, N, K, dq + size_t(e) * q_e, ds + size_t(e) * s_e, drs + e, 0);
         cudaFree(dw);
