@@ -213,14 +213,14 @@ llama.cpp's sources (aa75ff3, 2026-11-10):
 | GGUF weights: inputs of passes of more than 16 rows | 8 bits, a scale per 32 | 8 bits, a scale per 32 (`q8_1`); Q2_K a scale per 64 | equal; Q2_K finer |
 | GGUF weights: inputs of rounds | 8 bits, a scale per 32 | the same (`q8_1`) | equal |
 | MXFP4 experts (gpt-oss), opt-in | `--activations bf16` (bf16/bf16, vLLM's), `mxfp8` (mxfp8/mxfp8, SGLang's), `mxfp8/q8` (MXFP8 in passes of more than 16 rows, 8 bits in rounds). gpt-oss-20b against exact inputs (2,048 positions, `kld`: a 64-token prefill, then a row a round): KL 0.0080 (bf16), 0.0199 (MXFP8), 0.0119 (`mxfp8/q8`), 0.0072 (the default 8 bits), means a few near ties dominate (20-30% apart between builds whose prefill bits differ); the same top-1 96.1%, 92.0%, 94.7%, 95.3% | 8 bits (`q8_1`) | bf16 the finer rounding (the most top-1 agreement); MXFP8 coarser, so never the default |
-| NVFP4 weights declaring NVFP4 inputs: passes of more than 16 rows | NVFP4 on a GPU with FP4 tensor cores; bf16 on others | FP4 on Blackwell by default (`can_use_q4`); 8 bits elsewhere (`q8_1`) | equal; finer without FP4 tensor cores |
+| NVFP4 matrices (`.flyx`): passes of more than 16 rows | NVFP4 on a GPU with FP4 tensor cores for each matrix whose K is a multiple of 128, whatever the file declares; bf16 at another K and on other GPUs | FP4 on Blackwell by default (`can_use_q4`); 8 bits elsewhere (`q8_1`) | equal; finer without FP4 tensor cores and at another K. A file that declares bf16 inputs (weights not calibrated for FP4 ones) takes NVFP4 ones too by default since 2026-12-19, the owner's choice for the W4A4 prefill's speed: coarser than the word it declares; on Muse-Glimmer-1.5-30B-NVFP4 against `--activations bf16` (which keeps them) KL mean 0.0060, top-1 96.8% after a 3K prefix and 0.0183, 94.7% after an 8K one, a 2K prompt's prefill 219 ms against 853 ms (gate 5, below) |
 | bf16 weights: inputs of 1..16-row GEMMs | three bf16 parts (24 bits): exact products, float32 sums | float32 (`mmvf`, a few rows; bf16 through cuBLAS beyond) | equal |
 | LoRA adapters (`--lora`): their weights and the products' inputs | bf16 weights (F32 and F16 tensors rounded once at load), float32 inputs and sums: the linear's float32 rows into a, u scaled in float32 into b, added to the linear's float32 output | the file's type (`convert_lora_to_gguf.py`: F16 by default), into the matmuls other weights take | weights coarser than F16, inputs finer: on Qwen3.8-27B UD-Q4_K_M against each adapter's float32 product (2 texts, 1,280 positions, `kld --lora`), KL 0.00044, 0.00042, 0.00046 and 0.00055 (ranks 16, 64, 32, 128: F32 files), the same top-1 99.06% to 99.53%, where the adapters themselves make KL 0.0013 to 0.062 against the model alone; the same KL with both at rank 3r (the float32 product as three bf16 adapters): the rounding, not the sums' order |
 | NVFP4 weights: inputs of 1..16-row GEMMs | bf16, each value its own exponent | 8 bits, a scale per 32 (`q8_1`) | finer |
 | An NVFP4 output head (`output.weight` of ModelOpt or GGML NVFP4, untied, K a multiple of 64) | the file's planes as every NVFP4 linear reads them (HeadBlock::wn, no bf16 copy 3.5 times their size): the weights exact, inputs of 1..16-row GEMMs bf16, each value its own exponent; the drafts' candidates scored in float32 from the planes | the file's type, inputs 8 bits a scale per 32 (`q8_1`) | finer |
 | CPU cold-expert inputs for NVFP4 and Q8_0 (historical measurements with the earlier loader) | 8 bits, a scale per 32 as binary16 (ggml's Q8_0: value times 127 / max, to nearest even), the products exact and float32 sums in ggml's AVX-512 order, as Basalt's RAM experts; on Inkling-2-Mini NVFP4 at 71 of 128 experts on the GPU, KL against the BF16 release 0.00236 and 0.00321, top-1 97.41% and 97.75% (8 wikitext chunks, 2,048 positions; 4 long ones, 1,024), where float32 inputs there gave 0.00229 and 0.00325 and the GPU's rounds 0.00228 and 0.00316; Basalt publishes 0.00303 for its RAM experts | the same 8 bits (`q8_1`, half away from zero) in rounds on the GPU; ggml's Q8_0 on its CPU backend | equal |
 | NVFP4 experts: inputs of rounds and of passes of 16 rows or fewer | 8 bits a scale per 32 by default on an NVFP4 expert file (`q8`, the GGML rounds' staging: the q8exact bundle), bf16 on the tensor cores by default on other files and with `moe_nvfp4_rounds=mma`; float32 with `vec`; on Inkling-2-Mini NVFP4 at 71 of 128 experts on the GPU, KL against the BF16 release 0.00223 / 0.00331 with `mma` and 0.00246 / 0.00344 with `q8` ("NVFP4 offload choices") | 8 bits a scale per 32 (`q8_1`, MMVQ) | equal by default on an NVFP4 expert file and with `q8`; finer on other files and with `mma` or `vec` |
-| GGML NVFP4 weights (GGUF): inputs of passes of more than 16 rows | NVFP4 (a file whose `general.tensor_extra.prec_a4` names any tensor false, or with a GGML NVFP4 matrix whose K is no multiple of 128, or a GPU without FP4 tensor cores: bf16 for all) | FP4 on Blackwell by default (`can_use_q4`; a tensor the file's `general.tensor_extra.prec_a4` names false, and every tensor on other GPUs: 8 bits) | equal (bf16: finer) |
+| GGML NVFP4 weights (GGUF): inputs of passes of more than 16 rows | NVFP4 on a GPU with FP4 tensor cores for each matrix whose K is a multiple of 128, whatever the file's `general.tensor_extra.prec_a4` says; bf16 at another K and on a GPU without FP4 tensor cores (each matrix on its own: the kernels pick by K) | FP4 on Blackwell by default (`can_use_q4`; a tensor the file's `general.tensor_extra.prec_a4` names false, and every tensor on other GPUs: 8 bits) | equal; bf16 finer; coarser for a tensor `prec_a4` names false (FP4 against llama.cpp's 8 bits): the owner's choice of 2026-12-19 for the W4A4 prefill's speed (KL and top-1 of the default against bf16 inputs on Muse-Glimmer-1.5-30B-NVFP4: gate 5, below; `--activations bf16` gives every NVFP4 matrix bf16 inputs) |
 | A stack's members in several formats (a gated delta net's two gate projections apart from its other in-projections: ISTA-DASLab's GSQ-RCO BF16 beside IQ3 blocks, cdiamond's NVFP4 beside Q5_K, waseigo's and prithivMLmods' BF16 beside NVFP4) | the others quantized into the stack's format at load (`WeightLoader::lin_stack`): `Q8_0`, a scale per 32, beside GGML blocks; NVFP4 with their own rows' scales beside NVFP4. On Qwen3.8-27B against BF16 (the three texts' 3,072 positions, RTX PRO 6000): GSQ-RCO-IQ3_S KL 0.0440, 0.0444 with the whole stack in bf16 (before: 129edc6, RTX 5090, where UD-IQ3_S gave 0.0453 as here); waseigo's NVFP4-QAD 0.0167, 0.0166 with its gates kept in bf16, prithivMLmods' 0.0166 and 0.0165 (both with bf16 inputs) | each in its own format, a product each (llama.cpp master, 2026-11-28) | coarser; no visible drop |
 | An MTP layer's routed experts (read only by drafts: Qwen4-35B-A3B's `blk.40`) | as the file stores them where every expert stays on the GPU; where the load keeps some target experts off it (`draft_experts=auto`), Q4_K re-quantized at load from the file's blocks (unsloth's UD files: Q5_K, relative RMS error 0.070 to 0.074 against the file's values); `draft_experts=exact` keeps them as stored | as stored | coarser where re-quantized, drafts only: the target verifies every draft, so tokens equal plain decoding (gate 4) and only acceptance moves |
 | F8_E4M3 weights (GGUF) | bf16: each e4m3 value times its per-tensor `NAME.scale`, rounded once (at most a 32nd of the e4m3 grid's own rounding), in the bf16 weights' GEMMs; prithivMLmods' NVFP4-QAD, 94 such matrices, KL 0.0171 against BF16 | the FP8 product (`ggml_cuda_mul_mat_fp8`), the scale applied to it (llama.cpp master, 2026-11-28) | coarser by that rounding |
@@ -332,10 +332,14 @@ quant_NVFP4.gguf and tiny_nvfp4.gguf against cpu_ref), and both backends then
 treat it as an NVFP4 weight: bf16 inputs in rounds, NVFP4 ones in passes of
 more rows, as llama.cpp reads the same file.
 
-NVFP4 weights take bf16 inputs in rounds. In passes of more rows, those of a
-file that says its inputs are NVFP4 (`"quant": {"activations": "nvfp4"}`,
-what the converter writes for ModelOpt's checkpoints, which are calibrated
-that way) take NVFP4 inputs on a GPU with FP4 tensor cores, bf16 ones on others
+NVFP4 weights take bf16 inputs in rounds. In passes of more rows, NVFP4
+matrices take NVFP4 inputs on a GPU with FP4 tensor cores wherever their K is
+a multiple of 128 (the W4A4 kernels' tile), whatever their file says
+(`"quant": {"activations": ...}`: `nvfp4` is what the converter writes for
+ModelOpt's checkpoints, which are calibrated that way; a GGUF's
+`general.tensor_extra.prec_a4` flags), and bf16 ones at another K (a tiny
+model's 64-wide layers beside its 128-wide ones: one model's matrices of
+both kinds side by side, as the kernels pick by K) and on other GPUs
 (`FLYX_ACT_NVFP4_BF16`;
 `round_nvfp4`: from the float32 values, one rounding; a
 scale per row g = 6 · 448 / m for the row's
@@ -344,11 +348,34 @@ scale, the nearest to (their largest magnitude / 6) · g, and each value the
 nearest e2m1 of value · g / scale; all in float32 as the kernels compute
 them). `gemm_w4a4` multiplies them on the FP4 tensor cores with float32
 sums; the reference (`linear_a4`, and `cpu_ref` in passes of the same rows)
-rounds the same way. The kernels need K a multiple of 128 and sm_120a: a
-backend that cannot compute the contract refuses the model at open rather
-than computing another one. `--activations exact` keeps bf16 inputs in
-every pass; `--activations nvfp4/bf16` (or `nvfp4`) gives NVFP4 inputs in
-passes of more rows whatever the file says, with the same refusals.
+rounds the same way. The kernels need K a multiple of 128 and sm_120a.
+`--activations nvfp4/bf16` (or `nvfp4`) gives every NVFP4 matrix NVFP4 inputs
+in passes of more rows whatever its file and its K, and a backend that cannot
+compute that contract (no FP4 tensor cores, another K) refuses the model at
+open rather than computing another one. Any other word (`exact`, `bf16`,
+`q8`, `mxfp8`, `mxfp8/q8`) keeps bf16 inputs in every pass. 3D NVFP4 experts
+take the inputs their kernels give them whatever the word (option
+`moe_nvfp4`, above).
+
+Gate 5, measured on Muse-Glimmer-1.5-30B-NVFP4 on an RTX 5090 (sm_120, 400 W,
+`--no-vision`): the default (`NVFP4 nvfp4/bf16`, NVFP4 inputs by K) against
+`--activations bf16` gives, after a 3K prefix over 4,096 positions, KL mean
+0.0060, top-1 agreement 96.8%, perplexity 9.130 against 9.148; after an 8K
+prefix over 1,536 positions, KL mean 0.0183 (p99 0.19), top-1 agreement
+94.7%, perplexity 4.995 against 5.145. A 2K prompt's prefill takes 219 ms
+against 853 ms (about 4 times faster; 13,050 against 2,069 tok/s with wide
+passes).
+
+Because passes round NVFP4 inputs apart from rounds, a file held to its own
+plain decoding (`golden_test`'s cases without reference tokens) is not held to
+it through a pass of more than 16 rows once the engine gives any weight
+NVFP4 inputs there (on sm_120a by default). The same pass is held with bf16
+inputs instead. `gguf_cuda` holds `tiny_nvfp4.gguf`'s 64-row passes to the
+float64 backend with bf16 inputs. Under the default it holds them to plain
+decoding with the MTP drafter (gate 4). The float64 backend's own tokens do
+not hold that file's NVFP4 inputs: on it alone, rounding K/V to FP8 instead
+of 16 bits parts 17 of the first case's 24 places teacher forced with NVFP4
+inputs by K, and none with bf16 inputs.
 
 Tolerances are relative errors against the float64 reference as the tests
 check them; "golden" means covered end to end by `golden_test` (tiny models
@@ -404,7 +431,7 @@ against the reference) rather than by a kernel test.
 | moe_w4a4, moe_a4_bytes, moe_w4a4_supported | ops::linear_expert_f64 of the rows as round_nvfp4_terms gives them and the dequantized NVFP4 experts with their per-expert scales; SiTU of gate and up (sm_120a block-scaled FP4 MMA, tasks of 64 routed rows of an expert, or of 128 where a chunk routes more than 64 rows an expert on average, both terms through each weight fragment into one float32 sum an output in ascending K; `k_moe_w4a4_tiles`: a producer warpgroup's cp.async copies into a three-stage mbarrier ring, two stages for tasks of 128 rows, that eight consumer warps read, 1 x 8 of them on a task of 64 rows and 2 x 4 on one of 128; `moe_w4a4_grouped` resolves per-group paged expert bases via CTA-uniform shared lookup in the producer warpgroup and scalar expert scales before the identical MMA loop; binary16 down pairs (`OUT16`) round identically and, in `k_moe_w4a4_tiles`, stream in coalesced 128-bit bursts through the freed K-loop shared memory with an exact elementwise fallback for unaligned or tail columns; with `gt_up`, gate and up stored apart ([E, I, K] each with expert scales of their own, Qwen4's NVFP4 experts) in one fused launch: a block's 128 gate rows from gt's planes and 128 up rows from gt_up's, the up sums times up's expert scale, the activation in registers, each output the same 64-value steps in ascending K as the gate and up GEMMs run apart) | 3e-5 raw and down, 1.5e-4 SiTU | R, K (a row's bits whichever block takes its tile, from the launch's tile queue (Scratch::round_count) or in the static order; in passes of 17 and 20 rows as of 37, in calls of 33 and 4 rows of one 37-row pass, in a pass of 300 rows (its tasks of 128 rows) and in groups of 256; grouped == unified bit-for-bit at G=E/4 and G=1, f32 and f16 down pairs including unaligned/non-multiple-of-8 widths; gate and up apart fused == the two grouped GEMMs then moe_act_rows bit for bit (SwiGLU, SiTU, GELU (tanh), gpt-oss's clamped SwiGLU; up's scales the gate's and their own; I = 256 and 192; passes of 37 and 300 rows, 64- and 128-row tasks; one group object or two), == the two stacked where the scales agree, and the down GEMM on the fused call's tasks == unified); a round's rows keep the 16-row kernel's bits | test_inkling2_moe |
 | gemm_on_glu_bf16 | gemm_on_glu into bf16 rows (accumulate: the float32 sum with the row's value, rounded once; the down projection into a prefill pass's bf16 residual) | exact against gemm_w4a4 then the sum and the rounding | C | test_gemm_w4a4 |
 | gemm_staged_bf16 | gemm_w4a4 on the scratch's float32 rows, each product rounded once to bf16 (y16; the GDN in-projection of a prefill pass) | exact against gemm_w4a4 then the rounding | C | test_gemm_w4a4 |
-| gemm_w4a4 | linear_a4: linear of the rows as round_nvfp4 gives them and the dequantized NVFP4 weights (FLYX_ACT_NVFP4_BF16: passes of more than 16 rows of a file that declares NVFP4 inputs, or of any file with `--activations nvfp4/bf16` or `nvfp4`) | 1e-5; against bf16 activations ~1e-1 (their NVFP4 rounding); every tile configuration the same bits (64-value k steps in order) | K | test_gemm_w4a4; end to end gguf_e2e_test (tiny_w4a4.flyx against cpu_ref, teacher forced; tiny_w4a4_a16.flyx with `--activations nvfp4/bf16` and with `nvfp4`: its tokens, greedy and sampled) |
+| gemm_w4a4 | linear_a4: linear of the rows as round_nvfp4 gives them and the dequantized NVFP4 weights (FLYX_ACT_NVFP4_BF16: passes of more than 16 rows of an NVFP4 matrix whose K is a multiple of 128 on a GPU with FP4 tensor cores, whatever its file declares, or of every NVFP4 matrix with `--activations nvfp4/bf16` or `nvfp4`) | 1e-5; against bf16 activations ~1e-1 (their NVFP4 rounding); every tile configuration the same bits (64-value k steps in order) | K | test_gemm_w4a4; end to end gguf_e2e_test (tiny_w4a4.flyx against cpu_ref, teacher forced; tiny_w4a4_a16.flyx unset and with `--activations nvfp4/bf16` and with `nvfp4`: its tokens, greedy and sampled; tiny_nvfp4.flyx's 64-wide matrices beside 128-wide ones unset against cpu_ref, teacher forced) |
 | fp4_decode_test | e2m1_to_double | exact | - | test_fp4 |
 | quantize_nvfp4 | dequant_nvfp4 (drafter linear weights: MTP's and Gemma 4's assistant's under `auto` beside any target, but an assistant's 512 wide or narrower (E2B's and E4B's, 256), kept as stored; DFlash2's, DSpark's, DSpine's and EAGLE-4's under `draft_weights=nvfp4` or `auto` beside NVFP4 / tight VRAM (DSpine's and EAGLE-4's beside a BF16 target too); and NVFP4 draft head; drafts only) | block error <= 1.07/6 of the block max | R (row-chunked streaming quantization matches single-call bits identically) | test_quantize_nvfp4 |
 | quantize_q8_0 | Q8_0 of a bf16 matrix: d = binary16(max abs / 127) a block of 32, q = round(w / d) (drafter linear weights (DFlash2, DSpark, DSpine) under `draft_weights=q8` or `auto` beside GGML block weights, DeepSpec DSpark's beside a BF16 target too; drafts only) | exact (codes and scales as the host computes them) | R (row-chunked streaming quantization matches single-call bits identically) | test_quantize_q8_0 |

@@ -42,6 +42,9 @@ void ReplyText::add(const std::string& text) {
     }
   }
   if (first != std::string::npos) {
+    // held_ starts right after the text shown; the token whose text reaches the stop string's last byte completes it.
+    const size_t stop_end = shown_bytes_ + first_end;
+    stop_tokens_ = size_t(std::lower_bound(token_end_.begin(), token_end_.end(), stop_end) - token_end_.begin()) + 1;
     show(std::string_view(held_).substr(0, first));
     held_.clear();
     return;

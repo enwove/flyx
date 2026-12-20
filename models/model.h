@@ -176,13 +176,18 @@ class Tables {
   int attn_block(const std::string& prefix, const AttnBlockSpec& s, const NameFn& n);
   int mlp_block(const std::string& prefix, int hidden, int inter, double norm_offset, double eps, const NameFn& n);
   // How weights round their inputs: `how` (ModelOptions::activations) PREFILL[/DECODE], the inputs of passes of more
-  // rows then of rounds (the same where left out): "" = as the file has it, "exact" = the formats' own rounding in
-  // every pass, "q8" = GGML blocks' 8 bits (their default), "nvfp4/bf16" (or "nvfp4") = NVFP4 weights take NVFP4
-  // inputs in passes of more rows whatever the file says, "bf16" / "mxfp8" / "mxfp8/q8" = MXFP4 weights take bf16,
-  // MXFP8, or MXFP8 then 8 bits (other weights as the file has it); `declared` what the file says of its NVFP4
-  // weights' inputs ("bf16", "nvfp4", or "": NVFP4); `fp4_inputs` whether the device computes NVFP4 inputs (else bf16
-  // ones by default, asked for, NVFP4 ones, which the backend refuses). False with *err set for anything else.
+  // rows then of rounds (the same where left out): "" = each format's default, "exact" = the formats' own rounding in
+  // every pass, "q8" = GGML blocks' 8 bits (their default), "nvfp4/bf16" (or "nvfp4") = every 2D NVFP4 weight takes
+  // NVFP4 inputs in passes of more rows whatever the file and the device, "bf16" / "mxfp8" / "mxfp8/q8" = MXFP4
+  // weights take bf16, MXFP8, or MXFP8 then 8 bits.  2D NVFP4 weights by default ("") take NVFP4 inputs in those
+  // passes where `fp4_inputs` (the device computes them) and their K is a multiple of kNvfp4InputTile, whatever the
+  // file declares, and bf16 ones otherwise; with any word but nvfp4 they take bf16 ones.  `declared` is what the file
+  // says of its NVFP4 weights' inputs ("bf16", "nvfp4", or ""), checked for its form alone.  False with *err set for
+  // anything else.
   bool set_activations(const std::string& how, const std::string& declared, bool fp4_inputs, std::string* err);
+  // The K of a 2D NVFP4 weight whose inputs the W4A4 kernels round (their tiles of 128 values of K): a weight of
+  // another K keeps bf16 inputs by default (finer).
+  static constexpr int64_t kNvfp4InputTile = 128;
 
   std::vector<flyx_weight> weights;
   std::vector<flyx_state> states;
@@ -195,7 +200,10 @@ class Tables {
   std::set<std::string> split_;                     // merged matrices whose parts are views already
   std::map<std::string, int> index_;
   bool exact_ = false;
-  bool nvfp4_inputs_ = true;  // NVFP4 weights take NVFP4 inputs in passes of more rows
+  // Which 2D NVFP4 weights take NVFP4 inputs in passes of more rows (FLYX_ACT_NVFP4_BF16): none; those whose K is a
+  // multiple of kNvfp4InputTile (the default on a device that computes them); all (asked for by name).
+  enum class Nvfp4Inputs { kNone, kByK, kAll };
+  Nvfp4Inputs nvfp4_inputs_ = Nvfp4Inputs::kByK;
   std::string mxfp4_inputs_;  // "bf16", "mxfp8", "mxfp8/q8": MXFP4 weights' inputs (FLYX_ACT_BF16, _MXFP8, _MXFP8_Q8)
 };
 

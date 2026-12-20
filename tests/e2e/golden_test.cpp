@@ -3191,9 +3191,49 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
           "default K/V cache: FP8 on " + e.model_file().arch());
   }
   // A file held to its own plain decoding is held to it after a prompt's pass of more than 16 rows too, but where its
-  // golden file says its passes round apart from its rounds ("own_through_passes": false: the tiny gpt-oss, whose
-  // 8-bit inputs on the pass kernels give other bits than a round's, numerics.md), so that a near tie parts them.
-  const bool own_through_passes = g.value("own_through_passes", true);
+  // passes round apart from its rounds, so that a near tie parts them: where its golden file says so
+  // ("own_through_passes": false: the tiny gpt-oss, whose 8-bit inputs on the pass kernels give other bits than a
+  // round's, numerics.md), or where the model the engine opened gives a weight one rounding of its inputs in passes of
+  // more than 16 rows and another in rounds (FLYX_ACT_NVFP4_BF16: on sm_120a, with --activations unset, every NVFP4
+  // matrix whose K is a multiple of 128, the tiny Llama's NVFP4 copy whatever its file declares; FLYX_ACT_MXFP8_Q8).
+  const flyx_model_desc& opened = plain->model().desc();
+  bool inputs_round_apart = false;
+  for (int i = 0; i < opened.n_weights; ++i)
+    inputs_round_apart = inputs_round_apart || opened.weights[i].activations == FLYX_ACT_NVFP4_BF16 ||
+                         opened.weights[i].activations == FLYX_ACT_MXFP8_Q8;
+  const bool own_through_passes = g.value("own_through_passes", true) && !inputs_round_apart;
+  // There the same pass is held with bf16 inputs (--activations bf16) to that engine's own plain decoding, so the pass
+  // kernels and the prefill MLP's epilogue stay held on every GPU.
+  const auto bf16_inputs = [&](int prefill_chunk) {
+    EngineOptions o = plain->options();
+    o.activations = "bf16";
+    o.prefill_chunk = prefill_chunk;
+    auto e = std::make_unique<Engine>();
+    std::string why;
+    if (!e->load(model, o, &why)) {
+      std::printf("load failed (--activations bf16): %s\n", why.c_str());
+      std::exit(1);
+    }
+    return e;
+  };
+  std::unique_ptr<Engine> plain_bf16, passes64_bf16;
+  if (inputs_round_apart && g.value("own_through_passes", true)) {
+    plain_bf16 = bf16_inputs(plain->options().prefill_chunk);
+    passes64_bf16 = bf16_inputs(64);
+  }
+  // The prompt and its first N - 8 tokens in one pass of more than 16 rows, then its last 8 tokens.
+  const auto through_pass = [](Engine* passes, const std::vector<int32_t>& prompt, const std::vector<int32_t>& want,
+                               const std::string& what) {
+    const int N = static_cast<int>(want.size()), at = N - 8;
+    auto p5 = prompt;
+    p5.insert(p5.end(), want.begin(), want.begin() + at);
+    Session s64(passes);
+    init_checked(s64);
+    const auto got = gen(s64, p5, N - at).tokens;
+    check(got == std::vector<int32_t>(want.begin() + at, want.end()),
+          "a prompt of " + std::to_string(p5.size()) + " tokens in one pass" + what + " (" +
+              first_difference(got, std::vector<int32_t>(want.begin() + at, want.end())) + ")");
+  };
   for (const auto& c : g["cases"]) {
     auto prompt = c["prompt"].get<std::vector<int32_t>>();
     Session sp(plain.get());
@@ -3241,17 +3281,16 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     init_checked(fresh);
     check(o.tokens == gen(fresh, p4, 16).tokens, "edited prompt: reused session == fresh session");
     if (own && !own_through_passes) {
-      std::printf("  --   a prompt in one pass of more than 16 rows: its own tokens not held (passes round apart)\n");
-    } else {  // the prompt and the reference's first 40 tokens in one pass of more than 16 rows, then its last 8 tokens
-      const int at = N - 8;
-      auto p5 = prompt;
-      p5.insert(p5.end(), want.begin(), want.begin() + at);
-      Session s64(passes64.get());
-      init_checked(s64);
-      const auto got = gen(s64, p5, N - at).tokens;
-      check(got == std::vector<int32_t>(want.begin() + at, want.end()),
-            "a prompt of " + std::to_string(p5.size()) + " tokens in one pass: the reference's tokens after it (" +
-                first_difference(got, std::vector<int32_t>(want.begin() + at, want.end())) + ")");
+      std::printf("  --   a prompt in one pass of more than 16 rows: its own tokens not held (passes round apart%s)\n",
+                  inputs_round_apart ? ": its inputs" : "");
+      if (passes64_bf16) {
+        Session sb(plain_bf16.get());
+        init_checked(sb);
+        through_pass(passes64_bf16.get(), prompt, gen(sb, prompt, N).tokens,
+                     ", bf16 inputs: its own tokens with bf16 inputs after it");
+      }
+    } else {
+      through_pass(passes64.get(), prompt, want, ": the reference's tokens after it");
     }
     if (k == 1) {  // rounds of several sequences (launch_batch: the server's, two requests or more), plain decoding
       size_t round = plain->widths().size();
