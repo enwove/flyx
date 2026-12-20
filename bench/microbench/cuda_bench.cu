@@ -14,6 +14,8 @@
 //   cuda_bench tcg [ROWS...]  the same on Gemma 4's dense shapes at a short prompt's rows (24..256 by default), us
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
+//   cuda_bench flash_pack  the same passes on k_flash_prefill, a query head a block against two of a KV head (GQA
+//                          packing): ms each way and whether they gave the same bits
 //   cuda_bench relflash [ROWS [CTX [probe]]]  Inkling-2-Mini's relative-position attention in a prompt pass: a
 //                          sliding-window visit, a global one and its far key tiles, per block shape (relflash.cu)
 //   cuda_bench relround [CTX [FLUSH_MB [REPS [FORMS [KIND [KV [SEQS]]]]]]]  Inkling-2-Mini's relative-position
@@ -2039,12 +2041,16 @@ void bench_mlp() {
 // head dim 256, the 5760-token prefill of the perf records; `cuda_bench flash NH NKV TOKENS CHUNK [HD]` another: the
 // 27B 24 4, Gemma 4 26B-A4B's global layers 16 2 200000 4096 512), random queries, keys and values, over a binary16
 // cache and an FP8 one (e4m3, a scale per position and head: the default; not at head dim 512); ms per pass and in all.
-void bench_flash(int argc, char** argv) {
+// pack (`cuda_bench flash_pack`, the same arguments): the per-head kernel k_flash_prefill whatever kernel
+// attention_flash takes the shape to, a query head a block against two of a KV head a block
+// (attention_flash_prefill_cfg, GQA packing), ms each way and whether the two gave the same bits (`-`: a layout the
+// shape or the device does not take).
+void bench_flash(int argc, char** argv, bool pack = false) {
   header();
   const int nh = argc > 2 ? std::atoi(argv[2]) : 16, nkv = argc > 3 ? std::atoi(argv[3]) : 4;
   const int total = argc > 4 ? std::atoi(argv[4]) : 5760, chunk = argc > 5 ? std::atoi(argv[5]) : 1024;
   const int hd = argc > 6 ? std::atoi(argv[6]) : 256, caches_n = hd > 256 ? 1 : 2;
-  float *q, *out, *gate, *ks, *vs;
+  float *q, *out, *out2, *gate, *ks, *vs;
   kv16 *K, *V;
   uint8_t *K8, *V8;
   CK(cudaMalloc(&q, size_t(chunk) * nh * hd * 4));
@@ -2052,6 +2058,7 @@ void bench_flash(int argc, char** argv) {
   CK(cudaMalloc(&gate, size_t(chunk) * nh * hd * 4));
   k_fill_f<<<1024, 256>>>(gate, size_t(chunk) * nh * hd, 5u, -2.f, 4.f);
   CK(cudaMalloc(&out, size_t(chunk) * nh * hd * 4));
+  CK(cudaMalloc(&out2, size_t(chunk) * nh * hd * 4));
   CK(cudaMalloc(&K, size_t(total) * nkv * hd * 2));
   k_fill_kv<<<1024, 256>>>(K, size_t(total) * nkv * hd, 7u, -2.f, 4.f);
   CK(cudaMalloc(&V, size_t(total) * nkv * hd * 2));
@@ -2069,14 +2076,41 @@ void bench_flash(int argc, char** argv) {
   CK(cudaMemset(P, 0, sizeof(DevParams)));
   const float scale = float(1.0 / std::sqrt(double(hd)));
   const KvRef caches[2] = {KvRef{K, V, nullptr, nullptr}, KvRef{K8, V8, ks, vs}};
-  double sum[2] = {0, 0};
-  std::printf("prefill attention, %d tokens in %d-row passes: ms per pass (TFLOPS), binary16 | FP8 cache\n", total,
-              chunk);
+  double sum[2] = {0, 0}, sum2[2] = {0, 0};
+  if (pack)
+    std::printf("prefill attention on k_flash_prefill, %d tokens in %d-row passes: ms per pass, a head a block / two "
+                "heads a block, binary16 | FP8 cache\n",
+                total, chunk);
+  else
+    std::printf("prefill attention, %d tokens in %d-row passes: ms per pass (TFLOPS), binary16 | FP8 cache\n", total,
+                chunk);
+  std::vector<float> h1, h2;
   for (int p0 = 0; p0 < total; p0 += chunk) {
     const int rows = std::min(chunk, total - p0);
     const double pairs = double(rows) * p0 + double(rows) * (rows + 1) / 2;  // causal (query, key) pairs
     std::printf("  rows %5d at %5d:", rows, p0);
     for (int c = 0; c < caches_n; ++c) {
+      if (pack) {
+        auto run = [&](int heads, float* o) {
+          return attention_flash_prefill_cfg(heads, q, caches[c], nh, nkv, hd, rows, scale, P, gate, nh * hd, o,
+                                             nh * hd, BL(0), p0);
+        };
+        if (!run(1, out) || !run(2, out2)) {
+          CK(cudaDeviceSynchronize());
+          std::printf(" %s -", c ? "|" : "");
+          continue;
+        }
+        const double ms1 = time_ms([&] { run(1, out); }, 10), ms2 = time_ms([&] { run(2, out2); }, 10);
+        h1.resize(size_t(rows) * nh * hd);
+        h2.resize(h1.size());
+        CK(cudaMemcpy(h1.data(), out, h1.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h2.data(), out2, h2.size() * 4, cudaMemcpyDeviceToHost));
+        const bool same = std::memcmp(h1.data(), h2.data(), h1.size() * 4) == 0;
+        std::printf(" %s %7.3f / %7.3f ms%s", c ? "|" : "", ms1, ms2, same ? "" : " (bits differ)");
+        sum[c] += ms1;
+        sum2[c] += ms2;
+        continue;
+      }
       const double ms = time_ms([&] {
         attention_flash(q, caches[c], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0);
       }, 10);
@@ -2088,10 +2122,11 @@ void bench_flash(int argc, char** argv) {
   const double pairs = double(total) * (total + 1) / 2;
   std::printf("  all:");
   for (int c = 0; c < caches_n; ++c)
-    std::printf(" %s%.3f ms (%.1f TFLOPS)", c ? "| " : "", sum[c], 4.0 * pairs * hd * nh / (sum[c] * 1e9));
+    if (pack) std::printf(" %s%.3f / %.3f ms", c ? "| " : "", sum[c], sum2[c]);
+    else std::printf(" %s%.3f ms (%.1f TFLOPS)", c ? "| " : "", sum[c], 4.0 * pairs * hd * nh / (sum[c] * 1e9));
   std::printf(" a layer\n");
-  for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)K, (void*)V, (void*)K8, (void*)V8, (void*)ks, (void*)vs,
-                  (void*)P})
+  for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)out2, (void*)K, (void*)V, (void*)K8, (void*)V8, (void*)ks,
+                  (void*)vs, (void*)P})
     cudaFree(p);
 }
 // Fill materialized group keys directly for microbenchmarking (FP32, FP16, or FP8 E4M3 + per-group scale).
@@ -4421,6 +4456,7 @@ int main(int argc, char** argv) {
   else if (what == "mlp") bench_mlp();
   else if (what == "w4a4") bench_w4a4(argc > 2 ? argv[2] : nullptr);
   else if (what == "flash") bench_flash(argc, argv);
+  else if (what == "flash_pack") bench_flash(argc, argv, true);
   else if (what == "relflash") bench_relflash(argc, argv);
   else if (what == "relround") bench_relround(argc, argv);
   else if (what == "strata") bench_strata(argc, argv);
@@ -4447,8 +4483,8 @@ int main(int argc, char** argv) {
   else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
     std::printf("usage: cuda_bench "
-                "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|relflash|relround|"
-                "strata|mlp|w4a4|place|pick|dots|blocks|q8runs|rounds|sublayer|loopctl|round|moe|moepf|"
+                "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|flash_pack|relflash|"
+                "relround|strata|mlp|w4a4|place|pick|dots|blocks|q8runs|rounds|sublayer|loopctl|round|moe|moepf|"
                 "cold_dot|moe_pass|route|moe_prefill|glu|pass|stack|group|mma|host_read|stream|graphs|paging|sample|"
                 "mt|qsa|planes|planes4\n");
     return 2;

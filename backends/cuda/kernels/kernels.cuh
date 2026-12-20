@@ -1798,7 +1798,8 @@ struct FlashWindow {
   // A sliding window (attention()'s window, binary16 caches): a query at p attends to keys (p - sliding, p], held in
   // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more).  Grouped binary16 prefill
   // (k_flash_gqa EXT) takes sliding windows and rings without sinks at head dims 128 and 256 when nh % (4 * nkv) == 0;
-  // heads of 64 take k_flash_prefill_pipe; sinks and all other shapes take k_flash_prefill's EXT instance.
+  // heads of 64 take k_flash_prefill_pipe; sinks and all other shapes take k_flash_prefill's EXT instance (two query
+  // heads of a KV head a block where it packs them: the same bits).
   int sliding = 0, ring = 0;
 };
 // forms: FlashForms, on binary16 caches and heads of 64 alone (attention_takes_forms).
@@ -1809,6 +1810,13 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
 bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                              const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                              int pos_add = 0, const FlashWindow& win = FlashWindow{}, bool partial_history = false);
+// The per-head prefill kernel (k_flash_prefill) whatever grouped kernel attention_flash would take the shape to, with
+// `heads` query heads of a KV head a block: 1, or 2 (GQA packing: the tiles read once for both) where G >= 2 and the
+// device has the packed block's shared memory (bit tests and cuda_bench flash_pack).  False (nothing launched): a shape
+// or a packing it does not take (head dims 32 to 256, 64 on FP8 caches alone; no sliding window or ring on FP8 caches).
+bool attention_flash_prefill_cfg(int heads, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
+                                 const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
+                                 const Launch& L, int pos_add = 0, const FlashWindow& win = FlashWindow{});
 // Strata attention for a round's causal rows at P->position + r: the low-bit copy's attention for
 // every position, each row's StrataScratch::how pairs most attended to replaced by the cache's own values (kv.k / kv.v,
 // FP8 or binary16, in device or host memory).  The shapes strata_supported names; `partial` as attention_split's.
