@@ -1792,22 +1792,46 @@ namespace {
 
 size_t kv_row_bytes(const KvSpec& k) { return size_t(kv_storage::row_bytes(k.nkv, k.hd, k.fp8)); }
 
+// The caches a drafter reads apart from the pass (kv_storage::tier_candidate's drafter_reads), by index in
+// m->states.kv: a kv-shared MTP drafter's attention layers (KvSharedMtpBlock, blocks first_layer + 2 i; the drafter
+// whose traits say shares_target_kv) read the target's caches in its draft steps a row at a time, at the position
+// before the round's (stage_before(kb, -1, 1)).  The core reads the same blocks of the description (plan::
+// drafter_reads_state).
+std::vector<bool> drafter_read_caches(const flyx_bmodel* m) {
+  std::vector<bool> reads(m->states.kv.size());
+  for (const Block& b : m->blocks) {
+    const auto* g = std::get_if<KvSharedMtpBlock>(&b);
+    if (!g || g->first_layer < 0) continue;
+    for (int l = 0; l < g->layers; ++l) {
+      const size_t at = size_t(g->first_layer) + 2 * size_t(l);
+      if (at >= m->blocks.size()) break;
+      if (const auto* a = std::get_if<AttnBlock>(&m->blocks[at]); a && a->kv >= 0 && size_t(a->kv) < reads.size())
+        reads[size_t(a->kv)] = true;
+    }
+  }
+  return reads;
+}
+
 // Caches in tiers: the target's, one layer's each, of a size two or more share, since the caches of a size share
 // stagings on the device (as large as one's host part): a cache alone of its size would save no device memory.  A
-// drafter's stays on the device: its draft steps read it a row at a time.
+// drafter's stays on the device, and so does every cache a drafter's steps read (drafter_read_caches): Gemma 4's
+// global caches (head dim 512) beside its assistant, which stage-ahead's copies of a pass's own rows do not serve.
+// Without the assistant they are in tiers as any other: the attentions read the staged view (KvBuf::staged) at every
+// head dim they take, 512 on the per-head kernel, attention_rows_mma and k_flash_prefill512 (whose windows of keys,
+// FlashWindow, op_test checks), and strata attention, which has no kernels of 512 (strata_supported), keeps no copy
+// of such a model's caches: auto reads its every position exactly, an explicit strata is refused (check_strata).
+// The rule is tier_candidate's, which the core prices a session by.
 bool tiered_cache(const flyx_bmodel* m, const KvSpec& k) {
-  // Head dim 512 (Gemma 4's global layers) stays on the device: Gemma 4's assistant reads those caches in its draft
-  // steps a row at a time, at the position before the round's (stage_before(kb, -1, 1)), which a cache in tiers does
-  // not take (stage-ahead stages a pass's own rows and refuses others; without it each step restages the host
-  // part), and no whole-model test runs a cache of 512 in tiers.  k_flash_prefill512 keeps its windows of keys
-  // (FlashWindow, attn_windows'), whose bits op_test checks, for when these caches go to tiers.  The rule is
-  // tier_candidate's (kv_storage::kTierHeadDimMost), which the core prices a session by: such a cache is no other's
-  // partner of a row size either.  The width is what keeps the assistant's reads off a cache in tiers, not a rule
-  // about the assistant: no load check stops one over narrower caches (kv_storage.h says where that rule goes).
-  if (!kv_storage::tier_candidate(k.layers, k.draft, k.window, k.sparse, k.hd)) return false;
+  const std::vector<KvSpec>& kv = m->states.kv;
+  const auto own = std::find_if(kv.begin(), kv.end(), [&](const KvSpec& c) { return &c == &k; });
+  if (own == kv.end()) throw std::logic_error("cuda: tiered_cache of a cache not in the model's state table");
+  const std::vector<bool> reads = drafter_read_caches(m);
+  auto candidate = [&](size_t i) {
+    return kv_storage::tier_candidate(kv[i].layers, kv[i].draft, kv[i].window, kv[i].sparse, reads[i]);
+  };
+  if (!candidate(size_t(own - kv.begin()))) return false;
   int n = 0;
-  for (const KvSpec& o : m->states.kv)
-    n += kv_storage::tier_candidate(o.layers, o.draft, o.window, o.sparse, o.hd) && kv_row_bytes(o) == kv_row_bytes(k);
+  for (size_t i = 0; i < kv.size(); ++i) n += candidate(i) && kv_row_bytes(kv[i]) == kv_row_bytes(k);
   return n >= 2;
 }
 

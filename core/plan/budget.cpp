@@ -140,14 +140,38 @@ uint64_t layer_copy_bytes(const flyx_state& st, int bits) {
 
 }  // namespace
 
+bool drafter_reads_state(const flyx_model_desc& model, int state) {
+  for (int i = 0; i < model.n_blocks; ++i) {
+    if (model.blocks[i].kind != FLYX_BLOCK_KV_SHARED_MTP) continue;
+    const flyx_kv_shared_mtp_block& g = model.blocks[i].kv_shared_mtp;
+    for (int l = 0; l < g.layers; ++l) {
+      const int at = g.first_layer + 2 * l;  // its attention; + 1 its MLP
+      if (at < 0 || at >= model.n_blocks) continue;
+      if (const flyx_block& b = model.blocks[at]; b.kind == FLYX_BLOCK_ATTN && b.attn.kv == state) return true;
+    }
+  }
+  return false;
+}
+
+bool tier_candidate_state(const flyx_model_desc& model, int state) {
+  if (state < 0 || state >= model.n_states) return false;
+  const flyx_state& st = model.states[state];
+  if (st.kind != FLYX_STATE_KV) return false;
+  bool indexed = false;  // a QSA layer's cache: its attention keeps an indexer (CUDA's KvSpec::sparse)
+  for (int i = 0; i < model.n_blocks && !indexed; ++i) {
+    const flyx_block& b = model.blocks[i];
+    indexed = b.kind == FLYX_BLOCK_ATTN && b.attn.kv == state && b.attn.has_indexer != 0;
+  }
+  return kv_storage::tier_candidate(st.layers, st.draft != 0, st.window, indexed, drafter_reads_state(model, state));
+}
+
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
   if (bits < 2 || bits > 4) return 0;
   for (int i = 0; i < model.n_states; ++i) {
     const flyx_state& st = model.states[i];
-    if (st.kind != FLYX_STATE_KV || st.draft || st.layers != 1 || st.window > 0 || st.n_kv <= 0 || st.head_dim <= 0)
-      continue;
-    // A cache of wider heads is never in tiers (kv_storage::tier_candidate), and only a cache in tiers has a copy.
-    if (st.head_dim > kv_storage::kTierHeadDimMost) continue;
+    if (st.n_kv <= 0 || st.head_dim <= 0 || !tier_candidate_state(model, i)) continue;
+    // Only a cache in tiers has a copy, and only of heads the copy lays out (kv_storage::kCopyHeadDimMost).
+    if (st.head_dim > kv_storage::kCopyHeadDimMost) continue;
     return layer_copy_bytes(st, bits);
   }
   return 0;

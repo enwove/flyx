@@ -14,6 +14,7 @@
 #include "core/exec/budget.h"
 #include "core/plan/budget.h"
 #include "core/plan/host_keep.h"
+#include "flyx/kv_storage.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -140,7 +141,121 @@ void check_copy_bytes() {
   wide.insert(wide.begin(), first);
   check(plan::copy_position_bytes(desc_of({first}), 2) == 0 && plan::copy_position_bytes(desc_of(wide), 3) == 864 &&
             plan::copy_position_bytes(desc_of(ink), 5) == 0,
-        "a wide head has no tiered copy and leaves the first eligible cache in charge");
+        "a wide head (512) has no copy, which lays out 256 at most, and leaves the first eligible cache in charge");
+}
+
+// Gemma 4 31B's caches as its description gives them (one global layer of 4 KV heads of 512 per five sliding ones of
+// 16 KV heads of 256, a ring of 1,024), and, with its assistant, the kv-shared MTP block whose 2 layers read the last
+// global and the last sliding cache (blocks first_layer + 2 i: attention, + 1: MLP).
+struct Gemma4Desc {
+  std::vector<flyx_state> states;
+  std::vector<flyx_block> blocks;
+  int last_global = -1, last_sliding = -1;
+  flyx_model_desc desc() const {
+    flyx_model_desc d{};
+    d.n_states = int32_t(states.size());
+    d.states = states.data();
+    d.n_blocks = int32_t(blocks.size());
+    d.blocks = blocks.data();
+    return d;
+  }
+};
+
+Gemma4Desc gemma4_31b(bool assistant) {
+  Gemma4Desc g;
+  for (int l = 0; l < 12; ++l) {
+    const bool global = l % 6 == 5;
+    flyx_state s{};
+    s.kind = FLYX_STATE_KV, s.layers = 1;
+    s.n_kv = global ? 4 : 16, s.head_dim = global ? 512 : 256, s.window = global ? 0 : 1024;
+    g.states.push_back(s);
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_ATTN;
+    b.attn.kv = l;
+    b.attn.head_dim = s.head_dim;
+    b.attn.window = s.window;
+    g.blocks.push_back(b);
+    (global ? g.last_global : g.last_sliding) = l;
+  }
+  if (assistant) {
+    flyx_block head{};
+    head.kind = FLYX_BLOCK_KV_SHARED_MTP;
+    head.kv_shared_mtp.layers = 2;
+    head.kv_shared_mtp.first_layer = int32_t(g.blocks.size()) + 1;
+    g.blocks.push_back(head);
+    for (const int kv : {g.last_sliding, g.last_global}) {
+      flyx_block a{};
+      a.kind = FLYX_BLOCK_ATTN;
+      a.attn.kv = kv;
+      a.attn.kv_shared = 1;
+      a.attn.head_dim = g.states[size_t(kv)].head_dim;
+      g.blocks.push_back(a);
+      flyx_block mlp{};
+      mlp.kind = FLYX_BLOCK_MLP;
+      g.blocks.push_back(mlp);
+    }
+  }
+  return g;
+}
+
+// The rule the backend places a cache in tiers by and the core prices it by (kv_storage::tier_candidate): what keeps a
+// cache on the device is a drafter reading it apart from the pass, never the width of its heads.
+void check_tier_candidates() {
+  static_assert(kv_storage::tier_candidate(1, false, 0, false, false), "a target's full-context cache: a candidate");
+  static_assert(!kv_storage::tier_candidate(1, false, 0, false, true), "one a drafter reads: none");
+  static_assert(!kv_storage::tier_candidate(1, true, 0, false, false), "a drafter's own cache: none");
+  static_assert(!kv_storage::tier_candidate(1, false, 1024, false, false), "a sliding window's ring: none");
+  static_assert(!kv_storage::tier_candidate(1, false, 0, true, false), "a QSA layer's indexed cache: none");
+  static_assert(!kv_storage::tier_candidate(2, false, 0, false, false), "a cache of several layers: none");
+
+  const Gemma4Desc plain = gemma4_31b(false), drafted = gemma4_31b(true);
+  const flyx_model_desc pd = plain.desc(), dd = drafted.desc();
+  check(plan::tier_candidate_state(pd, plain.last_global) && plan::tier_candidate_state(pd, 5),
+        "Gemma 4 alone: its global caches of head dim 512 are candidates for tiers in host memory");
+  check(!plan::drafter_reads_state(pd, plain.last_global) && plan::drafter_reads_state(dd, drafted.last_global) &&
+            plan::drafter_reads_state(dd, drafted.last_sliding),
+        "its assistant's layers read the last global and the last sliding cache, nothing reads them without it");
+  check(!plan::tier_candidate_state(dd, drafted.last_global) && plan::tier_candidate_state(dd, 5),
+        "beside its assistant the global cache the assistant reads stays on the device; the other global one does not");
+  check(!plan::tier_candidate_state(pd, plain.last_sliding) && !plan::tier_candidate_state(dd, drafted.last_sliding),
+        "a sliding layer's ring is never in tiers");
+  check(plan::copy_position_bytes(pd, 2) == 0 && plan::copy_position_bytes(dd, 2) == 0,
+        "no copy of Gemma 4's caches: the low-bit copy lays out heads of 256 at most");
+
+  // The same rule at the width a copy takes: a drafter reading a 256-wide cache keeps it out of tiers and off the
+  // copy's price, and the next candidate prices the copy.
+  std::vector<flyx_state> st = states_27b(false);
+  std::vector<flyx_block> blocks;
+  for (int i = 0; i < int(st.size()); ++i) {
+    if (st[size_t(i)].kind != FLYX_STATE_KV) continue;
+    flyx_block a{};
+    a.kind = FLYX_BLOCK_ATTN;
+    a.attn.kv = i;
+    blocks.push_back(a);
+  }
+  flyx_block head{};
+  head.kind = FLYX_BLOCK_KV_SHARED_MTP;
+  head.kv_shared_mtp.layers = 1;
+  head.kv_shared_mtp.first_layer = int32_t(blocks.size()) + 1;
+  blocks.push_back(head);
+  flyx_block reader{};
+  reader.kind = FLYX_BLOCK_ATTN;
+  reader.attn.kv = 3;  // the first full-attention layer's cache
+  reader.attn.kv_shared = 1;
+  blocks.push_back(reader);
+  flyx_block mlp{};
+  mlp.kind = FLYX_BLOCK_MLP;
+  blocks.push_back(mlp);
+  flyx_model_desc d27 = desc_of(st);
+  d27.n_blocks = int32_t(blocks.size());
+  d27.blocks = blocks.data();
+  check(!plan::tier_candidate_state(d27, 3) && plan::tier_candidate_state(d27, 7) &&
+            plan::copy_position_bytes(d27, 2) == 544,
+        "Qwen3.8-27B with a drafter reading its first cache: that cache stays on the device, the next one prices the "
+        "copy (544 bytes a position at 2 bits)");
+  blocks[0].attn.has_indexer = 1;  // the first cache's own attention keeps an indexer (a QSA layer's)
+  d27.blocks = blocks.data();
+  check(!plan::tier_candidate_state(d27, 3), "an indexed cache is no candidate either");
 }
 
 }  // namespace
@@ -179,6 +294,7 @@ int main() {
   }
   check_request_plans();
   check_copy_bytes();
+  check_tier_candidates();
   // Measured host_keep: zero hardcoded RAM fractions (does not scale as total/16 across 16..256 GiB),
   // physical cold-start floor (watermark_headroom + exec_ws + load_runtime_growth), Linux CmaFree exclusion,
   // nested cgroup v2 cap, Windows accounting, lazy K/V non-double-count, retry-safe observe_lower,

@@ -127,6 +127,13 @@ std::string held_note(const GpuHeld& h);
 bool closable(const GpuHeld& h);
 
 int copy_words(int head_dim, int bits);
+// Whether a drafter reads K/V state `state` apart from the pass: an attention layer of a kv-shared MTP drafter
+// (FLYX_BLOCK_KV_SHARED_MTP's blocks first_layer + 2 i) reads it, at the anchor's position in every draft step.
+bool drafter_reads_state(const flyx_model_desc& model, int state);
+// Whether state `state` is a candidate for tiers (kv_storage::tier_candidate) by the description's blocks: a single-layer
+// target K/V cache without a window or an indexer that no drafter reads apart from the pass (drafter_reads_state).
+bool tier_candidate_state(const flyx_model_desc& model, int state);
+// A low-bit copy's bytes a position for one layer: the first candidate for tiers whose heads the copy lays out.
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 
 }  // namespace flyx::plan
