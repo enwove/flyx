@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "models/common/decoder_tree.h"
+#include "models/drafters/registry.h"
 #include "models/model.h"
 
 namespace flyx::models::common {
@@ -38,6 +39,8 @@ class DecoderTreeModel : public Model {
                          std::vector<int> ffns, bool paged_copy = false, bool require_kv_geometry = true,
                          std::string refusal = {}) {
     tree_name_ = std::move(name);
+    tree_embed_ = embed_block;
+    tree_head_ = head_block;
     tree_mixers_ = std::move(mixers);
     tree_ffns_ = std::move(ffns);
     tree_pass_ = make_pass_layers(desc(), embed_block, head_block);
@@ -61,7 +64,41 @@ class DecoderTreeModel : public Model {
 
   const interfaces::ModelPassLayers& tree_pass() const { return tree_pass_; }
 
+  // The plain decoder's programs over the blocks init_decoder_tree took: embed, each layer's mixer then FFN with
+  // `reg`'s taps after it, head.  The prompt pass; and plain decoding (width 0), a round of given drafts (prompt
+  // lookup) or of drafter `d`'s.
+  std::vector<flyx_node> decoder_prefill_program(const drafters::DrafterRegistry& reg) const {
+    std::vector<flyx_node> p;
+    p.push_back({FLYX_NODE_RUN, tree_embed_, 0, 0});
+    add_decoder_layers(&p, reg);
+    reg.emit_contexts(&p);
+    p.push_back({FLYX_NODE_RUN, tree_head_, 1, 0});
+    return p;
+  }
+  std::vector<flyx_node> decoder_round_program(const drafters::DrafterRegistry& reg, int width, int d,
+                                               bool given) const {
+    std::vector<flyx_node> p;
+    if (width > 0)
+      p.push_back(given ? flyx_node{FLYX_NODE_GIVEN, -1, width, 0}
+                        : flyx_node{FLYX_NODE_DRAFT, drafters_.at(size_t(d)).block, width, 0});
+    p.push_back({FLYX_NODE_RUN, tree_embed_, 0, 0});
+    add_decoder_layers(&p, reg);
+    p.push_back({FLYX_NODE_RUN, tree_head_, 0, 0});
+    p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
+    p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
+    reg.emit_contexts(&p);
+    return p;
+  }
+
  private:
+  void add_decoder_layers(std::vector<flyx_node>* p, const drafters::DrafterRegistry& reg) const {
+    for (size_t i = 0; i < tree_mixers_.size(); ++i) {
+      p->push_back({FLYX_NODE_RUN, tree_mixers_[i], 0, 0});
+      p->push_back({FLYX_NODE_RUN, tree_ffns_[i], 0, 0});
+      reg.emit_taps(p, int(i) + 1);
+    }
+  }
+
   DecoderTreeSpec tree_spec() const {
     return {.name = tree_name_,
             .mixers = tree_mixers_,
@@ -72,6 +109,7 @@ class DecoderTreeModel : public Model {
   }
 
   std::string tree_name_;
+  int tree_embed_ = -1, tree_head_ = -1;
   std::vector<int> tree_mixers_, tree_ffns_;
   interfaces::ModelPassLayers tree_pass_{};
   bool tree_paged_copy_ = false;

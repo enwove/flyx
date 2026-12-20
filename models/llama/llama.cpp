@@ -119,12 +119,12 @@ class Llama final : public common::DecoderTreeModel {
  public:
   explicit Llama(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  std::vector<flyx_node> prefill_program() const override;
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override;
+  std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(drafters_reg_); }
+  std::vector<flyx_node> round_program(int width, int d, bool given) const override {
+    return decoder_round_program(drafters_reg_, width, d, given);
+  }
 
  private:
-  void add_layers(std::vector<flyx_node>* p) const;
-
   int embed_ = -1, head_ = -1;
   std::vector<int> layers_;  // per layer: attention block, MLP block
   drafters::DrafterRegistry drafters_reg_;
@@ -242,38 +242,6 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   }
   init_decoder_tree_pairs(family, embed_, head_, layers_);
   return true;
-}
-
-void Llama::add_layers(std::vector<flyx_node>* p) const {
-  for (size_t i = 0; i < layers_.size(); i += 2) {
-    p->push_back({FLYX_NODE_RUN, layers_[i], 0, 0});
-    p->push_back({FLYX_NODE_RUN, layers_[i + 1], 0, 0});
-    drafters_reg_.emit_taps(p, int(i / 2) + 1);
-  }
-}
-
-std::vector<flyx_node> Llama::prefill_program() const {
-  std::vector<flyx_node> p;
-  p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  add_layers(&p);
-  drafters_reg_.emit_contexts(&p);
-  p.push_back({FLYX_NODE_RUN, head_, 1, 0});
-  return p;
-}
-
-// Plain decoding, a round of given drafts or a block drafter's round.
-std::vector<flyx_node> Llama::round_program(int width, int d, bool given) const {
-  std::vector<flyx_node> p;
-  if (width > 0)
-    p.push_back(given ? flyx_node{FLYX_NODE_GIVEN, -1, width, 0}
-                      : flyx_node{FLYX_NODE_DRAFT, drafters_.at(size_t(d)).block, width, 0});
-  p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  add_layers(&p);
-  p.push_back({FLYX_NODE_RUN, head_, 0, 0});
-  p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
-  p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
-  drafters_reg_.emit_contexts(&p);
-  return p;
 }
 
 }  // namespace
