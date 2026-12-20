@@ -25,6 +25,7 @@
 #include "models/gguf.h"
 #include "models/vision/preprocess.h"
 #include "models/vision/qwen3vl.h"
+#include "models/vision/vit_layer.h"
 
 namespace flyx::models::muse_glimmer {
 namespace {
@@ -244,15 +245,8 @@ void MuseGlimmer::build_vision(const ModelFile& file, const Config& c, int compa
   for (int32_t t : {params.patch_token, params.start_token, params.end_token})
     if (t < 0 || t >= c.vocab)
       throw std::runtime_error("Muse Glimmer vision requires <|patch|>, <|image_start|> and <|image_end|> tokens");
-  if (meta.at("vision.image_mean").size() != 3 || meta.at("vision.image_std").size() != 3)
-    throw std::runtime_error("Muse Glimmer vision requires three RGB normalization components");
-  params.mean = meta.at("vision.image_mean").get<std::array<float, 3>>();
-  params.std = meta.at("vision.image_std").get<std::array<float, 3>>();
-  for (int i = 0; i < 3; ++i)
-    if (!std::isfinite(params.mean[size_t(i)]) || !(params.std[size_t(i)] > 0) || !std::isfinite(params.std[size_t(i)]))
-      throw std::runtime_error("invalid Muse Glimmer vision image normalization");
+  vision::read_rgb_normalization(meta, "Muse Glimmer vision", &params.mean, &params.std);
 
-  const flyx_vnorm no_norm{FLYX_NORM_LAYER, -1, -1, 0, 0, eps};
   std::vector<flyx_node> nodes;
   auto run = [&](const flyx_block& block) { nodes.push_back({FLYX_NODE_RUN, tables_.block(block), 0, 0}); };
 
@@ -270,45 +264,11 @@ void MuseGlimmer::build_vision(const ModelFile& file, const Config& c, int compa
   s.merge_size = M;
   s.pre_norm = layer_norm("v.pre_ln");
   run(stem);
+  vision::VitLayerSpec layer{
+      .hidden = H, .heads = heads, .inter = I, .merge_size = M, .theta = kVisionTheta, .eps = eps};
   for (int l = 0; l < layers; ++l) {
-    const std::string p = "v.blk." + std::to_string(l) + ".";
-    flyx_block attn{};
-    attn.kind = FLYX_BLOCK_VIT_ATTN;
-    auto& a = attn.vit_attn;
-    a.hidden = H;
-    a.n_heads = heads;
-    a.head_dim = H / heads;
-    a.norm = layer_norm(p + "ln1");
-    a.q_norm = a.k_norm = no_norm;
-    a.rope_mode = FLYX_VROPE_PAIRWISE_WH;
-    a.merge_size = M;
-    a.theta = kVisionTheta;
-    a.window = (l + 1) % 4 == 0 || l == layers - 1 ? 0 : side;
-    a.qkv = a.qkv_b = -1;
-    a.q = weight(p + "attn_q.weight", {H, H});
-    a.k = weight(p + "attn_k.weight", {H, H});
-    a.v = weight(p + "attn_v.weight", {H, H});
-    a.q_b = weight(p + "attn_q.bias", {H});
-    a.k_b = weight(p + "attn_k.bias", {H});
-    a.v_b = weight(p + "attn_v.bias", {H});
-    a.o = weight(p + "attn_out.weight", {H, H});
-    a.o_b = weight(p + "attn_out.bias", {H});
-    a.layer_scale = -1;
-    run(attn);
-    flyx_block mlp{};
-    mlp.kind = FLYX_BLOCK_VIT_MLP;
-    auto& f = mlp.vit_mlp;
-    f.hidden = H;
-    f.inter = I;
-    f.norm = layer_norm(p + "ln2");
-    f.act = FLYX_VACT_GELU;
-    f.gate = f.gate_b = -1;
-    f.fc1 = weight(p + "ffn_up.weight", {I, H});
-    f.fc1_b = weight(p + "ffn_up.bias", {I});
-    f.fc2 = weight(p + "ffn_down.weight", {H, I});
-    f.fc2_b = weight(p + "ffn_down.bias", {H});
-    f.layer_scale = -1;
-    run(mlp);
+    layer.window = (l + 1) % 4 == 0 || l == layers - 1 ? 0 : side;
+    vision::add_vit_layer(tables_, name, "v.blk." + std::to_string(l) + ".", layer, &nodes);
   }
   flyx_block merge{};
   merge.kind = FLYX_BLOCK_VISION_MERGE;
