@@ -545,9 +545,14 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
     check(s.init(&err), "tiny gpt_oss: seq_limits: Session::init: " + err);
     flyx_seq_limits lim{};
     check(api->seq_limits && api->seq_limits(s.seq(), 0, &lim) == 0, "tiny gpt_oss: seq_limits: the backend reports them");
+    // Queried before the check: a call's arguments are evaluated in no set order, and MSVC built the message (reading
+    // the abilities) before the condition (the query) ran, printing the zero-initialized "launch 0".
     flyx_backend_abilities abilities{};
-    check(flyx_backend_query_abilities(api, narrow->bmodel(), &abilities) == 0 && lim.max_rows > 120 &&
-              lim.max_rows >= abilities.prefill_launch_rows,
+    const bool queried = flyx_backend_query_abilities(api, narrow->bmodel(), &abilities) == 0;
+    check(queried && abilities.prefill_launch_rows > kWide,
+          "tiny gpt_oss: seq_limits: the backend reports a launch width past the pass (" +
+              std::to_string(abilities.prefill_launch_rows) + ")");
+    check(lim.max_rows > 120 && lim.max_rows >= abilities.prefill_launch_rows,
           "tiny gpt_oss: seq_limits: the window's ring caps no pass, max_rows the launch width (" +
               std::to_string(lim.max_rows) + ", launch " + std::to_string(abilities.prefill_launch_rows) + ")");
     check(lim.max_snap_lag == 120, "tiny gpt_oss: seq_limits: a checkpoint lags the pass end by the ring's 120 rows at "
