@@ -720,13 +720,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     (void)lanes.h2d([&](cudaStream_t s) {
       CK(cudaMemsetAsync(pe.el.dev_cpu_ok, 0, size_t(pe.el.n_experts) * sizeof(uint8_t), s));
     });
-    CK(cuda_alloc_pinned(reinterpret_cast<void**>(&pe.el.host_bases_ring),
-                     size_t(ExpertLayer::kDevBasesSlots) * size_t(n_groups) * sizeof(const uint8_t*),
-                     cudaHostAllocDefault));
-    for (int s = 0; s < ExpertLayer::kDevBasesSlots; ++s) {
-      CK(cudaEventCreateWithFlags(&pe.el.base_slot_done[s], cudaEventDisableTiming));
-      pe.el.base_slot_pending[s] = 0;
-    }
     pe.el.last_hosts.assign(size_t(n_groups), nullptr);
     for (int gi = 0; gi < n_groups; ++gi) pe.el.last_hosts[size_t(gi)] = pe.el.groups[size_t(gi)].host_ptr;
     (void)lanes.h2d([&](cudaStream_t s) {

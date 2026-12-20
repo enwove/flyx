@@ -221,13 +221,6 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     el.group_experts = n_groups > 0 ? el.groups[0].count : 0;
 
     CK(cuda_alloc_device(reinterpret_cast<void**>(&el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
-    CK(cuda_alloc_pinned(reinterpret_cast<void**>(&el.host_bases_ring),
-                     size_t(ExpertLayer::kDevBasesSlots) * size_t(n_groups) * sizeof(const uint8_t*),
-                     cudaHostAllocDefault));
-    for (int s = 0; s < ExpertLayer::kDevBasesSlots; ++s) {
-      CK(cudaEventCreateWithFlags(&el.base_slot_done[s], cudaEventDisableTiming));
-      el.base_slot_pending[s] = 0;
-    }
     el.baseline_bases.resize(size_t(n_groups), nullptr);
     for (int gi = 0; gi < n_groups; ++gi) {
       el.baseline_bases[size_t(gi)] = tbl.get(el.groups[size_t(gi)].tid).fixed_device_ptr();
