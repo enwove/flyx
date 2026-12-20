@@ -84,11 +84,13 @@ PagedRuntime::~PagedRuntime() {
 }
 
 void PagedRuntime::release_transition_resources() noexcept {
-  // The streams are lanes_'s (they live as long as the runtime): only what is queued on them drains here.
+  // The streams are lanes_'s (they live as long as the runtime): drain them and tear down every transient transfer
+  // buffer (including the D2H eviction ring, which holds non-owning lanes_.stream(kD2H) and a worker thread, plus the
+  // WC H2D ring and write-back bounces) BEFORE ~TransferLanes() destroys the streams.
   if (d2h_stream_) (void)cudaStreamSynchronize(d2h_stream_);
   if (h2d_stream_) (void)cudaStreamSynchronize(h2d_stream_);
   (void)cudaGetLastError();
-  transfer_engine_.release_transient_bounces();
+  transfer_engine_.release_transient_buffers();
 }
 
 size_t PagedRuntime::active_host_lent_bytes() const noexcept {

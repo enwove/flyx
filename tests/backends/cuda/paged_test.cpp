@@ -9088,6 +9088,38 @@ void test_r2_object_table_indexes_arena_resolve_and_sparse_host_release() {
   table.release_all_device();
 }
 
+// Destroying PagedRuntime while the pageable D2H eviction ring is warm (holding non-owning lanes_.stream(kD2H))
+// must tear down the ring before ~TransferLanes() destroys the CUDA streams; otherwise ~HostTransferEngine()
+// calls cudaStreamSynchronize on a freed CUstream handle (SIGSEGV on Linux libcuda).
+void test_paged_runtime_destructor_releases_warm_d2h_ring() {
+  using namespace flyx::cuda::paged;
+  const size_t bytes = size_t(4) << 20;
+  uint8_t* dev_src = nullptr;
+  CK(cudaMalloc(&dev_src, bytes));
+  std::vector<uint8_t> src_host(bytes);
+  for (size_t i = 0; i < bytes; ++i) src_host[i] = uint8_t((i * 37u + 11u) & 0xFFu);
+  CK(cudaMemcpy(dev_src, src_host.data(), bytes, cudaMemcpyHostToDevice));
+  std::vector<uint8_t> dst_host(bytes, 0u);
+  {
+    PagedRuntime rt(0);
+    HostTransferEngine::PageableD2hJob job;
+    job.object_id = 0;
+    job.seg_idx = 0;
+    job.dev_src = dev_src;
+    job.pageable_dst = dst_host.data();
+    job.bytes = bytes;
+    std::vector<HostTransferEngine::PageableD2hJob> jobs;
+    jobs.push_back(std::move(job));
+    rt.transfer_engine().submit_pageable_d2h_batch(0, rt.lanes().stream(FenceStream::kD2H), std::move(jobs));
+    rt.transfer_engine().drain_d2h_ring();
+    EXPECT(rt.transfer_engine().d2h_ring_bytes() > 0);
+    EXPECT(std::memcmp(dst_host.data(), src_host.data(), bytes) == 0);
+    // Intentionally leave the D2H ring warm across ~PagedRuntime().
+  }
+  EXPECT(cudaGetLastError() == cudaSuccess);
+  CK(cudaFree(dev_src));
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -9202,6 +9234,8 @@ int main() {
   run("test_prefill_warm_trim_target_wddm_pressure", test_prefill_warm_trim_target_wddm_pressure);
   run("test_r2_object_table_indexes_arena_resolve_and_sparse_host_release",
       test_r2_object_table_indexes_arena_resolve_and_sparse_host_release);
+  run("test_paged_runtime_destructor_releases_warm_d2h_ring",
+      test_paged_runtime_destructor_releases_warm_d2h_ring);
   {
     // Every pass these tests started took its fences from its fence program (step_executor.h), none refused.
     const flyx::cuda::paged::FencePlanTotals plans = flyx::cuda::paged::fence_plan_process_totals();
