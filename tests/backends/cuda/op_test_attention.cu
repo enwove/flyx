@@ -2962,6 +2962,122 @@ void flash_packed_dispatch(int hd, int nh, int nkv, bool fp8, int window, bool s
   for (void* p : std::initializer_list<void*>{dq, dsink, da, d1, P})
     if (p) CK(cudaFree(p));
 }
+
+// numerics.md K at the key tiles' edges, for k_flash_prefill's tiles of 64 keys (32 at head dim 256) and k_flash_gqa's
+// of 16 (a position a multiple of 64 starts a tile of each): a pass cut where a tile starts, one before and one past
+// it, and 15, 16, 17, 31, 32, 33 and 63 past it, gives one pass's bits, as does a pass in three (cut at a tile's start
+// and inside a later one, and off both); so do the keys a window of 64 at a time, the softmax state carried (the
+// windows every row follows marked history).  The whole pass within 3e-3 of float64 on the q and caches the kernel
+// reads.  heads 1 or 2: k_flash_prefill with a query head or two of a KV head a block (attention_flash_prefill_cfg);
+// 0: attention_flash's own choice (k_flash_gqa where G is a multiple of 4 at head dims 128 and 256).  A ring holds
+// window + 100 slots (no tile's multiple: tiles wrap inside), so rows <= 100 see all their keys.
+void flash_tiles_case(int hd, int nh, int nkv, int rows, int ctx, bool fp8, int window, bool ring, bool sinks,
+                      int heads) {
+  seed("flash tiles", hd, nh, nkv, rows, ctx, fp8 ? 1 : 0, window, ring ? 1 : 0, sinks ? 1 : 0, heads);
+  const int G = nh / nkv, qw = nh * hd, total = ctx + rows;
+  const double scale = 1.0 / std::sqrt(double(hd));
+  const char* layout = heads == 0 ? "attention_flash" : heads == 1 ? "a head a block" : "two heads a block";
+  const std::string tag = std::string(layout) + ", hd " + std::to_string(hd) + " G " + std::to_string(G) + " (" +
+                          std::to_string(nh) + " over " + std::to_string(nkv) + ") rows " + std::to_string(rows) +
+                          " ctx " + std::to_string(ctx) + (fp8 ? " fp8" : "") +
+                          (window > 0 ? " window " + std::to_string(window) : "") + (ring ? " ring" : "") +
+                          (sinks ? " sinks" : "");
+  Vec q = randv(size_t(rows) * qw), gate = randv(size_t(rows) * qw), sink = randv(size_t(nh), 2.0);
+  for (Vec* v : {&q, &gate, &sink})
+    for (double& x : *v) x = double(float(x));
+  const PackedCache cache(total, nkv, hd, fp8, ring ? window + 100 : total);
+  Vec want(size_t(rows) * qw);
+  for (int r = 0; r < rows; ++r)
+    for (int h = 0; h < nh; ++h) {
+      const int qpos = ctx + r, from = window > 0 ? std::max(0, qpos + 1 - window) : 0;
+      const double* qr = &q[(size_t(r) * nh + h) * hd];
+      double* o = &want[(size_t(r) * nh + h) * hd];
+      if (sinks)
+        ops::attend_range_sink(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale,
+                               sink[size_t(h)], o);
+      else
+        ops::attend_range(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+      for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
+    }
+  float *dq = up(q), *dgate = up(gate), *dsink = sinks ? up(sink) : nullptr;
+  float *dw = dev<float>(want.size()), *dx = dev<float>(want.size());
+  float* state = dev<float>(size_t(rows) * nh * kFlashStateFloats(hd));
+  DevParams* P = params(ctx);
+  FlashWindow fw;
+  fw.sinks = dsink;
+  fw.sliding = window;
+  fw.ring = cache.kv.ring;
+  const float sc = float(scale);
+  // rows [first, first + count) of the pass, into out's rows
+  auto run = [&](float* out, int first, int count, const FlashWindow& w) {
+    const float* qf = dq + size_t(first) * qw;
+    const float* gf = dgate + size_t(first) * qw;
+    float* of = out + size_t(first) * qw;
+    if (heads == 0) return attention_flash(qf, cache.kv, nh, nkv, hd, count, sc, P, gf, qw, of, qw, TL, first, w);
+    return attention_flash_prefill_cfg(heads, qf, cache.kv, nh, nkv, hd, count, sc, P, gf, qw, of, qw, TL, first, w);
+  };
+  if (!run(dw, 0, rows, fw)) {
+    std::printf("  FAIL flash tiles %s: refused\n", tag.c_str());
+    ++g_fail;
+  } else {
+    const Vec whole = down(dw, want.size());
+    expect("flash tiles vs float64, " + tag, whole, want, 3e-3);
+    // the rows of the first pass of each cut: about every multiple of 64 inside the pass
+    std::vector<int> cuts;
+    const int b0 = (ctx / 64 + 1) * 64;
+    for (int b = b0; b - 1 < total; b += 64)
+      for (const int d : {-1, 0, 1, 15, 16, 17, 31, 32, 33, 63})
+        if (b + d > ctx && b + d < total && std::find(cuts.begin(), cuts.end(), b + d - ctx) == cuts.end())
+          cuts.push_back(b + d - ctx);
+    int fails = 0;
+    for (const int c : cuts) {
+      CK(cudaMemset(dx, 0, want.size() * sizeof(float)));
+      run(dx, 0, c, fw);
+      run(dx, c, rows - c, fw);
+      if (!same_bits(down(dx, want.size()), whole) && !fails++)
+        std::printf("  (first differing cut: %d rows, then %d)\n", c, rows - c);
+    }
+    // in three: at a tile's start and 17 into the tile after the next, one past a tile's start and one short of the
+    // next, one short of a tile's start and halfway into its tile
+    const int three[3][2] = {{b0 - ctx, b0 + 81 - ctx}, {b0 + 1 - ctx, b0 + 63 - ctx}, {b0 - 1 - ctx, b0 + 32 - ctx}};
+    int passes3 = 0;
+    for (const auto& c : three) {
+      if (c[0] <= 0 || c[1] <= c[0] || c[1] >= rows) continue;
+      CK(cudaMemset(dx, 0, want.size() * sizeof(float)));
+      run(dx, 0, c[0], fw);
+      run(dx, c[0], c[1] - c[0], fw);
+      run(dx, c[1], rows - c[1], fw);
+      ++passes3;
+      if (!same_bits(down(dx, want.size()), whole) && !fails++)
+        std::printf("  (first differing cut: %d, %d and %d rows)\n", c[0], c[1] - c[0], rows - c[1]);
+    }
+    std::printf("  %-4s flash tiles, %zu passes in two and %d in three about the key tiles' edges %s: same bits\n",
+                fails ? "FAIL" : "ok", cuts.size(), passes3, tag.c_str());
+    g_fail += fails != 0;
+    // windows of keys, the softmax state carried from one to the next
+    CK(cudaMemset(dx, 0, want.size() * sizeof(float)));
+    int windows = 0, refused = 0;
+    for (int w0 = 0; w0 < total; w0 += kFlashWindowAlign, ++windows) {
+      FlashWindow ww = fw;
+      ww.k_lo = w0;
+      ww.k_hi = std::min(total, w0 + kFlashWindowAlign);
+      ww.state = state;
+      ww.first = w0 == 0;
+      ww.last = ww.k_hi == total;
+      ww.history = ww.k_hi <= ctx;
+      refused += !run(dx, 0, rows, ww);
+    }
+    if (refused) {
+      std::printf("  FAIL flash tiles %s: %d of %d windows of keys refused\n", tag.c_str(), refused, windows);
+      ++g_fail;
+    } else {
+      expect_same_bits("flash tiles, in " + std::to_string(windows) + " windows of keys " + tag, down(dx, want.size()),
+                       whole);
+    }
+  }
+  for (void* p : std::initializer_list<void*>{dq, dgate, dsink, dw, dx, state, P})
+    if (p) CK(cudaFree(p));
+}
 }  // namespace
 
 void test_attention_flash_packed() {
@@ -3014,6 +3130,34 @@ void test_attention_flash_packed() {
     g_fail += !refused;
     for (void* p : std::initializer_list<void*>{dq, dout, P}) CK(cudaFree(p));
   }
+}
+
+// k_flash_prefill's and k_flash_gqa's key tiles: passes cut about their edges and the keys in windows bit for bit
+// against one pass, and against float64 (flash_tiles_case)
+void test_attention_flash_tiles() {
+  std::printf("prefill attention about the key tiles' edges (numerics.md K)\n");
+  // k_flash_prefill, two query heads a block: head dim 128 (q in registers), binary16 and FP8 (staged, G 3: an odd
+  // group's last block has a head's warps with no head), head dim 256 (q in shared memory, tiles of 32; FP8 converted
+  // as it lands), sliding windows flat and over rings that wrap inside a tile, sinks, head dims 64 and 32 on FP8
+  flash_tiles_case(128, 4, 2, 100, 300, false, 0, false, false, 2);
+  flash_tiles_case(128, 6, 2, 100, 300, true, 0, false, false, 2);
+  flash_tiles_case(256, 4, 2, 100, 300, false, 0, false, false, 2);
+  flash_tiles_case(256, 6, 2, 90, 200, true, 0, false, false, 2);
+  flash_tiles_case(128, 4, 2, 100, 400, false, 200, false, false, 2);
+  flash_tiles_case(128, 4, 2, 100, 400, false, 160, true, false, 2);
+  flash_tiles_case(256, 4, 2, 100, 400, false, 100, true, true, 2);
+  flash_tiles_case(64, 16, 2, 100, 300, true, 0, false, true, 2);  // gpt-oss's G 8 over FP8, sinks
+  flash_tiles_case(32, 4, 2, 80, 70, false, 0, false, false, 2);
+  // ... a query head a block (every piece of a tile a thread loads its own at 128 threads)
+  flash_tiles_case(128, 4, 2, 100, 300, true, 0, false, false, 1);
+  flash_tiles_case(32, 4, 2, 100, 150, true, 0, false, false, 1);
+  // k_flash_gqa at head dim 128 (attention_flash's choice for G 4 and 8: Qwen3-8B's 32 over 8, Qwen3-32B's 64 over 8),
+  // binary16 and FP8, and at 256 on FP8 (G 4: Qwen3.5's 16 over 4)
+  flash_tiles_case(128, 8, 2, 100, 300, false, 0, false, false, 0);
+  flash_tiles_case(128, 8, 2, 100, 300, true, 0, false, false, 0);
+  flash_tiles_case(128, 16, 2, 70, 500, false, 0, false, false, 0);
+  flash_tiles_case(128, 16, 2, 70, 500, true, 0, false, false, 0);
+  flash_tiles_case(256, 8, 2, 100, 300, true, 0, false, false, 0);
 }
 
 }  // namespace flyx::optest
