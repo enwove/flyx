@@ -390,6 +390,12 @@ void run_shard_nemochonk() {
   test_gdp_gated_norm();
   test_gdp_prefill();
   test_gdp_chunk_extreme();
+  // the decay floor at one update: the gated delta net's kernels and its one-kernel round in both forms, and
+  // gdn_conv_prep's (float32 and bf16 rows, out16, all16)
+  test_gdn(GdnDims{2, 4, 64, 48, 4, 0, 0, 0, 1, -1.f}, 4, 1e-5);
+  test_gdn(GdnDims{4, 8, 128, 128, 4, 0, 0, 0, 1, -1.f}, 8, 1e-5);
+  for (const bool bf16_rows : {false, true})
+    test_gdn_conv_prep(GdnDims{2, 4, 128, 128, 4, 0, 0, 0, 1, -1.f}, bf16_rows);
   test_attention_mqa256();
   test_dsa_index();
   test_dsa_select();
