@@ -676,6 +676,25 @@ void Engine::rebuild_dense_cpu_fits() {
   }
 }
 
+namespace {
+// RoundCosts::reset's `narrower`: a drafter's chain round, its next narrower chain; a tree round, its drafter's widest
+// chain no wider than it (as many rows or fewer, and no tree to draft); -1 for plain decoding and where there is none.
+std::vector<int> narrower_rounds(const plan::Plans& p) {
+  std::vector<int> narrower(p.widths.size(), -1);
+  for (size_t i = 0; i < p.widths.size(); ++i) {
+    const int d = p.drafters[i];
+    if (d < 0) continue;
+    const bool tree = p.drafter_trees[i];
+    for (size_t j = 0; j < p.widths.size(); ++j)
+      if (p.drafters[j] == d && !p.drafter_trees[j] &&
+          (tree ? p.widths[j] <= p.widths[i] : p.widths[j] < p.widths[i]) &&
+          (narrower[i] < 0 || p.widths[j] > p.widths[size_t(narrower[i])]))
+        narrower[i] = int(j);
+  }
+  return narrower;
+}
+}  // namespace
+
 bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                       std::string* err) {
   (void)err;
@@ -764,16 +783,10 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   }
 
   costs_chosen_ = plans_.widths.size() > 1 || !plans_.given.empty();
-  std::vector<int> narrower(n_plans, -1), lookup_narrower(lookup_ms_.size(), -1);
-  for (size_t i = 0; i < n_plans; ++i) {
-    const int d = plans_.drafters[i];
-    if (d < 0 || plans_.drafter_trees[i]) continue;
-    for (size_t j = 0; j < n_plans; ++j)
-      if (plans_.drafters[j] == d && !plans_.drafter_trees[j] && plans_.widths[j] < plans_.widths[i] &&
-          (narrower[i] < 0 || plans_.widths[j] > plans_.widths[size_t(narrower[i])]))
-        narrower[i] = int(j);
-  }
-  // Ensure strict monotonic prior along each drafter chain before handing to RoundCosts (online observe() refines).
+  const std::vector<int> narrower = narrower_rounds(plans_);
+  std::vector<int> lookup_narrower(lookup_ms_.size(), -1);
+  // Ensure strict monotonic prior along each drafter chain (a tree above its chain) before handing to RoundCosts
+  // (online observe() refines).
   for (size_t i = 0; i < n_plans; ++i) {
     if (narrower[i] >= 0 && round_ms_[i] <= round_ms_[size_t(narrower[i])]) {
       round_ms_[i] = round_ms_[size_t(narrower[i])] + 0.05;
@@ -847,17 +860,11 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
   // where they choose (one plan and no lookup: nothing timed, nothing to learn).  A drafter's wider chain costs no
-  // less than its next narrower one; so does a lookup round of more drafts (given_widths ascend).
+  // less than its next narrower one, a tree no less than its drafter's widest chain no wider than it; so does a lookup
+  // round of more drafts (given_widths ascend).
   costs_chosen_ = plans_.widths.size() > 1 || !plans_.given.empty();
-  std::vector<int> narrower(plans_.widths.size(), -1), lookup_narrower(lookup_ms_.size(), -1);
-  for (size_t i = 0; i < plans_.widths.size(); ++i) {
-    const int d = plans_.drafters[i];
-    if (d < 0 || plans_.drafter_trees[i]) continue;
-    for (size_t j = 0; j < plans_.widths.size(); ++j)
-      if (plans_.drafters[j] == d && !plans_.drafter_trees[j] && plans_.widths[j] < plans_.widths[i] &&
-          (narrower[i] < 0 || plans_.widths[j] > plans_.widths[size_t(narrower[i])]))
-        narrower[i] = int(j);
-  }
+  const std::vector<int> narrower = narrower_rounds(plans_);
+  std::vector<int> lookup_narrower(lookup_ms_.size(), -1);
   for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
   round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
   lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);

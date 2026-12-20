@@ -46,9 +46,9 @@ double RoundCosts::x_of(int context) const { return std::max(0, context - at_) /
 // The line minimizing kPriorRounds (a - a0)^2 + kSlopeRounds (b - b0)^2 + the observations' kept squared errors, its
 // slope no less than 0 (a round reads no fewer keys at a longer context) and its cost at `at` no less than kFloor
 // times the load's: one line across a knee (the GPU's part of the K/V, auto's switch) would otherwise tilt down to
-// nothing at short contexts, and the clip keep their rounds there from bringing it back.  At x.
-double RoundCosts::fit(const Line& l, double x, double scale) {
-  if (!(l.a0 > 0)) return 0.0;  // untimed and not read yet (priced() gives it a price)
+// nothing at short contexts, and the clip keep their rounds there from bringing it back.  Its cost at `at` and slope.
+RoundCosts::Fitted RoundCosts::fit_line(const Line& l, double scale) {
+  if (!(l.a0 > 0)) return {};  // untimed and not read yet (priced() gives it a price)
   const double a0 = scale * l.a0, b0 = scale * l.b0;
   const double p = kPriorRounds, q = kSlopeRounds;
   const double m11 = p + l.s1, m12 = l.sx, m22 = q + l.sxx;
@@ -61,11 +61,12 @@ double RoundCosts::fit(const Line& l, double x, double scale) {
   if (b > 0.0) {
     if (const double least = kFloor * a0; a < least) a = least, b = std::max(0.0, (r2 - m12 * least) / m22);
   }
-  return a + b * x;
+  return {a, b};
 }
 
-// A wider round of a drafter's chain verifies more drafts than the next narrower one: it costs no less, and at least
-// what the load timed between the two more.  An adaptive round that stopped early teaches the narrower round only;
+// A wider round of a drafter's chain verifies more drafts than the next narrower one, and a tree as many rows as its
+// drafter's widest chain no wider than it, its tree drafted beside: it costs no less, and at least what the load timed
+// between the two more.  An adaptive round that stopped early teaches the narrower round only;
 // without this a wider one kept its short context's cost and was chosen at a long context where neither pays.
 // The narrower round's price against its load's line says how far the load's start is off on this machine: below it
 // (scale = its price / its load's line, the narrower's own narrower's scale carried along the chain), the wider
@@ -108,9 +109,12 @@ void RoundCosts::observe(size_t round, int context, double ms) {
   l.sxy = kKeep * l.sxy + x * y;
 }
 
-void RoundCosts::clear_observations() {
+void RoundCosts::layout_changed() {
   std::lock_guard<std::mutex> lock(mu_);
-  for (Line& l : lines_) l.s1 = l.sx = l.sxx = l.sy = l.sxy = 0.0;
+  for (Line& l : lines_) {
+    if (l.s1 > 0 && l.a0 > 0) l.b0 = fit_line(l).b;  // the cost per token the clock measured: the load's from here
+    l.s1 = l.sx = l.sxx = l.sy = l.sxy = 0.0;
+  }
 }
 
 }  // namespace flyx

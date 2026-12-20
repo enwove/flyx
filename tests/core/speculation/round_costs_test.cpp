@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // RoundCosts (core/speculation/round_costs.h): what a round costs at a context, the load's timings first, then the
 // rounds read; and the controller choosing by it: a drafter's rounds that grow dear at a long context give way to
-// plain decoding there, and win again at a short one.  No model.
+// plain decoding there, and win again at a short one; a tree priced from its chain and kept dear across layout changes
+// where the clock found it so.  No model.
 #include <cmath>
 #include <string>
 #include <vector>
@@ -222,7 +223,10 @@ void the_controller_probes_a_wider_chain() {
   check(again == 0, "  read at 40 ms and accepting nothing: not tried again (" + std::to_string(again) + ")");
 }
 
-void clear_observations_resets_stale_layout_costs() {
+// A layout change (an expert rebalance) forgets what the rounds read: the controller reads them again (learned() false)
+// and a short context's cost is the load's again; at the long context they were read, each keeps the cost per token
+// they measured, a prior that locks nothing out (faster rounds after the change are learned in a few readings).
+void a_layout_change_keeps_the_context_growth() {
   RoundCosts c;
   const std::vector<int> narrower = {-1, -1, 1, 2};
   c.reset({7.0, 8.5, 9.5, 10.5}, nullptr, 64, &narrower);
@@ -232,12 +236,91 @@ void clear_observations_resets_stale_layout_costs() {
   }
   check(c.learned(2) && c.learned(3), "pre-rebalance observations marked learned");
   check(c.cost(2, 32768) > 10.5 && c.cost(3, 32768) > 12.0, "pre-rebalance costs reflect slow layout");
-  c.clear_observations();
-  check(!c.learned(2) && !c.learned(3), "clear_observations forgets learned flags after layout rebalance");
-  check(std::abs(c.cost(2, 32768) - 9.5) < 1e-6 && std::abs(c.cost(3, 32768) - 10.5) < 1e-6,
-        "clear_observations restores clean load priors and narrower links");
+  const double two = c.cost(2, 32768), three = c.cost(3, 32768);
+  c.layout_changed();
+  check(!c.learned(2) && !c.learned(3), "a layout change forgets learned flags (the rounds are read again)");
+  check(std::abs(c.cost(2, 64) - 9.5) < 1e-6 && std::abs(c.cost(3, 64) - 10.5) < 1e-6,
+        "  at a short context the load's costs again (" + ms(c.cost(2, 64)) + ", " + ms(c.cost(3, 64)) + ")");
+  check(near(c.cost(2, 32768), two, 0.03) && near(c.cost(3, 32768), three, 0.03),
+        "  at 32768 tokens the context growth they measured (" + ms(c.cost(2, 32768)) + " of " + ms(two) + ", " +
+            ms(c.cost(3, 32768)) + " of " + ms(three) + "), not the load's flat 9.5 and 10.5");
   for (int i = 0; i < 10; ++i) c.observe(2, 32768, 10.4);
-  check(c.learned(2) && c.cost(2, 32768) < 10.5, "post-rebalance fast cost learned cleanly");
+  check(c.learned(2) && c.cost(2, 32768) < 10.5,
+        "  post-rebalance fast cost learned in a few readings (" + ms(c.cost(2, 32768)) + ")");
+}
+
+// A tree verifies as many rows as its drafter's widest chain no wider than it and drafts its tree beside: linked to it
+// (narrower), a tree no round has read costs no less than that chain where the chain grew dear with the context, the
+// load's difference between the two above it; read, its own cost.
+void a_tree_costs_no_less_than_its_chain() {
+  RoundCosts c;
+  const std::vector<int> narrower = {-1, -1, 1};  // plain decoding, the chain of 7, the tree of 15 (its chain: of 7)
+  c.reset({20.0, 30.0, 33.0}, nullptr, 64, &narrower);
+  for (int k = 0; k < 20; ++k) c.observe(1, 12000, 40.0);
+  check(c.cost(2, 12000) >= c.cost(1, 12000) + 3.0 - 1e-9 && !c.learned(2),
+        "a tree no round read, its chain of 7 read at 40 ms at 12000 tokens: no less than the chain and the load's 3 ms "
+        "more (" + ms(c.cost(2, 12000)) + ")");
+  check(near(c.cost(2, 64), 33.0, 0.02), "  at a short context about the load's (" + ms(c.cost(2, 64)) + ")");
+  for (int k = 0; k < 2; ++k) c.observe(2, 12000, 62.0);
+  check(near(c.cost(2, 12000), 62.0, 0.08), "  read at 62 ms: its own cost (" + ms(c.cost(2, 12000)) + ")");
+}
+
+// Wave 86b's 12K prompt: a drafter's tree of 15 the load priced at 33 ms (its chain of 7 at 30, plain decoding at 20)
+// takes 62 ms a round at 12000 tokens, its chain 40 and plain decoding 25; the chain accepts 3 drafts a round, the tree
+// 3 down its trunk and one branch token more (5 tokens in 62 ms against the chain's 4 in 40).  The layout changes every
+// 24 rounds (a mid-decode publish), and the first round after it, and each plan's first launch after it (a CUDA graph's
+// capture), tell no cost (Generation::read).  The tree gives way to the chain after its first readings and stays out
+// across the layout changes but for its probes (kTreeProbe), the throughput the chain's; at a short context, where it
+// costs what the load timed, the tree drafts again.
+void a_slow_tree_gives_way() {
+  const std::vector<int> widths = {0, 7, 15}, drafters = {-1, 0, 0}, trunks = {0, 0, 7}, narrower = {-1, -1, 1};
+  const std::vector<double> load = {20.0, 30.0, 33.0}, took = {25.0, 40.0, 62.0};
+  RoundCosts costs;
+  costs.reset(load, nullptr, 64, &narrower);
+  SpecController spec;
+  spec.reset(&widths, &drafters, &load, &trunks, nullptr, 0, nullptr, &costs);
+  int ctx = 12000, trees = 0, trees_late = 0;
+  double tokens = 0, spent = 0;
+  std::vector<bool> captured(widths.size(), true);
+  bool after_change = false;
+  constexpr int kRounds = 256, kChangeEvery = 24;
+  for (int k = 0; k < kRounds; ++k) {
+    if (k > 0 && k % kChangeEvery == 0) {
+      costs.layout_changed();
+      captured.assign(widths.size(), false);
+      after_change = true;
+    }
+    const int r = spec.choose(ctx);
+    const size_t i = size_t(r);
+    int got = 1;
+    if (r == 1) {
+      spec.observe(i, 3);
+      got = 4;
+    }
+    if (r == 2) {
+      spec.observe(i, 4, 3, 7);
+      got = 5;
+    }
+    const bool timed = !after_change && captured[i];
+    if (timed) costs.observe(i, ctx, took[i]);
+    after_change = false;
+    captured[i] = true;
+    trees += r == 2;
+    trees_late += r == 2 && k >= 16;
+    tokens += got;
+    spent += took[i];
+    ctx += got;
+  }
+  const double rate = tokens / spent, chain_rate = 4.0 / 40.0;
+  check(trees_late <= kRounds / SpecController::kTreeProbe + 2,
+        "a tree read at 62 ms against its chain's 40: after its first readings only its probes, across " +
+            std::to_string(kRounds / kChangeEvery) + " layout changes (" + std::to_string(trees_late) + " tree rounds of " +
+            std::to_string(kRounds - 16) + ", " + std::to_string(trees) + " in all)");
+  check(trees >= 2, "  the tree still probed now and then (" + std::to_string(trees) + " rounds)");
+  check(rate >= 0.99 * chain_rate, "  the throughput the chain's: " + std::to_string(rate) + " tokens a ms against " +
+                                       std::to_string(chain_rate));
+  check(spec.preview(100) == 2, "  at a short context, where the tree costs the load's 33 ms, the tree (" +
+                                    ms(spec.cost(2, 100)) + " against the chain's " + ms(spec.cost(1, 100)) + ")");
 }
 
 }  // namespace
@@ -255,6 +338,8 @@ int main() {
   heat_convergence_tracks_faster_wider_round();
   an_unread_wider_round_scales_down();
   the_controller_probes_a_wider_chain();
-  clear_observations_resets_stale_layout_costs();
+  a_layout_change_keeps_the_context_growth();
+  a_tree_costs_no_less_than_its_chain();
+  a_slow_tree_gives_way();
   return flyx::test::finish("round_costs_test");
 }

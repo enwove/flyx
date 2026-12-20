@@ -1441,11 +1441,13 @@ bool Generation::ensure_decode_home(std::string* err) {
   }
   if (!prep.allocated.already_active) {
     // A real layout publish (e.g. mid-decode expert rebalance) stalled the stream and invalidated CUDA graphs; never
-    // bill the next round across it, and drop stale pre-rebalance observations so every width re-measures cleanly.
+    // bill the next round across it, and drop stale pre-rebalance observations so every width re-measures cleanly,
+    // each keeping the context growth its rounds measured (RoundCosts::layout_changed): a tree read slow at a long
+    // context is not priced at its short-context load again.
     read_ms_ = 0;
     if (e_->generations() <= 1 && result_.usage.rounds > 0) {
-      if (RoundCosts* costs = e_->round_costs()) costs->clear_observations();
-      if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->clear_observations();
+      if (RoundCosts* costs = e_->round_costs()) costs->layout_changed();
+      if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->layout_changed();
       s_->rounds().clear_stopper_costs();
     }
   }

@@ -572,6 +572,59 @@ int main() {
           "a static trunk: its rounds' account whether the trunk is told or not");
   }
 
+  // A tree slower at a long context than the load priced it: the drafter's chain of 7 and its tree of 15 priced at 30
+  // and 33 ms at load (64 tokens); from 12000 tokens on the chain's rounds take 40 ms and give 4 tokens, the tree's
+  // take 62 ms and give 5.  The engine's costs (RoundCosts, the tree priced from its chain: narrower) learn each timed
+  // round as generation does (RoundChoice::measures_fixed_cost); every 24 rounds a publish changes the layout
+  // (RoundCosts::layout_changed), and the round after it and each plan's first launch after it go untimed (the
+  // clock's read, the graph's capture).  The tree gives way to the chain within its first readings, and runs only its
+  // probes (one in SpecController::kTreeProbe drafter rounds) after, whatever the publishes.
+  {
+    const std::vector<int> widths = {0, 7, 15}, drafters = {-1, 0, 0}, trunks = {0, 0, 7}, narrower = {-1, -1, 1};
+    const std::vector<double> load = {20.0, 30.0, 33.0}, took = {25.0, 40.0, 62.0};
+    RoundCosts engine;
+    engine.reset(load, nullptr, 64, &narrower);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &load, nullptr, &trunks, nullptr, nullptr, nullptr, 64, nullptr, &engine);
+    c.begin(false);
+    std::vector<int32_t> text = range(1, 12000);
+    std::vector<bool> captured(widths.size(), true);
+    bool after_change = false;
+    int trees = 0, trees_late = 0;
+    double tokens = 0, spent = 0;
+    constexpr int kRounds = 256, kChangeEvery = 24, kFirstReadings = 16;
+    for (int k = 0; k < kRounds; ++k) {
+      if (k > 0 && k % kChangeEvery == 0) {
+        engine.layout_changed();
+        captured.assign(widths.size(), false);
+        after_change = true;
+      }
+      const RoundChoice r = c.next(text, 0);
+      const bool tree = trunks[r.index] > 0;
+      const int accepted = r.drafter < 0 ? 0 : tree ? 4 : 3;  // a tree: its trunk's 3 and a branch's token
+      const int ran_at = int(text.size());
+      for (int t = 0; t <= accepted; ++t) text.push_back(7);
+      const bool timed = !after_change && captured[r.index];
+      after_change = false;
+      captured[r.index] = true;
+      if (timed) engine.observe(r.index, ran_at, took[r.index]);
+      c.result(r, true, accepted, text, 0, true, tree ? 3 : 0, -1, nullptr, nullptr, timed ? took[r.index] : 0.0, timed,
+               tree ? trunks[r.index] : -1);
+      trees += tree;
+      trees_late += tree && k >= kFirstReadings;
+      tokens += accepted + 1;
+      spent += took[r.index];
+    }
+    check(trees_late <= kRounds / SpecController::kTreeProbe + 2 && trees >= 2,
+          "a tree read at 62 ms at 12K against its chain's 40 (33 and 30 at load): after its first readings only its "
+          "probes, across " +
+              std::to_string(kRounds / kChangeEvery) + " layout changes (" + std::to_string(trees_late) +
+              " tree rounds of " + std::to_string(kRounds - kFirstReadings) + ", " + std::to_string(trees) +
+              " in all)");
+    check(tokens / spent >= 0.99 * (4.0 / 40.0),
+          "  the throughput the chain's (" + std::to_string(tokens / spent) + " tokens a ms against 0.1)");
+  }
+
   // Lookup: the last tokens occurred before, so a round verifies what
   // followed them there, and such a round runs alone.
   std::vector<int32_t> text = passage;
