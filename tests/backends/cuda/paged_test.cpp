@@ -8508,30 +8508,48 @@ void test_hybrid_pool_quiesce_sleeps_immediately() {
   using flyx::cuda::HybridPool;
 
   // HybridPool::quiesce() clears awake_until_ immediately so workers enter CV wait instead of spinning kAwakeMs,
-  // and wake() while paused keeps workers asleep.
+  // and wake() while paused keeps workers asleep.  The awake window is read exactly; what the workers do is polled,
+  // to deadlines only a stuck worker misses: under ctest -j a worker can be kept off a core for longer than a fixed
+  // 25 ms or kAwakeMs, and a wait also ends every 200 ms and starts again (all_sleeping() false for a moment).
   HybridPool pool(3, flyx::cuda::CpuIsa::scalar);
-  auto wait_sleeping = [&](bool want, int limit_ms) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
-    while (pool.all_sleeping() != want && std::chrono::steady_clock::now() < deadline) {
+  auto wait_sleeping = [&](bool want) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+      if (pool.all_sleeping() == want) return true;
+      if (std::chrono::steady_clock::now() >= deadline) return false;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return pool.all_sleeping() == want;
   };
-  EXPECT(wait_sleeping(true, 200));
-  pool.wake();
-  EXPECT(wait_sleeping(false, 200));
+  // A launch wakes them: launches kAwakeMs apart until a worker is seen out of its wait.  One launch alone can pass
+  // unseen: a worker kept off a core until its window has closed again goes back to waiting.
+  auto wake_until_awake = [&] {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+      pool.wake();
+      if (pool.awake_until_for_test() == 0) return false;  // the launch opened no window
+      const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(HybridPool::kAwakeMs);
+      while (std::chrono::steady_clock::now() < next) {
+        if (!pool.all_sleeping()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+    }
+  };
+  EXPECT(wait_sleeping(true));
+  EXPECT(wake_until_awake());
   pool.quiesce();
   EXPECT(pool.paused());
-  EXPECT(wait_sleeping(true, 25));  // much faster than kAwakeMs (50 ms)
+  EXPECT(pool.awake_until_for_test() == 0);  // at once: no worker spins out kAwakeMs (50 ms)
+  EXPECT(wait_sleeping(true));
   pool.wake();
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  EXPECT(pool.all_sleeping());
+  EXPECT(pool.awake_until_for_test() == 0);  // paused: the launch opens no window
+  EXPECT(wait_sleeping(true));
   pool.resume();
   EXPECT(!pool.paused());
-  pool.wake();
-  EXPECT(wait_sleeping(false, 200));
+  EXPECT(wake_until_awake());
   pool.quiesce();
-  EXPECT(wait_sleeping(true, 25));
+  EXPECT(pool.awake_until_for_test() == 0);
+  EXPECT(wait_sleeping(true));
 }
 
 void test_object_va_slab_suballoc_and_grow_coalescing() {
