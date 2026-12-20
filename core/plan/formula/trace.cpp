@@ -527,10 +527,12 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& p, const WalkOptions&
   }
   if (opt.vmm && !w.steps.empty()) {
     auto& vm = *opt.vmm;
+    const auto initial = w.steps.front().vmm_mapped_granules;
     vmm(w.steps.front(), weights + w.stream_arena_bytes, true, vm);
     for (auto& o : m.objects)
       if (p.keep[o.id] == Keep::resident && !(opt.pack_resident_weights_in_pool && is_weight_object_kind(o.kind)))
         vmm(w.steps.front(), is_weight_object_kind(o.kind) ? o.bytes : bytes(active[o.id]), true, vm);
+    w.published_granules = w.steps.front().vmm_mapped_granules - initial;
     if (!cfg.include_workspace) {
       uint64_t mapped = 0;
       for (size_t t = 0; t < w.steps.size(); ++t) {

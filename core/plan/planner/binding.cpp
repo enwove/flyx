@@ -1,14 +1,57 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-#include "core/plan/planner/binding.h"
+#include "core/plan/planner/planner.h"
 
 #include "nlohmann/json.hpp"
-#include <set>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 namespace flyx::plan {
 using namespace interfaces;
+ManifestRequest manifest_request(const WorkBatch& w, const Shape& s, const BoundModelTree* tree, int64_t end,
+                                 bool indexed) {
+  ManifestRequest r;
+  r.phase = w.manifest_phase();
+  const bool atomic = r.phase == ManifestPhase::decode;
+  r.rows = r.pass_rows = s.pass_rows > 0 ? std::min(s.rows, s.pass_rows) : s.rows;
+  r.order = s.order;
+  r.sub_rows = s.order == ManifestOrder::layer_by_layer && s.sub_rows < r.rows ? s.sub_rows : 0;
+  r.session_id = w.session_id;
+  r.round_rows = atomic ? w.program_rows() : 1;
+  r.speculation = w.speculation;
+  r.kv_fp8 = w.kv_fp8;
+  r.kv_draft = w.kv_draft;
+  r.kv_indexed = indexed;
+  r.expert_group = w.expert_group_size > 0 ? w.expert_group_size : 8;
+  if (tree) r.kv_geometry = tree->session.kv_geometry;
+  r.context = std::max({w.max_ctx, w.post_ctx(), end});
+  r.pos_begin = atomic ? std::max<int64_t>(0, w.decode_bucket_end(end, r.context) - r.round_rows)
+                       : std::max<int64_t>(0, w.pos_begin);
+  return r;
+}
+AccessRules access_rules(const ManifestRequest& mr, const PlanRequest& r) {
+  using enum ObjectKind;
+  using A = AccessRules;
+  AccessRules paths;
+  paths.position = mr.pos_begin;
+  // Execution binds activation rows and feature taps in its own buffers.
+  // Neither can be selected for host spill by the placement search.
+  paths.stream &= ~(A::bit(row_result) | A::bit(feature_tap));
+  if (mr.phase == ManifestPhase::decode) {
+    // Captured graphs need stable addresses. Only the dense ring can supply
+    // streamed weights, and only indexed KV has a pageable gather.
+    paths.rows = mr.round_rows;
+    paths.position = r.work.post_ctx();
+    paths.stage_rows = std::max(mr.round_rows, r.work.widest_round_rows);
+    paths.stream = r.state.decode_streamed_weights ? A::bit(dense_weights) : 0;
+    paths.map = A::bit(kv_exact) | A::bit(kv_draft);
+    paths.pageable_map = A::bit(expert_group) | (mr.kv_indexed ? A::bit(kv_exact) : 0);
+    paths.host_compute = A::bit(expert_group) | A::bit(dense_weights);
+  }
+  for (auto k : {dense_weights, head_weights, embed_weights, expert_group, drafter_weights}) paths.map |= A::bit(k);
+  return paths;
+}
 namespace {
 using Json = nlohmann::json;
 constexpr const char* kinds[] = {"dense_weights", "expert_group", "embed_weights",   "head_weights", "drafter_weights",
@@ -43,9 +86,7 @@ int number(const Json& j, const char* k, int def, int low = 0) {
 const char* hand_plan_object_kind_name(ObjectKind k) {
   return size_t(k) < std::size(kinds) ? kinds[int(k)] : "unknown";
 }
-const char* hand_plan_ownership_name(OwnershipPolicy p) {
-  return owners[int(p)];
-}
+const char* hand_plan_ownership_name(OwnershipPolicy p) { return owners[int(p)]; }
 bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* err) {
   try {
     auto j = Json::parse(text);
@@ -219,7 +260,7 @@ bool hand_plan_rules_from_walk(const ResourceManifest& m, const WalkPlan& w, Han
   // rule goes first so an explicit layer or visit can override it.
   using Decision = std::tuple<ObjectKind, int, Keep, bool, bool, bool>;
   std::map<std::pair<Decision, int>, std::set<int>> parts;
-  std::map<std::pair<ObjectKind, int>, Decision> unqualified;
+  std::map<std::pair<ObjectKind, int>, std::pair<Decision, std::string>> unqualified;
   for (auto& o : m.objects) {
     size_t i = o.id;
     if (i >= w.keep.size()) return fail(err, "invalid object");
@@ -238,8 +279,10 @@ bool hand_plan_rules_from_walk(const ResourceManifest& m, const WalkPlan& w, Han
     Decision d{o.kind, scope, k, pg, single, hold};
     auto key = std::pair{o.kind, o.part};
     if (!scope) {
-      auto [it, inserted] = unqualified.emplace(key, d);
-      if (!inserted && it->second != d) return fail(err, o.name + " no selector tells them apart");
+      auto [it, inserted] = unqualified.try_emplace(key, d, o.name);
+      if (!inserted && it->second.first != d)
+        return fail(err, it->second.second + " and " + o.name +
+                             " cannot be written as a plan file: no selector tells them apart");
     }
     parts[{d, o.part}].insert(o.owner.index);
   }
@@ -247,9 +290,12 @@ bool hand_plan_rules_from_walk(const ResourceManifest& m, const WalkPlan& w, Han
   for (auto& [selector, ids] : parts) {
     auto& [d, part] = selector;
     auto [kind, scope, keep, pg, single, hold] = d;
-    if (keep == p->default_keep && !pg && !single && !hold &&
-        !(scope && unqualified.contains({kind, part}) && unqualified.at({kind, part}) != d))
+    const auto fallback = unqualified.find({kind, part});
+    if (scope && fallback != unqualified.end()) {
+      if (fallback->second.first == Decision{kind, 0, keep, pg, single, hold}) continue;
+    } else if (keep == p->default_keep && !pg && !single && !hold) {
       continue;
+    }
     rules[{d, ids}].push_back(part);
   }
   for (auto& [key, indices] : rules) {
@@ -262,12 +308,22 @@ bool hand_plan_rules_from_walk(const ResourceManifest& m, const WalkPlan& w, Han
     r.parts = std::move(indices);
     if ((r.has_layers = scope == 1)) r.layers.assign(ids.begin(), ids.end());
     if ((r.has_visits = scope == 2)) r.visits.assign(ids.begin(), ids.end());
-    r.has_host = pg;
-    r.host = HostTier::pageable;
-    r.has_hold_between_uses = hold;
+    // A scoped rule must also clear any flag set by the broader parts rule.
+    bool override_host = false, override_owner = false, override_hold = false;
+    if (scope) {
+      for (int part : r.parts)
+        if (auto it = unqualified.find({kind, part}); it != unqualified.end()) {
+          override_host |= std::get<3>(it->second.first);
+          override_owner |= std::get<4>(it->second.first);
+          override_hold |= std::get<5>(it->second.first);
+        }
+    }
+    r.has_host = pg || override_host;
+    r.host = pg ? HostTier::pageable : HostTier::pinned;
+    r.has_hold_between_uses = hold || override_hold;
     r.hold_between_uses = hold;
-    r.has_ownership = single;
-    r.ownership = OwnershipPolicy::single_copy;
+    r.has_ownership = single || override_owner;
+    r.ownership = single ? OwnershipPolicy::single_copy : OwnershipPolicy::keep_host_for_streaming;
   }
   return true;
 }
@@ -339,9 +395,7 @@ bool check_hand_plan_fit(const WalkResult& w, const ResourceManifest& m, const L
 
 namespace flyx::plan {
 namespace {
-void mix(uint64_t& v, uint64_t x) {
-  v ^= x + 0x9e3779b97f4a7c15ULL + (v << 6) + (v >> 2);
-}
+void mix(uint64_t& v, uint64_t x) { v ^= x + 0x9e3779b97f4a7c15ULL + (v << 6) + (v >> 2); }
 template <class T>
 void digest(uint64_t& v, const std::vector<T>& list) {
   mix(v, list.size());

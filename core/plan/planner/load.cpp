@@ -225,8 +225,8 @@ RebalanceEval evaluate_mid_decode_rebalance(const std::vector<LayerResidency2D>&
   e.new_hit_rate = double(next) / total;
   e.transfer_ms = hw.price_transition_ms(tr);
   e.swap_cost_ms = e.transfer_ms + overhead;
-  auto price = price_decode_round({&m, &candidate.walk_plan, &candidate.object_locations, estimate, &sampled, &hw},
-                                  candidate.manifest_req.round_rows, ctx);
+  auto price = price_rows({&m, &candidate.walk_plan, &candidate.object_locations, estimate, &sampled, &hw},
+                          candidate.manifest_req.round_rows, ctx);
   e.validated_ms = price.ms;
   e.saving_per_round_ms = (e.new_hit_rate - e.cur_hit_rate) * price.cold_ms / std::max(1e-8, 1 - e.new_hit_rate);
   e.worth_swapping =

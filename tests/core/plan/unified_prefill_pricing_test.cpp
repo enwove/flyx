@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Planner::plan prices every prefill entry (a solved shape, stay at decode layout, a manual plan) by its quote over the
 // passes its work really runs (OFFLOAD_REFACTOR R5, prefill_pricing.h).  Pure CPU, a synthetic two-layer MoE:
-//   * the returned price equals an independent PrefillPricing quote built the way each pass is bound (the split of the
+//   * the returned price equals an independent PassPricing quote built the way each pass is bound (the split of the
 //     plan's shape, each pass manifest at its absolute position and rows, the allocator's walk source, decode layout as the
 //     decode layout resumed): a continuation with a checkpoint cut and a tail no pass width divides, and a plain
 //     request without split inputs, split from its rows alone; the passes are fenced (times add, peaks are the max);
@@ -12,7 +12,7 @@
 //   * a one-pass work prices on the manifest its entry built (no second build), the winner keeps its own walk;
 //   * the wide cache keys the host-tier facts, and a hit checks every pass shape's budget, not the first pass's alone;
 //   * seq_limits: plan() reads none (the runtime freezes them before a solve); a split needing limits nobody froze is
-//     priced as PrefillPassLimits{} and never cached, frozen limits are cached;
+//     priced as PassLimits{} and never cached, frozen limits are cached;
 //   * a manual and a stay-at-home plan carry their manifest and request; a manual plan's rules still complete its
 //     residents' moves_off by key on a pass manifest when it carries one;
 //   * SearchPolicy: supplied pull/stage domains are the solver's joint search (explicit d1 vs d1+d2, the
@@ -26,6 +26,7 @@
 //     context included) is not rebuilt when the shape is priced again (search, then probe): the probe still
 //     really searches and prices every pass, a pass at another position never takes its manifest, and the
 //     short-tail winner/loser prices are preserved exactly.
+#include "tests/common/row_request.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -206,7 +207,7 @@ struct Rig {
     };
     req.estimate_step_work = work;
     req.state.budgets = ample();
-    req.state.max_prefill_rows = 2048;
+    req.state.max_pass_rows = 2048;
     req.state.min_shape_rows = 512;
     req.work.rows = rows;
     req.work.pos_begin = pos;
@@ -223,38 +224,38 @@ struct Rig {
   }
 };
 
-PrefillPassInputs inputs_of(const PlanRequest& req) {
-  if (req.work.prefill_passes) return *req.work.prefill_passes;
-  PrefillPassInputs in;
+PassInputs inputs_of(const PlanRequest& req) {
+  if (req.work.passes) return *req.work.passes;
+  PassInputs in;
   in.begin = std::max<int64_t>(req.work.pos_begin, 0);
   in.end = in.begin + req.work.rows;
   return in;
 }
 
-std::optional<PrefillPassSplit> split_of(const PlanRequest& req, const Shape& shape) {
-  PrefillPassSplit s;
+std::optional<PassSplit> split_of(const PlanRequest& req, const Shape& shape) {
+  PassSplit s;
   std::string err;
-  // plan()'s contract: no seq_limits reader, PrefillPassLimits{} where a pass needs limits the inputs did not freeze.
-  const PrefillPassLimitsReader unfrozen = [] { return PrefillPassLimits{}; };
-  if (PrefillPassSplit::make(inputs_of(req), shape, unfrozen, &s, &err) != PrefillSplitStatus::ok) {
+  // plan()'s contract: no seq_limits reader, PassLimits{} where a pass needs limits the inputs did not freeze.
+  const PassLimitsReader unfrozen = [] { return PassLimits{}; };
+  if (PassSplit::make(inputs_of(req), shape, unfrozen, &s, &err) != SplitStatus::ok) {
     std::printf("  split refused: %s\n", err.c_str());
     return std::nullopt;
   }
   return s;
 }
 
-std::vector<PrefillPass> passes_of(const PrefillPassSplit& s) {
-  std::vector<PrefillPass> out;
-  PrefillPassCursor c = s.start();
-  PrefillPass p;
+std::vector<RowPass> passes_of(const PassSplit& s) {
+  std::vector<RowPass> out;
+  PassCursor c = s.start();
+  RowPass p;
   while (s.next(&c, &p)) out.push_back(p);
   return out;
 }
 
 // A pass's manifest as the bind builds it: the first pass, unless narrowed, is bound with the whole work (the plan's
 // order and sub-batch, context to the work's end: UnifiedExecutionLoop::prepare_step, PlanAllocator's request), any
-// other as its own work (project_prefill_pass + prepare_with_plan: its own shape, context to its own end).
-ManifestRequest bind_request(const PlanRequest& req, const Shape& shape, const PrefillPass& p) {
+// other as its own work (project_pass + prepare_with_plan: its own shape, context to its own end).
+ManifestRequest bind_request(const PlanRequest& req, const Shape& shape, const RowPass& p) {
   const int64_t work_end = std::max<int64_t>(req.work.pos_begin, 0) + req.work.rows;
   const bool whole_first = p.index == 0 && !p.narrowed;
   ManifestRequest mr;
@@ -301,10 +302,10 @@ bool weight_kind(ObjectKind k) {
 // decode layout resumed, and every weight's source unknown (the request binds no layout).
 struct Reference {
   Plan decode_plan;
-  PrefillPassSplit split;
-  std::vector<PrefillPass> passes;
+  PassSplit split;
+  std::vector<RowPass> passes;
   std::vector<std::shared_ptr<const ResourceManifest>> manifests;
-  PrefillQuote quote;
+  PlanQuote quote;
   bool ok = false;
 };
 
@@ -313,21 +314,21 @@ Reference reference_quote(const PlanRequest& req0, const Plan& p) {
   PlanRequest req = req0;
   req.build_manifest = model_manifest;
   Planner other;
-  r.decode_plan = other.plan(req, flyx::plan::Planner::Capacity{req.work.post_ctx()});
+  r.decode_plan = other.plan(flyx::test::row_at(req, req.work.post_ctx()));
   if (!r.decode_plan.ok) {
     std::printf("  reference decode layout: %s\n", r.decode_plan.error.c_str());
     return r;
   }
-  const std::optional<PrefillPassSplit> s = split_of(req, p.shape);
+  const std::optional<PassSplit> s = split_of(req, p.shape);
   if (!s) return r;
   r.split = *s;
   r.passes = passes_of(r.split);
-  for (const PrefillPass& pp : r.passes) {
+  for (const RowPass& pp : r.passes) {
     r.manifests.push_back(std::make_shared<const ResourceManifest>(model_manifest(bind_request(req, p.shape, pp))));
   }
-  PrefillPricingInputs in;
+  PassPricingInputs in;
   in.split = &r.split;
-  in.pass_manifest = [&](const PrefillPass& pp) { return r.manifests[size_t(pp.index)]; };
+  in.pass_manifest = [&](const RowPass& pp) { return r.manifests[size_t(pp.index)]; };
   in.speeds = req.speeds;
   in.estimate_step_work = work;
   in.contract.phase = 0;
@@ -353,7 +354,7 @@ Reference reference_quote(const PlanRequest& req0, const Plan& p) {
     }
     return codes;
   };
-  const PrefillPricing pricing(in);
+  const PassPricing pricing(in);
   if (!pricing.ok()) {
     std::printf("  reference pricing: %s\n", pricing.error().c_str());
     return r;
@@ -389,7 +390,7 @@ void check_fenced(const Reference& r, const char* what) {
   double sum = 0.0;
   uint64_t dev = 0;
   uint64_t pinned = 0;
-  for (const PrefillPassPrice& pp : r.quote.passes) {
+  for (const PassPrice& pp : r.quote.passes) {
     sum += pp.pass_ms;
     dev = std::max(dev, pp.device_need_bytes);
     pinned = std::max(pinned, pp.pinned_peak_bytes);
@@ -403,12 +404,12 @@ void check_fenced(const Reference& r, const char* what) {
 // the cut honored, the tail narrower than the planned pass.
 void test_continuation_with_cut_and_tail() {
   Rig rig(4096, 5000);
-  PrefillPassInputs in;
+  PassInputs in;
   in.begin = 4096;
   in.end = 9096;
-  in.limits = PrefillPassLimits{INT32_MAX, INT32_MAX};
+  in.limits = PassLimits{INT32_MAX, INT32_MAX};
   check(in.add_cut(4096 + 1500), "the cut is accepted");
-  rig.req.work.prefill_passes = in;
+  rig.req.work.passes = in;
   Planner planner;
   const Plan p = planner.plan(rig.req);
   check(p.ok, "the continuation plans");
@@ -489,9 +490,9 @@ HandPlan resident_plan(int rows, int pass_rows) {
 }
 
 bool runs_pass_of_rows(const PlanRequest& req, const Plan& p, int rows) {
-  const std::optional<PrefillPassSplit> s = split_of(req, p.shape);
+  const std::optional<PassSplit> s = split_of(req, p.shape);
   if (!s) return true;
-  for (const PrefillPass& pp : passes_of(*s)) {
+  for (const RowPass& pp : passes_of(*s)) {
     if (pp.rows == rows) return true;
   }
   return false;
@@ -555,7 +556,7 @@ void test_second_pass_refusal() {
 void test_refused_pass_shapes_never_fall_back() {
   Rig rig(0, 3000);
   rig.req.budget_for_shape = [](const Shape& sh) -> std::optional<Limits> {
-    if (sh.rows > 1 && sh.pass_rows == sh.rows) return std::nullopt;  // a pass's own shape (prefill_pass_shape)
+    if (sh.rows > 1 && sh.pass_rows == sh.rows) return std::nullopt;  // a pass's own shape (pass_shape)
     return ample();
   };
   Planner planner;
@@ -735,12 +736,12 @@ void test_wide_cache_keys_host_facts() {
 // The wide cache: a hit checks every pass shape's budget, not the first pass's alone.
 void test_wide_cache_checks_every_pass() {
   Rig rig(0, 3000);
-  PrefillPassInputs in;
+  PassInputs in;
   in.begin = 0;
   in.end = 3000;
-  in.limits = PrefillPassLimits{INT32_MAX, INT32_MAX};
+  in.limits = PassLimits{INT32_MAX, INT32_MAX};
   check(in.add_cut(1000), "the cut is accepted");
-  rig.req.work.prefill_passes = in;
+  rig.req.work.passes = in;
   std::optional<Shape> squeezed;
   rig.req.budget_for_shape = [&squeezed](const Shape& sh) -> std::optional<Limits> {
     Limits b = ample();
@@ -756,11 +757,11 @@ void test_wide_cache_checks_every_pass() {
   }
   const Plan p2 = planner.plan(rig.req);
   check(p2.cache_hit && planner.wide_cache_hits() == 1, "the same request hits");
-  const std::optional<PrefillPassSplit> s = split_of(rig.req, p1.shape);
+  const std::optional<PassSplit> s = split_of(rig.req, p1.shape);
   if (!s) return;
-  const std::vector<PrefillPass> passes = passes_of(*s);
-  const Shape first = prefill_pass_shape(passes.front());
-  const Shape last = prefill_pass_shape(passes.back());
+  const std::vector<RowPass> passes = passes_of(*s);
+  const Shape first = pass_shape(passes.front());
+  const Shape last = pass_shape(passes.back());
   check(passes.size() >= 2 && !same_shape(first, last), "the last pass has a shape of its own");
   check(!same_shape(last, p1.shape), "the plan's own shape is not the last pass's");
   squeezed = last;  // the plan's shape and the first pass's keep their budgets
@@ -768,22 +769,22 @@ void test_wide_cache_checks_every_pass() {
   check(!p3.cache_hit && planner.wide_cache_hits() == 1, "a later pass over its live budget misses");
   if (p3.ok) {
     bool runs_squeezed = false;
-    if (const std::optional<PrefillPassSplit> s3 = split_of(rig.req, p3.shape)) {
-      for (const PrefillPass& pp : passes_of(*s3)) runs_squeezed = runs_squeezed || same_shape(prefill_pass_shape(pp), last);
+    if (const std::optional<PassSplit> s3 = split_of(rig.req, p3.shape)) {
+      for (const RowPass& pp : passes_of(*s3)) runs_squeezed = runs_squeezed || same_shape(pass_shape(pp), last);
     }
     check(!runs_squeezed, "the re-solve runs no pass of the squeezed shape");
   }
 }
 
-// seq_limits: plan() has no reader.  A split needing limits nobody froze is priced as PrefillPassLimits{} and never
+// seq_limits: plan() has no reader.  A split needing limits nobody froze is priced as PassLimits{} and never
 // cached (the bind reads the live ones); the same limits frozen give the same price and are cached.
 void test_unfrozen_limits_priced_not_cached() {
   Rig rig(0, 3000);
-  PrefillPassInputs in;
+  PassInputs in;
   in.begin = 0;
   in.end = 3000;
   in.base_chunk = 256;  // a pass wider than 256 rows needs seq_limits
-  rig.req.work.prefill_passes = in;
+  rig.req.work.passes = in;
   Planner planner;
   const Plan l0 = planner.plan(rig.req);
   check(l0.ok && !l0.cache_hit, "unfrozen limits plan");
@@ -791,29 +792,29 @@ void test_unfrozen_limits_priced_not_cached() {
     std::printf("  plan: %s\n", l0.error.c_str());
     return;
   }
-  PrefillPassSplit strict;
+  PassSplit strict;
   std::string err;
-  const bool needs = PrefillPassSplit::make(in, l0.shape, PrefillPassLimitsReader{}, &strict, &err) ==
-                     PrefillSplitStatus::needs_limits;
+  const bool needs = PassSplit::make(in, l0.shape, PassLimitsReader{}, &strict, &err) ==
+                     SplitStatus::needs_limits;
   check(needs, "its split needs seq_limits");
   const Plan l1 = planner.plan(rig.req);
   check(l1.ok && !l1.cache_hit && planner.wide_cache_hits() == 0, "a split read live is never served from the cache");
   check_priced_like(l0, reference_quote(rig.req, l0), "unfrozen limits");
 
-  rig.req.work.prefill_passes->limits = PrefillPassLimits{};
+  rig.req.work.passes->limits = PassLimits{};
   const Plan f0 = planner.plan(rig.req);
   check(f0.ok && !f0.cache_hit, "frozen limits solve once");
   const Plan f1 = planner.plan(rig.req);
   check(f1.ok && f1.cache_hit && planner.wide_cache_hits() == 1, "frozen limits are cached");
   check(f0.ok && same_shape(f0.shape, l0.shape) && near(f0.total_cost_ms, l0.total_cost_ms),
-        "frozen PrefillPassLimits{} price what unfrozen ones were priced as");
-  rig.req.work.prefill_passes->limits = PrefillPassLimits{1024, 0};
+        "frozen PassLimits{} price what unfrozen ones were priced as");
+  rig.req.work.passes->limits = PassLimits{1024, 0};
   const Plan c0 = planner.plan(rig.req);
   check(c0.ok && !c0.cache_hit, "other frozen limits miss");
   if (c0.ok) {
     const Reference r = reference_quote(rig.req, c0);
     bool capped = !r.passes.empty();
-    for (const PrefillPass& pp : r.passes) {
+    for (const RowPass& pp : r.passes) {
       const int eff_rows =
           (pp.order == ManifestOrder::layer_by_layer && pp.sub_rows > 0) ? std::min(pp.rows, pp.sub_rows) : pp.rows;
       capped = capped && eff_rows <= std::max(1024, 256);
@@ -835,7 +836,7 @@ void test_short_active_layout() {
   req.bound_model = &bound;
   req.reusable_tree_manifest = true;
   Planner planner;
-  const auto prev = planner.plan(req, flyx::plan::Planner::Capacity{req.work.post_ctx()});
+  const auto prev = planner.plan(flyx::test::row_at(req, req.work.post_ctx()));
   check(prev.ok && prev.manifest, "the initial decode layout fits");
   if (!prev.ok || !prev.manifest) return;
   req.state.active_phase = 1;
@@ -875,19 +876,21 @@ void test_short_active_layout() {
             again.resident_keys == p.resident_keys && planner.decode_layout_cache_misses() == misses &&
             rig.built.size() == builds + 1,
         "replaying the same short prefill retains its rebound layout without another decode solve");
-  req.work.required_rows = 1;
-  const auto round = planner.plan(req);
+  const auto round = planner.plan(flyx::test::row_at(req, req.work.post_ctx()));
   check(owns_kv(round, kSession + 1) && owns_kv(prev, kSession) &&
             planner.decode_layout_cache_misses() == misses + 1,
         "the first actual round solves with current session inputs");
   req.state.active_layout_hash = round.layout_hash;
   req.state.prev_decode_resident_keys = round.resident_keys;
   req.state.active_kv_indexed = round.kv_indexed;
-  req.work.required_rows = 0;
   req.work.pos_begin = bound.session.pos_begin = 4096;
   const auto next = planner.plan(req);
-  check(owns_kv(next, kSession + 1) && planner.decode_layout_cache_misses() == misses + 2,
-        "crossing the KV bucket invalidates the borrowed placement");
+  check(owns_kv(next, kSession + 1) && !next.cache_hit && next.passes.first().pos == 4096 &&
+            planner.decode_layout_cache_misses() == misses + 1,
+        "new rows use the current session and position without an implicit round solve");
+  const auto after = planner.plan(flyx::test::row_at(req, req.work.post_ctx()));
+  check(owns_kv(after, kSession + 1) && !after.cache_hit && planner.decode_layout_cache_misses() == misses + 2,
+        "the next round crossing the KV bucket cannot borrow the old placement");
 }
 
 void test_noncanonical_session_key_rebuilt() {
@@ -907,14 +910,19 @@ void test_noncanonical_session_key_rebuilt() {
     return m;
   };
   Planner planner;
-  const auto first = planner.plan(req, flyx::plan::Planner::Capacity{req.work.post_ctx()});
+  const auto first = planner.plan(flyx::test::row_at(req, req.work.post_ctx()));
   req.state.active_phase = 1;
   req.state.active_layout_hash = first.layout_hash;
   req.state.active_kv_indexed = first.kv_indexed;
   req.state.prev_decode_resident_keys = first.resident_keys;
   req.work.session_id = ++bound.session.session_id;
   const auto second = planner.plan(req);
-  check(first.ok && second.ok && planner.decode_layout_cache_misses() == 2,
+  check(first.ok && second.ok && !second.cache_hit && second.manifest_req.session_id == kSession + 1 &&
+            planner.decode_layout_cache_misses() == 1,
+        "the new session builds its own rows without solving an unrequested round");
+  const auto round = planner.plan(flyx::test::row_at(req, req.work.post_ctx()));
+  check(round.ok && !round.cache_hit && round.manifest_req.session_id == kSession + 1 &&
+            planner.decode_layout_cache_misses() == 2,
         "private keys from a custom builder require a new session solve");
 }
 
@@ -1145,7 +1153,7 @@ void test_prefill_policy_depth_domains() {
             def.walk_result.pageable_bytes == 0,
         "the default policy keeps pull 1 on this all-pinned rig; with nothing pageable the searched stage "
         "depth 2 canonicalizes to 0 (no pageable weights, no stage)");
-  check(def.prefill_solver_walks_evaluated > 0 && !def.prefill_solver_budget_exhausted,
+  check(def.solver_walks_evaluated > 0 && !def.solver_budget_exhausted,
         "the default policy spends real solver walks and is not truncated");
 
   rig.req.search = production;
@@ -1154,7 +1162,7 @@ void test_prefill_policy_depth_domains() {
   check(d1.ok && d1.walk_plan.pull_ahead == 1 && d1.walk_plan.stage_ahead == 0 &&
             d1.walk_result.pageable_bytes == 0,
         "explicit {1} x {2} plans at pull 1 on the all-pinned rig (stage canonicalizes to 0, as the default)");
-  check(def.ok && d1.prefill_solver_walks_evaluated == def.prefill_solver_walks_evaluated &&
+  check(def.ok && d1.solver_walks_evaluated == def.solver_walks_evaluated &&
             near(d1.total_cost_ms, def.total_cost_ms),
         "explicit production policy reproduces the default policy walk for walk");
   if (d1.ok) check_priced_like(d1, reference_quote(rig.req, d1), "policy d1");
@@ -1166,7 +1174,7 @@ void test_prefill_policy_depth_domains() {
   const Plan both = d12_planner.plan(rig.req);
   check(both.ok && (both.walk_plan.pull_ahead == 1 || both.walk_plan.pull_ahead == 2),
         "{1,2} wins at a searched depth");
-  check(both.prefill_solver_walks_evaluated > d1.prefill_solver_walks_evaluated,
+  check(both.solver_walks_evaluated > d1.solver_walks_evaluated,
         "{1,2} spends the second depth's walks in the joint search (not a relabelled d1)");
   check(both.ok && both.total_cost_ms <= d1.total_cost_ms + 1e-9 * std::max(1.0, d1.total_cost_ms),
         "{1,2} is never worse than {1}: the shallower depth's winner is in its domain");
@@ -1279,7 +1287,7 @@ void test_prefill_policy_depth_domains() {
     home.pinned_bytes = 64 * kMiB;
     home.ram_bytes = 64 * kMiB;
     rq.state.decode_budgets = home;  // decode layout keeps both flip weights: move-home stays symmetric in A/B
-    rq.state.max_prefill_rows = 2048;
+    rq.state.max_pass_rows = 2048;
     rq.state.min_shape_rows = 16;
     rq.work.rows = 16;
     rq.work.pos_begin = 0;
@@ -1380,7 +1388,7 @@ void test_prefill_policy_depth_domains() {
     check(near(f12.total_cost_ms, f2.total_cost_ms) && near(f12.exec_ms, f2.exec_ms) &&
               near(f12.move_in_ms, f2.move_in_ms) && near(f12.move_to_decode_ms, f2.move_to_decode_ms),
           "{1,2} price equals standalone {2} price component for component (move-in + pass + home)");
-    check(f12.prefill_solver_walks_evaluated > f1.prefill_solver_walks_evaluated,
+    check(f12.solver_walks_evaluated > f1.solver_walks_evaluated,
           "{1,2} walks both depths in the joint search");
   }
 
@@ -1437,7 +1445,7 @@ void test_prefill_policy_depth_domains() {
               px.walk_plan.host_pageable == pd.walk_plan.host_pageable,
           "both winners really stream Z from pageable RAM");
     check(near(pd.exec_ms, 7.0) && near(px.exec_ms, 7.0), "both pageable plans price at the oracle's 7 ms pass");
-    check(pd.prefill_solver_walks_evaluated == px.prefill_solver_walks_evaluated &&
+    check(pd.solver_walks_evaluated == px.solver_walks_evaluated &&
               near(pd.total_cost_ms, px.total_cost_ms),
           "the default policy is exactly the explicit production {1} x {2} on the pageable fixture");
   }
@@ -1457,21 +1465,21 @@ void test_prefill_policy_depth_domains() {
   auto startup = auto_req(4 * kMiB, SearchPolicy{});
   startup.state.weights_on_disk = true;
   const Plan cold = Planner().plan(startup);
-  check(cold.ok && cold.prefill_depth_probe_walks == 0 && cold.walk_plan.pull_ahead == 1,
+  check(cold.ok && cold.depth_probe_walks == 0 && cold.walk_plan.pull_ahead == 1,
         "initial disk placement reserves the base ring until a real request supplies the work");
   check(ad.ok && ax.ok, "the flip fixture plans automatically (errors: " + ad.error + " / " + ax.error + ")");
   if (ad.ok && ax.ok) {
-    check(ax.prefill_depth_probe_pull == 0 && ax.prefill_depth_probe_walks == 0 && !ax.prefill_depth_probe_won,
+    check(ax.depth_probe_pull == 0 && ax.depth_probe_walks == 0 && !ax.depth_probe_won,
           "explicit {1} x {2}: the original contract, no probe");
-    check(ad.prefill_depth_probe_pull == 2 && ad.prefill_depth_probe_walks > 0 && !ad.prefill_depth_probe_truncated,
+    check(ad.depth_probe_pull == 2 && ad.depth_probe_walks > 0 && !ad.depth_probe_truncated,
           "default: the hidden B pull probes pull 2, untruncated");
-    check(ad.prefill_solver_walks_evaluated == ax.prefill_solver_walks_evaluated + ad.prefill_depth_probe_walks &&
-              ad.prefill_depth_probe_walks <= ax.prefill_solver_walks_evaluated,
+    check(ad.solver_walks_evaluated == ax.solver_walks_evaluated + ad.depth_probe_walks &&
+              ad.depth_probe_walks <= ax.solver_walks_evaluated,
           "the first search is walk for walk the explicit one; the probe is counted and capped by it");
-    check(ad.prefill_depth_probe_won, "the depth-2 joint solve beats the depth-1 winner (4 ms against 5.5 ms)");
-    check(!ad.prefill_solver_budget_exhausted,
+    check(ad.depth_probe_won, "the depth-2 joint solve beats the depth-1 winner (4 ms against 5.5 ms)");
+    check(!ad.solver_budget_exhausted,
           "the probe's internal cap never sets the main search's shared-budget flag (probe_truncated reports it)");
-    check(!ad.prefill_depth_probe_truncated || !ad.prefill_solver_exact,
+    check(!ad.depth_probe_truncated || !ad.solver_exact,
           "a truncated probe never claims solver exactness");
     check(ad.total_cost_ms <= ax.total_cost_ms + 1e-9 * std::max(1.0, ax.total_cost_ms),
           "the probe never makes the plan worse");
@@ -1482,41 +1490,41 @@ void test_prefill_policy_depth_domains() {
     const Plan again = ad_planner.plan(auto_req(4 * kMiB, SearchPolicy{}));
     // Served from the wide cache when this fixture is stored there (then no walk is spent), else solved again alike.
     const bool again_counts = again.cache_hit
-                                  ? (again.prefill_depth_probe_walks == 0 && again.prefill_solver_walks_evaluated == 0)
-                                  : (again.prefill_depth_probe_walks == ad.prefill_depth_probe_walks &&
-                                     again.prefill_solver_walks_evaluated == ad.prefill_solver_walks_evaluated);
+                                  ? (again.depth_probe_walks == 0 && again.solver_walks_evaluated == 0)
+                                  : (again.depth_probe_walks == ad.depth_probe_walks &&
+                                     again.solver_walks_evaluated == ad.solver_walks_evaluated);
     check(again.ok && again_counts && again.walk_plan.pull_ahead == ad.walk_plan.pull_ahead &&
               near(again.total_cost_ms, ad.total_cost_ms),
           "the same planner serves the probed plan again (a hit spends no walk)");
     const Plan fresh = Planner().plan(auto_req(4 * kMiB, SearchPolicy{}));
-    check(fresh.ok && fresh.prefill_solver_walks_evaluated == ad.prefill_solver_walks_evaluated &&
-              fresh.prefill_depth_probe_pull == ad.prefill_depth_probe_pull &&
-              fresh.prefill_depth_probe_won == ad.prefill_depth_probe_won &&
+    check(fresh.ok && fresh.solver_walks_evaluated == ad.solver_walks_evaluated &&
+              fresh.depth_probe_pull == ad.depth_probe_pull &&
+              fresh.depth_probe_won == ad.depth_probe_won &&
               fresh.walk_plan.keep == ad.walk_plan.keep && fresh.total_cost_ms == ad.total_cost_ms,
           "the probe is deterministic");
   }
   SearchPolicy funded;  // default lists, a finite budget: the original contract
   funded.max_walks = 100000;
   const Plan af = Planner().plan(auto_req(4 * kMiB, funded));
-  check(af.ok && ax.ok && af.prefill_depth_probe_pull == 0 &&
-            af.prefill_solver_walks_evaluated == ax.prefill_solver_walks_evaluated &&
+  check(af.ok && ax.ok && af.depth_probe_pull == 0 &&
+            af.solver_walks_evaluated == ax.solver_walks_evaluated &&
             near(af.total_cost_ms, ax.total_cost_ms),
         "a finite walk budget never probes: the explicit production search, walk for walk");
   SearchPolicy seeded;
   seeded.allow_depth_proposal = false;
   const Plan as = Planner().plan(auto_req(4 * kMiB, seeded));
-  check(as.ok && as.prefill_depth_probe_pull == 0, "disabling the depth proposal never probes");
+  check(as.ok && as.depth_probe_pull == 0, "disabling the depth proposal never probes");
   // Ample device memory: both weights resident (or the stay-at-home exit), nothing to hide: no probe, no extra walk.
   const Plan bd = Planner().plan(auto_req(64 * kMiB, SearchPolicy{}));
   const Plan bx = Planner().plan(auto_req(64 * kMiB, production));
-  check(bd.ok && bx.ok && bd.prefill_depth_probe_pull == 0 && bd.prefill_depth_probe_walks == 0 &&
-            bd.prefill_solver_walks_evaluated == bx.prefill_solver_walks_evaluated &&
+  check(bd.ok && bx.ok && bd.depth_probe_pull == 0 && bd.depth_probe_walks == 0 &&
+            bd.solver_walks_evaluated == bx.solver_walks_evaluated &&
             near(bd.total_cost_ms, bx.total_cost_ms),
         "no transfer to hide: no probe and not one extra walk");
 
   // Short-tail bound: the source manifest runs 5 steps and its replay wants pull 3 for B at step 3 (compute
   // 1.5/0.5/1/1/1 ms, a 2 MiB pull: depth 1 exposes 1 ms, depth 2 exposes 0.5 ms, depth 3 none), but the work's
-  // passes under the only offered shape (pass_rows 16 with max_prefill_rows 16) end in a shortened tail whose
+  // passes under the only offered shape (pass_rows 16 with max_pass_rows 16) end in a shortened tail whose
   // manifest has fewer steps. The probe must obey the winning quote's common bound (source and every actual
   // pass), not the source manifest's 5 steps: with a 2-step tail it searches pull 2; with a 1-step tail no
   // deeper pull is legal, so no probe runs and the first winner stands walk for walk (the old source-only
@@ -1596,7 +1604,7 @@ void test_prefill_policy_depth_domains() {
     rq.candidate_shapes.clear();
     rq.work.rows = work_rows;
     rq.work.max_ctx = work_rows;
-    rq.state.max_prefill_rows = 16;
+    rq.state.max_pass_rows = 16;
     rq.state.allow_layer_by_layer = false;  // this fixture only: see the short-tail comment above
     return rq;
   };
@@ -1609,19 +1617,19 @@ void test_prefill_policy_depth_domains() {
             same_shape(sx.shape, {40, ManifestOrder::pass_by_pass, 0, 16}),
         "layer-by-layer off leaves only the 16-row pass-by-pass shape: the 40-row work really runs 16/16/8, "
         "so the 8-row tail is bound (a wide layer-by-layer winner would bypass it)");
-  check(sd.prefill_depth_probe_pull == 2 && sd.walk_plan.pull_ahead == 2 && sd.prefill_depth_probe_won,
+  check(sd.depth_probe_pull == 2 && sd.walk_plan.pull_ahead == 2 && sd.depth_probe_won,
         "a 2-step tail caps the probe at pull 2 (the source replay alone wants 3): searched legally and won");
-  check(sx.prefill_depth_probe_pull == 0 && sx.walk_plan.pull_ahead == 1,
+  check(sx.depth_probe_pull == 0 && sx.walk_plan.pull_ahead == 1,
         "explicit {1} x {2} on the short-tail fixture is unchanged (no probe)");
   check(sd.walk_plan.keep == sx.walk_plan.keep && sd.walk_plan.host_pageable == sx.walk_plan.host_pageable &&
             near(sd.total_cost_ms, sx.total_cost_ms - 1.0) && near(sd.exec_ms, 13.0) && near(sx.exec_ms, 14.0),
         "same residency (move-in/home symmetric): pull 2 hides 0.5 ms on each long pass and the neutral "
         "2-step tail costs its 2 ms either way (13 ms against 14 ms)");
-  check(sd.prefill_depth_probe_walks > 0 &&
-            sd.prefill_solver_walks_evaluated == sx.prefill_solver_walks_evaluated + sd.prefill_depth_probe_walks,
+  check(sd.depth_probe_walks > 0 &&
+            sd.solver_walks_evaluated == sx.solver_walks_evaluated + sd.depth_probe_walks,
         "the bounded probe's walks are counted on top of the explicit first search");
-  check(!sd.prefill_solver_budget_exhausted, "the probe cap never sets the main search's shared-budget flag");
-  check(!sd.prefill_depth_probe_truncated || !sd.prefill_solver_exact,
+  check(!sd.solver_budget_exhausted, "the probe cap never sets the main search's shared-budget flag");
+  check(!sd.depth_probe_truncated || !sd.solver_exact,
         "a truncated probe never claims solver exactness");
 
   // The losing tail: the source replay still proposes pull 2, and the probe really searches it, but its
@@ -1641,10 +1649,10 @@ void test_prefill_policy_depth_domains() {
             same_shape(lx.shape, {40, ManifestOrder::pass_by_pass, 0, 16}) &&
             same_shape(l2.shape, {40, ManifestOrder::pass_by_pass, 0, 16}),
         "the losing-tail plans all run the 16/16/8 split, so the 2-step B tail is really in every quote");
-  check(ld.prefill_depth_probe_pull == 2 && ld.prefill_depth_probe_walks > 0 &&
-            !ld.prefill_depth_probe_won && !ld.prefill_solver_budget_exhausted,
+  check(ld.depth_probe_pull == 2 && ld.depth_probe_walks > 0 &&
+            !ld.depth_probe_won && !ld.solver_budget_exhausted,
         "losing tail: pull 2 is proposed and searched (walks counted, main search untruncated), but does not win");
-  check(lx.prefill_depth_probe_pull == 0 && lx.walk_plan.pull_ahead == 1 && l2.prefill_depth_probe_pull == 0 &&
+  check(lx.depth_probe_pull == 0 && lx.walk_plan.pull_ahead == 1 && l2.depth_probe_pull == 0 &&
             l2.walk_plan.pull_ahead == 2,
         "explicit {1} and {2} run at their own depths with no probe");
   check(l2.walk_plan.keep == lx.walk_plan.keep && l2.walk_plan.host_pageable == lx.walk_plan.host_pageable &&
@@ -1656,9 +1664,9 @@ void test_prefill_policy_depth_domains() {
             ld.walk_plan.host_pageable == lx.walk_plan.host_pageable && near(ld.exec_ms, lx.exec_ms) &&
             near(ld.total_cost_ms, lx.total_cost_ms),
         "the default keeps the first-round depth-1 winner untouched when the probe loses on price");
-  check(ld.prefill_solver_walks_evaluated == lx.prefill_solver_walks_evaluated + ld.prefill_depth_probe_walks,
+  check(ld.solver_walks_evaluated == lx.solver_walks_evaluated + ld.depth_probe_walks,
         "the losing probe's walks are counted on top of the explicit first search (it ran, it was not skipped)");
-  check(!ld.prefill_depth_probe_truncated || !ld.prefill_solver_exact,
+  check(!ld.depth_probe_truncated || !ld.solver_exact,
         "a truncated probe never claims solver exactness");
 
   const Plan sd1 = Planner().plan(shorttail_req(4, 1, false, 36, SearchPolicy{}));
@@ -1668,16 +1676,16 @@ void test_prefill_policy_depth_domains() {
   check(same_shape(sd1.shape, {36, ManifestOrder::pass_by_pass, 0, 16}) &&
             same_shape(sx1.shape, {36, ManifestOrder::pass_by_pass, 0, 16}),
         "the 1-step-tail plans run the 16/16/4 split under the only offered shape (no layer-by-layer bypass)");
-  check(sd1.prefill_depth_probe_pull == 0 && sd1.prefill_depth_probe_walks == 0 && !sd1.prefill_depth_probe_won,
+  check(sd1.depth_probe_pull == 0 && sd1.depth_probe_walks == 0 && !sd1.depth_probe_won,
         "a 1-step tail admits no deeper pull: no probe ran and no search was wasted on an illegal depth");
   check(sd1.walk_plan.pull_ahead == 1 &&
-            sd1.prefill_solver_walks_evaluated == sx1.prefill_solver_walks_evaluated &&
+            sd1.solver_walks_evaluated == sx1.solver_walks_evaluated &&
             near(sd1.total_cost_ms, sx1.total_cost_ms),
         "with no legal deeper depth the first winner stands untouched, walk for walk");
 }
 
 // Within one plan(), a shape is priced more than once (the stay entry, the solver's search, then the default depth
-// probe re-solving the winner's shape through a fresh PrefillPricing).  An actual pass manifest the pricer built for
+// probe re-solving the winner's shape through a fresh PassPricing).  An actual pass manifest the pricer built for
 // a complete request -- absolute position and context included -- must not be built again for the same request, a
 // pass at another position must never take it, and the probe must still really search and price every pass (its
 // walks counted, its winner/loser prices the oracle's).  This is the short-tail fixture made position-priced: steps
@@ -1776,7 +1784,7 @@ void test_pass_manifest_reuse_across_probe() {
     home.pinned_bytes = 64 * kMiB;
     home.ram_bytes = 64 * kMiB;
     rq.state.decode_budgets = home;
-    rq.state.max_prefill_rows = 16;
+    rq.state.max_pass_rows = 16;
     rq.state.min_shape_rows = 16;
     rq.state.allow_layer_by_layer = false;
     rq.work.rows = 40;
@@ -1806,11 +1814,11 @@ void test_pass_manifest_reuse_across_probe() {
   check(same_shape(sd.shape, {40, ManifestOrder::pass_by_pass, 0, 16}) &&
             same_shape(sx.shape, {40, ManifestOrder::pass_by_pass, 0, 16}),
         "both run the 16/16/8 split, so the 8-row tail at position 32 is really priced");
-  check(sd.prefill_depth_probe_pull == 2 && sd.prefill_depth_probe_walks > 0 && sd.prefill_depth_probe_won &&
-            !sd.prefill_depth_probe_truncated && !sd.prefill_solver_budget_exhausted,
+  check(sd.depth_probe_pull == 2 && sd.depth_probe_walks > 0 && sd.depth_probe_won &&
+            !sd.depth_probe_truncated && !sd.solver_budget_exhausted,
         "the probe really searched pull 2 (walks counted on top of the first search) and won");
-  check(sx.prefill_depth_probe_pull == 0 && sx.walk_plan.pull_ahead == 1, "explicit {1} x {2} runs no probe");
-  check(sd.prefill_solver_walks_evaluated == sx.prefill_solver_walks_evaluated + sd.prefill_depth_probe_walks,
+  check(sx.depth_probe_pull == 0 && sx.walk_plan.pull_ahead == 1, "explicit {1} x {2} runs no probe");
+  check(sd.solver_walks_evaluated == sx.solver_walks_evaluated + sd.depth_probe_walks,
         "the default's walks are the explicit first search's plus the probe's");
   check(sd1 == 1 && sd2 == 1, "the actual passes at positions 16 and 32 are built exactly once across the stay "
                               "quote, the search and the probe (no rebuild for the same complete request)");
@@ -1835,8 +1843,8 @@ void test_pass_manifest_reuse_across_probe() {
   built.clear();
   const Plan l2 = Planner().plan(make_req(positional_build(8, 2, true), depth2_only));
   check(ld.ok && lx.ok && l2.ok, "the losing-tail position-priced fixture plans at the default and both depths");
-  check(ld.prefill_depth_probe_pull == 2 && ld.prefill_depth_probe_walks > 0 && !ld.prefill_depth_probe_won &&
-            !ld.prefill_solver_budget_exhausted,
+  check(ld.depth_probe_pull == 2 && ld.depth_probe_walks > 0 && !ld.depth_probe_won &&
+            !ld.solver_budget_exhausted,
         "losing tail: pull 2 is proposed and really searched (walks counted), but does not win");
   check(ld1 == 1 && ld2 == 1 && ld0 == lx0 && ld1 == lx1 && ld2 == lx2,
         "the losing probe adds no build either: later passes built once, every position's count equals the "
@@ -1861,15 +1869,15 @@ void test_prefill_policy_walk_budget_exact_and_cut() {
   rig.req.search = pol;  // max_walks 0: unlimited
   Planner unlimited_planner;
   const Plan unlimited = unlimited_planner.plan(rig.req);
-  check(unlimited.ok && unlimited.prefill_solver_walks_evaluated > 1 && !unlimited.prefill_solver_budget_exhausted,
+  check(unlimited.ok && unlimited.solver_walks_evaluated > 1 && !unlimited.solver_budget_exhausted,
         "unlimited (max_walks 0) traverses the whole search");
-  const size_t walks = unlimited.prefill_solver_walks_evaluated;
+  const size_t walks = unlimited.solver_walks_evaluated;
 
   pol.max_walks = walks;
   rig.req.search = pol;
   Planner exact_planner;
   const Plan exact = exact_planner.plan(rig.req);
-  check(exact.ok && exact.prefill_solver_walks_evaluated == walks && !exact.prefill_solver_budget_exhausted,
+  check(exact.ok && exact.solver_walks_evaluated == walks && !exact.solver_budget_exhausted,
         "a budget of exactly the traversal completes and is not truncated");
   check(exact.ok && exact.walk_plan.pull_ahead == unlimited.walk_plan.pull_ahead &&
             near(exact.total_cost_ms, unlimited.total_cost_ms),
@@ -1879,15 +1887,15 @@ void test_prefill_policy_walk_budget_exact_and_cut() {
   rig.req.search = pol;
   Planner cut_planner;
   const Plan cut = cut_planner.plan(rig.req);
-  check(cut.prefill_solver_walks_evaluated == walks - 1 && cut.prefill_solver_budget_exhausted &&
-            !cut.prefill_solver_exact,
+  check(cut.solver_walks_evaluated == walks - 1 && cut.solver_budget_exhausted &&
+            !cut.solver_exact,
         "one walk short spends the cap, reports truncation and claims no proof");
 
   pol.max_walks = 0;
   rig.req.search = pol;
   Planner zero_planner;
   const Plan zero = zero_planner.plan(rig.req);
-  check(zero.ok && zero.prefill_solver_walks_evaluated == walks && !zero.prefill_solver_budget_exhausted &&
+  check(zero.ok && zero.solver_walks_evaluated == walks && !zero.solver_budget_exhausted &&
             near(zero.total_cost_ms, unlimited.total_cost_ms),
         "max_walks 0 is unlimited: the same traversal, untruncated");
 }
@@ -1902,9 +1910,9 @@ void test_prefill_policy_shared_budget_across_batches() {
   Planner planner;
   const Plan p = planner.plan(rig.req);
   check(p.ok, "the budget-1 automatic plan still returns (the stay fallback, whose walks are not counted)");
-  check(p.prefill_solver_walks_evaluated == 1,
+  check(p.solver_walks_evaluated == 1,
         "one shared walk across every automatic width");
-  check(p.prefill_solver_budget_exhausted && !p.prefill_solver_exact,
+  check(p.solver_budget_exhausted && !p.solver_exact,
         "attempted batches past the spent budget: truncated, and no proof is claimed");
 }
 
@@ -1928,7 +1936,7 @@ void test_prefill_policy_truncated_failure_not_proven() {
   Planner planner;
   const Plan p = planner.plan(rig.req);
   check(!p.ok, "one walk, no complete quote and no stay candidate: the plan fails");
-  check(p.prefill_solver_walks_evaluated == 1 && p.prefill_solver_budget_exhausted && !p.prefill_solver_exact,
+  check(p.solver_walks_evaluated == 1 && p.solver_budget_exhausted && !p.solver_exact,
         "the truncated failure carries its one walk and no proof claim");
   check(p.error.find("walk budget exhausted") != std::string::npos,
         "the failure names the exhausted walk budget (not a proof that none fits)");
@@ -1943,38 +1951,38 @@ void test_prefill_policy_wide_cache_keys() {
   Rig rig(0, 3000);
   Planner planner;
   const Plan p1 = planner.plan(rig.req);
-  check(p1.ok && !p1.cache_hit && p1.prefill_solver_walks_evaluated > 0 && !p1.prefill_solver_budget_exhausted,
+  check(p1.ok && !p1.cache_hit && p1.solver_walks_evaluated > 0 && !p1.solver_budget_exhausted,
         "the first automatic plan solves under the default policy");
-  check(p1.ok && !p1.prefill_solver_exact, "a trimmed top-shape pick claims no exactness over all shapes");
+  check(p1.ok && !p1.solver_exact, "a trimmed top-shape pick claims no exactness over all shapes");
   // The default policy may add the depth probe after its first search (counted in its walks, capped by them); a
   // finite budget never probes, so "the same traversal" below is the first search alone.
-  check(p1.prefill_depth_probe_walks <= p1.prefill_solver_walks_evaluated - p1.prefill_depth_probe_walks &&
-            (p1.prefill_depth_probe_pull != 0 || p1.prefill_depth_probe_walks == 0),
+  check(p1.depth_probe_walks <= p1.solver_walks_evaluated - p1.depth_probe_walks &&
+            (p1.depth_probe_pull != 0 || p1.depth_probe_walks == 0),
         "a probe spends at most the first search's walks, and none when it does not run");
-  const size_t walks_default = p1.prefill_solver_walks_evaluated - p1.prefill_depth_probe_walks;
+  const size_t walks_default = p1.solver_walks_evaluated - p1.depth_probe_walks;
 
   const Plan p2 = planner.plan(rig.req);
-  check(p2.ok && p2.cache_hit && p2.prefill_solver_walks_evaluated == 0 && planner.wide_cache_hits() == 1,
+  check(p2.ok && p2.cache_hit && p2.solver_walks_evaluated == 0 && planner.wide_cache_hits() == 1,
         "the same policy hits and spends no solver walks this call");
-  check(p2.prefill_depth_probe_walks == 0 && p2.prefill_solver_budget_exhausted == p1.prefill_solver_budget_exhausted &&
-            p2.prefill_solver_exact == p1.prefill_solver_exact &&
-            p2.prefill_depth_probe_pull == p1.prefill_depth_probe_pull &&
-            p2.prefill_depth_probe_stage == p1.prefill_depth_probe_stage &&
-            p2.prefill_depth_probe_truncated == p1.prefill_depth_probe_truncated &&
-            p2.prefill_depth_probe_won == p1.prefill_depth_probe_won,
+  check(p2.depth_probe_walks == 0 && p2.solver_budget_exhausted == p1.solver_budget_exhausted &&
+            p2.solver_exact == p1.solver_exact &&
+            p2.depth_probe_pull == p1.depth_probe_pull &&
+            p2.depth_probe_stage == p1.depth_probe_stage &&
+            p2.depth_probe_truncated == p1.depth_probe_truncated &&
+            p2.depth_probe_won == p1.depth_probe_won,
         "a cache hit zeroes only the walk counts: budget, exactness and every probe field still describe the "
         "search that produced the stored plan");
 
   rig.req.search.max_walks = walks_default;
   const Plan p3 = planner.plan(rig.req);
-  check(p3.ok && !p3.cache_hit && p3.prefill_solver_walks_evaluated == walks_default &&
-            !p3.prefill_solver_budget_exhausted && planner.wide_cache_hits() == 1,
+  check(p3.ok && !p3.cache_hit && p3.solver_walks_evaluated == walks_default &&
+            !p3.solver_budget_exhausted && planner.wide_cache_hits() == 1,
         "a changed walk budget misses, then funds exactly the same traversal");
-  check(p3.ok && p3.prefill_depth_probe_pull == 0, "a finite walk budget runs no probe");
+  check(p3.ok && p3.depth_probe_pull == 0, "a finite walk budget runs no probe");
   // The default winner is kept unless the probe beat it: without a win, the finitely funded first search (no probe)
   // returns the same plan; with one, the default is strictly better by the planner's keys.
   if (p1.ok && p3.ok) {
-    if (p1.prefill_depth_probe_won) {
+    if (p1.depth_probe_won) {
       check(p1.total_cost_ms <= p3.total_cost_ms + 1e-9 * std::max(1.0, p3.total_cost_ms),
             "a probe win is never slower than the first search's winner");
     } else {
@@ -1987,7 +1995,7 @@ void test_prefill_policy_wide_cache_keys() {
 
   rig.req.search.candidate_pull_ahead = {1, 2};
   const Plan p4 = planner.plan(rig.req);
-  check(p4.ok && !p4.cache_hit && p4.prefill_solver_walks_evaluated > 0 && planner.wide_cache_hits() == 1,
+  check(p4.ok && !p4.cache_hit && p4.solver_walks_evaluated > 0 && planner.wide_cache_hits() == 1,
         "adding pull 2 misses: the depth domain keys the wide cache");
 
   const Plan p5 = planner.plan(rig.req);
@@ -2137,7 +2145,6 @@ void test_native_kv_indexer_qsa_unification_and_demand_paging() {
   };
   req.work.rows = 1;
   req.work.max_ctx = kCap1M;
-  req.work.required_rows = 1;
   req.work.session_id = kSession;
   req.state.budgets.pinned_bytes = 512 * kMiB;
   req.state.budgets.ram_bytes = 2048 * kMiB;
@@ -2148,7 +2155,7 @@ void test_native_kv_indexer_qsa_unification_and_demand_paging() {
   // Moving sparse QSA KV (only 1 MiB/round PCIe read) to pinned host_read fits ALL 8 hot experts (256 MiB) in VRAM!
   req.state.budgets.device_bytes = 280 * kMiB;
   Planner planner;
-  const Plan p_tight = planner.plan(req, flyx::plan::Planner::Capacity{32768});
+  const Plan p_tight = planner.plan(flyx::test::row_at(req, 32768));
   check(p_tight.ok, "1M-cap QSA model plans cleanly at 32K active context under 280 MiB VRAM");
   if (p_tight.ok && p_tight.manifest) {
     int kv_host_pinned = 0, kv_pageable = 0, kv_res = 0;
@@ -2170,20 +2177,20 @@ void test_native_kv_indexer_qsa_unification_and_demand_paging() {
 
   // A cached home serves the whole bucket. The manifest prices the sparse span at its end,
   // even if this solve was requested by the first token. The step model above is position-independent.
-  const auto first = planner.plan(req, flyx::plan::Planner::Capacity{1, /*use_cache=*/false});
-  const auto later = planner.plan(req, flyx::plan::Planner::Capacity{2048, /*use_cache=*/false});
+  const auto first = planner.plan(flyx::test::row_at(req, 1, /*use_cache=*/false));
+  const auto later = planner.plan(flyx::test::row_at(req, 2048, /*use_cache=*/false));
   check(first.ok && later.ok && first.exec_ms > 0 && near(first.exec_ms, later.exec_ms),
         "native KV in-place bytes are priced for the layout's bucket at either entry position");
   const double sparse_ms = hw.price_host_read_ms(4 * 256 * kPlaneRow);
   hw.pcie_mapped_bytes_per_ms *= 2;
-  const auto faster = planner.plan(req, flyx::plan::Planner::Capacity{1, /*use_cache=*/false});
+  const auto faster = planner.plan(flyx::test::row_at(req, 1, /*use_cache=*/false));
   hw.pcie_mapped_bytes_per_ms /= 2;
   check(faster.ok && near(first.exec_ms - faster.exec_ms, sparse_ms / 2),
         "doubling mapped bandwidth halves the cost of four sparse reads, independent of KV capacity");
 
   // Ample VRAM = 1024 MiB: all weights (272 MiB) + active QSA KV (144 MiB) fit comfortably -> QSA KV stays resident.
   req.state.budgets.device_bytes = 1024 * kMiB;
-  const Plan p_ample = planner.plan(req, flyx::plan::Planner::Capacity{32768});
+  const Plan p_ample = planner.plan(flyx::test::row_at(req, 32768));
   check(p_ample.ok, "1M-cap QSA model plans cleanly under 1024 MiB VRAM");
   if (p_ample.ok && p_ample.manifest) {
     int kv_res = 0;

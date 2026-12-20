@@ -143,6 +143,7 @@ void exercise(const ResourceManifest& m, int rows, uint64_t budget) {
   int calls = 0;
   PlanRequest r;
   r.work.rows = rows;
+  r.work.passes = PassInputs{0, rows};
   r.candidate_shapes = {{rows, ManifestOrder::pass_by_pass, 0, rows}};
   r.state.budgets.device_bytes = budget;
   r.state.budgets.pinned_bytes = 32ull << 30;
@@ -238,7 +239,7 @@ void check_draft_backing() {
   PlanRequest req;
   auto hw = HardwareProbe::conservative_defaults();
   req.speeds = &hw;
-  req.work.rows = req.work.required_rows = 1;
+  req.work.rows = 1;
   req.work.kv_draft = true;
   req.work.force_kv_indexed = false;
   req.state.budgets.device_bytes = kMiB;

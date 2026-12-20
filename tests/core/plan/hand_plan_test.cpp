@@ -1062,8 +1062,7 @@ void solve_round_trip_keeps_kv_and_ownership() {
     check(contains(res.plan_json, "\"host\": \"pageable\""), "pageable K/V: the file states the pageable tier");
   }
 
-  // Several candidate shapes: the per-shape solves write no file; the winner's is written and read back once, on
-  // its manifest built once more (shapes + 1 builds in all), with the winner's shape.
+  // Keep the winning manifest alive through export so no builder is invoked twice.
   {
     plan::PlacementInput in = toy_input(m);
     in.manifest = nullptr;
@@ -1083,8 +1082,8 @@ void solve_round_trip_keeps_kv_and_ownership() {
     halves.pass_rows = 8;
     in.candidate_shapes = {whole, halves};
     const auto res = plan::choose_placement(in);
-    check(res.ok && builds == 3, "several shapes: two shape solves, one more manifest build for the winner's file "
-                                 "(builds " + std::to_string(builds) + ", " + res.error + ")");
+    check(res.ok && builds == 2, "each candidate's manifest is built once, including the winner (builds " +
+                                  std::to_string(builds) + ", " + res.error + ")");
     HandPlan back;
     std::string err;
     const bool shaped =

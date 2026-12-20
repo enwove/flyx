@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/formula/rates.h"
 
-#include <numeric>
 #include "core/interfaces/op_sizing.h"
+#include <numeric>
 namespace flyx::plan {
 using namespace interfaces;
 int64_t step_pricing_position(const ResourceStep& s, int64_t fallback) {
@@ -43,7 +43,8 @@ StepWorkEstimate estimate_manifest_step_work(const ResourceManifest& m, int i, i
   return w;
 }
 bool build_step_speeds_from_hardware(const ResourceManifest& m, const HardwareProbe& hw,
-                                     const StepWorkEstimateFn& estimate, StepCosts* out, std::string* err) {
+                                     const StepWorkEstimateFn& estimate, StepCosts* out, std::string* err,
+                                     const ExpertHeatTable* heat, int launch_rows) {
   if (!out || !hw.valid()) {
     if (err) *err = "missing hardware rates";
     return false;
@@ -57,11 +58,12 @@ bool build_step_speeds_from_hardware(const ResourceManifest& m, const HardwarePr
   c.decode_pageable_copy_bytes_per_ms = hw.decode_copy_bytes_per_ms;
   c.host_pin_alloc_bytes_per_ms = hw.host_pin_alloc_bytes_per_ms;
   c.vmm = hw.vmm;
+  c.cpu_bytes_per_ms = hw.cpu_cold_bytes_per_ms;
   int64_t begin = 0;
   int chunk = 0, max_rows = 0;
   for (int i = 0; i < int(m.steps.size()); ++i) {
     auto& s = m.steps[i];
-    int rows = std::max(1, s.rows);
+    int rows = launch_rows > 0 ? launch_rows : std::max(1, s.rows);
     if (s.chunk != chunk) {
       begin += max_rows;
       max_rows = 0;
@@ -70,6 +72,35 @@ bool build_step_speeds_from_hardware(const ResourceManifest& m, const HardwarePr
     max_rows = std::max(max_rows, rows * (s.slice + 1));
     auto pos = step_pricing_position(s, begin);
     auto work = estimate ? estimate(i, rows, pos) : estimate_manifest_step_work(m, i, pos);
+    auto& access = c.accesses.emplace_back();
+    access.kv_bytes = work.kv_read_bytes;
+    if (c.cpu_bytes_per_ms > 0) access.cpu_start_ms = hw.price_host_compute_ms(0, uint64_t(work.row_handoff_bytes));
+    if (work.moe_n_experts > 0 && work.moe_top_k > 0) {
+      // The work estimate assumes uniform routing. Replace just that portion
+      // with distinct experts touched by these rows, once per step.
+      double prior = 0;
+      for (auto& u : s.uses)
+        if (size_t(u.object) < m.objects.size() && m.objects[u.object].kind == ObjectKind::expert_group)
+          prior += std::max(0., m.objects[u.object].prior_heat);
+      const auto uniform = double(work.moe_top_k) / work.moe_n_experts;
+      auto touch = [rows](double p) { return 1 - std::pow(std::clamp(1 - p, 0., 1.), rows); };
+      for (size_t j = 0; j < s.uses.size(); ++j) {
+        auto& u = s.uses[j];
+        if (size_t(u.object) >= m.objects.size()) continue;
+        auto& o = m.objects[u.object];
+        if (o.kind != ObjectKind::expert_group) continue;
+        const auto count = std::max(1u, o.expert_count);
+        double probability = uniform;
+        if (heat && heat->has_signal(o.owner.index))
+          probability = heat->heat_share(o.owner.index, o.expert_first, count) * work.moe_top_k / count;
+        else if (prior > 0)
+          probability = std::max(0., o.prior_heat) * work.moe_top_k / (prior * count);
+        const double bytes = double(u.bytes) * touch(probability);
+        access.experts.push_back({o.id, bytes});
+        work.weight_read_bytes += bytes - double(u.bytes) * touch(uniform);
+        if (j < work.use_read_bytes.size()) work.use_read_bytes[j] = bytes;
+      }
+    }
     auto p = hw.step_compute_parts(work, rows);
     c.step_compute_ms.push_back(p.priced_ms);
     c.step_parts.push_back(p);
@@ -226,9 +257,7 @@ namespace {
 double touched(const LayerStepGeometry& l, int rows) {
   return l.moe_total_weight_bytes * op_sizing::expected_expert_touch_share(rows, l.moe_top_k, l.moe_n_experts);
 }
-double dense_bytes(const LayerStepGeometry& l) {
-  return l.dense_weight_bytes + l.moe_router_and_shared_bytes;
-}
+double dense_bytes(const LayerStepGeometry& l) { return l.dense_weight_bytes + l.moe_router_and_shared_bytes; }
 double flops(const LayerStepGeometry& l) {
   return l.dense_flops_per_row + l.moe_router_and_shared_flops_per_row + l.moe_top_k * l.moe_flops_per_route;
 }
@@ -339,8 +368,8 @@ void ExactStepWorkModel::model_summary(double* active, double* f, uint64_t* tota
     for (auto& l : visits_) *f += flops(l);
   }
 }
-PrefillPassWork ExactStepWorkModel::prefill_pass_work(int rows, int64_t pos, int slice) const {
-  PrefillPassWork p;
+RowPassWork ExactStepWorkModel::prefill_pass_work(int rows, int64_t pos, int slice) const {
+  RowPassWork p;
   double per = 0;
   p.head_flops = 2. * head_hidden_ * head_vocab_out_;
   for (auto& l : visits_) {

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// plan::price_decode_round (core/plan/formula/rates.h): a decode round's price over a decode placement, the
+// plan::price_rows (core/plan/formula/rates.h): a decode round's price over a decode placement, the
 // physics the planner's steady decode pricing uses.  Pure CPU, a synthetic manifest of one MoE layer (128 experts in
 // two groups of 64, top-8) beside an embed and a head:
 //   * routed experts by their share: a skewed router (measured heat, or the model's prior) reads fewer distinct
@@ -141,14 +141,14 @@ void skewed_experts_read_less() {
   const HardwareProbe sp = speeds();
   const Model uniform = make(), prior = make(95.0, 5.0);
   const WalkPlan wp = resident(uniform);
-  DecodeRoundModel mu{&uniform.m, &wp, nullptr, estimate(), nullptr, &sp};
-  DecodeRoundModel mp{&prior.m, &wp, nullptr, estimate(), nullptr, &sp};
-  const DecodeRoundPrice u1 = price_decode_round(mu, 1, 64), p1 = price_decode_round(mp, 1, 64);
+  RowCostInput mu{&uniform.m, &wp, nullptr, estimate(), nullptr, &sp};
+  RowCostInput mp{&prior.m, &wp, nullptr, estimate(), nullptr, &sp};
+  const RowCost u1 = price_rows(mu, 1, 64), p1 = price_rows(mp, 1, 64);
   check(u1.ok && std::fabs(u1.expert_bytes - kTopK * 8.0 * double(kMiB)) < 1.0 &&
             std::fabs(p1.expert_bytes - u1.expert_bytes) < 0.05 * u1.expert_bytes,
         "one row: top_k experts' bytes, uniform or skewed (" + mib(u1.expert_bytes) + ", " + mib(p1.expert_bytes) +
             ")");
-  const DecodeRoundPrice u16 = price_decode_round(mu, 16, 64), p16 = price_decode_round(mp, 16, 64);
+  const RowCost u16 = price_rows(mu, 16, 64), p16 = price_rows(mp, 16, 64);
   check(p16.expert_bytes < 0.8 * u16.expert_bytes && p16.ms < u16.ms,
         "16 rows: the model's skewed prior reads fewer distinct expert bytes than uniform (" +
             mib(p16.expert_bytes) + " against " + mib(u16.expert_bytes) + "), the round cheaper (" + ms(p16.ms) +
@@ -157,8 +157,8 @@ void skewed_experts_read_less() {
   std::vector<uint64_t> counts(kExperts, 1);
   for (int e = 0; e < 64; ++e) counts[size_t(e)] = 200;
   heat.observe_decode(kLayer, counts);
-  DecodeRoundModel mh{&uniform.m, &wp, nullptr, estimate(), &heat, &sp};
-  const DecodeRoundPrice h16 = price_decode_round(mh, 16, 64);
+  RowCostInput mh{&uniform.m, &wp, nullptr, estimate(), &heat, &sp};
+  const RowCost h16 = price_rows(mh, 16, 64);
   check(heat.has_signal(kLayer) && h16.expert_bytes < 0.8 * u16.expert_bytes,
         "16 rows: measured heat takes the place of uniform (" + mib(h16.expert_bytes) + ")");
 }
@@ -167,17 +167,17 @@ void cold_experts_where_they_live() {
   const HardwareProbe sp = speeds();
   const Model x = make();
   const WalkPlan res = resident(x);
-  const DecodeRoundPrice all = price_decode_round({&x.m, &res, nullptr, estimate(), nullptr, &sp}, 4, 64);
+  const RowCost all = price_rows({&x.m, &res, nullptr, estimate(), nullptr, &sp}, 4, 64);
   WalkPlan cold = res;
   cold.keep[size_t(x.g1)] = Keep::host_read;
   std::vector<ObjectLocation> cpu(x.m.objects.size(), ObjectLocation::resident);
   cpu[size_t(x.g1)] = ObjectLocation::host_compute;
-  const DecodeRoundPrice on_cpu = price_decode_round({&x.m, &cold, &cpu, estimate(), nullptr, &sp}, 4, 64);
+  const RowCost on_cpu = price_rows({&x.m, &cold, &cpu, estimate(), nullptr, &sp}, 4, 64);
   const double serial = all.ms + on_cpu.cold_expert_bytes / sp.cpu_cold_bytes_per_ms;
   check(on_cpu.ok && on_cpu.cold_expert_bytes > 0 && on_cpu.ms > all.ms && on_cpu.ms < serial,
         "cold experts on the CPU: dearer than resident (" + ms(on_cpu.ms) + " against " + ms(all.ms) +
             "), cheaper than read serially beside the GPU's work (" + ms(serial) + ")");
-  const DecodeRoundPrice pinned = price_decode_round({&x.m, &cold, nullptr, estimate(), nullptr, &sp}, 4, 64);
+  const RowCost pinned = price_rows({&x.m, &cold, nullptr, estimate(), nullptr, &sp}, 4, 64);
   check(pinned.ms > all.ms && pinned.cold_ms > 0, "cold experts read in place from pinned memory: dearer than resident (" +
                                                       ms(pinned.ms) + ")");
 }
@@ -186,16 +186,16 @@ void kv_follows_the_step_work() {
   const HardwareProbe sp = speeds();
   const Model x = make();
   const WalkPlan wp = resident(x);
-  const DecodeRoundModel dense{&x.m, &wp, nullptr, estimate(), nullptr, &sp};
-  const DecodeRoundModel native{&x.m, &wp, nullptr, estimate(2048), nullptr, &sp};
-  const double d4 = price_decode_round(dense, 1, 4096).ms, d32 = price_decode_round(dense, 1, 32768).ms;
-  const double n4 = price_decode_round(native, 1, 4096).ms, n32 = price_decode_round(native, 1, 32768).ms;
+  const RowCostInput dense{&x.m, &wp, nullptr, estimate(), nullptr, &sp};
+  const RowCostInput native{&x.m, &wp, nullptr, estimate(2048), nullptr, &sp};
+  const double d4 = price_rows(dense, 1, 4096).ms, d32 = price_rows(dense, 1, 32768).ms;
+  const double n4 = price_rows(native, 1, 4096).ms, n32 = price_rows(native, 1, 32768).ms;
   check(d32 > d4 && std::fabs(n32 - n4) < 1e-9 && n32 < d32,
         "a native indexer's sparse K/V read: flat past its selection (" + ms(n4) + ", " + ms(n32) +
             "), a dense read grows (" + ms(d4) + ", " + ms(d32) + ")");
   WalkPlan host = wp;
   host.keep[size_t(x.kv)] = Keep::host_read;
-  const DecodeRoundPrice hosted = price_decode_round({&x.m, &host, nullptr, estimate(), nullptr, &sp}, 1, 32768);
+  const RowCost hosted = price_rows({&x.m, &host, nullptr, estimate(), nullptr, &sp}, 1, 32768);
   check(hosted.ms > d32 && std::fabs(hosted.kv_read_bytes - 32768.0 * kKvPerToken) < 1.0,
         "K/V read in place from host memory: dearer (" + ms(hosted.ms) + " against " + ms(d32) + ")");
 }
@@ -204,13 +204,13 @@ void nothing_without_inputs() {
   const HardwareProbe sp = speeds();
   HardwareProbe none;
   const Model x = make();
-  check(!price_decode_round({nullptr, nullptr, nullptr, estimate(), nullptr, &sp}, 1, 64).ok &&
-            !price_decode_round({&x.m, nullptr, nullptr, {}, nullptr, &sp}, 1, 64).ok &&
-            !price_decode_round({&x.m, nullptr, nullptr, estimate(), nullptr, &none}, 1, 64).ok,
+  check(!price_rows({nullptr, nullptr, nullptr, estimate(), nullptr, &sp}, 1, 64).ok &&
+            !price_rows({&x.m, nullptr, nullptr, {}, nullptr, &sp}, 1, 64).ok &&
+            !price_rows({&x.m, nullptr, nullptr, estimate(), nullptr, &none}, 1, 64).ok,
         "no manifest, estimate or valid speeds: nothing priced");
-  const DecodeRoundPrice no_walk = price_decode_round({&x.m, nullptr, nullptr, estimate(), nullptr, &sp}, 2, 64);
+  const RowCost no_walk = price_rows({&x.m, nullptr, nullptr, estimate(), nullptr, &sp}, 2, 64);
   const WalkPlan wp = resident(x);
-  const DecodeRoundPrice res = price_decode_round({&x.m, &wp, nullptr, estimate(), nullptr, &sp}, 2, 64);
+  const RowCost res = price_rows({&x.m, &wp, nullptr, estimate(), nullptr, &sp}, 2, 64);
   check(no_walk.ok && no_walk.ms == res.ms, "no placement: every object on the device");
 }
 

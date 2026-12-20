@@ -9,6 +9,7 @@
 //   * probe_hardware reads the caps before any backend fact (plan_facts), and keeps none where the backend has
 //     bound nothing yet, errs, or reports another layer count on the second read.
 // CPU only, synthetic inputs (no device, no weights); the times are formula outputs, not GPU measurements.
+#include "tests/common/row_request.h"
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -132,7 +133,6 @@ PlanRequest decode_request(const HardwareProbe* sp, uint64_t device_bytes, bool 
   req.work.rows = 1;
   req.work.pos_begin = 1024;
   req.work.max_ctx = 4096;
-  req.work.required_rows = 1;
   req.work.allow_host_compute = true;
   req.work.force_host_compute = force;
   req.state.budgets.device_bytes = device_bytes;
@@ -217,7 +217,7 @@ void test_split_after_spill() {
       Planner planner;
       auto req = decode_request(&sp, kTightDevice, force);
       req.state.budgets.pinned_bytes = uint64_t(pin_mb) << 20;
-      const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{1024, false});
+      const Plan p = planner.plan(flyx::test::row_at(req, 1024, false));
       check(p.ok && p.manifest, "decode with a constrained pinned tier");
       if (!p.ok || !p.manifest) continue;
       const auto& w = p.walk_plan;
@@ -252,10 +252,10 @@ void test_zero_pin_limit() {
   sp.cold_layer_caps.assign(kLayers, kAll);
   Planner planner;
   auto req = decode_request(&sp, 800ull << 20, true);
-  auto baseline = planner.plan(req, flyx::plan::Planner::Capacity{1024, true});
+  auto baseline = planner.plan(flyx::test::row_at(req, 1024, true));
   check(baseline.ok && !baseline.host_compute_keys.empty(), "baseline can use the CPU");
   req.state.pageable_weights_only = true;
-  auto p = planner.plan(req, flyx::plan::Planner::Capacity{1024, true});
+  auto p = planner.plan(flyx::test::row_at(req, 1024, true));
   check(p.ok && p.manifest && !p.host_read_keys.empty() && p.host_compute_keys.empty() &&
             p.walk_plan.cold_splits.empty(), "zero pin limit overrides cached and forced CPU placement: " + p.error);
   if (!p.ok || !p.manifest) return;
@@ -274,7 +274,7 @@ void test_pageable_pricing() {
     req.work.allow_host_compute = allow_cpu;
     req.state.budgets.pinned_bytes = uint64_t(pin_mb) << 20;
     Planner planner;
-    const auto p = planner.plan(req, flyx::plan::Planner::Capacity{1024, false});
+    const auto p = planner.plan(flyx::test::row_at(req, 1024, false));
     check(p.ok && p.exec_ms > 0, "priced a decode round");
     return p.exec_ms;
   };
@@ -291,7 +291,7 @@ void test_planner_mixed_caps() {
                         FLYX_COLD_CAP_GPU_MAPPED};
   {
     Planner planner;
-    const Plan p = planner.plan(decode_request(&sp, kTightDevice, /*force=*/true), flyx::plan::Planner::Capacity{1024, false});
+    const Plan p = planner.plan(flyx::test::row_at(decode_request(&sp, kTightDevice, /*force=*/true), 1024, false));
     check(p.ok, "forced, mixed caps: a plan");
     const LayerTargets t = targets_of(p);
     for (int l = 0; l < kLayers; ++l) check(t.cold[l] > 0, "forced, mixed caps: layer " + std::to_string(l) + " cold");
@@ -300,7 +300,7 @@ void test_planner_mixed_caps() {
   }
   {
     Planner planner;
-    const Plan p = planner.plan(decode_request(&sp, kTightDevice, /*force=*/false), flyx::plan::Planner::Capacity{1024, false});
+    const Plan p = planner.plan(flyx::test::row_at(decode_request(&sp, kTightDevice, /*force=*/false), 1024, false));
     check(p.ok, "automatic, mixed caps: a plan");
     const auto& policy = p.walk_plan.cold_splits;
     check(!policy.empty() && policy[0].gpu_read_ns, "auto publishes a priced policy");
@@ -323,7 +323,7 @@ void test_planner_missing_caps_and_evidence() {
   HardwareProbe none = cpu_favoured_speeds();  // the evidence, but no caps
   for (const bool force : {true, false}) {
     Planner planner;
-    const Plan p = planner.plan(decode_request(&none, kTightDevice, force), flyx::plan::Planner::Capacity{1024, false});
+    const Plan p = planner.plan(flyx::test::row_at(decode_request(&none, kTightDevice, force), 1024, false));
     const LayerTargets t = targets_of(p);
     check(p.ok && t.cold[0] > 0 && p.host_compute_keys.empty(),
           std::string(force ? "forced" : "automatic") + ", no caps: cold experts, none on the CPU");
@@ -331,7 +331,7 @@ void test_planner_missing_caps_and_evidence() {
   {
     PlanRequest req = decode_request(nullptr, kTightDevice, /*force=*/true);
     Planner planner;
-    const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{1024, false});
+    const Plan p = planner.plan(flyx::test::row_at(req, 1024, false));
     check(p.host_compute_keys.empty(), "forced without any speeds (so no caps): none on the CPU");
   }
   HardwareProbe no_evidence = cpu_favoured_speeds();
@@ -340,13 +340,13 @@ void test_planner_missing_caps_and_evidence() {
   {
     Planner planner;
     const Plan p =
-        planner.plan(decode_request(&no_evidence, kTightDevice, /*force=*/false), flyx::plan::Planner::Capacity{1024, false});
+        planner.plan(flyx::test::row_at(decode_request(&no_evidence, kTightDevice, /*force=*/false), 1024, false));
     check(p.ok && p.host_compute_keys.empty(), "automatic without the global evidence: none on the CPU");
   }
   {
     Planner planner;
     const Plan p =
-        planner.plan(decode_request(&no_evidence, kTightDevice, /*force=*/true), flyx::plan::Planner::Capacity{1024, false});
+        planner.plan(flyx::test::row_at(decode_request(&no_evidence, kTightDevice, /*force=*/true), 1024, false));
     const LayerTargets t = targets_of(p);
     bool all = p.ok;
     for (int l = 0; l < kLayers; ++l) all = all && t.cold[l] > 0 && t.cpu[l] == t.cold[l];
@@ -358,7 +358,7 @@ void test_planner_all_resident() {
   HardwareProbe sp = cpu_favoured_speeds();
   sp.cold_layer_caps.assign(kLayers, kAll);
   Planner planner;
-  const Plan p = planner.plan(decode_request(&sp, 16384ull << 20, /*force=*/true), flyx::plan::Planner::Capacity{1024, false});
+  const Plan p = planner.plan(flyx::test::row_at(decode_request(&sp, 16384ull << 20, /*force=*/true), 1024, false));
   const LayerTargets t = targets_of(p);
   check(p.ok && t.cold[0] == 0 && t.cold[1] == 0 && t.cold[2] == 0, "a roomy card keeps every expert resident");
   check(p.host_compute_keys.empty(), "forced with no cold expert: no CPU target, so no workers to start");

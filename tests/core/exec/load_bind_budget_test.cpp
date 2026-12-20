@@ -111,7 +111,6 @@ struct Fixture {
     r.work.rows = p->phase == 1 ? 1 : std::max(p->shape.rows, 1);
     r.work.pos_begin = 0;
     r.work.max_ctx = kCtx;
-    r.work.required_rows = p->phase == 1;
     r.include_lent_in_arena = include_lent;
     if (p->phase == 0) r.budget_for_shape = budget_for_shape;
     r.build_manifest = [](const ManifestRequest& mr) { return flyx::test::build_tiny_moe_manifest(mr); };

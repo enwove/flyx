@@ -198,7 +198,7 @@ struct MoeRig {
     req.state.budgets.device_bytes = 12 * kGiB;
     req.state.budgets.pinned_bytes = 10 * kGiB;
     req.state.budgets.ram_bytes = 28 * kGiB;
-    req.state.max_prefill_rows = 16384;
+    req.state.max_pass_rows = 16384;
     req.state.min_shape_rows = 512;
     req.work.max_ctx = 65536;
     req.work.session_id = 3;
@@ -775,11 +775,10 @@ Timed timed_plan(MoeRig& rig, int rows, bool decode, uint64_t prefill_shave = 0)
   }
   req.work.rows = rows;
   req.work.pos_begin = 0;
-  req.work.required_rows = decode;
   if (decode) req.work.pos_begin = 4096;
   Timed t;
   const double t0 = now_ms();
-  t.plan = decode ? planner.plan(req, flyx::plan::Planner::Capacity{req.work.post_ctx(), /*use_cache=*/false}) : planner.plan(req);
+  t.plan = planner.plan(req);
   t.ms = now_ms() - t0;
   return t;
 }
@@ -821,8 +820,8 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
     std::printf("  %-6s plan %8.2f ms (manifest builds %7.2f ms, planner %8.2f ms) objects %zu steps %zu "
                 "hash %016" PRIx64 " total %.4f ms walks %zu (depth probe %zu) shape %s/%d/%d d%d/%d\n",
                 c.name, best, build, best - build, first.manifest ? first.manifest->objects.size() : size_t(0),
-                first.walk_result.steps.size(), h, first.total_cost_ms, first.prefill_solver_walks_evaluated,
-                first.prefill_depth_probe_walks, first.shape.order == ManifestOrder::layer_by_layer ? "lbl" : "pbp",
+                first.walk_result.steps.size(), h, first.total_cost_ms, first.solver_walks_evaluated,
+                first.depth_probe_walks, first.shape.order == ManifestOrder::layer_by_layer ? "lbl" : "pbp",
                 first.shape.pass_rows, first.shape.sub_rows, first.walk_plan.pull_ahead, first.walk_plan.stage_ahead);
     if (dump) std::fprintf(dump, "%s %016" PRIx64 "\n", c.name, h);
     if (expect) {

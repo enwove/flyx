@@ -171,6 +171,8 @@ struct WalkResult {
   uint64_t vmm_unmapped_granules_total = 0;
   uint64_t vmm_access_granules_total = 0;
   double vmm_overhead_total_ms = 0.0;
+  // Initial publication can share a VMM granule across packed weights.
+  std::optional<uint64_t> published_granules;
   bool valid = true;
   const char* error = nullptr;
 };

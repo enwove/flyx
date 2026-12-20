@@ -4,14 +4,14 @@
 
 [The equations](../../core/plan/formula/links.h) use bytes, FLOPs and milliseconds.
 [The planner](../../core/plan/planner/planner.cpp) supplies the width and rates.
-[The placement code](../../core/plan/planner/placement.cpp) supplies the actual waits.
-[The quote](../../core/plan/planner/placement.cpp) checks all passes including a short tail.
+[The transfer timeline](../../core/plan/formula/cost.cpp) supplies the actual waits.
+[The quote](../../core/plan/planner/quote.cpp) checks all passes including a short tail.
 
 | Input | Source |
 | --- | --- |
 | Row count, starting position, split, active KV ranges | Request and pass manifests |
 | GEMM and attention work, weight and activation traffic, launch count | Model step estimates at the requested geometry |
-| Workspace and live row bytes | Intercept and slope from two manifests for ranking, actual step bytes for admission |
+| Workspace and live row bytes | Step lifetimes from the manifest of each candidate pass |
 | GEMM rate at kernel width, attention rate, HBM, H2D, D2H, mapped reads, CPU staging and mapping costs | HardwareProbe including available online updates. Attention falls back to the GEMM rate when absent. |
 | Resident objects, ownership, host tiers and three budgets | Current layout, decode layout and runtime snapshot |
 

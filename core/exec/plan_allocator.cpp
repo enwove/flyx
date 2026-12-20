@@ -144,7 +144,7 @@ uint64_t source_signature(const plan::Plan& p, const plan::Shape& shape) {
 
 interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const plan::Plan& p) {
   auto work = req.work;
-  work.required_rows = p.phase ? work.program_rows() : 0;
+  if (!p.phase && !work.passes) work.passes = plan::PassInputs{work.pos_begin, work.post_ctx()};
   auto request = plan::manifest_request(work, req.shape(), req.bound_model, work.post_ctx(), p.kv_indexed);
   if (p.phase && p.manifest && p.manifest_req.phase == interfaces::ManifestPhase::decode) {
     request.pos_begin = p.manifest_req.pos_begin;

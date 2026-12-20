@@ -11,8 +11,8 @@
 //     the next step needs (worse than additive), a D2H write-back (other direction: hidden behind the drain) and the
 //     same write-back under a host DDR cap (shared); a Keep::host_read read and the fetch in one step; no fetch (an
 //     empty or all-zero vector) is the old price to the bit; a vector of another length is refused;
-//   * propose_deeper_prefill_depth replays the fetch as compute;
-//   * PrefillPricing: no hosted fetch (no geometry, paged homes, a zero quote, every row inside the prefix) prices
+//   * propose_deeper_depth replays the fetch as compute;
+//   * PassPricing: no hosted fetch (no geometry, paged homes, a zero quote, every row inside the prefix) prices
 //     every quote to the bit as without one; compute-only passes cost their walk plus bytes / rate; a streaming
 //     candidate's passes equal independent price_walk_pass calls on the attributed speeds (each byte once, the last
 //     pass's fetch inside its ttft, never added again); a manifest without readers falls back to the old serial
@@ -391,20 +391,20 @@ void test_windows() {
 void test_replay() {
   Lanes l = lanes({1.0, 1.0, 1.0});
   l.wr.steps[1].pull_for_next.push_back(Piece{0, 0, 5000, 0});  // 5 ms, used by step 2
-  const auto plain = propose_deeper_prefill_depth(l.m, l.wp, l.wr, l.sp, 3);
+  const auto plain = propose_deeper_depth(l.m, l.wp, l.wr, l.sp, 3);
   StepCosts sp = l.sp;
   sp.hosted_read_bytes = {0, 0, 1000};
-  const auto hosted = propose_deeper_prefill_depth(l.m, l.wp, l.wr, sp, 3);
+  const auto hosted = propose_deeper_depth(l.m, l.wp, l.wr, sp, 3);
   check(plain && hosted && plain->pull_ahead == 2 && hosted->pull_ahead == 2, "both propose pulling two ahead");
   check(plain && hosted && plain->source_replay_ms == 7.0 && plain->replay_ms == 6.0 &&
             hosted->source_replay_ms == 8.0 && hosted->replay_ms == 7.0,
         "the fetch adds its 1 ms to the last step's compute in both replays");
   sp.hosted_read_bytes = {0, 1000};
-  check(!propose_deeper_prefill_depth(l.m, l.wp, l.wr, sp, 3), "a fetch vector of another length: no proposal");
+  check(!propose_deeper_depth(l.m, l.wp, l.wr, sp, 3), "a fetch vector of another length: no proposal");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// PrefillPricing over a work's passes.
+// PassPricing over a work's passes.
 
 struct Ids {
   int embed = -1, head = -1, rows = -1;
@@ -503,15 +503,15 @@ StepWorkEstimate work(const ResourceManifest& m, int s, int rows, int64_t ctx) {
   return w;
 }
 
-PrefillPassSplit split_of(int64_t begin, int64_t end, std::vector<int64_t> cuts) {
-  PrefillPassInputs in;
+PassSplit split_of(int64_t begin, int64_t end, std::vector<int64_t> cuts) {
+  PassInputs in;
   in.begin = begin;
   in.end = end;
   for (int64_t c : cuts) check(in.add_cut(c), "the cut is accepted");
-  PrefillPassSplit s;
+  PassSplit s;
   std::string err;
-  check(PrefillPassSplit::make(in, Shape{int(end - begin), ManifestOrder::pass_by_pass, 0, 4096},
-                               PrefillPassLimitsReader{}, &s, &err) == PrefillSplitStatus::ok,
+  check(PassSplit::make(in, Shape{int(end - begin), ManifestOrder::pass_by_pass, 0, 4096},
+                               PassLimitsReader{}, &s, &err) == SplitStatus::ok,
         "the split is made");
   return s;
 }
@@ -519,10 +519,10 @@ PrefillPassSplit split_of(int64_t begin, int64_t end, std::vector<int64_t> cuts)
 struct Harness {
   HardwareProbe hw = speeds();
   std::unordered_set<uint64_t> decode_keys;
-  PrefillPricingInputs in;
-  Harness(const PrefillPassSplit& split, bool native, std::shared_ptr<const SessionKvGeometry> g) {
+  PassPricingInputs in;
+  Harness(const PassSplit& split, bool native, std::shared_ptr<const SessionKvGeometry> g) {
     in.split = &split;
-    in.pass_manifest = [native](const PrefillPass& p) {
+    in.pass_manifest = [native](const RowPass& p) {
       return std::make_shared<const ResourceManifest>(pass_manifest(p.pos, p.rows, native));
     };
     in.speeds = &hw;
@@ -562,10 +562,10 @@ WalkSource source_of(const ResourceManifest& m, const WalkPlan& wp) {
   return s;
 }
 
-PrefillQuote quote_with(bool native, std::shared_ptr<const SessionKvGeometry> g, int resident_experts,
-                        const PrefillPassSplit& split) {
+PlanQuote quote_with(bool native, std::shared_ptr<const SessionKvGeometry> g, int resident_experts,
+                        const PassSplit& split) {
   Harness h(split, native, std::move(g));
-  PrefillPricing pricing(h.in);
+  PassPricing pricing(h.in);
   check(pricing.ok(), "the pricing is built: " + pricing.error());
   Ids ids;
   const ResourceManifest m = pass_manifest(0, 3000, native, &ids);
@@ -573,7 +573,7 @@ PrefillQuote quote_with(bool native, std::shared_ptr<const SessionKvGeometry> g,
   return pricing.quote(source_of(m, wp));
 }
 
-bool same_quote(const PrefillQuote& a, const PrefillQuote& b) {
+bool same_quote(const PlanQuote& a, const PlanQuote& b) {
   if (a.feasible != b.feasible || a.keys.total_ms != b.keys.total_ms || a.keys.traffic_bytes != b.keys.traffic_bytes ||
       a.pass_ms != b.pass_ms || a.compute_ms != b.compute_ms || a.exposed_transfer_ms != b.exposed_transfer_ms ||
       a.hosted_kv_ms != b.hosted_kv_ms || a.hosted_bytes != b.hosted_bytes || a.passes.size() != b.passes.size()) {
@@ -592,10 +592,10 @@ bool same_quote(const PrefillQuote& a, const PrefillQuote& b) {
 constexpr uint64_t kPassRowsPast[3] = {2920, 4096, 2904};
 
 void test_no_hosted_unchanged() {
-  const PrefillPassSplit split = split_of(0, 10000, {3000});
+  const PassSplit split = split_of(0, 10000, {3000});
   for (int experts : {2, 1}) {
     for (bool native : {true, false}) {
-      const PrefillQuote base = quote_with(native, nullptr, experts, split);
+      const PlanQuote base = quote_with(native, nullptr, experts, split);
       check(base.feasible && base.hosted_bytes == 0 && base.hosted_kv_ms == 0.0, "the base quote fetches nothing");
       for (const auto& g : {geometry(kRowQuote, KvHome::paged), geometry(0)}) {
         check(same_quote(quote_with(native, g, experts, split), base),
@@ -603,16 +603,16 @@ void test_no_hosted_unchanged() {
       }
     }
     // Every row inside the dense prefix: a 64-row prompt.
-    const PrefillPassSplit tiny = split_of(0, 64, {});
+    const PassSplit tiny = split_of(0, 64, {});
     check(same_quote(quote_with(true, geometry(kRowQuote), experts, tiny), quote_with(true, nullptr, experts, tiny)),
           "every row inside the dense prefix: nothing fetched, nothing priced");
   }
 }
 
 void test_compute_only_passes() {
-  const PrefillPassSplit split = split_of(0, 10000, {3000});
-  const PrefillQuote base = quote_with(true, nullptr, 2, split);
-  const PrefillQuote q = quote_with(true, geometry(kRowQuote), 2, split);
+  const PassSplit split = split_of(0, 10000, {3000});
+  const PlanQuote base = quote_with(true, nullptr, 2, split);
+  const PlanQuote q = quote_with(true, geometry(kRowQuote), 2, split);
   check(base.feasible && q.feasible && q.passes.size() == 3, "both priced over three passes");
   double extra = 0.0;
   for (size_t k = 0; k < 3 && k < q.passes.size(); ++k) {
@@ -635,14 +635,14 @@ void test_compute_only_passes() {
 // Streamed experts: every pass pulls while it fetches.  Each pass equals price_walk_pass on its own walk with the
 // attributed speeds, and the quote's total adds them as the walk does: every byte once.
 void test_streaming_against_independent_passes() {
-  const PrefillPassSplit split = split_of(0, 10000, {3000});
+  const PassSplit split = split_of(0, 10000, {3000});
   const auto g = geometry(4 * kRowQuote);  // ~1.1 ms a pass's fetch beside its 0.8 ms pulls
   Harness h(split, true, g);
-  PrefillPricing pricing(h.in);
+  PassPricing pricing(h.in);
   Ids ids;
   const ResourceManifest m = pass_manifest(0, 3000, true, &ids);
   const WalkPlan wp = candidate(m, ids, 1);
-  const PrefillQuote q = pricing.quote(source_of(m, wp));
+  const PlanQuote q = pricing.quote(source_of(m, wp));
   check(q.feasible && q.passes.size() == 3, "the streaming candidate is priced");
 
   double before_last = 0.0, last_total = 0.0, move_in = 0.0, hosted_ms = 0.0;
@@ -688,10 +688,10 @@ void test_streaming_against_independent_passes() {
 
 // No reader step: the old rule, one serial block after each pass's walk price, to the bit.
 void test_serial_fallback() {
-  const PrefillPassSplit split = split_of(0, 10000, {3000});
+  const PassSplit split = split_of(0, 10000, {3000});
   for (int experts : {2, 1}) {
-    const PrefillQuote base = quote_with(false, nullptr, experts, split);
-    const PrefillQuote q = quote_with(false, geometry(kRowQuote), experts, split);
+    const PlanQuote base = quote_with(false, nullptr, experts, split);
+    const PlanQuote q = quote_with(false, geometry(kRowQuote), experts, split);
     check(base.feasible && q.feasible && q.passes.size() == 3, "both priced");
     double before_last = 0.0, serial = 0.0;
     for (size_t k = 0; k < 3 && k < q.passes.size(); ++k) {

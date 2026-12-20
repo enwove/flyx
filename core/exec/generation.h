@@ -384,7 +384,7 @@ class Generation {
   plan::Plan unified_prefill_plan_{};  // the latest solve for the remaining prompt (replaced on a recompute)
   plan::Shape unified_prefill_pass_shape_{};  // the shape the current pass was prepared and lowered with
   // The latest solve's passes (prefill_passes.h): the next one, and PlanAllocator::epoch() after the last prepare.
-  plan::PrefillPassSchedule unified_prefill_schedule_;
+  plan::PassSchedule unified_prefill_schedule_;
   flyx_plan* unified_prefill_handle_ = nullptr;
   double unified_prefill_pass_t0_ = 0.0;
   int unified_prefill_pass_rows_ = 0;
@@ -416,7 +416,7 @@ class Generation {
   void unified_check_mid_decode_heat_rebalance();
   bool unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out);
   // What decides where the remaining prompt's passes end, besides the solved shape (the unified prefill's split).
-  plan::PrefillPassInputs unified_prefill_inputs(int align) const;
+  plan::PassInputs unified_prefill_inputs(int align) const;
   exec::PreparedStep plan_remaining_prefill(int align, exec::PrefillPreview* preview = nullptr);
   void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);

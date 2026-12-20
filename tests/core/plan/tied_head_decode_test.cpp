@@ -5,6 +5,7 @@
 // table, four 64 MiB dense layers, a head holding its norm alone) the device budget shrinks until something must stay
 // in host memory: the first to go is a dense layer, never the table; a head that reads only its own matrix leaves the
 // table to go first.  CPU only, synthetic inputs (no device, no weights).
+#include "tests/common/row_request.h"
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -109,13 +110,12 @@ Placement place(bool tied, uint64_t device_bytes) {
   req.work.rows = 1;
   req.work.pos_begin = 1024;
   req.work.max_ctx = 4096;
-  req.work.required_rows = 1;
   req.state.budgets.device_bytes = device_bytes;
   req.state.budgets.pinned_bytes = 8192 * kMiB;
   req.state.budgets.ram_bytes = 16384 * kMiB;
   req.state.active_classes_mask = ~0u;
   Planner planner;
-  const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{1024, false});
+  const Plan p = planner.plan(flyx::test::row_at(req, 1024, false));
   Placement out;
   if (!p.ok || p.layers.size() != size_t(kLayers) + 2) return out;
   out.ok = true;

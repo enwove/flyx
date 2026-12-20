@@ -13,12 +13,6 @@ struct WorkBatch {
   int round_width = 0;
 
   int widest_round_rows = 0;
-  // Zero permits slicing. A lowered program consumes this many rows atomically.
-  int required_rows = 0;
-  WorkBatch bind_program() && {
-    required_rows = program_rows();
-    return std::move(*this);
-  }
   bool kv_fp8 = true;
   bool kv_draft = false;
   std::optional<interfaces::KvIndexerSpec> kv_indexer;
@@ -28,8 +22,17 @@ struct WorkBatch {
   bool force_host_compute = false;
   int expert_group_size = 8;
 
-  std::optional<PrefillPassInputs> prefill_passes;
+  std::optional<PassInputs> passes;
 
+  // Only lowering needs the backend program ABI. A scheduled one-row
+  // tail still has the prompt program's checkpoint and output contract.
+  interfaces::ManifestPhase manifest_phase() const {
+    return rows == 1 && !passes ? interfaces::ManifestPhase::decode : interfaces::ManifestPhase::prefill;
+  }
+
+  // Shared by the planner cache and the live launch shortcut. Position
+  // is bucketed only for a single unscheduled row.
+  uint64_t layout_key() const;
   int64_t post_ctx() const;
   int64_t decode_guard_rows() const;
   int64_t decode_demand_end(int64_t end) const;
@@ -59,7 +62,7 @@ struct RealProbe {
   std::vector<LayerResidency2D> current_layers;
   uint32_t active_classes_mask = ~0u;
   std::optional<VmmCostModel> vmm_cost;
-  int max_prefill_rows = 16384;
+  int max_pass_rows = 16384;
   int min_shape_rows = 512;
   bool allow_layer_by_layer = true;
   bool include_lent_in_arena = true;
@@ -98,12 +101,15 @@ struct RealProbe {
 struct Plan {
   bool ok = false;
   std::string error;
-  bool is_decode_layout = false;
+  // Borrow a published layout without copying its walk. Clearing or
+  // evicting the planner cache also invalidates the execution shortcut.
+  std::weak_ptr<const Plan> cached;
   bool cache_hit = false;
   bool kv_indexed = false;
   uint64_t layout_hash = 0;
   int phase = 0;
   Shape shape;
+  PassSplit passes;
   std::vector<LayerResidency2D> layers;
   WalkPlan walk_plan;
   WalkResult walk_result;
@@ -136,15 +142,15 @@ struct Plan {
 
   bool manual_origin = false;
 
-  size_t prefill_solver_walks_evaluated = 0;
-  bool prefill_solver_budget_exhausted = false;
-  bool prefill_solver_exact = false;
+  size_t solver_walks_evaluated = 0;
+  bool solver_budget_exhausted = false;
+  bool solver_exact = false;
 
-  int prefill_depth_probe_pull = 0;
-  int prefill_depth_probe_stage = 0;
-  size_t prefill_depth_probe_walks = 0;
-  bool prefill_depth_probe_truncated = false;
-  bool prefill_depth_probe_won = false;
+  int depth_probe_pull = 0;
+  int depth_probe_stage = 0;
+  size_t depth_probe_walks = 0;
+  bool depth_probe_truncated = false;
+  bool depth_probe_won = false;
 };
 
 using BuildManifestForRequestFn = std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)>;
@@ -187,6 +193,7 @@ struct PlanRequest {
   std::vector<ShapeCandidateSummary>* evaluated_shapes = nullptr;
 
   bool reusable_tree_manifest = false;
+  bool use_cache = true;
 };
 
 uint64_t compute_plan_layout_hash(const interfaces::ResourceManifest& manifest, const WalkPlan& wp, const Shape& shape,
@@ -218,15 +225,7 @@ uint64_t resident_key_hash(const std::unordered_set<uint64_t>& keys);
 class Planner {
  public:
   explicit Planner(Formula formula = {}) : costs(formula) {}
-  struct Capacity {
-    int64_t end;
-    bool cache = true;
-  };
-  struct Lookup {
-    uint64_t resident;
-  };
-  Plan plan(const PlanRequest&, std::optional<Capacity> reserve = std::nullopt);
-  std::shared_ptr<const Plan> plan(const PlanRequest&, Lookup lookup);
+  Plan plan(const PlanRequest&);
   void clear_cache();
   uint64_t decode_layout_cache_hits() const { return hit[1]; }
   uint64_t decode_layout_cache_misses() const { return miss[1]; }
@@ -243,7 +242,7 @@ class Planner {
   };
   std::unordered_map<uint64_t, Entry> cache;
   std::array<uint64_t, 2> hit{}, miss{};
-  uint64_t fingerprint(const PlanRequest&, int64_t end, uint64_t resident, bool fixed);
+  uint64_t fingerprint(const PlanRequest&, uint64_t resident);
 };
 struct LoadReservation {
   uint64_t host_peak_bytes = 0;

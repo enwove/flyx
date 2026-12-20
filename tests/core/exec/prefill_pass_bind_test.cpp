@@ -208,7 +208,7 @@ struct Fixture {
       st.budgets.device_bytes = 4096 * kMiB;
       st.budgets.pinned_bytes = 4096 * kMiB;
       st.budgets.ram_bytes = 8192 * kMiB;
-      st.max_prefill_rows = 8192;
+      st.max_pass_rows = 8192;
       st.min_shape_rows = 512;
       return st;
     };
@@ -232,19 +232,19 @@ struct Fixture {
 void test_narrow_first_pass_binds_once() {
   Fixture f;
   WorkBatch w = f.prompt(0, 6000);
-  PrefillPassInputs in;
+  PassInputs in;
   in.begin = 0;
   in.end = 6000;
   in.base_chunk = 4096;
-  in.limits = PrefillPassLimits{INT32_MAX, INT32_MAX};
+  in.limits = PassLimits{INT32_MAX, INT32_MAX};
   CHECK(in.add_cut(100));
-  w.prefill_passes = in;
+  w.passes = in;
   const PreparedStep prep = f.loop.prepare_step(w);
   if (!prep.ok) std::fprintf(stderr, "  prepare_step: %s\n", prep.error.c_str());
   CHECK(prep.ok);
   CHECK(prep.passes.has_value());
   if (!prep.ok || !prep.passes) return;
-  const PrefillPass first = prep.passes->first();
+  const RowPass first = prep.passes->first();
   CHECK(first.pos == 0 && first.rows == 100 && first.narrowed);
   CHECK(f.mock.calls == 1);  // the pass's own shape only: never the plan's width first
   CHECK(prep.bound_shape.rows == 100 && prep.bound_shape.pass_rows == 100);
@@ -256,9 +256,9 @@ void test_narrow_first_pass_binds_once() {
                                             : 6000));
 
   // The schedule continues on that split: the next pass is the split's second, at its absolute position.
-  PrefillPassSchedule sched;
+  PassSchedule sched;
   sched.begin(*prep.passes);
-  PrefillPass p;
+  RowPass p;
   CHECK(sched.next(&p) && p.index == 0 && p.rows == 100);
   sched.epoch = f.alloc.epoch();
   CHECK(sched.serves(100, f.alloc.epoch()));
@@ -281,10 +281,10 @@ void test_narrow_first_pass_binds_once() {
 void test_plan_width_first_pass_keeps_plan_shape() {
   Fixture f;
   WorkBatch w = f.prompt(0, 300);  // shorter than any pass the planner picks: one pass of every row
-  PrefillPassInputs in;
+  PassInputs in;
   in.begin = 0;
   in.end = 300;
-  w.prefill_passes = in;
+  w.passes = in;
   const PreparedStep prep = f.loop.prepare_step(w);
   CHECK(prep.ok && prep.passes && f.mock.calls == 1);
   if (!prep.ok || !prep.passes) return;
@@ -297,32 +297,31 @@ void test_refused_before_bind_and_lazy_limits() {
   Fixture f;
   // Wider than the base pass, no limits and no reader.
   WorkBatch w = f.prompt(0, 6000);
-  PrefillPassInputs in;
+  PassInputs in;
   in.begin = 0;
   in.end = 6000;
   in.base_chunk = 16;  // any planned pass is wider: max_rows decides
-  w.prefill_passes = in;
+  w.passes = in;
   PreparedStep prep = f.loop.prepare_step(w);
   CHECK(!prep.ok && prep.failure == PrepareFailure::rejected && f.mock.calls == 0 && !prep.passes);
   // With a reader: read once, bound once.
   int reads = 0;
   prep = f.loop.prepare_step(w, [&] {
     ++reads;
-    return PrefillPassLimits{1000, INT32_MAX};
+    return PassLimits{1000, INT32_MAX};
   });
   CHECK(prep.ok && reads == 1 && f.mock.calls == 1);
   if (prep.ok && prep.passes) CHECK(prep.passes->width() <= 1000 && prep.bound_shape.rows <= 1000);
   // Inputs that do not describe the work.
   WorkBatch bad = f.prompt(64, 6000);
   in.begin = 0;
-  bad.prefill_passes = in;
+  bad.passes = in;
   const int calls = f.mock.calls;
-  prep = f.loop.prepare_step(bad, [] { return PrefillPassLimits{INT32_MAX, INT32_MAX}; });
+  prep = f.loop.prepare_step(bad, [] { return PassLimits{INT32_MAX, INT32_MAX}; });
   CHECK(!prep.ok && prep.failure == PrepareFailure::rejected && f.mock.calls == calls);
-  // A decode round ignores a pass list and builds nothing for it.
+  // A single unscheduled row needs no split.
   WorkBatch dec = f.prompt(6000, 6001);
-  dec.required_rows = 1;
-  dec.prefill_passes = in;
+  dec.passes.reset();
   prep = f.loop.prepare_step(dec);
   CHECK(!prep.passes);
 }
@@ -348,8 +347,8 @@ void test_limits_frozen_before_solve() {
   }
   int reads = 0;
   int queries_at_read = -1;
-  const PrefillPassLimits frozen{1000, 77};
-  const PrefillPassLimitsReader reader = [&] {
+  const PassLimits frozen{1000, 77};
+  const PassLimitsReader reader = [&] {
     ++reads;
     queries_at_read = budget_queries;
     return frozen;
@@ -357,17 +356,17 @@ void test_limits_frozen_before_solve() {
 
   // Wider than the base pass: read before pricing, bound with the same answer.
   WorkBatch w = f.prompt(0, 6000);
-  PrefillPassInputs in;
+  PassInputs in;
   in.begin = 0;
   in.end = 6000;
   in.base_chunk = 16;
-  w.prefill_passes = in;
+  w.passes = in;
   const PreparedStep prep = f.loop.prepare_step(w, reader);
   if (!prep.ok) std::fprintf(stderr, "  prepare_step: %s\n", prep.error.c_str());
   CHECK(prep.ok && prep.passes);
   CHECK(reads == 1 && queries_at_read == 0 && budget_queries > 0);
   if (prep.ok && prep.passes) {
-    const std::optional<PrefillPassLimits>& bound = prep.passes->inputs().limits;
+    const std::optional<PassLimits>& bound = prep.passes->inputs().limits;
     CHECK(bound && bound->max_rows == frozen.max_rows && bound->max_snap_lag == frozen.max_snap_lag);
     CHECK(prep.passes->width() <= 1000 && prep.bound_shape.rows <= 1000);
   }
@@ -381,27 +380,27 @@ void test_limits_frozen_before_solve() {
   // Nothing a split could read them for: no read.
   const int r0 = reads;
   WorkBatch narrow = f.prompt(0, 6000);
-  PrefillPassInputs nin;
+  PassInputs nin;
   nin.begin = 0;
   nin.end = 6000;
   nin.base_chunk = 8192;  // no pass is wider than the base pass
   nin.align = 64;
   CHECK(nin.add_cut(100));  // unaligned, no prefill_snapshot: never kept inside a pass
-  narrow.prefill_passes = nin;
+  narrow.passes = nin;
   PreparedStep np = f.loop.prepare_step(narrow, reader);
   CHECK(np.ok && reads == r0);
   // An aligned cut the backend may keep inside a pass: read once.
-  PrefillPassInputs ain = nin;
+  PassInputs ain = nin;
   ain.cut_count = 0;
   CHECK(ain.add_cut(128));
-  narrow.prefill_passes = ain;
+  narrow.passes = ain;
   np = f.loop.prepare_step(narrow, reader);
   CHECK(np.ok && reads == r0 + 1);
   if (np.ok && np.passes) CHECK(np.passes->inputs().limits && np.passes->inputs().limits->max_snap_lag == 77);
   // Limits already in the inputs: never read again.
-  PrefillPassInputs lin = in;
-  lin.limits = PrefillPassLimits{2000, 0};
-  w.prefill_passes = lin;
+  PassInputs lin = in;
+  lin.limits = PassLimits{2000, 0};
+  w.passes = lin;
   np = f.loop.prepare_step(w, reader);
   CHECK(np.ok && reads == r0 + 1);
   if (np.ok && np.passes) CHECK(np.passes->inputs().limits->max_rows == 2000);
@@ -409,8 +408,7 @@ void test_limits_frozen_before_solve() {
   // A decode round reads nothing and builds no split.
   const uint64_t planned = f.loop.steps_planned();
   WorkBatch dec = f.prompt(6000, 6001);
-  dec.required_rows = 1;
-  dec.prefill_passes = in;
+  dec.passes.reset();
   np = f.loop.prepare_step(dec, reader);
   CHECK(reads == r0 + 1 && !np.passes);
   // Rows the inputs do not describe (or none): refused before any read, solve or bind.
@@ -418,13 +416,13 @@ void test_limits_frozen_before_solve() {
   const uint64_t planned_after_decode = f.loop.steps_planned();
   CHECK(planned_after_decode == planned + 1);
   WorkBatch bad = f.prompt(64, 6000);
-  bad.prefill_passes = in;  // begins at 0
+  bad.passes = in;  // begins at 0
   np = f.loop.prepare_step(bad, reader);
   CHECK(!np.ok && np.failure == PrepareFailure::rejected && !np.passes);
   WorkBatch none = f.prompt(0, 0);
-  PrefillPassInputs zin;
+  PassInputs zin;
   zin.base_chunk = 16;
-  none.prefill_passes = zin;
+  none.passes = zin;
   np = f.loop.prepare_step(none, reader);
   CHECK(!np.ok && np.failure == PrepareFailure::rejected);
   CHECK(reads == r0 + 1 && f.mock.calls == calls && f.loop.steps_planned() == planned_after_decode);
@@ -435,18 +433,18 @@ void test_limits_frozen_before_solve() {
 void test_epoch_recompute_from_position() {
   Fixture f;
   WorkBatch w = f.prompt(0, 6000);
-  PrefillPassInputs in;
+  PassInputs in;
   in.begin = 0;
   in.end = 6000;
-  in.limits = PrefillPassLimits{INT32_MAX, INT32_MAX};
+  in.limits = PassLimits{INT32_MAX, INT32_MAX};
   CHECK(in.add_cut(100));
-  w.prefill_passes = in;
+  w.passes = in;
   const PreparedStep prep = f.loop.prepare_step(w);
   CHECK(prep.ok && prep.passes);
   if (!prep.ok || !prep.passes) return;
-  PrefillPassSchedule sched;
+  PassSchedule sched;
   sched.begin(*prep.passes);
-  PrefillPass p;
+  RowPass p;
   CHECK(sched.next(&p));
   sched.epoch = f.alloc.epoch();
   CHECK(sched.serves(100, f.alloc.epoch()));
@@ -455,12 +453,12 @@ void test_epoch_recompute_from_position() {
   CHECK(!sched.serves(100, f.alloc.epoch()));
   sched.clear();
   WorkBatch rest = f.prompt(100, 6000);
-  PrefillPassInputs rin;
+  PassInputs rin;
   rin.begin = 100;
   rin.end = 6000;
-  rest.prefill_passes = rin;
+  rest.passes = rin;
   const int calls = f.mock.calls;
-  const PreparedStep again = f.loop.prepare_step(rest, [] { return PrefillPassLimits{INT32_MAX, INT32_MAX}; });
+  const PreparedStep again = f.loop.prepare_step(rest, [] { return PassLimits{INT32_MAX, INT32_MAX}; });
   CHECK(again.ok && again.passes && f.mock.calls == calls + 1);
   if (!again.ok || !again.passes) return;
   sched.begin(*again.passes);

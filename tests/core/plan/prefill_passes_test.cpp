@@ -46,8 +46,8 @@ Shape shape(int rows, int pass_rows, ManifestOrder order = ManifestOrder::pass_b
   return s;
 }
 
-PrefillPassInputs inputs(int64_t begin, int64_t end, int align = 1, int base = 0) {
-  PrefillPassInputs in;
+PassInputs inputs(int64_t begin, int64_t end, int align = 1, int base = 0) {
+  PassInputs in;
   in.begin = begin;
   in.end = end;
   in.align = align;
@@ -56,7 +56,7 @@ PrefillPassInputs inputs(int64_t begin, int64_t end, int align = 1, int base = 0
 }
 
 // FreshPasses as Generation::fresh_passes() derives them from a prompt's checkpoints.
-void fresh_from(PrefillPassInputs* in, int64_t last_checkpoint, int64_t n) {
+void fresh_from(PassInputs* in, int64_t last_checkpoint, int64_t n) {
   in->fresh_cut = last_checkpoint;
   in->fresh_last = (in->align == 1 && in->base_chunk > FLYX_MAX_ROWS)
                        ? last_checkpoint + (n - 1 - last_checkpoint) / in->base_chunk * in->base_chunk
@@ -65,8 +65,8 @@ void fresh_from(PrefillPassInputs* in, int64_t last_checkpoint, int64_t n) {
 
 struct Counted {
   int reads = 0;
-  PrefillPassLimits limits{INT32_MAX, INT32_MAX};
-  PrefillPassLimitsReader reader() {
+  PassLimits limits{INT32_MAX, INT32_MAX};
+  PassLimitsReader reader() {
     return [this] {
       ++reads;
       return limits;
@@ -74,42 +74,42 @@ struct Counted {
   }
 };
 
-std::vector<PrefillPass> all(const PrefillPassSplit& s) {
-  std::vector<PrefillPass> out;
-  PrefillPassCursor c = s.start();
-  PrefillPass p;
+std::vector<RowPass> all(const PassSplit& s) {
+  std::vector<RowPass> out;
+  PassCursor c = s.start();
+  RowPass p;
   while (s.next(&c, &p)) out.push_back(p);
   return out;
 }
 
-std::vector<int> rows_of(const std::vector<PrefillPass>& ps) {
+std::vector<int> rows_of(const std::vector<RowPass>& ps) {
   std::vector<int> r;
   for (const auto& p : ps) r.push_back(p.rows);
   return r;
 }
 
-std::vector<int64_t> pos_of(const std::vector<PrefillPass>& ps) {
+std::vector<int64_t> pos_of(const std::vector<RowPass>& ps) {
   std::vector<int64_t> r;
   for (const auto& p : ps) r.push_back(p.pos);
   return r;
 }
 
-bool make_ok(const PrefillPassInputs& in, const Shape& sh, PrefillPassSplit* s,
-             const PrefillPassLimitsReader& rd = {}) {
+bool make_ok(const PassInputs& in, const Shape& sh, PassSplit* s,
+             const PassLimitsReader& rd = {}) {
   std::string err;
-  const PrefillSplitStatus st = PrefillPassSplit::make(in, sh, rd, s, &err);
-  if (st != PrefillSplitStatus::ok) std::fprintf(stderr, "  split refused: %s\n", err.c_str());
-  return st == PrefillSplitStatus::ok;
+  const SplitStatus st = PassSplit::make(in, sh, rd, s, &err);
+  if (st != SplitStatus::ok) std::fprintf(stderr, "  split refused: %s\n", err.c_str());
+  return st == SplitStatus::ok;
 }
 
 // 10,000 rows, 4,096-row passes, a cut at 3,000 the backend cannot keep (alignment 1): [3000, 4096, 2904].
 void test_cut_3000() {
   for (const bool fresh : {false, true}) {
-    PrefillPassInputs in = inputs(0, 10000, 1, 4096);
+    PassInputs in = inputs(0, 10000, 1, 4096);
     CHECK(in.add_cut(3000));
     if (fresh) fresh_from(&in, 3000, 10000);  // last pass at 7,096: 2,904 rows, longer than a round's
     Counted lim;
-    PrefillPassSplit s;
+    PassSplit s;
     CHECK(make_ok(in, shape(10000, 4096), &s, lim.reader()));
     const auto ps = all(s);
     CHECK((rows_of(ps) == std::vector<int>{3000, 4096, 2904}));
@@ -126,14 +126,14 @@ void test_cut_3000() {
 
 // A 32K continuation of 64K tokens: every pass at its absolute position.
 void test_continuation_64k() {
-  PrefillPassSplit s;
+  PassSplit s;
   CHECK(make_ok(inputs(65536, 98304, 1, 8192), shape(32768, 8192), &s));
   const auto ps = all(s);
   CHECK((pos_of(ps) == std::vector<int64_t>{65536, 73728, 81920, 90112}));
   CHECK((rows_of(ps) == std::vector<int>{8192, 8192, 8192, 8192}));
   CHECK(!ps.empty() && ps.back().last && ps.back().end() == 98304);
   // One pass of every remaining row (pass_rows 0): the plan's own width, not narrowed.
-  PrefillPassSplit one;
+  PassSplit one;
   Counted lim;
   CHECK(make_ok(inputs(65536, 98304, 1, 4096), shape(32768, 0), &one, lim.reader()));
   const auto po = all(one);
@@ -145,11 +145,11 @@ void test_continuation_64k() {
 void test_crossed_cut() {
   // A lone cut and prefill_snapshot: kept within max_snap_lag.
   {
-    PrefillPassInputs in = inputs(0, 8192, 16, 4096);
+    PassInputs in = inputs(0, 8192, 16, 4096);
     in.prefill_snapshot = true;
     CHECK(in.add_cut(992));
     Counted lim;
-    PrefillPassSplit s;
+    PassSplit s;
     CHECK(make_ok(in, shape(8192, 4096), &s, lim.reader()));
     const auto ps = all(s);
     CHECK((rows_of(ps) == std::vector<int>{4096, 4096}));
@@ -165,21 +165,21 @@ void test_crossed_cut() {
     CHECK(lim.reads == 1);
     // No reader and none carried: refused before anything binds.
     std::string err;
-    PrefillPassSplit none;
-    CHECK(PrefillPassSplit::make(in, shape(8192, 4096), {}, &none, &err) == PrefillSplitStatus::needs_limits);
+    PassSplit none;
+    CHECK(PassSplit::make(in, shape(8192, 4096), {}, &none, &err) == SplitStatus::needs_limits);
     CHECK(!err.empty());
     // Carried limits: no reader needed.
-    in.limits = PrefillPassLimits{INT32_MAX, INT32_MAX};
+    in.limits = PassLimits{INT32_MAX, INT32_MAX};
     CHECK(make_ok(in, shape(8192, 4096), &none));
     CHECK(all(none).size() == 2);
   }
   // Two cuts in one pass: the first, not alone and not on the pass's last aligned row, ends it; the second is kept.
   {
-    PrefillPassInputs in = inputs(0, 8192, 16, 4096);
+    PassInputs in = inputs(0, 8192, 16, 4096);
     in.prefill_snapshot = true;
     CHECK(in.add_cut(992));
     CHECK(in.add_cut(2000));
-    PrefillPassSplit s;
+    PassSplit s;
     Counted lim;
     CHECK(make_ok(in, shape(8192, 4096), &s, lim.reader()));
     const auto ps = all(s);
@@ -189,9 +189,9 @@ void test_crossed_cut() {
   }
   // Without prefill_snapshot, a cut on the pass's last aligned row is kept; a shorter lag ends the pass there.
   {
-    PrefillPassInputs in = inputs(0, 4100, 16, 4096);
+    PassInputs in = inputs(0, 4100, 16, 4096);
     CHECK(in.add_cut(4096));
-    PrefillPassSplit s;
+    PassSplit s;
     Counted lim;
     CHECK(make_ok(in, shape(4100, 0), &s, lim.reader()));
     auto ps = all(s);
@@ -201,7 +201,7 @@ void test_crossed_cut() {
     ps = all(s);
     CHECK((rows_of(ps) == std::vector<int>{4096, 4}));
     // Alignment 1: no cut is ever kept, and seq_limits are not read for it (the pass is within the base pass).
-    PrefillPassInputs a1 = inputs(0, 4100, 1, 8192);
+    PassInputs a1 = inputs(0, 4100, 1, 8192);
     CHECK(a1.add_cut(4096));
     lim.reads = 0;
     CHECK(make_ok(a1, shape(4100, 0), &s, lim.reader()));
@@ -212,20 +212,20 @@ void test_crossed_cut() {
 
 // The last pass of a round's rows or fewer, and a layer-major pass narrower than its sub-batch running pass-major.
 void test_short_tail() {
-  PrefillPassInputs in = inputs(0, 4100, 1, 4096);
+  PassInputs in = inputs(0, 4100, 1, 4096);
   fresh_from(&in, 0, 4100);  // the fresh prefill's own last pass is 4 rows: no long-pass rule
-  PrefillPassSplit s;
+  PassSplit s;
   CHECK(make_ok(in, shape(4100, 4096, ManifestOrder::layer_by_layer, 1024), &s));
   auto ps = all(s);
   CHECK((rows_of(ps) == std::vector<int>{4096, 4}));
   CHECK(ps.size() == 2 && ps[0].order == ManifestOrder::layer_by_layer && ps[0].sub_rows == 1024);
   CHECK(ps.size() == 2 && ps[1].order == ManifestOrder::pass_by_pass && ps[1].sub_rows == 0 && ps[1].last);
-  const Shape tail = prefill_pass_shape(ps[1]);
+  const Shape tail = pass_shape(ps[1]);
   CHECK(tail.rows == 4 && tail.pass_rows == 4 && tail.order == ManifestOrder::pass_by_pass && tail.sub_rows == 0);
 
   // Past a fresh prefill's last cut whose last pass is longer than a round's rows, no pass is a round's rows or
   // fewer: [4096, 14] becomes [4093, 17] (Session::first_long_pass).
-  PrefillPassInputs fl = inputs(4140, 8250, 1, 4096);
+  PassInputs fl = inputs(4140, 8250, 1, 4096);
   fresh_from(&fl, 0, 8250);  // its last pass starts at 8,192: 58 rows
   CHECK(fl.fresh_last == 8192);
   CHECK(make_ok(fl, shape(4110, 4096), &s));
@@ -233,7 +233,7 @@ void test_short_tail() {
   CHECK((rows_of(ps) == std::vector<int>{4093, 17}));
   CHECK((pos_of(ps) == std::vector<int64_t>{4140, 8233}));
   CHECK(Session::first_long_pass(4110, 4096) == 4093);
-  PrefillPassInputs plain = fl;
+  PassInputs plain = fl;
   plain.fresh_last = -1;
   CHECK(make_ok(plain, shape(4110, 4096), &s));
   CHECK((rows_of(all(s)) == std::vector<int>{4096, 14}));
@@ -242,8 +242,8 @@ void test_short_tail() {
 // --prefill-chunk and seq_limits' max_rows (read only past the base pass).
 void test_explicit_and_backend_caps() {
   Counted lim;
-  PrefillPassSplit s;
-  PrefillPassInputs ex = inputs(0, 10000);
+  PassSplit s;
+  PassInputs ex = inputs(0, 10000);
   ex.explicit_chunk = 2048;  // no load base: the explicit chunk stands for it
   CHECK(make_ok(ex, shape(10000, 8192), &s, lim.reader()));
   auto ps = all(s);
@@ -260,15 +260,15 @@ void test_explicit_and_backend_caps() {
   CHECK(make_ok(inputs(0, 20000, 1, 4096), shape(20000, 16384), &s, lim.reader()));
   CHECK(s.width() == 4096);
 
-  PrefillPassInputs both = inputs(0, 20000, 1, 4096);
+  PassInputs both = inputs(0, 20000, 1, 4096);
   both.explicit_chunk = 12000;
   lim.limits.max_rows = 8192;
   CHECK(make_ok(both, shape(20000, 16384), &s, lim.reader()));
   CHECK(s.width() == 8192);
 
   std::string err;
-  CHECK(PrefillPassSplit::make(inputs(0, 20000, 1, 4096), shape(20000, 16384), {}, &s, &err) ==
-        PrefillSplitStatus::needs_limits);
+  CHECK(PassSplit::make(inputs(0, 20000, 1, 4096), shape(20000, 16384), {}, &s, &err) ==
+        SplitStatus::needs_limits);
 
   // layer_by_layer whose sub_rows already fit seq_limits' max_rows keeps its full pass width (e.g. 32K in 1 pass
   // of 4K sub-batches under a 16K launch cap); when sub_rows exceeds max_rows, max_rows still caps the pass.
@@ -317,38 +317,38 @@ void test_explicit_and_backend_caps() {
 
 // The cover is refused before anything binds.
 void test_refusals() {
-  PrefillPassSplit s;
+  PassSplit s;
   std::string err;
-  CHECK(PrefillPassSplit::make(inputs(100, 100), shape(1, 1), {}, &s, &err) == PrefillSplitStatus::invalid);
-  CHECK(PrefillPassSplit::make(inputs(0, int64_t(INT_MAX) + 2), shape(1, 1), {}, &s, &err) ==
-        PrefillSplitStatus::invalid);
+  CHECK(PassSplit::make(inputs(100, 100), shape(1, 1), {}, &s, &err) == SplitStatus::invalid);
+  CHECK(PassSplit::make(inputs(0, int64_t(INT_MAX) + 2), shape(1, 1), {}, &s, &err) ==
+        SplitStatus::invalid);
   const int64_t top = std::numeric_limits<int64_t>::max();
-  CHECK(PrefillPassSplit::make(inputs(top - 100, top - 1), shape(99, 64), {}, &s, &err) ==
-        PrefillSplitStatus::invalid);
-  PrefillPassInputs in = inputs(1000, 5000);
+  CHECK(PassSplit::make(inputs(top - 100, top - 1), shape(99, 64), {}, &s, &err) ==
+        SplitStatus::invalid);
+  PassInputs in = inputs(1000, 5000);
   CHECK(!in.add_cut(1000));  // at the first row: nothing to cut
   CHECK(!in.add_cut(5000));
   CHECK(in.add_cut(2000));
   CHECK(!in.add_cut(1500));  // out of order
-  for (int i = 1; i < PrefillPassInputs::kMaxCuts; ++i) CHECK(in.add_cut(2000 + i * 500));
+  for (int i = 1; i < PassInputs::kMaxCuts; ++i) CHECK(in.add_cut(2000 + i * 500));
   CHECK(!in.add_cut(4500));  // full
-  in.cut_count = PrefillPassInputs::kMaxCuts + 1;
-  CHECK(PrefillPassSplit::make(in, shape(4000, 1024), {}, &s, &err) == PrefillSplitStatus::invalid);
-  PrefillPassInputs neg = inputs(0, 100);
+  in.cut_count = PassInputs::kMaxCuts + 1;
+  CHECK(PassSplit::make(in, shape(4000, 1024), {}, &s, &err) == SplitStatus::invalid);
+  PassInputs neg = inputs(0, 100);
   neg.align = 0;
-  CHECK(PrefillPassSplit::make(neg, shape(100, 0), {}, &s, &err) == PrefillSplitStatus::invalid);
+  CHECK(PassSplit::make(neg, shape(100, 0), {}, &s, &err) == SplitStatus::invalid);
 }
 
 // The schedule runs on its solve only at its own position and the bound state it was prepared at.
 void test_schedule_epoch() {
-  PrefillPassSplit split;
-  PrefillPassInputs in = inputs(0, 10000, 1, 4096);
+  PassSplit split;
+  PassInputs in = inputs(0, 10000, 1, 4096);
   CHECK(in.add_cut(3000));
   CHECK(make_ok(in, shape(10000, 4096), &split));
-  PrefillPassSchedule sched;
+  PassSchedule sched;
   CHECK(!sched.serves(0, 0));
   sched.begin(split);
-  PrefillPass p;
+  RowPass p;
   CHECK(sched.next(&p) && p.pos == 0 && p.rows == 3000);  // the first pass, the one the solve bound
   sched.epoch = 7;
   CHECK(sched.serves(3000, 7));
@@ -359,8 +359,8 @@ void test_schedule_epoch() {
   CHECK(!sched.serves(10000, 7));  // every pass ran
   CHECK(!sched.next(&p));
   // After a recompute at 3,000 (epoch 8): the new solve's passes start there.
-  PrefillPassInputs rest = inputs(3000, 10000, 1, 4096);
-  PrefillPassSplit again;
+  PassInputs rest = inputs(3000, 10000, 1, 4096);
+  PassSplit again;
   CHECK(make_ok(rest, shape(7000, 4096), &again));
   sched.clear();
   CHECK(!sched.split);
@@ -388,14 +388,14 @@ void test_projection_keeps_source_walk() {
   solved.manifest_req.pos_begin = 0;
   solved.resident_keys = {1, 2};
 
-  PrefillPassInputs in = inputs(0, 10000, 1, 4096);
+  PassInputs in = inputs(0, 10000, 1, 4096);
   CHECK(in.add_cut(3000));
-  PrefillPassSplit s;
+  PassSplit s;
   CHECK(make_ok(in, solved.shape, &s));
   const auto ps = all(s);
   CHECK(ps.size() == 3);
   if (ps.size() != 3) return;
-  const Plan p0 = project_prefill_pass(solved, ps[0]);
+  const Plan p0 = project_pass(solved, ps[0]);
   CHECK(!p0.cache_hit && p0.ok);
   CHECK(p0.shape.rows == 3000 && p0.shape.pass_rows == 3000);
   CHECK(p0.shape.order == ManifestOrder::layer_by_layer && p0.shape.sub_rows == 1024);
@@ -405,7 +405,7 @@ void test_projection_keeps_source_walk() {
   CHECK(p0.manifest == solved.manifest && p0.layout_hash == 0xABCD);
   CHECK(p0.manifest_req.rows == 4096 && p0.manifest_req.pos_begin == 0);  // the source walk's request
   CHECK(p0.resident_keys == solved.resident_keys);
-  const Plan p2 = project_prefill_pass(solved, ps[2]);
+  const Plan p2 = project_pass(solved, ps[2]);
   CHECK(p2.shape.rows == 2904 && p2.walk_plan.keep.size() == 3);
 }
 
@@ -510,7 +510,7 @@ void test_same_passes_as_old_unified_split() {
     const std::vector<OldPass> old =
         old_unified(reused, n, cuts, align, snapshot, explicit_chunk, base, fresh, lim, sh, &old_read);
 
-    PrefillPassInputs in = inputs(reused, n, align, base);
+    PassInputs in = inputs(reused, n, align, base);
     in.explicit_chunk = explicit_chunk;
     in.prefill_snapshot = snapshot;
     in.fresh_cut = fresh.cut;
@@ -518,7 +518,7 @@ void test_same_passes_as_old_unified_split() {
     for (int c : cuts) CHECK(in.add_cut(c));
     Counted counted;
     counted.limits = {lim.max_rows, lim.max_snap_lag};
-    PrefillPassSplit s;
+    PassSplit s;
     if (!make_ok(in, sh, &s, counted.reader())) {
       CHECK(false);
       continue;

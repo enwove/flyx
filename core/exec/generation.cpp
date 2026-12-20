@@ -321,8 +321,8 @@ bool Generation::admit(bool wait) {
     if (!matches.empty()) {
       const int base = e_->prefill_base();
       const int floor = !s_->disk_cache() ? prefill_limits().checkpoint_floor : 0;
-      const size_t room = size_t(plan::PrefillPassInputs::kMaxCuts) > cuts_.size()
-                              ? size_t(plan::PrefillPassInputs::kMaxCuts) - cuts_.size()
+      const size_t room = size_t(plan::PassInputs::kMaxCuts) > cuts_.size()
+                              ? size_t(plan::PassInputs::kMaxCuts) - cuts_.size()
                               : 0;
       std::vector<int> candidates;
       candidates.reserve(matches.size());
@@ -505,8 +505,8 @@ bool Generation::prefill(bool wait) {
     w.unified = use_unified_prefill;
     if (!use_unified_prefill) w.active_chunk = e_->active_prefill_chunk(*s_);
     if (use_unified_prefill && unified_prefill_schedule_.split && unified_prefill_schedule_.cursor.pos == pos_) {
-      plan::PrefillPassCursor cur = unified_prefill_schedule_.cursor;
-      plan::PrefillPass planned_next;
+      plan::PassCursor cur = unified_prefill_schedule_.cursor;
+      plan::RowPass planned_next;
       if (unified_prefill_schedule_.split->next(&cur, &planned_next) && planned_next.rows > 0)
         w.planned_next_rows = planned_next.rows;
     }
@@ -1013,7 +1013,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
           unified_decode_bucket_pos_ > 0 ? unified_decode_bucket_pos_ : static_cast<int64_t>(s_->tokens().size());
       // Always the canonical decode rows=1, so speculative width changes (DSpark 1..7, lookup 3..15) keep the same
       // home: zero weight moves, no Gate 4 drift.
-      const exec::PreparedExecution prep = unified_loop_.prepare_decode_launch(work_batch(1, dec_pos).bind_program());
+      const exec::PreparedExecution prep = unified_loop_.prepare_decode_launch(work_batch(1, dec_pos));
       if (!prep.ok) {
         fail(prep.error.empty() ? "unified decode resource plan failed" : prep.error, false);
         return false;
@@ -1330,7 +1330,7 @@ bool publish_session_decode_home(Session& s, std::string* err) {
   const int64_t live_pos = std::max<int64_t>({int64_t(s.state_pos()), int64_t(s.tokens().size()), 1});
   exec::UnifiedExecutionLoop loop;
   loop.bind(e->make_unified_loop_context(s.plan_session_id()), unified_session_binding(*e, s, int(live_pos)));
-  const exec::PreparedStep prep = prepare_decode_home(*e, loop, session_work_batch(*e, loop, s, 1, live_pos).bind_program());
+  const exec::PreparedStep prep = prepare_decode_home(*e, loop, session_work_batch(*e, loop, s, 1, live_pos));
   if (!prep.ok) {
     if (err) *err = prep.error.empty() ? "decode home: unified decode resource plan failed" : prep.error;
     return false;
@@ -1386,7 +1386,7 @@ bool Generation::ensure_batch_decode_home(std::string* err) {
       e_->plan_allocator().active_phase() == 1 &&
       e_->plan_allocator().has_active_decode_session(s_->plan_session_id())) {
     if (const auto prep = unified_loop_.try_steady_decode_launch(
-            work_batch(1, unified_decode_bucket_pos_).bind_program());
+            work_batch(1, unified_decode_bucket_pos_));
         prep && prep->ok && prep->already_active) {
       e_->note_resource_phase(prep->phase);
       return true;
@@ -1400,7 +1400,7 @@ bool Generation::ensure_decode_home(std::string* err) {
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  const plan::WorkBatch dec_work = work_batch(1, live_pos).bind_program();
+  const plan::WorkBatch dec_work = work_batch(1, live_pos);
   const exec::PreparedStep prep = prepare_decode_home(*e_, unified_loop_, dec_work);
   if (!prep.ok) {
     if (err) *err = prep.error;
@@ -1463,7 +1463,7 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   const double rem_rounds_cap = (max_new_ > 0) ? (double(remaining_tok) / tok_per_round) : 0.0;
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  const plan::WorkBatch dec_work = work_batch(1, live_pos).bind_program();
+  const plan::WorkBatch dec_work = work_batch(1, live_pos);
   const plan::RebalanceEval ev =
       unified_loop_.evaluate_mid_decode_rebalance(dec_work, prefix, previous_routes_, rem_rounds_cap);
   if (ev.worth_swapping) {
@@ -1482,8 +1482,8 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   }
 }
 
-plan::PrefillPassInputs Generation::unified_prefill_inputs(int align) const {
-  plan::PrefillPassInputs in;
+plan::PassInputs Generation::unified_prefill_inputs(int align) const {
+  plan::PassInputs in;
   in.begin = pos_;
   in.end = n_;
   in.align = std::max(align, 1);
@@ -1497,7 +1497,7 @@ plan::PrefillPassInputs Generation::unified_prefill_inputs(int align) const {
   in.fresh_last = fresh_.last;
   for (size_t i = cut_; i < cuts_.size(); ++i) {
     // admit() keeps the last kMaxCuts cuts, ascending: one more is refused by the split, never dropped here.
-    if (cuts_[i] > pos_ && !in.add_cut(cuts_[i])) in.cut_count = plan::PrefillPassInputs::kMaxCuts + 1;
+    if (cuts_[i] > pos_ && !in.add_cut(cuts_[i])) in.cut_count = plan::PassInputs::kMaxCuts + 1;
   }
   return in;
 }
@@ -1526,19 +1526,19 @@ exec::PreparedStep Generation::preview_prefill(Engine& engine, int rows, exec::P
 
 exec::PreparedStep Generation::plan_remaining_prefill(int align, exec::PrefillPreview* preview) {
   // The split uses the same session limits that filtered the checkpoints.
-  const plan::PrefillPassLimitsReader read_limits = [this] {
+  const plan::PassLimitsReader read_limits = [this] {
     const flyx_seq_limits lim = prefill_limits();
-    return plan::PrefillPassLimits{lim.max_rows, lim.max_snap_lag};
+    return plan::PassLimits{lim.max_rows, lim.max_snap_lag};
   };
   plan::WorkBatch work = work_batch(std::max(1, n_ - pos_), pos_);
-  work.prefill_passes = unified_prefill_inputs(align);
+  work.passes = unified_prefill_inputs(align);
   return unified_loop_.prepare_step(work, read_limits, preview);
 }
 
 bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out) {
   const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
   auto live_epoch = [alloc] { return alloc ? alloc->epoch() : uint64_t(0); };
-  plan::PrefillPassSchedule& sched = unified_prefill_schedule_;
+  plan::PassSchedule& sched = unified_prefill_schedule_;
 
   // Records the bound state's epoch and lowers the pass's prefill plan with the shape it was bound with.
   auto adopt = [&](const exec::PreparedExecution& prep) -> bool {
@@ -1562,7 +1562,7 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
     sched.clear();
     recomputed = true;
   }
-  plan::PrefillPass pass;
+  plan::RowPass pass;
   for (;;) {
     if (sched.split) {
       if (!sched.next(&pass)) return fail("unified prefill pass schedule exhausted", false);
@@ -1629,9 +1629,9 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
                 prep.plan.move_to_decode_ms, double(prep.plan.held_peak_bytes) / double(1ull << 20),
                 prep.passes->passes(), prep.passes->width(), prep.passes->first().rows,
                 prep.plan.walk_plan.pull_ahead, prep.plan.walk_plan.stage_ahead,
-                prep.plan.prefill_solver_walks_evaluated, prep.plan.prefill_depth_probe_pull,
-                prep.plan.prefill_depth_probe_stage, prep.plan.prefill_depth_probe_walks,
-                prep.plan.prefill_depth_probe_truncated ? 1 : 0, prep.plan.prefill_depth_probe_won ? 1 : 0,
+                prep.plan.solver_walks_evaluated, prep.plan.depth_probe_pull,
+                prep.plan.depth_probe_stage, prep.plan.depth_probe_walks,
+                prep.plan.depth_probe_truncated ? 1 : 0, prep.plan.depth_probe_won ? 1 : 0,
                 home_tail.c_str());
     }
     // A one-pass solve prices exactly the pass it binds (its walk is the pass's): reconciled when that pass is timed.
@@ -1709,7 +1709,7 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
   m.compute_ms = pt.compute_ms;
   m.compute_events = pt.compute_ms > 0.0;
   if (const plan::ExactStepWorkModel* sw = e_->step_work_model(); sw && m.compute_events) {
-    const plan::PrefillPassWork w = sw->prefill_pass_work(rows, pos_begin, slice);
+    const plan::RowPassWork w = sw->prefill_pass_work(rows, pos_begin, slice);
     m.total_flops = w.gemm_flops + w.attn_flops;
     m.attn_flops = w.attn_flops;
     m.held_hbm_bytes = w.held_bytes;

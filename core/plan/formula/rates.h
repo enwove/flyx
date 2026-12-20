@@ -1,17 +1,17 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <cmath>
-#include <atomic>
-#include <memory>
-#include <mutex>
-#include <functional>
-#include <unordered_set>
 #include "core/interfaces/hardware_metrics.h"
+#include "core/interfaces/layer_work.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
-#include "core/interfaces/layer_work.h"
 #include "core/plan/formula/footprint.h"
+#include <atomic>
+#include <cmath>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <unordered_set>
 
 namespace flyx::plan {
 
@@ -22,8 +22,8 @@ struct Formula {
   double search_ms = 0.0;
   double movement_weight = 1.0;
 
-  double total_ms(double execution, double movement) const {
-    return execution + movement_weight * movement + graph_ms + search_ms;
+  double total_ms(double execution, double movement, size_t passes = 1) const {
+    return execution + movement_weight * movement + graph_ms * passes + search_ms;
   }
 };
 
@@ -38,6 +38,17 @@ struct LayerResidency2D {
 };
 
 struct StepCosts {
+  struct ExpertRead {
+    int object;
+    double bytes;
+  };
+  struct Accesses {
+    double cpu_start_ms = 0;
+    double kv_bytes = 0;
+    std::vector<ExpertRead> experts;
+  };
+  std::vector<Accesses> accesses;
+  double cpu_bytes_per_ms = 0;
   std::vector<double> step_compute_ms;
   double pcie_h2d_bytes_per_ms = 0.0;
   double pcie_d2h_bytes_per_ms = 0.0;
@@ -127,6 +138,7 @@ struct MoveInCost {
 };
 
 struct PassTiming {
+  double expert_bytes = 0, cold_expert_bytes = 0, kv_read_bytes = 0, cold_ms = 0;
   bool valid = false;
   std::string error;
   double total_ms = 0.0;
@@ -173,9 +185,9 @@ struct DeeperDepthProposal {
   double replay_ms = 0.0;
   double source_replay_ms = 0.0;
 };
-std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const interfaces::ResourceManifest& manifest,
-                                                                const WalkPlan& plan, const WalkResult& walk,
-                                                                const StepCosts& speeds, int pull_limit);
+std::optional<DeeperDepthProposal> propose_deeper_depth(const interfaces::ResourceManifest& manifest,
+                                                        const WalkPlan& plan, const WalkResult& walk,
+                                                        const StepCosts& speeds, int pull_limit);
 
 class HardwareProbe;
 
@@ -511,8 +523,10 @@ bool step_prices_as_prefill(const interfaces::ResourceStep& st, int rows);
 
 using StepWorkEstimateFn = std::function<StepWorkEstimate(int step_index, int rows, int64_t ctx_pos)>;
 
+class ExpertHeatTable;
 bool build_step_speeds_from_hardware(const interfaces::ResourceManifest& manifest, const HardwareProbe& speeds,
-                                     const StepWorkEstimateFn& work_fn, StepCosts* out, std::string* err = nullptr);
+                                     const StepWorkEstimateFn& work_fn, StepCosts* out, std::string* err = nullptr,
+                                     const ExpertHeatTable* heat = nullptr, int launch_rows = 0);
 using RouterHits = std::map<int, std::vector<uint64_t>>;
 
 class ExpertHeatTable {
@@ -626,7 +640,7 @@ struct LayerStepGeometry {
   double moe_router_and_shared_flops_per_row = 0.0;
 };
 
-struct PrefillPassWork {
+struct RowPassWork {
   double gemm_flops = 0.0;
   double attn_flops = 0.0;
   int tail_rows = 0;
@@ -653,7 +667,7 @@ class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkMode
 
   double prefill_pass_flops(int rows, int64_t pos_begin) const;
 
-  PrefillPassWork prefill_pass_work(int rows, int64_t pos_begin, int slice_rows) const;
+  RowPassWork prefill_pass_work(int rows, int64_t pos_begin, int slice_rows) const;
 
   double active_decode_weight_bytes(int rows) const;
 
@@ -677,7 +691,7 @@ class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkMode
 inline constexpr double kKvHostGatherCallbackMs = 0.005;
 inline constexpr double kExpertPageableLaunchMs = 0.015;
 
-struct DecodeRoundModel {
+struct RowCostInput {
   const interfaces::ResourceManifest* manifest = nullptr;
 
   const WalkPlan* walk = nullptr;
@@ -687,7 +701,7 @@ struct DecodeRoundModel {
   const HardwareProbe* speeds = nullptr;
 };
 
-struct DecodeRoundPrice {
+struct RowCost {
   double ms = 0.0;
   double cold_ms = 0.0;
   double expert_bytes = 0.0;
@@ -696,6 +710,6 @@ struct DecodeRoundPrice {
   bool ok = false;
 };
 
-DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int64_t ctx);
+RowCost price_rows(const RowCostInput& model, int rows, int64_t ctx);
 
 }  // namespace flyx::plan

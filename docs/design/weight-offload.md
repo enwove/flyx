@@ -59,21 +59,29 @@ the optional `trim` callback null. The shared KV pools still reclaim idle pages 
 
 ## Per-request plans
 
-The engine and the CLI call `Planner::plan` in `core/plan/planner/planner.cpp`. A `PlanRequest` combines
-the bound model tree, the row count and position, hardware rates, and live memory and residency facts.
-The model can produce its own resource manifest. At runtime the engine adjusts the manifest for
-backend geometry and packed sizes.
+The engine and CLI use [`Planner::plan(const PlanRequest&)`](../../core/plan/planner/planner.h).
+The planner owns the formula coefficients. `LoopContext::request` combines the bound model tree,
+hardware rates, live budgets and residency with the work. The engine adjusts the model's manifest
+for backend geometry and packed sizes.
 
-The planner generates pass widths and sub-batches for splittable rows. A lowered program specifies
-the rows that must execute together and keeps the addresses that its graph captured. These constraints
-still select the backend's prompt or round manifest. Both use the same placement search. Small searches
-can enumerate resident subsets. Larger ones rank objects by expected reuse, fit a prefix under the
-budget and shrink it by measured shortfalls. This search can miss a better placement.
+`WorkBatch::rows` counts logical input rows starting at `pos_begin`. Optional `passes` specify
+checkpoint cuts, alignment and chunk limits. With a four-row limit, nine rows can run as 4 + 4 + 1.
+The one-row tail retains its scheduled program and output contract. A standalone row uses the
+backend's round program, whose speculative width can exceed the logical row count. The planner
+derives the backend manifest phase and legal memory accesses. The runtime uses that phase when
+selecting memory ceilings, binding the program and checking whether a graph can be reused.
 
-The formulas in `core/plan/formula/` account for device pages, pinned and private pageable memory,
-reserve space, workspace lifetimes, transfers and compute. Concurrent copies and mapped reads share
-the PCIe and host memory buses. For a split prompt, the capacity test uses each pass's peak. The time
-estimate sums the pass times, one move into the layout and the final return to the round layout.
+Every candidate goes through the same [placement search](../../core/plan/planner/placement.cpp)
+and [pass pricing](../../core/plan/planner/quote.cpp). Small searches can enumerate resident
+subsets. Larger ones consider the current placement and rank objects by expected reuse, then
+reduce the proposed resident set by measured shortfalls. This search can miss a better placement.
+
+The [formulas](../../core/plan/formula/) account for device pages, pinned and private pageable
+memory, reserve space, workspace lifetimes, transfers and compute. Concurrent copies and mapped
+reads share the PCIe and host memory buses. Each pass has to fit its own budget. The estimate
+counts migration once, sums all pass times and includes any final return to the session layout.
+Execution iterates the chosen `Plan::passes`. Reusing a cached layout preserves the new request's
+starting position. A change to the session, KV geometry or index parameters can require a new solve.
 
 The default session starts
 with a base width of up to 256 rows, subject to context, backend limits and alignment.

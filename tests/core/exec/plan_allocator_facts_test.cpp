@@ -209,7 +209,6 @@ struct Fixture {
     r.work.rows = p->phase == 1 ? 1 : std::max(p->shape.rows, 1);
     r.work.pos_begin = pos;
     r.work.max_ctx = kCtx;
-    r.work.required_rows = p->phase == 1;
     r.build_manifest = [](const ManifestRequest& mr) { return tiny_manifest(mr); };
     return r;
   }
@@ -513,7 +512,6 @@ void test_single_snapshot_producer() {
     return st;
   };
   WorkBatch work;
-  work.required_rows = 1;
   const RealProbe st = snapshot_runtime_state(ctx, work);
   CHECK(st.budgets.device_bytes == 123);
   CHECK(st.session_resident_keys.count(42) == 1);
@@ -563,7 +561,6 @@ void test_prefill_facts_snapshot() {
   WorkBatch prompt;
   prompt.rows = 512;
   WorkBatch round;
-  round.required_rows = 1;
   const RealProbe ps = snapshot_runtime_state(ctx, prompt);
   CHECK(ps.session_pinned_keys == a.session_pinned_keys && ps.other_phase_off_gpu_keys == a.other_phase_off_gpu_keys);
   for (int i = 0; i < 3; ++i) {
@@ -875,7 +872,7 @@ void test_reclaimable_held_counted_once() {
   CHECK(!f.alloc.prepare(r).ok && f.mock.calls == 1);
 }
 
-// A narrowed pass keeps its solve's walk plan and manifest (project_prefill_pass); its own manifest lists the same
+// A narrowed pass keeps its solve's walk plan and manifest (project_pass); its own manifest lists the same
 // objects in another order. Every decision binds by key: keep, CPU target, host tier, ownership and depth.
 void test_same_count_reorder_restored_by_key() {
   Fixture f;

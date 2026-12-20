@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// residency_solver with a prefill pricing (PlacementInput::build_prefill_pricing, OFFLOAD_REFACTOR R5): every
+// residency_solver with a prefill pricing (PlacementInput::build_pricing, OFFLOAD_REFACTOR R5): every
 // candidate is quoted over the passes its work runs before anything compares it.  Pure CPU, synthetic manifests, hand
 // references.  A 100 MiB weight X at 10 MiB/ms takes 10 ms to pull and 10 ms to move in; it is read by the layer step
 // behind an embed step of `embed_ms`, so a streamed X hides embed_ms of its pull in every pass:
@@ -222,27 +222,27 @@ struct PricingFactory {
   std::function<bool(const Shape&)> faulty = [](const Shape&) { return true; };
   int calls = 0;
   // Unset: pass_manifest(f, p.pos, p.rows). Set: a pass's own manifest (nullopt: the default above).
-  std::function<std::optional<ResourceManifest>(const PrefillPass&)> pass_override;
+  std::function<std::optional<ResourceManifest>(const RowPass&)> pass_override;
 
-  std::shared_ptr<const PrefillPricing> make(const Shape& shape, const ResourceManifest& m) {
+  std::shared_ptr<const PassPricing> make(const Shape& shape, const ResourceManifest& m) {
     ++calls;
     const bool fail = fault != Fault::none && faulty(shape);
     if (fail && fault == Fault::null) return nullptr;
     if (fail && fault == Fault::thrown) throw std::runtime_error("no pricing today");
-    PrefillPassInputs in;
+    PassInputs in;
     in.begin = begin;
     in.end = end;
     for (int64_t c : cuts) check(in.add_cut(c), "the cut is accepted");
-    PrefillPassSplit split;
+    PassSplit split;
     std::string err;
-    check(PrefillPassSplit::make(in, shape, PrefillPassLimitsReader{}, &split, &err) == PrefillSplitStatus::ok,
+    check(PassSplit::make(in, shape, PassLimitsReader{}, &split, &err) == SplitStatus::ok,
           "the work splits under the shape");
-    PrefillPricingInputs pi;
+    PassPricingInputs pi;
     pi.split = &split;
     const Fixture fx = f;
     const bool may_alias = alias;
     const auto override_manifest = pass_override;
-    pi.pass_manifest = [fx, may_alias, fail, &m, override_manifest](const PrefillPass& p)
+    pi.pass_manifest = [fx, may_alias, fail, &m, override_manifest](const RowPass& p)
         -> std::shared_ptr<const ResourceManifest> {
       if (fail) return nullptr;
       if (override_manifest) {
@@ -263,15 +263,15 @@ struct PricingFactory {
     pi.budget_for_shape = budget_for_shape;
     pi.budgets = budgets;
     pi.move_in_source = [](const ResourceManifest& pm) { return from_nothing(pm); };
-    return std::make_shared<const PrefillPricing>(pi);
+    return std::make_shared<const PassPricing>(pi);
   }
-  std::function<std::shared_ptr<const PrefillPricing>(const Shape&, const ResourceManifest&)> callback() {
+  std::function<std::shared_ptr<const PassPricing>(const Shape&, const ResourceManifest&)> callback() {
     return [this](const Shape& s, const ResourceManifest& m) { return make(s, m); };
   }
 };
 
-PrefillQuote quote_of(PricingFactory& fac, const Shape& shape, const ResourceManifest& m, const WalkPlan& wp) {
-  const std::shared_ptr<const PrefillPricing> pricing = fac.make(shape, m);
+PlanQuote quote_of(PricingFactory& fac, const Shape& shape, const ResourceManifest& m, const WalkPlan& wp) {
+  const std::shared_ptr<const PassPricing> pricing = fac.make(shape, m);
   WalkSource src;
   src.phase = 0;
   src.walk_plan = &wp;
@@ -289,7 +289,7 @@ WalkPlan with_x(const ResourceManifest& m, const WalkPlan& base, Keep keep) {
   return wp;
 }
 
-bool same_keys(const PrefillQuoteKeys& a, const PrefillQuoteKeys& b) {
+bool same_keys(const PlanQuoteKeys& a, const PlanQuoteKeys& b) {
   return a.total_ms == b.total_ms && a.traffic_bytes == b.traffic_bytes && a.private_ram_bytes == b.private_ram_bytes &&
          a.held_vram_bytes == b.held_vram_bytes && a.pinned_peak_bytes == b.pinned_peak_bytes;
 }
@@ -332,7 +332,7 @@ void test_analytical_crossover() {
     const ResourceManifest m = pass_manifest(f, 0, 2048);
     PlacementInput in = solver_input(f, hw, m, shape, generous());
     PricingFactory fac{f, &hw, 0, 4096};
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     const auto oracle = choose_placement(in);
     in.certify_small_domain = false;
     const auto direct = choose_placement(in);
@@ -357,15 +357,15 @@ void test_fence_flips_winner_and_move_in_once() {
   check(one.ok && one.walk_plan.keep[size_t(x)] == Keep::streamed, "one walk: X streamed");
   check(near(one.timing.total_ms, 12.148) && one.timing.move_in.ms == 0.0,
         "one walk: X's pull hides 4 of 10 ms: 10 + 2.048 + 0.1, nothing moves in");
-  check(!one.prefill_quote, "no pricing, no quote");
+  check(!one.pass_quote, "no pricing, no quote");
 
   PricingFactory fac{f, &hw, 0, 4096};
-  in.build_prefill_pricing = fac.callback();
+  in.build_pricing = fac.callback();
   const PlacementResult two = choose_placement(in);
   check(two.ok && two.walk_plan.keep[size_t(x)] == Keep::resident, "two fenced passes: X resident");
   check(fac.calls == 1, "the pricing is asked once for the solved shape");
   check(two.search_method == "exact_subsets" && two.exact, "the subset certificate stays exact");
-  const PrefillQuote* q = two.prefill_quote.get();
+  const PlanQuote* q = two.pass_quote.get();
   check(q && q->feasible && q->passes.size() == 2, "the winner's quote covers both passes");
   if (!q || q->passes.size() != 2) return;
   check(!q->first.manifest && q->first.walk.steps.empty() && !q->first.reused_walk,
@@ -388,8 +388,8 @@ void test_fence_flips_winner_and_move_in_once() {
 
   // Independent quotes of both decisions over the same passes: resident 22.296, streamed 24.296 ms.
   const WalkPlan base = two.walk_plan;
-  const PrefillQuote qr = quote_of(fac, plan, m, with_x(m, base, Keep::resident));
-  const PrefillQuote qs = quote_of(fac, plan, m, with_x(m, base, Keep::streamed));
+  const PlanQuote qr = quote_of(fac, plan, m, with_x(m, base, Keep::resident));
+  const PlanQuote qs = quote_of(fac, plan, m, with_x(m, base, Keep::streamed));
   check(qr.feasible && same_keys(qr.keys, q->keys), "the kept quote is the decisions' own quote");
   check(qs.feasible && near(qs.keys.total_ms, 24.296) && better_keys(qr.keys, qs.keys),
         "streaming pays the 6 ms stall in each pass: 24.296 ms, the loser");
@@ -413,15 +413,15 @@ void test_tail_budget_refuses_streaming() {
   fac.budget_for_shape = [tail](const Shape& s) -> std::optional<Limits> {
     return s.rows < 4096 ? tail : generous();
   };
-  in.build_prefill_pricing = fac.callback();
+  in.build_pricing = fac.callback();
   const PlacementResult two = choose_placement(in);
   check(two.ok && two.walk_plan.keep[size_t(x)] == Keep::resident, "the tail's pinned budget: X resident");
-  const PrefillQuote* q = two.prefill_quote.get();
+  const PlanQuote* q = two.pass_quote.get();
   check(q && q->passes.size() == 2 && q->passes[1].pass.rows == 904 && q->passes[1].pass.narrowed,
         "4096 rows, then the narrowed 904-row tail");
   check(q && near(q->keys.total_ms, 10.0 + (8.0 + 4.096 + 0.1) + (8.0 + 0.904 + 0.1)), "resident: 31.2 ms");
 
-  const PrefillQuote qs = quote_of(fac, plan, m, with_x(m, two.walk_plan, Keep::streamed));
+  const PlanQuote qs = quote_of(fac, plan, m, with_x(m, two.walk_plan, Keep::streamed));
   check(qs.valid && !qs.feasible && qs.fail_kind == ResidencyFailKind::pinned && qs.fail_pass == 1 &&
             qs.fail_budget_bytes == 50 * kMiB && !qs.pinned_fits && qs.device_fits,
         "streaming fails the tail's pinned budget alone");
@@ -432,9 +432,9 @@ void test_tail_budget_refuses_streaming() {
   fac.budget_for_shape = [tail](const Shape& s) -> std::optional<Limits> {
     return s.rows < 4096 ? tail : generous();
   };
-  in.build_prefill_pricing = fac.callback();
+  in.build_pricing = fac.callback();
   const PlacementResult none = choose_placement(in);
-  check(!none.ok && none.exact && !none.prefill_quote, "no layout fits the tail: refused, exactly");
+  check(!none.ok && none.exact && !none.pass_quote, "no layout fits the tail: refused, exactly");
   check(contains(none.error, "every one of the work's 2 passes") && contains(none.error, "pass 1 [4096, 5000)"),
         "the refusal names the passes and the tail");
 }
@@ -457,11 +457,11 @@ void test_narrow_first_pass_not_pruned_on_planned_budget() {
   fac.budget_for_shape = [planned](const Shape& s) -> std::optional<Limits> {
     return s.rows == 4608 ? planned : generous();
   };
-  in.build_prefill_pricing = fac.callback();
+  in.build_pricing = fac.callback();
   const PlacementResult two = choose_placement(in);
   check(two.ok && two.walk_plan.keep[size_t(x)] == Keep::resident && two.exact,
         "each pass's own budget: X resident, exactly");
-  const PrefillQuote* q = two.prefill_quote.get();
+  const PlanQuote* q = two.pass_quote.get();
   check(q && q->passes.size() == 2 && q->passes[0].pass.rows == 512 && q->passes[1].pass.rows == 4096,
         "a narrow 512-row first pass, then 4096 rows");
   check(q && near(q->keys.total_ms, 10.0 + (4.0 + 0.512 + 0.1) + (4.0 + 4.096 + 0.1)),
@@ -482,7 +482,7 @@ void test_single_pass_equals_one_walk() {
     const PlacementResult one = choose_placement(in);
     PricingFactory fac{f, &hw, 0, 2048};
     fac.budgets = b;
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     const PlacementResult two = choose_placement(in);
     const std::string what = extra ? " (allocation)" : " (subset certificate)";
     check(one.ok && two.ok, "both solve" + what);
@@ -490,8 +490,8 @@ void test_single_pass_equals_one_walk() {
               two.search_method == (extra ? "analytical" : "exact_subsets"),
           "the same search" + what);
     check(same_walk_plan(one.walk_plan, two.walk_plan), "the same decisions" + what);
-    check(two.prefill_quote && two.prefill_quote->passes.size() == 1 &&
-              same_keys(two.prefill_quote->keys, keys_of(one.timing, one.walk_result)),
+    check(two.pass_quote && two.pass_quote->passes.size() == 1 &&
+              same_keys(two.pass_quote->keys, keys_of(one.timing, one.walk_result)),
           "the same five keys" + what);
     check(two.timing.total_ms == one.timing.total_ms && two.timing.pass_ms == one.timing.pass_ms &&
               two.timing.ttft_ms == one.timing.ttft_ms && two.timing.move_in.ms == one.timing.move_in.ms,
@@ -516,14 +516,14 @@ void check_allocation_over_passes(int extra) {
   in.certify_small_domain = false;
   PricingFactory fac{f, &hw, 0, 4096};
   fac.budgets = capacity;
-  in.build_prefill_pricing = fac.callback();
+  in.build_pricing = fac.callback();
   const PlacementResult r = choose_placement(in);
   check(r.ok && r.search_method == "analytical" && !r.exact, "the analytical allocation makes no claim of exactness");
   check(r.ok && r.walk_plan.keep[size_t(id_of(m, "x"))] == Keep::resident, "X resident over two passes");
   check(r.walks_evaluated == 6, "one streamed plan and one placement, each with two actual pass walks");
-  if (!r.ok || !r.prefill_quote) return;
-  const PrefillQuote q = quote_of(fac, plan, m, r.walk_plan);
-  check(q.feasible && same_keys(q.keys, r.prefill_quote->keys) && r.timing.total_ms == q.keys.total_ms,
+  if (!r.ok || !r.pass_quote) return;
+  const PlanQuote q = quote_of(fac, plan, m, r.walk_plan);
+  check(q.feasible && same_keys(q.keys, r.pass_quote->keys) && r.timing.total_ms == q.keys.total_ms,
         "the result is its decisions' quote");
 }
 
@@ -554,10 +554,10 @@ void test_shapes_compare_by_quotes() {
         "one walk per shape: the 2048-row manifest's 12.148 ms wins");
 
   PricingFactory fac{f, &hw, 0, 4096};
-  in.build_prefill_pricing = fac.callback();
+  in.build_pricing = fac.callback();
   const PlacementResult r = choose_placement(in);
   check(fac.calls == 2, "the pricing is asked once per shape");
-  check(r.ok && r.hand_plan.shape.pass_rows == 4096 && r.prefill_quote && r.prefill_quote->passes.size() == 1,
+  check(r.ok && r.hand_plan.shape.pass_rows == 4096 && r.pass_quote && r.pass_quote->passes.size() == 1,
         "quoted over the work: one 4096-row pass wins");
   check(r.ok && near(r.timing.total_ms, 10.0 + 4.096 + 0.1) &&
             r.walk_plan.keep[size_t(id_of(pass_manifest(f, 0, 4096), "x"))] == Keep::streamed,
@@ -584,9 +584,9 @@ void test_bad_callbacks_refuse() {
   for (const auto& [fault, why] : faults) {
     PricingFactory fac{f, &hw, 0, 4096};
     fac.fault = fault;
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     const PlacementResult r = choose_placement(in);
-    check(!r.ok && r.fail_kind == ResidencyFailKind::other && !r.prefill_quote, std::string("refused: ") + why);
+    check(!r.ok && r.fail_kind == ResidencyFailKind::other && !r.pass_quote, std::string("refused: ") + why);
     check(contains(r.error, "prefill pricing") && contains(r.error, why), std::string("the error says ") + why);
     check(r.walks_evaluated == 0, "nothing was walked");
   }
@@ -608,7 +608,7 @@ void test_bad_callbacks_refuse() {
   PricingFactory fac{f, &hw, 0, 4096};
   fac.fault = PricingFactory::Fault::thrown;
   fac.faulty = [](const Shape& s) { return s.pass_rows == 2048; };
-  joint.build_prefill_pricing = fac.callback();
+  joint.build_pricing = fac.callback();
   const PlacementResult r = choose_placement(joint);
   check(r.ok && r.hand_plan.shape.pass_rows == 4096 && !r.exact, "the priced shape wins, not exactly");
   check(r.evaluated_shapes.size() == 2 && !r.evaluated_shapes[0].feasible &&
@@ -656,7 +656,7 @@ void test_joint_failure_claims() {
   fac.budgets = tiny;
   fac.fault = PricingFactory::Fault::null;
   fac.faulty = [](const Shape& s) { return s.pass_rows == 2048; };
-  joint.build_prefill_pricing = fac.callback();
+  joint.build_pricing = fac.callback();
   const PlacementResult unpriced = choose_placement(joint);
   check(!unpriced.ok && !unpriced.exact && contains(unpriced.error, "not a proof") &&
             !contains(unpriced.error, "no candidate shape fits budgets"),
@@ -674,22 +674,22 @@ void test_pull_ahead_search_bound() {
   const Shape plan{5000, ManifestOrder::pass_by_pass, 0, 4096};  // a 4096-row pass, then a 904-row tail
   const ResourceManifest m = pass_manifest(f, 0, 4096);                  // 3 steps: embed, layer, head
   PricingFactory fac{f, &hw, 0, 5000};
-  fac.pass_override = [&f](const PrefillPass& p) -> std::optional<ResourceManifest> {
+  fac.pass_override = [&f](const RowPass& p) -> std::optional<ResourceManifest> {
     if (!p.last) return std::nullopt;
     return pass_manifest(f, p.pos, p.rows, /*keep_steps=*/2);  // the short tail: embed, layer (2 steps)
   };
-  const std::shared_ptr<const PrefillPricing> pricing = fac.make(plan, m);
+  const std::shared_ptr<const PassPricing> pricing = fac.make(plan, m);
   check(pricing && pricing->ok() && pricing->max_pull_ahead() == 2 &&
             pricing->manifest(0)->steps.size() == 3 && pricing->manifest(1)->steps.size() == 2,
         "a 3-step long pass and a 2-step tail: the pricing bound is the tail's 2");
 
   PlacementInput in = solver_input(f, hw, m, plan, generous());
-  in.build_prefill_pricing = fac.callback();
+  in.build_pricing = fac.callback();
 
   in.candidate_pull_ahead = {2};
   const PlacementResult at = choose_placement(in);
   check(at.ok && at.walk_plan.pull_ahead == 2, "depth at the bound (the tail's 2 steps) is searched");
-  check(at.prefill_quote && at.prefill_quote->passes.size() == 2 && at.prefill_quote->passes[1].pass.rows == 904,
+  check(at.pass_quote && at.pass_quote->passes.size() == 2 && at.pass_quote->passes[1].pass.rows == 904,
         "the winner is quoted over the long pass and the short tail");
 
   in.candidate_pull_ahead = {0, 3, 2};
@@ -699,7 +699,7 @@ void test_pull_ahead_search_bound() {
 
   in.candidate_pull_ahead = {3, 4};
   const PlacementResult none = choose_placement(in);
-  check(!none.ok && none.fail_kind == ResidencyFailKind::other && !none.prefill_quote,
+  check(!none.ok && none.fail_kind == ResidencyFailKind::other && !none.pass_quote,
         "every explicit depth over the bound refuses the shape");
   check(contains(none.error, "pull_ahead candidates {3, 4}") && contains(none.error, "[1, 2]") &&
             contains(none.error, "source manifest: 3 steps") && contains(none.error, "pass 1 [4096, 5000)"),
@@ -718,10 +718,10 @@ void test_pull_ahead_search_bound() {
 
   // The defaults against a bound of 1 (every pass trimmed to its embed step): depth 1 alone is searched.
   PricingFactory fac1{f, &hw, 0, 5000};
-  fac1.pass_override = [&f](const PrefillPass& p) -> std::optional<ResourceManifest> {
+  fac1.pass_override = [&f](const RowPass& p) -> std::optional<ResourceManifest> {
     return pass_manifest(f, p.pos, p.rows, /*keep_steps=*/1);
   };
-  in.build_prefill_pricing = fac1.callback();
+  in.build_pricing = fac1.callback();
   const PlacementResult def1 = choose_placement(in);
   check(def1.ok && def1.walk_plan.pull_ahead == 1, "a bound of 1: the defaults filter to depth 1 alone");
 
@@ -747,22 +747,22 @@ void test_unquoted_quote_is_no_proof() {
   const Shape plan{2048, ManifestOrder::pass_by_pass, 0, 2048};
   const ResourceManifest m = pass_manifest(f, 0, 2048);
   PricingFactory fac{f, &hw, 0, 2048};
-  fac.pass_override = [&f](const PrefillPass& p) -> std::optional<ResourceManifest> {
+  fac.pass_override = [&f](const RowPass& p) -> std::optional<ResourceManifest> {
     ResourceManifest dup = pass_manifest(f, p.pos, p.rows);
     dup.objects[0].key = 12345;
     dup.objects[1].key = 12345;
     return dup;
   };
-  const std::shared_ptr<const PrefillPricing> pricing = fac.make(plan, m);
+  const std::shared_ptr<const PassPricing> pricing = fac.make(plan, m);
   check(pricing && pricing->ok(), "the pricing builds: only its per-candidate quotes are refused");
-  const PrefillQuote q = quote_of(fac, plan, m, floor_plan(m));
+  const PlanQuote q = quote_of(fac, plan, m, floor_plan(m));
   check(!q.valid && !q.feasible && contains(q.error, "share one stable key"),
         "an independent quote of the floor plan is refused at the projection, unquoted");
 
   PlacementInput in = solver_input(f, hw, m, plan, generous());
-  in.build_prefill_pricing = fac.callback();
+  in.build_pricing = fac.callback();
   const PlacementResult r = choose_placement(in);
-  check(!r.ok && !r.exact && !r.prefill_quote, "every leaf unquoted: refused, and not exact");
+  check(!r.ok && !r.exact && !r.pass_quote, "every leaf unquoted: refused, and not exact");
   check(contains(r.error, "not a proof") && !contains(r.error, "no feasible plan fits"),
         "unquoted leaves are not claimed as a proof that no feasible plan fits");
   check(r.walks_evaluated > 0, "the candidates were walked before their quotes were refused");
@@ -781,7 +781,7 @@ void test_walk_budget_fence() {
   auto solve_fence = [&](size_t max_walks) {
     PlacementInput in = solver_input(f, hw, m, plan, generous());
     PricingFactory fac{f, &hw, 0, 4096};
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     in.max_walks = max_walks;
     return choose_placement(in);
   };
@@ -796,14 +796,14 @@ void test_walk_budget_fence() {
   const PlacementResult cut = solve_fence(5);
   check(cut.ok && !cut.exact && cut.budget_exhausted && cut.walks_evaluated == 5 &&
             cut.walk_plan.keep[size_t(x)] == Keep::streamed && near(cut.timing.total_ms, 24.296) &&
-            cut.prefill_quote && cut.prefill_quote->feasible,
+            cut.pass_quote && cut.pass_quote->feasible,
         "fence with 5: the resident quote is partial (never feasible), the complete streamed winner stands");
   const PlacementResult cut2 = solve_fence(5);
   check(cut2.walks_evaluated == cut.walks_evaluated && cut2.timing.total_ms == cut.timing.total_ms &&
             cut2.budget_exhausted == cut.budget_exhausted && cut2.exact == cut.exact,
         "fence with 5, twice: deterministic truncation");
   const PlacementResult none = solve_fence(2);
-  check(!none.ok && !none.exact && none.budget_exhausted && none.walks_evaluated == 2 && !none.prefill_quote &&
+  check(!none.ok && !none.exact && none.budget_exhausted && none.walks_evaluated == 2 && !none.pass_quote &&
             contains(none.error, "walk budget was exhausted") && contains(none.error, "not a proof") &&
             !contains(none.error, "no feasible plan fits"),
         "fence with 2: no complete candidate, truncated, and only 'not a proof' is reported");
@@ -820,7 +820,7 @@ void test_walk_budget_reuses_single_pass_walk() {
   auto solve_one = [&](size_t max_walks) {
     PlacementInput in = solver_input(f, hw, m, plan, generous());
     PricingFactory fac{f, &hw, 0, 2048};
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     in.max_walks = max_walks;
     return choose_placement(in);
   };
@@ -839,7 +839,7 @@ void test_walk_budget_reuses_single_pass_walk() {
         "one pass with 1: only the first (streamed) candidate completes, truncated");
 
   PricingFactory fac{f, &hw, 0, 2048};
-  const std::shared_ptr<const PrefillPricing> pricing = fac.make(plan, m);
+  const std::shared_ptr<const PassPricing> pricing = fac.make(plan, m);
   check(pricing && pricing->ok() && pricing->passes() == 1, "the one-pass pricing builds");
   if (!pricing) return;
   const WalkPlan wp = unlimited.walk_plan;
@@ -851,9 +851,9 @@ void test_walk_budget_reuses_single_pass_walk() {
   src.walk_plan = &wp;
   src.manifest = &m;
   src.shape = plan;
-  PrefillWalkBudget budget;
+  WalkBudget budget;
   budget.max_walks = 1;
-  const PrefillQuote q = pricing->quote(src, &wr, &wo, &budget);
+  const PlanQuote q = pricing->quote(src, &wr, &wo, &budget);
   check(q.feasible && q.first.reused_walk && q.walks_evaluated == 0 && budget.walks_used == 0 && !budget.exhausted,
         "a direct one-pass quote reuses the walk: no charge, no count, still feasible");
 }
@@ -866,7 +866,7 @@ void test_walk_budget_direct_quote_charges_each_pass() {
   const Shape plan{4096, ManifestOrder::pass_by_pass, 0, 2048};
   const ResourceManifest m = pass_manifest(f, 0, 2048);
   PricingFactory fac{f, &hw, 0, 4096};
-  const std::shared_ptr<const PrefillPricing> pricing = fac.make(plan, m);
+  const std::shared_ptr<const PassPricing> pricing = fac.make(plan, m);
   check(pricing && pricing->ok() && pricing->passes() == 2, "the two-pass pricing builds");
   if (!pricing) return;
   const WalkPlan wp = floor_plan(m);
@@ -876,20 +876,20 @@ void test_walk_budget_direct_quote_charges_each_pass() {
   src.manifest = &m;
   src.shape = plan;
 
-  const PrefillQuote unbudgeted = pricing->quote(src);
+  const PlanQuote unbudgeted = pricing->quote(src);
   check(unbudgeted.feasible && unbudgeted.walks_evaluated == 2 && !unbudgeted.budget_exhausted,
         "without a budget the quote still counts its two pass walks");
 
-  PrefillWalkBudget one;
+  WalkBudget one;
   one.max_walks = 1;
-  const PrefillQuote partial = pricing->quote(src, nullptr, nullptr, &one);
+  const PlanQuote partial = pricing->quote(src, nullptr, nullptr, &one);
   check(!partial.valid && !partial.feasible && partial.budget_exhausted && partial.walks_evaluated == 1 &&
             one.walks_used == 1 && one.exhausted && partial.passes.size() == 1,
         "a budget of 1 stops the quote after its first pass walk: partial, never feasible");
 
-  PrefillWalkBudget two;
+  WalkBudget two;
   two.max_walks = 2;
-  const PrefillQuote whole = pricing->quote(src, nullptr, nullptr, &two);
+  const PlanQuote whole = pricing->quote(src, nullptr, nullptr, &two);
   check(whole.feasible && whole.walks_evaluated == 2 && two.walks_used == 2 && !two.exhausted &&
             same_keys(whole.keys, unbudgeted.keys),
         "a budget of exactly both passes prices the same quote, unexhausted");
@@ -906,7 +906,7 @@ void test_walk_budget_rejection_midway_counts_walks() {
   const ResourceManifest m = pass_manifest(f, 0, 2048);
   auto make_fac = [&]() {
     PricingFactory fac{f, &hw, 0, 4096};
-    fac.pass_override = [&f](const PrefillPass& p) -> std::optional<ResourceManifest> {
+    fac.pass_override = [&f](const RowPass& p) -> std::optional<ResourceManifest> {
       if (!p.last) return std::nullopt;
       ResourceManifest dup = pass_manifest(f, p.pos, p.rows);
       dup.objects[0].key = 12345;
@@ -917,7 +917,7 @@ void test_walk_budget_rejection_midway_counts_walks() {
   };
 
   PricingFactory fac = make_fac();
-  const std::shared_ptr<const PrefillPricing> pricing = fac.make(plan, m);
+  const std::shared_ptr<const PassPricing> pricing = fac.make(plan, m);
   check(pricing && pricing->ok(), "the midway-refused pricing builds");
   if (!pricing) return;
   const WalkPlan wp = floor_plan(m);
@@ -926,27 +926,27 @@ void test_walk_budget_rejection_midway_counts_walks() {
   src.walk_plan = &wp;
   src.manifest = &m;
   src.shape = plan;
-  const PrefillQuote refused_q = pricing->quote(src);
+  const PlanQuote refused_q = pricing->quote(src);
   check(!refused_q.valid && !refused_q.feasible && refused_q.walks_evaluated == 1 && refused_q.passes.size() == 1 &&
             contains(refused_q.error, "pass 1") && contains(refused_q.error, "share one stable key"),
         "refused at pass 1: exactly the one walk made (pass 0) is counted");
-  PrefillWalkBudget one;
+  WalkBudget one;
   one.max_walks = 1;
-  const PrefillQuote refused_b = pricing->quote(src, nullptr, nullptr, &one);
+  const PlanQuote refused_b = pricing->quote(src, nullptr, nullptr, &one);
   check(refused_b.walks_evaluated == 1 && one.walks_used == 1 && !refused_b.budget_exhausted && !one.exhausted,
         "the projection refusal happens before any charge for pass 1: the budget is not exhausted by it");
 
   auto solve_rej = [&](size_t max_walks) {
     PlacementInput in = solver_input(f, hw, m, plan, generous());
     PricingFactory fac2 = make_fac();
-    in.build_prefill_pricing = fac2.callback();
+    in.build_pricing = fac2.callback();
     in.max_walks = max_walks;
     return choose_placement(in);
   };
   // The other midway refusal: pass 1 projects fine but its own walk refuses (a use names a slice the object
   // lacks). That walk was made, so it counts: 2 walks for a quote whose passes list holds only pass 0.
   PricingFactory facw{f, &hw, 0, 4096};
-  facw.pass_override = [&f](const PrefillPass& p) -> std::optional<ResourceManifest> {
+  facw.pass_override = [&f](const RowPass& p) -> std::optional<ResourceManifest> {
     if (!p.last) return std::nullopt;
     ResourceManifest bad = pass_manifest(f, p.pos, p.rows);
     for (auto& st : bad.steps) {
@@ -956,10 +956,10 @@ void test_walk_budget_rejection_midway_counts_walks() {
     }
     return bad;
   };
-  const std::shared_ptr<const PrefillPricing> pricingw = facw.make(plan, m);
+  const std::shared_ptr<const PassPricing> pricingw = facw.make(plan, m);
   check(pricingw && pricingw->ok(), "the walk-refused pricing builds (only its last pass walk refuses)");
   if (pricingw) {
-    const PrefillQuote refused_w = pricingw->quote(src);
+    const PlanQuote refused_w = pricingw->quote(src);
     check(!refused_w.valid && refused_w.walks_evaluated == 2 && refused_w.passes.size() == 1 &&
               contains(refused_w.error, "walk refused"),
           "refused by pass 1's walk: the refused walk itself is counted (2, not passes.size())");
@@ -998,7 +998,7 @@ void test_walk_budget_shared_across_shapes_and_allocation() {
     in.pack_resident_weights_in_pool = true;
     in.emit_hand_plan_json = false;
     PricingFactory fac{f, &hw, 0, 4096};
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     in.max_walks = max_walks;
     return choose_placement(in);
   };
@@ -1034,7 +1034,7 @@ void test_walk_budget_shared_across_shapes_and_allocation() {
   auto solve_allocation = [&](size_t max_walks) {
     PlacementInput in = solver_input(kf, hw, km, plan, generous());
     PricingFactory fac{kf, &hw, 0, 4096};
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     in.max_walks = max_walks;
     return choose_placement(in);
   };
@@ -1049,10 +1049,10 @@ void test_walk_budget_shared_across_shapes_and_allocation() {
   const PlacementResult kcut = solve_allocation(kw - 1);
   check(kcut.walks_evaluated == kw - 1 && kcut.budget_exhausted && !kcut.exact,
         "allocation one walk short: the cap is never crossed and the search reports truncation");
-  if (kcut.ok && kcut.prefill_quote) {
+  if (kcut.ok && kcut.pass_quote) {
     PricingFactory fac{kf, &hw, 0, 4096};
-    const PrefillQuote q = quote_of(fac, plan, km, kcut.walk_plan);
-    check(q.feasible && same_keys(q.keys, kcut.prefill_quote->keys),
+    const PlanQuote q = quote_of(fac, plan, km, kcut.walk_plan);
+    check(q.feasible && same_keys(q.keys, kcut.pass_quote->keys),
           "allocation truncated winner is still a complete candidate's own quote");
   }
   const PlacementResult kfirst = solve_allocation(3);
@@ -1076,7 +1076,7 @@ void test_refused_manifests_no_walk_no_publish() {
     in.emit_hand_plan_json = true;
     const PlacementResult r = choose_placement(in);
     check(!r.ok && r.fail_kind == ResidencyFailKind::other && !r.exact && r.walks_evaluated == 0 &&
-              !r.prefill_quote && r.plan_json.empty(),
+              !r.pass_quote && r.plan_json.empty(),
           "refused with data: refused before any walk, and nothing is published");
     check(contains(r.error, "manifest refused: backend refused rows=2048: boom"),
           "refused with data: the reason is kept verbatim");
@@ -1104,7 +1104,7 @@ void test_refused_manifests_no_walk_no_publish() {
     m.refusal = "backend refused rows=2048: boom";
     PlacementInput in = solver_input(f, hw, m, plan, generous());
     PricingFactory fac{f, &hw, 0, 2048};
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     in.emit_hand_plan_json = true;
     const PlacementResult r = choose_placement(in);
     check(!r.ok && fac.calls == 0 && r.walks_evaluated == 0 && r.plan_json.empty(),
@@ -1114,18 +1114,18 @@ void test_refused_manifests_no_walk_no_publish() {
     const Shape plan5000{5000, ManifestOrder::pass_by_pass, 0, 4096};
     const ResourceManifest m = pass_manifest(f, 0, 4096);
     PricingFactory fac{f, &hw, 0, 5000};
-    fac.pass_override = [&f](const PrefillPass& p) -> std::optional<ResourceManifest> {
+    fac.pass_override = [&f](const RowPass& p) -> std::optional<ResourceManifest> {
       if (p.rows != 904) return std::nullopt;
       ResourceManifest tail = pass_manifest(f, p.pos, p.rows);
       tail.refusal = "backend refused the narrow tail rows=904";
       return tail;
     };
     PlacementInput in = solver_input(f, hw, m, plan5000, generous());
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     in.emit_hand_plan_json = true;
     const PlacementResult r = choose_placement(in);
     check(fac.calls == 1 && !r.ok && r.fail_kind == ResidencyFailKind::other && !r.exact &&
-              r.walks_evaluated == 0 && !r.prefill_quote && r.plan_json.empty(),
+              r.walks_evaluated == 0 && !r.pass_quote && r.plan_json.empty(),
           "narrow-tail pricing refused: no walk, no quote, no published plan");
     check(contains(r.error, "prefill pricing") && contains(r.error, "pass 1 [4096, 5000)") &&
               contains(r.error, "manifest refused: backend refused the narrow tail rows=904"),
@@ -1178,7 +1178,7 @@ void test_joint_refused_shapes() {
         },
         shape4096, shapes, &refused_speed_calls);
     PricingFactory fac{f, &hw, 0, 4096};
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     const PlacementResult r = choose_placement(in);
     check(r.ok && r.hand_plan.shape.pass_rows == 4096 && !r.exact && fac.calls == 1 && refused_speed_calls == 0,
           "mixed, empty refusal with pricing: only the winner shape is priced");
@@ -1202,7 +1202,7 @@ void test_joint_refused_shapes() {
         },
         shape4096, shapes);
     PricingFactory fac{f, &hw, 0, 4096};
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     in.emit_hand_plan_json = true;
     const PlacementResult r = choose_placement(in);
     check(!r.ok && !r.exact && r.walks_evaluated == 0 && fac.calls == 0 && r.plan_json.empty(),
@@ -1223,13 +1223,13 @@ void test_joint_refused_shapes() {
         f, hw, [f](const Shape& s) { return pass_manifest(f, 0, s.pass_rows); }, shape5000,
         {shape4096of5000, shape5000});
     PricingFactory fac{f, &hw, 0, 5000};
-    fac.pass_override = [&f](const PrefillPass& p) -> std::optional<ResourceManifest> {
+    fac.pass_override = [&f](const RowPass& p) -> std::optional<ResourceManifest> {
       if (p.rows != 904) return std::nullopt;
       ResourceManifest tail = pass_manifest(f, p.pos, p.rows);
       tail.refusal = "backend refused the narrow tail rows=904";
       return tail;
     };
-    in.build_prefill_pricing = fac.callback();
+    in.build_pricing = fac.callback();
     const PlacementResult r = choose_placement(in);
     check(r.ok && r.hand_plan.shape.pass_rows == 5000 && !r.exact && fac.calls == 2,
           "joint pricing refusal: the clean shape still wins");

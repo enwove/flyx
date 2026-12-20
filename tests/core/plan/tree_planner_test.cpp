@@ -1,5 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
+#include <type_traits>
+
 #include "core/interfaces/model.h"
 #include "core/plan/formula/links.h"
 #include "core/plan/planner/planner.h"
@@ -93,7 +95,7 @@ void rows_and_binding() {
   }
   // The formula is shared by layout ranking and the reported plan score.
   r.work.rows = 16;
-  r.state.max_prefill_rows = 16;
+  r.state.max_pass_rows = 16;
   auto base = Planner{}.plan(r);
   Formula calibrated;
   calibrated.graph_ms = 0.75;
@@ -104,26 +106,139 @@ void rows_and_binding() {
     ++estimates;
     return estimate_manifest_step_work(m, i, pos);
   };
-  r.work.required_rows = 16;
   auto once = Planner{}.plan(r);
   CHECK(once.ok && estimates == int(once.manifest->steps.size()));
   r.estimate_step_work = {};
-  r.work.required_rows = 0;
   r.work.rows = 0;
   CHECK(!planner.plan(r).ok);
   r.work.rows = 9;
-  r.state.max_prefill_rows = 3;
+  r.state.max_pass_rows = 3;
   r.state.allow_layer_by_layer = false;
   auto split = planner.plan(r);
   CHECK(split.ok && split.manifest_req.rows == 3);
-  r.work.required_rows = 9;
+  r.state.max_pass_rows = 9;
   auto together = planner.plan(r);
-  CHECK(together.ok && together.manifest_req.round_rows == 9);
+  CHECK(together.ok && together.manifest_req.rows == 9);
   r.state.budgets.device_bytes = 1;
   CHECK(!planner.plan(r).ok);
   r.bound_model = nullptr;
   CHECK(!planner.plan(r).ok);
 }
+// Adding an overload, including a cache-only overload, breaks this contract.
+static_assert(std::is_same_v<decltype(&Planner::plan), Plan (Planner::*)(const PlanRequest&)>);
+
+void row_pricing() {
+  HardwareProbe hw = HardwareProbe::conservative_defaults();
+  PlanRequest req;
+  req.speeds = &hw;
+  req.work.max_ctx = 4096;
+  req.state.budgets = {64 * MiB, 64 * MiB, 128 * MiB};
+  req.state.active_weights = std::make_shared<ActiveWeightLayout>();
+  int builds = 0, estimates = 0;
+  req.build_manifest = [&](const ManifestRequest& mr) {
+    ++builds;
+    ResourceManifest m;
+    ResourceObject o;
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, 0};
+    o.bytes = MiB;
+    int id = m.add_object(o);
+    auto& step = m.steps.emplace_back();
+    step.physical_layer = 0;
+    step.rows = mr.rows;
+    step.uses.push_back({id, 0, MiB, Access::read});
+    return m;
+  };
+  req.estimate_step_work = [&](const ResourceManifest&, int, int rows, int64_t) {
+    ++estimates;
+    StepWorkEstimate w;
+    w.weight_read_bytes = MiB;
+    w.compute_flops = double(rows) * 1e8;
+    return w;
+  };
+  Formula formula{0.75, 0.15, 0.5};
+  Planner planner(formula);
+  auto one = planner.plan(req);
+  CHECK(one.ok && one.passes.passes() == 1 && builds == 1 && estimates == 1);
+  if (!one.ok) return;
+  CHECK(!one.cached.expired() && one.solver_walks_evaluated > 0);
+  auto hit = planner.plan(req);
+  CHECK(hit.cache_hit && hit.solver_walks_evaluated == 0 && builds == 1 && estimates == 1);
+  req.work.pos_begin = 17;
+  auto next = planner.plan(req);
+  CHECK(next.ok && next.cache_hit && next.passes.first().pos == 17 && next.passes.first().end() == 18);
+  CHECK(builds == 1 && estimates == 1);
+  req.work.kv_indexer.emplace();
+  const auto key = req.work.layout_key();
+  ++req.work.kv_indexer->select_denom;
+  CHECK(req.work.layout_key() != key);
+  req.work.kv_indexer.reset();
+  req.work.pos_begin = 0;
+  auto cost = price_rows(
+      {one.manifest.get(), &one.walk_plan, &one.object_locations, req.estimate_step_work, nullptr, &hw}, 1, 1);
+  CHECK(cost.ok && std::abs(cost.ms - one.exec_ms) < 1e-9);
+  CHECK(std::abs(formula.total_ms(one.exec_ms, one.move_in_ms) - one.total_cost_ms) < 1e-9);
+  // Checkpoint constraints can require a one-row pass. Its work and costs
+  // are identical, but binding it must never reuse a different program.
+  req.work.passes = PassInputs{0, 1};
+  auto tail = planner.plan(req);
+  CHECK(tail.ok && !tail.cache_hit && tail.manifest_req.phase != one.manifest_req.phase);
+  CHECK(tail.exec_ms == one.exec_ms && tail.total_cost_ms == one.total_cost_ms);
+  req.work.passes.reset();
+  req.work.rows = 9;
+  req.state.max_pass_rows = 4;
+  req.state.allow_layer_by_layer = false;
+  auto chunked = planner.plan(req);
+  CHECK(chunked.ok && chunked.passes.passes() == 3);
+  CHECK(std::abs(formula.total_ms(chunked.exec_ms + chunked.move_to_decode_ms, chunked.move_in_ms, 3) -
+                 chunked.total_cost_ms) < 1e-9);
+  auto cursor = chunked.passes.start();
+  RowPass pass;
+  for (int n : {4, 4, 1}) CHECK(chunked.passes.next(&cursor, &pass) && pass.rows == n);
+  CHECK(!chunked.passes.next(&cursor, &pass));
+  planner.clear_cache();
+  CHECK(one.cached.expired() && !planner.plan(req).cache_hit);
+  req.work.rows = 1;
+  req.work.round_width = 7;
+  auto spec = planner.plan(req);
+  CHECK(spec.ok && spec.shape.rows == 1 && spec.manifest_req.round_rows == 8);
+  CHECK(spec.exec_ms > one.exec_ms);
+}
+// A slow migration can make the current mixed layout cheaper than
+// either extreme, even if every weight would fit on the device.
+void retain_live_weights() {
+  HardwareProbe hw = HardwareProbe::conservative_defaults();
+  hw.pcie_h2d_bytes_per_ms = MiB;
+  hw.pcie_mapped_bytes_per_ms = 10 * MiB;
+  hw.gpu_hbm_bytes_per_ms = 100 * MiB;
+  auto active = std::make_shared<ActiveWeightLayout>();
+  ResourceManifest m;
+  for (int i = 0; i < 12; ++i) {
+    ResourceObject o;
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.bytes = MiB;
+    const int id = m.add_object(o);
+    auto& step = m.steps.emplace_back();
+    step.physical_layer = i;
+    step.rows = 1;
+    step.uses.push_back({id, 0, MiB, Access::read});
+    if (i % 2 == 0) active->resident[object_key_of(m.objects[id])] = {MiB, false};
+  }
+  PlanRequest req;
+  req.work.max_ctx = 2048;
+  req.speeds = &hw;
+  req.state.active_weights = active;
+  req.state.budgets = {64 * MiB, 64 * MiB, 128 * MiB};
+  req.build_manifest = [&](const ManifestRequest&) { return m; };
+  const auto plan = Planner().plan(req);
+  CHECK(plan.ok && plan.move_in_ms == 0 && plan.host_read_keys.size() == 6);
+  if (plan.ok) {
+    for (const auto& o : m.objects)
+      CHECK(plan.resident_keys.contains(object_key_of(o)) == active->resident.contains(object_key_of(o)));
+  }
+}
+
 void shared_capacity() {
   using namespace formula;
   DeviceParams a, b;
@@ -150,6 +265,8 @@ void shared_capacity() {
 }  // namespace
 int main() {
   rows_and_binding();
+  row_pricing();
+  retain_live_weights();
   shared_capacity();
   return test::finish("tree_planner");
 }

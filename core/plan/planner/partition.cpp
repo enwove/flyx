@@ -4,15 +4,15 @@
 #include "core/session/session.h"
 namespace flyx::plan {
 using namespace interfaces;
-using Status = PrefillSplitStatus;
-bool PrefillPassInputs::add_cut(int64_t at) {
+using Status = SplitStatus;
+bool PassInputs::add_cut(int64_t at) {
   if (cut_count < 0 || cut_count >= kMaxCuts || at <= begin || at >= end || (cut_count && cuts[cut_count - 1] >= at))
     return false;
   cuts[cut_count++] = at;
   return true;
 }
-Status PrefillPassSplit::make(PrefillPassInputs in, const Shape& shape, const PrefillPassLimitsReader& read,
-                              PrefillPassSplit* out, std::string* err) {
+Status PassSplit::make(PassInputs in, const Shape& shape, const PassLimitsReader& read, PassSplit* out,
+                       std::string* err) {
   auto invalid = [&](Status s) {
     if (err) *err = s == Status::invalid ? "invalid pass range" : "pass requires backend limits";
     return s;
@@ -20,7 +20,7 @@ Status PrefillPassSplit::make(PrefillPassInputs in, const Shape& shape, const Pr
   if (!out || in.begin < 0 || in.end > INT_MAX || in.end <= in.begin || in.align < 1 || in.cut_count < 0 ||
       in.cut_count > in.kMaxCuts)
     return invalid(Status::invalid);
-  PrefillPassSplit split;
+  PassSplit split;
   split.in_ = in;
   split.planned_ = shape;
   auto& limits = split.in_.limits;
@@ -43,7 +43,7 @@ Status PrefillPassSplit::make(PrefillPassInputs in, const Shape& shape, const Pr
   }
   auto c = split.start();
   while (c.pos < in.end) {
-    PrefillPass item;
+    RowPass item;
     auto status = split.step(c, &item, &c);
     if (status == Status::needs_limits && fetch()) continue;
     if (status != Status::ok) return invalid(status);
@@ -52,7 +52,7 @@ Status PrefillPassSplit::make(PrefillPassInputs in, const Shape& shape, const Pr
   *out = std::move(split);
   return Status::ok;
 }
-Status PrefillPassSplit::step(const PrefillPassCursor& at, PrefillPass* out, PrefillPassCursor* after) const {
+Status PassSplit::step(const PassCursor& at, RowPass* out, PassCursor* after) const {
   const auto& x = in_;
   if (at.pos < x.begin || at.pos >= x.end || at.cut < 0) return Status::invalid;
   int i = at.cut;
@@ -83,32 +83,26 @@ Status PrefillPassSplit::step(const PrefillPassCursor& at, PrefillPass* out, Pre
   *after = {end, i, at.index + 1};
   return Status::ok;
 }
-bool PrefillPassSplit::next(PrefillPassCursor* c, PrefillPass* out) const {
-  return step(*c, out, c) == Status::ok;
-}
-PrefillPass PrefillPassSplit::first() const {
+bool PassSplit::next(PassCursor* c, RowPass* out) const { return step(*c, out, c) == Status::ok; }
+RowPass PassSplit::first() const {
   auto c = start();
-  PrefillPass p;
+  RowPass p;
   next(&c, &p);
   return p;
 }
-Shape prefill_pass_shape(const PrefillPass& p) {
-  return {p.rows, p.order, p.sub_rows, p.rows};
-}
-Plan project_prefill_pass(const Plan& p, const PrefillPass& step) {
+Shape pass_shape(const RowPass& p) { return {p.rows, p.order, p.sub_rows, p.rows}; }
+Plan project_pass(const Plan& p, const RowPass& step) {
   auto out = p;
-  out.shape = prefill_pass_shape(step);
+  out.shape = pass_shape(step);
   out.cache_hit = false;
   return out;
 }
-bool PrefillPassSchedule::serves(int64_t pos, uint64_t live) const {
+bool PassSchedule::serves(int64_t pos, uint64_t live) const {
   return split && epoch == live && cursor.pos == pos && cursor.pos < split->inputs().end;
 }
-void PrefillPassSchedule::begin(PrefillPassSplit s) {
+void PassSchedule::begin(PassSplit s) {
   cursor = s.start();
   split = std::move(s);
 }
-void PrefillPassSchedule::clear() {
-  *this = {};
-}
+void PassSchedule::clear() { *this = {}; }
 }  // namespace flyx::plan

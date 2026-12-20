@@ -4,9 +4,7 @@
 #include <numeric>
 namespace flyx::plan {
 namespace {
-double duration(double b, double rate) {
-  return !b ? 0 : rate > 0 ? b / rate : INFINITY;
-}
+double duration(double b, double rate) { return !b ? 0 : rate > 0 ? b / rate : INFINITY; }
 auto ordered(std::vector<HostTierCandidate> items) {
   auto rank = [](const auto& c) {
     return std::tuple(!c.must_be_pinned, !c.startup_critical,
@@ -19,68 +17,52 @@ auto ordered(std::vector<HostTierCandidate> items) {
 uint64_t HostTierAllocator::round_up_granule(uint64_t n, uint64_t g) noexcept {
   return g ? ceil_granules(n, g) * g : n;
 }
-PrefillTierResult HostTierAllocator::solve_prefill(const PrefillTierRequest& r) {
+HostTierResult HostTierAllocator::solve(const HostTierRequest& r) {
   auto sorted = ordered(r.candidates);
-  PrefillTierResult best;
+  HostTierResult best;
+  // Only a streamed object needs a pinned bounce slot. Mapped groups
+  // and DMA sources compete for the same remaining pinned bytes.
   std::vector<uint64_t> sizes{r.locked_max_pageable_piece};
   for (auto& c : sorted)
-    if (!c.must_be_pinned && c.logical_bytes > sizes.front()) sizes.push_back(c.logical_bytes);
+    if (c.needs_ring && !c.must_be_pinned && c.logical_bytes > sizes.front()) sizes.push_back(c.logical_bytes);
   std::sort(sizes.begin(), sizes.end());
   sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
   for (auto limit : sizes) {
-    PrefillTierResult trial;
-    trial.is_pageable.resize(r.num_objects);
-    trial.chosen_max_pageable_piece = limit;
-    trial.estimated_ring_bytes = r.exact_ring_bytes_override
-                                     ? r.exact_ring_bytes_override
-                                     : round_up_granule(limit * (1 + uint64_t(r.pull_ahead)), r.granule_bytes);
-    uint64_t used = r.base_pinned_bytes + trial.estimated_ring_bytes;
-    for (auto& c : sorted)
-      if (c.must_be_pinned || c.logical_bytes > limit) used += c.logical_bytes;
-    if (r.pinned_budget_bytes && used > r.pinned_budget_bytes) continue;
-    for (auto& c : sorted) {
-      trial.priority_order.push_back(c.id);
-      if (size_t(c.id) >= r.num_objects) continue;
-      bool forced = c.must_be_pinned || c.logical_bytes > limit;
-      if (!forced && r.pinned_budget_bytes && c.logical_bytes > r.pinned_budget_bytes - used) {
-        trial.is_pageable[c.id] = 1;
-        trial.pageable_assigned_bytes += c.logical_bytes;
-        trial.pageable_access_bytes += c.access_bytes_per_pass;
-        if (c.startup_critical) trial.startup_pageable_bytes += c.logical_bytes;
-      } else {
-        if (!forced) used += c.logical_bytes;
-        if (!c.must_be_pinned) trial.pinned_assigned_bytes += c.logical_bytes;
-        trial.total_pinned_benefit_ms += c.pinned_benefit_ms;
+    HostTierResult t;
+    t.is_pageable.resize(r.num_objects);
+    t.estimated_ring_bytes = round_up_granule(limit * (1 + uint64_t(r.pull_ahead)), r.granule_bytes);
+    auto& used = t.accounted_pinned_bytes;
+    used = r.base_pinned_bytes + t.estimated_ring_bytes;
+    std::map<int, uint64_t> remaining(r.arena_group_max_bytes.begin(), r.arena_group_max_bytes.end());
+    for (bool mandatory : {true, false}) {
+      for (auto& c : sorted) {
+        if (size_t(c.id) >= r.num_objects ||
+            mandatory != (c.must_be_pinned || (c.needs_ring && c.logical_bytes > limit)))
+          continue;
+        auto bill =
+            c.aligned_granule_bytes ? c.aligned_granule_bytes : round_up_granule(c.logical_bytes, r.granule_bytes);
+        auto group = remaining.find(c.arena_group);
+        if (group != remaining.end())
+          bill = std::min(group->second, bill + r.granule_bytes * r.packed_boundary_granules_per_obj);
+        if (!mandatory && r.pinned_budget_bytes &&
+            bill > r.pinned_budget_bytes - std::min(used, r.pinned_budget_bytes)) {
+          t.all_fit_pinned = false;
+          t.pageable_assigned_bytes += c.logical_bytes;
+          t.is_pageable[c.id] = 1;
+          ++t.spilled_count;
+        } else {
+          used += bill;
+          if (group != remaining.end()) group->second -= bill;
+          if (!c.must_be_pinned) t.pinned_assigned_bytes += bill;
+          t.total_pinned_benefit_ms += c.pinned_benefit_ms;
+        }
       }
     }
-    trial.feasible = true;
-    if (!best.feasible || trial.total_pinned_benefit_ms > best.total_pinned_benefit_ms) best = std::move(trial);
+    if (r.pinned_budget_bytes && used > r.pinned_budget_bytes) continue;
+    t.feasible = true;
+    if (!best.feasible || t.total_pinned_benefit_ms > best.total_pinned_benefit_ms) best = std::move(t);
   }
   return best;
-}
-DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& r) {
-  DecodeTierResult out;
-  out.is_pageable.resize(r.num_objects);
-  out.accounted_pinned_bytes = r.non_candidate_pinned_bytes;
-  std::map<int, uint64_t> remaining(r.arena_group_max_bytes.begin(), r.arena_group_max_bytes.end());
-  for (auto& c : ordered(r.candidates)) {
-    if (size_t(c.id) >= r.num_objects) continue;
-    uint64_t bill =
-        c.aligned_granule_bytes ? c.aligned_granule_bytes : round_up_granule(c.logical_bytes, r.granule_bytes);
-    auto group = remaining.find(c.arena_group);
-    if (group != remaining.end())
-      bill = std::min(group->second, bill + r.granule_bytes * r.packed_boundary_granules_per_obj);
-    if (!c.must_be_pinned && r.pinned_budget_bytes && out.accounted_pinned_bytes + bill > r.pinned_budget_bytes) {
-      out.all_fit_pinned = false;
-      out.spilled_logical_bytes += c.logical_bytes;
-      out.is_pageable[c.id] = 1;
-      ++out.spilled_count;
-    } else {
-      out.accounted_pinned_bytes += bill;
-      if (group != remaining.end()) group->second -= bill;
-    }
-  }
-  return out;
 }
 const char* dense_path_name(DensePath p) {
   return p == DensePath::cpu ? "cpu" : p == DensePath::streamed ? "streamed" : "host_read";

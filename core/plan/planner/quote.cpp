@@ -71,7 +71,7 @@ HostedFetchAttribution attribute_hosted_fetch(const ResourceManifest& m, const S
   a.placement = HostedFetchPlacement::steps;
   return a;
 }
-bool PrefillWalkBudget::take() {
+bool WalkBudget::take() {
   if (spent()) {
     exhausted = true;
     return false;
@@ -79,21 +79,21 @@ bool PrefillWalkBudget::take() {
   ++walks_used;
   return true;
 }
-bool better_keys(const PrefillQuoteKeys& a, const PrefillQuoteKeys& b) {
+bool better_keys(const PlanQuoteKeys& a, const PlanQuoteKeys& b) {
   if (std::abs(a.total_ms - b.total_ms) > 1e-9) return a.total_ms < b.total_ms;
   auto rank = [](const auto& x) {
     return std::tie(x.traffic_bytes, x.private_ram_bytes, x.held_vram_bytes, x.pinned_peak_bytes);
   };
   return rank(a) < rank(b);
 }
-PrefillQuoteKeys keys_of(const PassTiming& t, const WalkResult& w) {
+PlanQuoteKeys keys_of(const PassTiming& t, const WalkResult& w) {
   return {t.total_ms,
           w.h2d_total + w.d2h_total + w.host_read_total + t.stage_bytes_total + t.move_in.h2d_pinned_bytes +
               t.move_in.h2d_pageable_bytes + t.move_in.d2h_bytes,
           w.host_peak_bytes + w.private_pageable_bytes, walk_held_vram(w), w.host_peak_bytes};
 }
-PrefillQuote quote_or_refuse(const PrefillQuoteFn& f, const WalkSource& s, const WalkResult* w, const WalkOptions* o) {
-  PrefillQuote q;
+PlanQuote quote_or_refuse(const PlanQuoteFn& f, const WalkSource& s, const WalkResult* w, const WalkOptions* o) {
+  PlanQuote q;
   q.fail_kind = ResidencyFailKind::other;
   try {
     if (f)
@@ -104,36 +104,55 @@ PrefillQuote quote_or_refuse(const PrefillQuoteFn& f, const WalkSource& s, const
   }
   return q;
 }
-PrefillPricing::PrefillPricing(const PrefillPricingInputs& in) {
+PassPricing::PassPricing(const PlacementInput& in, const WalkOptions& options)
+    : wopt_(options),
+      decode_resident_(in.decode_resident_in_other_phase),
+      decode_held_peak_bytes_(in.decode_held_peak_bytes),
+      price_move_in_(in.price_move_in),
+      move_in_source_(in.move_in_source),
+      must_be_resident_(in.must_be_resident),
+      move_in_outside_(in.move_in_outside),
+      move_in_granule_bytes_(in.held_granule_bytes) {
+  // A prebuilt walk already owns its manifest for this placement search.
+  auto& f = passes_.emplace_back();
+  f.manifest = std::shared_ptr<const ResourceManifest>(std::shared_ptr<const ResourceManifest>{}, in.manifest);
+  f.pass.rows = in.shape.rows;
+  f.pass.last = true;
+  f.budgets = in.budgets;
+  f.speeds = in.speeds;
+  ok_ = true;
+}
+PassPricing::PassPricing(const PassPricingInputs& in) {
   try {
     build(in);
   } catch (const std::exception& e) {
     refuse(std::string("pricing input threw: ") + e.what());
   }
 }
-bool PrefillPricing::refuse(std::string msg) {
+bool PassPricing::refuse(std::string msg) {
   passes_.clear();
   error_ = std::move(msg);
   ok_ = false;
   return false;
 }
-int PrefillPricing::max_pull_ahead() const {
+int PassPricing::max_pull_ahead() const {
   if (!ok_) return 1;
   int d = INT_MAX;
   for (auto& p : passes_) d = std::min(d, int(p.manifest->steps.size()));
   return std::max(1, d);
 }
-void PrefillPricing::build(const PrefillPricingInputs& in) {
+void PassPricing::build(const PassPricingInputs& in) {
   if (!in.split || !in.speeds || !in.pass_manifest) {
     refuse("incomplete pass pricing inputs");
     return;
   }
   facts_ = in.facts;
   source_manifest_ = in.source_manifest;
+  stage_rounds_ = in.stage_rounds;
   wopt_ = pass_walk_options(in.contract);
   std::map<std::tuple<int, int, int, ManifestOrder>, Limits> budgets;
   auto cursor = in.split->start();
-  PrefillPass pass;
+  RowPass pass;
   while (in.split->next(&cursor, &pass)) {
     auto& f = passes_.emplace_back();
     f.pass = pass;
@@ -146,7 +165,7 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
     }
     f.budgets = in.budgets;
     if (in.budget_for_shape) {
-      auto shape = prefill_pass_shape(pass);
+      auto shape = pass_shape(pass);
       auto [it, fresh] = budgets.try_emplace({shape.rows, shape.pass_rows, shape.sub_rows, shape.order});
       if (fresh) {
         auto b = in.budget_for_shape(shape);
@@ -163,8 +182,18 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
       if (m.steps[i].pos_begin < 0) pos += pass.pos;
       return in.estimate_step_work ? in.estimate_step_work(m, i, rows, pos) : estimate_manifest_step_work(m, i, pos);
     };
-    if (!build_step_speeds_from_hardware(m, *in.speeds, estimate, &f.speeds, &error_)) return;
-    f.hosted = attribute_hosted_fetch(m, in.kv_geometry.get(), pass.pos, pass.rows);
+    if (in.source_speeds && &m == source_manifest_.get())
+      f.speeds = *in.source_speeds;
+    else if (!build_step_speeds_from_hardware(m, *in.speeds, estimate, &f.speeds, &error_, in.heat))
+      return;
+    if (in.source_speeds) wopt_.stage_bw_bytes_per_ms = f.speeds.stage_bytes_per_ms;
+    if (in.contract.phase && in.kv_geometry) {
+      auto& g = *in.kv_geometry;
+      f.hosted.bytes = uint64_t(g.hosted_fetch_bytes(hosted_sparse_prefix(m, g), pass.pos, in.launch_rows, true));
+      if (f.hosted.bytes) f.hosted.placement = HostedFetchPlacement::serial;
+    } else {
+      f.hosted = attribute_hosted_fetch(m, in.kv_geometry.get(), pass.pos, pass.rows);
+    }
     f.speeds.hosted_read_bytes = f.hosted.step_bytes;
     f.speeds.hosted_read_bytes_per_ms = in.speeds->pcie_h2d_bytes_per_ms;
     if (f.hosted.placement == HostedFetchPlacement::serial)
@@ -195,9 +224,9 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
   move_in_granule_bytes_ = move_in_granule_bytes(passes_.front().speeds.vmm, wopt_.held_granule_bytes);
   ok_ = true;
 }
-PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walked, const WalkOptions* original,
-                                   PrefillWalkBudget* budget) const {
-  PrefillQuote q;
+PlanQuote PassPricing::quote(const WalkSource& src, const WalkResult* walked, const WalkOptions* original,
+                             WalkBudget* budget, bool retain_first) const {
+  PlanQuote q;
   q.error = error_;
   if (!ok_) {
     q.fail_kind = ResidencyFailKind::other;
@@ -236,17 +265,23 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
     auto& m = *f.manifest;
     auto& pp = q.passes.emplace_back();
     pp.pass = f.pass;
-    auto projection = src.manifest == source_manifest_.get()
-                          ? project_by_index_map(src, m, f.from_source, src.kv_indexed, facts_)
-                          : project_pass_walk_plan(src, m, src.kv_indexed, facts_);
-    if (!projection.ok) {
-      q.error = projection.error;
-      return q;
+    PassProjection projection;
+    const bool direct = !retain_first && src.manifest == &m && !facts_.fixed &&
+                        (!facts_.session_pinned_keys || facts_.session_pinned_keys->empty()) &&
+                        (!facts_.other_phase_off_gpu_keys || facts_.other_phase_off_gpu_keys->empty());
+    if (!direct) {
+      projection = src.manifest == source_manifest_.get()
+                       ? project_by_index_map(src, m, f.from_source, src.kv_indexed, facts_)
+                       : project_pass_walk_plan(src, m, src.kv_indexed, facts_);
+      if (!projection.ok) {
+        q.error = projection.error;
+        return q;
+      }
     }
-    auto& plan = projection.wp;
+    const auto& plan = direct ? *src.walk_plan : projection.wp;
     auto opts = wopt_;
     opts.carried_prefill_bytes = f.budgets.carried_prefill_bytes;
-    bool reuse = walked && original && src.manifest == &m && projection.same_as_source &&
+    bool reuse = walked && original && src.manifest == &m && (direct || projection.same_as_source) &&
                  original->held_granule_bytes == opts.held_granule_bytes &&
                  original->include_workspace_in_arena == opts.include_workspace_in_arena &&
                  original->stage_bw_bytes_per_ms == opts.stage_bw_bytes_per_ms &&
@@ -263,6 +298,8 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         return q;
       }
       temp = walk(m, plan, opts);
+      if (temp.valid && stage_rounds_.round_rows > 0)
+        temp.pageable_stage_bytes = decode_pageable_stage_bytes(m, plan, stage_rounds_);
       ++q.walks_evaluated;
     }
     auto& w = reuse ? *walked : temp;
@@ -294,7 +331,10 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
     auto fits = [&](uint64_t n, uint64_t cap, ResidencyFailKind kind, const char* msg) {
       if (!cap || n <= cap) return true;
       pp.fits = false;
-      if (q.fail_pass < 0) {
+      // A search retry must cover the largest shortfall across the whole
+      // schedule. A diagnostic quote still reports the first failing pass.
+      if (q.fail_pass < 0 ||
+          (!retain_first && kind == q.fail_kind && n - cap > q.fail_need_bytes - q.fail_budget_bytes)) {
         q.fail_pass = f.pass.index;
         q.fail_need_bytes = n;
         q.fail_budget_bytes = cap;
@@ -309,6 +349,10 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
     q.pinned_fits &=
         fits(pp.pinned_peak_bytes, f.budgets.pinned_bytes, ResidencyFailKind::pinned, "pinned budget exceeded");
     q.ram_fits &= fits(pp.private_ram_bytes, f.budgets.ram_bytes, ResidencyFailKind::ram, "RAM budget exceeded");
+    if (!retain_first && q.fail_pass >= 0 && q.fail_kind != ResidencyFailKind::pinned) {
+      q.valid = true;
+      return q;
+    }
     q.keys.total_ms += t.total_ms + f.hosted_serial_ms;
     q.pass_ms += pp.pass_ms;
     q.hosted_bytes += pp.hosted_bytes;
@@ -336,7 +380,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
                                   opts.pack_resident_weights_in_pool);
         q.move_in.ms = price_move_in_ms(q.move_in, f.speeds);
       }
-      q.first = {f.pass, f.manifest, std::move(projection), w, reuse};
+      if (retain_first) q.first = {f.pass, f.manifest, std::move(projection), w, reuse};
     }
   }
   if (q.fail_pass >= 0) {

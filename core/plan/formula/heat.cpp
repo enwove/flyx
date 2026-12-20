@@ -35,17 +35,20 @@ void ExpertHeatTable::clear() {
   ++version_;
 }
 void ExpertHeatTable::walk_tree(const ModuleNode& node, std::map<int, std::vector<double>>* out) {
-  for (auto& w : node.weights)
-    if (w.kind == ObjectKind::expert_group && w.expert_index >= 0) {
-      auto& prior = (*out)[node.physical_layer];
-      prior.resize(std::max(prior.size(), size_t(std::max(w.n_experts, w.expert_index + 1))));
-      prior[w.expert_index] = w.prior_heat;
-    }
+  for (auto& w : node.weights) {
+    int id = w.expert_index >= 0 ? w.expert_index : node.expert_index;
+    if (w.kind != ObjectKind::expert_group || id < 0) continue;
+    auto& prior = (*out)[node.physical_layer];
+    prior.resize(std::max(prior.size(), size_t(std::max(w.n_experts, id + 1))));
+    prior[id] = w.prior_heat;
+  }
   for (auto& c : node.children) walk_tree(c, out);
 }
 void ExpertHeatTable::seed_priors(const std::map<int, std::vector<double>>& priors) {
+  auto next_version = version_ + 1;
   clear();
   for (auto& [layer, counts] : priors) set_layer_prior(layer, counts);
+  version_ = next_version;
 }
 void ExpertHeatTable::seed_from_model_tree(const ModuleNode& node) {
   std::map<int, std::vector<double>> priors;
@@ -66,8 +69,12 @@ void ExpertHeatTable::seed_from_manifest(const ResourceManifest& m) {
 void ExpertHeatTable::set_layer_prior(int i, std::span<const double> weights, bool empirical) {
   if (weights.empty()) return;
   auto& s = ensure_layer(i, int(weights.size()));
-  s.prior = normalize(weights);
-  s.has_prior = std::any_of(weights.begin(), weights.end(), [](double x) { return x > 0 && std::isfinite(x); });
+  auto prior = normalize(weights);
+  for (auto& x : prior) x = (x + 1e-6 / prior.size()) / (1. + 1e-6);
+  const bool signal = std::any_of(weights.begin(), weights.end(), [](double x) { return x > 0 && std::isfinite(x); });
+  if (s.prior == prior && s.has_prior == signal && s.empirical_prior == (empirical && signal)) return;
+  s.prior = std::move(prior);
+  s.has_prior = signal;
   s.empirical_prior = empirical && s.has_prior;
   any_signal_ |= s.has_prior;
   recompute_base(s);
@@ -122,14 +129,19 @@ double ExpertHeatTable::recompute_blended(LayerState& s) {
 bool ExpertHeatTable::observe_prompt(int i, std::span<const uint64_t> a) {
   if (!count(a)) return false;
   auto& s = ensure_layer(i, int(a.size()));
+  auto before = s.blended_share;
   s.last_prompt_share = normalize(a);
   s.prompt_hits = count(a);
   if (!s.prompt_mix_obs) s.prompt_mix = s.empirical_prior ? 0. : s.has_prior ? .5 : 1.;
   s.active_decode_counts.clear();
   s.active_decode_hits = 0;
   recompute_base(s);
+  any_signal_ = true;
+  if (std::equal(before.begin(), before.end(), s.blended_share.begin(),
+                 [](double x, double y) { return std::abs(x - y) < 1e-5; }))
+    return false;
   ++version_;
-  return any_signal_ = true;
+  return true;
 }
 bool ExpertHeatTable::observe_active_decode(int i, std::span<const uint64_t> a) {
   if (!count(a)) return false;
@@ -159,10 +171,8 @@ bool ExpertHeatTable::observe_decode(int i, std::span<const uint64_t> a) {
     auto fit = fit_mixture(a, s.last_prompt_share, s.decode_ema.empty() ? s.prior : s.decode_ema);
     s.prompt_mix = std::lerp(s.prompt_mix, fit, 1. / (++s.prompt_mix_obs));
   }
-  if (s.decode_ema.empty())
-    s.decode_ema = q;
-  else
-    for (size_t j = 0; j < a.size(); j++) s.decode_ema[j] = std::lerp(s.decode_ema[j], q[j], .2);
+  if (s.decode_ema.empty()) s.decode_ema = s.has_prior ? s.prior : q;
+  for (size_t j = 0; j < a.size(); j++) s.decode_ema[j] = std::lerp(s.decode_ema[j], q[j], .2);
   s.decode_hits += count(a);
   s.active_decode_hits = 0;
   s.active_decode_counts.clear();
@@ -190,7 +200,5 @@ double ExpertHeatTable::heat_share(int i, int first, int n, int total) const {
   if (size_t(first) >= p.size()) return 0;
   return std::accumulate(p.begin() + first, p.begin() + std::min(p.size(), size_t(first) + n), 0.);
 }
-double ExpertHeatTable::expert_share(int i, int e, int total) const {
-  return heat_share(i, e, 1, total);
-}
+double ExpertHeatTable::expert_share(int i, int e, int total) const { return heat_share(i, e, 1, total); }
 }  // namespace flyx::plan

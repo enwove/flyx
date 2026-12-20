@@ -11,6 +11,7 @@
 //     streams over a fast H2D link and keeps reading in place where the link gives the copy no edge; a 16 GB card
 //     holding a 12 GB model keeps the legacy layout bit for bit; the same model and machine put dense MLPs on the CPU
 //     for 1-row rounds and stream them for 8-row verify rounds.
+#include "tests/common/row_request.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -331,14 +332,13 @@ struct DenseRig {
       (void)rows;
       return w;
     };
-    req.state.max_prefill_rows = 16384;
+    req.state.max_pass_rows = 16384;
     req.state.min_shape_rows = 512;
     req.work.max_ctx = 8192;
     req.work.session_id = 3;
     req.work.round_width = 0;
     req.work.rows = 1;
     req.work.pos_begin = 2048;
-    req.work.required_rows = 1;
   }
   void budgets(uint64_t device, uint64_t pinned, uint64_t ram) {
     req.state.budgets.device_bytes = device;
@@ -347,7 +347,7 @@ struct DenseRig {
   }
   Plan solve() {
     Planner planner;
-    return planner.plan(req, flyx::plan::Planner::Capacity{req.work.post_ctx(), /*use_cache=*/false});
+    return planner.plan(flyx::test::row_at(req, req.work.post_ctx(), /*use_cache=*/false));
   }
 };
 
@@ -696,17 +696,17 @@ void test_multi_session_keeps_batched_host_read() {
   Planner planner;
 
   rig.req.state.decode_sessions = 1;
-  const Plan p1 = planner.plan(rig.req, flyx::plan::Planner::Capacity{rig.req.work.post_ctx(), /*use_cache=*/true});
+  const Plan p1 = planner.plan(flyx::test::row_at(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true));
   check(p1.ok && census(p1).streamed > 0, "planner multi-session: 8G+32G fast_dma at S=1 streams");
 
   rig.req.state.decode_sessions = 2;
-  const Plan p2 = planner.plan(rig.req, flyx::plan::Planner::Capacity{rig.req.work.post_ctx(), /*use_cache=*/true});
+  const Plan p2 = planner.plan(flyx::test::row_at(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true));
   const Census c2 = census(p2);
   check(p2.ok && c2.streamed == 0 && c2.host_read > 0,
         "planner multi-session: 8G+32G fast_dma at S=2 keeps batched host_read (and misses S=1 cache)");
 
   rig.budgets(7 * kGiB, 7 * kGiB, 14 * kGiB);
-  const Plan p2_pg = planner.plan(rig.req, flyx::plan::Planner::Capacity{rig.req.work.post_ctx(), /*use_cache=*/true});
+  const Plan p2_pg = planner.plan(flyx::test::row_at(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true));
   const Census c2_pg = census(p2_pg);
   check(p2_pg.ok && c2_pg.streamed > 0 && c2_pg.pageable > 0,
         "planner multi-session: 8G+16G pageable overflow at S=2 still streams cleanly");

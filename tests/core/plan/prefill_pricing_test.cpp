@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// PrefillPricing (core/plan/planner/placement.h): one candidate priced over the passes its work runs (OFFLOAD_REFACTOR
+// PassPricing (core/plan/planner/placement.h): one candidate priced over the passes its work runs (OFFLOAD_REFACTOR
 // R5).  Pure CPU, synthetic manifests:
 //   * 10000 rows with a checkpoint cut at 3000 under a 4096-row plan run 3000/4096/2904 (the tail narrowed), fresh and
 //     after 65536 rows; each pass manifest is built once at its absolute position, never while quoting, and budgets
@@ -171,14 +171,14 @@ double hand_compute_ms(int rows, int64_t pos) {
   return double(rows) * 100.0 / kFlopsPerMs + 2.0 * double(rows) * (1000.0 + double(pos)) / kFlopsPerMs + 0.1;
 }
 
-PrefillPassSplit split_of(int64_t begin, int64_t end, std::vector<int64_t> cuts, Shape planned) {
-  PrefillPassInputs in;
+PassSplit split_of(int64_t begin, int64_t end, std::vector<int64_t> cuts, Shape planned) {
+  PassInputs in;
   in.begin = begin;
   in.end = end;
   for (int64_t c : cuts) check(in.add_cut(c), "the cut is accepted");
-  PrefillPassSplit s;
+  PassSplit s;
   std::string err;
-  check(PrefillPassSplit::make(in, planned, PrefillPassLimitsReader{}, &s, &err) == PrefillSplitStatus::ok,
+  check(PassSplit::make(in, planned, PassLimitsReader{}, &s, &err) == SplitStatus::ok,
         "the split is made");
   return s;
 }
@@ -199,11 +199,11 @@ struct Harness {
   std::vector<Built> built;
   int budget_calls = 0;
   std::unordered_set<uint64_t> decode_keys;
-  PrefillPricingInputs in;
+  PassPricingInputs in;
 
-  explicit Harness(const PrefillPassSplit& split) {
+  explicit Harness(const PassSplit& split) {
     in.split = &split;
-    in.pass_manifest = [this](const PrefillPass& p) {
+    in.pass_manifest = [this](const RowPass& p) {
       built.push_back(Built{p.index, p.pos, p.rows, p.order, p.sub_rows});
       return std::make_shared<const ResourceManifest>(pass_manifest(p.pos, p.rows));
     };
@@ -255,9 +255,9 @@ WalkSource source_of(const ResourceManifest& m, const WalkPlan& wp) {
 // 10000 rows, a cut at 3000, a 4096-row plan: 3000/4096/2904 at absolute positions; built once, never while quoting.
 void test_split_and_positions() {
   for (int64_t base : {int64_t(0), int64_t(65536)}) {
-    const PrefillPassSplit split = split_of(base, base + 10000, {base + 3000}, plan_4096(10000));
+    const PassSplit split = split_of(base, base + 10000, {base + 3000}, plan_4096(10000));
     Harness h(split);
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(pricing.ok(), "the pricing is built");
     check(pricing.passes() == 3, "three passes");
     const int64_t want_pos[3] = {base, base + 3000, base + 7096};
@@ -279,10 +279,10 @@ void test_split_and_positions() {
   }
   // Layer-major sub-batches follow the plan; a pass no wider than the sub-batch runs pass-major.
   {
-    const PrefillPassSplit split =
+    const PassSplit split =
         split_of(0, 10000, {3000, 9500}, Shape{10000, ManifestOrder::layer_by_layer, 1024, 4096});
     Harness h(split);
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(pricing.ok() && h.built.size() == 4, "four passes built");
     if (h.built.size() == 4) {
       check(h.built[2].at == 7096 && h.built[2].rows == 2404 && h.built[2].order == ManifestOrder::layer_by_layer &&
@@ -299,15 +299,15 @@ void test_split_and_positions() {
 // home once (the unused 6 MiB drafter decode keeps).
 void test_hand_reference_compute_only() {
   for (int64_t base : {int64_t(0), int64_t(65536)}) {
-    const PrefillPassSplit split = split_of(base, base + 10000, {base + 3000}, plan_4096(10000));
+    const PassSplit split = split_of(base, base + 10000, {base + 3000}, plan_4096(10000));
     Harness h(split);
     h.resume_decode();
     h.move_in_from_nothing();
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     Ids ids;
     const ResourceManifest m = pass_manifest(base, 3000, false, &ids);
     const WalkPlan wp = candidate(m, ids, 2, Keep::lent);
-    const PrefillQuote q = pricing.quote(source_of(m, wp));
+    const PlanQuote q = pricing.quote(source_of(m, wp));
     check(q.valid && q.feasible, "the compute-only candidate is priced");
     const double p0 = hand_compute_ms(3000, base), p1 = hand_compute_ms(4096, base + 3000),
                  p2 = hand_compute_ms(2904, base + 7096);
@@ -329,15 +329,15 @@ void test_hand_reference_compute_only() {
 // Streamed experts: each pass pulls its own (16 MiB) and stalls at its own start (the fence), by hand and against an
 // independent walk + price_walk_pass of each pass; peaks are the largest pass's.
 void test_fence_against_hand_and_independent_passes() {
-  const PrefillPassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));
+  const PassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));
   Harness h(split);
   h.resume_decode();
   h.move_in_from_nothing();
-  PrefillPricing pricing(h.in);
+  PassPricing pricing(h.in);
   Ids ids;
   const ResourceManifest m = pass_manifest(0, 3000, false, &ids);
   const WalkPlan wp = candidate(m, ids, 1, Keep::lent);
-  const PrefillQuote q = pricing.quote(source_of(m, wp));
+  const PlanQuote q = pricing.quote(source_of(m, wp));
   check(q.valid && q.feasible, "the streaming candidate is priced");
 
   // By hand: an 8 MiB pull (0.8 ms) issued at each pass's first step, the next at the first layer's start.
@@ -402,11 +402,11 @@ void test_fence_against_hand_and_independent_passes() {
 
 // One pass: the one-walk pricing (as residency_solver's eval_wp prices a candidate) to the bit, all five keys.
 void test_single_pass_equals_one_walk() {
-  const PrefillPassSplit split = split_of(0, 2000, {}, plan_4096(2000));
+  const PassSplit split = split_of(0, 2000, {}, plan_4096(2000));
   Harness h(split);
   h.resume_decode();
   h.move_in_from_nothing();
-  PrefillPricing pricing(h.in);
+  PassPricing pricing(h.in);
   check(pricing.ok() && pricing.passes() == 1, "one pass");
   const ResourceManifest& m = *pricing.manifest(0);
   Ids ids;
@@ -428,12 +428,12 @@ void test_single_pass_equals_one_walk() {
   t.move_in.ms = price_move_in_ms(t.move_in, sp);
   t.total_ms += t.move_in.ms;
   const bool fits = check_hand_plan_fit(wr, m, Limits{}, nullptr);
-  const PrefillQuoteKeys old = keys_of(t, wr);
+  const PlanQuoteKeys old = keys_of(t, wr);
 
   for (int reuse = 0; reuse < 3; ++reuse) {
     WalkOptions other = opt;
     other.stage_bw_bytes_per_ms = 5.0 * double(kMiB);  // the solver's own walk options set it
-    const PrefillQuote q = reuse == 0   ? pricing.quote(source_of(m, wp))
+    const PlanQuote q = reuse == 0   ? pricing.quote(source_of(m, wp))
                            : reuse == 1 ? pricing.quote(source_of(m, wp), &wr, &opt)
                                         : pricing.quote(source_of(m, wp), &wr, &other);
     check(q.feasible == fits && q.feasible, "the same verdict");
@@ -452,11 +452,11 @@ void test_single_pass_equals_one_walk() {
 
 // The same decisions from a streaming plan (another manifest, by key), a manual plan (rules) and stay key sets.
 void test_three_sources_same_decision_same_price() {
-  const PrefillPassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));
+  const PassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));
   Harness h(split);
   h.resume_decode();
   h.move_in_from_nothing();
-  PrefillPricing pricing(h.in);
+  PassPricing pricing(h.in);
 
   Ids sids;
   const ResourceManifest solve = pass_manifest(0, 4096, /*extra=*/true, &sids);  // ids shifted by one
@@ -494,9 +494,9 @@ void test_three_sources_same_decision_same_price() {
   stay.walk_plan = &none;
   stay.resident_keys = &resident;
 
-  const PrefillQuote a = pricing.quote(streaming);
-  const PrefillQuote b = pricing.quote(manual);
-  const PrefillQuote c = pricing.quote(stay);
+  const PlanQuote a = pricing.quote(streaming);
+  const PlanQuote b = pricing.quote(manual);
+  const PlanQuote c = pricing.quote(stay);
   check(a.feasible && b.feasible && c.feasible, "all three are priced");
   check(a.pull_ahead_limit == 4 && b.pull_ahead_limit == 4 && c.pull_ahead_limit == 4,
         "every source's quote carries the common bound (4-step source and passes)");
@@ -522,33 +522,33 @@ void test_three_sources_same_decision_same_price() {
 
 // A pass over its own budget refuses the quote, every pass's peaks kept; refusals of the inputs and the callback.
 void test_budgets_and_refusals() {
-  const PrefillPassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));
+  const PassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));
   Ids ids;
   const ResourceManifest m = pass_manifest(0, 3000, false, &ids);
   const WalkPlan wp = candidate(m, ids, 1, Keep::lent);
   const WalkSource src = source_of(m, wp);
 
-  PrefillQuote loose;
+  PlanQuote loose;
   {
     Harness h(split);
     h.in.budget_for_shape = [&](const Shape&) {
       ++h.budget_calls;
       return std::optional<Limits>(Limits{});
     };
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     loose = pricing.quote(src);
     check(loose.feasible && h.budget_calls == 3, "three pass shapes, one budget question each");
     (void)pricing.quote(src);
     check(h.budget_calls == 3, "never asked while quoting");
   }
   {
-    const PrefillPassSplit even = split_of(0, 10000, {}, plan_4096(10000));  // 4096/4096/1808
+    const PassSplit even = split_of(0, 10000, {}, plan_4096(10000));  // 4096/4096/1808
     Harness h(even);
     h.in.budget_for_shape = [&](const Shape&) {
       ++h.budget_calls;
       return std::optional<Limits>(Limits{});
     };
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(pricing.passes() == 3 && h.budget_calls == 2, "two distinct pass shapes, two questions");
   }
   const uint64_t need1 = loose.passes[1].device_need_bytes;
@@ -563,8 +563,8 @@ void test_budgets_and_refusals() {
       b.device_bytes = s.rows == 4096 ? need1 - 1 : need1;
       return std::optional<Limits>(b);
     };
-    PrefillPricing pricing(h.in);
-    const PrefillQuote q = pricing.quote(src);
+    PassPricing pricing(h.in);
+    const PlanQuote q = pricing.quote(src);
     check(q.valid && !q.feasible, "the quote is refused");
     check(q.fail_kind == ResidencyFailKind::vram && q.fail_pass == 1 && q.fail_need_bytes == need1 &&
               q.fail_budget_bytes == need1 - 1,
@@ -580,15 +580,15 @@ void test_budgets_and_refusals() {
   {
     Harness h(split);
     h.in.budgets.device_bytes = need1;
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(pricing.quote(src).feasible, "static budgets serve without a callback; the largest pass alone counts");
     h.in.budgets.device_bytes = need1 - 1;
-    PrefillPricing tight(h.in);
-    const PrefillQuote q = tight.quote(src);
+    PassPricing tight(h.in);
+    const PlanQuote q = tight.quote(src);
     check(!q.feasible && q.fail_kind == ResidencyFailKind::vram && q.fail_pass == 1, "static budgets refuse too");
     h.in.budgets = Limits{};
     h.in.budgets.pinned_bytes = loose.pinned_peak_bytes - 1;
-    PrefillPricing pinned(h.in);
+    PassPricing pinned(h.in);
     check(pinned.quote(src).fail_kind == ResidencyFailKind::pinned, "a pinned shortfall is named pinned");
   }
   // Refusals.
@@ -597,8 +597,8 @@ void test_budgets_and_refusals() {
     h.in.budget_for_shape = [](const Shape& s) {
       return s.rows == 2904 ? std::nullopt : std::optional<Limits>(Limits{});
     };
-    PrefillPricing pricing(h.in);
-    const PrefillQuote q = pricing.quote(src);
+    PassPricing pricing(h.in);
+    const PlanQuote q = pricing.quote(src);
     check(!pricing.ok() && !q.valid && q.fail_kind == ResidencyFailKind::other &&
               q.error.find("no budget") != std::string::npos,
           "a pass shape without a budget refuses every quote");
@@ -608,57 +608,57 @@ void test_budgets_and_refusals() {
     h.in.budget_for_shape = [](const Shape&) -> std::optional<Limits> {
       throw std::runtime_error("budget probe failed");
     };
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(!pricing.ok() && pricing.error().find("budget probe failed") != std::string::npos &&
               !pricing.quote(src).valid,
           "a throwing budget callback refuses");
   }
   {
     Harness h(split);
-    h.in.pass_manifest = [](const PrefillPass&) { return std::shared_ptr<const ResourceManifest>(); };
-    PrefillPricing pricing(h.in);
+    h.in.pass_manifest = [](const RowPass&) { return std::shared_ptr<const ResourceManifest>(); };
+    PassPricing pricing(h.in);
     check(!pricing.ok() && !pricing.quote(src).valid, "a pass without a manifest refuses");
   }
   {
     Harness h(split);
     h.in.move_in_source = [](const ResourceManifest&) { return std::vector<uint8_t>(3, 0); };
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(!pricing.ok(), "move-in codes sized for another manifest refuse");
   }
   {
     Harness h(split);
-    PrefillPricing pricing(h.in);
-    const PrefillQuoteFn none = [](const WalkSource&, const WalkResult*, const WalkOptions*) {
-      return std::optional<PrefillQuote>();
+    PassPricing pricing(h.in);
+    const PlanQuoteFn none = [](const WalkSource&, const WalkResult*, const WalkOptions*) {
+      return std::optional<PlanQuote>();
     };
-    const PrefillQuoteFn throws = [](const WalkSource&, const WalkResult*, const WalkOptions*) -> std::optional<PrefillQuote> {
+    const PlanQuoteFn throws = [](const WalkSource&, const WalkResult*, const WalkOptions*) -> std::optional<PlanQuote> {
       throw std::runtime_error("boom");
     };
-    const PrefillQuoteFn real = [&](const WalkSource& s, const WalkResult* w, const WalkOptions* o) {
-      return std::optional<PrefillQuote>(pricing.quote(s, w, o));
+    const PlanQuoteFn real = [&](const WalkSource& s, const WalkResult* w, const WalkOptions* o) {
+      return std::optional<PlanQuote>(pricing.quote(s, w, o));
     };
-    const PrefillQuote q0 = quote_or_refuse(none, src);
-    const PrefillQuote q1 = quote_or_refuse(throws, src);
-    const PrefillQuote q2 = quote_or_refuse(PrefillQuoteFn{}, src);
+    const PlanQuote q0 = quote_or_refuse(none, src);
+    const PlanQuote q1 = quote_or_refuse(throws, src);
+    const PlanQuote q2 = quote_or_refuse(PlanQuoteFn{}, src);
     check(!q0.valid && !q0.feasible && q0.fail_kind == ResidencyFailKind::other, "a nullopt quote is a refusal");
     check(!q1.valid && q1.error.find("boom") != std::string::npos, "a throwing quote is a refusal");
     check(!q2.valid, "no callback is a refusal here (the caller keeps its static path)");
-    const PrefillQuote q3 = quote_or_refuse(real, src);
+    const PlanQuote q3 = quote_or_refuse(real, src);
     check(q3.feasible && q3.keys.total_ms == pricing.quote(src).keys.total_ms, "a real quote passes through");
   }
 }
 
 // The five keys in better_plan's order: time (1e-9 ms ties), traffic, private RAM, held VRAM, pinned peak.
 void test_key_order() {
-  const PrefillQuoteKeys base{10.0, 100, 100, 100, 100};
-  PrefillQuoteKeys faster = base, busier = base;
+  const PlanQuoteKeys base{10.0, 100, 100, 100, 100};
+  PlanQuoteKeys faster = base, busier = base;
   faster.total_ms = 9.0;
   faster.traffic_bytes = 1000;  // time wins over traffic
   check(better_keys(faster, base) && !better_keys(base, faster), "less time first");
   busier.total_ms = 10.0 + 1e-10;  // inside the tie band
   busier.traffic_bytes = 99;
   check(better_keys(busier, base), "within 1e-9 ms, less traffic");
-  PrefillQuoteKeys k = base;
+  PlanQuoteKeys k = base;
   k.private_ram_bytes = 99;
   k.held_vram_bytes = 1000;
   check(better_keys(k, base), "then less private RAM");
@@ -675,12 +675,12 @@ void test_key_order() {
 // actual pass): a depth the source (2 steps here) or a short tail (2 steps against 4-step long passes) cannot
 // run refuses the quote naming that segment; a depth exactly at the bound prices.
 void test_pull_ahead_limits() {
-  const PrefillPassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));  // rows 3000/4096/2904
+  const PassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));  // rows 3000/4096/2904
 
   // Every pass has 4 steps, so the pricing admits depth 4...
   {
     Harness h(split);
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(pricing.ok() && pricing.max_pull_ahead() == 4, "four steps a pass: the deepest legal pull_ahead is 4");
 
     // ...but the source manifest here has only 2 steps: depth 2 (its bound) prices, depth 3 is refused at the
@@ -689,11 +689,11 @@ void test_pull_ahead_limits() {
     const ResourceManifest src_m = pass_manifest(0, 3000, false, &ids, /*keep_steps=*/2);
     WalkPlan wp = candidate(src_m, ids, 1, Keep::lent);
     wp.pull_ahead = 2;
-    const PrefillQuote at = pricing.quote(source_of(src_m, wp));
+    const PlanQuote at = pricing.quote(source_of(src_m, wp));
     check(at.valid && at.feasible, "depth at the source manifest's bound (2 of 2 steps) prices");
     check(at.pull_ahead_limit == 2, "the feasible quote carries the common bound: source 2 under 4-step passes");
     wp.pull_ahead = 3;
-    const PrefillQuote over = pricing.quote(source_of(src_m, wp));
+    const PlanQuote over = pricing.quote(source_of(src_m, wp));
     check(!over.valid && !over.feasible && over.fail_kind == ResidencyFailKind::other && over.fail_pass == -1,
           "depth 3 over the source's 2 steps refuses the quote");
     check(over.error.find("source:") != std::string::npos && over.error.find("pull_ahead 3") != std::string::npos &&
@@ -701,7 +701,7 @@ void test_pull_ahead_limits() {
           "the refusal names the source segment, the depth and its bound");
     check(over.pull_ahead_limit == 2, "the source-refused quote carries the source bound");
     wp.pull_ahead = 0;
-    const PrefillQuote under = pricing.quote(source_of(src_m, wp));
+    const PlanQuote under = pricing.quote(source_of(src_m, wp));
     check(!under.valid && under.fail_pass == -1 && under.error.find("source:") != std::string::npos &&
               under.error.find("pull_ahead 0") != std::string::npos,
           "depth 0 refuses at the source segment too");
@@ -711,10 +711,10 @@ void test_pull_ahead_limits() {
   // tail cannot run is refused naming that pass (the source and the long passes admit it).
   {
     Harness h(split);
-    h.in.pass_manifest = [](const PrefillPass& p) {
+    h.in.pass_manifest = [](const RowPass& p) {
       return std::make_shared<const ResourceManifest>(pass_manifest(p.pos, p.rows, false, nullptr, p.last ? 2 : -1));
     };
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(pricing.ok() && pricing.max_pull_ahead() == 2, "a 2-step tail: the deepest legal pull_ahead is 2");
     check(pricing.manifest(0)->steps.size() == 4 && pricing.manifest(2)->steps.size() == 2,
           "long passes have 4 steps, the tail 2");
@@ -723,11 +723,11 @@ void test_pull_ahead_limits() {
     const ResourceManifest src_m = pass_manifest(0, 3000, false, &ids);  // 4 steps: admits depths 3 and 4
     WalkPlan wp = candidate(src_m, ids, 1, Keep::lent);
     wp.pull_ahead = 2;
-    const PrefillQuote at = pricing.quote(source_of(src_m, wp));
+    const PlanQuote at = pricing.quote(source_of(src_m, wp));
     check(at.valid && at.feasible, "depth at the tail's bound (2 of 2 steps) prices over every pass");
     check(at.pull_ahead_limit == 2, "the feasible quote carries the tail's bound: 4-step source/passes over the tail");
     wp.pull_ahead = 3;
-    const PrefillQuote over = pricing.quote(source_of(src_m, wp));
+    const PlanQuote over = pricing.quote(source_of(src_m, wp));
     check(!over.valid && !over.feasible && over.fail_kind == ResidencyFailKind::other && over.fail_pass == 2,
           "depth 3 over the tail's 2 steps refuses the quote at the tail");
     check(over.error.find("pass 2 [7096, 10000)") != std::string::npos &&
@@ -736,15 +736,15 @@ void test_pull_ahead_limits() {
           "the refusal names the tail pass, the depth and its bound");
     check(over.pull_ahead_limit == 2, "the tail-refused quote carries the tail bound");
     wp.pull_ahead = 4;  // at the source's and long passes' bound, still over the tail
-    const PrefillQuote over4 = pricing.quote(source_of(src_m, wp));
+    const PlanQuote over4 = pricing.quote(source_of(src_m, wp));
     check(!over4.valid && over4.fail_pass == 2, "depth 4 is legal for the source and long passes, not the tail");
   }
 
   // A refused pricing has no passes: its bound is the floor, 1, and every quote is refused anyway.
   {
     Harness h(split);
-    h.in.pass_manifest = [](const PrefillPass&) { return std::shared_ptr<const ResourceManifest>(); };
-    PrefillPricing pricing(h.in);
+    h.in.pass_manifest = [](const RowPass&) { return std::shared_ptr<const ResourceManifest>(); };
+    PassPricing pricing(h.in);
     check(!pricing.ok() && pricing.max_pull_ahead() == 1, "no passes: the bound floors at 1");
   }
 }
@@ -753,28 +753,28 @@ void test_pull_ahead_limits() {
 // carries its objects/steps. Every entry (pass build, quote source) refuses naming the pass/segment and the
 // reason, walks nothing, and publishes no feasible (0-byte) quote; a clean source still prices over a live pricing.
 void test_manifest_refusals() {
-  const PrefillPassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));  // passes 3000/4096/2904
+  const PassSplit split = split_of(0, 10000, {3000}, plan_4096(10000));  // passes 3000/4096/2904
 
   // A pass manifest carrying data under a refusal, and the narrowed tail under a refusal.
   for (const int refused_index : {0, 2}) {
     const std::string why = refused_index == 0 ? "backend refused rows=3000: boom" : "backend refused the narrow tail rows=2904";
     const std::string pass_at = refused_index == 0 ? "pass 0 [0, 3000)" : "pass 2 [7096, 10000)";
     Harness h(split);
-    h.in.pass_manifest = [refused_index, why](const PrefillPass& p) {
+    h.in.pass_manifest = [refused_index, why](const RowPass& p) {
       ResourceManifest m = pass_manifest(p.pos, p.rows);
       if (p.index == refused_index) m.refusal = why;
       return std::make_shared<const ResourceManifest>(std::move(m));
     };
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(!pricing.ok() && pricing.passes() == 0 && pricing.error().find(pass_at) != std::string::npos &&
               pricing.error().find("manifest refused: " + why) != std::string::npos,
           "a pass manifest refused with data refuses the pricing naming " + pass_at + " and its reason");
     Ids ids;
     const ResourceManifest src_m = pass_manifest(0, 3000, false, &ids);
     const WalkPlan wp = candidate(src_m, ids, 1, Keep::lent);
-    PrefillWalkBudget budget;
+    WalkBudget budget;
     budget.max_walks = 10;
-    const PrefillQuote q = pricing.quote(source_of(src_m, wp), nullptr, nullptr, &budget);
+    const PlanQuote q = pricing.quote(source_of(src_m, wp), nullptr, nullptr, &budget);
     check(!q.valid && !q.feasible && q.fail_kind == ResidencyFailKind::other && q.passes.empty() &&
               q.walks_evaluated == 0 && budget.walks_used == 0 && !budget.exhausted,
           "a refused pricing walks nothing and publishes no feasible quote");
@@ -786,13 +786,13 @@ void test_manifest_refusals() {
   // An only-refusal empty pass manifest: the refusal, not a generic missing manifest.
   {
     Harness h(split);
-    h.in.pass_manifest = [](const PrefillPass& p) {
+    h.in.pass_manifest = [](const RowPass& p) {
       if (p.index != 0) return std::make_shared<const ResourceManifest>(pass_manifest(p.pos, p.rows));
       ResourceManifest m;
       m.refusal = "backend refused rows=3000: boom";
       return std::make_shared<const ResourceManifest>(std::move(m));
     };
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(!pricing.ok() && pricing.error().find("pass 0 [0, 3000)") != std::string::npos &&
               pricing.error().find("manifest refused: backend refused rows=3000: boom") != std::string::npos &&
               pricing.error().find("has no manifest") == std::string::npos,
@@ -803,15 +803,15 @@ void test_manifest_refusals() {
   // source over the same pricing still prices (other candidates continue).
   {
     Harness h(split);
-    PrefillPricing pricing(h.in);
+    PassPricing pricing(h.in);
     check(pricing.ok(), "the pricing itself builds over clean passes");
     Ids ids;
     ResourceManifest refused_src = pass_manifest(0, 3000, false, &ids);
     refused_src.refusal = "source shape refused: rows=3000";
     const WalkPlan wp = candidate(refused_src, ids, 1, Keep::lent);
-    PrefillWalkBudget budget;
+    WalkBudget budget;
     budget.max_walks = 10;
-    const PrefillQuote q = pricing.quote(source_of(refused_src, wp), nullptr, nullptr, &budget);
+    const PlanQuote q = pricing.quote(source_of(refused_src, wp), nullptr, nullptr, &budget);
     check(!q.valid && !q.feasible && q.fail_kind == ResidencyFailKind::other && q.fail_pass == -1 &&
               q.walks_evaluated == 0 && budget.walks_used == 0 && q.passes.empty(),
           "a refused source refuses the quote before any pass walk");

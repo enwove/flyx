@@ -23,7 +23,7 @@ using namespace flyx::plan;
 using namespace flyx::interfaces;
 
 void test_prefill_tier_priority_and_ring_selection() {
-  PrefillTierRequest req;
+  HostTierRequest req;
   req.num_objects = 8;
   req.pull_ahead = 1;
   req.granule_bytes = 2ull << 20;
@@ -43,6 +43,7 @@ void test_prefill_tier_priority_and_ring_selection() {
     c.access_bytes_per_pass = c.logical_bytes * mult;
     c.pinned_benefit_ms = double(c.access_bytes_per_pass) / 20.0e6;
     c.must_be_pinned = must;
+    c.needs_ring = true;
     c.startup_critical = startup;
     c.first_use_step = step;
     c.tie_key = id;
@@ -57,7 +58,7 @@ void test_prefill_tier_priority_and_ring_selection() {
   add(6, 16, 1, false, false, 8);
   add(7, 16, 1, false, false, 9);
 
-  const PrefillTierResult res = HostTierAllocator::solve_prefill(req);
+  const HostTierResult res = HostTierAllocator::solve(req);
   CHECK(res.feasible);
   // Must-pin & startup-critical objects must stay in Pinned RAM!
   CHECK(res.is_pageable[0] == 0);
@@ -72,12 +73,12 @@ void test_prefill_tier_priority_and_ring_selection() {
 }
 
 void test_decode_granule_ledger_no_magic_ratios() {
-  DecodeTierRequest req;
+  HostTierRequest req;
   req.num_objects = 32;
   req.granule_bytes = 2ull << 20;
   req.packed_boundary_granules_per_obj = 1;
   // 20 MiB non-candidate pinned KV + 100 MiB pinned budget = 80 MiB room for cold experts.
-  req.non_candidate_pinned_bytes = 20ull << 20;
+  req.base_pinned_bytes = 20ull << 20;
   req.pinned_budget_bytes = 100ull << 20;
 
   // 2 layers x 16 experts of 4.5 MiB each (72 MiB per layer, 144 MiB total > 80 MiB room).
@@ -96,7 +97,7 @@ void test_decode_granule_ledger_no_magic_ratios() {
     }
   }
 
-  const DecodeTierResult res = HostTierAllocator::solve_decode(req);
+  const HostTierResult res = HostTierAllocator::solve(req);
   CHECK(!res.all_fit_pinned);
   CHECK(res.accounted_pinned_bytes <= req.pinned_budget_bytes);
   CHECK(res.spilled_count > 0);
@@ -407,7 +408,6 @@ void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
   preq.build_manifest = build_mock_manifest;
   preq.work.rows = 1;
   preq.work.max_ctx = 1048576;
-  preq.work.required_rows = 1;
   preq.work.kv_fp8 = true;
   preq.work.kv_draft = true;
   preq.work.kv_indexer = quest;
@@ -1136,7 +1136,6 @@ void test_decode_pageable_expert_stage() {
     q.work.rows = 1;
     q.work.max_ctx = 4096;
     q.work.pos_begin = 1024;
-    q.work.required_rows = 1;
     q.work.expert_group_size = 1;
     q.work.widest_round_rows = widest_rows;
     q.state.budgets.device_bytes = device_mib << 20;
@@ -1203,7 +1202,6 @@ void test_decode_pageable_expert_stage() {
     q.work.rows = 1;
     q.work.max_ctx = 4096;
     q.work.pos_begin = 1024;
-    q.work.required_rows = 1;
     q.work.expert_group_size = 1;
     q.state.budgets.device_bytes = 512ull << 20;
     q.state.budgets.pinned_bytes = 4096ull << 20;

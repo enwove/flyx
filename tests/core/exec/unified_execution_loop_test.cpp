@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Unit tests for UnifiedExecutionLoop, Planner (2D offload without horizon), PlanAllocator,
 // HardwareProbe + SpeedFeedbackQueue, and ObjectScope + BoundModelTree session binding.
+#include "tests/common/row_request.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -252,12 +253,11 @@ void test_2d_decode_layout_prioritizes_high_density_layers() {
   req.state.budgets.ram_bytes = 8192ull << 20;
   req.work.rows = 1;
   req.work.max_ctx = 8192;
-  req.work.required_rows = 1;
   req.work.allow_host_compute = true;
 
-  const Plan decode_plan = planner.plan(req, flyx::plan::Planner::Capacity{8192});
+  const Plan decode_plan = planner.plan(flyx::test::row_at(req, 8192));
   CHECK(decode_plan.ok);
-  CHECK(decode_plan.is_decode_layout);
+  CHECK(decode_plan.manifest_req.phase == ManifestPhase::decode);
   CHECK(decode_plan.phase == 1);
   CHECK(decode_plan.layers.size() == 7);  // embed + 5 visits + head
   // All dense layers resident (height axis kept whole for fast decode).
@@ -268,7 +268,7 @@ void test_2d_decode_layout_prioritizes_high_density_layers() {
   CHECK(decode_plan.layers[5].cold_on_cpu);             // cold coda experts assigned to host_compute!
 
   // Second call at ctx 7900 (same 8K bucket as 8192) hits home cache immediately.
-  const Plan decode_plan2 = planner.plan(req, flyx::plan::Planner::Capacity{7900});
+  const Plan decode_plan2 = planner.plan(flyx::test::row_at(req, 7900));
   CHECK(decode_plan2.ok);
   CHECK(decode_plan2.layout_hash == decode_plan.layout_hash);
   CHECK(planner.decode_layout_cache_hits() >= 1);
@@ -300,7 +300,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
     st.budgets.device_bytes = device_bytes;
     st.budgets.pinned_bytes = 4096ull << 20;
     st.budgets.ram_bytes = 8192ull << 20;
-    st.max_prefill_rows = 8192;
+    st.max_pass_rows = 8192;
     st.min_shape_rows = 512;
     return st;
   };
@@ -320,7 +320,6 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   init.pos_begin = 0;
   init.max_ctx = 16384;
   init.session_id = 7;
-  init.required_rows = 0;
 
   int prefill_steps = 0;
   int decode_steps = 0;
@@ -341,7 +340,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
       break;
     }
     ExecutionMetrics m;
-    if (!w.required_rows) {
+    if (w.rows > 1) {
       ++prefill_steps;
       CHECK(prep.plan.layout_hash == dry.plan.layout_hash);
       CHECK(prep.plan.walk_plan.keep == dry.plan.walk_plan.keep);
@@ -374,7 +373,6 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
     loop.observe_step(m);
     w.pos_begin += w.rows;
     w.rows = 1;
-    w.required_rows = 1;
   }
 
   CHECK(ok);
@@ -384,7 +382,6 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   CHECK(allocator.fast_path_skips() >= 9);
   CHECK(mock_bm.set_plan_calls == 2);  // exactly 1 prefill publish + 1 return-to-decode layout publish!
   WorkBatch dec = init;
-  dec.required_rows = 1;
   dec.rows = 1;
   dec.pos_begin = 4106;
   CHECK(allocator.last_decode_resident_hash() == flyx::plan::resident_key_hash(allocator.last_decode_resident_keys()));
@@ -491,7 +488,6 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
     req.work.rows = 1;
     req.work.pos_begin = active_ctx > 0 ? active_ctx - 1 : 0;
     req.work.max_ctx = max_ctx;
-    req.work.required_rows = 1;
     req.work.kv_draft = true;
     req.work.force_kv_indexed = force_indexed;
     req.work.allow_host_compute = false;
@@ -513,7 +509,7 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
   // 1) Short context (2K) under large --ctx 131072 where Exact fits VRAM: stays Exact, kv_draft stays 0-byte empty!
   {
     const auto req = make_req(/*active_ctx=*/2048, /*max_ctx=*/131072, /*dev_bytes=*/3200ull << 20, false);
-    const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{2048});
+    const Plan p = planner.plan(flyx::test::row_at(req, 2048));
     CHECK(p.ok);
     CHECK(!p.kv_indexed);
     const ResourceManifest m = req.build_manifest(make_dec_mr(2047, 131072, false));
@@ -535,8 +531,8 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
     const uint64_t tight_vram = 2800ull << 20;
     const auto req_auto = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, std::nullopt);
     const auto req_exact = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, false);
-    const Plan p_auto = planner.plan(req_auto, flyx::plan::Planner::Capacity{131072});
-    const Plan p_exact = planner.plan(req_exact, flyx::plan::Planner::Capacity{131072});
+    const Plan p_auto = planner.plan(flyx::test::row_at(req_auto, 131072));
+    const Plan p_exact = planner.plan(flyx::test::row_at(req_exact, 131072));
     CHECK(p_auto.ok && p_exact.ok);
     CHECK(p_auto.kv_indexed);
     CHECK(!p_exact.kv_indexed);
@@ -562,7 +558,7 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
   // 3) Forced --kv-method strata honors Indexed even at short context (512).
   {
     const auto req = make_req(/*active_ctx=*/512, /*max_ctx=*/32768, /*dev_bytes=*/2800ull << 20, false, true);
-    const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{512});
+    const Plan p = planner.plan(flyx::test::row_at(req, 512));
     CHECK(p.ok);
     CHECK(p.kv_indexed);
   }
@@ -570,7 +566,7 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
   // 4) Extreme VRAM limit where even kv_draft overflows VRAM (1M+ ctx): demotes kv_draft to host_read without OOM!
   {
     const auto req = make_req(/*active_ctx=*/524288, /*max_ctx=*/524288, /*dev_bytes=*/1200ull << 20, false, true);
-    const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{524288});
+    const Plan p = planner.plan(flyx::test::row_at(req, 524288));
     CHECK(p.ok);
     CHECK(p.kv_indexed);
     const ResourceManifest dm = req.build_manifest(make_dec_mr(524287, 524288, true));
@@ -600,7 +596,6 @@ void test_object_level_compute_target_propagation() {
     req.work.rows = 1;
     req.work.pos_begin = 1024;
     req.work.max_ctx = 4096;
-    req.work.required_rows = 1;
     req.work.allow_host_compute = allow_cpu;
     req.work.force_host_compute = force_cpu;
     req.state.budgets.device_bytes = 1400ull << 20;
@@ -613,14 +608,14 @@ void test_object_level_compute_target_propagation() {
   // Case A: Fast PCIe 5.0 host_read (58 GB/s) vs moderate CPU (30 GB/s) -> auto chooses gpu_host_read.
   HardwareProbe sp_fast_pcie;
   const PlanRequest req_gpu = make_req(58.0, 30.0, /*allow_cpu=*/true, /*force_cpu=*/false, &sp_fast_pcie);
-  const Plan p_gpu = planner.plan(req_gpu, flyx::plan::Planner::Capacity{1024});
+  const Plan p_gpu = planner.plan(flyx::test::row_at(req_gpu, 1024));
   CHECK(p_gpu.ok);
   CHECK(p_gpu.host_compute_keys.empty());
 
   // Case B: Slower PCIe (24 GB/s) vs fast AVX-512 CPU (32 GB/s) -> auto promotes off-GPU expert_group to ComputeTarget::cpu.
   HardwareProbe sp_slow_pcie;
   const PlanRequest req_cpu = make_req(24.0, 32.0, /*allow_cpu=*/true, /*force_cpu=*/false, &sp_slow_pcie);
-  const Plan p_cpu = planner.plan(req_cpu, flyx::plan::Planner::Capacity{1024});
+  const Plan p_cpu = planner.plan(flyx::test::row_at(req_cpu, 1024));
   CHECK(p_cpu.ok);
   CHECK(!p_cpu.host_compute_keys.empty());
   CHECK(p_cpu.layout_hash != p_gpu.layout_hash);  // ComputeTarget flip must invalidate cached decode graph hash!
@@ -628,7 +623,7 @@ void test_object_level_compute_target_propagation() {
   // Case C: Explicit force_host_compute overrides fast PCIe and serializes FLYX_RES_COMPUTE_CPU into FlatResourcePlan.
   HardwareProbe sp_forced;
   const PlanRequest req_forced = make_req(58.0, 20.0, /*allow_cpu=*/true, /*force_cpu=*/true, &sp_forced);
-  const Plan p_forced = planner.plan(req_forced, flyx::plan::Planner::Capacity{1024});
+  const Plan p_forced = planner.plan(flyx::test::row_at(req_forced, 1024));
   CHECK(p_forced.ok);
   CHECK(!p_forced.host_compute_keys.empty());
 
@@ -671,12 +666,11 @@ void test_physics_ranker_and_online_compute_convergence() {
   req.state.budgets.device_bytes = 2400ull << 20;
   req.state.budgets.pinned_bytes = 4096ull << 20;
   req.state.budgets.ram_bytes = 8192ull << 20;
-  req.state.max_prefill_rows = 16384;
+  req.state.max_pass_rows = 16384;
   req.state.min_shape_rows = 512;
   req.work.rows = 32768;
   req.work.pos_begin = 0;
   req.work.max_ctx = 32768;
-  req.work.required_rows = 0;
 
   const Plan p = planner.plan(req);
   CHECK(p.ok);
@@ -727,12 +721,11 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     dec_req.work.rows = 1;
     dec_req.work.pos_begin = 1024;
     dec_req.work.max_ctx = 4096;
-    dec_req.work.required_rows = 1;
     dec_req.state.budgets.device_bytes = 1600ull << 20;
     dec_req.state.budgets.pinned_bytes = 4096ull << 20;
     dec_req.state.budgets.ram_bytes = 8192ull << 20;
     dec_req.state.active_classes_mask = ~0u;
-    const Plan decode_plan = planner.plan(dec_req, flyx::plan::Planner::Capacity{1024});
+    const Plan decode_plan = planner.plan(flyx::test::row_at(dec_req, 1024));
     CHECK(decode_plan.ok);
     int home_experts = 0;
     for (const auto& lr : decode_plan.layers) home_experts += lr.resident_experts;
@@ -743,11 +736,10 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     PlanRequest pf_req = dec_req;
     pf_req.work.rows = 16;
     pf_req.work.pos_begin = 1024;
-    pf_req.work.required_rows = 0;
     pf_req.state.current_layers = decode_plan.layers;
     pf_req.state.decode_budgets = dec_req.state.budgets;
     pf_req.state.budgets.device_bytes = decode_plan.held_peak_bytes;
-    pf_req.state.max_prefill_rows = 4096;
+    pf_req.state.max_pass_rows = 4096;
     pf_req.state.min_shape_rows = 512;
     const Plan pf = planner.plan(pf_req);
     CHECK(pf.ok);
@@ -773,13 +765,12 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     req.work.rows = 1;
     req.work.pos_begin = 1024;
     req.work.max_ctx = 4096;
-    req.work.required_rows = 1;
     req.work.allow_host_compute = true;
     req.state.budgets.device_bytes = 1400ull << 20;
     req.state.budgets.pinned_bytes = 4096ull << 20;
     req.state.budgets.ram_bytes = 8192ull << 20;
     req.state.active_classes_mask = ~0u;
-    const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{1024});
+    const Plan p = planner.plan(flyx::test::row_at(req, 1024));
     CHECK(p.ok);
     CHECK(p.host_compute_keys.empty());
 
@@ -788,7 +779,7 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     PlanRequest spec_req = req;
     spec_req.work.rows = 8;
     spec_req.work.speculation = true;
-    const Plan ps = planner.plan(spec_req, flyx::plan::Planner::Capacity{1024});
+    const Plan ps = planner.plan(flyx::test::row_at(spec_req, 1024));
     CHECK(ps.ok);
     CHECK(ps.host_compute_keys.empty());
   }
@@ -834,12 +825,11 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     pf_req.work.rows = 16;
     pf_req.work.pos_begin = 65700;
     pf_req.work.max_ctx = 70000;
-    pf_req.work.required_rows = 0;
     pf_req.state.budgets.device_bytes = 8192ull << 20;
     pf_req.state.budgets.pinned_bytes = 16384ull << 20;
     pf_req.state.budgets.ram_bytes = 32768ull << 20;
     pf_req.state.active_classes_mask = ~0u;
-    pf_req.state.max_prefill_rows = 4096;
+    pf_req.state.max_pass_rows = 4096;
     const Plan pf = planner.plan(pf_req);
     CHECK(pf.ok);
     CHECK(pf.phase == 0);
@@ -1034,7 +1024,6 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     req.work.rows = 1;
     req.work.pos_begin = 128;
     req.work.max_ctx = 4096;
-    req.work.required_rows = 1;
     req.work.expert_group_size = 1;
     // Fixed VRAM: embed(16) + head(16) + 3*dense(48) + 5*KV(20) = 100 MiB; budget 496 MiB -> fits ~12 of 24 experts.
     req.state.budgets.device_bytes = 496ull << 20;
@@ -1042,7 +1031,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     req.state.budgets.ram_bytes = 8192ull << 20;
     req.state.active_classes_mask = ~0u;
 
-    const Plan p1 = planner.plan(req, flyx::plan::Planner::Capacity{128});
+    const Plan p1 = planner.plan(flyx::test::row_at(req, 128));
     CHECK(p1.ok);
     CHECK(p1.layers.size() == 7);  // embed + 5 visits + head
     const auto& l0 = p1.layers[1];  // physical layer 0
@@ -1065,7 +1054,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     req_rebalance.state.host_tiers_fixed = true;
     req_rebalance.state.fixed_host_pageable_keys.insert(
         default_object_key(ObjectKind::expert_group, {OwnerKind::layer, 0}, 0));
-    const Plan p_rebalance = planner.plan(req_rebalance, flyx::plan::Planner::Capacity{128});
+    const Plan p_rebalance = planner.plan(flyx::test::row_at(req_rebalance, 128));
     CHECK(p_rebalance.ok);
     CHECK(!contains(p_rebalance.layers[1].resident_expert_ids, 0));
     CHECK(contains(p_rebalance.layers[1].host_expert_ids, 0));
@@ -1074,7 +1063,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     // Online prompt shift: prompt routes heavily to L2 expert 3 -> bumps heat version and promotes expert 3 to VRAM.
     const std::vector<uint64_t> l2_prompt = {10, 10, 10, 20000, 10, 10, 10, 10};
     CHECK(heat.observe_prompt(2, l2_prompt));
-    const Plan p2 = planner.plan(req, flyx::plan::Planner::Capacity{128});
+    const Plan p2 = planner.plan(flyx::test::row_at(req, 128));
     CHECK(p2.ok);
     CHECK(!p2.cache_hit);
     CHECK(contains(p2.layers[5].resident_expert_ids, 3));
@@ -1177,12 +1166,11 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   req.work.rows = 16384;
   req.work.pos_begin = 0;
   req.work.max_ctx = 393216;
-  req.work.required_rows = 0;
   req.work.expert_group_size = 1;
   req.state.active_classes_mask = ~0u;
   req.state.host_tiers_fixed = true;
   req.state.min_shape_rows = 512;
-  req.state.max_prefill_rows = 16384;
+  req.state.max_pass_rows = 16384;
   // Mark head + all 4 dense layers as session_resident_no_host (192 MiB total, 0 host backing).
   req.state.session_resident_keys.insert(default_object_key(ObjectKind::head_weights, {OwnerKind::model, 0}, 0));
   for (int l = 0; l < 4; ++l) {
@@ -1204,7 +1192,7 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   req.state.decode_budgets = req.state.budgets;
 
   // 1. Verify session_resident_keys stay Keep::resident in decode layout with 0 host backing.
-  const Plan home = planner.plan(req, flyx::plan::Planner::Capacity{16384});
+  const Plan home = planner.plan(flyx::test::row_at(req, 16384));
   CHECK(home.ok);
   for (uint64_t k : req.state.session_resident_keys) {
     CHECK(home.resident_keys.count(k) == 1);
@@ -1307,7 +1295,6 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   req.work.max_ctx = 1048576;
   req.work.kv_fp8 = true;
   req.work.kv_draft = true;
-  req.work.required_rows = 1;
   req.work.expert_group_size = 1;
   req.state.active_classes_mask = ~0u;
   req.state.budgets.device_bytes = 2800ull << 20;
@@ -1315,7 +1302,7 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   req.state.budgets.ram_bytes = 8192ull << 20;
   req.state.decode_budgets = req.state.budgets;
 
-  const Plan home = planner.plan(req, flyx::plan::Planner::Capacity{1048576});
+  const Plan home = planner.plan(flyx::test::row_at(req, 1048576));
   CHECK(home.ok);
   if (!home.ok) return;
   CHECK(home.kv_indexed);
@@ -1772,7 +1759,7 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
   //    1536 with a 1024-row tail), equals estimate_step summed over its layer steps; GEMM and attention apart; the
   //    head's one row and the embedding gather are the held memory-bound bytes.
   const int64_t cont = 65536;
-  const PrefillPassWork pw = m_nvfp4_fp8kv->prefill_pass_work(/*rows=*/4096, cont, /*slice_rows=*/1536);
+  const RowPassWork pw = m_nvfp4_fp8kv->prefill_pass_work(/*rows=*/4096, cont, /*slice_rows=*/1536);
   double step_gemm = 0.0, step_attn = 0.0, tail_gemm = 0.0;
   for (const int64_t start : {cont, cont + 1536, cont + 3072}) {
     const int r = start == cont + 3072 ? 1024 : 1536;
@@ -1788,7 +1775,7 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
   CHECK(pw.tail_rows == 1024 && std::fabs(pw.tail_gemm_flops - tail_gemm) < 1.0);
   const StepWorkEstimate emb = m_nvfp4_fp8kv->estimate_step(man, 0, 4096, cont);
   CHECK(std::fabs(pw.held_bytes - (pfh.weight_read_bytes + emb.weight_read_bytes)) < 1.0);
-  const PrefillPassWork whole = m_nvfp4_fp8kv->prefill_pass_work(4096, cont, 0);
+  const RowPassWork whole = m_nvfp4_fp8kv->prefill_pass_work(4096, cont, 0);
   CHECK(whole.tail_rows == 0 && whole.tail_gemm_flops == 0.0);
   CHECK(std::fabs(whole.gemm_flops - pw.gemm_flops) < 1.0);  // GEMM work does not depend on the slicing
   CHECK(whole.attn_flops > 0.0 && std::fabs(whole.attn_flops - pw.attn_flops) <= 1e-9 * pw.attn_flops);
@@ -2584,11 +2571,10 @@ void test_p3_drafter_weights_dynamic_2d_offload() {
   req_fit.work.rows = 4;
   req_fit.work.pos_begin = 512;
   req_fit.work.max_ctx = 4096;
-  req_fit.work.required_rows = 1;
   req_fit.work.speculation = true;
   req_fit.state.budgets = {500ull << 20, 4096ull << 20, 8192ull << 20};
   req_fit.state.decode_budgets = req_fit.state.budgets;
-  const Plan p_fit = planner.plan(req_fit, flyx::plan::Planner::Capacity{512});
+  const Plan p_fit = planner.plan(flyx::test::row_at(req_fit, 512));
   CHECK(p_fit.ok);
   CHECK(p_fit.walk_plan.keep[0] == Keep::resident);  // dense0 resident
   CHECK(p_fit.walk_plan.keep[1] == Keep::resident);  // drafter_weights promoted by DP!
@@ -2598,7 +2584,7 @@ void test_p3_drafter_weights_dynamic_2d_offload() {
   PlanRequest req_tight = req_fit;
   req_tight.state.budgets = {200ull << 20, 4096ull << 20, 8192ull << 20};
   req_tight.state.decode_budgets = req_tight.state.budgets;
-  const Plan p_tight = planner.plan(req_tight, flyx::plan::Planner::Capacity{512});
+  const Plan p_tight = planner.plan(flyx::test::row_at(req_tight, 512));
   CHECK(p_tight.ok);
   CHECK(p_tight.walk_plan.keep[0] == Keep::resident);   // dense0 (2x visits) kept resident
   CHECK(p_tight.walk_plan.keep[1] == Keep::host_read);  // drafter_weights dynamically demoted to host_read!
@@ -2689,10 +2675,9 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   req_cur.work.round_width = 3;  // 4-row speculative round
   req_cur.work.pos_begin = 256;
   req_cur.work.max_ctx = 4096;
-  req_cur.work.required_rows = 1;
   req_cur.state.budgets = {64ull << 20, 1024ull << 20, 4096ull << 20};  // fits exact 8 of 16 experts (64 MiB)
   req_cur.state.decode_budgets = req_cur.state.budgets;
-  const Plan cur_plan = planner.plan(req_cur, flyx::plan::Planner::Capacity{256, /*use_cache=*/true});
+  const Plan cur_plan = planner.plan(flyx::test::row_at(req_cur, 256, /*use_cache=*/true));
   CHECK(cur_plan.ok);
   const uint64_t misses_before = planner.decode_layout_cache_misses();
 
@@ -2701,7 +2686,7 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(preview.observe_active_decode(0, active_delta));
   PlanRequest req_prev = req_cur;
   req_prev.expert_heat = &preview;
-  const Plan cand_plan = planner.plan(req_prev, flyx::plan::Planner::Capacity{256, /*use_cache=*/false});
+  const Plan cand_plan = planner.plan(flyx::test::row_at(req_prev, 256, /*use_cache=*/false));
   CHECK(cand_plan.ok);
   CHECK(planner.decode_layout_cache_misses() == misses_before);  // zero cache mutation!
 
@@ -3368,7 +3353,6 @@ void test_pageable_cliff_prefers_narrower_shape() {
   req.work.rows = 4096;
   req.work.pos_begin = 0;
   req.work.max_ctx = 8192;
-  req.work.required_rows = 0;
   req.work.expert_group_size = 1;
   req.state.active_classes_mask = ~0u;
   req.state.single_copy_experts = true;
@@ -3380,7 +3364,7 @@ void test_pageable_cliff_prefers_narrower_shape() {
     }
   }
   req.state.min_shape_rows = 256;
-  req.state.max_prefill_rows = 4096;
+  req.state.max_pass_rows = 4096;
   req.state.budgets.device_bytes = 3000 * MiB;
   req.state.budgets.pinned_bytes = 1800 * MiB;
   req.state.budgets.ram_bytes = 8192 * MiB;
@@ -3452,7 +3436,6 @@ void test_r4_move_in_from_bound_layout_by_key() {
   req.work.pos_begin = 1024;
   req.work.max_ctx = 4096;
   req.work.session_id = 7;
-  req.work.required_rows = 1;
   req.state.budgets.device_bytes = 1600 * MiB;
   req.state.budgets.pinned_bytes = 4096 * MiB;
   req.state.budgets.ram_bytes = 8192 * MiB;
@@ -3594,11 +3577,10 @@ void test_r4_wide_cache_binds_position_session_and_source() {
   req.work.pos_begin = 4097;
   req.work.max_ctx = 16384;
   req.work.session_id = 7;
-  req.work.required_rows = 0;
   req.state.budgets.device_bytes = 2400 * MiB;
   req.state.budgets.pinned_bytes = 4096 * MiB;
   req.state.budgets.ram_bytes = 8192 * MiB;
-  req.state.max_prefill_rows = 2048;
+  req.state.max_pass_rows = 2048;
   req.state.min_shape_rows = 512;
   req.state.active_classes_mask = ~0u;
   auto empty = std::make_shared<ActiveWeightLayout>();
@@ -3674,9 +3656,8 @@ PlanRequest shape_guard_request(const HardwareProbe* speeds) {
   req.work.pos_begin = 4097;
   req.work.max_ctx = 16384;
   req.work.session_id = 7;
-  req.work.required_rows = 0;
   req.state.budgets = {2400 * MiB, 4096 * MiB, 8192 * MiB};
-  req.state.max_prefill_rows = 2048;
+  req.state.max_pass_rows = 2048;
   req.state.min_shape_rows = 512;
   req.state.active_classes_mask = ~0u;
   auto empty = std::make_shared<ActiveWeightLayout>();
@@ -3782,40 +3763,40 @@ void test_shape_guards_cache_key_prices_and_passes() {
   CHECK(!planner.plan(req).cache_hit && speeds.version == version);
   CHECK(planner.plan(req).cache_hit);
 
-  PrefillPassInputs in;
+  PassInputs in;
   in.begin = req.work.pos_begin;
   in.end = req.work.pos_begin + req.work.rows;
   PlanRequest split = req;
-  split.work.prefill_passes = in;
+  split.work.passes = in;
   const Plan s0 = planner.plan(split);
   CHECK(s0.ok && !s0.cache_hit);
   CHECK(planner.plan(split).cache_hit);  // no base pass, no keepable cut: fixed by the inputs
 
   PlanRequest cut = split;
-  CHECK(cut.work.prefill_passes->add_cut(in.begin + 1000));
+  CHECK(cut.work.passes->add_cut(in.begin + 1000));
   CHECK(!planner.plan(cut).cache_hit);
   CHECK(planner.plan(cut).cache_hit);
   PlanRequest stale_slot = cut;  // a slot past cut_count is no cut
-  stale_slot.work.prefill_passes->cuts[1] = in.begin + 1500;
+  stale_slot.work.passes->cuts[1] = in.begin + 1500;
   CHECK(planner.plan(stale_slot).cache_hit);
 
   PlanRequest frozen = split;
-  frozen.work.prefill_passes->limits = PrefillPassLimits{1024, 0};
+  frozen.work.passes->limits = PassLimits{1024, 0};
   CHECK(!planner.plan(frozen).cache_hit);
   CHECK(planner.plan(frozen).cache_hit);
   PlanRequest refrozen = frozen;
-  refrozen.work.prefill_passes->limits->max_rows = 512;
+  refrozen.work.passes->limits->max_rows = 512;
   CHECK(!planner.plan(refrozen).cache_hit);
   CHECK(planner.plan(refrozen).cache_hit);
 
   PlanRequest live = split;
-  live.work.prefill_passes->base_chunk = 256;
+  live.work.passes->base_chunk = 256;
   const Plan l0 = planner.plan(live);
   CHECK(l0.ok && !l0.cache_hit && planned_pass_rows(l0.shape) > 256);  // the split needs seq_limits
   const Plan l1 = planner.plan(live);
   CHECK(l1.ok && !l1.cache_hit);
   PlanRequest live_frozen = live;
-  live_frozen.work.prefill_passes->limits = PrefillPassLimits{0, 0};
+  live_frozen.work.passes->limits = PassLimits{0, 0};
   CHECK(!planner.plan(live_frozen).cache_hit);
   CHECK(planner.plan(live_frozen).cache_hit);
 }
@@ -3875,7 +3856,6 @@ void test_shape_guards_steady_fast_path() {
   PlanRequest dec = shape_guard_request(&speeds);
   dec.work.rows = 1;
   dec.work.pos_begin = 6145;
-  dec.work.required_rows = 1;
   Planner planner;
   const Plan first = planner.plan(dec);
   CHECK(first.ok && !first.cache_hit);
@@ -3900,7 +3880,6 @@ PlanRequest r6_decode_request(const HardwareProbe* speeds) {
   PlanRequest dec = shape_guard_request(speeds);
   dec.work.rows = 1;
   dec.work.pos_begin = 6145;
-  dec.work.required_rows = 1;
   return dec;
 }
 
@@ -3922,22 +3901,22 @@ void test_r6_amortization_policy_keys_home_and_wide() {
   const PlanRequest dec = r6_decode_request(&speeds);
   const int64_t ctx = dec.work.post_ctx();
   Planner planner;
-  const Plan h0 = planner.plan(dec, flyx::plan::Planner::Capacity{ctx});
+  const Plan h0 = planner.plan(flyx::test::row_at(dec, ctx));
   CHECK(h0.ok && planner.decode_layout_cache_misses() == 1);
-  CHECK(r6_same_plan(planner.plan(dec, flyx::plan::Planner::Capacity{ctx}), h0) && planner.decode_layout_cache_misses() == 1);
+  CHECK(r6_same_plan(planner.plan(flyx::test::row_at(dec, ctx)), h0) && planner.decode_layout_cache_misses() == 1);
   PlanRequest spelled = dec;  // the defaults written out are the same key
   spelled.amortization = Amortization{64, 256, 64};
-  CHECK(r6_same_plan(planner.plan(spelled, flyx::plan::Planner::Capacity{ctx}), h0) && planner.decode_layout_cache_misses() == 1);
+  CHECK(r6_same_plan(planner.plan(flyx::test::row_at(spelled, ctx)), h0) && planner.decode_layout_cache_misses() == 1);
   uint64_t misses = 1;
   for (const Amortization& a : flips) {
     PlanRequest r = dec;
     r.amortization = a;
-    const Plan p = planner.plan(r, flyx::plan::Planner::Capacity{ctx});
+    const Plan p = planner.plan(flyx::test::row_at(r, ctx));
     CHECK(p.ok && planner.decode_layout_cache_misses() == ++misses);
-    CHECK(r6_same_plan(p, Planner().plan(r, flyx::plan::Planner::Capacity{ctx})));
-    CHECK(r6_same_plan(planner.plan(r, flyx::plan::Planner::Capacity{ctx}), p) && planner.decode_layout_cache_misses() == misses);
+    CHECK(r6_same_plan(p, Planner().plan(flyx::test::row_at(r, ctx))));
+    CHECK(r6_same_plan(planner.plan(flyx::test::row_at(r, ctx)), p) && planner.decode_layout_cache_misses() == misses);
   }
-  CHECK(r6_same_plan(planner.plan(dec, flyx::plan::Planner::Capacity{ctx}), h0) && planner.decode_layout_cache_misses() == misses);
+  CHECK(r6_same_plan(planner.plan(flyx::test::row_at(dec, ctx)), h0) && planner.decode_layout_cache_misses() == misses);
 
   const PlanRequest wide = shape_guard_request(&speeds);
   Planner wp;
@@ -3964,7 +3943,7 @@ void test_r6_amortization_policy_keys_home_and_wide() {
     CHECK(!bad.valid());
     PlanRequest r = dec;
     r.amortization = bad;
-    const Plan p = planner.plan(r, flyx::plan::Planner::Capacity{ctx});
+    const Plan p = planner.plan(flyx::test::row_at(r, ctx));
     CHECK(!p.ok && p.error.find("Amortization") != std::string::npos);
     PlanRequest w = wide;
     w.amortization = bad;
@@ -3990,14 +3969,13 @@ void test_r6_policy_flip_changes_home_choice() {
     r.work.rows = 1;
     r.work.pos_begin = ctx - 1;
     r.work.max_ctx = ctx;
-    r.work.required_rows = 1;
     r.work.kv_draft = true;
     r.work.force_kv_indexed = force_indexed;
     return r;
   };
   {
     const PlanRequest base = request(65536, 8ull << 30, std::nullopt);
-    const Plan unbiased = Planner().plan(base, flyx::plan::Planner::Capacity{65536});  // not in steady decode
+    const Plan unbiased = Planner().plan(flyx::test::row_at(base, 65536));  // not in steady decode
     CHECK(unbiased.ok);
     PlanRequest keep = base;
     keep.state.active_phase = 1;
@@ -4006,13 +3984,13 @@ void test_r6_policy_flip_changes_home_choice() {
     keep.amortization.kv_switch_rounds = 1;
     take.amortization.kv_switch_rounds = 1 << 30;
     Planner planner;
-    const Plan k = planner.plan(keep, flyx::plan::Planner::Capacity{65536});
-    const Plan t = planner.plan(take, flyx::plan::Planner::Capacity{65536});
+    const Plan k = planner.plan(flyx::test::row_at(keep, 65536));
+    const Plan t = planner.plan(flyx::test::row_at(take, 65536));
     CHECK(k.ok && k.kv_indexed == !unbiased.kv_indexed);
     CHECK(t.ok && t.kv_indexed == unbiased.kv_indexed);
     CHECK(planner.decode_layout_cache_misses() == 2);
-    CHECK(r6_same_plan(k, Planner().plan(keep, flyx::plan::Planner::Capacity{65536})));
-    CHECK(r6_same_plan(t, Planner().plan(take, flyx::plan::Planner::Capacity{65536})));
+    CHECK(r6_same_plan(k, Planner().plan(flyx::test::row_at(keep, 65536))));
+    CHECK(r6_same_plan(t, Planner().plan(flyx::test::row_at(take, 65536))));
   }
   {
     speeds.vmm = VmmCostModel{2ull << 20, 0.05, 0.05, 0.05};
@@ -4020,12 +3998,12 @@ void test_r6_policy_flip_changes_home_choice() {
     PlanRequest stage = pin;
     stage.amortization.kv_pin_rounds = 1;
     Planner planner;
-    const Plan p = planner.plan(pin, flyx::plan::Planner::Capacity{131072});
-    const Plan s = planner.plan(stage, flyx::plan::Planner::Capacity{131072});
+    const Plan p = planner.plan(flyx::test::row_at(pin, 131072));
+    const Plan s = planner.plan(flyx::test::row_at(stage, 131072));
     CHECK(p.ok && s.ok && p.kv_indexed && s.kv_indexed && p.layout_hash != s.layout_hash);
     CHECK(planner.decode_layout_cache_misses() == 2);
-    CHECK(r6_same_plan(p, Planner().plan(pin, flyx::plan::Planner::Capacity{131072})));
-    CHECK(r6_same_plan(s, Planner().plan(stage, flyx::plan::Planner::Capacity{131072})));
+    CHECK(r6_same_plan(p, Planner().plan(flyx::test::row_at(pin, 131072))));
+    CHECK(r6_same_plan(s, Planner().plan(flyx::test::row_at(stage, 131072))));
     auto pageable_kv = [&](const Plan& plan) {
       int n = 0;
       for (const ResourceObject& o : plan.manifest->objects) {
@@ -4047,12 +4025,12 @@ void test_r6_home_key_reads_rates_through_version_band() {
   PlanRequest dec = r6_decode_request(&speeds);
   const int64_t ctx = dec.work.post_ctx();
   Planner planner;
-  const Plan h0 = planner.plan(dec, flyx::plan::Planner::Capacity{ctx});
+  const Plan h0 = planner.plan(flyx::test::row_at(dec, ctx));
   CHECK(h0.ok);
   uint64_t misses = planner.decode_layout_cache_misses();
   Plan last;
   auto solved = [&]() {  // true: this call solved (a miss), false: it was served from the home cache
-    last = planner.plan(dec, flyx::plan::Planner::Capacity{ctx});
+    last = planner.plan(flyx::test::row_at(dec, ctx));
     const bool miss = planner.decode_layout_cache_misses() != misses;
     misses = planner.decode_layout_cache_misses();
     return miss;
@@ -4070,7 +4048,7 @@ void test_r6_home_key_reads_rates_through_version_band() {
     const double before = speeds.*rate;
     speeds.*rate = before > 0.0 ? before * 1.5 : 1.0;
     CHECK(solved());
-    CHECK(r6_same_plan(last, Planner().plan(dec, flyx::plan::Planner::Capacity{ctx})));
+    CHECK(r6_same_plan(last, Planner().plan(flyx::test::row_at(dec, ctx))));
     speeds.*rate = before;
     CHECK(!solved() && r6_same_plan(last, h0));
   }
@@ -4110,14 +4088,13 @@ void test_r6_home_key_reads_rates_through_version_band() {
   }
   CHECK(speeds.version == v0 + 1);
   CHECK(solved());
-  CHECK(r6_same_plan(last, Planner().plan(dec, flyx::plan::Planner::Capacity{ctx})));
+  CHECK(r6_same_plan(last, Planner().plan(flyx::test::row_at(dec, ctx))));
   CHECK(speeds.ingest(h2d_sample(speeds.pcie_h2d_bytes_per_ms * 1.03)) && speeds.version == v0 + 1);
   CHECK(!solved());
 }
 
 void test_decode_bucket_transitions() {
   WorkBatch w;
-  w.required_rows = 1;
   w.rows = 1;
   w.max_ctx = 10000;
   for (int widest : {1, 16, 32, 64}) {
@@ -4195,7 +4172,6 @@ void test_solo_and_batched_steady_decode_skips_snapshot_state() {
     w.pos_begin = pos;
     w.max_ctx = 16384;
     w.session_id = sid;
-    w.required_rows = 1;
     w.allow_host_compute = true;
     return w;
   };
@@ -4208,7 +4184,6 @@ void test_solo_and_batched_steady_decode_skips_snapshot_state() {
   loop1.bind(make_ctx(), sb1);
 
   WorkBatch pf1 = make_dec_work(1, 0);
-  pf1.required_rows = 0;
   pf1.rows = 512;
   CHECK(loop1.prepare_step(pf1).ok);
   CHECK(mock_bm.set_plan_calls == 1 && allocator.active_phase() == 0);

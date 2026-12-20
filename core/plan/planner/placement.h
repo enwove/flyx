@@ -53,17 +53,38 @@ using SpeedBuilderFn = std::function<bool(const interfaces::ResourceManifest&, c
 using OtherPhaseMaskFn = std::function<std::vector<uint8_t>(const interfaces::ResourceManifest&)>;
 using BudgetForShapeFn = std::function<std::optional<Limits>(const Shape&)>;
 
-class PrefillPricing;
-struct PrefillQuote;
+class PassPricing;
+struct PlanQuote;
 
 struct PlanRequest;
+// Legal accesses come from the lowered program. The solver chooses among
+// them without guessing which kernel or graph a row count will run.
+struct AccessRules {
+  static constexpr uint32_t bit(interfaces::ObjectKind k) { return 1u << unsigned(k); }
+  uint32_t stream = ~0u;
+  uint32_t map = 0;
+  uint32_t pageable_map = 0;
+  uint32_t host_compute = 0;
+  int rows = 0;
+  int64_t position = 0;
+  int stage_rows = 0;
+
+  bool streams(interfaces::ObjectKind k) const { return stream & bit(k); }
+  bool maps(interfaces::ObjectKind k) const { return map & bit(k); }
+  bool stages(interfaces::ObjectKind k) const { return pageable_map & bit(k); }
+};
+
+AccessRules access_rules(const interfaces::ManifestRequest&, const PlanRequest&);
+
 struct PlacementInput {
   Formula formula;
   std::vector<StepWorkEstimate> work;
   PageableStageRounds stage_rounds;
   const PlanRequest* request = nullptr;
   const HandPlan* manual = nullptr;
-  bool fixed_program = false;
+  PassWalkContract contract;
+  AccessRules access;
+  Keep weight_fallback = Keep::streamed;
   bool kv_indexed = false;
   const interfaces::ResourceManifest* manifest = nullptr;
   Shape shape;
@@ -127,8 +148,7 @@ struct PlacementInput {
 
   uint64_t held_granule_bytes = 2ull << 20;
 
-  std::function<std::shared_ptr<const PrefillPricing>(const Shape&, const interfaces::ResourceManifest&)>
-      build_prefill_pricing;
+  std::function<std::shared_ptr<const PassPricing>(const Shape&, const interfaces::ResourceManifest&)> build_pricing;
 };
 
 struct PlacementResult {
@@ -161,16 +181,20 @@ struct PlacementResult {
   size_t walks_evaluated = 0;
   std::vector<ShapeCandidateSummary> evaluated_shapes;
 
-  std::shared_ptr<const PrefillQuote> prefill_quote;
+  std::shared_ptr<const PlanQuote> pass_quote;
 };
 
 PlacementResult choose_placement(const PlacementInput& input);
 uint64_t decode_placement_key(const interfaces::ResourceObject& o, std::optional<uint64_t> session);
 
-struct PrefillPricingInputs {
-  const PrefillPassSplit* split = nullptr;
+struct PassPricingInputs {
+  const PassSplit* split = nullptr;
+  const StepCosts* source_speeds = nullptr;
+  PageableStageRounds stage_rounds;
+  const ExpertHeatTable* heat = nullptr;
+  int launch_rows = 1;
 
-  std::function<std::shared_ptr<const interfaces::ResourceManifest>(const PrefillPass&)> pass_manifest;
+  std::function<std::shared_ptr<const interfaces::ResourceManifest>(const RowPass&)> pass_manifest;
   const HardwareProbe* speeds = nullptr;
 
   std::function<StepWorkEstimate(const interfaces::ResourceManifest&, int step, int rows, int64_t ctx_pos)>
@@ -215,7 +239,7 @@ int64_t hosted_sparse_prefix(const interfaces::ResourceManifest& m, const interf
 HostedFetchAttribution attribute_hosted_fetch(const interfaces::ResourceManifest& m,
                                               const interfaces::SessionKvGeometry* geometry, int64_t pos, int64_t rows);
 
-struct PrefillWalkBudget {
+struct WalkBudget {
   size_t max_walks = 0;
   size_t walks_used = 0;
   bool exhausted = false;
@@ -223,7 +247,7 @@ struct PrefillWalkBudget {
   bool spent() const { return max_walks != 0 && walks_used >= max_walks; }
 };
 
-struct PrefillQuoteKeys {
+struct PlanQuoteKeys {
   double total_ms = 0.0;
   uint64_t traffic_bytes = 0;
   uint64_t private_ram_bytes = 0;
@@ -231,12 +255,12 @@ struct PrefillQuoteKeys {
   uint64_t pinned_peak_bytes = 0;
 };
 
-bool better_keys(const PrefillQuoteKeys& a, const PrefillQuoteKeys& b);
+bool better_keys(const PlanQuoteKeys& a, const PlanQuoteKeys& b);
 
-PrefillQuoteKeys keys_of(const PassTiming& timing, const WalkResult& walk);
+PlanQuoteKeys keys_of(const PassTiming& timing, const WalkResult& walk);
 
-struct PrefillPassPrice {
-  PrefillPass pass;
+struct PassPrice {
+  RowPass pass;
   bool fits = false;
   bool priced = false;
   double pass_ms = 0.0;
@@ -251,15 +275,15 @@ struct PrefillPassPrice {
   uint64_t traffic_bytes = 0;
 };
 
-struct PrefillFirstPass {
-  PrefillPass pass;
+struct FirstPass {
+  RowPass pass;
   std::shared_ptr<const interfaces::ResourceManifest> manifest;
   PassProjection projection;
   WalkResult walk;
   bool reused_walk = false;
 };
 
-struct PrefillQuote {
+struct PlanQuote {
   bool valid = false;
   bool feasible = false;
   std::string error;
@@ -301,34 +325,35 @@ struct PrefillQuote {
   double transition_vmm_ms = 0.0;
   double home_ms() const { return decode_copy_back_ms + kv_reload_ms + transition_vmm_ms; }
 
-  PrefillQuoteKeys keys;
-  std::vector<PrefillPassPrice> passes;
-  PrefillFirstPass first;
+  PlanQuoteKeys keys;
+  std::vector<PassPrice> passes;
+  FirstPass first;
 
   int pull_ahead_limit = 0;
 };
 
-using PrefillQuoteFn = std::function<std::optional<PrefillQuote>(const WalkSource& src, const WalkResult* walked,
-                                                                 const WalkOptions* walked_with)>;
+using PlanQuoteFn = std::function<std::optional<PlanQuote>(const WalkSource& src, const WalkResult* walked,
+                                                           const WalkOptions* walked_with)>;
 
-PrefillQuote quote_or_refuse(const PrefillQuoteFn& fn, const WalkSource& src, const WalkResult* walked = nullptr,
-                             const WalkOptions* walked_with = nullptr);
+PlanQuote quote_or_refuse(const PlanQuoteFn& fn, const WalkSource& src, const WalkResult* walked = nullptr,
+                          const WalkOptions* walked_with = nullptr);
 
-class PrefillPricing {
+class PassPricing {
  public:
-  explicit PrefillPricing(const PrefillPricingInputs& in);
+  explicit PassPricing(const PassPricingInputs& in);
+  PassPricing(const PlacementInput& in, const WalkOptions& options);
 
   bool ok() const { return ok_; }
   const std::string& error() const { return error_; }
 
-  PrefillQuote quote(const WalkSource& src, const WalkResult* walked = nullptr,
-                     const WalkOptions* walked_with = nullptr, PrefillWalkBudget* budget = nullptr) const;
+  PlanQuote quote(const WalkSource& src, const WalkResult* walked = nullptr, const WalkOptions* walked_with = nullptr,
+                  WalkBudget* budget = nullptr, bool retain_first = true) const;
 
   int max_pull_ahead() const;
 
   const WalkOptions& walk_options() const { return wopt_; }
   int passes() const { return int(passes_.size()); }
-  const PrefillPass& pass(int k) const { return passes_[size_t(k)].pass; }
+  const RowPass& pass(int k) const { return passes_[size_t(k)].pass; }
   const std::shared_ptr<const interfaces::ResourceManifest>& manifest(int k) const {
     return passes_[size_t(k)].manifest;
   }
@@ -336,7 +361,7 @@ class PrefillPricing {
 
  private:
   struct PassFacts {
-    PrefillPass pass;
+    RowPass pass;
     std::shared_ptr<const interfaces::ResourceManifest> manifest;
     StepCosts speeds;
     Limits budgets;
@@ -345,13 +370,14 @@ class PrefillPricing {
     double hosted_serial_ms = 0.0;
     ProjectionIndexMap from_source;
   };
-  void build(const PrefillPricingInputs& in);
+  void build(const PassPricingInputs& in);
   bool refuse(std::string why);
 
   bool ok_ = false;
   std::string error_;
   std::vector<PassFacts> passes_;
   std::shared_ptr<const interfaces::ResourceManifest> source_manifest_;
+  PageableStageRounds stage_rounds_;
   WalkOptions wopt_;
   HostTierFacts facts_;
   std::vector<uint8_t> decode_resident_;
@@ -370,62 +396,40 @@ struct HostTierCandidate {
   double pinned_benefit_ms = 0.0;
   bool must_be_pinned = false;
   bool startup_critical = false;
+  bool needs_ring = false;
   int first_use_step = -1;
   int arena_group = -1;
   int tie_key = 0;
 };
 
-struct PrefillTierRequest {
+struct HostTierRequest {
   size_t num_objects = 0;
   std::vector<HostTierCandidate> candidates;
   uint64_t base_pinned_bytes = 0;
   uint64_t pinned_budget_bytes = 0;
   int pull_ahead = 1;
   uint64_t granule_bytes = 2ull << 20;
-
-  uint64_t exact_ring_bytes_override = 0;
   uint64_t locked_max_pageable_piece = 0;
-};
-
-struct PrefillTierResult {
-  bool feasible = false;
-  uint64_t chosen_max_pageable_piece = 0;
-  uint64_t estimated_ring_bytes = 0;
-  uint64_t pinned_assigned_bytes = 0;
-  uint64_t pageable_assigned_bytes = 0;
-  uint64_t startup_pageable_bytes = 0;
-  uint64_t pageable_access_bytes = 0;
-  double total_pinned_benefit_ms = 0.0;
-  std::vector<int> priority_order;
-  std::vector<uint8_t> is_pageable;
-};
-
-struct DecodeTierRequest {
-  size_t num_objects = 0;
-  std::vector<HostTierCandidate> candidates;
-  uint64_t non_candidate_pinned_bytes = 0;
-  uint64_t pinned_budget_bytes = 0;
-  uint64_t granule_bytes = 2ull << 20;
-
   uint64_t packed_boundary_granules_per_obj = 1;
   std::vector<std::pair<int, uint64_t>> arena_group_max_bytes;
 };
 
-struct DecodeTierResult {
+struct HostTierResult {
+  bool feasible = false;
   bool all_fit_pinned = true;
+  uint64_t estimated_ring_bytes = 0;
+  uint64_t pinned_assigned_bytes = 0;
+  uint64_t pageable_assigned_bytes = 0;
   uint64_t accounted_pinned_bytes = 0;
-  uint64_t spilled_logical_bytes = 0;
   size_t spilled_count = 0;
+  double total_pinned_benefit_ms = 0;
   std::vector<uint8_t> is_pageable;
 };
 
 class HostTierAllocator {
  public:
   static uint64_t round_up_granule(uint64_t bytes, uint64_t granule) noexcept;
-
-  static PrefillTierResult solve_prefill(const PrefillTierRequest& req);
-
-  static DecodeTierResult solve_decode(const DecodeTierRequest& req);
+  static HostTierResult solve(const HostTierRequest& req);
 };
 enum class DensePath : uint8_t { host_read = 0, streamed = 1, cpu = 2 };
 

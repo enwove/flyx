@@ -1,16 +1,17 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/formula/rates.h"
 
+#include "core/plan/formula/links.h"
 #include <bit>
 #include <deque>
 #include <numeric>
-#include "core/plan/formula/links.h"
 namespace flyx::plan {
 using namespace interfaces;
 namespace {
-// The compute stream issues a step's transfers, waits for its inputs, then reads
-// mapped data and runs the kernel. A transfer can straddle any number of steps.
-// Recompute shares only at a lane transition, caching each active set per pass.
+// The compute stream issues a step's transfers, waits for its inputs, then
+// reads mapped data and runs the kernel. A transfer can straddle any number of
+// steps. Recompute shares only at a lane transition, caching each active set
+// per pass.
 class Traffic {
   enum Lane { Pull, Return, Stage, Read, Fetch, Count };
   struct Job {
@@ -149,7 +150,8 @@ class Traffic {
       push(Pull, t, q.bytes, sent[Return], staged[key]);
     }
   }
-  void run(const StepWalk& a, StepTiming& t, uint64_t needed, uint64_t fetch, int depth) {
+  void run(const StepWalk& a, StepTiming& t, uint64_t needed, uint64_t fetch, int depth, uint64_t mapped,
+           uint64_t staged_bytes) {
     const auto start = now;
     // Every pull in the prologue must complete before the first kernel.
     if (issued.empty()) needed = std::max(needed, sent[Pull]);
@@ -162,7 +164,11 @@ class Traffic {
     issued.push_back(sent[Pull]);
     t.comp_start_ms = now;
     const double kernel = t.compute_ms;
-    push(Read, t, a.host_read_bytes);
+    if (staged_bytes) {
+      push(Stage, t, staged_bytes);
+      advance(now, Stage, sent[Stage]);
+    }
+    push(Read, t, mapped);
     advance(now, Read, sent[Read]);
     push(Fetch, t, fetch);
     advance(now, Fetch, sent[Fetch]);
@@ -179,9 +185,7 @@ class Traffic {
     for (Lane lane : {Stage, Pull, Return}) advance(now, lane, sent[lane]);
   }
 };
-double ms(double bytes, double rate) {
-  return rate > 0 ? bytes / rate : 0;
-}
+double ms(double bytes, double rate) { return rate > 0 ? bytes / rate : 0; }
 uint64_t volume(const std::vector<Piece>& v) {
   uint64_t n = 0;
   for (auto& p : v) n += p.bytes;
@@ -198,7 +202,7 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
   for (size_t i = 0; i < m.objects.size() && i < source.size(); ++i) {
     auto& o = m.objects[i];
     if (!is_weight_object_kind(o.kind) || i >= wp.keep.size() || (i < fixed.size() && fixed[i]) ||
-        source[i] == kMoveInUnpriced)
+        source[i] == kMoveInUnpriced || source[i] == kMoveInDisk)
       continue;
     bool on = source[i] == kMoveInDeviceCopy || source[i] == kMoveInDeviceOnly;
     bool want = wp.keep[i] == Keep::resident;
@@ -211,7 +215,7 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
         c.unknown_bytes += b;
         c.estimated = true;
       }
-      (page || source[i] == kMoveInDisk ? c.h2d_pageable_bytes : c.h2d_pinned_bytes) += b;
+      (page ? c.h2d_pageable_bytes : c.h2d_pinned_bytes) += b;
       if (packed)
         entering += b;
       else
@@ -264,7 +268,8 @@ PassTiming price_walk_pass(const ResourceManifest& m, const WalkPlan& p, const W
     return result;
   }
   for (size_t i = 0; i < p.compute_target.size() && i < p.keep.size(); ++i)
-    if (p.keep[i] == Keep::host_read && p.compute_target[i] == FLYX_RES_COMPUTE_CPU) {
+    if (p.keep[i] == Keep::host_read && p.compute_target[i] == FLYX_RES_COMPUTE_CPU &&
+        (!(s.cpu_bytes_per_ms > 0) || s.accesses.size() != w.steps.size())) {
       result.error = "CPU reads need host compute pricing";
       return result;
     }
@@ -284,6 +289,19 @@ PassTiming price_walk_pass(const ResourceManifest& m, const WalkPlan& p, const W
     auto& t = result.steps[i];
     t.step_index = int(i);
     t.vmm_ms = a.vmm_overhead_ms;
+    // Initial mappings belong to the placement transition, not each pass.
+    if (!i && t.vmm_ms > 0 && s.vmm && s.vmm->granule_bytes) {
+      const auto& vm = *s.vmm;
+      auto pages = w.published_granules.value_or(0);
+      if (!w.published_granules) {
+        // An unpacked trace may only supply the aggregate timing.
+        pages = ceil_granules(w.stream_arena_bytes, vm.granule_bytes);
+        for (const auto& o : m.objects)
+          if (size_t(o.id) < p.keep.size() && p.keep[o.id] == Keep::resident)
+            pages += ceil_granules(o.bytes, vm.granule_bytes);
+      }
+      t.vmm_ms = std::max(0., t.vmm_ms - pages * (vm.map_ms_per_granule + vm.access_ms_per_granule));
+    }
     t.compute_ms = s.step_compute_ms[i];
     if (i < s.step_parts.size() && s.step_parts[i].priced_ms == t.compute_ms && i + 1 < s.hbm_credit_begin.size() &&
         a.host_read_bytes) {
@@ -297,7 +315,45 @@ PassTiming price_walk_pass(const ResourceManifest& m, const WalkPlan& p, const W
     }
     uint64_t fetch = s.hosted_read_bytes.empty() ? 0 : s.hosted_read_bytes[i];
     needed += a.h2d_before;
-    traffic.run(a, t, needed, fetch, std::max(1, p.pull_ahead));
+    uint64_t mapped = a.host_read_bytes, staged_bytes = 0, cpu = 0;
+    if (i < s.accesses.size()) {
+      auto& reads = s.accesses[i];
+      result.kv_read_bytes += reads.kv_bytes;
+      for (auto& e : reads.experts) {
+        result.expert_bytes += e.bytes;
+        if (p.keep[e.object] != Keep::resident) result.cold_expert_bytes += e.bytes;
+      }
+      // Capacity covers the whole group. Only routed experts cross the
+      // link, and CPU work overlaps the GPU instead of reading over PCIe.
+      if (mapped) {
+        size_t expert = 0;
+        for (auto& u : m.steps[i].uses) {
+          uint64_t full = u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes;
+          uint64_t bytes = full;
+          if (expert < reads.experts.size() && reads.experts[expert].object == u.object) {
+            // Without a declared slice of experts the only known transfer
+            // is the manifest's full read, even for a routed layer.
+            const auto& routed = reads.experts[expert++];
+            if (m.objects[u.object].expert_count) bytes = uint64_t(std::ceil(routed.bytes));
+          }
+          if (p.keep[u.object] != Keep::host_read) continue;
+          bool on_cpu =
+              size_t(u.object) < p.compute_target.size() && p.compute_target[u.object] == FLYX_RES_COMPUTE_CPU;
+          if (on_cpu || bytes != full) mapped -= std::min(mapped, full);
+          if (on_cpu)
+            cpu += bytes;
+          else if (bytes != full)
+            mapped += bytes;
+          if (pageable_host_read(p, u.object)) staged_bytes += bytes;
+        }
+        const double cpu_ms = cpu ? reads.cpu_start_ms + ms(double(cpu), s.cpu_bytes_per_ms) : 0.;
+        t.compute_ms = std::max(t.compute_ms, cpu_ms);
+        result.cold_ms += std::max(cpu_ms, ms(double(mapped), s.pcie_mapped_bytes_per_ms)) +
+                          ms(double(staged_bytes), s.stage_bytes_per_ms);
+      }
+    }
+    result.stage_bytes_total += staged_bytes;
+    traffic.run(a, t, needed, fetch, std::max(1, p.pull_ahead), mapped, staged_bytes);
     if (traffic.invalid) {
       result.error = "missing transfer rate or unsatisfied dependency";
       return result;
@@ -323,24 +379,55 @@ PassTiming price_walk_pass(const ResourceManifest& m, const WalkPlan& p, const W
     result.d2h_total_ms += t.d2h_ms;
   }
   result.exposed_transfer_total_ms = std::max(0., result.pass_ms - result.compute_total_ms - result.vmm_pass_total_ms);
-  if (home) {
-    for (size_t i = 0; i < m.objects.size() && i < home->decode_resident_in_other_phase.size(); ++i)
-      if (home->decode_resident_in_other_phase[i] && p.keep[i] != Keep::resident) {
-        auto& o = m.objects[i];
-        if (is_weight_object_kind(o.kind)) {
-          result.decode_only_weight_bytes += o.bytes;
-          (resolved_host_tier(p, int(i)) == FLYX_RES_HOST_PAGEABLE ? result.non_overlappable_pageable_bytes
-                                                                   : result.non_overlappable_pinned_bytes) += o.bytes;
-        } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state)
-          result.kv_reload_bytes += o.bytes;
+  if (home && !home->decode_resident_in_other_phase.empty()) {
+    const auto peak = home->decode_held_peak_bytes;
+    uint64_t spare = peak - std::min(peak, walk_held_vram(w));
+    const double direct = s.pcie_h2d_bytes_per_ms;
+    const double staged =
+        s.decode_pageable_copy_bytes_per_ms > 0 ? std::min(direct, s.decode_pageable_copy_bytes_per_ms) : direct;
+    // A returning object can overlap only the suffix after its last use
+    // and after the last queued copy. Reserve both link time and VRAM.
+    std::vector<double> last_use;
+    double next_copy = 0;
+    if (spare) {
+      last_use.resize(m.objects.size());
+      for (size_t i = 0; i < m.steps.size(); ++i) {
+        const auto& timing = result.steps[i];
+        next_copy = std::max(next_copy, timing.pull_end_ms);
+        for (const auto& use : m.steps[i].uses)
+          if (size_t(use.object) < last_use.size()) last_use[use.object] = timing.comp_end_ms;
       }
-    result.kv_reload_ms = ms(double(result.kv_reload_bytes), s.pcie_h2d_bytes_per_ms);
-    result.decode_copy_back_ms =
-        ms(double(result.decode_only_weight_bytes), s.pcie_h2d_bytes_per_ms) +
-        ms(double(result.non_overlappable_pageable_bytes), s.decode_pageable_copy_bytes_per_ms);
-    if (s.vmm) {
-      auto pages = ceil_granules(result.decode_only_weight_bytes + result.kv_reload_bytes, home->held_granule_bytes);
-      result.transition_vmm_ms = pages * (s.vmm->map_ms_per_granule + s.vmm->access_ms_per_granule);
+    }
+    for (size_t i = 0; i < m.objects.size() && i < home->decode_resident_in_other_phase.size(); ++i) {
+      if (!home->decode_resident_in_other_phase[i] || p.keep[i] == Keep::resident) continue;
+      const auto& o = m.objects[i];
+      if (is_weight_object_kind(o.kind)) {
+        result.decode_only_weight_bytes += o.bytes;
+        const bool pageable = resolved_host_tier(p, int(i)) == FLYX_RES_HOST_PAGEABLE;
+        const auto rate = pageable ? staged : direct;
+        if (o.bytes && o.bytes <= spare && rate > 0) {
+          const double finish = std::max(next_copy, last_use[i]) + ms(double(o.bytes), rate);
+          if (finish <= result.pass_ms) {
+            result.tail_overlapped_decode_bytes += o.bytes;
+            spare -= o.bytes;
+            next_copy = finish;
+            continue;
+          }
+        }
+        (pageable ? result.non_overlappable_pageable_bytes : result.non_overlappable_pinned_bytes) += o.bytes;
+      } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
+        result.kv_reload_bytes += o.bytes;
+      }
+    }
+    result.kv_reload_ms = ms(double(result.kv_reload_bytes), direct);
+    result.decode_copy_back_ms = ms(double(result.non_overlappable_pinned_bytes), direct) +
+                                 ms(double(result.non_overlappable_pageable_bytes), staged);
+    if (s.vmm && home->held_granule_bytes) {
+      const auto reload =
+          result.decode_only_weight_bytes - result.tail_overlapped_decode_bytes + result.kv_reload_bytes;
+      const auto pages = ceil_granules(reload + w.stream_arena_bytes, home->held_granule_bytes);
+      result.transition_vmm_ms =
+          pages * (s.vmm->map_ms_per_granule + s.vmm->unmap_ms_per_granule + s.vmm->access_ms_per_granule);
     }
   }
   result.ttft_ms = result.pass_ms + result.decode_copy_back_ms + result.kv_reload_ms + result.transition_vmm_ms;
@@ -348,14 +435,15 @@ PassTiming price_walk_pass(const ResourceManifest& m, const WalkPlan& p, const W
   result.valid = !std::isnan(result.total_ms);
   return result;
 }
-std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceManifest& m, const WalkPlan& p,
-                                                                const WalkResult& w, const StepCosts& s, int limit) {
+std::optional<DeeperDepthProposal> propose_deeper_depth(const ResourceManifest& m, const WalkPlan& p,
+                                                        const WalkResult& w, const StepCosts& s, int limit) {
   const int n = int(w.steps.size());
   if (limit < 1 || n < 2) return {};
   auto base = price_walk_pass(m, p, w, s);
   if (!base.valid) return {};
   DeeperDepthProposal best{p.pull_ahead, p.stage_ahead, base.pass_ms, base.pass_ms};
-  // Reuse the validated transfer trace. Moving the issue points needs no new manifest or arena packing.
+  // Reuse the validated transfer trace. Moving the issue points needs no new
+  // manifest or arena packing.
   struct Job {
     Piece piece;
     int due;
@@ -373,7 +461,8 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
       jobs.push_back({q, t, resolved_host_tier(p, q.object) == FLYX_RES_HOST_PAGEABLE});
     }
   if (next < pulls.size()) {
-    // A synthetic trace can describe issue points without filling in h2d_before.
+    // A synthetic trace can describe issue points without filling in
+    // h2d_before.
     if (next) return {};
     for (int i = 0; i < n; ++i)
       for (auto& q : w.steps[i].pull_for_next)
@@ -429,65 +518,26 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
   if (best.replay_ms >= base.pass_ms - 1e-9) return {};
   return best;
 }
-DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int64_t ctx) {
-  DecodeRoundPrice price;
+RowCost price_rows(const RowCostInput& model, int rows, int64_t ctx) {
+  RowCost price;
   if (!model.manifest || !model.speeds || rows < 1 || (!model.estimate && !model.walk)) return price;
   const auto& m = *model.manifest;
   const auto& hw = *model.speeds;
-  if (hw.gpu_hbm_bytes_per_ms <= 0 || hw.effective_flops_per_ms(rows) <= 0) return price;
-  WalkPlan resident;
-  if (!model.walk) resident = keep_everything(m, Keep::resident);
-  const auto& p = model.walk ? *model.walk : resident;
+  auto p = model.walk ? *model.walk : keep_everything(m, Keep::resident);
   if (p.keep.size() != m.objects.size()) return price;
-  for (size_t i = 0; i < m.steps.size(); ++i) {
-    auto& s = m.steps[i];
-    auto work = model.estimate ? model.estimate(m, int(i), rows, ctx) : estimate_manifest_step_work(m, int(i), ctx);
-    double host = 0, cpu = 0, cold = 0, stage = 0, dma = 0;
-    price.kv_read_bytes += work.kv_read_bytes;
-    double prior = 0.;
-    for (auto& u : s.uses)
-      if (m.objects[u.object].kind == ObjectKind::expert_group) prior += std::max(0., m.objects[u.object].prior_heat);
-    const double per_row = std::min(1., double(work.moe_top_k) / std::max(1, work.moe_n_experts));
-    auto touched = [rows](double probability) { return 1 - std::pow(std::clamp(1 - probability, 0., 1.), rows); };
-    for (auto& u : s.uses) {
-      auto& o = m.objects[u.object];
-      size_t id = o.id;
-      bool local = p.keep[id] == Keep::resident;
-      double b = double(u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes);
-      if (o.kind == ObjectKind::expert_group) {
-        if (work.moe_n_experts > 0 && work.moe_top_k > 0) {
-          const auto count = std::max(1u, o.expert_count);
-          double probability = per_row;
-          if (model.heat && model.heat->has_signal(o.owner.index))
-            probability = model.heat->heat_share(o.owner.index, o.expert_first, count) * work.moe_top_k / count;
-          else if (prior > 0)
-            probability = std::max(0., o.prior_heat) * work.moe_top_k / (prior * count);
-          b = double(o.bytes) * touched(probability);
-          work.weight_read_bytes += b - double(o.bytes) * touched(per_row);
-        }
-        price.expert_bytes += b;
-        if (!local) cold += b;
-      }
-      if (local || p.keep[id] == Keep::lent) continue;
-      bool on_cpu =
-          model.locations && id < model.locations->size() && (*model.locations)[id] == ObjectLocation::host_compute;
-      if (p.keep[id] == Keep::streamed) {
-        dma += b;
-        if (resolved_host_tier(p, int(id)) == FLYX_RES_HOST_PAGEABLE) stage += b;
-        continue;
-      }
-      if (is_weight_object_kind(o.kind)) work.weight_read_bytes = std::max(0., work.weight_read_bytes - b);
-      if (pageable_host_read(p, id)) stage += b;
-      (on_cpu ? cpu : host) += b;
-    }
-    double compute = hw.price_step_compute_ms(work, rows);
-    double io = hw.price_host_read_ms(uint64_t(host)) + ms(dma, hw.pcie_h2d_bytes_per_ms);
-    if (cpu) io = std::max(io, hw.price_host_compute_ms(uint64_t(cpu), uint64_t(work.row_handoff_bytes)));
-    price.cold_expert_bytes += cold;
-    price.cold_ms += io;
-    price.ms += std::max(io, compute) + ms(stage, hw.stage_bytes_per_ms);
+  if (model.locations) {
+    p.compute_target.resize(m.objects.size());
+    for (size_t i = 0; i < std::min(p.keep.size(), model.locations->size()); ++i)
+      if ((*model.locations)[i] == ObjectLocation::host_compute) p.compute_target[i] = FLYX_RES_COMPUTE_CPU;
   }
-  price.ok = std::isfinite(price.ms);
+  StepCosts rates;
+  auto estimate = [&](int i, int n, int64_t) {
+    return model.estimate ? model.estimate(m, i, n, ctx) : estimate_manifest_step_work(m, i, ctx);
+  };
+  if (!build_step_speeds_from_hardware(m, hw, estimate, &rates, nullptr, model.heat, rows)) return price;
+  auto time = price_walk_pass(m, p, walk(m, p, {}), rates);
+  price = {time.pass_ms,           time.cold_ms,       time.expert_bytes,
+           time.cold_expert_bytes, time.kv_read_bytes, time.valid && std::isfinite(time.pass_ms)};
   return price;
 }
 }  // namespace flyx::plan

@@ -11,6 +11,7 @@
 // builder callback).  The hosted caches' fetch quote the geometry carries is a price, not identity: one canonical
 // geometry and one bound state for every quote of a layout, while the planner's plans are keyed by the quote they were
 // priced under.
+#include "tests/common/row_request.h"
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -273,7 +274,7 @@ struct Harness {
       st.budgets.device_bytes = 4096 * kMiB;
       st.budgets.pinned_bytes = 4096 * kMiB;
       st.budgets.ram_bytes = 8192 * kMiB;
-      st.max_prefill_rows = 4096;
+      st.max_pass_rows = 4096;
       st.min_shape_rows = 256;
       return st;
     };
@@ -303,13 +304,11 @@ WorkBatch prompt(int rows, int64_t pos, uint64_t session_id = 0) {
   w.pos_begin = pos;
   w.max_ctx = kCtx;
   w.session_id = session_id;
-  w.required_rows = 0;
   return w;
 }
 
 WorkBatch round_at(int64_t pos, uint64_t session_id = 0) {
   WorkBatch w = prompt(1, pos, session_id);
-  w.required_rows = 1;
   return w;
 }
 
@@ -571,11 +570,11 @@ void test_phase_changes_and_narrowed_pass() {
 
   const int64_t at = kPrompt + 3;
   WorkBatch cont = prompt(512, at);
-  PrefillPassInputs in;
+  PassInputs in;
   in.begin = at;
   in.end = at + 512;
   CHECK(in.add_cut(at + 128));
-  cont.prefill_passes = in;
+  cont.passes = in;
   const PreparedStep c = loop.prepare_step(cont);
   if (!c.ok) std::fprintf(stderr, "continuation: %s\n", c.error.c_str());
   CHECK(c.ok && c.passes.has_value() && h.mock.last_phase == 0 && h.mock.calls == 3);
@@ -601,7 +600,7 @@ void test_seed_keys_by_geometry() {
   preq.state = snapshot_runtime_state(c, preq.work);
   preq.speeds = &h.speeds;
   preq.build_manifest = [&](const ManifestRequest& mr) { return h.model.resource_manifest(mr); };
-  const Plan home = h.planner.plan(preq, flyx::plan::Planner::Capacity{kPrompt + 1});
+  const Plan home = h.planner.plan(flyx::test::row_at(preq, kPrompt + 1));
   CHECK(home.ok && home.manifest_req.kv_geometry == owner);
   if (!home.ok) return;
 
@@ -713,7 +712,7 @@ void test_paged_kv_off_never_tries_indexed() {
     req.state.active_kv_indexed = active_indexed;
     req.speeds = &h.speeds;
     req.build_manifest = build;
-    return planner.plan(req, flyx::plan::Planner::Capacity{kPrompt + 1, use_cache});
+    return planner.plan(flyx::test::row_at(req, kPrompt + 1, use_cache));
   };
 
   // Unknown/owner geometry, forced indexed: tried once and selected.
@@ -839,19 +838,18 @@ SessionBinding short_binding(const Geometry& g, int64_t session_capacity) {
   return sb;
 }
 
-WorkBatch engine_batch(int rows, int64_t pos, bool decode = false) {
+WorkBatch engine_batch(int rows, int64_t pos) {
   WorkBatch w;  // as Engine::work_batch makes it: the engine's global max_ctx
   w.rows = rows;
   w.pos_begin = pos;
   w.max_ctx = kEngineCtx;
   w.session_id = 0;
-  w.required_rows = decode;
   return w;
 }
 
-WorkBatch short_batch(int rows, int64_t pos, bool decode, const Geometry& g, int64_t session_capacity,
+WorkBatch short_batch(int rows, int64_t pos, const Geometry& g, int64_t session_capacity,
                       bool speculation = false) {
-  WorkBatch w = engine_batch(rows, pos, decode);
+  WorkBatch w = engine_batch(rows, pos);
   w.speculation = speculation;
   return unified_session_work_batch(w, g.get(), session_capacity);
 }
@@ -870,14 +868,14 @@ void test_short_session_helper_mapping() {
 
   // With or without a drafter (speculation on the batch), the session's capacity is the one asked for.
   for (const bool spec : {false, true}) {
-    const WorkBatch w = short_batch(512, 0, false, geo, kShortCtx, spec);
+    const WorkBatch w = short_batch(512, 0, geo, kShortCtx, spec);
     CHECK(w.max_ctx == kShortCtx && w.rows == 512 && w.pos_begin == 0 && w.speculation == spec);
     const WorkBatch none = unified_session_work_batch(engine_batch(512, 0), nullptr, kShortCtx);
     CHECK(none.max_ctx == kEngineCtx);
   }
   // Nothing is truncated: a step past the session's capacity keeps its rows and post_ctx (so the geometry check
   // still refuses it), only max_ctx is the session's.
-  const WorkBatch over = short_batch(16, kShortCtx, false, geo, kShortCtx);
+  const WorkBatch over = short_batch(16, kShortCtx, geo, kShortCtx);
   CHECK(over.max_ctx == kShortCtx && over.rows == 16 && over.pos_begin == kShortCtx && over.post_ctx() == kShortCtx + 16);
 }
 
@@ -894,12 +892,12 @@ void test_short_session_loop_prefill_decode_rebalance() {
   CHECK(!bad.ok && h.log.refused > refused0 && h.mock.calls == 0);
 
   // Prefill (the whole remaining prompt, a narrowed first pass) at the session's capacity.
-  WorkBatch pf_work = short_batch(kPrompt, 0, false, geo, kShortCtx);
-  PrefillPassInputs in;
+  WorkBatch pf_work = short_batch(kPrompt, 0, geo, kShortCtx);
+  PassInputs in;
   in.begin = 0;
   in.end = kPrompt;
   CHECK(in.add_cut(128));
-  pf_work.prefill_passes = in;
+  pf_work.passes = in;
   const PreparedStep pf = loop.prepare_step(pf_work);
   if (!pf.ok) std::fprintf(stderr, "short prefill: %s\n", pf.error.c_str());
   CHECK(pf.ok && pf.passes.has_value() && pf.plan.manifest_req.kv_geometry == geo);
@@ -908,39 +906,39 @@ void test_short_session_loop_prefill_decode_rebalance() {
   // The separate-pass path (generation's later passes): a fixed projected plan bound under a helper batch.
   if (pf.passes) {
     const auto first = pf.passes->first();
-    const auto pass = loop.prepare_prefill_pass(short_batch(first.rows, 0, false, geo, kShortCtx), pf.plan, first);
+    const auto pass = loop.prepare_prefill_pass(short_batch(first.rows, 0, geo, kShortCtx), pf.plan, first);
     CHECK(pass.ok);
   }
 
   // Decode rounds (the launch path's prepare_step) at the session's capacity.
-  for (int i = 0; i < 3; ++i) CHECK(loop.prepare_step(short_batch(1, kPrompt + i, true, geo, kShortCtx)).ok);
+  for (int i = 0; i < 3; ++i) CHECK(loop.prepare_step(short_batch(1, kPrompt + i, geo, kShortCtx)).ok);
   CHECK(h.mock.last_phase == 1);
 
   // A continuation prompt (narrowed first pass again), then decode again.
   const int64_t at = kPrompt + 3;
-  WorkBatch cont = short_batch(kPrompt, at, false, geo, kShortCtx);
-  PrefillPassInputs cin;
+  WorkBatch cont = short_batch(kPrompt, at, geo, kShortCtx);
+  PassInputs cin;
   cin.begin = at;
   cin.end = at + kPrompt;
   CHECK(cin.add_cut(at + 128));
-  cont.prefill_passes = cin;
+  cont.passes = cin;
   const PreparedStep c = loop.prepare_step(cont);
   if (!c.ok) std::fprintf(stderr, "short continuation: %s\n", c.error.c_str());
   CHECK(c.ok && c.passes.has_value());
-  CHECK(loop.prepare_step(short_batch(1, at + kPrompt, true, geo, kShortCtx)).ok);
+  CHECK(loop.prepare_step(short_batch(1, at + kPrompt, geo, kShortCtx)).ok);
 
   // The mid-decode rebalance evaluation builds on the session's geometry at its capacity (no refusal).
   const size_t builds = h.log.count();
   refused0 = h.log.refused;
-  preview_rebalance(loop, short_batch(1, at + kPrompt + 1, true, geo, kShortCtx));
+  preview_rebalance(loop, short_batch(1, at + kPrompt + 1, geo, kShortCtx));
   CHECK(h.log.count() > builds && h.log.all_since(builds, geo.get()) && h.log.refused == refused0);
 
   // Past the session's capacity: refused by the geometry, never truncated to fit.
   refused0 = h.log.refused;
-  const PreparedStep over = loop.prepare_step(short_batch(16, kShortCtx, false, geo, kShortCtx));
+  const PreparedStep over = loop.prepare_step(short_batch(16, kShortCtx, geo, kShortCtx));
   CHECK(!over.ok && h.log.refused > refused0);
   refused0 = h.log.refused;
-  const PreparedStep over_dec = loop.prepare_step(short_batch(1, kShortCtx + 16, true, geo, kShortCtx));
+  const PreparedStep over_dec = loop.prepare_step(short_batch(1, kShortCtx + 16, geo, kShortCtx));
   CHECK(!over_dec.ok && h.log.refused > refused0);
 }
 
@@ -951,11 +949,11 @@ void test_short_session_reused_longer_capacity() {
   UnifiedExecutionLoop loop;
   loop.bind(h.ctx(), short_binding(geo, cap));
   CHECK(loop.bound_model().session.context_cap == cap);
-  CHECK(loop.prepare_step(short_batch(kPrompt, 0, false, geo, cap)).ok);
+  CHECK(loop.prepare_step(short_batch(kPrompt, 0, geo, cap)).ok);
   CHECK(h.mock.kv_bytes == 2 * uint64_t(cap + 2 * FLYX_MAX_ROWS) * kKvRowBytes);
-  CHECK(loop.prepare_step(short_batch(1, kPrompt, true, geo, cap)).ok);
+  CHECK(loop.prepare_step(short_batch(1, kPrompt, geo, cap)).ok);
   const int refused0 = h.log.refused;
-  CHECK(!loop.prepare_step(short_batch(16, cap, false, geo, cap)).ok && h.log.refused > refused0);
+  CHECK(!loop.prepare_step(short_batch(16, cap, geo, cap)).ok && h.log.refused > refused0);
 }
 
 void test_short_session_off_label_and_static() {
@@ -979,8 +977,8 @@ void test_short_session_off_label_and_static() {
   UnifiedExecutionLoop loop;
   loop.bind(h.ctx(), short_binding(off, kShortCtx));
   CHECK(loop.bound_model().session.context_cap == kShortCtx);
-  CHECK(loop.prepare_step(short_batch(kPrompt, 0, false, off, kShortCtx)).ok && h.mock.kv_objects == 0);
-  CHECK(loop.prepare_step(short_batch(1, kPrompt, true, off, kShortCtx)).ok && h.mock.kv_objects == 0);
+  CHECK(loop.prepare_step(short_batch(kPrompt, 0, off, kShortCtx)).ok && h.mock.kv_objects == 0);
+  CHECK(loop.prepare_step(short_batch(1, kPrompt, off, kShortCtx)).ok && h.mock.kv_objects == 0);
 
   // No geometry (the static sizing): binding and batches keep the engine's global capacity, as before.
   SessionBinding sb;
@@ -1034,13 +1032,13 @@ void test_treeless_load_seeds_owner_caches() {
 
   // Load decode layout (hreq, tree-less) -> the owner session's first steady solve (equal content, new pointer) hits it.
   uint64_t hits0 = h.planner.decode_layout_cache_hits(), misses0 = h.planner.decode_layout_cache_misses();
-  const Plan home_load = h.planner.plan(home_req(&load_bound, dec_work), flyx::plan::Planner::Capacity{kPrompt + 1});
+  const Plan home_load = h.planner.plan(flyx::test::row_at(home_req(&load_bound, dec_work), kPrompt + 1));
   CHECK(home_load.ok && h.planner.decode_layout_cache_misses() == misses0 + 1 && h.planner.decode_layout_cache_hits() == hits0);
   if (!home_load.ok) return;
   const size_t builds = h.log.count();
   hits0 = h.planner.decode_layout_cache_hits();
   misses0 = h.planner.decode_layout_cache_misses();
-  const Plan home_owner = h.planner.plan(home_req(&owner_bound, dec_work), flyx::plan::Planner::Capacity{kPrompt + 1});
+  const Plan home_owner = h.planner.plan(flyx::test::row_at(home_req(&owner_bound, dec_work), kPrompt + 1));
   CHECK(home_owner.ok && h.planner.decode_layout_cache_hits() == hits0 + 1 && h.planner.decode_layout_cache_misses() == misses0);
   CHECK(home_owner.layout_hash == home_load.layout_hash && h.log.count() == builds);
   CHECK(same_kv_geometry_content(home_owner.manifest_req.kv_geometry.get(), owner_copy.get()));
@@ -1051,15 +1049,15 @@ void test_treeless_load_seeds_owner_caches() {
     r.state.budgets.device_bytes -= 1;
     hits0 = h.planner.decode_layout_cache_hits();
     misses0 = h.planner.decode_layout_cache_misses();
-    const Plan shrunk = h.planner.plan(r, flyx::plan::Planner::Capacity{kPrompt + 1});
+    const Plan shrunk = h.planner.plan(flyx::test::row_at(r, kPrompt + 1));
     CHECK(shrunk.ok && h.planner.decode_layout_cache_misses() == misses0 + 1 && h.planner.decode_layout_cache_hits() == hits0);
   }
   // OFF and short sessions, same everything else: their own geometries, their own misses.
   misses0 = h.planner.decode_layout_cache_misses();
-  const Plan home_off = h.planner.plan(home_req(&off_bound, dec_work), flyx::plan::Planner::Capacity{kPrompt + 1});
+  const Plan home_off = h.planner.plan(flyx::test::row_at(home_req(&off_bound, dec_work), kPrompt + 1));
   CHECK(home_off.ok && home_off.manifest_req.kv_geometry == off_geo &&
         h.planner.decode_layout_cache_misses() == misses0 + 1);
-  const Plan home_short = h.planner.plan(home_req(&short_bound, dec_work), flyx::plan::Planner::Capacity{kPrompt + 1});
+  const Plan home_short = h.planner.plan(flyx::test::row_at(home_req(&short_bound, dec_work), kPrompt + 1));
   CHECK(home_short.ok && home_short.manifest_req.kv_geometry == short_geo &&
         h.planner.decode_layout_cache_misses() == misses0 + 2);
 
@@ -1210,7 +1208,7 @@ void test_hosted_quote_is_price_not_identity() {
     };
     auto steady = [&](const Geometry& g) {
       const BoundModelTree bound = h.model.bind_session(binding(g));
-      return h.planner.plan(request(bound, round_at(kPrompt)), flyx::plan::Planner::Capacity{kPrompt + 1});
+      return h.planner.plan(flyx::test::row_at(request(bound, round_at(kPrompt)), kPrompt + 1));
     };
     const uint64_t miss0 = h.planner.decode_layout_cache_misses(), hit0 = h.planner.decode_layout_cache_hits();
     const Plan p1 = steady(q1);

@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <memory>
-#include <functional>
-#include <unordered_set>
 #include "core/interfaces/model_tree.h"
-#include "core/plan/formula/footprint.h"
 #include "core/plan/formula/capacity.h"
+#include "core/plan/formula/footprint.h"
+#include <functional>
+#include <memory>
+#include <unordered_set>
 
 namespace flyx::plan {
 
@@ -162,14 +162,14 @@ PassProjection project_by_index_map(const WalkSource& src, const interfaces::Res
                                     const ProjectionIndexMap& map, bool target_kv_indexed, const HostTierFacts& facts);
 struct Plan;
 
-struct PrefillPassLimits {
+struct PassLimits {
   int max_rows = 0;
   int max_snap_lag = 0;
 };
 
-using PrefillPassLimitsReader = std::function<PrefillPassLimits()>;
+using PassLimitsReader = std::function<PassLimits()>;
 
-struct PrefillPassInputs {
+struct PassInputs {
   static constexpr int kMaxCuts = 4;
   int64_t begin = 0;
   int64_t end = 0;
@@ -181,12 +181,12 @@ struct PrefillPassInputs {
   int64_t fresh_last = -1;
   int cut_count = 0;
   std::array<int64_t, kMaxCuts> cuts{};
-  std::optional<PrefillPassLimits> limits;
+  std::optional<PassLimits> limits;
 
   bool add_cut(int64_t at);
 };
 
-struct PrefillPass {
+struct RowPass {
   int index = 0;
   int64_t pos = 0;
   int rows = 0;
@@ -198,57 +198,57 @@ struct PrefillPass {
   int64_t end() const { return pos + rows; }
 };
 
-struct PrefillPassCursor {
+struct PassCursor {
   int64_t pos = 0;
   int cut = 0;
   int index = 0;
 };
 
-enum class PrefillSplitStatus : uint8_t {
+enum class SplitStatus : uint8_t {
   ok,
   needs_limits,
   invalid,
 };
 
-class PrefillPassSplit {
+class PassSplit {
  public:
-  static PrefillSplitStatus make(PrefillPassInputs in, const Shape& planned, const PrefillPassLimitsReader& read_limits,
-                                 PrefillPassSplit* out, std::string* err);
+  static SplitStatus make(PassInputs in, const Shape& planned, const PassLimitsReader& read_limits, PassSplit* out,
+                          std::string* err);
 
-  PrefillPassCursor start() const { return {in_.begin, 0, 0}; }
+  PassCursor start() const { return {in_.begin, 0, 0}; }
 
-  bool next(PrefillPassCursor* cursor, PrefillPass* out) const;
-  PrefillPass first() const;
+  bool next(PassCursor* cursor, RowPass* out) const;
+  RowPass first() const;
 
-  const PrefillPassInputs& inputs() const { return in_; }
+  const PassInputs& inputs() const { return in_; }
   const Shape& planned() const { return planned_; }
   int planned_pass() const { return planned_pass_; }
   int width() const { return width_; }
   int passes() const { return passes_; }
 
  private:
-  PrefillSplitStatus step(const PrefillPassCursor& at, PrefillPass* out, PrefillPassCursor* after) const;
+  SplitStatus step(const PassCursor& at, RowPass* out, PassCursor* after) const;
 
-  PrefillPassInputs in_;
+  PassInputs in_;
   Shape planned_;
   int planned_pass_ = 0;
   int width_ = 0;
   int passes_ = 0;
 };
 
-Shape prefill_pass_shape(const PrefillPass& pass);
+Shape pass_shape(const RowPass& pass);
 
-Plan project_prefill_pass(const Plan& solved, const PrefillPass& pass);
+Plan project_pass(const Plan& solved, const RowPass& pass);
 
-struct PrefillPassSchedule {
-  std::optional<PrefillPassSplit> split;
-  PrefillPassCursor cursor;
+struct PassSchedule {
+  std::optional<PassSplit> split;
+  PassCursor cursor;
   uint64_t epoch = 0;
 
   bool serves(int64_t pos, uint64_t live_epoch) const;
 
-  void begin(PrefillPassSplit s);
-  bool next(PrefillPass* out) { return split && split->next(&cursor, out); }
+  void begin(PassSplit s);
+  bool next(RowPass* out) { return split && split->next(&cursor, out); }
   void clear();
 };
 

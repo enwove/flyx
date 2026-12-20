@@ -489,12 +489,10 @@ bool Engine::time_bound_load_rounds(std::string* err) {
   std::string why;
   interfaces::SessionBinding scratch;
   int64_t end = 0;
-  auto prepare = [&](int64_t at, int rows, bool decode, exec::PreparedStep& step) {
+  auto prepare = [&](plan::WorkBatch work, exec::PreparedStep& step) {
     if (!why.empty()) return false;
-    auto work = work_batch(rows, at);
-    if (decode) work.required_rows = work.program_rows();
     work.max_ctx = scratch.context_cap;
-    scratch.pos_begin = at;
+    scratch.pos_begin = work.pos_begin;
     scratch.kv_fp8 = work.kv_fp8;
     scratch.kv_draft = work.kv_draft;
     scratch.speculation = work.speculation;
@@ -502,7 +500,7 @@ bool Engine::time_bound_load_rounds(std::string* err) {
     exec::UnifiedExecutionLoop loop;
     loop.bind(make_unified_loop_context(), scratch);
     step = loop.prepare_step(work);
-    if (!step.ok || step.allocated.phase != (decode ? 1 : 0)) {
+    if (!step.ok || step.allocated.phase != step.plan.phase) {
       why = step.error.empty() ? "could not bind a matching calibration plan" : step.error;
       return false;
     }
@@ -523,7 +521,9 @@ bool Engine::time_bound_load_rounds(std::string* err) {
       scratch.context_cap = layout.max_ctx;
     }
     exec::PreparedStep step;
-    if (!prepare(at, rows, false, step)) return nullptr;
+    auto work = work_batch(rows, at);
+    work.passes = plan::PassInputs{at, int64_t(at) + rows};
+    if (!prepare(work, step)) return nullptr;
     const auto& shape = step.bound_shape;
     if (shape.rows != rows || (shape.pass_rows > 0 && shape.pass_rows < rows)) {
       why = "the timing prompt was split after its pass size was fixed";
@@ -534,7 +534,7 @@ bool Engine::time_bound_load_rounds(std::string* err) {
   };
   bindings.decode = [&] {
     exec::PreparedStep step;
-    return prepare(end, 1, true, step);
+    return prepare(work_batch(1, end), step);
   };
   std::string timing_error;
   if (!time_load_rounds(&timing_error, &bindings) || !why.empty()) {
@@ -609,12 +609,12 @@ bool Engine::seed_unified_round_costs(const plan::Plan& decode_plan, const inter
   }
 
   // The target's share of a round: the decode placement's layers priced as the planner prices them
-  // (plan::price_decode_round: heat-skewed distinct expert reads, the CPU/GPU split's overlap, native sparse K/V).
+  // (plan::price_rows: heat-skewed distinct expert reads, the CPU/GPU split's overlap, native sparse K/V).
   // round_ms_per_token_ stays 0.0 to match time_load_rounds()'s contract; RoundCosts::observe() learns any context
   // growth online.
   const double hbm_bpms = std::max(hardware_speeds_.gpu_hbm_bytes_per_ms, 50.0e6);
   const double launch_ms = std::max(hardware_speeds_.gpu_launch_overhead_ms, 0.002);
-  plan::DecodeRoundModel round_model;
+  plan::RowCostInput round_model;
   round_model.manifest = decode_plan.manifest ? decode_plan.manifest.get() : &manifest;
   if (decode_plan.ok && round_model.manifest == decode_plan.manifest.get()) {
     round_model.walk = &decode_plan.walk_plan;
@@ -628,7 +628,7 @@ bool Engine::seed_unified_round_costs(const plan::Plan& decode_plan, const inter
     const int r = std::max(1, verify_rows);
     if (const auto it = target_prices.find(r); it != target_prices.end()) return it->second;
     double ms = 0.05;
-    const plan::DecodeRoundPrice near = plan::price_decode_round(round_model, r, round_ms_at_);
+    const plan::RowCost near = plan::price_rows(round_model, r, round_ms_at_);
     if (near.ok) ms = std::max(0.05, near.ms);
     return target_prices.emplace(r, ms).first->second;
   };
@@ -1077,7 +1077,7 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   const auto& plan_in = requested ? *requested : full_session_;
   const bool continuing = reuse && reuse->capacity() >= plan_in.layout.max_ctx;
   const uint64_t id = reuse ? reuse->plan_session_id() : 0;
-  auto work = work_batch(1, 0).bind_program();
+  auto work = work_batch(1, 0);
   work.max_ctx = continuing ? reuse->capacity() : plan_in.layout.max_ctx;
   const int64_t demand_end = work.decode_demand_end(end);
   flyx_kv_pool_usage all{}, current{};
@@ -1144,18 +1144,12 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
 
   // The same sparse spans and placement choices as decode, including FP8 scales and draft copies.
   auto loop = make_unified_loop_context();
-  plan::PlanRequest request;
-  request.work = work;
-  request.state = exec::snapshot_runtime_state(loop, request.work);
+  work.pos_begin = std::max<int64_t>(0, end - 1);
+  auto request = loop.request(&bound, work);
   request.state.budgets = budget;
   request.state.decode_budgets = budget;
-  request.bound_model = &bound;
-  request.speeds = &hardware_speeds_;
-  request.expert_heat = &expert_heat_;
-  request.build_manifest = loop.build_manifest;
-  request.estimate_step_work = loop.estimate_step_work;
-  request.model_name = model_file().arch();
-  const auto candidate = unified_planner_.plan(request, flyx::plan::Planner::Capacity{end, /*use_cache=*/false});
+  request.use_cache = false;
+  const auto candidate = unified_planner_.plan(request);
   const auto& walk = candidate.walk_result;
   if (!candidate.manifest || !walk.valid)
     return fail_fatal(candidate.error.empty() ? "cannot size the full decode layout" : candidate.error);
@@ -1830,18 +1824,8 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
     bound.session.kv_geometry = load_kv_geometry_.get();
     bound.session.context_cap = ctx;
     const auto loop = make_unified_loop_context();
-    plan::PlanRequest request;
-    // The solver places the full speculative round at the supplied end position. Starting
-    // it at ctx - 1 here would count the extra rows again in the manifest's context.
-    request.work = work_batch(1, 0).bind_program();
-    request.state = exec::snapshot_runtime_state(loop, request.work);
+    auto request = loop.request(&bound, work_batch(1, ctx - 1));
     request.state.weights_on_disk = true;
-    request.bound_model = &bound;
-    request.speeds = &hardware_speeds_;
-    request.expert_heat = &expert_heat_;
-    request.build_manifest = loop.build_manifest;
-    request.estimate_step_work = loop.estimate_step_work;
-    request.model_name = model_file().arch();
     const auto& b = request.state.budgets;
     if (!b.device_bytes) {
       plan::Limits checked;
@@ -1850,7 +1834,8 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
       shortage = "no decode VRAM remains after reserving session memory and device headroom";
       return false;
     }
-    const auto candidate = unified_planner_.plan(request, flyx::plan::Planner::Capacity{ctx, /*use_cache=*/false});
+    request.use_cache = false;
+    const auto candidate = unified_planner_.plan(request);
     const auto& walk = candidate.walk_result;
     if (!candidate.manifest || !walk.valid) {
       *err = candidate.error.empty() ? "cannot size the full decode layout" : candidate.error;
@@ -2671,26 +2656,15 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // A newly loaded engine starts at pos = 0 (one token of active KV, matching load_dec_work below); sizing initial
   // decode residency for max_ctx / 4 strands GiB of empty KV space under --ctx max and forces multi-GiB expert
   // relocation on the first short prompt.
-  const int64_t load_home_ctx = 1;
   bool pre_decode_layout_solved = false;
   uint64_t pre_decode_held_peak = 0;
   plan::Plan pre_decode_plan;
   if (calibrate_after_pack && hardware_speeds_.valid()) {
     // Skeleton load: solve steady decode layout on live free VRAM before phase=2 so Stage 1 places all decode-resident
     // weights directly into their final monotonic shared-pool slots (dual-copy prefix [0..D_dual) + single-copy suffix).
-    const plan::WorkBatch pre_dec_work = work_batch(/*rows=*/1, /*pos_begin=*/0).bind_program();
-    const exec::LoopContext pre_lctx = make_unified_loop_context();
-    plan::PlanRequest pre_hreq;
-    pre_hreq.bound_model = load_bound_model_ptr;
-    pre_hreq.state = exec::snapshot_runtime_state(pre_lctx, pre_dec_work);
+    auto pre_hreq = make_unified_loop_context().request(load_bound_model_ptr, work_batch(1, 0));
     pre_hreq.state.weights_on_disk = true;
-    pre_hreq.speeds = &hardware_speeds_;
-    pre_hreq.expert_heat = &expert_heat_;
-    pre_hreq.work = pre_dec_work;
-    pre_hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
-    pre_hreq.estimate_step_work = pre_lctx.estimate_step_work;
-    pre_hreq.model_name = model_file().arch();
-    pre_decode_plan = unified_planner_.plan(pre_hreq, flyx::plan::Planner::Capacity{/*post_ctx=*/load_home_ctx});
+    pre_decode_plan = unified_planner_.plan(pre_hreq);
     if (pre_decode_plan.ok) {
       pre_decode_layout_solved = true;
       pre_decode_held_peak = pre_decode_plan.held_peak_bytes;
@@ -2794,22 +2768,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // snapshot, so the owner session hits them (equal content under a new pointer interns to the same key; OFF and
   // short sessions key apart by content). Only a unified load that already took its geometry passes it, and the
   // snapshot is reused as-is: no further backend ask.
-  auto solve_load_prefill = [&](const exec::LoopContext& lctx, const plan::WorkBatch& pf_work,
-                                const interfaces::BoundModelTree* binding) {
-    plan::PlanRequest pf_req;
-    pf_req.bound_model = binding;
-    pf_req.state = exec::snapshot_runtime_state(lctx, pf_work);
-    pf_req.budget_for_shape = lctx.budget_for_shape;
-    pf_req.speeds = &hardware_speeds_;
-    pf_req.expert_heat = &expert_heat_;
-    pf_req.work = pf_work;
-    pf_req.build_manifest = lctx.build_manifest;
-    pf_req.estimate_step_work = lctx.estimate_step_work;
-    pf_req.hand_plan_override = lctx.hand_plan_override;
-    pf_req.model_name = model_file().arch();
-    return unified_planner_.plan(pf_req);
-  };
-
   const bool can_seed_rounds = calibrate_after_pack && unified_manifest_load_ &&
                                hardware_speeds_.valid() && step_work_model_ && step_work_model_->valid();
 
@@ -2945,11 +2903,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   plan::Plan load_decode_plan;
   plan::WorkBatch load_dec_work;
   if (hardware_speeds_.valid()) {
-    load_dec_work = work_batch(/*rows=*/1, /*pos_begin=*/0).bind_program();
+    load_dec_work = work_batch(/*rows=*/1, /*pos_begin=*/0);
     const exec::LoopContext lctx = make_unified_loop_context();
-    plan::PlanRequest hreq;
-    hreq.bound_model = load_bound_model_ptr;
-    hreq.state = exec::snapshot_runtime_state(lctx, load_dec_work);
+    auto hreq = lctx.request(load_bound_model_ptr, load_dec_work);
     // Preserve experts already packed into GPU shared_pool during phase=2 via physics-derived swap hysteresis,
     // avoiding gratuitous load-time D2H retire + H2D churn between pre_decode_plan and load_decode_plan.
     if (hreq.state.prev_decode_resident_keys.empty()) {
@@ -2959,13 +2915,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
     steady_decode_budgets_ = hreq.state.budgets;
     bump_decode_state_epoch();
-    hreq.speeds = &hardware_speeds_;
-    hreq.expert_heat = &expert_heat_;
-    hreq.work = load_dec_work;
-    hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
-    hreq.estimate_step_work = lctx.estimate_step_work;
-    hreq.model_name = model_file().arch();
-    load_decode_plan = unified_planner_.plan(hreq, flyx::plan::Planner::Capacity{/*post_ctx=*/load_home_ctx});
+    load_decode_plan = unified_planner_.plan(hreq);
     if (opt_.verbose && !hardware_speeds_.cold_layer_caps.empty()) {
       int eligible = 0, exact = 0, whole = 0;
       for (int layer = 0; layer < int(hardware_speeds_.cold_layer_caps.size()); ++layer) {
@@ -3057,10 +3007,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     {
       decode_layout_published_ = !load_decode_plan.layers.empty();
       plan_allocator_.seed_last_decode_keys(load_decode_plan.resident_keys);
-      const plan::WorkBatch hp_work =
-          work_batch(hand_plan_->shape.rows, /*pos_begin=*/0);
+      auto hp_work = work_batch(hand_plan_->shape.rows, 0);
+      hp_work.passes = plan::PassInputs{0, hp_work.rows};
       const exec::LoopContext lctx = make_unified_loop_context();
-      const plan::Plan hp_plan = solve_load_prefill(lctx, hp_work, load_bound_model_ptr);
+      const plan::Plan hp_plan = unified_planner_.plan(lctx.request(load_bound_model_ptr, hp_work));
       if (!hp_plan.ok || hp_plan.phase != 0) {
         resource_plan_error_ = std::string("initial hand prefill resource plan failed: ") +
                                (hp_plan.error.empty() ? "hand plan solve failed" : hp_plan.error);
@@ -3560,7 +3510,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     plan::RealProbe st;
     st.active_classes_mask = resource_active_classes_mask_;
     st.vmm_cost = resource_vmm_cost_;
-    st.max_prefill_rows = snapshot_max_prefill_rows;
+    st.max_pass_rows = snapshot_max_prefill_rows;
     st.pageable_weights_only = pageable_weights_only;
     st.decode_streamed_weights = opt_.decode_stream;
     st.decode_stream_all = opt_.decode_stream && opt_.decode_stream_all;
@@ -3580,11 +3530,11 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
         debit_extra_arenas(*st.decode_budgets, full_session_.size, ledger_.reservations("session"),
                            committed_sessions_.load(std::memory_order_acquire));
     }
-    if (work.required_rows && steady_decode_budgets_) {
+    if (work.manifest_phase() == interfaces::ManifestPhase::decode && steady_decode_budgets_) {
       st.budgets = *st.decode_budgets;
     } else {
       plan::Shape sh;
-      sh.rows = work.required_rows ? 0 : std::max(work.rows, 1);
+      sh.rows = work.manifest_phase() == interfaces::ManifestPhase::decode ? 0 : std::max(work.rows, 1);
       sh.pass_rows = sh.rows;
       plan::Limits b;
       if (budget_for(sh, &b)) st.budgets = available(b, work.post_ctx());

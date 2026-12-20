@@ -1956,7 +1956,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     return generate_qwen4_manifest(tree, t, mr, ManifestGenOptions{}).gen.manifest;
   };
   const plan::BuildManifestForRequestFn build_plain = [&](const ManifestRequest& mr) { return strip(build(mr)); };
-  auto solve = [&](const Geometry& g, bool native, const plan::WorkBatch& w, bool steady) {
+  auto solve = [&](const Geometry& g, bool native, const plan::WorkBatch& w) {
     plan::Planner planner;
     interfaces::SessionBinding sb;
     sb.context_cap = cap;
@@ -1968,7 +1968,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     r.speeds = &speeds;
     r.work = w;
     r.state.budgets = plan::Limits{kNativeBudget, kNativeBudget, kNativeBudget};
-    r.state.max_prefill_rows = 4096;
+    r.state.max_pass_rows = 4096;
     r.state.min_shape_rows = 256;
     r.state.allow_layer_by_layer = false;  // Qwen4's manifests are pass by pass
     r.build_manifest = native ? build : build_plain;
@@ -1977,14 +1977,13 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
       return plan::Limits{kNativeBudget, kNativeBudget, kNativeBudget};
     };
     r.model_name = "qwen4exp";
-    return steady ? planner.plan(r, flyx::plan::Planner::Capacity{w.post_ctx()}) : planner.plan(r);
+    return planner.plan(r);
   };
   auto decode_work = [&](int64_t visible) {
     plan::WorkBatch w;
     w.rows = 1;
     w.pos_begin = visible - 1;
     w.max_ctx = cap;
-    w.required_rows = 1;
     w.kv_fp8 = true;
     return w;
   };
@@ -1993,15 +1992,14 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     w.rows = rows;
     w.pos_begin = pos;
     w.max_ctx = cap;
-    w.required_rows = 0;
     w.kv_fp8 = true;
     return w;
   };
   {
-    const plan::Plan nat = solve(paged, true, decode_work(late), true);
-    const plan::Plan den = solve(paged, false, decode_work(late), true);
-    const plan::Plan nat0 = solve(paged, true, decode_work(dense_end - 1), true);
-    const plan::Plan den0 = solve(paged, false, decode_work(dense_end - 1), true);
+    const plan::Plan nat = solve(paged, true, decode_work(late));
+    const plan::Plan den = solve(paged, false, decode_work(late));
+    const plan::Plan nat0 = solve(paged, true, decode_work(dense_end - 1));
+    const plan::Plan den0 = solve(paged, false, decode_work(dense_end - 1));
     std::printf("  %s: group %lld keep %lld (dense prefix %lld): decode layout round at %lld %.6f ms, without the selection "
                 "%.6f ms; at %lld %.6f / %.6f ms\n",
                 at.c_str(), (long long)rule.group, (long long)rule.keep, (long long)dense_end, (long long)late,
@@ -2012,8 +2010,8 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
           at + ": decode layout's round past the dense prefix is cheaper with the selection than without it");
     check(nat0.ok && den0.ok && close_to(nat0.exec_ms, den0.exec_ms),
           at + ": decode layout's round up to the dense prefix's end is the dense round's price");
-    const plan::Plan pn = solve(paged, true, prompt_work(16, late - 16), false);
-    const plan::Plan pd = solve(paged, false, prompt_work(16, late - 16), false);
+    const plan::Plan pn = solve(paged, true, prompt_work(16, late - 16));
+    const plan::Plan pd = solve(paged, false, prompt_work(16, late - 16));
     check(pn.ok && pd.ok && pn.total_cost_ms < pd.total_cost_ms,
           at + ": plan()'s continuation past the dense prefix is cheaper with the selection than without it (" +
               std::to_string(pn.total_cost_ms) + " vs " + std::to_string(pd.total_cost_ms) + " ms): " + pn.error +
@@ -2035,22 +2033,22 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     bool rounds = true, layout = true;
     std::string why;
     for (int64_t v : {dense_end, dense_end + 1, late}) {
-      const plan::Plan a = solve(hosted, true, decode_work(v), true);
-      const plan::Plan b = solve(hosted_quoted, true, decode_work(v), true);
+      const plan::Plan a = solve(hosted, true, decode_work(v));
+      const plan::Plan b = solve(hosted_quoted, true, decode_work(v));
       const double want = v > dense_end ? double(kRoundQuote) / h2d : 0.0;
       rounds = rounds && a.ok && b.ok && close_to(b.exec_ms - a.exec_ms, want);
       layout = layout && a.layout_hash == b.layout_hash;
       if (!(a.ok && b.ok) && why.empty()) why = a.error + b.error;
     }
-    const plan::Plan o0 = solve(one, true, decode_work(late), true);
-    const plan::Plan oq = solve(quote(one), true, decode_work(late), true);
+    const plan::Plan o0 = solve(one, true, decode_work(late));
+    const plan::Plan oq = solve(quote(one), true, decode_work(late));
     const bool once = o0.ok && oq.ok && close_to(oq.exec_ms - o0.exec_ms, double(kRoundQuote) / h2d);
     check(rounds && layout && once,
           at + ": a hosted round bills the session's quote for a row past the dense prefix only, once for the model (" +
               std::to_string(hosted_caches) + " hosted caches or one), a price that leaves the layout as it is: " +
               why);
-    const plan::Plan pa = solve(hosted, true, prompt_work(37, 0), false);
-    const plan::Plan pb = solve(hosted_quoted, true, prompt_work(37, 0), false);
+    const plan::Plan pa = solve(hosted, true, prompt_work(37, 0));
+    const plan::Plan pb = solve(hosted_quoted, true, prompt_work(37, 0));
     const int64_t past = std::max<int64_t>(0, 37 - dense_end);
     const double want = double(kPromptQuote) * double(past) / h2d;
     check(pa.ok && pb.ok && close_to(pb.exec_ms - pa.exec_ms, want) &&
