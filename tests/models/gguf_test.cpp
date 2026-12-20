@@ -4,12 +4,14 @@
 // the weights of the description built from the .flyx file of the same
 // model.  The flags are read here as backend_abi.h defines them, so this pins
 // what they mean without a backend.  And files no model here can be built
-// from are refused with a message; and NVFP4 weights take bf16 inputs on a
-// device without FP4 tensor cores, NVFP4 ones when asked for by name.
+// from are refused with a message; and NVFP4 matrices take NVFP4 inputs on a
+// device with FP4 tensor cores where their K allows, bf16 ones on a device
+// without them or with another word, NVFP4 ones when asked for by name.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iterator>
@@ -301,8 +303,89 @@ void refused(const std::string& gguf, const std::string& dir, const std::string&
   check(opened && !m && !error.empty() && error.find(because) != std::string::npos, "refuse " + what + ": " + error);
 }
 
-// The inputs a model's weights take by device: NVFP4 weights whose file says NVFP4 inputs keep them
-// where the device computes them and take bf16 ones where it does not; every other weight's stay as the file has them.
+// A copy of a GGUF file with `n` more metadata records (`kv`, GGUF's key-value bytes) after its own: its tensors'
+// infos and data as they were, the data at the file's alignment after the longer header.
+bool gguf_with_keys(const std::string& in, const std::string& out, const std::string& kv, uint64_t n,
+                    std::string* err) {
+  std::ifstream f(in, std::ios::binary);
+  const std::string b{std::istreambuf_iterator<char>(f), {}};
+  size_t p = 0;
+  bool ok = true;
+  auto take = [&](void* dst, size_t bytes) {
+    if (p + bytes > b.size()) ok = false;
+    else if (dst) std::memcpy(dst, b.data() + p, bytes);
+    p = ok ? p + bytes : b.size();
+  };
+  auto u32 = [&] { uint32_t v = 0; take(&v, 4); return v; };
+  auto u64 = [&] { uint64_t v = 0; take(&v, 8); return v; };
+  auto text = [&] { const uint64_t len = u64(); std::string s(ok && len <= b.size() - p ? len : 0, '\0'); take(s.data(), s.size()); return s; };
+  constexpr size_t kSize[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};  // GGUF value types 0..12 (8 string, 9 array)
+  auto skip = [&](auto&& self, uint32_t t) -> void {
+    if (t == 8) {
+      text();
+    } else if (t == 9) {
+      const uint32_t et = u32();
+      const uint64_t count = u64();
+      if (et < 13 && kSize[et]) take(nullptr, size_t(count * kSize[et]));
+      else for (uint64_t i = 0; ok && i < count; ++i) self(self, et);
+    } else if (t < 13) {
+      take(nullptr, kSize[t]);
+    } else {
+      ok = false;
+    }
+  };
+  const uint32_t magic = u32(), version = u32();
+  const uint64_t n_tensors = u64(), n_kv = u64();
+  uint64_t align = 32;
+  for (uint64_t i = 0; ok && i < n_kv; ++i) {
+    const std::string key = text();
+    const uint32_t t = u32();
+    if (key == "general.alignment" && t == 4) align = u32();
+    else skip(skip, t);
+  }
+  const size_t kv_end = p;
+  for (uint64_t i = 0; ok && i < n_tensors; ++i) {
+    text();
+    take(nullptr, size_t(u32()) * 8 + 12);  // its dimensions, type and offset
+  }
+  const size_t infos_end = p, data_begin = (infos_end + align - 1) / align * align;
+  if (!ok || magic != 0x46554747u || version < 2 || data_begin > b.size())
+    return *err = in + ": not a GGUF this test reads", false;
+  std::string o = b.substr(0, kv_end);
+  const uint64_t more = n_kv + n;
+  std::memcpy(o.data() + 16, &more, 8);
+  o += kv;
+  o += b.substr(kv_end, infos_end - kv_end);
+  o.resize((o.size() + align - 1) / align * align, '\0');
+  o += b.substr(data_begin);
+  std::ofstream w(out, std::ios::binary | std::ios::trunc);
+  w.write(o.data(), std::streamsize(o.size()));
+  return w.good() ? true : (*err = out + ": not written", false);
+}
+
+// GGUF key-value records: a string array, a boolean array.
+std::string gguf_text(const std::string& s) {
+  const uint64_t len = s.size();
+  return std::string(reinterpret_cast<const char*>(&len), 8) + s;
+}
+std::string gguf_array(const std::string& key, uint32_t element, uint64_t n, const std::string& values) {
+  const uint32_t array = 9;
+  return gguf_text(key) + std::string(reinterpret_cast<const char*>(&array), 4) +
+         std::string(reinterpret_cast<const char*>(&element), 4) + std::string(reinterpret_cast<const char*>(&n), 8) +
+         values;
+}
+std::string gguf_strings(const std::string& key, const std::vector<std::string>& values) {
+  std::string v;
+  for (const std::string& s : values) v += gguf_text(s);
+  return gguf_array(key, 8, values.size(), v);
+}
+std::string gguf_bools(const std::string& key, size_t n, bool value) {
+  return gguf_array(key, 7, n, std::string(n, value ? '\1' : '\0'));
+}
+
+// The inputs a model's weights take by device: 2D NVFP4 weights take NVFP4 ones where the device computes them (those
+// of a K the W4A4 kernels take, whatever the file declares) and bf16 ones where it does not; every other weight's stay
+// as the file has them.
 void fp4_inputs_by_device(const std::string& path) {
   ModelFile f;
   std::string error;
@@ -324,13 +407,23 @@ void fp4_inputs_by_device(const std::string& path) {
   check(same, path + ": bf16 inputs for those weights alone where it does not");
 }
 
-// NVFP4 inputs asked for by name (--activations nvfp4/bf16, or nvfp4 alone): every NVFP4 weight takes them whatever its
-// file says (bf16 inputs, or GGML NVFP4 of a K no multiple of 128, which keeps bf16 ones by default) and whatever the
-// device (its backend refuses what it cannot compute), every other weight what it takes by default; the word a file
-// says is only the default. A model without NVFP4 weights is what it is without the word; an unknown word is refused.
+// The inputs of NVFP4 weights in passes of more than 16 rows by device and word (--activations):
+// - unset, on a device with FP4 tensor cores: NVFP4 inputs for every 2D NVFP4 weight whose K the W4A4 kernels take (a
+//   multiple of 128) whatever its file declares (bf16 inputs; a GGUF's general.tensor_extra.prec_a4 flags, every one
+//   false), bf16 ones for those of another K (the tiny Qwen3.5's 64-wide layers beside its 128-wide ones);
+// - unset, on a device without them: bf16 inputs for all of them;
+// - bf16, exact, q8, mxfp8, mxfp8/q8, on any device: bf16 inputs for all of them;
+// - nvfp4/bf16, or nvfp4 alone: NVFP4 inputs for every 2D one whatever its file, its K and the device: a backend that
+//   cannot compute them refuses the model at open (the CUDA backend's nvfp4_inputs; gguf_e2e_test and
+//   residual_decision hold its refusals);
+// every other weight what it takes without the word, 3D NVFP4 experts what their backend's kernels give them
+// (FLYX_ACT_FORMAT) whatever the word.  A model without NVFP4 weights is what it is without the word; an unknown word
+// is refused, and so is a file whose prec_a4 flags do not name one tensor each.
 void activations_asked(const std::string& dir) {
   struct Weight {
-    int32_t dtype, inputs;
+    int32_t dtype, ndim;
+    int64_t k;  // a matrix's K (its last dimension)
+    int32_t inputs;
   };
   auto weights = [](const std::string& path, const std::string& how, bool fp4, std::string* error) {
     std::vector<Weight> w;  // empty: refused, *error says why
@@ -341,31 +434,68 @@ void activations_asked(const std::string& dir) {
     if (const auto m = interfaces::open_model(f, o, error))
       for (int i = 0; i < m->desc().n_weights; ++i) {
         const flyx_weight& x = m->desc().weights[i];
-        w.push_back({x.t ? x.t->dtype : -1, x.activations});
+        w.push_back({x.t ? x.t->dtype : -1, x.t ? x.t->ndim : 0, x.t && x.t->ndim ? x.t->shape[x.t->ndim - 1] : 0,
+                     x.activations});
       }
     return w;
   };
+  auto nvfp4 = [](const Weight& x) { return x.dtype == FLYX_DT_NVFP4 || x.dtype == FLYX_DT_GGML_NVFP4; };
   auto nvfp4_inputs = [](const std::vector<Weight>& w) {
     return int(std::count_if(w.begin(), w.end(), [](const Weight& x) { return x.inputs == FLYX_ACT_NVFP4_BF16; }));
   };
+  // a's weights are b's, each NVFP4 one's inputs as `nvfp4_in` says (true: NVFP4, false: as the format has them) and
+  // every other one's as b's
+  auto as = [&](const std::vector<Weight>& a, const std::vector<Weight>& b, const std::function<bool(const Weight&)>& nvfp4_in) {
+    bool same = !a.empty() && a.size() == b.size();
+    for (size_t i = 0; same && i < a.size(); ++i)
+      same = a[i].dtype == b[i].dtype && a[i].ndim == b[i].ndim && a[i].k == b[i].k &&
+             a[i].inputs == (!nvfp4(a[i]) ? b[i].inputs : nvfp4_in(a[i]) ? FLYX_ACT_NVFP4_BF16 : FLYX_ACT_FORMAT);
+    return same;
+  };
+  const auto by_k = [&](const Weight& x) { return x.ndim == 2 && x.k % 128 == 0; };
+  const auto every_2d = [&](const Weight& x) { return x.ndim == 2; };
+  const auto none = [](const Weight&) { return false; };
+  // tiny_w4a4.flyx says NVFP4 inputs, tiny_w4a4_a16.flyx the same weights bf16 ones (every K a multiple of 128);
+  // tiny_nvfp4.flyx says bf16 ones, its 64-wide layers beside 128-wide ones (attention's out projection, the MLP's
+  // down), as tiny_nvfp4.gguf has them in GGML's NVFP4
   for (const char* name : {"tiny_w4a4_a16.flyx", "tiny_nvfp4.flyx", "tiny_nvfp4.gguf", "tiny_w4a4.flyx"}) {
     const std::string path = dir + "/" + name;
+    const bool narrow = std::string(name).starts_with("tiny_nvfp4");
     std::string error;
-    const std::vector<Weight> asked = weights(path, "nvfp4/bf16", true, &error);
-    const std::vector<Weight> as_said = weights(path, "", true, &error);
-    bool same = !asked.empty() && asked.size() == as_said.size();
-    int nvfp4 = 0;
-    for (size_t i = 0; same && i < asked.size(); ++i) {
-      const bool fp4 = asked[i].dtype == FLYX_DT_NVFP4 || asked[i].dtype == FLYX_DT_GGML_NVFP4;
-      nvfp4 += fp4;
-      same = asked[i].dtype == as_said[i].dtype && asked[i].inputs == (fp4 ? FLYX_ACT_NVFP4_BF16 : as_said[i].inputs);
+    const std::vector<Weight> unset = weights(path, "", true, &error);
+    int matrices = 0, wide = 0;
+    for (const Weight& x : unset) {
+      matrices += nvfp4(x) && x.ndim == 2;
+      wide += nvfp4(x) && by_k(x);
     }
-    check(same && nvfp4 > 0, path + ": asked for, NVFP4 inputs for its " + std::to_string(nvfp4) +
-                                 " NVFP4 weights, the others' as the file has them" +
-                                 (error.empty() ? "" : " (" + error + ")"));
-    const bool says_nvfp4 = std::string(name) == "tiny_w4a4.flyx";
-    check(!as_said.empty() && nvfp4_inputs(as_said) == (says_nvfp4 ? nvfp4 : 0),
-          path + (says_nvfp4 ? ": the same unasked (the file says NVFP4)" : ": bf16 inputs for them unless asked"));
+    check(matrices > 0 && wide > 0 && (wide < matrices) == narrow,
+          path + ": " + std::to_string(wide) + " of its " + std::to_string(matrices) +
+              " NVFP4 matrices of a K the W4A4 kernels take" + (error.empty() ? "" : " (" + error + ")"));
+    // 1. unset, FP4 tensor cores: NVFP4 inputs by K, whatever the file declares
+    check(as(unset, unset, by_k) && nvfp4_inputs(unset) == wide,
+          path + ": unset, NVFP4 inputs for its " + std::to_string(wide) + " NVFP4 matrices of such a K, bf16 for the " +
+              std::to_string(matrices - wide) + " others, whatever the file declares");
+    // 2. a word but nvfp4, FP4 tensor cores: bf16 inputs for all of them
+    for (const char* word : {"bf16", "exact", "q8", "mxfp8", "mxfp8/q8"}) {
+      error.clear();
+      const std::vector<Weight> asked = weights(path, word, true, &error);
+      check(nvfp4_inputs(asked) == 0 && as(asked, asked, none),
+            path + ": --activations " + word + ", bf16 inputs for its NVFP4 weights" +
+                (error.empty() ? "" : " (" + error + ")"));
+    }
+    // 3. unset, no FP4 tensor cores: bf16 inputs for all of them, the others as with them
+    error.clear();
+    check(as(weights(path, "", false, &error), unset, none),
+          path + ": unset, without FP4 tensor cores, bf16 inputs for its NVFP4 weights, the others' as with them" +
+              (error.empty() ? "" : " (" + error + ")"));
+    // 4. nvfp4/bf16 on either device: NVFP4 inputs for every NVFP4 matrix (the backend refuses what it cannot compute)
+    for (bool fp4 : {true, false}) {
+      error.clear();
+      check(as(weights(path, "nvfp4/bf16", fp4, &error), unset, every_2d),
+            path + ": --activations nvfp4/bf16 " + (fp4 ? "with" : "without") + " FP4 tensor cores, NVFP4 inputs for " +
+                "all " + std::to_string(matrices) + " NVFP4 matrices, the others' as unset" +
+                (error.empty() ? "" : " (" + error + ")"));
+    }
   }
   auto same_weights = [](const std::vector<Weight>& a, const std::vector<Weight>& b) {
     bool same = !a.empty() && a.size() == b.size();
@@ -373,10 +503,62 @@ void activations_asked(const std::string& dir) {
     return same;
   };
   std::string error;
-  const std::string a16 = dir + "/tiny_w4a4_a16.flyx";
-  check(same_weights(weights(a16, "nvfp4/bf16", false, &error), weights(a16, "nvfp4/bf16", true, &error)),
-        a16 + ": asked for, the same on a device without FP4 tensor cores (its backend refuses them)" +
-            (error.empty() ? "" : " (" + error + ")"));
+  // a GGUF's prec_a4 flags (llama.cpp's: false, a tensor it keeps from FP4 inputs), every tensor named false: the
+  // inputs of the file without them; flags that do not name one tensor each: refused whatever the word
+  {
+    const std::string nv = dir + "/tiny_nvfp4.gguf";
+    ModelFile f;
+    std::vector<std::string> names;
+    if (f.open(nv, &error)) names = f.tensor_names();
+    check(!names.empty(), nv + ": its tensors' names (" + error + ")");
+    const std::string flagged = dir + "/prec_a4.gguf", short_flags = dir + "/prec_a4_short.gguf";
+    const std::string named = gguf_strings("general.tensor_extra.name", names);
+    const bool made =
+        gguf_with_keys(nv, flagged, named + gguf_bools("general.tensor_extra.prec_a4", names.size(), false), 2,
+                       &error) &&
+        gguf_with_keys(nv, short_flags, named + gguf_bools("general.tensor_extra.prec_a4", names.size() - 1, false), 2,
+                       &error);
+    check(made, "prec_a4 fixtures written (" + error + ")");
+    if (made) {
+      ModelFile g;
+      check(g.open(flagged, &error) && g.header().at("gguf").at("general.tensor_extra.prec_a4").size() == names.size(),
+            flagged + ": its " + std::to_string(names.size()) + " prec_a4 flags read (" + error + ")");
+      const std::vector<Weight> unset = weights(flagged, "", true, &error);
+      check(same_weights(unset, weights(nv, "", true, &error)) && nvfp4_inputs(unset) > 0,
+            flagged + ": every tensor flagged false, unset: NVFP4 inputs by K as without the flags (" + error + ")");
+      check(same_weights(weights(flagged, "", false, &error), weights(nv, "", false, &error)),
+            flagged + ": ... and bf16 ones without FP4 tensor cores (" + error + ")");
+      for (const char* word : {"", "exact", "nvfp4"}) {
+        error.clear();
+        check(weights(short_flags, word, true, &error).empty() && error.find("prec_a4") != std::string::npos,
+              short_flags + ": prec_a4 flags not one a named tensor, refused with --activations '" + word + "' (" +
+                  error + ")");
+      }
+    }
+    std::error_code gone;
+    for (const std::string& made_here : {flagged, short_flags}) std::filesystem::remove(made_here, gone);
+  }
+  // 3D NVFP4 experts (the tiny Gemma 4's MoE in GGML's NVFP4): their format's inputs whatever the word and the device
+  {
+    const std::string moe = dir + "/tiny_gemma4_moe_nvfp4.gguf";
+    int experts = 0;
+    bool kept = true;
+    for (const char* word : {"", "nvfp4/bf16", "exact", "bf16"})
+      for (bool fp4 : {true, false}) {
+        error.clear();
+        const std::vector<Weight> w = weights(moe, word, fp4, &error);
+        kept = kept && !w.empty();
+        experts = 0;
+        for (const Weight& x : w)
+          if (nvfp4(x) && x.ndim == 3) {
+            ++experts;
+            kept = kept && x.inputs == FLYX_ACT_FORMAT;
+          }
+      }
+    check(kept && experts > 0, moe + ": its " + std::to_string(experts) +
+                                   " 3D NVFP4 expert stacks keep their format's inputs whatever the word and device" +
+                                   (error.empty() ? "" : " (" + error + ")"));
+  }
   for (const char* name : {"tiny.flyx", "tiny_q8.gguf"}) {
     const std::string path = dir + "/" + name;
     error.clear();
@@ -502,7 +684,8 @@ int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 2) return 2;
   const std::string dir = argv[1];
-  fp4_inputs_by_device(dir + "/tiny_w4a4.flyx");
+  for (const char* name : {"tiny_w4a4.flyx", "tiny_w4a4_a16.flyx", "tiny_nvfp4.flyx", "tiny_nvfp4.gguf"})
+    fp4_inputs_by_device(dir + "/" + name);
   activations_asked(dir);
   same_drafter(dir);
   same_model(dir + "/tiny.flyx", dir + "/tiny_gguf.gguf");
