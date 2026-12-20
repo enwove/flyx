@@ -5751,8 +5751,7 @@ int main(int argc, char** argv) {
 
       // ---- 5g. A checkpoint's rings copied after it, on default loads (long cases) ----
       // In the section "extended" (ctest's inkling2_cuda_extended), which quick does not take: "core"
-      // (inkling2_cuda_core) is one of its tests.  The same on a load whose rounds of two sequences run their rows
-      // together, and long cases of rounds of several sequences on the BF16 file and the file of Q8_0 projections: 6b.
+      // (inkling2_cuda_core) is one of its tests.
       if (long_cases && run_section("extended")) {
         // A checkpoint's rings in host memory after the checkpoint: the bytes and the state of a copy made at once.
         // Prompts of twice the target's ring and 4 tokens (a window across its slots' end; the passes after half of
@@ -5778,6 +5777,34 @@ int main(int argc, char** argv) {
                          "Inkling-2 with DSpark's 7 drafts, FP8 K/V");
         late_checkpoints(late_engine(true, FLYX_KV_16, "mtp_window=16").get(), late_prompt, late_beside, 7, ring,
                          "Inkling-2 with DSpark's 7 drafts, its Full layer a ring of 16 positions' window");
+        {
+          // These checkpoints under the rounds a reply chooses among (plain decoding first): DSpark's widest, and
+          // plain rounds of two sequences.  By the model's own report as it closes, those rounds ran their rows
+          // together, and the rings' copies were made after their checkpoints.
+          StderrCapture log(dir / "late_checkpoints.log");
+          int launched = 0;
+          {
+            auto chosen = load_engine(bf16_gguf.string(), "cuda",
+                                      {.speculative = true,
+                                       .max_ctx = 1024,
+                                       .prefill_chunk = 32,
+                                       .width = kChosen,
+                                       .drafter = "dspark",
+                                       .drafter_files = {dspark_bf16.string()},
+                                       .backend_opts = "",
+                                       .verbose = 1});
+            launched = late_checkpoints(chosen.get(), late_prompt, late_beside, -1, ring,
+                                        "Inkling-2 with DSpark's widest round of " +
+                                            std::to_string(chosen->widths().back()) + " drafts");
+          }
+          const std::string report = log.finish();
+          const long ran = shared_rounds_reported(report);
+          const long copied = reported_before(report, " checkpoints' rings copied after them");
+          check(launched > 0 && ran == launched && copied > 0,
+                "  its rounds of two sequences ran their rows together (" + std::to_string(ran) + " of " +
+                    std::to_string(launched) + "), " + std::to_string(copied) +
+                    " checkpoints' rings copied after them");
+        }
       }
 
       // ---- 6. DSpark's two-stage draft head: 1-bit copies of the head and of the Markov head pick the candidates ----
@@ -5848,43 +5875,9 @@ int main(int argc, char** argv) {
       }
       }  // extended
 
-      // ---- 6b. Long cases of rounds of several sequences (launch_batch), in the section "extended" as 5g's: a
-      // checkpoint's rings copied after it under rounds of two sequences with their rows together, the rounds on the
-      // BF16 file and the rounds on the file of Q8_0 projections ----
+      // ---- 6b. Rounds of several sequences (launch_batch) on the BF16 file and on the file of Q8_0 projections
+      // (long cases) ----
       if (long_cases && run_section("extended")) {
-        {
-          // 5g's checkpoints (its prompts, and replies of a ring) under the rounds a reply chooses among (plain
-          // decoding first): DSpark's widest, and plain rounds of two sequences.  By the model's own report as it
-          // closes, those rounds ran their rows together, and the rings' copies were made after their
-          // checkpoints, none of them given up.
-          const int ring = target_ring();
-          const auto late_prompt = seeded_prompt(2 * ring + 4, 5, 13), late_beside = seeded_prompt(2 * ring + 4, 9, 7);
-          StderrCapture log(dir / "late_checkpoints.log");
-          int launched = 0;
-          {
-            auto chosen = load_engine(bf16_gguf.string(), "cuda",
-                                      {.speculative = true,
-                                       .max_ctx = 1024,
-                                       .prefill_chunk = 32,
-                                       .width = kChosen,
-                                       .drafter = "dspark",
-                                       .drafter_files = {dspark_bf16.string()},
-                                       .backend_opts = "",
-                                       .verbose = 1});
-            launched = late_checkpoints(chosen.get(), late_prompt, late_beside, -1, ring,
-                                        "Inkling-2 with DSpark's widest round of " +
-                                            std::to_string(chosen->widths().back()) + " drafts");
-          }
-          const std::string report = log.finish();
-          const long ran = shared_rounds_reported(report);
-          const long copied = reported_before(report, " checkpoints' rings copied after them");
-          const long lost = reported_before(report, " given up at that copy");
-          check(launched > 0 && ran == launched && copied > 0 && lost == 0,
-                "  its rounds of two sequences ran their rows together (" + std::to_string(ran) + " of " +
-                    std::to_string(launched) + "), " + std::to_string(copied) +
-                    " checkpoints' rings copied after them, " + std::to_string(lost) + " given up");
-        }
-
         test_host_kv_serial(dir, bf16_gguf.string(), dspark_bf16.string());
         test_shared_rounds(dir, bf16_gguf.string(), dspark_bf16.string());
         test_shared_logits(bf16_gguf.string());

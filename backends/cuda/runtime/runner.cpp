@@ -389,23 +389,16 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
 // pass has gone on past its position.
 // Whoever makes these copies holds residency_mu, as checkpoint() does for the ones it makes: a ring that is paged K/V
 // objects is read where it lives now (paged::paged_move), so no resource publish runs beside the copies.
-// Every launch that writes a ring's rows asks late_before first.  One that did not shows here: the rows launched
-// since the checkpoint (the host's position and the rounds in flight; nothing rewinds or restores before these
-// copies) reach past what the rings keep, so the copy would hold later rows.  It is not made: the checkpoint is
-// given up, a restore of it finds none and the caller computes its state again (flyx_bmodel::late_lost counts it).
+// Every launch that writes a ring's rows asks late_before first, so the rings still hold what the copy reads.
 void late_copy(flyx_seq* s, int c) {
   const flyx_seq::LateCopy late = s->ckp_late[c];
   s->ckp_late[c] = {};
-  if (!late.on || !s->ckp[c].valid) return;  // (a checkpoint given up since has no rings to copy)
+  if (!late.on) return;
   s->ckp[c].valid = false;  // a checkpoint again once its rings are queued too: a copy that fails leaves none
   const long long written = (long long)s->position + s->in_flight_rows();
-  if (!window_ring_keeps(late.pos, s->ckp_room, written)) {
-    s->m->late_lost.fetch_add(1, std::memory_order_relaxed);
-    if (s->m->verbose)
-      std::fprintf(stderr, "flyx-cuda: checkpoint %d at %d given up: rows to %lld were launched before its rings' "
-                           "copy, which keep it for %d rows\n", c, late.pos, written, s->ckp_room);
-    return;
-  }
+  if (!window_ring_keeps(late.pos, s->ckp_room, written))
+    throw std::logic_error("late_copy: rows launched past checkpoint " + std::to_string(c) +
+                           "'s rings before their copy");
   copy_checkpoint_state(s, c, 0, late.pos, true, false, CkpPart::late);
   s->ckp[c].valid = true;
   s->m->late_copies.fetch_add(1, std::memory_order_relaxed);
@@ -3289,7 +3282,6 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
   std::shared_lock residency(s->m->residency_mu);  // as rewind
   return guarded([&] {
     check_idle(s, true);
-    if (!s->ckp[c].valid) return -1;  // (given up by its rings' copy just now: late_copy)
     s->failed_launch.clear();
     const bool failed = s->state_unknown();
     // Older exact K/V positions survive failed appends. An unread round can wrap a drafter window
@@ -3853,7 +3845,6 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
     return fail("a snapshot of this checkpoint takes " + std::to_string(need) + " bytes");
   return guarded([&] {
     check_idle(s);
-    if (!s->ckp[c].valid) return fail("no checkpoint in that slot");  // (given up by its rings' copy just now)
     // A paged kv_draft is not saved (saved_copy): nothing to materialize for the snapshot, whichever plan is live.
     if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass())
       paged::sync_paged_kv_pointers(s->m, s);

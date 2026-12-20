@@ -1238,9 +1238,9 @@ struct flyx_bmodel : ModelAllocations {
   int targets = 0;  // the classes given to round plans' targets so far (PlanGraph::target; graph_mu)
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
-  // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), and those given up there
-  // because rows had been launched past what the rings keep: close_model's verbose report.
-  std::atomic<uint64_t> late_copies{0}, late_lost{0};
+  // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), counted for
+  // close_model's verbose report.
+  std::atomic<uint64_t> late_copies{0};
   std::atomic<uint64_t> expert_base_epoch{1};  // group addresses; zero denotes a graph using only device tables
   std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
   // Submissions keep this shared until every reader has been enqueued. The
@@ -1786,8 +1786,7 @@ struct flyx_seq {
   // checkpoint() copies the recurrent state at once and leaves the rings' part for the request's end, so that
   // neither a reply's first token nor its rounds wait for it.  `pos`: the checkpoint's position.  The rings hold what
   // it copies until a row at pos + ckp_room is written (window_ring_keeps: the rounds and passes from pos write the
-  // slots past the window), and no launch writes that far while it is still to copy (late_before; a copy that finds
-  // rows launched that far all the same is not made, and its checkpoint is given up).
+  // slots past the window), and no launch writes that far while it is still to copy (late_before).
   struct LateCopy {
     bool on = false;
     int pos = 0;
