@@ -223,7 +223,10 @@ class Generation {
     RoundChoice round{};
     int rows = 0;
   };
-  void set_batched(bool on) { batched_ = on; }
+  void set_batched(bool on) {
+    batched_ = on;
+    s_->rounds().batched(on);
+  }
   // Whether this generation has the device to itself (the scheduler's only one running): only then does the clock
   // between its reads tell what its rounds cost (Engine::round_costs).  A generation run alone is (generate()).  Either
   // way past a change, the next round read is not timed: the other's work may still be on the device when it runs.
@@ -234,6 +237,8 @@ class Generation {
   // In the round phase with its reply going on: it will want rounds (round_ready: one now).
   bool in_rounds() const { return phase_ == Phase::kRounds && launching_; }
   bool round_ready() const;
+  // Rounds launched and not yet read.
+  int in_flight() const { return in_flight_; }
   // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
   bool next_round(NextRound* out);
   // Publish this generation's decode home at its live position (UnifiedExecutionLoop::prepare_step on a 1-row decode
@@ -246,9 +251,9 @@ class Generation {
   bool ensure_batch_decode_home(std::string* err = nullptr);
   bool unified_active() const { return unified_active_; }
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
-  // Follow with commit_round() for the selected candidate before launching.
+  // Follow with commit_round() for the selected candidate before launching (room: its ScheduledRound's).
   bool round_candidates(std::vector<RoundCandidate>* out);
-  void commit_round(const RoundChoice& choice, NextRound* out);
+  void commit_round(const RoundChoice& choice, NextRound* out, int room);
   void launched(const NextRound& r) {
     launch_ms_[in_flight_] = kUntimed;  // batched: the time between reads is the batch's
     launch_at_[in_flight_] = 0;

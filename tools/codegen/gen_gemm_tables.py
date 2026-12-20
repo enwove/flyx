@@ -46,6 +46,13 @@ of the router's one-launch pass (for one weight dtype, weights = "bf16" or
 (kTcConfigs); a wide Q8_0 projection on gemm_q8_0_pass's tiles instead of the
 TMA kernel.  Only the named SKU uses them, and only for a shape it names whole:
 a dtype, d_rel or window it does not name keeps the kernel's own choice.
+[[rel_flash_block]] names for a head shape (nh, nkv, hd) over one cache dtype
+(kv) the block relative attention's prompt passes take there, whatever their
+rows, d_rel, rel_extent and window: attn_gqa_block = 0 a head, 1 a KV head's
+three query heads with 64 rows of each where they fit (option attn_gqa_block's
+values; a pass [[rel_flash_heads]] names takes its head a block).  It is a
+measurement of the GPUs the table names: a GPU that runs the table as its
+architecture's takes none.
 [[strata_placement]] entries spread the resident low-bit copies across the
 interior layers of a measured host-to-device transfer layout.
 
@@ -77,6 +84,44 @@ And where the 1..16-row GEMMs' input planes start in a session's round set when
 every projection is NVFP4 (those GEMMs read the high plane alone):
 ``nvfp4_planes_kib = 16``, KiB into the round set's scratch, inherited the same
 way, else 0 (lay_out in kernels/common/launch.cu); it changes no bit either.
+And how many guessed experts a round asks L2 for before a sparse MoE
+(regions/layers.cpp: rel_attn_layer), a
+one-row round ``guess_experts = 5`` and a round of more rows ``prefetch_experts
+= 6``; and from how many blocks at once a launch's weights are asked of L2 ahead
+of it (blocks_ahead in kernels/moe.cu: a block's requests reach L2
+one after another, so the blocks set the rate the bytes are asked at),
+``ahead_blocks = 8``: each the table's own alone (a count is one GPU's
+measurement: a table that inherits takes none, and no GPU that runs the table
+as its architecture's takes one), else 0 (the options' defaults of the experts;
+no blocks ahead).  And the rows of a
+wide round (17 and more) one launch of a GEMM on packed weights with 8-bit
+inputs takes, ``blocks_round_wide = true``: the split kernel's launch of 32 rows
+(kRoundWideRows, a slice of 16 rows an MMA: kernels/gemm_blocks_round.cu), a table's own, which no table
+inherits (a GPU whose table says none, or that runs the table as its
+architecture's, takes 16 rows a launch).  And how many blocks of threads a wide
+round's relative attention gives a row and KV head (rel_round_ctas in
+kernels/inkling2.cu: as many as the kernel's waves of the blocks the GPU runs at
+once hold), ``rel_round_wide_least = 4``, that many at least; a table's own as
+well (a GPU whose table names none, or that runs the table as its
+architecture's, takes the rule of a round of 16 rows or fewer).
+And the outputs a block of loop_control's gate kernel takes (kernels/inkling2.cu:
+loop_gate_outs), by a launch's rows times its controllers: the products from
+which a block takes two outputs and four, ``loop_gate_two = 6`` and
+``loop_gate_four = 18``, a table's own counts, which no table inherits and no
+GPU that runs the table as its architecture's takes (a GPU without them keeps
+the kernel's rule).  None of them changes a bit.  And the far key tiles of
+relative-position attention on a layer without a sliding window (the tiles of
+32 keys that lie wholly beyond the bias extent of their rows; kernels/
+inkling2.cu): the tiles from which a round's row takes them on binary16
+tensor cores, ``attn_round_far = 128`` (k_rel_round_far; a row's own position
+decides, so its bits are the same in a round of any rows), and the rows times
+far keys from which a prompt pass takes them on a kernel of their own,
+``attn_far_pairs = 1048576`` (k_rel_flash_prefill_far: rel_far_pass); each a
+table's own count, which no table inherits and no GPU that runs the table as
+its architecture's takes, else 0 (never).  attn_far_pairs changes no bit.
+attn_round_far does (the float32 kernel's bits without it): a table names it
+for the GPUs it was timed on, with the count its accuracy was held with
+(docs/design/numerics.md), and every other GPU keeps 0.
 ``w4a4_tma_rows = 385``: the least rows of a prompt pass from which the dense
 W4A4 GEMM (gemm_w4a4.cu) takes its warp-specialized TMA pipeline (configuration
 4, where K % 256 == 0) instead of the 128 x 128 tiles, the named SKU's alone
@@ -196,6 +241,28 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
             "bf16_rows": ("bf16_rows",), "moe_gate_up": ("moe_gate_up",),
             "moe_down": ("moe_down",), "wide_prefill": ("wide_prefill",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",),
             "q8_0_pass": ("q8_0_pass",)}
+# A table's counts, each an array by sku: its key, the array it fills, the most it takes, what it counts.  A count is
+# its GPU's measurement: a table's own, 0 where it says none (no table takes an inherited table's).  The guessed
+# experts a round prefetches before a sparse MoE; the blocks a launch's weights are asked of L2 from ahead of it; the
+# rows of a wide round one launch of a packed GEMM in 8 bits takes (blocks_round_wide = true: ROUND_WIDE_ROWS; 0: 16
+# rows a launch); the least blocks a wide round's relative attention gives a row and KV head (0: the rule of a round of
+# 16 rows or fewer); the rows times controllers of a loop_control launch (up to 64 rows of three) from which a block of
+# its gate kernel takes two outputs, and four (0: the table names none); the far key tiles of relative attention from
+# which a round's row takes them on binary16 tensor cores (0: never; a count that changes bits) and the rows times far
+# keys from which a prompt pass takes them on a kernel of their own (0: never).
+SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
+              ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
+              ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
+              ("blocks_round_wide", "kBlocksRoundWide", 32, "rows"),
+              ("rel_round_wide_least", "kRelRoundWideLeast", 64, "blocks"),
+              ("loop_gate_two", "kLoopGateTwo", 192, "rows times controllers"),
+              ("loop_gate_four", "kLoopGateFour", 192, "rows times controllers"),
+              ("attn_round_far", "kAttnRoundFar", 1 << 20, "far key tiles"),
+              ("attn_far_pairs", "kAttnFarPairs", 1 << 30, "rows times far keys"))
+# The rows a launch of the split kernel holds, 16 a slice (kernels.cuh: kRoundWideRows): blocks_round_wide's.
+ROUND_WIDE_ROWS = 32
+# The bit of kReachRoundTc that compiles the split kernel of a wide round's rows (kernels.cuh: kRoundWideTcBit).
+ROUND_WIDE_TC_BIT = 12
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
 MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
@@ -841,9 +908,11 @@ def blocks_decode_once_rules(path, table, sid):
     return rules
 
 
-# section -> (shape keys, value keys, the least rows a band may start at)
+# section -> (shape keys, value keys, the least rows a band may start at; None: the section names no band, its
+# entries hold for every prompt pass)
 PREFILL_SHAPE_SECTIONS = {
     "rel_flash_heads": (("nh", "nkv", "hd", "kv", "d_rel", "rel_extent", "window"), (), MIN_PASS_ROWS),
+    "rel_flash_block": (("nh", "nkv", "hd", "kv"), ("attn_gqa_block",), None),
     "route_pass": (("experts", "k", "weights"), ("rows_a_block",), 257),  # fewer rows: linear_f32_pass and moe_route
     "prefill_tc": (("n", "k"), ("cfg",), MIN_PASS_ROWS),
     "q8_0_tiles": (("n", "k"), (), MIN_PASS_ROWS),
@@ -854,18 +923,20 @@ PREFILL_SHAPE_DTYPES = {"kv": ("binary16", "fp8"), "weights": ("float32", "bf16"
 
 
 def prefill_shape_rules(path, table, sid, section):
-    """A table's [[section]] entries as rows (sid, *shape, lo, hi, *values): shapes and row bands a GPU's own."""
+    """A table's [[section]] entries as rows (sid, *shape, lo, hi, *values): shapes and row bands a GPU's own (a
+    section without bands: (sid, *shape, *values))."""
     shape_keys, value_keys, rows_from = PREFILL_SHAPE_SECTIONS[section]
     entries = table.get(section, [])
     if not isinstance(entries, list):
         raise SystemExit(f"{path}: {section} takes an array of tables")
-    fields = (*shape_keys, "rows", *value_keys)
+    banded = rows_from is not None
+    fields = (*shape_keys, *(("rows",) if banded else ()), *value_keys)
     rules = []
     for rule in entries:
         if not isinstance(rule, dict) or set(rule) != set(fields):
             raise SystemExit(f"{path}: {section} takes {', '.join(fields)}")
-        rows = rule["rows"]
-        if not _int_pair(rows, rows_from, INF):
+        rows = rule["rows"] if banded else [MIN_PASS_ROWS, INF]
+        if not _int_pair(rows, rows_from or MIN_PASS_ROWS, INF):
             raise SystemExit(f"{path}: {section} takes rows = [lo, hi] within {rows_from}..{INF}")
         for f in shape_keys:
             if f in PREFILL_SHAPE_DTYPES and rule[f] not in PREFILL_SHAPE_DTYPES[f]:
@@ -874,13 +945,16 @@ def prefill_shape_rules(path, table, sid, section):
         if any(type(rule[f]) is not int or not 0 <= rule[f] <= INF for f in (*shape_keys, *value_keys)
                if f not in PREFILL_SHAPE_DTYPES):
             raise SystemExit(f"{path}: {section} takes integers")
+        if section in ("rel_flash_heads", "rel_flash_block") and (
+                rule["hd"] != 128 or rule["nkv"] < 1 or rule["nh"] != 3 * rule["nkv"]):
+            raise SystemExit(f"{path}: {section} takes the grouped kernel's shapes (nh = 3 nkv, hd 128)")
         if section == "rel_flash_heads":
-            if rule["hd"] != 128 or rule["nkv"] < 1 or rule["nh"] != 3 * rule["nkv"]:
-                raise SystemExit(f"{path}: rel_flash_heads takes the grouped kernel's shapes (nh = 3 nkv, hd 128)")
             if rule["rel_extent"] < 1:
                 raise SystemExit(f"{path}: rel_flash_heads takes rel_extent >= 1")
             if not 1 <= rule["d_rel"] <= 64:
                 raise SystemExit(f"{path}: rel_flash_heads takes d_rel within 1..64 (launch_rel_flash)")
+        if section == "rel_flash_block" and rule["attn_gqa_block"] not in (0, 1):
+            raise SystemExit(f"{path}: rel_flash_block takes attn_gqa_block 0 or 1 (the option's blocks)")
         shape = tuple(PREFILL_SHAPE_DTYPES[f].index(rule[f]) if f in PREFILL_SHAPE_DTYPES else rule[f]
                       for f in shape_keys)
         if section == "route_pass" and (not 33 <= rule["experts"] <= 128 or rule["k"] < 8 or rule["k"] % 8
@@ -892,6 +966,11 @@ def prefill_shape_rules(path, table, sid, section):
             raise SystemExit(f"{path}: q8_0_tiles takes n >= 1024 and k % 64 == 0 (gemm_q8_0_pass_takes)")
         lo, hi = rows
         head = (sid, *shape)
+        if not banded:
+            if any(r[:len(head)] == head for r in rules):
+                raise SystemExit(f"{path}: duplicate {section} for {shape}")
+            rules.append((*head, *(rule[f] for f in value_keys)))
+            continue
         if any(r[:len(head)] == head and r[len(head)] <= hi and lo <= r[len(head) + 1] for r in rules):
             raise SystemExit(f"{path}: overlapping {section} range {rows}")
         rules.append((*head, lo, hi, *(rule[f] for f in value_keys)))
@@ -966,7 +1045,7 @@ def bucket_accepts(built):
     return accept
 
 
-def compute_reachability(c: Compiled, skus, sku_archs, rules, families, built=None):
+def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_counts, built=None):
     """Exact first-match reachable kernel bitmasks per compute-capability bucket (for pruned release builds).
 
     A bucket's masks are the configurations the tables its cubin runs reach (bucket_accepts; `built`: the compute
@@ -1093,6 +1172,12 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, built=No
                                 elif eng == 7:
                                     round_tc[bi][di] |= 1 << (10 if rows <= 8 else 11)
                                 break
+        # blocks_round_wide: the split kernel's launch of a wide round's rows, every type (bit 12, kernels.cuh's
+        # kRoundWideTcBit: bits 0 to 11 are the kernels of rounds of 16 rows or fewer)
+        wide = sku_counts["blocks_round_wide"]
+        if any(sid >= 0 and wide[sid] > 16 for sid in bskus):
+            for di in range(n_dt):
+                round_tc[bi][di] |= 1 << ROUND_WIDE_TC_BIT
         # moe_gate_up and moe_down (exact first-match by type and rows; band 0: rows == 1, band 1: rows >= 2)
         for fam_name, mat in (("moe_gate_up", moe), ("moe_down", moe_down)):
             for sid in bskus:
@@ -1113,8 +1198,8 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, built=No
 
 
 def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
-         expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), blocks_decode_once=(),
-         prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=()) -> str:
+         expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts,
+         blocks_decode_once=(), prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=()) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku); built: the
     compute capabilities the build compiles device code for (parse_built_archs; None: unknown)."""
     out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
@@ -1161,6 +1246,17 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("};")
     rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
     out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
+    out.append("// The guessed experts a round asks L2 for before a sparse MoE, a one-row round and a round of more rows "
+               "(0: the options' defaults); the blocks a launch's weights are asked of L2 from ahead of it (0: none are); "
+               "the rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the least "
+               "blocks a wide round's relative attention gives a row and KV head (0: the rule of 16 rows); the rows "
+               "times controllers of a loop_control launch from which a gate block takes two outputs, and four (0: the "
+               "table names none); the far key tiles of relative attention from which a round's row takes them on "
+               "binary16 tensor cores (0: never) and the rows times far keys from which a prompt pass takes them on a "
+               "kernel of their own (0: never).")
+    for key, array, *_ in SKU_COUNTS:
+        counts = sku_counts[key] or [0] * max(1, len(skus))
+        out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
     out.append("// The least rows of a pass the dense W4A4 GEMM takes its TMA pipeline from (-1: the kernel's own cut).")
     tma_by_sku = list(w4a4_tma) or [-1] * max(1, len(skus))
     out.append("inline constexpr int kW4a4TmaRows[] = {" + ", ".join(map(str, tma_by_sku)) + "};")
@@ -1231,6 +1327,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("// (variants/prefill_shapes.h).")
     for section, name, members in (
             ("rel_flash_heads", "RelFlashHeads", "sku, nh, nkv, hd, fp8, d_rel, rel_extent, window, lo, hi"),
+            ("rel_flash_block", "RelFlashBlock", "sku, nh, nkv, hd, fp8, attn_gqa_block"),
             ("route_pass", "RoutePass", "sku, experts, k, bf16, lo, hi, rows_a_block"),
             ("prefill_tc", "PrefillTc", "sku, n, k, lo, hi, cfg"),
             ("q8_0_tiles", "Q8_0Tiles", "sku, n, k, lo, hi")):
@@ -1288,7 +1385,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
                [(sku, *r) for sku, r in rows_of("q8_0_pass")], count="kQ8_0PassCount")
     if sku_archs is None:
         sku_archs = [0] * len(skus)
-    reach = compute_reachability(c, skus, sku_archs, rules, families, built)
+    reach = compute_reachability(c, skus, sku_archs, rules, families, sku_counts, built)
     accepts = bucket_accepts(built)
     n_buckets = len(ARCH_BUCKETS)
     any_bucket = ARCH_BUCKETS.index(0)
@@ -1336,7 +1433,9 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append(f"inline constexpr int kRoundStackRows = {ROUND_STACK_ROWS};")
     emit_mat("kReachRoundStack", reach["round_stack"])
     emit_mat("kReachRoundGlu", reach["round_glu"])
-    emit_mat("kReachRoundTc", reach["round_tc"])  # bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16 8:split1_8 9:split1_16 10:warps8_8 11:warps8_16
+    # kReachRoundTc bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16 8:split1_8
+    # 9:split1_16 10:warps8_8 11:warps8_16 12:split_wide (ROUND_WIDE_TC_BIT, a wide round's 17 to 32 rows)
+    emit_mat("kReachRoundTc", reach["round_tc"])
     emit_mat("kReachBlocksQ8", reach["blocks_q8"])
     # bit i: moe_dp4a configuration i for fused gate|up and down ([arch_bucket][rows > 1][ggml_type])
     for name, key_name in (("kReachMoeDp4a", "moe"), ("kReachMoeDownDp4a", "moe_down")):
@@ -1423,6 +1522,7 @@ def main(argv=None) -> int:
 
     skus, sku_archs, rules, families, archs, flash_gqa, strata_placement = [], [], [], [], [], [], []
     expert_prefill, attention_rows, flash_gqa_split, gdn, gdn_round, blocks_decode_once = [], [], [], [], [], []
+    sku_counts = {key: [] for key, *_ in SKU_COUNTS}
     w4a4_tma, i8_row = [], []
     prefill_shapes = {section: [] for section in PREFILL_SHAPE_SECTIONS}
     tables = [(p, _load_toml(p)) for p in sorted(a.tables)]
@@ -1448,6 +1548,18 @@ def main(argv=None) -> int:
         if type(rows) is not int or ("expert_prefill_rows" in t and rows < 2):
             raise SystemExit(f"{path}: expert_prefill_rows takes an integer of at least two")
         expert_prefill.append(rows)
+        for key, _, most, what in SKU_COUNTS:
+            n = t.get(key)
+            if key == "blocks_round_wide":  # a switch: the split kernel's launch, else 16 rows a launch
+                if n is not None and not isinstance(n, bool):
+                    raise SystemExit(f"{path}: blocks_round_wide takes true or false, not {n!r}")
+                n = ROUND_WIDE_ROWS if n else None
+            elif n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= most):
+                raise SystemExit(f"{path}: {key} takes a count of {what} from 0 to {most}, not {n!r}")
+            sku_counts[key].append(n)
+        if t.get("loop_gate_two") and t.get("loop_gate_four") and t["loop_gate_four"] < t["loop_gate_two"]:
+            raise SystemExit(f"{path}: loop_gate_four takes no less than loop_gate_two ({t['loop_gate_two']}), "
+                             f"not {t['loop_gate_four']}")
         tma_rows = t.get("w4a4_tma_rows", -1)
         if type(tma_rows) is not int or ("w4a4_tma_rows" in t and not 17 <= tma_rows <= INF):
             raise SystemExit(f"{path}: w4a4_tma_rows takes a prompt pass's rows (at least 17)")
@@ -1514,13 +1626,16 @@ def main(argv=None) -> int:
         while kib is None and s >= 0:
             kib, s = skus[s][4], skus[s][2]
         resolved.append((name, devs, parent, tuple(values), kib or 0))
+    # A table's own counts alone: they are its GPU's measurement, which no other table takes.
+    sku_counts = {key: [n or 0 for n in counts] for key, counts in sku_counts.items()}
     skus = resolved
     families.append((-1, defaults))
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill,
-                attention_rows, flash_gqa_split, gdn, blocks_decode_once, prefill_shapes, gdn_round, built,
-                w4a4_tma, i8_row)
+                attention_rows, flash_gqa_split, gdn, sku_counts=sku_counts,
+                blocks_decode_once=blocks_decode_once, prefill_shapes=prefill_shapes, gdn_round=gdn_round,
+                built=built, w4a4_tma=w4a4_tma, i8_row=i8_row)
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:

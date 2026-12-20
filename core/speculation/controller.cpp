@@ -66,10 +66,11 @@ double SpecController::accept_at(int drafter, int i, bool drafter_estimate) cons
   return std::min(1.0, m + kUcb * std::sqrt(m * (1 - m) / n));
 }
 
-double SpecController::expected_tokens(int drafter, int width, bool drafter_estimate) const {
+double SpecController::expected_tokens(int drafter, int width, bool drafter_estimate, int hopeful_from) const {
   double e = 1, p = 1;
   for (int i = 0; drafter >= 0 && i < width && i < kPositions; ++i) {
-    p *= accept_at(drafter, i, drafter_estimate);
+    const double a = accept_at(drafter, i, drafter_estimate);
+    p *= i < hopeful_from ? a : std::max(a, accept_at(drafter, i, !drafter_estimate));
     e += p;
   }
   return e;

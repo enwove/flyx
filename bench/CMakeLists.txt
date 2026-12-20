@@ -24,10 +24,18 @@ target_link_libraries(q4k_panel_bench PRIVATE flyx_cuda_cold_cpu flyx_core)
 if(TARGET flyx_cuda_kernels)
   add_executable(cuda_bench microbench/cuda_bench.cu microbench/mlp_persistent.cu microbench/tune.cu
                             microbench/tune_files.cpp microbench/cold_dot.cpp microbench/graphs.cu microbench/paging.cu
+                            microbench/relflash.cu
+                            microbench/relround.cu
+                            microbench/loopctl.cu
+                            microbench/sublayer.cu
                             microbench/inkling_prefill.cu microbench/qwen4_bench.cu)
   # flyx_core: the model file reader, for the matrices `cuda_bench tune FILE...` weighs its rules by
   target_link_libraries(cuda_bench PRIVATE flyx_cuda_kernels flyx_cuda_cold_cpu flyx_core)
   set_target_properties(cuda_bench PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
+  # The driver's loader threads, named before the first CUDA call as the backend names them (flyx_cuda_host's
+  # runtime/module_loading.cpp; a bench process does not go through the backend's API): a process on one thread that
+  # loads more modules than the driver's time for finalizing covers would time the later ones as built.
+  target_link_libraries(cuda_bench PRIVATE flyx_cuda_host)
   add_test(NAME cuda_bench_round_finite COMMAND cuda_bench round IQ3_XXS 1024x5120 4)
   set_property(TEST cuda_bench_round_finite APPEND PROPERTY LABELS tools gpu)
 

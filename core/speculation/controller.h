@@ -163,8 +163,8 @@ class SpecController {
   // tokens and its first trunks[i] drafts).
   void observe(size_t round, int accepted, int trunk_accepted = 0);
   // Tokens a round of `width` drafts of `drafter` is expected to give (1 with no drafter): by the moving average,
-  // or by the drafter estimate.
-  double expected_tokens(int drafter, int width, bool drafter_estimate = false) const;
+  // or by the drafter estimate; its drafts from position `hopeful_from` on by whichever of the two says more.
+  double expected_tokens(int drafter, int width, bool drafter_estimate = false, int hopeful_from = kPositions) const;
   // Tokens round i is expected to give (a tree: its trunk's and its branches').
   double round_tokens(size_t round, bool drafter_estimate = false) const;
   // Round i's cost at a context of `context` tokens: the cost model's (reset's `costs`), else the load's; kLeastMs at

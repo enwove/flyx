@@ -405,6 +405,11 @@ Scheduler::~Scheduler() {
   }
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  if (opt_.verbose && shared_rounds_ > 0)
+    log::info("flyx: %ld batches of several sessions' rounds given the backend in one call (launch_batch), %ld of "
+              "them refused (their sessions' rounds then went out one at a time); %ld launches of such batches, %ld of "
+              "them with no round in flight behind them (the host's turn: %.2f ms)",
+              shared_rounds_, refused_rounds_, launches_, alone_launches_, turn_.ms());
   telemetry_->unloaded();  // its model's sessions and memory go with it; the server's telemetry counts on
 }
 
@@ -890,6 +895,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
 
 void Scheduler::advance_all() {
   if (running_.size() == 1) {  // alone: wait for the device, as a request always did
+    turn_.forget_read();
     running_.front()->gen->set_batched(false);
     running_.front()->gen->set_alone(true);
     running_.front()->gen->advance(true);
@@ -899,10 +905,18 @@ void Scheduler::advance_all() {
   // then each does what the device is ready for, none waited for.
   for (auto& r : running_) r->gen->set_alone(false);  // the time between its reads is others' rounds' too
   bool worked = opt_.batch_rounds && launch_rounds();
-  for (auto& r : running_)
-    if (!r->gen->done() && r->gen->advance(false) != Generation::Progress::kBusy) worked = true;
+  for (auto& r : running_) {
+    if (r->gen->done()) continue;
+    const int in_flight = r->gen->in_flight();
+    if (r->gen->advance(false) != Generation::Progress::kBusy) worked = true;
+    if (r->gen->in_flight() < in_flight) turn_.read(os::now_ms());
+  }
   // The device is working for every one of them: look again shortly.
-  if (!worked) os::sleep_us(100);  // on Windows a high-resolution timer, not the OS scheduler's 1 to 16 ms tick
+  if (!worked) {
+    const double now = os::now_ms();
+    os::sleep_us(100);  // on Windows a high-resolution timer, not the OS scheduler's 1 to 16 ms tick
+    turn_.slept(os::now_ms() - now);
+  }
 }
 
 // Every running generation's next round, jointly scheduled across sessions into batches of at most FLYX_MAX_ROWS
@@ -934,8 +948,16 @@ bool Scheduler::launch_rounds() {
   }
   if (idx == 0) return false;
   batch_cands_.resize(idx);
+  batch_cost_.set_turn(turn_.ms());
   const auto batches = plan_batches(batch_cost_, batch_cands_);
+  // alone: these go out with none in flight behind them (every session's rounds read), so the device has had no round
+  // of these sessions to run since the last ones ended.  A wait longer than a round of one row is no turn.
+  bool alone = true;
+  for (auto& r : running_)
+    if (!r->gen->done() && r->gen->in_flight() > 0) alone = false;
+  turn_.launched(os::now_ms(), alone, batch_cost_.target_ms(1));
   const auto* api = engine_->api();
+  bool shared = false;
   for (const auto& b : batches) {
     const size_t n = b.items.size();
     batch_nr_.resize(n);
@@ -944,7 +966,7 @@ bool Scheduler::launch_rounds() {
     batch_gens_.resize(n);
     for (size_t i = 0; i < n; ++i) {
       Generation* g = batch_ready_[b.items[i].session];
-      g->commit_round(b.items[i].choice, &batch_nr_[i]);
+      g->commit_round(b.items[i].choice, &batch_nr_[i], b.items[i].room);
       batch_plans_[i] = batch_nr_[i].plan;
       batch_seqs_[i] = g->session()->seq();
       batch_gens_[i] = &batch_nr_[i].g;
@@ -986,6 +1008,11 @@ bool Scheduler::launch_rounds() {
           [&](size_t i) { gen_at(i)->launch_failed(api->last_error()); });
       dec_ok = fl.published;
       dec_err = fl.publish_error;
+      if (fl.published && n > 1) {
+        shared = true;
+        ++shared_rounds_;
+        refused_rounds_ += !fl.fused;
+      }
     }
     if (!dec_ok) {
       const std::string detail = dec_err.empty() ? "decode resource plan is not active before batch launch" : dec_err;
@@ -993,6 +1020,10 @@ bool Scheduler::launch_rounds() {
         if (Generation* g = batch_ready_[b.items[i].session]) g->launch_failed(detail);
       }
     }
+  }
+  if (shared) {
+    ++launches_;
+    alone_launches_ += alone;
   }
   return true;
 }

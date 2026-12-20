@@ -46,7 +46,7 @@ int main() {
   check(api->abi_version == FLYX_BACKEND_ABI_VERSION && FLYX_BACKEND_ABI_VERSION >= 113u,
         "the reference is built at its core's ABI, 113 or later");
   check(api->seq_kv_geometry != nullptr, "the reference offers seq_kv_geometry");
-  // The table's tail (expert_prior_scores, appended before publication) is in the reference's table and the core's
+  // ABI 113's last entry (expert_prior_scores, appended before publication) is in the reference's table and the core's
   // alike, and the reference, keeping no decode expert profile, offers none.
   check(flyx_backend_abi_compatible(api) && api->struct_size == sizeof(flyx_backend_api) &&
             api->expert_prior_scores == nullptr && !flyx_backend_has_expert_prior_scores(api),

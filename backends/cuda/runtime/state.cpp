@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 
 void flyx_seq::DemandBufDeleter::operator()(flyx::cuda::VmmDemandBuf* p) const noexcept { delete p; }
 
@@ -334,6 +335,9 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (r->window == 0) n.kv_dyn = std::max(n.kv_dyn, r->nkv * r->conv);
       n.max_loop_rank = std::max(n.max_loop_rank, r->loop_rank);
       if (r->res_push && r->loop_rank == 0) ++pass0_pushes;
+      // (a skeleton's shaped block has no projections bound to tell by, and the group's room and the ahead stream
+      // are settled here, once, before materialize_from_disk binds them: asked for every such block)
+      n.round_q8 = std::max(n.round_q8, size_t(kRoundGroupInputs) * FLYX_MAX_ROWS * size_t(r->hidden));
       n.lora = std::max(n.lora, 3 * r->lora.rank);  // q|gate|rel's; k's, v's and o's one at a time after
       lora_part(3, r->lora.rank, r->hidden, q_dim);
       ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank, r->lora.rank});
@@ -563,9 +567,17 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   // Decode round buffers (in session arena).
   const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
   const size_t planes = n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
+  ScratchRoom room;
+  room.round_q8 = n.round_q8;  // a round's group launches (rel_attn_layer)
+  if (R > FLYX_MAX_ROWS && n.q8) {
+    // A wide round's rows in 8 bits, staged at once (regions/linear.cpp: gemm), a group launch's inputs of them,
+    // and the split kernel's partial sums of the rows one of its launches takes.
+    room.round_q8 = std::max(n.round_q8 / FLYX_MAX_ROWS * size_t(R), size_t(R) * size_t(n.k_max));
+    room.wide_rows = std::min(R, kRoundWideRows);
+  }
   {
-    const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, false, false, false, planes);
-    b->scratch = scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, false, false, false, planes);
+    const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, false, false, false, planes, room);
+    b->scratch = scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, false, false, false, planes, room);
   }
   b->tokens = static_cast<int*>(alloc(across_layers(sizeof(int))));
   b->choice = static_cast<int*>(alloc(size_t(R) * sizeof(int)));
@@ -642,7 +654,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->gather_ids = static_cast<int*>(alloc(size_t(id_pairs) * sizeof(int)));
       b->gather_slot = static_cast<int*>(alloc(size_t(id_pairs) * sizeof(int)));
     }
-    b->moe_guess = f(size_t(n.moe_experts) + size_t(H));
+    // The experts' scores moe_prefetch guesses from, then the mixed rows moe_guess_scores reads the first of.
+    b->moe_guess = f(size_t(n.moe_experts) + size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(H));
     const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
     const size_t gu_floats = size_t(R) * size_t(n.moe_topk) * gu_or_down;
     b->moe_gu = f(gu_floats);
@@ -2490,29 +2503,35 @@ MtpPart mtp_part(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
 }
 }  // namespace
 
-// The slots of the ring of the state table's cache i (KvBuf::swa_ring: a sliding-window layer, the target's or
-// DSpark's, and past 8 of option mtp_window's windows a DSpark Full layer and the MTP layer, with option mtp_ring): its
-// sink, the window its rows read and one prefill chunk or rollback span (window_ring_slots); 0 where that is not fewer
-// than the context's positions (a slot a position).  The cache's allocation and every checkpoint's copy of it
-// (checkpoint_slot_bytes) take this many.
-int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
+// The ring of the state table's cache i (KvBuf::swa_ring: a sliding-window layer, the target's or DSpark's, and past 8
+// of option mtp_window's windows a DSpark Full layer and the MTP layer, with option mtp_ring): the sink and the window
+// its rows read, and its slots, which hold them and one prefill chunk or rollback span (window_ring_slots); 0 slots
+// where that is not fewer than the context's positions (a slot a position).  The cache's allocation takes the slots,
+// every checkpoint's copy of it (checkpoint_slot_bytes) the sink and the window.
+struct SwaRing {
+  int slots = 0, sink = 0;
+  int64_t window = 0;
+};
+SwaRing swa_ring_of(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
   const KvSpec& k = m->states.kv[i];
   const auto& ko = m->opt.kernels;
   const bool long_ctx = ko.mtp_window > 0 && (long long)s->cap > 8ll * ko.mtp_window;
-  int64_t window = 0, sink = 0;
+  SwaRing r;
   if (const MtpPart mp = mtp_part(m, s, i); mp.on) {
-    if (!ko.mtp_ring) return 0;
-    window = mp.window;
-    sink = mp.sink;
+    if (!ko.mtp_ring) return r;
+    r.window = mp.window;
+    r.sink = mp.sink;
   } else if (k.window > 0) {
-    window = k.window;
+    r.window = k.window;
   } else if (m->drafters.has(DrafterKind::kDSpark) && k.draft && k.layers == 1 && long_ctx && ko.mtp_ring) {
     const auto& ds = block<DSparkBlock>(m, m->drafters.block_of(DrafterKind::kDSpark));
     for (int j = 0; j < ds.layers(); ++j)
-      if (block<DSparkLayer>(m, ds.first_layer + j).kv == int(i)) window = ko.mtp_window;
+      if (block<DSparkLayer>(m, ds.first_layer + j).kv == int(i)) r.window = ko.mtp_window;
   }
-  return window_ring_slots(window, sink, s->rows_cap, m->wide_rows, s->cap);
+  r.slots = window_ring_slots(r.window, r.sink, s->rows_cap, m->wide_rows, s->cap);
+  return r;
 }
+int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) { return swa_ring_of(m, s, i).slots; }
 
 // The ring a LIVE binding of the state table's cache i takes from the manifest (bind_kv.h paged_kv_slots: the slots the
 // record declares, the layout the walk maps for it), or -1 where swa_ring_slots' own ring stands: an OWNER session (its
@@ -2549,9 +2568,10 @@ std::vector<int> target_kv_visits(const flyx_bmodel* m) {
 }  // namespace
 
 // The bytes of a checkpoint's slot in host memory (ensure_checkpoint_slot lays it out): per gated delta net its
-// state and convolution window, per ring of slots its K and V (and their FP8 scales), per ShortConv its window, and
-// the hidden ring's row, each 256-byte aligned.  The pinned budget's split (alloc_state) and the dry sizing count
-// FLYX_CHECKPOINTS of them, which the checkpoints take as they are made.
+// state and convolution window, per ring of slots the K and V (and their FP8 scales) of its sink and window
+// (window_ring_keep_rows), per ShortConv its window, and the hidden ring's row, each 256-byte aligned.  The pinned
+// budget's split (alloc_state) and the dry sizing count FLYX_CHECKPOINTS of them, which the checkpoints take as they
+// are made.
 size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
   size_t n = 0;
   auto add = [&](size_t bytes, size_t copies = 1) { n = size_add(n, size_mul(copies, checkpoint_align(bytes))); };
@@ -2559,17 +2579,18 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
   int target_ord = 0;
   auto kv_part = [&](size_t i) {
     // A LIVE-bound window cache's ring is the manifest's slot count (alloc_state takes it, linear at or past the
-    // cap), so its checkpoint slot is sized by the same count; any other ring is swa_ring_slots' (live_manifest_ring).
-    int ring = swa_ring_slots(m, s, i);
+    // cap), so its checkpoint slot is sized by the same count; any other ring is swa_ring_of's (live_manifest_ring).
+    SwaRing ring = swa_ring_of(m, s, i);
     {
       const int v_idx = ckpt_kv_visit[i] >= 0 ? ckpt_kv_visit[i] : target_ord;
-      if (const int64_t slots = live_manifest_ring(m, s, i, v_idx); slots > 0) ring = slots < s->cap ? int(slots) : 0;
+      if (const int64_t slots = live_manifest_ring(m, s, i, v_idx); slots > 0)
+        ring.slots = slots < s->cap ? int(slots) : 0;
     }
     const int ord_i = m->states.kv[i].draft ? -1 : target_ord;
     if (!m->states.kv[i].draft) ++target_ord;
-    if (ring) {
+    if (ring.slots) {
       const KvSpec& k = m->states.kv[i];
-      const size_t heads = size_mul(ring, k.nkv);
+      const size_t heads = size_mul(window_ring_keep_rows(ring.slots, ring.sink, ring.window), k.nkv);
       add(size_mul(size_mul(heads, k.hd), k.fp8 ? 1 : sizeof(kv16)), 2);
       if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
     } else if (m->states.kv[i].sparse) {
@@ -2969,12 +2990,13 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     int positions = s->cap;
     // The MTP layer's cache at long contexts (mtp_part): its draft steps attend to its first sink positions and its
     // last window (and to every position through a copy, mtp.copy), which a ring of slots holds as a sliding-window
-    // layer's does: copied with every checkpoint, since later positions overwrite the window a restore, a snapshot or
-    // a rewind goes back to.
+    // layer's does: its sink and window copied with every checkpoint, since later positions overwrite the window a
+    // restore, a snapshot or a rewind goes back to.
     const MtpPart mtp = mtp_part(m, s, s->kv.size());
     if (mtp.on) {
       b.window = mtp.window;
       b.sink = mtp.sink;
+      b.lags = true;
       if (const int ring = swa_ring_slots(m, s, s->kv.size())) {  // option mtp_ring, and fewer slots than positions
         b.swa_ring = true;
         b.ring = positions = ring;
@@ -3042,7 +3064,13 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
     }
     if (b.swa_ring) {
-      const int win = b.window > 0 ? b.window : k.window;
+      const int win = ring_window(b, k);
+      // A checkpoint copies this ring's sink and window later (flyx_seq::ckp_late), while the launches after it
+      // write its other slots: window_ring_room rows.  Not the MTP layer's, whose draft steps write inside that window.
+      if (!b.lags) {
+        const int room = window_ring_room(b.ring, b.sink, win);
+        s->ckp_room = s->ckp_room < 0 ? room : std::min(s->ckp_room, room);
+      }
       s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, b.ring - win - b.sink));
       // A temporary plan's passes (a prefill loan's) run as one only as far as the ring holds past the window.
       if (attn_window_ring(m, int(s->kv.size())))
@@ -3726,6 +3754,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       create_side(&s->expert_side);
       CK(create_event_flags(&s->expert_read, cudaEventDisableTiming));
     }
+    // A group's weights asked of L2 ahead, where the GPU's table or the options name the blocks to ask from.
+    if (m->need.round_q8 && m->opt.kernels.ahead_blocks > 0 && sm90_or_newer()) create_side(&s->ahead_side);
     if (paged_gather_bytes(m, 1) > 0) {
       create_side(&s->gather_side);
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
@@ -3809,6 +3839,9 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
   s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
+  // The rows `logits` holds of a round's head: a round's 16 (or a block drafter's rows), or a wide round's where the
+  // head scores them at once (flyx_bmodel::head_once_rows).
+  const int logit_rows = std::max(head_rows, m->head_once_rows);
   const int logit_cols = std::max(V, m->drafters.any() ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;
   s->argv = s->alloc<float>(size_t(head_rows) * chunks);
@@ -3823,7 +3856,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   //      when strata.lse is present because attention_strata reads strata.lse and own.part concurrently)
   //   4. MoE gather: own.gathered (live only inside moe_layer / gathered_experts during R > 1 rounds)
   auto align256 = [](size_t bytes) { return checkpoint_align(bytes); };
-  const size_t logits_b = align256(size_t(head_rows) * logit_cols * sizeof(float));
+  const size_t logits_b = align256(size_t(logit_rows) * logit_cols * sizeof(float));
   const size_t cz_b = align256(size_t(head_rows) * V * sizeof(float));
   const size_t ci_b = align256(size_t(head_rows) * V * sizeof(int));
   const size_t head_b = logits_b + cz_b + ci_b;
@@ -3972,7 +4005,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   // Tree rounds and relaxed acceptance (runner.cpp), last: the buffers above keep the addresses they have without them.
   s->tree = s->alloc<TreeRows>(1);
   s->tree_kv = s->alloc<KvRows>(std::max<size_t>(m->states.kv.size(), 1));
-  s->accept_stats = s->alloc<float>(3 * size_t(R));  // a wide round's every row (its head 16 rows at a time)
+  s->accept_stats = s->alloc<float>(3 * size_t(R));  // a wide round's every row (its choice 16 rows at a time)
   if (R > FLYX_MAX_ROWS) s->child_z = s->alloc<float>(FLYX_MAX_WIDE_ROWS);
   s->draft_prob = s->alloc<float>(FLYX_MAX_ROWS);
   s->draft_margin = s->alloc<float>(FLYX_MAX_ROWS);
@@ -4041,10 +4074,16 @@ void seq_free(flyx_seq* s) {
                          "held of its room's %.2f\n", (unsigned long long)s->graph_stats.from_graph,
                  (unsigned long long)s->graph_stats.without_graph, (unsigned long long)s->graph_stats.captured,
                  double(s->graph_held) / 1048576.0, graph_room(*s) / 1048576.0);
-  // The graphs of batch rounds it ran in hold its buffers: they go first, once the batch's stream is done.
+  // The graphs of batch rounds it ran in hold its buffers: they go first, once the batch's stream is done.  The wait
+  // for the batch's seq_sides is here too, under the batch's mutex (drain_seq_sides) and not under prefill_mu: a
+  // round takes graph_mu under the batch's mutex (target_class, make_batch_room), and seq_size's count of the round
+  // graphs takes prefill_mu under graph_mu.  What the wait throws is rethrown where the session's pages are retired
+  // below, and let go where the session has none to retire.
+  std::exception_ptr sides_failed;
   if (s && s->m && s->m->batch) {
     BatchRounds& B = *s->m->batch;
     std::lock_guard<std::mutex> lock(B.mu);
+    if (B.last_lead == s) B.last_lead = nullptr;  // (its logits held the last batch round's rows)
     bool synced = false;
     for (auto it = B.graphs.begin(); it != B.graphs.end();) {
       bool uses = false;
@@ -4064,6 +4103,12 @@ void seq_free(flyx_seq* s) {
         }
       it = uses ? B.hits.erase(it) : std::next(it);
     }
+    try {
+      B.drain_seq_sides();
+    } catch (const std::exception&) {
+      (void)cudaGetLastError();  // what CK left as the runtime's last error, as for the QSA caches above
+      sides_failed = std::current_exception();
+    }
   }
   if (s && s->m && !s->capture_only) {
     flyx_bmodel* const bm = s->m;
@@ -4075,8 +4120,9 @@ void seq_free(flyx_seq* s) {
     }
     if (bm->paged && (s->session_id || s->binds_paged_slots() || !s->demand_bufs.empty())) {
       try {
-        for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->gather_side.st,
-                                s->qsa_side.st, s->qsa_stage_side.st, s->ple_prefetch.side()})
+        if (sides_failed) std::rethrow_exception(sides_failed);
+        for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->ahead_side.st,
+                                s->gather_side.st, s->qsa_side.st, s->qsa_stage_side.st, s->ple_prefetch.side()})
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);
@@ -4125,6 +4171,45 @@ void alloc_batch(flyx_bmodel* m) {
     B->dflash.cand = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * d->sel_topk * sizeof(int)));
     B->dflash.unary = af(size_t(FLYX_MAX_ROWS) * d->sel_topk);
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
+  }
+  B->stack = shared_stack(m);
+  // A stack of relative-position attention: the tables its sequences' kernels find their rows' sequence in
+  // (regions/batch_rel.cpp seq_tables), a table a ShortConv state, which holds the K/V cache of the one attention
+  // block whose visit the state is (rel_model).
+  if (B->stack == &kRelStack) {
+    // The rounds' rows lie in their lead sequence's buffers and logits: FLYX_MAX_ROWS in all.
+    B->seq_entries = m->states.sconv.size() * size_t(FLYX_MAX_ROWS);
+    B->seq_dev = m->alloc<RelSeq>(B->seq_entries);
+    B->seq_host = m->host_pinned<RelSeq>(B->seq_entries * BatchRounds::kSeqSlots);
+    for (cudaEvent_t& e : B->seq_ev) CK(create_event_flags(&e, cudaEventDisableTiming));
+    // DSpark beside that stack, whose rounds' drafting sequences draft as one group (regions/batch_rel.cpp
+    // rel_draft): the block rows of a round's drafting sequences, and a row a sequence.
+    for (const Block& blk : m->blocks)
+      if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
+        BatchDSpark& d = B->dspark;
+        const size_t S = size_t(FLYX_MAX_ROWS / 2), R = size_t(FLYX_MAX_ROWS);
+        const size_t Rk = size_t(ds->markov_rank), DH = size_t(ds->hidden);
+        auto af = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
+        d.ld_proj = std::max((ds->nh + 2 * ds->nkv) * ds->hd, 2 * ds->inter);
+        d.ld_act = std::max(ds->nh * ds->hd, ds->inter);
+        d.x = af(R * DH);
+        d.h = af(R * DH);
+        d.proj = af(R * size_t(d.ld_proj));
+        d.act = af(R * size_t(d.ld_act));
+        d.q = af(R * size_t(ds->nh) * ds->hd);
+        d.hn = af(R * DH);
+        d.part = af(attention_partial_floats(FLYX_MAX_ROWS, ds->nh, ds->hd, std::min(kRoundSplits, kAttnCoresSplits)));
+        d.tok = static_cast<int*>(alloc(S * sizeof(int)));
+        d.emb = af(S * size_t(block<EmbedBlock>(m, ds->embed).hidden));
+        d.prev = static_cast<int*>(alloc(S * sizeof(int)));
+        d.state = af(S * Rk);
+        d.joint = af(S * (2 * Rk + 2 * DH));
+        d.jout = af(S * 3 * Rk);
+        d.markov = af(S * Rk);
+        d.bias = af(S * size_t(kDraftCandCap));
+        d.w1 = af(S * Rk);
+        break;
+      }
   }
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
