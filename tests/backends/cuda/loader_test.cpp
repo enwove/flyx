@@ -3508,6 +3508,84 @@ void packed_drafter(bool compact) {
   require(std::string(held_precision({&lin})) == (compact ? "nvfp4" : "q8"), "a drafter's precision as it is held");
 }
 
+// An untied head of NVFP4 rows binds as the file's planes (HeadBlock::wn, no bf16 copy): the head_weights object
+// measures the planes' bytes (probe_packed_weight_bytes' measure-only bind), its draft logits read the same planes, its
+// 1-bit copy is made from them, and its fixups move both when the object moves.  A tied head, or a clustered assistant
+// head (its pick gathers bf16 rows), keeps its bf16 rows.
+void native_nvfp4_head() {
+  constexpr int V = 1100, K = 128;  // past kDraftPickFloats tokens; two GGML NVFP4 blocks a row
+  std::vector<uint8_t> file(size_t(V) * (K / 64) * 36);
+  flyx_tensor_view head_view{"output.weight", FLYX_DT_GGML_NVFP4, 2, {V, K}, file.data(), file.size()};
+  flyx_tensor_view table_view{"token_embd.weight", FLYX_DT_BF16, 2, {V, K}, nullptr, size_t(V) * K * 2};
+  flyx_weight weights[2] = {{&head_view}, {&table_view}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_HEAD;
+  blocks[0].head.hidden = K;
+  blocks[0].head.vocab = V;
+  blocks[0].head.w = 0;
+  blocks[0].head.norm.w = -1;
+  blocks[1].kind = FLYX_BLOCK_EMBED;
+  blocks[1].embed.table = 1;
+  blocks[1].embed.norm.w = -1;
+  flyx_model_desc desc{};
+  desc.n_weights = 2;
+  desc.weights = weights;
+  desc.n_blocks = 2;
+  desc.blocks = blocks;
+  desc.hidden = K;
+  desc.vocab = V;
+  BackendOptions options;
+  flyx_bmodel m(options);
+  m.hidden = K;
+  auto bind_head = [&](size_t* bytes) {
+    WeightLoader loader(&m, desc);
+    SlabSink sink{};
+    sink.measure_only = true;
+    m.slab_sink = &sink;
+    Block b = bind_single_block(loader, desc, 0, StateMap{}, DraftQuants{}, DraftQuant::kNone, false, nullptr, nullptr,
+                                -1, nullptr);
+    m.slab_sink = nullptr;
+    *bytes = sink.cursor;
+    return b;
+  };
+  auto align = [](size_t v) { return (v + 255) & ~size_t(255); };
+  const size_t planes = align(align(size_t(V) * K / 2) + size_t(V) * K / 16) + size_t(V) * sizeof(float);
+  const size_t widened = size_t(V) * K * sizeof(uint16_t);
+
+  size_t bytes = 0;
+  Block b = bind_head(&bytes);
+  HeadBlock& h = std::get<HeadBlock>(b);
+  require(!h.w && !h.wb.data && h.wn.q && h.wn.s && h.wn.rs && !h.wn.packed() && !h.wn.w,
+          "an untied NVFP4 head binds as its planes, no bf16 copy");
+  require(h.draft.q == h.wn.q && h.draft.s == h.wn.s && h.draft.rs == h.wn.rs, "its draft logits read the same planes");
+  require(bytes == planes && bytes < widened / 3, "the head object measures the planes' bytes, not bf16's");
+  require(want_sign_head(h, options), "its 1-bit copy is made from the planes");
+  std::vector<PagedFixup> fixups;
+  const auto* base = reinterpret_cast<const uint8_t*>(h.wn.q);  // the measure's first carve
+  collect_block_slab_fixups(b, base, bytes, &fixups);
+  std::vector<uint8_t> moved(bytes);
+  for (const PagedFixup& f : fixups) f.set(moved.data() + f.offset);
+  const size_t s_at = align(size_t(V) * K / 2), rs_at = align(s_at + size_t(V) * K / 16);
+  require(fixups.size() == 6 && h.wn.q == moved.data() && h.wn.s == moved.data() + s_at &&
+              reinterpret_cast<uint8_t*>(h.wn.rs) == moved.data() + rs_at && h.draft.q == h.wn.q &&
+              h.draft.s == h.wn.s && h.draft.rs == h.wn.rs,
+          "a moved head object moves the planes the head and its drafts read");
+
+  blocks[1].embed.table = 0;  // tied: the embedding's table
+  h = std::get<HeadBlock>(bind_head(&bytes));
+  require(h.w && !h.wn.q && !h.draft.q && bytes == widened, "a tied NVFP4 head keeps its bf16 rows");
+  blocks[1].embed.table = 1;
+
+  blocks[2].kind = FLYX_BLOCK_KV_SHARED_MTP;  // a clustered assistant head
+  blocks[2].kv_shared_mtp.head = 0;
+  blocks[2].kv_shared_mtp.target_head = 0;
+  blocks[2].kv_shared_mtp.centroids = 1;
+  blocks[2].kv_shared_mtp.n_centroids = 16;
+  desc.n_blocks = 3;
+  h = std::get<HeadBlock>(bind_head(&bytes));
+  require(h.w && !h.wn.q && bytes == widened, "a clustered assistant head keeps its bf16 rows");
+}
+
 void held_labels() {
   Lin dense, fp4, q8, q4k, unbound;
   dense.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
@@ -5514,6 +5592,7 @@ int main(int argc, char** argv) {
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
     packed_drafter(true);
+    native_nvfp4_head();
     held_labels();
     env_aliases();
     plan_facts_static_key_and_cache();

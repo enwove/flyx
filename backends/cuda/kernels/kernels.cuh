@@ -789,6 +789,18 @@ void make_sign_head_rows(const float* W, int n0, int n, int K, SignHead* h, cuda
 void draft_pick_blocks(const float* x, int ldx, const SignHead& h, const BlockMat& W, int V, int K, int rows, int k,
                        int* idx, float* val, float* rough, const Launch& L, bool exact_1row = false,
                        float* prob = nullptr, float* margin = nullptr);
+// The same for an NVFP4 head (Q [V][K / 2], S [V][K / 16], RS [V], as gemm_fp4 reads it; K % 64 == 0): a row's
+// values as float32 are e2m1 x e4m3 (exact) times its row scale, rounded once (embed_fp4: x[r] = W[tokens[r]], a
+// thread per 16 values), its 1-bit copy made from those rows (make_sign_head_rows), and the candidates of every row
+// scored from the packed rows in one launch (dots_fp4: out[r ld + c] = W[idx[r ld + c]] . x[r] for c < count[r ld],
+// a warp a dot, lane l the 16-value groups l, l + 32, .. in order, then a fixed tree; ldx % 4 == 0 and x on 16 bytes).
+void embed_fp4(const int* tokens, const uint8_t* Q, const uint8_t* S, const float* RS, int K, float* x, int rows,
+               cudaStream_t st);
+void dots_fp4(const uint8_t* Q, const uint8_t* S, const float* RS, int K, const int* idx, const int* count, float* out,
+              size_t ld, int cap, const float* x, int ldx, int rows, cudaStream_t st, const Launch* L = nullptr);
+void draft_pick_fp4(const float* x, int ldx, const SignHead& h, const uint8_t* Q, const uint8_t* S, const float* RS,
+                    int V, int K, int rows, int k, int* idx, float* val, float* rough, const Launch& L,
+                    bool exact_1row = false, float* prob = nullptr, float* margin = nullptr);
 // Tests: decode n words of 8 e2m1 codes into 4 bf16x2 each.
 void fp4_decode_test(const uint32_t* in, uint32_t* out, int n, cudaStream_t st);
 

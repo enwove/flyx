@@ -2161,7 +2161,7 @@ int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_opt
 // loader/weights.cpp
 bool want_sign_head(const HeadBlock& h, const BackendOptions& o);
 bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N, int K, uint32_t* dst_bits,
-                          bf16* dst_scales, bool to_device, const char* what);
+                          bf16* dst_scales, bool to_device, const char* what, const Lin* fp4 = nullptr);
 
 // regions/linear.cpp (gemm and gemm_presplit above)
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L);
