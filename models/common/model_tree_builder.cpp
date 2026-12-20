@@ -251,7 +251,6 @@ UnfoldedTree unfold_model_tree(const ModuleNode& tree) {
     uv.visit = int(out.visits.size());
     uv.physical_layer = layer.physical_layer;
     uv.pass = pass;
-    uv.is_loop_body = in_loop;
     uv.is_loop_prelude = is_prelude_entry;
     uv.is_loop_next = is_next_entry;
     uv.layer_node = &layer;
