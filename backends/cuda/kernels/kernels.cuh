@@ -220,10 +220,10 @@ struct KernelOptions {
   bool attn_round_lean = true; // a round's relative attention at head dim 128, three query heads a KV head and
                               // relative dim 16 (k_rel_round_gqa): the key loop without a test a key, two keys'
                               // logits summed abreast, the cache's slots stepped from key to key.  Same bits
-  int attn_round_ctas = 0;    // ... the blocks a row's splits of one KV head are dealt over, 1 to the splits (48); 0:
-                              // by the row's kind, the launch's rows and the blocks the GPU runs at once
-                              // (rel_round_ctas).  Same bits.  The op and e2e tests set both to hold every form of
-                              // the kernel to the bits of the loop with its tests and a block a split
+  int attn_round_ctas = 0;    // ... the blocks a row's splits of one KV head are dealt over, 1 to the splits
+                              // (kAttnRelMaxSplits); 0: by the row's kind, the launch's rows and the blocks the GPU
+                              // runs at once (rel_round_ctas).  Same bits.  The op and e2e tests set both to hold
+                              // every form of the kernel to the bits of the loop with its tests and a block a split
   int attn_round_far = 0;     // ... a row of a layer without a sliding window takes its key tiles of 32 keys that lie
                               // wholly beyond the bias extent on binary16 tensor cores (k_rel_round_far) where they
                               // number this many or more (the row's own position decides), and the float32 kernel
@@ -2801,8 +2801,11 @@ struct RelWindow {
 // from which the second launch pays on that GPU, its own table's; 0: no pass does).  A group of 16 rows without far
 // keys takes no part in it.
 bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int window);
+// k_rel_round_gqa's split cap, fixed whatever the GPU and the rows of a launch (up to 2 splits/lane in
+// rel_round_output): identical reduction order across GPUs and across plain vs speculative rounds (Gate 4).
+constexpr int kAttnRelMaxSplits = 48;
 // The splits of a round's partials with which rel_attention's kernel at head dim 128 has room for a row's far key
-// tiles (option attn_round_far): its 48 near splits and the 16 far ones after them.
+// tiles (option attn_round_far): its kAttnRelMaxSplits near splits and the 16 far ones after them.
 constexpr int kRelRoundPartSplits = 64;
 static_assert(kRoundSplits >= kRelRoundPartSplits, "a round's partials hold rel_attention's far partials too");
 // Causal relative-position-bias attention with per-query sink, virtual 0 sink, optional sliding window & ring KV,
@@ -2811,8 +2814,9 @@ static_assert(kRoundSplits >= kRelRoundPartSplits, "a round's partials hold rel_
 // in 8 bits where the output projection reads them, a warp a group of 32 within a head, not as bf16 parts.
 // `partial` holds attention_partial_floats(rows, nh, hd, splits) floats.  A round's launch at head dim 128, three
 // query heads a KV head and relative dim 16 over a cache of a slot a position takes a row's far key tiles on tensor
-// cores (option attn_round_far) only with kRelRoundPartSplits splits or more: the far partials follow the 48 near
-// ones there.  With fewer splits every key of such a row goes to the float32 kernel: other bits for that row.
+// cores (option attn_round_far) only with kRelRoundPartSplits splits or more: the far partials follow the
+// kAttnRelMaxSplits near ones there.  With fewer splits every key of such a row goes to the float32 kernel: other
+// bits for that row.
 void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
                    const float* gate, int ld_gate, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
                    int rows, const DevParams* P, float* out, int ld_out, float* partial, int splits, const Launch& L,

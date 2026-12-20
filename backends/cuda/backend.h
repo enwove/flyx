@@ -751,10 +751,10 @@ struct DraftGroups {
 // share of what it takes in each one's graph_held; a graph of a round's rows alone (BatchKey::rows) by the lead
 // sequence, the rows and the target, in the lead's room.
 struct BatchRounds {
-  // LRU cap on cached batch graphs: a graph of the rows alone for every count of rows a round takes
-  // (FLYX_MAX_WIDE_ROWS) of eight leads.  The sequences' rooms bound what the graphs hold; the cap only keeps their
-  // number finite, and a graph it drops costs a wait for the batch stream (drop_batch_graph).
-  static constexpr size_t kMaxGraphs = 8 * FLYX_MAX_WIDE_ROWS;
+  // LRU cap on cached batch graphs (a graph of the rows alone keyed by a lead, a count of rows up to FLYX_MAX_ROWS
+  // and a target; a whole round's by its sequences and plans).  The sequences' rooms bound what the graphs hold; the
+  // cap only keeps their number finite, and a graph it drops costs a wait for the batch stream (drop_batch_graph).
+  static constexpr size_t kMaxGraphs = 512;
   static constexpr uint32_t kGraphWarmHits = 8;   // capture only once a batch combo repeats (avoids capture stalls)
   // ... a graph of the rows alone at its key's second launch: its key is a lead and a count of rows, which come again
   // for as long as that sequence leads rounds, whichever sequences the rows are and however they divide them (the
@@ -1452,11 +1452,9 @@ struct flyx_seq {
   std::atomic<bool> ple_failed{false};
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.  A
-  // round of several sequences that failed with work of it out (launch_batch) leaves its sequences the same way; no
-  // round is launched on such a sequence (validate_round) and no row of its logits is read (read_logits) before one
-  // of those recovers it.  A prompt pass or replay_head on such a sequence is the caller's error: neither is refused
-  // (after a failed PLE read both are: check_ple_io), and the device's position, round and seq_no may be ahead of
-  // the host's.
+  // round of several sequences that failed with work of it out (launch_batch) leaves its sequences the same way: no
+  // round, prompt pass or head replay runs on such a sequence and no row of its logits is read (refuse_unknown_state)
+  // before one of those recovers it, as the device's position, round and seq_no may be ahead of the host's.
   bool unread_dropped = false;
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
   // A batch member's round that failed after another member's went out (launch_serial_batch), or a round of several

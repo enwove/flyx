@@ -5806,9 +5806,6 @@ bool launch_rel_gqa(const float* q, const float* r, KvRef kv, const float* rel_b
   });
 }
 
-// k_rel_round_gqa's split cap, fixed whatever the GPU and the rows of a launch (up to 2 splits/lane in
-// rel_round_output): identical reduction order across GPUs and across plain vs speculative rounds (Gate 4).
-constexpr int kAttnRelMaxSplits = 48;
 static_assert(kAttnRelMaxSplits <= 48 && kRelRoundFarSplits <= 16,
               "rel_round_output: the lanes 16..31 have no near split lane + 32 and own a far split each");
 static_assert(kAttnRelMaxSplits + kRelRoundFarSplits == kRelRoundPartSplits,

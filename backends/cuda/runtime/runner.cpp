@@ -652,6 +652,17 @@ void check_ple_io(flyx_seq* s) {
   if (drain_failed_ple(s, sync_stream)) throw std::runtime_error("PLE packed row read failed");
 }
 
+// A sequence whose state past the host's position is unknown (flyx_seq::unread_dropped: a round of several sequences
+// that failed with work of it out, or rounds a failed call left unread): no round, prompt pass or head replay runs
+// on it and no row of its logits is read before a rewind, a restore or a snapshot load recovers it.  The refusal
+// names the failure where the sequence's read has yet to report it (flyx_seq::failed_launch).
+static int refuse_unknown_state(flyx_seq* s, const char* what) {
+  if (!s->unread_dropped) return 0;
+  return fail(std::string(what) + ": a failed round left the sequence's state unknown" +
+              (s->failed_launch.empty() ? std::string() : " (" + s->failed_launch + ")") +
+              ": a rewind to zero, a restore or a snapshot load recovers it");
+}
+
 // recover (rewind, restore, a whole snapshot's load): what a failed call left behind is dropped.  Rounds no one read
 // are waited for, so that an error of the device's that ended them is this call's error (sync_stream throws it, and
 // fail_exception tells a failed context), then dropped; the state is then unknown past the host's position
@@ -730,6 +741,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   if (in->n_embeds < 0 || in->n_embeds > n) return fail("prefill_ex: n_embeds out of range");
   if (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)) return fail("prefill_ex: missing embeds or embed_rows");
   if (in->return_to_decode != 0 && in->return_to_decode != 1) return fail("prefill_ex: return_to_decode is not 0 or 1");
+  if (const int rc = refuse_unknown_state(s, "prefill")) return rc;
   return guarded([&] {
     check_idle(s, false, /*keep_late=*/true);  // also guarantees the staging buffer is free
     late_before(s, n, false);  // a checkpoint's rings this pass's rows would reach, ahead of it
@@ -2282,13 +2294,7 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
                   std::to_string(active_phase) + " (expected phase 1 decode plan)");
     }
   }
-  // A round with other sequences that failed with work of it out (launch_batch), or rounds a failed call left unread:
-  // no round runs on what they left before a rewind, a restore or a snapshot load recovers the state.  (A round
-  // launched before the failed one is read names that failure here, where its read would.)
-  if (s->unread_dropped)
-    return fail("launch: a failed round left the sequence's state unknown" +
-                (s->failed_launch.empty() ? std::string() : " (" + s->failed_launch + ")") +
-                ": a rewind to zero, a restore or a snapshot load recovers it");
+  if (const int rc = refuse_unknown_state(s, "launch")) return rc;
   const int rows = p->width + 1;
   // A wide round's strata attention goes 16 rows at a time as a chain's rows (shift_params): a tree's rows past 16
   // read every position exactly.
@@ -3010,9 +3016,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
 // round's lead's, may hold rows of the round that is in no sequence's accounts.
 int read_logits(flyx_seq* s, int32_t row, float* out) {
   if (!s) return no_sequence("logits");
-  if (s->unread_dropped)
-    return fail("logits: a failed round left the sequence's state unknown: a rewind to zero, a restore or a snapshot "
-                "load recovers it");
+  if (const int rc = refuse_unknown_state(s, "logits")) return rc;
   if (row < 0 || row >= FLYX_MAX_ROWS) return fail("logits: row out of range");
   return guarded([&] {
     sync_stream(s);
@@ -4022,13 +4026,14 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
 int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
   if (!s) return no_sequence("replay_head");
   if (!sample) {
-    if (s->ple_failed.load(std::memory_order_acquire)) return 0;
+    if (s->state_unknown()) return 0;
     return s->head_pos > 0 ? s->head_pos : 0;
   }
   std::shared_lock residency(s->m->residency_mu);
   if (s->m->residency_failed) return fail("replay_head: unusable weight residency");
   s->m->residency_barrier.store(nullptr);
   if (!p || p->phase != FLYX_PHASE_PREFILL) return fail("replay_head: not a prefill plan");
+  if (const int rc = refuse_unknown_state(s, "replay_head")) return rc;
   return guarded([&] {
     check_idle(s);
     if (s->head_pos <= 0 || s->head_pos != s->position || !s->head_h) return 1;

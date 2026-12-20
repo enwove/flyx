@@ -955,7 +955,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
       kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
-      kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, 48),
+      kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, kAttnRelMaxSplits),
       table_whole_opt("attn_round_far", &KernelOptions::attn_round_far, &BackendOptions::attn_round_far_given),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
       // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
@@ -1027,7 +1027,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_whole_opt("guess", &KernelOptions::guess, 0, 15),
       table_whole_opt("guess_k", &KernelOptions::guess_k, &BackendOptions::guess_k_given),
       kernel_whole_opt("prefetch", &KernelOptions::prefetch, 0, 15),
-      table_whole_opt("prefetch_k", &KernelOptions::prefetch_k, &BackendOptions::prefetch_k_given, 0, 256),
+      table_whole_opt("prefetch_k", &KernelOptions::prefetch_k, &BackendOptions::prefetch_k_given),
       table_whole_opt("round_wide", &KernelOptions::round_wide, &BackendOptions::round_wide_given, 0, INT_MAX,
                       round_wide_takes),
       kernel_flag_opt("side_loop_msg", &KernelOptions::side_loop_msg),
