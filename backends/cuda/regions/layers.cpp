@@ -1895,10 +1895,17 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;
   }
+  // A prompt pass of more rows than the cache's sliding-window ring holds past its window (a temporary plan's) writes
+  // and attends through the plan's pass ring: the window before it copied in, the rows the ring keeps copied back
+  // after the attention (window_pass_ring).  A block reading another's K/V reads its source's pass ring as it does
+  // the source's cache.
+  const KvRef pass_ring = ps.round || tree ? KvRef{} : window_pass_ring(s, rv.b, a.kv, R);
+  const bool through_pass_ring = pass_ring.k != nullptr;
   // A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B) preps q alone, over what its source layer wrote
   // this pass: no K/V heads and no cache to write (the bind gives it no k norm, bias or v norm either)
-  KvRef kv = a.kv_shared ? KvRef{} : kb.ref();
-  const bool use_stage = !a.kv_shared && !tree && stage_strata(ps, kb, nkv, kv);
+  KvRef kv = a.kv_shared ? KvRef{} : through_pass_ring ? pass_ring : kb.ref();
+  if (through_pass_ring && !a.kv_shared) window_pass_ring_begin(s, a.kv, pass_ring, R, st);
+  const bool use_stage = !a.kv_shared && !tree && !through_pass_ring && stage_strata(ps, kb, nkv, kv);
   // A QSA layer's K/V in host memory: the positions before a pass are there before its rows take their ring cells
   // (a round's rows before a prompt pass among them); a prompt pass's rows, final once written, go there after, by
   // copies on the session's copy stream (beside the pass's work; joined when the pass ends, prefill_ex).  With
@@ -2075,7 +2082,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       // pass past them, where they are (0074).
       const bool direct = s->reads_direct(kb, R, ps.round);
       if (!direct) s->stage_before(kb, 0, R, st);
-      const KvRef kv = direct ? kb.ref() : kb.staged();
+      const KvRef kv = through_pass_ring ? pass_ring : direct ? kb.ref() : kb.staged();
       const float scale = a.scale;
       const float* gate = a.gate ? rv.b.proj + nh * hd : nullptr;
       float* out = split ? nullptr : rv.b.act;
@@ -2103,6 +2110,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       if (!direct) s->stage_after(kb, st);
     }
   }
+  if (through_pass_ring && !a.kv_shared) window_pass_ring_end(s, a.kv, pass_ring, R, st);
   // A round reads the low-bit copy, a few positions the cache; about the switch, its rows replace
   // exact attention's at the switch and past it.
   if (ps.reads_copy(kb)) {
@@ -5494,13 +5502,20 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
   const PagedRowState* paged =
       !ps.round && ps.res && ps.res->paged_rows && !ps.res->paged_rows->tap_ptrs.empty() ? ps.res->paged_rows : nullptr;
   // The pass's rows the context runs on, [first, R): a paged tap window's (the taps hold none before it), and of a
-  // prefill past its ring the last ring rows alone -- every earlier row's slot (pos % ring) a later row of the same
-  // pass overwrites, and each row's K and V its own taps' alone, so the ring holds the same bits either way.
+  // prefill past its ring the last ring rows of the whole pass alone (op_sizing::ring_context_rows; of a layer-major
+  // sub-pass, those of its enclosing pass in it) -- every earlier row's slot (pos % ring) a later row of the same pass
+  // overwrites, and each row's K and V its own taps' alone, so the ring holds the same bits either way.  The rows
+  // node_rows priced this node's step and carve for (regions/plan.cpp), as the manifest's drafter_context step.
   int first = paged ? paged->tap_skip_rows : 0;
   if (paged && (paged->tap_rows <= 0 || first + paged->tap_rows != R))
     throw std::logic_error("draft_context: a paged context step over rows its taps do not hold");
-  if (!ps.round && kv.ring > 0 && R - first > kv.ring) first = R - kv.ring;
+  if (!ps.round) {
+    const int pass_rows = ps.enclosing_rows > 0 ? ps.enclosing_rows : R;
+    const int at = ps.enclosing_rows > 0 ? int(s->position - ps.enclosing_position) : 0;  // the sub-pass's first row
+    first = std::max(first, pass_rows - interfaces::op_sizing::ring_context_rows(pass_rows, kv.ring) - at);
+  }
   const int n = R - first;
+  if (n <= 0) return;  // a sub-pass before the rows the ring keeps (node_runs_for_sub runs none)
   if (paged) {
     const auto taps = paged->taps_for_block(s->m->drafters.dflash_block());
     if (int(taps.size()) != b.n_taps) {

@@ -34,11 +34,7 @@ DSparkSpec parse_dspark_gguf(const ModelFile& file, const json& header, const Ta
   d.n_kv = cm.count("attention.head_count_kv");
   if (d.hidden != target.hidden || d.hidden > kMaxWidth || d.n_heads > kMaxHeads)
     throw std::runtime_error("invalid DSpark drafter dimensions");
-  if (!cm.has("attention.key_length") && d.hidden % d.n_heads)
-    throw std::runtime_error("DSpark GGUF hidden size is not a whole number of heads");
-  d.head_dim = cm.count_or("attention.key_length", d.hidden / d.n_heads);
-  if (cm.count_or("attention.value_length", d.head_dim) != d.head_dim)
-    throw std::runtime_error("DSpark GGUF attention key and value lengths differ");
+  d.head_dim = cm.head_dim(d.hidden, d.n_heads, "DSpark ");
   d.block = cm.count("block_size");
   d.theta = cm.real_or("rope.freq_base", 1000000.0);
   spec.eps = cm.real_or("attention.layer_norm_rms_epsilon", 1e-6);

@@ -411,7 +411,6 @@ class PagedRuntime {
   std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly at offset 0
   std::map<std::pair<int, size_t>, size_t> direct_span_held_end_;  // (object id, base offset) -> mapped end held directly
   const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for
-  uint64_t peak_bytes_ = 0;
   size_t simulated_peak_dev_bytes_ = 0;
   size_t reserved_host_pool_bytes_ = 0;
   size_t observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();

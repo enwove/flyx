@@ -27,6 +27,7 @@
 #include "models/inkling2/manifest.h"
 #include "models/inkling2/model_tree.h"
 #include "models/vision/preprocess.h"
+#include "models/vision/vit_layer.h"
 
 namespace flyx::models::inkling2 {
 namespace {
@@ -320,13 +321,7 @@ void Inkling2::build_vision(const ModelFile& file, const Config& c, int companio
   if (token < 0 || token >= c.vocab_unpadded)
     throw std::runtime_error("inkling2v requires its image placeholder in the target vocabulary");
   vision::Inkling2VisionParams params{P, M, D, token, {}, {}};
-  if (meta.at("vision.image_mean").size() != 3 || meta.at("vision.image_std").size() != 3)
-    throw std::runtime_error("inkling2v requires three RGB normalization components");
-  params.mean = meta.at("vision.image_mean").get<std::array<float, 3>>();
-  params.std = meta.at("vision.image_std").get<std::array<float, 3>>();
-  for (int i = 0; i < 3; ++i)
-    if (!std::isfinite(params.mean[i]) || !std::isfinite(params.std[i]) || !(params.std[i] > 0))
-      throw std::runtime_error("invalid inkling2v image normalization");
+  vision::read_rgb_normalization(meta, "inkling2v", &params.mean, &params.std);
   const double eps = meta.real_or("vision.attention.layer_norm_epsilon", 1e-5);
   auto name = [&](const std::string& n) { return ModelFile::companion_name(companion, n); };
   auto weight = [&](const std::string& n, std::vector<int64_t> dims) {
@@ -354,45 +349,10 @@ void Inkling2::build_vision(const ModelFile& file, const Config& c, int companio
   s.merge_size = M;
   s.pre_norm = norm("v.pre_ln");
   run(stem);
-  for (int layer = 0; layer < layers; ++layer) {
-    const auto prefix = "v.blk." + std::to_string(layer) + ".";
-    flyx_block attn{};
-    attn.kind = FLYX_BLOCK_VIT_ATTN;
-    auto& a = attn.vit_attn;
-    a.hidden = H;
-    a.n_heads = heads;
-    a.head_dim = H / heads;
-    a.norm = norm(prefix + "ln1");
-    a.q_norm = a.k_norm = no_norm;
-    a.rope_mode = FLYX_VROPE_PAIRWISE_WH;
-    a.merge_size = M;
-    a.theta = 10000;
-    a.qkv = a.qkv_b = -1;
-    a.q = weight(prefix + "attn_q.weight", {H, H});
-    a.k = weight(prefix + "attn_k.weight", {H, H});
-    a.v = weight(prefix + "attn_v.weight", {H, H});
-    a.q_b = weight(prefix + "attn_q.bias", {H});
-    a.k_b = weight(prefix + "attn_k.bias", {H});
-    a.v_b = weight(prefix + "attn_v.bias", {H});
-    a.o = weight(prefix + "attn_out.weight", {H, H});
-    a.o_b = weight(prefix + "attn_out.bias", {H});
-    a.layer_scale = weight(prefix + "ls1.weight", {H});
-    run(attn);
-    flyx_block mlp{};
-    mlp.kind = FLYX_BLOCK_VIT_MLP;
-    auto& f = mlp.vit_mlp;
-    f.hidden = H;
-    f.inter = I;
-    f.norm = norm(prefix + "ln2");
-    f.act = FLYX_VACT_GELU;
-    f.gate = f.gate_b = -1;
-    f.fc1 = weight(prefix + "ffn_up.weight", {I, H});
-    f.fc1_b = weight(prefix + "ffn_up.bias", {I});
-    f.fc2 = weight(prefix + "ffn_down.weight", {H, I});
-    f.fc2_b = weight(prefix + "ffn_down.bias", {H});
-    f.layer_scale = weight(prefix + "ls2.weight", {H});
-    run(mlp);
-  }
+  const vision::VitLayerSpec layer{
+      .hidden = H, .heads = heads, .inter = I, .merge_size = M, .theta = 10000, .eps = eps, .layer_scale = true};
+  for (int l = 0; l < layers; ++l)
+    vision::add_vit_layer(tables_, name, "v.blk." + std::to_string(l) + ".", layer, &nodes);
   flyx_block merge{};
   merge.kind = FLYX_BLOCK_VISION_MERGE;
   auto& m = merge.vision_merge;

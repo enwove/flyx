@@ -10,8 +10,10 @@ from pathlib import Path
 import contextlib
 import io
 import json
+import shutil
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -202,13 +204,33 @@ def test_rewrite():
     assert body["max_tokens"] == 32000, "the recorded body is left as it was"
 
 
+@contextlib.contextmanager
+def scratch_dir():
+    """A temporary directory, removed once no process holds its files.  test_abba's servers are this interpreter, and
+    on Windows a venv's python.exe is a launcher that runs the interpreter as its child, in a job that ends the child as
+    the launcher ends: a moment after stop_server's wait on the launcher, the child still holds its server log, and an
+    immediate removal failed (WinError 32) one run in a few."""
+    tmp = tempfile.mkdtemp()
+    try:
+        yield Path(tmp)
+    finally:
+        for wait in (0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 4.0, None):
+            try:
+                shutil.rmtree(tmp)
+                break
+            except PermissionError:
+                if wait is None:
+                    raise
+                time.sleep(wait)
+
+
 if __name__ == "__main__":
     test_rewrite()
     test_digest_of_blocks()
-    with tempfile.TemporaryDirectory() as tmp:
-        test_replay(Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        test_compare(Path(tmp))
-    with tempfile.TemporaryDirectory() as tmp:
-        test_abba(Path(tmp))
+    with scratch_dir() as tmp:
+        test_replay(tmp)
+    with scratch_dir() as tmp:
+        test_compare(tmp)
+    with scratch_dir() as tmp:
+        test_abba(tmp)
     print("trace_replay_test: PASSED")

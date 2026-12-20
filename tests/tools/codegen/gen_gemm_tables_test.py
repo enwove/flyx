@@ -617,7 +617,7 @@ mt_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + MT_SHAPE})
 check(mt_t is not None, "a table with a rule of 17..64 rows generates", err)
 if plain_t and mt_t:
     reach = lambda t: [l for l in t.split("\n")
-                       if l.startswith("inline constexpr unsigned kReach") and "Bf16Mt" not in l]
+                       if re.match(r"inline constexpr unsigned (long long )?kReach", l) and "Bf16Mt" not in l]
     check(reach(mt_t) == reach(plain_t), "its rule reaches no 1..16-row kernel",
           [a for a, b in zip(reach(mt_t), reach(plain_t)) if a != b])
     mt_reach = lambda t: [int(v.rstrip("u"), 16) for v in
@@ -629,6 +629,44 @@ if plain_t and mt_t:
           [hex(v) for v in mt_reach(mt_t)])
     check(len(set(defaults[:6])) == 1 and defaults[0] != 0 and defaults[6] == defaults[0],
           "every architecture reaches the defaults' bf16_mt configurations", [hex(v) for v in defaults])
+
+# The NVFP4 configurations' mask holds 64 bits (kReachFp4Skinny, unsigned long long: REACH_BITS): a rule naming a
+# configuration past bit 31 reaches it on its architecture (sm_120) and in a build for any, and nothing else moves.
+with open(CANDIDATES, "rb") as f:
+    FP4 = [gen.fp4_key(c) for c in gen.tomllib.load(f)["nvfp4_skinny"]]
+
+
+def fp4_reach(t):  # kReachFp4Skinny: per architecture bucket, the configurations of 1..8 rows and of 9..16
+    pairs = re.search(r"inline constexpr unsigned long long kReachFp4Skinny\[7\]\[2\] = \{(.*?)\};", t).group(1)
+    return [tuple(int(v.rstrip("ul"), 16) for v in p.split(", ")) for p in re.findall(r"\{([^{}]*)\}", pairs)]
+
+
+far = [i for i, c in enumerate(FP4) if i >= 32]
+check(len(FP4) > 32 and bool(far), "candidates.toml lists NVFP4 configurations past bit 31", len(FP4))
+if plain_t and far:
+    rule = ", ".join(f"{k} = {v}" for k, v in zip(gen.FP4_KEYS, FP4[far[-1]]))
+    far_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 4096\n'
+                                f"rules = [{{ rows = [1, 16], {rule} }}]\n"})
+    check(far_t is not None, "a table naming an NVFP4 configuration past bit 31 generates", err)
+    if far_t:
+        bit, base = 1 << far[-1], fp4_reach(plain_t)
+        want = [(lo | bit, hi | bit) if b >= 5 else (lo, hi) for b, (lo, hi) in enumerate(base)]
+        check(fp4_reach(far_t) == want and not any((lo | hi) & bit for lo, hi in base),
+              "its bit (past 31) is reached on its architecture (sm_120) and in a build for any, alone",
+              [(hex(lo), hex(hi)) for lo, hi in fp4_reach(far_t)])
+
+# Every wide-tile TMA instance FP4_TMA accepts is one gemm_decode_nvfp4_tma.cu compiles (FLYX_FP4_TMA_INSTANCES) and the
+# other way round; candidates.toml names each at least once.
+with open(os.path.join(ROOT, "backends/cuda/kernels/gemm_decode_nvfp4_tma.cu"), encoding="utf-8") as f:
+    instances = re.search(r"#define FLYX_FP4_TMA_INSTANCES\(X\)([^\n]*)", f.read()).group(1)
+compiled_tma = {tuple(map(int, m)) for m in re.findall(r"X\((\d+), (\d+), (\d+)\)", instances)}
+check(compiled_tma | {(0, 0, 0)} == gen.FP4_TMA and len(compiled_tma) == len(gen.FP4_TMA) - 1,
+      "FP4_TMA lists the instances FLYX_FP4_TMA_INSTANCES compiles", (sorted(compiled_tma), sorted(gen.FP4_TMA)))
+check({c[5:8] for c in FP4 if c[5]} == compiled_tma, "candidates.toml names every TMA instance",
+      sorted({c[5:8] for c in FP4 if c[5]}))
+check(all(bn % (16 * cw) == 0 and bn // cw in (16, 32, 64) and bn <= 256 for bn, cw, _ in compiled_tma),
+      "a TMA instance's consumer warp takes 1, 2 or 4 tiles of 16 weight rows, a block 256 at most",
+      sorted(compiled_tma))
 
 # bf16_mt only compiles three-part configurations (16 chunks).
 with open(CANDIDATES, encoding="utf-8") as f:
@@ -658,14 +696,17 @@ if base:
           and wa_cfgs and all(fp4[i][3] % 2 == 0 and fp4[i][6:10] == (0, 0, 0, 0) for i in wa_cfgs),
           "the candidates' weights-as-A configurations: wa last, an even nt, no TMA keys", [fp4[i] for i in wa_cfgs])
     defaults = [int(v) for v in entries(base, "kNvfp4Rules")[-1].strip("{}").split(", ")]
-    fp4_reach = lambda t: [tuple(int(v.rstrip("u"), 16) for v in pair.split(", ")) for pair in
-                           re.findall(r"\{(0x[0-9a-f]+u, 0x[0-9a-f]+u)\}",
-                                      re.search(r"kReachFp4Skinny\[7\]\[2\] = \{(.*?)\};", t).group(1))]
+    # fp4_reach above parses the 64-bit masks (ull); a bucket of each architecture, every one reaching the defaults'
+    # configurations, so a parse that finds nothing fails here rather than passing every check below on empty lists.
+    base_reach = fp4_reach(base)
+    check(len(base_reach) == len(gen.ARCH_BUCKETS) and all(lo and hi for lo, hi in base_reach),
+          "kReachFp4Skinny parses: a non-zero (1..8 rows, 9..16 rows) pair for each architecture bucket",
+          [(hex(lo), hex(hi)) for lo, hi in base_reach])
     wa_bits = sum(1 << i for i in wa_cfgs)
     check(defaults[0] == -1 and not set(defaults[1:]) & set(wa_cfgs) and
-          not any((lo | hi) & wa_bits for lo, hi in fp4_reach(base)),
+          not any((lo | hi) & wa_bits for lo, hi in base_reach),
           "the defaults name no weights-as-A configuration and no architecture reaches one",
-          (defaults, fp4_reach(base)))
+          (defaults, [(hex(lo), hex(hi)) for lo, hi in base_reach]))
     WA_SHAPE = ('[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 5120\nrules = [\n'
                 '  { rows = [1, 8], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4, wa = 1 },\n'
                 '  { rows = [9, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },\n]\n')
@@ -679,9 +720,12 @@ if base:
               "the rule names its weights-as-A configuration for 1..8 rows", entries(wa_t, "kRules")[:2])
         sm120, any_arch = gen.ARCH_BUCKETS.index(120), gen.ARCH_BUCKETS.index(0)
         want = [(lo | (1 << wa_cfg) | (1 << plain_cfg), hi | (1 << plain_cfg)) if b in (sm120, any_arch) else (lo, hi)
-                for b, (lo, hi) in enumerate(fp4_reach(base))]
-        check(fp4_reach(wa_t) == want, "it reaches the weights-as-A configuration for 1..8 rows on sm_120 (and any)",
-              [(hex(lo), hex(hi)) for lo, hi in fp4_reach(wa_t)])
+                for b, (lo, hi) in enumerate(base_reach)]
+        got = fp4_reach(wa_t)
+        check(len(got) == len(gen.ARCH_BUCKETS) and got == want and got[sm120][0] & (1 << wa_cfg) and
+              not got[sm120][1] & (1 << wa_cfg),
+              "it reaches the weights-as-A configuration for 1..8 rows on sm_120 (and any)",
+              [(hex(lo), hex(hi)) for lo, hi in got])
 
 
 def candidates_refusal(extra):

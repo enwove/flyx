@@ -43,7 +43,6 @@ ProcessMemorySample sample_process_memory() {
 
 WorkingSetFloorResult set_working_set_floor(size_t min_bytes) {
   WorkingSetFloorResult res;
-  res.requested_min_bytes = min_bytes;
   if (min_bytes == 0) {
     res.ok = true;
     return res;

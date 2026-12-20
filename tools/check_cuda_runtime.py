@@ -109,7 +109,7 @@ RAW_PAGED_ALLOWED: dict[tuple[str, str], int] = {
     ("backends/cuda/runtime/paged/paged_weights_state.cpp", "cudaMemcpyAsync"): 2,
     ("backends/cuda/runtime/paged/paged_weights_state.h", "cudaDeviceSynchronize"): 1,
     ("backends/cuda/runtime/paged/paged_weights_state.h", "cudaFree"): 6,
-    ("backends/cuda/runtime/paged/paged_weights_state.h", "cudaFreeHost"): 3,
+    ("backends/cuda/runtime/paged/paged_weights_state.h", "cudaFreeHost"): 2,
     ("backends/cuda/runtime/paged/paged_weights_state.h", "cudaStreamSynchronize"): 1,
     ("backends/cuda/runtime/paged/pass_hooks.cpp", "cudaMemsetAsync"): 2,
     ("backends/cuda/runtime/paged/pass_hooks.cpp", "cudaStreamSynchronize"): 2,

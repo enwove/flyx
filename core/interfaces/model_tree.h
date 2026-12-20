@@ -488,14 +488,6 @@ struct PortDecl {
   ObjectScope scope = ObjectScope::pass;
 };
 
-// A directed data-flow edge referencing a producer module's output port (producer owns the data; readers reference it).
-struct PortEdge {
-  int producer_node = -1;
-  std::string producer_port;
-  int consumer_node = -1;
-  std::string consumer_port;
-};
-
 // ---- scratch sizing hooks per leaf ----------------------------------------------------------
 
 using ScratchSizingFn = std::function<std::vector<WorkspaceOp>(int rows, bool prefill)>;

@@ -64,11 +64,6 @@ inline size_t decode_utf8_char(const uint8_t* p, size_t len, int32_t* cp = nullp
   return 4;
 }
 
-// Bytes in the first Unicode scalar, or zero if missing, truncated or invalid.
-inline size_t utf8_char_bytes(std::string_view text) noexcept {
-  return decode_utf8_char(reinterpret_cast<const uint8_t*>(text.data()), text.size());
-}
-
 namespace detail {
 
 inline bool is_ascii_small(const uint8_t* p, size_t n) noexcept {

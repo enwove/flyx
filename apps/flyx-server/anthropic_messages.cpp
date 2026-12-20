@@ -189,7 +189,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
     if (c.superseded) return conflict(res);
     if (!c.ok) return send_job_error(res, c.failure);
     if (c.result.usage.finish_reason == FLYX_FINISH_CANCEL)
-      return send_anthropic_error(res, 503, "request cancelled", "overloaded_error");
+      return send_anthropic_error(res, 503, kCancelledMessage, "overloaded_error");
     ojson content = ojson::array();
     if (!c.reasoning.empty()) content.push_back({{"type", "thinking"}, {"thinking", c.reasoning}, {"signature", ""}});
     if (!c.content.empty()) content.push_back({{"type", "text"}, {"text", c.content}});
@@ -224,7 +224,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
         flyx_usage prompt{};
         if (!job->wait_prompt_usage(&prompt, 0)) {
           // Queued or restoring the prefix: keep the stream live before message_start has its prompt counts.
-          const std::string comment = ": keep-alive\n\n";
+          const std::string comment = kKeepAlive;
           if (!sink.write(comment.data(), comment.size()) ||
               !wait_stream(sink, comment, [&](int ms) { return job->wait_prompt_usage(&prompt, ms); }))
             return false;
@@ -256,23 +256,27 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
         bool ok = event("message_start", start) && event("ping", {{"type", "ping"}});
         int index = -1, calls = 0;
         bool call_open = false;
-        std::string open;  // type of the open content block, "" if none
+        enum class Block { kNone, kThinking, kText, kToolUse };
+        Block open = Block::kNone;  // the open content block's type
         auto close = [&] {
-          if (open.empty()) return true;
+          if (open == Block::kNone) return true;
           bool r = true;
-          if (open == "thinking")
+          if (open == Block::kThinking)
             r = event("content_block_delta", {{"type", "content_block_delta"},
                                               {"index", index},
                                               {"delta", {{"type", "signature_delta"}, {"signature", ""}}}});
-          open.clear();
+          open = Block::kNone;
           return r && event("content_block_stop", {{"type", "content_block_stop"}, {"index", index}});
         };
-        auto begin = [&](const std::string& type, const ojson& block) {
-          if (open == type && type != "tool_use") return true;
+        // A thinking or text block already open takes the delta as it is: make_block() builds a block's JSON only
+        // where one starts (every tool call's), not for each token.
+        auto begin = [&](Block type, auto&& make_block) {
+          if (open == type && type != Block::kToolUse) return true;
           if (!close()) return false;
           open = type;
           ++index;
-          return event("content_block_start", {{"type", "content_block_start"}, {"index", index}, {"content_block", block}});
+          return event("content_block_start",
+                       {{"type", "content_block_start"}, {"index", index}, {"content_block", make_block()}});
         };
         auto poll = [&](JobEvent* out) {
           if (have_first) {
@@ -284,16 +288,18 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
         };
         auto begin_tool = [&](const std::string& name) {
           ++calls;
-          return begin("tool_use",
-                       {{"type", "tool_use"}, {"id", new_id("toolu_")}, {"name", name}, {"input", ojson::object()}});
+          return begin(Block::kToolUse, [&] {
+            return ojson{{"type", "tool_use"}, {"id", new_id("toolu_")}, {"name", name}, {"input", ojson::object()}};
+          });
         };
         JobEvent ev;
         while (ok && poll(&ev)) {
           if (ev.kind == JobEvent::kReasoning) {
-            ok = begin("thinking", {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}}) &&
+            ok = begin(Block::kThinking,
+                       [] { return ojson{{"type", "thinking"}, {"thinking", ""}, {"signature", ""}}; }) &&
                  block_delta(index, ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":", ev.text);
           } else if (ev.kind == JobEvent::kContent) {
-            ok = begin("text", {{"type", "text"}, {"text", ""}}) &&
+            ok = begin(Block::kText, [] { return ojson{{"type", "text"}, {"text", ""}}; }) &&
                  block_delta(index, ",\"delta\":{\"type\":\"text_delta\",\"text\":", ev.text);
           } else if (ev.kind == JobEvent::kToolCallStart) {
             call_open = true;
@@ -323,7 +329,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
             // A superseded live stream ends with the normal message_delta + message_stop terminal sequence
             // (not an SSE error event) so Anthropic SDK clients do not auto-retry the replaced request.
             if (r.usage.finish_reason == FLYX_FINISH_CANCEL && !ev.superseded) {
-              event("error", anthropic_error_body("request cancelled", "overloaded_error"));
+              event("error", anthropic_error_body(kCancelledMessage, "overloaded_error"));
               return true;
             }
             ok = close() &&

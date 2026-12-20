@@ -1803,7 +1803,8 @@ struct FlashWindow {
   // A sliding window (attention()'s window, binary16 caches): a query at p attends to keys (p - sliding, p], held in
   // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more).  Grouped binary16 prefill
   // (k_flash_gqa EXT) takes sliding windows and rings without sinks at head dims 128 and 256 when nh % (4 * nkv) == 0;
-  // heads of 64 take k_flash_prefill_pipe; sinks and all other shapes take k_flash_prefill's EXT instance.
+  // heads of 64 take k_flash_prefill_pipe; sinks and all other shapes take k_flash_prefill's EXT instance (two query
+  // heads of a KV head a block where it packs them: the same bits).
   int sliding = 0, ring = 0;
 };
 // forms: FlashForms, on binary16 caches and heads of 64 alone (attention_takes_forms).
@@ -1814,6 +1815,13 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
 bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                              const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                              int pos_add = 0, const FlashWindow& win = FlashWindow{}, bool partial_history = false);
+// The per-head prefill kernel (k_flash_prefill) whatever grouped kernel attention_flash would take the shape to, with
+// `heads` query heads of a KV head a block: 1, or 2 (GQA packing: the tiles read once for both) where G >= 2 and the
+// device has the packed block's shared memory (bit tests and cuda_bench flash_pack).  False (nothing launched): a shape
+// or a packing it does not take (head dims 32 to 256, 64 on FP8 caches alone; no sliding window or ring on FP8 caches).
+bool attention_flash_prefill_cfg(int heads, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
+                                 const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
+                                 const Launch& L, int pos_add = 0, const FlashWindow& win = FlashWindow{});
 // Strata attention for a round's causal rows at P->position + r: the low-bit copy's attention for
 // every position, each row's StrataScratch::how pairs most attended to replaced by the cache's own values (kv.k / kv.v,
 // FP8 or binary16, in device or host memory).  The shapes strata_supported names; `partial` as attention_split's.
@@ -2499,8 +2507,8 @@ void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float*
 // y [M, N] (=|+=) dequant(A) dequant(W)^T on NVFP4 rows A and NVFP4 weights (Q, S, RS).
 // cfg: a tile configuration (0: 128 x 128, 4 stages; 1: 128 x 256, 3; 2: 128 x 128, 2; 3: 128 x 128, 2 stages of 256
 // values of K, where K % 256 == 0, else 2; 4: 256 x 128 on a warp-specialized TMA pipeline, where K % 256 == 0, else
-// 3's rule), all the same bits; -1: 2 where K % 256 != 0, else 4 past 512 rows or with glu, else 3 (gemm_w4a4_cfg:
-// a GPU table's own cut).
+// 3's rule), all the same bits; -1: 2 where K % 256 != 0, else 4 past 512 rows (with glu past 128), else 3
+// (gemm_w4a4_cfg: a GPU table's own cut).
 // glu non-null: W is a gate|up weight [N = 2 I, K], glu [M][I] = bf16(act(g) u), act glu_act, and glu_amax [M] each
 // row's largest |stored value| (gemm_glu_staged; quantize_rows_nvfp4_bf16 rounds them for the down projection, as
 // vLLM's and SGLang's bf16 SwiGLU rows are rounded), y unused.  y16 non-null (a plain product): the product, or with

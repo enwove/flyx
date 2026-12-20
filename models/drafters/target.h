@@ -57,9 +57,7 @@ struct MtpHooks {
   // Maps canonical MTP top-level names ("mtp.fc", "mtp.norm_emb", "mtp.norm_hidden", "mtp.norm")
   // to file or companion tensor names (`companion == -1` for embedded MTP).
   std::function<std::string(const std::string& canonical, int companion)> tensor_name;
-  // Builds the MTP layer's attention and MLP blocks in Tables and returns {attn_block, mlp_block}.
-  std::function<std::pair<int, int>(int companion)> build_layer;
-  // Generalized builder for architectures with HC / MoE / optional dedicated embed/head on MTP.
+  // Builds the MTP layer's blocks in Tables (its attention and FFN; HC / dedicated embed and head where it has them).
   std::function<MtpLayerBlocks(int companion)> build_blocks;
   // An architecture whose MTP drafter is a block of its own (Gemma 4's assistant) sets these instead of tensor_name
   // and a builder above: whether a companion file's header is its drafter (throwing on one made for another model),

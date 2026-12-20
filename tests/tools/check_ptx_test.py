@@ -422,5 +422,50 @@ for what, bad in (("no architecture", cmd.split('"--gen')[0] + "-c x.cu -o x.o")
         check(True, "refused: a command with " + what)
 check(check_ptx.unit_stem("backends/cuda/CMakeFiles/flyx_cuda_sm120a.dir/kernels/moe_mxfp4_mxfp8.cu.o")
       == "flyx_cuda_sm120a__kernels_moe_mxfp4_mxfp8", "a unit's name from its object's path")
+check(check_ptx.unit_stem("backends\\cuda\\CMakeFiles\\flyx-cuda.dir\\kernels\\moe.cu.obj") == "flyx-cuda__kernels_moe",
+      "... from a Windows object's path")
+
+# A build tree's units and their compile commands from ninja's output.  `ninja -t targets all` prints each node's path
+# with / on every system (ninja's canonical path), while `ninja -t commands` prints a command's $out as the build file
+# wrote it: with \ where CMake writes Windows paths.  Each unit's command is found by its -o either way (before, every
+# Windows unit's command went to the commands run first, and its object's lookup raised KeyError).
+targets = ("backends/cuda/CMakeFiles/flyx-cuda.dir/kernels/moe.cu.obj: CUDA_COMPILER__flyx-cuda_unscanned_Release\n"
+           "backends/cuda/CMakeFiles/flyx-cuda.dir/kernels/attn.cu.obj: CUDA_COMPILER__flyx-cuda_unscanned_Release\n"
+           "backends/cuda/CMakeFiles/flyx-cuda.dir/host/backend.cpp.obj: CXX_COMPILER__flyx-cuda_unscanned_Release\n"
+           "backends/cuda/gemm_table.h: CUSTOM_COMMAND\n"
+           "bin/libflyx-cuda.dll: CXX_SHARED_LIBRARY_LINKER__flyx-cuda_Release\n")
+objs = check_ptx.cuda_objects(targets)
+check(objs == ["backends/cuda/CMakeFiles/flyx-cuda.dir/kernels/attn.cu.obj",
+               "backends/cuda/CMakeFiles/flyx-cuda.dir/kernels/moe.cu.obj"],
+      "the CUDA units' objects of ninja's targets, and nothing else", objs)
+check(check_ptx.cuda_objects(targets.replace("/", "\\")) == objs, "... with / whatever the targets' slashes", objs)
+gen = 'cmd.exe /C "cd /D D:\\b\\backends\\cuda && python gen_table.py -o D:\\b\\backends\\cuda\\gemm_table.h"'
+win_nvcc = ('C:\\cuda\\bin\\nvcc.exe -forward-unknown-to-host-compiler -ID:\\src -O3 '
+            '"--generate-code=arch=compute_120,code=[sm_120]" -MD -MT {o} -MF {o}.d -x cu -c D:\\src\\{s} -o {o} '
+            '-Xcompiler=-Fdbackends\\cuda\\CMakeFiles\\flyx-cuda.dir\\,-FS')
+posix_nvcc = ('/usr/local/cuda/bin/nvcc -forward-unknown-to-host-compiler -I/src -O3 '
+              '"--generate-code=arch=compute_120,code=[sm_120]" -MD -MT {o} -MF {o}.d -x cu -c /src/{s} -o {o}')
+for system, sep, nvcc in (("Windows", "\\", win_nvcc), ("POSIX", "/", posix_nvcc)):
+    lines = [gen]
+    for o in reversed(objs):
+        native = o.replace("/", sep)
+        lines.append(nvcc.format(o=native, s="backends" + sep + "cuda" + sep + "kernels" + sep +
+                                 native.rsplit(sep, 1)[1].replace(".obj", "")))
+    by_obj, before = check_ptx.unit_commands("\n".join(lines) + "\n", objs)
+    check(sorted(by_obj) == objs and all(o.replace("/", sep) in c for o, c in by_obj.items()),
+          f"{system}: each unit's compile command by its object (-o with {sep})", by_obj)
+    check(before == [gen], f"{system}: the other commands (the generated table) run first, alone", before)
+    for o in objs:
+        out = check_ptx.ptx_commands(by_obj[o], "D:/p/" + check_ptx.unit_stem(o))
+        check(len(out) == 1 and out[0][1].count(" -ptx ") == 1 and '-o "D:/p/flyx-cuda__kernels_' in out[0][1],
+              f"{system}: a unit's command made into its PTX command", out)
+    quoted = "\n".join(lines).replace(" -o " + objs[0].replace("/", sep), ' -o "' + objs[0].replace("/", sep) + '"')
+    check(sorted(check_ptx.unit_commands(quoted, objs)[0]) == objs, f"{system}: a quoted -o", quoted)
+try:
+    check_ptx.unit_commands(gen + "\n", objs)
+    check(False, "a unit no command writes: refused by name")
+except SystemExit as e:
+    check("no compile command writes " + objs[0] in str(e) and "1 more" in str(e),
+          "a unit no command writes: refused by name (not a KeyError)", str(e))
 
 sys.exit(finish("check_ptx_test"))

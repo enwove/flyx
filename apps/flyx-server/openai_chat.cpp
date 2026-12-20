@@ -48,7 +48,22 @@ void send_job_error(httplib::Response& res, const JobEvent& ev, const char* what
 
 void send_cancel_error(httplib::Response& res, bool superseded) {
   if (superseded) send_openai_error(res, 409, kSupersededMessage, "conflict_error");
-  else send_openai_error(res, 503, "request cancelled", "server_error");
+  else send_openai_error(res, 503, kCancelledMessage, "server_error");
+}
+
+// A reply collected whole (no stream); false where the job failed or was cancelled, the error sent.
+bool collect_reply(const AdmittedJob& ad, const httplib::Request& req, httplib::Response& res, const char* what,
+                   Collected* c) {
+  *c = collect(ad.job, req, ad.rec.get());
+  if (!c->ok) return send_job_error(res, c->failure, what), false;
+  if (c->result.usage.finish_reason == FLYX_FINISH_CANCEL) return send_cancel_error(res, c->superseded), false;
+  return true;
+}
+
+// The fields every chat or text completion object and chunk begins with ("usage" goes after them).
+ojson completion_object(const std::string& id, const char* object, long long created, const std::string& model,
+                        ojson choices) {
+  return {{"id", id}, {"object", object}, {"created", created}, {"model", model}, {"choices", std::move(choices)}};
 }
 
 const char* finish_reason(const GenerateResult& r, int tool_calls) {
@@ -73,12 +88,9 @@ bool finish_openai_stream(httplib::DataSink& sink, const JobEvent& ev, const cha
   if (ev.kind == JobEvent::kDone && ev.result.usage.finish_reason != FLYX_FINISH_CANCEL) {
     bool ok = emit_final(ev.result);
     if (ok && include_usage) {
-      ok = sse_data(sink, {{"id", id},
-                           {"object", object_type},
-                           {"created", created},
-                           {"model", model},
-                           {"choices", ojson::array()},
-                           {"usage", usage_json(ev.result)}});
+      ojson chunk = completion_object(id, object_type, created, model, ojson::array());
+      chunk["usage"] = usage_json(ev.result);
+      ok = sse_data(sink, chunk);
     }
     static const std::string fin = "data: [DONE]\n\n";
     if (ok) sink.write(fin.data(), fin.size());
@@ -87,7 +99,7 @@ bool finish_openai_stream(httplib::DataSink& sink, const JobEvent& ev, const cha
   JobEvent ce = ev;
   if (ev.kind == JobEvent::kDone) {
     ce.kind = JobEvent::kError;
-    ce.text = ev.superseded ? kSupersededMessage : "request cancelled";
+    ce.text = ev.superseded ? kSupersededMessage : kCancelledMessage;
   }
   ojson body;
   job_error(ce, what, &body);
@@ -175,9 +187,8 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
   const std::string& model = ad.served.name;
 
   if (!stream) {
-    Collected c = collect(ad.job, req, ad.rec.get());
-    if (!c.ok) return send_job_error(res, c.failure, "messages");
-    if (c.result.usage.finish_reason == FLYX_FINISH_CANCEL) return send_cancel_error(res, c.superseded);
+    Collected c;
+    if (!collect_reply(ad, req, res, "messages", &c)) return;
     ojson msg = {{"role", "assistant"}};
     msg["content"] = (c.content.empty() && !c.calls.empty()) ? ojson(nullptr) : ojson(c.content);
     if (!c.reasoning.empty()) msg["reasoning_content"] = c.reasoning;
@@ -185,25 +196,21 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
       msg["tool_calls"] = ojson::array();
       for (size_t i = 0; i < c.calls.size(); ++i) msg["tool_calls"].push_back(tool_call_json(c.calls[i], int(i), false));
     }
-    ojson out = {{"id", id},
-                 {"object", "chat.completion"},
-                 {"created", created},
-                 {"model", model},
-                 {"choices", ojson::array({{{"index", 0},
-                                            {"message", msg},
-                                            {"finish_reason", finish_reason(c.result, int(c.calls.size()))}}})},
-                 {"usage", usage_json(c.result)}};
+    ojson out = completion_object(id, "chat.completion", created, model,
+                                  ojson::array({{{"index", 0},
+                                                 {"message", msg},
+                                                 {"finish_reason", finish_reason(c.result, int(c.calls.size()))}}}));
+    out["usage"] = usage_json(c.result);
     return send_json(res, 200, out);
   }
 
-  stream_events(res, ad.job, ad.served.sched, ad.rec, ": keep-alive\n\n",
+  stream_events(res, ad.job, ad.served.sched, ad.rec, kKeepAlive,
                 [id, created, model, include_usage](httplib::DataSink& sink, auto& next) {
                   auto chunk = [&](const ojson& delta, const ojson& finish) {
-                    return sse_data(sink, {{"id", id},
-                                           {"object", "chat.completion.chunk"},
-                                           {"created", created},
-                                           {"model", model},
-                                           {"choices", ojson::array({{{"index", 0}, {"delta", delta}, {"finish_reason", finish}}})}});
+                    return sse_data(sink, completion_object(id, "chat.completion.chunk", created, model,
+                                                            ojson::array({{{"index", 0},
+                                                                           {"delta", delta},
+                                                                           {"finish_reason", finish}}})));
                   };
                   const std::string delta_base =
                       make_sse_prefix(id, "chat.completion.chunk", created, model, "\"delta\":{");
@@ -289,31 +296,24 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
   const std::string& model = ad.served.name;
 
   if (!stream) {
-    Collected c = collect(ad.job, req, ad.rec.get());
-    if (!c.ok) return send_job_error(res, c.failure, "prompt");
-    if (c.result.usage.finish_reason == FLYX_FINISH_CANCEL) return send_cancel_error(res, c.superseded);
-    ojson out = {{"id", id},
-                 {"object", "text_completion"},
-                 {"created", created},
-                 {"model", model},
-                 {"choices", ojson::array({{{"index", 0},
-                                            {"text", c.content},
-                                            {"logprobs", nullptr},
-                                            {"finish_reason", finish_reason(c.result, 0)}}})},
-                 {"usage", usage_json(c.result)}};
+    Collected c;
+    if (!collect_reply(ad, req, res, "prompt", &c)) return;
+    ojson out = completion_object(id, "text_completion", created, model,
+                                  ojson::array({{{"index", 0},
+                                                 {"text", c.content},
+                                                 {"logprobs", nullptr},
+                                                 {"finish_reason", finish_reason(c.result, 0)}}}));
+    out["usage"] = usage_json(c.result);
     return send_json(res, 200, out);
   }
-  stream_events(res, ad.job, ad.served.sched, ad.rec, ": keep-alive\n\n",
+  stream_events(res, ad.job, ad.served.sched, ad.rec, kKeepAlive,
                 [id, created, model, include_usage](httplib::DataSink& sink, auto& next) {
                   auto chunk = [&](const std::string& text, const ojson& finish) {
-                    return sse_data(sink, {{"id", id},
-                                           {"object", "text_completion"},
-                                           {"created", created},
-                                           {"model", model},
-                                           {"choices", ojson::array({{{"index", 0},
-                                                                      {"text", text},
-                                                                      {"logprobs", nullptr},
-                                                                      {"finish_reason", finish}}})}});
+                    return sse_data(sink, completion_object(id, "text_completion", created, model,
+                                                            ojson::array({{{"index", 0},
+                                                                           {"text", text},
+                                                                           {"logprobs", nullptr},
+                                                                           {"finish_reason", finish}}})));
                   };
                   const std::string text_prefix =
                       make_sse_prefix(id, "text_completion", created, model, "\"text\":");

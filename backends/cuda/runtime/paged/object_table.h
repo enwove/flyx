@@ -380,7 +380,6 @@ class ObjectTable {
     std::unique_ptr<HostSpanPool> pool;
     bool in_op = false;
     VmmStats* active_stats = nullptr;
-    bool defer_access = false;
     std::vector<size_t> pending_access_granules;
 
     size_t live_bytes() const noexcept { return pool ? pool->stats().live_bytes : 0; }

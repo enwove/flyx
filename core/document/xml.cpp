@@ -19,11 +19,6 @@ bool space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
 }  // namespace
 
-std::string_view xml_local(std::string_view qname) {
-  const size_t colon = qname.find(':');
-  return colon == std::string_view::npos ? qname : qname.substr(colon + 1);
-}
-
 void xml_unescape_into(std::string_view raw, std::string* out) {
   out->clear();
   const size_t first = raw.find('&');

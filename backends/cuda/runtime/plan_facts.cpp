@@ -20,9 +20,6 @@
 
 namespace flyx::cuda {
 namespace {
-// The hybrid's mode now for rounds of `rows` (the online take may choose it per row class: HybridPool::down_mode).
-int hybrid_mode_of(const HybridPool* pool, int rows) { return pool ? (pool->down_mode(rows) ? 2 : 1) : 0; }
-
 void scan_moe_dtypes(const MoeBlock& moe, bool* has_q4k, bool* has_nvfp4) {
   auto check_mat = [&](const ExpertMat& mat, ExpertMatPlanes planes) {
     if (planes.blk_data) {

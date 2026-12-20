@@ -60,14 +60,6 @@ void drain_paged_weight_streams(flyx_bmodel* m) {
     m->paged->lanes().sync_all();
     m->paged->transfer_engine().clear_wc_ring_pending();
   }
-  for (auto& el : m->paged_weights->expert_layers) {
-    for (int s = 0; s < ExpertLayer::kDevBasesSlots; ++s) {
-      if (el.base_slot_pending[s]) {
-        CK(cudaEventSynchronize(el.base_slot_done[s]));
-        el.base_slot_pending[s] = 0;
-      }
-    }
-  }
 }
 
 void cancel_tail_decode_preload(flyx_bmodel* m) noexcept {

@@ -366,8 +366,6 @@ bool expert_pages_supported() {
   return g_probe == 1 && vmm_supported();
 }
 
-void vmm_fallback_for_test(bool on) { g_vmm_fallback.store(on, std::memory_order_relaxed); }
-
 std::string expert_pages_refusal() {
   {
     // A refusal for want of host memory (never kept) is the reason of the plan just made without mapped experts: asked

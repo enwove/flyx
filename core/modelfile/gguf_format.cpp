@@ -19,37 +19,15 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <xmmintrin.h>
-#endif
 
 #include "core/ascii.h"
 #include "core/os/path.h"
+#include "core/prefetch.h"
 
 namespace flyx::modelfile {
 namespace {
 
 using json = nlohmann::json;
-
-inline void prefetch_ro(const void* p) {
-#if defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(p, 0, 1);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
-#else
-  (void)p;
-#endif
-}
-
-inline void prefetch_rw(const void* p) {
-#if defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(p, 1, 1);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
-#else
-  (void)p;
-#endif
-}
 
 [[noreturn]] void invalid(const std::string& message) { throw std::runtime_error(message); }
 
@@ -424,14 +402,14 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   const int tok_pre = std::min(n, kTokPrefetch);
   for (int i = 0; i < tok_pre; ++i) {
     tok_hashes[i] = mix_hash(fnv_step(kFnvOffset, raw.tokens[size_t(i)]));
-    prefetch_rw(id_table.data() + (size_t(tok_hashes[i]) & id_mask));
+    prefetch_write(id_table.data() + (size_t(tok_hashes[i]) & id_mask));
   }
   for (int i = 0; i < n; ++i) {
     const uint64_t h = tok_hashes[i & (kTokPrefetch - 1)];
     if (i + kTokPrefetch < n) {
       const uint64_t nh = mix_hash(fnv_step(kFnvOffset, raw.tokens[size_t(i + kTokPrefetch)]));
       tok_hashes[i & (kTokPrefetch - 1)] = nh;
-      prefetch_rw(id_table.data() + (size_t(nh) & id_mask));
+      prefetch_write(id_table.data() + (size_t(nh) & id_mask));
     }
     const std::string_view s = raw.tokens[size_t(i)];
     if (!insert_id(s, uint32_t(i), h)) invalid("duplicate GGUF tokenizer token");
@@ -510,9 +488,9 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
     pm->hl = mix_hash(hl_raw);
     pm->hr = mix_hash(hr_raw);
     pm->hc = mix_hash(hc_raw);
-    prefetch_ro(id_table.data() + (size_t(pm->hl) & id_mask));
-    prefetch_ro(id_table.data() + (size_t(pm->hr) & id_mask));
-    prefetch_ro(id_table.data() + (size_t(pm->hc) & id_mask));
+    prefetch_read(id_table.data() + (size_t(pm->hl) & id_mask));
+    prefetch_read(id_table.data() + (size_t(pm->hr) & id_mask));
+    prefetch_read(id_table.data() + (size_t(pm->hc) & id_mask));
   };
   auto commit_merge = [&](size_t idx, const PendingMerge& pm) {
     if (pm.bad_format) invalid("invalid GGUF BPE merge");

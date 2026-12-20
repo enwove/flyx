@@ -18,7 +18,7 @@ such as ccache) runs with -ptx in place of -c, once for each architecture it is 
 compute_XX), into a temporary directory or DIR (--keep).  --nvcc runs NVCC in the command's compiler's place (a
 toolkit other than the one the tree was configured with); --arch gives architectures in place of each unit's own (a
 unit built for an architecture-specific target, sm_120a's, keeps its own); --units keeps the units whose object path
-matches REGEX.  --ptx scans PTX files made otherwise (nvcc -keep, or --keep's).
+(with / on every system) matches REGEX.  --ptx scans PTX files made otherwise (nvcc -keep, or --keep's).
 
 The scan: each .entry and .func in basic blocks (a label starts one; bra, brx.idx with its .branchtargets, ret, exit
 and trap end one), then two forward data flows of the registers some path from the entry has written: over every
@@ -342,8 +342,38 @@ def ptx_commands(command: str, out_stem: str, archs=None, nvcc=None) -> list[tup
 
 def unit_stem(obj: str) -> str:
     """A unit's name from its object's path: .../CMakeFiles/<target>.dir/<path>.cu.o: <target>__<path, _ for />."""
-    name = obj.replace("\\", "/").split("CMakeFiles/", 1)[-1]
+    name = slashes(obj).split("CMakeFiles/", 1)[-1]
     return re.sub(r"\.cu\.(o|obj)$", "", name).replace(".dir/", "__").replace("/", "_")
+
+
+def slashes(path: str) -> str:
+    """A path with / for each \\: ninja prints a node's path with / (`-t targets`, canonical) but a command's $out as
+    the build file wrote it (`-t commands`: \\ on Windows), so the two compare only so."""
+    return path.replace("\\", "/")
+
+
+def cuda_objects(targets: str) -> list[str]:
+    """The CUDA units' objects of `ninja -t targets all`'s output, with / (slashes)."""
+    return sorted({slashes(line.split(": ", 1)[0]) for line in targets.splitlines()
+                   if re.search(r"\.cu\.(o|obj):", line)})
+
+
+def unit_commands(commands: str, objs) -> tuple[dict[str, str], list[str]]:
+    """`ninja -t commands`'s output for the objects `objs` (with /): ({each object: its compile command, by its -o},
+    [the other commands, in order: what the units need first, the generated tables])."""
+    wanted, by_obj, before = set(objs), {}, []
+    for c in commands.splitlines():
+        m = re.search(r"\s-o\s+(\S+)", c)
+        o = slashes(m.group(1).strip("\"'")) if m else None
+        if o in wanted and o not in by_obj:
+            by_obj[o] = c
+        elif c.strip():
+            before.append(c)
+    missing = sorted(wanted - by_obj.keys())
+    if missing:
+        raise SystemExit(f"check_ptx: no compile command writes {missing[0]}" +
+                         (f" (and {len(missing) - 1} more units)" if len(missing) > 1 else ""))
+    return by_obj, before
 
 
 def ninja(build: str, *args: str) -> str:
@@ -352,22 +382,14 @@ def ninja(build: str, *args: str) -> str:
 
 def build_ptx(build: str, out_dir: str, archs, nvcc, units, jobs: int) -> tuple[list[str], int, int]:
     """Every CUDA unit's PTX of the build tree `build`: (the PTX files, the units, the compiles that failed)."""
-    objs = sorted({line.split(":", 1)[0] for line in ninja(build, "-t", "targets", "all").splitlines()
-                   if re.search(r"\.cu\.(o|obj):", line)})
+    objs = cuda_objects(ninja(build, "-t", "targets", "all"))
     if units:
         objs = [o for o in objs if re.search(units, o)]
     if not objs:
         raise SystemExit(f"check_ptx: no CUDA units in {build}")
     # The units' compile commands, and before them what they need (the generated tables): ninja's commands for all,
     # each unit's by its object (-o)
-    wanted, by_obj, before = set(objs), {}, []
-    for c in ninja(build, "-t", "commands", *objs).splitlines():
-        m = re.search(r"\s-o\s+(\S+)", c)
-        o = m.group(1).strip("\"'") if m else None
-        if o in wanted and o not in by_obj:
-            by_obj[o] = c
-        elif c.strip():
-            before.append(c)
+    by_obj, before = unit_commands(ninja(build, "-t", "commands", *objs), objs)
     for c in before:
         r = subprocess.run(c, shell=True, cwd=build, capture_output=True, text=True)
         if r.returncode:

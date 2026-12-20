@@ -622,11 +622,11 @@ NodeOp node_op(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int 
   return op;
 }
 
-// The rows a node runs on in a (sub-)pass of `rows` from pass row `first`: a paged DFlash2/DSpine context, the rows its
-// tap window holds (draft_context; 0: the slice opens no context step, as its manifest has none), else every row.
+// The rows a node runs on in a (sub-)pass of `rows` from pass row `first`: a DFlash2/DSpine context, the rows of its
+// pass's tap window (draft_context; paged taps or not, the last op_sizing::ring_context_rows of the pass beside a
+// context ring; 0: the slice opens no context step, as its manifest has none), else every row.
 int node_rows(const PagedTapWindow& taps, const flyx_node& nd, const Block* blk, int first, int rows) {
-  if (!taps.active() || nd.kind != FLYX_NODE_CONTEXT || !blk || !std::holds_alternative<DFlashBlock>(*blk))
-    return rows;
+  if (nd.kind != FLYX_NODE_CONTEXT || !blk || !std::holds_alternative<DFlashBlock>(*blk)) return rows;
   return tap_slice_rows(taps, first, rows, 0).rows;
 }
 
@@ -1776,6 +1776,13 @@ int explicit_prefill_layout(flyx_bmodel* m, const flyx_program& prog, LayerMajor
   *out = prefill_layout(m, prog.max_rows, prog.sub_rows, *out);
   return 0;
 }
+
+// A prefill plan with row buffers of its own (a prefill loan's, flyx_program::temporary, or an explicit layer-by-layer
+// one): lower allocates them, with the pass rings its passes past a session's sliding-window ring room take
+// (LayerMajor::pass_rings), and a quote of the plan prices them.  Another borrows the shared buffers, which hold none.
+bool owns_prefill_buffers(const flyx_program& prog) {
+  return prog.temporary || prog.order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+}
 }  // namespace
 
 int prefill_workspace_quote(flyx_bmodel* m, const flyx_program* prog, bool assume_ws_in_arena, uint64_t* bytes,
@@ -1784,6 +1791,7 @@ int prefill_workspace_quote(flyx_bmodel* m, const flyx_program* prog, bool assum
   try {
     LayerMajor lm;
     if (const int rc = explicit_prefill_layout(m, *prog, &lm); rc != 0) return rc;
+    lm.pass_rings = owns_prefill_buffers(*prog);
     // When the active prefill PagedRuntime reserves carried prefill buffers inside stream_arena [0, carried),
     // lower_prefill allocates 0 bytes outside DevicePool (prefill_workspace returns *bytes = 0 while
     // prefill_carried_workspace still reports the real carried size so core can size the arena prefix).
@@ -1985,8 +1993,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     // A temporary plan (a prefill loan's) has row buffers of its own: growing the shared ones while sessions live would
     // keep the old pieces mapped beside the new until every session let go of them (ensure_prefill_rows).  It is not
     // one of prefill_plans: the shared buffers' rows are the other plans'.
-    if (prog->temporary || explicit_layer) {
+    if (owns_prefill_buffers(*prog)) {
       p->owned_layer_major = explicit_layout;
+      p->owned_layer_major.pass_rings = true;
       if (const int rc = alloc_prefill_buffers(m, p.get(), prog->max_rows); rc != 0) return rc;
       if (!p->temporary) {
         try {

@@ -72,6 +72,10 @@ void send_anthropic_error(httplib::Response& res, int status, const std::string&
   send_json(res, status, anthropic_error_body(msg, type));
 }
 
+void send_error(httplib::Response& res, int status, const std::string& msg, const char* type) {
+  send_json(res, status, {{"error", {{"message", msg}, {"type", type}}}});
+}
+
 ClassifiedJobError classify_job_error(const JobEvent& ev) {
   using K = ClassifiedJobError::Kind;
   if (ev.prompt_tokens > 0) return {K::kContextLength, 400, "invalid_request_error", "invalid_request_error"};
@@ -478,7 +482,7 @@ bool admit_browser_request(const Server& s, const httplib::Request& req, httplib
     } else if (!origin.empty()) {
       why = "the model panel, the request log, the logs and the telemetry are not open to pages of another origin";
     }
-    send_json(res, 403, {{"error", {{"message", why}, {"type", "permission_error"}}}});
+    send_error(res, 403, why, "permission_error");
   };
   // A preflight: before a request a page may not send unasked (a JSON body, an Authorization header) the browser
   // asks whether the page's origin may.  It carries no key, and is answered before any is looked for.
@@ -870,10 +874,8 @@ PathAllowFn remote_path_policy(const Server& s, const httplib::Request& req, boo
 
 bool require_local_path(const Server& s, const httplib::Request& req, httplib::Response& res, std::string_view path) {
   if (remote_path_allowed(s, req, path)) return true;
-  send_json(res, 403,
-            {{"error",
-              {{"message", "network or device paths are not allowed from remote clients unless configured in --models-dir"},
-               {"type", "permission_error"}}}});
+  send_error(res, 403, "network or device paths are not allowed from remote clients unless configured in --models-dir",
+             "permission_error");
   return false;
 }
 
@@ -974,7 +976,7 @@ bool require_access(const Server& s, const httplib::Request& req, httplib::Respo
       msg = std::string(what) + " is only allowed from this machine";
       break;
   }
-  send_json(res, 403, {{"error", {{"message", msg}, {"type", "permission_error"}}}});
+  send_error(res, 403, msg, "permission_error");
   return false;
 }
 
@@ -1023,7 +1025,7 @@ bool serving(Server* s, httplib::Response& res, ModelHost::Served* out, bool ant
                         : "no model is loaded: name one in the dashboard (GET / in a browser) or POST /v1/load";
   res.set_header("Retry-After", "5");
   if (anthropic) send_anthropic_error(res, 503, msg, "overloaded_error");
-  else send_json(res, 503, {{"error", {{"message", msg}, {"type", "server_error"}}}});
+  else send_error(res, 503, msg, "server_error");
   return false;
 }
 

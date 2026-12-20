@@ -36,8 +36,6 @@ struct PagedGroupLayout {
   size_t group_bytes = 0;
   bool has_rs = false;
   bool biased = false;
-  bool gather_r1 = false;
-  bool gather_multi = false;
   // separate: gate (gu_*) and up (up_*) are stored apart (MappedExpertPair::separate), each with planes of its own
   // in the group (paged_group_offsets: gate's, then up's, then down's), up never read as the second half of a
   // gate|up matrix.  A gate|up layer's offsets are those of a layout without up's planes.

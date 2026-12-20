@@ -367,10 +367,9 @@ int Tables::weight(const std::string& name, std::vector<int64_t> shape, const st
     throw std::runtime_error(name + ": shape " + have + ", the config says " + want);
   }
   flyx_weight w{t, nullptr, nullptr, FLYX_ACT_FORMAT, 0};
-  // In passes of more rows GGML block weights take 8-bit inputs and NVFP4 weights (ModelOpt's or GGML's) NVFP4 ones,
-  // unless the file says otherwise: what their quantizations were made and measured with.
-  // GGML's NVFP4 as llama.cpp reads the same file: NVFP4 inputs in prefill (rounded once from float32, as its FP4
-  // ones), bf16 in rounds (finer than its 8 bits).
+  // In passes of more rows GGML block weights take 8-bit inputs, and NVFP4 matrices (ModelOpt's or GGML's) NVFP4 ones
+  // where set_activations says (rounded once from float32, as llama.cpp's FP4 ones), bf16 in rounds (finer than its
+  // 8 bits).
   const bool fp4 = t->dtype == FLYX_DT_NVFP4 || t->dtype == FLYX_DT_GGML_NVFP4;
   if (flyx_block_values(t->dtype) && !fp4 && !exact_) w.activations = FLYX_ACT_Q8;
   // Asked for, MXFP4 weights (gpt-oss's experts) take bf16 inputs in prefill and rounds, as vLLM gives them, or MXFP8
@@ -378,8 +377,13 @@ int Tables::weight(const std::string& name, std::vector<int64_t> shape, const st
   if (t->dtype == FLYX_DT_GGML_MXFP4 && mxfp4_inputs_ == "bf16") w.activations = FLYX_ACT_BF16;
   if (t->dtype == FLYX_DT_GGML_MXFP4 && mxfp4_inputs_ == "mxfp8") w.activations = FLYX_ACT_MXFP8;
   if (t->dtype == FLYX_DT_GGML_MXFP4 && mxfp4_inputs_ == "mxfp8/q8") w.activations = FLYX_ACT_MXFP8_Q8;
-  // 3D NVFP4 expert tensors keep bf16 activations (finer than FP4 and row-independent across sparse MoE dispatches).
-  if (fp4 && t->ndim == 2 && !exact_ && nvfp4_inputs_) w.activations = FLYX_ACT_NVFP4_BF16;
+  // A matrix whose K the W4A4 kernels do not take keeps bf16 inputs by default; asked for by name, every one takes
+  // NVFP4 ones (its backend refuses what it cannot compute).  3D NVFP4 expert tensors keep FLYX_ACT_FORMAT: their
+  // backend's expert kernels say how they round their inputs (the CUDA option moe_nvfp4).
+  if (fp4 && t->ndim == 2 &&
+      (nvfp4_inputs_ == Nvfp4Inputs::kAll ||
+       (nvfp4_inputs_ == Nvfp4Inputs::kByK && t->shape[1] % kNvfp4InputTile == 0)))
+    w.activations = FLYX_ACT_NVFP4_BF16;
   if (t->dtype == FLYX_DT_NVFP4) {
     w.scale = file_->tensor(name + ".scale");
     w.scale2 = file_->tensor(name + ".scale2");
@@ -434,11 +438,9 @@ bool Tables::set_activations(const std::string& how, const std::string& declared
     return *err = "the file's activations: '" + declared + "' (bf16 or nvfp4)", false;
   exact_ = mode == "exact";
   mxfp4_inputs_ = mode == "bf16" || mode == "mxfp8" || mode == "mxfp8/q8" ? mode : "";
-  // A GGUF file may name tensors whose inputs are not to be rounded to 4 bits (llama.cpp's
-  // general.tensor_extra.prec_a4, false for them; by default NVFP4 weights take FP4 inputs on Blackwell). The
-  // backend rounds one model's NVFP4 inputs one way, so then none are: finer than llama.cpp for the others. A file
-  // whose flags do not name one tensor each is refused whatever the word.
-  bool flagged = false;
+  // A GGUF file may name tensors llama.cpp keeps from FP4 inputs (general.tensor_extra.prec_a4, false for them).
+  // They take NVFP4 inputs here as the others do (below); a file whose flags do not name one tensor each is refused
+  // whatever the word.
   const auto& h = file_->header();
   if (h.contains("gguf") && h.at("gguf").contains("general.tensor_extra.prec_a4")) {
     const auto& g = h.at("gguf");
@@ -446,24 +448,21 @@ bool Tables::set_activations(const std::string& how, const std::string& declared
     if (!g.contains("general.tensor_extra.name") || !flags.is_array() ||
         g.at("general.tensor_extra.name").size() != flags.size())
       return *err = "general.tensor_extra.prec_a4: not one flag a named tensor", false;
-    for (const auto& f : flags) flagged = flagged || (f.is_boolean() && !f.get<bool>());
   }
-  // NVFP4 inputs go through the FP4 tensor cores in tiles of 128 values of K: a GGUF file with a GGML NVFP4 matrix
-  // of another K (a tiny model's 64-wide layers) keeps bf16 inputs for all of them (finer).
-  bool other_k = false;
-  for (const auto& name : file_->tensor_names()) {
-    const flyx_tensor_view* t = file_->tensor(name);
-    other_k = other_k || (t && t->dtype == FLYX_DT_GGML_NVFP4 && (t->ndim == 2 || t->ndim == 3) &&
-                          t->shape[t->ndim - 1] % 128);
-  }
-  // Asked for by name, NVFP4 weights take NVFP4 inputs whatever the file says: a file converted with bf16 inputs
-  // takes them without a second conversion, and neither the device nor the GGUF rules above
-  // take them back. A backend that cannot compute them (no FP4 tensor cores, a K its kernels do not take) refuses the
-  // model at open rather than giving bf16 ones (no silent change of contract). A model without NVFP4
-  // weights is what it is without the word, as with "exact" on a bf16 model: a server that switches models keeps it.
-  // Otherwise a GPU without FP4 tensor cores gives NVFP4 weights bf16 inputs: finer than the 8 bits llama.cpp gives
-  // them there.
-  nvfp4_inputs_ = mode == "nvfp4/bf16" || (declared != "bf16" && fp4_inputs && !flagged && !other_k);
+  // The inputs of 2D NVFP4 weights in passes of more than 16 rows (FLYX_ACT_NVFP4_BF16; bf16 in rounds either way):
+  // - Unset: NVFP4 on a device that computes them (the FP4 tensor cores of sm_120a, RTX 50 series), for each matrix
+  //   whose K the W4A4 kernels take (kNvfp4InputTile), whatever the file declares (a file converted with bf16 inputs,
+  //   a GGUF's prec_a4 flags): the owner's choice (2026-12-19), for the W4A4 prefill's speed there.  A matrix of
+  //   another K (a tiny model's 64-wide layers) keeps bf16 inputs (finer), as does every one on any other device
+  //   (W4A16: finer than the 8 bits llama.cpp gives them there).
+  // - "nvfp4/bf16" (or "nvfp4"): NVFP4 for every one, whatever the file and the device.  A backend that cannot compute
+  //   them (no FP4 tensor cores, a K its kernels do not take) refuses the model at open rather than giving bf16 ones
+  //   (no silent change of contract).  A model without NVFP4 weights is what it is without the word, as with "exact"
+  //   on a bf16 model: a server that switches models keeps it.
+  // - Any other word (exact, bf16, q8, mxfp8, mxfp8/q8): bf16 for every one.
+  nvfp4_inputs_ = mode == "nvfp4/bf16"         ? Nvfp4Inputs::kAll
+                  : mode.empty() && fp4_inputs ? Nvfp4Inputs::kByK
+                                               : Nvfp4Inputs::kNone;
   return true;
 }
 

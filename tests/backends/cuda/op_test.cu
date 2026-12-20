@@ -26,6 +26,7 @@
 
 namespace flyx::optest {
 void test_attention_swa();
+void test_attention_flash_packed();
 }  // namespace flyx::optest
 
 using namespace flyx::optest;
@@ -168,6 +169,7 @@ void test_attention_family() {
   test_attention_tree(128, 16, 2, 8180);
   test_attention_tree(64, 16, 4, 1000);
   test_attention_swa();
+  test_attention_flash_packed();
   std::printf("strata attention\n");
   test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile
@@ -238,6 +240,7 @@ void run_shard_gemm() {
   test_gemm_w4a4(130, 256, 384);   // K no multiple of 256: the 128-value stages
   test_gemm_glu(40, 136, 96);      // a partial tile; NVFP4 scales the slow way (K % 256 != 0)
   test_gemm_glu(200, 384, 512);    // W4A4 too
+  test_gemm_glu(23, 384, 512);     // a short pass: its 128-row tiles, not the TMA pipeline's blocks of 256
   test_gemm_glu(300, 1024, 2560);
   test_gemm_fp8(1000, 2560);       // a partial column tile
   test_draft_pick(20000, 512, true);
