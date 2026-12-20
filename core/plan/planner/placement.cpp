@@ -858,6 +858,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       const auto* live = req && !in.access.rows && in.price_move_in && !try_all
                              ? req->state.active_weights.get()
                              : nullptr;
+      const uint64_t granule = std::max<uint64_t>(opts.held_granule_bytes, 1);
       while (room && !budget.exhausted) {
         auto partial = base;
         uint64_t used = 0;
@@ -870,8 +871,11 @@ PlacementResult choose_placement(const PlacementInput& in) try {
         for (int id : order)
           if (sizes[id] <= room - used) {
             if (live && !live->resident.empty() && m.objects[id].kind == ObjectKind::expert_group &&
-                room - used - sizes[id] < sizes[id] && !live->resident.contains(object_key_of(m.objects[id])))
-              continue;
+                !live->resident.contains(object_key_of(m.objects[id]))) {
+              // Only whole free granules can raise the allocator's ceiling.
+              const uint64_t left = room - used - sizes[id];
+              if (left - left % granule < sizes[id]) continue;
+            }
             if (!req && floor_fits) {
               if (priority[id] < -1e-9) continue;
               if (priority[id] < 1e-9 && !in.price_move_in &&

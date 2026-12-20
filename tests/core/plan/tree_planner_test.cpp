@@ -326,6 +326,10 @@ void retain_live_weights() {
   auto padded = Planner().plan(req);
   CHECK(padded.ok && padded.resident_keys.size() == 5);
   CHECK(padded.resident_keys.contains(object_key_of(experts.objects.front())));
+  req.state.budgets.device_bytes = 6 * MiB + MiB / 2;
+  req.state.held_granule_bytes = 2 * MiB;
+  const auto rounded = Planner().plan(req);
+  CHECK(rounded.ok && rounded.resident_keys.size() == 4);
   active->resident.clear();
   const auto empty = Planner().plan(req);
   CHECK(empty.ok && empty.resident_keys.size() == 6);
