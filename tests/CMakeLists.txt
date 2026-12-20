@@ -6,6 +6,8 @@
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
 #   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads, vs the interleaved reference
 #                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
+#   ops/draft/           a drafter's tree (best_first_tree): its trunk the walk's chain, at most 7 drafts, then branches
+#                        best first, greedy and sampled, over blocks narrower and wider than the tree
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
 #   models/              a model's description from a GGUF file means the one from its .flyx file
 #   models/drafters/     the DFlash2 drafter the architectures share: its config, the dense targets that take one
@@ -301,6 +303,8 @@ flyx_add_unit_test(ple_hash_test ops/ple/hash_test.cpp)
 add_test(NAME ple_hash COMMAND ple_hash_test)
 flyx_add_unit_test(rope_interleaved_test ops/rope/interleaved_test.cpp)
 add_test(NAME rope_interleaved COMMAND rope_interleaved_test)
+flyx_add_unit_test(draft_tree_test ops/draft/tree_test.cpp)
+add_test(NAME draft_tree COMMAND draft_tree_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
 add_test(NAME direct_file COMMAND direct_file_test)
 flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)

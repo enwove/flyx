@@ -348,7 +348,7 @@ class Engine {
   // tree when round_trees()[i], and costs round_ms()[i] at a context of round_ms_at() tokens and
   // round_ms_per_token()[i] more for every token past it (0 at load, a round costing the same at any context: RoundCosts
   // learns more); round_name(i) says so ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's trunk, the
-  // drafter's chain its first drafts are (its widest chain's width); 0 for a chain.
+  // drafter's chain its first drafts are (one pass of its block, at most FLYX_SEQUENTIAL_TRUNK drafts); 0 for a chain.
   const std::vector<int>& widths() const { return plans_.widths; }
   const std::vector<int>& round_drafters() const { return plans_.drafters; }
   const std::vector<bool>& round_trees() const { return plans_.drafter_trees; }

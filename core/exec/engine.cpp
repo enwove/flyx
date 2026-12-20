@@ -300,6 +300,11 @@ int first_qsa_sink(const flyx_model_desc& d) {
   return sink == INT32_MAX ? 0 : sink;
 }
 
+// A tree round's trunk (round_trunks): its first drafts, the chain one pass of its drafter's block makes (`chain`,
+// Model::block_drafts; 0: as wide as the tree), at most FLYX_SEQUENTIAL_TRUNK drafts, as the drafter's kernel drafts
+// it (ops/draft/ref.h tree_trunk).  So a block that reaches past the tree (DFlash2's of 16 rows) leaves it branches.
+int tree_trunk(int width, int chain) { return std::min({width, chain > 0 ? chain : width, FLYX_SEQUENTIAL_TRUNK}); }
+
 std::mutex& builtin_backends_mu() {
   static std::mutex mu;
   return mu;
@@ -681,10 +686,8 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   round_ms_at_ = 64;
   round_trunks_.assign(n_plans, 0);
   for (size_t i = 0; i < n_plans; ++i) {
-    if (plans_.drafter_trees[i]) {
-      const int chain = model_->block_drafts(plans_.drafters[i]);
-      round_trunks_[i] = std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
-    }
+    if (plans_.drafter_trees[i])
+      round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
   }
   scratch_keep_ = scratch_short_ = 0;
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
@@ -798,12 +801,9 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   round_tokens_.resize(plans_.widths.size());
   round_ms_at_ = 0;
   round_trunks_.assign(plans_.widths.size(), 0);
-  // A tree's trunk: the chain one pass of its drafter's block makes (ops/draft/ref.h).
   for (size_t i = 0; i < plans_.widths.size(); ++i)
-    if (plans_.drafter_trees[i]) {
-      const int chain = model_->block_drafts(plans_.drafters[i]);
-      round_trunks_[i] = std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
-    }
+    if (plans_.drafter_trees[i])
+      round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
