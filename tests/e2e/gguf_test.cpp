@@ -131,9 +131,10 @@ std::string refusal(const std::string& path, const std::string& backend, const L
   return why.empty() ? "refused, no reason given" : why;
 }
 
-// The inputs a file's NVFP4 matrices take here, for the float64 backend to round its the same way: as the file has
-// it (""), or, on a GPU without FP4 tensor cores (before sm_120), where the engine gives them bf16 inputs by itself,
-// bf16 ones ("exact", --activations exact). The file loads either way.
+// The inputs a file's NVFP4 matrices take here, for the float64 backend to round its the same way: the default ("":
+// on FP4 tensor cores NVFP4 ones in passes of more than 16 rows for each matrix whose K is a multiple of 128), or, on
+// a GPU without FP4 tensor cores (before sm_120), where the engine gives them bf16 inputs by itself, bf16 ones
+// ("exact", --activations exact). The file loads either way.
 std::string fp4_inputs_here(const std::string& path, const std::string& backend, const std::string& what) {
   std::string why;
   const auto e = engine(path, backend, {.prefill_chunk = 64}, &why);
@@ -367,11 +368,26 @@ void packed(const std::string& dir, const std::string& backend) {
   // attention's q | gate rows reordered as they go, the MTP layer's too.
   const std::string nv = dir + "/tiny_nvfp4.gguf";
   const std::string act = fp4_inputs_here(nv, backend, "GGML NVFP4 Qwen3.5");
+  // Passes of up to 64 rows are held to the float64 backend's tokens with bf16 inputs (W4A16; the W4A4 kernels read the
+  // same planes). By default, on FP4 tensor cores, its 128-wide matrices (attention's out projection, the MLP's down,
+  // the MTP layer's eh_proj) take NVFP4 inputs in passes of more than 16 rows, and this file's long prompts sit on
+  // their 4-bit boundaries: on the float64 backend alone, rounding K/V to FP8 instead of 16 bits parts 17 of the first
+  // case's 24 places teacher forced with NVFP4 inputs by K (each place whose prompt's last pass has more than 16 rows)
+  // and none with bf16 inputs; tiny_nvfp4.flyx (the same layers, other values) parts none either way. So the float64
+  // backend's tokens cannot hold this file's NVFP4 inputs: nvfp4_inputs holds those of tiny_nvfp4.flyx teacher forced,
+  // and here the default is held to plain decoding with the MTP drafter (rule 4). Passes of up to 16 rows take bf16
+  // inputs either way.
+  const std::string act_long = act.empty() ? "bf16" : act;
   auto nref = engine(nv, "cpu_ref", {.activations = act});
-  auto nref_long = engine(nv, "cpu_ref", {.prefill_chunk = 64, .activations = act});
+  auto nref_long = engine(nv, "cpu_ref", {.prefill_chunk = 64, .activations = act_long});
   auto nplain = engine(nv, backend, {.activations = act});
-  auto nplain_long = engine(nv, backend, {.prefill_chunk = 64, .activations = act});
+  auto nplain_long = engine(nv, backend, {.prefill_chunk = 64, .activations = act_long});
   auto nspec = engine(nv, backend, {.speculative = true, .activations = act});
+  std::unique_ptr<Engine> by_k_long, by_k_spec_long;  // the default on FP4 tensor cores: NVFP4 inputs by K
+  if (act.empty()) {
+    by_k_long = engine(nv, backend, {.prefill_chunk = 64});
+    by_k_spec_long = engine(nv, backend, {.speculative = true, .prefill_chunk = 64});
+  }
   for (const auto& item : golden.at("cases")) {
     const auto p = item.at("prompt").get<std::vector<int32_t>>();
     const auto want = tokens_of(*nref, p, 48);
@@ -380,7 +396,14 @@ void packed(const std::string& dir, const std::string& backend) {
     auto longer = p;
     for (int i = 0; i < 70; ++i) longer.push_back(want[size_t(i) % want.size()]);
     check(tokens_of(*nplain_long, longer, 24) == tokens_of(*nref_long, longer, 24),
-          "GGML NVFP4 Qwen3.5: a long prompt, prefill in passes of up to 64 rows");
+          "GGML NVFP4 Qwen3.5: a long prompt, prefill in passes of up to 64 rows (" + act_long + " inputs)");
+    if (by_k_long) {
+      check(tokens_of(*by_k_spec_long, longer, 24) == tokens_of(*by_k_long, longer, 24),
+            "GGML NVFP4 Qwen3.5: a long prompt in passes of up to 64 rows, NVFP4 inputs by K: the MTP drafter changes "
+            "nothing");
+      check(tokens_of(*by_k_spec_long, longer, 24, true) == tokens_of(*by_k_long, longer, 24, true),
+            "  the same, seeded sampling");
+    }
   }
 }
 
@@ -2394,26 +2417,43 @@ void nvfp4_inputs(const std::string& dir, const std::string& backend) {
   }
   auto spec = engine(path, backend, {.speculative = true, .prefill_chunk = 64});
   check(tokens_of(*plain, prompt, 32) == tokens_of(*spec, prompt, 32), "NVFP4 inputs: the MTP drafter changes nothing");
-  // Asked for by name (--activations nvfp4/bf16, or nvfp4 alone) in a file of the same weights that says bf16 inputs:
-  // the tokens of the file that says NVFP4, greedy and sampled; by default, that file's with --activations exact.
+  // A file of the same weights that says bf16 inputs: NVFP4 ones by default on FP4 tensor cores (whatever the file
+  // says), and asked for by name (--activations nvfp4/bf16, or nvfp4 alone), the tokens of the file that says NVFP4,
+  // greedy and sampled; any other word (bf16, exact) gives bf16 inputs, that file's tokens with --activations exact.
   const std::string a16 = dir + "/tiny_w4a4_a16.flyx";
   auto asked = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4/bf16"});
   auto asked_bare = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4"});
   auto as_said = engine(a16, backend, {.prefill_chunk = 64});
+  auto bf16_asked = engine(a16, backend, {.prefill_chunk = 64, .activations = "bf16"});
   auto exact = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+  auto exact_a16 = engine(a16, backend, {.prefill_chunk = 64, .activations = "exact"});
   for (bool sampling : {false, true}) {
     const std::string how = sampling ? "sampled" : "greedy";
     const std::vector<int32_t> said_nvfp4 = tokens_of(*plain, prompt, 32, sampling);
+    const std::vector<int32_t> bf16_inputs = tokens_of(*exact, prompt, 32, sampling);
     check(tokens_of(*asked, prompt, 32, sampling) == said_nvfp4,
           "NVFP4 inputs asked for in a file that says bf16: the tokens of the file that says NVFP4 (" + how + ")");
     check(tokens_of(*asked_bare, prompt, 32, sampling) == said_nvfp4,
           "  asked for as nvfp4 alone: the same tokens (" + how + ")");
-    check(tokens_of(*as_said, prompt, 32, sampling) == tokens_of(*exact, prompt, 32, sampling),
-          "  not asked for: that file's with --activations exact (" + how + ")");
+    check(tokens_of(*as_said, prompt, 32, sampling) == said_nvfp4,
+          "  not asked for: the same tokens, NVFP4 inputs by default on FP4 tensor cores (" + how + ")");
+    check(tokens_of(*bf16_asked, prompt, 32, sampling) == bf16_inputs &&
+              tokens_of(*exact_a16, prompt, 32, sampling) == bf16_inputs,
+          "  --activations bf16 or exact: bf16 inputs, the tokens of the file that says NVFP4 with exact (" + how + ")");
   }
-  // Asked for where this backend cannot compute them, refused: 64-wide NVFP4 weights (the W4A4 kernels' tile of K is
-  // 128). A model without NVFP4 weights gives what it gives without the word.
-  const std::string why = refusal(dir + "/tiny_nvfp4.flyx", backend, {.activations = "nvfp4/bf16"});
+  // 64-wide NVFP4 weights beside 128-wide ones (the tiny Qwen3.5: its attention's out projection and its MLP's down
+  // 128 wide): by default NVFP4 inputs for the 128-wide ones alone (the W4A4 kernels' tile of K is 128), the float64
+  // backend's tokens teacher forced; asked for by name, refused (the 64-wide ones cannot take them here). A model
+  // without NVFP4 weights gives what it gives without the word.
+  const std::string narrow = dir + "/tiny_nvfp4.flyx";
+  for (int chunk : {16, 64}) {
+    const auto want = tokens_of(*engine(narrow, "cpu_ref", {.prefill_chunk = chunk}), prompt, 32);
+    const int agree = forced_agreement(*engine(narrow, backend, {.prefill_chunk = chunk}), prompt, want);
+    check(agree >= 30, "NVFP4 inputs by K (64-wide beside 128-wide matrices): teacher forced, the float64 backend's "
+                       "tokens at " + std::to_string(agree) + " of 32 places, prefill in passes of up to " +
+                       std::to_string(chunk) + " rows");
+  }
+  const std::string why = refusal(narrow, backend, {.activations = "nvfp4/bf16"});
   check(why.find("a multiple of 128") != std::string::npos,
         "NVFP4 inputs asked for with K = 64: refused (" + why + ")");
   const std::vector<int32_t> short_prompt(prompt.begin(), prompt.begin() + 40);

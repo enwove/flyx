@@ -114,6 +114,9 @@ namespace {
 // norm_a4: rmsnorm_nvfp4 into the scratch's planes, then Launch::a4_k): a prompt pass's rows (more than 16, not a wide
 // round's) on NVFP4 weights that would round rmsnorm_split's float32 rows into those planes themselves
 // (prefill_rows_bf16), H within the kernel's registers.  The same bytes in the planes; no float32 rows written or read.
+// Each caller passes the one GEMM that reads the norm's rows (no sibling projection, adapter or tap reads them), and
+// prefill_rows_bf16 is that GEMM's own choice for K = H (NVFP4 inputs by K: backend.cpp nvfp4_inputs, gemm_prefill.cu
+// w4a4), so a weight of bf16 inputs, or of a K the W4A4 kernels do not take, still gets rmsnorm_split's rows.
 bool norm_a4(const Lin& w, int H, int R, const Launch& L) {
   return R > 16 && !L.round_rows && opts(L).norm_a4 && !w.packed() && w.q && prefill_rows_bf16(L, w.q, H) &&
          rmsnorm_nvfp4_takes(H);

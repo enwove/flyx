@@ -41,6 +41,9 @@ class ReplyText {
   // Every token pushed, and how many of them the shown text covers.
   const std::vector<int32_t>& tokens() const { return tokens_; }
   size_t published() const { return published_; }
+  // The reply's tokens: those up to the one completing the stop string that ended it, else every token pushed.  A
+  // push can hold tokens past that one (a speculative round's); they are no reply's, however the tokens were grouped.
+  size_t generated() const { return stop_string_.empty() ? tokens_.size() : stop_tokens_; }
 
  private:
   void show(std::string_view text);
@@ -53,6 +56,7 @@ class ReplyText {
   std::vector<int32_t> tokens_;
   std::vector<size_t> token_end_;  // byte offset of the text after each token
   size_t bytes_ = 0, shown_bytes_ = 0, published_ = 0;
+  size_t stop_tokens_ = 0;         // the tokens up to the one completing the stop string (set with stop_string_)
   std::string held_;               // decoded, not shown yet: might be the start of a stop string
   size_t longest_stop_ = 0;
   std::string stop_string_;

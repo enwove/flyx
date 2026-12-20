@@ -644,8 +644,10 @@ void launch_tc_by(int cfg, const bf16* a, const bf16* W, const uint8_t* Q, const
 }
 
 namespace {
-// Whether NVFP4 weights of this K take NVFP4 inputs here (the W4A4 kernels): the model's weights do (checked at
-// open: the device has the kernels, every such K % 128 == 0) and the scratch holds their codes.
+// Whether NVFP4 weights of this K take NVFP4 inputs here (the W4A4 kernels): the model's weights do, this K is a
+// multiple of their tile of 128 (checked at open, nvfp4_inputs: the device has the kernels, every NVFP4 weight of such
+// a K takes NVFP4 inputs and every other one bf16 ones, W4A16 on the bf16 tensor cores) and the scratch holds their
+// codes.
 bool w4a4(const Launch& L, int K) {
   const Scratch& sc = scratch(L);
   return opts(L).prefill_fp4 && K % 128 == 0 && sc.q4 && gemm_w4a4_supported();

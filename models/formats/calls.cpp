@@ -2,6 +2,7 @@
 #include "models/formats/calls.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <utility>
@@ -462,8 +463,257 @@ void skip_ws(std::string_view s, size_t* pos) {
   }
 }
 
+// A JSON object's text as it streams, from just past its opening '{': which bytes keep it the beginning of an object
+// parse_json reads, and the text that ends it there.  A byte that no valid JSON continues is refused, so whatever was
+// taken, plus completion(), always parses.  holding() says the last bytes taken must not be streamed yet: after a ','
+// (until the next key or element begins: a reply that ends there would need a made-up one) and an unfinished UTF-8
+// character (a stream never splits one); completion() leaves those bytes out.
+class JsonPrefix {
+ public:
+  bool take(unsigned char c) {
+    if (depth_ == 0) return false;
+    if (tok_ == kString) return string_byte(c);
+    if (tok_ == kLiteral) {
+      if (c != uint8_t(lit_[lit_pos_])) return false;
+      if (lit_[++lit_pos_] == '\0') end_value();
+      return true;
+    }
+    if (tok_ == kNumber) {
+      if (number_byte(c)) return true;
+      if (!number_may_end()) return false;
+      const Expect before = expect_;
+      end_value();  // the number ended at the byte before c, which begins what follows it
+      if (structural(c)) return true;
+      tok_ = kNumber;  // refused: as it was
+      expect_ = before;
+      return false;
+    }
+    return structural(c);
+  }
+  bool closed() const { return depth_ == 0; }
+  bool holding() const { return after_comma_ || utf8_need_ > 0; }
+
+  std::string completion() const {
+    std::string s;
+    if (tok_ == kString) {
+      if (esc_ == 1) {
+        s += want_low_ ? "udc00" : "\\";
+      } else if (esc_ >= 2) {
+        const int at = esc_ - 2;  // hex digits written
+        if (want_low_) {
+          s += std::string_view("dc00").substr(size_t(at));
+        } else {
+          s.append(size_t(4 - at), '0');
+          const uint32_t v = uint32_t(hex_) << (4 * (4 - at));
+          if (v >= 0xD800 && v <= 0xDBFF) s += "\\udc00";  // a high surrogate needs its low one
+        }
+      } else if (want_low_) {
+        s += "\\udc00";
+      }
+      s += '"';
+      if (key_) s += ":null";
+    } else if (tok_ == kNumber) {
+      if (!number_may_end()) s += '0';
+    } else if (tok_ == kLiteral) {
+      s += lit_ + lit_pos_;
+    } else if (expect_ == kColon) {
+      s += ":null";
+    } else if (expect_ == kValue && !after_comma_) {
+      s += "null";
+    }
+    for (int i = depth_; i-- > 0;) s += stack_[size_t(i)];
+    return s;
+  }
+
+ private:
+  enum Expect : uint8_t { kKeyOrEnd, kKey, kColon, kValueOrEnd, kValue, kAfterValue };
+  enum Token : uint8_t { kNone, kString, kNumber, kLiteral };
+  enum Number : uint8_t { kMinus, kZero, kInt, kDot, kFrac, kE, kESign, kExp };
+
+  void end_value() {
+    tok_ = kNone;
+    expect_ = kAfterValue;
+  }
+
+  bool close(unsigned char c) {
+    if (uint8_t(stack_[size_t(depth_ - 1)]) != c) return false;
+    --depth_;
+    expect_ = kAfterValue;
+    return true;
+  }
+
+  bool structural(unsigned char c) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return true;
+    switch (expect_) {
+      case kKeyOrEnd:
+        if (c == '}') return close(c);
+        [[fallthrough]];
+      case kKey:
+        if (c != '"') return false;
+        begin_string(true);
+        return true;
+      case kColon:
+        if (c != ':') return false;
+        expect_ = kValue;
+        return true;
+      case kValueOrEnd:
+        if (c == ']') return close(c);
+        [[fallthrough]];
+      case kValue:
+        return begin_value(c);
+      case kAfterValue:
+        if (c == ',') {
+          expect_ = stack_[size_t(depth_ - 1)] == '}' ? kKey : kValue;
+          after_comma_ = true;
+          return true;
+        }
+        return (c == '}' || c == ']') && close(c);
+    }
+    return false;
+  }
+
+  void begin_string(bool key) {
+    tok_ = kString;
+    key_ = key;
+    after_comma_ = false;
+  }
+
+  bool begin_value(unsigned char c) {
+    if (c == '"') {
+      begin_string(false);
+      return true;
+    }
+    if (c == '{' || c == '[') {
+      if (depth_ >= interfaces::kMaxJsonDepth) return false;  // parse_json would refuse it
+      stack_[size_t(depth_++)] = c == '{' ? '}' : ']';
+      expect_ = c == '{' ? kKeyOrEnd : kValueOrEnd;
+    } else if (c == '-' || (c >= '0' && c <= '9')) {
+      tok_ = kNumber;
+      num_ = c == '-' ? kMinus : c == '0' ? kZero : kInt;
+    } else if (c == 't' || c == 'f' || c == 'n') {
+      tok_ = kLiteral;
+      lit_ = c == 't' ? "true" : c == 'f' ? "false" : "null";
+      lit_pos_ = 1;
+    } else {
+      return false;
+    }
+    after_comma_ = false;
+    return true;
+  }
+
+  bool number_may_end() const { return num_ == kZero || num_ == kInt || num_ == kFrac || num_ == kExp; }
+
+  // The number's next byte, by JSON's grammar: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?
+  bool number_byte(unsigned char c) {
+    const bool digit = c >= '0' && c <= '9';
+    const bool exponent = c == 'e' || c == 'E';
+    Number next;
+    if (digit) {
+      if (num_ == kZero) return false;
+      next = num_ == kMinus ? (c == '0' ? kZero : kInt) : num_ == kDot ? kFrac : num_ == kE || num_ == kESign ? kExp : num_;
+    } else if (c == '.' && (num_ == kZero || num_ == kInt)) {
+      next = kDot;
+    } else if (exponent && (num_ == kZero || num_ == kInt || num_ == kFrac)) {
+      next = kE;
+    } else if ((c == '+' || c == '-') && num_ == kE) {
+      next = kESign;
+    } else {
+      return false;
+    }
+    num_ = next;
+    return true;
+  }
+
+  static int hex_digit(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  }
+
+  // A byte inside a string: escapes (\uXXXX surrogates paired) and UTF-8 checked as nlohmann's lexer checks them.
+  bool string_byte(unsigned char c) {
+    if (utf8_need_ > 0) {
+      if (c < utf8_lo_ || c > utf8_hi_) return false;
+      --utf8_need_;
+      utf8_lo_ = 0x80;
+      utf8_hi_ = 0xBF;
+      return true;
+    }
+    if (esc_ == 1) {
+      if (c == 'u') {
+        esc_ = 2;
+        hex_ = 0;
+        return true;
+      }
+      if (want_low_ || !(c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't'))
+        return false;
+      esc_ = 0;
+      return true;
+    }
+    if (esc_ >= 2) {
+      const int d = hex_digit(c);
+      if (d < 0) return false;
+      const int at = esc_ - 2;
+      // Each digit must leave a code an escape can still end as: a low surrogate right after a high one, never
+      // a low surrogate alone.
+      if (want_low_ && ((at == 0 && d != 0xD) || (at == 1 && d < 0xC))) return false;
+      if (!want_low_ && at == 1 && hex_ == 0xD && d >= 0xC) return false;
+      hex_ = uint16_t(hex_ << 4 | d);
+      if (++esc_ == 6) {
+        esc_ = 0;
+        if (want_low_) want_low_ = false;
+        else if (hex_ >= 0xD800 && hex_ <= 0xDBFF) want_low_ = true;
+      }
+      return true;
+    }
+    if (c == '\\') {
+      esc_ = 1;
+      return true;
+    }
+    if (want_low_) return false;
+    if (c == '"') {
+      tok_ = kNone;
+      expect_ = key_ ? kColon : kAfterValue;
+      return true;
+    }
+    if (c < 0x20) return false;
+    if (c < 0x80) return true;
+    auto lead = [&](uint8_t need, uint8_t lo, uint8_t hi) {
+      utf8_need_ = need;
+      utf8_lo_ = lo;
+      utf8_hi_ = hi;
+      return true;
+    };
+    if (c >= 0xC2 && c <= 0xDF) return lead(1, 0x80, 0xBF);
+    if (c == 0xE0) return lead(2, 0xA0, 0xBF);
+    if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) return lead(2, 0x80, 0xBF);
+    if (c == 0xED) return lead(2, 0x80, 0x9F);
+    if (c == 0xF0) return lead(3, 0x90, 0xBF);
+    if (c >= 0xF1 && c <= 0xF3) return lead(3, 0x80, 0xBF);
+    if (c == 0xF4) return lead(3, 0x80, 0x8F);
+    return false;
+  }
+
+  std::array<char, interfaces::kMaxJsonDepth> stack_{'}'};  // the closers of the open containers, outermost first
+  int depth_ = 1;
+  Expect expect_ = kKeyOrEnd;
+  Token tok_ = kNone;
+  bool after_comma_ = false;
+  bool key_ = false;        // the string being read is a key
+  uint8_t esc_ = 0;         // 0: none, 1: after '\', 2 + n: n hex digits of a \u escape read
+  uint16_t hex_ = 0;        // those digits' value
+  bool want_low_ = false;   // a high surrogate escape was read: its low one comes next
+  uint8_t utf8_need_ = 0;   // continuation bytes the character being read still needs
+  uint8_t utf8_lo_ = 0x80, utf8_hi_ = 0xBF;  // the range the next of them must fall in
+  Number num_ = kInt;
+  const char* lit_ = "";
+  uint8_t lit_pos_ = 0;
+};
+
 // Streaming JSON tool-call parser: when the body starts with {"name": "<fn>", "arguments": {...,
-// emits kToolCallStart immediately and streams the raw JSON arguments object incrementally.
+// emits kToolCallStart immediately and streams the JSON arguments object as it arrives: only bytes that keep it valid
+// JSON (JsonPrefix), so that the deltas, with what finish() adds, always parse to the arguments the call reports.
 // Falls back to buffered read_json_call() for stringified arguments or non-canonical key order.
 class JsonCallStream final : public CallStream {
  public:
@@ -478,7 +728,7 @@ class JsonCallStream final : public CallStream {
     }
     if (!started_) raw_.append(chunk);
     buf_.append(chunk);
-    step(false, out);
+    step(out);
   }
 
   bool finish(std::vector<OutputEvent>* out) override {
@@ -491,40 +741,10 @@ class JsonCallStream final : public CallStream {
       state_ = kDone;
       return true;
     }
-    if (state_ == kStreamArgs) {
-      step(true, out);
-      if (!stack_.empty()) {
-        std::string containers(stack_.rbegin(), stack_.rend());
-        std::string str_close;
-        if (in_str_) {
-          if (esc_) str_close.push_back('\\');
-          str_close.push_back('"');
-        }
-        std::vector<std::string> candidates;
-        candidates.push_back(str_close + containers);
-        if (in_str_) {
-          candidates.push_back(str_close + ":null" + containers);
-        } else {
-          size_t end = args_raw_.size();
-          while (end > 0 && (args_raw_[end - 1] == ' ' || args_raw_[end - 1] == '\t' || args_raw_[end - 1] == '\n' ||
-                             args_raw_[end - 1] == '\r'))
-            --end;
-          const char last = end > 0 ? args_raw_[end - 1] : '\0';
-          if (last == ':') candidates.push_back("null" + containers);
-          else if (last == '"') candidates.push_back(":null" + containers);
-        }
-        for (const std::string& suffix : candidates) {
-          ojson try_parsed = interfaces::parse_json(args_raw_ + suffix);
-          if (!try_parsed.is_discarded() && try_parsed.is_object()) {
-            args_raw_ += suffix;
-            emit_delta(out, suffix);
-            stack_.clear();
-            in_str_ = false;
-            esc_ = false;
-            break;
-          }
-        }
-      }
+    if (state_ == kStreamArgs) {  // the reply ended inside the arguments (a token limit, a malformed object)
+      std::string suffix = args_.completion();
+      args_raw_ += suffix;
+      emit_delta(out, std::move(suffix));
     }
     ojson parsed = interfaces::parse_json(args_raw_);
     ToolCall call;
@@ -538,7 +758,7 @@ class JsonCallStream final : public CallStream {
  private:
   enum State { kHeader, kStreamArgs, kDone, kBufferAll };
 
-  void step(bool final, std::vector<OutputEvent>* out) {
+  void step(std::vector<OutputEvent>* out) {
     if (state_ == kHeader) {
       size_t p = 0;
       std::string k1, fn, k2;
@@ -581,51 +801,34 @@ class JsonCallStream final : public CallStream {
       emit_start(out, name_);
       emit_delta(out, "{");
       args_raw_ = "{";
-      stack_.assign(1, '}');
-      in_str_ = false;
-      esc_ = false;
-      scan_ = 0;
       buf_.erase(0, p);
       raw_.clear();
       state_ = kStreamArgs;
     }
 
     if (state_ == kStreamArgs) {
-      size_t end_pos = buf_.size();
-      bool closed = false;
-      for (; scan_ < buf_.size(); ++scan_) {
-        const char c = buf_[scan_];
-        if (in_str_) {
-          if (esc_) esc_ = false;
-          else if (c == '\\') esc_ = true;
-          else if (c == '"') in_str_ = false;
-          continue;
+      // Bytes past one no JSON continues (refused_) are not the arguments'; the call ends before them.
+      std::string piece;
+      size_t i = 0;
+      for (; i < buf_.size() && !refused_; ++i) {
+        if (!args_.take(uint8_t(buf_[i]))) {
+          refused_ = true;
+          break;
         }
-        if (c == '"') in_str_ = true;
-        else if (c == '{') stack_.push_back('}');
-        else if (c == '[') stack_.push_back(']');
-        else if ((c == '}' || c == ']') && !stack_.empty() && stack_.back() == c) {
-          stack_.pop_back();
-          if (stack_.empty()) {
-            end_pos = scan_ + 1;
-            closed = true;
-            break;
-          }
+        held_ += buf_[i];
+        if (!args_.holding()) {
+          piece += held_;
+          held_.clear();
+        }
+        if (args_.closed()) {
+          state_ = kDone;
+          break;
         }
       }
-      size_t safe = end_pos;
-      if (!closed && !final) safe -= trailing_incomplete_utf8(std::string_view(buf_).substr(0, safe));
-      if (safe > 0) {
-        std::string piece = buf_.substr(0, safe);
+      buf_.clear();
+      if (!piece.empty()) {
         args_raw_ += piece;
         emit_delta(out, std::move(piece));
-        buf_.erase(0, safe);
-        scan_ = scan_ > safe ? scan_ - safe : 0;
-      }
-      if (closed) {
-        buf_.clear();
-        scan_ = 0;
-        state_ = kDone;
       }
     }
   }
@@ -633,10 +836,9 @@ class JsonCallStream final : public CallStream {
   const std::vector<ojson>* tools_;
   State state_ = kHeader;
   bool started_ = false;
-  std::vector<char> stack_;
-  bool in_str_ = false;
-  bool esc_ = false;
-  size_t scan_ = 0;
+  JsonPrefix args_;        // the arguments object read so far (kStreamArgs)
+  std::string held_;       // bytes it took but holds back
+  bool refused_ = false;   // a byte no JSON continues came: the rest is ignored
   std::string raw_;
   std::string buf_;
   std::string name_;

@@ -814,8 +814,13 @@ bool Generation::deliver(const flyx_round_result& r) {
   }
   if (n_shown > 0) {
     reply_.push(shown, n_shown);
-    // A stop string inside these tokens ends the reply, whatever else did.
-    if (!reply_.stop_string().empty()) finish_ = FLYX_FINISH_STOP;
+    // A stop string inside these tokens ends the reply, whatever else did, at the token completing it: the tokens
+    // after that one (a speculative round's) are no reply's, as a stop token's are not, so a reply's count is plain
+    // decoding's whatever its rounds accepted.
+    if (!reply_.stop_string().empty()) {
+      finish_ = FLYX_FINISH_STOP;
+      emitted_ -= static_cast<int>(reply_.tokens().size() - reply_.generated());
+    }
     if (reply_.refused()) s_->cancel();
   }
   if (!finish_ && cancelled()) finish_ = FLYX_FINISH_CANCEL;
