@@ -273,14 +273,17 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
       u = u + lora_dot<G>(ur + lg.rank, lg.up + size_t(at) * lg.rank, lg.rank, lg.scale);
     }
   };
+  const bool gated = act != FLYX_MOE_RELU2;  // RELU2: rows of I values, no second half to read
   if (i + 1 >= I) {
-    float g = r[i], u = r[I + i];
+    float g = r[i], u = gated ? r[I + i] : 0.f;
     adapt(g, u, i);
-    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i, eval_glu_act(act, exact, g, u));
+    put<true>(o, size_t(row) * ld_out + i, size_t(row) * I + i, gated ? eval_glu_act(act, exact, g, u) : relu2(g));
     return;
   }
   float g0, g1, u0, u1;
-  if (((reinterpret_cast<uintptr_t>(r + i) | reinterpret_cast<uintptr_t>(r + I + i)) & 7) == 0) {
+  if (!gated) {
+    g0 = r[i], g1 = r[i + 1], u0 = u1 = 0.f;
+  } else if (((reinterpret_cast<uintptr_t>(r + i) | reinterpret_cast<uintptr_t>(r + I + i)) & 7) == 0) {
     const float2 gv = *reinterpret_cast<const float2*>(r + i);
     const float2 uv = *reinterpret_cast<const float2*>(r + I + i);
     g0 = gv.x, g1 = gv.y, u0 = uv.x, u1 = uv.y;
@@ -289,8 +292,8 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   }
   adapt(g0, u0, i);
   adapt(g1, u1, i + 1);
-  const float a = eval_glu_act(act, exact, g0, u0);
-  const float b = eval_glu_act(act, exact, g1, u1);
+  const float a = gated ? eval_glu_act(act, exact, g0, u0) : relu2(g0);
+  const float b = gated ? eval_glu_act(act, exact, g1, u1) : relu2(g1);
   if (o.also && !o.q8) {  // (put_q8_pairs writes its own)
     o.also[size_t(row) * I + i] = a;
     o.also[size_t(row) * I + i + 1] = b;

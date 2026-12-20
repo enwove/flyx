@@ -199,7 +199,11 @@ extern "C" {
 /* ABI 134: FLYX_COLD_CAP_DENSE_MLP_CPU (bit 6) and FLYX_COLD_CAP_DENSE_MLP_EXACT (bit 7) on cold_layer_caps so
  * per-physical-layer capabilities report both cold routed experts (bits 0-5) and CPU-executable dense MLPs (bits 6-7)
  * without adding a new callback. */
-#define FLYX_BACKEND_ABI_VERSION 134u
+/* ABI 135: Mamba-2 mixers and gateless experts (Nemotron-H).  flyx_gdn_rule: flyx_gdn_block::rule with conv_b and D
+ * (appended), flyx_state::gdn_rule (in place of pad0), since a commit folds the state by the same rule.
+ * FLYX_MOE_RELU2: an MoE block, and its shared expert, with no gate (gate_up the experts' up alone, shared_gate -1),
+ * and a shared expert added as it is (shared_router -1). */
+#define FLYX_BACKEND_ABI_VERSION 135u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -439,7 +443,7 @@ typedef enum {
 
 typedef enum {
   FLYX_STATE_KV = 1,     /* `layers` K/V caches of n_kv x head_dim per position */
-  FLYX_STATE_GDN = 2,    /* gated delta net: state [nv][dv][dk], conv window [conv - 1][2 nk dk + nv dv] */
+  FLYX_STATE_GDN = 2,    /* gated delta net or Mamba-2: state [nv][dv][dk], conv window [conv - 1][2 nk dk + nv dv] */
   FLYX_STATE_RING = 3,   /* `width` floats per position, kept for the positions a rollback can reach */
   /* Causal short-convolution recurrent history (ABI 45): `conv - 1` rows of `channels` float32 values per logical
    * layer; folded to accepted rows at commit, rewound inside FLYX_ROUND_SLOTS, and saved in checkpoints/snapshots. */
@@ -460,7 +464,7 @@ typedef struct {
   int32_t head_order;                  /* GDN: flyx_gdn_head_order */
   int32_t window;                      /* KV (ABI 45): sliding window size (> 0: fixed ring); 0 = full context */
   int32_t channels;                    /* SHORTCONV (ABI 45): channel count per logical layer */
-  int32_t pad0;
+  int32_t gdn_rule;                    /* GDN (ABI 135): flyx_gdn_rule, its block's: how a commit folds its rows */
 } flyx_state;
 
 /* Layouts a model file may store the same weights in.  A description names
@@ -489,6 +493,13 @@ typedef enum {
   FLYX_GDN_DECAY_LOG = 0,           /* A_log */
   FLYX_GDN_DECAY_NEG_EXP = 1        /* -exp(A_log) (GGUF's ssm_a) */
 } flyx_gdn_decay;
+
+/* The recurrence of a FLYX_BLOCK_GDN block (ABI 135): a state row s [dk] per value channel either way, decayed by e^g
+ * and moved along k, read by q. */
+typedef enum {
+  FLYX_GDN_RULE_DELTA = 0,          /* gated delta net: s += k beta (v - s . k) */
+  FLYX_GDN_RULE_SSM = 1             /* Mamba-2 (its selective state space): s += k dt v (flyx_gdn_block) */
+} flyx_gdn_rule;
 
 typedef enum {
   FLYX_BLOCK_EMBED = 1,
@@ -665,6 +676,13 @@ typedef struct {
   flyx_lora lora[FLYX_GDN_LINS];
   int32_t lora_head_order;             /* flyx_gdn_head_order */
   int32_t body_only, out_gate_act;     /* output gate: 0 SiLU, 1 sigmoid. The convolution always uses SiLU. */
+  /* ABI 135.  rule FLYX_GDN_RULE_SSM: Mamba-2's mixer (ops/gdn/ref.h ssm_row) on the same shapes, nk its groups, nv its
+   * heads of dv channels, dk its state size.  qkv's rows are x [nv dv] | B [nk dk] | C [nk dk] (v | k | q), through the
+   * causal conv with conv_b [2 nk dk + nv dv] (-1: none) and SiLU, not normalised; b is dt's projection, a is -1:
+   *   dt = softplus(b(h) + dt_bias),  g = -exp(A_log) dt,  s = e^g s + dt B x,  o = s . C + D x   (D [nv])
+   * then x += out(w * rmsnorm(o * silu(z(h)))), the norm over each group's nv / nk dv channels (out_norm's w [nv dv]).
+   * Grouped heads, SiLU gates, no adapters, not a body.  rule FLYX_GDN_RULE_DELTA: conv_b and D -1. */
+  int32_t rule, conv_b, D;
 } flyx_gdn_block;
 
 /* x += down(act(gate(h)) * up(h)), h = norm(x).  ABI 61: with body_only the input is already mixed (a body inside
@@ -1036,8 +1054,16 @@ typedef struct {
 /* An expert's activation on its gate and up rows (ABI 86), and an MLP block's (ABI 91: SWIGLU or GELU_TANH,
  * flyx_mlp_block.act).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's (situ_beta, situ_linear_beta).  SWIGLU_OAI
  * (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit, act_limit), (u + 1) * g * sigmoid(act_alpha * g).
- * GELU_TANH (ABI 91, Gemma 4): gelu_tanh(gate) * up.  ops/activation/ref.h. */
-typedef enum { FLYX_MOE_SWIGLU = 0, FLYX_MOE_SITU = 1, FLYX_MOE_SWIGLU_OAI = 2, FLYX_MOE_GELU_TANH = 3 } flyx_moe_act;
+ * GELU_TANH (ABI 91, Gemma 4): gelu_tanh(gate) * up.  RELU2 (ABI 135, Nemotron-H): relu(up)^2, an expert with no
+ * gate: gate_up is its one matrix before down, [E, I, H] (gate and up -1; no separate_gate_up, biases or adapters),
+ * and its shared expert has no gate either (shared_gate -1).  ops/activation/ref.h. */
+typedef enum {
+  FLYX_MOE_SWIGLU = 0,
+  FLYX_MOE_SITU = 1,
+  FLYX_MOE_SWIGLU_OAI = 2,
+  FLYX_MOE_GELU_TANH = 3,
+  FLYX_MOE_RELU2 = 4
+} flyx_moe_act;
 
 /* Sparse Mixture-of-Experts block (ABI 45): optional depth-residual mix and cross-pass FFN controller,
  * RMSNorm, F32 router (softmax or sigmoid + optional bias), top-k routing with optional normalization & scale,
@@ -1050,7 +1076,7 @@ typedef struct {
   float route_scale, norm_eps, situ_beta, situ_linear_beta;
   flyx_norm norm;
   int32_t router, router_bias;         /* [E, H], [E] or -1 */
-  int32_t gate_up, down;               /* 3D [E, 2*I, H] (gate half then up half), [E, H, I] */
+  int32_t gate_up, down;               /* 3D [E, 2*I, H] (gate half then up half; RELU2: [E, I, H]), [E, H, I] */
   int32_t post_conv;                   /* [H, conv] or -1 */
   int32_t res_query;                   /* [H] or -1 */
   int32_t loop_rank;                   /* 0 on pass 0 */
@@ -1059,6 +1085,7 @@ typedef struct {
   /* gate_up -1: gate and up apart as two [E, I, H] weights; separate_gate_up runs them as two GEMMs, each in its
    * own dtype, else they are stacked at load into one [E, 2*I, H]. */
   int32_t body_only, separate_gate_up, gate, up;
+  /* A shared expert's output times sigmoid(shared_router . h), or as it is (shared_router -1, ABI 135). */
   int32_t has_shared, shared_inter, shared_gate, shared_up, shared_down, shared_router;
   /* ABI 66: optional routing count prior per expert, [n_experts] non-negative counts
    * (0-65535, lossless integer routing counts from a model-provided reference corpus;

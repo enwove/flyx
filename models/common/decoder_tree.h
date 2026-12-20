@@ -40,7 +40,7 @@ int max_lora_rank(std::span<const flyx_lora> loras);
 struct DecoderTreeSpec {
   std::string name;                  // the root node's
   std::span<const int> mixers;       // layer i's attention or GDN block, in execution order
-  std::span<const int> ffns;         // layer i's MLP or MoE block
+  std::span<const int> ffns;         // layer i's MLP or MoE block, -1 for a mixer with none after it
   interfaces::ModelPassLayers pass;  // the embedding and head blocks and their bytes (Model::pass_layers)
   bool force_q8 = false;             // workspaces sized for 8-bit inputs whatever the weights' formats
   // Whether a global attention layer states the paged runtime's low-bit copy (ObjectClass::kv_draft, which strata

@@ -43,6 +43,7 @@ import gemma4_tokenizer  # noqa: E402
 import tiny_gemma4  # noqa: E402
 import tiny_gpt_oss  # noqa: E402
 import tiny_muse_glimmer  # noqa: E402
+import tiny_nemotron_h  # noqa: E402
 
 QUANTS = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
           "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "IQ4_NL", "IQ4_XS", "NVFP4")
@@ -785,6 +786,8 @@ def main(out):
     tiny_gemma4.write(out, quant=False, stem="gemma4_moe_f32", moe=True)
     tiny_gemma4.write(out, stem="gemma4_moe_nvfp4", moe=True, nvfp4=nvfp4_blocks)
     tiny_gemma4.write(out, stem="gemma4_e", e=True)
+    tiny_nemotron_h.write(out)
+    tiny_nemotron_h.write(out, quant=False, stem="nemotron_h_f32")
     gemma4_tokenizer.write(out)
     tiny_muse_glimmer.write(out)
     m = tiny_muse_glimmer

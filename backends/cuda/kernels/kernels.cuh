@@ -1858,7 +1858,8 @@ void probe_gate(const int* open, cudaStream_t st);
 
 // out = act(a) * b, a and b are column blocks of the same rows (act: an MLP block's, flyx_moe_act FLYX_MOE_SWIGLU
 // for SiLU or FLYX_MOE_GELU_TANH for GELU's tanh form; device.cuh glu_act; exact: binary32 situ_exact::situ for
-// FLYX_MOE_SWIGLU matching CPU dense Q4_K MLP at 0 ULP).
+// FLYX_MOE_SWIGLU matching CPU dense Q4_K MLP at 0 ULP).  FLYX_MOE_RELU2: no gate, out = relu(a)^2 of the rows' one
+// block (a gateless shared expert's).
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st,
             int act = FLYX_MOE_SWIGLU, bool exact = false);
 // x = (x + rmsnorm(y) (offset + w)) * scale (scale null: 1; on the device), n values of each of `rows` rows: a norm
@@ -1941,14 +1942,20 @@ void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* 
 void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm, float* x, int rows, int streams,
                   int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
                   const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
+// x (or base) + sigmoid(input . router) expert a row; router null: the expert's rows added as they are
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
                        cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);
 
 // ---- gated delta net ------------------------------------------------------------
+// Mamba-2's mixer (flyx_gdn_rule FLYX_GDN_RULE_SSM) runs on the same launchers, dims and buffers with ssm set: nk its
+// groups, nv its heads, dk its state size; the conv's channels v | k | q (x | B | C) with bufs.conv_b, gdn_prep the
+// gates alone (beta: dt; a unread), gdn_recur with its step and bufs.D, gdn_gated_norm the gate then the group norm
+// (w [nv dv]).  The one-kernel paths (gdn_conv_prep, gdn_chunk, gdn_round, the o16 norms) take none of it.
 struct GdnDims {
   int nk, nv, dk, dv, ck;   // heads, head dims, conv kernel
   int tiled = 0;            // how value heads map to key heads (flyx_gdn_head_order)
   int sigmoid_output = 0;
+  int ssm = 0;              // flyx_gdn_rule
   __host__ __device__ int C() const { return 2 * nk * dk + nv * dv; }
   __host__ __device__ int rep() const { return nv / nk; }  // value heads to a key head
   // The key head value head h reads; value head i (0 .. rep() - 1) of key head kh; whether h is a key head's first.
@@ -1974,6 +1981,8 @@ struct GdnBufs {
   int rows_cap = 0;
   GdnDims d{};
   float* qn = nullptr;     // external normalized-q scratch for rounds (never replayed); null = in-slot (prefill)
+  const float* conv_b = nullptr;  // Mamba-2's conv bias [C] (null: none) and skip weights [nv] (d.ssm; a fold reads
+  const float* D = nullptr;       // neither)
   __host__ __device__ size_t o_v() const {
     if (slot_stride) return size_t(rows_cap) * d.C();
     // gdn_chunk stores T and A as bf16 (2 * kChunk^2 * sizeof(bf16) = kChunk^2 floats) plus fp32 gam and beta
@@ -2029,6 +2038,8 @@ bool gdn_conv_prep(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a
                    float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
                    const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
                    int snap_sel = -1, int snap_row = -1, int r_step = 0);
+// Whether the kernels take a Mamba-2 block of these dimensions (d.ssm; its state 16-byte aligned).
+bool ssm_takes(const GdnDims& d);
 // Recurrence over rows.  S: [4][nv][dv][dk].  Reads slot in_sel, writes slot out_sel (skip if < 0).
 // out [rows, nv*dv] may be null (fold).  rows = rows_dev ? *rows_dev + 1 : rows.
 // skip: a SkipWhen (true = kSkipIfNoop).
@@ -3073,7 +3084,8 @@ bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_expe
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,
                cudaStream_t st, bool exact = false);
 // The activation an expert's gate value g and up value u go through (kind a flyx_moe_act): SWIGLU silu(g) u; SITU
-// with a, b its betas; SWIGLU_OAI with a its alpha and b its limit; GELU_TANH gelu_tanh(g) u.  bias (null: none):
+// with a, b its betas; SWIGLU_OAI with a its alpha and b its limit; GELU_TANH gelu_tanh(g) u; RELU2 relu(u)^2, an
+// expert with no gate, whose up GEMM is I rows wide and never fuses its activation (moe_layer).  bias (null: none):
 // the experts' gate | up biases [E, 2 I], gate's I then up's, added to g and u first.
 struct MoeAct {
   int kind = FLYX_MOE_SWIGLU;
@@ -3154,8 +3166,10 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
 // Returns the rows a work tile holds of the grouping by expert it leaves in sc for all `rows` at once (0: none),
 // what moe_down takes as `grouped` for the same eidx and rows.
 // SwiGLU directly into MoeScratch's contiguous 8-bit layout (sc.q8_a/q8_d/q8_s) for packed expert down projections
-// (I % 32 == 0, and I % 128 == 0 when mins is true; bit-identical to swiglu followed by moe_stage_q8).
-void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st);
+// (I % 32 == 0, and I % 128 == 0 when mins is true; bit-identical to swiglu followed by moe_stage_q8).  act
+// FLYX_MOE_RELU2: a gateless expert's, gu its up [I] a row (moe_act_rows then moe_stage_q8, bit for bit).
+void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st,
+                   int act = FLYX_MOE_SWIGLU);
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                 const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                 bool q8_ready = false, bf16* act_bf16 = nullptr, uint8_t* act8 = nullptr,

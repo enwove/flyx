@@ -100,6 +100,8 @@ __device__ __forceinline__ float gelu_tanh(float v) {
 __device__ __forceinline__ float glu_act(int act, float v) {
   return act == FLYX_MOE_GELU_TANH ? gelu_tanh(v) : silu(v);
 }
+// FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  A NaN stays one.
+__device__ __forceinline__ float relu2(float v) { return v < 0.f ? 0.f : __fmul_rn(v, v); }
 // A row value where rows are float32 or bf16 (a prefill pass's bf16 rows: residual, in-projection).
 __device__ __forceinline__ float in_value(const float* p) { return *p; }
 __device__ __forceinline__ float in_value(const bf16* p) { return __bfloat162float(*p); }

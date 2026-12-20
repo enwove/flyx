@@ -891,6 +891,7 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
   if constexpr (CLUSTER_Q8) hc_up_mix_cluster_q8(v, nb, r0, o, moe_o, s_max);
 }
 
+// router null: the shared expert's rows added as they are (weight 1)
 template <bool SPREAD>
 __global__ void __launch_bounds__(512)
     k_shared_add_vec4(float* x, const float* input, const float* __restrict__ router, const float* expert,
@@ -900,21 +901,24 @@ __global__ void __launch_bounds__(512)
   const int r = SPREAD ? int(blockIdx.y) : int(blockIdx.x);
   const int h4 = hidden >> 2;
   const float4* r4 = reinterpret_cast<const float4*>(router);
-  const float4 r0 = tid < h4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
+  const float4 r0 = router && tid < h4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
   pdl_wait();
 
   const size_t row4 = size_t(r) * h4;
-  const float4* in4 = reinterpret_cast<const float4*>(input) + row4;
-  float dot = 0.f;
-  for (int i4 = tid; i4 < h4; i4 += 512) {
-    const float4 iv = in4[i4];
-    const float4 rv = i4 == tid ? r0 : r4[i4];
-    dot = __fmaf_rn(iv.x, rv.x, dot);
-    dot = __fmaf_rn(iv.y, rv.y, dot);
-    dot = __fmaf_rn(iv.z, rv.z, dot);
-    dot = __fmaf_rn(iv.w, rv.w, dot);
+  float gate = 1.f;
+  if (router) {
+    const float4* in4 = reinterpret_cast<const float4*>(input) + row4;
+    float dot = 0.f;
+    for (int i4 = tid; i4 < h4; i4 += 512) {
+      const float4 iv = in4[i4];
+      const float4 rv = i4 == tid ? r0 : r4[i4];
+      dot = __fmaf_rn(iv.x, rv.x, dot);
+      dot = __fmaf_rn(iv.y, rv.y, dot);
+      dot = __fmaf_rn(iv.z, rv.z, dot);
+      dot = __fmaf_rn(iv.w, rv.w, dot);
+    }
+    gate = 1.f / (1.f + expf(-block512_sum(dot)));
   }
-  const float gate = 1.f / (1.f + expf(-block512_sum(dot)));
   const float4* src4 = reinterpret_cast<const float4*>(base ? base : x) + row4;
   const float4* exp4 = reinterpret_cast<const float4*>(expert) + row4;
   float4* dst4 = reinterpret_cast<float4*>(x) + row4;
@@ -940,9 +944,12 @@ __global__ void __launch_bounds__(512)
   pdl_trigger();
   pdl_wait();
   const size_t row = size_t(blockIdx.x) * hidden;
-  float dot = 0.f;
-  for (int i = threadIdx.x; i < hidden; i += 512) dot = __fmaf_rn(input[row + i], router[i], dot);
-  const float gate = 1.f / (1.f + expf(-block512_sum(dot)));
+  float gate = 1.f;
+  if (router) {
+    float dot = 0.f;
+    for (int i = threadIdx.x; i < hidden; i += 512) dot = __fmaf_rn(input[row + i], router[i], dot);
+    gate = 1.f / (1.f + expf(-block512_sum(dot)));
+  }
   const float* src = base ? base : x;
   for (int i = threadIdx.x; i < hidden; i += 512) x[row + i] = __fmaf_rn(gate, expert[row + i], src[row + i]);
 }

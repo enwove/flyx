@@ -74,7 +74,7 @@ void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const
   }
   const float* b = proj + C + vd;
   const float* a = b + gd.nv;
-  const GdnBufs& bf = sb.replay;
+  const GdnBufs bf = g.round_bufs(sb.replay);
   gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P, ps.rows,
            st);
   gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(L).tuning);
