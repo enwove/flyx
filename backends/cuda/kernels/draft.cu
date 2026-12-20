@@ -603,14 +603,14 @@ void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* 
 
 void hring_put_seqs(const HringSeq* seqs, int n, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int H,
                     cudaStream_t st) {
-  for (int at = 0; at < n; at += kCtxSeqs) {
-    const int m = std::min(kCtxSeqs, n - at);
-    HringSeqs t{};
-    std::copy(seqs + at, seqs + at + m, t.e);
-    int rows = 0;
-    for (int i = 0; i < m; ++i) rows = std::max(rows, t.e[i].rows);
-    if (rows > 0) k_hring_put_seqs<<<dim3(rows, m), 256, 0, st>>>(t, pos_sel, skip_if_noop, hn, ldh, H);
-  }
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("hring_put_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  HringSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  int rows = 0;
+  for (int i = 0; i < n; ++i) rows = std::max(rows, t.e[i].rows);
+  if (rows > 0) k_hring_put_seqs<<<dim3(rows, n), 256, 0, st>>>(t, pos_sel, skip_if_noop, hn, ldh, H);
 }
 
 void pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* hring, int H, float* out,
@@ -744,17 +744,16 @@ void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, doub
 
 void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, const float* k_norms, float eps,
                        double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st) {
-  const double* rope = rope_table(theta, hd);
-  for (int at = 0; at < n; at += kCtxSeqs) {
-    const int m = std::min(kCtxSeqs, n - at);
-    CtxKvSeqs t{};
-    std::copy(seqs + at, seqs + at + m, t.e);
-    int rows = 0;
-    for (int i = 0; i < m; ++i) rows = std::max(rows, t.e[i].rows);
-    if (rows > 0)
-      k_draft_ctx_kv_seqs<<<dim3(layers * nkv, rows, m), hd, hd * sizeof(float), st>>>(
-          t, kv, ld, k_norms, eps, theta, nkv, hd, pos_sel, skip_if_noop, rope);
-  }
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("draft_ctx_kv_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  CtxKvSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  int rows = 0;
+  for (int i = 0; i < n; ++i) rows = std::max(rows, t.e[i].rows);
+  if (rows > 0)
+    k_draft_ctx_kv_seqs<<<dim3(layers * nkv, rows, n), hd, hd * sizeof(float), st>>>(
+        t, kv, ld, k_norms, eps, theta, nkv, hd, pos_sel, skip_if_noop, rope_table(theta, hd));
 }
 
 }  // namespace flyx::cuda

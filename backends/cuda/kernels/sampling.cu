@@ -1504,12 +1504,12 @@ void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice,
 }
 
 void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st) {
-  for (int at = 0; at < n; at += kAcceptSeqs) {
-    const int m = std::min(kAcceptSeqs, n - at);
-    AcceptSeqs t{};
-    std::copy(seqs + at, seqs + at + m, t.e);
-    k_accept_seqs<<<m, 1, 0, st>>>(t);
-  }
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("accept_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  AcceptSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  k_accept_seqs<<<n, 1, 0, st>>>(t);
 }
 
 void accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,

@@ -2177,11 +2177,11 @@ void tap_pack_rows(const float* const* taps, int n_taps, int row_offset, int row
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,
                   size_t layer_stride, cudaStream_t st, int ring = 0);
+constexpr int kRoundSeqs = FLYX_MAX_ROWS;  // a shared round's most sequences (launch_batch)
 // draft_ctx_kv of several sequences' rows in one launch (a round of several sequences, regions/batch_rel.cpp): an
 // entry a sequence, which a launch takes by value: its parameters, its rows [first, first + rows) of kv, its caches
 // with their layer stride and ring; the other operands are draft_ctx_kv's.  Each sequence's cache rows what
-// draft_ctx_kv writes for its rows alone.  kCtxSeqs sequences a launch (more: launches in turn).
-constexpr int kCtxSeqs = FLYX_MAX_ROWS;
+// draft_ctx_kv writes for its rows alone.  kRoundSeqs sequences at most (more: refused).
 struct CtxKvSeq {
   const DevParams* P;
   kv16* dK;
@@ -2190,7 +2190,7 @@ struct CtxKvSeq {
   int first, rows, ring;
 };
 struct CtxKvSeqs {
-  CtxKvSeq e[kCtxSeqs];
+  CtxKvSeq e[kRoundSeqs];
 };
 void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, const float* k_norms, float eps,
                        double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st);
@@ -2202,7 +2202,7 @@ void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice,
 // accept of several sequences in one launch (a round of several sequences on a stack of relative-position attention,
 // regions/batch_rel.cpp, whose sequences hold no gated delta net): an entry a sequence, accept's operands for it,
 // which a launch takes by value; each sequence's parameters, ring entry and reply counts what accept gives it.
-// kAcceptSeqs sequences a launch (more: launches in turn).
+// kRoundSeqs sequences at most (more: refused).
 struct AcceptSeq {
   DevParams* P;
   const DevGen* G;
@@ -2214,9 +2214,8 @@ struct AcceptSeq {
   const float* draft_margin;
   int width;
 };
-constexpr int kAcceptSeqs = FLYX_MAX_ROWS;  // a round's most sequences (a row each); 1.4 KB of parameters
 struct AcceptSeqs {
-  AcceptSeq e[kAcceptSeqs];
+  AcceptSeq e[kRoundSeqs];  // 1.4 KB of parameters
 };
 void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st);
 // A round's accept by ops::accept_tree: the rows of a tree (tree non-null; writes tree->taken), else a chain; with
@@ -2271,7 +2270,7 @@ struct HringSeq {
   int first, rows;
 };
 struct HringSeqs {
-  HringSeq e[kCtxSeqs];
+  HringSeq e[kRoundSeqs];
 };
 void hring_put_seqs(const HringSeq* seqs, int n, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int H,
                     cudaStream_t st);
@@ -2701,14 +2700,13 @@ void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size
 // shortconv_fold of several sequences in one launch (a round of several sequences, regions/batch_rel.cpp): an entry
 // a sequence, which a launch takes by value: its `n` layers (laid out alike for all of them: the strides, channels
 // and conv) and its parameters; each one folded to the rows its last round accepted (its P->last_n + 1), its windows
-// what shortconv_fold with rows_dev = &P->last_n writes them.  kFoldSeqs sequences a launch (more: launches in turn).
+// what shortconv_fold with rows_dev = &P->last_n writes them.  kRoundSeqs sequences at most (more: refused).
 struct FoldSeq {
   const ShortConvLayer* layers;
   const DevParams* P;
 };
-constexpr int kFoldSeqs = FLYX_MAX_ROWS;
 struct FoldSeqs {
-  FoldSeq e[kFoldSeqs];
+  FoldSeq e[kRoundSeqs];
 };
 void shortconv_fold_seqs(const FoldSeq* seqs, int n_seqs, int n, size_t win_stride, size_t replay_stride, int in_sel,
                          int out_sel, int replay_sel, int channels, int conv, bool skip_if_noop, cudaStream_t st);

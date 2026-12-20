@@ -2524,7 +2524,7 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
         std::vector<RoundMember> eight;
         for (int i = 0; i < 8; ++i) eight.push_back({seeded_prompt(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), plain, 0, greedy});
         together += shared_rounds(e.get(), eight, "eight plain sequences" + tag, rounds);
-        // Twelve sequences, a row each, their accepts in one launch (kAcceptSeqs: a round's most sequences).
+        // Twelve sequences, a row each, their accepts in one launch (kRoundSeqs: a round's most sequences).
         std::vector<RoundMember> twelve;
         for (int i = 0; i < 12; ++i)
           twelve.push_back({seeded_prompt(5 + i, 15 + 7 * i, 3 + 2 * i), plain, 0, i % 4 == 3 ? seeded : greedy});

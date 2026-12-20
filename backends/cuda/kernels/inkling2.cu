@@ -6878,13 +6878,12 @@ void shortconv_fold_seqs(const FoldSeq* seqs, int n_seqs, int n, size_t win_stri
                          int out_sel, int replay_sel, int channels, int conv, bool skip_if_noop, cudaStream_t st) {
   if (n_seqs <= 0 || n <= 0 || channels <= 0) return;
   if (conv < 2 || conv > kMaxShortConv) throw std::runtime_error("shortconv_fold_seqs: conv out of range");
-  for (int at = 0; at < n_seqs; at += kFoldSeqs) {
-    const int m = std::min(kFoldSeqs, n_seqs - at);
-    FoldSeqs t{};
-    std::copy(seqs + at, seqs + at + m, t.e);
-    k_shortconv_fold_seqs<<<dim3(ceil_div(channels, 256), n, m), 256, 0, st>>>(
-        t, win_stride, replay_stride, in_sel, out_sel, replay_sel, channels, conv, int(skip_if_noop));
-  }
+  if (n_seqs > kRoundSeqs)
+    throw std::invalid_argument("shortconv_fold_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  FoldSeqs t{};
+  std::copy(seqs, seqs + n_seqs, t.e);
+  k_shortconv_fold_seqs<<<dim3(ceil_div(channels, 256), n, n_seqs), 256, 0, st>>>(
+      t, win_stride, replay_stride, in_sel, out_sel, replay_sel, channels, conv, int(skip_if_noop));
 }
 
 void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const float* v_in, int ldv,

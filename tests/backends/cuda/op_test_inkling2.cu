@@ -9568,6 +9568,16 @@ void seqs_expect(const std::string& what, bool same) {
   g_fail += !same;
 }
 
+// Whether a launcher refuses its operands (throws std::invalid_argument).
+bool refused(const std::function<void()>& launch) {
+  try {
+    launch();
+  } catch (const std::invalid_argument&) {
+    return true;
+  }
+  return false;
+}
+
 // One launch of each kernel for the sequences of `specs` against a launch a sequence (the launch's options o;
 // counters: with the scratch whose counters the round kernel's last block reduces by, else its reducer kernel).
 // far_least: option attn_round_far (-1: its default); pdl: programmatic dependent launches, with which the float32
@@ -10374,8 +10384,8 @@ void test_inkling2_rel_round_far() {
 // sequence's parameters, its ring's entries and its reply's counts.  Chain rounds of 0 to 15 drafts (a plain round's
 // accept too), all, some and none of them accepted, a stop token among the choices, a reply at its limit, a
 // sequence that had stopped (its round does nothing), with and without penalties (the reply counted) and the drafts'
-// confidence; 1, 8, 16 and 19 sequences (more than a launch takes: launches in turn).  And each sequence's entry and
-// parameters against ops::accepted_drafts and ops::reply_ends on the host.
+// confidence; 1, 8 and kRoundSeqs sequences, and more refused.  And each sequence's entry and parameters against
+// ops::accepted_drafts and ops::reply_ends on the host.
 void test_inkling2_accept_seqs() {
   std::printf("inkling2 accept_seqs\n");
   constexpr int kVocab = 97, kStopA = 90, kStopB = 91;
@@ -10393,7 +10403,7 @@ void test_inkling2_accept_seqs() {
     flyx_round_result* ring;
     float *prob, *margin;
   };
-  for (int n : {1, 8, 16, 19}) {
+  for (int n : {1, 8, kRoundSeqs}) {
     seed("inkling2_accept_seqs", n);
     std::vector<Spec> specs(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
@@ -10428,7 +10438,7 @@ void test_inkling2_accept_seqs() {
     std::vector<uint8_t> ring0(sizeof(flyx_round_result) * kRing);
     for (size_t b = 0; b < ring0.size(); ++b) ring0[b] = static_cast<unsigned char>(b * 37 + 11);
     const std::vector<float> conf0 = as_f32(randv(FLYX_MAX_ROWS, 1.0));
-    State st[2][19];
+    State st[2][kRoundSeqs];
     for (int copy : {0, 1})
       for (int i = 0; i < n; ++i) {
         const Spec& q = specs[size_t(i)];
@@ -10521,20 +10531,23 @@ void test_inkling2_accept_seqs() {
           CK(cudaFree(p));
       }
   }
+  const std::vector<AcceptSeq> more(kRoundSeqs + 1);
+  seqs_expect("accept_seqs: " + std::to_string(more.size()) + " sequences refused",
+              refused([&] { accept_seqs(more.data(), int(more.size()), 0); }));
 }
 
 // shortconv_fold_seqs: a round's commit of several sequences in one launch against shortconv_fold a sequence, byte
-// for byte: every window slot of every layer of every sequence.  1, 5, 16 and 19 sequences (more than a launch
-// takes: launches in turn) of 3 layers of 448 channels, their last rounds from different slots, 1 to 16 accepted rows
-// (fewer than the convolution's history: the window's own rows move up) and a sequence whose round did nothing (its
-// windows untouched).  And against the fold on the host: the slot after the last round's holds the last conv - 1
-// of the window's rows and the accepted replay rows, the other slots what they held.
+// for byte: every window slot of every layer of every sequence.  1, 5 and kRoundSeqs sequences (more refused) of 3
+// layers of 448 channels, their last rounds from different slots, 1 to 16 accepted rows (fewer than the
+// convolution's history: the window's own rows move up) and a sequence whose round did nothing (its windows
+// untouched).  And against the fold on the host: the slot after the last round's holds the last conv - 1 of the
+// window's rows and the accepted replay rows, the other slots what they held.
 void test_inkling2_shortconv_fold_seqs() {
   std::printf("inkling2 shortconv_fold_seqs\n");
   constexpr int kLayers = 3, kChannels = 448, kConv = 4, kHist = kConv - 1, kReplayRows = 16;
   const size_t w_stride = size_t(kHist) * kChannels, r_stride = size_t(kReplayRows) * kChannels;
   const size_t win_floats = FLYX_ROUND_SLOTS * w_stride, rep_floats = kGdnReplaySlots * r_stride;
-  for (int n : {1, 5, 16, 19}) {
+  for (int n : {1, 5, kRoundSeqs}) {
     seed("inkling2_shortconv_fold_seqs", n);
     std::vector<DevParams> hp(static_cast<size_t>(n));
     std::vector<DevParams*> P(static_cast<size_t>(n));
@@ -10613,14 +10626,20 @@ void test_inkling2_shortconv_fold_seqs() {
     for (float* r : d_rep) CK(cudaFree(r));
     for (DevParams* q : P) CK(cudaFree(q));
   }
+  const std::vector<FoldSeq> more(kRoundSeqs + 1);
+  const bool bounded = refused([&] {
+    shortconv_fold_seqs(more.data(), int(more.size()), kLayers, w_stride, r_stride, kSlotLast, kSlotAfterLast,
+                        kSlotLast, kChannels, kConv, true, 0);
+  });
+  seqs_expect("shortconv_fold_seqs: " + std::to_string(more.size()) + " sequences refused", bounded);
 }
 
 // hring_put_seqs and draft_ctx_kv_seqs: a round's context rows of several sequences in one launch of each against
 // hring_put and draft_ctx_kv a sequence, byte for byte: each sequence's hidden ring and its drafter caches (every
 // cell: those of its rows' positions written, the others kept).  Sequences of 1 to 16 rows of the launch's rows from
 // different positions, caches of a slot a position and rings, one and two layers a launch, a sequence whose round
-// did nothing (untouched where the launch skips those), 19 sequences (more than a launch takes: launches in turn),
-// by the round's start and by the position.
+// did nothing (untouched where the launch skips those), kRoundSeqs sequences (more refused), by the round's start and
+// by the position.
 void test_inkling2_context_seqs() {
   std::printf("inkling2 hring_put_seqs, draft_ctx_kv_seqs\n");
   constexpr int kH = 300, kNkv = 2, kHd = 64, kCap = 128;
@@ -10629,7 +10648,7 @@ void test_inkling2_context_seqs() {
       {"one row", {1}},
       {"3 + 8 + 1 + 4 rows", {3, 8, 1, 4}},
       {"16 rows of one sequence", {16}},
-      {"19 sequences of a row", std::vector<int>(19, 1)},
+      {"16 sequences of a row", std::vector<int>(kRoundSeqs, 1)},
       {"2 + 2 + 2 + 2 + 2 + 2 + 2 + 2 rows", std::vector<int>(8, 2)},
   };
   for (int layers : {1, 2})
@@ -10650,8 +10669,8 @@ void test_inkling2_context_seqs() {
         const std::vector<float> hring0 = as_f32(randv(size_t(kHring) * kH, 0.5));
         Vec cache0 = randv(cache, 0.5);
         round_f16(cache0);
-        float* d_hring[2][19];
-        kv16 *dK[2][19], *dV[2][19];
+        float* d_hring[2][kRoundSeqs];
+        kv16 *dK[2][kRoundSeqs], *dV[2][kRoundSeqs];
         for (int i = 0; i < n; ++i) {
           DevParams p{};
           p.start = 7 + 5 * i;
@@ -10722,6 +10741,15 @@ void test_inkling2_context_seqs() {
         }
         for (void* p : std::initializer_list<void*>{d_hn, d_kv, d_norm}) CK(cudaFree(p));
       }
+  const std::vector<HringSeq> rings(kRoundSeqs + 1);
+  const std::vector<CtxKvSeq> caches(kRoundSeqs + 1);
+  const bool bounded =
+      refused([&] { hring_put_seqs(rings.data(), int(rings.size()), kPosStart, true, nullptr, kH, kH, 0); }) &&
+      refused([&] {
+        draft_ctx_kv_seqs(caches.data(), int(caches.size()), nullptr, 2 * kNkv * kHd, nullptr, 1e-6f, theta, 1, kNkv,
+                          kHd, kPosStart, true, 0);
+      });
+  seqs_expect("hring_put_seqs, draft_ctx_kv_seqs: " + std::to_string(rings.size()) + " sequences refused", bounded);
 }
 
 void test_inkling2_materialize_strata() {
