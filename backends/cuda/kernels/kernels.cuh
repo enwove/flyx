@@ -300,7 +300,8 @@ struct KernelOptions {
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:
   bool moe_stage_once = true;  // CPU path's staged pass: a projection's inputs staged once for all its banks, and
                                 // the stage buffer sized for a whole pass of cold 8-bit inputs
-  bool moe_q8_fast = true;     // Q8_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async, swizzled ldmatrix;
+  bool moe_q8_fast = true;     // Q8_0 and Q5_0 experts' prompt MMQ: 64x128x64 tiles, 3-stage cp.async (Q8_0's codes
+                                // read by a swizzled ldmatrix, Q5_0's blocks decoded by the lane that takes them);
                                 // the weighted sums of the down pairs in float4
   bool moe_w4a4_fast = true;   // moe_nvfp4=2's input quantization (moe_quant_a4): one pass, values in registers,
                                 // sm_120a e2m1x2 conversions
@@ -629,6 +630,9 @@ bool gemm_skinny_l1(int tuning, int N, int K, int rows, bool listed = true);
 // Whether bf16 experts' prefill passes (moe_bf16_pass) take k-tiles of 64 on the GPU of this table where
 // KernelOptions::moe_tc does not say: the table's moe_bf16_k64.
 bool gemm_tuning_moe_bf16_k64(int tuning);
+// Whether moe_q8_fast's prompt kernel (k_moe_q8_0_mmq_fast) launches with shared memory for one block an SM, the rest
+// of it L1 (one_block_carveout), on the GPU of this table: the table's moe_q8_l1.  The driver's choice holds two.
+bool gemm_tuning_moe_q8_l1(int tuning);
 // The table a device runs unless the options name one or none (option tuning=table; the engine and cuda_bench alike):
 // the device's own (gemm_tuning_for, by its name, else by its compute capability device_cc), where the loaded code
 // (compute capability code_cc, compiled_arch) has its kernels; else the loaded code's architecture's table, where it
@@ -789,7 +793,8 @@ bool gemm_blocks_cfg_compiled(int cfg);
 int gemm_blocks_q8_runs(int tuning, int N, int K);
 // Prefill passes on Q8_0 weights with 8-bit inputs (gemm_q8_0_pass.cu), those gemm_q8_0_pass_takes on the GPU of tuning
 // table `tuning` (-1 the defaults): from its q8_0_pass rows (gemm_tuning_q8_0_pass_rows) on weights of 1,024 columns or
-// more, K a multiple of 64 (gemm_blocks_staged leaves to option q8_tma's kernel those it runs).  k_gemm_blocks_q8's
+// more, K a multiple of 64 (gemm_blocks_staged leaves to option q8_tma's kernel those it runs).  And on Q5_0 weights, K
+// a multiple of 128, the shapes and rows the GPU's table names ([[q5_0_pass]]; none without).  k_gemm_blocks_q8's
 // sums bit for bit (each block of 32 values of K an exact integer sum, fmaf'd in K's order, the shape's runs of K added
 // onto y in order) on tiles of 128 x 128 that keep the tensor cores busier; the rows as blocks_stage(..., true) leaves
 // them in the scratch.  For the tests, as gemm_blocks_q8_cfg's: mbar 1 the stages handed over by mbarriers (sm_90 on,

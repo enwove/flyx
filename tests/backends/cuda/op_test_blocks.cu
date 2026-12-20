@@ -86,6 +86,88 @@ BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool h
   return {dp, ds, dtype, rows};
 }
 
+// Q5_0 weights on gemm_q8_0_pass's tiles (a GPU table's [[q5_0_pass]]): the float64 reference, and k_gemm_blocks_q8's
+// bits from every configuration at the shape's runs of K and at three, written and onto y, with either hand-over of
+// the stages, a bias in the epilogue or after it; a last tile of columns and of rows part full, an odd count of
+// columns into rows of an odd ldy from a y off 8 bytes, K of one span.  K past whole spans is refused.
+void q5_0_pass_cases() {
+  seed("q5_0_pass");
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q5_0);
+  std::vector<int> handovers{0};
+  if (sm90_or_newer()) handovers.push_back(1);
+  struct Case {
+    int n, k, ldy, off, rows;
+  };
+  for (const Case& c : {Case{1320, 2688, 1320, 0, 600}, Case{1031, 128, 1033, 1, 300}}) {
+    const auto file = random_blocks(bt, size_t(c.n) * c.k / 32);
+    flyx_tensor_view view{};
+    view.dtype = bt.dtype;
+    view.ndim = 2;
+    view.shape[0] = c.n;
+    view.shape[1] = c.k;
+    view.data = file.data();
+    view.nbytes = file.size();
+    BlockMat W = up_blocks(bt.dtype, file, c.n);
+    W.q8 = true;
+    const Vec x = randv(size_t(c.rows) * c.k);
+    Vec want(size_t(c.rows) * c.n);
+    ops::linear_a8(x.data(), c.rows, c.k, &view, c.n, want.data());
+    const size_t span = size_t(c.rows) * c.ldy + c.off;
+    const Vec y0 = randv(span);
+    const std::vector<float> y0f(y0.begin(), y0.end());
+    float *dx = up(x), *db = up(randv(size_t(c.n))), *buf = dev<float>(span), *y = buf + c.off;
+    blocks_stage(dx, c.k, c.k, c.rows, TL, true);
+    auto after = [&](auto&& gemm) {  // the whole buffer, the columns past N with it
+      CK(cudaMemcpy(buf, y0f.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+      gemm();
+      CK(cudaGetLastError());
+      return down(buf, span);
+    };
+    const std::string tag = "Q5_0 pass tiles, " + std::to_string(c.rows) + " rows " + std::to_string(c.n) + "x" +
+                            std::to_string(c.k);
+    bool bits = true, biased = true;
+    for (const int runs : {0, 3})
+      for (const bool acc : {false, true}) {
+        const Vec ref = after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, 0, runs); });
+        if (!acc && !runs) {
+          Vec got(want.size());
+          for (int r = 0; r < c.rows; ++r)
+            for (int i = 0; i < c.n; ++i) got[size_t(r) * c.n + i] = ref[c.off + size_t(r) * c.ldy + i];
+          expect(tag, got, want, 2e-5);
+        }
+        for (int cfg = 0; cfg < kBlocksQ8ConfigCount; ++cfg)
+          if (gemm_blocks_q8_cfg_compiled(W.dtype, cfg))
+            bits = bits && after([&] {
+                             gemm_blocks_q8_cfg(cfg, W, c.k, y, c.ldy, c.rows, acc, TL, runs ? -1 : 0, runs);
+                           }) == ref;
+        const Vec ref_b = after([&] {
+          gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, 0, runs);
+          add_bias(y, c.ldy, db, c.rows, c.n, 0);
+        });
+        for (const int mbar : handovers) {
+          bits = bits && after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs); }) == ref;
+          biased = biased && after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs, db); }) == ref_b;
+        }
+      }
+    std::printf("  %-4s %s: k_gemm_blocks_q8's bits, either hand-over, onto y or not\n", bits ? "ok" : "FAIL",
+                tag.c_str());
+    std::printf("  %-4s %s: a bias in the GEMM, the GEMM then add_bias's bits\n", biased ? "ok" : "FAIL", tag.c_str());
+    g_fail += !bits + !biased;
+    bool refused = false;
+    try {
+      gemm_q8_0_pass(W, c.k - 64, y, c.ldy, c.rows, false, TL);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    std::printf("  %-4s %s: K past whole spans refused\n", refused ? "ok" : "FAIL", tag.c_str());
+    g_fail += !refused;
+    for (void* p : {static_cast<void*>(dx), static_cast<void*>(db), static_cast<void*>(buf),
+                    static_cast<void*>(const_cast<uint8_t*>(W.data)),
+                    static_cast<void*>(const_cast<uint16_t*>(W.scales))})
+      CK(cudaFree(p));
+  }
+}
+
 // A linear's bias on a Q8_0 GEMM of R rows (gemm_blocks_staged with the bias: in gemm_q8_0_pass's epilogue where that
 // kernel runs it, with either hand-over of its stages and runs of K forced to 3 as well) against the GEMM, then
 // add_bias: the same bits, written and onto y, in float pairs and one by one (an odd row stride), whatever the runs.
@@ -494,6 +576,7 @@ void test_q8_0_pass() {
   q8_0_bias_case(N, K, from - 1);
   // the same bits from the TMA-fed kernel (option q8_tma) where it runs
   q8_0_tma_cases();
+  q5_0_pass_cases();
 }
 
 // Every type: the weights the kernels decode are the reference's, bit for bit;

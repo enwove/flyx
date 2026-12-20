@@ -2111,18 +2111,34 @@ void launch_mmq_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
       ld_out, int(fuse), mact, gt_val, gt_up_val);
 }
 
-// Fast FQ8_0 prompt MoE MMQ kernel (option moe_q8_fast): 64x128x64 tiles, 3-stage cp.async pipeline for both A and B,
-// XOR-swizzled ldmatrix_x4 operands, 2x4 warp layout (2 CTAs/SM across sm_80..120). Strictly ascending 32-value K
-// accumulation matching k_moe_blocks_q8_mmq<FQ8_0> bit-for-bit.
+// Fast FQ8_0 and FQ5_0 prompt MoE MMQ kernel (option moe_q8_fast): 64x128x64 tiles, 3-stage cp.async pipeline for both
+// A and B, XOR-swizzled ldmatrix_x4 operands, 2x4 warp layout (2 CTAs/SM, or 1 by moe_q8_l1). Strictly ascending
+// 32-value K accumulation matching k_moe_blocks_q8_mmq<F> bit-for-bit.  Q5_0's B is staged as the file's packed blocks
+// and decoded by the lane that multiplies it.
 constexpr int kQ8FastBN = 128;
 constexpr int kQ8FastBK = 64;
 constexpr int kQ8FastStages = 3;
 constexpr int kQ8FastWarps = 8;
 constexpr int kQ8FastThreads = 32 * kQ8FastWarps;
 
+template <class F>
+constexpr bool kMoeFastType = std::is_same_v<F, FQ8_0> || std::is_same_v<F, FQ5_0>;
+
+// B's staging of a column and a stage: bytes of weights, the copy that fits their alignment (a Q5_0 row is whole pairs
+// of 20-byte blocks: 8), and the row step.  Q5_0's 48 is 12 banks: 8 columns' words of nibbles never share a bank.
+template <class F>
+struct MoeFastB {
+  static constexpr int kBytes = kQ8FastBK, kChunk = 16, kRow = kQ8FastBK;
+};
+template <>
+struct MoeFastB<FQ5_0> {
+  static constexpr int kBytes = kQ8FastBK / FQ5_0::kValues * FQ5_0::kStride, kChunk = 8, kRow = 48;
+};
+
+template <class F>
 struct MoeQ8FastSmem {
   alignas(16) int8_t a[kQ8FastStages][kMmqRows][kQ8FastBK];
-  alignas(16) int8_t b[kQ8FastStages][kQ8FastBN][kQ8FastBK];
+  alignas(16) int8_t b[kQ8FastStages][kQ8FastBN][MoeFastB<F>::kRow];
   alignas(16) float da[kQ8FastStages][kMmqRows][2];
   alignas(16) uint16_t db[kQ8FastStages][kQ8FastBN][2];
   int pids[kMmqRows];
@@ -2132,7 +2148,7 @@ struct MoeQ8FastSmem {
 __device__ __forceinline__ int q8_swz(int r, int c) { return (c ^ ((r >> 1) & 3)) << 4; }
 
 // OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once.
-template <bool IS_DOWN, bool OUT16 = false>
+template <class F, bool IS_DOWN, bool OUT16 = false>
 __global__ void __launch_bounds__(kQ8FastThreads, 2)
     k_moe_q8_0_mmq_fast(const int8_t* q8_a, const float* q8_d, const uint8_t* __restrict__ W,
                         const uint16_t* __restrict__ D, const float* __restrict__ RS,
@@ -2140,6 +2156,11 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
                         const float* __restrict__ RS_up, int N_exp, int I_or_H, int K, const MoeTask* tasks,
                         const int* n_tasks, const int* pairs, int top_k, float situ_beta, float situ_linear_beta,
                         float* __restrict__ out, int ld_out, int fuse, ExpertGroupTable gt, ExpertGroupTable gt_up) {
+  static_assert(kMoeFastType<F>);
+  static constexpr bool PACKED = !std::is_same_v<F, FQ8_0>;
+  static constexpr int BB = MoeFastB<F>::kBytes, BC = MoeFastB<F>::kChunk, BCH = BB / BC;
+  static constexpr int BL = (kQ8FastBN * BCH + kQ8FastThreads - 1) / kQ8FastThreads;  // B copies a thread and stage
+  static_assert(BB % BC == 0);
   pdl_trigger();
   pdl_wait();
   const int task = int(blockIdx.y);
@@ -2153,7 +2174,7 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
   }
 
   extern __shared__ __align__(16) unsigned char smem_raw[];
-  auto& sm = *reinterpret_cast<MoeQ8FastSmem*>(smem_raw);
+  auto& sm = *reinterpret_cast<MoeQ8FastSmem<F>*>(smem_raw);
   const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5, g = lane >> 2, t4 = lane & 3;
   if (tid < kMmqRows) {
     const int pid = tid < nb ? pairs[tk.p0 + tid] : -1;
@@ -2187,15 +2208,18 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
   const int a_rid_ld = tid < a_chunks ? sm.rids[ar_ld] : -1;
   const int8_t* const a_src0 = a_rid_ld >= 0 ? q8_a + size_t(a_rid_ld) * K + 16 * ac_ld : q8_a;
 
-  const int b_swz_ld = q8_swz(ar_ld, ac_ld);  // (64 >> 1) & 3 == 0 so identical across both stripes
-  const uint8_t* b_src0[2];
-  bool b_ok[2];
+  const size_t b_row_bytes = size_t(K / F::kValues) * F::kStride;
+  const uint8_t* b_src0[BL];
+  int b_dst[BL];  // -1: none (the last stripe of a tile that is no multiple of the threads)
+  bool b_ok[BL];
 #pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    const int br = ar_ld + 64 * j;
+  for (int j = 0; j < BL; ++j) {
+    const int i = tid + kQ8FastThreads * j, br = i / BCH, c = i % BCH;
+    const bool in = kQ8FastBN * BCH % kQ8FastThreads == 0 || br < kQ8FastBN;
     bool b_up = false;
-    const size_t wr = b_row(br, &b_ok[j], &b_up);
-    b_src0[j] = b_ok[j] ? ((b_up ? W_up : W) + wr * K + 16 * ac_ld) : W;
+    const size_t wr = b_row(in ? br : 0, &b_ok[j], &b_up);
+    b_src0[j] = b_ok[j] ? ((b_up ? W_up : W) + wr * b_row_bytes + BC * c) : W;
+    b_dst[j] = in ? br * MoeFastB<F>::kRow + (PACKED ? BC * c : q8_swz(br, c)) : -1;
   }
 
   const int da_rid_ld = tid < staged ? sm.rids[tid] : -1;
@@ -2212,8 +2236,13 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
       cp_async16(&sm.a[st][ar_ld][a_swz_ld], a_rid_ld >= 0 ? a_src0 + k_off : q8_a, a_rid_ld >= 0);
     }
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      cp_async16(&sm.b[st][ar_ld + 64 * j][b_swz_ld], b_ok[j] ? b_src0[j] + k_off : W, b_ok[j]);
+    for (int j = 0; j < BL; ++j) {
+      const uint8_t* src = b_ok[j] ? b_src0[j] + size_t(kt) * BB : W;
+      if constexpr (PACKED) {
+        if (b_dst[j] >= 0) cp_async8(&sm.b[st][0][0] + b_dst[j], src, b_ok[j]);
+      } else {
+        cp_async16(&sm.b[st][0][0] + b_dst[j], src, b_ok[j]);
+      }
     }
     if (tid < staged) {
       cp_async8(&sm.da[st][tid][0], da_rid_ld >= 0 ? da_src0 + u_off : q8_d, da_rid_ld >= 0);
@@ -2249,14 +2278,22 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
     for (int ks = 0; ks < 2; ++ks) {
       uint32_t bf[4][2];
       float dw[4][2];
+      if constexpr (PACKED) {
 #pragma unroll
-      for (int p = 0; p < 2; ++p) {
-        const int r = bt[p] + (lane & 7) + 8 * (lane >> 4);
-        const int c = 2 * ks + ((lane >> 3) & 1);
-        uint32_t b4[4];
-        ldmatrix_x4(b4, &sm.b[st][r][q8_swz(r, c)]);
-        bf[2 * p][0] = b4[0], bf[2 * p][1] = b4[1];
-        bf[2 * p + 1][0] = b4[2], bf[2 * p + 1][1] = b4[3];
+        for (int ni = 0; ni < 4; ++ni) {
+          const int8_t* blk = &sm.b[st][bt[ni >> 1] + 8 * (ni & 1) + g][ks * F::kStride];
+          fragment_of_fifths(reinterpret_cast<const uint8_t*>(blk), t4, 0x10101010u, bf[ni]);
+        }
+      } else {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+          const int r = bt[p] + (lane & 7) + 8 * (lane >> 4);
+          const int c = 2 * ks + ((lane >> 3) & 1);
+          uint32_t b4[4];
+          ldmatrix_x4(b4, &sm.b[st][r][q8_swz(r, c)]);
+          bf[2 * p][0] = b4[0], bf[2 * p][1] = b4[1];
+          bf[2 * p + 1][0] = b4[2], bf[2 * p + 1][1] = b4[3];
+        }
       }
 #pragma unroll
       for (int ni = 0; ni < 4; ++ni) {
@@ -2365,7 +2402,7 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
   }
 }
 
-template <bool IS_DOWN>
+template <class F, bool IS_DOWN>
 void launch_mmq_q8_0_fast(const ExpertMat& W, int I_or_H, int K, int top_k, float situ_beta, float situ_linear_beta,
                           float* out, int ld_out, const MoeScratch* sc, int max_tiles, bool fuse, const Launch& L,
                           bool out16 = false, const ExpertGroupTable* gt = nullptr, const ExpertMat* W_up = nullptr,
@@ -2375,25 +2412,29 @@ void launch_mmq_q8_0_fast(const ExpertMat& W, int I_or_H, int K, int top_k, floa
   const uint8_t* w_up_d = W_up ? W_up->blk.data : nullptr;
   const uint16_t* d_up_d = W_up ? W_up->blk.scales : nullptr;
   const float* rs_up_d = W_up ? W_up->rs : nullptr;
-  constexpr size_t smem = sizeof(MoeQ8FastSmem);
-  static const bool ready = set_dynamic_smem(k_moe_q8_0_mmq_fast<IS_DOWN>, smem);
+  constexpr size_t smem = sizeof(MoeQ8FastSmem<F>);
+  static const bool ready = set_dynamic_smem(k_moe_q8_0_mmq_fast<F, IS_DOWN>, smem);
   (void)ready;
   const int N_work = IS_DOWN ? W.N : I_or_H;
   const dim3 grid(ceil_div(N_work, IS_DOWN ? kQ8FastBN : (kQ8FastBN / 2)), max_tiles);
-  if constexpr (IS_DOWN) {
+  // The GPU table's moe_q8_l1: shared memory for one block an SM, the rest of it L1 (the driver's choice holds two).
+  const int carveout = gemm_tuning_moe_q8_l1(opts(L).tuning) ? one_block_carveout(smem) : -1;
+  if constexpr (IS_DOWN && std::is_same_v<F, FQ8_0>) {
     if (out16) {  // option moe_pairs_f16
-      static const bool ready16 = set_dynamic_smem(k_moe_q8_0_mmq_fast<true, true>, smem);
+      static const bool ready16 = set_dynamic_smem(k_moe_q8_0_mmq_fast<F, true, true>, smem);
       (void)ready16;
-      launch_dependent_smem(k_moe_q8_0_mmq_fast<true, true>, grid, dim3(kQ8FastThreads), smem, L, sc->q8_a, sc->q8_d,
-                            W.blk.data, W.blk.scales, W.rs, (const uint8_t*)nullptr, (const uint16_t*)nullptr,
-                            (const float*)nullptr, W.N, I_or_H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, situ_beta,
-                            situ_linear_beta, out, ld_out, int(fuse), gt_val, ExpertGroupTable{});
+      launch_dependent_carved(k_moe_q8_0_mmq_fast<F, true, true>, grid, dim3(kQ8FastThreads), smem, carveout, L,
+                              sc->q8_a, sc->q8_d, W.blk.data, W.blk.scales, W.rs, (const uint8_t*)nullptr,
+                              (const uint16_t*)nullptr, (const float*)nullptr, W.N, I_or_H, K, sc->tasks, sc->n_tasks,
+                              sc->pairs, top_k, situ_beta, situ_linear_beta, out, ld_out, int(fuse), gt_val,
+                              ExpertGroupTable{});
       return;
     }
   }
-  launch_dependent_smem(k_moe_q8_0_mmq_fast<IS_DOWN>, grid, dim3(kQ8FastThreads), smem, L, sc->q8_a, sc->q8_d,
-                        W.blk.data, W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, W.N, I_or_H, K, sc->tasks, sc->n_tasks,
-                        sc->pairs, top_k, situ_beta, situ_linear_beta, out, ld_out, int(fuse), gt_val, gt_up_val);
+  launch_dependent_carved(k_moe_q8_0_mmq_fast<F, IS_DOWN>, grid, dim3(kQ8FastThreads), smem, carveout, L, sc->q8_a,
+                          sc->q8_d, W.blk.data, W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, W.N, I_or_H, K, sc->tasks,
+                          sc->n_tasks, sc->pairs, top_k, situ_beta, situ_linear_beta, out, ld_out, int(fuse), gt_val,
+                          gt_up_val);
 }
 
 // A moe_dp4a configuration's tile: C output columns a warp (gate/up pairs fused), U units a lane has in flight; 0 and
@@ -2535,10 +2576,10 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
     throw std::runtime_error("moe_gate_up: bf16 activations asked of a kernel that writes float32");
   if (has_q8 && (rows == 1 || (sc->tasks && max_tiles > 0))) {
     if (mma == kMmqRows) {  // a prompt pass's chunk, one of a single row too (moe_mma_rows)
-      if constexpr (std::is_same_v<F, FQ8_0>) {
+      if constexpr (kMoeFastType<F>) {
         // Its fused activation SiTU's of two betas: gpt-oss's (own) has no instance of it.
         if (opts(L).moe_q8_fast && K % kQ8FastBK == 0 && !own) {
-          launch_mmq_q8_0_fast<false>(W, fuse_act ? I : (W.N + 1) / 2, K, top_k, moe_blocks_beta(mact),
+          launch_mmq_q8_0_fast<F, false>(W, fuse_act ? I : (W.N + 1) / 2, K, top_k, moe_blocks_beta(mact),
                                       moe_situ_linear_beta(mact), out, ld_out, sc, max_tiles, fuse_act, L, false, gt,
                                       fuse_act ? W_up : nullptr, fuse_act ? gt_up : nullptr);
           return;
@@ -2611,7 +2652,7 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
   if (sc && sc->down16) {  // option moe_pairs_f16: only the Q8_0 prompt kernel writes binary16 pairs
     if constexpr (std::is_same_v<F, FQ8_0>) {
       if (has_q8 && sc->tasks && max_tiles > 0 && mma == kMmqRows && opts(L).moe_q8_fast && K % kQ8FastBK == 0) {
-        launch_mmq_q8_0_fast<true>(W, H, K, top_k, 0.f, 0.f, reinterpret_cast<float*>(sc->down16), H, sc, max_tiles,
+        launch_mmq_q8_0_fast<F, true>(W, H, K, top_k, 0.f, 0.f, reinterpret_cast<float*>(sc->down16), H, sc, max_tiles,
                                    false, L, true, gt);
         return true;
       }
@@ -2620,9 +2661,9 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
   }
   if (has_q8 && (rows == 1 || (sc->tasks && max_tiles > 0))) {
     if (mma == kMmqRows) {  // a prompt pass's chunk, one of a single row too (moe_mma_rows)
-      if constexpr (std::is_same_v<F, FQ8_0>) {
+      if constexpr (kMoeFastType<F>) {
         if (opts(L).moe_q8_fast && K % kQ8FastBK == 0) {
-          launch_mmq_q8_0_fast<true>(W, H, K, top_k, 0.f, 0.f, sc->down_buf, H, sc, max_tiles, false, L, false, gt);
+          launch_mmq_q8_0_fast<F, true>(W, H, K, top_k, 0.f, 0.f, sc->down_buf, H, sc, max_tiles, false, L, false, gt);
           return true;
         }
       }

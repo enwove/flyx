@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Prefill passes of many rows on Q8_0 weights with 8-bit inputs: k_gemm_blocks_q8's sums, bit for bit, on tiles that
-// keep the tensor cores busier.  Every output takes, for each block of 32 values of K in order, the exact integer sum of
-// its 32 products (mma.sync m16n8k32 s8) as fmaf(sum, row scale * weight scale, acc), from zero again at each run of
-// K (gemm_blocks_q8_runs: the shape's), each run then added onto y in order (y = [y +] run 0, + run 1, ...): what
-// k_gemm_blocks_q8 adds, in its order, whatever its tile, so a row's bits are the same whichever of the two kernels a
-// pass takes (numerics.md C and K).  A linear's bias, where the caller gives one, is added onto y after the last run in
-// the same epilogue (BIAS, the kernel's instance of its own): y = (... + run n) + b, the float32 add add_bias makes
-// after the GEMM.
+// Prefill passes of many rows on Q8_0 and Q5_0 weights with 8-bit inputs: k_gemm_blocks_q8's sums, bit for bit, on
+// tiles that keep the tensor cores busier.  Every output takes, for each block of 32 values of K in order, the exact
+// integer sum of its 32 products (mma.sync m16n8k32 s8) as fmaf(sum, row scale * weight scale, acc), from zero again at
+// each run of K (gemm_blocks_q8_runs: the shape's), each run then added onto y in order (y = [y +] run 0, + run 1,
+// ...): what k_gemm_blocks_q8 adds, in its order, whatever its tile, so a row's bits are the same whichever of the two
+// kernels a pass takes (numerics.md C and K).  A linear's bias, where the caller gives one, is added onto y after the
+// last run in the same epilogue (BIAS, the kernel's instance of its own): y = (... + run n) + b, the float32 add
+// add_bias makes after the GEMM.
 //
 // A block: BM rows x BN columns, WM x WN warps of 16 MI rows x 8 NI columns; spans of SU blocks of K in NS stages:
 // the rows (int8 [M][K]) and the weights' codes (int8 [N][K]) by cp.async, 16-byte chunks of a row swizzled by its
@@ -31,17 +31,24 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
 namespace {
 
 constexpr int kQ8Window = 256;  // k_gemm_blocks_q8's window: runs start at multiples of it
 
-template <int BM, int BN, int NS, int SU>
+// B's 16-byte chunks of a column and a span: Q8_0's codes, or Q5_0's packed blocks (20 bytes each, whole spans only:
+// K % 128 == 0), decoded by the lane that multiplies them.  Q5_0's 80-byte rows are 20 banks apart: 8 columns' words
+// of one block and quarter never share a bank.
+template <class F, int SU>
+constexpr int kPassChunks = std::is_same_v<F, FQ8_0> ? SU * 2 : SU * F::kStride / 16;
+
+template <class F, int BM, int BN, int NS, int SU>
 struct Q8PassSmem {
   struct Stage {
     alignas(16) int8_t a[BM][SU * 32];  // chunk c of row r at c ^ (r & 7)
-    alignas(16) int8_t b[BN][SU * 32];
+    alignas(16) int8_t b[BN][16 * kPassChunks<F, SU>];  // Q8_0: likewise; Q5_0: in order
     alignas(16) float da[SU][BM];  // row r at row_slot(r)
     alignas(16) float fw[SU][BN];  // column c at col_slot(c)
   };
@@ -104,7 +111,7 @@ __device__ __forceinline__ void lds_floats(const float* p, float* v) {
   }
 }
 
-template <int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS>
+template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS>
 __global__ void __launch_bounds__(32 * WM * WN)
     k_gemm_q8_0_pass(const int8_t* A, const float* d_a, const int8_t* __restrict__ W, const uint16_t* __restrict__ D,
                      int N, int K, float* y, int ldy, int M, int accumulate, int runs,
@@ -116,9 +123,12 @@ __global__ void __launch_bounds__(32 * WM * WN)
 #endif
   constexpr int NTH = 32 * WM * WN, MI = BM / (16 * WM), NI = BN / (8 * WN), CH = SU * 2, ROW = SU * 32;
   static_assert(MI >= 1 && NI >= 2 && NI % 2 == 0, "the tile");
+  static constexpr bool PACKED = !std::is_same_v<F, FQ8_0>;
+  constexpr int CHB = kPassChunks<F, SU>, ROWB = 16 * CHB;
+  static_assert(!PACKED || (std::is_same_v<F, FQ5_0> && SU * F::kStride % 16 == 0), "the weights' chunks");
   static_assert(CH % 8 == 0, "a row's chunks in groups of 8 (the swizzle)");
   static_assert(SU >= 3 && kQ8Window / 32 % SU == 0, "three parts of staging; runs end with a span");
-  using S_t = Q8PassSmem<BM, BN, NS, SU>;
+  using S_t = Q8PassSmem<F, BM, BN, NS, SU>;
   using Stage = typename S_t::Stage;
   pdl_trigger();
   extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -135,7 +145,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
 
   // This thread's share of a span: chunks tid + i NTH of the rows' BM x CH chunks and of the codes' BN x CH, a row
   // scale, a weight scale.  A chunk's place in the stage; its index (CH: zero, past M or N; 2 CH: not this thread's).
-  constexpr int RA = (BM * CH + NTH - 1) / NTH, RB = (BN * CH + NTH - 1) / NTH, PA = (BM * SU + NTH - 1) / NTH,
+  constexpr int RA = (BM * CH + NTH - 1) / NTH, RB = (BN * CHB + NTH - 1) / NTH, PA = (BM * SU + NTH - 1) / NTH,
                 PB = (BN * SU + NTH - 1) / NTH;
   const int8_t* a_src[RA];
   const int8_t* b_src[RB];
@@ -150,11 +160,11 @@ __global__ void __launch_bounds__(32 * WM * WN)
   }
 #pragma unroll
   for (int i = 0; i < RB; ++i) {
-    const int x = tid + i * NTH, r = x / CH, c = x % CH;
-    const bool in = x < BN * CH && n0 + r < N;
-    b_c[i] = x < BN * CH ? (in ? c : CH) : 2 * CH;
-    b_dst[i] = r * ROW + 16 * (c ^ (r & 7));
-    b_src[i] = W + size_t(in ? n0 + r : 0) * K + 16 * c;
+    const int x = tid + i * NTH, r = x / CHB, c = x % CHB;
+    const bool in = x < BN * CHB && n0 + r < N;
+    b_c[i] = x < BN * CHB ? (in ? c : CHB) : 2 * CHB;
+    b_dst[i] = r * ROWB + 16 * (PACKED ? c : c ^ (r & 7));
+    b_src[i] = W + size_t(in ? n0 + r : 0) * (size_t(units) * F::kStride) + 16 * c;
   }
   uint16_t fw_next[PB];  // the weight scales of the span being staged
   // Part p of span j's staging: 0 the scales (the weights' into fw_next), 1 the rows, 2 the codes; zero past M, N and
@@ -186,8 +196,8 @@ __global__ void __launch_bounds__(32 * WM * WN)
     } else {
 #pragma unroll
       for (int i = 0; i < RB; ++i)
-        if (BN * CH % NTH == 0 || b_c[i] < 2 * CH)
-          cp_async16(&S.b[0][0] + b_dst[i], b_src[i] + size_t(ROW) * j, b_c[i] < 2 * n_s);
+        if (BN * CHB % NTH == 0 || b_c[i] < 2 * CHB)
+          cp_async16(&S.b[0][0] + b_dst[i], b_src[i] + size_t(ROWB) * j, b_c[i] < (PACKED ? CHB : 2 * n_s));
     }
   };
   auto store_fw = [&](int j) {  // the weight scales part 0 loaded, as float32
@@ -259,7 +269,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
     a_ld[mi] = smem0 + uint32_t(offsetof(Stage, a)) + (wm * 16 * MI + mi * 16 + (lane & 15)) * ROW;
 #pragma unroll
   for (int p = 0; p < NI / 2; ++p)
-    b_ld[p] = smem0 + uint32_t(offsetof(Stage, b)) + (wn * 8 * NI + p * 16 + (lane & 7) + ((lane >> 4) << 3)) * ROW;
+    b_ld[p] = smem0 + uint32_t(offsetof(Stage, b)) + (wn * 8 * NI + p * 16 + (lane & 7) + ((lane >> 4) << 3)) * ROWB;
   const int ha = lane >> 4, hb = (lane >> 3) & 1, x7 = lane & 7;
   const int da_at = wm * 16 * MI + g * 2 * MI, fw_at = wn * 8 * NI + t * 2 * NI;
   const uint32_t full0 = smem0 + uint32_t(offsetof(S_t, full)), empty0 = smem0 + uint32_t(offsetof(S_t, empty));
@@ -306,11 +316,19 @@ __global__ void __launch_bounds__(32 * WM * WN)
     auto load = [&](int s) {  // block s's fragments and scales
 #pragma unroll
       for (int mi = 0; mi < MI; ++mi) ldsm_x4(af[mi], a_ld[mi] + so + 16 * ((2 * s + ha) ^ x7));
+      if constexpr (PACKED) {
 #pragma unroll
-      for (int p = 0; p < NI / 2; ++p) {
-        uint32_t q[4];
-        ldsm_x4(q, b_ld[p] + so + 16 * ((2 * s + hb) ^ x7));
-        bf[2 * p][0] = q[0], bf[2 * p][1] = q[1], bf[2 * p + 1][0] = q[2], bf[2 * p + 1][1] = q[3];
+        for (int ni = 0; ni < NI; ++ni) {
+          const int8_t* blk = &S.b[wn * 8 * NI + ni * 8 + g][s * F::kStride];
+          fragment_of_fifths(reinterpret_cast<const uint8_t*>(blk), t, 0x10101010u, bf[ni]);
+        }
+      } else {
+#pragma unroll
+        for (int p = 0; p < NI / 2; ++p) {
+          uint32_t q[4];
+          ldsm_x4(q, b_ld[p] + so + 16 * ((2 * s + hb) ^ x7));
+          bf[2 * p][0] = q[0], bf[2 * p][1] = q[1], bf[2 * p + 1][0] = q[2], bf[2 * p + 1][1] = q[3];
+        }
       }
       lds_floats<2 * MI>(&S.da[s][da_at], da);
       lds_floats<2 * NI>(&S.fw[s][fw_at], fw);
@@ -363,11 +381,11 @@ __global__ void __launch_bounds__(32 * WM * WN)
 #endif
 }
 
-template <int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS>
+template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS>
 void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, int runs, const float* bias,
                 const Launch& L) {
-  using S_t = Q8PassSmem<BM, BN, NS, SU>;
-  auto* kernel = k_gemm_q8_0_pass<BM, BN, WM, WN, NS, SU, MBAR, BIAS>;
+  using S_t = Q8PassSmem<F, BM, BN, NS, SU>;
+  auto* kernel = k_gemm_q8_0_pass<F, BM, BN, WM, WN, NS, SU, MBAR, BIAS>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("gemm_q8_0_pass: the device refused its shared memory");
   const Scratch& sc = scratch(L);
@@ -394,18 +412,26 @@ void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accu
 // cut at 512 columns (two RTX 5090s and the RTX PRO 6000, 96 to 4,096 tokens, within 1%).  K % 64 == 0: the shapes it
 // is measured and tested at (its copies take any whole blocks of 32: 16-byte rows, scales one by one).
 bool gemm_q8_0_pass_takes(int tuning, const BlockMat& W, int K, int rows) {
-  return W.q8 && W.dtype == FLYX_DT_GGML_Q8_0 && rows >= gemm_tuning_q8_0_pass_rows(tuning) && W.rows >= 1024 &&
-         K % 64 == 0;
+  if (!W.q8 || W.rows < 1024) return false;
+  if (W.dtype == FLYX_DT_GGML_Q5_0) return K % 128 == 0 && q5_0_pass(tuning, W.rows, K, rows);
+  return W.dtype == FLYX_DT_GGML_Q8_0 && rows >= gemm_tuning_q8_0_pass_rows(tuning) && K % 64 == 0;
 }
 
 void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L, int mbar,
                     int runs, const float* bias) {
   const bool mb = mbar < 0 ? sm90_or_newer() : mbar != 0;
   if (mb && !sm90_or_newer()) throw std::runtime_error("gemm_q8_0_pass: stages handed over by mbarriers need sm_90");
+  if (W.dtype != FLYX_DT_GGML_Q8_0 && (W.dtype != FLYX_DT_GGML_Q5_0 || K % 128 != 0))
+    throw std::runtime_error("gemm_q8_0_pass: Q8_0 weights, or Q5_0 with K a multiple of 128");
   const int n_runs = runs > 0 ? std::min(runs, (K + kQ8Window - 1) / kQ8Window)
                               : gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
   auto go = [&](auto mbar_tag, auto bias_tag) {
-    launch_cfg<128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value>(W, K, y, ldy, rows, accumulate, n_runs, bias, L);
+    if (W.dtype == FLYX_DT_GGML_Q5_0)
+      launch_cfg<FQ5_0, 128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value>(W, K, y, ldy, rows, accumulate, n_runs,
+                                                                              bias, L);
+    else
+      launch_cfg<FQ8_0, 128, 128, 4, 4, 2, 4, mbar_tag.value, bias_tag.value>(W, K, y, ldy, rows, accumulate, n_runs,
+                                                                              bias, L);
   };
   if (mb && bias) go(std::true_type{}, std::true_type{});
   else if (mb) go(std::true_type{}, std::false_type{});

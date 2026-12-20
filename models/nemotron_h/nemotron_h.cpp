@@ -195,7 +195,8 @@ bool NemotronH::build(const ModelFile& file, const ModelOptions& o, std::string*
   if (file.header().contains("companions") && !file.header().at("companions").empty())
     return *err = "a Nemotron-H model takes no file beside it (no drafter or projector of its own)", false;
   trained_ctx_ = c.trained_ctx;
-  kv_fp8_by_default_ = false;        // binary16 K/V: six attention layers of two K/V heads, 3 KB a position
+  // binary16 K/V: 3 KB a position (six attention layers of two K/V heads), and FP8's drop is visible (docs/models.md)
+  kv_fp8_by_default_ = false;
   verify_scales_with_width_ = true;  // every row reads its own experts
   std::vector<Drafter> drafters;
   if (!choose_drafters(o, DrafterSources{}, &drafters, err)) return false;

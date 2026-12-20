@@ -373,6 +373,18 @@ size_t device_max_smem_optin() {
   return limit;
 }
 
+int one_block_carveout(size_t smem) {
+  static const size_t sm = [] {
+    int dev = 0, bytes = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess && bytes > 0)
+      return size_t(bytes);
+    cudaGetLastError();
+    return size_t(0);
+  }();
+  return smem == 0 || smem > sm ? -1 : int((smem * 100 + sm - 1) / sm);
+}
+
 int least_carveout(const cudaFuncAttributes& kernel, int threads) {
   static const cudaOccDeviceProp device = [] {
     int dev = 0;

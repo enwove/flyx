@@ -70,6 +70,10 @@ bool set_dynamic_smem(Kernel kernel, size_t bytes, bool max_carveout = false) {
 // device or no block fits: the driver's choice.
 int least_carveout(const cudaFuncAttributes& kernel, int threads);
 
+// The least preferred carveout (percent of an SM's shared memory) that holds one block of `smem` dynamic bytes; -1
+// where the device does not say its shared memory or a block takes more: the driver's choice.
+int one_block_carveout(size_t smem);
+
 // Active blocks of `kernel` resident across the GPU at once.
 template <class Kernel>
 int resident_blocks(Kernel kernel, int threads, size_t smem = 0) {

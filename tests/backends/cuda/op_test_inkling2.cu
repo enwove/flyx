@@ -7695,16 +7695,22 @@ void test_moe_prompt_fast() {
   int* d_eidx = dev<int>(eidx.size());
   CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   const BlockType& qbt = block_type(FLYX_DT_GGML_Q8_0);
-  ExpertMat w_gu{}, w_dn{};
-  w_gu.n_experts = w_dn.n_experts = E;
-  w_gu.N = 2 * I;
-  w_dn.N = H;
-  w_gu.blk = up_blocks(FLYX_DT_GGML_Q8_0, random_blocks(qbt, size_t(E) * 2 * I * (H / 32)), E * 2 * I);
-  w_dn.blk = up_blocks(FLYX_DT_GGML_Q8_0, random_blocks(qbt, size_t(E) * H * (I / 32)), E * H);
-  w_gu.blk.q8 = w_dn.blk.q8 = true;
   Vec gains(E);
   for (int e = 0; e < E; ++e) gains[size_t(e)] = 0.75 + e / 8.0;
-  w_gu.rs = up(gains);  // the per-expert gain the epilogue applies
+  float* d_gains = up(gains);  // the per-expert gain the epilogue applies
+  ExpertMat w_gu{}, w_dn{}, w5_gu{}, w5_dn{};
+  auto experts = [&](int dtype, ExpertMat& gu, ExpertMat& dn) {
+    const BlockType& bt = block_type(dtype);
+    gu.n_experts = dn.n_experts = E;
+    gu.N = 2 * I;
+    dn.N = H;
+    gu.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * 2 * I * (H / 32)), E * 2 * I);
+    dn.blk = up_blocks(dtype, random_blocks(bt, size_t(E) * H * (I / 32)), E * H);
+    gu.blk.q8 = dn.blk.q8 = true;
+    gu.rs = d_gains;
+  };
+  experts(FLYX_DT_GGML_Q8_0, w_gu, w_dn);
+  experts(FLYX_DT_GGML_Q5_0, w5_gu, w5_dn);
   MoeScratch sc{};
   sc.pairs = dev<int>(size_t(R) * top_k);
   sc.tasks = dev<MoeTask>(size_t(R) * top_k);
@@ -7727,30 +7733,34 @@ void test_moe_prompt_fast() {
   float* raw = dev<float>(size_t(R) * top_k * 2 * I);
   float* y = dev<float>(size_t(R) * H);
   const Vec y0 = randv(size_t(R) * H, 0.25);
-  auto run = [&](bool fast) {
+  auto run = [&](const ExpertMat& gu, const ExpertMat& dn, bool fast) {
     KernelOptions o = opts(TL);
     o.moe_mmq = true;
     o.moe_q8_fast = fast;
     Launch L = TL;
     L.opt = &o;
     std::vector<Vec> got;
-    moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, true, act, I, &sc, L);
+    moe_gate_up(d_x, H, gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, true, act, I, &sc, L);
     got.push_back(down(act, size_t(R) * top_k * I));
-    moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, false, raw, 2 * I, &sc, L);
+    moe_gate_up(d_x, H, gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, false, raw, 2 * I, &sc, L);
     got.push_back(down(raw, size_t(R) * top_k * 2 * I));
-    moe_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &sc, L);
+    moe_down(act, I, dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &sc, L);
     got.push_back(down(y, size_t(R) * H));
     float* y_acc = up(y0);
-    moe_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y_acc, H, true, &sc, L);
+    moe_down(act, I, dn, d_eidx, d_ew, R, top_k, H, I, y_acc, H, true, &sc, L);
     got.push_back(down(y_acc, size_t(R) * H));
     cudaFree(y_acc);
     return got;
   };
-  const std::vector<Vec> want = run(false), got = run(true);
-  expect_bits("moe_q8_fast Q8_0 gate|up fused SiTU", got[0], want[0]);
-  expect_bits("moe_q8_fast Q8_0 gate|up raw columns", got[1], want[1]);
-  expect_bits("moe_q8_fast Q8_0 down, float4 weighted sum", got[2], want[2]);
-  expect_bits("moe_q8_fast Q8_0 down, accumulating", got[3], want[3]);
+  for (const bool q5 : {false, true}) {
+    const ExpertMat &gu = q5 ? w5_gu : w_gu, &dn = q5 ? w5_dn : w_dn;
+    const std::vector<Vec> want = run(gu, dn, false), got = run(gu, dn, true);
+    const std::string name = std::string("moe_q8_fast ") + (q5 ? "Q5_0" : "Q8_0");
+    expect_bits((name + " gate|up fused SiTU").c_str(), got[0], want[0]);
+    expect_bits((name + " gate|up raw columns").c_str(), got[1], want[1]);
+    expect_bits((name + " down, float4 weighted sum").c_str(), got[2], want[2]);
+    expect_bits((name + " down, accumulating").c_str(), got[3], want[3]);
+  }
   {  // option moe_pairs_f16 on the Q8_0 prompt kernel
     KernelOptions o = opts(TL);
     o.moe_mmq = true;

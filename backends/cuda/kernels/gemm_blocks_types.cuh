@@ -659,6 +659,14 @@ __device__ __forceinline__ void codes_of_fifths(const Fifths32& n, uint32_t bias
 #pragma unroll
   for (int i = 0; i < 2; ++i) w[i] = __vsub4(((n.q[i] >> n.shift) & 0x0F0F0F0Fu) | fifth_bits((high >> (4 * i)) & 15u), bias);
 }
+// The codes of a block at p as ldmatrix would give lane t of a column's group its B fragment of mma.m16n8k32: weights
+// 4 t .. 4 t + 3 and 16 + 4 t .. 16 + 4 t + 3 (a word of nibbles holds both), where codes_of_fifths's 8 weights go with
+// rows read 8 bytes a lane.
+__device__ __forceinline__ void fragment_of_fifths(const uint8_t* p, int t, uint32_t bias, uint32_t* w) {
+  const uint32_t high = ld32(p) >> (4 * t), q = ld32(p + 4 + 4 * t);
+  w[0] = __vsub4((q & 0x0F0F0F0Fu) | fifth_bits(high & 15u), bias);
+  w[1] = __vsub4(((q >> 4) & 0x0F0F0F0Fu) | fifth_bits((high >> 16) & 15u), bias);
+}
 #define FLYX_FIFTHS32                                                                               \
   using Raw = Fifths32;                                                                                \
   using Lane = Fifths32;                                                                               \

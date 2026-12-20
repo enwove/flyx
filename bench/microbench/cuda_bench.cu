@@ -40,6 +40,8 @@
 //   cuda_bench q8runs [T [table]]  the prefill GEMM in 8 bits on those layers: every configuration, K in 1..16 runs
 //                          in turn and side by side, at 32, 64, 128 and 512 rows (the numbers behind blocks_q8_runs);
 //                          with `table`, each configuration with the table's runs only (behind blocks_q8)
+//   cuda_bench passtiles T NxK...  a prompt pass of a Q8_0 or Q5_0 layer on gemm_q8_0_pass's tiles against the
+//                          blocks_q8 rules' configuration, 24..8192 rows (behind q8_0_pass and q5_0_pass)
 //   cuda_bench rounds [T]  rounds of 1, 2, 4 and 8 rows in 8 bits on dp4a on those layers: every compiled
 //                          configuration (columns a warp, groups ahead; the numbers behind blocks_round)
 //   cuda_bench moe         Inkling-2-Mini's fused gate|up and weighted down projections, per dp4a variant and rows
@@ -87,7 +89,8 @@
 // carveout its rule in the table gives it, in an explicit configuration the
 // table's default (FLYX_BENCH_SKINNY_L1=0|1: every one the driver's / the least
 // that keeps its occupancy); the configurations are the GPU's table's, or
-// FLYX_BENCH_TUNING's (a table's name: the option tuning=NAME).
+// FLYX_BENCH_TUNING's (a table's name: the option tuning=NAME).  Q8_0 and Q5_0
+// experts' prompt passes take moe_q8_fast's kernel (FLYX_BENCH_MOE_Q8_FAST=0: not).
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -457,7 +460,8 @@ void bench_moe_prefill(int argc, char** argv) {
                         {FLYX_DT_GGML_Q5_K, "Q5_K", false},       {FLYX_DT_GGML_IQ3_S, "IQ3_S", false},
                         {FLYX_DT_GGML_Q3_K, "Q3_K", false},       {FLYX_DT_GGML_Q6_K, "Q6_K", false},
                         {FLYX_DT_GGML_Q4_K, "Q4_K", true},        {FLYX_DT_GGML_Q5_K, "Q5_K", true},
-                        {FLYX_DT_GGML_Q6_K, "Q6_K", true},        {FLYX_DT_GGML_IQ4_XS, "IQ4_XS", true}};
+                        {FLYX_DT_GGML_Q6_K, "Q6_K", true},        {FLYX_DT_GGML_IQ4_XS, "IQ4_XS", true},
+                        {FLYX_DT_GGML_Q5_0, "Q5_0", false},       {FLYX_DT_GGML_Q5_0, "Q5_0", true}};
   header();
   std::printf("%s prefill experts, H=%d I=%d E=%d top=%d, %d rows, Zipf 0.8 routes, down pairs %s\n"
               "op      format    rows       us   eff_TOPS  checksum\n",
@@ -3474,6 +3478,61 @@ void bench_group(int argc, char** argv) {
   for (void* q : {(void*)x, (void*)y, mem}) cudaFree(q);
 }
 
+// gemm_q8_0_pass's tiles against the configuration the table's blocks_q8 rules give k_gemm_blocks_q8, by rows: the
+// median of 7 timings in turns, us a GEMM, and whether the two gave the same bits.
+void bench_passtiles(int argc, char** argv) {
+  const BlockType* t = nullptr;
+  for (const BlockType& b : kBlockTypes)
+    if (argc > 2 && std::string(argv[2]) == b.name) t = &b;
+  if (!t || argc < 4 || (t->dtype != FLYX_DT_GGML_Q8_0 && t->dtype != FLYX_DT_GGML_Q5_0)) {
+    std::fprintf(stderr, "usage: cuda_bench passtiles Q8_0|Q5_0 NxK...\n");
+    std::exit(2);
+  }
+  header();
+  const int max_rows = 8192;
+  for (int a = 3; a < argc; ++a) {
+    int N = 0, K = 0;
+    if (std::sscanf(argv[a], "%dx%d", &N, &K) != 2 || N < 1024 || K < 128 || K % 128) {
+      std::fprintf(stderr, "passtiles: %s is no NxK of 1,024 columns or more and K a multiple of 128\n", argv[a]);
+      std::exit(2);
+    }
+    void* mem = nullptr;
+    const size_t bytes = scratch_bytes(max_rows, K);
+    CK(cudaMalloc(&mem, bytes));
+    const Scratch scratch = scratch_in(mem, bytes, max_rows, K);
+    const Launch L{0, &scratch, &g_bench_opts};
+    float *x, *y;
+    CK(cudaMalloc(&x, size_t(max_rows) * K * 4));
+    CK(cudaMalloc(&y, size_t(max_rows) * N * 4));
+    k_fill_f<<<64, 256>>>(x, size_t(max_rows) * K, 7u, -1.f, 2.f);
+    std::vector<BlockMat> w = block_copies(t->dtype, N, K);
+    for (BlockMat& b : w) b.q8 = true;
+    for (int rows : {24, 32, 64, 96, 128, 192, 256, 384, 512, 588, 1024, 2048, 4096, 8192}) {
+      blocks_stage(x, K, K, rows, L, true);
+      const int cfg = gemm_blocks_q8_default(g_bench_opts.tuning, t->dtype, N, rows);
+      size_t i = 0;
+      auto blocks = [&] { gemm_blocks_q8_cfg(cfg, w[i++ % w.size()], K, y, N, rows, false, L); };
+      auto tiles = [&] { gemm_q8_0_pass(w[i++ % w.size()], K, y, N, rows, false, L); };
+      std::vector<double> tb, tp;
+      for (int n = 0; n < 7; ++n) tb.push_back(time_ms(blocks, 10)), tp.push_back(time_ms(tiles, 10));
+      std::sort(tb.begin(), tb.end()), std::sort(tp.begin(), tp.end());
+      auto result = [&](auto&& gemm) {
+        i = 0;
+        gemm();
+        std::vector<uint8_t> out(size_t(rows) * N * 4);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(out.data(), y, out.size(), cudaMemcpyDeviceToHost));
+        return out;
+      };
+      const bool same = result(blocks) == result(tiles);
+      std::printf("%-5s %6d x %5d r%-5d blocks_q8 %8.1f us, pass tiles %8.1f us (%+5.1f%%), %s bits\n", t->name, N, K,
+                  rows, tb[3] * 1e3, tp[3] * 1e3, 100 * (tp[3] / tb[3] - 1), same ? "the same" : "OTHER");
+    }
+    free_copies(w);
+    for (void* q : {(void*)x, (void*)y, mem}) cudaFree(q);
+  }
+}
+
 // One prefill pass's GEMM on one layer with inputs in 8 bits, for a profiler: cuda_bench pass TYPE LAYER|NxK ROWS
 // (LAYER as for `round`, ROWS 17..8192): 10 runs to settle, 10 timed (ms and int8 TOPS of 2 M N K), then one more on
 // the first copy of the weights whose outputs' FNV-1a hash it prints, as `round` does.
@@ -4359,6 +4418,7 @@ int main(int argc, char** argv) {
     g_bench_opts.tuning_arch = arch_cc;
     g_bench_opts.pdl = gemm_tuning_pdl(g_bench_opts.tuning);
     if (const char* e = std::getenv("FLYX_BENCH_PDL")) g_bench_opts.pdl = std::string(e) == "1";
+    if (const char* e = std::getenv("FLYX_BENCH_MOE_Q8_FAST")) g_bench_opts.moe_q8_fast = std::string(e) == "1";
     if (const char* e = std::getenv("FLYX_BENCH_SKINNY_L1")) g_bench_opts.skinny_l1 = std::string(e) == "1" ? 1 : 0;
     const int own = own_table(g_bench_opts);
     gemm_tuning_loop_gate(own, &g_bench_opts.loop_gate_two, &g_bench_opts.loop_gate_four);
@@ -4435,6 +4495,7 @@ int main(int argc, char** argv) {
   else if (what == "round") bench_round(argc, argv);
   else if (what == "glu") bench_glu(argc, argv);
   else if (what == "pass") bench_pass(argc, argv);
+  else if (what == "passtiles") bench_passtiles(argc, argv);
   else if (what == "stack") bench_stack(argc, argv);
   else if (what == "group") bench_group(argc, argv);
   else if (what == "sublayer") bench_sublayer(argc, argv);
@@ -4449,7 +4510,7 @@ int main(int argc, char** argv) {
     std::printf("usage: cuda_bench "
                 "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|relflash|relround|"
                 "strata|mlp|w4a4|place|pick|dots|blocks|q8runs|rounds|sublayer|loopctl|round|moe|moepf|"
-                "cold_dot|moe_pass|route|moe_prefill|glu|pass|stack|group|mma|host_read|stream|graphs|paging|sample|"
+                "cold_dot|moe_pass|route|moe_prefill|glu|pass|passtiles|stack|group|mma|host_read|stream|graphs|paging|sample|"
                 "mt|qsa|planes|planes4\n");
     return 2;
   }

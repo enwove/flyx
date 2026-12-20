@@ -10,6 +10,7 @@
 sku = "rtx5070"
 devices = ["NVIDIA GeForce RTX 5070"]
 inherit = "rtx5090"
+moe_q8_l1 = false  # the RTX 5090's, not measured here
 
 # FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
 # HB2 3.8955 3.9004 3.9049 3.9209 3.9062 3.9229 median 3.9055

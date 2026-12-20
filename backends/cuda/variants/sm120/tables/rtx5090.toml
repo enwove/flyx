@@ -19,6 +19,12 @@ pdl = true
 # takes none.
 loop_gate_two = 6
 loop_gate_four = 16
+# Q8_0 and Q5_0 experts' prompt passes (moe_q8_fast) one block an SM, the rest of its shared memory L1: 64 KB of the
+# SM's shared under this, 100 KB and two blocks under the driver's choice.  Nemotron-H 30B-A3B Q4_K_M (Cascade-3; 128
+# experts, 6 a token; Q5_0 up, Q5_0 and Q8_0 down), a 588-token prompt's pass (`flyx bench --drafter none
+# --backend-opt graphs=0` under nsys, 2026-12-20, driver 595.91.07): up 671 -> 583 us a layer, down 612 -> 523 (Q5_0)
+# and 609 -> 550 (Q8_0), the pass 46.0 -> 42.3 ms.  The same instructions, so the same bits.
+moe_q8_l1 = true
 # The table of every sm_120 GPU without one of its own: on an RTX PRO 6000 Blackwell (QUASAR's NVFP4
 # 27B) plain decoding 66.5 -> 77.7 tok/s and DFlash2 229 -> 258 against the defaults (docs/perf/2026-11-20-modal-tables.md).
 architectures = ["12.0"]
@@ -122,6 +128,41 @@ rows = [256, 1048576]
 n = 12288
 k = 2048
 rows = [256, 1024]
+
+# Nemotron-H 30B-A3B Q4_K_M's wide Q5_0 projections on gemm_q8_0_pass's tiles instead of the blocks_q8 rules'
+# (`cuda_bench passtiles Q5_0 10304x2688 3712x2688 2688x3712 2048x2688 4608x2688 4352x2688`, 2026-12-20, RTX 5090 32 GB,
+# 170 SMs, L2 96 MB, driver 595.91.07, CUDA 13.0.88, medians of 7, the same bits at every one of 24..8192 rows).
+# blocks_q8 / tiles, us:
+# - Mamba in (10304 x 2688, x23): 64 32.4 / 42.0, 96 45.9 / 43.2, 256 80.0 / 60.0, 588 195.9 / 150.1, 4096 1168 / 924.
+# - shared expert up (3712 x 2688, x23): 128 28.2 / 43.2, 192 46.1 / 43.9, 588 77.6 / 60.1, 4096 464.9 / 364.3.
+# - shared expert down (2688 x 3712, x12): 512 64.9 / 63.7, 588 89.9 / 67.1, 1024 113.1 / 88.8, 4096 436.4 / 345.8.
+# - attention q|k|v and q|k (4608 x 2688, x4; 4352 x 2688, x2): 128 29.5 / 43.7 and 29.4 / 43.4, 192 46.0 / 45.4 and
+#   46.3 / 44.6, 588 116.8 / 94.0 and 82.4 / 66.4, 4096 553.3 / 444.0 and 536.5 / 422.3.
+# (2048 x 2688 is slower on them to 588 rows: 53.2 / 59.1.  It is none of the model's.)
+[[q5_0_pass]]
+n = 10304
+k = 2688
+rows = [96, 1048576]
+
+[[q5_0_pass]]
+n = 3712
+k = 2688
+rows = [192, 1048576]
+
+[[q5_0_pass]]
+n = 2688
+k = 3712
+rows = [513, 1048576]
+
+[[q5_0_pass]]
+n = 4608
+k = 2688
+rows = [192, 1048576]
+
+[[q5_0_pass]]
+n = 4352
+k = 2688
+rows = [192, 1048576]
 
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
