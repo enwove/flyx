@@ -146,27 +146,27 @@ __global__ void k_dspark_anchors(DSparkBlockSeqs seqs, int* tokens) {
 // saturates: kv16_of).  k_attn_prep's bits (test_dspark holds the two together).
 __global__ void k_dspark_attn_prep_seqs(const float* qkv, int ld, int q_off, int k_off, int v_off,
                                         const float* q_norm, const float* k_norm, float norm_offset, float eps,
-                                        double theta, int rot_dim, int nh, int nkv, int hd, DSparkBlockSeqs seqs,
-                                        float* q_out, const double* rope) {
+                                        double theta, int nh, int nkv, int hd, DSparkBlockSeqs seqs, float* q_out,
+                                        const double* rope) {
   pdl_trigger();
   extern __shared__ float sh[];
   const int r = blockIdx.y, d = threadIdx.x;
   const DSparkBlockSeq& q = seqs.e[block_seq_of(seqs, r)];
-  const int pos = q.P->position + (r - q.first), slot = pos;
+  const int pos = q.P->position + (r - q.first);
   float* cs = sh + hd;
-  if (d < rot_dim / 2) attn_prep_factors(pos, d, rot_dim, theta, rope, cs);
+  if (d < hd / 2) attn_prep_factors(pos, d, hd, theta, rope, cs);
   const int hidx = blockIdx.x;
   const bool is_q = hidx < nh;
   const int head = is_q ? hidx : hidx - nh;
   const float* src = qkv + size_t(r) * ld + (is_q ? q_off : k_off) + head * hd;
-  const float out = attn_prep_head(src[d], d, is_q ? q_norm : k_norm, norm_offset, eps, hd, rot_dim, cs, sh);
+  const float out = attn_prep_head(src[d], d, is_q ? q_norm : k_norm, norm_offset, eps, hd, hd, cs, sh);
   if (is_q) {
     q_out[(size_t(r) * nh + head) * hd + d] = out;
-  } else if (slot >= 0) {
+  } else {
     KvRef where;
     where.ring = q.ring;
     where.sink = q.sink;
-    const int cell = where.slot_of(slot);  // a ring's slot
+    const int cell = where.slot_of(pos);  // a ring's slot
     const size_t at = (size_t(cell) * nkv + head) * hd + d;
     const float vv = qkv[size_t(r) * ld + v_off + head * hd + d];
     attn_prep_kv16(q.K, q.V, at, out, vv, true);
@@ -394,8 +394,8 @@ void dispatch_dspark_attn_seqs(const float* q, const DSparkBlockSeqs& seqs, int 
   k_dspark_attn_combine_seqs<<<dim3(nh, rows), HD, 0, L.st>>>(partial, seqs, nh, HD, eff, out, ld_out);
 }
 
-// Row blockIdx.y is sequence seqs.e[first + blockIdx.y]'s: its position and hidden ring.
-__global__ void k_dspark_markov_pack(DSparkSeqs seqs, int first, const float* __restrict__ state,
+// Row blockIdx.y is sequence seqs.e[blockIdx.y]'s: its position and hidden ring.
+__global__ void k_dspark_markov_pack(DSparkSeqs seqs, const float* __restrict__ state,
                                      const float* __restrict__ w1_rows, const float* __restrict__ hidden, int Rk, int H,
                                      float* __restrict__ joint_out) {
   pdl_trigger();
@@ -410,7 +410,7 @@ __global__ void k_dspark_markov_pack(DSparkSeqs seqs, int first, const float* __
   } else if (i < 2 * Rk + H) {
     out[i] = hidden[size_t(r) * H + (i - 2 * Rk)];
   } else {
-    const DSparkSeq& q = seqs.e[first + r];
+    const DSparkSeq& q = seqs.e[r];
     const int c = i - (2 * Rk + H);
     const int ctx = q.P->position;
     out[i] = (ctx > 0 && q.hring) ? q.hring[size_t((ctx - 1) % kHring) * H + c] : 0.f;
@@ -445,10 +445,10 @@ __global__ void k_dspark_combine_logits(const float* __restrict__ base, const fl
   out[v] = z;
 }
 
-// Thread r: sequence seqs.e[first + r]'s step.
-__global__ void k_dspark_pick_step(DSparkSeqs seqs, int first, int step, int* prev_tok) {
+// Thread r: sequence seqs.e[r]'s step.
+__global__ void k_dspark_pick_step(DSparkSeqs seqs, int step, int* prev_tok) {
   pdl_trigger();
-  const DSparkSeq& q = seqs.e[first + threadIdx.x];
+  const DSparkSeq& q = seqs.e[threadIdx.x];
   if (q.P->oracle_len > 0) {
     const int pos = q.P->position + 1 + step;
     const int tok = pos < q.P->oracle_len ? q.oracle[pos] : 0;
@@ -523,8 +523,8 @@ void dspark_attn_prep_seqs(const float* qkv, int ld, int q_off, int k_off, int v
     if (!seqs.e[i].K || !seqs.e[i].V) throw std::invalid_argument("dspark_attn_prep_seqs: a sequence without a cache");
   const size_t shared = size_t(2 * hd) * sizeof(float);  // a head, and the rotary's factors over the whole head
   k_dspark_attn_prep_seqs<<<dim3(nh + nkv, rows), hd, shared, st>>>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm,
-                                                                   norm_offset, eps, theta, hd, nh, nkv, hd, seqs,
-                                                                   q_out, rope_table(theta, hd));
+                                                                   norm_offset, eps, theta, nh, nkv, hd, seqs, q_out,
+                                                                   rope_table(theta, hd));
 }
 
 void dspark_block_attention_seqs(const float* q, int nh, int nkv, int hd, const DSparkBlockSeqs& seqs, float scale,
@@ -559,17 +559,17 @@ void dspark_block_attention(const float* q, const kv16* Kc, const kv16* Vc, int 
   }
 }
 
-void dspark_markov_pack(const DSparkSeqs& seqs, int first, int rows, const float* state, const float* w1_rows,
+void dspark_markov_pack(const DSparkSeqs& seqs, int rows, const float* state, const float* w1_rows,
                         const float* hidden, int Rk, int H, float* joint_out, cudaStream_t st) {
-  if (rows < 1 || first < 0 || first + rows > kDraftGroupSeqs)
+  if (rows < 1 || rows > kDraftGroupSeqs)
     throw std::invalid_argument("dspark_markov_pack: 1.." + std::to_string(kDraftGroupSeqs) + " sequences a launch");
   const int total = 2 * Rk + 2 * H;
-  k_dspark_markov_pack<<<dim3(ceil_div(total, 256), rows), 256, 0, st>>>(seqs, first, state, w1_rows, hidden, Rk, H,
+  k_dspark_markov_pack<<<dim3(ceil_div(total, 256), rows), 256, 0, st>>>(seqs, state, w1_rows, hidden, Rk, H,
                                                                          joint_out);
 }
 
 void dspark_markov_gate(const float* joint_out, const float* joint_bias, int Rk, float* state, float* markov_out,
-                        cudaStream_t st, int rows) {
+                        int rows, cudaStream_t st) {
   if (rows < 1) return;
   k_dspark_markov_gate<<<dim3(ceil_div(Rk, 256), rows), 256, 0, st>>>(joint_out, joint_bias, Rk, state, markov_out);
 }
@@ -579,10 +579,10 @@ void dspark_combine_logits(const float* base, const float* bias, const float* w2
   k_dspark_combine_logits<<<ceil_div(V, 256), 256, 0, st>>>(base, bias, w2_b, V, softcap, out);
 }
 
-void dspark_pick_step(const DSparkSeqs& seqs, int first, int rows, int step, int* prev_tok, cudaStream_t st) {
-  if (rows < 1 || first < 0 || first + rows > kDraftGroupSeqs)
+void dspark_pick_step(const DSparkSeqs& seqs, int rows, int step, int* prev_tok, cudaStream_t st) {
+  if (rows < 1 || rows > kDraftGroupSeqs)
     throw std::invalid_argument("dspark_pick_step: 1.." + std::to_string(kDraftGroupSeqs) + " sequences a launch");
-  k_dspark_pick_step<<<1, rows, 0, st>>>(seqs, first, step, prev_tok);
+  k_dspark_pick_step<<<1, rows, 0, st>>>(seqs, step, prev_tok);
 }
 
 }  // namespace flyx::cuda

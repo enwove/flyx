@@ -8269,10 +8269,9 @@ void test_dspark() {
   }
 
   // 4. dspark_markov_pack, dspark_markov_gate, dspark_combine_logits, dspark_pick_step: three sequences' rows in a
-  // launch (the launch's sequences from the table's third), each row against float64 and the bits of a launch of
-  // its sequence alone.
+  // launch, each row against float64 and the bits of a launch of its sequence alone.
   {
-    const int Rk = 64, H = 256, V = 1024, S = 3, first = 2, J = 2 * Rk + 2 * H;
+    const int Rk = 64, H = 256, V = 1024, S = 3, J = 2 * Rk + 2 * H;
     seed("dspark_markov", Rk, H, V);
     Vec st = randv(size_t(S) * Rk, 0.5);
     Vec w1 = randv(size_t(S) * Rk, 0.5);
@@ -8290,10 +8289,10 @@ void test_dspark() {
       hring[r] = randv(size_t(kHring) * H, 0.5);
       d_hr[r] = up(hring[r]);
       P[r] = params(ctx[r], 0);
-      seqs.e[first + r].P = P[r];
-      seqs.e[first + r].hring = d_hr[r];
+      seqs.e[r].P = P[r];
+      seqs.e[r].hring = d_hr[r];
     }
-    dspark_markov_pack(seqs, first, S, d_st, d_w1, d_hid, Rk, H, d_joint, 0);
+    dspark_markov_pack(seqs, S, d_st, d_w1, d_hid, Rk, H, d_joint, 0);
     Vec got_j = down(d_joint, size_t(S) * J);
     Vec want_j(size_t(S) * J, 0.0);
     for (int r = 0; r < S; ++r) {
@@ -8310,8 +8309,8 @@ void test_dspark() {
         Vec init(J, 3.0);
         float* d_j1 = up(init);
         DSparkSeqs one{};
-        one.e[0] = seqs.e[first + r];
-        dspark_markov_pack(one, 0, 1, d_st + size_t(r) * Rk, nullptr, d_hid + size_t(r) * H, Rk, H, d_j1, 0);
+        one.e[0] = seqs.e[r];
+        dspark_markov_pack(one, 1, d_st + size_t(r) * Rk, nullptr, d_hid + size_t(r) * H, Rk, H, d_j1, 0);
         const Vec j1 = down(d_j1, J);
         for (int i = 0; i < J; ++i)
           alone = alone && (i >= Rk && i < 2 * Rk ? j1[i] == 3.0 : j1[i] == got_j[size_t(r) * J + i]);
@@ -8328,9 +8327,9 @@ void test_dspark() {
     float* d_mk = dev<float>(size_t(S) * Rk);
     float* d_st1 = up(st);
     float* d_mk1 = dev<float>(size_t(S) * Rk);
-    dspark_markov_gate(d_jo, d_jb, Rk, d_st, d_mk, 0, S);
+    dspark_markov_gate(d_jo, d_jb, Rk, d_st, d_mk, S, 0);
     for (int r = 0; r < S; ++r)
-      dspark_markov_gate(d_jo + size_t(r) * 3 * Rk, d_jb, Rk, d_st1 + size_t(r) * Rk, d_mk1 + size_t(r) * Rk, 0);
+      dspark_markov_gate(d_jo + size_t(r) * 3 * Rk, d_jb, Rk, d_st1 + size_t(r) * Rk, d_mk1 + size_t(r) * Rk, 1, 0);
     Vec got_st = down(d_st, size_t(S) * Rk);
     Vec got_mk = down(d_mk, size_t(S) * Rk);
     Vec want_st = st, want_mk(size_t(S) * Rk), jo_b(3 * Rk);
@@ -8373,10 +8372,10 @@ void test_dspark() {
       for (int i = 0; i < olen[r]; ++i) oracle[size_t(i)] = 100 * (r + 1) + i;
       d_or[r] = dev<int>(oracle.size());
       CK(cudaMemcpy(d_or[r], oracle.data(), oracle.size() * 4, cudaMemcpyHostToDevice));
-      seqs.e[first + r].oracle = olen[r] ? d_or[r] : nullptr;
-      seqs.e[first + r].drafts = d_drafts[r];
+      seqs.e[r].oracle = olen[r] ? d_or[r] : nullptr;
+      seqs.e[r].drafts = d_drafts[r];
     }
-    dspark_pick_step(seqs, first, S, 2, d_prev, 0);
+    dspark_pick_step(seqs, S, 2, d_prev, 0);
     const auto pr = down_i(d_prev, S);
     const auto dr0 = down_i(d_drafts[0], 4), dr1 = down_i(d_drafts[1], 4), dr2 = down_i(d_drafts[2], 4);
     // (position + 1 + step: 13 of the second's oracle, 133 of the third's)
@@ -8605,13 +8604,13 @@ void test_dspark() {
     // the draft steps' rows of the full table: the joint rows and each sequence's draft
     float *d_st = up(randv(size_t(S) * Rk, 0.5)), *d_w1 = up(randv(size_t(S) * Rk, 0.5));
     float *d_hid = up(randv(size_t(S) * H, 0.5)), *d_joint = dev<float>(size_t(S) * J), *d_joint1 = dev<float>(J);
-    dspark_markov_pack(steps, 0, S, d_st, d_w1, d_hid, Rk, H, d_joint, 0);
+    dspark_markov_pack(steps, S, d_st, d_w1, d_hid, Rk, H, d_joint, 0);
     const Vec joint = down(d_joint, size_t(S) * J);
     bool rows_own = true;
     for (int i = 0; i < S; ++i) {
       DSparkSeqs one{};
       one.e[0] = steps.e[i];
-      dspark_markov_pack(one, 0, 1, d_st + size_t(i) * Rk, d_w1 + size_t(i) * Rk, d_hid + size_t(i) * H, Rk, H,
+      dspark_markov_pack(one, 1, d_st + size_t(i) * Rk, d_w1 + size_t(i) * Rk, d_hid + size_t(i) * H, Rk, H,
                          d_joint1, 0);
       const Vec j1 = down(d_joint1, J);
       rows_own = rows_own && std::equal(j1.begin(), j1.end(), joint.begin() + size_t(i) * J);
@@ -8619,7 +8618,7 @@ void test_dspark() {
     std::vector<int> picked(S);
     for (int i = 0; i < S; ++i) picked[size_t(i)] = 500 + 3 * i;
     CK(cudaMemcpy(d_prev, picked.data(), size_t(S) * sizeof(int), cudaMemcpyHostToDevice));
-    dspark_pick_step(steps, 0, S, 1, d_prev, 0);
+    dspark_pick_step(steps, S, 1, d_prev, 0);
     for (int i = 0; i < S; ++i) {
       const auto d = down_i(d_drafts[size_t(i)], 4);
       rows_own = rows_own && d[0] == 0 && d[1] == picked[size_t(i)] && d[2] == 0;
@@ -8649,8 +8648,8 @@ void test_dspark() {
     bounded = bounded && refused([&] {
       dspark_block_attention_seqs(d_q, nh, nkv, hd, more, scale, d_out, q_dim, d_part, splits, TL);
     });
-    bounded = bounded && refused([&] { dspark_markov_pack(steps, 1, S, d_st, d_w1, d_hid, Rk, H, d_joint, 0); });
-    bounded = bounded && refused([&] { dspark_pick_step(steps, 0, S + 1, 1, d_prev, 0); });
+    bounded = bounded && refused([&] { dspark_markov_pack(steps, S + 1, d_st, d_w1, d_hid, Rk, H, d_joint, 0); });
+    bounded = bounded && refused([&] { dspark_pick_step(steps, S + 1, 1, d_prev, 0); });
     std::printf("  %-4s %-48s\n", bounded ? "ok" : "FAIL", "a sequence or a row past a group's tables: refused");
     if (!bounded) ++g_fail;
 

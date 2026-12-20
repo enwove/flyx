@@ -876,12 +876,12 @@ __global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restr
                  margin_out ? margin_out + r : nullptr, P, pos_add + r, G, cap);
 }
 
-// Row blockIdx.x is sequence seqs.e[first + blockIdx.x]'s: its one best candidate, chosen with the sequence's own
-// position and sampling parameters, its confidence and margin into the sequence's own.
-__global__ void k_draft_topk_seqs(float* __restrict__ rough, int ld_rough, DSparkSeqs seqs, int first, int pos_add,
-                                  int at, int* __restrict__ idx_out) {
+// Row blockIdx.x is sequence seqs.e[blockIdx.x]'s: its one best candidate, chosen with the sequence's own position
+// and sampling parameters, its confidence and margin into the sequence's own.
+__global__ void k_draft_topk_seqs(float* __restrict__ rough, int ld_rough, DSparkSeqs seqs, int pos_add, int at,
+                                  int* __restrict__ idx_out) {
   const int r = blockIdx.x;
-  const DSparkSeq& q = seqs.e[first + r];
+  const DSparkSeq& q = seqs.e[r];
   draft_topk_row(rough + size_t(r) * ld_rough, 1, idx_out + r, nullptr, q.prob ? q.prob + at : nullptr,
                  q.margin ? q.margin + at : nullptr, q.P, pos_add, q.G, kCandCap);
 }
@@ -993,7 +993,7 @@ void gemm_sign_rough_rows(const float* x, int ldx, const SignHead& h, int N, int
 }
 
 void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,
-                         int ldy, const Launch& L, int rows) {
+                         int ldy, int rows, const Launch& L) {
   if (N <= 0 || K <= 0 || rows <= 0) return;
   if (K % 128 != 0) throw std::invalid_argument("gemm_sign_rough_add: K must be a multiple of 128");
   if (K <= 256) sign_rough_rows<true, 2, 2>(x, ldx, h, bias, N, K, y, ldy, rows, L);
@@ -1047,13 +1047,13 @@ void draft_pick_topk(float* rough, int ld, int rows, int k, int* idx, float* val
   }
 }
 
-void draft_pick_topk_seqs(float* rough, int ld, int rows, const DSparkSeqs& seqs, int first, int pos_add, int at,
-                          int* idx, cudaStream_t st) {
+void draft_pick_topk_seqs(float* rough, int ld, int rows, const DSparkSeqs& seqs, int pos_add, int at, int* idx,
+                          cudaStream_t st) {
   if (rows <= 0) return;
-  if (first < 0 || first + rows > kDraftGroupSeqs)
+  if (rows > kDraftGroupSeqs)
     throw std::invalid_argument("draft_pick_topk_seqs: " + std::to_string(kDraftGroupSeqs) +
                                 " sequences a launch at most");
-  k_draft_topk_seqs<<<rows, 32, 0, st>>>(rough, ld, seqs, first, pos_add, at, idx);
+  k_draft_topk_seqs<<<rows, 32, 0, st>>>(rough, ld, seqs, pos_add, at, idx);
 }
 
 namespace {

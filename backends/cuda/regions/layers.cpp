@@ -75,11 +75,10 @@ bool draft_head_additive_ready(const HeadBlock& head, const Lin& extra, const Si
 void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, const Lin& extra,
                                    const SignHead& extra_coarse, const float* extra_bias, const float* x_extra,
                                    int K_extra, float softcap, float* cand_rows, int ld, float* scratch_add, int rows,
-                                   const DSparkSeqs& seqs, int first, int pos_add, int at, int* idx_out,
-                                   const Launch& L) {
+                                   const DSparkSeqs& seqs, int pos_add, int at, int* idx_out, const Launch& L) {
   const int H = head.hidden, V = head.vocab;
   cudaStream_t st = L.st;
-  gemm_sign_rough_add(x_extra, K_extra, extra_coarse, extra_bias, V, K_extra, cand_rows, ld, L, rows);
+  gemm_sign_rough_add(x_extra, K_extra, extra_coarse, extra_bias, V, K_extra, cand_rows, ld, rows, L);
   for (int r0 = 0, take = draft_select_rows(L, V, rows); r0 < rows; r0 += take)
     draft_select_cands(cand_rows + size_t(r0) * ld, ld, V, std::min(take, rows - r0), L);
   int* cand_i = reinterpret_cast<int*>(cand_rows);
@@ -101,7 +100,7 @@ void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, c
     }
     draft_combine_cands(scratch_add, kDraftCandCap, extra_bias, softcap, rows, cand_rows, ld, st, &L);
   }
-  draft_pick_topk_seqs(cand_rows, ld, rows, seqs, first, pos_add, at, idx_out, st);
+  draft_pick_topk_seqs(cand_rows, ld, rows, seqs, pos_add, at, idx_out, st);
 }
 
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
@@ -5407,12 +5406,12 @@ void dspark_draft_steps(const DSparkBlock& b, const DSparkSteps& g, int start, c
     float* w1 = g.w1 ? g.w1 : g.joint + Rk;
     if (b.markov_w1_blk.data) embed_blocks(g.prev, b.markov_w1_blk, Rk, w1, m, st);
     else embed(g.prev, b.markov_w1, Rk, w1, m, st);
-    dspark_markov_pack(seqs, 0, m, g.state, g.w1, hn_at, Rk, H, g.joint, st);
+    dspark_markov_pack(seqs, m, g.state, g.w1, hn_at, Rk, H, g.joint, st);
     gemm(g.joint, J, b.joint_proj, 3 * Rk, J, g.jout, 3 * Rk, m, false, L);
-    dspark_markov_gate(g.jout, b.joint_proj_b, Rk, g.state, g.markov, st, m);
+    dspark_markov_gate(g.jout, b.joint_proj_b, Rk, g.state, g.markov, m, st);
     if (two_stage) {
       draft_head_pick_additive_step(head, hn_at, b.markov_w2, b.markov_coarse, b.markov_w2_b, g.markov, Rk, b.softcap,
-                                    row_logits, ld, g.bias, m, seqs, 0, 1 + step, step, g.prev, L);
+                                    row_logits, ld, g.bias, m, seqs, 1 + step, step, g.prev, L);
     } else {  // one sequence, both heads read whole
       flyx_seq* s = g.seq[0];
       gemm(g.markov, Rk, b.markov_w2, V, Rk, g.bias, V, 1, false, L);
@@ -5421,7 +5420,7 @@ void dspark_draft_steps(const DSparkBlock& b, const DSparkSteps& g, int start, c
                 s->draft_margin + step);
       sample_rows(row_logits, V, V, 1, s->P, 1 + step, s->G, nullptr, s->cz, s->ci, g.prev, st);
     }
-    dspark_pick_step(seqs, 0, m, step, g.prev, st);
+    dspark_pick_step(seqs, m, step, g.prev, st);
   }
 }
 

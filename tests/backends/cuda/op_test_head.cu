@@ -533,7 +533,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       const size_t tiled = size_t(Ns + 255) / 256 * 256;
       SignHead sh{dev<uint32_t>(tiled * size_t(K_s) / 32), dev<bf16>(tiled * size_t(K_s) / 64)};
       make_sign_head(d_W, Ns, K_s, &sh, 0);
-      gemm_sign_rough_add(d_x, K_s, sh, d_b, Ns, K_s, d_y, Ns, TL);
+      gemm_sign_rough_add(d_x, K_s, sh, d_b, Ns, K_s, d_y, Ns, 1, TL);
       Vec got = down(d_y, Ns);
       float* d_ref = dev<float>(Ns);
       gemm_sign_rough(d_x, K_s, sh, Ns, K_s, d_ref, Ns, 1, TL);
@@ -549,7 +549,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
         const std::vector<float> init = as_f32(randv(size_t(R) * ldy, 2.0));
         float *d_xr = up(xr), *d_one = up_raw(init), *d_all = dev<float>(init.size());
         for (int r = 0; r < R; ++r)
-          gemm_sign_rough_add(d_xr + size_t(r) * ldx, ldx, sh, d_b, Ns, K_s, d_one + size_t(r) * ldy, ldy, TL);
+          gemm_sign_rough_add(d_xr + size_t(r) * ldx, ldx, sh, d_b, Ns, K_s, d_one + size_t(r) * ldy, ldy, 1, TL);
         CK(cudaDeviceSynchronize());
         std::vector<uint32_t> one(init.size()), all(init.size()), was(init.size());
         CK(cudaMemcpy(one.data(), d_one, one.size() * 4, cudaMemcpyDeviceToHost));
@@ -557,7 +557,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
         bool rows_same = true;
         for (int mr : {2, 3, 4, 5, R}) {
           CK(cudaMemcpy(d_all, init.data(), init.size() * 4, cudaMemcpyHostToDevice));
-          gemm_sign_rough_add(d_xr, ldx, sh, d_b, Ns, K_s, d_all, ldy, TL, mr);
+          gemm_sign_rough_add(d_xr, ldx, sh, d_b, Ns, K_s, d_all, ldy, mr, TL);
           CK(cudaDeviceSynchronize());
           CK(cudaMemcpy(all.data(), d_all, all.size() * 4, cudaMemcpyDeviceToHost));
           for (size_t i = 0; i < all.size(); ++i) {
@@ -582,10 +582,10 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     test_sign_add(512, false, "gemm_sign_rough_add (K=512 no bias)");
     test_sign_add(1280, true, "gemm_sign_rough_add (K=1280 + bias)");  // several rows cut K into other tables
 
-    {  // draft_pick_topk_seqs: five sequences' rows in a launch, the table's last five (three greedy, two sampled;
+    {  // draft_pick_topk_seqs: five sequences' rows in a launch, the table's first five (three greedy, two sampled;
        // each its own position, parameters, confidence and margin): every row what draft_pick_topk gives it as a
        // launch's one row, written at the sequence's step and nowhere else; a row past the table's entries refused
-      constexpr int S = 5, first = kDraftGroupSeqs - S, C = 97, at = 2, pos_add = 3;
+      constexpr int S = 5, C = 97, at = 2, pos_add = 3;
       seed("draft_pick_topk_seqs");
       const int ld = kDraftPickFloats + 3;
       std::vector<float> h_rows(size_t(S) * ld, 0.f);
@@ -615,11 +615,11 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
         CK(cudaMemcpy(dG[r], &hg, sizeof(hg), cudaMemcpyHostToDevice));
         d_prob[r] = dev<float>(4);
         d_margin[r] = dev<float>(4);
-        seqs.e[first + r] = DSparkSeq{dP[r], dG[r], nullptr, nullptr, nullptr, d_prob[r], d_margin[r]};
+        seqs.e[r] = DSparkSeq{dP[r], dG[r], nullptr, nullptr, nullptr, d_prob[r], d_margin[r]};
       }
       int *d_idx = dev<int>(S), *d_idx1 = dev<int>(1);
       float *d_p1 = dev<float>(1), *d_m1 = dev<float>(1);
-      draft_pick_topk_seqs(d_all, ld, S, seqs, first, pos_add, at, d_idx, 0);
+      draft_pick_topk_seqs(d_all, ld, S, seqs, pos_add, at, d_idx, 0);
       const auto got_idx = down_i(d_idx, S);
       auto bits_of = [](float f) {
         uint32_t u;
@@ -642,7 +642,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       g_fail += !seqs_same;
       bool past = false;
       try {
-        draft_pick_topk_seqs(d_all, ld, S, seqs, first + 1, pos_add, at, d_idx, 0);
+        draft_pick_topk_seqs(d_all, ld, kDraftGroupSeqs + 1, seqs, pos_add, at, d_idx, 0);
       } catch (const std::invalid_argument&) {
         past = true;
       }
