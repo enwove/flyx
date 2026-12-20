@@ -1263,6 +1263,19 @@ std::vector<uint8_t> checkpoint_bytes(Session& s, const std::vector<int32_t>& pr
   return out;
 }
 
+// Where two checkpoints' bytes (checkpoint_bytes) differ, for a failed check's message: how many of the bytes both
+// hold, the first and the last of them, and whether the sizes differ; empty where the bytes are equal.
+std::string bytes_differ(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+  if (a == b) return {};
+  const size_t common = std::min(a.size(), b.size());
+  size_t n = 0, first = common, last = 0;
+  for (size_t i = 0; i < common; ++i)
+    if (a[i] != b[i]) first = std::min(first, i), last = i, ++n;
+  return "; " + std::to_string(n) + " bytes differ" +
+         (n ? ", from byte " + std::to_string(first) + " to " + std::to_string(last) : std::string()) +
+         (a.size() != b.size() ? ", and the sizes" : "");
+}
+
 // Gate 3: a prompt extended from a kept checkpoint decodes as a fresh prefill of the same tokens does, from the same
 // state.  A first request asks for the prompt's first `k` tokens and keeps the checkpoint a token before their end,
 // as a client sending one conversation's growing prompts does: its last pass is one row, which computes as a round
@@ -5088,10 +5101,12 @@ int main(int argc, char** argv) {
           const auto wide_out = run_gen(wide, wrapped, 16, false, {at}, at);
           const auto narrow_state = checkpoint_bytes(narrow, wrapped, at);
           const auto wide_state = checkpoint_bytes(wide, wrapped, at);
-          check(same_tokens(narrow_out, want) && same_tokens(wide_out, want) && narrow_state == wide_state,
+          // (same_tokens prints where a reply leaves the fresh session's; the message, where the states differ)
+          const std::string state_differs = bytes_differ(narrow_state, wide_state);
+          check(same_tokens(narrow_out, want) && same_tokens(wide_out, want) && state_differs.empty(),
                 "a ring's snapshot is its window by position: the same " + std::to_string(narrow_state.size()) +
                     " bytes from passes of 32 and of 128 rows (" + std::to_string(wide_state.size()) + ", " + what +
-                    ")");
+                    state_differs + ")");
           for (const bool to_wide : {true, false}) {
             SnapshotStore store(64ull << 20, 64ull << 10);
             std::string why, how;
