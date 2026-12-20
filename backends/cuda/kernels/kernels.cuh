@@ -868,13 +868,15 @@ int gemm_blocks_round_default_kernel(int tuning, int dtype, int N, int rows);
 // rows of its own.  The scratch holds the inputs as a round of inputs x rows rows, input g's row r the staged row
 // g rows + r (each input's rows as blocks_stage or a producer in 8 bits leaves them: group_input).  A column is
 // computed as its run's own launch computes it (gemm_blocks_staged on the input's rows: the same streams, order and
-// tree), so its bits are that launch's.  One launch where the runs' block type is compiled for it and the rules for
-// the type, the round's rows and the runs' columns together are not dp4a in windows (gemm_blocks_round_group_takes):
-// the rules' kernel where the group has it (dp4a, the streams split among blocks), else the split kernel; a launch a
-// run elsewhere.  A wide round's rows (17 and more): a part of them a launch (round_parts), the scratch holding the
-// parts one after the other, each as a round of inputs x the part's rows (part p's row r of input g: the staged row
-// inputs p.row0 + g p.rows + r - p.row0); a part of more than 16 rows the split kernel's launch where a block's share
-// of every input's rows fits its shared memory.
+// tree), so its bits are that launch's.  One launch where the runs' block type is compiled for it, the rules for the
+// type, the round's rows and the runs' columns together are not dp4a in windows and the kernel or dp4a configuration
+// they give the group is compiled for the loaded code's architecture (gemm_blocks_round_group_takes), and the launch
+// has room: the rules' kernel where the group has it (dp4a, the streams split among blocks), else the split kernel;
+// a launch a run elsewhere.  A wide round's rows (17 and more): a part of them a launch (round_parts), the scratch
+// holding the parts one after the other, each as a round of inputs x the part's rows (part p's row r of input g:
+// the staged row inputs p.row0 + g p.rows + r - p.row0); a part of more than 16 rows the split kernel's launch
+// where that kernel is compiled for the loaded code's architecture and the launch has room (a block's shared memory
+// for its share of every input's rows, the scratch's partial sums).
 constexpr int kRoundGroupRuns = 6, kRoundGroupInputs = 3;
 struct RoundGroupRun {
   BlockMat W;          // [W.rows][K], its inputs in 8 bits (W.q8)
@@ -892,7 +894,8 @@ bool gemm_blocks_round_group_compiled(int dtype);
 // Benchmarks and tests: the runs in one launch of the dp4a kernel in configuration cfg (rows: at most its own), or of
 // the kernel that splits the streams among blocks (columns: the columns in the MMA's first operand, up to 8 rows).
 // False, and nothing run: the type or the configuration is not compiled for groups (a configuration in windows is
-// not), or the launch has no room (the split kernel's shared memory and partial sums).  The same bits.
+// not), the configuration or the split kernel is not compiled for the loaded code's architecture, or the launch has
+// no room (the split kernel's shared memory and partial sums).  The same bits.
 bool gemm_blocks_round_group_cfg(int cfg, const RoundGroupRun* runs, int n, int inputs, int K, int rows,
                                  const Launch& L, bool asked = false);
 bool gemm_blocks_round_group_split(bool columns, const RoundGroupRun* runs, int n, int inputs, int K, int rows,

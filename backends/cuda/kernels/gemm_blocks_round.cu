@@ -325,7 +325,8 @@ namespace {
 // does not have, the split kernel: its one launch beats a launch a run (an attention's 8600 Q8_0 columns on an RTX
 // PRO 6000, whose rules take the rows in the MMA's first operand from 9 to 16 rows: 19-20 us against 37-42 us,
 // `cuda_bench group Q8_0 2304 6528:0,24:0,1024:1,1024:2 9,12,16`).  false: no one launch (the runs not a group's,
-// their type not compiled for groups, or the rules dp4a in windows).
+// their type not compiled for groups, the rules dp4a in windows, or the kernel or dp4a configuration not compiled for
+// the loaded code's architecture).
 bool group_kernel(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, int* kernel,
                   int* cfg) {
   if (!L.scratch || L.glu || n < 1 || n > kRoundGroupRuns || inputs < 1 || inputs > kRoundGroupInputs || rows < 1 ||
