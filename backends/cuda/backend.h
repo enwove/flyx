@@ -2557,7 +2557,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
 // copied.  kBatchFaultDone: behind the round's last launch, at its events.  kBatchFaultNone: none.
 enum BatchFault { kBatchFaultNone, kBatchFaultRows, kBatchFaultOwn, kBatchFaultDone };
 void batch_fault_for_test(int point);
-// What a stack's shared rounds ask of a batch (regions/batch.cpp shares_round): a request under a relaxed
+// What a round of several sequences asks of a batch (regions/batch.cpp shares_round): a request under a relaxed
 // acceptance rule; two round plans that run the same nodes after their drafting, by the same implementations.
 bool relaxed(const flyx_gen_params* g);
 bool same_target(const flyx_plan* a, const flyx_plan* b);

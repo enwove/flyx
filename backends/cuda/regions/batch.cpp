@@ -866,39 +866,49 @@ static bool round_weights_on_device(const flyx_bmodel* m) {
   return true;
 }
 
-// The rows of these sequences' rounds in all, where every one of them is one a shared round of the stack takes
-// (shares_round); -1 where one is not.
-static int shared_round_rows(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
-                             int n, bool (*target)(const flyx_plan* p)) {
-  const flyx_bmodel* m = seqs[0]->m;
-  if (!round_weights_on_device(m)) return -1;
+// The plan terms of a round several sequences run as one (shares_round), for every model: each sequence's request,
+// a round's plan with a chain of a fixed width under the plain acceptance rule, the others' targets the first one's
+// nodes, FLYX_MAX_ROWS rows in all at most.
+static bool plans_share(flyx_plan* const* plans, const flyx_gen_params* const* gens, int n) {
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     const flyx_plan* p = plans[i];
+    if (!gens[i] || p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
+    if (i > 0 && !same_target(plans[0], p)) return false;
+    rows += p->width + 1;
+  }
+  return rows <= FLYX_MAX_ROWS;
+}
+
+// Whether these sequences' rounds, whose plans share (plans_share), are ones a shared round of the stack takes
+// (shares_round): the model's weights on the device, the first plan's target the stack's, each sequence's attention
+// and ShortConv windows on the device.
+static bool shared_round_rows(flyx_plan* const* plans, flyx_seq* const* seqs, int n,
+                              bool (*target)(const flyx_plan* p)) {
+  const flyx_bmodel* m = seqs[0]->m;
+  if (!round_weights_on_device(m) || !target(plans[0])) return false;
+  for (int i = 0; i < n; ++i) {
     const flyx_seq* s = seqs[i];
-    if (!gens[i] || p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return -1;
-    if (i == 0 ? !target(p) : !same_target(plans[0], p)) return -1;
-    if (s->strata_phase(p->width + 1) != kStrataNone || !s->page_layers.empty()) return -1;
+    if (s->strata_phase(plans[i]->width + 1) != kStrataNone || !s->page_layers.empty()) return false;
     // Its K/V planes, Strata draft and ShortConv windows on the device.  The two host-read flags are a sequence's
     // own operations' to write, not a plan operation's: this launch's sync of the members wrote them last, under
     // its shared hold of the lock, before it asks (launch_batch, paged::sync_paged_kv_pointers).  A plane or draft
     // in host memory is one whose writers fence their writes (KvRef::host_writes): a round of several sequences
     // takes none, nor a window there.
     for (const KvBuf& kb : s->kv)
-      if (kb.vk || kb.pageable || kb.qsa_host() || kb.paged_kv_host_read || kb.paged_draft_host_read) return -1;
+      if (kb.vk || kb.pageable || kb.qsa_host() || kb.paged_kv_host_read || kb.paged_draft_host_read) return false;
     for (const ShortConvBuf& sc : s->sconv)
-      if (sc.paged && sc.paged_obj_id >= 0 && m->paged->is_host_read_object(sc.paged_obj_id)) return -1;
-    rows += p->width + 1;
+      if (sc.paged && sc.paged_obj_id >= 0 && m->paged->is_host_read_object(sc.paged_obj_id)) return false;
   }
-  return rows;
+  return true;
 }
 
 bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
+  if (!plans_share(plans, gens, n)) return false;
   const flyx_bmodel* m = seqs[0]->m;
   const SharedStack* stack = m->batch->stack;
   if (!stack) return !needs_stack(m) && batch_takes(plans[0]);
-  const int rows = shared_round_rows(plans, seqs, gens, n, stack->target);
-  return rows >= 0 && rows <= FLYX_MAX_ROWS;
+  return shared_round_rows(plans, seqs, n, stack->target);
 }
 
 bool rows_apart(const flyx_plan* p, const SharedStack& stack) {

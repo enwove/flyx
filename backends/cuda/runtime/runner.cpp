@@ -2646,8 +2646,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   const bool decode_plan = m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u;
   if (decode_plan) {
     // Every member's planes grown to its round's rows (a decode plan backs them as the position comes to them:
-    // ensure_active_paged_kv) and backed, before any member's sync, which materializes its Strata draft from them
-    // (validate asks each again).
+    // ensure_active_paged_kv) and backed, before any member's sync, which materializes its Strata draft from them.
     for (int i = 0; i < n; ++i) {
       if (seqs[i]->m != m || plans[i]->phase != FLYX_PHASE_ROUND) continue;
       const int r_rows = std::max(plans[i]->width + 1, 1);
@@ -2686,15 +2685,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     const int r_rows = std::max(plans[i]->width + 1, 1);
     const int64_t r_end = int64_t(seqs[i]->position) + int64_t(seqs[i]->in_flight_rows()) + int64_t(r_rows);
     if (const int rc = guarded([&] {
-          if (!maps_direct && m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
-            paged::ensure_active_paged_kv(m, seqs[i], r_end, seqs[i]->st, /*lock_prefill=*/true);
-          }
           ensure_seq_demand_buffers(seqs[i], r_end, seqs[i]->st);
           return 0;
         }))
       return rc;
-    // Every member's planes backed before the first member's round (or sync) goes out.
-    return maps_direct ? 0 : refuse_unbacked_round(seqs[i], "launch_batch", r_rows);
+    // Every member's planes backed before the first member's round goes out (under a decode plan: above, before the
+    // members' sync).
+    return (maps_direct || decode_plan) ? 0 : refuse_unbacked_round(seqs[i], "launch_batch", r_rows);
   };
   if (serial)
     return launch_serial_batch(
@@ -2703,12 +2700,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     if (const int rc = validate(i)) return rc;
-    if (!same_target(plans[0], plans[i])) return fail("launch_batch: plans that run different target nodes");
-    if (plans[i]->tree || plans[i]->adaptive() || relaxed(gens[i]))
-      return fail("launch_batch: tree, adaptive, and relaxed rounds run alone");
     rows += plans[i]->width + 1;
   }
-  if (rows > FLYX_MAX_ROWS) return fail("launch_batch: more than FLYX_MAX_ROWS rows");
   // Canonicalize sequence order by pointer so equivalent batches share one cached graph regardless of caller order.
   int ord[FLYX_MAX_ROWS];
   for (int i = 0; i < n; ++i) ord[i] = i;

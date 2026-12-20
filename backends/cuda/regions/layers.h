@@ -295,18 +295,18 @@ bool bank_node(const flyx_node& n);
 // Whether a model has what only a stack of a shared round runs: hyper-connection streams, an AttnRes bank, a QSA
 // indexer, a PLE block, a DSpark drafter.
 bool needs_stack(const flyx_bmodel* m);
-// Whether these sequences' rounds run as one.  Without a stack: a model with nothing only a stack runs, whose
-// run_batch's own blocks take the plan (batch_takes); launch_batch validates the rounds after.  With one, what every
-// stack holds a shared round to, and its sequences' rows together.  The model: its paged weights on the device
-// under the live decode plan, asked at each launch (launch_batch holds the model's residency lock): every block's
-// object and every expert group resident there, none read from host memory, computed on the CPU or staged from
-// pageable memory, which are a sequence's own round's on its own stream.  Each sequence: its request, a round's plan
-// with a chain of a fixed width under the plain acceptance rule (no tree, adaptive or relaxed round), the first
-// one's target one the stack's shared round runs (SharedStack::target) and the others' the same nodes, its attention
-// reading its K/V on the device and exactly this round (no cache in tiers, in pageable memory, behind a QSA cache in
-// host memory or in host memory the device reads, no row past the switch to a low-bit copy), its ShortConv windows
-// on the device; FLYX_MAX_ROWS rows in all at most.  It runs before launch_batch validates the sequences.  Given:
-// two sequences or more, each with a plan of its own model, the first one's model with BatchRounds.
+// Whether these sequences' rounds run as one.  For every model, the plans: each sequence's request, a round's plan
+// with a chain of a fixed width under the plain acceptance rule (no tree, adaptive or relaxed round), the others'
+// targets the first one's nodes; FLYX_MAX_ROWS rows in all at most.  Without a stack, besides: a model with nothing
+// only a stack runs, whose run_batch's own blocks take the first plan (batch_takes).  With one, besides, what every
+// stack holds a shared round to.  The model: its paged weights on the device under the live decode plan, asked at
+// each launch (launch_batch holds the model's residency lock): every block's object and every expert group resident
+// there, none read from host memory, computed on the CPU or staged from pageable memory, which are a sequence's own
+// round's on its own stream.  The first plan's target one the stack's shared round runs (SharedStack::target).  Each
+// sequence: its attention reading its K/V on the device and exactly this round (no cache in tiers, in pageable
+// memory, behind a QSA cache in host memory or in host memory the device reads, no row past the switch to a low-bit
+// copy), its ShortConv windows on the device.  It runs before launch_batch validates the sequences.  Given: two
+// sequences or more, each with a plan of its own model, the first one's model with BatchRounds.
 bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
 // Whether a round's rows run apart from what is launched on the sequences' own state (run_batch's parts): the plan's
 // target is the rows' nodes (rows_node) up to the head, then the sequences' own nodes, and its blocks between the
