@@ -2493,8 +2493,10 @@ MtpPart mtp_part(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
 // The slots of the ring of the state table's cache i (KvBuf::swa_ring: a sliding-window layer, the target's or
 // DSpark's, and past 8 of option mtp_window's windows a DSpark Full layer and the MTP layer, with option mtp_ring): its
 // sink, the window its rows read and one prefill chunk or rollback span (window_ring_slots); 0 where that is not fewer
-// than the context's positions (a slot a position).  The cache's allocation and every checkpoint's copy of it
-// (checkpoint_slot_bytes) take this many.
+// than the context's positions (a slot a position).  A sliding-window layer's own window keeps room for a pass wider
+// than rows_cap where its rows and the context allow (window_cache_ring_slots, the count the model tree's manifests
+// state for it): an attention block's ring then bounds max_pass_rows at that pass, not at rows_cap.  The cache's
+// allocation and every checkpoint's copy of it (checkpoint_slot_bytes) take this many.
 int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
   const KvSpec& k = m->states.kv[i];
   const auto& ko = m->opt.kernels;
@@ -2505,7 +2507,7 @@ int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
     window = mp.window;
     sink = mp.sink;
   } else if (k.window > 0) {
-    window = k.window;
+    return window_cache_ring_slots(k.window, 0, s->rows_cap, m->wide_rows, s->cap, k.nkv, k.hd);
   } else if (m->drafters.has(DrafterKind::kDSpark) && k.draft && k.layers == 1 && long_ctx && ko.mtp_ring) {
     const auto& ds = block<DSparkBlock>(m, m->drafters.block_of(DrafterKind::kDSpark));
     for (int j = 0; j < ds.layers(); ++j)
@@ -2516,10 +2518,11 @@ int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
 
 // The ring a LIVE binding of the state table's cache i takes from the manifest (bind_kv.h paged_kv_slots: the slots the
 // record declares, the layout the walk maps for it), or -1 where swa_ring_slots' own ring stands: an OWNER session (its
-// manifests state its own ring, op_sizing::window_ring_slots of its kv_cap, rows_cap and wide_rows: kv_plane_fit.h), a
-// sequence that binds no slots (OFF, a LIVE build beside an owner, a capture: its ring in its own memory, sized by
-// nothing another session published), the MTP layer's cache, a drafter's.  Only a target sliding-window cache of one
-// layer.  alloc_state's allocation and checkpoint_slot_bytes' copy of it both read it here, so they take one count.
+// manifests state its own ring, op_sizing::window_cache_ring_slots of its kv_cap, rows_cap and wide_rows:
+// kv_plane_fit.h), a sequence that binds no slots (OFF, a LIVE build beside an owner, a capture: its ring in its own
+// memory, sized by nothing another session published), the MTP layer's cache, a drafter's.  Only a target
+// sliding-window cache of one layer.  alloc_state's allocation and checkpoint_slot_bytes' copy of it both read it
+// here, so they take one count.
 namespace {
 int64_t live_manifest_ring(const flyx_bmodel* m, const flyx_seq* s, size_t i, int visit) {
   const KvSpec& k = m->states.kv[i];
@@ -2980,7 +2983,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         b.ring = positions = ring;
       }
     } else if (k.window > 0) {
-      // SWA fixed GPU ring (target SWA and DSpark SWA layers): holds the window plus one prefill chunk or rollback span.
+      // SWA fixed GPU ring (target SWA and DSpark SWA layers): holds the window plus one prefill pass (rows_cap's, or
+      // the wider one window_cache_ring_slots keeps room for) or rollback span.
       if (const int ring = swa_ring_slots(m, s, s->kv.size())) {
         b.swa_ring = true;
         b.ring = positions = ring;
@@ -3044,7 +3048,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (b.swa_ring) {
       const int win = b.window > 0 ? b.window : k.window;
       s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, b.ring - win - b.sink));
-      // A temporary plan's passes (a prefill loan's) run as one only as far as the ring holds past the window.
+      // A temporary plan's passes (a prefill loan's) run as one only as far as the ring holds past the window: the
+      // wider pass a sliding-window layer's ring keeps room for (window_cache_ring_slots), at least rows_cap.
       if (attn_window_ring(m, int(s->kv.size())))
         s->max_pass_rows = std::min(s->max_pass_rows, std::max(s->rows_cap, b.ring - win - b.sink));
     }

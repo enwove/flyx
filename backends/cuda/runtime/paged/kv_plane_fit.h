@@ -111,8 +111,9 @@ inline KvPlanesFit fit_kv_planes(const KvPlaneObject* k, const KvPlaneObject* v,
 // ---- A session's own layout (ABI 113 FLYX_PAGED_KV_OWNER) ----
 // An OWNER session's requests carry its own geometry (flyx_seq_size::{kv_cap, rows_cap, wide_rows}), so every manifest
 // published for it lays each plane object out for the session's own slots: kv_cap for a linear cache, swa_ring_slots
-// for a ring (core/interfaces/model_tree.h KvCache::total_slots of a bound request), the scale plane at slots x
-// plane_row (models/common/model_tree_builder.cpp).  The record's logical bytes when the session is built are another
+// for a ring (core/interfaces/model_tree.h KvCache::total_slots of a bound request; both
+// op_sizing::window_cache_ring_slots of the geometry and the cache's heads), the scale plane at slots x plane_row
+// (models/common/model_tree_builder.cpp).  The record's logical bytes when the session is built are another
 // cache's: the load's phase-3 reservation, or the previous owner's last manifest, longer or shorter.  Read as slots
 // they put a shorter session's fp8 scales past the planes its own manifests declare (unmapped, never written back), and
 // refuse a longer session the VA holds.  So the binding takes the session's own slots, bound when the VA its key

@@ -172,15 +172,19 @@ speculation; `hand_plan_test` prints the same breakdown when `FLYX_HAND_PLAN_MOD
 Window-layer K/V follows the backend layout (`KvRef::slot_of`): position p lives in slot p % ring_slots
 (sink 0, no ring pad) when the ring is smaller than the context cap, else slot = p. The ring is the
 window plus one fresh sequence's row span (256 rows, the backend's `window_ring_slots` at sequence
-creation), in whole 64s — 1280 slots at window 1024 — not the prompt's sub-batch width. A step reads
+creation), in whole 64s, widened to keep room for a 2048-row pass past the window as far as 4 MiB of
+binary16 K/V a cache holds and the ring stays within half the context's positions
+(`op_sizing::window_cache_ring_slots`, the backend's `swa_ring_slots`) — 2304 slots at window 1024 with
+8 K/V heads of 128 at this context (1280 before the widening, which the peaks above were measured with) —
+not the prompt's sub-batch width. A step reads
 only positions that exist before it (global: [0, pos_end); window:
 [max(0, pos_begin - window + 1), pos_end)) plus its own rows, and writes its rows at their positions; a
 range that wraps the ring is two slot intervals (slices 0 and 1), and a range covering the whole ring
 is one whole-ring interval, never a pretended-contiguous prefix. Each visit's K and V are objects of
 their own with their FP8 scale planes laid after all their data slots. Visit-0 KV on a fresh 32768-row
 prompt therefore pulls nothing: the step writes more rows than the ring holds, so the whole ring
-(1,351,680 bytes per K/V object at FP8) is allocated at the visit step and written back whole after it,
-and the whole ShortConv window (239,616 bytes: 3 slots of conv-1 rows) with it. (Before the manifest
+(2,433,024 bytes per K/V object at FP8; 1,351,680 at 1280 slots) is allocated at the visit step and
+written back whole after it, and the whole ShortConv window (239,616 bytes: 3 slots of conv-1 rows) with it. (Before the manifest
 followed `slot_of` at all, the embedding step pulled 136,445,952 bytes of visit 0's KV — rows that do
 not exist yet.)
 

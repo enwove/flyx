@@ -271,16 +271,34 @@ void owner_long_after_short() {
   }
 }
 
-// A sliding-window cache: the ring the walk gives a bound session is window_ring_slots of its own rows_cap and kv_cap
-// (the backend's swa_ring_slots), which another session's record need not state (another rows_cap).  The own fit binds
-// the session's ring; its use needs exactly that ring.
+// A sliding-window cache: the ring the walk gives a bound session is window_cache_ring_slots of its own rows_cap and
+// kv_cap and the cache's heads (the backend's swa_ring_slots), which another session's record need not state (another
+// rows_cap).  The own fit binds the session's ring; its use needs exactly that ring.
 void owner_ring() {
   constexpr int kWindow = 1024;
   for (const Layout& l : {kBf16, kFp8}) {
     const std::string at = l.fp8 ? "fp8: " : "binary16: ";
     const WalkPlane own = walk_plane(l, kWindow, kShortCap);
-    const int64_t ring = fi::op_sizing::window_ring_slots(kWindow, 0, kRowsCap, kWideRows, kShortCap);
-    check(ring > 0 && own.slots == ring, at + "ring: the walk's ring is window_ring_slots of the session's own");
+    const int64_t ring = fi::op_sizing::window_cache_ring_slots(kWindow, 0, kRowsCap, kWideRows, kShortCap, kNkv, kHd);
+    check(ring > 0 && own.slots == ring, at + "ring: the walk's ring is window_cache_ring_slots of the session's own");
+    check(ring == fi::op_sizing::window_ring_slots(kWindow, 0, kRowsCap, kWideRows, kShortCap),
+          at + "ring: 5120 positions keep rows_cap's ring (a 2048-row pass's would take past half of them)");
+    // The load's longer session: its ring keeps room for a 2048-row pass past the window (binary16 and fp8 alike:
+    // the room is counted in binary16 rows), the slots its own fit binds and its manifests state.
+    const WalkPlane own_long = walk_plane(l, kWindow, kLongCap);
+    const int64_t ring_long =
+        fi::op_sizing::window_cache_ring_slots(kWindow, 0, kRowsCap, kWideRows, kLongCap, kNkv, kHd);
+    check(ring_long == 3072 && own_long.slots == ring_long && ring_long - kWindow == 2048 && ring_long % 64 == 0,
+          at + "ring: 8192 positions widen it to the window and a 2048-row pass, whole tiles");
+    const KvPlaneObject long_rec = object(l, size_t(ring_long), granules(size_t(ring_long) * l.row_all()));
+    const KvPlaneFit long_fit = fit_kv_plane_own(long_rec, ring_long, l.plane_row, l.fp8, l.scale_row);
+    check(long_fit.need.empty() && long_fit.slots == size_t(ring_long) &&
+              kv_plane_live(size_t(own_long.bytes), long_fit.slots, l.plane_row, l.fp8, l.scale_row, true),
+          at + "ring: the widened ring binds and is used under its own manifests");
+    check(!kv_plane_live(size_t(fi::op_sizing::window_ring_slots(kWindow, 0, kRowsCap, kWideRows, kLongCap)) *
+                             l.row_all(),
+                         long_fit.slots, l.plane_row, l.fp8, l.scale_row, true),
+          at + "ring: a record of rows_cap's narrower ring is never used for the widened one");
     const int64_t other = fi::op_sizing::window_ring_slots(kWindow, 0, 2048, kWideRows, kLongCap);
     check(other != ring, at + "ring: another session's rows_cap gives another ring");
     const KvPlaneObject rec = object(l, size_t(other), granules(size_t(std::max(other, ring)) * l.row_all()));

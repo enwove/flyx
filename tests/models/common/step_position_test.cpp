@@ -13,8 +13,9 @@
 //     same K/V objects (keys and bytes): FP8 data and scale planes, packed 2-bit drafts, rings and the drafter's caches;
 //   * the scale plane, the draft's planes and a ring's slots sit where kv_cap puts them, and a prompt and a round at one
 //     position read and write the same bytes;
-//   * rings follow the backend's window_ring_slots(window, sink, rows_cap, wide_rows, kv_cap), linear where that ring
-//     is not fewer slots (a short context, rows_cap INT32_MAX), never every cache linear;
+//   * rings follow the backend's window_cache_ring_slots(window, sink, rows_cap, wide_rows, kv_cap, n_kv, head_dim):
+//     at a long context a pass of 2048 rows past the window where rows_cap is narrower, rows_cap's ring at a short
+//     one, linear where that ring is not fewer slots (a short context, rows_cap INT32_MAX), never every cache linear;
 //   * no geometry keeps the static sizing; a geometry without kv_cap, rows_cap or wide_rows, too small for the
 //     request, or short of / unknown in cache_home is refused with no objects or steps;
 //   * the Inkling-2 tree and a Qwen3.5-style hybrid size the same way.
@@ -373,9 +374,11 @@ const ResourceObject* find_object(const ResourceManifest& m, ObjectKind kind, Ow
 // What a manifest built over `g` must declare: every size from g alone.
 void check_bound_sizes(const ResourceManifest& m, const SessionKvGeometry& g, const std::string& tag) {
   const uint64_t slot = kPlaneRow + kScaleRow;
-  const int64_t ring1 = op_sizing::window_ring_slots(kWin1, 0, g.rows_cap, g.wide_rows, g.kv_cap);
-  const int64_t ring2 = op_sizing::window_ring_slots(kWin2, kSink2, g.rows_cap, g.wide_rows, g.kv_cap);
-  const int64_t dring = op_sizing::window_ring_slots(kDrafterWin, 0, g.rows_cap, g.wide_rows, g.kv_cap);
+  const int64_t ring1 = op_sizing::window_cache_ring_slots(kWin1, 0, g.rows_cap, g.wide_rows, g.kv_cap, kNkv, kHeadDim);
+  const int64_t ring2 =
+      op_sizing::window_cache_ring_slots(kWin2, kSink2, g.rows_cap, g.wide_rows, g.kv_cap, kNkv, kHeadDim);
+  const int64_t dring =
+      op_sizing::window_cache_ring_slots(kDrafterWin, 0, g.rows_cap, g.wide_rows, g.kv_cap, kNkv, kHeadDim);
   const uint64_t want_plane[4] = {uint64_t(g.kv_cap) * slot, uint64_t(ring1 > 0 ? ring1 : g.kv_cap) * slot,
                                   uint64_t(ring2 > 0 ? ring2 : g.kv_cap) * slot, uint64_t(g.kv_cap) * slot};
   bool planes = true;
@@ -385,7 +388,7 @@ void check_bound_sizes(const ResourceManifest& m, const SessionKvGeometry& g, co
       planes = planes && o && o->bytes == want_plane[v];
     }
   }
-  check(planes, tag + ": every K and V plane holds kv_cap slots (a ring: window_ring_slots over kv_cap) of data + scales");
+  check(planes, tag + ": every K and V plane holds kv_cap slots (a ring: window_cache_ring_slots) of data + scales");
   const uint64_t draft = op_sizing::kv_draft_layout(g.kv_cap, kNkv, kHeadDim, 2).total_bytes;
   const ResourceObject* d0 = find_object(m, ObjectKind::kv_draft, OwnerKind::visit, 0, 0);
   const ResourceObject* d3 = find_object(m, ObjectKind::kv_draft, OwnerKind::visit, 3, 0);
@@ -522,7 +525,8 @@ void test_bound_geometry_same_access(const ModuleNode& tree) {
     }
     check(global_ok && seen == 2, at + ": the global K plane writes data at p rows and scales past kv_cap data rows");
     // Visit 1 (ring): data written at slot_of(p), scales past the ring's data rows.
-    const int64_t ring = op_sizing::window_ring_slots(kWin1, 0, g->rows_cap, g->wide_rows, g->kv_cap);
+    const int64_t ring =
+        op_sizing::window_cache_ring_slots(kWin1, 0, g->rows_cap, g->wide_rows, g->kv_cap, kNkv, kHeadDim);
     const int64_t slot = op_sizing::kv_ring_slot_of(p, ring, 0, 0);
     const ResourceObject* k1 = find_object(gr.manifest, ObjectKind::kv_exact, OwnerKind::visit, 1, 0);
     bool ring_ok = k1 != nullptr && ring > 0 && ring < g->kv_cap && slot + 16 <= ring;
@@ -555,12 +559,15 @@ void test_bound_geometry_windows(const ModuleNode& tree) {
   r.kv_geometry = geometry(kGeoCtx + 64, 4096, 64, 4);
   check(swa.ring_slots(r) == 5120 && swa.total_slots(r) == 5120 && swa.is_ring(r),
         "bound: a 1024 window with 4096-row passes keeps a 5120-slot ring, not kv_cap slots");
-  // A layer-major sub-pass of 1024 rows: round64(1024 + max(112, 1024)) = 2048.
+  // A layer-major sub-pass of 1024 rows at 128K positions: round64(1024 + max(112, 1024)) = 2048, widened to keep a
+  // 2048-row pass past the window (3072: 2048 slots of 512 binary16 bytes, within the 4 MiB a cache may add).
   r.kv_geometry = geometry(kGeoCtx + 64, 1024, 64, 4);
-  check(swa.ring_slots(r) == 2048, "bound: 1024-row sub-passes give a 2048-slot ring");
-  // 16-row passes and 64-row rounds: round64(1024 + max(3 x 16 + 64, 16)) = 1152 for a prompt (its round_rows 1) and a
-  // round alike; unbound, the prompt would take ring_session_rows_cap: round64(1024 + max(64, 256)) = 1280.
-  r.kv_geometry = geometry(kGeoCtx + 64, 16, 64, 4);
+  check(swa.ring_slots(r) == 3072, "bound: 1024-row sub-passes at a long context keep room for 2048-row passes");
+  // 16-row passes and 64-row rounds at 4K positions (too short to widen: 3072 slots are past half its positions):
+  // round64(1024 + max(3 x 16 + 64, 16)) = 1152 for a prompt (its round_rows 1) and a round alike; unbound, the prompt
+  // would take ring_session_rows_cap: round64(1024 + max(64, 256)) = 1280.
+  r.context = 4096;
+  r.kv_geometry = geometry(4096 + 64, 16, 64, 4);
   r.round_rows = 64;
   const int64_t in_round = swa.ring_slots(r);
   r.phase = ManifestPhase::prefill;
@@ -569,6 +576,13 @@ void test_bound_geometry_windows(const ModuleNode& tree) {
         "bound: the ring takes the session's wide_rows and rows_cap, not the request's round");
   r.kv_geometry = nullptr;
   check(swa.ring_slots(r) == 1280, "unbound: the prompt's ring keeps ring_session_rows_cap and its own round");
+  // At 128K positions both widen alike: the 2048-row pass past the window, whatever rows_cap and round.
+  r.context = kGeoCtx;
+  r.kv_geometry = geometry(kGeoCtx + 64, 16, 64, 4);
+  const int64_t bound_long = swa.ring_slots(r);
+  r.kv_geometry = nullptr;
+  check(bound_long == 3072 && swa.ring_slots(r) == 3072,
+        "bound and unbound at a long context: 16-row and 256-row rows_cap both keep room for a 2048-row pass");
   r.phase = ManifestPhase::decode;
   r.round_rows = 16;
   // Nothing bounds a pass (ABI 113 rows_cap INT32_MAX): the ring would not be fewer slots, so the cache is linear.
