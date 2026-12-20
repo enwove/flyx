@@ -723,10 +723,13 @@ void gemm_fp8_skinny(const float* x, int ldx, const uint8_t* W, const float* RS,
 // A [rows, K] weight of a GGML block type (flyx_dtype), K / values blocks a
 // row: per block its payload (the file's block without the binary16 scales
 // that lead or trail it, so its fields are aligned) and those scales as bits
-// in a plane of their own.  blocks_pack lays the file's blocks out that way.
+// in a plane of their own; Q4_K's and Q5_K's fields are aligned in the file's
+// block, which is their payload, its scales in it and no plane beside it.
+// blocks_pack lays the file's blocks out that way.
 struct BlockMat {
   const uint8_t* data = nullptr;    // [rows * K / values] payloads
-  const uint16_t* scales = nullptr; // their binary16 scales (null on MXFP4 experts with MXFP8 inputs alone: e8)
+  const uint16_t* scales = nullptr; // their binary16 scales (null where the payloads have them, blocks_layout's scales
+                                    // 0, and on MXFP4 experts with MXFP8 inputs alone: e8)
   int dtype = 0;
   int rows = 0;
   bool q8 = false;                  // every pass takes its inputs in 8 bits (FLYX_ACT_Q8)

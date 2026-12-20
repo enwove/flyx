@@ -121,7 +121,7 @@ void note_cpu_mlp(const flyx_bmodel* m, DenseObject& obj, const uint8_t* base) {
     if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
     const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(bi)]);
     if (!f || !dense_mlp_cpu_fit(*f, false, m->opt.kernels.act_group, m->opt.kernels.act_fp4)) continue;
-    // Its gate|up and down blocks: their payloads and scale planes, K / values blocks a row.
+    // Its gate|up and down blocks, Q4_K: K / values blocks a row, their scales in them.
     std::vector<size_t> own;
     size_t lo = obj.packed_bytes, hi = 0;
     bool inside = true;
@@ -145,7 +145,6 @@ void note_cpu_mlp(const flyx_bmodel* m, DenseObject& obj, const uint8_t* base) {
         }
         const size_t blocks = size_t(b.rows) * size_t(K / l.values);
         add(b.data, blocks * size_t(l.stride));
-        add(b.scales, blocks * size_t(l.scales) * sizeof(uint16_t));
       }
     };
     add_lin(f->w_gu, f->hidden);

@@ -95,21 +95,19 @@ class HybridPool {
   void register_readable_slab(const uint8_t* base, size_t bytes);
   bool readable(const void* at, size_t bytes);
 
-  // Pre-repacked 16-row Q4_K panel cache (host-only pageable copies keyed by (payload, scales); never mutates the
+  // Pre-repacked 16-row Q4_K panel cache (host-only pageable copies keyed by payload; never mutates the
   // pinned source slabs read by GPU DMA / mapped kernels).  Accounting deltas are delivered through
   // set_panel_bytes_callback so reported pageable host memory tracks exact storage bytes.
   struct Q4KPanelDesc {
     const uint8_t* payload = nullptr;
-    const uint8_t* scales = nullptr;
     size_t payload_stride = 0;
-    size_t scale_stride = 0;
     int rows = 0;
     int cols = 0;
     uint64_t tag = 0;
   };
   bool register_q4k_panel(const Q4KPanelDesc& desc) noexcept;
   bool sync_q4k_panels(const std::vector<Q4KPanelDesc>& descs) noexcept;
-  // Drop only cached panels whose (payload, scales) source slabs are no longer readable (preserves decode panels
+  // Drop only cached panels whose source slabs are no longer readable (preserves decode panels
   // across temporary prefill phase transitions where compute_target switches away from CPU without moving slabs).
   void prune_unreadable_q4k_panels() noexcept;
   void clear_q4k_panels() noexcept;
@@ -209,16 +207,6 @@ class HybridPool {
     const Q4KPanelMatrix* q4k_up_panel[kHybridMaxJobs]{};
     const Q4KPanelMatrix* q4k_down_panel[kHybridMaxJobs]{};
   };
-  struct Q4KPanelKey {
-    uintptr_t payload = 0;
-    uintptr_t scales = 0;
-    bool operator==(const Q4KPanelKey& o) const noexcept { return payload == o.payload && scales == o.scales; }
-  };
-  struct Q4KPanelKeyHash {
-    size_t operator()(const Q4KPanelKey& k) const noexcept {
-      return std::hash<uintptr_t>{}(k.payload) ^ (std::hash<uintptr_t>{}(k.scales) * 0x9e3779b97f4a7c15ull);
-    }
-  };
   struct Q4KPanelEntry {
     uint64_t tag = 0;
     Q4KPanelMatrix mat;
@@ -226,7 +214,7 @@ class HybridPool {
   void insert_plane_locked(Plane&& plane);
   bool readable_locked(const void* at, size_t bytes) const noexcept;
   void wait_lead_poll_quiescent() const noexcept;
-  const Q4KPanelMatrix* find_q4k_panel_locked(uint64_t payload, uint64_t scales, int rows, int cols) const noexcept;
+  const Q4KPanelMatrix* find_q4k_panel_locked(uint64_t payload, int rows, int cols) const noexcept;
   void update_panel_bytes_locked(size_t new_total) noexcept;
   Q4KPanelIsa active_q4k_isa() const noexcept;
   bool take_chunk(int worker_index);
@@ -245,7 +233,7 @@ class HybridPool {
   std::vector<Plane> planes_;
   bool planes_disjoint_ = true;
   std::mutex lead_mu_;  // the leader's: starts a visit; add, remove, quiesce and panel cache sync take it too
-  std::unordered_map<Q4KPanelKey, std::unique_ptr<Q4KPanelEntry>, Q4KPanelKeyHash> q4k_panels_;
+  std::unordered_map<uintptr_t, std::unique_ptr<Q4KPanelEntry>> q4k_panels_;  // by payload address
   std::atomic<size_t> panel_bytes_{0};
   std::atomic<size_t> panel_count_{0};
   std::function<void(int64_t)> panel_bytes_cb_;

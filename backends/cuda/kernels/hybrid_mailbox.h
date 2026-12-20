@@ -106,9 +106,10 @@ inline bool hybrid_takes_any(const HybridTake& t, int n) {
 }
 
 // The hybrid workers' fast whole-expert CPU dots (cold_q8.cpp / cold_dot.cpp, Gate 4): block types read from the
-// mapped pages' split planes (payload codes, then their scales) in a fixed ascending K order (Gate 4: KL stays close
-// across placements and paths; no GPU-bits claim). Every other block type stays on the GPU (refusal path). The byte
-// counts below are layout facts used for mailbox sizing, admission, and bounds checks.
+// mapped pages' split planes (payload codes, then their scales; Q4_K's payload is its whole block) in a fixed
+// ascending K order (Gate 4: KL stays close across placements and paths; no GPU-bits claim). Every other block type
+// stays on the GPU (refusal path). The byte counts below are layout facts used for mailbox sizing, admission, and
+// bounds checks.
 constexpr int kColdSplitMaxK = 32768;  // a wider visit exceeds the in-graph mailbox the pool was sized for
 FLYX_HYBRID_HD inline bool cold_split_dot_type(int dtype) {
   switch (dtype) {
@@ -165,7 +166,6 @@ FLYX_HYBRID_HD inline size_t cold_row_scale_bytes(int dtype, int K) {
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_IQ2_S:
     case FLYX_DT_GGML_IQ3_XXS: return size_t(K / 256) * 2;
-    case FLYX_DT_GGML_Q4_K: return size_t(K / 256) * 4;
     case FLYX_DT_GGML_Q8_0: return size_t(K / 32) * 2;
     case FLYX_DT_NVFP4:
     case FLYX_DT_GGML_NVFP4: return size_t(K) / 16;

@@ -534,15 +534,6 @@ std::vector<uint8_t> pad_to_page(std::vector<uint8_t> v) {
   return v;
 }
 
-std::vector<uint8_t> extract_scales_plane(const std::vector<uint8_t>& raw_q4k) {
-  const size_t n_blocks = raw_q4k.size() / sizeof(ops::ggml::block_q4_K);
-  std::vector<uint8_t> sc(n_blocks * 4);
-  for (size_t b = 0; b < n_blocks; ++b) {
-    std::memcpy(sc.data() + b * 4, raw_q4k.data() + b * sizeof(ops::ggml::block_q4_K), 4);
-  }
-  return sc;
-}
-
 uint32_t run_hybrid_visit(cuda::HybridPool& pool, cuda::HybridMailbox* box, uint32_t gen) {
   pool.wake();
   std::atomic_thread_fence(std::memory_order_release);
@@ -561,8 +552,8 @@ uint32_t run_hybrid_visit(cuda::HybridPool& pool, cuda::HybridMailbox* box, uint
 //   - Gate 4 0-ULP match against GPU FQ4_K 32-stream + situ_exact + quantize_q8_cuda + FQ4_K down oracle,
 //   - Gate 4 0-ULP row-count invariance across M = 1, 2, 4, 8, 11 (past kQ4KPanelMaxM = 8),
 //   - Gate 4 0-ULP ISA invariance across all host ISAs (scalar, AVX2, AVX-VNNI, AVX-512, AVX-512 VNNI),
-//   - Gate 4 0-ULP equivalence between pre-repacked panels and unregistered split-plane fallback,
-//   - Separate gate/up, non-multiple-of-16 N, independent scales plane, zero hot-path allocs, and panel RAM accounting.
+//   - Gate 4 0-ULP equivalence between pre-repacked panels and the unregistered fallback,
+//   - Separate gate/up, non-multiple-of-16 N, zero hot-path allocs, and panel RAM accounting.
 void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
   std::vector<Q4KPanelIsa> isas;
   for (Q4KPanelIsa isa : {Q4KPanelIsa::scalar, Q4KPanelIsa::avx2, Q4KPanelIsa::avx_vnni, Q4KPanelIsa::avx512,
@@ -574,23 +565,12 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
   //    and multiple experts, including non-multiple-of-16 down_N = 53.
   {
     constexpr int K = 512, I = 256, N = 2 * I, H = 53, E = 4, kMaxM = 11;
-    std::vector<std::vector<uint8_t>> gu_p(E), gu_s(E), dn_p(E), dn_s(E);
+    std::vector<std::vector<uint8_t>> gu_p(E), dn_p(E);
     std::vector<float> gu_gain(E), dn_gain(E);
     for (int e = 0; e < E; ++e) {
       gu_p[size_t(e)] = make_q4k_matrix(rng, N, K, false);
-      gu_s[size_t(e)] = pad_to_page(extract_scales_plane(gu_p[size_t(e)]));
-      // Corrupt payload[0..3] on expert 3 to verify split-plane scales are read from `scales` (matching GPU FQ4_K).
-      if (e == 3) {
-        for (size_t b = 0; b < gu_p[size_t(e)].size(); b += sizeof(ops::ggml::block_q4_K)) {
-          gu_p[size_t(e)][b + 0] = 0xFF;
-          gu_p[size_t(e)][b + 1] = 0x7F;  // NaN in payload header; valid fp16 lives in gu_s[3]
-          gu_p[size_t(e)][b + 2] = 0xFF;
-          gu_p[size_t(e)][b + 3] = 0x7F;
-        }
-      }
       gu_p[size_t(e)] = pad_to_page(std::move(gu_p[size_t(e)]));
       dn_p[size_t(e)] = make_q4k_matrix(rng, H, I, false);
-      dn_s[size_t(e)] = pad_to_page(extract_scales_plane(dn_p[size_t(e)]));
       dn_p[size_t(e)] = pad_to_page(std::move(dn_p[size_t(e)]));
       gu_gain[size_t(e)] = 0.5f + 0.125f * float(e);
       dn_gain[size_t(e)] = 0.75f - 0.125f * float(e);
@@ -638,19 +618,7 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
 
     // Build GPU FQ4_K 32-stream oracle + Gate 1 float64 reference for both SwiGLU (beta=0) and SiTU (beta=6, lb=8).
     const size_t gu_p_row = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, K);
-    const size_t gu_s_row = cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, K);
     const size_t dn_p_row = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, I);
-    const size_t dn_s_row = cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, I);
-
-    auto f64_split_q8_dot = [&](const uint8_t* pr, const uint8_t* sr, const Q8CudaSB* a, int cols) -> double {
-      // Reconstruct block_q4_K with header {d, dmin} taken from `sr` so ops::ggml::value sees GPU scales.
-      const int n_sb = cols / 256;
-      std::vector<uint8_t> tmp(size_t(n_sb) * sizeof(ops::ggml::block_q4_K));
-      std::memcpy(tmp.data(), pr, tmp.size());
-      for (int sb = 0; sb < n_sb; ++sb)
-        std::memcpy(tmp.data() + size_t(sb) * sizeof(ops::ggml::block_q4_K), sr + size_t(sb) * 4, 4);
-      return ref_f64_q8_cuda(tmp.data(), a, cols);
-    };
 
     for (const auto& [act_name, beta, lb] : {std::tuple{"SwiGLU", 0.f, 0.f}, std::tuple{"SiTU", 6.f, 8.f}}) {
       // Compute oracle[e][m][h] and f64_ref[e][m][h] independently per token (M = 1).
@@ -662,13 +630,11 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
           std::vector<double> gu64(N), act64(I);
           for (int c = 0; c < N; ++c) {
             gu[size_t(c)] = gu_gain[size_t(e)] *
-                            cuda::q4k_unrepacked_cuda_exact_dot_scalar_split(
-                                gu_p[size_t(e)].data() + size_t(c) * gu_p_row,
-                                gu_s[size_t(e)].data() + size_t(c) * gu_s_row, x_qcu.data() + size_t(m) * k_sb, K);
+                            cuda::q4k_unrepacked_cuda_exact_dot_scalar(gu_p[size_t(e)].data() + size_t(c) * gu_p_row,
+                                                                       x_qcu.data() + size_t(m) * k_sb, K);
             gu64[size_t(c)] = double(gu_gain[size_t(e)]) *
-                              f64_split_q8_dot(gu_p[size_t(e)].data() + size_t(c) * gu_p_row,
-                                               gu_s[size_t(e)].data() + size_t(c) * gu_s_row,
-                                               x_qcu.data() + size_t(m) * k_sb, K);
+                              ref_f64_q8_cuda(gu_p[size_t(e)].data() + size_t(c) * gu_p_row,
+                                              x_qcu.data() + size_t(m) * k_sb, K);
           }
           cuda::cold_situ_exact(gu.data(), gu.data() + I, I, beta, lb, act.data());
           for (int i = 0; i < I; ++i) {
@@ -681,13 +647,11 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
           for (int h = 0; h < H; ++h) {
             const size_t idx = (size_t(e) * kMaxM + size_t(m)) * H + size_t(h);
             oracle[idx] = dn_gain[size_t(e)] *
-                          cuda::q4k_unrepacked_cuda_exact_dot_scalar_split(
-                              dn_p[size_t(e)].data() + size_t(h) * dn_p_row,
-                              dn_s[size_t(e)].data() + size_t(h) * dn_s_row, act_q.data(), I);
+                          cuda::q4k_unrepacked_cuda_exact_dot_scalar(dn_p[size_t(e)].data() + size_t(h) * dn_p_row,
+                                                                     act_q.data(), I);
             // Gate 1: float64 down dot on matched Q8-quantized activations.
             f64_ref[idx] = double(dn_gain[size_t(e)]) *
-                           f64_split_q8_dot(dn_p[size_t(e)].data() + size_t(h) * dn_p_row,
-                                            dn_s[size_t(e)].data() + size_t(h) * dn_s_row, act_q.data(), I);
+                           ref_f64_q8_cuda(dn_p[size_t(e)].data() + size_t(h) * dn_p_row, act_q.data(), I);
           }
         }
       }
@@ -697,9 +661,7 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
       hpool.set_panel_bytes_callback([&](int64_t delta) { tracked_bytes += delta; });
       for (int e = 0; e < E; ++e) {
         hpool.register_readable_slab(gu_p[size_t(e)].data(), gu_p[size_t(e)].size());
-        hpool.register_readable_slab(gu_s[size_t(e)].data(), gu_s[size_t(e)].size());
         hpool.register_readable_slab(dn_p[size_t(e)].data(), dn_p[size_t(e)].size());
-        hpool.register_readable_slab(dn_s[size_t(e)].data(), dn_s[size_t(e)].size());
       }
       cuda::HybridScratchShape shape{};
       shape.max_K = K;
@@ -718,10 +680,8 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
         if (use_panels) {
           std::vector<cuda::HybridPool::Q4KPanelDesc> descs;
           for (int e = 0; e < E; ++e) {
-            descs.push_back({gu_p[size_t(e)].data(), gu_s[size_t(e)].data(), gu_p_row, gu_s_row, N, K,
-                             uint64_t(e * 2 + 1)});
-            descs.push_back({dn_p[size_t(e)].data(), dn_s[size_t(e)].data(), dn_p_row, dn_s_row, H, I,
-                             uint64_t(e * 2 + 2)});
+            descs.push_back({gu_p[size_t(e)].data(), gu_p_row, N, K, uint64_t(e * 2 + 1)});
+            descs.push_back({dn_p[size_t(e)].data(), dn_p_row, H, I, uint64_t(e * 2 + 2)});
           }
           if (!hpool.sync_q4k_panels(descs)) return false;
         } else {
@@ -746,9 +706,7 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
           cuda::HybridJob& hj = box->job[e];
           hj = {};
           hj.payload = reinterpret_cast<uintptr_t>(gu_p[size_t(e)].data());
-          hj.scales = reinterpret_cast<uintptr_t>(gu_s[size_t(e)].data());
           hj.down_payload = reinterpret_cast<uintptr_t>(dn_p[size_t(e)].data());
-          hj.down_scales = reinterpret_cast<uintptr_t>(dn_s[size_t(e)].data());
           hj.gain = gu_gain[size_t(e)];
           hj.down_gain = dn_gain[size_t(e)];
           hj.rows = M;
@@ -859,14 +817,10 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
   // 2. Separate gate / up + down (Mode 2) AND Mode 1 non-multiple-of-16 gate|up (N = 37).
   {
     constexpr int K = 512, I = 256, H = 64, M = 4;
-    auto g_p = make_q4k_matrix(rng, I, K, false), g_s = pad_to_page(extract_scales_plane(g_p));
-    g_p = pad_to_page(std::move(g_p));
-    auto u_p = make_q4k_matrix(rng, I, K, false), u_s = pad_to_page(extract_scales_plane(u_p));
-    u_p = pad_to_page(std::move(u_p));
-    auto d_p = make_q4k_matrix(rng, H, I, false), d_s = pad_to_page(extract_scales_plane(d_p));
-    d_p = pad_to_page(std::move(d_p));
-    auto m1_p = make_q4k_matrix(rng, 37, K, false), m1_s = pad_to_page(extract_scales_plane(m1_p));
-    m1_p = pad_to_page(std::move(m1_p));
+    const auto g_p = pad_to_page(make_q4k_matrix(rng, I, K, false));
+    const auto u_p = pad_to_page(make_q4k_matrix(rng, I, K, false));
+    const auto d_p = pad_to_page(make_q4k_matrix(rng, H, I, false));
+    const auto m1_p = pad_to_page(make_q4k_matrix(rng, 37, K, false));
 
     const std::vector<float> x_f32 = make_activations(rng, M, K, false);
     const int k_sb = K / 256, i_sb = I / 256, k_units = K / 32;
@@ -888,16 +842,14 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
         }
 
     cuda::HybridPool hpool(4, cuda::cold_fast_isa());
-    for (const auto* vp : {&g_p, &g_s, &u_p, &u_s, &d_p, &d_s, &m1_p, &m1_s})
+    for (const auto* vp : {&g_p, &u_p, &d_p, &m1_p})
       hpool.register_readable_slab(vp->data(), vp->size());
-    const size_t k_pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, K),
-                 k_sr = cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, K);
-    const size_t i_pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, I),
-                 i_sr = cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, I);
-    hpool.register_q4k_panel({g_p.data(), g_s.data(), k_pr, k_sr, I, K, 10});
-    hpool.register_q4k_panel({u_p.data(), u_s.data(), k_pr, k_sr, I, K, 11});
-    hpool.register_q4k_panel({d_p.data(), d_s.data(), i_pr, i_sr, H, I, 12});
-    hpool.register_q4k_panel({m1_p.data(), m1_s.data(), k_pr, k_sr, 37, K, 13});
+    const size_t k_pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, K);
+    const size_t i_pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, I);
+    hpool.register_q4k_panel({g_p.data(), k_pr, I, K, 10});
+    hpool.register_q4k_panel({u_p.data(), k_pr, I, K, 11});
+    hpool.register_q4k_panel({d_p.data(), i_pr, H, I, 12});
+    hpool.register_q4k_panel({m1_p.data(), k_pr, 37, K, 13});
     hpool.add(box);
 
     // Separate gate/up + down (Mode 2) with distinct gains.
@@ -917,11 +869,8 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
     cuda::HybridJob& hj = box->job[0];
     hj = {};
     hj.payload = reinterpret_cast<uintptr_t>(g_p.data());
-    hj.scales = reinterpret_cast<uintptr_t>(g_s.data());
     hj.up_payload = reinterpret_cast<uintptr_t>(u_p.data());
-    hj.up_scales = reinterpret_cast<uintptr_t>(u_s.data());
     hj.down_payload = reinterpret_cast<uintptr_t>(d_p.data());
-    hj.down_scales = reinterpret_cast<uintptr_t>(d_s.data());
     hj.gain = 0.625f;
     hj.up_gain = 0.875f;
     hj.down_gain = 1.125f;
@@ -932,20 +881,17 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
     for (int m = 0; m < M && sep_exact; ++m) {
       std::vector<float> g_out(I), u_out(I), act(I);
       for (int c = 0; c < I; ++c) {
-        g_out[size_t(c)] = hj.gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar_split(
-                                         g_p.data() + size_t(c) * k_pr, g_s.data() + size_t(c) * k_sr,
-                                         x_qcu.data() + size_t(m) * k_sb, K);
-        u_out[size_t(c)] = hj.up_gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar_split(
-                                            u_p.data() + size_t(c) * k_pr, u_s.data() + size_t(c) * k_sr,
-                                            x_qcu.data() + size_t(m) * k_sb, K);
+        g_out[size_t(c)] = hj.gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(g_p.data() + size_t(c) * k_pr,
+                                                                                  x_qcu.data() + size_t(m) * k_sb, K);
+        u_out[size_t(c)] = hj.up_gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(
+                                            u_p.data() + size_t(c) * k_pr, x_qcu.data() + size_t(m) * k_sb, K);
       }
       cuda::cold_situ_exact(g_out.data(), u_out.data(), I, 0.f, 0.f, act.data());
       std::vector<Q8CudaSB> act_q(static_cast<size_t>(i_sb));
       cuda::quantize_q8_cuda(act.data(), act_q.data(), I);
       for (int h = 0; h < H; ++h) {
-        const float want = hj.down_gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar_split(
-                                              d_p.data() + size_t(h) * i_pr, d_s.data() + size_t(h) * i_sr,
-                                              act_q.data(), I);
+        const float want = hj.down_gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(
+                                              d_p.data() + size_t(h) * i_pr, act_q.data(), I);
         sep_exact = sep_exact && same_bits(box->out()[size_t(m) * box->ld_out + h], want);
       }
     }
@@ -960,7 +906,6 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
     box->I = 0;
     hj = {};
     hj.payload = reinterpret_cast<uintptr_t>(m1_p.data());
-    hj.scales = reinterpret_cast<uintptr_t>(m1_s.data());
     hj.gain = 0.75f;
     hj.rows = M;
     for (int r = 0; r < M; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
@@ -968,9 +913,8 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
     bool m1_exact = (t_m1 == gen);
     for (int m = 0; m < M && m1_exact; ++m) {
       for (int c = 0; c < 37; ++c) {
-        const float want = hj.gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar_split(
-                                         m1_p.data() + size_t(c) * k_pr, m1_s.data() + size_t(c) * k_sr,
-                                         x_qcu.data() + size_t(m) * k_sb, K);
+        const float want = hj.gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(m1_p.data() + size_t(c) * k_pr,
+                                                                                  x_qcu.data() + size_t(m) * k_sb, K);
         m1_exact = m1_exact && same_bits(box->out()[size_t(m) * box->ld_out + c], want);
       }
     }
@@ -981,14 +925,10 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
   // 3. Panel memory accounting lifecycle: register, sync (retain/evict/add/tag-change), clear, and destructor release.
   {
     constexpr int K = 512;
-    auto w0 = make_q4k_matrix(rng, 32, K, false), s0 = pad_to_page(extract_scales_plane(w0));
-    w0 = pad_to_page(std::move(w0));
-    auto w1 = make_q4k_matrix(rng, 45, K, false), s1 = pad_to_page(extract_scales_plane(w1));
-    w1 = pad_to_page(std::move(w1));
-    auto w2 = make_q4k_matrix(rng, 64, K, false), s2 = pad_to_page(extract_scales_plane(w2));
-    w2 = pad_to_page(std::move(w2));
-    const size_t pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, K),
-                 sr = cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, K);
+    const auto w0 = pad_to_page(make_q4k_matrix(rng, 32, K, false));
+    const auto w1 = pad_to_page(make_q4k_matrix(rng, 45, K, false));
+    const auto w2 = pad_to_page(make_q4k_matrix(rng, 64, K, false));
+    const size_t pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, K);
     const auto expect_storage = [](int rows, int cols) {
       return size_t((rows + cuda::kQ4KPanelRows - 1) / cuda::kQ4KPanelRows) * size_t(cols / 256) *
                  sizeof(cuda::Q4KPanelSB) +
@@ -999,26 +939,25 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
     {
       cuda::HybridPool apool(2, cuda::cold_fast_isa());
       apool.set_panel_bytes_callback([&](int64_t d) { live_cb_bytes += d; });
-      const bool r0 = apool.register_q4k_panel({w0.data(), s0.data(), pr, sr, 32, K, 100});
+      const bool r0 = apool.register_q4k_panel({w0.data(), pr, 32, K, 100});
       const bool ok_step1 = r0 && apool.panel_count() == 1 && apool.panel_bytes() == b0 && live_cb_bytes == int64_t(b0);
       // Sync to {w0 (same tag: retained), w1 (added)}
       const bool s_add = apool.sync_q4k_panels({
-          {w0.data(), s0.data(), pr, sr, 32, K, 100},
-          {w1.data(), s1.data(), pr, sr, 45, K, 101},
+          {w0.data(), pr, 32, K, 100},
+          {w1.data(), pr, 45, K, 101},
       });
       const bool ok_step2 = s_add && apool.panel_count() == 2 && apool.panel_bytes() == b0 + b1 &&
                             live_cb_bytes == int64_t(b0 + b1);
       // Sync to {w1 (changed tag: repacked), w2 (added)}; w0 evicted
       const bool s_swap = apool.sync_q4k_panels({
-          {w1.data(), s1.data(), pr, sr, 45, K, 201},
-          {w2.data(), s2.data(), pr, sr, 64, K, 102},
+          {w1.data(), pr, 45, K, 201},
+          {w2.data(), pr, 64, K, 102},
       });
       const bool ok_step3 = s_swap && apool.panel_count() == 2 && apool.panel_bytes() == b1 + b2 &&
                             live_cb_bytes == int64_t(b1 + b2);
       // Prune unreadable slabs (models prefill phase keeping readable decode panels and dropping released ones).
       apool.clear_planes();
       apool.register_readable_slab(w2.data(), w2.size());
-      apool.register_readable_slab(s2.data(), s2.size());
       apool.prune_unreadable_q4k_panels();
       const bool ok_step4 =
           apool.panel_count() == 1 && apool.panel_bytes() == b2 && live_cb_bytes == int64_t(b2);

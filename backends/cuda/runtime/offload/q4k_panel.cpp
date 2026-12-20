@@ -89,24 +89,17 @@ void quantize_q8_cuda_sb_scalar(const float* x, Q8CudaSB& out) {
   }
 }
 
-void repack_one_panel_split(const uint8_t* payload, size_t payload_stride, const uint8_t* scales, size_t scale_stride,
-                            int n_sb, int p, int r_lo, int r_hi, Q4KPanelSB* dst_panel) {
+void repack_one_panel(const uint8_t* raw_q4k, size_t row_stride, int n_sb, int p, int r_lo, int r_hi,
+                      Q4KPanelSB* dst_panel) {
   const int r0 = p * kQ4KPanelRows;
   for (int sb = 0; sb < n_sb; ++sb) {
     Q4KPanelSB& dst = dst_panel[sb];
     std::memset(&dst, 0, sizeof(Q4KPanelSB));
     for (int r = r_lo; r < r_hi; ++r) {
       ops::ggml::block_q4_K b;
-      std::memcpy(&b, payload + size_t(r0 + r) * payload_stride + size_t(sb) * sizeof(ops::ggml::block_q4_K),
-                  sizeof(b));
-      if (scales) {
-        const uint8_t* sp = scales + size_t(r0 + r) * scale_stride + size_t(sb) * 4;
-        std::memcpy(&dst.d[r], sp, 2);
-        std::memcpy(&dst.dmin[r], sp + 2, 2);
-      } else {
-        dst.d[r] = b.data.data.d;
-        dst.dmin[r] = b.data.data.dmin;
-      }
+      std::memcpy(&b, raw_q4k + size_t(r0 + r) * row_stride + size_t(sb) * sizeof(ops::ggml::block_q4_K), sizeof(b));
+      dst.d[r] = b.data.data.d;
+      dst.dmin[r] = b.data.data.dmin;
       for (int g = 0; g < 8; ++g) {
         int sc = 0, mn = 0;
         ops::ggml::k_scale_min(b.scales, g, &sc, &mn);
@@ -315,10 +308,10 @@ Q4KPanelIsa q4k_panel_isa_limit(int simd_bits) {
   return Q4KPanelIsa::scalar;
 }
 
-Q4KPanelMatrix repack_q4k_panels_split(const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
-                                       size_t scale_stride, int rows, int cols, ColdPool* pool) {
+Q4KPanelMatrix repack_q4k_panels_strided(const uint8_t* raw_q4k, size_t row_stride, int rows, int cols,
+                                         ColdPool* pool) {
   if (rows < 0 || cols <= 0 || cols % 256 != 0)
-    throw std::invalid_argument("repack_q4k_panels_split: rows must be >= 0 and cols a positive multiple of 256");
+    throw std::invalid_argument("repack_q4k_panels_strided: rows must be >= 0 and cols a positive multiple of 256");
   Q4KPanelMatrix mat;
   mat.rows = rows;
   mat.cols = cols;
@@ -333,8 +326,7 @@ Q4KPanelMatrix repack_q4k_panels_split(const uint8_t* payload, size_t payload_st
 
   auto pack_p = [&](int p) {
     const int n_valid = std::min(kQ4KPanelRows, rows - p * kQ4KPanelRows);
-    repack_one_panel_split(payload, payload_stride, scales, scale_stride, mat.n_sb, p, 0, n_valid,
-                           mat.panels + size_t(p) * size_t(mat.n_sb));
+    repack_one_panel(raw_q4k, row_stride, mat.n_sb, p, 0, n_valid, mat.panels + size_t(p) * size_t(mat.n_sb));
   };
   if (pool && pool->threads() > 1 && mat.n_panels > 1) {
     const int chunk = std::max(1, std::min(8, mat.n_panels / (pool->threads() * 4)));
@@ -354,7 +346,7 @@ Q4KPanelMatrix repack_q4k_panels(const uint8_t* raw_q4k, int rows, int cols, Col
   if (rows < 0 || cols <= 0 || cols % 256 != 0)
     throw std::invalid_argument("repack_q4k_panels: rows must be >= 0 and cols a positive multiple of 256");
   const size_t row_bytes = size_t(cols / 256) * sizeof(ops::ggml::block_q4_K);
-  return repack_q4k_panels_split(raw_q4k, row_bytes, nullptr, 0, rows, cols, pool);
+  return repack_q4k_panels_strided(raw_q4k, row_bytes, rows, cols, pool);
 }
 
 void quantize_q8k(const float* x, Q8KBlock* out, int cols, CpuIsa limit) {
@@ -474,11 +466,10 @@ void q4k_panel_project_cuda_exact(const Q4KPanelMatrix& W, const Q8CudaSB* const
   }
 }
 
-bool q4k_split_project_cuda_exact(const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
-                                  size_t scale_stride, int rows, int cols, const Q8CudaSB* const* A,
-                                  const int* out_rows, int M, float gain, float* out, size_t ld_out, int c0, int c1,
-                                  Q4KPanelIsa isa) {
-  if (!payload || cols <= 0 || (cols % 256) != 0) return false;
+bool q4k_raw_project_cuda_exact(const uint8_t* raw_q4k, size_t row_stride, int rows, int cols,
+                                const Q8CudaSB* const* A, const int* out_rows, int M, float gain, float* out,
+                                size_t ld_out, int c0, int c1, Q4KPanelIsa isa) {
+  if (!raw_q4k || cols <= 0 || (cols % 256) != 0) return false;
   if (M <= 0 || rows <= 0) return true;
   c0 = std::max(0, c0);
   c1 = std::min(rows, c1);
@@ -500,13 +491,12 @@ bool q4k_split_project_cuda_exact(const uint8_t* payload, size_t payload_stride,
       const size_t pad = (64 - (addr & 63u)) & 63u;
       panel_buf = reinterpret_cast<Q4KPanelSB*>(dyn_storage.data() + pad);
     } catch (const std::bad_alloc&) {
-      // Zero-allocation OOM fallback: exact scalar split-plane 32-stream FQ4_K dot (0-ULP identical).
+      // Zero-allocation OOM fallback: exact scalar 32-stream FQ4_K dot (0-ULP identical).
       for (int c = c0; c < c1; ++c) {
-        const uint8_t* pr = payload + size_t(c) * payload_stride;
-        const uint8_t* sr = scales ? (scales + size_t(c) * scale_stride) : nullptr;
+        const uint8_t* row = raw_q4k + size_t(c) * row_stride;
         for (int m = 0; m < M; ++m) {
           out[size_t(out_rows[m]) * ld_out + size_t(c)] =
-              gain * q4k_unrepacked_cuda_exact_dot_scalar_split(pr, sr, A[m], cols);
+              gain * q4k_unrepacked_cuda_exact_dot_scalar(row, A[m], cols);
         }
       }
       return true;
@@ -517,7 +507,7 @@ bool q4k_split_project_cuda_exact(const uint8_t* payload, size_t payload_stride,
     const int row_base = p * kQ4KPanelRows;
     const int r_lo = std::max(0, c0 - row_base);
     const int r_hi = std::min(kQ4KPanelRows, c1 - row_base);
-    repack_one_panel_split(payload, payload_stride, scales, scale_stride, n_sb, p, r_lo, r_hi, panel_buf);
+    repack_one_panel(raw_q4k, row_stride, n_sb, p, r_lo, r_hi, panel_buf);
     for (int m0 = 0; m0 < M; m0 += kQ4KPanelMaxM) {
       const int tile_m = std::min(kQ4KPanelMaxM, M - m0);
       const q4k_simd::PanelCudaFn fn = tbl[size_t(tile_m - 1)];
@@ -786,21 +776,14 @@ Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit, size_t stream_by
   return out;
 }
 
-float q4k_unrepacked_cuda_exact_dot_scalar_split(const uint8_t* payload_row, const uint8_t* scales_row,
-                                                 const Q8CudaSB* a, int cols) {
+float q4k_unrepacked_cuda_exact_dot_scalar(const uint8_t* raw_row, const Q8CudaSB* a, int cols) {
   const int n_sb = cols / 256;
   float streams[32]{};
   for (int sb = 0; sb < n_sb; ++sb) {
     ops::ggml::block_q4_K b;
-    std::memcpy(&b, payload_row + size_t(sb) * sizeof(b), sizeof(b));
-    uint16_t d_bits = b.data.data.d;
-    uint16_t dmin_bits = b.data.data.dmin;
-    if (scales_row) {
-      std::memcpy(&d_bits, scales_row + size_t(sb) * 4, 2);
-      std::memcpy(&dmin_bits, scales_row + size_t(sb) * 4 + 2, 2);
-    }
-    const float d0 = f16_to_f32(d_bits);
-    const float neg_d1 = -f16_to_f32(dmin_bits);
+    std::memcpy(&b, raw_row + size_t(sb) * sizeof(b), sizeof(b));
+    const float d0 = f16_to_f32(b.data.data.d);
+    const float neg_d1 = -f16_to_f32(b.data.data.dmin);
     const int s_base = (sb & 3) << 3;
     for (int g = 0; g < 8; ++g) {
       int sc = 0, mn = 0;
@@ -818,10 +801,6 @@ float q4k_unrepacked_cuda_exact_dot_scalar_split(const uint8_t* payload_row, con
     }
   }
   return tree32_warp(streams);
-}
-
-float q4k_unrepacked_cuda_exact_dot_scalar(const uint8_t* raw_row, const Q8CudaSB* a, int cols) {
-  return q4k_unrepacked_cuda_exact_dot_scalar_split(raw_row, nullptr, a, cols);
 }
 
 void q4k_rows_transpose_row(const Q8CudaSB& a, int m, Q8CudaT8& t) {

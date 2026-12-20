@@ -209,8 +209,9 @@ __global__ void __launch_bounds__(32 * NW * KW) k_gemm_blocks(Tables T, const ui
 #pragma unroll
       for (int bw = 0; bw < PER; ++bw) {
         ln[i][bw] = F::share(raw[i][bw], t, lane);
-        const size_t at = size_t(min(w * PER + bw, blocks - 1)) * F::kScales;
-        const float d0 = scale_of<F>(dp[i], at), d1 = F::kScales > 1 ? scale_of<F>(dp[i], at + 1) : 0.f;
+        const size_t at = size_t(min(w * PER + bw, blocks - 1));
+        const float d0 = block_scale<F>(wp[i], dp[i], at, 0);
+        const float d1 = F::kScales > 1 ? block_scale<F>(wp[i], dp[i], at, 1) : 0.f;
 #pragma unroll
         for (int p = 0; p < P; ++p) cf[i][bw][p] = wv[i] ? F::coef(p, d0, d1) : 0.f;  // a column past N: nothing
       }
@@ -414,9 +415,9 @@ k_gemm_blocks_rows(Tables T, const uint16_t* A, int lda, const float* row_scale,
     for (int i = 0; i < MINE; ++i) {
       const int bw = t + 4 * i;
       if (bw >= PER) continue;
-      const size_t at = block_at(k0 + bw * UNIT) * F::kScales;
-      scales[i][0] = scale_of<F>(D, at);
-      scales[i][1] = F::kScales > 1 ? scale_of<F>(D, at + 1) : 0.f;
+      const size_t at = block_at(k0 + bw * UNIT);
+      scales[i][0] = block_scale<F>(W, D, at, 0);
+      scales[i][1] = F::kScales > 1 ? block_scale<F>(W, D, at, 1) : 0.f;
     }
   };
   // A run's value of the flat plane, for the MMA step of its eight runs.
@@ -814,7 +815,7 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
     for (int bw = 0; bw < PER; ++bw) {
       const size_t at = block_at(k0 + bw * UNIT);
       raw[bw] = block_load<F>(W, D, at, t);
-      ds[bw] = F::kScales > 1 ? *reinterpret_cast<const uint32_t*>(D + at * F::kScales) : uint32_t(D[at]);
+      ds[bw] = block_scales_word<F>(W, D, at);
     }
   };
   auto decode_window = [&](int k0) {  // what load_window(k0) loaded: codes and factors into shared memory
@@ -1010,7 +1011,7 @@ __device__ __forceinline__ void row_values8(const typename F::Local& local, cons
   const typename F::Lane ln = block_lane<F>(W, D, at, (kb >> 3) & 3);
   uint32_t w[2][4];
   words_at<F>(local, ln, kb / 32, w[0], w[P - 1]);
-  const float d0 = scale_of<F>(D, at * F::kScales), d1 = F::kScales > 1 ? scale_of<F>(D, at * F::kScales + 1) : 0.f;
+  const float d0 = block_scale<F>(W, D, at, 0), d1 = F::kScales > 1 ? block_scale<F>(W, D, at, 1) : 0.f;
   const float c0 = F::coef(0, d0, d1), c1 = P > 1 ? F::coef(P - 1, d0, d1) : 0.f;
 #pragma unroll
   for (int e = 0; e < 4; ++e) {

@@ -1634,7 +1634,7 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
           auto* d_data = static_cast<uint8_t*>(carve(db));
           auto* d_scales = static_cast<uint16_t*>(carve(sb));
           CK(cudaMemcpyAsync(d_data, bm.data, db, cudaMemcpyHostToDevice, dma_sg.st));
-          CK(cudaMemcpyAsync(d_scales, bm.scales, sb, cudaMemcpyHostToDevice, dma_sg.st));
+          if (sb) CK(cudaMemcpyAsync(d_scales, bm.scales, sb, cudaMemcpyHostToDevice, dma_sg.st));
           out.blk.push_back(BlockMat{d_data, d_scales, bm.dtype, bm.rows, bm.q8});
         }
       } else if (vl.w.q) {

@@ -54,8 +54,9 @@ std::vector<uint8_t> random_blocks(const BlockType& bt, size_t n) {
   return file;
 }
 
-// The file's blocks on the device as the kernels read them; host: in pinned, mapped host memory the kernels read
-// over the bus, as the backend keeps an embedding no head reads (freed with cudaFreeHost).
+// The file's blocks on the device as the kernels read them (scales null where the payload has them); host: in pinned,
+// mapped host memory the kernels read over the bus, as the backend keeps an embedding no head reads (freed with
+// cudaFreeHost).
 BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool host) {
   const BlockLayout l = blocks_layout(dtype);
   const size_t n = file.size() / size_t(l.bytes);
@@ -69,20 +70,22 @@ BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool h
   uint16_t* ds = nullptr;
   if (host) {  // the device's pointers (the host's are the same here: mapped, not write-combined)
     CK(cudaHostAlloc(&dp, payload.size(), cudaHostAllocMapped));
-    CK(cudaHostAlloc(&ds, scales.size() * 2, cudaHostAllocMapped));
     void *d1 = nullptr, *d2 = nullptr;
     CK(cudaHostGetDevicePointer(&d1, dp, 0));
-    CK(cudaHostGetDevicePointer(&d2, ds, 0));
+    if (!scales.empty()) {
+      CK(cudaHostAlloc(&ds, scales.size() * 2, cudaHostAllocMapped));
+      CK(cudaHostGetDevicePointer(&d2, ds, 0));
+    }
     if (d1 != dp || d2 != ds) {
       std::printf("mapped host memory has other addresses on the device here\n");
       std::exit(2);
     }
   } else {
     dp = dev<uint8_t>(payload.size());
-    ds = dev<uint16_t>(scales.size());
+    if (!scales.empty()) ds = dev<uint16_t>(scales.size());
   }
   CK(cudaMemcpy(dp, payload.data(), payload.size(), cudaMemcpyDefault));
-  CK(cudaMemcpy(ds, scales.data(), scales.size() * 2, cudaMemcpyDefault));
+  if (ds) CK(cudaMemcpy(ds, scales.data(), scales.size() * 2, cudaMemcpyDefault));
   return {dp, ds, dtype, rows};
 }
 

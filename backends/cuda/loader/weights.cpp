@@ -1978,7 +1978,10 @@ BlockMat WeightLoader::pack_run(const std::vector<int>& ws, const std::vector<Ro
   const bool use_slab = (m_->slab_sink != nullptr);
   const bool to_host = host || (use_slab && !m_->slab_sink->device);
   auto* data = (host && !use_slab) ? m_->host_alloc<uint8_t>(total * row_bytes) : m_->alloc<uint8_t>(total * row_bytes);
-  auto* scales = (host && !use_slab) ? m_->host_alloc<uint16_t>(total * row_scales) : m_->alloc<uint16_t>(total * row_scales);
+  uint16_t* scales = nullptr;  // the types with a scales plane
+  if (row_scales)
+    scales = (host && !use_slab) ? m_->host_alloc<uint16_t>(total * row_scales)
+                                 : m_->alloc<uint16_t>(total * row_scales);
   size_t r_first = 0;
   for (size_t i = 0; i < ws.size(); ++i) {
     pack_rows(ws[i], i < orders.size() ? orders[i] : RowOrder{}, data + r_first * row_bytes,
@@ -2150,7 +2153,7 @@ void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16
     auto* hs = reinterpret_cast<uint16_t*>(hp + (n * row_bytes + 15) / 16 * 16);
     parallel_rows(n, [&](size_t a, size_t e) { lay_out(at, r0, r0 + a, e - a, hp + a * row_bytes, hs + a * row_scales); });
     CK(cudaMemcpyAsync(data + r0 * row_bytes, hp, n * row_bytes, cudaMemcpyHostToDevice, S.st));
-    CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, n * scale_bytes, cudaMemcpyHostToDevice, S.st));
+    if (row_scales) CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, n * scale_bytes, cudaMemcpyHostToDevice, S.st));
     CK(cudaEventRecord(S.slots[b].done, S.st));
     times_.copy_s += t1 - t0;
     times_.read_s += t2 - t1;

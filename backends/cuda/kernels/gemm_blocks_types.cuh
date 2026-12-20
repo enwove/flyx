@@ -114,8 +114,6 @@ __device__ __forceinline__ float scale_bits(uint32_t bits) {
   if constexpr (kScaleBf16<F>) return __uint_as_float((bits & 0xFFFFu) << 16);
   else return half_of(bits);
 }
-template <class F>
-__device__ __forceinline__ float scale_of(const uint16_t* plane, size_t i) { return scale_bits<F>(plane[i]); }
 
 // D (+)= A B on mma.m16n8k16: binary16 inputs, float32 accumulators.
 __device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, const uint32_t* b) {
@@ -256,7 +254,8 @@ __device__ __forceinline__ void k_scale_min(const uint32_t* s, int G, uint32_t* 
 // kStride from kSkip on (the payload: the block without the binary16 scales
 // that lead or trail it, so that its fields are aligned; a few are padded
 // for 16-byte loads) and the kScales binary16 values at kS0 (and kS1) in a
-// plane of their own.  Offsets below are payload offsets.
+// plane of their own (kScalesInBlock: in the payload alone).  Offsets below
+// are payload offsets.
 //
 // The tensor cores take a block in groups of 32 weights (two MMA steps): lane
 // t of a column holds, of every group G, the 8 weights 32 G + 8 t ..
@@ -317,6 +316,28 @@ template <class F>
 __device__ __forceinline__ typename F::Lane block_lane(const uint8_t* W, const uint16_t* D, size_t at, int t) {
   if constexpr (kHeadInScales<F>) return F::build(F::load(W + at * F::kStride, D + at * F::kScales, t), t);
   else return F::lane(W + at * F::kStride, t);
+}
+// A type with kScalesInBlock keeps its whole block in the payload, the kScales scales at kS0 (side by side, aligned)
+// included: it has no scales plane, and D is not read.
+template <class F, class = void>
+constexpr bool kScalesInBlock = false;
+template <class F>
+constexpr bool kScalesInBlock<F, std::void_t<decltype(F::kScalesInBlock)>> = F::kScalesInBlock;
+// The scales of block `at` (of W, D) as stored; scale i as float32; both of a type with two in one word.
+template <class F>
+__device__ __forceinline__ const uint16_t* block_scales(const uint8_t* W, const uint16_t* D, size_t at) {
+  if constexpr (kScalesInBlock<F>) return reinterpret_cast<const uint16_t*>(W + at * F::kStride + F::kS0);
+  else return D + at * F::kScales;
+}
+template <class F>
+__device__ __forceinline__ float block_scale(const uint8_t* W, const uint16_t* D, size_t at, int i) {
+  return scale_bits<F>(block_scales<F>(W, D, at)[i]);
+}
+template <class F>
+__device__ __forceinline__ uint32_t block_scales_word(const uint8_t* W, const uint16_t* D, size_t at) {
+  const uint16_t* s = block_scales<F>(W, D, at);
+  if constexpr (F::kScales > 1) return *reinterpret_cast<const uint32_t*>(s);
+  else return uint32_t(s[0]);
 }
 template <class F>
 __device__ __forceinline__ typename F::Unit block_unit(const uint8_t* W, const uint16_t* D, size_t at, int G) {
@@ -974,9 +995,9 @@ static_assert(sizeof(block_q3_K) == 110 && offsetof(block_q3_K, qs) == 32 && off
               "block_q3_K");
 
 // Q4_K and Q5_K: 8 groups of 32 with a 6-bit scale and minimum each, packed in 12 bytes after the block's two
-// binary16 scales (the whole block is kept: its fields are aligned).  Group G < 4: byte G and byte G + 4; else the
-// nibbles of byte G + 4 with the top bits of bytes G - 4 and G.  Here for groups 2 c and 2 c + 1, a byte each:
-// scale, scale, minimum, minimum.
+// binary16 scales (the whole block is kept, its fields aligned: kScalesInBlock).  Group G < 4: byte G and byte
+// G + 4; else the nibbles of byte G + 4 with the top bits of bytes G - 4 and G.  Here for groups 2 c and 2 c + 1, a
+// byte each: scale, scale, minimum, minimum.
 __device__ __forceinline__ uint32_t k_groups(const uint32_t* head, int c) {  // head: the block's first 16 bytes
   uint32_t out = 0;
 #pragma unroll
@@ -998,6 +1019,7 @@ struct KTables {
 struct FQ4_K {
   static constexpr int kDtype = FLYX_DT_GGML_Q4_K, kValues = 256, kBytes = 144, kSkip = 0, kStride = 144;
   static constexpr int kScales = 2, kS0 = 0, kS1 = 2, kPlanes = 2;
+  static constexpr bool kScalesInBlock = true;
   static constexpr int kFlatRun = 32;  // the second plane: one value per 32 weights
   static constexpr bool kNoLocalTable = true;  // unit_codes extracts nibbles directly: no shared tables or barrier
   using Local = KTables;
@@ -1097,6 +1119,7 @@ static_assert(sizeof(block_q4_K) == 144 && offsetof(block_q4_K, scales) == 4 && 
 struct FQ5_K {
   static constexpr int kDtype = FLYX_DT_GGML_Q5_K, kValues = 256, kBytes = 176, kSkip = 0, kStride = 176;
   static constexpr int kScales = 2, kS0 = 0, kS1 = 2, kPlanes = 2;
+  static constexpr bool kScalesInBlock = true;
   static constexpr int kFlatRun = 32;  // the second plane: one value per 32 weights
   using Local = KTables;
   using Q8Local = Q8EmptyLocal;

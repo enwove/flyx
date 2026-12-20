@@ -53,6 +53,12 @@ static __global__ void k_fill_block_scales(uint16_t* p, size_t n, uint32_t seed)
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
     p[i] = uint16_t(0x2000u | (weight_hash(i, seed) & 0x83ffu));
 }
+// Such scales, two at the head of each block of `stride` bytes (the block types whose payloads have their scales).
+static __global__ void k_fill_block_heads(uint8_t* p, size_t blocks, int stride, uint32_t seed) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < blocks; i += size_t(gridDim.x) * blockDim.x)
+    for (int s = 0; s < 2; ++s)
+      reinterpret_cast<uint16_t*>(p + i * stride)[s] = uint16_t(0x2000u | (weight_hash(2 * i + s, seed) & 0x83ffu));
+}
 // Floats in [lo, lo + span).
 static __global__ void k_fill_f(float* p, size_t n, uint32_t seed, float lo, float span) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
@@ -191,11 +197,15 @@ inline std::vector<BlockMat> block_copies(int dtype, int N, int K) {
   std::vector<BlockMat> w;
   for (size_t c = 0; c < copies; ++c) {
     uint8_t* data;
-    uint16_t* scales;
+    uint16_t* scales = nullptr;
     CK(cudaMalloc(&data, blocks * l.stride));
-    CK(cudaMalloc(&scales, blocks * l.scales * 2));
     k_fill<<<1024, 256>>>(data, blocks * l.stride, 101u + uint32_t(c), 0, 0);
-    k_fill_block_scales<<<1024, 256>>>(scales, blocks * l.scales, 7u + uint32_t(c));
+    if (l.scales) {
+      CK(cudaMalloc(&scales, blocks * l.scales * 2));
+      k_fill_block_scales<<<1024, 256>>>(scales, blocks * l.scales, 7u + uint32_t(c));
+    } else {
+      k_fill_block_heads<<<1024, 256>>>(data, blocks, l.stride, 7u + uint32_t(c));
+    }
     w.push_back({data, scales, dtype, N});
   }
   return w;

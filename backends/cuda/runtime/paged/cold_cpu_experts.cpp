@@ -68,9 +68,7 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
     const int up_rows = lo.up_template.N;
     const int dn_rows = lo.dn_template.N;
     const size_t gu_p_row = cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, moe.hidden);
-    const size_t gu_s_row = cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, moe.hidden);
     const size_t dn_p_row = cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, moe.inter);
-    const size_t dn_s_row = cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, moe.inter);
 
     auto make_tag = [](int tid, int in_g, uint64_t proj) -> uint64_t {
       return (uint64_t(uint32_t(tid)) << 32) | (uint64_t(uint32_t(in_g)) << 2) | (proj & 3ull);
@@ -88,24 +86,18 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
       for (int in_g = 0; in_g < ge.count; ++in_g) {
         if (want_gu && gu_rows > 0) {
           const uint8_t* p = base + lo.gu_data_off + size_t(in_g) * lo.gu_data_stride;
-          const uint8_t* s = base + lo.gu_scales_off + size_t(in_g) * lo.gu_scales_stride;
-          if (pool->readable(p, size_t(gu_rows) * gu_p_row) && pool->readable(s, size_t(gu_rows) * gu_s_row)) {
-            descs.push_back({p, s, gu_p_row, gu_s_row, gu_rows, moe.hidden, make_tag(ge.tid, in_g, 0)});
-          }
+          if (pool->readable(p, size_t(gu_rows) * gu_p_row))
+            descs.push_back({p, gu_p_row, gu_rows, moe.hidden, make_tag(ge.tid, in_g, 0)});
         }
         if (want_up && up_rows > 0) {
           const uint8_t* p = base + lo.up_data_off + size_t(in_g) * lo.up_data_stride;
-          const uint8_t* s = base + lo.up_scales_off + size_t(in_g) * lo.up_scales_stride;
-          if (pool->readable(p, size_t(up_rows) * gu_p_row) && pool->readable(s, size_t(up_rows) * gu_s_row)) {
-            descs.push_back({p, s, gu_p_row, gu_s_row, up_rows, moe.hidden, make_tag(ge.tid, in_g, 1)});
-          }
+          if (pool->readable(p, size_t(up_rows) * gu_p_row))
+            descs.push_back({p, gu_p_row, up_rows, moe.hidden, make_tag(ge.tid, in_g, 1)});
         }
         if (want_dn && dn_rows > 0) {
           const uint8_t* p = base + lo.dn_data_off + size_t(in_g) * lo.dn_data_stride;
-          const uint8_t* s = base + lo.dn_scales_off + size_t(in_g) * lo.dn_scales_stride;
-          if (pool->readable(p, size_t(dn_rows) * dn_p_row) && pool->readable(s, size_t(dn_rows) * dn_s_row)) {
-            descs.push_back({p, s, dn_p_row, dn_s_row, dn_rows, moe.inter, make_tag(ge.tid, in_g, 2)});
-          }
+          if (pool->readable(p, size_t(dn_rows) * dn_p_row))
+            descs.push_back({p, dn_p_row, dn_rows, moe.inter, make_tag(ge.tid, in_g, 2)});
         }
       }
     }

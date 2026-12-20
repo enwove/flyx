@@ -396,7 +396,7 @@ void blocks_init() {
 BlockLayout blocks_layout(int dtype) {
   switch (dtype) {
 #define X(F) \
-  case F::kDtype: return {F::kValues, F::kBytes, F::kStride, F::kScales};
+  case F::kDtype: return {F::kValues, F::kBytes, F::kStride, kScalesInBlock<F> ? 0 : F::kScales};
     FLYX_BLOCK_TYPES(X)
 #undef X
     default: return {0, 0, 0, 0};
@@ -469,7 +469,7 @@ void blocks_pack(int dtype, const uint8_t* file, size_t n, uint8_t* payload, uin
       std::memcpy(p, b + skip, kept);
       std::memset(p + kept, 0, size_t(l.stride) - kept);  // IQ3_S, Q3_K: 108 bytes in 112
     }
-    if (!scales) continue;
+    if (!scales || l.scales == 0) continue;
     uint16_t* s = scales + i * size_t(l.scales);
     if (head) {  // the block's head: its scales and their bits (kHeadInScales)
       std::memcpy(s, b + s0, 2 * size_t(l.scales));
@@ -510,6 +510,7 @@ void blocks_unpack(int dtype, const uint8_t* payload, const uint16_t* scales, si
     } else {
       std::memcpy(b + skip, p, size_t(std::min(l.stride, l.bytes - skip)));
     }
+    if (l.scales == 0) continue;  // the payload has them
     if (head) std::memcpy(b + s0, s, size_t(l.scales) * 2);
     else if (dtype == FLYX_DT_GGML_MXFP4) b[0] = s[0] < 128 ? uint8_t(s[0] == 64) : uint8_t((s[0] >> 7) + 1);
     else if (dtype != FLYX_DT_GGML_IQ1_M) {

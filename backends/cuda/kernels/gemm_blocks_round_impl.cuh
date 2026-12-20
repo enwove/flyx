@@ -135,8 +135,8 @@ struct RoundColumns {
 #pragma unroll
     for (int c = 0; c < C; ++c) {
       raw[i][c] = block_unit<F>(wn[c], dn[c], b, G);
-      d0[i][c] = dn[c][b * F::kScales];
-      d1[i][c] = F::kScales > 1 ? dn[c][b * F::kScales + 1] : 0u;
+      d0[i][c] = block_scales<F>(wn[c], dn[c], b)[0];
+      d1[i][c] = F::kScales > 1 ? block_scales<F>(wn[c], dn[c], b)[1] : 0u;
     }
   }
   // Columns n0 .. n0 + C - 1 of W [N][K] (units = K / 32), and each slot's first group of them on its way.
@@ -790,8 +790,8 @@ k_round_blocks_mma(Tables T, const int8_t* A, const float* dA, const float* sA, 
       for (int bi = 0; bi < BPW; ++bi) {
         const int b0 = (32 * j + 8 * wi) / GROUPS + bi, b = b0 < blocks ? b0 : blocks - 1;
         r[bi] = block_load<F>(wn, dn, size_t(b), t);
-        s[bi][0] = scale_of<F>(dn, size_t(b) * F::kScales);
-        s[bi][1] = F::kScales > 1 ? scale_of<F>(dn, size_t(b) * F::kScales + 1) : 0.f;
+        s[bi][0] = block_scale<F>(wn, dn, size_t(b), 0);
+        s[bi][1] = F::kScales > 1 ? block_scale<F>(wn, dn, size_t(b), 1) : 0.f;
       }
     };
     float acc[8][E];
@@ -924,8 +924,8 @@ k_round_blocks_cols(Tables T, const int8_t* A, const float* dA, const float* sA,
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           r[bi][h] = block_load<F>(wn[h], dn[h], size_t(b), t);
-          s[bi][h][0] = scale_of<F>(dn[h], size_t(b) * F::kScales);
-          s[bi][h][1] = F::kScales > 1 ? scale_of<F>(dn[h], size_t(b) * F::kScales + 1) : 0.f;
+          s[bi][h][0] = block_scale<F>(wn[h], dn[h], size_t(b), 0);
+          s[bi][h][1] = F::kScales > 1 ? block_scale<F>(wn[h], dn[h], size_t(b), 1) : 0.f;
         }
       }
     };
@@ -1184,8 +1184,8 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
       for (int bi = 0; bi < BPW; ++bi) {
         const int b0 = (32 * j + 8 * q) / GROUPS + bi, b = b0 < blocks ? b0 : blocks - 1;
         r[h][bi] = block_load<F>(wn, dn, size_t(b), t);
-        s[h][bi][0] = scale_of<F>(dn, size_t(b) * F::kScales);
-        s[h][bi][1] = F::kScales > 1 ? scale_of<F>(dn, size_t(b) * F::kScales + 1) : 0.f;
+        s[h][bi][0] = block_scale<F>(wn, dn, size_t(b), 0);
+        s[h][bi][1] = F::kScales > 1 ? block_scale<F>(wn, dn, size_t(b), 1) : 0.f;
       }
     }
   };
@@ -1622,7 +1622,7 @@ struct WarpsType<FIQ4_XS> {
 };
 // Q4_K and Q5_K (FIVE: the fifth code bits): the nibbles of the group pair c (low: group 2 c) at QS + 32 c, a lane's
 // 8 bytes of each pair it needs; Q5_K's fifth bits (bit G of byte j: value j of group G) at 16, a lane's 8 bytes; the
-// scales and minimums packed in the block's first 16 bytes; d and dmin in the scales plane.
+// block's first 16 bytes: d, dmin and the packed scales and minimums.
 template <class F, bool FIVE, int QS>
 struct WarpsTypeK4 {
   static constexpr bool kTakes = true, kRows8t = true, kUsesLocal = false;
@@ -1632,8 +1632,9 @@ struct WarpsTypeK4 {
     float d0, d1;
   };
   template <int Q>
-  static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t* D, size_t at, int G0, int t) {
+  static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t*, size_t at, int G0, int t) {
     static_assert(Q % 4 == 0, "the K types: whole halves of a block a warp");
+    static_assert(kScalesInBlock<F> && F::kS0 == 0 && F::kS1 == 2, "d and dmin lead the block");
     Raw<Q> r;
     const uint8_t* p = W + at * F::kStride;
     uint32_t head[4];
@@ -1646,7 +1647,7 @@ struct WarpsTypeK4 {
     }
     if constexpr (FIVE) put(r.high, ld64(p + 16 + 8 * t));
     else r.high[0] = r.high[1] = 0u;
-    r.d0 = scale_at(D, at * F::kScales), r.d1 = scale_at(D, at * F::kScales + 1);
+    r.d0 = half_of(head[0] & 0xFFFFu), r.d1 = half_of(head[0] >> 16);
     return r;
   }
   template <int Q, class L>
@@ -2319,8 +2320,8 @@ bool launch_round_split_as(const BlockMat& W, int K, float* y, int ldy, int rows
     const int per_set = balanced_grid(ceil_div(N, TW), NW, std::max(1, resident / kSplitSets));
     launch_dependent_smem(k_round_blocks_split<F, R, NW, BIG, COLS, SLOTS_P>, dim3(per_set * kSplitSets), dim3(32 * NW), lay.bytes, L,
                           block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data + size_t(n0) * blocks * F::kStride,
-                          W.scales + size_t(n0) * blocks * F::kScales, N, K, y + n0, ldy, rows, int(accumulate),
-                          sc.round_parts, sc.round_count, stage_flags, NoRuns{});
+                          kScalesInBlock<F> ? nullptr : W.scales + size_t(n0) * blocks * F::kScales, N, K, y + n0,
+                          ldy, rows, int(accumulate), sc.round_parts, sc.round_count, stage_flags, NoRuns{});
   }
   return true;
 }

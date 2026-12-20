@@ -457,15 +457,6 @@ struct MoeColdShape {
   size_t visit_raw_bytes() const { return size_t(experts) * (gu_expert_raw_bytes() + dn_expert_raw_bytes()); }
 };
 
-std::vector<uint8_t> extract_q4k_scales(const std::vector<uint8_t>& raw_payload) {
-  const size_t n_blocks = raw_payload.size() / sizeof(ops::ggml::block_q4_K);
-  std::vector<uint8_t> scales(n_blocks * 4);
-  for (size_t b = 0; b < n_blocks; ++b) {
-    std::memcpy(scales.data() + b * 4, raw_payload.data() + b * sizeof(ops::ggml::block_q4_K), 4);
-  }
-  return scales;
-}
-
 void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thread_counts,
                             const std::vector<int>& m_list, int trials) {
   std::printf("\n==========================================================================================\n");
@@ -481,20 +472,16 @@ void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thre
               double(n_copies) * double(sh.visit_raw_bytes()) / 1e6);
 
   struct ExpertCopy {
-    std::vector<std::vector<uint8_t>> gu_p, gu_s, dn_p, dn_s;
+    std::vector<std::vector<uint8_t>> gu_p, dn_p;
   };
   std::vector<ExpertCopy> copies(static_cast<size_t>(n_copies));
   for (int c = 0; c < n_copies; ++c) {
     auto& cp = copies[size_t(c)];
     cp.gu_p.resize(size_t(sh.experts));
-    cp.gu_s.resize(size_t(sh.experts));
     cp.dn_p.resize(size_t(sh.experts));
-    cp.dn_s.resize(size_t(sh.experts));
     for (int e = 0; e < sh.experts; ++e) {
       cp.gu_p[size_t(e)] = make_q4k_weights(sh.gu_n(), sh.gu_k(), 1000u + uint32_t(c * 32 + e));
-      cp.gu_s[size_t(e)] = extract_q4k_scales(cp.gu_p[size_t(e)]);
       cp.dn_p[size_t(e)] = make_q4k_weights(sh.dn_n(), sh.dn_k(), 5000u + uint32_t(c * 32 + e));
-      cp.dn_s[size_t(e)] = extract_q4k_scales(cp.dn_p[size_t(e)]);
     }
   }
 
@@ -534,9 +521,7 @@ void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thre
       const auto& cp = copies[size_t(c)];
       for (int e = 0; e < sh.experts; ++e) {
         pool.register_readable_slab(cp.gu_p[size_t(e)].data(), cp.gu_p[size_t(e)].size());
-        pool.register_readable_slab(cp.gu_s[size_t(e)].data(), cp.gu_s[size_t(e)].size());
         pool.register_readable_slab(cp.dn_p[size_t(e)].data(), cp.dn_p[size_t(e)].size());
-        pool.register_readable_slab(cp.dn_s[size_t(e)].data(), cp.dn_s[size_t(e)].size());
       }
     }
     cuda::HybridScratchShape sc{};
@@ -554,17 +539,13 @@ void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thre
     std::vector<cuda::HybridPool::Q4KPanelDesc> panel_descs;
     panel_descs.reserve(size_t(n_copies) * size_t(sh.experts) * 2);
     const size_t gu_pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, sh.gu_k());
-    const size_t gu_sr = cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, sh.gu_k());
     const size_t dn_pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, sh.dn_k());
-    const size_t dn_sr = cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, sh.dn_k());
     for (int c = 0; c < n_copies; ++c) {
       const auto& cp = copies[size_t(c)];
       for (int e = 0; e < sh.experts; ++e) {
         const uint64_t base_tag = uint64_t(c) * 64ull + uint64_t(e) * 2ull + 1ull;
-        panel_descs.push_back(
-            {cp.gu_p[size_t(e)].data(), cp.gu_s[size_t(e)].data(), gu_pr, gu_sr, sh.gu_n(), sh.gu_k(), base_tag});
-        panel_descs.push_back(
-            {cp.dn_p[size_t(e)].data(), cp.dn_s[size_t(e)].data(), dn_pr, dn_sr, sh.dn_n(), sh.dn_k(), base_tag + 1});
+        panel_descs.push_back({cp.gu_p[size_t(e)].data(), gu_pr, sh.gu_n(), sh.gu_k(), base_tag});
+        panel_descs.push_back({cp.dn_p[size_t(e)].data(), dn_pr, sh.dn_n(), sh.dn_k(), base_tag + 1});
       }
     }
     const auto rep_t0 = std::chrono::steady_clock::now();
@@ -597,9 +578,7 @@ void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thre
         cuda::HybridJob& hj = box->job[e];
         hj = {};
         hj.payload = reinterpret_cast<uintptr_t>(cp.gu_p[size_t(e)].data());
-        hj.scales = reinterpret_cast<uintptr_t>(cp.gu_s[size_t(e)].data());
         hj.down_payload = reinterpret_cast<uintptr_t>(cp.dn_p[size_t(e)].data());
-        hj.down_scales = reinterpret_cast<uintptr_t>(cp.dn_s[size_t(e)].data());
         hj.gain = 1.f;
         hj.down_gain = 1.f;
         hj.rows = M;

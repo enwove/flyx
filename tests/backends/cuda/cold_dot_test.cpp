@@ -168,7 +168,7 @@ int main() {
                       cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q8_0, 256) == 256 &&
                       cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q8_0, 256) == 16 &&
                       cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, 256) == 144 &&
-                      cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, 256) == 4 &&
+                      cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, 256) == 0 &&
                       cuda::cold_row_payload_bytes(FLYX_DT_GGML_IQ3_XXS, 256) == 96 &&
                       cuda::cold_row_scale_bytes(FLYX_DT_GGML_IQ3_XXS, 256) == 2 &&
                       !cuda::cold_split_f32_input(FLYX_DT_GGML_Q8_0) &&
@@ -1153,8 +1153,7 @@ int main() {
             for (int b = 0; b < blocks; ++b) {
               const uint8_t* blk = data.data() + (size_t(w) * size_t(blocks) + size_t(b)) * size_t(bytes);
               if (dtype == FLYX_DT_GGML_Q4_K) {
-                std::memcpy(payload.data() + size_t(w) * p_row + size_t(b) * 144, blk, 144);
-                std::memcpy(scales.data() + size_t(w) * s_row + size_t(b) * 4, blk, 4);
+                std::memcpy(payload.data() + size_t(w) * p_row + size_t(b) * 144, blk, 144);  // d and dmin lead it
               } else {
                 const size_t p_blk = size_t(bytes) - 2;
                 std::memcpy(payload.data() + size_t(w) * p_row + size_t(b) * p_blk, blk + 2, p_blk);
@@ -1551,6 +1550,12 @@ int main() {
           const uint16_t h = uint16_t((rng() & 0x8000u) | (0x3000u + (rng() % 0x0c00u)));
           std::memcpy(scales.data() + i, &h, 2);
         }
+        if (dt == FLYX_DT_GGML_Q4_K)  // d and dmin lead each block
+          for (size_t i = 0; i < p_bytes; i += 144)
+            for (size_t at : {i, i + 2}) {
+              const uint16_t h = uint16_t((rng() & 0x8000u) | (0x3000u + (rng() % 0x0c00u)));
+              std::memcpy(payload.data() + at, &h, 2);
+            }
         reg_plane(payload.data(), p_bytes);
         reg_plane(scales.data(), s_bytes);
         return {payload.data(), scales.data()};
@@ -1921,7 +1926,6 @@ int main() {
           for (size_t pg = 0; pg < pages; ++pg) dst.set_readable(base, pg, true);
         };
         reg_on(p3, p, size_t(N) * cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, kW));
-        reg_on(p3, s, size_t(N) * cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, kW));
         cuda::HybridScratchShape shape;
         shape.max_K = kW;
         shape.need_q8 = true;
@@ -2153,23 +2157,18 @@ int main() {
         cuda::HybridPool lpool(4, fast_isa);
         constexpr int kK = 256, kN = 32, kR = 2;
         const size_t p_row = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, kK);
-        const size_t s_row = cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, kK);
         std::vector<uint8_t> q4_p(size_t(kN) * p_row, 0);
-        std::vector<uint8_t> q4_s(size_t(kN) * s_row, 0);
         for (size_t i = 0; i < q4_p.size(); ++i) q4_p[i] = uint8_t(rng() & 0xffu);
         for (int row = 0; row < kN; ++row) {
           const uint16_t hd = uint16_t(0x3400u + (rng() % 0x0600u));
           const uint16_t hmin = uint16_t(0x3000u + (rng() % 0x0400u));
           std::memcpy(q4_p.data() + size_t(row) * p_row, &hd, 2);
           std::memcpy(q4_p.data() + size_t(row) * p_row + 2, &hmin, 2);
-          std::memcpy(q4_s.data() + size_t(row) * s_row, &hd, 2);
-          std::memcpy(q4_s.data() + size_t(row) * s_row + 2, &hmin, 2);
         }
         lpool.register_readable_slab(q4_p.data(), q4_p.size());
-        lpool.register_readable_slab(q4_s.data(), q4_s.size());
-        const bool synced = lpool.sync_q4k_panels({{q4_p.data(), q4_s.data(), p_row, s_row, kN, kK, 42}});
+        const bool synced = lpool.sync_q4k_panels({{q4_p.data(), p_row, kN, kK, 42}});
         const cuda::Q4KPanelMatrix ref_panel =
-            cuda::repack_q4k_panels_split(q4_p.data(), p_row, q4_s.data(), s_row, kN, kK, nullptr);
+            cuda::repack_q4k_panels_strided(q4_p.data(), p_row, kN, kK, nullptr);
 
         auto alloc_box = [&](int k_w, int n_w) {
           cuda::HybridMailbox layout{};
@@ -2197,7 +2196,7 @@ int main() {
         std::vector<float> want_q4k(size_t(kR) * kN, 0.f);
         cuda::q4k_panel_project_cuda_exact(ref_panel, x_ptrs, out_rows, kR, 0.75f, want_q4k.data(), size_t(kN), 0, kN);
 
-        auto configure_q4k_visit = [&](cuda::HybridMailbox* mb, const uint8_t* p_ptr, const uint8_t* s_ptr) {
+        auto configure_q4k_visit = [&](cuda::HybridMailbox* mb, const uint8_t* p_ptr) {
           mb->dtype = FLYX_DT_GGML_Q4_K;
           mb->up_dtype = 0;
           mb->K = kK;
@@ -2213,7 +2212,6 @@ int main() {
           cuda::HybridJob& hj = mb->job[0];
           hj = {};
           hj.payload = reinterpret_cast<uintptr_t>(p_ptr);
-          hj.scales = reinterpret_cast<uintptr_t>(s_ptr);
           hj.gain = 0.75f;
           hj.rows = kR;
           for (int r = 0; r < kR; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
@@ -2221,7 +2219,7 @@ int main() {
 
         lpool.add(primary);
         lpool.wake();
-        configure_q4k_visit(primary, q4_p.data(), q4_s.data());
+        configure_q4k_visit(primary, q4_p.data());
 
         // (1) Verify single-lock multi-job validation rejects a visit with 1 job 1 byte past slab end.
         bool past_end_refused = false;
