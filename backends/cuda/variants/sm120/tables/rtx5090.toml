@@ -45,18 +45,20 @@ prefetch_experts = 6
 # ahead_blocks says; the counts in turns, the same answers), ms a round of 1, 2, 4 and 8 rows.
 ahead_blocks = 8
 # A wide round's packed GEMMs with 8-bit inputs take 32 rows a launch (the split kernel, which reads the weights once):
-# faster than 16 rows a launch by this table's rules at 24 to 48 rows on Inkling-2-Mini NVFP4's Q8_0 projections
-# (`cuda_bench group Q8_0 2304 6528:0,24:0,1024:1,1024:2 ROWS`, `cuda_bench round Q8_0 SHAPE ROWS`: the attention's
-# group, 6528x2304, 2304x3072 and the head 201024x2304 at 24, 32 and 48 rows, us; timed on an RTX PRO 6000, which runs
-# these rules: rtxpro6000.toml's blocks_round_wide).  A table's own key, which no table inherits and which the sm_120
-# GPUs that run this table as their architecture's do not take (16 rows a launch there).
+# faster here than 16 rows a launch on Inkling-2-Mini NVFP4's Q8_0 projections at 24, 32 and 48 rows.  us, 32 rows a
+# launch against 16: the attention's group 26.0 / 27.0 / 42.5 against 31.7 / 34.4 / 49.5 (`cuda_bench group Q8_0 2304
+# 6528:0,24:0,1024:1,1024:2 24,32,48`); 6528x2304 17.6 / 18.2 / 35.3 against 29.2 / 37.5 / 54.6, 2304x3072 10.3 / 10.8 /
+# 18.2 against 14.6 / 15.7 / 22.2, the head 201024x2304 433 / 436 / 755 against 616 / 631 / 946 (`cuda_bench round Q8_0
+# SHAPE ROWS`); RTX 5090 32 GB, driver 595.112.13, 575 W, the median of three runs.  A table's own key, which no table
+# inherits and which the sm_120 GPUs that run this table as their architecture's do not take (16 rows a launch there).
 blocks_round_wide = true
 # A wide round's relative attention gives a row and KV head as many blocks as three waves of the blocks the GPU runs
 # at once hold, 5 at least (rel_round_ctas): of 3 to 6, the count whose visits were the shortest in all over rounds of
-# 24 to 48 rows (`cuda_bench relround POSITION 12 200 L1C3,L1C4,L1C5,L1C6 all all 8`: 8 sequences, us a visit of a
-# sliding-window layer at position 500 and of a global layer at position 2000, binary16 and FP8 K/V; RTX 5090 32 GB,
-# driver 595.112.07, 600 W, the mean of two runs; the rule of a round of 16 rows beside it with
-# `FLYX_BENCH_TUNING=rtx5070`, this table's rules without the key).  A table's own value as well: the RTX 5090's alone.
+# 24, 32, 40 and 48 rows (`cuda_bench relround POSITION 12 200 L1C3,L1C4,L1C5,L1C6 all all`: us a visit of a
+# sliding-window layer and of a global layer at positions 500, 2000, 8000 and 37000, binary16 and FP8 K/V; RTX 5090
+# 32 GB, driver 595.112.13, 575 W, the mean of two runs; at positions 500 and 2000 the rule of a round of 16 rows
+# beside it, with `FLYX_BENCH_TUNING=rtx5070`: this table's rules without its own counts).  A table's own value as
+# well: the RTX 5090's alone.
 rel_round_wide_least = 5
 # A round's row takes its key tiles wholly beyond the bias extent on binary16 tensor cores from 128 of them
 # (k_rel_round_far): other bits than the float32 kernel's, so this GPU's alone, at the count docs/design/numerics.md

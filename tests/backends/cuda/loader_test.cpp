@@ -947,7 +947,7 @@ void tuning_ahead_blocks() {
               gemm_tuning_round_wide(gemm_tuning_named("h100sxm")) == 16 && gemm_tuning_round_wide(-1) == 16,
           "the tables' rows a launch of a wide round takes");
   // The least blocks a wide round's relative attention launch gives a row and KV head.
-  require(gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000")) == 4 &&
+  require(gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000")) == 5 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000ws")) == 0 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtx5090")) == 5 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtx5070")) == 0 &&
@@ -4841,7 +4841,7 @@ void tuning_table_counts() {
   // as its architecture's (every sm_120 GPU without a table runs the RTX 5090's: 16 rows a launch and the rule of a
   // round of 16 rows there, tuning_unlisted_device), nor past option round_wide; a table without the entries (the
   // Workstation Edition's, which inherits the Server Edition's rules) and no table: 16 rows a launch, no least blocks.
-  require(wide(taken("rtxpro6000", nullptr, 0)) == Wide{kRoundWideRows, 4} &&
+  require(wide(taken("rtxpro6000", nullptr, 0)) == Wide{kRoundWideRows, 5} &&
               wide(taken("rtxpro6000ws", nullptr, 0)) == Wide{16, 0} &&
               wide(taken("rtx5070", nullptr, 0)) == Wide{16, 0} && wide(taken("h100sxm", nullptr, 0)) == Wide{16, 0} &&
               wide(taken(nullptr, nullptr, 0)) == Wide{16, 0} &&
@@ -4857,8 +4857,8 @@ void tuning_table_counts() {
       Wide wide;
     };
     int checked = 0, held = 0;
-    for (const Settled& c : {Settled{"tuning=rtxpro6000", {kRoundWideRows, 4}},
-                             Settled{"tuning=rtxpro6000,round_wide=16", {16, 4}},
+    for (const Settled& c : {Settled{"tuning=rtxpro6000", {kRoundWideRows, 5}},
+                             Settled{"tuning=rtxpro6000,round_wide=16", {16, 5}},
                              Settled{"tuning=rtxpro6000ws", {16, 0}}, Settled{"tuning=rtx5090", {kRoundWideRows, 5}},
                              Settled{"tuning=defaults", {16, 0}}}) {
       BackendOptions o = resolved(c.text, {});

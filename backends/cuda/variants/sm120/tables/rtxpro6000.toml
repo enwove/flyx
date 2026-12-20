@@ -46,13 +46,11 @@ ahead_blocks = 8
 # 6528x2304 and the head 201024x2304, and Q4_K, IQ4_XS, Q6_K and IQ3_XXS at 32 rows of 12288x5120).
 blocks_round_wide = true
 # A wide round's relative attention gives a row and KV head as many blocks as three waves of the blocks the GPU runs
-# at once hold, 4 at least (rel_round_ctas).  Timed beside 4, 5 and 8 blocks a row and KV head with `cuda_bench
-# relround POSITION 12 100 L1C4,L1C5,L1C8 all KV 8` (8 sequences) against the same with
-# `FLYX_BENCH_TUNING=rtxpro6000ws` (a table that names none of this one's counts: the rule of a round of 16 rows, and
-# every key in float32 where the global layer's rows at 8000 and 37000 take far tiles on tensor cores here), us a visit
-# of a sliding-window layer and of a global layer at 24, 32, 40 and 48 rows, positions 500, 2000, 8000 and 37000,
-# binary16 and FP8 K/V.
-rel_round_wide_least = 4
+# at once hold, 5 at least (rel_round_ctas): of 3 to 6, the count whose visits were the shortest in all over rounds of
+# 24, 32, 40 and 48 rows (`cuda_bench relround POSITION 12 200 L1C3,L1C4,L1C5,L1C6 all all`: us a visit of a
+# sliding-window layer and of a global layer at positions 500, 2000, 8000 and 37000, binary16 and FP8 K/V; driver
+# 620.70.10, 600 W, the mean of two runs).
+rel_round_wide_least = 5
 # loop_control's gate kernel (kernels/inkling2.cu: loop_gate_outs) takes two outputs a block from 6 rows times
 # controllers and four from 18: the products from which those gave the shortest visit here.  Every block reads its
 # rows of the residual and of the loop message, so a launch's time goes with its blocks, and a block's with the
