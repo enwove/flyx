@@ -697,6 +697,15 @@ void own_entry(flyx_seq* s, char kind, int rows) {
   CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
   s->pending.push_back({kind, rows});
 }
+
+// Ahead of a launch of the sequence's own, which may write its logits (the head's, or what shares their memory): they
+// no longer hold the rows of the last round of several sequences it led (read_logits).
+void leave_lead(flyx_seq* s) {
+  if (!s->m->batch) return;
+  BatchRounds& B = *s->m->batch;
+  std::lock_guard<std::mutex> lock(B.mu);
+  if (B.last_lead == s) B.last_lead = nullptr;
+}
 }  // namespace
 
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample) {
@@ -744,6 +753,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   if (const int rc = refuse_unknown_state(s, "prefill")) return rc;
   return guarded([&] {
     check_idle(s, false, /*keep_late=*/true);  // also guarantees the staging buffer is free
+    leave_lead(s);
     late_before(s, n, false);  // a checkpoint's rings this pass's rows would reach, ahead of it
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
     if (sample) set_gen(s, sample);
@@ -2349,6 +2359,7 @@ static void zero_fresh_windows(flyx_seq* s) {
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
+    leave_lead(s);
     s->kept_state = true;  // the round writes rows from its position on, before read_result moves the position
     const int64_t est_round_end =
         int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(std::max(p->width + 1, 1));
@@ -2940,7 +2951,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       s->update_write_hi();
     }
     B.last_lead = lead;
-    B.last_lead_no = lead->seq_no;
     return 0;
   });
   if (rc == 0 || !out) return rc;
@@ -3009,8 +3019,8 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
 
 // Row `row` of the last round's head (bench/quality/kld.cpp).  A round the sequence ran with others (launch_batch)
 // scored every sequence's rows into its lead's logits: the sequence's rows are read from there, for as long as they
-// are that round's (no later round of several sequences, none of the lead's own); after that, and for a row beyond
-// the sequence's, an error.  A launch of the sequence's own since that round scored its head into its own logits
+// are that round's (no later round of several sequences, no launch of the lead's own: leave_lead); after that, and
+// for a row beyond the sequence's, an error.  A launch of the sequence's own since that round scored its head into its own logits
 // (own_entry), which are read as after any such launch.  A sequence whose state a failed round left unknown
 // (unread_dropped) reads no row before a rewind, a restore or a snapshot load recovers it: its buffers, or its last
 // round's lead's, may hold rows of the round that is in no sequence's accounts.
@@ -3027,8 +3037,8 @@ int read_logits(flyx_seq* s, int32_t row, float* out) {
       BatchRounds& B = *s->m->batch;
       lock = std::unique_lock<std::mutex>(B.mu);
       if (row >= s->shared_rows) return fail("logits: a row beyond the sequence's rows of its last round");
-      if (B.launched != s->shared_round || !B.last_lead || B.last_lead->seq_no != B.last_lead_no)
-        return fail("logits: a later round took the rows of the round the sequence ran with other sequences");
+      if (B.launched != s->shared_round || !B.last_lead)
+        return fail("logits: a later launch took the rows of the round the sequence ran with other sequences");
       rows = B.last_lead->logits + size_t(s->shared_first) * s->m->vocab;
     }
     CK(cudaMemcpy(out, rows + size_t(row) * s->m->vocab, sizeof(float) * size_t(s->m->vocab),
@@ -4050,6 +4060,7 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
       }
     }
     if (!hb) return 1;
+    leave_lead(s);
     set_gen(s, sample);
     RowView rv = rows_of(s, nullptr);
     CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));

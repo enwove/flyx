@@ -455,6 +455,8 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
 // the same rounds, the head replayed at its prompt's end, which a checkpoint taken there restores (the ABI's
 // replay_head).  The row it then reads (the ABI's logits) is that launch's, the bits its twin reads, which ran the
 // same rounds alone: not a row of the round it shared, which the lead's buffers still hold, and no refusal either.
+// Last, a round together and a prompt pass of its lead's that chooses no token: it makes no ring entry, and its
+// kernels may still write where the round's logits are, so no sequence reads its row of the round any longer.
 // Returns the rounds launched together.
 inline int own_head_after_shared(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::string& what,
                                  int rounds = 3) {
@@ -472,7 +474,7 @@ inline int own_head_after_shared(Engine* e, const std::vector<std::vector<int32_
     int position = 0, end = 0;     // the tokens in its state, and at its prompt's end
     int32_t next = 0, first = 0;   // its next input, and the one its prompt's end chose
   };
-  int launched = 0, entries = 0, same_entries = 0, heads = 0, same_heads = 0, refused = 0;
+  int launched = 0, entries = 0, same_entries = 0, heads = 0, same_heads = 0, refused = 0, stale = 0;
   for (const bool replay : {false, true}) {
     if (replay && !api->replay_head) continue;
     std::vector<Seq> alone(n), together(n);
@@ -543,6 +545,17 @@ inline int own_head_after_shared(Engine* e, const std::vector<std::vector<int32_
       same_heads += read && same_entry(chosen[0], chosen[1]) &&
                     std::memcmp(la.data(), lb.data(), vocab * sizeof(float)) == 0;
     }
+    if (!replay) {
+      const DecodeHome home(e, sessions.data(), n, what);
+      must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "the last launch_batch");
+      ++launched;
+      flyx_round_result last{};
+      for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &last) == 0, "the last round's entry");
+      const int32_t more[4] = {11, 47, 83, 119};
+      must(api->prefill(e->prefill_plan(), seqs[lead], more, 4, nullptr) == 0, "the lead's prompt pass");
+      std::vector<float> row(vocab);
+      for (size_t i = 0; i < n; ++i) stale += api->logits(seqs[i], 0, row.data()) == 0;
+    }
   }
   check(entries > 0 && same_entries == entries,
         what + ": each sequence gets what it gets alone (" + std::to_string(same_entries) + " of " +
@@ -552,6 +565,8 @@ inline int own_head_after_shared(Engine* e, const std::vector<std::vector<int32_
                "end, a sequence reads that launch's logits, the bits of the same sequence alone (" +
             std::to_string(same_heads) + " of " + std::to_string(heads) + ", " + std::to_string(refused) +
             " refused)");
+  check(stale == 0, what + ": after a prompt pass of the round's lead that chooses no token, no sequence reads its "
+                           "rows of the round (" + std::to_string(stale) + " did)");
   return launched;
 }
 

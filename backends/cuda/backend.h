@@ -798,10 +798,9 @@ struct BatchRounds {
   // come (abreast).
   std::vector<SideStream> seq_sides;
   cudaEvent_t done = nullptr;  // the last batch round: the sequences' streams wait for it
-  // The last batch round's lead sequence, whose logits hold the head's rows of all its sequences, and the lead's
-  // seq_no after it: the rows are that round's until the lead launches again (read_logits).  Null: none, or freed.
+  // The last batch round's lead sequence, whose logits hold the head's rows of all its sequences (read_logits).  Null:
+  // none, freed, or it launched on its own since (leave_lead).
   flyx_seq* last_lead = nullptr;
-  unsigned long long last_lead_no = 0;
   std::map<BatchKey, CachedGraph> graphs;
   std::map<BatchKey, uint32_t> hits;  // launches seen before graph capture
   bool graphs_ok = true;
