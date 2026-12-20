@@ -39,7 +39,13 @@ struct Budget {
   uint64_t session_host_mapped = 0;
 };
 
-uint64_t device_reserve(uint64_t total_vram, bool gpu_paged);
+// The automatic reserve (--vram-reserve auto): a fortieth of the device's memory, at least 384 MiB.  On WDDM memory
+// (wddm_device_memory: gpu_paged, or a live allocator floor) it has no ceiling and under WSL2 is at least 832 MiB; on
+// a Linux GPU (neither) at most 1 GiB, which every card of 40 GiB or more keeps.  `live_floor`: the backend's floor
+// (flyx_memory_info::reserve_floor, the probe's flyx_device_info one), 0 where it reports none.
+uint64_t device_reserve(uint64_t total_vram, bool gpu_paged, uint64_t live_floor = 0);
+// The reserve kept: --vram-reserve's bytes (override_bytes >= 0) or device_reserve's, and at least min_floor, the
+// backend's live floor (which device_reserve reads too, as the mark of native WDDM memory).
 uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes,
                                   uint64_t min_floor = 0);
 // Device bytes a new allocation may take now: free memory less the live reserve. Negative where the reserve exceeds

@@ -15,15 +15,22 @@ namespace {
 constexpr uint64_t kWddmMallocFloor = 768ull << 20;
 constexpr uint64_t kPagedReserve = kWddmMallocFloor + (64ull << 20);
 constexpr uint64_t kPrefillRemapPad = 128ull << 20;
+constexpr uint64_t kReserveLeast = 384ull << 20;
+// Off WDDM memory the device's share stops here: what the reserve absorbs on a Linux GPU (the driver's and the
+// runtime's allocations past the ledger: graphs, module loads, pool rounding) does not grow with the card, so a fortieth
+// of 80 to 192 GB (2 to 4.8 GB) kept that much of the card from every session.  1 GiB is the share of a 40 GiB card.
+constexpr uint64_t kUnpagedReserveMost = 1ull << 30;
 }  // namespace
 
-uint64_t device_reserve(uint64_t total_vram, bool gpu_paged) {
-  const uint64_t base = std::max<uint64_t>(384ull << 20, total_vram / 40);
-  return gpu_paged ? std::max(base, kPagedReserve) : base;
+uint64_t device_reserve(uint64_t total_vram, bool gpu_paged, uint64_t live_floor) {
+  const uint64_t share = std::max<uint64_t>(kReserveLeast, total_vram / 40);
+  if (!wddm_device_memory(gpu_paged, live_floor)) return std::min(share, kUnpagedReserveMost);
+  return gpu_paged ? std::max(share, kPagedReserve) : share;
 }
 
 uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes, uint64_t min_floor) {
-  const uint64_t wanted = override_bytes >= 0 ? uint64_t(override_bytes) : device_reserve(total_vram, gpu_paged);
+  const uint64_t wanted =
+      override_bytes >= 0 ? uint64_t(override_bytes) : device_reserve(total_vram, gpu_paged, min_floor);
   return std::max(wanted, min_floor);
 }
 
