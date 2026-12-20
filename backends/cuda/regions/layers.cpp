@@ -314,16 +314,6 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
   mlp_body_impl(x, f, R, h, proj, ld_proj, act, ld_act, L, fused, add16, branch, pli, ld_pli, false, nullptr, false);
 }
 
-// Whether a round of R rows is a wide round's (more than FLYX_MAX_ROWS rows of a round: one sequence's given rows)
-// whose fused layers' kernels take them: the boundaries, the norms, the attention's kernels and the producers in 8
-// bits run a row a block for any number of rows, and the GEMMs on rows in 8 bits take them a part a launch
-// (round_parts).  What a round of 16 rows or fewer has beside that stays at 16 rows: the skinny GEMMs' three bf16
-// parts, the rows staged once for a projection and its companion outside a group, the side stream's projections,
-// the expert guess.
-static bool wide_round_rows(const Pass& ps, int R) {
-  return ps.round && R > FLYX_MAX_ROWS && R <= FLYX_MAX_WIDE_ROWS && ps.v.L.round_rows && ps.v.L.scratch;
-}
-
 // Whether a fused producer may stage 1..16 rows directly into L.scratch (q8 or the three planes, Scratch::plane) for
 // gemm_presplit: safe in both short prefill passes and 1..FLYX_MAX_ROWS rounds (L.round_rows only alters wide rounds,
 // of more than 16 rows; L.scratch->q8 and the planes are dedicated per-launch staging buffers never overwritten by
@@ -2561,10 +2551,6 @@ static void add_round(L2Ranges& r, const Lin& w, size_t n) {
 }
 
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
-  // (a round of more than FLYX_MAX_ROWS rows that is no wide round's of the launch's scratch: the generic layer.  An
-  // adapted layer's wide rounds are lowered to it: plan.cpp fused_takes_wide)
-  if (fused && ps.round && ps.rows > FLYX_MAX_ROWS && !wide_round_rows(ps, ps.rows))
-    return rel_attn_layer(ps, a, false);
   // Its adapters (ABI 92) on the float32 rows each linear reads, which the generic layer's GEMMs read too: its
   // projections unfused.  Its sublayer boundaries stay fused (shortconv_res_mix_norm, bit for bit the generic steps;
   // o's adapter adds to post_raw before the next boundary reads it), and with them the next MoE's expert guess.
@@ -2692,12 +2678,17 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
 
+  // A wide round's rows (more than FLYX_MAX_ROWS rows of a round: one sequence's given rows): the fused layer's
+  // boundaries, norms, attention kernels and producers in 8 bits run a row a block for any number of rows, and its
+  // GEMMs on rows in 8 bits take them a part a launch (round_parts).  What a round of 16 rows or fewer has beside
+  // that stays at 16 rows: the skinny GEMMs' three bf16 parts, the rows staged once for a projection and its
+  // companion outside a group, the side stream's projections, the expert guess.
+  const bool wide = ps.round && R > FLYX_MAX_ROWS;
   // A fused round's producers write a projection's input as its GEMM reads it, in the launch that computes it; the
   // generic layer stages it from float32 rows in a launch of its own for each reader.  A wide round's rows too
-  // (wide_round_rows), in 8 bits alone.
-  const bool wide = wide_round_rows(ps, R);
-  const bool round_q8 = fused && ps.round && (R <= FLYX_MAX_ROWS || wide);
-  const bool boundary_round = fused_boundary && ps.round && (R <= FLYX_MAX_ROWS || wide);
+  // (wide), in 8 bits alone.
+  const bool round_q8 = fused && ps.round;
+  const bool boundary_round = fused_boundary && ps.round;
   bool q_staged = false;
   bool q_normed = false;
   const float* in_raw[3] = {rv.b.x, rv.b.x, rv.b.x};
@@ -2706,7 +2697,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // else q's, k's and v's own) and one launch computes every projection on them (gemm_group).  An input's 8-bit rows
   // are those each projection's own staging makes of it, a projection's output its own GEMM's: the same bits.
   const bool same_in_norm = same_norm(a.q_norm_in, a.k_norm_in) && same_norm(a.q_norm_in, a.v_norm_in);
-  const bool grouped = round_q8 && ko.attn_group && a.in_group && H % 32 == 0 && a.conv <= 64 && L.scratch &&
+  const bool grouped = round_q8 && ko.attn_group && a.in_group && H % 32 == 0 && L.scratch &&
                        size_t(kRoundGroupInputs) * R * H <= L.scratch->q8_round_cap;
   bool group_staged = false;
   // The projections' weights asked of L2 from here: the kernels before the group's launch (the boundary's, the loop
@@ -2917,8 +2908,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // K and V weights in 8 bits only: their norms then write the side scratch's q8 rows, never the bf16 split rows
   // the q path's GEMMs share (rmsnorm_split of other weights writes the scratch's planes).
   const bool kv_beside = ko.side_kv && ps.round && is_swa && fused && H % 64 == 0 && round_q8 && !wide &&
-                         a.conv <= 64 && a.w_k.q8_inputs() && a.w_v.q8_inputs() && !grouped &&
-                         !kv_shares_q && L.side && L.side->st && ko.side_stream && !q_normed;
+                         a.w_k.q8_inputs() && a.w_v.q8_inputs() && !grouped && !kv_shares_q && L.side &&
+                         L.side->st && ko.side_stream && !q_normed;
   if (kv_beside) {
     // The side's 8-bit rows in the GLU's buffers (Launch::glu), which no attention block uses: the q path's
     // rows stay in q8 while the K and V norms write theirs.
@@ -2950,7 +2941,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       rmsnorm_q8_inputs(in, kRoundGroupInputs, R, H, L);
     }
     // The outputs where the block's kernels read them: q|gate|rel, the sink, K and V before their ShortConv (which
-    // rel_attn_prep runs: a.conv <= 64) and a global block's dynamic taps, K's then V's.
+    // rel_attn_prep runs) and a global block's dynamic taps, K's then V's.
     const int k_in = inputs == 1 ? 0 : 1, v_in = inputs == 1 ? 0 : 2, taps = nkv * a.conv;
     RoundGroupRun runs[kRoundGroupRuns];
     int n = 0;
@@ -2995,7 +2986,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                        a.w_k.q8_inputs() && a.w_v.q8_inputs();
   // In fused rounds (next_sel != kSlotCur), write raw K/V directly into rv.b.kv_conv and run both K & V ShortConvs
   // inside rel_attn_prep (eliminating 2 shortconv_pass launches + DRAM round-trips per layer).
-  const bool fuse_kv_sc = round_q8 && kv_conv_in_prep(a);
+  const bool fuse_kv_sc = round_q8;
   const bool fast_sc = !ps.round && fused && ko.prefill_proj_fuse;
   auto project_kv = [&](const float* x, const Norm& n, const Lin& w, const Lin& taps, const float* conv, int offset,
                         float* dyn_dst, int lin) {
@@ -3004,8 +2995,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     if (reuse_q) {
       gemm_presplit(w, kv_dim, H, raw_dst, kv_dim, R, false, L);
     } else if (is_swa) {
-      norm_project(x, rv.b.h, raw_dst, kv_dim, R, n, w, kv_dim, H, L,
-                   fused && H % 64 == 0 && (R <= FLYX_MAX_ROWS || !ps.round || (wide && w.q8_inputs())));
+      norm_project(x, rv.b.h, raw_dst, kv_dim, R, n, w, kv_dim, H, L, fused && H % 64 == 0 && (!wide || w.q8_inputs()));
     } else {
       dyn = dyn_dst;
       project_pair(x, n, w, kv_dim, raw_dst, kv_dim, taps, nkv * a.conv, dyn);
@@ -3059,8 +3049,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   const int swa_span = kb.swa_ring ? std::max(1, kb.ring - a.window) : R;
   const bool chunk_swa = !ps.round && kb.swa_ring && R > swa_span && !fuse_kv_sc && !use_stage && !kb.vk &&
                          !ps.reads_copy(kb) && !q8_out;
-  bool split = !chunk_swa && fused && !wide && !a.w_o.q8_inputs() && q_dim % 64 == 0 &&
-               (R <= FLYX_MAX_ROWS || !ps.round);
+  bool split = !chunk_swa && fused && !wide && !a.w_o.q8_inputs() && q_dim % 64 == 0;
   // Option attn_out_q8 (prompt passes): the flash kernel writes those 8-bit rows as well (not across prefill windows
   // or sliding-window sub-chunks, whose float32 rows the out projection quantizes to the same bits).
   bool q8_flash = false;

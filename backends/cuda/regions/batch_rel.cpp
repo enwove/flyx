@@ -51,17 +51,15 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
   const flyx_bmodel* m = bp->seq[0].s->m;
   // What the round's launches refuse of one of its sequences is refused here, ahead of the round (launch_batch calls
   // this before anything of the round is launched, so the batch is refused whole): a sequence without its parameters
-  // or without a window of a ShortConv state, one whose round writes the window it reads (the launches read
-  // kSlotCur), and states laid out differently (shortconv_pass_seqs, shortconv_res_mix_norm_seqs,
-  // rel_attn_prep_seqs, whose launches take the strides and channels from the first sequence).  The launches' other
-  // refusals are of the model's blocks, the same for any sequences.
+  // or without a window of a ShortConv state, and states laid out differently (shortconv_pass_seqs,
+  // shortconv_res_mix_norm_seqs, rel_attn_prep_seqs, whose launches take the strides and channels from the first
+  // sequence).  The launches' other refusals are of the model's blocks, the same for any sequences.
   for (size_t state = 0; state < m->states.sconv.size(); ++state) {
     const RoundConv c0 = round_conv(bp->seq[0], int(state));
     for (const Pass& q : bp->seq) {
       const RoundConv c = round_conv(q, int(state));
-      if (!q.s->P || !c.win || c.next_sel == kSlotCur)
-        throw std::logic_error("seq_tables: a sequence without its parameters or a ShortConv window, or one that "
-                               "writes the window it reads");
+      if (!q.s->P || !c.win)
+        throw std::logic_error("seq_tables: a sequence without its parameters or a ShortConv window");
       if (c.w_stride != c0.w_stride || c.r_stride != c0.r_stride || c.channels != c0.channels)
         throw std::logic_error("seq_tables: sequences whose ShortConv state is laid out differently");
     }
@@ -466,22 +464,17 @@ void rel_accept(SharedRows& sr) {
 // The sequences' commits in one launch (shortconv_fold_seqs for the sequences that drafted: a plain round wrote its
 // windows in the pass), each sequence's windows what its own node gives them (commit; the rounds rel_round_target
 // admits have no gated delta net, whose state it folds too).  False, and each sequence commits by its own plan's
-// node: no ShortConv layers, or ones not laid out alike, in a sequence and from one to the next.
+// node: ShortConv states not laid out alike (sconv_alike: the fold takes the first state's strides, channels and
+// taps for every state; every sequence's states are laid out as the first sequence's, seq_tables).
 bool rel_commit(SharedRows& sr) {
   const BatchPass& bp = sr.bp;
   const flyx_seq* s0 = bp.seq[0].s;
-  if (s0->sconv.empty()) return false;
+  if (!s0->sconv_alike) return false;
   const ShortConvBuf& f = s0->sconv[0];
-  for (const Pass& q : bp.seq) {
-    const flyx_seq* s = q.s;
-    if (!s->sconv_alike || s->sconv.size() != s0->sconv.size() || s->sconv[0].w_stride != f.w_stride ||
-        s->sconv[0].r_stride != f.r_stride || s->sconv[0].channels != f.channels || s->sconv[0].conv != f.conv)
-      return false;
-  }
   // Each sequence's sconv_layers holds its windows' addresses between passes (sync_paged_kv_pointers), not the ones a
   // paged prefill pass binds for its steps: this fold reads it in a decode round with no such pass in flight, as
   // commit checks for a sequence's own fold.
-  if (!sr.all.round || (s0->m->paged && s0->m->paged->executor().in_pass())) {
+  if (s0->m->paged && s0->m->paged->executor().in_pass()) {
     throw std::logic_error("shortconv_fold_seqs (rel_commit): sconv_layers must never be read during a paged prefill "
                            "pass");
   }
@@ -567,10 +560,10 @@ bool rel_model(const flyx_bmodel* m) {
 
 // Whether a round's rows on these tables launch every kernel on a sequence's own state once for all the sequences:
 // the conditions under which rel_attn_layer and moe_layer take those launches.  Their fused layers do (the generic
-// ones launch a sequence at a time), where a relative attention block runs its K and V ShortConv in its prep
-// (kv_conv_in_prep) and leaves its post-ShortConv to the next boundary's kernel (post_conv_pends), as an MoE block
-// with one does; its caches are ones its launches take together (rel_seqs_kernels: one kind of them), in a table
-// rel_attention_seqs takes (rel_attention_seqs_takes).
+// ones launch a sequence at a time), where a relative attention block runs its K and V ShortConv in its prep and
+// leaves its post-ShortConv to the next boundary's kernel (post_conv_pends), as an MoE block with one does; its
+// caches are ones its launches take together (rel_seqs_kernels: one kind of them), in a table rel_attention_seqs
+// takes (rel_attention_seqs_takes).
 bool rel_one_launch(const BatchPass& bp) {
   const flyx_plan* p = bp.seq[0].p;
   const flyx_bmodel* m = bp.seq[0].s->m;
@@ -586,7 +579,7 @@ bool rel_one_launch(const BatchPass& bp) {
     }
     const auto* a = std::get_if<RelAttnBlock>(b);
     if (!a) continue;
-    if (!fused || !kv_conv_in_prep(*a) || !a->post_conv || !post_conv_pends(bp.v.b, a->hidden)) return false;
+    if (!fused || !a->post_conv || !post_conv_pends(bp.v.b, a->hidden)) return false;
     if (!rel_attention_seqs_takes(table_of(bp.seqs, a->sconv), bp.rows, a->nh, a->nkv, a->hd, a->d_rel,
                                   a->rel_extent, a->window, kRoundSplits, bp.v.L))
       return false;

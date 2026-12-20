@@ -959,7 +959,6 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   cudaStreamIsCapturing(s->st, &cs);
   const bool prof = s->profile && cs == cudaStreamCaptureStatusNone && begin == 0;
   const size_t nn = end - begin;
-  auto skipped = [&](size_t i) { return skipped_node(ps, i); };
   // The pass's steps, planned once for its nodes (a round runs in none) and admitted against the matching plan's before
   // any of the pass's work -- its stagings, a QSA flush, the scope's tail preload and first pulls, a kernel: a refusal
   // starts nothing (PagedPassScope::admit).
@@ -972,7 +971,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
                             paged::PagedPassScope::matching_plan_chunk(s->m, ps.rows, 0, /*layer_major=*/false,
                                                                        /*active=*/true, /*aligned_slices=*/true));
     std::vector<char> skips(end - begin, 0);
-    for (size_t i = begin; i < end; ++i) skips[i - begin] = skipped(i);
+    for (size_t i = begin; i < end; ++i) skips[i - begin] = skipped_node(ps, i);
     steps = pass_prefill_steps(ps, begin, end, skips, taps);
     opens.assign(steps.needs.size(), 1);
     for (size_t k = 0; k < steps.idle.size(); ++k)
@@ -1020,7 +1019,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
         staged.push_back({kv_idx, true, dma_end, 0, -1, c, copy_items++ % s->copy_ring});
   };
   for (size_t i = begin; i < end; ++i) {
-    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped(i)) continue;
+    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped_node(ps, i)) continue;
     if (const auto* a = std::get_if<AttnBlock>(ps.p->block[i])) stage_kv(a->kv);
     else if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) stage_kv(r->kv);
   }
@@ -1029,7 +1028,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   std::vector<int> qsa_staged;
   if (!ps.round && !s->qsa_layers.empty() && s->m->qsa_stage_ready() && ps.rows > FLYX_MAX_ROWS) {
     for (size_t i = begin; i < end; ++i) {
-      if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped(i)) continue;
+      if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped_node(ps, i)) continue;
       const auto* a = std::get_if<AttnBlock>(ps.p->block[i]);
       if (!a || a->index_state < 0 || a->kv < 0) continue;
       const KvBuf& kb = s->kv[size_t(a->kv)];
@@ -1109,7 +1108,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
       }
     }
     const bool closes_step = sp && begin + sp->end == i + 1 && step_open;
-    if (skipped(i)) {  // after the audit's edges: a visit begins and ends at its nodes, run or not
+    if (skipped_node(ps, i)) {  // after the audit's edges: a visit begins and ends at its nodes, run or not
       skipped_any = true;
       if (closes_step) close_step();
       if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
