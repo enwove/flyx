@@ -439,6 +439,11 @@ target_sources(tune_files_test PRIVATE ${CMAKE_SOURCE_DIR}/bench/microbench/tune
 flyx_register_test(tune_files tune_files_test)
 flyx_add_unit_test(scratch_cover_test bench/scratch_cover_test.cpp)
 flyx_register_test(scratch_cover scratch_cover_test)
+# llama.cpp's KL base file (bench/quality/llama_kld_base.h) on files the test writes in its layout: the header, the
+# tokens, every record within half a code, one position's comparison, and the files refused rather than misread.
+flyx_add_unit_test(llama_kld_base_test bench/quality/llama_kld_base_test.cpp)
+target_sources(llama_kld_base_test PRIVATE ${CMAKE_SOURCE_DIR}/bench/quality/llama_kld_base.cpp)
+flyx_register_test(llama_kld_base llama_kld_base_test)
 flyx_add_unit_test(paged_group_offsets_test backends/cuda/paged_group_offsets_test.cpp)
 flyx_register_test(paged_group_offsets paged_group_offsets_test)
 flyx_add_unit_test(expert_destination_test backends/cuda/expert_destination_test.cpp)
@@ -959,6 +964,12 @@ flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_t
 # ancestors, memory.high, v1) included, and the --ram-reserve that leaves fit half of a RAM size.
 flyx_add_py_test(bench_inputs ${CMAKE_SOURCE_DIR}/tests/bench/inputs_test.py LABELS tools smoke)
 flyx_add_py_test(host_ram ${CMAKE_SOURCE_DIR}/tests/bench/tiers/host_ram_test.py)
+# kld --ref-llama-cpp on the tiny model (cpu_ref): kld --save's distributions written in llama.cpp's KL base layout give
+# back the 16-bit codes' rounding alone (each chunk read from the bos at llama.cpp's positions); a first token not
+# special or records a position late do not; another vocabulary, a file cut short and the flags its file replaces
+# refused.
+flyx_add_py_test(kld_llama_cpp ${CMAKE_SOURCE_DIR}/tests/bench/quality/kld_llama_cpp_test.py
+                 ARGS $<TARGET_FILE:kld> ${ASSETS}/tiny.flyx FIXTURES assets)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
