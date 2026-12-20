@@ -89,7 +89,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
                     : "an FP8 KV cache needs head dim 256 or less with 1, 2 or 4 query heads per KV head, 6 at head "
-                      "dim 128 or 256, or 8 at head dim 64, 128 or 256 (binary16 K/V: --kv 16)");
+                      "dim 128 or 256, 8 at head dim 64, 128 or 256, or 16 at head dim 128 (binary16 K/V: --kv 16)");
   } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
     if (!attention_head_dim(r->hd) || r->nkv < 1 || r->nh % r->nkv || r->d_rel < 1 || r->conv < 2 || r->conv > 64)
       return no("rel_attn dimensions outside what the CUDA kernels take (head dim 32, 64, 128 or 256, conv 2..64)");
@@ -193,10 +193,11 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (vf->hidden % 8 || vf->inter % 8)
       return no("vit_mlp dimensions must be multiples of 8");
   } else if (const auto* vm = std::get_if<VisionMergeBlock>(&blk)) {
-    const int merged = vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT
-                           ? vm->in_hidden * vm->merge_size * vm->merge_size
-                           : vm->in_hidden;
-    if (merged % 8 || (vm->w_fc1.present() && vm->w_fc2.present() && vm->merge_hidden % 8))
+    const int merged =
+        vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT || vm->merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE
+            ? vm->in_hidden * vm->merge_size * vm->merge_size
+            : vm->in_hidden;
+    if (merged % 8 || (vm->w_fc1.present() && vm->w_fc2.present() && vm->merge_hidden % 8) || vm->fc2_out % 8)
       return no("vision_merge dimensions must be multiples of 8");
   } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
     if (hc->rank <= 0 || hc->rank % 8 || hc->hidden <= 0 || hc->hidden % 8)
@@ -1834,6 +1835,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     p->width = 0;
     p->max_rows = prog->max_rows;
     bool has_class = false;
+    int window = 0;  // the windowed attention blocks' window: one an encoder (encode_vision groups its rows once)
     p->nodes.assign(prog->nodes, prog->nodes + prog->n_nodes);
     for (const auto& n : p->nodes) {
       std::string err;
@@ -1849,6 +1851,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       }
       if (const auto* attn = std::get_if<VitAttnBlock>(b); attn && !ops::vision_rope_supported(attn->rope_mode, has_class))
         return fail("lower: unsupported attention rotary mode");
+      if (const auto* attn = std::get_if<VitAttnBlock>(b); attn && attn->window > 0) {
+        if (has_class) return fail("lower: attention windows beside class rows");
+        if (window && window != attn->window) return fail("lower: attention windows of more than one size");
+        window = attn->window;
+      }
       p->block.push_back(b);
       p->impl.push_back(&kGeneric);
     }

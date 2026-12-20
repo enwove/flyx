@@ -64,7 +64,7 @@ void Plan::update_pinned_reads(std::unordered_set<uint64_t>& pinned) const {
     }
 }
 void Planner::clear_cache() {
-  cache.clear();
+  for (auto& cache : caches) cache.clear();
   geometries.clear();
 }
 uint64_t WorkBatch::layout_key() const {
@@ -191,6 +191,15 @@ uint64_t Planner::fingerprint(const PlanRequest& r, uint64_t resident) {
   add(a.decode_stream_all);
   add(a.decode_sessions);
   add(a.host_tiers_fixed);
+  add(r.dense_cpu_fits.size());
+  for (const auto& f : r.dense_cpu_fits) {
+    add(f.physical_layer);
+    add(f.mlp_bytes);
+    add(std::bit_cast<uint64_t>(f.mlp_flops_per_row));
+    add(f.hidden);
+    add(f.executable);
+    add(f.bit_exact);
+  }
   add(a.pageable_weights_only);
   if (steady) {
     add(a.budgets.device_bytes);
@@ -346,9 +355,13 @@ Plan Planner::plan(const PlanRequest& r) {
     best.move_in_ms = best.move_in.ms;
     best.total_cost_ms = costs.total_ms(best.exec_ms + best.move_to_decode_ms, best.move_in_ms, best.passes.passes());
   };
+  auto& cache = caches[steady];
   const auto key = reusable ? fingerprint(r, resident_key_hash(state.prev_decode_resident_keys)) : 0;
   if (reusable) {
     auto it = cache.find(key);
+    // The same placement can be queried both before and after it becomes resident.
+    if (steady && it == cache.end())
+      it = std::find_if(cache.begin(), cache.end(), [&](const auto& item) { return item.second.source_key == key; });
     if (it != cache.end()) {
       bool fits = !steady || state.active_phase != 1 || !state.active_layout_hash ||
                   it->second.result->layout_hash == state.active_layout_hash;
@@ -388,6 +401,8 @@ Plan Planner::plan(const PlanRequest& r) {
   if (r.use_cache) ++miss[steady];
   Plan home;
   // If only a live weight snapshot is available, derive the return placement with the same solver.
+  // A live layout can be restored. With no source layout, planning a
+  // hypothetical next round would double the work and invent a move home.
   if (!steady && !r.hand_plan_override && state.prev_decode_resident_keys.empty() && state.active_weights) {
     auto next = r;
     next.state.active_weights.reset();
@@ -765,12 +780,13 @@ Plan Planner::plan(const PlanRequest& r) {
     return best;
   }
   if (reusable) {
-    if (cache.size() >= 32) cache.clear();
     if (!steady || retain_live) entry.source = state.active_weights;
     entry.result = std::make_shared<const Plan>(best);
     best.cached = entry.result;
-    cache[key] = entry;
-    if (steady) cache[fingerprint(r, resident_key_hash(best.resident_keys))] = std::move(entry);
+    const auto next = steady ? fingerprint(r, resident_key_hash(best.resident_keys)) : key;
+    entry.source_key = key;
+    if (cache.size() >= 32 && !cache.contains(next)) cache.erase(cache.begin());
+    cache.insert_or_assign(next, std::move(entry));
   }
   price_entry();
   return best;

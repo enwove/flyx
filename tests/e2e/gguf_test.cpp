@@ -32,7 +32,7 @@
 //   prompt's last row the same logits, bit for bit, whichever passes of more
 //   than 16 rows prefill it; replay_head's pre-head vector after a pass that
 //   samples nothing (none where it skipped E2B's shared-K/V layers).  On CUDA, whose load takes the model's tree,
-//   the dense and MoE models alone: E2B's and E4B's layers and the assistant refused there, saying why.
+//   the dense and MoE models and the assistant beside them: E2B's and E4B's layers refused there, saying why.
 // * Gemma 4's layers placed by a prompt pass's plan (CUDA): experts read from host memory beside the dense MLP, the
 //   dense weights streamed, full residency's tokens.
 #include <algorithm>
@@ -41,6 +41,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -52,6 +54,7 @@
 #include "core/os/os.h"
 #include "core/exec/plans.h"
 #include "core/plan/planner/programs.h"
+#include "core/vision/image.h"
 #include "flyx/backend_abi.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"
@@ -78,7 +81,10 @@ struct Load {
   std::string options{};  // backend options, after the tested backend's own
   std::string activations{};  // EngineOptions::activations ("": as the file has it)
   std::string lora_file{};  // EngineOptions::lora_file
+  std::string mmproj_file{};  // EngineOptions::mmproj_file
+  std::string vision_quant{};  // EngineOptions::vision_quant ("": its default)
   int kv = FLYX_KV_16;  // the golden tokens and drafts are binary16 K/V's
+  std::string kv_method{};  // EngineOptions::kv_method ("": default)
   bool lookup = false;  // prompt lookup's rounds (speculative, drafter "none")
   std::string chat_template{};  // EngineOptions::chat_template ("": the file's)
   int load_reads = 0;  // EngineOptions::load_reads (1: the core's reads of the file, -1: the mapping)
@@ -101,7 +107,10 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   options.drafter_files = how.drafter_files;
   options.activations = how.activations;
   options.lora_file = how.lora_file;
+  options.mmproj_file = how.mmproj_file;
+  if (!how.vision_quant.empty()) options.vision_quant = how.vision_quant;
   options.kv = how.kv;
+  if (!how.kv_method.empty()) options.kv_method = how.kv_method;
   options.chat_template = how.chat_template;
   options.load_reads = how.load_reads;
   options.resource_plan_file = how.resource_plan_file;
@@ -160,10 +169,10 @@ std::vector<int32_t> tokens_of(Engine& e, const std::vector<int32_t>& prompt, in
 }
 
 // Two sessions of one engine generating at once, their rounds launched together (launch_batch, as the scheduler
-// launches concurrent requests' rounds): each one's tokens, greedy, and how many rounds ran as a pair.
+// launches concurrent requests' rounds): each one's tokens, greedy or sampled, and how many rounds ran as a pair.
 std::pair<std::vector<int32_t>, std::vector<int32_t>> dual_batched(Engine& e, const std::vector<int32_t>& pa,
                                                                    const std::vector<int32_t>& pb, int n,
-                                                                   int* paired) {
+                                                                   int* paired, bool sampling = false) {
   Session sa(&e), sb(&e);
   std::string err;
   if (!sa.init(&err) || !sb.init(&err)) throw std::runtime_error("dual session init: " + err);
@@ -172,6 +181,7 @@ std::pair<std::vector<int32_t>, std::vector<int32_t>> dual_batched(Engine& e, co
   ra.prompt = pa, rb.prompt = pb;
   ra.max_new_tokens = rb.max_new_tokens = n;
   ra.ignore_eos = rb.ignore_eos = true;
+  if (sampling) ra.sampling = rb.sampling = {0.7f, 0.9f, 20, 123, 0.5f, 0.1f};
   Generation ga(&sa, ra, [&](std::string_view, const int32_t* ids, int cnt) {
     out_a.insert(out_a.end(), ids, ids + cnt);
     return true;
@@ -256,14 +266,14 @@ void one_session(Engine& e, Engine& fresh, const std::vector<int32_t>& prompt, c
         what + ": then the prompt with its last token edited, a fresh session's tokens");
 }
 
-// Two requests decoding at once, their rounds launched together (dual_batched; a backend may run each alone, as CUDA
-// does a model whose blocks are no batch's): the prompt and its reverse, each the tokens a fresh session of `plain`
-// gives it (e itself, or plain decoding's engine beside a drafter's).
-void two_sessions(Engine& e, Engine& plain, const std::vector<int32_t>& p, const std::string& what) {
+// Two requests decoding at once, their rounds launched together (dual_batched): the prompt and its reverse, each the
+// tokens a fresh session of `plain` gives it (e itself, or plain decoding's engine beside a drafter's).
+void two_sessions(Engine& e, Engine& plain, const std::vector<int32_t>& p, const std::string& what,
+                  bool sampling = false) {
   const std::vector<int32_t> q(p.rbegin(), p.rend());
   int paired = 0;
-  const auto [ta, tb] = dual_batched(e, p, q, 24, &paired);
-  check(paired > 0 && ta == tokens_of(plain, p, 24) && tb == tokens_of(plain, q, 24),
+  const auto [ta, tb] = dual_batched(e, p, q, 24, &paired, sampling);
+  check(paired > 0 && ta == tokens_of(plain, p, 24, sampling) && tb == tokens_of(plain, q, 24, sampling),
         what + ": two sessions' rounds launched together (" + std::to_string(paired) +
             " paired) give each session's own tokens");
 }
@@ -437,6 +447,11 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
   const json golden = json::parse(f);
   auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
                                                                       .lookup = true});
+  {
+    auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
+    check(def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_FP8,
+          "tiny gpt_oss: default K/V cache resolves to FP8");
+  }
   auto plain_bf16 = engine(path, backend, {.activations = "bf16"});
   auto lookup_bf16 = engine(path, backend, {.speculative = true, .drafter = "none", .activations = "bf16",
                                             .lookup = true});
@@ -473,14 +488,13 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
     if (plain_mxfp8)
       check(tokens_of(*lookup_mxfp8, p, 24) == tokens_of(*plain_mxfp8, p, 24),
             "tiny gpt_oss, the experts' inputs in MXFP8: prompt lookup's rounds give plain decoding's tokens");
-    {  // two requests decoding at once (their rounds launched together: the backend runs each alone, gpt-oss's
-       // blocks being no batch's), each its own tokens, past the window's ring
-      std::vector<int32_t> q(p.rbegin(), p.rend());
-      int paired = 0;
-      const auto [ta, tb] = dual_batched(*plain, p, q, 24, &paired);
-      check(paired > 0 && ta == want && tb == tokens_of(*plain, q, 24),
-            "tiny gpt_oss: two sessions' rounds launched together (" + std::to_string(paired) +
-                " paired) give each session's own tokens");
+    {  // two requests decoding at once (truly batched in launch_batch: attention with biases/sinks/window + GPU MoE),
+       // each its own tokens, past the window's ring (greedy, sampled, bf16, MXFP8, and fusion=0)
+      two_sessions(*plain, *plain, p, "tiny gpt_oss");
+      two_sessions(*plain, *plain, p, "tiny gpt_oss (sampled)", true);
+      two_sessions(*plain_bf16, *plain_bf16, p, "tiny gpt_oss, bf16 inputs");
+      if (plain_mxfp8) two_sessions(*plain_mxfp8, *plain_mxfp8, p, "tiny gpt_oss, MXFP8 inputs");
+      if (unfused) two_sessions(*unfused, *plain, p, "tiny gpt_oss (fusion=0)");
     }
     if (plain_mxfp8_q8)
       check(tokens_of(*lookup_mxfp8_q8, p, 24) == tokens_of(*plain_mxfp8_q8, p, 24),
@@ -788,6 +802,11 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
   const json golden = json::parse(f);
   auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
                                                                       .lookup = true});
+  {
+    auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
+    check(!def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_16,
+          "tiny gemma4: default K/V cache stays binary16 (no head-dim-512 FP8 kernels yet)");
+  }
   std::unique_ptr<Engine> unfused, ref;
   if (backend != "cpu_ref") {
     unfused = engine(path, backend, {.options = "fusion=0"});
@@ -802,9 +821,11 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
     check(tokens_of(*lookup, p, 24, true) == tokens_of(*plain, p, 24, true),
           "tiny gemma4: prompt lookup preserves seeded sampling");
     two_sessions(*plain, *plain, p, "tiny gemma4");
+    two_sessions(*plain, *plain, p, "tiny gemma4 (sampled)", true);
     one_session(*plain, *plain, p, "tiny gemma4");
     if (unfused) {
       check(tokens_of(*unfused, p, 24) == want, "tiny gemma4: fusion=0 gives the fused kernels' tokens");
+      two_sessions(*unfused, *plain, p, "tiny gemma4 (fusion=0)");
       const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
       check(agree >= 20, "tiny gemma4: teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
                              " of 24 places (8-bit inputs)");
@@ -867,8 +888,11 @@ void gemma4_moe(const std::string& dir, const std::string& backend) {
     for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);
     const auto want = tokens_of(*m_plain, p, 24);
     check(tokens_of(*m_lookup, p, 24) == want, "tiny gemma4 MoE: prompt lookup's rounds give plain decoding's");
+    two_sessions(*m_plain, *m_plain, p, "tiny gemma4 MoE");
+    two_sessions(*m_plain, *m_plain, p, "tiny gemma4 MoE (sampled)", true);
     if (m_unfused) {
       check(tokens_of(*m_unfused, p, 24) == want, "tiny gemma4 MoE: fusion=0 gives the fused kernels' tokens");
+      two_sessions(*m_unfused, *m_plain, p, "tiny gemma4 MoE (fusion=0)");
       const int agree = forced_agreement(*m_plain, p, tokens_of(*m_ref, p, 24));
       check(agree >= 18, "tiny gemma4 MoE: teacher forced, the float64 backend's tokens at " +
                              std::to_string(agree) + " of 24 places (8-bit inputs)");
@@ -889,11 +913,12 @@ void gemma4_moe_nvfp4(const std::string& dir, const std::string& backend) {
     const auto want = item.at("tokens").get<std::vector<int32_t>>();
     if (backend == "cpu_ref") {
       check(same_tokens(tokens_of(*nv, p, int(want.size())), want), "tiny gemma4_moe_nvfp4: transformers' tokens");
-      continue;
+    } else {
+      const int agree = forced_agreement(*nv, p, want);
+      check(agree + 1 >= int(want.size()), "tiny gemma4_moe_nvfp4: transformers' tokens teacher forced, at " +
+                                           std::to_string(agree) + " of " + std::to_string(want.size()));
     }
-    const int agree = forced_agreement(*nv, p, want);
-    check(agree + 1 >= int(want.size()), "tiny gemma4_moe_nvfp4: transformers' tokens teacher forced, at " +
-                                         std::to_string(agree) + " of " + std::to_string(want.size()));
+    two_sessions(*nv, *nv, p, "tiny gemma4_moe_nvfp4");
   }
 }
 
@@ -996,11 +1021,8 @@ void gemma4_flyx(const std::string& dir, const std::string& backend) {
   auto fp4_plain = engine(fp4, backend, {.activations = "exact"});
   auto fp4_lookup = engine(fp4, backend, {.speculative = true, .drafter = "none", .activations = "exact",
                                           .lookup = true});
-  // its assistant on the backends that take it (CUDA's load refuses it: gemma4_cuda_refusals)
-  std::unique_ptr<Engine> fp4_mtp =
-      backend == "cuda" ? nullptr
-                        : engine(fp4, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
-                                                .activations = "exact"});
+  auto fp4_mtp =
+      engine(fp4, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant}, .activations = "exact"});
   std::unique_ptr<Engine> fp4_ref = backend != "cpu_ref" ? engine(fp4, "cpu_ref") : nullptr;
   for (const auto& item : golden.at("cases")) {
     auto p = item.at("prompt").get<std::vector<int32_t>>();
@@ -1008,8 +1030,7 @@ void gemma4_flyx(const std::string& dir, const std::string& backend) {
     for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);
     const auto want = tokens_of(*fp4_plain, p, 24);
     check(tokens_of(*fp4_lookup, p, 24) == want, "tiny gemma4 NVFP4: prompt lookup's rounds give plain decoding's");
-    if (fp4_mtp)
-      check(tokens_of(*fp4_mtp, p, 24) == want, "tiny gemma4 NVFP4: its assistant's rounds give plain decoding's");
+    check(tokens_of(*fp4_mtp, p, 24) == want, "tiny gemma4 NVFP4: its assistant's rounds give plain decoding's");
     if (fp4_ref) {
       const int agree = forced_agreement(*fp4_plain, p, tokens_of(*fp4_ref, p, 24));
       check(agree >= 20, "tiny gemma4 NVFP4: teacher forced, the float64 backend's tokens at " +
@@ -1054,8 +1075,12 @@ void gemma4_e(const std::string& dir, const std::string& backend) {
     for (size_t i = 0; i < 2 * n; ++i) q.push_back(q[i % n]);  // the prompt three times over: lookup drafts
     const auto plain_q = tokens_of(*plain, q, 24);
     check(tokens_of(*lookup, q, 24) == plain_q, "tiny gemma4_e: prompt lookup's rounds give plain decoding's tokens");
-    if (unfused) check(tokens_of(*unfused, q, 24) == plain_q, "tiny gemma4_e: fusion=0 gives the fused kernels' tokens");
+    if (unfused) {
+      check(tokens_of(*unfused, q, 24) == plain_q, "tiny gemma4_e: fusion=0 gives the fused kernels' tokens");
+      two_sessions(*unfused, *plain, q, "tiny gemma4_e (fusion=0)");
+    }
     two_sessions(*plain, *plain, q, "tiny gemma4_e");
+    two_sessions(*plain, *plain, q, "tiny gemma4_e (sampled)", true);
     one_session(*plain, *plain, q, "tiny gemma4_e");
     const auto plain_p = tokens_of(*plain, p, 24);
     check(tokens_of(*mtp, p, 24) == plain_p, "tiny gemma4_e: its assistant's rounds give plain decoding's tokens");
@@ -1110,6 +1135,8 @@ void gemma4_head_dim_512(const std::string& dir, const std::string& backend) {
           const auto want = tokens_of(*plain, q, 24);
           check(tokens_of(*lookup, q, 24) == want, what + ": prompt lookup's rounds give plain decoding's tokens");
           check(tokens_of(*unfused, q, 24) == want, what + ": fusion=0 gives the fused kernels' tokens");
+          two_sessions(*plain, *plain, q, what);
+          two_sessions(*unfused, *plain, q, what + " (fusion=0)");
         }
       }
     }
@@ -1122,6 +1149,45 @@ void gemma4_head_dim_512(const std::string& dir, const std::string& backend) {
             "tiny " + stem + ", attention=split: transformers' tokens, prefill in passes of up to 64 rows");
     }
   }
+}
+
+// Gemma 4's assistant on CUDA beside a target of global heads of 512 (every real Gemma 4's: their own kernels), the
+// dense Q8_0 model (tiny_gemma4_hd512.gguf): its rounds give plain decoding's tokens, greedy and seeded, in two
+// sessions at once and over a session's continuation, its linears as stored (auto) and in NVFP4; with exact inputs
+// and its linears as stored, its first drafts transformers'.
+void gemma4_head_dim_512_assistant(const std::string& dir, const std::string& backend) {
+  if (backend != "cuda") return;
+  const std::string path = dir + "/tiny_gemma4_hd512.gguf", assistant = dir + "/tiny_gemma4_hd512_assistant";
+  std::ifstream f(dir + "/golden_gemma4_hd512.json");
+  const json golden = json::parse(f);
+  auto plain = engine(path, backend);
+  for (const std::string weights : {"", "draft_weights=nvfp4"}) {
+    auto mtp = engine(path, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
+                                      .options = weights});
+    const std::string what = "tiny gemma4_hd512, its assistant" + (weights.empty() ? "" : " (" + weights + ")");
+    for (const auto& item : golden.at("cases")) {
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      check(tokens_of(*mtp, p, 24) == tokens_of(*plain, p, 24), what + ": its rounds give plain decoding's tokens");
+      check(tokens_of(*mtp, p, 24, true) == tokens_of(*plain, p, 24, true), what + ": its rounds keep seeded sampling");
+      two_sessions(*mtp, *plain, p, what + "'s rounds");
+      one_session(*mtp, *plain, p, what + "'s rounds");
+    }
+  }
+  auto exact = engine(path, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
+                                      .options = "draft_weights=exact", .activations = "exact"});
+  size_t compared = 0;
+  for (const auto& item : golden.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto drafts = item.at("drafts").get<std::vector<int32_t>>();
+    std::vector<int32_t> got;
+    const auto trace = traced(*exact, p, 24, &got);
+    const flyx_round_result* first = trace.size() > 1 ? &trace[1] : nullptr;
+    const size_t n = first ? std::min(size_t(first->n_drafts), drafts.size()) : 0;
+    check(first && first->n_drafts > 0 && std::equal(drafts.begin(), drafts.begin() + std::ptrdiff_t(n), first->drafts),
+          "tiny gemma4_hd512: its assistant's first drafts are transformers'");
+    compared += n;
+  }
+  check(compared >= 10, "tiny gemma4_hd512: " + std::to_string(compared) + " of its assistant's drafts compared");
 }
 
 // Gemma 4's layers placed by a prompt pass's plan (--resource-plan-file) through its tree: the experts beside the
@@ -1178,6 +1244,9 @@ void gemma4_placed(const std::string& dir) {
                 std::to_string(got.streamed_layers) + " streamed, " + std::to_string(got.host_expert_layers) +
                 " with experts on the host)");
       check(tokens(*placed) == want, what + (lookup ? ", prompt lookup's rounds" : "") + ": full residency's tokens");
+      if (!streamed_rule)
+        two_sessions(*placed, *resident, prompts[0],
+                     what + (lookup ? ", prompt lookup's rounds" : "") + " (batched mapped MoE)");
     }
   }
 }
@@ -1512,7 +1581,9 @@ void gemma4_replay_after_skip(const std::string& dir, const std::string& backend
 }
 
 // What the CUDA load takes of Gemma 4 through its tree: not yet E2B's and E4B's layers (per-layer inputs, layers on
-// another's K/V) nor its assistant, refused at the load with the reason (a clear error, never a crash).
+// another's K/V), refused at the load with the reason (a clear error, never a crash).  Its assistant is in the tree:
+// one --drafter auto chose (the companion `flyx pack` bundles or the Hub gives) stays beside the model, its rounds
+// plain decoding's tokens (gemma4_assistant checks it named).
 void gemma4_cuda_refusals(const std::string& dir) {
   for (const std::string stem : {"gemma4_e"}) {
     const auto why = refusal(dir + "/tiny_" + stem + ".gguf", "cuda", {});
@@ -1522,23 +1593,16 @@ void gemma4_cuda_refusals(const std::string& dir) {
   }
   const std::string assistant = dir + "/tiny_gemma4_assistant";
   for (const std::string file : {assistant, assistant + ".gguf"}) {
-    const auto why = refusal(dir + "/tiny_gemma4.gguf", "cuda",
-                             {.speculative = true, .drafter = "mtp", .drafter_files = {file}});
-    check(why.find("unified CUDA loading requires a ModelTree for gemma4") != std::string::npos &&
-              why.find("assistant") != std::string::npos,
-          "tiny gemma4 with its assistant: refused on CUDA, saying why (" + why + ")");
-    // Not named (--drafter auto, the companion `flyx pack` bundles or the Hub gives): left out, the model loads
-    // without it and decodes as plain decoding does.
     std::string failed;
     auto chosen = engine(dir + "/tiny_gemma4.gguf", "cuda",
                          {.speculative = true, .drafter = "", .drafter_files = {file}}, &failed);
-    check(chosen && chosen->model().drafters() == 0,
-          "tiny gemma4 with its assistant, drafter auto: loads on CUDA without it (" + failed + ")");
+    check(chosen && chosen->model().drafters() == 1,
+          "tiny gemma4 with its assistant, drafter auto: loads on CUDA with it (" + failed + ")");
     if (chosen) {
       auto plain = engine(dir + "/tiny_gemma4.gguf", "cuda");
       const std::vector<int32_t> p = {5, 17, 99, 3, 250, 41, 7, 12};
       check(tokens_of(*chosen, p, 16) == tokens_of(*plain, p, 16),
-            "tiny gemma4, its assistant left out: plain decoding's tokens");
+            "tiny gemma4, its assistant chosen by auto: plain decoding's tokens");
     }
   }
 }
@@ -2424,6 +2488,230 @@ void prefill_chunk_range(const std::string& dir, const std::string& backend) {
                           " refused at load (" + why + ")");
 }
 
+// The greedy tokens a fresh session of e gives after `prompt`, the rows `at` taking `embeds` in place of their tokens'
+// embeddings (an image's rows).
+std::vector<int32_t> tokens_with_rows(Engine& e, const std::vector<int32_t>& prompt, const std::vector<int32_t>& at,
+                                      const std::vector<float>& embeds, int n) {
+  Session s(&e);
+  std::string error;
+  if (!s.init(&error)) throw std::runtime_error(error);
+  GenerateRequest request;
+  request.prompt = prompt;
+  request.prompt_embed_rows = at;
+  request.prompt_embeds = embeds;
+  request.max_new_tokens = n;
+  request.ignore_eos = true;
+  GenerateResult result;
+  std::vector<int32_t> tokens;
+  if (generate(s, request,
+               [&](std::string_view, const int32_t* ids, int count) {
+                 tokens.insert(tokens.end(), ids, ids + count);
+                 return true;
+               },
+               &result, &error) != 0)
+    throw std::runtime_error(error);
+  return tokens;
+}
+
+// An image file as the request path reads it.
+std::shared_ptr<interfaces::ImageInput> image_file(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  auto image = std::make_shared<interfaces::ImageInput>();
+  std::string why;
+  if (bytes.empty() || !vision::make_image_from_bytes(std::move(bytes), "image/x-portable-pixmap", "", image.get(), &why))
+    throw std::runtime_error(path + ": " + why);
+  return image;
+}
+
+// Muse Glimmer 1.5 (tiny_muse_glimmer.gguf, tests/core/modelfile/tiny_muse_glimmer.py): sliding windows of 8 beside a
+// full layer without rotary, q and k RMS-normed without a weight and q then scaled (the file's q norm weight), the
+// attention's output gated by the sigmoid of a projection of the layer's normed input, centered norms before and after
+// attention and the MLP, a weightless norm on the embedding, the head's logits scaled and softcapped; q's and k's rows
+// in ggml's interleaved rotary order.  With exact inputs transformers' tokens on every golden case, prefill in passes
+// of up to 16 and 64 rows.  A raw prompt and a chat each begin with one <|begin_of_text|> (the file's add_bos_token;
+// its template writes the token itself).  Its default 8-bit inputs: prompt lookup's rounds and a DFlash2 drafter's
+// (tiny_muse_glimmer_draft.gguf, random weights) give plain decoding's tokens, greedy and seeded; two sessions whose
+// rounds are launched together each their own, past the window's ring; golden()'s sequence in one session a fresh
+// session's; on CUDA the unfused kernels the fused ones' and, teacher forced, the float64 backend's next token at all
+// but at most three of 24 places with exact inputs, six with 8-bit ones.
+void muse_glimmer(const std::string& dir, const std::string& backend) {
+  const std::string path = dir + "/tiny_muse_glimmer.gguf";
+  std::ifstream f(dir + "/golden_muse_glimmer.json");
+  const json golden = json::parse(f);
+  auto exact = engine(path, backend, {.activations = "exact"});
+  auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+  for (const auto& item : golden.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto want = item.at("tokens").get<std::vector<int32_t>>();
+    check(same_tokens(tokens_of(*exact, p, int(want.size())), want), "tiny muse_glimmer: transformers' tokens");
+    check(same_tokens(tokens_of(*exact_long, p, int(want.size())), want),
+          "tiny muse_glimmer: transformers' tokens, prefill in passes of up to 64 rows");
+  }
+  auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
+                                                                      .lookup = true});
+  {
+    auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
+    check(def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_FP8,
+          "tiny muse_glimmer: default K/V cache resolves to FP8");
+  }
+  auto drafted = engine(path, backend, {.speculative = true, .drafter = "dflash2",
+                                        .drafter_files = {dir + "/tiny_muse_glimmer_draft.gguf"}});
+  {
+    const int32_t bos = plain->tokenizer().added_id("<|begin_of_text|>");
+    const auto raw = plain->tokenizer().encode_prompt("the weather");
+    Request request;
+    request.messages.push_back(ChatMessage{.role = "user", .content = "the weather"});
+    Session session(plain.get());
+    RenderedChat rendered;
+    PreparedRequest prepared;
+    std::string why;
+    if (!session.init(&why) || !render_request(plain->chat(), plain->tokenizer(), request, &rendered, &why) ||
+        !prepare_request(*plain, session, request, rendered, &prepared, &why))
+      throw std::runtime_error("tiny muse_glimmer: a chat: " + why);
+    const auto& chat = prepared.gen.prompt;
+    check(bos >= 0 && raw.size() > 1 && raw[0] == bos && raw[1] != bos && chat.size() > 1 && chat[0] == bos &&
+              chat[1] != bos,
+          "tiny muse_glimmer: a raw prompt and a chat each begin with one <|begin_of_text|>");
+  }
+  std::unique_ptr<Engine> unfused, ref, ref_exact;
+  if (backend != "cpu_ref") {
+    unfused = engine(path, backend, {.options = "fusion=0"});
+    ref = engine(path, "cpu_ref");
+    ref_exact = engine(path, "cpu_ref", {.activations = "exact"});
+  }
+  for (const auto& item : golden.at("cases")) {
+    auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const size_t n = p.size();
+    for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);  // the prompt three times over: lookup drafts
+    const auto want = tokens_of(*plain, p, 24);
+    check(tokens_of(*lookup, p, 24) == want, "tiny muse_glimmer: prompt lookup's rounds give plain decoding's tokens");
+    const auto seeded = tokens_of(*plain, p, 24, true);
+    check(tokens_of(*lookup, p, 24, true) == seeded, "tiny muse_glimmer: prompt lookup preserves seeded sampling");
+    std::vector<int32_t> got;
+    int drafts = 0;
+    for (const auto& r : traced(*drafted, p, 24, &got)) drafts += r.n_drafts;
+    check(same_tokens(got, want) && drafts > 0,
+          "tiny muse_glimmer + DFlash2 GGUF: greedy matches plain (" + std::to_string(drafts) + " drafts)");
+    check(tokens_of(*drafted, p, 24, true) == seeded, "tiny muse_glimmer + DFlash2 GGUF: seeded sampling matches plain");
+    two_sessions(*plain, *plain, p, "tiny muse_glimmer");
+    one_session(*plain, *plain, p, "tiny muse_glimmer");
+    if (unfused) {
+      check(tokens_of(*unfused, p, 24) == want, "tiny muse_glimmer: fusion=0 gives the fused kernels' tokens");
+      // These prompts keep no margin: where the reference's two best nearly tie, a rounding parts them.  Its
+      // attention (q times 3.87 over unit-RMS q and k) is sharp: an 8-bit input that rounds the other way moves a
+      // key's weight further than in other models, so 8-bit inputs part more places.
+      const int exact_agree = forced_agreement(*exact, p, tokens_of(*ref_exact, p, 24));
+      check(exact_agree >= 21, "tiny muse_glimmer: teacher forced, the float64 backend's tokens at " +
+                                   std::to_string(exact_agree) + " of 24 places (exact inputs)");
+      const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
+      check(agree >= 18, "tiny muse_glimmer: teacher forced, the float64 backend's tokens at " +
+                             std::to_string(agree) + " of 24 places (8-bit inputs)");
+    }
+  }
+  // Global layer Strata KV support (like Qwen3.5/3.8): verify FLYX_KV_AUTO switches at strata_from=0 on CUDA,
+  // paged kv_draft is declared for global layers, and Gate 4 holds between plain and DFlash2 under Strata.
+  if (backend != "cpu_ref") {
+    const std::string strata_opts = "strata_from=0,strata_denom=8,strata_least=1";
+    auto s_plain = engine(path, backend, {.options = strata_opts, .kv_method = "auto"});
+    auto s_draft = engine(path, backend,
+                          {.speculative = true,
+                           .drafter = "dflash2",
+                           .drafter_files = {dir + "/tiny_muse_glimmer_draft.gguf"},
+                           .options = strata_opts,
+                           .kv_method = "auto"});
+    flyx_seq_size sz{};
+    const bool switched =
+        s_plain->api()->seq_size(s_plain->bmodel(), &s_plain->kv_layout(), &sz) == 0 && sz.strata_from == 0;
+    check(switched, "tiny muse_glimmer: Strata KV auto-switch engages at strata_from=0");
+    auto p0 = golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>();
+    const size_t n0 = p0.size();
+    for (size_t i = 0; i < 2 * n0; ++i) p0.push_back(p0[i % n0]);
+    const auto swant = tokens_of(*s_plain, p0, 24);
+    const auto sseeded = tokens_of(*s_plain, p0, 24, true);
+    check(same_tokens(tokens_of(*s_draft, p0, 24), swant),
+          "tiny muse_glimmer Strata + DFlash2: greedy matches Strata plain");
+    check(same_tokens(tokens_of(*s_draft, p0, 24, true), sseeded),
+          "tiny muse_glimmer Strata + DFlash2: seeded sampling matches Strata plain");
+  }
+}
+
+// Muse Glimmer's projector (mmproj-tiny_muse_glimmer.gguf): each image's rows transformers' features (close on the
+// float64 backend, within the inputs' rounding elsewhere), and transformers' tokens after a prompt that holds them; in
+// a chat the image becomes <|image_start|>, a <|patch|> per row and <|image_end|>, the rows its encoding's.
+void muse_glimmer_vision(const std::string& dir, const std::string& backend) {
+  const std::string path = dir + "/tiny_muse_glimmer.gguf", proj = dir + "/mmproj-tiny_muse_glimmer.gguf";
+  std::ifstream f(dir + "/golden_muse_glimmer.json");
+  const json golden = json::parse(f);
+  // exact: the projector's linears as the file holds them, their inputs unrounded
+  auto exact = engine(path, backend, {.max_ctx = 512, .activations = "exact", .mmproj_file = proj,
+                                      .vision_quant = "exact"});
+  auto plain = engine(path, backend, {.max_ctx = 512, .mmproj_file = proj});
+  for (const auto& item : golden.at("images")) {
+    const std::string name = item.at("file").get<std::string>();
+    const auto features = item.at("features").get<std::vector<float>>();
+    const int rows = item.at("rows").get<int>();
+    const auto image = image_file(dir + "/" + name);
+    for (Engine* e : {exact.get(), plain.get()}) {
+      const bool exact_inputs = e == exact.get();
+      std::shared_ptr<const vision::CachedVision> out;
+      std::string why;
+      check(e->encode_image(*image, 0, &out, &why), "tiny muse_glimmer: " + name + " encodes (" + why + ")");
+      if (!out) continue;
+      check(out->n_embeds == rows && out->grid_thw == item.at("grid").get<std::vector<int32_t>>() &&
+                out->embeds.size() == features.size(),
+            "tiny muse_glimmer: " + name + ": transformers' grid and rows (" + std::to_string(out->n_embeds) + ")");
+      if (out->embeds.size() != features.size()) continue;
+      double worst = 0;
+      for (size_t i = 0; i < features.size(); ++i) worst = std::max(worst, double(std::fabs(out->embeds[i] - features[i])));
+      // the rows leave an RMS norm: each about 1 in size; transformers' features take the inputs the float64
+      // backend's exact linears take (the fixture's blocks_bf16)
+      const double bound = backend == "cpu_ref" && exact_inputs ? 1e-5 : exact_inputs ? 0.05 : 0.15;
+      std::printf("  muse_glimmer %s %s inputs: worst feature difference %.3g\n", name.c_str(),
+                  exact_inputs ? "exact" : "default", worst);
+      check(worst <= bound, "tiny muse_glimmer: " + name + ": transformers' features within " +
+                                std::to_string(bound) + " (" + std::to_string(worst) + ", " +
+                                (exact_inputs ? "exact" : "default") + " inputs)");
+      if (!exact_inputs) continue;
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      const auto at = item.at("embed_rows").get<std::vector<int32_t>>();
+      const auto want = item.at("tokens").get<std::vector<int32_t>>();
+      check(same_tokens(tokens_with_rows(*e, p, at, out->embeds, int(want.size())), want),
+            "tiny muse_glimmer: " + name + ": transformers' tokens after a prompt that holds its rows");
+    }
+    // A chat's image: its placeholders between the image's start and end tokens, a row each, the rows its encoding's
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto at = item.at("embed_rows").get<std::vector<int32_t>>();
+    const int32_t start = p[size_t(at.front()) - 1], patch = p[size_t(at.front())], end = p[size_t(at.back()) + 1];
+    Request request;
+    ChatMessage message;
+    message.role = "user";
+    message.parts = {interfaces::ContentPart::make_image(image), interfaces::ContentPart::make_text("describe")};
+    request.messages.push_back(message);
+    request.gen.max_new_tokens = 4;
+    Session session(plain.get());
+    RenderedChat rendered;
+    PreparedRequest prepared;
+    std::string why;
+    if (!session.init(&why) || !render_request(plain->chat(), plain->tokenizer(), request, &rendered, &why) ||
+        !prepare_request(*plain, session, request, rendered, &prepared, &why))
+      throw std::runtime_error("tiny muse_glimmer: a chat with " + name + ": " + why);
+    const auto& gen = prepared.gen;
+    bool placed = gen.media_spans.size() == 1 && gen.prompt_embed_rows.size() == size_t(rows) &&
+                  gen.prompt_embeds.size() == features.size();
+    if (placed) {  // the span: the image's start, its rows, its end
+      const auto& span = gen.media_spans.front();
+      const auto first = gen.prompt.begin() + span.token_pos, last = first + span.n_tokens - 1;
+      placed = span.n_tokens == rows + 2 && *first == start && *last == end &&
+               std::all_of(first + 1, last, [&](int32_t id) { return id == patch; }) &&
+               gen.prompt_embed_rows.front() == span.token_pos + 1 && gen.prompt_embed_rows.back() == span.token_pos + rows;
+    }
+    check(placed, "tiny muse_glimmer: a chat with " + name + ": <|image_start|>, " + std::to_string(rows) +
+                      " <|patch|> rows, <|image_end|> (" + std::to_string(gen.media_spans.size()) + " spans, " +
+                      std::to_string(gen.prompt_embed_rows.size()) + " rows)");
+  }
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 3 && argc != 4) return 2;
@@ -2454,19 +2742,27 @@ int main(int argc, char** argv) {
     gpt_oss_passes(dir, backend);
     gpt_oss_thinking_budget(dir, backend);
     if (backend == "cuda") gpt_oss_placed(dir);
-    // Gemma 4's dense and MoE layers run on every backend; on CUDA, whose load takes the model's tree, E2B's and
-    // E4B's layers and the assistant are refused until the tree describes them (gemma4_cuda_refusals).
+    // Gemma 4's dense and MoE layers and its assistant run on every backend; on CUDA, whose load takes the model's
+    // tree, E2B's and E4B's layers are refused until the tree describes them (gemma4_cuda_refusals).
     gemma4_dense(dir, backend);
     gemma4_moe(dir, backend);
     gemma4_moe_nvfp4(dir, backend);
     gemma4_flyx(dir, backend);
     gemma4_passes(dir, backend);
+    gemma4_assistant(dir, backend);
+    {  // A projector beside a model whose vision this build does not read: said before the file is opened as one.
+      const auto why = refusal(dir + "/tiny_gemma4.gguf", backend, {.mmproj_file = dir + "/mmproj-tiny.gguf"});
+      check(why.find("reads no vision projector beside a gemma4 model") != std::string::npos,
+            "tiny gemma4: --mmproj refused, as a projector (" + why + ")");
+    }
+    muse_glimmer(dir, backend);
+    muse_glimmer_vision(dir, backend);
     if (backend == "cuda") {
       gemma4_placed(dir);
       gemma4_cuda_refusals(dir);
       gemma4_head_dim_512(dir, backend);
+      gemma4_head_dim_512_assistant(dir, backend);
     } else {
-      gemma4_assistant(dir, backend);
       gemma4_e(dir, backend);
     }
     if (backend != "cpu_ref") packed(dir, backend);

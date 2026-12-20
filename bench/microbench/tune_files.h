@@ -8,10 +8,14 @@
 namespace flyx::bench {
 
 struct FileMatrix {
-  int dtype, N, K;  // flyx_dtype, the matrix's rows (output columns) and K
+  int dtype, N, K;   // flyx_dtype, the matrix's rows (output columns) and K
+  std::string name;  // source tensor or stacked-group name (for comments and tests)
 };
-// The 2-D tensors of a model file (GGUF or .flyx) a GEMM multiplies: every one but an embedding that is not the
-// head too.  False and *err: the file could not be read.
+// The 2-D GEMM matrices of a model or standalone drafter file (GGUF, .flyx, or drafter directory), stacked per layer
+// as the CUDA backend executes them (q|[gate]|k|v, gate|up, GDN qkv|z|b|a, shared expert gate|up, QSA indexer q|k,
+// DFlash2/DSpine cross-layer context k|v, and conditional stacks when formats agree).  Non-GEMM 2-D tensors (untied
+// embeddings, lookup tables, quantization scales, biases, conv kernels) are excluded.
+// False and *err: the file could not be read.
 bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::string* err);
 
 struct FileExperts {
@@ -23,5 +27,14 @@ struct FileExperts {
 // stacks), the experts a token takes from <arch>.expert_used_count.
 // False and *err: the file could not be read, or it has such matrices and not that key.
 bool file_experts(const std::string& path, std::vector<FileExperts>* out, std::string* err);
+
+// Parse a CLI GEMM shape token: `NxK` (takes default_fmt: 0 bf16, 1 nvfp4), `bf16:NxK`, or `nvfp4:NxK`
+// (case-insensitive prefix).  Returns false if `arg` is not a shape token (e.g., a file path or family list).
+// Returns true if `arg` is a shape token; on bad dimensions or K alignment, *err is set non-empty.
+bool parse_gemm_shape_arg(const std::string& arg, int default_fmt, int* fmt, int* N, int* K, std::string* err);
+
+// Role label from a tensor or stacked-group name (strips per-layer prefix such as `blk.<n>.`, `target.L<n>.`,
+// `draft.L<n>.`, `mtp.L<n>.`, or `...layers.<n>.` and trailing `.weight`).
+std::string matrix_role_label(const std::string& name);
 
 }  // namespace flyx::bench

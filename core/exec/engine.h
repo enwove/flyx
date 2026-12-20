@@ -103,12 +103,10 @@ struct EngineOptions {
   int verbose = 0;
   // Requested prefill width. Zero lets the planner choose the split for each prompt.
   int prefill_chunk = 0;
-  // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and the attention reads, the
-  // next-token distributions as close to binary16's as the 8-bit inputs of the weights already make them),
-  // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: binary16 where the device has room for it (Engine::load:
-  // 32 GB or more left after the weights), which is finer and faster to fill, or where the model asks for it
-  // (interfaces::Model::kv_fp8_by_default: binary16 on Llama, whose next tokens FP8 moves visibly, on gpt-oss and on
-  // Gemma 4), else FP8.
+  // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
+  // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: FLYX_KV_FP8 on every architecture whose kernels support
+  // FP8 K/V (interfaces::Model::kv_fp8_by_default), else FLYX_KV_16 (Gemma 4, whose global layers use head dim 512
+  // without FP8 K/V kernels yet).
   int kv = FLYX_KV_DEFAULT;
   // Where the K/V caches go: GPU memory first, then page-locked host memory the GPU reads over the
   // bus (the same bits; decoding past the GPU's part reads the rest over the bus every step).  kv_gpu: positions
@@ -569,7 +567,6 @@ class Engine {
   // Admits a prepared request on `s`: opens its request boundary under admission's lock.  No result means the caller
   // should retry admission.
   std::optional<int> open_request(Session& s, bool wait);
-  bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   const std::vector<int32_t>& eos() const { return eos_; }
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
   // the context's end.
@@ -712,6 +709,7 @@ class Engine {
   bool seed_unified_round_costs(const plan::Plan& decode_plan, const interfaces::ResourceManifest& manifest,
                                 std::string* err);
   void refresh_cold_layer_caps();
+  void rebuild_dense_cpu_fits();
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // The prompt the load's rounds are timed on and its prefill warm-up runs on, its last 64
@@ -729,7 +727,6 @@ class Engine {
   const flyx_backend_api* api_ = nullptr;
   std::string backend_name_;
   flyx_device_info device_{};
-  bool roomy_ = false;
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
   mutable const flyx_bmodel* cached_prefill_launch_bm_ = nullptr;
@@ -744,6 +741,8 @@ class Engine {
     drafter_ = "none";
     cached_allow_host_compute_ = true;
     cached_force_host_compute_ = false;
+    cached_disable_dense_cpu_ = false;
+    cached_dense_cpu_fits_.clear();
     cached_explicit_pinned_mb_ = -1;
     cached_decode_round_width_ = 0;
     cached_widest_round_rows_ = 0;
@@ -754,6 +753,8 @@ class Engine {
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
   bool cached_allow_host_compute_ = true;
   bool cached_force_host_compute_ = false;
+  bool cached_disable_dense_cpu_ = false;
+  std::vector<plan::DenseCpuFit> cached_dense_cpu_fits_;
   int64_t cached_explicit_pinned_mb_ = -1;
   int cached_decode_round_width_ = 0;
   int cached_widest_round_rows_ = 0;

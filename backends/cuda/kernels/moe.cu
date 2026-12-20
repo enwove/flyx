@@ -3950,7 +3950,7 @@ void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_
 }
 
 struct GroupedGatherLaunch {
-  GroupedGatherPlane plane[3]{};
+  GroupedGatherPlane plane[6]{};
   int count = 0, blocks = 0;
 };
 
@@ -3977,26 +3977,12 @@ __global__ void k_gather_copy_grouped(GroupedGatherLaunch planes, int group_expe
 
 void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st) {
   if (!planes.blocks || planes.group_experts <= 0) return;
-  auto launch = [&](const GroupedGatherLaunch& g) {
-    k_gather_copy_grouped<<<dim3(g.blocks, pairs), 128, 0, st>>>(g, planes.group_experts, ids, copy_slot);
-  };
-  if (planes.count <= 3) {
-    GroupedGatherLaunch g;
-    for (int i = 0; i < planes.count; ++i) g.plane[i] = planes.plane[i];
-    g.count = planes.count;
-    g.blocks = planes.blocks;
-    launch(g);
-    return;
-  }
-  for (int first : {0, 3}) {
-    GroupedGatherLaunch g;
-    g.count = first ? 1 : 3;
-    for (int i = 0; i < g.count; ++i) {
-      g.plane[i] = planes.plane[first + i];
-      g.blocks += g.plane[i].blocks;
-    }
-    launch(g);
-  }
+  if (planes.count < 0 || planes.count > 6) throw std::logic_error("gather_copy_grouped: plane count past 6");
+  GroupedGatherLaunch g;
+  for (int i = 0; i < planes.count; ++i) g.plane[i] = planes.plane[i];
+  g.count = planes.count;
+  g.blocks = planes.blocks;
+  k_gather_copy_grouped<<<dim3(g.blocks, pairs), 128, 0, st>>>(g, planes.group_experts, ids, copy_slot);
 }
 
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
@@ -4908,6 +4894,9 @@ bool moe_bank_down_grouped_nvfp4_keep(const float* act, int ld_act, const Expert
 
 bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, int H, int I, const MoeScratch* sc,
                            int gu_terms, int dn_terms) {
+  // Both FP4 input planes require 128-wide K tiles. For a 64-only tile
+  // the caller uses the regular grouped path with float activations.
+  if (H % 128 || I % 128) return false;
   if (rows <= 0 || !nvfp4_prompt(L, rows) || opts(L).moe_nvfp4 != 2 || !moe_w4a4_supported()) return false;
   if (gu_terms < 1 || gu_terms > kMoeA4Terms || dn_terms < 1 || dn_terms > kMoeA4Terms) return false;
   if (!sc || !sc->down_buf || !sc->tasks || !sc->n_tasks || !sc->pairs || n_experts > sc->max_experts ||
@@ -4934,6 +4923,8 @@ int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMa
   if (terms != 1 && terms != 2)
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: terms must be 1 or 2");
   if (!out) throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing bf16 activation output");
+  if (K <= 0 || K % 128)
+    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: K must be a positive multiple of 128");
   if (unfused_gu) {
     // Fusion controls the activation launch, never the number of FP4 terms or the handoff precision.
     // The W4A4 prompt path has K divisible by 128.
@@ -4953,13 +4944,8 @@ int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMa
     return grouped;
   }
   const ExpertGroupTable gt_up_val = gt_up ? *gt_up : ExpertGroupTable{};
-  if (K % 128 == 0)
-    return launch_nvfp4_gu<128>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, true, reinterpret_cast<float*>(out),
+  return launch_nvfp4_gu<128>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, true, reinterpret_cast<float*>(out),
                                 ld_out, sc, L, -1, staged, gt, gt_up_val, grouped_in, terms, true);
-  if (K % 64 == 0)
-    return launch_nvfp4_gu<64>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, true, reinterpret_cast<float*>(out),
-                               ld_out, sc, L, -1, staged, gt, gt_up_val, grouped_in, terms, true);
-  throw std::runtime_error("moe_bank_gate_up_grouped_nvfp4_act16: K must be multiple of 64");
 }
 
 void moe_bank_down_grouped_nvfp4_act16(const bf16* act, int ld_act, const ExpertMat& W_meta,

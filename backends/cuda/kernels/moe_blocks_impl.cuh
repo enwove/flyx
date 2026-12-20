@@ -2469,7 +2469,7 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
                            std::to_string(F::kDtype));
 }
 
-template <class F, int U = 1>
+template <class F, int U = 1, int U_MULTI = U>
 void launch_dp4a_q8_q8out(const Tables& T, const ExpertMat& W, int I, int K, const int* eidx, int rows, int top_k,
                           MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
                           bool exact_situ = false, BankRange bank = {}, const ExpertMat* W_up = nullptr,
@@ -2490,7 +2490,7 @@ void launch_dp4a_q8_q8out(const Tables& T, const ExpertMat& W, int I, int K, con
                      sc->n_tasks, sc->pairs, top_k, moe_blocks_beta(mact), moe_situ_linear_beta(mact), q8_out,
                      int(exact_situ), bank_first, bank_count, mact, gt_val, gt_up_val);
   } else {
-    launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, false, U>, dim3(max_tiles, nx), dim3(32 * 16), L, T,
+    launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, false, U_MULTI>, dim3(max_tiles, nx), dim3(32 * 16), L, T,
                      sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, N_exp, I, K,
                      eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k, moe_blocks_beta(mact), moe_situ_linear_beta(mact),
                      q8_out, int(exact_situ), bank_first, bank_count, mact, gt_val, gt_up_val);

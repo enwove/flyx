@@ -286,7 +286,6 @@ class StepExecutor {
   void enqueue_stage_piece(const StepPiece& p, size_t ring_off, size_t aligned_len);
   void submit_stage_copy(uint64_t seq, uint32_t ref_count, const uint8_t* src, uint8_t* dst, size_t bytes);
   void pump_stage_queue(int cur_step);
-  void issue_stage(const std::vector<StepPiece>& pieces);
   void wait_stage(uint64_t seq);
   void drain_stage_workers();
   size_t slot_for_issuer(int64_t issuer) const;

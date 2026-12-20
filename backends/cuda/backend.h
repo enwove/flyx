@@ -38,6 +38,7 @@
 #include <vector>
 
 #include "backends/cuda/runtime/paged/slot_owner.h"
+#include "backends/cuda/runtime/prefill_workspace_layout.h"
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/drafter_family.h"
 #include "backends/cuda/loader/weight_layout.h"
@@ -286,6 +287,8 @@ struct BackendOptions {
   // The CPU cold-expert workers (cold_pool.h) spin this long after a batch before they sleep; expert_threads sets
   // their number (0: the physical cores within the affinity and a CPU quota).
   int expert_cpu_spin_us = 2000;
+  // Dense Q4_K MLP CPU offload (-1: auto via planner when Gate 4 bit-exact, 0: off, 1: force CPU for overflow MLPs).
+  int dense_cpu = -1;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
   // off, 1 gate|up, 2 whole pairs).  threads: its workers (0: the cores but one, at most 16; explicit values capped
   // at 64); wait_us: how long a round waits for them before computing those experts itself.
@@ -494,6 +497,7 @@ struct RowBufs {
   float* pending_post_conv_weights = nullptr;
   int* moe_idx = nullptr;
   int gather_rows = -1;
+  int gather_id_rows = 0;
   size_t part_floats = 0;       // round attention partials deferred to build_seq's transient scratch pool
   size_t part_cap_floats = 0;   // prefill attention partials capacity in floats carved into `part`
   size_t gather_buf_bytes = 0;  // gather_bytes(pairs) deferred to build_seq's transient scratch pool
@@ -516,7 +520,7 @@ struct RowBufs {
 
 // RowBufs::lora_part: the slices' sums of lora_down_rows (an adapter's first product) for up to these rows, which it
 // may split over K (more rows: each block every slice, the same bits).
-constexpr int kLoraEarlyRows = 128;
+constexpr int kLoraEarlyRows = flyx::interfaces::op_sizing::kLoraEarlyRows;
 // Widths of the row buffers (floats per row), from the blocks (runtime/state.cpp).
 struct RowNeeds {
   int proj = 0, act = 0, gdn_o = 0, q = 0;  // projections, activations, GDN output, attention queries
@@ -645,9 +649,11 @@ constexpr int kGraphCountCtx = 64;
 constexpr size_t kGraphHeadNodes = 8, kMtpWindowNodes = 3, kTierNodes = 2, kStrataNodes = 12;
 constexpr size_t kGraphPoolPart = 4;
 struct PlanGraph {
-  size_t bytes = 0;       // its counted graph's (graph_size); 0 where its round's capture failed
-  int mtp_steps = 0;      // its MTP draft steps
+  size_t bytes = 0;               // its counted graph's (graph_size); 0 where its round's capture failed
+  size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
+  int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
+  bool recount = false;   // set when paged gather flags flip so the next seq_size refreshes bytes without zeroing
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room: that round runs without
 // a graph instead, and the session tries no other capture for kGraphRecent rounds (rounds of kinds that alternate
@@ -700,6 +706,8 @@ struct BatchRounds {
     size_t share = 0;    // in each of its sequences' graph_held
     unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
     uint64_t restart_gen[FLYX_MAX_ROWS]{};    // each sequence's restart_gen at capture (BatchKey::seqs' order)
+    uint64_t gather_gen = 0;                  // m->opened_epoch at capture (paged weights relayout)
+    uint64_t expert_base_epoch = 0;           // non-zero when a direct paged group loop baked host group bases
   };
   cudaStream_t st = nullptr;
   SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
@@ -988,6 +996,8 @@ struct flyx_bmodel : ModelAllocations {
   // True when the active decode plan streams dense weights through the decode dense ring: its rounds copy weights a
   // layer ahead on the host's schedule, so they run eagerly (no captured graph) and one sequence at a time.
   bool paged_streamed_dense_decode = false;
+  // True when the active decode plan executes >= 1 dense Q4_K MLP layer on CPU via cudaLaunchHostFunc (eager/serial).
+  bool paged_any_cpu_dense_decode = false;
   bool allows_graphs() const { return opt.graphs; }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
   flyx::cuda::VisionDiskStore vision_disk;  // auto-deleted temp file when vision=disk (0 VRAM, 0 locked host RAM)
@@ -1129,6 +1139,8 @@ struct flyx_bmodel : ModelAllocations {
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
   flyx::cuda::PathRates plan_rates{};
+  bool plan_q4k_rates_ready = false;
+  flyx::cuda::Q4KPanelRates plan_q4k_rates{};
   uint64_t plan_machine = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
   // bytes a second, 0 until one did.
@@ -2183,10 +2195,13 @@ struct BatchPass {
   std::vector<int> first;  // each sequence's first row in the batch
   RowView v;               // all the rows
   int rows = 0;
+  uint64_t* direct_expert_epoch = nullptr;  // set during graph capture if any MoE layer baked direct group bases
 };
 void run_batch(const BatchPass& bp);
-// Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,
-// sinks or window, MLPs and the head (a sparse MoE, gpt-oss's attention: each sequence's round alone).  Checked before
+// Whether run_batch computes a plan's target nodes: embeddings, per-layer inputs, gated delta nets, non-indexed
+// attention (including biases, sinks, windows, custom rotary/scale, v_from_k, v_norm, kv_shared, post_norm), MLPs,
+// stateless GPU-resident/mapped MoE blocks, and the head.  Stateful blocks (QSA, RelAttn, HC, PLE, post_conv/AttnRes/
+// loop MoE) and CPU/hybrid/pageable cold-expert MoE fall back to serial per-sequence rounds.  Checked before
 // anything of the batch is queued.
 bool batch_takes(const flyx_plan* p);
 
@@ -2221,8 +2236,8 @@ LayerMajor prefill_layout(const flyx_bmodel* m, int rows, int sub_rows, LayerMaj
 size_t prefill_carried_bytes(const flyx_bmodel* m, int rows, const LayerMajor& lm, uint64_t* carried_bytes_per_row);
 size_t prefill_layout_bytes(const flyx_bmodel* m, int rows, const LayerMajor& lm, uint64_t* carried_bytes_per_row);
 
-// Class 1 (paged per-layer workspace): op-specific temporary workspace views over one fixed-VA range in PagedRuntime.
-enum class WorkspaceOpKind : uint8_t { generic = 0, embed, rel_attn, moe, res_mix, head, tap, drafter_context };
+// Class 1 (paged per-layer workspace): op-specific temporary workspace views over one fixed-VA range in PagedRuntime
+// (WorkspaceOpKind and layout_prefill_workspace live in runtime/prefill_workspace_layout.h).
 size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
                                bool has_loop, int moe_experts, void* base, RowBufs* b);
 size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_rows);

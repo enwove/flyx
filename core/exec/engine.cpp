@@ -562,7 +562,108 @@ void Engine::refresh_cold_layer_caps() {
     flyx_plan_facts pf{};
     if (api_->plan_facts(bm_, &pf) == 0) {
       hardware_speeds_.cpu_cold_bit_exact_with_gpu = (pf.cpu_gpu_order != 0 && pf.exact_situ != 0);
+      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 3) ? pf.rounds : -1;
+      if (rounds_idx >= 0 && pf.hybrid_dot[rounds_idx] > 0.0) {
+        const double bw = pf.hybrid_dot[rounds_idx] / 1000.0;
+        if (hardware_speeds_.param_stamps[size_t(plan::SpeedParam::cpu_cold)].source == plan::ParamProvenance::kPrior) {
+          hardware_speeds_.cpu_cold_bytes_per_ms = bw;
+          hardware_speeds_.stamp_probe(plan::SpeedParam::cpu_cold);
+          ++hardware_speeds_.version;
+        }
+      }
+      if (rounds_idx >= 0 && pf.cpu_cold_flops[rounds_idx] > 0.0) {
+        const double fl = pf.cpu_cold_flops[rounds_idx] / 1000.0;
+        if (fl > hardware_speeds_.cpu_cold_flops_per_ms) hardware_speeds_.cpu_cold_flops_per_ms = fl;
+      }
     }
+  }
+  rebuild_dense_cpu_fits();
+}
+
+void Engine::rebuild_dense_cpu_fits() {
+  cached_dense_cpu_fits_.clear();
+  if (cached_disable_dense_cpu_ || !model_ || hardware_speeds_.cold_layer_caps.empty()) return;
+  const flyx_model_desc& d = model_->desc();
+  if (d.n_blocks <= 0 || !d.blocks || d.n_weights <= 0 || !d.weights) return;
+
+  std::vector<uint8_t> non_target(size_t(d.n_blocks), 0);
+  auto mark = [&](int bi) {
+    if (bi >= 0 && bi < d.n_blocks) non_target[size_t(bi)] = 1;
+  };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      mark(b.mtp.mlp);
+    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
+      for (int l = 0; l < b.kv_shared_mtp.layers; ++l) {
+        mark(b.kv_shared_mtp.first_layer + 2 * l);
+        mark(b.kv_shared_mtp.first_layer + 2 * l + 1);
+      }
+    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
+      mark(b.moe.mlp);
+    }
+  }
+
+  std::vector<int32_t> run_blocks;
+  if (!prefill_nodes_.empty()) {
+    run_blocks.reserve(prefill_nodes_.size());
+    for (const flyx_node& n : prefill_nodes_) {
+      if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) run_blocks.push_back(n.block);
+    }
+  } else {
+    const std::vector<flyx_node> prog = model_->prefill_program();
+    run_blocks.reserve(prog.size());
+    for (const flyx_node& n : prog) {
+      if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) run_blocks.push_back(n.block);
+    }
+  }
+  if (run_blocks.empty()) {
+    run_blocks.reserve(size_t(d.n_blocks));
+    for (int32_t i = 0; i < d.n_blocks; ++i) run_blocks.push_back(i);
+  }
+
+  auto weight_bytes = [&](int w) -> uint64_t {
+    if (w < 0 || w >= d.n_weights || !d.weights[w].t) return 0;
+    uint64_t b = d.weights[w].t->nbytes;
+    if (d.weights[w].scale) b += d.weights[w].scale->nbytes;
+    if (d.weights[w].scale2) b += d.weights[w].scale2->nbytes;
+    return b;
+  };
+
+  std::unordered_map<int32_t, int> opener_to_phys;
+  std::unordered_set<int> seen_phys;
+  int next_phys = 0;
+  int cur_phys = -1;
+  const auto& caps = hardware_speeds_.cold_layer_caps;
+  for (int32_t bi : run_blocks) {
+    const flyx_block& blk = d.blocks[bi];
+    if (blk.kind == FLYX_BLOCK_ATTN || blk.kind == FLYX_BLOCK_REL_ATTN || blk.kind == FLYX_BLOCK_GDN) {
+      auto [it, ins] = opener_to_phys.emplace(bi, next_phys);
+      if (ins) ++next_phys;
+      cur_phys = it->second;
+      continue;
+    }
+    if (blk.kind != FLYX_BLOCK_MLP || non_target[size_t(bi)]) continue;
+    int p = cur_phys;
+    if (p < 0) {
+      auto [it, ins] = opener_to_phys.emplace(bi, next_phys);
+      if (ins) ++next_phys;
+      p = it->second;
+    }
+    if (p < 0 || size_t(p) >= caps.size() || !seen_phys.insert(p).second) continue;
+    const uint32_t c = caps[size_t(p)];
+    if ((c & FLYX_COLD_CAP_DENSE_MLP_CPU) == 0) continue;
+    const auto& f = blk.mlp;
+    const uint64_t mlp_bytes = weight_bytes(f.gate) + weight_bytes(f.up) + weight_bytes(f.down);
+    if (mlp_bytes == 0 || f.hidden <= 0 || f.inter <= 0) continue;
+    plan::DenseCpuFit fit;
+    fit.physical_layer = p;
+    fit.mlp_bytes = mlp_bytes;
+    fit.mlp_flops_per_row = 6.0 * double(f.hidden) * double(f.inter);
+    fit.hidden = f.hidden;
+    fit.executable = true;
+    fit.bit_exact = (c & FLYX_COLD_CAP_DENSE_MLP_EXACT) != 0;
+    cached_dense_cpu_fits_.push_back(fit);
   }
 }
 
@@ -861,8 +962,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   {
     const std::string eh = interfaces::backend_opt_get(opt_.backend_options, "expert_hybrid");
     const std::string ep = interfaces::backend_opt_get(opt_.backend_options, "expert_path");
+    const std::string dc = interfaces::backend_opt_get(opt_.backend_options, "dense_cpu");
+    cached_disable_dense_cpu_ = (dc == "0");
     cached_allow_host_compute_ = (eh != "0" && ep != "mapped");
-    cached_force_host_compute_ = (eh == "1" || eh == "2" || ep == "hybrid");
+    cached_force_host_compute_ = (eh == "1" || eh == "2" || ep == "hybrid" || dc == "1");
   }
   interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
   interfaces::VisionQuantMode vquant = interfaces::VisionQuantMode::kQ8;
@@ -885,8 +988,15 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (!file_.add(f, err, opt_.allow_path, ModelFile::CompanionRole::Drafter)) return false;
   if (!opt_.lora_file.empty() && !file_.add(opt_.lora_file, err, opt_.allow_path, ModelFile::CompanionRole::Lora))
     return false;
-  if (opt_.vision && !opt_.mmproj_file.empty())
+  if (opt_.vision && !opt_.mmproj_file.empty()) {
+    // Said here, not as a companion the model's build finds no use for (which it names as no drafter it takes).
+    const std::vector<std::string> vision = interfaces::vision_architectures();
+    if (std::find(vision.begin(), vision.end(), file_.arch()) == vision.end())
+      return *err = "--mmproj " + opt_.mmproj_file + ": this build reads no vision projector beside a " +
+                    file_.arch() + " model (it serves text only): load it without one",
+             false;
     if (!file_.add(opt_.mmproj_file, err, opt_.allow_path, ModelFile::CompanionRole::Projector)) return false;
+  }
   const auto* ple = interfaces::ple_table(file_);
   ReadAhead ahead;
   if (!ple) ahead.start(file_);
@@ -1775,6 +1885,7 @@ void Engine::initialize_load_prices() {
       (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
   hpr.cache_dir = os::strata_profile_dir() + "/plan_cache";
   hardware_speeds_ = exec::probe_hardware(hpr);
+  rebuild_dense_cpu_fits();
 }
 
 // A context probe changes only the session layout. The open model, drafters and weights stay fixed.
@@ -2041,15 +2152,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   opt_.max_ctx = target_ctx;
 
   // Resolve the cache precision once, before opening the model.
-  {
-    uint64_t weights = 0;
-    for (int i = 0; i < model_->desc().n_weights; ++i)
-      if (const auto* w = model_->desc().weights[i].t) weights += w->nbytes;
-    constexpr uint64_t kRoomyBytes = 32000000000ull;
-    roomy_ = device_.mem_free >= weights && device_.mem_free - weights >= kRoomyBytes;
-    if (opt_.kv == FLYX_KV_DEFAULT)
-      opt_.kv = roomy() || !model_->kv_fp8_by_default() ? FLYX_KV_16 : FLYX_KV_FP8;
-  }
+  if (opt_.kv == FLYX_KV_DEFAULT)
+    opt_.kv = model_->kv_fp8_by_default() ? FLYX_KV_FP8 : FLYX_KV_16;
 
   const auto* ple = interfaces::ple_table(file_);
   // The selected model, including its drafters, is fixed before backend open.
@@ -2938,16 +3042,19 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       load_decode_plan = unified_planner_.plan(hreq);
     }
     if (opt_.verbose && !hardware_speeds_.cold_layer_caps.empty()) {
-      int eligible = 0, exact = 0, whole = 0;
+      int eligible = 0, exact = 0, whole = 0, dense_exec = 0, dense_exact = 0;
       for (int layer = 0; layer < int(hardware_speeds_.cold_layer_caps.size()); ++layer) {
         const auto caps = hardware_speeds_.cold_layer_caps[size_t(layer)];
         exact += (caps & FLYX_COLD_CAP_CPU_EXACT) != 0;
         whole += (caps & FLYX_COLD_CAP_CPU_WHOLE) != 0;
         eligible += hardware_speeds_.cold_cpu_auto_eligible(layer);
+        dense_exec += (caps & FLYX_COLD_CAP_DENSE_MLP_CPU) != 0;
+        dense_exact += (caps & FLYX_COLD_CAP_DENSE_MLP_EXACT) != 0;
       }
-      log::info("flyx: cold expert policy: CPU allowed=%d forced=%d exact=%d whole=%d auto_eligible=%d, %zu CPU candidate groups",
+      log::info("flyx: cold CPU policy: allowed=%d forced=%d experts(exact=%d whole=%d auto_eligible=%d) "
+                "dense_mlp(exec=%d exact=%d fits=%zu), %zu CPU candidate objects",
                 int(load_dec_work.allow_host_compute), int(load_dec_work.force_host_compute), exact, whole, eligible,
-                load_decode_plan.host_compute_keys.size());
+                dense_exec, dense_exact, cached_dense_cpu_fits_.size(), load_decode_plan.host_compute_keys.size());
     }
     if (load_decode_plan.ok) {
       if (!load_decode_plan.layers.empty()) decode_layout_published_ = true;
@@ -3448,6 +3555,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   ctx.expert_heat = &expert_heat_;
   ctx.hand_plan_override = hand_plan_ ? &*hand_plan_ : nullptr;
   ctx.model_name = model_file().arch();
+  ctx.dense_cpu_fits = cached_dense_cpu_fits_;
   if (step_work_model_) ctx.estimate_step_work = step_work_model_->make_planner_callback();
   // Engine-owned facts only: the allocator's fields (active phase/layout/layers, host tiers, active_weights) are
   // written once by exec::snapshot_runtime_state, never from the engine's own resource phase.

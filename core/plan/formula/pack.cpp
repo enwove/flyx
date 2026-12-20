@@ -177,20 +177,6 @@ uint64_t decode_pool_fragment_bytes(const std::vector<uint64_t>& sizes) {
   for (auto bytes : sizes) sum += align_to(bytes, kPoolSlotAlignment);
   return sum;
 }
-std::string validate_pool_layout(const ResourceManifest& m, const PoolLayout& p, uint64_t a) {
-  if (!p.valid || !std::has_single_bit(a)) return "invalid pool";
-  uint64_t last = 0;
-  std::set<int> found;
-  for (const Slot& s : p.slots) {
-    const int i = s.object_id;
-    if (size_t(i) >= m.objects.size() || !found.insert(i).second || !is_weight_object_kind(m.objects[i].kind) ||
-        !s.bytes || s.bytes != m.objects[i].bytes || s.offset % a || s.offset < last || end_of(s) < s.offset ||
-        end_of(s) > p.end_bytes)
-      return "invalid resident slot";
-    last = end_of(s);
-  }
-  return {};
-}
 uint64_t DualCopyBudget::dual_copy_watermark() const {
   return std::min(max_prefill_arena_bytes, safe_free_pinned_bytes);
 }
@@ -587,47 +573,6 @@ bool keep_in_arena(Keep k, bool include_lent) {
   return k == Keep::streamed || (include_lent && k == Keep::lent);
 }
 
-void count_legacy_vmm_granules(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk, uint64_t gran,
-                               uint32_t object_kind_mask, uint64_t* out_mapped, uint64_t* out_unmapped) {
-  *out_mapped = 0;
-  *out_unmapped = 0;
-  if (gran == 0) return;
-  std::vector<std::vector<uint32_t>> refs(m.objects.size());
-
-  auto acquire = [&](const Piece& p) {
-    if (p.bytes == 0 || p.object < 0 || size_t(p.object) >= wp.keep.size() ||
-        wp.keep[size_t(p.object)] != Keep::streamed || !kind_in_mask(m.objects[size_t(p.object)].kind, object_kind_mask))
-      return;
-    auto& r = refs[size_t(p.object)];
-    const uint64_t g0 = p.offset / gran;
-    const uint64_t g1 = (p.offset + p.bytes + gran - 1) / gran;
-    if (r.size() < g1) r.resize(size_t(g1), 0);
-    for (uint64_t g = g0; g < g1; ++g) {
-      if (r[size_t(g)]++ == 0) ++(*out_mapped);
-    }
-  };
-  auto release = [&](const Piece& p) {
-    if (p.bytes == 0 || p.object < 0 || size_t(p.object) >= wp.keep.size() ||
-        wp.keep[size_t(p.object)] != Keep::streamed || !kind_in_mask(m.objects[size_t(p.object)].kind, object_kind_mask))
-      return;
-    auto& r = refs[size_t(p.object)];
-    const uint64_t g0 = p.offset / gran;
-    const uint64_t g1 = (p.offset + p.bytes + gran - 1) / gran;
-    for (uint64_t g = g0; g < g1 && g < r.size(); ++g) {
-      if (r[size_t(g)] > 0 && --r[size_t(g)] == 0) ++(*out_unmapped);
-    }
-  };
-
-  for (const Piece& p : walk.pull_before_first) acquire(p);
-  for (const StepWalk& sw : walk.steps) {
-    for (const Piece& p : sw.allocate) acquire(p);
-    for (const Piece& p : sw.pull_for_next) acquire(p);
-    for (const Piece& p : sw.release) release(p);
-  }
-}
-
-// The search and final binding must use the same lifetime order and offsets.
-// Size-only probes skip materializing copy lists, never the packing constraints.
 StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk,
                                   const StreamArenaOptions& options, bool emit) {
   if (!walk.valid) return fail_plan(std::string("walk is invalid: ") + (walk.error ? walk.error : "unknown"));
@@ -637,7 +582,6 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
 
   StreamArenaPlan plan;
   plan.alignment_bytes = options.alignment_bytes;
-  plan.strategy = options.strategy;
   plan.object_kind_mask = options.object_kind_mask;
   const bool pack_workspace = options.include_workspace && ((options.object_kind_mask & kWorkspaceClassBit) != 0u);
   plan.include_workspace = pack_workspace;
@@ -651,11 +595,7 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     plan.step_workspace_offsets.assign(size_t(n_steps), ~uint64_t(0));
   }
 
-  if (emit && options.compute_legacy_vmm) {
-    count_legacy_vmm_granules(m, wp, walk, options.legacy_vmm_granule_bytes, options.object_kind_mask,
-                              &plan.legacy_vmm_mapped_granules, &plan.legacy_vmm_unmapped_granules);
-  }
-
+  // ---- 2. Extract exact [acquire_step, release_step] lifetimes for every arena-packed piece in object_kind_mask
   size_t est_lifetimes = walk.pull_before_first.size();
   for (const StepWalk& sw : walk.steps) est_lifetimes += sw.allocate.size() + sw.pull_for_next.size();
   plan.lifetimes.reserve(est_lifetimes);
@@ -916,43 +856,13 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   const uint64_t align = options.alignment_bytes;
   uint64_t max_end = 0;
 
-  if (options.strategy == StreamArenaStrategy::step_order_first_fit) {
-    std::vector<std::vector<int>> blocks_at_acquire(size_t(n_steps + 1));
-    for (const AllocationBlock& b : blocks) {
-      blocks_at_acquire[size_t(b.acquire_step + 1)].push_back(b.block_id);
-    }
-    std::vector<int> active;
-    std::vector<std::pair<uint64_t, uint64_t>> occupied;
-
-    for (int acq_idx = 0; acq_idx <= n_steps; ++acq_idx) {
-      auto& b_ids = blocks_at_acquire[size_t(acq_idx)];
-      if (b_ids.empty()) continue;
-      const int acq = acq_idx - 1;
-      const int live_start = std::max(acq, 0);
-      active.erase(std::remove_if(active.begin(), active.end(),
-                                  [&](int bid) { return blocks[size_t(bid)].release_step < live_start; }),
-                   active.end());
-      std::sort(b_ids.begin(), b_ids.end(), [&](int a, int b) {
-        const auto& ba = blocks[size_t(a)];
-        const auto& bb = blocks[size_t(b)];
-        if (ba.total_bytes != bb.total_bytes) return ba.total_bytes > bb.total_bytes;
-        if (ba.release_step != bb.release_step) return ba.release_step > bb.release_step;
-        return ba.block_id < bb.block_id;
-      });
-      for (int bid : b_ids) {
-        AllocationBlock& blk = blocks[size_t(bid)];
-        occupied.clear();
-        occupied.reserve(active.size());
-        for (int aid : active) {
-          const AllocationBlock& other = blocks[size_t(aid)];
-          occupied.push_back({other.arena_offset, other.arena_offset + other.total_bytes});
-        }
-        blk.arena_offset = lowest_free_aligned_offset(occupied, blk.total_bytes, align);
-        max_end = std::max(max_end, blk.arena_offset + blk.total_bytes);
-        active.push_back(bid);
-      }
-    }
-  } else {
+  {
+    // Offline static interval packing: evaluate two deterministic orders — (1) largest-first (bytes desc,
+    // duration desc) and (2) longest-first (duration desc, bytes desc) — and keep whichever packs into the
+    // smaller arena. Long-lived row_result bands packed first form flat shelves at low offsets so single-step
+    // [s, s] workspaces drop cleanly atop each step's ceiling without cross-step height fragmentation; when
+    // workspaces dominate without long shelves, largest-first wins.
+    // pack_mode: 0 = size-first, 1 = duration-first, 2 = reverse-step (release_step desc, propagates pinned suffix parity).
     struct PackItem {
       uint64_t total_bytes = 0;
       int first_live_step = 0;

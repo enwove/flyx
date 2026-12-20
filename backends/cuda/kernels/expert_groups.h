@@ -19,7 +19,7 @@ struct GroupedGatherPlane {
 };
 
 struct GroupedGatherPlanes {
-  GroupedGatherPlane plane[4]{};
+  GroupedGatherPlane plane[6]{};
   int count = 0, blocks = 0, group_experts = 0;
 };
 

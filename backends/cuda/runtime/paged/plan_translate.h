@@ -129,13 +129,12 @@ inline bool is_weight_object_class(ObjectClass k) {
 inline HostTier resolve_retire_host_tier(const ObjectRecord& rec, bool demoting_to_host_read) {
   if (demoting_to_host_read) {
     return ((rec.kind == ObjectClass::expert_group || rec.kind == ObjectClass::kv_exact) &&
-            rec.planned_host_pageable == 1)
+            rec.planned_host_tier == HostTier::pageable)
                ? HostTier::pageable
                : HostTier::pinned;
   }
-  if (rec.planned_host_pageable == 1) return HostTier::pageable;
-  if (rec.planned_host_pageable == 0) return HostTier::pinned;
-  return rec.host_pageable ? HostTier::pageable : HostTier::pinned;
+  if (rec.planned_host_tier != HostTier::none) return rec.planned_host_tier;
+  return rec.host_tier == HostTier::pageable ? HostTier::pageable : HostTier::pinned;
 }
 
 PlanInput layout_to_input(const flyx_res_layout& lay, uint32_t phase, const char* op);

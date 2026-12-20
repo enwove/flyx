@@ -285,7 +285,6 @@ struct ExecutionMetrics {
   double d2h_ms = 0.0;
   uint64_t stage_bytes = 0;
   double stage_ms = 0.0;
-  bool stage_exclusive = false;
 
   bool cpu_in_kernels = false;
   double host_read_bytes = 0.0;

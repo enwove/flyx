@@ -130,6 +130,18 @@ void check_copy_bytes() {
         "Inkling-2: a global layer's copy 576 bytes a position at 2 bits, 1,088 at 3 (16 words, as 4 bits); none of a "
         "sliding window's; nothing without a full-attention cache");
 
+  flyx_state grouped{};
+  grouped.kind = FLYX_STATE_KV;
+  grouped.n_kv = 1;
+  grouped.head_dim = 128;
+  grouped.layers = 2;
+  auto draft = grouped;
+  draft.layers = 1;
+  draft.draft = 1;
+  check(plan::copy_position_bytes(desc_of({grouped, draft}), 3) == 0,
+        "grouped and drafter caches cannot determine the tiered copy stride");
+  check(plan::copy_words(192, 3) == 20 && plan::copy_words(96, 3) == 10,
+        "3-bit tails use the larger of four- and eight-lane packing");
   auto wide = plain27;
   flyx_state first{};
   first.kind = FLYX_STATE_KV;
@@ -146,6 +158,28 @@ void check_copy_bytes() {
 
 int main() {
   flyx::test::print_passes = true;
+  {
+    constexpr uint64_t unit = 1ull << 20;
+    check(plan::paged_prefill_device_reserve(8192 * unit, false, -1, 0, 2 * unit) == 384 * unit &&
+              plan::paged_prefill_device_reserve(32768 * unit, false, -1, 0, 2 * unit) == 32768 * unit / 40 &&
+              plan::paged_prefill_device_reserve(8192 * unit, false, 0, 0, 2 * unit) == 0,
+          "VMM without a device floor keeps the Linux default or the explicit user override");
+    flyx_memory_info info{};
+    info.total = 8192 * unit;
+    info.free = 2048 * unit;
+    info.weights = 1024 * unit;
+    info.workspace = 128 * unit;
+    info.process = 1408 * unit;
+    auto held = plan::held_of(info);
+    check(held.total == info.total && held.runtime_known && held.runtime == 256 * unit &&
+              held.others == 4736 * unit, "GPU use separates owned weights and workspace from runtime and peers");
+    for (auto process : {0, 1024, 6400}) {
+      info.process = process * unit;
+      held = plan::held_of(info);
+      check(!held.runtime_known && !held.runtime && held.total == info.total && held.others == 4992 * unit,
+            "unknown or inconsistent process usage cannot be attributed to the runtime");
+    }
+  }
   // Isolate unit tests from the runner's physical RAM, CMA, cgroup limits, and /proc/zoneinfo.
   const os::ScopedHostMemoryForTest default_host_mem([] {
     os::HostMemory m;

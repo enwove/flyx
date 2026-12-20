@@ -1093,6 +1093,125 @@ void test_select() {
                 same ? "ok" : "FAIL", tw, depths, deepest, branches);
     g_fail += !same;
   }
+
+  // Gate 4: zero-copy pinned host_read selector codebooks (cudaHostAllocMapped + cudaHostGetDevicePointer) with
+  // shared-memory pred[prev] caching match GPU-resident codebooks 0-ULP bit-for-bit across odd, typical (256), and
+  // large (2048) ranks, greedy and coupled sampling, softcap modes, and selector_walk / selector_tree.
+  {
+    const int Vh = 4096;
+    const int hw_rows = 8, hw_width = 7, hw_tw = 11;
+    DevParams* Ph = params(42);
+    DevParams hph{};
+    hph.position = 42;
+    hph.anchor = 777;
+    CK(cudaMemcpy(Ph, &hph, sizeof(hph), cudaMemcpyHostToDevice));
+    DevGen* Gh = gen_params(0.75f, 1.f, 0, 987654321ull);
+    int* dr_gpu = dev<int>(16);
+    int* dr_host = dev<int>(16);
+    float *pg_gpu = dev<float>(16), *mg_gpu = dev<float>(16);
+    float *pg_host = dev<float>(16), *mg_host = dev<float>(16);
+    TreeRows *tg_gpu = dev<TreeRows>(1), *tg_host = dev<TreeRows>(1);
+
+    for (const auto& [kh, rh] : {std::pair{16, 256}, std::pair{16, 37}, std::pair{256, 256}, std::pair{16, 2048}}) {
+      std::vector<int> cand_h(size_t(hw_rows) * kh);
+      Vec unary_h = randv(size_t(hw_rows) * kh, 2.0);
+      for (int r = 0; r < hw_rows; ++r) {
+        for (int c = 0; c < kh; ++c) {
+          cand_h[size_t(r) * kh + c] = int((uint64_t(r) * 997u + uint64_t(c) * 13u + 17u) % uint64_t(Vh));
+          unary_h[size_t(r) * kh + c] = double(float(unary_h[size_t(r) * kh + c]));
+        }
+      }
+      int* d_cand = dev<int>(cand_h.size());
+      CK(cudaMemcpy(d_cand, cand_h.data(), cand_h.size() * sizeof(int), cudaMemcpyHostToDevice));
+      float* d_unary = up(unary_h);
+      Vec hid_h = randv(size_t(hw_rows) * rh, 0.25);
+      float* d_hid = up(hid_h);
+
+      Vec pr_h = randv(size_t(Vh) * rh, 0.2), sc_h = randv(size_t(Vh) * rh, 0.2);
+      round_bf16(pr_h);
+      round_bf16(sc_h);
+      bf16* d_pr_gpu = up_bf16(pr_h);
+      bf16* d_sc_gpu = up_bf16(sc_h);
+
+      std::vector<uint16_t> pr_u16(pr_h.size()), sc_u16(sc_h.size());
+      for (size_t i = 0; i < pr_h.size(); ++i) pr_u16[i] = to_bf16(pr_h[i]);
+      for (size_t i = 0; i < sc_h.size(); ++i) sc_u16[i] = to_bf16(sc_h[i]);
+      bf16 *h_pr = nullptr, *h_sc = nullptr;
+      bf16 *d_pr_host = nullptr, *d_sc_host = nullptr;
+      CK(cudaHostAlloc(&h_pr, pr_u16.size() * sizeof(uint16_t), cudaHostAllocMapped));
+      CK(cudaHostAlloc(&h_sc, sc_u16.size() * sizeof(uint16_t), cudaHostAllocMapped));
+      std::memcpy(h_pr, pr_u16.data(), pr_u16.size() * sizeof(uint16_t));
+      std::memcpy(h_sc, sc_u16.data(), sc_u16.size() * sizeof(uint16_t));
+      CK(cudaHostGetDevicePointer(&d_pr_host, h_pr, 0));
+      CK(cudaHostGetDevicePointer(&d_sc_host, h_sc, 0));
+
+      bool all_exact = true;
+      for (int sampled : {0, 1}) {
+        const DevGen* G = sampled ? Gh : nullptr;
+        for (const auto& [cap, mode] :
+             {std::pair{0.f, FLYX_DFLASH2_SOFTCAP_BEFORE}, std::pair{3.f, FLYX_DFLASH2_SOFTCAP_BEFORE},
+              std::pair{3.f, FLYX_DFLASH2_SOFTCAP_AFTER}}) {
+          selector_walk(Ph, d_cand, d_unary, kh, d_hid, rh, d_pr_gpu, d_sc_gpu, hw_width, nullptr, dr_gpu, 0, cap,
+                        mode, G, pg_gpu, mg_gpu);
+          selector_walk(Ph, d_cand, d_unary, kh, d_hid, rh, d_pr_host, d_sc_host, hw_width, nullptr, dr_host, 0, cap,
+                        mode, G, pg_host, mg_host);
+          const auto wg = down_i(dr_gpu, hw_width);
+          const auto wh = down_i(dr_host, hw_width);
+          std::vector<float> pgg(hw_width), pgh(hw_width), mgg(hw_width), mgh(hw_width);
+          CK(cudaMemcpy(pgg.data(), pg_gpu, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(pgh.data(), pg_host, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(mgg.data(), mg_gpu, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(mgh.data(), mg_host, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
+          all_exact = all_exact && wg == wh &&
+                      std::memcmp(pgg.data(), pgh.data(), hw_width * sizeof(float)) == 0 &&
+                      std::memcmp(mgg.data(), mgh.data(), hw_width * sizeof(float)) == 0;
+
+          // Verify greedy un-softcapped walk against float64 reference as well (guards s_pr load correctness).
+          if (!sampled && cap == 0.f) {
+            int pv = hph.anchor;
+            std::vector<int> ref_w;
+            for (int s = 0; s < hw_width; ++s) {
+              int best = 0;
+              double bs = -1e300;
+              for (int c = 0; c < kh; ++c) {
+                const int cid = cand_h[size_t(s) * kh + c];
+                double e = 0.0;
+                for (int i = 0; i < rh; ++i)
+                  e += pr_h[size_t(pv) * rh + i] * double(float(hid_h[size_t(s) * rh + i])) *
+                       sc_h[size_t(cid) * rh + i];
+                const double sc = unary_h[size_t(s) * kh + c] + e;
+                if (sc > bs) bs = sc, best = c;
+              }
+              pv = cand_h[size_t(s) * kh + best];
+              ref_w.push_back(pv);
+            }
+            all_exact = all_exact && wg == ref_w;
+          }
+
+          selector_tree(Ph, d_cand, d_unary, kh, d_hid, rh, d_pr_gpu, d_sc_gpu, hw_tw, hw_rows, nullptr, dr_gpu,
+                        tg_gpu, 0, cap, mode, G);
+          selector_tree(Ph, d_cand, d_unary, kh, d_hid, rh, d_pr_host, d_sc_host, hw_tw, hw_rows, nullptr, dr_host,
+                        tg_host, 0, cap, mode, G);
+          const auto tg = down_i(dr_gpu, hw_tw);
+          const auto th = down_i(dr_host, hw_tw);
+          TreeRows rg{}, rh_tr{};
+          CK(cudaMemcpy(&rg, tg_gpu, sizeof(rg), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(&rh_tr, tg_host, sizeof(rh_tr), cudaMemcpyDeviceToHost));
+          all_exact = all_exact && tg == th && std::memcmp(&rg, &rh_tr, sizeof(TreeRows)) == 0;
+        }
+      }
+      CK(cudaFreeHost(h_pr));
+      CK(cudaFreeHost(h_sc));
+      CK(cudaFree(d_pr_gpu));
+      CK(cudaFree(d_sc_gpu));
+      CK(cudaFree(d_hid));
+      CK(cudaFree(d_unary));
+      CK(cudaFree(d_cand));
+      std::printf("  %-4s selector_walk/tree host_read vs GPU 0-ULP parity (k=%d, rank=%d)\n",
+                  all_exact ? "ok" : "FAIL", kh, rh);
+      g_fail += !all_exact;
+    }
+  }
 }
 
 void test_stop_decide() {

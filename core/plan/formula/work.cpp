@@ -251,7 +251,9 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
       case FLYX_BLOCK_ATTN: {
         const auto& a = b.attn;
         attention(a);
-        dense({a.norm.w, a.q_norm.w, a.k_norm.w, a.has_post_norm ? a.post_norm.w : -1}, 0, 0);
+        const bool gate = a.gate == FLYX_GATE_SEPARATE;
+        dense({a.norm.w, a.q_norm.w, a.k_norm.w, a.has_post_norm ? a.post_norm.w : -1, gate ? a.gate_w : -1},
+              gate ? 2. * a.hidden * a.n_heads * a.head_dim : 0., 0);
         break;
       }
       case FLYX_BLOCK_REL_ATTN: {

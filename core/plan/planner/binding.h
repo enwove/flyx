@@ -74,10 +74,6 @@ interfaces::ManifestRequest hand_plan_request(const HandPlan& plan, const interf
 bool check_hand_plan_shape(const HandPlan& plan, const interfaces::ManifestRequest& actual, std::string* err);
 
 bool check_hand_plan_fit(const WalkResult& walk_result, const interfaces::ResourceManifest& manifest,
-                         uint64_t device_budget_bytes, uint64_t pinned_budget_bytes, std::string* err,
-                         uint64_t ram_budget_bytes = 0, uint64_t legacy_freed_host_bytes = 0);
-
-bool check_hand_plan_fit(const WalkResult& walk_result, const interfaces::ResourceManifest& manifest,
                          const Limits& budgets, std::string* err);
 std::string format_hand_plan_json(const HandPlan& plan, const std::string& description = {});
 

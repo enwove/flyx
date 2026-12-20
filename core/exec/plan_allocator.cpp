@@ -278,28 +278,16 @@ void PlanAllocator::evict_lru_if_full() {
 }
 
 bool PlanAllocator::has_active_decode_session(uint64_t session_id) const noexcept {
-  if (!active_valid_ || active_phase_ != 1) return false;
-  if (active_.key.session_id == session_id) return true;
-  for (const ActiveEntry& e : active_decode_keys_)
-    if (e.key.session_id == session_id) return true;
-  return false;
+  return decode_binding(session_id).epoch != 0;
 }
 
-uint64_t PlanAllocator::active_decode_layout_hash(uint64_t session_id) const noexcept {
-  if (!active_valid_ || active_phase_ != 1) return 0;
-  if (active_.key.session_id == session_id) return active_.layout_hash;
-  for (const ActiveEntry& e : active_decode_keys_)
-    if (e.key.session_id == session_id) return e.layout_hash;
-  return 0;
-}
-
-uint64_t PlanAllocator::active_decode_resident_hash(uint64_t session_id) const noexcept {
-  if (active_valid_ && active_phase_ == 1) {
-    if (active_.key.session_id == session_id) return active_.resident_hash;
-    for (const ActiveEntry& e : active_decode_keys_)
-      if (e.key.session_id == session_id) return e.resident_hash;
-  }
-  return last_decode_resident_hash_;
+PlanAllocator::DecodeBinding PlanAllocator::decode_binding(uint64_t session_id) const noexcept {
+  if (!active_valid_ || active_phase_ != 1) return {};
+  // A compatible sibling publish leaves this session's mapping and generation intact.
+  if (active_.key.session_id == session_id) return {active_.layout_hash, active_.resident_hash, active_.epoch};
+  for (const auto& e : active_decode_keys_)
+    if (e.key.session_id == session_id) return {e.layout_hash, e.resident_hash, e.epoch};
+  return {};
 }
 
 void PlanAllocator::recompute_decode_pool_hash() {
@@ -433,7 +421,7 @@ void PlanAllocator::fill_decode_identity(plan::RealProbe* st) const {
 
 void PlanAllocator::fill_decode_identity(plan::RealProbe* st, uint64_t session_id) const {
   fill_decode_identity(st);
-  if (active_phase_ == 1) st->active_layout_hash = active_decode_layout_hash(session_id);
+  if (active_phase_ == 1) st->active_layout_hash = decode_binding(session_id).layout_hash;
 }
 
 void PlanAllocator::fill_snapshot(plan::RealProbe* st, bool include_prefill_facts) const {
@@ -712,7 +700,6 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     arena_opt.object_kind_mask = req.active_classes_mask;
     arena_opt.include_workspace = (p.phase == 0);
     arena_opt.include_lent = ckey.include_lent;
-    arena_opt.compute_legacy_vmm = false;
     arena_opt.carried_prefill_bytes = carried_bytes;
     if (p.phase == 0 && !cur_decode_layout.slots.empty()) {
       arena_opt.decode_layout = &cur_decode_layout;
@@ -1023,7 +1010,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       }
       if (changed) mark_inputs_changed();
     }
-    out.failure = PrepareFailure::backend_unknown;
+    out.backend_rc = rc;
+    if (rc == FLYX_ERR_OOM) out.failure = PrepareFailure::backend_oom;
+    else if (rc == FLYX_ERR_HOST_OOM) out.failure = PrepareFailure::backend_host_oom;
+    else out.failure = PrepareFailure::backend_unknown;
     const char* op = (p.phase == 1) ? "enter_decode" : "enter_prefill";
     const char* berr = req.api->last_error ? req.api->last_error() : "resource publish failed";
     out.error = std::string("PlanAllocator::prepare ") + op + " failed: " + (berr ? berr : "unknown error");
@@ -1183,12 +1173,12 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         active_decode_keys_.erase(active_decode_keys_.begin());
       }
     }
-    active_decode_keys_.push_back({next_active_key, entry->layout_hash, entry->padded_need, next_res_hash});
+    active_decode_keys_.push_back({next_active_key, entry->layout_hash, entry->padded_need, next_res_hash, epoch_ + 1});
   } else {
     active_decode_keys_.clear();
   }
   active_valid_ = true;
-  active_ = {next_active_key, entry->layout_hash, entry->padded_need, next_res_hash};
+  active_ = {next_active_key, entry->layout_hash, entry->padded_need, next_res_hash, epoch_ + 1};
   active_phase_ = p.phase;
   if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
   active_recheck_ = p.phase == 0;

@@ -1146,4 +1146,138 @@ if stack_t:
     check(all(m & narrow == narrow and not m & wide for m in stack), "only the 1..2-row ones with a stack's runs",
           stack)
 
+# WarpsType<F> parity and IQ2_S/IQ2_XS/IQ3_XXS/IQ3_S warps/warps8 rules (PR #515), plus 9-12 / 13-16 / 9-16 dp4a
+# rules emitted by `cuda_bench tune blocks_round`.
+with open(os.path.join(ROOT, "backends/cuda/kernels/gemm_blocks_round_impl.cuh"), encoding="utf-8") as f:
+    impl_warps_types = frozenset(re.findall(r"struct WarpsType<F([A-Z0-9_]+)>", f.read()))
+check(gen.WARPS_TYPES == impl_warps_types, "WARPS_TYPES matches WarpsType<F> specializations in CUDA header",
+      (sorted(gen.WARPS_TYPES), sorted(impl_warps_types)))
+check(gen.WARPS8_TYPES == impl_warps_types - {"Q6_K"}, "WARPS8_TYPES matches WarpsType<F> excluding Q6_K",
+      (sorted(gen.WARPS8_TYPES), sorted(impl_warps_types - {"Q6_K"})))
+
+IQ_WARPS_AND_DP4A = """
+sku = "a"
+architectures = ["12.0"]
+[rules]
+blocks_round = [
+  { types = ["IQ2_S"], rows = [5, 6], n_max = 5120, tensor_cores = "warps" },
+  { types = ["IQ2_S"], rows = [9, 12], n_max = 5120, tensor_cores = "warps8" },
+  { types = ["IQ2_XS"], rows = [7, 8], n_max = 5120, tensor_cores = "warps8" },
+  { types = ["IQ2_XS"], rows = [13, 16], n_max = 5120, tensor_cores = "warps" },
+  { types = ["IQ3_XXS"], rows = [5, 6], n_min = 2048, n_max = 5120, tensor_cores = "warps8" },
+  { types = ["IQ3_XXS"], rows = [9, 16], n_min = 2048, n_max = 5120, tensor_cores = "warps" },
+  { types = ["IQ3_S"], rows = [7, 8], n_min = 6144, n_max = 12288, tensor_cores = "warps" },
+  { types = ["IQ3_S"], rows = [9, 16], n_min = 6144, n_max = 12288, tensor_cores = "warps8" },
+  { types = ["Q6_K"], rows = [7, 8], n_max = 5120, tensor_cores = "warps" },
+  { types = ["Q8_0"], rows = [9, 12], n_max = 5120, kernel = 16, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [13, 16], n_max = 5120, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { types = ["IQ2_S"], rows = [9, 12], n_min = 5120, columns = 4, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q5_1"], rows = [9, 16], n_max = 5120, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { defaults = true },
+]
+"""
+iq_t, iq_err = generate({"a": IQ_WARPS_AND_DP4A})
+check(iq_t is not None, "IQ2_S/IQ2_XS/IQ3_XXS/IQ3_S warps/warps8 and 9-12/13-16/9-16 dp4a rules generate", iq_err)
+if iq_t:
+    own_r = [r for r in entries(iq_t, "kBlocksRound") if r.startswith("{0,")]
+    cfg16_c1 = int(re.search(r"X\((\d+), 16, 1, 0, 16, 1, 1\)", iq_t).group(1))
+    cfg12_c4 = int(re.search(r"X\((\d+), 12, 4, 0, 16, 1, 1\)", iq_t).group(1))
+    expected_head = [
+        "{0, FLYX_DT_GGML_IQ2_S, 5, 6, 0, 5120, -1, 5}",
+        "{0, FLYX_DT_GGML_IQ2_S, 9, 12, 0, 5120, -1, 7}",
+        "{0, FLYX_DT_GGML_IQ2_XS, 7, 8, 0, 5120, -1, 7}",
+        "{0, FLYX_DT_GGML_IQ2_XS, 13, 16, 0, 5120, -1, 5}",
+        "{0, FLYX_DT_GGML_IQ3_XXS, 5, 6, 2048, 5120, -1, 7}",
+        "{0, FLYX_DT_GGML_IQ3_XXS, 9, 16, 2048, 5120, -1, 5}",
+        "{0, FLYX_DT_GGML_IQ3_S, 7, 8, 6144, 12288, -1, 5}",
+        "{0, FLYX_DT_GGML_IQ3_S, 9, 16, 6144, 12288, -1, 7}",
+        "{0, FLYX_DT_GGML_Q6_K, 7, 8, 0, 5120, -1, 5}",
+        f"{{0, FLYX_DT_GGML_Q8_0, 9, 12, 0, 5120, {cfg16_c1}, 0}}",
+        f"{{0, FLYX_DT_GGML_Q8_0, 13, 16, 0, 5120, {cfg16_c1}, 0}}",
+        f"{{0, FLYX_DT_GGML_IQ2_S, 9, 12, 5120, {INF}, {cfg12_c4}, 0}}",
+        f"{{0, FLYX_DT_GGML_Q5_1, 9, 16, 0, 5120, {cfg16_c1}, 0}}",
+    ]
+    check(own_r[:len(expected_head)] == expected_head,
+          "emitted kBlocksRound tuples match kernel IDs (5 warps, 7 warps8) and 12/16-row dp4a configs",
+          own_r[:len(expected_head)])
+    tc_mat = reach_mat(iq_t, "kReachRoundTc")
+    dp4a_mat = reach_mat(iq_t, "kReachRoundDp4a")
+    for dt, want_bits in (("IQ2_S", (1 << 6) | (1 << 11)), ("IQ2_XS", (1 << 10) | (1 << 7)),
+                          ("IQ3_XXS", (1 << 10) | (1 << 7)), ("IQ3_S", (1 << 6) | (1 << 11))):
+        di = gen.GGML_TYPES.index(dt)
+        check((tc_mat[5][di] & want_bits) == want_bits and (tc_mat[6][di] & want_bits) == want_bits,
+              f"{dt}: sm_120 and any buckets reach its warps/warps8 kernels", (hex(tc_mat[5][di]), hex(want_bits)))
+        check((tc_mat[0][di] & want_bits) == 0,
+              f"{dt}: unrelated sm_80 bucket does not reach sm_120-only warps/warps8 kernels", hex(tc_mat[0][di]))
+    check((dp4a_mat[5][gen.GGML_TYPES.index("Q8_0")] & (1 << cfg16_c1)) != 0 and
+          (dp4a_mat[5][gen.GGML_TYPES.index("IQ2_S")] & (1 << cfg12_c4)) != 0,
+          "kReachRoundDp4a marks both 12-row and kernel=16 9-12 dp4a configs reachable on sm_120")
+
+round_refusals = {
+    "Q6_K with warps8": (
+        '{ types = ["Q6_K"], rows = [5, 8], tensor_cores = "warps8" }', '"warps8"'),
+    "mixed IQ3_S and Q6_K with warps8": (
+        '{ types = ["IQ3_S", "Q6_K"], rows = [5, 8], tensor_cores = "warps8" }', '"warps8"'),
+    "unsupported IQ2_XXS with warps": (
+        '{ types = ["IQ2_XXS"], rows = [5, 8], tensor_cores = "warps" }', '"warps"'),
+    "unsupported Q8_0 with warps8": (
+        '{ types = ["Q8_0"], rows = [5, 8], tensor_cores = "warps8" }', '"warps8"'),
+    "untyped rule with warps": (
+        '{ rows = [5, 8], tensor_cores = "warps" }', '"warps"'),
+    "untyped rule with warps8": (
+        '{ rows = [5, 8], tensor_cores = "warps8" }', '"warps8"'),
+    "9-12 dp4a rule missing kernel = 16 for 16-row-only config": (
+        '{ types = ["Q8_0"], rows = [9, 12], n_max = 5120, columns = 1, ahead = 0, warps = 16, staged = 1 }',
+        "configuration (12, 1, 0, 16, 1, 1) is not compiled"),
+    "9-16 dp4a rule with kernel = 12 smaller than hi": (
+        '{ types = ["Q8_0"], rows = [9, 16], kernel = 12, columns = 2, ahead = 0, warps = 16, staged = 1 }',
+        "a kernel that holds them"),
+    "10-16 dp4a rule straddling 12/16 without kernel = 16": (
+        '{ types = ["Q8_0"], rows = [10, 16], columns = 1, ahead = 0, warps = 16, staged = 1 }',
+        "rows within one kernel's"),
+}
+for what, (rule, says) in round_refusals.items():
+    _, err = generate({"a": f'sku = "a"\n[rules]\nblocks_round = [{rule}, {{ defaults = true }}]\n'})
+    check(err is not None and says in err, "refused: " + what, err)
+
+# Exhaustive mirror of bench/microbench/tune.cu's kRoundClasses + round_candidates + print_round_rule: every rule
+# cuda_bench tune blocks_round can emit for any row class and candidate must be accepted by gen_gemm_tables.py.
+cand_rounds = [gen.round_key(c) for c in gen._load_toml(CANDIDATES)["blocks_round"]]
+tune_held = lambda rows: 1 if rows <= 1 else 2 if rows <= 2 else 4 if rows <= 4 else 8 if rows <= 8 else 12 if rows <= 12 else 16  # noqa: E731
+tune_classes = ((1, 1, 1), (2, 2, 2), (3, 4, 4), (5, 6, 6), (7, 8, 8), (9, 12, 12), (13, 16, 16))
+with open(os.path.join(ROOT, "bench/microbench/tune.cu"), encoding="utf-8") as f:
+    tune_src = f.read()
+m_classes = re.search(r"kRoundClasses\[\]\s*=\s*\{(.*?)\};", tune_src)
+parsed_classes = tuple(tuple(int(x) for x in m) for m in re.findall(r"\{(\d+),\s*(\d+),\s*(\d+)\}", m_classes.group(1))) if m_classes else ()
+check(parsed_classes == tune_classes, "tune.cu kRoundClasses matches tested 7 row classes (splitting 9-12 and 13-16)",
+      parsed_classes)
+emitted_rules = []
+for lo, hi, rows in tune_classes:
+    h = tune_held(rows)
+    for r, col, ahead, warps, staged, parts in cand_rounds:
+        if r == h or (rows == 1 and r == 2) or (h == 12 and r == 16):
+            fields = [f'types = ["Q8_0"]', f"rows = [{lo}, {hi}]"]
+            if r != tune_held(hi) or tune_held(lo) != tune_held(hi):
+                fields.append(f"kernel = {r}")
+            fields += [f"columns = {col}", f"ahead = {ahead}"]
+            if warps != 8:
+                fields.append(f"warps = {warps}")
+            if staged:
+                fields.append(f"staged = {staged}")
+            if parts != 1:
+                fields.append(f"parts = {parts}")
+            emitted_rules.append("  { " + ", ".join(fields) + " },")
+    for eng in ("rows", "split", "split1") + (("columns", "split_columns") if rows <= 8 else ()):
+        emitted_rules.append(f'  {{ types = ["Q8_0"], rows = [{lo}, {hi}], tensor_cores = "{eng}" }},')
+    emitted_rules.append(
+        f'  {{ types = [{", ".join(chr(34) + t + chr(34) for t in sorted(gen.WARPS_TYPES))}], '
+        f'rows = [{lo}, {hi}], tensor_cores = "warps" }},')
+    emitted_rules.append(
+        f'  {{ types = [{", ".join(chr(34) + t + chr(34) for t in sorted(gen.WARPS8_TYPES))}], '
+        f'rows = [{lo}, {hi}], tensor_cores = "warps8" }},')
+emitted_rules.append("  { defaults = true },")
+all_tune_t, all_tune_err = generate({"a": 'sku = "a"\n[rules]\nblocks_round = [\n' + "\n".join(emitted_rules) + "\n]\n"})
+check(all_tune_t is not None,
+      f"all {len(emitted_rules) - 1} candidate rules emitted by tune.cu pass gen_gemm_tables.py cleanly", all_tune_err)
+
 sys.exit(finish("gen_gemm_tables_test"))

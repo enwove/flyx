@@ -8,6 +8,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/offload/dense_cpu_mlp_runtime.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 
@@ -42,6 +43,7 @@ struct DenseObject {
   uint8_t* baseline_base = nullptr;  // fixed-VA / host_read baseline set by bind_paged_weights
   uint8_t* last_bound_base = nullptr;
   bool currently_resident = false;
+  bool currently_cpu_mlp = false;
   bool test_gpu_accessible = false;  // used only by synthetic from_test fixtures
 };
 
@@ -153,9 +155,15 @@ void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes
 void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
                           cudaStream_t stream);
 
+struct DrafterPartSpec {
+  std::vector<int> blocks;
+  // True for the decode-only sparse selector codebook part (sel_pred + sel_succ) split off FLYX_BLOCK_DFLASH2.
+  bool dflash2_codebooks = false;
+};
+
 int mtp_part_block(const flyx_bmodel* m);
-std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m);
-int paged_sign_head_drafter_part(const flyx_bmodel* m, const std::vector<std::vector<int>>& part_blocks);
+std::vector<DrafterPartSpec> drafter_part_blocks(const flyx_bmodel* m);
+int paged_sign_head_drafter_part(const flyx_bmodel* m, const std::vector<DrafterPartSpec>& part_blocks);
 
 struct PagedSignHeadPlan {
   std::vector<int> head_ids;
@@ -273,6 +281,7 @@ struct PagedWeightsState {
   bool has_decode_sig = false;
   bool initial_high_zone_populated = false;
   std::vector<uint8_t*> last_decode_dense_bases;
+  std::vector<uint8_t> last_decode_dense_cpu;
   std::vector<const uint8_t*> last_decode_expert_bases;
   std::vector<uint8_t> last_decode_expert_gather;
   bool paged_gather_measured = false;
@@ -281,6 +290,9 @@ struct PagedWeightsState {
   double multi_gather_overhead = 0.0;
   double multi_gather_save_per_cold = 0.0;
   int multi_gather_probe_rows = 8;
+  // Cap on multi-row gather scratch rows chosen once by update_paged_gather_flags so post-publish scratch never OOMs
+  // (0 = not yet sized, -1 = insufficient post-publish VRAM for multi-row gather, >= 2 = row cap).
+  int multi_gather_max_rows = 0;
   // The separately stored gate/up layers' rates (paged_separate_gather.h); the fields above are gate|up's.
   PagedGatherRates sep_gather;
   // update_paged_gather_flags has priced the layers for a decode plan: their paged_gather_r1/multi flags are the
@@ -295,6 +307,7 @@ struct PagedWeightsState {
   size_t pageable_decode_buf_bytes = 0;
   size_t pageable_stage_planned = 0;  // what the bound plan's rounds take: take_pageable_stage holds it
   DecodeDenseRing dense_ring;
+  std::unique_ptr<DenseCpuMlpRuntime> dense_cpu_mlp;
   size_t last_retier_moves = 0;
   size_t last_retier_bytes = 0;
   double last_retier_ms = 0.0;
@@ -342,6 +355,7 @@ struct PagedWeightsState {
       pool->clear_planes();
       if (owner_model->cpu_execution) owner_model->cpu_execution->stop();
     }
+    dense_cpu_mlp.reset();
     dense_ring.destroy();
     pageable_decode_vmm.release();
     if (pageable_decode_raw) {

@@ -45,6 +45,7 @@
 #include <type_traits>
 
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/gemm_blocks_ops.h"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
 #include "flyx/gemm_tables.inc"
@@ -67,6 +68,53 @@ template <class F, int C>
 constexpr int kRoundColumns = C ? C : sizeof(typename F::Unit) > 32 ? 2 : 4;
 template <class F, int C, int U>
 constexpr int kUnitsAhead = U ? U : std::max(1, (sizeof(typename F::Unit) <= 16 ? 4 : 2) / kRoundColumns<F, C>);
+
+// Per-type shared-memory tables actually read by Q8 round kernels (codes / unit_codes): Q8EmptyLocal (0 bytes, no
+// copy, no barrier) for types whose int8 decode is register-only, and compact Q8 tables (without binary16 scales) for
+// codebook types.
+template <class F>
+struct Q8LocalOf {
+  using type = typename F::Q8Local;
+  static constexpr bool kUses = !std::is_same_v<type, Q8EmptyLocal>;
+  static constexpr size_t kBytes = kUses ? sizeof(type) : 0;
+  static __device__ __forceinline__ void fill(const Tables& T, type& L) {
+    if constexpr (kUses) F::q8_tables(T, L);
+  }
+};
+template <>
+struct Q8LocalOf<void> {
+  using type = Q8EmptyLocal;
+  static constexpr bool kUses = false;
+  static constexpr size_t kBytes = 0;
+  static __device__ __forceinline__ void fill(const Tables&, type&) {}
+};
+
+// Bind a shared-memory local table only when Uses is true; otherwise return an empty stack placeholder (0 SMEM bytes,
+// never dereferencing past the end of dynamic SMEM).
+template <class T, bool Uses>
+struct SmemLocalBind {
+  static __device__ __forceinline__ T& get(unsigned char* base, size_t off, Q8EmptyLocal&) {
+    return *reinterpret_cast<T*>(base + off);
+  }
+};
+template <class T>
+struct SmemLocalBind<T, false> {
+  static __device__ __forceinline__ Q8EmptyLocal& get(unsigned char*, size_t, Q8EmptyLocal& empty) { return empty; }
+};
+
+// Packed 16-byte-aligned static SMEM buffer for up to three stacked types' non-empty Q8Local tables (instantiated only
+// when at least one type uses SMEM).
+template <class F0, class F1, class F2>
+struct RoundLocalPack {
+  static constexpr bool U0 = Q8LocalOf<F0>::kUses;
+  static constexpr bool U1 = Q8LocalOf<F1>::kUses;
+  static constexpr bool U2 = Q8LocalOf<F2>::kUses;
+  static constexpr size_t off0 = 0;
+  static constexpr size_t off1 = U0 ? (sizeof(typename Q8LocalOf<F0>::type) + 15) / 16 * 16 : 0;
+  static constexpr size_t off2 = off1 + (U1 ? (sizeof(typename Q8LocalOf<F1>::type) + 15) / 16 * 16 : 0);
+  static constexpr size_t kBytes = off2 + (U2 ? sizeof(typename Q8LocalOf<F2>::type) : 0);
+  alignas(16) unsigned char buf[kBytes ? kBytes : 1];
+};
 
 // A warp's C columns of block type F in a round of the dp4a kernel: each slot's first groups on their way (start),
 // then every row's sums over K and the column's tree, written out (finish).  U groups a lane loads ahead per column.
@@ -114,7 +162,7 @@ struct RoundColumns {
   // The columns' sums with the round's rows (a: their 8-bit values [rows][K], da: the scales [rows][K / 32], sa: the
   // sums [rows][K / 16]), into y [rows][ldy] at columns n0 .. (those below N).
   // sm: the columns' sums also to sm[r 64 + sj + c] (a GLU's group, round_glu).
-  __device__ __forceinline__ void finish(const Tables& T, const typename F::Local& local, const int8_t* a,
+  __device__ __forceinline__ void finish(const Tables& T, const typename Q8LocalOf<F>::type& local, const int8_t* a,
                                          const float* da, const float* sa, int K, int units, int rows, int n0, int N,
                                          float* y, int ldy, int accumulate, float* sm = nullptr, int sj = 0) {
     zero();
@@ -124,7 +172,7 @@ struct RoundColumns {
   // Groups ub .. ue - 1 into the sums; the rows' values of group u at a + r a_stride + round_q8_at(u) - 32 ubase, its
   // scale at da[r d_stride + u - ubase] (sums: sa, two a group), so a window of K from group ubase on reads as all of
   // K; the slots' next groups loaded while below pf.
-  __device__ __forceinline__ void sums(const Tables& T, const typename F::Local& local, const int8_t* a,
+  __device__ __forceinline__ void sums(const Tables& T, const typename Q8LocalOf<F>::type& local, const int8_t* a,
                                        size_t a_stride, const float* da, const float* sa, int d_stride, int ubase,
                                        int units, int rows, int ub, int ue, int pf) {
     const int lane = threadIdx.x & 31, G = lane % GROUPS;
@@ -213,6 +261,7 @@ struct RoundGluArgs {
   int ld = 0, I = 0, col0 = 0;
   Out o{nullptr, nullptr, nullptr, nullptr};
   int act = FLYX_MOE_SWIGLU;  // the gate's activation (RoundGlu::act)
+  bool exact = false;         // RoundGlu::exact (situ_exact::situ for SwiGLU)
 };
 
 // The launch's column of a GLU's group g whose j-th column (0..63: 32 of gate, then 32 of up; the up run alone:
@@ -237,19 +286,11 @@ template <class F>
 constexpr bool kTypeMins = F::kFlatRun != 0;  // a type with a minimum: the rows' sums are staged too
 template <>
 constexpr bool kTypeMins<void> = false;
-template <class F>
-struct LocalOf {  // a type's tables in shared memory
-  using type = typename F::Local;
-};
-template <>
-struct LocalOf<void> {
-  struct type {};
-};
 
 // A run after the first: its columns are turns t0 .. t0 + N - 1 of the grid's (turn t is warp t % warps's), one
 // column each, as RoundColumns computes any column.
 template <class F, int R>
-__device__ __forceinline__ void round_more(const Tables& T, const typename F::Local& local, const int8_t* a,
+__device__ __forceinline__ void round_more(const Tables& T, const typename Q8LocalOf<F>::type& local, const int8_t* a,
                                            const float* da, const float* sa, int K, int units, int rows, int warp,
                                            int warps, int t0, const RoundNext& run, float* y, int ldy,
                                            int accumulate) {
@@ -262,6 +303,13 @@ __device__ __forceinline__ void round_more(const Tables& T, const typename F::Lo
     cols.finish(T, local, a, da, sa, K, units, rows, t - t0, run.N, y, ldy, accumulate);
   }
 }
+
+// The rows through shared memory a window of kRoundWindow groups of K at a time (STAGED == 2), in two buffers: the
+// block's warps take a window (each its columns, the same chains as ever: the same bits) while the next is copied in.
+// The warps of a block walk the windows together, a pass of the block's columns at a time.
+constexpr int kRoundWindow = 64;  // groups of 32 (two spans of round_q8_at); the sums' slots ahead stay within one
+template <int U>
+constexpr int kWindowUnitsAhead = kRoundWindow % (32 * U) == 0 ? U : kRoundWindow / 32;
 
 // Exact reachability check for a compiled dp4a kernel instance on compute capability `cc` (0: any of the built ones).
 template <class F, int R, int C, int U, int NW, int STAGED, int P, bool HAS_MORE, bool GLU>
@@ -281,7 +329,11 @@ __host__ __device__ constexpr bool round_kernel_active(int cc) {
   if (mask & (1u << i)) {                                                                                     \
     constexpr int ec = kRoundColumns<F, CC>, eu = kUnitsAhead<F, CC, CU>;                                     \
     if (CR == R && ec == C && eu == U && CNW == NW && CS == STAGED && CP == P) hit = true;                    \
-    if (CS == 1 && CR == R && ec == C && eu == U && kRoundWarps == NW && STAGED == 0 && CP == P) hit = true;  \
+    if (!HAS_MORE && !GLU && CS == 1 && CR == R && ec == C && kWindowUnitsAhead<eu> == U && CNW == NW &&      \
+        STAGED == 2 && CP == P)                                                                               \
+      hit = true;                                                                                             \
+    if ((CS == 1 || CS == 2) && CR == R && ec == C && eu == U && kRoundWarps == NW && STAGED == 0 && CP == P) \
+      hit = true;                                                                                             \
   }
   FLYX_BLOCKS_ROUND(X)
 #undef X
@@ -301,16 +353,12 @@ __host__ __device__ constexpr bool round_tc_active(int cc) {
 #endif
 }
 
-// The rows through shared memory a window of kRoundWindow groups of K at a time (STAGED == 2), in two buffers: the
-// block's warps take a window (each its columns, the same chains as ever: the same bits) while the next is copied in.
-// The warps of a block walk the windows together, a pass of the block's columns at a time.
-constexpr int kRoundWindow = 64;  // groups of 32 (two spans of round_q8_at); the sums' slots ahead stay within one
 template <class F, int R>
 __host__ __device__ constexpr size_t round_window_bytes(bool mins) {
   return size_t(R) * kRoundWindow * 32 + size_t(R) * kRoundWindow * 4 + (mins ? size_t(R) * kRoundWindow * 8 : 0);
 }
 template <class F, int R, int C, int U, int NW, int P, class Cols>
-__device__ __forceinline__ void round_windows(const Tables& T, const typename F::Local& local, const int8_t* A,
+__device__ __forceinline__ void round_windows(const Tables& T, const typename Q8LocalOf<F>::type& local, const int8_t* A,
                                               const float* dA, const float* sA, const uint8_t* W, const uint16_t* D,
                                               int N, int K, float* y, int ldy, int rows, int accumulate, Cols& cols,
                                               int warp, int warps, int row0, int my_rows, int first, bool early,
@@ -384,7 +432,7 @@ __device__ __forceinline__ void round_windows(const Tables& T, const typename F:
 // 8 bits, the gate's from shared memory or, the up run alone, from y.  No warp waits on another block: a group's
 // columns are one block's.
 template <class F, int R, int C, int U, int NW>
-__device__ __forceinline__ void round_glu(const Tables& T, const typename F::Local& local, const int8_t* a,
+__device__ __forceinline__ void round_glu(const Tables& T, const typename Q8LocalOf<F>::type& local, const int8_t* a,
                                           const float* da, const float* sa, int K, int units, int rows,
                                           const uint8_t* W, const uint16_t* D, int N, float* y, int ldy,
                                           const RoundGluArgs& glu, RoundColumns<F, R, C, U>& cols, bool early) {
@@ -410,7 +458,10 @@ __device__ __forceinline__ void round_glu(const Tables& T, const typename F::Loc
     if (w == k % NW) {
       for (int r = 0; r < rows; ++r) {
         const float gate = both ? s[r * 64 + lane] : __ldcg(glu.gu + size_t(r) * glu.ld + 32 * g + lane);
-        put_q8(glu.o, r, g, glu_act(glu.act, gate) * s[r * 64 + 32 + lane]);
+        const float up_v = s[r * 64 + 32 + lane];
+        const float act_v = (glu.exact && glu.act == FLYX_MOE_SWIGLU) ? situ_exact::situ(gate, up_v, 0.f, 0.f)
+                                                                      : glu_act(glu.act, gate) * up_v;
+        put_q8(glu.o, r, g, act_v);
       }
     }
   }
@@ -427,28 +478,16 @@ __device__ __forceinline__ void round_glu(const Tables& T, const typename F::Loc
 // P: neighbouring warps that take the same columns, each R / P of the rows (part p rows p R / P ..): more warps on
 // a layer of few columns, each with a shorter row loop between its loads; a row's sums are the same 32 chains.
 // GLU: the launch also writes a round's GLU (glu; round_glu takes the columns a block a group at a time).
-template <class F, int R, int C, int U, int NW, int STAGED, int P = 1, class Fn = void, class Fn2 = void,
-          bool GLU = false>
-__global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int8_t* A, const float* dA, const float* sA,
-                                                             const uint8_t* __restrict__ W,
-                                                             const uint16_t* __restrict__ D, int N, int K,
-                                                             float* __restrict__ y, int ldy, int rows, int accumulate,
-                                                             RoundMore more, RoundGluArgs glu) {
-  static_assert(!GLU || (P == 1 && STAGED != 2 && std::is_void_v<Fn>), "a GLU: one part of the rows, one run");
-#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!round_kernel_active<F, R, C, U, NW, STAGED, P, !std::is_void_v<Fn>, GLU>(__CUDA_ARCH__ / 10)) {
-    __trap();
-  } else {
-#endif
+template <class F, int R, int C, int U, int NW, int STAGED, int P, class Fn, class Fn2, bool GLU>
+__device__ __forceinline__ void round_blocks_q8_body(const Tables& T, const typename Q8LocalOf<F>::type& local,
+                                                     const typename Q8LocalOf<Fn>::type& local_next,
+                                                     const typename Q8LocalOf<Fn2>::type& local_next2,
+                                                     unsigned char* staged_rows, const int8_t* A, const float* dA,
+                                                     const float* sA, const uint8_t* __restrict__ W,
+                                                     const uint16_t* __restrict__ D, int N, int K,
+                                                     float* __restrict__ y, int ldy, int rows, int accumulate,
+                                                     const RoundMore& more, const RoundGluArgs& glu) {
   constexpr bool MINS = kTypeMins<F> || kTypeMins<Fn> || kTypeMins<Fn2>;
-  __shared__ typename F::Local local;
-  __shared__ typename LocalOf<Fn>::type local_next;
-  __shared__ typename LocalOf<Fn2>::type local_next2;
-  extern __shared__ __align__(16) unsigned char staged_rows[];  // [R][K] values, [R][K / 32] scales, [..][2] sums
-  F::tables(T, local);
-  if constexpr (!std::is_void_v<Fn>) Fn::tables(T, local_next);
-  if constexpr (!std::is_void_v<Fn2>) Fn2::tables(T, local_next2);
-  __syncthreads();
   const int units = K / 32;
   int8_t* const xa = reinterpret_cast<int8_t*>(staged_rows);
   float* const xd = reinterpret_cast<float*>(staged_rows + size_t(R) * K);
@@ -505,6 +544,43 @@ __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int
                           more.run[1], yr + N + more.run[0].N, ldy, accumulate);
     }
   }
+}
+
+template <class F, int R, int C, int U, int NW, int STAGED, int P = 1, class Fn = void, class Fn2 = void,
+          bool GLU = false>
+__global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int8_t* A, const float* dA, const float* sA,
+                                                             const uint8_t* __restrict__ W,
+                                                             const uint16_t* __restrict__ D, int N, int K,
+                                                             float* __restrict__ y, int ldy, int rows, int accumulate,
+                                                             RoundMore more, RoundGluArgs glu) {
+  static_assert(!GLU || (P == 1 && STAGED != 2 && std::is_void_v<Fn>), "a GLU: one part of the rows, one run");
+#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
+  if constexpr (!round_kernel_active<F, R, C, U, NW, STAGED, P, !std::is_void_v<Fn>, GLU>(__CUDA_ARCH__ / 10)) {
+    __trap();
+  } else {
+#endif
+  extern __shared__ __align__(16) unsigned char staged_rows[];  // [R][K] values, [R][K / 32] scales, [..][2] sums
+  constexpr bool kAnyLocal = Q8LocalOf<F>::kUses || Q8LocalOf<Fn>::kUses || Q8LocalOf<Fn2>::kUses;
+  if constexpr (!kAnyLocal) {
+    const Q8EmptyLocal empty{};
+    round_blocks_q8_body<F, R, C, U, NW, STAGED, P, Fn, Fn2, GLU>(T, empty, empty, empty, staged_rows, A, dA, sA, W, D,
+                                                                  N, K, y, ldy, rows, accumulate, more, glu);
+  } else {
+    using Pack = RoundLocalPack<F, Fn, Fn2>;
+    __shared__ Pack locals;
+    Q8EmptyLocal empty{};
+    auto& local = SmemLocalBind<typename Q8LocalOf<F>::type, Q8LocalOf<F>::kUses>::get(locals.buf, Pack::off0, empty);
+    auto& local_next =
+        SmemLocalBind<typename Q8LocalOf<Fn>::type, Q8LocalOf<Fn>::kUses>::get(locals.buf, Pack::off1, empty);
+    auto& local_next2 =
+        SmemLocalBind<typename Q8LocalOf<Fn2>::type, Q8LocalOf<Fn2>::kUses>::get(locals.buf, Pack::off2, empty);
+    Q8LocalOf<F>::fill(T, local);
+    Q8LocalOf<Fn>::fill(T, local_next);
+    Q8LocalOf<Fn2>::fill(T, local_next2);
+    __syncthreads();
+    round_blocks_q8_body<F, R, C, U, NW, STAGED, P, Fn, Fn2, GLU>(T, local, local_next, local_next2, staged_rows, A, dA,
+                                                                  sA, W, D, N, K, y, ldy, rows, accumulate, more, glu);
+  }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
@@ -530,14 +606,13 @@ constexpr int kSpanRow = 32 * 32 + 32;  // bytes of a row's span in shared memor
 constexpr int kRowBuffers = 3;
 
 template <class F, int R, int CT, bool Cols = false>
-struct MmaSmem {
+struct MmaSmemBase {
   static constexpr int E = Cols ? R / 2 : R / 4;
   static constexpr bool MINS = F::kFlatRun != 0;  // the types with a minimum
   alignas(16) int8_t rows[kRowBuffers][R][kSpanRow];
   float d[kRowBuffers][R][33];
   alignas(8) float sums[MINS ? kRowBuffers : 1][MINS ? R : 1][66];
   float tree[CT][kTileWarps][32][E];  // a warp's 8 streams added up, for the tile's first warp
-  typename F::Local local;
 
   template <int SLOTS, class Raw, class Scales, class Load, class Compute>
   __device__ __forceinline__ void run_spans(const int8_t* A, const float* dA, const float* sA, int K, int valid_rows,
@@ -612,6 +687,18 @@ struct MmaSmem {
   }
 };
 
+template <class F, int R, int CT, bool Cols = false, bool HasLocal = Q8LocalOf<F>::kUses>
+struct MmaSmem : MmaSmemBase<F, R, CT, Cols> {
+  typename Q8LocalOf<F>::type local;
+  __device__ __forceinline__ void fill_local(const Tables& T) { Q8LocalOf<F>::fill(T, local); }
+  __device__ __forceinline__ const typename Q8LocalOf<F>::type& get_local() const { return local; }
+};
+template <class F, int R, int CT, bool Cols>
+struct MmaSmem<F, R, CT, Cols, false> : MmaSmemBase<F, R, CT, Cols> {
+  __device__ __forceinline__ void fill_local(const Tables&) {}
+  __device__ __forceinline__ Q8EmptyLocal get_local() const { return Q8EmptyLocal{}; }
+};
+
 template <class F, int R, int CT>
 __global__ void __launch_bounds__(32 * kTileWarps * CT)
 k_round_blocks_mma(Tables T, const int8_t* A, const float* dA, const float* sA, const uint8_t* __restrict__ W,
@@ -627,7 +714,7 @@ k_round_blocks_mma(Tables T, const int8_t* A, const float* dA, const float* sA, 
   constexpr bool MINS = S::MINS;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S*>(smem_raw);
-  F::tables(T, sm.local);
+  sm.fill_local(T);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wi = warp % kTileWarps, ct = warp / kTileWarps;
   const int g = lane >> 2, t = lane & 3;
   const int blocks = K / F::kValues, tiles = (N + 8 * CT - 1) / (8 * CT);
@@ -667,7 +754,7 @@ k_round_blocks_mma(Tables T, const int8_t* A, const float* dA, const float* sA, 
           const int s = bi * GROUPS + G, ul = 8 * wi + s;  // the warp's stream; the group within the span
           uint32_t w[2];
           float f, m;
-          F::codes(T, sm.local, ln, G, w);
+          F::codes(T, sm.get_local(), ln, G, w);
           F::factors(ln, G, sc[bi][0], sc[bi][1], &f, &m);
           // The factors of columns 2 t and 2 t + 1 (of each sub-group: lanes 0, 1 and 2, 3 of a column hold one each).
           float fc[2][2], mc[2][2];
@@ -754,7 +841,7 @@ k_round_blocks_cols(Tables T, const int8_t* A, const float* dA, const float* sA,
   constexpr bool MINS = S::MINS;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S*>(smem_raw);
-  F::tables(T, sm.local);
+  sm.fill_local(T);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wi = warp % kTileWarps, ct = warp / kTileWarps;
   const int g = lane >> 2, t = lane & 3;
   const int blocks = K / F::kValues, tiles = (N + 16 * CT - 1) / (16 * CT);
@@ -805,7 +892,7 @@ k_round_blocks_cols(Tables T, const int8_t* A, const float* dA, const float* sA,
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
             float f, m;
-            F::codes(T, sm.local, ln[h], G, w[h]);
+            F::codes(T, sm.get_local(), ln[h], G, w[h]);
             F::factors(ln[h], G, sc[bi][h][0], sc[bi][h][1], &f, &m);
             if constexpr (SUB == 32) {
               fc[h][0] = f;
@@ -882,15 +969,20 @@ k_round_blocks_cols(Tables T, const int8_t* A, const float* dA, const float* sA,
 // sets its counter (round_count) back to zero.  The same bits as k_round_blocks_mma and k_round_blocks_q8.
 constexpr int kSplitSets = 4;
 
-// The tables k_round_blocks_split decodes with: with BIG a type's MmaLocal where it has one, else its Local.
+// The tables k_round_blocks_split decodes with: with BIG a type's MmaLocal where it has one, else its Q8Local
+// (Q8EmptyLocal, 0 bytes, for register-only types).
 template <class F, bool BIG, class = void>
 struct SplitTables {
-  using type = typename F::Local;
-  static __device__ __forceinline__ void fill(const Tables& T, type& L) { F::tables(T, L); }
+  using type = typename Q8LocalOf<F>::type;
+  static constexpr bool kUses = Q8LocalOf<F>::kUses;
+  static constexpr size_t kBytes = Q8LocalOf<F>::kBytes;
+  static __device__ __forceinline__ void fill(const Tables& T, type& L) { Q8LocalOf<F>::fill(T, L); }
 };
 template <class F>
 struct SplitTables<F, true, std::void_t<typename F::MmaLocal>> {
   using type = typename F::MmaLocal;
+  static constexpr bool kUses = true;
+  static constexpr size_t kBytes = sizeof(type);
   static __device__ __forceinline__ void fill(const Tables& T, type& L) { F::mma_tables(T, L); }
 };
 template <class F, class = void>
@@ -901,13 +993,18 @@ constexpr bool kHasMmaLocal<F, std::void_t<typename F::MmaLocal>> = true;
 // The shared memory of k_round_blocks_split for R rows of K: the set's rows (8 groups of 32 a span, each row padded
 // by 32 bytes so that the eight rows a load reads are in different banks), their scales and (types with a minimum)
 // their sums: a group's two, or (sub-groups of 32) the two added as the kernels add them where they are used.
+// Where wide K (e.g. K = 19968 at R = 16 on 99 KiB SMEM GPUs) overflows opt-in SMEM with all three staged, fit()
+// drops s (reading sA from L1/L2) first, then d (reading dA from L1/L2), preserving identical float32 operations.
 template <class F, int R, bool BIG>
 struct SplitLayout {
   static constexpr bool MINS = F::kFlatRun != 0;
   static constexpr int SUMS = F::kSub == 16 ? 2 : 1;  // sums a group
-  int spans, row_stride, d_stride, s_stride;          // bytes; floats; floats
-  size_t rows_at, d_at, s_at, local_at, bytes;
-  __host__ __device__ explicit SplitLayout(int K) {
+  static constexpr size_t kLocalBytes = SplitTables<F, BIG>::kBytes;
+  int spans = 0, row_stride = 0, d_stride = 0, s_stride = 0;  // bytes; floats; floats
+  bool stage_d = true, stage_s = MINS;
+  size_t rows_at = 0, d_at = 0, s_at = 0, local_at = 0, bytes = 0;
+  __host__ __device__ constexpr explicit SplitLayout(int K, bool use_d = true, bool use_s = MINS)
+      : stage_d(use_d), stage_s(MINS && use_s) {
     const int units = K / 32;
     spans = (units + 31) / 32;
     row_stride = spans * 256 + 32;
@@ -915,11 +1012,40 @@ struct SplitLayout {
     s_stride = spans * 8 * SUMS + 2;
     rows_at = 0;
     d_at = rows_at + size_t(R) * row_stride;
-    s_at = d_at + size_t(R) * d_stride * 4;
-    local_at = (s_at + (MINS ? size_t(R) * s_stride * 4 : 0) + 15) / 16 * 16;
-    bytes = local_at + sizeof(typename SplitTables<F, BIG>::type);
+    s_at = d_at + (stage_d ? size_t(R) * d_stride * 4 : 0);
+    local_at = (s_at + (stage_s ? size_t(R) * s_stride * 4 : 0) + 15) / 16 * 16;
+    bytes = local_at + kLocalBytes;
+  }
+  __host__ __device__ static constexpr SplitLayout fit(int K, size_t limit) {
+    const SplitLayout full(K, true, MINS);
+    if (full.bytes <= limit) return full;
+    if constexpr (MINS) {
+      const SplitLayout no_s(K, true, false);
+      if (no_s.bytes <= limit) return no_s;
+    }
+    return SplitLayout(K, false, false);
   }
 };
+
+// Compile-time SMEM budget checks (99 KiB = 101,376 B opt-in limit on sm_89 / sm_120).
+static_assert(SplitLayout<FQ4_K, 16, true>::kLocalBytes == 0, "Q4_K Q8 split uses 0 B local table");
+static_assert(SplitLayout<FQ5_K, 16, true>::kLocalBytes == 0, "Q5_K Q8 split uses 0 B local table");
+static_assert(SplitLayout<FQ6_K, 16, true>::kLocalBytes == 0, "Q6_K Q8 split uses 0 B local table");
+static_assert(SplitLayout<FQ3_K, 16, true>::kLocalBytes == 0, "Q3_K Q8 split uses 0 B local table");
+static_assert(SplitLayout<FQ2_K, 16, true>::kLocalBytes == 0, "Q2_K Q8 split uses 0 B local table");
+static_assert(SplitLayout<FQ8_0, 16, true>::kLocalBytes == 0, "Q8_0 Q8 split uses 0 B local table");
+static_assert(Q8LocalOf<FIQ3_XXS>::kBytes == 1024, "IQ3_XXS Q8Local is 1 KB UnitLocal");
+static_assert(Q8LocalOf<FIQ3_S>::kBytes == 2048, "IQ3_S Q8Local is 2 KB u32_rows");
+static_assert(Q8LocalOf<FIQ2_S>::kBytes == 4096, "IQ2_S Q8Local is 4 KB rows (no signs table)");
+static_assert(SplitLayout<FQ4_K, 16, true>(17408).bytes == 87808, "Q4_K R=16 K=17408 split SMEM");
+static_assert(SplitLayout<FQ4_K, 16, true>::fit(19968, 101376).bytes == 92800,
+              "Q4_K R=16 K=19968 split fits under 99 KiB");
+static_assert(SplitLayout<FQ6_K, 16, true>(19968).bytes == 92800, "Q6_K R=16 K=19968 split fits under 99 KiB");
+static_assert(SplitLayout<FIQ3_XXS, 16, false>(19968).bytes == 93824, "IQ3_XXS Q8Local R=16 K=19968 split SMEM");
+static_assert(SplitLayout<FIQ3_XXS, 16, true>::fit(19968, 101376).bytes == 98816,
+              "IQ3_XXS MmaLocal R=16 K=19968 split fits under 99 KiB");
+static_assert(SplitLayout<FIQ3_S, 16, false>(19968).bytes == 94848, "IQ3_S Q8Local R=16 K=19968 split SMEM");
+static_assert(SplitLayout<FIQ2_S, 16, true>(19968).bytes == 96896, "IQ2_S Q8Local R=16 K=19968 split SMEM");
 
 // COLS (rounds of up to 8 rows): the columns in the MMA's first operand, 16 a tile (lane g, t: columns g and g + 8,
 // the same 8 weights of a group as with the rows there), the rows its second (the round's 8, row g a lane's): no
@@ -929,7 +1055,7 @@ template <class F, int R, int NW, bool BIG, bool COLS = false, int SLOTS_P = 2>
 __global__ void __launch_bounds__(32 * NW, 1)
 k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA, const uint8_t* __restrict__ W,
                      const uint16_t* __restrict__ D, int N, int K, float* __restrict__ y, int ldy, int rows,
-                     int accumulate, float* __restrict__ parts, int* __restrict__ count) {
+                     int accumulate, float* __restrict__ parts, int* __restrict__ count, int stage_flags) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!round_tc_active<F, COLS ? 5 : (SLOTS_P == 1 ? (R == 8 ? 8 : 9) : (R == 8 ? 3 : 4))>(__CUDA_ARCH__ / 10)) {
     __trap();
@@ -947,11 +1073,13 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
   using Lay = SplitLayout<F, R, BIG>;
   constexpr bool MINS = Lay::MINS;
   extern __shared__ __align__(16) unsigned char smem_raw[];
-  const Lay lay(K);
+  const Lay lay(K, (stage_flags & 1) != 0, (stage_flags & 2) != 0);
   int8_t* srows = reinterpret_cast<int8_t*>(smem_raw + lay.rows_at);
   float* sd = reinterpret_cast<float*>(smem_raw + lay.d_at);
   float* ss = reinterpret_cast<float*>(smem_raw + lay.s_at);
-  auto& local = *reinterpret_cast<typename SplitTables<F, BIG>::type*>(smem_raw + lay.local_at);
+  Q8EmptyLocal empty_local{};
+  auto& local =
+      SmemLocalBind<typename SplitTables<F, BIG>::type, SplitTables<F, BIG>::kUses>::get(smem_raw, lay.local_at, empty_local);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
   const int q = blockIdx.x % kSplitSets, m = blockIdx.x / kSplitSets, M = gridDim.x / kSplitSets;
   const int units = K / 32, spans = lay.spans, blocks = K / F::kValues, tiles = (N + TW - 1) / TW;
@@ -994,18 +1122,22 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
     cp_async16(srows + size_t(r) * lay.row_stride + j * 256 + 32 * s + (c < 8 ? 0 : 16),
                A + size_t(in ? r : 0) * K + (in ? at : 0), in);
   }
-  for (int i = tid; i < R * spans * 8; i += 32 * NW) {
-    const int r = i / (spans * 8), rest = i - r * spans * 8, j = rest >> 3, s = rest & 7;
-    const int u = 32 * j + 8 * q + s;
-    const bool in = r < rows && u < units;
-    cp_async4(sd + r * lay.d_stride + rest, dA + (in ? size_t(r) * units + u : 0), in);
-    if constexpr (MINS) {
-      float2 v = make_float2(0.f, 0.f);
-      if (in) v = *reinterpret_cast<const float2*>(sA + (size_t(r) * units + u) * 2);
-      if constexpr (Lay::SUMS == 2) {
-        *reinterpret_cast<float2*>(ss + r * lay.s_stride + 2 * rest) = v;
-      } else {
-        ss[r * lay.s_stride + rest] = v.x + v.y;
+  if (lay.stage_d || (MINS && lay.stage_s)) {
+    for (int i = tid; i < R * spans * 8; i += 32 * NW) {
+      const int r = i / (spans * 8), rest = i - r * spans * 8, j = rest >> 3, s = rest & 7;
+      const int u = 32 * j + 8 * q + s;
+      const bool in = r < rows && u < units;
+      if (lay.stage_d) cp_async4(sd + r * lay.d_stride + rest, dA + (in ? size_t(r) * units + u : 0), in);
+      if constexpr (MINS) {
+        if (lay.stage_s) {
+          float2 v = make_float2(0.f, 0.f);
+          if (in) v = *reinterpret_cast<const float2*>(sA + (size_t(r) * units + u) * 2);
+          if constexpr (Lay::SUMS == 2) {
+            *reinterpret_cast<float2*>(ss + r * lay.s_stride + 2 * rest) = v;
+          } else {
+            ss[r * lay.s_stride + rest] = v.x + v.y;
+          }
+        }
       }
     }
   }
@@ -1054,9 +1186,10 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
             }
           }
           // Row g's values (the MMA's second operand); rows 2 t and 2 t + 1's scales and sums (its sums' rows).
+          const int u = 32 * j + 8 * q + s;
           const uint2 x0 =
               *reinterpret_cast<const uint2*>(srows + size_t(g) * lay.row_stride + j * 256 + 32 * s + 8 * t);
-          if ((G & 1) == 0 && GROUPS > 1) {
+          if (lay.stage_d && (G & 1) == 0 && GROUPS > 1) {
             dpair[0] = *reinterpret_cast<const float2*>(sd + (2 * t) * lay.d_stride + col);
             dpair[1] = *reinterpret_cast<const float2*>(sd + (2 * t + 1) * lay.d_stride + col);
           }
@@ -1064,12 +1197,20 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
           float2 sr[2] = {make_float2(0.f, 0.f), make_float2(0.f, 0.f)};
 #pragma unroll
           for (int k = 0; k < 2; ++k) {
-            dr[k] = GROUPS > 1 ? ((G & 1) ? dpair[k].y : dpair[k].x) : sd[(2 * t + k) * lay.d_stride + col];
+            const int rk = 2 * t + k;
+            dr[k] = lay.stage_d ? (GROUPS > 1 ? ((G & 1) ? dpair[k].y : dpair[k].x) : sd[rk * lay.d_stride + col])
+                                : (rk < rows ? dA[size_t(rk) * units + u] : 0.f);
             if constexpr (MINS) {
-              if constexpr (Lay::SUMS == 2)
-                sr[k] = *reinterpret_cast<const float2*>(ss + (2 * t + k) * lay.s_stride + 2 * col);
-              else
-                sr[k].x = ss[(2 * t + k) * lay.s_stride + col];
+              if (lay.stage_s) {
+                if constexpr (Lay::SUMS == 2)
+                  sr[k] = *reinterpret_cast<const float2*>(ss + rk * lay.s_stride + 2 * col);
+                else
+                  sr[k].x = ss[rk * lay.s_stride + col];
+              } else if (rk < rows) {
+                const float2 sv = *reinterpret_cast<const float2*>(sA + (size_t(rk) * units + u) * 2);
+                if constexpr (Lay::SUMS == 2) sr[k] = sv;
+                else sr[k].x = sv.x + sv.y;
+              }
             }
           }
           const uint32_t b[2] = {x0.x, x0.y};
@@ -1109,28 +1250,44 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
               mc[1][h] = __shfl_sync(0xffffffffu, mn[0], 8 * t + 4 + o);
             }
           }
+          const int u = 32 * j + 8 * q + s;
           const int8_t* row0 = srows + size_t(g) * lay.row_stride + j * 256 + 32 * s + 8 * t;
           const uint2 x0 = *reinterpret_cast<const uint2*>(row0);
           uint2 x8 = make_uint2(0u, 0u);
           // The rows' scales of groups s and s + 1 in one load, at the even one.
-          if ((G & 1) == 0 && GROUPS > 1) {
+          if (lay.stage_d && (G & 1) == 0 && GROUPS > 1) {
             dpair[0] = *reinterpret_cast<const float2*>(sd + g * lay.d_stride + col);
             if constexpr (R == 16) dpair[1] = *reinterpret_cast<const float2*>(sd + (g + 8) * lay.d_stride + col);
           }
-          float dr[2] = {GROUPS > 1 ? ((G & 1) ? dpair[0].y : dpair[0].x) : sd[g * lay.d_stride + col], 0.f};
+          float dr[2] = {lay.stage_d ? (GROUPS > 1 ? ((G & 1) ? dpair[0].y : dpair[0].x) : sd[g * lay.d_stride + col])
+                                     : (g < rows ? dA[size_t(g) * units + u] : 0.f),
+                         0.f};
           float2 sr[2] = {make_float2(0.f, 0.f), make_float2(0.f, 0.f)};
           if constexpr (MINS) {
-            if constexpr (Lay::SUMS == 2) sr[0] = *reinterpret_cast<const float2*>(ss + g * lay.s_stride + 2 * col);
-            else sr[0].x = ss[g * lay.s_stride + col];
+            if (lay.stage_s) {
+              if constexpr (Lay::SUMS == 2) sr[0] = *reinterpret_cast<const float2*>(ss + g * lay.s_stride + 2 * col);
+              else sr[0].x = ss[g * lay.s_stride + col];
+            } else if (g < rows) {
+              const float2 sv = *reinterpret_cast<const float2*>(sA + (size_t(g) * units + u) * 2);
+              if constexpr (Lay::SUMS == 2) sr[0] = sv;
+              else sr[0].x = sv.x + sv.y;
+            }
           }
           if constexpr (R == 16) {
             x8 = *reinterpret_cast<const uint2*>(row0 + 8 * lay.row_stride);
-            dr[1] = GROUPS > 1 ? ((G & 1) ? dpair[1].y : dpair[1].x) : sd[(g + 8) * lay.d_stride + col];
+            dr[1] = lay.stage_d ? (GROUPS > 1 ? ((G & 1) ? dpair[1].y : dpair[1].x) : sd[(g + 8) * lay.d_stride + col])
+                                : (g + 8 < rows ? dA[size_t(g + 8) * units + u] : 0.f);
             if constexpr (MINS) {
-              if constexpr (Lay::SUMS == 2)
-                sr[1] = *reinterpret_cast<const float2*>(ss + (g + 8) * lay.s_stride + 2 * col);
-              else
-                sr[1].x = ss[(g + 8) * lay.s_stride + col];
+              if (lay.stage_s) {
+                if constexpr (Lay::SUMS == 2)
+                  sr[1] = *reinterpret_cast<const float2*>(ss + (g + 8) * lay.s_stride + 2 * col);
+                else
+                  sr[1].x = ss[(g + 8) * lay.s_stride + col];
+              } else if (g + 8 < rows) {
+                const float2 sv = *reinterpret_cast<const float2*>(sA + (size_t(g + 8) * units + u) * 2);
+                if constexpr (Lay::SUMS == 2) sr[1] = sv;
+                else sr[1].x = sv.x + sv.y;
+              }
             }
           }
           const uint32_t a[4] = {x0.x, x8.x, x0.y, x8.y};
@@ -1264,10 +1421,11 @@ __device__ __forceinline__ void iq4_codes(uint32_t x, const uint32_t* tb, uint32
 template <class F>
 struct WarpsType {
   static constexpr bool kTakes = false;
+  static constexpr bool kUsesLocal = false;
 };
 template <>
 struct WarpsType<FIQ4_XS> {
-  static constexpr bool kTakes = true, kRows8t = false;
+  static constexpr bool kTakes = true, kRows8t = false, kUsesLocal = false;
   template <int Q>
   struct Raw {
     uint32_t q[Q];
@@ -1289,8 +1447,8 @@ struct WarpsType<FIQ4_XS> {
     r.head = *reinterpret_cast<const uint2*>(D + at * FIQ4_XS::kScales);
     return r;
   }
-  template <int Q>
-  static __device__ __forceinline__ void codes(const Tables& T, const Raw<Q>& r, int i, int, uint32_t* w) {
+  template <int Q, class L>
+  static __device__ __forceinline__ void codes(const Tables& T, const L&, const Raw<Q>& r, int i, int, uint32_t* w) {
     iq4_codes(r.q[i], T.iq4_s8, &w[0], &w[1]);
   }
   template <int Q>
@@ -1304,7 +1462,7 @@ struct WarpsType<FIQ4_XS> {
 // scales and minimums packed in the block's first 16 bytes; d and dmin in the scales plane.
 template <class F, bool FIVE, int QS>
 struct WarpsTypeK4 {
-  static constexpr bool kTakes = true, kRows8t = true;
+  static constexpr bool kTakes = true, kRows8t = true, kUsesLocal = false;
   template <int Q>
   struct Raw {
     uint32_t q[Q], high[2], groups[Q / 2];
@@ -1328,8 +1486,8 @@ struct WarpsTypeK4 {
     r.d0 = scale_at(D, at * F::kScales), r.d1 = scale_at(D, at * F::kScales + 1);
     return r;
   }
-  template <int Q>
-  static __device__ __forceinline__ void codes(const Tables&, const Raw<Q>& r, int i, int G, uint32_t* w) {  // F's
+  template <int Q, class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Raw<Q>& r, int i, int G, uint32_t* w) {  // F's
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
       w[k] = (r.q[2 * (i >> 1) + k] >> (4 * (G & 1))) & 0x0F0F0F0Fu;
@@ -1351,7 +1509,7 @@ struct WarpsType<FQ5_K> : WarpsTypeK4<FQ5_K, true, 48> {};
 // 128 + 32 h (two a group), the signed scales of their 8 sub-groups of 16 at 192 + 8 h; d in the scales plane.
 template <>
 struct WarpsType<FQ6_K> {
-  static constexpr bool kTakes = true, kRows8t = true;
+  static constexpr bool kTakes = true, kRows8t = true, kUsesLocal = false;
   template <int Q>
   struct Raw {
     uint32_t low[4], high[2], scales[2];
@@ -1369,8 +1527,8 @@ struct WarpsType<FQ6_K> {
     r.d0 = scale_at(D, at * FQ6_K::kScales);
     return r;
   }
-  template <int Q>
-  static __device__ __forceinline__ void codes(const Tables&, const Raw<Q>& r, int, int G, uint32_t* w) {  // FQ6_K's
+  template <int Q, class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Raw<Q>& r, int, int G, uint32_t* w) {  // FQ6_K's
     const int c = G & 3;
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
@@ -1387,6 +1545,188 @@ struct WarpsType<FQ6_K> {
     }
   }
 };
+// IQ2_S: quad-cooperative coalesced loads of row and sign words per half-block (Q = 4) or full block (Q = 8),
+// decoded with Q8Local's 4 KB rows table and register iq2_sign_sel (0 row SMEM).
+template <>
+struct WarpsType<FIQ2_S> {
+  static constexpr bool kTakes = true, kRows8t = true, kUsesLocal = true;
+  template <int Q>
+  struct Raw {
+    uint32_t rows[Q / 4], signs[Q / 4], qh[Q / 4], scales[Q / 4];
+    float d0;
+  };
+  template <int Q>
+  static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t* D, size_t at, int G0, int t) {
+    static_assert(Q == 4 || Q == 8, "IQ2_S: 4 or 8 streams a warp");
+    Raw<Q> r;
+    const uint8_t* p = W + at * FIQ2_S::kStride;
+    if constexpr (Q == 4) {
+      r.rows[0] = ld32(p + 4 * G0 + 4 * t);
+      r.signs[0] = ld32(p + 32 + 4 * G0 + 4 * t);
+      r.qh[0] = ld32(p + 64 + G0);
+      r.scales[0] = ld32(p + 72 + G0);
+    } else {
+      r.rows[0] = ld32(p + 4 * t);
+      r.rows[1] = ld32(p + 16 + 4 * t);
+      r.signs[0] = ld32(p + 32 + 4 * t);
+      r.signs[1] = ld32(p + 48 + 4 * t);
+      const uint4 tail = ld128(p + 64);
+      r.qh[0] = tail.x, r.qh[1] = tail.y, r.scales[0] = tail.z, r.scales[1] = tail.w;
+    }
+    r.d0 = 0.125f * scale_at(D, at * FIQ2_S::kScales);
+    return r;
+  }
+  template <int Q>
+  static __device__ __forceinline__ void codes(const Tables& T, const typename FIQ2_S::Q8Local& L, const Raw<Q>& r,
+                                               int i, int, uint32_t* w) {
+    const int lane = threadIdx.x & 31, t = lane & 3, src = (lane & ~3) | (i & 3);
+    const uint32_t rw = __shfl_sync(0xffffffffu, r.rows[i >> 2], src);
+    const uint32_t sw = __shfl_sync(0xffffffffu, r.signs[i >> 2], src);
+    const uint32_t row = ((rw >> (8 * t)) & 255u) | ((byte_of(r.qh[i >> 2], i & 3) >> (2 * t)) & 3u) << 8;
+    const uint32_t sel = L.rows[row] | iq2_sign_sel(sw >> (8 * t));
+    w[0] = pick(T.iq2_s8[2][0], T.iq2_s8[2][1], sel);
+    w[1] = pick(T.iq2_s8[2][0], T.iq2_s8[2][1], sel >> 16);
+  }
+  template <int Q>
+  static __device__ __forceinline__ void factors(const Raw<Q>& r, int i, int, float* f, float* m) {
+    const uint32_t sc = byte_of(r.scales[i >> 2], i & 3);
+    f[0] = r.d0 * float(2 * (sc & 15u) + 1), m[0] = 0.f;
+    f[1] = r.d0 * float(2 * (sc >> 4) + 1), m[1] = 0.f;
+  }
+};
+// IQ2_XS: quad-cooperative 64-bit loads per group (8-byte-aligned payload, 2.5 KB Q8Local, 0 row SMEM).
+template <>
+struct WarpsType<FIQ2_XS> {
+  static constexpr bool kTakes = true, kRows8t = true, kUsesLocal = true;
+  template <int Q>
+  struct Raw {
+    uint32_t q[Q / 2], scales[Q / 4];
+    float d0;
+  };
+  template <int Q>
+  static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t* D, size_t at, int G0, int t) {
+    static_assert(Q == 4 || Q == 8, "IQ2_XS: 4 or 8 streams a warp");
+    Raw<Q> r;
+    const uint8_t* p = W + at * FIQ2_XS::kStride;
+    if constexpr (Q == 4) {
+      put(r.q, ld64(p + 8 * G0 + 8 * t));
+      r.scales[0] = ld32(p + 64 + G0);
+    } else {
+      put(r.q, ld64(p + 8 * t));
+      put(r.q + 2, ld64(p + 32 + 8 * t));
+      put(r.scales, ld64(p + 64));
+    }
+    r.d0 = 0.125f * scale_at(D, at * FIQ2_XS::kScales);
+    return r;
+  }
+  template <int Q>
+  static __device__ __forceinline__ void codes(const Tables& T, const typename FIQ2_XS::Q8Local& L, const Raw<Q>& r,
+                                               int i, int, uint32_t* w) {
+    const int lane = threadIdx.x & 31, t = lane & 3, src = (lane & ~3) | (i & 3);
+    const uint32_t q0 = __shfl_sync(0xffffffffu, r.q[2 * (i >> 2)], src);
+    const uint32_t q1 = __shfl_sync(0xffffffffu, r.q[2 * (i >> 2) + 1], src);
+    const uint32_t v = (((t & 2) ? q1 : q0) >> (16 * (t & 1))) & 0xFFFFu;
+    const uint32_t sel = L.rows[v & 511u] | L.signs[v >> 9];
+    w[0] = pick(T.iq2_s8[1][0], T.iq2_s8[1][1], sel);
+    w[1] = pick(T.iq2_s8[1][0], T.iq2_s8[1][1], sel >> 16);
+  }
+  template <int Q>
+  static __device__ __forceinline__ void factors(const Raw<Q>& r, int i, int, float* f, float* m) {
+    const uint32_t sc = byte_of(r.scales[i >> 2], i & 3);
+    f[0] = r.d0 * float(2 * (sc & 15u) + 1), m[0] = 0.f;
+    f[1] = r.d0 * float(2 * (sc >> 4) + 1), m[1] = 0.f;
+  }
+};
+// IQ3_XXS: quad-cooperative row loads + 128-bit aux broadcast, decoded with 1 KB UnitLocal + negate_bits4.
+template <>
+struct WarpsType<FIQ3_XXS> {
+  static constexpr bool kTakes = true, kRows8t = true, kUsesLocal = true;
+  template <int Q>
+  struct Raw {
+    uint32_t rows[Q / 2], aux[Q];
+    float d0;
+  };
+  template <int Q>
+  static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t* D, size_t at, int G0, int t) {
+    static_assert(Q == 4 || Q == 8, "IQ3_XXS: 4 or 8 streams a warp");
+    Raw<Q> r;
+    const uint8_t* p = W + at * FIQ3_XXS::kStride;
+    if constexpr (Q == 4) {
+      put(r.rows, ld64(p + 8 * G0 + 8 * t));
+      put(r.aux, ld128(p + 64 + 4 * G0));
+    } else {
+      put(r.rows, ld64(p + 8 * t));
+      put(r.rows + 2, ld64(p + 32 + 8 * t));
+      put(r.aux, ld128(p + 64));
+      put(r.aux + 4, ld128(p + 80));
+    }
+    r.d0 = 0.25f * scale_at(D, at * FIQ3_XXS::kScales);
+    return r;
+  }
+  template <int Q>
+  static __device__ __forceinline__ void codes(const Tables&, const typename FIQ3_XXS::Q8Local& L, const Raw<Q>& r,
+                                               int i, int, uint32_t* w) {
+    const int lane = threadIdx.x & 31, t = lane & 3, src = (lane & ~3) | (i & 3);
+    const uint32_t r0 = __shfl_sync(0xffffffffu, r.rows[2 * (i >> 2)], src);
+    const uint32_t r1 = __shfl_sync(0xffffffffu, r.rows[2 * (i >> 2) + 1], src);
+    const uint32_t rb = ((t & 2) ? r1 : r0) >> (16 * (t & 1));
+    const uint32_t code = (r.aux[i] >> (7 * t)) & 127u;
+    const uint32_t signs = code | (__popc(code) & 1u) << 7;
+    w[0] = negate_bits4(L.u32_rows[rb & 0xFFu], signs & 15u);
+    w[1] = negate_bits4(L.u32_rows[(rb >> 8) & 0xFFu], signs >> 4);
+  }
+  template <int Q>
+  static __device__ __forceinline__ void factors(const Raw<Q>& r, int i, int, float* f, float* m) {
+    f[0] = r.d0 * float(2 * (r.aux[i] >> 28) + 1), m[0] = 0.f;
+  }
+};
+// IQ3_S: quad-cooperative row and sign loads, decoded with 2 KB Q8Local u32_rows + negate_bits4 (0 row SMEM).
+template <>
+struct WarpsType<FIQ3_S> {
+  static constexpr bool kTakes = true, kRows8t = true, kUsesLocal = true;
+  template <int Q>
+  struct Raw {
+    uint32_t rows[Q / 2], signs[Q / 4], ninth[Q / 4], scales;
+    float d0;
+  };
+  template <int Q>
+  static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t* D, size_t at, int G0, int t) {
+    static_assert(Q == 4 || Q == 8, "IQ3_S: 4 or 8 streams a warp");
+    Raw<Q> r;
+    const uint8_t* p = W + at * FIQ3_S::kStride;
+    if constexpr (Q == 4) {
+      put(r.rows, ld64(p + 8 * G0 + 8 * t));
+      r.signs[0] = ld32(p + 72 + 4 * G0 + 4 * t);
+      r.ninth[0] = ld32(p + 64 + G0);
+    } else {
+      put(r.rows, ld64(p + 8 * t));
+      put(r.rows + 2, ld64(p + 32 + 8 * t));
+      r.signs[0] = ld32(p + 72 + 4 * t);
+      r.signs[1] = ld32(p + 88 + 4 * t);
+      put(r.ninth, ld64(p + 64));
+    }
+    r.scales = ld32(p + 104);
+    r.d0 = scale_at(D, at * FIQ3_S::kScales);
+    return r;
+  }
+  template <int Q>
+  static __device__ __forceinline__ void codes(const Tables&, const typename FIQ3_S::Q8Local& L, const Raw<Q>& r, int i,
+                                               int, uint32_t* w) {
+    const int lane = threadIdx.x & 31, t = lane & 3, src = (lane & ~3) | (i & 3);
+    const uint32_t r0 = __shfl_sync(0xffffffffu, r.rows[2 * (i >> 2)], src);
+    const uint32_t r1 = __shfl_sync(0xffffffffu, r.rows[2 * (i >> 2) + 1], src);
+    const uint32_t sw = __shfl_sync(0xffffffffu, r.signs[i >> 2], src);
+    const uint32_t rb = ((t & 2) ? r1 : r0) >> (16 * (t & 1));
+    const uint32_t ninth = byte_of(r.ninth[i >> 2], i & 3) >> (2 * t);
+    const uint32_t sb = (sw >> (8 * t)) & 255u;
+    w[0] = negate_bits4(L.u32_rows[(rb & 0xFFu) | (ninth & 1u) << 8], sb & 15u);
+    w[1] = negate_bits4(L.u32_rows[((rb >> 8) & 0xFFu) | (ninth & 2u) << 7], sb >> 4);
+  }
+  template <int Q>
+  static __device__ __forceinline__ void factors(const Raw<Q>& r, int, int G, float* f, float* m) {
+    f[0] = r.d0 * float(2 * ((r.scales >> (4 * G)) & 15u) + 1), m[0] = 0.f;
+  }
+};
 
 // The first levels of the streams' tree over a lane's Q neighbouring streams.
 template <int Q>
@@ -1397,18 +1737,12 @@ __device__ __forceinline__ float streams_tree(const float* s) {
   else return ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
 }
 
-template <class F, int R, int Q>
-__global__ void __launch_bounds__(32 * (32 / Q))
-k_round_blocks_warps(Tables T, const int8_t* A, const float* dA, const float* sA, const uint8_t* __restrict__ W,
-                     const uint16_t* __restrict__ D, int N, int K, float* __restrict__ y, int ldy, int rows,
-                     int accumulate) {
-#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!round_tc_active<F, Q == 8 ? (R == 8 ? 10 : 11) : (R == 8 ? 6 : 7)>(__CUDA_ARCH__ / 10)) {
-    __trap();
-  } else {
-#endif
+template <class F, int R, int Q, class Local>
+__device__ __forceinline__ void round_blocks_warps_body(const Tables& T, Local& local, const int8_t* A, const float* dA,
+                                                        const float* sA, const uint8_t* __restrict__ W,
+                                                        const uint16_t* __restrict__ D, int N, int K,
+                                                        float* __restrict__ y, int ldy, int rows, int accumulate) {
   using WT = WarpsType<F>;
-  static_assert(WT::kTakes && F::kValues == 256 && Q % 4 == 0, "k_round_blocks_warps: blocks of 256, 4 or 8 streams");
   constexpr int PARTS = 32 / Q, PACKS = R / 8, E = 4 * PACKS, SUB = F::kSub;
   constexpr bool MINS = F::kFlatRun != 0;  // the types with a minimum
   // The other warps' trees of their streams for the first warp, a lane's outputs (lane-fastest: no bank shares).
@@ -1425,6 +1759,10 @@ k_round_blocks_warps(Tables T, const int8_t* A, const float* dA, const float* sA
   if (blockIdx.x < tiles && q < blocks) {
 #pragma unroll
     for (int h = 0; h < 2; ++h) w[h] = WT::template load<Q>(W, D, col_at(blockIdx.x, h) + q, G0, t);
+  }
+  if constexpr (WT::kUsesLocal) {
+    Q8LocalOf<F>::fill(T, local);
+    __syncthreads();
   }
   pdl_wait();  // the rows come from the kernel before
   pdl_trigger();
@@ -1477,8 +1815,8 @@ k_round_blocks_warps(Tables T, const int8_t* A, const float* dA, const float* sA
       for (int i = 0; i < Q; ++i) {
         const int G = G0 + i, u = 8 * b + G;
         uint32_t w0[2], w1[2];  // columns g and g + 8
-        WT::template codes<Q>(T, w[0], i, G, w0);
-        WT::template codes<Q>(T, w[1], i, G, w1);
+        WT::template codes<Q>(T, local, w[0], i, G, w0);
+        WT::template codes<Q>(T, local, w[1], i, G, w1);
         const uint32_t a[4] = {w0[0], w1[0], w0[1], w1[1]};
         float f0[2], m0[2], f1[2], m1[2];
         WT::template factors<Q>(w[0], i, G, f0, m0);
@@ -1565,6 +1903,27 @@ k_round_blocks_warps(Tables T, const int8_t* A, const float* dA, const float* sA
     }
     __syncthreads();  // the sums read before the next tile's are written
   }
+}
+
+template <class F, int R, int Q>
+__global__ void __launch_bounds__(32 * (32 / Q))
+k_round_blocks_warps(Tables T, const int8_t* A, const float* dA, const float* sA, const uint8_t* __restrict__ W,
+                     const uint16_t* __restrict__ D, int N, int K, float* __restrict__ y, int ldy, int rows,
+                     int accumulate) {
+#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
+  if constexpr (!round_tc_active<F, Q == 8 ? (R == 8 ? 10 : 11) : (R == 8 ? 6 : 7)>(__CUDA_ARCH__ / 10)) {
+    __trap();
+  } else {
+#endif
+  using WT = WarpsType<F>;
+  static_assert(WT::kTakes && F::kValues == 256 && Q % 4 == 0, "k_round_blocks_warps: blocks of 256, 4 or 8 streams");
+  if constexpr (!WT::kUsesLocal) {
+    Q8EmptyLocal empty{};
+    round_blocks_warps_body<F, R, Q>(T, empty, A, dA, sA, W, D, N, K, y, ldy, rows, accumulate);
+  } else {
+    __shared__ typename Q8LocalOf<F>::type local;
+    round_blocks_warps_body<F, R, Q>(T, local, A, dA, sA, W, D, N, K, y, ldy, rows, accumulate);
+  }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
@@ -1602,6 +1961,7 @@ inline RoundGluArgs round_glu_args(const Launch& L, const BlockMat& W, const flo
   g.I = u.I;
   g.col0 = int(col0);
   g.act = u.act;
+  g.exact = u.exact;
   g.o.q8 = sc.q8_glu;
   g.o.q8_d = sc.q8_glu_scale;
   g.o.q8_sums = sc.q8_glu_sums;
@@ -1651,16 +2011,16 @@ void launch_round(const BlockMat& W, int K, float* y, int ldy, int rows, bool ac
     std::abort();
   }
   if constexpr (S == 2) {
-    constexpr size_t smem = 2 * round_window_bytes<F, R>(F::kFlatRun != 0);
-    static const int resident = [&] {
-      set_dynamic_smem(k_round_blocks_q8<F, R, C, U, NW, 2, P, Fn, Fn2>, smem);
-      return resident_blocks(k_round_blocks_q8<F, R, C, U, NW, 2, P, Fn, Fn2>, 32 * NW, smem);
-    }();
-    const int grid = balanced_grid(turns, NW / P, resident);
-    launch_dependent_smem(k_round_blocks_q8<F, R, C, U, NW, 2, P, Fn, Fn2>, dim3(grid), dim3(32 * NW), smem, L,
-                          block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows,
-                          int(accumulate), more, RoundGluArgs{});
-    return;
+    static constexpr size_t smem = 2 * round_window_bytes<F, R>(F::kFlatRun != 0);
+    static const int limit = optin_dynamic_smem(k_round_blocks_q8<F, R, C, U, NW, 2, P, Fn, Fn2>);
+    if (smem <= size_t(limit)) {
+      static const int resident = resident_blocks(k_round_blocks_q8<F, R, C, U, NW, 2, P, Fn, Fn2>, 32 * NW, smem);
+      const int grid = balanced_grid(turns, NW / P, resident);
+      launch_dependent_smem(k_round_blocks_q8<F, R, C, U, NW, 2, P, Fn, Fn2>, dim3(grid), dim3(32 * NW), smem, L,
+                            block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows,
+                            int(accumulate), more, RoundGluArgs{});
+      return;
+    }
   } else if constexpr (S != 0) {
     static const int limit = optin_dynamic_smem(k_round_blocks_q8<F, R, C, U, NW, 1, P, Fn, Fn2>);
     const size_t smem = round_rows_bytes<F, R, Fn, Fn2>(K);
@@ -1672,6 +2032,21 @@ void launch_round(const BlockMat& W, int K, float* y, int ldy, int rows, bool ac
                             block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows,
                             int(accumulate), more, RoundGluArgs{});
       return;
+    }
+    // Full-K row staging overflowed opt-in SMEM: fall back to windowed SMEM staging (S = 2, identical 32-stream DP4A
+    // order) before dropping to unstaged global reads (S = 0).
+    if constexpr (std::is_void_v<Fn>) {
+      static constexpr int WU = kWindowUnitsAhead<U>;
+      static constexpr size_t smem2 = 2 * round_window_bytes<F, R>(F::kFlatRun != 0);
+      static const int limit2 = optin_dynamic_smem(k_round_blocks_q8<F, R, C, WU, NW, 2, P>);
+      if (smem2 <= size_t(limit2)) {
+        static const int resident2 = resident_blocks(k_round_blocks_q8<F, R, C, WU, NW, 2, P>, 32 * NW, smem2);
+        const int grid = balanced_grid(turns, NW / P, resident2);
+        launch_dependent_smem(k_round_blocks_q8<F, R, C, WU, NW, 2, P>, dim3(grid), dim3(32 * NW), smem2, L,
+                              block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows,
+                              int(accumulate), more, RoundGluArgs{});
+        return;
+      }
     }
   }
   constexpr int GW = S ? kRoundWarps : NW;  // the rows from global memory (P divides 8 as it divides NW)
@@ -1769,10 +2144,11 @@ bool launch_round_split_as(const BlockMat& W, int K, float* y, int ldy, int rows
   const int slice = int(std::min(sc.round_parts_cap / (kSplitSets * 32 * E), sc.round_count_cap)) * TW;
   if (!sc.round_parts || slice < TW) return false;
   static const int limit = optin_dynamic_smem(k_round_blocks_split<F, R, NW, BIG, COLS, SLOTS_P>);
-  const SplitLayout<F, R, BIG> lay(K);
+  const SplitLayout<F, R, BIG> lay = SplitLayout<F, R, BIG>::fit(K, size_t(limit));
   if (lay.bytes > size_t(limit)) return false;
   static ResidentCache cache;
   const int resident = cache.get(k_round_blocks_split<F, R, NW, BIG, COLS, SLOTS_P>, 32 * NW, lay.bytes);
+  const int stage_flags = int(lay.stage_d) | (int(lay.stage_s) << 1);
   const size_t blocks = size_t(K / F::kValues);
   for (int n0 = 0; n0 < W.rows; n0 += slice) {
     const int N = std::min(slice, W.rows - n0);
@@ -1780,7 +2156,7 @@ bool launch_round_split_as(const BlockMat& W, int K, float* y, int ldy, int rows
     launch_dependent_smem(k_round_blocks_split<F, R, NW, BIG, COLS, SLOTS_P>, dim3(per_set * kSplitSets), dim3(32 * NW), lay.bytes, L,
                           block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data + size_t(n0) * blocks * F::kStride,
                           W.scales + size_t(n0) * blocks * F::kScales, N, K, y + n0, ldy, rows, int(accumulate),
-                          sc.round_parts, sc.round_count);
+                          sc.round_parts, sc.round_count, stage_flags);
   }
   return true;
 }

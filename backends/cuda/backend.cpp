@@ -492,6 +492,22 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
       whole_opt("expert_threads", &BackendOptions::expert_threads),
       whole_opt("expert_simd", &BackendOptions::expert_simd),
+      {"dense_cpu",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == "auto") {
+           o->dense_cpu = -1;
+           return true;
+         }
+         if (val == "0" || val == "1") {
+           o->dense_cpu = (val == "1") ? 1 : 0;
+           return true;
+         }
+         *err = "bad value \"" + val + "\" for " + key + " (expected auto, 0, or 1)";
+         return false;
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return o.dense_cpu < 0 ? "" : "dense_cpu=" + std::to_string(o.dense_cpu);
+       }},
       {"expert_hybrid",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          o->expert_hybrid_given = true;
@@ -1951,7 +1967,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     try {
       paged::prepare_cpu_cold_experts(m, plan->objects, plan->n_objects, plan->n_cold_splits, op);
     } catch (const std::exception& e) {
-      return fail_exception(e, std::string(op) + ": ");
+      const int rc = fail_exception(e, std::string(op) + ": ");
+      return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
     }
     if (auto* pool = m->cpu_workers()) pool->quiesce();
     paged::release_pageable_stage(m);
@@ -2114,7 +2131,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         }
       }
     }
-    return fail_exception(e, std::string(op) + ": ");
+    const int rc = fail_exception(e, std::string(op) + ": ");
+    return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
   }
 }
 

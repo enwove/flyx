@@ -425,6 +425,7 @@ void test_grouped_conv();
 void test_fp4();
 void sweep_hybrid_split();
 void test_hybrid_gate_up();  // op_test_hybrid.cu
+void test_dense_cpu_mlp_exact();  // op_test_hybrid.cu
 void test_penalize();
 void test_wide_rows_choice();
 void test_sample();
@@ -439,6 +440,8 @@ void test_vision_pos_embed();
 void test_vision_rope_2d();
 void test_vision_attention();
 void test_vision_avg_pool();
+void test_vision_windows();
+void test_vision_interleave();
 void test_embed_scatter();
 void test_mrope();
 void test_inkling2_softcap();

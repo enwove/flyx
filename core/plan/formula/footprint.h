@@ -292,9 +292,6 @@ PoolLayout build_prefill_resident_slots(const interfaces::ResourceManifest& mani
                                         uint64_t arena_bytes, const PoolLayout* decode_layout = nullptr,
                                         uint64_t ceiling_bytes = 0, uint64_t hard_ceiling_bytes = 0);
 
-std::string validate_pool_layout(const interfaces::ResourceManifest& manifest, const PoolLayout& layout,
-                                 uint64_t alignment = kPoolSlotAlignment);
-
 struct DualCopyBudget {
   uint64_t safe_free_pinned_bytes = 0;
   uint64_t max_prefill_arena_bytes = 0;
@@ -347,18 +344,9 @@ inline constexpr uint64_t kLegacyVmmGranuleBytes = 2ull << 20;
 
 inline constexpr uint32_t kWorkspaceClassBit = 1u << 12;
 
-enum class StreamArenaStrategy : uint8_t {
-
-  step_order_first_fit = 0,
-
-  largest_first = 1,
-};
-
 struct StreamArenaOptions {
   uint64_t alignment_bytes = kStreamArenaAlignBytes;
   bool coalesce_adjacent_experts = true;
-  uint64_t legacy_vmm_granule_bytes = kLegacyVmmGranuleBytes;
-  StreamArenaStrategy strategy = StreamArenaStrategy::largest_first;
 
   uint32_t object_kind_mask = ~0u;
 
@@ -367,7 +355,6 @@ struct StreamArenaOptions {
   bool include_lent = false;
 
   bool optimize_wb_overlap = true;
-  bool compute_legacy_vmm = true;
 
   uint64_t carried_prefill_bytes = 0;
 
@@ -406,7 +393,6 @@ struct StreamArenaPlan {
   uint64_t peak_transient_bytes = 0;
   int peak_transient_step = -1;
   uint64_t alignment_bytes = kStreamArenaAlignBytes;
-  StreamArenaStrategy strategy = StreamArenaStrategy::largest_first;
   uint32_t object_kind_mask = ~0u;
   bool include_workspace = false;
   bool include_lent = false;
@@ -418,8 +404,6 @@ struct StreamArenaPlan {
 
   uint64_t raw_pull_pieces = 0;
   uint64_t coalesced_pull_copies = 0;
-  uint64_t legacy_vmm_mapped_granules = 0;
-  uint64_t legacy_vmm_unmapped_granules = 0;
 
   bool valid = true;
   std::string error;

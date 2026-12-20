@@ -13,14 +13,16 @@
 file(GLOB FLYX_TUNING_TABLES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/variants/*/tables/*.toml)
 set(FLYX_GEN_DIR ${CMAKE_BINARY_DIR}/generated)
 set(FLYX_GEMM_TABLES ${FLYX_GEN_DIR}/flyx/gemm_tables.inc)
+string(REPLACE ";" "," FLYX_CUDA_ARCHS_ARG "${FLYX_CUDA_ARCHS}")
 add_custom_command(
   OUTPUT ${FLYX_GEMM_TABLES}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/codegen/gen_gemm_tables.py
           --candidates ${CMAKE_CURRENT_SOURCE_DIR}/variants/candidates.toml --out ${FLYX_GEMM_TABLES}
-          "--archs=${FLYX_CUDA_ARCHS}" ${FLYX_TUNING_TABLES}
+          "--archs=${FLYX_CUDA_ARCHS_ARG}" ${FLYX_TUNING_TABLES}
   DEPENDS ${CMAKE_SOURCE_DIR}/tools/codegen/gen_gemm_tables.py ${CMAKE_CURRENT_SOURCE_DIR}/variants/candidates.toml
           ${FLYX_TUNING_TABLES}
-  COMMENT "Generating GEMM tuning tables")
+  COMMENT "Generating GEMM tuning tables"
+  VERBATIM)
 add_custom_target(flyx_gemm_tables DEPENDS ${FLYX_GEMM_TABLES})
 
 # Kernels: one translation unit per op family (kernels/), plus what they share (kernels/common/).  The GEMMs on GGML
@@ -130,6 +132,7 @@ set(FLYX_CUDA_HOST_SOURCES
   loader/draft_experts.cpp loader/weights.cpp
   runtime/offload/expert_path_rates.cpp
   runtime/offload/ddr_envelope.cpp
+  runtime/offload/dense_cpu_mlp_runtime.cpp
   runtime/cpu_execution.cpp
   runtime/runner.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
   runtime/vision_disk.cpp runtime/host_link.cpp runtime/ple_prefetch.cpp

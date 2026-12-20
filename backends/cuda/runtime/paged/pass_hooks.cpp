@@ -393,6 +393,7 @@ void PagedPassScope::refresh_ws_base(size_t prev_mapped) {
   const size_t lent = m_->paged->device_pool().lent_bytes();
   if (lent > pass_peak_lent_bytes_) pass_peak_lent_bytes_ = lent;
   base_ = rec.device_ptr();
+  active_ws_bytes_ = rec.mapped_bytes;
 }
 
 uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_ws_bytes) {
@@ -420,9 +421,10 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
           throw std::out_of_range("PagedPassScope::begin_step: op workspace need (" + std::to_string(min_ws_bytes) +
                                   " B) exceeds manifest step " + std::to_string(step_idx) +
                                   " arena workspace (" + std::to_string(st_entry.workspace_bytes) +
-                                  " B); manifest op_sizing must match carve_prefill_workspace");
+                                  " B); prefill workspace layout exceeds step budget");
         }
         base_ = m_->paged->objects().current_device_ptr(ws_id, 0, st_entry.workspace_bytes);
+        active_ws_bytes_ = st_entry.workspace_bytes;
         // Workspace moved into a freshly bound arena slice that may contain prior step bytes: re-zero tile counters.
         last_zeroed_sc_ = nullptr;
         if (st_entry.workspace_bytes > pass_peak_ws_bytes_) pass_peak_ws_bytes_ = st_entry.workspace_bytes;
@@ -509,6 +511,13 @@ void PagedPassScope::end_step() {
   if (!active_ || !plan_active_ || active_step_ < 0) return;
   const size_t idx = size_t(active_step_);
   active_step_ = -1;
+  if (idx < active_lists_.steps.size()) {
+    const auto& st_entry = active_lists_.steps[idx];
+    if (st_entry.workspace_bytes > 0 && st_entry.workspace_arena_offset != kNoArenaOffset) {
+      base_ = nullptr;
+      active_ws_bytes_ = 0;
+    }
+  }
   m_->paged->executor().end_step(idx);
   if (has_paged_weights(m_)) {
     record_tail_step_event(m_, idx, st_, m_->paged->executor().copy_stream());
@@ -563,7 +572,12 @@ uint8_t* PagedPassScope::map_workspace_only(size_t bytes) {
 void PagedPassScope::bind_op(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
                              bool has_loop, int moe_experts, Pass* p) {
   if (!active_) return;
-  carve_prefill_workspace(m, R, enclosing_rows, kind, is_global, has_loop, moe_experts, base_, &p->v.b);
+  const size_t carved =
+      carve_prefill_workspace(m, R, enclosing_rows, kind, is_global, has_loop, moe_experts, base_, &p->v.b);
+  if (carved > active_ws_bytes_) {
+    throw std::out_of_range("PagedPassScope::bind_op: carved workspace (" + std::to_string(carved) +
+                            " B) exceeds active workspace budget (" + std::to_string(active_ws_bytes_) + " B)");
+  }
   p->v.L.scratch = &p->v.b.scratch;
   if (p->v.b.scratch.row_scale && p->v.b.scratch.row_scale != last_zeroed_sc_) {
     zero_workspace_counters(p->v.b.scratch, st_);

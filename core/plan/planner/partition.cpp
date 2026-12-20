@@ -17,9 +17,11 @@ Status PassSplit::make(PassInputs in, const Shape& shape, const PassLimitsReader
     if (err) *err = s == Status::invalid ? "invalid pass range" : "pass requires backend limits";
     return s;
   };
-  if (!out || in.begin < 0 || in.end > INT_MAX || in.end <= in.begin || in.align < 1 || in.cut_count < 0 ||
-      in.cut_count > in.kMaxCuts)
+  if (!out || in.begin < 0 || in.end <= in.begin || in.end - in.begin > INT_MAX || in.end > INT64_MAX - INT_MAX ||
+      in.explicit_chunk < 0 || in.base_chunk < 0 || in.align < 1 || in.cut_count < 0 || in.cut_count > in.kMaxCuts)
     return invalid(Status::invalid);
+  for (int i = 0; i < in.cut_count; ++i)
+    if (in.cuts[i] <= (i ? in.cuts[i - 1] : in.begin) || in.cuts[i] >= in.end) return invalid(Status::invalid);
   PassSplit split;
   split.in_ = in;
   split.planned_ = shape;
@@ -54,10 +56,12 @@ Status PassSplit::make(PassInputs in, const Shape& shape, const PassLimitsReader
 }
 Status PassSplit::step(const PassCursor& at, RowPass* out, PassCursor* after) const {
   const auto& x = in_;
-  if (at.pos < x.begin || at.pos >= x.end || at.cut < 0) return Status::invalid;
+  if (!out || !after || at.pos < x.begin || at.pos >= x.end || at.cut < 0 || at.cut > x.cut_count ||
+      at.index < 0 || at.index == INT_MAX || (at.cut && x.cuts[at.cut - 1] > at.pos))
+    return Status::invalid;
   int i = at.cut;
   while (i < x.cut_count && x.cuts[i] <= at.pos) ++i;
-  auto end = std::min(at.pos + width_, x.end);
+  auto end = at.pos + std::min<int64_t>(width_, x.end - at.pos);
   int64_t cut = i < x.cut_count ? x.cuts[i] : x.end;
   auto captures = [&](int64_t stop) {
     return x.align > 1 &&
@@ -83,7 +87,7 @@ Status PassSplit::step(const PassCursor& at, RowPass* out, PassCursor* after) co
   *after = {end, i, at.index + 1};
   return Status::ok;
 }
-bool PassSplit::next(PassCursor* c, RowPass* out) const { return step(*c, out, c) == Status::ok; }
+bool PassSplit::next(PassCursor* c, RowPass* out) const { return c && step(*c, out, c) == Status::ok; }
 RowPass PassSplit::first() const {
   auto c = start();
   RowPass p;

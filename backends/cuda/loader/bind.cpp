@@ -39,6 +39,18 @@ namespace {
 Norm norm(WeightLoader& L, const flyx_norm& n) { return {L.vec(n.w), float(n.offset), float(n.eps)}; }
 // An attention block's q or k norm: none (weight -1, Norm::w null) where the block names none.
 Norm head_norm(WeightLoader& L, const flyx_norm& n) { return n.w < 0 ? Norm{} : norm(L, n); }
+// The same for a head whose first rot_dim dims are interleaved (FLYX_ROPE_INTERLEAVED): its weights in the halves
+// order the head's rows are uploaded in (ops/rope/ref.h rope_halves_source).
+Norm head_norm_halves(WeightLoader& L, const flyx_norm& n, int head_dim, int rot_dim) {
+  if (n.w < 0 || rot_dim <= 0) return head_norm(L, n);
+  if (L.model()->slab_sink && L.model()->slab_sink->measure_only)
+    return {L.model()->alloc<float>(size_t(head_dim)), float(n.offset), float(n.eps)};
+  const std::vector<float> stored = L.host_f32(n.w);
+  if (int(stored.size()) != head_dim) throw std::runtime_error("an attention block's q or k norm is not [head_dim]");
+  std::vector<float> halves(stored.size());
+  for (int d = 0; d < head_dim; ++d) halves[size_t(d)] = stored[size_t(flyx::ops::rope_halves_source(d, rot_dim))];
+  return {L.put(halves), float(n.offset), float(n.eps)};
+}
 
 void expect(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error(what);
@@ -449,7 +461,14 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     a.rope = tab;
     a.rot = b.head_dim;  // attn_prep turns the whole head's pairs, by the table
   } else {
-    expect(b.rope_kind == FLYX_ROPE_PLAIN, "unknown rotary kind");
+    // interleaved: PLAIN's rotation of q's and k's rows uploaded in the halves order (q_rows and k_rows below)
+    expect(b.rope_kind == FLYX_ROPE_PLAIN || b.rope_kind == FLYX_ROPE_INTERLEAVED, "unknown rotary kind");
+    expect(b.rope_kind == FLYX_ROPE_PLAIN ||
+               (b.rot_dim >= 0 && b.rot_dim <= b.head_dim && b.rot_dim % 2 == 0 && b.mrope_section[0] == 0 &&
+                b.mrope_section[1] == 0 && b.mrope_section[2] == 0 && !a.yarn.active() && !b.v_from_k &&
+                !b.has_indexer && b.lora[FLYX_LIN_Q].rank <= 0 && b.lora[FLYX_LIN_K].rank <= 0),
+           "interleaved rotary over more dims than the head's, with 3D sections, YaRN, v from k, an indexer or "
+           "adapters on q and k");
     rope_register(a.theta, a.rot, a.yarn);  // attn_prep's rotary factors, once
   }
   a.v_from_k = b.v_from_k != 0;
@@ -469,7 +488,23 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
       };
     return rows;
   };
-  const WeightLoader::RowOrder q_rows = gate_rows(b.gate);
+  // Interleaved rotary: each head's dims of q and k in the halves order the kernels rotate (rope_halves_source), the
+  // gate's rows as stored.
+  const bool interleaved = b.rope_kind == FLYX_ROPE_INTERLEAVED && b.rot_dim > 0;
+  const auto halves = [hd = size_t(b.head_dim), rot = b.rot_dim](size_t r) {
+    return r / hd * hd + size_t(flyx::ops::rope_halves_source(int(r % hd), rot));
+  };
+  WeightLoader::RowOrder q_rows = gate_rows(b.gate), k_rows;
+  if (interleaved) {
+    q_rows = [halves, gate = q_rows, q = size_t(b.n_heads) * b.head_dim](size_t r) {
+      const size_t at = r < q ? halves(r) : r;
+      return gate ? gate(at) : at;
+    };
+    k_rows = halves;
+  }
+  const bool separate = b.gate == FLYX_GATE_SEPARATE;
+  expect(!separate || (b.gate_w >= 0 && block_rank(b.lora, 4) == 0),
+         "an attention block's gate weight of its own missing, or adapters beside it");
   int rows = 0;
   expect(!a.v_from_k || (b.v < 0 && b.v_b < 0 && b.lora[FLYX_LIN_V].rank <= 0 && b.lora[FLYX_LIN_K].rank <= 0),
          "v from k's projection beside a v weight, bias or adapter (or an adapter on k)");
@@ -477,13 +512,18 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   expect(!a.kv_shared || (b.k < 0 && b.v < 0 && b.k_norm.w < 0 && !b.v_norm && !a.v_from_k && b.q_b < 0 &&
                           !a.gate && b.sinks < 0 && block_rank(b.lora, 4) == 0),
          "an attention block reading another's K/V with a k or v (or biases, a gate, sinks, adapters) of its own");
-  a.w_in = a.kv_shared ? L.lin_stack_quant({b.q}, dq, &rows, {q_rows})
-           : a.v_from_k ? L.lin_stack_quant({b.q, b.k}, dq, &rows, {q_rows})
-                        : L.lin_stack_quant({b.q, b.k, b.v}, dq, &rows, {q_rows});
+  // q|k|v (q alone where the block reads another's K/V, q|k where v is k's projection), a gate weight of its own after
+  // q's rows (FLYX_GATE_SEPARATE: the layout FLYX_GATE_AFTER_Q gives the kernels)
+  std::vector<int> in_ws{b.q};
+  std::vector<WeightLoader::RowOrder> in_rows{q_rows};
+  if (separate) in_ws.push_back(b.gate_w), in_rows.emplace_back();
+  if (!a.kv_shared) in_ws.push_back(b.k), in_rows.push_back(k_rows);
+  if (!a.kv_shared && !a.v_from_k) in_ws.push_back(b.v), in_rows.emplace_back();
+  a.w_in = L.lin_stack_quant(in_ws, dq, &rows, in_rows);
   expect(rows == a.n_in(), "attention q|k|v rows do not match its dimensions");
   a.w_out = L.lin_quant(b.o, dq);
-  a.q_norm = head_norm(L, b.q_norm);
-  a.k_norm = head_norm(L, b.k_norm);
+  a.q_norm = interleaved ? head_norm_halves(L, b.q_norm, b.head_dim, b.rot_dim) : head_norm(L, b.q_norm);
+  a.k_norm = interleaved ? head_norm_halves(L, b.k_norm, b.head_dim, b.rot_dim) : head_norm(L, b.k_norm);
   a.kv = state_of(sm.kv, b.kv, "K/V");
   if (b.has_indexer) {
     expect(b.index_kv_heads == 1 && b.index_heads > 0 && b.group_size > 0 && b.token_budget >= b.group_size &&
@@ -511,8 +551,13 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
       a.qkv_b = L.model()->alloc<float>(size_t(a.n_in()));
     } else {
       std::vector<float> qkv;
-      for (int w : {b.q_b, b.k_b, b.v_b}) {
-        const std::vector<float> v = L.host_f32(w);
+      const int bs[3] = {b.q_b, b.k_b, b.v_b};
+      for (size_t bi = 0; bi < 3; ++bi) {
+        std::vector<float> v = L.host_f32(bs[bi]);
+        if (interleaved && bi < 2) {  // q's and k's in their rows' halves order
+          const std::vector<float> stored = v;
+          for (size_t r = 0; r < v.size(); ++r) v[r] = stored[halves(r)];
+        }
         qkv.insert(qkv.end(), v.begin(), v.end());
       }
       expect(int(qkv.size()) == a.n_in(), "an attention block's q|k|v biases do not match its rows");
@@ -769,7 +814,7 @@ DFlashBlock block_common(WeightLoader& L, const flyx_model_desc& d, const Block&
 }
 
 DFlashBlock dflash(WeightLoader& L, const flyx_model_desc& d, const flyx_dflash2_block& b, const StateMap& sm,
-                   DraftQuant dq) {
+                   DraftQuant dq, bool skip_selector_codebooks = false) {
   DFlashBlock f = block_common(L, d, b, sm, dq, FLYX_BLOCK_DFLASH2_LAYER, "DFlash2", [&](int j) -> const auto& {
     const auto& l = d.blocks[b.first_layer + j].dflash2_layer;
     expect((l.attn_conv_proj >= 0) == (b.conv_taps > 0), "DFlash2 layer convolutions differ from its conv_taps");
@@ -781,13 +826,14 @@ DFlashBlock dflash(WeightLoader& L, const flyx_model_desc& d, const flyx_dflash2
   f.softcap = b.softcap;
   f.softcap_mode = b.softcap_mode;
   f.causal = b.causal != 0;  // ABI 80
+  f.embed_raw = b.embed_raw != 0;  // ABI 133
   f.conv_taps = b.conv_taps;
   f.conv_group = b.conv_group;
   f.sel_rank = b.sel_rank;
   f.sel_topk = b.sel_topk;
   // ABI 52: without a selector (sel_rank 0) its weights are -1: the walk takes the head's candidates by their logits.
   expect(b.sel_rank > 0 || (b.sel_pred < 0 && b.sel_succ < 0 && b.sel_hid < 0), "selector weights of no selector");
-  if (b.sel_rank > 0) {
+  if (b.sel_rank > 0 && !skip_selector_codebooks) {
     f.sel_pred = L.mat(b.sel_pred);
     f.sel_succ = L.mat(b.sel_succ);
   }
@@ -1265,7 +1311,8 @@ VisionStemBlock vision_stem(WeightLoader& L, const flyx_vision_stem_block& b) {
     const size_t n = WeightLoader::numel(L.t(b.pos_w));
     expect(n % size_t(s.hidden) == 0, "vision_stem: pos_w size not divisible by hidden");
     s.pos_rows = int(n / size_t(s.hidden));
-    if (s.pos_mode == FLYX_VPOS_BILINEAR_2D || s.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL) {
+    if (s.pos_mode == FLYX_VPOS_BILINEAR_2D || s.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL ||
+        s.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO) {
       expect(s.pos_grid_h > 0 && s.pos_grid_w > 0 &&
                  size_t(s.pos_grid_h) * size_t(s.pos_grid_w) <= size_t(s.pos_rows),
              "vision_stem: pos_grid_h * pos_grid_w exceeds pos_w rows");
@@ -1292,6 +1339,8 @@ VitAttnBlock vit_attn(WeightLoader& L, const flyx_vit_attn_block& b) {
   a.rope_mode = b.rope_mode;
   a.theta = b.theta;
   a.merge_size = std::max(1, int(b.merge_size));
+  a.window = b.window;
+  expect(a.window >= 0, "vit_attn: a window of no patches");
   a.norm = bind_vnorm(L, b.norm);
   a.q_norm = bind_vnorm(L, b.q_norm);
   a.k_norm = bind_vnorm(L, b.k_norm);
@@ -1357,6 +1406,17 @@ VisionMergeBlock vision_merge(WeightLoader& L, const flyx_vision_merge_block& b)
   if (b.fc1_b >= 0) mg.fc1_b = L.vision_vec(b.fc1_b);
   if (b.fc2 >= 0) mg.w_fc2 = L.vision_lin(b.fc2);
   if (b.fc2_b >= 0) mg.fc2_b = L.vision_vec(b.fc2_b);
+  expect(b.fc2_out >= 0, "vision_merge: a negative fc2_out");
+  if (b.fc2_out > 0) {
+    expect(b.fc1 >= 0 && b.fc2 >= 0 && b.fc3 >= 0, "vision_merge: a third linear without its first two");
+    mg.fc2_out = b.fc2_out;
+    mg.act2 = b.act2;
+    mg.w_fc3 = L.vision_lin(b.fc3);
+    expect(mg.w_fc2.N == mg.fc2_out && mg.w_fc3.K == mg.fc2_out && mg.w_fc3.N == mg.out_hidden,
+           "vision_merge: fc2 / fc3 shapes differ from fc2_out and out_hidden");
+    if (b.fc3_b >= 0) mg.fc3_b = L.vision_vec(b.fc3_b);
+    mg.out_norm = bind_vnorm(L, b.out_norm);
+  }
   return mg;
 }
 
@@ -1864,6 +1924,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         h.hidden = b.head.hidden;
         h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
         h.softcap = b.head.softcap;
+        h.logit_scale = b.head.logit_scale > 0.f ? b.head.logit_scale : 1.f;
         if (const Lin w = shape_lin(d, o, {b.head.w}); !w.blk.empty()) h.wb = w.blk[0], h.wb.rows = h.vocab;
         put_block(m, i, std::move(h));
         break;
@@ -1883,11 +1944,11 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         // as attention(): q alone where the block reads another's K/V, q|k where v is k's projection (n_in's rows)
         a.kv_shared = x.kv_shared != 0;
         a.v_from_k = x.v_from_k != 0;
-        a.w_in = shape_lin_quant(d, o,
-                                 a.kv_shared  ? std::vector<int>{x.q}
-                                 : a.v_from_k ? std::vector<int>{x.q, x.k}
-                                              : std::vector<int>{x.q, x.k, x.v},
-                                 q);
+        std::vector<int> in_ws{x.q};  // as attention(): a gate weight of its own after q's rows
+        if (x.gate == FLYX_GATE_SEPARATE) in_ws.push_back(x.gate_w);
+        if (!a.kv_shared) in_ws.push_back(x.k);
+        if (!a.kv_shared && !a.v_from_k) in_ws.push_back(x.v);
+        a.w_in = shape_lin_quant(d, o, in_ws, q);
         a.w_out = shape_lin_quant(d, o, {x.o}, q);
         a.kv = state_of(sm.kv, x.kv, "K/V");
         if (x.has_indexer) {
@@ -2268,7 +2329,7 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
                         const DraftQuants& dq, DraftQuant hc_dq, bool is_draft,
                         const std::shared_ptr<const PagedExpertLayer>& deferred,
                         const EmbedBlock* tied_embed_src, int tied_embed_weight,
-                        const PleBlock* existing_ple) {
+                        const PleBlock* existing_ple, bool skip_selector_codebooks) {
   flyx_bmodel* m = L.model();
   const flyx_block& b = d.blocks[block_index];
   AdapterCarve dummy_carve;
@@ -2303,6 +2364,8 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
       expect(h.hidden == m->hidden || drafters_own, "head hidden width does not match model hidden width");
       h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
       h.softcap = b.head.softcap;
+      expect(std::isfinite(b.head.logit_scale) && b.head.logit_scale >= 0.f, "a head logit scale out of range");
+      h.logit_scale = b.head.logit_scale > 0.f ? b.head.logit_scale : 1.f;
       h.norm = head_norm(L, b.head.norm);
       if (tied_embed_src && tied_embed_weight >= 0 && b.head.w == tied_embed_weight) {
         h.w = tied_embed_src->table;
@@ -2370,7 +2433,7 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
       return Block{std::move(t)};
     }
     case FLYX_BLOCK_DFLASH2:
-      return Block{keep_feats_offset(m, block_index, dflash(L, d, b.dflash2, sm, dq.dflash))};
+      return Block{keep_feats_offset(m, block_index, dflash(L, d, b.dflash2, sm, dq.dflash, skip_selector_codebooks))};
     case FLYX_BLOCK_DFLASH2_LAYER:
       return Block{dflash_layer(L, b.dflash2_layer, dq.dflash)};
     case FLYX_BLOCK_DSPARK:
@@ -2430,7 +2493,29 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
   }
 }
 
-void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host) {
+void bind_dflash2_codebooks(WeightLoader& L, const flyx_model_desc& d, int block_index, DFlashBlock* target) {
+  expect(block_index >= 0 && block_index < d.n_blocks && d.blocks[block_index].kind == FLYX_BLOCK_DFLASH2,
+         "bind_dflash2_codebooks: not a DFlash2 block");
+  const flyx_dflash2_block& b = d.blocks[block_index].dflash2;
+  if (b.sel_rank <= 0) return;
+  bf16* pred = b.sel_pred >= 0 ? L.mat(b.sel_pred) : nullptr;
+  bf16* succ = b.sel_succ >= 0 ? L.mat(b.sel_succ) : nullptr;
+  if (target) {
+    target->sel_pred = pred;
+    target->sel_succ = succ;
+  }
+}
+
+void queue_dflash2_codebooks_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host) {
+  if (!L.reads_file() || block_index < 0 || block_index >= d.n_blocks) return;
+  const flyx_block& b = d.blocks[block_index];
+  if (b.kind != FLYX_BLOCK_DFLASH2 || b.dflash2.sel_rank <= 0) return;
+  if (b.dflash2.sel_pred >= 0) L.tensor_ahead(b.dflash2.sel_pred, to_host);
+  if (b.dflash2.sel_succ >= 0) L.tensor_ahead(b.dflash2.sel_succ, to_host);
+}
+
+void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host,
+                             bool skip_selector_codebooks) {
   if (!L.reads_file() || block_index < 0 || block_index >= d.n_blocks) return;
   const flyx_block& b = d.blocks[block_index];
   auto q = [&](int w) {
@@ -2447,10 +2532,17 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
         q(b.hc.up);
       }
       break;
-    case FLYX_BLOCK_ATTN:
-      q(b.attn.q); q(b.attn.k); q(b.attn.v); q(b.attn.o);
+    case FLYX_BLOCK_ATTN: {
+      // in the order attention() stacks them; interleaved q and k rows are read from the mapping in their upload's
+      // order (pack_rows), none of the core's reads
+      const bool interleaved = b.attn.rope_kind == FLYX_ROPE_INTERLEAVED && b.attn.rot_dim > 0;
+      if (!interleaved) q(b.attn.q);
+      if (b.attn.gate == FLYX_GATE_SEPARATE) q(b.attn.gate_w);
+      if (!interleaved) q(b.attn.k);
+      q(b.attn.v); q(b.attn.o);
       if (b.attn.has_indexer) { q(b.attn.index_q); q(b.attn.index_k); }
       break;
+    }
     case FLYX_BLOCK_GDN:
       q(b.gdn.qkv); q(b.gdn.z); q(b.gdn.b); q(b.gdn.a); q(b.gdn.out);
       break;
@@ -2477,7 +2569,14 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       q(b.eagle4.gate); q(b.eagle4.up); q(b.eagle4.down);
       q(b.eagle4.cand_down); q(b.eagle4.cand_up); q(b.eagle4.head);
       break;
-    case FLYX_BLOCK_DFLASH2: q(b.dflash2.fc); q(b.dflash2.sel_hid); q(b.dflash2.sel_pred); q(b.dflash2.sel_succ); break;
+    case FLYX_BLOCK_DFLASH2:
+      q(b.dflash2.fc);
+      q(b.dflash2.sel_hid);
+      if (!skip_selector_codebooks) {
+        q(b.dflash2.sel_pred);
+        q(b.dflash2.sel_succ);
+      }
+      break;
     case FLYX_BLOCK_DFLASH2_LAYER:
       q(b.dflash2_layer.q); q(b.dflash2_layer.k); q(b.dflash2_layer.v); q(b.dflash2_layer.o);
       q(b.dflash2_layer.gate); q(b.dflash2_layer.up); q(b.dflash2_layer.down);
@@ -2682,8 +2781,12 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
     const auto* moe = std::get_if<MoeBlock>(&blk);
     if (!moe || !moe->described_experts || moe->described_experts->biased) continue;
     const PagedExpertLayer& dl = *moe->described_experts;
-    most = std::max({most, proj_bytes(dl.gate_up), proj_bytes(dl.down)});
-    if (dl.separate) most = std::max(most, proj_bytes(dl.up));
+    if (dl.separate) {
+      const size_t gu_fused = checkpoint_align(proj_bytes(dl.gate_up)) + proj_bytes(dl.up);
+      most = std::max({most, gu_fused, proj_bytes(dl.down)});
+    } else {
+      most = std::max({most, proj_bytes(dl.gate_up), proj_bytes(dl.down)});
+    }
   }
   return most;
 }
@@ -3010,6 +3113,10 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         df->softcap_mode = b.dflash2.softcap_mode;
         rope_register(df->theta, df->hd);
         if (b.dflash2.sel_rank > 0 && b.dflash2.sel_hid < 0) df->unit_hid = sent_f;
+        if (b.dflash2.sel_rank > 0) {
+          if (b.dflash2.sel_pred >= 0) df->sel_pred = sent_b;
+          if (b.dflash2.sel_succ >= 0) df->sel_succ = sent_b;
+        }
         fill_lin_w(df->fc, b.dflash2.fc);
         fill_lin_w(df->sel_hid, b.dflash2.sel_hid);
       } else {
@@ -3387,6 +3494,7 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
       mn(b.vision_merge.norm);
       ml({b.vision_merge.fc1}), ml({b.vision_merge.fc2});
       mv(b.vision_merge.fc1_b), mv(b.vision_merge.fc2_b);
+      if (b.vision_merge.fc2_out > 0) ml({b.vision_merge.fc3}), mv(b.vision_merge.fc3_b), mn(b.vision_merge.out_norm);
     }
   }
   uint64_t llm = 0, vis = padded_bias;

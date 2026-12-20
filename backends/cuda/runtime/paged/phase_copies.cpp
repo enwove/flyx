@@ -52,6 +52,7 @@ void drain_tail_preload_locked(flyx_bmodel* m) {
 
 void drain_paged_weight_streams(flyx_bmodel* m) {
   if (!m || !m->paged_weights) return;
+  if (m->paged_weights->dense_cpu_mlp) m->paged_weights->dense_cpu_mlp->drain();
   drain_tail_preload_locked(m);
   if (m->paged) {
     m->paged->lanes().backend.bg_sync();  // the restores drain returned are on the device

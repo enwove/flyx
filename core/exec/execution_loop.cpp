@@ -136,6 +136,7 @@ plan::PlanRequest LoopContext::request(const interfaces::BoundModelTree* tree, c
   r.work = work;
   r.state = snapshot_runtime_state(*this, work);
   r.speeds = speeds;
+  r.dense_cpu_fits = dense_cpu_fits;
   r.expert_heat = expert_heat;
   r.estimate_step_work = estimate_step_work;
   r.model_name = model_name;
@@ -169,13 +170,14 @@ bool UnifiedExecutionLoop::matches_steady_decode(const plan::WorkBatch& work) co
   if (ctx_.allocator->active_phase() != 1) return false;
   const uint64_t live_state_epoch = ctx_.decode_state_epoch();
   if (live_state_epoch == 0 || live_state_epoch != steady_decode_.state_epoch) return false;
-  if (ctx_.allocator->inputs_version() != steady_decode_.inputs_version ||
+  const auto binding = ctx_.allocator->decode_binding(work.session_id);
+  if (binding.epoch != steady_decode_.allocator_epoch ||
+      ctx_.allocator->inputs_version() != steady_decode_.inputs_version ||
       ctx_.allocator->active_kv_indexed() != steady_decode_.active_kv_indexed ||
-      ctx_.allocator->active_decode_resident_hash(work.session_id) != steady_decode_.last_decode_resident_hash) {
+      binding.resident_hash != steady_decode_.last_decode_resident_hash) {
     return false;
   }
-  const uint64_t session_hash = ctx_.allocator->active_decode_layout_hash(work.session_id);
-  if (session_hash == 0 || session_hash != steady_decode_.session_layout_hash) return false;
+  if (!binding.layout_hash || binding.layout_hash != steady_decode_.session_layout_hash) return false;
   const uint64_t speeds_ver = ctx_.speeds ? ctx_.speeds->version : 0;
   const uint64_t heat_ver = ctx_.expert_heat ? ctx_.expert_heat->version() : 0;
   if (speeds_ver != steady_decode_.speeds_version || heat_ver != steady_decode_.heat_version) return false;
@@ -189,14 +191,16 @@ void UnifiedExecutionLoop::record_steady_decode(const plan::WorkBatch& work, con
     return;
   }
   const uint64_t live_state_epoch = ctx_.decode_state_epoch();
-  const uint64_t session_hash = ctx_.allocator->active_decode_layout_hash(work.session_id);
+  const auto binding = ctx_.allocator->decode_binding(work.session_id);
+  const uint64_t session_hash = binding.layout_hash;
   if (live_state_epoch == 0 || session_hash == 0) return;
   steady_decode_.valid = true;
   steady_decode_.state_epoch = live_state_epoch;
+  steady_decode_.allocator_epoch = binding.epoch;
   steady_decode_.inputs_version = ctx_.allocator->inputs_version();
   steady_decode_.session_layout_hash = session_hash;
   steady_decode_.active_kv_indexed = ctx_.allocator->active_kv_indexed();
-  steady_decode_.last_decode_resident_hash = ctx_.allocator->active_decode_resident_hash(work.session_id);
+  steady_decode_.last_decode_resident_hash = binding.resident_hash;
   steady_decode_.speeds_version = ctx_.speeds ? ctx_.speeds->version : 0;
   steady_decode_.heat_version = ctx_.expert_heat ? ctx_.expert_heat->version() : 0;
   steady_decode_.work_key = work.layout_key();

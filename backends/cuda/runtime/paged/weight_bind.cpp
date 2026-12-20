@@ -124,12 +124,12 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   auto check_tier_invariant = [&](const ObjectRecord& rec, bool resident, bool streamed, bool slab_pageable,
                                   const char* what) {
     if (st.from_test) return;
-    if (rec.host_pageable != slab_pageable) {
+    if (rec.is_host_pageable() != slab_pageable) {
       throw std::logic_error(std::string("paged bind_weights: ObjectRecord tier diverges from slab for ") + what + " " +
-                             rec.name + " (record=" + (rec.host_pageable ? "pageable" : "pinned") +
+                             rec.name + " (record=" + (rec.is_host_pageable() ? "pageable" : "pinned") +
                              ", host_slab=" + (slab_pageable ? "pageable" : "pinned") + ")");
     }
-    if (streamed && !resident && rec.planned_host_pageable == 1 && !slab_pageable) {
+    if (streamed && !resident && rec.planned_host_tier == HostTier::pageable && !slab_pageable) {
       throw std::logic_error(std::string("paged bind_weights: tier mismatch for streamed ") + what + " " + rec.name +
                              " (plan=pageable, host_slab=pinned)");
     }
@@ -197,8 +197,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         const auto& rec = tbl.get(ge.tid);
         const bool resident = is_object_resident(rt, ge.tid);
         const bool streamed = !resident && is_streamed(ge.tid);
-        if (!resident && !streamed && rec.planned_host_pageable == 1 && rec.host_tier == HostTier::pinned &&
-            !rec.external_host) {
+        if (!resident && !streamed && rec.planned_host_tier == HostTier::pageable && rec.host_tier == HostTier::pinned) {
           rt.wait_evict_for_object(ge.tid, nullptr, /*host_cpu_read=*/true);
           tbl.retier_host_backing(ge.tid, HostTier::pageable);
           const auto& updated = tbl.get(ge.tid);
@@ -267,7 +266,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         const bool host_read = !resident && !streamed && rt.is_host_read_object(ge.tid);
         // Skip promoting expert_groups that the incoming plan explicitly placed in PageablePool (768K-1M decode);
         // they execute via bit-exact on-demand pageable gather (`stage_pageable_decode_experts`).
-        if (host_read && !rec.is_host_gpu_accessible() && rec.planned_host_pageable != 1) {
+        if (host_read && !rec.is_host_gpu_accessible() && rec.planned_host_tier != HostTier::pageable) {
           if (!rec.has_host_backing()) {
             throw std::logic_error("paged bind_weights: expert_group " + rec.name +
                                    " has no host copy and cannot re-tier to pinned host");
@@ -399,7 +398,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     }
     // Single-copy ownership (M2/M3): once this resident object is populated on GPU, release its host backing
     // right after the critical lane synchronizes — except low-prefix dual-copy pool weights kept for 0-D2H prefill.
-    if (!st.from_test && rec.release_host_on_move && rec.has_host_backing() && !rec.external_host &&
+    if (!st.from_test && rec.release_host_on_move && rec.has_host_backing() &&
         !rt.is_dual_copy_host(tid)) {
       release_host_after_copy.push_back(tid);
     }
@@ -409,6 +408,9 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   // 1. Populate resident dense/embed/head objects and rebind their block pointers to fixed-VA / shared-pool /
   //    host_read baselines. Streamed objects stay on their fixed-VA placeholder here and are rebound to streaming-
   //    arena addresses at each prefill step by rebind_step_weight_pointers().
+  bool any_cpu_dense_decode = false;
+  int cpu_dense_layers = 0;
+  const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
   for (auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
     const uint8_t* hptr = (st.from_test || rec.has_host_backing()) ? rec.host_ptr() : nullptr;
@@ -437,6 +439,52 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       obj.last_bound_base = target_base;
       any_ptr_changed = true;
     }
+
+    const bool want_cpu_mlp = (rt.plan_phase() == 1u) && !resident && !streamed &&
+                              rec.compute_target == FLYX_RES_COMPUTE_CPU && obj.kind == ObjectClass::dense_weights &&
+                              obj.layer_index >= 0 && !st.from_test;
+    bool bound_cpu_mlp = false;
+    for (int blk : obj.blocks) {
+      if (blk < 0 || size_t(blk) >= m->blocks.size()) continue;
+      auto* mlp = std::get_if<MlpBlock>(&m->blocks[size_t(blk)]);
+      if (!mlp) continue;
+      if (want_cpu_mlp &&
+          dense_mlp_cpu_fit(*mlp, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4)) {
+        if (!st.dense_cpu_mlp) st.dense_cpu_mlp = std::make_unique<DenseCpuMlpRuntime>();
+        st.dense_cpu_mlp->ensure_ready(effective_hybrid_threads(m->opt), m->opt.expert_cpu_spin_us,
+                                       m->opt.expert_simd, FLYX_MAX_ROWS, mlp->hidden, mlp->inter);
+        st.dense_cpu_mlp->sync_layer(obj.layer_index, *mlp);
+        mlp->paged_cpu_mlp = true;
+        mlp->paged_cpu_mlp_layer = obj.layer_index;
+        bound_cpu_mlp = true;
+        any_cpu_dense_decode = true;
+      } else {
+        if (mlp->paged_cpu_mlp) {
+          mlp->paged_cpu_mlp = false;
+          mlp->paged_cpu_mlp_layer = -1;
+          any_ptr_changed = true;
+        }
+        if (rt.plan_phase() == 1u && st.dense_cpu_mlp && obj.layer_index >= 0) {
+          st.dense_cpu_mlp->release_layer(obj.layer_index);
+        }
+      }
+    }
+    if (bound_cpu_mlp) ++cpu_dense_layers;
+    if (bound_cpu_mlp != obj.currently_cpu_mlp) {
+      obj.currently_cpu_mlp = bound_cpu_mlp;
+      any_ptr_changed = true;
+    }
+  }
+  m->paged_any_cpu_dense_decode = (rt.plan_phase() == 1u) && any_cpu_dense_decode;
+  if (rt.plan_phase() == 1u && !any_cpu_dense_decode && st.dense_cpu_mlp) {
+    st.dense_cpu_mlp->release_all();
+  }
+  if (m->verbose && any_cpu_dense_decode && st.dense_cpu_mlp) {
+    std::fprintf(stderr,
+                 "flyx-cuda: dense CPU Q4_K MLP active: %d layers, %d workers (%s), %.1f MiB repacked panels\n",
+                 cpu_dense_layers, st.dense_cpu_mlp->worker_threads(),
+                 q4k_panel_isa_name(st.dense_cpu_mlp->isa()),
+                 double(st.dense_cpu_mlp->repacked_bytes()) / double(1 << 20));
   }
 
   // 2. Populate resident expert_group objects and update every MoeBlock sharing this physical layer.  Workers for
@@ -756,8 +804,13 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     }
     update_paged_gather_flags(m, st, &any_ptr_changed);
     std::vector<uint8_t*> cur_dense_sig;
+    std::vector<uint8_t> cur_dense_cpu;
     cur_dense_sig.reserve(st.dense_objs.size());
-    for (const auto& obj : st.dense_objs) cur_dense_sig.push_back(obj.last_bound_base);
+    cur_dense_cpu.reserve(st.dense_objs.size());
+    for (const auto& obj : st.dense_objs) {
+      cur_dense_sig.push_back(obj.last_bound_base);
+      cur_dense_cpu.push_back(obj.currently_cpu_mlp ? 1u : 0u);
+    }
     std::vector<const uint8_t*> cur_exp_bases;
     size_t groups = 0;
     for (const auto& el : st.expert_layers) groups += el.last_bases.size();
@@ -797,10 +850,12 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       m->expert_base_epoch.fetch_add(1, std::memory_order_relaxed);
     }
     const bool decode_sig_changed = split_changed || !st.has_decode_sig || cur_dense_sig != st.last_decode_dense_bases ||
+                                    cur_dense_cpu != st.last_decode_dense_cpu ||
                                     cur_exp_gather != st.last_decode_expert_gather;
     if (decode_sig_changed) {
       st.has_decode_sig = true;
       st.last_decode_dense_bases = std::move(cur_dense_sig);
+      st.last_decode_dense_cpu = std::move(cur_dense_cpu);
       st.last_decode_expert_gather = std::move(cur_exp_gather);
       m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
       if (m->verbose && !st.expert_layers.empty()) {
@@ -921,6 +976,12 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
                          : will_stream ? rec.fixed_device_ptr()
                                        : (gpu_acc ? rec.host_ptr() : rec.fixed_device_ptr());
     if (!will_base || will_base != obj.last_bound_base) return true;
+    const auto ct_it = next_compute_target.find(obj.tid);
+    if (ct_it != next_compute_target.end() && int8_t(ct_it->second) != rec.compute_target) return true;
+    const bool will_cpu = (phase == 1u) && !will_res && !will_stream && ct_it != next_compute_target.end() &&
+                          ct_it->second == FLYX_RES_COMPUTE_CPU && obj.kind == ObjectClass::dense_weights &&
+                          obj.layer_index >= 0;
+    if (will_cpu != obj.currently_cpu_mlp) return true;
   }
   for (const auto& el : st.expert_layers) {
     if (phase == 1u && !el.moe_blocks.empty()) {
@@ -1087,12 +1148,26 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_any_pageable_decode = false;
   m->paged_any_cpu_decode = false;
   m->paged_streamed_dense_decode = false;
+  m->paged_any_cpu_dense_decode = false;
+  for (auto& obj : m->paged_weights->dense_objs) {
+    obj.currently_cpu_mlp = false;
+    for (int blk : obj.blocks) {
+      if (blk >= 0 && size_t(blk) < m->blocks.size()) {
+        if (auto* mlp = std::get_if<MlpBlock>(&m->blocks[size_t(blk)])) {
+          mlp->paged_cpu_mlp = false;
+          mlp->paged_cpu_mlp_layer = -1;
+        }
+      }
+    }
+  }
+  if (m->paged_weights->dense_cpu_mlp) m->paged_weights->dense_cpu_mlp->release_all();
   m->paged_weights->dense_ring.planned_bytes = 0;
   m->paged_weights->resident_populated.clear();
   m->paged_weights->has_decode_sig = false;
   m->paged_weights->initial_high_zone_populated = false;
   m->paged_weights->hist_cached_for_gather = false;
   m->paged_weights->last_decode_dense_bases.clear();
+  m->paged_weights->last_decode_dense_cpu.clear();
   m->paged_weights->last_decode_expert_bases.clear();
   m->paged_weights->last_decode_expert_gather.clear();
 }

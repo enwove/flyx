@@ -14,6 +14,7 @@
 #include "core/modelfile/modelfile.h"
 #include "models/common/decoder_tree.h"
 #include "models/common/model_tree_builder.h"
+#include "models/drafters/drafter_tree.h"
 #include "models/gguf.h"
 
 namespace flyx::models::inkling2 {
@@ -55,17 +56,12 @@ std::vector<WorkspaceItem> loop_control_items(int rows, int hidden, int loop_ran
   };
 }
 
-// The model's adapters (LoRA) on `r` rows: their projections, and their partials (at most 128 rows at a time).
+// The model's adapters (LoRA) on `r` rows: their projections, and their partials (at most kLoraEarlyRows rows at a time).
 void add_adapter_items(std::vector<WorkspaceItem>* items, uint64_t r, int lora_floats, int lora_part_floats) {
   if (lora_floats > 0) items->push_back({"adapter projections", align256(r * u(lora_floats) * sizeof(float))});
   if (lora_part_floats > 0)
-    items->push_back(
-        {"adapter partials", align256(std::min<uint64_t>(r, 128) * u(lora_part_floats) * sizeof(float))});
-}
-
-bool is_moe_dense_tensor(const char* suffix) {
-  return std::strncmp(suffix, "ffn_", 4) == 0 || std::strncmp(suffix, "exp_probs_", 10) == 0 ||
-         std::strncmp(suffix, "loop_ffn_", 9) == 0;
+    items->push_back({"adapter partials",
+                      align256(std::min<uint64_t>(r, op_sizing::kLoraEarlyRows) * u(lora_part_floats) * sizeof(float))});
 }
 
 // Compute attention leaf workspace ops using shared op_sizing functions (zero magic constants).
@@ -194,6 +190,46 @@ PhysicalLayerSpec layer_spec_from_nodes(const ModuleNode& layer, const ModuleNod
 
 }  // namespace
 
+bool classify_layer_tensor(const char* name, int n_phys, LayerTensorInfo* out) {
+  if (!name || !out || std::strncmp(name, "blk.", 4) != 0) return false;
+  const char* after_blk = name + 4;
+  char* dot = nullptr;
+  const long p = std::strtol(after_blk, &dot, 10);
+  if (!dot || dot == after_blk || *dot != '.' || p < 0 || p >= n_phys) return false;
+  const char* suffix = dot + 1;
+  out->layer = int(p);
+  out->suffix = suffix;
+  if (std::strstr(suffix, "_exps") != nullptr) {
+    out->kind = LayerWeightKind::expert;
+    out->is_primary_expert_weight = std::strstr(suffix, "gate_up_exps.weight") != nullptr ||
+                                    std::strstr(suffix, "gate_exps.weight") != nullptr;
+  } else if (std::strncmp(suffix, "ffn_", 4) == 0 || std::strncmp(suffix, "exp_probs_", 10) == 0 ||
+             std::strncmp(suffix, "loop_ffn_", 9) == 0) {
+    out->kind = LayerWeightKind::moe_dense;
+    out->is_primary_expert_weight = false;
+  } else {
+    out->kind = LayerWeightKind::attn_dense;
+    out->is_primary_expert_weight = false;
+  }
+  return true;
+}
+
+void account_layer_tensor(const LayerTensorInfo& info, int32_t dtype, uint64_t bytes, PhysicalLayerSpec* layer) {
+  if (!layer) return;
+  switch (info.kind) {
+    case LayerWeightKind::expert:
+      layer->expert_bytes += bytes;
+      if (info.is_primary_expert_weight) layer->expert_dtype = static_cast<flyx_dtype>(dtype);
+      break;
+    case LayerWeightKind::moe_dense:
+      layer->moe_dense_bytes += bytes;
+      break;
+    case LayerWeightKind::attn_dense:
+      layer->attn_dense_bytes += bytes;
+      break;
+  }
+}
+
 bool read_inkling_tree_spec(const ModelFile& file, InklingTreeSpec* out, std::string* err) {
   if (!out) return false;
   *out = {};
@@ -249,26 +285,12 @@ bool read_inkling_tree_spec(const ModelFile& file, InklingTreeSpec* out, std::st
     }
 
     for (const std::string& name : file.tensor_names()) {
-      if (std::strncmp(name.c_str(), "blk.", 4) != 0) continue;
-      const char* after_blk = name.c_str() + 4;
-      char* dot = nullptr;
-      const long p = std::strtol(after_blk, &dot, 10);
-      if (!dot || *dot != '.' || p < 0 || p >= n_phys) continue;
+      LayerTensorInfo info;
+      if (!classify_layer_tensor(name.c_str(), n_phys, &info)) continue;
       const auto* tv = file.tensor(name);
       if (!tv) continue;
-      PhysicalLayerSpec& ls = out->layers[size_t(p)];
-      const char* suffix = dot + 1;
-      if (std::strstr(suffix, "_exps") != nullptr) {
-        ls.expert_bytes += tv->nbytes;
-        if (std::strstr(suffix, "gate_up_exps.weight") != nullptr ||
-            std::strstr(suffix, "gate_exps.weight") != nullptr) {
-          ls.expert_dtype = static_cast<flyx_dtype>(tv->dtype);
-        }
-      } else if (is_moe_dense_tensor(suffix)) {
-        ls.moe_dense_bytes += tv->nbytes;
-      } else {
-        ls.attn_dense_bytes += tv->nbytes;
-      }
+      PhysicalLayerSpec& ls = out->layers[size_t(info.layer)];
+      account_layer_tensor(info, tv->dtype, tv->nbytes, &ls);
       // Any GGML block-quantized tensor (dense or expert, e.g. Q8_0 down alongside NVFP4 gate_up) makes
       // backend RowNeeds::q8 true, adding 24 MiB kQ8PrefillPartsFloats to GEMM scratch.
       if (common::is_q8_block_dtype(tv->dtype)) ls.has_q8_dense = true;
@@ -332,25 +354,35 @@ InklingTreeSpec spec_from_layout(const Layout& L) {
   return spec;
 }
 
-ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
+ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_model_desc* desc) {
   common::ModelTreeBuilder tb;
   const int H = spec.hidden;
 
+  op_sizing::GenericWorkspaceDims draft_ws{};
+  draft_ws.hidden = H;
+  if (desc) drafters::widen_workspace(*desc, &draft_ws);
+
   bool model_has_q8_experts = false;
-  bool model_has_q8_gemm = spec.extra_q8_gemm;
+  bool model_has_q8_gemm = draft_ws.q8_parts;
   for (const auto& ls : spec.layers) {
     if (ls.expert_dtype != FLYX_DT_NVFP4 && ls.expert_dtype != FLYX_DT_GGML_NVFP4) model_has_q8_experts = true;
     if (ls.has_q8_dense || common::is_q8_block_dtype(ls.expert_dtype)) model_has_q8_gemm = true;
   }
+  if (desc) {
+    for (int w = 0; w < desc->n_weights; ++w) {
+      if (desc->weights[w].t && common::is_q8_block_dtype(desc->weights[w].t->dtype)) model_has_q8_gemm = true;
+    }
+  }
+  draft_ws.q8_parts = model_has_q8_gemm;
 
   ModuleNode root = tb.make_node("Inkling-2", ModuleKind::model);
   root.dims.hidden = H;
   root.dims.inter = spec.vocab_unpadded;
   root.dims.loop_rank = spec.gate_rank;
   root.dims.hc = model_has_q8_gemm;
-  root.dims.qsa_index_dim = spec.extra_k_max;
-  root.dims.gdn_nk = spec.extra_cx;
-  root.dims.gdn_nv = spec.extra_ckv;
+  root.dims.qsa_index_dim = draft_ws.k_max;
+  root.dims.gdn_nk = draft_ws.cx;
+  root.dims.gdn_nv = draft_ws.ckv;
   root.inputs.push_back({"tokens", TokenIds{0, FLYX_DT_I32}, ObjectKind::row_result, false, 0});
   root.outputs.push_back(
       {"probabilities", Probabilities{spec.vocab_unpadded, FLYX_DT_F32}, ObjectKind::row_result, false, 0});
@@ -458,10 +490,14 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     root.children.push_back(std::move(coda));
   }
 
-  // 5. Optional DSpark drafter leaf
-  if (spec.drafter.present) {
+  // 5. Optional drafter leaf
+  ModuleNode dr;
+  bool has_drafter = false;
+  if (desc) {
+    has_drafter = drafters::paged_drafter_node(*desc, draft_ws, spec.vocab_unpadded, FLYX_DT_GGML_Q8_0, tb, &dr);
+  } else if (spec.drafter.present) {
     const DrafterShape& d = spec.drafter;
-    ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
+    dr = tb.make_node("drafter", ModuleKind::drafter);
     dr.dims.hidden = d.hidden;
     dr.dims.n_heads = d.n_heads;
     dr.dims.n_kv = d.n_kv;
@@ -472,15 +508,17 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     dr.dims.shared_inter = d.vocab_out;
     dr.dims.loop_rank = d.markov_rank;
     dr.dims.lora_rank = d.stage_taps;
-
     common::ModelTreeBuilder::add_drafter_weight_blocks(dr, d.parts, FLYX_DT_GGML_Q8_0);
     for (int i = 0; i < d.layers; ++i)
       common::ModelTreeBuilder::add_drafter_kv_state(dr, d.n_kv, d.head_dim,
                                                      i < int(d.window.size()) ? d.window[size_t(i)] : 0);
+    has_drafter = true;
+  }
+  if (has_drafter) {
     for (size_t t = 0; t < spec.taps.size(); ++t)
       common::ModelTreeBuilder::add_feature_tap_input(dr, "tap_" + std::to_string(t), H, spec.taps[t].after_visits,
                                                       spec.taps[t].normed);
-    dr.outputs.push_back({"draft_tokens", TokenIds{d.block, FLYX_DT_I32}, ObjectKind::row_result, false, 0});
+    dr.outputs.push_back({"draft_tokens", TokenIds{dr.dims.top_k, FLYX_DT_I32}, ObjectKind::row_result, false, 0});
     root.children.push_back(std::move(dr));
   }
 
@@ -512,21 +550,22 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
   int model_lora_floats = 0;
   int model_lora_part_floats = 0;
   bool model_has_moe_lora = false;
-  const auto ceil_div_i = [](int num, int den) { return (num + den - 1) / den; };
   for (const auto& [p, spec_l] : phys_specs) {
     (void)p;
     const int q_dim = spec_l.n_heads * spec_l.head_dim;
     model_k_max = std::max({model_k_max, q_dim, spec_l.inter, 2 * H, spec_l.lora_rank, spec_l.moe_lora_rank});
     if (spec_l.lora_rank > 0) {
       model_lora_floats = std::max(model_lora_floats, 3 * spec_l.lora_rank);
-      model_lora_part_floats = std::max({model_lora_part_floats, ceil_div_i(H, 256) * 3 * spec_l.lora_rank,
-                                         ceil_div_i(q_dim, 256) * spec_l.lora_rank});
+      model_lora_part_floats = std::max({model_lora_part_floats,
+                                         op_sizing::lora_down_part_floats(3 * spec_l.lora_rank, H, 1),
+                                         op_sizing::lora_down_part_floats(spec_l.lora_rank, q_dim, 1)});
     }
     if (spec_l.moe_lora_rank > 0) {
       model_has_moe_lora = true;
       model_lora_floats = std::max(model_lora_floats, 2 * spec_l.moe_lora_rank);
-      model_lora_part_floats = std::max({model_lora_part_floats, ceil_div_i(H, 256) * 2 * spec_l.moe_lora_rank,
-                                         ceil_div_i(H, 256) * spec_l.moe_lora_rank});
+      model_lora_part_floats = std::max({model_lora_part_floats,
+                                         op_sizing::lora_down_part_floats(2 * spec_l.moe_lora_rank, H, 1),
+                                         op_sizing::lora_down_part_floats(spec_l.moe_lora_rank, H, 1)});
     }
   }
   if (unfolded.head_node && unfolded.head_node->dims.lora_rank > 0) {

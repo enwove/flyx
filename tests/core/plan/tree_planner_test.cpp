@@ -94,6 +94,21 @@ void rows_and_binding() {
     CHECK(cold.total_cost_ms == cached.total_cost_ms);
   }
   // The formula is shared by layout ranking and the reported plan score.
+  // Distinct prompt positions cannot evict the steady layout.
+  r.work.rows = 4;
+  for (int pos = 0; pos < 40; ++pos) {
+    r.work.pos_begin = pos;
+    CHECK(planner.plan(r).ok);
+  }
+  r.work.pos_begin = 0;
+  r.work.rows = 1;
+  CHECK(planner.plan(r).cache_hit);
+  r.dense_cpu_fits.push_back({0, MiB, 1024., 256, true, false});
+  CHECK(!planner.plan(r).cache_hit);
+  CHECK(planner.plan(r).cache_hit);
+  r.dense_cpu_fits.front().bit_exact = true;
+  CHECK(!planner.plan(r).cache_hit);
+  r.dense_cpu_fits.clear();
   r.work.rows = 16;
   r.state.max_pass_rows = 16;
   auto base = Planner{}.plan(r);
@@ -192,6 +207,25 @@ void row_pricing() {
   CHECK(chunked.ok && chunked.passes.passes() == 3);
   CHECK(std::abs(formula.total_ms(chunked.exec_ms + chunked.move_to_decode_ms, chunked.move_in_ms, 3) -
                  chunked.total_cost_ms) < 1e-9);
+  PassSplit split;
+  auto invalid = [&](PassInputs input) {
+    return PassSplit::make(input, chunked.shape, {}, &split, nullptr) == SplitStatus::invalid;
+  };
+  PassInputs bad{0, 9};
+  bad.base_chunk = -1;
+  CHECK(invalid(bad));
+  bad.base_chunk = 0;
+  bad.explicit_chunk = -1;
+  CHECK(invalid(bad));
+  bad.explicit_chunk = 0;
+  bad.cut_count = 2;
+  bad.cuts = {5, 4};
+  CHECK(invalid(bad));
+  bad.cuts = {5, 9};
+  CHECK(invalid(bad));
+  PassInputs high{int64_t(INT_MAX) + 1, int64_t(INT_MAX) + 10};
+  CHECK(PassSplit::make(high, chunked.shape, {}, &split, nullptr) == SplitStatus::ok);
+  CHECK(split.passes() == 3);
   auto cursor = chunked.passes.start();
   RowPass pass;
   for (int n : {4, 4, 1}) CHECK(chunked.passes.next(&cursor, &pass) && pass.rows == n);

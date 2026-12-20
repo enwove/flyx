@@ -175,6 +175,9 @@ class ModelTreeBuilder {
       w.context_reads_target_head = parts[k].context_reads_target_head;
       w.embed_read = parts[k].draft_embed_read;
       w.context_embed_read = parts[k].context_embed_read;
+      if constexpr (requires { parts[k].sparse_read_bytes_per_step; }) {
+        w.sparse_read_bytes_per_step = parts[k].sparse_read_bytes_per_step;
+      }
       drafter.weights.push_back(std::move(w));
     }
   }

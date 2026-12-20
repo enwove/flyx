@@ -6,6 +6,7 @@
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/runtime/offload/dense_cpu_mlp.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 #include <algorithm>
@@ -1201,7 +1202,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
     for (size_t i = 0; i < want_slots.size(); ++i) same_slots += (got_slots[i] == want_slots[i]);
     for (size_t i = 0; i < want_out.size(); ++i) same_out += (got_out[i] == want_out[i]);
   } else {
-    const bool need_f32_down = (dtype == FLYX_DT_GGML_Q4_K);
+    const bool need_f32_down = false;
     const auto x_f64 = q8_inputs_f64(x_q8_a, x_q8_d, R, K);
     const SplitHostExperts h_gate{dtype, gate.payload, static_cast<const uint8_t*>(gate.scales),
                                   gate.payload_bytes / E, gate.scale_bytes / E, g_gains.data()};
@@ -1211,13 +1212,17 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
         compute_whole_expert_ref(h_gate, nullptr, h_down, x_f64, ids, E, top_k, H, I, K, beta, lb, need_f32_down);
     std::vector<uint8_t> pair_f32(size_t(M), 0);
     for (int p = 0; p < M; ++p) pair_f32[size_t(p)] = (need_f32_down && got_ids[size_t(p)] < 0) ? 1 : 0;
+    const bool q4k_exact = (dtype == FLYX_DT_GGML_Q4_K);
+    size_t exact_bits_slots = 0, exact_bits_out = 0;
     for (int p = 0; p < M; ++p) {
       const bool gpu_pair = got_ids[size_t(p)] >= 0;
       const auto& slot_vec = pair_f32[size_t(p)] ? refs.slots_f32 : refs.slots_q8;
       for (int h = 0; h < H; ++h) {
         const size_t i = size_t(p) * H + h;
         const RefVal& rv = slot_vec[i];
-        const bool ok_gpu = !gpu_pair || got_slots[i] == want_slots[i];
+        const bool same_bit = std::memcmp(&got_slots[i], &want_slots[i], sizeof(float)) == 0;
+        exact_bits_slots += same_bit;
+        const bool ok_gpu = (!gpu_pair && !q4k_exact) || same_bit;
         same_slots += ok_gpu && std::fabs(double(got_slots[i]) - rv.val) <= rv.tol;
       }
     }
@@ -1225,8 +1230,16 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
       for (int h = 0; h < H; ++h) {
         const size_t i = size_t(r) * H + h;
         const RefVal rv = combine_weighted_ref(refs, pair_f32, ew_h, r, top_k, H, h);
-        same_out += std::fabs(double(got_out[i]) - rv.val) <= rv.tol;
+        const bool same_bit = std::memcmp(&got_out[i], &want_out[i], sizeof(float)) == 0;
+        exact_bits_out += same_bit;
+        same_out += (!q4k_exact || same_bit) && std::fabs(double(got_out[i]) - rv.val) <= rv.tol;
       }
+    }
+    if (q4k_exact) {
+      check(exact_bits_slots == want_slots.size() && exact_bits_out == want_out.size(),
+            "hybrid whole-expert Q4_K R=" + std::to_string(R) + " 0-ULP bit-exact vs GPU FQ4_K (slots " +
+                std::to_string(exact_bits_slots) + "/" + std::to_string(want_slots.size()) + " out " +
+                std::to_string(exact_bits_out) + "/" + std::to_string(want_out.size()) + ")");
     }
   }
   const bool state_ok = got_visit.count > 0 && (expected_late ? got_visit.late != 0 : got_visit.late == 0);
@@ -1691,7 +1704,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
     for (size_t i = 0; i < want_slots.size(); ++i) same_slots += (got_slots[i] == want_slots[i]);
     for (size_t i = 0; i < want_out.size(); ++i) same_out += (got_out[i] == want_out[i]);
   } else {
-    const bool need_f32_down = (dtype == FLYX_DT_GGML_Q4_K);
+    const bool need_f32_down = false;
     const auto x_f64 = q8_inputs_f64(x_q8_a, x_q8_d, R, K);
     const SplitHostExperts h_gate{dtype, gate.payload, static_cast<const uint8_t*>(gate.scales),
                                   gate.payload_bytes / E, gate.scale_bytes / E, g_gains.data()};
@@ -1703,13 +1716,17 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
         compute_whole_expert_ref(h_gate, &h_up, h_down, x_f64, ids, E, top_k, H, I, K, beta, lb, need_f32_down);
     std::vector<uint8_t> pair_f32(size_t(M), 0);
     for (int p = 0; p < M; ++p) pair_f32[size_t(p)] = (need_f32_down && got_ids[size_t(p)] < 0) ? 1 : 0;
+    const bool q4k_exact = (dtype == FLYX_DT_GGML_Q4_K);
+    size_t exact_bits_slots = 0, exact_bits_out = 0;
     for (int p = 0; p < M; ++p) {
       const bool gpu_pair = got_ids[size_t(p)] >= 0;
       const auto& slot_vec = pair_f32[size_t(p)] ? refs.slots_f32 : refs.slots_q8;
       for (int h = 0; h < H; ++h) {
         const size_t i = size_t(p) * H + h;
         const RefVal& rv = slot_vec[i];
-        const bool ok_gpu = !gpu_pair || got_slots[i] == want_slots[i];
+        const bool same_bit = std::memcmp(&got_slots[i], &want_slots[i], sizeof(float)) == 0;
+        exact_bits_slots += same_bit;
+        const bool ok_gpu = (!gpu_pair && !q4k_exact) || same_bit;
         same_slots += ok_gpu && std::fabs(double(got_slots[i]) - rv.val) <= rv.tol;
       }
     }
@@ -1717,8 +1734,16 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
       for (int h = 0; h < H; ++h) {
         const size_t i = size_t(r) * H + h;
         const RefVal rv = combine_weighted_ref(refs, pair_f32, ew_h, r, top_k, H, h);
-        same_out += std::fabs(double(got_out[i]) - rv.val) <= rv.tol;
+        const bool same_bit = std::memcmp(&got_out[i], &want_out[i], sizeof(float)) == 0;
+        exact_bits_out += same_bit;
+        same_out += (!q4k_exact || same_bit) && std::fabs(double(got_out[i]) - rv.val) <= rv.tol;
       }
+    }
+    if (q4k_exact) {
+      check(exact_bits_slots == want_slots.size() && exact_bits_out == want_out.size(),
+            "hybrid whole-expert Q4_K R=" + std::to_string(R) + " 0-ULP bit-exact vs GPU FQ4_K (slots " +
+                std::to_string(exact_bits_slots) + "/" + std::to_string(want_slots.size()) + " out " +
+                std::to_string(exact_bits_out) + "/" + std::to_string(want_out.size()) + ")");
     }
   }
   const bool state_ok = got_visit.count > 0 && (expected_late ? got_visit.late != 0 : got_visit.late == 0);
@@ -1819,7 +1844,7 @@ void hybrid_mode_switch_case(int dtype, int R) {
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
   const auto want_out = fetch(want_out_d, size_t(R) * H);
-  const bool need_f32_down = (dtype == FLYX_DT_GGML_Q4_K);
+  const bool need_f32_down = false;
   const auto x_f64 = q8_inputs_f64(x_q8_a, x_q8_d, R, K);
   const SplitHostExperts h_gate{dtype, gate.payload, static_cast<const uint8_t*>(gate.scales),
                                 gate.payload_bytes / E, gate.scale_bytes / E, g_gains.data()};
@@ -2314,6 +2339,157 @@ void test_hybrid_gate_up() {
     free_experts(experts);
     check(bad_threw && match1, "hybrid CUDA graph replay: the CPU's answer in time on every replay (K=288 Q8_0)");
   }
+  test_dense_cpu_mlp_exact();
+}
+
+// Gate 4 GPU-vs-CPU verification for dense Q4_K SwiGLU MLP (1..FLYX_MAX_ROWS, stacked & separate gate/up,
+// with and without post_norm + out_scale): verifies CPU 16-row panel dense_cpu_mlp_run + GPU norm_add /
+// vision_residual_add matches BOTH fused GPU mlp_body (RoundGlu at wide I and swiglu_split at narrow I,
+// moe_situ=exact) AND unfused GPU mlp_body (fusion=0, moe_situ=exact) bit-for-bit (0 ULP).
+void test_dense_cpu_mlp_exact() {
+  const size_t bsz = sizeof(ops::ggml::block_q4_K);
+  bool saw_round_glu = false;
+  bool saw_swiglu_split = false;
+
+  for (const auto [H, I] : {std::pair{512, 768}, std::pair{512, 4096}}) {
+    seed("dense_cpu_mlp_exact", H, I);
+
+    auto make_q4k_host = [&](int rows, int cols) {
+      const size_t n_sb = size_t(cols / 256);
+      std::vector<uint8_t> raw(size_t(rows) * n_sb * bsz);
+      for (size_t b = 0; b < size_t(rows) * n_sb; ++b) {
+        ops::ggml::block_q4_K blk{};
+        const float d = 0.02f + 0.18f * float(rng() & 0xFFFFu) / 65535.f;
+        const float dm = 0.01f + 0.09f * float(rng() & 0xFFFFu) / 65535.f;
+        blk.data.data.d = to_f16(d);
+        blk.data.data.dmin = to_f16(dm);
+        for (int k = 0; k < 12; ++k) blk.scales[k] = static_cast<uint8_t>(rng() & 0xFFu);
+        for (int k = 0; k < 128; ++k) blk.qs[k] = static_cast<uint8_t>(rng() & 0xFFu);
+        std::memcpy(raw.data() + b * bsz, &blk, bsz);
+      }
+      return raw;
+    };
+
+    const auto raw_gate = make_q4k_host(I, H);
+    const auto raw_up = make_q4k_host(I, H);
+    const auto raw_down = make_q4k_host(H, I);
+    std::vector<uint8_t> raw_gu;
+    raw_gu.reserve(raw_gate.size() + raw_up.size());
+    raw_gu.insert(raw_gu.end(), raw_gate.begin(), raw_gate.end());
+    raw_gu.insert(raw_gu.end(), raw_up.begin(), raw_up.end());
+
+    BlockMat w_gu_stacked = up_blocks(FLYX_DT_GGML_Q4_K, raw_gu, 2 * I);
+    BlockMat w_gate = up_blocks(FLYX_DT_GGML_Q4_K, raw_gate, I);
+    BlockMat w_up = up_blocks(FLYX_DT_GGML_Q4_K, raw_up, I);
+    BlockMat w_down = up_blocks(FLYX_DT_GGML_Q4_K, raw_down, H);
+    w_gu_stacked.q8 = w_gate.q8 = w_up.q8 = w_down.q8 = true;
+
+    const Vec x0 = randv(size_t(16) * size_t(H), 0.5);
+    const Vec norm_w_v = randv(size_t(H), 1.0);
+    const Vec post_w_v = randv(size_t(H), 1.0);
+    const Vec out_scale_v = {0.875};
+    float* d_norm_w = up(norm_w_v);
+    float* d_post_w = up(post_w_v);
+    float* d_out_scale = up(out_scale_v);
+
+    float* d_x_fused = dev<float>(size_t(16) * size_t(H));
+    float* d_x_unfused = dev<float>(size_t(16) * size_t(H));
+    float* d_x_cpu = dev<float>(size_t(16) * size_t(H));
+    float* d_h = dev<float>(size_t(16) * size_t(H));
+    float* d_proj = dev<float>(size_t(16) * size_t(2 * I));
+    float* d_act = dev<float>(size_t(16) * size_t(I));
+
+    const int sc_k = std::max(H, I);
+    const size_t sc_bytes = scratch_bytes(16, sc_k, /*q8_parts=*/true, /*f32_rows=*/false, /*q8=*/true, /*glu=*/true, 0);
+    unsigned char* sc_mem = dev<unsigned char>(sc_bytes);
+    Scratch sc = scratch_in(sc_mem, sc_bytes, 16, sc_k, /*q8_parts=*/true, /*f32_rows=*/false, 0);
+
+    DenseCpuMlpScratch cpu_sc;
+    const DenseCpuMlpLayer cpu_stacked =
+        repack_dense_cpu_mlp_layer(H, I, raw_gu.data(), nullptr, raw_down.data(), nullptr);
+    const DenseCpuMlpLayer cpu_sep =
+        repack_dense_cpu_mlp_layer(H, I, raw_gate.data(), raw_up.data(), raw_down.data(), nullptr);
+
+    KernelOptions opt = *TL.opt;
+    opt.moe_situ = kSituExact;
+    Launch L = TL;
+    L.opt = &opt;
+    L.scratch = &sc;
+
+    for (bool post : {false, true}) {
+      for (int R : {1, 4, 8, 16}) {
+        const size_t n = size_t(R) * size_t(H);
+        std::vector<float> x_host(n);
+        for (size_t i = 0; i < n; ++i) x_host[i] = float(x0[i]);
+        CK(cudaMemcpy(d_x_fused, x_host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_x_unfused, x_host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_x_cpu, x_host.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+
+        // 1. GPU fused path (RoundGlu when eligible, else swiglu_split, exact=true).
+        rmsnorm_split(d_x_fused, H, d_norm_w, 0.f, 1e-6f, R, H, L, true);
+        if (gemm_blocks_round_glu_takes(&w_gu_stacked, 1, R, I, L)) {
+          saw_round_glu = true;
+          const RoundGlu glu{d_proj, 2 * I, I, FLYX_MOE_SWIGLU, true};
+          Launch gu = L;
+          gu.glu = &glu;
+          gemm_blocks_staged(w_gu_stacked, H, d_proj, 2 * I, R, false, gu);
+          const Scratch act_q8 = glu_inputs(*L.scratch);
+          Launch dn = L;
+          dn.scratch = &act_q8;
+          gemm_blocks_staged(w_down, I, post ? d_h : d_x_fused, H, R, !post, dn);
+        } else {
+          saw_swiglu_split = true;
+          gemm_blocks_staged(w_gu_stacked, H, d_proj, 2 * I, R, false, L);
+          swiglu_split(d_proj, 2 * I, I, R, L, true, nullptr, {}, FLYX_MOE_SWIGLU, true);
+          gemm_blocks_staged(w_down, I, post ? d_h : d_x_fused, H, R, !post, L);
+        }
+        if (post) norm_add(d_x_fused, H, d_h, H, d_post_w, 0.f, 1e-6f, d_out_scale, R, H, L.st);
+
+        // 2. GPU unfused path (fusion=0, separate gate/up, exact=true).
+        rmsnorm(d_x_unfused, H, d_norm_w, 0.f, 1e-6f, d_h, H, R, H, L.st);
+        blocks_stage(d_h, H, H, R, L, true);
+        gemm_blocks_staged(w_gate, H, d_proj, 2 * I, R, false, L);
+        gemm_blocks_staged(w_up, H, d_proj + I, 2 * I, R, false, L);
+        swiglu(d_proj, 2 * I, I, d_act, I, R, L.st, FLYX_MOE_SWIGLU, true);
+        blocks_stage(d_act, I, I, R, L, true);
+        gemm_blocks_staged(w_down, I, post ? d_h : d_x_unfused, H, R, !post, L);
+        if (post) norm_add(d_x_unfused, H, d_h, H, d_post_w, 0.f, 1e-6f, d_out_scale, R, H, L.st);
+
+        // 3. CPU dense Q4_K MLP hybrid path (GPU rmsnorm -> CPU dense_cpu_mlp_run -> GPU norm_add / residual_add).
+        rmsnorm(d_x_cpu, H, d_norm_w, 0.f, 1e-6f, d_h, H, R, H, L.st);
+        CK(cudaStreamSynchronize(L.st));
+        const auto h_in = fetch(d_h, n);
+        std::vector<float> h_out_stacked(n, 0.f), h_out_sep(n, 0.f);
+        dense_cpu_mlp_run(cpu_stacked, h_in.data(), H, R, h_out_stacked.data(), H, cpu_sc, nullptr,
+                          Q4KPanelIsa::auto_best);
+        dense_cpu_mlp_run(cpu_sep, h_in.data(), H, R, h_out_sep.data(), H, cpu_sc, nullptr, Q4KPanelIsa::auto_best);
+        CK(cudaMemcpyAsync(d_h, h_out_stacked.data(), n * sizeof(float), cudaMemcpyHostToDevice, L.st));
+        if (post) norm_add(d_x_cpu, H, d_h, H, d_post_w, 0.f, 1e-6f, d_out_scale, R, H, L.st);
+        else vision_residual_add(d_x_cpu, d_h, nullptr, R, H, L.st);
+        CK(cudaStreamSynchronize(L.st));
+
+        const auto got_fused = fetch(d_x_fused, n);
+        const auto got_unfused = fetch(d_x_unfused, n);
+        const auto got_cpu = fetch(d_x_cpu, n);
+        const bool eq_fused = std::memcmp(got_cpu.data(), got_fused.data(), n * sizeof(float)) == 0;
+        const bool eq_unfused = std::memcmp(got_cpu.data(), got_unfused.data(), n * sizeof(float)) == 0;
+        const bool eq_sep = std::memcmp(h_out_stacked.data(), h_out_sep.data(), n * sizeof(float)) == 0;
+        check(eq_fused && eq_unfused && eq_sep,
+              std::string("dense CPU Q4_K MLP 0-ULP vs GPU mlp_block (I=") + std::to_string(I) + ", R=" +
+                  std::to_string(R) + (post ? ", post_norm+scale)" : ", plain residual)"));
+      }
+    }
+
+    for (const BlockMat& bm : {w_gu_stacked, w_gate, w_up, w_down}) {
+      CK(cudaFree(const_cast<uint8_t*>(bm.data)));
+      if (bm.scales) CK(cudaFree(const_cast<uint16_t*>(bm.scales)));
+    }
+    for (void* p : std::initializer_list<void*>{d_norm_w, d_post_w, d_out_scale, d_x_fused, d_x_unfused, d_x_cpu, d_h,
+                                                d_proj, d_act, sc_mem})
+      CK(cudaFree(p));
+  }
+  check(saw_round_glu && saw_swiglu_split,
+        "dense CPU Q4_K MLP GPU test exercised both fused RoundGlu and swiglu_split paths");
 }
 
 }  // namespace flyx::optest

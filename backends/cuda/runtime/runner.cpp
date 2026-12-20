@@ -27,7 +27,7 @@
 #include "backends/cuda/runtime/ple_io.h"
 #include "backends/cuda/runtime/state_parts.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
-#include "backends/cuda/runtime/vmm_demand.h"
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "ops/vision/ref.h"
@@ -924,6 +924,7 @@ namespace {
 // for each of its offloaded linears' weights.  encode_vision allocates by it; vision_room asks it what fits.
 struct VisionArena {
   int merge_size = 1, max_k = 64;
+  int window = 0;  // the windowed attention blocks' window (one for the encoder), 0: none
   size_t x_floats = 0, h_floats = 0, b1_floats = 0, b2_floats = 0;
   bool need_q8 = false, need_a4 = false;
   // Offloaded (host or disk) vision vectors and linears in exact execution order, for pipelined streaming.
@@ -933,11 +934,14 @@ struct VisionArena {
   size_t max_stage_bytes = 0;
   bool any_disk_lins = false;
   static size_t align256(size_t b) { return (b + 255) / 256 * 256; }
+  // The rows' coordinates and grid dims, the segments' bounds and, windowed, the window order and the windows' bounds
+  // (at most a window a row).
+  size_t meta_ints(int N, int n_segs) const { return size_t(4 * N + n_segs + 1) + (window ? size_t(2 * N + 1) : 0); }
   // The arena, for N rows in n_segs attention segments.
   size_t base_bytes(int N, int n_segs) const {
     return align256(x_floats * sizeof(float)) + align256(h_floats * sizeof(float)) +
            align256(b1_floats * sizeof(float)) + align256(b2_floats * sizeof(float)) +
-           align256(size_t(4 * N + n_segs + 1) * sizeof(int32_t)) +
+           align256(meta_ints(N, n_segs) * sizeof(int32_t)) +
            align256(scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4)) + host_vec_bytes;
   }
   size_t slot_stride() const { return align256(max_stage_bytes); }
@@ -994,6 +998,13 @@ VisionArena size_vision_arena(const flyx_plan* p, int N, int patches) {
       h_floats = std::max(h_floats, size_t(N) * size_t(ld_h));
       b1_floats = std::max(b1_floats, size_t(N) * size_t(3 * pw));
       b2_floats = std::max(b2_floats, size_t(N) * size_t(std::max(ld_o, va->hidden)));
+      if (va->window > 0) {  // the rows gathered by window into b2, their attention into h
+        if (a.window && a.window != va->window)
+          throw std::runtime_error("encode_vision: attention windows of more than one size");
+        a.window = va->window;
+        b2_floats = std::max(b2_floats, size_t(N) * size_t(3 * pw));
+        h_floats = std::max(h_floats, size_t(N) * size_t(pw));
+      }
       max_k = std::max({max_k, ld_h, ld_o});
       merge_size = std::max(merge_size, va->merge_size);
       note_vnorm(va->norm), note_vnorm(va->q_norm), note_vnorm(va->k_norm);
@@ -1015,20 +1026,26 @@ VisionArena size_vision_arena(const flyx_plan* p, int N, int patches) {
     } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
       const int ms = std::max(1, vm->merge_size), grp = ms * ms;
       const int out_r = vm->merge_mode != FLYX_VMERGE_NONE ? (patches / grp) : patches;
-      const int merged = vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT ? vm->in_hidden * grp : vm->in_hidden;
-      const bool has_fc1 = vm->w_fc1.present(), has_fc2 = vm->w_fc2.present();
+      const bool spatial =
+          vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT || vm->merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE;
+      const int merged = spatial ? vm->in_hidden * grp : vm->in_hidden;
+      const bool has_fc1 = vm->w_fc1.present(), has_fc2 = vm->w_fc2.present(), third = vm->fc2_out > 0;
       const int ld_m1 = std::max(merged, has_fc1 ? vm->w_fc1.eff_k() : (has_fc2 ? vm->w_fc2.eff_k() : 0));
       const int ld_m2 = has_fc1 && has_fc2 ? std::max(vm->merge_hidden, vm->w_fc2.eff_k()) : vm->merge_hidden;
+      const int ld_m3 = third ? std::max(vm->fc2_out, vm->w_fc3.eff_k()) : 0;  // fc2's outputs, fc3's inputs (b2)
       x_floats = std::max({x_floats, size_t(N) * size_t(vm->in_hidden), size_t(out_r) * size_t(vm->out_hidden)});
-      h_floats = std::max({h_floats, size_t(N) * size_t(vm->in_hidden), size_t(out_r) * size_t(ld_m1)});
+      h_floats = std::max({h_floats, size_t(N) * size_t(vm->in_hidden), size_t(out_r) * size_t(ld_m1),
+                           size_t(out_r) * size_t(vm->out_hidden)});
       b1_floats = std::max(b1_floats, size_t(out_r) * size_t(std::max(ld_m2, vm->out_hidden)));
-      b2_floats = std::max(b2_floats, size_t(out_r) * size_t(std::max(ld_m1, vm->out_hidden)));
-      max_k = std::max({max_k, ld_m1, ld_m2});
+      b2_floats = std::max(b2_floats, size_t(out_r) * size_t(std::max({ld_m1, ld_m3, vm->out_hidden})));
+      max_k = std::max({max_k, ld_m1, ld_m2, ld_m3});
       note_vnorm(vm->norm);
       note_vec(vm->fc1_b), note_vec(vm->fc2_b);
+      if (third) note_vec(vm->fc3_b), note_vnorm(vm->out_norm);
       if (has_fc1 && has_fc2) note_lin(vm->w_fc1), note_lin(vm->w_fc2);
       else if (has_fc2) note_lin(vm->w_fc2);
       else if (has_fc1) note_lin(vm->w_fc1);
+      if (third) note_lin(vm->w_fc3);
     }
   }
   max_k = (max_k + 63) / 64 * 64;
@@ -1116,6 +1133,14 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     } else {
       cu_host = {0, N};
     }
+    // A windowed attention's rows by window (the same for each windowed block: one window size an encoder).
+    std::vector<int32_t> win_order, win_bounds;
+    if (sizes.window > 0) {
+      if (!class_segments.empty()) throw std::runtime_error("encode_vision: attention windows beside class rows");
+      flyx::ops::vision_window_order(in->grid_thw, in->n_grids, merge_size, sizes.window, &win_order, &win_bounds);
+      if (int(win_order.size()) != N) throw std::runtime_error("encode_vision: the windows hold other rows");
+    }
+    const int n_wins = win_bounds.empty() ? 0 : int(win_bounds.size()) - 1;
 
     const size_t sc_bytes = scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4);
     const size_t base_bytes = sizes.base_bytes(N, n_segs);
@@ -1346,12 +1371,14 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     float* h = static_cast<float*>(take(h_floats * sizeof(float)));
     float* b1 = static_cast<float*>(take(b1_floats * sizeof(float)));
     float* b2 = static_cast<float*>(take(b2_floats * sizeof(float)));
-    int32_t* meta = static_cast<int32_t*>(take(size_t(4 * N + n_segs + 1) * sizeof(int32_t)));
+    int32_t* meta = static_cast<int32_t*>(take(sizes.meta_ints(N, n_segs) * sizeof(int32_t)));
     int32_t* d_ch = meta;
     int32_t* d_cw = d_ch + N;
     int32_t* d_gh = d_cw + N;
     int32_t* d_gw = d_gh + N;
     int32_t* d_cu = d_gw + N;
+    int32_t* d_win_order = d_cu + n_segs + 1;  // windowed: N rows, then the windows' n_wins + 1 bounds
+    int32_t* d_win_bounds = d_win_order + N;
     void* sc_mem = take(sc_bytes);
     Scratch sc = scratch_carve(sc_mem, sc_bytes, N, max_k, need_q8, need_a4, false, need_a4);
     if (sc.round_count) CK(cudaMemsetAsync(sc.round_count, 0, sc.round_count_cap * sizeof(int), sg.st));
@@ -1390,12 +1417,14 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     // Upload patches and metadata to device.
     CK(cudaMemcpyAsync(b1, in->patches, size_t(patches) * size_t(in->patch_dim) * sizeof(float), cudaMemcpyHostToDevice,
                        sg.st));
-    meta_host.resize(size_t(4 * N + n_segs + 1));
+    meta_host.resize(size_t(4 * N + n_segs + 1) + win_order.size() + win_bounds.size());
     std::memcpy(meta_host.data(), coords_h.data(), size_t(N) * sizeof(int32_t));
     std::memcpy(meta_host.data() + N, coords_w.data(), size_t(N) * sizeof(int32_t));
     std::memcpy(meta_host.data() + 2 * N, row_gh.data(), size_t(N) * sizeof(int32_t));
     std::memcpy(meta_host.data() + 3 * N, row_gw.data(), size_t(N) * sizeof(int32_t));
     std::memcpy(meta_host.data() + 4 * N, cu_host.data(), size_t(n_segs + 1) * sizeof(int32_t));
+    std::copy(win_order.begin(), win_order.end(), meta_host.begin() + (4 * N + n_segs + 1));
+    std::copy(win_bounds.begin(), win_bounds.end(), meta_host.begin() + (5 * N + n_segs + 1));
     CK(cudaMemcpyAsync(meta, meta_host.data(), meta_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, sg.st));
 
     // Reconstruct device Lin pointers inside a GPU staging slot holding a single contiguous disk blob.
@@ -1609,11 +1638,13 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
           float* dst = x + size_t(start) * st->hidden;
           if (st->pos_mode == FLYX_VPOS_ADD_FIXED && st->pos_w.present())
             vision_pos_embed_add(dst, dev_vec(st->pos_w), st->pos_rows, st->hidden, count, sg.st);
-          else if ((st->pos_mode == FLYX_VPOS_BILINEAR_2D || st->pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL) &&
+          else if ((st->pos_mode == FLYX_VPOS_BILINEAR_2D || st->pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL ||
+                    st->pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO) &&
                    st->pos_w.present())
             vision_pos_embed_bilinear_add(dst, dev_vec(st->pos_w), st->pos_grid_h, st->pos_grid_w, st->hidden,
                                           d_ch + start, d_cw + start, d_gh + start, d_gw + start, count, sg.st,
-                                          st->pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL);
+                                          st->pos_mode != FLYX_VPOS_BILINEAR_2D,
+                                          st->pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO);
         };
         if (class_segments.empty()) {
           add_positions(0, patches);
@@ -1655,8 +1686,15 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         if (va->rope_mode == FLYX_VROPE_AXIAL_2D || va->rope_mode == FLYX_VROPE_PAIRWISE_WH)
           vision_rope_2d(b1, 3 * pw, 0, pw, va->nh, va->hd, va->theta, d_ch, d_cw, cur_rows, sg.st,
                          va->rope_mode == FLYX_VROPE_PAIRWISE_WH);
-        vision_attention(b1, 3 * pw, 0, pw, 2 * pw, va->nh, va->hd, d_cu, n_segs, cur_rows,
-                         1.f / std::sqrt(float(va->hd)), b2, ld_o, sg.st);
+        const float scale = 1.f / std::sqrt(float(va->hd));
+        if (va->window > 0) {  // by window: the rows gathered into b2, attended into h, put back in their order in b2
+          vision_permute_rows(b1, 3 * pw, d_win_order, cur_rows, 3 * pw, b2, 3 * pw, false, sg.st);
+          vision_attention(b2, 3 * pw, 0, pw, 2 * pw, va->nh, va->hd, d_win_bounds, n_wins, cur_rows, scale, h, pw,
+                           sg.st);
+          vision_permute_rows(h, pw, d_win_order, cur_rows, pw, b2, ld_o, true, sg.st);
+        } else {
+          vision_attention(b1, 3 * pw, 0, pw, 2 * pw, va->nh, va->hd, d_cu, n_segs, cur_rows, scale, b2, ld_o, sg.st);
+        }
         if (ld_o > pw) vision_zero_tail(b2, cur_rows, pw, ld_o, sg.st);
         if (va->layer_scale.present()) {
           run_vlin(va->w_o, b2, ld_o, h, va->hidden, cur_rows, false, va->o_b);
@@ -1708,6 +1746,12 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
           out_r = cur_rows / grp;
           merged_dim = vm->in_hidden * grp;
           merged_ptr = x;
+        } else if (vm->merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE) {
+          if (cur_rows % grp != 0) throw std::runtime_error("encode_vision: patch count not divisible by merge_size^2");
+          out_r = cur_rows / grp;
+          merged_dim = vm->in_hidden * grp;
+          vision_interleave_blocks(x, out_r, grp, vm->in_hidden, b2, sg.st);
+          merged_ptr = b2;
         } else if (vm->merge_mode == FLYX_VMERGE_AVG_POOL_2D) {
           if (cur_rows % grp != 0) throw std::runtime_error("encode_vision: patch count not divisible by merge_size^2");
           out_r = cur_rows / grp;
@@ -1732,7 +1776,20 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
           run_vlin(vm->w_fc1, merged_ptr, ld_m1, b1, ld_m2, out_r, false, vm->fc1_b);
           if (ld_m2 > vm->merge_hidden) vision_zero_tail(b1, out_r, vm->merge_hidden, ld_m2, sg.st);
           vact_apply(b1, size_t(out_r) * size_t(ld_m2), vm->act, sg.st);
-          run_vlin(vm->w_fc2, b1, ld_m2, x, vm->out_hidden, out_r, false, vm->fc2_b);
+          if (vm->fc2_out > 0) {  // out = out_norm(fc3(act2(fc2(...)))), fc2's outputs in b2 (merged_ptr read)
+            const int ld_m3 = std::max(vm->fc2_out, vm->w_fc3.eff_k());
+            run_vlin(vm->w_fc2, b1, ld_m2, b2, ld_m3, out_r, false, vm->fc2_b);
+            if (ld_m3 > vm->fc2_out) vision_zero_tail(b2, out_r, vm->fc2_out, ld_m3, sg.st);
+            vact_apply(b2, size_t(out_r) * size_t(ld_m3), vm->act2, sg.st);
+            run_vlin(vm->w_fc3, b2, ld_m3, x, vm->out_hidden, out_r, false, vm->fc3_b);
+            if (vm->out_norm.present()) {
+              run_vnorm(vm->out_norm, x, vm->out_hidden, h, vm->out_hidden, out_r, vm->out_hidden);
+              CK(cudaMemcpyAsync(x, h, size_t(out_r) * size_t(vm->out_hidden) * sizeof(float),
+                                 cudaMemcpyDeviceToDevice, sg.st));
+            }
+          } else {
+            run_vlin(vm->w_fc2, b1, ld_m2, x, vm->out_hidden, out_r, false, vm->fc2_b);
+          }
         } else if (has_fc2) {
           run_vlin(vm->w_fc2, merged_ptr, ld_m1, b1, vm->out_hidden, out_r, false, vm->fc2_b);
           CK(cudaMemcpyAsync(x, b1, size_t(out_r) * size_t(vm->out_hidden) * sizeof(float), cudaMemcpyDeviceToDevice,
@@ -2000,7 +2057,7 @@ void prewarm_round_graphs(flyx_seq* s) {
   flyx_bmodel* m = s->m;
   if (m->skeleton != nullptr) return;
   if (s->copies > 0 || s->copy_ring > 0 || !s->page_layers.empty() || m->paged_any_pageable_decode ||
-      m->paged_streamed_dense_decode)
+      m->paged_streamed_dense_decode || m->paged_any_cpu_dense_decode)
     return;
   if (m->paged && (!m->paged->has_plan() || m->paged->plan_phase() != 1u)) return;
   if (device_lost()) return;
@@ -2199,7 +2256,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
     // A plan streaming dense weights copies them a layer ahead from the host on every round: eager too.
     const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows) || s->m->paged_any_pageable_decode ||
-                            s->m->paged_streamed_dense_decode;
+                            s->m->paged_streamed_dense_decode || s->m->paged_any_cpu_dense_decode;
     const uint64_t ggen = paged::has_paged_weights(s->m) ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
@@ -2381,6 +2438,7 @@ RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
   if (s.b.mx) s.b.mx += r * H;
   if (s.b.mhn) s.b.mhn += r * H;
   if (s.b.lora) s.b.lora += r * size_t(n.lora);
+  if (s.b.pli) s.b.pli += r * size_t(n.per_layer);
   s.logits += r * size_t(m->vocab);
   return s;
 }
@@ -2400,13 +2458,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   std::shared_lock residency(m->residency_mu);
   if (m->residency_failed) return fail("launch_batch: unusable weight residency");
   m->residency_barrier.store(nullptr);
-  // Offloaded models submit on each sequence's stream so every round uses its host or copy dependencies, and
-  // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
-  // models' rounds run one after the other, as do those of a block batch_takes refuses.
-  const bool serial = !m->batch || m->need.max_bank > 0 ||
-                      m->need.hc_streams > 0 || m->drafters.has(DrafterKind::kDSpark) || m->need.index_proj > 0 ||
-                      m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0 ||
-                      m->paged_streamed_dense_decode || !batch_takes(plans[0]);
+  // Offloaded models that need per-sequence CPU/hybrid/pageable cold experts, CPU dense MLPs, or streamed dense
+  // weights submit on each sequence's stream, and run_batch has no QSA indexer, AttnRes bank, hyper-connections,
+  // DSpark or PLE: such models' rounds run one after the other, as do those of any plan batch_takes refuses.
+  const bool serial = !m->batch || m->need.max_bank > 0 || m->need.hc_streams > 0 ||
+                      m->drafters.has(DrafterKind::kDSpark) || m->need.index_proj > 0 || m->need.index_group ||
+                      m->need.ple_embed > 0 || m->paged_any_cpu_decode || m->paged_any_pageable_decode ||
+                      m->paged_streamed_dense_decode || m->paged_any_cpu_dense_decode || !batch_takes(plans[0]);
   // One by one, submit_round maps a load-time sequence's planes itself (phase 2, no paged weights) before its round.
   const bool maps_direct = serial && m->paged && m->paged->has_plan() && m->paged->plan_phase() == 2u &&
                            !paged::has_paged_weights(m);
@@ -2482,6 +2540,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     bp.v.ld_feats = m->need.feats;
     bp.v.ld_ckv = m->need.ckv;
     bp.v.L = Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
+    bp.v.L.round_rows = true;
     BatchKey key;
     key.n = n;
     bool any_page_exact = false;
@@ -2520,18 +2579,23 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       run_batch(bp);
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
+    const uint64_t ggen = paged::has_paged_weights(m) ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
-    if (it != B.graphs.end()) {  // a member restarted since its capture (restart_gen): captured again, as its own rounds
-      bool restarted = false;
-      for (int i = 0; i < n; ++i) restarted = restarted || it->second.restart_gen[i] != seqs[ord[i]]->restart_gen;
-      if (restarted) {
+    if (it != B.graphs.end()) {
+      // A member restarted since its capture (restart_gen), or paged weights moved (gather_gen / expert_base_epoch):
+      // drop and capture again, as submit_round does for solo rounds.
+      bool stale = it->second.gather_gen != ggen ||
+                   (it->second.expert_base_epoch &&
+                    it->second.expert_base_epoch != m->expert_base_epoch.load(std::memory_order_relaxed));
+      for (int i = 0; i < n && !stale; ++i) stale = it->second.restart_gen[i] != seqs[ord[i]]->restart_gen;
+      if (stale) {
         bool synced = false;
         drop_batch_graph(B, it, &synced);
         it = B.graphs.end();
       }
     }
     if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs() && !m->paged_any_pageable_decode &&
-        !m->paged_streamed_dense_decode) {
+        !m->paged_streamed_dense_decode && !m->paged_any_cpu_dense_decode) {
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];
@@ -2543,7 +2607,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         cudaGraphExec_t exec = nullptr;
         std::vector<flyx_seq*> members;
         for (int i = 0; i < n; ++i) members.push_back(seqs[ord[i]]);
+        uint64_t direct_expert_epoch = 0;
+        bp.direct_expert_epoch = &direct_expert_epoch;
         const bool ok = capture_graph(B.st, record, &c.graph);
+        bp.direct_expert_epoch = nullptr;
         const GraphSize size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         // A share of what it takes in each sequence's room for graphs; no room: this batch without
         // (it comes kGraphWarmHits times more before the next capture).
@@ -2557,8 +2624,14 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           drop_batch_graph(B, victim, &synced);
         }
         if (room && instantiate(c, &exec)) {
-          it = B.graphs.emplace(key, BatchRounds::CachedGraph{exec, uint64_t(B.launched), share}).first;
-          for (int i = 0; i < n; ++i) it->second.restart_gen[i] = seqs[ord[i]]->restart_gen;
+          BatchRounds::CachedGraph cg;
+          cg.exec = exec;
+          cg.used = uint64_t(B.launched);
+          cg.share = share;
+          for (int i = 0; i < n; ++i) cg.restart_gen[i] = seqs[ord[i]]->restart_gen;
+          cg.gather_gen = ggen;
+          cg.expert_base_epoch = direct_expert_epoch;
+          it = B.graphs.emplace(key, cg).first;
           for (flyx_seq* s : members) {
             s->graph_held += share;
             note_graph(s, size);
@@ -3640,7 +3713,8 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
     const int V = hb->vocab;
     head_gemm(*hb, rv, 1, s->m->opt.kernels);
-    if (hb->softcap > 0.f) softcap_rows(rv.logits, V, V, 1, hb->softcap, s->st);
+    if (hb->softcap > 0.f || hb->logit_scale != 1.f)
+      softcap_rows(rv.logits, V, V, 1, hb->softcap, s->st, hb->logit_scale);
     if (penalized(sample)) penalize_rows(rv.logits, V, V, 1, s->G, s->reply, nullptr, s->st, nullptr);
     choose_rows(rv.logits, V, V, 1, s->P, 0, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, s->st,
                 nullptr);

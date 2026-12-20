@@ -2,6 +2,7 @@
 #include "core/plan/planner/placement.h"
 
 #include "core/plan/planner/planner.h"
+#include <map>
 #include <numeric>
 #include <set>
 namespace flyx::plan {
@@ -235,7 +236,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
                            : o.prior_heat;
         if (share > 0 || (req && req->expert_heat && req->expert_heat->has_signal(o.owner.index))) rank *= 1. - std::pow(std::max(0., 1. - share), rows);
       }
-      if (o.kind == ObjectKind::embed_weights) {
+      if (o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::drafter_weights) {
         rank = 0;
         for (auto t : h.visits)
           for (auto& u : m.steps[t].uses)
@@ -251,7 +252,8 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       const bool mapped = mapped_weights && in.access.maps(o.kind) && (!pageable || in.access.stages(o.kind)) &&
                           !(force_stream && streamable);
       base.keep[id] = mapped ? Keep::host_read : in.access.streams(o.kind) ? Keep::streamed : Keep::resident;
-      if (o.kind != ObjectKind::expert_group && mapped_weights) priority[id] += double(m.steps.size());
+      if (mapped_weights && o.kind != ObjectKind::expert_group && o.kind != ObjectKind::drafter_weights)
+        priority[id] += double(m.steps.size());
       if (req && req->state.weights_on_disk) {
         base.host_file_backed.resize(n);
         base.host_file_backed[id] = 1;
@@ -469,8 +471,34 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       if (homes.feasible)
         for (auto& c : tiers.candidates) wp.host_pageable[c.id] = homes.is_pageable[c.id];
     }
-    if (req && in.access.host_compute && !in.manual) {
-      wp.compute_target.resize(n, FLYX_RES_COMPUTE_GPU);
+    // A spill can remove an MLP from the CPU lane. Recompute all paths together
+    // after any tier change, including the interleave of equally priced layers.
+    auto targets = [&] {
+      if (!req || !in.access.host_compute || in.manual) return;
+      wp.compute_target.assign(n, FLYX_RES_COMPUTE_GPU);
+      wp.cold_splits.clear();
+      wp.host_tier.clear();
+      DenseChoiceRequest choice;
+      choice.rows = rows;
+      choice.decode_sessions = req->state.decode_sessions;
+      choice.allow_auto_cpu = req->work.allow_host_compute;
+      choice.force_cpu = req->work.force_host_compute;
+      choice.streaming_allowed = can_stream;
+      auto dense_object = [&](int i) {
+        const auto& o = m.objects[i];
+        const int layer = o.owner.index;
+        DenseOffloadObject obj{i, o.bytes, std::max(1, int(timeline[i].visits.size())), 0,
+                               bool(wp.host_pageable[i]), {}};
+        const int first = timeline[i].first_use();
+        if (size_t(first) < in.work.size()) obj.flops_per_row = in.work[first].compute_flops / rows;
+        if (o.owner.kind == OwnerKind::layer)
+          for (const auto& fit : req->dense_cpu_fits)
+            if (fit.physical_layer == layer) {
+              obj.cpu = fit;
+              break;
+            }
+        return obj;
+      };
       for (auto& o : m.objects) {
         int i = o.id, layer = o.owner.index;
         if (wp.keep[i] != Keep::host_read) continue;
@@ -478,29 +506,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
         if (!(in.access.host_compute & AccessRules::bit(o.kind))) continue;
         bool force = req->work.force_host_compute;
         if (o.kind == ObjectKind::dense_weights) {
-          DensePath path = wp.host_pageable[i] ? DensePath::streamed : DensePath::host_read;
-          if (req->speeds) {
-            DenseChoiceRequest choice;
-            choice.rows = rows;
-            choice.decode_sessions = req->state.decode_sessions;
-            choice.allow_auto_cpu = req->work.allow_host_compute;
-            choice.force_cpu = force;
-            choice.streaming_allowed = can_stream || wp.host_pageable[i];
-            DenseOffloadObject obj{i, o.bytes, 1, 0, bool(wp.host_pageable[i]), {}};
-            for (auto& fit : req->dense_cpu_fits)
-              if (fit.physical_layer == layer) {
-                obj.cpu = fit;
-                obj.flops_per_row = fit.mlp_flops_per_row;
-                break;
-              }
-            choice.objects.push_back(obj);
-            path = choose_dense_paths(choice, *req->speeds).path.front();
-          }
-          if (path == DensePath::streamed) {
-            wp.keep[i] = Keep::streamed;
-            wp.compute_target[i] = FLYX_RES_COMPUTE_GPU;
-          } else if (path == DensePath::cpu)
-            wp.compute_target[i] = FLYX_RES_COMPUTE_CPU;
+          choice.objects.push_back(dense_object(i));
           continue;
         }
         if (!req->speeds || wp.host_pageable[i]) continue;
@@ -521,6 +527,37 @@ PlacementResult choose_placement(const PlacementInput& in) try {
           }
         }
       }
+      if (!choice.objects.empty() && req->speeds) {
+        auto& hw = *req->speeds;
+        auto rates = DenseRates::of(hw);
+        for (auto& step : in.work) choice.base_serial_ms += hw.price_step_compute_ms(step, rows);
+        for (auto& o : choice.objects)
+          choice.base_serial_ms -= price_dense_paths(o, rows, hw, rates).gpu_ms;
+        choice.base_serial_ms = std::max(0., choice.base_serial_ms);
+        if (choice.decode_sessions > 1) {
+          // Resident weights are also read once for a batch. Only their HBM
+          // term is shared, not the arithmetic or per-session state traffic.
+          double shared = 0;
+          for (const auto& obj : m.objects) {
+            if (wp.keep[obj.id] != Keep::resident || obj.kind != ObjectKind::dense_weights) continue;
+            const auto hot = dense_object(obj.id);
+            const int batch = int(std::min<int64_t>(INT_MAX, int64_t(rows) * choice.decode_sessions));
+            shared += price_dense_paths(hot, rows, hw, rates).gpu_ms -
+                      price_dense_paths(hot, batch, hw, rates).gpu_ms / choice.decode_sessions;
+          }
+          choice.batch_base_ms = std::max(0., choice.base_serial_ms - shared);
+        }
+        const auto selection = choose_dense_paths(choice, hw);
+        for (size_t j = 0; j < choice.objects.size(); ++j) {
+          int i = choice.objects[j].id;
+          if (selection.path[j] == DensePath::streamed) {
+            wp.keep[i] = Keep::streamed;
+            wp.compute_target[i] = FLYX_RES_COMPUTE_GPU;
+          } else if (selection.path[j] == DensePath::cpu) {
+            wp.compute_target[i] = FLYX_RES_COMPUTE_CPU;
+          }
+        }
+      }
       for (auto& o : m.objects) {
         if (wp.keep[o.id] == Keep::streamed) continue;
         if (is_weight_object_kind(o.kind) && req->state.weight_tiers_fixed() &&
@@ -530,7 +567,8 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       }
       wp.host_tier.assign(n, FLYX_RES_HOST_UNSPECIFIED);
       for (size_t i = 0; i < n; ++i) wp.host_tier[i] = resolved_host_tier(wp, int(i));
-    }
+    };
+    targets();
     if (!in.manual && wp.stage_ahead > 0 &&
         std::none_of(m.objects.begin(), m.objects.end(), [&](auto& o) { return wp.keep[o.id] == Keep::streamed && wp.host_pageable[o.id]; }))
       wp.stage_ahead = 0;
@@ -567,7 +605,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
     // Multiple transfers may share a step. Feed the measured ring peak
     // back into the same host allocator before discarding this layout.
     while (priced.fail_kind == ResidencyFailKind::pinned && priced.fail_need_bytes > priced.fail_budget_bytes &&
-           !tiers.candidates.empty() && !in.access.host_compute) {
+           !tiers.candidates.empty()) {
       const auto excess = priced.fail_need_bytes - priced.fail_budget_bytes;
       if (excess >= tiers.pinned_budget_bytes) break;
       tiers.pinned_budget_bytes -= excess;
@@ -580,7 +618,16 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       }
       if (!changed) break;
       if (!budget.take()) return false;
+      if (req && in.access.host_compute && !in.manual) {
+        for (auto& c : tiers.candidates)
+          if (m.objects[c.id].kind == ObjectKind::dense_weights && base.keep[c.id] == Keep::host_read &&
+              wp.keep[c.id] == Keep::streamed)
+            wp.keep[c.id] = Keep::host_read;
+        targets();
+      }
       walked = walk(m, wp, opts, &timeline);
+      if (in.stage_rounds.round_rows > 0)
+        walked.pageable_stage_bytes = decode_pageable_stage_bytes(m, wp, in.stage_rounds);
       if (!walked.valid) return fail(ResidencyFailKind::other, walked.error);
       priced = pricing->quote(src, &walked, &opts, &budget, false);
     }
@@ -654,9 +701,11 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       if (try_all && !(req && req->work.force_host_compute)) {
         auto local = base;
         for (int id : candidates) place(local, id);
-        // With no migration and no host reads, a wholly resident pass has
-        // reached its compute floor. Do not repeat it for every queue depth.
-        if (trial(std::move(local)) && (!in.price_move_in || best.timing.move_in.ms == 0)) {
+        // Prefer a fully resident initial load for reusable weights. For a
+        // terminal pass or a known migration, streaming can hide move-in.
+        const bool initial = !in.price_move_in && req && req->state.prev_decode_resident_keys.empty() &&
+                             (req->state.decode_budgets || req->work.max_ctx > req->work.post_ctx());
+        if (trial(std::move(local)) && (best.timing.move_in.ms == 0 || initial)) {
           exhaustive = false;
           if (req) break;
           continue;
@@ -726,6 +775,71 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       // a ring that disappears as soon as enough weights fit in VRAM.
       const auto reserved = can_stream ? workspace : last_held;
       uint64_t room = cap ? cap - std::min(cap, reserved) : UINT64_MAX;
+      // Compare a joint allocation against the greedy fill using the same full walk.
+      // The marginal value of one more resident expert depends on the rest of its layer.
+      if (req && req->speeds && mapped_weights && in.access.rows && cap > last_held && !budget.exhausted &&
+          std::any_of(order.begin(), order.end(), [&](int id) { return m.objects[id].kind == ObjectKind::expert_group; })) {
+        std::map<int, MoeLayerCurveInput> layers;
+        std::vector<KnapsackGroup> groups;
+        const auto& hw = *req->speeds;
+        for (int id : order) {
+          const auto& obj = m.objects[id];
+          const auto& uses = timeline[id];
+          if (obj.kind != ObjectKind::expert_group) {
+            if (!is_weight_object_kind(obj.kind)) continue;
+            double bytes = 0;
+            for (int t : uses.visits)
+              for (const auto& u : m.steps[t].uses)
+                if (u.object == id) bytes += u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes;
+            const double gain = bytes / std::max(1., hw.mapped_read_bytes_per_ms()) -
+                                bytes / std::max(1., hw.gpu_hbm_bytes_per_ms);
+            groups.push_back(build_binary_knapsack_group(id, {id}, {sizes[id]}, gain));
+            continue;
+          }
+          const int layer = obj.owner.index;
+          auto& curve = layers[layer];
+          if (curve.object_ids.empty()) {
+            curve.physical_layer = layer;
+            curve.visits = int(uses.visits.size());
+            curve.force_cpu_compute = req->work.force_host_compute && hw.cold_cpu_executable(layer);
+            curve.allow_cpu_compute = curve.force_cpu_compute ||
+                                      (req->work.allow_host_compute && hw.cold_cpu_auto_eligible(layer));
+            const int first = uses.first_use();
+            if (size_t(first) < in.work.size()) {
+              const auto& work = in.work[first];
+              curve.top_k = std::max(1, work.moe_top_k);
+              curve.hidden = work.moe_hidden;
+              curve.flops_per_route = work.moe_flops_per_route;
+            }
+          }
+          curve.object_ids.push_back(id);
+          curve.object_bytes.push_back(sizes[id]);
+          curve.object_expert_count.push_back(std::max(1u, obj.expert_count));
+          curve.object_prob.push_back(req->expert_heat && req->expert_heat->has_signal(layer)
+                                         ? req->expert_heat->heat_share(layer, obj.expert_first, obj.expert_count)
+                                         : obj.prior_heat);
+        }
+        for (auto& [layer, curve] : layers) {
+          const double sum = std::accumulate(curve.object_prob.begin(), curve.object_prob.end(), 0.);
+          if (sum > 0) {
+            for (double& p : curve.object_prob) p /= sum;
+          } else {
+            const int total = std::accumulate(curve.object_expert_count.begin(), curve.object_expert_count.end(), 0);
+            for (size_t i = 0; i < curve.object_prob.size(); ++i)
+              curve.object_prob[i] = double(curve.object_expert_count[i]) / total;
+          }
+          groups.push_back(build_moe_knapsack_group(curve, rows, hw));
+        }
+        const auto allocation = solve_steady_knapsack_dp(groups, cap - last_held);
+        if (allocation.ok && allocation.total_gain_ms > 0) {
+          auto joint = base;
+          for (size_t i = 0; i < groups.size(); ++i)
+            for (int j = 0; j < allocation.chosen_prefix[i]; ++j) place(joint, groups[i].object_ids[j]);
+          const auto floor = last_held;
+          trial(std::move(joint));
+          last_held = floor;
+        }
+      }
       while (room && !budget.exhausted) {
         auto partial = base;
         uint64_t used = 0;

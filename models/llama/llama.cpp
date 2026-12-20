@@ -133,11 +133,11 @@ class Llama final : public common::DecoderTreeModel {
 bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
   const bool qwen3 = file.arch() == "qwen3", qk_norm = qwen3;  // Qwen3 normalises each head's q and k
   const char* family = qwen3 ? "Qwen3" : "Llama";
-  // MiniCPM5-1B's next tokens move visibly with an FP8 cache (KL 0.0064, top-1 97.2%): binary16 unless
-  // the caller asks for FP8.
-  kv_fp8_by_default_ = qwen3;
-  // llama.cpp's converter permutes a Llama's q and k rows for its interleaved rotary pairs, a layout no backend
-  // reads; python/convert keeps the checkpoint's.
+  // Default FP8 K/V on both Qwen3 and Llama (--kv 16 selects binary16).
+  kv_fp8_by_default_ = true;
+  // llama.cpp's converter permutes a Llama's q and k rows for its interleaved rotary pairs.  The backends read that
+  // layout (FLYX_ROPE_INTERLEAVED, Muse Glimmer's), but no Llama GGUF description has been written with it and checked
+  // against transformers; python/convert keeps the checkpoint's.
   if (GgufMeta::is(file) && !qwen3)
     return *err = "a Llama GGUF file (q and k rows in llama.cpp's interleaved order) is not read; convert the "
                   "checkpoint with python/convert",

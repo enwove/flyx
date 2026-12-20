@@ -1804,11 +1804,11 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
   }
 }
 
-// A block drafter's weights as one manifest object per part (its shared weights, then each layer's) on the CUDA paged
-// weights path: DSpark (3 layers), DFlash2 (2 layers)
-// and both together (--drafter all) each publish 1 + layers parts with distinct keys and backend-packed bytes, the
-// shared target embedding and head no more than without a drafter, and the drafted tokens are plain decoding's,
-// greedy and seeded sampling (Gate 4).
+// A block drafter's weights as one manifest object per part (its shared weights, each layer's, and for DFlash2 with
+// selector codebooks its decode-only selector codebook part) on the CUDA paged weights path: DSpark (1 shared + 3
+// layers), DFlash2 (1 shared + 2 layers + 1 selector codebook, rank=32) and both together (--drafter all) publish
+// parts with distinct keys and backend-packed bytes, the shared target embedding and head no more than without a
+// drafter, and the drafted tokens are plain decoding's, greedy and seeded sampling (Gate 4).
 void test_drafter_parts(const std::filesystem::path& dir, const TinySpec& base) {
   TinySpec wide = base;
   wide.H = 256;
@@ -1847,9 +1847,10 @@ void test_drafter_parts(const std::filesystem::path& dir, const TinySpec& base) 
     std::vector<std::string> files;
     int parts;
   };
+  // DSpark: 1 shared + 3 layers; DFlash2 (rank=32): 1 shared + 2 layers + 1 selector codebook.
   const Case cases[] = {{"DSpark", "dspark", {dspark.string()}, 1 + 3},
-                        {"DFlash2", "dflash2", {dflash.string()}, 1 + 2},
-                        {"DSpark + DFlash2", "all", {dspark.string(), dflash.string()}, (1 + 3) + (1 + 2)}};
+                        {"DFlash2", "dflash2", {dflash.string()}, 1 + 2 + 1},
+                        {"DSpark + DFlash2", "all", {dspark.string(), dflash.string()}, (1 + 3) + (1 + 2 + 1)}};
   for (const Case& c : cases) {
     auto e = load_engine(path.string(), "cuda",
                          {.speculative = true, .prefill_chunk = 64, .drafter = c.drafter, .drafter_files = c.files,

@@ -359,7 +359,6 @@ class PagedRuntime {
   uint32_t active_classes_mask_ = kAllObjectClasses;
   flyx_res_vmm_cost vmm_cost_{};
 
-  std::unordered_map<uint64_t, int> key_to_id_;
   using SessionObjects = std::unordered_map<int, int>;  // template tid -> private tid
   std::unordered_map<uint64_t, SessionObjects> sessions_;
   std::vector<SessionObjects> idle_sessions_;

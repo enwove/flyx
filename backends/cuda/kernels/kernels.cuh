@@ -111,10 +111,10 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
     default: return false;
   }
 }
-// The selection's chunks: about this many pairs each, at most kStrataSelChunks; never more than
-// kStrataSelChunk pairs (a thread of the selection holds 16 of them in registers), so a session's context is at most
-// kStrataSelChunk kStrataSelChunks pairs (4M positions).
-constexpr int kStrataSelChunk = 16384, kStrataSelChunks = 128;
+// The selection's chunks: kStrataSelDefaultChunk pairs each by default (8192 positions; PER=8 registers/thread,
+// zero spills), at most kStrataSelChunks chunks; past 1M positions a chunk grows up to kStrataSelChunk pairs
+// (32/thread), so a session's context is at most kStrataSelChunk * kStrataSelChunks pairs (4M positions).
+constexpr int kStrataSelChunk = 16384, kStrataSelDefaultChunk = 4096, kStrataSelChunks = 128;
 // Every weight KernelOptions::warm can warm: its bits.
 inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
 // The kernels NVFP4 experts take in rounds and in prompt passes of 16 rows or fewer (KernelOptions::moe_nvfp4_rounds,
@@ -183,7 +183,7 @@ struct KernelOptions {
   int strata_recent = 0;      // ... and the last this many positions
   int strata_most = kv_storage::kStrataMost;      // ... and at most this many pairs (0: no bound), so the refinement stops growing with
                               // the context
-  int strata_chunk = kStrataSelChunk;  // the selection's pairs a chunk (tests: small, for many chunks)
+  int strata_chunk = kStrataSelDefaultChunk;  // the selection's pairs a chunk (tests: small, for many chunks)
   int strata_hot = 2048;      // pairs a KV head strata attention keeps on the device of those it re-reads from host
                               // memory (a power of two; 0: none)
   int strata_from = -1;       // FLYX_KV_AUTO: the user's switch (backend option strata_from), above every layout's
@@ -371,6 +371,7 @@ struct RoundGlu {
   const float* gu;
   int ld, I;
   int act = FLYX_MOE_SWIGLU;  // the gate's activation, as swiglu's
+  bool exact = false;         // moe_situ=exact: binary32 situ_exact::situ(g, u, 0, 0) matching CPU dense Q4_K MLP (0 ULP)
 };
 // A second stream a launch may fork work onto and join back from (a round's narrow GEMMs of a stack beside its wide
 // one, gemm_blocks_staged_runs; a captured round's graph runs them as parallel branches), with its two events.
@@ -1001,13 +1002,11 @@ struct StrataScratch {
   __half* lse = nullptr;  // null for recent_only(): the selected pairs need no scores or candidate lists
   int* sel = nullptr;
   int* sel_n = nullptr;
-  // The selection in two steps: each chunk's best pairs and their keys ([rows][nkv][chunks][sel_stride],
-  // their number [rows][nkv][chunks]), and them in one list ([rows][nkv][chunks][sel_stride]).
+  // When chunks > 1, each chunk's best pairs and their keys ([rows][nkv][chunks][sel_stride],
+  // their number [rows][nkv][chunks]); unused (null) when chunks == 1 (direct-to-sel fast path).
   int* cand = nullptr;
   uint32_t* cand_key = nullptr;
   int* cand_n = nullptr;
-  int* gathered = nullptr;
-  uint32_t* gathered_key = nullptr;
   int chunks = 1;
   float* delta = nullptr;
   float* qr = nullptr;  // the rows' query vectors in the copy's basis ([rows][nh][hd])
@@ -1100,10 +1099,11 @@ bool attention_head_dim(int hd);
 // on the per-head kernel below them.
 bool attention_block_head_dim(int hd);
 // The keys from which attention_split runs a row on the tensor-core rows kernel (attention_rows_mma, where the options
-// turn it on; a row with a window takes the float32 kernels at every length), by the row's own key
-// count: rows_mma_from on the shapes the float32 grouped kernel takes; at head dim 512, which none takes,
-// min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross: attention.cu); 0 (every row) on the
-// others.
+// turn it on; sliding-window layers at head dim <= 256 switch at min(rows_mma_from, 512) active keys per row), by the
+// row's own active key count: rows_mma_from on the shapes the float32 grouped kernel takes with G <= 8; at head dim
+// 512, which none takes, min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross:
+// attention.cu); 0 (every row) on the others (including G = 16 at head dim 128, keeping k_attention_gqa<128, 16, 1>
+// for rows_attention=cores).
 int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an FP8 cache of this shape.
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
@@ -1363,19 +1363,20 @@ void qsa_stage_decode(const QsaCache& c, const KvRef& dst, const void* src_k, co
 // Stage 1: rotate indexer queries in `proj`, write raw keys into `cache.raw`, and (when not in a tree) materialize any
 // newly completed groups into `cache.groups`.
 void qsa_write_index(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p,
-                     const TreeRows* tree, cudaStream_t st);
+                     const TreeRows* tree, cudaStream_t st, const Launch* L = nullptr);
 // Stage 2: score materialized `cache.groups` (and tree-crossing groups from `cache.raw`) for rows [first, first + n)
 // and select top-`index.keep` groups into `selected[n, index.keep]` in ascending logical group order: the scores
 // (qsa_score_groups: `scores[n, score_stride]`, a row's groups 0 .. its count - 1), then the select
 // (qsa_select_groups, past kQsaSelectSplitMin groups in chunks where `select_scratch` takes them).
 void qsa_score_groups(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
                       int score_stride, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                      bool prefill_tc = false);
+                      bool prefill_tc = false, const Launch* L = nullptr);
 void qsa_select_groups(SparseIndex index, const float* scores, int score_stride, int* selected, int first, int n,
-                       const DevParams* p, const TreeRows* tree, cudaStream_t st, void* select_scratch = nullptr);
+                       const DevParams* p, const TreeRows* tree, cudaStream_t st, void* select_scratch = nullptr,
+                       const Launch* L = nullptr);
 void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
                           int score_stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                          bool prefill_tc = false, void* select_scratch = nullptr);
+                          bool prefill_tc = false, void* select_scratch = nullptr, const Launch* L = nullptr);
 // Stage 3: attend rows [first, first + n) over their selected groups and the trailing partial group (binary16 or FP8
 // K/V; `selected` those rows').  Where a position is: a selected group's position before P->position, with
 // `group_to_slot` (QsaCache::map; null: none), at group_to_slot[g] + pos % group in `kv` where that is >= 0 and at
@@ -1527,11 +1528,13 @@ bool attention_flash(const float* q, const kv16* Kc, const kv16* Vc, int nh, int
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                      int pos_add = 0);
 // attention_split's partials on tensor cores (binary16 and FP8 caches; KernelOptions::rows_mma) for the rows of `from`
-// keys or more (the others' partials untouched): q and p as binary16 parts, the same splits; false (nothing launched):
-// a shape it does not take.
+// active keys or more (the others' partials untouched): q and p as binary16 parts, the same splits; window > 0 attends
+// to keys j with |p - j| < window, reading physical slots key % kv.ring when kv.ring > 0 (requires sink == 0); false
+// (nothing launched): a shape it does not take.
 bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra,
                         float scale, const DevParams* P, float* partial, int splits, const Launch& L, int pos_add,
-                        int from, const TreeRows* tree = nullptr, const SplitWindow& sw = SplitWindow{});
+                        int from, const TreeRows* tree = nullptr, const SplitWindow& sw = SplitWindow{},
+                        int window = 0);
 // A prefill's attention a window of keys at a time: the keys [k_lo, k_hi) of each row's (k_lo a multiple
 // of kFlashWindowAlign; kv need hold only those), carrying each (row, head)'s softmax state (its maximum, its four
 // lanes' sums, its deferred FP8 value-scale exponent bit-cast in slot 5 for grouped FP8 kernels, and its output,
@@ -1547,9 +1550,9 @@ struct FlashWindow {
   bool history = false;  // Every key in the window precedes the first query.
   const float* sinks = nullptr;  // [nh]: attention()'s sinks, joining the last window's denominators
   // A sliding window (attention()'s window, binary16 caches): a query at p attends to keys (p - sliding, p], held in
-  // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more).  The per-head kernels take it
-  // and sinks (k_flash_prefill_pipe for heads of 64 on binary16 caches, else k_flash_prefill's instance of their own),
-  // the grouped ones neither.
+  // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more).  Grouped binary16 prefill
+  // (k_flash_gqa EXT) takes sliding windows and rings without sinks at head dims 128 and 256 when nh % (4 * nkv) == 0;
+  // heads of 64 take k_flash_prefill_pipe; sinks and all other shapes take k_flash_prefill's EXT instance.
   int sliding = 0, ring = 0;
 };
 // forms: FlashForms, on binary16 caches and heads of 64 alone (attention_takes_forms).
@@ -1608,13 +1611,20 @@ int strata_words(int hd, int bits);  // 32-bit words of codes a position and hea
 void probe_gate(const int* open, cudaStream_t st);
 
 // out = act(a) * b, a and b are column blocks of the same rows (act: an MLP block's, flyx_moe_act FLYX_MOE_SWIGLU
-// for SiLU or FLYX_MOE_GELU_TANH for GELU's tanh form; device.cuh glu_act).
+// for SiLU or FLYX_MOE_GELU_TANH for GELU's tanh form; device.cuh glu_act; exact: binary32 situ_exact::situ for
+// FLYX_MOE_SWIGLU matching CPU dense Q4_K MLP at 0 ULP).
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st,
-            int act = FLYX_MOE_SWIGLU);
+            int act = FLYX_MOE_SWIGLU, bool exact = false);
 // x = (x + rmsnorm(y) (offset + w)) * scale (scale null: 1; on the device), n values of each of `rows` rows: a norm
 // after a projection, before the residual add (Gemma's), and its layer scalar.
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
               const float* scale, int rows, int n, cudaStream_t st);
+// x = (x + rmsnorm(y) (post_offset + post_w)) * scale (scale null: 1; on the device), then stages
+// rmsnorm(x) (next_offset + next_w) for the next GEMM (as rmsnorm_split does; also non-null: float32 normed rows
+// beside the staged ones).  Bit-identical to norm_add followed by rmsnorm_split for every row count.
+void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const float* post_w, float post_offset,
+                            float post_eps, const float* scale, const float* next_w, float next_offset,
+                            float next_eps, int rows, int n, const Launch& L, bool q8 = false, float* also = nullptr);
 // x *= s, n values of each of `rows` rows, each the float32 product (none at s = 1): an embedding's scale; on a Launch,
 // launched after the kernel before it (launch_dependent), an adapter's (lora_down's) on its GEMM's product.
 void scale_rows(float* x, int ld, int n, float s, int rows, cudaStream_t st);
@@ -2083,7 +2093,7 @@ struct LoraGlu {
   float scale = 1.f;
 };
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8 = false, float* also = nullptr,
-                  const LoraGlu& lora = {}, int act = FLYX_MOE_SWIGLU);  // act: as swiglu's
+                  const LoraGlu& lora = {}, int act = FLYX_MOE_SWIGLU, bool exact = false);  // act/exact: as swiglu's
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8 = false);
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
@@ -2247,10 +2257,17 @@ void gemm_f32(const float* x, int ldx, const float* W, int N, int K, float* y, i
               cudaStream_t st);
 // Add fixed position embedding table pos [pos_rows, H] modulo pos_rows to x [rows, H].
 void vision_pos_embed_add(float* x, const float* pos, int pos_rows, int H, int rows, cudaStream_t st);
-// Add bilinearly interpolated 2D position embedding from [pos_h, pos_w, H] using per-row coords and grid dims.
+// Add bilinearly interpolated 2D position embedding from [pos_h, pos_w, H] using per-row coords and grid dims
+// (half-pixel centers: clamped to the table's border, or zero_pad: a tap outside it weighing 0).
 void vision_pos_embed_bilinear_add(float* x, const float* pos, int pos_h, int pos_w, int H, const int32_t* coords_h,
                                    const int32_t* coords_w, const int32_t* row_gh, const int32_t* row_gw, int rows,
-                                   cudaStream_t st, bool half_pixel = false);
+                                   cudaStream_t st, bool half_pixel = false, bool zero_pad = false);
+// Rows in another order: dst's row i is src's row order[i] (gather), or with scatter src's row i goes to dst's row
+// order[i]; cols floats a row (a windowed ViT attention's rows grouped by window, ops vision_window_order).
+void vision_permute_rows(const float* src, int ld_src, const int32_t* order, int rows, int cols, float* dst, int ld_dst,
+                         bool scatter, cudaStream_t st);
+// merge_size^2 consecutive rows as one row of their channels interleaved: out[b, c * group + j] = x[b * group + j, c].
+void vision_interleave_blocks(const float* x, int n_blocks, int group, int hidden, float* out, cudaStream_t st);
 // 2D axial Vision RoPE in-place on Q and K heads inside qkv [rows, ld] at offsets q_off, k_off.
 void vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd, double theta, const int32_t* coords_h,
                     const int32_t* coords_w, int rows, cudaStream_t st, bool pairwise_wh = false);
@@ -2269,8 +2286,9 @@ void embed_scatter(float* x, bf16* x16, int H, const float* embeds, const int32_
 // (moe_route's top list) and those it chooses among (their scores in its shared memory), and the states an AttnRes
 // mix reads, the bank's blocks and the current one (attn_res_mix, shortconv_res_mix_norm).
 constexpr int kMoeRouteMaxTopK = 64, kMoeRouteMaxExperts = 4096, kAttnResMaxStates = 64;
-// In-place logit softcapping: z = cap * tanh(z / cap) for finite z (leaves -inf untouched).
-void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_t st);
+// In-place logit scaling and softcapping: z = scale * z, then z = cap * tanh(z / cap) where cap > 0, for finite z
+// (leaves -inf untouched).
+void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_t st, float scale = 1.f);
 
 // Block Attention Residuals depth-wise mixing (ops/attnres/ref.h):
 //   bank [n_blocks, rows, H] (may be null when n_blocks == 0), cur [rows, H], queries [n_queries, H]

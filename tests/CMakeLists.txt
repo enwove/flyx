@@ -4,6 +4,7 @@
 #   core/modelfile/      the GGUF reader (the container); make_gguf.py writes the GGUF fixtures with the gguf package;
 #                        the .flyx reader on files that are wrong (write_flyx.h writes them)
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
+#   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads, vs the interleaved reference
 #                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
 #   models/              a model's description from a GGUF file means the one from its .flyx file
@@ -219,6 +220,7 @@ flyx_add_unit_test(tags_test models/formats/tags_test.cpp)
 flyx_add_unit_test(qwen35_format_test models/formats/qwen35_test.cpp)
 flyx_add_unit_test(harmony_format_test models/formats/harmony_test.cpp)
 flyx_add_unit_test(gemma4_format_test models/formats/gemma4_test.cpp)
+flyx_add_unit_test(muse_glimmer_format_test models/formats/muse_glimmer_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp NO_PCH flyx_xgrammar)
 flyx_add_unit_test(telemetry_test core/exec/telemetry_test.cpp)
@@ -249,6 +251,7 @@ flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(formula_test core/plan/formula_test.cpp)
 flyx_add_unit_test(tree_planner_test core/plan/tree_planner_test.cpp)
+flyx_add_unit_test(planner_oracle_test core/plan/planner_oracle_test.cpp)
 flyx_add_unit_test(live_bridge_test core/plan/live_bridge_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
@@ -296,6 +299,8 @@ flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
 flyx_add_unit_test(ple_hash_test ops/ple/hash_test.cpp)
 add_test(NAME ple_hash COMMAND ple_hash_test)
+flyx_add_unit_test(rope_interleaved_test ops/rope/interleaved_test.cpp)
+add_test(NAME rope_interleaved COMMAND rope_interleaved_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
 add_test(NAME direct_file COMMAND direct_file_test)
 flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
@@ -333,6 +338,12 @@ if(NOT MSVC)
   target_compile_options(q4k_panel_simd_test PRIVATE -ffp-contract=off)
 endif()
 flyx_register_test(q4k_panel_simd q4k_panel_simd_test)
+# Dense Q4_K SwiGLU CPU MLP engine (0-ULP vs scalar 32-stream oracle, stacked & separate, R=1..16, calibration & cache).
+flyx_add_unit_test(dense_cpu_mlp_test backends/cuda/dense_cpu_mlp_test.cpp flyx_cuda_cold_cpu NO_PCH)
+if(NOT MSVC)
+  target_compile_options(dense_cpu_mlp_test PRIVATE -ffp-contract=off)
+endif()
+flyx_register_test(dense_cpu_mlp dense_cpu_mlp_test)
 # cpu_gate_up_test was removed with the GPU-bits reproduction kernels in Gate 4 (its still-valid
 # assertions - the subnormal q8 truncation regression and float64 accuracy checks - moved into
 # cold_dot_test).
@@ -345,6 +356,9 @@ flyx_register_test(core_ledger core_ledger_test)
 flyx_add_unit_test(commit_room_test backends/cuda/commit_room_test.cpp)
 target_sources(commit_room_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/commit_room.cpp)
 flyx_register_test(commit_room commit_room_test)
+flyx_add_unit_test(tune_files_test bench/tune_files_test.cpp)
+target_sources(tune_files_test PRIVATE ${CMAKE_SOURCE_DIR}/bench/microbench/tune_files.cpp)
+flyx_register_test(tune_files tune_files_test)
 flyx_add_unit_test(paged_group_offsets_test backends/cuda/paged_group_offsets_test.cpp)
 flyx_register_test(paged_group_offsets paged_group_offsets_test)
 flyx_add_unit_test(expert_destination_test backends/cuda/expert_destination_test.cpp)
@@ -353,6 +367,9 @@ flyx_add_unit_test(step_spans_test backends/cuda/regions/step_spans_test.cpp)
 flyx_register_test(step_spans step_spans_test)
 flyx_add_unit_test(step_preflight_test backends/cuda/runtime/paged/step_preflight_test.cpp)
 flyx_register_test(step_preflight step_preflight_test)
+# Single-source-of-truth CUDA prefill workspace layout exactness & step floors across all model families (pure CPU).
+flyx_add_unit_test(prefill_workspace_layout_test backends/cuda/runtime/prefill_workspace_layout_test.cpp)
+flyx_register_test(prefill_workspace_layout prefill_workspace_layout_test)
 flyx_add_unit_test(slot_owner_test backends/cuda/runtime/paged/slot_owner_test.cpp)
 flyx_register_test(slot_owner slot_owner_test)
 # A visit's K/V plane objects against the cache a sequence sizes: slots per plane, ring exact (pure CPU, no CUDA).
@@ -631,6 +648,8 @@ add_test(NAME drafter_speeds COMMAND drafter_speeds_test)
 add_test(NAME hub_search COMMAND hub_search_test)
 add_test(NAME chat_replies COMMAND tags_test)
 add_test(NAME chat_harmony COMMAND harmony_format_test)
+# Muse Glimmer's replies read back: messages to self, commentary, user and tools; atem calls typed by their schemas.
+add_test(NAME chat_muse_glimmer COMMAND muse_glimmer_format_test)
 # Gemma 4's replies read back, and the chat of its own template: its thinking marks, its reply tokens and grammar.
 add_test(NAME chat_gemma4 COMMAND gemma4_format_test ${CMAKE_SOURCE_DIR}/tests/core/render/templates/gemma4.jinja)
 # Qwen3.5's own renderer against the Jinja engine on generated conversations, and its calls read back.
@@ -693,11 +712,12 @@ add_test(NAME resource_walk COMMAND resource_walk_test)
 # against a recorded digest over random manifests, Planner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
 add_test(NAME unified_planner COMMAND unified_planner_test)
 # The planner's pure physics (core/plan/formula): topology, max-min bandwidth over links and buses, per-node space and the
-# short-prompt trim lower bound, a pass's timeline (prefetch depth, staging ring, PLE offers, tail restore; pure CPU).
+# short-prompt trim lower bound, and the canonical tree timeline evaluator (prefetch depth, staging ring, offers, tail restore; pure CPU).
 add_test(NAME formula COMMAND formula_test)
 # Exercise the production planner from a bound model, including looped layers, widths and shared DDR.
 add_test(NAME tree_planner COMMAND tree_planner_test)
 # Check the planner on a large model with repeated weights and a changing runtime snapshot.
+add_test(NAME planner_oracle COMMAND planner_oracle_test)
 add_test(NAME live_bridge COMMAND live_bridge_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)
@@ -812,11 +832,10 @@ flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMA
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
 # Every backend ABI callback has a caller in core/ or apps/, and nothing compares abi_version but for equality.
 flyx_add_py_test(abi ${CMAKE_SOURCE_DIR}/tools/check_abi.py ARGS ${CMAKE_SOURCE_DIR})
-# No source under backends/cuda/ names a CUDA allocator but runtime/cuda_alloc.h and the pools (tools/check_allocs.py).
-flyx_add_py_test(allocs ${CMAKE_SOURCE_DIR}/tools/check_allocs.py ARGS ${CMAKE_SOURCE_DIR})
-# No source under backends/cuda/runtime/paged/ creates a CUDA stream but the transfer engine's backend and the allowed
-# telemetry and probe streams: every bulk copy there goes through the TransferEngine (tools/check_streams.py).
-flyx_add_py_test(streams ${CMAKE_SOURCE_DIR}/tools/check_streams.py ARGS ${CMAKE_SOURCE_DIR})
+# CUDA runtime hygiene gates: allocators confined to runtime/cuda_alloc.h and pools, VMM driver APIs confined to
+# paged/vmm.h, paged stream creation confined to TransferLanes and allowlisted telemetry/probe streams, and a ratchet on
+# raw free/copy/sync calls under paged/ (tools/check_cuda_runtime.py).
+flyx_add_py_test(cuda_runtime ${CMAKE_SOURCE_DIR}/tools/check_cuda_runtime.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
 # tools/check_ptx.py's scan on PTX the test writes (a read no path has written found, the reads some path has written
 # not) and its PTX commands from a build tree's compile command: no toolkit.  The scan of a build is docs/testing.md's.

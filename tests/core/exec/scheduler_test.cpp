@@ -796,6 +796,14 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
 }
 
 void check_mixed_capacity(const char* model, EngineOptions eo) {
+  // The 1M layout quotes over 8 GiB of host KV without allocating it.
+  // Model host capacity alongside the mock device and session bills.
+  const os::ScopedHostMemoryForTest host_memory([] {
+    os::HostMemory m;
+    m.total = m.host_total = 64ull << 30;
+    m.available = m.host_available = 48ull << 30;
+    return m;
+  });
   std::unique_ptr<os::DynLib> lib;
   flyx_device_info device{};
   std::string err;

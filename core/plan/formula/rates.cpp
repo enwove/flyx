@@ -37,7 +37,7 @@ bool HardwareProbe::cold_cpu_auto_eligible(int l) const {
          (cold_layer_caps[l] & FLYX_COLD_CAP_CPU_EXACT);
 }
 double HardwareProbe::mapped_read_bytes_per_ms() const {
-  return positive(pcie_mapped_bytes_per_ms, positive(host_read_bytes_per_ms, pcie_h2d_bytes_per_ms));
+  return positive(host_read_bytes_per_ms, positive(pcie_mapped_bytes_per_ms, 0.95 * pcie_h2d_bytes_per_ms));
 }
 double HardwareProbe::effective_host_ddr_bytes_per_ms() const {
   double rate = 0;
@@ -64,7 +64,7 @@ double HardwareProbe::query_metric(interfaces::MetricId id) const {
     case MetricId::kGpuGemmFlopsPms: return gpu_compute_flops_per_ms;
     case MetricId::kGpuAttnFlopsPms: return gpu_attn_flops_per_ms;
     case MetricId::kGpuLaunchOvhMs: return gpu_launch_overhead_ms;
-    case MetricId::kPcieMappedReadBpms: return pcie_mapped_bytes_per_ms > 0.0 ? pcie_mapped_bytes_per_ms : host_read_bytes_per_ms;
+    case MetricId::kPcieMappedReadBpms: return mapped_read_bytes_per_ms();
     case MetricId::kGpuGatherOvhMs: return gather_overhead_ms;
     case MetricId::kGpuGatherSavePerColdMs: return gather_save_per_cold_ms;
     case MetricId::kCpuColdBwBpms: return cpu_cold_bytes_per_ms;
@@ -419,10 +419,6 @@ bool HardwareProbe::ingest(const ExecutionMetrics& m, bool allow_version_bump) {
     if (obs > 0.0) {
       refit(&pcie_d2h_bytes_per_ms, blend_rate(pcie_d2h_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::pcie_d2h);
     }
-  }
-  if (m.stage_exclusive && m.stage_bytes >= (1ull << 20) && m.stage_ms > 0.05) {
-    const double obs = safe_rate(double(m.stage_bytes), m.stage_ms);
-    if (obs > 0.0) refit(&stage_bytes_per_ms, blend_rate(stage_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::stage);
   }
 
   if (m.is_decode_round && m.decode_features) {

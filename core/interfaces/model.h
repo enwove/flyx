@@ -81,8 +81,8 @@ class Model {
   // says otherwise: a chosen drafter's whose trees verify more tokens a round than its chains on the targets it is
   // made for (DSpark's, EAGLE-4's).
   virtual bool draft_trees_by_default() const { return false; }
-  // The target's K/V caches in FP8 when the caller does not say: only where a real model of the family showed no
-  // visible drop against binary16 (AGENTS.md rule 5), binary16 otherwise (Llama).
+  // The target's K/V caches in FP8 when the caller does not say: true on every architecture whose global layers
+  // support FP8 K/V caches, false where they do not (Gemma 4's head dim 512).
   virtual bool kv_fp8_by_default() const = 0;
 
   // Prompt processing: every layer, every drafter's taps and context, the head on the last row.

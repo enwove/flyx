@@ -69,13 +69,20 @@ struct AllocateRequest {
 // How a prepare() that did not succeed left the backend.
 enum class PrepareFailure : uint8_t {
   none = 0,
-  rejected,         // refused before set_resource_plan: residency and allocator state unchanged (a caller may recompute)
-  backend_unknown,  // set_resource_plan failed or threw: residency unknown; never retried automatically
+  rejected,          // refused before enter_prefill/enter_decode: residency and allocator state unchanged (a caller may recompute)
+  backend_oom,       // enter_prefill/enter_decode returned FLYX_ERR_OOM: device memory exhausted; residency unknown
+  backend_host_oom,  // enter_prefill/enter_decode returned FLYX_ERR_HOST_OOM: pinned/host memory exhausted; residency unknown
+  backend_unknown,   // enter_prefill/enter_decode returned another error or threw: residency unknown; never retried automatically
 };
+
+inline bool is_backend_oom(PrepareFailure f) noexcept {
+  return f == PrepareFailure::backend_oom || f == PrepareFailure::backend_host_oom;
+}
 
 struct PreparedExecution {
   bool ok = false;
   PrepareFailure failure = PrepareFailure::none;
+  int backend_rc = 0;           // raw return code from enter_prefill/enter_decode (0 when succeeded or not called)
   bool cache_hit = false;       // the compiled plan came from the compile cache
   bool already_active = false;  // nothing published: the bound state already is this compiled plan (0 compile/moves)
   bool projected = false;       // bound on another pass's manifest (shape or objects) than the plan was solved on
@@ -147,8 +154,10 @@ class PlanAllocator {
   void fill_decode_identity(plan::RealProbe* st) const;
   void fill_decode_identity(plan::RealProbe* st, uint64_t session_id) const;
   bool has_active_decode_session(uint64_t session_id) const noexcept;
-  uint64_t active_decode_layout_hash(uint64_t session_id) const noexcept;
-  uint64_t active_decode_resident_hash(uint64_t session_id) const noexcept;
+  struct DecodeBinding {
+    uint64_t layout_hash = 0, resident_hash = 0, epoch = 0;
+  };
+  DecodeBinding decode_binding(uint64_t session_id) const noexcept;
   uint64_t last_decode_resident_hash() const { return last_decode_resident_hash_; }
 
   int active_phase() const { return active_phase_; }
@@ -269,6 +278,7 @@ class PlanAllocator {
     uint64_t layout_hash = 0;
     uint64_t padded_need = 0;
     uint64_t resident_hash = 0;
+    uint64_t epoch = 0;
   };
   ActiveEntry active_{};
   // Concurrent sessions bound onto the same active phase=1 decode weights layout (their KV ranges stay mapped while

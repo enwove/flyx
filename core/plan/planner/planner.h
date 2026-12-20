@@ -239,6 +239,7 @@ class Planner {
   Formula costs;
   KvGeometryInterner geometries;
   struct Entry {
+    uint64_t source_key = 0;
     std::shared_ptr<const Plan> result;
     std::shared_ptr<const ActiveWeightLayout> source;
     struct Part {
@@ -247,7 +248,7 @@ class Planner {
     };
     std::vector<Part> parts;
   };
-  std::unordered_map<uint64_t, Entry> cache;
+  std::array<std::unordered_map<uint64_t, Entry>, 2> caches;
   std::array<uint64_t, 2> hit{}, miss{};
   uint64_t fingerprint(const PlanRequest&, uint64_t resident);
 };

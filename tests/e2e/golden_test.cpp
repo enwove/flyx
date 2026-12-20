@@ -926,8 +926,8 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
     std::printf("  --   a tree round before strata's switch: the file reads every position\n");
     return;
   }
-  // Auto takes no switch only where strata's kernels do not take the model's attention (the tiny Llama's 8 query
-  // heads a KV head), where an explicit strata is refused; there auto reads every position exactly.
+  // Auto takes no switch only where strata's kernels do not take the model's attention (gpt-oss's sinks), where an
+  // explicit strata is refused; there auto reads every position exactly.
   flyx_seq_size size{};
   const bool no_switch =
       e->api()->seq_size(e->bmodel(), &e->kv_layout(), &size) == 0 && size.strata_from >= o.max_ctx;
@@ -935,18 +935,14 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
   seven.method_arg = 7;
   check(e->api()->seq_size(e->bmodel(), &seven, &size) != 0, "auto with a copy of 7 bits: refused, switch or not");
   // What to expect apart from the backend's own say (strata_supported and the copy's sinks, which auto and an explicit
-  // strata both read): of the models this runs on, the tiny Llama's attention (MiniCPM5-1B's: 8 query heads a KV head
-  // of 128) has no strata kernels, and the tiny gpt-oss's has sinks, which the copy's kernels do not take.
+  // strata both read): of the models this runs on, the tiny gpt-oss has sinks, which the copy's kernels do not take
+  // (hd=128 G=8/16 gained strata kernels in attention_strata.cu).
   bool kernels = true;
   const flyx_model_desc& d = e->model().desc();
   for (int i = 0; i < d.n_blocks; ++i)
-    if (const flyx_block& b = d.blocks[i];
-        b.kind == FLYX_BLOCK_ATTN &&
-        ((b.attn.head_dim == 128 && b.attn.n_heads == 8 * b.attn.n_kv) || b.attn.sinks >= 0))
-      kernels = false;
+    if (const flyx_block& b = d.blocks[i]; b.kind == FLYX_BLOCK_ATTN && b.attn.sinks >= 0) kernels = false;
   check(no_switch != kernels, kernels ? "a model strata has kernels for: auto switches"
-                                     : "a model strata has no kernels for (the tiny Llama's heads, gpt-oss's sinks): "
-                                       "auto takes no switch");
+                                     : "a model strata has no kernels for (gpt-oss's sinks): auto takes no switch");
   EngineOptions strata = o;
   strata.kv_method = "strata";
   std::string why;
@@ -3169,23 +3165,16 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   }
   int k = 0;
   std::string err;
-  {  // The K/V cache the caller does not choose: binary16 on a Llama (FP8 moves its next tokens visibly), on a gpt-oss
-     // (models/gpt_oss: until a real model's measures say FP8 costs nothing) and where the device has room for it
-     // (Engine::roomy: 32 GB left after the weights), else FP8
+  {  // The K/V cache the caller does not choose: FP8 on every architecture whose kernels support FP8 K/V
+     // (Model::kv_fp8_by_default), regardless of free GPU memory.
     EngineOptions o;
     o.backend = backend;
     o.max_ctx = 512;
     o.speculative = false;
     Engine e;
     check(e.load(model, o, &err), "default K/V cache: load: " + err);
-    const std::string arch = e.model_file().arch();
-    const bool llama = arch == "llama", oss = arch == "gpt-oss", roomy = e.roomy();
-    check(e.options().kv == (llama || oss || roomy ? FLYX_KV_16 : FLYX_KV_FP8),
-          std::string("default K/V cache: ") +
-              (llama   ? "binary16 on a Llama"
-               : oss   ? "binary16 on a gpt-oss"
-               : roomy ? "binary16 with room"
-                       : "FP8 on a Qwen3"));
+    check(e.model().kv_fp8_by_default() && e.options().kv == FLYX_KV_FP8,
+          "default K/V cache: FP8 on " + e.model_file().arch());
   }
   // A file held to its own plain decoding is held to it after a prompt's pass of more than 16 rows too, but where its
   // golden file says its passes round apart from its rounds ("own_through_passes": false: the tiny gpt-oss, whose
@@ -3620,12 +3609,12 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
       rounds.emplace_back(a->widths()[i], a->round_drafters()[i]);
   const auto* api = b->api();
   const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
-  // The session that runs them is a Session of b (its admission, its lease, the paged K/V slots' owner count), its
-  // rounds launched under its own decode home (launch_on), as every round past generate() in this file: a bare
-  // sequence of seq_new_in is no session the engine admitted, and its rounds ran under whichever plan was published
-  // last.  Freed before the two seq_size below, as the bare sequence was.
+  // Open s before lowering on_a.plans / on_b.plans: s.init() quotes seq_size and prewarms the load's own round graphs
+  // (prewarm_round_graphs). Lowering the extra plans afterward ensures seq_size does not pre-count on_b.plans on the
+  // counting sequence before s runs them, and prewarm_round_graphs never races between the load's plans and on_b.plans
+  // in the unordered_map iteration order. Freed before the two seq_size below, as the bare sequence was.
   std::string why;
-  flyx_graph_stats before{}, st{};
+  flyx_graph_stats st_before{}, st{};
   bool ran = true;
   {
     plan::SessionPlan bill;
@@ -3637,19 +3626,9 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
     }
     Session s(b.get());
     if (ran && !s.init(bill, &why)) ran = false;
-    flyx_gen_params g{};
-    g.limit = 0;
-    flyx_round_result r{};
-    const int n = std::min<int>(8, int(prompt.size()));
-    if (ran && (api->prefill(b->prefill_plan(), s.seq(), prompt.data(), n, &g) != 0 || api->read(s.seq(), &r) != 0)) {
+    if (ran && api->graph_stats(s.seq(), &st_before) != 0) {
       ran = false;
-      why = std::string("prefill: ") + api->last_error();
-    }
-    // Session creation can prewarm any plan already lowered. Add the test
-    // plans afterwards so each must capture exactly once on its first launch.
-    if (ran && api->graph_stats(s.seq(), &before) != 0) {
-      ran = false;
-      why = std::string("graph_stats before rounds: ") + api->last_error();
+      why = std::string("graph_stats(before): ") + api->last_error();
     }
     for (const auto& [w, d] : rounds)
       for (Lowered* on : {&on_a, &on_b}) {
@@ -3658,9 +3637,17 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
         flyx_plan* p = nullptr;
         if (on->e->api()->lower(on->e->bmodel(), &rp, &p) == 0) on->plans.push_back(p);
       }
-    if (on_a.plans.size() != rounds.size() || on_b.plans.size() != rounds.size()) {
+    if (ran && (on_a.plans.size() != rounds.size() || on_b.plans.size() != rounds.size())) {
       ran = false;
       why = "a plan not lowered";
+    }
+    flyx_gen_params g{};
+    g.limit = 0;
+    flyx_round_result r{};
+    const int n = std::min<int>(8, int(prompt.size()));
+    if (ran && (api->prefill(b->prefill_plan(), s.seq(), prompt.data(), n, &g) != 0 || api->read(s.seq(), &r) != 0)) {
+      ran = false;
+      why = std::string("prefill: ") + api->last_error();
     }
     for (flyx_plan* p : on_b.plans)
       if (ran && (!launch_on(b.get(), p, s, &g, &why) || api->read(s.seq(), &r) != 0)) {
@@ -3672,13 +3659,14 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
       why = std::string("graph_stats: ") + api->last_error();
     }
   }
+  const uint64_t new_captured = st.captured - st_before.captured;
   flyx_seq_size counted{}, run{};
   const bool sized = a->api()->seq_size(a->bmodel(), &layout, &counted) == 0 &&
                      api->seq_size(b->bmodel(), &layout, &run) == 0;
-  check(ran && st.captured == before.captured + rounds.size() && sized && counted.device == run.device,
+  check(ran && new_captured == rounds.size() && sized && counted.device == run.device,
         "round graphs counted on the counting sequence as on a session that runs them (" +
-            std::to_string(rounds.size()) + " plans lowered past the load's, " + std::to_string(st.captured) +
-            " graphs captured on the session including " + std::to_string(before.captured) + " before the rounds" + (ran ? std::string() : ", not run: " + why) + "): " +
+            std::to_string(rounds.size()) + " plans lowered past the load's, " + std::to_string(new_captured) +
+            " graphs captured on the session" + (ran ? std::string() : ", not run: " + why) + "): " +
             std::to_string(counted.device) + " and " + std::to_string(run.device) + " bytes a session of 64 tokens");
 }
 
@@ -4523,33 +4511,27 @@ int main(int argc, char** argv) {
       };
       std::vector<int32_t> q = prompt;  // the question: long enough for an aligned checkpoint
       while (q.size() < 140) q.insert(q.end(), prompt.begin(), prompt.end());
-      // Checkpoints round down to aligned boundaries. Advance at least one boundary per
-      // turn so even a wide recurrent chunk fills the slots and forces eviction.
-      const int align = plain->prefill_align();
-      const int qn = static_cast<int>(q.size()), at = qn / align * align;
-      const int turn = std::max(9, align);
-      const int turns = FLYX_CHECKPOINTS + 2;
-      const int ctx = qn + 3 + turns * turn + 4;
-      std::unique_ptr<Engine> longer;
-      if (ctx > plain->options().max_ctx)
-        longer = make(model, backend, false, "", false, "", false, ctx);
-      Engine* replay = longer ? longer.get() : plain.get();
+      const int qn = static_cast<int>(q.size()), at = qn / plain->prefill_align() * plain->prefill_align();
       for (bool keep : {true, false}) {
-        Session sk(replay);
+        Session sk(plain.get());
         init_checked(sk);
         std::vector<int32_t> asked = q;
         asked.insert(asked.end(), {5, 6, 7});  // the generation prompt
         run(sk, asked, {qn}, keep ? qn : -1, nullptr);
         std::vector<int32_t> loop = asked;
-        for (int t = 0; t < turns; ++t) {
-          for (int j = 0; j < turn; ++j) loop.push_back(10 + (t * turn + j) * 7 % 240);
+        // Each tool turn must advance past at least one prefill_align() boundary before loop.size() - 4 so that aligned
+        // backends (e.g. GDN chunk alignment = 32) actually place a distinct message-boundary checkpoint on every turn
+        // rather than only prompt-end checkpoints (which value-aware eviction rightly ranks below the question's cut).
+        const int turn_step = std::max(9, plain->prefill_align() + 4);
+        for (int t = 0; t < 6; ++t) {  // tool turns, two checkpoints each
+          for (int j = 0; j < turn_step; ++j) loop.push_back(10 + (t * turn_step + j) * 7 % 250);
           run(sk, loop, {static_cast<int>(loop.size()) - 4, static_cast<int>(loop.size())}, -1, nullptr);
         }
         std::vector<int32_t> next = q;  // the next question: different right after the first
         for (int j = 0; j < 12; ++j) next.push_back(20 + j * 11 % 230);
         flyx_usage u{};
         const auto a = run(sk, next, {}, -1, &u);
-        Session fresh(replay);
+        Session fresh(plain.get());
         init_checked(fresh);
         const auto b = run(fresh, next, {}, -1, nullptr);
         const std::string reused = " (reused " + std::to_string(u.reused_tokens) + " of " +
@@ -4781,6 +4763,7 @@ int main(int argc, char** argv) {
       EngineOptions hp_opt;
       hp_opt.backend = backend;
       hp_opt.backend_options = plain->options().backend_options;
+      hp_opt.kv = plain->options().kv;
       hp_opt.speculative = false;
       hp_opt.drafter = "none";
       hp_opt.max_ctx = 512;

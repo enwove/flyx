@@ -12,6 +12,12 @@
 namespace flyx::cuda {
 namespace {
 
+__device__ __forceinline__ uint32_t ldg_stream_u16(const void* p) {
+  uint16_t v;
+  asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(v) : "l"(p));
+  return uint32_t(v);
+}
+
 // 32 weights a block of the planes (the view moe.cu's nvfp4_q8_view makes of an NVFP4 ExpertMat): their 16 code bytes
 // at Q + 16 b of the row (byte j: weights 2 j and 2 j + 1, the low nibble first), their two e4m3 scales (weights
 // 0..15, then 16..31) at S + 2 b, read as one 16-bit word of the scales plane.  A code is its e2m1 value doubled as
@@ -29,7 +35,9 @@ struct FNvfp4Planes {
     uint4 q;
     uint32_t s;
   };
-  static __device__ __forceinline__ Unit unit(const uint8_t* p, const uint16_t* d, int) { return {ldg_stream(p), *d}; }
+  static __device__ __forceinline__ Unit unit(const uint8_t* p, const uint16_t* d, int) {
+    return {ldg_stream(p), ldg_stream_u16(d)};
+  }
   // Four e2m1 nibbles in sel[15:0] -> four doubled signed int8s (kvalues_mxfp4).  prmt.b32 sign-extends bit 7 of the
   // selected byte when bit 3 of its selector nibble is 1; since every byte of both LUT pairs has bit 7 == 0, `p`
   // holds positive codes (0 where sign=1) and `n` holds (neg_code & 0x7F) (0 where sign=0, bit 6 == 1 iff non-zero
@@ -96,8 +104,10 @@ void nvfp4_q8_gu_q8out(const float*, int, const ExpertMat& W, const int* eidx, i
     throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits take staged rows with I % 32 == 0");
   if (!moe_act_base(mact))
     throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
-  launch_dp4a_q8_q8out<F, 1>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L, exact_situ,
-                             bank, W_up, gt, gt_up);
+  // Pure-register U=2 prefetch for DIRECT_R1 (R=1: 0 B dynamic SMEM, hides full DRAM/PCIe latency on K=2048);
+  // keep U=1 for R>1 so BT=1/2/4 multi-row occupancy and register budget stay identical to baseline.
+  launch_dp4a_q8_q8out<F, 2, 1>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L, exact_situ,
+                                bank, W_up, gt, gt_up);
 }
 
 // down_buf's pairs: the weighted sum after it adds the down biases.

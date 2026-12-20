@@ -361,32 +361,26 @@ bool check_hand_plan_shape(const HandPlan& p, const ManifestRequest& a, std::str
   return (a.rows == expect.rows && a.pass_rows == expect.pass_rows && step(a) == step(expect)) ||
          fail(err, describe(expect) + " vs " + describe(a));
 }
-bool check_hand_plan_fit(const WalkResult& w, const ResourceManifest& m, uint64_t gpu, uint64_t pin, std::string* err,
-                         uint64_t ram, uint64_t freed) {
+bool check_hand_plan_fit(const WalkResult& w, const ResourceManifest& m, const Limits& b, std::string* err) {
   if (!w.valid) return fail(err, w.error ? w.error : "invalid walk");
   auto check = [&](const char* resource, uint64_t need, uint64_t cap, int step) {
     if (!cap || need <= cap) return true;
     std::ostringstream msg;
     msg << resource << " peak held " << need << " bytes at step " << step << ", budget " << cap << " bytes, shortfall "
         << need - cap << " bytes, logical peak " << w.peak_bytes << " bytes";
-    if (resource == std::string_view("RAM"))
-      msg << " private pageable " << w.private_pageable_bytes << " bytes, legacy freed " << freed << " bytes, net need "
-          << w.private_pageable_bytes - std::min(freed, w.private_pageable_bytes) << " bytes";
     if (size_t(step) < m.steps.size()) {
       msg << " workspace " << m.steps[step].workspace_bytes();
       for (auto& u : m.steps[step].uses) msg << " " << hand_plan_object_kind_name(m.objects[u.object].kind);
     }
     return fail(err, msg.str());
   };
-  return check(w.pageable_stage_bytes ? "device including pageable expert stage" : "device", walk_device_need(w), gpu,
-               w.held_peak_step) &&
-         check("pinned", w.host_peak_bytes, pin, w.host_peak_step) &&
-         check("RAM", w.private_pageable_bytes, ram ? ram + std::min(freed, UINT64_MAX - ram) : 0, w.host_peak_step);
-}
-bool check_hand_plan_fit(const WalkResult& w, const ResourceManifest& m, const Limits& b, std::string* err) {
-  if (!check_hand_plan_fit(w, m, b.device_bytes, b.pinned_bytes, err, 0)) return false;
+  if (!check(w.pageable_stage_bytes ? "device including pageable expert stage" : "device", walk_device_need(w),
+             b.device_bytes, w.held_peak_step) ||
+      !check("pinned", w.host_peak_bytes, b.pinned_bytes, w.host_peak_step))
+    return false;
   if (b.ram_bytes && (w.host_peak_bytes > b.ram_bytes || w.private_pageable_bytes > b.ram_bytes - w.host_peak_bytes)) {
-    return fail(err, "private RAM (pinned + pageable) shortfall " +
+    return fail(err, "private RAM (pinned + pageable), private pageable " + std::to_string(w.private_pageable_bytes) +
+                         " bytes, budget " + std::to_string(b.ram_bytes) + " bytes, shortfall " +
                          std::to_string(w.host_peak_bytes + w.private_pageable_bytes - b.ram_bytes) + " bytes");
   }
   return true;

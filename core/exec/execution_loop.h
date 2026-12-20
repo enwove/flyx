@@ -88,6 +88,7 @@ struct LoopContext {
   plan::EstimateWorkForStepFn estimate_step_work;
   const plan::HandPlan* hand_plan_override = nullptr;
   std::string model_name;
+  std::vector<plan::DenseCpuFit> dense_cpu_fits;
   bool reusable_tree_manifest = false;
 
   plan::PlanRequest request(const interfaces::BoundModelTree* tree, const plan::WorkBatch& work) const;
@@ -216,6 +217,7 @@ class UnifiedExecutionLoop {
   struct SteadyDecodeCache {
     bool valid = false;
     uint64_t state_epoch = 0;
+    uint64_t allocator_epoch = 0;
     uint64_t inputs_version = 0;
     uint64_t session_layout_hash = 0;
     bool active_kv_indexed = false;

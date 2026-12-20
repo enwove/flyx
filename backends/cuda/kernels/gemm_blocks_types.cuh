@@ -172,6 +172,16 @@ __device__ __forceinline__ void mma_s8_k16(int* c, uint32_t a0, uint32_t a1, uin
                : "r"(a0), "r"(a1), "r"(b));
 }
 
+// Empty placeholder for block types whose Q8 decode (codes / unit_codes) needs no shared-memory table.
+struct Q8EmptyLocal {};
+
+// Expand 8 sign bits (low byte of b) to nibble bit 2 (bit j -> bit 4*j + 2), matching T.sign_sel[b & 255].
+__device__ __forceinline__ uint32_t iq2_sign_sel(uint32_t b) {
+  const uint32_t e = ((b & 0x55u) * 0x00104104u) & 0x04040404u;
+  const uint32_t o = ((b & 0xAAu) * 0x00820820u) & 0x40404040u;
+  return e | o;
+}
+
 // A table from global memory into the block's shared memory, all threads together (then a barrier).
 template <class X>
 __device__ __forceinline__ void fetch(X* local, const X* global, int n) {
@@ -376,6 +386,8 @@ struct FQ4_0 {  // q = code - 8
   static constexpr int kScales = 1, kS0 = 0, kS1 = -1, kPlanes = 1;
   static constexpr int kFlatRun = 0;
   using Local = PairTable;
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) { fetch(L.pairs, T.pair_s4, 256); }
   FLYX_NIBBLES32
   static __device__ __forceinline__ void words(const Local& L, const Lane& n, int, uint32_t* w0, uint32_t*) {
@@ -383,7 +395,8 @@ struct FQ4_0 {  // q = code - 8
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int, uint32_t* w) {
     w[0] = __vsub4((n.q[0] >> n.shift) & 0x0F0F0F0Fu, 0x08080808u);
     w[1] = __vsub4((n.q[1] >> n.shift) & 0x0F0F0F0Fu, 0x08080808u);
   }
@@ -394,7 +407,8 @@ struct FQ4_0 {  // q = code - 8
     uint4 q;
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int) { return {ld128(p)}; }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
     nibble_codes(u.q, 0x08080808u, w);
   }
   static __device__ __forceinline__ void unit_factors(const Unit&, int, float d0, float, float* f, float* m) {
@@ -408,6 +422,8 @@ struct FQ4_1 {  // q = code, and a minimum m per block: the second plane is all 
   static constexpr int kScales = 2, kS0 = 0, kS1 = 2, kPlanes = 2;
   static constexpr int kFlatRun = 32;  // the second plane: one value per 32 weights
   using Local = PairTable;
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) { fetch(L.pairs, T.pair_u4, 256); }
   FLYX_NIBBLES32
   static __device__ __forceinline__ void words(const Local& L, const Lane& n, int, uint32_t* w0, uint32_t* w1) {
@@ -416,7 +432,8 @@ struct FQ4_1 {  // q = code, and a minimum m per block: the second plane is all 
   }
   static __device__ __forceinline__ float coef(int p, float d0, float d1) { return p ? d1 : d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int, uint32_t* w) {
     w[0] = (n.q[0] >> n.shift) & 0x0F0F0F0Fu;
     w[1] = (n.q[1] >> n.shift) & 0x0F0F0F0Fu;
   }
@@ -427,7 +444,8 @@ struct FQ4_1 {  // q = code, and a minimum m per block: the second plane is all 
     uint4 q;
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int) { return {ld128(p)}; }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
     nibble_codes(u.q, 0u, w);
   }
   static __device__ __forceinline__ void unit_factors(const Unit&, int, float d0, float d1, float* f, float* m) {
@@ -441,6 +459,12 @@ struct FIQ4_NL {  // q = the 16-value table's entry of the code
   static constexpr int kScales = 1, kS0 = 0, kS1 = -1, kPlanes = 1;
   static constexpr int kFlatRun = 0;
   using Local = Iq4Table;
+  struct Q8Local {
+    uint16_t pairs8[256];
+  };
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) {
+    fetch(L.pairs8, T.pair_iq4_s8, 256);
+  }
   static __device__ __forceinline__ void unit_tables(const Tables& T, Local& L) {
     fetch(L.pairs8, T.pair_iq4_s8, 256);
   }
@@ -454,9 +478,10 @@ struct FIQ4_NL {  // q = the 16-value table's entry of the code
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local& L, const Lane& n, int, uint32_t* w) {
-    w[0] = nibbles_through(L.pairs8, n.q[0] >> n.shift);
-    w[1] = nibbles_through(L.pairs8, n.q[1] >> n.shift);
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L& loc, const Lane& n, int, uint32_t* w) {
+    w[0] = nibbles_through(loc.pairs8, n.q[0] >> n.shift);
+    w[1] = nibbles_through(loc.pairs8, n.q[1] >> n.shift);
   }
   static __device__ __forceinline__ void factors(const Lane&, int, float d0, float, float* f, float* m) {
     *f = d0, *m = 0.f;
@@ -465,11 +490,12 @@ struct FIQ4_NL {  // q = the 16-value table's entry of the code
     uint4 q;
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int) { return {ld128(p)}; }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local& L, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L& loc, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      w[i] = nibbles_through(L.pairs8, word(u.q, i));
-      w[4 + i] = nibbles_through(L.pairs8, word(u.q, i) >> 4);
+      w[i] = nibbles_through(loc.pairs8, word(u.q, i));
+      w[4 + i] = nibbles_through(loc.pairs8, word(u.q, i) >> 4);
     }
   }
   static __device__ __forceinline__ void unit_factors(const Unit&, int, float d0, float, float* f, float* m) {
@@ -511,6 +537,8 @@ struct FMXFP4 {
   static constexpr int kFlatRun = 0;
   static constexpr bool kScaleBf16 = true;
   using Local = Iq4Table;
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) { fetch(L.pairs, T.pair_mxfp4, 256); }
   FLYX_NIBBLES32
   static __device__ __forceinline__ void words(const Local& L, const Lane& n, int, uint32_t* w0, uint32_t*) {
@@ -518,7 +546,8 @@ struct FMXFP4 {
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int, uint32_t* w) {
     w[0] = mxfp4_s8(n.q[0] >> n.shift);
     w[1] = mxfp4_s8(n.q[1] >> n.shift);
   }
@@ -529,7 +558,8 @@ struct FMXFP4 {
     uint4 q;
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int) { return {ld128(p)}; }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       w[i] = mxfp4_s8(word(u.q, i));
@@ -556,6 +586,8 @@ struct FQ2_0 {
   struct Local {
     uint2 quad[256];
   };
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) { fetch(L.quad, T.quad_s2, 256); }
   struct Lane {
     uint32_t g0, g1;  // 2 bytes (8 weights) for group 0 and group 1
@@ -573,7 +605,8 @@ struct FQ2_0 {
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int G, uint32_t* w) {
     const uint32_t b2 = G == 0 ? n.g0 : n.g1;
     w[0] = q2_0_byte_s8(b2 & 0xFFu);
     w[1] = q2_0_byte_s8((b2 >> 8) & 0xFFu);
@@ -585,7 +618,8 @@ struct FQ2_0 {
     uint2 q;  // 8 bytes = 32 weights of group G
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int G) { return {ld64(p + 8 * G)}; }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       w[i] = q2_0_byte_s8((u.q.x >> (8 * i)) & 0xFFu);
@@ -636,6 +670,8 @@ struct FQ5_0 {  // q = code - 16
   static constexpr int kScales = 1, kS0 = 0, kS1 = -1, kPlanes = 1;
   static constexpr int kFlatRun = 0;
   using Local = PairTable;
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) { fetch(L.pairs, T.pair_u4, 256); }
   FLYX_FIFTHS32
   static __device__ __forceinline__ void words(const Local& L, const Lane& n, int, uint32_t* w0, uint32_t*) {
@@ -643,7 +679,8 @@ struct FQ5_0 {  // q = code - 16
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int, uint32_t* w) {
     codes_of_fifths(n, 0x10101010u, w);
   }
   static __device__ __forceinline__ void factors(const Lane&, int, float d0, float, float* f, float* m) {
@@ -655,7 +692,8 @@ struct FQ5_0 {  // q = code - 16
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int) {  // the payload is 4-byte aligned: word loads
     return {ld32(p), {ld32(p + 4), ld32(p + 8), ld32(p + 12), ld32(p + 16)}};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
     fifth_codes(u.q, u.high, 0x10101010u, w);
   }
   static __device__ __forceinline__ void unit_factors(const Unit&, int, float d0, float, float* f, float* m) {
@@ -668,6 +706,8 @@ struct FQ5_1 {  // q = code, and a minimum
   static constexpr int kScales = 2, kS0 = 0, kS1 = 2, kPlanes = 2;
   static constexpr int kFlatRun = 32;  // the second plane: one value per 32 weights
   using Local = PairTable;
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) { fetch(L.pairs, T.pair_u4, 256); }
   FLYX_FIFTHS32
   static __device__ __forceinline__ void words(const Local& L, const Lane& n, int, uint32_t* w0, uint32_t* w1) {
@@ -676,7 +716,8 @@ struct FQ5_1 {  // q = code, and a minimum
   }
   static __device__ __forceinline__ float coef(int p, float d0, float d1) { return p ? d1 : d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int, uint32_t* w) {
     codes_of_fifths(n, 0u, w);
   }
   static __device__ __forceinline__ void factors(const Lane&, int, float d0, float d1, float* f, float* m) {
@@ -688,7 +729,8 @@ struct FQ5_1 {  // q = code, and a minimum
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int) {
     return {ld32(p), {ld32(p + 4), ld32(p + 8), ld32(p + 12), ld32(p + 16)}};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
     fifth_codes(u.q, u.high, 0u, w);
   }
   static __device__ __forceinline__ void unit_factors(const Unit&, int, float d0, float d1, float* f, float* m) {
@@ -706,6 +748,8 @@ struct FQ8_0 {
   struct Local {
     uint16_t value[256];
   };
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) { fetch(L.value, T.int8, 256); }
   struct Lane {
     uint32_t q[2];
@@ -726,7 +770,8 @@ struct FQ8_0 {
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int, uint32_t* w) {
     w[0] = n.q[0], w[1] = n.q[1];
   }
   static __device__ __forceinline__ void factors(const Lane&, int, float d0, float, float* f, float* m) {
@@ -763,6 +808,8 @@ struct FQ2_K {
     uint2 quad[256];
     uint32_t twice[64];
   };
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.quad, T.quad_u2, 256);
     fetch(L.twice, T.twice_u6, 64);
@@ -798,7 +845,8 @@ struct FQ2_K {
   }
   static __device__ __forceinline__ float coef(int p, float d0, float d1) { return p ? -d1 : d0; }
   static constexpr int kSub = 16;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int G, uint32_t* w) {
 #pragma unroll
     for (int i = 0; i < 2; ++i) w[i] = (n.q[G >> 2][i] >> (2 * (G & 3))) & 0x03030303u;
   }
@@ -814,7 +862,8 @@ struct FQ2_K {
     const uint8_t* q = p + 16 + 32 * (G >> 2);
     return {{ld128(q), ld128(q + 16)}, ld16(p + 2 * G)};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int G, uint32_t* w) {
     two_bit_codes(u.q, 2 * (G & 3), w);
   }
   static __device__ __forceinline__ void unit_factors(const Unit& u, int, float d0, float d1, float* f, float* m) {
@@ -840,6 +889,8 @@ struct FQ3_K {
     uint2 masked[16];
     uint32_t twice[64];
   };
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.quad, T.quad_u2, 256);
     fetch(L.masked, T.quad_mask, 16);
@@ -881,7 +932,8 @@ struct FQ3_K {
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return d0; }
   static constexpr int kSub = 16;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int G, uint32_t* w) {
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const uint32_t c = (n.q[G >> 2][i] >> (2 * (G & 3))) & 0x03030303u, kept = (n.mask[i] >> G) & 0x01010101u;
@@ -900,7 +952,8 @@ struct FQ3_K {
     const uint8_t* q = p + 32 + 32 * (G >> 2);
     return {{ld128(q), ld128(q + 16)}, {ld128(p), ld128(p + 16)}, ld16(p + 96 + 2 * (G & 3)), ld16(p + 104 + 2 * (G & 1))};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int G, uint32_t* w) {
     const int shift = 2 * (G & 3);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -948,6 +1001,8 @@ struct FQ4_K {
   static constexpr int kFlatRun = 32;  // the second plane: one value per 32 weights
   static constexpr bool kNoLocalTable = true;  // unit_codes extracts nibbles directly: no shared tables or barrier
   using Local = KTables;
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void unit_tables(const Tables&, Local&) {}  // unit_codes extracts nibbles directly
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.pairs, T.pair_u4, 256);
@@ -987,7 +1042,8 @@ struct FQ4_K {
   }
   static __device__ __forceinline__ float coef(int p, float d0, float d1) { return p ? -d1 : d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int G, uint32_t* w) {
 #pragma unroll
     for (int i = 0; i < 2; ++i) w[i] = (n.q[2 * (G >> 1) + i] >> (4 * (G & 1))) & 0x0F0F0F0Fu;
   }
@@ -1043,6 +1099,8 @@ struct FQ5_K {
   static constexpr int kScales = 2, kS0 = 0, kS1 = 2, kPlanes = 2;
   static constexpr int kFlatRun = 32;  // the second plane: one value per 32 weights
   using Local = KTables;
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.pairs, T.pair_u4, 256);
     fetch(L.twice, T.twice_u6, 64);
@@ -1083,7 +1141,8 @@ struct FQ5_K {
   }
   static __device__ __forceinline__ float coef(int p, float d0, float d1) { return p ? -d1 : d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int G, uint32_t* w) {
 #pragma unroll
     for (int i = 0; i < 2; ++i)
       w[i] = ((n.q[2 * (G >> 1) + i] >> (4 * (G & 1))) & 0x0F0F0F0Fu) | ((n.high[i] >> G) & 0x01010101u) << 4;
@@ -1101,7 +1160,8 @@ struct FQ5_K {
     const uint4 head = ld128(p);
     return {{ld128(q), ld128(q + 16)}, {ld128(p + 16), ld128(p + 32)}, {head.y, head.z, head.w}};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int G, uint32_t* w) {
     nibble_half_codes(u.q, 4 * (G & 1), w);
 #pragma unroll
     for (int i = 0; i < 8; ++i) w[i] |= ((word(u.high[i >> 2], i & 3) >> G) & 0x01010101u) << 4;
@@ -1127,6 +1187,8 @@ struct FQ6_K {
     uint32_t pairs[256];
     uint32_t parts[256];
   };
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.high, T.quad_hi6, 256);
     fetch(L.pairs, T.pair_u4, 256);
@@ -1173,7 +1235,8 @@ struct FQ6_K {
   }
   static __device__ __forceinline__ float coef(int p, float d0, float) { return p ? d0 : 16.f * d0; }
   static constexpr int kSub = 16;
-  static __device__ __forceinline__ void codes(const Tables&, const Local&, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L&, const Lane& n, int G, uint32_t* w) {
     const int half = G >> 2, c = G & 3;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
@@ -1200,7 +1263,8 @@ struct FQ6_K {
             {ld128(hi), ld128(hi + 16)},
             ld16(p + 192 + 2 * G)};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int G, uint32_t* w) {
     const int c = G & 3;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -1244,6 +1308,13 @@ struct FIQ2_XXS {
     uint4 scaled[16];
     uint32_t rows[256], signs[128];
   };
+  struct Q8Local {
+    uint32_t rows[256], signs[128];
+  };
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) {
+    fetch(L.rows, T.iq2xxs, 256);
+    fetch(L.signs, T.ksign_sel, 128);
+  }
   static __device__ __forceinline__ void unit_tables(const Tables& T, Local& L) {
     fetch(L.rows, T.iq2xxs, 256);
     fetch(L.signs, T.ksign_sel, 128);
@@ -1281,9 +1352,10 @@ struct FIQ2_XXS {
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return 0.125f * d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables& T, const Local& L, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables& T, const L& loc, const Lane& n, int G, uint32_t* w) {
     const uint32_t aux = n.q[2 * G + 1];
-    const uint32_t sel = L.rows[(n.q[2 * G] >> n.row) & 255u] | L.signs[(aux >> n.sign) & 127u];
+    const uint32_t sel = loc.rows[(n.q[2 * G] >> n.row) & 255u] | loc.signs[(aux >> n.sign) & 127u];
     w[0] = pick(T.iq2_s8[0][0], T.iq2_s8[0][1], sel);
     w[1] = pick(T.iq2_s8[0][0], T.iq2_s8[0][1], sel >> 16);
   }
@@ -1297,10 +1369,11 @@ struct FIQ2_XXS {
     const uint2 v = ld64(p + 8 * G);
     return {v.x, v.y};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables& T, const Local& L, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables& T, const L& loc, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const uint32_t sel = L.rows[(u.rows >> (8 * j)) & 255u] | L.signs[(u.aux >> (7 * j)) & 127u];
+      const uint32_t sel = loc.rows[(u.rows >> (8 * j)) & 255u] | loc.signs[(u.aux >> (7 * j)) & 127u];
       w[2 * j] = pick(T.iq2_s8[0][0], T.iq2_s8[0][1], sel);
       w[2 * j + 1] = pick(T.iq2_s8[0][0], T.iq2_s8[0][1], sel >> 16);
     }
@@ -1320,6 +1393,13 @@ struct FIQ2_XS {
     uint4 scaled[16];
     uint32_t rows[512], signs[128];
   };
+  struct Q8Local {
+    uint32_t rows[512], signs[128];
+  };
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) {
+    fetch(L.rows, T.iq2xs, 512);
+    fetch(L.signs, T.ksign_sel, 128);
+  }
   static __device__ __forceinline__ void unit_tables(const Tables& T, Local& L) {
     fetch(L.rows, T.iq2xs, 512);
     fetch(L.signs, T.ksign_sel, 128);
@@ -1361,9 +1441,10 @@ struct FIQ2_XS {
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return 0.125f * d0; }
   static constexpr int kSub = 16;
-  static __device__ __forceinline__ void codes(const Tables& T, const Local& L, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables& T, const L& loc, const Lane& n, int G, uint32_t* w) {
     const uint32_t v = n.code[G];
-    const uint32_t sel = L.rows[v & 511u] | L.signs[v >> 9];
+    const uint32_t sel = loc.rows[v & 511u] | loc.signs[v >> 9];
     w[0] = pick(T.iq2_s8[1][0], T.iq2_s8[1][1], sel);
     w[1] = pick(T.iq2_s8[1][0], T.iq2_s8[1][1], sel >> 16);
   }
@@ -1378,11 +1459,12 @@ struct FIQ2_XS {
     const uint2 v = ld64(p + 8 * G);
     return {{v.x, v.y}, ld8(p + 64 + G)};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables& T, const Local& L, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables& T, const L& loc, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const uint32_t v = (u.code[j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
-      const uint32_t sel = L.rows[v & 511u] | L.signs[v >> 9];
+      const uint32_t sel = loc.rows[v & 511u] | loc.signs[v >> 9];
       w[2 * j] = pick(T.iq2_s8[1][0], T.iq2_s8[1][1], sel);
       w[2 * j + 1] = pick(T.iq2_s8[1][0], T.iq2_s8[1][1], sel >> 16);
     }
@@ -1403,12 +1485,13 @@ struct FIQ2_S {
   static constexpr int kFlatRun = 0;
   struct Local {
     uint4 scaled[16];
-    uint32_t rows[1024], signs[256];
+    uint32_t rows[1024];
   };
-  static __device__ __forceinline__ void unit_tables(const Tables& T, Local& L) {
-    fetch(L.rows, T.iq2s, 1024);
-    fetch(L.signs, T.sign_sel, 256);
-  }
+  struct Q8Local {
+    uint32_t rows[1024];
+  };
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) { fetch(L.rows, T.iq2s, 1024); }
+  static __device__ __forceinline__ void unit_tables(const Tables& T, Local& L) { fetch(L.rows, T.iq2s, 1024); }
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.scaled, T.iq2_scaled + 32, 16);
     unit_tables(T, L);
@@ -1438,43 +1521,54 @@ struct FIQ2_S {
   FLYX_LANES_SHARE
   static __device__ __forceinline__ void words(const Local& L, const Lane& n, int G, uint32_t* w0, uint32_t*) {
     const uint32_t row = ((n.rows[G] >> n.byte) & 255u) | ((byte_of(n.more[G >> 2], G & 3) >> n.bits) & 3u) << 8;
-    const uint32_t sel = L.rows[row] | L.signs[(n.signs[G] >> n.byte) & 255u];
+    const uint32_t sel = L.rows[row] | iq2_sign_sel(n.signs[G] >> n.byte);
     const uint4 tb = L.scaled[(byte_of(n.scales[G >> 2], G & 3) >> n.scale) & 15u];
     words_of_signed(sel, tb, w0);
     words_of_signed(sel >> 16, tb, w0 + 2);
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return 0.125f * d0; }
   static constexpr int kSub = 16;
-  static __device__ __forceinline__ void codes(const Tables& T, const Local& L, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables& T, const L& loc, const Lane& n, int G, uint32_t* w) {
     const uint32_t row = ((n.rows[G] >> n.byte) & 255u) | ((byte_of(n.more[G >> 2], G & 3) >> n.bits) & 3u) << 8;
-    const uint32_t sel = L.rows[row] | L.signs[(n.signs[G] >> n.byte) & 255u];
+    const uint32_t sel = loc.rows[row] | iq2_sign_sel(n.signs[G] >> n.byte);
     w[0] = pick(T.iq2_s8[2][0], T.iq2_s8[2][1], sel);
     w[1] = pick(T.iq2_s8[2][0], T.iq2_s8[2][1], sel >> 16);
   }
   static __device__ __forceinline__ void factors(const Lane& n, int G, float d0, float, float* f, float* m) {
     *f = 0.125f * d0 * float(2 * ((byte_of(n.scales[G >> 2], G & 3) >> n.scale) & 15u) + 1), *m = 0.f;
   }
+  // Coalesced 8-lane tail load (p + 64..79): lane G loads 2 bytes at p + 64 + 2*G (G<4: qh, G>=4: scales),
+  // exchanging across the 8-lane block to cut 2 byte loads to 1 coalesced 16-bit load and shrink Unit to 12 B.
   struct Unit {
     uint32_t rows, signs;  // the group's four row bytes, four sign bytes
-    uint32_t more, scales; // its qh byte (two more row bits per 8 weights), its scale byte (two sub-groups)
+    uint32_t tail;         // lane G's 16-bit slice of qh[0..7] (G<4) or scales[0..7] (G>=4)
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int G) {
-    return {ld32(p + 4 * G), ld32(p + 32 + 4 * G), ld8(p + 64 + G), ld8(p + 72 + G)};
+    return {ld32(p + 4 * G), ld32(p + 32 + 4 * G), ld16(p + 64 + 2 * G)};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables& T, const Local& L, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables& T, const L& loc, const Unit& u, int G, uint32_t* w) {
+    const int base = (threadIdx.x & 31) & ~7;
+    const unsigned mask = 0xFFu << base;
+    const uint32_t more = (__shfl_sync(mask, u.tail, base + (G >> 1)) >> (8 * (G & 1))) & 0xFFu;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const uint32_t row = ((u.rows >> (8 * j)) & 255u) | ((u.more >> (2 * j)) & 3u) << 8;
-      const uint32_t sel = L.rows[row] | L.signs[(u.signs >> (8 * j)) & 255u];
+      const uint32_t row = ((u.rows >> (8 * j)) & 255u) | ((more >> (2 * j)) & 3u) << 8;
+      const uint32_t sel = loc.rows[row] | iq2_sign_sel(u.signs >> (8 * j));
       w[2 * j] = pick(T.iq2_s8[2][0], T.iq2_s8[2][1], sel);
       w[2 * j + 1] = pick(T.iq2_s8[2][0], T.iq2_s8[2][1], sel >> 16);
     }
   }
-  static __device__ __forceinline__ void unit_factors(const Unit& u, int, float d0, float, float* f, float* m) {
+  static __device__ __forceinline__ void unit_factors(const Unit& u, int G, float d0, float, float* f, float* m) {
+    const int base = (threadIdx.x & 31) & ~7;
+    const unsigned mask = 0xFFu << base;
+    const uint32_t scales = (__shfl_sync(mask, u.tail, base + 4 + (G >> 1)) >> (8 * (G & 1))) & 0xFFu;
 #pragma unroll
-    for (int h = 0; h < 2; ++h) f[h] = 0.125f * d0 * float(2 * ((u.scales >> (4 * h)) & 15u) + 1), m[h] = 0.f;
+    for (int h = 0; h < 2; ++h) f[h] = 0.125f * d0 * float(2 * ((scales >> (4 * h)) & 15u) + 1), m[h] = 0.f;
   }
 };
+static_assert(sizeof(FIQ2_S::Unit) == 12, "FIQ2_S::Unit");
 static_assert(sizeof(block_iq2_s) == 82 && offsetof(block_iq2_s, qs) == 2 && offsetof(block_iq2_s, qh) == 66 &&
                   offsetof(block_iq2_s, scales) == 74,
               "block_iq2_s");
@@ -1504,20 +1598,30 @@ struct FIQ3_XXS {
     fetch(L.scaled, T.iq3xxs_scaled, 16);
     unit_tables(T, L);
   }
-  // The tables of the kernel that keeps the round's rows in dynamic shared memory (k_round_blocks_split): also a row
+  // The tables of the kernel that keeps the round's rows in dynamic shared memory (k_round_blocks_split): a row
   // byte with its four sign bits (bit b: value b negative) -> the four values, signed: codes() through one load (16 KB;
   // the other kernels, dp4a's above all, keep their shared memory small).
-  struct MmaLocal : Local {
+  struct MmaLocal {
     uint32_t signed_rows[4096];
   };
   static __device__ __forceinline__ void mma_tables(const Tables& T, MmaLocal& L) {
-    tables(T, L);
     for (int i = threadIdx.x; i < 4096; i += blockDim.x) {
       const uint32_t s = uint32_t(i) >> 8;
       const uint32_t m = (s & 1u) * 0xFFu | (s >> 1 & 1u) * 0xFF00u | (s >> 2 & 1u) * 0xFF0000u | (s >> 3) * 0xFF000000u;
       L.signed_rows[i] = __vsub4(pick(T.iq3_s8[0][0], T.iq3_s8[0][1], T.iq3xxs[i & 255]) ^ m, m);
     }
   }
+  // Compact 1 KB shared table for Q8 codes / unit_codes (dense & MoE round kernels): unsigned 4-byte magnitude rows
+  // from T.iq3xxs_signed_rows[0..255] with inline 4-ALU sign negation (negate_bits4), replacing Local's 1.8 KB
+  // signs+rows+pick path.
+  struct UnitLocal {
+    uint32_t u32_rows[256];
+  };
+  using Q8Local = UnitLocal;
+  static __device__ __forceinline__ void unit_tables(const Tables& T, UnitLocal& L) {
+    fetch(L.u32_rows, T.iq3xxs_signed_rows, 256);
+  }
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) { unit_tables(T, L); }
   struct Raw {
     uint32_t own[kOwn];  // a quarter's 16 row bytes and two words of signs and s
   };
@@ -1565,6 +1669,12 @@ struct FIQ3_XXS {
     w[0] = L.signed_rows[(rows & 0xFFu) | (signs & 15u) << 8];
     w[1] = L.signed_rows[((rows >> 8) & 0xFFu) | (signs >> 4) << 8];
   }
+  static __device__ __forceinline__ void codes(const Tables&, const UnitLocal& L, const Lane& n, int G, uint32_t* w) {
+    const uint32_t rows = n.rows[G], code = (n.aux[G] >> n.sign) & 127u;
+    const uint32_t signs = code | (__popc(code) & 1u) << 7;
+    w[0] = negate_bits4(L.u32_rows[rows & 0xFFu], signs & 15u);
+    w[1] = negate_bits4(L.u32_rows[(rows >> 8) & 0xFFu], signs >> 4);
+  }
   static __device__ __forceinline__ void factors(const Lane& n, int G, float d0, float, float* f, float* m) {
     *f = 0.25f * d0 * float(2 * (n.aux[G] >> 28) + 1), *m = 0.f;
   }
@@ -1583,15 +1693,6 @@ struct FIQ3_XXS {
       w[2 * j] = negate_where(pick(T.iq3_s8[0][0], T.iq3_s8[0][1], L.rows[rows & 0xFFu]), signs.x);
       w[2 * j + 1] = negate_where(pick(T.iq3_s8[0][0], T.iq3_s8[0][1], L.rows[(rows >> 8) & 0xFFu]), signs.y);
     }
-  }
-  // Compact 1 KB shared table for unit_codes (dp4a MoE kernels): unsigned 4-byte magnitude rows from
-  // T.iq3xxs_signed_rows[0..255] with inline 4-ALU sign negation (negate_bits4), replacing both the 16 KB
-  // global __ldg table (which thrashed L1 on multi-column/multi-row tiles) and Local's 1.8 KB signs+rows+pick path.
-  struct UnitLocal {
-    uint32_t u32_rows[256];
-  };
-  static __device__ __forceinline__ void unit_tables(const Tables& T, UnitLocal& L) {
-    fetch(L.u32_rows, T.iq3xxs_signed_rows, 256);
   }
   static __device__ __forceinline__ void unit_codes(const Tables&, const UnitLocal& L, const Unit& u, int,
                                                     uint32_t* w) {
@@ -1627,17 +1728,25 @@ struct FIQ3_S {
     fetch(L.rows, T.iq3s, 512);
   }
   // As FIQ3_XXS's: a 9-bit row with its four sign bits -> the four values, signed (32 KB: the split kernel takes it
-  // where its rows leave room, else Local).
-  struct MmaLocal : Local {
+  // where its rows leave room, else Q8Local).
+  struct MmaLocal {
     uint32_t signed_rows[8192];
   };
   static __device__ __forceinline__ void mma_tables(const Tables& T, MmaLocal& L) {
-    tables(T, L);
     for (int i = threadIdx.x; i < 8192; i += blockDim.x) {
       const uint32_t s = uint32_t(i) >> 9;
       const uint32_t m = (s & 1u) * 0xFFu | (s >> 1 & 1u) * 0xFF00u | (s >> 2 & 1u) * 0xFF0000u | (s >> 3) * 0xFF000000u;
       L.signed_rows[i] = __vsub4(pick(T.iq3_s8[1][0], T.iq3_s8[1][1], T.iq3s[i & 511]) ^ m, m);
     }
+  }
+  // Compact 2 KB shared table for Q8 codes / unit_codes: unsigned 4-byte magnitude rows with inline negate_bits4
+  // (replaces Local's 3.3 KB scaled+signs+rows+pick path).
+  struct Q8Local {
+    uint32_t u32_rows[512];
+  };
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) {
+    for (int i = threadIdx.x; i < 512; i += blockDim.x)
+      L.u32_rows[i] = pick(T.iq3_s8[1][0], T.iq3_s8[1][1], T.iq3s[i]);
   }
   struct Raw {
     uint32_t own[kOwn], ninth[2], scales;  // a quarter's 16 row bytes and 8 sign bytes; the block's qh and scales
@@ -1689,6 +1798,12 @@ struct FIQ3_S {
     w[0] = L.signed_rows[(rows & 0xFFu) | (ninth & 1u) << 8 | (signs & 15u) << 9];
     w[1] = L.signed_rows[((rows >> 8) & 0xFFu) | (ninth & 2u) << 7 | (signs >> 4) << 9];
   }
+  static __device__ __forceinline__ void codes(const Tables&, const Q8Local& L, const Lane& n, int G, uint32_t* w) {
+    const uint32_t rows = n.rows[G], ninth = byte_of(n.ninth[G >> 2], G & 3) >> n.bits;
+    const uint32_t signs = (n.signs[G] >> n.byte) & 255u;
+    w[0] = negate_bits4(L.u32_rows[(rows & 0xFFu) | (ninth & 1u) << 8], signs & 15u);
+    w[1] = negate_bits4(L.u32_rows[((rows >> 8) & 0xFFu) | (ninth & 2u) << 7], signs >> 4);
+  }
   static __device__ __forceinline__ void factors(const Lane& n, int G, float d0, float, float* f, float* m) {
     *f = d0 * float(2 * ((n.scales >> (4 * G)) & 15u) + 1), *m = 0.f;
   }
@@ -1710,6 +1825,15 @@ struct FIQ3_S {
           negate_where(pick(T.iq3_s8[1][0], T.iq3_s8[1][1], L.rows[((rows >> 8) & 0xFFu) | (ninth & 2u) << 7]), signs.y);
     }
   }
+  static __device__ __forceinline__ void unit_codes(const Tables&, const Q8Local& L, const Unit& u, int, uint32_t* w) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t rows = u.rows[j >> 1] >> (16 * (j & 1)), ninth = u.ninth >> (2 * j);
+      const uint32_t signs = (u.signs >> (8 * j)) & 255u;
+      w[2 * j] = negate_bits4(L.u32_rows[(rows & 0xFFu) | (ninth & 1u) << 8], signs & 15u);
+      w[2 * j + 1] = negate_bits4(L.u32_rows[((rows >> 8) & 0xFFu) | (ninth & 2u) << 7], signs >> 4);
+    }
+  }
   static __device__ __forceinline__ void unit_factors(const Unit& u, int G, float d0, float, float* f, float* m) {
     f[0] = d0 * float(2 * ((u.scales >> (4 * (G & 1))) & 15u) + 1), m[0] = 0.f;
   }
@@ -1729,6 +1853,10 @@ struct FIQ1_S {
     uint2 scaled[16];
     uint32_t rows[2048];
   };
+  struct Q8Local {
+    uint32_t rows[2048];
+  };
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) { fetch(L.rows, T.iq1, 2048); }
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.scaled, T.iq1_scaled, 16);
     fetch(L.rows, T.iq1, 2048);
@@ -1765,9 +1893,10 @@ struct FIQ1_S {
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return 0.125f * d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables& T, const Local& L, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables& T, const L& loc, const Lane& n, int G, uint32_t* w) {
     const uint32_t h = (n.more[G >> 1] >> (16 * (G & 1))) & 0xFFFFu;
-    const uint32_t sel = L.rows[((n.rows[G] >> n.byte) & 255u) | ((h >> n.bits) & 7u) << 8], v = T.iq1_s8[h >> 15];
+    const uint32_t sel = loc.rows[((n.rows[G] >> n.byte) & 255u) | ((h >> n.bits) & 7u) << 8], v = T.iq1_s8[h >> 15];
     w[0] = pick(v, v, sel);
     w[1] = pick(v, v, sel >> 16);
   }
@@ -1779,11 +1908,12 @@ struct FIQ1_S {
     uint32_t rows, more;  // the group's four row bytes; its 16 bits: 4 x 3 more row bits, s, the shift's sign
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int G) { return {ld32(p + 4 * G), ld16(p + 32 + 2 * G)}; }
-  static __device__ __forceinline__ void unit_codes(const Tables& T, const Local& L, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables& T, const L& loc, const Unit& u, int, uint32_t* w) {
     const uint32_t v = T.iq1_s8[u.more >> 15];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const uint32_t sel = L.rows[((u.rows >> (8 * j)) & 255u) | ((u.more >> (3 * j)) & 7u) << 8];
+      const uint32_t sel = loc.rows[((u.rows >> (8 * j)) & 255u) | ((u.more >> (3 * j)) & 7u) << 8];
       w[2 * j] = pick(v, v, sel);
       w[2 * j + 1] = pick(v, v, sel >> 16);
     }
@@ -1805,6 +1935,10 @@ struct FIQ1_M {
     uint2 scaled[16];
     uint32_t rows[2048];
   };
+  struct Q8Local {
+    uint32_t rows[2048];
+  };
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) { fetch(L.rows, T.iq1, 2048); }
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.scaled, T.iq1_scaled, 16);
     fetch(L.rows, T.iq1, 2048);
@@ -1844,9 +1978,10 @@ struct FIQ1_M {
   }
   static __device__ __forceinline__ float coef(int, float d0, float) { return 0.125f * d0; }
   static constexpr int kSub = 16;
-  static __device__ __forceinline__ void codes(const Tables& T, const Local& L, const Lane& n, int G, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables& T, const L& loc, const Lane& n, int G, uint32_t* w) {
     const uint32_t h = (n.more[G >> 1] >> (16 * (G & 1) + n.nibble)) & 15u;
-    const uint32_t sel = L.rows[((n.rows[G] >> n.byte) & 255u) | (h & 7u) << 8], v = T.iq1_s8[h >> 3];
+    const uint32_t sel = loc.rows[((n.rows[G] >> n.byte) & 255u) | (h & 7u) << 8], v = T.iq1_s8[h >> 3];
     w[0] = pick(v, v, sel);
     w[1] = pick(v, v, sel >> 16);
   }
@@ -1860,11 +1995,12 @@ struct FIQ1_M {
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int G) {
     return {ld32(p + 4 * G), ld16(p + 32 + 2 * G), ld16(p + 48 + 2 * (G >> 1))};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables& T, const Local& L, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables& T, const L& loc, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const uint32_t h = (u.more >> (4 * j)) & 15u, v = T.iq1_s8[h >> 3];
-      const uint32_t sel = L.rows[((u.rows >> (8 * j)) & 255u) | (h & 7u) << 8];
+      const uint32_t sel = loc.rows[((u.rows >> (8 * j)) & 255u) | (h & 7u) << 8];
       w[2 * j] = pick(v, v, sel);
       w[2 * j + 1] = pick(v, v, sel >> 16);
     }
@@ -1896,6 +2032,12 @@ struct FIQ4_XS {
     uint32_t parts[64];
     uint16_t pairs8[256];
   };
+  struct Q8Local {
+    uint16_t pairs8[256];
+  };
+  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) {
+    fetch(L.pairs8, T.pair_iq4_s8, 256);
+  }
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
     fetch(L.pairs, T.pair_iq4, 256);
     fetch(L.parts, T.parts_s6, 64);
@@ -1937,9 +2079,10 @@ struct FIQ4_XS {
   }
   static __device__ __forceinline__ float coef(int p, float d0, float) { return p ? d0 : 8.f * d0; }
   static constexpr int kSub = 32;
-  static __device__ __forceinline__ void codes(const Tables&, const Local& L, const Lane& n, int G, uint32_t* w) {
-    w[0] = nibbles_through(L.pairs8, n.q[2 * G] >> n.shift);
-    w[1] = nibbles_through(L.pairs8, n.q[2 * G + 1] >> n.shift);
+  template <class L>
+  static __device__ __forceinline__ void codes(const Tables&, const L& loc, const Lane& n, int G, uint32_t* w) {
+    w[0] = nibbles_through(loc.pairs8, n.q[2 * G] >> n.shift);
+    w[1] = nibbles_through(loc.pairs8, n.q[2 * G + 1] >> n.shift);
   }
   static __device__ __forceinline__ void factors(const Lane& n, int G, float d0, float, float* f, float* m) {
     const uint32_t s6 = ((byte_of(n.head[1], G >> 1) >> (4 * (G & 1))) & 15u) | ((n.head[0] >> (16 + 2 * G)) & 3u) << 4;
@@ -1952,11 +2095,12 @@ struct FIQ4_XS {
     const uint2 hd = *reinterpret_cast<const uint2*>(h);
     return {{ld32(p + 4 * G), ld32(p + 32 + 4 * G), ld32(p + 64 + 4 * G), ld32(p + 96 + 4 * G)}, {hd.x, hd.y}};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local& L, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L& loc, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      w[i] = nibbles_through(L.pairs8, u.q[i]);
-      w[4 + i] = nibbles_through(L.pairs8, u.q[i] >> 4);
+      w[i] = nibbles_through(loc.pairs8, u.q[i]);
+      w[4 + i] = nibbles_through(loc.pairs8, u.q[i] >> 4);
     }
   }
   static __device__ __forceinline__ void unit_factors(const Unit& u, int G, float d0, float, float* f, float* m) {

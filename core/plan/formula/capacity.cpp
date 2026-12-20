@@ -3,6 +3,8 @@
 
 #include "core/interfaces/options.h"
 #include "core/interfaces/atomic_file.h"
+#include "core/interfaces/memory_policy.h"
+#include "flyx/kv_storage.h"
 #include <fstream>
 #include <sstream>
 #include <cctype>
@@ -17,14 +19,47 @@ uint64_t plus(uint64_t a, uint64_t b) {
 uint64_t minus(uint64_t a, uint64_t b) {
   return a - std::min(a, b);
 }
-uint64_t proc(const Mem& m) {
-  return m.process_anon + m.process_shmem;
+constexpr uint64_t kOneMillion = 1'000'000ull;
+constexpr uint64_t kMaxPinOverheadPpm = 50'000ull;
+constexpr uint64_t kMaxMeasuredExtra = 16ull << 30;
+constexpr uint64_t kKernelDetectMinBytes = 16ull << 20;
+constexpr uint64_t kOverheadMinBytes = 256ull << 20;
+constexpr uint64_t kPersistExtraDelta = 16ull << 20;
+constexpr uint64_t kPersistPpmDelta = 2'000ull;
+
+uint64_t effective_extra_cap(uint64_t max_measured_extra) {
+  return max_measured_extra > 0 ? std::min(max_measured_extra, kMaxMeasuredExtra) : kMaxMeasuredExtra;
 }
-uint64_t machine(const Mem& m) {
-  return m.host_total ? m.host_available : m.available;
+
+uint64_t scale_down(uint64_t value, uint64_t num, uint64_t den) {
+  if (den == 0 || num >= den) return value;
+  const uint64_t q = value / den;
+  const uint64_t r = value % den;
+  return q * num + (r * num) / den;
 }
-uint64_t scaled(uint64_t a, uint64_t ppm) {
-  return ppm ? uint64_t(double(a) / (1 + ppm * 1e-6)) : a;
+uint64_t cgroup_live_kernel(const Mem& mem) {
+  return minus(mem.cgroup_kernel, plus(mem.cgroup_slab_reclaimable, mem.cgroup_kernel_reclaimable));
+}
+
+uint64_t cgroup_non_file(const Mem& mem) {
+  const uint64_t live_held = minus(mem.cgroup_held(), mem.cgroup_kernel_reclaimable);
+  const uint64_t parts = plus(plus(mem.cgroup_anon, mem.cgroup_shmem), cgroup_live_kernel(mem));
+  return std::max(live_held, parts);
+}
+
+uint64_t fallback_exec_working_set(const Mem& mem) {
+  if (mem.process_file > 0) return mem.process_file;
+  const uint64_t non_file = plus(mem.process_anon, mem.process_shmem);
+  return minus(mem.process_rss, non_file);
+}
+
+uint64_t measure_pin_ppm(uint64_t avail_drop, uint64_t accounted_delta, uint64_t pinned_bytes) {
+  if (pinned_bytes < kOverheadMinBytes || avail_drop <= accounted_delta) return 0;
+  const uint64_t extra = avail_drop - accounted_delta;
+  const uint64_t ppm =
+      extra > std::numeric_limits<uint64_t>::max() / kOneMillion ? kMaxPinOverheadPpm + 1
+                                                                 : (extra * kOneMillion) / pinned_bytes;
+  return ppm <= kMaxPinOverheadPpm ? ppm : 0;
 }
 }  // namespace
 uint64_t device_reserve(uint64_t total, bool paged) {
@@ -34,7 +69,7 @@ uint64_t effective_device_reserve(uint64_t total, bool paged, int64_t requested,
   return std::max(floor, requested < 0 ? device_reserve(total, paged) : uint64_t(requested));
 }
 uint64_t paged_prefill_device_reserve(uint64_t total, bool paged, int64_t requested, uint64_t floor, uint64_t granule) {
-  return requested < 0 && granule ? floor : effective_device_reserve(total, paged, requested, floor);
+  return requested < 0 && granule && floor ? floor : effective_device_reserve(total, paged, requested, floor);
 }
 bool wddm_device_memory(bool paged, uint64_t floor) {
   return paged || floor != 0;
@@ -47,8 +82,8 @@ int64_t signed_device_room(uint64_t free, uint64_t reserve) {
 uint64_t session_room_device_reserve(uint64_t kept, bool wddm) {
   return wddm ? std::max(kept, 768 * MiB) : kept;
 }
-uint64_t steady_headroom_pad(uint64_t kept, bool wddm, bool bound) {
-  return session_room_device_reserve(kept, wddm) - kept + (bound ? 512 : 256) * MiB;
+uint64_t steady_headroom_pad(uint64_t kept, bool wddm, bool) {
+  return session_room_device_reserve(kept, wddm) - kept + 256 * MiB;
 }
 uint64_t prefill_workspace_growth(uint64_t asked, uint64_t released, bool wddm) {
   return plus(minus(asked, released), wddm ? 128 * MiB : 0);
@@ -70,26 +105,36 @@ SessionRoom session_room(const SessionRoomInputs& in) {
   return {true, room, need, minus(need, room), std::max<uint64_t>(1, plus(in.leased, room))};
 }
 GpuHeld held_of(const flyx_memory_info& m) {
-  auto used = minus(m.total, m.free), own = plus(m.weights, m.workspace);
-  return {minus(used, own), minus(used, m.process ? m.process : own), minus(m.process, own), m.process != 0};
+  const auto used = minus(m.total, m.free), own = plus(m.weights, m.workspace);
+  const bool known = m.process && own <= m.process && m.process <= used;
+  return {m.total, minus(used, known ? m.process : own), known ? m.process - own : 0, known};
 }
 bool closable(const GpuHeld& h) {
-  return h.others >= (h.runtime_known ? 256 : 1024) * MiB;
+  return h.others >= (h.runtime_known ? interfaces::kClosableOthersKnownBytes : interfaces::kClosableOthersUnknownBytes);
 }
 std::string held_note(const GpuHeld& h) {
-  if (!h.total) return {};
+  if (!h.total || !h.others) return {};
   return std::to_string(h.others / MiB) +
          (h.runtime_known ? " MiB used by other processes" : " MiB used by runtime and other processes");
 }
-int copy_words(int dim, int bits) {
-  if (dim <= 0 || dim > 256 || bits < 2 || bits > 4) return 0;
-  return bits == 3 ? (dim == 256 ? 26 : (dim + 7) / 8) : (dim * bits + 31) / 32;
+int copy_words(int head_dim, int bits) {
+  if (bits < 2 || bits > 4 || head_dim <= 0) return 0;
+  const int per = 16 / bits;
+  auto words = [per](int pairs, int lanes) {
+    const int own = pairs / per, left = pairs - own * per;
+    const int share = left ? per / left : 1;
+    return lanes * own + (left ? (lanes + share - 1) / share : 0);
+  };
+  return std::max(words(head_dim / 8, 4), words(head_dim / 16, 8));
 }
+
 uint64_t copy_position_bytes(const flyx_model_desc& m, int bits) {
+  if (bits < 2 || bits > 4) return 0;
   for (int i = 0; i < m.n_states; ++i) {
     const auto& s = m.states[i];
-    auto words = copy_words(s.head_dim, bits);
-    if (s.kind == FLYX_STATE_KV && !s.window && words) return uint64_t(s.n_kv) * 8 * (1 + words);
+    if (s.kind == FLYX_STATE_KV && s.n_kv > 0 && s.head_dim > 0 &&
+        kv_storage::tier_candidate(s.layers, s.draft, s.window, false, s.head_dim))
+      return uint64_t(s.n_kv) * 8 * (1 + copy_words(s.head_dim, bits));
   }
   return 0;
 }
@@ -114,88 +159,231 @@ Limits compute_prefill_budgets(const MemorySnapshot& s) {
 uint64_t synced_steady_decode_device_bytes(uint64_t frozen, uint64_t post) {
   return post ? post : frozen;
 }
-uint64_t sample_exec_working_set(const Mem& m) {
-  return m.process_file;
-}
-uint64_t physical_host_floor(const Mem& m, const HostKeepProfile& p) {
-  return plus(m.watermark_headroom ? m.watermark_headroom : m.min_free / 4,
-              p.exec_working_set ? p.exec_working_set : sample_exec_working_set(m));
-}
-uint64_t host_keep(const Mem& m, const HostKeepProfile& p) {
-  return plus(physical_host_floor(m, p), p.has_measurement ? p.measured_extra : p.load_runtime_growth);
-}
-uint64_t host_pinnable_available(const Mem& m, const HostKeepProfile& p) {
-  auto hardware = minus(machine(m), m.cma_free);
-  if (!m.cgroup_limited()) return hardware;
-  auto headroom = m.cgroup_pinnable_available;
-  if (headroom == UINT64_MAX)
-    headroom = plus(m.cgroup_available, p.cgroup_kernel_accounted ? m.cgroup_kernel_reclaimable : 0);
-  return std::min(hardware, headroom);
-}
-uint64_t host_room_for(const Mem& m, uint64_t reserved, int64_t reserve, const HostKeepProfile& p, bool pin) {
-  auto room = pin ? host_pinnable_available(m, p) : std::min(minus(machine(m), m.cma_free), m.cgroup_available);
-  room = minus(minus(room, reserved), reserve < 0 ? host_keep(m, p) : uint64_t(reserve));
-  return pin ? scaled(room, p.pin_overhead_ppm) : room;
-}
-HostBudget kv_host_budget(const Mem& m, int64_t limit, uint64_t used, int64_t reserve, const HostKeepProfile& p) {
-  if (!limit) {
-    auto b = host_room_for(m, used, reserve, p, false);
-    return {b, b};
+uint64_t sample_exec_working_set(const Mem& before_model) {
+  uint64_t ws = fallback_exec_working_set(before_model);
+  if (before_model.cgroup_v2 && before_model.cgroup_file_mapped > before_model.cgroup_shmem) {
+    ws = std::max(ws, before_model.cgroup_file_mapped - before_model.cgroup_shmem);
   }
-  auto cap = limit < 0 ? UINT64_MAX : uint64_t(limit);
-  auto total = std::min(cap, host_room_for(m, used, reserve, p));
-  return {total, std::min(total, host_room_for(m, used, reserve, p, false))};
+  return ws;
 }
-uint64_t ple_host_room(const Mem& m, uint64_t used, int64_t reserve, const HostKeepProfile& p) {
-  return host_room_for(m, used, reserve, p, false);
+
+uint64_t physical_host_floor(const Mem& mem, const HostKeepProfile& profile) {
+  const uint64_t watermark = mem.watermark_headroom > 0 ? mem.watermark_headroom : (mem.min_free / 4);
+  const uint64_t exec_ws = profile.exec_working_set > 0 ? profile.exec_working_set : fallback_exec_working_set(mem);
+  return plus(watermark, exec_ws);
 }
+
+uint64_t host_keep(const Mem& mem, const HostKeepProfile& profile) {
+  const uint64_t growth = profile.has_measurement ? profile.measured_extra : profile.load_runtime_growth;
+  return plus(physical_host_floor(mem, profile), growth);
+}
+
+uint64_t host_pinnable_available(const Mem& mem, const HostKeepProfile& profile) {
+  const uint64_t machine_raw = mem.host_available > 0 ? mem.host_available : mem.available;
+  const uint64_t machine_pinnable = minus(machine_raw, mem.cma_free);
+  if (!mem.cgroup_limited()) return machine_pinnable;
+  uint64_t cg_avail = mem.cgroup_available;
+  if (mem.cgroup_v2) {
+    if (mem.cgroup_pinnable_available != UINT64_MAX) {
+      if (profile.cgroup_kernel_accounted || mem.cgroup_kernel > 0)
+        cg_avail = mem.cgroup_pinnable_available;
+      else
+        cg_avail = std::max(cg_avail, mem.cgroup_pinnable_available);
+    } else if (profile.cgroup_kernel_accounted || mem.cgroup_kernel > 0 || mem.cgroup_kernel_reclaimable > 0) {
+      if (mem.cgroup_kernel_reclaimable > 0) {
+        cg_avail = minus(mem.cgroup_limit, cgroup_non_file(mem));
+      } else {
+        const uint64_t cg_non_file_avail = mem.cgroup_non_file_available != UINT64_MAX
+                                               ? mem.cgroup_non_file_available
+                                               : minus(mem.cgroup_limit, cgroup_non_file(mem));
+        cg_avail = std::min(cg_avail, cg_non_file_avail);
+      }
+    }
+  }
+  return std::min(machine_pinnable, cg_avail);
+}
+
+uint64_t host_room_for(const Mem& mem, uint64_t reserved, int64_t ram_reserve,
+                       const HostKeepProfile& profile, bool for_pinned) {
+  if (mem.total == 0) return 0;
+  const uint64_t avail = for_pinned ? host_pinnable_available(mem, profile) : mem.available;
+  const uint64_t keep = ram_reserve >= 0 ? uint64_t(ram_reserve) : host_keep(mem, profile);
+  uint64_t spare = minus(avail, keep);
+  spare = minus(spare, reserved);
+  if (for_pinned && ram_reserve < 0 && profile.pin_overhead_ppm > 0) {
+    const uint64_t ppm = std::min(profile.pin_overhead_ppm, kMaxPinOverheadPpm);
+    spare = scale_down(spare, kOneMillion, kOneMillion + ppm);
+  }
+  return spare;
+}
+
+HostBudget kv_host_budget(const Mem& mem, int64_t kv_ram, uint64_t reserved, int64_t ram_reserve,
+                          const HostKeepProfile& profile) {
+  if (kv_ram > 0) return {uint64_t(kv_ram), uint64_t(kv_ram)};
+  const uint64_t pinned = host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/true);
+  const uint64_t pageable = std::min(pinned, host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/false));
+  return {kv_ram == 0 ? pageable : pinned, pageable};
+}
+
+uint64_t ple_host_room(const Mem& mem, uint64_t reserved, int64_t ram_reserve,
+                       const HostKeepProfile& profile) {
+  return kv_host_budget(mem, -1, reserved, ram_reserve, profile).pageable;
+}
+
 uint64_t host_room_after_switch(Mem m, uint64_t freed, uint64_t used, int64_t reserve, const HostKeepProfile& p) {
   m.host_available = std::min(m.host_total, plus(m.host_available, freed));
   m.available = std::min(m.total, plus(m.available, freed));
-  m.cgroup_available = std::min(m.cgroup_limit, plus(m.cgroup_available, freed));
+  if (m.cgroup_limited()) {
+    auto release = [&](uint64_t& room) {
+      if (room != UINT64_MAX) room = std::min(m.cgroup_limit, plus(room, freed));
+    };
+    release(m.cgroup_available);
+    release(m.cgroup_non_file_available);
+    release(m.cgroup_pinnable_available);
+    m.cgroup_current = minus(m.cgroup_current, freed);
+    m.cgroup_anon = minus(m.cgroup_anon, freed);
+  }
   return ple_host_room(m, used, reserve, p);
 }
-bool observe_open(HostKeepProfile* p, const Mem& a, const Mem& b, uint64_t pin, uint64_t pageable) {
-  auto delta = minus(proc(b), proc(a)), kernel = plus(minus(b.cgroup_kernel, a.cgroup_kernel),
-                                                      minus(a.cgroup_kernel_reclaimable, b.cgroup_kernel_reclaimable));
-  bool mapped = pin && b.cgroup_v2 && (kernel >= pin / 2 || minus(b.cgroup_current, a.cgroup_current) >= pin / 2);
-  p->attempt_open_growth = minus(delta, plus(pageable, !mapped && delta >= pin / 2 ? pin : 0));
-  p->load_runtime_growth = p->attempt_open_growth;
-  if (pin && mapped) {
-    auto loss = minus(machine(a), machine(b));
-    auto extra = minus(loss, plus(plus(pin, pageable), p->attempt_open_growth));
-    p->pin_overhead_ppm = std::max(p->pin_overhead_ppm, uint64_t(std::min(500000., 1.e6 * extra / pin)));
+bool observe_open(HostKeepProfile* profile, const Mem& before_open, const Mem& after_open,
+                  uint64_t offloaded_pinned_bytes, uint64_t offloaded_pageable_bytes) {
+  if (!profile) return false;
+  bool persisted_changed = false;
+  if (after_open.cgroup_v2 && offloaded_pinned_bytes >= kKernelDetectMinBytes) {
+    const uint64_t dk = minus(cgroup_live_kernel(after_open), cgroup_live_kernel(before_open));
+    const uint64_t cg_held_delta = minus(cgroup_non_file(after_open), cgroup_non_file(before_open));
+    const uint64_t cg_anon_shmem_delta = plus(minus(after_open.cgroup_anon, before_open.cgroup_anon),
+                                                 minus(after_open.cgroup_shmem, before_open.cgroup_shmem));
+    const uint64_t d_unattributed_held = minus(cg_held_delta, cg_anon_shmem_delta);
+    const uint64_t threshold = std::min<uint64_t>(offloaded_pinned_bytes / 2, 64ull << 20);
+    if (std::max(dk, d_unattributed_held) >= threshold && !profile->cgroup_kernel_accounted) {
+      profile->cgroup_kernel_accounted = true;
+      persisted_changed = true;
+    }
   }
-  bool change = mapped && !p->cgroup_kernel_accounted;
-  p->cgroup_kernel_accounted |= mapped;
-  return change;
+  const uint64_t anon_delta = minus(after_open.process_anon, before_open.process_anon);
+  const uint64_t shmem_delta = minus(after_open.process_shmem, before_open.process_shmem);
+  const uint64_t proc_delta = plus(anon_delta, shmem_delta);
+  const bool proc_includes_pinned = offloaded_pinned_bytes > 0 && proc_delta >= offloaded_pinned_bytes / 2;
+  const uint64_t planned_open_in_proc =
+      plus(offloaded_pageable_bytes, proc_includes_pinned ? offloaded_pinned_bytes : 0);
+  const uint64_t open_runtime = minus(proc_delta, planned_open_in_proc);
+  profile->attempt_open_growth = open_runtime;
+  profile->attempt_lower_growth = 0;
+  profile->load_runtime_growth = std::max(profile->load_runtime_growth, open_runtime);
+
+  if (offloaded_pinned_bytes >= kOverheadMinBytes && before_open.host_available > 0 && after_open.host_available > 0) {
+    const uint64_t avail_drop = minus(before_open.host_available, after_open.host_available);
+    const uint64_t accounted = plus(plus(offloaded_pinned_bytes, offloaded_pageable_bytes), open_runtime);
+    const uint64_t ppm = measure_pin_ppm(avail_drop, accounted, offloaded_pinned_bytes);
+    if (ppm > profile->pin_overhead_ppm) {
+      if (ppm - profile->pin_overhead_ppm >= kPersistPpmDelta || !profile->has_measurement) persisted_changed = true;
+      profile->pin_overhead_ppm = ppm;
+    }
+  }
+  return persisted_changed;
 }
-void observe_lower(HostKeepProfile* p, const Mem& a, const Mem& b) {
-  p->attempt_lower_growth = minus(proc(b), proc(a));
-  p->load_runtime_growth = plus(p->attempt_open_growth, p->attempt_lower_growth);
+
+void observe_lower(HostKeepProfile* profile, const Mem& before_lower, const Mem& after_lower) {
+  if (!profile) return;
+  const uint64_t proc_growth = plus(minus(after_lower.process_anon, before_lower.process_anon),
+                                       minus(after_lower.process_shmem, before_lower.process_shmem));
+  uint64_t cg_growth = 0;
+  if (after_lower.cgroup_v2) cg_growth = minus(cgroup_non_file(after_lower), cgroup_non_file(before_lower));
+  const uint64_t growth = std::max(proc_growth, cg_growth);
+  profile->attempt_lower_growth = std::max(profile->attempt_lower_growth, growth);
+  profile->load_runtime_growth =
+      std::max(profile->load_runtime_growth, plus(profile->attempt_open_growth, profile->attempt_lower_growth));
 }
-bool observe_first_session(HostKeepProfile* p, const Mem& a, const Mem& b, uint64_t total, uint64_t mapped, bool heal,
-                           uint64_t floor, uint64_t ppm, SessionObservation* obs) {
-  if (!total) return false;
-  auto delta = minus(proc(b), proc(a)), dk = minus(b.cgroup_kernel, a.cgroup_kernel);
-  auto dc = minus(b.cgroup_current, a.cgroup_current);
-  auto ordinary = minus(total, mapped);
-  auto charge = (delta >= mapped / 2 && dk < mapped / 2) || minus(b.process_shmem, a.process_shmem) >= mapped / 2
-                    ? total
-                    : ordinary;
-  auto extra = minus(delta, charge);
-  bool counted = b.cgroup_v2 && mapped && (dk >= mapped / 2 || dc >= mapped / 2);
-  auto overhead = minus(minus(machine(a), machine(b)), plus(total, extra));
-  auto ratio = uint64_t(std::min(500000., 1e6 * overhead / total));
-  if (obs) *obs = {extra, ratio, counted};
-  auto prev = *p;
-  p->has_measurement = true;
-  p->measured_extra = std::max(extra, heal ? floor : p->measured_extra);
-  p->pin_overhead_ppm = std::max(ratio, heal ? ppm : p->pin_overhead_ppm);
-  if (counted || (heal && mapped && a.cgroup_kernel < mapped / 2)) p->cgroup_kernel_accounted = counted;
-  return !prev.has_measurement || prev.measured_extra != p->measured_extra ||
-         prev.pin_overhead_ppm != p->pin_overhead_ppm || prev.cgroup_kernel_accounted != p->cgroup_kernel_accounted;
+
+bool observe_first_session(HostKeepProfile* profile, const Mem& before_alloc,
+                           const Mem& after_peak, uint64_t planned_host_bytes,
+                           uint64_t planned_mapped_bytes, bool allow_decrease, uint64_t floor_extra,
+                           uint64_t floor_ppm, SessionObservation* obs_out) {
+  if (!profile || planned_host_bytes == 0) return false;
+  bool changed = false;
+
+  const uint64_t mapped = std::min(planned_mapped_bytes, planned_host_bytes);
+  const uint64_t cg_held_delta =
+      after_peak.cgroup_v2 ? minus(cgroup_non_file(after_peak), cgroup_non_file(before_alloc)) : 0;
+  const uint64_t cg_anon_shmem_delta =
+      after_peak.cgroup_v2 ? plus(minus(after_peak.cgroup_anon, before_alloc.cgroup_anon),
+                                     minus(after_peak.cgroup_shmem, before_alloc.cgroup_shmem))
+                           : 0;
+  if (after_peak.cgroup_v2 && mapped >= kKernelDetectMinBytes) {
+    const uint64_t dk = minus(cgroup_live_kernel(after_peak), cgroup_live_kernel(before_alloc));
+    const uint64_t d_unattributed_held = minus(cg_held_delta, cg_anon_shmem_delta);
+    const uint64_t threshold = std::min<uint64_t>(mapped / 2, 64ull << 20);
+    if (std::max(dk, d_unattributed_held) >= threshold) {
+      if (!profile->cgroup_kernel_accounted) {
+        profile->cgroup_kernel_accounted = true;
+        changed = true;
+      }
+    } else if (allow_decrease && profile->cgroup_kernel_accounted && before_alloc.cgroup_kernel < mapped / 2) {
+      profile->cgroup_kernel_accounted = false;
+      changed = true;
+    }
+  }
+
+  const uint64_t planned_in_proc = minus(planned_host_bytes, mapped);
+  const uint64_t p_anon = minus(after_peak.process_anon, before_alloc.process_anon);
+  const uint64_t p_shmem = minus(after_peak.process_shmem, before_alloc.process_shmem);
+  const uint64_t p_delta = plus(p_anon, p_shmem);
+  const bool proc_includes_mapped = mapped > 0 && p_delta >= mapped / 2;
+  const uint64_t planned_for_proc = proc_includes_mapped ? planned_host_bytes : planned_in_proc;
+  uint64_t ov = minus(p_delta, planned_for_proc);
+  uint64_t accounted_delta = plus(planned_host_bytes, ov);
+  if (after_peak.cgroup_v2) {
+    const uint64_t planned_in_cg = profile->cgroup_kernel_accounted ? planned_host_bytes : planned_in_proc;
+    const uint64_t cg_ov = minus(cg_held_delta, planned_in_cg);
+    if (cg_ov > ov) {
+      ov = cg_ov;
+      accounted_delta = profile->cgroup_kernel_accounted ? cg_held_delta : plus(planned_host_bytes, ov);
+    }
+  }
+  const uint64_t extra = std::max(ov, floor_extra);
+
+  const uint64_t sane_cap =
+      effective_extra_cap(before_alloc.host_total > 0 ? before_alloc.host_total / 2 : 0);
+  if (extra > sane_cap) return false;
+
+  if (obs_out) {
+    obs_out->extra = extra;
+    obs_out->pin_overhead_ppm = 0;
+    obs_out->pin_overhead_measured = false;
+  }
+
+  if (planned_host_bytes >= kOverheadMinBytes && before_alloc.host_available > 0 && after_peak.host_available > 0) {
+    const uint64_t avail_drop = minus(before_alloc.host_available, after_peak.host_available);
+    const uint64_t ppm = std::min(std::max(measure_pin_ppm(avail_drop, accounted_delta, planned_host_bytes), floor_ppm),
+                                  kMaxPinOverheadPpm);
+    if (obs_out) {
+      obs_out->pin_overhead_ppm = ppm;
+      obs_out->pin_overhead_measured = true;
+    }
+    if (ppm > profile->pin_overhead_ppm) {
+      if (ppm - profile->pin_overhead_ppm >= kPersistPpmDelta) changed = true;
+      profile->pin_overhead_ppm = ppm;
+    } else if (allow_decrease && profile->pin_overhead_ppm > ppm) {
+      if (profile->pin_overhead_ppm - ppm >= kPersistPpmDelta) changed = true;
+      profile->pin_overhead_ppm = ppm;
+    }
+  }
+
+  if (!profile->has_measurement) {
+    profile->has_measurement = true;
+    profile->measured_extra = extra;
+    changed = true;
+  } else if (extra > profile->measured_extra) {
+    if (extra - profile->measured_extra >= kPersistExtraDelta) changed = true;
+    profile->measured_extra = extra;
+  } else if (allow_decrease && profile->measured_extra > extra) {
+    if (profile->measured_extra - extra >= kPersistExtraDelta) changed = true;
+    profile->measured_extra = extra;
+  }
+  return changed;
 }
+
 std::string host_keep_key(const std::string& os, const std::string& driver, const std::string& backend,
                           const std::string& build, const std::string& gpu, const Mem& m) {
   return "v2|" + os + "|" + driver + "|" + backend + "|" + build + "|" + gpu + "|" + std::to_string(m.host_total) +
@@ -221,7 +409,7 @@ std::string record(const std::string& key, const HostKeepProfile& p) {
          "\ncgroup_kernel_accounted=" + std::to_string(p.cgroup_kernel_accounted) + "\n";
 }
 bool allowed(const HostKeepProfile& p, uint64_t max) {
-  return (!max || p.measured_extra <= max) && p.pin_overhead_ppm <= 500000;
+  return p.measured_extra <= effective_extra_cap(max) && p.pin_overhead_ppm <= kMaxPinOverheadPpm;
 }
 }  // namespace
 bool write_host_keep(const std::string& dir, const std::string& key, const HostKeepProfile& p, uint64_t max) {

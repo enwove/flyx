@@ -492,6 +492,7 @@ struct DenseChoiceRequest {
   int decode_sessions = 1;
 
   double base_serial_ms = 0.0;
+  std::optional<double> batch_base_ms;
   bool streaming_allowed = false;
   bool arena_held = false;
 

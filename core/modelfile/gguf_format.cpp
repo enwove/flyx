@@ -325,14 +325,16 @@ int byte_token_value(std::string_view s) {
 // (SentencePiece's BPE: tokens as text with spaces written U+2581, the bytes as tokens <0x00>..<0xFF>; llama.cpp's
 // converter for Gemma 4 writes it, with add_bos_token.  A raw prompt takes transformers' tokens all the same, which
 // begin with no <bos> (the chat template writes it): the model's .flyx and GGUF files give it the same tokens).
+// A gpt2 file's add_bos_token is its tokenizer's post-processor (Muse Glimmer's TemplateProcessing puts
+// <|begin_of_text|> before every text): a raw prompt begins with the bos token, the .flyx file's prefix_ids.
 void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* out) {
   const std::string model = meta.value("tokenizer.ggml.model", "");
   const bool metaspace = model == "gemma4";
   if (model != "gpt2" && !metaspace) invalid("unsupported GGUF tokenizer model (need gpt2 or gemma4 BPE)");
-  for (const char* key : {"tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token",
-                          "tokenizer.ggml.add_prefix_space", "tokenizer.ggml.clean_spaces"})
-    if (meta.value(key, false) && !(metaspace && std::string_view(key) == "tokenizer.ggml.add_bos_token"))
-      invalid(std::string("unsupported GGUF tokenizer option ") + key);
+  for (const char* key :
+       {"tokenizer.ggml.add_eos_token", "tokenizer.ggml.add_prefix_space", "tokenizer.ggml.clean_spaces"})
+    if (meta.value(key, false)) invalid(std::string("unsupported GGUF tokenizer option ") + key);
+  const bool bos_prefix = !metaspace && meta.value("tokenizer.ggml.add_bos_token", false);
   if (!raw.seen_tokens || !raw.seen_types || !raw.seen_merges)
     invalid("GGUF tokenizer without tokens, token types or merges");
   if (!raw.has_tokens || raw.tokens.empty() || !raw.has_types || raw.types.size() != raw.tokens.size())
@@ -598,7 +600,10 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
     const std::string k = kind;
     if (k != "bos") stop(id);
     if (k == "bos" || k == "eos") out->header["chat"][k + "_token"] = std::string(raw.tokens[size_t(id)]);
+    if (k == "bos" && bos_prefix) out->header["tokenizer"]["prefix_ids"] = json::array({id});
   }
+  if (bos_prefix && !meta.contains("tokenizer.ggml.bos_token_id"))
+    invalid("GGUF tokenizer with add_bos_token but no bos_token_id");
   if (eos.empty()) invalid("GGUF has no end-of-sequence token");
   out->header["generation"] = {{"eos_ids", eos}};
   if (meta.contains("tokenizer.chat_template") && meta.at("tokenizer.chat_template").is_string())
@@ -728,21 +733,30 @@ void append_shard_tensors(const uint8_t* data, size_t size, const ShardHeader& h
     flyx_tensor_view v{};
     const uint32_t rank = r.read<uint32_t>();
     if (rank < 1 || rank > 4) invalid("unsupported GGUF tensor rank: " + name);
-    v.ndim = int32_t(rank);
+    uint64_t dims[4] = {};
     size_t n = 1;
     for (uint32_t d = 0; d < rank; ++d) {  // GGUF lists the fastest dimension first
       const uint64_t dim = r.read<uint64_t>();
       if (!dim || dim > INT_MAX || dim > std::numeric_limits<size_t>::max() / n)
         invalid("invalid GGUF tensor dimension: " + name);
-      v.shape[rank - d - 1] = int64_t(dim);
+      dims[d] = dim;
       n *= size_t(dim);
     }
+    // Some GGUF writers serialize all 4 ggml_tensor::ne[] slots with trailing 1s (e.g. 1D/2D weights as
+    // [d0, 1, 1, 1] or [d0, d1, 1, 1]); unwrap trailing 1s only on 4-dim padded headers so genuine rank-2/3
+    // leading-1 shapes (e.g. [1, H] or [1, r, in]) keep their rank.
+    uint32_t eff_rank = rank;
+    if (rank == 4) {
+      while (eff_rank > 1 && dims[eff_rank - 1] == 1) --eff_rank;
+    }
+    v.ndim = int32_t(eff_rank);
+    for (uint32_t d = 0; d < eff_rank; ++d) v.shape[eff_rank - d - 1] = int64_t(dims[d]);
     const uint32_t type = r.read<uint32_t>();
     v.dtype = dtype_of(type);
     if (v.dtype < 0) invalid(name + ": GGUF tensor type " + std::to_string(type) + " is not one this build reads");
     const size_t per = size_t(flyx_block_values(v.dtype));
     if (per) {  // a row is a whole number of blocks
-      if (size_t(v.shape[rank - 1]) % per) invalid("GGUF tensor rows are not whole blocks: " + name);
+      if (size_t(v.shape[eff_rank - 1]) % per) invalid("GGUF tensor rows are not whole blocks: " + name);
       const size_t blocks = n / per;
       const size_t bb = size_t(flyx_block_bytes(v.dtype));
       if (blocks > std::numeric_limits<size_t>::max() / bb) invalid("GGUF tensor byte size overflows: " + name);
