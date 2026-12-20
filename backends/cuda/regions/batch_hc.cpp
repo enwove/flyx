@@ -184,6 +184,7 @@ bool hc_model(const flyx_bmodel* m) {
 
 }  // namespace
 
-const SharedStack kHcStack = {hc_model, hc_round_target, hc_takes, nullptr, nullptr, hc_drafts, hc_draft, hc_context};
+const SharedStack kHcStack = {hc_model,  hc_round_target, hc_takes,   nullptr, nullptr,
+                              hc_drafts, hc_draft,        hc_context, true};
 
 }  // namespace flyx::cuda

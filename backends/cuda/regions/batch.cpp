@@ -18,7 +18,7 @@ namespace flyx::cuda {
 void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<void(size_t, cudaStream_t)>& each) {
   BatchRounds& B = *bp.seq[0].s->m->batch;
   const cudaStream_t st = bp.v.L.st;
-  if (!beside || n < 2 || size_t(B.seq_abreast) + 1 < n) {
+  if (!beside || n < 2 || !(B.stack && B.stack->abreast)) {
     for (size_t j = 0; j < n; ++j) each(j, st);
     return;
   }

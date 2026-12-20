@@ -4216,9 +4216,6 @@ void alloc_batch(flyx_bmodel* m) {
   }
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);
-  // A stack of hyper-connections: its sequences' own launches abreast (regions/batch_hc.cpp), on streams made as its
-  // rounds of several sequences come.
-  if (B->stack == &kHcStack) B->seq_abreast = FLYX_MAX_ROWS - 1;
   CK(create_event_flags(&B->done, cudaEventDisableTiming));
   m->batch = std::move(B);
 }

@@ -269,6 +269,8 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 //     call of run_batch than its drafting, and that call sees nothing of the drafting but what it left).
 //   context: the stack's drafter's context node, `at` nodes past the plans' targets' first, for the round's
 //     sequences (false for any other node).
+//   abreast: the sequences' launches on their own state side by side, each past the first on a stream of its own
+//     (regions/batch.cpp abreast, where its caller asks it); false: one after the other on the round's stream.
 // Ahead of every node of the plans' target that a call of run_batch runs (a whole round's, or those of the call's
 // part of a round that runs in parts: BatchPart), whichever the stack, the call runs forward_nodes' steps ahead of a
 // round's node, but for its audits, on the stack's pass of every row (SharedRows::before: before_node); the
@@ -285,6 +287,7 @@ struct SharedStack {
   bool (*drafts)(SharedRows& sr, size_t i);
   void (*draft)(SharedRows& sr);
   bool (*context)(SharedRows& sr, const flyx_node& n, const Block* b, size_t at);
+  bool abreast;
 };
 // Whether a node is of the AttnRes bank or of the loop (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX): among the
 // rows' nodes (rows_node), and the relative-attention stack's (rel_takes).
@@ -423,8 +426,8 @@ void compact_path(const Pass& ps);
 // one's, on st), between a fork from the round's stream and a join back to it: the first one's on the round's stream,
 // each other's on a stream of its own, so that the round's graph runs them side by side.  They read and write
 // nothing of one another: each its rows of the round's buffers, its own state and its own scratch.  beside false, or
-// a model without those streams (BatchRounds::seq_abreast: the hyper-connection stack's models have them): one after
-// the other on the round's stream.  Every round's choice of tokens (choose_tokens) and the hyper-connection stack's
+// a model without a stack that launches so (SharedStack::abreast: the hyper-connection stack does): one after the
+// other on the round's stream.  Every round's choice of tokens (choose_tokens) and the hyper-connection stack's
 // launches of a sequence (gdn_seqs, attn_seqs, its drafts).
 void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<void(size_t, cudaStream_t)>& each);
 // own_node: node k of a round's sequence's plan (ps's) as the sequence's own round runs it, on its own buffers and

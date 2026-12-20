@@ -589,7 +589,7 @@ bool rel_one_launch(const BatchPass& bp) {
 
 }  // namespace
 
-const SharedStack kRelStack = {rel_model,  rel_round_target, rel_takes, rel_one_launch,
-                                rel_own,    rel_drafts,       rel_draft, rel_context};
+const SharedStack kRelStack = {rel_model,  rel_round_target, rel_takes,   rel_one_launch, rel_own,
+                               rel_drafts, rel_draft,        rel_context, false};
 
 }  // namespace flyx::cuda
