@@ -533,6 +533,8 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   added_bucket_off_.fill(0);
   added_has_first_.fill(0);
   added_single_first_ = -1;
+  for (auto& second : added_second_) second.fill(0);
+  added_one_byte_.fill(0);
   piece_cache_slots_.clear();
   piece_cache_mask_ = 0;
   piece_cache_count_ = 0;
@@ -613,9 +615,15 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   std::array<uint32_t, 256> bucket_cursor{};
   for (size_t b = 0; b < 256; ++b) bucket_cursor[b] = added_bucket_off_[b];
   for (uint32_t idx = 0; idx < static_cast<uint32_t>(added_.size()); ++idx) {
-    if (!added_[idx].content.empty()) {
-      const uint8_t b0 = static_cast<uint8_t>(added_[idx].content[0]);
-      added_by_first_[bucket_cursor[b0]++] = idx;
+    const std::string& c = added_[idx].content;
+    if (c.empty()) continue;
+    const uint8_t b0 = static_cast<uint8_t>(c[0]);
+    added_by_first_[bucket_cursor[b0]++] = idx;
+    if (c.size() == 1) {
+      added_one_byte_[b0] = 1;
+    } else {
+      const uint8_t b1 = static_cast<uint8_t>(c[1]);
+      added_second_[b0][b1 >> 6] |= uint64_t(1) << (b1 & 63);
     }
   }
   std::vector<int32_t> indexed_ids;
@@ -1351,6 +1359,15 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
     }
     const Added* hit = nullptr;
     const uint8_t b0 = static_cast<uint8_t>(text[i]);
+    // A match needs a one-byte token b0, or a longer one whose second byte is text[i + 1]: where neither is, the
+    // bucket would compare nothing equal (and written_by_template's cursor only follows the positions it is asked).
+    if (!added_one_byte_[b0]) {
+      const auto b1 = i + 1 < text.size() ? static_cast<uint8_t>(text[i + 1]) : uint8_t{0};
+      if (i + 1 == text.size() || ((added_second_[b0][b1 >> 6] >> (b1 & 63)) & 1) == 0) {
+        ++i;
+        continue;
+      }
+    }
     const uint32_t begin = added_bucket_off_[b0], end = added_bucket_off_[b0 + 1];
     for (uint32_t bi = begin; bi < end; ++bi) {  // longest first within this starting byte
       const Added& a = added_[added_by_first_[bi]];

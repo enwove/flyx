@@ -460,6 +460,29 @@ int main(int argc, char** argv) {
     }
   }
 
+  // Where an added token can begin (encode passes over a position by its byte and the next one): a one-byte added
+  // token, one that a longer one begins, one whose second byte is not ASCII; texts that end one or two bytes into an
+  // added token, and positions whose first byte begins one and whose second begins none.
+  {
+    Tokenizer tok;
+    ModelFile file;
+    // 256 a, 257 b, 258 ab; 259 ~, 260 ~b~, 261 <x>, 262 <xyz>, 263 <é>; the rest their bytes ('<' 60, 'x' 120).
+    check(write_sentencepiece(path, {"a", "b", "ab"}, {{256, 257, 258}},
+                              {"~", "~b~", "<x>", "<xyz>", "<\xC3\xA9>"}) &&
+              file.open(path, &err) && tok.load(file, &err),
+          "a vocabulary with added tokens of one byte and of non-ASCII second bytes loads: " + err);
+    using Ids = std::vector<int32_t>;
+    check(tok.encode("~") == Ids({259}), "a one-byte added token, the whole text");
+    check(tok.encode("a~a~") == Ids({256, 259, 256, 259}), "a one-byte added token, last in the text");
+    check(tok.encode("a~b~b") == Ids({256, 260, 257}), "the longer of two added tokens that begin alike");
+    check(tok.encode("ab<") == Ids({258, 60}), "a '<' that ends the text");
+    check(tok.encode("ab<x") == Ids({258, 60, 120}), "an added token's first two bytes, the end of the text");
+    check(tok.encode("<<x>") == Ids({60, 261}), "a '<' no added token's second byte follows, then an added token");
+    check(tok.encode("<y<xy") == Ids({60, 121, 60, 120, 121}), "first bytes of added tokens followed by none");
+    check(tok.encode("<\xC3\xA9><\xC3\xA8") == Ids({263, 60, 0xC3, 0xA8}),
+          "an added token whose second byte is not ASCII, and its first two bytes before another");
+  }
+
   std::printf("merge: %d texts against the rule\n", texts);
   return flyx::test::finish("merge_test");
 }
