@@ -401,7 +401,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
   bool exhaustive = exact;
   std::vector<double> wait;
   uint64_t spill = 0;
-  auto trial = [&](WalkPlan wp, bool measure = false) {
+  auto trial = [&](WalkPlan wp, bool measure = false, uint64_t fragment = 0) {
     deficit = last_held = 0;
     if (!budget.take()) return false;
     if (in.single_copy_experts)
@@ -647,6 +647,18 @@ PlacementResult choose_placement(const PlacementInput& in) try {
         priced.error += " including pageable expert groups";
       return fail(priced.fail_kind, priced.error);
     }
+    // A staging ring and the resident pool round separately. Measure
+    // the remaining whole granules on the actual walk before accepting
+    // optional promotions over an already feasible layout.
+    if (fragment && cap && best.ok) {
+      const auto unit = std::max<uint64_t>(1, opts.held_granule_bytes);
+      const auto need = walk_device_need(walked);
+      const auto free = cap - std::min(need, cap);
+      if (free - free % unit < fragment) {
+        deficit = fragment - (free - free % unit);
+        return false;
+      }
+    }
     t.valid = true;
     t.pass_ms = priced.pass_ms;
     t.ttft_ms = t.pass_ms + priced.home_ms();
@@ -858,10 +870,9 @@ PlacementResult choose_placement(const PlacementInput& in) try {
       const auto* live = req && !in.access.rows && in.price_move_in && !try_all
                              ? req->state.active_weights.get()
                              : nullptr;
-      const uint64_t granule = std::max<uint64_t>(opts.held_granule_bytes, 1);
       while (room && !budget.exhausted) {
         auto partial = base;
-        uint64_t used = 0;
+        uint64_t used = 0, fragment = 0;
         size_t placed = 0;
         auto spare = in.decode_held_peak_bytes ? in.decode_held_peak_bytes - std::min(last_held, in.decode_held_peak_bytes) : room;
         auto relief = in.fixed_host_pageable.empty() ? spill : 0;
@@ -871,11 +882,8 @@ PlacementResult choose_placement(const PlacementInput& in) try {
         for (int id : order)
           if (sizes[id] <= room - used) {
             if (live && !live->resident.empty() && m.objects[id].kind == ObjectKind::expert_group &&
-                !live->resident.contains(object_key_of(m.objects[id]))) {
-              // Only whole free granules can raise the allocator's ceiling.
-              const uint64_t left = room - used - sizes[id];
-              if (left - left % granule < sizes[id]) continue;
-            }
+                !live->resident.contains(object_key_of(m.objects[id])))
+              fragment = std::max(fragment, sizes[id]);
             if (!req && floor_fits) {
               if (priority[id] < -1e-9) continue;
               if (priority[id] < 1e-9 && !in.price_move_in &&
@@ -887,7 +895,7 @@ PlacementResult choose_placement(const PlacementInput& in) try {
             ++placed;
           }
         if (placed == candidates.size() && req && !req->work.force_host_compute) break;
-        if (!used || trial(std::move(partial)) || !deficit) break;
+        if (!used || trial(std::move(partial), false, fragment) || !deficit) break;
         room = used - std::min(used, deficit);
       }
     }
