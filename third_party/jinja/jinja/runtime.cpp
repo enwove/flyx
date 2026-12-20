@@ -871,6 +871,10 @@ value member_expression::execute_impl(context & ctx) const {
                 }
             } else { // value_string
                 auto str = object->as_string().str();
+                // flyx: from the end for a negative index, as for an array (upstream: undefined)
+                if (index < 0) {
+                    index += static_cast<int64_t>(str.size());
+                }
                 if (index >= 0 && index < static_cast<int64_t>(str.size())) {
                     val = mk_val<value_string>(std::string(1, str[index]));
                 }

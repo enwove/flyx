@@ -62,5 +62,13 @@ int main() {
   renders("  \n  {% if true %}b{% endif %}", "  \nb");
   renders("a{{ 'b' }}", "ab");
 
+  // A negative index counts from a string's end, as it does a list's.
+  renders("{{ 'abc'[-1] }}", "c");
+  renders("{{ 'abc'[-3] }}", "a");
+  renders("{{ 'abc'[-4] }}", "");
+  renders("{{ 'abc'[3] }}", "");
+  renders("{% set s = 'abc' %}{% if s[-1] == 'c' %}yes{% else %}no{% endif %}", "yes");
+  renders("{{ [1, 2, 3][-1] }}", "3");
+
   return flyx::test::finish("jinja_local_changes_test");
 }

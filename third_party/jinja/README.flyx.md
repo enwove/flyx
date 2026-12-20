@@ -74,6 +74,12 @@ nlohmann/json is ours (`third_party/nlohmann`). Differences from upstream:
   opening with a newline before a tag its newline (Jinja2 keeps all three).
   `tests/third_party/jinja/local_changes_test.cpp`.  Marked `flyx:` in the
   source; a candidate to send upstream.
+* `jinja/runtime.cpp`: a negative index into a string counts from its end
+  (`content[-1]`), as one into a list does; upstream gave undefined, so
+  `{% if s[-1] == '\n' %}` was never true.  Strings still index bytes, as
+  everywhere in the engine (Python indexes code points).
+  `tests/third_party/jinja/local_changes_test.cpp`.  Marked `flyx:` in the
+  source; a candidate to send upstream.
 
 Everything else is byte-for-byte upstream.
 
