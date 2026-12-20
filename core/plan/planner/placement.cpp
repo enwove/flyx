@@ -236,7 +236,8 @@ PlacementResult choose_placement(const PlacementInput& in) try {
                            : o.prior_heat;
         if (share > 0 || (req && req->expert_heat && req->expert_heat->has_signal(o.owner.index))) rank *= 1. - std::pow(std::max(0., 1. - share), rows);
       }
-      if (o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::drafter_weights) {
+      const bool indirect = o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::drafter_weights;
+      if (indirect) {
         rank = 0;
         for (auto t : h.visits)
           for (auto& u : m.steps[t].uses)
@@ -244,15 +245,17 @@ PlacementResult choose_placement(const PlacementInput& in) try {
               rank += double(u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes) / std::max(1., double(o.bytes));
       } else if (h.first_use() == 0 && !mapped_weights)
         rank += 1.;
+      const bool sparse_read = indirect && rank < 1.;
       if (req && req->state.prev_decode_resident_keys.contains(object_key_of(o)))
         rank += 1. / req->amortization.expert_swap_rounds;
       priority[id] = rank;
       const bool streamable = o.kind == ObjectKind::dense_weights;
       const bool pageable = flag(in.fixed_host_pageable, id);
-      const bool mapped = mapped_weights && in.access.maps(o.kind) && (!pageable || in.access.stages(o.kind)) &&
+      const bool mapped = (mapped_weights || sparse_read) && in.access.maps(o.kind) &&
+                          (!pageable || in.access.stages(o.kind)) &&
                           !(force_stream && streamable);
       base.keep[id] = mapped ? Keep::host_read : in.access.streams(o.kind) ? Keep::streamed : Keep::resident;
-      if (mapped_weights && o.kind != ObjectKind::expert_group && o.kind != ObjectKind::drafter_weights)
+      if (mapped_weights && o.kind != ObjectKind::expert_group && !indirect)
         priority[id] += double(m.steps.size());
       if (req && req->state.weights_on_disk) {
         base.host_file_backed.resize(n);
@@ -730,20 +733,29 @@ PlacementResult choose_placement(const PlacementInput& in) try {
         }
         continue;
       }
-      // Preserve live placements as candidates. The two extremes alone
-      // would unnecessarily evict unrelated resident weights every time
-      // switching one group costs more than reading it from the host.
+      // Trim the live layout by the measured shortfall before trying a full
+      // repack. Release cold dual copies first to avoid writing device data back.
       if (req && in.price_move_in && req->state.active_weights && !budget.exhausted) {
-        auto current = base;
-        size_t retained = 0;
+        const auto& live = req->state.active_weights->resident;
+        std::vector<int> retained, copies;
         for (int id : candidates) {
           const auto& o = m.objects[id];
-          if (is_weight_object_kind(o.kind) && !req->state.active_weights->resident.contains(object_key_of(o)))
-            continue;
-          place(current, id);
-          ++retained;
+          if (!is_weight_object_kind(o.kind)) {
+            retained.push_back(id);
+          } else if (auto it = live.find(object_key_of(o)); it != live.end()) {
+            (it->second.single_copy ? retained : copies).push_back(id);
+          }
         }
-        if (retained && retained != candidates.size()) trial(std::move(current));
+        retained.insert(retained.end(), copies.begin(), copies.end());
+        while (!retained.empty() && !budget.exhausted) {
+          auto current = base;
+          for (int id : retained) place(current, id);
+          if (trial(std::move(current)) || !deficit) break;
+          while (deficit && !retained.empty()) {
+            deficit -= std::min(deficit, sizes[retained.back()]);
+            retained.pop_back();
+          }
+        }
       }
       // The packed size of a stage depends on which expert groups remain
       // pageable. Re-price the actual residual stage after each reduction.

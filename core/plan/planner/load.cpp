@@ -59,7 +59,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const Plan* init
   }
   PoolLayoutRequest layout;
   layout.heat.resize(n);
-  uint64_t bytes = 0, host = 0, largest = 0;
+  uint64_t bytes = 0, host = 0;
   std::map<int, uint64_t> layers;
   std::vector<int> host_ids;
   auto device = in.budgets.device_bytes ? in.budgets.device_bytes : UINT64_MAX;
@@ -82,7 +82,6 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const Plan* init
       continue;
     }
     auto b = in.capacity.contains(key) ? std::max(in.capacity.at(key), o.bytes) : o.bytes;
-    largest = std::max(largest, b);
     if (o.owner.kind == OwnerKind::layer) layers[o.owner.index] += b;
     if (o.kind == ObjectKind::expert_group)
       layout.heat[id] = in.heat.heat_share(o.owner.index, o.expert_first, o.expert_count);
@@ -106,23 +105,33 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const Plan* init
     r.error = r.pool_layout.error;
     return r;
   }
-  uint64_t headroom = largest * 3;
-  if (initial && !in.lbl_manifest)
-    for (auto& [id, b] : layers) headroom = std::max(headroom, b);
-  auto& widest = in.lbl_manifest ? *in.lbl_manifest : m;
-  uint64_t scratch = 0;
-  std::unordered_set<int> counted;
-  for (auto& step : widest.steps)
-    for (auto& u : step.uses) {
-      auto& o = widest.objects[u.object];
-      if ((o.kind == ObjectKind::feature_tap || o.kind == ObjectKind::row_result) && u.access != Access::write &&
-          counted.insert(u.object).second)
-        scratch += o.bytes;
-    }
+  // A large embedding is not a ring of three equally sized transfers.
+  // Price the actual stage and scratch lifetimes, excluding the weight
+  // mirrors and host KV already accounted for elsewhere.
+  uint64_t headroom = 0;
   if (initial)
-    headroom = std::max(headroom, largest * 3 + scratch);
-  else
-    headroom = scratch;
+    for (auto [layer, size] : layers) headroom = std::max(headroom, size);
+  if (in.lbl_manifest && !in.lbl_manifest->steps.empty()) {
+    const auto& wide = *in.lbl_manifest;
+    auto stage = floor_plan(wide);
+    stage.stage_ahead = std::max(2, stage.stage_ahead);
+    stage.host_pageable.resize(wide.objects.size());
+    for (auto& o : wide.objects) {
+      if (is_weight_object_kind(o.kind)) {
+        stage.keep[o.id] = Keep::streamed;
+        stage.host_pageable[o.id] = 1;
+      } else if (o.kind == ObjectKind::feature_tap) {
+        stage.keep[o.id] = Keep::streamed;
+      } else if (o.kind == ObjectKind::recurrent_state || (o.kind == ObjectKind::kv_exact && in.full_device_kv)) {
+        stage.keep[o.id] = Keep::resident;
+      } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
+        stage.keep[o.id] = Keep::host_read;
+        stage.host_pageable[o.id] = 1;
+      }
+    }
+    auto peak = walk(wide, stage, in.options);
+    if (peak.valid) headroom = std::max(headroom, peak.host_peak_bytes);
+  }
   auto cap = pinned_budget_limit(in.budgets.pinned_bytes, in.explicit_pinned_mb);
   if (!cap && in.explicit_pinned_mb < 0) cap = UINT64_MAX;
   auto room = cap - std::min(headroom, cap);

@@ -271,6 +271,17 @@ void retain_live_weights() {
     for (const auto& o : m.objects)
       CHECK(plan.resident_keys.contains(object_key_of(o)) == active->resident.contains(object_key_of(o)));
   }
+
+  // Two fewer slots than the live layout. Keep the last (device-only)
+  // weight, evict two dual copies and avoid uploading unrelated layers.
+  const auto last = object_key_of(m.objects[10]);
+  active->resident.at(last).single_copy = true;
+  req.state.budgets.device_bytes = 4 * MiB;
+  req.search.max_walks = 2;
+  const auto smaller = Planner().plan(req);
+  CHECK(smaller.ok && smaller.resident_keys.size() == 4);
+  CHECK(smaller.resident_keys.contains(last) && smaller.move_in_ms == 0);
+  for (auto key : smaller.resident_keys) CHECK(active->resident.contains(key));
 }
 
 void shared_capacity() {
