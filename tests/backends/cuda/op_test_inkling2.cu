@@ -6430,6 +6430,12 @@ void test_moe_prompt_fast() {
         }
       expect("moe_w4a4_fast_grouped down 4over6 act16 vs float64", down(dy4, size_t(R4) * H4), want_y, 2e-4);
 
+      float* gu4 = dev<float>(size_t(M4) * 2 * I4);
+      moe_bank_gate_up_grouped_nvfp4_act16(dx4, H4, mg, gt_g, de4, R4, tk4, I4, H4, MoeAct{FLYX_MOE_SWIGLU},
+                                           d_act16, I4, &s4, L4, &gt_u, nullptr, 0, 1, gu4);
+      expect_bits("separate W4A4 projections preserve fused bf16 activations",
+                  down_bf16(d_act16, size_t(M4) * I4), got_act16);
+      cudaFree(gu4);
       for (uint8_t* p : g_ptrs) cudaFree(p);
       for (const void* p : std::vector<const void*>{dgb_g, dgb_u, dgb_d, mg.q, mg.s, mg.rs, mu.q, mu.s, mu.rs, md.q,
                                                     md.s, md.rs, dx4, dew4, dy4, de4, d_act16, s4.pairs, s4.tasks,

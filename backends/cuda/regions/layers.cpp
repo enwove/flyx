@@ -4163,7 +4163,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                         R, nhc->streams, H, L);
       }
       const bool use_act16 =
-          fused && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && s->m->opt.moe_act16 && f.gate_up.N == 2 * I &&
+          !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && s->m->opt.moe_act16 && f.gate_up.N == 2 * I &&
           gt_gu.group_base && gt_dn.group_base &&
           moe_nvfp4_act16_takes(L, std::min(R, slice_cap), f.gate_up.n_experts, K, H, I, msc,
                                 s->m->opt.moe_a4_gu_terms, s->m->opt.moe_a4_dn_terms);
@@ -4177,10 +4177,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
             use_act16
                 ? moe_bank_gate_up_grouped_nvfp4_act16(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act,
                                                        reinterpret_cast<bf16*>(rv.b.moe_act), I, msc, L, nullptr,
-                                                       nullptr, 0, s->m->opt.moe_a4_gu_terms)
+                                                       nullptr, 0, s->m->opt.moe_a4_gu_terms, fused ? nullptr : rv.b.moe_gu)
                 : moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
                                                  fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L);
-        if (!fused)
+        if (!fused && !use_act16)
           moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
                        moe_situ_exact(L, R, f.gate_up));
         if (keep_sum) {
@@ -4298,14 +4298,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           } else if (sep_nvfp4) {
             const bool sep_nvfp4_fuse = fused && f.gate_up.N == I && f.up.N == I;
             const bool sep_act16 =
-                sep_nvfp4_fuse && dn_nvfp4 && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows &&
+                f.gate_up.N == I && f.up.N == I && dn_nvfp4 && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows &&
                 s->m->opt.moe_act16 && gt_gu.group_base && gt_up.group_base && gt_dn.group_base &&
                 moe_nvfp4_act16_takes(L, rc, f.gate_up.n_experts, K, H, I, msc, s->m->opt.moe_a4_gu_terms,
                                       s->m->opt.moe_a4_dn_terms);
             if (sep_act16) {
               grouped_blocks = moe_bank_gate_up_grouped_nvfp4_act16(
                   in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, reinterpret_cast<bf16*>(rv.b.moe_act), I, msc,
-                  L, &gt_up, nullptr, 0, s->m->opt.moe_a4_gu_terms);
+                  L, &gt_up, nullptr, 0, s->m->opt.moe_a4_gu_terms, fused ? nullptr : rv.b.moe_gu);
               nvfp4_act16 = true;
             } else if (sep_nvfp4_fuse) {
               grouped_blocks = moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act,

@@ -68,15 +68,16 @@ inline bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, 
 bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, int H, int I, const MoeScratch* sc,
                            int gu_terms, int dn_terms);
 
-// A fused gate|up grouped NVFP4 prefill pass writing its I activation columns in bf16 into `out` [pairs][ld_out], and
+// A grouped NVFP4 prefill pass writing its I activation columns in bf16 into `out` [pairs][ld_out], and
 // the down pass on those bf16 activation rows: terms == 1 quantizes with moe_quant_a4_4over6, terms == 2 with
 // moe_quant_a4 (gate|up) or moe_quant_a4_bf16 (down).  Both keep moe_bank_*_grouped_nvfp4's float32 activations as the
-// default: a caller takes these two together, as layers.cpp does its fused gate|up and down calls.
+// default. With unfused_gu (pairs x 2I floats), store the two projections before applying the same
+// activation and bf16 rounding in a separate launch.
 int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                          const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
                                          bf16* out, int ld_out, const MoeScratch* sc, const Launch& L,
                                          const ExpertGroupTable* gt_up = nullptr, MoeStaged* staged = nullptr,
-                                         int grouped_in = 0, int terms = 1);
+                                         int grouped_in = 0, int terms = 1, float* unfused_gu = nullptr);
 
 void moe_bank_down_grouped_nvfp4_act16(const bf16* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                        const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,

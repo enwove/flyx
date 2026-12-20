@@ -1068,8 +1068,9 @@ __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, floa
 
 // The same rows -> mact's activation (kernels.cuh moe_act_base false: gpt-oss's, Gemma 4's GELU), pair r's expert
 // eidx[r] (its biases, where mact has them).
+template <typename Out>
 __global__ void k_moe_act_rows(const float* __restrict__ gu, int ld_gu, int I, MoeAct mact,
-                               const int* __restrict__ eidx, float* __restrict__ out, int ld_out) {
+                               const int* __restrict__ eidx, Out* __restrict__ out, int ld_out) {
   pdl_trigger();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const int r = blockIdx.y;
@@ -4922,7 +4923,7 @@ int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMa
                                          const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
                                          bf16* out, int ld_out, const MoeScratch* sc, const Launch& L,
                                          const ExpertGroupTable* gt_up, MoeStaged* staged, int grouped_in,
-                                         int terms) {
+                                         int terms, float* unfused_gu) {
   if (!gt.group_base || gt.group_experts <= 0)
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing ExpertGroupTable");
   if (gt_up && (!gt_up->group_base || gt_up->group_experts != gt.group_experts))
@@ -4933,6 +4934,24 @@ int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMa
   if (terms != 1 && terms != 2)
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: terms must be 1 or 2");
   if (!out) throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing bf16 activation output");
+  if (unfused_gu) {
+    // Fusion controls the activation launch, never the number of FP4 terms or the handoff precision.
+    // The W4A4 prompt path has K divisible by 128.
+    MoeStaged local = MoeStaged::none;
+    auto project = [&](const ExpertGroupTable& table, float* dst, int grouped) {
+      return launch_nvfp4_gu<128>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, false, dst, 2 * I, sc, L, -1,
+                                  staged ? staged : &local, table, {}, grouped, terms);
+    };
+    int grouped = project(gt, unfused_gu, grouped_in);
+    if (gt_up) grouped = project(*gt_up, unfused_gu + I, grouped);
+    for (int at = 0; at < rows * top_k;) {
+      const int count = std::min(rows * top_k - at, kMaxGridY);
+      k_moe_act_rows<<<dim3(ceil_div(I, 256), count), 256, 0, L.st>>>(
+          unfused_gu + size_t(at) * 2 * I, 2 * I, I, mact, eidx + at, out + size_t(at) * ld_out, ld_out);
+      at += count;
+    }
+    return grouped;
+  }
   const ExpertGroupTable gt_up_val = gt_up ? *gt_up : ExpertGroupTable{};
   if (K % 128 == 0)
     return launch_nvfp4_gu<128>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, true, reinterpret_cast<float*>(out),
