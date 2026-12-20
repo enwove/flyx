@@ -50,7 +50,7 @@ Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` sy
 | `FLYX_TESTS` | `ON` (`dev`) / `OFF` (`release-windows`) | Build unit, op, golden, and server tests (plus `flyx-trace` when CUPTI is present). |
 | `FLYX_STATIC_RUNTIME` | `OFF` / `ON` | Statically link C++/CUDA runtimes for portable release binaries. |
 | `FLYX_STANDALONE_EXE` | `OFF` | Also build a single-file `flyx-standalone` executable with `cuda` and `cpu_ref` backends linked in. |
-| `FLYX_CUDA_LINEINFO` | `ON` / `OFF` | Emit `-lineinfo` for profilers. |
+| `FLYX_CUDA_LINEINFO` | `ON` / `OFF` | Emit `-lineinfo` for profilers. The line tables and the PTX text they point into are most of the device code's bytes, which the NVIDIA driver handles with the code at every load and keeps in its compute cache (1 GiB by default, `CUDA_CACHE_MAXSIZE`, its oldest entries dropped first): builds with line tables used in turns can push each other's kernels out of it, and each then finalizes them again at its next load ([`CUDA_BINARY_LOADER_THREAD_COUNT`](server.md#4-environment-variables)). |
 | `FLYX_CUDA_COMPRESS` | empty (`nvcc`'s default) / `size` | `nvcc --compress-mode` of the CUDA fatbins. |
 | `FLYX_TUNE_CANDIDATES` | `ON` / `OFF` | Compile all tuning candidates (`OFF` prunes each cubin to the configurations of the tables it runs, for the architectures in `FLYX_CUDA_ARCHS`). |
 | `FLYX_COMPILER_CACHE` | `ON` (Linux) / `OFF` (Win) | Auto-use `sccache` (C++ & `nvcc`) or `ccache` (C++) if on `PATH`. |

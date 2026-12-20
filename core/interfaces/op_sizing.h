@@ -185,16 +185,11 @@ inline int64_t window_ring_slots(int64_t window, int64_t sink, int64_t rows_cap,
   return ring < cap ? ring : 0;
 }
 
-// The rows a ring of `ring` slots takes from one pass past its sink and window (a wider pass would write over the
-// window its first rows read).
-inline int64_t window_ring_room(int64_t ring, int64_t window, int64_t sink) {
-  return ring - window - std::max<int64_t>(sink, 0);
-}
-
-// A pass wider than its sliding-window cache's ring room (window_ring_room) writes and reads the cache through a ring
-// of its own for the pass (the backend's pass ring, in that plan's prefill buffers): the window before the pass and
-// the pass's `rows` rows, in whole 64s.  It grows with the window and the pass, with no cap of its own, while the
-// session's ring keeps window_ring_slots' size.
+// A pass of more rows than its sliding-window cache's ring holds past its sink and window (a wider pass would write
+// over the window its first rows read) writes and reads the cache through a ring of its own for the pass (the
+// backend's pass ring, in that plan's prefill buffers): the window before the pass and the pass's `rows` rows, in
+// whole 64s.  It grows with the window and the pass, with no cap of its own, while the session's ring keeps
+// window_ring_slots' size.
 inline int64_t window_pass_ring_slots(int64_t window, int64_t rows) {
   if (window <= 0 || rows <= 0) return 0;
   return (window + rows + 63) / 64 * 64;

@@ -1,12 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Caches kept as a ring of slots that every checkpoint copies to host memory (backends/cuda/runtime/window_ring.h):
-// their slots at the cache's edges and for the windows options may give, and, on a model of the device's ring
-// (KvRef::slot_of: a sink kept for good, the other positions in turn), what they hold through prefill passes, rounds,
-// checkpoints, restores and rewinds as runtime/runner.cpp drives them.  The MTP layer's entries (a position behind the
-// sequence's) as a sliding-window layer's rows.  The pass ring a pass wider than a sliding-window layer's ring room
-// writes and reads through: its slots for any window and pass, its copies' runs, the plan's layout of them, and on the
-// ring model that every row of a wide pass finds its window there and the session's ring ends as narrow passes leave
-// it, with the session's ring no larger.
+// Caches kept as a ring of slots whose sink and window every checkpoint copies to host memory
+// (backends/cuda/runtime/window_ring.h): their slots at the cache's edges and for the windows options may give, and,
+// on a model of the device's ring (KvRef::slot_of: a sink kept for good, the other positions in turn), what they hold
+// through prefill passes, rounds, checkpoints, restores and rewinds as runtime/runner.cpp drives them, and what a
+// checkpoint's copy holds: the sink's positions and the window before its position, restored into the ring it came
+// from or loaded into one of other slots, and made at the checkpoint or as many rows later as the ring keeps it.  The
+// MTP layer's entries (a position behind the sequence's) as a sliding-window layer's rows.  The pass ring a pass wider
+// than a sliding-window layer's ring room writes and reads through: its slots for any window and pass, its copies'
+// runs, the plan's layout of them, and on the ring model that every row of a wide pass finds its window there and the
+// session's ring ends as narrow passes leave it, with the session's ring no larger.
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "tests/common/check.h"
@@ -18,13 +20,20 @@
 
 namespace {
 
-using flyx::cuda::PassRingCache;
 using flyx::cuda::pass_ring_layout;
-using flyx::cuda::ring_runs;
+using flyx::cuda::pass_ring_runs;
+using flyx::cuda::PassRingCache;
+using flyx::cuda::RingRuns;
 using flyx::cuda::window_pass_copies;
 using flyx::cuda::window_ring_floor;
+using flyx::cuda::window_ring_keep;
+using flyx::cuda::window_ring_keep_rows;
+using flyx::cuda::window_ring_keeps;
 using flyx::cuda::window_ring_pass_rows;
+using flyx::cuda::window_ring_room;
+using flyx::cuda::window_ring_runs;
 using flyx::cuda::window_ring_slots;
+using flyx::cuda::WindowKeep;
 namespace sz = flyx::interfaces::op_sizing;
 
 // What a ring of `ring` slots holds, slot by slot, as the device writes it: positions [0, sink) in their own slots,
@@ -42,10 +51,32 @@ struct Ring {
       if (held[size_t(slot(p))] != p) return false;
     return true;
   }
-  // A checkpoint's copy (copy_checkpoint_state): the slots before min(pos, ring), as they are; a restore puts them
-  // back.
-  std::vector<int> copy(int pos) const { return {held.begin(), held.begin() + std::min(pos, ring)}; }
-  void restore(const std::vector<int>& c) { std::copy(c.begin(), c.end(), held.begin()); }
+  // A checkpoint's copy at pos (copy_checkpoint_state): what the slots of the sink's positions and of the `window`
+  // before pos hold, in the order of those positions (window_ring_keep, window_ring_runs).  A restore, or a
+  // snapshot's load into a ring of other slots, puts them where this ring keeps those positions.
+  struct Copy {
+    int pos = 0, window = 0;
+    std::vector<int> held;
+  };
+  Copy copy(int pos, int window) const {
+    Copy c{pos, window, {}};
+    const WindowKeep keep = window_ring_keep(pos, sink, window);
+    c.held.assign(held.begin(), held.begin() + keep.sink_n);
+    const RingRuns runs = window_ring_runs(keep.lo, keep.n, ring, sink);
+    for (int j = 0; j < 2; ++j)
+      c.held.insert(c.held.end(), held.begin() + runs.slot[j], held.begin() + runs.slot[j] + runs.n[j]);
+    return c;
+  }
+  void restore(const Copy& c) {
+    const WindowKeep keep = window_ring_keep(c.pos, sink, c.window);
+    std::copy(c.held.begin(), c.held.begin() + keep.sink_n, held.begin());
+    const RingRuns runs = window_ring_runs(keep.lo, keep.n, ring, sink);
+    auto from = c.held.begin() + keep.sink_n;
+    for (int j = 0; j < 2; ++j) {
+      std::copy(from, from + runs.n[j], held.begin() + runs.slot[j]);
+      from += runs.n[j];
+    }
+  }
 };
 
 // A layer the ring holds, from the sequence's side.  A sliding-window layer's row at p reads [p - window + 1, p], a
@@ -109,7 +140,7 @@ void mtp_checkpoints() {
       mtp.wrote(r, p, rows);
       mtp.wrote(old, p, rows);
     }
-    const std::vector<int> after_pass = r.copy(2 * rows);  // a checkpoint where the passes end
+    const Ring::Copy after_pass = r.copy(2 * rows, window);  // a checkpoint where the passes end
     // A pass of 4096 rows from 8192 that keeps the state at its first boundary past it (prefill_snapshot: a message
     // boundary inside the pass): the ring's at its end.
     const int mid = 2 * rows + 64;
@@ -117,7 +148,11 @@ void mtp_checkpoints() {
     mtp.wrote(old, 2 * rows, rows);
     check(mtp.reads(r, mid) && !mtp.reads(old, mid),
           "a checkpoint inside a pass of 4096 rows: its window held" + at + "; the ring the MTP layer had lost it");
-    const std::vector<int> inside = r.copy(mid);
+    const Ring::Copy inside = r.copy(mid, window);
+    check(int(inside.held.size()) == sink + window && int(after_pass.held.size()) == sink + window &&
+              window_ring_keep_rows(n, sink, window) == sink + window,
+          "  a checkpoint's copy: the sink and the window (" + std::to_string(sink + window) + " of the ring's " +
+              std::to_string(n) + " slots), whatever the passes' rows");
     // The reply's rounds (16 rows from wherever the last accepted), then the next turn's prompt: past the ring.
     int pos = 3 * rows;
     for (int i = 0; i < 300; ++i) {
@@ -137,6 +172,13 @@ void mtp_checkpoints() {
     r.restore(inside);
     check(older && mtp.reads(r, mid), "  the older restored after it, then it again: each one's window");
     check(r.has(0, sink), "  its first positions kept through every wrap");
+    // The same copies loaded into a ring of other slots (a session whose passes take 1024 rows): the window there.
+    Ring other(window_ring_slots(window, sink, 1024, wide, 1 << 18), sink);
+    other.restore(inside);
+    const bool loaded = mtp.reads(other, mid);
+    other.restore(after_pass);
+    check(loaded && mtp.reads(other, 2 * rows) && other.ring != r.ring,
+          "  loaded into a ring of " + std::to_string(other.ring) + " slots: each one's window");
   }
 }
 
@@ -197,7 +239,7 @@ void rewinds() {
     }
     // A restore: the ring as the checkpoint copied it, ring_hi its position.  Rewinds into the rounds after it held.
     const int at = pos;
-    const std::vector<int> ckp = r.copy(at);
+    const Ring::Copy ckp = r.copy(at, L.window);
     pass(c.rows_cap);
     pass(c.rows_cap);
     r.restore(ckp);
@@ -231,7 +273,7 @@ void pass_ring_slots() {
         "  no window or no rows: none");
   // The session's ring at the default rows_cap (256) whatever the passes the plan's pass ring takes.
   const int session = window_ring_slots(4096, 0, 256, 16, 1 << 20);
-  check(session == 4352 && sz::window_ring_room(session, 4096, 0) == 256,
+  check(session == 4352 && window_ring_room(session, 0, 4096) == 256,
         "a window of 4096: the session's ring 4352 slots, 256 rows of room, for passes of any width");
   const sz::WindowPassRingPlanes bf16 = sz::window_pass_ring_planes(2176, 8, 64, false);
   check(bf16.k == 0 && bf16.v == 2176ull * 8 * 64 * 2 && bf16.bytes == 2 * bf16.v && bf16.ks == 0 && bf16.vs == 0,
@@ -245,10 +287,11 @@ void pass_ring_slots() {
 
 // What a pass ring takes the cache's passes to: no bound of the ring's; without one, rows_cap or the ring's room.
 void pass_rows() {
-  check(window_ring_pass_rows(4352, 4096, 0, 256, true) == INT64_MAX,
+  check(window_ring_pass_rows(4352, 0, 4096, 256, true) == INT64_MAX,
         "a pass ring: passes as wide as the plan's buffers, whatever the session's ring");
-  check(window_ring_pass_rows(4352, 4096, 0, 256, false) == 256 && window_ring_pass_rows(4352, 4000, 0, 256, false) == 352 &&
-            window_ring_pass_rows(320, 128, 0, 256, false) == 256,
+  check(window_ring_pass_rows(4352, 0, 4096, 256, false) == 256 &&
+            window_ring_pass_rows(4352, 0, 4000, 256, false) == 352 &&
+            window_ring_pass_rows(320, 0, 128, 256, false) == 256,
         "  none: the ring's room past the window, at least rows_cap");
 }
 
@@ -261,7 +304,7 @@ void runs() {
         for (const int64_t count : {0, 1, 63, 64, 65, 2000}) {
           if ((a && count > a) || (b && count > b)) continue;
           int64_t at = first;
-          for (const auto& r : ring_runs(first, count, a, b)) {
+          for (const auto& r : pass_ring_runs(first, count, a, b)) {
             ok = ok && r.first == at && r.count > 0;
             ok = ok && (!a || r.first % a + r.count <= a) && (!b || r.first % b + r.count <= b);
             at += r.count;
@@ -269,7 +312,7 @@ void runs() {
           ok = ok && at == first + count;
         }
   check(ok, "a copy's runs: every position once, in order, none across either ring's end");
-  const auto w = ring_runs(4300, 100, 4352, 2176);
+  const auto w = pass_ring_runs(4300, 100, 4352, 2176);
   check(w.size() == 2 && w[0].first == 4300 && w[0].count == 52 && w[1].first == 4352 && w[1].count == 48,
         "  positions 4300 to 4399 between rings of 4352 and 2176 slots: two runs, cut at 4352");
 }
@@ -285,7 +328,8 @@ void layout() {
   const auto planes = [](int64_t window, int nkv, int hd, bool fp8) {
     return sz::window_pass_ring_planes(sz::window_pass_ring_slots(window, 4096), nkv, hd, fp8).bytes;
   };
-  const uint64_t shared = std::max({planes(1024, 16, 256, false), planes(512, 8, 128, false), planes(4096, 4, 64, true)});
+  const uint64_t shared =
+      std::max({planes(1024, 16, 256, false), planes(512, 8, 128, false), planes(4096, 4, 64, true)});
   check(L.place.size() == 6 && L.place[1].slots == 0 && L.place[4].slots == 0,
         "the pass rings: none for a cache no pass ring takes");
   check(L.place[0].at == 0 && L.place[3].at == 0 && L.place[5].at == 0 && L.place[2].at == shared &&
@@ -305,7 +349,7 @@ void layout() {
 // and the session's ring as the narrow passes leave it at each wide pass's end.  `stale`: rejected rows past the start
 // in the ring first (a rewind's), and the pass ring's slots another cache's.
 bool wide_passes(int window, int wide, int start, bool stale) {
-  const int ring = window_ring_slots(window, 0, 256, 16, 1 << 24), room = int(sz::window_ring_room(ring, window, 0));
+  const int ring = window_ring_slots(window, 0, 256, 16, 1 << 24), room = window_ring_room(ring, 0, window);
   const int slots = int(sz::window_pass_ring_slots(window, wide));
   Ring narrow(ring, 0), through(ring, 0);
   for (Ring* r : {&narrow, &through}) {
@@ -326,15 +370,15 @@ bool wide_passes(int window, int wide, int start, bool stale) {
     }
     // the wide pass: clear, copy in, write, attend, copy back
     const auto c = window_pass_copies(pos, rows, window, ring, slots);
-    for (const auto& r : ring_runs(c.clear_first, c.clear_count, slots, 0))
+    for (const auto& r : pass_ring_runs(c.clear_first, c.clear_count, slots, 0))
       for (int64_t p = r.first; p < r.first + r.count; ++p) pass[size_t(p % slots)] = -2;
-    for (const auto& r : ring_runs(c.in_first, c.in_count, ring, slots))
+    for (const auto& r : pass_ring_runs(c.in_first, c.in_count, ring, slots))
       for (int64_t p = r.first; p < r.first + r.count; ++p)
         pass[size_t(p % slots)] = through.held[size_t(through.slot(int(p)))];
     for (int p = pos; p < pos + rows; ++p) pass[size_t(p % slots)] = p;
     for (int k = std::max(0, pos - window + 1); k < pos + rows; ++k) ok = ok && pass[size_t(k % slots)] == k;
     ok = ok && std::none_of(pass.begin(), pass.end(), [](int v) { return v == -1; });
-    for (const auto& r : ring_runs(c.back_first, c.back_count, slots, ring))
+    for (const auto& r : pass_ring_runs(c.back_first, c.back_count, slots, ring))
       for (int64_t p = r.first; p < r.first + r.count; ++p)
         through.held[size_t(through.slot(int(p)))] = pass[size_t(p % slots)];
     ok = ok && through.held == narrow.held;
@@ -351,6 +395,60 @@ void wide_pass_model() {
         for (const bool stale : {false, true}) ok = ok && wide_passes(window, wide, start, stale);
   check(ok, "passes of 512 to 8192 rows through the pass ring, windows of 128 to 4096: every row's window there, "
             "nothing unwritten an attention reads, the session's ring as narrow passes leave it");
+}
+
+// A checkpoint's copy against the ring it is taken from, at every position of sequences written in order: the sink's
+// positions and the window before the position, each where slot_of keeps it, in one run of slots or in two.  Made
+// later, the rows from its position on written meanwhile (a checkpoint inside a pass, prefill_snapshot's, the pass
+// gone on by as many rows as ring_snap_cap allows; a checkpoint whose rings go to host memory after the passes and
+// rounds that follow it, flyx_seq::ckp_late), it is the same copy up to window_ring_room rows, the slots before the
+// window holding the last of them, and no longer with one row more: what window_ring_keeps says, by which a launch
+// sends the copy ahead of it and a copy that comes too late is not made.
+void copies() {
+  struct Case {
+    int window, sink, rows_cap;
+  };
+  const Case cases[] = {{8, 0, 32}, {96, 16, 128}, {96, 0, 128}, {1024, 0, 6016}, {4096, 64, 4096}};
+  bool exact = true, wrapped = false, lagged = true, stale = false, tight = true;
+  int whole = 0;  // the copies of a whole window, which a row past the room changes
+  for (const Case& c : cases) {
+    const int n = window_ring_slots(c.window, c.sink, c.rows_cap, 16, 1 << 20);
+    const int room = window_ring_room(n, c.sink, c.window);
+    exact = exact && room == n - c.window - c.sink &&
+            room >= std::max(c.rows_cap, FLYX_ROUND_SLOTS * FLYX_MAX_ROWS + 16);
+    Ring r(n, c.sink);
+    const int step = c.rows_cap > 512 ? 331 : 7;
+    for (int pos = 0; pos < 3 * n; pos += step) {
+      r.write(pos, pos + step);
+      const int at = pos + step;
+      const WindowKeep keep = window_ring_keep(at, c.sink, c.window);
+      const Ring::Copy copy = r.copy(at, c.window);
+      exact = exact && keep.sink_n == std::min(at, c.sink) && keep.lo == std::max(c.sink, at - c.window) &&
+              keep.n == std::max(0, at - keep.lo) && int(copy.held.size()) == keep.rows() &&
+              keep.rows() <= window_ring_keep_rows(n, c.sink, c.window);
+      for (int j = 0; exact && j < keep.rows(); ++j)
+        exact = copy.held[size_t(j)] == (j < keep.sink_n ? j : keep.lo + (j - keep.sink_n));
+      wrapped = wrapped || window_ring_runs(keep.lo, keep.n, n, c.sink).n[1] > 0;
+      // A checkpoint at `at` copied after the rows up to at + room were written: its window still there.  The row at
+      // at + room takes the slot of the window's first position.
+      Ring later = r;
+      later.write(at, at + room);
+      const Ring::Copy late = later.copy(at, c.window);
+      lagged = lagged && late.held == copy.held && window_ring_keeps(at, room, at + room);
+      stale = stale || (keep.lo > c.sink && !later.has(keep.lo - 1, keep.lo));
+      if (at - c.window < c.sink) continue;
+      later.write(at + room, at + room + 1);
+      tight = tight && later.copy(at, c.window).held != copy.held && !later.has(keep.lo, keep.lo + 1) &&
+              !window_ring_keeps(at, room, at + room + 1);
+      ++whole;
+    }
+  }
+  check(exact, "a checkpoint's copy: the sink's positions and the window before its position, in order");
+  check(wrapped, "  from two runs of slots where the window wraps");
+  check(lagged && stale, "  made after the rows of the ring's room past its position (the slots beside its sink and "
+                         "window): the same copy, the position before its window overwritten, and kept by the rule");
+  check(tight && whole > 0, "  made a row later than that: the window's first position gone, and not kept by the "
+                            "rule (" + std::to_string(whole) + " copies)");
 }
 }  // namespace
 
@@ -370,5 +468,6 @@ int main() {
   runs();
   layout();
   wide_pass_model();
+  copies();
   return flyx::test::finish("window_ring_test");
 }

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 
 namespace flyx::cuda {
@@ -352,18 +353,20 @@ size_t pending_round_graph_bytes(const flyx_bmodel* m, const flyx_plan* p, const
 }
 
 bool model_supports_batch_graphs(const flyx_bmodel* m) {
-  // Static model blockers matching launch_batch() in runtime/runner.cpp. Dynamic residency flags
-  // (paged_any_cpu_decode / paged_any_pageable_decode / paged_streamed_dense_decode) can flip on relayout
-  // and are not checked here so seq_size never under-reserves if a later plan enables batch graphs.
-  return m->batch && m->need.max_bank == 0 && m->need.hc_streams == 0 && !m->drafters.has(DrafterKind::kDSpark) &&
-         m->need.index_proj == 0 && !m->need.index_group && m->need.ple_embed == 0;
+  // Static model blockers matching launch_batch() in runtime/runner.cpp: a model with what only a stack of a shared
+  // round runs (needs_stack) shares rounds on its stack alone (BatchRounds::stack, decided at open). Dynamic
+  // residency flags (paged_any_cpu_decode / paged_any_pageable_decode / paged_streamed_dense_decode) can flip on
+  // relayout and are not checked here so seq_size never under-reserves if a later plan enables batch graphs.
+  return m->batch && (m->batch->stack || !needs_stack(m));
 }
 
-bool plan_batch_eligible(const flyx_plan* p) {
+bool plan_batch_eligible(const flyx_bmodel* m, const flyx_plan* p) {
   // launch_batch() runs tree and adaptive rounds alone, and batches n >= 2 sequences (each >= 1 row) within
-  // FLYX_MAX_ROWS total rows, so any plan of FLYX_MAX_ROWS or more rows can never join a batch graph. Structural
-  // target-node checks mirror batch_takes() in regions/batch.cpp without dynamic residency flags.
+  // FLYX_MAX_ROWS total rows, so any plan of FLYX_MAX_ROWS or more rows can never join a batch graph. A stack's
+  // shared round takes the plans whose target it runs (SharedStack::target, as shares_round asks); without a stack,
+  // structural target-node checks mirror batch_takes() in regions/batch.cpp without dynamic residency flags.
   if (!p || p->adaptive() || p->tree || p->width + 1 >= FLYX_MAX_ROWS) return false;
+  if (const SharedStack* stack = m->batch->stack) return stack->target(p);
   size_t start = 0;
   while (start < p->nodes.size() &&
          (p->nodes[start].kind == FLYX_NODE_DRAFT || p->nodes[start].kind == FLYX_NODE_GIVEN))
@@ -465,7 +468,7 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     const size_t bytes = counted_bytes(plan, g);
     if (!bytes || (plan->adaptive() && !may_stop_on_device)) continue;
     const int dblk_subsumed = subsuming_drafter(plan);
-    const bool batch_plan = batch_ok && plan_batch_eligible(plan);
+    const bool batch_plan = batch_ok && plan_batch_eligible(m, plan);
     if (dblk_subsumed >= 0 && !s.page_spill_auto && !batch_plan) continue;
     const size_t steps = window ? size_t(g.mtp_steps) : 0;
     // Reserve headroom for any paged MoE blocks that were not gathering when this plan's graph was counted so

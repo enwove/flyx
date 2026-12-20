@@ -237,6 +237,132 @@ int main() {
       std::fclose(trace);
     }
   }
+  // Plain decoding the better round at the session's own prices: candidates() still gives the scheduler the
+  // drafter's narrowest round to choose (not preferred; rated by the drafter estimate, more than one token a round
+  // while a draft may still be accepted); next() keeps plain decoding; that round taken and its draft accepted, the
+  // drafter's rounds are the preferred ones again.  Plain decoding retries the drafter where its rounds have paid a
+  // retry's premium (SpecController::kRetryShare), a round offered alone: the checks begin after a retry, where the
+  // next round is plain decoding's at any share.
+  {
+    RoundChooser c;
+    c.configure(&kWidths, &kDrafters, &kCost, nullptr);
+    c.begin(true);
+    const std::vector<int32_t> text = range(1, 10);
+    RoundChoice r, before;
+    for (int i = 0; i < 25 || (i < 25 + 64 && !(before.width == 0 && r.width > 0)); ++i) {
+      before = r;
+      r = c.next(text, 0);
+      c.result(r, true, 0, text, 0, true);
+    }
+    check(before.width == 0 && r.width == 1 && r.drafter == 0,
+          "every draft rejected: plain decoding, the drafter's narrowest round retried at its price");
+    std::vector<RoundCandidate> cands;
+    c.candidates(text, 0, &cands);
+    check(cands.size() == 2 && cands[0].choice.width == 0 && cands[0].choice.drafter < 0 && cands[0].preferred &&
+              cands[1].choice.width == 1 && cands[1].choice.drafter == 0 && cands[1].choice.index == 1 &&
+              !cands[1].preferred && cands[1].batchable && !cands[1].choice.adaptive,
+          "plain decoding preferred: the drafter's narrowest round is the scheduler's other choice (" +
+              std::to_string(cands.size()) + " candidates)");
+    check(cands.size() == 2 && cands[1].expected_tokens > 1.05 && cands[1].expected_tokens < 1.8,
+          "  rated by the drafter estimate (" +
+              std::to_string(cands.size() == 2 ? cands[1].expected_tokens : 0.0) + " tokens a round)");
+    check(c.next(text, 0).width == 0, "  next() keeps plain decoding");
+    c.result(RoundChoice{}, true, 0, text, 0, true);
+    c.candidates(text, 0, &cands);
+    c.commit(cands.back().choice, 0);
+    c.result(cands.back().choice, true, 1, text, 0, true);
+    c.candidates(text, 0, &cands);
+    check(cands.front().preferred && cands.front().choice.drafter == 0 && cands.front().choice.width > 0,
+          "  the round taken and its draft accepted: the drafter's rounds preferred again");
+  }
+  // Long chains accepted whole, then the first draft rejected eleven rounds in a row: the moving average of the first
+  // draft is at 0.3, the later drafts' still high, so the controller keeps the drafter (its widest round) and the
+  // scheduler, which rates a round of one draft by that average, may give the session none; unread, the average
+  // would stay there.  After kUnreadRounds rounds of plain decoding the narrowest round is rated by the drafter
+  // estimate (some 0.77 here), the wider ones as before; a drafter round taken, by the moving average again.
+  {
+    RoundChooser c;
+    c.configure(&kWidths, &kDrafters, &kCost, nullptr);
+    c.begin(true);
+    const std::vector<int32_t> text = range(1, 10);
+    const RoundChoice widest{false, 3, 7, 0};
+    for (int i = 0; i < 30; ++i) {
+      c.commit(widest, 0);
+      c.result(widest, true, 7, text, 0, true);
+    }
+    for (int i = 0; i < 11; ++i) {
+      c.commit(widest, 0);
+      c.result(widest, true, 0, text, 0, true);
+    }
+    std::vector<RoundCandidate> cands;
+    auto rated = [&](int width) {
+      c.candidates(text, 0, &cands);
+      for (const auto& k : cands)
+        if (k.choice.drafter == 0 && k.choice.width == width && !k.choice.adaptive) return k.expected_tokens;
+      return 0.0;
+    };
+    const double one = rated(1), three = rated(3);
+    check(cands.front().preferred && cands.front().choice.drafter == 0, "the controller keeps the drafter");
+    check(one > 1.25 && one < 1.4 && three > 1.7 && three < 2.0,
+          "  its rounds rated by the moving average (" + std::to_string(one) + ", " + std::to_string(three) +
+              " tokens a round of 1 and of 3 drafts)");
+    for (int i = 0; i < RoundChooser::kUnreadRounds; ++i) {
+      c.commit(RoundChoice{}, 0);
+      c.result(RoundChoice{}, true, 0, text, 0, true);
+    }
+    const double unread_one = rated(1), unread_three = rated(3);
+    check(unread_one > 1.65 && unread_one < 1.9 && unread_three == three,
+          "  " + std::to_string(RoundChooser::kUnreadRounds) +
+              " rounds of plain decoding: the narrowest round rated by the drafter estimate (" +
+              std::to_string(unread_one) + "), the wider ones as before");
+    c.commit(RoundChoice{false, 1, 1, 0}, 0);
+    c.result(RoundChoice{false, 1, 1, 0}, true, 1, text, 0, true);
+    const double read_one = rated(1);
+    check(read_one > 1.3 && read_one < 1.5, "  a drafter round read: by the moving average again (" +
+                                                std::to_string(read_one) + ")");
+  }
+  // A session whose first draft is accepted and whose second is rejected, round after round: the second draft's
+  // moving average falls, and the scheduler, rating by it, may hold the session to rounds of one draft, where the
+  // second draft is never put to the test again.  After kUnreadRounds such rounds the narrowest round that holds
+  // the second draft (3 drafts here) is rated by the drafter estimate from that draft on; the wider round and the
+  // round of one draft as before; the round of 3 taken, by the moving average again.
+  {
+    RoundChooser c;
+    c.configure(&kWidths, &kDrafters, &kCost, nullptr);
+    c.begin(true);
+    const std::vector<int32_t> text = range(1, 10);
+    const RoundChoice three{false, 2, 3, 0}, one{false, 1, 1, 0};
+    for (int i = 0; i < 20; ++i) {
+      c.commit(three, 0);
+      c.result(three, true, 1, text, 0, true);
+    }
+    std::vector<RoundCandidate> cands;
+    auto rated = [&](int width) {
+      c.candidates(text, 0, &cands);
+      for (const auto& k : cands)
+        if (k.choice.drafter == 0 && k.choice.width == width && !k.choice.adaptive) return k.expected_tokens;
+      return 0.0;
+    };
+    const double one0 = rated(1), three0 = rated(3), seven0 = rated(7);
+    check(one0 > 1.8 && three0 > one0 && three0 < one0 + 0.3,
+          "a second draft rejected round after round: a round of 3 rated little over a round of 1 (" +
+              std::to_string(three0) + ", " + std::to_string(one0) + ")");
+    for (int i = 0; i < RoundChooser::kUnreadRounds; ++i) {
+      c.commit(one, 0);
+      c.result(one, true, 1, text, 0, true);
+    }
+    const double one1 = rated(1), three1 = rated(3), seven1 = rated(7);
+    check(three1 > three0 + 0.2 && seven1 < seven0 + 0.05 && one1 < one0 + 0.05,
+          "  " + std::to_string(RoundChooser::kUnreadRounds) +
+              " rounds of one draft: the round of 3 rated by the drafter estimate from its second draft on (" +
+              std::to_string(three1) + "), the rounds of 1 and of 7 as before (" + std::to_string(one1) + ", " +
+              std::to_string(seven1) + ")");
+    c.commit(three, 0);
+    c.result(three, true, 1, text, 0, true);
+    const double three2 = rated(3);
+    check(three2 < three0 + 0.05, "  the round of 3 taken and read: by the moving average again (" +
+                                      std::to_string(three2) + ")");
+  }
   // Rounds read after the reply ended teach nothing.
   {
     RoundChooser c;
@@ -590,9 +716,10 @@ int main() {
                                   std::to_string(second_looked) + ")");
   }
 
-  // Multi-width lookup ({3, 7, 15}): solo long match picks 15 and offers {3, 7, 15} as candidates;
-  // shorter match (8 tokens) picks 7 instead of falling back; 3/3 accepted on lookup 3 does not rest,
-  // while 2/3 accepted does.  The lookup rounds cost little beside the drafter's (weights on the GPU): they pay.
+  // Multi-width lookup ({3, 7, 15}): solo long match picks 15 and offers {3, 7, 15} as candidates, the controller's
+  // rounds behind them as the scheduler's other choices; shorter match (8 tokens) picks 7 instead of falling back;
+  // 3/3 accepted on lookup 3 does not rest, while 2/3 accepted does.  The lookup rounds cost little beside the
+  // drafter's (weights on the GPU): they pay.
   {
     const std::vector<int> multi_lookup = {3, 7, 15};
     const std::vector<double> lookup_ms = {6.0, 7.0, 9.0};
@@ -601,13 +728,24 @@ int main() {
     c.begin(true);
     std::vector<RoundCandidate> cands;
     c.candidates(text, 0, &cands);
-    check(cands.size() == 3 && cands[0].choice.width == 3 && cands[1].choice.width == 7 &&
-              cands[2].choice.width == 15 && cands[2].preferred && !cands[0].preferred,
+    check(cands.size() > 3 && cands[0].choice.lookup && cands[0].choice.width == 3 && cands[1].choice.width == 7 &&
+              cands[2].choice.lookup && cands[2].choice.width == 15 && cands[2].preferred && !cands[0].preferred,
           "multi-width lookup offers {3, 7, 15} with 15 preferred on a long match");
+    // A reply's probe is rated as before any lookup round was read (one miss in 64 drafts: a copy expected).
+    check(cands.size() > 3 && cands[0].expected_tokens > 3.8 && cands[0].expected_tokens < 4.0 &&
+              cands[2].expected_tokens > 14.0 && cands[2].expected_tokens < 14.5,
+          "  rated as copies (" + std::to_string(cands.size() > 3 ? cands[0].expected_tokens : 0.0) + " and " +
+              std::to_string(cands.size() > 3 ? cands[2].expected_tokens : 0.0) + " tokens)");
+    bool others = cands.size() > 3;
+    for (size_t k = 3; k < cands.size(); ++k)
+      others = others && !cands[k].choice.lookup && !cands[k].choice.adaptive && !cands[k].preferred &&
+               cands[k].batchable;
+    check(others, "  behind them the controller's rounds: none preferred, none adaptive (" +
+                      std::to_string(cands.size() - 3) + ")");
     // Repeated candidates() calls without commit() do not mutate state.
     std::vector<RoundCandidate> again;
     c.candidates(text, 0, &again);
-    check(again.size() == 3 && c.in_flight_limit() == 2, "candidates() is side-effect-free before commit()");
+    check(again.size() == cands.size() && c.in_flight_limit() == 2, "candidates() is side-effect-free before commit()");
     // Commit width 3 and accept all 3 drafts: must NOT trigger a rest (worth = min(4, 3) = 3).
     c.commit(cands[0].choice, 0);
     check(c.in_flight_limit() == 1, "committing a lookup candidate enters lookup mode");
@@ -615,7 +753,7 @@ int main() {
     append(&next_text, passage, 8, 4);
     c.result(cands[0].choice, true, 3, next_text, 0, true);
     c.candidates(next_text, 0, &cands);
-    check(!cands.empty() && cands.back().choice.lookup, "3/3 accepted on lookup width 3 keeps lookup active");
+    check(!cands.empty() && cands.front().choice.lookup, "3/3 accepted on lookup width 3 keeps lookup active");
     // Accept only 2/3 drafts on lookup width 3: triggers kLookupRest.
     c.commit(cands[0].choice, 0);
     c.result(cands[0].choice, true, 2, next_text, 0, true);
@@ -648,6 +786,125 @@ int main() {
     check(p2.lookup && p2.width == 7 && p2.index == 1,
           "cost-aware narrow lookup picks width 7 over dearer 15 when expected tokens/ms is higher (got " +
               std::to_string(p2.width) + ")");
+
+    // The scheduler takes one of the controller's rounds where a lookup round was there to take (no rows for it
+    // among several sessions' rounds): lookup rests for kLookupRest tokens, the drafter's rounds two in flight.
+    RoundChooser p;
+    p.configure(&kWidths, &kDrafters, &kCost, &multi_lookup, nullptr, &lookup_ms);
+    p.begin(true);
+    p.candidates(text, 0, &cands);
+    check(cands.front().choice.lookup && !cands.back().choice.lookup && !cands.back().preferred,
+          "a lookup round and the controller's to choose from");
+    p.commit(cands.back().choice, 0);
+    check(p.in_flight_limit() == 2, "the controller's round taken: no lookup mode");
+    std::vector<int32_t> on = text;
+    const size_t rests_until = on.size() + RoundChooser::kLookupRest;
+    p.result(cands.back().choice, true, 0, on, 0, true);
+    bool rested = true, two = true;
+    for (int32_t t = 7000; on.size() < rests_until; ++t) {
+      p.candidates(on, 0, &cands);
+      rested = rested && !cands.front().choice.lookup && cands.front().preferred;
+      p.commit(cands.front().choice, 0);
+      two = two && p.in_flight_limit() == 2;
+      p.result(cands.front().choice, true, 0, on, 0, true);
+      on.push_back(t);
+    }
+    check(rested && two, "  lookup rests for the next 32 tokens, the controller's rounds preferred, two in flight");
+    append(&on, passage, 0, 8);
+    p.candidates(on, 0, &cands);
+    check(cands.front().choice.lookup, "  after the rest, lookup rounds to choose from again");
+    // Passed over again: twice the rest.  A lookup round taken, then one passed over: kLookupRest again.
+    size_t at = on.size();
+    p.commit(cands.back().choice, 0);
+    p.result(cands.back().choice, true, 0, on, 0, true);
+    for (int32_t t = 8000; on.size() < at + RoundChooser::kLookupRest; ++t) on.push_back(t);
+    append(&on, passage, 0, 8);  // the text repeats past kLookupRest tokens, within twice as many
+    p.candidates(on, 0, &cands);
+    const bool long_rest = !cands.front().choice.lookup;
+    p.commit(cands.front().choice, 0);
+    p.result(cands.front().choice, true, 0, on, 0, true);
+    for (int32_t t = 9000; on.size() < at + 2 * RoundChooser::kLookupRest; ++t) on.push_back(t);
+    append(&on, passage, 0, 8);
+    p.candidates(on, 0, &cands);
+    check(long_rest && cands.front().choice.lookup, "  a lookup round passed over twice in a row: twice the rest");
+    const RoundChoice taken = cands.front().choice;  // the lookup round of 3 drafts, accepted whole
+    const std::vector<int32_t> copied = p.drafts();
+    p.commit(taken, 0);
+    append(&on, copied, 0, size_t(taken.width));
+    p.result(taken, true, taken.width, on, 0, true);
+    p.candidates(on, 0, &cands);
+    const bool offered = cands.front().choice.lookup;
+    at = on.size();
+    p.commit(cands.back().choice, 0);
+    p.result(cands.back().choice, true, 0, on, 0, true);
+    for (int32_t t = 9500; on.size() < at + RoundChooser::kLookupRest; ++t) on.push_back(t);
+    append(&on, passage, 0, 8);
+    p.candidates(on, 0, &cands);
+    check(taken.lookup && taken.width == 3 && offered && cands.front().choice.lookup,
+          "  after a lookup round taken, one passed over rests kLookupRest tokens again");
+  }
+  // A session whose rounds go out among other sessions': the text starts to repeat with a round in flight.  Where
+  // the others' rounds leave a lookup round its rows (4 for the narrowest, of 3 drafts), the next launch waits for
+  // that round, as alone; where they leave fewer, the session keeps its drafter's rounds, two in flight; alone again
+  // (batched(false)), it waits.
+  {
+    const std::vector<int> multi_lookup = {3, 7, 15};
+    for (const int room : {4, 3}) {
+      RoundChooser c;
+      c.configure(&kWidths, &kDrafters, &kCost, &multi_lookup);
+      c.begin(true);
+      c.batched(true);
+      std::vector<int32_t> t = passage;
+      append(&t, filler);
+      std::vector<RoundCandidate> cands;
+      c.candidates(t, 0, &cands);
+      const RoundChoice r1 = cands.front().choice;
+      c.commit(r1, 0, room);
+      c.candidates(t, 1, &cands);
+      const RoundChoice r2 = cands.front().choice;
+      c.commit(r2, 1, room);
+      append(&t, passage, 0, 8);
+      c.result(r1, true, r1.width, t, 1, true);
+      check(!r1.lookup && !r2.lookup && c.in_flight_limit() == (room >= 4 ? 1 : 2),
+            std::string("the text repeats, the session's rounds among others' that leave a lookup round ") +
+                std::to_string(room) + " rows: " + (room >= 4 ? "the next launch waits" : "two in flight"));
+      if (room < 4) {
+        c.batched(false);
+        append(&t, passage, 8, 2);
+        c.result(r2, true, 1, t, 1, true);
+        check(c.in_flight_limit() == 1, "  alone again: the next launch waits for the round in flight");
+      }
+    }
+  }
+  // A reply's probe that the scheduler passed over is still to come.  A lookup round dearer than any copy repays is
+  // due as the reply's probe alone: passed over (another of the session's rounds taken), it is there again after the
+  // rest; taken and nothing of it kept, no lookup round is due any more, as for a session alone.
+  {
+    const std::vector<int> lookup_w = {15};
+    const std::vector<double> dear = {500.0};
+    RoundChooser c;
+    c.configure(&kWidths, &kDrafters, &kCost, &lookup_w, nullptr, &dear);
+    c.begin(true);
+    c.batched(true);
+    std::vector<int32_t> t = text;
+    std::vector<RoundCandidate> cands;
+    c.candidates(t, 0, &cands);
+    const bool probe = cands.front().choice.lookup && cands.front().preferred && !cands.back().choice.lookup;
+    c.commit(cands.back().choice, 0, FLYX_MAX_ROWS);
+    c.result(cands.back().choice, true, 0, t, 0, true);
+    for (int32_t k = 0; k < RoundChooser::kLookupRest; ++k) t.push_back(7000 + k);
+    append(&t, passage, 0, 8);
+    c.candidates(t, 0, &cands);
+    const bool again = cands.front().choice.lookup;
+    const RoundChoice taken = cands.front().choice;
+    c.commit(taken, 0, FLYX_MAX_ROWS);
+    t.push_back(7900);  // its first draft rejected
+    c.result(taken, true, 0, t, 0, true);
+    for (int32_t k = 0; k < RoundChooser::kLookupRest; ++k) t.push_back(8000 + k);
+    append(&t, passage, 0, 8);
+    c.candidates(t, 0, &cands);
+    check(probe && again && !cands.front().choice.lookup,
+          "a reply's probe passed over is offered again after the rest; taken and nothing kept, no more");
   }
 
   // Wide lookup rounds ({15, 31, 63}): after two 15-draft rounds accepted whole, the widest (alone, never in a batch);
@@ -892,6 +1149,231 @@ int main() {
     for (const auto& item : lb[0].items) lk_rows += item.choice.width + 1;
     check(lb.size() == 1 && lb[0].items.size() == 3 && lk_rows <= FLYX_MAX_ROWS,
           "multi-width lookup narrows to share one batch with drafted sessions (" + std::to_string(lk_rows) + " rows)");
+
+    // Eight sessions that prefer plain decoding at their own prices, a drafter's round of one draft to choose too
+    // (RoundChooser::candidates): their preferred rounds share one batch of 8 rows, and the plan gives every
+    // session whose draft is likely enough its second row; a draft rated too low leaves its session plain.
+    auto plain_first = [&](double tokens) {
+      return std::vector<RoundCandidate>{{{false, 0, 0, -1}, 1.0, round_ms[0], true, true},
+                                         {{false, 1, 1, 0}, tokens, round_ms[1], true, false}};
+    };
+    std::vector<std::vector<RoundCandidate>> plains(8, plain_first(1.6));
+    plains[7] = plain_first(1.05);
+    const auto widened = plan_batches(cost, plains);
+    int widened_rows = 0, last_width = -1;
+    for (const auto& item : widened[0].items) {
+      widened_rows += item.choice.width + 1;
+      if (item.session == 7) last_width = item.choice.width;
+    }
+    check(widened.size() == 1 && widened[0].items.size() == 8 && widened_rows == 15 && last_width == 0,
+          "eight sessions preferring plain decoding: one batch, a draft each where it is likely enough (" +
+              std::to_string(widened_rows) + " rows)");
+    // Preferred rounds that share one batch are never trimmed, whatever the narrower ones are rated.
+    std::vector<std::vector<RoundCandidate>> fits;
+    for (int i = 0; i < 4; ++i) {
+      std::vector<RoundCandidate> s = make_session(0.2);
+      for (auto& c : s) c.preferred = c.choice.width == 3;
+      fits.push_back(s);
+    }
+    const auto kept = plan_batches(cost, fits);
+    bool untrimmed = kept.size() == 1 && kept[0].items.size() == 4;
+    for (const auto& item : kept[0].items) untrimmed = untrimmed && item.choice.width >= 3;
+    check(untrimmed, "preferred rounds that fit one batch keep their rows");
+
+
+    // Eight sessions, three of them with a lookup round to take.  With lookup rounds alone to choose from, the three
+    // and the five others' narrowest rounds are 17 rows: no batch holds them, and every session runs its preferred
+    // round, the five drafting ones each alone.  With the controller's rounds behind the lookup rounds (what
+    // RoundChooser::candidates offers) one batch takes all eight.
+    auto session8 = [&](double p) {
+      std::vector<RoundCandidate> out = make_session(p);
+      for (auto& c : out) c.preferred = false;
+      const RoundCandidate adaptive{{false, 6, 7, 0, true}, 4.0, 31.3, false, true};  // its adaptive round, alone
+      out.insert(out.begin(), adaptive);
+      return out;
+    };
+    std::vector<std::vector<RoundCandidate>> only_lk, with_others;
+    for (int i = 0; i < 8; ++i) {
+      if (i < 3) {
+        only_lk.push_back(lk);
+        std::vector<RoundCandidate> both = lk;
+        for (RoundCandidate c : make_session(0.7)) {
+          c.preferred = false;
+          both.push_back(c);
+        }
+        with_others.push_back(both);
+      } else {
+        only_lk.push_back(session8(0.7));
+        with_others.push_back(session8(0.7));
+      }
+    }
+    const auto storm = plan_batches(cost, only_lk);
+    check(storm.size() > 3, "three lookup rounds and five drafting sessions, lookup rounds alone to choose from: " +
+                                std::to_string(storm.size()) + " launches");
+    const auto calm = plan_batches(cost, with_others);
+    int calm_rows = 0, calm_lookup = 0;
+    for (const auto& item : calm[0].items) {
+      calm_rows += item.choice.width + 1;
+      calm_lookup += item.choice.lookup;
+    }
+    check(calm.size() == 1 && calm[0].items.size() == 8 && calm_rows <= FLYX_MAX_ROWS,
+          "  with the controller's rounds to choose from too: one batch of the eight (" + std::to_string(calm_rows) +
+              " rows, " + std::to_string(calm_lookup) + " lookup rounds)");
+    // One of the sessions looks up.  The batch is planned without the lookup round first (the session by its other
+    // candidates); the lookup round then takes the rows the others' rounds leave it, and no other session's round
+    // changes for it.  Eight sessions whose drafts pay: their rounds fill the batch, and the lookup round is left
+    // (RoundChooser::commit rests it).  Seven: it is taken only where the six others leave it its 4 rows.
+    auto widths_of = [](const std::vector<ScheduledBatch>& plan, size_t n, int* lookup_width, int* rows) {
+      std::vector<int> w(n, -1);
+      *lookup_width = -1;
+      *rows = 0;
+      for (const auto& item : plan[0].items) {
+        w[item.session] = item.choice.width;
+        *rows += item.choice.width + 1;
+        if (item.choice.lookup) *lookup_width = item.choice.width;
+      }
+      return w;
+    };
+    auto no_lookup = [](std::vector<RoundCandidate> cands) {  // a session's candidates without its lookup rounds
+      std::vector<RoundCandidate> out;
+      for (const RoundCandidate& c : cands)
+        if (!c.choice.lookup) out.push_back(c);
+      return out;
+    };
+    // A plan's log U: the sessions' mean log tokens less the log of its launches' time, a launch that holds a lookup
+    // round priced with the host's turn.
+    auto log_u = [](const BatchCostModel& c, const std::vector<std::vector<RoundCandidate>>& sessions,
+                    const std::vector<ScheduledBatch>& plan) {
+      double log_e = 0, ms = 0;
+      int m = 0;
+      for (const ScheduledBatch& batch : plan) {
+        std::vector<const RoundCandidate*> picked;
+        int rows = 0;
+        bool lookup = false;
+        for (const ScheduledRound& item : batch.items)
+          for (const RoundCandidate& cand : sessions[item.session])
+            if (cand.choice.lookup == item.choice.lookup && cand.choice.index == item.choice.index &&
+                cand.choice.adaptive == item.choice.adaptive) {
+              picked.push_back(&cand);
+              log_e += std::log(std::max(1.0, cand.expected_tokens));
+              rows += cand.choice.width + 1;
+              lookup = lookup || cand.choice.lookup;
+              ++m;
+              break;
+            }
+        ms += c.batch_ms(rows, int(batch.items.size()), c.shared_draft_ms(picked)) + (lookup ? c.turn_ms() : 0.0);
+      }
+      return log_e / m - std::log(ms);
+    };
+    for (const int n : {7, 8}) {
+      std::vector<std::vector<RoundCandidate>> one_lk = {with_others[0]};
+      for (int i = 1; i < n; ++i) one_lk.push_back(session8(0.9));
+      std::vector<std::vector<RoundCandidate>> none_lk = one_lk;
+      none_lk[0] = no_lookup(one_lk[0]);
+      const auto held = plan_batches(cost, one_lk), plain_plan = plan_batches(cost, none_lk);
+      int taken = -1, rows = 0, none = -1, rows_without = 0;
+      const auto with = widths_of(held, size_t(n), &taken, &rows);
+      const auto without = widths_of(plain_plan, size_t(n), &none, &rows_without);
+      bool others_same = true, all_draft = true;
+      int others_rows = 0;
+      for (int i = 1; i < n; ++i) {
+        others_same = others_same && with[size_t(i)] == without[size_t(i)];
+        all_draft = all_draft && with[size_t(i)] >= 1;
+        others_rows += without[size_t(i)] + 1;
+      }
+      const int left = FLYX_MAX_ROWS - others_rows;
+      const double u = log_u(cost, one_lk, held), u_without = log_u(cost, one_lk, plain_plan);
+      check(held.size() == 1 && int(held[0].items.size()) == n && plain_plan.size() == 1 && none < 0 &&
+                rows <= FLYX_MAX_ROWS && all_draft && others_same && (taken < 0 || taken + 1 <= left) &&
+                (taken >= 0 || with[0] == without[0]) && (n < 8 || taken < 0) && u >= u_without - 1e-9,
+            "  one lookup round among " + std::to_string(n) + " sessions: " +
+                (taken >= 0 ? "taken (" + std::to_string(taken) + " drafts)" : std::string("left")) + ", " +
+                std::to_string(left) + " rows left to it, " + std::to_string(rows) + " rows in all, " +
+                (others_same ? "the other sessions' rounds as without it" : "another session's round changed") +
+                ", log U " + std::to_string(u) + " against " + std::to_string(u_without) + " without it");
+    }
+    // Four sessions, three of them drafts that seldom pay: the lookup round takes rows they leave, and each of the
+    // three keeps the round the plan without the lookup round gives it, in one batch that scores better than that
+    // plan.  With a host's turn that outweighs what the lookup round adds (the batch after it waits for the host), it
+    // is left.
+    {
+      std::vector<std::vector<RoundCandidate>> four = {with_others[0]};
+      for (int i = 1; i < 4; ++i) four.push_back(session8(0.35));
+      std::vector<std::vector<RoundCandidate>> four_plain = four;
+      four_plain[0] = no_lookup(four[0]);
+      int none = 0, taken = 0, dear = 0, rows = 0, rows_without = 0, rows_dear = 0;
+      const auto plan_without = plan_batches(cost, four_plain), plan_with = plan_batches(cost, four);
+      const auto without = widths_of(plan_without, 4, &none, &rows_without);
+      const auto with = widths_of(plan_with, 4, &taken, &rows);
+      const double u = log_u(cost, four, plan_with), u_without = log_u(cost, four, plan_without);
+      check(none < 0 && taken >= 3 && with[1] == without[1] && with[2] == without[2] && with[3] == without[3] &&
+                rows <= FLYX_MAX_ROWS && rows > rows_without && plan_with.size() == 1 && u > u_without,
+            "a lookup round in the rows the other sessions' rounds leave: " + std::to_string(taken) +
+                " drafts beside rounds of " + std::to_string(with[1]) + ", " + std::to_string(with[2]) + " and " +
+                std::to_string(with[3]) + " drafts, the three as without it (" + std::to_string(rows) +
+                " rows), log U " + std::to_string(u) + " against " + std::to_string(u_without) + " without it");
+      BatchCostModel waits = cost;
+      waits.set_turn(40.0);
+      const auto turned = widths_of(plan_batches(waits, four), 4, &dear, &rows_dear);
+      check(dear < 0 && turned == without && cost.turn_ms() == 0.0 && waits.turn_ms() == 40.0,
+            "  a host's turn that costs more than the lookup round adds: the lookup round is left");
+    }
+    // Every session has a lookup round to take (replies that copy their prompts): eight of them.  The plan without
+    // lookup rounds fills the rows with the sessions' narrowest rounds, and a lookup round stands in for a session's
+    // planned round only where it takes no more rows than the batch has left beside the others' rounds as planned:
+    // within FLYX_MAX_ROWS rows the eight sessions' narrowest rounds fill the batch, and no lookup round goes out.
+    {
+      std::vector<RoundCandidate> copies = {  // lookup rounds whose drafts are nearly all accepted
+          {{true, 0, 3, -1}, 1.0 + 0.95 * 3, 16.5, true, false},
+          {{true, 1, 7, -1}, 1.0 + 0.95 * 7, 24.5, true, false},
+          {{true, 2, 15, -1}, 1.0 + 0.95 * 15, 36.5, true, true},
+      };
+      for (RoundCandidate c : make_session(0.9)) {
+        c.preferred = false;
+        copies.push_back(c);
+      }
+      std::vector<std::vector<RoundCandidate>> copying(8, copies);
+      int lookups16 = 0, rows16 = 0;
+      const auto full = plan_batches(cost, copying);
+      for (const auto& item : full[0].items) {
+        lookups16 += item.choice.lookup;
+        rows16 += item.choice.width + 1;
+      }
+      check(full.size() == 1 && full[0].items.size() == 8 && rows16 <= FLYX_MAX_ROWS && lookups16 == 0,
+            "  within FLYX_MAX_ROWS rows the eight sessions' rounds fill the batch: " + std::to_string(lookups16) +
+                " lookup rounds (" + std::to_string(rows16) + " rows)");
+    }
+  }
+
+  // HostTurn: the host's own part from the first round read to a launch with none in flight behind it, a moving
+  // average; a launch with rounds in flight, or after a wait of a round of one row or more, or with no round read
+  // since the last (a session alone), teaches nothing; a round's end is seen half the scheduler's sleep after it.
+  {
+    const auto same_ms = [](double a, double b) { return std::abs(a - b) < 1e-9; };
+    HostTurn t;
+    bool ok = t.ms() == 0.0;
+    t.slept(0.2);
+    ok = ok && same_ms(t.ms(), HostTurn::kSeenInSleep * 0.2);
+    t.read(10.0);
+    t.read(11.0);  // not the first since the launch
+    t.launched(12.0, true, 5.0);
+    ok = ok && same_ms(t.ms(), 2.0 + HostTurn::kSeenInSleep * 0.2);
+    t.read(20.0);
+    t.launched(30.0, true, 5.0);  // a pause, no turn
+    t.read(40.0);
+    t.launched(41.0, false, 5.0);  // rounds in flight behind it
+    t.read(50.0);
+    t.forget_read();  // a session ran alone
+    t.launched(51.0, true, 5.0);
+    ok = ok && same_ms(t.ms(), 2.0 + HostTurn::kSeenInSleep * 0.2);
+    t.read(60.0);
+    t.launched(63.0, true, 5.0);
+    t.slept(0.4);
+    const double host = HostTurn::kKeep * 2.0 + HostTurn::kTake * 3.0;
+    const double sleep = HostTurn::kKeep * 0.2 + HostTurn::kTake * 0.4;
+    ok = ok && same_ms(t.ms(), host + HostTurn::kSeenInSleep * sleep);
+    check(ok, "HostTurn: the host's part of a launch with none in flight behind it and half the sleep (" +
+                  std::to_string(t.ms()) + " ms)");
   }
 
   // LookupDrafter flat hash table: latest match wins, periodic repeat, cut() invalidates stale entries, growth/rehash.
@@ -1146,6 +1628,46 @@ int main() {
     const int pays = run(3, 3, 28.0, 400, 300, &late, &fixed);
     check(pays == 400, "adaptive rounds of 4 tokens in 28 ms (priced at 22.8): the adaptive round every round (" +
                            std::to_string(pays) + " of 400)");
+    // Among other sessions' rounds (batched()) the clock times none of the session's rounds and every session's
+    // drafts cost the batch the same: the session whose adaptive rounds took 29 ms alone is priced there at the
+    // engine's costs (its candidates' and its controller's choice: a drafter's round every round, 16.4 ms for one
+    // draft), as a session that never ran alone is; alone again, at what its clock measured (plain decoding).
+    {
+      RoundChooser rc;
+      rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps);
+      rc.begin(false, true, true);
+      std::vector<int32_t> text = range(1, 30000);
+      int k = 0;
+      auto drafted = [&](int n, bool timed) {  // n rounds as the chooser names them: how many drafted
+        int count = 0;
+        for (int i = 0; i < n; ++i) {
+          const RoundChoice r = rc.next(text, 0);
+          const int accepted = r.drafter >= 0 && k++ % 3 < 2 ? 1 : 0;
+          count += r.drafter >= 0;
+          for (int t = 0; t <= accepted; ++t) text.push_back(7);
+          rc.result(r, true, accepted, text, 0, true, 0, r.adaptive ? 1 : -1, nullptr, nullptr,
+                    !timed ? 0.0 : r.adaptive ? 29.0 : r.drafter < 0 ? 12.7 : 0.0);
+        }
+        return count;
+      };
+      drafted(100, true);
+      const int alone = drafted(96, true);
+      rc.batched(true);
+      std::vector<RoundCandidate> cands;
+      rc.candidates(text, 0, &cands);
+      bool engine_priced = !cands.empty();
+      for (const RoundCandidate& c : cands)
+        if (c.choice.drafter == 0 && !c.choice.adaptive)
+          engine_priced = engine_priced && std::abs(c.solo_ms - costs[c.choice.index]) < 1e-9;
+      const int shared = drafted(96, false);
+      rc.batched(false);
+      const int again = drafted(96, true);
+      check(alone <= 96 * SpecController::kRetryShare + 1 && engine_priced && shared == 96 &&
+                again <= 96 * SpecController::kRetryShare + 1,
+            "  the same session among other sessions' rounds: priced at the engine's costs, a drafter's round every "
+            "round (" + std::to_string(shared) + " of 96; alone before " + std::to_string(alone) + ", alone after " +
+                std::to_string(again) + ")");
+    }
   }
 
   // A session whose device cannot stop a drafter's adaptive round (seq_stops_on_device 0: a PLE store's host calls,

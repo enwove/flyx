@@ -41,6 +41,7 @@
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
+#include "tests/common/wide_rounds.h"
 
 using namespace flyx;
 using json = nlohmann::json;
@@ -328,12 +329,15 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
 
 // Rounds of several sequences: sequences, each at the end of its own prompt, run rounds together
 // (launch_batch) with the plans given, whose drafters and widths may differ; each gets, round after round, the ring
-// entries (tokens, drafts, how many accepted, position) the same rounds give it alone.
+// entries (tokens, drafts, how many accepted, position) the same rounds give it alone, and where every plan is plain
+// decoding its row of the head's logits too (the ABI's logits): the bits of its round alone, whichever sequence's
+// buffers the backend scored the round's rows into.
 // The second creation order exercises independent page bindings in a permuted batch.
 void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<size_t>& plan_of,
                   const std::string& what, int expected_drafts = -1, bool permuted = false) {
   const auto* api = e->api();
-  const size_t n = prompts.size();
+  const size_t n = prompts.size(), vocab = size_t(e->model().desc().vocab);
+  const bool plain = std::all_of(plan_of.begin(), plan_of.end(), [&](size_t p) { return e->widths()[p] == 0; });
   std::string err;
   std::vector<std::unique_ptr<Session>> alone, together;
   std::vector<flyx_plan*> plans;
@@ -416,9 +420,11 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
   std::string why;
   for (int r = 0; r < 6 && ok; ++r) {
     std::vector<flyx_round_result> a(n), b(n);
+    std::vector<std::vector<float>> la(plain ? n : 0, std::vector<float>(vocab)), lb(la);
     // Interleave independent rounds with batches so the most recent publication belongs to a different session.
     for (size_t i = 0; i < n; ++i)
-      ok = ok && launch_on(e, plans[i], *alone[i], &g, &why) && api->read(alone[i]->seq(), &a[i]) == 0;
+      ok = ok && launch_on(e, plans[i], *alone[i], &g, &why) && api->read(alone[i]->seq(), &a[i]) == 0 &&
+           (!plain || api->logits(alone[i]->seq(), 0, la[i].data()) == 0);
     ok = ok && launch_together(e, plans, members, gens, &why);
     for (size_t i = 0; i < n; ++i) ok = ok && api->read(seqs[i], &b[i]) == 0;
     if (!ok) {
@@ -431,11 +437,13 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
               x.stopped == y.stopped && x.n_drafts == y.n_drafts &&
               (expected_drafts < 0 || x.n_drafts == expected_drafts) &&
               std::equal(x.tokens, x.tokens + x.n_tokens, y.tokens) &&
-              std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts);
+              std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts) &&
+              (!plain || (api->logits(seqs[i], 0, lb[i].data()) == 0 && la[i] == lb[i]));
     }
   }
   check(ok && total > 0 && same == total, what + ": each sequence gets what it gets alone (" + std::to_string(same) +
-                                              " of " + std::to_string(total) + " ring entries)");
+                                              " of " + std::to_string(total) + " ring entries" +
+                                              (plain ? " and rows of the logits" : "") + ")");
   if (permuted) {
     const auto remaining = pool_bytes(alone.back()->plan_session_id());
     alone.pop_back();
@@ -1029,15 +1037,41 @@ void adaptive_stopping(const std::string& model, const std::string& backend, con
   sampled.temperature = 0.8f;
   sampled.seed = 7;
   constexpr int kTokens = 48;
-  bool same = true;
+  bool same = true, verified = true;
+  int stopped = 0;  // drafter's rounds that verified a checkpoint of its adaptive plan
   for (const SamplingParams& sp : {SamplingParams{}, sampled}) {
     Session a(on.get()), b(off.get());
     if (!init_checked(a) || !init_checked(b)) return;
-    same = same && gen(a, prompt, kTokens, nullptr, sp).tokens == gen(b, prompt, kTokens, nullptr, sp).tokens;
+    std::vector<flyx_round_result> trace;
+    std::vector<int> which;
+    a.trace_rounds = &which;
+    const std::vector<int32_t> tokens = gen(a, prompt, kTokens, &trace, sp).tokens;
+    a.trace_rounds = nullptr;
+    same = same && tokens == gen(b, prompt, kTokens, nullptr, sp).tokens;
+    // The drafts a round's result says it verified (the ring's n_drafts; `flyx bench --prompts --json` records it a
+    // round): plain decoding's none, a drafter's round its chain's width or, stopped by the drafter's adaptive plan,
+    // one of its checkpoints; never fewer than the round accepted.
+    const auto& cps = on->adaptive_checkpoints();
+    for (size_t k = 1; k < trace.size() && k < which.size(); ++k) {
+      const flyx_round_result& r = trace[k];
+      bool ok = r.n_accepted <= r.n_drafts;
+      if (which[k] >= 0) {
+        const size_t i = size_t(which[k]);
+        const int d = on->round_drafters()[i];
+        const bool at_checkpoint = d >= 0 && on->adaptive_plan(d) && size_t(d) < cps.size() &&
+                                   std::find(cps[size_t(d)].begin(), cps[size_t(d)].end(), r.n_drafts) !=
+                                       cps[size_t(d)].end();
+        ok = ok && (d < 0 ? r.n_drafts == 0 : r.n_drafts == on->widths()[i] || at_checkpoint);
+        stopped += at_checkpoint;
+      }
+      verified = verified && ok;
+    }
   }
   check(same, "adaptive stopping on and off (" + std::string(planned ? "active, " : "inactive, ") +
                   std::to_string(planned) + " of " + std::to_string(on->model().drafters()) +
                   " drafters planned): the same tokens, greedy and sampled");
+  check(verified, "adaptive stopping: a round's result says the drafts it verified, a drafter's its chain's width "
+                  "or a checkpoint of its adaptive plan (" + std::to_string(stopped) + " rounds at a checkpoint)");
 }
 
 // The end of the context, the same on every backend (flyx_room): plain
@@ -1530,13 +1564,11 @@ void wide_block(const std::string& model, const std::string& backend,
 
 // Wide lookup rounds (the backend option wide=1: up to FLYX_MAX_WIDE_ROWS rows, every row a 16-row round's bits):
 // rounds of 31, 47 and 63 given drafts, plain decoding's own continuation so that every row is accepted, give its
-// tokens; so do drafts that go wrong part way, rejected there.  An NVFP4 model takes the 17..64-row GEMMs, a bf16 one
-// 16 rows at a time.
+// tokens; so do drafts that go wrong part way, rejected there (wide_lookup_walk).  An NVFP4 model takes the 17..64-row
+// GEMMs, a bf16 one 16 rows at a time.
 // `plain`: the engine whose plain decoding they are held to; `wide`: one with wide rows (wide=1) and lookup rounds.
 void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what) {
-  std::vector<size_t> ks;
-  for (size_t k = 0; k < wide->lookup_widths().size(); ++k)
-    if (wide->lookup_widths()[k] > FLYX_MAX_ROWS - 1) ks.push_back(k);
+  const std::vector<size_t> ks = wide_lookup_plans(*wide);
   check(ks.size() == plan::wide_given_widths().size(), what + ": lookup rounds of 31, 47 and 63 drafts lowered");
   if (ks.empty()) return;
   constexpr int kTokens = 320;
@@ -1546,41 +1578,16 @@ void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& pro
   Session s(wide);
   if (!init_checked(s)) return;
   gen(s, prompt, 1);  // the prompt and ref[0], the next round's anchor
-  size_t at = 1;      // ref[at]: the token after the anchor
-  bool same = true;
-  int rounds = 0, longest = 0, cut = 0;
-  for (int i = 0; same; ++i) {
-    const size_t k = ks[size_t(i) % ks.size()];
-    const int w = wide->lookup_widths()[k];
-    if (at + size_t(w) + 1 > ref.size()) break;
-    std::vector<int32_t> d(ref.begin() + std::ptrdiff_t(at), ref.begin() + std::ptrdiff_t(at) + w);
-    const bool wrong = i % 4 == 3;  // one draft wrong past the first 16 rows (after a whole round of each width)
-    if (wrong) {
-      const size_t j = size_t(FLYX_MAX_ROWS + (i * 7) % (w - FLYX_MAX_ROWS));
-      d[j] = d[j] == 1 ? 2 : 1;
-    }
-    flyx_gen_params g{};
-    g.top_p = 1.f;
-    g.drafts = d.data();
-    g.n_drafts = w;
-    g.drafts_at = static_cast<int32_t>(prompt.size() + at);
-    flyx_round_result r{};
-    if (wide->api()->launch(wide->lookup_plan(k), s.seq(), &g) != 0 || wide->api()->read(s.seq(), &r) != 0) {
-      check(false, what + ": launch and read");
-      return;
-    }
-    for (int t = 0; t < r.n_tokens && same; ++t)
-      same = at + size_t(t) < ref.size() && r.tokens[t] == ref[at + size_t(t)];
-    if (wrong) cut += r.n_accepted < w;
-    longest = std::max(longest, r.n_accepted);
-    at += size_t(r.n_tokens);
-    ++rounds;
+  const WideWalk walk = wide_lookup_walk(*wide, s, prompt, ref);
+  if (!walk.launched) {
+    check(false, what + ": launch and read");
+    return;
   }
-  check(same && rounds >= 4 && longest == FLYX_MAX_WIDE_ROWS - 1 && cut > 0,
-        what + ": " + std::to_string(rounds) + " rounds of 31 to 63 drafts give plain decoding's tokens" +
-            (same ? "" : " (NOT: they differ at " + std::to_string(at) + ")") + " (" +
-            std::to_string(at) + " of them; " + std::to_string(longest) + " accepted at most, " + std::to_string(cut) +
-            " cut at a wrong draft)");
+  check(walk.same && walk.rounds >= 4 && walk.longest == FLYX_MAX_WIDE_ROWS - 1 && walk.cut > 0,
+        what + ": " + std::to_string(walk.rounds) + " rounds of 31 to 63 drafts give plain decoding's tokens" +
+            (walk.same ? "" : " (NOT: they differ at " + std::to_string(walk.at) + ")") + " (" +
+            std::to_string(walk.at) + " of them; " + std::to_string(walk.longest) + " accepted at most, " +
+            std::to_string(walk.cut) + " cut at a wrong draft)");
 }
 
 void wide_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
