@@ -419,6 +419,7 @@ void test_pageable_kv_ops();
 void test_ring_publish();
 void test_quantize_nvfp4();
 void test_quantize_rows_nvfp4_widths();
+void test_rmsnorm_nvfp4();
 void test_hc();
 void test_hc_prefill_tma_mix();
 void test_sparse_index();
