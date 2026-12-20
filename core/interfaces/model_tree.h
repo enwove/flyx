@@ -124,12 +124,11 @@ inline const SessionKvGeometry* bound_kv_geometry(const ManifestRequest& req) {
 // sink prefix and ring_pad matching KvRef::slot_of in backends/cuda/kernels/kernels.cuh:955-959).
 //
 // Sizes.  Bound (the request carries a SessionKvGeometry with a kv_cap): a linear cache and the packed 2-bit draft hold
-// kv_cap positions, and a window cache's ring is the backend's swa_ring_slots, window_cache_ring_slots(window, sink,
-// rows_cap, wide_rows, kv_cap, n_kv, head_dim): its window and a wide pass's rows where its bytes and the context
-// allow, else rows_cap's, linear (kv_cap slots) where that ring would not be fewer slots: one size, one plane split and
-// one draft layout for every manifest of the session, whatever its phase, pass rows or round width.  Unbound: the
-// request's context plus a round's headroom, and a ring from ring_session_rows_cap and the request's round by the same
-// rule (the static sizing; it moves with round_rows).
+// kv_cap positions, and a window cache's ring is the backend's swa_ring_slots, window_ring_slots(window, sink,
+// rows_cap, wide_rows, kv_cap), linear (kv_cap slots) where that ring would not be fewer slots: one size, one plane
+// split and one draft layout for every manifest of the session, whatever its phase, pass rows or round width.
+// Unbound: the request's context plus a round's headroom, and a ring from ring_session_rows_cap and the request's
+// round (the static sizing; it moves with round_rows).
 class KvCache {
  public:
   int n_kv = 0;
@@ -182,10 +181,10 @@ class KvCache {
   int64_t ring_slots(const ManifestRequest& req) const {
     if (is_global() || is_draft_2bit) return 0;
     if (const SessionKvGeometry* g = bound_kv_geometry(req))
-      return op_sizing::window_cache_ring_slots(window, sink, g->rows_cap, g->wide_rows, g->kv_cap, n_kv, head_dim);
+      return op_sizing::window_ring_slots(window, sink, g->rows_cap, g->wide_rows, g->kv_cap);
     const int64_t cap = context_cap(req);
     const int64_t wide = std::max<int64_t>(req.round_rows, FLYX_MAX_ROWS);
-    return op_sizing::window_cache_ring_slots(window, sink, ring_session_rows_cap, wide, cap, n_kv, head_dim);
+    return op_sizing::window_ring_slots(window, sink, ring_session_rows_cap, wide, cap);
   }
 
   bool is_ring(const ManifestRequest& req) const { return ring_slots(req) > 0; }

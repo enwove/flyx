@@ -85,8 +85,7 @@ inline double expected_expert_touch_share(int rows, int top_k, int n_experts) {
 
 // ---- K/V cache, Strata draft layout, & sliding-window ring geometry -----------------------------
 
-// Default backend session rows_cap before plan lowering: the engine's automatic prefill pass (Engine::load), which
-// the permanent prefill plan and its shared row buffers take.
+// Default backend session rows_cap before plan lowering.
 constexpr int64_t kDefaultRingSessionRowsCap = 256;
 
 // Exact K/V bytes for one sequence position (K + V, plus per-head float32 scales when FP8).
@@ -178,46 +177,12 @@ inline uint64_t kv_draft_2bit_row_bytes(int n_kv, int head_dim) {
   return codes + grids;
 }
 
-// Ring slot count for a sliding-window K/V cache (0 when linear layout: slot == position): its first `sink`
-// positions kept for good, then the window plus the rows one prefill pass writes at once (rows_cap) or the rows of
-// the rounds a rewind reaches back across (FLYX_ROUND_SLOTS rounds and a wide round's), in whole 64-slot tiles.  0
-// where the ring would not be fewer slots than the cache's `cap` positions.
+// Ring slot count for a sliding-window K/V cache (0 when linear layout: slot == position).
 inline int64_t window_ring_slots(int64_t window, int64_t sink, int64_t rows_cap, int64_t wide_rows, int64_t cap) {
   if (window <= 0 || cap <= 0) return 0;
   const int64_t span = std::max<int64_t>(int64_t(FLYX_ROUND_SLOTS) * FLYX_MAX_ROWS + wide_rows, rows_cap);
   const int64_t ring = (std::max<int64_t>(sink, 0) + window + span + 63) / 64 * 64;
   return ring < cap ? ring : 0;
-}
-
-// The rows of one prompt pass a sliding-window cache's ring keeps room for past its sink and window, where the
-// session's permanent prefill plans write fewer (rows_cap: kDefaultRingSessionRowsCap at the automatic pass): a pass
-// the planner widens past them (a prefill loan's, up to seq_limits' max_rows, which an attention block's ring bounds
-// at ring - window - sink) then runs as one instead of being cut back to rows_cap.
-constexpr int64_t kWindowRingPassRows = 2048;
-// The most that room may add to one cache past rows_cap's ring, in binary16 K and V rows (n_kv x head_dim x 2 x 2
-// bytes a slot) whatever the cache stores, so the target's and the drafter's sizings of a cache count alike.  The
-// ring is the one fixed cost of a wide pass: every session keeps it on the device for its life and every checkpoint
-// copies it (FLYX_CHECKPOINTS pinned slots), where the pass's own row buffers are a loan of the memory free when it
-// runs.  A cache of wide rows (many or wide K/V heads) widens less, and one past 64 KiB a slot not at all: on a model
-// whose context is what device memory holds, a wide ring would cost the context more than it saves the passes.
-constexpr uint64_t kWindowRingPassBytes = uint64_t(4) << 20;
-
-// Ring slot count for a session's sliding-window K/V cache, of its own window (the target's and a drafter's sliding
-// layers; never a ring an option's window gives a full-attention cache): window_ring_slots of rows_cap, widened to
-// keep up to kWindowRingPassRows pass rows past the sink and window, by whole tiles, as far as
-// kWindowRingPassBytes holds them and the ring then takes at most half of `cap`'s positions (a short context keeps
-// rows_cap's ring: its passes are few and its rings the ones it wraps).  rows_cap's ring where nothing widens (rows_cap
-// at or past kWindowRingPassRows, no K/V heads), 0 where rows_cap's ring is linear.  The backend's swa_ring_slots and
-// the model tree's KvCache::ring_slots both take it, so an OWNER session's manifests state the slots it holds.
-inline int64_t window_cache_ring_slots(int64_t window, int64_t sink, int64_t rows_cap, int64_t wide_rows, int64_t cap,
-                                       int n_kv, int head_dim) {
-  const int64_t ring = window_ring_slots(window, sink, rows_cap, wide_rows, cap);
-  const uint64_t row = kv_exact_row_bytes(n_kv, head_dim, /*fp8=*/false);
-  if (ring <= 0 || row == 0 || rows_cap >= kWindowRingPassRows) return ring;
-  const int64_t wide = window_ring_slots(window, sink, kWindowRingPassRows, wide_rows, INT64_MAX);
-  const int64_t room = int64_t(kWindowRingPassBytes / row) / 64 * 64;
-  const int64_t widened = std::min(wide, ring + room);
-  return widened > ring && widened <= cap / 2 ? widened : ring;
 }
 
 // Physical slot index of sequence position `pos` in a ring K/V cache.

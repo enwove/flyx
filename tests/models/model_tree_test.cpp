@@ -140,24 +140,23 @@ void test_typed_ports_and_valid_bytes() {
   check(gkv.valid_bytes(req, step) == 16384ull * gkv.row_bytes(req),
         "Global KV valid_bytes counts only positions filled so far [0, pos_end)");
 
-  // KvCache: SWA-1024 ring (window 1024 + span 256 -> 1280 slots, widened at this context by the 1024 slots 4 MiB of
-  // binary16 rows of 8 heads of 128 hold, toward a 2048-row pass: 2304), with and without sink/ring_pad
+  // KvCache: SWA-1024 ring (window 1024 + span 256 -> 1280 slots), with and without sink/ring_pad
   KvCache skv;
   skv.n_kv = 8;
   skv.head_dim = 128;
   skv.window = 1024;
-  check(skv.is_ring(req) && skv.total_slots(req) == 2304, "SWA-1024 ring has 2304 slots");
-  // When step spans > ring period (8192 + 1023 > 2304), valid_spans must emit ONE non-overlapping span [0, 2304),
+  check(skv.is_ring(req) && skv.total_slots(req) == 1280, "SWA-1024 ring has 1280 slots");
+  // When step spans > ring period (8192 + 1023 > 1280), valid_spans must emit ONE non-overlapping span [0, 1280),
   // never two overlapping spans that double-count slots.
   const auto swa_spans = skv.valid_spans(req, step);
-  check(swa_spans.size() == 1 && swa_spans[0].offset == 0 && swa_spans[0].bytes == 2304ull * skv.row_bytes(req),
+  check(swa_spans.size() == 1 && swa_spans[0].offset == 0 && swa_spans[0].bytes == 1280ull * skv.row_bytes(req),
         "SWA full-ring wrap emits one non-overlapping span covering the ring once");
 
   // SWA ring with sink=4 and ring_pad=2: KvRef::slot_of layout
   KvCache sink_kv = skv;
   sink_kv.sink = 4;
   sink_kv.ring_pad = 2;
-  check(sink_kv.total_slots(req) == 2368, "sink=4 pushes round64(4+1024+256) to 1344 slots, widened by 1024: 2368");
+  check(sink_kv.total_slots(req) == 1344, "sink=4 pushes round64(4+1024+256) to 1344 slots");
   StepContext short_step = step;
   short_step.rows = 10;
   short_step.pos_begin = 100;
@@ -489,8 +488,7 @@ void test_kv_slot_size_matches_backend_layout() {
   check_layout(small_layout(true), "synthetic");
 
   // Also check Inkling-2-Mini production dimensions (n_kv=8, head_dim=128, window=1024):
-  // window K/V plane slot must be 1056 B (fp8) and 2048 B (bf16), with 2304 ring slots at ctx=33280 (1280 widened by
-  // the 1024 slots of 4 MiB of binary16 rows, fp8 or not).
+  // window K/V plane slot must be 1056 B (fp8) and 2048 B (bf16), with 1280 ring slots at ctx=33280.
   KvCache mini_swa;
   mini_swa.n_kv = 8;
   mini_swa.head_dim = 128;
@@ -503,13 +501,13 @@ void test_kv_slot_size_matches_backend_layout() {
   r32.kv_fp8 = true;
   check(mini_swa.uses_fp8(r32), "Inkling-2-Mini SWA-1024 cache uses FP8 when req.kv_fp8=true");
   check(mini_swa.row_bytes(r32) == 2ull * 1056, "Inkling-2-Mini SWA-1024 FP8 K+V row is 2 * 1056 B");
-  check(mini_swa.capacity_bytes(r32) / 2 == 2304ull * 1056,
-        "Inkling-2-Mini SWA-1024 FP8 plane is 2304 * 1056 = 2433024 B");
+  check(mini_swa.capacity_bytes(r32) / 2 == 1280ull * 1056,
+        "Inkling-2-Mini SWA-1024 FP8 plane is 1280 * 1056 = 1351680 B");
   r32.kv_fp8 = false;
   check(!mini_swa.uses_fp8(r32), "Inkling-2-Mini SWA-1024 cache uses BF16 when req.kv_fp8=false");
   check(mini_swa.row_bytes(r32) == 2ull * 2048, "Inkling-2-Mini SWA-1024 BF16 K+V row is 2 * 2048 B");
-  check(mini_swa.capacity_bytes(r32) / 2 == 2304ull * 2048,
-        "Inkling-2-Mini SWA-1024 BF16 plane is 2304 * 2048 = 4718592 B");
+  check(mini_swa.capacity_bytes(r32) / 2 == 1280ull * 2048,
+        "Inkling-2-Mini SWA-1024 BF16 plane is 1280 * 2048 = 2621440 B");
 }
 
 void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
@@ -982,28 +980,15 @@ void test_window_drafter_tail_taps() {
     if (o.name == "drafter K/V 0") full_kv = o.bytes == uint64_t(flat->kv_cap) * 32 * 2 * sizeof(uint16_t);
   check(full_kv, "window taps: the flat cache is charged for all positions");
 
-  // The same objects and steps but the taps' bytes and the trimmed slices' uses: decoding is untouched.  The drafter's
-  // cache alone may differ: with the window the session's DFlash2 ring (draft_ring_slots), without it the cache's own
-  // window ring (KvCache::ring_slots: room for a 2048-row pass past the window at this context, 4096 slots).
+  // The same objects and steps but the taps' bytes and the trimmed slices' uses: decoding is untouched.
   ManifestRequest dec;
   dec.phase = ManifestPhase::decode, dec.round_rows = FLYX_MAX_ROWS, dec.context = kRows, dec.speculation = true;
   dec.kv_geometry = geometry;
   const ResourceManifest d0 = gen(build(0), dec), d1 = gen(windowed, dec);
   bool dec_same = d0.objects.size() == d1.objects.size() && d0.steps.size() == d1.steps.size();
-  bool drafter_kv = false;
-  const uint64_t drafter_row = 32 * 2 * sizeof(uint16_t);
-  for (size_t i = 0; dec_same && i < d0.objects.size(); ++i) {
-    dec_same = d0.objects[i].name == d1.objects[i].name;
-    if (d0.objects[i].name == "drafter K/V 0")
-      drafter_kv = d1.objects[i].bytes == uint64_t(ring) * drafter_row &&
-                   d0.objects[i].bytes == uint64_t(op_sizing::window_cache_ring_slots(kWindow, 0, 256, FLYX_MAX_ROWS,
-                                                                                     geometry->kv_cap, 1, 32)) *
-                                              drafter_row &&
-                   d0.objects[i].bytes == 4096ull * drafter_row;
-    else
-      dec_same = dec_same && d0.objects[i].bytes == d1.objects[i].bytes;
-  }
-  check(dec_same && drafter_kv, "window taps: a round's manifest is the same with or without the window");
+  for (size_t i = 0; dec_same && i < d0.objects.size(); ++i)
+    dec_same = d0.objects[i].bytes == d1.objects[i].bytes && d0.objects[i].name == d1.objects[i].name;
+  check(dec_same, "window taps: a round's manifest is the same with or without the window");
 }
 
 // Routed MoE blocks in the generic workspace (gpt-oss-20b's shapes: hidden 2880, 32 experts of 2880, top 4): the parts

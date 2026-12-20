@@ -1,9 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The unified prefill pass list (core/plan/prefill_passes.h): absolute positions, cuts kept or ending a pass, seq_limits
 // read only where needed, explicit and backend caps, long passes past a fresh prefill's last cut, the cover checked
-// whole, the schedule's epoch, the pass projection keeping the source walk, the same passes as the unified prefill's own
-// split before it was shared, and the passes a sliding-window model's rings leave the planner at the automatic pass
-// (pure CPU, no CUDA).
+// whole, the schedule's epoch, the pass projection keeping the source walk, and the same passes as the unified
+// prefill's own split before it was shared (pure CPU, no CUDA).
 #include <algorithm>
 #include <climits>
 #include <cstdint>
@@ -14,7 +13,6 @@
 #include <string>
 #include <vector>
 
-#include "core/interfaces/op_sizing.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/unified_planner.h"
 #include "core/session/session.h"
@@ -317,46 +315,6 @@ void test_explicit_and_backend_caps() {
   }
 }
 
-// A sliding-window model at the automatic 256-row pass: its attention blocks' rings bound seq_limits' max_rows at the
-// ring past the window (backends/cuda/runtime/state.cpp alloc_state), so the planner's 4096-row passes run as 2048-row
-// ones where the ring keeps room for them (op_sizing::window_cache_ring_slots), not as the 256-row base pass that
-// rows_cap's ring alone gave; a short context keeps the base pass, an explicit --prefill-chunk its own.
-void test_window_ring_pass_bound() {
-  namespace op_sizing = interfaces::op_sizing;
-  constexpr int kBase = int(op_sizing::kDefaultRingSessionRowsCap), kWide = FLYX_MAX_ROWS;
-  struct Case {
-    int window, n_kv, head_dim;
-  };
-  // Muse Glimmer 1.5's, Gemma 4's two and gpt-oss's windows and heads.
-  const Case cases[] = {{2048, 2, 128}, {1024, 2, 256}, {512, 1, 256}, {128, 8, 64}};
-  for (const Case& c : cases) {
-    auto max_rows = [&](int64_t cap) {
-      const int64_t ring = op_sizing::window_cache_ring_slots(c.window, 0, kBase, kWide, cap, c.n_kv, c.head_dim);
-      return ring > 0 ? std::max<int>(kBase, int(ring) - c.window) : INT32_MAX;
-    };
-    const int64_t long_cap = 131072 + 2 * FLYX_MAX_ROWS;
-    const int64_t narrow = op_sizing::window_ring_slots(c.window, 0, kBase, kWide, long_cap);
-    CHECK(std::max<int>(kBase, int(narrow) - c.window) == kBase);  // rows_cap's ring alone: the base pass
-    Counted lim;
-    lim.limits.max_rows = max_rows(long_cap);
-    CHECK(lim.limits.max_rows == 2048);
-    PrefillPassSplit s;
-    CHECK(make_ok(inputs(0, 32768, 1, kBase), shape(32768, 4096), &s, lim.reader()));
-    CHECK(s.width() == 2048 && s.passes() == 16 && lim.reads == 1);
-    // A 4096-position context: the widened ring would take past half of it, so rows_cap's ring and the base pass.
-    lim.limits.max_rows = max_rows(4096 + 2 * FLYX_MAX_ROWS);
-    CHECK(lim.limits.max_rows == kBase);
-    CHECK(make_ok(inputs(0, 4096, 1, kBase), shape(4096, 4096), &s, lim.reader()));
-    CHECK(s.width() == kBase && s.passes() == 16);
-    // --prefill-chunk 512: its passes, whatever room the ring keeps.
-    PrefillPassInputs ex = inputs(0, 32768);
-    ex.explicit_chunk = 512;
-    lim.limits.max_rows = max_rows(long_cap);
-    CHECK(make_ok(ex, shape(32768, 4096), &s, lim.reader()));
-    CHECK(s.width() == 512);
-  }
-}
-
 // The cover is refused before anything binds.
 void test_refusals() {
   PrefillPassSplit s;
@@ -602,7 +560,6 @@ int main() {
   test_crossed_cut();
   test_short_tail();
   test_explicit_and_backend_caps();
-  test_window_ring_pass_bound();
   test_refusals();
   test_schedule_epoch();
   test_projection_keeps_source_walk();

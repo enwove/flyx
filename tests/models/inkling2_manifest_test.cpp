@@ -136,20 +136,12 @@ int main() {
     const auto* out_b = find_object(b, "output of visit 0");
     check(out_a && out_b && out_b->bytes == 2 * out_a->bytes && out_b->bytes == 1000ull * 64 * 4, "a row result is rows x hidden x 4 B");
     ManifestRequest longer = req;
-    longer.context = 4000;
+    longer.context = 5000;
     const ResourceManifest c = build_manifest(L, longer);
     check(find_object(c, "K/V visit 1 (L1) K")->bytes > find_object(b, "K/V visit 1 (L1) K")->bytes,
           "a global layer's K/V grows with the context");
     check(find_object(c, "K/V visit 0 (L0) K")->bytes == find_object(b, "K/V visit 0 (L0) K")->bytes,
           "a window layer's ring does not");
-    // From twice the widened ring's positions on, the ring keeps room for a 2048-row pass past its window of 8 (2112
-    // slots), once, at any longer context.
-    ManifestRequest wide = req, wider = req;
-    wide.context = 4224 - 32;
-    wider.context = 65536;
-    const uint64_t wide_k = find_object(build_manifest(L, wide), "K/V visit 0 (L0) K")->bytes;
-    check(wide_k == 2112ull * 40 && find_object(build_manifest(L, wider), "K/V visit 0 (L0) K")->bytes == wide_k,
-          "a long context's window ring holds a 2048-row pass, and no more at a longer one");
     ManifestRequest fp16 = req;
     fp16.kv_fp8 = false;
     check(find_object(build_manifest(L, fp16), "K/V visit 1 (L1) K")->bytes > find_object(b, "K/V visit 1 (L1) K")->bytes,
@@ -265,10 +257,9 @@ int main() {
       return false;
     };
 
-    {  // fresh 32768-row prompt, one step a visit: visit 0 (window 8) is a 2112-slot ring (window plus the
-       // 256-row sequence span, widened at this context to a 2048-row pass, in whole 64s), 40 B per K/V plane slot
-       // in FP8 (32 B data + 8 B scale); its step writes more rows than the ring holds, so it reads and writes the
-       // whole ring and pulls nothing.
+    {  // fresh 32768-row prompt, one step a visit: visit 0 (window 8) is a 320-slot ring (window plus the
+       // 256-row sequence span, in whole 64s), 40 B per K/V plane slot in FP8 (32 B data + 8 B scale); its step
+       // writes more rows than the ring holds, so it reads and writes the whole ring and pulls nothing.
       ManifestRequest fresh;
       fresh.rows = 32768;
       fresh.pass_rows = 32768;
@@ -282,16 +273,16 @@ int main() {
             "fresh 32768: no KV pull at all for visit 0 (no earlier rows exist)");
       const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0) K");
       // SWA rel_attn layers keep FP8 K/V when req.kv_fp8=true (bind.cpp:132,3727,3743): 32 B payload + 8 B scale.
-      check(alloc.size() == 1 && alloc[0].bytes == 2112ull * 40 && alloc[0].offset == 0,
-            "fresh 32768: visit 0 K object allocated whole-ring at slot 0 (2112 slots x 40 B fp8 plane+scales)");
+      check(alloc.size() == 1 && alloc[0].bytes == 320ull * 40 && alloc[0].offset == 0,
+            "fresh 32768: visit 0 K object allocated whole-ring at slot 0 (320 slots x 40 B fp8 plane+scales)");
       ManifestRequest fresh_bf16 = fresh;
       fresh_bf16.kv_fp8 = false;
       const ResourceManifest m_bf16 = build_manifest(L, fresh_bf16);
       const auto r_bf16 = plan::walk(m_bf16, plan::floor_plan(m_bf16));
       const auto alloc_bf16 = pieces_named(m_bf16, r_bf16.steps[size_t(find_step(m_bf16, "visit 0 L0"))].allocate,
                                            "K/V visit 0 (L0) K");
-      check(alloc_bf16.size() == 1 && alloc_bf16[0].bytes == 2112ull * 64 && alloc_bf16[0].offset == 0,
-            "fresh 32768 bf16: visit 0 K object allocated whole-ring at slot 0 (2112 slots x 64 B bf16 plane)");
+      check(alloc_bf16.size() == 1 && alloc_bf16[0].bytes == 320ull * 64 && alloc_bf16[0].offset == 0,
+            "fresh 32768 bf16: visit 0 K object allocated whole-ring at slot 0 (320 slots x 64 B bf16 plane)");
     }
     {  // second pass with existing context, window layer past its window: the ring is pulled whole (all
        // of it was written back) and nothing is allocated. Rows 1000 in two 500-row chunks; visit 0's

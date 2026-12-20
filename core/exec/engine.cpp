@@ -38,7 +38,6 @@
 #include "core/exec/load_manifests.h"
 #include "core/exec/plans.h"
 #include "core/interfaces/atomic_file.h"
-#include "core/interfaces/op_sizing.h"
 #include "core/interfaces/options.h"
 #include "core/modelfile/load_reads.h"
 #include "core/os/env.h"
@@ -2227,12 +2226,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     }
     prefill_chunk_ = std::max(actual_align, opt_.prefill_chunk / actual_align * actual_align);
   } else {
-    // The automatic pass: the permanent prefill plan and its shared row buffers, and so the sessions' rows_cap.  A
-    // wider pass the planner picks runs on a loan, as one as far as seq_limits' max_rows (a sliding-window layer's ring
-    // keeps room past rows_cap for one: op_sizing::window_cache_ring_slots).
     const int backend_max = backend_max_prefill_rows();
     const int cap_rows = backend_max > 0 ? std::min(target_ctx, backend_max) : target_ctx;
-    const int raw_base = std::min(int(interfaces::op_sizing::kDefaultRingSessionRowsCap), std::max(1, cap_rows));
+    const int raw_base = std::min(256, std::max(1, cap_rows));
     prefill_chunk_ = raw_base >= actual_align ? (raw_base / actual_align * actual_align) : std::max(1, raw_base);
   }
   prefill_align_ = actual_align;
