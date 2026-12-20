@@ -837,10 +837,22 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   free_experts(experts);
 }
 
+// The two wake-policy cases below check the window the workers watch the mailboxes in (awake_until_for_test(), on
+// the steady clock), not how soon a visit is answered: on a host whose cores other processes keep busy (ctest -j) the
+// scheduler can keep a spinning worker, or the thread timing it, off a core for over 100 ms, and a sleep_for of 15 ms
+// can run past the window, so there a visit's latency proves nothing about the policy.  A visit still unanswered
+// after kWakeStallMs fails (a worker asleep looks again within its 200 ms wait).
+constexpr int kWakeStallMs = 2000;
+
+int64_t steady_ns(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
+
 // The workers stay awake kAwakeMs past the last visit they started, not only past the round's launch: visits rung
 // every 15 ms for longer than that (a round of a narrow link's: 130 ms at width 3) are each answered at once.  With
 // the window from the launch alone the workers slept from 50 ms on, and a visit then waited for the workers' next
-// look (200 ms) while the GPU gave up on it (a session's last visits of every round, late).
+// look (200 ms) while the GPU gave up on it (a session's last visits of every round, late).  So every visit, once
+// answered, has left the window open at least kAwakeMs past the moment it was rung.
 void hybrid_awake_case() {
   // A Q8_0 visit the fast workers take (the wake policy is dtype-independent).
   constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_Q8_0;
@@ -867,31 +879,41 @@ void hybrid_awake_case() {
   box->job[0].rows = 1;
   pool.add(box);
   using clock = std::chrono::steady_clock;
+  constexpr int kVisits = 8;
+  const int64_t awake_ns = int64_t(HybridPool::kAwakeMs) * 1000000;
   const auto t0 = clock::now();
   pool.wake();
+  int answered = 0, awake_past = 0;
   double worst_ms = 0;
-  bool answered = true;
-  for (uint32_t gen = 1; gen <= 8; ++gen) {
+  for (uint32_t gen = 1; gen <= uint32_t(kVisits); ++gen) {
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
     std::atomic_thread_fence(std::memory_order_release);
     const auto rung = clock::now();
     box->doorbell = gen;
-    while ((box->ticket & ~kHybridRefused) != gen && clock::now() - rung < std::chrono::milliseconds(100))
+    while ((box->ticket & ~kHybridRefused) != gen && clock::now() - rung < std::chrono::milliseconds(kWakeStallMs))
       std::this_thread::yield();
-    answered &= box->ticket == gen;
     worst_ms = std::max(worst_ms, std::chrono::duration<double, std::milli>(clock::now() - rung).count());
+    if (box->ticket != gen) continue;
+    std::atomic_thread_fence(std::memory_order_acquire);  // the window the lead widened before it started the visit
+    ++answered;
+    awake_past += pool.awake_until_for_test() >= steady_ns(rung) + awake_ns;
   }
   const double span_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
   pool.remove(box);
   ::operator delete(mem, std::align_val_t(64));
-  check(answered && worst_ms < 40 && span_ms > 2 * HybridPool::kAwakeMs,
-        "hybrid workers: visits every 15 ms over " + std::to_string(int(span_ms)) +
-            " ms answered, the slowest in " + std::to_string(worst_ms) + " ms (awake past the last visit)");
+  check(answered == kVisits && awake_past == kVisits,
+        "hybrid workers: visits every 15 ms over " + std::to_string(int(span_ms)) + " ms, " +
+            std::to_string(answered) + " of " + std::to_string(kVisits) + " answered (the slowest in " +
+            std::to_string(worst_ms) + " ms), " + std::to_string(awake_past) +
+            " leaving them awake kAwakeMs past it (awake past the last visit)");
 }
 
-// Rounds longer than kAwakeMs (a narrow link's): launches 120 ms apart, then one visit 100 ms after the last launch,
-// past kAwakeMs from it and from any visit, is answered at once: the launch keeps the workers watching for twice the
-// rounds' length.  Before, the lead was asleep by then and answered only at its sleep's end, 150 ms later.
+// Rounds longer than kAwakeMs (a narrow link's): launches 120 ms apart keep the workers watching for twice the rounds'
+// length past the last one, so a visit 100 ms after it, past kAwakeMs from it and from any visit, is answered at once.
+// Before, the window closed kAwakeMs after the launch, the lead was asleep by then and answered only at its sleep's
+// end, 150 ms later.  The pool times a round from one wake() to the next.  The gap it measures is at least the one
+// between this thread's clock reads after the first call and before the second.  It is at most the one from before
+// the first to after the second.  A gap of kRoundMaxMs or more does not count as a round.
 void hybrid_long_round_case() {
   // A Q8_0 visit the fast workers take (the wake policy is dtype-independent).
   constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_Q8_0;
@@ -918,22 +940,37 @@ void hybrid_long_round_case() {
   box->job[0].rows = 1;
   pool.add(box);
   using clock = std::chrono::steady_clock;
+  int64_t before[3] = {}, after[3] = {};
   for (int launch = 0; launch < 3; ++launch) {
     if (launch) std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    before[launch] = steady_ns(clock::now());
     pool.wake();
+    after[launch] = steady_ns(clock::now());
   }
+  const int64_t window_ns = pool.awake_until_for_test() - before[2];
+  const int64_t round_min_ns = std::min(before[1] - after[0], before[2] - after[1]);
+  const bool timed =
+      std::min(after[1] - before[0], after[2] - before[1]) < int64_t(HybridPool::kRoundMaxMs) * 1000000;
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   std::atomic_thread_fence(std::memory_order_release);
   const auto rung = clock::now();
   box->doorbell = 1;
-  while ((box->ticket & ~kHybridRefused) != 1 && clock::now() - rung < std::chrono::milliseconds(400))
+  while ((box->ticket & ~kHybridRefused) != 1 && clock::now() - rung < std::chrono::milliseconds(kWakeStallMs))
     std::this_thread::yield();
   const double ms = std::chrono::duration<double, std::milli>(clock::now() - rung).count();
   const bool answered = box->ticket == 1;
   pool.remove(box);
   ::operator delete(mem, std::align_val_t(64));
-  check(answered && ms < 40, "hybrid workers: rounds of 120 ms, a visit 100 ms after a launch answered in " +
-                                 std::to_string(ms) + " ms (awake for the rounds' length)");
+  if (!timed)
+    std::printf("  note: hybrid workers: the host held this thread %d ms or more between launches twice: no round to "
+                "time, the window not checked\n",
+                HybridPool::kRoundMaxMs);
+  check(answered && (!timed || window_ns >= 2 * round_min_ns),
+        "hybrid workers: launches at least " + std::to_string(round_min_ns / 1000000) +
+            " ms apart keep them awake " + std::to_string(window_ns / 1000000) +
+            " ms past the last (twice a round at least); a visit 100 ms after it " +
+            (answered ? "answered" : "not answered") + " in " + std::to_string(ms) +
+            " ms (awake for the rounds' length)");
 }
 
 // Whole-expert hybrid round (gate|up + exact SiTU + q8 + down) against the GPU's exact-SiTU round: bit-identical
