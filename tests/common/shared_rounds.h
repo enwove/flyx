@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Rounds of several sequences (flyx_backend_api::launch_batch) held to each sequence's rounds alone: what the
-// end-to-end tests of the stacks whose sequences share rounds have in common (inkling2_test.cpp: relative-position
-// attention and MoE blocks, backends/cuda/regions/batch_rel.cpp; qwen4exp_test.cpp: hyper-connections,
-// regions/batch_hc.cpp).  The sequences of a round and their twins, which run the same rounds alone: their ring
+// Rounds of several sequences (flyx_backend_api::launch_batch) held to each sequence's rounds alone: what the tests of
+// the stacks whose sequences share rounds have in common (inkling2_test.cpp: relative-position attention and MoE
+// blocks, regions/batch_rel.cpp; qwen4exp_test.cpp: hyper-connections, regions/batch_hc.cpp; shared_faults_test.cpp:
+// such rounds that fail).  The sequences of a round and their twins, which run the same rounds alone: their ring
 // entries, their rows of the head's logits and the bytes of their checkpoints compared (shared_rounds, mixed_rounds,
 // rounds_in_flight), and the head's row a sequence reads after a launch of its own that follows such rounds
 // (own_head_after_shared); and what the backend's report says, as a model closes, of the rounds it ran with their
@@ -30,7 +30,6 @@
 #include "core/exec/generation.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
-#include "tests/common/stderr_capture.h"
 
 namespace flyx::test {
 
@@ -48,6 +47,26 @@ struct RoundMember {
 inline flyx_gen_params greedy_params() {
   flyx_gen_params g{};
   g.top_p = 1.f;
+  return g;
+}
+
+// Sampling with top-p, top-k and both penalties, by a seed of its own.
+inline flyx_gen_params sampled_params() {
+  flyx_gen_params g = greedy_params();
+  g.temperature = 0.8f;
+  g.top_p = 0.9f;
+  g.top_k = 20;
+  g.seed = 42;
+  g.presence_penalty = 0.4f;
+  g.frequency_penalty = 0.15f;
+  return g;
+}
+
+// Sampling at temperature 1 by `seed`.
+inline flyx_gen_params seeded_params(uint64_t seed) {
+  flyx_gen_params g = greedy_params();
+  g.temperature = 1.f;
+  g.seed = seed;
   return g;
 }
 
@@ -78,6 +97,13 @@ inline bool same_entry(const flyx_round_result& x, const flyx_round_result& y) {
          x.stopped == y.stopped && x.n_drafts == y.n_drafts &&
          std::equal(x.tokens, x.tokens + x.n_tokens, y.tokens) &&
          std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts);
+}
+
+// Two ring entries of one round: same_entry, and the bits of the drafts' probabilities and margins as the drafter's
+// head gave them (both arrays whole: a plain round's are zero).
+inline bool same_round(const flyx_round_result& x, const flyx_round_result& y) {
+  return same_entry(x, y) && std::memcmp(x.draft_prob, y.draft_prob, sizeof(x.draft_prob)) == 0 &&
+         std::memcmp(x.draft_margin, y.draft_margin, sizeof(x.draft_margin)) == 0;
 }
 
 // A sequence's state as a checkpoint of it saves it (its K/V, its ShortConv windows, a drafter's caches and ring):
@@ -118,34 +144,43 @@ class DecodeHome {
   std::lock_guard<std::recursive_mutex> hold_;
 };
 
-// A session at the end of `prompt` (passes of the load's rows at most, each under the session's decode home, the last
-// one choosing the first token by g): its position and that token into *position and *next.  end_state: the last pass
-// keeps the state at its end for a checkpoint, where it would keep the one at the last multiple of the passes'
-// alignment it crosses.
-inline std::unique_ptr<Session> prompted_session(Engine* e, const std::vector<int32_t>& prompt,
-                                                 const flyx_gen_params& g, const std::string& what, int* position,
-                                                 int32_t* next, bool end_state = false) {
+// `prompt` into s's sequence from where it stands, in passes of the load's rows at most (Engine::prefill_chunk), each
+// under the session's decode home, the last one choosing the next token by g: that token's entry.  end_state: the
+// last pass keeps the state at its end for a checkpoint, where it would keep the one at the last multiple of the
+// passes' alignment it crosses.
+inline flyx_round_result prompt_passes(Engine* e, Session& s, const std::vector<int32_t>& prompt,
+                                       const flyx_gen_params& g, const std::string& what, bool end_state = false) {
   const auto* api = e->api();
   auto must = [&](bool ok, const char* at) {
     if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
   };
-  auto s = std::make_unique<Session>(e);
-  std::string err;
-  if (!s->init(&err)) throw std::runtime_error(what + ": session: " + err);
-  if (g.presence_penalty != 0.f || g.frequency_penalty != 0.f)
-    must(api->set_reply(s->seq(), nullptr, 0) == 0, "set_reply");
   const int P = int(prompt.size());
   for (int done = 0; done < P;) {
-    const int k = std::min(32, P - done);
+    const int k = std::min(e->prefill_chunk(), P - done);
     if (end_state && done + k == P && api->prefill_snapshot)
-      must(api->prefill_snapshot(s->seq(), FLYX_PREFILL_SNAP_NONE) == 0, "prefill_snapshot");
-    const DecodeHome home(e, *s, what);
-    must(api->prefill(e->prefill_plan(), s->seq(), prompt.data() + done, k, done + k == P ? &g : nullptr) == 0,
+      must(api->prefill_snapshot(s.seq(), FLYX_PREFILL_SNAP_NONE) == 0, "prefill_snapshot");
+    const DecodeHome home(e, s, what);
+    must(api->prefill(e->prefill_plan(), s.seq(), prompt.data() + done, k, done + k == P ? &g : nullptr) == 0,
          "prefill");
     done += k;
   }
   flyx_round_result r{};
-  must(api->read(s->seq(), &r) == 0, "the first token");
+  must(api->read(s.seq(), &r) == 0, "the first token");
+  return r;
+}
+
+// A session at the end of `prompt` (prompt_passes, by g and end_state): its position and its first token into
+// *position and *next.
+inline std::unique_ptr<Session> prompted_session(Engine* e, const std::vector<int32_t>& prompt,
+                                                 const flyx_gen_params& g, const std::string& what, int* position,
+                                                 int32_t* next, bool end_state = false) {
+  const auto* api = e->api();
+  auto s = std::make_unique<Session>(e);
+  std::string err;
+  if (!s->init(&err)) throw std::runtime_error(what + ": session: " + err);
+  if ((g.presence_penalty != 0.f || g.frequency_penalty != 0.f) && api->set_reply(s->seq(), nullptr, 0) != 0)
+    throw std::runtime_error(what + ": set_reply: " + api->last_error());
+  const flyx_round_result r = prompt_passes(e, *s, prompt, g, what, end_state);
   *position = r.position;
   *next = r.tokens[0];
   return s;
@@ -193,15 +228,12 @@ inline void tally_drafts(Engine* e, flyx_plan* const* plans, size_t n) {
 // restore_at: the state every sequence keeps before the one round, it takes back before the other.  logits (an engine
 // whose rounds here all run together): after each round every sequence without drafts also reads its rows of the
 // head's logits (the ABI's logits), the bits of its round alone, and no row beyond its own; and once the round's lead
-// sequence, whose buffers hold them, has run another round, the other sequences' rows are refused.  most (more
-// sequences than one call takes: launch_batch's FLYX_MAX_ROWS): every round the call of all the sequences is refused
-// first, naming the sequences, with nothing of it run (the sequences' entries and states afterwards are those of
-// their rounds alone), and the round then goes out in calls of `most` sequences at most, in order.  said: each
+// sequence, whose buffers hold them, has run another round, the other sequences' rows are refused.  said: each
 // sequence's tokens of the rounds it ran with the others, after the one its prompt's end chose (its reply so far,
-// where no round is rewound or restored).  Returns the rounds launched together (calls of two sequences and more).
+// where no round is rewound or restored).  Returns the rounds launched together.
 inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std::string& what, int rounds = 12,
                          int rewind_at = -1, int checkpoint_at = -1, int restore_at = -1, bool logits = false,
-                         size_t most = 0, std::vector<std::vector<int32_t>>* said = nullptr) {
+                         std::vector<std::vector<int32_t>>* said = nullptr) {
   const auto* api = e->api();
   const size_t n = members.size();
   const int vocab = e->model().desc().vocab;
@@ -293,7 +325,6 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
   };
   std::vector<float> beyond(static_cast<size_t>(vocab));
   int launched = 0, same = 0, total = 0, accepted = 0, stopped = 0, scored = 0, scored_same = 0, past = 0;
-  int refused = 0;
   for (int r = 0; r < rounds; ++r) {
     for (auto* set : {&alone, &together})
       for (Seq& q : *set) {
@@ -328,20 +359,7 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
       gb[i] = params(together[i], i);
       gens[i] = &gb[i];
     }
-    if (most > 0 && n > most) {
-      // (under no decode home: the call is refused on its count, before the backend reads a sequence of it)
-      refused += api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) != 0 &&
-                 std::string(api->last_error()).find("sequences") != std::string::npos;
-      // (every sequence's decode home ahead of the calls of the parts: their rounds are in flight together)
-      const DecodeHome home(e, sessions.data(), n, what);
-      for (size_t at = 0; at < n; at += most) {
-        const size_t k = std::min(most, n - at);
-        must(api->launch_batch(plans.data() + at, seqs.data() + at, gens.data() + at, int32_t(k)) == 0,
-             "launch_batch of a part of the sequences");
-        tally_drafts(e, plans.data() + at, k);
-        launched += k >= 2;
-      }
-    } else {
+    {
       const DecodeHome home(e, sessions.data(), n, what);
       must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "launch_batch");
       tally_drafts(e, plans.data(), n);
@@ -418,10 +436,6 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
             " stopped), its graphs within its room");
   check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
                               std::to_string(states) + " of " + std::to_string(n) + " checkpoints, byte for byte)");
-  if (most > 0 && n > most)
-    check(refused == rounds, what + ": a call of all " + std::to_string(n) + " sequences is refused, naming the " +
-                                 "sequences, before anything of it runs (" + std::to_string(refused) + " of " +
-                                 std::to_string(rounds) + " rounds)");
   if (logits) {
     check(scored > 0 && scored_same == scored && past == 0,
           what + ": each sequence reads its own row of the round's logits, the bits of its round alone (" +
@@ -576,7 +590,7 @@ inline std::pair<long, long> shared_rounds_graphs(const std::string& log) {
 
 // Rounds of several sequences whose members change from round to round (launch_batch): each round a seeded choice
 // of the sequences that run it together (two of them to all), their order, the plan each runs it by (plain decoding
-// or a drafter's width, max_rows rows in all at most), and of the others the ones that run a round alone
+// or a drafter's width, FLYX_MAX_ROWS rows in all at most), and of the others the ones that run a round alone
 // meanwhile.  Every sequence gets, round after round, the ring entry the same rounds give its twin, whose rounds all
 // run alone, and ends in its twin's state (a checkpoint's bytes).  widths: the plans to choose among, by their
 // drafts (Engine::widths), plain decoding (0) among them.  fixed: instead, every round's sequences run these widths
@@ -587,7 +601,7 @@ inline std::pair<long, long> shared_rounds_graphs(const std::string& log) {
 // together.
 inline int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<int>& widths,
                         const std::string& what, int rounds, uint32_t seed, const std::vector<int>& fixed = {},
-                        std::vector<int>* led = nullptr, int max_rows = FLYX_MAX_ROWS) {
+                        std::vector<int>* led = nullptr) {
   const auto* api = e->api();
   const size_t n = prompts.size();
   auto must = [&](bool ok, const char* at) {
@@ -595,9 +609,7 @@ inline int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prom
   };
   std::vector<flyx_plan*> plan_of;
   for (const int w : widths) plan_of.push_back(round_plan_of(*e, w));
-  flyx_gen_params seeded = greedy_params();
-  seeded.temperature = 1.f;
-  seeded.seed = 11;
+  const flyx_gen_params seeded = seeded_params(11);
   struct Seq {
     std::unique_ptr<Session> s;
     int position = 0;
@@ -637,8 +649,8 @@ inline int mixed_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prom
         continue;
       }
       size_t w = pick(uint32_t(widths.size()));
-      // Together: max_rows rows at most, a row for each of the sequences still to come.
-      while (k < shared && rows + widths[w] + 1 + int(shared - k - 1) > max_rows)
+      // Together: FLYX_MAX_ROWS rows at most, a row for each of the sequences still to come.
+      while (k < shared && rows + widths[w] + 1 + int(shared - k - 1) > FLYX_MAX_ROWS)
         w = pick(uint32_t(widths.size()));  // (plain decoding, among the widths, always fits)
       if (k < shared) rows += widths[w] + 1;
       who.push_back(order[k]);
@@ -778,15 +790,17 @@ inline int rounds_in_flight(Engine* e, const std::vector<RoundMember>& members, 
 
 }  // namespace flyx::test
 
-using flyx::test::StderrCapture;
 using flyx::test::RoundMember;
 using flyx::test::greedy_params;
+using flyx::test::sampled_params;
+using flyx::test::seeded_params;
 using flyx::test::seeded_prompt;
 using flyx::test::round_plan_of;
 using flyx::test::lookup_plan_of;
 using flyx::test::same_entry;
-using flyx::test::saved_state;
+using flyx::test::same_round;
 using flyx::test::DecodeHome;
+using flyx::test::prompt_passes;
 using flyx::test::prompted_session;
 using flyx::test::reported_before;
 using flyx::test::DraftTally;

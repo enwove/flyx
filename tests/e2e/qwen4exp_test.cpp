@@ -36,6 +36,7 @@
 #include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
 #include "tests/common/shared_rounds.h"
+#include "tests/common/stderr_capture.h"
 #include "tests/common/unified_pass.h"
 #include "tests/e2e/e2e_common.h"
 
@@ -3574,17 +3575,7 @@ std::vector<int32_t> byte_prompt(int n, int first, int step) { return seeded_pro
 // attention takes the layer's heads (qwen4exp_embedded_mtp's), and each of the two as a ring of slots that prompts of
 // 206 tokens and more have gone round.
 void test_qwen4_shared(const std::string& dir, bool fused) {
-  flyx_gen_params sampled = greedy_params();
-  sampled.temperature = 0.8f;
-  sampled.top_p = 0.9f;
-  sampled.top_k = 20;
-  sampled.seed = 42;
-  sampled.presence_penalty = 0.4f;
-  sampled.frequency_penalty = 0.15f;
-  flyx_gen_params seeded = greedy_params();
-  seeded.temperature = 1.f;
-  seeded.seed = 7;
-  const flyx_gen_params greedy = greedy_params();
+  const flyx_gen_params sampled = sampled_params(), seeded = seeded_params(7), greedy = greedy_params();
   const std::filesystem::path tmp =
       std::filesystem::temp_directory_path() / ("flyx-qwen4-shared-" + std::to_string(os::process_id()));
   std::filesystem::create_directories(tmp);

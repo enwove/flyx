@@ -1152,11 +1152,10 @@ if(TARGET flyx-cuda)
   add_executable(cuda_shared_faults_test backends/cuda/shared_faults_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_shared_faults_test PRIVATE flyx_cuda_host flyx_core)
-  foreach(stack IN ITEMS rel hc)
-    flyx_register_test(cuda_shared_faults_${stack} cuda_shared_faults_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref
-                       ${qwen4exp_assets} ${stack})
-    set_tests_properties(cuda_shared_faults_${stack} PROPERTIES FIXTURES_REQUIRED "inkling2_models;qwen4exp_models")
-  endforeach()
+  flyx_register_test(cuda_shared_faults_rel cuda_shared_faults_test rel ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref)
+  set_tests_properties(cuda_shared_faults_rel PROPERTIES FIXTURES_REQUIRED inkling2_models)
+  flyx_register_test(cuda_shared_faults_hc cuda_shared_faults_test hc ${qwen4exp_assets})
+  set_tests_properties(cuda_shared_faults_hc PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.

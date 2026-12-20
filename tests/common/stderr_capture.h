@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The process's stderr (file descriptor 2) into `file` from a StderrCapture's construction to its first finish() (the
-// destructor's where none was called); finish() gives what was written there, the engine's log lines
+// The process's stderr (file descriptor 2) into `file` from a StderrCapture's construction to its first finish() or,
+// where none was called, its destruction; finish() gives what was written there, the engine's log lines
 // (core/os/log.h) and a backend's verbose report among it.  The backend's ABI gives no count of the rounds of
 // several sequences the CUDA backend ran: a test that does not link the backend in has it from that report alone.
 #pragma once
@@ -38,25 +38,31 @@ class StderrCapture {
 #endif
   }
   std::string finish() {
-    if (saved_ >= 0) {
-      std::fflush(stderr);
-#ifdef _WIN32
-      _dup2(saved_, 2);
-      _close(saved_);
-#else
-      dup2(saved_, 2);
-      close(saved_);
-#endif
-      saved_ = -1;
-    }
+    restore();
     std::ifstream in(file_);
     return std::string(std::istreambuf_iterator<char>(in), {});
   }
-  ~StderrCapture() { finish(); }
+  ~StderrCapture() { restore(); }
 
  private:
+  // fd 2 back to what it was, once.
+  void restore() {
+    if (saved_ < 0) return;
+    std::fflush(stderr);
+#ifdef _WIN32
+    _dup2(saved_, 2);
+    _close(saved_);
+#else
+    dup2(saved_, 2);
+    close(saved_);
+#endif
+    saved_ = -1;
+  }
+
   std::filesystem::path file_;
   int saved_ = -1;
 };
 
 }  // namespace flyx::test
+
+using flyx::test::StderrCapture;

@@ -65,6 +65,7 @@
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
 #include "tests/common/shared_rounds.h"
+#include "tests/common/stderr_capture.h"
 #include "tests/e2e/e2e_common.h"
 
 using namespace flyx;
@@ -2494,17 +2495,7 @@ void test_host_kv_serial(const std::filesystem::path& dir, const std::string& mo
 void test_shared_rounds(const std::filesystem::path& dir, const std::string& model, const std::string& dspark,
                         const std::string& with = "") {
   std::printf("Inkling-2 rounds of several sequences (launch_batch)%s\n", with.empty() ? "" : (", " + with).c_str());
-  flyx_gen_params sampled = greedy_params();
-  sampled.temperature = 0.8f;
-  sampled.top_p = 0.9f;
-  sampled.top_k = 20;
-  sampled.seed = 42;
-  sampled.presence_penalty = 0.4f;
-  sampled.frequency_penalty = 0.15f;
-  flyx_gen_params seeded = greedy_params();
-  seeded.temperature = 1.f;
-  seeded.seed = 7;
-  const flyx_gen_params greedy = greedy_params();
+  const flyx_gen_params sampled = sampled_params(), seeded = seeded_params(7), greedy = greedy_params();
   const int ring = target_ring();  // prompts just short of it: every ring has gone round before their rounds
   for (const std::string how : {"", "fusion=0", "graphs=0"}) {
     const std::string opts = with.empty() || how.empty() ? with + how : with + "," + how;
@@ -2803,11 +2794,7 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
 // leads kRowsGraphWarmHits rounds, made in its second and launched for its every round after, the rounds others lead
 // between them from theirs.  A graph launched for other sequences than it was made with writes nothing of the
 // ones that left: every sequence, whichever rounds it sat out, ends in the state of its twin's rounds alone
-// (mixed_rounds' checkpoints).  The rows alone are the graph only where DSpark's sequences draft together as one
-// group, which takes its head's 1-bit copy (a vocabulary of kDraftPickFloats tokens or more and a Markov rank of
-// 128s); a drafter that drafts a sequence at a time (the tiny files') makes the whole round the graph, kept for the
-// sequences it ran: then every round still runs its rows together, the first sequences' from their one graph once
-// it is made.
+// (mixed_rounds' checkpoints).
 void test_shared_rows_graph(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
   constexpr int kGraphWarmHits = 2;  // BatchRounds::kRowsGraphWarmHits: the launch of a key that captures its graph
   const std::vector<std::vector<int32_t>> prompts = {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11),
@@ -2838,13 +2825,6 @@ void test_shared_rows_graph(const std::filesystem::path& dir, const std::string&
     }
     const std::string report = log.finish();
     const auto [graphed, captured] = shared_rounds_graphs(report);
-    if (drafted && reported_before(report, " drafting sequences") <= 0) {
-      check(shared_rounds_reported(report) == stays + goes && captured >= 1 && graphed >= stays - (kGraphWarmHits - 1),
-            what + ", drafting a sequence at a time: every round's rows together, the first sequences' rounds from "
-                   "their graph once made (" + std::to_string(graphed) + " of " + std::to_string(stays + goes) +
-                   " rounds from " + std::to_string(captured) + " graphs)");
-      continue;
-    }
     long graphs = 0, from_graphs = 0;  // of the rounds whose lead comes and goes
     for (const int rounds : led) {
       graphs += rounds >= kGraphWarmHits;
@@ -2920,8 +2900,7 @@ void test_shared_confidences(const std::string& model, const std::string& dspark
       }
       for (size_t i = 0; i < n; ++i, ++total) {
         const flyx_round_result &x = a[i], &y = b[i];
-        same += same_entry(x, y) && std::memcmp(x.draft_prob, y.draft_prob, sizeof(x.draft_prob)) == 0 &&
-                std::memcmp(x.draft_margin, y.draft_margin, sizeof(x.draft_margin)) == 0;
+        same += same_round(x, y);
         if (x.n_drafts > 0) {
           ++drafted;
           kept += x.draft_prob[0] > 0.f && y.draft_prob[0] > 0.f;
@@ -2942,10 +2921,7 @@ void test_shared_confidences(const std::string& model, const std::string& dspark
 void test_shared_logits(const std::string& model) {
   auto e = load_engine(model, "cuda", {.prefill_chunk = 32});
   flyx_plan* plain = e->round_plan(0);
-  const flyx_gen_params greedy = greedy_params();
-  flyx_gen_params seeded = greedy;
-  seeded.temperature = 1.f;
-  seeded.seed = 7;
+  const flyx_gen_params greedy = greedy_params(), seeded = seeded_params(7);
   (void)shared_rounds(e.get(),
                       {{seeded_prompt(20, 10, 7), plain, 0, greedy},
                        {seeded_prompt(16, 30, 11), plain, 0, seeded},
@@ -2968,10 +2944,7 @@ void test_shared_logits(const std::string& model) {
 // their rounds in flight, all together and in pairs.  The backend's report: every one of those rounds ran its
 // sequences' rows together, in one launch for all of them.
 void test_shared_in_flight(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
-  const flyx_gen_params greedy = greedy_params();
-  flyx_gen_params seeded = greedy;
-  seeded.temperature = 1.f;
-  seeded.seed = 7;
+  const flyx_gen_params greedy = greedy_params(), seeded = seeded_params(7);
   for (const bool drafted : {false, true}) {
     const std::string tag = drafted ? "DSpark" : "plain decoding";
     StderrCapture log(dir / "shared_in_flight.log");
@@ -3795,7 +3768,7 @@ void test_lora_serial(const std::filesystem::path& dir, const std::filesystem::p
                         {{prompt, plain, 0, greedy},
                          {seeded_prompt(16, 30, 11), plain, 0, greedy},
                          {seeded_prompt(9, 50, 13), plain, 0, greedy}},
-                        what + ": three plain sequences", kRounds, -1, -1, -1, false, 0, &said);
+                        what + ": three plain sequences", kRounds, -1, -1, -1, false, &said);
     std::vector<RoundMember> fours;
     for (int i = 0; i < 4; ++i)
       fours.push_back({seeded_prompt(9 + 2 * i, 30 + 7 * i, 3 + 2 * i), round_plan_of(*e, 3), 0, greedy});

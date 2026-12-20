@@ -19,9 +19,8 @@
 // sequences' own launches; plain decoding and DSpark's drafts) and on one of hyper-connections (regions/batch_hc.cpp:
 // whole rounds; plain decoding and the MTP layer's drafts): two sequences and four, rounds launched kernel by kernel
 // and from their graph, with and without a round before the failing one still unread.
-//   shared_faults_test <the tiny Inkling-2 models' directory> <the tiny Qwen4Exp models' directory> [rel|hc]
-// (one stack alone when it is named, so that one stack's failure does not hide the other's)
-#include <algorithm>
+//   shared_faults_test rel <the tiny Inkling-2 models' directory> | hc <the tiny Qwen4Exp models' directory>
+// (a run a stack, so that one stack's failure does not hide the other's)
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -72,14 +71,6 @@ struct Case {
   bool logits = false;
 };
 
-// Two ring entries of one round: the same tokens, drafts, accepted count, position and stop (same_entry), and the
-// same probability and margin of each draft, as the drafter's head gave them.
-bool same_round(const flyx_round_result& x, const flyx_round_result& y) {
-  const int drafts = std::min<int>(x.n_drafts, FLYX_MAX_ROWS);
-  return same_entry(x, y) && std::equal(x.draft_prob, x.draft_prob + drafts, y.draft_prob) &&
-         std::equal(x.draft_margin, x.draft_margin + drafts, y.draft_margin);
-}
-
 // The ring entries of rounds the sequences ran together: those that are their twins' (same_round), those of a round
 // with drafts, and of these the ones that carry their drafts' probability.
 struct Tally {
@@ -90,24 +81,6 @@ struct Tally {
            " of the " + std::to_string(drafted) + " with drafts carrying their probability and margin";
   }
 };
-
-// `prompt` into a session's sequence at position 0 (a pass of 32 tokens at most at a time, each under the session's
-// decode home, the last one choosing the first token by g), that token read.
-void prompt_again(Engine* e, Session& s, const std::vector<int32_t>& prompt, const flyx_gen_params& g,
-                  const std::string& what) {
-  const auto* api = e->api();
-  const int P = int(prompt.size());
-  flyx_round_result first{};
-  bool ok = true;
-  for (int done = 0; ok && done < P;) {
-    const int k = std::min(32, P - done);
-    const DecodeHome home(e, s, what);
-    ok = api->prefill(e->prefill_plan(), s.seq(), prompt.data() + done, k, done + k == P ? &g : nullptr) == 0;
-    done += k;
-  }
-  if (!ok || api->read(s.seq(), &first) != 0)
-    throw std::runtime_error(what + ": the prompt again: " + api->last_error());
-}
 
 void failed_round(Engine* e, const Case& c) {
   const auto* api = e->api();
@@ -264,7 +237,7 @@ void failed_round(Engine* e, const Case& c) {
           must(api->restore(s, 0, q->first) == q->end, "the checkpoint at the prompt's end restored");
         } else {
           must(api->rewind(s, 0, 0) == 1, "a rewind to zero");
-          prompt_again(e, *q->s, c.members[i].prompt, g, c.what);
+          prompt_passes(e, *q->s, c.members[i].prompt, g, c.what);
         }
       }
     if (c.logits) {
@@ -413,20 +386,22 @@ void hc_stack(const std::string& model) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string stack = argc == 4 ? argv[3] : "";
-  if (argc < 3 || argc > 4 || (argc == 4 && stack != "rel" && stack != "hc")) {
+  const std::string stack = argc == 3 ? argv[1] : "";
+  if (stack != "rel" && stack != "hc") {
     std::fprintf(stderr,
-                 "usage: shared_faults_test <inkling2 models' directory> <qwen4exp models' directory> [rel|hc]\n");
+                 "usage: shared_faults_test rel <inkling2 models' directory> | hc <qwen4exp models' directory>\n");
     return 2;
   }
   flyx::test::print_passes = true;
   register_builtin_backend("cuda", flyx_backend_get_api);
-  const std::string inkling2 = argv[1], qwen4exp = argv[2];
+  const std::string dir = argv[2];
   try {
-    if (stack != "hc") rel_stack(inkling2 + "/tiny_inkling2_bf16.gguf", inkling2 + "/dspark-tiny-q8.gguf");
-    if (stack != "rel") hc_stack(qwen4exp + "/qwen4_35b.gguf");
+    if (stack == "rel")
+      rel_stack(dir + "/tiny_inkling2_bf16.gguf", dir + "/dspark-tiny-q8.gguf");
+    else
+      hc_stack(dir + "/qwen4_35b.gguf");
   } catch (const std::exception& ex) {
     check(false, std::string(ex.what()));
   }
-  return flyx::test::finish(stack.empty() ? "shared_faults_test" : "shared_faults_test " + stack);
+  return flyx::test::finish("shared_faults_test " + stack);
 }
