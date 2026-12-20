@@ -81,7 +81,10 @@ bool decode_q4k_panel_rates(const std::string& text, uint64_t key, Q4KPanelRates
 
 // This machine's rates: in memory after the first look this process, else the cache's file, else measured and written
 // there (expert_path_rates.cpp; needs the device).  source: "cached", "measured" or "kept" (this process's).
-PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr);
+// expert_k: the K of the model's cold experts' gate|up dots (its MoE blocks' hidden size), the K the CPU probes' dots
+// run over where their kernels take it (whole 64-value blocks, at most kColdSplitMaxK); else, and with 0 (no model),
+// a K of 4096.  The rates (and their cache's file) are a machine's for that K.
+PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr, int expert_k = 0);
 // Cached CPU-only dense Q4_K 16-row panel rates (in-memory + disk cache beside expert_paths; ~0 ms after first load).
 Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source = nullptr);
 // Stable machine identity key for plan calibrations (needs the device; 0 if device properties cannot be queried).
@@ -105,8 +108,9 @@ bool is_cuda_context_fatal_code(int cuda_error);
 void expert_path_probe_cuda_error_for_test(int cuda_error);
 // Test hook: inject a CUDA runtime error code into expert_path_rates' capability query (0 = none).
 void expert_path_probe_cap_error_for_test(int cuda_error);
-// Test helper: current rates cache key for the given options (0 if device properties cannot be queried).
-uint64_t expert_path_rates_key_for_test(const BackendOptions& o);
+// Test helper: current rates cache key for the given options and expert_k (as expert_path_rates'; 0 if device
+// properties cannot be queried).
+uint64_t expert_path_rates_key_for_test(const BackendOptions& o, int expert_k = 0);
 
 // o's path: expert_path=mapped clears expert_hybrid, hybrid sets it (at least 1); auto leaves it as given.  why: what
 // the option chose, for the verbose report ("" under auto).

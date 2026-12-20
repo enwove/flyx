@@ -29,9 +29,22 @@
 namespace flyx::cuda {
 cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
 namespace {
-constexpr size_t kLinkBytes = size_t(64) << 20;    // pinned copies: past any cache on the way
-constexpr size_t kPlaneBytes = size_t(256) << 20;  // the CPU's reads: past a 96 MiB L3
-constexpr int kHidden = 2304;                      // Inkling-2-Mini's experts' K (the rates hardly depend on it)
+constexpr size_t kLinkBytes = size_t(64) << 20;  // pinned copies: past any cache on the way
+// The CPU's reads come from DRAM: a plane of twice the last-level caches the probe's threads share between them (a
+// server's chiplets' L3s add up: 12 of 32 MiB would hold a 256 MiB plane split over their threads), at least 256 MiB.
+constexpr size_t kMinPlaneBytes = size_t(256) << 20;
+size_t probe_plane_bytes() {
+  static const size_t bytes = std::max(kMinPlaneBytes, 2 * last_level_cache_bytes());
+  return bytes;
+}
+// The probes' dots run over the K of the model's cold experts (expert_path_rates' expert_k: its gate|up input, the
+// hidden size) where every probe kernel takes it (whole 64-value NVFP4 blocks, within the hybrid's widest visit), else
+// over kDefaultProbeK (no model, or a K they do not take).  A row's fixed costs spread over K, so the rates move a
+// little with it, and the cache keeps a machine's rates for each K.
+constexpr int kDefaultProbeK = 4096;
+int probe_k(int expert_k) {
+  return expert_k > 0 && expert_k % 64 == 0 && expert_k <= kColdSplitMaxK ? expert_k : kDefaultProbeK;
+}
 
 bool is_cuda_context_fatal(cudaError_t err) {
   switch (err) {
@@ -192,24 +205,24 @@ double best_pass(int threads, size_t n, Fn fn) {
 
 // The CPU path's NVFP4 dot with its own fast kernels (ggml's Q8_0 inputs and integer dot where the type takes it,
 // else the generic float kernel) over NVFP4 rows of the plane, one input row.
-double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast) {
+double measure_cpu_path(const uint8_t* plane, size_t plane_bytes, int threads, CpuIsa isa, bool fast, int K) {
   const int dt = FLYX_DT_GGML_NVFP4;
-  const size_t row = size_t(kHidden) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
-  const size_t rows = kPlaneBytes / row;
-  const QuantDot quant = !fast ? nullptr : cold_ggml_kernel(dt, kHidden, isa);
-  const FloatDot floats = quant ? nullptr : cold_float_kernel(dt, kHidden, isa);
+  const size_t row = size_t(K) / size_t(flyx_block_values(dt)) * size_t(flyx_block_bytes(dt));
+  const size_t rows = plane_bytes / row;
+  const QuantDot quant = !fast ? nullptr : cold_ggml_kernel(dt, K, isa);
+  const FloatDot floats = quant ? nullptr : cold_float_kernel(dt, K, isa);
   if (!quant && !floats) return 0;
-  const std::vector<float> x32(kHidden, 1.f);
-  std::vector<ColdQ8> x8(kHidden / 32);
+  const std::vector<float> x32(K, 1.f);
+  std::vector<ColdQ8> x8(K / 32);
   if (quant)
-    quantize_ggml_q8_0(x32.data(), x8.data(), kHidden, isa);
+    quantize_ggml_q8_0(x32.data(), x8.data(), K, isa);
   else
-    prepare_cold_q8(x32.data(), x8.data(), kHidden, isa);
+    prepare_cold_q8(x32.data(), x8.data(), K, isa);
   std::atomic<float> sink{0};
   const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
     float sum = 0;
     for (size_t r = first; r < last; ++r)
-      sum += quant ? quant(plane + r * row, x8.data(), kHidden) : floats(plane + r * row, x32.data(), kHidden);
+      sum += quant ? quant(plane + r * row, x8.data(), K) : floats(plane + r * row, x32.data(), K);
     sink.store(sum, std::memory_order_relaxed);
   });
   return s > 0 ? double(rows * row) / s / 1e9 : 0;
@@ -218,31 +231,31 @@ double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast
 // Fast (< 5 ms) multi-row L2-resident CPU compute ceiling probe in GFLOP/s for NVFP4 cold-expert kernels.
 // Keeps a small 64-row weight slice hot in L2 cache while sweeping 8 activation rows per weight row so the
 // measurement isolates pure SIMD dot compute throughput (not DDR5 bandwidth) for multi-row roofline pricing.
-double measure_exact_gflops(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
+double measure_exact_gflops(const uint8_t* plane, int threads, CpuIsa isa, int dtype, int K) {
   if (dtype != FLYX_DT_NVFP4 && dtype != FLYX_DT_GGML_NVFP4) return 0;
   constexpr size_t kSliceRows = 64;
   constexpr int kBatch = 8;
   constexpr size_t kWorkItems = 4096;
-  const size_t p_row = kHidden / 2, s_row = kHidden / 16;
+  const size_t p_row = size_t(K) / 2, s_row = size_t(K) / 16;
   const uint8_t* payload = plane;
   const uint8_t* scales = plane + kSliceRows * p_row;
-  std::vector<float> xs(size_t(kBatch) * kHidden, 1.f);
+  std::vector<float> xs(size_t(kBatch) * K, 1.f);
   for (int b = 0; b < kBatch; ++b) {
-    for (size_t k = 0; k < kHidden; ++k) xs[size_t(b) * kHidden + k] = 0.5f + 0.05f * float((b + k) & 7u);
+    for (size_t k = 0; k < size_t(K); ++k) xs[size_t(b) * K + k] = 0.5f + 0.05f * float((b + k) & 7u);
   }
-  const size_t q8_stride = kHidden / 32;
+  const size_t q8_stride = K / 32;
   std::vector<ColdQ8> xqs;
   if (dtype == FLYX_DT_GGML_NVFP4) {
     xqs.resize(size_t(kBatch) * q8_stride);
     for (int b = 0; b < kBatch; ++b) {
-      prepare_cold_q8(xs.data() + size_t(b) * kHidden, xqs.data() + size_t(b) * q8_stride, kHidden, isa);
+      prepare_cold_q8(xs.data() + size_t(b) * K, xqs.data() + size_t(b) * q8_stride, K, isa);
     }
   }
   std::atomic<float> sink{0};
   const double s = best_pass(threads, kWorkItems, [&](size_t first, size_t last) {
     thread_local std::vector<uint8_t> tmp;
-    if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_split_scratch_bytes(kHidden))
-      tmp.resize(cold_split_scratch_bytes(kHidden));
+    if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_split_scratch_bytes(K))
+      tmp.resize(cold_split_scratch_bytes(K));
     float sum = 0.f;
     for (size_t it = first; it < last; ++it) {
       const size_t r = it & (kSliceRows - 1);
@@ -250,44 +263,45 @@ double measure_exact_gflops(const uint8_t* plane, int threads, CpuIsa isa, int d
       const uint8_t* sw = scales + r * s_row;
       if (dtype == FLYX_DT_GGML_NVFP4) {
         for (int b = 0; b < kBatch; ++b) {
-          sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, pw, sw, xqs.data() + size_t(b) * q8_stride, kHidden, isa);
+          sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, pw, sw, xqs.data() + size_t(b) * q8_stride, K, isa);
         }
       } else {
         for (int b = 0; b < kBatch; ++b) {
-          sum += cold_split_f32_dot(dtype, pw, sw, xs.data() + size_t(b) * kHidden, kHidden, tmp.data(), isa);
+          sum += cold_split_f32_dot(dtype, pw, sw, xs.data() + size_t(b) * K, K, tmp.data(), isa);
         }
       }
     }
     sink.store(sum, std::memory_order_relaxed);
   });
-  const double total_flops = 2.0 * double(kWorkItems) * double(kBatch) * double(kHidden);
+  const double total_flops = 2.0 * double(kWorkItems) * double(kBatch) * double(K);
   return s > 0 ? total_flops / s / 1e9 : 0;
 }
 
 // The hybrid's actual NVFP4 gate|up dot over split planes: float32 vector SIMD (cold_split_f32_dot) for FLYX_DT_NVFP4,
 // and int8 ColdQ8 SIMD (cold_split_q8_dot on prepare_cold_q8 inputs) for FLYX_DT_GGML_NVFP4 (q8 rounds).
-double measure_exact(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
+double measure_exact(const uint8_t* plane, size_t plane_bytes, int threads, CpuIsa isa, int dtype, int K) {
   if (dtype != FLYX_DT_NVFP4 && dtype != FLYX_DT_GGML_NVFP4) return 0;
-  const size_t p_row = kHidden / 2, s_row = kHidden / 16, row = p_row + s_row, rows = kPlaneBytes / row;
+  const size_t p_row = size_t(K) / 2, s_row = size_t(K) / 16, row = p_row + s_row,
+               rows = plane_bytes / row;
   const uint8_t* payload = plane;
   const uint8_t* scales = plane + rows * p_row;
-  const std::vector<float> x(kHidden, 1.f);
+  const std::vector<float> x(K, 1.f);
   std::vector<ColdQ8> xq;
   if (dtype == FLYX_DT_GGML_NVFP4) {
-    xq.resize(kHidden / 32);
-    prepare_cold_q8(x.data(), xq.data(), kHidden, isa);
+    xq.resize(K / 32);
+    prepare_cold_q8(x.data(), xq.data(), K, isa);
   }
   std::atomic<float> sink{0};
   const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
     thread_local std::vector<uint8_t> tmp;
-    if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_split_scratch_bytes(kHidden))
-      tmp.resize(cold_split_scratch_bytes(kHidden));
+    if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_split_scratch_bytes(K))
+      tmp.resize(cold_split_scratch_bytes(K));
     float sum = 0;
     for (size_t r = first; r < last; ++r) {
       if (dtype == FLYX_DT_GGML_NVFP4)
-        sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, payload + r * p_row, scales + r * s_row, xq.data(), kHidden, isa);
+        sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, payload + r * p_row, scales + r * s_row, xq.data(), K, isa);
       else
-        sum += cold_split_f32_dot(dtype, payload + r * p_row, scales + r * s_row, x.data(), kHidden, tmp.data(), isa);
+        sum += cold_split_f32_dot(dtype, payload + r * p_row, scales + r * s_row, x.data(), K, tmp.data(), isa);
     }
     sink.store(sum, std::memory_order_relaxed);
   });
@@ -360,11 +374,12 @@ double measure_link_mapped() {
 }  // namespace
 
 int hybrid_pool_threads(const BackendOptions& o) {
-  return std::clamp(cpu_static_threads(o.cpu_quota_milli) - 1, 1, HybridPool::kDefaultMaxThreads);
+  return HybridPool::default_threads(cpu_static_threads(o.cpu_quota_milli));
 }
 
 int effective_hybrid_threads(const BackendOptions& o) {
-  return o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64) : hybrid_pool_threads(o);
+  return o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, HybridPool::kMaxThreads)
+                                     : hybrid_pool_threads(o);
 }
 
 size_t row_pool_threads(const BackendOptions& o) {
@@ -430,13 +445,13 @@ std::string path_machine_v3(const BackendOptions& o) {
   return s + part;
 }
 
-// What the v7 rates cache depends on: hardware/driver prefix, thread counts, and ISA/kernel limits.
-std::string path_rates_machine(const BackendOptions& o) {
+// What the v7 rates cache depends on: hardware/driver prefix, thread counts, ISA/kernel limits, and the probes' K.
+std::string path_rates_machine(const BackendOptions& o, int K) {
   std::string s = path_machine_prefix(o);
   if (s.empty()) return s;
   char part[128];
-  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", cpu_path_threads(o), effective_hybrid_threads(o), o.expert_simd,
-                int(o.expert_cpu_kernels), int(hybrid_isa(o)));
+  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d|K%d", cpu_path_threads(o), effective_hybrid_threads(o),
+                o.expert_simd, int(o.expert_cpu_kernels), int(hybrid_isa(o)), K);
   return s + part;
 }
 
@@ -472,7 +487,8 @@ bool rates_complete_for(const PathRates& r, std::optional<bool> can_map) {
          r.exact_q8_gflops > 0 && (!mapped_expected || r.link_mapped > 0);
 }
 
-PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<bool> known_can_map = std::nullopt) {
+PathRates measure_rates(const BackendOptions& o, int K, bool* complete,
+                        std::optional<bool> known_can_map = std::nullopt) {
   if (complete) *complete = false;
   PathRates r;
   r.link = measure_link();
@@ -480,11 +496,15 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
   r.hybrid_threads = effective_hybrid_threads(o);
   const std::optional<bool> can_map = known_can_map.has_value() ? known_can_map : query_can_map_host_memory();
   std::vector<uint8_t> plane;
-  try {
-    plane.resize(kPlaneBytes);
-  } catch (const std::bad_alloc&) {
-    return r;
+  // A plane past a large L3 the host cannot spare: the least one (past a desktop's caches still).
+  for (const size_t bytes : {probe_plane_bytes(), kMinPlaneBytes}) {
+    try {
+      plane.resize(bytes);
+      break;
+    } catch (const std::bad_alloc&) {
+    }
   }
+  if (plane.empty()) return r;
   std::mt19937_64 rng(2026);
   for (size_t i = 0; i + 8 <= plane.size(); i += 8) {
     const uint64_t v = rng();
@@ -500,15 +520,16 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
     } catch (const std::system_error&) {
     }
   };
+  const size_t plane_bytes = plane.size();
   safe_probe([&] {
-    r.cpu_ggml = measure_cpu_path(plane.data(), r.cpu_threads, isa, o.expert_cpu_kernels);
+    r.cpu_ggml = measure_cpu_path(plane.data(), plane_bytes, r.cpu_threads, isa, o.expert_cpu_kernels, K);
     r.cpu_gpu = 0;
   });
   safe_probe([&] {
-    r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
-    r.exact_q8 = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
-    r.exact_vec_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
-    r.exact_q8_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
+    r.exact_vec = measure_exact(plane.data(), plane_bytes, r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4, K);
+    r.exact_q8 = measure_exact(plane.data(), plane_bytes, r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4, K);
+    r.exact_vec_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4, K);
+    r.exact_q8_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4, K);
   });
   safe_probe([&] { r.link_mapped = measure_link_mapped(); });
   if (complete) *complete = rates_complete_for(r, can_map);
@@ -547,12 +568,12 @@ void expert_path_probe_cap_error_for_test(int cuda_error) {
   g_probe_cap_error.store(cuda_error, std::memory_order_release);
 }
 
-uint64_t expert_path_rates_key_for_test(const BackendOptions& o) {
-  const std::string machine = path_rates_machine(o);
+uint64_t expert_path_rates_key_for_test(const BackendOptions& o, int expert_k) {
+  const std::string machine = path_rates_machine(o, probe_k(expert_k));
   return machine.empty() ? 0 : expert_path_key(machine);
 }
 
-PathRates expert_path_rates(const BackendOptions& o, const char** source) {
+PathRates expert_path_rates(const BackendOptions& o, const char** source, int expert_k) {
   {
     std::lock_guard lock(g_rates_override_mu);
     if (g_rates_override) {
@@ -562,10 +583,11 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   }
   static std::mutex mu;
   static std::vector<std::pair<uint64_t, PathRates>> kept;
-  const std::string machine = path_rates_machine(o);
+  const int K = probe_k(expert_k);
+  const std::string machine = path_rates_machine(o, K);
   if (machine.empty()) {
     bool complete = false;
-    PathRates r = measure_rates(o, &complete);
+    PathRates r = measure_rates(o, K, &complete);
     if (source) *source = "measured";
     return r;
   }
@@ -587,7 +609,7 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source) {
   }
   bool complete = cached;
   if (!cached) {
-    r = measure_rates(o, &complete, can_map);
+    r = measure_rates(o, K, &complete, can_map);
     if (!file.empty() && complete) {
       const std::string encoded = encode_path_rates(key, r);
       if (!encoded.empty()) (void)interfaces::write_file_atomic(file, encoded);

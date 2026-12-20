@@ -682,12 +682,23 @@ void gemm_fp4_rows(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, 
 void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
                   int ldy, int rows, bool accumulate, cudaStream_t st);
 // The compiled NVFP4 1..16-row configurations: (span, chunks) decide the bits,
-// (tile, warps, unroll) only the speed.
+// (tile, warps, unroll) only the speed.  bn != 0: the wide-tile TMA kernel
+// (gemm_fp4_tma: bn weight rows a block, cw consumer warps, stages, split) where
+// the GPU and the call allow it, else k_gemm_skinny_fp4 with (nt, warps, unroll):
+// the same bits.
 struct Fp4Config {
-  int span, chunks, nt, warps, unroll;
+  int span, chunks, nt, warps, unroll, bn, cw, stages, split;
 };
 extern const Fp4Config kFp4Configs[];
 extern const int kFp4ConfigCount;
+// Whether the current device runs gemm_fp4_tma's kernels (CC 12.0, sm_120a; false in builds without sm_120).
+bool gemm_fp4_tma_supported();
+// 1..16 rows of NVFP4 weights on the wide-tile TMA kernel of configuration c (c.bn != 0, c.span 128; K % 256 == 0;
+// xh: the rows' bf16 high parts [rows][K], xh, Q and S 16-byte aligned): the bits k_gemm_skinny_fp4 gives with c's span
+// and chunks.  c.split: blocks share tiles' chunks through the launch's round_parts and round_count where they hold
+// the call, else each block whole tiles (the same bits).  False, launching nothing, where it cannot run.
+bool gemm_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
+                  int ldy, int rows, bool accumulate, const Fp4Config& c, const Launch& L);
 // FP8 weights for the output head (opt-in, KernelOptions::head_fp8): Q [N, K]
 // e4m3 codes, RS [N] = max|W[n]| / 448 (quantize_fp8_rows rounds to nearest).
 void quantize_fp8_rows(const bf16* W, int N, int K, uint8_t* Q, float* RS, cudaStream_t st);
@@ -1003,6 +1014,19 @@ void make_sign_head_rows(const float* W, int n0, int n, int K, SignHead* h, cuda
 void draft_pick_blocks(const float* x, int ldx, const SignHead& h, const BlockMat& W, int V, int K, int rows, int k,
                        int* idx, float* val, float* rough, const Launch& L, bool exact_1row = false,
                        float* prob = nullptr, float* margin = nullptr);
+// The same for an NVFP4 head (Q [V][K / 2], S [V][K / 16], RS [V], as gemm_fp4 reads it; K % 64 == 0): a row's
+// values as float32 are e2m1 x e4m3 (exact) times its row scale, rounded once (embed_fp4: x[r] = W[tokens[r]], a
+// thread per 16 values), its 1-bit copy made from those rows (make_sign_head_rows), and the candidates of every row
+// scored from the packed rows in one launch (dots_fp4: out[r ld + c] = W[idx[r ld + c]] . x[r] for c < count[r ld],
+// a warp a dot, lane l the 16-value groups l, l + 32, .. in order, then a fixed tree; x read 4 floats at a time where
+// ldx % 4 == 0 and x is on 16 bytes, the same bits; a row's dots its own whatever rows the launch takes).
+void embed_fp4(const int* tokens, const uint8_t* Q, const uint8_t* S, const float* RS, int K, float* x, int rows,
+               cudaStream_t st);
+void dots_fp4(const uint8_t* Q, const uint8_t* S, const float* RS, int K, const int* idx, const int* count, float* out,
+              size_t ld, int cap, const float* x, int ldx, int rows, cudaStream_t st, const Launch* L = nullptr);
+void draft_pick_fp4(const float* x, int ldx, const SignHead& h, const uint8_t* Q, const uint8_t* S, const float* RS,
+                    int V, int K, int rows, int k, int* idx, float* val, float* rough, const Launch& L,
+                    bool exact_1row = false, float* prob = nullptr, float* margin = nullptr);
 // Tests: decode n words of 8 e2m1 codes into 4 bf16x2 each.
 void fp4_decode_test(const uint32_t* in, uint32_t* out, int n, cudaStream_t st);
 
@@ -3256,7 +3280,7 @@ bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int
                       const MoeScratch* sc, const Launch& L);
 // then (w set): the next block's norm of the rows out holds after, in 8 bits as rmsnorm_split writes them (its q8): in
 // the weighted sum's launch (moe_weighted_sum_norm) on more than 16 rows of MXFP4 experts with bf16 or MXFP8 inputs, or
-// a pass's 8-bit ones, where H % 32 == 0, H <= 5120, top_k <= 8, ld_out % 4 == 0 and out and bias lie on 16 bytes;
+// a pass's 8-bit ones, where H % 32 == 0, H <= 8192 (any top_k), ld_out % 4 == 0 and out and bias lie on 16 bytes;
 // else by rmsnorm_split after it.  The same bits either way.
 struct NextNorm {
   const float* w = nullptr;
@@ -3268,7 +3292,8 @@ void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx,
               const uint8_t* act8 = nullptr, NextNorm then = {}, bool q8_ready = false);
 // The weighted sum of a pass's down rows (k_moe_weighted_sum's: out[r] (=|+=) sum_k ew[r, k] (down[r, k] +
 // bias[eidx[r, k]]), its sums column by column) and the norm of the rows it leaves in 8 bits (rmsnorm_split's q8 rows,
-// k_rmsnorm's sums), the rows r0 .. r0 + rows of a pass of total_rows: more than 16, H % 32 == 0, H <= 5120.
+// k_rmsnorm's sums), the rows r0 .. r0 + rows of a pass of total_rows: more than 16, H % 32 == 0, H <= 8192, any top_k
+// (up to 8 its weights in registers, past 8 read as the sum reaches them: the same FMAs).
 void moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
                            bool accumulate, const int* eidx, const float* bias, const NextNorm& norm, int rows, int r0,
                            int total_rows, const Launch& L);

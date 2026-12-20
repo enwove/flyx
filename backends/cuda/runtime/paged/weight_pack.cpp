@@ -826,7 +826,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
             const size_t scales_off = align256(bits_off + b_bytes);
             if (build_sign_head_into(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden,
                                      reinterpret_cast<uint32_t*>(base + bits_off),
-                                     reinterpret_cast<bf16*>(base + scales_off), on_device, "paged draft head")) {
+                                     reinterpret_cast<bf16*>(base + scales_off), on_device, "paged draft head",
+                                     h.wn.q ? &h.wn : nullptr)) {
               h.coarse.bits = reinterpret_cast<uint32_t*>(base + bits_off);
               h.coarse.scales = reinterpret_cast<bf16*>(base + scales_off);
               h.coarse_paged = true;

@@ -1099,6 +1099,118 @@ void draft_pick_blocks(const float* x, int ldx, const SignHead& h, const BlockMa
   draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, cap, &L);
 }
 
+// ---- an NVFP4 head's rows ---------------------------------------------------------------------------------------
+namespace {
+
+// The 16 values of group g of row n of an NVFP4 matrix [..][K] (Q two e2m1 codes a byte, the low nibble first; S an
+// e4m3 scale a group) as float32: e2m1 x e4m3 is exact in float32 (2 and 4 significant bits), times the row scale rs
+// rounded once.  The embedding of the rows (k_embed_fp4) and the candidates' dots (k_dots_fp4) both read them so.
+__device__ __forceinline__ void fp4_group_values(const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, float rs,
+                                                 size_t n, int K, int g, float* v) {
+  const uint2 codes = *reinterpret_cast<const uint2*>(Q + n * size_t(K / 2) + size_t(g) * 8);
+  const float sc = e4m3_to_float(S[n * size_t(K / 16) + size_t(g)]);
+  uint32_t b[8];
+  fp4x8_to_bf16(codes.x, b);
+  fp4x8_to_bf16(codes.y, b + 4);
+#pragma unroll
+  for (int p = 0; p < 8; ++p) {
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b[p]));
+    v[2 * p] = __fmul_rn(__fmul_rn(f.x, sc), rs);
+    v[2 * p + 1] = __fmul_rn(__fmul_rn(f.y, sc), rs);
+  }
+}
+
+// x[r] = W[tokens[r]], the values as fp4_group_values gives them.  A thread per 16 values.
+__global__ void k_embed_fp4(const int* tokens, const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
+                            const float* __restrict__ RS, int K, float* x, int rows) {
+  pdl_trigger();
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int groups = K / 16;
+  if (i >= size_t(rows) * groups) return;
+  pdl_wait();  // the tokens come from the kernel before
+  const int r = int(i / groups), g = int(i % groups);
+  const size_t n = size_t(tokens[r]);
+  float v[16];
+  fp4_group_values(Q, S, RS[n], n, K, g, v);
+  float* out = x + size_t(r) * K + size_t(g) * 16;
+#pragma unroll
+  for (int e = 0; e < 16; ++e) out[e] = v[e];
+}
+
+// out[r ld + c] = W[idx[r ld + c]] . x[r] for c < count[r ld] (idx and count at the same row stride ld as out, in
+// elements): a warp a dot, lane l the 16-value groups l, l + 32, .. of K, each group's 16 FMAs in order, then a fixed
+// tree across the warp.  grid (rows, cap / kDotsFp4Warps); block 32 kDotsFp4Warps: warp w of block y the dot
+// kDotsFp4Warps y + w.  V4: x read 4 floats at a time (the same values, the same order).
+constexpr int kDotsFp4Warps = 4;
+template <bool V4>
+__global__ void __launch_bounds__(32 * kDotsFp4Warps)
+    k_dots_fp4(const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, const float* __restrict__ RS, int K,
+               const int* idx, const int* count, float* out, size_t ld, const float* x, int ldx) {
+  pdl_trigger();
+  pdl_wait();  // the indices and x come from the kernels before
+  const int r = blockIdx.x, lane = threadIdx.x & 31, c = blockIdx.y * kDotsFp4Warps + (threadIdx.x >> 5);
+  if (c >= count[size_t(r) * ld]) return;
+  const size_t n = size_t(idx[size_t(r) * ld + c]);
+  const float rs = RS[n];
+  const float* xr = x + size_t(r) * ldx;
+  const int groups = K / 16;
+  float s = 0.f;
+  for (int g = lane; g < groups; g += 32) {
+    float v[16];
+    fp4_group_values(Q, S, rs, n, K, g, v);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      float4 b;
+      if constexpr (V4) {
+        b = reinterpret_cast<const float4*>(xr)[4 * g + e];
+      } else {
+        const float* p = xr + 16 * g + 4 * e;
+        b = make_float4(p[0], p[1], p[2], p[3]);
+      }
+      s = __fmaf_rn(v[4 * e], b.x, s);
+      s = __fmaf_rn(v[4 * e + 1], b.y, s);
+      s = __fmaf_rn(v[4 * e + 2], b.z, s);
+      s = __fmaf_rn(v[4 * e + 3], b.w, s);
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  if (lane == 0) out[size_t(r) * ld + c] = s;
+}
+
+}  // namespace
+
+void embed_fp4(const int* tokens, const uint8_t* Q, const uint8_t* S, const float* RS, int K, float* x, int rows,
+               cudaStream_t st) {
+  if (rows <= 0) return;
+  if (K <= 0 || K % 16) throw std::invalid_argument("embed_fp4: K must be a positive multiple of 16");
+  k_embed_fp4<<<ceil_div(rows * (K / 16), 256), 256, 0, st>>>(tokens, Q, S, RS, K, x, rows);
+}
+
+void dots_fp4(const uint8_t* Q, const uint8_t* S, const float* RS, int K, const int* idx, const int* count, float* out,
+              size_t ld, int cap, const float* x, int ldx, int rows, cudaStream_t st, const Launch* L) {
+  if (rows <= 0 || cap <= 0) return;
+  if (K <= 0 || K % 16) throw std::invalid_argument("dots_fp4: K must be a positive multiple of 16");
+  const dim3 grid(rows, ceil_div(cap, kDotsFp4Warps)), block(32 * kDotsFp4Warps);
+  const bool v4 = ldx % 4 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0;
+  if (v4 && L) launch_dependent(k_dots_fp4<true>, grid, block, *L, Q, S, RS, K, idx, count, out, ld, x, ldx);
+  else if (v4) k_dots_fp4<true><<<grid, block, 0, st>>>(Q, S, RS, K, idx, count, out, ld, x, ldx);
+  else if (L) launch_dependent(k_dots_fp4<false>, grid, block, *L, Q, S, RS, K, idx, count, out, ld, x, ldx);
+  else k_dots_fp4<false><<<grid, block, 0, st>>>(Q, S, RS, K, idx, count, out, ld, x, ldx);
+}
+
+void draft_pick_fp4(const float* x, int ldx, const SignHead& h, const uint8_t* Q, const uint8_t* S, const float* RS,
+                    int V, int K, int rows, int k, int* idx, float* val, float* rough, const Launch& L,
+                    bool exact_1row, float* prob, float* margin) {
+  const int ld = std::max(V, kDraftPickFloats), cap = draft_pick_cap(k, ld);
+  gemm_sign_rough(x, ldx, h, V, K, rough, ld, rows, L, exact_1row);
+  draft_select_cands(rough, ld, V, rows, L, std::max(k, kDraftCands), cap);
+  // Every row's candidates from the packed rows at once, as draft_pick_blocks scores a packed GGML head's.
+  int* cand = reinterpret_cast<int*>(rough);
+  dots_fp4(Q, S, RS, K, cand, cand + 2 * cap, rough + cap, size_t(ld), cap, x, ldx, rows, L.st, &L);
+  draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, cap, &L);
+}
+
 namespace {
 
 __global__ void k_cluster_candidates(const int* clusters, int top_k, const int* order, int per, int* cand) {

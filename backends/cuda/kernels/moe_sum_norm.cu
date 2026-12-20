@@ -13,16 +13,19 @@
 namespace flyx::cuda {
 namespace {
 
-// A pass's weighted sum of its experts' down rows (k_moe_weighted_sum's, moe.cu: each column's sum over its top_k <=
-// kSumNormTop experts in order, the same bits) and the next block's norm of the rows it leaves, in 8 bits as
-// rmsnorm_split writes them, without reading the rows again: a block of 256 threads a row, the sums 4 columns a thread
-// (their row kept in shared memory), then k_rmsnorm's (rows.cu) sums and put_q8's groups as its 512 threads make
-// them, thread t those of its threads t and t + 256; the down rows, read once, loaded evict-first.  RTX PRO 6000,
-// gpt-oss-20b's passes of 8192 rows: 389 us, against 396 + 82 for k_moe_weighted_sum and k_rmsnorm apart, 421 with the
-// down rows loaded as usual, 444 with a block of 512 threads (k_rmsnorm's own).  BIAS: the experts' down biases
-// (gpt-oss's) added to their rows as k_moe_weighted_sum adds them; the other instance reads neither eidx nor bias.
-constexpr int kSumNormTop = 8, kSumNormThreads = 256;
-template <bool BIAS>
+// A pass's weighted sum of its experts' down rows (k_moe_weighted_sum's, moe.cu: each column's sum over its top_k
+// experts in order, the same bits) and the next block's norm of the rows it leaves, in 8 bits as rmsnorm_split writes
+// them, without reading the rows again: a block of 256 threads a row, the sums 4 columns a thread (their row kept in
+// shared memory), then k_rmsnorm's (rows.cu) sums and put_q8's groups as its 512 threads make them, thread t those of
+// its threads t and t + 256; the down rows, read once, loaded evict-first.  RTX PRO 6000, gpt-oss-20b's passes of 8192
+// rows: 389 us, against 396 + 82 for k_moe_weighted_sum and k_rmsnorm apart, 421 with the down rows loaded as usual,
+// 444 with a block of 512 threads (k_rmsnorm's own).  BIAS: the experts' down biases (gpt-oss's) added to their rows as
+// k_moe_weighted_sum adds them; the other instance reads neither eidx nor bias.  TOP: top_k <= TOP, the experts'
+// weights and bias rows held in registers (kSumNormTop: the instance of top_k <= 8); 0: any top_k, each read as the
+// sum reaches it: the same terms, FMAs and order (a model of 16 experts a token keeps the fusion).  H up to
+// kSumNormMaxH: k_rmsnorm's register cache (norm.cuh kNormCache: 16 values of 512 threads), the row in shared memory.
+constexpr int kSumNormTop = 8, kSumNormThreads = 256, kSumNormMaxH = kNormCache * 512;
+template <bool BIAS, int TOP>
 __global__ void __launch_bounds__(kSumNormThreads, 4)
     k_moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
                             int accumulate, const int* eidx, const float* bias, const float* w, float offset, float eps,
@@ -32,33 +35,45 @@ __global__ void __launch_bounds__(kSumNormThreads, 4)
   extern __shared__ __align__(16) float xs[];  // [H]: the row the sums leave
   __shared__ float sh[16];
   const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  float ek[kSumNormTop];
-  const float* bk[kSumNormTop];
+  constexpr int kHeld = TOP > 0 ? TOP : 1;
+  [[maybe_unused]] float ek[kHeld];
+  [[maybe_unused]] const float* bk[kHeld];
+  if constexpr (TOP > 0) {
 #pragma unroll
-  for (int k = 0; k < kSumNormTop; ++k)
-    if (k < top_k) {
-      ek[k] = ew[size_t(r) * top_k + k];
-      bk[k] = BIAS && bias ? bias + size_t(eidx[size_t(r) * top_k + k]) * H : nullptr;
-    }
+    for (int k = 0; k < TOP; ++k)
+      if (k < top_k) {
+        ek[k] = ew[size_t(r) * top_k + k];
+        bk[k] = BIAS && bias ? bias + size_t(eidx[size_t(r) * top_k + k]) * H : nullptr;
+      }
+  }
   const float* dr = down_buf + size_t(r) * top_k * H;
   float* xr = out + size_t(r) * ld_out;
-  constexpr int kIters = kNormCache * 512 / (4 * kSumNormThreads);  // H <= 5120
+  // expert k's term of the 4 columns from c (its weight e, its bias row b: null where none) added into t
+  auto term = [&](float4& t, int k, float e, const float* b, int c) {
+    float4 v = __ldcs(reinterpret_cast<const float4*>(dr + size_t(k) * H + c));  // read once: L2's last choice
+    if (BIAS && b) {
+      const float4 bv = *reinterpret_cast<const float4*>(b + c);
+      v.x += bv.x, v.y += bv.y, v.z += bv.z, v.w += bv.w;
+    }
+    t.x = __fmaf_rn(e, v.x, t.x), t.y = __fmaf_rn(e, v.y, t.y);
+    t.z = __fmaf_rn(e, v.z, t.z), t.w = __fmaf_rn(e, v.w, t.w);
+  };
+  constexpr int kIters = kSumNormMaxH / (4 * kSumNormThreads);
 #pragma unroll
   for (int j = 0; j < kIters; ++j) {
     const int c = 4 * (threadIdx.x + kSumNormThreads * j);
     if (c >= H) break;
     float4 t = make_float4(0.f, 0.f, 0.f, 0.f);
+    if constexpr (TOP > 0) {
 #pragma unroll
-    for (int k = 0; k < kSumNormTop; ++k)
-      if (k < top_k) {
-        float4 v = __ldcs(reinterpret_cast<const float4*>(dr + size_t(k) * H + c));  // read once: L2's last choice
-        if (BIAS && bias) {
-          const float4 b = *reinterpret_cast<const float4*>(bk[k] + c);
-          v.x += b.x, v.y += b.y, v.z += b.z, v.w += b.w;
-        }
-        t.x = __fmaf_rn(ek[k], v.x, t.x), t.y = __fmaf_rn(ek[k], v.y, t.y);
-        t.z = __fmaf_rn(ek[k], v.z, t.z), t.w = __fmaf_rn(ek[k], v.w, t.w);
+      for (int k = 0; k < TOP; ++k)
+        if (k < top_k) term(t, k, ek[k], bk[k], c);
+    } else {
+      for (int k = 0; k < top_k; ++k) {
+        const size_t at = size_t(r) * top_k + k;
+        term(t, k, ew[at], BIAS && bias ? bias + size_t(eidx[at]) * H : nullptr, c);
       }
+    }
     if (accumulate) {
       const float4 x = *reinterpret_cast<const float4*>(xr + c);
       t.x = x.x + t.x, t.y = x.y + t.y, t.z = x.z + t.z, t.w = x.w + t.w;
@@ -94,14 +109,17 @@ __global__ void __launch_bounds__(kSumNormThreads, 4)
 void moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
                            bool accumulate, const int* eidx, const float* bias, const NextNorm& norm, int rows, int r0,
                            int total_rows, const Launch& L) {
-  if (total_rows <= FLYX_MAX_ROWS || H % 32 || H > kNormCache * 512 || top_k < 1 || top_k > kSumNormTop ||
-      ld_out % 4 || reinterpret_cast<uintptr_t>(out) % 16 || reinterpret_cast<uintptr_t>(down_buf) % 16 ||
+  if (total_rows <= FLYX_MAX_ROWS || H % 32 || H > kSumNormMaxH || top_k < 1 || ld_out % 4 ||
+      reinterpret_cast<uintptr_t>(out) % 16 || reinterpret_cast<uintptr_t>(down_buf) % 16 ||
       reinterpret_cast<uintptr_t>(bias) % 16)
-    throw std::logic_error("moe_weighted_sum_norm: a pass's 16-byte rows of H <= 5120 (H % 32), 8 experts or fewer");
+    throw std::logic_error("moe_weighted_sum_norm: a pass's 16-byte rows of H <= 8192 (H % 32)");
   const Out o = split_out_slice(L, total_rows, r0, H, true);
-  (bias ? k_moe_weighted_sum_norm<true> : k_moe_weighted_sum_norm<false>)<<<rows, kSumNormThreads,
-                                                                            size_t(H) * sizeof(float), L.st>>>(
-      down_buf, ew, top_k, H, out, ld_out, int(accumulate), eidx, bias, norm.w, norm.offset, norm.eps, o);
+  auto* kernel = top_k <= kSumNormTop ? (bias ? k_moe_weighted_sum_norm<true, kSumNormTop>
+                                              : k_moe_weighted_sum_norm<false, kSumNormTop>)
+                                      : (bias ? k_moe_weighted_sum_norm<true, 0> : k_moe_weighted_sum_norm<false, 0>);
+  kernel<<<rows, kSumNormThreads, size_t(H) * sizeof(float), L.st>>>(down_buf, ew, top_k, H, out, ld_out,
+                                                                      int(accumulate), eidx, bias, norm.w, norm.offset,
+                                                                      norm.eps, o);
 }
 
 }  // namespace flyx::cuda

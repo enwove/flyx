@@ -25,6 +25,18 @@ namespace flyx::cuda {
 int cpu_pool_threads(const volatile int32_t* cap);
 // Static usable cores from process affinity and CPU quota (millicores; 0 = no quota), ignoring live CoreLedger leases.
 int cpu_static_threads(int cpu_quota_milli);
+// The logical processors of this process's affinity (both hardware threads of a core), at least one: a container's
+// cpuset or a job's mask, not the machine's (std::thread::hardware_concurrency) where the system tells them apart.
+int process_cpus();
+// The bytes of the last-level (L3) caches serving this process's processors, each cache once (a server's chiplets'
+// or sockets' caches add up: threads spread over them hold that much between them); 0 where the system reports none.
+size_t last_level_cache_bytes();
+// The host copy workers for a process of `cpus` logical processors (paged/host_transfer_engine.cpp's striped memcpy
+// pool): one for every four, as many as a desktop's dual-channel memory feeds beside the copy engines' DMA (2 on 8,
+// 4 on 16), at least two (the caller's stripe and one helper; one where the process has a single processor) and at
+// most 16, where a stripe of the 4 MiB copies the pool takes first stays 256 KiB and the workers' wake-up stays small
+// beside it (a 64-core server: 16, not 4).
+inline int host_copy_threads(int cpus) { return cpus <= 1 ? 1 : std::clamp(cpus / 4, 2, 16); }
 
 class ColdPool {
  public:

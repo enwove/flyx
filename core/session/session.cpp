@@ -6,6 +6,8 @@
 #include "core/exec/seq_geometry.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
+#include "core/plan/step_work.h"
+#include "core/session/snapshot_worth.h"
 #include "core/vision/media_span.h"
 
 namespace flyx {
@@ -803,9 +805,17 @@ bool Session::touch_checkpoint(const std::vector<int32_t>& prompt, int pos, bool
 }
 
 namespace {
-// A checkpoint of fewer tokens is not kept in host memory: about what the 27B prefills in 90 ms on an RTX 5090,
-// while its snapshot holds the gated delta nets' whole state (0.15 GB) whatever the tokens.
-constexpr size_t kSnapshotWorth = 256;
+// The device's measured rates for snapshots below the floor (snapshot_worth.h), read where passes, solves and the
+// calibration that moves them hold `mu`: unpriced while another thread holds it, so the floor alone decides then.
+SnapshotRates snapshot_rates_now(std::recursive_mutex& mu, const plan::HardwareSpeeds& speeds, int pass_rows) {
+  std::unique_lock lock(mu, std::try_to_lock);
+  return lock.owns_lock() ? measured_snapshot_rates(speeds, pass_rows) : SnapshotRates{};
+}
+
+// The FLOPs of recomputing a checkpoint's `tokens` from the prompt's start (0 without the model's work: not priced).
+double recompute_flops(const plan::ExactStepWorkModel* work, size_t tokens) {
+  return work && work->valid() ? work->prefill_pass_flops(int(tokens), 0) : 0.0;
+}
 }  // namespace
 
 void Session::share_system_checkpoint(const SnapshotStore::Entry* restore) {
@@ -823,10 +833,16 @@ void Session::share_checkpoint(int slot, bool spare_only, const SnapshotStore::E
   const auto& media = ck_[slot].media;
   const size_t n = prefix.size();
   const bool has_head = ck_[slot].has_head;
-  if (n < kSnapshotWorth || store_->find(prefix, n, n - 1, &media, has_head)) return;
+  // Below the floor only measured rates keep a snapshot (none on cpu_ref or an uncalibrated device: it is not kept).
+  const bool past_floor = n >= kSnapshotFloorTokens;
+  const SnapshotRates rates =
+      past_floor ? SnapshotRates{}
+                 : snapshot_rates_now(e_->resource_plan_mu(), e_->hardware_speeds_, e_->prefill_chunk());
+  if (n == 0 || (!past_floor && !rates.priced()) || store_->find(prefix, n, n - 1, &media, has_head)) return;
   uint64_t bytes = 0;
-  if (spare_only && (e_->api()->snapshot_bytes(seq_, slot, 0, &bytes) != 0 ||
-                     !store_->fits_without_eviction(bytes))) return;
+  if ((spare_only || !past_floor) && e_->api()->snapshot_bytes(seq_, slot, 0, &bytes) != 0) return;
+  if (!past_floor && !snapshot_worth(n, recompute_flops(e_->step_work_model(), n), bytes, rates)) return;
+  if (spare_only && !store_->fits_without_eviction(bytes)) return;
   std::string why;
   store_->put(e_->api(), seq_, slot, prefix, &why,
               {.has_head = has_head, .in_pass = ck_[slot].in_pass, .restore = restore, .media = &media,
@@ -835,11 +851,18 @@ void Session::share_checkpoint(int slot, bool spare_only, const SnapshotStore::E
 
 int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore) {
   // The checkpoints of the tokens this session holds now: the one kept through tool turns, the latest
-  // divergence-signature checkpoint (if distinct), and the newest.
+  // divergence-signature checkpoint (if distinct), and the newest.  Each worth its snapshot (snapshot_worth.h).
+  const SnapshotRates rates = snapshot_rates_now(e_->resource_plan_mu(), e_->hardware_speeds_, e_->prefill_chunk());
+  auto worth = [&](int c) {
+    const size_t n = ck_[c].prefix.size();
+    if (n >= kSnapshotFloorTokens) return true;
+    uint64_t bytes = 0;
+    return rates.priced() && seq_ && e_->api()->snapshot_bytes(seq_, c, 0, &bytes) == 0 &&
+           snapshot_worth(n, recompute_flops(e_->step_work_model(), n), bytes, rates);
+  };
   auto current = [&](int c) {
     const Ckpt& k = ck_[c];
-    return k.valid && k.tail_from < 0 && k.prefix.size() >= kSnapshotWorth &&
-           vision::media_prefix_equal(k.prefix, k.media, tokens_, media_);
+    return k.valid && k.tail_from < 0 && worth(c) && vision::media_prefix_equal(k.prefix, k.media, tokens_, media_);
   };
   int kept = -1, divergence = -1, newest = -1;
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {

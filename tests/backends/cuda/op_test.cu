@@ -245,6 +245,7 @@ void run_shard_gemm() {
   test_draft_pick(3000, 5120, false, false);  // K 5120 (the 27B's): the one-row tables past 48 KB of shared memory
   test_draft_pick_rough(20000, 512);          // EAGLE-4's candidate head
   test_draft_pick_blocks();
+  test_draft_pick_fp4();  // a head kept as NVFP4 planes (HeadBlock::wn)
   test_quantize_q8_0();
   test_fp4();
   test_gemm_f32();

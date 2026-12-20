@@ -102,11 +102,20 @@ size_t common_rendered(const interfaces::RenderedChat& prompt, const std::string
   return c;
 }
 
-// Shared text shorter than this is the template's opening or a few words in
-// common, not a prefix that ties a request to a session: about 64 tokens,
-// one prefill alignment of the CUDA backend, below which no checkpoint can
-// hold it and which takes some 7 ms to compute again.
-constexpr size_t kSharedWorth = 256;
+// Shared rendered text shorter than this is a chat template's opening or a few words in common (a system prompt's
+// first sentence), not a prefix that ties a request to a session: some 64 tokens of text at 3-5 bytes a token.
+constexpr size_t kSharedText = 256;
+
+// Whether `shared` bytes of rendered text a session's history shares with a prompt are a prefix worth that session:
+// text past a template's opening (kSharedText), and, where the engine resumes a prompt only at a multiple of its
+// prefill alignment (a recurrent state), tokens enough to reach one (the history's own tokens per byte).  A shorter
+// prefix gives the prompt nothing of the session's to resume from.
+bool shares_prefix(size_t shared, const Session& s, int prefill_align) {
+  if (shared < kSharedText) return false;
+  const size_t text = s.history_text().size(), tokens = s.history().size();
+  if (prefill_align <= 1 || text == 0 || tokens == 0) return true;
+  return double(tokens) * double(shared) >= double(prefill_align) * double(text);
+}
 
 uint64_t unmapped_bytes(uint64_t host, uint64_t host_mapped) { return host > host_mapped ? host - host_mapped : 0; }
 
@@ -213,7 +222,8 @@ Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* ch
   }
   if (all.best >= 0 && prompt.system_end && all.len >= prompt.system_end) choice->share = slots_[size_t(all.best)].id;
   if (key.empty()) {
-    if (all.len >= kSharedWorth) choice->sibling = slots_[size_t(all.sibling)].id;
+    if (all.sibling >= 0 && shares_prefix(all.len, *slots_[size_t(all.sibling)].s, e_->prefill_align()))
+      choice->sibling = slots_[size_t(all.sibling)].id;
     return nullptr;
   }
   // The slot to take the place of when none is free: an idle one of this key that shares a real prefix, else the
@@ -223,7 +233,9 @@ Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* ch
   auto rank = [&](size_t i) { return std::make_tuple(slots_[i].owner == key, shared[i], ~slots_[i].used); };
   for (size_t i = 0; i < slots_.size(); ++i) {
     const Slot& slot = slots_[i];
-    if (slot.s->in_use() || shared[i] < kSharedWorth || !(slot.owner.empty() || slot.owner == key)) continue;
+    if (slot.s->in_use() || !shares_prefix(shared[i], *slot.s, e_->prefill_align()) ||
+        !(slot.owner.empty() || slot.owner == key))
+      continue;
     if (sibling < 0 || rank(i) > rank(size_t(sibling))) sibling = static_cast<int>(i);
   }
   if (sibling >= 0) choice->sibling = slots_[size_t(sibling)].id;

@@ -7401,6 +7401,90 @@ void test_inkling2_moe() {
 // conversions) on every K branch, aligned and unaligned rows, round-to-nearest-even ties and negative zeros; and
 // moe_q8_fast (the Q8_0 prompt MMQ tile and the float4 weighted sum) on shapes whose columns end inside a tile,
 // experts with more than one 64-row task, gate|up fused and raw, down assigning and accumulating.
+namespace {
+
+// GGML block experts over K past 4,096 (gate|up on rows of 6,144 values), in a pass of 40 rows under moe_mmq=0: the
+// wide kernel where the device's shared memory holds a task's 16 rows of all of K (moe_blocks_impl.cuh moe_wide_room:
+// H100's and B200's, not a 99 KB GPU's), the 16-row MMA kernel elsewhere, the rounds' bits either way.  The pass's
+// activations against float64 on the same 8-bit rows, and bit for bit against each row alone (a round's kernels).
+void moe_wide_long_k_case(int dt) {
+  constexpr int R = 40, E = 4, top_k = 2, H = 6144, I = 256;
+  const float beta = 6.f, lb = 8.f;
+  const BlockType& bt = block_type(dt);
+  const std::string tag = std::string(bt.name) + " K=" + std::to_string(H) + " R=" + std::to_string(R);
+  seed("moe_wide_long_k", dt, R, E, top_k, H, I);
+  const Vec x = randv(size_t(R) * H, 0.5), logits = randv(size_t(R) * E, 1.0);
+  std::vector<int> eidx(size_t(R) * top_k);
+  Vec ew(size_t(R) * top_k);
+  for (int r = 0; r < R; ++r)
+    ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, true, true, 1e-20, 1.0, &eidx[size_t(r) * top_k],
+                   &ew[size_t(r) * top_k]);
+  const std::vector<uint8_t> raw = random_blocks(bt, size_t(E) * 2 * I * (H / flyx_block_values(dt)));
+  ExpertMat w{};
+  w.n_experts = E;
+  w.N = 2 * I;
+  w.blk = up_blocks(dt, raw, E * 2 * I);
+  w.blk.q8 = true;
+  float* dx = up(x);
+  int* deidx = dev<int>(eidx.size());
+  CK(cudaMemcpy(deidx, eidx.data(), eidx.size() * 4, cudaMemcpyHostToDevice));
+  MoeScratch sm{};
+  sm.pairs = dev<int>(size_t(R) * top_k);
+  sm.tasks = dev<MoeTask>(size_t(R) * top_k);
+  sm.n_tasks = dev<int>(1);
+  sm.down_buf = dev<float>(size_t(R) * top_k * std::max(H, 2 * I));
+  sm.stage_elems = std::max(size_t(R) * H, size_t(R) * top_k * I);
+  const size_t qa = (sm.stage_elems + 255) / 256 * 256;
+  const size_t qd = (((sm.stage_elems + 31) / 32) * sizeof(float) + 255) / 256 * 256;
+  const size_t qs = (((sm.stage_elems + 15) / 16) * sizeof(float) + 255) / 256 * 256;
+  uint8_t* sbuf = dev<uint8_t>(std::max(sm.stage_elems * sizeof(bf16), qa + qd + qs));
+  sm.q8_a = reinterpret_cast<int8_t*>(sbuf);
+  sm.q8_d = reinterpret_cast<float*>(sbuf + qa);
+  sm.q8_s = reinterpret_cast<float*>(sbuf + qa + qd);
+  sm.bf16_a = reinterpret_cast<bf16*>(sbuf);
+  sm.chunk_rows = R;
+  sm.max_experts = E;
+  sm.max_top_k = top_k;
+  float* d_act = dev<float>(size_t(R) * top_k * I);
+  float* d_act1 = dev<float>(size_t(top_k) * I);
+  const MoeAct act{FLYX_MOE_SITU, beta, lb};
+  const KernelOptions* entry_opts = TL.opt;
+  KernelOptions rounds_bits = opts(TL);
+  rounds_bits.moe_mmq = false;
+  TL.opt = &rounds_bits;
+  moe_gate_up(dx, H, w, deidx, R, top_k, I, H, act, true, d_act, I, &sm, TL);
+  const Vec got = down(d_act, size_t(R) * top_k * I);
+  Vec alone(got.size());
+  for (int r = 0; r < R; ++r) {
+    moe_gate_up(dx + size_t(r) * H, H, w, deidx + size_t(r) * top_k, 1, top_k, I, H, act, true, d_act1, I, &sm, TL);
+    const Vec a1 = down(d_act1, size_t(top_k) * I);
+    std::copy(a1.begin(), a1.end(), alone.begin() + ptrdiff_t(r) * top_k * I);
+  }
+  TL.opt = entry_opts;
+  // float64 on the pairs' 8-bit rows, an expert's weights decoded once for the pairs routed to it
+  Vec want(got.size()), slab(size_t(2) * I * H), gu(size_t(2) * I);
+  for (int e = 0; e < E; ++e) {
+    for (size_t i = 0; i < slab.size(); ++i) slab[i] = ops::ggml::value(dt, raw.data(), size_t(e) * slab.size() + i);
+    for (int r = 0; r < R; ++r)
+      for (int k = 0; k < top_k; ++k) {
+        if (eidx[size_t(r) * top_k + k] != e) continue;
+        Vec xr(x.begin() + ptrdiff_t(r) * H, x.begin() + ptrdiff_t(r + 1) * H);
+        round_q8_inplace(xr.data(), H);
+        ops::linear_expert_f64(xr.data(), H, slab.data(), 0, 2 * I, gu.data());
+        for (int i = 0; i < I; ++i)
+          want[(size_t(r) * top_k + k) * I + i] = ops::situ(gu[size_t(i)], gu[size_t(I + i)], beta, lb);
+      }
+  }
+  // the 32 streams' tree over K of 6,144 (the multispan cases' 1.5e-4 at 2,304, a few float32 steps more here)
+  expect("moe gate|up moe_mmq=0 against float64 " + tag, got, want, 3e-4);
+  expect_bits("moe gate|up moe_mmq=0 pass == each row alone " + tag, got, alone);
+  for (void* p : {(void*)dx, (void*)deidx, (void*)sm.pairs, (void*)sm.tasks, (void*)sm.n_tasks, (void*)sm.down_buf,
+                  (void*)sbuf, (void*)d_act, (void*)d_act1, (void*)w.blk.data, (void*)w.blk.scales})
+    cudaFree(p);
+}
+
+}  // namespace
+
 void test_moe_prompt_fast() {
   std::printf("moe prompt-pass fast kernels (same bits as the defaults)\n");
   Launch TL;
@@ -8059,10 +8143,12 @@ void test_moe_prompt_fast() {
     }
   }
 
-  // Wave 7B+9B: fused tensor-core 256-expert router (32-row k_moe_route_pass256 at R=257 and 64-row
-  // k_moe_route_pass256_x64 at R=520) against bf16 GEMM + moe_route and float64 reference.
-  for (const int RR : {257, 520}) {
-    const int ER = 256, KR = 2048, topkR = 8;
+  // Wave 7B+9B: the fused tensor-core router of 129 to 512 experts (the 32-row k_moe_route_pass<256> at R=257 and the
+  // 64-row k_moe_route_pass256_x64 at R=520; k_moe_route_pass<512> at 384 and 512 experts) against the bf16 GEMM then
+  // moe_route (k_moe_route_512), and against float64: the GEMM's logits against float64 sums of the same bf16 values,
+  // and the routing of those float32 logits against ops::moe_route on them.
+  for (const auto [RR, ER] : {std::pair{257, 256}, std::pair{520, 256}, std::pair{257, 384}, std::pair{520, 512}}) {
+    const int KR = 2048, topkR = 8;
     seed("moe_route_pass256", RR, ER, KR, topkR);
     Vec xr = randv(size_t(RR) * KR, 0.4), wr = randv(size_t(ER) * KR, 0.2);
     round_bf16(wr);
@@ -8070,6 +8156,7 @@ void test_moe_prompt_fast() {
     bf16* dwr = up_bf16(wr);
     RoundWeight rw{};
     rw.b16 = dwr;
+    const std::string rtag = "R=" + std::to_string(RR) + " E=" + std::to_string(ER);
     const bool takes = moe_route_pass256_takes(dxr, KR, rw, RR, ER, KR, topkR, TL);
     if (!takes) {
       std::printf("  FAIL moe_route_pass256_takes refused R=%d E=%d K=%d\n", RR, ER, KR);
@@ -8085,6 +8172,19 @@ void test_moe_prompt_fast() {
     LR.scratch = &sc_r;
     // Reference: bf16 TC GEMM into logits + moe_route.
     gemm(dxr, KR, dwr, ER, KR, d_log, ER, RR, false, LR);
+    const Vec logits = down(d_log, size_t(RR) * ER);
+    {  // the GEMM's logits: sums of x rounded to bf16 times the bf16 weights
+      Vec xb = xr;
+      round_bf16(xb);
+      Vec want_log(logits.size());
+      for (int r = 0; r < RR; ++r)
+        for (int e = 0; e < ER; ++e) {
+          double acc = 0.0;
+          for (int k = 0; k < KR; ++k) acc += xb[size_t(r) * KR + k] * wr[size_t(e) * KR + k];
+          want_log[size_t(r) * ER + e] = acc;
+        }
+      expect("router logits (bf16 GEMM) vs float64 " + rtag, logits, want_log, 1e-5);
+    }
     for (const bool sig : {false, true}) {
       const bool ran = moe_route_pass256(dxr, KR, rw, RR, ER, KR, topkR, nullptr, sig, true, 1e-20f, 1.f, d_idx_f,
                                          d_w_f, LR);
@@ -8094,13 +8194,50 @@ void test_moe_prompt_fast() {
       const Vec wf = down(d_w_f, size_t(RR) * topkR), wr_ref = down(d_w_r, size_t(RR) * topkR);
       const bool same_idx = ran && idx_f == idx_r;
       if (!same_idx) {
-        std::printf("  FAIL moe_route_pass256 R=%d %s expert indices differ from gemm+moe_route\n", RR,
+        std::printf("  FAIL moe_route_pass256 %s %s expert indices differ from gemm+moe_route\n", rtag.c_str(),
                     sig ? "sigmoid" : "softmax");
         ++g_fail;
       }
-      expect(std::string("moe_route_pass256 R=") + std::to_string(RR) + (sig ? " sigmoid" : " softmax") +
-                 " weights vs gemm+route",
-             wf, wr_ref, 1e-5);
+      expect("moe_route_pass256 " + rtag + (sig ? " sigmoid" : " softmax") + " weights vs gemm+route", wf, wr_ref,
+             1e-5);
+      // float64 routing of the same float32 logits (ops::moe_route's probabilities): the experts chosen best first, up
+      // to ties within float32's rounding of the probabilities (a sigmoid's near 1 hold few bits), and their weights:
+      // the chosen experts' float64 probabilities normalized
+      constexpr double kTie = 1e-6;
+      int misranked = 0;
+      Vec w64(size_t(RR) * topkR), prob(static_cast<size_t>(ER), 0.0);
+      for (int r = 0; r < RR; ++r) {
+        const double* lr = &logits[size_t(r) * ER];
+        double mx = -INFINITY, z = 0.0;
+        for (int e = 0; e < ER; ++e) mx = std::max(mx, lr[e]);
+        for (int e = 0; e < ER; ++e) z += (prob[size_t(e)] = sig ? ops::sigmoid(lr[e]) : std::exp(lr[e] - mx));
+        if (!sig)
+          for (double& v : prob) v /= z;
+        const int* ch = &idx_f[size_t(r) * topkR];
+        std::vector<bool> chosen(size_t(ER), false);
+        double sum = 0.0, worst = INFINITY;  // worst: the last rank's (each no better than the one before it)
+        for (int k = 0; k < topkR; ++k) {
+          if (ch[k] < 0 || ch[k] >= ER || chosen[size_t(ch[k])]) {
+            ++misranked;
+            continue;
+          }
+          chosen[size_t(ch[k])] = true;
+          const double pk = prob[size_t(ch[k])];
+          if (pk > worst + kTie) ++misranked;
+          worst = std::min(worst, pk);
+          sum += pk;
+        }
+        for (int e = 0; e < ER; ++e)
+          if (!chosen[size_t(e)] && prob[size_t(e)] > worst + kTie) ++misranked;
+        for (int k = 0; k < topkR; ++k)
+          w64[size_t(r) * topkR + k] = ch[k] >= 0 && ch[k] < ER ? prob[size_t(ch[k])] / (sum + 1e-20) : 0.0;
+      }
+      if (misranked) {
+        std::printf("  FAIL moe_route_pass256 %s %s: %d experts chosen out of float64's order\n", rtag.c_str(),
+                    sig ? "sigmoid" : "softmax", misranked);
+        ++g_fail;
+      }
+      expect("moe_route_pass256 " + rtag + (sig ? " sigmoid" : " softmax") + " weights vs float64", wf, w64, 1e-5);
     }
     for (void* p : {(void*)dxr, (void*)dwr, (void*)d_idx_f, (void*)d_idx_r, (void*)d_w_f, (void*)d_w_r, (void*)d_log,
                     (void*)sc_mem})
@@ -8110,6 +8247,7 @@ void test_moe_prompt_fast() {
                   (void*)w_dn.blk.data, (void*)w_dn.blk.scales, (void*)w_gu.rs, (void*)sc.pairs, (void*)sc.tasks,
                   (void*)sc.n_tasks, (void*)sc.down_buf, (void*)stage, (void*)act, (void*)raw, (void*)y})
     cudaFree(p);
+  for (int dt : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_IQ4_XS}) moe_wide_long_k_case(dt);
 }
 
 void test_dspark() {

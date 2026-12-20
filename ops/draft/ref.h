@@ -10,8 +10,9 @@
 //   * a child c of node u (depth(u) < depths) has log-probability
 //       score(token(u), depth(u), c) - log sum_c' exp(score(token(u), depth(u), c'))
 //     (the k candidates' softmax), and value = value(u) + that (the anchor's value: 0);
-//   * the trunk: drafts 0 .. min(width, depths) - 1 are the chain the selector walk drafts, each the highest-scored
-//     child of the draft before it (of the anchor for draft 0; ties: the lower candidate);
+//   * the trunk: drafts 0 .. tree_trunk(width, depths) - 1 are the chain the selector walk drafts, each the
+//     highest-scored child of the draft before it (of the anchor for draft 0; ties: the lower candidate); sampling,
+//     the walk's coupled choice (CoupledChild);
 //   * every later draft is the highest-valued child not yet taken of a node already in the tree; ties: the child of
 //     the node that entered the tree first, then the lower candidate;
 //   * when no child is left (k = 1 and width > depths), the draft is the anchor's first candidate again (a duplicate,
@@ -31,8 +32,47 @@
 #include <vector>
 
 #include "flyx/backend_abi.h"
+#include "ops/sampling/sampling.h"
 
 namespace flyx::ops {
+
+// A tree's trunk: its first drafts, the walk's chain over the positions the drafter's block scores (depths), at most
+// FLYX_SEQUENTIAL_TRUNK of them (7: a sequential drafter's trunk, EAGLE-4's, and an 8-row block's whole chain).  A
+// block that reaches past the tree (DFlash2's of 16 rows: 15 positions) would otherwise make the whole tree its trunk,
+// a chain with no branch; capped, a tree of 9, 11 or 15 drafts is the chain of 7 and 2, 4 or 8 branches whatever the
+// block.  The engine counts the same trunk (Engine::round_trunks: SpecController learns the chain from it).
+constexpr int tree_trunk(int width, int depths) { return std::min({width, depths, FLYX_SEQUENTIAL_TRUNK}); }
+
+// The trunk's child of a node at depth d: of its k candidates (s: their scores, value: their values, -inf where
+// none), greedy, the highest-valued (ties: the lower candidate; -1: none left).
+struct BestChild {
+  int operator()(int /*d*/, const double* /*s*/, const double* value, int k) const {
+    int best = -1;
+    for (int c = 0; c < k; ++c)
+      if (value[c] != -std::numeric_limits<double>::infinity() && (best < 0 || value[c] > value[best])) best = c;
+    return best;
+  }
+};
+
+// Sampling: the walk's coupled choice (k_selector_walk), the candidate whose score, as the kernel holds it (float),
+// over T plus the target's noise at the draft's position (position + 1 + d) is the highest (coupled_draft_score; ties
+// and every score -inf: the lower candidate).
+struct CoupledChild {
+  float temperature;
+  uint64_t seed;
+  int64_t position;      // the anchor's (DevParams::position)
+  const int32_t* cand;   // [depths * k]: as best_first_tree's
+  int operator()(int d, const double* s, const double* /*value*/, int k) const {
+    int best = 0;
+    float bs = -std::numeric_limits<float>::infinity();
+    for (int c = 0; c < k; ++c) {
+      const int32_t token = cand[size_t(d) * size_t(k) + size_t(c)];
+      const float v = coupled_draft_score(float(s[c]), temperature, seed, position + 1 + d, token);
+      if (v > bs) bs = v, best = c;
+    }
+    return best;
+  }
+};
 
 // A DFlash2 selector's score of a candidate: its logit (unary) plus the pair's bilinear correction (edge), with the
 // soft cap of flyx_dflash2_block, softcap * tanh(z / softcap), on the logit before the correction is added
@@ -44,19 +84,20 @@ inline double dflash2_selector_score(double unary, double edge, double softcap =
   return softcap * std::tanh(unary / softcap) + edge;
 }
 
-template <class Score>
+// pick: the trunk's choice of a child (BestChild; sampling, CoupledChild).
+template <class Score, class Pick = BestChild>
 void best_first_tree(int width, int depths, int k, int32_t anchor, const int32_t* cand, Score score, int32_t* drafts,
-                     int32_t* parents) {
+                     int32_t* parents, Pick pick = Pick{}) {
   const double none = -std::numeric_limits<double>::infinity();
   // Children of node n (0: the anchor, i + 1: draft i) at pool[n * k + c].
   std::vector<double> pool(size_t(width + 1) * size_t(k), none);
   std::vector<int32_t> token(size_t(width) + 1), depth(size_t(width) + 1, 0);
-  std::vector<double> value(size_t(width) + 1, 0.0);
+  std::vector<double> value(size_t(width) + 1, 0.0), s(static_cast<size_t>(k), none);
   token[0] = anchor;
+  const int trunk = tree_trunk(width, depths);
   for (int n = 0; n < width; ++n) {
-    if (depth[size_t(n)] < depths) {  // node n's children
-      const int d = depth[size_t(n)];
-      std::vector<double> s(static_cast<size_t>(k));
+    const int d = depth[size_t(n)];
+    if (d < depths) {  // node n's children (a node at depth `depths` has none: its pool stays -inf)
       double m = none;
       for (int c = 0; c < k; ++c) {
         s[size_t(c)] = score(token[size_t(n)], d, c);
@@ -66,11 +107,14 @@ void best_first_tree(int width, int depths, int k, int32_t anchor, const int32_t
       for (int c = 0; c < k; ++c) z += std::exp(s[size_t(c)] - m);
       for (int c = 0; c < k; ++c) pool[size_t(n) * size_t(k) + size_t(c)] = value[size_t(n)] + s[size_t(c)] - m - std::log(z);
     }
-    // The trunk: node n's children only (node n is the trunk's last); then every node's.
-    const int trunk = std::min(width, depths), from = n < trunk ? n * k : 0;
     int best = -1;
-    for (int i = from; i < (n + 1) * k; ++i)
-      if (pool[size_t(i)] != none && (best < 0 || pool[size_t(i)] > pool[size_t(best)])) best = i;
+    if (n < trunk) {  // the trunk: node n's own children (node n is the trunk's last, at depth n < depths)
+      const int c = pick(d, s.data(), &pool[size_t(n) * size_t(k)], k);
+      if (c >= 0) best = n * k + c;
+    } else {  // then every node's
+      for (int i = 0; i < (n + 1) * k; ++i)
+        if (pool[size_t(i)] != none && (best < 0 || pool[size_t(i)] > pool[size_t(best)])) best = i;
+    }
     const int r = n + 1;
     if (best < 0) {
       parents[n] = -1;

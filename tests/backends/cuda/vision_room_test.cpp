@@ -7,6 +7,8 @@
 //     page up to what holds the plan's every row (with the vision weights on the GPU, and on disk with a staging slot);
 //   - with one (a prefill plan lowered), it borrows the workspace: with no free memory at all, an image the workspace
 //     holds encodes and one of more is refused;
+//   - a plan lowered for a model's own most patches (65,536) gives the same room where memory is short, and where it is
+//     not (4 GiB free) all of them: an image of 16,400 patches encodes;
 //   - a strata session whose copy overlays the workspace gets it back after an image borrowed it, its tokens unchanged;
 //   - a pass's multimodal inputs (an image's embedding rows, their indices, 3-D positions) live in the row buffers the
 //     plan's quote prices: a temporary plan's own buffers carve them, and a pass of image rows on it allocates nothing
@@ -211,6 +213,54 @@ void vision_room_holds(int32_t vision_device, const char* where, bool paged_vmm 
   if (v.prefill) v.api->plan_free(v.prefill);
   if (v.vision) v.api->plan_free(v.vision);
   v.api->close(v.bm);
+}
+
+// A vision plan lowered for a model's own most patches (Qwen3.5 / Qwen4's 65,536, plan::build) costs the load nothing:
+// where free memory is short, vision_room gives what it gives a plan of 1,024 rows; where it is not (4 GiB free here,
+// a roomy GPU's), every row of the plan, past the 16,384 the load lowered the encoder for before, and an image of more
+// than 16,384 patches encodes.
+void vision_room_model_rows() {
+  constexpr int kModelRows = 65536;
+  TinyVlm vlm;
+  Vlm few, most;
+  few.api = most.api = flyx_backend_get_api();
+  few.name = "a vision plan of " + std::to_string(kRows) + " rows";
+  most.name = "a vision plan of " + std::to_string(kModelRows) + " rows";
+  flyx_open_options oo{};
+  oo.max_ctx = 256;
+  oo.kv_fp8 = 0;
+  oo.vision_device = FLYX_VISION_DEV_GPU;
+  oo.vision_quant = FLYX_VISION_QUANT_EXACT;
+  flyx_bmodel* bm = nullptr;
+  if (most.api->open(&vlm.desc, &oo, &bm) != 0) {
+    check(false, most.name + ": open: " + most.api->last_error());
+    return;
+  }
+  few.bm = most.bm = bm;
+  std::vector<flyx_node> nodes = {{FLYX_NODE_RUN, 7, 0, 0}, {FLYX_NODE_RUN, 8, 0, 0}, {FLYX_NODE_RUN, 9, 0, 0},
+                                  {FLYX_NODE_RUN, 10, 0, 0}};
+  const flyx_program vf{FLYX_PHASE_VISION, 0, kRows, int32_t(nodes.size()), nodes.data()};
+  const flyx_program vm{FLYX_PHASE_VISION, 0, kModelRows, int32_t(nodes.size()), nodes.data()};
+  check(few.api->lower(bm, &vf, &few.vision) == 0, few.name + ": lower: " + few.api->last_error());
+  check(most.api->lower(bm, &vm, &most.vision) == 0, most.name + ": lower: " + most.api->last_error());
+  if (few.vision && most.vision) {
+    const size_t gran = flyx::cuda::vmm_granularity();
+    for (size_t n : {size_t(0), size_t(1), size_t(2), size_t(4), size_t(8)}) {
+      const int r = few.room(n * gran);
+      if (r < kRows)
+        check(most.room(n * gran) == r, most.name + ", " + std::to_string(n) + " pages free: the room of " +
+                                            std::to_string(kRows) + " rows' plan (" + std::to_string(r) + ")");
+    }
+    constexpr size_t kRoomy = size_t(4) << 30;
+    const int r = most.room(kRoomy);
+    check(r == kModelRows, most.name + ", 4 GiB free: every row of the plan (" + std::to_string(r) + ")");
+    const int rc = most.encode(8200, kRoomy);
+    check(rc == 0, most.name + ", 4 GiB free: an image of 16,400 patches encodes" +
+                       (rc ? std::string(": ") + most.api->last_error() : std::string()));
+  }
+  if (few.vision) few.api->plan_free(few.vision);
+  if (most.vision) most.api->plan_free(most.vision);
+  most.api->close(bm);
 }
 
 // FLYX_PREFETCH_VISION (prefetch_inputs, ABI 131): a store on disk asks the OS for its pages (nothing pinned or locked)
@@ -480,6 +530,7 @@ int main() {
     vision_room_holds(FLYX_VISION_DEV_GPU, "on the GPU", /*paged_vmm=*/true);
     vision_room_holds(FLYX_VISION_DEV_DISK, "on disk (a staging slot)", /*paged_vmm=*/true);
   }
+  vision_room_model_rows();
   borrow_keeps_session();
   inputs_in_row_buffers();
   vision_prefetch();

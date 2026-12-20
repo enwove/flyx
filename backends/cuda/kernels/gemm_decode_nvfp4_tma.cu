@@ -1,0 +1,459 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// NVFP4 weights' 1..16-row GEMM on wide tiles with TMA loads (sm_120a; gemm_fp4_tma): y [rows][ldy] (=|+=) X W^T with
+// the bits of k_gemm_skinny_fp4 of the same K partition (spans of 128 values, the configuration's chunks), for every
+// row count, every tile and either schedule.
+//
+// k_gemm_skinny_fp4 feeds its MMAs 16 rows (the A operand: rows past the call's are zeros) against 8 weight rows, one
+// m16n8k16 for each 72 bytes of weights, and every warp reads its rows from L1.  At decode's 1..8 rows the tensor
+// cores then do 16 times the work the rows need and set the pace (GeForce Blackwell: about 4.5 bytes of weights a
+// clock an SM), and at 9..16 rows a power-capped card clocks down under them.  Here the weights are the A operand (16
+// weight rows of a tile) and the rows the B operand (8 of them, NA = 2 tiles of 8 for 9..16 rows), so 1..8 rows take
+// half the MMAs; the MMA's D = A B + C is the same 16 products and C for every output whichever operand holds the
+// rows, and each lane holds the same K positions as there, so the sums are the same (op_test_gemm checks it bit for
+// bit against the plain kernel).  A block's tile of BN weight rows reads the rows from shared memory once a stage.
+//
+// One producer warp (lane 0) issues the TMA copies of a stage (256 values of K, from a multiple of 256): the tile's
+// codes (BN rows x 128 bytes, 128-byte swizzle), its e4m3 scales (BN x 16 bytes) and the rows' high parts (four boxes
+// of 8 NA rows x 64 values, 128-byte swizzle; rows past the call's read as zeros) into a ring of STAGES full / empty
+// mbarriers (the warp-specialized ring of gemm_w4a4.cu's and gemm_q8_tma.cu's TMA kernels, docs/prior-art.md); its
+// first STAGES stages' weights before pdl_wait (no kernel writes them), every stage's rows after it.  CW
+// consumer warps take BN / CW weight rows each (one tile of 16).  A chunk's spans are added from zero in order, its
+// k16 steps in the plain kernel's order; then the chunks in order onto 0, the row scale, and y (k_gemm_skinny_fp4's
+// store: y + v * RS as one fma when it adds, which is how nvcc compiles that kernel's `*dst + v` after `v *= RS`).
+//
+// Persistent blocks (as many as are resident) walk units of (tile, chunk), tiles first.  whole: each block whole
+// tiles, its totals in registers.  split (Fp4Config::split, with the scratch's round_parts and round_count): each
+// block an even share of the units, a tile's chunks summed in registers where one block has them all, otherwise
+// left in round_parts and added in order by the warp whose chunks complete the tile's count (round_count, back to zero
+// for the next launch).  Neither changes a bit.
+#include <cuda.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+
+#include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/sm120a_probe.h"
+#include "backends/cuda/kernels/kernels.cuh"
+
+namespace flyx::cuda {
+namespace {
+
+constexpr int kSpan = 128;              // values of K a lane group's step: lane t holds 32 of them (the plain kernel's)
+constexpr int kStageK = 256;            // values of K a stage: 16 bytes of scales a weight row, TMA's least box
+constexpr int kSpansAStage = kStageK / kSpan;
+
+struct alignas(64) TmaMap {
+  unsigned long long w[16];
+};
+static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the driver's map");
+
+struct Params {
+  TmaMap q, s, x;     // codes [N][K/2], scales [N][K/16], the rows' high parts [rows][K] (bf16)
+  const float* rs;    // [N]
+  float* y;
+  float* parts;       // split: the chunks' sums of tiles blocks share, [chunks][rows][N]
+  int* count;         // split: chunks of a tile's warp in parts so far [tiles][CW], zero between launches
+  int ldy, N, K, rows, chunks, tiles, accumulate, whole;
+};
+
+__device__ __forceinline__ unsigned saddr(const void* p) { return unsigned(__cvta_generic_to_shared(p)); }
+__device__ __forceinline__ void mb_init(unsigned b, unsigned n) {
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(b), "r"(n) : "memory");
+}
+__device__ __forceinline__ void mb_wait(unsigned b, unsigned phase) {
+  asm volatile(
+      "{\n .reg .pred done;\n wait_%=:\n mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+      " @!done bra wait_%=;\n}\n" ::"r"(b),
+      "r"(phase)
+      : "memory");
+}
+__device__ __forceinline__ void mb_arrive(unsigned b) {
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(b) : "memory");
+}
+__device__ __forceinline__ void mb_expect_tx(unsigned b, unsigned bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(b), "r"(bytes) : "memory");
+}
+// A box of `map` at (x, y) into shared memory at dst; its bytes complete a transaction on bar.  x times the element's
+// bytes must be a multiple of 16 (a stage's 256 values of K from a multiple of 256 keep every box so).
+__device__ __forceinline__ void tma_2d(unsigned dst, const TmaMap* map, int x, int y, unsigned bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
+          dst),
+      "l"(map), "r"(x), "r"(y), "r"(bar)
+      : "memory");
+}
+__device__ __forceinline__ uint4 lds128(unsigned a) {
+  uint4 v;
+  asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(a));
+  return v;
+}
+__device__ __forceinline__ uint32_t lds16(unsigned a) {
+  unsigned short v;
+  asm volatile("ld.shared.u16 %0, [%1];" : "=h"(v) : "r"(a));
+  return v;
+}
+
+// A stage's shared memory: the codes (BN rows x 128 bytes) and the rows' values (four boxes of 8 NA rows x 64 values),
+// both 128-byte swizzled from 1024-byte boundaries, then the scales (BN x 16 bytes); after the STAGES stages the
+// barriers.  A swizzled row r's 16-byte piece c lies at r * 128 + ((c ^ (r & 7)) << 4).
+template <int BN, int NA, int STAGES>
+struct Layout {
+  static constexpr int kCodes = BN * 128, kRowBox = 8 * NA * 128, kRows = 4 * kRowBox, kScales = BN * 16;
+  static constexpr unsigned kTx = kCodes + kRows + kScales;
+  static constexpr size_t kBytes = size_t(STAGES) * (kCodes + kRows + kScales) + 2 * STAGES * 8 + 1024;
+  static_assert(kBytes <= 101376, "a block's shared memory on sm_120a");
+};
+
+template <int BN, int CW, int STAGES, int NA>
+__global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_constant__ Params p) {
+  using L = Layout<BN, NA, STAGES>;
+  constexpr int kRowsAWarp = BN / CW, kWords = kSpan / 32;  // a lane's fp4 words (8 values each) a span
+  static_assert(kRowsAWarp == 16, "a consumer warp's weight rows: one MMA tile of 16");
+  extern __shared__ unsigned char raw[];
+  const unsigned base = (saddr(raw) + 1023u) & ~1023u;
+  const unsigned codes0 = base, rows0 = base + STAGES * L::kCodes, scales0 = rows0 + STAGES * L::kRows;
+  const unsigned bars = scales0 + STAGES * L::kScales;  // full[s] at bars + 8 s, empty[s] at bars + 8 (STAGES + s)
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (threadIdx.x == 0) {
+    for (int s = 0; s < STAGES; ++s) {
+      mb_init(bars + 8 * s, 1);
+      mb_init(bars + 8 * (STAGES + s), CW);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+  pdl_trigger();
+
+  const int CH = p.chunks, spans = p.K / kSpan;
+  // This block's run of units [u_lo, u_hi): unit tile * CH + chunk.
+  int u_lo, u_hi;
+  {
+    const long long G = gridDim.x, b = blockIdx.x;
+    if (p.whole) {
+      u_lo = int(b * p.tiles / G) * CH;
+      u_hi = int((b + 1) * p.tiles / G) * CH;
+    } else {
+      const long long units = (long long)p.tiles * CH;
+      u_lo = int(b * units / G);
+      u_hi = int((b + 1) * units / G);
+    }
+  }
+  // fn(stage, tile, k) for each of the block's stages in order (a segment of a tile's chunks [c_a, c_b): its spans'
+  // windows of 256 values), until fn returns false.
+  auto walk = [&](auto&& fn) {
+    int stage = 0;
+    for (int u = u_lo; u < u_hi;) {
+      const int tile = u / CH, c_a = u - tile * CH, c_b = min(CH, c_a + (u_hi - u));
+      const int sp_b = c_b * spans / CH;
+      for (int sp = c_a * spans / CH / kSpansAStage * kSpansAStage; sp < sp_b; sp += kSpansAStage, ++stage)
+        if (!fn(stage, tile, sp * kSpan)) return;
+      u += c_b - c_a;
+    }
+  };
+
+  if (warp == CW) {  // the producer
+    if (lane == 0) {
+      auto weights = [&](int slot, int tile, int k) {
+        tma_2d(codes0 + slot * L::kCodes, &p.q, k >> 1, tile * BN, bars + 8 * slot);
+        tma_2d(scales0 + slot * L::kScales, &p.s, k >> 4, tile * BN, bars + 8 * slot);
+      };
+      walk([&](int stage, int tile, int k) {
+        if (stage >= STAGES) return false;
+        mb_expect_tx(bars + 8 * stage, L::kTx);
+        weights(stage, tile, k);
+        return true;
+      });
+      pdl_wait();  // the rows come from the kernel before
+      walk([&](int stage, int tile, int k) {
+        const int slot = stage % STAGES;
+        if (stage >= STAGES) {
+          mb_wait(bars + 8 * (STAGES + slot), ((stage / STAGES) - 1) & 1);
+          mb_expect_tx(bars + 8 * slot, L::kTx);
+          weights(slot, tile, k);
+        }
+#pragma unroll
+        for (int b = 0; b < 4; ++b) tma_2d(rows0 + slot * L::kRows + b * L::kRowBox, &p.x, k + 64 * b, 0, bars + 8 * slot);
+        return true;
+      });
+    }
+    return;
+  }
+  pdl_wait();  // y (adding onto it) and the scratch: kernels before wrote them
+
+  // Consumer warp w: the tile's weight rows 16 w .. 16 w + 15 (lane group g: rows g and g + 8) against NA tiles of 8
+  // rows (lane group g: row 8 a + g); lane t's K positions in a span are the plain kernel's, 32 t .. 32 t + 31.
+  const int g = lane >> 2, t = lane & 3, wrow = warp * kRowsAWarp + g;
+  float acc[NA][4], tot[NA][4];
+  int stage = 0;
+  for (int u = u_lo; u < u_hi;) {
+    const int tile = u / CH, c_a = u - tile * CH, c_b = min(CH, c_a + (u_hi - u));
+    const int sp_a = c_a * spans / CH, sp_b = c_b * spans / CH;
+    const bool direct = c_a == 0 && c_b == CH;  // the block has all the tile's chunks
+    const int col0 = tile * BN + warp * kRowsAWarp;
+#pragma unroll
+    for (int a = 0; a < NA; ++a)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[a][e] = tot[a][e] = 0.f;
+    // A chunk's sums: onto the tile's totals (direct) or into parts.
+    auto fold = [&](int c) {
+#pragma unroll
+      for (int a = 0; a < NA; ++a)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          if (direct) {
+            tot[a][e] += acc[a][e];
+          } else {
+            const int r = 8 * a + 2 * t + (e & 1), col = col0 + g + 8 * (e >> 1);
+            if (r < p.rows && col < p.N) p.parts[(size_t(c) * p.rows + r) * p.N + col] = acc[a][e];
+          }
+          acc[a][e] = 0.f;
+        }
+    };
+    int chunk = c_a, cend = (c_a + 1) * spans / CH;
+    for (int sp0 = sp_a / kSpansAStage * kSpansAStage; sp0 < sp_b; sp0 += kSpansAStage, ++stage) {
+      const int slot = stage % STAGES;
+      mb_wait(bars + 8 * slot, (stage / STAGES) & 1);
+      const unsigned cb = codes0 + slot * L::kCodes, sb = scales0 + slot * L::kScales, rb = rows0 + slot * L::kRows;
+#pragma unroll
+      for (int j = 0; j < kSpansAStage; ++j) {
+        const int s = sp0 + j;
+        if (s < sp_a) continue;  // a window from a multiple of 256 before the segment's first span
+        if (s >= sp_b) break;
+        while (s == cend) {
+          fold(chunk);
+          ++chunk;
+          cend = (chunk + 1) * spans / CH;
+        }
+        // The lane's rows' values j 128 + 32 t + 8 q .. + 7 (row 8 a + g), its weight rows' codes and scales.
+        uint4 xv[NA][kWords];
+#pragma unroll
+        for (int a = 0; a < NA; ++a)
+#pragma unroll
+          for (int q = 0; q < kWords; ++q) {
+            const int v = j * kSpan + 32 * t + 8 * q;
+            xv[a][q] = lds128(rb + (v >> 6) * L::kRowBox + (8 * a + g) * 128 + ((((v & 63) >> 3) ^ g) << 4));
+          }
+        const unsigned off = ((j * 4 + t) ^ g) << 4;
+        const uint4 q0 = lds128(cb + wrow * 128 + off), q1 = lds128(cb + (wrow + 8) * 128 + off);
+        const uint32_t c0[kWords] = {q0.x, q0.y, q0.z, q0.w}, c1[kWords] = {q1.x, q1.y, q1.z, q1.w};
+        const uint32_t s0 = lds16(sb + wrow * 16 + j * 8 + 2 * t), s1 = lds16(sb + (wrow + 8) * 16 + j * 8 + 2 * t);
+#pragma unroll
+        for (int q = 0; q < kWords; ++q) {
+          uint32_t w0[4], w1[4];
+          fp4x8_to_bf16(c0[q], w0);
+          fp4x8_to_bf16(c1[q], w1);
+          const __nv_bfloat162 k0 = e4m3_bf16x2((s0 >> (8 * (q >> 1))) & 0xFF);  // one scale per 16 values
+          const __nv_bfloat162 k1 = e4m3_bf16x2((s1 >> (8 * (q >> 1))) & 0xFF);
+#pragma unroll
+          for (int e = 0; e < 4; ++e) w0[e] = bf16x2_mul(w0[e], k0), w1[e] = bf16x2_mul(w1[e], k1);
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {  // the k16 step 2 q + h: values 4 (2 q + h) + {0, 1} and + {2, 3}
+            const uint32_t A[4] = {w0[2 * h], w1[2 * h], w0[2 * h + 1], w1[2 * h + 1]};
+#pragma unroll
+            for (int a = 0; a < NA; ++a) {
+              const uint32_t B[2] = {h ? xv[a][q].z : xv[a][q].x, h ? xv[a][q].w : xv[a][q].y};
+              mma_bf16(acc[a], A, B);
+            }
+          }
+        }
+      }
+      // This warp's reads of the stage are done: they come before the next TMA's writes into it.
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      __syncwarp();
+      if (lane == 0) mb_arrive(bars + 8 * (STAGES + slot));
+    }
+    while (chunk < c_b) {
+      fold(chunk);
+      ++chunk;
+    }
+    // D's element e: row 8 a + 2 t + (e & 1), weight row g + 8 (e >> 1) of the warp's 16.
+    if (direct) {
+#pragma unroll
+      for (int a = 0; a < NA; ++a)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int r = 8 * a + 2 * t + (e & 1), col = col0 + g + 8 * (e >> 1);
+          if (r < p.rows && col < p.N) {
+            float* dst = p.y + size_t(r) * p.ldy + col;
+            const float v = tot[a][e], k = p.rs[col];
+            *dst = p.accumulate ? __fmaf_rn(v, k, *dst) : __fmul_rn(v, k);
+          }
+        }
+    } else {
+      // The warp whose chunks bring the tile's count to CH adds every chunk's sums in order.
+      __threadfence();
+      __syncwarp();
+      int last = 0;
+      if (lane == 0) {
+        int* cnt = p.count + tile * CW + warp;
+        const int n = c_b - c_a;
+        last = atomicAdd(cnt, n) + n == CH;
+        if (last) *cnt = 0;
+      }
+      last = __shfl_sync(0xffffffffu, last, 0);
+      if (last) {
+        __threadfence();
+#pragma unroll
+        for (int a = 0; a < NA; ++a)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int r = 8 * a + 2 * t + (e & 1), col = col0 + g + 8 * (e >> 1);
+            if (r < p.rows && col < p.N) {
+              float v = 0.f;
+              for (int c = 0; c < CH; ++c) v += __ldcg(p.parts + (size_t(c) * p.rows + r) * p.N + col);
+              float* dst = p.y + size_t(r) * p.ldy + col;
+              const float k = p.rs[col];
+              *dst = p.accumulate ? __fmaf_rn(v, k, *dst) : __fmul_rn(v, k);
+            }
+          }
+      }
+    }
+    u += c_b - c_a;
+  }
+}
+
+using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
+                              const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
+                              CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
+EncodeFn encode_fn() {
+  static const EncodeFn f = [] {
+    void* q = nullptr;
+    cudaDriverEntryPointQueryResult r{};
+    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
+        r != cudaDriverEntryPointSuccess) {
+      cudaGetLastError();
+      return EncodeFn(nullptr);
+    }
+    return reinterpret_cast<EncodeFn>(q);
+  }();
+  return f;
+}
+// A 2D map of `outer` rows of `inner` elements (`pitch` bytes apart), boxes of box_outer x box_inner; rows and
+// values past the matrix read as zeros.
+bool map_2d(TmaMap* m, CUtensorMapDataType type, const void* base, uint64_t inner, uint64_t outer, uint64_t pitch,
+            uint32_t box_inner, uint32_t box_outer, CUtensorMapSwizzle swizzle, CUtensorMapL2promotion l2) {
+  const EncodeFn f = encode_fn();
+  if (!f) return false;
+  CUtensorMap cm;
+  const cuuint64_t dim[2] = {inner, outer}, stride[1] = {pitch};
+  const cuuint32_t box[2] = {box_inner, box_outer}, es[2] = {1, 1};
+  if (f(&cm, type, 2, const_cast<void*>(base), dim, stride, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, l2,
+        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+    return false;
+  std::memcpy(m, &cm, sizeof(*m));
+  return true;
+}
+
+// The instances: (BN, CW, STAGES) a wide tile (128 weight rows, 8 consumer warps, 3 stages) and a narrow one (64, 4,
+// 4), each for 1..8 rows (NA 1) and 9..16 (NA 2).  gen_gemm_tables.py's FP4_TMA lists the same.
+#define FLYX_FP4_TMA_INSTANCES(X) X(128, 8, 3) X(64, 4, 4)
+
+template <int BN, int CW, int STAGES, int NA>
+constexpr auto kKernel = k_gemm_fp4_tma<BN, CW, STAGES, NA>;
+
+template <int BN, int CW, int STAGES, int NA>
+int resident_ctas() {
+  static const int n = resident_blocks(kKernel<BN, CW, STAGES, NA>, 32 * (CW + 1), Layout<BN, NA, STAGES>::kBytes);
+  return n;
+}
+
+template <int BN, int CW, int STAGES, int NA>
+bool launch_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
+                    int ldy, int rows, bool accumulate, int chunks, bool split, const Launch& L) {
+  Params p{};
+  if (!map_2d(&p.q, CU_TENSOR_MAP_DATA_TYPE_UINT8, Q, uint64_t(K) / 2, N, uint64_t(K) / 2, 128, BN,
+              CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
+      !map_2d(&p.s, CU_TENSOR_MAP_DATA_TYPE_UINT8, S, uint64_t(K) / 16, N, uint64_t(K) / 16, 16, BN,
+              CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
+      !map_2d(&p.x, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, xh, K, rows, uint64_t(K) * 2, 64, 8 * NA,
+              CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B))
+    return false;
+  p.rs = RS, p.y = y;
+  p.ldy = ldy, p.N = N, p.K = K, p.rows = rows, p.chunks = chunks, p.tiles = ceil_div(N, BN);
+  p.accumulate = int(accumulate);
+  const Scratch* sc = L.scratch;
+  split = split && sc && sc->round_parts && sc->round_count &&
+          size_t(chunks) * rows * N <= sc->round_parts_cap && size_t(p.tiles) * CW <= sc->round_count_cap;
+  p.whole = !split;
+  if (split) p.parts = sc->round_parts, p.count = sc->round_count;
+  const long long units = split ? (long long)p.tiles * chunks : p.tiles;
+  const int grid = int(std::min<long long>(units, resident_ctas<BN, CW, STAGES, NA>()));
+  launch_dependent_smem(kKernel<BN, CW, STAGES, NA>, dim3(grid), dim3(32 * (CW + 1)), Layout<BN, NA, STAGES>::kBytes,
+                        L, p);
+  return true;
+}
+
+constexpr int kMaxDevices = 64;
+
+}  // namespace
+
+bool gemm_fp4_tma_supported() {
+  // Per device, as gemm_q8_0_tma_supported: the shared-memory attribute the probe sets is the current device's.
+  // 0 not probed yet, 1 no, 2 yes.
+  static std::atomic<int8_t> known[kMaxDevices] = {};
+  static std::mutex mu;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
+    cudaGetLastError();
+    return false;
+  }
+  if (const int8_t k = known[dev].load(std::memory_order_acquire)) return k == 2;
+  std::lock_guard<std::mutex> lock(mu);
+  if (const int8_t k = known[dev].load(std::memory_order_relaxed)) return k == 2;
+  const bool ok = [dev] {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    // Image i: the instances for NA = i + 1, each given the dynamic shared memory it launches with.
+    return gemm_q8_0_tma_probe_ok(
+        major, minor, [] { return encode_fn() != nullptr; },
+        [](int i) {
+          cudaFuncAttributes a{};
+          bool ok = true;
+#define X(BN, CW, ST) \
+  ok = ok && cudaFuncGetAttributes(&a, i == 0 ? kKernel<BN, CW, ST, 1> : kKernel<BN, CW, ST, 2>) == cudaSuccess;
+          FLYX_FP4_TMA_INSTANCES(X)
+#undef X
+          return ok;
+        },
+        [](int i) {
+          bool ok = true;
+#define X(BN, CW, ST)                                                                                              \
+  ok = ok && (i == 0 ? set_dynamic_smem(kKernel<BN, CW, ST, 1>, Layout<BN, 1, ST>::kBytes)                         \
+                     : set_dynamic_smem(kKernel<BN, CW, ST, 2>, Layout<BN, 2, ST>::kBytes));
+          FLYX_FP4_TMA_INSTANCES(X)
+#undef X
+          return ok;
+        },
+        [] { cudaGetLastError(); });
+  }();
+  known[dev].store(ok ? 2 : 1, std::memory_order_release);
+  return ok;
+}
+
+bool gemm_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
+                  int ldy, int rows, bool accumulate, const Fp4Config& c, const Launch& L) {
+  const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
+  if (!c.bn || rows < 1 || rows > 16 || N < 1 || c.span != kSpan || c.chunks < 1 || K % kStageK || !al16(xh) ||
+      !al16(Q) || !al16(S) || !gemm_fp4_tma_supported())
+    return false;
+#define X(BN, CW, ST)                                                                                               \
+  if (c.bn == BN && c.cw == CW && c.stages == ST)                                                                  \
+    return rows <= 8 ? launch_fp4_tma<BN, CW, ST, 1>(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, c.chunks,       \
+                                                     c.split != 0, L)                                               \
+                     : launch_fp4_tma<BN, CW, ST, 2>(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, c.chunks,       \
+                                                     c.split != 0, L);
+  FLYX_FP4_TMA_INSTANCES(X)
+#undef X
+  return false;
+}
+
+}  // namespace flyx::cuda

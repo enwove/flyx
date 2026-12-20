@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -202,6 +203,35 @@ int main() {
                     cuda::cpu_static_threads(500) == 1 &&
                     cuda::cpu_static_threads(4000) == std::min(base_cores, 4),
                 "cpu_static_threads: bounded by static quota and independent of live CoreLedger leases");
+    // The hybrid's default workers: every usable core but the lead's, up to the pool's own 64 (a 16-core desktop's 15
+    // as before; a 64-core server's 63, not 16), at least one.
+    test::check(cuda::HybridPool::default_threads(1) == 1 && cuda::HybridPool::default_threads(2) == 1 &&
+                    cuda::HybridPool::default_threads(8) == 7 && cuda::HybridPool::default_threads(16) == 15,
+                "HybridPool::default_threads: the cores but one on small and desktop hosts");
+    test::check(cuda::HybridPool::default_threads(17) == 16 && cuda::HybridPool::default_threads(64) == 63 &&
+                    cuda::HybridPool::default_threads(128) == cuda::HybridPool::kMaxThreads &&
+                    cuda::HybridPool::kMaxThreads == 64,
+                "HybridPool::default_threads: past 16 cores up to the pool's 64 (no 16-thread cap)");
+    test::check(cuda::HybridPool::default_threads(cuda::cpu_static_threads(0)) >= 1 &&
+                    cuda::HybridPool::default_threads(cuda::cpu_static_threads(0)) <= cuda::HybridPool::kMaxThreads,
+                "HybridPool::default_threads of this host within 1..64");
+    // The host copy workers: one for every four logical processors, as before up to 16 of them (2 on 4 to 11, 4 on
+    // 16), then on to 16 workers (a 64-core, 128-thread server: 16, not 4); one on a single processor.
+    test::check(cuda::host_copy_threads(0) == 1 && cuda::host_copy_threads(1) == 1 &&
+                    cuda::host_copy_threads(2) == 2 && cuda::host_copy_threads(4) == 2 &&
+                    cuda::host_copy_threads(8) == 2 && cuda::host_copy_threads(12) == 3 &&
+                    cuda::host_copy_threads(16) == 4,
+                "host_copy_threads: a desktop's 2 to 4 as before, one where the process has one processor");
+    test::check(cuda::host_copy_threads(32) == 8 && cuda::host_copy_threads(64) == 16 &&
+                    cuda::host_copy_threads(128) == 16 && cuda::host_copy_threads(512) == 16,
+                "host_copy_threads: past 16 processors on to 16 workers");
+    const int cpus = cuda::process_cpus();
+    test::check(cpus >= 1 && cpus >= cuda::cpu_static_threads(0),
+                "process_cpus: this process's logical processors, at least its cores");
+    const size_t l3 = cuda::last_level_cache_bytes();
+    test::check(l3 == 0 || (l3 >= (size_t(1) << 20) && l3 <= (size_t(1) << 40)),
+                "last_level_cache_bytes: none reported, or between 1 MiB and 1 TiB");
+    std::printf("  this host: %d processors, %d cores, L3 %zu MiB\n", cpus, cuda::cpu_static_threads(0), l3 >> 20);
     // The unified cold-path interface (cold_work_executor.h): one entry point decides a layer visit's mechanics from its
     // per-layer policy, never one global scalar; unset layers keep the placement-driven dispatch; attention dispatches
     // nothing (no kernels yet) while the mailbox stays kind-agnostic.

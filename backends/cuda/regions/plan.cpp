@@ -84,12 +84,17 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                                 a->scale != 1.f / std::sqrt(float(a->hd))))
       return no("a sparse attention block of head dim 512, reading another's K/V, or with a norm after o, "
                 "proportional rotary or a scale of its own");
-    // A QSA layer reads FP8 caches of any shape (qsa_selected_attention, in prompt passes too: layers.cpp).
+    // A QSA layer reads FP8 caches of any shape (qsa_selected_attention, in prompt passes too: layers.cpp).  A plain
+    // refusal (fail: -1), which the engine's default K/V answers by opening the model again with binary16 caches; an
+    // explicit --kv fp8 is refused with it.
     if (m->states.kv[size_t(a->kv)].fp8 && a->index_state < 0 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
                     : "an FP8 KV cache needs head dim 256 or less with 1, 2 or 4 query heads per KV head, 6 at head "
-                      "dim 128 or 256, 8 at head dim 64, 128 or 256, or 16 at head dim 128 (binary16 K/V: --kv 16)");
+                      "dim 128 or 256, 8 at head dim 64, 128 or 256, or 16 at head dim 128, where an attention "
+                      "block has " + std::to_string(a->nh / a->nkv) + " (" + std::to_string(a->nh) + " over " +
+                      std::to_string(a->nkv) + ") at head dim " + std::to_string(a->hd) +
+                      " (binary16 K/V: --kv 16, which the default --kv takes there)");
   } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
     if (!attention_head_dim(r->hd) || r->nkv < 1 || r->nh % r->nkv || r->d_rel < 1 || r->conv < 2 || r->conv > 64)
       return no("rel_attn dimensions outside what the CUDA kernels take (head dim 32, 64, 128 or 256, conv 2..64)");

@@ -58,7 +58,7 @@ WorkingSetFloorResult set_working_set_floor(size_t min_bytes) {
   size_t cap = min_bytes;
   if (GlobalMemoryStatusEx(&ms)) {
     const size_t total = size_t(ms.ullTotalPhys);
-    const size_t os_reserve = std::max<size_t>(size_t(2) << 30, total / 8);
+    const size_t os_reserve = os_memory_reserve(total);
     if (total > os_reserve) cap = std::min(min_bytes, total - os_reserve);
   }
   const size_t target_min = std::max(size_t(cur_min), cap);
@@ -162,16 +162,24 @@ void prefetch_host_range(const void*, size_t) noexcept {}
 size_t trim_mapped_pages(const void*, size_t) { return 0; }
 #endif
 
+size_t os_memory_reserve(size_t total_phys) noexcept {
+  // An eighth of the RAM, at least 2 GiB and at most 8 GiB: Windows and WDDM's own needs (the kernel's paged pools,
+  // dxgmms2.sys's resident pages, the desktop) do not grow with the RAM installed, so the eighth that leaves a 16 to
+  // 64 GiB PC its 2 to 8 GiB would withhold 64 GiB of a 512 GiB workstation.
+  constexpr size_t kGiB = size_t(1) << 30;
+  return std::clamp(total_phys / 8, 2 * kGiB, 8 * kGiB);
+}
+
 size_t pageable_ws_lock_budget(size_t pageable_total, const ProcessMemorySample& pm,
                                size_t rem_pinned_need) noexcept {
   if (pageable_total == 0) return 0;
   const size_t total_phys = size_t(pm.total_phys_bytes);
   const size_t avail_phys = size_t(pm.avail_phys_bytes);
-  // Reserve at least max(2 GiB, 1/8 RAM) for Windows + WDDM plus 512 MiB for runtime pinned allocations
+  // Reserve os_memory_reserve for Windows + WDDM plus 512 MiB for runtime pinned allocations
   // (WC ring, mailboxes, CUDA events/staging) on top of remaining reserved host_pool demand. Never add
   // pm.working_set_bytes: it already includes resident pinned and pageable allocations.
   constexpr size_t kRuntimePinnedReserve = size_t(512) << 20;
-  const size_t os_wddm_reserve = std::max<size_t>(size_t(2) << 30, total_phys / 8) + kRuntimePinnedReserve;
+  const size_t os_wddm_reserve = os_memory_reserve(total_phys) + kRuntimePinnedReserve;
   const size_t headroom_needed =
       rem_pinned_need > SIZE_MAX - os_wddm_reserve ? SIZE_MAX : rem_pinned_need + os_wddm_reserve;
   if (avail_phys <= headroom_needed) return 0;

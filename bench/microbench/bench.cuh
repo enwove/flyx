@@ -290,5 +290,8 @@ void bench_relflash(int argc, char** argv);  // relflash.cu
 void bench_relround(int argc, char** argv);  // relround.cu
 void bench_sublayer(int argc, char** argv);  // sublayer.cu
 void bench_loopctl(int argc, char** argv);  // loopctl.cu
+// The GPU's SM clock (MHz) and board power (W) now, from NVML's library, opened once (paging.cu): false where NVML
+// cannot say.
+bool gpu_clock_power(unsigned* sm_mhz, double* watts);
 
 }  // namespace flyx::bench

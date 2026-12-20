@@ -225,7 +225,8 @@ struct HeadBlock {
   Norm norm;
   bf16* w = nullptr;           // [vocab, hidden]; the embedding table when tied; null when packed
   BlockMat wb;                 // the head as packed GGML blocks (data null: bf16); no copies below then
-  Lin draft;                   // NVFP4 copy draft logits read; empty: w
+  Lin wn;                      // the head as the file's NVFP4 planes (q null: none; w null then; bind native_fp4_head)
+  Lin draft;                   // NVFP4 rows draft logits read (wn's own where the head is NVFP4); empty: w
   uint8_t* w8 = nullptr;       // option head_fp8: an e4m3 copy [vocab, hidden]
   float* rs8 = nullptr;        // its row scales
   SignHead coarse;             // drafts' 1-bit copy (draft_pick); bits null: none

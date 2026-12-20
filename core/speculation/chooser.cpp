@@ -15,7 +15,8 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
                              const std::vector<int>* trunks, const std::vector<double>* lookup_cost_ms,
                              const std::vector<std::vector<int>>* adaptive_checkpoints,
                              const std::vector<double>* cost_per_token, int cost_at, SharedTokens* shared,
-                             const RoundCostModel* costs, const RoundCostModel* lookup_costs) {
+                             const RoundCostModel* costs, const RoundCostModel* lookup_costs,
+                             const std::vector<int>* trained_chains) {
   widths_ = widths;
   drafters_ = drafters;
   lookup_widths_ = lookup_widths;
@@ -25,6 +26,10 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   if (os::env_bool(env::kSpecTrace).value_or(false)) trace_ = stderr;
   int n_drafters = 0;
   for (size_t i = 0; i < widths->size(); ++i) n_drafters = std::max(n_drafters, (*drafters)[i] + 1);
+  // A run starts at the chain a drafter was trained to draft; a drafter of no known chain starts none.
+  run_widths_.assign(size_t(n_drafters), INT_MAX);
+  for (size_t d = 0; trained_chains && d < trained_chains->size() && d < run_widths_.size(); ++d)
+    if ((*trained_chains)[d] > 0) run_widths_[d] = (*trained_chains)[d];
   priced_.engine = costs;
   priced_.load = cost_ms;
   priced_.per_token = cost_per_token;
@@ -462,25 +467,26 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
       }
     }
     // The runs are a model drafter's chains (DFlash2's block): no tree's.  An adaptive round whose chosen checkpoint
-    // reaches kRunWidth can also trigger run widening.
+    // reaches its drafter's run width can also trigger run widening.
     const bool chains = !round.lookup && !spec_.is_tree(round.index) && round.drafter >= 0;
     const int eff_w = round.adaptive && actual_width >= 0 ? actual_width : round.width;
     const int at = static_cast<int>(tokens.size());
-    if (chains && !round.adaptive && round.width > kRunWidth) {  // a wider round against the narrow one
+    const int run_w = run_width(round.drafter);
+    if (chains && !round.adaptive && round.width > run_w) {  // a wider round against the narrow one
       double alt_cost = 0;
       for (size_t i = 0; i < widths_->size(); ++i)
-        if ((*drafters_)[i] == round.drafter && !spec_.is_tree(i) && (*widths_)[i] <= kRunWidth)
-          alt_cost = spec_.cost(i, at);  // the widest of the drafter's up to kRunWidth (widths ascend)
+        if ((*drafters_)[i] == round.drafter && !spec_.is_tree(i) && (*widths_)[i] <= run_w)
+          alt_cost = spec_.cost(i, at);  // the widest of the drafter's up to its run width (widths ascend)
       if (alt_cost > 0) {
         wide_run_tok_ = kRunDecay * wide_run_tok_ + accepted + 1;
         wide_run_ms_ = kRunDecay * wide_run_ms_ + spec_.cost(round.index, at);
-        alt_run_tok_ = kRunDecay * alt_run_tok_ + std::min(accepted, kRunWidth) + 1;
+        alt_run_tok_ = kRunDecay * alt_run_tok_ + std::min(accepted, run_w) + 1;
         alt_run_ms_ = kRunDecay * alt_run_ms_ + alt_cost;
       }
       run_skips_ = 0;
     }
-    const bool run = chains && eff_w >= kRunWidth && accepted >= eff_w - 1;
-    if (run && eff_w == kRunWidth && !runs_pay()) ++run_skips_;  // a run not widened (it did not pay)
+    const bool run = chains && eff_w >= run_w && accepted >= eff_w - 1;
+    if (run && eff_w == run_w && !runs_pay()) ++run_skips_;  // a run not widened (it did not pay)
     run_drafter_ = run ? round.drafter : -1;
     run_width_ = run ? eff_w : 0;
   }

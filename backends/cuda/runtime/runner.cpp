@@ -1194,6 +1194,17 @@ VisionArena size_vision_arena(const flyx_plan* p, int N, int patches) {
   return a;
 }
 
+// The most rows (patches and class rows) one encode runs on its kernels: GEMMs that launch their blocks of 64 rows down
+// a grid at most 65,535 high (k_gemm_f32's patch embedding, k_gemm_mma and k_gemm_mma_fp4), and the bf16 tensor-core
+// GEMM counting its staged inputs' values in an int (rows_to_bf16: rows x K / 2; within rows x K here).  Only an
+// encoder its model sets no limit of its own for (VisionAdapter::max_patches: the plan's rows) on a device with the
+// memory those rows take comes near either.
+int vision_kernel_rows(const VisionArena& a) {
+  constexpr int64_t kGridRows = int64_t(65535) * 64;
+  const int64_t value_rows = int64_t(INT32_MAX) / std::max(1, a.max_k);
+  return int(std::min(kGridRows, value_rows));
+}
+
 }  // namespace
 
 int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
@@ -1215,6 +1226,9 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
         throw std::runtime_error("encode_vision: patch_dim mismatch (" + std::to_string(in->patch_dim) + " vs " +
                                  std::to_string(st->in_dim) + ")");
     const VisionArena sizes = size_vision_arena(p, N, patches);
+    if (N > vision_kernel_rows(sizes))
+      throw std::runtime_error("encode_vision: " + std::to_string(N) + " rows past the " +
+                               std::to_string(vision_kernel_rows(sizes)) + " the encoder's kernels run");
     const int merge_size = sizes.merge_size, max_k = sizes.max_k;
     const size_t x_floats = sizes.x_floats, h_floats = sizes.h_floats, b1_floats = sizes.b1_floats,
                  b2_floats = sizes.b2_floats;
@@ -1964,7 +1978,8 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
   });
 }
 
-// The most patches of one image encode_vision encodes now without an allocation the device refuses: its arena in the
+// The most patches of one image encode_vision encodes now without an allocation the device refuses, up to the plan's
+// rows (the model's own most patches, plan::build) and the rows its kernels run (vision_kernel_rows): its arena in the
 // prefill workspace where that holds it (as encode_vision borrows it), else in free memory past the paging floor, and a
 // staging slot for its offloaded linears in what the workspace leaves past the arena, else in that free memory.
 // An allocation of its own takes whole pages of the device's allocation granularity (the driver maps no less, and on
@@ -1999,7 +2014,8 @@ int vision_room(flyx_plan* p, int32_t* out_patches) {
       }
       return pages(base) + pages(slot) <= spare;
     };
-    int lo = 0, hi = p->max_rows;  // fits(lo); 0: none
+    // fits(lo); 0: none.  An arena's kernel rows do not follow its rows (size_vision_arena's max_k: its blocks' widths).
+    int lo = 0, hi = std::max(0, std::min(p->max_rows, vision_kernel_rows(size_vision_arena(p, 1, 1)) - class_rows));
     while (lo < hi) {
       const int mid = lo + (hi - lo + 1) / 2;
       if (fits(mid)) lo = mid;

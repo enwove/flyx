@@ -453,9 +453,10 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
 // output attention() leaves the rows where split_out puts them, in bf16 the bits the prefill GEMM stages from its
 // float32 rows, in float32 (a scratch that keeps them for NVFP4 inputs) those rows' bits, and gemm_presplit on them
 // gives gemm's bits on those rows; passes of 17 to 100 rows (part of a tile of 64, a tile, a tile and part of the
-// next).  attention_flash_takes says no to the others (option attention=split, a sliding window, FP8 caches, a round's
-// rows, 16 rows or fewer); a prefill pass of more than 16 rows among them attention() runs 16 rows at a time on the
-// split kernel into float32 rows alone (no output refused), which the layer gives it there.
+// next), over every key and in a sliding window.  attention_flash_takes says no to the others (option attention=split,
+// a sliding window over a ring that keeps first positions for good, FP8 caches, a round's rows, 16 rows or fewer); a
+// prefill pass of more than 16 rows among them attention() runs 16 rows at a time on the split kernel into float32 rows
+// alone (no output refused), which the layer gives it there.
 void test_attention_staged(int nh, int nkv, int ctx) {
   constexpr int hd = 512, N = 128, most = 100, splits = 8;  // N: the out projection's columns (the test's)
   seed("attention staged", nh, nkv, ctx);
@@ -476,38 +477,42 @@ void test_attention_staged(int nh, int nkv, int ctx) {
     std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", what.c_str());
     g_fail += !ok;
   };
-  for (const int rows : {17, 40, 64, 100}) {
-    const std::string tag = shape + ", " + std::to_string(rows) + " rows";
-    const size_t n = size_t(rows) * qw, ny = size_t(rows) * N;
-    verdict(attention_flash_takes(kv, hd, rows, 0, TL), "attention_flash_takes: a pass on the tensor cores, " + tag);
-    for (const bool f32_rows : {false, true}) {
-      const std::string form = f32_rows ? "float32" : "bf16";
-      const size_t bytes = scratch_bytes(rows, qw, false, f32_rows);
-      unsigned char* mem = dev<unsigned char>(bytes);
-      Scratch sc = scratch_in(mem, bytes, rows, qw, false, f32_rows);
-      Launch L = TL;
-      L.scratch = &sc;
-      attention(dq, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, d_rows, qw, part, splits, L);
-      const Vec rows32 = down(d_rows, n);
-      attention(dq, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, nullptr, qw, part, splits, L);
-      std::vector<uint16_t> staged16(n), gemm16(n);
-      if (f32_rows) {
-        expect("attention()'s float32 staged rows: its float32 rows' bits, " + tag, down(sc.af32, n), rows32, 0);
-      } else {
-        CK(cudaDeviceSynchronize());
-        CK(cudaMemcpy(staged16.data(), sc.abuf, n * 2, cudaMemcpyDeviceToHost));
+  for (const int window : {0, 32}) {
+    for (const int rows : {17, 40, 64, 100}) {
+      const std::string tag = shape + ", " + std::to_string(rows) + " rows" +
+                              (window ? ", window " + std::to_string(window) : std::string());
+      const size_t n = size_t(rows) * qw, ny = size_t(rows) * N;
+      verdict(attention_flash_takes(kv, hd, rows, window, TL),
+              "attention_flash_takes: a pass on the tensor cores, " + tag);
+      for (const bool f32_rows : {false, true}) {
+        const std::string form = f32_rows ? "float32" : "bf16";
+        const size_t bytes = scratch_bytes(rows, qw, false, f32_rows);
+        unsigned char* mem = dev<unsigned char>(bytes);
+        Scratch sc = scratch_in(mem, bytes, rows, qw, false, f32_rows);
+        Launch L = TL;
+        L.scratch = &sc;
+        attention(dq, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, d_rows, qw, part, splits, L, 0, window);
+        const Vec rows32 = down(d_rows, n);
+        attention(dq, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, nullptr, qw, part, splits, L, 0, window);
+        std::vector<uint16_t> staged16(n), gemm16(n);
+        if (f32_rows) {
+          expect("attention()'s float32 staged rows: its float32 rows' bits, " + tag, down(sc.af32, n), rows32, 0);
+        } else {
+          CK(cudaDeviceSynchronize());
+          CK(cudaMemcpy(staged16.data(), sc.abuf, n * 2, cudaMemcpyDeviceToHost));
+        }
+        gemm_presplit(dw, N, qw, y_staged, N, rows, false, L);
+        if (!f32_rows) CK(cudaMemsetAsync(sc.abuf, 0xff, n * 2, L.st));  // NaNs: the rows read back are gemm's staging
+        gemm(d_rows, qw, dw, N, qw, y_rows, N, rows, false, L);  // the float32 rows staged in bf16 (abuf), the GEMM
+        if (!f32_rows) {
+          CK(cudaDeviceSynchronize());
+          CK(cudaMemcpy(gemm16.data(), sc.abuf, n * 2, cudaMemcpyDeviceToHost));
+          verdict(staged16 == gemm16, "attention()'s bf16 staged rows: the GEMM's staging of its float32 rows, " + tag);
+        }
+        expect("gemm_presplit on attention()'s " + form + " staged rows: gemm's bits on its float32 rows, " + tag,
+               down(y_staged, ny), down(y_rows, ny), 0);
+        CK(cudaFree(mem));
       }
-      gemm_presplit(dw, N, qw, y_staged, N, rows, false, L);
-      if (!f32_rows) CK(cudaMemsetAsync(sc.abuf, 0xff, n * 2, L.st));  // NaNs: the rows read back are gemm's staging
-      gemm(d_rows, qw, dw, N, qw, y_rows, N, rows, false, L);  // the float32 rows staged in bf16 (abuf), then the GEMM
-      if (!f32_rows) {
-        CK(cudaDeviceSynchronize());
-        CK(cudaMemcpy(gemm16.data(), sc.abuf, n * 2, cudaMemcpyDeviceToHost));
-        verdict(staged16 == gemm16, "attention()'s bf16 staged rows: the GEMM's staging of its float32 rows, " + tag);
-      }
-      expect("gemm_presplit on attention()'s " + form + " staged rows: gemm's bits on its float32 rows, " + tag,
-             down(y_staged, ny), down(y_rows, ny), 0);
-      CK(cudaFree(mem));
     }
   }
   // The passes the tensor-core kernel does not take; of more than 16 rows, float32 rows alone.
@@ -519,22 +524,29 @@ void test_attention_staged(int nh, int nkv, int ctx) {
   LR.round_rows = true;
   KvRef fp8 = kv;
   fp8.ks = fp8.vs = part;  // scales: an FP8 cache, all the predicate reads of one
+  KvRef kept = kv;  // a ring whose first 4 slots keep positions 0..3 for good (the MTP layer's), which no kernel reads
+  kept.ring = 64;
+  kept.sink = 4;
   const std::string tag = shape + ", " + std::to_string(rows) + " rows";
   verdict(!attention_flash_takes(kv, hd, rows, 0, LS), "attention_flash_takes: not under attention=split, " + tag);
-  verdict(!attention_flash_takes(kv, hd, rows, window, TL), "attention_flash_takes: not a sliding window, " + tag);
+  verdict(!attention_flash_takes(kept, hd, rows, window, TL),
+          "attention_flash_takes: not a sliding window over positions kept for good, " + tag);
   verdict(!attention_flash_takes(fp8, hd, rows, 0, TL), "attention_flash_takes: not on FP8 caches, " + tag);
+  verdict(!attention_flash_takes(fp8, hd, rows, window, TL),
+          "attention_flash_takes: not a window on FP8 caches, " + tag);
   verdict(!attention_flash_takes(kv, hd, rows, 0, LR), "attention_flash_takes: not a round's rows, " + tag);
   verdict(!attention_flash_takes(kv, hd, FLYX_MAX_ROWS, 0, TL), "attention_flash_takes: not 16 rows, " + shape);
-  auto refused = [&](const Launch& L, int win) {
+  auto refused = [&](const KvRef& cache, const Launch& L, int win) {
     try {
-      attention(dq, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, nullptr, qw, part, splits, L, 0, win);
+      attention(dq, cache, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, nullptr, qw, part, splits, L, 0, win);
     } catch (const std::logic_error&) {
       return true;
     }
     return false;
   };
-  verdict(refused(LS, 0), "attention() under attention=split: no output refused, " + tag);
-  verdict(refused(TL, window), "attention() of a sliding window: no output refused, " + tag);
+  verdict(refused(kv, LS, 0), "attention() under attention=split: no output refused, " + tag);
+  verdict(refused(kept, TL, window),
+          "attention() of a sliding window over positions kept for good: no output refused, " + tag);
   for (void* p : std::initializer_list<void*>{dK, dV, dq, d_rows, y_rows, y_staged, part, dw, P}) CK(cudaFree(p));
 }
 
@@ -2412,10 +2424,11 @@ void test_attention_tree(int hd, int nh, int nkv, int ctx) {
 
 namespace {
 
-// Sliding-window attention (k_attention_rows_mma for rounds R <= 16, k_flash_gqa EXT / k_flash_prefill_pipe for
-// prefill R = 100): verifies Gate 1 (vs float64 ops::attend_range / ops::attend_range_sink), ring-buffer wrap-around
-// bit-exactness (ring == window + 128 vs flat ring == 0), Gate 4 row-count independence (R = 1 vs R = 4, 8, 16),
-// per-head fallback (rows_mma = false), and prefill chunk invariance (splitting R = 100 across tile boundaries).
+// Sliding-window attention (k_attention_rows_mma for rounds R <= 16, k_flash_gqa EXT / k_flash_prefill_pipe /
+// k_flash_prefill512 for prefill R = 100): verifies Gate 1 (vs float64 ops::attend_range / ops::attend_range_sink),
+// ring-buffer wrap-around bit-exactness (ring == window + 128 vs flat ring == 0), Gate 4 row-count independence (R = 1
+// vs R = 4, 8, 16), per-head fallback (rows_mma = false), and prefill chunk invariance (splitting R = 100 across tile
+// boundaries).
 void swa_case(int nh, int nkv, int hd, int window, int pos, bool sinks) {
   constexpr int R_max = 100, R_round = 16;
   const int ring = window + 128;
@@ -2483,7 +2496,11 @@ void swa_case(int nh, int nkv, int hd, int window, int pos, bool sinks) {
   const std::string tag = "hd=" + std::to_string(hd) + " G=" + std::to_string(G) + " win=" + std::to_string(window) +
                           " pos=" + std::to_string(pos) + (sinks ? " sinks" : "");
   const int max_active = std::min(pos + R_round, window);
-  const bool any_mma = hd <= 256 && max_active >= std::min(opts(TL).rows_mma_from, 512);
+  // attention_split's switch to the tensor-core rows kernel: a window's at head dim 256 or less, else (head dim 512)
+  // attention_rows_mma_from's
+  const int mma_from =
+      hd <= 256 ? std::min(opts(TL).rows_mma_from, 512) : attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  const bool any_mma = max_active >= mma_from;
   const double round_tol = rows_tolerance(any_mma, 0, nh, nkv, hd, max_active);
 
   // 1) Decode R = 1 row by row (rows 0..15) on both flat and ring caches (default crossover: k_attention below
@@ -2552,8 +2569,8 @@ void swa_case(int nh, int nkv, int hd, int window, int pos, bool sinks) {
     expect("swa R=16 per-head ring == flat " + tag, down(dout_ring, size_t(R_round) * qw), got_f32, 0.0);
   }
 
-  // 4) Prefill R = 100 (k_flash_gqa EXT for hd=128/256 !sinks; k_flash_prefill_pipe for hd=64):
-  //    Gate 1 vs float64, ring == flat bit-identical, and chunk invariance across split boundaries.
+  // 4) Prefill R = 100 (k_flash_gqa EXT for hd=128/256 !sinks; k_flash_prefill_pipe for hd=64; k_flash_prefill512
+  //    for hd=512): Gate 1 vs float64, ring == flat bit-identical, and chunk invariance across split boundaries.
   {
     const bool takes_flash = attention_flash_takes(kv_flat, hd, R_max, window, TL);
     std::printf("  %-4s swa R=100 attention_flash_takes %s\n", takes_flash ? "ok" : "FAIL", tag.c_str());
@@ -2721,7 +2738,7 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
 }  // namespace
 
 void test_attention_swa() {
-  std::printf("sliding-window attention (grouped MMA + flash GQA EXT)\n");
+  std::printf("sliding-window attention (grouped MMA + flash GQA EXT + flash 512)\n");
   // Muse Glimmer 1.5 SWA: hd=128, G=16 (32/2), window=128 and window=2048 across pos=0, window-10, ring+77,
   // plus pos=504 (len=505..520 for R=16) straddling the 512-key k_attention / k_attention_rows_mma crossover.
   for (int window : {128, 2048}) {
@@ -2740,6 +2757,13 @@ void test_attention_swa() {
   }
   // Minimum sliding window edge case (window = 1) with ring wrap-around.
   swa_case(32, 2, 128, 1, 129 + 77, false);
+  // Head dim 512 (no model's sliding layers have it yet): k_flash_prefill512's window and ring over 16-key tiles, 16
+  // heads over 2 (G = 8) at window 128 and at 1024, where a round's rows reach the rows kernel's 16384 / nh keys;
+  // 4 over 2 with sinks; window 1.
+  for (int pos : {0, 128 - 10, 128 + 128 + 77}) swa_case(16, 2, 512, 128, pos, false);
+  for (int pos : {1024 - 10, 1024 + 128 + 77}) swa_case(16, 2, 512, 1024, pos, false);
+  swa_case(4, 2, 512, 128, 128 + 128 + 77, true);
+  swa_case(4, 2, 512, 1, 129 + 77, false);
   // Tree verification (32 rows) with sliding window + ring wrap-around:
   // window=2048 straddling the 512-key crossover at pos=509, plus window=128 on both default k_attention and
   // forced rows_mma_from=0 (Muse Glimmer 1.5 G=16 and gpt-oss G=8+sinks).

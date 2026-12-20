@@ -25,15 +25,18 @@
 
 namespace flyx::cuda {
 
-// Draft head top-k / argmax dispatch (1-bit rough pick on packed or bf16 head, else full draft logits).  k > the
-// pick's kDraftCands (a wide walk's): that many candidates scored exactly, laid out in a row's room (2 k + 1 floats of
-// max(V, kDraftPickFloats)); a vocabulary with less room reads the full draft logits.
+// Draft head top-k / argmax dispatch (1-bit rough pick on a GGML-block, NVFP4 or bf16 head, else full draft logits).
+// k > the pick's kDraftCands (a wide walk's): that many candidates scored exactly, laid out in a row's room (2 k + 1
+// floats of max(V, kDraftPickFloats)); a vocabulary with less room reads the full draft logits.
 void draft_head_pick(const HeadBlock& head, const float* x, int nr, int k, int* idx, float* val,
                      const DraftPickScratch& sc, const Launch& L, bool exact_1row, float* prob, float* margin) {
   const int H = head.hidden, V = head.vocab;
   const bool pick = head.coarse.bits && (k <= kDraftCands || 2 * k + 1 <= std::max(V, kDraftPickFloats));
   if (pick && head.wb.data) {
     draft_pick_blocks(x, H, head.coarse, head.wb, V, H, nr, k, idx, val, sc.logits, L, exact_1row, prob, margin);
+  } else if (pick && head.wn.q) {
+    draft_pick_fp4(x, H, head.coarse, head.wn.q, head.wn.s, head.wn.rs, V, H, nr, k, idx, val, sc.logits, L, exact_1row,
+                   prob, margin);
   } else if (pick) {
     draft_pick(x, H, head.coarse, head.w, V, H, nr, k, idx, val, sc.logits, L, exact_1row, prob, margin);
   } else {
@@ -68,7 +71,7 @@ void cluster_head_pick(const KvSharedMtpBlock& b, const HeadBlock& head, const f
 }
 
 bool draft_head_additive_ready(const HeadBlock& head, const Lin& extra, const SignHead& extra_coarse, int K_extra) {
-  return head.coarse.bits && extra_coarse.bits && (head.wb.data || head.w) &&
+  return head.coarse.bits && extra_coarse.bits && (head.wb.data || head.wn.q || head.w) &&
          (extra.w || (extra.packed() && extra.blk.size() == 1 && K_extra % 128 == 0));
 }
 
@@ -85,6 +88,9 @@ void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, c
   if (head.wb.data) {
     dots_blocks(head.wb, H, cand_i, cand_i + 2 * kDraftCandCap, cand_rows + kDraftCandCap, size_t(ld), kDraftCandCap,
                 x_base, H, rows, st, &L);
+  } else if (head.wn.q) {
+    dots_fp4(head.wn.q, head.wn.s, head.wn.rs, H, cand_i, cand_i + 2 * kDraftCandCap, cand_rows + kDraftCandCap,
+             size_t(ld), kDraftCandCap, x_base, H, rows, st, &L);
   } else {
     draft_score_bf16(x_base, H, head.w, nullptr, H, rows, cand_rows, ld, false, 0.f, st, kDraftCandCap, &L);
   }
@@ -376,6 +382,8 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const KernelOptions&
   } else if (h.wb.data) {
     blocks_stage(x, H, H, n, v.L, h.wb.q8);
     gemm_blocks_staged(h.wb, H, v.logits, V, n, false, v.L);
+  } else if (h.wn.q) {  // the file's NVFP4 planes: a round's rows each the 1..16-row bits (gemm, linear.cpp)
+    gemm(x, H, h.wn, V, H, v.logits, V, n, false, v.L);
   } else {
     gemm(x, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
@@ -563,7 +571,9 @@ void dspine_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L,
   Launch walk = L;
   walk.round_rows = true;
   if (head.wb.data) embed_blocks(s->cand, head.wb, H, d.heads, nr * K, st);  // a packed head's rows as float32
-  dspine_heads(s->cand, head.wb.data ? nullptr : head.w, b.norm.w, d.before, H, K, nr * K, d.heads, d.base, st);
+  else if (head.wn.q) embed_fp4(s->cand, head.wn.q, head.wn.s, head.wn.rs, H, d.heads, nr * K, st);  // an NVFP4 head's
+  dspine_heads(s->cand, head.wb.data || head.wn.q ? nullptr : head.w, b.norm.w, d.before, H, K, nr * K, d.heads,
+               d.base, st);
   gemm(d.heads, H, br.write_t, R, H, d.tg, R, nr * K, false, walk);
   dspine_senders(s->P, s->cand, br.codebook, C, senders, d.codes, st);
   gemm(d.codes, C, br.pv, 2 * R, C, d.gates, 2 * R, senders, false, walk);

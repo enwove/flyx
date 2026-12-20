@@ -619,6 +619,93 @@ void test_sample() {
   }
 }
 
+// A block that reaches past the tree (DFlash2's of 16 rows: trees of 9, 11 and 15 over as many positions, the rows its
+// head runs): selector_tree against ops::best_first_tree, greedy and sampled (ops::CoupledChild), and the TreeRows the
+// round reads.  Its trunk is the walk's first ops::tree_trunk drafts (7, selector_walk's chain; sampled, its coupled
+// chain); past it the tree branches where the scores are uncertain, and best first extends the walk's chain to the last
+// position where they are confident; no draft continues a node at the last position.
+void test_selector_tree_trunk() {
+  seed("selector tree trunk");
+  const int k = 16, rank = 32, Vt = 8192, positions = FLYX_MAX_ROWS - 1;
+  Vec pred = randv(size_t(Vt) * rank, 0.1), succ = randv(size_t(Vt) * rank, 0.1);
+  round_bf16(pred);
+  round_bf16(succ);
+  bf16 *dpred = up_bf16(pred), *dsucc = up_bf16(succ);
+  DevParams* P = params(10);
+  DevParams hp{};
+  hp.position = 10;
+  hp.anchor = 1234;
+  CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+  const float temp = 0.8f;
+  const uint64_t sample_seed = 4242;
+  DevGen* G = gen_params(temp, 1.f, 0, sample_seed);
+  int *dr = dev<int>(16), *dw = dev<int>(16);
+  TreeRows* dt = dev<TreeRows>(1);
+  for (bool confident : {false, true}) {
+    std::vector<int> cand(size_t(positions) * k);
+    Vec unary = randv(size_t(positions) * k, 1.0), hid = randv(size_t(positions) * rank, 1.0);
+    for (int d = 0; d < positions; ++d)
+      for (int c = 0; c < k; ++c) {  // distinct candidates a position; confident: candidate 0 far above the others
+        cand[size_t(d) * k + c] = (d * 997 + c * 131 + 17) % Vt;
+        double& u = unary[size_t(d) * k + c];
+        u = double(float(u + (confident && c == 0 ? 30.0 : 0.0)));
+      }
+    for (auto& x : hid) x = double(float(x));
+    int* dcand = dev<int>(cand.size());
+    CK(cudaMemcpy(dcand, cand.data(), cand.size() * sizeof(int), cudaMemcpyHostToDevice));
+    float *dunary = up(unary), *dhid = up(hid);
+    auto score = [&](int32_t prev, int d, int c) {
+      double e = 0;
+      for (int i = 0; i < rank; ++i)
+        e += pred[size_t(prev) * rank + i] * hid[size_t(d) * rank + i] *
+             succ[size_t(cand[size_t(d) * k + c]) * rank + i];
+      return unary[size_t(d) * k + c] + e;
+    };
+    for (int tw : {9, 11, FLYX_MAX_ROWS - 1})
+      for (int sampled : {0, 1}) {
+        const int depths = tw, trunk = ops::tree_trunk(tw, depths);
+        const DevGen* g = sampled ? G : nullptr;
+        selector_tree(P, dcand, dunary, k, dhid, rank, dpred, dsucc, tw, depths, nullptr, dr, dt, 0, 0.f,
+                      FLYX_DFLASH2_SOFTCAP_BEFORE, g);
+        selector_walk(P, dcand, dunary, k, dhid, rank, dpred, dsucc, tw, nullptr, dw, 0, 0.f,
+                      FLYX_DFLASH2_SOFTCAP_BEFORE, g);
+        TreeRows t{};
+        CK(cudaMemcpy(&t, dt, sizeof(t), cudaMemcpyDeviceToHost));
+        const auto got = down_i(dr, size_t(tw)), chain = down_i(dw, size_t(tw));
+        std::vector<int32_t> wd(static_cast<size_t>(tw)), wp(static_cast<size_t>(tw));
+        if (sampled)
+          ops::best_first_tree(tw, depths, k, 1234, cand.data(), score, wd.data(), wp.data(),
+                               ops::CoupledChild{temp, sample_seed, 10, cand.data()});
+        else
+          ops::best_first_tree(tw, depths, k, 1234, cand.data(), score, wd.data(), wp.data());
+        bool same = trunk == 7 && t.n == tw + 1 && std::vector<int32_t>(got.begin(), got.end()) == wd;
+        for (int i = 0; i < trunk; ++i)  // the trunk: the walk's chain
+          same = same && wd[size_t(i)] == chain[size_t(i)] && wp[size_t(i)] == i - 1;
+        int deepest = 0, branches = 0;
+        for (int i = 0; i < tw && same; ++i) {  // row i + 1's depth and path follow its parent's, never a leaf
+          const int r = i + 1, p = wp[size_t(i)] + 1;
+          same = p < r && t.depth[p] < depths && t.depth[r] == t.depth[p] + 1 && t.path[r][t.depth[r]] == r;
+          for (int d = 0; same && d <= t.depth[p]; ++d) same = t.path[r][d] == t.path[p][d];
+          for (int j = 0; same && j < i; ++j)  // siblings distinct
+            same = !(wp[size_t(j)] == wp[size_t(i)] && wd[size_t(j)] == wd[size_t(i)]);
+          deepest = std::max(deepest, t.depth[r]);
+          branches += p != r - 1;
+        }
+        const bool form = confident ? branches == 0 && deepest == depths &&
+                                          std::vector<int32_t>(chain.begin(), chain.end()) == wd
+                                    : branches > 0 && deepest < depths;
+        same = same && form;
+        std::printf("  %-4s candidate tree of %d drafts over %d positions, %s, %s: trunk %d, depth %d, %d off the "
+                    "chain\n",
+                    same ? "ok" : "FAIL", tw, depths, sampled ? "sampled" : "greedy",
+                    confident ? "confident" : "uncertain", trunk, deepest, branches);
+        g_fail += !same;
+      }
+    for (void* q : std::initializer_list<void*>{dcand, dunary, dhid}) CK(cudaFree(q));
+  }
+  for (void* q : std::initializer_list<void*>{dpred, dsucc, P, G, dr, dw, dt}) CK(cudaFree(q));
+}
+
 void test_select() {
   std::printf("argmax, top-k, candidate walk\n");
   seed("argmax");
@@ -1212,6 +1299,7 @@ void test_select() {
       g_fail += !all_exact;
     }
   }
+  test_selector_tree_trunk();
 }
 
 void test_stop_decide() {

@@ -1372,6 +1372,10 @@ struct MockProbeBackendState {
   double pf_link_mapped = 53.0e9;
   double pf_host_read_measured = 51.0e9;
   int event_ovh_calls = 0;
+  uint64_t mem_total = 16ull << 30;     // the device memory mock_probe_dev reports
+  uint64_t mem_free = 15ull << 30;      // and the part of it free
+  double d2d_bytes_per_ms = 838.8608e6;  // the mock device memory's rate: a D2D copy moves 2 * its bytes at it
+  uint64_t d2d_bytes = 0;                // the last D2D probe's bytes per buffer
 };
 
 MockProbeBackendState* g_mock_probe = nullptr;
@@ -1382,20 +1386,22 @@ int mock_probe_dev(flyx_device_info* out) {
   out->sm_major = 12;
   out->sm_minor = 0;
   out->sm_count = 70;
-  out->mem_total = 16ull << 30;
-  out->mem_free = 15ull << 30;
+  out->mem_total = g_mock_probe ? g_mock_probe->mem_total : 16ull << 30;
+  out->mem_free = g_mock_probe ? g_mock_probe->mem_free : 15ull << 30;
   return 0;
 }
 
-int mock_startup_pcie(int direction, int /*pinned*/, uint64_t /*bytes*/, int /*reps*/,
-                      flyx_startup_point_result* out) {
+int mock_startup_pcie(int direction, int /*pinned*/, uint64_t bytes, int /*reps*/, flyx_startup_point_result* out) {
   if (!g_mock_probe || direction < 0 || direction > 2 || !out) return -1;
   g_mock_probe->pcie_calls[direction]++;
   *out = {};
   out->ok = 1;
   if (direction == 0) out->min_ms = 0.64;       // 32 MiB / 0.64 ms = 52.4288 GB/s
   else if (direction == 1) out->min_ms = 0.70;  // 32 MiB / 0.70 ms = 47.9349 GB/s
-  else out->min_ms = 0.16;                      // 2 * 64 MiB / 0.16 ms = 838.8608 GB/s
+  else {
+    g_mock_probe->d2d_bytes = bytes;
+    out->min_ms = 2.0 * double(bytes) / g_mock_probe->d2d_bytes_per_ms;  // read + write of each byte
+  }
   out->max_ms = out->min_ms;
   out->sample_count = 3;
   return 0;
@@ -1504,17 +1510,18 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(sp1.host_pin_alloc_bytes_per_ms <= double(128ull << 20) / 4.0);
   CHECK(sp1.query_metric(MetricId::kHostPinAllocBpms) == sp1.host_pin_alloc_bytes_per_ms);
   {
-    bool v3_file = false;
+    bool v4_file = false;
     for (const auto& e : std::filesystem::directory_iterator(tmp_dir, ec)) {
-      v3_file = v3_file || e.path().filename().string().rfind("hw_profile_v3_", 0) == 0;
+      v4_file = v4_file || e.path().filename().string().rfind("hw_profile_v4_", 0) == 0;
     }
-    CHECK(v3_file);
+    CHECK(v4_file);
   }
   CHECK(st.plan_facts_calls == 1);
   CHECK(st.event_ovh_calls == 1);
 
-  // P3: real D2D HBM rate = 2 * 64 MiB / 0.16 ms = 838.8608e6 B/ms (NOT hardcoded 600e6!).
-  const double expected_hbm = 2.0 * double(64ull << 20) / 0.16;
+  // P3: the real D2D rate (NOT a hardcoded 600e6), timed on two buffers of 1/32 of the 16 GiB each, past any L2.
+  CHECK(st.d2d_bytes == (16ull << 30) / 32);
+  const double expected_hbm = st.d2d_bytes_per_ms;
   CHECK(std::fabs(sp1.gpu_hbm_bytes_per_ms - expected_hbm) < 1.0);
   // P2: active rounds=1 selected (28 GB/s, 140 GFLOP/s), NOT std::max across rounds=0 (90 GB/s, 500 GFLOP/s)!
   CHECK(std::fabs(sp1.cpu_cold_bytes_per_ms - 28.0e6) < 1.0);
@@ -1555,7 +1562,7 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
     st.pf_link_mapped = 53.0e9;
   }
 
-  // 3. Second populate must hit hw_profile_v3 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
+  // 3. Second populate must hit hw_profile_v4 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
   bool cached2 = false;
   const auto sp2 = probe_hardware(req, &cached2);
   CHECK(cached2);
@@ -1608,6 +1615,63 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
 
   g_mock_probe = nullptr;
   std::filesystem::remove_all(tmp_dir, ec);
+}
+
+// The D2D memory probe reads any rate the event timer resolves, with no ceiling (memory past 8 TB/s reads as is), on
+// buffers sized past any last-level cache, and skips itself on a card without the free memory for them.
+void test_hbm_probe_unclipped_sized_against_free_memory() {
+  MockProbeBackendState st{};
+  g_mock_probe = &st;
+  flyx_backend_api api{};
+  api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  api.struct_size = sizeof(api);
+  api.name = "mock_cuda";
+  api.probe = mock_probe_dev;
+  api.startup_measure_pcie = mock_startup_pcie;
+  api.startup_measure_event_overhead = mock_event_overhead;
+  HardwareProbeRequest req{};
+  req.api = &api;  // no cache_dir: every call probes
+  const auto hbm_source = [](const HardwareSpeeds& sp) { return sp.param_stamps[size_t(SpeedParam::hbm)].source; };
+
+  // 20 TB/s on a card of 192 GiB: past the 8 TB/s the probe once clipped every reading to.  Its buffers of 6 GiB
+  // (1/32 of its memory, 48x a 128 MiB L2) copy in 0.64 ms, 80 event-timer floors.
+  st.mem_total = 192ull << 30;
+  st.mem_free = 180ull << 30;
+  st.d2d_bytes_per_ms = 20.0e9;
+  HardwareSpeeds sp = probe_hardware(req);
+  CHECK(st.pcie_calls[2] == 1);
+  CHECK(st.d2d_bytes == (192ull << 30) / 32);
+  CHECK(std::fabs(sp.gpu_hbm_bytes_per_ms - 20.0e9) <= 1e-9 * 20.0e9);
+  CHECK(hbm_source(sp) == ParamProvenance::kProbe);
+  CHECK(std::fabs(sp.gpu_launch_overhead_ms - 0.008) < 1e-12);  // measured first: it is the copy's resolution
+
+  // The mock's 16 GiB card: buffers of 512 MiB (1/32 of its memory, 4x any L2 of its card).
+  st.mem_total = 16ull << 30;
+  st.mem_free = 15ull << 30;
+  constexpr uint64_t kBuffer = (16ull << 30) / 32;
+
+  // A copy shorter than 10 event-timer floors (2 * 512 MiB at 1e13 B/ms is ~0.1 us): dropped, never clipped.
+  st.d2d_bytes_per_ms = 1.0e13;
+  sp = probe_hardware(req);
+  CHECK(st.pcie_calls[2] == 2);
+  CHECK(st.d2d_bytes == kBuffer);
+  CHECK(sp.gpu_hbm_bytes_per_ms == 600.0e6);  // the unmeasured device's prior
+  CHECK(hbm_source(sp) == ParamProvenance::kPrior);
+
+  // A card whose free memory holds the pair only 4x over is probed; one with less is not (never an OOM).
+  st.d2d_bytes_per_ms = 838.8608e6;
+  st.mem_free = 4 * 2 * kBuffer;
+  sp = probe_hardware(req);
+  CHECK(st.pcie_calls[2] == 3);
+  CHECK(std::fabs(sp.gpu_hbm_bytes_per_ms - 838.8608e6) < 1.0);
+  st.mem_free = 4 * 2 * kBuffer - 1;
+  sp = probe_hardware(req);
+  CHECK(st.pcie_calls[2] == 3);  // skipped
+  CHECK(st.pcie_calls[0] == 4);  // the PCIe probes still ran
+  CHECK(sp.gpu_hbm_bytes_per_ms == 600.0e6);
+  CHECK(hbm_source(sp) == ParamProvenance::kPrior);
+
+  g_mock_probe = nullptr;
 }
 
 void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
@@ -4353,6 +4417,7 @@ int main() {
   test_m0_tight_pinned_fast_fallback_and_session_resident_no_host();
   test_m3_single_copy_3tier_decode_and_1m_hybrid_kv();
   test_p1_hardware_metric_registry_and_single_probe_audit();
+  test_hbm_probe_unclipped_sized_against_free_memory();
   test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe();
   test_a3_calibration_polluted_windows_fit_nothing();
   test_a3_calibration_clean_windows();

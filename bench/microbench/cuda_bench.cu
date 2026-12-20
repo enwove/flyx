@@ -1518,22 +1518,42 @@ void bench_decode() {
   cudaFree(sink);
 }
 
-// Every NVFP4 configuration of one shape as decoding runs it: a graph of 24 calls on rotating weights (so none
-// stays in L2), launched as the engine launches them on this GPU (its tuning table's options: programmatic dependent
-// launch on the RTX 5090), rows 1, 2, 4, 8, 16: GB/s.  cuda_bench fp4cfgs N K
+// Every NVFP4 configuration of one shape as decoding runs it: a graph of 24 calls on rotating weights (copies of
+// 768 MB together, at least two, so none stays in L2), launched as the engine launches them on this GPU (its tuning
+// table's options: programmatic dependent launch on the RTX 5090 and RTX 5070 Ti), rows 1, 2, 4, 8, 12, 16: GB/s.
+//   cuda_bench fp4cfgs N K [cfgs=A,B,...] [rows=R,...] [hold=SECONDS]
+// cfgs, rows: only those configurations and row counts.  hold: each configuration and row count for SECONDS of graphs
+// back to back instead (the clocks a long decode settles at under the board's power limit): us a call over the last
+// three quarters of it, GB/s, and NVML's mean and lowest SM clock and mean board power over them.
 void bench_fp4cfgs(int argc, char** argv) {
   header();
-  if (argc < 4) {
-    std::printf("usage: cuda_bench fp4cfgs N K\n");
-    return;
-  }
+  auto usage = [] { std::printf("usage: cuda_bench fp4cfgs N K [cfgs=A,B,...] [rows=R,...] [hold=SECONDS]\n"); };
+  if (argc < 4) return usage();
   const int N = std::atoi(argv[2]), K = std::atoi(argv[3]), calls = 24;
-  const int rows_list[] = {1, 2, 4, 8, 16};
+  std::vector<int> rows_list = {1, 2, 4, 8, 12, 16}, only;
+  double hold = 0;
+  auto ints = [](const char* s) {
+    std::vector<int> v;
+    for (const char* p = s; *p;) {
+      char* e;
+      v.push_back(int(std::strtol(p, &e, 10)));
+      p = *e ? e + 1 : e;
+    }
+    return v;
+  };
+  for (int a = 4; a < argc; ++a) {
+    const std::string arg = argv[a];
+    if (arg.rfind("cfgs=", 0) == 0) only = ints(argv[a] + 5);
+    else if (arg.rfind("rows=", 0) == 0) rows_list = ints(argv[a] + 5);
+    else if (arg.rfind("hold=", 0) == 0) hold = std::atof(argv[a] + 5);
+    else return usage();
+  }
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   const size_t qb = size_t(N) * K / 2, sb = size_t(N) * K / 16;
-  std::vector<uint8_t*> Q(calls), S(calls);
-  for (int i = 0; i < calls; ++i) {
+  const int copies = int(std::clamp<size_t>((768ull << 20) / (qb + sb) + 1, 2, calls));
+  std::vector<uint8_t*> Q(copies), S(copies);
+  for (int i = 0; i < copies; ++i) {
     CK(cudaMalloc(&Q[i], qb + sb));
     CK(cudaMemset(Q[i], 0x11, qb));
     S[i] = Q[i] + qb;
@@ -1557,17 +1577,89 @@ void bench_fp4cfgs(int argc, char** argv) {
     cudaGraphDestroy(g);
     return ms * 1e3 / calls;
   };
+  // `hold` seconds of the graph back to back, three in flight: us a call over the last three quarters, and NVML's
+  // SM clock (mean, lowest) and board power (mean) sampled every 50 ms over them.
+  auto held = [&](auto&& body) {
+    cudaGraph_t g;
+    cudaGraphExec_t ge;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    body();
+    CK(cudaStreamEndCapture(st, &g));
+    CK(cudaGraphInstantiate(&ge, g, 0));
+    cudaEvent_t ev[3], t0, t1;
+    for (auto& e : ev) CK(cudaEventCreate(&e));
+    CK(cudaEventCreate(&t0));
+    CK(cudaEventCreate(&t1));
+    using clock = std::chrono::steady_clock;
+    const auto start = clock::now();
+    auto since = [&] { return std::chrono::duration<double>(clock::now() - start).count(); };
+    long launched = 0, window_from = -1;
+    double mhz_sum = 0, w_sum = 0, next_sample = 0;
+    unsigned mhz_min = ~0u;
+    int samples = 0;
+    while (since() < hold) {
+      if (launched >= 3) CK(cudaEventSynchronize(ev[launched % 3]));
+      CK(cudaGraphLaunch(ge, st));
+      CK(cudaEventRecord(ev[launched % 3], st));
+      ++launched;
+      const double now = since();
+      if (window_from < 0 && now >= hold / 4) {
+        CK(cudaEventRecord(t0, st));
+        window_from = launched;
+      }
+      if (window_from >= 0 && now >= next_sample) {
+        unsigned mhz;
+        double w;
+        if (gpu_clock_power(&mhz, &w)) mhz_sum += mhz, w_sum += w, mhz_min = std::min(mhz_min, mhz), ++samples;
+        next_sample = now + 0.05;
+      }
+    }
+    CK(cudaEventRecord(t1, st));
+    CK(cudaEventSynchronize(t1));
+    float ms = 0;
+    if (window_from >= 0) CK(cudaEventElapsedTime(&ms, t0, t1));
+    for (auto& e : ev) cudaEventDestroy(e);
+    cudaEventDestroy(t0);
+    cudaEventDestroy(t1);
+    cudaGraphExecDestroy(ge);
+    cudaGraphDestroy(g);
+    struct Held {
+      double us, mhz, mhz_min, watts;
+    };
+    const long graphs = window_from >= 0 ? launched - window_from : 0;
+    return Held{graphs ? ms * 1e3 / (double(graphs) * calls) : 0.0, samples ? mhz_sum / samples : 0.0,
+                samples ? double(mhz_min) : 0.0, samples ? w_sum / samples : 0.0};
+  };
   const double gb = double(qb + sb) / 1e3;
-  std::printf("%d x %d (%.1f MB), GB/s by rows; span chunks nt warps unroll\n", N, K, (qb + sb) / 1e6);
+  std::printf("%d x %d (%.1f MB, %d copies), GB/s by rows; span chunks nt warps unroll bn cw stages split\n", N, K,
+              (qb + sb) / 1e6, copies);
   for (int c = 0; c < kFp4ConfigCount; ++c) {
     const Fp4Config& f = kFp4Configs[c];
-    if (K % f.span) continue;
-    std::printf("cfg %2d: %3d %2d %d %2d %d |", c, f.span, f.chunks, f.nt, f.warps, f.unroll);
+    if (K % f.span || (!only.empty() && std::find(only.begin(), only.end(), c) == only.end())) continue;
+    auto body = [&](int rows) {
+      return [&, rows] {
+        for (int i = 0; i < calls; ++i)  // staged input
+          gemm_fp4_skinny_cfg(c, nullptr, K, Q[i % copies], S[i % copies], rs, N, K, y, N, rows, false, BL(st));
+      };
+    };
+    const auto keys = [&] {
+      std::printf("cfg %2d: %3d %2d %d %2d %d %3d %d %d %d |", c, f.span, f.chunks, f.nt, f.warps, f.unroll, f.bn,
+                  f.cw, f.stages, f.split);
+    };
+    if (hold > 0) {
+      for (int rows : rows_list) {
+        const auto h = held(body(rows));
+        CK(cudaGetLastError());
+        keys();
+        std::printf(" r%-2d %8.1f us %5.0f GB/s  SM %4.0f MHz (lowest %4.0f)  %5.1f W\n", rows, h.us,
+                    h.us > 0 ? gb / h.us : 0.0, h.mhz, h.mhz_min, h.watts);
+        std::fflush(stdout);
+      }
+      continue;
+    }
+    keys();
     for (int rows : rows_list) {
-      const double us = graph_us([&] {
-        for (int i = 0; i < calls; ++i)
-          gemm_fp4_skinny_cfg(c, nullptr, K, Q[i], S[i], rs, N, K, y, N, rows, false, BL(st));  // staged input
-      });
+      const double us = graph_us(body(rows));
       CK(cudaGetLastError());
       std::printf(" r%-2d %5.0f", rows, gb / us);
     }

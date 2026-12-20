@@ -300,6 +300,11 @@ int first_qsa_sink(const flyx_model_desc& d) {
   return sink == INT32_MAX ? 0 : sink;
 }
 
+// A tree round's trunk (round_trunks): its first drafts, the chain one pass of its drafter's block makes (`chain`,
+// Model::block_drafts; 0: as wide as the tree), at most FLYX_SEQUENTIAL_TRUNK drafts, as the drafter's kernel drafts
+// it (ops/draft/ref.h tree_trunk).  So a block that reaches past the tree (DFlash2's of 16 rows) leaves it branches.
+int tree_trunk(int width, int chain) { return std::min({width, chain > 0 ? chain : width, FLYX_SEQUENTIAL_TRUNK}); }
+
 std::mutex& builtin_backends_mu() {
   static std::mutex mu;
   return mu;
@@ -681,10 +686,8 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   round_ms_at_ = 64;
   round_trunks_.assign(n_plans, 0);
   for (size_t i = 0; i < n_plans; ++i) {
-    if (plans_.drafter_trees[i]) {
-      const int chain = model_->block_drafts(plans_.drafters[i]);
-      round_trunks_[i] = std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
-    }
+    if (plans_.drafter_trees[i])
+      round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
   }
   scratch_keep_ = scratch_short_ = 0;
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
@@ -798,12 +801,9 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   round_tokens_.resize(plans_.widths.size());
   round_ms_at_ = 0;
   round_trunks_.assign(plans_.widths.size(), 0);
-  // A tree's trunk: the chain one pass of its drafter's block makes (ops/draft/ref.h).
   for (size_t i = 0; i < plans_.widths.size(); ++i)
-    if (plans_.drafter_trees[i]) {
-      const int chain = model_->block_drafts(plans_.drafters[i]);
-      round_trunks_[i] = std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
-    }
+    if (plans_.drafter_trees[i])
+      round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
@@ -1648,26 +1648,30 @@ std::string Engine::memory_report() const {
   return r;
 }
 
-int Engine::image_token_budget_for(int max_ctx, int vision_max_tokens, const std::string& detail) {
+int Engine::image_token_budget_for(int max_ctx, int vision_max_tokens, int model_max_tokens,
+                                   const std::string& detail) {
   const int avail = std::max(256, prompt_limit(max_ctx) - 256);
+  // The most the model's image processor gives an image (its own resolution), within the prompt's room.
+  const int most = model_max_tokens > 0 ? std::min(model_max_tokens, avail) : avail;
   std::string norm;
   if (!interfaces::normalize_image_detail(detail, &norm, nullptr)) norm = "auto";
   int budget = 0;
   if (norm == "low") {
-    budget = std::min(256, avail);
+    budget = std::min(256, most);
   } else if (norm == "high") {
-    budget = std::min(4096, avail);
+    budget = most;
   } else {
-    // Keep per-image auto budget independent of conversation image count so adding an image on a later
-    // turn never changes earlier turns' VisionCache keys or invalidates their KV/GDN prefix cache.
-    budget = std::min(2048, std::max(256, avail / 2));
+    // Within half the prompt's room.  Kept per image, independent of the conversation's image count, so adding an
+    // image on a later turn never changes earlier turns' VisionCache keys or invalidates their KV/GDN prefix cache.
+    budget = std::min(most, std::max(256, avail / 2));
   }
   if (vision_max_tokens > 0) budget = std::min(budget, vision_max_tokens);
   return std::max(16, budget);
 }
 
 int Engine::image_token_budget(const std::string& detail, size_t /*n_images*/) const {
-  return image_token_budget_for(opt_.max_ctx, opt_.vision_max_tokens, detail);
+  const interfaces::VisionAdapter* adapter = model_ ? model_->vision() : nullptr;
+  return image_token_budget_for(opt_.max_ctx, opt_.vision_max_tokens, adapter ? adapter->max_tokens() : 0, detail);
 }
 
 int32_t Engine::image_full_embeds(const interfaces::ImageInput& img, int max_tokens, int32_t n_embeds) const {
@@ -2158,7 +2162,10 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     return fail_load("invalid context length " + std::to_string(target_ctx));
   opt_.max_ctx = target_ctx;
 
-  // Resolve the cache precision once, before opening the model.
+  // Resolve the cache precision once, before opening the model.  The default's FP8 is a preference: the open below
+  // takes binary16 caches instead where the backend refuses FP8 ones for this model (shapes its FP8 kernels lack),
+  // where an explicit --kv fp8 is refused.
+  const bool kv_fp8_preferred = opt_.kv == FLYX_KV_DEFAULT && model_->kv_fp8_by_default();
   if (opt_.kv == FLYX_KV_DEFAULT)
     opt_.kv = model_->kv_fp8_by_default() ? FLYX_KV_FP8 : FLYX_KV_16;
 
@@ -2204,7 +2211,25 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
                      ". Use --backend cpu_ref for reference execution.");
   }
   open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
-  if (api_->open(&model_->desc(), &open_oo, &bm_) != 0) {
+  int opened = api_->open(&model_->desc(), &open_oo, &bm_);
+  // A plain refusal (-1: not device or host memory, nor a failed device) of the preferred FP8 caches: the same open
+  // with binary16 ones.  The two differ in kv_fp8 alone, so where the second opens the K/V precision is what the
+  // first refused, and opt_.kv says binary16 from here on: the ModelTree's requests, the planner's step work and
+  // every session price and bind binary16 rows, as under --kv 16.
+  if (opened == -1 && kv_fp8_preferred) {
+    const char* message = api_->last_error ? api_->last_error() : nullptr;
+    const std::string fp8_refusal = message && *message ? message : "backend open failed";
+    if (bm_) api_->close(bm_);
+    bm_ = nullptr;
+    open_oo.kv_fp8 = 0;
+    opened = api_->open(&model_->desc(), &open_oo, &bm_);
+    if (opened == 0) {
+      opt_.kv = FLYX_KV_16;
+      log::info("flyx: binary16 K/V caches: the backend refused FP8 ones (%s); --kv fp8 refuses the load",
+                fp8_refusal.c_str());
+    }
+  }
+  if (opened != 0) {
     const char* message = api_->last_error ? api_->last_error() : nullptr;
     return fail_load(message && *message ? message : "unified backend open failed");
   }
