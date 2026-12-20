@@ -67,7 +67,8 @@ void add_lora_part(GenericWorkspaceDims& ws, int count, int stored_rank, int in_
   ws.k_max = std::max(ws.k_max, rank);
 }
 
-// Decode-once staging for linears over K inputs: consecutive matrices of one format stack into one run.
+// Decode-once staging for linears over K inputs: consecutive matrices of one format stack into one run.  A weight the
+// block does not have (-1) is not in the stack: the matrices around it are consecutive.
 void add_decode_once(GenericWorkspaceDims& ws, const flyx_model_desc& d, std::initializer_list<int> weights, int K) {
   if (K <= 0 || K % 256 != 0) return;
   int run_dt = -1;
@@ -82,6 +83,7 @@ void add_decode_once(GenericWorkspaceDims& ws, const flyx_model_desc& d, std::in
     run_rows = 0;
   };
   for (int wi : weights) {
+    if (wi < 0) continue;
     const flyx_tensor_view* t = tensor(d, wi);
     if (!t || t->ndim < 2) {
       flush_run();
@@ -118,26 +120,28 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       const auto& a = blk.attn;
       const int q_dim = a.n_heads * a.head_dim;
       const int kv_dim = a.n_kv * a.head_dim;
-      ws.proj = std::max(ws.proj, (a.gate ? 2 * q_dim : q_dim) + 2 * kv_dim);
+      const bool dsa = has_dsa_indexer(a);
+      // The backend stacks the linears that read the block's input as one (loader/bind.cpp attention()): q, a gate of
+      // its own (FLYX_GATE_SEPARATE), k, v and a DSA indexer's key projection, index_dim rows after them.
+      ws.proj = std::max(ws.proj, (a.gate ? 2 * q_dim : q_dim) + 2 * kv_dim + (dsa ? a.index_dim : 0));
       ws.act = std::max(ws.act, q_dim);
       ws.q = std::max(ws.q, q_dim);
       ws.n_heads = std::max(ws.n_heads, a.n_heads);
       ws.head_dim = std::max(ws.head_dim, a.head_dim);
       ws.k_max = std::max({ws.k_max, a.hidden, q_dim});
       if (a.window == 0) ws.has_global_attn = true;
-      if (a.gate == FLYX_GATE_SEPARATE)  // the backend stacks q | gate | k | v
-        add_decode_once(ws, d, {a.q, a.gate_w, a.k, a.v}, a.hidden);
-      else
-        add_decode_once(ws, d, {a.q, a.k, a.v}, a.hidden);
+      add_decode_once(ws, d,
+                      {a.q, a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1, a.k, a.v, dsa ? a.index_k : -1}, a.hidden);
       add_decode_once(ws, d, {a.o}, q_dim);
       add_lora_part(ws, 3, max_lora_rank(a.lora), a.hidden, q_dim);
-      if (has_dsa_indexer(a)) {
-        // DSA (ABI 142): the index heads' scores (op_sizing's index_score_floats) and their projections of the
-        // layer's normed rows (index_q's of its own LayerNorm of them).
+      if (dsa) {
+        // DSA (ABI 142): the index heads' scores (op_sizing's index_score_floats) and their query projection of the
+        // layer's normed rows (index_q's of its own LayerNorm of them), and the head weights, each a linear apart.
         ws.dsa_heads = std::max(ws.dsa_heads, a.index_heads);
         ws.dsa_dim = std::max(ws.dsa_dim, a.index_dim);
         ws.k_max = std::max(ws.k_max, a.index_heads * a.index_dim);
-        add_decode_once(ws, d, {a.index_q, a.index_k, a.index_w}, a.hidden);
+        add_decode_once(ws, d, {a.index_q}, a.hidden);
+        add_decode_once(ws, d, {a.index_w}, a.hidden);
       }
     } else if (blk.kind == FLYX_BLOCK_GDN) {
       const auto& g = blk.gdn;

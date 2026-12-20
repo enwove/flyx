@@ -30,10 +30,11 @@
 //    dense bytes (a side read's where it has one, never the weight 0 the zeroed fields name) and the READ before the
 //    head in the head object, any other block in their place refused; a gated delta product's q, k and v apart, its
 //    updates, and its workspace at 1 and 3 updates beside an ungated MLP's (no gate half); DSA attention's indexer
-//    weights and budget, and its selection on each step that reads its K/V through DecoderTree::manifest (each
-//    distinct selection once, the target cache read), none in the load's weight view; a QSA indexer refused; latent
-//    squared-ReLU experts (gate -1, MXFP4 banks) beside an ungated MLP; an MTP layer of those blocks (DSA attention,
-//    its side norm, latent experts and the MLP beside them) as two drafter parts.
+//    weights and budget, its workspace (its key projection stacked with q, k and v as the backend stacks them), and
+//    its selection on each step that reads its K/V through DecoderTree::manifest (each distinct selection once, the
+//    target cache read), none in the load's weight view; a QSA indexer refused; latent squared-ReLU experts (gate -1,
+//    MXFP4 banks) beside an ungated MLP; an MTP layer of those blocks (DSA attention, its side norm, latent experts and
+//    the MLP beside them) as two drafter parts.
 #include <algorithm>
 #include <deque>
 #include <initializer_list>
@@ -1817,6 +1818,40 @@ int main() {
                            op_sizing::generic_workspace_bytes(rows, want, prefill);
     check(same, "a gated delta product of " + std::to_string(u) + " updates and an ungated MLP: the workspace of " +
                     std::to_string(want.proj) + " projected floats a row");
+  }
+
+  // The workspace of a DSA attention layer alone, its projections in Q3_K (8-bit inputs decode-once stages): the
+  // backend stacks q, k, v and the indexer's key projection as one linear over the layer's input (loader/bind.cpp
+  // attention()), so the projections' slot and decode-once's run are their rows together; the indexer's query
+  // projection is a linear of its own, narrower here.
+  {
+    Model am;
+    add_pass(&am);
+    const int attn = dsa_attention(am.d, 64, -1);
+    const uint64_t q3k_block = uint64_t(flyx_block_bytes(FLYX_DT_GGML_Q3_K));
+    const auto q3k = [&](int rows) {
+      return am.d.w_of(FLYX_DT_GGML_Q3_K, {rows, H}, uint64_t(rows) * H / 256 * q3k_block);
+    };
+    flyx_attn_block& a = am.d.blocks[size_t(attn)].attn;
+    a.q = q3k(kHeads * kHd), a.k = q3k(kKv * kHd), a.v = q3k(kKv * kHd);
+    a.index_q = q3k(kIndexHeads * kIndexDim), a.index_k = q3k(kIndexDim);
+    am.mixers = {attn};
+    am.ffns = {-1};
+    const ModuleNode ta = tree(am);
+    const int q_dim = kHeads * kHd, stacked = q_dim + 2 * kKv * kHd + kIndexDim;
+    op_sizing::GenericWorkspaceDims want{};
+    want.hidden = H, want.k_max = H, want.proj = stacked, want.act = want.q = q_dim;
+    want.n_heads = kHeads, want.head_dim = kHd, want.has_global_attn = true, want.q8_parts = true;
+    want.dsa_heads = kIndexHeads, want.dsa_dim = kIndexDim;
+    want.decode_once_codes_bytes = uint64_t(stacked) * H;
+    want.decode_once_scales_bytes = uint64_t(stacked) * (H / 16) * sizeof(float);
+    bool same = ta.children[1].children.size() == 1;
+    for (int rows : {1, 64, 4096})
+      for (bool prefill : {false, true})
+        same = same && ws(ta.children[1].children[0].children[0], rows, prefill) ==
+                           op_sizing::generic_workspace_bytes(rows, want, prefill);
+    check(same, "DSA attention: q, k, v and the indexer's key projection stacked, the workspace of " +
+                    std::to_string(stacked) + " projected floats a row and one decode-once run of them");
   }
 
   // What the tree refuses of those blocks: an extra that is no wide residual's READ or WRITE, a head extra that is no
