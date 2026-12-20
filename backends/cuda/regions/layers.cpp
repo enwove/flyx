@@ -2702,8 +2702,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   bool group_staged = false;
   // The projections' weights asked of L2 from here: the kernels before the group's launch (the boundary's, the loop
   // controllers', the norms') leave the bus idle, so the weights travel beside them and the launch reads them from
-  // L2.  On the GPUs whose tuning table names the blocks to ask from (ahead_blocks: measured as its entry in
-  // variants/sm120/tables/rtxpro6000.toml says; option ahead_blocks).
+  // L2.  On the GPUs whose tuning table names the blocks to ask from (ahead_blocks: measured as their entries in
+  // variants/sm120/tables/rtxpro6000.toml and rtx5090.toml say; option ahead_blocks).
   bool group_asked = false;
   if (grouped) {
     L2Ranges r;

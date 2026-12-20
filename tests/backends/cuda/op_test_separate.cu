@@ -1262,7 +1262,7 @@ void grouped_prefetch_case() {
   const ExpertGroupTable gt_gu{bases_d, gu_q_off, gu_s_off, 0, G, 0};
   const ExpertGroupTable gt_dn{bases_d, dn_q_off, dn_s_off, 0, G, 0};
   moe_prefetch_grouped(scores_d, E, top_k, H, I, gu, dn, gt_gu, gt_dn, res_d, 5, 4, 0);
-  moe_prefetch_grouped(scores_d, E, top_k, H, I, gu, dn, gt_gu, gt_dn, nullptr, -1, 0, 0);
+  moe_prefetch_grouped(scores_d, E, top_k, H, I, gu, dn, gt_gu, gt_dn, nullptr, 15, 0, 0);
   const bool ok = cudaDeviceSynchronize() == cudaSuccess;
   std::printf("  %-4s moe_prefetch_grouped mixed VRAM/host + resident mask\n", ok ? "ok" : "FAIL");
   if (!ok) ++g_fail;
