@@ -28,6 +28,7 @@
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
+#include "backends/cuda/kernels/norm.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
@@ -733,19 +734,22 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-// k_moe_route's and k_moe_route_512's choice for one row of 129 to 256 experts, lane l holding experts l, l + 32, ...,
-// l + 224 (every lane of the warp calls it): softmax's sum as their 128 threads take it (thread t expert t and, where
-// E reaches it, t + 128: warp trees over (e, e + 128), then (w0 + w2) + (w1 + w3)), the same sigmoid, selection
-// scores, logit bias and tie-breaking (score_better), each rank chosen best first, weights summed in rank order.
-__device__ __forceinline__ void route_warp8(const float (&logit)[8], int E, const float* logit_bias, const float* bias,
-                                            int top_k, int gating_sigmoid, int norm_weights, float norm_eps,
-                                            float route_scale, int* out_i, float* out_w) {
+// k_moe_route's and k_moe_route_512's choice for one row of up to 32 J experts (J = 8: 129 to 256; J = 16: 257 to
+// 512), lane l holding experts l + 32 j, j < J (every lane of the warp calls it): softmax's sum as their 128 threads
+// take it (thread 32 w + l its experts 32 w + l + 128 m in order, which here are lane l's j = w + 4 m; a warp tree over
+// each w, then (w0 + w2) + (w1 + w3)), the same sigmoid, selection scores, logit bias and tie-breaking (score_better),
+// each rank chosen best first, weights summed in rank order.
+template <int J>
+__device__ __forceinline__ void route_warp_lanes(const float (&logit)[J], int E, const float* logit_bias,
+                                                 const float* bias, int top_k, int gating_sigmoid, int norm_weights,
+                                                 float norm_eps, float route_scale, int* out_i, float* out_w) {
+  static_assert(J % 4 == 0 && J <= 32, "route_warp_lanes: 4 to 32 experts a lane, a multiple of 4");
   constexpr int kNone = 0x7fffffff;
   const int lane = threadIdx.x & 31;
-  float prob[8], sel[8];
+  float prob[J], sel[J];
   if (gating_sigmoid) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < J; ++j) {
       const int e = lane + 32 * j;
       if (e < E) {
         const float lg = logit_bias ? logit[j] + logit_bias[e] : logit[j];
@@ -758,30 +762,38 @@ __device__ __forceinline__ void route_warp8(const float (&logit)[8], int E, cons
       }
     }
   } else {
-    float raw[8];
+    float raw[J];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < J; ++j) {
       const int e = lane + 32 * j;
       raw[j] = e < E ? (logit_bias ? logit[j] + logit_bias[e] : logit[j]) : -INFINITY;
     }
     float mx = -INFINITY;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) mx = fmaxf(mx, raw[j]);
+    for (int j = 0; j < J; ++j) mx = fmaxf(mx, raw[j]);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    float ex[8];
+    float ex[J];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < J; ++j) {
       const int e = lane + 32 * j;
       ex[j] = e < E ? expf(raw[j] - mx) : 0.f;
     }
-    const float s0 = warp_sum(ex[0] + ex[4]);
-    const float s1 = warp_sum(ex[1] + ex[5]);
-    const float s2 = warp_sum(ex[2] + ex[6]);
-    const float s3 = warp_sum(ex[3] + ex[7]);
+    // k_moe_route_512's thread 32 w + lane: its experts e, e + 128, ... summed in order (the zeros past E add nothing)
+    float part[4];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      part[w] = ex[w];
+#pragma unroll
+      for (int m = 1; m < J / 4; ++m) part[w] += ex[w + 4 * m];
+    }
+    const float s0 = warp_sum(part[0]);
+    const float s1 = warp_sum(part[1]);
+    const float s2 = warp_sum(part[2]);
+    const float s3 = warp_sum(part[3]);
     const float inv_z = 1.f / ((s0 + s2) + (s1 + s3));
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < J; ++j) {
       const int e = lane + 32 * j;
       if (e < E) {
         const float p = ex[j] * inv_z;
@@ -800,7 +812,7 @@ __device__ __forceinline__ void route_warp8(const float (&logit)[8], int E, cons
     float bv = 0.f;
     int bi = kNone;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < J; ++j) {
       const int e = lane + 32 * j;
       if (e < E && !((taken >> j) & 1u) && (bi == kNone || score_better(sel[j], e, bv, bi))) bv = sel[j], bi = e;
     }
@@ -813,7 +825,7 @@ __device__ __forceinline__ void route_warp8(const float (&logit)[8], int E, cons
     const int jb = bi >> 5;
     float pk = prob[0];
 #pragma unroll
-    for (int j = 1; j < 8; ++j) pk = (jb == j) ? prob[j] : pk;
+    for (int j = 1; j < J; ++j) pk = (jb == j) ? prob[j] : pk;
     const float wk = __shfl_sync(0xffffffffu, pk, bi & 31);
     if (lane == (bi & 31)) taken |= 1u << jb;
     sum_w += wk;
@@ -826,56 +838,79 @@ __device__ __forceinline__ void route_warp8(const float (&logit)[8], int E, cons
   }
 }
 
-// A prefill pass's router of 129 to 256 experts (bf16 weights), through the bf16 tensor cores and its routing in the
+// A prefill pass's router of 129 to 512 experts (bf16 weights), through the bf16 tensor cores and its routing in the
 // same launch: the logits as rows_to_bf16 then k_gemm_tc's bf16 MMA would sum them (x rounded once to bf16, two stages
 // of K by cp.async for W and a float4 conversion for x, each stage swizzled so ldmatrix's eight rows hit eight bank
-// groups), then the same memory holds the rows x 256 logits and a warp a row routes as k_moe_route_512 does.  Passes
-// of 512 rows or more with K % 64 == 0 take the 64-row block (64 k values a stage, 512 threads: 4 x 4 warps of 16 rows
-// x 64 experts, 81,920 B shared memory, one block an SM: half the blocks and half the k steps, so half the L2 reads of
-// W and half the barriers a block); shorter passes or K % 64 != 0 take the 32-row block (32 k values a stage, 256
-// threads: two blocks an SM, 36,864 B shared memory).  Both sum the same MMA sequence, the same bits.
+// groups), then the same memory holds the rows x E_MAX logits and a warp a row routes as k_moe_route_512 does.  For
+// up to 256 experts, passes of 512 rows or more with K % 64 == 0 take the 64-row block (64 k values a stage, 512
+// threads: 4 x 4 warps of 16 rows x 64 experts, 81,920 B shared memory, one block an SM: half the blocks and half the
+// k steps, so half the L2 reads of W and half the barriers a block); shorter passes or K % 64 != 0 take the 32-row
+// block of E_MAX = 256 (32 k values a stage, 256 threads: 2 x 4 warps, two blocks an SM, 36,864 B shared memory).
+// 257 to 512 experts take the 32-row block of E_MAX = 512 (512 threads: 2 x 8 warps of the same 16 rows x 64 experts,
+// 69,632 B shared memory, one block an SM).  All sum the same MMA sequence for each logit, the same bits.
 constexpr int kRoute256Rows = 32, kRoute256Experts = 256, kRoute256BK = 32, kRoute256Stages = 2;
-constexpr int kRoute256LogitLd = 260;  // padded from 256: the float2 stores of the accumulator scatter spread over banks
-struct Route256Stage {
+constexpr int kRoute512Experts = 512;
+template <int E_MAX>
+struct RoutePassStage {
   bf16 x[kRoute256Rows][kRoute256BK];
-  bf16 w[kRoute256Experts][kRoute256BK];
+  bf16 w[E_MAX][kRoute256BK];
 };
-constexpr size_t kRoute256StageBytes = sizeof(Route256Stage);
-constexpr size_t kRoute256LogitsBytes = size_t(kRoute256Rows) * kRoute256LogitLd * sizeof(float);
-constexpr size_t kRoute256SmemBytes = std::max(kRoute256StageBytes * kRoute256Stages, kRoute256LogitsBytes);
+// the logits' row stride: padded from E_MAX so the float2 stores of the accumulator scatter spread over banks (the
+// kernel's and the host's shared memory sizes both read it)
+template <int E_MAX>
+__host__ __device__ constexpr int route_pass_logit_ld() {
+  return E_MAX + 4;
+}
+// host only (std::max): the namespace's kRoute256SmemBytes / kRoute512SmemBytes
+template <int E_MAX>
+constexpr size_t route_pass_smem_bytes() {
+  return std::max(sizeof(RoutePassStage<E_MAX>) * kRoute256Stages,
+                  size_t(kRoute256Rows) * route_pass_logit_ld<E_MAX>() * sizeof(float));
+}
+constexpr size_t kRoute256SmemBytes = route_pass_smem_bytes<kRoute256Experts>();
+constexpr size_t kRoute512SmemBytes = route_pass_smem_bytes<kRoute512Experts>();
 static_assert(kRoute256SmemBytes == 36864 && kRoute256SmemBytes <= 48 * 1024, "route256 shared memory");
+static_assert(kRoute512SmemBytes == 69632, "route512 shared memory: past 48 KB, opted in");
 // The 16-byte chunk c of a 32-bf16 row r lives at chunk c ^ ((r >> 1) & 3): the eight rows an ldmatrix phase reads
 // land in eight different bank groups.
 __device__ __forceinline__ int route256_swz(int r, int c) {
   return ((((c >> 3) ^ ((r >> 1) & 3)) & 3) << 3) | (c & 7);
 }
-__global__ void __launch_bounds__(256, 2)
-    k_moe_route_pass256(const float* x, int ldx, const bf16* __restrict__ W, int E, int K, int rows,
-                        const float* __restrict__ logit_bias, const float* __restrict__ bias, int top_k,
-                        int gating_sigmoid, int norm_weights, float norm_eps, float route_scale,
-                        int* __restrict__ idx_out, float* __restrict__ w_out) {
+// E_MAX threads (E_MAX / 32 warps: 2 x E_MAX / 64, 16 rows x 64 experts a warp): 256 two blocks an SM, 512 one.
+template <int E_MAX>
+__global__ void __launch_bounds__(E_MAX, 512 / E_MAX)
+    k_moe_route_pass(const float* x, int ldx, const bf16* __restrict__ W, int E, int K, int rows,
+                     const float* __restrict__ logit_bias, const float* __restrict__ bias, int top_k,
+                     int gating_sigmoid, int norm_weights, float norm_eps, float route_scale,
+                     int* __restrict__ idx_out, float* __restrict__ w_out) {
+  static_assert(E_MAX == kRoute256Experts || E_MAX == kRoute512Experts, "route pass: 256 or 512 experts");
+  using Stage = RoutePassStage<E_MAX>;
+  constexpr size_t kStageBytes = sizeof(Stage);
+  constexpr int kThreads = E_MAX, kWarpsN = E_MAX / 64, kLogitLd = route_pass_logit_ld<E_MAX>();
   pdl_trigger();
-  __shared__ __align__(16) unsigned char sm_raw[kRoute256SmemBytes];
+  extern __shared__ __align__(16) unsigned char sm_raw[];  // [2] stages, then the 32 x E_MAX logits
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const int wm = warp >> 2, wn = warp & 3;  // 2 x 4 warps: 16 rows x 64 experts a warp
+  const int wm = warp / kWarpsN, wn = warp % kWarpsN;  // 2 x kWarpsN warps: 16 rows x 64 experts a warp
   const int r0 = int(blockIdx.x) * kRoute256Rows;
   const int ktiles = K / kRoute256BK;
   auto stage_load = [&](int s, int kt) {
-    Route256Stage& st = *reinterpret_cast<Route256Stage*>(sm_raw + size_t(s) * kRoute256StageBytes);
+    Stage& st = *reinterpret_cast<Stage*>(sm_raw + size_t(s) * kStageBytes);
     const int k0 = kt * kRoute256BK;
-    const int wc = tid & 3, wr = tid >> 2;  // 4 16-byte chunks of each of 64 weight rows a pass
+    const int wc = tid & 3, wr = tid >> 2;  // 4 16-byte chunks of each of kThreads / 4 weight rows a pass
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const int e = wr + 64 * j;
+      const int e = wr + (kThreads / 4) * j;
       const bool ok = e < E;
       cp_async16(&st.w[e][route256_swz(e, wc << 3)], W + size_t(ok ? e : 0) * K + k0 + (wc << 3), ok);
     }
-    const int xr = tid >> 3, xp = tid & 7, xc = xp >> 1, xh = xp & 1;  // one float4 of 32 rows x 8 a thread
-    const bool okx = r0 + xr < rows;
-    const float4 xv = okx ? *reinterpret_cast<const float4*>(x + size_t(okx ? r0 + xr : r0) * ldx + k0 + 4 * xp)
-                          : make_float4(0.f, 0.f, 0.f, 0.f);
-    const int xoff = ((xc ^ ((xr >> 1) & 3)) << 3) | (xh << 2);
-    *reinterpret_cast<uint2*>(&st.x[xr][xoff]) = make_uint2(pack_bf16(xv.x, xv.y), pack_bf16(xv.z, xv.w));
+    if (kThreads == 256 || tid < 256) {  // one float4 of 32 rows x 8 a thread of the first 256
+      const int xr = tid >> 3, xp = tid & 7, xc = xp >> 1, xh = xp & 1;
+      const bool okx = r0 + xr < rows;
+      const float4 xv = okx ? *reinterpret_cast<const float4*>(x + size_t(okx ? r0 + xr : r0) * ldx + k0 + 4 * xp)
+                            : make_float4(0.f, 0.f, 0.f, 0.f);
+      const int xoff = ((xc ^ ((xr >> 1) & 3)) << 3) | (xh << 2);
+      *reinterpret_cast<uint2*>(&st.x[xr][xoff]) = make_uint2(pack_bf16(xv.x, xv.y), pack_bf16(xv.z, xv.w));
+    }
     cp_async_commit();
   };
   pdl_wait();
@@ -890,7 +925,7 @@ __global__ void __launch_bounds__(256, 2)
     cp_async_wait<0>();
     __syncthreads();  // this stage landed; the previous stage's buffer was read by every warp
     if (kt + 1 < ktiles) stage_load((kt + 1) & 1, kt + 1);
-    const Route256Stage& st = *reinterpret_cast<const Route256Stage*>(sm_raw + size_t(kt & 1) * kRoute256StageBytes);
+    const Stage& st = *reinterpret_cast<const Stage*>(sm_raw + size_t(kt & 1) * kStageBytes);
     const int m0 = wm * 16, n0 = wn * 64;
 #pragma unroll
     for (int ks = 0; ks < kRoute256BK; ks += 16) {
@@ -912,7 +947,7 @@ __global__ void __launch_bounds__(256, 2)
   }
   cp_async_wait<0>();
   __syncthreads();  // all stage reads done before the same shared memory holds the logits
-  float (*logits)[kRoute256LogitLd] = reinterpret_cast<float (*)[kRoute256LogitLd]>(sm_raw);
+  float (*logits)[kLogitLd] = reinterpret_cast<float (*)[kLogitLd]>(sm_raw);
 #pragma unroll
   for (int ni = 0; ni < 8; ++ni) {
     const int cc = wn * 64 + ni * 8 + 2 * t;
@@ -921,13 +956,14 @@ __global__ void __launch_bounds__(256, 2)
     *reinterpret_cast<float2*>(&logits[rr + 8][cc]) = make_float2(acc[ni][2], acc[ni][3]);
   }
   __syncthreads();
-  for (int rr = warp; rr < kRoute256Rows && r0 + rr < rows; rr += 8) {
-    float lg[8];
+  constexpr int kJ = E_MAX / 32;  // the experts a lane routes
+  for (int rr = warp; rr < kRoute256Rows && r0 + rr < rows; rr += kThreads / 32) {
+    float lg[kJ];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) lg[j] = logits[rr][lane + 32 * j];
+    for (int j = 0; j < kJ; ++j) lg[j] = logits[rr][lane + 32 * j];
     const size_t at = size_t(r0 + rr) * top_k;
-    route_warp8(lg, E, logit_bias, bias, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out + at,
-                w_out + at);
+    route_warp_lanes<kJ>(lg, E, logit_bias, bias, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale,
+                         idx_out + at, w_out + at);
   }
 }
 
@@ -1047,8 +1083,8 @@ __global__ void __launch_bounds__(512, 1)
 #pragma unroll
     for (int j = 0; j < 8; ++j) lg[j] = logits[rr][lane + 32 * j];
     const size_t at = size_t(r0 + rr) * top_k;
-    route_warp8(lg, E, logit_bias, bias, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out + at,
-                w_out + at);
+    route_warp_lanes<8>(lg, E, logit_bias, bias, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale,
+                        idx_out + at, w_out + at);
   }
 }
 
@@ -3396,21 +3432,31 @@ __device__ __forceinline__ void l2_prefetch_bulk(const void* p, uint32_t bytes) 
 #endif
 }
 
-// L2 warm-up of small weights a later latency-bound kernel reads (l2_warm): thread t of the grid asks for the
-// t-th 16 KB piece of the ranges laid end to end.
-__global__ void k_l2_warm(L2Ranges r) {
+// L2 warm-up of weights a later kernel reads (l2_warm): the ranges laid end to end in pieces of 16 KB, whole 16
+// bytes of a piece from a 16-byte boundary (what the instruction takes; the few bytes left come with the launch that
+// reads them).  A grid of a thread a piece: thread t of the grid asks for the t-th.  A grid of fewer blocks (spread,
+// l2_warm's blocks): block b's thread j asks for pieces b + blocks j, and on by the grid's threads.  A block's
+// requests reach L2 one after another, so there the blocks set the rate the bytes are asked at: at the bus's rate L2
+// brings them all, at several times it only part of them.
+__global__ void k_l2_warm(L2Ranges r, bool spread) {
   constexpr size_t kPiece = 16384;
-  size_t t = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  for (int i = 0; i < r.count; ++i) {
-    const size_t pieces = (r.n[i] + kPiece - 1) / kPiece;
-    if (t < pieces) {
-      const size_t off = t * kPiece;
-      const uint32_t n = uint32_t(min(kPiece, r.n[i] - off)) & ~15u;
-      const uint8_t* a = static_cast<const uint8_t*>(r.p[i]) + off;
-      if (n && (reinterpret_cast<uintptr_t>(a) & 15u) == 0) l2_prefetch_bulk(a, n);
-      return;
+  size_t total = 0;
+  for (int i = 0; i < r.count; ++i) total += (r.n[i] + kPiece - 1) / kPiece;
+  const size_t blocks = gridDim.x, threads = blocks * blockDim.x;
+  const size_t first = spread ? blockIdx.x + blocks * threadIdx.x : size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (size_t p = first; p < total; p += threads) {
+    size_t t = p;
+    for (int i = 0; i < r.count; ++i) {
+      const size_t pieces = (r.n[i] + kPiece - 1) / kPiece;
+      if (t < pieces) {
+        const size_t off = t * kPiece;
+        const uint32_t n = uint32_t(min(kPiece, r.n[i] - off)) & ~15u;
+        const uint8_t* a = static_cast<const uint8_t*>(r.p[i]) + off;
+        if (n && (reinterpret_cast<uintptr_t>(a) & 15u) == 0) l2_prefetch_bulk(a, n);
+        break;
+      }
+      t -= pieces;
     }
-    t -= pieces;
   }
 }
 
@@ -3520,47 +3566,45 @@ void moe_guess_scores(const float* x, const float* norm_w, float norm_offset, co
                                                            int(gating_sigmoid), E, H, scores);
 }
 
+// Of the n best-scored experts (0 or less: all top_k), the planes of `all` (gate|up codes, their scales, down codes,
+// their scales) that the bits of `planes` name.  The planes asked for, first in the grid: no block for one left out.
+static void prefetch_planes(const float* scores, int E, int top_k, const uint8_t* resident, int planes, int n,
+                            const PrefetchPlane (&all)[4], cudaStream_t st) {
+  PrefetchPlane p[4] = {};
+  int np = 0;
+  for (int q = 0; q < 4; ++q)
+    if (planes & (1 << q)) p[np++] = all[q];
+  const int k = n > 0 ? std::min(n, top_k) : top_k;
+  k_moe_prefetch_wide<<<dim3(k, np), 256, 0, st>>>(scores, E, resident, p[0], p[1], p[2], p[3]);
+}
+
 void moe_prefetch(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up, const ExpertMat& down,
-                  int planes, int guess_k, cudaStream_t st) {
-  if (!sm90_or_newer() || !planes || !scores || E < 1 || E > 256 || top_k < 1 || top_k > std::min(E, kRouteTop) ||
-      gate_up.packed() || down.packed()) return;
+                  int planes, int n, cudaStream_t st) {
+  if (!sm90_or_newer() || !(planes & 15) || !scores || E < 1 || E > 256 || top_k < 1 ||
+      top_k > std::min(E, kRouteTop) || gate_up.packed() || down.packed())
+    return;
   const size_t gu_n = size_t(gate_up.N), dn_n = size_t(down.N);
-  const int mask = planes < 0 ? 15 : planes;
-  const PrefetchPlane none{};
-  // For multi-row rounds (planes < 0) prefetch all top_k experts across all 4 planes with wide CTAs;
-  // for single-row guesses (planes > 0) keep the best-scored guess_k experts (default 4).
-  const int k = planes < 0 ? top_k : (guess_k > 0 ? std::min(guess_k, top_k) : top_k);
-  k_moe_prefetch_wide<<<dim3(k, 4), 256, 0, st>>>(
-      scores, E, nullptr,
-      (mask & 1) ? PrefetchPlane{gate_up.q, nullptr, 0, gu_n * size_t(H) / 2, 0} : none,
-      (mask & 2) ? PrefetchPlane{gate_up.s, nullptr, 0, gu_n * size_t(H) / 16, 0} : none,
-      (mask & 4) ? PrefetchPlane{down.q, nullptr, 0, dn_n * size_t(I) / 2, 0} : none,
-      (mask & 8) ? PrefetchPlane{down.s, nullptr, 0, dn_n * size_t(I) / 16, 0} : none);
+  const PrefetchPlane all[4] = {{gate_up.q, nullptr, 0, gu_n * size_t(H) / 2, 0},
+                                {gate_up.s, nullptr, 0, gu_n * size_t(H) / 16, 0},
+                                {down.q, nullptr, 0, dn_n * size_t(I) / 2, 0},
+                                {down.s, nullptr, 0, dn_n * size_t(I) / 16, 0}};
+  prefetch_planes(scores, E, top_k, nullptr, planes, n, all, st);
 }
 
 void moe_prefetch_grouped(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up,
                           const ExpertMat& down, const ExpertGroupTable& gt_gu, const ExpertGroupTable& gt_dn,
-                          const uint8_t* resident, int planes, int guess_k, cudaStream_t st) {
-  if (!sm90_or_newer() || !planes || !scores || E < 1 || E > 256 || top_k < 1 || top_k > std::min(E, kRouteTop) ||
-      gate_up.packed() || down.packed() || !gt_gu.group_base || gt_gu.group_experts <= 0 || !gt_dn.group_base ||
-      gt_dn.group_experts <= 0)
+                          const uint8_t* resident, int planes, int n, cudaStream_t st) {
+  if (!sm90_or_newer() || !(planes & 15) || !scores || E < 1 || E > 256 || top_k < 1 ||
+      top_k > std::min(E, kRouteTop) || gate_up.packed() || down.packed() || !gt_gu.group_base ||
+      gt_gu.group_experts <= 0 || !gt_dn.group_base || gt_dn.group_experts <= 0)
     return;
   const size_t gu_n = size_t(gate_up.N), dn_n = size_t(down.N);
-  const int mask = planes < 0 ? 15 : planes;
-  const PrefetchPlane none{};
-  const int k = planes < 0 ? top_k : (guess_k > 0 ? std::min(guess_k, top_k) : top_k);
-  k_moe_prefetch_wide<<<dim3(k, 4), 256, 0, st>>>(
-      scores, E, resident,
-      (mask & 1) ? PrefetchPlane{nullptr, gt_gu.group_base, gt_gu.data_off, gu_n * size_t(H) / 2, gt_gu.group_experts}
-                 : none,
-      (mask & 2) ? PrefetchPlane{nullptr, gt_gu.group_base, gt_gu.scales_off, gu_n * size_t(H) / 16,
-                                 gt_gu.group_experts}
-                 : none,
-      (mask & 4) ? PrefetchPlane{nullptr, gt_dn.group_base, gt_dn.data_off, dn_n * size_t(I) / 2, gt_dn.group_experts}
-                 : none,
-      (mask & 8) ? PrefetchPlane{nullptr, gt_dn.group_base, gt_dn.scales_off, dn_n * size_t(I) / 16,
-                                 gt_dn.group_experts}
-                 : none);
+  const PrefetchPlane all[4] = {
+      {nullptr, gt_gu.group_base, gt_gu.data_off, gu_n * size_t(H) / 2, gt_gu.group_experts},
+      {nullptr, gt_gu.group_base, gt_gu.scales_off, gu_n * size_t(H) / 16, gt_gu.group_experts},
+      {nullptr, gt_dn.group_base, gt_dn.data_off, dn_n * size_t(I) / 2, gt_dn.group_experts},
+      {nullptr, gt_dn.group_base, gt_dn.scales_off, dn_n * size_t(I) / 16, gt_dn.group_experts}};
+  prefetch_planes(scores, E, top_k, resident, planes, n, all, st);
 }
 
 void moe_stage_q8(const float* x, int ldx, int K, int rows, const MoeScratch& sc, bool mins, cudaStream_t st) {
@@ -3576,12 +3620,29 @@ static void stage_q8_dependent(const float* x, int ldx, int K, int rows, const M
   else launch_dependent(k_moe_stage_q8<false>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
 }
 
-void l2_warm(const L2Ranges& r, cudaStream_t st) {
-  if (!sm90_or_newer()) return;
+bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks) {
+  if (!sm90_or_newer()) return false;
   size_t pieces = 0;
   for (int i = 0; i < r.count; ++i) pieces += (r.n[i] + 16383) / 16384;
-  if (!pieces) return;
-  k_l2_warm<<<unsigned((pieces + 127) / 128), 128, 0, st>>>(r);
+  if (!pieces) return false;
+  if (blocks > 0) k_l2_warm<<<unsigned(std::min(pieces, size_t(blocks))), 128, 0, st>>>(r, true);
+  else k_l2_warm<<<unsigned((pieces + 127) / 128), 128, 0, st>>>(r, false);
+  return true;
+}
+
+void L2Ranges::add(const BlockMat& W, int K) {
+  const BlockLayout lo = blocks_layout(W.dtype);
+  if (!W.data || lo.values <= 0 || K % lo.values) return;
+  const size_t blocks = size_t(W.rows) * size_t(K / lo.values);
+  add(W.data, blocks * size_t(lo.stride));
+  add(W.scales, blocks * size_t(lo.scales) * sizeof(uint16_t));
+}
+
+// The blocks: the GPU's tuning table's count unless option ahead_blocks says (ahead_blocks in
+// variants/sm120/tables/rtxpro6000.toml and rtx5090.toml say how each was measured).
+bool blocks_ahead(const L2Ranges& r, const Launch& L) {
+  const int blocks = opts(L).ahead_blocks;
+  return blocks > 0 && l2_warm(r, L.st, blocks);
 }
 
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
@@ -3729,9 +3790,16 @@ bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_expe
   return true;
 }
 
+// The 512-expert block's 69,632 B of shared memory, opted in once (every GPU with bf16 tensor cores holds it).
+static bool route_pass512_ready() {
+  static const bool ready = set_dynamic_smem(k_moe_route_pass<kRoute512Experts>, kRoute512SmemBytes);
+  return ready;
+}
+
 bool moe_route_pass256_takes(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
                              const Launch& L) {
-  return x && rows >= 256 && !L.round_rows && W.b16 && !W.f32 && n_experts >= 129 && n_experts <= 256 && top_k >= 1 &&
+  return x && rows >= 256 && !L.round_rows && W.b16 && !W.f32 && n_experts >= 129 &&
+         n_experts <= kRoute512Experts && (n_experts <= kRoute256Experts || route_pass512_ready()) && top_k >= 1 &&
          top_k <= std::min(n_experts, 32) && K > 0 && K % 32 == 0 && ldx % 4 == 0 &&
          reinterpret_cast<uintptr_t>(x) % 16 == 0 && reinterpret_cast<uintptr_t>(W.b16) % 16 == 0;
 }
@@ -3740,6 +3808,12 @@ bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, int n_e
                        const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps, float route_scale,
                        int* idx_out, float* w_out, const Launch& L, const float* logit_bias) {
   if (!moe_route_pass256_takes(x, ldx, W, rows, n_experts, K, top_k, L)) return false;
+  if (n_experts > kRoute256Experts) {
+    launch_dependent_smem(k_moe_route_pass<kRoute512Experts>, dim3(ceil_div(rows, kRoute256Rows)),
+                          dim3(kRoute512Experts), kRoute512SmemBytes, L, x, ldx, W.b16, n_experts, K, rows, logit_bias,
+                          bias, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
+    return true;
+  }
   if (rows >= 512 && K % 64 == 0) {
     static const bool ready = set_dynamic_smem(k_moe_route_pass256_x64, kRoute256x64SmemBytes);
     if (ready) {
@@ -3749,9 +3823,9 @@ bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, int n_e
       return true;
     }
   }
-  launch_dependent(k_moe_route_pass256, dim3(ceil_div(rows, kRoute256Rows)), dim3(256), L, x, ldx, W.b16, n_experts, K,
-                   rows, logit_bias, bias, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale,
-                   idx_out, w_out);
+  launch_dependent_smem(k_moe_route_pass<kRoute256Experts>, dim3(ceil_div(rows, kRoute256Rows)),
+                        dim3(kRoute256Experts), kRoute256SmemBytes, L, x, ldx, W.b16, n_experts, K, rows, logit_bias,
+                        bias, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
   return true;
 }
 
@@ -4446,9 +4520,10 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
   if (bias && (dispatch.defer_reduce || first >= 0))
     throw std::logic_error("moe_down: down biases on an expert bank");
   cudaStream_t st = L.st;
-  // a pass's weighted sum of a chunk of rc rows from r0, with the next block's norm where it is asked for
-  const bool sum_norm = then.w && !dispatch.defer_reduce && rows > FLYX_MAX_ROWS && H % 32 == 0 && H <= 5120 &&
-                        top_k <= 8 && ld_out % 4 == 0 && reinterpret_cast<uintptr_t>(out) % 16 == 0 &&
+  // a pass's weighted sum of a chunk of rc rows from r0, with the next block's norm where it is asked for: rows up to
+  // moe_weighted_sum_norm's widest (k_rmsnorm's register cache, kNormCache * 512 = 8192), any top_k
+  const bool sum_norm = then.w && !dispatch.defer_reduce && rows > FLYX_MAX_ROWS && H % 32 == 0 &&
+                        H <= kNormCache * 512 && ld_out % 4 == 0 && reinterpret_cast<uintptr_t>(out) % 16 == 0 &&
                         reinterpret_cast<uintptr_t>(bias) % 16 == 0;
   auto weighted_sum = [&](int r0, int rc, const int* ec) {
     if (sum_norm)

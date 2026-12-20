@@ -181,6 +181,39 @@ void test_pageable_ws_lock_budget() {
     check(pageable_ws_lock_budget(6 * kGiB, pm, 2 * kGiB) == 6 * kGiB,
           "ample free RAM permits locking full pageable slab");
   }
+  // The reserve for Windows and WDDM: an eighth of the RAM from 16 to 64 GiB (as before), held at 8 GiB above that:
+  // a 512 GiB workstation keeps 8 GiB (not 64) and locks the rest it has free.
+  {
+    using flyx::cuda::os_memory_reserve;
+    check(os_memory_reserve(8 * kGiB) == 2 * kGiB && os_memory_reserve(16 * kGiB) == 2 * kGiB,
+          "os_memory_reserve: at least 2 GiB (16 GiB and smaller hosts)");
+    check(os_memory_reserve(32 * kGiB) == 4 * kGiB && os_memory_reserve(64 * kGiB) == 8 * kGiB,
+          "os_memory_reserve: an eighth of 32 and 64 GiB, as before");
+    check(os_memory_reserve(128 * kGiB) == 8 * kGiB && os_memory_reserve(512 * kGiB) == 8 * kGiB,
+          "os_memory_reserve: at most 8 GiB (128 and 512 GiB hosts)");
+    const struct {
+      size_t total, reserve;
+    } hosts[] = {{16 * kGiB, 2 * kGiB}, {32 * kGiB, 4 * kGiB}, {64 * kGiB, 8 * kGiB}, {512 * kGiB, 8 * kGiB}};
+    for (const auto& h : hosts) {
+      ProcessMemorySample pm{};
+      pm.total_phys_bytes = h.total;
+      pm.avail_phys_bytes = h.total / 2;
+      const size_t headroom = h.reserve + 512 * kMiB;
+      check(pageable_ws_lock_budget(h.total, pm, 0) == h.total / 2 - headroom,
+            "budget leaves the reserve and 512 MiB of the free RAM (" + std::to_string(h.total / kGiB) + " GiB)");
+      pm.avail_phys_bytes = headroom;
+      check(pageable_ws_lock_budget(h.total, pm, 0) == 0,
+            "budget 0 at the reserve's boundary (" + std::to_string(h.total / kGiB) + " GiB)");
+    }
+    ProcessMemorySample big{};
+    big.total_phys_bytes = 512 * kGiB;
+    big.avail_phys_bytes = 330 * kGiB;
+    check(pageable_ws_lock_budget(300 * kGiB, big, 20 * kGiB) == 300 * kGiB,
+          "512 GiB host: a 300 GiB slab locks whole beside 20 GiB of pinned demand (64.5 GiB withheld: 245.5 GiB)");
+    big.avail_phys_bytes = 320 * kGiB;
+    check(pageable_ws_lock_budget(300 * kGiB, big, 20 * kGiB) == 320 * kGiB - 20 * kGiB - 8 * kGiB - 512 * kMiB,
+          "512 GiB host: 8.5 GiB withheld beside the pinned demand");
+  }
   // Zero pageable or zero avail_phys always returns 0.
   {
     ProcessMemorySample pm{};

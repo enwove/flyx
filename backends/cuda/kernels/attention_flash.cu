@@ -593,7 +593,7 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
 }
 
 
-// Head dim 512 (Gemma 4's global layers), binary16 caches, no sliding window.  A row's 512 output floats do not fit
+// Head dim 512 (Gemma 4's global layers), binary16 caches.  A row's 512 output floats do not fit
 // one warp's registers beside its queries, so each 16 rows take two warps, one half of the head's dims each: a warp
 // holds its rows' q over its half (A fragments) and its half of the output, scores a tile of 16 keys over its half,
 // adds its partner's partial scores (shared memory; a + b = b + a, so both warps hold the same scores and run the same
@@ -601,7 +601,10 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
 // 16 (w / 2), half w % 2); key/value tiles double-buffered (cp.async), one barrier a tile for the block and one for
 // each pair.  When no row of a warp gets a larger maximum, o is not rescaled (alpha = 1 exactly: the same bits).
 // Tiles sit on absolute key positions as in k_flash_prefill: a row's result whatever row its pass starts at, and a
-// tile with none of a row's keys leaves its state as it was.
+// tile with none of a row's keys leaves its state as it was.  A sliding window (FlashWindow::sliding, its ring's slots
+// a position each in turn: no first positions kept for good, attention_flash_takes) as k_flash_prefill's: the tiles
+// from the one that holds the block's first row's first key, the keys before a row's window masked, and a pair's
+// tiles that all of its rows have left behind passed over, so a row sees the same tiles whichever pass holds it.
 constexpr int kF512Keys = 16, kF512LD = 512 + 8, kF512XLD = kF512Keys + 8;  // (the scores' rows: no bank conflicts)
 constexpr size_t kF512Tile = size_t(kF512Keys) * kF512LD * sizeof(kv16);
 constexpr size_t kF512Smem = 4 * kF512Tile + size_t(8) * 16 * kF512XLD * sizeof(float);  // K, V twice; the scores
@@ -635,7 +638,10 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
   for (int ks = 0; ks < QS; ++ks) ldmatrix_x4(qa[ks], &Qs[wrow0 - r0 + (lane & 15)][hf * HALF + ks * 16 + (lane >> 4) * 8]);
   __syncthreads();  // the queries' bytes become the tiles'
   const int last_row = min(rows, r0 + 64) - 1;
-  const int kwin = min(base + last_row + 1, win.k_hi), kfirst = win.k_lo;  // the window's keys the block needs
+  const int kwin = min(base + last_row + 1, win.k_hi);  // the window's keys the block needs: [kfirst, kwin)
+  // a sliding window: from the tile of KT keys (counted from position 0) that holds the block's first row's first key,
+  // as k_flash_prefill (the keys before a row's window, in the ring or not, are written: finite, and masked)
+  const int kfirst = win.sliding ? max(win.k_lo, max(0, base + r0 + 1 - win.sliding) / KT * KT) : win.k_lo;
   const float sl2 = scale * 1.4426950408889634f;
   float o[NT][4];
 #pragma unroll
@@ -648,7 +654,8 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
     for (int i = tid; i < KT * HD / 8; i += 256) {
       const int r = i / (HD / 8), c = 8 * (i % (HD / 8)), pos = k0 + r;
       const bool ok = pos < kwin;
-      const size_t at = (size_t(ok ? (win.ring ? pos % win.ring : pos) : kfirst) * nkv + kvh) * HD + c;
+      const int key = ok ? pos : kfirst;  // a key the cache holds (none read past kwin: zeros)
+      const size_t at = (size_t(win.ring ? key % win.ring : key) * nkv + kvh) * HD + c;
       cp_async16(&Ks[buf][r][c], Kc + at, ok);
       cp_async16(&Vs[buf][r][c], Vc + at, ok);
     }
@@ -660,6 +667,7 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
     __syncthreads();  // tile k0 is in buf; every warp is done with the other buffer and with its partner's scores
     if (k0 + KT < kwin) load(k0 + KT, buf ^ 1);
     if (wrow0 >= rows || base + wrow0 + 15 < k0) continue;  // all of the pair's rows precede the tile
+    if (win.sliding && k0 + KT <= base + wrow0 + 1 - win.sliding) continue;  // or have all left it behind
     float s[2][4], s2[2][4];  // even and odd k-steps: two chains of MMAs a key column
 #pragma unroll
     for (int j = 0; j < 2; ++j)
@@ -703,7 +711,7 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
         for (int e = 0; e < 2; ++e) {
           const int key = k0 + j * 8 + 2 * t + e;
           float& v = s[j][2 * half + e];
-          v = (row < rows && key <= qpos) ? v * sl2 : -INFINITY;
+          v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? v * sl2 : -INFINITY;
           mx = fmaxf(mx, v);
         }
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
@@ -1493,8 +1501,8 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
     FLYX_FLASH(64)
     FLYX_FLASH(128)
     FLYX_FLASH(256)
-    case 512: {  // Gemma 4's global layers: binary16 caches, no sliding window
-      if (kv.fp8() || win.sliding) return false;
+    case 512: {  // Gemma 4's global layers (binary16 caches), and a sliding window of that head dim
+      if (kv.fp8()) return false;
       static const bool attr = set_dynamic_smem(k_flash_prefill512, kF512Smem);
       (void)attr;
       k_flash_prefill512<<<dim3(nh, ceil_div(rows, 64)), 256, kF512Smem, st>>>(q, kv, nh, nkv, rows, scale, P,

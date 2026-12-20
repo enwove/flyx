@@ -2024,7 +2024,7 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
   pdl_trigger();
   constexpr int DPL = HD / 32, NW = kDeltaWarps;
   constexpr uint32_t FULL = 0xffffffffu;
-  const bool compact = (HD == 256 && kv.bits == 3 && kv.words == 24);
+  const bool compact = kv.compact(HD);
   // Transposed [G][DPL][33] eliminates 8-way bank conflicts; unioning Q/Qr with F/C halves SMEM (12.7 KB for HD=256, G=6).
   __shared__ union {
     struct {

@@ -9,6 +9,7 @@
 #include <limits>
 #include <numeric>
 
+#include "core/interfaces/hybrid_limits.h"
 #include "flyx/backend_abi.h"
 #include "flyx/cold_split.h"
 
@@ -512,7 +513,6 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
   // and misses the serial_hybrid_gpu_ms tax paid on c=0 visits).
   const bool cpu_eligible = force_cpu_compute || (allow_cpu_compute && cpu_cold_bit_exact_with_gpu);
   if (cpu_eligible && (cpu_cold_bytes_per_ms > kMinRate || force_cpu_compute)) {
-    constexpr int kMaxHybridCpuJobs = 8;  // kHybridMaxJobs in hybrid_mailbox.h
     const double lambda = expected_cold_experts;
     if (lambda > 0.0 && lambda < 12.0) {
       const double b1 = B / lambda;
@@ -528,7 +528,7 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
           if (c == 0) {
             exp_ms += prob * (hot + serial_hybrid_gpu_ms);
           } else {
-            const int k_cpu = std::min(c, kMaxHybridCpuJobs);
+            const int k_cpu = std::min(c, interfaces::kHybridMaxJobs);  // the most the backend's mailbox carries
             const int k_gpu = c - k_cpu;
             const double t_cpu_c =
                 price_host_compute_ms(uint64_t(std::ceil(double(k_cpu) * b1)), row_handoff_bytes, double(k_cpu) * f1);

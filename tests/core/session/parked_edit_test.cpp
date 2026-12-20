@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
     if (!cold_a.ok(&err)) throw std::runtime_error(err);
     const Reply want_a = ask(cold_a, pa, sampled);
     const int na = want_a.result.usage.prompt_tokens;
-    if (na < 256) throw std::runtime_error("test prompt A must exceed kSnapshotWorth");
+    if (na < 256) throw std::runtime_error("test prompt A must reach kSnapshotFloorTokens");
 
     {
       // Two sessions: C evicts LRU session A into SnapshotStore; returning A with changed sampling restores A's

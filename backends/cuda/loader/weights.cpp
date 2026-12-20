@@ -45,17 +45,22 @@ BlockMat block_mat(const uint8_t* data, const uint16_t* scales, int dtype, int r
 }
 
 // Whether drafts pick their candidates from a 1-bit copy of head h (draft_pick, draft_head=pick): a head of whole
-// groups of 128 values and kDraftPickFloats tokens or more, packed or at most 4096 wide.
+// groups of 128 values and kDraftPickFloats tokens or more, packed (GGML blocks or NVFP4 planes: any width) or at
+// most 4096 wide.
 bool want_sign_head(const HeadBlock& h, const BackendOptions& o) {
-  return !o.full_draft_head && (h.w || h.wb.data) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats &&
-         (h.wb.data || h.hidden <= 4096);
+  const bool packed = h.wb.data || h.wn.q;
+  return !o.full_draft_head && (h.w || packed) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats &&
+         (packed || h.hidden <= 4096);
 }
 
-// Compute a 1-bit SignHead for either a bf16 matrix (w) or a packed GGML BlockMat (wb) into pre-allocated dst_bits /
-// dst_scales (in device memory when to_device is true, else host memory via temporary GPU staging).
+// Compute a 1-bit SignHead for a bf16 matrix (w), a packed GGML BlockMat (wb) or NVFP4 planes (fp4: q, s, rs) into
+// pre-allocated dst_bits / dst_scales (in device memory when to_device is true, else host memory via temporary GPU
+// staging).  Packed rows are made float32 a run at a time (embed_blocks, embed_fp4) and signed from those values.
 bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N, int K, uint32_t* dst_bits,
-                          bf16* dst_scales, bool to_device, const char* what) {
-  if ((!w && !(wb && wb->data)) || N < kDraftPickFloats || K % 128 != 0 || !dst_bits || !dst_scales) return false;
+                          bf16* dst_scales, bool to_device, const char* what, const Lin* fp4) {
+  const bool fp4_rows = fp4 && fp4->q && fp4->s && fp4->rs;
+  if ((!w && !(wb && wb->data) && !fp4_rows) || N < kDraftPickFloats || K % 128 != 0 || !dst_bits || !dst_scales)
+    return false;
   const size_t tiled = size_t(N + 255) / 256 * 256;  // whole tiles of 256 rows
   const size_t bits_bytes = tiled * size_t(K) / 32 * sizeof(uint32_t);
   const size_t scales_bytes = tiled * size_t(K) / 64 * sizeof(bf16);
@@ -112,7 +117,8 @@ bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int
     CK(cudaMemcpyAsync(dids, ids.data(), sizeof(int) * size_t(N), cudaMemcpyHostToDevice, st));
     for (int n0 = 0; n0 < N; n0 += kRun) {
       const int n = std::min(kRun, N - n0);
-      embed_blocks(dids + n0, *wb, K, rows, n, st);
+      if (wb && wb->data) embed_blocks(dids + n0, *wb, K, rows, n, st);
+      else embed_fp4(dids + n0, fp4->q, fp4->s, fp4->rs, K, rows, n, st);
       make_sign_head_rows(rows, n0, n, K, &dev_out, st);
     }
   }

@@ -959,6 +959,16 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   a.w_sink = L.lin_f32(b.sink_proj);
   if (b.k_conv_proj >= 0) a.w_k_conv_proj = L.lin_f32(b.k_conv_proj);
   if (b.v_conv_proj >= 0) a.w_v_conv_proj = L.lin_f32(b.v_conv_proj);
+  {
+    std::vector<const Lin*> in = {&a.w_qgr, &a.w_sink, &a.w_k, &a.w_v};
+    if (b.k_conv_proj >= 0) in.push_back(&a.w_k_conv_proj);
+    if (b.v_conv_proj >= 0) in.push_back(&a.w_v_conv_proj);
+    a.in_group = a.stacked_qgr && (b.k_conv_proj >= 0) == (b.v_conv_proj >= 0) &&
+                 std::all_of(in.begin(), in.end(), [&](const Lin* w) {
+                   return w->blk.size() == 1 && w->blk[0].q8 && w->blk[0].dtype == a.w_qgr.blk[0].dtype;
+                 }) &&
+                 gemm_blocks_round_group_compiled(a.w_qgr.blk[0].dtype);
+  }
   a.rel_bias = L.vec(b.rel_bias);
   a.q_clip_w = L.vec(b.q_clip_w);
   a.rel_clip_w = L.vec(b.rel_clip_w);
@@ -1439,6 +1449,28 @@ bool head_reads(const flyx_model_desc& d, int table) {
   for (int i = 0; i < d.n_blocks; ++i)
     if (d.blocks[i].kind == FLYX_BLOCK_HEAD && d.blocks[i].head.w == table) return true;
   return false;
+}
+
+// Whether head block `block` keeps its weights as the NVFP4 planes the file holds (HeadBlock::wn), not a bf16 copy
+// 3.5 times their size: an untied head of ModelOpt or GGML NVFP4 rows of whole 64-value partitions (K % 64 == 0: the
+// 1..16-row GEMM gives every row count the same bits) that no clustered KV-shared MTP head is (its pick gathers bf16
+// rows: cluster_head_pick).
+bool native_fp4_head(const flyx_model_desc& d, int block) {
+  if (block < 0 || block >= d.n_blocks || d.blocks[block].kind != FLYX_BLOCK_HEAD) return false;
+  const int w = d.blocks[block].head.w;
+  if (w < 0 || w >= d.n_weights || !d.weights[w].t) return false;
+  const flyx_tensor_view& t = *d.weights[w].t;
+  if ((t.dtype != FLYX_DT_NVFP4 && t.dtype != FLYX_DT_GGML_NVFP4) || t.ndim != 2 || t.shape[1] <= 0 ||
+      t.shape[1] % 64 != 0)
+    return false;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_EMBED && b.embed.table == w) return false;  // tied: the embedding's table
+    if (b.kind == FLYX_BLOCK_KV_SHARED_MTP && b.kv_shared_mtp.head == block &&
+        (b.kv_shared_mtp.centroids >= 0 || b.kv_shared_mtp.n_centroids > 0))
+      return false;
+  }
+  return true;
 }
 
 // Where a table whose rows a pass gathers by token lives (an embedding's, Gemma 4's per-layer inputs'), with embed
@@ -1925,7 +1957,8 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
         h.softcap = b.head.softcap;
         h.logit_scale = b.head.logit_scale > 0.f ? b.head.logit_scale : 1.f;
-        if (const Lin w = shape_lin(d, o, {b.head.w}); !w.blk.empty()) h.wb = w.blk[0], h.wb.rows = h.vocab;
+        if (native_fp4_head(d, i)) h.wn = h.draft = shape_lin(d, o, {b.head.w});
+        else if (const Lin w = shape_lin(d, o, {b.head.w}); !w.blk.empty()) h.wb = w.blk[0], h.wb.rows = h.vocab;
         put_block(m, i, std::move(h));
         break;
       }
@@ -2371,6 +2404,11 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
         h.w = tied_embed_src->table;
         h.wb = tied_embed_src->blk;
         if (h.wb.data) h.wb.rows = h.vocab;
+      } else if (native_fp4_head(d, block_index)) {
+        // The planes as stored (rs the tensor's gain), every row of the file's (vocab_out reads the first); draft
+        // logits read them too (draft_logits: h.draft)
+        h.wn = L.lin(b.head.w);
+        h.draft = h.wn;
       } else if (L.packable(b.head.w)) {
         h.wb = L.pack(b.head.w);
         h.wb.rows = h.vocab;
@@ -2695,6 +2733,8 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
   } else if (auto* h = std::get_if<HeadBlock>(&blk)) {
     track(h->w);
     track_bmat(h->wb);
+    track_lin(h->wn);
+    track_lin(h->draft);
     track_norm(h->norm);
   } else if (auto* p = std::get_if<PleBlock>(&blk)) {
     track_lin(p->key);
@@ -3024,7 +3064,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
       }
     } else if (auto* h = std::get_if<HeadBlock>(&blk)) {
       if (b.head.norm.w >= 0) h->norm = fill_norm(b.head.norm);
-      if (!h->wb.data) h->w = sent_b;
+      if (!h->wb.data && !h->wn.q) h->w = sent_b;
     } else if (auto* a = std::get_if<AttnBlock>(&blk)) {
       const flyx_attn_block& x = b.attn;
       a->theta = x.theta;

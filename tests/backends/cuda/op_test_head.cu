@@ -164,6 +164,21 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     }
     std::printf("  %-4s %-48s\n", exact_same ? "ok" : "FAIL", "rough scores, exact_1row (2..5 rows): 1-row bits");
     g_fail += !exact_same;
+
+    // gemm_sign_rough_rows: a launch of one row gives it the bits it has among the five (bf16 activations, tensor
+    // cores), which are not those of gemm_sign_rough's launch of one row.
+    std::vector<uint32_t> many(size_t(rows) * V), alone(V);
+    gemm_sign_rough(dx, K, h, V, K, rough, V, rows, TL);
+    CK(cudaMemcpy(many.data(), rough, many.size() * 4, cudaMemcpyDeviceToHost));
+    bool one_same = true;
+    for (int r = 0; r < rows; ++r) {
+      gemm_sign_rough_rows(dx + size_t(r) * K, K, h, V, K, rough, V, 1, TL);
+      CK(cudaMemcpy(alone.data(), rough, alone.size() * 4, cudaMemcpyDeviceToHost));
+      one_same = one_same && std::equal(alone.begin(), alone.end(), many.begin() + size_t(r) * V);
+    }
+    one_same = one_same && !std::equal(alone.begin(), alone.end(), ref_bits.begin() + size_t(rows - 1) * V);
+    std::printf("  %-4s %-48s\n", one_same ? "ok" : "FAIL", "gemm_sign_rough_rows, one row: its bits among 5 rows");
+    g_fail += !one_same;
   }
   if (!pick) return;
   int* di = dev<int>(size_t(rows) * k);
@@ -518,7 +533,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       const size_t tiled = size_t(Ns + 255) / 256 * 256;
       SignHead sh{dev<uint32_t>(tiled * size_t(K_s) / 32), dev<bf16>(tiled * size_t(K_s) / 64)};
       make_sign_head(d_W, Ns, K_s, &sh, 0);
-      gemm_sign_rough_add(d_x, K_s, sh, d_b, Ns, K_s, d_y, Ns, TL);
+      gemm_sign_rough_add(d_x, K_s, sh, d_b, Ns, K_s, d_y, Ns, 1, TL);
       Vec got = down(d_y, Ns);
       float* d_ref = dev<float>(Ns);
       gemm_sign_rough(d_x, K_s, sh, Ns, K_s, d_ref, Ns, 1, TL);
@@ -526,6 +541,35 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       for (int n = 0; n < Ns; ++n)
         want[n] = double(float(init_y[n])) + ref_rough[n] + (with_bias ? double(float(b_s[n])) : 0.0);
       expect(tag, got, want, 2e-6);
+      {  // 2 to 7 rows in a launch (the rows of x and of the scores apart by more than their widths): each row the
+         // bits of a launch of its own, the scores past the launch's rows and between them untouched
+        constexpr int R = 7;
+        const int ldx = K_s + 32, ldy = Ns + 5;
+        const Vec xr = randv(size_t(R) * ldx, 0.9);
+        const std::vector<float> init = as_f32(randv(size_t(R) * ldy, 2.0));
+        float *d_xr = up(xr), *d_one = up_raw(init), *d_all = dev<float>(init.size());
+        for (int r = 0; r < R; ++r)
+          gemm_sign_rough_add(d_xr + size_t(r) * ldx, ldx, sh, d_b, Ns, K_s, d_one + size_t(r) * ldy, ldy, 1, TL);
+        CK(cudaDeviceSynchronize());
+        std::vector<uint32_t> one(init.size()), all(init.size()), was(init.size());
+        CK(cudaMemcpy(one.data(), d_one, one.size() * 4, cudaMemcpyDeviceToHost));
+        std::memcpy(was.data(), init.data(), was.size() * 4);
+        bool rows_same = true;
+        for (int mr : {2, 3, 4, 5, R}) {
+          CK(cudaMemcpy(d_all, init.data(), init.size() * 4, cudaMemcpyHostToDevice));
+          gemm_sign_rough_add(d_xr, ldx, sh, d_b, Ns, K_s, d_all, ldy, mr, TL);
+          CK(cudaDeviceSynchronize());
+          CK(cudaMemcpy(all.data(), d_all, all.size() * 4, cudaMemcpyDeviceToHost));
+          for (size_t i = 0; i < all.size(); ++i) {
+            const bool written = int(i / size_t(ldy)) < mr && int(i % size_t(ldy)) < Ns;
+            rows_same = rows_same && all[i] == (written ? one[i] : was[i]);
+          }
+        }
+        std::printf("  %-4s %-48s\n", rows_same ? "ok" : "FAIL",
+                    (std::string(tag) + ", 2..7 rows: 1-row bits").c_str());
+        g_fail += !rows_same;
+        for (float* f : {d_xr, d_one, d_all}) CK(cudaFree(f));
+      }
       CK(cudaFree(d_W));
       CK(cudaFree(d_x));
       CK(cudaFree(d_y));
@@ -536,6 +580,123 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     };
     test_sign_add(256, true, "gemm_sign_rough_add (K=256 + bias)");
     test_sign_add(512, false, "gemm_sign_rough_add (K=512 no bias)");
+    test_sign_add(1280, true, "gemm_sign_rough_add (K=1280 + bias)");  // several rows cut K into other tables
+
+    {  // draft_pick_topk_seqs: five sequences' rows in a launch, the table's first five (three greedy, two sampled;
+       // each its own position, parameters, confidence and margin): every row what draft_pick_topk gives it as a
+       // launch's one row, written at the sequence's step and nowhere else; a row past the table's entries refused
+      constexpr int S = 5, C = 97, at = 2, pos_add = 3;
+      seed("draft_pick_topk_seqs");
+      const int ld = kDraftPickFloats + 3;
+      std::vector<float> h_rows(size_t(S) * ld, 0.f);
+      for (int r = 0; r < S; ++r) {
+        float* row = h_rows.data() + size_t(r) * ld;
+        int* ci = reinterpret_cast<int*>(row);
+        const Vec v = randv(C, 1.5);
+        for (int c = 0; c < C; ++c) ci[c] = (c * 5 + 11 * r + 3) % 509, row[kDraftCandCap + c] = float(v[c]);
+        ci[2 * kDraftCandCap] = C;
+      }
+      float* d_all = up_raw(h_rows);
+      DSparkSeqs seqs{};
+      DevParams* dP[S];
+      DevGen* dG[S];
+      float *d_prob[S], *d_margin[S];
+      for (int r = 0; r < S; ++r) {
+        DevParams hp{};
+        hp.position = 40 + 13 * r;
+        DevGen hg{};
+        hg.temperature = r == 1 ? 0.8f : (r == 3 ? 1.2f : 0.f);
+        hg.top_p = r == 3 ? 0.9f : 1.f;
+        hg.top_k = r == 1 ? 20 : 0;
+        hg.seed = 7ULL + 31ULL * uint64_t(r);
+        dP[r] = dev<DevParams>(1);
+        dG[r] = dev<DevGen>(1);
+        CK(cudaMemcpy(dP[r], &hp, sizeof(hp), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dG[r], &hg, sizeof(hg), cudaMemcpyHostToDevice));
+        d_prob[r] = dev<float>(4);
+        d_margin[r] = dev<float>(4);
+        seqs.e[r] = DSparkSeq{dP[r], dG[r], nullptr, nullptr, nullptr, d_prob[r], d_margin[r]};
+      }
+      int *d_idx = dev<int>(S), *d_idx1 = dev<int>(1);
+      float *d_p1 = dev<float>(1), *d_m1 = dev<float>(1);
+      draft_pick_topk_seqs(d_all, ld, S, seqs, pos_add, at, d_idx, 0);
+      const auto got_idx = down_i(d_idx, S);
+      auto bits_of = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return u;
+      };
+      bool seqs_same = true;
+      for (int r = 0; r < S; ++r) {
+        float* d_one = up_raw(std::vector<float>(h_rows.begin() + size_t(r) * ld, h_rows.begin() + size_t(r + 1) * ld));
+        draft_pick_topk(d_one, ld, 1, 1, d_idx1, nullptr, 0, d_p1, d_m1, dP[r], pos_add, dG[r]);
+        const auto i1 = down_i(d_idx1, 1);
+        const auto pr = down_raw(d_prob[r], 4), mg = down_raw(d_margin[r], 4);
+        const auto p1 = down_raw(d_p1, 1), m1 = down_raw(d_m1, 1);
+        seqs_same = seqs_same && got_idx[size_t(r)] == i1[0] && bits_of(pr[at]) == bits_of(p1[0]) &&
+                    bits_of(mg[at]) == bits_of(m1[0]) && p1[0] > 0.f && pr[0] == 0.f && pr[1] == 0.f && pr[3] == 0.f &&
+                    mg[0] == 0.f && mg[1] == 0.f && mg[3] == 0.f;
+        CK(cudaFree(d_one));
+      }
+      std::printf("  %-4s %-48s\n", seqs_same ? "ok" : "FAIL", "draft_pick_topk_seqs (5 sequences): its own launch");
+      g_fail += !seqs_same;
+      bool past = false;
+      try {
+        draft_pick_topk_seqs(d_all, ld, kDraftGroupSeqs + 1, seqs, pos_add, at, d_idx, 0);
+      } catch (const std::invalid_argument&) {
+        past = true;
+      }
+      std::printf("  %-4s %-48s\n", past ? "ok" : "FAIL", "draft_pick_topk_seqs: a row past the table refused");
+      g_fail += !past;
+      for (int r = 0; r < S; ++r) {
+        CK(cudaFree(dP[r]));
+        CK(cudaFree(dG[r]));
+        CK(cudaFree(d_prob[r]));
+        CK(cudaFree(d_margin[r]));
+      }
+      CK(cudaFree(d_all));
+      CK(cudaFree(d_idx));
+      CK(cudaFree(d_idx1));
+      CK(cudaFree(d_p1));
+      CK(cudaFree(d_m1));
+    }
+
+    {  // draft_select_rows: the rows a launch of draft_select_cands takes at once, by the launch's scratch (a row's
+       // pool: 4,096 keys and as many indices), and five rows selected two at a time: each row's candidates and their
+       // count those of the five in one launch
+      Scratch sc{};
+      Launch L = TL;
+      L.scratch = &sc;
+      bool ok = draft_select_rows(L, 20000, 5) == 5;  // no room in the scratch: one launch
+      int8_t q8 = 0;
+      sc.q8 = &q8;
+      sc.q8_round_cap = 3 * 32768 + 100;
+      ok = ok && draft_select_rows(L, 20000, 5) == 3 && draft_select_rows(L, 20000, 2) == 2 &&
+           draft_select_rows(L, 20000, 3) == 3 && draft_select_rows(L, 1024, 5) == 5;
+      sc.q8_round_cap = 32767;
+      ok = ok && draft_select_rows(L, 20000, 5) == 5;
+      constexpr int Vs = 20000, Rs = 5;
+      seed("draft_select_rows");
+      const std::vector<float> scores = as_f32(randv(size_t(Rs) * Vs, 3.0));
+      float *d_a = up_raw(scores), *d_b2 = up_raw(scores);
+      draft_select_cands(d_a, Vs, Vs, Rs, TL);
+      for (int r0 = 0; r0 < Rs; r0 += 2) draft_select_cands(d_b2 + size_t(r0) * Vs, Vs, Vs, std::min(2, Rs - r0), TL);
+      const auto ra = down_raw(d_a, scores.size()), rb = down_raw(d_b2, scores.size());
+      for (int r = 0; r < Rs; ++r) {
+        const int* ia = reinterpret_cast<const int*>(ra.data() + size_t(r) * Vs);
+        const int* ib = reinterpret_cast<const int*>(rb.data() + size_t(r) * Vs);
+        const int na = ia[2 * kDraftCandCap], nb = ib[2 * kDraftCandCap];
+        std::vector<int> ca(ia, ia + std::max(0, std::min(na, kDraftCandCap)));
+        std::vector<int> cb(ib, ib + std::max(0, std::min(nb, kDraftCandCap)));
+        std::sort(ca.begin(), ca.end());
+        std::sort(cb.begin(), cb.end());
+        ok = ok && na == nb && na >= kDraftCands && ca == cb;
+      }
+      std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "draft_select_rows (the rows a launch; any split's picks)");
+      g_fail += !ok;
+      CK(cudaFree(d_a));
+      CK(cudaFree(d_b2));
+    }
   }
 }
 
@@ -588,6 +749,190 @@ void test_draft_pick_rough(int V, int K) {
   for (float* p : {dx, drough, dv, dp}) CK(cudaFree(p));
   CK(cudaFree(di));
   CK(cudaFree(dw));
+}
+
+// A head kept as the file's NVFP4 planes (HeadBlock::wn).  The drafts' two-stage head (draft_pick_fp4): embed_fp4's
+// rows bit for bit the host's (e2m1 x e4m3 x the row's scale in float64, exact, rounded once to float32), the 1-bit
+// copy made from them in two runs of rows against the host's from those values, dots_fp4 bit for bit the host's lane
+// order (x read 4 floats at a time and, rows unaligned, one), and with every token a candidate (V <= kDraftCands) the
+// exact top 16 over the vocabulary, in order, and their logits against float64.  The target's logits (head_gemm:
+// gemm_fp4, a round's rows past 16 gemm_fp4_rows) against float64 of the planes and bf16 inputs, each row the bits it
+// has alone for 1..16 rows and a round's 17..40.
+void test_draft_pick_fp4() {
+  std::printf("draft_pick and the head GEMM on an NVFP4 head\n");
+  seed("draft_pick_fp4");
+  const int V = 200, K = 512, k = 16;
+  const size_t QB = size_t(V) * K / 2, SB = size_t(V) * K / 16;
+  std::vector<uint8_t> q(QB), sc(SB);
+  for (auto& b : q) b = uint8_t(rng());
+  for (auto& b : sc) b = uint8_t(0x28 + rng() % 0x30);  // e4m3 roughly 2^-2 .. 2^4, no NaN
+  std::vector<float> rs(V);
+  for (auto& r : rs) r = float(0.004 + 0.02 * double(rng() % 1000) / 1000.0);  // a scale a row (GGML's: one gain)
+  Vec w64(size_t(V) * K);  // the weights, exact
+  std::vector<float> w(size_t(V) * K);
+  for (int n = 0; n < V; ++n)
+    for (int c = 0; c < K; ++c) {
+      const uint8_t byte = q[size_t(n) * (K / 2) + c / 2];
+      const size_t i = size_t(n) * K + c;
+      w64[i] = ops::e2m1_to_double((c & 1) ? byte >> 4 : byte & 0xF) *
+               ops::e4m3_to_double(sc[size_t(n) * (K / 16) + c / 16]) * double(rs[size_t(n)]);
+      w[i] = float(w64[i]);
+    }
+  uint8_t *dq = dev<uint8_t>(QB), *ds = dev<uint8_t>(SB);
+  CK(cudaMemcpy(dq, q.data(), QB, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(ds, sc.data(), SB, cudaMemcpyHostToDevice));
+  float* drs = up(Vec(rs.begin(), rs.end()));
+
+  std::vector<int> ids(V);
+  for (int i = 0; i < V; ++i) ids[size_t(i)] = i;
+  int* dids = dev<int>(V);
+  CK(cudaMemcpy(dids, ids.data(), sizeof(int) * V, cudaMemcpyHostToDevice));
+  float* drows = dev<float>(size_t(V) * K);
+  embed_fp4(dids, dq, ds, drs, K, drows, V, 0);
+  std::vector<float> wf(size_t(V) * K);
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemcpy(wf.data(), drows, sizeof(float) * wf.size(), cudaMemcpyDeviceToHost));
+  const bool rows_exact = std::memcmp(wf.data(), w.data(), sizeof(float) * w.size()) == 0;
+  std::printf("  %-4s %-48s\n", rows_exact ? "ok" : "FAIL", "embed_fp4: the rows as float32, bit for bit");
+  g_fail += !rows_exact;
+
+  SignHead h;
+  const size_t tiled = size_t(V + 255) / 256 * 256;
+  h.bits = dev<uint32_t>(tiled * K / 32);
+  h.scales = dev<bf16>(tiled * K / 64);
+  make_sign_head_rows(drows, 0, V / 2, K, &h, 0);
+  make_sign_head_rows(drows + size_t(V / 2) * K, V / 2, V - V / 2, K, &h, 0);
+  std::vector<uint32_t> bits(tiled * K / 32);
+  std::vector<uint16_t> scs(tiled * K / 64);
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemcpy(bits.data(), h.bits, bits.size() * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(scs.data(), h.scales, scs.size() * 2, cudaMemcpyDeviceToHost));
+  bool same = true;
+  for (int n = 0; n < V; ++n)
+    for (int g = 0; g < K / 64; ++g) {
+      float s = 0.f;
+      for (int j = 0; j < 64; ++j) s += std::fabs(w[size_t(n) * K + 64 * g + j]);
+      same = same && to_bf16(s / 64) == scs[sign_scale_at(n, g, K)];
+      for (int j = 0; j < 64; ++j) {
+        const int c = 64 * g + j;
+        const bool pos = !std::signbit(w[size_t(n) * K + c]);
+        same = same && pos == bool((bits[sign_word_at(n, c / 32, K)] >> (c % 32)) & 1);
+      }
+    }
+  std::printf("  %-4s %-48s\n", same ? "ok" : "FAIL", "the 1-bit copy as the host makes it");
+  g_fail += !same;
+
+  // Three rows (a DFlash2 block's drafts; an MTP step has one).
+  const int rows = 3;
+  const Vec x = randv(size_t(rows) * K);
+  float* dx = up(x);
+  {  // dots_fp4: bit for bit the dots of the rows embed_fp4 gives, lane l the groups of 16 l, l + 32, .. in order,
+     // then the warp's tree; rows of fewer dots than the cap (nothing past them written), indices in any order
+    const int cap = 24, counts[rows] = {cap, 17, 1};
+    const size_t ld = 3 * cap;  // a row: indices [0, cap), dots [cap, 2 cap), its count at 2 cap
+    std::vector<int> buf(size_t(rows) * ld, 0);
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cap; ++c) buf[size_t(r) * ld + c] = (r * 37 + c * 53 + 11) % V;
+      buf[size_t(r) * ld + 2 * cap] = counts[r];
+    }
+    const int ldu = K + 1;  // rows one float apart from 16 bytes: x read a float at a time
+    Vec xu(size_t(rows) * ldu, 0.0);
+    for (int r = 0; r < rows; ++r) std::copy_n(x.begin() + size_t(r) * K, K, xu.begin() + size_t(r) * ldu);
+    float* dxu = up(xu);
+    const std::vector<float> xf(x.begin(), x.end());
+    for (const bool aligned : {true, false}) {
+      int* dbuf = dev<int>(buf.size());
+      CK(cudaMemcpy(dbuf, buf.data(), sizeof(int) * buf.size(), cudaMemcpyHostToDevice));
+      dots_fp4(dq, ds, drs, K, dbuf, dbuf + 2 * cap, reinterpret_cast<float*>(dbuf + cap), ld, cap,
+               aligned ? dx : dxu, aligned ? K : ldu, rows, 0);
+      std::vector<uint32_t> got(buf.size());
+      CK(cudaMemcpy(got.data(), dbuf, sizeof(int) * got.size(), cudaMemcpyDeviceToHost));
+      bool exact = true;
+      for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < cap; ++c) {
+          float want_bits = 0.f;  // past the count: as it was
+          if (c < counts[r]) {
+            const float* wr = w.data() + size_t(buf[size_t(r) * ld + c]) * K;
+            const float* xr = xf.data() + size_t(r) * K;
+            float s[32];
+            for (int l = 0; l < 32; ++l) {
+              s[l] = 0.f;
+              for (int g = l; g < K / 16; g += 32)
+                for (int e = 0; e < 16; ++e) s[l] = std::fmaf(wr[16 * g + e], xr[16 * g + e], s[l]);
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+              float t[32];
+              for (int l = 0; l < 32; ++l) t[l] = s[l] + s[l ^ o];
+              std::copy(t, t + 32, s);
+            }
+            want_bits = s[0];
+          }
+          uint32_t want;
+          std::memcpy(&want, &want_bits, 4);
+          exact = exact && got[size_t(r) * ld + cap + c] == want;
+        }
+      std::printf("  %-4s %-48s\n", exact ? "ok" : "FAIL",
+                  aligned ? "dots_fp4: the rows' dots, bit for bit" : "dots_fp4 on unaligned rows: the same bits");
+      g_fail += !exact;
+      CK(cudaFree(dbuf));
+    }
+    CK(cudaFree(dxu));
+  }
+  float* rough = dev<float>(size_t(rows) * std::max(V, kDraftPickFloats));
+  int* di = dev<int>(size_t(rows) * k);
+  float* dv = dev<float>(size_t(rows) * k);
+  draft_pick_fp4(dx, K, h, dq, ds, drs, V, K, rows, k, di, dv, rough, TL);
+  std::vector<int> gi(size_t(rows) * k);
+  CK(cudaMemcpy(gi.data(), di, sizeof(int) * gi.size(), cudaMemcpyDeviceToHost));
+  bool order = true;
+  Vec want(size_t(rows) * k);
+  for (int r = 0; r < rows; ++r) {
+    std::vector<std::pair<double, int>> ex(V);
+    for (int n = 0; n < V; ++n) {
+      double a = 0;
+      for (int c = 0; c < K; ++c) a += x[size_t(r) * K + c] * double(w[size_t(n) * K + c]);
+      ex[size_t(n)] = {-a, n};
+    }
+    std::partial_sort(ex.begin(), ex.begin() + k, ex.end());
+    for (int j = 0; j < k; ++j) {
+      order = order && gi[size_t(r) * k + j] == ex[size_t(j)].second;
+      want[size_t(r) * k + j] = -ex[size_t(j)].first;
+    }
+  }
+  std::printf("  %-4s %-48s\n", order ? "ok" : "FAIL", "the exact top 16 over the vocabulary, in order, 3 rows");
+  g_fail += !order;
+  expect("their exact logits", down(dv, size_t(rows) * k), want, 1e-5);
+
+  // The target's logits from the planes: head_gemm's GEMM for n rows of a round (16 at a time past 16, each the
+  // bits of the 1..16-row kernels).
+  const int most = 40;
+  const Vec xl = randv(size_t(most) * K);
+  float* dxl = up(xl);
+  float* dy = dev<float>(size_t(most) * V);
+  flyx_tensor_view dense{"w", FLYX_DT_F64, 2, {V, K}, w64.data(), w64.size() * sizeof(double)};
+  Vec ref(size_t(most) * V);
+  ops::linear_a16(xl.data(), most, K, &dense, V, ref.data());  // every NVFP4 GEMM rounds its inputs to bf16
+  std::vector<Vec> alone(most);
+  for (int r = 0; r < most; ++r) {
+    gemm_fp4(dxl + size_t(r) * K, K, dq, ds, drs, V, K, dy, V, 1, false, TL);
+    alone[size_t(r)] = down(dy, V);
+  }
+  for (const int n : {1, 2, 7, 16, 17, 33, 40}) {
+    if (n <= 16) gemm_fp4(dxl, K, dq, ds, drs, V, K, dy, V, n, false, TL);
+    else gemm_fp4_rows(dxl, K, dq, ds, drs, V, K, dy, V, n, false, TL);
+    const Vec got = down(dy, size_t(n) * V);
+    expect("head GEMM, " + std::to_string(n) + " rows, against float64", got,
+           Vec(ref.begin(), ref.begin() + size_t(n) * V), 2e-5);
+    bool invariant = true;
+    for (int r = 0; r < n; ++r) {
+      const Vec& one = alone[size_t(r)];
+      invariant = invariant && std::equal(one.begin(), one.end(), got.begin() + size_t(r) * V);
+    }
+    std::printf("  %-4s head GEMM, %d rows: each row the bits it has alone\n", invariant ? "ok" : "FAIL", n);
+    g_fail += !invariant;
+  }
+  for (float* p : {drs, drows, dx, rough, dv, dxl, dy}) CK(cudaFree(p));
+  for (void* p : std::initializer_list<void*>{dq, ds, dids, di, h.bits, h.scales}) CK(cudaFree(p));
 }
 
 }  // namespace flyx::optest

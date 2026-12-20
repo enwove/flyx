@@ -7,24 +7,97 @@
 // 1..16-row kernels give a row the same bits whatever the other rows are, so every sequence gets what a round of its
 // own gives it (Gate 4).  When fused, each sequence's GDN mixer, attention, MTP attention, and DFlash2 grouped
 // convolutions stage directly into their slice of the shared presplit buffer before one batched output GEMM (same bits
-// as the generic path, Gate 2).
+// as the generic path, Gate 2).  A model's stack of a shared round (SharedStack, regions/layers.h) takes its own
+// nodes on every row: regions/batch_rel.cpp, regions/batch_hc.cpp.
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/paged_runtime.h"
 
 namespace flyx::cuda {
+
+void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<void(size_t, cudaStream_t)>& each) {
+  BatchRounds& B = *bp.seq[0].s->m->batch;
+  const cudaStream_t st = bp.v.L.st;
+  if (!beside || n < 2 || !(B.stack && B.stack->abreast)) {
+    for (size_t j = 0; j < n; ++j) each(j, st);
+    return;
+  }
+  // The model's first round of so many sequences makes their streams: a round launched kernel by kernel, as every
+  // round is before its graph is captured (BatchRounds::kGraphWarmHits).
+  while (B.seq_sides.size() + 1 < n) {
+    SideStream side;
+    try {
+      create_side(&side);
+    } catch (...) {
+      destroy_side(side);
+      throw;
+    }
+    B.seq_sides.push_back(side);
+  }
+  CK(cudaEventRecord(B.seq_sides[0].fork, st));
+  for (size_t j = 0; j < n; ++j) {
+    const cudaStream_t own = j == 0 ? st : B.seq_sides[j - 1].st;
+    if (j > 0) CK(cudaStreamWaitEvent(own, B.seq_sides[0].fork, 0));
+    each(j, own);
+    if (j > 0) CK(cudaEventRecord(B.seq_sides[j - 1].join, own));
+  }
+  for (size_t j = 1; j < n; ++j) CK(cudaStreamWaitEvent(st, B.seq_sides[j - 1].join, 0));
+}
+
+bool gdn_rounds_fit(const BatchPass& bp, const GdnBlock& g) {
+  for (const Pass& ps : bp.seq) {
+    const GdnBuf& sb = ps.s->gdn[size_t(g.state)];
+    if (!gdn_round_fits(g.gd, ps.rows, sb.S, sb.s_stride, bp.v.L, g.w_out.q8_inputs())) return false;
+  }
+  return true;
+}
+
+void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const Launch& L) {
+  const RowView& v = bp.v;
+  const Pass& ps = bp.seq[i];
+  flyx_seq* s = ps.s;
+  GdnBuf& sb = s->gdn[size_t(g.state)];
+  const GdnDims gd = g.gd;
+  const int C = gd.C(), vd = g.v_width();
+  const size_t first = size_t(bp.first[i]);
+  const float* proj = v.b.proj + first * v.ld_proj;
+  const cudaStream_t st = L.st;
+  const bool direct = ps.p->width == 0;  // plain decoding writes the next window and state in the pass
+  const int next = direct ? kSlotNext : -1;
+  if (round) {
+    GdnBufs replay = sb.replay;
+    replay.d.sigmoid_output = gd.sigmoid_output;
+    gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias, g.gated.w,
+              g.gated.eps, replay, s->P, ps.rows, nullptr, L, g.w_out.q8_inputs(), bp.rows, bp.first[i],
+              g.lora ? v.b.act + first * vd : nullptr);
+    return;
+  }
+  const float* b = proj + C + vd;
+  const float* a = b + gd.nv;
+  const GdnBufs& bf = sb.replay;
+  gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P, ps.rows,
+           st);
+  gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(L).tuning);
+  gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, v.b.gdn_o + first * vd, ps.rows, nullptr,
+            direct ? kSkipIfStopped : kSkipNever, st);
+}
+
+void own_node(const Pass& ps, size_t k, cudaStream_t st) {
+  Pass own = ps;
+  own.v = rows_of(ps.s);
+  own.v.L.st = st;
+  ps.p->impl[k]->fn(own, ps.p->nodes[k], ps.p->block[k]);
+}
+
 namespace {
 
-void embed_rows(const BatchPass& bp, const EmbedBlock& e) {
+// Each sequence's rows' tokens (its anchor and its drafts), which each sequence launches itself ahead of the
+// embedding of every row.
+void row_tokens(const BatchPass& bp) {
   const RowView& v = bp.v;
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
     build_rows(ps.s->P, ps.s->drafts, -1, v.b.tokens + bp.first[i], ps.rows, v.L.st);
-  }
-  if (e.has_norm) {
-    embed_tokens(e, v.b.tokens, v.b.h, bp.rows, v.L.st);
-    rmsnorm(v.b.h, e.hidden, e.norm.w, e.norm.offset, e.norm.eps, v.b.x, e.hidden, bp.rows, e.hidden, v.L.st);
-  } else {
-    embed_tokens(e, v.b.tokens, v.b.x, bp.rows, v.L.st);
   }
 }
 
@@ -35,7 +108,6 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   const GdnDims gd = g.gd;
   const int H = g.hidden, R = bp.rows, C = gd.C(), vd = g.v_width();
   const int ldu = bp.seq[0].s->m->need.lora;
-  cudaStream_t st = v.L.st;
   if (g.lora) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters (gdn_layer)
     norm_project_adapted(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, 4, ldu);
     const int out[4] = {C, vd, gd.nv, gd.nv};
@@ -43,51 +115,15 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   } else {
     norm_and_project(v, R, g.norm, g.w_in, g.n_in(), H, fused);
   }
-  if (fused_mixer) {
-    const bool q8 = g.w_out.q8_inputs();
-    bool all_fit = true;
-    for (const Pass& ps : bp.seq) {
-      const GdnBuf& sb = ps.s->gdn[size_t(g.state)];
-      if (!gdn_round_fits(gd, ps.rows, sb.S, sb.s_stride, v.L, q8)) {
-        all_fit = false;
-        break;
-      }
-    }
-    if (all_fit) {
-      for (size_t i = 0; i < bp.seq.size(); ++i) {
-        const Pass& ps = bp.seq[i];
-        flyx_seq* s = ps.s;
-        GdnBuf& sb = s->gdn[size_t(g.state)];
-        const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
-        const int next = ps.p->width == 0 ? kSlotNext : -1;
-        GdnBufs replay = sb.replay;
-        replay.d.sigmoid_output = gd.sigmoid_output;
-        gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
-                  g.gated.w, g.gated.eps, replay, s->P, ps.rows, nullptr, v.L, q8, R, bp.first[i],
-                  g.lora ? v.b.act + size_t(bp.first[i]) * vd : nullptr);
-      }
-      if (g.lora) lora_begin(v, g.lora.a_out, g.lora.rank, v.b.act, vd, vd, R, ldu, v.L);
-      gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, v.L);
-      if (g.lora) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
-      return;
-    }
+  if (fused_mixer && gdn_rounds_fit(bp, g)) {
+    for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, true, v.L);
+    if (g.lora) lora_begin(v, g.lora.a_out, g.lora.rank, v.b.act, vd, vd, R, ldu, v.L);
+    gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, v.L);
+    if (g.lora) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
+    return;
   }
-  for (size_t i = 0; i < bp.seq.size(); ++i) {  // each sequence's convolution and recurrence, as in a round of its own
-    const Pass& ps = bp.seq[i];
-    flyx_seq* s = ps.s;
-    GdnBuf& sb = s->gdn[size_t(g.state)];
-    const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
-    const float* b = proj + C + vd;
-    const float* a = b + gd.nv;
-    const bool direct = ps.p->width == 0;  // plain decoding writes the next window and state in the pass
-    const int next = direct ? kSlotNext : -1;
-    const GdnBufs& bf = sb.replay;
-    gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
-             ps.rows, st);
-    gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(v.L).tuning);
-    gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, v.b.gdn_o + size_t(bp.first[i]) * vd, ps.rows,
-              nullptr, direct ? kSkipIfStopped : kSkipNever, st);
-  }
+  // each sequence's convolution and recurrence, as in a round of its own
+  for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, false, v.L);
   gdn_out_project(v, g, R, fused);
   if (g.lora) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
 }
@@ -156,23 +192,28 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, ResState* re
   attn_out_project(v, a, R, ldu, split);
 }
 
-// The head over all the rows; each sequence's penalties and choice on its rows.
-void head_rows(const BatchPass& bp, const HeadBlock& h) {
+// The head's logits of every row.
+void head_logits_rows(const BatchPass& bp, const HeadBlock& h) {
   const RowView& v = bp.v;
-  flyx_seq* lead = bp.seq[0].s;
-  flyx_bmodel* m = lead->m;
-  const int V = h.vocab;
-  cudaStream_t st = v.L.st;
+  flyx_bmodel* m = bp.seq[0].s->m;
   head_logits(h, v, 0, bp.rows, m->opt.kernels, false, m->opt.fusion);
-  if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(v.logits, V, V, bp.rows, h.softcap, st, h.logit_scale);
-  for (size_t i = 0; i < bp.seq.size(); ++i) {
+  if (h.softcap > 0.f || h.logit_scale != 1.f)
+    softcap_rows(v.logits, h.vocab, h.vocab, bp.rows, h.softcap, v.L.st, h.logit_scale);
+}
+
+// Each sequence's penalties and choice among its rows of those logits, which each sequence launches itself: side by
+// side where the model keeps a stream a sequence (abreast).
+void choose_tokens(const BatchPass& bp, const HeadBlock& h) {
+  const RowView& v = bp.v;
+  const int V = h.vocab;
+  abreast(bp, bp.seq.size(), true, [&](size_t i, cudaStream_t on) {
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;
     float* lg = v.logits + size_t(bp.first[i]) * V;
-    if (ps.pen) penalize_rows(lg, V, V, ps.rows, s->G, s->reply, s->drafts, st);
+    if (ps.pen) penalize_rows(lg, V, V, ps.rows, s->G, s->reply, s->drafts, on);
     choose_rows(lg, V, V, ps.rows, s->P, 1, s->G, s->mask, s->cz, s->ci, s->argv, s->argi,
-                v.b.choice + bp.first[i], st);
-  }
+                v.b.choice + bp.first[i], on);
+  });
 }
 
 // Lockstep batched MTP drafting across all sequences drafting on the same MtpBlock: reads MTP's 5 projection
@@ -289,11 +330,7 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
   for (size_t off = 0; off < members.size();) {
     const size_t n = std::min(max_group, members.size() - off);
     if (n < 2) {
-      const Pass& ps = bp.seq[members[off]];
-      Pass own = ps;
-      own.v = rows_of(ps.s);
-      own.v.L.st = st;
-      ps.p->impl[0]->fn(own, ps.p->nodes[0], ps.p->block[0]);
+      own_node(bp.seq[members[off]], 0, st);
       ++off;
       continue;
     }
@@ -585,11 +622,17 @@ bool batch_takes(const flyx_plan* p) {
   return true;
 }
 
-void run_batch(const BatchPass& bp) {
-  // Multi-stream HC models are serialized in launch_batch (runtime/runner.cpp) because slice() does not offset
-  // per-sequence hc_wide/hc_norm buffers; fail loudly if that invariant is ever relaxed without updating slice().
-  if (bp.seq[0].s->m->need.hc_streams > 0)
-    throw std::runtime_error("run_batch: hyper-connection models must be serialized by launch_batch");
+bool bank_node(const flyx_node& n) {
+  return n.kind == FLYX_NODE_RES_RESET || n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT ||
+         n.kind == FLYX_NODE_RES_MIX;
+}
+
+bool rows_node(const flyx_node& n) { return n.kind == FLYX_NODE_RUN || n.kind == FLYX_NODE_TAP || bank_node(n); }
+
+DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
+  // The round's parts (BatchPart): what is launched on the sequences' own state ahead of the rows, the rows' pass,
+  // what is launched on it after the rows; a whole round runs the three as its nodes come.
+  const bool before = part & kBatchBefore, rows = part & kBatchRows, after = part & kBatchAfter;
   // Drafting: batch sequences drafting on the same MtpBlock (lockstep) or DFlashBlock (grouped up to FLYX_MAX_ROWS)
   // so drafter weights are shared across sessions; other drafters and given-draft nodes run per sequence.
   const MtpBlock* mtp_blk = nullptr;
@@ -597,10 +640,13 @@ void run_batch(const BatchPass& bp) {
   std::vector<size_t> mtp_members, dflash_members;
   std::vector<bool> has_conf(bp.seq.size(), true);
   const BatchDFlash& df = bp.seq[0].s->m->batch->dflash;
-  for (size_t idx = 0; idx < bp.seq.size(); ++idx) {
+  SharedRows shared(bp);  // every row at once, and the model's stack of a shared round
+  const size_t drafting = before ? bp.seq.size() : 0;  // (the sequences draft ahead of the rows)
+  for (size_t idx = 0; idx < drafting; ++idx) {
     const Pass& ps = bp.seq[idx];
     const size_t ts = target_start(ps.p);
     if (ts == 1 && ps.p->nodes[0].kind == FLYX_NODE_DRAFT && ps.p->nodes[0].arg0 > 0) {
+      if (shared.drafts(idx)) continue;  // (the stack's drafter: its sequences are drafted for together below)
       if (const auto* t = std::get_if<MtpBlock>(ps.p->block[0]);
           t && !t->has_hc && std::holds_alternative<MlpBlock>(ps.s->m->blocks[size_t(t->mlp)]) &&
           (!mtp_blk || mtp_blk == t)) {
@@ -616,35 +662,23 @@ void run_batch(const BatchPass& bp) {
         continue;
       }
     }
-    for (size_t k = 0; k < ts; ++k) {
-      Pass own = ps;
-      own.v = rows_of(ps.s);
-      own.v.L.st = bp.v.L.st;
-      ps.p->impl[k]->fn(own, ps.p->nodes[k], ps.p->block[k]);
-    }
+    for (size_t k = 0; k < ts; ++k) own_node(ps, k, bp.v.L.st);
   }
   if (mtp_members.size() >= 2) {
     const bool fused = !generic_impl(bp.seq[mtp_members[0]].p->impl[0]);
     mtp_draft_rows(bp, *mtp_blk, mtp_members, fused);
     for (size_t idx : mtp_members) has_conf[idx] = false;
   } else if (mtp_members.size() == 1) {
-    const Pass& ps = bp.seq[mtp_members[0]];
-    Pass own = ps;
-    own.v = rows_of(ps.s);
-    own.v.L.st = bp.v.L.st;
-    ps.p->impl[0]->fn(own, ps.p->nodes[0], ps.p->block[0]);
+    own_node(bp.seq[mtp_members[0]], 0, bp.v.L.st);
   }
   if (dflash_members.size() >= 2) {
     const bool fused = !generic_impl(bp.seq[dflash_members[0]].p->impl[0]);
     draft_block_rows(bp, *dflash_blk, dflash_members, fused);
     for (size_t idx : dflash_members) has_conf[idx] = false;
   } else if (dflash_members.size() == 1) {
-    const Pass& ps = bp.seq[dflash_members[0]];
-    Pass own = ps;
-    own.v = rows_of(ps.s);
-    own.v.L.st = bp.v.L.st;
-    ps.p->impl[0]->fn(own, ps.p->nodes[0], ps.p->block[0]);
+    own_node(bp.seq[dflash_members[0]], 0, bp.v.L.st);
   }
+  shared.draft();
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).
   const flyx_plan* p0 = bp.seq[0].p;
   const flyx_bmodel* bm = bp.seq[0].s->m;
@@ -654,6 +688,27 @@ void run_batch(const BatchPass& bp) {
     const flyx_node& n = p0->nodes[k];
     const Block* b = p0->block[k];
     const bool fused = !generic_impl(p0->impl[k]);
+    // The rows' pass runs the rows' nodes (rows_node), the other nodes come after it.  The embedding's and the
+    // head's are each sequence's own launches around the rows': its rows' tokens before, its choice after.
+    if (const auto* e = n.kind == FLYX_NODE_RUN ? std::get_if<EmbedBlock>(b) : nullptr) {
+      if (before) row_tokens(bp);
+      if (rows) {
+        shared.before(k);
+        embed_block_rows(*e, bp.v.b.tokens, bp.v.b.h, bp.v.b.x, e->hidden, bp.rows, bp.v.L.st);
+      }
+      continue;
+    }
+    if (const auto* h = n.kind == FLYX_NODE_RUN && !n.arg0 ? std::get_if<HeadBlock>(b) : nullptr) {
+      if (rows) {
+        shared.before(k);
+        head_logits_rows(bp, *h);
+      }
+      if (after) choose_tokens(bp, *h);
+      continue;
+    }
+    if (!(rows_node(n) ? rows : after)) continue;
+    shared.before(k);
+    if (shared.node(k)) continue;  // (the stack's own node, on every row)
     const bool next_is_run =
         k + 1 < p0->nodes.size() && p0->nodes[k + 1].kind == FLYX_NODE_RUN && p0->block[k + 1] != nullptr;
     const bool next_streamed =
@@ -695,17 +750,13 @@ void run_batch(const BatchPass& bp) {
       res_state.x_staged = false;
       res_state.x_staged_moe_q8 = false;
       res_state.normed = nullptr;
-      if (const auto* e = std::get_if<EmbedBlock>(b)) {
-        embed_rows(bp, *e);
-      } else if (const auto* q = std::get_if<PerLayerInputBlock>(b)) {
+      if (const auto* q = std::get_if<PerLayerInputBlock>(b)) {
         Pass all = bp.seq[0];  // row by row: every row at once
         all.rows = bp.rows;
         all.v = bp.v;
         per_layer_input_layer(all, *q);
       } else if (const auto* g = std::get_if<GdnBlock>(b)) {
         gdn_rows(bp, *g, fused);
-      } else if (!n.arg0) {
-        head_rows(bp, std::get<HeadBlock>(*b));
       }
       continue;
     }
@@ -742,9 +793,10 @@ void run_batch(const BatchPass& bp) {
       }
       continue;
     }
-    // Share MTP's (but an MTP layer's on hyper-connection streams) and DFlash2's context GEMMs across all batch rows;
-    // the other drafters' contexts (DSpark's per-layer K/V + Markov context update; HC MTP's; EAGLE-4's; Gemma 4's
-    // assistant's) run a sequence at a time below.
+    if (shared.context(n, b, k - t0)) continue;  // (the stack's drafter's, for the round's sequences)
+    // Share MTP's (but an MTP layer's on hyper-connection streams: its stack's, above) and DFlash2's context GEMMs
+    // across all batch rows; the other drafters' contexts (EAGLE-4's; Gemma 4's assistant's) run a sequence at a
+    // time below.
     if (n.kind == FLYX_NODE_CONTEXT) {
       if (const auto* t = std::get_if<MtpBlock>(b); t && !t->has_hc) {
         mtp_context_rows(bp, *t, fused);
@@ -763,6 +815,138 @@ void run_batch(const BatchPass& bp) {
       run_node(ps, ps.p->nodes[j], ps.p->block[j]);
     }
   }
+  return shared.drafted;
+}
+
+const SharedStack* shared_stack(const flyx_bmodel* m) {
+  for (const SharedStack* stack : {&kRelStack, &kHcStack})
+    if (stack->model(m)) return stack;
+  return nullptr;
+}
+
+bool needs_stack(const flyx_bmodel* m) {
+  return m->need.hc_streams > 0 || m->need.max_bank > 0 || m->need.index_proj > 0 || m->need.index_group > 0 ||
+         m->need.ple_embed > 0 || m->drafters.has(DrafterKind::kDSpark);
+}
+
+// Whether the model's paged weights are on the device under the live decode plan, for a round of several sequences:
+// every block's object and every expert group, whether a member's plan runs the block or not.  shared_round_rows asks
+// first, at each launch, under launch_batch's shared hold of the model's residency lock; the plan operations place
+// the weights and bind them under that lock held exclusive (enter_pass_plan's outer handler, without the lock,
+// may move weights' pinned copies to pageable memory and binds nothing).  The terms, each with what it stands for:
+//   decode_plan, first: the other terms read what a bind wrote (paged::bind_paged_weights), and that is the decode
+//     plan's only while it is the live plan of a model whose weights are paged objects (paged::has_paged_weights).
+//     A prompt pass's plan and the load's bind their own, and a cleared plan and a reserved one bind nothing.
+//   experts_on_device: experts staged from pageable memory or computed on the CPU are for a sequence's own round
+//     on its own stream (launch_batch asks the bind's two flags for them ahead of shares_round).  moe_layer stages
+//     a pageable layer's experts into the model's one stage on whichever stream runs it
+//     (paged::stage_pageable_decode_experts: no test of the stream), and the CPU's workers take a layer's cold
+//     experts on a sequence's own stream alone, woken by that sequence's launch (hybrid_round, submit_round):
+//     launch_batch wakes none for a round it runs as one.  A layer with a group off the device reads that group
+//     where the bind leaves it (paged::bind_paged_weights), which need not be where the plan names it: a host
+//     copy in pinned memory in place, one in pageable memory through the stage.
+//   placed: every block's weights in an object the plan has on the device (the embedding's, the head's, a layer's
+//     dense weights, a drafter's parts).  An object the plan does not place is bound to an address no round under
+//     the plan is to read (bind_paged_weights); one the plan keeps in host memory the device reads is refused with
+//     it, as an expert group there is.  The term does not ask for one part of a DFlash2 drafter, its selector
+//     codebooks, an object that no block maps to (PagedWeightsState::block_to_dense): a round reads them where the
+//     bind leaves them.
+static bool round_weights_on_device(const flyx_bmodel* m) {
+  const bool decode_plan =
+      m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u && paged::has_paged_weights(m);
+  if (!decode_plan) return false;
+  const auto placed = [m](size_t i) { return paged::is_paged_block_dense_resident(m, int(i)); };
+  const auto experts_on_device = [](const Block& b) {
+    const auto* f = std::get_if<MoeBlock>(&b);
+    const bool paged_experts = f && (f->described_experts || !f->paged_groups.empty());
+    return !paged_experts || (!f->paged_groups.empty() && f->paged_all_resident);
+  };
+  for (size_t i = 0; i < m->blocks.size(); ++i)
+    if (!placed(i) || !experts_on_device(m->blocks[i])) return false;
+  return true;
+}
+
+// The plan terms of a round several sequences run as one (shares_round), for every model: each sequence's request,
+// a round's plan with a chain of a fixed width under the plain acceptance rule, the others' targets the first one's
+// nodes, FLYX_MAX_ROWS rows in all at most.
+static bool plans_share(flyx_plan* const* plans, const flyx_gen_params* const* gens, int n) {
+  int rows = 0;
+  for (int i = 0; i < n; ++i) {
+    const flyx_plan* p = plans[i];
+    if (!gens[i] || p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
+    if (i > 0 && !same_target(plans[0], p)) return false;
+    rows += p->width + 1;
+  }
+  return rows <= FLYX_MAX_ROWS;
+}
+
+// Whether these sequences' rounds, whose plans share (plans_share), are ones a shared round of the stack takes
+// (shares_round): the model's weights on the device, the first plan's target the stack's, each sequence's attention
+// and ShortConv windows on the device.
+static bool shared_round_rows(flyx_plan* const* plans, flyx_seq* const* seqs, int n,
+                              bool (*target)(const flyx_plan* p)) {
+  const flyx_bmodel* m = seqs[0]->m;
+  if (!round_weights_on_device(m) || !target(plans[0])) return false;
+  for (int i = 0; i < n; ++i) {
+    const flyx_seq* s = seqs[i];
+    if (s->strata_phase(plans[i]->width + 1) != kStrataNone || !s->page_layers.empty()) return false;
+    // Its K/V planes, Strata draft and ShortConv windows on the device.  The two host-read flags are a sequence's
+    // own operations' to write, not a plan operation's: this launch's sync of the members wrote them last, under
+    // its shared hold of the lock, before it asks (launch_batch, paged::sync_paged_kv_pointers).  A plane or draft
+    // in host memory is one whose writers fence their writes (KvRef::host_writes): a round of several sequences
+    // takes none, nor a window there.
+    for (const KvBuf& kb : s->kv)
+      if (kb.vk || kb.pageable || kb.qsa_host() || kb.paged_kv_host_read || kb.paged_draft_host_read) return false;
+    for (const ShortConvBuf& sc : s->sconv)
+      if (sc.paged && sc.paged_obj_id >= 0 && m->paged->is_host_read_object(sc.paged_obj_id)) return false;
+  }
+  return true;
+}
+
+bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
+  if (!plans_share(plans, gens, n)) return false;
+  const flyx_bmodel* m = seqs[0]->m;
+  const SharedStack* stack = m->batch->stack;
+  if (!stack) return !needs_stack(m) && batch_takes(plans[0]);
+  return shared_round_rows(plans, seqs, n, stack->target);
+}
+
+bool rows_apart(const flyx_plan* p, const SharedStack& stack) {
+  bool head = false, own = false;
+  for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
+    const flyx_node& n = p->nodes[k];
+    if (!rows_node(n)) {
+      own = true;
+      continue;
+    }
+    if (head || own) return false;  // (a node of the rows after the head, or after one of a sequence's own)
+    const Block* b = p->block[k];
+    if (n.kind != FLYX_NODE_RUN || !b) continue;
+    if (std::holds_alternative<HeadBlock>(*b)) head = true;
+    else if (!std::holds_alternative<EmbedBlock>(*b) && (generic_impl(p->impl[k]) || !stack.takes(n, b)))
+      return false;
+  }
+  return head;
+}
+
+SharedRows::SharedRows(const BatchPass& round)
+    : bp(round), stack(round.seq[0].s->m->batch->stack), all(round.seq[0]) {
+  all.rows = bp.rows;
+  all.v = bp.v;
+  all.direct_expert_epoch = bp.direct_expert_epoch;
+  all.strata = kStrataNone;
+  all.batch = &bp;
+  res.x_cur = bp.v.b.x;
+  if (stack) all.res = &res;
+}
+
+bool SharedRows::node(size_t k) {
+  if (!stack) return false;
+  const flyx_node& n = all.p->nodes[k];
+  const Block* b = all.p->block[k];
+  if (!stack->takes(n, b)) return stack->own && stack->own(*this, k);
+  all.p->impl[k]->fn(all, n, b);
+  return true;
 }
 
 }  // namespace flyx::cuda

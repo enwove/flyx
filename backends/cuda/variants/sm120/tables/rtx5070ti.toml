@@ -545,13 +545,22 @@ rules = [
   { rows = [2, 8], nt = 1, warps = 16, unroll = 16 },  # r4 112 r8 116
   { rows = [9, 16], nt = 1, warps = 16, unroll = 8 },  # r16 109
 ]
+# The wide-tile TMA NVFP4 decode GEMM (bn = 128, cw = 8, stages = 3: gemm_fp4_tma, the bits of the plain kernel of its
+# span and chunks, so each shape keeps its K partition), 2026-12-19, the same GPU, driver 610.88, CUDA 13.0.88:
+# `cuda_bench fp4cfgs N K`, two runs.  A TMA rule where it was at least 5% faster than this table's pick on average and
+# 3% in each run (GB/s, this table's before in brackets); whole tiles only (split = 0: an NVFP4 model's scratch has no
+# round_parts, where a split configuration runs whole tiles anyway).  Where it lost, the rules are as they were:
+# Qwen3.5-4B's shapes, the drafters' (all but the Muse DFlash2's gate|up and down, which its target shares, at 9..16
+# rows), the Muse attention out, the 27B's out projection, and the 27B's others at their fewest rows (1..4, its
+# attention q|k|v 1..8, its down projection 1..12).
 [[gemm]]  # 27B attention q|k|v
 format = "nvfp4"
 n = 14336
 k = 5120
 rules = [
   { rows = [1, 4], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 741 r4 739
-  { rows = [5, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r8 715 r16 525
+  { rows = [5, 8], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r8 715
+  { rows = [9, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4, bn = 128, cw = 8, stages = 3, split = 0 },  # r12 692 r16 692 (vs 632/566)
 ]
 
 [[gemm]]  # 27B gdn in (qkv|z|b|a)
@@ -560,8 +569,7 @@ n = 16480
 k = 5120
 rules = [
   { rows = [1, 4], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 },  # r1 682 r4 700
-  { rows = [5, 8], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r8 668
-  { rows = [9, 16], span = 128, chunks = 4, nt = 4, warps = 4, unroll = 2 },  # r16 646
+  { rows = [5, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 128, cw = 8, stages = 3, split = 0 },  # r8 779 r12 751 r16 756 (vs 736/708/700)
 ]
 
 [[gemm]]  # 27B mlp gate|up
@@ -570,8 +578,7 @@ n = 34816
 k = 5120
 rules = [
   { rows = [1, 4], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 8 },  # r1 750 r4 752
-  { rows = [5, 8], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r8 712
-  { rows = [9, 16], span = 128, chunks = 4, nt = 4, warps = 4, unroll = 2 },  # r16 689
+  { rows = [5, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 128, cw = 8, stages = 3, split = 0 },  # r8 796 r12 769 r16 764 (vs 746/725/723)
 ]
 
 [[gemm]]  # 27B mlp down
@@ -580,7 +587,8 @@ n = 5120
 k = 17408
 rules = [
   { rows = [1, 4], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2 },  # r1 697 r4 696
-  { rows = [5, 16], span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 },  # r8 662 r16 498
+  { rows = [5, 12], span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 },  # r8 662
+  { rows = [13, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 8, stages = 3, split = 0 },  # r16 594 (vs 533)
 ]
 
 [[gemm]]  # 27B attention / gdn out
@@ -659,13 +667,14 @@ rules = [
   { rows = [5, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r8 658 r16 533
 ]
 
-[[gemm]]  # Muse DFlash2 ffn gate|up (x5)
+[[gemm]]  # Muse DFlash2 ffn gate|up (x5), and the Muse target's mlp gate|up
 format = "nvfp4"
 n = 39936
 k = 6656
 rules = [
   { rows = [1, 4], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 814 r4 822
-  { rows = [5, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r8 814 r16 590
+  { rows = [5, 8], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r8 814
+  { rows = [9, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4, bn = 128, cw = 8, stages = 3, split = 0 },  # r12 740 r16 738 (vs 655/612)
 ]
 
 [[gemm]]  # Muse DFlash2 context k|v
@@ -705,21 +714,40 @@ rules = [
   { rows = [9, 16], nt = 4, warps = 16, unroll = 4 },  # r16 630
 ]
 
-[[gemm]]  # Muse DFlash2 ffn down (x5)
+[[gemm]]  # Muse DFlash2 ffn down (x5), and the Muse target's mlp down
 format = "nvfp4"
 n = 6656
 k = 19968
 rules = [
-  { rows = [1, 16], span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 },  # r1 731 r4 729 r8 712 r16 532
+  { rows = [1, 8], span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 },  # r1 731 r4 729 r8 712
+  { rows = [9, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 8, stages = 3, split = 0 },  # r12 734 r16 726 (vs 680/536)
 ]
 
-[[gemm]]  # Muse DFlash2 attn output (x5)
+[[gemm]]  # Muse DFlash2 attn output (x5), and the Muse target's attention out
 format = "nvfp4"
 n = 6656
 k = 4096
 rules = [
   { rows = [1, 8], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r1 620 r4 620 r8 620
   { rows = [9, 16], span = 128, chunks = 4, nt = 4, warps = 4, unroll = 2 },  # r16 591
+]
+
+# The Muse-Glimmer-1.5-30B target's other NVFP4 shapes (hidden 6656): the K partition (128, 4) of this table's
+# nvfp4_k128, which they took before; the wide-tile TMA GEMM where it won as above (GB/s, nvfp4_k128's in brackets).
+[[gemm]]  # Muse-Glimmer-1.5-30B attention q|k|v
+format = "nvfp4"
+n = 8704
+k = 6656
+rules = [
+  { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 128, cw = 8, stages = 3, split = 0 },  # r1 808 r2 805 r4 805 r8 806 r12 784 r16 784 (vs 605/604/605/650/640/576)
+]
+
+[[gemm]]  # Muse-Glimmer-1.5-30B lm head
+format = "nvfp4"
+n = 202048
+k = 6656
+rules = [
+  { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 128, cw = 8, stages = 3, split = 0 },  # r1 816 r2 814 r4 811 r8 808 r12 784 r16 779 (vs 704/702/677/699/563/474)
 ]
 
 [[gemm]]  # MiniCPM5-1B q|k|v

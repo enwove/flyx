@@ -3381,10 +3381,16 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     // Multi-slice layer_by_layer manifests assume slice_rows(rows, sub_rows) from row 0; when pos_begin is not a
     // multiple of prefill_align (> 1), layer_major_boundaries shifts sub-pass cuts onto alignment boundaries (and may
     // add a slice), so plan-active layer_by_layer admission refuses unaligned starts (backends/cuda/regions/plan.cpp).
+    // A layer-major pass holds as many sub-passes as its rows need: the backend sizes its slots from the shape (CUDA
+    // prefill_layout: the sub-passes of the widest pass) and the manifest prices their rows.  kSearchSlices bounds how
+    // far a pass's kernels narrow, never its rows: a pass wider than 8 kernels of the cap is cut at the cap (a long
+    // prompt streams its weights once a pass, not once every 8 sub-passes), a narrower one into at most 8.
     const auto& passes = req.work.prefill_passes;
     const int align = passes ? std::max(1, passes->align) : 1;
     const bool layered = req.state.allow_layer_by_layer && (!passes || passes->begin % align == 0);
-    cands = default_candidate_shapes(rows, min_sh, max_sub, {layered ? 8 : 1, align});
+    cands = default_candidate_shapes(rows, min_sh, max_sub,
+                                     layered ? LayerSliceLimits{kSearchSlices, align}
+                                             : LayerSliceLimits{kPassByPass, align});
   }
 
   // Two manifests give the intercept and slope of workspace and activations. Reuse either

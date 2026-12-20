@@ -9,6 +9,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/norm.cuh"
+#include "ops/draft/ref.h"
 #include "ops/sampling/sampling.h"
 
 namespace flyx::cuda {
@@ -198,18 +199,20 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
   }
 }
 
-// ops/draft/ref.h's best_first_tree on the selector's scores (the walk's chain, then branches best first), the tree
-// written as the round reads it (TreeRows).  One block of 32 * min(k, 32) threads: warp w scores candidates w, w + 32,
-// ... of the node being expanded (as k_selector_walk does), the block normalises them, warp 0 picks the next node.
-// With the test's drafts (P->oracle_len), a chain of them.
+// ops/draft/ref.h's best_first_tree on the selector's scores (the walk's chain for its first `trunk` drafts,
+// ops::tree_trunk; then branches best first), the tree written as the round reads it (TreeRows).  One block of
+// 32 * min(k, 32) threads: warp w scores candidates w, w + 32, ... of the node being expanded (as k_selector_walk
+// does), the block normalises them, warp 0 picks the next node.  With the test's drafts (P->oracle_len), a chain of
+// them.
 __global__ void k_selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
-                                int rank, const bf16* pred, const bf16* succ, int width, int depths,
+                                int rank, const bf16* pred, const bf16* succ, int width, int depths, int trunk,
                                 const int* oracle, int* drafts, TreeRows* tree, float softcap, int softcap_mode,
                                 const DevGen* G, bool cache_pr) {
   pdl_trigger();
   constexpr int kRows = FLYX_MAX_ROWS;
   extern __shared__ float tree_smem[];
-  float* val = tree_smem;                           // [kRows * k]: node n's child c at n * k + c; -inf: none, or taken
+  // [kRows * k]: node n's child c at n * k + c; -inf: none (a node at depth `depths` keeps its row -inf), or taken
+  float* val = tree_smem;
   float* score = tree_smem + kRows * k;             // [k]: the node being expanded, its candidates' scores
   bf16* s_pr = reinterpret_cast<bf16*>(score + k);  // [rank] when cache_pr: cached pred[row_tok[n]]
   __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows];
@@ -261,7 +264,7 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
         for (int c = threadIdx.x; c < k; c += blockDim.x) val[n * k + c] = row_val[n] + (score[c] - m - logf(z));
       }
       __syncthreads();
-      if (T > 0.f && n < min(width, depths)) {  // the trunk, sampling: the walk's coupled choice (k_selector_walk)
+      if (T > 0.f && n < trunk) {  // the trunk, sampling: the walk's coupled choice (k_selector_walk)
         if (threadIdx.x == 0) {
           int best = 0;
           float bs = -INFINITY;
@@ -283,7 +286,7 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
       }
       if (warp == 0) {  // the highest-valued child: ties to the lower index (the earlier node, the lower candidate)
         // The trunk (the walk's chain): node n's children only, node n being the trunk's last.
-        const int from = n < min(width, depths) ? n * k : 0;
+        const int from = n < trunk ? n * k : 0;
         float bv = -INFINITY;
         int bi = -1;
         for (int i = from + lane; i < (n + 1) * k; i += 32)
@@ -360,14 +363,15 @@ __global__ void k_tap_hc_mean(const float* x, int H, int streams, float* feats, 
   }
 }
 
-// grid (layers * nkv, rows); block hd.
-__global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int nkv, int hd,
-                               const DevParams* P, int pos_sel, int skip_if_noop, kv16* dK, kv16* dV,
-                               size_t layer_stride, const double* rope, int ring) {
-  pdl_trigger();
+// A block's head of row r of kv (layer and head by blockIdx.x) into a sequence's caches: k_draft_ctx_kv's, and
+// k_draft_ctx_kv_seqs' for its sequence (the same code in both kernels).
+__device__ __forceinline__ void draft_ctx_kv_block(const float* kv, int ld, const float* k_norms, float eps,
+                                                   double theta, int nkv, int hd, const DevParams* P, int pos_sel,
+                                                   int skip_if_noop, kv16* dK, kv16* dV, size_t layer_stride,
+                                                   const double* rope, int ring, int r) {
   extern __shared__ float sh[];
   if (skip_if_noop && P->noop) return;
-  const int layer = blockIdx.x / nkv, kh = blockIdx.x - layer * nkv, r = blockIdx.y, d = threadIdx.x;
+  const int layer = blockIdx.x / nkv, kh = blockIdx.x - layer * nkv, d = threadIdx.x;
   const int pos = (pos_sel == kPosStart ? P->start : P->position) + r;
   const float* row = kv + size_t(r) * ld + size_t(layer) * 2 * nkv * hd;
   const float v = row[kh * hd + d];
@@ -384,6 +388,26 @@ __global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, fl
   const size_t at = size_t(layer) * layer_stride + (size_t(cell) * nkv + kh) * hd + d;
   dK[at] = kv16_of(out);
   dV[at] = kv16_of(row[nkv * hd + kh * hd + d]);
+}
+
+// grid (layers * nkv, rows); block hd.
+__global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int nkv, int hd,
+                               const DevParams* P, int pos_sel, int skip_if_noop, kv16* dK, kv16* dV,
+                               size_t layer_stride, const double* rope, int ring) {
+  pdl_trigger();
+  draft_ctx_kv_block(kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dK, dV, layer_stride, rope, ring,
+                     blockIdx.y);
+}
+
+// grid (layers * nkv, a sequence's rows at most, sequences); block hd.  Row blockIdx.y of sequence blockIdx.z.
+__global__ void k_draft_ctx_kv_seqs(const __grid_constant__ CtxKvSeqs t, const float* kv, int ld,
+                                    const float* k_norms, float eps, double theta, int nkv, int hd, int pos_sel,
+                                    int skip_if_noop, const double* rope) {
+  pdl_trigger();
+  const CtxKvSeq& q = t.e[blockIdx.z];
+  if (int(blockIdx.y) >= q.rows) return;
+  draft_ctx_kv_block(kv + size_t(q.first) * ld, ld, k_norms, eps, theta, nkv, hd, q.P, pos_sel, skip_if_noop, q.dK,
+                     q.dV, q.layer_stride, rope, q.ring, blockIdx.y);
 }
 
 constexpr int kMtpThreads = 512;
@@ -491,15 +515,30 @@ __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather_hc(const DevParams* 
   mtp_gather_row(e, ef, h, we, wh_c, offset, eps, H, cat + size_t(blockIdx.x) * 2 * H);
 }
 
-__global__ void k_hring_put(const DevParams* P, int pos_sel, int skip_if_noop, const float* hn, int ldh, int rows,
-                            float* hring, int H) {
-  pdl_trigger();
+// A block's row r of a sequence's `rows` rows of hn into its ring: k_hring_put's, and k_hring_put_seqs' for its
+// sequence (the same code in both kernels).
+__device__ __forceinline__ void hring_put_block(const DevParams* P, int pos_sel, int skip_if_noop, const float* hn,
+                                                int ldh, int rows, float* hring, int H, int r) {
   if (skip_if_noop && P->noop) return;
-  const int r = blockIdx.x;
   if (r < rows - kHring) return;  // only the last kHring rows land in the ring
   const int base = pos_sel == kPosStart ? P->start : P->position;
   float* dst = hring + size_t((base + r) % kHring) * H;
   for (int c = threadIdx.x; c < H; c += blockDim.x) dst[c] = hn[size_t(r) * ldh + c];
+}
+
+__global__ void k_hring_put(const DevParams* P, int pos_sel, int skip_if_noop, const float* hn, int ldh, int rows,
+                            float* hring, int H) {
+  pdl_trigger();
+  hring_put_block(P, pos_sel, skip_if_noop, hn, ldh, rows, hring, H, blockIdx.x);
+}
+
+// grid (a sequence's rows at most, sequences).  Row blockIdx.x of sequence blockIdx.y.
+__global__ void k_hring_put_seqs(const __grid_constant__ HringSeqs t, int pos_sel, int skip_if_noop, const float* hn,
+                                 int ldh, int H) {
+  pdl_trigger();
+  const HringSeq& q = t.e[blockIdx.y];
+  if (int(blockIdx.x) >= q.rows) return;
+  hring_put_block(q.P, pos_sel, skip_if_noop, hn + size_t(q.first) * ldh, ldh, q.rows, q.hring, H, blockIdx.x);
 }
 
 // The hidden row 0 of mtp_gather reads (h0, else the ring's at base - 1) copied to out.
@@ -563,6 +602,18 @@ void mtp_gather(const DevParams* P, int pos_sel, bool skip_if_noop, const float*
 void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int rows, float* hring,
                int H, cudaStream_t st) {
   k_hring_put<<<rows, 256, 0, st>>>(P, pos_sel, skip_if_noop, hn, ldh, rows, hring, H);
+}
+
+void hring_put_seqs(const HringSeq* seqs, int n, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int H,
+                    cudaStream_t st) {
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("hring_put_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  HringSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  int rows = 0;
+  for (int i = 0; i < n; ++i) rows = std::max(rows, t.e[i].rows);
+  if (rows > 0) k_hring_put_seqs<<<dim3(rows, n), 256, 0, st>>>(t, pos_sel, skip_if_noop, hn, ldh, H);
 }
 
 void pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* hring, int H, float* out,
@@ -665,7 +716,8 @@ void selector_tree(const DevParams* P, const int* cand, const float* unary, int 
   bool cache_pr = false;
   const size_t smem = tree_shared_bytes(k, rank, pred != nullptr, &cache_pr);
   k_selector_tree<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, depths,
-                                                         oracle, drafts, tree, softcap, softcap_mode, G, cache_pr);
+                                                         ops::tree_trunk(width, depths), oracle, drafts, tree,
+                                                         softcap, softcap_mode, G, cache_pr);
 }
 
 void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams) {
@@ -692,6 +744,20 @@ void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, doub
   k_draft_ctx_kv<<<dim3(layers * nkv, rows), hd, hd * sizeof(float), st>>>(kv, ld, k_norms, eps, theta, nkv, hd, P,
                                                                             pos_sel, skip_if_noop, dK, dV,
                                                                             layer_stride, rope_table(theta, hd), ring);
+}
+
+void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, const float* k_norms, float eps,
+                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st) {
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("draft_ctx_kv_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  CtxKvSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  int rows = 0;
+  for (int i = 0; i < n; ++i) rows = std::max(rows, t.e[i].rows);
+  if (rows > 0)
+    k_draft_ctx_kv_seqs<<<dim3(layers * nkv, rows, n), hd, hd * sizeof(float), st>>>(
+        t, kv, ld, k_norms, eps, theta, nkv, hd, pos_sel, skip_if_noop, rope_table(theta, hd));
 }
 
 }  // namespace flyx::cuda

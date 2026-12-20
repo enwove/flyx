@@ -148,7 +148,7 @@ void special_spelling_across_modes(Engine& e) {
   const int32_t im_end = tok.added_id("<|im_end|>");
   check(im_end >= 0 && tok.special(im_end), "<|im_end|> is one of the tokenizer's special tokens");
   auto count = [&](const std::vector<int32_t>& ids) { return std::count(ids.begin(), ids.end(), im_end); };
-  // Long enough that the prewarm's checkpoint is kept in host memory (Session's kSnapshotWorth: 256 tokens).
+  // Long enough that the prewarm's checkpoint is kept in host memory (snapshot_worth.h: kSnapshotFloorTokens, 256).
   std::string instructions;
   while (tok.encode(instructions).size() < 300) instructions += "Answer briefly. ";
   Request warm;

@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "core/interfaces/hybrid_limits.h"
 #include "flyx/backend_abi.h"
 
 #if defined(__CUDACC__)
@@ -21,7 +22,7 @@
 namespace flyx::cuda {
 
 constexpr int kHybridMaxRows = 16;  // a round's rows (FLYX_MAX_ROWS)
-constexpr int kHybridMaxJobs = 8;   // experts one layer visit hands the CPU at most
+using interfaces::kHybridMaxJobs;  // experts one layer visit hands the CPU at most (the planner prices the same)
 // A visit's CPU pairs: an expert takes a row at most once.
 constexpr int kHybridMaxPairs = kHybridMaxJobs * kHybridMaxRows;
 constexpr uint32_t kHybridRefused = 0x80000000u;  // ticket: the CPU did not compute this generation

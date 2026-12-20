@@ -8,10 +8,15 @@
 //      asserting monotonic resident_bytes decrease, monotonic makespan non-decrease, hand-plan fit at every feasible
 //      point, and refusal below floor.
 //   6. Real Inkling-2-Mini NVFP4 Part 1 N-layers-resident host table when FLYX_HAND_PLAN_MODEL is set.
+#include <algorithm>
+#include <bit>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -573,12 +578,75 @@ void test_slice_boundary() {
   check(full_widths(1024, 256, {4, 16}) == std::vector<int>{256}, "exact power-of-two boundary appears once");
   check(full_widths(1025, 512, {4, 16}) == std::vector<int>({512, 272}),
         "one extra row retains an aligned full-pass alternative");
-  check(full_widths(1025, 256, {4, 16}).empty(), "alignment never exceeds the kernel cap");
+  check(full_widths(1025, 256, {4, 16}) == std::vector<int>{256},
+        "past the slice count at the cap: the pass is cut at the cap (5 sub-passes), alignment never past it");
+  check(full_widths(1025, 250, {4, 16}) == std::vector<int>{240}, "an unaligned cap: its aligned width");
   check(full_widths(1025, 512, {1, 16}).empty(), "pass-by-pass admission excludes multi-slice shapes");
   check(full_widths(1025, 512, {}) == std::vector<int>({512, 256, 128, 64, 32, 16}),
         "unrestricted search preserves the default width grid");
   check(full_widths(813, 512, {3, 16}) == std::vector<int>({512, 272}),
         "the boundary follows the slice count and row alignment");
+}
+
+// A long prompt's layer-major passes hold as many sub-passes as their rows need at the kernel cap (kSearchSlices bounds
+// how far a kernel narrows below its pass, never the pass): with kernels of 4,096 rows a 128K prompt has a pass of all
+// its rows (32 sub-passes, one trip over the streamed weights), where a ceiling of 8 sub-passes left passes of 32K rows
+// at most (4 trips).  A pass within 8 kernels of the cap keeps the kernels it had; the grid stays logarithmic.
+void test_long_prompt_slices() {
+  constexpr int kRows = 131072, kMin = 512, kKernel = 4096;
+  auto pass_of = [](const HandPlanShape& sh) { return sh.pass_rows > 0 ? sh.pass_rows : sh.rows; };
+  auto slices_of = [&](const HandPlanShape& sh) {
+    return sh.order == ManifestOrder::layer_by_layer ? (pass_of(sh) + sh.sub_rows - 1) / sh.sub_rows : 1;
+  };
+  auto trips_of = [&](const HandPlanShape& sh) { return (sh.rows + pass_of(sh) - 1) / pass_of(sh); };
+  const auto shapes = plan::default_candidate_shapes(kRows, kMin, kKernel, {plan::kSearchSlices, 1});
+  int most_slices = 0, fewest_trips = INT32_MAX;
+  bool whole = false;
+  for (const auto& sh : shapes) {
+    most_slices = std::max(most_slices, slices_of(sh));
+    fewest_trips = std::min(fewest_trips, trips_of(sh));
+    whole = whole || (sh.order == ManifestOrder::layer_by_layer && sh.pass_rows == 0 && sh.sub_rows == kKernel);
+    check(sh.sub_rows <= kKernel && (sh.order == ManifestOrder::layer_by_layer || pass_of(sh) <= kKernel),
+          "every candidate's kernel is within the 4,096-row cap");
+    // Past 8 sub-passes only where the cap makes a pass need them, and then at the cap's width.
+    const bool cut_at_cap = pass_of(sh) > plan::kSearchSlices * kKernel && sh.sub_rows == kKernel;
+    check(slices_of(sh) <= plan::kSearchSlices || cut_at_cap,
+          "more than 8 sub-passes only for a pass wider than 8 kernels of the cap, cut at the cap");
+  }
+  check(whole && fewest_trips == 1 && most_slices == kRows / kKernel,
+        "128K rows: one pass of all of them, 32 sub-passes of 4,096 rows (" + std::to_string(most_slices) + ")");
+  // Within the cap the kernels are what they were: a 4K prompt at a 4,096-row cap cuts its pass into at most 8.
+  {
+    std::vector<int> subs;
+    for (const auto& sh : plan::default_candidate_shapes(4096, 256, 4096, {plan::kSearchSlices, 1}))
+      if (sh.order == ManifestOrder::layer_by_layer && sh.pass_rows == 0) subs.push_back(sh.sub_rows);
+    check(subs == std::vector<int>({2048, 1024, 512}), "a 4K prompt's whole-pass kernels: halves down to an eighth");
+  }
+  // The pass-by-pass domain (an unaligned start, a backend without layer-major passes) stays pass-by-pass, past the cap
+  // too.
+  for (const auto& sh : plan::default_candidate_shapes(kRows, kMin, kKernel, {plan::kPassByPass, 1}))
+    check(sh.order == ManifestOrder::pass_by_pass, "pass-by-pass limits keep layer-major shapes out");
+  // The search stays bounded: power-of-two pass widths, and as many kernel widths each, at 1M rows too.
+  for (const int rows : {kRows, 1 << 20}) {
+    for (const int kernel : {kKernel, 16384}) {
+      for (const int count : {plan::kSearchSlices, plan::kAnySlices}) {
+        const auto grid = plan::default_candidate_shapes(rows, kMin, kernel, {count, 64});
+        const int widths = int(std::bit_width(unsigned(rows / kMin))) + 1;  // rows down to kMin, and rows itself
+        std::set<std::tuple<int, int, int>> seen;
+        bool cut_whole = false;
+        for (const auto& sh : grid) {
+          seen.insert({int(sh.order), sh.sub_rows, sh.pass_rows});
+          cut_whole = cut_whole || (sh.order == ManifestOrder::layer_by_layer && sh.pass_rows == 0);
+          check(sh.order == ManifestOrder::pass_by_pass || sh.sub_rows % 64 == 0,
+                "every kernel width keeps the 64-row alignment");
+        }
+        check(cut_whole && seen.size() == grid.size() && int(grid.size()) <= widths * widths,
+              std::to_string(rows) + " rows, kernels of " + std::to_string(kernel) + ", limit " +
+                  std::to_string(count) + ": " + std::to_string(grid.size()) +
+                  " distinct shapes within the grid's square, a layer-major pass of all the rows among them");
+      }
+    }
+  }
 }
 
 // Verifies joint shape (pass_rows x sub_rows) + residency trade-off and pass_rows JSON round-trip.
@@ -1513,6 +1581,7 @@ int main(int argc, char** argv) {
   test_tight_ram_solved_by_gpu_residency();
   test_monotonic_device_budget_sweep_synthetic();
   test_slice_boundary();
+  test_long_prompt_slices();
   test_joint_shape_and_residency_tradeoff();
   test_row_result_hold_decision();
   test_pinned_in_other_phase_constraint();

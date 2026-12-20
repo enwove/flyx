@@ -46,7 +46,7 @@ __host__ __device__ constexpr bool fp4_skinny_active(int cc) {
 #else
   const unsigned mask = tables::kReachFp4Skinny[tables::arch_bucket(cc)][R16 ? 1 : 0];
   bool hit = false;
-#define X(i, span, ch, nt, w, u) \
+#define X(i, span, ch, nt, w, u, bn, cw, st, sp) \
   if ((mask & (1u << i)) && span == SPAN && ch == CH && nt == NT && w == WARPS && u == UNROLL) hit = true;
   FLYX_FP4_SKINNY(X)
 #undef X
@@ -64,7 +64,7 @@ __host__ __device__ constexpr bool fp4_mt_active(int cc) {
 #else
   const unsigned mask = tables::kReachFp4Skinny[tables::arch_bucket(cc)][1];
   bool hit = false;
-#define X(i, span, ch, nt, w, u) \
+#define X(i, span, ch, nt, w, u, bn, cw, st, sp) \
   if ((mask & (1u << i)) && span == SPAN && ch == CH && w == CH) hit = true;
   FLYX_FP4_SKINNY(X)
 #undef X
@@ -1014,9 +1014,8 @@ bool gemm_mt_cfg_compiled(int cfg) {
 }
 
 template <int SPAN, int CH, int NT, int WARPS, int UNROLL>
-void launch_skinny_fp4(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
-                       float* y, int ldy, int rows, bool accumulate, const Launch& L) {
-  const bf16* xh = (x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K)).hi;  // only the high part is used
+void launch_skinny_fp4(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
+                       int ldy, int rows, bool accumulate, const Launch& L) {
   const dim3 grid(ceil_div(N, 8 * NT));
   if (rows <= 8) {
     if constexpr (fp4_skinny_active<SPAN, CH, NT, false, WARPS, UNROLL>(0))
@@ -1032,7 +1031,7 @@ void launch_skinny_fp4(const float* x, int ldx, const uint8_t* Q, const uint8_t*
 }
 
 const Fp4Config kFp4Configs[] = {
-#define X(i, span, ch, nt, w, u) {span, ch, nt, w, u},
+#define X(i, span, ch, nt, w, u, bn, cw, st, sp) {span, ch, nt, w, u, bn, cw, st, sp},
     FLYX_FP4_SKINNY(X)
 #undef X
 };
@@ -1041,9 +1040,14 @@ const int kFp4ConfigCount = FLYX_FP4_SKINNY_COUNT;
 
 void gemm_fp4_skinny_cfg(int cfg, const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
                          int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
+  if (cfg < 0 || cfg >= kFp4ConfigCount) std::abort();
+  const bf16* xh = (x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K)).hi;  // only the high part is used
+  // A wide-tile TMA configuration on its kernel where the GPU and the call allow it (sm_120a), else on the plain kernel
+  // of its tile, warps and unrolling: the same bits (its span and chunks).
+  if (kFp4Configs[cfg].bn && gemm_fp4_tma(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, kFp4Configs[cfg], L)) return;
   switch (cfg) {
-#define X(i, span, ch, nt, w, u) \
-  case i: launch_skinny_fp4<span, ch, nt, w, u>(x, ldx, Q, S, RS, N, K, y, ldy, rows, accumulate, L); break;
+#define X(i, span, ch, nt, w, u, bn, cw, st, sp) \
+  case i: launch_skinny_fp4<span, ch, nt, w, u>(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, L); break;
     FLYX_FP4_SKINNY(X)
 #undef X
     default: std::abort();

@@ -832,6 +832,45 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
   }
 }
 
+// A 128K prompt on the MoE rig, whose 20 GiB of experts stream through a 12 GiB device, over a link a tenth as fast
+// (2.5 GB/s: there each trip over the streamed weights costs more than the pass's compute hides; at the rig's own
+// 25 GB/s the attention's compute hides them and every width costs about the same) with kernels of 4,096 rows (a
+// session's K/V geometry may cap them so): its layer-major passes hold as many sub-passes as their rows need, so it
+// streams its weights fewer times than passes of 8 sub-passes (32K rows, 4 trips) would.
+void test_long_prompt_layer_major() {
+  constexpr int kRows = 131072, kKernel = 4096;
+  MoeShape sh;
+  MoeRig rig(sh);
+  for (double* rate : {&rig.hw.pcie_h2d_bytes_per_ms, &rig.hw.pcie_d2h_bytes_per_ms, &rig.hw.stage_bytes_per_ms,
+                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms,
+                       &rig.hw.pcie_mapped_bytes_per_ms})
+    *rate *= 0.1;
+  rig.req.state.max_prefill_rows = kKernel;
+  rig.req.work.max_ctx = kRows + 4096;
+  UnifiedPlanner planner;
+  PlanRequest req = rig.req;
+  req.work.rows = kRows;
+  req.work.pos_begin = 0;
+  req.work.is_decode_round = false;
+  const double t0 = now_ms();
+  const UnifiedPlan p = planner.plan(req);
+  const double ms = now_ms() - t0;
+  check(p.ok, "128K prompt: plan ok: " + p.error);
+  const int pass = p.shape.pass_rows > 0 && p.shape.pass_rows < kRows ? p.shape.pass_rows : kRows;
+  const bool layered = p.shape.order == ManifestOrder::layer_by_layer && p.shape.sub_rows > 0 && p.shape.sub_rows < pass;
+  const int slices = layered ? (pass + p.shape.sub_rows - 1) / p.shape.sub_rows : 1;
+  const int trips = (kRows + pass - 1) / pass;
+  std::printf("  128K prompt: plan %.2f ms (manifest builds %d, %.2f ms), shape %s pass %d sub %d: %d sub-passes, %d "
+              "trips over the weights, total %.1f ms\n",
+              ms, rig.builds, rig.build_ms, layered ? "lbl" : "pbp", pass, p.shape.sub_rows, slices, trips,
+              p.total_cost_ms);
+  check(layered && slices > 8 && p.shape.sub_rows <= kKernel,
+        "128K prompt: a layer-major pass of more than 8 sub-passes of at most 4,096 rows (" + std::to_string(slices) +
+            ")");
+  check(trips < 4, "128K prompt: fewer trips over the streamed weights than passes of 8 sub-passes take (" +
+                       std::to_string(trips) + " < 4)");
+}
+
 void test_dflash2_host_codebooks_placement() {
   auto make_rig = [](bool sparse_codebooks) {
     MoeShape sh;
@@ -1002,6 +1041,7 @@ int main(int argc, char** argv) {
   test_walk_digest();
   test_dflash2_host_codebooks_placement();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
+  test_long_prompt_layer_major();
   if (dump) std::fclose(dump);
   return flyx::test::finish("unified_planner_test");
 }

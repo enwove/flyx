@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include "backends/cuda/kernels/attn_prep.cuh"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -64,8 +65,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
       }
       rpos = ax == 0 ? pt : (ax == 1 ? ph : pw);
     }
-    if (rope) rope_cs_inv(rpos, rope[d], &cs[d], &cs[half + d], mrope.yarn.mscale());
-    else rope_cs(rpos, d, rot_dim, theta, &cs[d], &cs[half + d], mrope.yarn);
+    attn_prep_factors(rpos, d, rot_dim, theta, rope, cs, mrope.yarn);
   }
   const int h_end = min(nh + nkv, (blockIdx.x + 1) * hpb);
   for (int hidx = blockIdx.x * hpb; hidx < h_end; ++hidx) {
@@ -75,23 +75,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
     const float* norm_w = is_q ? q_norm : k_norm;  // null: no norm (block-uniform, like is_q)
     float nv = src[d];
     if (bias) nv += bias[(is_q ? q_off : k_off) + head * hd + d];  // the row's q or k bias
-    if (norm_w) {
-      const float v = nv, nw = norm_w[d];  // the weight loads with v, not after the sum
-      const float inv = rsqrtf(block_sum(v * v) / hd + eps);
-      nv = v * inv * (norm_offset + nw);
-    } else {
-      __syncthreads();  // what block_sum's barriers do otherwise: the last head's reads of sh before this one's write
-    }
-    sh[d] = nv;
-    __syncthreads();
-    float out = nv;
-    if (d < rot_dim) {
-      const int i = d < half ? d : d - half;
-      const float c = cs[i], s = cs[half + i];
-      // The roundings spelled out (nvcc contracts x c - y s either way, by architecture): k_attn_prep_pass's and
-      // FlashForms' rotations take the same, so a row's q and K are one kernel's bits whichever rotates it.
-      out = d < half ? __fmaf_rn(nv, c, -__fmul_rn(sh[d + half], s)) : __fmaf_rn(nv, c, __fmul_rn(sh[d - half], s));
-    }
+    const float out = attn_prep_head(nv, d, norm_w, norm_offset, eps, hd, rot_dim, cs, sh);
     if (is_q) {
       q_out[(size_t(r) * nh + head) * hd + d] = out;
     } else if (slot >= 0) {  // block-uniform, like is_q
@@ -111,8 +95,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
           kv.vscales(cell)[size_t(cell) * nkv + head] = vsc;
         }
       } else {
-        static_cast<kv16*>(kv.k)[at] = kv.saturate ? kv16_of(out) : __float2half_rn(out);
-        static_cast<kv16*>(kv.v)[at] = kv.saturate ? kv16_of(vv) : __float2half_rn(vv);
+        attn_prep_kv16(static_cast<kv16*>(kv.k), static_cast<kv16*>(kv.v), at, out, vv, kv.saturate);
       }
       if (kv.kq)
         write_strata_codes<Compact, false>(kv, nkv, hd, slot, head, d, strata_base, out, vv, sh + hd + rot_dim);
@@ -797,7 +780,7 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
                                    nkv, hd, P, pos_sel, skip_if_noop, q_out, kv, pos_add, hpb, tree, rtab, strata_base,
                                    mrope, bias, v_eps);
   };
-  if (hd == 256 && kv.bits == 3 && kv.words == 24) run(std::true_type{});
+  if (kv.compact(hd)) run(std::true_type{});
   else run(std::false_type{});
   return false;
 }
@@ -935,12 +918,13 @@ void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, 
 
 // The rows attention() gives the tensor-core prefill kernels: more causal rows than a round has,
 // unless the options ask for the float32 kernel, of a shape attention_flash takes (it declines the others): a sliding
-// window's on a binary16 cache with no first positions kept for good; at head dim 512 (k_flash_prefill512) binary16
-// caches and no window.
+// window's on a binary16 cache with no first positions kept for good, at every head dim; at head dim 512
+// (k_flash_prefill512) binary16 caches only.
 bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const Launch& L) {
   if (rows <= FLYX_MAX_ROWS || L.round_rows || opts(L).attention == kAttnSplit) return false;
-  if (hd == 512) return !kv.fp8() && window == 0;
-  return attention_head_dim(hd) && (window == 0 || (kv.sink == 0 && !kv.fp8()));
+  if (hd != 512 && !attention_head_dim(hd)) return false;
+  if (hd == 512 && kv.fp8()) return false;
+  return window == 0 || (kv.sink == 0 && !kv.fp8());
 }
 
 bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const Launch& L) {
@@ -964,7 +948,8 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
   if (forms.cs || forms.q8) throw std::logic_error("attention: FlashForms on the tensor-core prefill kernel alone");
   if (causal && rows > FLYX_MAX_ROWS && !L.round_rows && !attention_head_dim(hd)) {
     // A prefill pass at head dim 512 that the tensor-core kernel does not take (option attention=split; a sliding
-    // window, which k_flash_prefill512 has not; FP8 caches are refused there at load): attention_split 16 rows at a
+    // window over a cache with first positions kept for good (KvRef::sink), whose slots k_flash_prefill512 does not
+    // map; FP8 caches are refused there at load): attention_split 16 rows at a
     // time, as many as the prefill partials hold where that kernel is on (alloc_rows), each row the bits it has alone
     // at the pass's splits, into float32 rows (the caller's: attention_flash_takes tells it where).  A wide round's
     // rows take attention_split together below, as at every head dim.
