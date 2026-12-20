@@ -104,9 +104,9 @@ class Tokenizer {
   const PieceCacheSlot* find_cached_piece(std::string_view key, uint32_t hash) const noexcept;
   void insert_cached_piece(std::string_view key, uint32_t hash, const int32_t* vals, size_t nvals) const;
   void encode_pieces(const std::vector<std::string_view>& pieces, std::vector<int32_t>* out) const;
-  void encode_uncached(std::string_view piece, std::vector<int32_t>* sym, MergeScratch* merge_scratch = nullptr) const;
+  void encode_uncached(std::string_view piece, std::vector<int32_t>* sym, MergeScratch& merge_scratch) const;
   void character_symbols(std::string_view piece, std::vector<int32_t>* sym) const;
-  void merge(std::vector<int32_t>* sym, MergeScratch* scratch = nullptr) const;
+  void merge(std::vector<int32_t>* sym, MergeScratch& scratch) const;
 
   // Contiguous token byte arena (two allocations total instead of N std::string objects).
   std::vector<char> token_data_;
