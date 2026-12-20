@@ -1293,7 +1293,9 @@ if(TARGET flyx-cuda)
   flyx_add_golden_test(golden_cuda_llama ARGS cuda llama)
   flyx_add_golden_test(golden_cuda_llama_unfused ARGS cuda llama ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_llama_rows_mma ARGS cuda llama ENV FLYX_BACKEND_OPTIONS=rows_attention_from=0)
-  # The tiny Llama's NVFP4 copy, held to its own plain decoding: tree rounds past 16 rows on gemm_fp4_rows.
+  # The tiny Llama's NVFP4 copy, held to its own plain decoding: tree rounds past 16 rows on gemm_fp4_rows. On sm_120a
+  # its passes of more than 16 rows take NVFP4 inputs by default (rounds bf16 ones), so a prompt in one such pass is
+  # held to that decoding with bf16 inputs (--activations bf16).
   flyx_add_golden_test(golden_cuda_llama_nvfp4 ARGS cuda llama_nvfp4)
   flyx_add_golden_test(golden_cuda_llama_nvfp4_unfused ARGS cuda llama_nvfp4 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   # A V-LoRA (the target's own adapters, ABI 43) on every pass: against transformers with it merged, with the generic

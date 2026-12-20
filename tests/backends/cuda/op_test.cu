@@ -243,6 +243,10 @@ void run_shard_gemm() {
   test_draft_pick(20000, 512, true);
   test_draft_pick(200, 256, false);
   test_draft_pick(3000, 5120, false, false);  // K 5120 (the 27B's): the one-row tables past 48 KB of shared memory
+  // bf16 heads of every width pick from their 1-bit copy, the exact scores' loads 4096 values a pass: one pass, a
+  // short second one, two whole ones
+  for (int K : {4096, 5120, 8192}) test_draft_pick(2048, K, true);
+  test_draft_pick(5000, 6656, true);  // a second pass of 2560, and a wide pick's 1024 candidates
   test_draft_pick_rough(20000, 512);          // EAGLE-4's candidate head
   test_draft_pick_blocks();
   test_draft_pick_fp4();  // a head kept as NVFP4 planes (HeadBlock::wn)

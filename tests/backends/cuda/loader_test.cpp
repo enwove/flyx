@@ -1227,6 +1227,34 @@ void clustered_assistant_head() {
   require(supported(&m, g, &why), "an assistant head scored whole, of GGML blocks");
 }
 
+// Drafts pick from a 1-bit copy of a head of whole groups of 128 values and kDraftPickFloats tokens or more, bf16 or
+// packed, whatever its width, unless draft_head=full asks for the whole head.
+void sign_head_widths() {
+  BackendOptions o;
+  HeadBlock h;
+  h.vocab = 151936;
+  for (const bool packed : {false, true}) {
+    h.w = packed ? nullptr : reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
+    h.wb.data = packed ? reinterpret_cast<const uint8_t*>(uintptr_t(16)) : nullptr;
+    for (const int hidden : {2560, 4096, 5120, 6656, 8192, 16384}) {
+      h.hidden = hidden;
+      require(want_sign_head(h, o), "a head of any width a multiple of 128 picks from its 1-bit copy");
+    }
+    h.hidden = 5184;  // 81 groups of 64: not whole groups of 128
+    require(!want_sign_head(h, o), "a head of part of a group of 128 reads its whole rows");
+  }
+  h.hidden = 6656;
+  h.vocab = kDraftPickFloats - 1;
+  require(!want_sign_head(h, o), "a vocabulary under kDraftPickFloats reads the whole head");
+  h.vocab = 151936;
+  o.full_draft_head = true;
+  require(!want_sign_head(h, o), "draft_head=full reads the whole head");
+  o.full_draft_head = false;
+  h.w = nullptr;
+  h.wb.data = nullptr;
+  require(!want_sign_head(h, o), "a head of neither bf16 rows nor packed ones has no 1-bit copy");
+}
+
 // An FP8 cache is refused at load where its kernels do not take the attention's shape, head dim 512 (Gemma 4's global
 // layers) among them, with the shapes an FP8 cache takes.
 void fp8_cache_shapes() {
@@ -6163,6 +6191,7 @@ int main(int argc, char** argv) {
     tuning_table_counts();
     drafter_dimensions();
     clustered_assistant_head();
+    sign_head_widths();
     fp8_cache_shapes();
     target_kv_fp8_unsupported_shape();
     draft_kv_fp8_unsupported_falls_back_to_kv16();

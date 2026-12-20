@@ -1198,25 +1198,33 @@ bool parse_options(const char* text, BackendOptions* o, std::string* err) {
 }
 
 // Whether the model's NVFP4 weights take NVFP4 inputs in passes of more than 16 rows (FLYX_ACT_NVFP4_BF16: the W4A4
-// kernels): all of them or none, on a device that has those kernels, every K a multiple of 128 (their tile).
-// A contract this backend cannot compute fails here rather than turning into another one.
+// kernels), on a device that has those kernels.  The prefill GEMMs pick them by K (gemm_prefill.cu w4a4: K a multiple
+// of 128, their tile), so where any 2D NVFP4 weight takes them every one of such a K does, and the others (another K,
+// which those kernels do not take) take bf16 ones; 3D expert stacks take what their kernels give them (FLYX_ACT_FORMAT,
+// option moe_nvfp4).  A contract this backend cannot compute fails here rather than turning into another one.
 bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err) {
-  int with = 0, without = 0;
+  constexpr int64_t kTile = 128;
+  int with = 0;
+  const flyx_tensor_view* bf16_in_tile = nullptr;  // a 2D NVFP4 weight of such a K without NVFP4 inputs
   for (int i = 0; i < desc.n_weights; ++i) {
     const flyx_weight& w = desc.weights[i];
     if (!w.t || (w.t->dtype != FLYX_DT_NVFP4 && w.t->dtype != FLYX_DT_GGML_NVFP4)) continue;
     if (w.activations != FLYX_ACT_NVFP4_BF16) {
-      if (w.t->ndim == 2) ++without;  // 3D MoE experts always use bf16 activations (FLYX_ACT_FORMAT)
+      if (w.t->ndim == 2 && w.t->shape[1] % kTile == 0 && !bf16_in_tile) bf16_in_tile = w.t;
       continue;
     }
     ++with;
-    if (w.t->ndim != 2 || w.t->shape[1] % 128)
-      return *err = std::string(w.t->name) + ": NVFP4 inputs need K a multiple of 128 (use --activations exact)", false;
+    if (w.t->ndim != 2 || w.t->shape[1] % kTile)
+      return *err = std::string(w.t->name) + ": NVFP4 inputs need K a multiple of 128 (asked for with --activations "
+                    "nvfp4; left unset, such matrices take bf16 inputs)", false;
   }
-  if (with && without) return *err = "NVFP4 weights that round their inputs apart: one model, one way", false;
+  if (with && bf16_in_tile)
+    return *err = std::string(bf16_in_tile->name) + ": bf16 inputs beside NVFP4 weights of NVFP4 inputs, at a K the "
+                  "W4A4 kernels take (they pick by K: one K, one way)", false;
   if (with && !gemm_w4a4_supported())
-    return *err = "the model's NVFP4 weights take NVFP4 inputs, which this device or build cannot compute (use "
-                  "--activations exact)", false;
+    return *err = "the model's NVFP4 weights take NVFP4 inputs, which this device or build cannot compute (they need "
+                  "the FP4 tensor cores of sm_120a: RTX 50 series, RTX PRO Blackwell; leave --activations unset for bf16 "
+                  "inputs here, or use --activations bf16)", false;
   *on = with > 0;
   return true;
 }

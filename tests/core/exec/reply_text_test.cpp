@@ -103,7 +103,8 @@ int32_t token_of(const Tokenizer& tok, const std::string& bytes) {
 }
 
 // `ids` pushed in every grouping there is (2^(n-1) of them: a speculative round of any width at any point): each shows
-// the same text, ends on the same stop string and publishes the same tokens, those of the rule a byte at a time.
+// the same text, ends on the same stop string, publishes the same tokens and counts the same tokens as the reply's,
+// those of the rule a byte at a time.
 void every_grouping(const Tokenizer& tok, const std::vector<int32_t>& ids, const std::vector<std::string>& stop,
                     const std::string& what) {
   std::string text;
@@ -116,6 +117,10 @@ void every_grouping(const Tokenizer& tok, const std::vector<int32_t>& ids, const
     ++covered;
   }
   const std::vector<int32_t> want_tokens(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(covered));
+  // The reply's tokens: up to the one whose text reaches the stop string's last byte (all of them with no stop).
+  size_t generated = 0;
+  for (size_t reach = 0; generated < ids.size() && (want_stop.empty() || reach < want.size() + want_stop.size());)
+    reach += tok.token_bytes(ids[generated++]).size();
   const size_t n = ids.size();
   int differ = 0;
   for (uint32_t cuts = 0; cuts < (1u << (n - 1)); ++cuts) {  // bit i: a push ends after token i
@@ -135,14 +140,16 @@ void every_grouping(const Tokenizer& tok, const std::vector<int32_t>& ids, const
     }
     reply.end();
     const bool same = seen.text == want && reply.stop_string() == want_stop && seen.tokens == want_tokens &&
-                      reply.published() == covered && seen.whole;
+                      reply.published() == covered && reply.generated() == generated && seen.whole;
     if (!same && differ++ < 4)
       check(false, what + ", pushes of " + groups + " tokens: shows '" + seen.text + "' (want '" + want +
                        "'), stop '" + reply.stop_string() + "' (want '" + want_stop + "'), published " +
-                       std::to_string(reply.published()) + " (want " + std::to_string(covered) + ")");
+                       std::to_string(reply.published()) + " (want " + std::to_string(covered) + "), generated " +
+                       std::to_string(reply.generated()) + " (want " + std::to_string(generated) + ")");
   }
-  check(differ == 0, what + ": every grouping of " + std::to_string(n) + " tokens shows '" + want + "' and stops at '" +
-                         want_stop + "' (" + std::to_string(differ) + " differ)");
+  check(differ == 0, what + ": every grouping of " + std::to_string(n) + " tokens shows '" + want + "', stops at '" +
+                         want_stop + "' and has " + std::to_string(generated) + " tokens (" + std::to_string(differ) +
+                         " differ)");
 }
 
 }  // namespace

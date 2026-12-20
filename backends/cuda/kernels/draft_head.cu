@@ -28,7 +28,7 @@ constexpr int kPickThreads = 1024;
 constexpr int kPerThread = 4;      // each thread's best rough scores
 constexpr int kPool = kPickThreads * kPerThread;
 constexpr int kCandCap = kDraftCandCap;  // candidates scored exactly: the kDraftCands best and their ties
-constexpr int kPickChunks = 16;    // 8-value loads a lane takes of a candidate row: K <= 4096
+constexpr int kPickChunks = 16;    // 8-value loads a lane has in flight of a candidate row: 4096 values a pass
 
 // grid N; block 128.  Bit j of word w of row n set when weight 32 w + j >=
 // +0; the scale of each 64 weights their mean |w| (bf16).  Laid out by tiles
@@ -536,8 +536,9 @@ void launch_draft_select(float* rough, int ld, int V, int rows, const Launch& L,
 }
 
 // grid (rows, cap / 8); block 256: warp w scores candidate 8 blockIdx.y + w, the bf16 head row
-// against x with lanes over K (lane l the 8-value chunks l, l + 32, ..; all its loads in flight), a
-// fixed tree across the warp.
+// against x with lanes over K (lane l the 8-value chunks l, l + 32, ..), a fixed tree across the
+// warp.  A lane's loads of 4096 values of the row (kPickChunks) in flight at a time, a pass after
+// another for a wider row: each lane's chunks in K's order whatever K, as k_draft_score_gen adds them.
 __global__ void __launch_bounds__(256) k_draft_score(float* rough, int ld_rough, const bf16* __restrict__ W, int K,
                                                      const float* x, int ldx, int cap) {
   const int r = blockIdx.x, lane = threadIdx.x & 31, c = blockIdx.y * 8 + (threadIdx.x >> 5);
@@ -548,25 +549,30 @@ __global__ void __launch_bounds__(256) k_draft_score(float* rough, int ld_rough,
   if (c >= reinterpret_cast<const int*>(row)[2 * cap]) return;
   const uint4* wr = reinterpret_cast<const uint4*>(W + size_t(cand_i[c]) * K);
   const float* xr = x + size_t(r) * ldx;
-  uint4 a[kPickChunks];
-#pragma unroll
-  for (int m = 0; m < kPickChunks; ++m) {
-    const int q = lane + 32 * m;
-    a[m] = q < K / 8 ? __ldg(wr + q) : make_uint4(0, 0, 0, 0);
-  }
+  const int n8 = K / 8;
   float s = 0.f;
+#pragma unroll 1
+  for (int q0 = 0; q0 < n8; q0 += 32 * kPickChunks) {  // K <= 4096: one pass
+    uint4 a[kPickChunks];
 #pragma unroll
-  for (int m = 0; m < kPickChunks; ++m) {
-    const int q = lane + 32 * m;
-    if (q >= K / 8) break;
-    const float4 x0 = *reinterpret_cast<const float4*>(xr + 8 * q), x1 = *reinterpret_cast<const float4*>(xr + 8 * q + 4);
-    const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-    const uint32_t wa[4] = {a[m].x, a[m].y, a[m].z, a[m].w};
+    for (int m = 0; m < kPickChunks; ++m) {
+      const int q = q0 + lane + 32 * m;
+      a[m] = q < n8 ? __ldg(wr + q) : make_uint4(0, 0, 0, 0);
+    }
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wa[e]));
-      s = __fmaf_rn(f.x, xv[2 * e], s);
-      s = __fmaf_rn(f.y, xv[2 * e + 1], s);
+    for (int m = 0; m < kPickChunks; ++m) {
+      const int q = q0 + lane + 32 * m;
+      if (q >= n8) break;
+      const float4 x0 = *reinterpret_cast<const float4*>(xr + 8 * q);
+      const float4 x1 = *reinterpret_cast<const float4*>(xr + 8 * q + 4);
+      const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+      const uint32_t wa[4] = {a[m].x, a[m].y, a[m].z, a[m].w};
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wa[e]));
+        s = __fmaf_rn(f.x, xv[2 * e], s);
+        s = __fmaf_rn(f.y, xv[2 * e + 1], s);
+      }
     }
   }
 #pragma unroll
@@ -1019,7 +1025,7 @@ void draft_score_bf16(const float* x, int ldx, const bf16* W, const float* bias,
   const dim3 grid(rows, cap / 8);
   const bool fast_aligned = (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
                             (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
-  if (!accumulate && !bias && softcap <= 0.f && K <= 4096 && fast_aligned) {
+  if (!accumulate && !bias && softcap <= 0.f && fast_aligned) {
     if (L) launch_dependent(k_draft_score, grid, dim3(256), *L, rough, ld, W, K, x, ldx, cap);
     else k_draft_score<<<grid, 256, 0, st>>>(rough, ld, W, K, x, ldx, cap);
   } else {
