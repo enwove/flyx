@@ -781,6 +781,25 @@ void UnifiedPlan::update_pinned_reads(std::unordered_set<uint64_t>& pinned) cons
     if (pageable_host_read(walk_plan, size_t(o.id))) pinned.erase(object_key_of(o));
 }
 
+bool holds_every_weight(const UnifiedPlan& plan) {
+  if (!plan.ok) return false;
+  if (plan.manifest) {
+    for (const ResourceObject& o : plan.manifest->objects) {
+      if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
+      if (o.id < 0 || size_t(o.id) >= plan.walk_plan.keep.size() || plan.walk_plan.keep[size_t(o.id)] != Keep::resident)
+        return false;
+    }
+    return true;
+  }
+  return std::all_of(plan.layers.begin(), plan.layers.end(), [](const LayerResidency2D& l) {
+    return l.dense_on_device && l.resident_experts >= l.total_experts;
+  });
+}
+
+bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout) {
+  return asked || !decode_layout || holds_every_weight(*decode_layout);
+}
+
 UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanRequest& req, int64_t post_ctx,
                                                                 uint64_t previous_hash) {
   const int64_t alloc_ctx = std::max<int64_t>({post_ctx, req.work.max_ctx, 1});

@@ -234,6 +234,19 @@ struct UnifiedPlan {
   bool prefill_depth_probe_won = false;
 };
 
+// Whether a solved layout keeps every weight of the model on the device: each weight object (the target's and its
+// drafters') Keep::resident, none streamed, read in place from host memory or computed on the CPU (by its walk plan;
+// by its layer summary where it carries no manifest).  A plan not solved holds none.
+bool holds_every_weight(const UnifiedPlan& plan);
+
+// Whether a load keeps its draft trees (EngineOptions::draft_trees).  Asked for (--draft-trees, FLYX_DRAFT_TREES=1):
+// always.  On only by default (Model::draft_trees_by_default): while the decode layout the load solved with them holds
+// every weight on the device (holds_every_weight).  Their rounds' graphs and rows take device memory the weights would
+// have, and a model that already reads weights over the link pays that link again for each extra row a tree verifies,
+// so where any weight is off the device the load runs chains.  No layout solved (a host backend, no measured speeds):
+// kept, nothing is off a device.
+bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout);
+
 // Callbacks connecting UnifiedPlanner to a model's manifest & per-step work without leaking models/ into core/plan/.
 using BuildManifestForRequestFn = std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)>;
 using EstimateWorkForStepFn =

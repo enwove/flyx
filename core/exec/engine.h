@@ -172,7 +172,8 @@ struct EngineOptions {
   // and acceptance; with a pinned width, the drafter's tree of that many drafts in place of its chain.  FLYX_DRAFT_TREES
   // says too.  Not given: on where the model's drafter takes them by default and no width is pinned
   // (Model::draft_trees_by_default: DFlash2, DSpark and EAGLE-4 on attention-only targets, EAGLE-4 beside a gated
-  // delta net too).  The output is the same either way.
+  // delta net too) and the device holds every weight beside them (plan::keeps_draft_trees: else chains, the load opened
+  // again without them).  The output is the same either way.
   bool draft_trees = false;
   bool draft_trees_given = false;
   // Intra-round confidence optimal stopping on drafters that support adaptive plans; FLYX_ADAPTIVE=0 turns it off.
@@ -907,6 +908,11 @@ class Engine {
   // explicit expert placement selects the legacy weight loader. Other routes keep static sizing.
   bool unified_manifest_load_ = false;
   bool packed_experts_at_publish_ = false;
+  // This load's draft trees came on by default (Model::draft_trees_by_default), not asked for; and the decode layout it
+  // solved with them left a weight off the device (plan::keeps_draft_trees), so Engine::load opens it again with
+  // chains, before any weight is read.
+  bool trees_by_default_ = false;
+  bool trees_leave_weights_off_ = false;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (clear_model_placement).
   LoadKvGeometry load_kv_geometry_;
