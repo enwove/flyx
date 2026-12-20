@@ -45,10 +45,10 @@ BlockMat block_mat(const uint8_t* data, const uint16_t* scales, int dtype, int r
 }
 
 // Whether drafts pick their candidates from a 1-bit copy of head h (draft_pick, draft_head=pick): a head of whole
-// groups of 128 values and kDraftPickFloats tokens or more, packed or at most 4096 wide.
+// groups of 128 values and kDraftPickFloats tokens or more, bf16 or packed, of any width (the 1-bit scans take K a
+// span of 128 at a time, draft_score_bf16 a bf16 candidate row 4096 values at a time).
 bool want_sign_head(const HeadBlock& h, const BackendOptions& o) {
-  return !o.full_draft_head && (h.w || h.wb.data) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats &&
-         (h.wb.data || h.hidden <= 4096);
+  return !o.full_draft_head && (h.w || h.wb.data) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats;
 }
 
 // Compute a 1-bit SignHead for either a bf16 matrix (w) or a packed GGML BlockMat (wb) into pre-allocated dst_bits /
