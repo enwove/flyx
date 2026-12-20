@@ -54,6 +54,7 @@
 #include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
+#include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/ple_prefetch.h"
 #include "backends/cuda/runtime/vision_disk.h"
@@ -478,6 +479,11 @@ struct RowBufs {
   // MTP step's three each), for every row of the whole pass (never a sub-pass's), in the row buffers a pass borrows.
   float* in_embeds = nullptr;
   int32_t *in_embed_rows = nullptr, *in_pos3d = nullptr;
+  // A plan's own buffers (LayerMajor::pass_rings): the pass rings (window_ring.h pass_ring_layout) of passes of
+  // pass_ring_rows rows at once, which a sliding-window cache's wider passes write and read through
+  // (window_pass_ring); null in the shared prefill buffers and a session's own rows, whose passes the rings take.
+  uint8_t* pass_rings = nullptr;
+  int pass_ring_rows = 0;
   float* lora = nullptr;  // the target's adapters' first products (RowNeeds::lora a row; none without adapters)
   float* lora_part = nullptr;  // their slices' sums (lora_down_rows; RowNeeds::lora_part a row, kLoraEarlyRows rows)
   float* pli = nullptr;  // the pass's per-layer inputs (RowNeeds::per_layer a row; Gemma 4's E2B / E4B)
@@ -541,6 +547,8 @@ struct RowNeeds {
   int rel_q = 0, max_rel_nh = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   size_t pending_post_conv_weights = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
+  // The sliding-window caches a pass ring takes (window_pass_ring_caches), in the state table's order.
+  std::vector<PassRingCache> pass_rings;
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
   // every MoE block's experts MXFP4 pass experts (mxfp4_pass_moe: gpt-oss's): a pass's rows through the experts at
@@ -852,6 +860,9 @@ struct LayerMajor {
   // The AttnRes bank's, the prelude's and the loop bank's entries the prefill program keeps (layer_major_depths).
   int res_depth = 0, prelude_depth = 0, loop_depth = 0;
   bool depths = false;          // the depths were counted (a prefill plan was lowered)
+  // The buffers hold pass rings (RowBufs::pass_rings): a plan's own (flyx_program::temporary or layer_by_layer), the
+  // ones whose passes may run wider than a session's sliding-window rings take.
+  bool pass_rings = false;
   DevParams* params = nullptr;  // a sub-pass's device parameters (P moved to its first row), `slots` of them
 };
 // A layer-major pass cuts on the recurrence grid and keeps both sides on the prefill arithmetic path.
@@ -1345,9 +1356,9 @@ struct flyx_seq {
   // prefill loan's, runs as one up to max_pass_rows).
   int max_ctx = 0, cap = 0, rows_cap = 0, pass_cap = 0;
   // The most rows one pass run as one takes on this session (a pageable K/V layer's ring of slots holds that many,
-  // beside its recent window, and an attention block's window ring past the window), and the most rows a pass may run
-  // past its intra-pass snapshot before a window ring wraps over the window there: what seq_limits reports, each at
-  // least rows_cap.
+  // beside its recent window, and an attention block's window ring past the window where no pass ring takes its
+  // cache: window_ring_pass_rows), and the most rows a pass may run past its intra-pass snapshot before a window ring
+  // wraps over the window there: what seq_limits reports, each at least rows_cap.
   int max_pass_rows = 0;
   int ring_snap_cap = 0;
   cudaStream_t st = nullptr;
@@ -2235,6 +2246,18 @@ inline int layer_major_rows_of(const flyx_plan* p) { return p->pass_by_pass ? 0 
 LayerMajor prefill_layout(const flyx_bmodel* m, int rows, int sub_rows, LayerMajor lm);
 size_t prefill_carried_bytes(const flyx_bmodel* m, int rows, const LayerMajor& lm, uint64_t* carried_bytes_per_row);
 size_t prefill_layout_bytes(const flyx_bmodel* m, int rows, const LayerMajor& lm, uint64_t* carried_bytes_per_row);
+// The sliding-window caches a pass ring takes (RowNeeds::pass_rings): a target's cache of one layer (KvSpec::window,
+// not a drafter's, not a QSA layer's) that only the target's attention blocks over a window without an indexer read.
+std::vector<PassRingCache> window_pass_ring_caches(const flyx_bmodel* m);
+// The pass ring a prompt pass of `rows` rows writes and reads cache kv through, in the plan's buffers b (a KvRef of
+// its slots), where the session's ring takes fewer rows past its window (op_sizing::window_ring_room); else a KvRef
+// with k null, the pass on the session's ring.  Throws where it would take one that b does not hold.
+KvRef window_pass_ring(const flyx_seq* s, const RowBufs& b, int kv, int rows);
+// Before the pass's attention prep: the window before s->position copied into the pass ring, its other slots zeroed;
+// after its attention: the rows the session's ring keeps copied back (window_ring.h WindowPassCopies).  On st, in
+// stream order with the pass (prompt passes run eagerly: never in a graph capture).
+void window_pass_ring_begin(const flyx_seq* s, int kv, const KvRef& ring, int rows, cudaStream_t st);
+void window_pass_ring_end(const flyx_seq* s, int kv, const KvRef& ring, int rows, cudaStream_t st);
 
 // Class 1 (paged per-layer workspace): op-specific temporary workspace views over one fixed-VA range in PagedRuntime
 // (WorkspaceOpKind and layout_prefill_workspace live in runtime/prefill_workspace_layout.h).

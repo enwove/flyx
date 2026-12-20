@@ -239,6 +239,39 @@ bool experts_take_q8(const Block& blk) {
 }
 }  // namespace
 
+std::vector<PassRingCache> window_pass_ring_caches(const flyx_bmodel* m) {
+  const std::vector<char> drafter = drafter_owned_blocks(m);
+  std::vector<PassRingCache> out;
+  for (size_t i = 0; i < m->states.kv.size(); ++i) {
+    const KvSpec& k = m->states.kv[i];
+    if (k.window <= 0 || k.draft || k.layers != 1 || k.sparse) continue;
+    const int kv = int(i);
+    PassRingCache c{kv, k.window, k.nkv, k.hd, k.fp8, false};
+    bool read = false, other = false;
+    for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+      const Block& blk = m->blocks[bi];
+      if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv) {
+        // A drafter's step (Gemma 4's assistant) reads the session's ring after the pass, as it would have been.
+        if (drafter[bi]) continue;
+        other = other || a->window <= 0 || a->index_state >= 0;
+        read = true;
+        c.window = std::max<int64_t>(c.window, a->window);
+        c.read_later = c.read_later || a->kv_shared;
+      } else if (const auto* r = std::get_if<RelAttnBlock>(&blk); r && r->kv == kv) {
+        other = true;  // rel_attn_layer writes its wide passes in pieces of its ring
+      } else if (const auto* d = std::get_if<DSparkLayer>(&blk); d && d->kv == kv) {
+        other = true;
+      } else if (const auto* f = std::get_if<DFlashBlock>(&blk); f && f->kv == kv) {
+        other = true;
+      } else if (const auto* e = std::get_if<Eagle4Block>(&blk); e && e->attn.kv == kv) {
+        other = true;
+      }
+    }
+    if (read && !other) out.push_back(c);
+  }
+  return out;
+}
+
 RowNeeds row_needs(const flyx_bmodel* m) {
   RowNeeds n;
   int k = 0;  // largest GEMM K
@@ -450,6 +483,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   // Settled here once, so a prefill workspace quote reads them without a look over the blocks.
   n.load_q8 = hc_made_q8(m, n) || (n.q8_drafter && !n.q8_target);
   n.decode_once_from = decode_once_first_width(m);
+  n.pass_rings = window_pass_ring_caches(m);
   return n;
 }
 
@@ -823,6 +857,17 @@ void carve_prefill(const flyx_bmodel* m, int rows, LayerMajor* lm, RowBufs* buff
     buffers->in_embeds = reinterpret_cast<float*>(inputs);
     buffers->in_embed_rows = reinterpret_cast<int32_t*>(inputs + size_t(rows) * m->hidden * sizeof(float));
     buffers->in_pos3d = buffers->in_embed_rows + rows;
+  }
+  // A plan's own buffers: the pass rings of its passes' rows at once (a sub-pass's in layer-major order), which its
+  // passes past a session's sliding-window ring room write and read those caches through (window_pass_ring); in the
+  // set, so every quote of a plan's own buffers holds them.  None in the shared buffers, nor without such a cache.
+  if (lm->pass_rings) {
+    const int at_once = lm->sub_rows ? lm->sub_rows : rows;
+    const PassRingLayout rings = pass_ring_layout(m->need.pass_rings, int(m->states.kv.size()), at_once);
+    if (rings.bytes) {
+      buffers->pass_rings = static_cast<uint8_t*>(take(size_t(rings.bytes)));
+      buffers->pass_ring_rows = at_once;
+    }
   }
 }
 }  // namespace
@@ -1810,11 +1855,114 @@ QsaShape qsa_shape(const flyx_bmodel* m, int kv) {
 
 // Whether an attention block reads cache kv through a sliding window (AttnBlock::window: gpt-oss's).  attn_layer
 // writes a pass's rows into the window's ring before it attends, in one piece (rel_attn_layer and the drafters'
-// contexts write a wide pass's rows in sub-chunks), so a pass takes no more rows than the ring holds past the window.
+// contexts write a wide pass's rows in sub-chunks), so a pass takes no more rows than the ring holds past the window,
+// or, where a pass ring takes the cache (window_pass_ring_caches), a wider one writes and attends through that.
 bool attn_window_ring(const flyx_bmodel* m, int kv) {
   for (const Block& blk : m->blocks)
     if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv && a->window > 0) return true;
   return false;
+}
+
+namespace {
+const PassRingCache* pass_ring_cache(const flyx_bmodel* m, int kv) {
+  for (const PassRingCache& c : m->need.pass_rings)
+    if (c.kv == kv) return &c;
+  return nullptr;
+}
+
+// The copies take the pass's position from the host: a capture would replay them at the position it saw.
+void refuse_pass_ring_capture(cudaStream_t st) {
+  cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(st, &capturing));
+  if (capturing != cudaStreamCaptureStatusNone)
+    throw std::logic_error("cuda: a pass ring's copies in a graph capture");
+}
+
+// Positions [first, first + count) from a ring of `from_slots` slots to one of `to_slots`, `row` bytes a slot: one
+// copy a run of slots both hold in order (ring_runs).
+void copy_ring_positions(const void* from, int64_t from_slots, void* to, int64_t to_slots, size_t row, int64_t first,
+                         int64_t count, cudaStream_t st) {
+  for (const RingRun& r : ring_runs(first, count, from_slots, to_slots))
+    CK(cudaMemcpyAsync(static_cast<uint8_t*>(to) + size_t(r.first % to_slots) * row,
+                       static_cast<const uint8_t*>(from) + size_t(r.first % from_slots) * row, size_t(r.count) * row,
+                       cudaMemcpyDefault, st));
+}
+
+void clear_ring_positions(void* ring, int64_t slots, size_t row, int64_t first, int64_t count, cudaStream_t st) {
+  for (const RingRun& r : ring_runs(first, count, slots, 0))
+    CK(cudaMemsetAsync(static_cast<uint8_t*>(ring) + size_t(r.first % slots) * row, 0, size_t(r.count) * row, st));
+}
+
+// The copies of a pass of `rows` rows from s->position through `ring` (window_pass_copies), and the bytes a slot of
+// the cache's K (and V) and of its scales.
+struct PassRingCopies {
+  WindowPassCopies at;
+  size_t row = 0, scale_row = 0;
+};
+PassRingCopies pass_ring_copies(const flyx_seq* s, int kv, const KvRef& ring, int rows) {
+  const PassRingCache* c = pass_ring_cache(s->m, kv);
+  if (!c || !ring.k || ring.ring <= 0) throw std::logic_error("cuda: no pass ring for cache " + std::to_string(kv));
+  PassRingCopies p;
+  p.at = window_pass_copies(s->position, rows, c->window, s->kv[size_t(kv)].ring, ring.ring);
+  p.row = size_t(c->nkv) * size_t(c->hd) * (c->fp8 ? 1 : sizeof(kv16));
+  p.scale_row = c->fp8 ? size_t(c->nkv) * sizeof(float) : 0;
+  return p;
+}
+}  // namespace
+
+KvRef window_pass_ring(const flyx_seq* s, const RowBufs& b, int kv, int rows) {
+  const KvBuf& kb = s->kv[size_t(kv)];
+  const PassRingCache* c = pass_ring_cache(s->m, kv);
+  if (!c || !kb.swa_ring || kb.ring <= 0) return {};
+  const int64_t room = flyx::interfaces::op_sizing::window_ring_room(kb.ring, c->window, kb.sink);
+  if (rows <= room) return {};
+  if (!b.pass_rings || rows > b.pass_ring_rows || kb.sink != 0 || kb.vk || kb.pageable || kb.qsa_host() || kb.kq)
+    throw std::logic_error("cuda: a pass of " + std::to_string(rows) + " rows, more than the " + std::to_string(room) +
+                           " cache " + std::to_string(kv) + "'s ring holds past its window, without a pass ring for it");
+  const PassRingLayout layout = pass_ring_layout(s->m->need.pass_rings, int(s->m->states.kv.size()), b.pass_ring_rows);
+  const PassRingPlace& p = layout.place[size_t(kv)];
+  uint8_t* base = b.pass_rings + p.at;
+  KvRef r;
+  r.k = base + p.planes.k;
+  r.v = base + p.planes.v;
+  if (c->fp8) {
+    r.ks = reinterpret_cast<float*>(base + p.planes.ks);
+    r.vs = reinterpret_cast<float*>(base + p.planes.vs);
+  }
+  r.ring = int(p.slots);
+  return r;
+}
+
+void window_pass_ring_begin(const flyx_seq* s, int kv, const KvRef& ring, int rows, cudaStream_t st) {
+  refuse_pass_ring_capture(st);
+  const PassRingCopies p = pass_ring_copies(s, kv, ring, rows);
+  const KvRef cache = s->kv[size_t(kv)].ref();
+  const int64_t slots = s->kv[size_t(kv)].ring;
+  const WindowPassCopies& at = p.at;
+  clear_ring_positions(ring.k, ring.ring, p.row, at.clear_first, at.clear_count, st);
+  clear_ring_positions(ring.v, ring.ring, p.row, at.clear_first, at.clear_count, st);
+  copy_ring_positions(cache.k, slots, ring.k, ring.ring, p.row, at.in_first, at.in_count, st);
+  copy_ring_positions(cache.v, slots, ring.v, ring.ring, p.row, at.in_first, at.in_count, st);
+  if (p.scale_row) {
+    clear_ring_positions(ring.ks, ring.ring, p.scale_row, at.clear_first, at.clear_count, st);
+    clear_ring_positions(ring.vs, ring.ring, p.scale_row, at.clear_first, at.clear_count, st);
+    copy_ring_positions(cache.ks, slots, ring.ks, ring.ring, p.scale_row, at.in_first, at.in_count, st);
+    copy_ring_positions(cache.vs, slots, ring.vs, ring.ring, p.scale_row, at.in_first, at.in_count, st);
+  }
+}
+
+void window_pass_ring_end(const flyx_seq* s, int kv, const KvRef& ring, int rows, cudaStream_t st) {
+  refuse_pass_ring_capture(st);
+  const PassRingCopies p = pass_ring_copies(s, kv, ring, rows);
+  const KvRef cache = s->kv[size_t(kv)].ref();
+  const int64_t slots = s->kv[size_t(kv)].ring;
+  const WindowPassCopies& at = p.at;
+  copy_ring_positions(ring.k, ring.ring, cache.k, slots, p.row, at.back_first, at.back_count, st);
+  copy_ring_positions(ring.v, ring.ring, cache.v, slots, p.row, at.back_first, at.back_count, st);
+  if (p.scale_row) {
+    copy_ring_positions(ring.ks, ring.ring, cache.ks, slots, p.scale_row, at.back_first, at.back_count, st);
+    copy_ring_positions(ring.vs, ring.ring, cache.vs, slots, p.scale_row, at.back_first, at.back_count, st);
+  }
 }
 
 // Whether that cache goes to host memory (BackendOptions::qsa_host): asked for, or (auto) where the layout puts
@@ -3044,9 +3192,15 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (b.swa_ring) {
       const int win = b.window > 0 ? b.window : k.window;
       s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, b.ring - win - b.sink));
-      // A temporary plan's passes (a prefill loan's) run as one only as far as the ring holds past the window.
-      if (attn_window_ring(m, int(s->kv.size())))
-        s->max_pass_rows = std::min(s->max_pass_rows, std::max(s->rows_cap, b.ring - win - b.sink));
+      // A temporary plan's passes (a prefill loan's) run as one only as far as the ring holds past the window, unless
+      // the plan's pass ring takes the cache's wider passes (window_pass_ring): then as wide as the plan's buffers.
+      const int kv_i = int(s->kv.size());
+      if (attn_window_ring(m, kv_i)) {
+        const bool pass_ring = b.sink == 0 && std::any_of(m->need.pass_rings.begin(), m->need.pass_rings.end(),
+                                                          [&](const PassRingCache& c) { return c.kv == kv_i; });
+        s->max_pass_rows = int(std::min<int64_t>(
+            s->max_pass_rows, window_ring_pass_rows(b.ring, win, b.sink, s->rows_cap, pass_ring)));
+      }
     }
     // A QSA layer's K/V in host memory: on the device the positions below sink (every position a row that keeps all
     // its groups reads, the prompt's dense rows among them), the cache's slots (at least the most groups a tile reads:

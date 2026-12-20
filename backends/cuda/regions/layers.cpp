@@ -1799,10 +1799,17 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     attn_out_project_fused(ps, a, R, ldu, split, fused);
     return;
   }
+  // A prompt pass of more rows than the cache's sliding-window ring holds past its window (a temporary plan's) writes
+  // and attends through the plan's pass ring: the window before it copied in, the rows the ring keeps copied back
+  // after the attention (window_pass_ring).  A block reading another's K/V reads its source's pass ring as it does
+  // the source's cache.
+  const KvRef pass_ring = ps.round || tree ? KvRef{} : window_pass_ring(s, rv.b, a.kv, R);
+  const bool through_pass_ring = pass_ring.k != nullptr;
   // A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B) preps q alone, over what its source layer wrote
   // this pass: no K/V heads and no cache to write (the bind gives it no k norm, bias or v norm either)
-  KvRef kv = a.kv_shared ? KvRef{} : kb.ref();
-  const bool use_stage = !a.kv_shared && !tree && stage_strata(ps, kb, nkv, kv);
+  KvRef kv = a.kv_shared ? KvRef{} : through_pass_ring ? pass_ring : kb.ref();
+  if (through_pass_ring && !a.kv_shared) window_pass_ring_begin(s, a.kv, pass_ring, R, st);
+  const bool use_stage = !a.kv_shared && !tree && !through_pass_ring && stage_strata(ps, kb, nkv, kv);
   // A QSA layer's K/V in host memory: the positions before a pass are there before its rows take their ring cells
   // (a round's rows before a prompt pass among them); a prompt pass's rows, final once written, go there after, by
   // copies on the session's copy stream (beside the pass's work; joined when the pass ends, prefill_ex).  With
@@ -1983,7 +1990,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       // pass past them, where they are (0074).
       const bool direct = s->reads_direct(kb, R, ps.round);
       if (!direct) s->stage_before(kb, 0, R, st);
-      const KvRef kv = direct ? kb.ref() : kb.staged();
+      const KvRef kv = through_pass_ring ? pass_ring : direct ? kb.ref() : kb.staged();
       const float scale = a.scale;
       const float* gate = a.gate ? rv.b.proj + nh * hd : nullptr;
       float* out = split ? nullptr : rv.b.act;
@@ -2011,6 +2018,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       if (!direct) s->stage_after(kb, st);
     }
   }
+  if (through_pass_ring && !a.kv_shared) window_pass_ring_end(s, a.kv, pass_ring, R, st);
   // A round reads the low-bit copy, a few positions the cache; about the switch, its rows replace
   // exact attention's at the switch and past it.
   if (ps.reads_copy(kb)) {
