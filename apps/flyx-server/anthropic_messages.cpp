@@ -189,7 +189,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
     if (c.superseded) return conflict(res);
     if (!c.ok) return send_job_error(res, c.failure);
     if (c.result.usage.finish_reason == FLYX_FINISH_CANCEL)
-      return send_anthropic_error(res, 503, "request cancelled", "overloaded_error");
+      return send_anthropic_error(res, 503, kCancelledMessage, "overloaded_error");
     ojson content = ojson::array();
     if (!c.reasoning.empty()) content.push_back({{"type", "thinking"}, {"thinking", c.reasoning}, {"signature", ""}});
     if (!c.content.empty()) content.push_back({{"type", "text"}, {"text", c.content}});
@@ -224,7 +224,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
         flyx_usage prompt{};
         if (!job->wait_prompt_usage(&prompt, 0)) {
           // Queued or restoring the prefix: keep the stream live before message_start has its prompt counts.
-          const std::string comment = ": keep-alive\n\n";
+          const std::string comment = kKeepAlive;
           if (!sink.write(comment.data(), comment.size()) ||
               !wait_stream(sink, comment, [&](int ms) { return job->wait_prompt_usage(&prompt, ms); }))
             return false;
@@ -329,7 +329,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
             // A superseded live stream ends with the normal message_delta + message_stop terminal sequence
             // (not an SSE error event) so Anthropic SDK clients do not auto-retry the replaced request.
             if (r.usage.finish_reason == FLYX_FINISH_CANCEL && !ev.superseded) {
-              event("error", anthropic_error_body("request cancelled", "overloaded_error"));
+              event("error", anthropic_error_body(kCancelledMessage, "overloaded_error"));
               return true;
             }
             ok = close() &&

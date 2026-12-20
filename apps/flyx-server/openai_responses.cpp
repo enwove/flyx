@@ -503,7 +503,7 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
     }
     return false;  // the client went away
   };
-  if (!replaced) return stream_events(res, ad.job, sched, ad.rec, ": keep-alive\n\n", std::move(write_stream));
+  if (!replaced) return stream_events(res, ad.job, sched, ad.rec, kKeepAlive, std::move(write_stream));
   // Replaced before it started: the job has ended, its end the only event the stream has to tell.
   res.set_header("Cache-Control", "no-cache");
   res.set_chunked_content_provider(

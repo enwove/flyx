@@ -23,6 +23,9 @@ namespace flyx::server {
 struct Server;
 
 inline constexpr const char* kSupersededMessage = "A newer request took over this conversation.";
+inline constexpr const char* kCancelledMessage = "request cancelled";
+// The SSE comment a stream sends while it waits (stream_events' ping where the API has no ping event of its own).
+inline constexpr const char* kKeepAlive = ": keep-alive\n\n";
 
 inline int output_tokens(const flyx_usage& u, int stop_token = -1) {
   return u.new_tokens + (stop_token >= 0 ? 1 : 0);
@@ -53,6 +56,8 @@ void send_openai_error(httplib::Response& res, int status, const std::string& ms
                        const ojson& code = nullptr);
 void send_anthropic_error(httplib::Response& res, int status, const std::string& msg,
                           const char* type = "invalid_request_error");
+// The server's own error envelope, {"error": {"message", "type"}} (no param or code: not an API's).
+void send_error(httplib::Response& res, int status, const std::string& msg, const char* type);
 
 // Shared classification of a terminal JobEvent error across OpenAI Chat, Responses, and Anthropic handlers:
 // each wire endpoint formats its own JSON envelope and wording from this classification.

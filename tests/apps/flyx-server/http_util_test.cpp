@@ -781,6 +781,23 @@ void test_append_json_string() {
   verify(std::string("trunc\xe4\xb8", 7), "truncated_utf8_fallback");
 }
 
+// The three error envelopes: the server's own (message and type alone), OpenAI's (param and code null by default),
+// Anthropic's (an "error" event of type and message), each sent with the status given.
+void test_error_envelopes() {
+  httplib::Response res;
+  send_error(res, 403, "no \"way\"", "permission_error");
+  check(res.status == 403 && res.body == R"({"error":{"message":"no \"way\"","type":"permission_error"}})" &&
+            res.get_header_value("Content-Type") == "application/json",
+        "send_error: {\"error\":{\"message\",\"type\"}} with its status, as JSON");
+  send_openai_error(res, 400, "bad");
+  check(res.status == 400 &&
+            res.body == R"({"error":{"message":"bad","type":"invalid_request_error","param":null,"code":null}})",
+        "send_openai_error: param and code null");
+  send_anthropic_error(res, 500, "boom", "api_error");
+  check(res.status == 500 && res.body == R"({"type":"error","error":{"type":"api_error","message":"boom"}})",
+        "send_anthropic_error: an error event of type and message");
+}
+
 void test_gzip_embedded() {
   check(accepts_gzip("gzip"), "accepts_gzip plain gzip");
   check(accepts_gzip("br, deflate, GZIP;q=0.5"), "accepts_gzip case-insensitive with nonzero q");
@@ -909,6 +926,7 @@ int main() {
   test_read_sampling();
   test_read_ignore_eos();
   test_append_json_string();
+  test_error_envelopes();
   test_gzip_embedded();
   test_classify_job_error();
   test_conversation_id();

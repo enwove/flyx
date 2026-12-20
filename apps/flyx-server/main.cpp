@@ -363,7 +363,7 @@ void add_base_routes(httplib::Server& http, ModelHost& models, const std::string
     bool gzipped = false;
     const bool allow_gzip = accepts_gzip(req.get_header_value("Accept-Encoding"));
     if (!dashboard_file(dashboard_dir, path, allow_gzip, &body, &gzipped)) {
-      send_json(res, 404, {{"error", {{"message", "no such file: /dashboard/" + path}, {"type", "not_found"}}}});
+      send_error(res, 404, "no such file: /dashboard/" + path, "not_found");
       return;
     }
     res.set_header("Cache-Control", "no-cache");
@@ -399,10 +399,8 @@ void add_base_routes(httplib::Server& http, ModelHost& models, const std::string
       msg = e.what();
     } catch (...) {
     }
-    if (req.path.starts_with("/v1/messages"))
-      send_json(res, 500, {{"type", "error"}, {"error", {{"type", "api_error"}, {"message", msg}}}});
-    else
-      send_json(res, 500, {{"error", {{"message", msg}, {"type", "server_error"}}}});
+    if (req.path.starts_with("/v1/messages")) send_anthropic_error(res, 500, msg, "api_error");
+    else send_error(res, 500, msg, "server_error");
   });
 }
 
