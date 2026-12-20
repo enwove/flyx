@@ -3,7 +3,8 @@
 // to the logits for the selection, sel = z + b, in place of the gated scores, sel = p + b; the weights the same
 // function of p either way.  A case where the two choose different experts, ties to the lower expert in both, and, on
 // random routers of 16 and 512 experts (Nano and Flash have 512, top 10), both against a selection written here; with
-// bias_on_logits false (the default), today's selection and weights, bit for bit.
+// bias_on_logits false (the default) under every gating, normalization, bias and expert scale, that selection and its
+// weights bit for bit (written with moe_route's operations in its order).
 
 #include <algorithm>
 #include <cmath>
@@ -36,7 +37,8 @@ Route route(const std::vector<double>& z, const std::vector<double>& b, int top_
 double sigmoid(double v) { return 1.0 / (1.0 + std::exp(-v)); }
 
 // The selection written out: the experts by key, largest first, ties to the lower expert (a stable sort of the ids);
-// the weights p / sum(p) * scale over the chosen (+ norm_eps).
+// the weights p / sum(p) * scale over the chosen (+ norm_eps), p summed in rank order, each operation rounded where
+// moe_route rounds it, so that the weights can be compared bit for bit.
 Route naive(const std::vector<double>& z, const std::vector<double>* b, int top_k, bool gating_sigmoid,
             bool norm_weights, double norm_eps, double scale, bool on_logits) {
   const size_t E = z.size();
@@ -122,8 +124,8 @@ int main() {
     check(scores.idx == want_scores.idx && weights_near(scores.w, want_scores.w), what + ": the bias on the scores");
     check(logits.idx == want_logits.idx && weights_near(logits.w, want_logits.w), what + ": the bias on the logits");
     differ += scores.idx != logits.idx;
-    // bias_on_logits false is today's moe_route: every gating, normalization and scale, the bias or none, the
-    // experts' scales; the call without the argument the same bits
+    // bias_on_logits false: every gating, normalization and scale, the bias or none, the experts' scales; the call
+    // without the argument (the default) the same bits
     for (int variant = 0; variant < 4; ++variant) {
       const bool sigmoid_gating = variant & 1, norm_weights = variant & 2;
       const double norm_eps = norm_weights && t % 2 ? 1e-6 : 0.0;
@@ -143,8 +145,9 @@ int main() {
       const std::string v = what + ", gating " + (sigmoid_gating ? "sigmoid" : "softmax") +
                             (norm_weights ? ", normalized" : "") + (bias ? ", a bias" : "") +
                             (es ? ", expert scales" : "");
-      check(i0 == i1 && w0 == w1, v + ": bias_on_logits false gives the default call's experts and weights");
-      check(i0 == want.idx && weights_near(w0, want.w), v + ": today's selection (p + b, ties to the lower expert)");
+      check(i0 == i1 && w0 == w1, v + ": the default call is bias_on_logits false's, experts and weights");
+      check(i0 == want.idx && w0 == want.w,
+            v + ": the selection on the scores (p + b, ties to the lower expert) and its weights, bit for bit");
     }
   }
   check(differ > 20, "the two bias spaces choose differently on " + std::to_string(differ) + " of 200 random routers");
