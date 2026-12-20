@@ -2158,7 +2158,10 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     return fail_load("invalid context length " + std::to_string(target_ctx));
   opt_.max_ctx = target_ctx;
 
-  // Resolve the cache precision once, before opening the model.
+  // Resolve the cache precision once, before opening the model.  The default's FP8 is a preference: the open below
+  // takes binary16 caches instead where the backend refuses FP8 ones for this model (shapes its FP8 kernels lack),
+  // where an explicit --kv fp8 is refused.
+  const bool kv_fp8_preferred = opt_.kv == FLYX_KV_DEFAULT && model_->kv_fp8_by_default();
   if (opt_.kv == FLYX_KV_DEFAULT)
     opt_.kv = model_->kv_fp8_by_default() ? FLYX_KV_FP8 : FLYX_KV_16;
 
@@ -2204,7 +2207,25 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
                      ". Use --backend cpu_ref for reference execution.");
   }
   open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
-  if (api_->open(&model_->desc(), &open_oo, &bm_) != 0) {
+  int opened = api_->open(&model_->desc(), &open_oo, &bm_);
+  // A plain refusal (-1: not device or host memory, nor a failed device) of the preferred FP8 caches: the same open
+  // with binary16 ones.  The two differ in kv_fp8 alone, so where the second opens the K/V precision is what the
+  // first refused, and opt_.kv says binary16 from here on: the ModelTree's requests, the planner's step work and
+  // every session price and bind binary16 rows, as under --kv 16.
+  if (opened == -1 && kv_fp8_preferred) {
+    const char* message = api_->last_error ? api_->last_error() : nullptr;
+    const std::string fp8_refusal = message && *message ? message : "backend open failed";
+    if (bm_) api_->close(bm_);
+    bm_ = nullptr;
+    open_oo.kv_fp8 = 0;
+    opened = api_->open(&model_->desc(), &open_oo, &bm_);
+    if (opened == 0) {
+      opt_.kv = FLYX_KV_16;
+      log::info("flyx: binary16 K/V caches: the backend refused FP8 ones (%s); --kv fp8 refuses the load",
+                fp8_refusal.c_str());
+    }
+  }
+  if (opened != 0) {
     const char* message = api_->last_error ? api_->last_error() : nullptr;
     return fail_load(message && *message ? message : "unified backend open failed");
   }

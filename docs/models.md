@@ -86,7 +86,7 @@ A row gets the same bits in a round of any width (so speculation never changes t
 
 Beside the linears:
 
-- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) by default on every architecture whose kernels support FP8 K/V (Qwen3.5 / Qwen3.8, Qwen3, Qwen4Exp, Inkling-2, Llama, gpt-oss and Muse Glimmer 1.5; sliding-window layers stay binary16; `--kv 16` selects binary16 everywhere), regardless of free GPU memory. Gemma 4 defaults to binary16 and refuses `--kv fp8` (no FP8 kernels at its global layers' head dim of 512 yet).
+- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) by default on every architecture whose kernels support FP8 K/V (Qwen3.5 / Qwen3.8, Qwen3, Qwen4Exp, Inkling-2, Llama, gpt-oss and Muse Glimmer 1.5; sliding-window layers stay binary16; `--kv 16` selects binary16 everywhere), regardless of free GPU memory. The CUDA FP8 kernels take 1, 2 or 4 query heads per KV head at head dims up to 256, 6 at 128 and 256, 8 at 64, 128 and 256, and 16 at 128: a checkpoint of another shape (Qwen3-14B's 40 query heads over 8 KV heads, 5 a KV head) loads with binary16 K/V under the default, saying so in one line at load (`binary16 K/V caches: the backend refused FP8 ones (...)`), and refuses `--kv fp8` with the shape it lacks. Gemma 4 defaults to binary16 and refuses `--kv fp8` (no FP8 kernels at its global layers' head dim of 512 yet).
 - **Residual stream:** float32; bf16 in prefill passes of stacks whose every residual add is a W4A4 GEMM.
 - **GDN recurrence:** chunked prefill with bf16 products on sm_86, 89, 120 and 121; float32 elsewhere and in rounds.
 - **LoRA adapters:** bf16 weights, float32 inputs and sums.

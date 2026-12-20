@@ -1051,6 +1051,67 @@ void fp8_cache_shapes() {
   a.hd = m.states.kv[0].hd = 256;
   a.rot = 64;
   require(supported(&m, a, &why), "an FP8 cache at head dim 256, 4 query heads a KV head");
+  // Qwen3-14B's global layers: 40 query heads over 8 KV heads of 128, 5 a KV head, which no grouped kernel has
+  a.hd = m.states.kv[0].hd = 128;
+  a.nh = 40;
+  a.nkv = m.states.kv[0].nkv = 8;
+  require(!supported(&m, a, &why) && why.find("an FP8 KV cache needs") != std::string::npos &&
+              why.find("5 (40 over 8) at head dim 128") != std::string::npos,
+          ("an FP8 cache of 5 query heads a KV head is refused, naming the block's shape: " + why).c_str());
+}
+
+// A target attention block of 5 query heads a KV head at head dim 128 (Qwen3-14B's), which the FP8 kernels lack: open
+// refuses its cache in FP8 (kv_fp8=1: an explicit --kv fp8), naming the shape, and opens it in binary16 (kv_fp8=0:
+// what the default K/V takes there, core/exec/engine.cpp load_unified).
+void target_kv_fp8_unsupported_shape() {
+  const flyx_backend_api* api = flyx_backend_get_api();
+  constexpr int H = 64, HD = 128, NH = 40, NKV = 8;
+  std::vector<uint16_t> w_q(size_t(NH * HD) * H, 0x3C00u);
+  std::vector<uint16_t> w_kv(size_t(NKV * HD) * H, 0x3C00u);
+  std::vector<uint16_t> w_o(size_t(H) * (NH * HD), 0x3C00u);
+  flyx_tensor_view views[3]{};
+  views[0].name = "q", views[0].dtype = FLYX_DT_BF16, views[0].ndim = 2;
+  views[0].shape[0] = NH * HD, views[0].shape[1] = H, views[0].data = w_q.data(), views[0].nbytes = w_q.size() * 2;
+  views[1].name = "kv", views[1].dtype = FLYX_DT_BF16, views[1].ndim = 2;
+  views[1].shape[0] = NKV * HD, views[1].shape[1] = H, views[1].data = w_kv.data(), views[1].nbytes = w_kv.size() * 2;
+  views[2].name = "o", views[2].dtype = FLYX_DT_BF16, views[2].ndim = 2;
+  views[2].shape[0] = H, views[2].shape[1] = NH * HD, views[2].data = w_o.data(), views[2].nbytes = w_o.size() * 2;
+  flyx_weight weights[3] = {{&views[0]}, {&views[1]}, {&views[2]}};
+  flyx_state st{};
+  st.kind = FLYX_STATE_KV, st.layers = 1, st.n_kv = NKV, st.head_dim = HD, st.draft = 0;
+  flyx_block blk{};
+  blk.kind = FLYX_BLOCK_ATTN;
+  blk.attn.hidden = H, blk.attn.n_heads = NH, blk.attn.n_kv = NKV, blk.attn.head_dim = HD;
+  blk.attn.theta = 10000.0, blk.attn.body_only = 1;
+  blk.attn.q = 0, blk.attn.k = 1, blk.attn.v = 1, blk.attn.o = 2;
+  blk.attn.q_norm.w = blk.attn.k_norm.w = blk.attn.norm.w = blk.attn.post_norm.w = -1;
+  blk.attn.kv = 0;
+  flyx_model_desc desc{};
+  desc.hidden = H, desc.vocab = 64, desc.weights = weights, desc.n_weights = 3;
+  desc.blocks = &blk, desc.n_blocks = 1, desc.states = &st, desc.n_states = 1;
+  flyx_open_options opts{};
+  opts.max_ctx = 64;
+
+  opts.kv_fp8 = 1;
+  flyx_bmodel* bm = nullptr;
+  const int refused = api->open(&desc, &opts, &bm);
+  const std::string why = refused != 0 && api->last_error() ? api->last_error() : "";
+  require(refused == -1 && bm == nullptr && why.find("an FP8 KV cache needs") != std::string::npos &&
+              why.find("5 (40 over 8) at head dim 128") != std::string::npos,
+          ("a target attention block of 5 query heads a KV head refuses kv_fp8=1 plainly (-1), naming its shape: " +
+           why)
+              .c_str());
+  if (bm) api->close(bm);
+
+  opts.kv_fp8 = 0;
+  bm = nullptr;
+  require(api->open(&desc, &opts, &bm) == 0 && bm != nullptr,
+          "the same target attention block opens under kv_fp8=0 (the default K/V's binary16)");
+  if (bm) {
+    require(bm->states.kv.size() == 1 && !bm->states.kv[0].fp8 && !bm->states.kv[0].draft,
+            "its target K/V cache is binary16");
+    api->close(bm);
+  }
 }
 
 // A draft attention block whose shape FP8 causal kernels reject (e.g. 12 query heads per KV head on an MTP layer
@@ -5480,6 +5541,7 @@ int main(int argc, char** argv) {
     drafter_dimensions();
     clustered_assistant_head();
     fp8_cache_shapes();
+    target_kv_fp8_unsupported_shape();
     draft_kv_fp8_unsupported_falls_back_to_kv16();
     sparse_attention_head_dim();
     post_norm_adapters();
