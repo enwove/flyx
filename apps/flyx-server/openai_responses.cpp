@@ -67,7 +67,8 @@ bool superseded_as_cancelled(JobEvent* ev) {
 // the stream events that build them (`emit`; null when not streaming).
 class Output {
  public:
-  using Emit = std::function<bool(const std::string& type, const ojson& event)>;
+  // An event's fields past its type, given by value: the writer moves them into the event it frames.
+  using Emit = std::function<bool(const std::string& type, ojson event)>;
   // Fast path for high-frequency token/argument deltas when streaming (avoids per-token ojson trees).
   using EmitDelta = std::function<bool(std::string_view type, std::string_view item_id, int output_index,
                                        bool has_content_index, std::string_view delta, bool with_logprobs)>;
@@ -436,9 +437,9 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
   auto write_stream = [r = std::move(r), encrypted, keep, sched, store_response = std::move(store_response),
                        namespaces = std::move(namespaces)](httplib::DataSink& sink, auto& next) mutable {
     int seq = 0;
-    auto write = [&](const std::string& type, const ojson& payload) {
+    auto write = [&](const std::string& type, ojson payload) {
       ojson ev = {{"type", type}, {"sequence_number", seq++}};
-      for (auto it = payload.begin(); it != payload.end(); ++it) ev[it.key()] = it.value();
+      for (auto it = payload.begin(); it != payload.end(); ++it) ev[it.key()] = std::move(it.value());
       return sse_event(sink, type, ev);
     };
     std::string delta_frame;
