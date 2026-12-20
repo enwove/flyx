@@ -109,9 +109,37 @@ void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, c
   draft_pick_topk_seqs(cand_rows, ld, rows, seqs, pos_add, at, idx_out, st);
 }
 
+namespace {
+// Whether a fused norm of R rows of H whose staged rows only W4A4 GEMMs on w read writes them in NVFP4 alone (option
+// norm_a4: rmsnorm_nvfp4 into the scratch's planes, then Launch::a4_k): a prompt pass's rows (more than 16, not a wide
+// round's) on NVFP4 weights that would round rmsnorm_split's float32 rows into those planes themselves
+// (prefill_rows_bf16), H within the kernel's registers.  The same bytes in the planes; no float32 rows written or read.
+// Each caller passes the one GEMM that reads the norm's rows (no sibling projection, adapter or tap reads them), and
+// prefill_rows_bf16 is that GEMM's own choice for K = H (NVFP4 inputs by K: backend.cpp nvfp4_inputs, gemm_prefill.cu
+// w4a4), so a weight of bf16 inputs, or of a K the W4A4 kernels do not take, still gets rmsnorm_split's rows.
+bool norm_a4(const Lin& w, int H, int R, const Launch& L) {
+  return R > 16 && !L.round_rows && opts(L).norm_a4 && !w.packed() && w.q && prefill_rows_bf16(L, w.q, H) &&
+         rmsnorm_nvfp4_takes(H);
+}
+// The norm of R rows of x (float32 or a prompt pass's bf16 residual) into the scratch's NVFP4 planes, and the launch
+// the W4A4 GEMMs that read them take (Launch::a4_k).
+template <class TIn>
+Launch norm_a4_rows(const TIn* x, int ldx, const Norm& n, int R, int H, const Launch& L) {
+  const Scratch& sc = *L.scratch;
+  if (size_t(R) * size_t(H) > sc.abuf_cap)  // the planes hold what af32 does (scratch_carve)
+    throw std::logic_error("cuda: a fused norm's rows in NVFP4 past the scratch");
+  rmsnorm_nvfp4(x, ldx, n.w, n.offset, n.eps, R, H, sc.q4, sc.q4_scale, sc.q4_inv, nullptr, L.st);
+  Launch a4 = L;
+  a4.a4_k = H;
+  return a4;
+}
+}  // namespace
+
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused) {
-  if (fused) {
+  if (fused && norm_a4(w, H, R, L)) {  // the GEMM alone reads the norm's rows: in NVFP4, as it reads them
+    gemm_presplit(w, N, H, out, ld_out, R, false, norm_a4_rows(x, H, n, R, H, L));
+  } else if (fused) {
     rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs());
     gemm_presplit(w, N, H, out, ld_out, R, false, L);
   } else {
@@ -266,10 +294,13 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
   const bool exact_glu = R <= FLYX_MAX_ROWS && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
                          f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
   if (fused) {
-    if (!norm_staged) rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
     // The activation in the gate|up GEMM's epilogue: no float32 gate|up rows (bf16 and NVFP4 weights on both sides).
-    if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed()) {
-      Launch gu = L;
+    const bool glu_epilogue = R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed();
+    // ... whose GEMM alone then reads the norm's rows: in NVFP4, as it reads them, where it takes them so
+    const bool a4 = glu_epilogue && !norm_staged && norm_a4(f.w_gu, H, R, L);
+    if (!norm_staged && !a4) rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
+    if (glu_epilogue) {
+      Launch gu = a4 ? norm_a4_rows(x, H, n, R, H, L) : L;
       gu.glu_act = f.act;
       gemm_glu_presplit(f.w_gu, I, H, R, gu);
       gemm_on_glu(f.w_down, H, I, down_y, H, R, !post, L);
@@ -1359,9 +1390,16 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     rmsnorm_split(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, true);
     if (q8_rows16()) return;
   } else if (!ps.round && fused && R > 16 && !g.w_in.packed() && g.w_in.q) {
+    bf16* p16 = reinterpret_cast<bf16*>(rv.b.proj);
+    if (norm_a4(g.w_in, H, R, L)) {  // the in-projection's GEMM alone reads the norm's rows: in NVFP4, as it reads them
+      const Launch a4 = x16 ? norm_a4_rows(x16_of(rv), H, g.norm, R, H, L) : norm_a4_rows(rv.b.x, H, g.norm, R, H, L);
+      if (!gemm_staged_bf16(g.w_in.q, g.w_in.s, g.w_in.rs, g.n_in(), H, p16, rv.ld_proj, R, a4))
+        throw std::logic_error("cuda: a fused norm's NVFP4 rows refused by the W4A4 in-projection");
+      bf16_rows_pass(p16);
+      return;
+    }
     if (x16) rmsnorm_split(x16_of(rv), H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, g.w_in.q8_inputs());
     else rmsnorm_split(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, g.w_in.q8_inputs());
-    bf16* p16 = reinterpret_cast<bf16*>(rv.b.proj);
     if (gemm_staged_bf16(g.w_in.q, g.w_in.s, g.w_in.rs, g.n_in(), H, p16, rv.ld_proj, R, L)) {
       bf16_rows_pass(p16);
       return;
@@ -1849,8 +1887,12 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     }
   } else if (x16) {
     if (!fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
-    rmsnorm_split(x16_of(rv), H, a.norm.w, a.norm.offset, a.norm.eps, R, H, L, a.w_in.q8_inputs());
-    gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
+    if (norm_a4(a.w_in, H, R, L)) {  // q|k|v's GEMM alone reads the norm's rows: in NVFP4, as it reads them
+      gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, norm_a4_rows(x16_of(rv), H, a.norm, R, H, L));
+    } else {
+      rmsnorm_split(x16_of(rv), H, a.norm.w, a.norm.offset, a.norm.eps, R, H, L, a.w_in.q8_inputs());
+      gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
+    }
   } else if (fused && ps.res && ps.res->normed == &a && !a.lora) {
     // the node before wrote the norm's staged rows (moe_layer or sandwich post_norm fusion)
     gemm_presplit(a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
@@ -2067,9 +2109,9 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // The attention writes the out projection's input itself where split_out puts it: for weights that take no 8-bit
   // inputs (a round's three bf16 parts, a pass's rows in bf16 or, where the scratch keeps them for NVFP4 inputs, in
   // float32; at head dim 512 a pass of more than 16 rows only where the tensor-core kernel takes it, since attention()
-  // slices the others 16 rows at a time on the split kernel, option attention=split or a sliding window, each slice
-  // its float32 rows), in 8 bits for those that do where it takes FlashForms; else float32 rows, which the out
-  // projection's GEMM stages.
+  // slices the others 16 rows at a time on the split kernel, option attention=split or a sliding window over a cache
+  // that keeps first positions for good, each slice its float32 rows), in 8 bits for those that do where it takes
+  // FlashForms; else float32 rows, which the out projection's GEMM stages.
   forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs();
   const bool split_q8 = fused && ps.round && !a.lora && !ps.reads_copy(kb) && a.w_out.q8_inputs() &&
                         hd % 32 == 0 && can_stage_lin(a.w_out, nh * hd, R, L);
@@ -2185,8 +2227,12 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   if (residual16(ps)) {  // norm from the bf16 rows, SwiGLU in the gate|up GEMM, the down GEMM added to them
     const int H = f.hidden, I = f.inter, R = ps.rows;
     if (!fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
-    rmsnorm_split(x16_of(rv), H, f.norm.w, f.norm.offset, f.norm.eps, R, H, rv.L, f.w_gu.q8_inputs());
-    gemm_glu_presplit(f.w_gu, I, H, R, rv.L);
+    if (norm_a4(f.w_gu, H, R, rv.L)) {  // gate|up's GEMM alone reads the norm's rows: in NVFP4, as it reads them
+      gemm_glu_presplit(f.w_gu, I, H, R, norm_a4_rows(x16_of(rv), H, f.norm, R, H, rv.L));
+    } else {
+      rmsnorm_split(x16_of(rv), H, f.norm.w, f.norm.offset, f.norm.eps, R, H, rv.L, f.w_gu.q8_inputs());
+      gemm_glu_presplit(f.w_gu, I, H, R, rv.L);
+    }
     if (!gemm_on_glu_bf16(f.w_down.q, f.w_down.s, f.w_down.rs, H, I, x16_of(rv), H, R, true, rv.L))
       throw std::logic_error("cuda: a bf16 residual's down projection is a W4A4 GEMM");
     return;
@@ -4191,7 +4237,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   }
   // The router's bf16 rows written by the norm where gemm would stage them: not where moe_route_pass or
   // moe_route_pass256 takes the router's weights, which read float32 rows (exact weights up to 128 experts, as
-  // gpt-oss's and Inkling-2's, in passes of any length; bf16 weights of 129 to 256 experts in passes of 256 rows or
+  // gpt-oss's and Inkling-2's, in passes of any length; bf16 weights of 129 to 512 experts in passes of 256 rows or
   // more).  Not a body_only block's, so its rows are rv.b.h (moe_in below); nor a router's with an input of its own.
   const bool router_route256 = !f.expert_scale && moe_route_pass256_takes(rv.b.h, H, f.router.round, R, E, H, K, L);
   const bool router_presplit = !ps.round && fused && opts(L).prefill_proj_fuse && !f.body_only && !f.router_in &&
@@ -4257,7 +4303,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   }
   // A pass's router on exact weights where moe_route_pass takes it, its routing in the same launch but for 33 to 128
   // experts in a pass of up to 256 rows (fusion=0 always: linear_f32_pass's logits, then moe_route, the same experts
-  // and weights); bf16 weights of 129 to 256 experts in passes of 256 rows or more, fused, through k_moe_route_pass256;
+  // and weights); bf16 weights of 129 to 512 experts in passes of 256 rows or more, fused (moe_route_pass256);
   // else, and for a block with expert scales (moe_route's alone), the router's GEMM, then moe_route
   const bool route_pass256 =
       !ps.round && fused && !f.expert_scale && moe_route_pass256_takes(router_x, H, f.router.round, R, E, H, K, L);

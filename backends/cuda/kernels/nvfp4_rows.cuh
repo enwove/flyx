@@ -75,6 +75,31 @@ __device__ __forceinline__ void e2m1x4_to_f32x4_hw(uint16_t w, float out[4]) {
   out[0] = f0.x, out[1] = f0.y, out[2] = f1.x, out[3] = f1.y;
 }
 
+// ---- quantize_rows_nvfp4's rounding, step by step (the row quantizers and the fused norm, norm_nvfp4.cu, call these:
+// the same operations whichever thread holds which values) ----
+// A row's scale g = kNvfp4RowRange / max|x| from its largest magnitude amax (1 for a row of zeros); the row factor the
+// kernels store is nvfp4_row_inv(g) = 1 / g.
+__device__ __forceinline__ float nvfp4_row_scale(float amax) {
+  return amax > 0.f ? __fdiv_rn(kNvfp4RowRange, amax) : 1.f;
+}
+__device__ __forceinline__ float nvfp4_row_inv(float gs) { return __fdiv_rn(1.f, gs); }
+// A 16-value block under its row's scale gs, from its largest magnitude bmax: its e4m3 scale byte, that byte's value,
+// and the factor each of its values is multiplied by before the e2m1 rounding (gs / value, 0 for a zero scale).
+struct Nvfp4Block {
+  uint8_t sc;
+  float sv, fac;
+};
+__device__ __forceinline__ Nvfp4Block nvfp4_block(float bmax, float gs) {
+  const uint8_t sc = nvfp4_block_scale(bmax, gs);
+  const float sv = e4m3_to_float(sc);
+  return {sc, sv, sv > 0.f ? __fdiv_rn(gs, sv) : 0.f};
+}
+// Four consecutive values of a block, each times the block's factor, as their packed e2m1 codes (the first value in
+// the low nibble of the low byte), f32x4_to_e2m1x4_hw's conversions.
+__device__ __forceinline__ uint16_t nvfp4_codes4(float a0, float a1, float a2, float a3, float fac) {
+  return f32x4_to_e2m1x4_hw(__fmul_rn(a0, fac), __fmul_rn(a1, fac), __fmul_rn(a2, fac), __fmul_rn(a3, fac));
+}
+
 // Loads four consecutive row values (an alignment-checked 16-byte float4 or 8-byte uint2 of bf16) as float32.
 template <typename InT>
 __device__ __forceinline__ float4 load_quant4(const InT* row, int i) {
@@ -142,8 +167,8 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
   }
   if (r >= rows) return;
 
-  const float gs = amax > 0.f ? __fdiv_rn(kNvfp4RowRange, amax) : 1.f;
-  if (w == 0 && lane == 0) inv[r] = __fdiv_rn(1.f, gs);
+  const float gs = nvfp4_row_scale(amax);
+  if (w == 0 && lane == 0) inv[r] = nvfp4_row_inv(gs);
 
   uint16_t* q1_out = reinterpret_cast<uint16_t*>(q + size_t(r) * (K >> 1));
   uint8_t* s1_out = s + size_t(r) * (K >> 4);
@@ -155,14 +180,13 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
     const int ch = w + it * WPR;
     if (ch >= chunks) break;
     const float4 f = vals[it];
-    const uint8_t sc = nvfp4_block_scale(bmax[it], gs);
-    const float sv = e4m3_to_float(sc), fac = sv > 0.f ? __fdiv_rn(gs, sv) : 0.f;
-    const uint16_t c4 = f32x4_to_e2m1x4_hw(__fmul_rn(f.x, fac), __fmul_rn(f.y, fac), __fmul_rn(f.z, fac),
-                                           __fmul_rn(f.w, fac));
+    const Nvfp4Block blk = nvfp4_block(bmax[it], gs);
+    const uint16_t c4 = nvfp4_codes4(f.x, f.y, f.z, f.w, blk.fac);
     q1_out[ch * 32 + lane] = c4;
-    if (t == 0) s1_out[ch * 8 + g] = sc;
+    if (t == 0) s1_out[ch * 8 + g] = blk.sc;
 
     if constexpr (TERMS == 2) {
+      const float sv = blk.sv;
       float c1[4];
       e2m1x4_to_f32x4_hw(c4, c1);
       const float r0 = __fsub_rn(__fmul_rn(f.x, gs), __fmul_rn(c1[0], sv));

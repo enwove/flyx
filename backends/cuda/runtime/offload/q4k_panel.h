@@ -118,6 +118,34 @@ bool q4k_split_project_cuda_exact(const uint8_t* payload, size_t payload_stride,
                                   const int* out_rows, int M, float gain, float* out, size_t ld_out, int c0, int c1,
                                   Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
 
+// Eight per-32 Q8 rows of one 256-wide block side by side, lane m their row m: group g's bytes 4k..4k+3 of row m in
+// q[g][k][m], its scale in d[g][m] and its half sums' sum in ds_sum[g][m] (Q8CudaSB's fields, transposed).
+struct alignas(64) Q8CudaT8 {
+  int32_t q[8][8][8];   // 2,048 B
+  float d[8][8];        // 256 B
+  float ds_sum[8][8];   // 256 B
+};
+static_assert(sizeof(Q8CudaT8) == 2560, "Q8CudaT8 must stay 40 x 64-byte cache lines");
+
+// The blocks q4k_rows_transpose writes for M rows of K: ceil(M / 8) sets of K / 256.
+inline size_t q4k_rows_transposed_blocks(int M, int K) { return size_t((M + 7) / 8) * size_t(K / 256); }
+// A[0..M) side by side: set s (rows 8 s .. 8 s + 7, zeros past M) block b at T[s * (K / 256) + b].
+void q4k_rows_transpose(const Q8CudaSB* const* A, int M, int K, Q8CudaT8* T);
+// One row's block a into lane m (0..7) of t, the other lanes as they were: rows transposed one at a time, by whichever
+// thread made them.  A lane no row fills may hold anything finite: lanes never mix, and only the rows' lanes are read
+// back.
+void q4k_rows_transpose_row(const Q8CudaSB& a, int m, Q8CudaT8& t);
+
+// Raw block_q4_K rows as the GPU reads them (row r at W + r * row_bytes, K / 256 blocks; the d and dmin in each
+// block's head, which the GPU's scale plane copies) x M per-32 Q8 rows: Y[m * ldy + r] for r in [r0, r1), 0 ULP
+// identical to the GPU round kernels (k_round_blocks_q8 and the configurations giving its bits) for every M >= 1 and
+// every ISA.  No repacked copy: the bytes the GPU streams or reads in place.  T (q4k_rows_transpose of A, or null):
+// from kQ4KRowsSideBySide rows the eight-lane kernel reads the rows from it, so a weight dword meets eight rows at
+// once; with fewer, a row's horizontal sums cost less than eight lanes few of which are used.
+constexpr int kQ4KRowsSideBySide = 5;
+void q4k_rows_cuda_exact(const uint8_t* W, size_t row_bytes, int K, const Q8CudaSB* const* A, const Q8CudaT8* T,
+                         int M, float* Y, size_t ldy, int r0, int r1, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
+
 // Convenience full-matrix drivers (parallelized across panels via `pool` when non-null).
 void q4k_panel_gemm_q8k_mt(const Q4KPanelMatrix& W, const Q8KBlock* const* A, int M, float* Y, int ld_y,
                            ColdPool* pool = nullptr, Q4KPanelIsa isa = Q4KPanelIsa::auto_best);
@@ -132,6 +160,10 @@ struct Q4KPanelRates {
 };
 Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit = CpuIsa::avx512,
                                       size_t stream_bytes = size_t(256) << 20);
+// The same two rates for q4k_rows_cuda_exact, the dense MLPs' kernel: raw rows read in place from cold DRAM at M = 1,
+// and 16 rows (a decode round's widest pass, side by side) on rows hot in L2.
+Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit = CpuIsa::avx512,
+                                     size_t stream_bytes = size_t(256) << 20);
 
 // Un-repacked row-by-row Q4_K baselines on raw block_q4_K rows (for accuracy oracle & apples-to-apples benchmarking).
 float q4k_unrepacked_q8k_dot_scalar(const uint8_t* raw_row, const Q8KBlock* a, int cols);

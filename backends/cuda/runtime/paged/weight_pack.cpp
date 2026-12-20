@@ -551,6 +551,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         }
       }
       obj.packed_bytes = sink.cursor;
+      if (dst && pd.kind == ObjectClass::dense_weights) note_cpu_mlp(m, obj, dst);
       dense_bytes_total += sink.cursor;
       if (pd.is_device) {
         device_packed_tids.push_back({pd.tid, pd.slab_bytes});

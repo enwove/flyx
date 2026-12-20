@@ -684,6 +684,75 @@ with tempfile.TemporaryDirectory() as d:
 check(err is not None and "parts 3 with chunks 16" in err,
       "refused: a one-part bf16_mt configuration", err)
 
+# NVFP4's weights-as-A kernel (wa = 1, k_gemm_skinny_fp4_wa): candidates.toml compiles it for configurations of an even
+# nt and no TMA keys, X(..., wa) the X-macro's last field; measured on no GPU yet, so the defaults name none and reach
+# none; a GPU's table names one by its keys, reaching it for 1..8 rows on its architecture alone.
+base, _ = generate({})
+if base:
+    listed = base.split("#define FLYX_FP4_SKINNY(X)")[1].split("#define FLYX_FP4_SKINNY_COUNT")[0]
+    fp4 = [tuple(int(v) for v in m.split(", ")) for m in re.findall(r"X\(([\d, ]+)\)", listed)]
+    wa_cfgs = [f[0] for f in fp4 if len(f) == 11 and f[10]]
+    check(len(fp4) == len(gen.Compiled(gen._load_toml(CANDIDATES), CANDIDATES).fp4) and all(len(f) == 11 for f in fp4)
+          and wa_cfgs and all(fp4[i][3] % 2 == 0 and fp4[i][6:10] == (0, 0, 0, 0) for i in wa_cfgs),
+          "the candidates' weights-as-A configurations: wa last, an even nt, no TMA keys", [fp4[i] for i in wa_cfgs])
+    defaults = [int(v) for v in entries(base, "kNvfp4Rules")[-1].strip("{}").split(", ")]
+    # fp4_reach above parses the 64-bit masks (ull); a bucket of each architecture, every one reaching the defaults'
+    # configurations, so a parse that finds nothing fails here rather than passing every check below on empty lists.
+    base_reach = fp4_reach(base)
+    check(len(base_reach) == len(gen.ARCH_BUCKETS) and all(lo and hi for lo, hi in base_reach),
+          "kReachFp4Skinny parses: a non-zero (1..8 rows, 9..16 rows) pair for each architecture bucket",
+          [(hex(lo), hex(hi)) for lo, hi in base_reach])
+    wa_bits = sum(1 << i for i in wa_cfgs)
+    check(defaults[0] == -1 and not set(defaults[1:]) & set(wa_cfgs) and
+          not any((lo | hi) & wa_bits for lo, hi in base_reach),
+          "the defaults name no weights-as-A configuration and no architecture reaches one",
+          (defaults, [(hex(lo), hex(hi)) for lo, hi in base_reach]))
+    WA_SHAPE = ('[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 5120\nrules = [\n'
+                '  { rows = [1, 8], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4, wa = 1 },\n'
+                '  { rows = [9, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },\n]\n')
+    wa_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + WA_SHAPE})
+    check(wa_t is not None, "a table with a weights-as-A rule generates", err)
+    if wa_t:
+        wa_cfg = [f[0] for f in fp4 if f[1:] == (128, 8, 2, 8, 4, 0, 0, 0, 0, 1)][0]
+        plain_cfg = [f[0] for f in fp4 if f[1:] == (128, 8, 2, 8, 4, 0, 0, 0, 0, 0)][0]
+        check([r for r in entries(wa_t, "kRules") if r.startswith("{0,")] ==
+              [f"{{0, 1, 4096, 5120, 1, 8, {wa_cfg}, -1}}", f"{{0, 1, 4096, 5120, 9, 16, {plain_cfg}, -1}}"],
+              "the rule names its weights-as-A configuration for 1..8 rows", entries(wa_t, "kRules")[:2])
+        sm120, any_arch = gen.ARCH_BUCKETS.index(120), gen.ARCH_BUCKETS.index(0)
+        want = [(lo | (1 << wa_cfg) | (1 << plain_cfg), hi | (1 << plain_cfg)) if b in (sm120, any_arch) else (lo, hi)
+                for b, (lo, hi) in enumerate(base_reach)]
+        got = fp4_reach(wa_t)
+        check(len(got) == len(gen.ARCH_BUCKETS) and got == want and got[sm120][0] & (1 << wa_cfg) and
+              not got[sm120][1] & (1 << wa_cfg),
+              "it reaches the weights-as-A configuration for 1..8 rows on sm_120 (and any)",
+              [(hex(lo), hex(hi)) for lo, hi in got])
+
+
+def candidates_refusal(extra):
+    """The generator's refusal of candidates.toml with an nvfp4 configuration added first, or None."""
+    with open(CANDIDATES, encoding="utf-8") as f:
+        text = f.read().replace("[[nvfp4_skinny]]", extra + "[[nvfp4_skinny]]", 1)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "candidates.toml")
+        open(path, "w", encoding="utf-8").write(text)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+        except SystemExit as e:
+            return str(e)
+    return None
+
+
+WA_BASE = "[[nvfp4_skinny]]\nspan = 128\nchunks = 4\nunroll = 4\n"
+for what, extra in (("an odd nt", "nt = 1\nwarps = 4\nwa = 1\n"),
+                    ("TMA keys", "nt = 2\nwarps = 4\nwa = 1\nbn = 128\ncw = 8\nstages = 3\n"),
+                    ("wa 2", "nt = 2\nwarps = 2\nwa = 2\n")):
+    err = candidates_refusal(WA_BASE + extra + "\n")
+    check(err is not None and "weights-as-A kernel takes" in err,
+          "refused: a weights-as-A configuration with " + what, err)
+err = candidates_refusal(WA_BASE + "nt = 2\nwarps = 2\nwa = 1\n\n")
+check(err is None, "a new weights-as-A configuration of an even nt and no TMA keys is accepted", err)
+
 # MoE layers' fused gate|up GEMMs (moe_gate_up): a GPU's own rules by type and rows, the original tiles for every other
 # type; a release build compiles what they reach for that type, and the original tiles for every type everywhere.
 MOE = """

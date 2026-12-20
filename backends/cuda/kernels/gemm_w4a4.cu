@@ -203,8 +203,8 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restric
   float amax = 0.f;
   for (int i = threadIdx.x; i < K; i += 128) amax = fmaxf(amax, fabsf(xr[i]));
   amax = block_max(amax);
-  const float gs = amax > 0.f ? __fdiv_rn(kNvfp4RowRange, amax) : 1.f;
-  if (threadIdx.x == 0) inv[r] = __fdiv_rn(1.f, gs);
+  const float gs = nvfp4_rows::nvfp4_row_scale(amax);
+  if (threadIdx.x == 0) inv[r] = nvfp4_rows::nvfp4_row_inv(gs);
   const bool vec = (reinterpret_cast<uintptr_t>(xr) & 15) == 0;  // a block's 16 values as four 16-byte loads
   for (int b = threadIdx.x; b < K / 16; b += 128) {
     float v[16], bmax = 0.f;
@@ -220,8 +220,9 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restric
     }
 #pragma unroll
     for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
-    const uint8_t sc = nvfp4_block_scale(bmax, gs);
-    const float sv = e4m3_to_float(sc), f = sv > 0.f ? __fdiv_rn(gs, sv) : 0.f;
+    const nvfp4_rows::Nvfp4Block blk = nvfp4_rows::nvfp4_block(bmax, gs);
+    const uint8_t sc = blk.sc;
+    const float f = blk.fac;
     const uint32_t lo = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
                                                        __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
                                                        __fmul_rn(v[6], f), __fmul_rn(v[7], f));
@@ -249,8 +250,8 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4_bf16(const bf16* __res
     for (int i = threadIdx.x; i < K; i += 128) amax = fmaxf(amax, fabsf(__bfloat162float(xr[i])));
     amax = block_max(amax);
   }
-  const float gs = amax > 0.f ? __fdiv_rn(kNvfp4RowRange, amax) : 1.f;
-  if (threadIdx.x == 0) inv[r] = __fdiv_rn(1.f, gs);
+  const float gs = nvfp4_rows::nvfp4_row_scale(amax);
+  if (threadIdx.x == 0) inv[r] = nvfp4_rows::nvfp4_row_inv(gs);
   const bool vec = (reinterpret_cast<uintptr_t>(xr) & 15) == 0;  // a block's 16 values as two 16-byte loads
   for (int b = threadIdx.x; b < K / 16; b += 128) {
     float v[16], bmax = 0.f;
@@ -269,8 +270,9 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4_bf16(const bf16* __res
     }
 #pragma unroll
     for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
-    const uint8_t sc = nvfp4_block_scale(bmax, gs);
-    const float sv = e4m3_to_float(sc), f = sv > 0.f ? __fdiv_rn(gs, sv) : 0.f;
+    const nvfp4_rows::Nvfp4Block blk = nvfp4_rows::nvfp4_block(bmax, gs);
+    const uint8_t sc = blk.sc;
+    const float f = blk.fac;
     const uint32_t lo = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
                                                        __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
                                                        __fmul_rn(v[6], f), __fmul_rn(v[7], f));

@@ -4,6 +4,7 @@
 #include "utils.h"
 
 #include <exception>
+#include <limits>
 #include <string>
 #include <vector>
 #include <memory>
@@ -193,25 +194,100 @@ value binary_expression::execute_impl(context & ctx) const {
     // Float operations
     if ((is_val<value_int>(left_val) || is_val<value_float>(left_val)) &&
         (is_val<value_int>(right_val) || is_val<value_float>(right_val))) {
-        double a = left_val->as_float();
-        double b = right_val->as_float();
+        // flyx: Python's arithmetic.  Two int64 integers are added, subtracted, multiplied, compared and reduced
+        // exactly, the remainder taking the divisor's sign (floored division); upstream went through doubles, so
+        // integers past 2^53 lost digits, or came back from an undefined cast of the +-inf value_int_t's as_float()
+        // gives them.  A result past int64 falls through to the doubles below.  A zero divisor raises.
+        const bool is_exact_int = is_val<value_int>(left_val) && !is_val<value_uint>(left_val) &&
+                                  is_val<value_int>(right_val) && !is_val<value_uint>(right_val);
+        if (is_exact_int) {
+            const int64_t x = left_val->as_int();
+            const int64_t y = right_val->as_int();
+            const int64_t max = std::numeric_limits<int64_t>::max(), min = std::numeric_limits<int64_t>::min();
+            const int64_t exact = int64_t(1) << 53;  // the integers a double holds all of
+            if (op.value == "+" && !(y > 0 ? x > max - y : x < min - y)) {
+                return mk_val<value_int>(x + y);
+            } else if (op.value == "-" && !(y < 0 ? x > max + y : x < min + y)) {
+                return mk_val<value_int>(x - y);
+            } else if (op.value == "*") {
+                const bool overflows = x > 0 ? (y > 0 ? x > max / y : y < min / x)
+                                             : (y > 0 ? x < min / y : x != 0 && y < max / x);
+                if (!overflows) {
+                    return mk_val<value_int>(x * y);
+                }
+            } else if (op.value == "/" && (x > exact || x < -exact || y > exact || y < -exact)) {
+                // past 2^53 a double of each operand would round before the division: the quotient's integer part
+                // exactly, then its fraction (within 2^53 the doubles below divide exactly rounded)
+                if (y == 0) {
+                    throw std::runtime_error("division by zero");
+                }
+                if (y == -1) {
+                    return mk_val<value_float>(-static_cast<double>(x));
+                }
+                return mk_val<value_float>(static_cast<double>(x / y) +
+                                           static_cast<double>(x % y) / static_cast<double>(y));
+            } else if (op.value == "%") {
+                if (y == 0) {
+                    throw std::runtime_error("integer modulo by zero");
+                }
+                int64_t rem = y == -1 ? 0 : x % y;
+                if (rem != 0 && (rem < 0) != (y < 0)) {
+                    rem += y;
+                }
+                return mk_val<value_int>(rem);
+            } else if (op.value == "<") {
+                return mk_val<value_bool>(x < y);
+            } else if (op.value == ">") {
+                return mk_val<value_bool>(x > y);
+            } else if (op.value == ">=") {
+                return mk_val<value_bool>(x >= y);
+            } else if (op.value == "<=") {
+                return mk_val<value_bool>(x <= y);
+            }
+        }
+        // flyx: an integer's own value, not value_int_t's +-inf past 2^53 (Python converts the int to float)
+        auto number = [](const value & v) -> double {
+            if (is_val<value_int>(v) && !is_val<value_uint>(v)) {
+                return static_cast<double>(v->as_int());
+            }
+            return v->as_float();
+        };
+        double a = number(left_val);
+        double b = number(right_val);
         if (op.value == "+" || op.value == "-" || op.value == "*") {
             double res = (op.value == "+") ? a + b : (op.value == "-") ? a - b : a * b;
             JJ_DEBUG("Arithmetic operation: %f %s %f = %f", a, op.value.c_str(), b, res);
             bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
-            if (is_float) {
+            // flyx: an integer result int64 cannot hold is the float (upstream: an undefined cast); two int64
+            // integers come here only past it, though the double may round back to -2^63
+            if (is_float || is_exact_int || !(res >= -0x1p63 && res < 0x1p63)) {
                 return mk_val<value_float>(res);
             } else {
                 return mk_val<value_int>(static_cast<int64_t>(res));
             }
         } else if (op.value == "/") {
             JJ_DEBUG("Division operation: %f / %f", a, b);
+            if (b == 0) {
+                throw std::runtime_error("division by zero");  // flyx: as Python (upstream: inf or nan)
+            }
             return mk_val<value_float>(a / b);
         } else if (op.value == "%") {
-            double rem = std::fmod(a, b);
-            JJ_DEBUG("Modulo operation: %f %% %f = %f", a, b, rem);
             bool is_float = is_val<value_float>(left_val) || is_val<value_float>(right_val);
-            if (is_float) {
+            if (b == 0) {  // flyx: as Python (upstream: nan, cast to an integer undefined)
+                throw std::runtime_error(is_float ? "float modulo by zero" : "integer modulo by zero");
+            }
+            double rem = std::fmod(a, b);
+            // flyx: the divisor's sign, a zero remainder's too, as Python's float modulo (upstream: fmod's, the
+            // dividend's)
+            if (rem != 0) {
+                if ((rem < 0) != (b < 0)) {
+                    rem += b;
+                }
+            } else {
+                rem = std::copysign(0.0, b);
+            }
+            JJ_DEBUG("Modulo operation: %f %% %f = %f", a, b, rem);
+            if (is_float || !(rem >= -0x1p63 && rem < 0x1p63)) {
                 return mk_val<value_float>(rem);
             } else {
                 return mk_val<value_int>(static_cast<int64_t>(rem));
@@ -871,6 +947,10 @@ value member_expression::execute_impl(context & ctx) const {
                 }
             } else { // value_string
                 auto str = object->as_string().str();
+                // flyx: from the end for a negative index, as for an array (upstream: undefined)
+                if (index < 0) {
+                    index += static_cast<int64_t>(str.size());
+                }
                 if (index >= 0 && index < static_cast<int64_t>(str.size())) {
                     val = mk_val<value_string>(std::string(1, str[index]));
                 }

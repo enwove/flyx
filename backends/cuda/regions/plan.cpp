@@ -1087,8 +1087,8 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   // The node after the last a split round's part runs is the other part's: what a node reads of the next one (its
   // fusions and warm-ups) is the whole round's.
   const size_t look_end = carry ? ps.p->nodes.size() : end;
-  // A decode plan streaming dense weights: each streamed layer copied a layer ahead into the decode dense ring, bound
-  // ahead of its first node (bind_weights.h decode_dense_*).
+  // A decode plan streaming dense weights or running dense MLPs on the CPU: each streamed layer, or a CPU layer's rest,
+  // copied a layer ahead into the decode dense ring, bound ahead of its first node (bind_weights.h decode_dense_*).
   const bool dense_ring = ps.round && s->m->paged_streamed_dense_decode;
   paged::DecodeDenseRoundGuard dense_ring_guard(bm, ps.p, begin, end, cur.v.L.st, dense_ring);
   for (size_t i = begin; i < end; ++i) {

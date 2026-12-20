@@ -29,6 +29,10 @@ void log_shape(const KernelOptions* opt, const char* fmt, int N, int K, int rows
 void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                    const float* bias) {
   log_shape(L.opt, W.packed() ? "blocks" : W.q ? "nvfp4" : "bf16", N, K, rows);
+  // A fused norm's NVFP4 rows alone (Launch::a4_k) serve a prompt pass's NVFP4 weights; the other kernels below would
+  // read another form of the staged rows (gemm_tc_staged checks the rest).
+  if (L.a4_k && (W.packed() || !W.q || rows <= 16))
+    throw std::logic_error("cuda: a fused norm's NVFP4 rows read by a GEMM that takes another form of them");
   if (W.packed()) {
     if (!W.q8_inputs()) blocks_stage_presplit(K, rows, L, false);  // the producer's bf16 rows as these kernels hold them
     return gemm_packed(W, K, y, ldy, rows, accumulate, L, bias);
@@ -45,6 +49,8 @@ void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, c
 
 void gemm_glu_presplit(const Lin& W, int I, int K, int rows, const Launch& L) {
   log_shape(L.opt, W.q ? "nvfp4" : "bf16", 2 * I, K, rows);
+  if (L.a4_k && (W.packed() || !W.q))
+    throw std::logic_error("cuda: a fused norm's NVFP4 rows read by a gate|up GEMM on weights other than NVFP4");
   gemm_glu_staged(W.w, W.q, W.s, W.rs, I, K, rows, L);
 }
 

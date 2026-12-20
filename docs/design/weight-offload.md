@@ -137,21 +137,34 @@ A dense model larger than the GPU leaves some layers' dense objects (a layer's a
 off the device in decode. The decode layout prices three paths for each one at the round's rows `R`, from the
 machine's measured rates and no row threshold (`core/plan/dense_offload.h`):
 
-- **read in place** (`Keep::host_read`, pinned memory): `max(bytes / mapped read rate, T_gpu(R))`;
-- **streamed** (`Keep::streamed`, on by default; `FLYX_DECODE_STREAM=0` disables): copied a layer ahead into a two-slot device ring while
-  the layer before computes, `max(bytes / H2D rate, T_gpu(R))` on its own lane, plus the device room the ring takes
-  from the least valuable resident weights; a pageable host copy also pays its staging (`bytes / stage rate`);
-- **the layer's MLP on the CPU** (`FLYX_RES_COMPUTE_CPU`, planner-only so far):
-  `max(MLP bytes / CPU rate, flops(R) / CPU FLOP rate)` plus the activations' round trip and a wake, the
-  attention read in place. An automatic choice needs both the layer's and the machine's evidence that the CPU's
-  sums are the GPU's bits (Gate 4); `force_host_compute` takes it wherever it runs.
+- **read in place** (`Keep::host_read`, pinned memory): `max(bytes / mapped read rate, T_gpu(R))`, where the
+  mapped read rate is the backend's own: the model's round GEMV timed on host pages mapped as the weights are
+  (`flyx_plan_facts::host_read_measured`, cached per machine and weight shape in `dense-read-v1-*.txt` beside the
+  expert path rates), else the generic mapped read. The read holds the link the ring's copies cross: no copy
+  advances beside it;
+- **streamed** (`Keep::streamed`, on by default; `FLYX_DECODE_STREAM=0` disables): copied into the decode dense
+  ring and read from device memory, `T_gpu(R)`, its copy `bytes / H2D rate` (a pageable host copy is also staged at
+  `bytes / stage rate`, the copy taking the slower of the two);
+- **the layer's MLP on the CPU** (`FLYX_RES_COMPUTE_CPU`):
+  `max(MLP bytes / CPU rate, flops(R) / CPU FLOP rate)` plus the activations' round trip and a wake, the rest (its
+  attention and norms) copied through the ring and read from device memory: `T_gpu` of the rest, its copy
+  `rest bytes / H2D rate`. An automatic choice needs both the layer's and the machine's evidence that the CPU's sums
+  are the GPU's bits (Gate 4); `force_host_compute` takes it wherever it runs.
 
-The planner takes the cheapest round: every prefix of the overflow layers sorted by what streaming saves a DMA
-millisecond is priced, the arena's cost paid once. A pinned budget too small for every overflow copy puts the
-rest in pageable memory, and a pageable dense copy is always streamed (no kernel reads pageable memory in place).
-A layout with nothing dense off the device, or `FLYX_DECODE_STREAM` off with no CPU path, is the earlier one bit
-for bit. Rounds of a plan that streams dense weights run eagerly (no captured graph) and one sequence at a time;
-the ring copies the object's own packed bytes, so the tokens are those of any other placement.
+The ring has two device slots, each the size of the largest object it carries. A round starts by copying its first
+object; each object waits for its copy before its first node, and the next object's copy then starts into the other
+slot, whose last reader, the object before, is done. A copy so runs beside whatever runs from one ring object's start
+to the next one's: a CPU layer's MLP hides the next layer's rest, and a whole layer's copy hides only where the layer
+before it takes as long. The planner prices a round as that timeline (`dense_ring_round_ms`): the steps' serial times
+in order, each ring object waiting for its copy, no copy advancing beside a step that reads weights in place over the
+link. It takes the cheapest round: every prefix of the overflow layers sorted by what streaming saves a copy
+millisecond is priced, the streamed ones of the group of equal layers at the cut spread evenly through it (each then
+copies beside a layer that is not streamed), plus the ring's room, what the least valuable residents of two slots save
+a round (two of the largest layer when anything streams, else two of the largest rest). A pinned budget too small for
+every overflow copy puts the rest in pageable memory, and a pageable dense copy is always streamed (no kernel reads
+pageable memory in place). With nothing dense off the device, or `FLYX_DECODE_STREAM` off and no CPU path, the
+layout is the solve's that reads every overflow weight in place. Rounds of a plan whose ring carries anything run eagerly (no captured graph) and one
+sequence at a time; the ring copies the object's own packed bytes, so the tokens are those of any other placement.
 
 The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no
 completion (`RestoreJob::report`), a pinned source in paced chunks on the tail stream and a pageable one staged
@@ -160,10 +173,22 @@ copies and waits (`BackgroundLane::wait_idle`, then a stream wait) only when it 
 compute stream's marks of its slot's last reader and of the last round's end (`PassMark::kDecodeRing`), whichever
 sequence's stream ran it. On the device the ring takes the walk's arena share of the decode peak (phase 1 maps no
 arena: the plan streams nothing else and keeps its workspace out of it): `UnifiedPlan::decode_ring_bytes`, two
-256-byte strides of the largest streamed layer in pool granules, is inside `held_peak_bytes`, so the device budget
-holds it. When the pinned budget cannot hold a weight the ring does not stream (the head, the embed) once no dense
-copy is left pinned, that weight goes resident and resident dense layers stream from pageable memory for its room;
-the bind never has to pin a read-in-place weight past the budget.
+256-byte strides of the largest object it carries in pool granules, is inside `held_peak_bytes`, so the device budget
+holds it. The residents that make the ring's room are never the drafter's weights, which every draft step reads and a
+single-copy load keeps on the device alone; a dense layer giving its room up runs its MLP on the CPU where the plan
+runs CPU MLPs and its own may run, else it streams. When the pinned budget cannot hold a weight the ring does not
+carry (the head, the embed) once no dense copy is left pinned, that weight goes resident and resident dense layers
+stream from pageable memory for its room; the bind never has to pin a read-in-place weight past the budget.
+
+Every layer whose MLP the CPU computes rides the ring. Packing records where its gate|up and down blocks lie in the
+object (`DenseObject::cpu_lo`, `cpu_hi`: nothing else a pointer reaches among them); the ring copies the bytes before
+and after them, one after the other, into a slot, and binds those blocks to the pinned host copy the CPU reads them
+from.
+
+A coalesced stream over host pages is no measure of what a GEMV reading them in place gets. On an RTX 5060 Ti 8 GB
+under Windows (driver 610.88, PCIe 26.1 GB/s H2D), Muse Glimmer 1.5 30B INT4 Q4_K's round GEMV reads its layers in
+place at 12.6 GB/s where the coalesced read reaches 26.1. The dense chooser and the decode layout's own round price
+both take the measured rate, so the layouts compare alike.
 
 ## Disk caches
 

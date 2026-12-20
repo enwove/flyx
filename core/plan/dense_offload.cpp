@@ -33,7 +33,9 @@ DenseRates DenseRates::of(const HardwareSpeeds& speeds) {
   const HardwareSpeeds def = HardwareSpeeds::conservative_defaults();
   DenseRates r;
   r.h2d_bytes_per_ms = positive_or(speeds.pcie_h2d_bytes_per_ms, def.pcie_h2d_bytes_per_ms);
-  r.mapped_bytes_per_ms = positive_or(speeds.mapped_read_bytes_per_ms(), r.h2d_bytes_per_ms);
+  // A dense layer read in place: the GEMV's measured rate where the backend gave one, else the generic mapped read.
+  r.mapped_bytes_per_ms = positive_or(speeds.dense_host_read_bytes_per_ms,
+                                     positive_or(speeds.mapped_read_bytes_per_ms(), r.h2d_bytes_per_ms));
   r.stage_bytes_per_ms =
       positive_or(speeds.stage_bytes_per_ms, positive_or(speeds.decode_copy_bytes_per_ms, def.stage_bytes_per_ms));
   r.hbm_bytes_per_ms = positive_or(speeds.gpu_hbm_bytes_per_ms, def.gpu_hbm_bytes_per_ms);
@@ -59,9 +61,12 @@ DensePathPrice price_dense_paths(const DenseOffloadObject& o, int rows, const Ha
     const uint64_t handoff = uint64_t(2) * uint64_t(R) * uint64_t(o.cpu.hidden) * sizeof(float);
     const double cpu = speeds.price_host_compute_ms(o.cpu.mlp_bytes, handoff, double(R) * o.cpu.mlp_flops_per_row);
     const double rest_flops = std::max(0.0, o.flops_per_row - o.cpu.mlp_flops_per_row);
-    p.cpu_ms = visits * (cpu + read_of(double(o.bytes - o.cpu.mlp_bytes), rest_flops));
+    const double rest = double(o.bytes - o.cpu.mlp_bytes);
+    p.cpu_ms = visits * (cpu + gpu_of(rest, rest_flops));
+    p.rest_dma_ms = visits * rest / rates.h2d_bytes_per_ms;
   } else {
     p.cpu_ms = kInf;
+    p.rest_dma_ms = kInf;
   }
   return p;
 }
@@ -72,26 +77,25 @@ bool dense_cpu_allowed(const DenseOffloadObject& o, const HardwareSpeeds& speeds
   return allow_auto && o.cpu.bit_exact && speeds.cpu_cold_bit_exact_with_gpu && speeds.cpu_cold_bytes_per_ms > 0.0;
 }
 
-double dense_round_ms(const DenseRoundLanes& lanes) {
-  double total = 0.0;
-  for (size_t s = 0; s < lanes.serial_ms.size(); ++s) {
-    const double dma = s < lanes.dma_ms.size() ? lanes.dma_ms[s] : 0.0;
-    const double stage = s < lanes.stage_ms.size() ? lanes.stage_ms[s] : 0.0;
-    total += std::max({lanes.serial_ms[s], dma, stage});
+double dense_ring_round_ms(const std::vector<DenseRingPiece>& pieces) {
+  const auto next_carried = [&](size_t from) {
+    while (from < pieces.size() && !(pieces[from].copy_ms >= 0.0)) ++from;
+    return from;
+  };
+  size_t carried = next_carried(0);
+  double copy_left = carried < pieces.size() ? pieces[carried].copy_ms : 0.0;  // of the copy in flight
+  double round = 0.0;
+  for (size_t i = 0; i < pieces.size(); ++i) {
+    if (i == carried) {
+      // The piece waits for its copy, and the next carried piece's copy starts with it.
+      round += copy_left;
+      carried = next_carried(i + 1);
+      copy_left = carried < pieces.size() ? pieces[carried].copy_ms : 0.0;
+    }
+    if (!pieces[i].holds_link) copy_left = std::max(0.0, copy_left - pieces[i].serial_ms);
+    round += pieces[i].serial_ms;
   }
-  if (lanes.first_dma_ms > 0.0) total += lanes.first_dma_ms;
-  return total;
-}
-
-double dense_round_exposed_ms(const DenseRoundLanes& lanes) {
-  double exposed = 0.0;
-  for (size_t s = 0; s < lanes.serial_ms.size(); ++s) {
-    const double dma = s < lanes.dma_ms.size() ? lanes.dma_ms[s] : 0.0;
-    const double stage = s < lanes.stage_ms.size() ? lanes.stage_ms[s] : 0.0;
-    exposed += std::max(0.0, std::max(dma, stage) - lanes.serial_ms[s]);
-  }
-  if (lanes.first_dma_ms > 0.0) exposed += lanes.first_dma_ms;
-  return exposed;
+  return round;
 }
 
 DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpeeds& speeds) {
@@ -100,15 +104,18 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
   out.path.assign(n, DensePath::host_read);
   const DenseRates rates = DenseRates::of(speeds);
   std::vector<DensePathPrice> price(n);
-  std::vector<double> serial(n, kInf);  // the object's cheapest serial-lane cost: T_host_read(R) or an allowed T_cpu(R)
+  std::vector<double> serial(n, kInf);  // the object's serial cost unstreamed: T_host_read(R) or an allowed T_cpu(R)
   std::vector<DensePath> serial_path(n, DensePath::host_read);
+  std::vector<uint8_t> pageable(n, 0);
   bool any_pageable = false;
-  double host_read_sum = 0.0;
+  double host_read_sum = 0.0, before_sum = 0.0;
   for (size_t i = 0; i < n; ++i) {
     const DenseOffloadObject& o = req.objects[i];
     price[i] = price_dense_paths(o, req.rows, speeds, rates);
+    pageable[i] = o.pageable ? 1 : 0;
     any_pageable = any_pageable || o.pageable;
     host_read_sum += price[i].host_read_ms;
+    before_sum += std::max(0.0, o.serial_before_ms);
     serial[i] = price[i].host_read_ms;
     if (dense_cpu_allowed(o, speeds, req.allow_auto_cpu, req.force_cpu) &&
         (req.force_cpu || price[i].cpu_ms < serial[i])) {
@@ -123,48 +130,35 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
     return out;
   }
 
-  // A forced CPU object stays on the CPU: the user's choice is not traded for a stream.
-  const auto movable = [&](size_t i) { return !(req.force_cpu && serial_path[i] == DensePath::cpu); };
-  std::vector<uint8_t> streamed(n, 0);
-  // Every non-streamed object's share of the PCIe H2D link: host_read transfers the whole object over PCIe, and a CPU
-  // MLP still transfers its non-MLP weights over PCIe.  Streamed DMA shares the same PCIe H2D link, so total link time
-  // when streaming is dma + rem_pcie (never double-counting the bus by overlapping host_read with DMA).
-  std::vector<double> serial_pcie(n, 0.0);
-  double serial_total = req.base_serial_ms, dma_total = 0.0, rem_pcie_total = 0.0, stage_total = 0.0, first_pull = 0.0;
-  const auto one_pull = [&](size_t i) { return price[i].dma_ms / double(std::max(req.objects[i].visits, 1)); };
-  for (size_t i = 0; i < n; ++i) {
-    if (req.objects[i].pageable) {
-      streamed[i] = 1;
-      serial_total += price[i].gpu_ms;
-      dma_total += price[i].dma_ms;
-      stage_total += price[i].stage_ms;
-      first_pull = std::max(first_pull, one_pull(i));
-    } else {
-      serial_total += serial[i];
-      if (serial_path[i] == DensePath::cpu) {
-        const double visits = double(std::max(req.objects[i].visits, 1));
-        serial_pcie[i] =
-            visits * double(req.objects[i].bytes - req.objects[i].cpu.mlp_bytes) / rates.h2d_bytes_per_ms;
+  // A choice's round as the ring runs it: the objects in their order among the round's other work, a streamed object
+  // and a CPU object's rest each waiting for its copy, an object read in place holding the link; and the ring's room.
+  const double after_last = std::max(0.0, req.base_serial_ms - before_sum);
+  std::vector<DenseRingPiece> pieces;
+  const auto round_of = [&](const std::vector<uint8_t>& streamed) {
+    pieces.clear();
+    bool streams = false, cpu = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (req.objects[i].serial_before_ms > 0.0) pieces.push_back({req.objects[i].serial_before_ms});
+      if (streamed[i]) {
+        pieces.push_back({price[i].gpu_ms, price[i].streamed_copy_ms()});
+        streams = true;
+      } else if (serial_path[i] == DensePath::cpu) {
+        pieces.push_back({serial[i], price[i].rest_dma_ms});
+        cpu = true;
       } else {
-        serial_pcie[i] = price[i].dma_ms;
+        pieces.push_back({serial[i], -1.0, /*holds_link=*/true});
       }
-      rem_pcie_total += serial_pcie[i];
     }
-  }
-  // The round: the serial lane against the copy lanes (PCIe H2D carrying streamed DMA plus any remaining non-streamed
-  // PCIe reads, and CPU staging), the first step's pull exposed (the largest single pull bounds it), and the arena's
-  // cost once a choice streams anything into an arena not already held.
-  const auto round_of = [&](double ser, double dma, double rem_pcie, double stage, double first, bool any) {
-    const double arena = (any && !req.arena_held) ? req.arena_cost_ms : 0.0;
-    const double pcie = any ? (dma + rem_pcie) : 0.0;
-    return std::max({ser, pcie, stage}) + (any ? first : 0.0) + arena;
+    pieces.push_back({after_last});
+    const double room = req.arena_held ? 0.0 : streams ? req.arena_cost_ms : cpu ? req.rest_ring_cost_ms : 0.0;
+    return dense_ring_round_ms(pieces) + room;
   };
   const int S = std::max(req.decode_sessions, 1);
   // When S > 1 concurrent sessions share a pinned host_read sweep (batching S * R rows over one PCIe weight read),
   // eager streamed decode disables batching and executes S rounds serially.  A pinned streamed candidate must
-  // therefore beat the per-session amortized batched baseline (at S == 1 this reduces bit-identically to
-  // serial_total; when any object is pageable, host_read is infeasible and streaming always runs).
-  double batched_serial_total = serial_total;
+  // therefore beat the per-session amortized batched baseline (when any object is pageable, host_read is infeasible
+  // and streaming always runs).
+  double batched_serial_total = 0.0;
   if (!any_pageable && S > 1) {
     const int batch_rows =
         int(std::min<int64_t>(int64_t(S) * int64_t(std::max(req.rows, 1)), std::numeric_limits<int>::max()));
@@ -175,65 +169,63 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
     }
     batched_serial_total = sum;
   }
-  bool any = any_pageable;
-  double best = round_of(serial_total, dma_total, rem_pcie_total, stage_total, first_pull, any);
+  std::vector<uint8_t> streamed = pageable;
+  double best = round_of(streamed);
   double best_compare = (!any_pageable && S > 1) ? batched_serial_total : best;
 
   if (req.streaming_allowed) {
-    // Densest serial saving per DMA millisecond first; ties keep the object order.
+    // A forced CPU object stays on the CPU: the user's choice is not traded for a stream.
+    const auto movable = [&](size_t i) { return !(req.force_cpu && serial_path[i] == DensePath::cpu); };
+    // Densest serial saving per copy millisecond first; ties keep the object order.
     std::vector<size_t> order;
     for (size_t i = 0; i < n; ++i)
-      if (!streamed[i] && std::isfinite(serial[i]) && movable(i)) order.push_back(i);
-    const auto saving = [&](size_t i) { return (serial[i] - price[i].gpu_ms) / std::max(price[i].dma_ms, 1e-12); };
+      if (!pageable[i] && std::isfinite(serial[i]) && movable(i)) order.push_back(i);
+    const auto saving = [&](size_t i) {
+      return (serial[i] - price[i].gpu_ms) / std::max(price[i].streamed_copy_ms(), 1e-12);
+    };
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return saving(a) > saving(b); });
-    // Every prefix of that order is a candidate (the arena's cost is paid once, so a single move can lose where many
-    // win): the cheapest prefix is taken, the shortest among equals.
+    const auto same_cost = [&](size_t a, size_t b) {
+      const auto close = [](double x, double y) {
+        return x == y || std::fabs(x - y) <= 1e-9 * std::max({1.0, std::fabs(x), std::fabs(y)});
+      };
+      return close(serial[a], serial[b]) && close(price[a].gpu_ms, price[b].gpu_ms) &&
+             close(price[a].dma_ms, price[b].dma_ms) && close(price[a].stage_ms, price[b].stage_ms) &&
+             close(price[a].rest_dma_ms, price[b].rest_dma_ms);
+    };
+    // The first k of that order streamed.  Where the cut falls inside a group of equal objects, the group's streamed
+    // ones are spread evenly through it in object order, so each copies beside an object that is not streamed rather
+    // than beside another copy's object.
+    const auto first_k = [&](size_t k) {
+      std::vector<uint8_t> s = pageable;
+      size_t lo = k, hi = k;
+      if (k > 0 && k < order.size()) {
+        const size_t pivot = order[k - 1];
+        lo = k - 1;
+        while (lo > 0 && same_cost(order[lo - 1], pivot)) --lo;
+        while (hi < order.size() && same_cost(order[hi], pivot)) ++hi;
+      }
+      for (size_t j = 0; j < lo; ++j) s[order[j]] = 1;
+      const size_t M = hi - lo, K = k - lo;
+      for (size_t j = 0; j < M; ++j)
+        if (((j + 1) * K) / M > (j * K) / M) s[order[lo + j]] = 1;
+      return s;
+    };
+    // Every prefix is a candidate (the ring's room is paid once, so a single stream can lose where many win): the
+    // cheapest is taken, the shortest among equals.
     size_t best_k = 0;
-    double ser = serial_total, dma = dma_total, rem_pcie = rem_pcie_total, stage = stage_total, first = first_pull;
-    for (size_t k = 0; k < order.size(); ++k) {
-      const size_t i = order[k];
-      ser = ser - serial[i] + price[i].gpu_ms;
-      dma += price[i].dma_ms;
-      rem_pcie = std::max(0.0, rem_pcie - serial_pcie[i]);
-      stage += price[i].stage_ms;
-      first = std::max(first, one_pull(i));
-      const double r = round_of(ser, dma, rem_pcie, stage, first, true);
+    for (size_t k = 1; k <= order.size(); ++k) {
+      const double r = round_of(first_k(k));
       if (r < best_compare) {
         best_compare = r;
         best = r;
-        best_k = k + 1;
+        best_k = k;
       }
     }
     if (req.force_streamed) {
       best_k = order.size();
-      best = round_of(ser, dma, rem_pcie, stage, first, !order.empty() || any);
+      best = round_of(first_k(best_k));
     }
-    if (best_k > 0 && best_k < order.size()) {
-      // Interleave streamed and CPU/host_read selections across identical-cost tied layers at the best_k cut via
-      // Bresenham spacing so the 2-slot decode dense ring overlaps each streamed layer's PCIe DMA with neighboring
-      // CPU MLPs instead of clumping all streamed layers consecutively with zero overlap.
-      const auto same_cost = [&](size_t a, size_t b) {
-        auto close = [](double x, double y) {
-          return std::fabs(x - y) <= 1e-9 * std::max({1.0, std::fabs(x), std::fabs(y)});
-        };
-        return close(serial[a], serial[b]) && close(price[a].gpu_ms, price[b].gpu_ms) &&
-               close(price[a].dma_ms, price[b].dma_ms) && close(price[a].stage_ms, price[b].stage_ms) &&
-               close(serial_pcie[a], serial_pcie[b]) && close(one_pull(a), one_pull(b));
-      };
-      const size_t pivot = order[best_k - 1];
-      size_t tie_lo = best_k - 1;
-      while (tie_lo > 0 && same_cost(order[tie_lo - 1], pivot)) --tie_lo;
-      size_t tie_hi = best_k;
-      while (tie_hi < order.size() && same_cost(order[tie_hi], pivot)) ++tie_hi;
-      for (size_t k = 0; k < tie_lo; ++k) streamed[order[k]] = 1;
-      const size_t M = tie_hi - tie_lo;
-      const size_t K = best_k - tie_lo;
-      for (size_t j = 0; j < M; ++j) {
-        if (((j + 1) * K) / M > (j * K) / M) streamed[order[tie_lo + j]] = 1;
-      }
-    } else {
-      for (size_t k = 0; k < best_k; ++k) streamed[order[k]] = 1;
-    }
+    streamed = first_k(best_k);
   }
   for (size_t i = 0; i < n; ++i) {
     out.path[i] = streamed[i] ? DensePath::streamed : serial_path[i];

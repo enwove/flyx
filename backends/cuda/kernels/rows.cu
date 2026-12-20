@@ -17,27 +17,7 @@ namespace {
 
 // ---- small elementwise / row kernels ------------------------------------------------------
 
-// A row's 1 / rms in block_sum's exact order for blocks of 512 threads, each thread its values tid, tid + 512, ...:
-// the first kNormCache of them loaded in parallel with their weights (xv, wv), then the rest.  Every rmsnorm kernel
-// takes the same order: same bits.
-template <class TIn>
-__device__ __forceinline__ float rms_inv(const TIn* xr, const float* w, int n, float eps, float (&xv)[kNormCache],
-                                         float (&wv)[kNormCache]) {
-#pragma unroll
-  for (int u = 0; u < kNormCache; ++u) {
-    const int i = threadIdx.x + u * 512;
-    if (i < n) xv[u] = in_value(xr + i), wv[u] = w[i];
-  }
-  float ss = 0.f;
-#pragma unroll
-  for (int u = 0; u < kNormCache; ++u)
-    if (threadIdx.x + u * 512 < n) ss = __fmaf_rn(xv[u], xv[u], ss);
-  for (int i = threadIdx.x + kNormCache * 512; i < n; i += 512) {
-    const float v = in_value(xr + i);
-    ss = __fmaf_rn(v, v, ss);
-  }
-  return rsqrtf(block512_sum(ss) / n + eps);
-}
+// (rms_inv, a row's 1 / rms in the order every rmsnorm kernel takes: norm.cuh, which norm_nvfp4.cu shares.)
 
 // Same 1 / rms order for spread round kernels (one output tile blockIdx.y per block): issues all kNormCache loads of
 // xr in parallel while loading only this block's single weight element wi (no wasted weights, zero post-barrier reads).

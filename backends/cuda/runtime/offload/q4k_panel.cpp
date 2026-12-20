@@ -10,10 +10,12 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <new>
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "ops/dtype/ggml.h"
 
@@ -695,6 +697,95 @@ Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit, size_t stream_b
   return out;
 }
 
+Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit, size_t stream_bytes) {
+  Q4KPanelRates out{};
+  threads = std::max(1, threads);
+  const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
+  constexpr int kHidden = 2048;
+  constexpr int kNSB = kHidden / 256;
+  constexpr size_t kRowBytes = size_t(kNSB) * sizeof(ops::ggml::block_q4_K);
+  constexpr int kPiece = 64;  // rows a task
+  const int n_rows = std::max(16 * kPiece, int((stream_bytes + kRowBytes - 1) / kRowBytes));
+  const int n_pieces = (n_rows + kPiece - 1) / kPiece;
+  std::vector<uint8_t> W;
+  try {
+    W.resize(size_t(n_rows) * kRowBytes);
+  } catch (const std::bad_alloc&) {
+    return out;
+  }
+  ColdPool pool(threads, 200);
+  const auto run = [&](int n, const std::function<void(int)>& fn) {
+    if (threads > 1) pool.run(n, fn);
+    else
+      for (int i = 0; i < n; ++i) fn(i);
+  };
+  // Rows written in parallel so pages are faulted and non-zero (avoids OS zero-page sharing).
+  run(n_pieces, [&](int p) {
+    for (int r = p * kPiece; r < std::min(n_rows, (p + 1) * kPiece); ++r)
+      for (int sb = 0; sb < kNSB; ++sb) {
+        ops::ggml::block_q4_K b{};
+        b.data.data.d = uint16_t(0x2800u | ((r + sb) & 0x01FFu));
+        b.data.data.dmin = uint16_t(0x2400u | ((r * 3 + sb) & 0x01FFu));
+        std::memset(b.scales, 17, sizeof(b.scales));
+        std::memset(b.qs, 0x5a, sizeof(b.qs));
+        std::memcpy(W.data() + size_t(r) * kRowBytes + size_t(sb) * sizeof(b), &b, sizeof(b));
+      }
+  });
+
+  constexpr int kBatch = 16;
+  std::vector<float> xs(size_t(kBatch) * kHidden);
+  for (int m = 0; m < kBatch; ++m)
+    for (int k = 0; k < kHidden; ++k) xs[size_t(m) * kHidden + size_t(k)] = 0.0625f * float(((m * 7 + k) & 15) - 8);
+  std::vector<Q8CudaSB> a_buf(size_t(kBatch) * kNSB);
+  const Q8CudaSB* a_ptrs[kBatch];
+  for (int m = 0; m < kBatch; ++m) {
+    quantize_q8_cuda(xs.data() + size_t(m) * kHidden, a_buf.data() + size_t(m) * kNSB, kHidden, limit);
+    a_ptrs[m] = a_buf.data() + size_t(m) * kNSB;
+  }
+  std::vector<Q8CudaT8> t_buf(q4k_rows_transposed_blocks(kBatch, kHidden));
+  q4k_rows_transpose(a_ptrs, kBatch, kHidden, t_buf.data());
+
+  // 1. Cold-DRAM M=1 raw Q4_K streaming bandwidth (GB/s): best of 3 timed passes after 1 warmup.
+  std::vector<float> y(size_t(n_rows), 0.f);
+  double best_bw_s = 0.0;
+  for (int pass = 0; pass < 4; ++pass) {
+    const auto t0 = std::chrono::steady_clock::now();
+    run(n_pieces, [&](int p) {
+      const int r0 = p * kPiece;
+      q4k_rows_cuda_exact(W.data(), kRowBytes, kHidden, a_ptrs, nullptr, 1, y.data(), size_t(n_rows), r0,
+                          std::min(n_rows, r0 + kPiece), isa);
+    });
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (pass > 0 && (best_bw_s == 0.0 || s < best_bw_s)) best_bw_s = s;
+  }
+  if (best_bw_s > 0.0) out.bw_gbs = double(W.size()) / best_bw_s / 1e9;
+
+  // 2. L2-resident M=16 compute ceiling (GFLOP/s): 64 rows (~74 KB) hot in L2, 16 of them a task, best of 3 passes
+  //    after 1 warmup.
+  constexpr int kL2Rows = 64;
+  constexpr int kTaskRows = 16;
+  const int n_tasks = std::max(64, threads * 32);
+  std::atomic<float> sink{0.f};
+  double best_comp_s = 0.0;
+  for (int pass = 0; pass < 4; ++pass) {
+    const auto t0 = std::chrono::steady_clock::now();
+    run(n_tasks, [&](int t) {
+      alignas(64) float tile[kBatch * kTaskRows];
+      const int r0 = (t * kTaskRows) & (kL2Rows - 1);
+      q4k_rows_cuda_exact(W.data() + size_t(r0) * kRowBytes, kRowBytes, kHidden, a_ptrs, t_buf.data(), kBatch, tile,
+                          kTaskRows, 0, kTaskRows, isa);
+      sink.store(tile[0], std::memory_order_relaxed);
+    });
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (pass > 0 && (best_comp_s == 0.0 || s < best_comp_s)) best_comp_s = s;
+  }
+  const double total_flops = 2.0 * double(n_tasks) * double(kTaskRows) * double(kBatch) * double(kHidden);
+  if (best_comp_s > 0.0) out.gflops = total_flops / best_comp_s / 1e9;
+  volatile float keep = y[0] + sink.load(std::memory_order_relaxed);
+  (void)keep;
+  return out;
+}
+
 float q4k_unrepacked_cuda_exact_dot_scalar_split(const uint8_t* payload_row, const uint8_t* scales_row,
                                                  const Q8CudaSB* a, int cols) {
   const int n_sb = cols / 256;
@@ -731,6 +822,47 @@ float q4k_unrepacked_cuda_exact_dot_scalar_split(const uint8_t* payload_row, con
 
 float q4k_unrepacked_cuda_exact_dot_scalar(const uint8_t* raw_row, const Q8CudaSB* a, int cols) {
   return q4k_unrepacked_cuda_exact_dot_scalar_split(raw_row, nullptr, a, cols);
+}
+
+void q4k_rows_transpose_row(const Q8CudaSB& a, int m, Q8CudaT8& t) {
+  for (int g = 0; g < 8; ++g) {
+    for (int k = 0; k < 8; ++k) std::memcpy(&t.q[g][k][m], a.q[g] + 4 * k, 4);
+    t.d[g][m] = a.d[g];
+    t.ds_sum[g][m] = a.ds_sum[g];
+  }
+}
+
+void q4k_rows_transpose(const Q8CudaSB* const* A, int M, int K, Q8CudaT8* T) {
+  const int n_sb = K / 256;
+  for (int s = 0; s * 8 < M; ++s)
+    for (int sb = 0; sb < n_sb; ++sb) {
+      Q8CudaT8& t = T[size_t(s) * size_t(n_sb) + size_t(sb)];
+      std::memset(&t, 0, sizeof(t));
+      for (int m = 0; m < 8 && 8 * s + m < M; ++m) q4k_rows_transpose_row(A[8 * s + m][sb], m, t);
+    }
+}
+
+void q4k_rows_cuda_exact(const uint8_t* W, size_t row_bytes, int K, const Q8CudaSB* const* A, const Q8CudaT8* T,
+                         int M, float* Y, size_t ldy, int r0, int r1, Q4KPanelIsa isa) {
+  if (M <= 0 || r1 <= r0) return;
+  const int n_sb = K / 256;
+  const IsaSet* set = select_set(isa);
+#ifdef FLYX_COLD_X86
+  // The AVX-512 sets take the 256-bit kernels: a row's eight groups, or eight input rows, fill one 256-bit vector.
+  if (!set->rows_cuda && set != &kScalarSet)
+    set = q4k_panel_isa_available(Q4KPanelIsa::avx_vnni) ? q4k_simd::avxvnni_set() : q4k_simd::avx2_set();
+#endif
+  if (M >= kQ4KRowsSideBySide && T && set->rows8_cuda) {
+    set->rows8_cuda(W + size_t(r0) * row_bytes, row_bytes, r1 - r0, T, M, n_sb, Y + r0, ldy);
+    return;
+  }
+  if (set->rows_cuda) {
+    set->rows_cuda(W + size_t(r0) * row_bytes, row_bytes, r1 - r0, A, M, n_sb, Y + r0, ldy);
+    return;
+  }
+  for (int r = r0; r < r1; ++r)
+    for (int m = 0; m < M; ++m)
+      Y[size_t(m) * ldy + size_t(r)] = q4k_unrepacked_cuda_exact_dot_scalar(W + size_t(r) * row_bytes, A[m], K);
 }
 
 void q4k_unrepacked_q8k_gemm(const uint8_t* raw_q4k, int rows, int cols, const Q8KBlock* const* A, int M, float* Y,

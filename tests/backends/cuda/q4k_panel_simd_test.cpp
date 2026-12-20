@@ -20,6 +20,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "backends/cuda/kernels/hybrid_mailbox.h"
@@ -1037,6 +1038,55 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
   }
 }
 
+// The raw rows kernel (q4k_rows_cuda_exact) on the bytes the GPU reads: every row of every input row count, with and
+// without the input rows side by side, on every ISA and any row range, is the CUDA order's scalar dot bit for bit
+// (Gate 4: a row's result never depends on how many rows ran beside it).
+void test_raw_rows_cuda_exact(std::mt19937& rng) {
+  bool all_exact = true;
+  for (const int K : {256, 512, 1024, 1280, 6656}) {
+    const int n_sb = K / 256;
+    const size_t row_bytes = size_t(n_sb) * sizeof(ops::ggml::block_q4_K);
+    for (const int N : {1, 3, 37}) {
+      const std::vector<uint8_t> raw = make_q4k_matrix(rng, N, K);
+      for (const int M : {1, 2, 3, 7, 8, 9, 16, 17}) {
+        const std::vector<float> X = make_activations(rng, M, K, true);
+        std::vector<Q8CudaSB> q(size_t(M) * size_t(n_sb));
+        std::vector<const Q8CudaSB*> A(static_cast<size_t>(M));
+        for (int m = 0; m < M; ++m) {
+          cuda::quantize_q8_cuda(X.data() + size_t(m) * size_t(K), q.data() + size_t(m) * size_t(n_sb), K);
+          A[size_t(m)] = q.data() + size_t(m) * size_t(n_sb);
+        }
+        std::vector<float> want(size_t(M) * size_t(N));
+        for (int m = 0; m < M; ++m)
+          for (int r = 0; r < N; ++r)
+            want[size_t(m) * size_t(N) + size_t(r)] =
+                cuda::q4k_unrepacked_cuda_exact_dot_scalar(raw.data() + size_t(r) * row_bytes, A[size_t(m)], K);
+        std::vector<cuda::Q8CudaT8> T(cuda::q4k_rows_transposed_blocks(M, K));
+        cuda::q4k_rows_transpose(A.data(), M, K, T.data());
+        for (const Q4KPanelIsa isa : all_isas()) {
+          if (!cuda::q4k_panel_isa_available(isa)) continue;
+          for (const bool side_by_side : {false, true}) {
+            std::vector<float> got(want.size(), std::numeric_limits<float>::quiet_NaN());
+            const int split = N / 2;  // two calls: [0, split) and [split, N)
+            for (const auto& [r0, r1] : {std::pair<int, int>{0, split}, std::pair<int, int>{split, N}})
+              cuda::q4k_rows_cuda_exact(raw.data(), row_bytes, K, A.data(), side_by_side ? T.data() : nullptr, M,
+                                        got.data(), size_t(N), r0, r1, isa);
+            bool exact = true;
+            for (size_t i = 0; i < want.size(); ++i) exact = exact && same_bits(got[i], want[i]);
+            if (!exact)
+              std::printf("  raw rows %s%s K=%d N=%d M=%d differs from the CUDA-order scalar dot\n",
+                          cuda::q4k_panel_isa_name(isa), side_by_side ? " side by side" : "", K, N, M);
+            all_exact = all_exact && exact;
+          }
+        }
+      }
+    }
+  }
+  test::check(all_exact,
+              "raw rows cuda_exact (one at a time and eight side by side, every ISA, M = 1..17) 0-ULP vs the "
+              "CUDA-order scalar dot");
+}
+
 }  // namespace
 
 int main() {
@@ -1049,6 +1099,7 @@ int main() {
   test_quantizers(rng);
   test_shapes_and_gate1(rng);
   test_large_30b_and_gate4_report(rng);
+  test_raw_rows_cuda_exact(rng);
   test_hybrid_pool_q4k_moe(rng);
   return test::finish("q4k_panel_simd");
 }

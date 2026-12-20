@@ -73,7 +73,7 @@ std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint
 std::string encode_path_rates(uint64_t key, const PathRates& r);
 bool decode_path_rates(const std::string& text, uint64_t key, PathRates* r);
 
-// Lightweight versioned, checksummed cache for dense Q4_K 16-row panel CPU rates (no GPU probes needed).
+// Lightweight versioned, checksummed cache for the CPU Q4_K kernels' rates (no GPU probes needed).
 uint64_t q4k_panel_rates_key(const std::string& cpu_identity);
 std::filesystem::path q4k_panel_rates_file(const std::filesystem::path& folder, uint64_t key);
 std::string encode_q4k_panel_rates(uint64_t key, const Q4KPanelRates& r);
@@ -85,8 +85,12 @@ bool decode_q4k_panel_rates(const std::string& text, uint64_t key, Q4KPanelRates
 // run over where their kernels take it (whole 64-value blocks, at most kColdSplitMaxK); else, and with 0 (no model),
 // a K of 4096.  The rates (and their cache's file) are a machine's for that K.
 PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr, int expert_k = 0);
-// Cached CPU-only dense Q4_K 16-row panel rates (in-memory + disk cache beside expert_paths; ~0 ms after first load).
+// Cached CPU-only Q4_K 16-row panel rates, the cold experts' kernel (in-memory + disk cache beside expert_paths; ~0 ms
+// after first load).
 Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source = nullptr);
+// The same for the kernel of the dense MLPs the CPU runs (dense_cpu_mlp_layout): the raw rows read in place
+// (q4k_rows_cuda_exact, in its own file), or the panels.
+Q4KPanelRates cached_dense_cpu_mlp_rates(const BackendOptions& o, const char** source = nullptr);
 // Stable machine identity key for plan calibrations (needs the device; 0 if device properties cannot be queried).
 uint64_t expert_path_machine_key(const BackendOptions& o);
 

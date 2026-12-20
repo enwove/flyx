@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// CPU-only unit tests for dense Q4_K SwiGLU MLP 16-row panel SIMD execution (dense_cpu_mlp.h),
+// CPU-only unit tests for dense Q4_K SwiGLU MLP execution reading the weights in place (dense_cpu_mlp.h),
 // Q4_K panel rate calibration & cache serialization (q4k_panel.h, expert_path.h), and dense_q4k_file().
-// Verifies 0-ULP bit-exactness across R = 1, 4, 8, 16, stacked vs separate gate/up, all available SIMD ISAs,
+// Verifies 0-ULP bit-exactness across R = 1, 4, 5, 8, 9, 16, stacked vs separate gate/up, all available SIMD ISAs,
 // single-threaded vs ColdPool multi-threaded, row-count invariance (Gate 4), and post_norm simulation.
 #include "backends/cuda/runtime/offload/dense_cpu_mlp.h"
 
@@ -103,6 +103,12 @@ void test_isa_resolution_and_fallback() {
             q4k_panel_isa_available(lim256),
         "simd_bits=256 resolves to available <=256-bit ISA");
   check(q4k_panel_isa_limit(512) == auto_isa, "simd_bits=512 resolves to auto_best");
+  for (Q4KPanelIsa isa : all) {
+    const Q4KPanelIsa resolved = q4k_panel_resolve_isa(isa);
+    const bool in_place = resolved == Q4KPanelIsa::avx_vnni;
+    check(dense_cpu_mlp_layout(isa) == (in_place ? DenseCpuMlpLayout::in_place : DenseCpuMlpLayout::panels),
+          std::string("dense MLPs on ") + q4k_panel_isa_name(resolved) + (in_place ? " read in place" : " run panels"));
+  }
 }
 
 void test_dense_mlp_bit_exact() {
@@ -111,7 +117,7 @@ void test_dense_mlp_bit_exact() {
     int I;
   };
   const Shape shapes[] = {{256, 512}, {512, 768}};
-  const int row_counts[] = {1, 4, 8, 16};
+  const int row_counts[] = {1, 4, 5, 8, 9, 16};  // 4 and 5: either side of kQ4KRowsSideBySide; 9: a second set
   const Q4KPanelIsa isas[] = {Q4KPanelIsa::scalar, Q4KPanelIsa::avx2, Q4KPanelIsa::avx_vnni,
                               Q4KPanelIsa::avx512, Q4KPanelIsa::avx512_vnni, Q4KPanelIsa::auto_best};
 
@@ -128,13 +134,6 @@ void test_dense_mlp_bit_exact() {
     raw_stacked.insert(raw_stacked.end(), raw_gate.begin(), raw_gate.end());
     raw_stacked.insert(raw_stacked.end(), raw_up.begin(), raw_up.end());
 
-    const DenseCpuMlpLayer stacked =
-        repack_dense_cpu_mlp_layer(H, I, raw_stacked.data(), nullptr, raw_down.data(), &pool);
-    const DenseCpuMlpLayer separate =
-        repack_dense_cpu_mlp_layer(H, I, raw_gate.data(), raw_up.data(), raw_down.data(), &pool);
-    check(stacked.valid() && !stacked.separate_gu && stacked.repacked_bytes() > 0, "stacked layer repacked");
-    check(separate.valid() && separate.separate_gu && separate.repacked_bytes() > 0, "separate layer repacked");
-
     std::mt19937_64 rng(0x9999ull + uint64_t(H * 31 + I));
     std::uniform_real_distribution<float> xdist(-2.5f, 2.5f);
     std::vector<float> x16(size_t(16) * size_t(H));
@@ -143,49 +142,66 @@ void test_dense_mlp_bit_exact() {
     std::vector<float> oracle16(size_t(16) * size_t(H), 0.f);
     reference_dense_mlp_scalar(H, I, 16, x16.data(), raw_gate.data(), raw_up.data(), raw_down.data(), oracle16.data());
 
-    // Row-count invariance & 0-ULP vs scalar oracle across R = 1, 4, 8, 16, stacked & separate, single & MT, all ISAs.
-    // Exercise every Q4KPanelIsa unconditionally (including ISAs absent on this host) to verify safe fallback with no SIGILL.
-    for (Q4KPanelIsa isa : isas) {
-      if (!q4k_panel_isa_available(isa)) {
-        std::vector<float> out_fb(size_t(4) * size_t(H), -4.f);
-        dense_cpu_mlp_run(stacked, x16.data(), H, 4, out_fb.data(), H, scratch, &pool, isa);
-        check(std::memcmp(out_fb.data(), oracle16.data(), size_t(4) * size_t(H) * sizeof(float)) == 0,
-              std::string("H=") + std::to_string(H) + " unavailable isa=" + q4k_panel_isa_name(isa) +
-                  " falls back safely at 0-ULP");
-        continue;
+    for (const DenseCpuMlpLayout layout : {DenseCpuMlpLayout::in_place, DenseCpuMlpLayout::panels}) {
+      const bool panels = layout == DenseCpuMlpLayout::panels;
+      const std::string layout_name = panels ? "panels" : "in place";
+      const DenseCpuMlpLayer stacked =
+          dense_cpu_mlp_layer(H, I, raw_stacked.data(), nullptr, raw_down.data(), layout, &pool);
+      const DenseCpuMlpLayer separate =
+          dense_cpu_mlp_layer(H, I, raw_gate.data(), raw_up.data(), raw_down.data(), layout, &pool);
+      check(stacked.valid() && !stacked.separate_gu() && stacked.repacked() == panels, "stacked layer, " + layout_name);
+      check(separate.valid() && separate.separate_gu() && separate.repacked() == panels,
+            "separate layer, " + layout_name);
+      check((stacked.repacked_bytes() > 0) == panels && (separate.repacked_bytes() > 0) == panels,
+            "repacked bytes, " + layout_name);
+
+      // Row-count invariance & 0-ULP vs scalar oracle across R = 1, 4, 8, 16, stacked & separate, single & MT, all
+      // ISAs. Exercise every Q4KPanelIsa unconditionally (including ISAs absent on this host) to verify safe fallback
+      // with no SIGILL.
+      for (Q4KPanelIsa isa : isas) {
+        if (!q4k_panel_isa_available(isa)) {
+          std::vector<float> out_fb(size_t(4) * size_t(H), -4.f);
+          dense_cpu_mlp_run(stacked, x16.data(), H, 4, out_fb.data(), H, scratch, &pool, isa);
+          check(std::memcmp(out_fb.data(), oracle16.data(), size_t(4) * size_t(H) * sizeof(float)) == 0,
+                std::string("H=") + std::to_string(H) + " unavailable isa=" + q4k_panel_isa_name(isa) + ", " +
+                    layout_name + " falls back safely at 0-ULP");
+          continue;
+        }
+        for (int R : row_counts) {
+          std::vector<float> out_stacked(size_t(R) * size_t(H), -1.f);
+          std::vector<float> out_sep(size_t(R) * size_t(H), -2.f);
+          std::vector<float> out_st(size_t(R) * size_t(H), -3.f);
+          dense_cpu_mlp_run(stacked, x16.data(), H, R, out_stacked.data(), H, scratch, &pool, isa);
+          dense_cpu_mlp_run(separate, x16.data(), H, R, out_sep.data(), H, scratch, &pool, isa);
+          dense_cpu_mlp_run(stacked, x16.data(), H, R, out_st.data(), H, scratch, nullptr, isa);
+          const size_t nbytes = size_t(R) * size_t(H) * sizeof(float);
+          const std::string tag = "H=" + std::to_string(H) + " I=" + std::to_string(I) + " R=" + std::to_string(R) +
+                                  " isa=" + q4k_panel_isa_name(isa) + ", " + layout_name;
+          check(std::memcmp(out_stacked.data(), oracle16.data(), nbytes) == 0,
+                tag + ": stacked MT matches 32-stream scalar oracle 0-ULP");
+          check(std::memcmp(out_sep.data(), oracle16.data(), nbytes) == 0,
+                tag + ": separate gate/up MT matches 32-stream scalar oracle 0-ULP");
+          check(std::memcmp(out_st.data(), oracle16.data(), nbytes) == 0,
+                tag + ": single-threaded matches MT 0-ULP");
+        }
+        // Verify every single row r in R=16 matches running row r alone at R=1 bit for bit.
+        std::vector<float> out16(size_t(16) * size_t(H), 0.f);
+        dense_cpu_mlp_run(stacked, x16.data(), H, 16, out16.data(), H, scratch, &pool, isa);
+        bool all_rows_inv = true;
+        for (int r = 0; r < 16; ++r) {
+          std::vector<float> out1(size_t(H), 0.f);
+          dense_cpu_mlp_run(stacked, x16.data() + size_t(r) * size_t(H), H, 1, out1.data(), H, scratch, &pool, isa);
+          all_rows_inv &=
+              std::memcmp(out1.data(), out16.data() + size_t(r) * size_t(H), size_t(H) * sizeof(float)) == 0;
+        }
+        check(all_rows_inv, std::string("row-count invariance (R=16 == 16 x R=1) H=") + std::to_string(H) + " isa=" +
+                                q4k_panel_isa_name(isa) + ", " + layout_name);
       }
-      for (int R : row_counts) {
-        std::vector<float> out_stacked(size_t(R) * size_t(H), -1.f);
-        std::vector<float> out_sep(size_t(R) * size_t(H), -2.f);
-        std::vector<float> out_st(size_t(R) * size_t(H), -3.f);
-        dense_cpu_mlp_run(stacked, x16.data(), H, R, out_stacked.data(), H, scratch, &pool, isa);
-        dense_cpu_mlp_run(separate, x16.data(), H, R, out_sep.data(), H, scratch, &pool, isa);
-        dense_cpu_mlp_run(stacked, x16.data(), H, R, out_st.data(), H, scratch, nullptr, isa);
-        const size_t nbytes = size_t(R) * size_t(H) * sizeof(float);
-        const std::string tag = "H=" + std::to_string(H) + " I=" + std::to_string(I) + " R=" + std::to_string(R) +
-                                " isa=" + q4k_panel_isa_name(isa);
-        check(std::memcmp(out_stacked.data(), oracle16.data(), nbytes) == 0,
-              tag + ": stacked MT matches 32-stream scalar oracle 0-ULP");
-        check(std::memcmp(out_sep.data(), oracle16.data(), nbytes) == 0,
-              tag + ": separate gate/up MT matches 32-stream scalar oracle 0-ULP");
-        check(std::memcmp(out_st.data(), oracle16.data(), nbytes) == 0,
-              tag + ": single-threaded matches MT 0-ULP");
-      }
-      // Verify every single row r in R=16 matches running row r alone at R=1 bit for bit.
-      std::vector<float> out16(size_t(16) * size_t(H), 0.f);
-      dense_cpu_mlp_run(stacked, x16.data(), H, 16, out16.data(), H, scratch, &pool, isa);
-      bool all_rows_inv = true;
-      for (int r = 0; r < 16; ++r) {
-        std::vector<float> out1(size_t(H), 0.f);
-        dense_cpu_mlp_run(stacked, x16.data() + size_t(r) * size_t(H), H, 1, out1.data(), H, scratch, &pool, isa);
-        all_rows_inv &= std::memcmp(out1.data(), out16.data() + size_t(r) * size_t(H), size_t(H) * sizeof(float)) == 0;
-      }
-      check(all_rows_inv, std::string("row-count invariance (R=16 == 16 x R=1) H=") + std::to_string(H) + " isa=" +
-                              q4k_panel_isa_name(isa));
     }
 
     // Post-norm + residual add path simulation (Muse Glimmer 1.5 / Gemma 4): CPU produces pre-post-norm float32
     // down output, then post_norm RMSNorm + residual add + optional out_scale reproduces oracle bit-for-bit.
+    const DenseCpuMlpLayer stacked = dense_cpu_mlp_layer(H, I, raw_stacked.data(), nullptr, raw_down.data());
     std::vector<float> post_w(size_t(H), 1.0f);
     for (int i = 0; i < H; ++i) post_w[size_t(i)] = 0.75f + 0.01f * float(i % 19);
     std::vector<float> res_cpu = x16;
@@ -224,18 +240,21 @@ void test_dense_mlp_bit_exact() {
     raw_stacked.reserve(raw_gate.size() + raw_up.size());
     raw_stacked.insert(raw_stacked.end(), raw_gate.begin(), raw_gate.end());
     raw_stacked.insert(raw_stacked.end(), raw_up.begin(), raw_up.end());
-    const DenseCpuMlpLayer layer =
-        repack_dense_cpu_mlp_layer(H, I, raw_stacked.data(), nullptr, raw_down.data(), &pool);
     std::mt19937_64 rng(0x7007ull);
     std::uniform_real_distribution<float> xdist(-2.5f, 2.5f);
     std::vector<float> x65(size_t(R) * size_t(H));
     for (float& v : x65) v = xdist(rng);
     std::vector<float> oracle65(size_t(R) * size_t(H), 0.f);
-    std::vector<float> out65(size_t(R) * size_t(H), -5.f);
     reference_dense_mlp_scalar(H, I, R, x65.data(), raw_gate.data(), raw_up.data(), raw_down.data(), oracle65.data());
-    dense_cpu_mlp_run(layer, x65.data(), H, R, out65.data(), H, scratch, &pool, Q4KPanelIsa::auto_best);
-    check(std::memcmp(out65.data(), oracle65.data(), size_t(R) * size_t(H) * sizeof(float)) == 0,
-          "R=65 (>kStackRows=64 heap pointer table) matches 32-stream scalar oracle 0-ULP");
+    for (const DenseCpuMlpLayout layout : {DenseCpuMlpLayout::in_place, DenseCpuMlpLayout::panels}) {
+      const DenseCpuMlpLayer layer =
+          dense_cpu_mlp_layer(H, I, raw_stacked.data(), nullptr, raw_down.data(), layout, &pool);
+      std::vector<float> out65(size_t(R) * size_t(H), -5.f);
+      dense_cpu_mlp_run(layer, x65.data(), H, R, out65.data(), H, scratch, &pool, Q4KPanelIsa::auto_best);
+      check(std::memcmp(out65.data(), oracle65.data(), size_t(R) * size_t(H) * sizeof(float)) == 0,
+            std::string("R=65 (>kStackRows=64 heap pointer table) matches 32-stream scalar oracle 0-ULP, ") +
+                (layout == DenseCpuMlpLayout::panels ? "panels" : "in place"));
+    }
   }
 }
 
@@ -251,6 +270,11 @@ void test_calibration_and_cache() {
               q4k_panel_isa_name(q4k_panel_isa_limit(512)), rates.bw_gbs, rates.gflops);
   check(rates.bw_gbs > 0.1 && rates.gflops > 0.1,
         "measure_q4k_panel_rates returns positive cold-DRAM BW and L2 GFLOP/s");
+  const Q4KPanelRates rows_rates = measure_q4k_rows_rates(/*threads=*/2, CpuIsa::avx512, size_t(32) << 20);
+  std::printf("  measured Q4_K in-place rows rates (2 threads): %.2f GB/s cold-DRAM, %.2f GFLOP/s L2\n",
+              rows_rates.bw_gbs, rows_rates.gflops);
+  check(rows_rates.bw_gbs > 0.1 && rows_rates.gflops > 0.1,
+        "measure_q4k_rows_rates returns positive cold-DRAM BW and L2 GFLOP/s");
 
   // Round-trip serialization for dedicated q4k panel rates cache.
   const uint64_t qkey = q4k_panel_rates_key("TestCPU|2|avx2");

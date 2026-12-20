@@ -310,6 +310,8 @@ struct KernelOptions {
                                 // (moe_down_pairs16): auto resolves to on for NVFP4 expert files and off for GGML-type
                                 // MoE files (numerics.md, moe_pairs_f16)
   // Prompt-pass fusion and launch options, each the same bits as without it, on by default:
+  bool norm_a4 = true;             // a block's input norm whose rows only W4A4 GEMMs read written in NVFP4 where they
+                                   // read it (rmsnorm_nvfp4), not as float32 rows each GEMM rounds again
   bool prefill_proj_fuse = true;   // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
   bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
@@ -483,6 +485,12 @@ struct Launch {
   // bits and a pass of 16 rows or fewer takes the rounds' kernels however many pairs (moe.cu's moe_mma_rows,
   // numerics class K).
   int pass_rows = 0;
+  // A prompt pass's rows a fused norm left in the scratch in NVFP4 alone (rmsnorm_nvfp4 into q4, q4_scale and q4_inv;
+  // nothing in af32): their K, 0 none.  The W4A4 GEMMs on staged rows (gemm_tc_staged, gemm_glu_staged,
+  // gemm_staged_bf16) read those planes as they are instead of rounding af32; a launch that carries them to any other
+  // reader of the staged rows (another K, weights that take no NVFP4 inputs here) aborts: it would read rows nobody
+  // wrote.
+  int a4_k = 0;
   // A gate|up GEMM's epilogue activation (gemm_glu_staged), as swiglu's.  The last member: a braced Launch names the
   // ones before it by place.
   int glu_act = FLYX_MOE_SWIGLU;
@@ -685,12 +693,17 @@ void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, c
 // (tile, warps, unroll) only the speed.  bn != 0: the wide-tile TMA kernel
 // (gemm_fp4_tma: bn weight rows a block, cw consumer warps, stages, split) where
 // the GPU and the call allow it, else k_gemm_skinny_fp4 with (nt, warps, unroll):
-// the same bits.
+// the same bits.  wa != 0 (nt even): 1..8 rows on k_gemm_skinny_fp4_wa, the
+// weights the MMA's A operand, where gemm_fp4_wa_takes says, else
+// k_gemm_skinny_fp4 with (nt, warps, unroll): the same bits.
 struct Fp4Config {
-  int span, chunks, nt, warps, unroll, bn, cw, stages, split;
+  int span, chunks, nt, warps, unroll, bn, cw, stages, split, wa;
 };
 extern const Fp4Config kFp4Configs[];
 extern const int kFp4ConfigCount;
+// Whether gemm_fp4_skinny_cfg runs configuration cfg on its weights-as-A kernel for `rows` (Fp4Config::wa, 1..8 rows,
+// on code compiled for sm_120 that holds it) rather than on its plain kernel: the same bits either way.
+bool gemm_fp4_wa_takes(int cfg, int rows);
 // Whether the current device runs gemm_fp4_tma's kernels (CC 12.0, sm_120a; false in builds without sm_120).
 bool gemm_fp4_tma_supported();
 // 1..16 rows of NVFP4 weights on the wide-tile TMA kernel of configuration c (c.bn != 0, c.span 128; K % 256 == 0;
@@ -923,8 +936,8 @@ void dots_blocks(const BlockMat& W, int K, const int* idx, const int* count, flo
                  const float* x, int ldx, int rows, cudaStream_t st, const Launch* L = nullptr);
 
 // Draft tokens from a two-stage head (draft_head.cu): a 1-bit copy of the
-// head W [N][K] (K % 128 == 0, K <= 4096) gives rough scores of every token, the
-// kDraftCands best of a row are scored exactly against the bf16 rows of W,
+// head W [N][K] (K % 128 == 0, any width: the exact scores read a candidate's bf16 row 4096 values a pass) gives
+// rough scores of every token, the kDraftCands best of a row are scored exactly against the bf16 rows of W,
 // and their top k (high to low, the lowest index on ties) come out as idx
 // [rows][k] and val [rows][k] (val may be null).  rough: scratch of rows x
 // max(N, kDraftPickFloats) floats.  For drafts only: the target verifies every one.
@@ -1341,8 +1354,8 @@ int round_splits(int hd, int nkv);
 bool attention_head_dim(int hd);
 // The head dims an attention block (FLYX_BLOCK_ATTN) may have: attention_head_dim's, and 512 (Gemma 4's global
 // layers) on binary16 caches, which no float32 grouped kernel takes: a prefill pass on the tensor-core kernel
-// (attention_flash; no sliding window), a round's rows on attention_rows_mma from attention_rows_mma_from's keys and
-// on the per-head kernel below them.
+// (attention_flash; a sliding window too, on a cache that keeps no first positions for good), a round's rows on
+// attention_rows_mma from attention_rows_mma_from's keys and on the per-head kernel below them.
 bool attention_block_head_dim(int hd);
 // The keys from which attention_split runs a row on the tensor-core rows kernel (attention_rows_mma, where the options
 // turn it on; sliding-window layers at head dim <= 256 switch at min(rows_mma_from, 512) active keys per row), by the
@@ -1731,8 +1744,8 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
                const float* sinks = nullptr, FlashForms forms = {}, bool q8 = false);
 // Whether attention() gives a pass's causal rows to the tensor-core prefill kernels: more rows than a round
 // has (no Launch::round_rows), unless the options ask for the float32 kernel, of a shape attention_flash takes
-// (attention_head_dim's head dims on binary16 or FP8 caches, a sliding window on binary16 ones that keep no first
-// positions for good; 512 on binary16 caches with no window).  Those kernels write the out projection's input where
+// (attention_head_dim's head dims on binary16 or FP8 caches, 512 on binary16 ones; a sliding window, at every head
+// dim, on binary16 caches that keep no first positions for good).  Those kernels write the out projection's input where
 // split_out puts it (out null); a pass of more than 16 rows at head dim 512 that they do not take attention() runs 16
 // rows at a time, into float32 rows alone (out given).
 bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const Launch& L);
@@ -2504,6 +2517,19 @@ void quantize_rows_nvfp4(const float* x, int ldx, int M, int K, uint8_t* q, uint
 // found where amax is null: the codes quantize_rows_nvfp4 gives on the rows as float32.
 void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float* amax, uint8_t* q, uint8_t* s,
                               float* inv, cudaStream_t st);
+// Whether rmsnorm_nvfp4 takes rows of n values: the W4A4 kernels run here (gemm_w4a4_supported), n % 128 == 0 and n up
+// to 8,192 (a row's values one a thread in registers, as rmsnorm_split's prompt-pass kernel holds them).
+bool rmsnorm_nvfp4_takes(int n);
+// rmsnorm_split's prompt-pass rows of x (float32 or bf16 [rows][ldx]) straight into NVFP4 in one launch: q [rows][n/2],
+// block scales s [rows][n/16], inv [rows], the bytes quantize_rows_nvfp4 makes of the float32 rows rmsnorm_split
+// writes, bit for bit (its sums in its order, then the same row maximum, block scales and e2m1 conversions); f32
+// non-null: those float32 rows too, [rows][n].  A prompt pass's norm whose staged rows only W4A4 GEMMs read
+// (regions/layers.cpp: into the scratch's q4 planes, Launch::a4_k), which then round no float32 rows.  n: as
+// rmsnorm_nvfp4_takes says.
+void rmsnorm_nvfp4(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, uint8_t* q,
+                   uint8_t* s, float* inv, float* f32, cudaStream_t st);
+void rmsnorm_nvfp4(const bf16* x, int ldx, const float* w, float offset, float eps, int rows, int n, uint8_t* q,
+                   uint8_t* s, float* inv, float* f32, cudaStream_t st);
 // y [M, N] (=|+=) dequant(A) dequant(W)^T on NVFP4 rows A and NVFP4 weights (Q, S, RS).
 // cfg: a tile configuration (0: 128 x 128, 4 stages; 1: 128 x 256, 3; 2: 128 x 128, 2; 3: 128 x 128, 2 stages of 256
 // values of K, where K % 256 == 0, else 2; 4: 256 x 128 on a warp-specialized TMA pipeline, where K % 256 == 0, else

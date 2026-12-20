@@ -13,6 +13,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "bench/microbench/scratch_cover.h"
 
 #define CK(x)                                                                                 \
   do {                                                                                        \
@@ -84,11 +85,17 @@ static __global__ void k_flush_l2(const uint4* p, size_t n, uint32_t* out) {
   if (acc == 0x9e3779b9u) out[0] = acc;  // keeps the reads (practically never stored)
 }
 
-// Launches of the benchmarks: scratch for prefill rows up to 2048 and K up to 16384, the default options with this
-// GPU's tuning table (cuda_bench's main), so what a launch picks is what the engine picks here.
+// Launches of the benchmarks: a scratch laid out for kBenchScratchDefault (cuda_bench's main) or what a benchmark grew
+// it to (bench_scratch_reserve), the default options with this GPU's tuning table (cuda_bench's main), so what a
+// launch picks is what the engine picks here.
 extern Scratch g_bench_scratch;
 extern KernelOptions g_bench_opts;
 inline Launch BL(cudaStream_t st) { return Launch{st, &g_bench_scratch, &g_bench_opts}; }
+// Lays g_bench_scratch out anew where it does not serve passes of `rows` rows of K values: for those and for what it
+// served (scratch_cover).  A benchmark whose shapes or rows come from its command line calls it before it launches or
+// captures anything on the scratch, which may move.  false, with what the scratch needs, where the device has not the
+// memory (the scratch kept as it was) or the ask is no shape.
+bool bench_scratch_reserve(int rows, int K);
 
 // The most rows of a wide round the benchmarks take (one sequence's given drafts; the engine's most:
 // FLYX_MAX_WIDE_ROWS).

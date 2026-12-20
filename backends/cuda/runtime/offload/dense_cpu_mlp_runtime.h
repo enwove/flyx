@@ -22,8 +22,9 @@ struct flyx_bmodel;
 
 namespace flyx::cuda::paged {
 
-// Owns lazy ColdPool workers, repacked per-layer Q4KPanelMatrix weights, reusable scratch, and mapped pinned host
-// handoff buffers ([FLYX_MAX_ROWS, max_H] float32 in/out) for CPU-assigned dense Q4_K MLP layers during decode.
+// Owns lazy ColdPool workers, the CPU-assigned layers' weights (host pointers read in place, or their repacked panels:
+// dense_cpu_mlp_layout), reusable scratch, and mapped pinned host handoff buffers ([FLYX_MAX_ROWS, max_H] float32
+// in/out) for dense Q4_K MLP layers during decode.
 class DenseCpuMlpRuntime {
  public:
   DenseCpuMlpRuntime() = default;
@@ -37,13 +38,15 @@ class DenseCpuMlpRuntime {
   // Lazily allocates ColdPool, scratch, event, and pinned mapped handoff buffers for up to max_rows x max_hidden/inter.
   void ensure_ready(int threads, int spin_us, int simd_bits, int max_rows, int max_hidden, int max_inter);
 
-  // Lazily repacks raw Q4_K host pointers from `f` for physical layer `phys_layer` (no-op if pointers unchanged).
+  // Takes the raw Q4_K host pointers of `f` for physical layer `phys_layer` (no-op if pointers unchanged): the CPU
+  // reads them in place, or repacks them into panels, by this ISA's dense_cpu_mlp_layout, until the layer is released
+  // or bound again.
   void sync_layer(int phys_layer, const MlpBlock& f);
 
-  // Releases repacked panels for `phys_layer` (draining any in-flight work first).
+  // Forgets `phys_layer` (draining any in-flight work first).
   void release_layer(int phys_layer);
 
-  // Releases all repacked layer panels (draining in-flight work first); keeps worker pool warm for future binds.
+  // Forgets every layer (draining in-flight work first); keeps worker pool warm for future binds.
   void release_all();
 
   // Executes one CPU dense Q4_K MLP layer on stream `L.st` (GPU RMSNorm -> cudaLaunchHostFunc(dense_cpu_mlp_run) ->

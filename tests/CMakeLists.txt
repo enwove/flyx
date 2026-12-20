@@ -225,6 +225,7 @@ flyx_add_unit_test(gemma4_format_test models/formats/gemma4_test.cpp)
 flyx_add_unit_test(muse_glimmer_format_test models/formats/muse_glimmer_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp NO_PCH flyx_xgrammar)
+flyx_add_unit_test(jinja_local_changes_test third_party/jinja/local_changes_test.cpp NO_PCH flyx_jinja)
 flyx_add_unit_test(telemetry_test core/exec/telemetry_test.cpp)
 flyx_add_unit_test(cgroup_memory_test core/os/cgroup_memory_test.cpp)
 flyx_add_unit_test(disk_bytes_test core/os/disk_bytes_test.cpp)
@@ -366,6 +367,8 @@ flyx_register_test(commit_room commit_room_test)
 flyx_add_unit_test(tune_files_test bench/tune_files_test.cpp)
 target_sources(tune_files_test PRIVATE ${CMAKE_SOURCE_DIR}/bench/microbench/tune_files.cpp)
 flyx_register_test(tune_files tune_files_test)
+flyx_add_unit_test(scratch_cover_test bench/scratch_cover_test.cpp)
+flyx_register_test(scratch_cover scratch_cover_test)
 flyx_add_unit_test(paged_group_offsets_test backends/cuda/paged_group_offsets_test.cpp)
 flyx_register_test(paged_group_offsets paged_group_offsets_test)
 flyx_add_unit_test(expert_destination_test backends/cuda/expert_destination_test.cpp)
@@ -377,6 +380,10 @@ flyx_register_test(step_preflight step_preflight_test)
 # Single-source-of-truth CUDA prefill workspace layout exactness & step floors across all model families (pure CPU).
 flyx_add_unit_test(prefill_workspace_layout_test backends/cuda/runtime/prefill_workspace_layout_test.cpp)
 flyx_register_test(prefill_workspace_layout prefill_workspace_layout_test)
+# What a round's attention reads of a cache with a low-bit copy: the sequence's own method and switch say, never what a
+# plan bound, so a drafter's bytes that change the placement change no read (Gate 4) (pure CPU).
+flyx_add_unit_test(strata_phase_test backends/cuda/runtime/strata_phase_test.cpp)
+flyx_register_test(strata_phase strata_phase_test)
 flyx_add_unit_test(slot_owner_test backends/cuda/runtime/paged/slot_owner_test.cpp)
 flyx_register_test(slot_owner slot_owner_test)
 # A visit's K/V plane objects against the cache a sequence sizes: slots per plane, ring exact (pure CPU, no CUDA).
@@ -388,6 +395,10 @@ flyx_register_test(kv_slot_policy kv_slot_policy_test)
 # Where a paged K/V plane or ShortConv window range lives between passes, and where a restore writes it (pure CPU).
 flyx_add_unit_test(paged_home_test backends/cuda/runtime/paged/paged_home_test.cpp)
 flyx_register_test(paged_home paged_home_test)
+# Where a paged weight's bytes are once a plan binds it: resident, host, the pool's high zone (a decode-only part a
+# prefill leaves unread there, with no host copy), or refused as lost (pure CPU).
+flyx_add_unit_test(weight_home_test backends/cuda/runtime/paged/weight_home_test.cpp)
+flyx_register_test(weight_home weight_home_test)
 # One span allocator for the pinned and pageable host pools over mock chunk backing: coalescing, budget-bounded
 # growth, all-or-nothing batches, trim of empty top chunks, transient vs persistent spans (pure CPU, no CUDA).
 flyx_add_unit_test(host_span_pool_test backends/cuda/runtime/paged/host_span_pool_test.cpp)
@@ -665,6 +676,7 @@ add_test(NAME chat_qwen35 COMMAND qwen35_format_test ${ASSETS}/tiny.flyx
 # Reply grammars (tool_choice, response_format) in both call languages and in Gemma 4's, on the tiny model's tokenizer.
 add_test(NAME reply_grammars COMMAND grammar_test ${ASSETS}/tiny.flyx)
 flyx_register_test(xgrammar_local_changes xgrammar_local_changes_test)
+flyx_register_test(jinja_local_changes jinja_local_changes_test)
 add_test(NAME telemetry COMMAND telemetry_test)
 add_test(NAME cgroup_memory COMMAND cgroup_memory_test)
 add_test(NAME disk_bytes COMMAND disk_bytes_test)
@@ -1037,6 +1049,10 @@ add_test(NAME committed_sessions COMMAND committed_sessions_test)
 # The bound session's K/V geometry through every runtime plan, projection and cache (pure CPU, no CUDA).
 flyx_add_unit_test(kv_geometry_identity_test core/exec/kv_geometry_identity_test.cpp)
 add_test(NAME kv_geometry_identity COMMAND kv_geometry_identity_test)
+# A load's K/V read config: --kv-method auto's switch, the open's lock and the planner's floor under it, and what the
+# planner is told to force (pure CPU).
+flyx_add_unit_test(kv_read_config_test core/exec/kv_read_config_test.cpp)
+add_test(NAME kv_read_config COMMAND kv_read_config_test)
 
 # A visit's packed Strata copy (kv_draft) against the cache a sequence sizes (pure CPU, no CUDA).
 flyx_add_unit_test(kv_draft_fit_test backends/cuda/runtime/paged/kv_draft_fit_test.cpp)

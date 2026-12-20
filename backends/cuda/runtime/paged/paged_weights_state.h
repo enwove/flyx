@@ -42,6 +42,15 @@ struct DenseObject {
   size_t packed_bytes = 0;
   uint8_t* baseline_base = nullptr;  // fixed-VA / host_read baseline set by bind_paged_weights
   uint8_t* last_bound_base = nullptr;
+  // A layer whose MLP the CPU can compute (dense_mlp_cpu_fit): bytes [cpu_lo, cpu_hi) of the packed object hold that
+  // MLP's gate|up and down blocks and nothing else a pointer reaches, a whole number of 256-byte strides (note_cpu_mlp;
+  // cpu_hi 0: none).  cpu_split: a decode round's ring copies the rest alone, [cpu_hi, packed_bytes) right after
+  // [0, cpu_lo), and binds those blocks to the host copy the CPU reads them from.
+  size_t cpu_lo = 0, cpu_hi = 0;
+  bool cpu_split = false;
+  bool last_bound_split = false;
+  size_t rest_bytes() const { return packed_bytes - (cpu_hi - cpu_lo); }
+  size_t ring_bytes() const { return cpu_split ? rest_bytes() : packed_bytes; }
   bool currently_resident = false;
   bool currently_cpu_mlp = false;
   bool test_gpu_accessible = false;  // used only by synthetic from_test fixtures
@@ -194,14 +203,15 @@ struct PagedProfileRecorder {
   }
 };
 
-// The decode dense ring (decode_dense_ring.cpp): two device slots the decode rounds copy a streamed dense object into
-// a layer ahead of its nodes.  The copies are the paged runtime's TransferEngine's: restores on its background lane
-// (pinned sources chunked on the tail stream, pageable ones staged through the host on the lane's thread), after the
-// compute-stream marks (PassMark::kDecodeRing) of the slot's last reader and of the last round's end.
+// The decode dense ring (decode_dense_ring.cpp): two device slots the decode rounds copy a streamed dense object, or the
+// rest of a layer whose MLP the CPU computes, into a layer ahead of its nodes.  The copies are the paged runtime's
+// TransferEngine's: restores on its background lane (pinned sources chunked on the tail stream, pageable ones staged
+// through the host on the lane's thread), after the compute-stream marks (PassMark::kDecodeRing) of the slot's last
+// reader and of the last round's end.
 struct DecodeDenseRing {
-  std::vector<size_t> objs;             // dense_objs indices the bound decode plan streams
+  std::vector<size_t> objs;             // dense_objs indices the bound decode plan streams, and the CPU layers' rests
   std::unordered_set<size_t> member;
-  size_t slot_bytes = 0;                // the largest streamed object
+  size_t slot_bytes = 0;                // the largest object of objs (DenseObject::ring_bytes)
   size_t planned_bytes = 0;             // both slots (take_pageable_stage holds them)
   PoolVmmBuf vmm;
   void* raw = nullptr;
@@ -358,10 +368,13 @@ struct PagedWeightsState {
 };
 
 void hold_pageable_stage(flyx_bmodel* m, PagedWeightsState& st, size_t bytes);
-// decode_dense_ring.cpp: the bound decode plan's streamed dense objects and their ring's size (bind), and the ring held
+// decode_dense_ring.cpp: the objects the bound decode plan's ring carries and the ring's size (bind), and the ring held
 // (take_pageable_stage) or given back (release_pageable_stage; bytes 0).
 void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st);
 void hold_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st, size_t bytes);
+// The bytes of a packed dense object (at `base`, its blocks bound there) that hold the MLP the CPU can compute
+// (DenseObject::cpu_lo, cpu_hi): the object's packing, whichever path a plan gives it.
+void note_cpu_mlp(const flyx_bmodel* m, DenseObject& obj, const uint8_t* base);
 
 // Cross-TU internal helpers implemented in sibling TUs:
 // cold_cpu_experts.cpp

@@ -372,6 +372,42 @@ bn = 256
 cw = 4
 stages = 2
 
+# The weights-as-A kernel (wa = 1: k_gemm_skinny_fp4_wa in gemm_decode.cu, sm_120 code, 1..8 rows): the plain kernel's
+# block of 8 nt weight rows (nt even), warps, unrolling and loads, the weights the MMA's A operand (16 rows a tile) and
+# the rows its B, so half the MMAs, and the first span's weights loaded before pdl_wait.  9..16 rows and other GPUs
+# run the plain kernel of nt, warps and unroll.  The bits of the partition (span, chunks) in every case.  The
+# configurations of the plain ones most tables take at 1..8 rows (nt = 2 in each 128-value partition, and nt = 4);
+# measured on no GPU yet, so neither [defaults] nor any GPU's table names one (cuda_bench fp4cfgs and tune measure
+# them).  kReachFp4Skinny holds a bit a configuration: 63 nvfp4_skinny entries at most.
+[[nvfp4_skinny]]
+span = 128
+chunks = 4
+nt = 2
+warps = 4
+unroll = 4
+wa = 1
+[[nvfp4_skinny]]
+span = 128
+chunks = 4
+nt = 4
+warps = 4
+unroll = 2
+wa = 1
+[[nvfp4_skinny]]
+span = 128
+chunks = 8
+nt = 2
+warps = 8
+unroll = 4
+wa = 1
+[[nvfp4_skinny]]
+span = 128
+chunks = 16
+nt = 2
+warps = 16
+unroll = 2
+wa = 1
+
 # GGML block weights (GGUF files), 1..16 rows: nt tiles of 8 columns a warp; nw warps on neighbouring columns
 # share a window of activations; kw such groups of warps each take a run of K on the same columns.  Every one
 # gives the same bits.

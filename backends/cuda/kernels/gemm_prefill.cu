@@ -652,15 +652,21 @@ bool w4a4(const Launch& L, int K) {
   const Scratch& sc = scratch(L);
   return opts(L).prefill_fp4 && K % 128 == 0 && sc.q4 && gemm_w4a4_supported();
 }
-// The W4A4 GEMM on float32 rows x [M][ldx], rounded once to NVFP4; glu: gemm_w4a4's (into the
-// scratch's glu and glu_amax).
+// The W4A4 GEMM on the rows in the scratch's NVFP4 planes (q4, q4_scale, q4_inv); glu: gemm_w4a4's (into the
+// scratch's glu and glu_amax); y16: gemm_w4a4's bf16 rows.
+void w4a4_planes(const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y, int ldy, int M,
+                 bool accumulate, const Launch& L, bool glu = false, bf16* y16 = nullptr) {
+  const Scratch& sc = scratch(L);
+  gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, y, ldy, M, accumulate, L.st,
+            gemm_w4a4_cfg(opts(L).tuning, M, K), glu ? sc.glu : nullptr, glu ? sc.glu_amax : nullptr, y16,
+            glu ? L.glu_act : 0);
+}
+// The W4A4 GEMM on float32 rows x [M][ldx], rounded once to NVFP4 (into the planes); glu: as w4a4_planes.
 void w4a4_rows(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
                int ldy, int M, bool accumulate, const Launch& L, bool glu = false) {
   const Scratch& sc = scratch(L);
   quantize_rows_nvfp4(x, ldx, M, K, sc.q4, sc.q4_scale, sc.q4_inv, L.st);
-  gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, y, ldy, M, accumulate, L.st,
-            gemm_w4a4_cfg(opts(L).tuning, M, K), glu ? sc.glu : nullptr, glu ? sc.glu_amax : nullptr, nullptr,
-            glu ? L.glu_act : 0);
+  w4a4_planes(Q, S, RS, N, K, y, ldy, M, accumulate, L, glu);
 }
 // float32 rows x [M][ldx] as bf16 in abuf, the bf16 tensor cores' input.
 const bf16* to_abuf(const float* x, int ldx, int K, int M, const Launch& L) {
@@ -684,6 +690,21 @@ bool prefill_rows_bf16(const Launch& L, const uint8_t* Q, int K) {
   return L.scratch && L.scratch->af32 && Q && w4a4(L, K);
 }
 
+namespace {
+// Whether the staged rows are a fused norm's NVFP4 planes alone (Launch::a4_k), which this GEMM of K on NVFP4 weights
+// Q then reads as they are.  Only where it would otherwise round af32's float32 rows into those planes itself
+// (prefill_rows_bf16): a launch that carries them to any other GEMM aborts, as that GEMM would read rows nobody wrote.
+bool a4_staged(const Launch& L, const uint8_t* Q, int K) {
+  if (!L.a4_k) return false;
+  if (L.a4_k != K || !prefill_rows_bf16(L, Q, K)) {
+    std::fprintf(stderr, "flyx-cuda: a fused norm left rows of %d values in NVFP4 alone, read by a GEMM of K %d %s\n",
+                 L.a4_k, K, Q ? "that takes no NVFP4 inputs here" : "on bf16 weights");
+    std::abort();
+  }
+  return true;
+}
+}  // namespace
+
 template <bool FP4>
 void launch_tc(const float* x, int ldx, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
                int K, float* y, int ldy, int M, bool accumulate, const Launch& L, int cfg) {
@@ -706,6 +727,7 @@ void gemm_fp4_tc(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, co
 void gemm_tc_staged(const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y, int ldy,
                     int M, bool accumulate, const Launch& L) {
   const Scratch& sc = scratch(L);
+  if (a4_staged(L, Q, K)) return w4a4_planes(Q, S, RS, N, K, y, ldy, M, accumulate, L);
   if (sc.af32 && Q && w4a4(L, K)) return w4a4_rows(sc.af32, K, Q, S, RS, N, K, y, ldy, M, accumulate, L);
   tc_rows(-1, sc.af32 ? to_abuf(sc.af32, K, K, M, L) : sc.abuf, W, Q, S, RS, N, K, y, ldy, M, accumulate, L);
 }
@@ -713,10 +735,11 @@ void gemm_tc_staged(const bf16* W, const uint8_t* Q, const uint8_t* S, const flo
 bool gemm_staged_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, bf16* y16, int ldy, int M,
                       const Launch& L, bool accumulate) {
   const Scratch& sc = scratch(L);
-  if (!prefill_rows_bf16(L, Q, K)) return false;
-  quantize_rows_nvfp4(sc.af32, K, M, K, sc.q4, sc.q4_scale, sc.q4_inv, L.st);
-  gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, nullptr, ldy, M, accumulate, L.st,
-            gemm_w4a4_cfg(opts(L).tuning, M, K), nullptr, nullptr, y16);
+  if (!a4_staged(L, Q, K)) {
+    if (!prefill_rows_bf16(L, Q, K)) return false;
+    quantize_rows_nvfp4(sc.af32, K, M, K, sc.q4, sc.q4_scale, sc.q4_inv, L.st);
+  }
+  w4a4_planes(Q, S, RS, N, K, nullptr, ldy, M, accumulate, L, false, y16);
   return true;
 }
 
@@ -740,8 +763,12 @@ void gemm_glu_staged(const bf16* W, const uint8_t* Q, const uint8_t* S, const fl
   }
   check_fits(size_t(M) * I, sc.glu_cap, "a GLU GEMM");
   // NVFP4 inputs: the activated rows in bf16 with each row's largest |value|, which the down projection rounds from.
-  sc.glu_w4a4 = prefill_rows_bf16(L, Q, K);
-  if (sc.glu_w4a4) return w4a4_rows(sc.af32, K, Q, S, RS, 2 * I, K, nullptr, 0, M, false, L, true);
+  const bool a4 = a4_staged(L, Q, K);
+  sc.glu_w4a4 = a4 || prefill_rows_bf16(L, Q, K);
+  if (sc.glu_w4a4) {
+    if (!a4) quantize_rows_nvfp4(sc.af32, K, M, K, sc.q4, sc.q4_scale, sc.q4_inv, L.st);
+    return w4a4_planes(Q, S, RS, 2 * I, K, nullptr, 0, M, false, L, true);
+  }
   tc_rows(cfg, sc.af32 ? to_abuf(sc.af32, K, K, M, L) : sc.abuf, W, Q, S, RS, 2 * I, K, nullptr, 0, M, false, L,
           sc.glu);
 }

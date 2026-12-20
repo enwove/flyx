@@ -215,8 +215,9 @@ int main(int argc, char** argv) {
   check(own.size.paged == 0 && own.size.device == live.size.device && own.size.kv_cap == live.size.kv_cap,
         "OWNER before the objects exist: the same build, nothing bound");
   if (vmm_supported() && !m->states.kv.empty()) {
-    // The tiny caches normally pair up for tiered storage. Give one a non-tiered
-    // head width for these dry quotes so its K and V use linear demand buffers.
+    // The tiny caches pair up for tiered storage: caches of one row size share stagings, so a cache alone of its size
+    // stays on the device.  Give one a row size no other cache has (head dim 512) for these dry quotes so its K and V
+    // use linear demand buffers.
     auto& cache = m->states.kv.front();
     const int saved_hd = cache.hd;
     cache.hd = 512;

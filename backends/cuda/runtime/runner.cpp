@@ -2061,26 +2061,20 @@ int flyx_seq::rewind_floor() const {
 // rounds in flight move it on by at most their rows), the last at most their rows plus this round's further.
 int flyx_seq::strata_phase(int rows) const {
   using namespace flyx::cuda;
-  bool has_paged_draft = false, any_active_paged_draft = false;
+  StrataPhaseFacts f;
+  f.kv_method = kv_method;
+  f.strata_from = strata_from;
   for (const KvBuf& kb : kv) {
     if (kb.paged_draft_id >= 0) {
-      has_paged_draft = true;
-      if (kb.kq != nullptr) any_active_paged_draft = true;
+      f.paged_copy = true;
+      if (kb.kq != nullptr) f.paged_copy_bound = true;
     }
   }
-  if (has_paged_draft) {
-    if (!any_active_paged_draft) return kStrataNone;
-    if (m->opt.kernels.strata_from > 0 && page_layers.empty()) {
-      if (position >= m->opt.kernels.strata_from) return kStrataAll;
-      const long long last = (long long)position + (long long)in_flight_rows() + rows - 1;
-      return last < m->opt.kernels.strata_from ? kStrataNone : kStrataBoth;
-    }
-    return kStrataAll;
-  }
-  if (kv_method != FLYX_KV_STRATA) return kStrataNone;
-  if (position >= strata_from) return kStrataAll;
-  const long long last = (long long)position + (long long)in_flight_rows() + rows - 1;
-  return last < strata_from ? kStrataNone : kStrataBoth;
+  f.option_from = m->opt.kernels.strata_from;
+  f.pageable_layers = !page_layers.empty();
+  f.first = position;
+  f.last = (long long)position + (long long)in_flight_rows() + rows - 1;
+  return strata_phase_of(f);
 }
 
 namespace flyx::cuda {

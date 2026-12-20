@@ -147,6 +147,13 @@ where the GPU (sm_120a) and the call allow it, and the plain kernel of the
 configuration's ``nt``, ``warps`` and ``unroll`` elsewhere, both with the bits
 of its span and chunks.
 
+An NVFP4 configuration may name the weights-as-A kernel (``wa = 1``, an even
+``nt`` and no TMA keys; a rule names it the same way): for 1..8 rows, on code
+compiled for sm_120, k_gemm_skinny_fp4_wa multiplies the block's 8 nt weight
+rows as the MMA's A operand (16 a tile) by the rows as its B, half the plain
+kernel's MMAs; for 9..16 rows and on other GPUs the plain kernel of its ``nt``,
+``warps`` and ``unroll`` runs.  Both give the bits of its span and chunks.
+
 bf16 GEMMs of 17..64 rows run on k_gemm_skinny_mt (``bf16_mt``: tile, chunks,
 unroll, input parts), with rules of their own by the rows and, per shape, as
 the format ``bf16_rows`` (a round's: three parts and 16 chunks, each row the
@@ -217,13 +224,15 @@ BF16_KEYS = ("nt", "warps", "unroll")
 # more than k_min and at most k_max.
 BF16_BOX = {"n_min": 0, "n_max": INF, "k_min": 0, "k_max": INF}
 MT_KEYS = ("nt", "chunks", "unroll", "parts")
-FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll", "bn", "cw", "stages", "split")
+FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll", "bn", "cw", "stages", "split", "wa")
 # An NVFP4 configuration's wide-tile TMA kernel (gemm_decode_nvfp4_tma.cu, sm_120a): weight rows a block (bn, 0: none),
 # consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; bn / cw weight rows
 # a consumer warp (1, 2 or 4 MMA tiles of 16 that share its reads of the rows; the same bits); split 1: blocks share
 # tiles' chunks through the round scratch.  Left out: none (the plain kernel).  The plain kernel's nt, warps and
 # unroll serve where the TMA kernel cannot run (other GPUs, K % 256 != 0): the same bits either way.
-FP4_DEFAULTS = {"bn": 0, "cw": 0, "stages": 0, "split": 0}
+# wa 1: the weights-as-A kernel (k_gemm_skinny_fp4_wa, gemm_decode.cu) for 1..8 rows on sm_120 code, the same nt
+# (even: pairs of 8-row tiles make its A tiles of 16 weight rows), warps and unroll; left out: 0, none.
+FP4_DEFAULTS = {"bn": 0, "cw": 0, "stages": 0, "split": 0, "wa": 0}
 # The bits of a family's kReach* mask where it is not 32 (unsigned): the NVFP4 configurations' (kReachFp4Skinny,
 # unsigned long long), whose TMA tiles over three K partitions outgrew 32.
 REACH_BITS = {"fp4": 64}
@@ -317,12 +326,15 @@ class Compiled:
         self.bf16 = [key(c, BF16_KEYS) for c in cand["bf16_skinny"]]
         self.fp4 = [fp4_key(c) for c in cand["nvfp4_skinny"]]
         for c in self.fp4:
-            span, chunks, nt, warps, _, bn, cw, stages, split = c
+            span, chunks, nt, warps, _, bn, cw, stages, split, wa = c
             if span not in (64, 128) or chunks % warps:
                 raise SystemExit(f"{where}: bad nvfp4 configuration {c}")
             if (bn, cw, stages) not in FP4_TMA or split not in (0, 1) or (bn and span != 128) or (split and not bn):
                 raise SystemExit(f"{where}: an nvfp4 configuration's TMA kernel takes (bn, cw, stages) of "
                                  f"{sorted(FP4_TMA - {(0, 0, 0)})}, span 128 and split 0 or 1 (none: all left out): {c}")
+            if wa not in (0, 1) or (wa and (nt % 2 or bn)):
+                raise SystemExit(f"{where}: an nvfp4 configuration's weights-as-A kernel takes wa 0 or 1, and wa 1 an "
+                                 f"even nt (A tiles of 16 weight rows) and no TMA keys: {c}")
         if len(set(self.fp4)) != len(self.fp4):
             raise SystemExit(f"{where}: an nvfp4 configuration listed twice")
         for c in self.bf16:
@@ -1242,7 +1254,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
 
     emit_xmacro("FLYX_BF16_SKINNY", "X(index, nt, warps, unroll)", c.bf16)
     emit_xmacro("FLYX_BF16_MT", "X(index, nt, chunks, unroll, parts)", c.mt)
-    emit_xmacro("FLYX_FP4_SKINNY", "X(index, span, chunks, nt, warps, unroll, bn, cw, stages, split)", c.fp4)
+    emit_xmacro("FLYX_FP4_SKINNY", "X(index, span, chunks, nt, warps, unroll, bn, cw, stages, split, wa)", c.fp4)
     emit_xmacro("FLYX_BLOCKS_SKINNY", "X(index, nt, nw, kw)", c.blocks)
     emit_xmacro("FLYX_BLOCKS_Q8", "X(index, bn, qk, bm)", c.q8)
     emit_xmacro("FLYX_BLOCKS_ROUND", "X(index, rows, columns, ahead, warps, staged, parts)", c.rounds)

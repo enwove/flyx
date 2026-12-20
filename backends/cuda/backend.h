@@ -57,6 +57,7 @@
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/ple_prefetch.h"
+#include "backends/cuda/runtime/strata_phase.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
@@ -1108,8 +1109,9 @@ struct flyx_bmodel : ModelAllocations {
   std::unique_ptr<flyx::cuda::SkeletonData, flyx::cuda::SkeletonDataDeleter> skeleton;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
   bool paged_any_cpu_decode = false;       // true when active decode plan binds >= 1 CPU-computed cold expert layer
-  // True when the active decode plan streams dense weights through the decode dense ring: its rounds copy weights a
-  // layer ahead on the host's schedule, so they run eagerly (no captured graph) and one sequence at a time.
+  // True when the active decode plan copies dense weights through the decode dense ring (streamed layers, the rests of
+  // layers whose MLP the CPU runs): its rounds copy weights a layer ahead on the host's schedule, so they run eagerly
+  // (no captured graph) and one sequence at a time.
   bool paged_streamed_dense_decode = false;
   // True when the active decode plan executes >= 1 dense Q4_K MLP layer on CPU via cudaLaunchHostFunc (eager/serial).
   bool paged_any_cpu_dense_decode = false;
@@ -1427,9 +1429,6 @@ inline size_t target_start(const flyx_plan* p) {
   return i;
 }
 
-// What a round's attention reads of a cache with a low-bit copy: the cache (every position), the
-// copy (strata attention), or both, the copy's output replacing the rows at the switch or past it.
-enum StrataPhase { kStrataNone, kStrataAll, kStrataBoth };
 // FLYX_KV_AUTO's switch where neither a backend option, the layout (ABI 60) nor the open sets one: this many
 // positions past the device's part of the K/V.  Once a session spills into host memory, switching immediately (0 host
 // overhang) avoids sizing the device staging window for a 32K exact host suffix and keeps long-context budgeting
