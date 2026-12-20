@@ -517,6 +517,21 @@ def _merged(tensors, gdn_layers):
     return out
 
 
+def _as_blocks(tensors):
+    """The tensors with every matrix as Q8_0 blocks, as a quantized release stores them (the embedding, the PLE table
+    and the head too); float32 stay what blocks do not hold (vectors, a convolution's taps) and the routers
+    (ffn_gate_inp, the shared expert's gate), which a release keeps."""
+    q8 = gguf.GGMLQuantizationType.Q8_0
+    res = []
+    for name, value, raw in tensors:
+        v = np.asarray(value)
+        if raw is None and v.ndim >= 2 and v.shape[-1] % 32 == 0 and "ffn_gate_inp" not in name:
+            res.append((name, gguf.quants.quantize(np.ascontiguousarray(v, np.float32), q8), q8))
+        else:
+            res.append((name, value, raw))
+    return res
+
+
 def _write_qwen4_variants(out, stem, keys, apart, merged, gdn_layers, tokenizer):
     """The Qwen4 fixture's other files: its merged and separate matrices as Q8_0 blocks (llama-quantize keeps a merged
     matrix's rows; Q8_0 blocks never cross one), which must give the same bits; files a load refuses (both layouts at
@@ -772,7 +787,8 @@ def _add_plain_mtp_block(t, p, H, D, I, heads, kv_heads, rng):
 
 def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=True, hc_rank=32, ple=False, mtp=False,
                      qsa=True, gdn=True, gdn_dim=32, variant=None, norm_topk=True, extra=(), layer_types=None,
-                     idx_heads=4, idx_dim=32, pre="qwen35", shared_gate_2d=False, qsa_group=4, qsa_budget=8):
+                     idx_heads=4, idx_dim=32, pre="qwen35", shared_gate_2d=False, qsa_group=4, qsa_budget=8,
+                     q8=False):
     """A Qwen4 release's network scaled down, read as qwen4exp under another architecture name, against Transformers
     (Qwen4ExpForCausalLM, with dense: Qwen4ExpTextMLP in place of each layer's routed experts, as the dense Qwen4 sizes
     have; tied: lm_head the embedding's table, no output.weight) where it has hyper-connections, else against the
@@ -783,8 +799,9 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     variant: also as the same weights with a dense FFN's gate and up as one matrix (ffn_gate_up, "gate_up") or the
     routed experts' (ffn_gate_up_exps, "gate_up_exps"), stem + "_" + variant, which must give the same bits.
     norm_topk: Transformers' norm_topk_prob; extra: more keys; layer_types: explicit per-layer attention layout
-    emitted via attention.recurrent_layers without full_attention_interval.  Returns the keys, the tensors as written
-    (merged) and the tokenizer's writer, for the files a load refuses."""
+    emitted via attention.recurrent_layers without full_attention_interval.  q8: also stem + "_q8", every matrix
+    as Q8_0 blocks (_as_blocks: the layout of a quantized release).  Returns the keys, the tensors as written (merged)
+    and the tokenizer's writer, for the files a load refuses."""
     torch.manual_seed(14142 + experts + dense)
     rng = np.random.default_rng(9100 + experts + dense)
     H, C, R, D, I, DI = 64, 4, hc_rank, 64, 32, idx_dim
@@ -955,6 +972,8 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     # llama.cpp's converter's layout of an unquantized checkpoint: the matrices that read one input merged
     merged = _merged(t.items, gdn_layers) if hc else t.items
     _write_gguf(out / (stem + ".gguf"), arch, keys, merged, tokenizer)
+    if q8:
+        _write_gguf(out / (stem + "_q8.gguf"), arch, keys, _as_blocks(merged), tokenizer)
     if variant:
         joined = {"gate_up": ("ffn_gate", "ffn_up", "ffn_gate_up"),
                   "gate_up_exps": ("ffn_gate_exps", "ffn_up_exps", "ffn_gate_up_exps")}[variant]
@@ -990,8 +1009,9 @@ def write_qwen4_family(out):
     gated delta nets and PLE), Qwen4-27B's (a dense FFN, its own output.weight, an MTP layer of a dense FFN), and
     Qwen4-35B-A3B's (256 routed experts, top 8, and a shared one, PLE, an MTP layer of the same experts), each under a
     name llama.cpp or another converter may give it; and a dense model without hyper-connections, with QSA and gated
-    delta nets and an MTP layer (tied), and with attention alone (untied).  Routed experts whose kept weights are
-    not normalized (norm_topk_prob false: expert_weights_norm), llama.cpp's routing keys at their Qwen values beside it.
+    delta nets and an MTP layer (tied), and with attention alone (untied).  The 27B's and the 35B-A3B's also with
+    every matrix as Q8_0 blocks.  Routed experts whose kept weights are not normalized (norm_topk_prob false:
+    expert_weights_norm), llama.cpp's routing keys at their Qwen values beside it.
     And files a load refuses: PLE without hyper-connections, a plain layer with both FFN norm names, routed experts in
     a file without expert_count."""
     keys, merged, tok = write_qwen4_size(out, "qwen4_4b", "qwen4", dense=128, tied=True, ple=True)
@@ -999,9 +1019,9 @@ def write_qwen4_family(out):
                 merged, tok)
     _write_gguf(out / "qwen4_bad_dense_no_ffn.gguf", "qwen4",
                 [k for k in keys if k[1] != "feed_forward_length"], merged, tok)
-    write_qwen4_size(out, "qwen4_27b", "qwen4dense", dense=128, mtp=True, variant="gate_up")
+    write_qwen4_size(out, "qwen4_27b", "qwen4dense", dense=128, mtp=True, variant="gate_up", q8=True)
     keys, merged, tok = write_qwen4_size(out, "qwen4_35b", "qwen4_moe", experts=256, ple=True, mtp=True,
-                                         variant="gate_up_exps", shared_gate_2d=True)
+                                         variant="gate_up_exps", shared_gate_2d=True, q8=True)
     _write_gguf(out / "qwen4_bad_shexp_gate.gguf", "qwen4_moe", keys,
                 [(n, np.zeros((2, 64), np.float32), None) if n == "blk.0.ffn_gate_inp_shexp.weight" else (n, v, r)
                  for n, v, r in merged], tok)

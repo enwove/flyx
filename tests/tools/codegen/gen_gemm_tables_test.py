@@ -317,6 +317,28 @@ check(text and entries(text, "kFlashGqaSplit") == [
           "{0, 24, 4, 256, 8192, 17, 728, 2, 7}",
           "{0, 24, 4, 256, 8192, 729, 1048576, 2, 2}",
       ], "grouped split-KV attention emits non-overlapping row bands per SKU and shape", err)
+REL_FLASH_BLOCK = """
+[[rel_flash_block]]
+nh = 24
+nkv = 8
+hd = 128
+kv = "binary16"
+attn_gqa_block = 0
+"""
+REL_FLASH_BLOCK_FP8 = REL_FLASH_BLOCK.replace('"binary16"', '"fp8"').replace("attn_gqa_block = 0", "attn_gqa_block = 1")
+text, err = generate({"a": OWN + REL_FLASH_BLOCK + REL_FLASH_BLOCK_FP8, "b": INHERITS})
+check(text and entries(text, "kRelFlashBlock") == ["{0, 24, 8, 128, 0, 0}", "{0, 24, 8, 128, 1, 1}"]
+      and "kRelFlashBlockCount = 2;" in text,
+      "a relative attention block names one SKU, one head shape and one cache dtype (none for the table that "
+      "inherits it)", err)
+text, err = generate({"a": OWN, "b": INHERITS})
+check(text and "kRelFlashBlockCount = 0;" in text, "tables without such a rule leave none", err)
+# One table may name a head shape and cache in [[rel_flash_heads]] (PREFILL_SHAPES: the FP8 cache) and in
+# [[rel_flash_block]]: a pass the first names takes its head a block, any other the second's block (prefill_shapes.h).
+text, err = generate({"a": OWN + PREFILL_SHAPES + REL_FLASH_BLOCK_FP8})
+check(text and len(entries(text, "kRelFlashHeads")) == 2
+      and entries(text, "kRelFlashBlock") == ["{0, 24, 8, 128, 1, 1}"],
+      "a table's two sections of relative attention's blocks may name one head shape and cache", err)
 
 PLACEMENT = """
 [[strata_placement]]
@@ -420,6 +442,109 @@ if text:
     none = "{-1, 0, 0}"
     check(got == "{{768, 1024, 4096}, {1024, 2048, 1024}, %s, %s}, {%s, %s, %s, %s}" % ((none,) * 6),
           "i8_row_tma: the table's own rules in order, not inherited", got)
+
+# The guessed experts a round prefetches, by GPU: a table's own alone (a table that inherits takes none), else none (0).
+text, err = generate({"a": 'sku = "a"\nprefetch_experts = 8\nguess_experts = 6\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "b"\nprefetch_experts = 6\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say prefetch_experts and guess_experts generate", err)
+if text:
+    experts = entries(text, "kPrefetchExperts")[0].split(", ")
+    check(experts == ["8", "0", "6", "0"],
+          "prefetch_experts: the table's own, none inherited, an inheriting table's own, none", experts)
+    experts = entries(text, "kGuessExperts")[0].split(", ")
+    check(experts == ["6", "0", "0", "0"], "guess_experts: the table's own, none inherited by a child or its child, none",
+          experts)
+
+# From how many blocks a launch's weights are asked of L2 ahead of it, by GPU: a table's own count, else none (0):
+# no table inherits one.
+text, err = generate({"a": 'sku = "a"\nahead_blocks = 11\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "b"\nahead_blocks = 6\n', "d": 'sku = "d"\n',
+                      "e": 'sku = "e"\ninherit = "a"\nahead_blocks = 0\n'})
+check(text is not None, "tables that say ahead_blocks generate", err)
+if text:
+    blocks = entries(text, "kAheadBlocks")[0].split(", ")
+    check(blocks == ["11", "0", "6", "0", "0"],
+          "ahead_blocks: the table's own, none inherited, an inheriting table's own, none, a table's 0", blocks)
+
+# The rows of a wide round a launch of a packed GEMM in 8 bits takes, by GPU: a table's own, else none (0: 16 rows a
+# launch): no table inherits them; the split kernel that takes them (bit 12 of a type's tensor-core kernels) is
+# compiled for a bucket of architectures where a table that the bucket's cubin runs says so (bucket_accepts).
+def wide_split(text):
+    """Whether each row of kReachRoundTc (a bucket's: the tables that its cubin runs, bucket_accepts) has bit 12 for
+    every type."""
+    body = re.search(r"kReachRoundTc\[\d+\]\[\d+\] = \{(.*?)\};", text, re.S).group(1)
+    return [all(int(v, 16) & (1 << gen.ROUND_WIDE_TC_BIT) for v in re.findall(r"0x[0-9a-f]+", row))
+            for row in body.strip().splitlines()]
+
+
+ROUND_WIDE = {"a": 'sku = "a"\narchitectures = ["12.0"]\nblocks_round_wide = true\n',
+              "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\narchitectures = ["8.9"]\n',
+              "d": 'sku = "d"\ninherit = "b"\narchitectures = ["9.0"]\nblocks_round_wide = true\n'}
+text, err = generate(ROUND_WIDE)
+check(text is not None, "tables that say blocks_round_wide generate", err)
+if text:
+    wide = entries(text, "kBlocksRoundWide")[0].split(", ")
+    check(wide == ["32", "0", "0", "32"],
+          "blocks_round_wide: the table's own, none inherited, none, an inheriting table's own", wide)
+    by_arch = dict(zip(gen.ARCH_BUCKETS, wide_split(text)))
+    others = any(by_arch[cc] for cc in (80, 86, 89, 100))
+    check(by_arch[120] and by_arch[90] and by_arch[0] and not others,
+          "blocks_round_wide, no architectures given: the buckets of the tables that say so, the any bucket too",
+          by_arch)
+# With the build's architectures given, the any bucket has the kernel where a table that a built cubin runs says so,
+# and in a build with an architecture that has no bucket of its own where any table says so (the any bucket: every
+# table's).
+for archs, in_any in (("80-real", False), ("120-real", True), ("87-real", True)):
+    text, err = generate(ROUND_WIDE, archs)
+    check(text is not None, f"tables that say blocks_round_wide generate for a build of {archs}", err)
+    if text:
+        by_arch = dict(zip(gen.ARCH_BUCKETS, wide_split(text)))
+        others = any(by_arch[cc] for cc in (80, 86, 89, 100))
+        check(by_arch[120] and by_arch[90] and by_arch[0] == in_any and not others,
+              f"blocks_round_wide, a build of {archs}: the buckets of the tables that say so, the any bucket "
+              f"{'too' if in_any else 'not'}", by_arch)
+text, err = generate({"a": 'sku = "a"\n'})
+if text:
+    check(not any(wide_split(text)), "blocks_round_wide: no wide split kernel where no table says so")
+
+# The least blocks a wide round's relative attention launch gives a row and KV head: a table's own, else none (0: the
+# rule of 16 rows or fewer): no table inherits it.
+text, err = generate({"a": 'sku = "a"\nrel_round_wide_least = 4\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nrel_round_wide_least = 2\n'})
+check(text is not None, "tables that say rel_round_wide_least generate", err)
+if text:
+    least = entries(text, "kRelRoundWideLeast")[0].split(", ")
+    check(least == ["4", "0", "2"], "rel_round_wide_least: the table's own, none inherited, an inheriting table's own",
+          least)
+
+# The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
+# table's own counts, else none (0): no table inherits them.
+text, err = generate({"a": 'sku = "a"\nloop_gate_two = 5\nloop_gate_four = 25\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nloop_gate_four = 12\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say loop_gate_two and loop_gate_four generate", err)
+if text:
+    two = entries(text, "kLoopGateTwo")[0].split(", ")
+    four = entries(text, "kLoopGateFour")[0].split(", ")
+    check(two == ["5", "0", "0", "0"] and four == ["25", "0", "12", "0"],
+          "loop_gate_two, loop_gate_four: the table's own, none inherited, an inheriting table's own, none", (two, four))
+
+# The far key tiles of relative-position attention, by GPU: the tiles from which a round's row takes them on tensor
+# cores (of the two counts the one that changes bits) and the rows times far keys from which a prompt pass takes them
+# on a kernel of their own: a table's own counts, else none (0, never): no table inherits them, a table that serves an
+# architecture's other GPUs included.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nattn_round_far = 128\nattn_far_pairs = 1048576\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nattn_far_pairs = 4096\n',
+                      "d": 'sku = "d"\n', "e": 'sku = "e"\ninherit = "a"\nattn_round_far = 0\n'})
+check(text is not None, "tables that say attn_round_far and attn_far_pairs generate", err)
+if text:
+    tiles = entries(text, "kAttnRoundFar")[0].split(", ")
+    pairs = entries(text, "kAttnFarPairs")[0].split(", ")
+    check(tiles == ["128", "0", "0", "0", "0"] and pairs == ["1048576", "0", "4096", "0", "0"],
+          "attn_round_far, attn_far_pairs: the table's own, none inherited, an inheriting table's own, none, a "
+          "table's 0", (tiles, pairs))
+base, _ = generate({"d": 'sku = "d"\n'})
+check(base and entries(base, "kAttnRoundFar") == ["0"] and entries(base, "kAttnFarPairs") == ["0"],
+      "attn_round_far, attn_far_pairs: 0 where no table says")
 
 # The 1..16-row bf16 GEMM's carveout by rule: a bf16 rule, of a shape or of the rules for shapes no table lists, says
 # skinny_l1 itself (1, 0) or leaves it to the table of the GPU that runs it (-1); a rule of the family may serve a box
@@ -877,6 +1002,18 @@ refusals = {
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "split-KV configuration with too many partitions": (FLASH_SPLIT.replace("splits = 7", "splits = 9"), "not compiled"),
     "split-KV configuration with overlapping shape": (FLASH_SPLIT + FLASH_SPLIT, "overlapping flash_gqa_split"),
+    "a relative attention block the option does not name": (
+        REL_FLASH_BLOCK.replace("attn_gqa_block = 0", "attn_gqa_block = 2"), "attn_gqa_block 0 or 1"),
+    "a relative attention block with a band of rows": (
+        REL_FLASH_BLOCK + "rows = [17, 2147483647]\n", "rel_flash_block takes nh, nkv, hd, kv, attn_gqa_block"),
+    "a relative attention block for a head shape without its kernels": (
+        REL_FLASH_BLOCK.replace("nkv = 8", "nkv = 6"), "rel_flash_block takes the grouped kernel's shapes"),
+    "two relative attention blocks for one shape and cache dtype": (
+        REL_FLASH_BLOCK + REL_FLASH_BLOCK.replace("attn_gqa_block = 0", "attn_gqa_block = 1"),
+        "duplicate rel_flash_block"),
+    "a relative attention block without its cache dtype": (
+        REL_FLASH_BLOCK.replace('kv = "binary16"\n', ""),
+        "rel_flash_block takes nh, nkv, hd, kv, attn_gqa_block"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "skinny_l1 that is not true or false": ("skinny_l1 = 1\n", "skinny_l1 takes true or false"),
     "moe_bf16_k64 that is not true or false": ('moe_bf16_k64 = "yes"\n', "moe_bf16_k64 takes true or false"),
@@ -907,6 +1044,22 @@ refusals = {
     "i8_row_tma within a round's rows": ('[[i8_row_tma]]\nrows = 8\nn_min = 0\nk_min = 0\n', "[[i8_row_tma]] takes"),
     "i8_row_tma as one table": ('[i8_row_tma]\nrows = 1024\nn_min = 0\nk_min = 0\n', "[[i8_row_tma]] takes"),
     "i8_row_tma past four rules": ("[[i8_row_tma]]\nrows = 1024\nn_min = 0\nk_min = 0\n" * 5, "[[i8_row_tma]] takes"),
+    "prefetch_experts that is no count": ('prefetch_experts = "all"\n', "prefetch_experts takes a count"),
+    "prefetch_experts past every bank": ('prefetch_experts = 257\n', "prefetch_experts takes a count"),
+    "ahead_blocks that is no count": ('ahead_blocks = 1.5\n', "ahead_blocks takes a count"),
+    "ahead_blocks past the blocks a launch asks from": ('ahead_blocks = 65\n', "ahead_blocks takes a count"),
+    "loop_gate_two that is no count": ('loop_gate_two = "rows"\n', "loop_gate_two takes a count"),
+    "loop_gate_four past the rows of three controllers": ('loop_gate_four = 193\n', "loop_gate_four takes a count"),
+    "loop_gate_four under loop_gate_two": ('loop_gate_two = 12\nloop_gate_four = 8\n',
+                                           "loop_gate_four takes no less than loop_gate_two"),
+    "guess_experts that is no count": ('guess_experts = true\n', "guess_experts takes a count"),
+    "attn_round_far that is no count": ('attn_round_far = true\n', "attn_round_far takes a count"),
+    "attn_round_far below none": ('attn_round_far = -1\n', "attn_round_far takes a count"),
+    "attn_round_far past any context's tiles": (f'attn_round_far = {(1 << 20) + 1}\n', "attn_round_far takes a count"),
+    "attn_far_pairs that is no count": ('attn_far_pairs = "2^20"\n', "attn_far_pairs takes a count"),
+    "attn_far_pairs past a pass's pairs": (f'attn_far_pairs = {(1 << 30) + 1}\n', "attn_far_pairs takes a count"),
+    "blocks_round_wide that is a count": ('blocks_round_wide = 32\n', "blocks_round_wide takes true or false"),
+    "rel_round_wide_least past a row's blocks": ('rel_round_wide_least = 65\n', "rel_round_wide_least takes a count"),
     "bf16_rows rules that leave rows uncovered": (
         "[rules]\nbf16_rows = [{ rows = [17, 48], nt = 2, chunks = 16, unroll = 4, parts = 3 }]\n",
         "cover rows 17..64 once"),

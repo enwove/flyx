@@ -265,7 +265,7 @@ __device__ __forceinline__ int round_q8_at(int unit, int units, int half) {
 // GGML block weights with 8-bit inputs (q8 non-null), the rows in 8 bits
 // exactly as k_stage_q8 (a prefill pass) or k_stage_q8_round (a round:
 // q8_sums non-null) leaves them, which a warp writes a group of 32 at a time
-// (put_q8, put_q8_pairs).
+// (put_q8, put_q8_groups, put_q8_pairs).
 struct Out {
   float* y;
   bf16 *hi, *mid, *lo;        // mid null: the high part only
@@ -336,26 +336,56 @@ __device__ __forceinline__ uint32_t mxfp8_of(float v, int s) {
   const __nv_fp8_storage_t c = __nv_cvt_float_to_fp8(fabsf(v) * p2, __NV_SATFINITE, __NV_E4M3);
   return uint32_t(uint8_t(c)) | (v < 0.f ? 0x80u : 0u);
 }
+// A warp's U groups of 32 values of the row side by side, so that one group's shuffles do not wait for the one
+// before it: group u at grp0 + grp_step u (in[u]: the row holds it), v[u] this lane's value of it (every lane of
+// the warp calls it).  put_q8 is its one-group case.
+template <bool CONTIGUOUS, int U>
+__device__ __forceinline__ void put_q8_groups(const Out& o, int row, int grp0, int grp_step, const float (&v)[U],
+                                              const bool (&in)[U]) {
+  const int lane = threadIdx.x & 31;
+  float m[U], dg[U];
+  int p[U], s16[U];
+#pragma unroll
+  for (int u = 0; u < U; ++u) m[u] = fabsf(v[u]);
+#pragma unroll
+  for (int s = 16; s; s >>= 1) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) m[u] = fmaxf(m[u], __shfl_xor_sync(0xffffffffu, m[u], s));
+  }
+#pragma unroll
+  for (int u = 0; u < U; ++u) {
+    dg[u] = m[u] / 127.f;
+    p[u] = q8_of(v[u], dg[u]);
+    s16[u] = p[u];
+  }
+  if (!o.q8_sums) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      if (in[u]) {
+        const int grp = grp0 + grp_step * u;
+        o.q8[size_t(row) * o.q8_k + 32 * grp + lane] = int8_t(p[u]);
+        if (!lane) o.q8_d[size_t(row) * (o.q8_k / 32) + grp] = dg[u];
+      }
+    }
+    return;
+  }
+#pragma unroll
+  for (int s = 8; s; s >>= 1) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) s16[u] += __shfl_xor_sync(0xffffffffu, s16[u], s);
+  }
+#pragma unroll
+  for (int u = 0; u < U; ++u)
+    if (in[u]) q8_store<CONTIGUOUS>(o, row, grp0 + grp_step * u, lane, p[u], dg[u], s16[u], !(lane & 15), !lane);
+}
 // A warp's 32 values, lane l value 32 grp + l of the row (every lane of the warp calls it).
 template <bool CONTIGUOUS = false, bool ALSO = false>
 __device__ __forceinline__ void put_q8(const Out& o, int row, int grp, float v) {
-  const int lane = threadIdx.x & 31;
   if constexpr (ALSO)
-    if (o.also) o.also[size_t(row) * o.q8_k + 32 * grp + lane] = v;
-  float m = fabsf(v);
-#pragma unroll
-  for (int s = 16; s; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
-  const float dg = m / 127.f;
-  const int p = q8_of(v, dg);
-  if (!o.q8_sums) {
-    o.q8[size_t(row) * o.q8_k + 32 * grp + lane] = int8_t(p);
-    if (!lane) o.q8_d[size_t(row) * (o.q8_k / 32) + grp] = dg;
-    return;
-  }
-  int s16 = p;
-#pragma unroll
-  for (int s = 8; s; s >>= 1) s16 += __shfl_xor_sync(0xffffffffu, s16, s);
-  q8_store<CONTIGUOUS>(o, row, grp, lane, p, dg, s16, !(lane & 15), !lane);
+    if (o.also) o.also[size_t(row) * o.q8_k + 32 * grp + (threadIdx.x & 31)] = v;
+  const float vs[1] = {v};
+  const bool in[1] = {true};
+  put_q8_groups<CONTIGUOUS, 1>(o, row, grp, 0, vs, in);
 }
 // A warp's 64 values in pairs, lane l values 2 l and 2 l + 1 from 64 pair_group of the row: lanes 0..15 the group
 // 2 pair_group, lanes 16..31 the next (every lane of the warp calls it).  Not named grp2: <windows.h> (dlgs.h), which
