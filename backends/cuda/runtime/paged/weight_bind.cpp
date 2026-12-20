@@ -11,6 +11,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/paged/host_tier_spill.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
+#include "backends/cuda/runtime/paged/weight_home.h"
 #include "backends/cuda/runtime/working_set.h"
 #include "backends/cuda/runtime/cuda_alloc.h"
 
@@ -135,6 +136,20 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     }
   };
 
+  // A weight with no host copy (single-copy, its host backing released on a decode publish) keeps its bytes where the
+  // plan keeps it resident or, under a prefill, in the shared pool's high zone, whether the plan's steps pull it from
+  // there or never read it (a decode-only part such as DFlash2's selector codebooks): weight_home.h.  Anywhere else the
+  // plan would lose them, so it is refused before anything moves.
+  auto kept_without_host = [&](int tid, bool resident, const ObjectRecord& rec) -> bool {
+    return weight_home(resident, /*host_backed=*/false,
+                       !resident && rt.is_high_zone_vram_valid(tid, rec.logical_bytes),
+                       !lists.steps.empty()) != WeightHome::none;
+  };
+  auto refuse_lost = [&](const char* what, const ObjectRecord& rec) {
+    throw std::logic_error(std::string("paged bind_weights: ") + what + " " + rec.name +
+                           " has no host copy, is not resident under this plan and is not in the pool's high zone:"
+                           " the plan would lose its only copy");
+  };
   auto dense_gpu_accessible = [&](const DenseObject& obj, const ObjectRecord& rec) -> bool {
     return st.from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
   };
@@ -145,10 +160,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     const bool streamed = !resident && is_streamed(obj.tid);
     const uint8_t* hptr = (st.from_test || rec.has_host_backing()) ? rec.host_ptr() : nullptr;
     if (!hptr) {
-      if (!resident && !lists.steps.empty() && !(streamed && rt.is_high_zone_vram_valid(obj.tid, rec.logical_bytes))) {
-        throw std::logic_error("paged bind_weights: object " + rec.name +
-                               " is session-resident with no host copy and cannot move off GPU");
-      }
+      if (!kept_without_host(obj.tid, resident, rec)) refuse_lost("object", rec);
       continue;
     }
     check_tier_invariant(rec, resident, streamed, !dense_gpu_accessible(obj, rec), "object");
@@ -163,10 +175,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       const bool resident = is_object_resident(rt, ge.tid);
       const bool streamed = !resident && is_streamed(ge.tid);
       if (!ge.host_ptr) {
-        if (!resident && !lists.steps.empty() && !(streamed && rt.is_high_zone_vram_valid(ge.tid, rec.logical_bytes))) {
-          throw std::logic_error("paged bind_weights: expert_group " + rec.name +
-                                 " is session-resident with no host copy and cannot move off GPU");
-        }
+        if (!kept_without_host(ge.tid, resident, rec)) refuse_lost("expert_group", rec);
         continue;
       }
       check_tier_invariant(rec, resident, streamed, !ge.gpu_accessible, "expert_group");

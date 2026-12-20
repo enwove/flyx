@@ -390,6 +390,10 @@ flyx_register_test(paged_home paged_home_test)
 # growth, all-or-nothing batches, trim of empty top chunks, transient vs persistent spans (pure CPU, no CUDA).
 flyx_add_unit_test(host_span_pool_test backends/cuda/runtime/paged/host_span_pool_test.cpp)
 target_sources(host_span_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/host_span_pool.cpp)
+# Where a paged weight's bytes are once a plan binds it: resident, host, the pool's high zone (a decode-only part a
+# prefill leaves unread there, with no host copy), or refused as lost (pure CPU).
+flyx_add_unit_test(weight_home_test backends/cuda/runtime/paged/weight_home_test.cpp)
+flyx_register_test(weight_home weight_home_test)
 flyx_register_test(host_span_pool host_span_pool_test)
 # A pass's eviction segments, their fences checked at translation, and a phase switch's in-place swaps as
 # TransferEngine's online batches (pure CPU).
