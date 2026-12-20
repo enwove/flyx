@@ -80,6 +80,19 @@ nlohmann/json is ours (`third_party/nlohmann`). Differences from upstream:
   everywhere in the engine (Python indexes code points).
   `tests/third_party/jinja/local_changes_test.cpp`.  Marked `flyx:` in the
   source; a candidate to send upstream.
+* `jinja/runtime.cpp`: arithmetic as Python's.  Two integers are added,
+  subtracted, multiplied, compared and reduced (`%`) exactly in int64, the
+  remainder taking the divisor's sign (`-1 % 2` is `1`), a float's too
+  (`-5 % 3.0` is `1.0`); a zero divisor raises (`division by zero`,
+  `integer modulo by zero`, `float modulo by zero`).  Upstream computed in
+  doubles with C's `fmod`: integers past 2^53 lost digits or, held as +-inf
+  by `value_int_t`, came back from an undefined cast (`9007199254740993 - 1`
+  gave `-9223372036854775808`), the remainder took the dividend's sign, and
+  a zero divisor gave `inf`, `nan` or an undefined cast.  Left as they are:
+  a result past int64 is a float (Python's int prints every digit), and a
+  quotient by an integer past 2^53 can differ in its last digit.
+  `tests/third_party/jinja/local_changes_test.cpp`.  Marked `flyx:` in the
+  source; a candidate to send upstream.
 
 Everything else is byte-for-byte upstream.
 

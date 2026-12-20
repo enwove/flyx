@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The differences from upstream in third_party/jinja (README.flyx.md there) that templates of literals show: each
-// template renders to the text Jinja2 renders it to as transformers configures it (trim_blocks, lstrip_blocks).
+// template renders to the text Jinja2 renders it to as transformers configures it (trim_blocks, lstrip_blocks),
+// or fails where Jinja2 raises.
 #include <exception>
 #include <string>
 
@@ -44,6 +45,13 @@ void renders(const std::string& src, const std::string& want) {
   check(ok && got == want, shown(src) + " renders " + shown(want) + ", got " + (ok ? shown(got) : "error: " + err));
 }
 
+void raises(const std::string& src, const std::string& what) {
+  std::string got, err;
+  const bool ok = render(src, &got, &err);
+  check(!ok && err.find(what) != std::string::npos,
+        shown(src) + " raises '" + what + "', got " + (ok ? shown(got) : "error: " + err));
+}
+
 }  // namespace
 
 int main() {
@@ -69,6 +77,34 @@ int main() {
   renders("{{ 'abc'[3] }}", "");
   renders("{% set s = 'abc' %}{% if s[-1] == 'c' %}yes{% else %}no{% endif %}", "yes");
   renders("{{ [1, 2, 3][-1] }}", "3");
+
+  // Integers are exact, as Python's are, past the 2^53 a double holds exactly.
+  renders("{{ 9007199254740992 + 1 }}", "9007199254740993");
+  renders("{{ 9007199254740993 - 1 }}", "9007199254740992");
+  renders("{{ 3037000499 * 3037000499 }}", "9223372030926249001");
+  renders("{{ 9007199254740993 % 10 }}", "3");
+  renders("{{ 9007199254740993 > 9007199254740992 }}", "True");
+  renders("{{ 9007199254740993 / 3 }}", "3002399751580331.0");
+  renders("{{ 9007199254740993 + 0.5 }}", "9007199254740992.0");
+  // Past int64 a result is a float (Python's int would print every digit), not a wrapped or undefined value.
+  renders("{{ 9223372036854775807 + 1 }}", "9.223372036854776e+18");
+  renders("{{ -3 - 9223372036854775807 }}", "-9.223372036854776e+18");
+  renders("{{ (-9223372036854775807 - 1) % -1 }}", "0");
+  // The remainder takes the divisor's sign (floored division), for integers and floats.
+  renders("{{ -7 % 3 }}", "2");
+  renders("{{ 7 % -3 }}", "-2");
+  renders("{{ -6 % 3 }}", "0");
+  renders("{{ 7 % 3 }}", "1");
+  renders("{% set i = 0 %}{{ (i - 1) % 2 }}", "1");
+  renders("{{ -5 % 3.0 }}", "1.0");
+  renders("{{ 5.5 % -2 }}", "-0.5");
+  renders("{{ 0.0 % -3 }}", "-0.0");
+  renders("{{ 7.5 % 2 }}", "1.5");
+  // A zero divisor raises, as in Python.
+  raises("{{ 7 % 0 }}", "integer modulo by zero");
+  raises("{{ 7.0 % 0 }}", "float modulo by zero");
+  raises("{{ 7 / 0 }}", "division by zero");
+  raises("{{ 7 / 0.0 }}", "division by zero");
 
   return flyx::test::finish("jinja_local_changes_test");
 }
