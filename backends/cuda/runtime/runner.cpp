@@ -2789,9 +2789,18 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       key.seqs[0].seq = uintptr_t(lead);
     }
     DraftGroups drafted{};  // (the round's drafting, where this launch runs it)
+    // A std::logic_error the rows' pass threw while it was recorded as their graph (BatchPass::own_launch: a launch
+    // of a sequence's own where SharedStack::one_launch said none): the round's error once capture_graph has ended
+    // the capture, not a refused capture.
+    std::exception_ptr own_launch_error;
     auto record = [&] {
       if (rows_only) {
-        run_batch(bp, kBatchRows);
+        try {
+          run_batch(bp, kBatchRows);
+        } catch (const std::logic_error&) {
+          own_launch_error = std::current_exception();
+          throw;
+        }
         return;
       }
       drafted = run_batch(bp);
@@ -2838,6 +2847,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         bp.direct_expert_epoch = nullptr;
         const GraphSize size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         bp.rows_graph = false;
+        if (own_launch_error) std::rethrow_exception(own_launch_error);
         // A share of what it takes in each sequence's room for graphs; no room: this batch without
         // (it comes its warm hits more before the next capture).
         const size_t share = (size.bytes + size_t(holders) - 1) / size_t(holders);

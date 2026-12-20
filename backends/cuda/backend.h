@@ -2362,7 +2362,7 @@ struct BatchPass {
   // launch_batch sets rows_graph while it records the rows' pass as a graph of the rows alone, which the rounds of
   // other sequences launch too: nothing one sequence launches for itself may be in it.  It records one only where
   // the stack says the pass has nothing such (SharedStack::one_launch); what launches such a thing calls own_launch
-  // first, which holds to that.
+  // first, which throws there (std::logic_error): the capture ends refused and launch_batch fails the round with it.
   bool rows_graph = false;
   void own_launch() const {
     if (rows_graph) throw std::logic_error("run_batch: a sequence's own launch in a graph of the round's rows");
