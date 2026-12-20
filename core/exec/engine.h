@@ -107,7 +107,9 @@ struct EngineOptions {
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
   // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: FLYX_KV_FP8 on every architecture whose kernels support
   // FP8 K/V (interfaces::Model::kv_fp8_by_default), else FLYX_KV_16 (Gemma 4, whose global layers use head dim 512
-  // without FP8 K/V kernels yet).
+  // without FP8 K/V kernels yet).  The default's FP8 is a preference: where the backend refuses FP8 caches for the
+  // model's shapes (a plain -1 from its open), the load opens it with FLYX_KV_16 and leaves that here, while an
+  // explicit FLYX_KV_FP8 refuses the load.
   int kv = FLYX_KV_DEFAULT;
   // Where the K/V caches go: GPU memory first, then page-locked host memory the GPU reads over the
   // bus (the same bits; decoding past the GPU's part reads the rest over the bus every step).  kv_gpu: positions

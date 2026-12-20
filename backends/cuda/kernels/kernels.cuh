@@ -923,8 +923,8 @@ void dots_blocks(const BlockMat& W, int K, const int* idx, const int* count, flo
                  const float* x, int ldx, int rows, cudaStream_t st, const Launch* L = nullptr);
 
 // Draft tokens from a two-stage head (draft_head.cu): a 1-bit copy of the
-// head W [N][K] (K % 128 == 0, K <= 4096) gives rough scores of every token, the
-// kDraftCands best of a row are scored exactly against the bf16 rows of W,
+// head W [N][K] (K % 128 == 0, any width: the exact scores read a candidate's bf16 row 4096 values a pass) gives
+// rough scores of every token, the kDraftCands best of a row are scored exactly against the bf16 rows of W,
 // and their top k (high to low, the lowest index on ties) come out as idx
 // [rows][k] and val [rows][k] (val may be null).  rough: scratch of rows x
 // max(N, kDraftPickFloats) floats.  For drafts only: the target verifies every one.
@@ -1341,8 +1341,8 @@ int round_splits(int hd, int nkv);
 bool attention_head_dim(int hd);
 // The head dims an attention block (FLYX_BLOCK_ATTN) may have: attention_head_dim's, and 512 (Gemma 4's global
 // layers) on binary16 caches, which no float32 grouped kernel takes: a prefill pass on the tensor-core kernel
-// (attention_flash; no sliding window), a round's rows on attention_rows_mma from attention_rows_mma_from's keys and
-// on the per-head kernel below them.
+// (attention_flash; a sliding window too, on a cache that keeps no first positions for good), a round's rows on
+// attention_rows_mma from attention_rows_mma_from's keys and on the per-head kernel below them.
 bool attention_block_head_dim(int hd);
 // The keys from which attention_split runs a row on the tensor-core rows kernel (attention_rows_mma, where the options
 // turn it on; sliding-window layers at head dim <= 256 switch at min(rows_mma_from, 512) active keys per row), by the
@@ -1731,8 +1731,8 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
                const float* sinks = nullptr, FlashForms forms = {}, bool q8 = false);
 // Whether attention() gives a pass's causal rows to the tensor-core prefill kernels: more rows than a round
 // has (no Launch::round_rows), unless the options ask for the float32 kernel, of a shape attention_flash takes
-// (attention_head_dim's head dims on binary16 or FP8 caches, a sliding window on binary16 ones that keep no first
-// positions for good; 512 on binary16 caches with no window).  Those kernels write the out projection's input where
+// (attention_head_dim's head dims on binary16 or FP8 caches, 512 on binary16 ones; a sliding window, at every head
+// dim, on binary16 caches that keep no first positions for good).  Those kernels write the out projection's input where
 // split_out puts it (out null); a pass of more than 16 rows at head dim 512 that they do not take attention() runs 16
 // rows at a time, into float32 rows alone (out given).
 bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const Launch& L);
