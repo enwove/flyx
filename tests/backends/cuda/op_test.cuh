@@ -27,11 +27,6 @@ using Vec = std::vector<double>;
 
 inline int g_fail = 0;
 
-// The families' long cases (docs/testing.md says which they are).  cuda_op_test --smoke (a run by hand) leaves them
-// out, as does a part or a filter run with it (--shard X --smoke, --filter X --smoke); every other run has its own
-// (ctest's cuda_ops_<shard>: parts of the run without an argument).  A new case that takes long goes under this.
-inline bool g_long_cases = true;
-
 // Whether a Linux process's GPU is a Windows host's (WSL2; op_test_host.cpp, by core/os).
 bool windows_hosts_gpu();
 

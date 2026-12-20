@@ -1270,10 +1270,8 @@ std::vector<uint8_t> checkpoint_bytes(Session& s, const std::vector<int32_t>& pr
 // rounds' rollback far behind, one the rollback still reaches, or none (the request prefills only); the whole prompt
 // then prefills on from the state before that row, in passes cut off the chunk grid.  A fresh session asked the whole
 // prompt with a boundary at the same place (its passes cut there, no reply between) separates a cut's effect from a
-// restore's.  `drafted`: the same requests with drafted rounds (gate 4).  sampled_too false (a run without the long
-// cases): the greedy requests alone.
-void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, int k, int n, int out,
-                          bool sampled_too) {
+// restore's.  `drafted`: the same requests with drafted rounds (gate 4).
+void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, int k, int n, int out) {
   std::vector<int32_t> whole;
   for (int i = 0; i < n; ++i) whole.push_back(11 + int((uint32_t(i) * 2654435761u) >> 8) % 250);
   const std::vector<int32_t> head(whole.begin(), whole.begin() + k);
@@ -1297,7 +1295,6 @@ void test_extended_prompt(Engine& e, Engine* drafted, const std::string& tag, in
       throw std::runtime_error("generate: " + err);
   };
   for (const bool sampled : {false, true}) {
-    if (sampled && !sampled_too) continue;
     const std::string what = tag + (sampled ? ", sampled" : ", greedy");
     auto fresh = session(&e), cut = session(&e);
     const auto want = run_gen(*fresh, whole, out, sampled, {n - 1}, n - 1);
@@ -1920,8 +1917,7 @@ void test_prefill_row_limit(const std::filesystem::path& dir) {
 
 // Class K across pass orders, expert groups and draft taps. Every pass, including the
 // final partial pass, has more than 16 rows.
-// Without the long cases: the fused passes without a drafter (the generic layers' and DSpark's are long cases).
-void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& base, bool long_cases) {
+void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& base) {
   TinySpec wide = base;
   wide.H = 256;
   wide.inter = 512;
@@ -1933,13 +1929,11 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
   std::vector<int32_t> prompt;
   for (int i = 0; i < 300; ++i) prompt.push_back(10 + (i * 13) % 240);
   for (const bool fused : {false, true}) {
-    if (!long_cases && !fused) continue;
     const std::string mode = fused ? "fusion=1" : "fusion=0";
     auto base_engine = load_engine(path.string(), "cuda", {.prefill_chunk = 64, .backend_opts = mode});
     for (const bool sampled : {false, true}) {
       const auto want = fresh_gen(*base_engine, prompt, 16, sampled);
       for (const bool drafted : {false, true}) {
-        if (!long_cases && drafted) continue;
         const json rules = json::array({{{"kind", "expert_group"}, {"parts", {1}}, {"keep", "host_read"}}});
         test::PlacementPlan plan(320, rules, 4, 64);
         LoadOpts how;
@@ -3569,12 +3563,10 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
 // both.  On CUDA (bf16 and NVFP4 weights): the float64 backend's tokens with the adapter, resident or mapped experts,
 // the CPU path's placement keeping the adapted layers' experts on the GPU, fused or generic (Gate 2), drafted (Gate 4).
 // The float64 backend's run alone holds it against the merged model and its drafted rounds (the CUDA runs do not
-// repeat them).  long_cases (the CUDA run's long cases): generic layers, prompt passes of 8 rows and the generic
-// layers' drafted rounds; without them (the CUDA run with --smoke) the CUDA backend against the float64 one, plain
-// and drafted.
+// repeat them).
 void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std::string& backend,
                const std::vector<int32_t>& prompt, const std::filesystem::path& bf16_gguf,
-               const std::filesystem::path& dspark, bool long_cases) {
+               const std::filesystem::path& dspark) {
   std::printf("Inkling-2 with an adapter as Tinker saves one (%s)\n", backend.c_str());
   TinySpec spec = base;
   spec.f32_linears = true;
@@ -3620,18 +3612,14 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
   check(same_tokens(got, want), "cuda --lora greedy == float64 cpu_ref --lora");
   check(same_tokens(fresh_gen(*cu, prompt, 24, true), want_sampled),
         "cuda --lora sampled+penalties == float64 cpu_ref --lora");
-  if (long_cases)
-    for (const char* opts : {"fusion=0", "graphs=0"}) {
-      auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = opts, .lora = lora});
-      check(same_tokens(fresh_gen(*e, prompt, 24), got), std::string("cuda --lora, ") + opts + ": the same tokens");
-    }
-  if (long_cases)
-    check(same_tokens(fresh_gen(*load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 8, .lora = lora}), prompt,
-                                24),
-                      got),
-          "cuda --lora, prefill_chunk=8: the same tokens");
+  for (const char* opts : {"fusion=0", "graphs=0"}) {
+    auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = opts, .lora = lora});
+    check(same_tokens(fresh_gen(*e, prompt, 24), got), std::string("cuda --lora, ") + opts + ": the same tokens");
+  }
+  check(same_tokens(fresh_gen(*load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 8, .lora = lora}), prompt, 24),
+                    got),
+        "cuda --lora, prefill_chunk=8: the same tokens");
   for (const char* opts : {"", "fusion=0"}) {
-    if (!long_cases && *opts) continue;
     auto drafted = load_engine(bf16_gguf.string(), "cuda",
                                {.speculative = true, .prefill_chunk = 32, .drafter = "dspark",
                                 .drafter_files = {dspark.string()}, .backend_opts = opts, .lora = lora});
@@ -3776,7 +3764,7 @@ void test_lora_serial(const std::filesystem::path& dir, const std::filesystem::p
 // of seeds whose replies have the room, and which the CUDA backend decodes.
 constexpr double kLoraRoom = 0.03;
 
-// The adapted bf16 model beyond test_lora's rounds (the CUDA run's long cases), with a part of an adapter (the
+// The adapted bf16 model beyond test_lora's rounds, with a part of an adapter (the
 // attention's linears, the routed experts, the head) or with all of one.  The float64 backend with the adapter
 // decodes other tokens than the model without it, and the CUDA backend decodes the float64 backend's: plain (Gate
 // 3), with the generic layers (Gate 2), and drafted by DSpark at the widths the engine chooses, with lookup rounds;
@@ -4137,18 +4125,13 @@ int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
     std::fprintf(stderr,
-                 "usage: inkling2_test WORK_DIR cpu_ref|cuda [--section NAME] | cuda [--section NAME] --smoke | cuda "
-                 "--layer-major-limit|--wide-rounds\n");
+                 "usage: inkling2_test WORK_DIR cpu_ref|cuda [--section NAME] | cuda --layer-major-limit|--wide-rounds\n");
     return 2;
   }
   const std::filesystem::path dir(argv[1]);
   const std::string backend = argv[2];
-  // --smoke comes last (the CUDA run's): by itself the whole run without its long cases, after a section's name that
-  // section's part of it.
-  const bool smoke = argc > 3 && backend == "cuda" && std::string_view(argv[argc - 1]) == "--smoke";
-  const int args = smoke ? argc - 1 : argc;
   std::string section;
-  if (args == 5 && std::string_view(argv[3]) == "--section") {
+  if (argc == 5 && std::string_view(argv[3]) == "--section") {
     section = argv[4];
     static const std::unordered_set<std::string> kValid = {
         "core", "strata", "extended", "layer_major", "experts_fused", "experts_mapped", "wide"};
@@ -4170,18 +4153,14 @@ int main(int argc, char** argv) {
       test_lora_wide_rounds(dir, TinySpec{}, prompt);
       return flyx::test::finish("inkling2_wide_rounds");
     }
-    // The CUDA run's cases are two sets: the short ones, which a run with --smoke (by hand: no ctest test) has alone,
-    // and the long ones (docs/testing.md lists them).  The run without an argument has both (ctest's
-    // inkling2_cuda_no_pdl, and its sections, inkling2_cuda_<section>); --smoke leaves the long ones out and
-    // says so: a run that names no set is never the short one.  A new case of the CUDA run goes under `long_cases`.
-    // Arguments that name none of the runs above, nor a section, are refused: they are not this run by another name.
-    if (args > 3 && section.empty()) {
+    // Arguments that name none of the runs above, nor a section, are refused: they are not the whole run by another
+    // name.
+    if (argc > 3 && section.empty()) {
       std::string run = backend;
       for (int i = 3; i < argc; ++i) run += std::string(" ") + argv[i];
       std::fprintf(stderr, "inkling2_test: no run \"%s\"\n", run.c_str());
       return 2;
     }
-    const bool long_cases = !smoke;
     const TinySpec spec;
     const auto bf16_gguf = dir / "tiny_inkling2_bf16.gguf";
     const auto mixed_gguf = dir / "tiny_inkling2_mixed.gguf";
@@ -4293,8 +4272,8 @@ int main(int argc, char** argv) {
         check(same_tokens(fresh_gen(*ref_both, prompt, 24, false), ref_greedy),
               "cpu_ref DSpark + DFlash2 (--drafter all) greedy == cpu_ref plain");
       }
-      test_lora(dir, spec, backend, prompt, bf16_gguf, dspark_bf16, long_cases);
-      if (backend == "cuda" && long_cases) test_lora_rounds(dir, spec, prompt, bf16_gguf, dspark_bf16);
+      test_lora(dir, spec, backend, prompt, bf16_gguf, dspark_bf16);
+      if (backend == "cuda") test_lora_rounds(dir, spec, prompt, bf16_gguf, dspark_bf16);
       // A MoE that routes each row to more experts than the CUDA kernels take (65 of 72; moe_route keeps 64): cpu_ref
       // runs it, and the CUDA load refuses it before allocating anything, saying why.
       {
@@ -4446,7 +4425,7 @@ int main(int argc, char** argv) {
     }
 
     // A conversation's longer prompt from its kept checkpoint == a fresh prefill (gates 3 and 4): passes of 128 rows,
-    // the checkpoint at 199 (71 past the grid), 500 rows prefilled on.  On CUDA also (the long cases) FP8
+    // the checkpoint at 199 (71 past the grid), 500 rows prefilled on.  On CUDA also FP8
     // and 2-bit copies (read from the start, and past a switch), 8-bit and NVFP4 weights, and K/V in host memory read
     // in windows; and the sampled requests beside the greedy ones.
     if (backend == "cpu_ref" || run_section("extended")) {
@@ -4461,7 +4440,7 @@ int main(int argc, char** argv) {
       };
       const std::string narrow = "strata_denom=8,strata_least=1";
       std::vector<Extended> cases = {{"bf16", &bf16_gguf, &dspark_bf16, FLYX_KV_16, "exact", "", -1}};
-      if (backend == "cuda" && long_cases) {
+      if (backend == "cuda") {
         cases.push_back({"bf16 fp8", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "exact", "", -1});
         cases.push_back({"bf16 fp8 strata", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "strata", narrow, -1});
         cases.push_back({"bf16 fp8 auto past 400", &bf16_gguf, &dspark_bf16, FLYX_KV_FP8, "auto",
@@ -4504,7 +4483,7 @@ int main(int argc, char** argv) {
                     !mi.reclaimable_device,
                 "inkling2 zero-legacy guard (" + tag + " dspark): zero legacy migration credits");
         }
-        test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24, long_cases);
+        test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24);
         test_round_tails(*plain, small.get(), backend + " " + c.tag, 24);
       }
     }
@@ -4514,9 +4493,8 @@ int main(int argc, char** argv) {
       // The attention's producers on the mixed weights; the MoE's on experts whose gate|up GEMM reads 8-bit rows
       // and whose down GEMM is NVFP4.  Experts on the CPU take ggml's 8-bit inputs on NVFP4 and Q8_0 and add in an
       // order of their own (kCpuKl*); beside device experts in the prompt passes' kernel (moe_mmq) about 0.0002.
-      // (Without the long cases: the BF16 file here and the NVFP4 and Q8_0 experts' mapped file below.)
       test_fused_rounds(bf16_gguf, "BF16 trunk", prompt, 1e-6, kCpuKlBf16Trunk);
-      if (long_cases) test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4, kCpuKlMixed);
+      test_fused_rounds(mixed_gguf, "mixed weights", prompt, 3e-4, kCpuKlMixed);
       {
         TinySpec experts = spec;
         experts.packed_gate_nvfp4_down = true;
@@ -4526,7 +4504,7 @@ int main(int argc, char** argv) {
         // moves those scores by up to about 0.014, so a seed whose rounds route nearer a tie swaps a row's experts
         // at one placement and fails the top-1 and KL checks with every path computing what it should.
         write_tiny_inkling2(path, experts, true, 2013);  // the decode defaults' cases below read it too
-        if (long_cases) test_fused_rounds(path, "mixed experts", prompt, 3e-4, kCpuKlMixed);
+        test_fused_rounds(path, "mixed experts", prompt, 3e-4, kCpuKlMixed);
       }
       // Inkling-2-Mini's head shape (head dim 128, three query heads a KV head, relative dim 16), whose rounds take
       // k_rel_round_gqa (the other tiny files take the grouped kernel of every other shape).  Every row of a round's
@@ -4534,7 +4512,7 @@ int main(int argc, char** argv) {
       // attn_round_lean and attn_round_ctas); a reply long enough to run the sliding-window rings round, plain and
       // drafted by DSpark, greedy and sampled, token for token in those forms and with the generic layers; rounds
       // of several sequences (k_rel_round_gqa_seqs); and its start against cpu_ref's, teacher-forced.
-      if (long_cases) {
+      {
         TinySpec heads = spec;
         heads.nh = 6, heads.nkv = 2, heads.hd = 128, heads.d_rel = 16;
         const auto heads_gguf = dir / "tiny_inkling2_mini_heads.gguf";
@@ -4748,13 +4726,12 @@ int main(int argc, char** argv) {
         write_tiny_inkling2(wide_path, wide_experts, false, 2004);
         test_fused_rounds(wide_path, "NVFP4 and Q8_0 experts, mapped", prompt, 0, 0,
                           "expert_path=mapped,moe_act16=0,moe_nvfp4_rounds=q8,moe_situ=exact,", true);
-        if (long_cases)
-          test_fused_rounds(path, "NVFP4 and Q8_0 experts, hybrid", prompt, 3e-4, kCpuKlMixed,
-                            "expert_hybrid=1,moe_nvfp4_rounds=q8,moe_situ=exact,", false);
+        test_fused_rounds(path, "NVFP4 and Q8_0 experts, hybrid", prompt, 3e-4, kCpuKlMixed,
+                          "expert_hybrid=1,moe_nvfp4_rounds=q8,moe_situ=exact,", false);
         // The defaults (auto, resolve_nvfp4_decode): the q8exact bundle on this NVFP4 expert file, its Q8_0 experts
         // too; the options before it on files of other experts beside NVFP4 (Q8_0, MXFP4 and Q2_0; Q8_0 gate|up beside
         // NVFP4 down, as UD-Q2_K_XL's Q2_K beside its NVFP4 downs): bit for bit what those options pinned give, with
-        // both automatic routing and GPU-only execution.  (Long cases: the files of other experts beside NVFP4.)
+        // both automatic routing and GPU-only execution.
         const std::string q8exact = "moe_nvfp4_rounds=q8,moe_situ=exact,",
                           before = "moe_nvfp4_rounds=mma,moe_situ=fast,";
         for (const auto& [file, pins, what] :
@@ -4763,7 +4740,6 @@ int main(int argc, char** argv) {
               std::tuple{dir / "tiny_inkling2_mixed_experts.gguf", before,
                          "Q8_0 gate|up beside NVFP4 down: the options before q8exact"}})
           for (const std::string place : {"", "expert_path=mapped,"}) {
-            if (!long_cases && pins == before) continue;
             const auto defaults = round_logits(file, place, prompt, 4);
             check(!defaults.empty() && defaults == round_logits(file, place + pins, prompt, 4),
                   std::string("inkling2 NVFP4 decode defaults, ") + what + " (" + place + "logits bit for bit)");
@@ -4778,8 +4754,8 @@ int main(int argc, char** argv) {
       }  // experts_mapped
       if (run_section("layer_major")) {
         test_prefill_row_limit(dir);
-        test_layer_major_prefill(dir, spec, long_cases);
-        if (long_cases) test_drafter_parts(dir, spec);
+        test_layer_major_prefill(dir, spec);
+        test_drafter_parts(dir, spec);
       }
       if (run_section("core")) {
       {
@@ -5069,7 +5045,7 @@ int main(int argc, char** argv) {
         check(same_tokens(after_snap, want_from_261), "snapshot_load after SWA ring wraparound == fresh");
       }
 
-      if (long_cases) {
+      {
         // A ring's checkpoint is its window by position, not its slots: sessions whose passes take 32 rows and 128 rows
         // (rings of the window and the passes' rows: DSpark's of 128 and 192 slots, the target's its session's own)
         // save the same bytes of the same state (the first multiple of 128 tokens past target_ring, 384: every ring
@@ -5288,24 +5264,21 @@ int main(int argc, char** argv) {
             "mixed-quant Gate 4: Q8 DSpark sampled+penalties == cuda plain");
 
       // Also verify exact activations mode (--activations exact: a16h on MXFP4/Q2_0/Q8_0) on CUDA vs cpu_ref + Gate 4.
-      // (A long case: the mixed-quant checks above in a second activation mode.)
-      if (long_cases) {
-        auto ref_exact = load_engine(mixed_gguf.string(), "cpu_ref", {.activations = "exact"});
-        auto cu_exact = load_engine(mixed_gguf.string(), "cuda", {.prefill_chunk = 32, .activations = "exact"});
-        auto cu_exact_dspark = load_engine(mixed_gguf.string(), "cuda",
-                                           {.speculative = true,
-                                            .prefill_chunk = 32,
-                                            .drafter = "dspark",
-                                            .drafter_files = {dspark_q8.string()},
-                                            .activations = "exact"});
-        const auto ref_exact_tok = fresh_gen(*ref_exact, prompt, 16, false);
-        const int tf_exact = teacher_forced_matches(*cu_exact, prompt, ref_exact_tok);
-        check(tf_exact >= 15, "mixed-quant --activations exact (a16h) teacher-forced vs cpu_ref (" +
-                                  std::to_string(tf_exact) + "/16)");
-        const auto cu_exact_sampled = fresh_gen(*cu_exact, prompt, 24, true);
-        check(same_tokens(fresh_gen(*cu_exact_dspark, prompt, 24, true), cu_exact_sampled),
-              "mixed-quant --activations exact Gate 4: DSpark sampled+penalties == cuda plain");
-      }
+      auto ref_exact = load_engine(mixed_gguf.string(), "cpu_ref", {.activations = "exact"});
+      auto cu_exact = load_engine(mixed_gguf.string(), "cuda", {.prefill_chunk = 32, .activations = "exact"});
+      auto cu_exact_dspark = load_engine(mixed_gguf.string(), "cuda",
+                                         {.speculative = true,
+                                          .prefill_chunk = 32,
+                                          .drafter = "dspark",
+                                          .drafter_files = {dspark_q8.string()},
+                                          .activations = "exact"});
+      const auto ref_exact_tok = fresh_gen(*ref_exact, prompt, 16, false);
+      const int tf_exact = teacher_forced_matches(*cu_exact, prompt, ref_exact_tok);
+      check(tf_exact >= 15,
+            "mixed-quant --activations exact (a16h) teacher-forced vs cpu_ref (" + std::to_string(tf_exact) + "/16)");
+      const auto cu_exact_sampled = fresh_gen(*cu_exact, prompt, 24, true);
+      check(same_tokens(fresh_gen(*cu_exact_dspark, prompt, 24, true), cu_exact_sampled),
+            "mixed-quant --activations exact Gate 4: DSpark sampled+penalties == cuda plain");
 
       // Streamed decode dense ring (decode_stream_all, no env mutation): exercises cross-layer deferred post_conv /
       // moe_sum / hc_scatter flush + expert_side join before slot switch on BF16 and mixed-quant Inkling-2 + drafters.
@@ -5348,7 +5321,7 @@ int main(int argc, char** argv) {
 
       // ---- 4b. Every dense projection Q8_0, the sinks and the taps too (ggml-org's Inkling-2-Mini NVFP4): a round's
       // attention inputs staged once and its projections in one launch (option attn_group) ----
-      if (long_cases) {
+      {
         std::printf("Inkling-2 Q8_0 projections, sinks and taps beside NVFP4 and Q8_0 experts (attn_group)\n");
         TinySpec packed = spec;
         packed.gguf_experts = true;
@@ -5464,7 +5437,7 @@ int main(int argc, char** argv) {
               "Q8_0 projections Gate 4: Q8 DSpark greedy == cuda plain");
         check(same_tokens(fresh_gen(*cu_dspark, prompt, 24, true), sampled),
               "Q8_0 projections Gate 4: Q8 DSpark sampled+penalties == cuda plain");
-        // (Rounds of several sequences on this file: among the long cases of the section "extended".  A wide round's
+        // (Rounds of several sequences on this file: in the section "extended".  A wide round's
         // rows on a file of its layout, one sequence's: the run of their own, test_wide_rounds.)
         // Gate 3, on the same projections beside the mixed file's experts, whose rounds cpu_ref computes (an NVFP4
         // expert file's 8-bit rounds on NVFP4 experts are a contract of their own).  Every projection of this file
@@ -5530,8 +5503,6 @@ int main(int argc, char** argv) {
         // 5c. 2-bit & 3-bit StrataFlux (binary16 and FP8): plain == DSpark, host KV (+ hot cache), host copy streaming.
         for (const char* method : {"strata", "strata:3"}) {
           for (int kv_fmt : {FLYX_KV_16, FLYX_KV_FP8}) {
-            // without the long cases: 2 bits on an FP8 cache
-            if (!long_cases && !(std::string_view(method) == "strata" && kv_fmt == FLYX_KV_FP8)) continue;
             const std::string tag = std::string(method) + (kv_fmt == FLYX_KV_FP8 ? " fp8" : " f16");
             auto st_plain = load_engine(bf16_gguf.string(), "cuda",
                                         {.prefill_chunk = 32, .kv = kv_fmt, .kv_method = method, .backend_opts = narrow});
@@ -5699,10 +5670,10 @@ int main(int argc, char** argv) {
       }
       }  // strata
 
-      // ---- 5g. A checkpoint's rings copied after it, on default loads (long cases) ----
+      // ---- 5g. A checkpoint's rings copied after it, on default loads ----
       // In the section "extended" (ctest's inkling2_cuda_extended), which quick does not take: "core"
       // (inkling2_cuda_core) is one of its tests.
-      if (long_cases && run_section("extended")) {
+      if (run_section("extended")) {
         // A checkpoint's rings in host memory after the checkpoint: the bytes and the state of a copy made at once.
         // Prompts of twice the target's ring and 4 tokens (a window across its slots' end; the passes after half of
         // them go round it), replies of a ring, at a context of 1024 that holds them.  Plain decoding; DSpark's 7
@@ -5759,8 +5730,8 @@ int main(int argc, char** argv) {
 
       // ---- 6. DSpark's two-stage draft head: 1-bit copies of the head and of the Markov head pick the candidates ----
       // The tiny models above are too small for the copies (a hidden width and a Markov rank of 128s, 1,025 tokens
-      // or more), so their drafts read both heads whole; these take the two-stage path, from bf16 (a long case) and
-      // from packed weights, and draft_head=full reads the heads whole again.
+      // or more), so their drafts read both heads whole; these take the two-stage path, from bf16 and from packed
+      // weights, and draft_head=full reads the heads whole again.
       if (run_section("extended")) {
       std::printf("Inkling-2 DSpark two-stage draft head (1-bit copies of the head and the Markov head)\n");
       {
@@ -5770,7 +5741,6 @@ int main(int argc, char** argv) {
         wide.vocab_unpadded = 1280;
         const int rank = 128;
         for (const bool packed : {false, true}) {
-          if (!long_cases && !packed) continue;
           const std::string tag = packed ? "Q8_0 heads" : "bf16 heads";
           const auto target = dir / (packed ? "wide_inkling2_mixed.gguf" : "wide_inkling2_bf16.gguf");
           const auto drafter = dir / (packed ? "dspark-wide-q8.gguf" : "dspark-wide-bf16.gguf");
@@ -5790,8 +5760,8 @@ int main(int argc, char** argv) {
           const auto greedy = fresh_gen(*plain, prompt, 40, false);
           const auto sampled = fresh_gen(*plain, prompt, 40, true);
           check(same_tokens(fresh_gen(*pick, prompt, 40, false), greedy), tag + ": two-stage DSpark greedy == plain");
-          if (long_cases) test_shared_drafts(dir, target.string(), drafter.string(), tag, /*in_flight=*/!packed);
-          if (long_cases && !packed) test_lora_two_stage(dir, wide, target.string(), drafter.string(), prompt);
+          test_shared_drafts(dir, target.string(), drafter.string(), tag, /*in_flight=*/!packed);
+          if (!packed) test_lora_two_stage(dir, wide, target.string(), drafter.string(), prompt);
           check(same_tokens(fresh_gen(*pick, prompt, 40, true), sampled),
                 tag + ": two-stage DSpark sampled+penalties == plain");
           check(same_tokens(fresh_gen(*pick_unfused, prompt, 40, false), greedy),
@@ -5825,9 +5795,9 @@ int main(int argc, char** argv) {
       }
       }  // extended
 
-      // ---- 6b. Rounds of several sequences (launch_batch) on the BF16 file and on the file of Q8_0 projections
-      // (long cases) ----
-      if (long_cases && run_section("extended")) {
+      // ---- 6b. Rounds of several sequences (launch_batch) on the BF16 file and on the file of Q8_0
+      // projections ----
+      if (run_section("extended")) {
         test_host_kv_serial(dir, bf16_gguf.string(), dspark_bf16.string());
         test_shared_rounds(dir, bf16_gguf.string(), dspark_bf16.string());
         test_shared_logits(bf16_gguf.string());
@@ -5856,9 +5826,7 @@ int main(int argc, char** argv) {
       // ---- 7. 16-row lookup/adaptive/oracle rounds + Class K prefill width invariance + mapped prefill borrow ----
       if (run_section("wide")) {
       // 16-row (width=15) row-count invariance + adaptive conditional graphs (rounds chosen) + oracle + lookup.
-      // (On the mixed-quant file: long cases.)
       for (const bool mixed : {false, true}) {
-        if (mixed && !long_cases) continue;
         const std::string tag = mixed ? "mixed-quant" : "bf16";
         const auto& tgt = mixed ? mixed_gguf : bf16_gguf;
         const auto& df = mixed ? dflash2_q8 : dflash2_bf16;
@@ -6040,7 +6008,6 @@ int main(int argc, char** argv) {
           std::vector<float> ref_decode_logits(spec.vocab_unpadded);
           std::vector<int32_t> ref_tokens;
           for (const int w : widths) {
-            if (!long_cases && w > widths[0] && w < 4096) continue;  // the widths between: long cases
             auto eng = load_engine(tc.path, "cuda",
                                    {.max_ctx = ctx, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
             if (query_max_rows && !reported_max_rows) {
@@ -6116,7 +6083,7 @@ int main(int argc, char** argv) {
         // the option off, a pass's rows whatever its width, and the generic layers' tokens; and by the backend's
         // own report (verbose, as a model closes) the looped attention blocks ran their controllers as the option
         // says: together, or a controller a launch.
-        if (long_cases) {
+        {
           TinySpec ranked = spec;
           ranked.gate_rank = 32;
           TinySpec ranked_q8 = ranked;
@@ -6205,8 +6172,6 @@ int main(int argc, char** argv) {
           if (wide_widths.back() != max_w) wide_widths.push_back(max_w);
 
           for (const auto& tc : cases) {
-            // without the long cases: the file and cache DSpark's wide pass and the borrowed plan are held on
-            if (!long_cases && !(tc.path == mixed_gguf.string() && tc.kv == FLYX_KV_16)) continue;
             const auto [ref_prefill_logits, ref_tokens] =
                 run_width_sweep(tc, wide_widths, wide_ctx, long_prompt, "Class K wide ", false);
             if (tc.path == mixed_gguf.string() && tc.kv == FLYX_KV_16) {
@@ -6308,8 +6273,6 @@ int main(int argc, char** argv) {
       }
       }  // wide
     }
-    if (smoke)
-      std::printf("inkling2_test --smoke: the long cases did not run (the run without an argument has them)\n");
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL exception: %s\n", e.what());
     return 1;

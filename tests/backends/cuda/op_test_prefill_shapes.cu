@@ -34,9 +34,6 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
   for (const int window : {1024, 0}) {
     for (const int ctx : {0, 1007, 1008, 1009, 1500}) {
       for (const int rows : {17, 18, 31, 33, 64, 65, 128, 129, 256, 257, 384, 561}) {
-        // (long cases: the passes of more rows at the three contexts beside the extent; the bands' edges run at 0
-        // and 1500 tokens)
-        if (!g_long_cases && rows > 33 && ctx >= 1007 && ctx <= 1009) continue;
         seed("rel_flash_heads", window, ctx, rows);
         const size_t pos = size_t(ctx) + rows + 16;
         float* q = up(randv(size_t(rows) * q_dim, 0.3));
