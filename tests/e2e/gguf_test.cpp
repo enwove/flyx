@@ -131,9 +131,10 @@ std::string refusal(const std::string& path, const std::string& backend, const L
   return why.empty() ? "refused, no reason given" : why;
 }
 
-// The inputs a file's NVFP4 matrices take here, for the float64 backend to round its the same way: as the file has
-// it (""), or, on a GPU without FP4 tensor cores (before sm_120), where the engine gives them bf16 inputs by itself,
-// bf16 ones ("exact", --activations exact). The file loads either way.
+// The inputs a file's NVFP4 matrices take here, for the float64 backend to round its the same way: the default ("":
+// on FP4 tensor cores NVFP4 ones in passes of more than 16 rows for each matrix whose K is a multiple of 128), or, on
+// a GPU without FP4 tensor cores (before sm_120), where the engine gives them bf16 inputs by itself, bf16 ones
+// ("exact", --activations exact). The file loads either way.
 std::string fp4_inputs_here(const std::string& path, const std::string& backend, const std::string& what) {
   std::string why;
   const auto e = engine(path, backend, {.prefill_chunk = 64}, &why);
@@ -367,11 +368,26 @@ void packed(const std::string& dir, const std::string& backend) {
   // attention's q | gate rows reordered as they go, the MTP layer's too.
   const std::string nv = dir + "/tiny_nvfp4.gguf";
   const std::string act = fp4_inputs_here(nv, backend, "GGML NVFP4 Qwen3.5");
+  // Passes of up to 64 rows are held to the float64 backend's tokens with bf16 inputs (W4A16; the W4A4 kernels read the
+  // same planes). By default, on FP4 tensor cores, its 128-wide matrices (attention's out projection, the MLP's down,
+  // the MTP layer's eh_proj) take NVFP4 inputs in passes of more than 16 rows, and this file's long prompts sit on
+  // their 4-bit boundaries: on the float64 backend alone, rounding K/V to FP8 instead of 16 bits parts 17 of the first
+  // case's 24 places teacher forced with NVFP4 inputs by K (each place whose prompt's last pass has more than 16 rows)
+  // and none with bf16 inputs; tiny_nvfp4.flyx (the same layers, other values) parts none either way. So the float64
+  // backend's tokens cannot hold this file's NVFP4 inputs: nvfp4_inputs holds those of tiny_nvfp4.flyx teacher forced,
+  // and here the default is held to plain decoding with the MTP drafter (rule 4). Passes of up to 16 rows take bf16
+  // inputs either way.
+  const std::string act_long = act.empty() ? "bf16" : act;
   auto nref = engine(nv, "cpu_ref", {.activations = act});
-  auto nref_long = engine(nv, "cpu_ref", {.prefill_chunk = 64, .activations = act});
+  auto nref_long = engine(nv, "cpu_ref", {.prefill_chunk = 64, .activations = act_long});
   auto nplain = engine(nv, backend, {.activations = act});
-  auto nplain_long = engine(nv, backend, {.prefill_chunk = 64, .activations = act});
+  auto nplain_long = engine(nv, backend, {.prefill_chunk = 64, .activations = act_long});
   auto nspec = engine(nv, backend, {.speculative = true, .activations = act});
+  std::unique_ptr<Engine> by_k_long, by_k_spec_long;  // the default on FP4 tensor cores: NVFP4 inputs by K
+  if (act.empty()) {
+    by_k_long = engine(nv, backend, {.prefill_chunk = 64});
+    by_k_spec_long = engine(nv, backend, {.speculative = true, .prefill_chunk = 64});
+  }
   for (const auto& item : golden.at("cases")) {
     const auto p = item.at("prompt").get<std::vector<int32_t>>();
     const auto want = tokens_of(*nref, p, 48);
@@ -379,17 +395,14 @@ void packed(const std::string& dir, const std::string& backend) {
     check(same_tokens(tokens_of(*nspec, p, 48), want), "GGML NVFP4 Qwen3.5: the same with the MTP drafter");
     auto longer = p;
     for (int i = 0; i < 70; ++i) longer.push_back(want[size_t(i) % want.size()]);
-    const auto want_long = tokens_of(*nref_long, longer, 24);
-    if (!act.empty()) {
-      check(tokens_of(*nplain_long, longer, 24) == want_long,
-            "GGML NVFP4 Qwen3.5: a long prompt, prefill in passes of up to 64 rows");
-    } else {
-      // With FP4 tensor cores its 128-wide matrices (attention's out projection, the MLP's down) take NVFP4 inputs in
-      // those passes, its 64-wide ones bf16 ones: a value one float32 step from a 4-bit boundary may round apart from
-      // the float64 backend's, so the reply is held teacher forced (as nvfp4_inputs holds NVFP4 inputs).
-      const int agree = forced_agreement(*nplain_long, longer, want_long);
-      check(agree >= 22, "GGML NVFP4 Qwen3.5: a long prompt, prefill in passes of up to 64 rows (NVFP4 inputs by K), "
-                         "teacher forced, the float64 backend's tokens at " + std::to_string(agree) + " of 24 places");
+    check(tokens_of(*nplain_long, longer, 24) == tokens_of(*nref_long, longer, 24),
+          "GGML NVFP4 Qwen3.5: a long prompt, prefill in passes of up to 64 rows (" + act_long + " inputs)");
+    if (by_k_long) {
+      check(tokens_of(*by_k_spec_long, longer, 24) == tokens_of(*by_k_long, longer, 24),
+            "GGML NVFP4 Qwen3.5: a long prompt in passes of up to 64 rows, NVFP4 inputs by K: the MTP drafter changes "
+            "nothing");
+      check(tokens_of(*by_k_spec_long, longer, 24, true) == tokens_of(*by_k_long, longer, 24, true),
+            "  the same, seeded sampling");
     }
   }
 }
