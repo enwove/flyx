@@ -142,6 +142,10 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& m, const WalkResu
       starts[{l.release_step, l.object, l.slice, l.piece_offset, l.bytes, false}] = &l;
       writes.push_back({l.first_live_step, l.arena_offset, l.arena_offset + l.bytes, l.object});
     }
+  // Build the previous layout's promotion index once for the whole pass.
+  // Save indices because both destination vectors can grow while flattening.
+  std::vector<StreamedPull> pulls;
+  std::vector<size_t> pull_indices;
   auto flatten = [&](const auto& src, auto& dst, int t, int mode = 0) {
     for (auto q : src) {
       flyx_res_piece a{q.object, q.slice, q.bytes, q.offset, FLYX_RES_NO_ARENA_OFFSET, -1, 0};
@@ -152,9 +156,8 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& m, const WalkResu
           a.arena_offset = l.arena_offset;
           a.copy_group = l.coalesced_block_id;
           if (mode == 1 && previous && promote) {
-            std::vector<StreamedPull> one{{q.object, t, l.arena_offset, q.offset, q.bytes}};
-            compute_in_place_promotions(*previous, writes, one);
-            if (one[0].promote_in_place) a.flags |= FLYX_RES_PIECE_PROMOTE;
+            pulls.push_back({q.object, t, l.arena_offset, q.offset, q.bytes});
+            pull_indices.push_back(dst.size());
           }
         }
       }
@@ -192,6 +195,13 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& m, const WalkResu
     put(data.release_host, a.host_release_offset, a.host_release_count);
     put(data.stage, a.stage_offset, a.stage_count);
     f.steps.push_back(a);
+  }
+  if (!pulls.empty()) {
+    compute_in_place_promotions(*previous, writes, pulls);
+    for (size_t i = 0; i < pulls.size(); ++i) {
+      auto& dst = pulls[i].step < 0 ? f.pull_before_first : f.pieces;
+      if (pulls[i].promote_in_place) dst[pull_indices[i]].flags |= FLYX_RES_PIECE_PROMOTE;
+    }
   }
   if (previous)
     for (auto c : clobber_list(*previous, writes))

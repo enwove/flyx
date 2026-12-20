@@ -195,12 +195,30 @@ void tag_dual_copy(PoolLayout& p, uint64_t limit) {
 std::vector<ClobberEntry> clobber_list(const PoolLayout& pool, const std::vector<StepArenaWrite>& writes) {
   if (std::any_of(writes.begin(), writes.end(), [](auto& w) { return w.step < 0; }))
     throw std::invalid_argument("negative arena write step");
+  // Pool slots are disjoint and ordered by address. A write usually
+  // touches only one slot, even for a pool with thousands of experts.
+  const auto& slots = pool.slots;
+  const bool ordered = std::adjacent_find(slots.begin(), slots.end(), [](const Slot& a, const Slot& b) {
+                         return end_of(a) > b.offset;
+                       }) == slots.end();
+  std::vector<int> first(slots.size(), INT_MAX);
+  for (const auto& w : writes) {
+    if (w.hi <= w.lo) continue;
+    auto it = slots.begin();
+    if (ordered)
+      it = std::upper_bound(it, slots.end(), w.lo, [](uint64_t lo, const Slot& s) { return lo < end_of(s); });
+    for (; it != slots.end(); ++it) {
+      if (ordered && it->offset >= w.hi) break;
+      if (!ordered && !intersects(it->offset, it->bytes, w.lo, w.hi)) continue;
+      auto& step = first[it - slots.begin()];
+      step = std::min(step, w.step);
+    }
+  }
   std::vector<ClobberEntry> out;
-  for (auto& s : pool.slots) {
-    int first = INT_MAX;
-    for (auto& w : writes)
-      if (w.hi > w.lo && intersects(s.offset, s.bytes, w.lo, w.hi)) first = std::min(w.step, first);
-    if (first != INT_MAX) out.push_back({s.object_id, first, s.dual_copy ? ClobberAction::drop : ClobberAction::evict});
+  for (size_t i = 0; i < slots.size(); ++i) {
+    const auto& s = slots[i];
+    if (first[i] != INT_MAX)
+      out.push_back({s.object_id, first[i], s.dual_copy ? ClobberAction::drop : ClobberAction::evict});
   }
   return out;
 }

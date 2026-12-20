@@ -312,6 +312,14 @@ void clobbers() {
     for (const auto& e : c) survivors = survivors && e.object_id != obj(mib);
   check(survivors, "slots no write reaches stay warm and are not listed");
   check(plan::clobber_list(l, {}).empty(), "a pass without arena writes clobbers nothing");
+  auto reversed = l;
+  std::reverse(reversed.slots.begin(), reversed.slots.end());
+  const auto slow = plan::clobber_list(reversed, writes);
+  check(slow.size() == c.size() &&
+            std::equal(slow.begin(), slow.end(), c.rbegin(), [](const auto& a, const auto& b) {
+              return a.object_id == b.object_id && a.first_write_step == b.first_write_step && a.action == b.action;
+            }),
+        "indexed overlap search matches a full scan and preserves the input order");
   bool threw = false;
   try {
     (void)plan::clobber_list(l, {{-1, 0, 1}});
