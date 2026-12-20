@@ -43,17 +43,20 @@ void test_shortconv() {
   test_inkling2_context_seqs();
 }
 
+// The relative attention's long families, which test_inkling2_rounds and test_rel_attention take.
+void test_rel_rounds() {
+  test_inkling2_rel_seqs();
+  test_inkling2_rel_round();
+  test_inkling2_rel_round_far();
+}
+
 // --filter inkling2_rel_attn, --filter shortconv_res_mix_norm: their kernels' tests, the long families among them
 // (test_inkling2_rounds') with the long cases alone, as in the whole run.
 void test_rel_attention() {
   test_inkling2_rel_prep_kv_sc();
   test_inkling2_materialize_strata();
   test_inkling2_rel_attn();
-  if (g_long_cases) {
-    test_inkling2_rel_seqs();
-    test_inkling2_rel_round();
-    test_inkling2_rel_round_far();
-  }
+  if (g_long_cases) test_rel_rounds();
 }
 
 void test_sublayer_boundary() {
@@ -67,9 +70,7 @@ void test_sublayer_boundary() {
 // this list (or one like it), not into a part's; a long case of a family that stays goes under g_long_cases.
 void test_inkling2_rounds() {
   test_inkling2_sublayer_seqs();
-  test_inkling2_rel_seqs();
-  test_inkling2_rel_round();
-  test_inkling2_rel_round_far();
+  test_rel_rounds();
 }
 
 void test_qsa_all() {

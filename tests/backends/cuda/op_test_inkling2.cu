@@ -579,12 +579,6 @@ std::vector<float> randf(size_t n, double scale) {
   return std::vector<float>(v.begin(), v.end());
 }
 
-float* up_f(const std::vector<float>& v) {
-  float* p = dev<float>(v.size());
-  CK(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
-  return p;
-}
-
 void expect_device_bits(const std::string& what, const float* got, const float* want, size_t count) {
   CK(cudaDeviceSynchronize());
   std::vector<uint32_t> a(count), b(count);
@@ -720,8 +714,8 @@ void test_compact_loop_control(int H, int rank) {
   Vec want(cur.size());
   ops::loop_control(cur32.data(), msg32.data(), rows, H, rank, &wd.view, &wg.view, &wf.view, want.data());
 
-  float* d_cur = up_f(cur);
-  float* d_msg = up_f(msg);
+  float* d_cur = up_plane(cur);
+  float* d_msg = up_plane(msg);
   float* out_full = dev<float>(cur.size());
   float* out_compact = dev<float>(kLoopGates * cur.size());
   const size_t gate_size = rows * loop_row_floats(rank);
@@ -804,7 +798,7 @@ void test_compact_linear_f32() {
   ExactTestMatrix w(N, K, 0.2);
   Vec want(size_t(rows) * N);
   ops::linear(x32.data(), rows, K, &w.view, N, want.data());
-  float* dx = up_f(x);
+  float* dx = up_plane(x);
   float* full = dev<float>(want.size());
   float* compact = dev<float>(want.size());
   float* batch = dev<float>(want.size());
@@ -849,7 +843,7 @@ void test_one_inexact_weight() {
   Vec x(K, 0.);
   x.back() = 1.;
   float* dx = up(x);
-  float* dw = up_f(w);
+  float* dw = up_plane(w);
   bf16* db = up_bf16(Vec(w.begin(), w.end()));
   float* out = dev<float>(1);
   const RoundWeight selected = compact ? RoundWeight{nullptr, db} : RoundWeight{dw};
@@ -952,10 +946,10 @@ void test_inkling2_loop_control() {
       ops::loop_control(cur32.data(), msg32.data(), R, H, rank, &vd, &vg, &vf, want[size_t(c)].data());
       d_cur[size_t(c)] = up(cur[size_t(c)]);
       d_msg[size_t(c)] = up(msg[size_t(c)]);
-      d_down[size_t(c)] = up_f(w_down);
+      d_down[size_t(c)] = up_plane(w_down);
       f_down[size_t(c)] = w_down;
-      d_gain[size_t(c)] = up_f(w_gain);
-      d_forget[size_t(c)] = up_f(w_forget);
+      d_gain[size_t(c)] = up_plane(w_gain);
+      d_forget[size_t(c)] = up_plane(w_forget);
       gates[c] = {d_cur[size_t(c)], d_msg[size_t(c)], {d_down[size_t(c)]}, {d_gain[size_t(c)]}, {d_forget[size_t(c)]},
                   d_out + size_t(c) * RH};
     }
@@ -1016,7 +1010,7 @@ void test_inkling2_loop_control() {
           rows_f[size_t(2 * c) * RH + i] = float(cur[size_t(c)][i]);
           rows_f[size_t(2 * c + 1) * RH + i] = float(msg[size_t(c)][i]);
         }
-      float* d_src = up_f(rows_f);
+      float* d_src = up_plane(rows_f);
       float* d_live = dev<float>(rows_f.size());
       LoopGate late[kLoopGates];
       for (int c = 0; c < n; ++c) {
@@ -1114,7 +1108,7 @@ void test_linear_f32_pass() {
     ExactTestMatrix w(N, K, 0.2);
     Vec want(size_t(R) * N);
     ops::linear(x32.data(), R, K, &w.view, N, want.data());
-    float* dx = up_f(x);
+    float* dx = up_plane(x);
     float* all = dev<float>(want.size());
     float* part = dev<float>(want.size());
     linear_f32_pass(dx, K, {w.full}, N, K, all, N, R, false, 0);
@@ -1168,7 +1162,7 @@ void test_inkling2_linear_f32() {
     ops::linear(x32.data(), R, K, &vw, N, want.data());
 
     float* dx = up(x);
-    float* dw = up_f(w);
+    float* dw = up_plane(w);
     const int ldy = N + 3;  // rows apart by more than their length
     float* dy = dev<float>(size_t(R) * ldy);
     linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, 0);
@@ -1227,8 +1221,8 @@ void test_inkling2_router_f32() {
     ops::linear(x64.data(), R, K, &vw, N, want.data());
     ExactTestMatrix exact(N, K, 0.2);
 
-    float* dx = up_f(x);
-    float* dw = up_f(w);
+    float* dx = up_plane(x);
+    float* dw = up_plane(w);
     const int ldy = N + 3;  // rows apart by more than their length: what lies between them stays as it was
     const size_t ny = size_t(R) * ldy;
     float* ref = dev<float>(ny);
@@ -9044,10 +9038,9 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   const MoeScratch msc_one = moe_scratch(s_one), msc_all = moe_scratch(s_all), msc_gen = moe_scratch(s_gen);
   const bool moe_q8 = c.norm == Norm::MoeQ8, round_q8 = c.norm == Norm::AttnQ8Split || c.norm == Norm::AttnQ8;
   const bool q8 = moe_q8 || round_q8, sums = round_q8 || c.moe_mins, parts = c.norm == Norm::AttnQ8Split;
-  // The bf16 parts a row of AttnQ8Split holds beside its 8-bit row (the planes rmsnorm_q8_split writes).  Three are a
-  // float32 norm's high, middle and low parts: their sum is what the float64 norm is checked against.
+  // The three bf16 parts a row of AttnQ8Split holds beside its 8-bit row (rmsnorm_q8_split's): a float32 norm's high,
+  // middle and low parts, whose sum is what the float64 norm is checked against.
   const int planes = parts ? 3 : 0;
-  const bool float_parts = planes == 3;
   const bool y_rows = c.norm == Norm::F32 || moe_q8, mix_rows = c.norm == Norm::None || nq > 1;
   const int q_lo = c.norm == Norm::None ? 0 : 1;  // a norm takes the first query's mix without writing it
   // What a launch wrote for rows [at, at + rows) of a launch of `total` rows: the residual, the pushed bank block,
@@ -9269,7 +9262,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
         Vec have(static_cast<size_t>(H));
         if (y_rows) {
           std::copy_n(ny_got.begin() + ptrdiff_t(row), H, have.begin());
-        } else if (float_parts) {
+        } else if (parts) {
           for (int ch = 0; ch < H; ++ch) {
             double v = 0;
             for (const Vec& plane : part) v += plane[row + size_t(ch)];
@@ -9287,7 +9280,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
               }
         }
         worst_norm = std::max(worst_norm, relative_error(have, want_norm));
-        if (q8 && (y_rows || float_parts)) {  // the 8-bit row: the float32 norm the kernel wrote, by ops::round_q8
+        if (q8 && (y_rows || parts)) {  // the 8-bit row: the float32 norm the kernel wrote, by ops::round_q8
           std::vector<float> h32 = as_f32(have);
           std::vector<int8_t> p(static_cast<size_t>(H));
           std::vector<float> d(static_cast<size_t>(H / 32));
@@ -9921,12 +9914,11 @@ void rel_seqs_case(const RelSeqsShape& c, bool fp8, bool fused_sc, bool counters
 // sequence at most, with rows of no sequence among them): the float32 outputs and the 8-bit rows the output
 // projection reads there, with the fused K/V ShortConv and without, and with far key tiles.  Inkling-2-Mini's head
 // shape (k_rel_round_gqa, with its counters and with its reducer kernel), the grouped kernel's and the per-head
-// kernel's.  On the global shapes of
-// head dim 64 and more also sequences whose caches have a low-bit copy beside sequences whose caches have none (a
-// server's first session and its others): the copies' words and grids, byte for byte.  With the far kernel
-// (option attn_round_far) also a sequence of more rows than that kernel groups, the float32 kernel after the far
-// kernel instead of abreast of it, and a ring cache beside caches of a slot a position: one launch without the far
-// kernel, refused where a sequence's own launch has it.
+// kernel's.  On the global shapes of head dim 64 and more also sequences whose caches have a low-bit copy beside
+// sequences whose caches have none (a server's first session and its others): the copies' words and grids, byte for
+// byte.  With the far kernel (option attn_round_far) also a sequence of more rows than that kernel groups, the float32
+// kernel after the far kernel instead of abreast of it, and a ring cache beside caches of a slot a position: one launch
+// without the far kernel, refused where a sequence's own launch has it.
 void test_inkling2_rel_seqs() {
   std::printf("inkling2 rel_attn_prep_seqs + rel_attention_seqs\n");
   const RelSeqsShape shapes[] = {

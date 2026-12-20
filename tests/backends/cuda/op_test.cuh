@@ -206,21 +206,32 @@ struct Q8Rows {
     return q == o.q && same_bits(d, o.d) && same_bits(sums, o.sums);
   }
 };
-inline Q8Rows q8_rows(int rows, int K, bool round = false) {
+// A scratch's rows [first_row, first_row + rows) of K in 8 bits: the integers, the scales and (sums) a round's sums.
+inline Q8Rows q8_rows_of(const Scratch& sc, size_t first_row, int rows, int K, bool sums) {
   CK(cudaDeviceSynchronize());
+  const size_t at = first_row * size_t(K), count = size_t(rows) * size_t(K);
+  Q8Rows r;
+  r.q.resize(count);
+  r.d.resize(count / 32);
+  CK(cudaMemcpy(r.q.data(), sc.q8 + at, count, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(r.d.data(), sc.q8_scale + at / 32, r.d.size() * 4, cudaMemcpyDeviceToHost));
+  if (sums) {
+    r.sums.resize(count / 16);
+    CK(cudaMemcpy(r.sums.data(), sc.q8_sums + at / 16, r.sums.size() * 4, cudaMemcpyDeviceToHost));
+  }
+  return r;
+}
+inline Q8Rows q8_rows(int rows, int K, bool round = false) {
   const Scratch& sc = *TL.scratch;
   if (round && size_t(rows) * K > sc.q8_round_cap)
     throw std::logic_error("the test scratch holds no such round in 8 bits");
-  Q8Rows r;
-  r.q.resize(size_t(rows) * K);
-  r.d.resize(size_t(rows) * K / 32);
-  CK(cudaMemcpy(r.q.data(), sc.q8, r.q.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(r.d.data(), sc.q8_scale, r.d.size() * 4, cudaMemcpyDeviceToHost));
-  if (rows <= 16 || round) {
-    r.sums.resize(size_t(rows) * K / 16);
-    CK(cudaMemcpy(r.sums.data(), sc.q8_sums, r.sums.size() * 4, cudaMemcpyDeviceToHost));
-  }
-  return r;
+  return q8_rows_of(sc, 0, rows, K, rows <= 16 || round);
+}
+// A scratch's first `count` values in 8 bits, their scales and their sums: bytes no producer writes.
+inline void poison_q8(const Scratch& sc, size_t count) {
+  CK(cudaMemset(sc.q8, 0x80, count));
+  CK(cudaMemset(sc.q8_scale, 0xff, count / 32 * sizeof(float)));
+  CK(cudaMemset(sc.q8_sums, 0xff, count / 16 * sizeof(float)));
 }
 
 // What a round's 8-bit producer writes of rows of K values by the float64 reference (ops::round_q8 a row): the

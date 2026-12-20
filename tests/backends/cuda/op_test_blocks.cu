@@ -1486,6 +1486,21 @@ void test_blocks_round_side() {
   CK(cudaFree(dy));
 }
 
+namespace {
+// The group tests' six runs: each run's columns and the input whose rows it reads.
+constexpr int kGroupWidths[kRoundGroupRuns] = {70, 5, 37, 9, 29, 12};
+constexpr int kGroupInputOf[kRoundGroupRuns] = {0, 0, 1, 1, 2, 2};
+
+// n floats on the device as their bits, once the device's work is done.
+std::vector<uint32_t> device_words(const float* p, size_t n) {
+  CK(cudaGetLastError());
+  CK(cudaDeviceSynchronize());
+  std::vector<uint32_t> v(n);
+  CK(cudaMemcpy(v.data(), p, n * 4, cudaMemcpyDeviceToHost));
+  return v;
+}
+}  // namespace
+
 // A group's runs in one round launch (gemm_blocks_round_group): for every block type compiled for it, six runs (and
 // one, and four) whose widths end in a warp's columns and in a tile's columns past N, on the rows of three inputs
 // (and one, and two) staged one after the other, each run into rows of its own.  Every dp4a configuration compiled
@@ -1502,19 +1517,18 @@ void test_blocks_round_group() {
     ++types;
     constexpr int kRuns = kRoundGroupRuns, kInputs = kRoundGroupInputs, R = 16;
     const int K = 11 * 256;  // 88 groups of 32: three spans, the last one short
-    const int widths[kRuns] = {70, 5, 37, 9, 29, 12}, input_of[kRuns] = {0, 0, 1, 1, 2, 2};
     BlockMat W[kRuns];
     std::vector<uint8_t> file[kRuns];
     flyx_tensor_view view[kRuns];
     int at[kRuns], ld[kRuns], floats = 0;  // run i's rows: R of ld[i] floats from at[i], three columns past its own
     for (int i = 0; i < kRuns; ++i) {
-      file[i] = random_blocks(bt, size_t(widths[i]) * K / flyx_block_values(bt.dtype));
-      W[i] = up_blocks(bt.dtype, file[i], widths[i]);
+      file[i] = random_blocks(bt, size_t(kGroupWidths[i]) * K / flyx_block_values(bt.dtype));
+      W[i] = up_blocks(bt.dtype, file[i], kGroupWidths[i]);
       W[i].q8 = true;
       view[i] = {};
-      view[i].dtype = bt.dtype, view[i].ndim = 2, view[i].shape[0] = widths[i], view[i].shape[1] = K;
+      view[i].dtype = bt.dtype, view[i].ndim = 2, view[i].shape[0] = kGroupWidths[i], view[i].shape[1] = K;
       view[i].data = file[i].data(), view[i].nbytes = file[i].size();
-      ld[i] = widths[i] + 3;
+      ld[i] = kGroupWidths[i] + 3;
       at[i] = floats;
       floats += R * ld[i];
     }
@@ -1529,19 +1543,13 @@ void test_blocks_round_group() {
       L.scratch = &in;
       f(L);
     };
-    auto bits = [&] {  // every run's rows, the columns past them too
-      CK(cudaGetLastError());
-      CK(cudaDeviceSynchronize());
-      std::vector<uint32_t> v(static_cast<size_t>(floats));
-      CK(cudaMemcpy(v.data(), dy, v.size() * 4, cudaMemcpyDeviceToHost));
-      return v;
-    };
+    auto bits = [&] { return device_words(dy, size_t(floats)); };  // every run's rows, the columns past them too
     std::vector<uint32_t> full;  // 6 runs of 3 inputs, 16 rows, a launch a run
     const int cases[][2] = {{6, 3}, {6, 1}, {4, 2}, {1, 1}};  // runs, inputs
     for (const auto& c : cases) {
       const int n = c[0], inputs = c[1];
       RoundGroupRun runs[kRuns];
-      for (int i = 0; i < n; ++i) runs[i] = RoundGroupRun{W[i], input_of[i] % inputs, dy + at[i], ld[i]};
+      for (int i = 0; i < n; ++i) runs[i] = RoundGroupRun{W[i], kGroupInputOf[i] % inputs, dy + at[i], ld[i]};
       auto fresh = [&](int rows) {  // the inputs staged, every output a NaN
         CK(cudaMemset(dy, 0xFF, size_t(floats) * 4));
         for (int g = 0; g < inputs; ++g)
@@ -1562,7 +1570,7 @@ void test_blocks_round_group() {
       Launch DL = TL;
       DL.opt = &defaults_opts;
       int columns = 0;
-      for (int i = 0; i < n; ++i) columns += widths[i];
+      for (int i = 0; i < n; ++i) columns += kGroupWidths[i];
       for (int rows : {16, 1, 2, 3, 4, 5, 8, 9}) {
         fresh(rows);
         for (int i = 0; i < n; ++i)
@@ -1655,16 +1663,16 @@ void test_blocks_round_group() {
       }
     }
     for (int i = 0; i < kRuns; ++i) {  // those bits against float64, each run's input rounded to 8 bits (linear_a8)
-      Vec want(size_t(R) * widths[i]), got(want.size());
-      ops::linear_a8(x[input_of[i]].data(), R, K, &view[i], widths[i], want.data());
+      Vec want(size_t(R) * kGroupWidths[i]), got(want.size());
+      ops::linear_a8(x[kGroupInputOf[i]].data(), R, K, &view[i], kGroupWidths[i], want.data());
       for (int r = 0; r < R; ++r)
-        for (int c = 0; c < widths[i]; ++c) {
+        for (int c = 0; c < kGroupWidths[i]; ++c) {
           float v;
           std::memcpy(&v, &full[size_t(at[i]) + size_t(r) * ld[i] + c], 4);
-          got[size_t(r) * widths[i] + c] = v;
+          got[size_t(r) * kGroupWidths[i] + c] = v;
         }
-      expect(tag + "run " + std::to_string(i) + " (" + std::to_string(widths[i]) + " columns, input " +
-                 std::to_string(input_of[i]) + "), 16 rows",
+      expect(tag + "run " + std::to_string(i) + " (" + std::to_string(kGroupWidths[i]) + " columns, input " +
+                 std::to_string(kGroupInputOf[i]) + "), 16 rows",
              got, want, 2e-5);
     }
     for (int i = 0; i < kRuns; ++i) {
@@ -1688,7 +1696,6 @@ void test_blocks_round_group_long_k() {
   seed("blocks round group long k");
   constexpr int kRuns = kRoundGroupRuns, kInputs = kRoundGroupInputs, R = 16;
   const int K = 32 * 256;
-  const int widths[kRuns] = {70, 5, 37, 9, 29, 12}, input_of[kRuns] = {0, 0, 1, 1, 2, 2};
   int optin = 0;
   CK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
   // A scratch of its own whose round stages the three inputs' 16 rows of K.
@@ -1707,10 +1714,10 @@ void test_blocks_round_group_long_k() {
     std::vector<uint8_t> file[kRuns];
     int at[kRuns], ld[kRuns], floats = 0;  // run i's rows: R of ld[i] floats from at[i], three columns past its own
     for (int i = 0; i < kRuns; ++i) {
-      file[i] = random_blocks(bt, size_t(widths[i]) * K / flyx_block_values(bt.dtype));
-      W[i] = up_blocks(bt.dtype, file[i], widths[i]);
+      file[i] = random_blocks(bt, size_t(kGroupWidths[i]) * K / flyx_block_values(bt.dtype));
+      W[i] = up_blocks(bt.dtype, file[i], kGroupWidths[i]);
       W[i].q8 = true;
-      ld[i] = widths[i] + 3;
+      ld[i] = kGroupWidths[i] + 3;
       at[i] = floats;
       floats += R * ld[i];
     }
@@ -1718,7 +1725,7 @@ void test_blocks_round_group_long_k() {
     for (int g = 0; g < kInputs; ++g) dx[g] = up(randv(size_t(R) * K));
     float* dy = dev<float>(size_t(floats));
     RoundGroupRun runs[kRuns];
-    for (int i = 0; i < kRuns; ++i) runs[i] = RoundGroupRun{W[i], input_of[i], dy + at[i], ld[i]};
+    for (int i = 0; i < kRuns; ++i) runs[i] = RoundGroupRun{W[i], kGroupInputOf[i], dy + at[i], ld[i]};
     auto on_input = [&](int g, int rows, auto&& f) {  // f on the scratch whose rows are input g's
       const Scratch in = group_input(sc, g, rows, K);
       Launch L = GL;
@@ -1730,13 +1737,7 @@ void test_blocks_round_group_long_k() {
       for (int g = 0; g < kInputs; ++g)
         on_input(g, rows, [&](const Launch& L) { blocks_stage(dx[g], K, K, rows, L, true); });
     };
-    auto bits = [&] {  // every run's rows, the columns past them too
-      CK(cudaGetLastError());
-      CK(cudaDeviceSynchronize());
-      std::vector<uint32_t> v(static_cast<size_t>(floats));
-      CK(cudaMemcpy(v.data(), dy, v.size() * 4, cudaMemcpyDeviceToHost));
-      return v;
-    };
+    auto bits = [&] { return device_words(dy, size_t(floats)); };  // every run's rows, the columns past them too
     bool same = true;
     int ran = 0;
     for (int rows : {16, 9}) {
@@ -1800,15 +1801,6 @@ void test_blocks_round_wide() {
     on.scratch = &part;
     f(on);
   };
-  auto staged = [&](int rows, int k) {  // the scratch's rows in 8 bits: integers, scales and sums
-    CK(cudaDeviceSynchronize());
-    Q8Rows r;
-    r.q.resize(size_t(rows) * k), r.d.resize(size_t(rows) * k / 32), r.sums.resize(size_t(rows) * k / 16);
-    CK(cudaMemcpy(r.q.data(), sc.q8, r.q.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(r.d.data(), sc.q8_scale, r.d.size() * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(r.sums.data(), sc.q8_sums, r.sums.size() * 4, cudaMemcpyDeviceToHost));
-    return r;
-  };
   int types = 0;
   for (const BlockType& bt : kBlockTypes) {
     ++types;
@@ -1834,19 +1826,15 @@ void test_blocks_round_wide() {
       }
     };
     auto bits = [&](int rows) {  // the rows and the row past them, the columns past N too
-      CK(cudaGetLastError());
-      CK(cudaDeviceSynchronize());
-      std::vector<uint32_t> v(size_t(rows + 1) * ld);
-      CK(cudaMemcpy(v.data(), dy, v.size() * 4, cudaMemcpyDeviceToHost));
-      return v;
+      return device_words(dy, size_t(rows + 1) * ld);
     };
     // The rows staged 16 at a time, then at once: the same integers, scales and sums.
     for (int r0 = 0; r0 < R; r0 += 16)
       from(L16, size_t(r0), K, [&](const Launch& on) { blocks_stage(dx + size_t(r0) * K, K, K, 16, on, true); });
-    const Q8Rows by16 = staged(R, K);
+    const Q8Rows by16 = q8_rows_of(sc, 0, R, K, true);
     CK(cudaMemset(sc.q8, 0, size_t(R) * K));
     blocks_stage(dx, K, K, R, LW, true);
-    const bool same_rows = staged(R, K) == by16;
+    const bool same_rows = q8_rows_of(sc, 0, R, K, true) == by16;
     std::printf("  %-4s %sa wide round's rows staged at once are the rows staged 16 at a time\n",
                 same_rows ? "ok" : "FAIL", tag.c_str());
     g_fail += !same_rows;
@@ -1883,29 +1871,23 @@ void test_blocks_round_wide() {
       expect(tag + std::to_string(kRoundWideRows) + " rows, inputs in 8 bits", got, want, 2e-5);
     }
     if (gemm_blocks_round_group_compiled(bt.dtype)) {  // a group's runs on three inputs' rows
-      const int widths[kRuns] = {70, 5, 37, 9, 29, 12}, input_of[kRuns] = {0, 0, 1, 1, 2, 2};
       BlockMat Wg[kRuns];
       int at[kRuns], lds[kRuns], floats = 0;
       for (int i = 0; i < kRuns; ++i) {
-        Wg[i] = up_blocks(bt.dtype, random_blocks(bt, size_t(widths[i]) * K / flyx_block_values(bt.dtype)), widths[i]);
+        Wg[i] = up_blocks(bt.dtype, random_blocks(bt, size_t(kGroupWidths[i]) * K / flyx_block_values(bt.dtype)),
+                          kGroupWidths[i]);
         Wg[i].q8 = true;
         // (runs 0, 3 and 4: their rows on 8 bytes with an even stride, a lane's two columns of a row in one store;
         // run 1 an odd stride, run 2 an odd start, run 5 both: a store a column)
         const bool even_ld = i != 1 && i != 5, even_at = i != 2 && i != 5;
-        lds[i] = widths[i] + 2 + (((widths[i] + 2) % 2 == 0) == even_ld ? 0 : 1);
+        lds[i] = kGroupWidths[i] + 2 + (((kGroupWidths[i] + 2) % 2 == 0) == even_ld ? 0 : 1);
         at[i] = floats + ((floats % 2 == 0) == even_at ? 0 : 1);
         floats = at[i] + (kGroupRows + 1) * lds[i];
       }
       float* dg = dev<float>(size_t(floats));
       float* dxg[kInputs];
       for (int g = 0; g < kInputs; ++g) dxg[g] = up(randv(size_t(kGroupRows) * K));
-      auto group_bits = [&] {
-        CK(cudaGetLastError());
-        CK(cudaDeviceSynchronize());
-        std::vector<uint32_t> v(static_cast<size_t>(floats));
-        CK(cudaMemcpy(v.data(), dg, v.size() * 4, cudaMemcpyDeviceToHost));
-        return v;
-      };
+      auto group_bits = [&] { return device_words(dg, size_t(floats)); };
       bool same_split = true, same_group = true;
       int ran_split = 0, one_launch = 0, counts = 0;
       const int cases[][2] = {{6, 3}, {4, 2}, {2, 1}};  // runs, inputs
@@ -1914,7 +1896,7 @@ void test_blocks_round_wide() {
           const int n = c[0], inputs = c[1];
           counts += rows <= kRoundWideRows;
           RoundGroupRun runs[kRuns];
-          for (int i = 0; i < n; ++i) runs[i] = RoundGroupRun{Wg[i], input_of[i] % inputs, dg + at[i], lds[i]};
+          for (int i = 0; i < n; ++i) runs[i] = RoundGroupRun{Wg[i], kGroupInputOf[i] % inputs, dg + at[i], lds[i]};
           // input g's rows staged after input g - 1's, 16 at a time
           for (int g = 0; g < inputs; ++g)
             for (int r0 = 0; r0 < rows; r0 += 16)
@@ -1979,13 +1961,7 @@ void test_blocks_round_wide() {
       Wl.q8 = true;
       float* dxl = up(randv(size_t(rows) * k_long));
       float* dyl = dev<float>(size_t(rows + 1) * ldl);
-      auto long_bits = [&] {
-        CK(cudaGetLastError());
-        CK(cudaDeviceSynchronize());
-        std::vector<uint32_t> v(size_t(rows + 1) * ldl);
-        CK(cudaMemcpy(v.data(), dyl, v.size() * 4, cudaMemcpyDeviceToHost));
-        return v;
-      };
+      auto long_bits = [&] { return device_words(dyl, size_t(rows + 1) * ldl); };
       blocks_stage(dxl, k_long, k_long, rows, LW, true);
       CK(cudaMemset(dyl, 0xFF, size_t(rows + 1) * ldl * 4));
       for (int r0 = 0; r0 < rows; r0 += 16)
