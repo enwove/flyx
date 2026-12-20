@@ -88,6 +88,16 @@ class GgufMeta {
     if (!has(key)) throw std::runtime_error("GGUF without " + prefix_ + key);
     return meta_.at(prefix_ + key);
   }
+  // An attention head's width: attention.key_length, else `hidden` / `n_heads` (a whole number of heads); V's as
+  // K's (attention.value_length where given).  `what` begins a refusal's message ("DFlash2 ", or "").
+  int head_dim(int hidden, int n_heads, std::string_view what) const {
+    if (!has("attention.key_length") && hidden % n_heads)
+      throw std::runtime_error(std::string(what) + "GGUF hidden size is not a whole number of heads");
+    const int k = count_or("attention.key_length", hidden / n_heads);
+    if (count_or("attention.value_length", k) != k)
+      throw std::runtime_error(std::string(what) + "GGUF attention key and value lengths differ");
+    return k;
+  }
 
   // What the dense decoders here do not implement: scaled rotary, sliding
   // windows, another activation, scaled embeddings or logits, experts.
@@ -106,6 +116,13 @@ class GgufMeta {
   std::string prefix_;
 };
 
+// The vocabulary of a GGUF model: its token_embd.weight matrix's rows.
+inline int gguf_embed_vocab(const ModelFile& file) {
+  const auto* embed = file.tensor("token_embd.weight");
+  if (!embed || embed->ndim != 2) throw std::runtime_error("GGUF without a token_embd.weight matrix");
+  return int(embed->shape[0]);
+}
+
 // Common dense-decoder metadata shared by Qwen3 and Qwen3.5 GGUF files.
 struct GgufDecoderBase {
   int hidden = 0, blocks = 0, vocab = 0, inter = 0, n_heads = 0, n_kv = 0, head_dim = 0, rot_dim = 0;
@@ -117,19 +134,13 @@ inline GgufDecoderBase read_gguf_decoder_base(const ModelFile& file, bool allow_
   const GgufMeta m(file);
   m.expect_plain_decoder();
   GgufDecoderBase f{};
-  const auto* embed = file.tensor("token_embd.weight");
-  if (!embed || embed->ndim != 2) throw std::runtime_error("GGUF without a token_embd.weight matrix");
-  f.vocab = int(embed->shape[0]);
+  f.vocab = gguf_embed_vocab(file);
   f.hidden = m.count("embedding_length");
   f.blocks = m.count("block_count");
   f.inter = m.count("feed_forward_length");
   f.n_heads = m.count("attention.head_count");
   f.n_kv = m.count("attention.head_count_kv");
-  if (!m.has("attention.key_length") && f.hidden % f.n_heads)
-    throw std::runtime_error("GGUF hidden size is not a whole number of heads");
-  f.head_dim = m.count_or("attention.key_length", f.hidden / f.n_heads);
-  if (m.count_or("attention.value_length", f.head_dim) != f.head_dim)
-    throw std::runtime_error("GGUF attention key and value lengths differ");
+  f.head_dim = m.head_dim(f.hidden, f.n_heads, "");
   f.rot_dim = m.count_or("rope.dimension_count", f.head_dim);
   if (!allow_partial_rotary && f.rot_dim != f.head_dim)
     throw std::runtime_error("GGUF rotary dimension is not the head's");

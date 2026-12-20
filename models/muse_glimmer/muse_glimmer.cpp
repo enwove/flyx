@@ -47,9 +47,7 @@ struct Config {
 Config read_gguf_config(const ModelFile& file) {
   const GgufMeta m(file);
   Config c;
-  const auto* embed = file.tensor("token_embd.weight");
-  if (!embed || embed->ndim != 2) throw std::runtime_error("GGUF without a token_embd.weight matrix");
-  c.vocab = int(embed->shape[0]);
+  c.vocab = gguf_embed_vocab(file);
   c.hidden = m.count("embedding_length");
   c.layers = m.count("block_count");
   c.n_heads = m.count("attention.head_count");

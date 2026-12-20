@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // What architectures share to build their descriptions, on tables made here (no file):
 //  * GGUF names (models/gguf.h): a Gated DeltaNet layer's tensors and an MTP layer's own, llama.cpp's; the MTP
-//    layer's block after the target's layers, a companion's under its prefix; null for a name neither has;
+//    layer's block after the target's layers, a companion's under its prefix; null for a name neither has; a head's
+//    width from attention.key_length or the hidden size, refused where neither gives a whole one or V's differs;
 //  * common::gdn_block: the tensors past the input norm in their fixed order and shapes, the output norm's offset 0
 //    and eps, then the state of the block's dimensions and head order, the flags the caller set kept; a missing
 //    tensor refused;
@@ -12,6 +13,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "core/modelfile/modelfile.h"
 #include "models/common/decoder_tree_model.h"
@@ -74,6 +77,25 @@ void gguf_names() {
   check(models::gguf_mtp_block(40, -1) == "blk.40.", "the MTP layer: the block after the target's 40");
   check(models::gguf_mtp_block(40, 2) == ModelFile::companion_name(2, "blk.40."),
         "in a companion, that block under the companion's prefix");
+
+  auto head_dim = [](nlohmann::json keys, int hidden, int heads) -> std::string {
+    nlohmann::json header = {{"source", {{"format", "gguf"}}}, {"arch", "x"}, {"gguf", nlohmann::json::object()}};
+    for (const auto& [k, v] : keys.items()) header["gguf"]["x." + k] = v;
+    try {
+      return std::to_string(models::GgufMeta(header).head_dim(hidden, heads, "DSpark "));
+    } catch (const std::exception& e) {
+      return e.what();
+    }
+  };
+  check(head_dim(nlohmann::json::object(), 512, 8) == "64", "no key_length: the hidden size over the heads");
+  check(head_dim({{"attention.key_length", 128}}, 512, 8) == "128" &&
+            head_dim({{"attention.key_length", 96}, {"attention.value_length", 96}}, 500, 8) == "96",
+        "key_length where given, whatever the hidden size; value_length equal to it");
+  check(head_dim(nlohmann::json::object(), 500, 8) == "DSpark GGUF hidden size is not a whole number of heads",
+        "no key_length and a hidden size of no whole number of heads refused, the caller's name first");
+  check(head_dim({{"attention.key_length", 128}, {"attention.value_length", 64}}, 512, 8) ==
+            "DSpark GGUF attention key and value lengths differ",
+        "V's width other than K's refused");
 }
 
 void gdn_block() {
