@@ -86,6 +86,57 @@ bool split_line_tokens(std::string_view line, std::string_view* tokens, size_t w
   }
   return got == want;
 }
+
+// A record file: `nb` bytes of `body` (snprintf's count into `cap` bytes) closed by "sum <hex>", the body's
+// fingerprint.  Empty when the body did not fit.
+std::string seal_record(const char* body, int nb, size_t cap) {
+  if (nb <= 0 || size_t(nb) >= cap) return {};
+  const std::string text(body, size_t(nb));
+  char sum[40];
+  const int ns = std::snprintf(sum, sizeof(sum), "sum %016llx\n",
+                               static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, text.data(),
+                                                                                 text.size())));
+  if (ns <= 0 || size_t(ns) >= sizeof(sum)) return {};
+  return text + std::string(sum, size_t(ns));
+}
+
+// A sealed record's N LF/CRLF-terminated lines (no trailing garbage), the sum checked: the first "<magic> <version>",
+// the second "key <key>".  False for any other text.
+template <size_t N>
+bool open_record(const std::string& text, std::string_view magic, unsigned version, uint64_t key,
+                 std::string_view (&lines)[N]) {
+  if (text.find('\0') != std::string::npos) return false;
+  const size_t at = text.rfind("sum ");
+  if (at == std::string::npos || (at > 0 && text[at - 1] != '\n')) return false;
+  const std::string_view body(text.data(), at);
+  std::string_view tail(text.data() + at, text.size() - at);
+  if (!tail.empty() && tail.back() == '\n') tail.remove_suffix(1);
+  if (!tail.empty() && tail.back() == '\r') tail.remove_suffix(1);
+  if (tail.size() <= 4 || tail.substr(0, 4) != "sum ") return false;
+  uint64_t sum = 0;
+  if (!parse_hex_u64(tail.substr(4), &sum) ||
+      sum != fingerprint_bytes(kFingerprintSeed, body.data(), body.size()))
+    return false;
+  size_t pos = 0, n_lines = 0;
+  while (pos < body.size()) {
+    const size_t nl = body.find('\n', pos);
+    if (nl == std::string_view::npos || n_lines >= N) return false;
+    std::string_view line = body.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    lines[n_lines++] = line;
+    pos = nl + 1;
+  }
+  if (n_lines != N) return false;
+  if (lines[0].size() <= magic.size() + 1 || lines[0].substr(0, magic.size()) != magic ||
+      lines[0][magic.size()] != ' ')
+    return false;
+  int file_version = 0;
+  if (!parse_strict_int(lines[0].substr(magic.size() + 1), &file_version) || file_version != int(version)) return false;
+  std::string_view tok[2];
+  uint64_t file_key = 0;
+  return split_line_tokens(lines[1], tok, 2) && tok[0] == "key" && parse_hex_u64(tok[1], &file_key) &&
+         file_key == key;
+}
 }  // namespace
 
 const char* expert_path_name(ExpertPath path) {
@@ -224,57 +275,15 @@ std::string encode_path_rates(uint64_t key, const PathRates& r) {
       "%s %u\nkey %016llx\nrates %.4f %.4f %d %d\nchoices %.4f %.4f %.4f %.4f\nflops %.4f %.4f\n",
       kMagic, kVersion, static_cast<unsigned long long>(key), r.link, r.link_mapped, r.cpu_threads, r.hybrid_threads,
       r.cpu_ggml, r.cpu_gpu, r.exact_vec, r.exact_q8, r.exact_vec_gflops, r.exact_q8_gflops);
-  if (nb <= 0 || size_t(nb) >= sizeof(body)) return {};
-  const std::string text(body, size_t(nb));
-  char sum[40];
-  const int ns = std::snprintf(sum, sizeof(sum), "sum %016llx\n",
-                               static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, text.data(),
-                                                                                 text.size())));
-  if (ns <= 0 || size_t(ns) >= sizeof(sum)) return {};
-  return text + std::string(sum, size_t(ns));
+  return seal_record(body, nb, sizeof(body));
 }
 
 bool decode_path_rates(const std::string& text, uint64_t key, PathRates* out) {
-  if (text.find('\0') != std::string::npos) return false;
-  const size_t at = text.rfind("sum ");
-  if (at == std::string::npos || (at > 0 && text[at - 1] != '\n')) return false;
-  const std::string_view body(text.data(), at);
-  std::string_view tail(text.data() + at, text.size() - at);
-  if (!tail.empty() && tail.back() == '\n') tail.remove_suffix(1);
-  if (!tail.empty() && tail.back() == '\r') tail.remove_suffix(1);
-  if (tail.size() <= 4 || tail.substr(0, 4) != "sum ") return false;
-  uint64_t sum = 0;
-  if (!parse_hex_u64(tail.substr(4), &sum) ||
-      sum != fingerprint_bytes(kFingerprintSeed, body.data(), body.size()))
-    return false;
-  // Split body into exactly 5 LF/CRLF-terminated lines (no trailing garbage).
+  // Lines 0 and 1: "flyx expert path rates <version>", "key <hex>"
   std::string_view lines[5];
-  size_t pos = 0, n_lines = 0;
-  while (pos < body.size()) {
-    const size_t nl = body.find('\n', pos);
-    if (nl == std::string_view::npos || n_lines >= 5) return false;
-    std::string_view line = body.substr(pos, nl - pos);
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    lines[n_lines++] = line;
-    pos = nl + 1;
-  }
-  if (n_lines != 5) return false;
+  if (!open_record(text, kMagic, kVersion, key, lines)) return false;
 
   std::string_view tok[5];
-  // Line 0: "flyx expert path rates <version>"
-  const std::string_view magic(kMagic);
-  if (lines[0].size() <= magic.size() + 1 || lines[0].substr(0, magic.size()) != magic ||
-      lines[0][magic.size()] != ' ')
-    return false;
-  int version = 0;
-  if (!parse_strict_int(lines[0].substr(magic.size() + 1), &version) || version != int(kVersion)) return false;
-
-  // Line 1: "key <hex>"
-  uint64_t file_key = 0;
-  if (!split_line_tokens(lines[1], tok, 2) || tok[0] != "key" || !parse_hex_u64(tok[1], &file_key) ||
-      file_key != key)
-    return false;
-
   PathRates r;
   // Line 2: "rates <link> <link_mapped> <cpu_threads> <hybrid_threads>"
   if (!split_line_tokens(lines[2], tok, 5) || tok[0] != "rates" || !parse_strict_double(tok[1], &r.link) ||
@@ -314,51 +323,13 @@ std::string encode_q4k_panel_rates(uint64_t key, const Q4KPanelRates& r) {
   char body[256];
   const int nb = std::snprintf(body, sizeof(body), "%s %u\nkey %016llx\nq4k %.4f %.4f\n", kQ4KMagic,
                                kQ4KCacheVersion, static_cast<unsigned long long>(key), r.bw_gbs, r.gflops);
-  if (nb <= 0 || size_t(nb) >= sizeof(body)) return {};
-  const std::string text(body, size_t(nb));
-  char sum[40];
-  const int ns = std::snprintf(sum, sizeof(sum), "sum %016llx\n",
-                               static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, text.data(),
-                                                                                 text.size())));
-  if (ns <= 0 || size_t(ns) >= sizeof(sum)) return {};
-  return text + std::string(sum, size_t(ns));
+  return seal_record(body, nb, sizeof(body));
 }
 
 bool decode_q4k_panel_rates(const std::string& text, uint64_t key, Q4KPanelRates* out) {
-  if (text.find('\0') != std::string::npos) return false;
-  const size_t at = text.rfind("sum ");
-  if (at == std::string::npos || (at > 0 && text[at - 1] != '\n')) return false;
-  const std::string_view body(text.data(), at);
-  std::string_view tail(text.data() + at, text.size() - at);
-  if (!tail.empty() && tail.back() == '\n') tail.remove_suffix(1);
-  if (!tail.empty() && tail.back() == '\r') tail.remove_suffix(1);
-  if (tail.size() <= 4 || tail.substr(0, 4) != "sum ") return false;
-  uint64_t sum = 0;
-  if (!parse_hex_u64(tail.substr(4), &sum) ||
-      sum != fingerprint_bytes(kFingerprintSeed, body.data(), body.size()))
-    return false;
   std::string_view lines[3];
-  size_t pos = 0, n_lines = 0;
-  while (pos < body.size()) {
-    const size_t nl = body.find('\n', pos);
-    if (nl == std::string_view::npos || n_lines >= 3) return false;
-    std::string_view line = body.substr(pos, nl - pos);
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    lines[n_lines++] = line;
-    pos = nl + 1;
-  }
-  if (n_lines != 3) return false;
-  const std::string_view magic(kQ4KMagic);
-  if (lines[0].size() <= magic.size() + 1 || lines[0].substr(0, magic.size()) != magic ||
-      lines[0][magic.size()] != ' ')
-    return false;
-  int version = 0;
-  if (!parse_strict_int(lines[0].substr(magic.size() + 1), &version) || version != int(kQ4KCacheVersion)) return false;
+  if (!open_record(text, kQ4KMagic, kQ4KCacheVersion, key, lines)) return false;
   std::string_view tok[5];
-  uint64_t file_key = 0;
-  if (!split_line_tokens(lines[1], tok, 2) || tok[0] != "key" || !parse_hex_u64(tok[1], &file_key) ||
-      file_key != key)
-    return false;
   Q4KPanelRates r;
   if (!split_line_tokens(lines[2], tok, 3) || tok[0] != "q4k" || !parse_strict_double(tok[1], &r.bw_gbs) ||
       !parse_strict_double(tok[2], &r.gflops))
