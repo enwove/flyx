@@ -946,13 +946,15 @@ value member_expression::execute_impl(context & ctx) const {
                     val = arr[index];
                 }
             } else { // value_string
-                auto str = object->as_string().str();
+                const jinja::string str = object->as_string();
+                const auto size = static_cast<int64_t>(str.length());
                 // flyx: from the end for a negative index, as for an array (upstream: undefined)
                 if (index < 0) {
-                    index += static_cast<int64_t>(str.size());
+                    index += size;
                 }
-                if (index >= 0 && index < static_cast<int64_t>(str.size())) {
-                    val = mk_val<value_string>(std::string(1, str[index]));
+                if (index >= 0 && index < size) {
+                    // flyx: a client's byte stays client text, as in a slice (upstream: template text)
+                    val = mk_val<value_string>(str.bytes_at({index}));
                 }
             }
 

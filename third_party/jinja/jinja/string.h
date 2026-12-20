@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>  // flyx: bytes_at's positions
 #include <optional>
 #include <string>
 #include <vector>
@@ -48,6 +49,11 @@ struct string {
     void mark_input_based_on(const string & other);
 
     string & append(const string & other);
+
+    // flyx: the bytes of str() at `positions` (each in range), each keeping the mark of the part it comes from, so a
+    // client's byte stays client text in a mixed string; an empty result is one empty part, marked as input where
+    // every part of this string is (upstream: no such function; an index gave template text)
+    string bytes_at(const std::vector<int64_t> & positions) const;
 
     // in-place transformations
 

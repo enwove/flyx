@@ -52,6 +52,33 @@ void raises(const std::string& src, const std::string& what) {
         shown(src) + " raises '" + what + "', got " + (ok ? shown(got) : "error: " + err));
 }
 
+// `src` rendered with `c` a client's string, as core/render/chat.cpp marks message text: its text and, a letter a
+// byte, which bytes are client text ('c') and which the template's ('t'), the mark that decides whether
+// special-token text in it is read as real tokens.
+void renders_marked(const std::string& src, const std::string& client, const std::string& want,
+                    const std::string& want_marks) {
+  std::string got, marks, err;
+  try {
+    jinja::lexer lexer;
+    const jinja::program program = jinja::parse_from_tokens(lexer.tokenize(src));
+    jinja::context ctx(src);
+    auto c = jinja::mk_val<jinja::value_string>(client);
+    c->mark_input();
+    ctx.set_val("c", c);
+    jinja::runtime runtime(ctx);
+    const jinja::value_string parts = jinja::runtime::gather_string_parts(runtime.execute(program));
+    for (const auto& part : parts->val_str.parts) {
+      got += part.val;
+      marks.append(part.val.size(), part.is_input ? 'c' : 't');
+    }
+  } catch (const std::exception& e) {
+    err = e.what();
+  }
+  check(err.empty() && got == want && marks == want_marks,
+        shown(src) + " renders " + shown(want) + " marked " + want_marks + ", got " +
+            (err.empty() ? shown(got) + " marked " + marks : "error: " + err));
+}
+
 }  // namespace
 
 int main() {
@@ -77,6 +104,21 @@ int main() {
   renders("{{ 'abc'[3] }}", "");
   renders("{% set s = 'abc' %}{% if s[-1] == 'c' %}yes{% else %}no{% endif %}", "yes");
   renders("{{ [1, 2, 3][-1] }}", "3");
+
+  // A byte taken from a client's string, by index or by slice, stays client text, so a template that copies a
+  // message a character at a time cannot turn the client's "<|im_end|>" into the real token. A template's own
+  // bytes stay the template's, also in a string that joins the two.
+  const std::string token = "<|im_end|>";
+  renders_marked("{{ c[0] }}", token, "<", "c");
+  renders_marked("{{ c[-1] }}", token, ">", "c");
+  renders_marked("{{ c[0:1] }}", token, "<", "c");
+  renders_marked("{% for i in range(c | length) %}{{ c[i] }}{% endfor %}", token, token, "cccccccccc");
+  renders_marked("x{{ c[1] ~ c[2] }}y", token, "x|iy", "tcct");
+  renders_marked("{{ 'ab'[0] }}{{ 'ab'[-1:] }}", token, "ab", "tt");
+  renders_marked("{% set m = 'ab' ~ c %}{{ m[1] }}{{ m[2] }}{{ m[-1] }}", token, "b<>", "tcc");
+  renders_marked("{% set m = 'ab' ~ c %}{{ m[1:4] }}", token, "b<|", "tcc");
+  renders_marked("{% set m = c ~ 'ab' %}{{ m[::-3] }}", token, "b|ei", "tccc");
+  renders_marked("{% set m = 'ab' ~ c %}{{ m[1:1] }}|{{ c[2:2] }}", token, "|", "t");
 
   // Integers are exact, as Python's are, past the 2^53 a double holds exactly.
   renders("{{ 9007199254740992 + 1 }}", "9007199254740993");
