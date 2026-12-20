@@ -855,11 +855,13 @@ struct RoutePassStage {
   bf16 x[kRoute256Rows][kRoute256BK];
   bf16 w[E_MAX][kRoute256BK];
 };
-// the logits' row stride: padded from E_MAX so the float2 stores of the accumulator scatter spread over banks
+// the logits' row stride: padded from E_MAX so the float2 stores of the accumulator scatter spread over banks (the
+// kernel's and the host's shared memory sizes both read it)
 template <int E_MAX>
-constexpr int route_pass_logit_ld() {
+__host__ __device__ constexpr int route_pass_logit_ld() {
   return E_MAX + 4;
 }
+// host only (std::max): the namespace's kRoute256SmemBytes / kRoute512SmemBytes
 template <int E_MAX>
 constexpr size_t route_pass_smem_bytes() {
   return std::max(sizeof(RoutePassStage<E_MAX>) * kRoute256Stages,
