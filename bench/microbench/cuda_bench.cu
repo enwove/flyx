@@ -1631,7 +1631,7 @@ void bench_fp4cfgs(int argc, char** argv) {
                 samples ? double(mhz_min) : 0.0, samples ? w_sum / samples : 0.0};
   };
   const double gb = double(qb + sb) / 1e3;
-  std::printf("%d x %d (%.1f MB, %d copies), GB/s by rows; span chunks nt warps unroll bn cw stages split\n", N, K,
+  std::printf("%d x %d (%.1f MB, %d copies), GB/s by rows; span chunks nt warps unroll bn cw stages split wa\n", N, K,
               (qb + sb) / 1e6, copies);
   for (int c = 0; c < kFp4ConfigCount; ++c) {
     const Fp4Config& f = kFp4Configs[c];
@@ -1643,8 +1643,8 @@ void bench_fp4cfgs(int argc, char** argv) {
       };
     };
     const auto keys = [&] {
-      std::printf("cfg %2d: %3d %2d %d %2d %d %3d %d %d %d |", c, f.span, f.chunks, f.nt, f.warps, f.unroll, f.bn,
-                  f.cw, f.stages, f.split);
+      std::printf("cfg %2d: %3d %2d %d %2d %d %3d %d %d %d %d |", c, f.span, f.chunks, f.nt, f.warps, f.unroll, f.bn,
+                  f.cw, f.stages, f.split, f.wa);
     };
     if (hold > 0) {
       for (int rows : rows_list) {

@@ -685,12 +685,17 @@ void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, c
 // (tile, warps, unroll) only the speed.  bn != 0: the wide-tile TMA kernel
 // (gemm_fp4_tma: bn weight rows a block, cw consumer warps, stages, split) where
 // the GPU and the call allow it, else k_gemm_skinny_fp4 with (nt, warps, unroll):
-// the same bits.
+// the same bits.  wa != 0 (nt even): 1..8 rows on k_gemm_skinny_fp4_wa, the
+// weights the MMA's A operand, where gemm_fp4_wa_takes says, else
+// k_gemm_skinny_fp4 with (nt, warps, unroll): the same bits.
 struct Fp4Config {
-  int span, chunks, nt, warps, unroll, bn, cw, stages, split;
+  int span, chunks, nt, warps, unroll, bn, cw, stages, split, wa;
 };
 extern const Fp4Config kFp4Configs[];
 extern const int kFp4ConfigCount;
+// Whether gemm_fp4_skinny_cfg runs configuration cfg on its weights-as-A kernel for `rows` (Fp4Config::wa, 1..8 rows,
+// on code compiled for sm_120 that holds it) rather than on its plain kernel: the same bits either way.
+bool gemm_fp4_wa_takes(int cfg, int rows);
 // Whether the current device runs gemm_fp4_tma's kernels (CC 12.0, sm_120a; false in builds without sm_120).
 bool gemm_fp4_tma_supported();
 // 1..16 rows of NVFP4 weights on the wide-tile TMA kernel of configuration c (c.bn != 0, c.span 128; K % 256 == 0;
