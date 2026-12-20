@@ -17,9 +17,14 @@
 // of 8 NA rows x 64 values, 128-byte swizzle; rows past the call's read as zeros) into a ring of STAGES full / empty
 // mbarriers (the warp-specialized ring of gemm_w4a4.cu's and gemm_q8_tma.cu's TMA kernels, docs/prior-art.md); its
 // first STAGES stages' weights before pdl_wait (no kernel writes them), every stage's rows after it.  CW
-// consumer warps take BN / CW weight rows each (one tile of 16).  A chunk's spans are added from zero in order, its
-// k16 steps in the plain kernel's order; then the chunks in order onto 0, the row scale, and y (k_gemm_skinny_fp4's
-// store: y + v * RS as one fma when it adds, which is how nvcc compiles that kernel's `*dst + v` after `v *= RS`).
+// consumer warps take BN / CW weight rows each: TILES = BN / CW / 16 MMA tiles of 16 (1, 2 or 4) against one read
+// of the rows' B fragments from shared memory a span.  Those reads are most of a warp's shared-memory traffic: at
+// 9..16 rows 8 of the 10 128-bit reads a lane makes a span for one tile (its weights' codes the other 2), so two
+// tiles take 12 such reads rather than 20 and four 16 rather than 40.  Each tile's accumulators take their MMAs in
+// the order one tile's do (a tile's products and sums are its own), so TILES changes no bit.  A chunk's spans are
+// added from zero in order, its k16 steps in the plain kernel's order; then the chunks in order onto 0, the row
+// scale, and y (k_gemm_skinny_fp4's store: y + v * RS as one fma when it adds, which is how nvcc compiles that
+// kernel's `*dst + v` after `v *= RS`).
 //
 // Persistent blocks (as many as are resident) walk units of (tile, chunk), tiles first.  whole: each block whole
 // tiles, its totals in registers.  split (Fp4Config::split, with the scratch's round_parts and round_count): each
@@ -107,13 +112,17 @@ struct Layout {
   static constexpr unsigned kTx = kCodes + kRows + kScales;
   static constexpr size_t kBytes = size_t(STAGES) * (kCodes + kRows + kScales) + 2 * STAGES * 8 + 1024;
   static_assert(kBytes <= 101376, "a block's shared memory on sm_120a");
+  static_assert(BN % 16 == 0 && BN <= 256, "a tile's weight rows: a TMA box's outer size, 256 at most");
 };
 
 template <int BN, int CW, int STAGES, int NA>
 __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_constant__ Params p) {
   using L = Layout<BN, NA, STAGES>;
-  constexpr int kRowsAWarp = BN / CW, kWords = kSpan / 32;  // a lane's fp4 words (8 values each) a span
-  static_assert(kRowsAWarp == 16, "a consumer warp's weight rows: one MMA tile of 16");
+  // A consumer warp's weight rows: kTiles MMA tiles of 16, side by side; a lane's fp4 words (8 values each) a span.
+  constexpr int kRowsAWarp = BN / CW, kTiles = kRowsAWarp / 16, kWords = kSpan / 32;
+  static_assert(BN % CW == 0 && (kTiles == 1 || kTiles == 2 || kTiles == 4) && kRowsAWarp == 16 * kTiles,
+                "a consumer warp's weight rows: 1, 2 or 4 MMA tiles of 16");
+  static_assert(kWords == 4, "a lane's codes a span: one 128-bit read a weight row");
   extern __shared__ unsigned char raw[];
   const unsigned base = (saddr(raw) + 1023u) & ~1023u;
   const unsigned codes0 = base, rows0 = base + STAGES * L::kCodes, scales0 = rows0 + STAGES * L::kRows;
@@ -185,34 +194,39 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
   }
   pdl_wait();  // y (adding onto it) and the scratch: kernels before wrote them
 
-  // Consumer warp w: the tile's weight rows 16 w .. 16 w + 15 (lane group g: rows g and g + 8) against NA tiles of 8
-  // rows (lane group g: row 8 a + g); lane t's K positions in a span are the plain kernel's, 32 t .. 32 t + 31.
-  const int g = lane >> 2, t = lane & 3, wrow = warp * kRowsAWarp + g;
-  float acc[NA][4], tot[NA][4];
+  // Consumer warp w: the block's weight rows from wrow0 = kRowsAWarp w, its MMA tile i the 16 from wrow0 + 16 i (lane
+  // group g: rows g and g + 8 of it) against NA tiles of 8 rows (lane group g: row 8 a + g); lane t's K positions in
+  // a span are the plain kernel's, 32 t .. 32 t + 31.
+  const int g = lane >> 2, t = lane & 3, wrow0 = warp * kRowsAWarp;
+  float acc[kTiles][NA][4], tot[kTiles][NA][4];
   int stage = 0;
   for (int u = u_lo; u < u_hi;) {
     const int tile = u / CH, c_a = u - tile * CH, c_b = min(CH, c_a + (u_hi - u));
     const int sp_a = c_a * spans / CH, sp_b = c_b * spans / CH;
     const bool direct = c_a == 0 && c_b == CH;  // the block has all the tile's chunks
-    const int col0 = tile * BN + warp * kRowsAWarp;
+    const int col0 = tile * BN + wrow0;  // the warp's first output column
 #pragma unroll
-    for (int a = 0; a < NA; ++a)
-#pragma unroll
-      for (int e = 0; e < 4; ++e) acc[a][e] = tot[a][e] = 0.f;
-    // A chunk's sums: onto the tile's totals (direct) or into parts.
-    auto fold = [&](int c) {
+    for (int i = 0; i < kTiles; ++i)
 #pragma unroll
       for (int a = 0; a < NA; ++a)
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          if (direct) {
-            tot[a][e] += acc[a][e];
-          } else {
-            const int r = 8 * a + 2 * t + (e & 1), col = col0 + g + 8 * (e >> 1);
-            if (r < p.rows && col < p.N) p.parts[(size_t(c) * p.rows + r) * p.N + col] = acc[a][e];
+        for (int e = 0; e < 4; ++e) acc[i][a][e] = tot[i][a][e] = 0.f;
+    // A chunk's sums: onto the tile's totals (direct) or into parts.
+    auto fold = [&](int c) {
+#pragma unroll
+      for (int i = 0; i < kTiles; ++i)
+#pragma unroll
+        for (int a = 0; a < NA; ++a)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            if (direct) {
+              tot[i][a][e] += acc[i][a][e];
+            } else {
+              const int r = 8 * a + 2 * t + (e & 1), col = col0 + 16 * i + g + 8 * (e >> 1);
+              if (r < p.rows && col < p.N) p.parts[(size_t(c) * p.rows + r) * p.N + col] = acc[i][a][e];
+            }
+            acc[i][a][e] = 0.f;
           }
-          acc[a][e] = 0.f;
-        }
     };
     int chunk = c_a, cend = (c_a + 1) * spans / CH;
     for (int sp0 = sp_a / kSpansAStage * kSpansAStage; sp0 < sp_b; sp0 += kSpansAStage, ++stage) {
@@ -229,7 +243,7 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
           ++chunk;
           cend = (chunk + 1) * spans / CH;
         }
-        // The lane's rows' values j 128 + 32 t + 8 q .. + 7 (row 8 a + g), its weight rows' codes and scales.
+        // The lane's rows' values j 128 + 32 t + 8 q .. + 7 (row 8 a + g): the B fragments of every tile of the warp.
         uint4 xv[NA][kWords];
 #pragma unroll
         for (int a = 0; a < NA; ++a)
@@ -238,29 +252,39 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
             const int v = j * kSpan + 32 * t + 8 * q;
             xv[a][q] = lds128(rb + (v >> 6) * L::kRowBox + (8 * a + g) * 128 + ((((v & 63) >> 3) ^ g) << 4));
           }
+        // Each tile's weight rows' codes and scales: rows w = wrow0 + 16 i + g and w + 8, both w & 7 == g (the
+        // swizzle's phase: wrow0 and 16 i are multiples of 8).
         const unsigned off = ((j * 4 + t) ^ g) << 4;
-        const uint4 q0 = lds128(cb + wrow * 128 + off), q1 = lds128(cb + (wrow + 8) * 128 + off);
-        const uint32_t c0[kWords] = {q0.x, q0.y, q0.z, q0.w}, c1[kWords] = {q1.x, q1.y, q1.z, q1.w};
-        const uint32_t s0 = lds16(sb + wrow * 16 + j * 8 + 2 * t), s1 = lds16(sb + (wrow + 8) * 16 + j * 8 + 2 * t);
+        uint32_t c0[kTiles][kWords], c1[kTiles][kWords], s0[kTiles], s1[kTiles];
 #pragma unroll
-        for (int q = 0; q < kWords; ++q) {
-          uint32_t w0[4], w1[4];
-          fp4x8_to_bf16(c0[q], w0);
-          fp4x8_to_bf16(c1[q], w1);
-          const __nv_bfloat162 k0 = e4m3_bf16x2((s0 >> (8 * (q >> 1))) & 0xFF);  // one scale per 16 values
-          const __nv_bfloat162 k1 = e4m3_bf16x2((s1 >> (8 * (q >> 1))) & 0xFF);
+        for (int i = 0; i < kTiles; ++i) {
+          const int w = wrow0 + 16 * i + g;
+          const uint4 q0 = lds128(cb + w * 128 + off), q1 = lds128(cb + (w + 8) * 128 + off);
+          c0[i][0] = q0.x, c0[i][1] = q0.y, c0[i][2] = q0.z, c0[i][3] = q0.w;
+          c1[i][0] = q1.x, c1[i][1] = q1.y, c1[i][2] = q1.z, c1[i][3] = q1.w;
+          s0[i] = lds16(sb + w * 16 + j * 8 + 2 * t), s1[i] = lds16(sb + (w + 8) * 16 + j * 8 + 2 * t);
+        }
 #pragma unroll
-          for (int e = 0; e < 4; ++e) w0[e] = bf16x2_mul(w0[e], k0), w1[e] = bf16x2_mul(w1[e], k1);
+        for (int q = 0; q < kWords; ++q)
 #pragma unroll
-          for (int h = 0; h < 2; ++h) {  // the k16 step 2 q + h: values 4 (2 q + h) + {0, 1} and + {2, 3}
-            const uint32_t A[4] = {w0[2 * h], w1[2 * h], w0[2 * h + 1], w1[2 * h + 1]};
+          for (int i = 0; i < kTiles; ++i) {
+            uint32_t w0[4], w1[4];
+            fp4x8_to_bf16(c0[i][q], w0);
+            fp4x8_to_bf16(c1[i][q], w1);
+            const __nv_bfloat162 k0 = e4m3_bf16x2((s0[i] >> (8 * (q >> 1))) & 0xFF);  // one scale per 16 values
+            const __nv_bfloat162 k1 = e4m3_bf16x2((s1[i] >> (8 * (q >> 1))) & 0xFF);
 #pragma unroll
-            for (int a = 0; a < NA; ++a) {
-              const uint32_t B[2] = {h ? xv[a][q].z : xv[a][q].x, h ? xv[a][q].w : xv[a][q].y};
-              mma_bf16(acc[a], A, B);
+            for (int e = 0; e < 4; ++e) w0[e] = bf16x2_mul(w0[e], k0), w1[e] = bf16x2_mul(w1[e], k1);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {  // the k16 step 2 q + h: values 4 (2 q + h) + {0, 1} and + {2, 3}
+              const uint32_t A[4] = {w0[2 * h], w1[2 * h], w0[2 * h + 1], w1[2 * h + 1]};
+#pragma unroll
+              for (int a = 0; a < NA; ++a) {
+                const uint32_t B[2] = {h ? xv[a][q].z : xv[a][q].x, h ? xv[a][q].w : xv[a][q].y};
+                mma_bf16(acc[i][a], A, B);  // tile i's k16 steps in one tile's order, whatever the other tiles'
+              }
             }
           }
-        }
       }
       // This warp's reads of the stage are done: they come before the next TMA's writes into it.
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -271,21 +295,24 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
       fold(chunk);
       ++chunk;
     }
-    // D's element e: row 8 a + 2 t + (e & 1), weight row g + 8 (e >> 1) of the warp's 16.
+    // Tile i's D element e: row 8 a + 2 t + (e & 1), weight row 16 i + g + 8 (e >> 1) of the warp's.
     if (direct) {
 #pragma unroll
-      for (int a = 0; a < NA; ++a)
+      for (int i = 0; i < kTiles; ++i)
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          const int r = 8 * a + 2 * t + (e & 1), col = col0 + g + 8 * (e >> 1);
-          if (r < p.rows && col < p.N) {
-            float* dst = p.y + size_t(r) * p.ldy + col;
-            const float v = tot[a][e], k = p.rs[col];
-            *dst = p.accumulate ? __fmaf_rn(v, k, *dst) : __fmul_rn(v, k);
+        for (int a = 0; a < NA; ++a)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int r = 8 * a + 2 * t + (e & 1), col = col0 + 16 * i + g + 8 * (e >> 1);
+            if (r < p.rows && col < p.N) {
+              float* dst = p.y + size_t(r) * p.ldy + col;
+              const float v = tot[i][a][e], k = p.rs[col];
+              *dst = p.accumulate ? __fmaf_rn(v, k, *dst) : __fmul_rn(v, k);
+            }
           }
-        }
     } else {
-      // The warp whose chunks bring the tile's count to CH adds every chunk's sums in order.
+      // The warp whose chunks bring the tile's count to CH adds every chunk's sums in order (its kTiles tiles: one
+      // count a warp, as their chunks are always the same).
       __threadfence();
       __syncwarp();
       int last = 0;
@@ -299,18 +326,20 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
       if (last) {
         __threadfence();
 #pragma unroll
-        for (int a = 0; a < NA; ++a)
+        for (int i = 0; i < kTiles; ++i)
 #pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            const int r = 8 * a + 2 * t + (e & 1), col = col0 + g + 8 * (e >> 1);
-            if (r < p.rows && col < p.N) {
-              float v = 0.f;
-              for (int c = 0; c < CH; ++c) v += __ldcg(p.parts + (size_t(c) * p.rows + r) * p.N + col);
-              float* dst = p.y + size_t(r) * p.ldy + col;
-              const float k = p.rs[col];
-              *dst = p.accumulate ? __fmaf_rn(v, k, *dst) : __fmul_rn(v, k);
+          for (int a = 0; a < NA; ++a)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              const int r = 8 * a + 2 * t + (e & 1), col = col0 + 16 * i + g + 8 * (e >> 1);
+              if (r < p.rows && col < p.N) {
+                float v = 0.f;
+                for (int c = 0; c < CH; ++c) v += __ldcg(p.parts + (size_t(c) * p.rows + r) * p.N + col);
+                float* dst = p.y + size_t(r) * p.ldy + col;
+                const float k = p.rs[col];
+                *dst = p.accumulate ? __fmaf_rn(v, k, *dst) : __fmul_rn(v, k);
+              }
             }
-          }
       }
     }
     u += c_b - c_a;
@@ -349,9 +378,13 @@ bool map_2d(TmaMap* m, CUtensorMapDataType type, const void* base, uint64_t inne
   return true;
 }
 
-// The instances: (BN, CW, STAGES) a wide tile (128 weight rows, 8 consumer warps, 3 stages) and a narrow one (64, 4,
-// 4), each for 1..8 rows (NA 1) and 9..16 (NA 2).  gen_gemm_tables.py's FP4_TMA lists the same.
-#define FLYX_FP4_TMA_INSTANCES(X) X(128, 8, 3) X(64, 4, 4)
+// The instances (BN, CW, STAGES), each for 1..8 rows (NA 1) and 9..16 (NA 2): one MMA tile a consumer warp on a wide
+// tile (128 weight rows, 8 consumer warps, 3 stages) and a narrow one (64, 4, 4); two tiles a warp on the wide tile
+// (128, 4, 3) and on one of 256 rows (256, 8, 2), four on that one (256, 4, 2): fewer reads of the rows from shared
+// memory a weight byte, the same bits.  Shared memory a block (Layout::kBytes, NA 1 / NA 2): 68656 / 80944 bytes
+// for (128, *, 3), 54336 / 70720 for (64, 4, 4), 82976 / 91168 for (256, *, 2).  gen_gemm_tables.py's FP4_TMA lists
+// the same (gen_gemm_tables_test checks it).
+#define FLYX_FP4_TMA_INSTANCES(X) X(128, 8, 3) X(64, 4, 4) X(128, 4, 3) X(256, 8, 2) X(256, 4, 2)
 
 template <int BN, int CW, int STAGES, int NA>
 constexpr auto kKernel = k_gemm_fp4_tma<BN, CW, STAGES, NA>;

@@ -219,14 +219,15 @@ BF16_BOX = {"n_min": 0, "n_max": INF, "k_min": 0, "k_max": INF}
 MT_KEYS = ("nt", "chunks", "unroll", "parts")
 FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll", "bn", "cw", "stages", "split")
 # An NVFP4 configuration's wide-tile TMA kernel (gemm_decode_nvfp4_tma.cu, sm_120a): weight rows a block (bn, 0: none),
-# consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; split 1: blocks
-# share tiles' chunks through the round scratch.  Left out: none (the plain kernel).  The plain kernel's nt, warps
-# and unroll serve where the TMA kernel cannot run (other GPUs, K % 256 != 0): the same bits either way.
+# consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; bn / cw weight rows
+# a consumer warp (1, 2 or 4 MMA tiles of 16 that share its reads of the rows; the same bits); split 1: blocks share
+# tiles' chunks through the round scratch.  Left out: none (the plain kernel).  The plain kernel's nt, warps and
+# unroll serve where the TMA kernel cannot run (other GPUs, K % 256 != 0): the same bits either way.
 FP4_DEFAULTS = {"bn": 0, "cw": 0, "stages": 0, "split": 0}
 # The bits of a family's kReach* mask where it is not 32 (unsigned): the NVFP4 configurations' (kReachFp4Skinny,
 # unsigned long long), whose TMA tiles over three K partitions outgrew 32.
 REACH_BITS = {"fp4": 64}
-FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4)}
+FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4), (128, 4, 3), (256, 8, 2), (256, 4, 2)}
 BLOCKS_KEYS = ("nt", "nw", "kw")
 Q8_KEYS = ("bn", "qk", "bm")
 ROUND_KEYS = ("rows", "columns", "ahead", "warps", "staged", "parts")
