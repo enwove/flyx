@@ -120,10 +120,10 @@ namespace flyx::bench {
 Scratch g_bench_scratch;
 KernelOptions g_bench_opts;
 
-namespace {
-void* g_bench_scratch_mem = nullptr;
-ScratchShape g_bench_scratch_shape;  // what g_bench_scratch is laid out for (none before the first reserve)
-}  // namespace
+// static, not an unnamed namespace: nvcc refuses a second unnamed namespace at file scope below (one inside
+// flyx::bench and one outside make _NV_ANON_NAMESPACE ambiguous).
+static void* g_bench_scratch_mem = nullptr;
+static ScratchShape g_bench_scratch_shape;  // what g_bench_scratch is laid out for (none before the first reserve)
 
 bool bench_scratch_reserve(int rows, int K) {
   const ScratchShape asked{rows, K};
