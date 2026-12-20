@@ -741,6 +741,93 @@ void prefill_arena_reaches_the_head() {
   case_of(50 * u, {}, "an arena past the whole decode pool", true, 100 * u);
 }
 
+// A prefill's plan is weighed against its decode plan's layout, the head and then the layers from the highest down,
+// whose layers right above the head it gives up for its arena.  The slide that makes room for what the arena displaces
+// moves the lowest layers while they lie under the span it and the layers already moved need, which with layers of one
+// size is every one of them; the layout within the hard ceiling that moves the fewest leaves the others in place.  Both
+// decode layouts below are ones a server binds.
+namespace slide {
+
+constexpr uint64_t u = kMiB;
+
+struct Pool {
+  ResourceManifest m;
+  int head = -1;
+  std::vector<int> layer;  // L0 to L14, 4 units each; the head 11 units
+};
+
+Pool make() {
+  Pool p;
+  p.head = add(p.m, "head", ObjectKind::head_weights, OwnerKind::model, 0, 11 * u);
+  for (int l = 0; l < 15; ++l)
+    p.layer.push_back(add(p.m, "L" + std::to_string(l), ObjectKind::dense_weights, OwnerKind::layer, l, 4 * u));
+  return p;
+}
+
+PoolLayoutRequest holding(const Pool& p, int lo, int hi) {  // the head and L<lo> to L<hi>
+  PoolLayoutRequest r;
+  r.objects.push_back(p.head);
+  for (int l = lo; l <= hi; ++l) r.objects.push_back(p.layer[size_t(l)]);
+  return r;
+}
+
+uint64_t off(const PoolLayout& l, int id) { return l.find(id) ? l.find(id)->offset : ~0ull; }
+
+int stayed(const Pool& p, const PoolLayout& dec, const PoolLayout& got, int lo, int hi) {
+  int n = 0;
+  for (int l = lo; l <= hi; ++l) n += off(got, p.layer[size_t(l)]) == off(dec, p.layer[size_t(l)]) ? 1 : 0;
+  return n;
+}
+
+}  // namespace slide
+
+// The decode plan bound at load was solved for less room than a request's, so the request's plan keeps a layer that
+// layout lacks.  The head takes the bottom the given-up layers free; the missing layer finds 3 units left there and 3
+// under the soft ceiling, and goes past the decode end.
+void prefill_places_a_layer_the_decode_layout_lacks() {
+  using namespace slide;
+  const Pool p = make();
+  const PoolLayout dec = plan::build_pool_layout(p.m, holding(p, 1, 14));
+  check(dec.valid && off(dec, p.head) == 0 && off(dec, p.layer[14]) == 11 * u && off(dec, p.layer[1]) == 63 * u &&
+            dec.end_bytes == 67 * u,
+        "the decode pool holds the head, then L14 down to L1");
+
+  // The plan keeps L11 to L0 and gives up L14 to L12; its 9-unit arena displaces the head.
+  const PoolLayoutRequest pre = holding(p, 0, 11);
+  const uint64_t arena = 9 * u, soft = 70 * u, hard = 72 * u;
+  const PoolLayout got = plan::build_prefill_resident_slots(p.m, pre, arena, &dec, soft, hard);
+  check(got.valid && validate_pool_layout(p.m, got).empty() && got.slots.size() == pre.objects.size() &&
+            got.end_bytes <= hard,
+        "the prefill layout holds the head and the 12 layers within the hard ceiling");
+  const int n = stayed(p, dec, got, 1, 11);
+  check(n == 11 && off(got, p.head) == arena && off(got, p.layer[0]) == dec.end_bytes,
+        "the head takes the bottom, L0 goes past the decode end and L11 to L1 stay (" + std::to_string(n) + " stayed)");
+}
+
+// An update keeps each layer where it was and puts the layer it adds where the one it drops was: the layout bound at
+// load held L13 to L0, the plan L14 to L1, and L14 took L0's slot at the top.  Of the layers the next prefill gives up
+// (L14 to L12) two lie above the head, which then finds 10 units at the bottom; moving L11 into L14's slot leaves the
+// other ten in place.
+void prefill_moves_one_layer_where_an_update_left_the_bottom_short() {
+  using namespace slide;
+  const Pool p = make();
+  const PoolLayout loaded = plan::build_pool_layout(p.m, holding(p, 0, 13));
+  const PoolLayout dec = plan::update_pool_layout(p.m, holding(p, 1, 14), &loaded, loaded.end_bytes);
+  check(dec.valid && off(dec, p.head) == 0 && off(dec, p.layer[13]) == 11 * u && off(dec, p.layer[1]) == 59 * u &&
+            off(dec, p.layer[14]) == 63 * u && dec.end_bytes == 67 * u,
+        "the update keeps the head and L13 to L1 in place and puts L14 where L0 was");
+
+  const PoolLayoutRequest pre = holding(p, 1, 11);
+  const uint64_t arena = 9 * u, soft = 68 * u, hard = 72 * u;
+  const PoolLayout got = plan::build_prefill_resident_slots(p.m, pre, arena, &dec, soft, hard);
+  check(got.valid && validate_pool_layout(p.m, got).empty() && got.slots.size() == pre.objects.size() &&
+            got.end_bytes <= hard,
+        "the prefill layout holds the head and the 11 layers within the hard ceiling");
+  const int n = stayed(p, dec, got, 1, 10);
+  check(n == 10 && off(got, p.head) == arena && off(got, p.layer[11]) == off(dec, p.layer[14]),
+        "the head takes the bottom, L11 moves into L14's slot and L10 to L1 stay (" + std::to_string(n) + " stayed)");
+}
+
 // The room past the packed bytes: one of each routed layer's largest experts, each at the slot alignment.
 void fragment_room() {
   check(plan::decode_pool_fragment_bytes({}) == 0, "a model without routed layers gets no room past its pool");
@@ -754,6 +841,8 @@ int main() {
   fragment_room();
   prefill_keeps_prefix_past_hard_ceiling();
   prefill_arena_reaches_the_head();
+  prefill_places_a_layer_the_decode_layout_lacks();
+  prefill_moves_one_layer_where_an_update_left_the_bottom_short();
   heat_orders_experts();
   refusals();
   dual_copy_watermark();

@@ -95,7 +95,8 @@ PoolLayout update_pool_layout(const interfaces::ResourceManifest& manifest, cons
 // slide into interior gaps inside [floor, ceiling_bytes) so prefill stays within the existing pool without a full
 // repack. When `hard_ceiling_bytes > 0` and the layout still exceeds it, the layout within it that leaves the most
 // decode bytes in place of: the longest prefix of the in-place weights kept with the rest packed above it from
-// `floor`; the shortest prefix of them moved into the gaps the rest leaves; a full dense pack from `floor`.
+// `floor`; the shortest prefix of them moved into the gaps the rest leaves; a full dense pack from `floor`.  A slide
+// that moved most of the in-place weights' bytes gives way to the first two where they leave more in place.
 PoolLayout build_prefill_resident_slots(const interfaces::ResourceManifest& manifest, const PoolLayoutRequest& request,
                                         uint64_t arena_bytes, const PoolLayout* decode_layout = nullptr,
                                         uint64_t ceiling_bytes = 0, uint64_t hard_ceiling_bytes = 0);
