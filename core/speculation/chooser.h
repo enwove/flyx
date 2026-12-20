@@ -193,9 +193,10 @@ class RoundChooser {
   // ms: what the round took where the clock tells it (the session's rounds alone on the device:
   // RoundCosts::observe's), else 0.  costs_learned: that time taught the
   // engine's costs (configure's `costs`) the round's plan (RoundChoice::measures_fixed_cost), so Priced need not.
+  // trunk: a tree's drafts that were its trunk (tree_chain_rows; -1: the round's trunks[i]).
   void result(const RoundChoice& round, bool emitted, int accepted, const std::vector<int32_t>& tokens, int in_flight,
               bool learn, int trunk_accepted = 0, int actual_width = -1, const float* draft_prob = nullptr,
-              const float* draft_margin = nullptr, double ms = 0, bool costs_learned = false);
+              const float* draft_margin = nullptr, double ms = 0, bool costs_learned = false, int trunk = -1);
 
   // The sequence was cut back to n tokens (a rollback, a new prompt).
   void cut(size_t n) { lookup_.cut(n); }
@@ -212,7 +213,7 @@ class RoundChooser {
   void trace_choice(const RoundChoice& choice, int context, int in_flight) const;
   void trace_result(const RoundChoice& choice, bool emitted, int accepted, size_t context, int in_flight,
                     bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
-                    const float* draft_margin, double ms) const;
+                    const float* draft_margin, double ms, int trunk) const;
 
   // Whether a round may be looked up at this context: lookup is on and not
   // resting, and the controller would not run a drafter that keeps a state.

@@ -1624,7 +1624,8 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       else draft_context(ps, std::get<DFlashBlock>(*b));
       break;
     case FLYX_NODE_ACCEPT: {
-      const bool conf = ps.p->has_draft && !ps.p->tree && ps.draft_conf;
+      // A drafted round's confidences (a selector tree's: its drafts' edge probabilities, TreeCalibration's to learn).
+      const bool conf = ps.p->has_draft && (!ps.p->tree || ps.p->selector_tree) && ps.draft_conf;
       const float* dp = conf ? s->draft_prob : nullptr;
       const float* dm = conf ? s->draft_margin : nullptr;
       const int w = ps.width();
@@ -1919,6 +1920,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       if (eagle && prog->width < FLYX_MAX_ROWS - 1)
         return fail("lower: EAGLE-4 drafts trees of " + std::to_string(FLYX_MAX_ROWS - 1) + " drafts");
       p->tree = p->drafted_tree = p->has_draft = true;
+      p->selector_tree = f != nullptr;
       most = FLYX_MAX_ROWS - 1;
     } else if (n.kind == FLYX_NODE_DRAFT) {
       if (n.arg1 != 0) return fail("lower: unknown draft node option " + std::to_string(n.arg1));

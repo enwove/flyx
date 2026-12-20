@@ -52,7 +52,8 @@ struct DrafterInfo {
 };
 constexpr DrafterInfo kDrafters[] = {
     {Drafter::kMtp, interfaces::DrafterMode::kMtp, "MTP", {.sequential = true, .stop = FLYX_STOP_STEP}},
-    {Drafter::kDFlash2, interfaces::DrafterMode::kDFlash2, "DFlash2", {.block = true, .stop = FLYX_STOP_BLOCK}},
+    {Drafter::kDFlash2, interfaces::DrafterMode::kDFlash2, "DFlash2",
+     {.block = true, .trees_by_default = true, .stop = FLYX_STOP_BLOCK}},
     {Drafter::kDFlash, interfaces::DrafterMode::kDFlash, "DFlash", {.block = true, .stop = FLYX_STOP_BLOCK}},
     {Drafter::kDSpark, interfaces::DrafterMode::kDSpark, "DSpark",
      {.block = true, .trees_by_default = true, .stop = FLYX_STOP_STEP_EARLIER}},

@@ -101,12 +101,21 @@ class RoundCostModel {
 // acceptance, prose, never probes), the drafter's next wider chain drafts once in its place (a forced round: a fixed
 // width), at most once every kWiderProbe rounds while its cost stays untaught.  A width never changes the output.
 //
-// A drafter's tree (FLYX_DRAFT_TREE) is its chain of `trunk` drafts and
-// branches.  Where its trunk stops (k of its drafts accepted, at the chain's
-// acceptance by position, which its rounds teach as much as the chain's: the
-// trunk is the chain) its branches add (B + sum_k) / (1 + n_k), the tokens its
-// rounds of that k gave beyond their trunk's, so its tokens are the sum over k
-// of P(the trunk accepts k) (1 + k + that): branches matter most where the trunk
+// A drafter's tree (FLYX_DRAFT_TREE) is its chain of a trunk's drafts and
+// branches: a trunk of trunks[i] drafts every round (EAGLE-4's), or as many as
+// the round's best-first order took down the chain (a calibrated tree's,
+// ops/draft/ref.h best_first_tree: at most trunks[i], each round's own L, which
+// observe() is told).  The trunk reaches past its k-th draft (L > k) with the
+// chance c_k = (1 + reached_k) / (1 + rounds_k) over the tree's rounds whose
+// trunk accepted k drafts or more (1 before any: a trunk of trunks[i]), so the
+// trunk accepts draft k, after its first k, with c_k a_k (a_k the chain's
+// acceptance by position, which a tree's rounds teach as much as a chain's at
+// the drafts of their trunk: the trunk is the chain; a calibrated tree's trunk
+// is longer where the drafter is surer, as an adaptive chain's stop is later).
+// Where its trunk stops (k of its drafts accepted) its branches add
+// (B + sum_k) / (1 + n_k), the tokens its rounds of that k gave beyond their
+// trunk's, so its tokens are the sum over k of P(the trunk accepts k)
+// (1 + k + that): branches matter most where the trunk
 // fails early, which one mean beside the chain's tokens leaves out (EAGLE-4's
 // trees of 15 on chat prompts: where its chain's first drafts failed, the
 // anchor's four children still gave a token most of the time, and one mean had
@@ -116,7 +125,8 @@ class RoundCostModel {
 // kGuessRounds rounds: a reply starts from what the replies before it learned;
 // kBonusPrior is what DFlash2's first two branches add on Qwen3.8-27B, 0.3 to
 // 0.46, EAGLE-4's add about a token).  The sums and counts are kept kBonusKeep
-// a tree round (the gain is a few tenths of a token and noisy: some 30 rounds),
+// a tree round (the gain is a few tenths of a token and noisy: some 30 rounds;
+// c_k's counts too),
 // and a tree its drafter has not drafted for kTreeProbe of its rounds drafts
 // the next one (the one idle longest), so what its branches add stays known
 // at a few percent of a round's cost where it loses.  So a tree wins its rounds
@@ -160,8 +170,8 @@ class SpecController {
   // (choose()'s, or one of several sessions' rounds scheduled together: core/speculation/batch_schedule.h).
   void commit(size_t round, int context = 0);
   // Round i's result: its drafts accepted, and for a tree those its trunk accepted (the common start of its accepted
-  // tokens and its first trunks[i] drafts).
-  void observe(size_t round, int accepted, int trunk_accepted = 0);
+  // tokens and its trunk's drafts) and its trunk's drafts (tree_chain_rows: at most trunks[i]; -1: trunks[i]).
+  void observe(size_t round, int accepted, int trunk_accepted = 0, int trunk = -1);
   // Tokens a round of `width` drafts of `drafter` is expected to give (1 with no drafter): by the moving average,
   // or by the drafter estimate; its drafts from position `hopeful_from` on by whichever of the two says more.
   double expected_tokens(int drafter, int width, bool drafter_estimate = false, int hopeful_from = kPositions) const;
@@ -207,6 +217,13 @@ class SpecController {
   std::vector<double> bonus_sum_, bonus_n_;  // per round (trees): tokens beyond the trunk, counted
   // per round (trees), by the trunk's accepted drafts k: the tokens beyond them, counted (kBonusKeep a round of that k)
   std::vector<std::array<double, kPositions + 1>> bonus_at_sum_, bonus_at_n_;
+  // per round (trees), by k: of its rounds whose trunk accepted k drafts or more, those whose trunk reached past its
+  // k-th draft, counted (kBonusKeep a round of that k or more)
+  std::vector<std::array<double, kPositions + 1>> reach_sum_, reach_n_;
+  // The chance tree round i's trunk reaches past its k-th draft (c_k): 1 before any of its rounds.
+  double reach(size_t i, int k) const {
+    return (1 + reach_sum_[i][size_t(k)]) / (1 + reach_n_[i][size_t(k)]);
+  }
   SharedTokens* shared_ = nullptr;             // the engine's sessions' trees' branches
   std::unique_ptr<SharedTokens> own_;          // ... when the caller gives none
   std::vector<int> tree_idle_;               // per round (trees): its drafter's rounds since it last drafted

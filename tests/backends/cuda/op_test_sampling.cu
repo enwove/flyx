@@ -619,13 +619,26 @@ void test_sample() {
   }
 }
 
-// A block that reaches past the tree (DFlash2's of 16 rows: trees of 9, 11 and 15 over as many positions, the rows its
-// head runs): selector_tree against ops::best_first_tree, greedy and sampled (ops::CoupledChild), and the TreeRows the
-// round reads.  Its trunk is the walk's first ops::tree_trunk drafts (7, selector_walk's chain; sampled, its coupled
-// chain); past it the tree branches where the scores are uncertain, and best first extends the walk's chain to the last
-// position where they are confident; no draft continues a node at the last position.
-void test_selector_tree_trunk() {
-  seed("selector tree trunk");
+// A tree's rows start with the walk's chain as far as the tree reaches down it (ops/draft/ref.h best_first_tree: chain
+// first): the leading rows that continue the row before them, at least one, are the walk's first drafts.
+template <class Walk>
+bool chain_first_rows(const std::vector<int32_t>& drafts, const std::vector<int32_t>& parents, const Walk& walk) {
+  size_t lead = 0;
+  while (lead < parents.size() && parents[lead] == int32_t(lead) - 1) ++lead;
+  bool same = lead >= 1;
+  for (size_t i = 0; same && i < lead && i < walk.size(); ++i) same = drafts[i] == int32_t(walk[i]);
+  return same;
+}
+
+// A drafter's calibrated tree (DFlash2's blocks of 8 rows, DSpark's of 7: 7 positions; of 16 rows: 15): selector_tree
+// against ops::best_first_tree, greedy and sampled, with no calibration (the identity) and a per-depth one (slopes and
+// biases unlike every depth's, one slope past the clamp): the same drafts and tree (TreeRows' paths name each row's
+// parent), each draft's edge probability as the reference's (inverted from its edge on the device: a few float ulps),
+// margins 0, the rows chain first (the leading rows that continue the row before them are selector_walk's chain, and no
+// later row continues the chain's last); confident scores draft the walk's chain as far as the tree reaches, uncertain
+// ones branch; no draft continues a node at the last position.
+void test_selector_tree_calibrated() {
+  seed("selector tree calibrated");
   const int k = 16, rank = 32, Vt = 8192, positions = FLYX_MAX_ROWS - 1;
   Vec pred = randv(size_t(Vt) * rank, 0.1), succ = randv(size_t(Vt) * rank, 0.1);
   round_bf16(pred);
@@ -640,7 +653,15 @@ void test_selector_tree_trunk() {
   const uint64_t sample_seed = 4242;
   DevGen* G = gen_params(temp, 1.f, 0, sample_seed);
   int *dr = dev<int>(16), *dw = dev<int>(16);
+  float *dprob = dev<float>(16), *dmargin = dev<float>(16);
   TreeRows* dt = dev<TreeRows>(1);
+  flyx_tree_calibration cal{};
+  for (int d = 0; d < FLYX_MAX_ROWS; ++d) {
+    cal.a[d] = d == 3 ? 40.f : 0.5f + 0.25f * float(d % 5);  // depth 3's slope past FLYX_TREE_SLOPE_MAX
+    cal.b[d] = -1.5f + 0.5f * float(d % 7);
+  }
+  flyx_tree_calibration* dcal = dev<flyx_tree_calibration>(1);
+  CK(cudaMemcpy(dcal, &cal, sizeof(cal), cudaMemcpyHostToDevice));
   for (bool confident : {false, true}) {
     std::vector<int> cand(size_t(positions) * k);
     Vec unary = randv(size_t(positions) * k, 1.0), hid = randv(size_t(positions) * rank, 1.0);
@@ -661,49 +682,61 @@ void test_selector_tree_trunk() {
              succ[size_t(cand[size_t(d) * k + c]) * rank + i];
       return unary[size_t(d) * k + c] + e;
     };
-    for (int tw : {9, 11, FLYX_MAX_ROWS - 1})
-      for (int sampled : {0, 1}) {
-        const int depths = tw, trunk = ops::tree_trunk(tw, depths);
-        const DevGen* g = sampled ? G : nullptr;
-        selector_tree(P, dcand, dunary, k, dhid, rank, dpred, dsucc, tw, depths, nullptr, dr, dt, 0, 0.f,
-                      FLYX_DFLASH2_SOFTCAP_BEFORE, g);
-        selector_walk(P, dcand, dunary, k, dhid, rank, dpred, dsucc, tw, nullptr, dw, 0, 0.f,
-                      FLYX_DFLASH2_SOFTCAP_BEFORE, g);
-        TreeRows t{};
-        CK(cudaMemcpy(&t, dt, sizeof(t), cudaMemcpyDeviceToHost));
-        const auto got = down_i(dr, size_t(tw)), chain = down_i(dw, size_t(tw));
-        std::vector<int32_t> wd(static_cast<size_t>(tw)), wp(static_cast<size_t>(tw));
-        if (sampled)
-          ops::best_first_tree(tw, depths, k, 1234, cand.data(), score, wd.data(), wp.data(),
-                               ops::CoupledChild{temp, sample_seed, 10, cand.data()});
-        else
-          ops::best_first_tree(tw, depths, k, 1234, cand.data(), score, wd.data(), wp.data());
-        bool same = trunk == 7 && t.n == tw + 1 && std::vector<int32_t>(got.begin(), got.end()) == wd;
-        for (int i = 0; i < trunk; ++i)  // the trunk: the walk's chain
-          same = same && wd[size_t(i)] == chain[size_t(i)] && wp[size_t(i)] == i - 1;
-        int deepest = 0, branches = 0;
-        for (int i = 0; i < tw && same; ++i) {  // row i + 1's depth and path follow its parent's, never a leaf
-          const int r = i + 1, p = wp[size_t(i)] + 1;
-          same = p < r && t.depth[p] < depths && t.depth[r] == t.depth[p] + 1 && t.path[r][t.depth[r]] == r;
-          for (int d = 0; same && d <= t.depth[p]; ++d) same = t.path[r][d] == t.path[p][d];
-          for (int j = 0; same && j < i; ++j)  // siblings distinct
-            same = !(wp[size_t(j)] == wp[size_t(i)] && wd[size_t(j)] == wd[size_t(i)]);
-          deepest = std::max(deepest, t.depth[r]);
-          branches += p != r - 1;
-        }
-        const bool form = confident ? branches == 0 && deepest == depths &&
-                                          std::vector<int32_t>(chain.begin(), chain.end()) == wd
-                                    : branches > 0 && deepest < depths;
-        same = same && form;
-        std::printf("  %-4s candidate tree of %d drafts over %d positions, %s, %s: trunk %d, depth %d, %d off the "
-                    "chain\n",
-                    same ? "ok" : "FAIL", tw, depths, sampled ? "sampled" : "greedy",
-                    confident ? "confident" : "uncertain", trunk, deepest, branches);
-        g_fail += !same;
-      }
+    for (int depths : {7, positions})
+      for (int tw : {9, 11, FLYX_MAX_ROWS - 1})
+        for (int sampled : {0, 1})
+          for (bool calibrated : {false, true}) {
+            const DevGen* g = sampled ? G : nullptr;
+            CK(cudaMemset(dprob, 0xff, 16 * sizeof(float)));
+            CK(cudaMemset(dmargin, 0xff, 16 * sizeof(float)));
+            selector_tree(P, dcand, dunary, k, dhid, rank, dpred, dsucc, tw, depths, nullptr, dr, dt, 0, 0.f,
+                          FLYX_DFLASH2_SOFTCAP_BEFORE, g, calibrated ? dcal : nullptr, dprob, dmargin);
+            selector_walk(P, dcand, dunary, k, dhid, rank, dpred, dsucc, std::min(tw, depths), nullptr, dw, 0, 0.f,
+                          FLYX_DFLASH2_SOFTCAP_BEFORE, g);
+            TreeRows t{};
+            CK(cudaMemcpy(&t, dt, sizeof(t), cudaMemcpyDeviceToHost));
+            const auto got = down_i(dr, size_t(tw)), chain = down_i(dw, size_t(std::min(tw, depths)));
+            const Vec prob = down(dprob, size_t(tw)), margin = down(dmargin, size_t(tw));
+            std::vector<int32_t> wd(static_cast<size_t>(tw)), wp(static_cast<size_t>(tw));
+            std::vector<double> wprob(static_cast<size_t>(tw));
+            ops::best_first_tree(tw, depths, k, 1234, cand.data(), score, wd.data(), wp.data(),
+                                 calibrated ? &cal : nullptr,
+                                 ops::TreeSampling{sampled ? temp : 0.f, sample_seed, 10}, wprob.data());
+            bool same = t.n == tw + 1 && std::vector<int32_t>(got.begin(), got.end()) == wd;
+            double prob_err = 0;
+            bool margins = true;
+            for (int i = 0; i < tw; ++i) {
+              prob_err = std::max(prob_err, std::fabs(prob[size_t(i)] - wprob[size_t(i)]) /
+                                                std::max(wprob[size_t(i)], 1e-6));
+              margins = margins && margin[size_t(i)] == 0.0;
+            }
+            int deepest = 0, branches = 0, lead = 0;
+            while (lead < tw && wp[size_t(lead)] == lead - 1) ++lead;
+            for (int i = 0; i < tw && same; ++i) {  // row i + 1's depth and path follow its parent's, never a leaf
+              const int r = i + 1, p = wp[size_t(i)] + 1;
+              same = p < r && t.depth[p] < depths && t.depth[r] == t.depth[p] + 1 && t.path[r][t.depth[r]] == r &&
+                     t.path[r][t.depth[r] - 1] == p;
+              for (int d = 0; same && d <= t.depth[p]; ++d) same = t.path[r][d] == t.path[p][d];
+              for (int j = 0; same && j < i; ++j)  // siblings distinct
+                same = !(wp[size_t(j)] == wp[size_t(i)] && wd[size_t(j)] == wd[size_t(i)]);
+              same = same && (i < lead || wp[size_t(i)] != lead - 1);  // the chain's last has no child
+              deepest = std::max(deepest, t.depth[r]);
+              branches += p != r - 1;
+            }
+            for (int i = 0; same && i < lead; ++i) same = wd[size_t(i)] == chain[size_t(i)];  // the walk's chain
+            const int reach = std::min(tw, depths);
+            const bool form = confident ? lead == reach && deepest == reach : calibrated || branches > 0;
+            same = same && lead >= 1 && form && margins && prob_err < 1e-3;
+            std::printf("  %-4s candidate tree of %d drafts over %d positions, %s, %s, %s: chain %d, depth %d, %d off "
+                        "the chain, edge probability error %.1e\n",
+                        same ? "ok" : "FAIL", tw, depths, sampled ? "sampled" : "greedy",
+                        calibrated ? "calibrated" : "identity", confident ? "confident" : "uncertain", lead, deepest,
+                        branches, prob_err);
+            g_fail += !same;
+          }
     for (void* q : std::initializer_list<void*>{dcand, dunary, dhid}) CK(cudaFree(q));
   }
-  for (void* q : std::initializer_list<void*>{dpred, dsucc, P, G, dr, dw, dt}) CK(cudaFree(q));
+  for (void* q : std::initializer_list<void*>{dpred, dsucc, P, G, dr, dw, dt, dprob, dmargin, dcal}) CK(cudaFree(q));
 }
 
 void test_select() {
@@ -901,7 +934,7 @@ void test_select() {
       };
       ops::best_first_tree(tw, rows, k, 1234, want_idx.data(), score_sc, wd.data(), wp.data());
       bool tok = t.n == tw + 1 && std::vector<int32_t>(got_t.begin(), got_t.end()) == wd;
-      for (int i = 0; i < width; ++i) tok = tok && wd[size_t(i)] == want_w[size_t(i)] && wp[size_t(i)] == i - 1;
+      tok = tok && chain_first_rows(wd, wp, want_w);
       std::printf("  %-4s candidate tree (softcap=%.1f mode=%d)\n", tok ? "ok" : "FAIL", sc, mode);
       g_fail += !tok;
     }
@@ -999,7 +1032,7 @@ void test_select() {
         std::vector<int32_t> wtd(static_cast<size_t>(tw)), wtp(static_cast<size_t>(tw));
         ops::best_first_tree(tw, rows, kw, 1234, want_i.data(), wscore, wtd.data(), wtp.data());
         const bool same_t = std::vector<int32_t>(got_t.begin(), got_t.end()) == wtd &&
-                            std::equal(want_w.begin(), want_w.end(), wtd.begin());  // its trunk: the walk's chain
+                            chain_first_rows(wtd, wtp, want_w);  // its chain first: the walk's
         std::printf("  %-4s candidate tree of %d drafts over %d candidates a position\n", same_t ? "ok" : "FAIL", tw,
                     kw);
         g_fail += !same_t;
@@ -1148,9 +1181,9 @@ void test_select() {
       g_fail += !same;
     }
   }
-  // The candidates as a tree (ops/draft/ref.h): drafts, parents, and the TreeRows the round reads; its trunk is the
-  // walk's chain.  A tree wider than the positions (it must branch), one that fills a whole round, and one of 5 over
-  // 2 positions.
+  // The candidates as a tree (ops/draft/ref.h): drafts, parents, and the TreeRows the round reads; its rows start
+  // with the walk's chain.  A tree wider than the positions (it must branch), one that fills a whole round, and one of
+  // 5 over 2 positions.
   auto score = [&](int32_t prev, int d, int c) {
     double e = 0;
     for (int i = 0; i < rank; ++i)
@@ -1166,7 +1199,7 @@ void test_select() {
     std::vector<int32_t> wd(static_cast<size_t>(tw)), wp(static_cast<size_t>(tw));
     ops::best_first_tree(tw, depths, k, 1234, want_idx.data(), score, wd.data(), wp.data());
     bool same = t.n == tw + 1 && std::vector<int32_t>(got_drafts.begin(), got_drafts.end()) == wd;
-    for (int i = 0; i < width; ++i) same = same && wd[size_t(i)] == want[size_t(i)] && wp[size_t(i)] == i - 1;  // trunk
+    same = same && chain_first_rows(wd, wp, want);  // the walk's chain first
     int deepest = 0, branches = 0;
     for (int i = 0; i < tw && same; ++i) {  // row i + 1's depth and path follow its parent's
       const int r = i + 1, p = wp[size_t(i)] + 1;
@@ -1299,7 +1332,7 @@ void test_select() {
       g_fail += !all_exact;
     }
   }
-  test_selector_tree_trunk();
+  test_selector_tree_calibrated();
 }
 
 void test_stop_decide() {

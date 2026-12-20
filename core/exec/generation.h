@@ -330,6 +330,7 @@ class Generation {
   Phase phase_ = Phase::kStart;
 
   flyx_gen_params g_{};
+  flyx_tree_calibration tree_cal_{};  // a tree round's calibration as launched (flyx_gen_params::tree_calibration)
   std::vector<uint32_t> mask_;     // the tokens the grammar and the thinking budget allow, for a launch that needs them
   ThinkingBudget thinking_;        // GenerateRequest::thinking_budget
   int n_ = 0;                      // prompt tokens

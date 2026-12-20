@@ -3812,6 +3812,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->drafts_host = s->pinned_alloc<int>(size_t(flyx_seq::kDraftSlots) * (FLYX_MAX_WIDE_ROWS + 1));
   s->tree_host = s->pinned_alloc<TreeRows>(size_t(flyx_seq::kDraftSlots));
   s->stop_host = s->pinned_alloc<flyx_stop_policy>(size_t(flyx_seq::kDraftSlots));
+  s->tree_cal_host = s->pinned_alloc<flyx_tree_calibration>(size_t(flyx_seq::kDraftSlots));
   s->ring_host = s->pinned_alloc<flyx_round_result>(size_t(kRing));
   if (!s->dry) CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->ring_host_dev), s->ring_host, 0));
   s->tok_host = s->pinned_alloc<int>(size_t(prefill_rows));
@@ -4035,6 +4036,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->draft_margin = s->alloc<float>(FLYX_MAX_ROWS);
   s->stop_dev = s->alloc<flyx_stop_policy>(1);
   s->stop_state = s->alloc<DevStopState>(1);
+  s->tree_cal_dev = s->alloc<flyx_tree_calibration>(1);
   if (!s->dry) set_params(s, 0, 0, 0);  // the device arena is already zeroed on s->st
 }
 

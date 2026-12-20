@@ -199,24 +199,28 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
   }
 }
 
-// ops/draft/ref.h's best_first_tree on the selector's scores (the walk's chain for its first `trunk` drafts,
-// ops::tree_trunk; then branches best first), the tree written as the round reads it (TreeRows).  One block of
-// 32 * min(k, 32) threads: warp w scores candidates w, w + 32, ... of the node being expanded (as k_selector_walk
-// does), the block normalises them, warp 0 picks the next node.  With the test's drafts (P->oracle_len), a chain of
-// them.
+// ops/draft/ref.h's best_first_tree on the selector's scores: each edge rated by the launch's calibration (calib, a
+// device copy of flyx_tree_calibration; null: the identity), every draft the most valuable child not yet taken, then
+// the rows put chain first, the tree written as the round reads it (TreeRows).  One block of 32 * min(k, 32) threads:
+// warp w scores candidates w, w + 32, ... of the node being expanded (as k_selector_walk does, coupled to the target's
+// noise when sampling), the block normalises them into edges, warp 0 picks the next node.  prob_out[i]: draft i's own
+// edge probability (inverted from its edge; 0 for a duplicate), margin_out 0.  With the test's drafts
+// (P->oracle_len), a chain of them.
 __global__ void k_selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
-                                int rank, const bf16* pred, const bf16* succ, int width, int depths, int trunk,
+                                int rank, const bf16* pred, const bf16* succ, int width, int depths,
                                 const int* oracle, int* drafts, TreeRows* tree, float softcap, int softcap_mode,
-                                const DevGen* G, bool cache_pr) {
+                                const DevGen* G, bool cache_pr, const flyx_tree_calibration* calib, float* prob_out,
+                                float* margin_out) {
   pdl_trigger();
   constexpr int kRows = FLYX_MAX_ROWS;
   extern __shared__ float tree_smem[];
-  // [kRows * k]: node n's child c at n * k + c; -inf: none (a node at depth `depths` keeps its row -inf), or taken
+  // [kRows * k]: the edge from node n to its child c at n * k + c; -inf: none (a node at depth `depths` and a
+  // duplicate keep their rows -inf), or taken.  A child's value is its parent's (row_val) plus its edge.
   float* val = tree_smem;
-  float* score = tree_smem + kRows * k;             // [k]: the node being expanded, its candidates' scores
+  float* score = tree_smem + kRows * k;             // [k]: the node being expanded, its candidates' pick scores
   bf16* s_pr = reinterpret_cast<bf16*>(score + k);  // [rank] when cache_pr: cached pred[row_tok[n]]
-  __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows];
-  __shared__ float row_val[kRows];
+  __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows], order[kRows], at[kRows];
+  __shared__ float row_val[kRows], row_q[kRows];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
   for (int i = threadIdx.x; i < kRows * k; i += blockDim.x) val[i] = -INFINITY;
   for (int i = threadIdx.x; i < kRows * kRows; i += blockDim.x) tree->path[i / kRows][i % kRows] = 0;
@@ -225,21 +229,23 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
     row_parent[0] = -1;
     row_depth[0] = 0;
     row_val[0] = 0.f;
+    row_q[0] = 0.f;
   }
   __syncthreads();
   if (P->oracle_len > 0) {
     if (threadIdx.x == 0)
       for (int i = 0; i < width; ++i) {
         const int pos = P->position + 1 + i;
-        drafts[i] = pos < P->oracle_len ? oracle[pos] : 0;
+        row_tok[i + 1] = pos < P->oracle_len ? oracle[pos] : 0;
         row_parent[i + 1] = i;
         row_depth[i + 1] = i + 1;
+        row_q[i + 1] = 0.f;
       }
   } else {
     const float T = G ? G->temperature : 0.f;
     for (int n = 0; n < width; ++n) {
       const int d = row_depth[n];
-      if (d < depths) {  // node n's children: their log-probabilities over the node's k candidates
+      if (d < depths && row_val[n] > -INFINITY) {  // node n's children: their edges over the node's k candidates
         const bf16* pr = rank ? pred + size_t(row_tok[n]) * rank : nullptr;
         if (cache_pr) {
           for (int i = threadIdx.x; i < rank; i += blockDim.x) s_pr[i] = pr[i];
@@ -248,11 +254,15 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
         }
         const float* hs = rank ? hid + size_t(d) * rank : nullptr;
         for (int c = warp; c < k; c += warps) {
-          const bf16* sc = rank ? succ + size_t(cand[d * k + c]) * rank : nullptr;
+          const int cid = cand[d * k + c];
+          const bf16* sc = rank ? succ + size_t(cid) * rank : nullptr;
           float e = 0.f;
           for (int i = lane; i < rank; i += 32) e += __bfloat162float(pr[i]) * hs[i] * __bfloat162float(sc[i]);
           e = warp_sum(e);
-          if (lane == 0) score[c] = dflash2_score(unary[d * k + c], e, softcap, softcap_mode);
+          if (lane == 0) {
+            const float v = dflash2_score(unary[d * k + c], e, softcap, softcap_mode);
+            score[c] = T > 0.f ? ops::coupled_draft_score(v, T, G->seed, int64_t(P->position) + 1 + d, cid) : v;
+          }
         }
         __syncthreads();
         float m = -INFINITY;
@@ -261,36 +271,31 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
         float z = 0.f;
         for (int c = threadIdx.x; c < k; c += blockDim.x) z += expf(score[c] - m);
         z = block_sum(z);
-        for (int c = threadIdx.x; c < k; c += blockDim.x) val[n * k + c] = row_val[n] + (score[c] - m - logf(z));
+        const int at_d = d < kRows - 1 ? d : kRows - 1;
+        const float ca = calib ? fminf(fmaxf(calib->a[at_d], FLYX_TREE_SLOPE_MIN), FLYX_TREE_SLOPE_MAX) : 1.f;
+        const float cb = calib ? fminf(fmaxf(calib->b[at_d], -FLYX_TREE_BIAS_MAX), FLYX_TREE_BIAS_MAX) : 0.f;
+        const float lz = logf(z);
+        for (int c = threadIdx.x; c < k; c += blockDim.x) {
+          const float lq = score[c] - m - lz;
+          float edge = -INFINITY;
+          if (lq > -INFINITY) {  // tree_edge: log sigmoid(a x + b), x = logit(q) (q = 1: +inf, the edge 0)
+            const float y = ca * (lq - log1pf(-expf(lq))) + cb;
+            edge = y < 0.f ? y - log1pf(expf(y)) : -log1pf(expf(-y));
+          }
+          val[n * k + c] = edge;
+        }
       }
       __syncthreads();
-      if (T > 0.f && n < trunk) {  // the trunk, sampling: the walk's coupled choice (k_selector_walk)
-        if (threadIdx.x == 0) {
-          int best = 0;
-          float bs = -INFINITY;
-          for (int c = 0; c < k; ++c) {
-            const float v =
-                ops::coupled_draft_score(score[c], T, G->seed, int64_t(P->position) + 1 + d, cand[d * k + c]);
-            if (v > bs) bs = v, best = c;
-          }
-          const int r = n + 1, bi = n * k + best;
-          row_parent[r] = n;
-          row_tok[r] = cand[d * k + best];
-          row_val[r] = val[bi];
-          val[bi] = -INFINITY;
-          row_depth[r] = d + 1;
-          drafts[n] = row_tok[r];
-        }
-        __syncthreads();
-        continue;
-      }
-      if (warp == 0) {  // the highest-valued child: ties to the lower index (the earlier node, the lower candidate)
-        // The trunk (the walk's chain): node n's children only, node n being the trunk's last.
-        const int from = n < trunk ? n * k : 0;
+      if (warp == 0) {  // the most valuable child: ties to the lower index (the earlier node, the lower candidate)
         float bv = -INFINITY;
         int bi = -1;
-        for (int i = from + lane; i < (n + 1) * k; i += 32)
-          if (val[i] > bv) bv = val[i], bi = i;
+        for (int u = 0; u <= n; ++u) {
+          const float base = row_val[u];
+          for (int c = lane; c < k; c += 32) {
+            const int i = u * k + c;
+            if (val[i] > -INFINITY && (bi < 0 || base + val[i] > bv)) bv = base + val[i], bi = i;
+          }
+        }
         for (int o = 16; o > 0; o >>= 1) {
           const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
           const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
@@ -302,30 +307,60 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
             row_parent[r] = 0;
             row_tok[r] = cand[0];
             row_val[r] = -INFINITY;
+            row_q[r] = 0.f;
           } else {
-            const int u = bi / k;
+            const int u = bi / k, du = row_depth[u];
+            const int at_u = du < kRows - 1 ? du : kRows - 1;
+            const float ca = calib ? fminf(fmaxf(calib->a[at_u], FLYX_TREE_SLOPE_MIN), FLYX_TREE_SLOPE_MAX) : 1.f;
+            const float cb = calib ? fminf(fmaxf(calib->b[at_u], -FLYX_TREE_BIAS_MAX), FLYX_TREE_BIAS_MAX) : 0.f;
+            // The edge's own probability back from its value: y = e - log(1 - e^e), x = (y - b) / a, q = sigmoid(x).
+            const float e = val[bi], miss = -expm1f(e);
+            const float x = ((miss > 0.f ? e - logf(miss) : INFINITY) - cb) / ca;
             row_parent[r] = u;
-            row_tok[r] = cand[row_depth[u] * k + bi % k];
+            row_tok[r] = cand[du * k + bi % k];
             row_val[r] = bv;
+            row_q[r] = 1.f / (1.f + expf(-x));
             val[bi] = -INFINITY;
           }
           row_depth[r] = row_depth[row_parent[r]] + 1;
-          drafts[n] = row_tok[r];
         }
       }
       __syncthreads();
     }
   }
   __syncthreads();
-  if (threadIdx.x == 0) {  // as set_tree writes a given tree
+  if (threadIdx.x == 0) {
+    // Chain first (best_first_tree): from the anchor down each node's first child taken, then the rest as taken.
+    for (int r = 0; r <= width; ++r) at[r] = -1;
+    int n_order = 0;
+    order[n_order] = 0;
+    at[0] = n_order++;
+    for (int u = 0;;) {
+      int next = -1;
+      for (int r = 1; r <= width && next < 0; ++r)
+        if (row_parent[r] == u && at[r] < 0) next = r;
+      if (next < 0) break;
+      order[n_order] = next;
+      at[next] = n_order++;
+      u = next;
+    }
+    for (int r = 1; r <= width; ++r)
+      if (at[r] < 0) {
+        order[n_order] = r;
+        at[r] = n_order++;
+      }
+    // as set_tree writes a given tree
     tree->n = width + 1;
     tree->n_taken = 0;
     tree->depth[0] = 0;
-    for (int r = 1; r <= width; ++r) {
-      const int p = row_parent[r];
-      tree->depth[r] = row_depth[r];
-      for (int d = 0; d < row_depth[p] + 1; ++d) tree->path[r][d] = tree->path[p][d];
-      tree->path[r][row_depth[r]] = static_cast<unsigned char>(r);
+    for (int j = 1; j <= width; ++j) {
+      const int r = order[j], p = at[row_parent[r]], dj = row_depth[r];
+      drafts[j - 1] = row_tok[r];
+      if (prob_out) prob_out[j - 1] = row_q[r];
+      if (margin_out) margin_out[j - 1] = 0.f;
+      tree->depth[j] = dj;
+      for (int d = 0; d < dj; ++d) tree->path[j][d] = tree->path[p][d];
+      tree->path[j][dj] = static_cast<unsigned char>(j);
     }
   }
 }
@@ -710,14 +745,15 @@ size_t tree_shared_bytes(int k, int rank, bool has_pred, bool* cache_pr) {
 
 void selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, int depths, const int* oracle, int* drafts,
-                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G) {
+                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G,
+                   const flyx_tree_calibration* calib, float* prob_out, float* margin_out) {
   if (k < 1 || k > kWalkMax || width < 1 || width >= FLYX_MAX_ROWS)
     throw std::runtime_error("selector_tree: candidates or width out of range");
   bool cache_pr = false;
   const size_t smem = tree_shared_bytes(k, rank, pred != nullptr, &cache_pr);
   k_selector_tree<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, depths,
-                                                         ops::tree_trunk(width, depths), oracle, drafts, tree,
-                                                         softcap, softcap_mode, G, cache_pr);
+                                                         oracle, drafts, tree, softcap, softcap_mode, G, cache_pr,
+                                                         calib, prob_out, margin_out);
 }
 
 void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams) {

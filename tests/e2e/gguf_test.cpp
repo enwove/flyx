@@ -90,6 +90,8 @@ struct Load {
   std::string chat_template{};  // EngineOptions::chat_template ("": the file's)
   int load_reads = 0;  // EngineOptions::load_reads (1: the core's reads of the file, -1: the mapping)
   std::string resource_plan_file{};  // EngineOptions::resource_plan_file (a prompt pass's placement)
+  int width = -2;  // EngineOptions::width when speculative (-2: the reference's rounds; -1: chosen every round)
+  bool draft_trees = false;  // EngineOptions::draft_trees given (--draft-trees); else the drafter's default
 };
 
 // The engine; a load that fails throws, or with `failed` says why there.
@@ -102,7 +104,9 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   options.max_ctx = how.max_ctx;
   options.prefill_chunk = how.prefill_chunk;
   options.lookup = how.lookup;
-  options.width = !how.speculative ? 0 : how.drafter == "mtp" ? 3 : 15;  // the reference's rounds
+  // the reference's rounds (MTP 3, a block drafter 15) unless a width is given
+  options.width = !how.speculative ? 0 : how.width != -2 ? how.width : how.drafter == "mtp" ? 3 : 15;
+  if (how.draft_trees) options.draft_trees = options.draft_trees_given = true;
   options.speculative = how.speculative;
   options.drafter = how.speculative ? how.drafter : "none";
   options.drafter_files = how.drafter_files;
@@ -2324,6 +2328,36 @@ void dflash_file(const std::string& dir, const std::string& backend) {
                 " drafts)");
       check(tokens_of(*spec_dense, prompt, 24, true) == want_s,
             std::string(t.model) + " + DFlash2 GGUF: seeded sampling matches plain");
+      spec_dense.reset();
+      // The width chosen every round: DFlash2's trees beside its chains by default on these attention-only targets
+      // (Model::draft_trees_by_default; the reference backend has no tree rounds and drafts its chains); and with
+      // --width 11 --draft-trees a tree of 11 drafts in its chain's place. Plain decoding's tokens, greedy and seeded.
+      auto trees_of = [](const Engine& e) {
+        int n = 0;
+        for (size_t i = 0; i < e.widths().size(); ++i) n += e.round_trees()[i] && e.widths()[i] > 0;
+        return n;
+      };
+      const std::string drafter_file = dir + "/" + t.drafter;
+      auto chosen = engine(model, backend,
+                           {.speculative = true, .drafter = "dflash2", .drafter_files = {drafter_file}, .width = -1});
+      const bool by_default = chosen->model().draft_trees_by_default() && chosen->options().draft_trees;
+      check(by_default && (backend == "cpu_ref" || trees_of(*chosen) > 0) &&
+                same_tokens(tokens_of(*chosen, prompt, 32, false), want_g) &&
+                tokens_of(*chosen, prompt, 24, true) == want_s,
+            std::string(t.model) + " + DFlash2 GGUF, width chosen every round: trees by default (" +
+                std::to_string(trees_of(*chosen)) + " tree rounds), plain decoding's tokens, greedy and seeded");
+      chosen.reset();
+      auto tree = engine(model, backend,
+                         {.speculative = true, .drafter = "dflash2", .drafter_files = {drafter_file}, .width = 11,
+                          .draft_trees = true});
+      bool one_tree = backend == "cpu_ref" || trees_of(*tree) == 1;
+      for (size_t i = 0; i < tree->widths().size(); ++i)
+        one_tree = one_tree && (tree->widths()[i] == 0 || tree->widths()[i] == 11);
+      check(one_tree && same_tokens(tokens_of(*tree, prompt, 32, false), want_g) &&
+                tokens_of(*tree, prompt, 24, true) == want_s,
+            std::string(t.model) + " + DFlash2 GGUF, --width 11 --draft-trees: " +
+                (backend == "cpu_ref" ? "its chain of 11 (no tree rounds here)" : "a tree of 11 drafts") +
+                ", plain decoding's tokens, greedy and seeded");
     }
   }
   {  // The drafters a model holds unless one is named (models/model.h: choose_drafters).

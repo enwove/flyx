@@ -1393,8 +1393,9 @@ struct flyx_plan {
   std::vector<const flyx::cuda::RegionImpl*> impl;  // per node
   // A round of a tree of given drafts (FLYX_GIVEN_TREE) or of its drafter's (FLYX_DRAFT_TREE): its rows by the
   // session's TreeRows, the accepted path compacted after the accept; tree_kv: the K/V caches its attention layers
-  // write (flyx_seq::kv indices).  drafted: the drafter writes the TreeRows in the round, the launch does not.
-  bool tree = false, drafted_tree = false, has_draft = false;
+  // write (flyx_seq::kv indices).  drafted: the drafter writes the TreeRows in the round, the launch does not;
+  // selector_tree: DFlash2's block drafts it (selector_tree), each draft's edge probability its confidence.
+  bool tree = false, drafted_tree = false, has_draft = false, selector_tree = false;
   size_t resident_routes = 0; // per row, in fully resident MoE visits of a hybrid round
   std::vector<int> tree_kv;
   std::vector<int> checkpoints;  // sorted verify checkpoints for adaptive conditional round graph (empty: fixed width)
@@ -1567,6 +1568,11 @@ struct flyx_seq {
   flyx_stop_policy* stop_dev = nullptr;   // device copy read by adaptive conditional graph
   flyx::cuda::DevStopState* stop_state = nullptr;
   int stop_slot = 0;
+  // A drafted tree's calibration (flyx_gen_params::tree_calibration): uploaded by every tree round's launch through
+  // kDraftSlots pinned slots into the one device copy its selector_tree reads, so its graph replays as captured.
+  flyx_tree_calibration* tree_cal_host = nullptr;
+  flyx_tree_calibration* tree_cal_dev = nullptr;
+  int tree_cal_slot = 0;
   // The driver refused this session's adaptive conditional graph: its rounds no longer stop on the device
   // (adaptive_graph::can_stop), so the core launches fixed widths in their place (seq_stops_on_device).
   bool stop_graph_failed = false;

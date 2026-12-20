@@ -148,8 +148,8 @@ Verified drafters: `drafters.json` in the Hub's [`Enwove/flyx-drafters`](https:/
 Control flags:
 - `--drafter mtp|dflash2|dflash|dspark|dspine|eagle4|all|none`
 - `--drafter-file PATH_OR_HF` (repeatable)
-- `--width N` (pin model drafter width; lookup remains active unless `--no-lookup`)
-- `--draft-trees` / `--no-draft-trees` (best-first dynamic trees beside chains: opt-in for DFlash2, on by default for EAGLE-4, on by default for DeepSpec's DSpark on a Qwen3 or Llama target; an `inkling2_loop` target verifies chains only: its relative-position attention and ShortConvs read a round's rows in order, so the CUDA backend refuses tree rounds there)
+- `--width N` (pin model drafter width; with `--draft-trees` a tree of N drafts, at most 15, in place of the chain; lookup remains active unless `--no-lookup`)
+- `--draft-trees` / `--no-draft-trees` (best-first dynamic trees beside chains, their edges rated by a per-depth calibration each drafter learns from its verified rounds: on by default for DFlash2 and DeepSpec's DSpark on a Qwen3 or Llama target and for EAGLE-4 when no `--width` is given, opt-in for DFlash2 and DSpark beside a gated delta net; an `inkling2_loop` target verifies chains only: its relative-position attention and ShortConvs read a round's rows in order, so the CUDA backend refuses tree rounds there)
 - `--no-spec` (plain decoding, disables all drafters and lookup)
 - `--cycle I,J,...` (testing: a fixed cycle of round indices instead of the controller's choice; `-v` lists the rounds)
 - **Model loading** for `serve`, `run`, `chat` and `bench` uses one planner. CUDA requires a model that supplies a `ModelTree`. It opens metadata, reserves the planned address space and packs weights into the selected placement. A missing tree or a rejected placement stops loading. For reference execution, select `--backend cpu_ref` explicitly. For a fixed prefill placement, use [a resource plan](../tools/plans/README.md). Scalar layer and expert caps and `expert_path=cpu` are rejected. Use `expert_path=mapped` for GPU reads of host weights or `expert_hybrid=1` for CPU assistance on eligible layers.

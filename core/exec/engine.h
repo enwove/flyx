@@ -39,6 +39,7 @@
 #include "core/speculation/calibrate.h"
 #include "core/speculation/controller.h"
 #include "core/speculation/round_costs.h"
+#include "core/speculation/tree_calibration.h"
 #include "core/tokenizer/tokenizer.h"
 #include "core/resources/ledger.h"
 #include "core/vision/image.h"
@@ -163,10 +164,12 @@ struct EngineOptions {
   // FLYX_LOOKUP=0 turns it off.  The output is the same either way.
   bool lookup = true;
   bool lookup_given = false;
-  // Rounds whose drafter drafts a tree of drafts (FLYX_DRAFT_TREE; DFlash2's and DSpark's candidates, best first)
-  // besides its chains, the controller choosing among all of them by measured cost and acceptance; FLYX_DRAFT_TREES
-  // says too.  Not given: on where the model's drafter takes them by default (Model::draft_trees_by_default: DSpark).
-  // The output is the same either way.
+  // Rounds whose drafter drafts a tree of drafts (FLYX_DRAFT_TREE; DFlash2's and DSpark's candidates, best first by
+  // their calibrated edge probabilities) besides its chains, the controller choosing among all of them by measured cost
+  // and acceptance; with a pinned width, the drafter's tree of that many drafts in place of its chain.  FLYX_DRAFT_TREES
+  // says too.  Not given: on where the model's drafter takes them by default and no width is pinned
+  // (Model::draft_trees_by_default: DFlash2 and DSpark on attention-only targets, EAGLE-4).  The output is the same
+  // either way.
   bool draft_trees = false;
   bool draft_trees_given = false;
   // Intra-round confidence optimal stopping on drafters that support adaptive plans; FLYX_ADAPTIVE=0 turns it off.
@@ -347,18 +350,28 @@ class Engine {
   // The rounds to choose from: round i verifies widths()[i] drafts of drafter round_drafters()[i] (-1: none), as a
   // tree when round_trees()[i], and costs round_ms()[i] at a context of round_ms_at() tokens and
   // round_ms_per_token()[i] more for every token past it (0 at load, a round costing the same at any context: RoundCosts
-  // learns more); round_name(i) says so ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's trunk, the
-  // drafter's chain its first drafts are (one pass of its block, at most FLYX_SEQUENTIAL_TRUNK drafts); 0 for a chain.
+  // learns more); round_name(i) says so ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's longest trunk,
+  // the most of its first drafts that can be the drafter's chain (one pass of its block; EAGLE-4's static trunk of
+  // FLYX_SEQUENTIAL_TRUNK); each round's own is tree_chain_rows of its result; 0 for a chain.
   const std::vector<int>& widths() const { return plans_.widths; }
   const std::vector<int>& round_drafters() const { return plans_.drafters; }
   const std::vector<bool>& round_trees() const { return plans_.drafter_trees; }
   const std::vector<int>& round_trunks() const { return round_trunks_; }
+  // Whether drafter d drafts tree rounds (round_trees: one of its rounds is a tree).
+  bool drafts_trees(int d) const {
+    for (size_t i = 0; i < plans_.drafters.size(); ++i)
+      if (plans_.drafters[i] == d && plans_.drafter_trees[i]) return true;
+    return false;
+  }
   const std::vector<double>& round_ms() const { return round_ms_; }
   const std::vector<double>& round_ms_per_token() const { return round_ms_per_token_; }
   int round_ms_at() const { return round_ms_at_; }
   // What this engine's sessions' trees gave a round beyond their trunks, and their lookup rounds' acceptance: the
   // means every reply's estimate of them starts from (a session's first reply's too; SharedTokens, SpecController).
   SharedTokens* round_tokens() const { return &round_tokens_; }
+  // What this engine's sessions' verified rounds taught each drafter's trees to rate their edges by (TreeCalibration:
+  // a tree round launches with it, flyx_gen_params::tree_calibration).
+  TreeCalibration* tree_calibration() const { return &tree_calibration_; }
   // What the rounds and the lookup rounds cost at a context, learned from the rounds this engine's sessions read
   // (RoundCosts: round_ms() and lookup_ms() their start); null where EngineOptions::learn_costs is off, or with one
   // plan and no lookup rounds (no costs choose among them: round_ms() is no timing).
@@ -770,6 +783,7 @@ class Engine {
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
+  mutable TreeCalibration tree_calibration_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()
   bool costs_chosen_ = false;                       // ... learned
   mutable std::mutex generations_mu_;               // a generation's beginning and end, while_sole_generation

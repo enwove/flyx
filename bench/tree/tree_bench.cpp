@@ -182,10 +182,12 @@ int drafted_rounds(const std::string& model, EngineOptions o, int tokens) {
   std::printf("%5s %9s %9s %10s %8s %8s\n", "w", "accepted", "tok/round", "round", "tok/ms", "x plain");
   for (int w = 1; w <= W; ++w) {
     const double per = 1 + got[size_t(w)] / std::max(1, n_rounds);
-    size_t plan = e.widths().size();  // a round of w drafts of this drafter: its chain up to its depth, else a tree
+    // a round of w drafts of this drafter: its tree of w where it has one (the widest tree's rows branch once its
+    // chain, a round's own length, ends), else its chain of w
+    size_t plan = e.widths().size();
     for (size_t i : kinds)
       if (e.widths()[i] == w && e.round_drafters()[i] == e.round_drafters()[widest] &&
-          (plan == e.widths().size() || e.round_trees()[i] == (w > e.round_trunks()[widest])))
+          (plan == e.widths().size() || e.round_trees()[i]))
         plan = i;
     if (plan < e.widths().size())
       std::printf("%5d %9.3f %9.3f %10s %8.4f %8.3f\n", w, per - 1, per, e.round_name(plan).c_str(),

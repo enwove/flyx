@@ -2157,12 +2157,17 @@ void selector_walk(const DevParams* P, const int* cand, const float* unary, int 
                    const bf16* pred, const bf16* succ, int width, const int* oracle, int* drafts, cudaStream_t st,
                    float softcap, int softcap_mode, const DevGen* G, float* prob_out = nullptr,
                    float* margin_out = nullptr);
-// The candidates (k <= kWalkMax a position) as a tree of `width` drafts, best first by the selector's scores
-// (ops/draft/ref.h), candidates at `depths` positions: drafts and the round's TreeRows.  Its trunk is the walk's
-// chain (selector_walk; sampling, the coupled choices).  The oracle tokens as a chain when P->oracle_len > 0.
+// The candidates (k <= kWalkMax a position) as a tree of `width` drafts, best first by the selector's scores as calib
+// (a device copy of the launch's flyx_tree_calibration; null: the identity) rates their edges (ops/draft/ref.h
+// best_first_tree; sampling, the coupled scores), candidates at `depths` positions: drafts in chain-first order (the
+// walk's chain as far as the tree reaches down it, selector_walk's), the round's TreeRows, and when not null each
+// draft's own edge probability (prob_out) and a margin of 0 (margin_out).  The oracle tokens as a chain when
+// P->oracle_len > 0.
 void selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, int depths, const int* oracle, int* drafts,
-                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G);
+                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G,
+                   const flyx_tree_calibration* calib = nullptr, float* prob_out = nullptr,
+                   float* margin_out = nullptr);
 // DSpine (kernels/dspine.cu, ops/dspine/ref.h; regions/layers.cpp's dspine_block runs them between its GEMMs).
 // The bridge's write after a layer: per row rms = sqrt(mean(x^2)) and xn = x / (rms + eps) (the read GEMM's input);
 // the read rows' codes in place (row 0: sqrt(C) codebook[P->anchor]; else sqrt(C) u / (|u| + eps)); the messages

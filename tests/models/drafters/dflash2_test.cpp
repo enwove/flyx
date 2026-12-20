@@ -353,12 +353,16 @@ void dense_targets(const std::string& dir) {
         return placed && taps == 2 && n_drafts == drafts && n_contexts == contexts;
       };
       const auto round = m->round_program(7, 0, false);
+      // The Qwen3 and Llama targets (attention only) draft DFlash2's trees beside its chains by default
+      // (drafts_trees_by_default); Muse Glimmer's architecture does not ask for them.
+      const bool trees = std::string(c.model).find("muse") == std::string::npos;
       ok = block >= 0 && d.blocks[block].dflash2.n_taps == 2 && follows(m->prefill_program(), 0, 1) &&
            follows(round, 1, 1) && round.back().kind == FLYX_NODE_CONTEXT &&
-           follows(m->round_program(0, -1, false), 0, 1);
+           follows(m->round_program(0, -1, false), 0, 1) && (!trees || m->draft_trees_by_default());
     }
     check(ok, std::string(c.model) + " takes the DFlash2 drafter of " + c.drafter +
                   ": its block, its two taps and its context in the prefill, its round and a plain round" +
+                  (std::string(c.model).find("muse") == std::string::npos ? ", trees by default" : "") +
                   (err.empty() ? "" : " (" + err + ")"));
   }
 }
@@ -377,9 +381,10 @@ void said_and_run(const std::string& dir) {
       for (int i = 0; i < d.n_blocks; ++i)
         if (d.blocks[i].kind == FLYX_BLOCK_DFLASH2)
           ok = d.blocks[i].dflash2.softcap == 30.0f && d.blocks[i].dflash2.softcap_mode == FLYX_DFLASH2_SOFTCAP_BEFORE;
+      ok = ok && !m->draft_trees_by_default();  // a Qwen3.5 target (a gated delta net): chains unless trees are asked
     }
-    check(ok, "a DFlash2 GGUF with final_logit_softcapping opens with softcap=30 and before_correction mode (" + err +
-                  ")");
+    check(ok, "a DFlash2 GGUF with final_logit_softcapping opens with softcap=30 and before_correction mode, chains "
+              "by default beside the tiny Qwen3.5 (" + err + ")");
   }
   // Causal attention within the block (RadixArk's Qwen4-35B-A3B drafter): said by a GGUF (attention.causal) and by a
   // Hugging Face config (is_causal, here in the .flyx converted from one), the block runs it; tiny_draft.gguf says

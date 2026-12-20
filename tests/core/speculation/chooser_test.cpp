@@ -536,6 +536,42 @@ int main() {
               std::to_string(after) + " after a session, " + std::to_string(first) + " in a new engine)");
   }
 
+  // A calibrated tree's trunk is each round's own (tree_chain_rows, at most trunks[i]): its rounds teach the chain only
+  // the drafts their trunk held, and the controller prices the tree by how far its trunk reaches.  The drafter's chain
+  // of 7 is accepted whole every chain round; its tree of 15's trunk is 2 drafts every tree round, both accepted, and a
+  // branch adds a token (4 tokens a round).
+  {
+    const std::vector<int> widths = {0, 7, 15}, drafters = {-1, 0, 0}, trunks = {0, 0, 7};
+    const std::vector<double> cost = {5.0, 8.0, 10.0};
+    SpecController dynamic, fixed;
+    dynamic.reset(&widths, &drafters, &cost, &trunks);
+    fixed.reset(&widths, &drafters, &cost, &trunks);
+    for (int i = 0; i < 60; ++i) {
+      dynamic.observe(1, 7);
+      fixed.observe(1, 7);
+      dynamic.observe(2, 3, 2, 2);  // the trunk's 2 drafts accepted, the round 3
+      fixed.observe(2, 3, 2);       // ... read as a trunk of 7 (its third draft rejected)
+    }
+    check(dynamic.expected_tokens(0, 7) > 7.0 && fixed.expected_tokens(0, 7) < 6.0,
+          "a tree's rounds teach the chain only the drafts its trunk held (the chain of 7 expected to give " +
+              std::to_string(dynamic.expected_tokens(0, 7)) + " tokens; read as a trunk of 7: " +
+              std::to_string(fixed.expected_tokens(0, 7)) + ")");
+    const double tree = dynamic.round_tokens(2);
+    check(tree > 3.6 && tree < 4.6,
+          "the tree priced by how far its trunk reaches: about its 4 tokens a round (" + std::to_string(tree) + ")");
+    // A static trunk (EAGLE-4's, every round trunks[i]): told or not, the same account.
+    SpecController told, untold;
+    told.reset(&widths, &drafters, &cost, &trunks);
+    untold.reset(&widths, &drafters, &cost, &trunks);
+    for (int i = 0; i < 40; ++i) {
+      const int trunk_accepted = i % 8, accepted = std::min(trunk_accepted + i % 3, 15);
+      told.observe(2, accepted, trunk_accepted, 7);
+      untold.observe(2, accepted, trunk_accepted);
+    }
+    check(told.round_tokens(2) == untold.round_tokens(2) && told.expected_tokens(0, 7) == untold.expected_tokens(0, 7),
+          "a static trunk: its rounds' account whether the trunk is told or not");
+  }
+
   // Lookup: the last tokens occurred before, so a round verifies what
   // followed them there, and such a round runs alone.
   std::vector<int32_t> text = passage;

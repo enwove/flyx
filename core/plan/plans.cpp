@@ -37,14 +37,16 @@ void Plans::clear_handles() {
   vision = nullptr;
 }
 
-int expected_round_rows(const interfaces::Model& model, bool speculative, int fixed_width, bool adaptive) {
+int expected_round_rows(const interfaces::Model& model, bool speculative, int fixed_width, bool adaptive,
+                        bool draft_trees) {
   if (!speculative || fixed_width == 0 || model.drafters() <= 0) return 1;
   int rows = 1;
   for (int d = 0; d < model.drafters(); ++d) {
     const std::vector<int> widths = model.draft_widths(d);
     if (widths.empty()) continue;
     if (fixed_width > 0) {
-      const int draft = std::max(0, std::min(fixed_width, widths.back()));
+      const int tree = std::min(fixed_width, FLYX_MAX_ROWS - 1);
+      const int draft = std::max(0, draft_trees && tree >= 2 ? tree : std::min(fixed_width, widths.back()));
       rows = std::max(rows, draft + 1);
     } else if (adaptive) {
       const std::vector<int> cps = model.adaptive_checkpoints(d);

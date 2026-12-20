@@ -993,6 +993,10 @@ void Generation::prepare_round(RoundChoice* chosen, bool masked, bool again, fly
     chosen->adaptive = false;
     chosen->width = e_->widths()[round.index];
   }
+  if (e_->round_trees()[round.index]) {  // its edges rated as the drafter's verified rounds taught (TreeCalibration)
+    e_->tree_calibration()->get(round.drafter, g_.temperature > 0.f, &tree_cal_);
+    params->tree_calibration = &tree_cal_;
+  }
   *plan = e_->round_plan(round.index);
 }
 
@@ -1200,14 +1204,24 @@ bool Generation::round(bool wait, bool* busy) {
       result_.round_accepted[choice_idx] += r.n_accepted;
     }
   }
-  // A tree's trunk (its first drafts, the drafter's chain) accepted the accepted tokens it starts with.
-  int trunk_accepted = 0;
-  if (!was.lookup && e_->round_trunks()[was.index] > 0)
-    while (trunk_accepted < r.n_accepted && trunk_accepted < e_->round_trunks()[was.index] &&
+  // A tree's trunk (its first drafts that are the drafter's chain: tree_chain_rows) accepted the accepted tokens it
+  // starts with.
+  int trunk = -1, trunk_accepted = 0;
+  if (!was.lookup && e_->round_trunks()[was.index] > 0) {
+    trunk = tree_chain_rows(r.parents, r.n_drafts, e_->round_trunks()[was.index]);
+    while (trunk_accepted < r.n_accepted && trunk_accepted < trunk &&
            r.drafts[trunk_accepted] == r.tokens[trunk_accepted])
       ++trunk_accepted;
+  }
   rounds.result(was, r.n_tokens > 0, r.n_accepted, s_->tokens(), in_flight_, !finish_, trunk_accepted,
-                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took, costs_learned);
+                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took, costs_learned, trunk);
+  // What the round's drafts were accepted for teaches its drafter's trees (TreeCalibration): its own tree's edges, or
+  // its chain's (each draft its walk's best candidate: a tree's chain).  Not a round its stop or limit ended (its
+  // drafts past the stop went untested), nor relaxed acceptance (a draft accepted that is not the target's choice).
+  if (r.n_tokens > 0 && !finish_ && !r.stopped && !was.lookup && was.drafter >= 0 && g_.accept_min_p <= 0.f &&
+      g_.accept_typical <= 0.f && e_->drafts_trees(was.drafter))
+    e_->tree_calibration()->observe(was.drafter, g_.temperature > 0.f, r.drafts, r.parents, r.draft_prob, r.n_drafts,
+                                    r.tokens, r.n_accepted);
   if (finish_) return true;  // the reply has ended: the rounds still in flight are read, nothing more is shown
   const int bad = rejected(r, again);
   if (bad >= 0) return choose_again(r, bad);

@@ -30,6 +30,8 @@ void SpecController::reset(const std::vector<int>* widths, const std::vector<int
   bonus_n_.assign(rounds, 0.0);
   bonus_at_sum_.assign(rounds, {});
   bonus_at_n_.assign(rounds, {});
+  reach_sum_.assign(rounds, {});
+  reach_n_.assign(rounds, {});
   tree_idle_.assign(rounds, 0);
   since_.assign(rounds, kWiderProbe);
   if (!shared) {
@@ -81,11 +83,12 @@ double SpecController::round_tokens(size_t i, bool drafter_estimate) const {
   if (!tree(i)) return expected_tokens(d, (*widths_)[i], drafter_estimate);
   // the prior: what the engine's sessions' rounds of this tree added (SharedTokens), kBonusPrior before any
   const double bonus = (shared_->mean(i, kBonusPrior, kGuessRounds) + bonus_sum_[i]) / (1 + bonus_n_[i]);
-  // over where the trunk stops: k of its drafts accepted (P: the chain's), the branches' tokens after that k
+  // over where the trunk stops: k of its drafts accepted (P: the trunk reaching draft k and the chain accepting it),
+  // the branches' tokens after that k
   const int trunk = std::min((*trunks_)[i], kPositions);
   double e = 0, p = 1;  // p: the trunk's first k accepted
   for (int k = 0; k <= trunk; ++k) {
-    const double next = k < trunk && d >= 0 ? accept_at(d, k, drafter_estimate) : 0.0;
+    const double next = k < trunk && d >= 0 ? reach(i, k) * accept_at(d, k, drafter_estimate) : 0.0;
     const double b = (bonus + bonus_at_sum_[i][size_t(k)]) / (1 + bonus_at_n_[i][size_t(k)]);
     e += p * (1 - next) * (1 + k + b);
     p *= next;
@@ -243,7 +246,7 @@ void SpecController::commit(size_t round, int context) {
   }
 }
 
-void SpecController::observe(size_t round, int accepted, int trunk_accepted) {
+void SpecController::observe(size_t round, int accepted, int trunk_accepted, int trunk) {
   const int drafter = (*drafters_)[round];
   if (drafter < 0) {
     if (!idle_.empty()) ++plain_seen_;
@@ -268,8 +271,13 @@ void SpecController::observe(size_t round, int accepted, int trunk_accepted) {
     const size_t k = size_t(std::clamp(trunk_accepted, 0, kPositions));
     bonus_at_sum_[round][k] = kBonusKeep * bonus_at_sum_[round][k] + more;
     bonus_at_n_[round][k] = kBonusKeep * bonus_at_n_[round][k] + 1;
-    width = (*trunks_)[round];
-    accepted = trunk_accepted;
+    // this round's trunk: as long as its result's chain rows (a static trunk's every round)
+    width = std::clamp(trunk < 0 ? (*trunks_)[round] : trunk, 0, std::min((*trunks_)[round], kPositions));
+    accepted = std::min(trunk_accepted, width);
+    for (int j = 0; j <= accepted; ++j) {  // the trunk accepted j drafts or more: did it reach past its j-th?
+      reach_sum_[round][size_t(j)] = kBonusKeep * reach_sum_[round][size_t(j)] + (j < width ? 1.0 : 0.0);
+      reach_n_[round][size_t(j)] = kBonusKeep * reach_n_[round][size_t(j)] + 1;
+    }
   }
   for (int i = 0; i < width && i < kPositions; ++i) {
     if (i > accepted) break;  // drafts after the first rejection say nothing

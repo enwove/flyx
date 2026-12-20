@@ -300,10 +300,11 @@ int first_qsa_sink(const flyx_model_desc& d) {
   return sink == INT32_MAX ? 0 : sink;
 }
 
-// A tree round's trunk (round_trunks): its first drafts, the chain one pass of its drafter's block makes (`chain`,
-// Model::block_drafts; 0: as wide as the tree), at most FLYX_SEQUENTIAL_TRUNK drafts, as the drafter's kernel drafts
-// it (ops/draft/ref.h tree_trunk).  So a block that reaches past the tree (DFlash2's of 16 rows) leaves it branches.
-int tree_trunk(int width, int chain) { return std::min({width, chain > 0 ? chain : width, FLYX_SEQUENTIAL_TRUNK}); }
+// A tree round's longest trunk (round_trunks): the most of its first drafts that can be the chain one pass of its
+// drafter's block makes (`chain`, Model::block_drafts: a sequential drafter's FLYX_SEQUENTIAL_TRUNK, EAGLE-4's static
+// trunk; 0: as wide as the tree).  A calibrated tree's own trunk is as long as its best-first order reaches down its
+// chain (ops/draft/ref.h best_first_tree), the rows its round result starts its drafts with (tree_chain_rows).
+int tree_trunk(int width, int chain) { return std::min(width, chain > 0 ? chain : width); }
 
 std::mutex& builtin_backends_mu() {
   static std::mutex mu;
@@ -685,6 +686,7 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   round_tokens_.resize(n_plans);
   round_ms_at_ = 64;
   round_trunks_.assign(n_plans, 0);
+  tree_calibration_.resize(model_->drafters());
   for (size_t i = 0; i < n_plans; ++i) {
     if (plans_.drafter_trees[i])
       round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
@@ -801,6 +803,7 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   round_tokens_.resize(plans_.widths.size());
   round_ms_at_ = 0;
   round_trunks_.assign(plans_.widths.size(), 0);
+  tree_calibration_.resize(model_->drafters());
   for (size_t i = 0; i < plans_.widths.size(); ++i)
     if (plans_.drafter_trees[i])
       round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
@@ -1082,7 +1085,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   cached_decode_pool_fragment_room_ = compute_decode_pool_fragment_room();
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
-  opt_.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative &&
+  // By default only where the controller chooses the width: a pinned one (--width N) drafts the drafter's chain of N
+  // unless trees are asked for (its tree of N, plans.h build), so no tree round would need the exact K/V below.
+  opt_.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
                                           model_->draft_trees_by_default() && !strata);
   kv_config_ = {};
   auto& tiers = kv_config_;
@@ -2210,7 +2215,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
                      (why.empty() ? std::string() : " (" + why + ")") +
                      ". Use --backend cpu_ref for reference execution.");
   }
-  open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
+  open_oo.round_rows =
+      plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
   int opened = api_->open(&model_->desc(), &open_oo, &bm_);
   // A plain refusal (-1: not device or host memory, nor a failed device) of the preferred FP8 caches: the same open
   // with binary16 ones.  The two differ in kv_fp8 alone, so where the second opens the K/V precision is what the

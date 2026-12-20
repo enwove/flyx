@@ -2129,6 +2129,19 @@ const flyx_stop_policy* set_stop_policy(flyx_seq* s, const flyx_plan* p, const f
   return slot;
 }
 
+// A drafted tree's calibration (flyx_gen_params::tree_calibration; null: the identity) into the device copy its
+// selector_tree reads, through the ring of pinned slots: the same buffer whatever the values, so the round's graph
+// replays without a capture, and a slot is free again by the time the ring comes back to it (set_drafts').
+void set_tree_calibration(flyx_seq* s, const flyx_gen_params* g) {
+  flyx_tree_calibration* slot = s->tree_cal_host + (s->tree_cal_slot++ % flyx_seq::kDraftSlots);
+  if (g && g->tree_calibration) {
+    *slot = *g->tree_calibration;
+  } else {
+    for (int d = 0; d < FLYX_MAX_ROWS; ++d) slot->a[d] = 1.f, slot->b[d] = 0.f;
+  }
+  CK(cudaMemcpyAsync(s->tree_cal_dev, slot, sizeof(flyx_tree_calibration), cudaMemcpyHostToDevice, s->st));
+}
+
 // Round r's parts that follow its rows (r->ps.rows): the strata phase, its copies, its graph's key and the hybrid's
 // row classes, both of them where the device picks the rows an adaptive round verifies.
 void shape_round(RoundPass* r, flyx_seq* s) {
@@ -2167,6 +2180,7 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   set_gen(s, g);  // the same for every width: switching widths uploads nothing
   set_drafts(s, g);
   if (p->tree) set_tree(s, p, g);
+  if (p->drafted_tree) set_tree_calibration(s, g);
   const flyx_stop_policy* policy = p->adaptive() ? set_stop_policy(s, p, g) : nullptr;
   RoundPass r{Pass{p, s, p->width + 1, true, false, penalized(g)}, {}, 0};
   r.policy = policy;

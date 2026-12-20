@@ -727,7 +727,11 @@ std::unique_ptr<Engine> make(const std::string& path, const std::string& backend
   o.kv_ram = kv_gpu >= 0 ? 1'000'000'000 : 0;
   o.kv_method = kv_method;
   o.lookup = lookup;  // off unless asked: the reference drafts are the drafter's own
+  // Trees unless asked for: the drafter's default (Model::draft_trees_by_default), but with a K/V method named
+  // other than exact the drafter's chains, as a tree reads every position (its exact K/V would leave the method
+  // untested, Engine::load).
   o.draft_trees = draft_trees;
+  o.draft_trees_given = draft_trees || kv_method != "exact";
   o.backend_options = backend_options;
   o.kv = kv_fp8 ? FLYX_KV_FP8 : FLYX_KV_16;
   o.max_ctx = max_ctx;
@@ -2640,10 +2644,11 @@ void rows_on_tensor_cores(const std::string& model, const std::string& backend, 
 
 // A model without a drafter: plain decoding against the reference, and the
 // session paths that do not need drafts.
-// The drafter's own trees (FLYX_DRAFT_TREE: DFlash2's candidates, best first, ops/draft/ref.h): its trees of every
-// size taking turns with its chain give the reference's tokens; chosen every round with the chains, too; sampled,
-// plain decoding's for one seed; with oracle drafts (a chain of them in a tree round) the long accepted runs; and a
-// session continued from inside its last rounds.
+// The drafter's own trees (FLYX_DRAFT_TREE: DFlash2's candidates, best first by calibrated edge value,
+// ops/draft/ref.h): its trees of every size taking turns with its chain give the reference's tokens, their rows chain
+// first and each draft's edge probability reported, the rounds teaching the drafter's calibration; chosen every round
+// with the chains, too; sampled, plain decoding's for one seed; with oracle drafts (a chain of them in a tree round)
+// the long accepted runs; and a session continued from inside its last rounds.
 void drafted_trees(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt,
                    const std::vector<int32_t>& want, const std::vector<int32_t>& oracle) {
   const int N = static_cast<int>(want.size());
@@ -2655,17 +2660,37 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   // EAGLE-4's trees are of 15 drafts (its chain of 7 and branches; narrower ones its chains price better)
   check(turns.size() == (g_block == "eagle4" ? 1 : plan::draft_tree_widths().size()),
         who + " drafts trees of every size it has");
-  // Each tree's trunk (Engine::round_trunks: the drafts SpecController learns the chain from) is the chain's first 7
-  // drafts, as its kernel drafts them (ops::tree_trunk): the tiny DFlash2's block of 16 rows reaches past every tree,
-  // and a trunk as long as its block would leave the trees no branch.
-  bool trunks_capped = true;
+  // Each tree's trunk bound (Engine::round_trunks: the most drafts SpecController learns the chain from): EAGLE-4's
+  // chain of 7 (its kernel drafts it first), DFlash2's whole tree, whose trunk is its leading chain rows
+  // (tree_chain_rows), as long as best first makes it (the tiny DFlash2's block of 16 rows reaches past every tree).
+  bool trunk_bounds = true;
   for (size_t i : turns)
-    trunks_capped = trunks_capped && trees->round_trunks()[i] == std::min(trees->widths()[i], FLYX_SEQUENTIAL_TRUNK);
-  check(trunks_capped, "  " + who + "'s trees: a trunk of the chain's first 7 drafts, branches past it");
+    trunk_bounds = trunk_bounds && trees->round_trunks()[i] == (g_block == "eagle4"
+                                                                    ? std::min(trees->widths()[i], kEagleTrunkDrafts)
+                                                                    : trees->widths()[i]);
+  check(trunk_bounds, "  " + who + "'s trees: " +
+                    (g_block == "eagle4" ? "a trunk of its chain's first 7 drafts" : "a trunk up to the whole tree"));
+  const int tree_drafter = turns.empty() ? 0 : trees->round_drafters()[turns[0]];
   for (size_t i = 0; i < trees->widths().size(); ++i)  // and its chains
     if (!trees->round_trees()[i] && trees->widths()[i] > 0) turns.push_back(i);
   std::string err;
   int tree_rounds = 0;
+  // DFlash2's calibrated trees: rows chain first (the anchor's first-taken child, its first-taken child, ... to a
+  // draft with none in the tree, then the rest), each draft's edge probability q in [0, 1] (0: a duplicate or an
+  // oracle draft) and no margin. EAGLE-4's trees keep their own layout and report no confidence.
+  int chain_first = 0, rated = 0, rounds_seen = 0;
+  auto check_rows = [&](const flyx_round_result& t, size_t plan) {
+    if (g_block == "eagle4" || t.n_drafts <= 0) return;
+    ++rounds_seen;
+    const int n = std::min(t.n_drafts, FLYX_MAX_ROWS - 1);
+    const int chain = tree_chain_rows(t.parents, n, trees->round_trunks()[plan]);
+    bool ok = chain >= 1;
+    for (int j = chain; j < n; ++j) ok = ok && t.parents[j] >= -1 && t.parents[j] < j && t.parents[j] != chain - 1;
+    chain_first += ok;
+    bool probs = true;
+    for (int j = 0; j < n; ++j) probs = probs && t.draft_prob[j] >= 0.f && t.draft_prob[j] <= 1.f && t.draft_margin[j] == 0.f;
+    rated += probs;
+  };
   auto turn_rounds = [&](const std::vector<int32_t>* with_oracle, int* tree_accepted) {
     Session s(trees.get());
     init_checked(s);
@@ -2674,8 +2699,12 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
     std::vector<flyx_round_result> trace;
     const auto out = gen(s, prompt, N, &trace).tokens;
     *tree_accepted = tree_rounds = 0;
-    for (size_t r = 1; r < trace.size(); ++r)
-      if (trees->round_trees()[turns[(r - 1) % turns.size()]]) *tree_accepted += trace[r].n_accepted, ++tree_rounds;
+    for (size_t r = 1; r < trace.size(); ++r) {
+      const size_t plan = turns[(r - 1) % turns.size()];
+      if (!trees->round_trees()[plan]) continue;
+      *tree_accepted += trace[r].n_accepted, ++tree_rounds;
+      check_rows(trace[r], plan);
+    }
     if (with_oracle) trees->api()->set_oracle(s.seq(), nullptr, 0);
     return out;
   };
@@ -2683,6 +2712,17 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   const bool same = turn_rounds(nullptr, &accepted) == want;
   check(same, who + " trees taking turns with its chains: the reference's tokens (" +
                   std::to_string(accepted) + " drafts accepted in tree rounds)");
+  if (g_block != "eagle4") {
+    check(rounds_seen > 0 && chain_first == rounds_seen && rated == rounds_seen,
+          "  its rows chain first, each draft's edge probability in [0, 1] and no margin (" +
+              std::to_string(chain_first) + " and " + std::to_string(rated) + " of " + std::to_string(rounds_seen) +
+              " tree rounds)");
+    // greedy rounds teach the greedy calibration (Engine::tree_calibration), sampled ones (below) the sampled
+    check(trees->tree_calibration()->samples(tree_drafter, false) > 0 &&
+              trees->tree_calibration()->samples(tree_drafter, true) == 0,
+          "  the greedy rounds teach its calibration (" +
+              std::to_string(trees->tree_calibration()->samples(tree_drafter, false)) + " drafts)");
+  }
   const bool same_oracle = turn_rounds(&oracle, &oracle_accepted) == want;
   // EAGLE-4's trees of 15 are 10 steps deep: the oracle's path whole (but in the last round, which the token limit
   // cuts)
@@ -2721,6 +2761,13 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   const auto a = sampled(plain.get(), false);
   check(static_cast<int>(a.size()) == N && sampled(trees.get(), true) == a,
         "  sampled (T=0.8): trees taking turns == plain for one seed");
+  if (g_block != "eagle4") {
+    // ... and a calibration learned from the sampled rounds' coupled scores steers the next sampled reply's trees,
+    // whose tokens stay plain decoding's
+    check(trees->tree_calibration()->samples(tree_drafter, true) > 0 && sampled(trees.get(), true) == a,
+          "  sampled again with the calibration learned: plain decoding's tokens (" +
+              std::to_string(trees->tree_calibration()->samples(tree_drafter, true)) + " sampled drafts taught it)");
+  }
   if (g_block != "eagle4" || backend != "cuda") return;
   // EAGLE-4's trunk is its chain, sampling and with penalties too (each trunk node's child the chain's draft there:
   // mtp_choose's choice from the same candidates, counts and noise): from each of 8 prompts, the first round of a
@@ -2747,6 +2794,78 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   }
   check(prompts == 8 && trunks == prompts, "  sampled with penalties: a tree's first 7 drafts are its chain's (" +
                                              std::to_string(trunks) + " of " + std::to_string(prompts) + " prompts)");
+}
+
+// DFlash2's trees by default (Model::draft_trees_by_default): with the width chosen every round, its trees beside its
+// chains on an attention-only target (a gated delta net's target drafts chains unless trees are asked for), the
+// reference's tokens and plain decoding's for one seed; a pinned width (--width N) its chain of N, unless trees are
+// asked for (--draft-trees): then a tree of N drafts in its place (plans.h build), the same tokens. A width of one
+// draft has no tree.
+void dflash2_trees_by_default(const std::string& model, const std::string& backend,
+                              const std::vector<int32_t>& prompt, const std::vector<int32_t>& want) {
+  const int N = static_cast<int>(want.size());
+  std::string err;
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.max_new_tokens = N;
+  rq.ignore_eos = true;
+  rq.sampling = SamplingParams{0.8f, 1.f, 0, 23};
+  auto sampled = [&](Engine* e) {
+    Session s(e);
+    init_checked(s);
+    std::vector<int32_t> toks;
+    GenerateResult res;
+    generate(s, rq, [&](std::string_view, const int32_t* t, int nt) {
+      toks.insert(toks.end(), t, t + nt);
+      return true;
+    }, &res, &err);
+    return toks;
+  };
+  auto greedy = [&](Engine* e) {
+    Session s(e);
+    init_checked(s);
+    return gen(s, prompt, N).tokens;
+  };
+  auto has_trees = [](const Engine& e) {
+    return std::find(e.round_trees().begin(), e.round_trees().end(), true) != e.round_trees().end();
+  };
+  auto plain = make(model, backend, false);
+  const auto plain_sampled = sampled(plain.get());
+  // the tiny Llama and Qwen3 targets attend alone; the tiny Qwen3.5's gated delta net layers keep chains by default
+  const flyx_model_desc& desc = plain->model().desc();
+  bool by_default = true;
+  for (int i = 0; i < desc.n_blocks; ++i) by_default = by_default && desc.blocks[i].kind != FLYX_BLOCK_GDN;
+  {
+    auto chosen = make(model, backend, true, g_block, false, "", false, 512, -1);
+    check(chosen->model().draft_trees_by_default() == by_default && chosen->options().draft_trees == by_default &&
+              has_trees(*chosen) == by_default,
+          std::string("DFlash2, width chosen every round: ") +
+              (by_default ? "trees beside its chains by default (attention-only target)"
+                          : "chains alone by default (a gated delta net's target)"));
+    check(greedy(chosen.get()) == want && sampled(chosen.get()) == plain_sampled,
+          "  its chosen rounds: the reference's tokens, plain decoding's sampled (T=0.8) for one seed");
+  }
+  constexpr int kWidth = 11;
+  {
+    auto chain = make(model, backend, true, g_block, false, "", false, 512, kWidth);
+    check(!chain->options().draft_trees && !has_trees(*chain),
+          "DFlash2 --width " + std::to_string(kWidth) + ": its chain of " + std::to_string(kWidth) + ", no trees");
+  }
+  {
+    auto tree = make(model, backend, true, g_block, false, "", false, 512, kWidth, true);
+    bool only_tree = has_trees(*tree);
+    for (size_t i = 0; i < tree->widths().size(); ++i)
+      if (tree->widths()[i] > 0) only_tree = only_tree && tree->round_trees()[i] && tree->widths()[i] == kWidth;
+    check(only_tree, "DFlash2 --width " + std::to_string(kWidth) + " --draft-trees: a tree of " +
+                         std::to_string(kWidth) + " drafts in its chain's place");
+    check(greedy(tree.get()) == want && sampled(tree.get()) == plain_sampled,
+          "  its tree rounds: the reference's tokens, plain decoding's sampled (T=0.8) for one seed");
+  }
+  {
+    auto one = make(model, backend, true, g_block, false, "", false, 512, 1, true);
+    check(!has_trees(*one) && greedy(one.get()) == want,
+          "DFlash2 --width 1 --draft-trees: a chain of one draft (no tree of one), the reference's tokens");
+  }
 }
 
 // Repeated-prompt end-checkpoint first-token replay: live state, rollback window, local checkpoint restore,
@@ -4134,6 +4253,7 @@ int main(int argc, char** argv) {
       // DFlash (one candidate a row) and DSpine draft chains only; EAGLE-4 trees on CUDA (cpu_ref drafts its chains)
       if (g_block == "dflash2" || (g_block == "eagle4" && backend == "cuda"))
         drafted_trees(model, backend, prompt, want, oracle);
+      if (g_block == "dflash2") dflash2_trees_by_default(model, backend, prompt, want);
     }
 
     // MTP drafter: same tokens; drafts equal to the reference's; state kept

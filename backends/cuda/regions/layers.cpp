@@ -656,7 +656,9 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
     gemm_presplit(b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, on);
     CK(cudaEventRecord(L.side->join, on.st));
   }
-  const bool sel_prob = !tree && b.selector();
+  // The selector's walk and tree write each draft's confidence (a tree's: its edge probability); the head's own pick
+  // writes it where no selector follows.
+  const bool sel_prob = tree || b.selector();
   draft_head_pick(head, df.dh, nr, b.sel_topk, s->cand, s->unary, s, L, sel_prob ? nullptr : s->draft_prob,
                   sel_prob ? nullptr : s->draft_margin);
   if (sel_side_q8) CK(cudaStreamWaitEvent(st, L.side->join, 0));
@@ -666,7 +668,8 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
     gemm(df.dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
   if (tree)
     selector_tree(s->P, s->cand, s->unary, b.sel_topk, hid, b.sel_rank, b.sel_pred, b.sel_succ, width, nr,
-                  s->oracle, s->drafts, s->tree, st, b.softcap, b.softcap_mode, s->G);
+                  s->oracle, s->drafts, s->tree, st, b.softcap, b.softcap_mode, s->G, s->tree_cal_dev, s->draft_prob,
+                  s->draft_margin);
   else
     selector_walk(s->P, s->cand, s->unary, b.sel_topk, hid, b.sel_rank, b.sel_pred, b.sel_succ, width, s->oracle,
                   s->drafts, st, b.softcap, b.softcap_mode, s->G, sel_prob ? s->draft_prob : nullptr,

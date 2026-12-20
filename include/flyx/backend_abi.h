@@ -199,7 +199,10 @@ extern "C" {
 /* ABI 134: FLYX_COLD_CAP_DENSE_MLP_CPU (bit 6) and FLYX_COLD_CAP_DENSE_MLP_EXACT (bit 7) on cold_layer_caps so
  * per-physical-layer capabilities report both cold routed experts (bits 0-5) and CPU-executable dense MLPs (bits 6-7)
  * without adding a new callback. */
-#define FLYX_BACKEND_ABI_VERSION 134u
+/* ABI 135: flyx_gen_params::tree_calibration (flyx_tree_calibration, FLYX_TREE_*): a drafted tree's edges
+ * rated by the core's online per-depth Platt calibration, best first with no forced trunk; such a tree's rows start
+ * with its chain, and its round result's draft_prob holds each draft's own edge probability. */
+#define FLYX_BACKEND_ABI_VERSION 135u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1215,8 +1218,9 @@ typedef enum {
 /* FLYX_NODE_GIVEN's arg1: the round verifies a tree of drafts (docs/design/tree-verification.md). */
 #define FLYX_GIVEN_TREE 1
 /* FLYX_NODE_DRAFT's arg1: the drafter proposes its arg0 drafts as a tree, best first by its own scores (each node
- * the most likely continuation of one already in the tree), and the round verifies the tree.  A backend refuses a
- * drafter that cannot (ABI 24). */
+ * the most likely continuation of one already in the tree; DFlash2's block: by those scores as the launch's
+ * flyx_tree_calibration rates them, ABI 135), and the round verifies the tree.  A backend refuses a drafter that
+ * cannot (ABI 24). */
 #define FLYX_DRAFT_TREE 1
 
 typedef struct { int32_t kind, block, arg0, arg1; } flyx_node;
@@ -1291,6 +1295,21 @@ typedef struct {
   float lambda;                             /* online throughput estimate (tokens / ms) */
 } flyx_stop_policy;
 
+/* A drafted tree's per-depth Platt calibration (ABI 135; ops/draft/ref.h best_first_tree, docs/design/
+ * tree-verification.md): the edge from a node at depth d (0: the anchor) to its candidate c is worth
+ * log sigmoid(a[d] * logit(q_c) + b[d]), q_c the candidate's share of the softmax of the node's candidates' scores
+ * (sampling: of their coupled scores, ops::coupled_draft_score), and a node's value is its path's sum of them: the
+ * tree is the width most valuable nodes.  a[d] is taken within [FLYX_TREE_SLOPE_MIN, FLYX_TREE_SLOPE_MAX], so every
+ * depth keeps its candidates in their scores' order, and b[d] within +-FLYX_TREE_BIAS_MAX (a NaN: the low end).
+ * Identity (a = 1, b = 0): the edge is log q_c. */
+#define FLYX_TREE_SLOPE_MIN 0.05f
+#define FLYX_TREE_SLOPE_MAX 16.0f
+#define FLYX_TREE_BIAS_MAX 16.0f
+typedef struct {
+  float a[FLYX_MAX_ROWS];
+  float b[FLYX_MAX_ROWS];
+} flyx_tree_calibration;
+
 /* ---- Generation parameters and results ------------------------------------- */
 
 /* Token choice and stop conditions, see ops/sampling/sampling.h for the exact meaning. */
@@ -1337,6 +1356,9 @@ typedef struct {
   /* Optional intra-round confidence stopping policy (ABI 41): read during launch() on adaptive plans (copied);
    * NULL or !enabled runs the plan's full width. */
   const flyx_stop_policy* stop_policy;
+  /* Optional calibration of a drafted tree's edges (ABI 135): read during launch() of a round whose plan's DRAFT
+   * node has arg1 = FLYX_DRAFT_TREE (copied); NULL: the identity. */
+  const flyx_tree_calibration* tree_calibration;
 } flyx_gen_params;
 
 /* One entry of the token ring: what a round (or the last prefill chunk) produced. */
@@ -1353,7 +1375,9 @@ typedef struct {
    * accepted tokens it names the branch that was accepted (siblings are distinct tokens). */
   int32_t parents[FLYX_MAX_WIDE_ROWS];
   /* Per-draft confidence from the drafter's head (ABI 40; 0 when unavailable): truncated softmax probability of the
-   * top candidate and logit margin over the runner-up, independent of drafter architecture. */
+   * top candidate and logit margin over the runner-up, independent of drafter architecture.  A tree its drafter
+   * rated by a flyx_tree_calibration (ABI 135): each draft's own edge probability q (its share of its parent's
+   * candidates, the quantity the calibration maps; 0 for a duplicate) and no margin. */
   float draft_prob[FLYX_MAX_ROWS];
   float draft_margin[FLYX_MAX_ROWS];
 } flyx_round_result;

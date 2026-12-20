@@ -388,10 +388,10 @@ RoundChoice RoundChooser::next_drafted(int context) {
 
 void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, const std::vector<int32_t>& tokens,
                           int in_flight, bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
-                          const float* draft_margin, double ms, bool costs_learned) {
+                          const float* draft_margin, double ms, bool costs_learned, int trunk) {
   if (trace_)
     trace_result(round, emitted, accepted, tokens.size(), in_flight, learn, trunk_accepted, actual_width,
-                 draft_prob, draft_margin, ms);
+                 draft_prob, draft_margin, ms, trunk);
   if (emitted) {
     if (round.lookup) {
       if (round.width > 0) {  // the drafts put to the test: the accepted ones and the first rejected
@@ -441,7 +441,7 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
           }
       }
       const bool none_verified = stopped && actual_width == 0;
-      if (!none_verified) spec_.observe(obs_index, accepted, trunk_accepted);  // the drafter's acceptance only
+      if (!none_verified) spec_.observe(obs_index, accepted, trunk_accepted, trunk);  // the drafter's acceptance only
       if (!none_verified && round.adaptive && ms > 0 && !costs_learned && round.drafter >= 0 &&
           size_t(round.drafter) < priced_.scale.size()) {
         // What the clock measured against the price of the plan of the drafts it verified, where it ran (Priced).
@@ -530,13 +530,13 @@ void RoundChooser::trace_choice(const RoundChoice& choice, int context, int in_f
 
 void RoundChooser::trace_result(const RoundChoice& choice, bool emitted, int accepted, size_t context, int in_flight,
                                bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
-                               const float* draft_margin, double ms) const {
+                               const float* draft_margin, double ms, int trunk) const {
   const int width = std::clamp(choice.adaptive && actual_width >= 0 ? actual_width : choice.width, 0, FLYX_MAX_ROWS);
   nlohmann::json event = {{"event", "spec_result"}, {"session", reinterpret_cast<uintptr_t>(this)},
                           {"context", context}, {"in_flight", in_flight}, {"round", choice.index},
                           {"width", choice.width}, {"drafter", choice.drafter}, {"lookup", choice.lookup},
                           {"adaptive", choice.adaptive}, {"emitted", emitted}, {"learn", learn},
-                          {"accepted", accepted}, {"trunk_accepted", trunk_accepted},
+                          {"accepted", accepted}, {"trunk_accepted", trunk_accepted}, {"trunk", trunk},
                           {"actual_width", actual_width}, {"ms", ms}};
   if (emitted && learn && !choice.lookup && choice.drafter >= 0 && draft_prob && draft_margin) {
     event["draft_prob"] = std::vector<float>(draft_prob, draft_prob + width);

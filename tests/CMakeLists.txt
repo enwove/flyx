@@ -239,6 +239,7 @@ flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(confidence_test core/speculation/confidence_test.cpp)
+flyx_add_unit_test(tree_calibration_test core/speculation/tree_calibration_test.cpp)
 flyx_add_unit_test(decode_round_cost_test core/plan/decode_round_cost_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 flyx_add_unit_test(image_budget_test core/exec/image_budget_test.cpp)
@@ -696,6 +697,8 @@ add_test(NAME round_calibration COMMAND calibrate_test)
 add_test(NAME round_costs_learned COMMAND round_costs_test)
 # A drafter's stopping policy: live round costs in, what it learned kept, a round's real time its throughput (no model).
 add_test(NAME confidence_stopper COMMAND confidence_test)
+# A drafter's trees' per-depth Platt calibration: from the identity, what verified rounds teach each depth (no model).
+add_test(NAME tree_calibration COMMAND tree_calibration_test)
 # How each drafter kind's adaptive rounds stop and their checkpoints, a block drafter's from 0 (no model file).
 add_test(NAME drafter_stop COMMAND drafter_stop_test)
 # A decode round's price over the decode placement, the planner's physics: routed experts by their heat, cold experts
