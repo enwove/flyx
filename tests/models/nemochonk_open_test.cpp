@@ -7,6 +7,9 @@
 //     head's READ and the head; the same on every file set (F32 with the MTP inside, BF16 and MXFP4 with a sidecar);
 //   - the update count from the gated delta products' shapes (3), decay_min on Flash alone (-20), the router's bias
 //     on the logits on Flash alone, the MTP's side rows (its own ffn_pre_exp_norm) on Nano alone;
+//   - the inputs each weight takes (design D9): float32 (FLYX_ACT_F32) for every router and every DSA indexer's head
+//     weights (index_w), the trunk's and the MTP's, on every file set; 8-bit (FLYX_ACT_Q8) for every matrix in GGML
+//     blocks (Q8_0, MXFP4);
 //   - the refusals of design 6.3 and 6.7 on the fixture's bad/ copies, each naming what it refuses; the sidecar whose
 //     token_embd differs loads, saying the MTP drafts with the model's; drafters the model has no weights for, and
 //     MXFP4 experts given 16-bit inputs, refused.
@@ -125,6 +128,16 @@ void check_blocks(const Flavour& f, const std::string& set, const interfaces::Mo
   check(std::string(m.drafter()) == "mtp", what + "drafts with its MTP layer (" + m.drafter() + ")");
   check(m.default_kv_format() == kv_storage::KvFormat::binary16, what + "binary16 K/V by default");
   int gdp = 0, attention = 0, experts = 0, dense = 0, reads = 0, writes = 0;
+  const auto inputs = [&](int w) { return w >= 0 && w < d.n_weights ? d.weights[w].activations : -1; };
+  int ggml = 0, ggml_q8 = 0;
+  for (int w = 0; w < d.n_weights; ++w) {
+    const flyx_tensor_view* t = d.weights[w].t;
+    if (!t || !flyx_block_values(t->dtype)) continue;
+    ++ggml;
+    ggml_q8 += d.weights[w].activations == FLYX_ACT_Q8;
+  }
+  check(ggml_q8 == ggml, what + "8-bit inputs on every matrix in GGML blocks: " + std::to_string(ggml_q8) + " of " +
+                             std::to_string(ggml));
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
     if (b.kind == FLYX_BLOCK_GDN) {
@@ -142,6 +155,9 @@ void check_blocks(const Flavour& f, const std::string& set, const interfaces::Mo
             what + "NoPE MQA attention reading DSA's top 8");
       check(b.attn.body_only == int(!draft) && d.states[b.attn.index_state].draft == d.states[b.attn.kv].draft,
             what + "a trunk attention is a body, the MTP's norms its input; its indexer's cache beside its K/V");
+      check(inputs(b.attn.index_w) == FLYX_ACT_F32,
+            what + "the indexer's head weights (indexer.proj) take float32 inputs (FLYX_ACT_F32)" +
+                (draft ? ", the MTP's" : ""));
     } else if (b.kind == FLYX_BLOCK_MOE) {
       ++experts;
       check(b.moe.n_experts == f.experts && b.moe.top_k == f.experts_used && b.moe.latent == f.latent &&
@@ -150,6 +166,9 @@ void check_blocks(const Flavour& f, const std::string& set, const interfaces::Mo
             what + "latent squared-ReLU experts beside their shared expert");
       check(b.moe.router_bias_on_logits == int(f.bias_on_logits),
             what + "the router's bias where router_bias_space puts it");
+      check(inputs(b.moe.router) == FLYX_ACT_F32,
+            what + "the router (ffn_gate_inp) takes float32 inputs (FLYX_ACT_F32)" +
+                (b.moe.body_only ? "" : ", the MTP's"));
       check(d.blocks[b.moe.mlp].kind == FLYX_BLOCK_MLP && d.blocks[b.moe.mlp].mlp.act == FLYX_MOE_RELU2,
             what + "the shared expert a squared-ReLU MLP");
     } else if (b.kind == FLYX_BLOCK_MLP && b.mlp.inter == f.dense_inter) {
