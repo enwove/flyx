@@ -226,7 +226,6 @@ struct TransferEngineStats {
   uint64_t stream_waits = 0;        // GPU event waits made
   uint64_t skipped_waits = 0;       // waits not needed (already complete)
   uint64_t custom_ops = 0;
-  uint64_t blocked_waits = 0;       // wait_progress calls
   uint64_t batches = 0;             // online batches closed
   uint64_t batch_waits = 0;         // cross-lane waits they needed
 };

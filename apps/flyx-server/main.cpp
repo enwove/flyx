@@ -267,7 +267,7 @@ ServeArgs parse_args(int argc, char** argv) {
     else if (f == "--no-request-log") a.request_log = false;
     else if (f == "--no-system-log") a.system_log = false;
     else if (f == "--dashboard-dir") a.dashboard_dir = next();
-    else if (f == "-v") a.cfg.verbose = a.so.verbose = a.eo.verbose = 1;
+    else if (f == "-v") a.so.verbose = a.eo.verbose = 1;
     else if (!apps::engine_flag(f, next, &a.eo)) {
       if (!f.empty() && f[0] == '-') bad_usage("unknown option " + f);
       if (!a.model.empty()) bad_usage("unexpected argument '" + f + "' (one model at most)");

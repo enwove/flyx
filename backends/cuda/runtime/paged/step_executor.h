@@ -104,8 +104,6 @@ struct StepExecStats {
   uint64_t d2h_bytes = 0;
   uint64_t pull_ops = 0;     // H2D cudaMemcpyAsync transfers issued (1 per contiguous CoalescedCopy run)
   uint64_t pull_pieces = 0;  // raw pull pieces transferred across those copies
-  uint64_t alloc_ops = 0;
-  uint64_t write_back_ops = 0;
   uint64_t release_ops = 0;
   uint64_t unreleased_pass_acquisitions = 0;  // acquisitions finish_pass had to retire itself (a walk bug; see M-2)
   uint64_t unreleased_pass_bytes = 0;

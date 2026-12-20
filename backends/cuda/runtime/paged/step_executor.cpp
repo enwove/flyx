@@ -1208,7 +1208,6 @@ void StepExecutor::issue_allocate(const std::vector<StepPiece>& pieces) {
         table_.acquire_device_range(p.object, p.offset, p.bytes, &stats_.vmm);
       }
       acquired.push_back(p);
-      ++stats_.alloc_ops;
     }
   } catch (...) {
     for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
@@ -1746,7 +1745,6 @@ void StepExecutor::end_step(size_t step_index) {
           pending_wb_[cur].push_back({p.object, p.offset, p.bytes, nullptr});
         }
         stats_.d2h_bytes += p.bytes;
-        ++stats_.write_back_ops;
         step_d2h_bytes += p.bytes;
         ++step_d2h_ops;
       }

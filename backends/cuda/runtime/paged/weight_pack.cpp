@@ -53,7 +53,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   const flyx_model_desc& sd = sk.desc;
   const auto& wlayers = m->weight_layers;
   st.owner_model = m;
-  st.n_weight_layers = wlayers.size();
   CK(cudaGetDevice(&st.device));
   st.host_granule = vmm::granularity(/*host=*/true, st.device);
   // Every upload and tail save below goes through the runtime's lanes (kH2DCritical, kD2H): no copy stream of its own.
@@ -882,7 +881,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   }
 
   st.migrated = true;
-  st.from_skeleton = true;
   m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   if (m->release_draft_blocks) {
     m->release_draft_blocks();

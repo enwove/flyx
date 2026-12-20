@@ -34,7 +34,6 @@ ProcessMemorySample sample_process_memory();
 struct WorkingSetFloorResult {
   bool ok = false;
   bool hard_min = false;
-  size_t requested_min_bytes = 0;
   size_t applied_min_bytes = 0;
   uint32_t os_error = 0;
 };

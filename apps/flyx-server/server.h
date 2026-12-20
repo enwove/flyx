@@ -31,7 +31,6 @@ struct Config {
   bool cors_any = false;
   std::vector<std::string> cors_origins;  // as a browser writes them, lower case: "https://chat.example.com", "null"
   bool keep_billing_header = false;             // Anthropic: keep Claude Code's per-request billing line
-  int verbose = 0;
 };
 
 struct ListenConfig {
@@ -49,9 +48,6 @@ struct LanManage {
   }
   static bool effective_for(bool from_cli_v, bool saved_v, const ListenConfig& l, bool api_key_set) {
     return l.lan && !api_key_set && requested_for(from_cli_v, saved_v, api_key_set);
-  }
-  bool requested(bool api_key_set) const {
-    return requested_for(from_cli, saved.load(std::memory_order_acquire), api_key_set);
   }
   bool effective(const ListenConfig& l, bool api_key_set) const {
     return effective_for(from_cli, saved.load(std::memory_order_acquire), l, api_key_set);

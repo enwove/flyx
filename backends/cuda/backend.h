@@ -903,8 +903,6 @@ void expert_pages_retry_for_test(int ms);
 // Why expert pages are not supported here (empty where they are): the driver's VMM missing, turned off in this process
 // by a refusal of device pieces, or host-backed pages refused.
 std::string expert_pages_refusal();
-// Tests: VMM as a refusal of device pieces leaves it for the process (on), and back (off).
-void vmm_fallback_for_test(bool on);
 size_t pieces_floor();
 // Minimum VRAM reserve floor the backend requires for its device allocations (Windows WDDM: pieces_floor(); 0 elsewhere).
 uint64_t device_reserve_floor();
@@ -1053,7 +1051,6 @@ struct ModelAllocations {
 };
 
 struct flyx_bmodel : ModelAllocations {
-  bool cpu_expert_arithmetic = false;
   // ABI 84: the core's reads of the model file (flyx_open_options::file_reads) while bind copies the weights, and
   // (ABI 114, flyx_resource_plan::file_reads) while a phase-2 set_resource_plan packs the experts open deferred; null
   // outside those two calls, and where the core gives none (the loader reads the mapping).
@@ -1127,10 +1124,6 @@ struct flyx_bmodel : ModelAllocations {
   int hidden = 0, vocab = 0;  // the residual stream's width, the vocabulary
   flyx::cuda::ModelDrafters drafters;  // the step and block drafters' head blocks (drafter_family.h)
   int head_block = -1;                 // the head they read
-  // The MTP layer's own device allocations: those bind() made while it bound the blocks of the MTP layer's
-  // drafter_weights parts unpacked (paged weights; mtp_part_blocks_of).  The only planes bind_weights moves into
-  // those parts: an allocation another block made (a shared table, an earlier binding) is never moved with them.
-  std::set<const void*> mtp_part_allocs;
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
 
@@ -1395,7 +1388,6 @@ struct flyx_plan {
   // session's TreeRows, the accepted path compacted after the accept; tree_kv: the K/V caches its attention layers
   // write (flyx_seq::kv indices).  drafted: the drafter writes the TreeRows in the round, the launch does not.
   bool tree = false, drafted_tree = false, has_draft = false;
-  size_t resident_routes = 0; // per row, in fully resident MoE visits of a hybrid round
   std::vector<int> tree_kv;
   std::vector<int> checkpoints;  // sorted verify checkpoints for adaptive conditional round graph (empty: fixed width)
   // flyx_program's: how an adaptive round drafts and stops (FLYX_STOP_NONE: a fixed width); adaptive_graph.cpp.
@@ -1604,7 +1596,6 @@ struct flyx_seq {
   int pass_snap = -1, snap_pos = -1, snap_slot = 0, snap_rope_delta = 0;
   int want_snap = -1;  // prefill_snapshot's position for the next pass (-1: the last multiple it crosses)
   std::unique_ptr<flyx::cuda::BusBill> bus_bill;
-  flyx::cuda::BusBill::OpenMaintenance open_maintenance;
   unsigned long long seq_no = 0, read_no = 0;
   // Its last round ran with other sequences' (launch_batch): that round among the model's (BatchRounds::launched; 0:
   // the last launch that scored its head was its own, own_entry: a round alone, a prompt pass that chose a token,
@@ -2481,10 +2472,6 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
 int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
 int kv_pool_usage(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out);
-// Whether FLYX_KV_AUTO keeps a low-bit copy for the model: strata's kernels take every attention block that reads a
-// cache in tiers (none with sinks or rotary of its own; the shapes strata_supported names).  Where not, auto's
-// sequences read every position exactly whatever the switch asked.
-bool auto_keeps_copy(const flyx_bmodel* m);
 // homes (ABI 113, seq_kv_geometry): the target's caches' FLYX_KV_HOME_*, in the ABI 90 per-cache order.
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
                         size_t* gather_lse, std::vector<int8_t>* homes = nullptr);

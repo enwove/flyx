@@ -1636,7 +1636,6 @@ void PhaseSwitch::commit_bindings() {
   rt_.manifest_to_table_.swap(tp_.manifest_to_table);
   rt_.lists_ = std::move(tp_.lists);
   rt_.pull_ahead_ = tp_.pull_ahead;
-  rt_.peak_bytes_ = plan_.peak_bytes;
   if (tp_.simulate_pools) rt_.simulated_peak_dev_bytes_ = tp_.peak_dev_bytes;
   if (plan_.phase == 2u) {
     rt_.reserved_host_pool_bytes_ = size_t(plan_.host_peak_bytes);

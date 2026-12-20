@@ -254,10 +254,8 @@ struct DecodeDenseRing {
 struct PagedWeightsState {
   bool migrated = false;
   bool from_test = false;
-  bool from_skeleton = false;
   int device = 0;
   size_t host_granule = 0;
-  size_t n_weight_layers = 0;
   // No copy stream of its own: every load, bind and table copy goes through the paged runtime's TransferLanes (set by
   // materialize_from_disk and the test install; the runtime outlives this state).  ~PagedWeightsState drains them
   // before the tables they write go.

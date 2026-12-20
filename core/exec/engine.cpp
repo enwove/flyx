@@ -2739,7 +2739,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   const auto& primary_req = resources.primary;
   const auto& kv_geometry = primary_req.kv_geometry;
   const auto& manifest = shapes.prefill;
-  const auto& dec_manifest = shapes.decode;
 
   expert_heat_.clear();
   phys_to_first_visit_.clear();
