@@ -458,6 +458,28 @@ inline const std::vector<HcRuleCase>& hc_rule_cases() {
        ""},
       {"a WRITE's norm, which it never reads", [](M& m) { m.blocks[M::kWrite1].hc.norm = m.blocks[M::kRead1].hc.norm; },
        ""},
+      // beside READ and WRITE, a block that reads what the dynamic hyper-connections keep per row
+      {"a COLLAPSE before the head among READs and WRITEs",
+       [](M& m) { m.blocks[M::kReadHead].hc.phase = FLYX_HC_COLLAPSE; },
+       "hc block 8: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
+       "drafter's included)"},
+      {"a PLE block in a READ's place among READs and WRITEs",
+       [](M& m) {
+         m.blocks[M::kRead2] = flyx_block{};
+         m.blocks[M::kRead2].kind = FLYX_BLOCK_PLE;
+       },
+       "block 5: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
+       "drafter's included)"},
+      {"an MTP layer with hyper-connections in a READ's place",
+       [](M& m) {
+         flyx_block& b = m.blocks[M::kRead2];
+         b = flyx_block{};
+         b.kind = FLYX_BLOCK_MTP;
+         b.mtp.has_hc = 1;
+         b.mtp.embed = b.mtp.head = b.mtp.attn = b.mtp.mlp = b.mtp.hc_attn = b.mtp.hc_ffn = b.mtp.hc_head = -1;
+       },
+       "mtp block 5: an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a "
+       "drafter's included)"},
   };
   return cases;
 }

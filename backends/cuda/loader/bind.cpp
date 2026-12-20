@@ -2580,7 +2580,8 @@ constexpr interfaces::abi_checks::Implemented kImplemented{
 // first refusal, "" where the description keeps them.  The target's blocks are those of no drafter (an MTP's layer and
 // HC blocks, a kv-shared MTP's layers) and not an MLP an MoE runs beside its experts; a target with neither READ nor
 // WRITE is taken as before.  A weight layer (weight_layers) runs from a body up to the next mixer, the FFN after an
-// FFN, or the head.
+// FFN, or the head.  Then, READ or WRITE anywhere (hc_static), no block beside them that reads the HC norm rows
+// state.cpp then leaves out (hc_dynamic_beside_refusal).
 std::string hc_read_write_refusal(const flyx_model_desc& d) {
   namespace checks = interfaces::abi_checks;
   const int n = d.blocks ? std::max(d.n_blocks, 0) : 0;
@@ -2613,7 +2614,7 @@ std::string hc_read_write_refusal(const flyx_model_desc& d) {
   };
   bool any = false;
   for (int i = 0; i < n; ++i) any = any || read_or_write(target_hc(i));
-  if (!any) return "";
+  if (!any) return checks::hc_dynamic_beside_refusal(d);  // a drafter's READ or WRITE
   auto mixer = [&](int j) {
     const int k = d.blocks[j].kind;
     return k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_GDN || k == FLYX_BLOCK_REL_ATTN;
@@ -2677,7 +2678,7 @@ std::string hc_read_write_refusal(const flyx_model_desc& d) {
     }
     if (readers != 1) return refusal(i, checks::kHcSideReader);
   }
-  return "";
+  return checks::hc_dynamic_beside_refusal(d);
 }
 
 // The gated delta product's open rules (ABI 142: flyx_gdn_block's and flyx_state's updates, q, k, v, decay_min,

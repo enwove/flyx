@@ -496,7 +496,8 @@ void hyper_connection(RefSeq* s, const flyx_hc_block& b) {
 // core/interfaces/abi_checks.h's words.  The target's blocks are those of no drafter (an MTP's layer and HC blocks, a
 // kv-shared MTP's layers) and not an MLP an MoE runs beside its experts; a target with neither READ nor WRITE is taken
 // as before.  A weight layer (the CUDA backend's weight_layers) runs from a body up to the next mixer, the FFN after
-// an FFN, or the head.
+// an FFN, or the head.  Then, READ or WRITE anywhere, no block beside them that reads the dynamic hyper-connections'
+// rows (hc_dynamic_beside_refusal), as the CUDA backend refuses them.
 void check_hc_read_write(const flyx_model_desc& d) {
   namespace checks = flyx::interfaces::abi_checks;
   const int n = d.blocks ? std::max(d.n_blocks, 0) : 0;
@@ -527,9 +528,12 @@ void check_hc_read_write(const flyx_model_desc& d) {
   auto read_or_write = [](const flyx_hc_block* h) {
     return h && (h->phase == FLYX_HC_READ || h->phase == FLYX_HC_WRITE);
   };
+  auto dynamic_beside = [&] {
+    if (const std::string why = checks::hc_dynamic_beside_refusal(d); !why.empty()) throw std::runtime_error(why);
+  };
   bool any = false;
   for (int i = 0; i < n; ++i) any = any || read_or_write(target_hc(i));
-  if (!any) return;
+  if (!any) return dynamic_beside();  // a drafter's READ or WRITE
   auto mixer = [&](int j) {
     const int k = d.blocks[j].kind;
     return k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_GDN || k == FLYX_BLOCK_REL_ATTN;
@@ -594,6 +598,7 @@ void check_hc_read_write(const flyx_model_desc& d) {
     }
     if (readers != 1) refuse(i, checks::kHcSideReader);
   }
+  dynamic_beside();
 }
 
 // Oldest normalized activation first, followed by the newest token ID first. The unused ID tail starts at -1.

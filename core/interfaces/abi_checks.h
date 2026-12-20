@@ -190,6 +190,28 @@ inline constexpr const char* kHcSideReader =
     "HC READ's side rows not read, within its weight layer, by exactly one MoE with routed_from_side (no other side "
     "writer between them)";
 inline constexpr const char* kHcWriteAfterBody = "HC WRITE not right after its mixer or FFN";
+inline constexpr const char* kHcDynamicBeside =
+    "an HC MIX, SCATTER or COLLAPSE, an MTP layer's has_hc or a PLE block beside HC READ/WRITE (a drafter's included)";
+
+// HC READ and WRITE anywhere in a description (a drafter's included) make its streams static throughout: no block
+// beside them may read what the dynamic hyper-connections keep per row (an HC MIX, SCATTER or COLLAPSE, an MTP layer
+// with has_hc, a PLE block; the CUDA backend keeps no HC norm rows for such a model).  The first such block's refusal,
+// checked after a target's READ and WRITE rules (kHcFamilies names a target's MIX or SCATTER first); empty where none.
+inline std::string hc_dynamic_beside_refusal(const flyx_model_desc& d) {
+  const int n = d.blocks ? d.n_blocks : 0;
+  bool statics = false;
+  for (int i = 0; i < n; ++i)
+    statics = statics || (d.blocks[i].kind == FLYX_BLOCK_HC &&
+                          (d.blocks[i].hc.phase == FLYX_HC_READ || d.blocks[i].hc.phase == FLYX_HC_WRITE));
+  for (int i = 0; statics && i < n; ++i) {
+    const flyx_block& b = d.blocks[i];
+    const bool dynamic = b.kind == FLYX_BLOCK_HC && (b.hc.phase == FLYX_HC_MIX || b.hc.phase == FLYX_HC_SCATTER ||
+                                                     b.hc.phase == FLYX_HC_COLLAPSE);
+    if (dynamic || (b.kind == FLYX_BLOCK_MTP && b.mtp.has_hc) || b.kind == FLYX_BLOCK_PLE)
+      return block_refusal(b.kind, i, kHcDynamicBeside);
+  }
+  return {};
+}
 
 // The gated delta product (2.4 and the addendum's A1).
 inline constexpr const char* kGdnUpdatesRange = "updates below 0";
