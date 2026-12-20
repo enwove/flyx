@@ -1997,9 +1997,11 @@ static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
   if (!layout) return fail("reserve_resources: null layout");
   if (device_lost()) return fail_device_lost();
   if (!vmm_supported()) return fail("reserve_resources: CUDA VMM is not supported on this device");
+  // Both locks are held through the handler: launch, prefill, rewind and checkpoint read the plan it clears under
+  // residency_mu shared, and every other user of the direct K/V holds it gives back takes prefill_mu.
+  std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
   try {
-    std::unique_lock<std::shared_mutex> residency(m->residency_mu);
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
     paged::ensure_runtime(m);
     if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != 3u) {
       drain_model_weight_streams(m);
@@ -2033,9 +2035,10 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
   if (!layout) return fail("place_weights: null layout");
   if (device_lost()) return fail_device_lost();
   if (!vmm_supported()) return fail("place_weights: CUDA VMM is not supported on this device");
+  // Both locks are held through the handler, as in reserve_resources.
+  std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
   try {
-    std::unique_lock<std::shared_mutex> residency(m->residency_mu);
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
     // ABI 114: core's reader for deferred expert packing, scoped strictly to this call.
     struct PackReads {
       flyx_bmodel* m;
@@ -2085,9 +2088,11 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
   if (!plan) return fail(std::string(op) + ": null pass plan");
   if (device_lost()) return fail_device_lost();
   if (!vmm_supported()) return fail(std::string(op) + ": CUDA VMM is not supported on this device");
+  // Both locks are held through the handler, as in reserve_resources: it clears the plan or, with paged weights,
+  // reclaims pinned memory, trims the device pool and reports the objects' live host tiers.
+  std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
   try {
-    std::unique_lock<std::shared_mutex> residency(m->residency_mu);
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
     paged::ensure_runtime(m);
     const auto pub_t0 = std::chrono::steady_clock::now();
     // Drain only the streams on this model that can access migrating weight objects, and only when the resident
