@@ -20,6 +20,7 @@
 #include <stdexcept>
 
 #include "models/common/decoder_tree_model.h"
+#include "models/common/gdn_block.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/vision/qwen3vl.h"
@@ -47,23 +48,15 @@ struct Config {
 // MTP layer's in companion `companion` when >= 0.
 std::string gguf_name(const std::string& name, int layers, int companion) {
   if (const char* top = gguf_top_name(name)) return top;
-  static const std::map<std::string, std::string> mtp = {
-      {"mtp.fc", "nextn.eh_proj.weight"}, {"mtp.norm_emb", "nextn.enorm.weight"},
-      {"mtp.norm_hidden", "nextn.hnorm.weight"}, {"mtp.norm", "nextn.shared_head_norm.weight"}};
-  static const std::map<std::string, std::string> gdn_layer = {
-      {"gdn.qkv", "attn_qkv.weight"}, {"gdn.z", "attn_gate.weight"}, {"gdn.a", "ssm_alpha.weight"},
-      {"gdn.b", "ssm_beta.weight"}, {"gdn.out", "ssm_out.weight"}, {"gdn.conv", "ssm_conv1d.weight"},
-      {"gdn.A_log", "ssm_a"}, {"gdn.dt_bias", "ssm_dt.bias"}, {"gdn.norm", "ssm_norm.weight"}};
-  // The MTP layer is the block after the target's.
-  const std::string blk = "blk." + std::to_string(layers) + ".";
-  const std::string mtp_block = companion >= 0 ? ModelFile::companion_name(companion, blk) : blk;
-  if (auto m = mtp.find(name); m != mtp.end()) return mtp_block + m->second;
+  const std::string mtp_block = gguf_mtp_block(layers, companion);
+  if (const char* mtp = gguf_mtp_name(name)) return mtp_block + mtp;
   const bool in_mtp = name.starts_with("mtp.L0.");
   const size_t dot = in_mtp ? 6 : name.find('.', 8);  // "target.L<i>."
   const std::string block = in_mtp ? mtp_block : "blk." + name.substr(8, dot - 8) + ".";
   const std::string suffix = name.substr(dot + 1);
   if (const char* mapped = gguf_dense_layer_name(suffix, "post_attention_norm.weight")) return block + mapped;
-  return block + gdn_layer.at(suffix);
+  if (const char* mapped = gguf_gdn_layer_name(suffix)) return block + mapped;
+  throw std::out_of_range("no GGUF name for " + name);
 }
 
 void validate_config(const Config& f) {
@@ -217,44 +210,26 @@ int Qwen35::attention(const std::string& p, const Config& c, bool draft) {
 
 int Qwen35::gdn(const std::string& p, const Config& c) {
   Tables& T = tables_;
-  const int H = c.hidden, C = 2 * c.nk * c.dk + c.nv * c.dv;
   if (gguf_) {
     const std::string qkv = n(p + "gdn.qkv");
     const std::string bp = qkv.substr(0, qkv.size() - std::string("attn_qkv.weight").size());
-    T.split_merged(bp, "attn_qkv_gate.weight", "attn_qkv.weight", C, "attn_gate.weight", c.nv * c.dv);
+    T.split_merged(bp, "attn_qkv_gate.weight", "attn_qkv.weight", 2 * c.nk * c.dk + c.nv * c.dv, "attn_gate.weight",
+                   c.nv * c.dv);
     T.split_merged(bp, "ssm_beta_alpha.weight", "ssm_beta.weight", c.nv, "ssm_alpha.weight", c.nv);
   }
-  flyx_state st{};
-  st.kind = FLYX_STATE_GDN;
-  st.nk = c.nk;
-  st.nv = c.nv;
-  st.dk = c.dk;
-  st.dv = c.dv;
-  st.conv = c.conv;
-  st.head_order = gguf_ ? FLYX_GDN_HEADS_TILED : FLYX_GDN_HEADS_GROUPED;
   flyx_block b{};
   b.kind = FLYX_BLOCK_GDN;
   auto& g = b.gdn;
-  g.hidden = H;
+  g.hidden = c.hidden;
   g.nk = c.nk;
   g.nv = c.nv;
   g.dk = c.dk;
   g.dv = c.dv;
   g.conv = c.conv;
-  g.head_order = st.head_order;
+  g.head_order = gguf_ ? FLYX_GDN_HEADS_TILED : FLYX_GDN_HEADS_GROUPED;
   g.decay = gguf_ ? FLYX_GDN_DECAY_NEG_EXP : FLYX_GDN_DECAY_LOG;
-  g.norm = T.norm(n(p + "in_norm"), H, one(), c.eps);
-  g.qkv = T.weight(n(p + "gdn.qkv"), {C, H});
-  g.z = T.weight(n(p + "gdn.z"), {c.nv * c.dv, H});
-  g.b = T.weight(n(p + "gdn.b"), {c.nv, H});
-  g.a = T.weight(n(p + "gdn.a"), {c.nv, H});
-  g.out = T.weight(n(p + "gdn.out"), {H, c.nv * c.dv});
-  g.conv_w = T.weight(n(p + "gdn.conv"), {C, c.conv});
-  g.A_log = T.weight(n(p + "gdn.A_log"), {c.nv});
-  g.dt_bias = T.weight(n(p + "gdn.dt_bias"), {c.nv});
-  g.out_norm = T.norm(n(p + "gdn.norm"), c.dv, 0.0, c.eps);
-  g.state = T.state(st);
-  return T.block(b);
+  g.norm = T.norm(n(p + "in_norm"), c.hidden, one(), c.eps);
+  return common::gdn_block(T, b, [&](const std::string& suffix) { return n(p + suffix); }, c.eps);
 }
 
 int Qwen35::mlp(const std::string& p, const Config& c) {
@@ -294,8 +269,8 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
     return gguf_ ? gguf_name(canonical, layers_, comp) : canonical;
   };
   // The layer's tensors are named through n(), which reads mtp_companion_ (set below, before any block is built).
-  mtp_hooks.build_layer = [this, &c](int) -> std::pair<int, int> {
-    return {attention("mtp.L0.", c, true), mlp("mtp.L0.", c)};
+  mtp_hooks.build_blocks = [this, &c](int) -> drafters::MtpLayerBlocks {
+    return {.attn = attention("mtp.L0.", c, true), .mlp = mlp("mtp.L0.", c)};
   };
 
   std::vector<int> unclaimed;

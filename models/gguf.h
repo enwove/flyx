@@ -163,4 +163,35 @@ inline const char* gguf_dense_layer_name(std::string_view suffix, const char* po
   return nullptr;
 }
 
+// A Gated DeltaNet layer's tensor (python/convert's suffix: "gdn.qkv") in a GGUF block; null for another suffix.
+inline const char* gguf_gdn_layer_name(std::string_view suffix) {
+  if (suffix == "gdn.qkv") return "attn_qkv.weight";
+  if (suffix == "gdn.z") return "attn_gate.weight";
+  if (suffix == "gdn.a") return "ssm_alpha.weight";
+  if (suffix == "gdn.b") return "ssm_beta.weight";
+  if (suffix == "gdn.out") return "ssm_out.weight";
+  if (suffix == "gdn.conv") return "ssm_conv1d.weight";
+  if (suffix == "gdn.A_log") return "ssm_a";
+  if (suffix == "gdn.dt_bias") return "ssm_dt.bias";
+  if (suffix == "gdn.norm") return "ssm_norm.weight";
+  return nullptr;
+}
+
+// An MTP layer's GGUF block: the one after the target's `layers` ("blk.<layers>."), in companion `companion` when
+// >= 0.
+inline std::string gguf_mtp_block(int layers, int companion) {
+  const std::string blk = "blk." + std::to_string(layers) + ".";
+  return companion >= 0 ? ModelFile::companion_name(companion, blk) : blk;
+}
+
+// An MTP layer's own tensor (python/convert's top-level "mtp.fc", "mtp.norm_emb", "mtp.norm_hidden", "mtp.norm") in
+// its GGUF block; null for another name.
+inline const char* gguf_mtp_name(std::string_view canonical) {
+  if (canonical == "mtp.fc") return "nextn.eh_proj.weight";
+  if (canonical == "mtp.norm_emb") return "nextn.enorm.weight";
+  if (canonical == "mtp.norm_hidden") return "nextn.hnorm.weight";
+  if (canonical == "mtp.norm") return "nextn.shared_head_norm.weight";
+  return nullptr;
+}
+
 }  // namespace flyx::models
