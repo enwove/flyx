@@ -1843,8 +1843,14 @@ std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_ro
 
     // Keep the narrowest aligned kernel that covers this pass within the slice limit.
     // Rounding it up to the next power of two can force a second pass over all weights.
-    const int64_t min_width = slices.count > 0 ? ((pr - 1) / (align * slices.count) + 1) * align : 0;
-    if (min_width >= pr || min_width > sub_cap) continue;
+    // The limit bounds how far a kernel narrows below its pass, never how wide the pass is: where `count` sub-passes
+    // would be wider than the kernel cap, the pass is cut at the cap into as many as its rows need.
+    if (slices.count == kPassByPass) continue;
+    const int64_t cap_width = int64_t(sub_cap) / align * align;
+    if (slices.count > 0 && cap_width <= 0) continue;  // no aligned kernel within the cap
+    const int64_t min_width =
+        slices.count > 0 ? std::min(((pr - 1) / (align * slices.count) + 1) * align, cap_width) : 0;
+    if (min_width >= pr) continue;
     for (int width : widths) {
       if (width >= pr || width > sub_cap) continue;
       const int sub = std::max(width, int(min_width));

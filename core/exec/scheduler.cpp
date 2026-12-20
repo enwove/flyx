@@ -480,7 +480,7 @@ int Scheduler::count_tokens(const Request& in, std::string* err) {
       if (!ri.image) return *err = "missing image data in multimodal message", -1;
       interfaces::RgbImage rgb;
       if (!vision::decode_image_bytes(ri.image->bytes.data(), ri.image->bytes.size(), &rgb, err)) return -1;
-      const int budget = Engine::image_token_budget_for(budget_ctx, vmax, ri.image->detail);
+      const int budget = Engine::image_token_budget_for(budget_ctx, vmax, va->max_tokens(), ri.image->detail);
       interfaces::PreparedMedia pm;
       if (!va->preprocess(rgb, budget, &pm, err)) return -1;
       total += static_cast<int>(pm.tokens.size()) - 1;  // replaces the single placeholder token

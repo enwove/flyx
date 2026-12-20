@@ -125,9 +125,11 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     bool any_moe = false;
     bool has_q4k_moe = false;
     bool has_nvfp4_moe = false;
+    int expert_k = 0;  // the first target MoE block's hidden size: the K of its cold experts' gate|up dots
     for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
       if (non_target_blk[bi] || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
       const auto& moe = std::get<MoeBlock>(m->blocks[bi]);
+      if (!any_moe) expert_k = moe.hidden;
       any_moe = true;
       scan_moe_dtypes(moe, &has_q4k_moe, &has_nvfp4_moe);
       if (all_moe_bit_exact && !paged::moe_cold_cpu_bit_exact(moe, out->rounds)) {
@@ -140,7 +142,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     {
       std::lock_guard<std::mutex> lock(m->plan_rates_mu);
       if (!m->plan_rates_ready) {
-        m->plan_rates = expert_path_rates(m->opt);
+        m->plan_rates = expert_path_rates(m->opt, nullptr, expert_k);
         m->plan_machine = expert_path_machine_key(m->opt);
         m->plan_rates_ready = true;
       }

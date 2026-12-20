@@ -373,6 +373,27 @@ bool smart_resize_dims(int h, int w, int factor, int64_t min_pixels, int64_t max
   return true;
 }
 
+namespace {
+// `tokens` merged patches of merge_size x merge_size patches each, within an int32.
+int32_t merged_patches(int64_t tokens, int merge_size) {
+  const int64_t m = std::max(1, merge_size);
+  return int32_t(std::min<int64_t>(tokens * m * m, std::numeric_limits<int32_t>::max()));
+}
+}  // namespace
+
+int32_t Qwen35VisionAdapter::max_tokens() const {
+  const int64_t factor = int64_t(p_.patch_size) * p_.merge_size, cell = factor * factor;
+  if (cell <= 0) return 0;
+  // smart_resize_dims: sides multiples of factor, within max_pixels (at least one merged patch's) whatever the budget
+  return int32_t(std::min<int64_t>(std::max(p_.max_pixels, cell) / cell, std::numeric_limits<int32_t>::max()));
+}
+
+int32_t Qwen35VisionAdapter::max_patches() const { return merged_patches(max_tokens(), p_.merge_size); }
+
+int32_t MuseGlimmerVisionAdapter::max_patches() const { return merged_patches(max_tokens(), p_.merge_size); }
+
+int32_t Inkling2VisionAdapter::max_patches() const { return merged_patches(max_tokens(), p_.merge_size); }
+
 bool Qwen35VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_tokens_budget,
                                      interfaces::PreparedMedia* out, std::string* err) const {
   *out = {};
@@ -515,7 +536,7 @@ bool Inkling2VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_
     return false;
   }
   const int P = p_.patch_size, M = p_.merge_size, tile = P * M;
-  const int budget = max_tokens_budget > 0 ? max_tokens_budget : 4096;
+  const int budget = max_tokens_budget > 0 ? max_tokens_budget : kMaxTokens;
   int w = img.width, h = img.height;
   int cols = (w - 1) / tile + 1, rows = (h - 1) / tile + 1;
   std::vector<float> resized;

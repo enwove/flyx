@@ -30,10 +30,10 @@ CUDA refuses given-tree and DFlash2 tree plans for a program containing relative
 
 ## 3. DFlash2 Dynamic Trees (ABI 24, `--draft-trees`)
 
-DFlash2 scores 16 candidates per slot across 7 draft positions. With `FLYX_DRAFT_TREE` (enabled via `--draft-trees` or `FLYX_DRAFT_TREES=1`):
+DFlash2 scores 16 candidates per slot at each draft position its block reaches: 7 for a block of 8, 15 for a block of 16. With `FLYX_DRAFT_TREE` (enabled via `--draft-trees` or `FLYX_DRAFT_TREES=1`):
 - `selector_tree` (verified against `ops/draft/ref.h::best_first_tree`) writes a dynamic tree directly on device into `TreeRows` (zero host upload; one CUDA graph per width `9`, `11`, `15`):
-  - **Trunk first:** Preserves the greedy chain walk so a tree never accepts fewer tokens than its chain.
-  - **Best-first branches:** Expands highest log-probability path children (EAGLE-2 style) over the remaining draft budget.
+  - **Trunk first:** the tree's first `ops::tree_trunk(width, positions)` drafts are the selector walk's chain (sampling: its coupled chain), at most `FLYX_SEQUENTIAL_TRUNK` = 7 drafts, so a tree never accepts fewer tokens than the chain of its trunk, and `SpecController` learns the chain's acceptance by position from it (`Engine::round_trunks` counts the same trunk).  The cap matters where the block reaches past the tree: a trunk as long as a block of 16 (15 positions) would make every tree of 9, 11 or 15 drafts its whole chain, with no branch.  Capped, every tree is the chain of 7 and 2, 4 or 8 branches whatever the block; trees over a block of 8 are unchanged.
+  - **Best-first branches:** Expands highest log-probability path children (EAGLE-2 style) over the remaining draft budget, the trunk's last node among them: where the scores are confident, best first extends the chain to the block's last position (a node there has no children).
 - `SpecController` times each tree width at load alongside chains and runs trees only when learned branch yield per round cost beats every chain. Off by default because on current 27B hardware, extra rows beyond width 8 cost more than the +0.15–0.23 extra tokens yielded by branches.
 - **DSpark** grows the same trees from its Markov walk: a position's candidates are its row's (the block is not causal, so every branch shares them), each child scored by the head's logit plus the Markov bias from its parent's token, over up to 1024 candidates a position (`selector_tree`'s dynamic shared memory). Sampling, the trunk is the walk's coupled chain. On by default with a DSpark drafter on a Qwen3 or Llama target (`--no-draft-trees` turns them off), where a tree of 15 drafts costs about a chain of 7: Qwen3-8B bf16 on an RTX PRO 6000 (DeepSpec's 9 datasets, 20 prompts each, greedy) verified 5.51 tokens a round against 5.01 for chains of 7 (360 against 334 tok/s), above DeepSpec's own evaluator (chains) on every dataset.
 
@@ -45,7 +45,8 @@ EAGLE-4 drafts a step at a time, so its trees grow as EAGLE-2's (`backends/cuda/
 
 ## 4. Verification
 
-- `cuda_ops` (`test_select`): `selector_tree` vs `best_first_tree`.
+- `cuda_ops` (`test_select`): `selector_tree` vs `best_first_tree`, greedy and sampled, over 3 to 15 positions (trees of 9, 11 and 15 over as many positions: a trunk of 7, branches where the scores are uncertain, the walk's chain to the last position where they are confident).
+- `draft_tree` (CPU, `tests/ops/draft/tree_test.cpp`): `best_first_tree`'s trunk (the walk's chain, greedy and coupled) and best-first order checked by brute force, leaves at the last position, siblings distinct, and trees over 7 positions the same as before the trunk's cap.
 - `golden_test` (CUDA, across BF16, NVFP4, unfused, GDN 128, tensor-core attention, Qwen3 BF16/GGUF): hides plain decoding's continuation on random paths inside 3/7/15-draft trees over 20 rounds (greedy, seeded sampling, penalties, FP8 KV, `min_p = 1.0`), asserting bit-exact tokens, exact path acceptance, and bit-exact subsequent MTP drafter rings after compaction.
 - `tree_bench MODEL [--ctx-at P] [--drafted T]`: measures verification cost vs plain decoding break-even (`t(R) / t(1)`).
 

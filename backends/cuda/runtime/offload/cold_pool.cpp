@@ -2,11 +2,14 @@
 #include "backends/cuda/runtime/offload/cold_pool.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -94,6 +97,105 @@ int cpu_static_threads(int cpu_quota_milli) {
   const int cores = physical_cores();
   const int usable = cpu_quota_milli > 0 ? std::min(std::max(1, cpu_quota_milli / 1000), cores) : cores;
   return std::clamp(usable, 1, 64);
+}
+
+namespace {
+#if defined(_WIN32)
+// The processor information of one relationship (RelationProcessorCore, RelationCache); empty where none is given.
+std::vector<char> processor_info(LOGICAL_PROCESSOR_RELATIONSHIP relation) {
+  DWORD bytes = 0;
+  GetLogicalProcessorInformationEx(relation, nullptr, &bytes);
+  std::vector<char> buf(bytes);
+  auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
+  if (!bytes || !GetLogicalProcessorInformationEx(relation, info, &bytes)) return {};
+  buf.resize(bytes);
+  return buf;
+}
+// Group 0's processors this process may run on (all of them where the mask says nothing: a process with threads in
+// several groups gets zeros); the other groups' are counted whole, as physical_cores counts their cores.
+KAFFINITY process_mask() {
+  DWORD_PTR process = 0, system = 0;
+  if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || process == 0) return ~KAFFINITY(0);
+  return KAFFINITY(process);
+}
+KAFFINITY usable(const GROUP_AFFINITY& g, KAFFINITY process) { return g.Group != 0 ? g.Mask : g.Mask & process; }
+#elif defined(__linux__)
+// A sysfs cache size ("32768K", "1M"), bytes; 0 where unreadable.
+size_t cache_size_bytes(const std::string& text) {
+  char* end = nullptr;
+  const unsigned long long n = std::strtoull(text.c_str(), &end, 10);
+  if (!end || end == text.c_str()) return 0;
+  switch (*end) {
+    case 'K': case 'k': return size_t(n) << 10;
+    case 'M': case 'm': return size_t(n) << 20;
+    case 'G': case 'g': return size_t(n) << 30;
+    default: return size_t(n);
+  }
+}
+#endif
+}  // namespace
+
+int process_cpus() {
+#if defined(_WIN32)
+  const std::vector<char> buf = processor_info(RelationProcessorCore);
+  const KAFFINITY process = process_mask();
+  int cpus = 0;
+  for (size_t at = 0; at + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= buf.size();) {
+    const auto* p = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + at);
+    if (p->Size == 0) break;
+    if (p->Relationship == RelationProcessorCore && p->Processor.GroupCount > 0)
+      cpus += std::popcount(uint64_t(usable(p->Processor.GroupMask[0], process)));
+    at += p->Size;
+  }
+  return cpus > 0 ? cpus : int(std::max(1u, std::thread::hardware_concurrency()));
+#elif defined(__linux__)
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) == 0) return std::max(1, CPU_COUNT(&set));
+  return int(std::max(1u, std::thread::hardware_concurrency()));
+#else
+  return int(std::max(1u, std::thread::hardware_concurrency()));
+#endif
+}
+
+size_t last_level_cache_bytes() {
+#if defined(_WIN32)
+  const std::vector<char> buf = processor_info(RelationCache);
+  const KAFFINITY process = process_mask();
+  size_t total = 0;
+  for (size_t at = 0; at + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= buf.size();) {
+    const auto* p = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + at);
+    if (p->Size == 0) break;
+    // One entry a cache; its processors in GroupMask (the first of GroupMasks where a cache spans groups).
+    if (p->Relationship == RelationCache && p->Cache.Level == 3 &&
+        (p->Cache.Type == CacheUnified || p->Cache.Type == CacheData) && usable(p->Cache.GroupMask, process) != 0)
+      total += size_t(p->Cache.CacheSize);
+    at += p->Size;
+  }
+  return total;
+#elif defined(__linux__)
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  const bool own = sched_getaffinity(0, sizeof(set), &set) == 0;
+  const int last = own ? CPU_SETSIZE : int(std::max(1u, std::thread::hardware_concurrency()));
+  std::set<std::string> seen;  // a cache's processors (shared_cpu_map): each cache once
+  size_t total = 0;
+  for (int c = 0; c < last; ++c) {
+    if (own && !CPU_ISSET(c, &set)) continue;
+    const std::string cpu = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cache/index";
+    for (int i = 0; i < 16; ++i) {
+      const std::string base = cpu + std::to_string(i) + "/";
+      const std::string level = first_line(base + "level");
+      if (level.empty()) break;
+      const std::string type = first_line(base + "type");
+      if (std::atoi(level.c_str()) != 3 || type.rfind("Instruction", 0) == 0) continue;
+      if (seen.insert(first_line(base + "shared_cpu_map")).second) total += cache_size_bytes(first_line(base + "size"));
+    }
+  }
+  return total;
+#else
+  return 0;
+#endif
 }
 
 ColdPool::ColdPool(int threads, int spin_us, const volatile int32_t* cap)

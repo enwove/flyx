@@ -1276,6 +1276,67 @@ void fp8_cache_shapes() {
   a.hd = m.states.kv[0].hd = 256;
   a.rot = 64;
   require(supported(&m, a, &why), "an FP8 cache at head dim 256, 4 query heads a KV head");
+  // Qwen3-14B's global layers: 40 query heads over 8 KV heads of 128, 5 a KV head, which no grouped kernel has
+  a.hd = m.states.kv[0].hd = 128;
+  a.nh = 40;
+  a.nkv = m.states.kv[0].nkv = 8;
+  require(!supported(&m, a, &why) && why.find("an FP8 KV cache needs") != std::string::npos &&
+              why.find("5 (40 over 8) at head dim 128") != std::string::npos,
+          ("an FP8 cache of 5 query heads a KV head is refused, naming the block's shape: " + why).c_str());
+}
+
+// A target attention block of 5 query heads a KV head at head dim 128 (Qwen3-14B's), which the FP8 kernels lack: open
+// refuses its cache in FP8 (kv_fp8=1: an explicit --kv fp8), naming the shape, and opens it in binary16 (kv_fp8=0:
+// what the default K/V takes there, core/exec/engine.cpp load_unified).
+void target_kv_fp8_unsupported_shape() {
+  const flyx_backend_api* api = flyx_backend_get_api();
+  constexpr int H = 64, HD = 128, NH = 40, NKV = 8;
+  std::vector<uint16_t> w_q(size_t(NH * HD) * H, 0x3C00u);
+  std::vector<uint16_t> w_kv(size_t(NKV * HD) * H, 0x3C00u);
+  std::vector<uint16_t> w_o(size_t(H) * (NH * HD), 0x3C00u);
+  flyx_tensor_view views[3]{};
+  views[0].name = "q", views[0].dtype = FLYX_DT_BF16, views[0].ndim = 2;
+  views[0].shape[0] = NH * HD, views[0].shape[1] = H, views[0].data = w_q.data(), views[0].nbytes = w_q.size() * 2;
+  views[1].name = "kv", views[1].dtype = FLYX_DT_BF16, views[1].ndim = 2;
+  views[1].shape[0] = NKV * HD, views[1].shape[1] = H, views[1].data = w_kv.data(), views[1].nbytes = w_kv.size() * 2;
+  views[2].name = "o", views[2].dtype = FLYX_DT_BF16, views[2].ndim = 2;
+  views[2].shape[0] = H, views[2].shape[1] = NH * HD, views[2].data = w_o.data(), views[2].nbytes = w_o.size() * 2;
+  flyx_weight weights[3] = {{&views[0]}, {&views[1]}, {&views[2]}};
+  flyx_state st{};
+  st.kind = FLYX_STATE_KV, st.layers = 1, st.n_kv = NKV, st.head_dim = HD, st.draft = 0;
+  flyx_block blk{};
+  blk.kind = FLYX_BLOCK_ATTN;
+  blk.attn.hidden = H, blk.attn.n_heads = NH, blk.attn.n_kv = NKV, blk.attn.head_dim = HD;
+  blk.attn.theta = 10000.0, blk.attn.body_only = 1;
+  blk.attn.q = 0, blk.attn.k = 1, blk.attn.v = 1, blk.attn.o = 2;
+  blk.attn.q_norm.w = blk.attn.k_norm.w = blk.attn.norm.w = blk.attn.post_norm.w = -1;
+  blk.attn.kv = 0;
+  flyx_model_desc desc{};
+  desc.hidden = H, desc.vocab = 64, desc.weights = weights, desc.n_weights = 3;
+  desc.blocks = &blk, desc.n_blocks = 1, desc.states = &st, desc.n_states = 1;
+  flyx_open_options opts{};
+  opts.max_ctx = 64;
+
+  opts.kv_fp8 = 1;
+  flyx_bmodel* bm = nullptr;
+  const int refused = api->open(&desc, &opts, &bm);
+  const std::string why = refused != 0 && api->last_error() ? api->last_error() : "";
+  require(refused == -1 && bm == nullptr && why.find("an FP8 KV cache needs") != std::string::npos &&
+              why.find("5 (40 over 8) at head dim 128") != std::string::npos,
+          ("a target attention block of 5 query heads a KV head refuses kv_fp8=1 plainly (-1), naming its shape: " +
+           why)
+              .c_str());
+  if (bm) api->close(bm);
+
+  opts.kv_fp8 = 0;
+  bm = nullptr;
+  require(api->open(&desc, &opts, &bm) == 0 && bm != nullptr,
+          "the same target attention block opens under kv_fp8=0 (the default K/V's binary16)");
+  if (bm) {
+    require(bm->states.kv.size() == 1 && !bm->states.kv[0].fp8 && !bm->states.kv[0].draft,
+            "its target K/V cache is binary16");
+    api->close(bm);
+  }
 }
 
 // A draft attention block whose shape FP8 causal kernels reject (e.g. 12 query heads per KV head on an MTP layer
@@ -3739,6 +3800,84 @@ void packed_drafter(bool compact) {
   require(std::string(held_precision({&lin})) == (compact ? "nvfp4" : "q8"), "a drafter's precision as it is held");
 }
 
+// An untied head of NVFP4 rows binds as the file's planes (HeadBlock::wn, no bf16 copy): the head_weights object
+// measures the planes' bytes (probe_packed_weight_bytes' measure-only bind), its draft logits read the same planes, its
+// 1-bit copy is made from them, and its fixups move both when the object moves.  A tied head, or a clustered assistant
+// head (its pick gathers bf16 rows), keeps its bf16 rows.
+void native_nvfp4_head() {
+  constexpr int V = 1100, K = 128;  // past kDraftPickFloats tokens; two GGML NVFP4 blocks a row
+  std::vector<uint8_t> file(size_t(V) * (K / 64) * 36);
+  flyx_tensor_view head_view{"output.weight", FLYX_DT_GGML_NVFP4, 2, {V, K}, file.data(), file.size()};
+  flyx_tensor_view table_view{"token_embd.weight", FLYX_DT_BF16, 2, {V, K}, nullptr, size_t(V) * K * 2};
+  flyx_weight weights[2] = {{&head_view}, {&table_view}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_HEAD;
+  blocks[0].head.hidden = K;
+  blocks[0].head.vocab = V;
+  blocks[0].head.w = 0;
+  blocks[0].head.norm.w = -1;
+  blocks[1].kind = FLYX_BLOCK_EMBED;
+  blocks[1].embed.table = 1;
+  blocks[1].embed.norm.w = -1;
+  flyx_model_desc desc{};
+  desc.n_weights = 2;
+  desc.weights = weights;
+  desc.n_blocks = 2;
+  desc.blocks = blocks;
+  desc.hidden = K;
+  desc.vocab = V;
+  BackendOptions options;
+  flyx_bmodel m(options);
+  m.hidden = K;
+  auto bind_head = [&](size_t* bytes) {
+    WeightLoader loader(&m, desc);
+    SlabSink sink{};
+    sink.measure_only = true;
+    m.slab_sink = &sink;
+    Block b = bind_single_block(loader, desc, 0, StateMap{}, DraftQuants{}, DraftQuant::kNone, false, nullptr, nullptr,
+                                -1, nullptr);
+    m.slab_sink = nullptr;
+    *bytes = sink.cursor;
+    return b;
+  };
+  auto align = [](size_t v) { return (v + 255) & ~size_t(255); };
+  const size_t planes = align(align(size_t(V) * K / 2) + size_t(V) * K / 16) + size_t(V) * sizeof(float);
+  const size_t widened = size_t(V) * K * sizeof(uint16_t);
+
+  size_t bytes = 0;
+  Block b = bind_head(&bytes);
+  HeadBlock& h = std::get<HeadBlock>(b);
+  require(!h.w && !h.wb.data && h.wn.q && h.wn.s && h.wn.rs && !h.wn.packed() && !h.wn.w,
+          "an untied NVFP4 head binds as its planes, no bf16 copy");
+  require(h.draft.q == h.wn.q && h.draft.s == h.wn.s && h.draft.rs == h.wn.rs, "its draft logits read the same planes");
+  require(bytes == planes && bytes < widened / 3, "the head object measures the planes' bytes, not bf16's");
+  require(want_sign_head(h, options), "its 1-bit copy is made from the planes");
+  std::vector<PagedFixup> fixups;
+  const auto* base = reinterpret_cast<const uint8_t*>(h.wn.q);  // the measure's first carve
+  collect_block_slab_fixups(b, base, bytes, &fixups);
+  std::vector<uint8_t> moved(bytes);
+  for (const PagedFixup& f : fixups) f.set(moved.data() + f.offset);
+  const size_t s_at = align(size_t(V) * K / 2), rs_at = align(s_at + size_t(V) * K / 16);
+  require(fixups.size() == 6 && h.wn.q == moved.data() && h.wn.s == moved.data() + s_at &&
+              reinterpret_cast<uint8_t*>(h.wn.rs) == moved.data() + rs_at && h.draft.q == h.wn.q &&
+              h.draft.s == h.wn.s && h.draft.rs == h.wn.rs,
+          "a moved head object moves the planes the head and its drafts read");
+
+  blocks[1].embed.table = 0;  // tied: the embedding's table
+  h = std::get<HeadBlock>(bind_head(&bytes));
+  require(h.w && !h.wn.q && !h.draft.q && bytes == widened, "a tied NVFP4 head keeps its bf16 rows");
+  blocks[1].embed.table = 1;
+
+  blocks[2].kind = FLYX_BLOCK_KV_SHARED_MTP;  // a clustered assistant head
+  blocks[2].kv_shared_mtp.head = 0;
+  blocks[2].kv_shared_mtp.target_head = 0;
+  blocks[2].kv_shared_mtp.centroids = 1;
+  blocks[2].kv_shared_mtp.n_centroids = 16;
+  desc.n_blocks = 3;
+  h = std::get<HeadBlock>(bind_head(&bytes));
+  require(h.w && !h.wn.q && bytes == widened, "a clustered assistant head keeps its bf16 rows");
+}
+
 void held_labels() {
   Lin dense, fp4, q8, q4k, unbound;
   dense.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
@@ -6054,6 +6193,7 @@ int main(int argc, char** argv) {
     clustered_assistant_head();
     sign_head_widths();
     fp8_cache_shapes();
+    target_kv_fp8_unsupported_shape();
     draft_kv_fp8_unsupported_falls_back_to_kv16();
     sparse_attention_head_dim();
     post_norm_adapters();
@@ -6088,6 +6228,7 @@ int main(int argc, char** argv) {
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
     packed_drafter(true);
+    native_nvfp4_head();
     tuning_loop_gate();
     held_labels();
     env_aliases();

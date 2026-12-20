@@ -165,6 +165,127 @@ nt = 1
 warps = 16
 unroll = 4
 
+# The wide-tile TMA kernel (gemm_decode_nvfp4_tma.cu, sm_120a; K % 256 == 0): bn weight rows a block of cw consumer
+# warps and a producer warp, a ring of `stages` stages of 256 values of K, the rows read from shared memory once a
+# stage; split 1: persistent blocks share a tile's chunks (through the round scratch's round_parts, which a scratch
+# has only with 8-bit inputs: an NVFP4 model's runs whole tiles), else each takes whole tiles.
+# Elsewhere the plain kernel of nt, warps and unroll runs instead (the partition's default instance).  The bits of the
+# partition (span, chunks) in every case.  Measured on the RTX 5070 Ti alone, so no rule of [defaults] names one.
+[[nvfp4_skinny]]
+span = 128
+chunks = 4
+nt = 1
+warps = 4
+unroll = 4
+bn = 128
+cw = 8
+stages = 3
+[[nvfp4_skinny]]
+span = 128
+chunks = 4
+nt = 1
+warps = 4
+unroll = 4
+bn = 128
+cw = 8
+stages = 3
+split = 1
+[[nvfp4_skinny]]
+span = 128
+chunks = 4
+nt = 1
+warps = 4
+unroll = 4
+bn = 64
+cw = 4
+stages = 4
+[[nvfp4_skinny]]
+span = 128
+chunks = 4
+nt = 1
+warps = 4
+unroll = 4
+bn = 64
+cw = 4
+stages = 4
+split = 1
+[[nvfp4_skinny]]
+span = 128
+chunks = 8
+nt = 1
+warps = 8
+unroll = 4
+bn = 128
+cw = 8
+stages = 3
+[[nvfp4_skinny]]
+span = 128
+chunks = 8
+nt = 1
+warps = 8
+unroll = 4
+bn = 128
+cw = 8
+stages = 3
+split = 1
+[[nvfp4_skinny]]
+span = 128
+chunks = 8
+nt = 1
+warps = 8
+unroll = 4
+bn = 64
+cw = 4
+stages = 4
+[[nvfp4_skinny]]
+span = 128
+chunks = 8
+nt = 1
+warps = 8
+unroll = 4
+bn = 64
+cw = 4
+stages = 4
+split = 1
+[[nvfp4_skinny]]
+span = 128
+chunks = 16
+nt = 1
+warps = 16
+unroll = 2
+bn = 128
+cw = 8
+stages = 3
+[[nvfp4_skinny]]
+span = 128
+chunks = 16
+nt = 1
+warps = 16
+unroll = 2
+bn = 128
+cw = 8
+stages = 3
+split = 1
+[[nvfp4_skinny]]
+span = 128
+chunks = 16
+nt = 1
+warps = 16
+unroll = 2
+bn = 64
+cw = 4
+stages = 4
+[[nvfp4_skinny]]
+span = 128
+chunks = 16
+nt = 1
+warps = 16
+unroll = 2
+bn = 64
+cw = 4
+stages = 4
+split = 1
+
 # GGML block weights (GGUF files), 1..16 rows: nt tiles of 8 columns a warp; nw warps on neighbouring columns
 # share a window of activations; kw such groups of warps each take a run of K on the same columns.  Every one
 # gives the same bits.

@@ -855,12 +855,12 @@ void test_session_eviction_and_parked_divergence(const char* model) {
   }
 
   // 6b. Parked-session SnapshotStore preservation of Divergence checkpoints:
-  // Run Conv A steps 1 & 2 (so step 2 places a Divergence checkpoint >= kSnapshotWorth=256), park Conv A into
+  // Run Conv A steps 1 & 2 (so step 2 places a Divergence checkpoint >= kSnapshotFloorTokens=256), park Conv A into
   // SnapshotStore via Conv B on a single Session, then resume Conv A step 3 from SnapshotStore right at step 2's
   // divergence point!
   {
     const auto steps = build_agent_transcript(engine, 4);
-    // Step 1's div_pos is 120+140=260 (>= kSnapshotWorth=256); step 2's div_pos is 400.
+    // Step 1's div_pos is 120+140=260 (>= kSnapshotFloorTokens=256); step 2's div_pos is 400.
     SnapshotStore store(4 * SnapshotStore::kPieceBytes);
     Session s(&engine);
     check(s.init(&err), "parked div session init: " + err);

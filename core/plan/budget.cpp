@@ -15,15 +15,22 @@ namespace {
 constexpr uint64_t kWddmMallocFloor = 768ull << 20;
 constexpr uint64_t kPagedReserve = kWddmMallocFloor + (64ull << 20);
 constexpr uint64_t kPrefillRemapPad = 128ull << 20;
+constexpr uint64_t kReserveLeast = 384ull << 20;
+// Off WDDM memory the device's share stops here: what the reserve absorbs on a Linux GPU (the driver's and the
+// runtime's allocations past the ledger: graphs, module loads, pool rounding) does not grow with the card, so a fortieth
+// of 80 to 192 GB (2 to 4.8 GB) kept that much of the card from every session.  1 GiB is the share of a 40 GiB card.
+constexpr uint64_t kUnpagedReserveMost = 1ull << 30;
 }  // namespace
 
-uint64_t device_reserve(uint64_t total_vram, bool gpu_paged) {
-  const uint64_t base = std::max<uint64_t>(384ull << 20, total_vram / 40);
-  return gpu_paged ? std::max(base, kPagedReserve) : base;
+uint64_t device_reserve(uint64_t total_vram, bool gpu_paged, uint64_t live_floor) {
+  const uint64_t share = std::max<uint64_t>(kReserveLeast, total_vram / 40);
+  if (!wddm_device_memory(gpu_paged, live_floor)) return std::min(share, kUnpagedReserveMost);
+  return gpu_paged ? std::max(share, kPagedReserve) : share;
 }
 
 uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes, uint64_t min_floor) {
-  const uint64_t wanted = override_bytes >= 0 ? uint64_t(override_bytes) : device_reserve(total_vram, gpu_paged);
+  const uint64_t wanted =
+      override_bytes >= 0 ? uint64_t(override_bytes) : device_reserve(total_vram, gpu_paged, min_floor);
   return std::max(wanted, min_floor);
 }
 
@@ -133,14 +140,38 @@ uint64_t layer_copy_bytes(const flyx_state& st, int bits) {
 
 }  // namespace
 
+bool drafter_reads_state(const flyx_model_desc& model, int state) {
+  for (int i = 0; i < model.n_blocks; ++i) {
+    if (model.blocks[i].kind != FLYX_BLOCK_KV_SHARED_MTP) continue;
+    const flyx_kv_shared_mtp_block& g = model.blocks[i].kv_shared_mtp;
+    for (int l = 0; l < g.layers; ++l) {
+      const int at = g.first_layer + 2 * l;  // its attention; + 1 its MLP
+      if (at < 0 || at >= model.n_blocks) continue;
+      if (const flyx_block& b = model.blocks[at]; b.kind == FLYX_BLOCK_ATTN && b.attn.kv == state) return true;
+    }
+  }
+  return false;
+}
+
+bool tier_candidate_state(const flyx_model_desc& model, int state) {
+  if (state < 0 || state >= model.n_states) return false;
+  const flyx_state& st = model.states[state];
+  if (st.kind != FLYX_STATE_KV) return false;
+  bool indexed = false;  // a QSA layer's cache: its attention keeps an indexer (CUDA's KvSpec::sparse)
+  for (int i = 0; i < model.n_blocks && !indexed; ++i) {
+    const flyx_block& b = model.blocks[i];
+    indexed = b.kind == FLYX_BLOCK_ATTN && b.attn.kv == state && b.attn.has_indexer != 0;
+  }
+  return kv_storage::tier_candidate(st.layers, st.draft != 0, st.window, indexed, drafter_reads_state(model, state));
+}
+
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
   if (bits < 2 || bits > 4) return 0;
   for (int i = 0; i < model.n_states; ++i) {
     const flyx_state& st = model.states[i];
-    if (st.kind != FLYX_STATE_KV || st.draft || st.layers != 1 || st.window > 0 || st.n_kv <= 0 || st.head_dim <= 0)
-      continue;
-    // A cache of wider heads is never in tiers (kv_storage::tier_candidate), and only a cache in tiers has a copy.
-    if (st.head_dim > kv_storage::kTierHeadDimMost) continue;
+    if (st.n_kv <= 0 || st.head_dim <= 0 || !tier_candidate_state(model, i)) continue;
+    // Only a cache in tiers has a copy, and only of heads the copy lays out (kv_storage::kCopyHeadDimMost).
+    if (st.head_dim > kv_storage::kCopyHeadDimMost) continue;
     return layer_copy_bytes(st, bits);
   }
   return 0;

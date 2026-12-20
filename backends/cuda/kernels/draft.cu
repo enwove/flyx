@@ -9,6 +9,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/norm.cuh"
+#include "ops/draft/ref.h"
 #include "ops/sampling/sampling.h"
 
 namespace flyx::cuda {
@@ -198,18 +199,20 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
   }
 }
 
-// ops/draft/ref.h's best_first_tree on the selector's scores (the walk's chain, then branches best first), the tree
-// written as the round reads it (TreeRows).  One block of 32 * min(k, 32) threads: warp w scores candidates w, w + 32,
-// ... of the node being expanded (as k_selector_walk does), the block normalises them, warp 0 picks the next node.
-// With the test's drafts (P->oracle_len), a chain of them.
+// ops/draft/ref.h's best_first_tree on the selector's scores (the walk's chain for its first `trunk` drafts,
+// ops::tree_trunk; then branches best first), the tree written as the round reads it (TreeRows).  One block of
+// 32 * min(k, 32) threads: warp w scores candidates w, w + 32, ... of the node being expanded (as k_selector_walk
+// does), the block normalises them, warp 0 picks the next node.  With the test's drafts (P->oracle_len), a chain of
+// them.
 __global__ void k_selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
-                                int rank, const bf16* pred, const bf16* succ, int width, int depths,
+                                int rank, const bf16* pred, const bf16* succ, int width, int depths, int trunk,
                                 const int* oracle, int* drafts, TreeRows* tree, float softcap, int softcap_mode,
                                 const DevGen* G, bool cache_pr) {
   pdl_trigger();
   constexpr int kRows = FLYX_MAX_ROWS;
   extern __shared__ float tree_smem[];
-  float* val = tree_smem;                           // [kRows * k]: node n's child c at n * k + c; -inf: none, or taken
+  // [kRows * k]: node n's child c at n * k + c; -inf: none (a node at depth `depths` keeps its row -inf), or taken
+  float* val = tree_smem;
   float* score = tree_smem + kRows * k;             // [k]: the node being expanded, its candidates' scores
   bf16* s_pr = reinterpret_cast<bf16*>(score + k);  // [rank] when cache_pr: cached pred[row_tok[n]]
   __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows];
@@ -261,7 +264,7 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
         for (int c = threadIdx.x; c < k; c += blockDim.x) val[n * k + c] = row_val[n] + (score[c] - m - logf(z));
       }
       __syncthreads();
-      if (T > 0.f && n < min(width, depths)) {  // the trunk, sampling: the walk's coupled choice (k_selector_walk)
+      if (T > 0.f && n < trunk) {  // the trunk, sampling: the walk's coupled choice (k_selector_walk)
         if (threadIdx.x == 0) {
           int best = 0;
           float bs = -INFINITY;
@@ -283,7 +286,7 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
       }
       if (warp == 0) {  // the highest-valued child: ties to the lower index (the earlier node, the lower candidate)
         // The trunk (the walk's chain): node n's children only, node n being the trunk's last.
-        const int from = n < min(width, depths) ? n * k : 0;
+        const int from = n < trunk ? n * k : 0;
         float bv = -INFINITY;
         int bi = -1;
         for (int i = from + lane; i < (n + 1) * k; i += 32)
@@ -713,7 +716,8 @@ void selector_tree(const DevParams* P, const int* cand, const float* unary, int 
   bool cache_pr = false;
   const size_t smem = tree_shared_bytes(k, rank, pred != nullptr, &cache_pr);
   k_selector_tree<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, depths,
-                                                         oracle, drafts, tree, softcap, softcap_mode, G, cache_pr);
+                                                         ops::tree_trunk(width, depths), oracle, drafts, tree,
+                                                         softcap, softcap_mode, G, cache_pr);
 }
 
 void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams) {

@@ -775,7 +775,11 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
       const int nt = fp4 ? kFp4Configs[c].nt : kBf16Configs[c].nt;
       const int w = fp4 ? kFp4Configs[c].warps : kBf16Configs[c].warps;
       const int u = fp4 ? kFp4Configs[c].unroll : kBf16Configs[c].unroll;
-      std::printf("nt = %d, warps = %d, unroll = %d },  #", nt, w, u);
+      std::printf("nt = %d, warps = %d, unroll = %d", nt, w, u);
+      if (fp4 && kFp4Configs[c].bn)  // a wide TMA tile (its plain kernel where TMA cannot run)
+        std::printf(", bn = %d, cw = %d, stages = %d, split = %d", kFp4Configs[c].bn, kFp4Configs[c].cw,
+                    kFp4Configs[c].stages, kFp4Configs[c].split);
+      std::printf(" },  #");
       for (int k = b; k <= e; ++k) std::printf(" r%d %.0f", kBands[k][2], bytes / 1e9 / (ms[c][k] / 1e3));
       std::printf("\n");
       b = e + 1;
@@ -848,7 +852,8 @@ std::vector<GemmShape> file_gemm_shapes(const std::vector<std::string>& files, b
 
 // The bf16 and nvfp4 rules for shapes no table lists, from the shapes' timings: per band the bf16 configuration
 // least slower than each shape's best on average; for NVFP4 one configuration for every row count (one partition),
-// for K % 128 == 0 and one whose span is 64 for the rest.
+// for K % 128 == 0 and one whose span is 64 for the rest (plain ones: a wide TMA tile runs on sm_120a only, so it
+// goes in a GPU's own table, never in the defaults every GPU takes).
 void print_gemm_rules(const std::vector<std::vector<std::array<double, 4>>>& ms) {
   // the sum over the shapes of a format (NVFP4 with K % 128 == 0 only, if asked) of a configuration's time over
   // the shape's best, in band b
@@ -883,7 +888,7 @@ void print_gemm_rules(const std::vector<std::vector<std::array<double, 4>>>& ms)
     int best = -1;
     double best_s = kInfiniteCost;
     for (int c = 0; c < kFp4ConfigCount; ++c) {
-      if ((span == 64 && kFp4Configs[c].span != 64) || 128 % kFp4Configs[c].span) continue;
+      if ((span == 64 && kFp4Configs[c].span != 64) || 128 % kFp4Configs[c].span || kFp4Configs[c].bn) continue;
       double s = 0;
       for (int b = 0; b < 4; ++b) s += slowdown(1, c, b, span == 128);
       if (s < best_s) best_s = s, best = c;

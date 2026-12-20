@@ -56,6 +56,9 @@ class Qwen35VisionAdapter final : public interfaces::VisionAdapter {
   const char* name() const override { return "qwen35_vit"; }
   int32_t placeholder_token() const override { return p_.placeholder_token; }
   int32_t out_hidden() const override { return p_.out_hidden; }
+  // max_pixels in merged patches and in patches: smart_resize_dims keeps every image within it.
+  int32_t max_tokens() const override;
+  int32_t max_patches() const override;
   bool preprocess(const interfaces::RgbImage& img, int max_tokens_budget,
                   interfaces::PreparedMedia* out, std::string* err) const override;
   interfaces::PromptPositions build_positions(std::span<const int32_t> tokens,
@@ -81,6 +84,8 @@ class MuseGlimmerVisionAdapter final : public interfaces::VisionAdapter {
   const char* name() const override { return "muse_glimmer_vit"; }
   int32_t placeholder_token() const override { return p_.patch_token; }
   int32_t out_hidden() const override { return p_.out_hidden; }
+  int32_t max_tokens() const override { return p_.max_tokens; }  // its grid's cells, merged patches
+  int32_t max_patches() const override;
   bool preprocess(const interfaces::RgbImage& img, int max_tokens_budget, interfaces::PreparedMedia* out,
                   std::string* err) const override;
   interfaces::PromptPositions build_positions(std::span<const int32_t>, std::span<const interfaces::MediaSpan>)
@@ -97,11 +102,15 @@ struct Inkling2VisionParams {
 
 class Inkling2VisionAdapter final : public interfaces::VisionAdapter {
  public:
+  // The most tiles (merged patches) an image takes at a budget of 0, the model's default.
+  static constexpr int kMaxTokens = 4096;
   explicit Inkling2VisionAdapter(Inkling2VisionParams params) : p_(params) {}
   const char* name() const override { return "inkling2v"; }
   interfaces::AlphaBackground alpha_background() const override { return {204, 153, 8}; }
   int32_t placeholder_token() const override { return p_.placeholder_token; }
   int32_t out_hidden() const override { return p_.out_hidden; }
+  int32_t max_tokens() const override { return kMaxTokens; }
+  int32_t max_patches() const override;
   bool preprocess(const interfaces::RgbImage& img, int max_tokens_budget, interfaces::PreparedMedia* out,
                   std::string* err) const override;
   interfaces::PromptPositions build_positions(std::span<const int32_t>, std::span<const interfaces::MediaSpan>)

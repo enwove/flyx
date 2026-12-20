@@ -348,7 +348,7 @@ class Engine {
   // tree when round_trees()[i], and costs round_ms()[i] at a context of round_ms_at() tokens and
   // round_ms_per_token()[i] more for every token past it (0 at load, a round costing the same at any context: RoundCosts
   // learns more); round_name(i) says so ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's trunk, the
-  // drafter's chain its first drafts are (its widest chain's width); 0 for a chain.
+  // drafter's chain its first drafts are (one pass of its block, at most FLYX_SEQUENTIAL_TRUNK drafts); 0 for a chain.
   const std::vector<int>& widths() const { return plans_.widths; }
   const std::vector<int>& round_drafters() const { return plans_.drafters; }
   const std::vector<bool>& round_trees() const { return plans_.drafter_trees; }
@@ -431,8 +431,12 @@ class Engine {
   bool has_vision() const {
     return model_ && model_->vision() != nullptr && plans_.vision != nullptr && api_ && api_->encode_vision != nullptr;
   }
-  // Compute per-image merged visual token budget from detail level, context size, and vision_max_tokens.
-  static int image_token_budget_for(int max_ctx, int vision_max_tokens, const std::string& detail);
+  // One image's merged visual token budget at `detail`: "low" 256; "high" the most the model's image processor gives
+  // an image (model_max_tokens, VisionAdapter::max_tokens; 0: no limit of its own), within the prompt's room; "auto"
+  // (any other) the same within half of it; each at most vision_max_tokens (> 0).  None depends on the GPU's memory:
+  // an encode takes no more patches than it holds then, and says so (encode_image).
+  static int image_token_budget_for(int max_ctx, int vision_max_tokens, int model_max_tokens,
+                                    const std::string& detail);
   int image_token_budget(const std::string& detail, size_t n_images) const;
   // Decode, preprocess, and encode one image into projected embeddings (cached by SHA-256 + detail + max_tokens).
   // An image takes no more patches than the encoder's buffers hold at the time (the backend's vision_room): where

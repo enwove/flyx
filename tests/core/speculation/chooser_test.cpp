@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/speculation/batch_schedule.h"
@@ -995,8 +996,10 @@ int main() {
     const std::vector<int> widths = {0, 3, 7, 15};
     const std::vector<int> drafters = {-1, 0, 0, 0};
     const std::vector<double> cost = {12.7, 14.4, 15.2, 19.1};
+    const std::vector<int> trained = {7};  // the block of 8's chain, where its runs start
     RoundChooser c;
-    c.configure(&widths, &drafters, &cost, nullptr);
+    c.configure(&widths, &drafters, &cost, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                &trained);
     c.begin(false);
     const std::vector<int32_t> text = range(100, 20);
     RoundChoice r{false, 2, 7, 0};
@@ -1019,7 +1022,8 @@ int main() {
     // Wider rounds that give fewer tokens a millisecond than the chain of 7 would have (15 drafts keeping 7 or 8 at
     // 19.1 ms against 8 tokens at 15.2): runs stop widening, and widen again once every kRunProbe runs.
     RoundChooser p;
-    p.configure(&widths, &drafters, &cost, nullptr);
+    p.configure(&widths, &drafters, &cost, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                &trained);
     p.begin(false);
     RoundChoice seven{false, 2, 7, 0}, fifteen{false, 3, 15, 0};
     for (int i = 0; i < 4; ++i) {
@@ -1418,16 +1422,18 @@ int main() {
   }
 
     // A run widened past the drafter's adaptive round (checkpoints up to 7, the run's next width 15) keeps the fixed
-    // width; both fixed and adaptive rounds reaching kRunWidth trigger widening, sustained 15-draft runs stay at 15,
-    // and shorter adaptive rounds or broken runs return to adaptive stopping.
+    // width; both fixed and adaptive rounds reaching the drafter's trained chain (7: a block of 8) trigger widening,
+    // sustained 15-draft runs stay at 15, and shorter adaptive rounds or broken runs return to adaptive stopping.
   {
     const std::vector<int> widths = {0, 1, 3, 5, 7, 15};
     const std::vector<int> drafters = {-1, 0, 0, 0, 0, 0};
     const std::vector<double> costs = {12.7, 13.5, 14.4, 14.8, 15.2, 19.1};
     const std::vector<int> lk_widths = {};
     const std::vector<std::vector<int>> cps = {{1, 3, 5, 7}};
+    const std::vector<int> trained = {7};
     RoundChooser rc;
-    rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps);
+    rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr, nullptr,
+                 &trained);
     rc.begin(false, true, true);
     const RoundChoice first = rc.next({}, 0);
     check(first.adaptive, "no run: the adaptive round");
@@ -1449,6 +1455,35 @@ int main() {
     rc.result(hold, true, 4, {}, 0, true);
     const RoundChoice back = rc.next({}, 0);
     check(back.adaptive, "broken 15-draft streak returns immediately to adaptive round");
+  }
+
+    // A run starts at the chain its drafter was trained to draft (Model::block_drafts; here a block of 4, 3 drafts),
+    // not at a block of 8's 7: an adaptive round keeping nearly all of its 3 widens to 7, past its checkpoints.  The
+    // same round starts no run for a drafter trained on 7, nor for one the chooser was told no chain of.
+  {
+    const std::vector<int> widths = {0, 1, 2, 3, 7};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0};
+    const std::vector<double> costs = {12.7, 13.5, 14.0, 14.4, 19.1};  // 7 dear: the controller's own choice is <= 3
+    const std::vector<int> lk_widths = {};
+    const std::vector<std::vector<int>> cps = {{1, 2, 3}};
+    auto after_kept_3 = [&](const std::vector<int>* trained) {
+      RoundChooser rc;
+      rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr,
+                   nullptr, trained);
+      rc.begin(false, true, true);
+      const RoundChoice first = rc.next({}, 0);
+      rc.result(first, true, 2, {}, 0, true, 0, 3);  // the adaptive round's checkpoint 3, 2 of its 3 drafts kept
+      return std::make_pair(first, rc.next({}, 0));
+    };
+    const std::vector<int> three = {3}, seven = {7};
+    const auto [first3, after3] = after_kept_3(&three);
+    check(first3.adaptive && !after3.adaptive && after3.width == 7,
+          "a run of a drafter trained on 3 drafts widens to 7 (" + std::to_string(after3.width) +
+              (after3.adaptive ? ", adaptive)" : ")"));
+    const auto [first7, after7] = after_kept_3(&seven);
+    check(first7.adaptive && after7.adaptive, "3 kept of a drafter trained on 7 starts no run");
+    const auto [first_none, after_none] = after_kept_3(nullptr);
+    check(first_none.adaptive && after_none.adaptive, "a drafter of no known trained chain starts no run");
   }
 
     // Where the controller prefers a width past the adaptive round's widest checkpoint (wide rounds nearly free: 7

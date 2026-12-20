@@ -23,8 +23,13 @@ namespace {
 const flyx_backend_api* host;
 flyx_backend_api probe;
 int opens, closes, reserves, publishes;
+int fp8_opens;  // of the opens, those asking for FP8 target caches (flyx_open_options::kv_fp8)
+// -1: open refuses; -3: open refuses FP8 target caches, with kFp8Refusal (as CUDA refuses a shape its FP8 kernels
+// lack: regions/plan.cpp supported); 0..3: the resource plan's phase that refuses.
 int reject_phase;
+constexpr const char* kFp8Refusal = "an FP8 KV cache needs other query heads per KV head (injected)";
 const flyx_model_desc* opened_desc;
+const flyx_model_desc* fp8_desc;  // the description the last FP8 open was given
 int reads_offered, tickets;
 const flyx_backend_api* entry() { return &probe; }
 
@@ -138,7 +143,8 @@ int main(int argc, char** argv) {
           "open is given the process ledger's CPU cap word");
     check(opts && opts->cpu_brand && cores.brand() == opts->cpu_brand, "open is given the ledger's CPU brand");
     check(opts && opts->cpu_quota_milli == cores.quota_milli(), "open is given the ledger's CPU quota");
-    if (reject_phase == -1) return -1;
+    if (opts && opts->kv_fp8) ++fp8_opens, fp8_desc = desc;
+    if (reject_phase == -1 || (reject_phase == -3 && opts && opts->kv_fp8)) return -1;
     auto copy = *opts;
     copy.options = nullptr;
     return host->open(desc, &copy, out);
@@ -150,7 +156,7 @@ int main(int argc, char** argv) {
     if (!rc) size->kv_cap += 2 * FLYX_MAX_ROWS;
     return rc;
   };
-  probe.last_error = []() { return "injected plan rejection"; };
+  probe.last_error = []() { return reject_phase == -3 ? kFp8Refusal : "injected plan rejection"; };
   probe.reserve_resources = [](flyx_bmodel* m, const flyx_res_layout* layout) {
     if (layout) {
       ++reserves;
@@ -286,10 +292,13 @@ int main(int argc, char** argv) {
     auto drafted = o;
     drafted.drafter = name;
     drafted.speculative = true;
-    opens = closes = reserves = publishes = 0;
+    opens = closes = reserves = publishes = fp8_opens = 0;
     reject_phase = -1;
     reject(argv[1], drafted, "injected plan rejection");
-    check(opens == 1 && !closes && !reserves && !publishes, "open failure cannot replace or drop a drafter");
+    // The default's FP8 caches are a preference: the refused open is asked once more with binary16 ones, of the same
+    // description (its drafters too), and refused as well.
+    check(opens == 2 && fp8_opens == 1 && fp8_desc == opened_desc && !closes && !reserves && !publishes,
+          "open failure cannot replace or drop a drafter");
   }
   for (int phase : {3, 2}) {
     opens = closes = reserves = publishes = 0;
@@ -650,6 +659,56 @@ int main(int argc, char** argv) {
     const plan::WorkBatch wb_eh1 = e->make_unified_work_batch(1, 0, true, 0);
     check(wb_eh1.allow_host_compute && wb_eh1.force_host_compute,
           "cached expert_hybrid=1 sets allow_host_compute=true, force_host_compute=true");
+  }
+
+  // The default's FP8 K/V caches are a preference (engine.cpp load_unified): where the backend refuses them for a
+  // model (CUDA, a shape its FP8 kernels lack: Qwen3-14B's 5 query heads a KV head), the model loads with binary16
+  // ones, which its planner and sessions then price and bind as under --kv 16; an explicit --kv fp8 is refused with
+  // the backend's reason, never retried.
+  {
+    const int saved_phase = reject_phase;
+    reject_phase = -3;
+    EngineOptions kv_opts = o;
+    kv_opts.backend = "unified-probe";
+    plan::SessionPlan fallback_session, plain_session;
+    bool fallback_ok = false, plain_ok = false;
+    {
+      auto e = std::make_unique<Engine>();
+      opens = closes = fp8_opens = 0;
+      err.clear();
+      fallback_ok = e->load(argv[1], kv_opts, &err);
+      check(fallback_ok && e->model().kv_fp8_by_default() && e->options().kv == FLYX_KV_16 && opens == 2 &&
+                fp8_opens == 1 && fp8_desc == opened_desc && !closes,
+            "the default K/V refused in FP8 by the backend: binary16 caches from a second open of the model: " + err);
+      if (fallback_ok) {
+        fallback_session = e->full_session();
+        for (const bool decode : {false, true})
+          check(!e->make_unified_work_batch(decode ? 1 : 32, 0, decode).kv_fp8,
+                std::string("the planner prices binary16 K/V rows in ") + (decode ? "rounds" : "prompt passes"));
+        Session s(e.get());
+        check(s.init(&err) && !unified_session_binding(*e, s, 0).kv_fp8, "a session binds binary16 K/V: " + err);
+      }
+    }
+    {
+      auto e = std::make_unique<Engine>();
+      kv_opts.kv = FLYX_KV_16;
+      opens = fp8_opens = 0;
+      err.clear();
+      plain_ok = e->load(argv[1], kv_opts, &err);
+      check(plain_ok && opens == 1 && fp8_opens == 0, "--kv 16: one open of binary16 caches: " + err);
+      if (plain_ok) plain_session = e->full_session();
+    }
+    if (fallback_ok && plain_ok)
+      check(fallback_session.layout.max_ctx == plain_session.layout.max_ctx &&
+                fallback_session.size.device == plain_session.size.device &&
+                fallback_session.size.host == plain_session.size.host &&
+                fallback_session.size.kv_cap == plain_session.size.kv_cap,
+            "the binary16 fallback's session is --kv 16's: its context, device and host bytes");
+    kv_opts.kv = FLYX_KV_FP8;
+    opens = closes = fp8_opens = 0;
+    reject(argv[1], kv_opts, kFp8Refusal);
+    check(opens == 1 && fp8_opens == 1 && !closes, "--kv fp8 refused by the backend: one open, no binary16 retry");
+    reject_phase = saved_phase;
   }
 
   // Prefill budget snapshot: api_->memory is queried ONCE across multiple candidate shapes in a single prepare_step,

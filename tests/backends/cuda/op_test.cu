@@ -249,6 +249,7 @@ void run_shard_gemm() {
   test_draft_pick(5000, 6656, true);  // a second pass of 2560, and a wide pick's 1024 candidates
   test_draft_pick_rough(20000, 512);          // EAGLE-4's candidate head
   test_draft_pick_blocks();
+  test_draft_pick_fp4();  // a head kept as NVFP4 planes (HeadBlock::wn)
   test_quantize_q8_0();
   test_fp4();
   test_gemm_f32();

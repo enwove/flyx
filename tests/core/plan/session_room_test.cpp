@@ -3,6 +3,7 @@
 // committed sessions, from one live memory report.  Free memory already excludes what holds the device (weights,
 // workspace, runtime, warm-up graphs, the paged pool, other programs): nothing is taken from it twice, the reserve is
 // --vram-reserve and the live floor as one bound, and the device ledger set from the result has the room available.
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -203,9 +204,65 @@ void check_wddm_native_and_wsl() {
   }
 }
 
+// The automatic reserve (device_reserve): a fortieth of the card, at least 384 MiB, and on a Linux GPU (not paged, no
+// live floor) at most 1 GiB, so the 80 to 192 GB datacenter cards keep 1 GiB instead of 2 to 4.8 GB; WDDM memory
+// (WSL2's paged memory, native Windows' live floor) keeps the fortieth with no ceiling, as before.
+void check_linux_reserve_ceiling() {
+  constexpr uint64_t kLinuxMost = kGiB;
+  struct Card {
+    const char* name;
+    uint64_t total, linux_reserve;
+  };
+  const Card cards[] = {
+      {"8 GB", 8 * kGiB, 384 * kMiB},             // a fortieth (205 MiB) under the 384 MiB floor
+      {"16 GB", 16 * kGiB, 16 * kGiB / 40},       // 409.6 MiB
+      {"24 GB", 24 * kGiB, 24 * kGiB / 40},       // 614.4 MiB
+      {"32 GB", 32 * kGiB, 32 * kGiB / 40},       // 819.2 MiB
+      {"40 GB", 40 * kGiB, kLinuxMost},           // a fortieth is the ceiling exactly
+      {"48 GB", 48 * kGiB, kLinuxMost},           // 1.2 GiB before
+      {"80 GB", 80 * kGiB, kLinuxMost},           // H100 / A100 80 GB: 2 GiB before
+      {"141 GB", 143771 * kMiB, kLinuxMost},      // H200 (143,771 MiB): 3.5 GiB before
+      {"192 GB", 192 * kGiB, kLinuxMost},         // B200: 4.8 GiB before
+  };
+  for (const Card& c : cards) {
+    const std::string at = std::string(c.name) + ": ";
+    const uint64_t fortieth = std::max<uint64_t>(384 * kMiB, c.total / 40);
+    const uint64_t linux_auto = plan::device_reserve(c.total, /*gpu_paged=*/false, /*live_floor=*/0);
+    check(linux_auto == c.linux_reserve && linux_auto == std::min(fortieth, kLinuxMost),
+          at + "Linux keeps a fortieth of the card between 384 MiB and 1 GiB (" + std::to_string(linux_auto >> 20) +
+              " MiB)");
+    check(plan::effective_device_reserve(c.total, false, kNoReserveFlag, 0) == linux_auto &&
+              plan::paged_prefill_device_reserve(c.total, false, kNoReserveFlag, 0, kGranule) == linux_auto,
+          at + "the load's and the prefill budgets' reserve on Linux is the same ceilinged one");
+    // WDDM memory is untouched: WSL2 (paged) and native Windows (a live floor) keep the whole fortieth.
+    check(plan::device_reserve(c.total, /*gpu_paged=*/true) == std::max(fortieth, 832 * kMiB),
+          at + "WSL2 keeps a fortieth of the card, at least 832 MiB, with no ceiling");
+    constexpr uint64_t kNativeFloor = 256 * kMiB;
+    check(plan::device_reserve(c.total, /*gpu_paged=*/false, kNativeFloor) == fortieth &&
+              plan::effective_device_reserve(c.total, false, kNoReserveFlag, kNativeFloor) == fortieth &&
+              plan::paged_prefill_device_reserve(c.total, false, kNoReserveFlag, kNativeFloor, 0) == fortieth,
+          at + "native Windows (a live floor, no pieces) keeps a fortieth of the card with no ceiling");
+    check(live_reserve(c.total, kNoReserveFlag, kNativeFloor) == kNativeFloor,
+          at + "native Windows with pieces keeps the live floor alone, as before");
+    // An explicit --vram-reserve is the user's on every platform.
+    check(plan::effective_device_reserve(c.total, false, int64_t(3 * kGiB), 0) == 3 * kGiB &&
+              plan::effective_device_reserve(c.total, false, 0, 0) == 0,
+          at + "an explicit --vram-reserve on Linux is kept as given, past the ceiling or 0");
+  }
+  // What the ceiling gives back to sessions on the datacenter cards, from the same free memory.
+  const uint64_t h100 = 80 * kGiB, b200 = 192 * kGiB;
+  const plan::SessionRoom r80 =
+      plan::session_room(inputs(h100 - 40 * kGiB, plan::device_reserve(h100, false), 30 * kGiB, 40 * kGiB));
+  check(r80.fits() && r80.room == h100 - 40 * kGiB - kGiB && h100 / 40 - plan::device_reserve(h100, false) == kGiB,
+        "80 GB Linux: the session room keeps 1 GiB, 1 GiB more for sessions than a fortieth (2 GiB)");
+  check(b200 / 40 - plan::device_reserve(b200, false) == b200 / 40 - kGiB && b200 / 40 - kGiB > 3800 * kMiB,
+        "192 GB Linux: 3.8 GiB of the fortieth (4.8 GiB) go back to sessions");
+}
+
 // End-to-end steady decode budget math across 16 GB WDDM (native Windows & WSL2), 16/24/32 GB Linux:
-// WDDM physical floor (768 MiB) and auto device_reserve floors (max(384 MiB, total/40), 832 MiB paged) stay intact
-// while the redundant 256 MiB decode pad inflation is eliminated.
+// WDDM physical floor (768 MiB) and auto device_reserve floors (max(384 MiB, total/40), 832 MiB paged; on Linux at
+// most 1 GiB, past these sizes: check_linux_reserve_ceiling) stay intact while the redundant 256 MiB decode pad
+// inflation is eliminated.
 void check_platform_steady_budgets() {
   // 1. 16 GB native Windows WDDM (RTX 5070 Ti: 665 MiB DXGI live floor, 320 MiB pending session, 68 MiB frag).
   {
@@ -403,6 +460,7 @@ int main() {
   check_explicit_reserve();
   check_steady_headroom_pad();
   check_wddm_native_and_wsl();
+  check_linux_reserve_ceiling();
   check_platform_steady_budgets();
   check_others_and_warmup();
   check_no_gpu_and_zero();

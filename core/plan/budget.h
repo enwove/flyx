@@ -39,7 +39,13 @@ struct Budget {
   uint64_t session_host_mapped = 0;
 };
 
-uint64_t device_reserve(uint64_t total_vram, bool gpu_paged);
+// The automatic reserve (--vram-reserve auto): a fortieth of the device's memory, at least 384 MiB.  On WDDM memory
+// (wddm_device_memory: gpu_paged, or a live allocator floor) it has no ceiling and under WSL2 is at least 832 MiB; on
+// a Linux GPU (neither) at most 1 GiB, which every card of 40 GiB or more keeps.  `live_floor`: the backend's floor
+// (flyx_memory_info::reserve_floor, the probe's flyx_device_info one), 0 where it reports none.
+uint64_t device_reserve(uint64_t total_vram, bool gpu_paged, uint64_t live_floor = 0);
+// The reserve kept: --vram-reserve's bytes (override_bytes >= 0) or device_reserve's, and at least min_floor, the
+// backend's live floor (which device_reserve reads too, as the mark of native WDDM memory).
 uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes,
                                   uint64_t min_floor = 0);
 // Device bytes a new allocation may take now: free memory less the live reserve. Negative where the reserve exceeds
@@ -121,6 +127,13 @@ std::string held_note(const GpuHeld& h);
 bool closable(const GpuHeld& h);
 
 int copy_words(int head_dim, int bits);
+// Whether a drafter reads K/V state `state` apart from the pass: an attention layer of a kv-shared MTP drafter
+// (FLYX_BLOCK_KV_SHARED_MTP's blocks first_layer + 2 i) reads it, at the anchor's position in every draft step.
+bool drafter_reads_state(const flyx_model_desc& model, int state);
+// Whether state `state` is a candidate for tiers (kv_storage::tier_candidate) by the description's blocks: a single-layer
+// target K/V cache without a window or an indexer that no drafter reads apart from the pass (drafter_reads_state).
+bool tier_candidate_state(const flyx_model_desc& model, int state);
+// A low-bit copy's bytes a position for one layer: the first candidate for tiers whose heads the copy lays out.
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 
 }  // namespace flyx::plan

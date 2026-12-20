@@ -71,8 +71,12 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
     }
   }
   if (auto vp = model.vision_program(); !vp.empty()) {
-    constexpr int32_t kMaxVisionPatches = 16384;
-    flyx_program vprog{FLYX_PHASE_VISION, 0, kMaxVisionPatches, static_cast<int32_t>(vp.size()), vp.data()};
+    // For the most patches the model's image processor gives one image (VisionAdapter::max_patches: Qwen3.5 / Qwen4's
+    // 4096 x 4096 pixels are 65,536), else for as many as a program's rows count.  Lowering allocates nothing for
+    // them: each encode takes the buffers its image's patches need, no more than the device holds then (vision_room).
+    const interfaces::VisionAdapter* adapter = model.vision();
+    const int32_t patches = adapter && adapter->max_patches() > 0 ? adapter->max_patches() : INT32_MAX;
+    flyx_program vprog{FLYX_PHASE_VISION, 0, patches, static_cast<int32_t>(vp.size()), vp.data()};
     if (const int rc = lower(vprog, &out->vision); rc != 0) {
       out->oom = rc == FLYX_ERR_OOM;
       *err = error("lower vision: ");

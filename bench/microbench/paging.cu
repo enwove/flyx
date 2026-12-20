@@ -279,4 +279,34 @@ int bench_paging(int argc, char** argv) {
   return 0;
 }
 
+bool gpu_clock_power(unsigned* sm_mhz, double* watts) {
+  struct Nvml {
+    int (*clock)(void*, int, unsigned*) = nullptr;
+    int (*power)(void*, unsigned*) = nullptr;
+    void* dev = nullptr;
+  };
+  static const Nvml n = [] {
+#if defined(_WIN32)
+    void* lib = reinterpret_cast<void*>(LoadLibraryExA("nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+#else
+    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
+    Nvml r;
+    int (*init)() = nullptr;
+    int (*by_bus)(const char*, void**) = nullptr;
+    char bus[64] = {};
+    if (!lib || !sym(lib, "nvmlInit_v2", &init) || !sym(lib, "nvmlDeviceGetHandleByPciBusId_v2", &by_bus) ||
+        !sym(lib, "nvmlDeviceGetClockInfo", &r.clock) || !sym(lib, "nvmlDeviceGetPowerUsage", &r.power) ||
+        cudaDeviceGetPCIBusId(bus, sizeof(bus), 0) != cudaSuccess || init() != 0 || by_bus(bus, &r.dev) != 0)
+      return Nvml{};
+    return r;
+  }();
+  constexpr int kNvmlClockSm = 1;  // NVML_CLOCK_SM
+  unsigned mhz = 0, milliwatts = 0;
+  if (!n.dev || n.clock(n.dev, kNvmlClockSm, &mhz) != 0 || n.power(n.dev, &milliwatts) != 0) return false;
+  *sm_mhz = mhz;
+  *watts = milliwatts / 1000.0;
+  return true;
+}
+
 }  // namespace flyx::bench

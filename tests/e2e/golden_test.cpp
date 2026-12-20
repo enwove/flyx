@@ -2655,6 +2655,13 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   // EAGLE-4's trees are of 15 drafts (its chain of 7 and branches; narrower ones its chains price better)
   check(turns.size() == (g_block == "eagle4" ? 1 : plan::draft_tree_widths().size()),
         who + " drafts trees of every size it has");
+  // Each tree's trunk (Engine::round_trunks: the drafts SpecController learns the chain from) is the chain's first 7
+  // drafts, as its kernel drafts them (ops::tree_trunk): the tiny DFlash2's block of 16 rows reaches past every tree,
+  // and a trunk as long as its block would leave the trees no branch.
+  bool trunks_capped = true;
+  for (size_t i : turns)
+    trunks_capped = trunks_capped && trees->round_trunks()[i] == std::min(trees->widths()[i], FLYX_SEQUENTIAL_TRUNK);
+  check(trunks_capped, "  " + who + "'s trees: a trunk of the chain's first 7 drafts, branches past it");
   for (size_t i = 0; i < trees->widths().size(); ++i)  // and its chains
     if (!trees->round_trees()[i] && trees->widths()[i] > 0) turns.push_back(i);
   std::string err;

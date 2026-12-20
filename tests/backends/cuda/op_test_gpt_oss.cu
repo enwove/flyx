@@ -1963,6 +1963,75 @@ void tree_prep_case(int R, int base) {
   for (TreeRows* p : parts) CK(cudaFree(p));
 }
 
+// moe_weighted_sum_norm on its own past gpt-oss's shapes: rows of 6,144, 7,168 and 8,192 values (k_rmsnorm's widest)
+// and 2,880, with 8 experts a row (their weights held in registers) and 16 (read as the sum reaches them), with and
+// without the experts' down biases.  The rows against the float64 weighted sum; the rows and their 8-bit rows against
+// moe_sum_slots' weighted sum (k_moe_weighted_sum, the unfused pass's) then rmsnorm_split, bit for bit, all at once and
+// as two chunks (the second from r0 > 0).
+void test_moe_weighted_sum_norm() {
+  constexpr int R = 40, E = 32;
+  struct Case {
+    int H, top_k;
+    bool bias;
+  };
+  for (const Case& cs : {Case{2880, 16, true}, Case{6144, 8, false}, Case{6144, 16, true}, Case{7168, 8, true},
+                         Case{7168, 16, false}, Case{8192, 16, true}}) {
+    const int H = cs.H, top_k = cs.top_k;
+    const std::string tag =
+        "H " + std::to_string(H) + ", " + std::to_string(top_k) + " experts" + (cs.bias ? ", biases" : "");
+    if (!scratch_holds(size_t(R) * H, "moe_weighted_sum_norm's 8-bit rows, " + tag)) continue;
+    seed("moe_weighted_sum_norm", H, top_k, int(cs.bias));
+    const Vec slots = randv(size_t(R) * top_k * H, 1.0), ew = randv(size_t(R) * top_k, 0.5);
+    const Vec bias = cs.bias ? randv(size_t(E) * H, 0.5) : Vec{}, x0 = randv(size_t(R) * H, 1.0);
+    Vec nw = randv(size_t(H), 0.2);
+    for (double& v : nw) v += 1.0;
+    std::vector<int> eidx(size_t(R) * top_k);
+    for (int& e : eidx) e = int(rng() % E);
+    float *d_slots = up(slots), *d_ew = up(ew), *d_nw = up(nw), *d_bias = cs.bias ? up(bias) : nullptr;
+    int* d_eidx = dev<int>(eidx.size());
+    CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+    const NextNorm then{d_nw, 0.f, 1e-5f};
+    // the unfused pass: the weighted sum, then the next block's norm in 8 bits
+    float* d_want = up(x0);
+    moe_sum_slots(d_slots, d_ew, R, top_k, H, d_want, true, TL.st, false, nullptr, cs.bias ? d_eidx : nullptr, d_bias);
+    rmsnorm_split(d_want, H, d_nw, 0.f, 1e-5f, R, H, TL, true);
+    const Vec want = down(d_want, x0.size());
+    const Q8Rows want8 = q8_rows(R, H);
+    // float64 of the same float32 inputs: each row's x plus its experts' weighted (down + bias) terms
+    auto f32 = [](double v) { return double(float(v)); };
+    Vec exact(x0.size());
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < H; ++c) {
+        double s = f32(x0[size_t(r) * H + c]);
+        for (int k = 0; k < top_k; ++k) {
+          const size_t at = size_t(r) * top_k + k;
+          const double b = cs.bias ? f32(bias[size_t(eidx[at]) * H + c]) : 0.0;
+          s += f32(ew[at]) * (f32(slots[at * H + c]) + b);
+        }
+        exact[size_t(r) * H + c] = s;
+      }
+    float *d_x1 = up(x0), *d_x2 = up(x0);
+    moe_weighted_sum_norm(d_slots, d_ew, top_k, H, d_x1, H, true, d_eidx, d_bias, then, R, 0, R, TL);
+    const Vec x1 = down(d_x1, x0.size());
+    const bool all8 = q8_rows(R, H) == want8;
+    expect("moe_weighted_sum_norm against float64, " + tag, x1, exact, 1e-5);
+    const int c = R / 3 + 1;  // the second chunk's first row
+    moe_weighted_sum_norm(d_slots, d_ew, top_k, H, d_x2, H, true, d_eidx, d_bias, then, c, 0, R, TL);
+    moe_weighted_sum_norm(d_slots + size_t(c) * top_k * H, d_ew + size_t(c) * top_k, top_k, H, d_x2 + size_t(c) * H,
+                          H, true, d_eidx + size_t(c) * top_k, d_bias, then, R - c, c, R, TL);
+    const bool all = x1 == want, two = down(d_x2, x0.size()) == want && q8_rows(R, H) == want8;
+    std::printf("  %-4s %-48s\n", all && all8 && two ? "ok" : "FAIL",
+                ("moe_weighted_sum_norm == the weighted sum then rmsnorm_split, at once" +
+                 std::string(all && all8 ? "" : " (differs)") + " and from row " + std::to_string(c) +
+                 (two ? "" : " (differs)") + ": the rows and 8-bit rows, " + tag)
+                    .c_str());
+    g_fail += !(all && all8 && two);
+    for (float* q : {d_slots, d_ew, d_nw, d_bias, d_want, d_x1, d_x2})
+      if (q) CK(cudaFree(q));
+    CK(cudaFree(d_eidx));
+  }
+}
+
 }  // namespace
 
 void test_gpt_oss() {
@@ -2309,6 +2378,7 @@ void test_gpt_oss() {
   for (int base : {0, 70000}) prep_pass_case(300, base, 0);
   prep_pass_case(77, 1000, 77 + 200);
   for (int R : {2 * FLYX_MAX_ROWS + 16, FLYX_MAX_WIDE_ROWS}) tree_prep_case(R, 1000);
+  test_moe_weighted_sum_norm();
 }
 
 }  // namespace flyx::optest

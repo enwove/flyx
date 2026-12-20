@@ -41,6 +41,7 @@
 #pragma once
 
 #include <array>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -107,7 +108,10 @@ class RoundChooser {
   // no trees; a round's cost whatever the context).  lookup_cost_ms: measured
   // costs of lookup_widths (optional).  costs, lookup_costs: what the rounds and
   // the lookup rounds cost at a context (RoundCosts) in place of the measured
-  // costs (null: those).  The vectors and the models must outlive the chooser.
+  // costs (null: those).  trained_chains[d]: the drafts one pass of drafter d
+  // drafts as it was trained (Model::block_drafts), the width a round of it
+  // must reach to start a run (copied; null or past its end: no runs for that
+  // drafter).  The other vectors and the models must outlive the chooser.
   // Starts the acceptance history over.
   void configure(const std::vector<int>* widths, const std::vector<int>* drafters, const std::vector<double>* cost_ms,
                  const std::vector<int>* lookup_widths, const std::vector<int>* trunks = nullptr,
@@ -115,7 +119,7 @@ class RoundChooser {
                  const std::vector<std::vector<int>>* adaptive_checkpoints = nullptr,
                  const std::vector<double>* cost_per_token = nullptr, int cost_at = 0,
                  SharedTokens* shared = nullptr, const RoundCostModel* costs = nullptr,
-                 const RoundCostModel* lookup_costs = nullptr);
+                 const RoundCostModel* lookup_costs = nullptr, const std::vector<int>* trained_chains = nullptr);
   bool configured() const { return widths_ != nullptr; }
   // Diagnostics: writes one JSON record per decision and result to this stream.
   void trace_to(std::FILE* stream) { trace_ = stream; }
@@ -296,20 +300,27 @@ class RoundChooser {
   // would launch in its place (its drafter's or plain decoding's: their expected tokens at their cost).
   bool lookup_pays(size_t k, int context) const;
   bool lookup_due(size_t k, int context) const { return !probed_ || lookup_pays(k, context); }
-  // A drafter round that kept almost all of a long chain (at least kRunWidth drafts, all but one accepted): the next
-  // round of that drafter goes one width wider (a DFlash2 block of 8 drafting 15: basalt's wide block after a window
-  // that kept most of a block).  Its drafts past the chain are accepted far more often after such a round than on
-  // average, where the controller's per-width choice cannot see it (RTX PRO 6000, the 27B's 7 -> 15 drafts cost
-  // 15.2 -> 19.1 ms).  An adaptive round counts by the drafts it verified (its checkpoint), so one that verified
-  // kRunWidth or more and kept all but one starts a run too; a run the drafter has no wider round for holds its width,
-  // and a width past the adaptive round's reach stays a fixed round while its runs last.
-  // Only while it pays: every wider round of a drafter (past kRunWidth drafts) is held against the kRunWidth round it
-  // replaced, as if that round had kept the same first drafts (its tokens min(accepted, kRunWidth) + 1, at its cost),
+  // A drafter round that kept almost all of the chain its drafter was trained to draft (run_width: at least that many
+  // drafts, all but one accepted): the next round of that drafter goes one width wider (a DFlash2 block of 8, its
+  // trained chain 7, drafting 15: basalt's wide block after a window that kept most of a block).  Its drafts past the
+  // chain are accepted far more often after such a round than on average, where the controller's per-width choice
+  // cannot see it (RTX PRO 6000, the 27B's 7 -> 15 drafts cost 15.2 -> 19.1 ms).  An adaptive round counts by the
+  // drafts it verified (its checkpoint), so one that verified its drafter's run width or more and kept all but one
+  // starts a run too; a run the drafter has no wider round for holds its width, and a width past the adaptive round's
+  // reach stays a fixed round while its runs last.
+  // Only while it pays: every wider round of a drafter (past its run width) is held against the run-width round it
+  // replaced, as if that round had kept the same first drafts (its tokens min(accepted, run width) + 1, at its cost),
   // over the last ten or so such rounds of the reply; wider rounds that give fewer tokens a millisecond stop it (prose
   // and lists on the 27B, where a near-whole chain of 7 says little of the drafts past it), with a try every kRunProbe
   // runs.
-  static constexpr int kRunWidth = 7, kRunProbe = 16;
+  static constexpr int kRunProbe = 16;
   static constexpr double kRunDecay = 0.9;
+  // Per drafter, the drafts a round must reach to start a run: configure()'s trained chains (Model::block_drafts),
+  // INT_MAX for a drafter the chooser was not told of (no runs: nothing says where its training ends).
+  std::vector<int> run_widths_;
+  int run_width(int drafter) const {
+    return drafter >= 0 && size_t(drafter) < run_widths_.size() ? run_widths_[size_t(drafter)] : INT_MAX;
+  }
   int run_drafter_ = -1, run_width_ = 0;  // the last round's drafter and width when it was such a run, else -1
   double wide_run_tok_ = 0, wide_run_ms_ = 0, alt_run_tok_ = 0, alt_run_ms_ = 0;
   int run_skips_ = 0;
