@@ -40,7 +40,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   unread_.assign(size_t(n_drafters), {});
   for (size_t i = 0; i < widths->size(); ++i) {
     const int d = (*drafters)[i];
-    if (d < 0 || (*widths)[i] < 1 || (*widths)[i] + 1 > FLYX_MAX_ROWS || spec_.is_tree(i)) continue;
+    if (d < 0 || (*widths)[i] < 1 || runs_alone(i)) continue;
     int& n = narrowest_[size_t(d)];
     if (n < 0 || (*widths)[i] < (*widths)[size_t(n)]) n = static_cast<int>(i);
   }
@@ -204,14 +204,14 @@ bool RoundChooser::looks_up(size_t context) const {
 double RoundChooser::shared_tokens(size_t i, bool plain) const {
   const int d = (*drafters_)[i];
   const int w = (*widths_)[i];
-  if (d < 0 || size_t(d) >= unread_.size() || spec_.is_tree(i)) return spec_.round_tokens(i);
+  if (d < 0 || size_t(d) >= unread_.size() || runs_alone(i)) return spec_.round_tokens(i);
   // The drafter's first draft that has gone unread; round i the narrowest that puts it to the test?
   int first = 0;
   if (!plain)
     while (first < FLYX_MAX_ROWS && unread_[size_t(d)][size_t(first)] < kUnreadRounds) ++first;
-  if (w <= first || w + 1 > FLYX_MAX_ROWS) return spec_.round_tokens(i);
+  if (w <= first) return spec_.round_tokens(i);
   for (size_t j = 0; j < widths_->size(); ++j)
-    if ((*drafters_)[j] == d && (*widths_)[j] > first && (*widths_)[j] < w && !spec_.is_tree(j))
+    if ((*drafters_)[j] == d && (*widths_)[j] > first && (*widths_)[j] < w && !runs_alone(j))
       return spec_.round_tokens(i);
   return spec_.expected_tokens(d, w, false, first);
 }
