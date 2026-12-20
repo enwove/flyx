@@ -190,5 +190,8 @@ struct MoeBenchBuffers {
 int tune(int argc, char** argv);
 void bench_graphs(int argc, char** argv);  // graphs.cu
 int bench_paging(int argc, char** argv);   // paging.cu
+// The GPU's SM clock (MHz) and board power (W) now, from NVML's library, opened once (paging.cu): false where NVML
+// cannot say.
+bool gpu_clock_power(unsigned* sm_mhz, double* watts);
 
 }  // namespace flyx::bench
