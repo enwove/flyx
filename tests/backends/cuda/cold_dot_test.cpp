@@ -2319,16 +2319,25 @@ int main() {
           for (int c = 0; c < kN && post_resume_ok; ++c)
             post_resume_ok = primary->out()[size_t(r) * primary->ld_out + c] == want_q4k[size_t(r) * kN + c];
 
-        // Quiesce puts all workers to sleep promptly even with amortized now_ns(), and wake() while paused keeps
-        // them asleep.  Yield (avoiding Windows' 15.6 ms sleep_for granularity) up to 200 ms for loaded CI hosts.
+        // Quiesce closes the workers' awake window at once, so each one waits from its next look on instead of spinning
+        // out kAwakeMs (amortized now_ns() or not), and wake() while paused leaves it closed: both read exactly.  That
+        // every worker is then in its wait is polled, to a deadline only a stuck worker misses: a wait also ends every
+        // 200 ms and starts again, so all_sleeping() reads false for a moment at any time, and under ctest -j a worker
+        // between two waits can be kept off a core for longer than a fixed few hundred ms allowed.
+        auto all_parked = [&lpool] {
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+          for (;;) {
+            if (lpool.all_sleeping()) return true;
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::yield();  // (not sleep_for: Windows' 15.6 ms ticks)
+          }
+        };
         lpool.quiesce();
-        const auto sleep_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-        while (!lpool.all_sleeping() && std::chrono::steady_clock::now() < sleep_deadline) {
-          std::this_thread::yield();
-        }
-        const bool slept_after_quiesce = lpool.all_sleeping();
+        const bool closed_at_quiesce = lpool.awake_until_for_test() == 0;
+        const bool slept_after_quiesce = all_parked();
         lpool.wake();
-        const bool stayed_asleep = lpool.all_sleeping();
+        const bool closed_after_wake = lpool.awake_until_for_test() == 0;
+        const bool stayed_asleep = all_parked();
 
         lpool.remove(primary);
         test::check(synced && lpool.panel_count() == 1,
@@ -2339,8 +2348,10 @@ int main() {
                     "HybridPool lock-free polling + concurrent add/remove churn + Q4_K panel dispatch");
         test::check(quiesce_ok && (answered_n + refused_n == 40) && post_resume_ok,
                     "HybridPool concurrent quiesce/resume + post-resume Q4_K panel dispatch");
-        test::check(slept_after_quiesce && stayed_asleep,
-                    "HybridPool quiesce sleeps workers promptly with amortized now_ns() and ignores wake while paused");
+        test::check(closed_at_quiesce && slept_after_quiesce,
+                    "HybridPool quiesce closes the awake window at once (amortized now_ns()) and every worker waits");
+        test::check(closed_after_wake && stayed_asleep,
+                    "HybridPool wake() while paused leaves the awake window closed and every worker waiting");
       }
     }
   }

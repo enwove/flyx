@@ -131,10 +131,15 @@ class HybridPool {
   void quiesce();
   void resume();
   bool paused() const { return paused_.load(std::memory_order_acquire); }
+  // Every worker in its wait between looks.  A wait also ends every 200 ms and starts again, so this reads false for a
+  // moment at any time (the longer, the busier the host): poll it, never read it once.
   bool all_sleeping() const {
     return sleeping_.load(std::memory_order_acquire) >= 1 &&
            helpers_waiting_.load(std::memory_order_acquire) >= int(workers_.size()) - 1;
   }
+  // Testing: the steady-clock time (ns) up to which the workers watch the mailboxes instead of waiting (wake(), a visit
+  // started); 0 from quiesce() until a wake() while not paused.  A waiting worker leaves its wait only before it.
+  int64_t awake_until_for_test() const { return awake_until_.load(std::memory_order_acquire); }
   int threads() const { return int(workers_.size()); }
   CpuIsa isa() const { return isa_; }
   // Tag submissions with the current arm. An older in-flight round may span a change and is discarded.  Bit 1 says
