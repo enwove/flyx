@@ -21,6 +21,27 @@ python tests/e2e/check_real_model.py --hf ~/models/Qwen3.5-4B --model ~/models/q
 python tests/apps/flyx-server/check_server.py --url http://127.0.0.1:8080
 ```
 
+NemoChonk (Mistral 5) has no `transformers` model. Its float64 reference and goldens (`make_nemochonk`) are checked
+against two implementations that are not ours, outside ctest because they need outside code (Python that reads it
+runs with `-I`), and its published files by a driver on the GPU machine:
+
+```sh
+python -I tests/e2e/nemochonk_external.py --llama-cpp ~/llama.cpp/build/bin ~/flyx-build/nemochonk   # libllama, ctypes
+python -I tests/e2e/nemochonk_external.py --automodel ~/Automodel ~/flyx-build/nemochonk             # NeMo Automodel
+python tests/e2e/check_nemochonk.py --bin ~/flyx-build/bin --llama ~/llama.cpp/build/bin --work ~/v \
+    --model Nano-MXFP4.gguf --mtp mtp-Nano-MXFP4.gguf --texts T1.txt T2.txt ...
+```
+
+`nemochonk_external.py --llama-cpp` runs the goldens' prompts through llama.cpp's NemoChonk on the CPU (a shared
+build of a commit with `src/models/nemochonk.cpp`): logits within 1e-3 of the reference's. `--automodel` builds NVIDIA
+NeMo Automodel's NemoChonk in float32 on the CPU with the fixture's tensors: the trunk's logits, the MTP's over the
+goldens' entries and its draft rounds within 1e-4. Both also compare which positions each indexer keeps and which
+experts each router picks with the reference's; the rows after a tie broken the other way are printed and not held.
+`check_nemochonk.py` runs the published files' checks: KL against llama.cpp (`kld --ref-llama-cpp`), chunked prefill
+against the recurrence, the MTP's output against plain decoding, index-key and K/V precision, speed, vision against
+llama.cpp's top 20 log-probabilities, and scans of the files. Its docstring gives each step's commands and bars; it
+prints one table.
+
 CI runs on hosted runners without a GPU: every pull request the `cpu` preset on Ubuntu (`tools/ci/cpu.sh`), and
 the CUDA build, compiled and not run (`cuda-compile`), when it touches its paths; every night the CPU tests on Windows
 and the CUDA build; and a published release's
