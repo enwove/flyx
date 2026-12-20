@@ -7289,7 +7289,7 @@ void test_moe_prompt_fast() {
       // the chosen experts' float64 probabilities normalized
       constexpr double kTie = 1e-6;
       int misranked = 0;
-      Vec w64(size_t(RR) * topkR), prob(size_t(ER));
+      Vec w64(size_t(RR) * topkR), prob(static_cast<size_t>(ER), 0.0);
       for (int r = 0; r < RR; ++r) {
         const double* lr = &logits[size_t(r) * ER];
         double mx = -INFINITY, z = 0.0;
