@@ -1648,26 +1648,30 @@ std::string Engine::memory_report() const {
   return r;
 }
 
-int Engine::image_token_budget_for(int max_ctx, int vision_max_tokens, const std::string& detail) {
+int Engine::image_token_budget_for(int max_ctx, int vision_max_tokens, int model_max_tokens,
+                                   const std::string& detail) {
   const int avail = std::max(256, prompt_limit(max_ctx) - 256);
+  // The most the model's image processor gives an image (its own resolution), within the prompt's room.
+  const int most = model_max_tokens > 0 ? std::min(model_max_tokens, avail) : avail;
   std::string norm;
   if (!interfaces::normalize_image_detail(detail, &norm, nullptr)) norm = "auto";
   int budget = 0;
   if (norm == "low") {
-    budget = std::min(256, avail);
+    budget = std::min(256, most);
   } else if (norm == "high") {
-    budget = std::min(4096, avail);
+    budget = most;
   } else {
-    // Keep per-image auto budget independent of conversation image count so adding an image on a later
-    // turn never changes earlier turns' VisionCache keys or invalidates their KV/GDN prefix cache.
-    budget = std::min(2048, std::max(256, avail / 2));
+    // Within half the prompt's room.  Kept per image, independent of the conversation's image count, so adding an
+    // image on a later turn never changes earlier turns' VisionCache keys or invalidates their KV/GDN prefix cache.
+    budget = std::min(most, std::max(256, avail / 2));
   }
   if (vision_max_tokens > 0) budget = std::min(budget, vision_max_tokens);
   return std::max(16, budget);
 }
 
 int Engine::image_token_budget(const std::string& detail, size_t /*n_images*/) const {
-  return image_token_budget_for(opt_.max_ctx, opt_.vision_max_tokens, detail);
+  const interfaces::VisionAdapter* adapter = model_ ? model_->vision() : nullptr;
+  return image_token_budget_for(opt_.max_ctx, opt_.vision_max_tokens, adapter ? adapter->max_tokens() : 0, detail);
 }
 
 int32_t Engine::image_full_embeds(const interfaces::ImageInput& img, int max_tokens, int32_t n_embeds) const {

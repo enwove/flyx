@@ -239,6 +239,7 @@ flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(confidence_test core/speculation/confidence_test.cpp)
 flyx_add_unit_test(decode_round_cost_test core/plan/decode_round_cost_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
+flyx_add_unit_test(image_budget_test core/exec/image_budget_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 # The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
@@ -698,6 +699,8 @@ add_test(NAME drafter_stop COMMAND drafter_stop_test)
 add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
+# An image's token budget by its detail, the context and the model's own most; the adapters within it (no model).
+add_test(NAME image_budget COMMAND image_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
 # The unified prefill pass list (positions, cuts, limits, first-pass bind once, epoch recompute; pure CPU, no CUDA).
