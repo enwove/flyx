@@ -284,6 +284,34 @@ void test_kv_follows_decode_without_quarter_rule() {
 }
 
 void test_host_tiers_and_caps() {
+  Fixture dense;
+  plan::Plan pinned;
+  pinned.ok = true;
+  for (int i = 0; i < 6; ++i) {
+    auto key = dense.add(ObjectKind::dense_weights, 4 * MiB, i);
+    if (i < 5) pinned.resident_keys.insert(key);
+  }
+  dense.input.budgets = {32 * MiB, 16 * MiB, 64 * MiB};
+  auto streamed = dense.solve(&pinned);
+  check(streamed.error.empty() && streamed.dual_copy_weights == 0 && streamed.spilled == 0,
+        "without LBL the ordinary pass still needs three dense transfers before adding mirrors");
+
+  Fixture table;
+  auto embed = table.add(ObjectKind::embed_weights, 8 * MiB);
+  for (int i = 0; i < 4; ++i) table.add(ObjectKind::expert_group, 4 * MiB);
+  table.input.budgets = {32 * MiB, 20 * MiB, 64 * MiB};
+  plan::Plan home;
+  home.ok = true;
+  auto split = table.solve(&home);
+  check(split.error.empty() && split.pinned.count(embed) && split.spilled == 1 &&
+            split.walk.host_peak_bytes == 20 * MiB,
+        "a primary host table stays pinned when only one expert needs to spill");
+  table.input.explicit_pinned_mb = 20;
+  table.input.options.vmm = plan::VmmCostModel{2 * MiB, 1., 1., 1.};
+  split = table.solve(&home);
+  check(split.error.empty() && split.pinned.count(embed) && split.walk.host_peak_bytes <= 18 * MiB,
+        "rounded batch admission at a hard cap has room for the shared boundary granule");
+
   Fixture f;
   for (int i = 0; i < 12; ++i) f.add(ObjectKind::expert_group, 4 * MiB);
   const auto first = f.manifest.objects.front().key;

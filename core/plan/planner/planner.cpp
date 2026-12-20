@@ -643,8 +643,13 @@ Plan Planner::plan(const PlanRequest& r) {
         return false;
       };
       consider();
+      // Mapped reads can preserve a small live layout, but the link quote
+      // only covers one read per use. Wide matmuls revisit weights across
+      // tiles. Prefer staging them once when the streaming plan fits.
+      const bool compare_mapped = w.rows < state.min_shape_rows;
       if (in.access.maps(ObjectKind::expert_group) && in.weight_fallback == Keep::streamed && !in.manual &&
-          (state.decode_budgets || !state.current_layers.empty()) && (!result.ok || result.walk_result.h2d_total || result.walk_result.d2h_total) &&
+          (state.decode_budgets || !state.current_layers.empty()) &&
+          (!result.ok || (compare_mapped && (result.walk_result.h2d_total || result.walk_result.d2h_total))) &&
           (!remaining || remaining > walks)) {
         in.weight_fallback = Keep::host_read;
         if (remaining) in.max_walks = remaining - walks;

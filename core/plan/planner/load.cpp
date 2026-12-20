@@ -105,14 +105,12 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const Plan* init
     r.error = r.pool_layout.error;
     return r;
   }
-  // A large embedding is not a ring of three equally sized transfers.
-  // Price the actual stage and scratch lifetimes, excluding the weight
-  // mirrors and host KV already accounted for elsewhere.
-  uint64_t headroom = 0;
-  if (initial)
-    for (auto [layer, size] : layers) headroom = std::max(headroom, size);
-  if (in.lbl_manifest && !in.lbl_manifest->steps.empty()) {
-    const auto& wide = *in.lbl_manifest;
+  // Price the actual stage and scratch lifetimes, excluding weight
+  // mirrors and host KV already accounted for elsewhere. Without an LBL
+  // manifest the ordinary pass still needs a staging ring for evictions.
+  uint64_t stage_bytes = 0, ring_bytes = 0;
+  const auto& wide = in.lbl_manifest ? *in.lbl_manifest : m;
+  if ((in.lbl_manifest || initial) && !wide.steps.empty()) {
     auto stage = floor_plan(wide);
     stage.stage_ahead = std::max(2, stage.stage_ahead);
     stage.host_pageable.resize(wide.objects.size());
@@ -130,20 +128,33 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const Plan* init
       }
     }
     auto peak = walk(wide, stage, in.options);
-    if (peak.valid) headroom = std::max(headroom, peak.host_peak_bytes);
+    if (peak.valid) {
+      if (in.lbl_manifest) stage_bytes = peak.host_peak_bytes;
+      ring_bytes = peak.stage_ring_bytes;
+    }
   }
   auto cap = pinned_budget_limit(in.budgets.pinned_bytes, in.explicit_pinned_mb);
   if (!cap && in.explicit_pinned_mb < 0) cap = UINT64_MAX;
-  auto room = cap - std::min(headroom, cap);
-  if (initial && host <= cap) room = std::max(room, host);
+  // While appending an expert batch the allocator checks its rounded
+  // size against the already mapped prefix. Their boundary can share a
+  // granule, so reserve it once even when the logical bytes fit exactly.
+  if (in.options.vmm && in.explicit_pinned_mb > 0 && !layers.empty()) {
+    const auto unit = in.options.vmm->granule_bytes;
+    if (unit) cap = cap / unit > 1 ? (cap / unit - 1) * unit : cap;
+  }
+  const auto host_limit = stage_bytes < cap ? cap - stage_bytes : cap;
   std::stable_sort(host_ids.begin(), host_ids.end(), [&](int a, int b) {
     auto rank = [&](int i) {
-      return std::tuple(in.pinned.contains(object_key_of(m.objects[i])), initial ? layout.heat[i] : 0.0, -i);
+      const auto& obj = m.objects[i];
+      const bool pinned = in.pinned.contains(object_key_of(obj));
+      // Leave mapped-only tables pinned. Among unprotected experts the
+      // hottest are most likely to move onto the device on the next plan.
+      return std::tuple(pinned, obj.kind != ObjectKind::expert_group, pinned ? layout.heat[i] : -layout.heat[i], -i);
     };
     return rank(a) < rank(b);
   });
   for (int id : host_ids) {
-    if (host <= room) break;
+    if (host <= host_limit) break;
     auto& o = m.objects[id];
     auto k = object_key_of(o);
     auto b = in.capacity.contains(k) ? std::max(in.capacity.at(k), o.bytes) : o.bytes;
@@ -151,6 +162,9 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const Plan* init
     p.host_pageable[id] = 1;
     ++r.spilled;
   }
+  stage_bytes = std::max(stage_bytes, ring_bytes);
+  for (const auto& [layer, size] : layers) stage_bytes = std::max(stage_bytes, size);
+  const auto room = cap - std::min(stage_bytes, cap);
   uint64_t allowance = room - std::min(room, host);
   if (in.dual_copy_cap_bytes) allowance = std::min(in.dual_copy_cap_bytes, allowance);
   if (in.hand) allowance = 0;

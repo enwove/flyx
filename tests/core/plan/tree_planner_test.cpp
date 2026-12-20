@@ -282,6 +282,20 @@ void retain_live_weights() {
   CHECK(smaller.ok && smaller.resident_keys.size() == 4);
   CHECK(smaller.resident_keys.contains(last) && smaller.move_in_ms == 0);
   for (auto key : smaller.resident_keys) CHECK(active->resident.contains(key));
+
+  req.search = {};
+  req.state.min_shape_rows = 32;
+  req.state.allow_layer_by_layer = false;
+  req.state.current_layers.resize(m.steps.size());
+  req.work.rows = req.state.min_shape_rows;
+  for (auto& step : m.steps) step.rows = req.work.rows;
+  const auto wide = Planner().plan(req);
+  CHECK(wide.ok && wide.walk_result.h2d_total && wide.host_read_keys.empty());
+
+  // No streaming arena fits here. A mapped fallback must still be legal.
+  req.state.budgets.device_bytes = MiB / 2;
+  const auto tight = Planner().plan(req);
+  CHECK(tight.ok && tight.host_read_keys.size() == m.objects.size());
 }
 
 void shared_capacity() {
