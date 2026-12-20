@@ -23,8 +23,7 @@
 // tiles take 12 such reads rather than 20 and four 16 rather than 40.  Each tile's accumulators take their MMAs in
 // the order one tile's do (a tile's products and sums are its own), so TILES changes no bit.  A chunk's spans are
 // added from zero in order, its k16 steps in the plain kernel's order; then the chunks in order onto 0, the row
-// scale, and y (k_gemm_skinny_fp4's store: y + v * RS as one fma when it adds, which is how nvcc compiles that
-// kernel's `*dst + v` after `v *= RS`).
+// scale, and y (k_gemm_skinny_fp4's store, skinny_store: y + v * RS as one fma when it adds, __fmaf_rn there too).
 //
 // Persistent blocks (as many as are resident) walk units of (tile, chunk), tiles first.  whole: each block whole
 // tiles, its totals in registers.  split (Fp4Config::split, with the scratch's round_parts and round_count): each

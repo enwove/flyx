@@ -208,7 +208,10 @@ __device__ __forceinline__ void part_frags(const uint4& a, const uint4& b, int j
 }
 
 // Keep the single-tile output loops rolled to avoid duplicating the unrolled reduction.
-// Add the K chunks in order. Scaled formats apply the output row scale just once, after the reduction.
+// Add the K chunks in order. Scaled formats apply the output row scale just once, after the reduction: y + v RS as
+// one fma when it adds, else v RS, each spelled out (__fmaf_rn, __fmul_rn) so that no kernel's code generation can
+// make it two roundings or one (k_gemm_skinny_fp4_wa's split v *= RS and *dst + v once: 1 ULP off the plain
+// kernel's fma), and the TMA kernel's store (gemm_decode_nvfp4_tma.cu) and skinny_glu_store's products are its bits.
 template <int CH, int NT, class Cols, class Scale>
 __device__ __forceinline__ void skinny_store(const float (&red)[CH][NT][32][4], int idx, int n_base, int row0, int N,
                                              int rows, float* y, int ldy, int accumulate, Scale RS, Cols cols) {
@@ -218,9 +221,11 @@ __device__ __forceinline__ void skinny_store(const float (&red)[CH][NT][32][4], 
     float v = 0.f;
 #pragma unroll
     for (int c = 0; c < CH; ++c) v += red[c][i][l][e];
-    if constexpr (!std::is_null_pointer_v<Scale>) v *= RS[col];
     float* dst = y + size_t(r) * ldy + cols(col);
-    *dst = accumulate ? *dst + v : v;
+    if constexpr (!std::is_null_pointer_v<Scale>)
+      *dst = accumulate ? __fmaf_rn(v, RS[col], *dst) : __fmul_rn(v, RS[col]);
+    else
+      *dst = accumulate ? __fadd_rn(*dst, v) : v;
   }
 }
 
