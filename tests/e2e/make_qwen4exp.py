@@ -228,10 +228,7 @@ def _write_golden(out, stem, prompt, logits, reference, tokens=None):
     (out / (stem + ".json")).write_text(json.dumps(golden), encoding="utf-8")
 
 
-def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=False, nvfp4=False, official_moe=False,
-                  long_ctx=0):
-    """long_ctx: the same file under stem + "_long" with that context length (the weights have no length of their
-    own): a context that an MTP layer's ring of slots goes round."""
+def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=False, nvfp4=False, official_moe=False):
     torch.manual_seed(31415)
     H, C, D, I, R = 64, 4, 32, 64, 16
     E, K = 4, 2
@@ -305,7 +302,7 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
     if official_moe:
         stem = "qwen4exp_official_moe"
     elif embedded_mtp:
-        stem = "qwen4exp_embedded_mtp_long" if long_ctx else "qwen4exp_embedded_mtp"
+        stem = "qwen4exp_embedded_mtp"
     elif wide:
         stem = "qwen4exp_nvfp4" if nvfp4 else "qwen4exp_wide"
     else:
@@ -322,7 +319,7 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
 
     for k, v in {
         "embedding_length": H,
-        "context_length": long_ctx or 128,
+        "context_length": 128,
         "block_count": 3 if embedded_mtp else 2,
         "full_attention_interval": 2,
         "hyper_connection.count": C,
@@ -520,15 +517,16 @@ def _merged(tensors, gdn_layers):
     return out
 
 
-def _as_blocks(tensors, dtype=gguf.GGMLQuantizationType.Q8_0):
-    """The tensors with every matrix as GGML blocks of `dtype`, as a quantized release stores them (the embedding, the
-    PLE table and the head too); float32 stay what blocks do not hold (vectors, a convolution's taps) and the routers
+def _as_blocks(tensors):
+    """The tensors with every matrix as Q8_0 blocks, as a quantized release stores them (the embedding, the PLE table
+    and the head too); float32 stay what blocks do not hold (vectors, a convolution's taps) and the routers
     (ffn_gate_inp, the shared expert's gate), which a release keeps."""
+    q8 = gguf.GGMLQuantizationType.Q8_0
     res = []
     for name, value, raw in tensors:
         v = np.asarray(value)
         if raw is None and v.ndim >= 2 and v.shape[-1] % 32 == 0 and "ffn_gate_inp" not in name:
-            res.append((name, gguf.quants.quantize(np.ascontiguousarray(v, np.float32), dtype), dtype))
+            res.append((name, gguf.quants.quantize(np.ascontiguousarray(v, np.float32), q8), q8))
         else:
             res.append((name, value, raw))
     return res
@@ -790,7 +788,7 @@ def _add_plain_mtp_block(t, p, H, D, I, heads, kv_heads, rng):
 def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=True, hc_rank=32, ple=False, mtp=False,
                      qsa=True, gdn=True, gdn_dim=32, variant=None, norm_topk=True, extra=(), layer_types=None,
                      idx_heads=4, idx_dim=32, pre="qwen35", shared_gate_2d=False, qsa_group=4, qsa_budget=8,
-                     q8=False, long_ctx=0):
+                     q8=False):
     """A Qwen4 release's network scaled down, read as qwen4exp under another architecture name, against Transformers
     (Qwen4ExpForCausalLM, with dense: Qwen4ExpTextMLP in place of each layer's routed experts, as the dense Qwen4 sizes
     have; tied: lm_head the embedding's table, no output.weight) where it has hyper-connections, else against the
@@ -802,9 +800,8 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     routed experts' (ffn_gate_up_exps, "gate_up_exps"), stem + "_" + variant, which must give the same bits.
     norm_topk: Transformers' norm_topk_prob; extra: more keys; layer_types: explicit per-layer attention layout
     emitted via attention.recurrent_layers without full_attention_interval.  q8: also stem + "_q8", every matrix
-    as Q8_0 blocks (_as_blocks: the layout of a quantized release); long_ctx: also stem + "_long", the same file with
-    that context length (a context that an MTP layer's ring of slots goes round).  Returns the keys, the tensors as
-    written (merged) and the tokenizer's writer, for the files a load refuses."""
+    as Q8_0 blocks (_as_blocks: the layout of a quantized release).  Returns the keys, the tensors as written (merged)
+    and the tokenizer's writer, for the files a load refuses."""
     torch.manual_seed(14142 + experts + dense)
     rng = np.random.default_rng(9100 + experts + dense)
     H, C, R, D, I, DI = 64, 4, hc_rank, 64, 32, idx_dim
@@ -977,9 +974,6 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     _write_gguf(out / (stem + ".gguf"), arch, keys, merged, tokenizer)
     if q8:
         _write_gguf(out / (stem + "_q8.gguf"), arch, keys, _as_blocks(merged), tokenizer)
-    if long_ctx:
-        longer = [("u32", "context_length", long_ctx) if k[1] == "context_length" else k for k in keys]
-        _write_gguf(out / (stem + "_long.gguf"), arch, longer, merged, tokenizer)
     if variant:
         joined = {"gate_up": ("ffn_gate", "ffn_up", "ffn_gate_up"),
                   "gate_up_exps": ("ffn_gate_exps", "ffn_up_exps", "ffn_gate_up_exps")}[variant]
@@ -1016,8 +1010,8 @@ def write_qwen4_family(out):
     Qwen4-35B-A3B's (256 routed experts, top 8, and a shared one, PLE, an MTP layer of the same experts), each under a
     name llama.cpp or another converter may give it; and a dense model without hyper-connections, with QSA and gated
     delta nets and an MTP layer (tied), and with attention alone (untied).  The 27B's and the 35B-A3B's also with
-    every matrix as Q8_0 blocks, and the 35B-A3B's with a context of 512 tokens.  Routed experts whose kept weights are
-    not normalized (norm_topk_prob false: expert_weights_norm), llama.cpp's routing keys at their Qwen values beside it.
+    every matrix as Q8_0 blocks.  Routed experts whose kept weights are not normalized (norm_topk_prob false:
+    expert_weights_norm), llama.cpp's routing keys at their Qwen values beside it.
     And files a load refuses: PLE without hyper-connections, a plain layer with both FFN norm names, routed experts in
     a file without expert_count."""
     keys, merged, tok = write_qwen4_size(out, "qwen4_4b", "qwen4", dense=128, tied=True, ple=True)
@@ -1027,7 +1021,7 @@ def write_qwen4_family(out):
                 [k for k in keys if k[1] != "feed_forward_length"], merged, tok)
     write_qwen4_size(out, "qwen4_27b", "qwen4dense", dense=128, mtp=True, variant="gate_up", q8=True)
     keys, merged, tok = write_qwen4_size(out, "qwen4_35b", "qwen4_moe", experts=256, ple=True, mtp=True,
-                                         variant="gate_up_exps", shared_gate_2d=True, q8=True, long_ctx=512)
+                                         variant="gate_up_exps", shared_gate_2d=True, q8=True)
     _write_gguf(out / "qwen4_bad_shexp_gate.gguf", "qwen4_moe", keys,
                 [(n, np.zeros((2, 64), np.float32), None) if n == "blk.0.ffn_gate_inp_shexp.weight" else (n, v, r)
                  for n, v, r in merged], tok)
@@ -1556,7 +1550,6 @@ if __name__ == "__main__":
     write_fixture(target, True, mixed=True)
     write_fixture(target, True, mixed=True, mmq=True)
     write_fixture(target, True, embedded_mtp=True)
-    write_fixture(target, True, embedded_mtp=True, long_ctx=512)
     write_fixture(target, False, wide=True)
     write_fixture(target, False, wide=True, nvfp4=True)
     write_fixture(target, False, embedded_mtp=True, official_moe=True)

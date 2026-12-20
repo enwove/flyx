@@ -3651,16 +3651,14 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
                                {byte_prompt(16, 30, 11), plain, 0, greedy},
                                {byte_prompt(9, 50, 13), lookup_plan_of(e, 3), 3, seeded},
                                {byte_prompt(14, 70, 17), plain, 0, greedy, true}},
-                              tag + ": lookup rounds of 7 and 3 beside plain ones (14 rows)",
-                              std::min(rounds, 10));  // (the context holds 128 tokens)
+                              tag + ": lookup rounds of 7 and 3 beside plain ones (14 rows)", rounds);
     together += shared_rounds(&e,
                               {{byte_prompt(20, 10, 7), lookup_plan_of(e, 7), 7, greedy},
                                {byte_prompt(16, 30, 11), plain, 0, greedy},
                                {byte_prompt(9, 50, 13), lookup_plan_of(e, 3), 3, greedy},
                                {byte_prompt(14, 70, 17), plain, 0, seeded},
                                {byte_prompt(11, 90, 19), plain, 0, greedy}},
-                              tag + ": lookup rounds of 7 and 3 beside three plain ones (15 rows)",
-                              std::min(rounds, 10));
+                              tag + ": lookup rounds of 7 and 3 beside three plain ones (15 rows)", rounds);
     together += mixed_rounds(&e,
                              {byte_prompt(20, 10, 7), byte_prompt(16, 30, 11), byte_prompt(9, 50, 13),
                               byte_prompt(14, 70, 17), byte_prompt(18, 90, 19)},
@@ -3715,7 +3713,7 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
                                {byte_prompt(14, 70, 17), width(1), 0, seeded}},
                               tag + ": sequences whose drafts are accepted in runs beside ones whose drafts " +
                                   "are rejected (14 rows), and after a rewind",
-                              std::min(rounds, 10), 5);
+                              rounds, 5);
     std::vector<RoundMember> eight;
     for (int i = 0; i < 8; ++i)
       eight.push_back({byte_prompt(6 + 2 * i, 20 + 9 * i, 5 + 2 * i), width(1), 0, i % 4 == 3 ? seeded : greedy});
@@ -3739,19 +3737,18 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
                           tag + ": an adaptive round beside a plain one, one after the other", 4);
     return together;
   };
-  // An engine of other options or another file: `run`'s rounds, every one with its sequences' rows together, rounds
-  // among them from graphs.
-  auto engine_rounds = [&](const std::string& model, const EngineOptions& opt, const std::string& what, auto&& run) {
-    StderrCapture log(tmp / "other.log");
+  // An engine's rounds (`run`'s, which returns how many ran their sequences' rows together) held to the backend's
+  // report as the engine closes: those rounds, rounds among them from the graphs it captured (graphs), or none.
+  auto engine_rounds = [&](const std::string& model, const EngineOptions& opt, const std::string& what, bool graphs,
+                           auto&& run) {
+    StderrCapture log(tmp / "engine.log");
     int together = 0;
     {
       Engine e;
       load_or_throw(e, model, opt, what);
       together = run(e);
     }
-    const std::string report = log.finish();
-    reported(report, together, true, what);
-    return report;
+    reported(log.finish(), together, graphs, what);
   };
   std::vector<std::string> models = {"qwen4_35b", "qwen4_27b"};
   if (fused) models.insert(models.end(), {"qwen4_35b_q8", "qwen4_27b_q8"});
@@ -3760,26 +3757,10 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
     for (const std::string how : {"", "graphs=0"}) {
       const std::string tag = name + (fused ? "" : ", fusion=0") + (how.empty() ? "" : ", " + how);
       const int rounds = how.empty() ? 12 : 9;  // past the eighth, which captures the batch's graph
-      {
-        StderrCapture log(tmp / "plain.log");
-        int together = 0;
-        {
-          Engine e;
-          load_or_throw(e, model, options(how, false, FLYX_PLE_GPU), tag + " plain");
-          together = plain_rounds(e, tag, rounds);
-        }
-        reported(log.finish(), together, how.empty(), tag + ", plain and lookup rounds");
-      }
-      {
-        StderrCapture log(tmp / "mtp.log");
-        int together = 0;
-        {
-          Engine e;
-          load_or_throw(e, model, options(how, true, FLYX_PLE_GPU), tag + " MTP");
-          together = drafted_rounds(e, tag, rounds);
-        }
-        reported(log.finish(), together, how.empty(), tag + ", the MTP layer's fixed widths");
-      }
+      engine_rounds(model, options(how, false, FLYX_PLE_GPU), tag + ", plain and lookup rounds", how.empty(),
+                    [&](Engine& e) { return plain_rounds(e, tag, rounds); });
+      engine_rounds(model, options(how, true, FLYX_PLE_GPU), tag + ", the MTP layer's fixed widths", how.empty(),
+                    [&](Engine& e) { return drafted_rounds(e, tag, rounds); });
     }
     const std::string tag = name + (fused ? "" : ", fusion=0");
     if (name.rfind("qwen4_35b", 0) != 0) continue;
@@ -3789,7 +3770,7 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
       EngineOptions opt = options("", false, FLYX_PLE_GPU);
       opt.kv = FLYX_KV_FP8;
       const std::string what = tag + ", FP8 K/V";
-      engine_rounds(model, opt, what, [&](Engine& e) {
+      engine_rounds(model, opt, what, true, [&](Engine& e) {
         flyx_plan* plain = e.round_plan(0);
         return shared_rounds(&e,
                              {{byte_prompt(20, 10, 7), plain, 0, greedy},
@@ -3802,19 +3783,15 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
     // (its rows read by a sequence's own prefetcher): one after the other, each what it is alone.
     for (const int placement : {FLYX_PLE_HOST, FLYX_PLE_DISK}) {
       const std::string where = tag + (placement == FLYX_PLE_HOST ? ", PLE in host memory" : ", PLE on disk");
-      StderrCapture log(tmp / "ple.log");
-      int together = 0;
-      {
-        Engine e;
-        load_or_throw(e, model, options("", false, placement), where);
+      engine_rounds(model, options("", false, placement), where, placement == FLYX_PLE_HOST, [&](Engine& e) {
         flyx_plan* plain = e.round_plan(0);
-        together += shared_rounds(&e,
-                                  {{byte_prompt(20, 10, 7), plain, 0, greedy},
-                                   {byte_prompt(16, 30, 11), plain, 0, seeded},
-                                   {byte_prompt(9, 50, 13), plain, 0, greedy}},
-                                  where + ": three plain sequences", 12);
-      }
-      reported(log.finish(), placement == FLYX_PLE_HOST ? together : 0, placement == FLYX_PLE_HOST, where);
+        const int together = shared_rounds(&e,
+                                           {{byte_prompt(20, 10, 7), plain, 0, greedy},
+                                            {byte_prompt(16, 30, 11), plain, 0, seeded},
+                                            {byte_prompt(9, 50, 13), plain, 0, greedy}},
+                                           where + ": three plain sequences", 12);
+        return placement == FLYX_PLE_HOST ? together : 0;
+      });
     }
   }
   // The MTP layer's other caches.  FP8 K/V, on qwen4exp_embedded_mtp (its MTP layer: 2 query heads a K/V head; every
@@ -3822,8 +3799,8 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
   // the cache's last positions exactly, and the others through a low-bit copy where strata attention takes the
   // layer's heads (qwen4exp_embedded_mtp's), else only its first ones, gathered beside the window (the Qwen4 sizes'
   // 16 query heads on 2; mtp_copy=0).  That cache is a ring of slots (its window, a prefill pass and the rounds a
-  // rewind reaches back across: 128 here): the sequences of a context of 128 tokens stay within it; the files of a
-  // longer context run prompts of 206 tokens and more, which have gone round it before the first round.
+  // rewind reaches back across: 128 here): the other rows' sequences stay within it; the ring rows (a context of 384
+  // tokens) run prompts of 206 tokens and more, which have gone round it before the first round.
   struct Drafted {
     const char* file;
     const char* options;
@@ -3839,16 +3816,16 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
        "the MTP layer's cache, its last 8 positions beside a 2-bit copy"},
       {"qwen4exp_embedded_mtp", "mtp_window=8,mtp_sink=8,mtp_copy=0", FLYX_KV_16, false,
        "the MTP layer's cache, its first 8 and last 8 positions"},
-      {"qwen4_35b_long", "mtp_window=8,mtp_sink=8", FLYX_KV_16, true,
+      {"qwen4_35b", "mtp_window=8,mtp_sink=8", FLYX_KV_16, true,
        "the MTP layer's cache, a ring: its first 8 and last 8 positions"},
-      {"qwen4exp_embedded_mtp_long", "mtp_window=8", FLYX_KV_16, true,
+      {"qwen4exp_embedded_mtp", "mtp_window=8", FLYX_KV_16, true,
        "the MTP layer's cache, a ring: its last 8 positions beside a 2-bit copy"}};
   for (const Drafted& w : drafted) {
     const std::string what = std::string(w.file) + (fused ? "" : ", fusion=0") + ", " + w.what;
     EngineOptions opt = options(w.options, true, FLYX_PLE_GPU);
     opt.kv = w.kv;
     if (w.ring) opt.max_ctx = 384;
-    engine_rounds(dir + "/" + w.file + ".gguf", opt, what, [&](Engine& e) {
+    engine_rounds(dir + "/" + w.file + ".gguf", opt, what, true, [&](Engine& e) {
       auto width = [&](int n) { return round_plan_of(e, n); };
       const int long_by = w.ring ? 200 : 0;  // (prompts past the ring's slots)
       int together = shared_rounds(&e,
@@ -4062,6 +4039,7 @@ int main(int argc, char** argv) {
       return flyx::test::finish("qwen4exp load reads");
     }
     if (shared_only) {  // rounds of several sequences (CUDA): the fused layers, then the generic ones
+      if (backend != "cuda") return 2;
       test_qwen4_shared(dir, true);
       test_qwen4_shared(dir, false);
       return flyx::test::finish("qwen4exp shared rounds");

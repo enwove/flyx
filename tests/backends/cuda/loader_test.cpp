@@ -3787,117 +3787,6 @@ void env_aliases() {
               old.side_loop_msg,
           "integers keep their old meanings");
   require(resolved(nullptr, {{"FLYX_SC_CLUSTER", "8"}, {"FLYX_GUESS", "-4"}}).kernels.guess == 0, "a negative guess");
-  // A GPU table's counts of guessed experts (guess_experts, prefetch_experts) apply unless the options name theirs.
-  require(!resolved(nullptr, {}).guess_k_given && !resolved(nullptr, {}).prefetch_k_given &&
-              resolved("guess_k=4", {}).guess_k_given && resolved("prefetch_k=0", {}).prefetch_k_given &&
-              !resolved("prefetch_k=0", {}).guess_k_given,
-          "guess_k and prefetch_k given by option");
-  // The table's counts go to the GPUs it names (the RTX PRO 6000 Blackwell's: five guessed experts in a one-row
-  // round; the RTX 5090's: six in a round of more rows), not to a GPU that runs the table as its architecture's (as
-  // every sm_120 GPU without a table runs the RTX 5090's), nor past an option; a table that inherits another's rules
-  // has no count of its own.
-  const auto counts = [](const char* table, const char* text, int arch_cc) {
-    BackendOptions o = resolved(text, {});
-    o.kernels.tuning = gemm_tuning_named(table);
-    o.kernels.tuning_arch = arch_cc;
-    take_table_counts(&o);
-    return std::pair<int, int>(o.kernels.guess_k, o.kernels.prefetch_k);
-  };
-  const KernelOptions own;  // the options' defaults
-  require(counts("rtxpro6000", nullptr, 0).first == 5 && counts("rtxpro6000", nullptr, 120).first == own.guess_k &&
-              counts("rtxpro6000", "guess_k=3", 0).first == 3 &&
-              counts("rtxpro6000ws", nullptr, 0) == std::pair<int, int>(own.guess_k, own.prefetch_k) &&
-              counts("rtx5090", nullptr, 0) == std::pair<int, int>(own.guess_k, 6) &&
-              counts("rtx5090", nullptr, 120) == std::pair<int, int>(own.guess_k, own.prefetch_k) &&
-              counts("rtx5090", "prefetch_k=8", 0).second == 8,
-          "a table's counts of guessed experts: the GPUs it names, no option given");
-  // So does its count of blocks that ask L2 ahead (ahead_blocks), 0 to 64: a given 0 stands against the table's count,
-  // and the options' line says it.
-  require(!resolved(nullptr, {}).ahead_blocks_given && resolved(nullptr, {}).kernels.ahead_blocks == 0 &&
-              resolved("ahead_blocks=0", {}).ahead_blocks_given && resolved("ahead_blocks=64", {}).ahead_blocks_given &&
-              resolved("ahead_blocks=64", {}).kernels.ahead_blocks == 64 &&
-              describe(resolved("ahead_blocks=0", {})) == "ahead_blocks=0" &&
-              describe(resolved("ahead_blocks=8", {})) == "ahead_blocks=8",
-          "ahead_blocks given by option, and said where given");
-  // The rows a launch of a wide round's packed GEMMs takes (round_wide): 16 or the split kernel's; a GPU table's
-  // blocks_round_wide applies unless the option is given.  A build whose loaded code has no kernel of a launch of
-  // the split kernel's rows (a release build, for code that runs no GPU table that names blocks_round_wide:
-  // tables::bucket_runs) refuses those rows, naming the option, its value and what the build lacks.
-  require(!resolved(nullptr, {}).round_wide_given && resolved("round_wide=16", {}).round_wide_given &&
-              resolved("round_wide=16", {}).kernels.round_wide == 16,
-          "round_wide given: 16 rows a launch");
-  const bool wide_launch = gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows);
-  {
-    BackendOptions o;
-    std::string why;
-    if (parse_options("round_wide=32", &o, &why))
-      require(wide_launch && o.round_wide_given && o.kernels.round_wide == kRoundWideRows,
-              "round_wide=32 given: the split kernel's rows, where the loaded code has that kernel");
-    else
-      require(!wide_launch && why.find("round_wide=32") != std::string::npos &&
-                  why.find("is not compiled for loaded sm_") != std::string::npos,
-              ("round_wide=32 refused: only where the loaded code has no kernel of such a launch, saying so (" + why +
-               ")").c_str());
-  }
-  // take_table_counts: a wide round's table values go to the GPUs the table names, not to one that runs the table
-  // as its architecture's (every sm_120 GPU without a table runs the RTX 5090's: 16 rows a launch and the rule of a
-  // round of 16 rows there), nor past option round_wide; a table without the entries (the Workstation Edition's,
-  // which inherits the Server Edition's rules) and no table: 16 rows a launch, no least blocks.
-  const auto wide_of = [](const char* table, const char* text, int arch_cc) {
-    BackendOptions o = resolved(text, {});
-    o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
-    o.kernels.tuning_arch = arch_cc;
-    take_table_counts(&o);
-    return std::array<int, 2>{round_wide_rows(Launch{nullptr, nullptr, &o.kernels}), o.kernels.rel_wide_least};
-  };
-  using Wide = std::array<int, 2>;
-  require(wide_of("rtx5090", nullptr, 0) == Wide{kRoundWideRows, 5} &&
-              wide_of("rtxpro6000", nullptr, 0) == Wide{kRoundWideRows, 4} &&
-              wide_of("rtx5090", nullptr, 120) == Wide{16, 0} && wide_of("rtxpro6000ws", nullptr, 0) == Wide{16, 0} &&
-              wide_of("rtx5070", nullptr, 0) == Wide{16, 0} && wide_of("h100sxm", nullptr, 0) == Wide{16, 0} &&
-              wide_of(nullptr, nullptr, 0) == Wide{16, 0} && wide_of("rtx5090", "round_wide=16", 0) == Wide{16, 5} &&
-              (!wide_launch || wide_of("rtx5090", "round_wide=32", 120) == Wide{kRoundWideRows, 0}),
-          "a wide round's table values: the GPUs the table names, no option given");
-  // As open_model settles the options (resolve_tuning, then take_table_counts) with a table named:
-  // the named table's counts, whichever GPU runs the test.  A release build without a table's kernels for the
-  // loaded code refuses its name: that table's cell is left out.
-  {
-    struct Settled {
-      const char* text;
-      Wide wide;
-    };
-    int checked = 0, held = 0;
-    for (const Settled& c : {Settled{"tuning=rtxpro6000", {kRoundWideRows, 4}},
-                             Settled{"tuning=rtxpro6000,round_wide=16", {16, 4}},
-                             Settled{"tuning=rtxpro6000ws", {16, 0}}, Settled{"tuning=rtx5090", {kRoundWideRows, 5}},
-                             Settled{"tuning=defaults", {16, 0}}}) {
-      BackendOptions o = resolved(c.text, {});
-      std::string why;
-      if (!resolve_tuning(&o, &why)) {
-        require(why.find("is not compiled for") != std::string::npos, c.text);
-        continue;
-      }
-      take_table_counts(&o);
-      ++checked;
-      held += o.kernels.tuning_arch == 0 &&
-              Wide{round_wide_rows(Launch{nullptr, nullptr, &o.kernels}), o.kernels.rel_wide_least} == c.wide;
-    }
-    require(checked > 0 && held == checked, "a named table's counts as the open settles them");
-  }
-  // The options' line (describe, -v) says an option a GPU's table sets where it was given, at its default too, and
-  // where its value is not the default: a table's (the RTX 5090's 32 rows a launch of a wide round), not the ones the
-  // table leaves at their defaults (its guessed experts).
-  require(describe(resolved("guess_k=4,prefetch_k=0,round_wide=16", {})) == "guess_k=4,prefetch_k=0,round_wide=16",
-          "the options a table sets: said where given, at their defaults too");
-  {
-    BackendOptions o = resolved(nullptr, {});
-    o.kernels.tuning = gemm_tuning_named("rtx5090");
-    take_table_counts(&o);
-    const std::string said = describe(o);
-    require(said.find("round_wide=" + std::to_string(kRoundWideRows)) != std::string::npos &&
-                said.find("guess_k=") == std::string::npos,
-            ("the options a table sets: said where the table's value is not the default (" + said + ")").c_str());
-  }
 
   // The options given override the variables, whichever way.
   const BackendOptions over =
@@ -4879,6 +4768,120 @@ BackendOptions settled_on(const char* device, int cc, const char* text = nullptr
       gemm_tuning_auto(device, cc, cc, &o.kernels.tuning_arch, [](int, int) { return true; });
   take_table_counts(&o);
   return o;
+}
+
+// The options with a GPU table's counts (take_table_counts) after the options `text`: of `table` (null: none), as the
+// table of the GPU it names (arch_cc 0) or as the table a GPU of compute capability arch_cc runs as its
+// architecture's.
+BackendOptions taken(const char* table, const char* text, int arch_cc) {
+  BackendOptions o = resolved(text, {});
+  o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
+  o.kernels.tuning_arch = arch_cc;
+  take_table_counts(&o);
+  return o;
+}
+
+// What a GPU table sets in the options (take_table_counts), each count where no option gives it: its guessed experts
+// (guess_experts, prefetch_experts), its blocks that ask L2 ahead (ahead_blocks) and a wide round's launches
+// (blocks_round_wide, rel_round_wide_least); on the GPUs the table names, not on a GPU that runs it as its
+// architecture's; as the open settles them with a table named (resolve_tuning); and what the options' line says.
+void tuning_table_counts() {
+  // A GPU table's counts of guessed experts (guess_experts, prefetch_experts) apply unless the options name theirs.
+  require(!resolved(nullptr, {}).guess_k_given && !resolved(nullptr, {}).prefetch_k_given &&
+              resolved("guess_k=4", {}).guess_k_given && resolved("prefetch_k=0", {}).prefetch_k_given &&
+              !resolved("prefetch_k=0", {}).guess_k_given,
+          "guess_k and prefetch_k given by option");
+  // The table's counts go to the GPUs it names (the RTX PRO 6000 Blackwell's: five guessed experts in a one-row
+  // round; the RTX 5090's: six in a round of more rows), not to a GPU that runs the table as its architecture's (as
+  // every sm_120 GPU without a table runs the RTX 5090's: tuning_unlisted_device), nor past an option; a table that
+  // inherits another's rules has no count of its own.
+  const KernelOptions own;  // the options' defaults
+  const KernelOptions workstation = taken("rtxpro6000ws", nullptr, 0).kernels;
+  require(taken("rtxpro6000", nullptr, 0).kernels.guess_k == 5 &&
+              taken("rtxpro6000", nullptr, 120).kernels.guess_k == own.guess_k &&
+              taken("rtxpro6000", "guess_k=3", 0).kernels.guess_k == 3 && workstation.guess_k == own.guess_k &&
+              workstation.prefetch_k == own.prefetch_k &&
+              taken("rtx5090", "prefetch_k=8", 0).kernels.prefetch_k == 8,
+          "a table's counts of guessed experts: the GPUs it names, no option given");
+  // So does its count of blocks that ask L2 ahead (ahead_blocks), 0 to 64: a given 0 stands against the table's count,
+  // and the options' line says it.
+  require(!resolved(nullptr, {}).ahead_blocks_given && resolved(nullptr, {}).kernels.ahead_blocks == 0 &&
+              resolved("ahead_blocks=0", {}).ahead_blocks_given && resolved("ahead_blocks=64", {}).ahead_blocks_given &&
+              resolved("ahead_blocks=64", {}).kernels.ahead_blocks == 64 &&
+              describe(resolved("ahead_blocks=0", {})) == "ahead_blocks=0" &&
+              describe(resolved("ahead_blocks=8", {})) == "ahead_blocks=8",
+          "ahead_blocks given by option, and said where given");
+  // The rows a launch of a wide round's packed GEMMs takes (round_wide): 16 or the split kernel's; a GPU table's
+  // blocks_round_wide applies unless the option is given.  A build whose loaded code has no kernel of a launch of
+  // the split kernel's rows (a release build, for code that runs no GPU table that names blocks_round_wide:
+  // tables::bucket_runs) refuses those rows, naming the option, its value and what the build lacks.
+  require(!resolved(nullptr, {}).round_wide_given && resolved("round_wide=16", {}).round_wide_given &&
+              resolved("round_wide=16", {}).kernels.round_wide == 16,
+          "round_wide given: 16 rows a launch");
+  const bool wide_launch = gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows);
+  {
+    BackendOptions o;
+    std::string why;
+    if (parse_options("round_wide=32", &o, &why))
+      require(wide_launch && o.round_wide_given && o.kernels.round_wide == kRoundWideRows,
+              "round_wide=32 given: the split kernel's rows, where the loaded code has that kernel");
+    else
+      require(!wide_launch && why.find("round_wide=32") != std::string::npos &&
+                  why.find("is not compiled for loaded sm_") != std::string::npos,
+              ("round_wide=32 refused: only where the loaded code has no kernel of such a launch, saying so (" + why +
+               ")").c_str());
+  }
+  using Wide = std::array<int, 2>;
+  // The options' launches of a wide round: the rows a launch of its packed GEMMs takes, the least blocks its relative
+  // attention gives a row and KV head.
+  const auto wide = [](const BackendOptions& o) {
+    return Wide{round_wide_rows(Launch{nullptr, nullptr, &o.kernels}), o.kernels.rel_wide_least};
+  };
+  // take_table_counts: a wide round's table values go to the GPUs the table names, not to one that runs the table
+  // as its architecture's (every sm_120 GPU without a table runs the RTX 5090's: 16 rows a launch and the rule of a
+  // round of 16 rows there, tuning_unlisted_device), nor past option round_wide; a table without the entries (the
+  // Workstation Edition's, which inherits the Server Edition's rules) and no table: 16 rows a launch, no least blocks.
+  require(wide(taken("rtxpro6000", nullptr, 0)) == Wide{kRoundWideRows, 4} &&
+              wide(taken("rtxpro6000ws", nullptr, 0)) == Wide{16, 0} &&
+              wide(taken("rtx5070", nullptr, 0)) == Wide{16, 0} && wide(taken("h100sxm", nullptr, 0)) == Wide{16, 0} &&
+              wide(taken(nullptr, nullptr, 0)) == Wide{16, 0} &&
+              wide(taken("rtx5090", "round_wide=16", 0)) == Wide{16, 5} &&
+              (!wide_launch || wide(taken("rtx5090", "round_wide=32", 120)) == Wide{kRoundWideRows, 0}),
+          "a wide round's table values: the GPUs the table names, no option given");
+  // As open_model settles the options (resolve_tuning, then take_table_counts) with a table named:
+  // the named table's counts, whichever GPU runs the test.  A release build without a table's kernels for the
+  // loaded code refuses its name: that table's cell is left out.
+  {
+    struct Settled {
+      const char* text;
+      Wide wide;
+    };
+    int checked = 0, held = 0;
+    for (const Settled& c : {Settled{"tuning=rtxpro6000", {kRoundWideRows, 4}},
+                             Settled{"tuning=rtxpro6000,round_wide=16", {16, 4}},
+                             Settled{"tuning=rtxpro6000ws", {16, 0}}, Settled{"tuning=rtx5090", {kRoundWideRows, 5}},
+                             Settled{"tuning=defaults", {16, 0}}}) {
+      BackendOptions o = resolved(c.text, {});
+      std::string why;
+      if (!resolve_tuning(&o, &why)) {
+        require(why.find("is not compiled for") != std::string::npos, c.text);
+        continue;
+      }
+      take_table_counts(&o);
+      ++checked;
+      held += o.kernels.tuning_arch == 0 && wide(o) == c.wide;
+    }
+    require(checked > 0 && held == checked, "a named table's counts as the open settles them");
+  }
+  // The options' line (describe, -v) says an option a GPU's table sets where it was given, at its default too, and
+  // where its value is not the default: a table's (the RTX 5090's 32 rows a launch of a wide round), not the ones the
+  // table leaves at their defaults (its guessed experts).
+  require(describe(resolved("guess_k=4,prefetch_k=0,round_wide=16", {})) == "guess_k=4,prefetch_k=0,round_wide=16",
+          "the options a table sets: said where given, at their defaults too");
+  const std::string said = describe(taken("rtx5090", nullptr, 0));
+  require(said.find("round_wide=" + std::to_string(kRoundWideRows)) != std::string::npos &&
+              said.find("guess_k=") == std::string::npos,
+          ("the options a table sets: said where the table's value is not the default (" + said + ")").c_str());
 }
 
 // The far key tiles of relative-position attention are the counts of a GPU's own table (gemm_tuning_attn_far,
@@ -6018,6 +6021,7 @@ int main(int argc, char** argv) {
     tuning_resolved();
     tuning_attn_far();
     tuning_unlisted_device();
+    tuning_table_counts();
     drafter_dimensions();
     clustered_assistant_head();
     fp8_cache_shapes();
