@@ -1268,15 +1268,28 @@ std::vector<uint8_t> checkpoint_bytes(Session& s, const std::vector<int32_t>& pr
 }
 
 // Where two checkpoints' bytes (checkpoint_bytes) differ, for a failed check's message: how many of the bytes both
-// hold, the first and the last of them, and whether the sizes differ; empty where the bytes are equal.
+// hold, the first and the last of them, the runs they lie in (bytes fewer than kRunGap apart in one run: a cache's rows
+// in one, its K plane's and its V plane's apart; the first kMostRuns runs), and whether the sizes differ; empty where
+// the bytes are equal.
 std::string bytes_differ(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+  constexpr size_t kRunGap = 64, kMostRuns = 6;
   if (a == b) return {};
   const size_t common = std::min(a.size(), b.size());
   size_t n = 0, first = common, last = 0;
-  for (size_t i = 0; i < common; ++i)
-    if (a[i] != b[i]) first = std::min(first, i), last = i, ++n;
+  std::vector<std::pair<size_t, size_t>> runs;  // [first, last] of each
+  for (size_t i = 0; i < common; ++i) {
+    if (a[i] == b[i]) continue;
+    first = std::min(first, i), last = i, ++n;
+    if (!runs.empty() && i - runs.back().second < kRunGap) runs.back().second = i;
+    else runs.emplace_back(i, i);
+  }
+  std::string in;
+  for (size_t r = 0; r < runs.size() && r < kMostRuns; ++r)
+    in += (r ? ", " : " (in ") + std::to_string(runs[r].first) + "-" + std::to_string(runs[r].second);
+  if (runs.size() > kMostRuns) in += " and " + std::to_string(runs.size() - kMostRuns) + " more runs";
+  if (!in.empty()) in += ")";
   return "; " + std::to_string(n) + " bytes differ" +
-         (n ? ", from byte " + std::to_string(first) + " to " + std::to_string(last) : std::string()) +
+         (n ? ", from byte " + std::to_string(first) + " to " + std::to_string(last) + in : std::string()) +
          (a.size() != b.size() ? ", and the sizes" : "");
 }
 
@@ -5106,7 +5119,25 @@ int main(int argc, char** argv) {
           const auto narrow_state = checkpoint_bytes(narrow, wrapped, at);
           const auto wide_state = checkpoint_bytes(wide, wrapped, at);
           // (same_tokens prints where a reply leaves the fresh session's; the message, where the states differ)
-          const std::string state_differs = bytes_differ(narrow_state, wide_state);
+          std::string state_differs = bytes_differ(narrow_state, wide_state);
+          if (!state_differs.empty()) {
+            // Which of the two left what a session of a fresh engine of 128-row passes leaves.  These checks have failed
+            // only beside other GPU tests (ctest -j; with programmatic dependent launch on and off), never run alone:
+            // DSpark's context K and V (its Full layer's cache, past the target's) over a window of a prompt pass's
+            // rows, rows 0 to 31 for binary16 K/V every time, a window that moves from run to run for FP8; the tokens
+            // the same.
+            auto ref_eng = load_engine(bf16_gguf.string(), "cuda", wide_opts);
+            Session ref(ref_eng.get());
+            if (!ref.init(&err)) throw std::runtime_error(err);
+            (void)run_gen(ref, wrapped, 16, false, {at}, at);
+            const auto ref_state = checkpoint_bytes(ref, wrapped, at);
+            auto against = [&](const std::vector<uint8_t>& state) {
+              const std::string d = bytes_differ(state, ref_state);
+              return d.empty() ? std::string("equal") : d.substr(2);  // without bytes_differ's "; "
+            };
+            state_differs += "; against a fresh engine's of 128-row passes, the 32-row passes': " +
+                             against(narrow_state) + "; the 128-row passes': " + against(wide_state);
+          }
           check(same_tokens(narrow_out, want) && same_tokens(wide_out, want) && state_differs.empty(),
                 "a ring's snapshot is its window by position: the same " + std::to_string(narrow_state.size()) +
                     " bytes from passes of 32 and of 128 rows (" + std::to_string(wide_state.size()) + ", " + what +
