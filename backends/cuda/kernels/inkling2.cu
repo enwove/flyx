@@ -162,7 +162,7 @@ __device__ __forceinline__ void attn_res_dot_batch(const T* src, const T* querie
 // Else few enough to bound the live float4s when several queries share the same state load; more in a round's
 // fused boundary (Fused), where a batch is a memory round trip the whole round waits for.
 template <int NQ, bool Lean, bool Fused>
-constexpr int kAttnResDotBatch = Lean ? (NQ == 4 ? 1 : 2) : Fused ? (NQ == 4 ? 6 : 9) : NQ == 1 ? 6 : 3;
+constexpr int kAttnResDotBatch = Lean ? 1 : Fused ? (NQ == 4 ? 6 : 9) : NQ == 1 ? 6 : 3;
 
 template <int Batch, class T, int NQ>
 __device__ __forceinline__ void attn_res_state_dots(const T* src, const T* queries, int count, int lane,
@@ -940,12 +940,12 @@ __global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int
   pdl_trigger();
   const int c = blockIdx.z;
   const LoopGate g = param_at(G.g, c);
-  const bool vec8 =
-      (H & 7) == 0 &&
-      ((g.down.b16 ? reinterpret_cast<uintptr_t>(g.down.b16) : reinterpret_cast<uintptr_t>(g.down.f32)) & 15u) == 0 &&
-      (reinterpret_cast<uintptr_t>(g.cur) & 15u) == 0 && (reinterpret_cast<uintptr_t>(g.msg) & 15u) == 0;
-  if (g.down.b16) loop_gate_block<NR, NO>(g, g.down.b16, vec8, H, rank, rows, raw, c);
-  else loop_gate_block<NR, NO>(g, g.down.f32, vec8, H, rank, rows, raw, c);
+  with_weight_row(g.down, 0, [&](const auto* w) {
+    const bool vec8 = (H & 7) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
+                      (reinterpret_cast<uintptr_t>(g.cur) & 15u) == 0 &&
+                      (reinterpret_cast<uintptr_t>(g.msg) & 15u) == 0;
+    loop_gate_block<NR, NO>(g, w, vec8, H, rank, rows, raw, c);
+  });
 }
 
 // Fast path for rank % 8 == 0 && rank <= kLoopApplyMaxRank (Inkling-2 rank = 64): precompute normalized gates
@@ -1039,13 +1039,11 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   pdl_trigger();
   const int c = blockIdx.z;
   const LoopGate g = param_at(G.g, c);
-  if (g.gain.b16) {
-    if (g.forget.b16) loop_apply_block<NR>(g, g.gain.b16, g.forget.b16, H, rank, rows, raw, c);
-    else loop_apply_block<NR>(g, g.gain.b16, g.forget.f32, H, rank, rows, raw, c);
-  } else {
-    if (g.forget.b16) loop_apply_block<NR>(g, g.gain.f32, g.forget.b16, H, rank, rows, raw, c);
-    else loop_apply_block<NR>(g, g.gain.f32, g.forget.f32, H, rank, rows, raw, c);
-  }
+  with_weight_row(g.gain, 0, [&](const auto* gain) {
+    with_weight_row(g.forget, 0, [&](const auto* forget) {
+      loop_apply_block<NR>(g, gain, forget, H, rank, rows, raw, c);
+    });
+  });
 }
 
 // General fallback for arbitrary rank (not a multiple of 8 or > kLoopApplyMaxRank): one warp per output h, still
@@ -4030,10 +4028,10 @@ __device__ __forceinline__ void rel_far_store(const RelFarPiece& c, Tiles Ks, Ti
 // Without the bias a thread keeps within the 170 registers a block of 12 warps leaves it (the queries in
 // registers), on every architecture, where a kernel that carries the bias has the warps its registers allow (on
 // sm_100 and sm_120 6 to 8 an SM; on sm_80 to sm_90 the group kernel 6, the per-head kernel over binary16 caches
-// up to 12): a warp scheduler's tensor cores take one MMA every 16 cycles (cuda_bench relflash probe), and a warp's
-// 64 MMAs a tile leave them idle most of the tile unless other warps of its scheduler have theirs ready.  One
-// barrier every TS tiles (rel_far_tiles): K and V of the next TS tiles arrive (cp.async; an FP8 tile's bytes
-// through registers, converted as the other kernels convert them) while the warps compute these.
+// up to 12): a warp scheduler's tensor cores take one MMA every 16 cycles (`cuda_bench relflash ROWS CTX probe`),
+// and a warp's 64 MMAs a tile leave them idle most of the tile unless other warps of its scheduler have theirs
+// ready.  One barrier every TS tiles (rel_far_tiles): K and V of the next TS tiles arrive (cp.async; an FP8 tile's
+// bytes through registers, converted as the other kernels convert them) while the warps compute these.
 template <bool FP8>
 __global__ void __launch_bounds__(kRelFarThreads)
     k_rel_flash_prefill_far(const float* __restrict__ q, KvRef kv, const float* __restrict__ sink, int ld_sink,
@@ -5702,8 +5700,8 @@ bool rel_round_shape(const Launch& L, int hd, int nh, int nkv, int d_rel) {
   return hd == 128 && nkv > 0 && nh == 3 * nkv && d_rel == 16 && opts(L).attention != kAttnPerHead;
 }
 
-// Option attn_round_far: the far rule's `least` for a round's launch over cache `kv` (0: the launch has no far
-// kernel): a layer without a sliding window over a cache of a slot a position, in a launch whose partial buffer
+// Option attn_round_far: the far rule's `least` for a round's launch (0: the launch has no far kernel): a layer
+// without a sliding window whose caches hold a slot a position (slot_a_position), in a launch whose partial buffer
 // holds the far partials after `slots` near splits (kRelRoundPartSplits: a round's; a prompt pass's last rows have
 // fewer).
 int rel_round_far_least(const Launch& L, bool slot_a_position, int rel_extent, int window, int splits, int slots) {
@@ -5724,9 +5722,10 @@ bool rel_round_steps(const KvRef& kv, int slots) {
 //   launch's time the waves of blocks it takes: no more blocks than kRelRoundWaves waves of them.
 // - a long row (kRelRoundLongTiles): a block a split, as the blocks' work is what bounds a launch of several rows.
 //   But one or two rows (kRelRoundStreamRows) over a binary16 cache read their keys faster than memory delivers
-//   them, and the blocks that wait for a slot (a row's 384 where 376 run at once) would read alone at the end: there
-//   the largest number of blocks that divides the splits and runs at once (24 for one row, 16 a row for two).  An
-//   FP8 cache's keys are half the bytes and more work: its rows keep a block a split.
+//   them, and the blocks that wait for a slot would read alone at the end: there the largest number of blocks that
+//   divides the splits and runs at once (Inkling-2-Mini's 8 KV heads at 48 splits, a row's 384 blocks, on a GPU
+//   that runs 376 at once: 24 for one row, 16 a row for two).  An FP8 cache's keys are half the bytes and more
+//   work: its rows keep a block a split.
 // The waves, the rows and kRelRoundLongTiles are the counts no cell of `cuda_bench relround CTX 0 200 L0C48F0,L1C0F0`
 // (the lean loop with these counts against the loop with its tests and a block a split) is slower with on the GPUs
 // measured: an RTX PRO 6000 Blackwell, an RTX 5090 and an H100.
