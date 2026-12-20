@@ -1784,9 +1784,9 @@ void abi142_modes_refused() {
   }
   // FLYX_ACT_F32's rule and those of an MoE router's bias on the logits and of a squared-ReLU MLP and squared-ReLU
   // experts (bind.cpp abi142_refusal, relu2_rule), each broken alone, refused by the gate and by open before any device
-  // work in abi_checks.h's words (cpu_ref's: latent_experts_cases), the weights' first, then the blocks' in order, a
-  // block's RELU2 rules in theirs (the limit, the gate, up and down, the stages beside) before its bias on the logits;
-  // kept, the gate passes them.
+  // work in abi_checks.h's words (cpu_ref's: latent_experts_cases), the weights' first, then the blocks' in order (an
+  // attention block's DSA rules among them, as cpu_ref's block loop checks them), a block's RELU2 rules in theirs (the
+  // limit, the gate, up and down, the stages beside) before its bias on the logits; kept, the gate passes them.
   using M = ExtendedKinds;
   struct Rule {
     const char* what;
@@ -1822,6 +1822,8 @@ void abi142_modes_refused() {
   const std::string moe_limit = ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Limit);
   const std::string moe_weights = ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Weights);
   const std::string moe_beside = ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Experts);
+  // DSA on the target's attention (block 3) or the MTP layer's (block 6), without the indexer it reads
+  static constexpr auto dsa = [](M& m, int block) { m.blocks[size_t(block)].attn.index_mode = FLYX_INDEX_DSA; };
   const std::vector<Rule> rules = {
       {"FLYX_ACT_F32 on an F32 weight", [](M& m) { act_f32(m, FLYX_DT_F32); }, ""},
       {"FLYX_ACT_F32 on a BF16 weight", [](M& m) { act_f32(m, FLYX_DT_BF16); }, ""},
@@ -1842,6 +1844,29 @@ void abi142_modes_refused() {
          on_logits(m, -1, 1, -1);
        },
        f32_dtype},
+      // DSA's rules among the others: after the weights', in block order
+      {"DSA without its indexer", [](M& m) { dsa(m, M::kAttn); },
+       ac::block_refusal(FLYX_BLOCK_ATTN, M::kAttn, ac::kDsaIndexer)},
+      {"DSA without its indexer beside FLYX_ACT_F32 on an F16 weight: the weights' rule first",
+       [](M& m) {
+         dsa(m, M::kAttn);
+         act_f32(m, FLYX_DT_F16);
+       },
+       f32_dtype},
+      {"DSA without its indexer before squared-ReLU experts of a limit below 0: the attention's rule first",
+       [](M& m) {
+         dsa(m, M::kAttn);
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.act_limit = -16.f;
+       },
+       ac::block_refusal(FLYX_BLOCK_ATTN, M::kAttn, ac::kDsaIndexer)},
+      {"the MTP layer's DSA without its indexer after a squared-ReLU MLP of a limit below 0: the MLP's rule first",
+       [](M& m) {
+         dsa(m, M::kMtpAttn);
+         relu2_mlp(m);
+         m.blocks[M::kMlp].mlp.act_limit = -16.f;
+       },
+       mlp_limit},
       // a squared-ReLU MLP
       {"a squared-ReLU MLP with its limit, up and down", [](M& m) { relu2_mlp(m); }, ""},
       {"a squared-ReLU MLP of limit 0 (the plain square)",

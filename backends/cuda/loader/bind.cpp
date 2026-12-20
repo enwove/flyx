@@ -593,7 +593,7 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     a.budget = b.token_budget;
     a.index_q_norm = norm(L, b.index_q_norm);
     a.index_k_norm = norm(L, b.index_k_norm);
-    if (dsa) {  // its open rules: dsa_refusal (abi_modes_implemented)
+    if (dsa) {  // its open rules: dsa_refusal (abi_modes_implemented, in abi142_refusal's block loop)
       a.index_mode = FLYX_INDEX_DSA;
       a.key_bits = b.index_key_bits;
       a.index_in = L.lin_stack_quant({b.index_q}, dq, &rows);
@@ -2570,7 +2570,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 
 // What this backend runs of ABI 142's modes and fields: each unit's CUDA commit sets its own, and checks its rules
 // with abi_checks.h's strings at open, before the bind (abi_modes_implemented: hc_read_write_refusal,
-// gated_delta_product_refusal, dsa_refusal, abi142_refusal).
+// gated_delta_product_refusal, abi142_refusal and the dsa_refusal it runs among each block's rules).
 constexpr interfaces::abi_checks::Implemented kImplemented{
     .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
     .relu2 = true, .latent_moe = true};
@@ -2827,12 +2827,13 @@ const char* moe_latent_side_rule(const flyx_model_desc& d, int i) {
   return nullptr;
 }
 
-// The rules of ABI 142's modes this backend runs, in abi_checks.h's words and cpu_ref's order (the weights', then each
-// block's): FLYX_ACT_F32 on F32 or BF16 weights alone (lin_f32 holds them exact); a squared-ReLU MLP's or experts'
-// (relu2_rule); latent experts and side rows (moe_latent_side_rule); the bias on the logits with its router_bias and
-// sigmoid gating and not beside a logit bias (moe_route's bias_on_logits).  On the description before anything is
-// bound, not in the binds: open refuses them in these words before any device work, drafters' and paged layers'
-// blocks too.
+// The rules of ABI 142's modes this backend runs past HC READ and WRITE's and the gated delta product's, in
+// abi_checks.h's words and cpu_ref's order (the weights', then each block's in block order): FLYX_ACT_F32 on F32 or
+// BF16 weights alone (lin_f32 holds them exact); an attention block's DSA (dsa_refusal, cpu_ref's index_mode_refusal
+// in its block loop); a squared-ReLU MLP's or experts' (relu2_rule); latent experts and side rows
+// (moe_latent_side_rule); the bias on the logits with its router_bias and sigmoid gating and not beside a logit bias
+// (moe_route's bias_on_logits).  On the description before anything is bound, not in the binds: open refuses them in
+// these words before any device work, drafters' and paged layers' blocks too.
 std::string abi142_refusal(const flyx_model_desc& d) {
   namespace ac = interfaces::abi_checks;
   for (int i = 0; d.weights && i < d.n_weights; ++i) {
@@ -2842,6 +2843,8 @@ std::string abi142_refusal(const flyx_model_desc& d) {
   }
   for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
+    if (const char* why = b.kind == FLYX_BLOCK_ATTN ? dsa_refusal(b.attn) : nullptr)
+      return ac::block_refusal(b.kind, i, why);
     if (const char* why = relu2_rule(b)) return ac::block_refusal(b.kind, i, why);
     if (b.kind != FLYX_BLOCK_MOE) continue;
     if (const char* why = moe_latent_side_rule(d, i)) return ac::block_refusal(b.kind, i, why);
@@ -2858,11 +2861,7 @@ bool abi_modes_implemented(const flyx_model_desc& d, std::string* why) {
   *why = interfaces::abi_checks::unimplemented(d, kImplemented);
   if (why->empty()) *why = hc_read_write_refusal(d);  // the modes this backend runs, held to their rules
   if (why->empty()) *why = gated_delta_product_refusal(d);
-  for (int i = 0; why->empty() && d.blocks && i < d.n_blocks; ++i)
-    if (d.blocks[i].kind == FLYX_BLOCK_ATTN)
-      if (const char* rule = dsa_refusal(d.blocks[i].attn))
-        *why = interfaces::abi_checks::block_refusal(FLYX_BLOCK_ATTN, i, rule);
-  if (why->empty()) *why = abi142_refusal(d);
+  if (why->empty()) *why = abi142_refusal(d);  // DSA's among each block's, after FLYX_ACT_F32's weights
   return why->empty();
 }
 

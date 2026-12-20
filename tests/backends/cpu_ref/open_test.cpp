@@ -286,6 +286,48 @@ int main() {
         check(got.find(checks::kNotImplemented) == std::string::npos,
               std::string(c.what) + ": run, so not refused as not implemented (" + got + ")");
     }
+    // Two modes' rules broken together: refused for the first in the reference's order, the weights' (FLYX_ACT_F32's)
+    // before the blocks', the blocks' in block order with DSA's among them, as the CUDA backend's gate refuses them
+    // (tests/backends/cuda/loader_test.cpp abi142_modes_refused).
+    {
+      using M = ExtendedKinds;
+      struct Order {
+        const char* what;
+        void (*set)(M&);
+        std::string refusal;
+      };
+      static constexpr auto dsa = [](M& m, int block) { m.blocks[size_t(block)].attn.index_mode = FLYX_INDEX_DSA; };
+      const std::vector<Order> orders = {
+          {"DSA without its indexer beside FLYX_ACT_F32 on an F16 weight",
+           [](M& m) {
+             dsa(m, M::kAttn);
+             const int router = m.blocks[M::kMoe].moe.router;
+             m.views[size_t(router)].dtype = FLYX_DT_F16;
+             m.weights[size_t(router)].activations = FLYX_ACT_F32;
+           },
+           rules::weight_refusal(M().blocks[M::kMoe].moe.router, rules::kActF32Dtype)},
+          {"DSA without its indexer before squared-ReLU experts of a limit below 0",
+           [](M& m) {
+             dsa(m, M::kAttn);
+             flyx_moe_block& e = m.blocks[M::kMoe].moe;
+             e.act = FLYX_MOE_RELU2, e.act_limit = -16.f;
+           },
+           rules::block_refusal(FLYX_BLOCK_ATTN, M::kAttn, rules::kDsaIndexer)},
+          {"the MTP layer's DSA without its indexer after a squared-ReLU MLP of a limit below 0",
+           [](M& m) {
+             dsa(m, M::kMtpAttn);
+             flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
+             f.act = FLYX_MOE_RELU2, f.act_limit = -16.f, f.gate = -1;
+           },
+           rules::block_refusal(FLYX_BLOCK_MLP, M::kMlp, rules::kRelu2Limit)},
+      };
+      for (const Order& c : orders) {
+        M model;
+        c.set(model);
+        const std::string got = refusal(model);
+        check(got == c.refusal, std::string(c.what) + ": refused for the first rule broken (" + got + ")");
+      }
+    }
     // NemoChonk's FFN blocks open; each of their rules, broken alone, is refused in its words.
     for (const flyx::test::cpu_ref::LatentExpertsCase& c : flyx::test::cpu_ref::latent_experts_cases()) {
       flyx::test::cpu_ref::LatentExperts model;
