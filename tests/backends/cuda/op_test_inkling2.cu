@@ -7082,10 +7082,14 @@ void test_inkling2_moe() {
       // streams' tree differ by a few float32 steps on each (measured against float64: 2.1e-5 and 7.1e-6 of the
       // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K); on Q6_K they are up to 1.3e-4 apart over
       // FLYX_OPS_SEED 0-7, so it gets the 64-row kernel's float64 tolerance above.
-      // At 70 rows the two kernels are held to the float64 tolerance of each: the largest difference is over more
-      // activations than at 19 (IQ4_XS: 1.04e-4).
+      // Each is held to float64 above on the same 8-bit rows, 1.5e-4 apiece, so the two (the same products, a float32
+      // sum in another order) may differ by the two tolerances added: 3e-4, what Q6_K's pair had already (its bound,
+      // 4.5e-4 with the 64-row kernel's 3e-4, is past the 1.3e-4 it reaches).  The pair's own tolerance had been the
+      // largest difference over the seeds measured then (1e-4 at 19 rows, 1.5e-4 at 70: IQ4_XS 1.04e-4), and
+      // FLYX_OPS_SEED=7 gave IQ4_XS 1.67e-4 at 19 rows: the two kernels' 1.08e-4 and 5.9e-5 against float64 added,
+      // each within its tolerance, on either side of it.
       expect(std::string("moe multispan 2304x1152 gate|up moe_mmq vs moe_mmq=0 ") + gbt.name, act_mmq, act_rounds,
-             gu_dt == FLYX_DT_GGML_Q6_K ? 3e-4 : RM > 19 ? 1.5e-4 : 1e-4);
+             3e-4);
       moe_down(d_act_m, IM, wdn, deim, dewm, RM, KM, HM, IM, d_y_m, HM, false, &sm, TL);
       TL.opt = entry_opts;
       Vec ym = down(d_y_m, size_t(RM) * HM);

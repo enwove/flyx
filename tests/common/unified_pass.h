@@ -24,8 +24,11 @@ namespace flyx::test {
 // the shape bound.  The backend runs a pass under the published plan only where its rows match it
 // (PagedPassScope::decide), so the pass must be the whole work batch: a split into more passes, or a bound shape of any
 // other width, is refused here (std::runtime_error naming `where`), never run.  The caller holds
-// engine.resource_plan_mu() from this call through the pass's submission, as Generation::prefill does.
-inline flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const std::string& where) {
+// engine.resource_plan_mu() from this call through the pass's submission, as Generation::prefill does.  `chunk`: the
+// pass width a request asks for (Request::prefill_chunk_override, Generation::unified_prefill_inputs), -1 the engine's
+// --prefill-chunk: a pass wider than the session's own passes (and so than the rings its rows_cap sized) that way.
+inline flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const std::string& where,
+                                       int chunk = -1) {
   const std::string pass = where + ", pass of " + std::to_string(n) + " rows at " + std::to_string(at);
   auto require = [&](bool ok, const std::string& what) {
     if (!ok) throw std::runtime_error(pass + ": " + what);
@@ -42,7 +45,7 @@ inline flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n
   in.begin = at;
   in.end = int64_t(at) + n;
   in.align = std::max(engine.prefill_align(), 1);
-  in.explicit_chunk = engine.options().prefill_chunk;
+  in.explicit_chunk = chunk >= 0 ? chunk : engine.options().prefill_chunk;
   in.base_chunk = engine.prefill_base();
   in.prefill_snapshot = engine.api()->prefill_snapshot != nullptr;
   work.prefill_passes = in;

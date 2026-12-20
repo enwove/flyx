@@ -185,6 +185,35 @@ inline int64_t window_ring_slots(int64_t window, int64_t sink, int64_t rows_cap,
   return ring < cap ? ring : 0;
 }
 
+// A pass of more rows than its sliding-window cache's ring holds past its sink and window (a wider pass would write
+// over the window its first rows read) writes and reads the cache through a ring of its own for the pass (the
+// backend's pass ring, in that plan's prefill buffers): the window before the pass and the pass's `rows` rows, in
+// whole 64s.  It grows with the window and the pass, with no cap of its own, while the session's ring keeps
+// window_ring_slots' size.
+inline int64_t window_pass_ring_slots(int64_t window, int64_t rows) {
+  if (window <= 0 || rows <= 0) return 0;
+  return (window + rows + 63) / 64 * 64;
+}
+
+// A pass ring's planes: `slots` positions of K, then of V (n_kv x head_dim binary16 values, or e4m3 bytes with
+// fp8), then with fp8 the K and V scales (a float per position and KV head), each plane from a 256-byte boundary.
+struct WindowPassRingPlanes {
+  uint64_t k = 0, v = 0, ks = 0, vs = 0;  // offsets (ks, vs: 0 without fp8)
+  uint64_t bytes = 0;
+};
+inline WindowPassRingPlanes window_pass_ring_planes(int64_t slots, int n_kv, int head_dim, bool fp8) {
+  WindowPassRingPlanes p;
+  if (slots <= 0 || n_kv <= 0 || head_dim <= 0) return p;
+  const uint64_t values = align_up(uint64_t(slots) * uint64_t(n_kv) * uint64_t(head_dim) * (fp8 ? 1u : 2u),
+                                   kBufferAlignBytes);
+  const uint64_t scales = fp8 ? align_up(uint64_t(slots) * uint64_t(n_kv) * sizeof(float), kBufferAlignBytes) : 0;
+  p.v = values;
+  p.ks = fp8 ? 2 * values : 0;
+  p.vs = fp8 ? 2 * values + scales : 0;
+  p.bytes = 2 * values + 2 * scales;
+  return p;
+}
+
 // Physical slot index of sequence position `pos` in a ring K/V cache.
 inline int64_t kv_ring_slot_of(int64_t pos, int64_t ring_slots, int64_t sink = 0, int64_t ring_pad = 0) {
   if (ring_slots <= 0 || pos < sink) return pos;
@@ -633,6 +662,16 @@ inline uint64_t head_op_workspace_bytes(int rows, int hidden, const GenericWorks
 // Workspace bytes for a decoder's head step (prefill scores the last row; a round scores all rows).
 inline uint64_t head_workspace_bytes(int rows, int hidden, const GenericWorkspaceDims& d, bool prefill) {
   return head_op_workspace_bytes(prefill ? 1 : rows, hidden, d, prefill);
+}
+
+// The rows at the end of a prefill pass (a chunk of `pass_rows`) a sliding block drafter's context runs on, beside a
+// context ring of `ring` slots (0: none, every row): of a pass past the ring its last `ring` rows alone.  Every earlier
+// row's slot (position % ring) a later row of the same pass overwrites, and each row's context K and V come from its
+// own taps alone, so the ring ends the pass with the same bits either way.  The one rule for the rows of the
+// manifest's drafter_context steps (and of the feature taps it sizes), of the backend's step needs and of what its
+// context kernels run, so the step quotes, the plan packs and the pass carves the same width for any pass.
+constexpr int ring_context_rows(int pass_rows, int64_t ring) {
+  return ring > 0 && pass_rows > ring ? int(ring) : pass_rows;
 }
 
 // Exact workspace bytes for a block-drafter context step.

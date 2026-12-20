@@ -4,6 +4,7 @@
 #include "tests/backends/cuda/op_test.cuh"
 
 #include <set>
+#include <tuple>
 #include <utility>
 
 #include "flyx/gemm_tables.inc"
@@ -188,10 +189,11 @@ double max_diff(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) 
 }  // namespace
 
 // NVFP4 weights' 1..16-row GEMM on the wide-tile TMA kernel (gemm_fp4_tma, sm_120a: every configuration with a TMA
-// tile, through gemm_fp4_skinny_cfg as the engine runs them) on Muse Glimmer 1.5 30B's shapes (attention q|k|v and
-// out, gate|up, down, the head of 202048 columns), a partial tile and chunks of no span: against float64 (linear_a16
-// of dequant_nvfp4 on bf16 inputs, its row scale after the sum) on a sample of the columns at 1, 2, 4, 7, 8, 12, 15 and
-// 16 rows; bit for bit the plain kernel of the same K partition, adding onto y and not, both schedules (split with the
+// tile, through gemm_fp4_skinny_cfg as the engine runs them, and straight on the kernel in both schedules, so every
+// instance of 1, 2 and 4 MMA tiles a consumer warp) on Muse Glimmer 1.5 30B's shapes (attention q|k|v and out,
+// gate|up, down, the head of 202048 columns), a partial tile and chunks of no span: against float64 (linear_a16 of
+// dequant_nvfp4 on bf16 inputs, its row scale after the sum) on a sample of the columns at 1, 2, 4, 7, 8, 12, 15 and 16
+// rows; bit for bit the plain kernel of the same K partition, adding onto y and not, both schedules (split with the
 // round scratch, and without it: whole tiles); each row the bits it has alone; and the kernel not taken where it
 // cannot run.
 void test_gemm_fp4_tma() {
@@ -247,22 +249,42 @@ void test_gemm_fp4_tma() {
     ops::linear_a16(x.data(), 16, s.K, &dense, nc, dot.data());  // bf16 inputs, as every NVFP4 path takes them
     auto reset = [&](int rows) { CK(cudaMemcpy(dy, dy0, size_t(rows) * s.N * 4, cudaMemcpyDeviceToDevice)); };
     const std::string tag = std::to_string(s.N) + "x" + std::to_string(s.K);
-    // Configuration c on rows r0.. into out, as the engine runs it (gemm_fp4_skinny_cfg of float32 rows, where this
-    // build has its kernels) or straight on the TMA kernel (bf16 rows): whether it ran.
-    auto run = [&](int c, bool direct, int r0, int rows, bool acc, float* out, const Launch& L) {
-      if (direct)
-        return gemm_fp4_tma(dxh + size_t(r0) * s.K, dq, ds, drs, s.N, s.K, out, s.N, rows, acc, kFp4Configs[c], L);
-      if (!gemm_fp4_cfg_compiled(c, rows)) return false;
-      gemm_fp4_skinny_cfg(c, dx + size_t(r0) * s.K, s.K, dq, ds, drs, s.N, s.K, out, s.N, rows, acc, L);
+    // A TMA configuration: a candidate's (cfg its index), or a candidate's in the other schedule where no candidate
+    // has that (cfg -1: straight on the kernel alone).
+    struct Tma {
+      Fp4Config f;
+      int cfg;
+    };
+    // m on rows r0.. into out, as the engine runs it (gemm_fp4_skinny_cfg of float32 rows, where this build has its
+    // kernels) or straight on the TMA kernel (bf16 rows): whether it ran.
+    auto run = [&](const Tma& m, bool direct, int r0, int rows, bool acc, float* out, const Launch& L) {
+      if (direct) return gemm_fp4_tma(dxh + size_t(r0) * s.K, dq, ds, drs, s.N, s.K, out, s.N, rows, acc, m.f, L);
+      if (m.cfg < 0 || !gemm_fp4_cfg_compiled(m.cfg, rows)) return false;
+      gemm_fp4_skinny_cfg(m.cfg, dx + size_t(r0) * s.K, s.K, dq, ds, drs, s.N, s.K, out, s.N, rows, acc, L);
       return true;
     };
     long checked = 0, wrong = 0, alone = 0, alone_wrong = 0, direct_runs = 0;
+    long by_tiles[3] = {};  // runs straight on the kernel with 1, 2 and 4 MMA tiles of 16 a consumer warp
+    std::set<std::tuple<int, int, int>> instances, ran;  // the candidates' (bn, cw, stages); those run on the kernel
     double err = 0, diff = 0;
     for (int chunks : {4, 8, 16}) {
       if (!s.every && chunks != 4) continue;
-      std::vector<int> tiles;  // the partition's TMA configurations
-      for (int c = 0; c < kFp4ConfigCount; ++c)
-        if (kFp4Configs[c].bn && kFp4Configs[c].span == 128 && kFp4Configs[c].chunks == chunks) tiles.push_back(c);
+      std::vector<Tma> tiles;  // the partition's TMA configurations, each instance in both schedules
+      for (int c = 0; c < kFp4ConfigCount; ++c) {
+        const Fp4Config& f = kFp4Configs[c];
+        if (!f.bn || f.span != 128 || f.chunks != chunks) continue;
+        tiles.push_back({f, c});
+        instances.insert(std::make_tuple(f.bn, f.cw, f.stages));
+      }
+      for (size_t i = 0, n = tiles.size(); i < n; ++i) {
+        Fp4Config other = tiles[i].f;
+        other.split = !other.split;
+        if (std::none_of(tiles.begin(), tiles.end(), [&](const Tma& m) {
+              return m.f.bn == other.bn && m.f.cw == other.cw && m.f.stages == other.stages &&
+                     m.f.split == other.split;
+            }))
+          tiles.push_back({other, -1});
+      }
       for (int rows : row_counts) {
         if (!s.every && rows != 1 && rows != 8 && rows != 16) continue;
         int plain = -1;  // the partition's first plain configuration this build has for the rows
@@ -275,15 +297,20 @@ void test_gemm_fp4_tma() {
           reset(rows);
           gemm_fp4_skinny_cfg(plain, dx, s.K, dq, ds, drs, s.N, s.K, dy, s.N, rows, acc, on[0]);
           const std::vector<uint32_t> base = bits_of(dy, size_t(rows) * s.N);
-          for (int c : tiles)
+          for (const Tma& m : tiles)
             for (bool direct : {true, false})
               for (const Launch& L : on) {
-                if (&L != &on[0] && !kFp4Configs[c].split) continue;  // a whole-tile configuration takes no scratch
+                if (&L != &on[0] && !m.f.split) continue;  // a whole-tile configuration takes no scratch
                 reset(rows);
-                if (!run(c, direct, 0, rows, acc, dy, L)) continue;
+                if (!run(m, direct, 0, rows, acc, dy, L)) continue;
                 const std::vector<uint32_t> got = bits_of(dy, size_t(rows) * s.N);
                 ++checked;
-                direct_runs += direct;
+                if (direct) {
+                  const int per_warp = m.f.bn / m.f.cw / 16;  // 1, 2 or 4
+                  ++direct_runs;
+                  ++by_tiles[per_warp == 4 ? 2 : per_warp - 1];
+                  ran.insert(std::make_tuple(m.f.bn, m.f.cw, m.f.stages));
+                }
                 const double d = max_diff(got, base);
                 wrong += d != 0;
                 diff = std::max(diff, d);
@@ -302,12 +329,12 @@ void test_gemm_fp4_tma() {
         }
       }
       // A row's bits alone (one row: the 1..8-row instance) as among 16 (the 9..16-row instance).
-      for (int c : tiles)
+      for (const Tma& m : tiles)
         for (bool direct : {true, false}) {
-          if (!run(c, direct, 0, 16, false, dy, on[0])) continue;
+          if (!run(m, direct, 0, 16, false, dy, on[0])) continue;
           const std::vector<uint32_t> all = bits_of(dy, size_t(16) * s.N);
           for (int r : {0, 3, 8, 15}) {
-            if (!run(c, direct, r, 1, false, d1, on[0])) continue;
+            if (!run(m, direct, r, 1, false, d1, on[0])) continue;
             const std::vector<uint32_t> row = bits_of(d1, s.N);
             ++alone;
             const double d = max_diff(row, std::vector<uint32_t>(all.begin() + size_t(r) * s.N,
@@ -317,14 +344,16 @@ void test_gemm_fp4_tma() {
           }
         }
     }
-    const bool covered = checked > 0 && (!tma || (direct_runs > 0 && alone > 0));
+    // On a GPU with the kernel, every instance the candidates name ran on it (1, 2 and 4 tiles a warp among them).
+    const bool covered = checked > 0 && (!tma || (direct_runs > 0 && alone > 0 && ran == instances));
     const bool ok_err = err <= 2e-5 && covered;
     std::printf("  %-4s nvfp4 tma %s, rows 1..16 against float64 (%d columns)   rel err %.2e (tol 2e-05)\n",
                 ok_err ? "ok" : "FAIL", tag.c_str(), nc, err);
     std::printf("  %-4s nvfp4 tma %s: the plain kernel's bits, adding and not, either schedule (%ld of %ld runs "
-                "differ, %ld on the TMA kernel); a row alone (%ld of %ld differ); max |diff| %.2e\n",
+                "differ, %ld on the TMA kernel: %ld / %ld / %ld with 1 / 2 / 4 tiles a warp, %zu of %zu instances); "
+                "a row alone (%ld of %ld differ); max |diff| %.2e\n",
                 wrong == 0 && alone_wrong == 0 && covered ? "ok" : "FAIL", tag.c_str(), wrong, checked, direct_runs,
-                alone_wrong, alone, diff);
+                by_tiles[0], by_tiles[1], by_tiles[2], ran.size(), instances.size(), alone_wrong, alone, diff);
     g_fail += !ok_err || wrong != 0 || alone_wrong != 0;
     for (void* p : std::initializer_list<void*>{dq, ds, drs, dx, dy0, dy, d1, dxh}) CK(cudaFree(p));
   }
@@ -592,9 +621,11 @@ void test_gemm_tables_compiled() {
     if (t::kRules[i].sku >= 0) shapes.insert({t::kRules[i].n, t::kRules[i].k});
   for (const auto& r : t::kBf16Rows) shapes.insert({r.n_min + 1, r.k_min + 1});  // in a box of the rules for the rest
   long checked = 0, missing = 0;
-  auto has = [&](unsigned mask, int cfg, const char* what, int tuning, int bucket, std::pair<int, int> s, int rows) {
+  // A mask of 32 bits, or the NVFP4 configurations' of 64.
+  auto has = [&](unsigned long long mask, int cfg, const char* what, int tuning, int bucket, std::pair<int, int> s,
+                 int rows) {
     ++checked;
-    if (cfg >= 0 && cfg < 32 && (mask >> cfg & 1u)) return;
+    if (cfg >= 0 && cfg < 64 && (mask >> cfg & 1ull)) return;
     if (++missing <= 8)
       std::printf("       %s, table %s, the cubin of bucket %d, %d x %d, %d rows: configuration %d not compiled\n",
                   what, tuning < 0 ? "defaults" : t::kSkus[tuning].name, bucket, s.first, s.second, rows, cfg);

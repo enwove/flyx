@@ -2342,16 +2342,39 @@ void test_hybrid_gate_up() {
   test_dense_cpu_mlp_exact();
 }
 
+// The smallest I, a multiple of 256 from 4096 to 16384, whose stacked Q4_K gate|up (2 I columns) a one-row round runs
+// as RoundGlu on this GPU (gemm_blocks_round_glu_takes: a block a 32-output group that fills the GPU's SMs, I / 32 at
+// least their count, and the GPU's round rule for the columns a dp4a one of 4 rows or fewer, in no windows); 0: none.
+int round_glu_inter() {
+  Scratch room{};
+  room.q8_glu_cap = size_t(16384);
+  Launch L = TL;
+  L.scratch = &room;
+  for (int I = 4096; I <= 16384; I += 256) {
+    BlockMat gate_up{};
+    gate_up.dtype = FLYX_DT_GGML_Q4_K;
+    gate_up.rows = 2 * I;
+    gate_up.q8 = true;
+    if (gemm_blocks_round_glu_takes(&gate_up, 1, 1, I, L)) return I;
+  }
+  return 0;
+}
+
 // Gate 4 GPU-vs-CPU verification for dense Q4_K SwiGLU MLP (1..FLYX_MAX_ROWS, stacked & separate gate/up,
 // with and without post_norm + out_scale): verifies CPU 16-row panel dense_cpu_mlp_run + GPU norm_add /
 // vision_residual_add matches BOTH fused GPU mlp_body (RoundGlu at wide I and swiglu_split at narrow I,
 // moe_situ=exact) AND unfused GPU mlp_body (fusion=0, moe_situ=exact) bit-for-bit (0 ULP).
+// The wide I is the GPU's (round_glu_inter): I = 4096's 128 groups fill an RTX 5070 Ti's 70 SMs but not an RTX 5090's
+// 170 or an RTX PRO 6000's 188, where both sizes took swiglu_split and RoundGlu went untested (its check failed).
 void test_dense_cpu_mlp_exact() {
   const size_t bsz = sizeof(ops::ggml::block_q4_K);
   bool saw_round_glu = false;
   bool saw_swiglu_split = false;
+  const int wide_i = round_glu_inter();
+  std::vector<std::pair<int, int>> shapes{{512, 768}, {512, 4096}};
+  if (wide_i > 4096) shapes.push_back({512, wide_i});
 
-  for (const auto [H, I] : {std::pair{512, 768}, std::pair{512, 4096}}) {
+  for (const auto [H, I] : shapes) {
     seed("dense_cpu_mlp_exact", H, I);
 
     auto make_q4k_host = [&](int rows, int cols) {
@@ -2488,8 +2511,12 @@ void test_dense_cpu_mlp_exact() {
                                                 d_proj, d_act, sc_mem})
       CK(cudaFree(p));
   }
-  check(saw_round_glu && saw_swiglu_split,
-        "dense CPU Q4_K MLP GPU test exercised both fused RoundGlu and swiglu_split paths");
+  // No I up to 16384 takes RoundGlu (the GPU's rules keep a Q4_K MLP's gate|up off it): the fused path it would test
+  // never runs a Q4_K MLP here, so swiglu_split alone is asked for.
+  if (!wide_i) std::printf("  note: no Q4_K gate|up of I 4096..16384 takes RoundGlu on this GPU\n");
+  check(saw_swiglu_split && (saw_round_glu || !wide_i),
+        "dense CPU Q4_K MLP GPU test exercised both fused RoundGlu and swiglu_split paths (RoundGlu from I=" +
+            std::to_string(wide_i) + ")");
 }
 
 }  // namespace flyx::optest

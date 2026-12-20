@@ -62,6 +62,7 @@
 #include "tests/common/check.h"
 #include "tests/common/gpu.h"
 #include "tests/common/placement_plan.h"
+#include "tests/common/unified_pass.h"
 #include "tests/common/wide_rounds.h"
 #include "tests/e2e/e2e_common.h"
 
@@ -135,9 +136,10 @@ std::string refusal(const std::string& path, const std::string& backend, const L
   return why.empty() ? "refused, no reason given" : why;
 }
 
-// The inputs a file's NVFP4 matrices take here, for the float64 backend to round its the same way: as the file has
-// it (""), or, on a GPU without FP4 tensor cores (before sm_120), where the engine gives them bf16 inputs by itself,
-// bf16 ones ("exact", --activations exact). The file loads either way.
+// The inputs a file's NVFP4 matrices take here, for the float64 backend to round its the same way: the default ("":
+// on FP4 tensor cores NVFP4 ones in passes of more than 16 rows for each matrix whose K is a multiple of 128), or, on
+// a GPU without FP4 tensor cores (before sm_120), where the engine gives them bf16 inputs by itself, bf16 ones
+// ("exact", --activations exact). The file loads either way.
 std::string fp4_inputs_here(const std::string& path, const std::string& backend, const std::string& what) {
   std::string why;
   const auto e = engine(path, backend, {.prefill_chunk = 64}, &why);
@@ -371,11 +373,26 @@ void packed(const std::string& dir, const std::string& backend) {
   // attention's q | gate rows reordered as they go, the MTP layer's too.
   const std::string nv = dir + "/tiny_nvfp4.gguf";
   const std::string act = fp4_inputs_here(nv, backend, "GGML NVFP4 Qwen3.5");
+  // Passes of up to 64 rows are held to the float64 backend's tokens with bf16 inputs (W4A16; the W4A4 kernels read the
+  // same planes). By default, on FP4 tensor cores, its 128-wide matrices (attention's out projection, the MLP's down,
+  // the MTP layer's eh_proj) take NVFP4 inputs in passes of more than 16 rows, and this file's long prompts sit on
+  // their 4-bit boundaries: on the float64 backend alone, rounding K/V to FP8 instead of 16 bits parts 17 of the first
+  // case's 24 places teacher forced with NVFP4 inputs by K (each place whose prompt's last pass has more than 16 rows)
+  // and none with bf16 inputs; tiny_nvfp4.flyx (the same layers, other values) parts none either way. So the float64
+  // backend's tokens cannot hold this file's NVFP4 inputs: nvfp4_inputs holds those of tiny_nvfp4.flyx teacher forced,
+  // and here the default is held to plain decoding with the MTP drafter (rule 4). Passes of up to 16 rows take bf16
+  // inputs either way.
+  const std::string act_long = act.empty() ? "bf16" : act;
   auto nref = engine(nv, "cpu_ref", {.activations = act});
-  auto nref_long = engine(nv, "cpu_ref", {.prefill_chunk = 64, .activations = act});
+  auto nref_long = engine(nv, "cpu_ref", {.prefill_chunk = 64, .activations = act_long});
   auto nplain = engine(nv, backend, {.activations = act});
-  auto nplain_long = engine(nv, backend, {.prefill_chunk = 64, .activations = act});
+  auto nplain_long = engine(nv, backend, {.prefill_chunk = 64, .activations = act_long});
   auto nspec = engine(nv, backend, {.speculative = true, .activations = act});
+  std::unique_ptr<Engine> by_k_long, by_k_spec_long;  // the default on FP4 tensor cores: NVFP4 inputs by K
+  if (act.empty()) {
+    by_k_long = engine(nv, backend, {.prefill_chunk = 64});
+    by_k_spec_long = engine(nv, backend, {.speculative = true, .prefill_chunk = 64});
+  }
   for (const auto& item : golden.at("cases")) {
     const auto p = item.at("prompt").get<std::vector<int32_t>>();
     const auto want = tokens_of(*nref, p, 48);
@@ -384,7 +401,14 @@ void packed(const std::string& dir, const std::string& backend) {
     auto longer = p;
     for (int i = 0; i < 70; ++i) longer.push_back(want[size_t(i) % want.size()]);
     check(tokens_of(*nplain_long, longer, 24) == tokens_of(*nref_long, longer, 24),
-          "GGML NVFP4 Qwen3.5: a long prompt, prefill in passes of up to 64 rows");
+          "GGML NVFP4 Qwen3.5: a long prompt, prefill in passes of up to 64 rows (" + act_long + " inputs)");
+    if (by_k_long) {
+      check(tokens_of(*by_k_spec_long, longer, 24) == tokens_of(*by_k_long, longer, 24),
+            "GGML NVFP4 Qwen3.5: a long prompt in passes of up to 64 rows, NVFP4 inputs by K: the MTP drafter changes "
+            "nothing");
+      check(tokens_of(*by_k_spec_long, longer, 24, true) == tokens_of(*by_k_long, longer, 24, true),
+            "  the same, seeded sampling");
+    }
   }
 }
 
@@ -527,62 +551,82 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
     }
   }
   if (backend != "cpu_ref") {
-    // seq_limits: attention writes a pass's rows into a sliding window's ring before it attends, so a session takes
-    // a pass (a temporary plan's, a prefill borrow's) only as wide as the ring holds past the window.  Here the ring is
-    // 128 slots (round64(8 + max(3 * 16 + wide_rows, 16)): the window of 8 beside the rounds' rows or the session's
-    // 16-row passes, wide_rows 16 or 64 alike), so 120 rows: a wider pass is refused, and one of 120 rows from
-    // position 16 gives its last row the logits of an engine whose ring holds more (passes of 128 rows: 192 slots)
-    // with the same passes, bit for bit (a cap one window wider would overwrite the keys rows 16..23 read).
-    const auto* api = plain->api();
-    Session s(plain.get());
+    // seq_limits: attention writes a pass's rows into a sliding window's ring before it attends.  The session's ring is
+    // 128 slots here (round64(8 + max(3 * 16 + wide_rows, 16)): the window of 8 beside the rounds' rows or the session's
+    // 16-row passes, wide_rows 16 or 64 alike), so it holds 120 rows past the window.  A wider pass (a temporary plan's,
+    // a layer-major one's, a request's published pass) runs through a ring of its own for the pass (the backend's pass
+    // ring: round64(8 + rows) slots in the plan's own prefill buffers), so the window caps no pass: max_rows is the
+    // backend's launch width, while max_snap_lag stays the ring's 120 (a checkpoint copies its window from the
+    // session's ring).  A pass of three session rings from position 16 then gives its last row, and a 16-row pass after
+    // it on the engine's own plan (the window the pass ring copied back), the logits of an engine whose session ring
+    // holds the whole pass (passes of 384 rows: 448 slots), bit for bit; so does a layer-major pass of sub-passes of up
+    // to 192 rows (past the 120 where the alignment cuts them no shorter).  A cache the pass ring does not take (a
+    // relative attention's, a ring with sinks, a drafter's, an indexed or pageable one) keeps the ring's room as its cap
+    // (window_ring_pass_rows: window_ring_test's pass_rows; inkling2_test's 5f a pageable ring's); none of this model's
+    // does.  The engines hold 1024 positions (the passes take 416), their passes the defaults' 16 rows (the ring of 128).
+    constexpr int kWide = 384, kAfter = 16;  // three session rings; a pass of the engine's own after it
+    auto narrow = engine(path, backend, {.max_ctx = 1024});
+    const auto* api = narrow->api();
+    Session s(narrow.get());
     std::string err;
     check(s.init(&err), "tiny gpt_oss: seq_limits: Session::init: " + err);
     flyx_seq_limits lim{};
     check(api->seq_limits && api->seq_limits(s.seq(), 0, &lim) == 0, "tiny gpt_oss: seq_limits: the backend reports them");
-    check(lim.max_rows == 120, "tiny gpt_oss: seq_limits: the window's ring caps a pass at 120 rows (" +
-                                   std::to_string(lim.max_rows) + ")");
-    const int align = std::max(1, int(api->prefill_align(plain->bmodel())));
-    const int over = (lim.max_rows / align + 1) * align;
+    // Queried before the check: a call's arguments are evaluated in no set order, and MSVC built the message (reading
+    // the abilities) before the condition (the query) ran, printing the zero-initialized "launch 0".
+    flyx_backend_abilities abilities{};
+    const bool queried = flyx_backend_query_abilities(api, narrow->bmodel(), &abilities) == 0;
+    check(queried && abilities.prefill_launch_rows > kWide,
+          "tiny gpt_oss: seq_limits: the backend reports a launch width past the pass (" +
+              std::to_string(abilities.prefill_launch_rows) + ")");
+    check(lim.max_rows > 120 && lim.max_rows >= abilities.prefill_launch_rows,
+          "tiny gpt_oss: seq_limits: the window's ring caps no pass, max_rows the launch width (" +
+              std::to_string(lim.max_rows) + ", launch " + std::to_string(abilities.prefill_launch_rows) + ")");
+    check(lim.max_snap_lag == 120, "tiny gpt_oss: seq_limits: a checkpoint lags the pass end by the ring's 120 rows at "
+                                   "most (" + std::to_string(lim.max_snap_lag) + ")");
     flyx_plan* wide = nullptr;
-    check(plan::lower_prefill(api, plain->bmodel(), plain->model(), over, &wide, /*temporary=*/true) == 0,
-          "tiny gpt_oss: seq_limits: a plan " + std::to_string(over) + " rows wide lowers");
+    check(plan::lower_prefill(api, narrow->bmodel(), narrow->model(), kWide, &wide, /*temporary=*/true) == 0,
+          "tiny gpt_oss: seq_limits: a temporary plan " + std::to_string(kWide) + " rows wide lowers");
     const auto prompt = golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>();
-    std::vector<int32_t> toks(16 + static_cast<size_t>(over));
+    std::vector<int32_t> toks(16 + static_cast<size_t>(kWide) + kAfter);
     for (size_t i = 0; i < toks.size(); ++i) toks[i] = prompt[i % prompt.size()];
-    check(wide && api->prefill(wide, s.seq(), toks.data(), over, nullptr) != 0,
-          "tiny gpt_oss: seq_limits: a pass past the session's max_rows is refused");
-    // The last row's logits, greedy, after 16 rows on the engine's own plan and then max_rows rows on `pass`.
-    auto last_logits = [&](Engine& e, flyx_plan* pass, int rows) {
+    // The last row's logits, greedy, after 16 rows on the engine's own plan, `rows` rows on `pass`, then `after` rows
+    // on the engine's own plan again.
+    auto last_logits = [&](Engine& e, flyx_plan* pass, int rows, int after) {
       Session t(&e);
       flyx_gen_params g{};
       g.top_p = 1.f;
       flyx_round_result rr{};
       std::vector<float> z(size_t(e.model().desc().vocab));
-      const bool ok = pass && t.init(&err) && api->prefill(e.prefill_plan(), t.seq(), toks.data(), 16, nullptr) == 0 &&
-                      api->prefill(pass, t.seq(), toks.data() + 16, rows, &g) == 0 &&
-                      api->read(t.seq(), &rr) == 0 && api->logits(t.seq(), 0, z.data()) == 0;
+      bool ok = pass && t.init(&err) && api->prefill(e.prefill_plan(), t.seq(), toks.data(), 16, nullptr) == 0 &&
+                api->prefill(pass, t.seq(), toks.data() + 16, rows, after > 0 ? nullptr : &g) == 0;
+      if (ok && after > 0) ok = api->prefill(e.prefill_plan(), t.seq(), toks.data() + 16 + rows, after, &g) == 0;
+      ok = ok && api->read(t.seq(), &rr) == 0 && api->logits(t.seq(), 0, z.data()) == 0;
       if (!ok) z.clear();
       return z;
     };
-    auto roomy = engine(path, backend, {.prefill_chunk = 128});
-    const auto got = last_logits(*plain, wide, lim.max_rows);
-    const auto want = last_logits(*roomy, roomy->prefill_plan(), lim.max_rows);
-    check(!got.empty() && got.size() == want.size() && std::memcmp(got.data(), want.data(), got.size() * 4) == 0,
-          "tiny gpt_oss: seq_limits: a pass of max_rows from position 16 gives its last row the logits of a ring "
-          "that holds more, bit for bit");
+    auto roomy = engine(path, backend, {.prefill_chunk = kWide, .max_ctx = 1024});
+    auto same_bits = [](const std::vector<float>& a, const std::vector<float>& b) {
+      return !a.empty() && a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    check(same_bits(last_logits(*narrow, wide, kWide, 0), last_logits(*roomy, roomy->prefill_plan(), kWide, 0)),
+          "tiny gpt_oss: seq_limits: a pass of three rings from position 16 gives its last row the logits of a ring "
+          "that holds it, bit for bit");
+    check(same_bits(last_logits(*narrow, wide, kWide, kAfter), last_logits(*roomy, roomy->prefill_plan(), kWide, kAfter)),
+          "tiny gpt_oss: seq_limits: a 16-row pass after it reads the window the pass ring left in the session's ring");
     if (wide) api->plan_free(wide);
 
-    const auto nodes = plain->model().prefill_program();
-    flyx_program split{FLYX_PHASE_PREFILL, 0, over, int32_t(nodes.size()), nodes.data()};
+    const auto nodes = narrow->model().prefill_program();
+    flyx_program split{FLYX_PHASE_PREFILL, 0, kWide, int32_t(nodes.size()), nodes.data()};
     split.temporary = 1;
     split.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
-    split.sub_rows = 64;
+    split.sub_rows = kWide / 2;
     flyx_plan* layered = nullptr;
-    check(api->lower(plain->bmodel(), &split, &layered) == 0,
-          "tiny gpt_oss: layer-major temporary plan lowers over the window ring");
-    const auto split_logits = last_logits(*plain, layered, over);
-    check(!split_logits.empty() && split_logits == last_logits(*roomy, roomy->prefill_plan(), over),
-          "tiny gpt_oss: window and sinks over sub-passes match pass-by-pass logits beyond the narrow ring cap");
+    check(api->lower(narrow->bmodel(), &split, &layered) == 0,
+          "tiny gpt_oss: a layer-major temporary plan of 192-row sub-passes lowers");
+    check(same_bits(last_logits(*narrow, layered, kWide, kAfter),
+                    last_logits(*roomy, roomy->prefill_plan(), kWide, kAfter)),
+          "tiny gpt_oss: window and sinks over sub-passes past the ring's room match one pass in a ring that holds it");
     if (layered) api->plan_free(layered);
   }
 }
@@ -2428,26 +2472,43 @@ void nvfp4_inputs(const std::string& dir, const std::string& backend) {
   }
   auto spec = engine(path, backend, {.speculative = true, .prefill_chunk = 64});
   check(tokens_of(*plain, prompt, 32) == tokens_of(*spec, prompt, 32), "NVFP4 inputs: the MTP drafter changes nothing");
-  // Asked for by name (--activations nvfp4/bf16, or nvfp4 alone) in a file of the same weights that says bf16 inputs:
-  // the tokens of the file that says NVFP4, greedy and sampled; by default, that file's with --activations exact.
+  // A file of the same weights that says bf16 inputs: NVFP4 ones by default on FP4 tensor cores (whatever the file
+  // says), and asked for by name (--activations nvfp4/bf16, or nvfp4 alone), the tokens of the file that says NVFP4,
+  // greedy and sampled; any other word (bf16, exact) gives bf16 inputs, that file's tokens with --activations exact.
   const std::string a16 = dir + "/tiny_w4a4_a16.flyx";
   auto asked = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4/bf16"});
   auto asked_bare = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4"});
   auto as_said = engine(a16, backend, {.prefill_chunk = 64});
+  auto bf16_asked = engine(a16, backend, {.prefill_chunk = 64, .activations = "bf16"});
   auto exact = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+  auto exact_a16 = engine(a16, backend, {.prefill_chunk = 64, .activations = "exact"});
   for (bool sampling : {false, true}) {
     const std::string how = sampling ? "sampled" : "greedy";
     const std::vector<int32_t> said_nvfp4 = tokens_of(*plain, prompt, 32, sampling);
+    const std::vector<int32_t> bf16_inputs = tokens_of(*exact, prompt, 32, sampling);
     check(tokens_of(*asked, prompt, 32, sampling) == said_nvfp4,
           "NVFP4 inputs asked for in a file that says bf16: the tokens of the file that says NVFP4 (" + how + ")");
     check(tokens_of(*asked_bare, prompt, 32, sampling) == said_nvfp4,
           "  asked for as nvfp4 alone: the same tokens (" + how + ")");
-    check(tokens_of(*as_said, prompt, 32, sampling) == tokens_of(*exact, prompt, 32, sampling),
-          "  not asked for: that file's with --activations exact (" + how + ")");
+    check(tokens_of(*as_said, prompt, 32, sampling) == said_nvfp4,
+          "  not asked for: the same tokens, NVFP4 inputs by default on FP4 tensor cores (" + how + ")");
+    check(tokens_of(*bf16_asked, prompt, 32, sampling) == bf16_inputs &&
+              tokens_of(*exact_a16, prompt, 32, sampling) == bf16_inputs,
+          "  --activations bf16 or exact: bf16 inputs, the tokens of the file that says NVFP4 with exact (" + how + ")");
   }
-  // Asked for where this backend cannot compute them, refused: 64-wide NVFP4 weights (the W4A4 kernels' tile of K is
-  // 128). A model without NVFP4 weights gives what it gives without the word.
-  const std::string why = refusal(dir + "/tiny_nvfp4.flyx", backend, {.activations = "nvfp4/bf16"});
+  // 64-wide NVFP4 weights beside 128-wide ones (the tiny Qwen3.5: its attention's out projection and its MLP's down
+  // 128 wide): by default NVFP4 inputs for the 128-wide ones alone (the W4A4 kernels' tile of K is 128), the float64
+  // backend's tokens teacher forced; asked for by name, refused (the 64-wide ones cannot take them here). A model
+  // without NVFP4 weights gives what it gives without the word.
+  const std::string narrow = dir + "/tiny_nvfp4.flyx";
+  for (int chunk : {16, 64}) {
+    const auto want = tokens_of(*engine(narrow, "cpu_ref", {.prefill_chunk = chunk}), prompt, 32);
+    const int agree = forced_agreement(*engine(narrow, backend, {.prefill_chunk = chunk}), prompt, want);
+    check(agree >= 30, "NVFP4 inputs by K (64-wide beside 128-wide matrices): teacher forced, the float64 backend's "
+                       "tokens at " + std::to_string(agree) + " of 32 places, prefill in passes of up to " +
+                       std::to_string(chunk) + " rows");
+  }
+  const std::string why = refusal(narrow, backend, {.activations = "nvfp4/bf16"});
   check(why.find("a multiple of 128") != std::string::npos,
         "NVFP4 inputs asked for with K = 64: refused (" + why + ")");
   const std::vector<int32_t> short_prompt(prompt.begin(), prompt.begin() + 40);
@@ -2686,6 +2747,69 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
       check(agree >= 18, "tiny muse_glimmer: teacher forced, the float64 backend's tokens at " +
                              std::to_string(agree) + " of 24 places (8-bit inputs)");
     }
+  }
+  // A prompt pass wider than the session's sliding-window ring holds past its window (128 slots, 120 rows: the pass
+  // runs through its pass ring) and than DFlash2's context ring, published the way a request's is (the planner's solve
+  // and the allocator's publish, then the backend's step preflight against the plan's steps): the drafter's context
+  // step is priced, packed and carved for the ring's last rows alone (op_sizing::ring_context_rows; a carve of the
+  // whole pass past the plan's bytes refused every such pass with drafter_context "carves ... past ... its plan
+  // packed"), and the pass chooses plain decoding's token.
+  if (backend != "cpu_ref") {
+    constexpr int kWide = 640;
+    const std::string draft_file = dir + "/tiny_muse_glimmer_draft.gguf";
+    auto narrow_plain = engine(path, backend, {.max_ctx = 1024});
+    auto narrow_drafted =
+        engine(path, backend, {.speculative = true, .max_ctx = 1024, .drafter = "dflash2", .drafter_files = {draft_file}});
+    std::vector<int32_t> wide_prompt;
+    for (size_t c = 0; wide_prompt.size() < size_t(kWide); ++c) {
+      const auto p = golden.at("cases").at(c % golden.at("cases").size()).at("prompt").get<std::vector<int32_t>>();
+      wide_prompt.insert(wide_prompt.end(), p.begin(), p.end());
+    }
+    wide_prompt.resize(size_t(kWide));
+    struct WidePass {
+      int token = -1;
+      std::string error;
+    };
+    auto wide_pass = [&](Engine& e, const char* what) {
+      WidePass out;
+      const auto* api = e.api();
+      Session t(&e);
+      std::string err;
+      if (!t.init(&err)) return out.error = what + std::string(": Session::init: ") + err, out;
+      flyx_seq_limits lim{};
+      flyx_seq_size sz{};
+      if (!api->seq_limits || api->seq_limits(t.seq(), 0, &lim) != 0 || lim.max_rows < kWide ||
+          api->seq_size(e.bmodel(), &e.kv_layout(), &sz) != 0 || sz.rows_cap >= kWide)
+        return out.error = what + std::string(": a session whose passes are narrower than its max_rows (") +
+                           std::to_string(lim.max_rows) + ", rows_cap " + std::to_string(sz.rows_cap) + ")",
+               out;
+      if (e.has_drafter() && !(sz.draft_ring_slots > 0 && sz.draft_ring_slots < kWide))
+        return out.error = what + std::string(": the drafter's context ring of ") +
+                           std::to_string(sz.draft_ring_slots) + " slots is not narrower than the pass",
+               out;
+      try {
+        std::lock_guard<std::recursive_mutex> rlock(e.resource_plan_mu());
+        flyx_plan* pass = test::publish_unified_pass(e, t, 0, kWide, std::string("tiny muse_glimmer ") + what, kWide);
+        flyx_gen_params g{};
+        g.top_p = 1.f;
+        flyx_round_result rr{};
+        if (api->prefill(pass, t.seq(), wide_prompt.data(), kWide, &g) != 0 || api->read(t.seq(), &rr) != 0 ||
+            rr.n_tokens < 1)
+          return out.error = what + std::string(": the wide pass: ") + api->last_error(), out;
+        out.token = rr.tokens[0];
+      } catch (const std::exception& ex) {
+        out.error = ex.what();
+      }
+      return out;
+    };
+    const WidePass plain_wide = wide_pass(*narrow_plain, "plain");
+    const WidePass drafted_wide = wide_pass(*narrow_drafted, "DFlash2");
+    check(plain_wide.error.empty() && plain_wide.token >= 0,
+          "tiny muse_glimmer: a published 640-row pass past the sliding window's ring room runs (" + plain_wide.error +
+              ")");
+    check(drafted_wide.error.empty() && drafted_wide.token == plain_wide.token,
+          "tiny muse_glimmer + DFlash2: a published 640-row pass past the window's ring room and the context ring "
+          "runs, and chooses plain decoding's token (" + drafted_wide.error + ")");
   }
   // Global layer Strata KV support (like Qwen3.5/3.8): verify FLYX_KV_AUTO switches at strata_from=0 on CUDA,
   // paged kv_draft is declared for global layers, and Gate 4 holds between plain and DFlash2 under Strata.

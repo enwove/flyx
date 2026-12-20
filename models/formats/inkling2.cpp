@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 
+#include "models/formats/buffered_parser.h"
 #include "models/formats/calls.h"
 #include "models/formats/parse_util.h"
 
@@ -46,24 +47,9 @@ bool parse_inkling2_tool_call(const std::string& body, const std::string& recipi
   return true;
 }
 
-class Inkling2Parser final : public interfaces::OutputParser {
+class Inkling2Parser final : public BufferedParser {
  public:
   explicit Inkling2Parser(const std::vector<ojson>* tools) : tools_(tools) {}
-
-  std::vector<OutputEvent> feed(std::string_view text) override {
-    std::vector<OutputEvent> ev;
-    buf_.append(text);
-    run(&ev, false);
-    return ev;
-  }
-
-  std::vector<OutputEvent> finish() override {
-    std::vector<OutputEvent> ev;
-    run(&ev, true);
-    return ev;
-  }
-
-  int tool_calls() const override { return n_calls_; }
 
  private:
   enum Mode { kIdle, kHeader, kThinking, kText, kToolJson };
@@ -94,7 +80,7 @@ class Inkling2Parser final : public interfaces::OutputParser {
            take(kContentInvokeText, kText) || take(kContentInvokeJson, allow_tools() ? kToolJson : kText);
   }
 
-  void run(std::vector<OutputEvent>* ev, bool final) {
+  void run(std::vector<OutputEvent>* ev, bool final) override {
     auto is_prefix_of = [&](std::initializer_list<std::string_view> tags) {
       for (std::string_view tag : tags)
         if (buf_.size() < tag.size() && tag.starts_with(buf_)) return true;
@@ -207,10 +193,8 @@ class Inkling2Parser final : public interfaces::OutputParser {
 
   const std::vector<ojson>* tools_;
   Mode mode_ = kIdle;
-  std::string buf_;
   std::string recipient_;
   std::string call_buf_;
-  int n_calls_ = 0;
 };
 
 // A section's text: anything but the two markers that end a section for the parser, spelled out in ordinary tokens

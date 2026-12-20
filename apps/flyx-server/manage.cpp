@@ -101,21 +101,17 @@ bool on_disk(const std::string& path) {
   return fs::exists(to_path(path), ec);
 }
 
-void error(httplib::Response& res, int status, const std::string& message, const char* type) {
-  send_json(res, status, {{"error", {{"message", message}, {"type", type}}}});
-}
-
 void hub_error(httplib::Response& res, const hub::HubOutcome& out, const std::string& err) {
   switch (out.error) {
-    case hub::HubError::kInvalidName: return error(res, 400, err, "invalid_request_error");
-    case hub::HubError::kNotFound: return error(res, 404, err, "not_found");
-    case hub::HubError::kUnauthorized: return error(res, 403, err, "permission_error");
+    case hub::HubError::kInvalidName: return send_error(res, 400, err, "invalid_request_error");
+    case hub::HubError::kNotFound: return send_error(res, 404, err, "not_found");
+    case hub::HubError::kUnauthorized: return send_error(res, 403, err, "permission_error");
     case hub::HubError::kRateLimited:
       if (!out.retry_after.empty()) res.set_header("Retry-After", out.retry_after);
-      return error(res, 429, err, "rate_limit_error");
+      return send_error(res, 429, err, "rate_limit_error");
     case hub::HubError::kUnreachable:
     case hub::HubError::kBadAnswer:
-    case hub::HubError::kNone: return error(res, 502, err, "hub_error");
+    case hub::HubError::kNone: return send_error(res, 502, err, "hub_error");
   }
 }
 
@@ -683,7 +679,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     ModelHost::Want w;
     std::string err;
     if (body.is_discarded() || !want_from_json(body, s->base, &w, &err))
-      return error(r, 400, err.empty() ? "request body is not a JSON object" : err, "invalid_request_error");
+      return send_error(r, 400, err.empty() ? "request body is not a JSON object" : err, "invalid_request_error");
     if (!require_local_path(*s, q, r, w.model) || !require_local_path(*s, q, r, w.eo.mmproj_file) ||
         !require_local_path(*s, q, r, w.eo.lora_file))
       return;
@@ -692,7 +688,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     for (const std::string& f : w.eo.shards)
       if (!require_local_path(*s, q, r, f)) return;
     w.eo.allow_path = remote_path_policy(*s, q);
-    if (!s->host->start(w, &err)) return error(r, 409, err, "conflict");
+    if (!s->host->start(w, &err)) return send_error(r, 409, err, "conflict");
     send_json(r, 202, s->host->status());
   });
   http.Delete("/v1/load", [s](const httplib::Request& q, httplib::Response& r) {
@@ -714,22 +710,23 @@ void add_manage_routes(httplib::Server& http, Server* s) {
   http.Post("/v1/hub/config", [s, hub_config_json](const httplib::Request& q, httplib::Response& r) {
     if (!require_access(*s, q, r, Access::kLocalOrKeyed, "configuring Hugging Face")) return;
     const ojson body = interfaces::parse_json(q.body);
-    if (!body.is_object()) return error(r, 400, "request body is not a JSON object", "invalid_request_error");
+    if (!body.is_object()) return send_error(r, 400, "request body is not a JSON object", "invalid_request_error");
     std::string raw;
     if (body.contains("endpoint") && !body["endpoint"].is_null()) {
       if (!body["endpoint"].is_string())
-        return error(r, 400, "\"endpoint\": a URL such as https://hf-mirror.com, or empty to reset", "invalid_request_error");
+        return send_error(r, 400, "\"endpoint\": a URL such as https://hf-mirror.com, or empty to reset",
+                          "invalid_request_error");
       raw = body["endpoint"].get<std::string>();
     }
     std::string normalized, err;
-    if (!hub::normalize_endpoint(raw, &normalized, &err)) return error(r, 400, err, "invalid_request_error");
+    if (!hub::normalize_endpoint(raw, &normalized, &err)) return send_error(r, 400, err, "invalid_request_error");
     // Clear the saved override when emptied, or when explicitly set back to huggingface.co with no HF_ENDPOINT env.
     const std::string saved =
         normalized.empty() || (normalized == hub::kDefaultEndpoint && os::getenv_str(env::kHfEndpoint).empty())
             ? std::string()
             : normalized;
-    if (!hub::set_endpoint(saved, &err)) return error(r, 400, err, "invalid_request_error");
-    if (!ModelHost::save_hub_endpoint(saved, &err)) return error(r, 500, err, "server_error");
+    if (!hub::set_endpoint(saved, &err)) return send_error(r, 400, err, "invalid_request_error");
+    if (!ModelHost::save_hub_endpoint(saved, &err)) return send_error(r, 500, err, "server_error");
     std::fprintf(stderr, "flyx-server: Hugging Face endpoint set to %s\n", hub::endpoint().c_str());
     send_json(r, 200, hub_config_json());
   });
@@ -741,17 +738,17 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     if (!require_access(*s, q, r, Access::kManage, "server settings")) return;
     const ojson body = interfaces::parse_json(q.body);
     if (!body.is_object() || body.size() != 1 || !body.contains("load_last") || !body["load_last"].is_boolean())
-      return error(r, 400, "expected {\"load_last\": true or false}", "invalid_request_error");
+      return send_error(r, 400, "expected {\"load_last\": true or false}", "invalid_request_error");
     const bool on = body["load_last"].get<bool>();
     std::string err;
-    if (!ModelHost::save_load_last(on, &err)) return error(r, 500, err, "server_error");
+    if (!ModelHost::save_load_last(on, &err)) return send_error(r, 500, err, "server_error");
     send_json(r, 200, {{"load_last", on}});
   });
   http.Get("/v1/hub/files", [s](const httplib::Request& q, httplib::Response& r) {
     if (!require_access(*s, q, r, Access::kManage, "loading models")) return;
     hub::Name name;
     if (!q.has_param("repo") || !hub::parse_name(q.get_param_value("repo"), &name))
-      return error(r, 400, "repo: a Hugging Face repository, org/name", "invalid_request_error");
+      return send_error(r, 400, "repo: a Hugging Face repository, org/name", "invalid_request_error");
     const auto allow = remote_path_policy(*s, q);
     hub::Repo repo;
     hub::HubOutcome out;
@@ -772,7 +769,8 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     if (base.empty()) return send_json(r, 200, {{"base", nullptr}, {"from", nullptr}, {"models", ojson::array()},
                                                 {"next_cursor", nullptr}, {"endpoint", hub::endpoint()}});
     hub::Name b;
-    if (!hub::parse_name(base, &b)) return error(r, 400, "base: a Hugging Face repository, org/name", "invalid_request_error");
+    if (!hub::parse_name(base, &b)) return send_error(r, 400, "base: a Hugging Face repository, org/name",
+                                                      "invalid_request_error");
     std::vector<hub::Found> found;
     hub::HubOutcome out;
     std::string next, err;
@@ -794,7 +792,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     if (!require_access(*s, q, r, Access::kManage, "loading models")) return;
     hub::Name name;
     if (!q.has_param("repo") || !hub::parse_name(q.get_param_value("repo"), &name) || !name.quant.empty())
-      return error(r, 400, "repo: a Hugging Face repository, org/name[@REV]", "invalid_request_error");
+      return send_error(r, 400, "repo: a Hugging Face repository, org/name[@REV]", "invalid_request_error");
     const auto allow = remote_path_policy(*s, q);
     hub::Repo repo;
     hub::HubOutcome out;
@@ -866,7 +864,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
       if (!hub::describe(hn.repo, hn.revision, &repo, &err, &out, allow)) return hub_error(r, out, err);
       kind = apps::drafter_kind(repo, hn, allow);
     } else {
-      return error(r, 400, "name: a drafter's path or Hugging Face name", "invalid_request_error");
+      return send_error(r, 400, "name: a drafter's path or Hugging Face name", "invalid_request_error");
     }
     send_json(r, 200, {{"name", name}, {"kind", or_null(kind)}});
   });
@@ -994,23 +992,24 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     if (!require_local_path(*s, q, r, path)) return;
     ojson out;
     std::string err;
-    if (!dir_json(*s, q, path, &out, &err)) return error(r, 404, err, "not_found");
+    if (!dir_json(*s, q, path, &out, &err)) return send_error(r, 404, err, "not_found");
     send_json(r, 200, out);
   });
   http.Post("/v1/hub/dir", [s](const httplib::Request& q, httplib::Response& r) {
     // The dialog opens on this machine's desktop: of use, and polite, only to someone sitting at it.
     if (!require_access(*s, q, r, Access::kLocalOnly, "opening a folder dialog")) return;
     DialogGuard dialog;
-    if (!dialog.acquire()) return error(r, 409, "a folder dialog is already open on the server's machine", "conflict");
+    if (!dialog.acquire()) return send_error(r, 409, "a folder dialog is already open on the server's machine",
+                                             "conflict");
     const ojson body = interfaces::parse_json(q.body);
     const std::string title = json_str(body, "title");
     std::string path, err;
     const os::Picked picked =
         os::pick_folder(title.empty() ? "Choose a folder of model files" : title, json_str(body, "start"), &path, &err);
-    if (picked == os::Picked::kUnavailable) return error(r, 501, err, "not_supported");
+    if (picked == os::Picked::kUnavailable) return send_error(r, 501, err, "not_supported");
     if (picked == os::Picked::kCancelled) return send_json(r, 200, {{"path", nullptr}});
     ojson out;
-    if (!dir_json(*s, q, path, &out, &err)) return error(r, 404, err, "not_found");
+    if (!dir_json(*s, q, path, &out, &err)) return send_error(r, 404, err, "not_found");
     send_json(r, 200, out);
   });
   http.Get("/v1/hub/cached", [s](const httplib::Request& q, httplib::Response& r) {
@@ -1031,13 +1030,15 @@ void add_manage_routes(httplib::Server& http, Server* s) {
   http.Delete("/v1/hub/cached", [s](const httplib::Request& q, httplib::Response& r) {
     if (!require_access(*s, q, r, Access::kManage, "loading models")) return;
     const std::string name = q.get_param_value("name");
-    if (name.empty()) return error(r, 400, "name: a model as GET /v1/hub/cached lists it", "invalid_request_error");
+    if (name.empty()) return send_error(r, 400, "name: a model as GET /v1/hub/cached lists it",
+                                        "invalid_request_error");
     std::vector<Listed> all = listing(*s, &q);
     const auto it = std::find_if(all.begin(), all.end(), [&](const Listed& l) { return l.json["name"] == name; });
-    if (it == all.end()) return error(r, 400, name + " is not among the cache's models", "invalid_request_error");
+    if (it == all.end()) return send_error(r, 400, name + " is not among the cache's models", "invalid_request_error");
     if (it->json["source"] == "dir")
-      return error(r, 400, name + " is a file of a model directory of yours: flyx deletes only from the Hugging Face cache",
-                   "invalid_request_error");
+      return send_error(
+          r, 400, name + " is a file of a model directory of yours: flyx deletes only from the Hugging Face cache",
+          "invalid_request_error");
     // When deleting the last model in a snapshot, also reclaim any unreferenced mmproj files in that snapshot
     // (unless currently mounted by the served model).
     int models_in_snap = 0;
@@ -1070,36 +1071,38 @@ void add_manage_routes(httplib::Server& http, Server* s) {
           }
         },
         &err);
-    if (!idle) return error(r, 409, err, "conflict");
-    if (served) return error(r, 409, name + " is being served: load another model, or unload it, first", "conflict");
-    if (!ok) return error(r, 500, err, "server_error");
+    if (!idle) return send_error(r, 409, err, "conflict");
+    if (served) return send_error(r, 409, name + " is being served: load another model, or unload it, first",
+                                  "conflict");
+    if (!ok) return send_error(r, 500, err, "server_error");
     std::fprintf(stderr, "flyx-server: deleted %s from the cache (%.1f GB)\n", name.c_str(), double(freed) / 1e9);
     send_json(r, 200, {{"deleted", name}, {"freed", freed}});
   });
   http.Post("/v1/unload", [s](const httplib::Request& q, httplib::Response& r) {
     if (!require_access(*s, q, r, Access::kManage, "loading models")) return;
     std::string err;
-    if (!s->host->unload(&err)) return error(r, 409, err, "conflict");
+    if (!s->host->unload(&err)) return send_error(r, 409, err, "conflict");
     send_json(r, 200, s->host->status());
   });
   http.Post("/v1/agents/launch", [s](const httplib::Request& q, httplib::Response& r) {
     // The window opens on this machine's desktop, as the folder dialog does: for someone sitting at it.
     if (!require_access(*s, q, r, Access::kLocalOnly, "starting coding agents")) return;
     const ojson body = interfaces::parse_json(q.body);
-    if (!body.is_object()) return error(r, 400, "request body is not a JSON object", "invalid_request_error");
+    if (!body.is_object()) return send_error(r, 400, "request body is not a JSON object", "invalid_request_error");
     const std::string agent = json_str(body, "agent");
     const auto& agents = launch_agents();
     if (std::find(agents.begin(), agents.end(), agent) == agents.end())
-      return error(r, 400, "agent must be one of: claude, codex", "invalid_request_error");
+      return send_error(r, 400, "agent must be one of: claude, codex", "invalid_request_error");
     const std::string mode = json_str(body, "permission_mode");
     if (body.contains("permission_mode") &&
         (agent != "claude" || (mode != "default" && mode != "acceptEdits" && mode != "auto" && mode != "bypassPermissions")))
-      return error(r, 400, "permission_mode is for Claude Code and must be default, acceptEdits, auto or bypassPermissions",
-                   "invalid_request_error");
+      return send_error(
+          r, 400, "permission_mode is for Claude Code and must be default, acceptEdits, auto or bypassPermissions",
+          "invalid_request_error");
     if (!os::shell_window_supported())
-      return error(r, 501, "opening a terminal window is supported on Windows only", "not_supported");
+      return send_error(r, 501, "opening a terminal window is supported on Windows only", "not_supported");
     const ModelHost::Served served = s->host->served();
-    if (!served.sched) return error(r, 409, "no model is served: load one first", "conflict");
+    if (!served.sched) return send_error(r, 409, "no model is served: load one first", "conflict");
     // The server as this request reached it: a loopback address, the agent being on the same machine.
     std::string host = q.local_addr.empty() ? "127.0.0.1" : q.local_addr;
     if (host.find(':') != std::string::npos) host = "[" + host + "]";
@@ -1107,23 +1110,24 @@ void add_manage_routes(httplib::Server& http, Server* s) {
                              served.sched->max_ctx(), !s->cfg.api_key.empty(), mode};
     const std::string command = agent_powershell(agent, target);
     if (command.empty())
-      return error(r, 409, "the model id has one of \" & | < > ^ % in it, which cannot be passed to Codex from "
+      return send_error(r, 409, "the model id has one of \" & | < > ^ % in it, which cannot be passed to Codex from "
                            "PowerShell: run the command on the page", "conflict");
     std::string dir = json_str(body, "dir"), err;
     if (dir.empty()) {
       DialogGuard dialog;
-      if (!dialog.acquire()) return error(r, 409, "a folder dialog is already open on the server's machine", "conflict");
+      if (!dialog.acquire()) return send_error(r, 409, "a folder dialog is already open on the server's machine",
+                                               "conflict");
       const os::Picked picked = os::pick_folder(
           agent == "claude" ? "Choose the project folder for Claude Code" : "Choose the project folder for Codex", "", &dir,
           &err);
-      if (picked == os::Picked::kUnavailable) return error(r, 501, err, "not_supported");
+      if (picked == os::Picked::kUnavailable) return send_error(r, 501, err, "not_supported");
       if (picked == os::Picked::kCancelled) return send_json(r, 200, {{"launched", false}});
     }
     std::error_code ec;
-    if (!fs::is_directory(to_path(dir), ec)) return error(r, 404, "no such folder: " + dir, "not_found");
+    if (!fs::is_directory(to_path(dir), ec)) return send_error(r, 404, "no such folder: " + dir, "not_found");
     std::vector<std::pair<std::string, std::string>> env;
     if (target.keyed) env.emplace_back("FLYX_KEY", s->cfg.api_key);
-    if (!os::open_shell_window(dir, command, env, &err)) return error(r, 501, err, "not_supported");
+    if (!os::open_shell_window(dir, command, env, &err)) return send_error(r, 501, err, "not_supported");
     send_json(r, 200, {{"launched", true}, {"dir", dir}});
   });
   auto device_hint = [s]() -> std::string {
@@ -1167,7 +1171,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
   http.Get("/v1/device/processes", [s, device_hint, gpu_snapshot_json](const httplib::Request& q, httplib::Response& r) {
     if (!require_access(*s, q, r, Access::kManage, "inspecting memory usage")) return;
     const std::string kind = q.has_param("kind") ? q.get_param_value("kind") : "vram";
-    if (kind != "vram" && kind != "ram") return error(r, 400, "kind must be vram or ram", "invalid_request_error");
+    if (kind != "vram" && kind != "ram") return send_error(r, 400, "kind must be vram or ram", "invalid_request_error");
     r.set_header("Cache-Control", "no-store");
     const bool ram = kind == "ram";
     const GpuAppSnapshot snap = ram ? list_ram_apps() : list_gpu_apps(device_hint());
@@ -1177,32 +1181,33 @@ void add_manage_routes(httplib::Server& http, Server* s) {
   http.Post("/v1/device/close", [s, device_hint, gpu_snapshot_json](const httplib::Request& q, httplib::Response& r) {
     if (!require_access(*s, q, r, Access::kLocalOnly, "closing applications")) return;
     const ojson body = interfaces::parse_json(q.body);
-    if (!body.is_object()) return error(r, 400, "request body is not a JSON object", "invalid_request_error");
+    if (!body.is_object()) return send_error(r, 400, "request body is not a JSON object", "invalid_request_error");
     if (!body.contains("id") || !body["id"].is_string() || body["id"].get<std::string>().empty())
-      return error(r, 400, "id: an application id from GET /v1/device/processes", "invalid_request_error");
+      return send_error(r, 400, "id: an application id from GET /v1/device/processes", "invalid_request_error");
     bool force = false;
     if (body.contains("force") && !body["force"].is_null()) {
-      if (!body["force"].is_boolean()) return error(r, 400, "force: true or false", "invalid_request_error");
+      if (!body["force"].is_boolean()) return send_error(r, 400, "force: true or false", "invalid_request_error");
       force = body["force"].get<bool>();
     }
     std::string kind = "vram";
     if (body.contains("kind") && !body["kind"].is_null()) {
-      if (!body["kind"].is_string()) return error(r, 400, "kind must be vram or ram", "invalid_request_error");
+      if (!body["kind"].is_string()) return send_error(r, 400, "kind must be vram or ram", "invalid_request_error");
       kind = body["kind"].get<std::string>();
-      if (kind != "vram" && kind != "ram") return error(r, 400, "kind must be vram or ram", "invalid_request_error");
+      if (kind != "vram" && kind != "ram") return send_error(r, 400, "kind must be vram or ram",
+                                                             "invalid_request_error");
     }
     const bool ram = kind == "ram";
     const GpuCloseResult res =
         ram ? close_ram_app(body["id"].get<std::string>(), force) : close_gpu_app(device_hint(), body["id"].get<std::string>(), force);
     refresh_probe_mem(s, ram, res.snapshot);
     if (res.status == CloseStatus::kUnsupported)
-      return error(r, 501, "closing applications is not supported on this system", "not_supported");
+      return send_error(r, 501, "closing applications is not supported on this system", "not_supported");
     if (res.status == CloseStatus::kNotFound)
-      return error(r, 404, "that application is no longer listed", "not_found");
+      return send_error(r, 404, "that application is no longer listed", "not_found");
     if (res.status == CloseStatus::kForbidden)
-      return error(r, 403, "that application is protected and cannot be closed from FLYX", "permission_error");
+      return send_error(r, 403, "that application is protected and cannot be closed from FLYX", "permission_error");
     if (res.status == CloseStatus::kAccessDenied)
-      return error(r, 403, "permission denied: close that application manually", "permission_error");
+      return send_error(r, 403, "permission denied: close that application manually", "permission_error");
     const char* status = res.status == CloseStatus::kClosed   ? "closed"
                        : res.status == CloseStatus::kNoWindow ? "no_window"
                                                               : "still_running";

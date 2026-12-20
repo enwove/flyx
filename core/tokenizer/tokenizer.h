@@ -104,9 +104,9 @@ class Tokenizer {
   const PieceCacheSlot* find_cached_piece(std::string_view key, uint32_t hash) const noexcept;
   void insert_cached_piece(std::string_view key, uint32_t hash, const int32_t* vals, size_t nvals) const;
   void encode_pieces(const std::vector<std::string_view>& pieces, std::vector<int32_t>* out) const;
-  void encode_uncached(std::string_view piece, std::vector<int32_t>* sym, MergeScratch* merge_scratch = nullptr) const;
+  void encode_uncached(std::string_view piece, std::vector<int32_t>* sym, MergeScratch& merge_scratch) const;
   void character_symbols(std::string_view piece, std::vector<int32_t>* sym) const;
-  void merge(std::vector<int32_t>* sym, MergeScratch* scratch = nullptr) const;
+  void merge(std::vector<int32_t>* sym, MergeScratch& scratch) const;
 
   // Contiguous token byte arena (two allocations total instead of N std::string objects).
   std::vector<char> token_data_;
@@ -134,6 +134,11 @@ class Tokenizer {
   std::array<uint8_t, 256> added_has_first_{};
   std::vector<uint32_t> added_by_first_;
   int added_single_first_ = -1;  // >= 0 when every non-empty added token starts with this single byte (memchr fast path)
+  // Per first byte: the second bytes of the added tokens that start with it (a 256-bit set), and whether one is that
+  // byte alone.  encode() passes over a position neither allows without comparing its bucket (a harmony vocabulary's
+  // ~1K "<|reserved_...|>" tokens at every '<' of a markup text).
+  std::array<std::array<uint64_t, 4>, 256> added_second_{};
+  std::array<uint8_t, 256> added_one_byte_{};
   std::vector<uint8_t> special_;
   std::vector<int32_t> prefix_;
   bool ignore_merges_ = false;

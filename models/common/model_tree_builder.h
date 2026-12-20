@@ -53,7 +53,6 @@ struct UnfoldedVisit {
   int visit = 0;
   int physical_layer = 0;
   int pass = 0;
-  bool is_loop_body = false;
   bool is_loop_prelude = false;  // first visit of pass 0 inside a ModuleKind::loop node
   bool is_loop_next = false;     // first visit of pass > 0 inside a ModuleKind::loop node
   const interfaces::ModuleNode* layer_node = nullptr;
@@ -181,8 +180,6 @@ class ModelTreeBuilder {
       drafter.weights.push_back(std::move(w));
     }
   }
-
-  int next_id() const { return next_id_; }
 
  private:
   int next_id_ = 0;

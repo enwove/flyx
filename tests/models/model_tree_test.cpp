@@ -954,6 +954,62 @@ void test_window_drafter_tail_taps() {
   for (const ResourceStep* st : short_pass.contexts) short_ok = short_ok && st->rows == 2048;
   check(short_ok, "window taps: a pass no longer than the ring keeps every row");
 
+  // Passes wider than a sliding-window target's session ring holds past its window (the widths a pass ring lets the
+  // planner choose: a 4258-row prompt beside a 2.3K ring room), beside a context ring of 2368 slots.  The CUDA
+  // backend sizes each context step's need and runs draft_context on the rows its node_rows gives (regions/plan.cpp:
+  // the pass's last op_sizing::ring_context_rows, a slice's part of them from its first row, paged taps or not); the
+  // manifest's drafter_context steps must name exactly those slices, rows and positions, and quote their workspace at
+  // those rows, or the strict paged step preflight refuses the pass (a 4258-row carve past a 2368-row plan).
+  {
+    constexpr int64_t kMuseRing = 2368;
+    auto muse = std::make_shared<interfaces::SessionKvGeometry>(*geometry);
+    muse->draft_ring_slots = int(kMuseRing);
+    struct Expect {
+      int slice, rows;
+      int64_t pos;
+    };
+    // The backend's rule (paged_tap_window's start, tap_slice_rows' slice arithmetic, draft_context's first row).
+    const auto backend_rows = [&](int prompt, int pass_rows, int sub_rows) {
+      std::vector<Expect> out;
+      for (int at = 0; at < prompt; at += pass_rows) {
+        const int chunk = std::min(pass_rows, prompt - at);
+        const int start = chunk - interfaces::op_sizing::ring_context_rows(chunk, kMuseRing);
+        const int sub = sub_rows > 0 ? sub_rows : chunk;
+        for (int first = 0, s = 0; first < chunk; first += sub, ++s) {
+          const int lo = std::max(first, start), hi = std::min(chunk, first + sub);
+          if (lo < hi) out.push_back({s, hi - lo, int64_t(at) + lo});
+        }
+      }
+      return out;
+    };
+    const auto same = [&](int prompt, int pass_rows, int sub_rows) {
+      ManifestRequest r;
+      r.phase = ManifestPhase::prefill;
+      r.order = sub_rows > 0 ? ManifestOrder::layer_by_layer : ManifestOrder::pass_by_pass;
+      r.rows = prompt, r.pass_rows = pass_rows, r.sub_rows = sub_rows, r.context = kRows, r.speculation = true;
+      r.kv_geometry = muse;
+      const ResourceManifest m = gen(windowed, r);
+      const TapView v = view(m);
+      const std::vector<Expect> want = backend_rows(prompt, pass_rows, sub_rows);
+      bool ok = v.contexts.size() == want.size();
+      for (size_t i = 0; ok && i < want.size(); ++i) {
+        const ResourceStep& st = *v.contexts[i];
+        ok = st.slice == want[i].slice && st.rows == want[i].rows && st.pos_begin == want[i].pos;
+        for (const auto& op : st.workspace_ops) ok = ok && op.bytes == uint64_t(want[i].rows) * 1024;
+      }
+      return ok;
+    };
+    check(interfaces::op_sizing::ring_context_rows(4258, kMuseRing) == kMuseRing &&
+              interfaces::op_sizing::ring_context_rows(2048, kMuseRing) == 2048 &&
+              interfaces::op_sizing::ring_context_rows(4258, 0) == 4258,
+          "ring context rows: a pass's last ring rows past its ring, every row within it or without a ring");
+    check(same(4258, 4258, 0), "wide pass + context ring: one 4258-row pass contexts its last 2368 rows, as the backend");
+    check(same(9000, 4258, 0), "wide passes + context ring: 4258, 4258 and 484 rows, each pass's tail, as the backend");
+    check(same(4608, 4608, 1536),
+          "wide layer-major pass + context ring: sub-pass 0 none, 1 its last 832 rows, 2 all 1536, as the backend");
+    check(same(2048, 2048, 0), "a pass within the context ring: every row, as the backend");
+  }
+
   // No window, or no bound geometry: every row of every sub-pass, as before.
   const auto untrimmed = [&](const ResourceManifest& m) {
     const TapView v = view(m);

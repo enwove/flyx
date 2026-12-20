@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
+#include "backends/cuda/runtime/paged/granule_runs.h"
 #include "backends/cuda/runtime/paged/phase_switch.h"
 #include "backends/cuda/runtime/paged/plan_translate.h"
 #include "backends/cuda/runtime/paged/span_overlap.h"
@@ -32,6 +33,18 @@ std::mutex& vmm_cost_cache_mu() {
 std::unordered_map<int, flyx_res_vmm_cost>& vmm_cost_cache() {
   static std::unordered_map<int, flyx_res_vmm_cost> cache;
   return cache;
+}
+
+// Object `tid`'s holds become `pieces`, in the fixed holds and the resident set alike.
+void replace_object_holds(std::vector<StepPiece>& fixed, std::vector<StepPiece>& resident, int tid,
+                          const std::vector<StepPiece>& pieces) {
+  auto of_tid = [tid](const StepPiece& p) { return p.object == tid; };
+  fixed.erase(std::remove_if(fixed.begin(), fixed.end(), of_tid), fixed.end());
+  resident.erase(std::remove_if(resident.begin(), resident.end(), of_tid), resident.end());
+  for (const StepPiece& p : pieces) {
+    fixed.push_back(p);
+    resident.push_back(p);
+  }
 }
 
 }  // namespace
@@ -446,25 +459,11 @@ bool PagedRuntime::grow_resident_span(int tid, size_t offset, size_t bytes) {
 
   // Collect granules already held by fixed_resident_holds_ for this object.
   std::vector<uint8_t> held(std::max(g1, rec.va_bytes / gran + 1), 0);
-  for (const auto& sp : fixed_resident_holds_) {
-    if (sp.object != tid || sp.bytes == 0) continue;
-    const size_t s0 = sp.offset / gran;
-    const size_t s1 = (sp.offset + sp.bytes + gran - 1) / gran;
-    for (size_t g = s0; g < s1 && g < held.size(); ++g) held[g] = 1;
-  }
+  for (const auto& sp : fixed_resident_holds_)
+    if (sp.object == tid && sp.bytes != 0) mark_granules(held, sp.offset, sp.bytes, gran);
   std::vector<std::pair<size_t, size_t>> missing_runs;
-  size_t g = g0;
-  while (g < g1) {
-    if (held[g]) {
-      ++g;
-      continue;
-    }
-    const size_t r0 = g;
-    while (g < g1 && !held[g]) ++g;
-    const size_t lo = r0 * gran;
-    const size_t hi = std::min(g * gran, rec.va_bytes);
-    if (hi > lo) missing_runs.emplace_back(lo, hi - lo);
-  }
+  for_each_granule_run(g0, g1, gran, rec.va_bytes, [&](size_t g) { return !held[g]; },
+                       [&](size_t lo, size_t len) { missing_runs.emplace_back(lo, len); });
   if (missing_runs.empty()) return false;
 
   std::vector<std::pair<size_t, size_t>> acquired;
@@ -485,29 +484,9 @@ bool PagedRuntime::grow_resident_span(int tid, size_t offset, size_t bytes) {
 
   for (size_t gg = g0; gg < g1 && gg < held.size(); ++gg) held[gg] = 1;
   std::vector<StepPiece> merged;
-  for (size_t idx = 0; idx < held.size();) {
-    if (!held[idx]) {
-      ++idx;
-      continue;
-    }
-    const size_t r0 = idx;
-    while (idx < held.size() && held[idx]) ++idx;
-    const size_t lo = r0 * gran;
-    const size_t hi = std::min(idx * gran, rec.va_bytes);
-    if (hi > lo) merged.push_back({tid, 0, hi - lo, lo});
-  }
-  fixed_resident_holds_.erase(
-      std::remove_if(fixed_resident_holds_.begin(), fixed_resident_holds_.end(),
-                     [tid](const StepPiece& p) { return p.object == tid; }),
-      fixed_resident_holds_.end());
-  resident_holds_.erase(
-      std::remove_if(resident_holds_.begin(), resident_holds_.end(),
-                     [tid](const StepPiece& p) { return p.object == tid; }),
-      resident_holds_.end());
-  for (const StepPiece& p : merged) {
-    fixed_resident_holds_.push_back(p);
-    resident_holds_.push_back(p);
-  }
+  for_each_granule_run(0, held.size(), gran, rec.va_bytes, [&](size_t g) { return held[g] != 0; },
+                       [&](size_t lo, size_t len) { merged.push_back({tid, 0, len, lo}); });
+  replace_object_holds(fixed_resident_holds_, resident_holds_, tid, merged);
   rebuild_resident_bytes_index();
   note_backing_change();
   return true;
@@ -522,35 +501,14 @@ bool PagedRuntime::trim_resident_object_spans(int tid, const std::vector<std::pa
   const size_t n_gran = (rec.va_bytes + gran - 1) / gran;
   std::vector<uint8_t> old_g(n_gran, 0), keep_g(n_gran, 0);
   bool any_old = false;
-  for (const auto& sp : fixed_resident_holds_) {
-    if (sp.object != tid || sp.bytes == 0) continue;
-    const size_t s0 = sp.offset / gran;
-    const size_t s1 = std::min(n_gran, (sp.offset + sp.bytes + gran - 1) / gran);
-    for (size_t g = s0; g < s1; ++g) {
-      old_g[g] = 1;
-      any_old = true;
-    }
-  }
+  for (const auto& sp : fixed_resident_holds_)
+    if (sp.object == tid && sp.bytes != 0) any_old |= mark_granules(old_g, sp.offset, sp.bytes, gran);
   if (!any_old) return false;
-  for (const auto& [lo, len] : keep_spans) {
-    if (len == 0 || lo >= rec.va_bytes) continue;
-    const size_t hi = std::min(lo + len, rec.va_bytes);
-    const size_t s0 = lo / gran;
-    const size_t s1 = std::min(n_gran, (hi + gran - 1) / gran);
-    for (size_t g = s0; g < s1; ++g) keep_g[g] = 1;
-  }
+  for (const auto& [lo, len] : keep_spans)
+    if (len != 0 && lo < rec.va_bytes) mark_granules(keep_g, lo, std::min(lo + len, rec.va_bytes) - lo, gran);
   std::vector<std::pair<size_t, size_t>> release_runs;
-  for (size_t g = 0; g < n_gran;) {
-    if (!(old_g[g] && !keep_g[g])) {
-      ++g;
-      continue;
-    }
-    const size_t r0 = g;
-    while (g < n_gran && old_g[g] && !keep_g[g]) ++g;
-    const size_t lo = r0 * gran;
-    const size_t hi = std::min(g * gran, rec.va_bytes);
-    if (hi > lo) release_runs.emplace_back(lo, hi - lo);
-  }
+  for_each_granule_run(0, n_gran, gran, rec.va_bytes, [&](size_t g) { return old_g[g] && !keep_g[g]; },
+                       [&](size_t lo, size_t len) { release_runs.emplace_back(lo, len); });
   if (release_runs.empty()) return false;
   note_backing_change();
   for (const auto& [lo, len] : release_runs) {
@@ -558,29 +516,9 @@ bool PagedRuntime::trim_resident_object_spans(int tid, const std::vector<std::pa
   }
   runtime_populated_.erase(tid);
   std::vector<StepPiece> kept;
-  for (size_t g = 0; g < n_gran;) {
-    if (!(old_g[g] && keep_g[g])) {
-      ++g;
-      continue;
-    }
-    const size_t r0 = g;
-    while (g < n_gran && old_g[g] && keep_g[g]) ++g;
-    const size_t lo = r0 * gran;
-    const size_t hi = std::min(g * gran, rec.va_bytes);
-    if (hi > lo) kept.push_back({tid, 0, hi - lo, lo});
-  }
-  fixed_resident_holds_.erase(
-      std::remove_if(fixed_resident_holds_.begin(), fixed_resident_holds_.end(),
-                     [tid](const StepPiece& p) { return p.object == tid; }),
-      fixed_resident_holds_.end());
-  resident_holds_.erase(
-      std::remove_if(resident_holds_.begin(), resident_holds_.end(),
-                     [tid](const StepPiece& p) { return p.object == tid; }),
-      resident_holds_.end());
-  for (const StepPiece& p : kept) {
-    fixed_resident_holds_.push_back(p);
-    resident_holds_.push_back(p);
-  }
+  for_each_granule_run(0, n_gran, gran, rec.va_bytes, [&](size_t g) { return old_g[g] && keep_g[g]; },
+                       [&](size_t lo, size_t len) { kept.push_back({tid, 0, len, lo}); });
+  replace_object_holds(fixed_resident_holds_, resident_holds_, tid, kept);
   rebuild_resident_bytes_index();
   if (rec.kind == ObjectClass::kv_draft) {
     kv_draft_epoch_[tid] = next_kv_draft_epoch_++;

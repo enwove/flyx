@@ -69,15 +69,10 @@ struct ExpertLayer {
   bool biased = false;
   PagedGroupLayout layout;
   std::vector<ExpertGroupEntry> groups;
-  static constexpr int kDevBasesSlots = 8;  // pinned host ring for zero-stall async dev_bases updates on compute stream
   const uint8_t** dev_bases = nullptr;   // device [n_groups]
   const uint8_t** dev_hosts = nullptr;   // device [n_groups]
   uint8_t* dev_resident = nullptr;       // device [n_experts]
   uint8_t* dev_cpu_ok = nullptr;         // device [n_experts] 0/1: off-GPU & CPU-readable pinned host slab
-  const uint8_t** host_bases_ring = nullptr;       // cudaHostAlloc [kDevBasesSlots * n_groups]
-  cudaEvent_t base_slot_done[kDevBasesSlots] = {}; // compute-stream completion fence per ring slot
-  uint8_t base_slot_pending[kDevBasesSlots] = {};
-  int next_base_slot = 0;
   std::vector<const uint8_t*> baseline_bases;  // fixed-VA / host_read baseline set by bind_paged_weights
   std::vector<const uint8_t*> last_bases;
   std::vector<const uint8_t*> last_hosts;
@@ -104,8 +99,6 @@ struct ExpertLayer {
         dev_hosts(std::exchange(o.dev_hosts, nullptr)),
         dev_resident(std::exchange(o.dev_resident, nullptr)),
         dev_cpu_ok(std::exchange(o.dev_cpu_ok, nullptr)),
-        host_bases_ring(std::exchange(o.host_bases_ring, nullptr)),
-        next_base_slot(std::exchange(o.next_base_slot, 0)),
         baseline_bases(std::move(o.baseline_bases)),
         last_bases(std::move(o.last_bases)),
         last_hosts(std::move(o.last_hosts)),
@@ -113,17 +106,8 @@ struct ExpertLayer {
         last_cpu_ok(std::move(o.last_cpu_ok)),
         route_histogram(std::exchange(o.route_histogram, nullptr)),
         prior_scores(std::move(o.prior_scores)),
-        resident_experts(o.resident_experts) {
-    for (int s = 0; s < kDevBasesSlots; ++s) {
-      base_slot_done[s] = std::exchange(o.base_slot_done[s], nullptr);
-      base_slot_pending[s] = std::exchange(o.base_slot_pending[s], 0);
-    }
-  }
+        resident_experts(o.resident_experts) {}
   ~ExpertLayer() {
-    for (int s = 0; s < kDevBasesSlots; ++s) {
-      if (base_slot_done[s]) cudaEventDestroy(base_slot_done[s]);
-    }
-    if (host_bases_ring) cudaFreeHost(host_bases_ring);
     if (dev_bases) cudaFree(dev_bases);
     if (dev_hosts) cudaFree(dev_hosts);
     if (dev_resident) cudaFree(dev_resident);
@@ -254,10 +238,8 @@ struct DecodeDenseRing {
 struct PagedWeightsState {
   bool migrated = false;
   bool from_test = false;
-  bool from_skeleton = false;
   int device = 0;
   size_t host_granule = 0;
-  size_t n_weight_layers = 0;
   // No copy stream of its own: every load, bind and table copy goes through the paged runtime's TransferLanes (set by
   // materialize_from_disk and the test install; the runtime outlives this state).  ~PagedWeightsState drains them
   // before the tables they write go.

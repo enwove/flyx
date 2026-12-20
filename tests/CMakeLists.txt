@@ -273,6 +273,7 @@ flyx_add_unit_test(inkling2_manifest_test models/inkling2_manifest_test.cpp)
 flyx_add_unit_test(decoder_tree_test models/common/decoder_tree_test.cpp)
 flyx_add_unit_test(model_tree_test models/model_tree_test.cpp)
 flyx_add_unit_test(step_position_test models/common/step_position_test.cpp)
+flyx_add_unit_test(shared_blocks_test models/common/shared_blocks_test.cpp)
 flyx_add_unit_test(cold_layer_caps_test core/plan/cold_layer_caps_test.cpp)
 flyx_add_unit_test(tied_head_decode_test core/plan/tied_head_decode_test.cpp)
 flyx_add_unit_test(decode_cadence_test core/exec/decode_cadence_test.cpp)
@@ -746,6 +747,8 @@ add_test(NAME inkling2_manifest COMMAND inkling2_manifest_test)
 add_test(NAME decoder_tree COMMAND decoder_tree_test)
 add_test(NAME model_tree COMMAND model_tree_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME step_position COMMAND step_position_test)
+# What architectures share to build their descriptions, on tables made in the test (no file).
+add_test(NAME shared_blocks COMMAND shared_blocks_test)
 add_test(NAME cold_layer_caps COMMAND cold_layer_caps_test)
 # A tied head's whole-table read keeps the embedding's table on the card in the decode layout (pure CPU).
 add_test(NAME tied_head_decode COMMAND tied_head_decode_test)
@@ -1296,7 +1299,9 @@ if(TARGET flyx-cuda)
   flyx_add_golden_test(golden_cuda_llama ARGS cuda llama)
   flyx_add_golden_test(golden_cuda_llama_unfused ARGS cuda llama ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_llama_rows_mma ARGS cuda llama ENV FLYX_BACKEND_OPTIONS=rows_attention_from=0)
-  # The tiny Llama's NVFP4 copy, held to its own plain decoding: tree rounds past 16 rows on gemm_fp4_rows.
+  # The tiny Llama's NVFP4 copy, held to its own plain decoding: tree rounds past 16 rows on gemm_fp4_rows. On sm_120a
+  # its passes of more than 16 rows take NVFP4 inputs by default (rounds bf16 ones), so a prompt in one such pass is
+  # held to that decoding with bf16 inputs (--activations bf16).
   flyx_add_golden_test(golden_cuda_llama_nvfp4 ARGS cuda llama_nvfp4)
   flyx_add_golden_test(golden_cuda_llama_nvfp4_unfused ARGS cuda llama_nvfp4 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   # A V-LoRA (the target's own adapters, ABI 43) on every pass: against transformers with it merged, with the generic

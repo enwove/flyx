@@ -173,16 +173,9 @@ int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, cons
     return blk;
   }
   if (kind == Drafter::kMtp) {
-    if (!mtp || (!mtp->build_layer && !mtp->build_blocks) || !mtp->tensor_name)
+    if (!mtp || !mtp->build_blocks || !mtp->tensor_name)
       throw std::runtime_error("MTP drafter is not supported by this model architecture");
-    MtpLayerBlocks lb{};
-    if (mtp->build_blocks) {
-      lb = mtp->build_blocks(mtp_companion_);
-    } else {
-      const auto [attn_blk, mlp_blk] = mtp->build_layer(mtp_companion_);
-      lb.attn = attn_blk;
-      lb.mlp = mlp_blk;
-    }
+    const MtpLayerBlocks lb = mtp->build_blocks(mtp_companion_);
     const int streams = mtp->has_hc ? mtp->streams : 1;
     const int ring_width = streams * target.hidden;
     flyx_block b{};

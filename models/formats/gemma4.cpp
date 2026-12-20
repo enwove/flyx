@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 
+#include "models/formats/buffered_parser.h"
 #include "models/formats/parse_util.h"
 
 namespace flyx::models::formats {
@@ -130,23 +131,10 @@ struct ValueReader {
   }
 };
 
-class Gemma4Parser final : public interfaces::OutputParser {
+class Gemma4Parser final : public BufferedParser {
  public:
   Gemma4Parser(bool in_reasoning, const std::vector<ojson>* tools)
       : tools_(tools && !tools->empty()), mode_(in_reasoning ? kThought : kText) {}
-
-  std::vector<OutputEvent> feed(std::string_view text) override {
-    std::vector<OutputEvent> ev;
-    buf_.append(text);
-    run(&ev, false);
-    return ev;
-  }
-  std::vector<OutputEvent> finish() override {
-    std::vector<OutputEvent> ev;
-    run(&ev, true);
-    return ev;
-  }
-  int tool_calls() const override { return n_calls_; }
 
  private:
   enum Mode { kText, kLabel, kThought, kCall };
@@ -202,7 +190,7 @@ class Gemma4Parser final : public interfaces::OutputParser {
     call_.clear();
   }
 
-  void run(std::vector<OutputEvent>* ev, bool final) {
+  void run(std::vector<OutputEvent>* ev, bool final) override {
     for (;;) {
       if (mode_ == kLabel) {  // a channel's name up to its newline ("thought"), or none before a mark
         const size_t nl = buf_.find('\n'), lt = buf_.find('<');
@@ -258,9 +246,8 @@ class Gemma4Parser final : public interfaces::OutputParser {
 
   bool tools_;
   Mode mode_;
-  std::string buf_, nl_, call_;
+  std::string nl_, call_;
   bool text_started_ = false;
-  int n_calls_ = 0;
 };
 
 }  // namespace

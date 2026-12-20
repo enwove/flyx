@@ -161,9 +161,32 @@ int main() {
         if (e.kind == OutputEvent::kToolCallDelta) streamed += e.text;
         if (e.kind == OutputEvent::kToolCall) final_args = e.call.arguments;
       }
-    check(streamed.find("null") == std::string::npos && final_args == ojson::object(),
-          "hermes: truncated array trailing comma does not fabricate null element");
+    // The comma is held back (never streamed), so the deltas close as the call's arguments do.
+    check(streamed.find("null") == std::string::npos && final_args == ojson::parse(R"({"files": ["a.py"]})") &&
+              ojson::parse(streamed, nullptr, false) == final_args,
+          "hermes: truncated array trailing comma does not fabricate null element: " + streamed);
   }
+  // A reply that ends (token limit) or goes wrong inside streamed arguments: what was streamed, with what finish()
+  // adds, is valid JSON and is the call's arguments (run() checks the deltas against them at every chunk size).
+  expect("hermes: arguments cut after a comma", json, false,
+         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\", ",
+         "[call get_weather {\"location\":\"Paris\"}]");
+  expect("hermes: arguments cut inside a literal", json, false,
+         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\", \"detail\": tr",
+         "[call get_weather {\"location\":\"Paris\",\"detail\":true}]");
+  expect("hermes: arguments cut inside a number", json, false,
+         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"days\": -",
+         "[call get_weather {\"days\":0}]");
+  expect("hermes: arguments cut inside a \\u escape and a surrogate pair", json, false,
+         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"\\u00e9\\ud83d",
+         "[call get_weather {\"location\":\"é\U0001F400\"}]");
+  expect("hermes: arguments cut inside a UTF-8 character", json, false,
+         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Rome \xe6\x97",
+         "[call get_weather {\"location\":\"Rome \"}]");
+  expect("hermes: malformed arguments end at the first byte no JSON continues", json, false,
+         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\" \"days\": 3}}\n</tool_call>"
+         "\nDone.",
+         "[call get_weather {\"location\":\"Paris\"}][text Done.]");
   expect("hermes: malformed arguments object stays text", json, false,
          "Oops: <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {bad}}\n</tool_call> ok",
          "[text Oops: <tool_call>\n{\"name\": \"get_weather\", \"arguments\": {bad}}\n</tool_call> ok]");

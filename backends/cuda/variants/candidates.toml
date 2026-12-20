@@ -286,6 +286,92 @@ cw = 4
 stages = 4
 split = 1
 
+# Two or four MMA tiles of 16 weight rows a consumer warp (bn / cw = 32 or 64), every tile against one read of the rows
+# from shared memory a span: (128, 4, 3) on the wide tile, (256, 8, 2) and (256, 4, 2) on tiles of 256 rows (whole
+# tiles, so only the widest shapes, such as gate|up and the head, give every SM one).  The same bits as one tile a
+# warp and the plain kernel of the partition.  Not measured yet, so no table and no rule of [defaults] names one.
+[[nvfp4_skinny]]
+span = 128
+chunks = 4
+nt = 1
+warps = 4
+unroll = 4
+bn = 128
+cw = 4
+stages = 3
+[[nvfp4_skinny]]
+span = 128
+chunks = 8
+nt = 1
+warps = 8
+unroll = 4
+bn = 128
+cw = 4
+stages = 3
+[[nvfp4_skinny]]
+span = 128
+chunks = 16
+nt = 1
+warps = 16
+unroll = 2
+bn = 128
+cw = 4
+stages = 3
+[[nvfp4_skinny]]
+span = 128
+chunks = 4
+nt = 1
+warps = 4
+unroll = 4
+bn = 256
+cw = 8
+stages = 2
+[[nvfp4_skinny]]
+span = 128
+chunks = 8
+nt = 1
+warps = 8
+unroll = 4
+bn = 256
+cw = 8
+stages = 2
+[[nvfp4_skinny]]
+span = 128
+chunks = 16
+nt = 1
+warps = 16
+unroll = 2
+bn = 256
+cw = 8
+stages = 2
+[[nvfp4_skinny]]
+span = 128
+chunks = 4
+nt = 1
+warps = 4
+unroll = 4
+bn = 256
+cw = 4
+stages = 2
+[[nvfp4_skinny]]
+span = 128
+chunks = 8
+nt = 1
+warps = 8
+unroll = 4
+bn = 256
+cw = 4
+stages = 2
+[[nvfp4_skinny]]
+span = 128
+chunks = 16
+nt = 1
+warps = 16
+unroll = 2
+bn = 256
+cw = 4
+stages = 2
+
 # GGML block weights (GGUF files), 1..16 rows: nt tiles of 8 columns a warp; nw warps on neighbouring columns
 # share a window of activations; kw such groups of warps each take a run of K on the same columns.  Every one
 # gives the same bits.

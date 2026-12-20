@@ -219,11 +219,15 @@ BF16_BOX = {"n_min": 0, "n_max": INF, "k_min": 0, "k_max": INF}
 MT_KEYS = ("nt", "chunks", "unroll", "parts")
 FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll", "bn", "cw", "stages", "split")
 # An NVFP4 configuration's wide-tile TMA kernel (gemm_decode_nvfp4_tma.cu, sm_120a): weight rows a block (bn, 0: none),
-# consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; split 1: blocks
-# share tiles' chunks through the round scratch.  Left out: none (the plain kernel).  The plain kernel's nt, warps
-# and unroll serve where the TMA kernel cannot run (other GPUs, K % 256 != 0): the same bits either way.
+# consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; bn / cw weight rows
+# a consumer warp (1, 2 or 4 MMA tiles of 16 that share its reads of the rows; the same bits); split 1: blocks share
+# tiles' chunks through the round scratch.  Left out: none (the plain kernel).  The plain kernel's nt, warps and
+# unroll serve where the TMA kernel cannot run (other GPUs, K % 256 != 0): the same bits either way.
 FP4_DEFAULTS = {"bn": 0, "cw": 0, "stages": 0, "split": 0}
-FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4)}
+# The bits of a family's kReach* mask where it is not 32 (unsigned): the NVFP4 configurations' (kReachFp4Skinny,
+# unsigned long long), whose TMA tiles over three K partitions outgrew 32.
+REACH_BITS = {"fp4": 64}
+FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4), (128, 4, 3), (256, 8, 2), (256, 4, 2)}
 BLOCKS_KEYS = ("nt", "nw", "kw")
 Q8_KEYS = ("bn", "qk", "bm")
 ROUND_KEYS = ("rows", "columns", "ahead", "warps", "staged", "parts")
@@ -358,8 +362,9 @@ class Compiled:
                              f"with units 1 or 2, each configuration once; got {self.moe}")
         for fam, items in (("bf16", self.bf16), ("fp4", self.fp4), ("blocks", self.blocks),
                            ("blocks_q8", self.q8), ("rounds", self.rounds), ("moe_dp4a", self.moe)):
-            if len(items) >= 32:
-                raise SystemExit(f"{where}: {fam}: {len(items)} candidates exceeds 32-bit reachability mask")
+            bits = REACH_BITS.get(fam, 32)
+            if len(items) >= bits:
+                raise SystemExit(f"{where}: {fam}: {len(items)} candidates exceeds {bits}-bit reachability mask")
 
 
 def skinny_l1_of(r: dict, where: str) -> int:
@@ -1471,9 +1476,11 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append(f"inline constexpr unsigned kReachBlocksSkinny[{n_buckets}] = {{" +
                ", ".join(f"{v:#x}u" for v in reach["blocks_skinny"]) + "};")
     out.append("inline constexpr unsigned kReachBf16Mt[7] = {" + ", ".join(f"{v:#x}u" for v in reach["mt"]) + "};")
-    for name, key_name in (("kReachBf16Skinny", "bf16"), ("kReachFp4Skinny", "fp4")):
-        out.append(f"inline constexpr unsigned {name}[{n_buckets}][2] = {{" +
-                   ", ".join(f"{{{lo:#x}u, {hi:#x}u}}" for lo, hi in reach[key_name]) + "};")
+    # The NVFP4 configurations' mask holds 64 (REACH_BITS), the others' 32.
+    for name, key_name, ctype, suffix in (("kReachBf16Skinny", "bf16", "unsigned", "u"),
+                                          ("kReachFp4Skinny", "fp4", "unsigned long long", "ull")):
+        out.append(f"inline constexpr {ctype} {name}[{n_buckets}][2] = {{" +
+                   ", ".join(f"{{{lo:#x}{suffix}, {hi:#x}{suffix}}}" for lo, hi in reach[key_name]) + "};")
     out.append("}  // namespace flyx::cuda::tables")
     return "\n".join(out) + "\n"
 

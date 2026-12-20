@@ -7,11 +7,9 @@
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <xmmintrin.h>
-#endif
 
 #include "core/modelfile/modelfile.h"
+#include "core/prefetch.h"
 #include "core/resources/core_ledger.h"
 #include "core/tokenizer/utf8.h"
 #include "utf8proc.h"
@@ -352,26 +350,6 @@ uint32_t rd32(const char* p) {
   return v;
 }
 
-inline void prefetch_read(const void* p) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(p, 0, 1);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
-#else
-  (void)p;
-#endif
-}
-
-inline void prefetch_write(const void* p) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(p, 1, 1);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
-#else
-  (void)p;
-#endif
-}
-
 inline size_t merge_hash(uint64_t x) noexcept {
   x ^= x >> 33;
   x *= 0xff51afd7ed558ccdULL;
@@ -445,24 +423,37 @@ inline size_t utf8_char_len(std::string_view s, size_t pos) noexcept {
   return len;
 }
 
-// SentencePiece's normalizer (Gemma 4's), the gemma4 pre-tokenizer's first step: each space written U+2581.
-std::string spaces_as_metaspace(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + s.size() / 4);
+// SentencePiece's normalizer (Gemma 4's), the gemma4 pre-tokenizer's first step: each space written U+2581, into
+// `out` (its buffer kept from one segment to the next).
+void spaces_as_metaspace(std::string_view s, std::string* out) {
+  out->clear();
+  out->reserve(s.size() + s.size() / 4);
   const char* p = s.data();
   const char* const end = p + s.size();
   while (p < end) {
     const void* sp = std::memchr(p, ' ', static_cast<size_t>(end - p));
     if (!sp) {
-      out.append(p, static_cast<size_t>(end - p));
+      out->append(p, static_cast<size_t>(end - p));
       break;
     }
     const auto* q = static_cast<const char*>(sp);
-    out.append(p, static_cast<size_t>(q - p));
-    out.append("\xE2\x96\x81", 3);
+    out->append(p, static_cast<size_t>(q - p));
+    out->append("\xE2\x96\x81", 3);
     p = q + 1;
   }
-  return out;
+}
+
+// NFC of a text that holds something NFC would change (a non-inert scalar or invalid UTF-8): utf8proc's, or the text
+// as it is where utf8proc refuses it (invalid UTF-8).
+std::string nfc_compose(std::string_view text) {
+  utf8proc_uint8_t* out = nullptr;
+  const utf8proc_ssize_t len = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(text.data()),
+                                            static_cast<utf8proc_ssize_t>(text.size()), &out,
+                                            static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE));
+  if (len < 0 || !out) return std::string(text);  // invalid UTF-8: leave as is
+  std::string r(reinterpret_cast<char*>(out), static_cast<size_t>(len));
+  free(out);
+  return r;
 }
 
 }  // namespace
@@ -490,15 +481,7 @@ std::string Tokenizer::nfc(std::string_view text) {
     }
     i += step;
   }
-  if (inert) return std::string(text);
-  utf8proc_uint8_t* out = nullptr;
-  const utf8proc_ssize_t len = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(text.data()),
-                                            static_cast<utf8proc_ssize_t>(text.size()), &out,
-                                            static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE));
-  if (len < 0 || !out) return std::string(text);  // invalid UTF-8: leave as is
-  std::string r(reinterpret_cast<char*>(out), static_cast<size_t>(len));
-  free(out);
-  return r;
+  return inert ? std::string(text) : nfc_compose(text);
 }
 
 std::vector<std::string> Tokenizer::pretokenize(std::string_view s, Pretokenizer kind) {
@@ -550,6 +533,8 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   added_bucket_off_.fill(0);
   added_has_first_.fill(0);
   added_single_first_ = -1;
+  for (auto& second : added_second_) second.fill(0);
+  added_one_byte_.fill(0);
   piece_cache_slots_.clear();
   piece_cache_mask_ = 0;
   piece_cache_count_ = 0;
@@ -630,9 +615,15 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   std::array<uint32_t, 256> bucket_cursor{};
   for (size_t b = 0; b < 256; ++b) bucket_cursor[b] = added_bucket_off_[b];
   for (uint32_t idx = 0; idx < static_cast<uint32_t>(added_.size()); ++idx) {
-    if (!added_[idx].content.empty()) {
-      const uint8_t b0 = static_cast<uint8_t>(added_[idx].content[0]);
-      added_by_first_[bucket_cursor[b0]++] = idx;
+    const std::string& c = added_[idx].content;
+    if (c.empty()) continue;
+    const uint8_t b0 = static_cast<uint8_t>(c[0]);
+    added_by_first_[bucket_cursor[b0]++] = idx;
+    if (c.size() == 1) {
+      added_one_byte_[b0] = 1;
+    } else {
+      const uint8_t b1 = static_cast<uint8_t>(c[1]);
+      added_second_[b0][b1 >> 6] |= uint64_t(1) << (b1 & 63);
     }
   }
   std::vector<int32_t> indexed_ids;
@@ -808,9 +799,8 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
 }
 
 std::vector<int32_t> Tokenizer::encode_prompt(std::string_view text) const {
-  std::vector<int32_t> ids = prefix_;
-  const auto rest = encode(text);
-  ids.insert(ids.end(), rest.begin(), rest.end());
+  std::vector<int32_t> ids = encode(text);
+  ids.insert(ids.begin(), prefix_.begin(), prefix_.end());
   return ids;
 }
 
@@ -827,15 +817,6 @@ std::string_view Tokenizer::token_bytes(int32_t id) const noexcept {
   return b > a ? std::string_view(token_data_.data() + a, b - a) : std::string_view{};
 }
 
-// BPE on one piece: of the pairs side by side that have a merge, the one of lowest rank first, the leftmost of
-// several, one merge at a time, until none has one.
-//
-// A word takes a pass over its symbols per merge: nothing to set up, and a word is a few symbols.  A pass per merge
-// is n * n steps on a piece of n bytes, though, and a piece is as long as its letters run without a space (a
-// megabyte of them would hold the thread that tokenizes for minutes).  So a longer piece keeps its pairs in a heap by
-// (rank, place) and its symbols in a list, and a merge costs the two pairs it makes: n log n.  An entry whose two
-// symbols are no longer the ones it was made for is a pair an earlier merge took apart: dropped when it comes up.
-// Both give the same tokens (tests/core/tokenizer/merge_test.cpp); the heap is ahead from some 16 symbols on.
 std::string_view Tokenizer::token_lookup_key(int32_t id) const noexcept {
   const std::string_view text = token_bytes(id);
   return (symbols_by_text_ && text == " ") ? std::string_view("\xE2\x96\x81", 3) : text;
@@ -945,7 +926,16 @@ void Tokenizer::insert_cached_piece(std::string_view key, uint32_t hash, const i
   }
 }
 
-void Tokenizer::merge(std::vector<int32_t>* sym, MergeScratch* scratch) const {
+// BPE on one piece: of the pairs side by side that have a merge, the one of lowest rank first, the leftmost of
+// several, one merge at a time, until none has one.
+//
+// A word takes a pass over its symbols per merge: nothing to set up, and a word is a few symbols.  A pass per merge
+// is n * n steps on a piece of n bytes, though, and a piece is as long as its letters run without a space (a
+// megabyte of them would hold the thread that tokenizes for minutes).  So a longer piece keeps its pairs in a heap by
+// (rank, place) and its symbols in a list, and a merge costs the two pairs it makes: n log n.  An entry whose two
+// symbols are no longer the ones it was made for is a pair an earlier merge took apart: dropped when it comes up.
+// Both give the same tokens (tests/core/tokenizer/merge_test.cpp); the heap is ahead from some 16 symbols on.
+void Tokenizer::merge(std::vector<int32_t>* sym, MergeScratch& sc) const {
   const int32_t n = static_cast<int32_t>(sym->size());
   if (n < 2 || merges_mask_ == 0) return;
   constexpr int32_t kPassPerMerge = 32;
@@ -987,8 +977,6 @@ void Tokenizer::merge(std::vector<int32_t>* sym, MergeScratch* scratch) const {
     sym->resize(static_cast<size_t>(len));
     return;
   }
-  MergeScratch local_scratch;
-  MergeScratch& sc = scratch ? *scratch : local_scratch;
   std::vector<int32_t>& s = *sym;
   constexpr int32_t kGone = -1;  // a symbol merged into the one on its left; no token has this id
   sc.next.resize(static_cast<size_t>(n));
@@ -1098,7 +1086,7 @@ void Tokenizer::character_symbols(std::string_view piece, std::vector<int32_t>* 
   }
 }
 
-void Tokenizer::encode_uncached(std::string_view piece, std::vector<int32_t>* sym, MergeScratch* merge_scratch) const {
+void Tokenizer::encode_uncached(std::string_view piece, std::vector<int32_t>* sym, MergeScratch& merge_scratch) const {
   sym->clear();
   if (symbols_by_text_) {
     sym->reserve(piece.size());
@@ -1262,7 +1250,7 @@ void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::
   MergeScratch merge_scratch;
   resolved_vals.reserve(resolved_vals.size() + unique_misses.size() * 2);
   for (UniqueMiss& um : unique_misses) {
-    encode_uncached(um.piece, &scratch, &merge_scratch);
+    encode_uncached(um.piece, &scratch, merge_scratch);
     um.val_off = static_cast<uint32_t>(resolved_vals.size());
     um.val_len = static_cast<uint32_t>(scratch.size());
     resolved_vals.insert(resolved_vals.end(), scratch.begin(), scratch.end());
@@ -1307,6 +1295,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
   std::vector<int32_t> cp_buf;
   std::vector<uint8_t> cls_buf;
   std::vector<size_t> off_buf;
+  std::string norm_buf;  // a segment normalized (Gemma 4's spaces, NFC), kept from one segment to the next
   size_t seg = 0, i = 0, li = 0;
   auto flush = [&](size_t end) {
     if (end <= seg) return;
@@ -1314,7 +1303,7 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
     pieces.clear();
     if (pieces.capacity() < raw.size() / 4 + 8) pieces.reserve(raw.size() / 4 + 8);
     if (pretokenizer_ == Pretokenizer::kGemma4) {  // its spaces U+2581 first (the gemma4 pre-tokenizer's)
-      const std::string norm_buf = spaces_as_metaspace(raw);
+      spaces_as_metaspace(raw, &norm_buf);
       pretokenize_spans(norm_buf, pretokenizer_, /*ascii_known=*/false,
                         [&](std::string_view piece) { pieces.push_back(piece); });
       encode_pieces(pieces, &out);
@@ -1338,7 +1327,8 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
       encode_pieces(pieces, &out);
       return;
     }
-    const std::string norm_buf = nfc(raw);
+    // Not NFC-inert (decode_and_classify_utf8 checked it as nfc() would): straight to utf8proc.
+    norm_buf = nfc_compose(raw);
     decode_and_classify_utf8(norm_buf, &cp_buf, &cls_buf, &off_buf);
     pretokenize_kind(
         norm_buf, cp_buf.size(), pretokenizer_, [&](size_t k) { return cp_buf[k]; },
@@ -1369,6 +1359,15 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
     }
     const Added* hit = nullptr;
     const uint8_t b0 = static_cast<uint8_t>(text[i]);
+    // A match needs a one-byte token b0, or a longer one whose second byte is text[i + 1]: where neither is, the
+    // bucket would compare nothing equal (and written_by_template's cursor only follows the positions it is asked).
+    if (!added_one_byte_[b0]) {
+      const auto b1 = i + 1 < text.size() ? static_cast<uint8_t>(text[i + 1]) : uint8_t{0};
+      if (i + 1 == text.size() || ((added_second_[b0][b1 >> 6] >> (b1 & 63)) & 1) == 0) {
+        ++i;
+        continue;
+      }
+    }
     const uint32_t begin = added_bucket_off_[b0], end = added_bucket_off_[b0 + 1];
     for (uint32_t bi = begin; bi < end; ++bi) {  // longest first within this starting byte
       const Added& a = added_[added_by_first_[bi]];

@@ -4,6 +4,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/flat_key_set.h"
+#include "backends/cuda/runtime/paged/granule_runs.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/paged_home.h"
 #include "backends/cuda/runtime/paged/span_overlap.h"
@@ -290,48 +291,23 @@ void PhaseSwitch::reserve_and_evict() {
     const size_t n_gran = (va_b + gran - 1) / gran;
     std::vector<uint8_t> old_g(n_gran, 0), new_g(n_gran, 0);
     auto oit = old_fixed_by_tid.find(tid);
-    if (oit != old_fixed_by_tid.end()) {
-      for (const auto& sp : oit->second) {
-        const size_t g0 = sp.offset / gran;
-        const size_t g1 = std::min(n_gran, (sp.offset + sp.bytes + gran - 1) / gran);
-        for (size_t g = g0; g < g1; ++g) old_g[g] = 1;
-      }
-    }
+    if (oit != old_fixed_by_tid.end())
+      for (const auto& sp : oit->second) mark_granules(old_g, sp.offset, sp.bytes, gran);
     auto nit = new_fixed_by_tid.find(tid);
     if (nit != new_fixed_by_tid.end()) {
       merge_granule_disjoint(tid, nit->second);
       for (const auto& sp : nit->second) {
         planned_fixed_holds_.push_back(sp);
-        const size_t g0 = sp.offset / gran;
-        const size_t g1 = std::min(n_gran, (sp.offset + sp.bytes + gran - 1) / gran);
-        for (size_t g = g0; g < g1; ++g) new_g[g] = 1;
+        mark_granules(new_g, sp.offset, sp.bytes, gran);
       }
     }
-    for (size_t g = 0; g < n_gran;) {
-      if (!(old_g[g] && !new_g[g])) {
-        ++g;
-        continue;
-      }
-      const size_t r0 = g;
-      while (g < n_gran && old_g[g] && !new_g[g]) ++g;
-      const size_t lo = r0 * gran;
-      const size_t hi = std::min(g * gran, va_b);
-      if (hi > lo) {
-        to_retire.push_back({tid, 0, hi - lo, lo});
-        retired_fixed_tids_.insert(tid);
-      }
-    }
-    for (size_t g = 0; g < n_gran;) {
-      if (!(new_g[g] && !old_g[g])) {
-        ++g;
-        continue;
-      }
-      const size_t r0 = g;
-      while (g < n_gran && new_g[g] && !old_g[g]) ++g;
-      const size_t lo = r0 * gran;
-      const size_t hi = std::min(g * gran, va_b);
-      if (hi > lo) to_acquire.push_back({tid, 0, hi - lo, lo});
-    }
+    for_each_granule_run(0, n_gran, gran, va_b, [&](size_t g) { return old_g[g] && !new_g[g]; },
+                         [&](size_t lo, size_t len) {
+                           to_retire.push_back({tid, 0, len, lo});
+                           retired_fixed_tids_.insert(tid);
+                         });
+    for_each_granule_run(0, n_gran, gran, va_b, [&](size_t g) { return new_g[g] && !old_g[g]; },
+                         [&](size_t lo, size_t len) { to_acquire.push_back({tid, 0, len, lo}); });
   }
 
   planned_resident_holds_.clear();
@@ -1636,7 +1612,6 @@ void PhaseSwitch::commit_bindings() {
   rt_.manifest_to_table_.swap(tp_.manifest_to_table);
   rt_.lists_ = std::move(tp_.lists);
   rt_.pull_ahead_ = tp_.pull_ahead;
-  rt_.peak_bytes_ = plan_.peak_bytes;
   if (tp_.simulate_pools) rt_.simulated_peak_dev_bytes_ = tp_.peak_dev_bytes;
   if (plan_.phase == 2u) {
     rt_.reserved_host_pool_bytes_ = size_t(plan_.host_peak_bytes);

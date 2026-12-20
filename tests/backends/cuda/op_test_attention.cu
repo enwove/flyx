@@ -2774,4 +2774,246 @@ void test_attention_swa() {
   swa_tree_case(64, 8, 64, 128, 256 + 77, true, true);
 }
 
+namespace {
+// Whether two outputs hold the same bits (negative zeros apart from positive ones).
+bool same_bits(const Vec& a, const Vec& b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
+}
+void expect_same_bits(const std::string& what, const Vec& got, const Vec& want) {
+  const bool same = same_bits(got, want);
+  std::printf("  %-4s %s: same bits\n", same ? "ok" : "FAIL", what.c_str());
+  if (!same) ++g_fail;
+}
+
+// A cache for the packed prefill's tests: positions [0, total) of nkv heads, random; FP8 (e4m3 codes, a scale a
+// position and head, as attn_prep writes them) or binary16, the latter flat or as a ring of `slots` slots (position p
+// at p % slots, its last `slots` positions); K and V the values the kernel reads (an FP8 code times its scale).
+struct PackedCache {
+  Vec K, V;
+  KvRef kv;
+  std::vector<void*> bufs;
+  PackedCache(int total, int nkv, int hd, bool fp8, int slots) {
+    const size_t kv_row = size_t(nkv) * hd;
+    K.resize(size_t(total) * kv_row);
+    V.resize(K.size());
+    if (fp8) {
+      std::vector<uint8_t> K8(K.size()), V8(K.size());
+      std::vector<float> Ks(size_t(total) * nkv), Vs(Ks.size());
+      for (int pos = 0; pos < total; ++pos)
+        for (int j = 0; j < nkv; ++j)
+          for (int v = 0; v < 2; ++v) {
+            const Vec x = randv(hd);
+            double amax = 1e-30;
+            for (double y : x) amax = std::max(amax, std::fabs(y));
+            const float sc = float(amax) / 448.f;
+            (v ? Vs : Ks)[size_t(pos) * nkv + j] = sc;
+            for (int d = 0; d < hd; ++d) {
+              const size_t at = (size_t(pos) * nkv + j) * hd + d;
+              const uint8_t b = __nv_cvt_float_to_fp8(float(x[d]) / sc, __NV_SATFINITE, __NV_E4M3);
+              (v ? V8 : K8)[at] = b;
+              (v ? V : K)[at] = e4m3_value(b) * sc;
+            }
+          }
+      kv = KvRef{up_plane(K8), up_plane(V8), up_plane(Ks), up_plane(Vs)};
+      bufs = {kv.k, kv.v, kv.ks, kv.vs};
+      return;
+    }
+    K = randv(K.size());
+    V = randv(V.size());
+    round_f16(K);
+    round_f16(V);
+    Vec Kc(size_t(slots) * kv_row, 0.0), Vc(Kc.size(), 0.0);
+    for (int p = std::max(0, total - slots); p < total; ++p) {
+      std::copy_n(&K[size_t(p) * kv_row], kv_row, &Kc[size_t(p % slots) * kv_row]);
+      std::copy_n(&V[size_t(p) * kv_row], kv_row, &Vc[size_t(p % slots) * kv_row]);
+    }
+    kv = KvRef{up_f16(Kc), up_f16(Vc), nullptr, nullptr};
+    if (slots < total) kv.ring = slots;
+    bufs = {kv.k, kv.v};
+  }
+  PackedCache(const PackedCache&) = delete;
+  PackedCache& operator=(const PackedCache&) = delete;
+  ~PackedCache() {
+    for (void* p : bufs) CK(cudaFree(p));
+  }
+};
+
+// GQA packing of the per-head prefill kernel (k_flash_prefill, attention_flash_prefill_cfg): two query heads of a KV
+// head a block (each key and value tile read, and an FP8 one converted, once for both) against a head a block, on
+// `rows` causal rows after `ctx` keys; window > 0: a sliding window (binary16 caches), over a ring of window + 128
+// slots where `ring`; sinks: a sink a head.  Two heads a block: within 3e-3 of float64 attention on the q and caches
+// the kernel reads, and every row the bits a head a block gives it (the same code a warp on the same tiles); passes
+// split at rows off a warp's 16 and off the 64-row blocks, each part packed or not, and windows of 64 keys with the
+// softmax state carried, give one pass's bits (numerics.md K).
+void flash_packed_case(int hd, int nh, int nkv, int rows, int ctx, bool fp8, int window, bool ring, bool sinks) {
+  seed("flash packed", hd, nh, nkv, rows, ctx, fp8 ? 1 : 0, window, ring ? 1 : 0, sinks ? 1 : 0);
+  const int G = nh / nkv, qw = nh * hd, total = ctx + rows;
+  const double scale = 1.0 / std::sqrt(double(hd));
+  const std::string tag = "hd " + std::to_string(hd) + " G " + std::to_string(G) + " (" + std::to_string(nh) +
+                          " over " + std::to_string(nkv) + ") rows " + std::to_string(rows) + " ctx " +
+                          std::to_string(ctx) + (fp8 ? " fp8" : "") +
+                          (window > 0 ? " window " + std::to_string(window) : "") + (ring ? " ring" : "") +
+                          (sinks ? " sinks" : "");
+  Vec q = randv(size_t(rows) * qw), gate = randv(size_t(rows) * qw), sink = randv(size_t(nh), 2.0);
+  for (Vec* v : {&q, &gate, &sink})
+    for (double& x : *v) x = double(float(x));
+  const PackedCache cache(total, nkv, hd, fp8, ring ? window + 128 : total);  // a ring: rows <= 128 see all their keys
+  Vec want(size_t(rows) * qw);
+  for (int r = 0; r < rows; ++r)
+    for (int h = 0; h < nh; ++h) {
+      const int qpos = ctx + r, from = window > 0 ? std::max(0, qpos + 1 - window) : 0;
+      const double* qr = &q[(size_t(r) * nh + h) * hd];
+      double* o = &want[(size_t(r) * nh + h) * hd];
+      if (sinks)
+        ops::attend_range_sink(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale,
+                               sink[size_t(h)], o);
+      else
+        ops::attend_range(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+      for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
+    }
+  float *dq = up(q), *dgate = up(gate), *dsink = sinks ? up(sink) : nullptr;
+  float *d1 = dev<float>(want.size()), *d2 = dev<float>(want.size()), *dx = dev<float>(want.size());
+  float* state = dev<float>(size_t(rows) * nh * kFlashStateFloats(hd));
+  DevParams* P = params(ctx);
+  FlashWindow fw;
+  fw.sinks = dsink;
+  fw.sliding = window;
+  fw.ring = cache.kv.ring;
+  // rows [first, first + count) of the pass with `heads` query heads a block, into out's rows
+  auto run = [&](int heads, float* out, int first, int count, const FlashWindow& w) {
+    return attention_flash_prefill_cfg(heads, dq + size_t(first) * qw, cache.kv, nh, nkv, hd, count, float(scale), P,
+                                       dgate + size_t(first) * qw, qw, out + size_t(first) * qw, qw, TL, first, w);
+  };
+  if (!run(1, d1, 0, rows, fw) || !run(2, d2, 0, rows, fw)) {
+    std::printf("  FAIL flash, two heads a block %s: refused\n", tag.c_str());
+    ++g_fail;
+  } else {
+    const Vec one = down(d1, want.size()), packed = down(d2, want.size());
+    expect("flash, two heads a block, vs float64 " + tag, packed, want, 3e-3);
+    expect_same_bits("flash, two heads a block = a head a block " + tag, packed, one);
+    // passes split at rows: both packed, the wide one packed and the narrow one not, and the other way round
+    const int layouts[3][2] = {{2, 2}, {2, 1}, {1, 2}};  // heads a block of the rows before the split, after it
+    int split_fail = 0;
+    for (const int s : {1, 7, 16, 17, 63, 64, 65})
+      for (const auto& hl : layouts) {
+        if (s >= rows) continue;
+        CK(cudaMemset(dx, 0, want.size() * sizeof(float)));
+        run(hl[0], dx, 0, s, fw);
+        run(hl[1], dx, s, rows - s, fw);
+        if (!same_bits(down(dx, want.size()), packed) && !split_fail++)
+          std::printf("  (first differing split: at row %d, %d then %d heads a block)\n", s, hl[0], hl[1]);
+      }
+    std::printf("  %-4s flash, two heads a block, passes split at rows 1..65 %s: same bits\n",
+                split_fail ? "FAIL" : "ok", tag.c_str());
+    g_fail += split_fail != 0;
+    // windows of keys, the softmax state carried from one to the next
+    int windows = 0;
+    for (int w0 = 0; w0 < total; w0 += kFlashWindowAlign, ++windows) {
+      FlashWindow ww = fw;
+      ww.k_lo = w0;
+      ww.k_hi = std::min(total, w0 + kFlashWindowAlign);
+      ww.state = state;
+      ww.first = w0 == 0;
+      ww.last = ww.k_hi == total;
+      run(2, dx, 0, rows, ww);
+    }
+    expect_same_bits("flash, two heads a block, in " + std::to_string(windows) + " windows of keys " + tag,
+                     down(dx, want.size()), packed);
+  }
+  for (void* p : std::initializer_list<void*>{dq, dgate, dsink, d1, d2, dx, state, P})
+    if (p) CK(cudaFree(p));
+}
+
+// attention_flash's own choice on a pass long enough for the packed grid to give every SM a block (it packs there
+// where the device has the shared memory, and keeps a head a block on the short pass): the per-head kernel's bits
+// either way, for shapes it gives that kernel.
+void flash_packed_dispatch(int hd, int nh, int nkv, bool fp8, int window, bool sinks) {
+  seed("flash packed dispatch", hd, nh, nkv, fp8 ? 1 : 0, window, sinks ? 1 : 0);
+  int sms = 0;
+  CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+  const int G = nh / nkv, qw = nh * hd, ctx = 77;
+  const int per_tile = nkv * ((G + 1) / 2);  // packed blocks a 64-row tile
+  const int long_rows = 64 * ((sms + per_tile - 1) / per_tile) + 17, short_rows = 37;
+  const std::string tag = "hd " + std::to_string(hd) + " G " + std::to_string(G) + " (" + std::to_string(nh) +
+                          " over " + std::to_string(nkv) + ")" + (fp8 ? " fp8" : "") +
+                          (window > 0 ? " window " + std::to_string(window) : "") + (sinks ? " sinks" : "");
+  const PackedCache cache(ctx + long_rows, nkv, hd, fp8, ctx + long_rows);
+  Vec q = randv(size_t(long_rows) * qw), sink = randv(size_t(nh), 2.0);
+  float *dq = up(q), *dsink = sinks ? up(sink) : nullptr;
+  float *da = dev<float>(q.size()), *d1 = dev<float>(q.size());
+  DevParams* P = params(ctx);
+  FlashWindow fw;
+  fw.sinks = dsink;
+  fw.sliding = window;
+  const float sc = float(1.0 / std::sqrt(double(hd)));
+  for (const int rows : {short_rows, long_rows}) {
+    const size_t n = size_t(rows) * qw;
+    const bool took = attention_flash(dq, cache.kv, nh, nkv, hd, rows, sc, P, nullptr, 0, da, qw, TL, 0, fw);
+    const bool ran = attention_flash_prefill_cfg(1, dq, cache.kv, nh, nkv, hd, rows, sc, P, nullptr, 0, d1, qw, TL, 0,
+                                                 fw);
+    if (!took || !ran) {
+      std::printf("  FAIL flash dispatch %s rows %d: refused\n", tag.c_str(), rows);
+      ++g_fail;
+      continue;
+    }
+    expect_same_bits("attention_flash = a head a block, " + std::to_string(rows) + " rows " + tag, down(da, n),
+                     down(d1, n));
+  }
+  for (void* p : std::initializer_list<void*>{dq, dsink, da, d1, P})
+    if (p) CK(cudaFree(p));
+}
+}  // namespace
+
+void test_attention_flash_packed() {
+  std::printf("prefill attention, two query heads of a KV head a block (k_flash_prefill's GQA packing)\n");
+  // every group, an odd one's last block one head: head dim 128, binary16, 100 rows (a block of 64 rows and one of
+  // 36) after 50 keys (rows off the key tiles)
+  for (const int G : {2, 3, 4, 5, 8, 16}) flash_packed_case(128, 2 * G, 2, 100, 50, false, 0, false, false);
+  flash_packed_case(128, 16, 8, 100, 300, true, 0, false, false);    // Qwen3-0.6B's 16 over 8, FP8
+  flash_packed_case(128, 40, 8, 70, 130, false, 0, false, false);    // Qwen3-14B's 40 over 8 (G 5), binary16
+  flash_packed_case(128, 10, 2, 100, 50, true, 0, false, false);     // G 5 on FP8
+  flash_packed_case(256, 8, 4, 100, 3000, true, 0, false, false);    // G 2 at head dim 256, deep in the context
+  flash_packed_case(256, 10, 2, 37, 200, false, 0, false, false);    // G 5 at head dim 256
+  flash_packed_case(256, 16, 2, 100, 50, true, 0, false, false);     // G 8 at head dim 256, FP8
+  flash_packed_case(64, 64, 8, 100, 200, true, 0, false, true);      // gpt-oss's global layers on FP8 (sinks)
+  flash_packed_case(64, 10, 2, 77, 64, true, 0, false, false);       // G 5 at head dim 64, FP8
+  flash_packed_case(32, 4, 2, 100, 9, false, 0, false, false);       // the tiny model's 4 over 2
+  flash_packed_case(32, 6, 2, 40, 9, true, 0, false, false);         // G 3 at head dim 32, FP8
+  // sliding windows (binary16): flat and over a ring, short of a tile (37) and past a block (128, 1024); sinks
+  flash_packed_case(128, 4, 2, 100, 300, false, 128, false, false);
+  flash_packed_case(128, 4, 2, 100, 300, false, 128, true, false);
+  flash_packed_case(128, 10, 2, 100, 200, false, 37, true, true);
+  flash_packed_case(256, 8, 4, 100, 1100, false, 1024, true, false);
+  flash_packed_case(256, 6, 2, 100, 50, false, 0, false, true);      // sinks alone, G 3
+  // attention_flash's choice on the shapes it gives the per-head kernel: G 2 and 5 at head dim 128, G 2 at 256 on FP8,
+  // gpt-oss's FP8 global layers (sinks), the tiny model's, and a sliding window at G 2
+  flash_packed_dispatch(128, 16, 8, false, 0, false);
+  flash_packed_dispatch(128, 40, 8, false, 0, false);
+  flash_packed_dispatch(256, 8, 4, true, 0, false);
+  flash_packed_dispatch(64, 64, 8, true, 0, true);
+  flash_packed_dispatch(32, 4, 2, false, 0, false);
+  flash_packed_dispatch(128, 4, 2, false, 128, false);
+  // what attention_flash_prefill_cfg refuses: a layout other than one head a block or two, two heads where G is 1,
+  // heads of 64 on binary16 caches (k_flash_prefill_pipe's) and a sliding window on FP8 caches
+  {
+    seed("flash packed refusals");
+    const PackedCache b16(64, 2, 64, false, 64), f8(64, 2, 128, true, 64);
+    float *dq = dev<float>(size_t(17) * 4 * 128), *dout = dev<float>(size_t(17) * 4 * 128);
+    DevParams* P = params(0);
+    FlashWindow slide;
+    slide.sliding = 32;
+    auto takes = [&](int heads, const KvRef& kv, int nh, int hd, const FlashWindow& w) {
+      return attention_flash_prefill_cfg(heads, dq, kv, nh, 2, hd, 17, 0.1f, P, nullptr, 0, dout, nh * hd, TL, 0, w);
+    };
+    const bool refused = !takes(3, f8.kv, 4, 128, FlashWindow{}) && !takes(2, f8.kv, 2, 128, FlashWindow{}) &&
+                         !takes(1, b16.kv, 4, 64, FlashWindow{}) && !takes(1, f8.kv, 4, 128, slide);
+    CK(cudaDeviceSynchronize());
+    std::printf("  %-4s attention_flash_prefill_cfg refuses 3 heads a block, 2 at G 1, binary16 heads of 64 and FP8 "
+                "sliding windows\n",
+                refused ? "ok" : "FAIL");
+    g_fail += !refused;
+    for (void* p : std::initializer_list<void*>{dq, dout, P}) CK(cudaFree(p));
+  }
+}
+
 }  // namespace flyx::optest

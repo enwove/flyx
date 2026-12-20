@@ -2745,7 +2745,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   const auto& primary_req = resources.primary;
   const auto& kv_geometry = primary_req.kv_geometry;
   const auto& manifest = shapes.prefill;
-  const auto& dec_manifest = shapes.decode;
 
   expert_heat_.clear();
   phys_to_first_visit_.clear();
@@ -3969,6 +3968,9 @@ bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, 
   prog.cold_path = FLYX_PROGRAM_COLD_AUTO;
   prog.order = lbl ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   prog.sub_rows = lbl ? std::min(sub_rows, width) : 0;  // a sub-pass wider than the pass is the pass
+  // Row buffers of its own (flyx_program::temporary): the quote below prices the buffers lower allocates, with the
+  // pass rings its passes past a session's sliding-window ring room take.
+  prog.temporary = 1;
   // The pass's workspace must fit beside what the device holds now (less the reserve) before it is lowered.
   if (api_->prefill_workspace && api_->memory) {
     uint64_t workspace = 0, carried_per_row = 0;
@@ -3988,7 +3990,6 @@ bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, 
                       " B device reserve after residency change)");
     }
   }
-  prog.temporary = 1;
   if (api_->lower(bm_, &prog, out) != 0) return refuse(backend_error("lower prefill"));
   return true;
 }
