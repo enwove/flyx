@@ -859,9 +859,9 @@ int cmd_bench_prompts(const Args& a) {
     // "trace_ms": when the host had each of those rounds, in milliseconds after the prefill's token.
     nlohmann::json steps = nlohmann::json::array(), steps_ms = nlohmann::json::array();
     for (size_t k = 1; k < trace.size(); ++k) {
-      steps.push_back({trace[k].n_tokens, trace[k].n_accepted, last_token_drafted(trace[k]) ? 1 : 0,
-                       k < which.size() ? which[k] : -3, trace[k].n_drafts});
-      steps_ms.push_back(k < when.size() ? std::round((when[k] - when[0]) * 1000.0) / 1000.0 : -1.0);
+      steps.push_back({trace[k].n_tokens, trace[k].n_accepted, last_token_drafted(trace[k]) ? 1 : 0, which[k],
+                       trace[k].n_drafts});
+      steps_ms.push_back(std::round((when[k] - when[0]) * 1000.0) / 1000.0);
     }
     const flyx_usage& u = res.usage;
     const char* finish_reason = u.finish_reason == FLYX_FINISH_STOP     ? "stop"
