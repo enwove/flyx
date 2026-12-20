@@ -2828,6 +2828,111 @@ void test_early_prefill_prefetch(const char* model, const flyx_backend_api* cpu)
 
 }  // namespace
 
+// A stop string that completes inside a round of several tokens: the reply's tokens (usage.new_tokens, what a server
+// bills as completion tokens) are the ones up to the token that completes it, as in plain decoding.  The round's tokens
+// after that one are no reply's: the client never sees them and the session does not keep them, so counting them
+// would make the same reply's usage depend on how many drafts its rounds accepted (AGENTS.md gate 4).
+void test_stop_string_usage_under_drafts(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  flyx_backend_api delegated = *cpu;
+  delegated.read = record_read;
+  flyx_test_delegate(&delegated);
+  constexpr int kReply = 40;
+  const std::vector<int32_t> prompt = {1, 5, 9, 13, 17, 21, 25, 29};
+  // The reply under `stop`, plain or with every round's 3 drafts given (the plain reply, so the model accepts them).
+  auto run = [&](bool drafted, const std::vector<std::string>& stop, const std::vector<int32_t>* given,
+                 GenerateResult* res, std::string* shown) {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 160;
+    eo.speculative = drafted;
+    if (drafted) eo.drafter = "mtp", eo.lookup = false, eo.lookup_given = true, eo.width = 3, eo.adaptive = false;
+    Engine engine;
+    std::string err;
+    if (!engine.load(model, eo, &err)) return check(false, "load engine for stop-string usage: " + err), false;
+    Session s(&engine);
+    if (!s.init(&err)) return check(false, "session init: " + err), false;
+    std::vector<int32_t> drafts;
+    if (given) {
+      drafts = prompt;
+      drafts.insert(drafts.end(), given->begin(), given->end());
+      engine.api()->set_oracle(s.seq(), drafts.data(), int32_t(drafts.size()));
+    }
+    GenerateRequest rq;
+    rq.prompt = prompt;
+    rq.max_new_tokens = kReply;
+    rq.ignore_eos = true;
+    rq.stop = stop;
+    g_round_reads.clear();
+    shown->clear();
+    if (generate(s, rq, [&](std::string_view t, const int32_t*, int) { return *shown += t, true; }, res, &err) != 0)
+      return check(false, "generate: " + err), false;
+    return true;
+  };
+  // The plain reply's tokens (no stop: they are its first kReply), and the byte each one's text ends at.
+  Engine ref_engine;
+  std::vector<int32_t> reply;
+  {
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 160;
+    std::string err;
+    if (!ref_engine.load(model, eo, &err)) return check(false, "load reference engine: " + err);
+    Session s(&ref_engine);
+    if (!s.init(&err)) return check(false, "session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt;
+    rq.max_new_tokens = kReply;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    if (generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
+      return check(false, "generate the reference reply: " + err);
+    if (res.usage.new_tokens != kReply) return check(false, "the reference reply has its kReply tokens");
+    reply.assign(s.tokens().begin() + long(prompt.size()), s.tokens().begin() + long(prompt.size()) + kReply);
+  }
+  const Tokenizer& tk = ref_engine.tokenizer();
+  std::string full;
+  std::vector<size_t> ends;
+  for (int32_t t : reply) ends.push_back((full += tk.token_bytes(t)).size());
+  // Stop strings of two of the reply's tokens; one of them that completes at a token with more of its round after it
+  // (in the drafted run's rounds) is the case.
+  int tried = 0, mid_round = 0;
+  std::vector<size_t> seen;  // the completing tokens tried: each case ends the reply at another
+  for (size_t k = 2; k + 2 < reply.size() && mid_round < 3; ++k) {
+    const std::string stop = full.substr(ends[k - 1], ends[k + 1] - ends[k - 1]);
+    if (stop.empty()) continue;
+    const size_t at = full.find(stop);
+    const size_t end = at + stop.size();
+    // The token that completes the stop string's first occurrence: the reply is the tokens up to it.
+    const size_t completing = size_t(std::lower_bound(ends.begin(), ends.end(), end) - ends.begin());
+    if (std::find(seen.begin(), seen.end(), completing) != seen.end()) continue;
+    seen.push_back(completing);
+    GenerateResult given_res;
+    std::string given_text;
+    if (!run(true, {stop}, &reply, &given_res, &given_text)) return;
+    bool inside = false;  // the completing token came with more of its round after it
+    const int32_t pos = int32_t(prompt.size() + completing);
+    for (const RoundRead& r : g_round_reads)
+      if (r.n > 1 && pos >= r.first && pos < r.first + r.n - 1) inside = true;
+    ++tried;
+    if (!inside) continue;
+    ++mid_round;
+    GenerateResult plain_stop;
+    std::string plain_stop_text;
+    if (!run(false, {stop}, nullptr, &plain_stop, &plain_stop_text)) return;
+    check(given_text == full.substr(0, at) && plain_stop_text == given_text && given_res.stop_string == stop &&
+              given_res.usage.finish_reason == FLYX_FINISH_STOP,
+          "stop string inside a drafted round: the text ends before it, as plain decoding's (k=" + std::to_string(k) +
+              ")");
+    check(given_res.usage.new_tokens == int32_t(completing + 1) &&
+              plain_stop.usage.new_tokens == given_res.usage.new_tokens,
+          "  its usage counts the tokens up to the one completing it, as plain decoding's (want " +
+              std::to_string(completing + 1) + ", drafted " + std::to_string(given_res.usage.new_tokens) +
+              ", plain " + std::to_string(plain_stop.usage.new_tokens) + ")");
+  }
+  check(mid_round > 0, "a stop string completes inside a drafted round (of " + std::to_string(tried) + " tried)");
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 2) {
@@ -2864,5 +2969,6 @@ int main(int argc, char** argv) {
   test_return_to_decode_last_pass_only(argv[1], cpu);
   test_replay_binds_own_decode_plan(argv[1], cpu);
   test_early_prefill_prefetch(argv[1], cpu);
+  test_stop_string_usage_under_drafts(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }
