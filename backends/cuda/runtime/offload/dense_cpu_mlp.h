@@ -15,9 +15,10 @@ namespace flyx::cuda {
 
 class ColdPool;
 
-// Where the CPU reads a dense MLP layer's Q4_K weights. 512-bit vectors hold sixteen panel rows, so the panels' kernels
-// need no horizontal sums and outrun the raw rows' kernels, at the price of a repacked copy; 256-bit ones hold eight,
-// and there the raw rows, read in place, are the faster of the two.
+// Where the CPU reads a dense MLP layer's Q4_K weights: in place where the raw rows' kernels are the faster, on 256-bit
+// vectors with vpdpbusd (AVX-VNNI); elsewhere from 16-row panels, at the price of a repacked copy.  A 512-bit vector
+// holds a panel's sixteen rows, so there the panels' kernels need no horizontal sums; with AVX2 alone the raw rows'
+// kernels trail the panels' at every row count (q4k_panel_bench).
 enum class DenseCpuMlpLayout { in_place, panels };
 DenseCpuMlpLayout dense_cpu_mlp_layout(Q4KPanelIsa isa);
 

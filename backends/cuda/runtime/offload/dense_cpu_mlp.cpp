@@ -71,11 +71,7 @@ void project(const WeightRows* parts, int n_parts, int K, const Q8CudaSB* const*
 }  // namespace
 
 DenseCpuMlpLayout dense_cpu_mlp_layout(Q4KPanelIsa isa) {
-  switch (q4k_panel_resolve_isa(isa)) {
-    case Q4KPanelIsa::avx512:
-    case Q4KPanelIsa::avx512_vnni: return DenseCpuMlpLayout::panels;
-    default: return DenseCpuMlpLayout::in_place;
-  }
+  return q4k_panel_resolve_isa(isa) == Q4KPanelIsa::avx_vnni ? DenseCpuMlpLayout::in_place : DenseCpuMlpLayout::panels;
 }
 
 DenseCpuMlpLayer dense_cpu_mlp_layer(int hidden, int inter, const uint8_t* raw_gu, const uint8_t* raw_up,

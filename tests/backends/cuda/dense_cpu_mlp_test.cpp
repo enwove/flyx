@@ -105,9 +105,9 @@ void test_isa_resolution_and_fallback() {
   check(q4k_panel_isa_limit(512) == auto_isa, "simd_bits=512 resolves to auto_best");
   for (Q4KPanelIsa isa : all) {
     const Q4KPanelIsa resolved = q4k_panel_resolve_isa(isa);
-    const bool wide = resolved == Q4KPanelIsa::avx512 || resolved == Q4KPanelIsa::avx512_vnni;
-    check(dense_cpu_mlp_layout(isa) == (wide ? DenseCpuMlpLayout::panels : DenseCpuMlpLayout::in_place),
-          std::string("dense MLPs on ") + q4k_panel_isa_name(resolved) + (wide ? " run panels" : " read in place"));
+    const bool in_place = resolved == Q4KPanelIsa::avx_vnni;
+    check(dense_cpu_mlp_layout(isa) == (in_place ? DenseCpuMlpLayout::in_place : DenseCpuMlpLayout::panels),
+          std::string("dense MLPs on ") + q4k_panel_isa_name(resolved) + (in_place ? " read in place" : " run panels"));
   }
 }
 
