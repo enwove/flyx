@@ -4,7 +4,8 @@
 // a token's value, q, key, beta and g.  At u updates a token is u rows of that set (the chunked prefill's
 // pseudo-rows), followed by those rows' outputs.  The generic workspace's slot a grows by exactly that difference, and
 // ExactStepWorkModel prices a block with q, k and v projected apart (qkv -1) by their bytes, its convolution's
-// channels at u and its round's launches.
+// channels at u and its round's launches: the fused round's at one update, the split ones' at more, or with the gate
+// before the norm or a norm per head (which the fused round declines).
 #include "core/interfaces/op_sizing.h"
 #include "core/plan/step_work.h"
 #include "tests/common/check.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace {
@@ -157,19 +159,29 @@ struct GdnModel {
 void test_step_work() {
   for (int updates : {0, 1, 3}) {
     for (bool split : {false, true}) {
-      GdnModel m(updates, split);
-      const auto work = ExactStepWorkModel::from_desc(m.desc, std::span<const flyx_node>{});
-      check(work && work->visit_count() == 1, "the GDN block is one visit");
-      if (!work || work->visit_count() != 1) continue;
-      const auto& v = work->visits()[0];
-      const int u = std::max(updates, 1);
-      const double channels = double(flyx_gdn_channels(&m.block.gdn));
-      check(channels == 32.0 + u * (32.0 + 16.0), "the convolution's channels at u updates");
-      check(v.gdn_updates == u, "the visit's delta steps a token");
-      check(v.dense_weight_bytes == m.read_bytes(), "q, k and v apart or together, every weight the round reads");
-      check(v.dense_flops_per_row == 2.0 * 64.0 * (channels + 2.0 * 16.0), "the projections' flops at u updates");
-      check(v.dense_launches == (u > 1 ? 7 : 4), "a gated delta product's round launches its parts apart");
-      check(!v.has_attn && !v.has_moe, "a recurrent mixer alone");
+      // the gate before the norm and a norm per head (gate_first, out_norm_heads): flags 1 and 2
+      for (int flags = 0; flags < 4; ++flags) {
+        GdnModel m(updates, split);
+        m.block.gdn.gate_first = flags & 1;
+        m.block.gdn.out_norm_heads = flags >> 1;
+        const auto work = ExactStepWorkModel::from_desc(m.desc, std::span<const flyx_node>{});
+        check(work && work->visit_count() == 1, "the GDN block is one visit");
+        if (!work || work->visit_count() != 1) continue;
+        const auto& v = work->visits()[0];
+        const int u = std::max(updates, 1);
+        const double channels = double(flyx_gdn_channels(&m.block.gdn));
+        check(channels == 32.0 + u * (32.0 + 16.0), "the convolution's channels at u updates");
+        check(v.gdn_updates == u, "the visit's delta steps a token");
+        check(v.dense_weight_bytes == m.read_bytes(), "q, k and v apart or together, every weight the round reads");
+        check(v.dense_flops_per_row == 2.0 * 64.0 * (channels + 2.0 * 16.0), "the projections' flops at u updates");
+        // the fused round takes one update with the norm before the gate and one norm weight alone
+        const bool split_round = u > 1 || flags != 0;
+        check(v.dense_launches == (split_round ? 7 : 4),
+              "a round launches its convolution, gates, recurrence and gated norm apart wherever the fused round "
+              "declines the block (" + std::to_string(u) + " updates, gate_first " + std::to_string(flags & 1) +
+                  ", out_norm_heads " + std::to_string(flags >> 1) + "): " + std::to_string(v.dense_launches));
+        check(!v.has_attn && !v.has_moe, "a recurrent mixer alone");
+      }
     }
   }
 }
