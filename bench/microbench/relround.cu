@@ -5,9 +5,9 @@
 // other, each visit its own cache and K/V ShortConv state, on a session at position CTX (300):
 //   40 sliding-window visits (window 1024 over a ring of 5120 slots, the K/V ShortConv fused into the prep),
 //   8 global visits (every position before the row, dynamic K/V taps),
-// over binary16 and FP8 caches, for rounds of 1, 2, 4, 8 and 16 rows, the output projection's 8-bit rows written by
-// the attention: us a visit of the prep alone, of the attention alone and of the pair, and for the global visits
-// the GB/s of one row's K/V over the attention's time.
+// over binary16 and FP8 caches, for rounds of 1, 2, 4, 8 and 16 rows and wide rounds of 24, 32, 40 and 48 rows
+// (Launch::round_rows), the output projection's 8-bit rows written by the attention: us a visit of the prep alone,
+// of the attention alone and of the pair, and the GB/s of one row's K/V over the attention's time.
 // FLUSH_MB (0): megabytes a kernel reads between two visits, as a round's GEMMs between two attention blocks read
 // their weights and push the caches out of L2; its own time, measured apart, is taken off.
 // FORMS: other forms of the attention's kernels, a column each, as L<lean>C<blocks>, or L<lean>C<blocks>F<tiles>,
@@ -19,11 +19,10 @@
 // all.
 // SEQS (1): with 2 to 16, a round of that many sequences instead (rel_attn_prep_seqs, then rel_attention_seqs: one
 // launch of each a visit for the rows of every sequence, each sequence its own cache and K/V ShortConv state at
-// position CTX), for rounds of SEQS, 2 SEQS, ... rows up to 48 (a sequence 16 at most), the rows dealt evenly: us a
-// visit of the prep, of the attention and of the pair, and of the attention as a launch a sequence (rel_attention on
-// each sequence's rows, float32 rows out: what a round does where one launch does not take its sequences together).
-// A round of more than 16 rows writes float32 rows too (the benchmark's scratch holds a round's 16 rows in 8 bits;
-// a session laid out for wide rounds holds a wide round's, and its attention writes those).
+// position CTX), for rounds of SEQS, 2 SEQS, ... rows up to 16, the most a round of several sequences holds, the rows
+// dealt evenly: us a visit of the prep, of the attention and of the pair, and of the attention as a launch a sequence
+// (rel_attention on each sequence's rows, float32 rows out: what a round does where one launch does not take its
+// sequences together).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -60,12 +59,9 @@ struct Bench {
   DevParams* P = nullptr;
   float *q_in, *kv_in, *r_in, *qcw, *rcw, *k_w, *v_w, *k_dyn, *v_dyn, *rel_bias, *sink, *gate, *qbuf, *rel_q, *part;
   float* out_f = nullptr;
-  uint4* flush = nullptr;
-  uint32_t* flush_out = nullptr;
-  size_t flush_words = 0, flush_at = 0;
-  static constexpr size_t kFlushPool = size_t(1) << 30;
+  L2Flush flush;
 
-  Bench(int ctx, int flush_mb) {
+  Bench(int ctx, int flush_mb) : flush(mem, flush_mb) {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     P = mem.zeroed<DevParams>(1);
     DevParams p{};
@@ -87,11 +83,6 @@ struct Bench {
     rel_q = mem.zeroed<float>(size_t(kMaxRows) * kNh * kDr);
     part = mem.zeroed<float>(2 * attention_partial_floats(kMaxRows, kNh, kHd, kRoundSplits));  // (and the far tiles')
     out_f = mem.zeroed<float>(size_t(kMaxRows) * kQDim);
-    if (flush_mb > 0) {
-      flush = mem.zeroed<uint4>(kFlushPool / sizeof(uint4));
-      flush_out = mem.zeroed<uint32_t>(1);
-      flush_words = (size_t(flush_mb) << 20) / sizeof(uint4);
-    }
     CK(cudaDeviceSynchronize());
   }
   ~Bench() { cudaStreamDestroy(st); }
@@ -118,12 +109,13 @@ struct Bench {
     return v;
   }
 
-  void flush_bytes() {
-    if (!flush_words) return;
-    const size_t pool = kFlushPool / sizeof(uint4);
-    if (flush_at + flush_words > pool) flush_at = 0;
-    k_flush_l2<<<376, 256, 0, st>>>(flush + flush_at, flush_words, flush_out);
-    flush_at += flush_words;
+  void flush_bytes() { flush(st); }
+  // A round's launch, as the engine launches one (Launch::round_rows): rows past 16 take the rounds' kernels and
+  // their 8-bit rows a round's layout, not a prompt pass's.
+  Launch round_launch() const {
+    Launch l = BL(st);
+    l.round_rows = true;
+    return l;
   }
   void prep(const Visit& v, int window, int rows) {
     const bool swa = window > 0;
@@ -137,7 +129,7 @@ struct Bench {
   }
   void attend(const Visit& v, int window, int rows) {
     rel_attention(qbuf, rel_q, v.kv, rel_bias, sink, kNh, gate, kQDim, kNh, kNkv, kHd, kDr, kExtent, window, rows, P,
-                  nullptr, kQDim, part, kRoundSplits, BL(st), 0, {}, true);
+                  nullptr, kQDim, part, kRoundSplits, round_launch(), 0, {}, true);
   }
 
   // A visit of several sequences (cuda_bench relround ... SEQS): the launch's table an entry a row, on the device.
@@ -152,11 +144,10 @@ struct Bench {
                        r_in, kNh * kDr, qcw, rcw, 6.f, 4.f, 1e-6f, 1024, 0.25f, kNh, kNkv, kHd, kDr, swa, qbuf, rel_q,
                        st, &sc);
   }
-  // The output projection's 8-bit rows out (up to the 16 rows the benchmark's scratch holds), or float32 rows.
+  // The output projection's 8-bit rows out.
   void attend_seqs(const std::vector<RelSeq>& table, const RelSeq* dev, int window) {
-    const bool q8 = table.size() <= size_t(FLYX_MAX_ROWS);
     rel_attention_seqs(table.data(), dev, int(table.size()), qbuf, rel_q, rel_bias, sink, kNh, gate, kQDim, kNh, kNkv,
-                       kHd, kDr, kExtent, window, q8 ? nullptr : out_f, kQDim, part, kRoundSplits, BL(st), q8);
+                       kHd, kDr, kExtent, window, nullptr, kQDim, part, kRoundSplits, round_launch(), true);
   }
   // The same rows a launch a sequence, float32 rows out.
   void attend_each(const std::vector<RelSeq>& table, int window) {
@@ -164,12 +155,12 @@ struct Bench {
       const RelSeq& e = table[r];
       rel_attention(qbuf + r * kQDim, rel_q + r * kNh * kDr, e.kv, rel_bias, sink + r * kNh, kNh, gate + r * kQDim,
                     kQDim, kNh, kNkv, kHd, kDr, kExtent, window, e.rows, P, out_f + r * kQDim, kQDim, part,
-                    kRoundSplits, BL(st));
+                    kRoundSplits, round_launch());
     }
   }
   std::vector<float> outputs_seqs(const std::vector<RelSeq>& table, const RelSeq* dev, int window) {
     rel_attention_seqs(table.data(), dev, int(table.size()), qbuf, rel_q, rel_bias, sink, kNh, gate, kQDim, kNh, kNkv,
-                       kHd, kDr, kExtent, window, out_f, kQDim, part, kRoundSplits, BL(st));
+                       kHd, kDr, kExtent, window, out_f, kQDim, part, kRoundSplits, round_launch());
     CK(cudaStreamSynchronize(st));
     std::vector<float> h(table.size() * kQDim);
     CK(cudaMemcpy(h.data(), out_f, h.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -179,7 +170,7 @@ struct Bench {
   // The float32 outputs of a visit's attention (its prep run before).
   std::vector<float> outputs(const Visit& v, int window, int rows) {
     rel_attention(qbuf, rel_q, v.kv, rel_bias, sink, kNh, gate, kQDim, kNh, kNkv, kHd, kDr, kExtent, window, rows, P,
-                  out_f, kQDim, part, kRoundSplits, BL(st));
+                  out_f, kQDim, part, kRoundSplits, round_launch());
     CK(cudaStreamSynchronize(st));
     std::vector<float> h(size_t(rows) * kQDim);
     CK(cudaMemcpy(h.data(), out_f, h.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -217,7 +208,7 @@ void relround_seqs(int ctx, int flush_mb, int reps, const std::vector<Form>& for
         for (int q = 0; q < seqs; ++q)
           visits[size_t(i)].push_back(
               b.visit(slots, kind.window > 0 ? kRing : 0, fp8, 1000u + 10u * uint32_t(i * seqs + q)));
-        dev.push_back(b.mem.zeroed<RelSeq>(kMaxRows));
+        dev.push_back(b.mem.zeroed<RelSeq>(FLYX_MAX_ROWS));
       }
       CK(cudaDeviceSynchronize());
       const int keys = kind.window > 0 ? std::min(ctx + 1, kind.window) : ctx + 1;
@@ -225,7 +216,7 @@ void relround_seqs(int ctx, int flush_mb, int reps, const std::vector<Form>& for
                   fp8 ? "FP8" : "binary16", keys, "rows", "prep", "attention", "the pair", "a sequence");
       for (const Form& f : forms) std::printf(" %10s", f.name.c_str());
       std::printf("\n");
-      for (int rows = seqs; rows <= kMaxRows && rows / seqs <= FLYX_MAX_ROWS; rows += seqs) {
+      for (int rows = seqs; rows <= FLYX_MAX_ROWS; rows += seqs) {
         // the tables: a sequence's rows one after the other; a sequence of one row writes its next window itself
         const int each = rows / seqs;
         std::vector<std::vector<RelSeq>> tables(visits.size());
@@ -337,7 +328,7 @@ void bench_relround(int argc, char** argv) {
                   fp8 ? "FP8" : "binary16", keys, "rows", "prep", "attention", "the pair", "GB/s a row");
       for (const Form& f : forms) std::printf(" %10s", f.name.c_str());
       std::printf("\n");
-      for (int rows : {1, 2, 4, 8, 16}) {
+      for (int rows : {1, 2, 4, 8, 16, 24, 32, 40, 48}) {
         const int n = kind.window > 0 || ctx < 8192 ? reps : std::max(8, reps / 16);
         const double base =
             flush_mb ? graph_us(b.st, [&] { for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(); }, n) : 0.0;

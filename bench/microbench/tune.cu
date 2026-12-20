@@ -29,9 +29,9 @@
 // neighbouring widths with one candidate make one rule.  The runs of K a pass adds a layer up in decide its bits, so
 // they are chosen per shape, over every pass size.  Every candidate gives the same bits as the others (the runs
 // aside), so a table changes speed only.  The output's comments give the files' GEMMs' time with these rules, with
-// the defaults (candidates.toml) and with the best candidate for each matrix, and the rounds' with the table the build
-// gives this GPU. At one and four rows, the round tuner
-// also reports the active and best configuration for each measured type and output width, weighted over its Ks.
+// the defaults (candidates.toml) and with the best candidate for each matrix; on stderr, the rounds' with the table
+// the build gives this GPU.  At one and four rows, the round tuner also reports the active and best configuration
+// for each measured type and output width, weighted over its Ks.
 // Separately, tune strata_placement FILE selects from full decode timings for one host-copy workload: a `shape` line
 // (copies, hosted, bits, KV heads, head dim, session capacity), then `run EDGES MS...` lines, EDGES 0 the baseline;
 // it emits the table's [[strata_placement]] entry for the fastest edges.
@@ -390,14 +390,15 @@ void tune_rounds(const std::vector<Mat>& mats, Bed& bed) {
     char what[64];
     std::snprintf(what, sizeof what, "rounds of %d rows", rc.rows);
     print_summary("blocks_round", what, mats, costs, c, rules, defaults);
-    // What the table this build gives the GPU costs there: how far a table already in use is from these rules.
+    // What the table this build gives the GPU costs there: how far a table already in use is from these rules (on
+    // stderr: for the console, not the table).
     const double built = total_us(mats, costs, c, [&](size_t m) {
       const int k = gemm_blocks_round_default_kernel(g_bench_opts.tuning, mats[m].dtype, mats[m].N, rc.rows);
       return k == 0 ? gemm_blocks_round_default(g_bench_opts.tuning, mats[m].dtype, mats[m].N, rc.rows) : -k;
     });
     if (built < kInfiniteCost)
-      std::printf("# blocks_round, %s: %.0f us with the table this build gives the GPU (these rules %+.1f%%)\n", what,
-                  built, 100 * (rules / built - 1));
+      std::fprintf(stderr, "blocks_round, %s: %.0f us with the table this build gives the GPU (these rules %+.1f%%)\n",
+                   what, built, 100 * (rules / built - 1));
   }
   // Exact output widths for the common single-row and four-row launches. A table cannot distinguish K here:
   // weigh all the file's matrices of this type and width together, as the dispatch will see them.

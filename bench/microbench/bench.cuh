@@ -90,8 +90,8 @@ extern Scratch g_bench_scratch;
 extern KernelOptions g_bench_opts;
 inline Launch BL(cudaStream_t st) { return Launch{st, &g_bench_scratch, &g_bench_opts}; }
 
-// The most rows of a wide round the benchmarks take (several sequences' rows together, or one sequence's given
-// drafts; the engine's most: FLYX_MAX_WIDE_ROWS).
+// The most rows of a wide round the benchmarks take (one sequence's given drafts; the engine's most:
+// FLYX_MAX_WIDE_ROWS).
 constexpr int kWideBenchRows = 48;
 // A scratch of its own (in *mem, for cudaFree) whose rounds stage up to `values` values in 8 bits, K up to k_max,
 // and hold the partial sums of a wide round's launch (kRoundWideRows rows).
@@ -252,6 +252,35 @@ inline float* rand_f(MoeBenchBuffers& mem, size_t n, uint32_t seed, float lo, fl
   k_fill_f<<<256, 256>>>(p, n, seed, lo, span);
   return p;
 }
+
+// k_flush_l2's reads over a pool of 1 GiB in mem, two blocks an SM: `mb` megabytes a read (none where mb is 0 or
+// less), each from where the last one ended, or from the pool's start where it would run past the end.
+struct L2Flush {
+  static constexpr size_t kPoolWords = (size_t(1) << 30) / sizeof(uint4);
+  uint4* pool = nullptr;
+  uint32_t* out = nullptr;
+  size_t words = 0, at = 0;
+  unsigned blocks = 0;
+
+  L2Flush(MoeBenchBuffers& mem, int mb) {
+    if (mb <= 0) return;
+    pool = mem.zeroed<uint4>(kPoolWords);
+    out = mem.zeroed<uint32_t>(1);
+    words = (size_t(mb) << 20) / sizeof(uint4);
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    blocks = 2 * unsigned(prop.multiProcessorCount);
+  }
+  // A read on st.
+  void operator()(cudaStream_t st) {
+    if (!words) return;
+    if (at + words > kPoolWords) at = 0;
+    k_flush_l2<<<blocks, 256, 0, st>>>(pool + at, words, out);
+    at += words;
+  }
+  // The next read from the pool's start.
+  void restart() { at = 0; }
+};
 
 // cuda_bench tune [FAMILIES] [FILE...] (tune.cu): this GPU's tuning table.
 int tune(int argc, char** argv);

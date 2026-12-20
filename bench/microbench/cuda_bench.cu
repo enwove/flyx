@@ -59,9 +59,9 @@
 //                          against each run alone
 //   cuda_bench group T K N:IN[,N:IN ...] [ROWS[,ROWS ...]]  a group's runs of block type T (run i: N columns on input
 //                          IN) in one launch (gemm_blocks_round_group): as the rules run it, in every dp4a
-//                          configuration and on the split kernels, against a launch a run and the bytes' bus time;
-//                          17 to 48 rows: a wide round's, a launch a run and 16 rows against the rows a launch takes
-//                          (option round_wide), a run and the group
+//                          configuration and on the split kernels, against a launch a run and, with FLYX_BENCH_BUS,
+//                          the bytes' bus time; 17 to 48 rows: a wide round's, a launch a run and 16 rows against the
+//                          rows a launch takes (option round_wide), a run and the group
 //   cuda_bench mma        peak rate of each tensor-core instruction the GEMMs could use (ours: f16 -> f32;
 //                          llama.cpp's batches on GGML blocks: s8 -> s32), and the host's clock against the GPU's
 //   cuda_bench stream      reading memory: GB/s against the bytes an SM has on their way (in registers, in a
@@ -293,12 +293,11 @@ void bench_moe_projection(int dtype, bool down) {
   for (int rows : {1, 2, 4, 6, 8, 16, 24, 32, 40, 48}) {
     const int distinct = make_moe_routes(indices, rows, E, top);
     const size_t bytes = distinct * expert_bytes;
-    // A wide round's rows (past 16; Launch::round_rows: the rounds' kernels), every call staging its rows: `fused`
-    // false, gate|up and its activations apart (situ_rows: the generic layer's way); true, the fused gate|up (the
-    // fused layer's).
-    auto run_wide = [&](int rounds_kind, int dp4a_cfg, bool fused, const char* label) {
+    // A wide round's rows (past 16; Launch::round_rows: the rounds' kernels), every call staging its rows: gate|up
+    // and its activations apart, as the generic layer runs them (situ_rows).
+    auto run_wide = [&](int rounds_kind, const char* label) {
       if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
-      options.moe_dp4a = dp4a_cfg;
+      options.moe_dp4a = -1;
       Launch on = launch;
       on.round_rows = true;
       const float* in = nvfp4 ? act_f32 : x;
@@ -306,9 +305,9 @@ void bench_moe_projection(int dtype, bool down) {
         if (down) {
           moe_down(in, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, on);
         } else {
-          moe_gate_up(in, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, fused, gu_out,
-                      fused ? I : 2 * I, &sc, on);
-          if (!fused) situ_rows(gu_out, 2 * I, I, 6.f, 8.f, situ_out, I, rows * top, st, moe_situ_exact(on, rows, W));
+          moe_gate_up(in, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, false, gu_out, 2 * I, &sc,
+                      on);
+          situ_rows(gu_out, 2 * I, I, 6.f, 8.f, situ_out, I, rows * top, st, moe_situ_exact(on, rows, W));
         }
       };
       try {
@@ -333,15 +332,8 @@ void bench_moe_projection(int dtype, bool down) {
     };
     if (rows > 16) {
       const int kind = nvfp4 ? kNvfp4RoundsQ8 : kNvfp4RoundsMma;  // (GGML block experts: the option does not matter)
-      run_wide(kind, -1, false, "wide");
-      if (!down) {
-        for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
-          if (c >= 0 && !moe_dp4a_compiled(dtype, c, true, rows)) continue;
-          const std::string name = c < 0 ? "fused" : (std::string("fused:") + moe_dp4a_name(c));
-          run_wide(kind, c, true, name.c_str());
-        }
-      }
-      if (nvfp4) run_wide(kNvfp4RoundsMma, -1, true, "mma");
+      run_wide(kind, "wide");
+      if (nvfp4) run_wide(kNvfp4RoundsMma, "mma");
       std::fflush(stdout);
       continue;
     }
@@ -406,9 +398,9 @@ void bench_moe() {
               "Effective GB/s uses the distinct packed expert bytes per call.\n"
               "Gate|up reads pre-staged Q8 and writes fused SiTU in BF16. Down includes the weighted sum and reads "
               "staged BF16 (NVFP4) or stages Q8 (Q4_K). Each call builds its grouping when rows > 1.\n"
-              "Rows past 16 are a wide round's (the rounds' kernels), every call staging its rows: `wide` gate|up "
-              "and its SiTU apart as the generic layer runs them, `fused` the fused gate|up in float32 as the fused "
-              "layer does, `mma` NVFP4 on bf16 inputs.\n"
+              "Rows past 16 are a wide round's (the rounds' kernels as the generic layer runs them: gate|up and its "
+              "SiTU apart), every call staging its rows: `wide` 8-bit inputs (NVFP4: moe_nvfp4_rounds=q8), `mma` "
+              "NVFP4 on bf16 inputs (moe_nvfp4_rounds=mma).\n"
               "Q4_K down uses K=1280, the next whole 256-value block above 1152. NVFP4 down uses K=1152.\n"
               "op      format      N    K rows experts  distinct_MB variant        us/call  eff_GB/s\n", driver);
   blocks_init();
@@ -3174,8 +3166,8 @@ void bench_stack(int argc, char** argv) {
 // the rows of input IN, 0..2; K % 256 == 0; ROWS: 1, 2, 3, 4, 6, 8 and 16 unless given).  Per row count, us and GB/s
 // of weights: a launch a run by each run's own rules (in turn, on one stream), the group as the rules run it (the
 // kernel they name for the runs' columns together), every dp4a configuration that holds the rows and the split
-// kernels either way round; and what the weights' bytes take at `bus` GB/s (FLYX_BENCH_BUS, 1530 unless given)
-// plus a microsecond.  The sets of weights rotate through more than L2 holds (FLYX_BENCH_L2 set: one set, read from
+// kernels either way round; and, with FLYX_BENCH_BUS, what the weights' bytes take at that many GB/s plus a
+// microsecond.  The sets of weights rotate through more than L2 holds (FLYX_BENCH_L2 set: one set, read from
 // L2, and the group launched as one whose weights were asked ahead, blocks_ahead); every launch's outputs are
 // checked against a launch a run's on the first set (the same bits).  ROWS 17 to 48: a wide round's rows
 // (Launch::round_rows): a launch a run and 16 rows (every such launch reads its run's weights), a launch a run of
@@ -3242,11 +3234,14 @@ void bench_group(int argc, char** argv) {
   int floats = 0;
   for (int i = 0; i < n; ++i) at[i] = floats, floats += max_rows * widths[i];
   CK(cudaMalloc(&y, size_t(floats) * 4));
-  const double bus = std::getenv("FLYX_BENCH_BUS") ? std::atof(std::getenv("FLYX_BENCH_BUS")) : 1530;
   std::printf("%s, K %d, %d runs (", t->name, K, n);
   for (int i = 0; i < n; ++i) std::printf("%s%d:%d", i ? ", " : "", widths[i], input_of[i]);
-  std::printf("), %d inputs, %d columns, %.2f MB of weights: %.2f us at %.0f GB/s plus 1 us\n", inputs, columns,
-              bytes / 1e6, bytes / (bus * 1e3) + 1, bus);
+  std::printf("), %d inputs, %d columns, %.2f MB of weights", inputs, columns, bytes / 1e6);
+  if (const char* given = std::getenv("FLYX_BENCH_BUS")) {
+    const double bus = std::atof(given);
+    std::printf(": %.2f us at %.0f GB/s plus 1 us", bytes / (bus * 1e3) + 1, bus);
+  }
+  std::printf("\n");
   size_t set = 0;
   RoundGroupRun runs[kRoundGroupRuns];
   auto take = [&](size_t c) {

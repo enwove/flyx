@@ -1,9 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // cuda_bench loopctl [ROWS[,ROWS ...] [FLUSH_MB [REPS [f32]]]]: a round's cross-pass loop gate controllers
-// (loop_control) and its float32 router (router_f32) at Inkling-2-Mini's shape (hidden 2304, rank 64, 128 experts;
-// every matrix in bf16 values, 16 bits a value, or with f32 in float32), as a round's graph replays them: the
-// launches of 24 visits one after the other, each visit its own weights, for rounds of 1, 2, 4, 8, 16, 24, 32 and 48
-// rows:
+// (loop_control) and its float32 router (linear_f32, as a round runs a router of 128 outputs) at Inkling-2-Mini's
+// shape (hidden 2304, rank 64, 128 experts; every matrix in bf16 values, 16 bits a value, or with f32 in float32), as
+// a round's graph replays them: the launches of 24 visits one after the other, each visit its own weights, for rounds
+// of 1, 2, 4, 8, 16, 24, 32 and 48 rows:
 //   an attention block's three controllers and a MoE block's one, the gate's blocks taking 1, 2 and 4 outputs
 //   (option loop_gate_outs) and as the options and this GPU's table have it (the count in brackets); the router.
 // us a visit.  FLUSH_MB (200): megabytes a kernel reads between two visits, as a round's GEMMs between two blocks'
@@ -52,18 +52,11 @@ struct Bench {
   cudaStream_t st = nullptr;
   float *cur, *msg, *out, *scratch, *logits;
   std::vector<Visit> visits;
-  uint4* flush = nullptr;
-  uint32_t* flush_out = nullptr;
-  size_t flush_words = 0, flush_at = 0;
-  unsigned flush_blocks = 0;
-  static constexpr size_t kFlushPool = size_t(1) << 30;
+  L2Flush flush;
 
   // f32: the matrices in float32, else in bf16 values, 16 bits a value.
-  Bench(int flush_mb, bool f32) {
+  Bench(int flush_mb, bool f32) : flush(mem, flush_mb) {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    cudaDeviceProp prop;
-    CK(cudaGetDeviceProperties(&prop, 0));
-    flush_blocks = 2 * unsigned(prop.multiProcessorCount);
     auto weight = [&](size_t n, uint32_t seed, float lo, float span) {
       return f32 ? RoundWeight{rand_f(mem, n, seed, lo, span), nullptr}
                  : RoundWeight{nullptr, rand_b16(mem, n, seed, lo, span)};
@@ -84,11 +77,6 @@ struct Bench {
       q.router = weight(size_t(kExperts) * kH, seed + 9u, -0.2f, 0.4f);
       visits.push_back(q);
     }
-    if (flush_mb > 0) {
-      flush = mem.zeroed<uint4>(kFlushPool / sizeof(uint4));
-      flush_out = mem.zeroed<uint32_t>(1);
-      flush_words = (size_t(flush_mb) << 20) / sizeof(uint4);
-    }
     control(visits[0], 1, 1);  // once outside a graph: what the launches set up on their first call
     route(visits[0], 1);
     CK(cudaDeviceSynchronize());
@@ -96,12 +84,7 @@ struct Bench {
   ~Bench() { cudaStreamDestroy(st); }
   // Between two visits: the bytes other kernels read, then the kernel that writes the rows of n controllers.
   void between(int n, int rows) {
-    if (flush_words) {
-      const size_t pool = kFlushPool / sizeof(uint4);
-      if (flush_at + flush_words > pool) flush_at = 0;
-      k_flush_l2<<<flush_blocks, 256, 0, st>>>(flush + flush_at, flush_words, flush_out);
-      flush_at += flush_words;
-    }
+    flush(st);
     k_loopctl_rows<<<dim3(16, n), 256, 0, st>>>(cur, size_t(kMaxRows) * kH, size_t(rows) * kH);
   }
   // n controllers of the visit over `rows` rows, each on its own rows of cur and msg.
@@ -115,7 +98,8 @@ struct Bench {
   }
   void route(const Visit& v, int rows) {
     // (the router as a round launches it: its kExperts = 128 outputs are linear_f32's, gemm_router's are more)
-    linear_f32(cur, kH, v.router, kExperts, kH, logits, kExperts, rows, false, st);
+    const Launch l = BL(st);
+    linear_f32(cur, kH, v.router, kExperts, kH, logits, kExperts, rows, false, st, &l);
   }
 };
 
@@ -152,7 +136,7 @@ void bench_loopctl(int argc, char** argv) {
   for (int rows : row_counts) {
     // us a replay of a graph of the visits: what is between two of them for n controllers, then `launch`
     auto visits_us = [&](int n, auto&& launch) {
-      b.flush_at = 0;  // every graph of the row: the same bytes between its visits
+      b.flush.restart();  // every graph of the row: the same bytes between its visits
       return graph_us(b.st, [&] {
         for (int v = 0; v < kVisits; ++v) {
           b.between(n, rows);

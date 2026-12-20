@@ -62,15 +62,13 @@ struct Bench {
   MoeScratch msc{};
   std::vector<Visit> visits;
   std::vector<std::vector<BlockMat>> weights;  // [set][run]
-  uint4* flush = nullptr;
-  uint32_t* flush_out = nullptr;
-  size_t flush_words = 0, flush_at = 0, set = 0;
+  L2Flush flush;
+  size_t set = 0;
   int warm = 0;  // WARM
-  static constexpr size_t kFlushPool = size_t(1) << 30;
   static constexpr int kRuns = 4;
   static constexpr int kWidths[kRuns] = {6528, 24, 1024, 1024};
 
-  Bench(int flush_mb, int warm_parts) : warm(warm_parts) {
+  Bench(int flush_mb, int warm_parts) : flush(mem, flush_mb), warm(warm_parts) {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
@@ -126,11 +124,6 @@ struct Bench {
       }
       weights.push_back(w);
     }
-    if (flush_mb > 0) {
-      flush = mem.zeroed<uint4>(kFlushPool / sizeof(uint4));
-      flush_out = mem.zeroed<uint32_t>(1);
-      flush_words = (size_t(flush_mb) << 20) / sizeof(uint4);
-    }
     // Once outside a graph: what the launches set up on their first call (a capture allocates nothing).
     one(visits[0], kAttnRows, 1, 0);
     project(1);
@@ -157,11 +150,7 @@ struct Bench {
     l2_warm(r, side);
     for (const L2Ranges& w : windows)
       if (w.count) l2_warm(w, side);
-    if (!flush_words) return;
-    const size_t pool = kFlushPool / sizeof(uint4);
-    if (flush_at + flush_words > pool) flush_at = 0;
-    k_flush_l2<<<376, 256, 0, st>>>(flush + flush_at, flush_words, flush_out);
-    flush_at += flush_words;
+    flush(st);
   }
   SublayerPostConv post_conv(const Visit& v, int seq, bool direct) const {
     return SublayerPostConv{post_raw, v.conv_w, v.win[seq], kWinStride, kSlotCur, direct ? int(kSlotNext) : -1,

@@ -5727,8 +5727,8 @@ bool rel_round_steps(const KvRef& kv, int slots) {
 //   that runs 376 at once: 24 for one row, 16 a row for two).  An FP8 cache's keys are half the bytes and more
 //   work: its rows keep a block a split.
 // The waves, the rows and kRelRoundLongTiles are the counts no cell of `cuda_bench relround CTX 0 200 L0C48F0,L1C0F0`
-// (the lean loop with these counts against the loop with its tests and a block a split) is slower with on the GPUs
-// measured: an RTX PRO 6000 Blackwell, an RTX 5090 and an H100.
+// (the lean loop with these counts against the loop with its tests and a block a split) at 16 rows or fewer is
+// slower with on the GPUs measured: an RTX PRO 6000 Blackwell, an RTX 5090 and an H100.
 constexpr int kRelRoundWaves = 3, kRelRoundStreamRows = 2;
 RelRoundCtas rel_round_ctas(const Launch& L, bool fp8, bool lean, int rows, int nkv, int slots) {
   if (opts(L).attn_round_ctas > 0) {
