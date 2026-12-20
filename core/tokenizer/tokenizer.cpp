@@ -7,11 +7,9 @@
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
-#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-#include <xmmintrin.h>
-#endif
 
 #include "core/modelfile/modelfile.h"
+#include "core/prefetch.h"
 #include "core/resources/core_ledger.h"
 #include "core/tokenizer/utf8.h"
 #include "utf8proc.h"
@@ -350,26 +348,6 @@ uint32_t rd32(const char* p) {
   uint32_t v;
   std::memcpy(&v, p, 4);
   return v;
-}
-
-inline void prefetch_read(const void* p) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(p, 0, 1);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
-#else
-  (void)p;
-#endif
-}
-
-inline void prefetch_write(const void* p) noexcept {
-#if defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(p, 1, 1);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
-  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
-#else
-  (void)p;
-#endif
 }
 
 inline size_t merge_hash(uint64_t x) noexcept {
