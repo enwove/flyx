@@ -7243,23 +7243,27 @@ bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
   return true;
 }
 
+bool rel_attention_seqs_takes(const RelSeq* seqs, int rows, int nh, int nkv, int hd, int d_rel, int rel_extent,
+                              int window, int splits, const Launch& L) {
+  if (rel_seqs_kind(seqs, rows, hd, "rel_attention_seqs").mixed_fp8 || !attention_head_dim(hd)) return false;
+  // The far kernel is a launch's for every sequence or for none: where a sequence over a cache of a slot a position
+  // would take far tiles in a launch of its own and another's cache is a ring, the sequences are not taken together
+  // (each row keeps its own launch's bits).
+  const int slots = rel_round_slots(splits);
+  return !(rel_seqs_round(seqs, rows, slots).mixed && rel_round_shape(L, hd, nh, nkv, d_rel) &&
+           rel_round_far_least(L, true, rel_extent, window, splits, slots) > 0);
+}
+
 bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q, const float* r,
                         const float* rel_bias, const float* sink, int ld_sink, const float* gate, int ld_gate, int nh,
                         int nkv, int hd, int d_rel, int rel_extent, int window, float* out, int ld_out, float* partial,
                         int splits, const Launch& L, bool q8) {
   if (q8 && out) throw std::invalid_argument("rel_attention_seqs: Q8 output needs null out");
+  if (!rel_attention_seqs_takes(seqs, rows, nh, nkv, hd, d_rel, rel_extent, window, splits, L)) return false;
   const RelSeqsKind kind = rel_seqs_kind(seqs, rows, hd, "rel_attention_seqs");
-  if (kind.mixed_fp8 || (hd != 32 && hd != 64 && hd != 128 && hd != 256)) return false;
   if (!kind.any) return true;
   const float scale = 1.f / std::sqrt(float(hd));
-  const int slots = rel_round_slots(splits);
-  const RelSeqsRound round = rel_seqs_round(seqs, rows, slots);
-  // The far kernel is a launch's for every sequence or for none: where a sequence over a cache of a slot a position
-  // would take far tiles in a launch of its own and another's cache is a ring, the sequences are not taken together
-  // (each row keeps its own launch's bits).
-  if (round.mixed && rel_round_shape(L, hd, nh, nkv, d_rel) &&
-      rel_round_far_least(L, true, rel_extent, window, splits, slots) > 0)
-    return false;
+  const RelSeqsRound round = rel_seqs_round(seqs, rows, rel_round_slots(splits));
   const bool steps = round.steps, slot_a_position = round.slot_a_position;
   switch (hd) {
     case 32:

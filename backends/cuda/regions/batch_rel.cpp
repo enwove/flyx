@@ -569,14 +569,11 @@ bool rel_model(const flyx_bmodel* m) {
 // the conditions under which rel_attn_layer and moe_layer take those launches.  Their fused layers do (the generic
 // ones launch a sequence at a time), where a relative attention block runs its K and V ShortConv in its prep
 // (kv_conv_in_prep) and leaves its post-ShortConv to the next boundary's kernel (post_conv_pends), as an MoE block
-// with one does; its caches are ones its launches take together (rel_seqs_kernels: one kind of them), of a head dim
-// rel_attention_seqs takes, and not rings beside caches of a slot a position where a sequence's own launch would
-// take far key tiles (rel_attention_seqs refuses those: option attn_round_far, on the round kernel's shape, of a
-// layer without a window).
+// with one does; its caches are ones its launches take together (rel_seqs_kernels: one kind of them), in a table
+// rel_attention_seqs takes (rel_attention_seqs_takes).
 bool rel_one_launch(const BatchPass& bp) {
   const flyx_plan* p = bp.seq[0].p;
   const flyx_bmodel* m = bp.seq[0].s->m;
-  const KernelOptions& ko = m->opt.kernels;
   for (const signed char kernels : m->batch->seq_kernels)
     if (kernels < 0) return false;
   for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
@@ -590,13 +587,9 @@ bool rel_one_launch(const BatchPass& bp) {
     const auto* a = std::get_if<RelAttnBlock>(b);
     if (!a) continue;
     if (!fused || !kv_conv_in_prep(*a) || !a->post_conv || !post_conv_pends(bp.v.b, a->hidden)) return false;
-    if (a->hd != 32 && a->hd != 64 && a->hd != 128 && a->hd != 256) return false;
-    const bool far_tiles = a->window <= 0 && a->rel_extent > 0 && ko.attn_round_far > 0 && a->hd == 128 &&
-                           a->nkv > 0 && a->nh == 3 * a->nkv && a->d_rel == 16 && ko.attention != kAttnPerHead;
-    if (!far_tiles) continue;
-    bool ring = false, slot = false;
-    for (const Pass& q : bp.seq) (q.s->kv[size_t(a->kv)].ref().ring > 0 ? ring : slot) = true;
-    if (ring && slot) return false;
+    if (!rel_attention_seqs_takes(table_of(bp.seqs, a->sconv), bp.rows, a->nh, a->nkv, a->hd, a->d_rel,
+                                  a->rel_extent, a->window, kRoundSplits, bp.v.L))
+      return false;
   }
   return true;
 }
