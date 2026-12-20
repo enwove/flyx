@@ -2798,7 +2798,7 @@ bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int
                       const MoeScratch* sc, const Launch& L);
 // then (w set): the next block's norm of the rows out holds after, in 8 bits as rmsnorm_split writes them (its q8): in
 // the weighted sum's launch (moe_weighted_sum_norm) on more than 16 rows of MXFP4 experts with bf16 or MXFP8 inputs, or
-// a pass's 8-bit ones, where H % 32 == 0, H <= 5120, top_k <= 8, ld_out % 4 == 0 and out and bias lie on 16 bytes;
+// a pass's 8-bit ones, where H % 32 == 0, H <= 8192 (any top_k), ld_out % 4 == 0 and out and bias lie on 16 bytes;
 // else by rmsnorm_split after it.  The same bits either way.
 struct NextNorm {
   const float* w = nullptr;
@@ -2810,7 +2810,8 @@ void moe_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx,
               const uint8_t* act8 = nullptr, NextNorm then = {}, bool q8_ready = false);
 // The weighted sum of a pass's down rows (k_moe_weighted_sum's: out[r] (=|+=) sum_k ew[r, k] (down[r, k] +
 // bias[eidx[r, k]]), its sums column by column) and the norm of the rows it leaves in 8 bits (rmsnorm_split's q8 rows,
-// k_rmsnorm's sums), the rows r0 .. r0 + rows of a pass of total_rows: more than 16, H % 32 == 0, H <= 5120.
+// k_rmsnorm's sums), the rows r0 .. r0 + rows of a pass of total_rows: more than 16, H % 32 == 0, H <= 8192, any top_k
+// (up to 8 its weights in registers, past 8 read as the sum reaches them: the same FMAs).
 void moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
                            bool accumulate, const int* eidx, const float* bias, const NextNorm& norm, int rows, int r0,
                            int total_rows, const Launch& L);

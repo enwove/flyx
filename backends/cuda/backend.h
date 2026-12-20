@@ -353,7 +353,7 @@ struct BackendOptions {
 };
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
 // The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
-// ledger's threads less the lead's, at most HybridPool::kDefaultMaxThreads), and a RowPool's
+// ledger's threads less the lead's, at most HybridPool::kMaxThreads), and a RowPool's
 // (RowPool::default_threads, within the ledger's under a quota).  runtime/offload/expert_path_rates.cpp.
 int hybrid_pool_threads(const BackendOptions& o);
 int effective_hybrid_threads(const BackendOptions& o);

@@ -1275,9 +1275,7 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
 // 16 / MT warps take 8 columns at a time, `sets` times: a warp takes the MMA kernel's four warps' stream groups in
 // turn (their trees in registers, then the tree's last two steps), a unit's weights decoded once for its MT tiles of
 // 16 rows, so the rows are staged once for 128 sets / MT columns, not once a span for 16, with no barrier a span.  K
-// up to kMoeWideMaxK: the rows' values, scales and sums in shared memory (moe_wide_layout).
-constexpr int kMoeWideMaxK = 4096;
-constexpr size_t kMoeWideMaxSmem = 96 * 1024;
+// as long as the rows' values, scales and sums fit a block's shared memory (moe_wide_layout; moe_wide_room).
 struct MoeWideLayout {
   int lda, dld, sld;  // a row's bytes of values (K rounded up to 128 and 32 more: 8 rows' uint2 loads avoid
                       // bank conflicts), words of scales (odd), of sums (twice odd)
@@ -1707,7 +1705,21 @@ constexpr int kMoeMmaCT = std::is_same_v<F, FMXFP4> ? 8 : 2;
 // rows, 14 -> 19 TOPS), else 16.  The same bits at every height: a row's sums are its own.
 template <class F>
 int moe_wide_rows(int M, int n_experts, int K) {
-  return M >= 32 * n_experts && K <= 1536 && moe_wide_layout<F>(K, 32).bytes <= kMoeWideMaxSmem ? 32 : 16;
+  return M >= 32 * n_experts && K <= 1536 && moe_wide_layout<F>(K, 32).bytes <= device_max_smem_optin() ? 32 : 16;
+}
+
+// The dynamic shared memory an instance of the wide kernel may take: the device's opt-in limit for a block
+// (cudaDevAttrMaxSharedMemoryPerBlockOptin, device_max_smem_optin: 99 KB on sm_86, sm_89 and sm_120, 163 KB on A100,
+// 227 KB on H100 and B200; the kernel declares no static shared memory), opted in once, else a block's default 48 KB.
+// A task's rows of K past 4,096 thus stay on the wide kernel where the device holds them (H100's and B200's rows of
+// 6,144 and 7,168 values), the MMA kernel past it: the same bits either way.
+template <class F, bool FUSE_ACT, int MT, bool MACT>
+size_t moe_wide_room() {
+  static const size_t room = [] {
+    const size_t optin = device_max_smem_optin();
+    return set_dynamic_smem(k_moe_blocks_q8_wide<F, FUSE_ACT, MT, MACT>, optin) ? optin : size_t(48 * 1024);
+  }();
+  return room;
 }
 
 // The MMA kernels on tasks of `rows` rows (16, or 32 where moe_wide_rows gives them: always the wide kernel's two
@@ -1736,15 +1748,13 @@ void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
   const bool cheap = F::kValues == 32 && F::kFlatRun == 0;
   const bool dense = kMoeMmaCT<F> == 2 && max_tiles >= 4 * W.n_experts;
   const bool wide = !cheap || K <= 1024 || rows == 32 || dense;
-  if (wide && K <= kMoeWideMaxK && lay.bytes <= kMoeWideMaxSmem) {
+  const size_t room = rows == 32 ? moe_wide_room<F, FUSE_ACT, 2, MACT>() : moe_wide_room<F, FUSE_ACT, 1, MACT>();
+  if (wide && lay.bytes <= room) {
     // A warp's column sets: 4 where there are many tasks (an RTX 5060 Ti, 26B-A4B's experts in a pass of 4096 rows:
     // 26 -> 28 TOPS gate|up, 13 -> 14 down; at 256 rows one is as fast), so its block stages its rows for 512 columns
     const int N_work = FUSE_ACT ? I_or_H : W.N, sets = max_tiles >= 1024 ? 4 : 1;
     auto run = [&](auto mt) {
       constexpr int MT = decltype(mt)::value;
-      static const bool ready =
-          set_dynamic_smem(k_moe_blocks_q8_wide<F, FUSE_ACT, MT, MACT>, kMoeWideMaxSmem);
-      (void)ready;
       k_moe_blocks_q8_wide<F, FUSE_ACT, MT, MACT>
           <<<dim3(ceil_div(N_work, 128 / MT * sets), max_tiles), 512 / MT, lay.bytes, st>>>(
               block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,

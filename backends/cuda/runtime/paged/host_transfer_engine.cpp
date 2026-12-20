@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
@@ -20,8 +21,9 @@ namespace flyx::cuda::paged {
 
 HostTransferEngine::HostTransferEngine(BytesCallback on_pinned_bytes, bool use_write_combined)
     : on_pinned_bytes_(std::move(on_pinned_bytes)), use_write_combined_(use_write_combined) {
-  const unsigned hw = std::thread::hardware_concurrency();
-  n_workers_ = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
+  // The processors this process may run on (a container's cpuset, not the machine's), one worker for every four of
+  // them: the 2 to 4 of a desktop as before, up to 16 on a server whose memory has the channels for them.
+  n_workers_ = size_t(host_copy_threads(process_cpus()));
 }
 
 HostTransferEngine::~HostTransferEngine() {

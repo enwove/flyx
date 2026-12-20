@@ -68,8 +68,8 @@ inline size_t hybrid_scratch_bytes(const HybridScratchShape& s, int threads) {
 
 class HybridPool {
  public:
-  // threads: workers (0: pool_threads of this process's cpu_budget, at most kDefaultMaxThreads; the engine passes its
-  // ledger's: hybrid_pool_threads); isa: the widest instruction set to use.  A worker the system cannot start (a
+  // threads: workers (0: default_threads of this process's cpu_pool_threads; at most kMaxThreads; the engine passes
+  // its ledger's: hybrid_pool_threads); isa: the widest instruction set to use.  A worker the system cannot start (a
   // container's pids limit, ulimit -u) throws the std::system_error after the workers started so far are stopped and
   // joined: the caller goes on without the pool.
   HybridPool(int threads, CpuIsa isa);
@@ -148,7 +148,12 @@ class HybridPool {
   bool down_mode(int rows) const { return down_arm(revision(rows)); }
 
   static constexpr int kAwakeMs = 50, kRoundMaxMs = 1000;
-  static constexpr int kDefaultMaxThreads = 16;
+  // The pool's own ceiling (a visit's chunks and the job budget are sized for it), for a count given or the default.
+  static constexpr int kMaxThreads = 64;
+  // The workers by default for `cores` usable cores: every core but the lead's, up to kMaxThreads.  No lower cap: the
+  // planner prices the hybrid by rates measured on these same workers (expert_path_rates.cpp), so a server whose
+  // memory feeds more of them than a desktop's (12 DDR5 channels against 2) is priced with them.
+  static int default_threads(int cores) { return std::clamp(cores - 1, 1, kMaxThreads); }
 
  private:
   // A worker's loop (`index` 0: the lead), until stop_workers.
