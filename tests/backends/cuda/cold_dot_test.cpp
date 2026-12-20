@@ -41,6 +41,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "core/interfaces/atomic_file.h"
+#include "core/os/os.h"
 #include "ops/activation/ref.h"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
@@ -347,8 +348,12 @@ int main() {
     // Shared atomic file writer and bounded reader: creates missing non-ASCII parent directories (wide-path safe on
     // Windows), stages via a unique sibling file (never touching a pre-existing .part), cleans up temp files on
     // failure, handles concurrent writers cleanly, retries transient Windows sharing violations, and bounds reads.
+    // The directory is this process's own: the block starts by deleting it, so a second cold_dot_test running at the
+    // same time (another build's suite, another worktree's) would delete it under the first one's writers.
     namespace fs = std::filesystem;
-    const fs::path uni_root = fs::temp_directory_path() / std::u8string(u8"flyx_atomic_测试_日本語");
+    const auto pid = std::to_string(os::process_id());
+    const fs::path uni_root =
+        fs::temp_directory_path() / (std::u8string(u8"flyx_atomic_测试_日本語_") + std::u8string(pid.begin(), pid.end()));
     const fs::path target = uni_root / std::u8string(u8"子目录") / std::u8string(u8"learned-0123456789abcdef.txt");
     std::error_code ec;
     fs::remove_all(uni_root, ec);
