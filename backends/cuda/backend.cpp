@@ -1028,7 +1028,7 @@ const std::vector<OptionSpec>& option_specs() {
       table_whole_opt("guess_k", &KernelOptions::guess_k, &BackendOptions::guess_k_given),
       kernel_whole_opt("prefetch", &KernelOptions::prefetch, 0, 15),
       table_whole_opt("prefetch_k", &KernelOptions::prefetch_k, &BackendOptions::prefetch_k_given),
-      table_whole_opt("round_wide", &KernelOptions::round_wide, &BackendOptions::round_wide_given, 0, INT_MAX,
+      table_whole_opt("round_wide", &KernelOptions::round_wide, &BackendOptions::round_wide_given, 16, kRoundWideRows,
                       round_wide_takes),
       kernel_flag_opt("side_loop_msg", &KernelOptions::side_loop_msg),
       kernel_flag_opt("side_companion", &KernelOptions::side_companion),

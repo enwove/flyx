@@ -156,9 +156,8 @@ int gemm_blocks_round_default_kernel(int tuning, int dtype, int N, int rows) {
   return default_round_rule(tuning, dtype, N, rows).kernel;
 }
 
-// The rows of a wide round one launch takes: 16, or as many as the options let the split kernel take at once
-// (KernelOptions::round_wide), kRoundWideRows at most.
-int round_wide_rows(const Launch& L) { return std::clamp(opts(L).round_wide, 16, kRoundWideRows); }
+// The rows of a wide round one launch takes: KernelOptions::round_wide, 16 or kRoundWideRows.
+int round_wide_rows(const Launch& L) { return opts(L).round_wide; }
 
 namespace {
 // The launcher of 17..kRoundWideRows rows of a wide round on a layer of this type; nullptr where the type has none
@@ -391,7 +390,7 @@ void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K
   const int n_parts = round_parts(rows, L, parts);
   for (int p = 0; p < n_parts; ++p) {
     const RoundPart part = parts[p];
-    const Scratch from = n_parts == 1 ? scratch(L) : round_rows_from(scratch(L), size_t(inputs) * part.row0, K);
+    const Scratch from = round_rows_from(scratch(L), size_t(inputs) * part.row0, K);
     Launch on = L;
     on.scratch = &from;
     RoundGroupRun mine[kRoundGroupRuns];

@@ -281,9 +281,9 @@ struct KernelOptions {
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
   int round_wide = 16;        // a wide round's rows (17 and more) of a GEMM on packed weights with 8-bit inputs: the
                               // rows a launch takes, 16 (a launch of the rules' kernel every 16 rows, each reading
-                              // the weights) or up to kRoundWideRows (the split kernel's launch, a slice of 16 rows
-                              // an MMA: the weights read once); 0: 16; the backend: the GPU's own table's where
-                              // it says (gemm_tuning_round_wide) unless option round_wide does.  Same bits
+                              // the weights) or kRoundWideRows (the split kernel's launch, a slice of 16 rows an MMA:
+                              // the weights read once); the backend: the GPU's own table's where it says
+                              // (gemm_tuning_round_wide) unless option round_wide does.  Same bits
   int rel_wide_least = 0;     // a wide round's relative attention (rel_round_ctas): the least blocks it gives a row
                               // and KV head, as many as kRelRoundWaves waves of the blocks the GPU runs at once
                               // hold; 0: the rule of a round of 16 rows or fewer.  The backend and cuda_bench: the
@@ -819,7 +819,7 @@ constexpr int kRoundParts16 = FLYX_MAX_WIDE_ROWS / 16;  // the most parts of a r
 struct RoundPart {
   int row0 = 0, rows = 0;  // its first row and its rows
 };
-// The rows a launch of a wide round takes (16 to kRoundWideRows), and the parts of a round of `rows` rows
+// The rows a launch of a wide round takes (16 or kRoundWideRows), and the parts of a round of `rows` rows
 // (parts[kRoundParts16]; their number): one part up to 16 rows.
 int round_wide_rows(const Launch& L);
 int round_parts(int rows, const Launch& L, RoundPart* parts);
