@@ -12,6 +12,8 @@
 
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/plan/hardware_speeds.h"
+#include "core/session/snapshot_worth.h"
 #include "core/session/store.h"
 #include "tests/common/check.h"
 
@@ -61,6 +63,46 @@ int load(flyx_seq* seq, const flyx_host_pieces* src, uint64_t bytes, int32_t) {
 }
 
 int host_allocations = 0, host_frees = 0;
+
+// A checkpoint's snapshot is kept at the floor (one default prompt pass) on any device, and below it only where the
+// device measured its rates and the copy out and back costs less than recomputing the tokens.
+void snapshot_worth_crossover() {
+  using flyx::kSnapshotFloorTokens;
+  using flyx::SnapshotRates;
+  using flyx::snapshot_worth;
+  const SnapshotRates unpriced{};
+  check(!snapshot_worth(kSnapshotFloorTokens - 1, 1.0e15, 1, unpriced), "below the floor, unmeasured rates keep none");
+  check(snapshot_worth(kSnapshotFloorTokens, 0.0, uint64_t(1) << 40, unpriced), "at the floor, kept on any device");
+
+  // 50 GB/s each way and a snapshot of 64 MiB (a recurrent state's, whatever the tokens): 2.684 ms out and back.
+  // Recomputing a token is 2 GFLOP at 100 TFLOP/s, 0.02 ms: the crossover is at 134.2 tokens.
+  SnapshotRates rates;
+  rates.save_bytes_per_ms = rates.load_bytes_per_ms = 50.0e6;
+  rates.recompute_flops_per_ms = 1.0e11;
+  auto worth = [&](size_t tokens) { return snapshot_worth(tokens, 2.0e9 * double(tokens), uint64_t(64) << 20, rates); };
+  check(!worth(1) && !worth(134) && worth(135) && worth(kSnapshotFloorTokens - 1),
+        "measured rates: kept from the copy/recompute crossover (134.2 tokens) on");
+  check(!snapshot_worth(0, 0.0, 0, rates), "no tokens: nothing to keep");
+  check(!snapshot_worth(200, 0.0, 1, rates), "no recompute price: kept only at the floor");
+
+  // Priced only where the device measured each rate the price reads.
+  flyx::plan::HardwareSpeeds hs;  // every rate a prior
+  hs.pcie_h2d_bytes_per_ms = 52.0e6;
+  hs.pcie_d2h_bytes_per_ms = 48.0e6;
+  hs.gpu_compute_flops_per_ms = 1.0e11;
+  hs.gemm_anchors = {{1, 1.0e10}, {256, 1.0e11}};
+  check(!flyx::measured_snapshot_rates(hs, 256).priced(), "prior rates price no snapshot");
+  hs.stamp_probe(flyx::plan::SpeedParam::pcie_h2d);
+  hs.stamp_probe(flyx::plan::SpeedParam::pcie_d2h);
+  check(!flyx::measured_snapshot_rates(hs, 256).priced(), "a GEMM rate seeded, not yet observed, prices none");
+  hs.stamp_observed(flyx::plan::SpeedParam::gpu_compute);
+  const SnapshotRates measured = flyx::measured_snapshot_rates(hs, 256);
+  check(measured.priced() && measured.save_bytes_per_ms == 48.0e6 && measured.load_bytes_per_ms == 52.0e6 &&
+            measured.recompute_flops_per_ms == hs.effective_flops_per_ms(256),
+        "measured rates: D2H out, H2D back, the pass width's GEMM rate");
+  hs.is_cpu_backend = true;
+  check(!flyx::measured_snapshot_rates(hs, 256).priced(), "a backend of fixed rates (cpu_ref) prices none");
+}
 }  // namespace
 
 int main() {
@@ -527,5 +569,6 @@ int main() {
     }
   }
   fs::remove(dir);
+  snapshot_worth_crossover();
   return flyx::test::finish("snapshot_store_test");
 }
