@@ -2394,16 +2394,23 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
                   ": short-tail windowed prefill with a split ending inside a window matches pinned bit-for-bit");
         // Budget contract (AGENTS.md): under finite WDDM auto budget even when a single session uses <25% of it
         // (picking 0 pageable layers at seq_size()), seq_size() must still bound full-spill VRAM and host memory.
-        auto auto_big = make(model, backend, false, "", fp8, base + ",pageable_kv=auto,pinned_host_mb=8192", false,
-                             512, kReferenceWidth, false, 0, method, 0, 48);
+        // Compared at paged's round width: wide=auto widens an NVFP4 stack's rounds to FLYX_MAX_WIDE_ROWS only where
+        // the device has 24 GB free as the engine opens (CUDA settle_rows), which other processes' memory decides
+        // (ctest -j 8 on a 32 GB card: paged opened wide, auto_big narrow, its quote a granule short of paged's).
+        const std::string paged_width = sz_pg.wide_rows > FLYX_MAX_ROWS ? ",wide=1" : ",wide=0";
+        auto auto_big = make(model, backend, false, "", fp8,
+                             base + ",pageable_kv=auto,pinned_host_mb=8192" + paged_width, false, 512,
+                             kReferenceWidth, false, 0, method, 0, 48);
         flyx_seq_size sz_auto{};
         const flyx_seq_layout la = auto_big->kv_layout();
         const bool ok_auto = auto_big->api()->seq_size(auto_big->bmodel(), &la, &sz_auto) == 0;
-        check(ok_auto && sz_auto.device >= sz_pg.device && sz_auto.host >= sz_pg.host,
+        check(ok_auto && sz_auto.wide_rows == sz_pg.wide_rows && sz_auto.device >= sz_pg.device &&
+                  sz_auto.host >= sz_pg.host,
               std::string("pageable_kv=auto (<25% budget), ") + method + (fp8 ? ", fp8" : ", binary16") +
                   ": seq_size bounds full-spill VRAM (" + std::to_string(sz_auto.device) + " >= " +
                   std::to_string(sz_pg.device) + ") and host (" + std::to_string(sz_auto.host) + " >= " +
-                  std::to_string(sz_pg.host) + ")");
+                  std::to_string(sz_pg.host) + ") at " + std::to_string(sz_pg.wide_rows) + "-row rounds (" +
+                  std::to_string(sz_auto.wide_rows) + ")");
       }
     // Rollback (edited prompt), checkpoint restore, and cross-mode snapshots (pinned <-> pageable).
     {
@@ -2546,20 +2553,26 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
     {
       auto ad_pin = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=off", false, 512, -1, false, 0,
                          "strata:2", 0, 64, 1);
-      auto ad_pg = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=on", false, 512, -1, false, 0,
-                        "strata:2", 0, 64, 1);
-      auto ad_auto0 = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=auto,pinned_host_mb=0", false, 512,
-                           -1, false, 0, "strata:2", 0, 64, 1);
       flyx_seq_size sz_ad_pin{}, sz_ad_pg{}, sz_ad_auto0{};
-      const flyx_seq_layout l_ad_pin = ad_pin->kv_layout(), l_ad_pg = ad_pg->kv_layout(),
-                            l_ad_auto0 = ad_auto0->kv_layout();
-      const bool ok_ad_sz = ad_pin->api()->seq_size(ad_pin->bmodel(), &l_ad_pin, &sz_ad_pin) == 0 &&
-                            ad_pg->api()->seq_size(ad_pg->bmodel(), &l_ad_pg, &sz_ad_pg) == 0 &&
+      const flyx_seq_layout l_ad_pin = ad_pin->kv_layout();
+      const bool ok_ad_pin = ad_pin->api()->seq_size(ad_pin->bmodel(), &l_ad_pin, &sz_ad_pin) == 0;
+      // The three at ad_pin's round width, which wide=auto takes from the device's free memory as each one opens (the
+      // full-spill bound above).
+      const std::string pin_width = sz_ad_pin.wide_rows > FLYX_MAX_ROWS ? ",wide=1" : ",wide=0";
+      auto ad_pg = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=on" + pin_width, false, 512, -1,
+                        false, 0, "strata:2", 0, 64, 1);
+      auto ad_auto0 = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=auto,pinned_host_mb=0" + pin_width,
+                           false, 512, -1, false, 0, "strata:2", 0, 64, 1);
+      const flyx_seq_layout l_ad_pg = ad_pg->kv_layout(), l_ad_auto0 = ad_auto0->kv_layout();
+      const bool ok_ad_sz = ok_ad_pin && ad_pg->api()->seq_size(ad_pg->bmodel(), &l_ad_pg, &sz_ad_pg) == 0 &&
                             ad_auto0->api()->seq_size(ad_auto0->bmodel(), &l_ad_auto0, &sz_ad_auto0) == 0;
-      check(ok_ad_sz && sz_ad_auto0.device >= sz_ad_pin.device && sz_ad_auto0.device >= sz_ad_pg.device,
+      check(ok_ad_sz && sz_ad_pg.wide_rows == sz_ad_pin.wide_rows && sz_ad_auto0.wide_rows == sz_ad_pin.wide_rows &&
+                sz_ad_auto0.device >= sz_ad_pin.device && sz_ad_auto0.device >= sz_ad_pg.device,
             "pageable_kv=auto adaptive MTP: seq_size bounds both pinned adaptive (" +
                 std::to_string(sz_ad_pin.device) + ") and paged flat (" + std::to_string(sz_ad_pg.device) +
-                ") <= " + std::to_string(sz_ad_auto0.device));
+                ") <= " + std::to_string(sz_ad_auto0.device) + " at " + std::to_string(sz_ad_pin.wide_rows) +
+                "-row rounds (" + std::to_string(sz_ad_pg.wide_rows) + ", " + std::to_string(sz_ad_auto0.wide_rows) +
+                ")");
       Session sp(ad_pin.get()), sg(ad_pg.get());
       check(sp.init(&err) && sg.init(&err), "pageable_kv=on adaptive: init sessions");
       const auto tp = gen(sp, prompt, N).tokens, tg = gen(sg, prompt, N).tokens;
