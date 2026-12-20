@@ -5,7 +5,8 @@
 // are priced by the same formulas at their own rows, so the crossover between paths moves with the rows alone.
 //
 //   host_read  pinned host copy, every GEMM reads it in place over the link (zero-copy, no device bytes):
-//                T_host_read(R) = max(bytes / host_read_bw, T_gpu(R))
+//                T_host_read(R) = max(bytes / host_read_bw, T_gpu(R)); host_read_bw the backend's measured GEMV
+//                rate where it gave one
 //   streamed   pinned or pageable host copy, copied into a device arena a step ahead of its use (the walk's
 //              pull_before_first and pull_for_next; a decode round's through the backend's decode dense ring) by async
 //              DMA that overlaps the previous step's kernels; a pageable copy is first staged into the pinned ring:

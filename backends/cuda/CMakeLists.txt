@@ -134,6 +134,7 @@ set(FLYX_CUDA_HOST_SOURCES
   loader/draft_experts.cpp loader/weights.cpp
   runtime/offload/expert_path_rates.cpp
   runtime/module_loading.cpp
+  runtime/offload/dense_read.cpp
   runtime/offload/ddr_envelope.cpp
   runtime/offload/dense_cpu_mlp_runtime.cpp
   runtime/cpu_execution.cpp

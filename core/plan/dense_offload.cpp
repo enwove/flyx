@@ -33,7 +33,9 @@ DenseRates DenseRates::of(const HardwareSpeeds& speeds) {
   const HardwareSpeeds def = HardwareSpeeds::conservative_defaults();
   DenseRates r;
   r.h2d_bytes_per_ms = positive_or(speeds.pcie_h2d_bytes_per_ms, def.pcie_h2d_bytes_per_ms);
-  r.mapped_bytes_per_ms = positive_or(speeds.mapped_read_bytes_per_ms(), r.h2d_bytes_per_ms);
+  // A dense layer read in place: the GEMV's measured rate where the backend gave one, else the generic mapped read.
+  r.mapped_bytes_per_ms = positive_or(speeds.dense_host_read_bytes_per_ms,
+                                     positive_or(speeds.mapped_read_bytes_per_ms(), r.h2d_bytes_per_ms));
   r.stage_bytes_per_ms =
       positive_or(speeds.stage_bytes_per_ms, positive_or(speeds.decode_copy_bytes_per_ms, def.stage_bytes_per_ms));
   r.hbm_bytes_per_ms = positive_or(speeds.gpu_hbm_bytes_per_ms, def.gpu_hbm_bytes_per_ms);
@@ -145,6 +147,13 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
         const double visits = double(std::max(req.objects[i].visits, 1));
         serial_pcie[i] =
             visits * double(req.objects[i].bytes - req.objects[i].cpu.mlp_bytes) / rates.h2d_bytes_per_ms;
+      } else if (speeds.dense_host_read_bytes_per_ms > 0.0) {
+        // A measured in-place read holds the link for as long as it reads, not for the time a copy of its bytes
+        // would: a GEMV reading host pages below the link's rate leaves the copies no room beside it (an RTX 5060 Ti
+        // under Windows reads them at 12.6 GB/s beside 26.1 GB/s of DMA; half its 42 overflow layers read in place
+        // beside the other half streamed decode at 660 ms a token, all of them streamed at 494).
+        const double visits = double(std::max(req.objects[i].visits, 1));
+        serial_pcie[i] = std::max(price[i].dma_ms, visits * double(req.objects[i].bytes) / rates.mapped_bytes_per_ms);
       } else {
         serial_pcie[i] = price[i].dma_ms;
       }
