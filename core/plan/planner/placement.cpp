@@ -852,6 +852,12 @@ PlacementResult choose_placement(const PlacementInput& in) try {
           last_held = floor;
         }
       }
+      // The arena can cut through a live pool slot. Filling the remaining
+      // bytes with optional promotions can force every survivor to move
+      // when that gap and the tail each hold a fraction of a group.
+      const auto* live = req && !in.access.rows && in.price_move_in && !try_all
+                             ? req->state.active_weights.get()
+                             : nullptr;
       while (room && !budget.exhausted) {
         auto partial = base;
         uint64_t used = 0;
@@ -863,6 +869,9 @@ PlacementResult choose_placement(const PlacementInput& in) try {
           relief = spill;
         for (int id : order)
           if (sizes[id] <= room - used) {
+            if (live && !live->resident.empty() && m.objects[id].kind == ObjectKind::expert_group &&
+                room - used - sizes[id] < sizes[id] && !live->resident.contains(object_key_of(m.objects[id])))
+              continue;
             if (!req && floor_fits) {
               if (priority[id] < -1e-9) continue;
               if (priority[id] < 1e-9 && !in.price_move_in &&

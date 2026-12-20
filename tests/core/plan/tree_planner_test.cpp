@@ -296,6 +296,39 @@ void retain_live_weights() {
   req.state.budgets.device_bytes = MiB / 2;
   const auto tight = Planner().plan(req);
   CHECK(tight.ok && tight.host_read_keys.size() == m.objects.size());
+
+  // Optional expert promotions must leave a group of slack for the gap
+  // between the pass arena and the first surviving resident slot.
+  ResourceManifest experts;
+  active->resident.clear();
+  active->known_classes_mask = ~0u;
+  for (int layer = 0; layer < 12; ++layer) {
+    ResourceObject obj;
+    obj.kind = ObjectKind::expert_group;
+    obj.owner = {OwnerKind::layer, layer};
+    obj.expert_count = 1;
+    obj.bytes = MiB;
+    const int id = experts.add_object(obj);
+    if (id == 0) active->resident[object_key_of(experts.objects[id])] = {MiB, false};
+  }
+  for (int pass = 0; pass < 4; ++pass)
+    for (const auto& obj : experts.objects) {
+      auto& step = experts.steps.emplace_back();
+      step.physical_layer = obj.owner.index;
+      step.rows = 2;
+      step.uses.push_back({obj.id, 0, obj.bytes, Access::read});
+    }
+  hw.pcie_h2d_bytes_per_ms = 8 * MiB;
+  req.state.budgets.device_bytes = 6 * MiB;
+  req.state.held_granule_bytes = MiB;
+  req.work.rows = 2;
+  req.build_manifest = [&](const ManifestRequest&) { return experts; };
+  auto padded = Planner().plan(req);
+  CHECK(padded.ok && padded.resident_keys.size() == 5);
+  CHECK(padded.resident_keys.contains(object_key_of(experts.objects.front())));
+  active->resident.clear();
+  const auto empty = Planner().plan(req);
+  CHECK(empty.ok && empty.resident_keys.size() == 6);
 }
 
 void shared_capacity() {
