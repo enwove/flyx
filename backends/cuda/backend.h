@@ -145,7 +145,8 @@ inline void destroy_side(SideStream& s) {
 //   gdn_round_cluster=0   that one kernel as one CTA a head, not a cluster of blocks (sm_90 and later; the same bits,
 //                         what GPUs before sm_90 run)
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
-//   round_glu=0           a round's GLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
+//   round_glu=0           a round's GLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits;
+//                         NVFP4 weights on both sides, 1..16 rows: gemm_fp4_glu; the same bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream
 //   round_wide=16|32      a wide round's rows of a GEMM on packed weights in 8 bits a launch takes (the GPU's own
 //                         table's blocks_round_wide, else 16).  A release build compiles the kernel of a 32-row
@@ -472,6 +473,13 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
                    const float* bias = nullptr);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
+// A fused MLP's gate|up GEMM, its GLU act(g) u and its down GEMM: y (+)= down(act(gate(x)) up(x)), x the rows
+// (null: the launch's scratch, a fused producer's, as gemm_presplit reads them), proj [rows][ld_proj] (ld_proj >= 2 I)
+// the gate|up rows.  gemm (or gemm_presplit), swiglu_split (act, exact) and gemm_presplit, or for NVFP4 weights on both
+// sides where gemm_fp4_glu_takes says (1..16 rows, option round_glu) the GLU in the gate|up GEMM's epilogue, its bf16
+// rows in proj, and the down GEMM on them: the same bits, a launch and the float32 rows fewer.
+void mlp_glu_down(const float* x, int ldx, const Lin& w_gu, const Lin& w_down, int H, int I, float* proj, int ld_proj,
+                  float* y, int ldy, int rows, bool accumulate, int act, bool exact, const Launch& L);
 // A round's projections on packed weights of one type whose inputs, in 8 bits, are in the launch's scratch already,
 // one input after the other (gemm_blocks_round_group): each run the bits of gemm_presplit on its input's rows.
 void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked = false);

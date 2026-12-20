@@ -230,6 +230,7 @@ int report_result() {
 
 void run_shard_gemm() {
   test_gemm();
+  test_gemm_fp4_glu();  // the NVFP4 decode gate|up GEMM with the GLU in its epilogue
   test_gemm_round();
   test_gemm_tables_compiled();
   test_gemm_tuning_auto();

@@ -434,7 +434,8 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
         rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, R, H, st);
         gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, R, false, L);
       }
-      if (fused && can_stage_lin(l.w_gu, H, R, L)) {
+      const bool gu_staged = fused && can_stage_lin(l.w_gu, H, R, L);
+      if (gu_staged) {
         const bool q8 = l.w_gu.q8_inputs();
         for (size_t g = 0; g < n; ++g) {
           Scratch sc = slice_scratch(*L.scratch, int(g * B), H, q8);
@@ -443,17 +444,16 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
           grouped_conv_split(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, l.mlp_base, H, Tp, b.conv_group,
                              B, seq_L, q8);
         }
-        gemm_presplit(l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, R, false, L);
       } else {
         for (size_t g = 0; g < n; ++g)
           grouped_conv(df.dh + g * B * H, H, df.ddelta + g * B * 2 * TG, 2 * TG, l.mlp_base, H, Tp, b.conv_group,
                        df.dhc + g * B * H, H, B, false, st);
-        gemm(df.dhc, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, R, false, L);
       }
-      if (fused) {
-        swiglu_split(df.dproj, df.ld_dproj, I, R, L, l.w_down.q8_inputs());
-        gemm_presplit(l.w_down, H, I, df.dtmp, H, R, false, L);
+      if (fused) {  // (mlp_glu_down: the GLU in the gate|up GEMM's epilogue where it takes the rows)
+        mlp_glu_down(gu_staged ? nullptr : df.dhc, H, l.w_gu, l.w_down, H, I, df.dproj, df.ld_dproj, df.dtmp, H, R,
+                     false, FLYX_MOE_SWIGLU, false, L);
       } else {
+        gemm(df.dhc, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, R, false, L);
         swiglu(df.dproj, df.ld_dproj, I, df.dact, df.ld_dact, R, st);
         gemm(df.dact, df.ld_dact, l.w_down, H, I, df.dtmp, H, R, false, L);
       }

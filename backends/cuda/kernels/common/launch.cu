@@ -234,6 +234,15 @@ Scratch side_scratch(const Scratch& s) {
   return g;
 }
 
+Scratch planes_scratch(const Scratch& s, bf16* planes, int rows, int K) {
+  Scratch g = s;
+  g.planes = planes;
+  g.planes_rows = rows;
+  g.planes_k = K;
+  g.planes_gap = size_t(rows) * size_t(K);
+  return g;
+}
+
 Scratch group_input(const Scratch& s, int input, int rows, int K) {
   const size_t at = size_t(input) * size_t(rows) * size_t(K);
   check_fits(at + size_t(rows) * size_t(K), s.q8_round_cap, "a group's input in 8 bits");

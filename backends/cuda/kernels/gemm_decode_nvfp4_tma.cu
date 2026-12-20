@@ -31,6 +31,15 @@
 // block an even share of the units, a tile's chunks summed in registers where one block has them all, otherwise
 // left in round_parts and added in order by the warp whose chunks complete the tile's count (round_count, back to zero
 // for the next launch).  Neither changes a bit.
+//
+// GLU (gemm_fp4_tma_glu: an MLP's gate|up weights W [2 I, K], out [rows][I] = bf16(act(gate) up), whole tiles): tile
+// T's BN shared-memory rows are gates T BN / 2 .. + BN / 2 - 1 (rows 0 .. BN / 2 - 1, from one TMA box of BN / 2 rows)
+// and the ups I rows on (rows BN / 2 .., a second box; past W's 2 I rows zeros), a stage's bytes as before.  A
+// consumer warp's MMA tile i takes gate rows w = BN / 2 / CW w' + 8 i + g as its A rows g and their ups w + BN / 2 as
+// rows g + 8 (both w & 7 == g), so a lane's D elements e and e + 2 are gate and up of one output and row, and the
+// epilogue is registers alone: each times its row scale as the direct store's product, then swiglu_split's
+// activation (eval_glu_act) and bf16 rounding.  A weight row's loads, K positions, MMAs and sums are its own wherever
+// its tile puts it, so g and u are gemm_fp4_tma's (and the plain kernel's) bits.
 #include <cuda.h>
 
 #include <algorithm>
@@ -64,6 +73,8 @@ struct Params {
   float* parts;       // split: the chunks' sums of tiles blocks share, [chunks][rows][N]
   int* count;         // split: chunks of a tile's warp in parts so far [tiles][CW], zero between launches
   int ldy, N, K, rows, chunks, tiles, accumulate, whole;
+  bf16* glu;          // GLU: out [rows][glu_I] (the instance's GLU set)
+  int glu_I, glu_act, glu_exact;
 };
 
 __device__ __forceinline__ unsigned saddr(const void* p) { return unsigned(__cvta_generic_to_shared(p)); }
@@ -115,11 +126,12 @@ struct Layout {
   static_assert(BN % 16 == 0 && BN <= 256, "a tile's weight rows: a TMA box's outer size, 256 at most");
 };
 
-template <int BN, int CW, int STAGES, int NA>
+template <int BN, int CW, int STAGES, int NA, bool GLU>
 __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_constant__ Params p) {
   using L = Layout<BN, NA, STAGES>;
   // A consumer warp's weight rows: kTiles MMA tiles of 16, side by side; a lane's fp4 words (8 values each) a span.
-  constexpr int kRowsAWarp = BN / CW, kTiles = kRowsAWarp / 16, kWords = kSpan / 32;
+  // GLU: kHalf gates and their ups a tile.
+  constexpr int kRowsAWarp = BN / CW, kTiles = kRowsAWarp / 16, kWords = kSpan / 32, kHalf = BN / 2;
   static_assert(BN % CW == 0 && (kTiles == 1 || kTiles == 2 || kTiles == 4) && kRowsAWarp == 16 * kTiles,
                 "a consumer warp's weight rows: 1, 2 or 4 MMA tiles of 16");
   static_assert(kWords == 4, "a lane's codes a span: one 128-bit read a weight row");
@@ -168,8 +180,16 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
   if (warp == CW) {  // the producer
     if (lane == 0) {
       auto weights = [&](int slot, int tile, int k) {
-        tma_2d(codes0 + slot * L::kCodes, &p.q, k >> 1, tile * BN, bars + 8 * slot);
-        tma_2d(scales0 + slot * L::kScales, &p.s, k >> 4, tile * BN, bars + 8 * slot);
+        if constexpr (GLU) {  // the tile's gates, then their ups (boxes of kHalf rows; kHalf 128 bytes from 1024)
+          const int j0 = tile * kHalf;
+          tma_2d(codes0 + slot * L::kCodes, &p.q, k >> 1, j0, bars + 8 * slot);
+          tma_2d(codes0 + slot * L::kCodes + kHalf * 128, &p.q, k >> 1, p.glu_I + j0, bars + 8 * slot);
+          tma_2d(scales0 + slot * L::kScales, &p.s, k >> 4, j0, bars + 8 * slot);
+          tma_2d(scales0 + slot * L::kScales + kHalf * 16, &p.s, k >> 4, p.glu_I + j0, bars + 8 * slot);
+        } else {
+          tma_2d(codes0 + slot * L::kCodes, &p.q, k >> 1, tile * BN, bars + 8 * slot);
+          tma_2d(scales0 + slot * L::kScales, &p.s, k >> 4, tile * BN, bars + 8 * slot);
+        }
       };
       walk([&](int stage, int tile, int k) {
         if (stage >= STAGES) return false;
@@ -203,7 +223,7 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
   for (int u = u_lo; u < u_hi;) {
     const int tile = u / CH, c_a = u - tile * CH, c_b = min(CH, c_a + (u_hi - u));
     const int sp_a = c_a * spans / CH, sp_b = c_b * spans / CH;
-    const bool direct = c_a == 0 && c_b == CH;  // the block has all the tile's chunks
+    const bool direct = GLU || (c_a == 0 && c_b == CH);  // the block has all the tile's chunks (GLU: whole tiles)
     const int col0 = tile * BN + wrow0;  // the warp's first output column
 #pragma unroll
     for (int i = 0; i < kTiles; ++i)
@@ -219,7 +239,7 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
         for (int a = 0; a < NA; ++a)
 #pragma unroll
           for (int e = 0; e < 4; ++e) {
-            if (direct) {
+            if (GLU || direct) {
               tot[i][a][e] += acc[i][a][e];
             } else {
               const int r = 8 * a + 2 * t + (e & 1), col = col0 + 16 * i + g + 8 * (e >> 1);
@@ -252,17 +272,18 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
             const int v = j * kSpan + 32 * t + 8 * q;
             xv[a][q] = lds128(rb + (v >> 6) * L::kRowBox + (8 * a + g) * 128 + ((((v & 63) >> 3) ^ g) << 4));
           }
-        // Each tile's weight rows' codes and scales: rows w = wrow0 + 16 i + g and w + 8, both w & 7 == g (the
-        // swizzle's phase: wrow0 and 16 i are multiples of 8).
+        // Each tile's weight rows' codes and scales: rows w = wrow0 + 16 i + g and w8 = w + 8 (GLU: gate row
+        // wrow0 / 2 + 8 i + g and its up w + kHalf), both w & 7 == g (the swizzle's phase: wrow0, 16 i, 8 i and kHalf
+        // are multiples of 8).
         const unsigned off = ((j * 4 + t) ^ g) << 4;
         uint32_t c0[kTiles][kWords], c1[kTiles][kWords], s0[kTiles], s1[kTiles];
 #pragma unroll
         for (int i = 0; i < kTiles; ++i) {
-          const int w = wrow0 + 16 * i + g;
-          const uint4 q0 = lds128(cb + w * 128 + off), q1 = lds128(cb + (w + 8) * 128 + off);
+          const int w = (GLU ? wrow0 / 2 + 8 * i : wrow0 + 16 * i) + g, w8 = w + (GLU ? kHalf : 8);
+          const uint4 q0 = lds128(cb + w * 128 + off), q1 = lds128(cb + w8 * 128 + off);
           c0[i][0] = q0.x, c0[i][1] = q0.y, c0[i][2] = q0.z, c0[i][3] = q0.w;
           c1[i][0] = q1.x, c1[i][1] = q1.y, c1[i][2] = q1.z, c1[i][3] = q1.w;
-          s0[i] = lds16(sb + w * 16 + j * 8 + 2 * t), s1[i] = lds16(sb + (w + 8) * 16 + j * 8 + 2 * t);
+          s0[i] = lds16(sb + w * 16 + j * 8 + 2 * t), s1[i] = lds16(sb + w8 * 16 + j * 8 + 2 * t);
         }
 #pragma unroll
         for (int q = 0; q < kWords; ++q)
@@ -295,8 +316,24 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
       fold(chunk);
       ++chunk;
     }
-    // Tile i's D element e: row 8 a + 2 t + (e & 1), weight row 16 i + g + 8 (e >> 1) of the warp's.
-    if (direct) {
+    // Tile i's D element e: row 8 a + 2 t + (e & 1), weight row 16 i + g + 8 (e >> 1) of the warp's (GLU: e < 2 gate
+    // j = tile kHalf + wrow0 / 2 + 8 i + g, e + 2 its up).
+    if constexpr (GLU) {
+#pragma unroll
+      for (int i = 0; i < kTiles; ++i) {
+        const int j = tile * kHalf + wrow0 / 2 + 8 * i + g;
+#pragma unroll
+        for (int a = 0; a < NA; ++a)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            const int r = 8 * a + 2 * t + e;
+            if (r < p.rows && j < p.glu_I) {
+              const float gate = __fmul_rn(tot[i][a][e], p.rs[j]), up = __fmul_rn(tot[i][a][e + 2], p.rs[p.glu_I + j]);
+              p.glu[size_t(r) * p.glu_I + j] = __float2bfloat16_rn(eval_glu_act(p.glu_act, p.glu_exact != 0, gate, up));
+            }
+          }
+      }
+    } else if (direct) {
 #pragma unroll
       for (int i = 0; i < kTiles; ++i)
 #pragma unroll
@@ -386,38 +423,47 @@ bool map_2d(TmaMap* m, CUtensorMapDataType type, const void* base, uint64_t inne
 // the same (gen_gemm_tables_test checks it).
 #define FLYX_FP4_TMA_INSTANCES(X) X(128, 8, 3) X(64, 4, 4) X(128, 4, 3) X(256, 8, 2) X(256, 4, 2)
 
-template <int BN, int CW, int STAGES, int NA>
-constexpr auto kKernel = k_gemm_fp4_tma<BN, CW, STAGES, NA>;
+template <int BN, int CW, int STAGES, int NA, bool GLU = false>
+constexpr auto kKernel = k_gemm_fp4_tma<BN, CW, STAGES, NA, GLU>;
 
-template <int BN, int CW, int STAGES, int NA>
+template <int BN, int CW, int STAGES, int NA, bool GLU>
 int resident_ctas() {
-  static const int n = resident_blocks(kKernel<BN, CW, STAGES, NA>, 32 * (CW + 1), Layout<BN, NA, STAGES>::kBytes);
+  static const int n =
+      resident_blocks(kKernel<BN, CW, STAGES, NA, GLU>, 32 * (CW + 1), Layout<BN, NA, STAGES>::kBytes);
   return n;
 }
 
-template <int BN, int CW, int STAGES, int NA>
+// GLU (glu set: N = 2 I, y unused): boxes of BN / 2 weight rows, BN / 2 outputs a tile, whole tiles a block.
+template <int BN, int CW, int STAGES, int NA, bool GLU = false>
 bool launch_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
-                    int ldy, int rows, bool accumulate, int chunks, bool split, const Launch& L) {
+                    int ldy, int rows, bool accumulate, int chunks, bool split, const Launch& L, bf16* glu = nullptr,
+                    int act = FLYX_MOE_SWIGLU, bool exact = false) {
+  constexpr int kBoxRows = GLU ? BN / 2 : BN;
   Params p{};
-  if (!map_2d(&p.q, CU_TENSOR_MAP_DATA_TYPE_UINT8, Q, uint64_t(K) / 2, N, uint64_t(K) / 2, 128, BN,
+  if (!map_2d(&p.q, CU_TENSOR_MAP_DATA_TYPE_UINT8, Q, uint64_t(K) / 2, N, uint64_t(K) / 2, 128, kBoxRows,
               CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
-      !map_2d(&p.s, CU_TENSOR_MAP_DATA_TYPE_UINT8, S, uint64_t(K) / 16, N, uint64_t(K) / 16, 16, BN,
+      !map_2d(&p.s, CU_TENSOR_MAP_DATA_TYPE_UINT8, S, uint64_t(K) / 16, N, uint64_t(K) / 16, 16, kBoxRows,
               CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
       !map_2d(&p.x, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, xh, K, rows, uint64_t(K) * 2, 64, 8 * NA,
               CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B))
     return false;
   p.rs = RS, p.y = y;
-  p.ldy = ldy, p.N = N, p.K = K, p.rows = rows, p.chunks = chunks, p.tiles = ceil_div(N, BN);
+  p.ldy = ldy, p.N = N, p.K = K, p.rows = rows, p.chunks = chunks;
+  p.tiles = GLU ? ceil_div(N / 2, BN / 2) : ceil_div(N, BN);
   p.accumulate = int(accumulate);
+  if constexpr (GLU) {
+    p.glu = glu, p.glu_I = N / 2, p.glu_act = act, p.glu_exact = int(exact);
+    split = false;  // whole tiles: the split schedule's bits, a tile's gates and ups in one block's registers
+  }
   const Scratch* sc = L.scratch;
   split = split && sc && sc->round_parts && sc->round_count &&
           size_t(chunks) * rows * N <= sc->round_parts_cap && size_t(p.tiles) * CW <= sc->round_count_cap;
   p.whole = !split;
   if (split) p.parts = sc->round_parts, p.count = sc->round_count;
   const long long units = split ? (long long)p.tiles * chunks : p.tiles;
-  const int grid = int(std::min<long long>(units, resident_ctas<BN, CW, STAGES, NA>()));
-  launch_dependent_smem(kKernel<BN, CW, STAGES, NA>, dim3(grid), dim3(32 * (CW + 1)), Layout<BN, NA, STAGES>::kBytes,
-                        L, p);
+  const int grid = int(std::min<long long>(units, resident_ctas<BN, CW, STAGES, NA, GLU>()));
+  launch_dependent_smem(kKernel<BN, CW, STAGES, NA, GLU>, dim3(grid), dim3(32 * (CW + 1)),
+                        Layout<BN, NA, STAGES>::kBytes, L, p);
   return true;
 }
 
@@ -472,18 +518,62 @@ bool gemm_fp4_tma_supported() {
   return ok;
 }
 
+namespace {
+// Whether the current device runs the GLU instances (gemm_fp4_tma_supported, and each given the dynamic shared memory
+// it launches with), per device as that probe; their own, so a failure here leaves the plain instances running.
+bool gemm_fp4_tma_glu_supported() {
+  static std::atomic<int8_t> known[kMaxDevices] = {};
+  static std::mutex mu;
+  if (!gemm_fp4_tma_supported()) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
+    cudaGetLastError();
+    return false;
+  }
+  if (const int8_t k = known[dev].load(std::memory_order_acquire)) return k == 2;
+  std::lock_guard<std::mutex> lock(mu);
+  if (const int8_t k = known[dev].load(std::memory_order_relaxed)) return k == 2;
+  bool ok = true;
+#define X(BN, CW, ST)                                                                                                \
+  ok = ok && set_dynamic_smem(kKernel<BN, CW, ST, 1, true>, Layout<BN, 1, ST>::kBytes) &&                           \
+       set_dynamic_smem(kKernel<BN, CW, ST, 2, true>, Layout<BN, 2, ST>::kBytes);
+  FLYX_FP4_TMA_INSTANCES(X)
+#undef X
+  if (!ok) cudaGetLastError();
+  known[dev].store(ok ? 2 : 1, std::memory_order_release);
+  return ok;
+}
+
+bool fp4_tma_takes(const bf16* xh, const uint8_t* Q, const uint8_t* S, int N, int K, int rows, const Fp4Config& c) {
+  const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
+  return c.bn && rows >= 1 && rows <= 16 && N >= 1 && c.span == kSpan && c.chunks >= 1 && K % kStageK == 0 &&
+         al16(xh) && al16(Q) && al16(S);
+}
+}  // namespace
+
 bool gemm_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
                   int ldy, int rows, bool accumulate, const Fp4Config& c, const Launch& L) {
-  const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
-  if (!c.bn || rows < 1 || rows > 16 || N < 1 || c.span != kSpan || c.chunks < 1 || K % kStageK || !al16(xh) ||
-      !al16(Q) || !al16(S) || !gemm_fp4_tma_supported())
-    return false;
+  if (!fp4_tma_takes(xh, Q, S, N, K, rows, c) || !gemm_fp4_tma_supported()) return false;
 #define X(BN, CW, ST)                                                                                               \
   if (c.bn == BN && c.cw == CW && c.stages == ST)                                                                  \
     return rows <= 8 ? launch_fp4_tma<BN, CW, ST, 1>(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, c.chunks,       \
                                                      c.split != 0, L)                                               \
                      : launch_fp4_tma<BN, CW, ST, 2>(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, c.chunks,       \
                                                      c.split != 0, L);
+  FLYX_FP4_TMA_INSTANCES(X)
+#undef X
+  return false;
+}
+
+bool gemm_fp4_tma_glu(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
+                      int rows, int act, bool exact, const Fp4Config& c, const Launch& L) {
+  if (I < 1 || !out || !fp4_tma_takes(xh, Q, S, 2 * I, K, rows, c) || !gemm_fp4_tma_glu_supported()) return false;
+#define X(BN, CW, ST)                                                                                               \
+  if (c.bn == BN && c.cw == CW && c.stages == ST)                                                                  \
+    return rows <= 8 ? launch_fp4_tma<BN, CW, ST, 1, true>(xh, Q, S, RS, 2 * I, K, nullptr, 0, rows, false,        \
+                                                           c.chunks, false, L, out, act, exact)                     \
+                     : launch_fp4_tma<BN, CW, ST, 2, true>(xh, Q, S, RS, 2 * I, K, nullptr, 0, rows, false,        \
+                                                           c.chunks, false, L, out, act, exact);
   FLYX_FP4_TMA_INSTANCES(X)
 #undef X
   return false;

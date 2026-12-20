@@ -224,6 +224,51 @@ __device__ __forceinline__ void skinny_store(const float (&red)[CH][NT][32][4], 
   }
 }
 
+// An MLP's gate|up GEMM with its GLU in the epilogue (gemm_fp4_glu: W's rows 0..I-1 the gates, I..2 I-1 the ups;
+// out [rows][I] bf16): what the 1..16-row NVFP4 kernels take for it, by value.  out null: no GLU (the plain GEMM).
+struct Fp4Glu {
+  bf16* out = nullptr;
+  int I = 0, act = FLYX_MOE_SWIGLU, exact = 0;
+};
+
+// The weight row lane group g loads for column tile i of this block (8 NT a block), and whether W has it: the GEMM's
+// n_base + 8 i + g (< N).  With a GLU a tile holds 4 outputs j = 4 (NT blockIdx.x + i) + g / 2 (< I), gate row j
+// for an even g and up row I + j for an odd one, so its D columns 2 c and 2 c + 1 (lane t = c, elements e and e + 1
+// for an even e) are gate j and up j of output 4 (NT blockIdx.x + i) + c.  Nothing else in a kernel changes: a
+// weight row's loads, K positions, MMAs and sums are its own wherever it sits (D = A B + C, element by element).
+template <int NT>
+__device__ __forceinline__ int fp4_tile_row(const Fp4Glu& glu, int N, int i, int g, bool& valid) {
+  if (glu.out) {
+    const int j = 4 * (NT * int(blockIdx.x) + i) + (g >> 1);
+    valid = j < glu.I;
+    return (g & 1) * glu.I + j;
+  }
+  const int n = int(blockIdx.x) * 8 * NT + 8 * i + g;
+  valid = n < N;
+  return n;
+}
+
+// skinny_store for a GLU (fp4_tile_row's layout; idx < NT 64): lane l of tile i holds gate j in its D element 2 h
+// and up j in 2 h + 1, row row0 + l / 4 + 8 h, j = 4 (NT blockIdx.x + i) + l % 4.  Each sum as skinny_store makes
+// it (the chunks in order from zero, times the row scale: the product it stores, one rounding, which __fmul_rn is
+// and no add contracts into), then swiglu_split's activation (eval_glu_act) and its rounding of the high part.
+template <int CH, int NT>
+__device__ __forceinline__ void skinny_glu_store(const float (&red)[CH][NT][32][4], int idx, int row0, int rows,
+                                                 const float* RS, const Fp4Glu& glu) {
+  const int i = idx / 64, l = (idx >> 1) & 31, h = idx & 1;
+  const int r = row0 + (l >> 2) + 8 * h, j = 4 * (NT * int(blockIdx.x) + i) + (l & 3);
+  if (r < rows && j < glu.I) {
+    float gate = 0.f, up = 0.f;
+#pragma unroll
+    for (int c = 0; c < CH; ++c) gate += red[c][i][l][2 * h];
+#pragma unroll
+    for (int c = 0; c < CH; ++c) up += red[c][i][l][2 * h + 1];
+    gate = __fmul_rn(gate, RS[j]);
+    up = __fmul_rn(up, RS[glu.I + j]);
+    glu.out[size_t(r) * glu.I + j] = __float2bfloat16_rn(eval_glu_act(glu.act, glu.exact != 0, gate, up));
+  }
+}
+
 // The body of k_gemm_skinny for any weight storage: load(i, k) returns the
 // lane's 8 bf16 weights (as 4 bf16x2 words) of row n_base + 8 i + g at
 // k + 8t .. k + 8t + 7.  Two storages that load the same bf16 values give the
@@ -448,13 +493,15 @@ __global__ void k_fp4_decode_test(const uint32_t* in, uint32_t* out, int n) {
 //  * K is cut into CH chunks (summed in order).  Bits depend on (SPAN, CH)
 //    only: every shape uses one fixed (SPAN, CH) for all its row counts and
 //    configurations, so verification and plain decoding still agree exactly.
+//  * glu.out set: an MLP's gate|up GEMM with its GLU in the epilogue (fp4_tile_row picks the weight rows,
+//    skinny_glu_store writes act(g) u in bf16); the K loop is the plain GEMM's.
 template <int SPAN, int CH, int NT, bool R16, int WARPS, int UNROLL>
 __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, int ldk,
                                                                 const uint8_t* __restrict__ Q,
                                                                 const uint8_t* __restrict__ S,
                                                                 const float* __restrict__ RS, int N, int K,
                                                                 float* __restrict__ y, int ldy, int rows,
-                                                                int accumulate) {
+                                                                int accumulate, Fp4Glu glu) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!fp4_skinny_active<SPAN, CH, NT, R16, WARPS, UNROLL>(__CUDA_ARCH__ / 10)) {
     __trap();
@@ -474,8 +521,7 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, 
   bool wv[NT];
 #pragma unroll
   for (int i = 0; i < NT; ++i) {
-    const int n = n_base + i * 8 + g;
-    wv[i] = n < N;
+    const int n = fp4_tile_row<NT>(glu, N, i, g, wv[i]);
     const size_t row = size_t(wv[i] ? n : 0);
     qp[i] = Q + row * (K >> 1) + (VPL / 2) * t;
     sp[i] = S + row * (K >> 4) + (VPL / 16) * t;
@@ -543,9 +589,14 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, 
       for (int e = 0; e < 4; ++e) red[chunk][i][lane][e] = acc[i][e];
   }
   __syncthreads();
+  if (glu.out) {
 #pragma unroll 1
-  for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x)
-    skinny_store(red, idx, n_base, 0, N, rows, y, ldy, accumulate, RS, SkinnySameColumn{});
+    for (int idx = threadIdx.x; idx < NT * 32 * 2; idx += blockDim.x) skinny_glu_store(red, idx, 0, rows, RS, glu);
+  } else {
+#pragma unroll 1
+    for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x)
+      skinny_store(red, idx, n_base, 0, N, rows, y, ldy, accumulate, RS, SkinnySameColumn{});
+  }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
@@ -581,13 +632,14 @@ __device__ __forceinline__ uint32_t ldg_stream_scales(const uint8_t* p) {
 // (gemm_fp4_tma's operands too), so each output gets the plain kernel's float32 sums bit for bit (op_test_gemm's
 // test_gemm_fp4_wa checks every configuration against it).  The warp's first span of weights is loaded before
 // pdl_wait (no kernel writes the weights), its DRAM latency under the end of the kernel before.
+// With a GLU (glu.out) its weight rows and epilogue are k_gemm_skinny_fp4's GLU ones: red holds the same sums there.
 template <int SPAN, int CH, int NT, int WARPS, int UNROLL>
 __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_wa(const bf16* xh, int ldk,
                                                                    const uint8_t* __restrict__ Q,
                                                                    const uint8_t* __restrict__ S,
                                                                    const float* __restrict__ RS, int N, int K,
                                                                    float* __restrict__ y, int ldy, int rows,
-                                                                   int accumulate) {
+                                                                   int accumulate, Fp4Glu glu) {
 #if defined(__CUDA_ARCH__)
   if constexpr (!fp4_wa_active<SPAN, CH, NT, WARPS, UNROLL>(__CUDA_ARCH__ / 10)) {
     __trap();
@@ -608,13 +660,13 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_wa(const bf16* x
   bool wv[NT];
 #pragma unroll
   for (int i = 0; i < NT; ++i) {
-    const int n = n_base + i * 8 + g;
-    wv[i] = n < N;
+    const int n = fp4_tile_row<NT>(glu, N, i, g, wv[i]);
     const size_t row = size_t(wv[i] ? n : 0);
     qp[i] = Q + row * (K >> 1) + (VPL / 2) * t;
     sp[i] = S + row * (K >> 4) + (VPL / 16) * t;
   }
-  // The lane's codes and scales of span s, weight row n_base + 8 i + g (zeros past N), as k_gemm_skinny_fp4 loads them.
+  // The lane's codes and scales of span s, weight row qp[i] / sp[i] (fp4_tile_row's; zeros past W's rows), as
+  // k_gemm_skinny_fp4 loads them.
   auto load = [&](int s, uint32_t (&wq)[NT][WORDS], uint32_t (&sc)[NT]) {
     const int k = s * SPAN;
 #pragma unroll
@@ -692,9 +744,14 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_wa(const bf16* x
       for (int e = 0; e < 4; ++e) red[chunk][2 * p + (e >> 1)][4 * (2 * t + (e & 1)) + (g >> 1)][g & 1] = acc[p][e];
   }
   __syncthreads();
+  if (glu.out) {
 #pragma unroll 1
-  for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x)
-    skinny_store(red, idx, n_base, 0, N, rows, y, ldy, accumulate, RS, SkinnySameColumn{});
+    for (int idx = threadIdx.x; idx < NT * 32 * 2; idx += blockDim.x) skinny_glu_store(red, idx, 0, rows, RS, glu);
+  } else {
+#pragma unroll 1
+    for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x)
+      skinny_store(red, idx, n_base, 0, N, rows, y, ldy, accumulate, RS, SkinnySameColumn{});
+  }
 #if defined(__CUDA_ARCH__)
   }
 #endif
@@ -1180,19 +1237,26 @@ bool gemm_mt_cfg_compiled(int cfg) {
 #endif
 }
 
+// A 1..16-row NVFP4 kernel's blocks: 8 NT weight rows each, as many as the GEMM's N (with a GLU, 4 NT outputs each:
+// the same blocks for its 2 I rows).
+template <int NT>
+dim3 fp4_skinny_grid(int N, const Fp4Glu& glu) {
+  return dim3(glu.out ? ceil_div(glu.I, 4 * NT) : ceil_div(N, 8 * NT));
+}
+
 template <int SPAN, int CH, int NT, int WARPS, int UNROLL>
 void launch_skinny_fp4(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
-                       int ldy, int rows, bool accumulate, const Launch& L) {
-  const dim3 grid(ceil_div(N, 8 * NT));
+                       int ldy, int rows, bool accumulate, const Fp4Glu& glu, const Launch& L) {
+  const dim3 grid = fp4_skinny_grid<NT>(N, glu);
   if (rows <= 8) {
     if constexpr (fp4_skinny_active<SPAN, CH, NT, false, WARPS, UNROLL>(0))
       launch_dependent(k_gemm_skinny_fp4<SPAN, CH, NT, false, WARPS, UNROLL>, grid, dim3(32 * WARPS), L, xh, K, Q, S,
-                       RS, N, K, y, ldy, rows, int(accumulate));
+                       RS, N, K, y, ldy, rows, int(accumulate), glu);
     else std::abort();
   } else {
     if constexpr (fp4_skinny_active<SPAN, CH, NT, true, WARPS, UNROLL>(0))
       launch_dependent(k_gemm_skinny_fp4<SPAN, CH, NT, true, WARPS, UNROLL>, grid, dim3(32 * WARPS), L, xh, K, Q, S,
-                       RS, N, K, y, ldy, rows, int(accumulate));
+                       RS, N, K, y, ldy, rows, int(accumulate), glu);
     else std::abort();
   }
 }
@@ -1201,10 +1265,10 @@ void launch_skinny_fp4(const bf16* xh, const uint8_t* Q, const uint8_t* S, const
 // block of its plain kernel.
 template <int SPAN, int CH, int NT, int WARPS, int UNROLL, int WA>
 void launch_skinny_fp4_wa(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
-                          int ldy, int rows, bool accumulate, const Launch& L) {
+                          int ldy, int rows, bool accumulate, const Fp4Glu& glu, const Launch& L) {
   if constexpr (WA != 0 && NT % 2 == 0 && fp4_wa_active<SPAN, CH, NT, WARPS, UNROLL>(0))
-    launch_dependent(k_gemm_skinny_fp4_wa<SPAN, CH, NT, WARPS, UNROLL>, dim3(ceil_div(N, 8 * NT)), dim3(32 * WARPS), L,
-                     xh, K, Q, S, RS, N, K, y, ldy, rows, int(accumulate));
+    launch_dependent(k_gemm_skinny_fp4_wa<SPAN, CH, NT, WARPS, UNROLL>, fp4_skinny_grid<NT>(N, glu), dim3(32 * WARPS),
+                     L, xh, K, Q, S, RS, N, K, y, ldy, rows, int(accumulate), glu);
   else
     std::abort();  // a configuration without the kernel: gemm_fp4_wa_takes never says so
 }
@@ -1222,18 +1286,23 @@ bool gemm_fp4_wa_takes(int cfg, int rows) {
          compiled_arch() == 120 && gemm_fp4_cfg_compiled(cfg, rows);
 }
 
-void gemm_fp4_skinny_cfg(int cfg, const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
-                         int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
-  if (cfg < 0 || cfg >= kFp4ConfigCount) std::abort();
-  const bf16* xh = (x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K)).hi;  // only the high part is used
+namespace {
+// Configuration cfg's kernel for 1..16 rows of xh (the bf16 high parts [rows][K]), with glu's epilogue where glu.out
+// is set (N = 2 glu.I, y unused): its TMA kernel where the GPU and the call take it, its weights-as-A kernel for 1..8
+// rows on sm_120 code, else its plain kernel.  Whichever runs, the sums are the bits of cfg's span and chunks.
+void fp4_skinny(int cfg, const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
+                int ldy, int rows, bool accumulate, const Fp4Glu& glu, const Launch& L) {
+  const Fp4Config& c = kFp4Configs[cfg];
   // A wide-tile TMA configuration on its kernel where the GPU and the call allow it (sm_120a), else on the plain kernel
   // of its tile, warps and unrolling: the same bits (its span and chunks).
-  if (kFp4Configs[cfg].bn && gemm_fp4_tma(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, kFp4Configs[cfg], L)) return;
+  if (c.bn && (glu.out ? gemm_fp4_tma_glu(xh, Q, S, RS, glu.I, K, glu.out, rows, glu.act, glu.exact != 0, c, L)
+                       : gemm_fp4_tma(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, c, L)))
+    return;
   // A weights-as-A configuration on its kernel for 1..8 rows on sm_120 code, else on the plain kernel: the same bits.
   if (gemm_fp4_wa_takes(cfg, rows)) {
     switch (cfg) {
 #define X(i, span, ch, nt, w, u, bn, cw, st, sp, wa) \
-  case i: launch_skinny_fp4_wa<span, ch, nt, w, u, wa>(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, L); break;
+  case i: launch_skinny_fp4_wa<span, ch, nt, w, u, wa>(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, glu, L); break;
       FLYX_FP4_SKINNY(X)
 #undef X
       default: std::abort();
@@ -1242,11 +1311,42 @@ void gemm_fp4_skinny_cfg(int cfg, const float* x, int ldx, const uint8_t* Q, con
   }
   switch (cfg) {
 #define X(i, span, ch, nt, w, u, bn, cw, st, sp, wa) \
-  case i: launch_skinny_fp4<span, ch, nt, w, u>(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, L); break;
+  case i: launch_skinny_fp4<span, ch, nt, w, u>(xh, Q, S, RS, N, K, y, ldy, rows, accumulate, glu, L); break;
     FLYX_FP4_SKINNY(X)
 #undef X
     default: std::abort();
   }
+}
+
+// gemm_fp4_glu_takes but the option: the shapes and rows the GLU kernels take (gemm_fp4_glu_cfg's).
+bool fp4_glu_fits(const float* x, int ldx, const bf16* out, int I, int K, int rows, const Launch& L) {
+  if (rows < 1 || rows > 16 || I < 8 || I % 8 || K < 64 || K % 64 || !out ||
+      (reinterpret_cast<uintptr_t>(out) & 15) || !L.scratch)
+    return false;
+  // gemm_fp4's 1..16-row kernels on x (split_rows), as it chooses them
+  return !x || (ldx % 2 == 0 && (reinterpret_cast<uintptr_t>(x) % 8) == 0);
+}
+}  // namespace
+
+void gemm_fp4_skinny_cfg(int cfg, const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
+                         int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
+  if (cfg < 0 || cfg >= kFp4ConfigCount) std::abort();
+  const bf16* xh = (x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K)).hi;  // only the high part is used
+  fp4_skinny(cfg, xh, Q, S, RS, N, K, y, ldy, rows, accumulate, Fp4Glu{}, L);
+}
+
+bool gemm_fp4_glu_takes(const float* x, int ldx, const bf16* out, int I, int K, int rows, const Launch& L) {
+  return opts(L).round_glu && fp4_glu_fits(x, ldx, out, I, K, rows, L);
+}
+
+// The gate|up GEMM's sums are gemm_fp4_skinny_cfg's for its 2 I columns on the same rows (the same xh, kernel choice
+// and K partition), each gate and up times its row scale as that GEMM stores it; eval_glu_act and the bf16 rounding
+// are swiglu_split's (k_swiglu: split3's high part, put()'s for a last odd output, both round to nearest).
+void gemm_fp4_glu_cfg(int cfg, const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int I,
+                      int K, bf16* out, int rows, int act, bool exact, const Launch& L) {
+  if (cfg < 0 || cfg >= kFp4ConfigCount || !fp4_glu_fits(x, ldx, out, I, K, rows, L)) std::abort();
+  const bf16* xh = (x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K)).hi;
+  fp4_skinny(cfg, xh, Q, S, RS, 2 * I, K, nullptr, 0, rows, false, Fp4Glu{out, I, act, int(exact)}, L);
 }
 
 namespace {

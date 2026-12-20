@@ -322,9 +322,8 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
       finish();
       return;
     }
-    gemm_presplit(f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
-    swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs(), nullptr, {}, f.act, exact_glu);
-    gemm_presplit(f.w_down, H, I, down_y, H, R, !post, L);
+    // NVFP4 weights on both sides: the GLU in the gate|up GEMM's epilogue where it takes the round (mlp_glu_down)
+    mlp_glu_down(nullptr, 0, f.w_gu, f.w_down, H, I, proj, ld_proj, down_y, H, R, !post, f.act, exact_glu, L);
     finish();
     return;
   }
@@ -527,23 +526,35 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
       rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, B, H, st);
       gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
     }
+  }
+  // The gate|up GEMM's input: the producer's rows staged in the scratch (null), else these; or its rows in dproj already
+  // (gu_done: norm_project's past the 16 rows mlp_glu_down fuses, whose norm may write them in NVFP4, norm_a4).
+  const float* gu_x = nullptr;
+  bool gu_done = false;
+  if (conv) {
     if (fused && can_stage_lin(l.w_gu, H, B, L)) {
       grouped_conv_split(df.dh, H, df.ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, B, L, l.w_gu.q8_inputs());
-      gemm_presplit(l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, B, false, L);
     } else {
       grouped_conv(df.dh, H, df.ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, df.dhc, H, B, false, st);
-      gemm(df.dhc, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, B, false, L);
+      gu_x = df.dhc;
     }
-  } else if (fused && can_stage_lin(l.w_gu, H, B, L)) {
+  } else if (fused && can_stage_lin(l.w_gu, H, B, L) && B > 16) {
     norm_project(df.dx, df.dh, df.dproj, df.ld_dproj, B, l.post_norm, l.w_gu, 2 * I, H, L, true);
+    gu_done = true;
+  } else if (fused && can_stage_lin(l.w_gu, H, B, L)) {  // norm_project's rows of 16 or fewer: rmsnorm_split's
+    rmsnorm_split(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, B, H, L, l.w_gu.q8_inputs());
   } else {
     rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, B, H, st);
-    gemm(df.dh, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, B, false, L);
+    gu_x = df.dh;
   }
-  if (fused) {
+  if (gu_done) {
     swiglu_split(df.dproj, df.ld_dproj, I, B, L, l.w_down.q8_inputs());
     gemm_presplit(l.w_down, H, I, o_out, H, B, !conv, L);
+  } else if (fused) {
+    mlp_glu_down(gu_x, H, l.w_gu, l.w_down, H, I, df.dproj, df.ld_dproj, o_out, H, B, !conv, FLYX_MOE_SWIGLU, false,
+                 L);
   } else {
+    gemm(gu_x, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, B, false, L);
     swiglu(df.dproj, df.ld_dproj, I, df.dact, df.ld_dact, B, st);
     gemm(df.dact, df.ld_dact, l.w_down, H, I, o_out, H, B, !conv, L);
   }
@@ -2265,12 +2276,12 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
         gemm_presplit(f.w_down, H, I, rv.b.x, H, R, false, down);
         return;
       }
-      if (staged) gemm_presplit(f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, rv.L);
-      else gemm(rv.b.x, H, f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, rv.L);
       if (can_stage_lin(f.w_down, I, R, rv.L) && I % 64 == 0) {
-        swiglu_split(rv.b.proj, rv.ld_proj, I, R, rv.L, f.w_down.q8_inputs());
-        gemm_presplit(f.w_down, H, I, rv.b.x, H, R, false, rv.L);
+        mlp_glu_down(staged ? nullptr : rv.b.x, H, f.w_gu, f.w_down, H, I, rv.b.proj, rv.ld_proj, rv.b.x, H, R, false,
+                     FLYX_MOE_SWIGLU, false, rv.L);
       } else {
+        if (staged) gemm_presplit(f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, rv.L);
+        else gemm(rv.b.x, H, f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, rv.L);
         swiglu(rv.b.proj, rv.ld_proj, I, rv.b.act, rv.ld_act, R, rv.L.st);
         if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && prefill_rows_bf16(rv.L, f.w_down.q, I))
           round_rows_bf16(rv.b.act, rv.ld_act, I, R, rv.L.st);

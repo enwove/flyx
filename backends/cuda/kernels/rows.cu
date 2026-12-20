@@ -235,11 +235,6 @@ __device__ __forceinline__ float lora_dot(const float* u, const bf16* b, int ran
   return p[0];
 }
 
-__device__ __forceinline__ float eval_glu_act(int act, bool exact, float g, float u) {
-  if (exact && act == FLYX_MOE_SWIGLU) return situ_exact::situ(g, u, 0.f, 0.f);
-  return glu_act(act, g) * u;
-}
-
 // One row's pair i, i + 1.  G > 0: the adapters' second products (LoraGlu) added to gate and up first, as lora_up adds
 // them to the rows (y + its sum).
 template <int G>

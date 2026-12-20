@@ -42,6 +42,30 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
   if (bias) add_bias(y, ldy, bias, rows, N, L.st);
 }
 
+void mlp_glu_down(const float* x, int ldx, const Lin& w_gu, const Lin& w_down, int H, int I, float* proj, int ld_proj,
+                  float* y, int ldy, int rows, bool accumulate, int act, bool exact, const Launch& L) {
+  // NVFP4 weights on both sides (no exact control projection for either), 1..16 rows: the activated rows in bf16 into
+  // proj (8 rows I bytes at least: free past the gate|up GEMM, whose float32 rows they replace), where the down GEMM
+  // reads them as its high parts (its one plane: gemm_fp4_presplit reads no other).  Staged rows that are a fused
+  // norm's NVFP4 planes (Launch::a4_k, a prompt pass's) are no rows these kernels read: the unfused path refuses them.
+  const auto nvfp4 = [](const Lin& w) { return w.q && !w.packed() && !w.round.f32 && !w.round.b16; };
+  bf16* const act_rows = reinterpret_cast<bf16*>(proj);
+  if (!L.a4_k && nvfp4(w_gu) && nvfp4(w_down) && ld_proj >= 2 * I && I % 64 == 0 &&
+      gemm_fp4_glu_takes(x, ldx, act_rows, I, H, rows, L)) {
+    log_shape(L.opt, "nvfp4", 2 * I, H, rows);
+    gemm_fp4_glu(x, ldx, w_gu.q, w_gu.s, w_gu.rs, I, H, act_rows, rows, act, exact, L);
+    const Scratch act_planes = planes_scratch(*L.scratch, act_rows, rows, I);
+    Launch down = L;
+    down.scratch = &act_planes;
+    gemm_presplit(w_down, H, I, y, ldy, rows, accumulate, down);
+    return;
+  }
+  if (x) gemm(x, ldx, w_gu, 2 * I, H, proj, ld_proj, rows, false, L);
+  else gemm_presplit(w_gu, 2 * I, H, proj, ld_proj, rows, false, L);
+  swiglu_split(proj, ld_proj, I, rows, L, w_down.q8_inputs(), nullptr, {}, act, exact);
+  gemm_presplit(w_down, H, I, y, ldy, rows, accumulate, L);
+}
+
 void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked) {
   for (int i = 0; i < n; ++i) log_shape(L.opt, "blocks", runs[i].W.rows, K, rows);
   gemm_blocks_round_group(runs, n, inputs, K, rows, L, asked);

@@ -62,6 +62,10 @@ bool gemm_fp4_tma(const bf16*, const uint8_t*, const uint8_t*, const float*, int
                   const Fp4Config&, const Launch&) {
   return false;
 }
+bool gemm_fp4_tma_glu(const bf16*, const uint8_t*, const uint8_t*, const float*, int, int, bf16*, int, int, bool,
+                      const Fp4Config&, const Launch&) {
+  return false;
+}
 bool i8_row_repack_w_q8_0(const uint8_t*, const uint16_t*, int, int, int8_t*, float*, cudaStream_t) { return false; }
 bool i8_row_repack_a_q8_0(const int8_t*, const float*, int, int, int8_t*, float*, cudaStream_t) { return false; }
 bool i8_row_quant_f32(const float*, int, int, int8_t*, float*, cudaStream_t) { return false; }

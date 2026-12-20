@@ -672,6 +672,13 @@ void gemm_fp4_presplit(const uint8_t* Q, const uint8_t* S, const float* RS, int 
                         accumulate, L);
 }
 
+// gemm_fp4's and gemm_fp4_presplit's configuration for the 2 I gate|up columns: theirs for those rows, so the GLU's g
+// and u have their bits (the same K partition and kernel).
+void gemm_fp4_glu(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
+                  int rows, int act, bool exact, const Launch& L) {
+  gemm_fp4_glu_cfg(pick_config(opts(L).tuning, 1, 2 * I, K, rows), x, ldx, Q, S, RS, I, K, out, rows, act, exact, L);
+}
+
 void gemm_fp4(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
               int ldy, int rows, bool accumulate, const Launch& L) {
   if (rows <= 16 && (K % 64) == 0 && (ldx % 2) == 0 && (reinterpret_cast<uintptr_t>(x) % 8) == 0)

@@ -165,6 +165,7 @@ struct KernelOptions {
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's GLU, act(gate) up, in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
+                              // or its NVFP4 one of 1..16 rows (gemm_fp4_glu_takes): the same bits
   int moe_tc = -1;            // measurement: bf16 experts' prefill GEMMs on this of kMoeBf16PassConfigs (kTcConfigs
                               // numbers; -1: moe_bf16_pass's default, the GPU table's: gemm_tuning_moe_bf16_k64)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
@@ -502,6 +503,10 @@ const KernelOptions& opts(const Launch& L);
 Scratch glu_inputs(const Scratch& s);
 // The scratch of a launch on the side stream: the same rows, the split kernel's sums and counters of its own.
 Scratch side_scratch(const Scratch& s);
+// The scratch whose three planes (Scratch::plane) are `rows` rows of K values from `planes`, one plane after the other
+// (3 rows K bf16 values): a down GEMM's input where gemm_fp4_glu left its high parts (an MLP's gate|up rows, free
+// past it); the rest of s's buffers as they are.
+Scratch planes_scratch(const Scratch& s, bf16* planes, int rows, int K);
 // The scratch whose 8-bit rows are input `input` of a group's (gemm_blocks_round_group: `rows` rows of K values an
 // input, one input after the other): what a launch of one run on those rows takes.
 Scratch group_input(const Scratch& s, int input, int rows, int K);
@@ -680,6 +685,22 @@ void gemm_fp4(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const
               int ldy, int rows, bool accumulate, const Launch& L);
 void gemm_fp4_skinny_cfg(int cfg, const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
                          int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
+// An MLP's NVFP4 gate|up GEMM on 1..16 rows with its GLU in the epilogue: W [2 I, K] (Q, S, RS; rows 0..I-1 the
+// gates, I..2 I-1 the ups) times the rows (x as gemm_fp4 reads it, or null: the launch's split scratch, as
+// gemm_fp4_presplit reads it), and out [rows][I] (bf16, a row every I values) = act(g) u for each gate g and up u
+// with the high part swiglu_split leaves for the down GEMM (eval_glu_act, rounded to bf16 once): no float32 gate|up
+// rows, no kernel of its own.  g and u are the bits gemm_fp4 gives them (configuration cfg, which gemm_fp4_glu picks
+// as gemm_fp4 does for 2 I outputs: the same K partition, kernel and bits for every row count), so out is
+// swiglu_split's high plane on gemm_fp4's 2 I columns bit for bit.  Only where gemm_fp4_glu_takes says so (aborts
+// elsewhere).  out must not overlap the rows or the scratch planes.
+void gemm_fp4_glu_cfg(int cfg, const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int I,
+                      int K, bf16* out, int rows, int act, bool exact, const Launch& L);
+void gemm_fp4_glu(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
+                  int rows, int act, bool exact, const Launch& L);
+// Whether gemm_fp4_glu takes the call: option round_glu (KernelOptions), 1..16 rows, I % 8 == 0, K % 64 == 0, out on
+// 16 bytes, a scratch; x (null: presplit) where gemm_fp4 runs its 1..16-row kernels on it (an even row stride, 8-byte
+// aligned).  False: gemm_fp4 or gemm_fp4_presplit, swiglu_split, the same bits in more launches.
+bool gemm_fp4_glu_takes(const float* x, int ldx, const bf16* out, int I, int K, int rows, const Launch& L);
 // A round's NVFP4 GEMM of any number of rows, every row's bits those of the 1..16-row kernels (the shape's K
 // partition): 17..64 rows (staged in the scratch's prefill rows) decode each span of weights once for up to four
 // tiles of 16 rows (k_gemm_skinny_fp4_mt);
@@ -712,6 +733,12 @@ bool gemm_fp4_tma_supported();
 // the call, else each block whole tiles (the same bits).  False, launching nothing, where it cannot run.
 bool gemm_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
                   int ldy, int rows, bool accumulate, const Fp4Config& c, const Launch& L);
+// gemm_fp4_tma's kernel with gemm_fp4_glu's epilogue (W [2 I, K], out [rows][I]): each block's tile BN / 2 gates and
+// the BN / 2 ups I rows on, a consumer warp's MMA tile 8 of each (A rows g and g + 8: gate j and up j), so a lane
+// holds g and u of its outputs; whole tiles a block (the split schedule's bits).  The same conditions as gemm_fp4_tma
+// (and an even cw); false, launching nothing, where it cannot run (gemm_fp4_glu then runs the plain kernel's GLU).
+bool gemm_fp4_tma_glu(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
+                      int rows, int act, bool exact, const Fp4Config& c, const Launch& L);
 // FP8 weights for the output head (opt-in, KernelOptions::head_fp8): Q [N, K]
 // e4m3 codes, RS [N] = max|W[n]| / 448 (quantize_fp8_rows rounds to nearest).
 void quantize_fp8_rows(const bf16* W, int N, int K, uint8_t* Q, float* RS, cudaStream_t st);

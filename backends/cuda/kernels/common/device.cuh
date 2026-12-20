@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
@@ -99,6 +100,14 @@ __device__ __forceinline__ float gelu_tanh(float v) {
 // FLYX_MOE_GELU_TANH, else SiLU (FLYX_MOE_SWIGLU: the binds refuse the other codes on an MLP).
 __device__ __forceinline__ float glu_act(int act, float v) {
   return act == FLYX_MOE_GELU_TANH ? gelu_tanh(v) : silu(v);
+}
+// A GLU's output from its gate g and up u, as swiglu_split computes it: situ_exact::situ(g, u, 0, 0) where `exact`
+// (moe_situ=exact) and the act is SiLU, else glu_act(act, g) u.  The NVFP4 gate|up GEMMs' fused epilogue
+// (gemm_fp4_glu, gemm_decode.cu and gemm_decode_nvfp4_tma.cu) takes this one expression on the same g and u, so its
+// rows have swiglu_split's bits.
+__device__ __forceinline__ float eval_glu_act(int act, bool exact, float g, float u) {
+  if (exact && act == FLYX_MOE_SWIGLU) return situ_exact::situ(g, u, 0.f, 0.f);
+  return glu_act(act, g) * u;
 }
 // A row value where rows are float32 or bf16 (a prefill pass's bf16 rows: residual, in-projection).
 __device__ __forceinline__ float in_value(const float* p) { return *p; }

@@ -391,6 +391,7 @@ inline void round_q8_row(double* row, int K) {
 }
 
 void test_gemm();
+void test_gemm_fp4_glu();
 void test_gemm_round();
 void test_gemm_tables_compiled();
 void test_gemm_tuning_auto();
