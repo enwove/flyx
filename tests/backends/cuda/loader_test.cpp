@@ -9,8 +9,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -3800,6 +3803,235 @@ void packed_drafter(bool compact) {
   require(std::string(held_precision({&lin})) == (compact ? "nvfp4" : "q8"), "a drafter's precision as it is held");
 }
 
+// A host-described model for the drafter precision checks: a target of one MLP block beside a DFlash2 drafter of one
+// layer (block 2), an EAGLE-4 and an MTP layer, every weight zero-filled (valid in any format) but the DFlash2 layer's
+// attention convolution projection, numbered bf16 values where it is bf16.
+struct DraftFileTypes {
+  int target = FLYX_DT_GGML_NVFP4;  // its MLP's gate, up and down
+  int dflash = FLYX_DT_BF16;        // the DFlash2's layer linears and fc
+  int dflash_side = FLYX_DT_BF16;   // its convolution projections and selector gate
+  int eagle4 = FLYX_DT_BF16;        // EAGLE-4's q, k, v, o, gate, up and down
+  int eagle4_fc = FLYX_DT_BF16;
+  int mtp = FLYX_DT_BF16;  // the MTP layer's attention and MLP
+  int mtp_fc = FLYX_DT_BF16;
+  int dflash_draft_from = 1;  // 0: an ungated block (DFlash, DeepSpec's DSpark), Q8_0 beside a float target
+  int eagle4_asks = FLYX_DRAFT_WEIGHTS_AUTO;
+};
+
+struct DraftFile {
+  static constexpr int H = 64, I = 128, kLayer = 2;  // every K a multiple of 64: any linear could take NVFP4 or Q8_0
+  std::deque<std::vector<uint8_t>> data;
+  std::deque<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  flyx_block blocks[7]{};
+  flyx_model_desc desc{};
+  int attn_proj = -1;
+
+  DraftFile(const DraftFile&) = delete;  // desc points into it
+  int add(int dtype, std::initializer_list<int64_t> shape) {
+    flyx_tensor_view v{};
+    v.name = "w";
+    v.dtype = dtype;
+    size_t n = 1;
+    for (const int64_t s : shape) v.shape[v.ndim++] = s, n *= size_t(s);
+    const int values = flyx_block_values(dtype);
+    v.nbytes = values ? n / size_t(values) * size_t(flyx_block_bytes(dtype)) : n * (dtype == FLYX_DT_F32 ? 4 : 2);
+    v.data = data.emplace_back(size_t(v.nbytes)).data();
+    weights.push_back(flyx_weight{&views.emplace_back(v), nullptr, nullptr, 0, 0});
+    return int(weights.size()) - 1;
+  }
+  flyx_norm vec(int n) { return flyx_norm{add(FLYX_DT_F32, {n}), 0, 0.0, 1e-6}; }
+
+  explicit DraftFile(const DraftFileTypes& t) {
+    flyx_mlp_block& target = blocks[0].mlp;
+    blocks[0].kind = FLYX_BLOCK_MLP;
+    target.hidden = H, target.inter = I;
+    target.norm = vec(H);
+    target.gate = add(t.target, {I, H}), target.up = add(t.target, {I, H}), target.down = add(t.target, {H, I});
+
+    flyx_dflash2_block& df = blocks[1].dflash2;
+    blocks[1].kind = FLYX_BLOCK_DFLASH2;
+    df.hidden = H, df.n_heads = 4, df.n_kv = 2, df.head_dim = 16, df.inter = I, df.block = 8, df.n_taps = 2;
+    df.conv_taps = 2, df.conv_group = 16, df.sel_rank = 32, df.sel_topk = 8;
+    df.embed = df.head = df.kv = -1;
+    df.first_layer = kLayer, df.layers = 1;
+    df.hidden_norm = df.norm = vec(H);
+    df.fc = add(t.dflash, {H, 2 * H});
+    df.sel_pred = df.sel_succ = -1;
+    df.sel_hid = add(t.dflash_side, {32, H});
+    df.draft_from = t.dflash_draft_from;
+
+    flyx_dflash2_layer_block& l = blocks[kLayer].dflash2_layer;
+    blocks[kLayer].kind = FLYX_BLOCK_DFLASH2_LAYER;
+    l.norm = vec(H), l.post_norm = vec(H), l.q_norm = vec(16), l.k_norm = vec(16);
+    l.q = add(t.dflash, {H, H}), l.k = add(t.dflash, {32, H}), l.v = add(t.dflash, {32, H});
+    l.o = add(t.dflash, {H, H});
+    l.gate = add(t.dflash, {I, H}), l.up = add(t.dflash, {I, H}), l.down = add(t.dflash, {H, I});
+    l.attn_conv_proj = attn_proj = add(t.dflash_side, {16, H});
+    l.mlp_conv_proj = add(t.dflash_side, {16, H});
+    l.attn_conv_base = add(FLYX_DT_F32, {2, 2, H}), l.mlp_conv_base = add(FLYX_DT_F32, {2, 2, H});
+    if (t.dflash_side == FLYX_DT_BF16) {
+      auto* rows = reinterpret_cast<uint16_t*>(data[size_t(attn_proj)].data());
+      for (int i = 0; i < 16 * H; ++i) rows[i] = float_to_bf16(float(i % 97 - 48) / 64.f);
+    }
+
+    flyx_eagle4_block& e = blocks[3].eagle4;
+    blocks[3].kind = FLYX_BLOCK_EAGLE4;
+    e.hidden = H, e.n_heads = 4, e.n_kv = 2, e.head_dim = 16, e.inter = I, e.n_taps = 2, e.target_hidden = H;
+    e.embed = e.head = e.cand_down = e.cand_up = e.kv = e.ring = -1;
+    e.q = add(t.eagle4, {H, 2 * H}), e.k = add(t.eagle4, {32, 2 * H}), e.v = add(t.eagle4, {32, 2 * H});
+    e.o = add(t.eagle4, {H, H});
+    e.gate = add(t.eagle4, {I, H}), e.up = add(t.eagle4, {I, H}), e.down = add(t.eagle4, {H, I});
+    e.fc = add(t.eagle4_fc, {H, 2 * H});
+    e.float_weights = t.eagle4_asks;
+
+    flyx_mtp_block& p = blocks[4].mtp;
+    blocks[4].kind = FLYX_BLOCK_MTP;
+    p.embed = p.head = p.ring = -1, p.attn = 5, p.mlp = 6;
+    p.fc = add(t.mtp_fc, {H, 2 * H});
+    flyx_attn_block& a = blocks[5].attn;
+    blocks[5].kind = FLYX_BLOCK_ATTN;
+    a.hidden = H, a.n_heads = 4, a.n_kv = 2, a.head_dim = 16;
+    a.q = add(t.mtp, {H, H}), a.k = add(t.mtp, {32, H}), a.v = add(t.mtp, {32, H}), a.o = add(t.mtp, {H, H});
+    flyx_mlp_block& f = blocks[6].mlp;
+    blocks[6].kind = FLYX_BLOCK_MLP;
+    f.hidden = H, f.inter = I;
+    f.gate = add(t.mtp, {I, H}), f.up = add(t.mtp, {I, H}), f.down = add(t.mtp, {H, I});
+
+    desc.hidden = H;
+    desc.n_weights = int(weights.size());
+    desc.weights = weights.data();
+    desc.n_blocks = 7;
+    desc.blocks = blocks;
+  }
+};
+
+bool same_quants(const DraftQuants& a, const DraftQuants& b) {
+  return a.mtp == b.mtp && a.dflash == b.dflash && a.dspark == b.dspark && a.dspine == b.dspine &&
+         a.eagle4 == b.eagle4;
+}
+
+// draft_weights=auto: a drafter whose file quantized its linears already (NVFP4 planes, GGML blocks kept packed) keeps
+// the float ones its file left as stored, beside any target, family by family; a float drafter takes the target's
+// format as before; a description's ask for the family's float linears still holds; nvfp4, q8 and exact are what they
+// say for every drafter.
+void prequantized_drafter_policy() {
+  using Mode = interfaces::DraftWeightsMode;
+  constexpr DraftQuant kNone = DraftQuant::kNone, kNvfp4 = DraftQuant::kNvfp4, kQ8 = DraftQuant::kQ8;
+  auto resolved = [](const DraftFileTypes& t, Mode mode = Mode::kAuto, bool packed_blocks = true) {
+    const DraftFile f(t);
+    BackendOptions o;
+    o.draft_weights = mode;
+    o.packed_blocks = packed_blocks;
+    return resolve_draft_quant(f.desc, o);
+  };
+  DraftFileTypes nvfp4_file;  // Muse Glimmer's DFlash2 GGUF: NVFP4 layers and fc, bf16 convolutions and selector gate
+  nvfp4_file.dflash = FLYX_DT_GGML_NVFP4;
+  require(same_quants(resolved(nvfp4_file), {kNvfp4, kNone, kNvfp4, kNvfp4, kNvfp4}),
+          "beside an NVFP4 target an NVFP4 DFlash2 keeps its bf16 linears; the float EAGLE-4 and MTP take NVFP4");
+  require(same_quants(resolved(DraftFileTypes{}), {kNvfp4, kNvfp4, kNvfp4, kNvfp4, kNvfp4}),
+          "beside an NVFP4 target a bf16 DFlash2 takes NVFP4, as before");
+  require(same_quants(resolved(nvfp4_file, Mode::kNvfp4), {kNvfp4, kNvfp4, kNvfp4, kNvfp4, kNvfp4}) &&
+              same_quants(resolved(nvfp4_file, Mode::kQ8), {kQ8, kQ8, kQ8, kQ8, kQ8}) &&
+              same_quants(resolved(nvfp4_file, Mode::kExact), {kNone, kNone, kNone, kNone, kNone}),
+          "draft_weights=nvfp4, q8 and exact hold every drafter so, a pre-quantized one too");
+
+  DraftFileTypes q8_file;  // a Q8_0 GGUF of an ungated block drafter, bf16 side linears, beside a GGUF target
+  q8_file.target = q8_file.dflash = FLYX_DT_GGML_Q8_0;
+  q8_file.dflash_draft_from = 0;
+  require(same_quants(resolved(q8_file), {kNvfp4, kNone, kQ8, kQ8, kQ8}),
+          "beside GGML blocks a Q8_0 DFlash2 keeps its bf16 linears; the float EAGLE-4 takes Q8_0");
+  require(same_quants(resolved(q8_file, Mode::kAuto, /*packed_blocks=*/false), {kNvfp4, kQ8, kNone, kNvfp4, kNvfp4}),
+          "blocks=bf16: its GGML blocks decoded to bf16, the DFlash2 is a float one (Q8_0 for an ungated block)");
+
+  DraftFileTypes mtp_file;  // an MTP layer in NVFP4, its fc bf16
+  mtp_file.mtp = FLYX_DT_GGML_NVFP4;
+  require(same_quants(resolved(mtp_file), {kNone, kNvfp4, kNvfp4, kNvfp4, kNvfp4}),
+          "an NVFP4 MTP layer keeps its bf16 fc; the bf16 DFlash2 beside it still takes NVFP4");
+  mtp_file.target = FLYX_DT_BF16;
+  mtp_file.mtp = FLYX_DT_GGML_Q8_0;
+  require(resolved(mtp_file).mtp == kNone, "a Q8_0 MTP layer beside a float target keeps its bf16 fc");
+
+  DraftFileTypes eagle4_file;  // EAGLE-4 in NVFP4, its fc bf16, beside a bf16 target
+  eagle4_file.target = FLYX_DT_BF16;
+  eagle4_file.eagle4 = FLYX_DT_GGML_NVFP4;
+  require(resolved(eagle4_file).eagle4 == kNone, "an NVFP4 EAGLE-4 keeps its bf16 fc beside a float target");
+  eagle4_file.eagle4_asks = FLYX_DRAFT_WEIGHTS_Q8;
+  require(resolved(eagle4_file).eagle4 == kQ8, "the description's ask for its float linears still holds");
+  eagle4_file.eagle4 = FLYX_DT_BF16;
+  eagle4_file.eagle4_asks = FLYX_DRAFT_WEIGHTS_AUTO;
+  require(resolved(eagle4_file).eagle4 == kNvfp4, "a bf16 EAGLE-4 beside a float target takes NVFP4, as before");
+}
+
+// What the DFlash2 layer of an NVFP4 drafter file (bf16 convolution projections) holds under each draft_weights, and
+// what its measure-only bind (probe_packed_weight_bytes': a drafter_weights object's bytes) counts: under auto its
+// NVFP4 linears as planes and its bf16 projections as the file's bf16 bits, the bytes draft_weights=exact holds, more
+// than nvfp4's; a bf16 drafter file's layer under auto as nvfp4's, fewer bytes than exact's.
+void prequantized_drafter_binds() {
+  using Mode = interfaces::DraftWeightsMode;
+  auto bind_layer = [](const DraftFile& f, Mode mode, size_t* measured,
+                       const std::function<void(const DFlashLayer&)>& check) {
+    BackendOptions o;
+    o.draft_weights = mode;
+    const DraftQuants dq = resolve_draft_quant(f.desc, o);
+    {
+      flyx_bmodel m(o);
+      WeightLoader loader(&m, f.desc);
+      SlabSink sink{};
+      sink.measure_only = true;
+      m.slab_sink = &sink;
+      bind_single_block(loader, f.desc, DraftFile::kLayer, StateMap{}, dq, DraftQuant::kNone, true, nullptr, nullptr,
+                        -1, nullptr);
+      m.slab_sink = nullptr;
+      *measured = sink.cursor;
+    }
+    flyx_bmodel m(o);
+    WeightLoader loader(&m, f.desc);
+    const Block b =
+        bind_single_block(loader, f.desc, DraftFile::kLayer, StateMap{}, dq, DraftQuant::kNone, true, nullptr, nullptr,
+                          -1, nullptr);
+    loader.finish();
+    check(std::get<DFlashLayer>(b));
+  };
+  auto planes = [](const Lin& l) { return l.q && l.s && l.rs && !l.w && l.blk.empty(); };
+  auto bf16_rows = [](const Lin& l) { return l.w && !l.q && l.blk.empty(); };
+  DraftFileTypes types;
+  types.dflash = FLYX_DT_GGML_NVFP4;
+  DraftFile nvfp4_file(types);
+  std::vector<uint16_t> stored(size_t(16) * DraftFile::H);
+  std::memcpy(stored.data(), nvfp4_file.data[size_t(nvfp4_file.attn_proj)].data(), stored.size() * sizeof(uint16_t));
+  size_t automatic = 0, exact = 0, compact = 0;
+  bind_layer(nvfp4_file, Mode::kAuto, &automatic, [&](const DFlashLayer& l) {
+    require(planes(l.w_qkv) && planes(l.w_o) && planes(l.w_gu) && planes(l.w_down),
+            "auto: an NVFP4 drafter's NVFP4 linears as their planes");
+    require(bf16_rows(l.attn_proj) && bf16_rows(l.mlp_proj) &&
+                on_device(reinterpret_cast<const uint16_t*>(l.attn_proj.w), stored),
+            "auto: its bf16 convolution projections as the file's bf16 bits, not NVFP4");
+    require(std::string(held_precision({&l.w_qkv, &l.w_o, &l.w_gu, &l.w_down, &l.attn_proj, &l.mlp_proj})) == "nvfp4",
+            "reported as mostly NVFP4 planes");
+  });
+  bind_layer(nvfp4_file, Mode::kExact, &exact, [&](const DFlashLayer& l) {
+    require(planes(l.w_qkv) && bf16_rows(l.attn_proj) && bf16_rows(l.mlp_proj), "exact: the file's own forms");
+  });
+  bind_layer(nvfp4_file, Mode::kNvfp4, &compact, [&](const DFlashLayer& l) {
+    require(planes(l.w_qkv) && planes(l.attn_proj) && planes(l.mlp_proj), "nvfp4: every linear as NVFP4 planes");
+  });
+  require(automatic == exact && automatic > compact,
+          "an NVFP4 drafter's measured bytes under auto: exact's (the bf16 projections kept), more than nvfp4's");
+
+  DraftFile bf16_file{DraftFileTypes{}};
+  bind_layer(bf16_file, Mode::kAuto, &automatic, [&](const DFlashLayer& l) {
+    require(planes(l.w_qkv) && planes(l.attn_proj) && planes(l.mlp_proj),
+            "auto beside an NVFP4 target: a bf16 drafter's linears as NVFP4 planes, as before");
+  });
+  bind_layer(bf16_file, Mode::kNvfp4, &compact, [](const DFlashLayer&) {});
+  bind_layer(bf16_file, Mode::kExact, &exact, [&](const DFlashLayer& l) {
+    require(bf16_rows(l.w_qkv) && bf16_rows(l.attn_proj), "exact: a bf16 drafter's linears as bf16");
+  });
+  require(automatic == compact && automatic < exact,
+          "a bf16 drafter's measured bytes under auto: nvfp4's, fewer than exact's");
+}
+
 // An untied head of NVFP4 rows binds as the file's planes (HeadBlock::wn, no bf16 copy): the head_weights object
 // measures the planes' bytes (probe_packed_weight_bytes' measure-only bind), its draft logits read the same planes, its
 // 1-bit copy is made from them, and its fixups move both when the object moves.  A tied head, or a clustered assistant
@@ -6228,6 +6460,8 @@ int main(int argc, char** argv) {
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
     packed_drafter(true);
+    prequantized_drafter_policy();
+    prequantized_drafter_binds();
     native_nvfp4_head();
     tuning_loop_gate();
     held_labels();

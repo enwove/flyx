@@ -116,6 +116,12 @@ inline bool linear_stack_compatible(const flyx_weight& a, const flyx_weight& b, 
 
 DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options);
 
+// The precision each drafter family's float linears take at load under options.draft_weights (and blocks=bf16), as
+// bind_skeleton resolves it for the binder and the size model alike: under auto the target's format (NVFP4 beside
+// NVFP4, Q8_0 beside GGML blocks, beside a float target as the model asks; MTP's NVFP4 but where narrow), except for
+// a drafter whose file quantized its linears already, which keeps the float ones its file left as stored.
+DraftQuants resolve_draft_quant(const flyx_model_desc& d, const BackendOptions& options);
+
 // What drafter linears hold once uploaded, for the active-precision report (flyx_bmodel::active_draft_weights):
 // "nvfp4" (NVFP4 planes), "q8" (Q8_0 blocks, made at load or kept from the file) or "exact" (the file's own
 // precision: bf16, or GGML blocks of another type kept as they are), whichever most of `lins` hold; "" when none

@@ -32,6 +32,9 @@ uint16_t float_to_bf16(float f) { return ops::bf16_bits(f); }
 //   precision when VRAM allows (NVFP4 beside NVFP4, Q8_0 beside GGUF, beside a
 //   float target as the model asks) and drops to NVFP4 when
 //   VRAM is tight.
+// * A drafter whose file quantized its linears already (NVFP4, GGML blocks)
+//   keeps the float ones its file left as stored under auto (bind.cpp,
+//   resolve_draft_quant).
 // Option draft_weights=auto|nvfp4|q8|exact selects the policy.
 void rows_to_bf16(const float* x, int ldx, int rows, int K, bf16* out, cudaStream_t st);
 

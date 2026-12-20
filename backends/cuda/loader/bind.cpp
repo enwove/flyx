@@ -1660,7 +1660,68 @@ TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_d
 // width of its own (its fc and its ring are its target's), so only a test model's is narrow, and none was measured.
 constexpr int kNarrowSequentialDrafterWidth = 512;
 
-DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeightsMode mode, TargetQuant tq) {
+// The drafter families (DraftQuants' fields) whose files quantized their linears already.
+struct QuantizedDrafters {
+  bool mtp = false, dflash = false, dspark = false, dspine = false, eagle4 = false;
+};
+
+// A family is one where any of the linears its DraftQuant governs (the binder's lin_quant and lin_stack_quant calls of
+// its blocks, which shape_blocks mirrors) loads as the file quantized it: NVFP4 planes, or GGML blocks kept packed
+// (linear_format).  `is_mtp`: the blocks of MTP's layer and of Gemma 4's assistant (drafter_blocks).
+QuantizedDrafters quantized_drafters(const flyx_model_desc& d, const std::vector<char>& is_mtp, bool packed_blocks) {
+  QuantizedDrafters out;
+  auto scan = [&](bool* family, std::initializer_list<int> ws) {
+    for (int w : ws) *family = *family || linear_format(d, w, packed_blocks) != TargetQuant::kFloat;
+  };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    switch (b.kind) {
+      case FLYX_BLOCK_ATTN:  // q|k|v (and its gate, its indexer's q|k) as for_each_target_stack lists them, then o
+      case FLYX_BLOCK_MLP:
+        if (!is_mtp[size_t(i)]) break;
+        flyx::backends::for_each_target_stack(b, [&](std::initializer_list<int> ws) { scan(&out.mtp, ws); });
+        scan(&out.mtp, {b.kind == FLYX_BLOCK_ATTN ? b.attn.o : b.mlp.down});
+        break;
+      case FLYX_BLOCK_MTP: scan(&out.mtp, {b.mtp.fc}); break;
+      case FLYX_BLOCK_KV_SHARED_MTP: scan(&out.mtp, {b.kv_shared_mtp.pre_proj, b.kv_shared_mtp.post_proj}); break;
+      case FLYX_BLOCK_DFLASH2: scan(&out.dflash, {b.dflash2.fc, b.dflash2.sel_hid}); break;
+      case FLYX_BLOCK_DFLASH2_LAYER: {
+        const auto& l = b.dflash2_layer;
+        scan(&out.dflash, {l.q, l.k, l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj});
+        break;
+      }
+      case FLYX_BLOCK_DSPARK_LAYER: {
+        const auto& l = b.dspark_layer;
+        scan(&out.dspark, {l.q, l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down});
+        break;
+      }
+      case FLYX_BLOCK_DSPINE: scan(&out.dspine, {b.dspine.fc}); break;
+      case FLYX_BLOCK_DSPINE_LAYER: {
+        const auto& l = b.dspine_layer;
+        scan(&out.dspine, {l.q, l.k, l.v, l.o, l.gate, l.up, l.down});
+        break;
+      }
+      case FLYX_BLOCK_EAGLE4: {
+        const auto& e = b.eagle4;
+        scan(&out.eagle4, {e.q, e.k, e.v, e.o, e.gate, e.up, e.down, e.fc});
+        break;
+      }
+      default: break;
+    }
+  }
+  return out;
+}
+
+// Under draft_weights=auto a drafter whose file quantized its linears already (an NVFP4 or GGML drafter file, an MTP
+// layer in GGML blocks) keeps the float ones its file left as stored, beside any target: its maker kept them finer
+// than the rest, and the target's format (NVFP4, Q8_0) would round them as coarsely.  Their bytes are the price: Muse
+// Glimmer's NVFP4 DFlash2 GGUF (1.9 GB) leaves its ten convolution projections and its selector gate in bf16, 0.16 GB
+// more than in NVFP4 and 0.11 GB more than in Q8_0.  Its quantized linears are held as they would be anyway (planes;
+// GGML blocks packed, which lin_stack_quant keeps under auto).  A description's explicit ask for the family's float
+// linears (q8_weights, float_weights) still holds, and a float drafter (every linear bf16, f16 or f32) takes the
+// target-matched precision as before.
+DraftQuants resolve_draft_quant(const flyx_model_desc& d, const std::vector<char>& is_mtp,
+                                interfaces::DraftWeightsMode mode, bool packed_blocks, TargetQuant tq) {
   using Mode = interfaces::DraftWeightsMode;
   if (mode != Mode::kAuto) {
     const DraftQuant q = mode == Mode::kNvfp4 ? DraftQuant::kNvfp4
@@ -1696,6 +1757,21 @@ DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeigh
         q.dflash = DraftQuant::kQ8;
     }
   }
+  // Pre-quantized drafter files: their float linears as stored, where their description asks nothing of them.
+  bool asks_mtp = false, asks_dflash = false, asks_dspine = false, asks_eagle4 = false;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) asks_mtp |= b.kv_shared_mtp.float_weights != FLYX_DRAFT_WEIGHTS_AUTO;
+    if (b.kind == FLYX_BLOCK_DFLASH2) asks_dflash |= b.dflash2.q8_weights != 0;
+    if (b.kind == FLYX_BLOCK_DSPINE) asks_dspine |= b.dspine.float_weights != FLYX_DRAFT_WEIGHTS_AUTO;
+    if (b.kind == FLYX_BLOCK_EAGLE4) asks_eagle4 |= b.eagle4.float_weights != FLYX_DRAFT_WEIGHTS_AUTO;
+  }
+  const QuantizedDrafters stored = quantized_drafters(d, is_mtp, packed_blocks);
+  if (stored.mtp && !asks_mtp) q.mtp = DraftQuant::kNone;
+  if (stored.dflash && !asks_dflash) q.dflash = DraftQuant::kNone;
+  if (stored.dspark) q.dspark = DraftQuant::kNone;
+  if (stored.dspine && !asks_dspine) q.dspine = DraftQuant::kNone;
+  if (stored.eagle4 && !asks_eagle4) q.eagle4 = DraftQuant::kNone;
   return q;
 }
 
@@ -2356,6 +2432,12 @@ DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& d
                                        : TargetQuant::kFloat);
 }
 
+DraftQuants resolve_draft_quant(const flyx_model_desc& d, const BackendOptions& options) {
+  const DrafterBlocks db = drafter_blocks(d);
+  return resolve_draft_quant(d, db.mtp, options.draft_weights, options.packed_blocks,
+                             target_quant(d, db.draft, options.packed_blocks));
+}
+
 void SkeletonDataDeleter::operator()(SkeletonData* p) const noexcept { delete p; }
 
 Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_index, const StateMap& sm,
@@ -2894,7 +2976,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   sk.is_draft = db.draft;
   sk.is_mtp = db.mtp;
   const TargetQuant tq = target_quant(sd, sk.is_draft, m->opt.packed_blocks);
-  sk.dq = resolve_draft_quant(sd, m->opt.draft_weights, tq);
+  sk.dq = resolve_draft_quant(sd, sk.is_mtp, m->opt.draft_weights, m->opt.packed_blocks, tq);
   sk.hc_dq = resolve_hc_quant(m->opt, tq);
 
   m->weight_layers = weight_layers(sd, sk.is_draft);
