@@ -2,8 +2,10 @@
 // Joint round scheduling for sessions running concurrently.
 //
 // Each running session has a small set of candidate rounds (RoundChooser::candidates):
-// its preferred solo choice plus narrower batchable widths (plain, narrower drafter
-// widths, narrower lookup widths).  A shared batch reads the target's weights once for
+// its preferred solo choice plus other batchable widths (plain, the drafter's other
+// widths, narrower lookup widths; behind lookup rounds the controller's rounds, none of
+// them preferred; for a session that prefers plain decoding at its own prices, its
+// drafter's narrowest round).  A shared batch reads the target's weights once for
 // all of its rows (at most FLYX_MAX_ROWS), and sessions sharing a drafter also share its
 // weight reads in lockstep/grouped batches.  BatchCostModel estimates a batch's cost from
 // the round and lookup timings calibrated at load; plan_batches() compares unconstrained First-Fit Decreasing packing against 1-batch joint width allocation
@@ -11,6 +13,19 @@
 // tokens per millisecond, (prod E_i)^(1/m) / T_total — which equals E/T for solo and
 // homogeneous batches while preventing high-acceptance sessions from starving slower
 // peers in heterogeneous batches.
+//
+// A lookup round takes only the rows the other sessions' rounds leave.  Whether a session
+// has one to take is its chooser's word (RoundChooser::candidates gives lookup rounds only
+// where one is due); a session whose candidates hold lookup rounds and others is planned
+// by the others first, the one batch without lookup rounds, then its lookup round stands
+// in for its planned round where the batch's rows hold it beside the others' rounds as
+// planned (no session gives a row up for it) and the batch is the better one at its price
+// with the host's turn (BatchCostModel::turn_ms: a session that looks its drafts up keeps
+// one round in flight, so the next batch waits for this one to be read).  A lookup round
+// goes out in the sessions' one batch or not at all: never in a batch of its own beside
+// the batch.  (Where one batch holds the sessions' narrowest rounds, so for up to
+// FLYX_MAX_ROWS sessions: else there is no one batch, and each session runs its preferred
+// round, a lookup round among them.)
 #pragma once
 
 #include <cstddef>
@@ -44,6 +59,11 @@ class BatchCostModel {
   // Total drafting time (ms) of a batch whose members may share drafters:
   // for each drafter d >= 0 present, max_d + kSharedDraftShare * (sum_d - max_d).
   double shared_draft_ms(const std::vector<const RoundCandidate*>& items) const;
+  // The host's turn (ms): what the device waits from a round's end to the next round's launch where the next goes
+  // out only once that round is read (none in flight behind it): HostTurn::ms() of whoever launches the rounds (the
+  // scheduler), 0 until then; a batch that holds a lookup round is priced with it.
+  void set_turn(double ms) { turn_ms_ = ms > 0.0 ? ms : 0.0; }
+  double turn_ms() const { return turn_ms_; }
 
  private:
   struct Knot {
@@ -51,11 +71,44 @@ class BatchCostModel {
     double ms = 1.0;
   };
   std::vector<Knot> knots_;
+  double turn_ms_ = 0.0;
+};
+
+// The host's turn between launches of several sessions' rounds (BatchCostModel::set_turn): what the device waits
+// from a round's end to the next launch where that launch goes out with no round in flight behind it.  Two moving
+// averages: the host's own part (from the first round read since the last launch to such a launch) and the
+// scheduler's sleep between two looks at the device while it only waits, of which a round's end is seen half on
+// average.
+class HostTurn {
+ public:
+  static constexpr double kKeep = 0.9;          // a moving average's weight of what it held
+  static constexpr double kTake = 0.1;          // and of a new value (0.1 itself: 1 - kKeep rounds below it)
+  static constexpr double kSeenInSleep = 0.5;   // the part of a sleep a round's end waits to be seen, on average
+  // The scheduler slept `ms` between two looks at the device.
+  void slept(double ms) { sleep_ms_ = average(sleep_ms_, ms); }
+  // A round was read at now_ms (the first since the last launch starts the host's part).
+  void read(double now_ms) {
+    if (first_read_ms_ == 0) first_read_ms_ = now_ms;
+  }
+  // A session runs alone: its rounds keep two in flight, no turn to time.
+  void forget_read() { first_read_ms_ = 0; }
+  // Rounds launched at now_ms; alone: none in flight behind them.  A wait of `longest_ms` or more is no turn (the
+  // sessions paused).
+  void launched(double now_ms, bool alone, double longest_ms);
+  double ms() const { return host_ms_ + kSeenInSleep * sleep_ms_; }
+
+ private:
+  static double average(double held, double x) { return held > 0 ? kKeep * held + kTake * x : x; }
+  double host_ms_ = 0, sleep_ms_ = 0;
+  double first_read_ms_ = 0;  // 0: no round read since the last launch
 };
 
 struct ScheduledRound {
   size_t session = 0;  // index into the input `sessions` vector
   RoundChoice choice{};
+  // The rows a lookup round of this session's would have in its batch (RoundChooser::commit's room): FLYX_MAX_ROWS
+  // less the other rounds' rows; kAnyRoom where the round goes out alone.
+  int room = RoundChooser::kAnyRoom;
 };
 
 struct ScheduledBatch {
@@ -65,7 +118,11 @@ struct ScheduledBatch {
 // Assigns each session in `sessions` one of its candidates and groups them into
 // batches of at most FLYX_MAX_ROWS total rows.  Non-batchable sessions (tree rounds,
 // relaxed acceptance) are isolated into solo batches so they never prevent other
-// sessions from sharing a batch.
+// sessions from sharing a batch.  Preferred rounds that already share one batch are
+// never trimmed: the plan may only give a session more rows than its preferred round.
+// A lookup round goes out in the rows the other sessions' rounds leave in the one batch,
+// or not at all (the session then takes another of its candidates).  Every round carries
+// its room (ScheduledRound::room).
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
                                          const std::vector<std::vector<RoundCandidate>>& sessions);
 

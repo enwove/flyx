@@ -196,6 +196,11 @@ void CUPTIAPI on_api(void*, CUpti_CallbackDomain domain, CUpti_CallbackId id, co
 extern "C" FLYX_TRACE_EXPORT int InitializeInjection(void) {
   static CUpti_SubscriberHandle sub;
   if (cuptiActivityRegisterCallbacks(buffer_requested, buffer_completed) != CUPTI_SUCCESS) return 0;
+  // CUPTI keeps a context's kernel records in a device buffer and empties it when it is full: every 100,000 kernels
+  // at its default size (3.2 MB). Emptying it while several host threads launch kernels can fail the context
+  // (cudaErrorLaunchFailure). 128 MiB hold 4.19 million records: a traced run of fewer kernels empties it at its end.
+  size_t device_bytes = size_t(128) << 20, attribute_bytes = sizeof device_bytes;
+  cuptiActivitySetAttribute(CUPTI_ACTIVITY_ATTR_DEVICE_BUFFER_SIZE, &attribute_bytes, &device_bytes);
   cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL);
   cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMCPY);
   cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMSET);

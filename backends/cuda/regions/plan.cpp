@@ -499,6 +499,21 @@ bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p) {
   return any_hc;
 }
 
+// Whether a node's fused implementation takes a wide round's rows (more than FLYX_MAX_ROWS, Launch::round_rows)
+// itself, where every other node of a wide round runs the generic regions (each GEMM a part of the rows a launch):
+// the hyper-connections' mixes, their PLE block and the MTP layer's context on their streams (hc_up_mix,
+// hc_up_mix_q8: warp-level float32 and dp4a dots, no staging, so wide and narrow rounds have the same bits), and a
+// relative attention without adapters (rel_attn_layer: its sublayer boundary, its norms and its producers in 8 bits
+// a row a block, its GEMMs on them a part of the rows a launch).  A MoE's fused layer reads its paged expert groups
+// on FLYX_MAX_ROWS rows at most (moe_layer): the generic layer runs a wide round's.
+static bool fused_takes_wide(const flyx_node& n, const Block* b) {
+  if (!b) return false;
+  if (n.kind == FLYX_NODE_CONTEXT) return std::holds_alternative<MtpBlock>(*b) && std::get<MtpBlock>(*b).has_hc;
+  if (n.kind != FLYX_NODE_RUN) return false;
+  if (const auto* a = std::get_if<RelAttnBlock>(b)) return !a->lora;
+  return std::holds_alternative<HcBlock>(*b) || std::holds_alternative<PleBlock>(*b);
+}
+
 const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block* b, int max_rows) {
   const bool generic_only = !m->opt.fusion;
   const RegionImpl* best = &kGeneric;
@@ -509,6 +524,14 @@ const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block*
 }
 
 namespace {
+
+// A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless it keeps a
+// checkpoint (the drafter's context of the row before it is the residual of every block).
+bool skipped_node(const Pass& ps, size_t i) {
+  const flyx_node& nd = ps.p->nodes[i];
+  return nd.kind == FLYX_NODE_RUN && (nd.arg1 & FLYX_RUN_SAMPLED) && !ps.round && !ps.sample_last &&
+         ps.s->pass_snap < 0;
+}
 
 bool is_compact_moe(const MoeBlock& f) { return f.mlp < 0 && f.shared_inter == 0 && !f.router_in; }
 
@@ -893,6 +916,37 @@ bool node_is_hc_scatter(const flyx_plan* p, size_t i) {
   return hc && hc->phase == FLYX_HC_SCATTER;
 }
 
+}  // namespace
+
+void before_node(Pass& cur, size_t i, size_t next) {
+  const flyx_plan* p = cur.p;
+  const flyx_bmodel* m = cur.s->m;
+  if (!node_takes_post_conv(p, i)) flush_pending_post_conv(cur, true);
+  if (!node_takes_hc_scatter(p, i)) flush_pending_hc_scatter(cur);
+  if (!node_takes_moe_sum(p, i)) flush_pending_moe_sum(cur);
+  if (!node_takes_staged_x(p, i)) {
+    cur.res->x_staged = false;
+    cur.res->x_staged_moe_q8 = false;
+  }
+  const Block* nb = next != kNoNode ? p->block[next] : nullptr;
+  // (a block whose weights a decode plan streams in is read where it lands: nothing of it is asked for ahead)
+  const bool streamed =
+      nb && paged::has_paged_weights(m) && !paged::is_paged_block_dense_resident(m, p->nodes[next].block);
+  const bool fused = nb && p->impl[next] != &kGeneric;
+  cur.next_block = nb;
+  cur.next_fused = fused;
+  cur.next_moe = nb && !streamed ? std::get_if<MoeBlock>(nb) : nullptr;
+  cur.next_attn = nb && !streamed ? std::get_if<RelAttnBlock>(nb) : nullptr;
+  cur.next_fused_attn = fused && !streamed ? std::get_if<AttnBlock>(nb) : nullptr;
+}
+
+size_t next_run(const Pass& ps, size_t i, size_t end) {
+  const size_t k = i + 1;
+  return k < end && ps.p->nodes[k].kind == FLYX_NODE_RUN && ps.p->block[k] && !skipped_node(ps, k) ? k : kNoNode;
+}
+
+namespace {
+
 // carry: a part of a round split around node `end` (head: resume false) or `begin` (tail: resume true); see
 // forward_target_head.  Null: a pass of its own.
 void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry = nullptr,
@@ -905,13 +959,6 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   cudaStreamIsCapturing(s->st, &cs);
   const bool prof = s->profile && cs == cudaStreamCaptureStatusNone && begin == 0;
   const size_t nn = end - begin;
-  // A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless it keeps a
-  // checkpoint (the drafter's context of the row before it is the residual of every block).
-  auto skipped = [&](size_t i) {
-    const flyx_node& nd = ps.p->nodes[i];
-    return nd.kind == FLYX_NODE_RUN && (nd.arg1 & FLYX_RUN_SAMPLED) && !ps.round && !ps.sample_last &&
-           s->pass_snap < 0;
-  };
   // The pass's steps, planned once for its nodes (a round runs in none) and admitted against the matching plan's before
   // any of the pass's work -- its stagings, a QSA flush, the scope's tail preload and first pulls, a kernel: a refusal
   // starts nothing (PagedPassScope::admit).
@@ -924,7 +971,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
                             paged::PagedPassScope::matching_plan_chunk(s->m, ps.rows, 0, /*layer_major=*/false,
                                                                        /*active=*/true, /*aligned_slices=*/true));
     std::vector<char> skips(end - begin, 0);
-    for (size_t i = begin; i < end; ++i) skips[i - begin] = skipped(i);
+    for (size_t i = begin; i < end; ++i) skips[i - begin] = skipped_node(ps, i);
     steps = pass_prefill_steps(ps, begin, end, skips, taps);
     opens.assign(steps.needs.size(), 1);
     for (size_t k = 0; k < steps.idle.size(); ++k)
@@ -972,7 +1019,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
         staged.push_back({kv_idx, true, dma_end, 0, -1, c, copy_items++ % s->copy_ring});
   };
   for (size_t i = begin; i < end; ++i) {
-    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped(i)) continue;
+    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped_node(ps, i)) continue;
     if (const auto* a = std::get_if<AttnBlock>(ps.p->block[i])) stage_kv(a->kv);
     else if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) stage_kv(r->kv);
   }
@@ -981,7 +1028,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   std::vector<int> qsa_staged;
   if (!ps.round && !s->qsa_layers.empty() && s->m->qsa_stage_ready() && ps.rows > FLYX_MAX_ROWS) {
     for (size_t i = begin; i < end; ++i) {
-      if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped(i)) continue;
+      if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped_node(ps, i)) continue;
       const auto* a = std::get_if<AttnBlock>(ps.p->block[i]);
       if (!a || a->index_state < 0 || a->kv < 0) continue;
       const KvBuf& kb = s->kv[size_t(a->kv)];
@@ -1032,18 +1079,6 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     row_scope.on_step_end(0);
     step_open = false;
   };
-  // Ahead of node i: the deferred work no node of its kind takes, flushed (a split round's head ends so before the
-  // tail's first node).
-  // (a MoE's sum left for the HC SCATTER right after it, ResState::pending_moe, waits for that node: hc_layer)
-  auto before_node = [&](size_t i) {
-    if (!node_takes_post_conv(ps.p, i)) flush_pending_post_conv(cur, true);
-    if (!node_takes_hc_scatter(ps.p, i)) flush_pending_hc_scatter(cur);
-    if (!node_takes_moe_sum(ps.p, i)) flush_pending_moe_sum(cur);
-    if (!node_takes_staged_x(ps.p, i)) {
-      res_state.x_staged = false;
-      res_state.x_staged_moe_q8 = false;
-    }
-  };
   // The node after the last a split round's part runs is the other part's: what a node reads of the next one (its
   // fusions and warm-ups) is the whole round's.
   const size_t look_end = carry ? ps.p->nodes.size() : end;
@@ -1073,7 +1108,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
       }
     }
     const bool closes_step = sp && begin + sp->end == i + 1 && step_open;
-    if (skipped(i)) {  // after the audit's edges: a visit begins and ends at its nodes, run or not
+    if (skipped_node(ps, i)) {  // after the audit's edges: a visit begins and ends at its nodes, run or not
       skipped_any = true;
       if (closes_step) close_step();
       if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
@@ -1095,30 +1130,13 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     }
     if (audit::on())
       if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, ps.rows);
-    before_node(i);
-    // (a skipped node reads none of what this one would leave for it; when Class 5 paged rows are active,
-    // end_step may release or rebind x_cur, so never defer across closes_step)
-    const bool next_is_run = !(closes_step && row_scope.rows_active()) && i + 1 < look_end &&
-                             ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1] != nullptr &&
-                             !skipped(i + 1);
-    const bool next_streamed =
-        next_is_run && paged::has_paged_weights(s->m) &&
-        !paged::is_paged_block_dense_resident(s->m, ps.p->nodes[i + 1].block);
-    cur.next_block = next_is_run ? ps.p->block[i + 1] : nullptr;
-    cur.next_fused = next_is_run && ps.p->impl[i + 1] != &kGeneric;
+    // (when Class 5 paged rows are active, end_step may release or rebind x_cur, so nothing is left for a node past
+    // a step that closes; the node after the last of a split round's part is the other part's: look_end)
+    const size_t ahead = closes_step && row_scope.rows_active() ? kNoNode : next_run(ps, i, look_end);
+    before_node(cur, i, ahead);
     // The next node in this node's step with no step boundary (and no paged rows' rebinding) between: what this node
     // leaves in the step's workspace is still bound when it runs (moe_layer's sum left for the HC SCATTER).
-    res_state.next_in_step = next_is_run && sp && i + 1 < begin + sp->end && !row_scope.rows_active();
-    cur.next_moe = (next_is_run && !next_streamed && std::holds_alternative<MoeBlock>(*ps.p->block[i + 1]))
-                       ? &std::get<MoeBlock>(*ps.p->block[i + 1])
-                       : nullptr;
-    cur.next_attn = (next_is_run && !next_streamed && std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
-                        ? &std::get<RelAttnBlock>(*ps.p->block[i + 1])
-                        : nullptr;
-    cur.next_fused_attn = (next_is_run && !next_streamed && ps.p->impl[i + 1] != &kGeneric &&
-                           std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
-                              ? &std::get<AttnBlock>(*ps.p->block[i + 1])
-                              : nullptr;
+    res_state.next_in_step = ahead != kNoNode && sp && i + 1 < begin + sp->end && !row_scope.rows_active();
     // Before switching ring slots: join any side-stream reads and flush all deferred cross-layer work so every
     // kernel reading the previous layer's slot is submitted on cur.v.L.st ahead of its refill mark.
     if (dense_ring && nd.kind == FLYX_NODE_RUN && blk) {
@@ -1126,6 +1144,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
         if (res_state.expert_work) {
           CK(cudaStreamWaitEvent(cur.v.L.st, s->expert_side.join, 0));
           res_state.expert_work = false;
+        }
+        if (res_state.ahead_work) {
+          CK(cudaStreamWaitEvent(cur.v.L.st, s->ahead_side.join, 0));
+          res_state.ahead_work = false;
         }
         flush_pending_hc_scatter(cur);
         flush_pending_moe_sum(cur);
@@ -1144,9 +1166,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     }
     if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
   }
-  if (head) before_node(end);  // the pass's state as the loop leaves it before the tail's first node
+  if (head) before_node(cur, end, kNoNode);  // the pass's state as the loop leaves it before the tail's first node
   if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
+  if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
   flush_pending_hc_scatter(cur);
   flush_pending_moe_sum(cur);
   flush_pending_post_conv(cur, true);
@@ -1158,6 +1181,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     if (res_state.paged_rows) throw std::logic_error("cuda: a split round with paged row banks");
     *carry = res_state;
     carry->expert_work = false;  // joined above: the tail's capture forks the expert stream again where it warms
+    carry->ahead_work = false;   // (and the ahead stream where it asks)
   }
   if (next != visits.end()) ps.audit->charge(s, next->kind, next->represents);
   // replay_head's pre-head vector: none from a pass that skipped blocks, whose last row is not the head's input
@@ -1295,47 +1319,20 @@ void forward_layer_major(const Pass& ps) {
     }
     return !(last_row_head(nd, blk) && j + 1 != subs);
   };
-  auto before_node = [&](Pass& cur, size_t i) {
-    if (!node_takes_post_conv(ps.p, i)) flush_pending_post_conv(cur, true);
-    if (!node_takes_hc_scatter(ps.p, i)) flush_pending_hc_scatter(cur);
-    if (!node_takes_moe_sum(ps.p, i)) flush_pending_moe_sum(cur);
-    if (!node_takes_staged_x(ps.p, i)) {
-      cur.res->x_staged = false;
-      cur.res->x_staged_moe_q8 = false;
-    }
-  };
-  auto set_lookahead = [&](Pass& cur, size_t i, int j, bool allow_same_span) {
-    cur.next_block = nullptr;
-    cur.next_fused = false;
-    cur.next_moe = nullptr;
-    cur.next_attn = nullptr;
-    cur.next_fused_attn = nullptr;
-    cur.res->next_in_step = false;
+  // Ahead of node i of sub-pass j: before_node, told the node that sub-pass runs next in the node's step
+  // (allow_same_span), or the HC SCATTER's next mix that takes its deferred scatter (next_fused, no step between).
+  auto before = [&](Pass& cur, size_t i, int j, bool allow_same_span) {
     const LayerMajorLookahead la = layer_major_lookahead(
         i, nodes, steps.plan.span_of, allow_same_span, row_scope.rows_active(), node_is_hc_scatter(ps.p, i),
         [&](size_t k) { return node_runs_for_sub(k, j); },
         [&](size_t k) { return node_takes_hc_scatter(ps.p, k); });
-    if (la.kind == LayerMajorLookaheadKind::none) return;
-    const flyx_node& next_nd = ps.p->nodes[la.next_node];
-    const Block* next_blk = ps.p->block[la.next_node];
-    if (next_nd.kind != FLYX_NODE_RUN || !next_blk) return;
-    if (la.kind == LayerMajorLookaheadKind::same_span) {
-      const bool next_streamed = paged::has_paged_weights(m) && !paged::is_paged_block_dense_resident(m, next_nd.block);
-      cur.next_block = next_blk;
-      cur.next_fused = ps.p->impl[la.next_node] != &kGeneric;
-      cur.res->next_in_step = !row_scope.rows_active();
-      cur.next_moe = (!next_streamed && std::holds_alternative<MoeBlock>(*next_blk))
-                         ? &std::get<MoeBlock>(*next_blk)
-                         : nullptr;
-      cur.next_attn = (!next_streamed && std::holds_alternative<RelAttnBlock>(*next_blk))
-                          ? &std::get<RelAttnBlock>(*next_blk)
-                          : nullptr;
-      cur.next_fused_attn = (!next_streamed && ps.p->impl[la.next_node] != &kGeneric &&
-                             std::holds_alternative<AttnBlock>(*next_blk))
-                                ? &std::get<AttnBlock>(*next_blk)
-                                : nullptr;
-    } else {
-      cur.next_block = next_blk;
+    const bool run = la.kind != LayerMajorLookaheadKind::none &&
+                     ps.p->nodes[la.next_node].kind == FLYX_NODE_RUN && ps.p->block[la.next_node];
+    const bool same_span = run && la.kind == LayerMajorLookaheadKind::same_span;
+    before_node(cur, i, same_span ? la.next_node : kNoNode);
+    cur.res->next_in_step = same_span && !row_scope.rows_active();
+    if (run && la.kind == LayerMajorLookaheadKind::hc_scatter) {
+      cur.next_block = ps.p->block[la.next_node];
       cur.next_fused = true;
     }
   };
@@ -1354,8 +1351,7 @@ void forward_layer_major(const Pass& ps) {
       } else if (row_scope.rows_active()) {
         cur.v.b.x = cur.res->x_cur;
       }
-      before_node(cur, i);
-      set_lookahead(cur, i, j, /*allow_same_span=*/false);
+      before(cur, i, j, /*allow_same_span=*/false);
       if (audit::on())
         if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
       ps.p->impl[i]->fn(cur, nd, blk);
@@ -1394,8 +1390,7 @@ void forward_layer_major(const Pass& ps) {
         const NodeOp op = node_op(m, nd, blk, node_rows(taps, nd, blk, first[size_t(j)], cur.rows), ps.rows);
         if (!op.leave)
           paged_pass.bind_op(m, op.op_rows, ps.rows, op.kind, op.is_global, op.has_loop, op.moe_experts, &cur);
-        before_node(cur, i);
-        set_lookahead(cur, i, j, /*allow_same_span=*/true);
+        before(cur, i, j, /*allow_same_span=*/true);
         if (audit::on()) {
           if (nd.kind == FLYX_NODE_TAP) audit::step("tap", nd.block, cur.rows);
           else if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
@@ -1433,10 +1428,11 @@ void forward_layer_major(const Pass& ps) {
       for (size_t k = i + 1; k <= to; ++k) CK(cudaEventRecord(s->prof_ev[k], s->st));
     i = to;
   }
-  bool expert_work = false;
+  bool expert_work = false, ahead_work = false;
   for (int j = 0; j < subs; ++j) {
     at(j);
     expert_work = expert_work || res[size_t(j)].expert_work;
+    ahead_work = ahead_work || res[size_t(j)].ahead_work;
     flush_pending_hc_scatter(sub[size_t(j)]);
     flush_pending_moe_sum(sub[size_t(j)]);
     flush_pending_post_conv(sub[size_t(j)], true);
@@ -1444,6 +1440,7 @@ void forward_layer_major(const Pass& ps) {
   s->position = pos0;
   s->P = P0;
   if (expert_work) CK(cudaStreamWaitEvent(st, s->expert_side.join, 0));
+  if (ahead_work) CK(cudaStreamWaitEvent(st, s->ahead_side.join, 0));
   s->stage_end(st);
   if (pageable && ps.pages_flushed) *ps.pages_flushed = true;
   if (!prof) return;
@@ -1874,8 +1871,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->wide_rows) ||
       (!explicit_layer && prog->max_rows > kMaxPrefillRows))
     return fail("bad row count");
-  // A wide round (more rows than FLYX_MAX_ROWS): given drafts in a chain or a tree, the generic regions on every row's
-  // 1..16-row bits (Launch::round_rows).
+  // A wide round (more rows than FLYX_MAX_ROWS): given drafts in a chain or a tree, every row its 1..16-row bits
+  // (Launch::round_rows), on the generic regions and the layers that take a wide round's rows themselves (below).
   const bool wide = prog->phase == FLYX_PHASE_ROUND && prog->max_rows > FLYX_MAX_ROWS;
   auto p = std::make_unique<flyx_plan>();
   p->m = m;
@@ -1924,15 +1921,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       most = max_drafts(*b);
     }
     p->block.push_back(b);
-    // A wide round runs generic regions (each GEMM via Launch::round_rows), except Hyper-Connection layers whose
-    // fused up-mix kernel (hc_up_mix / hc_up_mix_q8) uses warp-level float32/dp4a dots rather than the generic
-    // 3-plane GEMM and handles L.round_rows (R > FLYX_MAX_ROWS) without staging so wide and narrow rounds stay
-    // bit-identical under fusion=1 (Gate 4).
-    const bool wide_hc = wide && ((n.kind == FLYX_NODE_RUN && b &&
-                                   (std::holds_alternative<HcBlock>(*b) || std::holds_alternative<PleBlock>(*b))) ||
-                                  (n.kind == FLYX_NODE_CONTEXT && b && std::holds_alternative<MtpBlock>(*b) &&
-                                   std::get<MtpBlock>(*b).has_hc));
-    p->impl.push_back(wide && !wide_hc ? &kGeneric : resolve(m, n, b, p->max_rows));
+    p->impl.push_back(wide && !fused_takes_wide(n, b) ? &kGeneric : resolve(m, n, b, p->max_rows));
     if (p->impl.back() != &kGeneric) ++used[node_name(n, b) + ": " + p->impl.back()->name];
   }
   if (prog->phase == FLYX_PHASE_ROUND && prog->width > most)

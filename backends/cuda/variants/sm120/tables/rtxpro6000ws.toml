@@ -8,6 +8,10 @@
 sku = "rtxpro6000ws"
 devices = ["NVIDIA RTX PRO 6000 Blackwell Workstation Edition"]
 inherit = "rtxpro6000"
+# A table's counts are its own and not inherited (gen_gemm_tables.py SKU_COUNTS: guess_experts, prefetch_experts,
+# ahead_blocks, blocks_round_wide, rel_round_wide_least, the loop gates, attn_round_far, attn_far_pairs), and so are its
+# [[rel_flash_block]] entries: this card names none, and runs the options' own (16 rows a launch of a wide round's
+# packed GEMMs, the rule of a round of 16 rows for its relative attention, no far key tile on tensor cores in a round).
 
 [[gemm]]  # bf16 34816x5120
 format = "bf16"
