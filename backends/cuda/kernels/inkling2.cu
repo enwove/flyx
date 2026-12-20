@@ -1099,28 +1099,20 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   }
 }
 
-template <typename Weight>
-struct RawW8;
-template <>
-struct RawW8<bf16> {
-  uint4 v;
-  static __device__ __forceinline__ RawW8 load(const bf16* w, int idx8) {
-    return {__ldg(reinterpret_cast<const uint4*>(w) + idx8)};
-  }
-  __device__ __forceinline__ void unpack(float (&out)[8]) const { unpack8(v, out); }
-};
-template <>
-struct RawW8<float> {
-  float4 a, b;
-  static __device__ __forceinline__ RawW8 load(const float* w, int idx8) {
-    return {__ldg(reinterpret_cast<const float4*>(w) + 2 * idx8),
-            __ldg(reinterpret_cast<const float4*>(w) + 2 * idx8 + 1)};
-  }
-  __device__ __forceinline__ void unpack(float (&out)[8]) const {
-    out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
-    out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
-  }
-};
+// A row's sum of an 8-element chunk: its eight products added in order.
+__device__ __forceinline__ float linear_f32_chunk(float a, const float (&wv)[8], float4 x0, float4 x1) {
+  a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
+  a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
+  a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
+  a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
+  return a;
+}
+
+// 8-element chunks of K: K % 8 == 0, x's rows and the weights aligned to 16 bytes.
+__host__ __device__ __forceinline__ bool linear_f32_vec8(const float* x, int ldx, const void* W, int K) {
+  return (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
+         (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+}
 
 // Shared inner dot-product helper for k_linear_f32 (S=1) and k_linear_f32_split (S=kWarps), preserving exact FMA
 // order for both bf16 and f32 weights with zero shared-memory overhead when S == 1.
@@ -1134,31 +1126,23 @@ __device__ __forceinline__ void linear_f32_accum(const float* x, int ldx, const 
     xr[j] = x + size_t(min(r0 + j, rows - 1)) * ldx;
     acc[j] = 0.f;
   }
-  const bool vec8 =
-      (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
-      (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
-  if (vec8) {
+  if (linear_f32_vec8(x, ldx, W, K)) {
     const int K8 = K >> 3;
     const int k_start = part * 32 + lane;
-    RawW8<Weight> w_cur{};
-    if (k_start < K8) w_cur = RawW8<Weight>::load(w, k_start);
+    Weights8<Weight> w_cur{};
+    if (k_start < K8) w_cur.load(w, k_start);
     pdl_wait();
     for (int k = k_start; k < K8; k += 32 * S) {
       const int k_next = k + 32 * S;
-      RawW8<Weight> w_next{};
-      if (k_next < K8) w_next = RawW8<Weight>::load(w, k_next);
+      Weights8<Weight> w_next{};
+      if (k_next < K8) w_next.load(w, k_next);
       float wv[8];
-      w_cur.unpack(wv);
+      w_cur.widen(wv);
 #pragma unroll
       for (int j = 0; j < NR; ++j) {
         const float4 x0 = reinterpret_cast<const float4*>(xr[j])[2 * k];
         const float4 x1 = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
-        float a = acc[j];
-        a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
-        a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
-        a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
-        a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
-        acc[j] = a;
+        acc[j] = linear_f32_chunk(acc[j], wv, x0, x1);
       }
       w_cur = w_next;
     }
@@ -1187,8 +1171,8 @@ __global__ void __launch_bounds__(WARPS * 32)
   const int K8 = K >> 3;
   const Weight* w = (n < N) ? (W + size_t(n) * K) : nullptr;
 
-  RawW8<Weight> w_cur{};
-  if (w && lane < K8) w_cur = RawW8<Weight>::load(w, lane);
+  Weights8<Weight> w_cur{};
+  if (w && lane < K8) w_cur.load(w, lane);
   pdl_wait();
   pdl_trigger();
 
@@ -1216,22 +1200,13 @@ __global__ void __launch_bounds__(WARPS * 32)
 
     const int k = k0 + lane;
     const int k_next = k + 32;
-    RawW8<Weight> w_next{};
-    if (w && k_next < K8) w_next = RawW8<Weight>::load(w, k_next);
+    Weights8<Weight> w_next{};
+    if (w && k_next < K8) w_next.load(w, k_next);
     if (w && k < K8) {
       float wv[8];
-      w_cur.unpack(wv);
+      w_cur.widen(wv);
 #pragma unroll
-      for (int j = 0; j < NR; ++j) {
-        const float4 x0 = sx0[buf][j][lane];
-        const float4 x1 = sx1[buf][j][lane];
-        float a = acc[j];
-        a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
-        a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
-        a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
-        a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
-        acc[j] = a;
-      }
+      for (int j = 0; j < NR; ++j) acc[j] = linear_f32_chunk(acc[j], wv, sx0[buf][j][lane], sx1[buf][j][lane]);
     }
     w_cur = w_next;
     buf ^= 1;
@@ -1267,22 +1242,6 @@ __global__ void __launch_bounds__(kLoopLinearBlock)
       *out = accumulate ? *out + v : v;
     }
   }
-}
-
-// A row's sum of an 8-element chunk: its eight products added in order.
-__device__ __forceinline__ float linear_f32_chunk(float a, const float (&wv)[8], float4 x0, float4 x1) {
-  a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
-  a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
-  a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
-  a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
-  return a;
-}
-
-// 8-element chunks of K: K % 8 == 0, x's rows and the weights aligned to 16 bytes.
-template <typename Weight>
-__device__ __forceinline__ bool linear_f32_vec8(const float* x, int ldx, const Weight* W, int K) {
-  return (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
-         (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
 }
 
 // A sparse MoE's router as rounds run it (router_f32, by launch_dependent): k_linear_f32's sums in k_linear_f32's
@@ -1680,49 +1639,6 @@ __global__ void k_shortconv_pass_conv4_vec4(const float* __restrict__ x, int ldx
   }
 }
 
-// put_q8 for a warp's groups grp0 + 16 u (u < U; in[u]: the row holds the group, v[u] its lane's value): each
-// group's steps as put_q8 takes them, the groups side by side, so that one group's shuffles do not wait for the
-// one before it.  The rounding and the stores are put_q8's (device.cuh) step for step: the two change together.
-template <bool CONTIGUOUS, int U>
-__device__ __forceinline__ void put_q8_groups(const Out& o, int row, int grp0, const float (&v)[U],
-                                              const bool (&in)[U]) {
-  const int lane = threadIdx.x & 31;
-  float m[U], dg[U];
-  int p[U], s16[U];
-#pragma unroll
-  for (int u = 0; u < U; ++u) m[u] = fabsf(v[u]);
-#pragma unroll
-  for (int s = 16; s; s >>= 1) {
-#pragma unroll
-    for (int u = 0; u < U; ++u) m[u] = fmaxf(m[u], __shfl_xor_sync(0xffffffffu, m[u], s));
-  }
-#pragma unroll
-  for (int u = 0; u < U; ++u) {
-    dg[u] = m[u] / 127.f;
-    p[u] = q8_of(v[u], dg[u]);
-    s16[u] = p[u];
-  }
-  if (!o.q8_sums) {
-#pragma unroll
-    for (int u = 0; u < U; ++u) {
-      if (in[u]) {
-        const int grp = grp0 + 16 * u;
-        o.q8[size_t(row) * o.q8_k + 32 * grp + lane] = int8_t(p[u]);
-        if (!lane) o.q8_d[size_t(row) * (o.q8_k / 32) + grp] = dg[u];
-      }
-    }
-    return;
-  }
-#pragma unroll
-  for (int s = 8; s; s >>= 1) {
-#pragma unroll
-    for (int u = 0; u < U; ++u) s16[u] += __shfl_xor_sync(0xffffffffu, s16[u], s);
-  }
-#pragma unroll
-  for (int u = 0; u < U; ++u)
-    if (in[u]) q8_store<CONTIGUOUS>(o, row, grp0 + 16 * u, lane, p[u], dg[u], s16[u], !(lane & 15), !lane);
-}
-
 // ---- shortconv_res_mix_norm ---------------------------------------------------------------
 // Fused sublayer boundary for rounds (a round's rows, H <= 5120, n_blocks + res_push + 1 <= kMaxResStates):
 //   shortconv_pass(post_raw) + residual(+res_push to bank) + attn_res_mix + optional rmsnorm
@@ -1909,7 +1825,7 @@ __device__ __forceinline__ void
           }
         }
       }
-      put_q8_groups<NORM == SublayerNorm::MoeQ8, U>(norm_o, r, warp, v, in);
+      put_q8_groups<NORM == SublayerNorm::MoeQ8, U>(norm_o, r, warp, 16, v, in);
     }
   }
 }
@@ -4087,32 +4003,22 @@ struct RelFarPiece {
   uint4 k, v;
   float ks, vs;
 };
+// Eight e4m3 values (lo's four, then hi's) times scale, each product rounded to binary16.
+__device__ __forceinline__ uint4 fp8x8_to_f16(uint32_t lo, uint32_t hi, float scale) {
+  float f[8];
+  e4m3x4_to_float(lo, f);
+  e4m3x4_to_float(hi, f + 4);
+  return make_uint4(pack_f16(f[0] * scale, f[1] * scale), pack_f16(f[2] * scale, f[3] * scale),
+                    pack_f16(f[4] * scale, f[5] * scale), pack_f16(f[6] * scale, f[7] * scale));
+}
 // The piece's values times their scales, as the other kernels convert them (e4m3x4_to_float, a product rounded to
 // binary16), into row r of tile set buf's K and V tiles, dimensions col .. col + 15.
 template <class Tiles>
 __device__ __forceinline__ void rel_far_store(const RelFarPiece& c, Tiles Ks, Tiles Vs, int buf, int r, int col) {
-  const float ksc = c.ks, vsc = c.vs;
-  float kf[8], vf[8];
-  e4m3x4_to_float(c.k.x, kf);
-  e4m3x4_to_float(c.k.y, kf + 4);
-  e4m3x4_to_float(c.v.x, vf);
-  e4m3x4_to_float(c.v.y, vf + 4);
-  *reinterpret_cast<uint4*>(&Ks[buf][r][col]) =
-      make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
-                 pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
-  *reinterpret_cast<uint4*>(&Vs[buf][r][col]) =
-      make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
-                 pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
-  e4m3x4_to_float(c.k.z, kf);
-  e4m3x4_to_float(c.k.w, kf + 4);
-  e4m3x4_to_float(c.v.z, vf);
-  e4m3x4_to_float(c.v.w, vf + 4);
-  *reinterpret_cast<uint4*>(&Ks[buf][r][col + 8]) =
-      make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
-                 pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
-  *reinterpret_cast<uint4*>(&Vs[buf][r][col + 8]) =
-      make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
-                 pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+  *reinterpret_cast<uint4*>(&Ks[buf][r][col]) = fp8x8_to_f16(c.k.x, c.k.y, c.ks);
+  *reinterpret_cast<uint4*>(&Vs[buf][r][col]) = fp8x8_to_f16(c.v.x, c.v.y, c.vs);
+  *reinterpret_cast<uint4*>(&Ks[buf][r][col + 8]) = fp8x8_to_f16(c.k.z, c.k.w, c.ks);
+  *reinterpret_cast<uint4*>(&Vs[buf][r][col + 8]) = fp8x8_to_f16(c.v.z, c.v.w, c.vs);
 }
 
 // The far key tiles of a prompt pass (option attn_far_tiles; head dim 128, three query heads a KV head, no sliding
@@ -4206,27 +4112,7 @@ __global__ void __launch_bounds__(kRelFarThreads)
           v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, 0.f), sv), kLog2e);
           mx = fmaxf(mx, v);
         }
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-      const float mnew = fmaxf(m[half], mx);
-      if (mnew > m[half]) {
-        const float alpha = exp2f(__fsub_rn(m[half], mnew));
-        m[half] = mnew;
-        l[half] = __fmul_rn(l[half], alpha);
-#pragma unroll
-        for (int nn = 0; nn < NT; ++nn) {
-          o[nn][2 * half] = __fmul_rn(o[nn][2 * half], alpha);
-          o[nn][2 * half + 1] = __fmul_rn(o[nn][2 * half + 1], alpha);
-        }
-      }
-#pragma unroll
-      for (int j = 0; j < ST; ++j)
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-          float& v = s[j][2 * half + e];
-          v = exp2f(__fsub_rn(v, mnew));
-          l[half] = __fadd_rn(l[half], v);
-        }
+      rel_flash_softmax(half, mx, true, s, o, m, l);
     }
 #pragma unroll
     for (int kk = 0; kk < KT; kk += 16) {
@@ -6319,8 +6205,7 @@ void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
   // row's bits are the same in every row count.  For N > 128 and 5..8 rows, NR = 8 reads W once instead of twice.
   const bool split = N <= 128;
   const void* wp = W.b16 ? static_cast<const void*>(W.b16) : static_cast<const void*>(W.f32);
-  const bool vec8 = !split && (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(wp) & 15u) == 0 &&
-                    (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+  const bool vec8 = !split && linear_f32_vec8(x, ldx, wp, K);
   if (vec8 && rows >= 3) {
     const int nr = rows <= 4 ? 4 : 8;
     const int warps = N <= 512 ? 4 : 8;
@@ -6378,8 +6263,7 @@ void linear_f32_pass(const float* x, int ldx, RoundWeight W, int N, int K, float
   const int acc = accumulate ? 1 : 0;
   auto launch = [&](const auto* w) {
     using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;
-    const bool vec = (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(w) & 15u) == 0 &&
-                     (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+    const bool vec = linear_f32_vec8(x, ldx, w, K);
     auto run = [&](auto tr, auto v) {
       constexpr int TR = decltype(tr)::value;
       const dim3 grid(ceil_div(N, 32), ceil_div(rows, TR));
@@ -6969,6 +6853,16 @@ __global__ void __launch_bounds__(128)
   if (kv.host_writes) host_writes_done();
 }
 
+// The instance <Compact, HasKvSc> of k_rel_attn_prep and k_rel_attn_prep_seqs a launch takes: launch(compact, has_sc)
+// with the two as std::bool_constant.
+template <class F>
+void rel_prep_kernel(bool compact, bool has_sc, F launch) {
+  if (compact && has_sc) launch(std::true_type{}, std::true_type{});
+  else if (compact) launch(std::true_type{}, std::false_type{});
+  else if (has_sc) launch(std::false_type{}, std::true_type{});
+  else launch(std::false_type{}, std::false_type{});
+}
+
 }  // namespace
 
 void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size_t replay_stride, int in_sel,
@@ -7024,7 +6918,7 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
     }
   }
   const size_t smem = kv.kq ? size_t(2) * size_t(hd) * sizeof(float) : 0;
-  const bool compact = kv.kq && hd == 256 && kv.bits == 3 && kv.words == 24;
+  const bool compact = kv.kq && kv.compact(hd);
   KvShortConv sc{};
   if (has_sc) {
     sc = *kv_sc;
@@ -7033,32 +6927,18 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
       throw std::invalid_argument("rel_attn_prep: kv_sc next_sel aliases in_sel for multi-row launch");
   }
   const dim3 grid(nh + nkv, rows);
-  if (has_sc) {
-    if (compact)
-      k_rel_attn_prep<true, true><<<grid, threads, smem, st>>>(
-          q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-          log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base, sc);
-    else
-      k_rel_attn_prep<false, true><<<grid, threads, smem, st>>>(
-          q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-          log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base, sc);
-  } else {
-    if (compact)
-      k_rel_attn_prep<true, false><<<grid, threads, smem, st>>>(
-          q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-          log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base, sc);
-    else
-      k_rel_attn_prep<false, false><<<grid, threads, smem, st>>>(
-          q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-          log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base, sc);
-  }
+  rel_prep_kernel(compact, has_sc, [&](auto compact_tag, auto sc_tag) {
+    k_rel_attn_prep<decltype(compact_tag)::value, decltype(sc_tag)::value><<<grid, threads, smem, st>>>(
+        q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+        log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base, sc);
+  });
 }
 
 void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, cudaStream_t st, int src_base) {
   if (!kv.kq || !kv.k || !kv.v || nkv <= 0 || hd <= 0 || pos_end <= pos_begin) return;
   const int count = pos_end - pos_begin;
   const int threads = std::max(32, ((hd + 31) / 32) * 32);
-  const bool compact = (hd == 256 && kv.bits == 3 && kv.words == 24);
+  const bool compact = kv.compact(hd);
   const size_t row_bytes = size_t(nkv) * size_t(hd) * (kv.fp8() ? 1u : 2u);
   const bool aligned16 = (row_bytes % 16u) == 0u &&
                          (reinterpret_cast<uintptr_t>(kv.k) & 15u) == 0u &&
@@ -7153,7 +7033,7 @@ RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what
     if (!e.P || !whole_seq_rows(seqs, rows, r, same_cache))
       throw std::invalid_argument(std::string(what) + ": the table's entries are not whole sequences' rows");
     const bool fp8 = e.kv.fp8(), copy = e.kv.kq != nullptr;
-    const bool compact = copy && hd == 256 && e.kv.bits == 3 && e.kv.words == 24;
+    const bool compact = copy && e.kv.compact(hd);
     if (k.any && fp8 != k.fp8) k.mixed_fp8 = true;
     if (copy && k.copy && compact != k.compact) k.mixed_copy = true;
     k.any = true;
@@ -7218,25 +7098,11 @@ bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
     }
   }
   const dim3 grid(nh + nkv, rows);
-  if (has_sc) {
-    if (kind.compact)
-      k_rel_attn_prep_seqs<true, true><<<grid, threads, smem, st>>>(
-          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
-    else
-      k_rel_attn_prep_seqs<false, true><<<grid, threads, smem, st>>>(
-          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
-  } else {
-    if (kind.compact)
-      k_rel_attn_prep_seqs<true, false><<<grid, threads, smem, st>>>(
-          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
-    else
-      k_rel_attn_prep_seqs<false, false><<<grid, threads, smem, st>>>(
-          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
-  }
+  rel_prep_kernel(kind.compact, has_sc, [&](auto compact_tag, auto sc_tag) {
+    k_rel_attn_prep_seqs<decltype(compact_tag)::value, decltype(sc_tag)::value><<<grid, threads, smem, st>>>(
+        dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+        log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
+  });
   return true;
 }
 

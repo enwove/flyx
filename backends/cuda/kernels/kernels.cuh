@@ -1116,6 +1116,9 @@ struct KvRef {
   // (host_writes_done) before it ends.
   bool host_writes = false;
   __host__ __device__ bool fp8() const { return ks != nullptr; }
+  // Whether the low-bit copy has the compact layout (the strata kernels' Compact): head dim 256 at three bits in 24
+  // words a position, the codes of dimensions 240 to 255 in the words' spare bits 15 and 31 (pack_strata_words).
+  __host__ __device__ bool compact(int hd) const { return hd == 256 && bits == 3 && words == 24; }
   __host__ __device__ float* kscales(int pos) const { return pos < scale_split ? ks : ks_far; }
   __host__ __device__ float* vscales(int pos) const { return pos < scale_split ? vs : vs_far; }
   __host__ __device__ int slot_of(int pos) const {

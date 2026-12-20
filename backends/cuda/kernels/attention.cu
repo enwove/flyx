@@ -780,7 +780,7 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
                                    nkv, hd, P, pos_sel, skip_if_noop, q_out, kv, pos_add, hpb, tree, rtab, strata_base,
                                    mrope, bias, v_eps);
   };
-  if (hd == 256 && kv.bits == 3 && kv.words == 24) run(std::true_type{});
+  if (kv.compact(hd)) run(std::true_type{});
   else run(std::false_type{});
   return false;
 }
