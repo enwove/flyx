@@ -32,75 +32,58 @@
   <a href="../../llms.txt">llms.txt</a>
 </p>
 
-**FLYX** は依存関係ゼロのローカル LLM 推論エンジンで、Windows では約 87 MB の単一 `.exe` に収まります。高速な投機デコード、ネイティブな長文コンテキスト、GPU ごとの自動チューニングを備え、面倒なセットアップは一切不要です。対応する GGUF モデルをそのまま読み込み、OpenAI / Anthropic 互換 API を通じてブラウザ、スクリプト、コーディングエージェントへ即座に提供できます。
+**FLYX** は依存関係ゼロのローカル LLM 推論エンジンで、Windows では約 77 MB の単一 `.exe` に収まります。高速な投機デコード、ネイティブな長文コンテキスト、GPU ごとの自動チューニングを備え、面倒なセットアップは一切不要です。対応する GGUF モデルをそのまま読み込み、OpenAI / Anthropic 互換 API を通じてブラウザ、スクリプト、コーディングエージェントへ即座に提供できます。
+
+## ニュース
+
+- **`v0.4.1`** — Muse Glimmer 1.5 30B（ビジョン・DFlash2・2-bit StrataFlux）、CUDA 上での Gemma 4 アシスタント＆Gemma 4 / gpt-oss / MoE バッチデコード、デフォルト FP8 K/V、密モデル＆MoE オフロード向け CPU Q4_K パネルハイブリッド、Qwen4 / Muse / Strata カーネル大幅高速化、RTX 5070 Ti / 5090 / 4090 / H100 / A100 向け検証済みチューニング表を追加。
+- **`v0.4.0`** — Gemma 4、gpt-oss-20b/120b、Inkling-2 LoRA、統合ページドオフロード＆プランナー、Qwen4/Blackwell カーネル大幅高速化、システム監視バー、RTX 5060 / 5060 Ti / 5090 チューニング表を更新。
+- **`v0.3.1`** — 16 GB 環境での Qwen4-35B-A3B 高速化：プロンプト処理・ロード・MTP の高速化に加え、因果 DFlash2 が 205–210 tok/s を達成。
+- **`v0.3.0`** — VRAM を超えるモデル向けの CPU/ホストオフロード、Qwen4 の公開初日対応、352K コンテキストの Flash-Next。
+- **`v0.2.3`** — より速い長文コンテキスト、`.flyx` パック、Qwen4Exp、Inkling-2-Mini の画像入力、ドキュメント入力。
 
 <p align="center">
   <img src="../media/dashboard-light.png" width="900" alt="FLYX 内蔵 Web ダッシュボード：リアルタイムスループット、長文コンテキストセッション、VRAM / RAM 使用量、最近のエージェントリクエストを表示">
   <br><sub>内蔵 Web ダッシュボード：モデル管理、チャット、リアルタイムスループット・メモリ内訳、ワンクリックのエージェント連携。</sub>
 </p>
 
-## ニュース
-
-- [2026/12] `v0.4.1`：Muse Glimmer 1.5 30B（ビジョン・DFlash2・2-bit StrataFlux）対応、CUDA 上での Gemma 4 アシスタント＆Gemma 4 / gpt-oss / MoE バッチデコード、デフォルト FP8 K/V、密モデル＆MoE オフロード向け CPU Q4_K パネルハイブリッド、Qwen4 / Muse / Strata カーネル大幅高速化、RTX 5070 Ti / 5090 / 4090 / H100 / A100 向け検証済みチューニング表の追加（[v0.4.1](https://github.com/enwove/flyx/releases/tag/v0.4.1)）。
-- [2026/12] `v0.4.0`：Gemma 4・gpt-oss-20b/120b 対応、統合ページドオフロード＆プランナー、Qwen4/Blackwell カーネル大幅高速化、システム監視バー、RTX 5060 / 5060 Ti / 5090 チューニング表の更新（[v0.4.0](https://github.com/enwove/flyx/releases/tag/v0.4.0)）。
-- [2026/12] Inkling-2-Mini が LoRA に対応：Tinker で学習した全層のアダプターをマージせずに実行し、RTX 5090 で 168 tok/s（[PR](https://github.com/enwove/flyx/pull/249)）。
-- [2026/12] Qwen4 に公開初日から対応：Qwen4-35B-A3B は 16 GB の RTX 5070 Ti でコード生成 205–210 tok/s（[v0.3.1](https://github.com/enwove/flyx/releases/tag/v0.3.1)）。
-
 ## 主な特長
 
-- **生成を最大 6× 高速化** — 投機デコード（MTP・DFlash2・DSpark・プロンプト検索）を内蔵。RTX 5090 で Qwen3.8-27B は **565.5 tok/s**、Inkling-2-Mini は **438.9 tok/s** に達します（[パフォーマンス](#パフォーマンス)）。
+- **生成を最大 6× 高速化** — 投機デコード（MTP・DFlash2・DSpark・プロンプト検索）を内蔵。RTX 5090 で Qwen4-35B-A3B（`NVFP4 + DFlash2`）は **712.1 tok/s**（H100 SXM で **625.6 tok/s**）、Muse-Glimmer-1.5-30B（`UD-IQ2_M + DFlash2`）は **405.6 tok/s**（16 GB RTX 5070 Ti で **228.4 tok/s**）に達します（[パフォーマンス](#パフォーマンス)）。
 - **コンシューマー PC で最大 1M のネイティブコンテキスト** — 16 GB VRAM + 32 GB RAM で Inkling-2-Mini を 1M コンテキストで実行できます。
-- **GPU 別チューニング済み・手動フラグ不要** — 16 種類の NVIDIA GPU 向け実測カーネルチューニング表を内蔵し、利用可能なメモリに応じてコンテキスト長・K/V 精度・GPU/RAM 配置を自動決定します。オフロード層数やバッチサイズ、キャッシュ形式を試行錯誤する必要はありません。
-- **インストール不要・依存関係ゼロ・約 87 MB** — CUDA および C++ ランタイムを静的リンク済み。必要なのは NVIDIA ドライバ（≥ 580）のみで、CUDA Toolkit・Python・Docker は不要です。Windows は約 87 MB の単一 `.exe`（ダブルクリックで起動）、Linux は tar.gz アーカイブです。
+- **GPU 別チューニング済み・手動フラグ不要** — 23 種類の NVIDIA GPU 向け実測カーネルチューニング表を内蔵し、利用可能なメモリに応じてコンテキスト長・K/V 精度・GPU/RAM 配置を自動決定します。オフロード層数やバッチサイズ、キャッシュ形式を試行錯誤する必要はありません。
+- **インストール不要・依存関係ゼロ・約 77 MB** — CUDA および C++ ランタイムを静的リンク済み。必要なのは NVIDIA ドライバ（≥ 580）のみで、CUDA Toolkit・Python・Docker は不要です。Windows は約 77 MB の単一 `.exe`（ダブルクリックで起動）、Linux は tar.gz アーカイブです。
 - **内蔵 Web ダッシュボード＆ターミナルモニター** — 起動すると多言語 Web UI（7 言語対応）が自動で開き、次の操作ガイドとともに Hugging Face / ローカルモデルの検索・ダウンロード、チャット（テキストと画像）、多言語 API ドキュメント閲覧、リアルタイムのスループット・VRAM/RAM 内訳・セッション・リクエスト・ログ監視が行えます（[モニターガイド](../monitor.md)）。
 - **コーディングエージェントへワンクリック連携** — ツール呼び出しとマルチターン接頭辞キャッシュを備えた OpenAI（Chat Completions / Responses）および Anthropic Messages API に対応。**連携（Integration）**画面からプロジェクトフォルダを選んで **Claude Code** や **Codex CLI** を直接起動できるほか（Windows）、**DeepSeek Harness / OpenCode / Pi** 向けの即実行コマンドもコピーできます。
 - **検証済みの数値精度** — すべての GPU カーネルを `float64` リファレンス実装と照合テスト済み。デフォルトの FP8 K/V は 27B モデルで 16-bit 比 **KL 0.0009–0.0016** に収まり、投機デコードの出力は通常デコードと**トークン単位で完全一致**します（[数値仕様](../design/numerics.md)）。
 
-## 更新情報
-
-- **`v0.2.3`** — **より速い長文コンテキスト、`.flyx` パック、Qwen4Exp、ドキュメント入力**：
-  - **長文コンテキスト** — RTX 5090 で Inkling-2-Mini の 200K コンテキストでの通常デコードは **145.3 tok/s**（v0.2.2 の 70.2 の **2.07×**）。`--kv-method auto` は 2-bit コピーへの切り替え位置をセッションの実際の GPU 配置から決め、ドラフター使用時はロード時に計測します。
-  - **`flyx pack`** — GGUF とそのドラフター、ビジョンプロジェクター、計測済みの推奨設定を 1 つの `.flyx` ファイルにまとめます（ブロックはバイト単位でそのまま）。ダッシュボードはリポジトリ内の `.flyx` 各ティアを一覧表示します。
-  - **新モデル** — Qwen4Exp（テキストとビジョン、全ドラフター系統に対応）と Inkling-2-Mini の画像入力。
-  - **ドキュメント** — OpenAI / Anthropic API で PDF、Word、PowerPoint、Excel、テキストファイルを受け付け、プロセス内で読み取ります。
-  - **引き続き依存関係ゼロ** — Windows は単一の `.exe`、約 60 MB。
-- **`v0.2.2`** — **EAGLE-4・DSpine・DFlash ドラフター、LoRA アダプター、より少ない VRAM**：
-  - **ドラフターの追加** — MTP、DFlash2、DSpark に加え、EAGLE-4（EAGLE-2 のドラフトツリー付き）、DSpine、DFlash、DeepSpec の DSpark に対応。Qwen3.8-27B + DFlash2 のコード生成は RTX 5090 で **546.6 tok/s**（通常デコードの **5.84×**）。
-  - **LoRA** — `--lora` またはダッシュボードの **LoRA** タブから PEFT アダプターを読み込み、融合 CUDA パスでマージせずに実行します。
-  - **より少ない VRAM** — Windows でロードに必要な空き VRAM が約 440 MiB 減少。Linux パッケージは Ubuntu 22.04+ に対応し、ダウンロードサイズは約半分になりました。
-  - **ダッシュボード** — ダークテーマ、ワンクリック LAN アクセス、`--chat-template-kwargs`。
-- **`v0.2.1`** — **4 種の GPU で検証した速度、Inkling-2-Mini と DSpark、画像入力**：
-  - **Qwen3.8-27B + DFlash2** のコード生成は RTX 5090 で **565.5 tok/s**（通常デコードの **6.03×**）、RTX 4090 で **305.7**、16 GB の RTX 5070 Ti で **332.8**、RTX 3090 で **234.1**。5090 での `NVFP4` W4A4 プリフィルは **15,496 tok/s** です。
-  - **Inkling-2-Mini + DSpark** — 新たに対応した疎な MoE モデルで、DSpark は自動で接続されます。コード生成は 5090 で **438.9 tok/s**（通常デコードの **1.92×**）、4090 で **322.4**、5070 Ti で **276.2**、3090 で **222.0**。
-  - **ビジョン** — `mmproj` プロジェクターを備えたビジョン対応モデルで、CLI、OpenAI / Anthropic API、ダッシュボードへの貼り付け / ドロップから画像を入力できます。
-  - **引き続き依存関係ゼロ** — Windows は単一の `.exe`、現在は約 57 MB。
-- **`v0.2.0`** — **FLYX 初回オープンソースリリース**：約 59 MB の依存関係ゼロ Windows 単一 `.exe` / Linux tar.gz、GPU/RAM 自動 K/V 拡張によるネイティブ全コンテキスト GGUF & NVFP4 推論、内蔵投機デコーディング（MTP / DFlash2）、7 言語対応 Web ダッシュボード、ワンクリック Claude Code / Codex CLI 連携を提供。
-
 ## パフォーマンス
 
-4 種の GPU で検証したデコード速度（トークン/秒、greedy デコード）。**通常**はドラフターなしのデコード、2 つの**投機**列はチャットとコードのプロンプトでドラフターを有効にした結果で、括弧内は通常デコードに対する高速化率です。
+5 種の GPU で各 GPU 別チューニング表を用いて検証したデコード速度（トークン/秒、`v0.4.1`、greedy、FP8 K/V）。**通常**はドラフターなしのデコード、**DFlash2** は投機デコード有効時の結果で、括弧内は同一プロンプト集合での通常デコードに対する高速化率です。
 
-**Qwen3.8-27B + DFlash2** — チャット / 混合：プロンプト 3 件 × 128 トークン、コード：プロンプト 1 件 × 128 トークン。
+**Qwen4-35B-A3B（`NVFP4`）+ DFlash2** — Linux GPU は `code_short`（4 件）、16 GB RTX 5070 Ti（Windows 11）は `all3`（混合プロンプト 3 件 × 256 トークン）。
 
-| GPU | 量子化 | 通常 | 投機 · チャット / 混合 | 投機 · コード |
-|---|---|---:|---:|---:|
-| **RTX 5090** (32 GB) | `NVFP4` | 93.8 | **315.5** (3.36×) | **565.5** (6.03×) |
-| **RTX 4090** (24 GB) | `UD-Q4_K_XL` | 49.4 | **171.6** (3.47×) | **305.7** (6.18×) |
-| **RTX 3090** (24 GB) | `UD-Q4_K_XL` | 42.8 | **131.2** (3.06×) | **234.1** (5.46×) |
-| **RTX 5070 Ti** (16 GB) | `UD-IQ3_XXS` | 68.8 | **154.4** (2.24×) | **332.8** (4.84×) |
+| GPU | 量子化 | 通常 | 投機 · DFlash2 |
+|---|---|---:|---:|
+| **RTX 5090** (32 GB) | `NVFP4` | 279.6 *（chat）* | **712.1** *（code、`auto`；`w7` で 720.2）* |
+| **H100 SXM** (80 GB) | `NVFP4` | 216.5 *（code）* | **625.6** (2.89×) |
+| **RTX 4090** (24 GB) | `NVFP4` | 178.2 *（chat）* | **530.3** *（code、`auto`）* |
+| **A100 PCIe** (40 GB) | `NVFP4` | 132.3 *（code）* | **324.4** (2.45×) |
+| **RTX 5070 Ti** (16 GB) | `NVFP4` | 146.4 *（all3）* | **255.3** (1.74×) |
 
-**Inkling-2-Mini + DSpark** — チャット / 混合：プロンプト 8 件 × 128 トークン、コード：プロンプト 8 件 × 384 トークン。
+**Muse-Glimmer-1.5-30B（`UD-IQ2_M`）+ DFlash2** — `chat_short`（4 件）、`code_short`（4 件）、長文コンテキスト（`Long4K` 約 3.2K 入力トークン、または 32K 2-bit StrataFlux `--ctx 32768 --kv-method strata`）。
 
-| GPU | 量子化 | 通常 | 投機 · チャット / 混合 | 投機 · コード |
-|---|---|---:|---:|---:|
-| **RTX 5090** (32 GB) | `UD-IQ3_XXS` | 225.5 | **259.8** (1.15×) | **438.9** (1.92×) |
-| **RTX 4090** (24 GB) | `UD-IQ3_XXS` | 166.7 | **202.9** (1.22×) | **322.4** (1.92×) |
-| **RTX 3090** (24 GB) | `UD-IQ3_XXS` | 126.2 | **136.5** (1.08×) | **222.0** (1.75×) |
-| **RTX 5070 Ti** (16 GB) | `UD-IQ3_XXS` | 150.9 | **169.3** (1.12×) | **276.2** (1.80×) |
+| GPU | 量子化 | 通常 | DFlash2 · チャット | DFlash2 · コード | DFlash2 · 長文 / 32K Strata |
+|---|---|---:|---:|---:|---:|
+| **RTX 5090** (32 GB) | `UD-IQ2_M` | 112.7 | — | **405.6** | **206.9** *（4K）* |
+| **H100 SXM** (80 GB) | `UD-IQ2_M` | 103.9 | **182.3** (1.76×) | **293.3** (2.82×) | **151.9** *（32K Strata、1.60×）* |
+| **RTX 4090** (24 GB) | `UD-IQ2_M` | 66.6 | — | **255.0** | **129.3** *（4K）* |
+| **RTX 5070 Ti** (16 GB) | `UD-IQ2_M` | 59.2 | **112.9** (1.91×) | **228.4** (3.90×) | **117.6** *（32K Strata、2.06×）* |
+| **A100 PCIe** (40 GB) | `UD-IQ2_M` | 62.4 | **107.0** (1.72×) | **172.7** (2.79×) | **92.8** *（32K Strata、1.56×）* |
 
-<sub>**×** は同じプロンプトでの通常デコードに対する高速化率で、丸める前の速度から算出しています。**通常**列はチャット / 混合の測定値です。トークン ID を記録したすべての測定で、投機デコードの出力は通常デコードとトークン単位で一致しました（ID を記録していないのは Windows の Qwen 混合測定のみ）。RTX 5070 Ti のみネイティブ Windows 11、ほかは Linux です。</sub>
+<sub>**×** は同一プロンプト集合での通常デコードに対する高速化率（丸め前の速度から算出）。Muse 表の**通常**列は `chat_short` の値です（`code_short` および 32K Strata の通常デコード基準値は [docs/benchmarks.md](../benchmarks.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041) を参照）。`—` は今回の計測で未測定の項目を示します。すべての投機デコード実行で通常デコードと**トークン単位で完全一致**（Gate 4 100% 一致）を確認しました。RTX 5070 Ti のみネイティブ Windows 11、ほかは Linux です。</sub>
 
-<sub>**そのほかの測定：** Qwen3.8-27B 内蔵の **MTP** ドラフター（追加ファイル不要）は、混合プロンプトで **286.6 / 158.0 / 121.7 / 167.2 tok/s**（5090 / 4090 / 3090 / 5070 Ti）。**RTX 5090 `NVFP4`：** W4A4 プリフィルは **15,496 tok/s**、128K コンテキストでの MTP は **203.8 tok/s**（通常：73.4）、256K では **164.5 tok/s** で長文検索の再現率 **100%**。ハードウェア、ドライバ、実行コマンドは [docs/benchmarks.md](../benchmarks.md#decode-and-prefill-on-four-gpus) を参照してください。</sub>
+<sub>**そのほかの測定：** Muse `INT4-Q4_K` + DFlash2 は RTX 5090 の `chat_short` で **199.6 tok/s**（通常：93.4、2.14×）、A100 PCIe の `code_short` で **176.5 tok/s**（`chat_short` は 107.9、通常 62.6、1.72×）。従来の **Qwen3.8-27B**（RTX 5090 で最大 **565.5 tok/s**・6.03×、W4A4 プリフィル **15,496 tok/s**）や **Inkling-2-Mini**（DSpark で **438.9 tok/s**）の測定表、ならびに `v0.4.1` のハードウェア・ドライバ・再現コマンドの詳細は [docs/benchmarks.md](../benchmarks.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041) を参照してください。</sub>
 
 ## クイックスタート
 
@@ -117,9 +100,11 @@
 ./bin/flyx serve unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL
 ```
 
-あと 2 つお試しください。DSpark ドラフターとビジョン用プロジェクターはモデルと一緒にダウンロードされます：
+そのほかの実行例——DSpark ドラフターとビジョンプロジェクターはモデルと一緒にダウンロードされます：
 
 ```sh
+# Muse Glimmer 1.5 30B（2-bit UD-IQ2_M は 16 GB VRAM に収まります）
+flyx serve unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-IQ2_M
 # Inkling-2-Mini（DSpark を自動で接続）
 flyx serve unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS
 # 画像について質問する
@@ -176,9 +161,9 @@ print(reply["content"])
 
 | 項目 | 対応範囲 | 備考 |
 |---|---|---|
-| アーキテクチャ | Qwen3.5 / Qwen3.8（`qwen35`）、Qwen4Exp（`qwen4exp`、`qwen4`、`qwen4moe`、`qwen4_moe`、`qwen4dense`、`qwen4_dense`、テキストとビジョン）、Qwen3（`qwen3`）、Inkling-2-Mini（`inkling2_loop`、疎な MoE）、gpt-oss-20b / 120b（`gpt-oss`、疎な MoE、GGUF）、Gemma 4 31B / 12B、26B-A4B（疎な MoE）、E2B / E4B（`gemma4`、GGUF と `.flyx`；専用アシスタントを MTP ドラフターとして使用）、Llama（MiniCPM5-1B） | Llama は `.flyx` のみ。Gemma 4 は CUDA で 12B・31B・26B-A4B に対応。E2B / E4B とアシスタントは現在 CPU リファレンスのみ（[詳細](../models.md#gemma-4-on-cuda)） |
+| アーキテクチャ | Qwen3.5 / Qwen3.8（`qwen35`）、Qwen4Exp（`qwen4exp`、`qwen4`、`qwen4moe`、`qwen4_moe`、`qwen4dense`、`qwen4_dense`、テキストとビジョン）、Muse Glimmer 1.5（`muse-glimmer`、30B 密モデル、テキストとビジョン、DFlash2＆2-bit StrataFlux）、Qwen3（`qwen3`）、Inkling-2-Mini（`inkling2_loop`、疎な MoE）、gpt-oss-20b / 120b（`gpt-oss`、疎な MoE、GGUF）、Gemma 4 31B / 12B、26B-A4B（疎な MoE）、E2B / E4B（`gemma4`、GGUF と `.flyx`；専用アシスタントを MTP ドラフターとして使用）、Llama（MiniCPM5-1B） | Llama は `.flyx` のみ。Gemma 4 は CUDA で 12B・31B・26B-A4B およびそれらのアシスタントに対応。E2B / E4B は現在 CPU リファレンスのみ（[詳細](../models.md#gemma-4-on-cuda)） |
 | 投機ドラフター | MTP、DFlash2、DFlash、DSpark、DSpine、EAGLE-4、プロンプト検索 | MTP と DSpark は自動で接続。DFlash2、DFlash、DSpine、EAGLE-4 は付属ファイル（`--drafter-file`、またはダッシュボードの **Draft with it**） |
-| ビジョン | `mmproj` プロジェクターによる画像入力（モデルの Hub リポジトリから自動取得） | Qwen3.5 / Qwen3.8 / Qwen4Exp / Inkling-2-Mini |
+| ビジョン | `mmproj` プロジェクターによる画像入力（モデルの Hub リポジトリから自動取得） | Qwen3.5 / Qwen3.8 / Qwen4Exp / Muse Glimmer 1.5 / Inkling-2-Mini |
 | モデル形式 | GGUF（`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4）；`.flyx`（BF16, NVFP4；フォーマット 2 では対象モデル付属の LoRA アダプター V-LoRA を未マージのまま実行可能） | 分割 GGUF の全ファイルは同じフォルダーに置きます。 |
 | GPU | RTX 30 / 40 / 50 シリーズ、L4、L40S、A100、H100（`sm_80`–`sm_120`、Linux リリースは `sm_100` も収録） | 1 プロセス 1 GPU（`CUDA_VISIBLE_DEVICES`）、ドライバ ≥ 580 |
 | プラットフォーム | Windows（ネイティブ MSVC）、Linux、WSL2 | Windows は単一 `.exe` / ZIP / wheel、Linux は tar.gz / `manylinux` wheel |

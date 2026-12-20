@@ -32,75 +32,58 @@
   <a href="../../llms.txt">llms.txt</a>
 </p>
 
-**FLYX** es un motor de inferencia local de LLM sin dependencias que cabe en un único `.exe` de ~87 MB para Windows: decodificación especulativa rápida, contexto largo nativo, optimizado por GPU y sin configuración. Ejecuta los modelos GGUF compatibles tal como están y sírvelos a tu navegador, scripts y agentes de programación mediante APIs compatibles con OpenAI y Anthropic.
+**FLYX** es un motor de inferencia local de LLM sin dependencias que cabe en un único `.exe` de ~77 MB para Windows: decodificación especulativa rápida, contexto largo nativo, optimizado por GPU y sin configuración. Ejecuta los modelos GGUF compatibles tal como están y sírvelos a tu navegador, scripts y agentes de programación mediante APIs compatibles con OpenAI y Anthropic.
+
+## Noticias
+
+- **`v0.4.1`** — Muse Glimmer 1.5 30B (visión, DFlash2 y StrataFlux de 2 bits), asistente de Gemma 4 y decodificación por lotes de Gemma 4 / gpt-oss / MoE en CUDA, FP8 K/V predeterminado, híbrido de panel CPU Q4_K para descarga densa y MoE, grandes mejoras de kernels Qwen4 / Muse / Strata y tablas de ajuste verificadas para RTX 5070 Ti / 5090 / 4090 / H100 / A100.
+- **`v0.4.0`** — Gemma 4, gpt-oss-20b/120b, Inkling-2 LoRA, descarga paginada y planificador unificados, grandes mejoras de kernels Qwen4/Blackwell, barra de telemetría del sistema y tablas de ajuste actualizadas para RTX 5060 / 5060 Ti / 5090.
+- **`v0.3.1`** — Qwen4-35B-A3B en 16 GB: prompts, cargas y MTP más rápidos, además de DFlash2 causal a 205–210 tok/s.
+- **`v0.3.0`** — Descarga a CPU/host para modelos mayores que la GPU, soporte desde el primer día para Qwen4 y Flash-Next a 352K de contexto.
+- **`v0.2.3`** — Contexto largo más rápido, paquetes `.flyx`, Qwen4Exp, entrada de imágenes para Inkling-2-Mini y entrada de documentos.
 
 <p align="center">
   <img src="../media/dashboard-light.png" width="900" alt="Panel web integrado de FLYX mostrando rendimiento en tiempo real, sesiones de contexto largo, uso de VRAM y RAM, y solicitudes recientes de agentes">
   <br><sub>Panel web integrado: gestión de modelos, chat, rendimiento en vivo, desglose de memoria y configuración de agentes en un clic.</sub>
 </p>
 
-## Noticias
-
-- [2026/12] `v0.4.1`: Muse Glimmer 1.5 30B (visión, DFlash2 y StrataFlux de 2 bits), asistente de Gemma 4 y decodificación por lotes de Gemma 4 / gpt-oss / MoE en CUDA, FP8 K/V predeterminado, híbrido de panel CPU Q4_K para descarga densa y MoE, grandes mejoras de kernels Qwen4 / Muse / Strata y tablas de ajuste verificadas para RTX 5070 Ti / 5090 / 4090 / H100 / A100 ([v0.4.1](https://github.com/enwove/flyx/releases/tag/v0.4.1)).
-- [2026/12] `v0.4.0`: Gemma 4, gpt-oss-20b/120b, descarga paginada y planificador unificados, mejoras de kernels Qwen4/Blackwell, barra de telemetría del sistema y tablas de ajuste actualizadas para RTX 5060 / 5060 Ti / 5090 ([v0.4.0](https://github.com/enwove/flyx/releases/tag/v0.4.0)).
-- [2026/12] LoRA para Inkling-2-Mini: adaptadores entrenados con Tinker en todas las capas, sin fusionar, a 168 tok/s en una RTX 5090 ([PR](https://github.com/enwove/flyx/pull/249)).
-- [2026/12] Soporte desde el primer día para Qwen4: Qwen4-35B-A3B escribe código a 205–210 tok/s en una RTX 5070 Ti de 16 GB ([v0.3.1](https://github.com/enwove/flyx/releases/tag/v0.3.1)).
-
 ## Características principales
 
-- **Generación hasta 6× más rápida** — Decodificación especulativa integrada (MTP, DFlash2, DSpark y búsqueda en el prompt): **565.5 tok/s** con Qwen3.8-27B y **438.9 tok/s** con Inkling-2-Mini en una RTX 5090 ([Rendimiento](#rendimiento)).
+- **Generación hasta 6× más rápida** — Decodificación especulativa integrada (MTP, DFlash2, DSpark y búsqueda en el prompt): en una RTX 5090, **712.1 tok/s** con Qwen4-35B-A3B (`NVFP4 + DFlash2`; **625.6 tok/s** en H100 SXM) y **405.6 tok/s** con Muse-Glimmer-1.5-30B (`UD-IQ2_M + DFlash2`; **228.4 tok/s** en una RTX 5070 Ti de 16 GB) ([Rendimiento](#rendimiento)).
 - **Hasta 1M de contexto nativo en un PC de consumo** — Ejecuta Inkling-2-Mini con 1M de contexto en 16 GB de VRAM + 32 GB de RAM.
-- **Ajustado por GPU, cero flags manuales** — Incluye tablas de ajuste de kernels medidas para 16 GPUs NVIDIA y calcula automáticamente la longitud de contexto, la precisión K/V y la distribución entre GPU y RAM según la memoria disponible. Sin adivinar capas de descarga, tamaños de lote ni tipos de caché.
-- **Sin instalación, sin dependencias, ~87 MB** — Los runtimes de CUDA y C++ están enlazados estáticamente; solo se requiere el controlador NVIDIA (≥ 580). Sin CUDA Toolkit, Python ni Docker. Un único `.exe` de ~87 MB en Windows (doble clic para ejecutar) o un archivo tar.gz en Linux.
+- **Ajustado por GPU, cero flags manuales** — Incluye tablas de ajuste de kernels medidas para 23 GPUs NVIDIA y calcula automáticamente la longitud de contexto, la precisión K/V y la distribución entre GPU y RAM según la memoria disponible. Sin adivinar capas de descarga, tamaños de lote ni tipos de caché.
+- **Sin instalación, sin dependencias, ~77 MB** — Los runtimes de CUDA y C++ están enlazados estáticamente; solo se requiere el controlador NVIDIA (≥ 580). Sin CUDA Toolkit, Python ni Docker. Un único `.exe` de ~77 MB en Windows (doble clic para ejecutar) o un archivo tar.gz en Linux.
 - **Panel web integrado y monitor de terminal** — Se abre directamente en una interfaz web (7 idiomas) con sugerencias guiadas para buscar y descargar modelos de Hugging Face o locales, chatear (texto e imágenes), consultar documentación de API localizada y supervisar en tiempo real el rendimiento, el uso de VRAM/RAM, sesiones, solicitudes y registros ([guía del monitor](../monitor.md)).
 - **Integración en un clic con agentes de programación** — Compatible con OpenAI (Chat Completions, Responses) y Anthropic Messages con llamadas a herramientas y reutilización de prefijos en múltiples turnos. Lanza **Claude Code** o **Codex CLI** directamente en tu carpeta de proyecto desde **Integración** (Windows), o copia comandos listos para ejecutar para **DeepSeek Harness, OpenCode y Pi**.
 - **Precisión verificada** — Cada kernel GPU se verifica frente a una referencia en `float64`; el formato FP8 K/V predeterminado se mantiene en **KL 0.0009–0.0016** respecto a 16-bit en 27B; la decodificación especulativa es **idéntica token a token** a la decodificación normal ([numérica](../design/numerics.md)).
 
-## Novedades
-
-- **`v0.2.3`** — **Contexto largo más rápido, paquetes `.flyx`, Qwen4Exp y documentos**:
-  - **Contexto largo** — Inkling-2-Mini decodifica sin drafter a **145.3 tok/s** con 200K de contexto en una RTX 5090 (**2.07×** los 70.2 de v0.2.2). `--kv-method auto` cambia ahora a la copia de 2 bits donde indica la ubicación real de la sesión en la GPU, medido al cargar cuando hay un drafter.
-  - **`flyx pack`** — un GGUF con sus drafters, su proyector de visión y sus ajustes medidos en un único archivo `.flyx`, con sus bloques byte a byte; el panel lista los niveles `.flyx` de un repositorio.
-  - **Nuevos modelos** — Qwen4Exp (texto y visión, con todas las familias de drafters) y entrada de imágenes para Inkling-2-Mini.
-  - **Documentos** — archivos PDF, Word, PowerPoint, Excel y de texto en las APIs de OpenAI y Anthropic, leídos dentro del proceso.
-  - **Sigue sin dependencias** — un único `.exe` para Windows, ~60 MB.
-- **`v0.2.2`** — **Drafters EAGLE-4, DSpine y DFlash, adaptadores LoRA y menos VRAM**:
-  - **Más drafters** — EAGLE-4 (con árboles de borradores de EAGLE-2), DSpine, DFlash y el DSpark de DeepSpec se suman a MTP, DFlash2 y DSpark. Qwen3.8-27B + DFlash2 escribe código a **546.6 tok/s** en una RTX 5090 (**5.84×** la decodificación normal).
-  - **LoRA** — adaptadores PEFT con `--lora` o desde la pestaña **LoRA** del panel, ejecutados sin fusionar con el modelo en una ruta CUDA fusionada.
-  - **Menos VRAM** — carga con ~440 MiB menos de VRAM libre en Windows; paquetes de Linux para Ubuntu 22.04+ con cerca de la mitad del tamaño de descarga.
-  - **Panel** — tema oscuro, acceso LAN en un clic y `--chat-template-kwargs`.
-- **`v0.2.1`** — **Velocidades verificadas en cuatro GPUs, Inkling-2-Mini con DSpark y entrada de imágenes**:
-  - **Qwen3.8-27B + DFlash2** escribe código a **565.5 tok/s** en una RTX 5090 (**6.03×** la decodificación normal), **305.7** en una RTX 4090, **332.8** en una RTX 5070 Ti de 16 GB y **234.1** en una RTX 3090. El prefill W4A4 con `NVFP4` en la 5090 alcanza **15 496 tok/s**.
-  - **Inkling-2-Mini + DSpark** — un nuevo modelo MoE disperso, con DSpark acoplado automáticamente: **438.9 tok/s** en código en la 5090 (**1.92×** la decodificación normal), **322.4** en la 4090, **276.2** en la 5070 Ti y **222.0** en la 3090.
-  - **Visión** — entrada de imágenes desde la CLI, las APIs de OpenAI y Anthropic, y al pegar o soltar en el panel, para modelos con capacidad de visión y un proyector `mmproj`.
-  - **Sigue sin dependencias** — un único `.exe` para Windows, ahora de ~57 MB.
-- **`v0.2.0`** — **Primer lanzamiento open-source de FLYX**: `.exe` independiente de ~59 MB para Windows y archivo tar.gz para Linux sin dependencias, inferencia GGUF y NVFP4 de contexto completo nativo con extensión automática de K/V entre GPU y RAM, decodificación especulativa integrada (MTP / DFlash2), panel web en 7 idiomas e integración en un clic con Claude Code / Codex CLI.
-
 ## Rendimiento
 
-Velocidad de decodificación en tokens/s, verificada en cuatro GPUs (greedy). **Normal** es la decodificación sin drafter; las dos columnas **Especulativa** activan el drafter en prompts de chat y de código, con la aceleración frente a la normal entre paréntesis.
+Velocidad de decodificación en tokens/s (`v0.4.1`, greedy, FP8 K/V), verificada en cinco GPUs con tablas de ajuste por GPU. **Normal** decodifica sin drafter; **DFlash2** activa la decodificación especulativa, con la aceleración sobre el mismo conjunto de prompts entre paréntesis.
 
-**Qwen3.8-27B + DFlash2** — chat / mixto: 3 prompts × 128 tokens; código: 1 prompt × 128 tokens.
+**Qwen4-35B-A3B (`NVFP4`) + DFlash2** — `code_short` (4 prompts) en GPUs Linux; `all3` (3 prompts mixtos × 256 tokens) en la RTX 5070 Ti de 16 GB (Windows 11).
 
-| GPU | Cuantización | Normal | Especulativa · chat / mixto | Especulativa · código |
-|---|---|---:|---:|---:|
-| **RTX 5090** (32 GB) | `NVFP4` | 93.8 | **315.5** (3.36×) | **565.5** (6.03×) |
-| **RTX 4090** (24 GB) | `UD-Q4_K_XL` | 49.4 | **171.6** (3.47×) | **305.7** (6.18×) |
-| **RTX 3090** (24 GB) | `UD-Q4_K_XL` | 42.8 | **131.2** (3.06×) | **234.1** (5.46×) |
-| **RTX 5070 Ti** (16 GB) | `UD-IQ3_XXS` | 68.8 | **154.4** (2.24×) | **332.8** (4.84×) |
+| GPU | Cuantización | Normal | Especulativa · DFlash2 |
+|---|---|---:|---:|
+| **RTX 5090** (32 GB) | `NVFP4` | 279.6 *(chat)* | **712.1** *(code, `auto`; 720.2 `w7`)* |
+| **H100 SXM** (80 GB) | `NVFP4` | 216.5 *(code)* | **625.6** (2.89×) |
+| **RTX 4090** (24 GB) | `NVFP4` | 178.2 *(chat)* | **530.3** *(code, `auto`)* |
+| **A100 PCIe** (40 GB) | `NVFP4` | 132.3 *(code)* | **324.4** (2.45×) |
+| **RTX 5070 Ti** (16 GB) | `NVFP4` | 146.4 *(all3)* | **255.3** (1.74×) |
 
-**Inkling-2-Mini + DSpark** — chat / mixto: 8 prompts × 128 tokens; código: 8 prompts × 384 tokens.
+**Muse-Glimmer-1.5-30B (`UD-IQ2_M`) + DFlash2** — `chat_short` (4 prompts), `code_short` (4 prompts) y contexto largo (`Long4K` ~3.2K tokens de entrada o StrataFlux 32K de 2 bits `--ctx 32768 --kv-method strata`).
 
-| GPU | Cuantización | Normal | Especulativa · chat / mixto | Especulativa · código |
-|---|---|---:|---:|---:|
-| **RTX 5090** (32 GB) | `UD-IQ3_XXS` | 225.5 | **259.8** (1.15×) | **438.9** (1.92×) |
-| **RTX 4090** (24 GB) | `UD-IQ3_XXS` | 166.7 | **202.9** (1.22×) | **322.4** (1.92×) |
-| **RTX 3090** (24 GB) | `UD-IQ3_XXS` | 126.2 | **136.5** (1.08×) | **222.0** (1.75×) |
-| **RTX 5070 Ti** (16 GB) | `UD-IQ3_XXS` | 150.9 | **169.3** (1.12×) | **276.2** (1.80×) |
+| GPU | Cuantización | Normal | DFlash2 · chat | DFlash2 · código | DFlash2 · largo / 32K Strata |
+|---|---|---:|---:|---:|---:|
+| **RTX 5090** (32 GB) | `UD-IQ2_M` | 112.7 | — | **405.6** | **206.9** *(4K)* |
+| **H100 SXM** (80 GB) | `UD-IQ2_M` | 103.9 | **182.3** (1.76×) | **293.3** (2.82×) | **151.9** *(32K Strata, 1.60×)* |
+| **RTX 4090** (24 GB) | `UD-IQ2_M` | 66.6 | — | **255.0** | **129.3** *(4K)* |
+| **RTX 5070 Ti** (16 GB) | `UD-IQ2_M` | 59.2 | **112.9** (1.91×) | **228.4** (3.90×) | **117.6** *(32K Strata, 2.06×)* |
+| **A100 PCIe** (40 GB) | `UD-IQ2_M` | 62.4 | **107.0** (1.72×) | **172.7** (2.79×) | **92.8** *(32K Strata, 1.56×)* |
 
-<sub>**×** es la aceleración frente a la decodificación normal con los mismos prompts, calculada con las tasas sin redondear; **Normal** muestra la ejecución de chat / mixto. La salida especulativa coincidió token a token con la decodificación normal en todas las ejecuciones que registraron los IDs de tokens (todas salvo la ejecución mixta de Qwen en Windows). Linux, excepto la RTX 5070 Ti en Windows 11 nativo.</sub>
+<sub>**×** es la aceleración frente a la decodificación normal en el mismo conjunto de prompts, calculada a partir de tasas sin redondear; en la tabla de Muse, **Normal** muestra `chat_short` (las referencias normales de `code_short` y 32K Strata están en [docs/benchmarks.md](../benchmarks.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041)). `—` indica celdas no medidas en esta ronda. Cada ejecución especulativa coincidió **token a token** con la decodificación normal (100 % de paridad Gate 4). Linux, excepto la RTX 5070 Ti en Windows 11 nativo.</sub>
 
-<sub>**También medido:** el drafter **MTP** integrado en Qwen3.8-27B (sin archivo adicional) alcanza **286.6 / 158.0 / 121.7 / 167.2 tok/s** en los prompts mixtos (5090 / 4090 / 3090 / 5070 Ti). **RTX 5090 `NVFP4`:** prefill W4A4 a **15 496 tok/s**; **203.8 tok/s** con MTP a 128K de contexto (normal: 73.4); **164.5 tok/s** a 256K con **100 %** de recuperación. Hardware, controladores y comandos exactos: [docs/benchmarks.md](../benchmarks.md#decode-and-prefill-on-four-gpus).</sub>
+<sub>**También medido:** Muse `INT4-Q4_K` + DFlash2 alcanza **199.6 tok/s** en `chat_short` en RTX 5090 (normal: 93.4, 2.14×) y **176.5 tok/s** en `code_short` en A100 PCIe (107.9 en `chat_short` frente a 62.6 normal, 1.72×). Las tablas anteriores de **Qwen3.8-27B** (hasta **565.5 tok/s** en RTX 5090, 6.03×; prefill W4A4 de **15 496 tok/s**) e **Inkling-2-Mini** (**438.9 tok/s** con DSpark), junto con el hardware, controladores y comandos reproducibles de `v0.4.1`, figuran en [docs/benchmarks.md](../benchmarks.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041).</sub>
 
 ## Inicio rápido
 
@@ -117,9 +100,11 @@ Descarga la última versión desde [GitHub Releases](https://github.com/enwove/f
 ./bin/flyx serve unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL
 ```
 
-Dos comandos más para probar: el drafter DSpark y el proyector de visión se descargan junto con el modelo:
+Más comandos para probar: el drafter DSpark y los proyectores de visión se descargan junto con el modelo:
 
 ```sh
+# Muse Glimmer 1.5 30B (UD-IQ2_M de 2 bits cabe en 16 GB de VRAM)
+flyx serve unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-IQ2_M
 # Inkling-2-Mini, con DSpark acoplado automáticamente
 flyx serve unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS
 # Pregunta sobre una imagen
@@ -176,9 +161,9 @@ print(reply["content"])
 
 | Dimensión | Compatible | Notas |
 |---|---|---|
-| Arquitecturas | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, texto y visión), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, MoE disperso), gpt-oss-20b / 120b (`gpt-oss`, MoE disperso, GGUF), Gemma 4 31B / 12B, 26B-A4B (MoE disperso), E2B / E4B (`gemma4`, GGUF y `.flyx`; su asistente como drafter MTP), Llama (MiniCPM5-1B) | Llama solo desde `.flyx`; Gemma 4 en CUDA: 12B, 31B y 26B-A4B; E2B / E4B y el asistente, por ahora solo en la referencia de CPU ([detalles](../models.md#gemma-4-on-cuda)) |
+| Arquitecturas | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, texto y visión), Muse Glimmer 1.5 (`muse-glimmer`, 30B denso, texto y visión, DFlash2 y StrataFlux de 2 bits), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, MoE disperso), gpt-oss-20b / 120b (`gpt-oss`, MoE disperso, GGUF), Gemma 4 31B / 12B, 26B-A4B (MoE disperso), E2B / E4B (`gemma4`, GGUF y `.flyx`; su asistente como drafter MTP), Llama (MiniCPM5-1B) | Llama solo desde `.flyx`; Gemma 4 en CUDA: 12B, 31B, 26B-A4B y sus asistentes; E2B / E4B por ahora solo en la referencia de CPU ([detalles](../models.md#gemma-4-on-cuda)) |
 | Drafters especulativos | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, búsqueda en el prompt | MTP y DSpark se acoplan automáticamente; DFlash2, DFlash, DSpine y EAGLE-4 son archivos complementarios (`--drafter-file`, o **Draft with it** en el panel) |
-| Visión | Entrada de imágenes con un proyector `mmproj`, descargado automáticamente del repositorio del modelo en el Hub | Qwen3.5 / Qwen3.8 / Qwen4Exp / Inkling-2-Mini |
+| Visión | Entrada de imágenes con un proyector `mmproj`, descargado automáticamente del repositorio del modelo en el Hub | Qwen3.5 / Qwen3.8 / Qwen4Exp / Muse Glimmer 1.5 / Inkling-2-Mini |
 | Formatos de modelo | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; formato 2 con adaptadores LoRA propios del objetivo, V-LoRA, sin fusionar) | Guarda todas las partes de un GGUF dividido en la misma carpeta. |
 | GPUs | Series RTX 30 / 40 / 50, L4, L40S, A100, H100 (`sm_80`–`sm_120`; `sm_100` en la versión de Linux) | Una GPU por proceso (`CUDA_VISIBLE_DEVICES`); controlador ≥ 580 |
 | Plataformas | Windows (MSVC nativo), Linux, WSL2 | `.exe` único / ZIP / wheel en Windows; tar.gz / wheel `manylinux` en Linux |

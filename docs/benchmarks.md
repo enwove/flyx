@@ -13,7 +13,8 @@ token for token.
 3. [Speculative drafters on the RTX PRO 6000](#3-speculative-drafters-on-the-rtx-pro-6000): DSpine, DFlash2, DFlash and MTP on Qwen3.8-27B and Qwen3-8B; EAGLE-4; against Tencent's and SGLang's implementations; Gemma 4's assistants as stored or in NVFP4 (and on an H100).
 4. [gpt-oss-20b against llama.cpp, vLLM and SGLang](#4-gpt-oss-20b-against-llamacpp-vllm-and-sglang-rtx-pro-6000-rtx-5090): prefill, decode and accuracy for each activation format.
 5. [Gemma 4 against llama.cpp, vLLM and SGLang](#5-gemma-4-against-llamacpp-vllm-and-sglang-rtx-pro-6000): every size and format each engine serves, short prompts and a 200K-token one, plain and with Google's assistant.
-6. [Benchmarking tools in this repo](#6-benchmarking-tools-in-this-repo).
+6. [Muse Glimmer 1.5 30B and Qwen4-35B-A3B on five GPUs (v0.4.1)](#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041): five-GPU decode with DFlash2, 4K and 32K 2-bit StrataFlux, INT4-Q4_K, and Gate 4 token-ID verification.
+7. [Benchmarking tools in this repo](#7-benchmarking-tools-in-this-repo).
 
 ---
 
@@ -885,7 +886,115 @@ python -I bench/ab/server_bench.py flyx_S.json --api sglang --json sglang_S.json
 
 ---
 
-## 6. Benchmarking tools in this repo
+## 6. Muse Glimmer 1.5 30B and Qwen4-35B-A3B on five GPUs (v0.4.1)
+
+Greedy decode measurements for `v0.4.1` across five NVIDIA GPUs (Ampere, Ada, Hopper, and Blackwell) using the
+per-GPU tuning tables shipped under `backends/cuda/variants/` and default FP8 K/V (`--kv fp8`). Every drafted answer
+was checked token for token against plain decoding (`bench/ab/same_runs.py --answers-only`): **100% Gate 4 parity**
+across every prompt and width. `—` marks cells not measured in this sweep.
+
+### Hardware and models
+
+| GPU | Exact device | Arch | OS | Driver | CUDA | Tuning table |
+|---|---|---|---|---|---|---|
+| **RTX 5090** (32 GB) | `NVIDIA GeForce RTX 5090` | `sm_120` | Linux | `615.71.09` | `13.0.1` | `variants/sm120/tables/rtx5090.toml` |
+| **H100 SXM** (80 GB) | `NVIDIA H100 80GB HBM3` | `sm_90` | Linux | `610.57.04` | `13.0.88` | `variants/sm90/tables/h100sxm.toml` |
+| **RTX 4090** (24 GB) | `NVIDIA GeForce RTX 4090` | `sm_89` | Linux | `615.71.09` | `13.0.1` | `variants/sm89/tables/rtx4090.toml` |
+| **A100 PCIe** (40 GB) | `NVIDIA A100-PCIE-40GB` | `sm_80` | Linux | `595.91.07` | `13.0.88` | `variants/sm80/tables/a100pcie40gb.toml` |
+| **RTX 5070 Ti** (16 GB) | `NVIDIA GeForce RTX 5070 Ti` | `sm_120` | Windows 11 (WDDM) | `610.88` | `13.0.88` | `variants/sm120/tables/rtx5070ti.toml` |
+
+Models and companion drafters:
+
+- **Muse-Glimmer-1.5-30B (`UD-IQ2_M`)**: `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-UD-IQ2_M.gguf`) with DFlash2 companion `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf` from the same repository.
+- **Muse-Glimmer-1.5-30B (`INT4-Q4_K`)**: `meta-models/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) with `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`.
+- **Qwen4-35B-A3B (`NVFP4`)**: `noctem-alveare/Qwen4-35B-A3B-NVFP4-GGUF` (`Qwen4-35B-A3B-NVFP4.gguf`, with PLE shard `--shard ple-Qwen4-35B-A3B-NVFP4.gguf`) and causal DFlash2 drafter `RadixArk/Qwen4-35B-A3B-Dflash2`.
+
+### Qwen4-35B-A3B (`NVFP4`) + DFlash2
+
+Decode `tok/s` (greedy, `--ctx 4096 --kv fp8`, `tok/rd` in parentheses where recorded; same-prompt-set speedups
+computed from unrounded rates). Linux GPUs ran `bench/prompts/chat_short.jsonl` and `bench/prompts/code_short.jsonl`
+(`--limit 4`; `--width 7` and `--width 15` used `--limit 2` on RTX 5090 / 4090 and `--limit 4` on H100 / A100). On the
+16 GB RTX 5070 Ti (Windows 11), `Qwen4-35B-A3B-NVFP4` ran paged with `138..219` hot experts per layer, `0` ungraphed
+rounds, and `0` WDDM paging (`1.49–1.56 GB` free VRAM) on a 3-prompt mixed set (`all3`, 3 × 256 tokens).
+
+| GPU | Plain (`chat_short`) | Plain (`code_short` / `all3`) | DFlash2 `auto` | DFlash2 `--width 7` | DFlash2 `--width 15` | Gate 4 parity |
+|---|---:|---:|---:|---:|---:|---|
+| **RTX 5090** (32 GB) | 279.6 | — | **712.1** *(code)* | **720.2** *(code)* | 649.1 *(code)* | 100% (`230/230` plain==DF; `870/870` ship==tuned) |
+| **H100 SXM** (80 GB) | 210.2 | 216.5 *(code)* | **625.6** *(5.10, 2.89×)* | 606.5 *(5.68)* | 569.1 *(7.08)* | 100% (`1,210/1,210` code; `1,617/1,617` chat) |
+| **RTX 4090** (24 GB) | 178.2 | — | **530.3** *(code)* | 494.6 *(code)* | 473.5 *(code)* | 100% (`227/227` plain==DF; `777/777` ship==tuned) |
+| **A100 PCIe** (40 GB) | 129.6 | 132.3 *(code)* | **324.4** *(4.74, 2.45×)* | 291.0 *(5.25)* | 239.7 *(6.29)* | 100% (`1,272/1,272` code; `1,591/1,591` chat) |
+| **RTX 5070 Ti** (16 GB) | — | 146.4 *(all3)* | **255.3** *(2.95, 1.74×)* | 216.6 *(3.26)* | 160.2 *(3.42)* | 100% (`768/768` across all 4 modes) |
+
+Repeat runs on the RTX 5070 Ti measured `252.1` (`auto`), `218.4` (`w7`), and `160.4 tok/s` (`w15`); a subsequent
+`v0.4.1` verification run with CUDA-graphed `gather_probe` on the same card measured `151.4` plain, `256.9` `auto`,
+`224.6` `w7`, and `169.2 tok/s` `w15` (`768/768` bit-exact, `0` ungraphed rounds).
+
+### Muse-Glimmer-1.5-30B (`UD-IQ2_M`) + DFlash2
+
+Decode `tok/s` (greedy, `--kv fp8`; `tok/rd` and same-prompt-set speedup in parentheses where recorded). `chat_short`
+and `code_short` used `--limit 4` (`-n 128` / `-n 256` on RTX 5090, 4090, and 5070 Ti; up to 512 tokens on H100 and
+A100); `Long4K` used 2 prompts of ~3.2K input tokens (`p=3204` on RTX 5090 / 4090, `p=3294, 3195` on H100 / A100);
+**32K Strata** ran `--ctx 32768 --kv-method strata --kv fp8` on `chat_short` (`--limit 2 -n 128`).
+
+| GPU | `chat_short` plain → DFlash2 | `code_short` plain → DFlash2 | `Long4K` plain → DFlash2 | 32K Strata plain → DFlash2 | Gate 4 parity |
+|---|---|---|---|---|---|
+| **RTX 5090** (32 GB) | 112.7 → — | — → **405.6** | — → **206.9** | — | 100% (`234/234` plain==DF; `1,563/1,563` ship==tuned) |
+| **H100 SXM** (80 GB) | 103.9 → **182.3** *(2.95, 1.76×)* | 103.9 → **293.3** *(5.88, 2.82×)* | 99.1 → **179.6** *(2.83, 1.81×)* | 95.0 → **151.9** *(2.89, 1.60×)* | 100% (`3,832/3,832` across all 4 sets) |
+| **RTX 4090** (24 GB) | 66.6 → — | — → **255.0** | — → **129.3** | — | 100% (`234/234` plain==DF; `1,543/1,543` ship==tuned) |
+| **RTX 5070 Ti** (16 GB) | 59.2 → **112.9** *(2.78, 1.91×)* | 58.6 → **228.4** *(6.46, 3.90×)* | — | 57.2 → **117.6** *(3.18, 2.06×)* | 100% (`1,563/1,563` across all 3 sets; `0` ungraphed) |
+| **A100 PCIe** (40 GB) | 62.4 → **107.0** *(3.04, 1.72×)* | 62.0 → **172.7** *(5.75, 2.79×)* | 60.1 → **114.8** *(3.08, 1.91×)* | 59.4 → **92.8** *(2.89, 1.56×)* | 100% (`3,803/3,803` across all 4 sets) |
+
+Per-GPU tuning table impact on `Muse UD-IQ2_M`:
+- **RTX 5070 Ti** (`rtx5070ti.toml` vs `tuning=defaults`, same build): `chat_short` DFlash2 rose from `91.3` to `112.9 tok/s` (**+23.7%**), with `0` ungraphed rounds across `4K` and `32K Strata`.
+- **H100 SXM** (`h100sxm.toml` vs prior shipping table / defaults): `chat_short` DFlash2 `+14.6%`, `code_short` DFlash2 `+13.0%` (`+21.7%` vs `tuning=defaults`), `Long4K` DFlash2 `+16.3%`, `32K Strata` DFlash2 `+14.7%`.
+- **A100 PCIe** (`a100pcie40gb.toml` vs prior shipping table / defaults): `chat_short` DFlash2 `+6.7%`, `code_short` DFlash2 `+12.8%` vs `tuning=defaults`, `32K Strata` DFlash2 `+6.0%`.
+- **RTX 5090** (`rtx5090.toml` + `v0.4.1` sandwich-norm kernels vs pre-`v0.4.1` `main`): `code_short` DFlash2 `+7.3%` (`378.1 → 405.6 tok/s`), `Long4K` DFlash2 `+9.5%` (`189.0 → 206.9 tok/s`).
+
+### Muse-Glimmer-1.5-30B (`INT4-Q4_K`) + DFlash2
+
+| GPU | Workload | Plain (`tok/s`) | DFlash2 (`tok/s`) | Speedup | Gate 4 parity |
+|---|---|---:|---:|---:|---|
+| **RTX 5090** (32 GB) | `chat_short` (2 prompts) | 93.4 | **199.6** | **2.14×** | 100% (`256/256`) |
+| **A100 PCIe** (40 GB) | `chat_short` (4 prompts) | 62.6 | **107.9** *(2.91 tok/rd)* | **1.72×** | 100% (`1,531/1,531`) |
+| **A100 PCIe** (40 GB) | `code_short` (4 prompts) | — | **176.5** *(5.93 tok/rd)* | — | 100% (`886/886`) |
+| **RTX 4090** (24 GB) | `chat_short` (2 prompts) | 53.8 | **115.7** | **2.15×** | 100% (`256/256`) |
+| **RTX 5070 Ti** (16 GB, CPU Q4_K panel hybrid) | `chat_short` (2 × 64, `--ctx 2048 --ram-reserve 0`) | 22.6 | **42.6** *(3.50 tok/rd)* | **1.88×** | 100% (`128/128`) |
+
+### Commands
+
+Set `MODEL`, `PLE`, and `DRAFTER` to the local paths downloaded from the Hugging Face repositories listed above, then
+run from the repository root:
+
+```sh
+# Muse-Glimmer-1.5-30B (UD-IQ2_M or INT4-Q4_K) + dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf
+flyx bench "$MODEL" --ctx 4096 --kv fp8 --prompts bench/prompts/chat_short.jsonl --limit 4 -n 128 --no-spec --no-lookup --json muse-chat-plain.json
+flyx bench "$MODEL" --ctx 4096 --kv fp8 --prompts bench/prompts/chat_short.jsonl --limit 4 -n 128 --drafter dflash2 --drafter-file "$DRAFTER" --json muse-chat-df.json
+flyx bench "$MODEL" --ctx 4096 --kv fp8 --prompts bench/prompts/code_short.jsonl --limit 4 -n 256 --no-spec --no-lookup --json muse-code-plain.json
+flyx bench "$MODEL" --ctx 4096 --kv fp8 --prompts bench/prompts/code_short.jsonl --limit 4 -n 256 --drafter dflash2 --drafter-file "$DRAFTER" --json muse-code-df.json
+
+# Muse-Glimmer-1.5-30B 32K 2-bit StrataFlux KV
+flyx bench "$MODEL" --ctx 32768 --kv-method strata --kv fp8 --prompts bench/prompts/chat_short.jsonl --limit 2 -n 128 --no-spec --no-lookup --json muse-strata-plain.json
+flyx bench "$MODEL" --ctx 32768 --kv-method strata --kv fp8 --prompts bench/prompts/chat_short.jsonl --limit 2 -n 128 --drafter dflash2 --drafter-file "$DRAFTER" --json muse-strata-df.json
+
+# Muse-Glimmer-1.5-30B INT4-Q4_K on 16 GB (CPU Q4_K panel + streamed-ring hybrid)
+flyx bench "$MODEL" --ctx 2048 --ram-reserve 0 --kv fp8 --prompts bench/prompts/chat_short.jsonl --limit 2 -n 64 --no-spec --no-lookup --json muse-q4k-plain.json
+flyx bench "$MODEL" --ctx 2048 --ram-reserve 0 --kv fp8 --prompts bench/prompts/chat_short.jsonl --limit 2 -n 64 --drafter dflash2 --drafter-file "$DRAFTER" --json muse-q4k-df.json
+
+# Qwen4-35B-A3B-NVFP4 + RadixArk/Qwen4-35B-A3B-Dflash2
+flyx bench "$MODEL" --shard "$PLE" --ctx 4096 --kv fp8 --prompts bench/prompts/code_short.jsonl --limit 4 -n 256 --drafter none --no-lookup --json qwen4-code-plain.json
+flyx bench "$MODEL" --shard "$PLE" --ctx 4096 --kv fp8 --prompts bench/prompts/code_short.jsonl --limit 4 -n 256 --drafter dflash2 --drafter-file "$DRAFTER" --json qwen4-code-df.json
+flyx bench "$MODEL" --shard "$PLE" --ctx 4096 --kv fp8 --prompts bench/prompts/code_short.jsonl --limit 4 -n 256 --drafter dflash2 --drafter-file "$DRAFTER" --width 7 --no-lookup --json qwen4-code-w7.json
+flyx bench "$MODEL" --shard "$PLE" --ctx 4096 --kv fp8 --prompts bench/prompts/code_short.jsonl --limit 4 -n 256 --drafter dflash2 --drafter-file "$DRAFTER" --width 15 --no-lookup --json qwen4-code-w15.json
+
+# Verify Gate 4 token-for-token parity (plain == drafted)
+python -I bench/ab/same_runs.py muse-code-df.json muse-code-plain.json --answers-only
+python -I bench/ab/same_runs.py muse-strata-df.json muse-strata-plain.json --answers-only
+python -I bench/ab/same_runs.py qwen4-code-df.json qwen4-code-plain.json --answers-only
+```
+
+---
+
+## 7. Benchmarking tools in this repo
 
 | Tool | Purpose & Command |
 |---|---|
