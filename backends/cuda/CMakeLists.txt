@@ -13,14 +13,16 @@
 file(GLOB FLYX_TUNING_TABLES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/variants/*/tables/*.toml)
 set(FLYX_GEN_DIR ${CMAKE_BINARY_DIR}/generated)
 set(FLYX_GEMM_TABLES ${FLYX_GEN_DIR}/flyx/gemm_tables.inc)
+string(REPLACE ";" "," FLYX_CUDA_ARCHS_ARG "${FLYX_CUDA_ARCHS}")
 add_custom_command(
   OUTPUT ${FLYX_GEMM_TABLES}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/codegen/gen_gemm_tables.py
           --candidates ${CMAKE_CURRENT_SOURCE_DIR}/variants/candidates.toml --out ${FLYX_GEMM_TABLES}
-          "--archs=${FLYX_CUDA_ARCHS}" ${FLYX_TUNING_TABLES}
+          "--archs=${FLYX_CUDA_ARCHS_ARG}" ${FLYX_TUNING_TABLES}
   DEPENDS ${CMAKE_SOURCE_DIR}/tools/codegen/gen_gemm_tables.py ${CMAKE_CURRENT_SOURCE_DIR}/variants/candidates.toml
           ${FLYX_TUNING_TABLES}
-  COMMENT "Generating GEMM tuning tables")
+  COMMENT "Generating GEMM tuning tables"
+  VERBATIM)
 add_custom_target(flyx_gemm_tables DEPENDS ${FLYX_GEMM_TABLES})
 
 # Kernels: one translation unit per op family (kernels/), plus what they share (kernels/common/).  The GEMMs on GGML
