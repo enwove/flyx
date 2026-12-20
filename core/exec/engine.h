@@ -856,6 +856,9 @@ class Engine {
   // Probe the common layout once. Capacity planning includes peak non-manifest demand once.
   bool probe_session_bills(const flyx_seq_layout& layout, exec::CommittedSessionBills* out, std::string* err,
                            bool at_capacity = false) const;
+  // What the committed sessions take of `live` and whether they fit, by the load's reserve and the pool's fragment room.
+  exec::CommittedRoom committed_room_at(const flyx_memory_info& live, const exec::CommittedSessionBills& bills,
+                                        const exec::SessionCounts& counts) const;
   void store_session_bills(const exec::CommittedSessionBills& bills, uint64_t epoch) const;
   void invalidate_session_bills() const;
   std::atomic<uint64_t> host_mapped_{0};
