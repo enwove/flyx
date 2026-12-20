@@ -2494,8 +2494,8 @@ void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float*
 // y [M, N] (=|+=) dequant(A) dequant(W)^T on NVFP4 rows A and NVFP4 weights (Q, S, RS).
 // cfg: a tile configuration (0: 128 x 128, 4 stages; 1: 128 x 256, 3; 2: 128 x 128, 2; 3: 128 x 128, 2 stages of 256
 // values of K, where K % 256 == 0, else 2; 4: 256 x 128 on a warp-specialized TMA pipeline, where K % 256 == 0, else
-// 3's rule), all the same bits; -1: 2 where K % 256 != 0, else 4 past 512 rows or with glu, else 3 (gemm_w4a4_cfg:
-// a GPU table's own cut).
+// 3's rule), all the same bits; -1: 2 where K % 256 != 0, else 4 past 512 rows (with glu past 128), else 3
+// (gemm_w4a4_cfg: a GPU table's own cut).
 // glu non-null: W is a gate|up weight [N = 2 I, K], glu [M][I] = bf16(act(g) u), act glu_act, and glu_amax [M] each
 // row's largest |stored value| (gemm_glu_staged; quantize_rows_nvfp4_bf16 rounds them for the down projection, as
 // vLLM's and SGLang's bf16 SwiGLU rows are rounded), y unused.  y16 non-null (a plain product): the product, or with

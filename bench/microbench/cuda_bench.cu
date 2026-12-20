@@ -34,6 +34,7 @@
 //   cuda_bench sample [V]  choose_rows (greedy and sampled: top_k/top_p/temp) by row count, stream and CUDA graph
 //   cuda_bench host_read the GPU reading pinned host memory in place, mapped and write-combined
 //   cuda_bench w4a4        NVFP4 prefill GEMMs: bf16 activations against NVFP4 ones (W4A4, sm_120a)
+//   cuda_bench w4a4glu     its gate|up GEMM with the activation in the epilogue, by rows and tile configuration
 //   cuda_bench mlp a round's MLP as four kernels and as one persistent kernel
 //   cuda_bench blocks [T [configs]]  the GEMMs on packed GGML block weights, per type (or type T), on the layers
 //                          of Qwen3.8-27B and Qwen3.5-4B; with `configs`, every compiled configuration
@@ -1440,6 +1441,60 @@ void bench_w4a4(const char* rows_arg) {
       std::printf(" | q %5.1f us  (%.0f -> %.0f us)\n", qt * 1e3, a * 1e3, b * 1e3);
     }
     for (void* p : {(void*)q, (void*)sc, (void*)rs, (void*)x, (void*)aq, (void*)as, (void*)ainv, (void*)y})
+      cudaFree(p);
+  }
+}
+
+// cuda_bench w4a4glu [ROWS,ROWS,...]: the NVFP4 gate|up GEMM with its activation in the epilogue (gemm_glu_staged's
+// W4A4 path) in each tile configuration, us, at those rows (short passes by default; at most 4096).
+void bench_w4a4_glu(const char* rows_arg) {
+  header();
+  if (!gemm_w4a4_supported()) {
+    std::printf("no W4A4 GEMM on this device or build\n");
+    return;
+  }
+  std::vector<int> row_list = {17, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512, 1024};
+  if (rows_arg) {
+    row_list.clear();
+    for (const char* p = rows_arg; *p;) {
+      const int r = std::atoi(p);
+      if (r >= 1 && r <= 4096) row_list.push_back(r);
+      while (*p && *p != ',') ++p;
+      if (*p == ',') ++p;
+    }
+  }
+  constexpr int kMaxRows = 4096;
+  const Shape shapes[] = {{"4B gate|up", 18432, 2560}, {"27B gate|up", 34816, 5120}, {"Muse gate|up", 39936, 6656}};
+  for (const auto& sh : shapes) {
+    const size_t qb = size_t(sh.N) * sh.K / 2, sb = size_t(sh.N) * sh.K / 16;
+    uint8_t *q, *sc, *aq, *as;
+    float *rs, *ainv, *amax;
+    bf16* glu;
+    CK(cudaMalloc(&q, qb));
+    CK(cudaMemset(q, 0x37, qb));
+    CK(cudaMalloc(&sc, sb));
+    CK(cudaMemset(sc, 0x38, sb));
+    CK(cudaMalloc(&rs, size_t(sh.N) * 4));
+    CK(cudaMemset(rs, 0, size_t(sh.N) * 4));
+    CK(cudaMalloc(&aq, size_t(kMaxRows) * sh.K / 2));
+    CK(cudaMemset(aq, 0x25, size_t(kMaxRows) * sh.K / 2));
+    CK(cudaMalloc(&as, size_t(kMaxRows) * sh.K / 16));
+    CK(cudaMemset(as, 0x38, size_t(kMaxRows) * sh.K / 16));
+    CK(cudaMalloc(&ainv, kMaxRows * 4));
+    CK(cudaMemset(ainv, 0, kMaxRows * 4));
+    CK(cudaMalloc(&amax, kMaxRows * 4));
+    CK(cudaMalloc(&glu, size_t(kMaxRows) * (sh.N / 2) * sizeof(bf16)));
+    auto run = [&](int rows, int cfg) {
+      gemm_w4a4(aq, as, ainv, q, sc, rs, sh.N, sh.K, nullptr, sh.N, rows, false, 0, cfg, glu, amax);
+    };
+    for (int i = 0; i < 100; ++i) run(1024, 4);  // the clocks up before the first timing
+    CK(cudaDeviceSynchronize());
+    for (int rows : row_list) {
+      std::printf("%-12s r%-5d", sh.name, rows);
+      for (int cfg : {0, 2, 3, 4}) std::printf(" cfg%d %7.1f us", cfg, time_ms([&] { run(rows, cfg); }, 20) * 1e3);
+      std::printf("\n");
+    }
+    for (void* p : {(void*)q, (void*)sc, (void*)rs, (void*)aq, (void*)as, (void*)ainv, (void*)amax, (void*)glu})
       cudaFree(p);
   }
 }
@@ -4420,6 +4475,7 @@ int main(int argc, char** argv) {
                                        argc > 6 ? std::atoi(argv[6]) : 256);
   else if (what == "mlp") bench_mlp();
   else if (what == "w4a4") bench_w4a4(argc > 2 ? argv[2] : nullptr);
+  else if (what == "w4a4glu") bench_w4a4_glu(argc > 2 ? argv[2] : nullptr);
   else if (what == "flash") bench_flash(argc, argv);
   else if (what == "relflash") bench_relflash(argc, argv);
   else if (what == "relround") bench_relround(argc, argv);

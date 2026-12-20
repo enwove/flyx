@@ -756,8 +756,10 @@ void gemm_w4a4(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint
   // 4 (the default where K % 256 == 0 and the pass is long): the warp-specialized TMA pipeline, 256 rows a block.  At
   // 512 rows its blocks of 256 rows leave an RTX PRO 6000's 188 SMs short on the 27B's 5120-column layers (down, out:
   // 260-450 TFLOPS against 3's 720-900) and on the q|k|v and GDN in-projections (590-680 against 670-760); from 1024
-  // rows it is ahead on every layer (1.0 to 1.3 times 3), and on gate|up from 512 (cuda_bench w4a4).
-  if (cfg < 0) cfg = K % 256 != 0 ? 2 : M > 512 || glu ? 4 : 3;
+  // rows it is ahead on every layer (1.0 to 1.3 times 3), and on gate|up from 512 (cuda_bench w4a4).  On gate|up 3 is ahead
+  // up to 128 rows, one of its tiles (cuda_bench w4a4glu, Muse Glimmer's: at 17 rows 101 us against 386 on an RTX 5090
+  // and 184 against 304 on an RTX 5080, at 128 rows 110 against 170 and 201 against 234).
+  if (cfg < 0) cfg = K % 256 != 0 ? 2 : M > (glu ? 128 : 512) ? 4 : 3;
   if (cfg == 4 && tma4::launch(Aq, As, Ar, Q, S, RS, N, K, y, ldy, M, accumulate, st, glu, glu_amax, y16, act))
     return;
   if (cfg == 4 || (cfg == 3 && K % 256 != 0)) cfg = K % 256 == 0 ? 3 : 2;

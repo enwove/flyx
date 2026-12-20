@@ -238,6 +238,7 @@ void run_shard_gemm() {
   test_gemm_w4a4(130, 256, 384);   // K no multiple of 256: the 128-value stages
   test_gemm_glu(40, 136, 96);      // a partial tile; NVFP4 scales the slow way (K % 256 != 0)
   test_gemm_glu(200, 384, 512);    // W4A4 too
+  test_gemm_glu(23, 384, 512);     // a short pass: its 128-row tiles, not the TMA pipeline's blocks of 256
   test_gemm_glu(300, 1024, 2560);
   test_gemm_fp8(1000, 2560);       // a partial column tile
   test_draft_pick(20000, 512, true);
