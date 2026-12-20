@@ -202,8 +202,9 @@ struct UnifiedPlan {
   std::unordered_set<uint64_t> host_compute_keys;
   std::unordered_set<uint64_t> off_gpu_keys;
   uint64_t held_peak_bytes = 0;
-  // A decode plan's dense ring (the backend's decode dense ring: two pool-granule slots of its largest streamed dense
-  // object), inside held_peak_bytes in place of the walk's arena share, which phase 1 does not map; 0 without one.
+  // A decode plan's dense ring (the backend's decode dense ring: two pool-granule slots of the largest streamed dense
+  // object or CPU layer's rest it carries), inside held_peak_bytes in place of the walk's arena share, which phase 1
+  // does not map; 0 without one.
   uint64_t decode_ring_bytes = 0;
   HandPlan hand_plan;
   // Move from the bound layout (RuntimeStateSnapshot::active_weights) into this plan, priced before the plan won any

@@ -17,7 +17,7 @@
 //   - UnifiedPlanner::solve_decode_layout on a 30B dense model (64 layers, 18 GB Q4_K-sized and 12 GB IQ3_XXS-sized):
 //     8 GB VRAM + 16 GB RAM (7 GB pinned) fits only by streaming pageable dense layers; 8 GB + 32 GB (13 GB pinned)
 //     streams over a fast H2D link and keeps reading in place where the link gives the copy no edge; a 16 GB card
-//     holding a 12 GB model keeps the legacy layout bit for bit; a measured dense read below the link's mapped rate
+//     holding a 12 GB model keeps every layer on the device; a measured dense read below the link's mapped rate
 //     prices the in-place reads and streams; the same model and machine put dense MLPs on the CPU
 //     for 1-row rounds and stream them for 8-row verify rounds.
 #include <algorithm>
@@ -572,8 +572,8 @@ void test_measured_dense_rate() {
   check(count_path(c, DensePath::streamed) == 8, "a slow in-place read holds the link: every layer streams");
   check(c.round_ms >= link_ms * (1.0 - 1e-9) && c.round_ms < 0.6 * c.host_read_round_ms,
         "the streamed round is the copies' link time, about half the in-place reads'");
-  // The decode layout: unmeasured, an even link keeps the legacy layout; measured, overflow layers stream and the
-  // legacy layout is priced at the same rate (it would otherwise look twice as fast as it runs).
+  // The decode layout: unmeasured, an even link reads the overflow layers in place; measured, they stream, and the
+  // layout that reads them in place is priced at the same rate (else it would look twice as fast as it runs).
   DenseModel dm;
   DenseRig even(dm, machine(26.0, 26.0, 40.0, 200.0, false));
   even.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
@@ -584,18 +584,18 @@ void test_measured_dense_rate() {
   measured.dense_host_read_bytes_per_ms = 13.0e6;
   DenseRig rig(dm, measured);
   rig.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
-  const UnifiedPlan legacy = rig.solve();
+  const UnifiedPlan in_place = rig.solve();
   rig.req.state.decode_streamed_weights = true;
   const UnifiedPlan p = rig.solve();
-  check(legacy.ok && p.ok, "measured dense rate: both layouts solve: " + p.error);
-  if (!legacy.ok || !p.ok) return;
-  const Census lc = census(legacy), pc = census(p);
-  std::printf("measured dense rate 13 GB/s beside a 26 GB/s link: legacy %d read in place %.2f ms; streamed %d, "
+  check(in_place.ok && p.ok, "measured dense rate: both layouts solve: " + p.error);
+  if (!in_place.ok || !p.ok) return;
+  const Census ic = census(in_place), pc = census(p);
+  std::printf("measured dense rate 13 GB/s beside a 26 GB/s link: no streaming, %d read in place %.2f ms; streamed %d, "
               "%d read in place, %.2f ms\n",
-              lc.host_read, legacy.exec_ms, pc.streamed, pc.host_read, p.exec_ms);
-  check(lc.host_read > 0 && legacy.exec_ms > e.exec_ms,
-        "measured: the legacy layout's in-place reads are priced at the GEMV's rate");
-  check(pc.streamed > 0 && p.exec_ms < legacy.exec_ms, "measured: overflow layers stream, a faster round");
+              ic.host_read, in_place.exec_ms, pc.streamed, pc.host_read, p.exec_ms);
+  check(ic.host_read > 0 && in_place.exec_ms > e.exec_ms,
+        "measured: in-place reads are priced at the GEMV's rate");
+  check(pc.streamed > 0 && p.exec_ms < in_place.exec_ms, "measured: overflow layers stream, a faster round");
   check_step_lists(p, "measured dense rate");
 }
 

@@ -78,7 +78,7 @@ void fill_slot(flyx_bmodel* m, PagedWeightsState& st, size_t idx, int slot, cuda
   DenseObject& obj = st.dense_objs[idx];
   const ObjectRecord& rec = m->paged->objects().get(obj.tid);
   const uint8_t* src = rec.host_ptr();
-  if (!src) throw std::logic_error("paged decode dense ring: streamed dense object '" + rec.name + "' has no host copy");
+  if (!src) throw std::logic_error("paged decode dense ring: dense object '" + rec.name + "' has no host copy");
   if (obj.ring_bytes() > r.slot_bytes)
     throw std::logic_error("paged decode dense ring: '" + rec.name + "' is larger than the ring's slots");
   CudaTransferBackend& dev = device_of(m);
@@ -313,7 +313,7 @@ void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st) {
   PagedWeightsState& wst = *m->paged_weights;
   DecodeDenseRing& r = wst.dense_ring;
   if (!r.in_round) return;
-  // Always clear round state and rebind streamed dense objects back to their baseline pointers, even if waiting for
+  // Always clear round state and rebind the ring's objects back to their baseline pointers, even if waiting for
   // an in-flight copy or recording the end-of-round mark throws.
   struct RestoreBaselines {
     PagedWeightsState& wst;

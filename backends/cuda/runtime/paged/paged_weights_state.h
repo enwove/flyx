@@ -203,14 +203,15 @@ struct PagedProfileRecorder {
   }
 };
 
-// The decode dense ring (decode_dense_ring.cpp): two device slots the decode rounds copy a streamed dense object into
-// a layer ahead of its nodes.  The copies are the paged runtime's TransferEngine's: restores on its background lane
-// (pinned sources chunked on the tail stream, pageable ones staged through the host on the lane's thread), after the
-// compute-stream marks (PassMark::kDecodeRing) of the slot's last reader and of the last round's end.
+// The decode dense ring (decode_dense_ring.cpp): two device slots the decode rounds copy a streamed dense object, or the
+// rest of a layer whose MLP the CPU computes, into a layer ahead of its nodes.  The copies are the paged runtime's
+// TransferEngine's: restores on its background lane (pinned sources chunked on the tail stream, pageable ones staged
+// through the host on the lane's thread), after the compute-stream marks (PassMark::kDecodeRing) of the slot's last
+// reader and of the last round's end.
 struct DecodeDenseRing {
   std::vector<size_t> objs;             // dense_objs indices the bound decode plan streams, and the CPU layers' rests
   std::unordered_set<size_t> member;
-  size_t slot_bytes = 0;                // the largest streamed object
+  size_t slot_bytes = 0;                // the largest object of objs (DenseObject::ring_bytes)
   size_t planned_bytes = 0;             // both slots (take_pageable_stage holds them)
   PoolVmmBuf vmm;
   void* raw = nullptr;
@@ -367,7 +368,7 @@ struct PagedWeightsState {
 };
 
 void hold_pageable_stage(flyx_bmodel* m, PagedWeightsState& st, size_t bytes);
-// decode_dense_ring.cpp: the bound decode plan's streamed dense objects and their ring's size (bind), and the ring held
+// decode_dense_ring.cpp: the objects the bound decode plan's ring carries and the ring's size (bind), and the ring held
 // (take_pageable_stage) or given back (release_pageable_stage; bytes 0).
 void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st);
 void hold_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st, size_t bytes);

@@ -2417,7 +2417,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // host_compute with exact cold FLOP deduction, activation handoff bytes, and measured KV index scan floor).
     if (req.speeds && req.speeds->valid()) {
       double step_sum = 0.0;
-      // Each step's serial time (its share of step_sum), for the copy lanes a streamed plan runs beside the steps.
+      // Each step's serial time (its share of step_sum), which the decode dense ring's copies run beside.
       std::vector<double> step_serial_ms(m.steps.size(), 0.0);
       const DenseRates dense_rates = DenseRates::of(*req.speeds);
       // Whether a step reads weights in place over the link (dense layers, the head): no ring copy advances beside it.
@@ -2523,7 +2523,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
               /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
           step_sum += std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
         }
-        // The same rate choose_dense_paths prices host_read with, so the legacy and dense solves compare alike.
+        // The same rate choose_dense_paths prices host_read with, so the solves with and without it compare alike.
         step_sum += double(dense_host_read_bytes) / dense_rates.mapped_bytes_per_ms;
         step_sum += req.speeds->price_host_read_ms(pcie_kv_pinned_bytes + pcie_kv_pageable_bytes);
         if (pcie_kv_pageable_bytes > 0) {
@@ -2539,7 +2539,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       // runs) runs its rounds through the step executor with no captured graph: each copy lands before the first step of
       // a run of its object's steps and shows where it outlasts what runs beside it (dense_offload.h
       // dense_ring_round_ms), and every step pays an eager launch.  CPU dense MLPs wait on the host too.  A plan with
-      // neither prices exactly as before.
+      // neither is priced at its steps' serial sum.
       std::unordered_map<int, double> ring_copy_ms;
       for (const ResourceObject& o : m.objects) {
         const uint64_t b = ring_carried_bytes(wp, o);

@@ -64,7 +64,7 @@ struct DeviceBuffer {
   }
 };
 
-// The round GEMV on `copies` copies of the weight in host pages, one after another, best of three: GB/s of weight bytes.
+// The round GEMV on `copies` copies of the weight in host pages, one after another, best of three: GB/s of weights.
 double measure(const Shape& s, const BackendOptions& o) {
   int device = 0, vmm_ok = 0;
   CK(cudaGetDevice(&device));

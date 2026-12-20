@@ -934,9 +934,9 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   // within it that leaves the most of the decode slots' bytes in place, of: the longest prefix of the stationary slots
   // kept with the rest packed above it (keep_prefix_pack_rest from floor); the shortest prefix moved, best fit with the
   // displaced objects into the gaps the rest leaves (the slide above, unbounded); every object packed again from floor
-  // (the dense repack).  The dense repack alone moved nearly every slot, which the pass and the decode layout after it
-  // then reloaded from host memory (GiB over PCIe); a long prompt on a full pool, whose displaced objects pass the
-  // ceiling by a few MiB, reached it.  A slide's layout is replaced only by one that leaves more in place.
+  // (the dense repack: it moves nearly every slot, which the pass and the decode layout after it then reload from host
+  // memory, GiB over PCIe).  A long prompt on a full pool, whose displaced objects pass the ceiling by a few MiB, gets
+  // here.  A slide's layout is replaced only by one that leaves more in place.
   if (eff_hard > 0 && (end_b > eff_hard || cascaded)) {
     std::vector<PoolSlotLayout> dense;
     dense.reserve(entries.size());

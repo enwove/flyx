@@ -162,8 +162,8 @@ millisecond is priced, the streamed ones of the group of equal layers at the cut
 copies beside a layer that is not streamed), plus the ring's room, what the least valuable residents of two slots save
 a round (two of the largest layer when anything streams, else two of the largest rest). A pinned budget too small for
 every overflow copy puts the rest in pageable memory, and a pageable dense copy is always streamed (no kernel reads
-pageable memory in place). A layout with nothing dense off the device, or `FLYX_DECODE_STREAM` off with no CPU path,
-is the earlier one bit for bit. Rounds of a plan whose ring carries anything run eagerly (no captured graph) and one
+pageable memory in place). With nothing dense off the device, or `FLYX_DECODE_STREAM` off and no CPU path, the
+layout is the solve's that reads every overflow weight in place. Rounds of a plan whose ring carries anything run eagerly (no captured graph) and one
 sequence at a time; the ring copies the object's own packed bytes, so the tokens are those of any other placement.
 
 The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no

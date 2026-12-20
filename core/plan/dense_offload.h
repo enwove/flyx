@@ -130,7 +130,8 @@ struct DenseChoiceRequest {
 
 struct DenseChoice {
   std::vector<DensePath> path;     // per DenseChoiceRequest::objects entry
-  double round_ms = 0.0;           // the priced round: base_serial_ms, the objects' serial costs, the ring's stalls and room
+  double round_ms = 0.0;           // the priced round: base_serial_ms, the objects' serial costs, the ring's stalls
+                                   // and room
   double host_read_round_ms = 0.0; // the same round with every object read in place (+inf where one is pageable)
   bool any_streamed = false;
   bool any_cpu = false;

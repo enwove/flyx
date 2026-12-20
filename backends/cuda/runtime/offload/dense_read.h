@@ -2,9 +2,8 @@
 // What reading a dense layer in place from host memory costs a round (the planner's host_read for dense weights,
 // flyx_plan_facts::host_read_measured): the model's own round GEMV, timed on host pages mapped into the device's range
 // the way the paged weights map theirs (cuMemCreate on the host, a handle a granule).  A coalesced stream over the same
-// pages (link_mapped) can read much faster than the GEMV's many rows at once do: an RTX 5060 Ti on Windows reads Muse
-// Glimmer's Q4_K layers in place at 13 GB/s and streams such pages at 20, which priced every overflow layer as read in
-// place where copying it ahead was faster.
+// pages (link_mapped) is no measure of it: the GEMV reads many rows at once, far slower on some machines, so at the
+// stream's rate a layer read in place would look cheaper than it runs.
 #pragma once
 
 #include <vector>
