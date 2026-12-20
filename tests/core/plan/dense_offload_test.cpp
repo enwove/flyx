@@ -5,11 +5,20 @@
 //     link beside a slow CPU keeps the GPU ahead at 1 row) and an intermediate crossover found by scanning R, never a
 //     row threshold;
 //   - Gate 4: an automatic choice runs a dense MLP on the CPU only with bit-exact evidence; a forced one with any CPU dot;
-//   - pageable copies are always streamed, and the lanes' round prices exactly the serial sum with no copy beside it;
+//   - pageable copies are always streamed, and the ring's round prices exactly the serial sum with no copy beside it;
+//   - the decode dense ring's two slots: a copy runs beside what runs from the start of the object before it, never
+//     beside an in-place read; every CPU layer's rest rides it, and a full layer streams between CPU layers only where
+//     its copy fits beside one;
+//   - the output head, read in place at the measured dense rate, outvalues on the device the layers whose MLPs the CPU
+//     runs (an 8 GB card's plain decode keeps it resident);
+//   - a prompt shorter than the first wide shape prefills on the decode layout, streaming in a pass wider than a round
+//     the dense layers the decode reads in place, and reading them in place in a pass of a round's rows; either gives
+//     up the layers its arena needs to leave the decode's slots in place;
 //   - UnifiedPlanner::solve_decode_layout on a 30B dense model (64 layers, 18 GB Q4_K-sized and 12 GB IQ3_XXS-sized):
 //     8 GB VRAM + 16 GB RAM (7 GB pinned) fits only by streaming pageable dense layers; 8 GB + 32 GB (13 GB pinned)
 //     streams over a fast H2D link and keeps reading in place where the link gives the copy no edge; a 16 GB card
-//     holding a 12 GB model keeps the legacy layout bit for bit; the same model and machine put dense MLPs on the CPU
+//     holding a 12 GB model keeps every layer on the device; a measured dense read below the link's mapped rate
+//     prices the in-place reads and streams; the same model and machine put dense MLPs on the CPU
 //     for 1-row rounds and stream them for 8-row verify rounds.
 #include <algorithm>
 #include <cmath>
@@ -24,7 +33,9 @@
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/dense_offload.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/manifest_objects.h"
 #include "core/plan/pageable_stage.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/unified_planner.h"
@@ -99,20 +110,24 @@ void test_prices_follow_formulas() {
     const double hr = std::max(double(o.bytes) / r.mapped_bytes_per_ms, double(R) * o.flops_per_row / gf);
     const uint64_t handoff = 2ull * uint64_t(R) * 5120ull * 4ull;
     const double cpu = sp.price_host_compute_ms(o.cpu.mlp_bytes, handoff, double(R) * o.cpu.mlp_flops_per_row) +
-                       std::max(double(o.bytes - o.cpu.mlp_bytes) / r.mapped_bytes_per_ms,
+                       std::max(double(o.bytes - o.cpu.mlp_bytes) / r.hbm_bytes_per_ms,
                                 double(R) * (o.flops_per_row - o.cpu.mlp_flops_per_row) / gf);
     check(near(p.gpu_ms, gpu), "T_gpu(R) = max(bytes / hbm, flops(R) / gpu_flops(R)) at R=" + std::to_string(R));
     check(near(p.host_read_ms, hr), "T_host_read(R) = max(bytes / host_read, T_gpu flops) at R=" + std::to_string(R));
-    check(near(p.cpu_ms, cpu), "T_cpu(R) = CPU roofline + handoff + the rest in place at R=" + std::to_string(R));
+    check(near(p.cpu_ms, cpu), "T_cpu(R) = CPU roofline + handoff + the rest from device memory at R=" +
+                                   std::to_string(R));
+    check(near(p.rest_dma_ms, double(o.bytes - o.cpu.mlp_bytes) / r.h2d_bytes_per_ms), "the rest's copy: rest / h2d");
     check(near(p.dma_ms, double(o.bytes) / r.h2d_bytes_per_ms) && p.stage_ms == 0.0,
-          "a pinned streamed object's lanes: bytes / h2d, no staging");
-    check(near(p.streamed_ms(), std::max(p.dma_ms, p.gpu_ms)), "T_streamed(R) = max(lanes, T_gpu(R))");
+          "a pinned streamed object's copy: bytes / h2d, no staging");
+    check(p.streamed_copy_ms() == p.dma_ms, "a pinned streamed object lands in the time of its DMA");
   }
   DenseOffloadObject pg = o;
   pg.pageable = true;
   const DensePathPrice pp = price_dense_paths(pg, 1, sp, r);
   check(pp.host_read_ms == kInf && pp.cpu_ms == kInf, "a pageable copy is never read in place nor by the CPU");
-  check(near(pp.stage_ms, double(o.bytes) / r.stage_bytes_per_ms), "a pageable copy's staging lane: bytes / stage");
+  check(near(pp.stage_ms, double(o.bytes) / r.stage_bytes_per_ms) &&
+            pp.streamed_copy_ms() == std::max(pp.dma_ms, pp.stage_ms),
+        "a pageable copy lands in the slower of its staging and its DMA");
   // CPU cost rises with R (FLOP ceiling), the link costs of reading in place and streaming do not until the GEMM
   // binds: the formulas alone make the crossover.
   double prev = 0.0;
@@ -123,19 +138,27 @@ void test_prices_follow_formulas() {
   }
 }
 
-void test_lanes_identity() {
-  DenseRoundLanes l;
-  l.serial_ms = {0.1, 0.30000000000000004, 1e-17, 2.5, 0.7};
+// The decode dense ring's round: with no copy the serial sum, bit for bit; a copy starts with the carried piece before
+// its own (the first with the round), runs beside what follows, and stalls its piece by what it outlasts them.
+void test_ring_round() {
+  std::vector<DenseRingPiece> plain;
+  for (double v : {0.1, 0.30000000000000004, 1e-17, 2.5, 0.7}) plain.push_back({v});
   double sum = 0.0;
-  for (double v : l.serial_ms) sum += v;
-  check(dense_round_ms(l) == sum, "no copy lane: the round is the serial sum, bit for bit");
-  check(dense_round_exposed_ms(l) == 0.0, "no copy lane: nothing exposed");
-  l.dma_ms = {0.0, 1.0, 0.0, 0.0, 0.0};
-  l.stage_ms = {0.5, 0.0, 0.0, 0.0, 0.0};
-  l.first_dma_ms = 0.25;
-  const double expect = 0.5 + 1.0 + 1e-17 + 2.5 + 0.7 + 0.25;
-  check(near(dense_round_ms(l), expect), "each step: max(serial, dma, stage), plus the first step's pulls");
-  check(near(dense_round_exposed_ms(l), dense_round_ms(l) - sum), "exposed = round - serial sum");
+  for (const DenseRingPiece& p : plain) sum += p.serial_ms;
+  check(dense_ring_round_ms(plain) == sum, "no copy: the round is the serial sum, bit for bit");
+  // 1 ms of other work, A (0.5 ms, landed by a 3 ms copy), 2 ms, B (0.25 ms, a 4 ms copy), 1 ms: A's copy runs
+  // beside the first 1 ms and stalls A by 2; B's starts with A and runs beside A and the 2 ms, stalling B by 1.5.
+  const std::vector<DenseRingPiece> two = {{1.0}, {0.5, 3.0}, {2.0}, {0.25, 4.0}, {1.0}};
+  check(near(dense_ring_round_ms(two), 1.0 + 2.0 + 0.5 + 2.0 + 1.5 + 0.25 + 1.0),
+        "a copy runs beside what runs from the start of the carried piece before it");
+  std::vector<DenseRingPiece> held = two;
+  held[2].holds_link = true;
+  check(near(dense_ring_round_ms(held), 1.0 + 2.0 + 0.5 + 2.0 + 3.5 + 0.25 + 1.0),
+        "no copy advances beside a piece reading in place over the link");
+  // Two slots: the third copy waits for the second piece to start, however long the first runs.
+  const std::vector<DenseRingPiece> chain = {{5.0, 1.0}, {0.5, 1.0}, {0.5, 4.0}};
+  check(near(dense_ring_round_ms(chain), 1.0 + 5.0 + 0.5 + 3.5 + 0.5),
+        "a copy starts as the carried piece before it does, not earlier");
 }
 
 DenseChoice choose_one(const HardwareSpeeds& sp, int R, int n = 8, bool bit_exact = true, bool streaming = true,
@@ -215,6 +238,82 @@ void test_gate4() {
   check(choose_dense_paths(req, fast_link).path[0] != DensePath::cpu, "forced: a layer with no CPU dot stays on the GPU");
 }
 
+// The round a choice prices: its objects' pieces in order (none of them with other work before it), then `tail`.
+double ring_round_of(const DenseChoice& c, const std::vector<DenseOffloadObject>& objects, const HardwareSpeeds& sp,
+                     double tail) {
+  const DenseRates r = DenseRates::of(sp);
+  std::vector<DenseRingPiece> pieces;
+  for (size_t i = 0; i < objects.size(); ++i) {
+    const DensePathPrice p = price_dense_paths(objects[i], 1, sp, r);
+    if (c.path[i] == DensePath::streamed) pieces.push_back({p.gpu_ms, p.streamed_copy_ms()});
+    else if (c.path[i] == DensePath::cpu) pieces.push_back({p.cpu_ms, p.rest_dma_ms});
+    else pieces.push_back({p.host_read_ms, -1.0, true});
+  }
+  pieces.push_back({tail});
+  return dense_ring_round_ms(pieces);
+}
+
+void test_cpu_rests_ride_the_ring() {
+  // A CPU wide enough for the MLPs beside a 25 GB/s link: a whole layer's copy (11.7 ms) outlasts a CPU layer's
+  // time, so nothing streams; every rest rides the ring, read from device memory rather than in place.
+  const HardwareSpeeds pcie4 = machine(25.0, 20.0, 60.0, 400.0);
+  DenseChoiceRequest req;
+  for (int i = 0; i < 8; ++i) req.objects.push_back(layer_object(i, i));
+  req.rows = 1;
+  req.base_serial_ms = 2.0;
+  req.streaming_allowed = true;
+  req.arena_cost_ms = 0.5;
+  req.rest_ring_cost_ms = 0.1;
+  req.allow_auto_cpu = true;
+  const DenseChoice c = choose_dense_paths(req, pcie4);
+  check(count_path(c, DensePath::cpu) == 8, "a copy outlasting a CPU layer: every MLP on the CPU, nothing streamed");
+  check(near(c.round_ms, ring_round_of(c, req.objects, pcie4, 2.0) + req.rest_ring_cost_ms),
+        "the round: the CPU layers with their rests' copies, the ring's room for the rests");
+  const DenseRates r = DenseRates::of(pcie4);
+  const DensePathPrice p = price_dense_paths(req.objects[0], 1, pcie4, r);
+  const double rest = double(req.objects[0].bytes - req.objects[0].cpu.mlp_bytes);
+  const double in_place = p.cpu_ms - rest / r.hbm_bytes_per_ms + rest / r.mapped_bytes_per_ms;
+  check(c.round_ms < req.base_serial_ms + 8.0 * in_place, "and beats reading every CPU layer's rest in place");
+
+  // A 50 GB/s link beside a narrower CPU: a layer's copy (5.9 ms) fits beside a CPU layer (6.6 ms), so every other
+  // layer streams between CPU layers, each copy beside a CPU layer.
+  const HardwareSpeeds pcie5 = machine(50.0, 40.0, 30.0, 400.0);
+  const DenseChoice alt = choose_dense_paths(req, pcie5);
+  bool alternates = count_path(alt, DensePath::streamed) == 4 && count_path(alt, DensePath::cpu) == 4;
+  for (size_t i = 1; i < alt.path.size(); ++i) alternates = alternates && alt.path[i] != alt.path[i - 1];
+  check(alternates, "a copy fitting beside a CPU layer: streamed and CPU layers alternate");
+  check(near(alt.round_ms, ring_round_of(alt, req.objects, pcie5, 2.0) + req.arena_cost_ms),
+        "the round: the ring's timeline and its room for a whole layer");
+  DenseChoiceRequest no_stream = req;
+  no_stream.streaming_allowed = false;
+  const DenseChoice cpu_only = choose_dense_paths(no_stream, pcie5);
+  DenseChoiceRequest all = req;
+  all.force_streamed = true;
+  const DenseChoice streamed = choose_dense_paths(all, pcie5);
+  check(count_path(cpu_only, DensePath::cpu) == 8 && count_path(streamed, DensePath::streamed) == 8 &&
+            alt.round_ms < cpu_only.round_ms && alt.round_ms < streamed.round_ms,
+        "alternating beats every layer on the CPU and every layer streamed");
+
+  // Forced onto the CPU beside a pageable layer: both rests ride, the larger one's too (the ring's slots are the
+  // largest of what they carry).
+  DenseChoiceRequest forced;
+  DenseOffloadObject big = layer_object(0, 0);
+  big.bytes = 2048 * kMiB;
+  DenseOffloadObject pg = layer_object(2, 2);
+  pg.pageable = true;
+  forced.objects = {big, layer_object(1, 1), pg};
+  forced.rows = 1;
+  forced.base_serial_ms = 2.0;
+  forced.streaming_allowed = true;
+  forced.arena_cost_ms = 0.5;
+  forced.force_cpu = true;
+  const DenseChoice f = choose_dense_paths(forced, pcie4);
+  check(f.path[0] == DensePath::cpu && f.path[1] == DensePath::cpu && f.path[2] == DensePath::streamed,
+        "forced: both MLPs on the CPU, the pageable layer streamed");
+  check(near(f.round_ms, ring_round_of(f, forced.objects, pcie4, 2.0) + forced.arena_cost_ms),
+        "both rests ride the ring beside the pageable layer's copy");
+}
+
 void test_pageable_and_streaming() {
   const HardwareSpeeds sp = machine(25.0, 20.0, 60.0, 60.0);
   DenseChoiceRequest req;
@@ -241,9 +340,10 @@ void test_pageable_and_streaming() {
   const DenseChoice keep = choose_dense_paths(pinned, even);
   check(count_path(keep, DensePath::host_read) == 4 && near(keep.round_ms, keep.host_read_round_ms),
         "an even link and a costly arena: read in place");
-  // A copy lane twice the in-place rate with base work to hide under: the streams win.
+  // A copy lane twice the in-place rate with other work between the layers to hide under: the streams win.
   const HardwareSpeeds fast_dma = machine(26.0, 13.0, 1.0, 1.0, false);
   pinned.base_serial_ms = 40.0;
+  for (DenseOffloadObject& o : pinned.objects) o.serial_before_ms = 10.0;
   pinned.arena_cost_ms = 0.5;
   const DenseChoice stream = choose_dense_paths(pinned, fast_dma);
   check(stream.any_streamed && stream.round_ms < stream.host_read_round_ms,
@@ -452,6 +552,53 @@ void test_decode_8g32g() {
         "8G + 32G, an even link: the read-in-place layout is kept, identical to the legacy one");
 }
 
+// The backend's measured dense read (a round's GEMV on host pages) below the generic mapped rate, as an RTX 5060 Ti
+// under Windows reads them (13 GB/s beside a 26 GB/s link): the chooser and the layout's own price both take it, so
+// overflow layers stream where the link alone would say no.
+void test_measured_dense_rate() {
+  HardwareSpeeds sp = machine(26.0, 26.0, 1.0, 1.0, false);
+  check(near(DenseRates::of(sp).mapped_bytes_per_ms, 26.0e6), "unmeasured: the mapped read prices dense layers");
+  sp.dense_host_read_bytes_per_ms = 13.0e6;
+  check(near(DenseRates::of(sp).mapped_bytes_per_ms, 13.0e6), "measured: the GEMV's rate prices dense layers");
+  // A measured in-place read holds the link for its whole read, twice a copy's time here: every layer streams.
+  DenseChoiceRequest req;
+  for (int i = 0; i < 8; ++i) req.objects.push_back(layer_object(i, i, false));
+  req.rows = 1;
+  req.base_serial_ms = 1.0;
+  req.streaming_allowed = true;
+  req.arena_held = true;
+  const DenseChoice c = choose_dense_paths(req, sp);
+  const double link_ms = 8.0 * double(280 * kMiB) / 26.0e6;
+  check(count_path(c, DensePath::streamed) == 8, "a slow in-place read holds the link: every layer streams");
+  check(c.round_ms >= link_ms * (1.0 - 1e-9) && c.round_ms < 0.6 * c.host_read_round_ms,
+        "the streamed round is the copies' link time, about half the in-place reads'");
+  // The decode layout: unmeasured, an even link reads the overflow layers in place; measured, they stream, and the
+  // layout that reads them in place is priced at the same rate (else it would look twice as fast as it runs).
+  DenseModel dm;
+  DenseRig even(dm, machine(26.0, 26.0, 40.0, 200.0, false));
+  even.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
+  even.req.state.decode_streamed_weights = true;
+  const UnifiedPlan e = even.solve();
+  check(e.ok && census(e).streamed == 0, "unmeasured even link: overflow layers are read in place");
+  HardwareSpeeds measured = machine(26.0, 26.0, 40.0, 200.0, false);
+  measured.dense_host_read_bytes_per_ms = 13.0e6;
+  DenseRig rig(dm, measured);
+  rig.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
+  const UnifiedPlan in_place = rig.solve();
+  rig.req.state.decode_streamed_weights = true;
+  const UnifiedPlan p = rig.solve();
+  check(in_place.ok && p.ok, "measured dense rate: both layouts solve: " + p.error);
+  if (!in_place.ok || !p.ok) return;
+  const Census ic = census(in_place), pc = census(p);
+  std::printf("measured dense rate 13 GB/s beside a 26 GB/s link: no streaming, %d read in place %.2f ms; streamed %d, "
+              "%d read in place, %.2f ms\n",
+              ic.host_read, in_place.exec_ms, pc.streamed, pc.host_read, p.exec_ms);
+  check(ic.host_read > 0 && in_place.exec_ms > e.exec_ms,
+        "measured: in-place reads are priced at the GEMV's rate");
+  check(pc.streamed > 0 && p.exec_ms < in_place.exec_ms, "measured: overflow layers stream, a faster round");
+  check_step_lists(p, "measured dense rate");
+}
+
 void test_decode_16g_identity() {
   DenseModel dm;
   dm.layer_bytes = 180 * kMiB;  // 12 GB-class
@@ -538,11 +685,16 @@ uint64_t largest_streamed_dense(const UnifiedPlan& p) {
 
 
 
-void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, uint64_t ram, const std::string& what) {
+// `mlp_bytes`: every layer's MLP, whose CPU objects' rests the ring carries beside the streamed layers.
+void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, uint64_t ram, const std::string& what,
+                      uint64_t mlp_bytes = 0) {
   check(p.ok, what + ": the layout solves: " + p.error);
   if (!p.ok) return;
   const Census c = census(p);
-  const uint64_t largest = largest_streamed_dense(p);
+  uint64_t largest = largest_streamed_dense(p);
+  for (const auto& o : p.manifest->objects)
+    if (o.kind == ObjectKind::dense_weights && p.walk_plan.compute_target[size_t(o.id)] == FLYX_RES_COMPUTE_CPU)
+      largest = std::max(largest, o.bytes - mlp_bytes);
   std::printf("%s: resident %d host_read %d streamed %d cpu %d pageable %d | arena %.0f MiB, ring 2 x %.0f MiB, held "
               "%.2f GiB (ring %.0f MiB of it), pinned peak %.2f GiB, %.2f ms a round\n",
               what.c_str(), c.resident, c.host_read, c.streamed, c.cpu, c.pageable,
@@ -556,13 +708,14 @@ void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, ui
   check(walk_device_need(p.walk_result) <= device && p.walk_result.held_peak_bytes == p.held_peak_bytes,
         what + ": the walk the engine admits a context with says the same device need");
   if (largest > 0) {
-    // The backend's ring: 2 slots of 256-byte strides of the largest streamed layer, one allocation in pool granules.
+    // The backend's ring: 2 slots of 256-byte strides of the largest streamed layer or CPU layer's rest, one
+    // allocation in pool granules.
     const uint64_t slots = 2 * ((largest + 255) / 256 * 256);
     check(p.decode_ring_bytes >= slots && p.decode_ring_bytes < slots + 2 * kMiB && p.held_peak_bytes >= p.decode_ring_bytes,
-          what + ": the decode dense ring's two slots of the largest streamed layer are in the device peak (" +
+          what + ": the decode dense ring's two slots of the largest object it carries are in the device peak (" +
               std::to_string(p.decode_ring_bytes >> 20) + " MiB)");
   } else {
-    check(p.decode_ring_bytes == 0, what + ": no streamed layer, no ring");
+    check(p.decode_ring_bytes == 0, what + ": no streamed layer nor CPU layer, no ring");
   }
   for (const auto& o : p.manifest->objects) {
     if (o.kind != ObjectKind::head_weights && o.kind != ObjectKind::embed_weights) continue;
@@ -600,7 +753,7 @@ void test_decode_30b_shape() {
         const std::string what = std::string("30B 52 x 280 MiB, ") + box.name + ", " + link.name + ", R=" +
                                  std::to_string(R);
         const UnifiedPlan p = rig.solve();
-        check_30b_layout(p, 7 * kGiB, box.pinned, box.ram, what);
+        check_30b_layout(p, 7 * kGiB, box.pinned, box.ram, what, mlp);
         if (p.ok && box.pinned < 10 * kGiB) check(census(p).pageable > 0, what + ": layers spill to pageable memory");
       }
     }
@@ -610,6 +763,96 @@ void test_decode_30b_shape() {
   q8.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
   q8.req.state.decode_streamed_weights = true;
   check_30b_layout(q8.solve(), 7 * kGiB, 13 * kGiB, 30 * kGiB, "30B 52 x 485 MiB (Q8_0), 8G + 32G");
+}
+
+// Muse Glimmer 1.5 30B Q4_K's shape on an RTX 5060 Ti 8 GB (26.1 GB/s DMA, 24.8 GB/s mapped, its GEMV reading dense
+// layers in place at 14.6 GB/s) beside a 20-core CPU reading Q4_K in place at 72 GB/s (1.76 TFLOP/s, bit exact):
+// plain decode's round reads the head in place at the GEMV's rate, and a layer the residency gives up runs its MLP on
+// the CPU, its rest in the ring (a whole layer's copy outlasts a CPU layer, so none streams).  The head's 936 MiB are
+// worth more on the device than the three layers they displace.
+void test_head_resident_beside_cpu_layers() {
+  DenseModel muse = shape30b(260 * kMiB);
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+  HardwareSpeeds sp = machine(26.1, 24.8, 72.0, 1760.0, /*bit_exact=*/true);
+  sp.dense_host_read_bytes_per_ms = 14.6e6;
+  DenseRig rig(muse, sp);
+  rig.budgets(uint64_t(4.6 * double(kGiB)), 14 * kGiB, 30 * kGiB);
+  rig.req.state.decode_streamed_weights = true;
+  rig.req.work.allow_host_compute = true;
+  for (int l = 0; l < muse.layers; ++l)
+    rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+  const UnifiedPlan p = rig.solve();
+  check_30b_layout(p, uint64_t(4.6 * double(kGiB)), 14 * kGiB, 30 * kGiB, "Muse-30B Q4_K 8GB plain decode", mlp_bytes);
+  if (!p.ok) return;
+  bool head_resident = false;
+  for (const auto& o : p.manifest->objects)
+    if (o.kind == ObjectKind::head_weights) head_resident = p.walk_plan.keep[size_t(o.id)] == Keep::resident;
+  check(head_resident, "the head read in place at the GEMV's rate is held on the device before CPU-run layers");
+  check(census(p).cpu > 0 && census(p).streamed == 0, "the layers it displaces run their MLPs on the CPU, none streams");
+}
+
+// A prompt shorter than the first wide shape prefills on the decode layout.  A pass wider than a round streams the
+// dense layers the decode reads in place (whose MLPs the CPU runs there): the GEMM would read them from host memory.  A
+// pass of a round's rows reads them in place, as the decode's GEMV does.  Either pass gives up, beside those, the dense
+// layers its arena needs to leave the decode's slots in place: the head at the bottom of the pool moves into theirs.
+void test_short_prompt_streams_cpu_layers() {
+  DenseModel muse = shape30b(260 * kMiB);
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+  HardwareSpeeds sp = machine(26.1, 24.8, 72.0, 1760.0, /*bit_exact=*/true);
+  sp.dense_host_read_bytes_per_ms = 14.6e6;
+  DenseRig rig(muse, sp);
+  rig.budgets(uint64_t(4.6 * double(kGiB)), 14 * kGiB, 30 * kGiB);
+  rig.req.state.decode_streamed_weights = true;
+  rig.req.work.allow_host_compute = true;
+  for (int l = 0; l < muse.layers; ++l)
+    rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+  const UnifiedPlan home = rig.solve();
+  check(home.ok, "Muse-30B Q4_K 8GB: the decode layout solves: " + home.error);
+  if (!home.ok) return;
+  const auto dense_keeps = [](const UnifiedPlan& p, Keep k) {
+    int n = 0;
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::dense_weights && p.walk_plan.keep[size_t(o.id)] == k) ++n;
+    return n;
+  };
+  const int home_in_place = dense_keeps(home, Keep::host_read);
+  check(home_in_place > 0, "the decode reads dense layers in place (the CPU runs their MLPs)");
+  PoolLayoutRequest lreq;
+  for (const auto& o : home.manifest->objects)
+    if (home.walk_plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && is_weight_object_kind(o.kind))
+      lreq.objects.push_back(o.id);
+  const PoolLayout home_pool = build_pool_layout(*home.manifest, lreq);
+  check(home_pool.valid && !home_pool.slots.empty(), "the decode layout has a pool: " + home_pool.error);
+  for (const int rows : {176, FLYX_MAX_ROWS}) {
+    PlanRequest pf = rig.req;
+    pf.work.rows = rows;
+    pf.work.pos_begin = 0;
+    pf.work.is_decode_round = false;
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.plan(pf);
+    const std::string what = std::to_string(rows) + "-row prompt on the decode layout";
+    check(p.ok && p.phase == 0 && p.manifest, what + ": a prefill plan: " + p.error);
+    if (!p.ok || !p.manifest) continue;
+    std::printf("%s: dense resident %d streamed %d host_read %d (decode: %d read in place), %.1f ms\n", what.c_str(),
+                dense_keeps(p, Keep::resident), dense_keeps(p, Keep::streamed), dense_keeps(p, Keep::host_read),
+                home_in_place, p.exec_ms);
+    if (rows > FLYX_MAX_ROWS)
+      check(dense_keeps(p, Keep::host_read) == 0 && dense_keeps(p, Keep::streamed) >= home_in_place,
+            what + ": the wide pass streams every dense layer the decode reads in place");
+    else
+      check(dense_keeps(p, Keep::host_read) >= home_in_place && dense_keeps(p, Keep::streamed) == 0,
+            what + ": a round's rows read them in place");
+    std::vector<uint8_t> kept(home.manifest->objects.size(), 0);
+    for (const auto& o : p.manifest->objects) {
+      if (p.walk_plan.keep[size_t(o.id)] != Keep::resident) continue;
+      for (const auto& h : home.manifest->objects)
+        if (object_key_of(h) == object_key_of(o)) kept[size_t(h.id)] = 1;
+    }
+    check(prefill_arena_keeps_slots(home_pool, kept, p.walk_result.stream_arena_bytes, home_pool.end_bytes),
+          what + ": its arena leaves the decode's other slots in place");
+  }
 }
 
 // A large-vocabulary dense model on a tight pinned budget: the embed and head (936 MiB each) and every dense layer
@@ -748,8 +991,10 @@ void test_decode_stream_all() {
 }
 
 // Muse-Glimmer-1.5-30B Q4_K shape (52 dense layers x 259.7 MiB, of which 224.3 MiB = 86.4% is pure Q4_K MLP)
-// on 8 GB and 16 GB VRAM cards at R=1 and R=16: verifies UnifiedPlanner selects mixed DensePath::cpu +
-// DensePath::streamed with interleaved layer assignment and strictly beats both pure host_read and pure streamed.
+// on 8 GB and 16 GB VRAM cards at R=1 and R=16.  The decode dense ring copies a layer beside the layer before it: over
+// PCIe 5.0 x16 a whole layer's copy fits beside a CPU layer, and overflow layers alternate between streamed and CPU;
+// over PCIe 4.0 x16 (as over an RTX 5060 Ti's PCIe 5.0 x8) it outlasts one, and every overflow MLP runs on the CPU,
+// its rest in the ring.  Either way the layout strictly beats both pure host_read and pure streaming.
 void test_muse_30b_mixed_cpu_streamed_overlap() {
   DenseModel muse = shape30b(uint64_t(259.7 * double(kMiB)));
   muse.mlp_num = 864;
@@ -769,7 +1014,7 @@ void test_muse_30b_mixed_cpu_streamed_overlap() {
     bool expect_mixed;
   };
   const Card cards[] = {
-      {"Muse-30B Q4_K 8GB+32GB (PCIe 4.0)", pcie4, 7 * kGiB, 14 * kGiB, 30 * kGiB, true},
+      {"Muse-30B Q4_K 8GB+32GB (PCIe 4.0)", pcie4, 7 * kGiB, 14 * kGiB, 30 * kGiB, false},
       {"Muse-30B Q4_K 16GB+32GB (PCIe 5.0)", pcie5, 11 * kGiB, 14 * kGiB, 30 * kGiB, true},
       {"Muse-30B Q4_K 16GB+32GB (PCIe 4.0)", pcie4, 11 * kGiB, 14 * kGiB, 30 * kGiB, false},
   };
@@ -795,14 +1040,16 @@ void test_muse_30b_mixed_cpu_streamed_overlap() {
     for (int l = 0; l < muse.layers; ++l)
       mix_rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
     const UnifiedPlan p_mix = mix_rig.solve();
-    check_30b_layout(p_mix, card.vram, card.pinned, card.ram, std::string(card.name) + " R=1 CPU+streamed");
+    check_30b_layout(p_mix, card.vram, card.pinned, card.ram, std::string(card.name) + " R=1 CPU+streamed", mlp_bytes);
     const Census cm = census(p_mix);
     std::printf("%s R=1: hybrid %.2f ms (res=%d cpu=%d streamed=%d) vs streamed-only %.2f ms vs host_read %.2f ms\n",
                 card.name, p_mix.exec_ms, cm.resident, cm.cpu, cm.streamed, p_st.exec_ms, p_hr.exec_ms);
     check(cm.cpu > 0, std::string(card.name) + " R=1 assigns overflow dense MLPs to CPU");
     check(p_mix.exec_ms < p_hr.exec_ms && p_mix.exec_ms < p_st.exec_ms,
           std::string(card.name) + " R=1 strictly beats both pure host_read and pure streamed");
-    if (card.expect_mixed) {
+    if (!card.expect_mixed) {
+      check(cm.streamed == 0, std::string(card.name) + " R=1 streams no layer beside the CPU layers");
+    } else {
       check(cm.streamed > 0, std::string(card.name) + " R=1 selects mixed DensePath::cpu + DensePath::streamed");
       // Verify Bresenham interleaving: transitions between CPU and streamed overflow layers >= 2 (not clumped!).
       int transitions = 0;
@@ -829,7 +1076,7 @@ void test_muse_30b_mixed_cpu_streamed_overlap() {
     r16_mix.req.work.round_width = 15;
     r16_mix.req.work.speculation = true;
     const UnifiedPlan p16_mix = r16_mix.solve();
-    check_30b_layout(p16_mix, card.vram, card.pinned, card.ram, std::string(card.name) + " R=16");
+    check_30b_layout(p16_mix, card.vram, card.pinned, card.ram, std::string(card.name) + " R=16", mlp_bytes);
     check(p16_mix.ok && p16_hr.ok && p16_mix.exec_ms <= p16_hr.exec_ms,
           std::string(card.name) + " R=16 beats or matches pure host_read");
   }
@@ -844,7 +1091,8 @@ void test_muse_30b_mixed_cpu_streamed_overlap() {
     for (int l = 0; l < muse.layers; ++l)
       tight.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
     const UnifiedPlan p_tight = tight.solve();
-    check_30b_layout(p_tight, 7 * kGiB, 7 * kGiB, 14 * kGiB, "Muse-30B Q4_K 8GB+16GB (7 GiB pinned) CPU+streamed");
+    check_30b_layout(p_tight, 7 * kGiB, 7 * kGiB, 14 * kGiB, "Muse-30B Q4_K 8GB+16GB (7 GiB pinned) CPU+streamed",
+                     mlp_bytes);
     const Census ct = census(p_tight);
     check(ct.cpu > 0 && ct.streamed > 0 && ct.pageable > 0,
           "8GB+16GB tight pinned mixes pinned CPU MLPs with pageable streamed layers");
@@ -853,12 +1101,16 @@ void test_muse_30b_mixed_cpu_streamed_overlap() {
 
 int main() {
   test_prices_follow_formulas();
-  test_lanes_identity();
+  test_ring_round();
   test_extreme_ratios_and_crossover();
   test_gate4();
   test_pageable_and_streaming();
+  test_cpu_rests_ride_the_ring();
+  test_head_resident_beside_cpu_layers();
+  test_short_prompt_streams_cpu_layers();
   test_decode_8g16g();
   test_decode_8g32g();
+  test_measured_dense_rate();
   test_decode_16g_identity();
   test_decode_rows_crossover();
   test_decode_stream_all();

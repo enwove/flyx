@@ -95,10 +95,23 @@ PoolLayout update_pool_layout(const interfaces::ResourceManifest& manifest, cons
 // slide into interior gaps inside [floor, ceiling_bytes) so prefill stays within the existing pool without a full
 // repack. When `hard_ceiling_bytes > 0` and the layout still exceeds it, the layout within it that leaves the most
 // decode bytes in place of: the longest prefix of the in-place weights kept with the rest packed above it from
-// `floor`; the shortest prefix of them moved into the gaps the rest leaves; a full dense pack from `floor`.
+// `floor`; the shortest prefix of them moved into the gaps the rest leaves; a full dense pack from `floor`.  A slide
+// that moved most of the in-place weights' bytes gives way to the first two where they leave more in place.
 PoolLayout build_prefill_resident_slots(const interfaces::ResourceManifest& manifest, const PoolLayoutRequest& request,
                                         uint64_t arena_bytes, const PoolLayout* decode_layout = nullptr,
                                         uint64_t ceiling_bytes = 0, uint64_t hard_ceiling_bytes = 0);
+
+// Whether a prefill arena of `arena_bytes` leaves in place every slot of `decode_layout` the prefill keeps resident
+// (`kept`, per decode object id) that it does not reach.  The kept slots the arena reaches, and any ending past
+// `ceiling_bytes` (the most the pass's pool may take; 0: no limit), take the lowest gap the other kept slots leave
+// (first fit in slot order, as build_prefill_resident_slots places them): from the arena up to the soft ceiling
+// PlanAllocator gives the layout, the decode layout's end raised by what the slots the prefill gives up above the
+// arena do not cover, and never below the arena plus every kept slot (an arena past the whole decode layout keeps
+// nothing in place, and moves nothing it need not).  Where they do not fit, the prefill layout moves kept slots too,
+// up to a repack from the arena that moves every one: the prefill and the decode after it then copy those weights
+// again.
+bool prefill_arena_keeps_slots(const PoolLayout& decode_layout, const std::vector<uint8_t>& kept, uint64_t arena_bytes,
+                               uint64_t ceiling_bytes = 0, uint64_t alignment = kPoolSlotAlignment);
 
 struct DualCopyBudget {
   uint64_t safe_free_pinned_bytes = 0;   // pinned host RAM free for host mirrors after every other pinned need

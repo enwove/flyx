@@ -2361,7 +2361,7 @@ int round_glu_inter() {
 }
 
 // Gate 4 GPU-vs-CPU verification for dense Q4_K SwiGLU MLP (1..FLYX_MAX_ROWS, stacked & separate gate/up,
-// with and without post_norm + out_scale): verifies CPU 16-row panel dense_cpu_mlp_run + GPU norm_add /
+// with and without post_norm + out_scale): verifies CPU dense_cpu_mlp_run (weights read in place) + GPU norm_add /
 // vision_residual_add matches BOTH fused GPU mlp_body (RoundGlu at wide I and swiglu_split at narrow I,
 // moe_situ=exact) AND unfused GPU mlp_body (fusion=0, moe_situ=exact) bit-for-bit (0 ULP).
 // The wide I is the GPU's (round_glu_inter): I = 4096's 128 groups fill an RTX 5070 Ti's 70 SMs but not an RTX 5090's
@@ -2428,10 +2428,10 @@ void test_dense_cpu_mlp_exact() {
     Scratch sc = scratch_in(sc_mem, sc_bytes, 16, sc_k, /*q8_parts=*/true, /*f32_rows=*/false, 0);
 
     DenseCpuMlpScratch cpu_sc;
-    const DenseCpuMlpLayer cpu_stacked =
-        repack_dense_cpu_mlp_layer(H, I, raw_gu.data(), nullptr, raw_down.data(), nullptr);
-    const DenseCpuMlpLayer cpu_sep =
-        repack_dense_cpu_mlp_layer(H, I, raw_gate.data(), raw_up.data(), raw_down.data(), nullptr);
+    const DenseCpuMlpLayer cpu_stacked = dense_cpu_mlp_layer(H, I, raw_gu.data(), nullptr, raw_down.data());
+    const DenseCpuMlpLayer cpu_sep = dense_cpu_mlp_layer(H, I, raw_gate.data(), raw_up.data(), raw_down.data());
+    const DenseCpuMlpLayer cpu_panels =
+        dense_cpu_mlp_layer(H, I, raw_gu.data(), nullptr, raw_down.data(), DenseCpuMlpLayout::panels);
 
     KernelOptions opt = *TL.opt;
     opt.moe_situ = kSituExact;
@@ -2440,7 +2440,7 @@ void test_dense_cpu_mlp_exact() {
     L.scratch = &sc;
 
     for (bool post : {false, true}) {
-      for (int R : {1, 4, 8, 16}) {
+      for (int R : {1, 4, 5, 8, 9, 16}) {  // 4 and 5: either side of kQ4KRowsSideBySide; 9: a second set of eight
         const size_t n = size_t(R) * size_t(H);
         std::vector<float> x_host(n);
         for (size_t i = 0; i < n; ++i) x_host[i] = float(x0[i]);
@@ -2482,10 +2482,12 @@ void test_dense_cpu_mlp_exact() {
         rmsnorm(d_x_cpu, H, d_norm_w, 0.f, 1e-6f, d_h, H, R, H, L.st);
         CK(cudaStreamSynchronize(L.st));
         const auto h_in = fetch(d_h, n);
-        std::vector<float> h_out_stacked(n, 0.f), h_out_sep(n, 0.f);
+        std::vector<float> h_out_stacked(n, 0.f), h_out_sep(n, 0.f), h_out_panels(n, 0.f);
         dense_cpu_mlp_run(cpu_stacked, h_in.data(), H, R, h_out_stacked.data(), H, cpu_sc, nullptr,
                           Q4KPanelIsa::auto_best);
         dense_cpu_mlp_run(cpu_sep, h_in.data(), H, R, h_out_sep.data(), H, cpu_sc, nullptr, Q4KPanelIsa::auto_best);
+        dense_cpu_mlp_run(cpu_panels, h_in.data(), H, R, h_out_panels.data(), H, cpu_sc, nullptr,
+                          Q4KPanelIsa::auto_best);
         CK(cudaMemcpyAsync(d_h, h_out_stacked.data(), n * sizeof(float), cudaMemcpyHostToDevice, L.st));
         if (post) norm_add(d_x_cpu, H, d_h, H, d_post_w, 0.f, 1e-6f, d_out_scale, R, H, L.st);
         else vision_residual_add(d_x_cpu, d_h, nullptr, R, H, L.st);
@@ -2497,9 +2499,10 @@ void test_dense_cpu_mlp_exact() {
         const bool eq_fused = std::memcmp(got_cpu.data(), got_fused.data(), n * sizeof(float)) == 0;
         const bool eq_unfused = std::memcmp(got_cpu.data(), got_unfused.data(), n * sizeof(float)) == 0;
         const bool eq_sep = std::memcmp(h_out_stacked.data(), h_out_sep.data(), n * sizeof(float)) == 0;
-        check(eq_fused && eq_unfused && eq_sep,
-              std::string("dense CPU Q4_K MLP 0-ULP vs GPU mlp_block (I=") + std::to_string(I) + ", R=" +
-                  std::to_string(R) + (post ? ", post_norm+scale)" : ", plain residual)"));
+        const bool eq_panels = std::memcmp(h_out_stacked.data(), h_out_panels.data(), n * sizeof(float)) == 0;
+        check(eq_fused && eq_unfused && eq_sep && eq_panels,
+              std::string("dense CPU Q4_K MLP, read in place and from panels, 0-ULP vs GPU mlp_block (I=") +
+                  std::to_string(I) + ", R=" + std::to_string(R) + (post ? ", post_norm+scale)" : ", plain residual)"));
       }
     }
 

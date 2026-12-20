@@ -489,11 +489,11 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     st.dense_cpu_mlp->release_all();
   }
   if (m->verbose && any_cpu_dense_decode && st.dense_cpu_mlp) {
-    std::fprintf(stderr,
-                 "flyx-cuda: dense CPU Q4_K MLP active: %d layers, %d workers (%s), %.1f MiB repacked panels\n",
-                 cpu_dense_layers, st.dense_cpu_mlp->worker_threads(),
-                 q4k_panel_isa_name(st.dense_cpu_mlp->isa()),
-                 double(st.dense_cpu_mlp->repacked_bytes()) / double(1 << 20));
+    char weights[48] = "weights read in place";
+    if (const size_t repacked = st.dense_cpu_mlp->repacked_bytes())
+      std::snprintf(weights, sizeof(weights), "%.1f MiB repacked panels", double(repacked) / double(1 << 20));
+    std::fprintf(stderr, "flyx-cuda: dense CPU Q4_K MLP active: %d layers, %d workers (%s), %s\n", cpu_dense_layers,
+                 st.dense_cpu_mlp->worker_threads(), q4k_panel_isa_name(st.dense_cpu_mlp->isa()), weights);
   }
 
   // 2. Populate resident expert_group objects and update every MoeBlock sharing this physical layer.  Workers for

@@ -818,10 +818,20 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   std::sort(placed.begin(), placed.end(),
             [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
   uint64_t end_b = placed.empty() ? 0 : (placed.back().offset + placed.back().bytes);
+  // The bytes of `slots` that sit where the decode layout has them.
+  auto stayed = [&](const std::vector<PoolSlotLayout>& slots) {
+    uint64_t b = 0;
+    for (const PoolSlotLayout& sl : slots)
+      if (const PoolSlotLayout* d = have_decode ? decode_slot[size_t(sl.object_id)] : nullptr;
+          d && d->offset == sl.offset && d->bytes == sl.bytes)
+        b += sl.bytes;
+    return b;
+  };
 
   // If appending a large displaced object (e.g., head on a short prompt) overflowed `ceiling_bytes`, slide the
   // minimum lowest stationary prefix above `floor` into interior holes inside [floor, ceiling) via largest-first
   // best-fit, stepping up slightly within `eff_hard` if a sub-slot fragmentation sliver blocks an exact fit.
+  bool slid = false;
   if (ceiling_bytes > 0 && end_b > ceiling_bytes) {
     // The slide keeps a suffix of `stationary`.  When stationary slots are ascending and disjoint (a valid decode
     // layout's are), the gaps a suffix leaves in [floor, ceil) are [floor, its first offset) and the gaps every
@@ -904,18 +914,30 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
       if (try_slide_under(cand, &fitted)) {
         placed = std::move(fitted);
         end_b = placed.empty() ? 0 : (placed.back().offset + placed.back().bytes);
+        slid = true;
         break;
       }
     }
   }
+  // The slide's prefix grows by each large slot it moves, so where the stationary slots are as large as what they make
+  // room for (a dense model's layers above the head an arena displaces) it moves every one of them to stay under the
+  // soft ceiling, where a layout within the hard ceiling moves one of them, or none.  A slide that moved most of the
+  // stationary bytes is weighed against the layouts within the hard ceiling below.
+  bool cascaded = false;
+  if (slid) {
+    uint64_t stationary_bytes = 0;
+    for (const PoolSlotLayout& s : stationary) stationary_bytes += s.bytes;
+    cascaded = stayed(placed) < stationary_bytes / 2;
+  }
 
-  // Only where the layout still passes the hard VRAM ceiling, the layout within it that leaves the most of the decode
-  // slots' bytes in place, of: the longest prefix of the stationary slots kept with the rest packed above it
-  // (keep_prefix_pack_rest from floor); the shortest prefix moved, best fit with the displaced objects into the gaps the
-  // rest leaves (the slide above, unbounded); every object packed again from floor (the dense repack).  The dense repack
-  // alone moved nearly every slot, which the pass and the decode layout after it then reloaded from host memory (GiB
-  // over PCIe); a long prompt on a full pool, whose displaced objects pass the ceiling by a few MiB, reached it.
-  if (eff_hard > 0 && end_b > eff_hard) {
+  // Where the layout still passes the hard VRAM ceiling, or the slide moved most of the stationary slots, the layout
+  // within it that leaves the most of the decode slots' bytes in place, of: the longest prefix of the stationary slots
+  // kept with the rest packed above it (keep_prefix_pack_rest from floor); the shortest prefix moved, best fit with the
+  // displaced objects into the gaps the rest leaves (the slide above, unbounded); every object packed again from floor
+  // (the dense repack: it moves nearly every slot, which the pass and the decode layout after it then reload from host
+  // memory, GiB over PCIe).  A long prompt on a full pool, whose displaced objects pass the ceiling by a few MiB, gets
+  // here.  A slide's layout is replaced only by one that leaves more in place.
+  if (eff_hard > 0 && (end_b > eff_hard || cascaded)) {
     std::vector<PoolSlotLayout> dense;
     dense.reserve(entries.size());
     uint64_t cursor = floor;
@@ -926,14 +948,6 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
       dense.push_back({e.id, off, bytes, false});
       cursor = off + bytes;
     }
-    auto stayed = [&](const std::vector<PoolSlotLayout>& slots) {
-      uint64_t b = 0;
-      for (const PoolSlotLayout& sl : slots)
-        if (const PoolSlotLayout* d = have_decode ? decode_slot[size_t(sl.object_id)] : nullptr;
-            d && d->offset == sl.offset && d->bytes == sl.bytes)
-          b += sl.bytes;
-      return b;
-    };
     // Both prefix lengths are binary searched over [0, stationary]; only a length tried that fit is taken.  Stationary
     // slots that overlap (a decode layout that is not valid) keep the dense repack alone.
     bool disjoint = true;
@@ -989,7 +1003,9 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
         best_stayed = b;
       }
     }
-    if (best && (cursor >= end_b || best_stayed >= stayed(dense))) {
+    const bool take_best = end_b <= eff_hard ? best && best_stayed > stayed(placed)
+                                             : best && (cursor >= end_b || best_stayed >= stayed(dense));
+    if (take_best) {
       // A slot where the decode layout has it keeps that slot's dual_copy, as a stationary slot does.
       for (PoolSlotLayout& sl : *best)
         if (const PoolSlotLayout* d = have_decode ? decode_slot[size_t(sl.object_id)] : nullptr;
@@ -997,7 +1013,7 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
           sl.dual_copy = d->dual_copy;
       placed = std::move(*best);
       end_b = placed.empty() ? 0 : (placed.back().offset + placed.back().bytes);
-    } else if (cursor < end_b) {
+    } else if (end_b > eff_hard && cursor < end_b) {
       placed = std::move(dense);
       end_b = cursor;
     }
@@ -1006,6 +1022,56 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   out.slots = std::move(placed);
   out.end_bytes = end_b;
   return out;
+}
+
+bool prefill_arena_keeps_slots(const PoolLayout& decode_layout, const std::vector<uint8_t>& kept, uint64_t arena_bytes,
+                               uint64_t ceiling_bytes, uint64_t alignment) {
+  const auto keeps = [&](const PoolSlotLayout& s) {
+    return s.object_id >= 0 && size_t(s.object_id) < kept.size() && kept[size_t(s.object_id)] != 0;
+  };
+  const uint64_t floor = align_up(arena_bytes, alignment);
+  const auto past_ceiling = [&](const PoolSlotLayout& s) {
+    return ceiling_bytes && s.offset + s.bytes > ceiling_bytes;
+  };
+  uint64_t kept_bytes = 0, reached_bytes = 0, freed_bytes = 0;
+  for (const PoolSlotLayout& s : decode_layout.slots) {
+    if (s.bytes == 0) continue;
+    if (keeps(s)) kept_bytes += align_up(s.bytes, alignment);
+    if (keeps(s) && (s.offset < floor || past_ceiling(s)))
+      reached_bytes += align_up(s.bytes, alignment);
+    else if (!keeps(s) && s.offset >= floor)
+      freed_bytes += align_up(s.bytes, alignment);
+  }
+  // PlanAllocator's soft ceiling: the decode layout's end, raised by what the slots given up above the arena do not
+  // cover, and never below the compact layout's end (the arena, then every kept slot).
+  uint64_t top = std::max(decode_layout.end_bytes, align_up(floor + kept_bytes, alignment));
+  if (reached_bytes > freed_bytes) top = std::max(top, decode_layout.end_bytes + (reached_bytes - freed_bytes));
+  if (ceiling_bytes) top = std::min(top, ceiling_bytes);
+
+  std::vector<std::pair<uint64_t, uint64_t>> gaps;  // [lo, hi): what the kept slots past the arena leave free
+  std::vector<uint64_t> reached;                    // the kept slots to place again, in slot order
+  uint64_t cursor = floor;
+  for (const PoolSlotLayout& s : decode_layout.slots) {
+    if (!keeps(s) || s.bytes == 0) continue;
+    if (s.offset < floor || past_ceiling(s)) {
+      reached.push_back(s.bytes);
+      continue;
+    }
+    if (s.offset > cursor) gaps.push_back({cursor, s.offset});
+    cursor = std::max(cursor, align_up(s.offset + s.bytes, alignment));
+  }
+  if (top > cursor) gaps.push_back({cursor, top});
+  for (const uint64_t bytes : reached) {
+    bool placed = false;
+    for (auto& [lo, hi] : gaps) {
+      if (hi - lo < bytes) continue;
+      lo = std::min(hi, align_up(lo + bytes, alignment));
+      placed = true;
+      break;
+    }
+    if (!placed) return false;
+  }
+  return true;
 }
 
 void tag_dual_copy(PoolLayout& layout, uint64_t boundary) {

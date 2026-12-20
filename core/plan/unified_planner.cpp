@@ -3,6 +3,7 @@
 #include "core/plan/decode_round_cost.h"
 #include "core/plan/host_tier_allocator.h"
 #include "core/plan/manifest_objects.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/prefill_equations.h"
 #include "core/plan/prefill_pricing.h"
 #include "core/plan/steady_knapsack_dp.h"
@@ -1358,6 +1359,17 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                                       1.0);
         const double v_hbm = std::max(dp_sp.gpu_hbm_bytes_per_ms, 1.0);
         const double per_byte_save = std::max(0.0, 1.0 / v_map - 1.0 / v_hbm);
+        // The output head has no overflow path but its read in place, which a round's GEMV reads at the backend's
+        // measured dense rate where it gave one (the rate the round's pricing charges it at): what a byte of it held
+        // saves, against what the tree prices a read in place at (the generic mapped read; 1 where nothing measured).
+        const double head_gemv_save =
+            dp_sp.dense_host_read_bytes_per_ms > 0.0
+                ? std::max(0.0, 1.0 / dp_sp.dense_host_read_bytes_per_ms - 1.0 / v_hbm)
+                : -1.0;
+        const double tree_map_save = 1.0 / std::max(dp_sp.mapped_read_bytes_per_ms(), 1.0) - 1.0 / v_hbm;
+        const double head_read_scale =
+            head_gemv_save >= 0.0 && tree_map_save > 0.0 ? head_gemv_save / tree_map_save : 1.0;
+        const double head_per_byte_save = head_gemv_save >= 0.0 ? head_gemv_save : per_byte_save;
 
         struct PromotedItem {
           int obj_id = -1;
@@ -1456,7 +1468,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           for (int id : dense_ids)
             step.step_read_bytes[size_t(id)] =
                 double(std::max(1, phys_visit_count[m.objects[size_t(id)].owner.index])) * double(m.objects[size_t(id)].bytes);
-          for (int id : head_ids) step.step_read_bytes[size_t(id)] = spec_reads * double(m.objects[size_t(id)].bytes);
+          for (int id : head_ids)
+            step.step_read_bytes[size_t(id)] = spec_reads * head_read_scale * double(m.objects[size_t(id)].bytes);
           for (int id : drafter_ids) step.step_read_bytes[size_t(id)] = drafter_read_bytes(id);
           for (int id : embed_ids) step.step_read_bytes[size_t(id)] = double(embed_read_bytes(id));
           // Placement is free, as the knapsack's: retention is priced once, by the expert bonus (a previous decode
@@ -1516,7 +1529,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           for (int id : head_ids) {
             if (wp.keep[size_t(id)] == Keep::resident) continue;
             const ResourceObject& o = m.objects[size_t(id)];
-            const double gain = spec_reads * double(o.bytes) * per_byte_save;
+            const double gain = spec_reads * double(o.bytes) * head_per_byte_save;
             dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
           }
           // 3. Drafter weights (P11: competes dynamically against experts & KV! Dense parts read whole; sparse lookup
@@ -1915,17 +1928,25 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // arena takes device room: the residency gives up its least valuable weights (a dense one is streamed in turn, an
     // expert group read in place) until the exact walk fits again.
     std::unordered_map<int, DenseOffloadObject> dense_cpu_objects;  // the overflow objects whose MLP the CPU runs
-    // The decode dense ring (backends/cuda/runtime/paged/decode_dense_ring.cpp) holds a streamed dense layer in one
-    // of two device slots (256-byte strides of the largest, one allocation in the device pool's granules).  A decode
-    // plan streams no other class and keeps its workspace out of the arena, so phase 1 maps no arena: the ring takes
-    // the walk's arena share of the held peak (ceil_g(arena + packed residents) - ceil_g(packed residents), counted
-    // here as the arena less a granule: never more than the walk held for it).
+    // The decode dense ring (backends/cuda/runtime/paged/decode_dense_ring.cpp) holds a streamed dense layer, or the
+    // rest of a layer whose MLP the CPU runs, in one of two device slots (256-byte strides of the largest it carries,
+    // one allocation in the device pool's granules).  A decode plan streams no other class and keeps its workspace
+    // out of the arena, so phase 1 maps no arena: the ring takes the walk's arena share of the held peak
+    // (ceil_g(arena + packed residents) - ceil_g(packed residents), counted here as the arena less a granule: never
+    // more than the walk held for it).
     const uint64_t ring_granule = std::max<uint64_t>(wopt.held_granule_bytes, 1);
+    // What the ring carries of an object: a streamed dense object whole, the rest of one whose MLP the CPU runs.
+    const auto ring_carried_bytes = [&](const WalkPlan& p, const ResourceObject& o) -> uint64_t {
+      if (o.kind != ObjectKind::dense_weights) return 0;
+      const size_t id = size_t(o.id);
+      if (p.keep[id] == Keep::streamed) return o.bytes;
+      if (p.keep[id] != Keep::host_read || p.compute_target[id] != FLYX_RES_COMPUTE_CPU) return 0;
+      const auto it = dense_cpu_objects.find(o.id);
+      return it == dense_cpu_objects.end() ? 0 : o.bytes - it->second.cpu.mlp_bytes;
+    };
     const auto decode_ring_bytes_of = [&](const WalkPlan& p) -> uint64_t {
       uint64_t largest = 0;
-      for (const ResourceObject& o : m.objects)
-        if (o.kind == ObjectKind::dense_weights && p.keep[size_t(o.id)] == Keep::streamed)
-          largest = std::max(largest, o.bytes);
+      for (const ResourceObject& o : m.objects) largest = std::max(largest, ring_carried_bytes(p, o));
       if (largest == 0) return 0;
       const uint64_t slots = 2 * ((largest + 255) / 256 * 256);
       return (slots + ring_granule - 1) / ring_granule * ring_granule;
@@ -1949,8 +1970,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       dc.force_streamed = stream_all;
       const HardwareSpeeds& sp = *req.speeds;
       const DenseRates rates = DenseRates::of(sp);
-      for (const ResourceObject& o : m.objects) {
-        if (!dense_overflow(o)) continue;
+      const auto dense_object_of = [&](const ResourceObject& o) {
         const size_t id = size_t(o.id);
         DenseOffloadObject d;
         d.id = o.id;
@@ -1961,29 +1981,65 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         if (o.kind == ObjectKind::dense_weights && o.owner.kind == OwnerKind::layer)
           for (const DenseCpuFit& f : req.dense_cpu_fits)
             if (f.physical_layer == o.owner.index) d.cpu = f;
+        return d;
+      };
+      for (const ResourceObject& o : m.objects) {
+        if (!dense_overflow(o)) continue;
         ids.push_back(o.id);
-        dc.objects.push_back(d);
+        dc.objects.push_back(dense_object_of(o));
       }
       if (!ids.empty()) {
-        // The serial lane without the objects' own terms: every step's priced GPU work, less theirs.
-        double base = 0.0;
-        for (size_t st = 0; st < m.steps.size(); ++st) base += sp.price_step_compute_ms(data.step_work[st], dec_rows);
+        // The round's serial time without the objects' own terms: every step's priced GPU work, less theirs.  What
+        // lies between one object and the next (resident weights' steps, what the first's steps run besides its
+        // weights) runs beside the ring's copies.
+        std::unordered_map<int, size_t> index_of;
+        for (size_t i = 0; i < ids.size(); ++i) index_of.emplace(ids[i], i);
+        double base = 0.0, since = 0.0;
+        size_t run = ids.size();
+        for (size_t st = 0; st < m.steps.size(); ++st) {
+          size_t at = ids.size();
+          for (const auto& u : m.steps[st].uses) {
+            const auto it = index_of.find(u.object);
+            if (it != index_of.end()) {
+              at = it->second;
+              break;
+            }
+          }
+          if (at < ids.size() && at != run) {
+            DenseOffloadObject& d = dc.objects[at];
+            d.serial_before_ms += std::max(0.0, since);
+            since = -price_dense_paths(d, dec_rows, sp, rates).gpu_ms / double(d.visits);
+            run = at;
+          }
+          const double ms = sp.price_step_compute_ms(data.step_work[st], dec_rows);
+          base += ms;
+          since += ms;
+        }
         for (const DenseOffloadObject& d : dc.objects) base -= price_dense_paths(d, dec_rows, sp, rates).gpu_ms;
         dc.base_serial_ms = std::max(0.0, base);
-        // The arena holds the pulls in flight: pull_ahead + 1 visits of the largest object (one stage being read, the
-        // next landing).  Its room is what the least valuable residents of that many bytes save a round.
-        uint64_t largest = 0;
-        for (const DenseOffloadObject& d : dc.objects) largest = std::max(largest, d.bytes);
-        uint64_t arena_need = largest * uint64_t(std::max(wp.pull_ahead, 1) + 1);
+        // The ring's two slots, of the largest object or of the largest rest of an object the CPU may run the MLP of:
+        // their room is what the least valuable residents of that many bytes save a round.
         std::vector<std::pair<int, double>> by_value = resident_density;
         std::stable_sort(by_value.begin(), by_value.end(),
                          [](const auto& a, const auto& b) { return a.second < b.second; });
-        for (const auto& [rid, dens] : by_value) {
-          if (arena_need == 0) break;
-          const uint64_t b = std::min<uint64_t>(arena_need, m.objects[size_t(rid)].bytes);
-          dc.arena_cost_ms += std::max(0.0, dens) * double(b);
-          arena_need -= b;
+        const auto room_cost_ms = [&](uint64_t need) {
+          double cost = 0.0;
+          for (const auto& [rid, dens] : by_value) {
+            if (need == 0) break;
+            const uint64_t b = std::min<uint64_t>(need, m.objects[size_t(rid)].bytes);
+            cost += std::max(0.0, dens) * double(b);
+            need -= b;
+          }
+          return cost;
+        };
+        uint64_t largest = 0, largest_rest = 0;
+        for (const DenseOffloadObject& d : dc.objects) {
+          largest = std::max(largest, d.bytes);
+          if (dense_cpu_allowed(d, sp, dc.allow_auto_cpu, dc.force_cpu))
+            largest_rest = std::max(largest_rest, d.bytes - d.cpu.mlp_bytes);
         }
+        dc.arena_cost_ms = room_cost_ms(2 * largest);
+        dc.rest_ring_cost_ms = room_cost_ms(2 * largest_rest);
         cand.dense = choose_dense_paths(dc, sp);
         if (!std::isfinite(cand.dense.round_ms)) {
           cand.plan.error = "UnifiedPlanner::solve_decode_layout: dense weights spill to pageable memory, which only a "
@@ -2013,8 +2069,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           *out = walk(m, wp, wopt);
           return out->valid && (home_b.device_bytes == 0 || ring_device_need(wp, *out) <= home_b.device_bytes);
         };
-        if (cand.dense.any_streamed) {
-          // The arena's room: give up residents, least valuable first, until the ring fits.
+        if (cand.dense.any_streamed || cand.dense.any_cpu) {
+          // The ring's room: give up residents, least valuable first, until the ring fits.  A dense layer given up runs
+          // its MLP on the CPU where the choice runs MLPs there and its own may run (its rest rides the ring they need
+          // already), else it streams.
           std::vector<std::pair<int, double>> order = resident_density;
           std::stable_sort(order.begin(), order.end(),
                            [](const auto& a, const auto& b) { return a.second < b.second; });
@@ -2022,26 +2080,37 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           WalkResult fit;
           while (!ring_fit(&fit)) {
             if (!fit.valid || next >= order.size()) {
-              cand.plan.error = std::string("UnifiedPlanner::solve_decode_layout: streamed dense weights' arena does "
-                                            "not fit the device budget") + (fit.error ? std::string(": ") + fit.error : "");
+              cand.plan.error = std::string("UnifiedPlanner::solve_decode_layout: the decode dense ring does not fit "
+                                            "the device budget") + (fit.error ? std::string(": ") + fit.error : "");
               return cand;
             }
             const size_t rid = size_t(order[next++].first);
             if (wp.keep[rid] != Keep::resident) continue;
             const ResourceObject& ro = m.objects[rid];
-            if (is_dense_class(ro.kind)) {
-              wp.keep[rid] = Keep::streamed;
-              locs[rid] = ObjectLocation::streamed;
-            } else {
-              wp.keep[rid] = Keep::host_read;
-              locs[rid] = ObjectLocation::host_read;
-            }
-            wp.compute_target[rid] = uint8_t(is_dense_class(ro.kind) ? FLYX_RES_COMPUTE_GPU
-                                                                      : FLYX_RES_COMPUTE_GPU_HOST_READ);
+            // The drafter's weights stay: a single-copy load holds them on the device alone (nothing to stream or
+            // read in place), and every draft step reads them.
+            if (ro.kind == ObjectKind::drafter_weights || req.state.session_resident_keys.count(object_key_of(ro)) != 0)
+              continue;
             // Pinned while the pinned budget had room for every overflow copy, else pageable beside the spilled ones.
             const bool pg = spilled_dense && is_dense_class(ro.kind);
             wp.host_pageable[rid] = pg ? 1 : 0;
             wp.host_tier[rid] = int8_t(pg ? FLYX_RES_HOST_PAGEABLE : FLYX_RES_HOST_PINNED);
+            const DenseOffloadObject d = dense_object_of(ro);
+            if (is_dense_class(ro.kind) && !pg && cand.dense.any_cpu &&
+                dense_cpu_allowed(d, sp, dc.allow_auto_cpu, dc.force_cpu)) {
+              wp.keep[rid] = Keep::host_read;
+              locs[rid] = ObjectLocation::host_compute;
+              wp.compute_target[rid] = FLYX_RES_COMPUTE_CPU;
+              dense_cpu_objects[ro.id] = d;
+            } else if (is_dense_class(ro.kind)) {
+              wp.keep[rid] = Keep::streamed;
+              locs[rid] = ObjectLocation::streamed;
+              wp.compute_target[rid] = FLYX_RES_COMPUTE_GPU;
+            } else {
+              wp.keep[rid] = Keep::host_read;
+              locs[rid] = ObjectLocation::host_read;
+              wp.compute_target[rid] = FLYX_RES_COMPUTE_GPU_HOST_READ;
+            }
           }
         }
         if (req.state.decode_streamed_weights && home_b.pinned_bytes > 0) {
@@ -2337,8 +2406,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         wr.held_peak_bytes = cand.plan.held_peak_bytes;
         if (!unlimited_vram && cand.plan.held_peak_bytes > home_b.device_bytes) {
           cand.plan.ok = false;
-          cand.plan.error = "UnifiedPlanner::solve_decode_layout: the decode dense ring (2 x the largest streamed "
-                            "dense layer) does not fit the device budget beside the layout";
+          cand.plan.error = "UnifiedPlanner::solve_decode_layout: the decode dense ring (2 x the largest dense layer "
+                            "or rest it carries) does not fit the device budget beside the layout";
           return cand;
         }
       }
@@ -2348,15 +2417,18 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // host_compute with exact cold FLOP deduction, activation handoff bytes, and measured KV index scan floor).
     if (req.speeds && req.speeds->valid()) {
       double step_sum = 0.0;
-      // Each step's serial time (its share of step_sum), for the copy lanes a streamed plan runs beside the steps.
+      // Each step's serial time (its share of step_sum), which the decode dense ring's copies run beside.
       std::vector<double> step_serial_ms(m.steps.size(), 0.0);
       const DenseRates dense_rates = DenseRates::of(*req.speeds);
+      // Whether a step reads weights in place over the link (dense layers, the head): no ring copy advances beside it.
+      std::vector<uint8_t> step_holds_link(m.steps.size(), 0);
       for (size_t s = 0; s < m.steps.size(); ++s) {
         const double step_before = step_sum;
         StepWorkEstimate w = data.step_work[s];
         std::vector<int> step_cpu_dense;
         uint64_t cpu_cold_bytes = 0;
         uint64_t pcie_weight_bytes = 0;
+        uint64_t dense_host_read_bytes = 0;  // dense layers and the head read in place: the round GEMV's own rate
         uint64_t pcie_kv_pinned_bytes = 0;
         uint64_t pcie_kv_pageable_bytes = 0;
         bool step_has_pageable_kv = false;
@@ -2413,18 +2485,22 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const double hit = 1.0 - std::pow(1.0 - std::clamp(obj_sh, 0.0, 1.0), routes);
             const double copy_ms = req.speeds->pcie_transfer_ms(obj.bytes, /*host_to_device=*/true, /*pinned=*/false);
             step_sum += hit * (copy_ms + kExpertPageableLaunchMs);
+          } else if (req.speeds->dense_host_read_bytes_per_ms > 0.0 &&
+                     (kind == ObjectKind::dense_weights || kind == ObjectKind::head_weights)) {
+            dense_host_read_bytes += b;
           } else {
             pcie_weight_bytes += b;
           }
         }
         for (int id : step_cpu_dense) {
-          // One visit of T_cpu(R): the MLP on the CPU, the rest read in place; its bytes and FLOPs leave the GPU's.
+          // One visit of T_cpu(R): the MLP on the CPU, the rest from the ring; its bytes and FLOPs leave the GPU's.
           const DenseOffloadObject& d = dense_cpu_objects.at(id);
           step_sum += price_dense_paths(d, dec_rows, *req.speeds, dense_rates).cpu_ms / double(std::max(d.visits, 1));
           w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(d.bytes));
           w.compute_flops = std::max(w.attn_flops, w.compute_flops - double(dec_rows) * d.flops_per_row);
         }
-        w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(cpu_cold_bytes + pcie_weight_bytes));
+        w.weight_read_bytes =
+            std::max(0.0, w.weight_read_bytes - double(cpu_cold_bytes + pcie_weight_bytes + dense_host_read_bytes));
         w.kv_read_bytes = std::max(0.0, w.kv_read_bytes - double(pcie_kv_pinned_bytes + pcie_kv_pageable_bytes));
         if (cpu_cold_bytes > 0) {
           // The adaptive quote already includes GPU reads of untaken candidates and the overlapping CPU branch.
@@ -2447,6 +2523,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
               /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
           step_sum += std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
         }
+        // The same rate choose_dense_paths prices host_read with, so the solves with and without it compare alike.
+        step_sum += double(dense_host_read_bytes) / dense_rates.mapped_bytes_per_ms;
         step_sum += req.speeds->price_host_read_ms(pcie_kv_pinned_bytes + pcie_kv_pageable_bytes);
         if (pcie_kv_pageable_bytes > 0) {
           step_sum += double(pcie_kv_pageable_bytes) / r_stage_host;
@@ -2454,32 +2532,41 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         if (step_has_pageable_kv) {
           step_sum += kKvHostGatherCallbackMs;
         }
+        step_holds_link[s] = dense_host_read_bytes > 0 || pcie_weight_bytes > 0 ? 1 : 0;
         step_serial_ms[s] = step_sum - step_before;
       }
-      // A plan streaming weights runs its rounds through the step executor with no captured graph: the copy lanes beside
-      // the steps (each step's pulls for a later one, the staging of pageable copies, the first step's pulls) show past
-      // the serial time where they outlast it, and every step pays an eager launch.  CPU dense MLPs wait on the host
-      // too.  A plan with neither prices exactly as before.
-      bool any_streamed_weight = false;
-      for (const ResourceObject& o : m.objects)
-        if (is_weight_kind(o.kind) && wp.keep[size_t(o.id)] == Keep::streamed) any_streamed_weight = true;
-      if (any_streamed_weight || !dense_cpu_objects.empty()) {
-        DenseRoundLanes lanes;
-        lanes.serial_ms = step_serial_ms;
-        lanes.dma_ms.assign(m.steps.size(), 0.0);
-        lanes.stage_ms.assign(m.steps.size(), 0.0);
-        const auto bytes_of = [](const std::vector<Piece>& ps) {
-          uint64_t b = 0;
-          for (const Piece& p : ps) b += p.bytes;
-          return double(b);
-        };
-        for (size_t s = 0; s < m.steps.size() && s < wr.steps.size(); ++s) {
-          lanes.dma_ms[s] = bytes_of(wr.steps[s].pull_for_next) / dense_rates.h2d_bytes_per_ms;
-          lanes.stage_ms[s] = bytes_of(wr.steps[s].stage) / dense_rates.stage_bytes_per_ms;
+      // A plan whose decode dense ring carries objects (streamed dense layers, the rests of those whose MLP the CPU
+      // runs) runs its rounds through the step executor with no captured graph: each copy lands before the first step of
+      // a run of its object's steps and shows where it outlasts what runs beside it (dense_offload.h
+      // dense_ring_round_ms), and every step pays an eager launch.  CPU dense MLPs wait on the host too.  A plan with
+      // neither is priced at its steps' serial sum.
+      std::unordered_map<int, double> ring_copy_ms;
+      for (const ResourceObject& o : m.objects) {
+        const uint64_t b = ring_carried_bytes(wp, o);
+        if (b == 0) continue;
+        const bool pg = wp.host_tier[size_t(o.id)] == int8_t(FLYX_RES_HOST_PAGEABLE);
+        ring_copy_ms[o.id] = std::max(double(b) / dense_rates.h2d_bytes_per_ms,
+                                      pg ? double(b) / dense_rates.stage_bytes_per_ms : 0.0);
+      }
+      if (!ring_copy_ms.empty() || !dense_cpu_objects.empty()) {
+        if (!ring_copy_ms.empty()) {
+          std::vector<DenseRingPiece> pieces(m.steps.size());
+          double serial = 0.0;
+          int run = -1;
+          for (size_t s = 0; s < m.steps.size(); ++s) {
+            pieces[s].serial_ms = step_serial_ms[s];
+            pieces[s].holds_link = step_holds_link[s] != 0;
+            serial += step_serial_ms[s];
+            for (const auto& u : m.steps[s].uses) {
+              const auto it = ring_copy_ms.find(u.object);
+              if (it == ring_copy_ms.end()) continue;
+              if (u.object != run) pieces[s].copy_ms = it->second;
+              run = u.object;
+              break;
+            }
+          }
+          step_sum += std::max(0.0, dense_ring_round_ms(pieces) - serial);
         }
-        lanes.first_dma_ms = bytes_of(wr.pull_before_first) / dense_rates.h2d_bytes_per_ms +
-                             bytes_of(wr.stage_before_first) / dense_rates.stage_bytes_per_ms;
-        step_sum += dense_round_exposed_ms(lanes);
         step_sum += double(m.steps.size()) * req.speeds->gpu_launch_overhead_ms;
       }
       // The hosted caches' fetch for the round's rows at or past the native dense prefix, by the request geometry's
@@ -3128,6 +3215,10 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     };
     bool base_any_pg = false;
     uint64_t base_res_weight_bytes = 0;
+    // A pass wider than a round runs the GEMM kernels, which read a dense layer left in host memory once per tile of
+    // rows and far below the link's copy rate: such a layer streams through the arena (a copy, beside the compute)
+    // where the decode reads it in place.  Rounds and shorter passes read it as the decode's GEMV does, once.
+    const bool dense_streams = stay_pass > FLYX_MAX_ROWS;
     for (const ResourceObject& o : sm.objects) {
       const size_t id = size_t(o.id);
       const uint64_t k = object_key_of(o);
@@ -3142,7 +3233,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           base_swp.keep[id] = Keep::resident;
           base_swp.ownership[id] = OwnershipPolicy::single_copy;
           base_res_weight_bytes += o.bytes;
-        } else if (!is_pg && (direct ? home_wp.keep[id] == Keep::host_read : decode_plan.host_read_keys.count(k))) {
+        } else if (!is_pg && !(dense_streams && o.kind == ObjectKind::dense_weights) &&
+                   (direct ? home_wp.keep[id] == Keep::host_read : decode_plan.host_read_keys.count(k))) {
           base_swp.keep[id] = Keep::host_read;
           base_swp.ownership[id] = OwnershipPolicy::single_copy;
         } else {
@@ -3192,9 +3284,11 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
                             : std::min(sb.device_bytes, req.state.decode_budgets->device_bytes);
     }
 
+    const auto device_need = [](const WalkResult& r) {
+      return r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
+    };
     auto fits_device = [&](const WalkResult& r) {
-      const uint64_t dn = r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
-      return r.valid && (sb.device_bytes == 0 || dn <= sb.device_bytes);
+      return r.valid && (sb.device_bytes == 0 || device_need(r) <= sb.device_bytes);
     };
     auto fits_stay = [&](const WalkResult& r) {
       return fits_device(r) && (sb.pinned_bytes == 0 || r.host_peak_bytes <= sb.pinned_bytes);
@@ -3204,9 +3298,57 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     WalkResult swr = walk(sm, swp, swopt);
     bool stay_fits = fits_stay(swr);
 
+    // The decode pool (pool_layout.h) holds the drafter and the head lowest, then the layers from the highest down, the
+    // order the trim below takes dense layers in; the prefill's arena takes the pool from offset 0.  The prefill layout
+    // moves the resident slots the arena reaches, and where they find no room that leaves the other slots in place, it
+    // repacks the pool: the prefill and the decode after it copy every resident weight again.
+    PoolLayout home_pool;
+    std::vector<size_t> home_to_stay;  // decode object id -> this pass's object id (SIZE_MAX: none)
+    if (home_m && home_wp.keep.size() == home_m->objects.size()) {
+      PoolLayoutRequest lreq;
+      for (const ResourceObject& ho : home_m->objects) {
+        if (home_wp.keep[size_t(ho.id)] != Keep::resident || ho.bytes == 0 || !is_weight_kind(ho.kind)) continue;
+        if (req.state.session_resident_keys.count(object_key_of(ho)) != 0) continue;
+        lreq.objects.push_back(ho.id);
+      }
+      home_pool = build_pool_layout(*home_m, lreq);
+      std::unordered_map<uint64_t, size_t> stay_by_key;
+      for (const ResourceObject& o : sm.objects)
+        if (is_weight_kind(o.kind)) stay_by_key.emplace(object_key_of(o), size_t(o.id));
+      home_to_stay.assign(home_m->objects.size(), SIZE_MAX);
+      for (const PoolSlotLayout& s : home_pool.slots)
+        if (const auto it = stay_by_key.find(object_key_of(home_m->objects[size_t(s.object_id)]));
+            it != stay_by_key.end())
+          home_to_stay[size_t(s.object_id)] = it->second;
+    }
+    // The pass's pool may end as high as its arena and packed weights, the walk's charge, plus what the device budget
+    // leaves past the walk's need, each on the VMM page.
+    const auto pool_ceiling = [&]() -> uint64_t {
+      if (!sb.device_bytes) return 0;
+      const uint64_t need = device_need(swr);
+      const uint64_t left = need < sb.device_bytes ? sb.device_bytes - need : 0;
+      const uint64_t g = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
+      uint64_t pool = swr.stream_arena_bytes;
+      for (const ResourceObject& o : sm.objects)
+        if (swp.keep[size_t(o.id)] == Keep::resident && o.bytes && is_weight_kind(o.kind) && uint32_t(o.kind) < 32 &&
+            (swopt.stream_arena_kind_mask & (1u << uint32_t(o.kind))))
+          pool += (o.bytes + 255u) & ~uint64_t(255);
+      return (pool + g - 1) / g * g + left / g * g;
+    };
+    const auto arena_moves_home = [&] {
+      if (!home_pool.valid || home_pool.slots.empty() || !swr.valid || swr.stream_arena_bytes == 0) return false;
+      std::vector<uint8_t> kept(home_to_stay.size(), 0);
+      for (const PoolSlotLayout& s : home_pool.slots) {
+        const size_t sid = home_to_stay[size_t(s.object_id)];
+        kept[size_t(s.object_id)] = sid != SIZE_MAX && swp.keep[sid] == Keep::resident;
+      }
+      return !prefill_arena_keeps_slots(home_pool, kept, swr.stream_arena_bytes, pool_ceiling());
+    };
+
     // decode layout typically packs resident weights right up to decode_budgets.device_bytes; trim only the minimum
-    // lowest-priority resident weight objects needed to make room for prefill workspace + row activations.
-    if (!stay_fits && allow_trim && base_res_weight_bytes > 0) {
+    // lowest-priority resident weight objects needed to make room for prefill workspace + row activations, and the
+    // dense layers the arena needs to leave the decode's other slots in place.
+    if ((!stay_fits || arena_moves_home()) && allow_trim && base_res_weight_bytes > 0) {
       std::map<int, int> phys_visits;
       for (const auto& st : sm.steps) {
         for (const auto& u : st.uses) {
@@ -3266,11 +3408,6 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       };
       std::make_heap(trim_ids.begin(), trim_ids.end(), trim_later);
 
-      // The mapped weights leave the shared pool without entering the arena. Let G be the VMM page,
-      // A the arena and R the 256-byte packed weights. The walk charges ceil((A+R)/G)*G. The bytes
-      // to free are (A+R) - floor((budget - other)/G)*G. Consume one prefix of the coldest weights.
-      if (!swr.valid || !sb.device_bytes || fits_device(swr)) return false;
-      const auto g = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
       const auto aligned = [](uint64_t b) { return (b + 255u) & ~uint64_t(255); };
       auto packed = [&](size_t id) {
         const auto& o = sm.objects[id];
@@ -3289,27 +3426,53 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         const auto b = last ? sm.objects[last - 1].bytes : 0;
         return swr.stream_arena_bytes + used - (aligned(b) - b);
       };
-      while (!fits_device(swr)) {
-        const auto pool = pool_bytes();
-        const auto charge = (pool / g + (pool % g != 0)) * g;
-        if (charge > swr.held_peak_bytes || swr.held_peak_bytes - charge > sb.device_bytes) return false;
-        const auto limit = ((sb.device_bytes - (swr.held_peak_bytes - charge)) / g) * g;
-        if (pool <= limit) return false;
-        while (pool_bytes() > limit) {
-          if (trim_ids.empty()) return false;
-          std::pop_heap(trim_ids.begin(), trim_ids.end(), trim_later);
-          const size_t id = size_t(trim_ids.back());
-          trim_ids.pop_back();
-          const auto bytes = sm.objects[id].bytes;
-          if (packed(id)) used -= aligned(bytes);
-          const bool pageable = swp.host_pageable[id] != 0;
-          swp.keep[id] = pageable ? Keep::streamed : Keep::host_read;
-          swp.ownership[id] = pageable ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
-          if (pageable) swp.stage_ahead = 2;
+      // The heap's root leaves the device: it streams (pageable, or dense in a wide pass) or is read in place.
+      const auto trim_coldest = [&] {
+        std::pop_heap(trim_ids.begin(), trim_ids.end(), trim_later);
+        const size_t id = size_t(trim_ids.back());
+        trim_ids.pop_back();
+        if (packed(id)) used -= aligned(sm.objects[id].bytes);
+        const bool pageable = swp.host_pageable[id] != 0;
+        const bool streams = pageable || (dense_streams && sm.objects[id].kind == ObjectKind::dense_weights);
+        swp.keep[id] = streams ? Keep::streamed : Keep::host_read;
+        swp.ownership[id] = streams ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
+        if (pageable) swp.stage_ahead = 2;
+      };
+      if (!stay_fits) {
+        // The mapped weights leave the shared pool without entering the arena. Let G be the VMM page,
+        // A the arena and R the 256-byte packed weights. The walk charges ceil((A+R)/G)*G. The bytes
+        // to free are (A+R) - floor((budget - other)/G)*G. Consume one prefix of the coldest weights.
+        if (!swr.valid || !sb.device_bytes || fits_device(swr)) return false;
+        const auto g = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
+        while (!fits_device(swr)) {
+          const auto pool = pool_bytes();
+          const auto charge = (pool / g + (pool % g != 0)) * g;
+          if (charge > swr.held_peak_bytes || swr.held_peak_bytes - charge > sb.device_bytes) return false;
+          const auto limit = ((sb.device_bytes - (swr.held_peak_bytes - charge)) / g) * g;
+          if (pool <= limit) return false;
+          while (pool_bytes() > limit) {
+            if (trim_ids.empty()) return false;
+            trim_coldest();
+          }
+          // Streamed evictions (pageable, or dense in a wide pass) can grow the arena. Correct only that measured
+          // residual, never undo a trim.
+          swr = walk(sm, swp, swopt);
+          if (!swr.valid) return false;
         }
-        // Pageable evictions can grow the arena. Correct only that measured residual, never undo a trim.
-        swr = walk(sm, swp, swopt);
-        if (!swr.valid) return false;
+      }
+      // Dense layers sit right above the drafter and the head in the decode pool, the highest lowest: trimmed in the
+      // heap's order, they free the bottom of the pool, which the arena and the slots it reaches then take.  A trim
+      // the pass no longer fits with (a layer read in place outgrowing the pinned budget) is taken back.
+      while (!trim_ids.empty() && sm.objects[size_t(trim_ids.front())].kind == ObjectKind::dense_weights &&
+             fits_stay(swr) && arena_moves_home()) {
+        const WalkPlan untrimmed = swp;
+        trim_coldest();
+        WalkResult trimmed = walk(sm, swp, swopt);
+        if (!fits_stay(trimmed)) {
+          swp = untrimmed;
+          break;
+        }
+        swr = std::move(trimmed);
       }
       stay_fits = fits_stay(swr);
     }

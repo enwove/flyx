@@ -311,14 +311,13 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     flyx_plan_facts pf{};
     if (req.api->plan_facts(req.bmodel, &pf) == 0) {
       // Mapped zero-copy read rate: one canonical value written to both host_read_bytes_per_ms and
-      // pcie_mapped_bytes_per_ms.  Prefer actual measured in-place kernel rate (host_read_measured), then calibrated
-      // PCIe mapped probe (link_mapped, preserved without an artificial 0.95*link floor so slow mapped reads are
-      // never hidden), else unmeasured fallback at 0.95 * link (or 0.95 * pcie_h2d below).
+      // pcie_mapped_bytes_per_ms.  Prefer the calibrated PCIe mapped probe (link_mapped, preserved without an
+      // artificial 0.95*link floor so slow mapped reads are never hidden), else unmeasured fallback at 0.95 * link (or
+      // 0.95 * pcie_h2d below).  The dense layers' in-place read is its own rate (host_read_measured: the round GEMV's
+      // many rows over mapped pages at once, not one coalesced stream).
+      if (pf.host_read_measured > 0.0) out.dense_host_read_bytes_per_ms = pf.host_read_measured / 1000.0;
       double mapped_bpms = 0.0;
-      if (pf.host_read_measured > 0.0) {
-        mapped_bpms = pf.host_read_measured / 1000.0;
-        probed_host_read = true;
-      } else if (pf.link_mapped > 0.0) {
+      if (pf.link_mapped > 0.0) {
         mapped_bpms = pf.link_mapped / 1000.0;
         probed_host_read = true;
       } else if (pf.link > 0.0) {
@@ -463,11 +462,11 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
 
   const double elapsed_ms = os::now_ms() - t_start;
   log::info("flyx: hardware registry %.1f ms [%s] (PCIe H2D %.1f / D2H %.1f / mapped %.1f GB/s, "
-            "stage %.1f / mt %.1f GB/s, host_read %.1f / cpu_cold %.1f GB/s %.0f GFLOP/s, "
+            "stage %.1f / mt %.1f GB/s, host_read %.1f (dense %.1f) / cpu_cold %.1f GB/s %.0f GFLOP/s, "
             "HBM %.0f GB/s, compute %.1f TFLOP/s, ddr_pts=%zu)",
             elapsed_ms, cache_hit ? "cached" : "probed", out.pcie_h2d_bytes_per_ms / 1e6,
             out.pcie_d2h_bytes_per_ms / 1e6, out.pcie_mapped_bytes_per_ms / 1e6, out.stage_bytes_per_ms / 1e6,
-            out.decode_copy_bytes_per_ms / 1e6, out.host_read_bytes_per_ms / 1e6,
+            out.decode_copy_bytes_per_ms / 1e6, out.host_read_bytes_per_ms / 1e6, out.dense_host_read_bytes_per_ms / 1e6,
             out.cpu_cold_bytes_per_ms / 1e6, out.cpu_cold_flops_per_ms / 1e6, out.gpu_hbm_bytes_per_ms / 1e6,
             out.gpu_compute_flops_per_ms / 1e9, out.ddr_contention_curve.size());
   return out;

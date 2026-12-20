@@ -2153,9 +2153,11 @@ void bench_mlp() {
 
 
 // Prefill attention of one long prompt in 1024-row passes (by default Qwen3.5-4B: 16 query heads over 4 KV heads,
-// head dim 256, the 5760-token prefill of the perf records; `cuda_bench flash NH NKV TOKENS CHUNK [HD]` another: the
-// 27B 24 4, Gemma 4 26B-A4B's global layers 16 2 200000 4096 512), random queries, keys and values, over a binary16
-// cache and an FP8 one (e4m3, a scale per position and head: the default; not at head dim 512); ms per pass and in all.
+// head dim 256, the 5760-token prefill of the perf records; `cuda_bench flash NH NKV TOKENS CHUNK [HD [WINDOW]]`
+// another: the 27B 24 4, Gemma 4 26B-A4B's global layers 16 2 200000 4096 512; WINDOW > 0 a sliding window of that
+// many keys, FlashWindow's, on the binary16 cache alone), random queries, keys and values, over a binary16 cache and an
+// FP8 one (e4m3, a scale per position and head: the default; not at head dim 512 nor with a window); ms per pass and
+// in all.
 // pack (`cuda_bench flash_pack`, the same arguments): the per-head kernel k_flash_prefill whatever kernel
 // attention_flash takes the shape to, a query head a block against two of a KV head a block
 // (attention_flash_prefill_cfg, GQA packing), ms each way and whether the two gave the same bits (`-`: a layout the
@@ -2164,7 +2166,17 @@ void bench_flash(int argc, char** argv, bool pack = false) {
   header();
   const int nh = argc > 2 ? std::atoi(argv[2]) : 16, nkv = argc > 3 ? std::atoi(argv[3]) : 4;
   const int total = argc > 4 ? std::atoi(argv[4]) : 5760, chunk = argc > 5 ? std::atoi(argv[5]) : 1024;
-  const int hd = argc > 6 ? std::atoi(argv[6]) : 256, caches_n = hd > 256 ? 1 : 2;
+  const int hd = argc > 6 ? std::atoi(argv[6]) : 256, window = argc > 7 ? std::atoi(argv[7]) : 0;
+  const int caches_n = hd > 256 || window > 0 ? 1 : 2;
+  FlashWindow fw;
+  fw.sliding = window;
+  // the (query, key) pairs rows [p0, p0 + rows) attend to: causal, within the window
+  auto pairs_of = [&](int p0, int rows) {
+    if (window <= 0) return double(rows) * p0 + double(rows) * (rows + 1) / 2;
+    double n = 0;
+    for (int r = 0; r < rows; ++r) n += std::min(p0 + r + 1, window);
+    return n;
+  };
   float *q, *out, *out2, *gate, *ks, *vs;
   kv16 *K, *V;
   uint8_t *K8, *V8;
@@ -2197,18 +2209,18 @@ void bench_flash(int argc, char** argv, bool pack = false) {
                 "heads a block, binary16 | FP8 cache\n",
                 total, chunk);
   else
-    std::printf("prefill attention, %d tokens in %d-row passes: ms per pass (TFLOPS), binary16 | FP8 cache\n", total,
-                chunk);
+    std::printf("prefill attention, %d tokens in %d-row passes%s: ms per pass (TFLOPS), binary16 | FP8 cache\n", total,
+                chunk, window > 0 ? (", a window of " + std::to_string(window)).c_str() : "");
   std::vector<float> h1, h2;
   for (int p0 = 0; p0 < total; p0 += chunk) {
     const int rows = std::min(chunk, total - p0);
-    const double pairs = double(rows) * p0 + double(rows) * (rows + 1) / 2;  // causal (query, key) pairs
+    const double pairs = pairs_of(p0, rows);
     std::printf("  rows %5d at %5d:", rows, p0);
     for (int c = 0; c < caches_n; ++c) {
       if (pack) {
         auto run = [&](int heads, float* o) {
           return attention_flash_prefill_cfg(heads, q, caches[c], nh, nkv, hd, rows, scale, P, gate, nh * hd, o,
-                                             nh * hd, BL(0), p0);
+                                             nh * hd, BL(0), p0, fw);
         };
         if (!run(1, out) || !run(2, out2)) {
           CK(cudaDeviceSynchronize());
@@ -2227,14 +2239,14 @@ void bench_flash(int argc, char** argv, bool pack = false) {
         continue;
       }
       const double ms = time_ms([&] {
-        attention_flash(q, caches[c], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0);
+        attention_flash(q, caches[c], nh, nkv, hd, rows, scale, P, gate, nh * hd, out, nh * hd, BL(0), p0, fw);
       }, 10);
       std::printf(" %s %7.3f ms (%5.1f TFLOPS)", c ? "|" : "", ms, 4.0 * pairs * hd * nh / (ms * 1e9));
       sum[c] += ms;
     }
     std::printf("\n");
   }
-  const double pairs = double(total) * (total + 1) / 2;
+  const double pairs = pairs_of(0, total);
   std::printf("  all:");
   for (int c = 0; c < caches_n; ++c)
     if (pack) std::printf(" %s%.3f / %.3f ms", c ? "| " : "", sum[c], sum2[c]);

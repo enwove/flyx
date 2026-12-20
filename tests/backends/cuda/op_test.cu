@@ -27,6 +27,7 @@
 namespace flyx::optest {
 void test_attention_swa();
 void test_attention_flash_packed();
+void test_attention_flash_tiles();
 }  // namespace flyx::optest
 
 using namespace flyx::optest;
@@ -170,6 +171,7 @@ void test_attention_family() {
   test_attention_tree(64, 16, 4, 1000);
   test_attention_swa();
   test_attention_flash_packed();
+  test_attention_flash_tiles();
   std::printf("strata attention\n");
   test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile

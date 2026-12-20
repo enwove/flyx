@@ -13,6 +13,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
+#include "backends/cuda/runtime/offload/dense_read.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/q4k_panel.h"
@@ -83,12 +84,20 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       any_dense_q4k_exact = any_dense_q4k_exact || mlp_exact;
     }
   }
+  try {
+    // The dense layers' in-place read, whatever the model's experts: a layout may leave any dense layer in host memory.
+    out->host_read_measured = dense_read_rate(m->blocks, m->opt) * 1e9;
+  } catch (const CudaContextFatal& e) {
+    return fail_exception(e, "plan_facts: ");
+  } catch (const std::exception&) {
+    out->host_read_measured = 0;  // no rate: the generic mapped read prices the dense layers
+  }
   if (!has_paged_moe && !has_dense_q4k) return 0;  // nothing offloaded to CPU: no choice to report
   try {
     out->exact_situ = exact_situ;
     if (!has_paged_moe) {
-      // Pure dense Q4_K model: calibrate CPU 16-row panel DRAM BW & L2 compute ceiling via cached_q4k_panel_rates()
-      // (no MoE NVFP4 probes needed; < 1 ms on cached loads).
+      // Pure dense Q4_K model: calibrate the dense MLP kernel's DRAM BW & L2 compute ceiling
+      // (cached_dense_cpu_mlp_rates: no MoE NVFP4 probes needed; < 1 ms on cached loads).
       out->rounds = kNvfp4RoundsQ8;
       out->cpu_gpu_order = any_dense_q4k_exact;
       Q4KPanelRates qr{};
@@ -97,7 +106,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       {
         std::lock_guard<std::mutex> lock(m->plan_rates_mu);
         if (!m->plan_q4k_rates_ready) {
-          m->plan_q4k_rates = cached_q4k_panel_rates(m->opt);
+          m->plan_q4k_rates = cached_dense_cpu_mlp_rates(m->opt);
           if (m->plan_machine == 0) m->plan_machine = expert_path_machine_key(m->opt);
           m->plan_q4k_rates_ready = true;
         }

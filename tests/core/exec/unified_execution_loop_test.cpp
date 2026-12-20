@@ -1567,9 +1567,11 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp1.cpu_cold_bytes_per_ms - 28.0e6) < 1.0);
   CHECK(std::fabs(sp1.cpu_cold_flops_per_ms - 140.0e6) < 1.0);
   CHECK(!sp1.cpu_cold_bit_exact_with_gpu);  // rounds=1 (q8): ggml AVX CPU != GPU dp4a warp order (Gate 4)
-  CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 51.0e6) < 1.0);
-  CHECK(std::fabs(sp1.host_read_bytes_per_ms - 51.0e6) < 1.0);
-  CHECK(std::fabs(sp1.mapped_read_bytes_per_ms() - 51.0e6) < 1.0);
+  // The mapped read is link_mapped's; host_read_measured (a dense layer's round GEMV over mapped pages) is its own.
+  CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.host_read_bytes_per_ms - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.mapped_read_bytes_per_ms() - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.dense_host_read_bytes_per_ms - 51.0e6) < 1.0);
   CHECK(std::fabs(sp1.gather_overhead_ms - 0.057) < 1e-6);
   CHECK(std::fabs(sp1.gather_save_per_cold_ms - 0.012) < 1e-6);
   CHECK(sp1.ddr_contention_curve.size() == 2);
@@ -1580,7 +1582,7 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp1.query_metric(MetricId::kGpuHbmBpms) - expected_hbm) < 1.0);
   CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdBwBpms) - 28.0e6) < 1.0);
   CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdFlopsPms) - 140.0e6) < 1.0);
-  CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 51.0e6) < 1.0);
+  CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 53.0e6) < 1.0);
   CHECK(sp1.query_metric(MetricId::kDdrContentionCurve) == 2.0);
 
   // Canonical mapped-read unification: calibrated slow link_mapped is preserved without a 0.95*link clamp,

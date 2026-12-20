@@ -1458,7 +1458,8 @@ typedef struct {
   /* ABI 111: measured mapped-host read rate, multi-row CPU cold FLOP/s ceiling, and gather break-even telemetry. */
   double link_mapped;             /* solo GPU kernel mapped-host read rate (bytes/s, 0 if unmeasured) */
   double cpu_cold_flops[3];       /* CPU multi-row cold-expert compute ceiling (FLOP/s) per rounds kernel */
-  double host_read_measured;      /* measured in-place kernel host-read rate (bytes/s, 0 if unmeasured) */
+  double host_read_measured;      /* a round's GEMV reading a dense layer in place in host memory mapped as the
+                                   * backend maps its weights (bytes/s, 0 if unmeasured): the dense layers' host_read */
   double gather_overhead_ms;      /* measured side-stream cold-expert gather fixed overhead (ms) */
   double gather_save_per_cold_ms; /* measured side-stream gather saving per cold expert (ms) */
   int32_t cold_worker_threads; /* ABI 118: worker count used to select a concurrent DDR measurement */
