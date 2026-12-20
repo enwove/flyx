@@ -168,8 +168,8 @@ struct EngineOptions {
   // their calibrated edge probabilities) besides its chains, the controller choosing among all of them by measured cost
   // and acceptance; with a pinned width, the drafter's tree of that many drafts in place of its chain.  FLYX_DRAFT_TREES
   // says too.  Not given: on where the model's drafter takes them by default and no width is pinned
-  // (Model::draft_trees_by_default: DFlash2 and DSpark on attention-only targets, EAGLE-4).  The output is the same
-  // either way.
+  // (Model::draft_trees_by_default: DFlash2, DSpark and EAGLE-4 on attention-only targets, EAGLE-4 beside a gated
+  // delta net too).  The output is the same either way.
   bool draft_trees = false;
   bool draft_trees_given = false;
   // Intra-round confidence optimal stopping on drafters that support adaptive plans; FLYX_ADAPTIVE=0 turns it off.

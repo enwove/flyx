@@ -40,9 +40,16 @@ Drafter drafter_named(std::string_view name);  // kNone when no drafter is calle
 // A drafter of the target's taps the registry's one slot holds (models/drafters/registry.h): a block drafter or
 // EAGLE-4.
 bool is_tapped_drafter(Drafter d);
-// A drafter whose trees beside its chains pay on attention-only targets (DSpark's, EAGLE-4's), and on a target of
-// gated delta nets too where `recurrent` (EAGLE-4's): drafted by default there.
+// A drafter whose trees beside its chains pay on attention-only targets (DFlash2's, DSpark's, EAGLE-4's), and on a
+// target of gated delta nets too where `recurrent` (EAGLE-4's): drafted by default there.
 bool drafts_trees_by_default(Drafter d, bool recurrent);
+// Whether a target of these blocks drafts trees by default with these drafters (Model::draft_trees_by_default): one
+// of them drafts_trees_by_default on it, `recurrent` where a block is a gated delta net (its tree recurrence runs a
+// tree's rows), and the target verifies trees at all: none where a block reads a round's rows in their order
+// (relative-position attention scores them as consecutive positions; a ShortConv, an attention's or an MoE's, folds
+// them in order with no replay of a fork), which verifies chains only.  The drafters' own blocks are not the target's
+// and never decide it.
+bool target_drafts_trees_by_default(const std::vector<flyx_block>& blocks, const std::vector<Drafter>& drafters);
 // How a drafter's adaptive rounds stop (flyx_program::stop_mode) and the verify checkpoints they stop at, by its kind:
 // its round widths (Model::draft_widths), the most it drafts as trained, and whether the target's verify cost climbs
 // steeply with the rows a round verifies (a sparse MoE: every row reads its own experts).  FLYX_STOP_NONE and no
@@ -253,7 +260,7 @@ class Model : public interfaces::Model {
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;
   std::vector<flyx_node> vision_nodes_;
   bool kv_fp8_by_default_ = true;         // FP8 on every architecture whose global layers support FP8 K/V
-  bool draft_trees_by_default_ = false;   // its tapped drafter drafts trees by default (drafts_trees_by_default)
+  bool draft_trees_by_default_ = false;   // finish(): target_drafts_trees_by_default of its blocks and drafters
   bool verify_scales_with_width_ = false; // sparse-MoE targets whose verify cost climbs steeply with verify width
 
  private:

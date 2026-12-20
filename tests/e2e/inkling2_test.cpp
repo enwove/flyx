@@ -1077,6 +1077,10 @@ void test_images(const std::filesystem::path& dir, TinySpec spec, const std::str
     options.drafter = speculative ? "dspark" : "none";
     if (speculative) options.drafter_files.push_back(draft.string());
     auto engine = load_engine(model.string(), backend, options);
+    // Its relative-position attention and ShortConvs read a round's rows in order: chains only, DSpark's included
+    if (speculative)
+      check(!engine->model().draft_trees_by_default(),
+            "Inkling-2 with DSpark: no trees by default (its layers read a round's rows in order)");
     Session session(engine.get());
     RenderedChat rendered;
     PreparedRequest prepared;

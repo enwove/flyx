@@ -353,17 +353,15 @@ void dense_targets(const std::string& dir) {
         return placed && taps == 2 && n_drafts == drafts && n_contexts == contexts;
       };
       const auto round = m->round_program(7, 0, false);
-      // The Qwen3 and Llama targets (attention only) draft DFlash2's trees beside its chains by default
-      // (drafts_trees_by_default); Muse Glimmer's architecture does not ask for them.
-      const bool trees = std::string(c.model).find("muse") == std::string::npos;
+      // Every one of these targets attends alone (Muse Glimmer's sliding and global layers too, no recurrence): it
+      // drafts DFlash2's trees beside its chains by default (models::target_drafts_trees_by_default).
       ok = block >= 0 && d.blocks[block].dflash2.n_taps == 2 && follows(m->prefill_program(), 0, 1) &&
            follows(round, 1, 1) && round.back().kind == FLYX_NODE_CONTEXT &&
-           follows(m->round_program(0, -1, false), 0, 1) && (!trees || m->draft_trees_by_default());
+           follows(m->round_program(0, -1, false), 0, 1) && m->draft_trees_by_default();
     }
     check(ok, std::string(c.model) + " takes the DFlash2 drafter of " + c.drafter +
-                  ": its block, its two taps and its context in the prefill, its round and a plain round" +
-                  (std::string(c.model).find("muse") == std::string::npos ? ", trees by default" : "") +
-                  (err.empty() ? "" : " (" + err + ")"));
+                  ": its block, its two taps and its context in the prefill, its round and a plain round, trees by "
+                  "default" + (err.empty() ? "" : " (" + err + ")"));
   }
 }
 
