@@ -721,17 +721,14 @@ struct BatchDFlash : DFlashLayerScratch {
   float *unary = nullptr, *hid = nullptr;
 };
 
-// A round's sequences that draft with DSpark together (regions/batch_rel.cpp; the sequences of a group in one
-// launch of each kernel).  Their block rows, `rows` of them: the rows of a round of several sequences
-// (FLYX_MAX_ROWS), a group's after the rows of the groups before it: the residual, the normed rows, the
-// projections (ld_proj a row), the attention's and SwiGLU's rows (ld_act), the queries, the drafts' normed rows and
-// the attention's partials.  `seqs` rows, a row a sequence (a drafting sequence has two block rows and more, and a
-// round FLYX_MAX_ROWS sequences at most): its anchor and the anchor's embedding (the target's hidden width); the
-// draft steps' state: its last token, its Markov state and vector (the Markov rank), its joint row (2 rank + 2
-// hidden) and that row's projection (3 rank), the Markov head's candidate scores (kDraftCandCap) and the Markov
-// embedding's row (rank).
+// A round's sequences that draft with DSpark together (regions/batch_rel.cpp; one group, in one launch of each
+// kernel).  Their block rows, FLYX_MAX_ROWS of them (a round of several sequences' rows): the residual, the normed
+// rows, the projections (ld_proj a row), the attention's and SwiGLU's rows (ld_act), the queries, the drafts' normed
+// rows and the attention's partials.  FLYX_MAX_ROWS / 2 rows, a row a sequence (a drafting sequence has two block
+// rows and more): its anchor and the anchor's embedding (the target's hidden width); the draft steps' state: its last
+// token, its Markov state and vector (the Markov rank), its joint row (2 rank + 2 hidden) and that row's projection
+// (3 rank), the Markov head's candidate scores (kDraftCandCap) and the Markov embedding's row (rank).
 struct BatchDSpark {
-  int rows = 0, seqs = 0;
   float *x = nullptr, *h = nullptr, *proj = nullptr, *act = nullptr, *q = nullptr, *hn = nullptr, *part = nullptr;
   int ld_proj = 0, ld_act = 0;
   int *tok = nullptr, *prev = nullptr;
@@ -742,10 +739,9 @@ struct BatchDSpark {
 struct SharedStack;  // regions/layers.h
 
 // A round's drafting by its stack's drafter for the sequences that draft with it together (regions/batch_rel.cpp
-// rel_draft; run_batch returns it), for the model's report: those sequences, the groups they drafted in, and the
-// groups of them that ran on the round's side stream.
+// rel_draft; run_batch returns it), for the model's report: those sequences.
 struct DraftGroups {
-  int seqs = 0, groups = 0, side = 0;
+  int seqs = 0;
 };
 
 // Rounds of several sequences (runtime/runner.cpp launch_batch, regions/batch.cpp): each sequence's
@@ -780,8 +776,7 @@ struct BatchRounds {
   // rounds are run_batch's own row-by-row blocks from end to end, where the model has nothing only a stack runs.
   const SharedStack* stack = nullptr;
   cudaStream_t st = nullptr;
-  // The round's narrow GEMMs of a stack beside its wide ones (Launch::side); ahead of the rows' pass, every other
-  // group of the sequences that draft together (regions/batch_rel.cpp rel_draft).
+  // The round's narrow GEMMs of a stack beside its wide ones (Launch::side).
   SideStream side{};
   BatchDFlash dflash{};     // allocated only when the model has a DFlashBlock with 2 * block <= FLYX_MAX_ROWS
   BatchDSpark dspark{};     // allocated only when the model has a DSparkBlock and its rounds the tables below
@@ -812,9 +807,9 @@ struct BatchRounds {
   bool graphs_ok = true;
   // batches of two sequences and more (verbose report); graphed: those launched from a graph; by_sequence: those
   // whose rows' pass launches a kernel on the sequences' own state a sequence at a time (SharedStack::one_launch
-  // says no); draft_*: their drafting by the stack's drafter, summed (DraftGroups)
+  // says no); draft_seqs: their sequences that the stack's drafter drafted for together, summed (DraftGroups)
   long launched = 0, captured = 0, rows = 0, sequences = 0, graphed = 0, by_sequence = 0;
-  long draft_seqs = 0, draft_groups = 0, draft_side = 0;
+  long draft_seqs = 0;
   std::mutex mu;
   // seq_sides idle, for seq_free, drain_model_weight_streams and enter_pass_plan, which wait for streams before what
   // the streams' launches read is unmapped or given back: a round that fails between the fork and the round's wait

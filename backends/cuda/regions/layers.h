@@ -262,8 +262,8 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 //     BatchPass::rows_graph) and counts the others (BatchRounds::by_sequence).  Null: a stack without such tables.
 //   own: node k of each sequence's own state that the stack runs in one launch for all the sequences (false: each
 //     sequence's own node runs).  Null: none.
-//   drafts: takes sequence i's drafting from its plan's own node, for the stack's drafter (false: the node runs as
-//     it is).
+//   drafts: takes sequence i's drafting, of a plan that drafts with its node 0, from that node, for the stack's
+//     drafter (false: the node runs as it is).
 //   draft: the stack's drafter for those sequences together, each one's drafts, their probability and their margin
 //     what its own node leaves (Pass::draft_conf stays set: a round whose rows run apart runs its accept in another
 //     call of run_batch than its drafting, and that call sees nothing of the drafting but what it left).
@@ -342,7 +342,7 @@ struct SharedRows {
   Pass all;
   const Block* drafter = nullptr;  // the stack's drafter, where sequences of the round draft with it together
   std::vector<size_t> drafting;    // those sequences
-  DraftGroups drafted{};           // how they drafted (SharedStack::draft), run_batch's answer
+  DraftGroups drafted{};           // how many drafted together (SharedStack::draft), run_batch's answer
 };
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused = false, int start = 0,
                   int total_width = -1);

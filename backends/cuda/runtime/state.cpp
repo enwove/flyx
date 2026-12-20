@@ -4182,14 +4182,12 @@ void alloc_batch(flyx_bmodel* m) {
     B->seq_dev = m->alloc<RelSeq>(B->seq_entries);
     B->seq_host = m->host_pinned<RelSeq>(B->seq_entries * BatchRounds::kSeqSlots);
     for (cudaEvent_t& e : B->seq_ev) CK(create_event_flags(&e, cudaEventDisableTiming));
-    // DSpark beside that stack, whose rounds draft a group of sequences at a time (regions/batch_rel.cpp rel_drafts):
-    // the block rows of a round's drafting sequences, and a row a sequence.
+    // DSpark beside that stack, whose rounds' drafting sequences draft as one group (regions/batch_rel.cpp
+    // rel_draft): the block rows of a round's drafting sequences, and a row a sequence.
     for (const Block& blk : m->blocks)
       if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
         BatchDSpark& d = B->dspark;
-        d.rows = FLYX_MAX_ROWS;
-        d.seqs = FLYX_MAX_ROWS / 2;
-        const size_t S = size_t(d.seqs), R = size_t(d.rows);
+        const size_t S = size_t(FLYX_MAX_ROWS / 2), R = size_t(FLYX_MAX_ROWS);
         const size_t Rk = size_t(ds->markov_rank), DH = size_t(ds->hidden);
         auto af = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
         d.ld_proj = std::max((ds->nh + 2 * ds->nkv) * ds->hd, 2 * ds->inter);
@@ -4200,8 +4198,7 @@ void alloc_batch(flyx_bmodel* m) {
         d.act = af(R * size_t(d.ld_act));
         d.q = af(R * size_t(ds->nh) * ds->hd);
         d.hn = af(R * DH);
-        d.part = af(attention_partial_floats(d.rows, ds->nh, ds->hd,
-                                             std::min(kRoundSplits, kAttnCoresSplits)));
+        d.part = af(attention_partial_floats(FLYX_MAX_ROWS, ds->nh, ds->hd, std::min(kRoundSplits, kAttnCoresSplits)));
         d.tok = static_cast<int*>(alloc(S * sizeof(int)));
         d.emb = af(S * size_t(block<EmbedBlock>(m, ds->embed).hidden));
         d.prev = static_cast<int*>(alloc(S * sizeof(int)));

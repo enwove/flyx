@@ -134,9 +134,9 @@ inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 
 // (resolve_nvfp4_decode: exact on an NVFP4 expert file under the q8 rounds unless given, else fast).
 inline constexpr int kSituFast = 0, kSituExact = 1;
 // The most block rows of a group of drafting sequences whose kernels run together (DSpark in a round of several
-// sequences, regions/batch_rel.cpp; KernelOptions::draft_group_rows): the rows a launch of the drafter's projections
-// takes with a row's own bits (the 1..16-row kernels).  A drafting sequence has two of them and more (its anchor's
-// and a draft's), so a group has kDraftGroupSeqs sequences at most.
+// sequences, regions/batch_rel.cpp): the rows a launch of the drafter's projections takes with a row's own bits (the
+// 1..16-row kernels).  A drafting sequence has two of them and more (its anchor's and a draft's), so a group has
+// kDraftGroupSeqs sequences at most.
 constexpr int kDraftGroupRows = 16;
 constexpr int kDraftGroupSeqs = kDraftGroupRows / 2;
 // A prompt pass's QSA attention at head dim 256 over FP8 caches (KernelOptions::qsa_union, option qsa_union): the
@@ -279,11 +279,6 @@ struct KernelOptions {
   bool side_loop_msg = true;  // side stream (with side_stream): the loop messages beside the sublayer's mix
   bool side_companion = true; // ... a sink or tap projection beside the wide GEMM that shares its input
   bool side_kv = true;        // ... a sliding-window round's K and V projections beside the q path
-  bool side_drafts = true;    // ... a shared round's groups of drafting sequences by turns there and on the round's
-                              // stream, adjacent groups side by side (regions/batch_rel.cpp).  Same drafts
-  int draft_group_rows = kDraftGroupRows;  // the most block rows of such a group: a round's drafting sequences
-                              // are one group where their rows fit one.  Same drafts.  The e2e tests set both to
-                              // hold several groups, side by side and in turn, to the drafts of one
   int round_wide = 16;        // a wide round's rows (17 and more) of a GEMM on packed weights with 8-bit inputs: the
                               // rows a launch takes, 16 (a launch of the rules' kernel every 16 rows, each reading
                               // the weights) or up to kRoundWideRows (the split kernel's launch, a slice of 16 rows

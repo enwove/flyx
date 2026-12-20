@@ -1033,8 +1033,6 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("side_loop_msg", &KernelOptions::side_loop_msg),
       kernel_flag_opt("side_companion", &KernelOptions::side_companion),
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
-      kernel_flag_opt("side_drafts", &KernelOptions::side_drafts),
-      kernel_whole_opt("draft_group_rows", &KernelOptions::draft_group_rows, 1, kDraftGroupRows),
       kernel_flag_opt("attn_group", &KernelOptions::attn_group),
       table_whole_opt("ahead_blocks", &KernelOptions::ahead_blocks, &BackendOptions::ahead_blocks_given, 0, 64),
       {"pageable_kv",
@@ -1765,7 +1763,7 @@ void close_model(flyx_bmodel* m) {
   if (!m) return;
   const auto& batch = m->batch;
   // (tests/common/shared_rounds.h reads this line: the rounds of several sequences, those from graphs and the graphs,
-  // those a launch a sequence, and a DSpark drafter's groups)
+  // those a launch a sequence, and the sequences a DSpark drafter drafted for together)
   if (batch && m->verbose && batch->launched) {
     std::fprintf(stderr,
                  "flyx-cuda: %ld rounds of several sequences (%.2f sequences, %.1f rows each), %ld of them from "
@@ -1776,10 +1774,8 @@ void close_model(flyx_bmodel* m) {
     // own state a sequence at a time.
     if (batch->seq_dev)
       std::fprintf(stderr, ", %ld of them a launch a sequence on its own state", batch->by_sequence);
-    // A drafter whose sequences draft together a group at a time (BatchRounds::dspark): how they did.
-    if (batch->dspark.prev)
-      std::fprintf(stderr, ", %ld drafting sequences in %ld groups of them, %ld of those on the side stream",
-                   batch->draft_seqs, batch->draft_groups, batch->draft_side);
+    // A drafter whose sequences draft together (BatchRounds::dspark): how many did, summed over the rounds.
+    if (batch->dspark.prev) std::fprintf(stderr, ", %ld drafting sequences", batch->draft_seqs);
     std::fprintf(stderr, "\n");
   }
   // (tests/e2e/inkling2_test.cpp reads this line too: how prompt passes ran their looped attention blocks' loop gate

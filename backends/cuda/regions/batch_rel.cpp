@@ -10,11 +10,10 @@
 // shortconv_pass_seqs, rel_attn_prep_seqs, rel_attention_seqs: a block finds its row's sequence in the round's
 // table, seq_tables), the generic ones once a sequence (shortconv_pass, rel_attn_prep, rel_attention).  Either way a
 // sequence's blocks are those of a round of its own, on its rows' values: the same bits.
-// A DSpark drafter beside that stack: the sequences that draft run its block a group at a time (dspark_draft_group,
-// in the batch's row buffers; a round's sequences one group where their rows fit one, else its groups side by side
-// on the round's stream and its side stream, rel_draft) and its context runs on every row (dspark_context_rows), so
-// its weights too are read once for the sequences; what reads or writes a sequence's own position, hidden ring and
-// caches is a launch for a group's sequences, each from and into its own.
+// A DSpark drafter beside that stack: the sequences that draft run its block together, as one group in the batch's
+// row buffers (rel_draft, dspark_draft_group), and its context runs on every row (dspark_context_rows), so its
+// weights too are read once for the sequences; what reads or writes a sequence's own position, hidden ring and caches
+// is a launch for the group's sequences, each from and into its own.
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
@@ -201,25 +200,23 @@ namespace {
 // A drafting sequence's rows of the drafter's block: its anchor's and its drafts' (rel_drafts: the block's at most).
 int block_rows(const Pass& q) { return q.p->nodes[0].arg0 + 1; }
 
-// A group's rough head scores lie in its first sequence's logits rows, and its projections' staged inputs in that
-// sequence's scratch: the rows of a round.
-static_assert(kDraftGroupRows <= FLYX_MAX_ROWS, "a group's rows: those a sequence's logits and scratch hold");
+// A round's drafting sequences are one group: their block rows are the round's rows at most (shares_round), and a
+// group's rough head scores lie in its first sequence's logits rows and its projections' staged inputs in that
+// sequence's scratch, which hold a round's rows.
+static_assert(kDraftGroupRows == FLYX_MAX_ROWS, "a round's drafting sequences: one group, in a sequence's rows");
 
 // DSpark's block for a group of drafting sequences in one pass: their block rows (block_rows each, kDraftGroupRows
-// in all at most) one after the other in the batch's row buffers from row `row0`, so the three layers' projections
-// and the head's 1-bit copy are read once for the group, and every kernel that reads or writes a sequence's own
-// state is one launch for all of them, each sequence's rows from and into its own: the anchors and the mask rows
+// in all at most) one after the other in the batch's row buffers, so the three layers' projections and the head's
+// 1-bit copy are read once for the group, and every kernel that reads or writes a sequence's own state is one launch
+// for all of them, each sequence's rows from and into its own: the anchors and the mask rows
 // (dspark_prep_block_seqs), rotary and the K/V of the block rows (dspark_attn_prep_seqs), the attention over each
 // one's drafter cache (dspark_block_attention_seqs), and the draft steps (dspark_draft_steps: a step's kernels for
-// the sequences that have the step; the steps' state in the batch's rows from `seq_row`, a row a sequence).  The
-// projections and the 1-bit head give a row the same bits whatever rows run with it (gemm_sign_rough_rows:
-// dspark_draft scores a sequence's one draft as a row among several), and the kernels of several sequences give a
-// sequence's rows what its own launches give them, so every sequence drafts what dspark_draft drafts for it (the
-// layers dspark_draft's, dspark_layers, but for the attention).  Every launch of the group is on `st`, and writes
-// only the group's rows of the batch's buffers, the first sequence's logits and scratch, and each one's drafter
-// cache and drafts: two groups, of other sequences each, run side by side on two streams (rel_draft).
-void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t* members, int n, bool fused,
-                        cudaStream_t st, int seq_row, int row0) {
+// the sequences that have the step; the steps' state in the batch's rows, a row a sequence).  The projections and
+// the 1-bit head give a row the same bits whatever rows run with it (gemm_sign_rough_rows: dspark_draft scores a
+// sequence's one draft as a row among several), and the kernels of several sequences give a sequence's rows what its
+// own launches give them, so every sequence drafts what dspark_draft drafts for it (the layers dspark_draft's,
+// dspark_layers, but for the attention).  Every launch of the group is on the round's stream.
+void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t* members, int n, bool fused) {
   // The group's order (dspark_draft_steps'): the most drafts first; the sequences' block rows one after the other in
   // that order.
   flyx_seq* seq[kDraftGroupSeqs];
@@ -244,18 +241,11 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
   const auto& head = block<HeadBlock>(m, b.head);
   const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, V = head.vocab, Rk = b.markov_rank;
   const int q_dim = nh * hd, ld = std::max(V, kDraftPickFloats);
-  Launch L = rows_of(g).L;  // the group's projections and steps: the first sequence's scratch, on the group's stream
+  const cudaStream_t st = bp.v.L.st;
+  Launch L = rows_of(g).L;  // the group's projections and steps: the first sequence's scratch, on the round's stream
   L.st = st;
-  // The group's rows of the batch's buffers.
   const BatchDSpark& d = m->batch->dspark;
-  const int ldp = d.ld_proj, splits = std::min(kRoundSplits, kAttnCoresSplits);
-  float* x = d.x + size_t(row0) * H;
-  float* h = d.h + size_t(row0) * H;
-  float* proj = d.proj + size_t(row0) * ldp;
-  float* act = d.act + size_t(row0) * d.ld_act;
-  float* q = d.q + size_t(row0) * q_dim;
-  float* hn = d.hn + size_t(row0) * H;
-  float* part = d.part + attention_partial_floats(row0, nh, hd, splits);
+  const int ldp = d.ld_proj;
   // The drafts' rows among the block's, a step after the other (dspark_draft_steps' rows of the normed rows and of
   // the head's scores): step 0's first.
   int drafted[kDraftGroupRows], drafts = 0;
@@ -264,13 +254,13 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
   // The batch's rows of these sequences: each one's anchor and its embedding, and its steps' state.
   DSparkSteps steps{};
   steps.n = n;
-  steps.prev = d.prev + seq_row;
-  steps.state = d.state + size_t(seq_row) * Rk;
-  steps.joint = d.joint + size_t(seq_row) * (2 * Rk + 2 * H);
-  steps.jout = d.jout + size_t(seq_row) * 3 * Rk;
-  steps.markov = d.markov + size_t(seq_row) * Rk;
-  steps.bias = d.bias + size_t(seq_row) * kDraftCandCap;
-  steps.w1 = d.w1 + size_t(seq_row) * Rk;
+  steps.prev = d.prev;
+  steps.state = d.state;
+  steps.joint = d.joint;
+  steps.jout = d.jout;
+  steps.markov = d.markov;
+  steps.bias = d.bias;
+  steps.w1 = d.w1;
   DSparkBlockSeqs blocks{};
   blocks.n = n;
   for (int u = 0; u < n; ++u) {
@@ -280,14 +270,12 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
   }
   // Row 0 of each block: the anchor's embedding through the token norm; the mask rows after it; the steps' first
   // token (the anchor) and Markov state (zeros).
-  int* tok = d.tok + seq_row;
-  float* emb = d.emb + size_t(seq_row) * E.hidden;
-  dspark_anchors(blocks, tok, st);
-  embed_tokens(E, tok, emb, n, st);
-  dspark_prep_block_seqs(blocks, emb, E.hidden, b.tok_norm.w, b.tok_norm.eps, b.mask_embd, H, x, steps.prev,
+  dspark_anchors(blocks, d.tok, st);
+  embed_tokens(E, d.tok, d.emb, n, st);
+  dspark_prep_block_seqs(blocks, d.emb, E.hidden, b.tok_norm.w, b.tok_norm.eps, b.mask_embd, H, d.x, steps.prev,
                          steps.state, Rk, st);
   const float scale = 1.f / std::sqrt(float(hd));
-  dspark_layers(m, b, DSparkLayerRows{x, h, proj, ldp, act, d.ld_act, R}, L, fused, [&](const DSparkLayer& l) {
+  dspark_layers(m, b, DSparkLayerRows{d.x, d.h, d.proj, ldp, d.act, d.ld_act, R}, L, fused, [&](const DSparkLayer& l) {
     for (int u = 0; u < n; ++u) {  // each sequence's drafter cache of this layer
       const KvBuf& kv = seq[u]->kv[size_t(l.kv)];
       blocks.e[u].K = kv.k16(0);
@@ -296,13 +284,13 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
       blocks.e[u].ring = kv.ring;
       blocks.e[u].sink = kv.sink;
     }
-    dspark_attn_prep_seqs(proj, ldp, 0, q_dim, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset, l.q_norm.eps,
-                          b.theta, nh, nkv, hd, blocks, q, st);
-    dspark_block_attention_seqs(q, nh, nkv, hd, blocks, scale, act, q_dim, part, kRoundSplits, L);
+    dspark_attn_prep_seqs(d.proj, ldp, 0, q_dim, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
+                          l.q_norm.eps, b.theta, nh, nkv, hd, blocks, d.q, st);
+    dspark_block_attention_seqs(d.q, nh, nkv, hd, blocks, scale, d.act, q_dim, d.part, kRoundSplits, L);
   });
-  rmsnorm_rows(x, H, drafted, b.norm.w, b.norm.offset, b.norm.eps, hn, H, drafts, H, st);
-  gemm_sign_rough_rows(hn, H, head.coarse, V, H, g->logits, ld, drafts, L);
-  dspark_draft_steps(b, steps, 0, hn, g->logits, L);
+  rmsnorm_rows(d.x, H, drafted, b.norm.w, b.norm.offset, b.norm.eps, d.hn, H, drafts, H, st);
+  gemm_sign_rough_rows(d.hn, H, head.coarse, V, H, g->logits, ld, drafts, L);
+  dspark_draft_steps(b, steps, 0, d.hn, g->logits, L);
 }
 
 // DSpark's context of a round's rows (dspark_context) for every sequence at once: the mixes of the tapped rows, their
@@ -361,93 +349,40 @@ bool rel_context(SharedRows& sr, const flyx_node& n, const Block* b, size_t) {
   return true;
 }
 
-// DSpark's drafting for the round's sequences that draft with it: of one block, with the two-stage head, while the
-// batch's row buffers hold their block rows (BatchDSpark: a round's rows; a sequence whose rows are past them, or
-// of a model without them, drafts as its plan's own node does).
+// DSpark's drafting for the round's sequences that draft with it: of one block, with the two-stage head, in the
+// batch's row buffers (BatchDSpark: a round's rows).
 bool rel_drafts(SharedRows& sr, size_t i) {
   const Pass& q = sr.bp.seq[i];
-  if (target_start(q.p) != 1 || q.p->nodes[0].kind != FLYX_NODE_DRAFT || q.p->nodes[0].arg0 < 1) return false;
   const auto* d = std::get_if<DSparkBlock>(q.p->block[0]);
   if (!d || (sr.drafter && sr.drafter != q.p->block[0])) return false;
   // The two-stage head's rows are what a group shares; a sequence's drafts are within the drafter's block.
   const auto& head = block<HeadBlock>(q.s->m, d->head);
   if (!draft_head_additive_ready(head, d->markov_w2, d->markov_coarse, d->markov_rank) || block_rows(q) > d->block)
     return false;
-  int rows = block_rows(q);
-  for (const size_t j : sr.drafting) rows += block_rows(sr.bp.seq[j]);
-  const BatchDSpark& rb = q.s->m->batch->dspark;
-  if (!rb.prev || rows > rb.rows || int(sr.drafting.size()) >= rb.seqs) return false;
   sr.drafter = q.p->block[0];
   sr.drafting.push_back(i);
   return true;
 }
 
-// The block once for each group of those sequences, in the batch's row buffers (the drafter's layers and the head's
-// 1-bit copy read once a group, each kernel on a sequence's own state and each of a draft step's kernels one launch
-// for the group's sequences): every sequence gets the drafts its own node drafts, with their probability and margin.
-// A group is consecutive sequences of kDraftGroupRows block rows at most (option draft_group_rows: fewer; a sequence
-// of more rows than that is a group of its own, its block as its plan runs it).  The round's sequences are one group
-// where their rows fit one: the drafter's weights are read once for the round.  Where they do not, the groups are
-// as few as hold the rows, each with its share of them (a group ends once it has it, or where the next sequence's
-// rows would pass a group's), and go by turns to the round's stream and its side stream (option side_drafts=0: the
-// round's stream alone): adjacent groups run side by side.  The same drafts whatever the groups and the streams.
+// The block once for those sequences, one group in the batch's row buffers on the round's stream (the drafter's
+// layers and the head's 1-bit copy read once for the round, each kernel on a sequence's own state and each of a draft
+// step's kernels one launch for the group's sequences): every sequence gets the drafts its own node drafts, with
+// their probability and margin.  A sequence that drafts alone runs its block as its plan does.
 void rel_draft(SharedRows& sr) {
   const BatchPass& bp = sr.bp;
   const std::vector<size_t>& drafting = sr.drafting;
   if (drafting.empty()) return;
   const DSparkBlock& b = std::get<DSparkBlock>(*sr.drafter);
   const bool fused = !generic_impl(bp.seq[drafting[0]].p->impl[0]);
-  // The round's stream and, ahead of the rows' pass, its side stream, which is idle until then.
-  const Launch& L = bp.v.L;
-  const bool two = L.side && L.side->st && opts(L).side_stream && opts(L).side_drafts;
-  int total = 0;
-  for (const size_t i : drafting) total += block_rows(bp.seq[i]);
-  const int most = std::min(kDraftGroupRows, opts(L).draft_group_rows);
-  const int groups = (total + most - 1) / most, share = (total + groups - 1) / groups;
-  // ends: one past each group's last sequence; row0: the group's first row of the batch's row buffers.
-  std::vector<size_t> ends;
-  std::vector<int> row0;
-  for (size_t at = 0, row = 0; at < drafting.size();) {
-    int rows = 0;
-    size_t end = at;
-    for (; end < drafting.size(); ++end) {
-      const int r = block_rows(bp.seq[drafting[end]]);
-      if (rows > 0 && (rows >= share || rows + r > most)) break;
-      rows += r;
-    }
-    ends.push_back(end);
-    row0.push_back(int(row));
-    row += size_t(rows);
-    at = end;
-  }
-  // Two groups and more with the side stream: a fork ahead of the first and a join behind the last (a group writes
-  // only its own rows of the batch's buffers and what its own sequences hold: dspark_draft_group).  The round's
-  // stream goes on to the rows' tokens, which are the drafts, once both are done.
-  const SideStream* side = two && ends.size() >= 2 ? L.side : nullptr;
-  if (side) {
-    CK(cudaEventRecord(side->fork, L.st));
-    CK(cudaStreamWaitEvent(side->st, side->fork, 0));
-  }
-  size_t at = 0;
-  for (size_t k = 0; k < ends.size(); at = ends[k++]) {
-    const cudaStream_t st = side && k % 2 == 1 ? side->st : L.st;
-    if (ends[k] - at >= 2) {
-      dspark_draft_group(bp, b, drafting.data() + at, int(ends[k] - at), fused, st, int(at), row0[k]);
-    } else {  // a block of its own, as its plan runs it
-      own_node(bp.seq[drafting[at]], 0, st);
-    }
-  }
-  if (side) {
-    CK(cudaEventRecord(side->join, side->st));
-    CK(cudaStreamWaitEvent(L.st, side->join, 0));
-  }
-  sr.drafted = DraftGroups{int(drafting.size()), int(ends.size()), side ? int(ends.size() / 2) : 0};
+  if (drafting.size() >= 2) dspark_draft_group(bp, b, drafting.data(), int(drafting.size()), fused);
+  else own_node(bp.seq[drafting[0]], 0, bp.v.L.st);
+  sr.drafted = DraftGroups{int(drafting.size())};
 }
 
 // The sequences' accepts in one launch (accept_seqs), each sequence's parameters, ring entry and reply what its own
 // node gives them (accept): a chain's by exact matching (shares_round), by its own plan's width, with its drafts'
 // probability and margin where its plan drafts (DSpark's block, the model's only drafter: rel_model, whose draft
-// steps write them in a group of the round's, rel_draft, and by the sequence's own node).
+// steps write them in the round's group, rel_draft, or by the sequence's own node).
 void rel_accept(SharedRows& sr) {
   const BatchPass& bp = sr.bp;
   std::vector<AcceptSeq> seqs(bp.seq.size());

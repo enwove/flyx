@@ -184,7 +184,7 @@ The engine and server register their environment variables in `core/os/env.h`. E
 | `HF_HUB_OFFLINE` | `1` | Use local HF cache only; make no network requests. |
 | `NO_COLOR` / `COLUMNS` | any / int | Terminal monitor formatting overrides. |
 
-The CUDA backend also reads, at each model load, the environment spellings eight of its [Inkling-2 round options](#inkling-2-rounds) had before they were options: `FLYX_<NAME>=V` sets option `<name>`, and `FLYX_BACKEND_OPTIONS` and `--backend-opt` override it. A variable that is unset, empty, or not an integer (the whole value, no spaces) leaves the option's default; one that is not an integer also prints a warning. An integer keeps the meaning it had for the variable:
+The CUDA backend also reads, at each model load, these environment spellings of its [Inkling-2 round options](#inkling-2-rounds) and of `wddm_budget`: `FLYX_<NAME>=V` sets option `<name>`, and `FLYX_BACKEND_OPTIONS` and `--backend-opt` override it. A variable that is unset, empty, or not an integer (the whole value, no spaces) leaves the option's default; one that is not an integer also prints a warning. An integer `V` sets the option as the table says:
 
 | Variable | Option | An integer `V` sets |
 |---|---|---|
@@ -370,7 +370,7 @@ Each packed Q4_0 block stores 32 nibbles (16 bytes) and one binary16 scale (2 by
 
 ### Inkling-2 Rounds
 
-Every option here but `moe_vec`, `moe_nvfp4_rounds`, `moe_situ` and `attn_round_far` changes only where and when kernels run, never a result bit. Each but `moe_nvfp4_rounds`, `moe_situ`, `attn_group`, `ahead_blocks`, `loop_gate_outs`, `attn_round_lean`, `attn_round_ctas`, `attn_round_far`, `prefetch`, `prefetch_k`, `guess_k`, `side_drafts` and `draft_group_rows` also has a legacy environment spelling ([Environment Variables](#4-environment-variables)).
+Every option here but `moe_vec`, `moe_nvfp4_rounds`, `moe_situ` and `attn_round_far` changes only where and when kernels run, never a result bit. The ones the [environment variables table](#4-environment-variables) names can also be set from the environment.
 
 | Key | Allowed Values | Default | Effect |
 |---|---|---|---|
@@ -391,8 +391,6 @@ Every option here but `moe_vec`, `moe_nvfp4_rounds`, `moe_situ` and `attn_round_
 | `side_loop_msg` | `0` \| `1` | `1` | Loop messages on the side stream beside the sublayer's mix (needs `side_stream=1`). |
 | `side_companion` | `0` \| `1` | `1` | A sink or tap projection on the side stream beside the wide GEMM that shares its input (needs `side_stream=1`). |
 | `side_kv` | `0` \| `1` | `1` | A sliding-window round's K and V projections on the side stream beside the query path (needs `side_stream=1`). |
-| `side_drafts` | `0` \| `1` | `1` | A round several sessions run batched together, its sessions drafting with DSpark in two groups or more (`draft_group_rows`): the groups by turns on the round's stream and on its side stream, adjacent groups side by side (needs `side_stream=1`). `0`: one group after the other on the round's stream. Under the default `draft_group_rows` a round drafts as one group, and this option then changes nothing. The same drafts either way. |
-| `draft_group_rows` | `N` (1 to 16) | `16` | The most rows of the drafter's block in a group of such sessions (a session's rows of it: its drafts and one more; a session with more of them than `N` is a group of its own): the sessions of a round draft as one group, the drafter's weights read once, where their rows fit one, and in groups of about equal rows where they do not. The same drafts at any value. |
 | `attn_group` | `0` \| `1` | `1` | A relative-position attention block whose input projections (query, gate and relative, the sink, key, value and a global layer's dynamic taps) are all Q8_0 with 8-bit inputs (ggml-org's Inkling-2-Mini NVFP4): a round norms and stages each of the block's inputs once and computes every projection in one launch, on the main stream (`side_companion` and `side_kv` then have nothing to move). `0`: a launch for each projection, in a round of 16 rows or fewer on rows staged once for each input (`side_companion` then moves the sink or taps to the side stream, `side_kv` a sliding-window block's key and value projections, or its value projection alone where both read the query's rows), in a wider round on rows staged for each projection. |
 | `ahead_blocks` | `N` (0 to 64) | The GPU's own table, otherwise `0` | With `attn_group`, on sm_90 and later: a session's own round asks L2 for such a block's input projections' weights when the block starts, on a stream of its own, from `N` blocks of threads at once (the blocks set the rate the bytes are asked at). They travel while the sublayer boundary's kernel, the loop controllers and the norms run, which read little, and the launch that computes the projections finds them in L2. A round several sessions run batched together asks none; rounds that sessions run each on its own at the same time (`--no-batch`, rounds that cannot be batched) ask as one session's do, though the bus then has little idle time to give them. `0`: none are asked. The default is the count the tuning table of the GPU's own name gives, the one its rounds were timed with: a GPU that runs a table as its architecture's asks none unless this option says. |
 

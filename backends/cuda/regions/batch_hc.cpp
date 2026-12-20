@@ -107,7 +107,6 @@ namespace {
 // The stack's MTP layer takes sequence i's drafting from its plan's own node.
 bool hc_drafts(SharedRows& sr, size_t i) {
   const Pass& q = sr.bp.seq[i];
-  if (target_start(q.p) != 1 || q.p->nodes[0].kind != FLYX_NODE_DRAFT || q.p->nodes[0].arg0 < 1) return false;
   const auto* t = std::get_if<MtpBlock>(q.p->block[0]);
   if (!t || !t->has_hc) return false;
   sr.drafting.push_back(i);

@@ -645,8 +645,8 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
   for (size_t idx = 0; idx < drafting; ++idx) {
     const Pass& ps = bp.seq[idx];
     const size_t ts = target_start(ps.p);
-    if (shared.drafts(idx)) continue;  // (the stack's drafter: its sequences are drafted for together below)
     if (ts == 1 && ps.p->nodes[0].kind == FLYX_NODE_DRAFT && ps.p->nodes[0].arg0 > 0) {
+      if (shared.drafts(idx)) continue;  // (the stack's drafter: its sequences are drafted for together below)
       if (const auto* t = std::get_if<MtpBlock>(ps.p->block[0]);
           t && !t->has_hc && std::holds_alternative<MlpBlock>(ps.s->m->blocks[size_t(t->mlp)]) &&
           (!mtp_blk || mtp_blk == t)) {

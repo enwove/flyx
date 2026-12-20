@@ -2910,8 +2910,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     // (a graph of the whole round holds its capture's drafting)
     if (it != B.graphs.end() && !rows_only) drafted = it->second.drafted;
     B.draft_seqs += drafted.seqs;
-    B.draft_groups += drafted.groups;
-    B.draft_side += drafted.side;
     for (int i = 0; i < n; ++i) {
       auto& stats = seqs[i]->graph_stats;
       ++(it != B.graphs.end() ? stats.from_graph : stats.without_graph);
