@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 
+#include "models/formats/buffered_parser.h"
 #include "models/formats/calls.h"
 #include "models/formats/parse_util.h"
 
@@ -30,27 +31,12 @@ std::string_view recipient(std::string_view header) {
   return header.substr(from, end == std::string_view::npos ? std::string_view::npos : end - from);
 }
 
-class MuseGlimmerParser final : public interfaces::OutputParser {
+class MuseGlimmerParser final : public BufferedParser {
  public:
   MuseGlimmerParser(bool in_reasoning, const std::vector<ojson>* tools)
       : tools_(tools && !tools->empty() ? tools : nullptr),
         mode_(in_reasoning ? kReasoning : kHeader),
         messages_(in_reasoning ? 1 : 0) {}
-
-  std::vector<OutputEvent> feed(std::string_view text) override {
-    std::vector<OutputEvent> ev;
-    buf_.append(text);
-    run(&ev, false);
-    return ev;
-  }
-
-  std::vector<OutputEvent> finish() override {
-    std::vector<OutputEvent> ev;
-    run(&ev, true);
-    return ev;
-  }
-
-  int tool_calls() const override { return n_calls_; }
 
  private:
   enum Mode { kHeader, kReasoning, kText, kTool };
@@ -72,7 +58,7 @@ class MuseGlimmerParser final : public interfaces::OutputParser {
     call_.clear();
   }
 
-  void run(std::vector<OutputEvent>* ev, bool final) {
+  void run(std::vector<OutputEvent>* ev, bool final) override {
     for (;;) {
       if (mode_ == kHeader) {
         const size_t m = buf_.find(kMessage);
@@ -118,11 +104,10 @@ class MuseGlimmerParser final : public interfaces::OutputParser {
   }
 
   const std::vector<ojson>* tools_;  // null: the request offers none, a message to a tool is text
-  std::string buf_, call_;
+  std::string call_;
   // The generation prompt ends "<|start|>assistant": the reply's first message's header; or inside a message to
   // self: its body.
   Mode mode_;
-  int n_calls_ = 0;
   int messages_;  // messages begun (their headers read, or the prompt's)
 };
 
