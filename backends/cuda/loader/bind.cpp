@@ -2831,17 +2831,20 @@ const char* moe_latent_side_rule(const flyx_model_desc& d, int i) {
 
 // The rules of ABI 142's modes this backend runs past HC READ and WRITE's and the gated delta product's, in
 // abi_checks.h's words and cpu_ref's order (the weights', then each block's in block order): FLYX_ACT_F32 on F32 or
-// BF16 weights alone (lin_f32 holds them exact); an attention block's DSA (dsa_refusal, cpu_ref's index_mode_refusal
-// in its block loop); a squared-ReLU MLP's or experts' (relu2_rule); latent experts and side rows
-// (moe_latent_side_rule); the bias on the logits with its router_bias and sigmoid gating and not beside a logit bias
-// (moe_route's bias_on_logits).  On the description before anything is bound, not in the binds: open refuses them in
-// these words before any device work, drafters' and paged layers' blocks too.
+// BF16 weights alone (lin_f32 holds them exact), of the blocks that read it (act_f32_reader: routers and the linears
+// bound through lin_f32 or dsa_head_weights; lin and the presplit and fused GEMMs give bf16 inputs past
+// FLYX_MAX_ROWS rows); an attention block's DSA (dsa_refusal, cpu_ref's index_mode_refusal in its block loop); a
+// squared-ReLU MLP's or experts' (relu2_rule); latent experts and side rows (moe_latent_side_rule); the bias on the
+// logits with its router_bias and sigmoid gating and not beside a logit bias (moe_route's bias_on_logits).  On the
+// description before anything is bound, not in the binds: open refuses them in these words before any device work,
+// drafters' and paged layers' blocks too.
 std::string abi142_refusal(const flyx_model_desc& d) {
   namespace ac = interfaces::abi_checks;
   for (int i = 0; d.weights && i < d.n_weights; ++i) {
     const flyx_weight& w = d.weights[i];
     if (w.activations == FLYX_ACT_F32 && w.t && w.t->dtype != FLYX_DT_F32 && w.t->dtype != FLYX_DT_BF16)
       return ac::weight_refusal(i, ac::kActF32Dtype);
+    if (w.activations == FLYX_ACT_F32 && !ac::act_f32_reader(d, i)) return ac::weight_refusal(i, ac::kActF32Reader);
   }
   for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];

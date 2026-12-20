@@ -152,7 +152,20 @@ inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
          w.latent_norm = m.blocks[M::kMoe].moe.latent_norm;
        },
        ""},
-      {"FLYX_ACT_F32 on a BF16 weight", [](M& m) { m.weights[M::kBf16Weight].activations = FLYX_ACT_F32; }, ""},
+      {"FLYX_ACT_F32 on a BF16 router",
+       [](M& m) {
+         flyx_moe_block& e = m.blocks[M::kMoe].moe;
+         m.weights[size_t(e.router)].activations = FLYX_ACT_FORMAT;
+         e.router = M::kBf16Weight;
+         m.weights[M::kBf16Weight].activations = FLYX_ACT_F32;
+       },
+       ""},
+      {"FLYX_ACT_F32 on a BF16 weight that no router reads",
+       [](M& m) { m.weights[M::kBf16Weight].activations = FLYX_ACT_F32; },
+       ac::weight_refusal(M::kBf16Weight, ac::kActF32Reader)},
+      {"FLYX_ACT_F32 on an MLP's up projection",
+       [](M& m) { m.weights[size_t(m.blocks[M::kMlp].mlp.up)].activations = FLYX_ACT_F32; },
+       ac::weight_refusal(M().blocks[M::kMlp].mlp.up, ac::kActF32Reader)},
       {"FLYX_ACT_F32 on a Q8_0 weight", [](M& m) { m.weights[M::kQ8Weight].activations = FLYX_ACT_F32; },
        ac::weight_refusal(M::kQ8Weight, f32_dtype)},
       {"FLYX_ACT_F32 on an F16 weight", [](M& m) { m.weights[M::kF16Weight].activations = FLYX_ACT_F32; },

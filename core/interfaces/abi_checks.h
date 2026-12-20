@@ -275,5 +275,22 @@ inline constexpr const char* kMtpMoeNorm = "a non-HC MTP's MoE without its own n
 
 // FLYX_ACT_F32 (2.2; weight_refusal's).
 inline constexpr const char* kActF32Dtype = "FLYX_ACT_F32 on a weight neither F32 nor BF16";
+inline constexpr const char* kActF32Reader =
+    "FLYX_ACT_F32 on a weight no MoE router, DSA index_w or rel_attn sink_proj, k_conv_proj or v_conv_proj reads";
+
+// Whether weight `w` is one a backend reads with float32 inputs where FLYX_ACT_F32 marks it (an MoE block's router,
+// a DSA attention's index_w, a rel_attn block's sink_proj, k_conv_proj or v_conv_proj: the CUDA backend's lin_f32 and
+// dsa_head_weights), checked after kActF32Dtype.
+inline bool act_f32_reader(const flyx_model_desc& d, int w) {
+  for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if ((b.kind == FLYX_BLOCK_MOE && b.moe.router == w) ||
+        (b.kind == FLYX_BLOCK_ATTN && b.attn.index_mode == FLYX_INDEX_DSA && b.attn.index_w == w) ||
+        (b.kind == FLYX_BLOCK_REL_ATTN &&
+         (b.rel_attn.sink_proj == w || b.rel_attn.k_conv_proj == w || b.rel_attn.v_conv_proj == w)))
+      return true;
+  }
+  return false;
+}
 
 }  // namespace flyx::interfaces::abi_checks

@@ -2943,6 +2943,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (w.activations == FLYX_ACT_F32 && w.t->dtype != FLYX_DT_F32 && w.t->dtype != FLYX_DT_BF16)
         throw std::runtime_error(
             flyx::interfaces::abi_checks::weight_refusal(i, flyx::interfaces::abi_checks::kActF32Dtype));
+      // the weights the CUDA backend reads with float32 inputs alone (abi_checks.h act_f32_reader), as it refuses
+      if (w.activations == FLYX_ACT_F32 && !flyx::interfaces::abi_checks::act_f32_reader(*desc, i))
+        throw std::runtime_error(
+            flyx::interfaces::abi_checks::weight_refusal(i, flyx::interfaces::abi_checks::kActF32Reader));
       if (lookup_tables.count(i)) {
         flyx::backends::PackedRows::Options ple_opts{};
         ple_opts.io_threads = 0;  // single-threaded reference backend: run page reads inline without worker threads
