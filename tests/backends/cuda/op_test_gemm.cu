@@ -592,9 +592,11 @@ void test_gemm_tables_compiled() {
     if (t::kRules[i].sku >= 0) shapes.insert({t::kRules[i].n, t::kRules[i].k});
   for (const auto& r : t::kBf16Rows) shapes.insert({r.n_min + 1, r.k_min + 1});  // in a box of the rules for the rest
   long checked = 0, missing = 0;
-  auto has = [&](unsigned mask, int cfg, const char* what, int tuning, int bucket, std::pair<int, int> s, int rows) {
+  // A mask of 32 bits, or the NVFP4 configurations' of 64.
+  auto has = [&](unsigned long long mask, int cfg, const char* what, int tuning, int bucket, std::pair<int, int> s,
+                 int rows) {
     ++checked;
-    if (cfg >= 0 && cfg < 32 && (mask >> cfg & 1u)) return;
+    if (cfg >= 0 && cfg < 64 && (mask >> cfg & 1ull)) return;
     if (++missing <= 8)
       std::printf("       %s, table %s, the cubin of bucket %d, %d x %d, %d rows: configuration %d not compiled\n",
                   what, tuning < 0 ? "defaults" : t::kSkus[tuning].name, bucket, s.first, s.second, rows, cfg);

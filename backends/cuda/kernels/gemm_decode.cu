@@ -44,10 +44,10 @@ __host__ __device__ constexpr bool fp4_skinny_active(int cc) {
   (void)cc;
   return true;
 #else
-  const unsigned mask = tables::kReachFp4Skinny[tables::arch_bucket(cc)][R16 ? 1 : 0];
+  const unsigned long long mask = tables::kReachFp4Skinny[tables::arch_bucket(cc)][R16 ? 1 : 0];
   bool hit = false;
 #define X(i, span, ch, nt, w, u, bn, cw, st, sp) \
-  if ((mask & (1u << i)) && span == SPAN && ch == CH && nt == NT && w == WARPS && u == UNROLL) hit = true;
+  if ((mask & (1ull << i)) && span == SPAN && ch == CH && nt == NT && w == WARPS && u == UNROLL) hit = true;
   FLYX_FP4_SKINNY(X)
 #undef X
   return hit;
@@ -62,10 +62,10 @@ __host__ __device__ constexpr bool fp4_mt_active(int cc) {
   (void)cc;
   return true;
 #else
-  const unsigned mask = tables::kReachFp4Skinny[tables::arch_bucket(cc)][1];
+  const unsigned long long mask = tables::kReachFp4Skinny[tables::arch_bucket(cc)][1];
   bool hit = false;
 #define X(i, span, ch, nt, w, u, bn, cw, st, sp) \
-  if ((mask & (1u << i)) && span == SPAN && ch == CH && w == CH) hit = true;
+  if ((mask & (1ull << i)) && span == SPAN && ch == CH && w == CH) hit = true;
   FLYX_FP4_SKINNY(X)
 #undef X
   return hit;
@@ -998,7 +998,7 @@ bool gemm_fp4_cfg_compiled(int cfg, int rows) {
   const int arch = compiled_arch();
   if (arch <= 0 || cfg < 0 || cfg >= FLYX_FP4_SKINNY_COUNT) return false;
   const int b = tables::arch_bucket(arch), hi = rows > 8 ? 1 : 0;
-  return (tables::kReachFp4Skinny[b][hi] & (1u << cfg)) != 0;
+  return (tables::kReachFp4Skinny[b][hi] & (1ull << cfg)) != 0;
 #endif
 }
 

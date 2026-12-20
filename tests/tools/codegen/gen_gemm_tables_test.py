@@ -617,7 +617,7 @@ mt_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + MT_SHAPE})
 check(mt_t is not None, "a table with a rule of 17..64 rows generates", err)
 if plain_t and mt_t:
     reach = lambda t: [l for l in t.split("\n")
-                       if l.startswith("inline constexpr unsigned kReach") and "Bf16Mt" not in l]
+                       if re.match(r"inline constexpr unsigned (long long )?kReach", l) and "Bf16Mt" not in l]
     check(reach(mt_t) == reach(plain_t), "its rule reaches no 1..16-row kernel",
           [a for a, b in zip(reach(mt_t), reach(plain_t)) if a != b])
     mt_reach = lambda t: [int(v.rstrip("u"), 16) for v in
