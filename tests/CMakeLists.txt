@@ -375,6 +375,10 @@ flyx_register_test(step_preflight step_preflight_test)
 # Single-source-of-truth CUDA prefill workspace layout exactness & step floors across all model families (pure CPU).
 flyx_add_unit_test(prefill_workspace_layout_test backends/cuda/runtime/prefill_workspace_layout_test.cpp)
 flyx_register_test(prefill_workspace_layout prefill_workspace_layout_test)
+# What a round's attention reads of a cache with a low-bit copy: the sequence's own method and switch say, never what a
+# plan bound, so a drafter's bytes that change the placement change no read (Gate 4) (pure CPU).
+flyx_add_unit_test(strata_phase_test backends/cuda/runtime/strata_phase_test.cpp)
+flyx_register_test(strata_phase strata_phase_test)
 flyx_add_unit_test(slot_owner_test backends/cuda/runtime/paged/slot_owner_test.cpp)
 flyx_register_test(slot_owner slot_owner_test)
 # A visit's K/V plane objects against the cache a sequence sizes: slots per plane, ring exact (pure CPU, no CUDA).
@@ -386,14 +390,14 @@ flyx_register_test(kv_slot_policy kv_slot_policy_test)
 # Where a paged K/V plane or ShortConv window range lives between passes, and where a restore writes it (pure CPU).
 flyx_add_unit_test(paged_home_test backends/cuda/runtime/paged/paged_home_test.cpp)
 flyx_register_test(paged_home paged_home_test)
-# One span allocator for the pinned and pageable host pools over mock chunk backing: coalescing, budget-bounded
-# growth, all-or-nothing batches, trim of empty top chunks, transient vs persistent spans (pure CPU, no CUDA).
-flyx_add_unit_test(host_span_pool_test backends/cuda/runtime/paged/host_span_pool_test.cpp)
-target_sources(host_span_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/host_span_pool.cpp)
 # Where a paged weight's bytes are once a plan binds it: resident, host, the pool's high zone (a decode-only part a
 # prefill leaves unread there, with no host copy), or refused as lost (pure CPU).
 flyx_add_unit_test(weight_home_test backends/cuda/runtime/paged/weight_home_test.cpp)
 flyx_register_test(weight_home weight_home_test)
+# One span allocator for the pinned and pageable host pools over mock chunk backing: coalescing, budget-bounded
+# growth, all-or-nothing batches, trim of empty top chunks, transient vs persistent spans (pure CPU, no CUDA).
+flyx_add_unit_test(host_span_pool_test backends/cuda/runtime/paged/host_span_pool_test.cpp)
+target_sources(host_span_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/host_span_pool.cpp)
 flyx_register_test(host_span_pool host_span_pool_test)
 # A pass's eviction segments, their fences checked at translation, and a phase switch's in-place swaps as
 # TransferEngine's online batches (pure CPU).
@@ -1035,6 +1039,10 @@ add_test(NAME committed_sessions COMMAND committed_sessions_test)
 # The bound session's K/V geometry through every runtime plan, projection and cache (pure CPU, no CUDA).
 flyx_add_unit_test(kv_geometry_identity_test core/exec/kv_geometry_identity_test.cpp)
 add_test(NAME kv_geometry_identity COMMAND kv_geometry_identity_test)
+# A load's K/V read config: --kv-method auto's switch, the open's lock and the planner's floor under it, and what the
+# planner is told to force (pure CPU).
+flyx_add_unit_test(kv_read_config_test core/exec/kv_read_config_test.cpp)
+add_test(NAME kv_read_config COMMAND kv_read_config_test)
 
 # A visit's packed Strata copy (kv_draft) against the cache a sequence sizes (pure CPU, no CUDA).
 flyx_add_unit_test(kv_draft_fit_test backends/cuda/runtime/paged/kv_draft_fit_test.cpp)

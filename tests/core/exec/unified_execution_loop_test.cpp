@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -583,6 +584,45 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
       }
     }
     CHECK(any_draft_host_read);
+  }
+
+  // 5) --kv-method auto's switch (KvIndexerSpec::min_read_ctx, a position): below it the indexed candidate is never
+  //    tried, so neither the cost that picked it in 2), an indexed layout still active, nor exact K/V overflowing VRAM
+  //    (where a drafter's bytes can push an exact plan) puts a round on the copy (Gate 4).  At or past it the choice
+  //    is the planner's as before, and a forced copy (--kv-method strata, a switch inside the context) is not floored.
+  //    Fresh planners: the decode layout cache is keyed per load, whose indexer is fixed.
+  {
+    const uint64_t tight_vram = 2800ull << 20;
+    auto with_switch = [&](PlanRequest req, int min_read_ctx) {
+      KvIndexerSpec spec = KvIndexerSpec::pair_indexer("strata-2bit", 2);
+      spec.min_read_ctx = min_read_ctx;
+      req.work.kv_indexer = spec;
+      return req;
+    };
+    auto solve = [](const PlanRequest& req, int64_t ctx) {
+      UnifiedPlanner fresh;
+      return fresh.solve_decode_layout(req, ctx);
+    };
+    const auto base = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, std::nullopt);
+    const UnifiedPlan no_floor = solve(with_switch(base, 0), 131072);
+    CHECK(no_floor.ok && no_floor.kv_indexed);  // as 2): the cost picks the copy
+    const UnifiedPlan past = solve(with_switch(base, INT32_MAX), 131072);
+    CHECK(past.ok && !past.kv_indexed);
+    const auto active = make_req(131072, 131072, tight_vram, /*active_indexed=*/true, std::nullopt);
+    const UnifiedPlan past_active = solve(with_switch(active, INT32_MAX), 131072);
+    CHECK(past_active.ok && !past_active.kv_indexed);
+    const UnifiedPlan inside = solve(with_switch(base, 65536), 131072);
+    CHECK(inside.ok && inside.kv_indexed);
+    const auto forced = make_req(131072, 131072, tight_vram, false, true);
+    const UnifiedPlan forced_past = solve(with_switch(forced, INT32_MAX), 131072);
+    CHECK(forced_past.ok && forced_past.kv_indexed);
+    // Exact overflowing VRAM: with no floor the copy is tried and taken; under the switch the plan stays exact, its
+    // K/V read exactly wherever the walk placed it.
+    const auto overflow = make_req(/*active_ctx=*/524288, /*max_ctx=*/524288, /*dev_bytes=*/1200ull << 20, false);
+    const UnifiedPlan overflow_free = solve(with_switch(overflow, 0), 524288);
+    CHECK(overflow_free.ok && overflow_free.kv_indexed);
+    const UnifiedPlan overflow_past = solve(with_switch(overflow, INT32_MAX), 524288);
+    CHECK(!overflow_past.kv_indexed);
   }
 }
 

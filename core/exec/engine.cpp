@@ -1101,11 +1101,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       return kv_option_value(interfaces::backend_opt_get(clean_backend_opts, key), fallback);
     };
     const int bits = kv_method.bits;
-    kv_config_.indexer = interfaces::KvIndexerSpec::pair_indexer(
+    kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
         "strata-" + std::to_string(bits) + "bit", bits,
         option("strata_denom", kv_storage::strata_default_denom(bits)),
         option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
-        option("strata_recent", 0));
+        option("strata_recent", 0)));
   }
   if (opt_.vision && !opt_.mmproj_file.empty() && !model_->vision())
     return *err = "--mmproj " + opt_.mmproj_file + ": file is not a supported vision projector (mmproj)", false;
@@ -2192,7 +2192,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (ple && open_oo.ple_placement == FLYX_PLE_AUTO)
     open_oo.ple_placement = ple->read_at ? FLYX_PLE_DISK : FLYX_PLE_HOST;
   open_oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
-  open_oo.auto_from = tiers.gpu >= 0 && tiers.ram != 0 ? tiers.gpu : INT32_MAX;
+  open_oo.auto_from = tiers.open_auto_from();
   open_oo.kv_fp8 = opt_.kv == FLYX_KV_FP8;
   open_oo.vision_device = vdev_abi;
   open_oo.vision_quant = vquant_abi;
@@ -3873,7 +3873,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.is_decode_round = is_decode_round;
   wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   wb.kv_draft = uses_kv_indexer();
-  wb.force_kv_indexed = kv_config_.force_indexed();
+  wb.force_kv_indexed = kv_config_.force_indexed(opt_.max_ctx);
   wb.kv_indexer = kv_config_.indexer;
   wb.speculation = has_drafter();
   wb.expert_group_size = default_expert_group_size();

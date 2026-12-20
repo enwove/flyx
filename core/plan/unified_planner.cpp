@@ -2601,7 +2601,9 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   const bool force_exact = req.work.force_kv_indexed.has_value() && !*req.work.force_kv_indexed;
   const bool force_indexed =
       !paged_kv_off && req.work.kv_draft && req.work.force_kv_indexed.has_value() && *req.work.force_kv_indexed;
-  const bool can_indexed = !paged_kv_off && req.work.kv_draft && !force_exact;
+  // Below the indexer's min_read_ctx (auto's switch) the copy is not read, so its candidate is not tried.
+  const bool can_indexed = !paged_kv_off && req.work.kv_draft && !force_exact &&
+                           active_ctx >= int64_t(top_idx_spec.min_read_ctx);
 
   SteadyCandidate winner;
   if (force_indexed) {

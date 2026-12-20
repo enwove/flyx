@@ -56,6 +56,7 @@
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/ple_prefetch.h"
+#include "backends/cuda/runtime/strata_phase.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
@@ -1423,9 +1424,6 @@ inline size_t target_start(const flyx_plan* p) {
   return i;
 }
 
-// What a round's attention reads of a cache with a low-bit copy: the cache (every position), the
-// copy (strata attention), or both, the copy's output replacing the rows at the switch or past it.
-enum StrataPhase { kStrataNone, kStrataAll, kStrataBoth };
 // FLYX_KV_AUTO's switch where neither a backend option, the layout (ABI 60) nor the open sets one: this many
 // positions past the device's part of the K/V.  Once a session spills into host memory, switching immediately (0 host
 // overhang) avoids sizing the device staging window for a 32K exact host suffix and keeps long-context budgeting
