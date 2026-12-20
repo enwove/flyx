@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Kernel tests: bf16 GEMMs: every path against linear, and the SwiGLU epilogue.
+// Kernel tests: bf16 GEMMs: every path against linear, and the SwiGLU epilogue; NVFP4 weights' wide-tile TMA decode
+// GEMM against float64 and the plain kernel's bits.
 #include "tests/backends/cuda/op_test.cuh"
 
 #include <set>
@@ -8,6 +9,8 @@
 #include "flyx/gemm_tables.inc"
 
 namespace flyx::optest {
+
+void test_gemm_fp4_tma();
 
 void test_gemm() {
   std::printf("gemm\n");
@@ -157,6 +160,199 @@ void test_gemm() {
     std::printf("  %-4s skinny: a captured launch's node keeps its carveout (%d of %d)\n",
                 kept == nodes && nodes == 6 ? "ok" : "FAIL", kept, nodes);
     g_fail += kept != nodes || nodes != 6;
+  }
+  test_gemm_fp4_tma();  // the decode GEMMs of NVFP4 weights on wide TMA tiles (the shard's gemm tests run test_gemm)
+}
+
+namespace {
+// A device array's float32 bits.
+std::vector<uint32_t> bits_of(const float* p, size_t n) {
+  CK(cudaDeviceSynchronize());
+  std::vector<uint32_t> b(n);
+  CK(cudaMemcpy(b.data(), p, n * 4, cudaMemcpyDeviceToHost));
+  return b;
+}
+// The largest |a - b| of two runs' outputs as float32 (0 where every bit agrees).
+double max_diff(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+  double d = a.size() == b.size() ? 0.0 : std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+    if (a[i] == b[i]) continue;
+    float x, y;
+    std::memcpy(&x, &a[i], 4);
+    std::memcpy(&y, &b[i], 4);
+    d = std::max(d, std::isfinite(x - y) ? double(std::fabs(x - y)) : std::numeric_limits<double>::infinity());
+    if (d == 0) d = std::numeric_limits<double>::min();  // +0 against -0: bits that differ
+  }
+  return d;
+}
+}  // namespace
+
+// NVFP4 weights' 1..16-row GEMM on the wide-tile TMA kernel (gemm_fp4_tma, sm_120a: every configuration with a TMA
+// tile, through gemm_fp4_skinny_cfg as the engine runs them) on Muse Glimmer 1.5 30B's shapes (attention q|k|v and
+// out, gate|up, down, the head of 202048 columns), a partial tile and chunks of no span: against float64 (linear_a16
+// of dequant_nvfp4 on bf16 inputs, its row scale after the sum) on a sample of the columns at 1, 2, 4, 7, 8, 12, 15 and
+// 16 rows; bit for bit the plain kernel of the same K partition, adding onto y and not, both schedules (split with the
+// round scratch, and without it: whole tiles); each row the bits it has alone; and the kernel not taken where it
+// cannot run.
+void test_gemm_fp4_tma() {
+  std::printf("nvfp4 decode GEMM on wide TMA tiles (gemm_fp4_tma)\n");
+  const bool tma = gemm_fp4_tma_supported();
+  // Scratches for K up to 19968 (the main one's planes hold 16384 values a row): with the round scratch, and without.
+  const int kmax = 19968;
+  const size_t b_split = scratch_bytes(16, kmax, true, false, true, true, 0);
+  const size_t b_whole = scratch_bytes(16, kmax, false, false, true, true, 0);
+  static const Scratch sc_split = scratch_in(dev<unsigned char>(b_split), b_split, 16, kmax, true, false, 0);
+  static const Scratch sc_whole = scratch_in(dev<unsigned char>(b_whole), b_whole, 16, kmax, false, false, 0);
+  Launch on[2] = {TL, TL};
+  on[0].scratch = &sc_split;
+  on[1].scratch = &sc_whole;
+  struct Shape { int N, K; bool every; };  // every: each K partition at each row count (else (128, 4) at 1, 8, 16)
+  const int row_counts[] = {1, 2, 4, 7, 8, 12, 15, 16};
+  for (const Shape s : {Shape{8704, 6656, true}, Shape{6656, 4096, true}, Shape{39936, 6656, true},
+                        Shape{6656, 19968, true}, Shape{202048, 6656, false}, Shape{1000, 2560, true},
+                        Shape{200, 256, true}}) {
+    seed("gemm fp4 tma", s.N, s.K);
+    const size_t QB = size_t(s.N) * s.K / 2, SB = size_t(s.N) * s.K / 16;
+    std::vector<uint8_t> q(QB), sv(SB);
+    for (size_t i = 0; i < QB; i += 4) {
+      const uint32_t r = uint32_t(rng());
+      for (size_t b = 0; b < 4 && i + b < QB; ++b) q[i + b] = uint8_t(r >> (8 * b));
+    }
+    for (auto& b : sv) b = uint8_t(0x28 + rng() % 0x30);  // e4m3 roughly 2^-2 .. 2^4, no NaN
+    Vec rsv(s.N);
+    for (auto& v : rsv) v = double(float(0.01 + 0.01 * double(rng() % 1000) / 1000.0));
+    const Vec x = randv(size_t(16) * s.K), y0 = randv(size_t(16) * s.N);
+    uint8_t *dq = dev<uint8_t>(QB), *ds = dev<uint8_t>(SB);
+    CK(cudaMemcpy(dq, q.data(), QB, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(ds, sv.data(), SB, cudaMemcpyHostToDevice));
+    float *drs = up(rsv), *dx = up(x), *dy0 = up(y0), *dy = dev<float>(size_t(16) * s.N), *d1 = dev<float>(s.N);
+    bf16* dxh = up_bf16(x);  // the rows as gemm_fp4_skinny_cfg splits them (bf16 of their float32 values)
+    // The columns checked against float64: the first, the last tile's and some between.
+    std::vector<int> cols;
+    for (int c = 0; c < s.N; ++c)
+      if (c < 48 || c >= s.N - 80) cols.push_back(c);
+    for (int i = 0; i < 72 && s.N > 128; ++i) cols.push_back(48 + int(rng() % uint32_t(s.N - 128)));
+    const int nc = int(cols.size());
+    std::vector<uint8_t> qc(size_t(nc) * s.K / 2), scv(size_t(nc) * s.K / 16);
+    for (int j = 0; j < nc; ++j) {
+      std::memcpy(&qc[size_t(j) * s.K / 2], &q[size_t(cols[j]) * s.K / 2], s.K / 2);
+      std::memcpy(&scv[size_t(j) * s.K / 16], &sv[size_t(cols[j]) * s.K / 16], s.K / 16);
+    }
+    const float one = 1.f;
+    flyx_tensor_view tq{"q", FLYX_DT_NVFP4, 2, {nc, s.K}, qc.data(), qc.size()};
+    flyx_tensor_view ts{"s", FLYX_DT_F8E4M3, 2, {nc, s.K / 16}, scv.data(), scv.size()};
+    flyx_tensor_view t2{"s2", FLYX_DT_F32, 1, {1}, &one, 4};
+    Vec w = ops::dequant_nvfp4(&tq, &ts, &t2), dot(size_t(16) * nc);
+    flyx_tensor_view dense{"w", FLYX_DT_F64, 2, {nc, s.K}, w.data(), w.size() * sizeof(double)};
+    ops::linear_a16(x.data(), 16, s.K, &dense, nc, dot.data());  // bf16 inputs, as every NVFP4 path takes them
+    auto reset = [&](int rows) { CK(cudaMemcpy(dy, dy0, size_t(rows) * s.N * 4, cudaMemcpyDeviceToDevice)); };
+    const std::string tag = std::to_string(s.N) + "x" + std::to_string(s.K);
+    // Configuration c on rows r0.. into out, as the engine runs it (gemm_fp4_skinny_cfg of float32 rows, where this
+    // build has its kernels) or straight on the TMA kernel (bf16 rows): whether it ran.
+    auto run = [&](int c, bool direct, int r0, int rows, bool acc, float* out, const Launch& L) {
+      if (direct)
+        return gemm_fp4_tma(dxh + size_t(r0) * s.K, dq, ds, drs, s.N, s.K, out, s.N, rows, acc, kFp4Configs[c], L);
+      if (!gemm_fp4_cfg_compiled(c, rows)) return false;
+      gemm_fp4_skinny_cfg(c, dx + size_t(r0) * s.K, s.K, dq, ds, drs, s.N, s.K, out, s.N, rows, acc, L);
+      return true;
+    };
+    long checked = 0, wrong = 0, alone = 0, alone_wrong = 0, direct_runs = 0;
+    double err = 0, diff = 0;
+    for (int chunks : {4, 8, 16}) {
+      if (!s.every && chunks != 4) continue;
+      std::vector<int> tiles;  // the partition's TMA configurations
+      for (int c = 0; c < kFp4ConfigCount; ++c)
+        if (kFp4Configs[c].bn && kFp4Configs[c].span == 128 && kFp4Configs[c].chunks == chunks) tiles.push_back(c);
+      for (int rows : row_counts) {
+        if (!s.every && rows != 1 && rows != 8 && rows != 16) continue;
+        int plain = -1;  // the partition's first plain configuration this build has for the rows
+        for (int c = 0; c < kFp4ConfigCount && plain < 0; ++c) {
+          const Fp4Config& f = kFp4Configs[c];
+          if (!f.bn && f.span == 128 && f.chunks == chunks && gemm_fp4_cfg_compiled(c, rows)) plain = c;
+        }
+        if (plain < 0) continue;
+        for (bool acc : {false, true}) {
+          reset(rows);
+          gemm_fp4_skinny_cfg(plain, dx, s.K, dq, ds, drs, s.N, s.K, dy, s.N, rows, acc, on[0]);
+          const std::vector<uint32_t> base = bits_of(dy, size_t(rows) * s.N);
+          for (int c : tiles)
+            for (bool direct : {true, false})
+              for (const Launch& L : on) {
+                if (&L != &on[0] && !kFp4Configs[c].split) continue;  // a whole-tile configuration takes no scratch
+                reset(rows);
+                if (!run(c, direct, 0, rows, acc, dy, L)) continue;
+                const std::vector<uint32_t> got = bits_of(dy, size_t(rows) * s.N);
+                ++checked;
+                direct_runs += direct;
+                const double d = max_diff(got, base);
+                wrong += d != 0;
+                diff = std::max(diff, d);
+                // against float64 on the sampled columns
+                Vec gv(size_t(rows) * nc), want(gv.size());
+                for (int r = 0; r < rows; ++r)
+                  for (int j = 0; j < nc; ++j) {
+                    float f;
+                    std::memcpy(&f, &got[size_t(r) * s.N + cols[j]], 4);
+                    gv[size_t(r) * nc + j] = f;
+                    want[size_t(r) * nc + j] = dot[size_t(r) * nc + j] * rsv[cols[j]] +
+                                               (acc ? double(float(y0[size_t(r) * s.N + cols[j]])) : 0.0);
+                  }
+                err = std::max(err, relative_error(gv, want));
+              }
+        }
+      }
+      // A row's bits alone (one row: the 1..8-row instance) as among 16 (the 9..16-row instance).
+      for (int c : tiles)
+        for (bool direct : {true, false}) {
+          if (!run(c, direct, 0, 16, false, dy, on[0])) continue;
+          const std::vector<uint32_t> all = bits_of(dy, size_t(16) * s.N);
+          for (int r : {0, 3, 8, 15}) {
+            if (!run(c, direct, r, 1, false, d1, on[0])) continue;
+            const std::vector<uint32_t> row = bits_of(d1, s.N);
+            ++alone;
+            const double d = max_diff(row, std::vector<uint32_t>(all.begin() + size_t(r) * s.N,
+                                                                 all.begin() + size_t(r + 1) * s.N));
+            alone_wrong += d != 0;
+            diff = std::max(diff, d);
+          }
+        }
+    }
+    const bool covered = checked > 0 && (!tma || (direct_runs > 0 && alone > 0));
+    const bool ok_err = err <= 2e-5 && covered;
+    std::printf("  %-4s nvfp4 tma %s, rows 1..16 against float64 (%d columns)   rel err %.2e (tol 2e-05)\n",
+                ok_err ? "ok" : "FAIL", tag.c_str(), nc, err);
+    std::printf("  %-4s nvfp4 tma %s: the plain kernel's bits, adding and not, either schedule (%ld of %ld runs "
+                "differ, %ld on the TMA kernel); a row alone (%ld of %ld differ); max |diff| %.2e\n",
+                wrong == 0 && alone_wrong == 0 && covered ? "ok" : "FAIL", tag.c_str(), wrong, checked, direct_runs,
+                alone_wrong, alone, diff);
+    g_fail += !ok_err || wrong != 0 || alone_wrong != 0;
+    for (void* p : std::initializer_list<void*>{dq, ds, drs, dx, dy0, dy, d1, dxh}) CK(cudaFree(p));
+  }
+  // Where it cannot run, gemm_fp4_tma launches nothing and says so: K % 256, more than 16 rows, a plain configuration;
+  // a TMA configuration does run on a GPU that has the kernel.
+  {
+    const int N = 256, K = 512;
+    uint8_t *dq = dev<uint8_t>(size_t(N) * K / 2), *ds = dev<uint8_t>(size_t(N) * K / 16);
+    float *drs = dev<float>(N), *dy = dev<float>(size_t(16) * N);
+    bf16* xh = dev<bf16>(size_t(17) * K);
+    int tma_cfg = -1, plain_cfg = -1;
+    for (int c = 0; c < kFp4ConfigCount; ++c) {
+      if (kFp4Configs[c].bn && tma_cfg < 0) tma_cfg = c;
+      if (!kFp4Configs[c].bn && kFp4Configs[c].span == 128 && plain_cfg < 0) plain_cfg = c;
+    }
+    bool ok = tma_cfg >= 0 && plain_cfg >= 0;
+    if (ok) {
+      const Fp4Config& t = kFp4Configs[tma_cfg];
+      ok = !gemm_fp4_tma(xh, dq, ds, drs, N, K + 64, dy, N, 4, false, t, on[0]) &&
+           !gemm_fp4_tma(xh, dq, ds, drs, N, K, dy, N, 17, false, t, on[0]) &&
+           !gemm_fp4_tma(xh, dq, ds, drs, N, K, dy, N, 4, false, kFp4Configs[plain_cfg], on[0]) &&
+           gemm_fp4_tma(xh, dq, ds, drs, N, K, dy, N, 4, false, t, on[0]) == tma;
+      CK(cudaDeviceSynchronize());
+    }
+    std::printf("  %-4s gemm_fp4_tma: not taken for K %% 256 != 0, 17 rows or a plain configuration; %s on this GPU\n",
+                ok ? "ok" : "FAIL", tma ? "taken" : "not supported");
+    g_fail += !ok;
+    for (void* p : std::initializer_list<void*>{dq, ds, drs, dy, xh}) CK(cudaFree(p));
   }
 }
 

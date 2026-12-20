@@ -565,12 +565,23 @@ void gemm_fp4_rows(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, 
 void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
                   int ldy, int rows, bool accumulate, cudaStream_t st);
 // The compiled NVFP4 1..16-row configurations: (span, chunks) decide the bits,
-// (tile, warps, unroll) only the speed.
+// (tile, warps, unroll) only the speed.  bn != 0: the wide-tile TMA kernel
+// (gemm_fp4_tma: bn weight rows a block, cw consumer warps, stages, split) where
+// the GPU and the call allow it, else k_gemm_skinny_fp4 with (nt, warps, unroll):
+// the same bits.
 struct Fp4Config {
-  int span, chunks, nt, warps, unroll;
+  int span, chunks, nt, warps, unroll, bn, cw, stages, split;
 };
 extern const Fp4Config kFp4Configs[];
 extern const int kFp4ConfigCount;
+// Whether the current device runs gemm_fp4_tma's kernels (CC 12.0, sm_120a; false in builds without sm_120).
+bool gemm_fp4_tma_supported();
+// 1..16 rows of NVFP4 weights on the wide-tile TMA kernel of configuration c (c.bn != 0, c.span 128; K % 256 == 0;
+// xh: the rows' bf16 high parts [rows][K], xh, Q and S 16-byte aligned): the bits k_gemm_skinny_fp4 gives with c's span
+// and chunks.  c.split: blocks share tiles' chunks through the launch's round_parts and round_count where they hold
+// the call, else each block whole tiles (the same bits).  False, launching nothing, where it cannot run.
+bool gemm_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
+                  int ldy, int rows, bool accumulate, const Fp4Config& c, const Launch& L);
 // FP8 weights for the output head (opt-in, KernelOptions::head_fp8): Q [N, K]
 // e4m3 codes, RS [N] = max|W[n]| / 448 (quantize_fp8_rows rounds to nearest).
 void quantize_fp8_rows(const bf16* W, int N, int K, uint8_t* Q, float* RS, cudaStream_t st);
