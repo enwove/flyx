@@ -3762,6 +3762,112 @@ void test_unified_transient_arena_workspace_and_vmm_zero() {
   EXPECT(rt.stream_arena_live_bytes() == 0);
 }
 
+// PagedPassScope::bind_op zeroes the tile counters of a scratch only where the op carved one.  An op that carves
+// none (res_mix, tap, embed: the head step's first ops are the final bank mix and the last feature tap) leaves the
+// pass's RowBufs::scratch where an earlier step's op carved it, in that step's arena slice: released at that step's end
+// and filled by the pulls for later steps, which the fence program orders after that step's compute and not after this
+// one.  Zeroing those counters on the compute stream would write over what such a pull landed there first: DSpark's
+// feature taps for its context step, whose context K/V took zeros for rows of a prompt pass under load (the ring
+// snapshot check of inkling2_cuda_*).  The stand-in for the pull here: the released slice's counters overwritten.
+void test_bind_op_zeroes_only_its_own_counters() {
+  flyx_bmodel bm;
+  bm.hidden = 64;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  constexpr int R = 16;
+  const size_t head_bytes =
+      carve_prefill_workspace(&bm, R, 0, WorkspaceOpKind::head, true, false, 0, nullptr, nullptr);
+  const size_t ws = (head_bytes + g - 1) / g * g;
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  auto add = [&](const char* name, int layer) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, layer};
+    o.bytes = g;
+    return m.add_object(std::move(o));
+  };
+  const int w0 = add("L0", 0);
+  const int w1 = add("L1", 1);
+  auto mk = [&](int v, int obj) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "v" + std::to_string(v);
+    st.visit = v;
+    st.physical_layer = v;
+    st.rows = R;
+    st.workspace_carry_bytes = ws;
+    st.uses = {{obj, 0, g, Access::read, 0, 0, 0, 0}};
+    return st;
+  };
+  m.steps = {mk(0, w0), mk(1, w1)};
+  m.visits = 2;
+  const auto wp = flyx::plan::floor_plan(m);
+  flyx::plan::WalkOptions wo;
+  wo.held_granule_bytes = g;
+  const auto wr = flyx::plan::walk(m, wp, wo);
+  EXPECT(wr.valid);
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.rows = R;
+  req.pass_rows = R;
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 2 * g, nullptr, &wp);
+  publish_flat(rt, flat);
+  for (int k = 0; k < 2; ++k) {
+    const int tid = rt.find_object_by_key(flat.objects[size_t(k)].key);
+    rt.objects().ensure_host_backing(tid, g, HostTier::pinned);
+    std::memset(rt.objects().get(tid).host_ptr(), 0x11 * (k + 1), g);
+    rt.objects().add_host_valid_range(tid, 0, g);
+  }
+
+  CudaStream compute;
+  compute.create();
+  auto counters_hold = [&](const int* dev, size_t n, uint8_t byte) {
+    std::vector<uint8_t> host(n * sizeof(int));
+    CK(cudaMemcpyAsync(host.data(), dev, host.size(), cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+    return std::all_of(host.begin(), host.end(), [&](uint8_t b) { return b == byte; });
+  };
+  auto inside = [](const void* p, const uint8_t* lo, size_t bytes) {
+    const auto* q = static_cast<const uint8_t*>(p);
+    return q >= lo && q < lo + bytes;
+  };
+  ResState res_state{};
+  Pass pass{};
+  pass.rows = R;
+  pass.res = &res_state;
+  {
+    PagedPassScope scope(&bm, compute, R, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/false);
+    EXPECT(scope.plan_active());
+    // Step 0: a layer's op carves a scratch in the step's slice; its counters start at zero.
+    uint8_t* const ws0 = scope.begin_step(FLYX_RES_STEP_LAYER, 0, 0, ws);
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::head, true, false, 0, &pass);
+    const Scratch sc0 = pass.v.b.scratch;
+    EXPECT(sc0.round_count && sc0.round_count_cap > 0 && inside(sc0.round_count, ws0, ws));
+    EXPECT(counters_hold(sc0.round_count, sc0.round_count_cap, 0x00));
+    scope.end_step();
+    // A later step's pull lands in the slice step 0 released.
+    CK(cudaMemsetAsync(sc0.round_count, 0x5A, sc0.round_count_cap * sizeof(int), compute));
+    // Step 1's first op carves no scratch: the scratch stays step 0's, and nothing is written there.
+    uint8_t* const ws1 = scope.begin_step(FLYX_RES_STEP_LAYER, 1, 0, ws);
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::res_mix, false, false, 0, &pass);
+    EXPECT(pass.v.b.scratch.round_count == sc0.round_count);
+    EXPECT(counters_hold(sc0.round_count, sc0.round_count_cap, 0x5A));
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::tap, false, false, 0, &pass);
+    EXPECT(counters_hold(sc0.round_count, sc0.round_count_cap, 0x5A));
+    // An op of step 1 that carves a scratch zeroes the counters it carved, in step 1's slice.
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::head, true, false, 0, &pass);
+    const Scratch sc1 = pass.v.b.scratch;
+    EXPECT(sc1.round_count && inside(sc1.round_count, ws1, ws));
+    EXPECT(counters_hold(sc1.round_count, sc1.round_count_cap, 0x00));
+    scope.end_step();
+  }
+  EXPECT(rt.stream_arena_live_bytes() == 0);
+}
+
 // B1 + S1: direct unaligned row pass acquires only live-root slices and releases dead slices on step exit
 // (never whole-segment 13*slice_bytes) and S1 throws when max_bank > 0 lacks row objects.
 void test_direct_unaligned_row_pass_bounded_by_live_roots() {
@@ -9348,6 +9454,7 @@ int main() {
   run("test_stream_arena_row_multislice_and_host_release_sync",
       test_stream_arena_row_multislice_and_host_release_sync);
   run("test_unified_transient_arena_workspace_and_vmm_zero", test_unified_transient_arena_workspace_and_vmm_zero);
+  run("test_bind_op_zeroes_only_its_own_counters", test_bind_op_zeroes_only_its_own_counters);
   run("test_direct_unaligned_row_pass_bounded_by_live_roots", test_direct_unaligned_row_pass_bounded_by_live_roots);
   run("test_decode_sim_skips_phantom_lent_row_granules", test_decode_sim_skips_phantom_lent_row_granules);
   run("test_workspace_in_arena_flag_and_shape_match", test_workspace_in_arena_flag_and_shape_match);
