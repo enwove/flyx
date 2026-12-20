@@ -96,7 +96,6 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& m, const WalkResu
     pool = &implicit;
   }
   auto slots = pool ? slots_by_object(*pool, m.objects.size()) : std::vector<const PoolSlotLayout*>(m.objects.size());
-  std::vector<StepArenaWrite> writes;
   for (auto& o : m.objects) {
     size_t id = o.id;
     flyx_res_object a{};
@@ -131,7 +130,6 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& m, const WalkResu
       auto* slot = slots[id];
       f.resident_slots.push_back({o.id, slot && slot->dual_copy ? FLYX_RES_SLOT_DUAL_COPY : 0u,
                                   slot ? slot->offset : FLYX_RES_FIXED_VA, slot ? slot->bytes : o.bytes});
-      if (slot) writes.push_back({0, slot->offset, slot->offset + slot->bytes, o.id});
     }
   }
   using Key = std::tuple<int, int, int, uint64_t, uint64_t, bool>;
@@ -140,12 +138,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& m, const WalkResu
     for (auto& l : arena->lifetimes) {
       starts[{l.acquire_step, l.object, l.slice, l.piece_offset, l.bytes, l.from_pull}] = &l;
       starts[{l.release_step, l.object, l.slice, l.piece_offset, l.bytes, false}] = &l;
-      writes.push_back({l.first_live_step, l.arena_offset, l.arena_offset + l.bytes, l.object});
     }
-  // Build the previous layout's promotion index once for the whole pass.
-  // Save indices because both destination vectors can grow while flattening.
-  std::vector<StreamedPull> pulls;
-  std::vector<size_t> pull_indices;
   auto flatten = [&](const auto& src, auto& dst, int t, int mode = 0) {
     for (auto q : src) {
       flyx_res_piece a{q.object, q.slice, q.bytes, q.offset, FLYX_RES_NO_ARENA_OFFSET, -1, 0};
@@ -155,10 +148,6 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& m, const WalkResu
           auto& l = *it->second;
           a.arena_offset = l.arena_offset;
           a.copy_group = l.coalesced_block_id;
-          if (mode == 1 && previous && promote) {
-            pulls.push_back({q.object, t, l.arena_offset, q.offset, q.bytes});
-            pull_indices.push_back(dst.size());
-          }
         }
       }
       dst.push_back(a);
@@ -196,16 +185,43 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& m, const WalkResu
     put(data.stage, a.stage_offset, a.stage_count);
     f.steps.push_back(a);
   }
-  if (!pulls.empty()) {
-    compute_in_place_promotions(*previous, writes, pulls);
-    for (size_t i = 0; i < pulls.size(); ++i) {
-      auto& dst = pulls[i].step < 0 ? f.pull_before_first : f.pieces;
-      if (pulls[i].promote_in_place) dst[pull_indices[i]].flags |= FLYX_RES_PIECE_PROMOTE;
+  if (!f.is_decode && previous && previous->valid && !previous->slots.empty()) {
+    // Fence the actual writes submitted to the backend, including scratch
+    // and pulls before first use. A surviving slot is never written.
+    std::vector<StepArenaWrite> writes;
+    if (h.carried_prefill_bytes) writes.push_back({0, 0, h.carried_prefill_bytes, -1});
+    auto prior = slots_by_object(*previous, m.objects.size());
+    for (const auto& s : f.resident_slots) {
+      const auto* old = prior[s.object];
+      if (s.pool_offset == FLYX_RES_FIXED_VA || (old && old->offset == s.pool_offset && old->bytes == s.bytes)) continue;
+      writes.push_back({0, s.pool_offset, s.pool_offset + s.bytes, s.object});
     }
-  }
-  if (previous)
+    std::vector<StreamedPull> pulls;
+    std::vector<flyx_res_piece*> pieces;
+    auto record = [&](int t, flyx_res_piece& p, bool pull) {
+      if (!p.bytes || p.arena_offset == FLYX_RES_NO_ARENA_OFFSET) return;
+      writes.push_back({t, p.arena_offset, p.arena_offset + p.bytes, p.object});
+      if (pull && promote) {
+        pulls.push_back({p.object, t, p.arena_offset, p.offset, p.bytes});
+        pieces.push_back(&p);
+      }
+    };
+    for (auto& p : f.pull_before_first) record(0, p, true);
+    for (int t = 0; t < int(f.steps.size()); ++t) {
+      const auto& s = f.steps[t];
+      if (s.workspace_bytes && s.workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET)
+        writes.push_back({t, s.workspace_arena_offset, s.workspace_arena_offset + s.workspace_bytes, -1});
+      for (uint32_t i = 0; i < s.alloc_count; ++i) record(t, f.pieces[s.alloc_offset + i], false);
+      for (uint32_t i = 0; i < s.pull_count; ++i) record(t, f.pieces[s.pull_offset + i], true);
+    }
     for (auto c : clobber_list(*previous, writes))
       f.clobbers.push_back({c.object_id, c.first_write_step, uint8_t(c.action), {}});
+    if (!pulls.empty()) {
+      compute_in_place_promotions(*previous, writes, pulls);
+      for (size_t i = 0; i < pulls.size(); ++i)
+        if (pulls[i].promote_in_place) pieces[i]->flags |= FLYX_RES_PIECE_PROMOTE;
+    }
+  }
   f.rebind_pointers();
   return f;
 }

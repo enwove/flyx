@@ -817,6 +817,27 @@ void test_zero_growth_in_place_promotion_and_clobbers() {
               flat.clobbers[1].object == l3 && flat.clobbers[1].action == FLYX_RES_CLOBBER_EVICT,
           "head is clobbered as DROP (dual-copy) and L3 as EVICT (single-copy); L2..L0 survive untouched");
   }
+
+  // Reuse the same slots with no weight transfers. The carried prefix
+  // writes at entry and scratch first overlaps L3 at the second step.
+  m.steps.clear();
+  m.steps.resize(2);
+  m.steps[1].workspace_carry_bytes = 2 * MiB;
+  m.steps[1].uses.push_back({l2, 0, 2 * MiB, Access::read});
+  wp.keep[l2] = plan::Keep::resident;
+  plan::WalkOptions opts;
+  opts.include_workspace_in_arena = true;
+  opts.carried_prefill_bytes = 2 * MiB;
+  auto scratch_walk = plan::walk(m, wp, opts);
+  plan::StreamArenaOptions pack;
+  pack.include_workspace = true;
+  pack.carried_prefill_bytes = opts.carried_prefill_bytes;
+  const auto scratch = plan::plan_stream_arena(m, wp, scratch_walk, pack);
+  check(scratch_walk.valid && scratch.valid && scratch.arena_bytes == 4 * MiB, "pack scratch after the carried prefix");
+  const auto fenced = plan::flatten_resource_plan(m, scratch_walk, req, 0, nullptr, &wp, &scratch, &dec, &dec);
+  check(fenced.clobbers.size() == 2 && fenced.clobbers[0].object == hd && fenced.clobbers[0].first_write_step == 0 &&
+            fenced.clobbers[1].object == l3 && fenced.clobbers[1].first_write_step == 1,
+        "fence carried and workspace writes at their first step and preserve the unchanged L2 slot");
 }
 
 // The planner packs promoted (pinned) blocks by the union of their address ranges: it merges touching and
