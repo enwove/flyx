@@ -16,6 +16,7 @@
 //       [--lora DIR]            a LoRA adapter as Hugging Face PEFT saves it (EngineOptions::lora_file)
 //       [--image FILE ...]      pair each --text (assistant reply) 1:1 with an image prompt
 //       [--prompt TEXT]         user prompt sent with each --image (default: "Describe this image in detail.")
+//       [--chat-template FILE]  a Jinja chat template in place of the model file's (for --image)
 //       [--no-think]            disable thinking in multimodal chat template
 //       [--vision-device D]     disk | host | gpu | auto (default: disk)
 //       [--vision-quant Q]      q8 | exact | nvfp4 (default: q8)
@@ -43,6 +44,12 @@
 // on the chunks' second halves (llama.cpp's read from the file as its --kl-divergence reads it: a next token below
 // the floor counts as the floor).  The two engines run the same model file at their own defaults unless told otherwise;
 // a KL number goes with llama.cpp's commit and both command lines.
+//
+// --image prints a line an image: its tokens in the prompt, its tokens at its own size (the model's resize rule with no
+// budget) and the prompt's length.  It takes fewer where its budget shrank it: the GPU's memory's, or the context's
+// (--ctx): an image gets at most half of what the context leaves a prompt (Engine::image_token_budget_for), so at the
+// default context, 2048 up to 1024 --tokens, one of more than 888 tokens is shrunk.  A comparison with an engine that
+// took it whole would then compare two images.
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -59,6 +66,7 @@
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
+#include "core/interfaces/vision.h"
 #include "core/session/session.h"
 #include "core/vision/image.h"
 
@@ -83,6 +91,18 @@ double percentile(std::vector<double> v, double q) {
   if (v.empty()) return 0;
   std::sort(v.begin(), v.end());
   return v[std::min(v.size() - 1, size_t(q * double(v.size())))];
+}
+
+// The tokens an image takes at its own size: the model's resize rule with no budget (the vision adapter's default).
+bool image_tokens_at_own_size(const Engine& e, const interfaces::ImageInput& img, int* tokens, std::string* err) {
+  const interfaces::VisionAdapter* vis = e.model().vision();
+  interfaces::RgbImage rgb;
+  interfaces::PreparedMedia own;
+  if (!vis || !vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err, vis->alpha_background()) ||
+      !vis->preprocess(rgb, 0, &own, err))
+    return false;
+  *tokens = int(own.tokens.size());
+  return true;
 }
 
 // A fresh session's first n tokens of t, prefilled as generation prefills a prompt (the token it chooses after them
@@ -322,7 +342,7 @@ int main(int argc, char** argv) {
   std::vector<std::string> texts, images, llama_refs;
   bool positions_given = false;
   std::string save, ref, activations, backend_options, kv, kv_method;
-  std::string mmproj, lora, vision_device, vision_quant, prompt_text = "Describe this image in detail.";
+  std::string mmproj, lora, vision_device, vision_quant, chat_template, prompt_text = "Describe this image in detail.";
   double kv_ram = -1;
   int tokens = 1024, start = 32, ctx = 0, prefill_chunk = 0, sub_rows = 0, ref_width = 0;
   int verbose = 0;
@@ -348,6 +368,7 @@ int main(int argc, char** argv) {
     else if (k == "--image") images.push_back(v);
     else if (k == "--prompt") prompt_text = v;
     else if (k == "--mmproj") mmproj = v;
+    else if (k == "--chat-template") chat_template = v;
     else if (k == "--lora") lora = v;
     else if (k == "--vision-device") vision_device = v;
     else if (k == "--vision-quant") vision_quant = v;
@@ -434,6 +455,14 @@ int main(int argc, char** argv) {
   if (!kv_method.empty()) o.kv_method = kv_method;
   if (kv_ram >= 0) o.kv_ram = int64_t(kv_ram * 1e9);
   if (!mmproj.empty()) o.mmproj_file = mmproj;
+  if (!chat_template.empty()) {
+    std::ifstream f(chat_template, std::ios::binary);
+    if (!f) {
+      std::fprintf(stderr, "kld: cannot read %s\n", chat_template.c_str());
+      return 1;
+    }
+    o.chat_template.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  }
   o.lora_file = lora;
   if (!vision_device.empty()) o.vision_device = vision_device;
   if (!vision_quant.empty()) o.vision_quant = vision_quant;
@@ -554,6 +583,17 @@ int main(int argc, char** argv) {
       }
       base_pos = int(pr.gen.prompt.size());
       t_start = 0;
+      int own_tokens = 0;
+      if (!image_tokens_at_own_size(e, *img, &own_tokens, &err)) {
+        std::fprintf(stderr, "image %s: %s\n", images[ti].c_str(), err.c_str());
+        return 1;
+      }
+      if (pr.gen.media_spans.size() != 1) {
+        std::fprintf(stderr, "image %s: the prompt holds %zu images\n", images[ti].c_str(), pr.gen.media_spans.size());
+        return 1;
+      }
+      std::printf("image %s: %d tokens (%d at its own size), prompt %d tokens\n", images[ti].c_str(),
+                  pr.gen.media_spans[0].n_tokens, own_tokens, base_pos);
       pr.gen.max_new_tokens = 1;
       pr.gen.ignore_eos = true;
       GenerateResult res;

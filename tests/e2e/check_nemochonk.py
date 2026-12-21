@@ -34,11 +34,15 @@ V5   precision: kld --save with --index32-bin's build (the model's index_key_bit
 V6   speed (recorded): flyx bench on moe_offload and code_short, -n 128, plain and MTP; prefill of prompt_6k.txt;
      llama-bench -fa 1 -p 512 -n 128 -r 2.  --qwen with --main-bin: Qwen3.5-4B with this build and main's, the same
      flags, within 2%.
-V7   vision: llama-server MODEL --mmproj MMPROJ --reasoning-format none answers each --images file greedily (64
-     tokens, the top 20 log-probabilities a token); kld --mmproj --image --text (that answer) --save teacher forces
-     flyx on it, and the KL over llama.cpp's top 20 (both renormalized over those tokens) is computed here: mean
-     <= 0.02, the same top-1 >= 95%.  The answer's tokens must be flyx's tokens of its text.  flyx run --image answers
-     each image (a smoke test).  Images pre-sized to whole 28-pixel tiles, so neither engine resamples.
+V7   vision: llama-server MODEL --mmproj MMPROJ -c 8192 --reasoning-format none answers each --images file (PNG or
+     JPEG) greedily (64 tokens, the top 20 log-probabilities a token); kld --mmproj --image --text (that answer)
+     --ctx 8192 --save teacher forces flyx on it, and the KL over llama.cpp's top 20 (both renormalized over those
+     tokens) is computed here: mean <= 0.02, the same top-1 >= 95%.  The answer's tokens must be flyx's tokens of its
+     text.  flyx run --image answers each image (a smoke test).  Images pre-sized to whole 28-pixel tiles (long side
+     <= 1540), so neither engine resamples: llama.cpp takes each at its own size, and flyx's image budget at kld's
+     context of 8192 (Engine::image_token_budget_for: 3080 tokens) takes up to 1540 x 1540 whole.  kld's line an image
+     must show its tokens at its own size, or the image is not compared (FAIL); the prompts' lengths in both engines
+     are recorded.
 V8   Flash: V3's KL on the texts given (four texts with --llama-chunks 1: 4 x 255 positions), and flyx bench on
      code_short with --drafter none and --drafter mtp (R7: which is faster, recorded).
 V9   scans: every MXFP4 block's E8M0 scale in MODEL, MTP and the --scan files is not 0xFF; the sidecar's token_embd
@@ -70,6 +74,11 @@ SEEDED = ["--temperature", "0.7", "--top-p", "0.95", "--seed", "7"]
 # kld's totals line: positions, mean KL, p90, p99, the same top-1
 KLD_ALL = re.compile(r"^all\s+(\d+) positions\s+KL mean\s+(-?[\d.]+)\s+p90\s+(-?[\d.]+)\s+p99\s+(-?[\d.]+)\s+"
                      r"same top-1\s+([\d.]+)%", re.M)
+# kld --image's line an image: its tokens in the prompt, at its own size, and the prompt's length
+KLD_IMAGE = re.compile(r"^image .+: (\d+) tokens \((\d+) at its own size\), prompt (\d+) tokens$", re.M)
+# V7's context in both engines: flyx's image budget there (3080 tokens) takes Pixtral's largest image (1540 x 1540)
+# whole
+V7_CTX = 8192
 
 
 class StepFailed(Exception):
@@ -331,6 +340,21 @@ def read_kld_save(path: Path) -> tuple[list[int], np.ndarray]:
     return tokens, rows
 
 
+def v7_kld_command(a, image: Path, answer: Path, tokens: int, saved: Path) -> list:
+    """V7's kld run, at llama-server's context (V7_CTX): kld's own default (2048) shrinks an image of more than 888
+    tokens, which llama.cpp takes whole."""
+    return [exe(a.bin, "kld"), a.model, "--mmproj", a.mmproj, "--image", image, "--text", answer, "--prompt",
+            a.v7_prompt, "--tokens", tokens, "--ctx", V7_CTX, "--save", saved]
+
+
+def kld_image(text: str) -> tuple[int, int, int]:
+    """kld --image's line: the image's tokens in the prompt, its tokens at its own size, the prompt's length."""
+    m = KLD_IMAGE.search(text)
+    if not m:
+        raise StepFailed("kld printed no image line")
+    return int(m[1]), int(m[2]), int(m[3])
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -348,13 +372,13 @@ def v7(r: Runner, a, t: Table):
     step = "V7"
     if not (a.mmproj and a.images):
         return t.not_run(step, "vision against llama.cpp", "no --mmproj and --images")
-    images = sorted(p for p in a.images.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"))
+    images = sorted(p for p in a.images.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg"))
     if not images:
         raise StepFailed(f"no images in {a.images}")
     port = free_port()
     log = (r.dir(step) / "llama-server.log").open("w", encoding="utf-8")
     server = subprocess.Popen([str(c) for c in [exe(a.llama, "llama-server"), "-m", a.model, "--mmproj", a.mmproj,
-                                                "--port", port, "-c", "8192", "--reasoning-format", "none",
+                                                "--port", port, "-c", V7_CTX, "--reasoning-format", "none",
                                                 *r.llama_args]], stdout=log, stderr=subprocess.STDOUT)
     kls, same, positions = [], 0, 0
     try:
@@ -385,9 +409,14 @@ def v7(r: Runner, a, t: Table):
             answer.write_text(reply["choices"][0]["message"]["content"], encoding="utf-8", newline="")
             ids = [e["id"] for e in entries]
             saved = r.dir(step) / f"{image.stem}.bin"
-            r.run(step, f"kld-{image.stem}", [exe(a.bin, "kld"), a.model, "--mmproj", a.mmproj, "--image", image,
-                                              "--text", answer, "--prompt", a.v7_prompt, "--tokens", len(ids) - 1,
-                                              "--save", saved])
+            taken, own, prompt = kld_image(r.run(step, f"kld-{image.stem}",
+                                                 v7_kld_command(a, image, answer, len(ids) - 1, saved)))
+            t.record(step, f"{image.name}: prompt tokens, flyx / llama.cpp",
+                     f"{prompt} / {reply.get('usage', {}).get('prompt_tokens', '-')}")
+            t.held(step, f"{image.name}: flyx's image tokens of its own size's", f"{taken} of {own}", "all",
+                   taken == own)
+            if taken != own:  # flyx shrank it: another image than llama.cpp's
+                continue
             tokens, rows = read_kld_save(saved)
             if tokens != ids:
                 t.held(step, f"{image.name}: flyx's tokens of llama.cpp's answer", "other tokens", "llama.cpp's",
@@ -519,7 +548,7 @@ def main():
     ap.add_argument("--model", type=Path, required=True, help="the trunk's GGUF file (the first of a split)")
     ap.add_argument("--mtp", type=Path, help="its MTP sidecar (mtp-*.gguf)")
     ap.add_argument("--mmproj", type=Path, help="its vision projector (mmproj-*.gguf), for V7")
-    ap.add_argument("--images", type=Path, help="V7's images, pre-sized to whole 28-pixel tiles")
+    ap.add_argument("--images", type=Path, help="V7's images (PNG or JPEG), pre-sized to whole 28-pixel tiles")
     ap.add_argument("--texts", type=Path, nargs="*", default=[], help="V3, V3b and V8's texts")
     ap.add_argument("--long-texts", type=Path, nargs="*", default=[], help="V5's texts (32K tokens and more)")
     ap.add_argument("--scan", type=Path, nargs="*", default=[], help="more files for V9's scan")
