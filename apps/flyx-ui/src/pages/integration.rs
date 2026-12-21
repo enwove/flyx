@@ -1628,7 +1628,8 @@ fn render_cli_flags_section(
 
     const ENGINE_FLAGS: &[(&str, &str)] = &[
         ("--ctx N|max", "context per session (default: <code>max</code> — the model's own, or the longest the GPU and host memory hold)"),
-        ("--kv fp8|nvfp4|16", "the K/V cache: <code>fp8</code> holds twice the context; <code>nvfp4</code> is opt-in 4-bit K/V; <code>16</code> is binary16"),
+        ("--auto default|aggressive", "the precision flyx may give for speed or context where no setting below is named: only what was verified on this model at this context, or any small measured loss"),
+        ("--kv fp8|nvfp4|16", "the K/V cache: fp8 holds twice the context of 16, llama.cpp's binary16; nvfp4 is 4-bit K/V (about 0.58x fp8, CUDA standard attention only); --auto's choice where it is not named"),
         ("--kv-ram GB|auto, --kv-gpu N", "host memory for K/V past the GPU's part; or cap GPU KV positions"),
         ("--vram-reserve GB|auto, --ram-reserve GB|auto", "GPU / host memory kept free outside FLYX"),
         ("--drafter D, --drafter-file F", "<code>mtp</code> | <code>dflash2</code> | <code>dflash</code> | <code>dspark</code> | <code>dspine</code> | <code>eagle4</code> | <code>all</code> | <code>none</code>"),

@@ -227,6 +227,10 @@ def check_kv_nvfp4(model, library):
     raises = TestCase().assertRaisesRegex
     with raises(ValueError, "kv must be None, 'fp8', 'nvfp4', or '16'"):
         flyx.Engine(model, lib=library, backend="cpu_ref", backend_dir=library.parent, kv="fp4")
+    with raises(ValueError, "auto must be 'default' or 'aggressive'"):
+        flyx.Engine(model, lib=library, backend="cpu_ref", backend_dir=library.parent, auto="best")
+    flyx.Engine(model, lib=library, backend="cpu_ref", backend_dir=library.parent, max_ctx=128, speculative=False,
+                auto="aggressive").close()
     engine = flyx.Engine(model, lib=library, backend="cpu_ref", backend_dir=library.parent,
                          max_ctx=128, speculative=False, kv="nvfp4")
     session = engine.session()

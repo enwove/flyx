@@ -16,6 +16,7 @@ use crate::format::{
     rate_bytes_s, secs,
 };
 use crate::i18n::{Lang, t, t_err};
+use crate::pages::model::auto_level;
 use crate::state::{
     AppState, ConfirmAction, DraftSourceMode, LoadFormState, ModelSettingsTab, ModelView,
     VisionSourceMode,
@@ -3750,6 +3751,9 @@ pub fn build_load_want(
         has_loaded.then_some(CtxSetting::Tokens(0))
     };
 
+    // "default" for a blank field, as the form shows it: null would keep the server's --auto
+    let auto = Some(auto_level(Some(&form.auto)).to_owned());
+
     let kv = {
         let k = form.kv.trim();
         if matches!(k, "fp8" | "nvfp4" | "16") {
@@ -3903,6 +3907,7 @@ pub fn build_load_want(
         } else {
             None
         },
+        auto,
         kv,
         kv_ram,
         kv_gpu,
@@ -4264,6 +4269,7 @@ mod tests {
         );
         assert_eq!(want.model, "Qwen/Qwen3-8B:Q4_K_M");
         assert_eq!(want.ctx, Some(CtxSetting::Max));
+        assert_eq!(want.auto.as_deref(), Some("default"));
         assert_eq!(want.kv.as_deref(), Some("fp8"));
         assert_eq!(want.drafter.as_deref(), Some("dflash2"));
         assert_eq!(want.drafters, vec!["Qwen/Qwen3-8B-DFlash2".to_owned()]);

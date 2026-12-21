@@ -158,8 +158,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: capi_test TINY.flyx BACKEND\n");
     return 2;
   }
-  check(flyx_api_version() == FLYX_API_VERSION && FLYX_API_VERSION == 8u,
-        "the library answers the header's API version (8)");
+  check(flyx_api_version() == FLYX_API_VERSION && FLYX_API_VERSION == 9u,
+        "the library answers the header's API version (9)");
   {
     flyx_load_options o{};
     o.max_ctx = 64;
@@ -175,6 +175,17 @@ int main(int argc, char** argv) {
     flyx_engine* eng4 = flyx_load(argv[1], &o, &e);
     check(eng4 != nullptr, std::string("flyx_load accepts FLYX_KV_NVFP4: ") + e.message);
     flyx_unload(eng4);
+    o.kv = FLYX_KV_DEFAULT;
+    o.auto_level = FLYX_AUTO_AGGRESSIVE;
+    e = {};
+    flyx_engine* aggressive = flyx_load(argv[1], &o, &e);
+    check(aggressive != nullptr, std::string("flyx_load accepts FLYX_AUTO_AGGRESSIVE: ") + e.message);
+    flyx_unload(aggressive);
+    o.auto_level = 2;
+    e = {};
+    check(flyx_load(argv[1], &o, &e) == nullptr &&
+              std::string(e.message).find("auto_level: unknown value 2") != std::string::npos,
+          "flyx_load refuses an unknown auto_level");
   }
   {
     flyx_error e{};

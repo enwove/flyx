@@ -29,8 +29,8 @@ extern "C" {
  * the structs (python/flyx/__init__.py) carries the number it was written
  * for and refuses a library that answers another, rather than reading a
  * struct laid out differently from the one it writes. */
-#define FLYX_API_VERSION 8u  /* 8: added logprobs/top_logprobs and flyx_score / flyx_score_result_free
-                                 (7: flyx_capture_activations; 6: FLYX_KV_NVFP4; 5: resource_plan_file) */
+#define FLYX_API_VERSION 9u  /* 9: added auto_level (8: logprobs/top_logprobs and flyx_score / flyx_score_result_free;
+                                 7: flyx_capture_activations; 6: FLYX_KV_NVFP4; 5: resource_plan_file) */
 FLYX_API uint32_t flyx_api_version(void);
 
 typedef struct flyx_engine flyx_engine;
@@ -44,10 +44,14 @@ typedef struct {
 #define FLYX_KV_DEFAULT 0
 #define FLYX_KV_FP8 1
 #define FLYX_KV_16 2
-/* 4-bit K/V (E2M1, an E4M3 scale per 16 values, a float row factor per head):
- * default on Muse Glimmer 1.5 global layers, opt-in on other standard-attention models;
+/* 4-bit K/V (E2M1, an E4M3 scale per 16 values, a float row factor per head);
  * refused where the kernels lack it. */
 #define FLYX_KV_NVFP4 3
+
+/* flyx_load_options.auto_level: how much precision the settings left at their
+ * default may give for speed or context (docs/models.md, Automatic settings). */
+#define FLYX_AUTO_DEFAULT 0    /* only what was verified on the model at the context */
+#define FLYX_AUTO_AGGRESSIVE 1 /* a small loss measured on the architecture */
 
 typedef struct {
   int32_t max_ctx;          /* exact tokens per session. 0 and -1 select the largest length that fits,
@@ -62,12 +66,11 @@ typedef struct {
                                block drafter (DFlash2, DFlash, DSpark, DSpine or EAGLE-4) */
   int32_t width;            /* drafts per round; 0 = choose each round (default) */
   int32_t prefill_chunk;    /* requested prefill width in rows, 0 = plan each prompt automatically */
-  int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: model default — NVFP4 on Muse Glimmer 1.5
-                               global layers, FP8 on other architectures whose kernels support FP8 K/V,
-                               binary16 on Gemma 4; cascades nvfp4 -> fp8 -> binary16 on backend refusal),
-                               FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory),
-                               FLYX_KV_NVFP4 (4-bit K/V, about 0.58x FP8's bytes) or FLYX_KV_16 (binary16,
-                               llama.cpp's) */
+  int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: chosen at load as auto_level allows, from the model's
+                               default: NVFP4 on Muse Glimmer 1.5 global layers, FP8 on other architectures whose
+                               kernels support FP8 K/V, binary16 on Gemma 4), FLYX_KV_FP8 (e4m3, a scale per position
+                               and head: half the memory), FLYX_KV_NVFP4 (4-bit K/V, about 0.58x FP8's bytes) or
+                               FLYX_KV_16 (binary16, llama.cpp's) */
   const char* backend_options; /* "key=value,..." for the backend (see its documentation); NULL = none */
   const char* activations;  /* PREFILL[/DECODE], the inputs of prefill passes then of rounds (DECODE = PREFILL where
                                left out); NULL = as each weight's file has it. "q8": GGML blocks in 8 bits (their
@@ -89,6 +92,7 @@ typedef struct {
                                 files from another directory, or an extra shard such as llama.cpp's PLE-only GGUF
                                 beside its PLE-less one; NULL = none */
   const char* resource_plan_file; /* optional hand-written JSON resource plan (--resource-plan-file); NULL = auto */
+  int32_t auto_level;        /* FLYX_AUTO_DEFAULT (0) or FLYX_AUTO_AGGRESSIVE */
 } flyx_load_options;
 
 typedef struct {

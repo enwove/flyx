@@ -191,6 +191,7 @@ pub enum VisionSourceMode {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadFormState {
     pub ctx: String,
+    pub auto: String,
     pub kv: String,
     pub kv_ram: String,
     pub kv_gpu: String,
@@ -224,6 +225,7 @@ impl Default for LoadFormState {
     fn default() -> Self {
         Self {
             ctx: String::new(),
+            auto: String::new(),
             kv: String::new(),
             kv_ram: String::new(),
             kv_gpu: String::new(),

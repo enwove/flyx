@@ -75,6 +75,18 @@ void auto_with_explicit_switch() {
   check(both.open_auto_from() == 8192 && both.auto_switch() == 16384, "auto: strata_from wins over --kv-gpu");
 }
 
+// The load splits the caches itself (--auto): the switch is where the GPU's part ends, whatever the open locked.
+void auto_split_by_the_load() {
+  KvReadConfig c = auto_config(/*gpu=*/-1, /*ram=*/-1, FLYX_STRATA_INHERIT);
+  c.split_at(12288);
+  const flyx_seq_layout sl = c.layout(kCtx);
+  check(sl.device_positions == 12288 && sl.strata_from == 12288, "split at 12288: the GPU's part and the switch");
+  check(c.indexer->min_read_ctx == 12288, "split at 12288: the planner reads no copy below it");
+  check(c.force_indexed(kCtx) == true, "split at 12288: past it a round reads the copy");
+  check(c.layout(8192).device_positions == 8192 && c.layout(8192).strata_from == 8192,
+        "a session inside the GPU's part: exact, no switch inside it");
+}
+
 void strata_and_exact() {
   KvReadConfig strata;
   strata.method = FLYX_KV_STRATA;
@@ -93,6 +105,7 @@ int main() {
   auto_without_switch();
   auto_with_kv_gpu();
   auto_with_explicit_switch();
+  auto_split_by_the_load();
   strata_and_exact();
   return flyx::test::finish("kv_read_config_test");
 }

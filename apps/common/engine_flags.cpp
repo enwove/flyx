@@ -75,6 +75,10 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     eo->ctx_max = v == "max";
     if (!eo->ctx_max) eo->max_ctx = whole_flag("--ctx", v, 1, kMaxCtx);
     eo->ctx_given = true;
+  } else if (a == "--auto") {
+    const std::string v = value();
+    if (!plan::parse_auto_level(v, &eo->auto_level))
+      std::fprintf(stderr, "error: --auto default or aggressive, not '%s'\n", v.c_str()), std::exit(2);
   } else if (a == "--prefill-chunk") {
     eo->prefill_chunk = whole_flag("--prefill-chunk", value(), 1, INT_MAX);
   } else if (a == "--kv") {
@@ -188,16 +192,18 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
 }
 
 std::string engine_flags_help() {
-  return "  --ctx N|max          default max fits the largest context up to the training limit\n"
+  return "  --auto LEVEL         flyx chooses what no flag below names from the GPU, the memory and the model, by what each\n"
+         "                       choice would do there; LEVEL says how much precision that may cost: default (only what\n"
+         "                       was verified on this model at this context) or aggressive (any small measured loss)\n"
+         "  --ctx N|max          default max fits the largest context up to the training limit\n"
          "                       an explicit length must fit without shrinking\n"
          "  --prefill-chunk N    request a prefill width in rows, adjusted for backend alignment\n"
          "                       by default the planner chooses a split for each prompt\n"
          "  --kv fp8|nvfp4|16    the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
-         "                       attention reads; default on most architectures whose kernels support FP8 K/V),\n"
-         "                       nvfp4 (4-bit K/V, about 0.58x FP8's bytes; default on Muse Glimmer 1.5 global\n"
-         "                       layers; opt-in on other standard-attention and QSA / Qwen4Exp models; works\n"
-         "                       with Strata) or 16 (binary16, llama.cpp's; default on Gemma 4, which has no\n"
-         "                       head-dim-512 scaled kernels yet)\n"
+         "                       attention reads), nvfp4 (4-bit K/V, about 0.58x FP8's bytes; CUDA, not on Inkling-2)\n"
+         "                       or 16 (binary16, llama.cpp's); by default --auto's choice, from the model's own:\n"
+         "                       nvfp4 on Muse Glimmer 1.5 global layers, 16 on Gemma 4 (which has no head-dim-512\n"
+         "                       scaled kernels yet), else fp8 where the kernels support it\n"
          "  --kv-ram GB|auto     host memory for the K/V a context's GPU part does not hold: the GPU reads it over\n"
          "                       the bus, the same bits, slower past that part (default auto: what the machine can\n"
          "                       spare, serve's --host-cache getting what it leaves; 0: none, the context shrinks\n"
