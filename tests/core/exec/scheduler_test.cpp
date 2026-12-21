@@ -1242,10 +1242,10 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
   refuse_from = refuse_count = 0;
 }
 
-// The backend as the mode batch-limits sees it: what it is asked for the sequences of the requests it watches (each
-// known by its prompt's token), and when it says that a sequence's oldest round has run (ready(): the reference
-// backend has run each by the time the call that gave it returns, so "not yet" is the mode's rule).  The rule counts
-// calls, not time: a loaded machine changes how long the mode takes, not what it sees.
+// The backend as the modes batch-limits and newcomer see it: what it is asked for the sequences of the requests they
+// watch (each known by its prompt's token), and when it says that a sequence's oldest round has run (ready(): the
+// reference backend has run each by the time the call that gave it returns, so "not yet" is a mode's rule).  The
+// rules count calls, not time: a loaded machine changes how long a mode takes, not what it sees.
 namespace watch {
 // ready() calls a sequence's only round in flight is "not yet" run for: the scheduler's next passes come first, and
 // launch the next round behind it where it has one, so rounds run two a sequence deep as on a device that takes a
@@ -1260,13 +1260,18 @@ constexpr int kPatience = 20000;
 
 struct Seq {
   int32_t who = -1;  // the request: its prompt's token
+  bool first_read = false;  // the reply's first token, which its prompt's last pass chose, read
   // Its rounds:
   int launched = 0;      // gone out
   int in_flight = 0;     // and not read
+  int own = 0;           // launched by its generation (launch), not by the scheduler in a launch_batch
   int deep = 0;          // gone out in a batch of several sessions behind one of its own in flight
   int masked = 0;        // their first token held by a mask
   int first_n = 0;       // the sessions of the batch the first went out in (0: its generation's launch)
   int first_beside = 0;  // the other watched sequences with a round in flight as the first went out
+  bool in_pass = false;  // one went out since the backend was last asked for anything else (a pass of launch_rounds)
+  int apart = 0;         // such passes in which some other watched sequence whose reply had begun had none go out
+  int at_first = 0;      // the most rounds any other watched sequence had in flight as its first token was read
   int asked = 0;  // ready() calls since its last pass or round went out, or its last result was read
 };
 
@@ -1278,6 +1283,7 @@ std::map<int32_t, int> beside;      // a prompt's first pass goes out once the t
 bool (*not_yet)(Seq&) = nullptr;    // the mode's rule for ready(), asked with mu held
 int sent = 0;                       // requests the test has sent since begin()
 int idle = 0;                       // "not yet" answers in a row (kIdle)
+int batches = 0;                    // launch_batch calls that held a watched sequence
 
 Seq* known(const flyx_seq* s) {
   const auto it = seqs.find(s);
@@ -1291,9 +1297,23 @@ Seq* of(int32_t token) {
 // A rule's "not yet" for rounds two deep (kLooks).
 bool waits_for_next(const Seq& q) { return q.in_flight == 1 && q.asked <= kLooks; }
 
+// The backend is asked for something other than a launch: the rounds of a pass of the scheduler are all out.
+void pass_over() {
+  for (auto& [s, q] : seqs) {
+    if (!q.in_pass) continue;
+    for (const auto& [t, o] : seqs)
+      if (o.first_read && !o.in_pass) {
+        ++q.apart;
+        break;
+      }
+  }
+  for (auto& [s, q] : seqs) q.in_pass = false;
+}
+
 // A prompt's pass goes out.
 void pass_out(const flyx_seq* s, const int32_t* t, int32_t n) {
   std::unique_lock<std::mutex> lock(mu);
+  pass_over();
   if (n <= 0 || std::find(tokens.begin(), tokens.end(), t[0]) == tokens.end()) return;
   Seq& q = seqs[s];
   if (q.who != t[0]) {  // the request's first pass
@@ -1317,6 +1337,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
 int ready(flyx_seq* s) {
   {
     std::lock_guard<std::mutex> lock(mu);
+    pass_over();
     if (Seq* q = known(s); q && not_yet) {
       if (++q->asked > kPatience) {
         not_yet = nullptr;
@@ -1332,10 +1353,17 @@ int ready(flyx_seq* s) {
 int read(flyx_seq* s, flyx_round_result* out) {
   {
     std::lock_guard<std::mutex> lock(mu);
+    pass_over();
     if (Seq* q = known(s)) {
       idle = 0;
       q->asked = 0;
-      if (q->in_flight > 0) --q->in_flight;  // else the reply's first token, which its prompt's last pass chose
+      if (q->in_flight > 0) {
+        --q->in_flight;
+      } else {  // the reply's first token, which its prompt's last pass chose
+        q->first_read = true;
+        for (const auto& [t, o] : seqs)
+          if (&o != q) q->at_first = std::max(q->at_first, o.in_flight);
+      }
     }
   }
   return cpu->read(s, out);
@@ -1351,13 +1379,16 @@ void went_out(flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n, bo
     watched = true;
     if (q->in_flight > 0) q->deep += batch && n > 1;
     if (q->launched == 0) q->first_n = batch ? n : 0;
+    q->own += !batch;
     q->masked += g[i] && g[i]->mask;
     ++q->launched;
     ++q->in_flight;
     q->asked = 0;
+    q->in_pass = true;
   }
   if (!watched) return;
   idle = 0;
+  batches += batch;
   for (int32_t i = 0; i < n; ++i)
     if (Seq* q = known(s[i]); q && q->launched == 1)
       for (const auto& [t, o] : seqs) q->first_beside += &o != q && o.in_flight > 0;
@@ -1392,7 +1423,7 @@ void begin(std::vector<int32_t> prompts, std::map<int32_t, int> first_beside = {
   tokens = std::move(prompts);
   beside = std::move(first_beside);
   not_yet = rule;
-  sent = idle = 0;
+  sent = idle = batches = 0;
 }
 // Until the scheduler goes round with nothing to do (kIdle); false: it did not within 10 s.
 bool wait_idle() {
@@ -1403,6 +1434,10 @@ Seq seen(int32_t token) {
   std::lock_guard<std::mutex> lock(mu);
   const Seq* q = of(token);
   return q ? *q : Seq();
+}
+int batch_calls() {
+  std::lock_guard<std::mutex> lock(mu);
+  return batches;
 }
 }  // namespace watch
 
@@ -1612,6 +1647,90 @@ void check_batch_limits(const char* model, EngineOptions eo, SchedulerOptions so
         "drafted == plain: the grammar's request and the two beside it");
 }
 
+// A request that starts while two others are in their rounds, the first one's in flight at its limit and unread (the
+// scheduler going round with nothing to do before it is sent, and again past its first token): it launches none of
+// its rounds itself (launch), which would read the weights for its rows alone beside theirs; each goes out in a pass
+// of Scheduler::launch_rounds with a round of each of theirs, once theirs are read.  Plain decoding, a token a round.
+// With --no-batch every request launches its own rounds and none goes out in a batch.  Each reply its own alone.
+constexpr int32_t kLeadTokens[2] = {66, 67}, kNewcomerToken = 77;
+bool newcomer_came = false;  // its first token read, the scheduler gone round idle since: the others' rounds are read
+bool newcomer_not_yet(watch::Seq& q) {
+  if (q.in_flight > 0 && q.who != kNewcomerToken && !newcomer_came) {
+    const watch::Seq* n = watch::of(kNewcomerToken);
+    newcomer_came = n && n->first_read && watch::idle >= watch::kIdle;
+    if (!newcomer_came) return true;
+  }
+  return watch::waits_for_next(q);
+}
+
+void check_newcomer(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  const flyx_backend_api watched = watch::table();
+  flyx_test_delegate(&watched);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  eo.lookup = false;
+  eo.lookup_given = true;
+  eo.adaptive = false;
+  so.max_sessions = 3;
+  const int kLead = 48, kNewcomer = 8;  // theirs go on past its last round: it ends some twenty rounds into theirs
+  const int32_t prompt[3] = {kLeadTokens[0], kLeadTokens[1], kNewcomerToken};
+  const int limit[3] = {kLead, kLead, kNewcomer};
+  std::string alone[3];
+  {  // each alone first, on a scheduler of its own (the ones below have none of these prompts to reuse)
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    for (int i = 0; i < 3; ++i) {
+      auto r = send(sched, token_prompt(prompt[i], limit[i]));
+      r->wait();
+      alone[i] = r->text;
+    }
+  }
+  for (const bool batch : {true, false}) {
+    so.batch_rounds = batch;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    newcomer_came = false;
+    watch::begin({prompt[0], prompt[1], prompt[2]}, {{prompt[0], 2}}, newcomer_not_yet);
+    std::unique_ptr<Reply> r[3];
+    r[0] = send_watched(sched, token_prompt(prompt[0], limit[0]));
+    r[1] = send_watched(sched, token_prompt(prompt[1], limit[1]));
+    const bool unread = watch::wait_idle();
+    r[2] = send_watched(sched, token_prompt(prompt[2], limit[2]));
+    r[2]->wait();
+    r[0]->wait();
+    r[1]->wait();
+    watch::Seq q[3];
+    for (int i = 0; i < 3; ++i) q[i] = watch::seen(prompt[i]);
+    const int batches = watch::batch_calls();
+    watch::begin({});
+    const watch::Seq& n = q[2];
+    const std::string how = batch ? "" : "--no-batch: ";
+    check(unread && n.first_read && n.at_first == FLYX_MAX_IN_FLIGHT,
+          how + "a request starts while two others are in their rounds, the first one's in flight at its limit and "
+                "unread (" + std::to_string(n.at_first) + " in flight as its first token is read)");
+    if (batch)
+      check(n.own == 0 && n.launched == kNewcomer - 1 && n.apart == 0,
+            "it launches none of its rounds itself: each goes out in a pass with a round of each of theirs (" +
+                std::to_string(n.launched) + " rounds, " + std::to_string(n.own) + " its own launches, " +
+                std::to_string(n.apart) + " passes without one of theirs)");
+    else
+      check(batches == 0 && n.own == kNewcomer - 1 && q[0].own == kLead - 1 && q[1].own == kLead - 1,
+            how + "every request launches its own rounds, its limit less one, and none goes out in a batch (" +
+                std::to_string(n.own) + ", " + std::to_string(q[0].own) + " and " + std::to_string(q[1].own) +
+                " their own launches, " + std::to_string(batches) + " batches)");
+    bool same = true;
+    for (int i = 0; i < 3; ++i)
+      same = same && r[i]->done && r[i]->new_tokens == limit[i] && q[i].launched == limit[i] - 1 &&
+             r[i]->text == alone[i];
+    check(same, how + "each launches its limit less one round and gives what it gives alone " + r[0]->error +
+                    r[1]->error + r[2]->error);
+  }
+}
+
 // Observe every publication and launch in scheduler order.
 struct FusedLaunchLog {
   std::vector<size_t> published;          // the items whose home was published, in call order
@@ -1717,6 +1836,10 @@ int main(int argc, char** argv) {
   if (mode == "batch-limits") {
     check_batch_limits(argv[1], eo, so);
     return flyx::test::finish("scheduler batch limits");
+  }
+  if (mode == "newcomer") {
+    check_newcomer(argv[1], eo, so);
+    return flyx::test::finish("scheduler newcomer");
   }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {
