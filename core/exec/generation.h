@@ -238,8 +238,8 @@ class Generation {
   // the driver with them: the round read next tells no cost.
   void untime_round() { read_ms_ = 0; }
   // Its prompt's last pass, or its replayed head, is out and the reply's first token not yet read: its rounds begin
-  // once it is.
-  bool first_token_due() const { return phase_ == Phase::kFinishPrefill && !req_.prefill_only; }
+  // once it is (a reply of one token has none).
+  bool first_token_due() const { return phase_ == Phase::kFinishPrefill && !req_.prefill_only && max_new_ > 1; }
   // In the round phase with its reply going on: it will want rounds (round_ready: one now).
   bool in_rounds() const { return phase_ == Phase::kRounds && launching_; }
   bool round_ready() const;

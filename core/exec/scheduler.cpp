@@ -1045,7 +1045,8 @@ void Scheduler::advance_all() {
 // phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
 // than each keeping its own two in flight at its own times.  While a request's prompt has its last pass out, its
 // first token not yet read, they go out a batch at a time, none behind a round in flight: that token read, the
-// request's first round goes out in the next batch, behind one batch on the device at most, not two.
+// request's first round goes out in the next batch, behind one batch on the device at most, not two (a request whose
+// reply is one token launches no round and holds none).
 bool Scheduler::launch_rounds() {
   bool first_token_due = false, in_flight = false;
   for (auto& r : running_) {

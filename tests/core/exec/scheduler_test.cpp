@@ -1261,8 +1261,9 @@ constexpr int kPatience = 20000;
 struct Seq {
   int32_t who = -1;  // the request: its prompt's token
   // Its prompt: the passes that chose no token, and those of them said to have run only once a round had gone out
-  // behind one in flight of its sequence (pass_waits: the last one waits for that, spare_at_pass the rounds gone out
-  // so when it went out); the pass that chooses the reply's first token gone out, and that token read.
+  // behind one in flight of its sequence (pass_waits: the last one waits for that); spare_at_pass: the rounds gone
+  // out so when its last pass, of either kind, went out; the pass that chooses the reply's first token gone out, and
+  // that token read.
   int passes = 0, spared = 0;
   bool pass_waits = false;
   long spare_at_pass = 0;
@@ -1334,13 +1335,13 @@ void pass_out(const flyx_seq* s, const int32_t* t, int32_t n, bool chooses) {
   }
   idle = 0;
   q.asked = 0;
+  q.spare_at_pass = spare;
   if (chooses) {
     q.last_pass = true;
     return;
   }
   ++q.passes;
   q.pass_waits = true;
-  q.spare_at_pass = spare;
 }
 int prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
   pass_out(s, t, n, g != nullptr);
@@ -1767,9 +1768,19 @@ void check_newcomer(const char* model, EngineOptions eo, SchedulerOptions so) {
 // each pass of a prewarm beside it (a prompt only prefilled: its last pass chooses no token), theirs keep going out
 // with a round to spare (the backend says each of those passes has not run until a round of theirs has gone out
 // behind one in flight since, kSpareLooks looks at most).  The prewarm's prompt is half the request's: it has ended
-// by the request's last pass.  Plain decoding; each reply its own alone.
-constexpr int32_t kHoldLeads[2] = {56, 57}, kHoldNewcomer = 58, kHoldPrewarm = 59;
+// by the request's last pass.  Nor through the last pass of a request of one token, whose reply launches no round
+// (on a scheduler of its own, before: the backend says that pass has not run until a round of theirs has gone out
+// behind one in flight since, kSpareLooks looks at most).  Plain decoding; each reply its own alone.
+constexpr int32_t kHoldLeads[2] = {56, 57}, kHoldNewcomer = 58, kHoldPrewarm = 59, kHoldSingle = 60;
 constexpr int kWindow = 12, kStill = 4, kSpareLooks = 200;
+// The rule beside the request of one token: its last pass waits for a round of theirs behind one in flight; theirs
+// stay unread until its prompt begins.
+bool single_not_yet(watch::Seq& q) {
+  if (q.who == kHoldSingle)
+    return q.last_pass && !q.first_read && watch::spare == q.spare_at_pass && q.asked <= kSpareLooks;
+  if (q.in_flight > 0 && !watch::of(kHoldSingle)) return true;
+  return watch::waits_for_next(q);
+}
 bool hold_not_yet(watch::Seq& q) {
   const bool late = q.who == kHoldNewcomer || q.who == kHoldPrewarm;
   if (q.in_flight == 0) {  // a prompt's pass
@@ -1804,7 +1815,7 @@ void check_newcomer_hold(const char* model, EngineOptions eo, SchedulerOptions s
   const int kLead = 64, kNewcomer = 8;  // theirs go on past its last round: it ends some thirty rounds into theirs
   const int32_t prompt[3] = {kHoldLeads[0], kHoldLeads[1], kHoldNewcomer};
   const int limit[3] = {kLead, kLead, kNewcomer};
-  std::string alone[3];
+  std::string alone[3], alone_single;
   {  // each alone first, on a scheduler of its own
     Scheduler sched(model, eo, so);
     if (!sched.ok(&err)) return check(false, err);
@@ -1813,6 +1824,32 @@ void check_newcomer_hold(const char* model, EngineOptions eo, SchedulerOptions s
       r->wait();
       alone[i] = r->text;
     }
+    auto r = send(sched, token_prompt(kHoldSingle, 1));
+    r->wait();
+    alone_single = r->text;
+  }
+  {  // a request of one token beside the two others: it holds none of theirs
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    watch::begin({prompt[0], prompt[1], kHoldSingle}, {{prompt[0], 2}}, single_not_yet);
+    auto lead0 = send_watched(sched, token_prompt(prompt[0], limit[0]));
+    auto lead1 = send_watched(sched, token_prompt(prompt[1], limit[1]));
+    const bool unread = watch::wait_idle();
+    auto single = send_watched(sched, token_prompt(kHoldSingle, 1));
+    single->wait();
+    lead0->wait();
+    lead1->wait();
+    const watch::Seq s = watch::seen(kHoldSingle);
+    watch::begin({});
+    check(unread && s.first_read && s.launched == 0 && s.window_behind > 0,
+          "a request of one token starts while two others are in their rounds and launches no round (" +
+              std::to_string(s.launched) + "): while its last pass is out theirs go on with a round to spare (" +
+              std::to_string(s.window_behind) + " of " + std::to_string(s.window_out) +
+              " rounds of theirs behind one of theirs in flight)");
+    check(single->done && single->new_tokens == 1 && single->text == alone_single && lead0->done && lead1->done &&
+              lead0->text == alone[0] && lead1->text == alone[1],
+          "the request of one token and the two beside it give what each gives alone " + single->error +
+              lead0->error + lead1->error);
   }
   Scheduler sched(model, eo, so);
   if (!sched.ok(&err)) return check(false, err);
