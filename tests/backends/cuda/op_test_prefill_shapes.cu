@@ -236,16 +236,17 @@ void test_q8_tiles(int tuned, const KernelOptions& base, const Scratch& scratch)
   }
 }
 
-// Wide Q5_0 projections (Nemotron-H 30B-A3B's): the table's pass tiles against k_gemm_blocks_q8 in the configuration
-// its blocks_q8 rules give, with the same table's runs of K.
-void test_q5_pass(int tuned, const KernelOptions& base, const Scratch& scratch) {
-  struct Shape {
-    int n, k, from;
-  };
-  for (const Shape& s : {Shape{10304, 2688, 96}, Shape{3712, 2688, 192}, Shape{2688, 3712, 513}}) {
+// Wide Q5_0 and IQ4_NL projections (Nemotron-H 30B-A3B's): a table's pass tiles against k_gemm_blocks_q8 in the
+// configuration its blocks_q8 rules give, with the same table's runs of K.
+struct PassTileShape {
+  int n, k, from;
+};
+void test_packed_pass(int tuned, int dtype, const char* label, std::initializer_list<PassTileShape> shapes,
+                      const KernelOptions& base, const Scratch& scratch) {
+  for (const PassTileShape& s : shapes) {
     const int N = s.n, K = s.k, from = s.from;
-    seed("q5_0_pass", N, K);
-    const BlockType& bt = block_type(FLYX_DT_GGML_Q5_0);
+    seed(label, N, K);
+    const BlockType& bt = block_type(dtype);
     BlockMat W = up_blocks(bt.dtype, random_blocks(bt, size_t(N) * K / 32), N);
     W.q8 = true;
     constexpr int most = 589;
@@ -254,7 +255,7 @@ void test_q5_pass(int tuned, const KernelOptions& base, const Scratch& scratch) 
     const float* start = up(randv(size_t(most) * N, 0.5));
     for (const int rows : {from - 1, from, most}) {
       const std::string tag =
-          "q5_0_pass " + std::to_string(N) + "x" + std::to_string(K) + " rows " + std::to_string(rows);
+          std::string(label) + " " + std::to_string(N) + "x" + std::to_string(K) + " rows " + std::to_string(rows);
       check(tag + (rows < from ? ": no rule" : ": the pass tiles"),
             gemm_q8_0_pass_takes(tuned, W, K, rows) == (rows >= from) && !gemm_q8_0_pass_takes(-1, W, K, rows));
       for (const bool accumulate : {false, true}) {
@@ -318,12 +319,23 @@ void test_prefill_shapes() {
   test_prefill_tc(tuned, engine, scratch);
   test_q8_tiles(tuned, engine, scratch);
   const int rtx5090 = gemm_tuning_named("rtx5090");
+  const int rtx4090 = gemm_tuning_named("rtx4090");
   check("an rtx5090 table", rtx5090 >= 0);
-  check("its q5_0_pass rules choose their own shapes, and no table's none",
+  check("q5_0_pass rules choose their own shapes per SKU, and no unruled table takes them",
         q5_0_pass(rtx5090, 10304, 2688, 1024) && !q5_0_pass(rtx5090, 10304, 2560, 1024) &&
-            !q5_0_pass(rtx5090, 2048, 2688, 588) && !q5_0_pass(tuned, 10304, 2688, 1024) &&
+            !q5_0_pass(rtx5090, 2048, 2688, 588) && q5_0_pass(tuned, 10304, 2688, 1024) &&
+            q5_0_pass(tuned, 2688, 4096, 1024) && !q5_0_pass(rtx4090, 10304, 2688, 1024) &&
             !q5_0_pass(-1, 10304, 2688, 1024));
-  test_q5_pass(rtx5090, engine, scratch);
+  check("iq4_nl_pass rules choose their own shapes on rtx5070ti, and no unruled table takes them",
+        iq4_nl_pass(tuned, 10304, 2688, 1024) && iq4_nl_pass(tuned, 2688, 4096, 1024) &&
+            !iq4_nl_pass(tuned, 10304, 2560, 1024) && !iq4_nl_pass(rtx5090, 10304, 2688, 1024) &&
+            !iq4_nl_pass(-1, 10304, 2688, 1024));
+  test_packed_pass(rtx5090, FLYX_DT_GGML_Q5_0, "q5_0_pass(5090)",
+                   {{10304, 2688, 96}, {3712, 2688, 192}, {2688, 3712, 513}}, engine, scratch);
+  test_packed_pass(tuned, FLYX_DT_GGML_Q5_0, "q5_0_pass(5070ti)",
+                   {{10304, 2688, 96}, {3712, 2688, 128}, {2688, 4096, 96}}, engine, scratch);
+  test_packed_pass(tuned, FLYX_DT_GGML_IQ4_NL, "iq4_nl_pass(5070ti)",
+                   {{10304, 2688, 96}, {2688, 4096, 192}, {4608, 2688, 256}}, engine, scratch);
   CK(cudaDeviceSynchronize());
   CK(cudaFree(mem));
 }
