@@ -139,8 +139,9 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
   };
   auto of = [](long x, long y) { return std::to_string(x) + " of " + std::to_string(y); };
   flyx_plan* plain_plan = round_plan_of(*e, 0);
-  // Each member's plan and mask, and plain decoding by its request (a round of one row after the other): the tokens
-  // from the one its prompt's end chooses on, which its lookup rounds are given as drafts and its oracle drafts.
+  // Each member's plan and mask, and plain decoding by its request without the request's limit (a round of one row
+  // after the other, as many as its rounds' rows: all it can say): the tokens from the one its prompt's end chooses
+  // on, which its lookup rounds are given as drafts and its oracle drafts.
   std::vector<flyx_plan*> plans(n);
   std::vector<std::vector<uint32_t>> mask(n);
   std::vector<std::vector<int32_t>> plain(n), oracle(n);
@@ -154,18 +155,17 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
     stops = stops || mb.g.limit > 0;
     if (mb.masked) mask[i].assign((V + 31) / 32, 0x55555555u);
     flyx_gen_params g = mb.g;
-    if (mb.masked) g.mask = mask[i].data();
+    g.limit = 0;
     int position = 0;
     int32_t first = 0;
-    auto s = prompted_session(e, mb.prompt, mb.g, what, &position, &first);
+    auto s = prompted_session(e, mb.prompt, g, what, &position, &first);
     plain[i].push_back(first);
-    bool stopped = false;
-    for (int t = 0; t < how.rounds * (mb.drafts + 1) && !stopped; ++t) {
+    if (mb.masked) g.mask = mask[i].data();
+    for (int t = 0; t < how.rounds * (mb.drafts + 1); ++t) {
       flyx_round_result r{};
       const DecodeHome home(e, *s, what);
       must(api->launch(plain_plan, s->seq(), &g) == 0 && api->read(s->seq(), &r) == 0, "a plain round");
       plain[i].insert(plain[i].end(), r.tokens, r.tokens + r.n_tokens);
-      stopped = r.stopped != 0;
     }
     if (!mb.oracle) continue;
     oracle[i] = mb.prompt;  // a draft for position p is oracle[p]
@@ -221,6 +221,7 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
   };
   const Shared before = shared_of(e);
   int batches = 0, refusals = 0, idle = 0, same = 0, total = 0, accepted = 0, stopped = 0, scored = 0, scored_same = 0;
+  int late = 0;  // the tokens of a sequence's rounds after the one that stopped it
   for (int r = 0; r < how.rounds; ++r) {
     std::vector<flyx_gen_params> ga(n), gb(n);
     std::vector<const flyx_gen_params*> gens(n);
@@ -266,6 +267,7 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
       same += same_entry(a[i], b[i]);
       accepted += b[i].n_accepted;
       stopped += b[i].stopped != 0;
+      if (ended[i]) late += b[i].n_tokens;
       said[i].insert(said[i].end(), b[i].tokens, b[i].tokens + b[i].n_tokens);
       alone[i].position = a[i].position;
       with[i].position = b[i].position;
@@ -285,12 +287,10 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
     // (a lookup round's mask is its first row's alone, plain decoding's every token's: not held to it)
     if (members[i].masked && members[i].drafts > 0) continue;
     ++held;
-    // Plain decoding's tokens as far as both go: a round of several rows ends past the request's limit where its
-    // drafts are accepted past it (the reply ends after the round, ops/sampling/sampling.h reply_ends), so a stopped
-    // sequence said plain decoding's tokens and may have said more.
-    const size_t both = std::min(said[i].size(), plain[i].size());
-    held_same += std::equal(said[i].begin(), said[i].begin() + std::ptrdiff_t(both), plain[i].begin()) &&
-                 (!ended[i] || both == plain[i].size());
+    // All it said: a round of several rows ends past the request's limit where its drafts are accepted past it (the
+    // reply ends after the round, ops/sampling/sampling.h reply_ends), and those tokens too are the ones plain
+    // decoding gives without the limit.
+    held_same += said[i].size() <= plain[i].size() && std::equal(said[i].begin(), said[i].end(), plain[i].begin());
   }
   check(total > 0 && same == total && (!accepts || accepted > 0) && (!stops || stopped > 0),
         what + ": each sequence gets what its rounds alone give it (" + of(same, total) + " ring entries, " +
@@ -300,8 +300,10 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
                "sequence's round alone (" + of(scored_same, scored) + " rows)");
   check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" + of(states, long(n)) +
                               " checkpoints, byte for byte)");
-  check(held_same == held, what + ": each sequence's tokens are plain decoding's by its request (" +
-                               of(held_same, held) + " sequences)");
+  check(held_same == held && late == 0,
+        what + ": all a sequence said is plain decoding's by its request, a limit of its left out (" +
+            of(held_same, held) + " sequences), and once stopped it says nothing in the rounds after (" +
+            std::to_string(late) + " tokens)");
   const long ran = after.rounds - before.rounds, ran_rows = after.rows - before.rows;
   if (!how.refused.empty())
     check(refusals == batches && idle == batches && ran == 0,
