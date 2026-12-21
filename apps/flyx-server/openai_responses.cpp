@@ -380,9 +380,11 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
       !replaced)
     return;
 
-  const ojson format = body.contains("text") && body["text"].is_object() && body["text"].contains("format")
-                           ? body["text"]["format"]
-                           : ojson{{"type", "text"}};
+  const ojson format =
+      body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
+              !body["text"]["format"].is_null()
+          ? body["text"]["format"]
+          : ojson{{"type", "text"}};
   ojson r = {{"id", ad.id},
              {"object", "response"},
              {"created_at", unix_now()},
@@ -401,7 +403,8 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
              {"store", keep},
              {"temperature", ad.sampling.temperature},
              {"text", {{"format", format}}},
-             {"tool_choice", body.contains("tool_choice") ? body["tool_choice"] : ojson("auto")},
+             {"tool_choice",
+              body.contains("tool_choice") && !body["tool_choice"].is_null() ? body["tool_choice"] : ojson("auto")},
              {"tools", body.contains("tools") && body["tools"].is_array() ? body["tools"] : ojson::array()},
              {"top_p", ad.sampling.top_p},
              {"truncation", "disabled"},

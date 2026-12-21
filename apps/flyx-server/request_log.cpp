@@ -42,21 +42,6 @@ constexpr std::string_view kTruncPrefix = "\xE2\x80\xA6 [truncated ";
 constexpr std::string_view kTruncSuffix = " bytes]";
 constexpr std::string_view kDepthMarker = "[truncated depth]";
 
-// If-None-Match uses weak comparison. An opaque tag may itself contain a comma.
-bool matches_etag(std::string_view values, std::string_view tag) {
-  size_t pos = 0;
-  while ((pos = values.find_first_not_of(" ,\t", pos)) != values.npos) {
-    if (values.substr(pos) == "*") return true;
-    if (values.substr(pos, 2) == "W/") pos += 2;
-    if (pos == values.size() || values[pos] != '"') return false;
-    const size_t end = values.find('"', pos + 1);
-    if (end == values.npos) return false;
-    if (values.substr(pos, end - pos + 1) == tag) return true;
-    pos = end + 1;
-  }
-  return false;
-}
-
 size_t prefix_end(const std::string& s, size_t max) {
   size_t end = std::min(max, s.size());
   while (end > 0 && end < s.size() && (static_cast<unsigned char>(s[end]) & 0xC0) == 0x80) --end;
@@ -331,6 +316,23 @@ ojson kept_request(const ojson& body) {
 }
 
 }  // namespace
+
+// If-None-Match uses weak comparison. An opaque tag may itself contain a comma.
+bool matches_etag(std::string_view values, std::string_view tag) {
+  size_t pos = 0;
+  while ((pos = values.find_first_not_of(" ,\t", pos)) != values.npos) {
+    if (values[pos] == '*' &&
+        (pos + 1 == values.size() || values[pos + 1] == ' ' || values[pos + 1] == '\t' || values[pos + 1] == ','))
+      return true;
+    if (values.substr(pos, 2) == "W/") pos += 2;
+    if (pos == values.size() || values[pos] != '"') return false;
+    const size_t end = values.find('"', pos + 1);
+    if (end == values.npos) return false;
+    if (values.substr(pos, end - pos + 1) == tag) return true;
+    pos = end + 1;
+  }
+  return false;
+}
 
 std::string RequestLog::clip(const std::string& s, size_t max, size_t total) {
   total = std::max(total, s.size());
