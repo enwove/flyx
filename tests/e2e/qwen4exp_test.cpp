@@ -2646,6 +2646,10 @@ void test_qsa_host(const std::string& dir, bool fused) {
     const int width = widths[widest];
     require(width == (wide.empty() ? FLYX_MAX_ROWS : FLYX_MAX_WIDE_ROWS) - 1 && width < int(ta.size()),
             "a given-draft round of as many rows as a round takes" + wide);
+    // (the model's blocks are a shared stack's: its rounds of several sequences hold FLYX_MAX_ROWS rows in all with
+    // wide rows too, regions/batch.cpp batch_row_limit)
+    check(wf.batch_rows() == FLYX_MAX_ROWS && wh.batch_rows() == FLYX_MAX_ROWS,
+          "the model's rounds of several sequences hold FLYX_MAX_ROWS rows in all" + wide);
     auto turn = [&](Engine& e, Session& s) {
       start(e, s);
       auto given = g;
