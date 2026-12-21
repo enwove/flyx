@@ -35,8 +35,7 @@ and golden_nemochonk_<f>.json, one for all three (their weights decode to the sa
                  "hidden64": [T][256] the head's input after output_norm (what the MTP reads),
                  "mtp64": [T-1][vocab] the MTP layer's logits over the entries (hidden64[j], prompt[j+1]),
                  "coarse_max_abs": how far the bf16 copy's logits are, SELECTIONS, "mtp": {SELECTIONS},
-                 "engine": {set: {"logits": [T][vocab], SELECTIONS,
-                                  "cuda_passes": {rows a pass: [passes][vocab], each pass's last row}}}}],
+                 "engine": {set: {"logits": [T][vocab], SELECTIONS, "cuda_passes": PASSES}}}],
      "alone": {"tokens", "cuda": {set: {"round": [tokens][vocab], "pass": [tokens][vocab]}}},
      "cases": [{"prompt", "tokens", "min_margin", SELECTIONS,
                 "penalty": {"presence", "frequency", "tokens", "min_margin", "differs"} or null,
@@ -49,16 +48,18 @@ SELECTIONS: "index_gap_min" and "expert_gap_min", the least gap between the last
 score or router key (null: none chosen from more), "index_ties" and "expert_ties", the rows whose boundary fell
 between equal scores (in practice positions every indexer head's ReLU gives 0; the tie rule decides them).
 
+PASSES: {"chunked" or "rowwise": {rows a pass: [passes][vocab]}}, the last row's logits of each of the prompt's passes.
+
 "engine" is each file set's engine copy (Engine): the reference computing as the engine computes that set, 8-bit
 inputs for the weights it stores in GGML blocks (the MTP's head aside) and binary16 indexer keys, which cpu_ref
 computes exactly and which move the MXFP4 set's logits further than the bf16 copy's.
 
 "cuda_passes" and "alone" are each set's CUDA copy (CudaCopy, 6 decimals): the engine copy with what the CUDA backend
-rounds beside, K/V in binary16 and a prompt pass's gated delta product on bf16 products.  "cuda_passes": the entry's
-prompt in passes of PASS_ROWS rows (more than 16 rows round the linears' inputs too, which the copy does not); "alone":
-ALONE tokens each at position 0 of a sequence of its own, from a plain round and from a pass.  A set of 8-bit inputs
-steps where one crosses from an 8-bit value to the next, and what is computed after a step differs; a token alone is
-short enough for most of them to meet none.
+rounds beside, K/V in binary16 and a prompt pass's gated delta product on bf16 products ("chunked"; "rowwise" as a GPU
+without gdn_chunk runs it).  "cuda_passes": the entry's prompt in passes of PASS_ROWS rows (more than 16 rows round the
+linears' inputs too, which the copy does not); "alone": ALONE tokens each at position 0 of a sequence of its own, from a
+plain round and from a pass.  A set of 8-bit inputs steps where one crosses from an 8-bit value to the next, and what is
+computed after a step differs; a token alone is short enough for most of them to meet none.
 
 The cases decode greedily NEW_TOKENS tokens past their prompt (no stop) and are kept where every choice leads by
 MIN_MARGIN, a copy that rounds every linear's weights and inputs to bfloat16 makes the same choices, and every engine
@@ -614,6 +615,12 @@ def pass_ends(copy: CudaCopy, prompt, rows: int) -> np.ndarray:
     return np.stack([copy.forward(prompt[i:i + rows], state)[0][-1] for i in range(0, len(prompt), rows)])
 
 
+def cuda_passes(cfg, weights, column: str, prompt, sizes) -> dict:
+    """PASSES of prompt in passes of each of sizes rows, on a file set of the model."""
+    return {how: {str(n): decimals(pass_ends(CudaCopy(cfg, weights, column, how == "chunked"), prompt, n))
+                  for n in sizes} for how in ("chunked", "rowwise")}
+
+
 def alone(cfg, weights, columns) -> dict:
     tokens = [int(t) for t in np.linspace(FIRST_TEXT, VOCAB - 1, ALONE)]
     cuda = {}
@@ -634,10 +641,9 @@ def logit_entries(model, coarse, engines, rng):
         engine = {}
         for column, copy in engines.items():
             copy_trace = nc.Trace()
-            cuda = CudaCopy(copy.cfg, copy.w, column, chunked=True)
             engine[column] = {"logits": copy.forward(prompt, copy.new_state(), copy_trace)[0].tolist(),
                               **gaps(copy_trace),
-                              "cuda_passes": {str(n): decimals(pass_ends(cuda, prompt, n)) for n in PASS_ROWS}}
+                              "cuda_passes": cuda_passes(copy.cfg, copy.w, column, prompt, PASS_ROWS)}
         entries.append({"prompt": prompt, "reference64": logits.tolist(), "hidden64": hidden.tolist(),
                         "mtp64": mtp.tolist(), "coarse_max_abs": float(np.abs(coarse.logits(prompt) - logits).max()),
                         **gaps(trace), "mtp": gaps(mtp_trace), "engine": engine})

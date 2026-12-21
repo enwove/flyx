@@ -10,8 +10,9 @@
 //                  1e-3 max|reference64|) of reference64 (beside what the set's 8-bit inputs alone move, where that is
 //                  more), however close the entry's indexer and router choices (the least gap is printed).  CUDA's
 //                  plain rounds within 0.04 of cpu_ref's on the same file (the MXFP4 set's: within what its 8-bit
-//                  inputs move), and two thirds of its passes of up to 16 rows (not the MXFP4 set's) within 0.04 of
-//                  the golden's CUDA copy, which rounds what CUDA's passes do and cpu_ref does not;
+//                  inputs move);
+//   test_passes    CUDA: the entries' passes of 1, 5 and 16 rows, each size counted apart, near the golden's CUDA copy,
+//                  which rounds what CUDA's passes do and cpu_ref does not (pass_rule);
 //   test_alone     CUDA: tokens each alone in a sequence, from a plain round and from a pass, within 0.04 of the CUDA
 //                  copy (the MXFP4 set's: half or more of them);
 //   test_greedy    every case's tokens (every set's: the cases are those every engine copy decodes alike); with its
@@ -215,9 +216,7 @@ double entry_bound(const Json& entry) {
 
 // How far CUDA's logits may lie from the same arithmetic in float64 (qwen4exp's bound): from cpu_ref's on the same file
 // in plain rounds, where CUDA keeps its K/V in binary16 and sums in float32, and from the golden's CUDA copy
-// (make_nemochonk.py's CudaCopy) where CUDA rounds more.  A prompt pass runs its gated delta products on gdn_chunk's
-// bf16 products (numerics.md), which move these models' logits by 0.1, and by more than 1 after a selection they turn:
-// cpu_ref's distance from a pass says little, the CUDA copy's says whether the rounding is all there is.
+// (make_nemochonk.py's CudaCopy) of a token alone in a sequence.
 constexpr double kCudaFromFloat64 = 0.04;
 
 // Whether every linear of the set rounds its inputs to 8 bits.  Its logits step where an input crosses from one 8-bit
@@ -251,18 +250,19 @@ double typical_move(const FileSet& set) {
   return rows[rows.size() / 2];
 }
 
-// How many of CUDA's rows lie within kCudaFromFloat64 of the CUDA copy's or cpu_ref's, and the furthest one.
+// How many of CUDA's rows lie within `within` of the CUDA copy's, and the furthest one.
 struct Near {
+  double within = kCudaFromFloat64;
   int rows = 0, near = 0;
   double furthest = 0;
   void add(double distance) {
     ++rows;
-    near += distance <= kCudaFromFloat64;
+    near += distance <= within;
     furthest = std::max(furthest, distance);
   }
-  std::string text(const char* of) const {
+  std::string text() const {
     char s[96];
-    std::snprintf(s, sizeof(s), "%d of %d rows within %.2g of %s, the furthest %.3g", near, rows, kCudaFromFloat64, of,
+    std::snprintf(s, sizeof(s), "%d of %d rows within %.2g of the CUDA copy, the furthest %.3g", near, rows, within,
                   furthest);
     return s;
   }
@@ -364,26 +364,51 @@ void test_logits(const FileSet& set, const std::string& backend, bool fused) {
     const double cpu_bound = steps(set) ? std::max(kCudaFromFloat64, copy_moved) : kCudaFromFloat64;
     std::printf("  %s: rounds' max |logit - cpu_ref| %.4g, bound %.4g\n", what.c_str(), from_cpu, cpu_bound);
     check(from_cpu <= cpu_bound, what + ": every round's row within the bound of cpu_ref's");
-    // Passes of up to 16 rows, whose linears read float32 inputs, against the CUDA copy's, or on a GPU without the
-    // chunked recurrence (every position a checkpoint's) against cpu_ref's.
-    const Json& copies = entry.at("engine").at(set.name).at("cuda_passes");
-    const bool chunked = engine->prefill_align() > 1;
-    Near near;
-    for (const auto& [rows, ends] : passes) {
-      if (rows > FLYX_MAX_ROWS) continue;
-      const Json& want = copies.at(std::to_string(rows));
-      for (size_t i = 0; i < ends.size(); ++i) {
-        const float* cpu_row = theirs.data() + size_t(std::min(int(i + 1) * rows, T) - 1) * V;
-        near.add(chunked ? apart(ends[i].data(), want.at(i).get<std::vector<double>>())
-                         : apart(ends[i].data(), std::vector<float>(cpu_row, cpu_row + V)));
-      }
+  }
+}
+
+// What a pass's rows are held to: `share` of them within `within` of the CUDA copy's.
+struct PassRule {
+  double within, share;
+};
+
+// A prompt pass runs its gated delta products on gdn_chunk's bf16 products (numerics.md), which move these models'
+// logits by 0.1, and by more than 1 after a selection they turn: cpu_ref's distance from a pass says little, the CUDA
+// copy's, which rounds as the pass does, whether the rounding is all there is.  Not every row's: where the order of
+// CUDA's float32 sums turns a rounding, and that one of the closest selections, the rows that read it lie further off.
+PassRule pass_rule(const FileSet& set, int rows) {
+  // Every linear's 8-bit inputs step in a sequence: what those steps move a typical row.
+  if (steps(set)) return {typical_move(set), 1. / 2};
+  // The BF16 set's MXFP4 experts take 8-bit inputs too.  Once one has stepped, the state keeps the rows after it 0.02
+  // to 0.06 off: two thirds of the passes of 1 and 5 rows are within 0.04 all the same, of 16 rows within 0.06.
+  if (set.name == "BF16" && rows == FLYX_MAX_ROWS) return {0.06, 2. / 3};
+  return {kCudaFromFloat64, 2. / 3};
+}
+
+// CUDA's prompt passes against the golden's CUDA copy: each logits entry's prompt in passes of 1, 5 and 16 rows, each
+// pass's last row, the passes of each size held to pass_rule by themselves (the one-row passes, which run a round's
+// one-row kernels, are most of the rows).
+//
+// The F32 and BF16 sets' passes of 5 rows alone refuse a pass wrong in one way: the recurrence in float32 or its chunks
+// counted from the pass's start instead of position 0, the streams' or the convolution's state not read, a query 1.02
+// times itself, a block's output 1.05 times itself.  The MXFP4 set's, as wide as its 8-bit steps, refuse the state not
+// read and a GDP's or an MLP's output 1.05 times itself, not an attention's.
+void test_passes(const FileSet& set, bool fused) {
+  auto engine = load(set, options(set, "cuda", fused, Mode::kPlain));
+  const char* how = engine->prefill_align() > 1 ? "chunked" : "rowwise";  // whether the GPU runs gdn_chunk
+  std::map<int, Near> sizes;  // rows a pass
+  for (const Json& entry : set.golden->at("logits"))
+    for (const auto& [size, copy] : entry.at("engine").at(set.name).at("cuda_passes").at(how).items()) {
+      const int rows = std::stoi(size);
+      const auto ends = pass_ends(engine.get(), ints(entry.at("prompt")), rows);
+      require(ends.size() == copy.size(), set.label() + ": the golden's passes of " + size + " rows");
+      Near& near = sizes.try_emplace(rows, Near{pass_rule(set, rows).within}).first->second;
+      for (size_t i = 0; i < ends.size(); ++i) near.add(apart(ends[i].data(), copy[i].get<std::vector<double>>()));
     }
-    const std::string of = chunked ? "the CUDA copy" : "cpu_ref";
-    std::printf("  %s: passes of up to %d rows, %s\n", what.c_str(), FLYX_MAX_ROWS, near.text(of.c_str()).c_str());
-    // Two thirds: where a rounding of float32's turns one of the closest selections, the rows that read it lie further
-    // off.  The float32 recurrence in gdn_chunk's place gives at most half of an entry's rows, a query 1.02 times
-    // itself under a sixth, chunks counted from the pass's start instead of position 0 up to 61% of the long entry's.
-    if (!steps(set)) check(3 * near.near >= 2 * near.rows, what + ": two thirds of the passes' rows near " + of + "'s");
+  for (const auto& [rows, near] : sizes) {
+    const std::string what = set.label() + " passes of " + std::to_string(rows) + (rows == 1 ? " row" : " rows");
+    std::printf("%s: %s\n", what.c_str(), near.text().c_str());
+    check(near.near >= pass_rule(set, rows).share * near.rows, what + ": near the CUDA copy's");
   }
 }
 
@@ -405,7 +430,7 @@ void test_alone(const FileSet& set, bool fused) {
       near.add(apart(row.data(), want.at(i).get<std::vector<double>>()));
     }
     const std::string what = set.label() + " tokens alone, " + (pass ? "a pass" : "a plain round") + " each";
-    std::printf("%s: %s\n", what.c_str(), near.text("the CUDA copy").c_str());
+    std::printf("%s: %s\n", what.c_str(), near.text().c_str());
     check(steps(set) ? 2 * near.near >= near.rows : near.near == near.rows, what + ": the CUDA copy's logits");
   }
 }
@@ -941,7 +966,10 @@ int main(int argc, char** argv) {
     const std::vector<FileSet> sets = file_sets(argv[1]);
     for (const FileSet& set : sets) {
       test_logits(set, backend, fused);
-      if (backend == "cuda") test_alone(set, fused);
+      if (backend == "cuda") {
+        test_passes(set, fused);
+        test_alone(set, fused);
+      }
       test_greedy(set, backend, fused);
       if (runs_mtp(backend)) test_mtp(set, backend, fused);
       test_state(set, backend, fused);
