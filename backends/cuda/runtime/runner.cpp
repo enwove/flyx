@@ -129,96 +129,137 @@ void say_graph(const flyx_bmodel* m, const char* what, int rows, int key, const 
 enum class CkpPart { all, now, late };
 bool copied_late(const KvBuf& kb) { return kb.swa_ring && !kb.lags; }
 
-// Lays one part of checkpoint slot c (now or late) out at `base`, for checkpoints at up to `positions` positions (null:
-// its bytes alone, the slot as it is).  Returns its bytes.
-size_t lay_checkpoint_slot(flyx_seq* s, int c, CkpPart which, int positions, unsigned char* base) {
-  size_t off = 0;
-  auto take = [&](auto*& at, size_t bytes) {
-    if (base) at = reinterpret_cast<std::remove_reference_t<decltype(at)>>(base + off);
-    off = size_add(off, checkpoint_align(bytes));
-  };
+// A checkpoint slot's page-locked blocks (flyx_seq::ckp_blocks): the first for what checkpoint() copies at once, then
+// one for the keys and one for the values of each ring it copies late, in the state table's order.  So the driver locks
+// the rings' memory a few megabytes at a time (late_ahead).
+constexpr size_t kBlockNow = 0;
+size_t checkpoint_blocks(const flyx_seq* s) {
+  return 1 + 2 * size_t(std::count_if(s->kv.begin(), s->kv.end(), copied_late));
+}
+
+// How many of them checkpoint slot c has.
+size_t checkpoint_blocks_laid(const flyx_seq* s, int c) {
+  return size_t(std::count_if(s->ckp_blocks[c].begin(), s->ckp_blocks[c].end(),
+                              [](const flyx_seq::CkpBlock& b) { return b.positions >= 0; }));
+}
+
+// visit(block, at, bytes, zeroed) for every buffer of checkpoint slot c, for checkpoints at up to `positions`
+// positions: the block it is in, its pointer in the state's buffers, its bytes, and whether it starts zeroed.
+template <class Visit>
+void checkpoint_buffers(flyx_seq* s, int c, int positions, Visit&& visit) {
+  size_t late = kBlockNow + 1;
   for_each_state_part(s->m, kCheckpointOrder, [&](StatePart part, size_t i) {
-    if ((which == CkpPart::late) != (part == StatePart::kv && copied_late(s->kv[i]))) return;
     switch (part) {
       case StatePart::gdn: {
         GdnBuf& g = s->gdn[i];
-        take(g.ckp_S[c], size_mul(g.s_stride, sizeof(float)));
-        take(g.ckp_win[c], size_mul(g.w_stride, sizeof(float)));
+        visit(kBlockNow, g.ckp_S[c], size_mul(g.s_stride, sizeof(float)), false);
+        visit(kBlockNow, g.ckp_win[c], size_mul(g.w_stride, sizeof(float)), false);
         break;
       }
-      case StatePart::sconv: take(s->sconv[i].ckp_win[c], size_mul(s->sconv[i].w_stride, sizeof(float))); break;
+      case StatePart::sconv:
+        visit(kBlockNow, s->sconv[i].ckp_win[c], size_mul(s->sconv[i].w_stride, sizeof(float)), false);
+        break;
       case StatePart::index: {
         IndexBuf& ib = s->index_bufs[i];
-        take(ib.ckp_tail[c], size_mul(size_mul(size_t(ib.group), size_t(ib.dim + 3)), sizeof(float)));
+        visit(kBlockNow, ib.ckp_tail[c], size_mul(size_mul(size_t(ib.group), size_t(ib.dim + 3)), sizeof(float)),
+              false);
         break;
       }
       case StatePart::kv: {
         KvBuf& kb = s->kv[i];
         const KvSpec& ks = s->m->states.kv[i];
+        const size_t keys = copied_late(kb) ? late++ : kBlockNow, values = copied_late(kb) ? late++ : kBlockNow;
         // A ring's sink and window (window_ring_keep), not its slots: what the rows after a restore read of it.
         const int rows = std::min(
             positions, kb.swa_ring ? window_ring_keep_rows(kb.ring, kb.sink, ring_window(kb, ks)) : kb.qsa_ckp_rows());
         if (rows <= 0) break;
-        const size_t row = size_t(kv_storage::row_bytes(ks.nkv, ks.hd, ks.fmt));
-        const size_t bytes = size_mul(rows, row);
-        take(kb.ckp_k[c], bytes);
-        take(kb.ckp_v[c], bytes);
-        if (ks.scaled()) {
-          const size_t sbytes = size_mul(size_mul(rows, ks.nkv), sizeof(float));
-          take(kb.ckp_ks[c], sbytes);
-          take(kb.ckp_vs[c], sbytes);
-        }
+        const size_t bytes = size_mul(rows, size_t(kv_storage::row_bytes(ks.nkv, ks.hd, ks.fmt)));
+        const size_t scales = size_mul(size_mul(rows, ks.nkv), sizeof(float));
+        visit(keys, kb.ckp_k[c], bytes, false);
+        if (ks.scaled()) visit(keys, kb.ckp_ks[c], scales, false);
+        visit(values, kb.ckp_v[c], bytes, false);
+        if (ks.scaled()) visit(values, kb.ckp_vs[c], scales, false);
         break;
       }
       case StatePart::ring:
-        if (const int w = s->m->states.ring_width) {
-          take(s->ring_ckp[c], size_t(w) * sizeof(float));
-          if (base) std::memset(s->ring_ckp[c], 0, size_t(w) * sizeof(float));
-        }
+        if (const int w = s->m->states.ring_width) visit(kBlockNow, s->ring_ckp[c], size_t(w) * sizeof(float), true);
         break;
       case StatePart::head:
-        if (const int h = s->m->hidden; h > 0) {
-          take(s->head_ckp[c], size_t(h) * sizeof(float));
-          if (base) std::memset(s->head_ckp[c], 0, size_t(h) * sizeof(float));
-        }
+        if (const int h = s->m->hidden; h > 0) visit(kBlockNow, s->head_ckp[c], size_t(h) * sizeof(float), true);
         break;
     }
   });
-  return off;
 }
 
-// Checkpoint slot c's parts with room for a checkpoint at `pos`; false where the driver pins no more host memory for
-// one (nothing is laid out there then).  A checkpoint there holds no more of a window than its positions, so a part is
-// pinned for those, to a power of two, and gives way to a wider one as its conversation grows (its own checkpoint is
-// the one being replaced): a short conversation pins what it holds, not every layer's window.
-bool ensure_checkpoint_slot(flyx_seq* s, int c, CkpPart which, int pos) {
+// The bytes of one block of checkpoint slot c.
+size_t checkpoint_block_bytes(flyx_seq* s, int c, size_t block, int positions) {
+  size_t n = 0;
+  checkpoint_buffers(s, c, positions, [&](size_t in, auto*&, size_t bytes, bool) {
+    if (in == block) n = size_add(n, checkpoint_align(bytes));
+  });
+  return n;
+}
+
+bool checkpoint_block_ready(const flyx_seq* s, int c, size_t block, int pos) {
+  return block < s->ckp_blocks[c].size() && pos <= s->ckp_blocks[c][block].positions;
+}
+
+// Checkpoint slot c's `block` with room for a checkpoint at `pos`; false where the driver pins no more host memory for
+// it (nothing is laid out there then).  A checkpoint there holds no more of a window than its positions, so a block is
+// pinned for those, to a power of two, and gives way to a wider one as its conversation grows: a short conversation
+// pins what it holds, not every layer's window.  A block narrower than `pos` holds the slot's checkpoint that the one
+// at `pos` replaces, and so does every other such block of the slot: they all go at the first of them, after one wait
+// for the copies still queued to them, not one wait a block.
+bool ensure_checkpoint_block(flyx_seq* s, int c, size_t block, int pos) {
   constexpr unsigned kLeastPositions = 256;
-  // checkpoint_slot_bytes counts the most a slot takes (the pinned budget's split and the dry sizing count it too).
-  if (lay_checkpoint_slot(s, c, CkpPart::now, INT_MAX, nullptr) +
-          lay_checkpoint_slot(s, c, CkpPart::late, INT_MAX, nullptr) > s->ckp_slot_bytes)
-    throw std::logic_error("a checkpoint's state past checkpoint_slot_bytes");
-  for (const CkpPart part : {CkpPart::now, CkpPart::late}) {
-    flyx_seq::CkpArena& a = s->ckp_arena[c][part == CkpPart::late];
-    if ((which != CkpPart::all && which != part) || pos <= a.positions) continue;
-    if (unsigned char* narrow = std::exchange(a.at, nullptr)) {
-      a.positions = -1;
-      sync_stream(s);  // no copy of its checkpoint is still queued
-      std::erase(s->host_allocs, static_cast<void*>(narrow));
-      CK(cudaFreeHost(narrow));
-    }
-    const int positions = int(std::min(std::bit_ceil(std::max(unsigned(pos), kLeastPositions)), 1u << 30));
-    const size_t most = lay_checkpoint_slot(s, c, part, INT_MAX, nullptr);
-    const size_t bytes = lay_checkpoint_slot(s, c, part, positions, nullptr);
-    if (bytes > 0) {
-      void* p = nullptr;
-      s->host_allocs.reserve(s->host_allocs.size() + 1);
-      if (cuda_alloc_pinned(&p, bytes, cudaHostAllocDefault) != cudaSuccess) return false;
-      s->host_allocs.push_back(p);
-      a.at = static_cast<unsigned char*>(p);
-      lay_checkpoint_slot(s, c, part, positions, a.at);
-    }
-    a.positions = bytes == most ? INT_MAX : positions;
+  if (checkpoint_block_ready(s, c, block, pos)) return true;
+  std::vector<flyx_seq::CkpBlock>& blocks = s->ckp_blocks[c];
+  blocks.resize(checkpoint_blocks(s));
+  flyx_seq::CkpBlock& b = blocks[block];
+  if (b.at) {
+    sync_stream(s);
+    for (flyx_seq::CkpBlock& replaced : blocks)
+      if (replaced.at && replaced.positions < pos) {
+        std::erase(s->host_allocs, static_cast<void*>(replaced.at));
+        CK(cudaFreeHost(std::exchange(replaced.at, nullptr)));
+        replaced.positions = -1;
+      }
   }
+  const int positions = int(std::min(std::bit_ceil(std::max(unsigned(pos), kLeastPositions)), 1u << 30));
+  const size_t bytes = checkpoint_block_bytes(s, c, block, positions);
+  if (bytes > 0) {
+    void* p = nullptr;
+    s->host_allocs.reserve(s->host_allocs.size() + 1);
+    if (cuda_alloc_pinned(&p, bytes, cudaHostAllocDefault) != cudaSuccess) {
+      (void)cudaGetLastError();  // not sticky: the next launch's check would take it for its own
+      return false;
+    }
+    s->host_allocs.push_back(p);
+    b.at = static_cast<unsigned char*>(p);
+    size_t off = 0;
+    checkpoint_buffers(s, c, positions, [&](size_t in, auto*& at, size_t n, bool zeroed) {
+      if (in != block) return;
+      at = reinterpret_cast<std::remove_reference_t<decltype(at)>>(b.at + off);
+      if (zeroed) std::memset(b.at + off, 0, n);
+      off += checkpoint_align(n);
+    });
+  }
+  b.positions = bytes == checkpoint_block_bytes(s, c, block, INT_MAX) ? INT_MAX : positions;
+  return true;
+}
+
+// Every block `which` moves, as ensure_checkpoint_block.
+bool ensure_checkpoint_slot(flyx_seq* s, int c, CkpPart which, int pos) {
+  // checkpoint_slot_bytes counts the most a slot takes (the pinned budget's split and the dry sizing count it too).
+  size_t most = 0;
+  checkpoint_buffers(s, c, INT_MAX, [&](size_t, auto*&, size_t bytes, bool) {
+    most = size_add(most, checkpoint_align(bytes));
+  });
+  if (most > s->ckp_slot_bytes) throw std::logic_error("a checkpoint's state past checkpoint_slot_bytes");
+  const size_t first = which == CkpPart::late ? kBlockNow + 1 : kBlockNow;
+  const size_t end = which == CkpPart::now ? kBlockNow + 1 : checkpoint_blocks(s);
+  for (size_t block = first; block < end; ++block)
+    if (!ensure_checkpoint_block(s, c, block, pos)) return false;
   return true;
 }
 
@@ -414,9 +455,10 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
 //   * ahead of a launch that would write other rows (late_before): a pass or a reply that long, or rows before pos
 //     after the sequence went back, unless the core gave the checkpoint up meanwhile (checkpoint_drop);
 //   * ahead of a snapshot's load or another checkpoint's restore, which write the rings whole (late_flush).
-// The bytes are those of a copy made at once.  Where the driver pins no host memory for them the checkpoint is given
-// up: a restore of it says so, and the launch goes on.  Whoever makes these copies holds residency_mu, as checkpoint()
-// does for the ones it makes: no resource publish runs beside them.
+// The bytes are those of a copy made at once.  The page-locked blocks it goes to are made beside the rounds before it
+// (late_ahead).  Where the driver pins no host memory for them the checkpoint is given up: a restore of it says so, and
+// the launch goes on.  Whoever makes these copies holds residency_mu, as checkpoint() does for the ones it makes: no
+// resource publish runs beside them.
 // Every launch that writes a ring's rows asks late_before first, so the rings still hold what the copy reads.  The
 // window of a DFlash2 drafter's context ring goes to the sequence's draft_replay there too (DraftRing::copy_due).
 void late_copy(flyx_seq* s, int c) {
@@ -437,12 +479,16 @@ void late_flush(flyx_seq* s) {
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c) late_copy(s, c);
 }
 
-// Ahead of a launch of `rows` rows of a sequence: a prompt pass's from its position, or a round's, which may write up
-// to its rows past the position the host last read and the rounds in flight, and the rows its drafter's block
-// writes past them for the next round (DSpark's block attention: KvBuf::draft_ref).
+// One past the last row a round of `rows` rows launched now may write: its rows past the position the host last read
+// and the rounds in flight, and the rows its drafter's block writes past them for the next round (DSpark's block
+// attention: KvBuf::draft_ref).
+long long round_end(const flyx_seq* s, int rows) {
+  return (long long)s->position + s->in_flight_rows() + rows + std::max(FLYX_MAX_ROWS, s->m->wide_rows);
+}
+
+// Ahead of a launch of `rows` rows of a sequence: a round's, or a prompt pass's from its position.
 void late_before(flyx_seq* s, int rows, bool round) {
-  const long long end = (long long)s->position + rows +
-                        (round ? s->in_flight_rows() + std::max(FLYX_MAX_ROWS, s->m->wide_rows) : 0);
+  const long long end = round ? round_end(s, rows) : (long long)s->position + rows;
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c)
     if (s->ckp_late[c].on &&
         (s->position < s->ckp_late[c].pos || !window_ring_keeps(s->ckp_late[c].pos, s->ckp_room, end)))
@@ -453,8 +499,36 @@ void late_before(flyx_seq* s, int rows, bool round) {
   }
 }
 
-}  // namespace
+// Beside a round of `rows` rows just launched: the round's share of the page-locked blocks late_copy fills
+// (late_blocks_due), at the pace the sequence's rounds keep rows, those of the copy due first ahead.  The driver locks
+// some 2 GB/s, and a checkpoint of a 12B model's windows takes hundreds of megabytes: locked at once they would hold up
+// the launch that needs them for many rounds, and locked at the checkpoint every first token would wait for memory a
+// short reply never uses.  One a round takes the host little longer than the round in flight takes the device.  A block
+// the driver refuses is asked for again, and the checkpoint given up, at the copy.
+void late_ahead(flyx_seq* s, int rows) {
+  int slots[FLYX_CHECKPOINTS], n = 0;
+  for (int c = 0; c < FLYX_CHECKPOINTS; ++c)
+    if (s->ckp_late[c].on && s->ckp[c].valid) slots[n++] = c;
+  if (n == 0) return;
+  std::sort(slots, slots + n, [&](int a, int b) { return s->ckp_late[a].pos < s->ckp_late[b].pos; });
+  const size_t blocks = checkpoint_blocks(s);
+  int left = 0, due = 0;
+  for (int i = 0; i < n; ++i) {
+    const int c = slots[i], pos = s->ckp_late[c].pos;
+    for (size_t block = kBlockNow + 1; block < blocks; ++block) left += !checkpoint_block_ready(s, c, block, pos);
+    due = std::max(due, late_blocks_due(left, s->round_kept, pos + s->ckp_room - round_end(s, rows)));
+  }
+  for (int i = 0; i < n && due > 0; ++i) {
+    const int c = slots[i], pos = s->ckp_late[c].pos;
+    for (size_t block = kBlockNow + 1; block < blocks && due > 0; ++block)
+      if (!checkpoint_block_ready(s, c, block, pos)) {
+        if (!ensure_checkpoint_block(s, c, block, pos)) return;
+        --due;
+      }
+  }
+}
 
+}  // namespace
 
 // ---- waiting for the device ----------------------------------------------------------------
 // Every CUDA wait spins a core on WSL2, whatever the scheduling flags (a
@@ -1061,7 +1135,7 @@ int request_boundary(flyx_seq* s, int32_t begin) {
     if (!begin && s->m->opt.checkpoint_ahead > 0 && s->pending.empty()) {
       int added = 0;
       for (int c = 0; c < FLYX_CHECKPOINTS && added < s->m->opt.checkpoint_ahead; ++c)
-        if (!s->ckp[c].valid && (s->ckp_arena[c][0].positions < 0 || s->ckp_arena[c][1].positions < 0) &&
+        if (!s->ckp[c].valid && checkpoint_blocks_laid(s, c) < checkpoint_blocks(s) &&
             ensure_checkpoint_slot(s, c, CkpPart::all, s->position))
           ++added;
     }
@@ -2397,7 +2471,8 @@ static void zero_fresh_windows(flyx_seq* s) {
 // to read (launch_batch checked each before the first went out), which reports it after the rounds it belongs to.
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   s->snap_pos = -1;  // rounds write the round slots
-  return guarded([&] {
+  int rows = 0;
+  const int rc = guarded([&] {
     leave_lead(s);
     s->kept_state = true;  // the round writes rows from its position on, before read_result moves the position
     const int64_t est_round_end =
@@ -2553,8 +2628,15 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     if (s->bus_bill) s->bus_bill->submitted(ps);
     s->update_write_hi();
     CK(cudaGetLastError());
+    rows = ps.rows;
     return 0;
   });
+  // The round is out and in the sequence's accounts: what fails beside it is not the round's (late_copy asks again).
+  if (rc == 0) (void)guarded([&] {
+    late_ahead(s, rows);
+    return 0;
+  });
+  return rc;
 }
 
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
@@ -2997,7 +3079,15 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     B.last_lead = lead;
     return 0;
   });
-  if (rc == 0 || !out) return rc;
+  if (rc == 0) {
+    // As submit_round's: the round is out and in every sequence's accounts.
+    (void)guarded([&] {
+      for (int i = 0; i < n; ++i) late_ahead(seqs[i], plans[i]->width + 1);
+      return 0;
+    });
+    return 0;
+  }
+  if (!out) return rc;
   // The round failed with work of it out on the batch's stream: some of its sequences may have committed it on the
   // device, and none has it in its accounts.  A batch refused now would be launched again sequence by sequence on
   // top of that, so the failure is each sequence's own, as a serial batch's member's is (launch_serial_batch): its
@@ -3036,6 +3126,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     s->pending.pop_front();
     if (kind == 'R' && s->bus_bill) s->bus_bill->committed(out->position, out->n_tokens);
     if (kind == 'R' && out->n_tokens > 0) {
+      s->round_kept += 0.125 * (out->n_tokens - s->round_kept);
       s->drain_page_host(seq, out->position, out->n_tokens);
       s->meta[flyx_round_slot(s->round)] = {true, out->position - out->n_tokens, out->n_tokens, s->rope_delta};
       s->round += 1;
@@ -3361,10 +3452,10 @@ int seq_commit(flyx_seq* s, int32_t positions, int32_t checkpoints) {
     if (to > 0 && paged::commit_paged_kv(s->m, s, to, kStepGranules)) return 1;
     size_t pinned = 0;
     for (int c = 0; c < std::min(checkpoints, FLYX_CHECKPOINTS); ++c) {
-      if (s->ckp[c].valid || s->ckp_arena[c][0].positions >= 0) continue;
+      if (s->ckp[c].valid || checkpoint_blocks_laid(s, c) > 0) continue;
       if (pinned >= kStepPinned) return 1;
       if (!ensure_checkpoint_slot(s, c, CkpPart::now, to)) break;
-      pinned += lay_checkpoint_slot(s, c, CkpPart::now, to, nullptr);
+      pinned += checkpoint_block_bytes(s, c, kBlockNow, to);
     }
     return prewarm_round_graph(s) ? 1 : 0;
   });

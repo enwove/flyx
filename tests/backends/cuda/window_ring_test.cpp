@@ -20,6 +20,7 @@
 
 namespace {
 
+using flyx::cuda::late_blocks_due;
 using flyx::cuda::pass_ring_layout;
 using flyx::cuda::pass_ring_runs;
 using flyx::cuda::PassRingCache;
@@ -459,6 +460,34 @@ void copies() {
   check(tight && whole > 0, "  made a row later than that: the window's first position gone, and not kept by the "
                             "rule (" + std::to_string(whole) + " copies)");
 }
+// The page-locked blocks of a copy made late, beside the last rounds before it (late_blocks_due): rounds that keep
+// `kept` of their `rows` rows, two in flight, from a checkpoint in rings with `room` rows past their window.  None
+// while the rounds to come can make one each, no round more than its share of what is left, and at most one left for
+// the launch the copy is due ahead of.
+void late_blocks() {
+  constexpr int kBlocks = 80, kBeyond = 16, kInFlight = 2;
+  struct Case {
+    int room, rows, kept;
+  };
+  bool late = true, share = true, ready = true;
+  for (const Case& c : {Case{256, 1, 1}, Case{512, 5, 3}, Case{512, 16, 6}, Case{4096, 1, 1}, Case{4096, 5, 5}}) {
+    int left = kBlocks;
+    for (int64_t end = kInFlight * c.rows + kBeyond; window_ring_keeps(0, c.room, end); end += c.kept) {
+      const int64_t rows_left = c.room - end;
+      const int n = late_blocks_due(left, c.kept, rows_left);
+      late = late && (n == 0 || rows_left <= kBlocks * c.kept);
+      share = share && n >= 0 && n <= left && (rows_left <= c.kept || n <= left * c.kept / rows_left);
+      left -= n;
+    }
+    ready = ready && left <= 1;
+  }
+  check(late, "a late copy's page-locked blocks: none while the rounds to come can make one each");
+  check(share, "  then no round makes more than its share of what is left");
+  check(ready, "  all of them there when the copy is due");
+  check(late_blocks_due(kBlocks, 1, 0) == kBlocks && late_blocks_due(kBlocks, 2.6, -3) == kBlocks &&
+            late_blocks_due(0, 1, 9) == 0,
+        "  all where the copy is due already, none of a copy without rings");
+}
 }  // namespace
 
 int main() {
@@ -478,5 +507,6 @@ int main() {
   layout();
   wide_pass_model();
   copies();
+  late_blocks();
   return flyx::test::finish("window_ring_test");
 }
