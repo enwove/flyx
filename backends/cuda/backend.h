@@ -1561,7 +1561,7 @@ struct flyx_seq {
   float* ring_snap = nullptr;          // 1-row hidden snapshot at pass_snap - 1 (preserved past kHring overwrites)
   float* ring_ckp[FLYX_CHECKPOINTS]{};  // host memory, as the GDN checkpoints (host_alloc)
   float* head_h = nullptr;              // saved prompt-end post-norm pre-head hidden vector [hidden] (device)
-  float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_arena[c][0])
+  float* head_ckp[FLYX_CHECKPOINTS]{};  // host checkpoint copy of head_h (in ckp_blocks[c][0])
   flyx::cuda::RowBufs own;              // this session's row buffers (rounds)
   struct Ckpt {
     bool valid = false;
@@ -1687,6 +1687,7 @@ struct flyx_seq {
   // hidden ring (the MTP and DSpark drafters' input, its last kHring rows).
   bool holds_position(int pos) const;
   double round_wait_us = 0;            // moving average of the waits for round results
+  double round_kept = 1;               // moving average of the rows a round committed
   cudaEvent_t idle_ev = nullptr;       // recorded to wait for the stream without spinning
   cudaEvent_t ready_ev = nullptr;      // everything queued on the stream: a batch round waits for it (launch_batch)
   struct Meta {  // per round slot: the committed rows of the round that started from it
@@ -1818,11 +1819,17 @@ struct flyx_seq {
   // upfront for budgeting, allocated on first checkpoint(c) so sessions that never fill all slots avoid
   // pinning hundreds of MB of host RAM at session creation.
   size_t ckp_slot_bytes = 0;  // a slot's most (checkpoint_slot_bytes)
-  struct CkpArena {
+  struct CkpBlock {
     unsigned char* at = nullptr;
     int positions = -1;  // the furthest checkpoint it has room for; -1: not laid out yet
+    size_t bytes = 0;
   };
-  CkpArena ckp_arena[FLYX_CHECKPOINTS][2]{};  // CkpPart::now's, CkpPart::late's (ensure_checkpoint_slot)
+  std::vector<CkpBlock> ckp_blocks[FLYX_CHECKPOINTS];  // runtime/runner.cpp: checkpoint_blocks
+  // The blocks no slot holds, of each kind (a slot's block index): one a slot gave up for a wider one, kept for the next
+  // checkpoint it has room for (runtime/runner.cpp: ensure_checkpoint_block).  ckp_pinned: the bytes of every block,
+  // in slots and spare, within the FLYX_CHECKPOINTS * ckp_slot_bytes dry_host_bytes counts.
+  std::vector<std::vector<CkpBlock>> ckp_spare;
+  size_t ckp_pinned = 0;
   // A checkpoint whose rings' sinks and windows are still the rings' alone (runtime/runner.cpp: late_*): checkpoint()
   // copies the recurrent state at once and leaves the rings' part until something needs it in host memory, which a
   // reply seldom does.  `pos`: the checkpoint's position.  The rings hold what it keeps of them until a row at pos +
