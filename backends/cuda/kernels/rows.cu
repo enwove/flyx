@@ -503,6 +503,20 @@ __global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int 
   }
 }
 
+// swiglu_row's RELU2 values and rows (the same bits) for I % 4 == 0 and rows aligned in fours: up's rows of I values
+// (ungated), a thread four consecutive ones, the output form a constant.  grid (rows, fours / 128).
+template <NormStage STAGE>
+__global__ void __launch_bounds__(128) k_relu2_4(const float* u, int ld, int I, float limit, Out o, int ld_out) {
+  const int row = int(blockIdx.x), i = 4 * int(blockIdx.y * blockDim.x + threadIdx.x);
+  const bool active = i < I;
+  pdl_wait();
+  pdl_trigger();
+  float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+  if (active) v = *reinterpret_cast<const float4*>(u + size_t(row) * ld + i);
+  store_norm_vec4<STAGE>(o, row, ld_out, I, i, relu2(v.x, limit), relu2(v.y, limit), relu2(v.z, limit),
+                         relu2(v.w, limit), active);
+}
+
 // x = (x + rmsnorm(y) (offset + w)) * scale, scale null: 1 (Gemma's norms after attention and the MLP, its layer
 // scalar).  Exact rms_inv + block512_sum order across VEC = 4 (128 threads, float4, n <= 4096), VEC = 2 (256 threads,
 // float2, n > 4096), and VEC = 1 (512-thread scalar fallback); xr is issued in parallel with yr before the reduction
@@ -1179,10 +1193,35 @@ void build_rows(const DevParams* P, const int* drafts, int fill, int* tokens, in
   k_build_rows<<<1, 32, 0, st>>>(P, drafts, fill, tokens, rows);
 }
 
+namespace {
+// RELU2's rows by k_relu2_4 where they and o are aligned in fours (false: not taken, k_swiglu's), a programmatic
+// dependent of the kernel before where `dependent`.
+bool relu2_rows4(const float* u, int ld, int I, float limit, const Out& o, int ld_out, int rows, bool dependent,
+                 cudaStream_t st) {
+  const NormStage stage = norm_stage_of(o);
+  if (ld % 4 != 0 || !norm_aligned(u, 16) || !norm_out_aligned_vec4(o, stage, ld_out, I)) return false;
+  norm_stage_visit(stage, [&](auto s) {
+    launch_dependent_if(dependent, k_relu2_4<decltype(s)::value>, dim3(rows, ceil_div(I, 512)), dim3(128), 0, -1, st,
+                        u, ld, I, limit, o, ld_out);
+  });
+  return true;
+}
+}  // namespace
+
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st, int act, bool exact,
             float limit) {
+  if (act == FLYX_MOE_RELU2 && relu2_rows4(gu, ld, I, limit, Out{out, nullptr, nullptr}, ld_out, rows, false, st))
+    return;
   k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, st>>>(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows,
                                                             LoraGlu{}, act, exact, limit);
+}
+
+void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, const Launch& L, int act, bool exact,
+            float limit) {
+  if (act == FLYX_MOE_RELU2 &&
+      relu2_rows4(gu, ld, I, limit, Out{out, nullptr, nullptr}, ld_out, rows, opts(L).pdl, L.st))
+    return;
+  swiglu(gu, ld, I, out, ld_out, rows, L.st, act, exact, limit);
 }
 
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
@@ -1301,6 +1340,7 @@ void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, boo
   Out o = split_out(L, rows, I, q8);
   o.also = also;
   if (!lora.rank) {
+    if (act == FLYX_MOE_RELU2 && relu2_rows4(gu, ld, I, limit, o, I, rows, opts(L).pdl, L.st)) return;
     k_swiglu<0><<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows, LoraGlu{}, act, exact, limit);
     return;
   }

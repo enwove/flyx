@@ -1494,22 +1494,24 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-// RELU2: an expert with no gate, rows of up alone -> relu^2 (device.cuh relu2 of limit).
+// RELU2: an expert with no gate, rows of up alone -> relu^2 (device.cuh relu2 of limit).  Row blockIdx.x's groups of
+// 32 values by gridDim.y blocks, each 32 groups at a time (a group's 8 threads 4 values each), staged by
+// put_q8_quad_norm.
 template <bool MINS, bool RELU2>
 __global__ void __launch_bounds__(256)
     k_swiglu_moe_q8(const float* __restrict__ gu, int ld_gu, int I, int8_t* __restrict__ q8_a,
                     float* __restrict__ q8_d, float* __restrict__ q8_s, float limit) {
   pdl_wait();
   pdl_trigger();
-  const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int units = I >> 5;
-  const int sub = lane & 7, g_in_warp = lane >> 3;
+  const int r = int(blockIdx.x), units = I >> 5, sub = int(threadIdx.x) & 7;
   const size_t row_at = size_t(r) * ld_gu;
   const bool aligned4 = (ld_gu & 3) == 0 && (I & 3) == 0 && (reinterpret_cast<uintptr_t>(gu) & 15u) == 0;
-  for (int base = warp * 4; base < units; base += (int(blockDim.x) >> 5) * 4) {
-    const int grp = base + g_in_warp;
+  Out o{nullptr, nullptr, nullptr, nullptr};
+  o.q8 = q8_a, o.q8_d = q8_d, o.q8_sums = MINS ? q8_s : nullptr, o.q8_k = I;
+  for (int grp = int(blockIdx.y * 32 + (threadIdx.x >> 3)); (grp & ~3) < units; grp += int(gridDim.y) * 32) {
+    const bool in = grp < units;
     float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-    if (grp < units) {
+    if (in) {
       const size_t off = size_t(grp) * 32 + 4 * sub;
       const float* gs = gu + row_at + off;
       const float* us = RELU2 ? gs : gs + I;
@@ -1525,25 +1527,7 @@ __global__ void __launch_bounds__(256)
         v = make_float4(relu2(g4.x, limit), relu2(g4.y, limit), relu2(g4.z, limit), relu2(g4.w, limit));
       else v = make_float4(silu(g4.x) * u4.x, silu(g4.y) * u4.y, silu(g4.z) * u4.z, silu(g4.w) * u4.w);
     }
-    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-#pragma unroll
-    for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    float dg = 0.f;
-    int s16 = 0;
-    if (grp < units) {
-      dg = m / 127.f;
-      const int p0 = q8_of(v.x, dg), p1 = q8_of(v.y, dg), p2 = q8_of(v.z, dg), p3 = q8_of(v.w, dg);
-      const uint32_t packed = uint32_t(uint8_t(int8_t(p0))) | (uint32_t(uint8_t(int8_t(p1))) << 8) |
-                              (uint32_t(uint8_t(int8_t(p2))) << 16) | (uint32_t(uint8_t(int8_t(p3))) << 24);
-      reinterpret_cast<uint32_t*>(q8_a + size_t(r) * I + size_t(grp) * 32)[sub] = packed;
-      if (sub == 0) q8_d[size_t(r) * units + grp] = dg;
-      if constexpr (MINS) s16 = p0 + p1 + p2 + p3;
-    }
-    if constexpr (MINS) {
-      s16 += __shfl_xor_sync(0xffffffffu, s16, 1);
-      s16 += __shfl_xor_sync(0xffffffffu, s16, 2);
-      if (grp < units && (sub & 3) == 0) q8_s[(size_t(r) * units + grp) * 2 + (sub >> 2)] = dg * float(s16);
-    }
+    put_q8_quad_norm<true, false>(o, r, grp, v.x, v.y, v.z, v.w, in);
   }
 }
 
@@ -4194,7 +4178,7 @@ void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch
     int8_t* a = sc.q8_a + size_t(at) * I;
     float* d = sc.q8_d + size_t(at) * units;
     float* s = sc.q8_s ? sc.q8_s + size_t(at) * units * 2 : nullptr;
-    kernel<<<count, 256, 0, st>>>(g, ld_gu, I, a, d, s, relu ? limit : 0.f);
+    kernel<<<dim3(count, relu ? ceil_div(I, 1024) : 1), 256, 0, st>>>(g, ld_gu, I, a, d, s, relu ? limit : 0.f);
     at += count;
   }
 }

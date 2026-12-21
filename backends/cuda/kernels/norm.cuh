@@ -136,6 +136,18 @@ inline NormStage norm_stage_of(const Out& o) {
   return NormStage::Plain;
 }
 
+// f with the stage as a constant: the kernel instance of an Out's form.
+template <class F>
+void norm_stage_visit(NormStage st, F f) {
+  switch (st) {
+    case NormStage::HiOnly: f(std::integral_constant<NormStage, NormStage::HiOnly>{}); return;
+    case NormStage::Split3: f(std::integral_constant<NormStage, NormStage::Split3>{}); return;
+    case NormStage::F32: f(std::integral_constant<NormStage, NormStage::F32>{}); return;
+    case NormStage::Q8: f(std::integral_constant<NormStage, NormStage::Q8>{}); return;
+    case NormStage::Plain: f(std::integral_constant<NormStage, NormStage::Plain>{}); return;
+  }
+}
+
 inline bool norm_out_aligned_vec4(const Out& o, NormStage st, int ldy, int n) {
   if ((n & 3) != 0) return false;
   if (o.also && !norm_aligned(o.also, 16)) return false;

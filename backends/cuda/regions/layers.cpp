@@ -285,7 +285,7 @@ void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int l
     swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs(), nullptr, {}, FLYX_MOE_RELU2, false, f.act_limit);
     gemm_presplit(f.w_down, H, I, out, H, R, add, L);
   } else {
-    swiglu(proj, ld_proj, I, act, ld_act, R, L.st, FLYX_MOE_RELU2, false, f.act_limit);
+    swiglu(proj, ld_proj, I, act, ld_act, R, L, FLYX_MOE_RELU2, false, f.act_limit);
     gemm(act, ld_act, f.w_down, H, I, out, H, R, add, L);
   }
 }

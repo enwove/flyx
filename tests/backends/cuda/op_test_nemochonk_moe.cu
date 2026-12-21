@@ -406,13 +406,13 @@ bool refused(F&& call) {
 // it reads, limit 16 (NemoChonk's act_limit): rows of 4,096 values N(0, 24) (about the limit and past it) and a row of
 // magnitudes from 1e-30 to 1e30 of either sign, each value within 1e-6 of its own; 0, -0, -1, -1e30, -inf and 1e-30
 // (its square under float32's least value) +0, inf and 1e30 the limit's square exactly, a NaN kept; in 1, 16, 17 and
-// 300 rows; rows apart (ld past the width on both sides) the packed rows' bits; R, a row alone the bits it has among
-// 16; an odd width (a lone last value); swiglu_split's of a width of pairs not one of fours (its rows go in pairs, as
-// the loader takes no odd K: a down weight's K is a multiple of 8) swiglu's bits in `also`.  swiglu_split's RELU2 (F):
-// relu2's values in the down GEMM's staged input as the GEMM stages its own, in 1, 5, 16 and 40 rows: q8 blocks_stage's
-// 8-bit rows (a round's layout with its sums up to 16 rows, a pass's past them), and a bf16 GEMM, an NVFP4 GEMM and a
-// Q8_0 GEMM on what it stages the bits of the GEMM on relu2's float32 rows; `also` relu2's bits, beside 8-bit rows and
-// bf16 ones.
+// 300 rows; rows apart (ld past the width on both sides) the packed rows' bits; a dependent launch (a Launch whose
+// options take PDL) swiglu's bits; R, a row alone the bits it has among 16; an odd width (a lone last value);
+// swiglu_split's of a width of pairs not one of fours (its rows go in pairs, as the loader takes no odd K: a down
+// weight's K is a multiple of 8) swiglu's bits in `also`.  swiglu_split's RELU2 (F): relu2's values in the down GEMM's
+// staged input as the GEMM stages its own, in 1, 5, 16 and 40 rows: q8 blocks_stage's 8-bit rows (a round's layout with
+// its sums up to 16 rows, a pass's past them), and a bf16 GEMM, an NVFP4 GEMM and a Q8_0 GEMM on what it stages the
+// bits of the GEMM on relu2's float32 rows; `also` relu2's bits, beside 8-bit rows and bf16 ones.
 void test_relu2() {
   std::printf("relu2\n");
   constexpr int I = 4096, kRows = 300, N = 192, kPass = 40;
@@ -446,6 +446,13 @@ void test_relu2() {
   }
   {  // rows apart; R; an odd width
     swiglu(du, I, I, out, I, 16, 0, FLYX_MOE_RELU2, false, kLimit);
+    KernelOptions o_pdl = opts(TL);
+    o_pdl.pdl = true;
+    Launch L_pdl = TL;
+    L_pdl.opt = &o_pdl;
+    float* dependent = poisoned(size_t(16) * I);
+    swiglu(du, I, I, dependent, I, 16, L_pdl, FLYX_MOE_RELU2, false, kLimit);
+    expect_device_bits("relu2 as a dependent launch = swiglu's (16 rows)", dependent, out, size_t(16) * I);
     float* wide_u = spread(du, 16, I, I + 96);
     float* wide_out = poisoned(size_t(16) * (I + 32));
     swiglu(wide_u, I + 96, I, wide_out, I + 32, 16, 0, FLYX_MOE_RELU2, false, kLimit);
@@ -472,7 +479,7 @@ void test_relu2() {
     swiglu(du + size_t(2) * I, I, kPairs, pairs, kPairs, 3, 0, FLYX_MOE_RELU2, false, kLimit);
     swiglu_split(du + size_t(2) * I, I, kPairs, 3, TL, false, also, {}, FLYX_MOE_RELU2, false, kLimit);
     expect_device_bits("swiglu_split RELU2 of 778 values a row: also = swiglu's", also, pairs, size_t(3) * kPairs);
-    for (float* p : {wide_u, wide_out, packed, one, odd, pairs, also}) CK(cudaFree(p));
+    for (float* p : {wide_u, wide_out, packed, one, odd, pairs, also, dependent}) CK(cudaFree(p));
   }
 
   // swiglu_split's RELU2 (F), on rows of N(0, 24) values (row 2 on)
@@ -520,6 +527,32 @@ void test_relu2() {
     gemm_blocks_staged(qw, I, y2, N, rows, false, TL);
     same("swiglu_split RELU2 in 8 bits, Q8_0 GEMM = relu2, GEMM");
     expect_device_bits("swiglu_split RELU2 in 8 bits' also = relu2's" + tag, also, act, size_t(rows) * I);
+  }
+  // rows off 16 bytes (k_swiglu, two values a thread) and aligned in fours (k_relu2_4, four): the same bits, plain
+  // (with a limit and without), split and in 8 bits
+  for (const int rows : {1, 5, kPass}) {
+    seed("RELU2 off 16 bytes", rows);
+    const std::string tag = " (" + std::to_string(rows) + " rows)";
+    const size_t n = size_t(rows) * I;
+    float *off = poisoned(n + 1), *off_out = poisoned(n + 1);
+    CK(cudaMemcpy(off + 1, src, n * sizeof(float), cudaMemcpyDeviceToDevice));
+    swiglu(src, I, I, act, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
+    swiglu(off + 1, I, I, off_out + 1, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
+    expect_device_bits("swiglu RELU2 off 16 bytes = aligned" + tag, off_out + 1, act, n);
+    swiglu(src, I, I, act, I, rows, 0, FLYX_MOE_RELU2, false, 0.f);
+    swiglu(off + 1, I, I, off_out + 1, I, rows, 0, FLYX_MOE_RELU2, false, 0.f);
+    expect_device_bits("swiglu RELU2 without a limit off 16 bytes = aligned" + tag, off_out + 1, act, n);
+    swiglu_split(src, I, I, rows, TL, false, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
+    gemm_presplit(bw, N, I, y1, N, rows, false, TL);
+    swiglu_split(off + 1, I, I, rows, TL, false, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
+    gemm_presplit(bw, N, I, y2, N, rows, false, TL);
+    expect_device_bits("swiglu_split RELU2 off 16 bytes, bf16 GEMM = aligned" + tag, y2, y1, size_t(rows) * N);
+    swiglu_split(src, I, I, rows, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
+    const Q8Rows staged = q8_rows(rows, I);
+    CK(cudaMemset(TL.scratch->q8, 0x55, n));
+    swiglu_split(off + 1, I, I, rows, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
+    expect_true("swiglu_split RELU2 in 8 bits off 16 bytes = aligned" + tag, q8_rows(rows, I) == staged);
+    free_all({off, off_out});
   }
   free_all({du, out, bw, fq, fs, frs, act, also, y1, y2, qw.data, qw.scales});
 }
@@ -988,6 +1021,18 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
       expect_true(std::string("swiglu_moe_q8 RELU2 = moe_act_rows, moe_stage_q8") + (mins ? " with minima" : "") + tag,
                   moe_q8_planes(msc, M, I, mins) == staged);
       if (!mins) plain = staged;
+    }
+    // rows of more than 1024 values, a block each 1024 of them: M / 5 rows of 5 I
+    for (const bool mins : {false, true}) {
+      const int W = 5 * I, Mw = M / 5;
+      poison_moe_q8(msc, Mw, W);
+      moe_stage_q8(da, W, W, Mw, msc, mins, 0);
+      const Q8Rows staged = moe_q8_planes(msc, Mw, W, mins);
+      poison_moe_q8(msc, Mw, W);
+      swiglu_moe_q8(du, W, W, Mw, msc, mins, 0, FLYX_MOE_RELU2, kLimit);
+      expect_true("swiglu_moe_q8 RELU2 of rows of " + std::to_string(W) + " = moe_act_rows, moe_stage_q8" +
+                      (mins ? " with minima" : "") + tag,
+                  moe_q8_planes(msc, Mw, W, mins) == staged);
     }
     float* wide = spread(du, M, I, I + 1);
     poison_moe_q8(msc, M, I);
