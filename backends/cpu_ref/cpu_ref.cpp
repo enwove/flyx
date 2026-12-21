@@ -32,6 +32,7 @@
 #include "backends/common/packed_rows.h"
 #include "backends/common/target_stacks.h"
 #include "flyx/backend_abi.h"
+#include "flyx/kv_storage.h"
 #include "ops/ops.h"
 #include "ops/ple/ref.h"
 #include "ops/qsa/ref.h"
@@ -85,6 +86,7 @@ struct RefModel {
   uint32_t resource_plan_phase = 0;
   uint32_t resource_plan_objects = 0;
   uint32_t resource_plan_steps = 0;
+  flyx::kv_storage::KvFormat kv_format = flyx::kv_storage::KvFormat::binary16;
   mutable std::unordered_map<std::string, double> profile_ms;
   mutable std::mutex mu;  // cache and profile_ms: sessions may run on several threads
 
@@ -648,6 +650,15 @@ std::vector<int> index_positions(RefSeq* s, const flyx_attn_block& b, const doub
   return qsa_positions(scores, pos + 1, G, b.token_budget);
 }
 
+void round_kv_nvfp4(int nkv, int hd, double* row_vals) {
+  std::vector<float> xf(size_t(nkv) * size_t(hd));
+  for (size_t i = 0; i < xf.size(); ++i) xf[i] = static_cast<float>(row_vals[i]);
+  std::vector<uint8_t> packed(flyx::ops::kv_nvfp4_row_bytes(nkv, hd));
+  std::vector<float> inv(static_cast<size_t>(nkv));
+  flyx::ops::kv_nvfp4_pack(xf.data(), nkv, hd, packed.data(), inv.data());
+  flyx::ops::kv_nvfp4_unpack(packed.data(), inv.data(), nkv, hd, row_vals);
+}
+
 void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
   const auto* M = s->m;
   const int H = B.hidden, nh = B.n_heads, nkv = B.n_kv, hd = B.head_dim, R = s->rows;
@@ -691,6 +702,11 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
       prep_head(M, B, B.k_norm, &k[(size_t(r) * nkv + j) * hd], rope_pos, tmp.data(), p3);
       std::copy(tmp.begin(), tmp.end(), &KC[(size_t(pos) * nkv + j) * hd]);
       std::copy(&v[(size_t(r) * nkv + j) * hd], &v[(size_t(r) * nkv + j) * hd] + hd, &VC[(size_t(pos) * nkv + j) * hd]);
+    }
+    if (M->kv_format == flyx::kv_storage::KvFormat::nvfp4 && B.window == 0 && !B.has_indexer &&
+        M->states[size_t(B.kv)].layers == 1 && hd <= 256 && hd % 16 == 0) {
+      round_kv_nvfp4(nkv, hd, &KC[size_t(pos) * nkv * hd]);
+      round_kv_nvfp4(nkv, hd, &VC[size_t(pos) * nkv * hd]);
     }
   }
   Vec o(size_t(nh) * hd), y(H), q(hd);
@@ -1624,6 +1640,11 @@ void mtp_qkv(RefSeq* s, const flyx_attn_block& A, const double* x, int pos, doub
     std::copy(tmp.begin(), tmp.end(), &mK[(size_t(pos) * nkv + j) * hd]);
     std::copy(&v[size_t(j) * hd], &v[size_t(j) * hd] + hd, &mV[(size_t(pos) * nkv + j) * hd]);
   }
+  if (M->kv_format == flyx::kv_storage::KvFormat::nvfp4 && A.window == 0 && !A.has_indexer &&
+      M->states[size_t(A.kv)].layers == 1 && hd <= 256 && hd % 16 == 0) {
+    round_kv_nvfp4(nkv, hd, &mK[size_t(pos) * nkv * hd]);
+    round_kv_nvfp4(nkv, hd, &mV[size_t(pos) * nkv * hd]);
+  }
   if (!q) return;
   q_proj(M, A, h.data(), 1, qg.data(), gemm_rows);
   for (int hh = 0; hh < nh; ++hh) {
@@ -2326,8 +2347,9 @@ inline const RefSeq* as_s(const flyx_seq* p) { return reinterpret_cast<const Ref
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   auto m = std::make_unique<RefModel>();
   if (!read_options(opts ? opts->options : nullptr, m.get())) return -1;
-  if (opts && (opts->kv_format < 0 || opts->kv_format > 1))
+  if (opts && (opts->kv_format < 0 || opts->kv_format > int32_t(flyx::kv_storage::KvFormat::nvfp4)))
     return fail("cpu_ref: unknown kv_format " + std::to_string(opts->kv_format));
+  m->kv_format = static_cast<flyx::kv_storage::KvFormat>(opts ? opts->kv_format : 0);
   m->hidden = desc->hidden;
   m->vocab = desc->vocab;
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);

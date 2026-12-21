@@ -1124,11 +1124,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
         return kv_option_value(interfaces::backend_opt_get(clean_backend_opts, key), fallback);
       };
       const int bits = kv_method.bits;
-      kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
-          "strata-" + std::to_string(bits) + "bit", bits,
-          option("strata_denom", kv_storage::strata_default_denom(bits)),
-          option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
-          option("strata_recent", 0)));
+      if (opt_.kv != FLYX_KV_NVFP4 || strata) {
+        kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
+            "strata-" + std::to_string(bits) + "bit", bits,
+            option("strata_denom", kv_storage::strata_default_denom(bits)),
+            option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
+            option("strata_recent", 0)));
+      }
     }
   };
   configure_kv();

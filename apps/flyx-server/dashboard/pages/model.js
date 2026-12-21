@@ -162,7 +162,7 @@ function Serving({ tm, again, retry, browse, winPaths = null }) {
   if (model.loaded && !busy) {
     if (model.device) facts.push(["GPU", shortDevice(model.device)]);
     facts.push(["Context", fmt(model.context)]);
-    if (loadedWant) facts.push(["KV cache", loadedWant.kv === "16" ? "16-bit" : loadedWant.kv === "fp8" ? "fp8" : "auto"]);
+    if (loadedWant) facts.push(["KV cache", loadedWant.kv === "16" ? "16-bit" : loadedWant.kv === "nvfp4" ? "nvfp4" : loadedWant.kv === "fp8" ? "fp8" : "auto"]);
     facts.push(["Sessions", fmt(model.max_sessions)]);
     facts.push(["Drafting", activeDraft ? activeDraft + (model.draft_weights ? " · " + model.draft_weights : "") + ", up to " + model.max_width : "off", draftTip]);
     if (loadedWant && loadedWant.lora) facts.push(["LoRA", baseName(trimTrailingSep(loadedWant.lora, winPaths), winPaths), loadedWant.lora]);
@@ -261,7 +261,7 @@ const normDraftWeights = (v) => (v === "nvfp4" || v === "fp4") ? "nvfp4" : (v ==
 function shown(w) {
   const vOn = w.vision !== false;
   const dw = normDraftWeights(w.draft_weights);
-  return { ctx: w.ctx || "auto", kv: w.kv === "16" ? "16-bit" : w.kv === "fp8" ? "fp8" : "auto",
+  return { ctx: w.ctx || "auto", kv: w.kv === "16" ? "16-bit" : w.kv === "nvfp4" ? "nvfp4" : w.kv === "fp8" ? "fp8" : "auto",
            kv_ram: typeof w.kv_ram === "number" ? w.kv_ram + " GB" : "auto", kv_gpu: typeof w.kv_gpu === "number" ? fmt(w.kv_gpu) : "as many as fit",
            vram_reserve: typeof w.vram_reserve === "number" ? w.vram_reserve + " GB" : "auto",
            ram_reserve: typeof w.ram_reserve === "number" ? w.ram_reserve + " GB" : "auto",
@@ -291,7 +291,7 @@ function draftingOf(w) {
 // The form's fields from a want ({model, ctx, kv, drafters, ...}).
 function formOf(w) {
   const vOn = w.vision !== false;
-  return { ctx: w.ctx || "", kv: w.kv === "16" || w.kv === "fp8" ? w.kv : "", kvram: typeof w.kv_ram === "number" ? String(w.kv_ram) : "",
+  return { ctx: w.ctx || "", kv: w.kv === "16" || w.kv === "fp8" || w.kv === "nvfp4" ? w.kv : "", kvram: typeof w.kv_ram === "number" ? String(w.kv_ram) : "",
            kvgpu: typeof w.kv_gpu === "number" ? String(w.kv_gpu) : "",
            vramres: typeof w.vram_reserve === "number" ? String(w.vram_reserve) : "",
            ramres: typeof w.ram_reserve === "number" ? String(w.ram_reserve) : "",
@@ -1121,8 +1121,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
             <${Field} k="ctx" label="Context length" was=${was("ctx")} hint="Tokens, or empty (auto) for the model's full context, or the longest the GPU and host memory hold.">
               <input type="text" id="mf-ctx" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder=${t("auto")}
                      value=${f.ctx} onInput=${set("ctx")}/><//>
-            <${Field} k="kv" label="KV cache" was=${was("kv")} hint="fp8 holds twice the context.">
-              <select id="mf-kv" value=${f.kv} onChange=${set("kv")}><option value="">${t("auto")}</option><option value="fp8">fp8</option><option value="16">${t("16-bit")}</option></select><//>
+            <${Field} k="kv" label="KV cache" was=${was("kv")} hint="fp8 holds twice the context; nvfp4 (opt-in) is about 0.58x fp8.">
+              <select id="mf-kv" value=${f.kv} onChange=${set("kv")}><option value="">${t("auto")}</option><option value="fp8">fp8</option><option value="nvfp4">${t("NVFP4 (4-bit, opt-in)")}</option><option value="16">${t("16-bit")}</option></select><//>
             <${Field} k="kv_ram" label="KV in host RAM" was=${was("kv_ram")} hint="GB, for context past the GPU.">
               <input type="number" id="mf-kvram" min="0" step="1" placeholder=${t("auto")} value=${f.kvram} onInput=${set("kvram")}/><//>
             <${Field} k="kv_gpu" label="KV on the GPU" was=${was("kv_gpu")} hint="Tokens, at most.">

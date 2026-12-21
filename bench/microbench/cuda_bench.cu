@@ -1885,6 +1885,21 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
   header();
   // FLYX_BENCH_ROWS_MMA=0: rounds' rows on the float32 kernels (head dim 512: the per-head one) at every length
   if (const char* e = std::getenv("FLYX_BENCH_ROWS_MMA")) g_bench_opts.rows_mma = std::string(e) != "0";
+  flyx::kv_storage::KvFormat kv_fmt = flyx::kv_storage::KvFormat::binary16;
+  if (const char* e = std::getenv("FLYX_BENCH_KV")) {
+    const std::string v = e;
+    if (v == "fp8") kv_fmt = flyx::kv_storage::KvFormat::fp8;
+    else if (v == "nvfp4") kv_fmt = flyx::kv_storage::KvFormat::nvfp4;
+    else if (v != "16" && v != "fp16") {
+      std::fprintf(stderr, "FLYX_BENCH_KV: expected 16, fp8, or nvfp4 (got %s)\n", e);
+      std::exit(2);
+    }
+  }
+  const bool kv_scaled = kv_fmt != flyx::kv_storage::KvFormat::binary16;
+  const size_t kv_row = size_t(flyx::kv_storage::row_bytes(nkv, hd, kv_fmt));
+  const char* kv_label = kv_fmt == flyx::kv_storage::KvFormat::nvfp4 ? "nvfp4"
+                         : kv_fmt == flyx::kv_storage::KvFormat::fp8 ? "fp8"
+                                                                     : "binary16";
   const int layers = 8;
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
@@ -1911,40 +1926,54 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
     cudaGraphDestroy(g);
     return ms * 1e3 / layers;
   };
-  std::printf("decode attention, us per layer (graph of %d) | K/V MB | attention GB/s | read GB/s\n", layers);
+  std::printf("decode attention (%s), us per layer (graph of %d) | K/V MB | attention GB/s | read GB/s\n", kv_label,
+              layers);
   for (int ctx : {1024, 4096, 8192, 16384, 32768, 65536, 131072, 200000}) {
     if (only_ctx) break;
-    const size_t n = size_t(ctx) * nkv * hd;  // values per cache (binary16)
+    const size_t plane_bytes = size_t(ctx) * kv_row;
+    const size_t sc_bytes = kv_scaled ? size_t(ctx) * size_t(nkv) * sizeof(float) : 0;
     size_t free_b = 0, total_b = 0;
     CK(cudaMemGetInfo(&free_b, &total_b));
-    if (4 * n * 2 > free_b) break;  // two layers' K and V
+    if (4 * (plane_bytes + sc_bytes) > free_b) break;  // two layers' K and V
     const int ls = ctx > 32768 ? 2 : layers;
-    std::vector<kv16*> K(layers), V(layers);
+    std::vector<uint8_t*> K(ls), V(ls);
+    std::vector<float*> Ks(ls, nullptr), Vs(ls, nullptr);
+    std::vector<KvRef> refs(ls);
     for (int i = 0; i < ls; ++i) {
-      CK(cudaMalloc(&K[i], n * 2));
-      CK(cudaMemset(K[i], 0, n * 2));
-      CK(cudaMalloc(&V[i], n * 2));
-      CK(cudaMemset(V[i], 0, n * 2));
+      CK(cudaMalloc(&K[i], plane_bytes));
+      CK(cudaMemset(K[i], kv_fmt == flyx::kv_storage::KvFormat::nvfp4 ? 0x38 : 0, plane_bytes));
+      CK(cudaMalloc(&V[i], plane_bytes));
+      CK(cudaMemset(V[i], kv_fmt == flyx::kv_storage::KvFormat::nvfp4 ? 0x38 : 0, plane_bytes));
+      if (kv_scaled) {
+        CK(cudaMalloc(&Ks[i], sc_bytes));
+        k_fill_f<<<64, 256>>>(Ks[i], size_t(ctx) * nkv, 19u + i, 0.01f, 0.02f);
+        CK(cudaMalloc(&Vs[i], sc_bytes));
+        k_fill_f<<<64, 256>>>(Vs[i], size_t(ctx) * nkv, 23u + i, 0.01f, 0.02f);
+      }
+      refs[i] = KvRef{K[i], V[i], Ks[i], Vs[i]};
+      refs[i].fmt = kv_fmt;
     }
     DevParams hp{};
     hp.position = ctx - 1;  // the row at position ctx - 1 sees ctx keys
     CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
     const double att = graph_us([&] {
       for (int i = 0; i < layers; ++i)
-        attention(q, K[i % ls], V[i % ls], nh, nkv, hd, 1, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits,
+        attention(q, refs[i % ls], nh, nkv, hd, 1, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits,
                   BL(st), 0);
     });
     const double rd = graph_us([&] {
       for (int i = 0; i < layers; ++i) {
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(K[i % ls]), n * 2 / 16, sink);
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(V[i % ls]), n * 2 / 16, sink);
+        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(K[i % ls]), plane_bytes / 16, sink);
+        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(V[i % ls]), plane_bytes / 16, sink);
       }
     });
-    const double mb = 2.0 * n * 2 / 1e6;
+    const double mb = 2.0 * double(plane_bytes + sc_bytes) / 1e6;
     std::printf("  ctx %6d | %7.1f us | %7.1f | %5.0f | %5.0f\n", ctx, att, mb, mb * 1e3 / att, mb * 1e3 / rd);
     for (int i = 0; i < ls; ++i) {
       cudaFree(K[i]);
       cudaFree(V[i]);
+      if (Ks[i]) cudaFree(Ks[i]);
+      if (Vs[i]) cudaFree(Vs[i]);
     }
   }
   // Short contexts as decoding meets them: the cache comes from DRAM (a 96 MB
@@ -1961,16 +1990,31 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
   CK(cudaMalloc(&out4, size_t(4) * nh * hd * 4));
   float* part4;
   CK(cudaMalloc(&part4, attention_partial_floats(4, nh, hd, splits) * 4));
-  std::printf("short contexts, cache from DRAM: us per layer, rows 1 | rows 4\n");
+  std::printf("short contexts (%s), cache from DRAM: us per layer, rows 1 | rows 4\n", kv_label);
   for (int ctx : {64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384}) {
     if (only_ctx) ctx = only_ctx;
     const size_t n = size_t(ctx) * nkv * hd;
-    std::vector<kv16*> K(layers), V(layers);
+    const size_t plane_bytes = size_t(ctx) * kv_row;
+    const size_t sc_bytes = kv_scaled ? size_t(ctx) * size_t(nkv) * sizeof(float) : 0;
+    std::vector<uint8_t*> K(layers), V(layers);
+    std::vector<float*> Ks(layers, nullptr), Vs(layers, nullptr);
+    std::vector<KvRef> refs(layers);
     for (int i = 0; i < layers; ++i) {
-      CK(cudaMalloc(&K[i], n * 2));
-      k_fill_kv<<<256, 256>>>(K[i], n, 31u + i, -1.f, 2.f);
-      CK(cudaMalloc(&V[i], n * 2));
-      k_fill_kv<<<256, 256>>>(V[i], n, 37u + i, -1.f, 2.f);
+      CK(cudaMalloc(&K[i], plane_bytes));
+      CK(cudaMalloc(&V[i], plane_bytes));
+      if (kv_fmt == flyx::kv_storage::KvFormat::binary16) {
+        k_fill_kv<<<256, 256>>>(reinterpret_cast<kv16*>(K[i]), n, 31u + i, -1.f, 2.f);
+        k_fill_kv<<<256, 256>>>(reinterpret_cast<kv16*>(V[i]), n, 37u + i, -1.f, 2.f);
+      } else {
+        k_fill<<<256, 256>>>(K[i], plane_bytes, 31u + i, 0x20, 0x40);
+        k_fill<<<256, 256>>>(V[i], plane_bytes, 37u + i, 0x20, 0x40);
+        CK(cudaMalloc(&Ks[i], sc_bytes));
+        k_fill_f<<<64, 256>>>(Ks[i], size_t(ctx) * nkv, 41u + i, 0.01f, 0.02f);
+        CK(cudaMalloc(&Vs[i], sc_bytes));
+        k_fill_f<<<64, 256>>>(Vs[i], size_t(ctx) * nkv, 43u + i, 0.01f, 0.02f);
+      }
+      refs[i] = KvRef{K[i], V[i], Ks[i], Vs[i]};
+      refs[i].fmt = kv_fmt;
     }
     DevParams hp{};
     hp.position = ctx - 4;  // rows 4: the last row sees ctx keys
@@ -1984,7 +2028,7 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
       const double t = graph_us([&] {
         for (int i = 0; i < layers; ++i) {
           CK(cudaMemsetAsync(flush, i, flush_bytes, st));
-          attention(q4, K[i], V[i], nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out4, nh * hd, part4, splits,
+          attention(q4, refs[i], nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out4, nh * hd, part4, splits,
                     BL(st), 0);
         }
       });
@@ -1994,7 +2038,7 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
     if (only_ctx) {  // the outputs' FNV-1a hash (rows 1 and 4 on the first layer's cache): builds compare their bits
       std::printf("  checksum");
       for (int rows : {1, 4}) {
-        attention(q4, K[0], V[0], nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out4, nh * hd, part4, splits,
+        attention(q4, refs[0], nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out4, nh * hd, part4, splits,
                   BL(st), 0);
         CK(cudaStreamSynchronize(st));
         std::vector<uint8_t> o(size_t(rows) * nh * hd * 4);
@@ -2008,6 +2052,8 @@ void bench_attn(int nh, int splits, int only_ctx, int nkv, int hd) {
     for (int i = 0; i < layers; ++i) {
       cudaFree(K[i]);
       cudaFree(V[i]);
+      if (Ks[i]) cudaFree(Ks[i]);
+      if (Vs[i]) cudaFree(Vs[i]);
     }
     if (only_ctx) break;
   }
@@ -2174,7 +2220,7 @@ void bench_flash(int argc, char** argv, bool pack = false) {
   const int nh = argc > 2 ? std::atoi(argv[2]) : 16, nkv = argc > 3 ? std::atoi(argv[3]) : 4;
   const int total = argc > 4 ? std::atoi(argv[4]) : 5760, chunk = argc > 5 ? std::atoi(argv[5]) : 1024;
   const int hd = argc > 6 ? std::atoi(argv[6]) : 256, window = argc > 7 ? std::atoi(argv[7]) : 0;
-  const int caches_n = hd > 256 || window > 0 ? 1 : 2;
+  const int caches_n = hd > 256 || window > 0 ? 1 : 3;
   FlashWindow fw;
   fw.sliding = window;
   // the (query, key) pairs rows [p0, p0 + rows) attend to: causal, within the window
@@ -2186,7 +2232,7 @@ void bench_flash(int argc, char** argv, bool pack = false) {
   };
   float *q, *out, *out2, *gate, *ks, *vs;
   kv16 *K, *V;
-  uint8_t *K8, *V8;
+  uint8_t *K8, *V8, *K4 = nullptr, *V4 = nullptr;
   CK(cudaMalloc(&q, size_t(chunk) * nh * hd * 4));
   k_fill_f<<<1024, 256>>>(q, size_t(chunk) * nh * hd, 3u, -2.f, 4.f);
   CK(cudaMalloc(&gate, size_t(chunk) * nh * hd * 4));
@@ -2201,6 +2247,13 @@ void bench_flash(int argc, char** argv, bool pack = false) {
   k_fill<<<1024, 256>>>(K8, size_t(total) * nkv * hd, 13u, 0x20, 0x40);  // positive e4m3 values, no NaN
   CK(cudaMalloc(&V8, size_t(total) * nkv * hd));
   k_fill<<<1024, 256>>>(V8, size_t(total) * nkv * hd, 17u, 0x20, 0x40);
+  if (caches_n >= 3) {
+    const size_t b4 = size_t(total) * size_t(KvRef::nvfp4_row(nkv, hd));
+    CK(cudaMalloc(&K4, b4));
+    k_fill<<<1024, 256>>>(K4, b4, 29u, 0x20, 0x40);
+    CK(cudaMalloc(&V4, b4));
+    k_fill<<<1024, 256>>>(V4, b4, 31u, 0x20, 0x40);
+  }
   CK(cudaMalloc(&ks, size_t(total) * nkv * 4));
   k_fill_f<<<64, 256>>>(ks, size_t(total) * nkv, 19u, 0.01f, 0.02f);
   CK(cudaMalloc(&vs, size_t(total) * nkv * 4));
@@ -2209,15 +2262,17 @@ void bench_flash(int argc, char** argv, bool pack = false) {
   CK(cudaMalloc(&P, sizeof(DevParams)));
   CK(cudaMemset(P, 0, sizeof(DevParams)));
   const float scale = float(1.0 / std::sqrt(double(hd)));
-  const KvRef caches[2] = {KvRef{K, V, nullptr, nullptr}, KvRef{K8, V8, ks, vs}};
-  double sum[2] = {0, 0}, sum2[2] = {0, 0};
+  KvRef caches[3] = {KvRef{K, V, nullptr, nullptr}, KvRef{K8, V8, ks, vs}, KvRef{K4, V4, ks, vs}};
+  caches[1].fmt = flyx::kv_storage::KvFormat::fp8;
+  caches[2].fmt = flyx::kv_storage::KvFormat::nvfp4;
+  double sum[3] = {0, 0, 0}, sum2[3] = {0, 0, 0};
   if (pack)
     std::printf("prefill attention on k_flash_prefill, %d tokens in %d-row passes: ms per pass, a head a block / two "
-                "heads a block, binary16 | FP8 cache\n",
+                "heads a block, binary16 | FP8 | NVFP4 cache\n",
                 total, chunk);
   else
-    std::printf("prefill attention, %d tokens in %d-row passes%s: ms per pass (TFLOPS), binary16 | FP8 cache\n", total,
-                chunk, window > 0 ? (", a window of " + std::to_string(window)).c_str() : "");
+    std::printf("prefill attention, %d tokens in %d-row passes%s: ms per pass (TFLOPS), binary16 | FP8 | NVFP4 cache\n",
+                total, chunk, window > 0 ? (", a window of " + std::to_string(window)).c_str() : "");
   std::vector<float> h1, h2;
   for (int p0 = 0; p0 < total; p0 += chunk) {
     const int rows = std::min(chunk, total - p0);
@@ -2259,9 +2314,9 @@ void bench_flash(int argc, char** argv, bool pack = false) {
     if (pack) std::printf(" %s%.3f / %.3f ms", c ? "| " : "", sum[c], sum2[c]);
     else std::printf(" %s%.3f ms (%.1f TFLOPS)", c ? "| " : "", sum[c], 4.0 * pairs * hd * nh / (sum[c] * 1e9));
   std::printf(" a layer\n");
-  for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)out2, (void*)K, (void*)V, (void*)K8, (void*)V8, (void*)ks,
-                  (void*)vs, (void*)P})
-    cudaFree(p);
+  for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)out2, (void*)K, (void*)V, (void*)K8, (void*)V8, (void*)K4,
+                  (void*)V4, (void*)ks, (void*)vs, (void*)P})
+    if (p) cudaFree(p);
 }
 // Fill materialized group keys directly for microbenchmarking (FP32, FP16, or FP8 E4M3 + per-group scale).
 __global__ void k_fill_group_keys(IndexCache cache, int groups, int dim, uint32_t seed) {

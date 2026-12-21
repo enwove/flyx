@@ -325,9 +325,13 @@ def check_kv_default(url, asset):
     cl = Client(url, None)
     for bad in ("fp16", "default"):
         st, err = cl.post("/v1/load", {"model": "dummy.flyx", "kv": bad})
-        assert st == 400 and err["error"]["message"] == '"kv": fp8, 16 or auto', (bad, st, err)
+        assert st == 400 and err["error"]["message"] == '"kv": fp8, nvfp4, 16 or auto', (bad, st, err)
     st, s = cl.get("/v1/load")
     assert st == 200 and s["loaded"]["kv"] == "fp8", s
+    st, s = cl.post("/v1/load", {"model": str(asset), "kv": "nvfp4", "name": MODEL_NAME, "speculative": False})
+    assert st == 202, (st, s)
+    s = wait_load(cl, 60)
+    assert s.get("state") == "ready" and s["loaded"]["kv"] == "nvfp4", s
     st, s = cl.post("/v1/load", {"model": str(asset), "kv": "auto", "name": MODEL_NAME, "speculative": False})
     assert st == 202, (st, s)
     s = wait_load(cl, 60)
