@@ -1181,6 +1181,11 @@ if(TARGET flyx-cuda)
   # cpu_ref_dsa's DSA attention through the CUDA backend against the same text (its weights bf16 values).
   add_dependencies(cpu_ref_dsa_test flyx-cuda)
   flyx_register_test(cuda_dsa cpu_ref_dsa_test cuda)
+  # NemoChonk's FFN regions (moe_layer's latent experts with the squared-ReLU MLP beside them, a body or normed each;
+  # relu2_body) through the CUDA backend against cpu_ref on the same description, fused and fusion=0.
+  flyx_add_unit_test(cuda_latent_moe_layer_test backends/cuda/regions/latent_moe_layer_test.cpp)
+  add_dependencies(cuda_latent_moe_layer_test flyx-cpu_ref flyx-cuda)
+  flyx_register_test(cuda_latent_moe_layer cuda_latent_moe_layer_test)
   add_dependencies(unified_load_test flyx-cuda)
   flyx_register_test(cuda_unified_load unified_load_test --cuda ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_unified_load PROPERTIES FIXTURES_REQUIRED assets)

@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The resource plans of a backend that takes its weights through them (the CUDA backend's load), for a model of an
-// embedding, one layer and a head (one_block.h's models): its three weight objects, every one resident, for prefill
+// embedding, one layer and a head (one_block.h's models): its weight objects (the embedding's, the layer's dense
+// weights and, for an MoE layer, an expert group each of its experts, the head's), every one resident, for prefill
 // passes and for rounds.
 #pragma once
 
@@ -21,37 +22,44 @@ struct Placed {
 struct PlaceRows {
   int embed_block;  // the embedding's block, run alone to size the prefill workspace
   int pass_rows, round_rows, context;
+  int experts = 0;  // the layer's routed experts (an MoE layer), an expert group each
 };
 
 // Reserves and places the model's weights (embedding, the layer's, head) and enters prefill; empty or the error.
 inline std::string place_resident(const flyx_backend_api* api, flyx_bmodel* bm, const PlaceRows& rows, Placed* out) {
   using namespace flyx::interfaces;
-  auto manifest = [](const std::vector<uint64_t>* sizes) {
+  auto manifest = [&rows](const std::vector<uint64_t>* sizes) {
     ResourceManifest m;
-    auto add = [&](const char* name, ObjectKind kind, OwnerKind owner, int index) {
+    auto add = [&](const char* name, ObjectKind kind, OwnerKind owner, int index, int expert = -1) {
       ResourceObject o;
       o.name = name;
       o.kind = kind;
       o.owner = {owner, index};
+      if (expert >= 0) o.part = expert, o.expert_first = uint32_t(expert), o.expert_count = 1;
       const size_t at = m.objects.size();
       o.bytes = sizes && at < sizes->size() && (*sizes)[at] > 0 ? (*sizes)[at] : uint64_t(1024);
       return m.add_object(o);
     };
     const int embed = add("embed", ObjectKind::embed_weights, OwnerKind::model, 0);
     const int layer = add("L0.dense", ObjectKind::dense_weights, OwnerKind::layer, 0);
+    std::vector<int> experts;
+    for (int e = 0; e < rows.experts; ++e)
+      experts.push_back(add("L0.exp", ObjectKind::expert_group, OwnerKind::layer, 0, e));
     const int head = add("head", ObjectKind::head_weights, OwnerKind::model, 1);
-    auto step = [&](StepKind kind, const char* name, int visit, int object) {
+    auto step = [&](StepKind kind, const char* name, int visit, std::vector<int> objects) {
       ResourceStep s;
       s.kind = kind;
       s.name = name;
       s.visit = visit;
       s.physical_layer = visit;
-      s.uses.push_back({object, 0, m.objects[size_t(object)].bytes, Access::read, 0, 0, 0, 0});
+      for (const int object : objects)
+        s.uses.push_back({object, 0, m.objects[size_t(object)].bytes, Access::read, 0, 0, 0, 0});
       m.steps.push_back(s);
     };
-    step(StepKind::embed, "embed", -1, embed);
-    step(StepKind::layer, "L0", 0, layer);
-    step(StepKind::head, "head", -1, head);
+    step(StepKind::embed, "embed", -1, {embed});
+    experts.insert(experts.begin(), layer);
+    step(StepKind::layer, "L0", 0, experts);
+    step(StepKind::head, "head", -1, {head});
     return m;
   };
   auto resident = [](const ResourceManifest& m) {
