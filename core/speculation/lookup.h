@@ -22,7 +22,7 @@ namespace flyx {
 class LookupDrafter {
  public:
   // Matched n-grams of 6 to 8 tokens: a shorter match drafts more wrong rows
-  // than right ones (bench/replay/lookup_coverage.py).
+  // than right ones.
   static constexpr int kMinN = 6, kMaxN = 8;
   // Re-anchoring near the place the reply left its source: a short match there is rarely a chance one.
   static constexpr int kLocalN = 4, kLocalSpan = 256;
