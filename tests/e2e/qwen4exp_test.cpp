@@ -4369,7 +4369,7 @@ void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fus
     auto turn = [&](Engine& e, Session& s) {
       start(e, s, prompt);
       auto given = g;
-      given.drafts = want.data();
+      given.drafts = want.data() + 1;
       given.n_drafts = width;
       given.drafts_at = int(prompt.size()) + 1;
       { std::string why; require(publish_session_decode_home(s, &why), why); }
