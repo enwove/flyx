@@ -124,8 +124,6 @@ struct Listed {
   bool vision = true;                // a model of an architecture this build reads a projector beside
 };
 
-ojson or_null(const std::string& s) { return s.empty() ? ojson(nullptr) : ojson(s); }
-
 void refresh_probe_mem(Server* s, bool ram, const GpuAppSnapshot& snap) {
   // Only a reading of the device itself (not of one of several of its name) refreshes the probe's.
   if (!ram && snap.mem_total > 0 && snap.device_unique)
@@ -273,8 +271,8 @@ ojson fit_json(uint64_t total, const TableBytes& table, const plan::FitRoom* roo
 Listed dir_entry(const apps::LocalModel& m, const apps::PathAllowFn& allow = {}, const plan::FitRoom* room = nullptr) {
   Listed l;
   const bool gguf = m.kind == "gguf";
-  l.json = {{"name", m.path}, {"kind", m.kind}, {"source", "dir"}, {"repo", nullptr}, {"quant", or_null(m.quant)},
-            {"file", m.file}, {"path", m.path}, {"root", or_null(m.root)}, {"size", m.size},
+  l.json = {{"name", m.path}, {"kind", m.kind}, {"source", "dir"}, {"repo", nullptr}, {"quant", str_or_null(m.quant)},
+            {"file", m.file}, {"path", m.path}, {"root", str_or_null(m.root)}, {"size", m.size},
             {"modified", apps::modified_unix(m.modified)}, {"revision", nullptr}, {"current", true},
             {"mtp", gguf && m.mtp_layers > 0 ? ojson("in-file") : ojson(nullptr)}};
   const GgufPeek header = gguf ? apps::gguf_header(m.path, allow) : GgufPeek{};
@@ -320,7 +318,7 @@ std::vector<Listed> listing(const Server& s, const httplib::Request* req = nullp
                      int mtp_count, const std::string& drafter_kind, const std::string& drafter_mode = "") {
       Listed l;
       l.repo = c.repo, l.commit = c.commit;
-      l.json = {{"name", name + suffix}, {"kind", kind}, {"source", "hub"}, {"repo", c.repo}, {"quant", or_null(quant)},
+      l.json = {{"name", name + suffix}, {"kind", kind}, {"source", "hub"}, {"repo", c.repo}, {"quant", str_or_null(quant)},
                 {"file", file}, {"path", disk}, {"size", size}, {"modified", apps::modified_unix(modified)},
                 {"revision", c.commit}, {"current", c.current}, {"mtp", kind == "gguf" && mtp_count > 0 ? ojson("in-file") : ojson(nullptr)},
                 {"mmproj", nullptr}, {"dflash2", nullptr}};
@@ -617,7 +615,7 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}, const p
     const uint64_t size = readable ? fs::file_size(to_path(disk), ec) : 0;
     const bool cached = readable && !ec && (!t.file.size || size == t.file.size);
     if (cached && flyx::holds_drafter_alone(disk, allow)) continue;
-    flyx_files.push_back({{"name", r.id + ":" + t.selector + rev_suffix}, {"quant", or_null(t.quant)},
+    flyx_files.push_back({{"name", r.id + ":" + t.selector + rev_suffix}, {"quant", str_or_null(t.quant)},
                           {"file", t.file.path}, {"size", t.file.size}, {"cached", cached},
                           {"disk", cached ? ojson(disk) : ojson(nullptr)}});
   }
@@ -638,9 +636,9 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}, const p
                          : i.gguf_architecture.empty()
                                ? ojson(nullptr)
                                : ojson(std::find(known.begin(), known.end(), i.gguf_architecture) != known.end());
-  const ojson info = {{"downloads", i.downloads}, {"likes", i.likes}, {"updated", or_null(i.updated)},
-                      {"license", or_null(i.license)}, {"pipeline", or_null(i.pipeline)}, {"gated", i.gated},
-                      {"architecture", or_null(i.gguf_architecture)},
+  const ojson info = {{"downloads", i.downloads}, {"likes", i.likes}, {"updated", str_or_null(i.updated)},
+                      {"license", str_or_null(i.license)}, {"pipeline", str_or_null(i.pipeline)}, {"gated", i.gated},
+                      {"architecture", str_or_null(i.gguf_architecture)},
                       {"context", i.gguf_context ? ojson(i.gguf_context) : ojson(nullptr)},
                       {"parameters", i.gguf_parameters ? ojson(i.gguf_parameters) : ojson(nullptr)}};
   return {{"repo", r.id},
@@ -783,9 +781,9 @@ void add_manage_routes(httplib::Server& http, Server* s) {
         if (f.path.ends_with("adapter_model.safetensors")) here.insert(c.repo);
     ojson models = ojson::array();
     for (const hub::Found& f : found)
-      models.push_back({{"id", f.id}, {"downloads", f.downloads}, {"likes", f.likes}, {"updated", or_null(f.updated)},
+      models.push_back({{"id", f.id}, {"downloads", f.downloads}, {"likes", f.likes}, {"updated", str_or_null(f.updated)},
                         {"gated", f.gated}, {"cached", here.count(f.id) > 0}});
-    send_json(r, 200, {{"base", b.repo}, {"from", from}, {"models", models}, {"next_cursor", or_null(next)},
+    send_json(r, 200, {{"base", b.repo}, {"from", from}, {"models", models}, {"next_cursor", str_or_null(next)},
                        {"endpoint", hub::endpoint()}});
   });
   http.Get("/v1/hub/lora", [s](const httplib::Request& q, httplib::Response& r) {
@@ -841,9 +839,9 @@ void add_manage_routes(httplib::Server& http, Server* s) {
       const bool ok = c.rank > 0;
       adapters.push_back({{"folder", a.folder}, {"name", a.name + (name.revision == "main" ? "" : "@" + name.revision)},
                           {"rank", ok ? ojson(c.rank) : ojson()}, {"scale", ok ? ojson(c.scale) : ojson()},
-                          {"base", or_null(c.base)}, {"targets", c.targets}, {"linears", got[i].linears},
+                          {"base", str_or_null(c.base)}, {"targets", c.targets}, {"linears", got[i].linears},
                           {"layers", got[i].layers}, {"size", a.weights ? ojson(a.weights->size) : ojson()},
-                          {"why", or_null(got[i].why)}});
+                          {"why", str_or_null(got[i].why)}});
     }
     send_json(r, 200, {{"repo", repo.id}, {"revision", repo.revision}, {"adapters", adapters}});
   });
@@ -866,7 +864,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     } else {
       return send_error(r, 400, "name: a drafter's path or Hugging Face name", "invalid_request_error");
     }
-    send_json(r, 200, {{"name", name}, {"kind", or_null(kind)}});
+    send_json(r, 200, {{"name", name}, {"kind", str_or_null(kind)}});
   });
   http.Get("/v1/hub/search", [s](const httplib::Request& q, httplib::Response& r) {
     if (!require_access(*s, q, r, Access::kManage, "loading models")) return;
@@ -972,18 +970,18 @@ void add_manage_routes(httplib::Server& http, Server* s) {
       const bool drafter = f.is_drafter || f.architecture == "dflash";
       const ojson runs = drafter ? ojson(true)
                                  : f.architecture.empty() ? ojson(nullptr) : ojson(known_set.count(f.architecture) > 0);
-      models.push_back({{"id", f.id}, {"downloads", f.downloads}, {"likes", f.likes}, {"updated", or_null(f.updated)},
-                        {"created", or_null(f.created)}, {"pipeline", or_null(f.pipeline)}, {"gated", f.gated},
-                        {"cached", here.count(f.id) > 0}, {"architecture", or_null(f.architecture)}, {"runs", runs},
+      models.push_back({{"id", f.id}, {"downloads", f.downloads}, {"likes", f.likes}, {"updated", str_or_null(f.updated)},
+                        {"created", str_or_null(f.created)}, {"pipeline", str_or_null(f.pipeline)}, {"gated", f.gated},
+                        {"cached", here.count(f.id) > 0}, {"architecture", str_or_null(f.architecture)}, {"runs", runs},
                         {"drafter", drafter}});
     }
     send_json(r, 200,
               {{"query", asked},
                {"family", asked.empty()},
                {"architectures", known},
-               {"arch", or_null(arch_filter)},
+               {"arch", str_or_null(arch_filter)},
                {"endpoint", hub::endpoint()},
-               {"next_cursor", or_null(next_cursor)},
+               {"next_cursor", str_or_null(next_cursor)},
                {"models", models}});
   });
   http.Get("/v1/hub/dir", [s](const httplib::Request& q, httplib::Response& r) {
@@ -1153,19 +1151,19 @@ void add_manage_routes(httplib::Server& http, Server* s) {
                       {"local_bytes", a.local_bytes},
                       {"processes", a.processes},
                       {"closable", a.closable},
-                      {"reason", or_null(a.reason)}});
+                      {"reason", str_or_null(a.reason)}});
     }
     return ojson{{"kind", kind},
                  {"supported", snap.supported},
                  {"can_close", can_close},
-                 {"device", or_null(snap.device_name)},
+                 {"device", str_or_null(snap.device_name)},
                  {"mem_total", snap.mem_total},
                  {"mem_used", snap.mem_used},
                  {"mem_free", snap.mem_free},
                  {"own_bytes", snap.own_bytes},
                  {"others_bytes", snap.others_bytes},
                  {"system_bytes", snap.system_bytes},
-                 {"idle_igpu", or_null(snap.idle_igpu)},
+                 {"idle_igpu", str_or_null(snap.idle_igpu)},
                  {"apps", std::move(apps)}};
   };
   http.Get("/v1/device/processes", [s, device_hint, gpu_snapshot_json](const httplib::Request& q, httplib::Response& r) {

@@ -136,10 +136,11 @@ std::unique_ptr<GrammarMatcher> Grammar::matcher(const std::string& structural_t
       std::lock_guard<std::mutex> compiling(impl_->compile_mu);
       g = impl_->cached(structural_tag);  // compiled while this call waited
       if (!g) {
+        constexpr size_t kCompiledGrammarCacheCap = 16;
         g = impl_->compiler->CompileStructuralTag(structural_tag);
         std::lock_guard<std::mutex> lock(impl_->mu);
         impl_->compiled.emplace_front(structural_tag, *g);
-        if (impl_->compiled.size() > 16) impl_->compiled.pop_back();
+        if (impl_->compiled.size() > kCompiledGrammarCacheCap) impl_->compiled.pop_back();
       }
     }
     auto impl = std::make_unique<GrammarMatcher::Impl>(

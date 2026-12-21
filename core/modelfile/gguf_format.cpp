@@ -1174,6 +1174,25 @@ GgufPeek read_gguf_peek(modelfile::HeaderReader& r) {
     return r.read(s->data(), size_t(n));
   };
   static constexpr int kSize[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};  // GGUF value types; 0: not fixed
+  constexpr int kMaxArrayDepth = 8;
+  auto skip_array = [&](auto&& self, int depth) -> bool {
+    if (depth >= kMaxArrayDepth) return false;
+    uint32_t of = 0;
+    uint64_t n = 0;
+    if (!r.get(&of) || of > 12 || !count(&n)) return false;
+    if (of == 9) {
+      for (uint64_t k = 0; k < n; ++k)
+        if (!self(self, depth + 1)) return false;
+      return true;
+    }
+    if (of == 8) {
+      for (uint64_t k = 0; k < n; ++k)
+        if (!text(nullptr)) return false;
+      return true;
+    }
+    const uint64_t es = uint64_t(kSize[of]);
+    return es && n <= std::numeric_limits<uint64_t>::max() / es && r.skip(n * es);
+  };
   uint64_t tensors = 0, entries = 0;
   if (!count(&tensors) || !count(&entries) || entries > (uint64_t(1) << 24)) return out;
   std::string arch;
@@ -1185,16 +1204,7 @@ GgufPeek read_gguf_peek(modelfile::HeaderReader& r) {
     uint32_t type = 0;
     if (!text(&key) || !r.get(&type) || type > 12) return out;
     if (type == 9) {  // array: element type, count, elements
-      uint32_t of = 0;
-      uint64_t n = 0;
-      if (!r.get(&of) || of > 12 || of == 9 || !count(&n)) return out;
-      if (of == 8) {
-        for (uint64_t k = 0; k < n; ++k)
-          if (!text(nullptr)) return out;
-      } else {
-        const uint64_t es = uint64_t(kSize[of]);
-        if (!es || n > std::numeric_limits<uint64_t>::max() / es || !r.skip(n * es)) return out;
-      }
+      if (!skip_array(skip_array, 0)) return out;
       continue;
     }
     if (type == 8) {

@@ -478,7 +478,13 @@ bool chat_rules(const ojson& req, const std::vector<ojson>& tools, ReplyRules* o
       if (js_it != rf.end() && !js_it->is_null() && !js_it->is_object())
         return *err = named + ".json_schema must be an object", false;
       const ojson& js = (js_it != rf.end() && js_it->is_object()) ? *js_it : rf;
-      out->schema = js.contains("schema") ? js["schema"] : ojson(true);
+      if (const auto s_it = js.find("schema"); s_it != js.end() && !s_it->is_null()) {
+        if (!s_it->is_object() && !s_it->is_boolean())
+          return *err = named + " schema must be an object or boolean", false;
+        out->schema = *s_it;
+      } else {
+        out->schema = ojson(true);
+      }
     } else if (type != "text") {
       return *err = named + " type must be \"text\", \"json_object\" or \"json_schema\"", false;
     }
@@ -497,8 +503,10 @@ std::string reasoning_text(const ojson& item) {
   for (const char* key : {"content", "summary"}) {
     if (!item.contains(key) || !item[key].is_array()) continue;
     for (const auto& part : item[key]) {
+      const std::string_view piece = str_view_or(part, "text");
+      if (piece.empty()) continue;
       if (!text.empty() && key[0] == 's') text += "\n\n";
-      text += str_view_or(part, "text");
+      text += piece;
     }
     if (!text.empty()) break;
   }

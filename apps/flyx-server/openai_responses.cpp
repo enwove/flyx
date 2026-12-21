@@ -380,9 +380,11 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
       !replaced)
     return;
 
-  const ojson format = body.contains("text") && body["text"].is_object() && body["text"].contains("format")
-                           ? body["text"]["format"]
-                           : ojson{{"type", "text"}};
+  const ojson format =
+      body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
+              !body["text"]["format"].is_null()
+          ? body["text"]["format"]
+          : ojson{{"type", "text"}};
   ojson r = {{"id", ad.id},
              {"object", "response"},
              {"created_at", unix_now()},
@@ -390,18 +392,19 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
              {"background", false},
              {"error", nullptr},
              {"incomplete_details", nullptr},
-             {"instructions", instructions.empty() ? ojson(nullptr) : ojson(instructions)},
+             {"instructions", str_or_null(instructions)},
              {"max_output_tokens", body.contains("max_output_tokens") ? body["max_output_tokens"] : ojson(nullptr)},
              {"max_tool_calls", nullptr},
              {"model", ad.served.name},
              {"output", ojson::array()},
              {"parallel_tool_calls", parallel_tool_calls},
-             {"previous_response_id", previous.empty() ? ojson(nullptr) : ojson(previous)},
+             {"previous_response_id", str_or_null(previous)},
              {"reasoning", {{"effort", effort}, {"summary", nullptr}}},
              {"store", keep},
              {"temperature", ad.sampling.temperature},
              {"text", {{"format", format}}},
-             {"tool_choice", body.contains("tool_choice") ? body["tool_choice"] : ojson("auto")},
+             {"tool_choice",
+              body.contains("tool_choice") && !body["tool_choice"].is_null() ? body["tool_choice"] : ojson("auto")},
              {"tools", body.contains("tools") && body["tools"].is_array() ? body["tools"] : ojson::array()},
              {"top_p", ad.sampling.top_p},
              {"truncation", "disabled"},

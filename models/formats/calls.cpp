@@ -3,15 +3,8 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstdint>
 #include <utility>
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
-#define FLYX_CALLS_SSE2 1
-#else
-#define FLYX_CALLS_SSE2 0
-#endif
 
 #include "models/formats/parse_util.h"
 #include "models/formats/pytext.h"
@@ -37,96 +30,17 @@ size_t trailing_incomplete_utf8(std::string_view s) {
   return 0;
 }
 
-inline bool json_body_needs_escape(uint8_t c) noexcept { return c < 0x20 || c == '"' || c == '\\'; }
-
-inline void append_json_escape_char(std::string* out, uint8_t c) {
-  static constexpr char kHex[] = "0123456789abcdef";
-  switch (c) {
-    case '"': out->append("\\\"", 2); break;
-    case '\\': out->append("\\\\", 2); break;
-    case '\b': out->append("\\b", 2); break;
-    case '\f': out->append("\\f", 2); break;
-    case '\n': out->append("\\n", 2); break;
-    case '\r': out->append("\\r", 2); break;
-    case '\t': out->append("\\t", 2); break;
-    default: {
-      const char hex[6] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 15]};
-      out->append(hex, 6);
-      break;
-    }
-  }
-}
-
-#if FLYX_CALLS_SSE2
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-void append_json_escape_body_wide(std::string* out, const char* p, size_t n) {
-  const auto* u = reinterpret_cast<const uint8_t*>(p);
-  out->reserve(out->size() + n);
-  const __m128i v_sign = _mm_set1_epi8(char(-128));
-  const __m128i v_ctrl_lim = _mm_set1_epi8(char(-128 + 0x20));
-  const __m128i v_quote = _mm_set1_epi8('"');
-  const __m128i v_slash = _mm_set1_epi8('\\');
-  size_t i = 0;
-  size_t run = 0;
-  while (i + 16 <= n) {
-    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(u + i));
-    const __m128i ctrl = _mm_cmpgt_epi8(v_ctrl_lim, _mm_xor_si128(v, v_sign));
-    const __m128i m = _mm_or_si128(ctrl, _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_slash)));
-    unsigned mask = unsigned(_mm_movemask_epi8(m));
-    while (mask != 0) {
-      const size_t hit = i + size_t(std::countr_zero(mask));
-      if (hit > run) out->append(p + run, hit - run);
-      append_json_escape_char(out, u[hit]);
-      run = hit + 1;
-      mask &= mask - 1;
-    }
-    i += 16;
-  }
-  for (; i < n; ++i) {
-    if (json_body_needs_escape(u[i])) {
-      if (i > run) out->append(p + run, i - run);
-      append_json_escape_char(out, u[i]);
-      run = i + 1;
-    }
-  }
-  if (run < n) out->append(p + run, n - run);
-}
-#endif
-
-void append_json_escape_body(std::string* out, std::string_view s) {
-  const char* const p = s.data();
-  const size_t n = s.size();
-#if FLYX_CALLS_SSE2
-  if (n >= 16) {
-    append_json_escape_body_wide(out, p, n);
-    return;
-  }
-#endif
-  const auto* u = reinterpret_cast<const uint8_t*>(p);
-  size_t run = 0;
-  for (size_t i = 0; i < n; ++i) {
-    if (!json_body_needs_escape(u[i])) continue;
-    if (i > run) out->append(p + run, i - run);
-    append_json_escape_char(out, u[i]);
-    run = i + 1;
-  }
-  if (run < n) out->append(p + run, n - run);
-}
-
-void emit_escaped_delta(std::vector<OutputEvent>* out, std::string_view raw, bool close_quote = false) {
+void emit_escaped_delta(std::vector<OutputEvent>* out, std::string_view raw, bool close_quote = false,
+                        bool* replaced = nullptr) {
   if (raw.empty() && !close_quote) return;
   if (!out->empty() && out->back().kind == OutputEvent::kToolCallDelta) {
-    append_json_escape_body(&out->back().text, raw);
+    interfaces::append_json_escaped(&out->back().text, raw, replaced);
     if (close_quote) out->back().text.push_back('"');
     return;
   }
   std::string piece;
   piece.reserve(raw.size() + (close_quote ? 9 : 8));
-  append_json_escape_body(&piece, raw);
+  interfaces::append_json_escaped(&piece, raw, replaced);
   if (close_quote) piece.push_back('"');
   out->push_back({OutputEvent::kToolCallDelta, std::move(piece), {}});
 }
@@ -321,6 +235,7 @@ class XmlCallStream final : public CallStream {
         buf_.erase(0, q + 1);
         param_schema_ = find_param_schema(tools_, name_, key_);
         val_started_ = false;
+        val_invalid_utf8_ = false;
         val_raw_.clear();
         const std::string prefix = (opened_obj_ ? "," : "{") + dump_safe(ojson(key_)) + ":";
         opened_obj_ = true;
@@ -355,9 +270,14 @@ class XmlCallStream final : public CallStream {
           // Strip the single trailing newline before </parameter> or </function> (matching read_xml_call).
           if (end > 0 && buf_[end - 1] == '\n') --end;
           const std::string_view tail(buf_.data(), end);
-          emit_escaped_delta(out, tail, /*close_quote=*/true);
+          emit_escaped_delta(out, tail, /*close_quote=*/true, &val_invalid_utf8_);
           val_raw_.append(tail);
-          args_[key_] = std::move(val_raw_);
+          if (val_invalid_utf8_) {
+            const ojson clean = interfaces::parse_json(dump_safe(ojson(val_raw_)));
+            args_[key_] = clean.is_string() ? clean : ojson(std::move(val_raw_));
+          } else {
+            args_[key_] = std::move(val_raw_);
+          }
           if (hit_pc) {
             buf_.erase(0, pc + kParamClose.size());
             state_ = kSeekParam;
@@ -374,7 +294,7 @@ class XmlCallStream final : public CallStream {
         safe -= trailing_incomplete_utf8(std::string_view(buf_).substr(0, safe));
         if (safe > 0) {
           const std::string_view chunk(buf_.data(), safe);
-          emit_escaped_delta(out, chunk);
+          emit_escaped_delta(out, chunk, /*close_quote=*/false, &val_invalid_utf8_);
           val_raw_.append(chunk);
           buf_.erase(0, safe);
         }
@@ -417,6 +337,7 @@ class XmlCallStream final : public CallStream {
   bool started_ = false;
   bool opened_obj_ = false;
   bool val_started_ = false;
+  bool val_invalid_utf8_ = false;
   std::string buf_;
   std::string name_;
   std::string key_;
