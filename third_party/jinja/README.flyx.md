@@ -80,6 +80,18 @@ nlohmann/json is ours (`third_party/nlohmann`). Differences from upstream:
   everywhere in the engine (Python indexes code points).
   `tests/third_party/jinja/local_changes_test.cpp`.  Marked `flyx:` in the
   source; a candidate to send upstream.
+* `jinja/runtime.cpp`, `jinja/value.cpp`, `jinja/string.h`,
+  `jinja/string.cpp`: a byte taken from a string by index (`content[0]`,
+  `content[-1]`) or by slice keeps the client-text mark of the part it comes
+  from (`string::bytes_at`).  Upstream returned an indexed byte as template
+  text, so a template copying a message a byte at a time
+  (`{% for i in range(content | length) %}{{ content[i] }}{% endfor %}`)
+  wrote the client's special-token text as template text, which
+  `core/render/chat.cpp` then reads as real tokens; and it marked a slice as
+  client text only where every part of the string was, so a slice of a
+  string the template had joined to a client's (`('x' ~ content)[1:]`) lost
+  the mark too.  `tests/third_party/jinja/local_changes_test.cpp`.  Marked
+  `flyx:` in the source; a candidate to send upstream.
 * `jinja/runtime.cpp`: arithmetic as Python's.  Two integers are added,
   subtracted, multiplied, compared and reduced (`%`) exactly in int64, the
   remainder taking the divisor's sign (`-1 % 2` is `1`), a float's too

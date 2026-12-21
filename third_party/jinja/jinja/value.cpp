@@ -17,6 +17,7 @@
 #include <vector>
 #include <optional>
 #include <algorithm>
+#include <numeric>  // flyx: std::iota for a string's slice
 
 #define FILENAME "jinja-value"
 
@@ -1023,11 +1024,12 @@ const func_builtins & value_string_t::get_builtins() const {
             if (step == 0) {
                 throw raised_exception("slice step cannot be zero");
             }
-            auto input = args.get_pos(0);
-            auto sliced = slice(input->as_string().str(), start, stop, step);
-            auto res = mk_val<value_string>(sliced);
-            res->val_str.mark_input_based_on(input->as_string());
-            return res;
+            // flyx: each byte keeps the mark of the part it comes from (upstream: client text only where every
+            // part of the input is, so a slice of a string the template joined to a client's lost the client mark)
+            const jinja::string input = args.get_pos(0)->as_string();
+            std::vector<int64_t> positions(input.length());
+            std::iota(positions.begin(), positions.end(), int64_t{0});
+            return mk_val<value_string>(input.bytes_at(slice(positions, start, stop, step)));
         }},
         {"safe", [](const func_args & args) -> value {
             // no-op for now
