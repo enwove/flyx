@@ -3389,15 +3389,15 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   }
   int k = 0;
   std::string err;
-  {  // The K/V cache the caller does not choose: FP8 on every architecture whose kernels support FP8 K/V
-     // (Model::kv_fp8_by_default), regardless of free GPU memory.
+  {  // The K/V cache the caller does not choose: resolved from Model::default_kv_format(),
+     // regardless of free GPU memory.
     EngineOptions o;
     o.backend = backend;
     o.max_ctx = 512;
     o.speculative = false;
     Engine e;
     check(e.load(model, o, &err), "default K/V cache: load: " + err);
-    check(e.model().kv_fp8_by_default() && e.options().kv == FLYX_KV_FP8,
+    check(e.model().default_kv_format() == KvFormat::fp8 && e.options().kv == FLYX_KV_FP8,
           "default K/V cache: FP8 on " + e.model_file().arch());
   }
   // A file held to its own plain decoding is held to it after a prompt's pass of more than 16 rows too, but where its

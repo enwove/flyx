@@ -2294,7 +2294,7 @@ int main() {
       flyx_stop_mode stop_mode(int) const override { return FLYX_STOP_BLOCK; }
       int block_drafts(int) const override { return 7; }
       int trained_ctx() const override { return 0; }
-      bool kv_fp8_by_default() const override { return false; }
+      kv_storage::KvFormat default_kv_format() const override { return kv_storage::KvFormat::binary16; }
       std::vector<flyx_node> prefill_program() const override { return {}; }
       std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
     } block_model;
