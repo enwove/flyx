@@ -2,6 +2,7 @@
 // Nemotron-H's kernels against float64: a Mamba-2 mixer on the gated delta net's launchers (FLYX_GDN_RULE_SSM), experts
 // with no gate (FLYX_MOE_RELU2) and the shared expert beside them.
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
@@ -463,7 +464,7 @@ void test_relu2_nvfp4_q8out(int R, int H, int I) {
   w_up.q = dq;
   w_up.s = ds;
   Vec x = randv(size_t(R) * H, 0.05);
-  std::vector<int> eidx(size_t(M));
+  std::vector<int> eidx(static_cast<size_t>(M));
   for (int r = 0; r < R; ++r) {
     eidx[size_t(r) * top_k] = int(rng() % E);
     eidx[size_t(r) * top_k + 1] = (eidx[size_t(r) * top_k] + 1 + int(rng() % (E - 1))) % E;
@@ -631,6 +632,555 @@ void test_relu2_shared() {
   CK(cudaFree(dy));
 }
 
+// Fused Mamba-2 decode rounds: Tier A (ssm_round_recur / k_ssm_round_recur, universal sm_80+) and Tier B
+// (gdn_round / k_ssm_round, sm_90+ thread-block clusters) against float64 reference and 0-ULP bit-identity vs
+// unfused gdn_conv + gdn_prep + gdn_recur(_tree) + gdn_gated_norm across verify, plain decode, stopped rounds,
+// Gate 4 R=1 vs R, Q8/bf16 split + also + batched row_offset slices, and branching TreeRows.
+void test_ssm_rounds(const GdnDims d, const int rows, const double tol) {
+  std::printf("Mamba-2 fused rounds (nk %d, nv %d, dk %d, dv %d, ck %d, %d rows)\n", d.nk, d.nv, d.dk, d.dv, d.ck, rows);
+  seed("mamba2_rounds", d.nk, d.nv, d.dk, d.dv, d.ck, rows);
+  const int C = d.C(), vd = d.nv * d.dv, kd = d.nk * d.dk, rep = d.nv / d.nk, ld = C + vd + d.nv;
+  const float eps = 1e-5f;
+  Vec proj = randv(size_t(rows) * ld), convw = randv(size_t(C) * d.ck, 0.5), convb = randv(size_t(C), 0.3),
+      alog = randv(size_t(d.nv), 0.7), dtb = randv(size_t(d.nv), 1.0), D = randv(size_t(d.nv), 1.0),
+      w = randv(size_t(vd), 0.3), S0 = randv(size_t(d.nv) * d.dv * d.dk, 0.2), W0 = randv(size_t(d.ck - 1) * C);
+  for (double& v : alog) v = float(v + 1.0);
+  for (double& v : dtb) v = float(v - 3.0);
+  for (double& v : w) v = float(v + 1.0);
+
+  // Float64 reference
+  Vec S_ref = S0, win_ref = W0, o_ref(size_t(rows) * vd), y_ref(size_t(rows) * vd);
+  Vec conv_tmp(static_cast<size_t>(C));
+  for (int r = 0; r < rows; ++r) {
+    const double* in = &proj[size_t(r) * ld];
+    ops::conv_row(win_ref.data(), in, convw.data(), C, d.ck, conv_tmp.data(), convb.data());
+    ops::conv_push(win_ref.data(), in, C, d.ck);
+    for (int h = 0; h < d.nv; ++h) {
+      const double dt = ops::softplus(in[C + vd + h] + dtb[size_t(h)]);
+      ops::ssm_row(&S_ref[size_t(h) * d.dv * d.dk], &conv_tmp[size_t(vd + kd + h / rep * d.dk)],
+                   &conv_tmp[size_t(vd + h / rep * d.dk)], &conv_tmp[size_t(h) * d.dv], dt,
+                   -std::exp(alog[size_t(h)]) * dt, D[size_t(h)], d.dk, d.dv, &o_ref[size_t(r) * vd + size_t(h) * d.dv]);
+    }
+    ops::ssm_gated_norm(&o_ref[size_t(r) * vd], in + C, w.data(), vd, d.nk, eps, &y_ref[size_t(r) * vd]);
+  }
+
+  const size_t ss = S0.size(), ws = W0.size();
+  Vec S4(4 * ss, 0.0), W4(4 * ws, 0.0);
+  std::copy(S0.begin(), S0.end(), S4.begin() + ptrdiff_t(ss));
+  std::copy(W0.begin(), W0.end(), W4.begin() + ptrdiff_t(ws));
+  float *dS = up(S4), *dW = up(W4), *dproj = up(proj), *dcw = up(convw), *dcb = up(convb), *dal = up(alog),
+        *ddt = up(dtb), *dD = up(D), *dw = up(w);
+  float *dout_ref = dev<float>(size_t(rows) * vd), *dy_ref = dev<float>(size_t(rows) * vd);
+  GdnBufs bf = GdnBufs::round(std::max(16, rows), d);
+  bf.base = dev<float>(4 * bf.slot_stride);
+  bf.qn = dev<float>(size_t(bf.rows_cap) * kd);
+  bf.conv_b = dcb;
+  bf.D = dD;
+  DevParams* P = params(0, 1);
+
+  // Unfused 4-kernel baseline (verify mode, next_sel = -1)
+  CK(cudaMemset(bf.base + bf.slot_stride, 0, bf.floats() * sizeof(float)));
+  gdn_conv(dproj, ld, dcw, dW, ws, kSlotCur, -1, kSkipNever, bf, kSlotCur, P, rows, 0);
+  gdn_prep(bf, kSlotCur, dproj + C + vd, nullptr, ld, dal, ddt, P, rows, 0);
+  gdn_recur(dS, ss, kSlotCur, -1, bf, kSlotCur, P, dout_ref, rows, nullptr, false, 0);
+  gdn_gated_norm(dout_ref, dproj + C, ld, dw, eps, dy_ref, rows, d, 0);
+  const Vec o4 = down(dout_ref, size_t(rows) * vd), y4 = down(dy_ref, size_t(rows) * vd);
+  const Vec bufs4 = down(bf.base + bf.slot_stride, bf.floats()), S4dev = down(dS, 4 * ss), W4dev = down(dW, 4 * ws);
+
+  // Plain decode unfused baseline (next_sel = kSlotNext)
+  float *dSb = up(S4), *dWb = up(W4), *dob = dev<float>(size_t(rows) * vd), *dyb = dev<float>(size_t(rows) * vd);
+  gdn_conv(dproj, ld, dcw, dWb, ws, kSlotCur, kSlotNext, kSkipIfStopped, bf, kSlotCur, P, rows, 0);
+  gdn_prep(bf, kSlotCur, dproj + C + vd, nullptr, ld, dal, ddt, P, rows, 0);
+  gdn_recur(dSb, ss, kSlotCur, kSlotNext, bf, kSlotCur, P, dob, rows, nullptr, kSkipIfStopped, 0);
+  gdn_gated_norm(dob, dproj + C, ld, dw, eps, dyb, rows, d, 0);
+  const Vec S_next_ref = down(dSb, 4 * ss), W_next_ref = down(dWb, 4 * ws);
+
+  // Tier A: ssm_round_recur (universal sm_80+)
+  {
+    flag(ssm_round_recur_fits(d, rows, dS, ss, TL, false, -1), "Tier A ssm_round_recur_fits");
+    flag(!ssm_round_recur_fits(d, rows, dS, ss, TL, true, kSlotNext), "Tier A rejects tree with next_sel >= 0");
+    float *dSa = up(S4), *dWa = up(W4), *doa = dev<float>(size_t(rows) * vd);
+    CK(cudaMemset(bf.base + bf.slot_stride, 0, bf.floats() * sizeof(float)));
+    flag(ssm_round_recur(dproj, ld, dcw, dWa, ws, dSa, ss, -1, dal, ddt, bf, P, doa, rows, TL),
+         "Tier A ssm_round_recur verify ran");
+    expect("Tier A vs float64", down(doa, size_t(rows) * vd), o_ref, tol);
+    expect("Tier A verify: 0-ULP output vs unfused", down(doa, size_t(rows) * vd), o4, 0);
+    expect("Tier A verify: 0-ULP replay vs unfused", down(bf.base + bf.slot_stride, bf.floats()), bufs4, 0);
+    expect("Tier A verify: state untouched", down(dSa, 4 * ss), S4dev, 0);
+    expect("Tier A verify: window untouched", down(dWa, 4 * ws), W4dev, 0);
+
+    // Plain decode advance (next_sel = kSlotNext)
+    flag(ssm_round_recur(dproj, ld, dcw, dWa, ws, dSa, ss, kSlotNext, dal, ddt, bf, P, doa, rows, TL),
+         "Tier A ssm_round_recur advance ran");
+    expect("Tier A advance: 0-ULP output", down(doa, size_t(rows) * vd), o4, 0);
+    expect("Tier A advance: 0-ULP next state", down(dSa, 4 * ss), S_next_ref, 0);
+    expect("Tier A advance: 0-ULP next window", down(dWa, 4 * ws), W_next_ref, 0);
+
+    // Stopped round (P->stopped = 1): outputs written, state/window/replay untouched
+    {
+      DevParams hp{};
+      hp.round = 1;
+      hp.stopped = 1;
+      DevParams* Ps = dev<DevParams>(1);
+      CK(cudaMemcpy(Ps, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+      float *dSs = up(S4), *dWs = up(W4), *dos = dev<float>(size_t(rows) * vd);
+      CK(cudaMemset(bf.base + bf.slot_stride, 0x7f, bf.floats() * sizeof(float)));
+      const Vec before = down(bf.base + bf.slot_stride, bf.floats());
+      ssm_round_recur(dproj, ld, dcw, dWs, ws, dSs, ss, kSlotNext, dal, ddt, bf, Ps, dos, rows, TL);
+      expect("Tier A stopped: 0-ULP output", down(dos, size_t(rows) * vd), o4, 0);
+      expect("Tier A stopped: no state written", down(dSs, 4 * ss), S4dev, 0);
+      expect("Tier A stopped: no window written", down(dWs, 4 * ws), W4dev, 0);
+      expect("Tier A stopped: no replay written", down(bf.base + bf.slot_stride, bf.floats()), before, 0);
+      for (void* q : std::initializer_list<void*>{Ps, dSs, dWs, dos}) CK(cudaFree(q));
+    }
+
+    // Gate 4: row-by-row R=1 vs R (advancing round slot with kSlotNext so peer CTAs never alias w_cur/w_next)
+    if (rows > 1) {
+      std::vector<DevParams> hpr(static_cast<size_t>(rows));
+      for (int r = 0; r < rows; ++r) hpr[size_t(r)].round = 1 + r;
+      DevParams* dpr = dev<DevParams>(static_cast<size_t>(rows));
+      CK(cudaMemcpy(dpr, hpr.data(), hpr.size() * sizeof(DevParams), cudaMemcpyHostToDevice));
+      float *dS1 = up(S4), *dW1 = up(W4), *do1 = dev<float>(size_t(rows) * vd);
+      for (int r = 0; r < rows; ++r)
+        ssm_round_recur(dproj + size_t(r) * ld, ld, dcw, dW1, ws, dS1, ss, kSlotNext, dal, ddt, bf, dpr + r,
+                        do1 + size_t(r) * vd, 1, TL);
+      const size_t fslot = size_t(flyx_round_slot(1 + rows));
+      expect("Tier A Gate 4: R=1 vs R outputs", down(do1, size_t(rows) * vd), o4, 0);
+      expect("Tier A Gate 4: R=1 vs R state", part(down(dS1, 4 * ss), fslot * ss, ss), part(S_next_ref, 2 * ss, ss), 0);
+      expect("Tier A Gate 4: R=1 vs R window", part(down(dW1, 4 * ws), fslot * ws, ws), part(W_next_ref, 2 * ws, ws), 0);
+      for (void* q : std::initializer_list<void*>{dpr, dS1, dW1, do1}) CK(cudaFree(q));
+    }
+    for (void* q : {dSa, dWa, doa}) CK(cudaFree(q));
+  }
+
+  // Tier B: gdn_round / k_ssm_round (portable sm_90+ cluster)
+  const int cs = d.nv / d.nk;
+  const bool shape_eligible = (cs >= 1 && cs <= 8 && d.dv >= 32 && d.dv <= 128 && d.dv % 32 == 0 && cs * d.dv <= 512);
+  {
+    KernelOptions ko_no = opts(TL);
+    ko_no.gdn_round_cluster = false;
+    Launch L_no = TL;
+    L_no.opt = &ko_no;
+    flag(!gdn_round_fits(d, rows, dS, ss, L_no, false, false), "Tier B rejects gdn_round_cluster=0");
+    const bool expect_fit = shape_eligible && sm90_or_newer();
+    flag(gdn_round_fits(d, rows, dS, ss, TL, false, false) == expect_fit, "Tier B gdn_round_fits matches SM+shape");
+    if (expect_fit) {
+      float *dSa = up(S4), *dWa = up(W4), *dya = dev<float>(size_t(rows) * vd);
+      CK(cudaMemset(bf.base + bf.slot_stride, 0, bf.floats() * sizeof(float)));
+      flag(gdn_round(dproj, ld, dcw, dWa, ws, dSa, ss, -1, dal, ddt, dw, eps, bf, P, rows, dya, TL),
+           "Tier B k_ssm_round verify ran");
+      expect("Tier B vs float64", down(dya, size_t(rows) * vd), y_ref, tol);
+      expect("Tier B verify: 0-ULP output vs unfused", down(dya, size_t(rows) * vd), y4, 0);
+      expect("Tier B verify: 0-ULP replay vs unfused", down(bf.base + bf.slot_stride, bf.floats()), bufs4, 0);
+      expect("Tier B verify: state untouched", down(dSa, 4 * ss), S4dev, 0);
+      expect("Tier B verify: window untouched", down(dWa, 4 * ws), W4dev, 0);
+
+      // Q8 staged output vs blocks_stage
+      blocks_stage(dy_ref, vd, vd, rows, TL, true);
+      const Q8Rows staged = q8_rows(rows, vd);
+      flag(gdn_round(dproj, ld, dcw, dWa, ws, dSa, ss, -1, dal, ddt, dw, eps, bf, P, rows, nullptr, TL, true),
+           "Tier B Q8 staged ran");
+      flag(q8_rows(rows, vd) == staged, "Tier B Q8 staged: 0-ULP blocks_stage match");
+
+      // Split + also + batched row_offset slice (both bf16 parts and Q8)
+      const int off = 3, total = rows + off;
+      float* dalso = dev<float>(size_t(total) * vd);
+      for (const bool q8 : {false, true}) {
+        for (const int at : {0, off}) {
+          CK(cudaMemset(dalso, 0xff, size_t(total) * vd * sizeof(float)));
+          gdn_round(dproj, ld, dcw, dWa, ws, dSa, ss, -1, dal, ddt, dw, eps, bf, P, rows, nullptr, TL, q8, rows + at,
+                    at, dalso + size_t(at) * vd);
+          const std::string how = std::string(q8 ? "q8" : "bf16") + (at ? " slice" : "");
+          expect("Tier B also (" + how + "): 0-ULP output", down(dalso + size_t(at) * vd, size_t(rows) * vd), y4, 0);
+          if (q8 && rows + at <= 16)
+            flag(q8_rows_of(*TL.scratch, size_t(at), rows, vd, true) == staged,
+                 "Tier B also (" + how + "): 0-ULP Q8 slice");
+          const Vec before = down(dalso, size_t(at) * vd);
+          const bool untouched = std::all_of(before.begin(), before.end(), [](double v) { return std::isnan(v); });
+          flag(untouched, "Tier B also (" + how + "): rows before slice untouched");
+        }
+      }
+      CK(cudaFree(dalso));
+
+      // Plain decode advance (next_sel = kSlotNext)
+      flag(gdn_round(dproj, ld, dcw, dWa, ws, dSa, ss, kSlotNext, dal, ddt, dw, eps, bf, P, rows, dya, TL),
+           "Tier B k_ssm_round advance ran");
+      expect("Tier B advance: 0-ULP output", down(dya, size_t(rows) * vd), y4, 0);
+      expect("Tier B advance: 0-ULP next state", down(dSa, 4 * ss), S_next_ref, 0);
+      expect("Tier B advance: 0-ULP next window", down(dWa, 4 * ws), W_next_ref, 0);
+
+      // Stopped round
+      {
+        DevParams hp{};
+        hp.round = 1;
+        hp.stopped = 1;
+        DevParams* Ps = dev<DevParams>(1);
+        CK(cudaMemcpy(Ps, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+        float *dSs = up(S4), *dWs = up(W4), *dys = dev<float>(size_t(rows) * vd);
+        CK(cudaMemset(bf.base + bf.slot_stride, 0x7f, bf.floats() * sizeof(float)));
+        const Vec before = down(bf.base + bf.slot_stride, bf.floats());
+        gdn_round(dproj, ld, dcw, dWs, ws, dSs, ss, kSlotNext, dal, ddt, dw, eps, bf, Ps, rows, dys, TL);
+        expect("Tier B stopped: 0-ULP output", down(dys, size_t(rows) * vd), y4, 0);
+        expect("Tier B stopped: no state written", down(dSs, 4 * ss), S4dev, 0);
+        expect("Tier B stopped: no window written", down(dWs, 4 * ws), W4dev, 0);
+        expect("Tier B stopped: no replay written", down(bf.base + bf.slot_stride, bf.floats()), before, 0);
+        for (void* q : std::initializer_list<void*>{Ps, dSs, dWs, dys}) CK(cudaFree(q));
+      }
+
+      // Gate 4: R=1 row-by-row vs R (advancing round slot with kSlotNext so peer CTAs never alias w_cur/w_next)
+      if (rows > 1) {
+        std::vector<DevParams> hpr(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) hpr[size_t(r)].round = 1 + r;
+        DevParams* dpr = dev<DevParams>(static_cast<size_t>(rows));
+        CK(cudaMemcpy(dpr, hpr.data(), hpr.size() * sizeof(DevParams), cudaMemcpyHostToDevice));
+        float *dS1 = up(S4), *dW1 = up(W4), *dy1 = dev<float>(size_t(rows) * vd);
+        for (int r = 0; r < rows; ++r)
+          gdn_round(dproj + size_t(r) * ld, ld, dcw, dW1, ws, dS1, ss, kSlotNext, dal, ddt, dw, eps, bf, dpr + r, 1,
+                    dy1 + size_t(r) * vd, TL);
+        const size_t fslot = size_t(flyx_round_slot(1 + rows));
+        expect("Tier B Gate 4: R=1 vs R outputs", down(dy1, size_t(rows) * vd), y4, 0);
+        expect("Tier B Gate 4: R=1 vs R state", part(down(dS1, 4 * ss), fslot * ss, ss), part(S_next_ref, 2 * ss, ss),
+               0);
+        expect("Tier B Gate 4: R=1 vs R window", part(down(dW1, 4 * ws), fslot * ws, ws), part(W_next_ref, 2 * ws, ws),
+               0);
+        for (void* q : std::initializer_list<void*>{dpr, dS1, dW1, dy1}) CK(cudaFree(q));
+      }
+      for (void* q : {dSa, dWa, dya}) CK(cudaFree(q));
+    }
+  }
+
+  // TreeRows: 7-node branching tree (Tier A always, Tier B when sm_90+ & shape_eligible)
+  if (rows >= 7 && rows <= 16) {
+    const int parent[7] = {-1, 0, 0, 1, 2, 2, 4};
+    TreeRows tree{};
+    tree.n = 7;
+    for (int r = 0; r < 7; ++r) {
+      tree.depth[r] = r ? tree.depth[parent[r]] + 1 : 0;
+      for (int a = r, at = tree.depth[r]; a >= 0; a = parent[a], --at)
+        tree.path[r][at] = static_cast<unsigned char>(a);
+    }
+    TreeRows* dt = dev<TreeRows>(1);
+    CK(cudaMemcpy(dt, &tree, sizeof(tree), cudaMemcpyHostToDevice));
+    float *dSt = up(S4), *dWt = up(W4), *ot_ref = dev<float>(size_t(7) * vd), *yt_ref = dev<float>(size_t(7) * vd);
+    CK(cudaMemset(bf.base + bf.slot_stride, 0, bf.floats() * sizeof(float)));
+    gdn_conv(dproj, ld, dcw, dWt, ws, kSlotCur, -1, kSkipNever, bf, kSlotCur, P, 7, 0, -1, -1, dt);
+    gdn_prep(bf, kSlotCur, dproj + C + vd, nullptr, ld, dal, ddt, P, 7, 0);
+    gdn_recur_tree(dSt, ss, kSlotCur, bf, kSlotCur, P, ot_ref, 7, dt, 0);
+    gdn_gated_norm(ot_ref, dproj + C, ld, dw, eps, yt_ref, 7, d, 0);
+    const Vec ot4 = down(ot_ref, size_t(7) * vd), yt4 = down(yt_ref, size_t(7) * vd);
+    const Vec bufs_t4 = down(bf.base + bf.slot_stride, bf.floats());
+
+    // Tier A tree
+    float* ot_a = dev<float>(size_t(7) * vd);
+    CK(cudaMemset(bf.base + bf.slot_stride, 0, bf.floats() * sizeof(float)));
+    flag(ssm_round_recur(dproj, ld, dcw, dWt, ws, dSt, ss, -1, dal, ddt, bf, P, ot_a, 7, TL, dt),
+         "Tier A tree ran");
+    expect("Tier A tree: 0-ULP outputs vs unfused", down(ot_a, size_t(7) * vd), ot4, 0);
+    expect("Tier A tree: 0-ULP replay vs unfused", down(bf.base + bf.slot_stride, bf.floats()), bufs_t4, 0);
+    CK(cudaFree(ot_a));
+
+    // Tier B tree (sm_90+ & shape_eligible)
+    if (shape_eligible && sm90_or_newer()) {
+      float* yt_b = dev<float>(size_t(7) * vd);
+      CK(cudaMemset(bf.base + bf.slot_stride, 0, bf.floats() * sizeof(float)));
+      flag(gdn_round(dproj, ld, dcw, dWt, ws, dSt, ss, -1, dal, ddt, dw, eps, bf, P, 7, yt_b, TL, false, 0, 0, nullptr,
+                     dt),
+           "Tier B tree ran");
+      expect("Tier B tree: 0-ULP outputs vs unfused", down(yt_b, size_t(7) * vd), yt4, 0);
+      expect("Tier B tree: 0-ULP replay vs unfused", down(bf.base + bf.slot_stride, bf.floats()), bufs_t4, 0);
+      blocks_stage(yt_ref, vd, vd, 7, TL, true);
+      const Q8Rows staged_t = q8_rows(7, vd);
+      gdn_round(dproj, ld, dcw, dWt, ws, dSt, ss, -1, dal, ddt, dw, eps, bf, P, 7, nullptr, TL, true, 0, 0, nullptr, dt);
+      flag(q8_rows(7, vd) == staged_t, "Tier B tree Q8 staged: 0-ULP blocks_stage match");
+      CK(cudaFree(yt_b));
+    }
+    for (void* q : std::initializer_list<void*>{dt, dSt, dWt, ot_ref, yt_ref}) CK(cudaFree(q));
+  }
+
+  for (void* q : std::initializer_list<void*>{dS, dW, dproj, dcw, dcb, dal, ddt, dD, dw, dout_ref, dy_ref, dSb, dWb,
+                                              dob, dyb, bf.base, bf.qn, P})
+    CK(cudaFree(q));
+}
+
+// Fused Mamba-2 prefill conv + gates (k_ssm_conv_gates via gdn_conv_prep): 0-ULP bit-identical to unfused
+// gdn_conv + gdn_prep across float32 and bf16 input rows, with and without conv_b, snapshots, and r_step choices.
+void test_ssm_conv_gates(const GdnDims d, const bool bf16_rows, const bool with_bias) {
+  std::printf("Mamba-2 fused conv + gates (nk %d, nv %d, dk %d, dv %d, ck %d, %s, bias=%d)\n", d.nk, d.nv, d.dk, d.dv,
+              d.ck, bf16_rows ? "bf16" : "float32", int(with_bias));
+  seed("mamba2_conv_gates", d.nk, d.nv, d.dk, d.dv, d.ck, int(bf16_rows), int(with_bias));
+  const int C = d.C(), vd = d.nv * d.dv, kd = d.nk * d.dk, ld = C + vd + d.nv, cap = 260;
+  Vec proj = randv(size_t(cap) * ld), convw = randv(size_t(C) * d.ck, 0.5), convb = randv(size_t(C), 0.3),
+      alog = randv(size_t(d.nv), 0.7), dtb = randv(size_t(d.nv), 1.0), W0 = randv(size_t(d.ck - 1) * C);
+  for (double& v : alog) v = float(v + 1.0);
+  for (double& v : dtb) v = float(v - 3.0);
+  if (bf16_rows) round_bf16(proj);
+  float* dproj = bf16_rows ? nullptr : up(proj);
+  bf16* dproj16 = bf16_rows ? up_bf16(proj) : nullptr;
+  float *dcw = up(convw), *dcb = with_bias ? up(convb) : nullptr, *dal = up(alog), *ddt = up(dtb);
+  const size_t w_stride = W0.size();
+  Vec W4(4 * w_stride, 0.0);
+  std::copy(W0.begin(), W0.end(), W4.begin() + ptrdiff_t(w_stride));
+  const std::vector<float> W4f = as_f32(W4);
+  DevParams* P = params(0, 1);
+  GdnBufs bf = GdnBufs::prefill(cap, d);
+  bf.base = dev<float>(bf.floats());
+  bf.conv_b = dcb;
+  float* dW = dev<float>(W4.size());
+
+  // Negative check: out16/all16 remain non-SSM GDN only.
+  flag(!(bf16_rows ? gdn_conv_prep_out16(dproj16, ld, dproj16 + C + vd, static_cast<const bf16*>(nullptr), ld, dcw, dW,
+                                         w_stride, kSlotCur, kSlotCur, bf, kSlotCur, dal, ddt, P, 32, 0)
+                   : gdn_conv_prep_out16(dproj, ld, dproj + C + vd, nullptr, ld, dcw, dW, w_stride, kSlotCur, kSlotCur,
+                                         bf, kSlotCur, dal, ddt, P, 32, 0)),
+       "gdn_conv_prep_out16 rejects Mamba-2 SSM");
+
+  struct Run {
+    std::vector<float> bufs, win;
+  };
+  auto run = [&](int rows, int snap_row, bool fused, int r_step = 0) {
+    CK(cudaMemset(bf.base, 0xff, bf.floats() * sizeof(float)));
+    CK(cudaMemcpy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const int snap_sel = snap_row >= 0 ? kSlotExplicit + 2 : -1;
+    if (fused) {
+      const bool took =
+          bf16_rows ? gdn_conv_prep(dproj16, ld, dproj16 + C + vd, static_cast<const bf16*>(nullptr), ld, dcw, dW,
+                                    w_stride, kSlotCur, kSlotCur, bf, kSlotCur, dal, ddt, P, rows, 0, snap_sel,
+                                    snap_row, r_step)
+                    : gdn_conv_prep(dproj, ld, dproj + C + vd, nullptr, ld, dcw, dW, w_stride, kSlotCur, kSlotCur, bf,
+                                    kSlotCur, dal, ddt, P, rows, 0, snap_sel, snap_row, r_step);
+      flag(took, "k_ssm_conv_gates took rows=" + std::to_string(rows));
+    } else if (bf16_rows) {
+      gdn_conv(dproj16, ld, dcw, dW, w_stride, kSlotCur, kSlotCur, bf, kSlotCur, P, rows, 0, snap_sel, snap_row);
+      gdn_prep(bf, kSlotCur, dproj16 + C + vd, static_cast<const bf16*>(nullptr), ld, dal, ddt, P, rows, 0);
+    } else {
+      gdn_conv(dproj, ld, dcw, dW, w_stride, kSlotCur, kSlotCur, kSkipNever, bf, kSlotCur, P, rows, 0, snap_sel,
+               snap_row);
+      gdn_prep(bf, kSlotCur, dproj + C + vd, nullptr, ld, dal, ddt, P, rows, 0);
+    }
+    CK(cudaDeviceSynchronize());
+    Run r{std::vector<float>(bf.floats()), std::vector<float>(W4.size())};
+    CK(cudaMemcpy(r.bufs.data(), bf.base, r.bufs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(r.win.data(), dW, r.win.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    return r;
+  };
+  auto same = [](const float* a, const float* b, size_t n) { return std::memcmp(a, b, n * sizeof(float)) == 0; };
+  const std::pair<size_t, int> regions[] = {
+      {bf.o_v(), vd}, {bf.o_qn(), kd}, {bf.o_kn(), kd}, {bf.o_beta(), d.nv}, {bf.o_g(), d.nv}};
+
+  for (const int rows : {17, 64, 65, 257}) {
+    const Run u = run(rows, -1, false), f = run(rows, -1, true);
+    flag(same(f.bufs.data(), u.bufs.data(), f.bufs.size()) && same(f.win.data(), u.win.data(), f.win.size()),
+         std::to_string(rows) + " rows: 0-ULP match vs unfused conv+gates");
+    for (const int snap : {0, rows / 2 + 1, 64, rows}) {
+      if (snap > rows) continue;
+      const Run us = run(rows, snap, false), fs = run(rows, snap, true);
+      flag(same(fs.bufs.data(), us.bufs.data(), fs.bufs.size()) && same(fs.win.data(), us.win.data(), fs.win.size()),
+           std::to_string(rows) + " rows snap=" + std::to_string(snap) + ": 0-ULP match");
+    }
+  }
+  const Run base = run(257, 65, true);
+  for (const int r_step : {8, 16, 64, 256}) {
+    const Run rs = run(257, 65, true, r_step);
+    flag(same(rs.bufs.data(), base.bufs.data(), rs.bufs.size()) && same(rs.win.data(), base.win.data(), rs.win.size()),
+         "257 rows r_step=" + std::to_string(r_step) + ": 0-ULP invariant");
+  }
+  const Run shorter = run(65, -1, true);
+  bool prefix = true;
+  for (const auto& [off, width] : regions)
+    prefix = prefix && same(shorter.bufs.data() + off, base.bufs.data() + off, size_t(65) * width);
+  flag(prefix && same(shorter.win.data() + w_stride, base.win.data() + 2 * w_stride, w_stride),
+       "prefix invariance: first 65 of 257 == 65 alone (rows + snapshot window)");
+
+  // Against float64 reference on 257 rows
+  Vec win = W0, got_v, want_v, got_qk, want_qk, got_bg, want_bg;
+  Vec conv_tmp(static_cast<size_t>(C));
+  for (int r = 0; r < 257; ++r) {
+    const double* in = &proj[size_t(r) * ld];
+    ops::conv_row(win.data(), in, convw.data(), C, d.ck, conv_tmp.data(), with_bias ? convb.data() : nullptr);
+    ops::conv_push(win.data(), in, C, d.ck);
+    for (int i = 0; i < vd; ++i) {
+      want_v.push_back(conv_tmp[size_t(i)]);
+      got_v.push_back(base.bufs[bf.o_v() + size_t(r) * vd + i]);
+    }
+    for (int i = 0; i < kd; ++i) {
+      want_qk.push_back(conv_tmp[size_t(vd + i)]);
+      got_qk.push_back(base.bufs[bf.o_kn() + size_t(r) * kd + i]);
+      want_qk.push_back(conv_tmp[size_t(vd + kd + i)]);
+      got_qk.push_back(base.bufs[bf.o_qn() + size_t(r) * kd + i]);
+    }
+    for (int h = 0; h < d.nv; ++h) {
+      const double dt = ops::softplus(in[C + vd + h] + dtb[size_t(h)]);
+      want_bg.push_back(dt);
+      got_bg.push_back(base.bufs[bf.o_beta() + size_t(r) * d.nv + h]);
+      want_bg.push_back(-std::exp(alog[size_t(h)]) * dt);
+      got_bg.push_back(base.bufs[bf.o_g() + size_t(r) * d.nv + h]);
+    }
+  }
+  expect("k_ssm_conv_gates v vs float64", got_v, want_v, 1e-5);
+  expect("k_ssm_conv_gates B/C vs float64", got_qk, want_qk, 1e-5);
+  expect("k_ssm_conv_gates dt/g vs float64", got_bg, want_bg, 1e-5);
+  expect("k_ssm_conv_gates window vs float64", Vec(base.win.begin() + ptrdiff_t(w_stride),
+                                                   base.win.begin() + ptrdiff_t(2 * w_stride)),
+         win, 1e-6);
+
+  for (void* q : std::initializer_list<void*>{dproj, dproj16, dcw, dcb, dal, ddt, bf.base, dW, P})
+    if (q) CK(cudaFree(q));
+}
+
+// Mamba-2 chunked TF32 SSD prefill (gdn_chunk with d.ssm = true): against float64 ops::ssm_row and sequential FP32
+// gdn_recur (including wide dynamic range on unnormalized B/C), Class K split/tail invariance (0-ULP), and mid-pass
+// checkpoint snapshot parity (0-ULP).
+void test_ssm_chunk(const GdnDims d, const int rows, const int pos0, const double tol, const bool wide_range) {
+  std::printf("Mamba-2 chunked TF32 SSD (nk %d, nv %d, dk %d, dv %d, %d rows from pos %d, wide=%d)\n", d.nk, d.nv, d.dk,
+              d.dv, rows, pos0, int(wide_range));
+  seed("mamba2_chunk_ssd", d.nk, d.nv, d.dk, d.dv, rows, pos0, int(wide_range));
+  flag(gdn_chunk_takes(d), "gdn_chunk_takes accepts Mamba-2 SSD shape");
+  const int kd = d.nk * d.dk, rep = d.nv / d.nk, vd = d.nv * d.dv;
+  Vec q = randv(size_t(rows) * kd, 0.5), k = randv(size_t(rows) * kd, 0.5), v = randv(size_t(rows) * vd, 0.5),
+      dt(size_t(rows) * d.nv), g(size_t(rows) * d.nv), D = randv(size_t(d.nv), 1.0);
+  if (wide_range) {
+    // Heterogeneous unnormalized B/C channel magnitudes (160x span) to stress TF32 exponent + mantissa range.
+    for (int r = 0; r < rows; ++r) {
+      for (int i = 0; i < kd; ++i) {
+        const double sc_k = (i % 4 == 0) ? 8.0 : (i % 4 == 1) ? 0.05 : 1.0;
+        const double sc_q = (i % 4 == 0) ? 0.05 : (i % 4 == 1) ? 8.0 : 1.0;
+        k[size_t(r) * kd + i] *= sc_k;
+        q[size_t(r) * kd + i] *= sc_q;
+      }
+    }
+  }
+  std::uniform_real_distribution<double> udt(0.01, 0.35), ug(-0.4, -0.005);
+  for (size_t i = 0; i < dt.size(); ++i) dt[i] = udt(rng), g[i] = ug(rng);
+  const Vec S0 = randv(size_t(d.nv) * d.dv * d.dk, 0.2);
+
+  // Float64 reference
+  Vec S_ref = S0, o_ref(size_t(rows) * vd);
+  for (int r = 0; r < rows; ++r) {
+    for (int h = 0; h < d.nv; ++h) {
+      const int kh = h / rep;
+      ops::ssm_row(&S_ref[size_t(h) * d.dv * d.dk], &q[(size_t(r) * d.nk + kh) * d.dk],
+                   &k[(size_t(r) * d.nk + kh) * d.dk], &v[size_t(r) * vd + h * d.dv], dt[size_t(r) * d.nv + h],
+                   g[size_t(r) * d.nv + h], D[size_t(h)], d.dk, d.dv, &o_ref[size_t(r) * vd + h * d.dv]);
+    }
+  }
+
+  const size_t s_stride = S0.size();
+  float* dD = up(D);
+  Vec S4(4 * s_stride, 0.0);
+  std::copy(S0.begin(), S0.end(), S4.begin() + ptrdiff_t(s_stride));
+
+  auto upload_buf = [&](int r0, int r1) {
+    const int n = r1 - r0;
+    GdnBufs bf = GdnBufs::prefill(std::max(n, gdn_chunk_rows()), d);
+    std::vector<float> host(bf.floats(), 0.f);
+    for (int r = 0; r < n; ++r) {
+      for (int i = 0; i < kd; ++i) {
+        host[bf.o_qn() + size_t(r) * kd + i] = float(q[size_t(r0 + r) * kd + i]);
+        host[bf.o_kn() + size_t(r) * kd + i] = float(k[size_t(r0 + r) * kd + i]);
+      }
+      for (int i = 0; i < vd; ++i) host[bf.o_v() + size_t(r) * vd + i] = float(v[size_t(r0 + r) * vd + i]);
+      for (int h = 0; h < d.nv; ++h) {
+        host[bf.o_beta() + size_t(r) * d.nv + h] = float(dt[size_t(r0 + r) * d.nv + h]);
+        host[bf.o_g() + size_t(r) * d.nv + h] = float(g[size_t(r0 + r) * d.nv + h]);
+      }
+    }
+    bf.base = dev<float>(host.size());
+    bf.D = dD;
+    CK(cudaMemcpy(bf.base, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice));
+    return bf;
+  };
+
+  struct PassRes {
+    float *S, *out;
+    GdnBufs bf;
+  };
+  auto run_chunk = [&](int r0, int r1, float* dS, int snap_sel = -1, int snap_row = -1) {
+    const int n = r1 - r0;
+    GdnBufs bf = upload_buf(r0, r1);
+    float* dout = dev<float>(size_t(n) * vd);
+    DevParams* P = params(pos0 + r0, 1);
+    flag(gdn_chunk_fits(dS, s_stride, bf, dout, n), "gdn_chunk_fits accepts pass");
+    flag(gdn_chunk(dS, s_stride, kSlotCur, bf, P, pos0 + r0, dout, n, 0, snap_sel, snap_row), "gdn_chunk SSM ran");
+    CK(cudaDeviceSynchronize());
+    CK(cudaFree(P));
+    return PassRes{dS, dout, bf};
+  };
+
+  // Single full pass + negative bf16-GDN-only checks
+  const PassRes one = run_chunk(0, rows, up(S4));
+  const Vec out1 = down(one.out, size_t(rows) * vd), state1 = down(one.S, 4 * s_stride);
+  expect("outputs vs float64", out1, o_ref, tol);
+  expect("state vs float64", part(state1, s_stride, s_stride), S_ref, tol);
+  {
+    DevParams* P = params(pos0, 1);
+    flag(!gdn_chunk_in16(one.S, s_stride, kSlotCur, one.bf, P, pos0, one.out, rows, 0),
+         "gdn_chunk_in16 rejects Mamba-2 SSM");
+    flag(!gdn_chunk_in16_out16(one.S, s_stride, kSlotCur, one.bf, P, pos0, reinterpret_cast<bf16*>(one.out), rows, 0),
+         "gdn_chunk_in16_out16 rejects Mamba-2 SSM");
+    flag(!gdn_chunk_all16(one.S, s_stride, kSlotCur, one.bf, P, pos0, reinterpret_cast<bf16*>(one.out), rows, 0),
+         "gdn_chunk_all16 rejects Mamba-2 SSM");
+    CK(cudaFree(P));
+  }
+
+  // Against sequential scalar FP32 gdn_recur
+  {
+    float *dS_seq = up(S4), *do_seq = dev<float>(size_t(rows) * vd);
+    GdnBufs bf_seq = upload_buf(0, rows);
+    DevParams* P = params(pos0, 1);
+    gdn_recur(dS_seq, s_stride, kSlotCur, kSlotCur, bf_seq, kSlotCur, P, do_seq, rows, nullptr, false, 0);
+    expect("outputs vs sequential gdn_recur", out1, down(do_seq, size_t(rows) * vd), tol);
+    expect("state vs sequential gdn_recur", part(state1, s_stride, s_stride),
+           part(down(dS_seq, 4 * s_stride), s_stride, s_stride), tol);
+    for (void* p : std::initializer_list<void*>{dS_seq, do_seq, bf_seq.base, P}) CK(cudaFree(p));
+  }
+
+  // Class K: split at aligned chunk boundary + mid-pass checkpoint snapshot parity (0-ULP)
+  const int A = gdn_chunk_align();
+  const int cut = (pos0 / A + 1) * A - pos0 + (rows > 2 * A ? A : 0);
+  if (cut > 0 && cut < rows) {
+    float* dS_split = up(S4);
+    const PassRes a = run_chunk(0, cut, dS_split);
+    const Vec S_at_cut = part(down(dS_split, 4 * s_stride), s_stride, s_stride);
+    const PassRes b = run_chunk(cut, rows, dS_split);
+    Vec out2 = down(a.out, size_t(cut) * vd);
+    const Vec tail = down(b.out, size_t(rows - cut) * vd);
+    out2.insert(out2.end(), tail.begin(), tail.end());
+    expect("split at aligned boundary: 0-ULP outputs", out2, out1, 0);
+    expect("split at aligned boundary: 0-ULP state", down(dS_split, 4 * s_stride), state1, 0);
+
+    // Mid-pass snapshot at snap_row = cut into slot 2
+    float* dS_snap = up(S4);
+    const PassRes sp = run_chunk(0, rows, dS_snap, kSlotExplicit + 2, cut);
+    expect("mid-pass snap_row=cut: 0-ULP snapshot state", part(down(dS_snap, 4 * s_stride), 2 * s_stride, s_stride),
+           S_at_cut, 0);
+    expect("mid-pass snap_row=cut: 0-ULP final state", part(down(dS_snap, 4 * s_stride), s_stride, s_stride),
+           part(state1, s_stride, s_stride), 0);
+
+    // Mid-pass snapshot at snap_row = 0 when pos0 is aligned
+    if (pos0 % A == 0) {
+      float* dS_snap0 = up(S4);
+      const PassRes sp0 = run_chunk(0, rows, dS_snap0, kSlotExplicit + 3, 0);
+      expect("mid-pass snap_row=0: 0-ULP initial state", part(down(dS_snap0, 4 * s_stride), 3 * s_stride, s_stride),
+             S0, 0);
+      for (void* p : std::initializer_list<void*>{dS_snap0, sp0.out, sp0.bf.base}) CK(cudaFree(p));
+    }
+    for (void* p : std::initializer_list<void*>{dS_split, a.out, a.bf.base, b.out, b.bf.base, dS_snap, sp.out,
+                                                sp.bf.base})
+      CK(cudaFree(p));
+  }
+
+  // Class K: shorter non-multiple tail pass reproduces exact prefix bits
+  const int n1 = std::max(1, rows / 2 + 7);
+  if (n1 < rows) {
+    float* dS_short = up(S4);
+    const PassRes sh = run_chunk(0, n1, dS_short);
+    expect("short tail prefix: 0-ULP outputs", down(sh.out, size_t(n1) * vd), part(out1, 0, size_t(n1) * vd), 0);
+    for (void* p : std::initializer_list<void*>{dS_short, sh.out, sh.bf.base}) CK(cudaFree(p));
+  }
+
+  for (void* p : std::initializer_list<void*>{one.S, one.out, one.bf.base, dD}) CK(cudaFree(p));
+}
+
 }  // namespace
 
 void test_nemotron_h() {
@@ -643,6 +1193,37 @@ void test_nemotron_h() {
   test_ssm(ssm(8, 64, 128, 64, 4), 9, 1e-5);    // ... a round
   test_ssm(ssm(8, 64, 128, 64, 4), 130, 1e-5);  // ... a pass
   test_ssm(ssm(1, 2, 64, 64, 3), 9, 1e-5);      // one group, the generic conv
+
+  // Phase B P1: fused Mamba-2 decode rounds (Tier A k_ssm_round_recur + Tier B k_ssm_round cluster)
+  test_ssm_rounds(ssm(2, 4, 16, 16, 4), 7, 1e-5);      // tiny (Tier A only, dv=16)
+  test_ssm_rounds(ssm(2, 4, 32, 48, 4), 9, 1e-5);      // partial dv=48 (Tier A only)
+  test_ssm_rounds(ssm(2, 8, 64, 32, 4), 7, 1e-5);      // MAX_PARTS=1 (dv=32, CS=4)
+  test_ssm_rounds(ssm(8, 64, 128, 64, 4), 1, 1e-5);    // Nemotron-3-Nano: R=1 plain decode (CS=8, MAX_PARTS=2)
+  test_ssm_rounds(ssm(8, 64, 128, 64, 4), 4, 1e-5);    // Nemotron-3-Nano: R=4 few-row template
+  test_ssm_rounds(ssm(8, 64, 128, 64, 4), 9, 1e-5);    // Nemotron-3-Nano: R=9 + 7-node TreeRows
+  test_ssm_rounds(ssm(8, 64, 128, 64, 4), 16, 1e-5);   // Nemotron-3-Nano: R=16 max round width
+  test_ssm_rounds(ssm(1, 2, 64, 64, 3), 7, 1e-5);      // generic conv ck=3, CS=2
+  test_ssm_rounds(ssm(2, 4, 64, 96, 4), 7, 1e-5);      // MAX_PARTS=4 W=3 (dv=96, CS=2, glen=192)
+  test_ssm_rounds(ssm(2, 8, 128, 128, 4), 7, 1e-5);    // MAX_PARTS=4 W=4 (dv=128, CS=4, glen=512)
+  test_ssm_rounds(ssm(4, 4, 64, 64, 4), 7, 1e-5);      // CS=1 (single head per group)
+
+  // Phase B P2: fused Mamba-2 prefill conv + gates (k_ssm_conv_gates)
+  test_ssm_conv_gates(ssm(8, 64, 128, 64, 4), false, true);
+  test_ssm_conv_gates(ssm(8, 64, 128, 64, 4), true, true);
+  test_ssm_conv_gates(ssm(1, 2, 64, 64, 3), false, false);
+
+  // Phase B P2: Mamba-2 chunked TF32 SSD prefill (gdn_chunk)
+  flag(!gdn_chunk_takes(ssm(2, 4, 16, 16, 4)), "gdn_chunk_takes rejects SSM dk=16 dv=16");
+  flag(!gdn_chunk_takes(ssm(2, 4, 32, 48, 4)), "gdn_chunk_takes rejects SSM dk=32 dv=48");
+  flag(!gdn_chunk_takes(ssm(2, 4, 128, 48, 4)), "gdn_chunk_takes rejects SSM dv=48");
+  test_ssm_chunk(ssm(8, 64, 128, 64, 4), 64, 0, 5e-3, false);     // Nemotron-3-Nano: exact chunk multiple
+  test_ssm_chunk(ssm(8, 64, 128, 64, 4), 275, 0, 5e-3, false);    // Nemotron-3-Nano: long pass + tail + snap
+  test_ssm_chunk(ssm(8, 64, 128, 64, 4), 256, 0, 5e-3, true);     // Nemotron-3-Nano: wide dynamic-range B/C
+  test_ssm_chunk(ssm(8, 64, 128, 64, 4), 73, 13, 5e-3, false);    // Nemotron-3-Nano: unaligned pos0 + tail
+  test_ssm_chunk(ssm(8, 64, 128, 64, 4), 1, 0, 5e-3, false);      // single-row tail
+  test_ssm_chunk(ssm(2, 4, 64, 64, 4), 137, 64, 5e-3, true);      // dk=64, aligned pos0=64, wide-range B/C
+  test_ssm_chunk(ssm(2, 4, 128, 32, 4), 95, 0, 5e-3, false);      // dv=32 (1 scan block per head)
+
   for (const int dtype : {FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ4_NL})
     for (const int R : {1, 4, 16, 100}) test_relu2_experts(dtype, R, 256, 224);
   // Widths past a 256-value span that end inside one (and I % 64 == 0 for OUT16 down), as Nemotron-3-Nano's 2688
