@@ -717,15 +717,26 @@ mxfp4_bf16_pass = [
 
 
 # --- dflash-Muse-Glimmer-1.5-30B-NVFP4 (H=6656), tuned via `cuda_bench tune gemm` ---
+# 2026-12-20, RTX 5090 32 GB (vast.ai, 170 SMs, power limit 550 W), driver 615.71.09, CUDA 13.0.88, flyx 8d05fadb3:
+# `cuda_bench fp4cfgs N K rows=1,2,3,4,6,8,9,12,16` and the band edges (rows=5,7,10,11,13,14,15), two runs each, the
+# GPU otherwise idle, on every NVFP4 shape of the Muse target and its DFlash2 drafter.  Each shape keeps its K
+# partition (span, chunks), so the bits are this table's before.  A band changed where every row count in it was at
+# least 3% faster in each run and 5% on average over the band (GB/s, the mean of the two runs, the pick before in
+# brackets): the DFlash2 fc (6656 x 33280, beyond fp4cfgs's scratch before #548) on the wide-tile TMA GEMM at every
+# row count, the down projection's 9..10 rows back on its plain kernel, the DFlash2 q|k|v and the attention out on
+# (128, 4) tiles of 2 at most row counts.  The weights-as-A configurations (#554, 35..38) lost at every row count of
+# 1..8 on every shape (0.1-31% slower than the pick), the multi-tile TMA ones (#550, 26..34) everywhere (within 1% on
+# the head, 1-55% slower elsewhere), so no rule names them.  The head and the gate|up at 3..4 rows ran 5-7% faster on
+# their plain kernel here (550 W) where the TMA GEMM was 5-6% faster at the 400 W cap (rules above): left as they were.
 [[gemm]]  # attn_q+k+v (x5)
 format = "nvfp4"
 n = 6144
 k = 6656
 rules = [
-  { rows = [1, 1], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 8 },  # r1 1508
-  { rows = [2, 8], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 },  # r4 1450 r8 1248
+  { rows = [1, 8], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r1 1515 r4 1507 r8 1490 (vs 1438/1445/1358)
   { rows = [9, 12], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 8 },  # r12 1101 (fp4cfgs)
-  { rows = [13, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, split = 0 },  # r16 1042 (vs 918)
+  { rows = [13, 14], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r13 1243 r14 1192 (vs 1079/1078)
+  { rows = [15, 16], span = 128, chunks = 4, nt = 4, warps = 4, unroll = 2 },  # r15 1154 r16 1138 (vs 1082/1083)
 ]
 
 [[gemm]]  # ffn_gate+up (x5), and the Muse target's mlp gate|up
@@ -761,7 +772,7 @@ format = "nvfp4"
 n = 6656
 k = 33280
 rules = [
-  { rows = [1, 16], span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 },  # r1 1428 r4 1425 r8 1391 r16 907
+  { rows = [1, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4, split = 0 },  # r1 1502 r4 1488 r8 1450 r12 1308 r16 1305 (vs 1291/1292/1279/1090/924)
 ]
 
 [[gemm]]  # attn_conv_proj, ffn_conv_proj (x10)
@@ -781,7 +792,9 @@ n = 6656
 k = 19968
 rules = [
   { rows = [1, 4], span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 },  # r1 1540 r4 1534
-  { rows = [5, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4, split = 0 },  # r8 1383 r12 1159 r16 1152 (vs 1266/1020/822)
+  { rows = [5, 8], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4, split = 0 },  # r8 1383 (vs 1266)
+  { rows = [9, 10], span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 },  # r9 1428 r10 1381 (vs 1280/1279)
+  { rows = [11, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4, split = 0 },  # r12 1159 r16 1152 (vs 1020/822)
 ]
 
 [[gemm]]  # attn_output (x5), and the Muse target's attention out
@@ -790,8 +803,9 @@ n = 6656
 k = 4096
 rules = [
   { rows = [1, 4], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 8 },  # r1 1413 r4 1440
-  { rows = [5, 8], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 },  # r8 1314
-  { rows = [9, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 8 },  # r16 1040
+  { rows = [5, 8], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r5 1513 r8 1503 (vs 1449/1375)
+  { rows = [9, 13], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 8 },  # r9 1499 r12 1348 r13 1294
+  { rows = [14, 16], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r14 1267 r15 1229 r16 1204 (vs 1215/1129/1037)
 ]
 
 # The Muse-Glimmer-1.5-30B target's other NVFP4 shapes (hidden 6656): the K partition (128, 8) of this table's
