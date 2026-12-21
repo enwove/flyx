@@ -2824,14 +2824,11 @@ void test_shared_drafts(const std::filesystem::path& dir, const std::string& mod
 // plain decoding and for DSpark sequences whose widths change places; each sequence what it gets alone.  Then the
 // lead comes and goes like the others (any three of five more sequences a round): a graph for each sequence that
 // leads kRowsGraphWarmHits rounds, made in its second and launched for its every round after, the rounds others lead
-// between them from theirs.  With a drafter each session's own rounds' graphs, made as it opens
-// (prewarm_round_graphs), fill its room for graphs: the rows' graph is refused, and captured again at its key's every
-// second launch, until the lead has run kGraphRecent rounds without one of those, which then gives way to it.  A graph
-// launched for other sequences than it was made with writes nothing of the ones that left: every sequence, whichever
-// rounds it sat out, ends in the state of its twin's rounds alone (mixed_rounds' checkpoints).
+// between them from theirs.  A graph launched for other sequences than it was made with writes nothing of the ones that
+// left: every sequence, whichever rounds it sat out, ends in the state of its twin's rounds alone (mixed_rounds'
+// checkpoints).
 void test_shared_rows_graph(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
   constexpr int kRowsGraphWarmHits = 2;  // BatchRounds': the launch of a key that captures its graph
-  constexpr int kGraphRecent = 8;        // backend.h's: a graph of none of a session's last such rounds gives way
   const std::vector<std::vector<int32_t>> prompts = {seeded_prompt(20, 10, 7), seeded_prompt(16, 30, 11),
                                                      seeded_prompt(9, 50, 13), seeded_prompt(14, 70, 17),
                                                      seeded_prompt(18, 90, 19)};
@@ -2860,15 +2857,13 @@ void test_shared_rows_graph(const std::filesystem::path& dir, const std::string&
     }
     const std::string report = log.finish();
     const auto [graphed, captured] = shared_rounds_graphs(report);
-    // A lead's rounds before its graph: those ahead of its capture, with a drafter those without room for it too.
-    const int before = kRowsGraphWarmHits - 1 + (drafted ? kGraphRecent : 0);
+    const int before = kRowsGraphWarmHits - 1;  // a lead's rounds ahead of its graph's capture
     long graphs = 0, from_graphs = 0;  // of the rounds whose lead comes and goes
     for (const int rounds : led) {
       graphs += rounds > before;
       from_graphs += std::max(0, rounds - before);
     }
-    const bool as_made = drafted ? captured >= 1 + graphs && graphed >= stays - before + from_graphs
-                                 : captured == 1 + graphs && graphed == stays - before + from_graphs;
+    const bool as_made = captured == 1 + graphs && graphed == stays - before + from_graphs;
     check(shared_rounds_reported(report) == stays + goes && as_made,
           what + ": launched for every round's sequences once made; " + turns + ": a graph for each of " +
               std::to_string(graphs) + " leads, launched whenever it leads again (" + std::to_string(graphed) +
@@ -3274,10 +3269,9 @@ void test_heads_hosted_copy(const std::string& model, const std::string& what) {
 
 // A checkpoint's rings in host memory after the checkpoint (flyx_seq::ckp_late; docs/design/architecture.md,
 // Checkpoints of a ring): checkpoint() copies the recurrent state at once and leaves the rings' sinks and windows where
-// the rings hold them, until the request ends, a launch would write over them, or something reads the checkpoint.  A
-// sequence at the end of `prompt` under rounds of `drafts` drafts (0: plain decoding; -1: the engine's widest),
-// against a checkpoint of that position saved at once (snapshot_save sends its rings, nothing written since).  The
-// same bytes from a checkpoint saved
+// the rings hold them, until something would write over them.  A sequence at the end of `prompt` under rounds of
+// `drafts` drafts (0: plain decoding; -1: the engine's widest), against a checkpoint of that position saved at once
+// (snapshot_save reads the rings, nothing written since).  The same bytes from a checkpoint saved
 //   * after rounds that went round the rings (`reply` tokens: its copy ahead of the round that would have reached its
 //     window), alone and, by plain rounds where the engine has them, together with a sequence at the end of `beside`
 //     (launch_batch: a drafter's context is written for those rows too);
@@ -3285,7 +3279,9 @@ void test_heads_hosted_copy(const std::string& model, const std::string& what) {
 //   * after a restore that found its rings still to copy, and after a rewind into the rounds that followed it;
 //   * inside the prompt, half way, after the prefill passes that went on to the prompt's end (its copy ahead of the
 //     pass that would have reached its window);
-// and the rounds after each give the reply's tokens.  Returns the rounds of two sequences it launched.
+//   * after another checkpoint's restore (its copy ahead of the rings written whole);
+// and the rounds after each give the reply's tokens.  One given up (checkpoint_drop) is not restored.  Returns the
+// rounds of two sequences it launched.
 int late_checkpoints(Engine* e, const std::vector<int32_t>& prompt, const std::vector<int32_t>& beside, int drafts,
                      int reply, const std::string& what) {
   const auto* api = e->api();
@@ -3379,7 +3375,7 @@ int late_checkpoints(Engine* e, const std::vector<int32_t>& prompt, const std::v
   const bool rewound = agree(rounds(q, plan, reply), want, size_t(before - q.start)) && saved(q, 1) == q.at_once;
   // Inside the prompt, the passes going on past it to the prompt's end: the copy ahead of the pass that would reach
   // the checkpoint's window.  (The passes after it are those of a prompt cut there; the rest of the prompt alone.)
-  bool passed = false;
+  bool passed = false, crossed = false;
   {
     const int P = int(prompt.size()), half = P / 2;
     auto s = std::make_unique<Session>(e);
@@ -3403,6 +3399,13 @@ int late_checkpoints(Engine* e, const std::vector<int32_t>& prompt, const std::v
     flyx_round_result r{};
     must(api->read(s->seq(), &r) == 0, "the first token");
     passed = r.position == P && saved_at(s->seq(), 1, half) == at_once;
+    // The prompt's end kept, still in the rings alone, as the one half way is restored.
+    for (int c : {2, 3}) must(api->checkpoint(s->seq(), c) == P, "a checkpoint at the prompt's end");
+    const std::vector<uint8_t> at_end = saved_at(s->seq(), 2, P);
+    api->checkpoint_drop(s->seq(), 3);
+    must(api->restore(s->seq(), 0, prompt[size_t(half)]) == half, "the checkpoint half way restored");
+    crossed = saved_at(s->seq(), 2, P) == at_end && saved_at(s->seq(), 0, half) == at_once &&
+              api->restore(s->seq(), 3, 0) == -1;
   }
   // Plain rounds of two sequences together, round the rings: each one's copy ahead of the batch.
   bool shared = true;
@@ -3432,12 +3435,13 @@ int late_checkpoints(Engine* e, const std::vector<int32_t>& prompt, const std::v
     shared = agree(ta, want, 0) && b.position >= b.start + reply && saved(a, 1) == a.at_once &&
              saved(b, 1) == b.at_once && a.at_once == q.at_once && b.at_once != q.at_once;
   }
-  check(want.size() >= size_t(reply) && around && restored && ended && rewound && passed && shared,
+  check(want.size() >= size_t(reply) && around && restored && ended && rewound && passed && crossed && shared,
         what + ": a checkpoint's rings copied after it are those copied at once (" + std::to_string(q.at_once.size()) +
             " bytes): past " + std::to_string(reply) + " tokens of rounds" + (around ? "" : " [differ]") +
             ", restored before its copy" + (restored ? "" : " [differs]") + ", past the request's end" +
             (ended ? "" : " [differs]") + ", past a rewind" + (rewound ? "" : " [differs]") +
             ", inside the prompt past the passes to its end" + (passed ? "" : " [differs]") +
+            ", past another's restore" + (crossed ? "" : " [differs]") +
             (together ? ", in rounds of two sequences" : ", no plain round to share") + (shared ? "" : " [differ]"));
   return launched;
 }
@@ -5655,9 +5659,10 @@ int main(int argc, char** argv) {
 
         // 5f. seq_limits: a session's own caps on one pass, below the device's 16,384 rows.  Pageable host K/V
         // (pageable_kv=on) reads its layers through a ring of slots, which holds max_rows of a pass beside the recent
-        // window; the DSpark Full ring holds a snapshot's window max_snap_lag rows behind a pass end.  A pass of more
-        // rows (a plan lowered wider, as a prefill borrow's) is refused, and so is a snapshot asked for further back:
-        // never dropped, whose checkpoint would hold the pass end's state.
+        // window; the DSpark Full ring holds a snapshot's window max_snap_lag rows behind a pass end, none at alignment 1
+        // (the ShortConv windows inside a pass are not kept).  A pass of more rows (a plan lowered wider, as a prefill
+        // borrow's) is refused, and so is a snapshot asked for further back: never dropped, whose checkpoint would hold
+        // the pass end's state.
         auto paged = load_engine(bf16_gguf.string(), "cuda",
                                  {.speculative = true,
                                   .max_ctx = 512,
@@ -5694,7 +5699,8 @@ int main(int argc, char** argv) {
           std::printf("seq_limits: max_rows %d, max_snap_lag %d, align %d\n", lim.max_rows, lim.max_snap_lag, align);
           check(lim.max_rows >= paged->prefill_chunk() && lim.max_rows < 400,
                 "seq_limits: pageable K/V caps a pass at its ring (" + std::to_string(lim.max_rows) + " rows)");
-          check(lim.max_snap_lag >= paged->prefill_chunk() && lim.max_snap_lag < 400,
+          check(align == 1 ? lim.max_snap_lag == 0
+                           : lim.max_snap_lag >= paged->prefill_chunk() && lim.max_snap_lag < 400,
                 "seq_limits: the DSpark ring caps a snapshot's lag (" + std::to_string(lim.max_snap_lag) + " rows)");
           const int over = (lim.max_rows / align + 1) * align;  // aligned, past the session's cap
           flyx_plan* wide = nullptr;

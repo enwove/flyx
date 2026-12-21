@@ -765,31 +765,41 @@ void test_decode_30b_shape() {
   check_30b_layout(q8.solve(), 7 * kGiB, 13 * kGiB, 30 * kGiB, "30B 52 x 485 MiB (Q8_0), 8G + 32G");
 }
 
-// Muse Glimmer 1.5 30B Q4_K's shape on an RTX 5060 Ti 8 GB (26.1 GB/s DMA, 24.8 GB/s mapped, its GEMV reading dense
-// layers in place at 14.6 GB/s) beside a 20-core CPU reading Q4_K in place at 72 GB/s (1.76 TFLOP/s, bit exact):
-// plain decode's round reads the head in place at the GEMV's rate, and a layer the residency gives up runs its MLP on
-// the CPU, its rest in the ring (a whole layer's copy outlasts a CPU layer, so none streams).  The head's 936 MiB are
-// worth more on the device than the three layers they displace.
+// Muse Glimmer 1.5 30B Q4_K's shape on 8 GB cards beside a CPU that reads Q4_K in place at some 75 GB/s, bit exact: an
+// RTX 5060 Ti (26.1 GB/s DMA, 24.8 GB/s mapped, its GEMV reading dense weights in place at 14.6 GB/s) and an RTX 3070,
+// whose GEMV reads them faster (21.8 GB/s) than the generic mapped read (17.0 GB/s).  Plain decode's round reads the
+// head in place at the GEMV's rate, and a layer the residency gives up runs its MLP on the CPU, its rest in the ring (a
+// whole layer's copy outlasts a CPU layer, so none streams).  The head's 936 MiB are worth more on the device than the
+// three layers they displace: those cost a round the CPU's time, not their read over the link.
 void test_head_resident_beside_cpu_layers() {
-  DenseModel muse = shape30b(260 * kMiB);
-  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
-  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
-  HardwareSpeeds sp = machine(26.1, 24.8, 72.0, 1760.0, /*bit_exact=*/true);
-  sp.dense_host_read_bytes_per_ms = 14.6e6;
-  DenseRig rig(muse, sp);
-  rig.budgets(uint64_t(4.6 * double(kGiB)), 14 * kGiB, 30 * kGiB);
-  rig.req.state.decode_streamed_weights = true;
-  rig.req.work.allow_host_compute = true;
-  for (int l = 0; l < muse.layers; ++l)
-    rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
-  const UnifiedPlan p = rig.solve();
-  check_30b_layout(p, uint64_t(4.6 * double(kGiB)), 14 * kGiB, 30 * kGiB, "Muse-30B Q4_K 8GB plain decode", mlp_bytes);
-  if (!p.ok) return;
-  bool head_resident = false;
-  for (const auto& o : p.manifest->objects)
-    if (o.kind == ObjectKind::head_weights) head_resident = p.walk_plan.keep[size_t(o.id)] == Keep::resident;
-  check(head_resident, "the head read in place at the GEMV's rate is held on the device before CPU-run layers");
-  check(census(p).cpu > 0 && census(p).streamed == 0, "the layers it displaces run their MLPs on the CPU, none streams");
+  struct Card {
+    const char* what;
+    double h2d, mapped, gemv, cpu_gbs, cpu_gflops, device_gib;
+  };
+  for (const Card& card : {Card{"5060 Ti", 26.1, 24.8, 14.6, 72.0, 1760.0, 4.6},
+                           Card{"3070", 17.9, 17.0, 21.8, 75.1, 963.0, 6.7}}) {
+    const std::string what = std::string("Muse-30B Q4_K plain decode, 8 GB ") + card.what;
+    const uint64_t device = uint64_t(card.device_gib * double(kGiB));
+    DenseModel muse = shape30b(260 * kMiB);
+    const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+    const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+    HardwareSpeeds sp = machine(card.h2d, card.mapped, card.cpu_gbs, card.cpu_gflops, /*bit_exact=*/true);
+    sp.dense_host_read_bytes_per_ms = card.gemv * 1e6;
+    DenseRig rig(muse, sp);
+    rig.budgets(device, 14 * kGiB, 30 * kGiB);
+    rig.req.state.decode_streamed_weights = true;
+    rig.req.work.allow_host_compute = true;
+    for (int l = 0; l < muse.layers; ++l)
+      rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+    const UnifiedPlan p = rig.solve();
+    check_30b_layout(p, device, 14 * kGiB, 30 * kGiB, what, mlp_bytes);
+    if (!p.ok) continue;
+    bool head_resident = false;
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::head_weights) head_resident = p.walk_plan.keep[size_t(o.id)] == Keep::resident;
+    check(head_resident, what + ": the head is held on the device before CPU-run layers");
+    check(census(p).cpu > 0 && census(p).streamed == 0, what + ": the layers it displaces run their MLPs on the CPU");
+  }
 }
 
 // A prompt shorter than the first wide shape prefills on the decode layout.  A pass wider than a round streams the
@@ -850,7 +860,12 @@ void test_short_prompt_streams_cpu_layers() {
       for (const auto& h : home.manifest->objects)
         if (object_key_of(h) == object_key_of(o)) kept[size_t(h.id)] = 1;
     }
-    check(prefill_arena_keeps_slots(home_pool, kept, p.walk_result.stream_arena_bytes, home_pool.end_bytes),
+    // The pool may end as high as the pass's arena and weights with what the device budget leaves past its need.
+    const uint64_t need = walk_device_need(p.walk_result), budget = rig.req.state.budgets.device_bytes;
+    uint64_t ceiling = p.walk_result.stream_arena_bytes + (budget - std::min(budget, need));
+    for (const auto& o : p.manifest->objects)
+      if (p.walk_plan.keep[size_t(o.id)] == Keep::resident && is_weight_object_kind(o.kind)) ceiling += o.bytes;
+    check(need <= budget && prefill_arena_keeps_slots(home_pool, kept, p.walk_result.stream_arena_bytes, ceiling),
           what + ": its arena leaves the decode's other slots in place");
   }
 }

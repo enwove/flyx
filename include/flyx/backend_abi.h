@@ -203,7 +203,11 @@ extern "C" {
  * rated by the core's online per-depth Platt calibration, best first with no forced trunk; such a tree's rows start
  * with its chain, and its round result's draft_prob holds each draft's own edge probability. */
 /* ABI 136: flyx_open_options::kv_format replaces kv_fp8 (0 binary16, 1 FP8, 2 NVFP4). */
-#define FLYX_BACKEND_ABI_VERSION 136u
+/* ABI 137: prefill_snapshot at prefill_align() 1 (a state kept at any position inside a pass, which checkpoint() gives
+ * before the pass end's) and of a position already behind whose state is still there, seq_limits' max_snap_lag 0
+ * where the session keeps none inside a pass, rewind to any position whose state is still there,
+ * flyx_res_pass_plan::stream_arena_offset (the arena in any range of the pool), seq_commit and checkpoint_drop. */
+#define FLYX_BACKEND_ABI_VERSION 137u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1601,7 +1605,8 @@ typedef struct {
  * was lowered for (a host K/V layer read through a ring of pageable slots holds that many: CUDA's
  * pageable_kv); prefill fails above it.  max_snap_lag: the most rows a pass may run past the position
  * prefill_snapshot asked it to keep (a window ring holds the window there behind that many); prefill fails where the
- * snapshot asked for lies further back.  INT32_MAX where nothing limits it. */
+ * snapshot asked for lies further back.  INT32_MAX where nothing limits it; 0 where the session keeps no state inside
+ * a pass (CUDA at prefill_align() 1: a model with recurrent state). */
 typedef struct {
   int32_t max_rows;
   int32_t max_snap_lag;
@@ -2111,8 +2116,10 @@ typedef struct {
   uint32_t n_cold_splits;
   const flyx_cold_split* cold_splits;
   uint64_t stream_arena_bytes;
+  uint64_t stream_arena_offset;       /* where the arena begins in the pool; the pieces' and steps' arena offsets count
+                                       * from the pool's base, so they include it */
   uint64_t stream_arena_align;
-  uint64_t carried_prefill_bytes;     /* [0, carried_prefill_bytes) arena prefix for carried prefill buffers */
+  uint64_t carried_prefill_bytes;     /* the arena's first bytes, for the carried prefill buffers */
   uint64_t max_workspace_bytes;
   uint64_t held_peak_bytes;           /* core's walk device held peak */
   uint64_t pinned_peak_bytes;         /* core's walk pinned host peak */
@@ -2186,11 +2193,15 @@ typedef struct flyx_backend_api {
   int (*read)(flyx_seq* s, flyx_round_result* out);
   /* Move the state back to `pos` tokens with `anchor` as the next input.
    * Returns 1 when done, 0 when `pos` is outside the rollback window (the
-   * state is then reset to empty), negative on error.  Waits for the device. */
+   * state is then reset to empty), negative on error.  The window: the last
+   * rounds, and where the state is K/V by position alone, every position whose
+   * K/V is still there.  Waits for the device. */
   int (*rewind)(flyx_seq* s, int32_t pos, int32_t anchor);
   /* Save the state at the latest position a fresh prefill reproduces bit for
    * bit: the current one, or the multiple of prefill_align() the last prefill
    * pass crossed and kept (the last one it crossed, or prefill_snapshot's).
+   * With prefill_align() 1 both are: prefill_snapshot's at the first call after
+   * the pass, the current one at the next.
    * Returns that position, negative on error. */
   int (*checkpoint)(flyx_seq* s, int32_t slot);
   /* Restore a checkpoint; returns its position, or negative if the slot is empty or what it needs is gone (the CUDA
@@ -2275,7 +2286,10 @@ typedef struct flyx_backend_api {
   int (*graph_stats)(flyx_seq* s, flyx_graph_stats* out);
   /* Where the next prefill pass keeps the state checkpoint() saves (ABI 38): `pos`, a multiple of prefill_align()
    * the pass crosses, in place of the last one it crosses (a message boundary inside a pass then needs no pass of
-   * its own); -1: the last one.  For the next prefill call only.  NULL: always the last one. */
+   * its own); -1: the last one (with prefill_align() 1 the pass's end: none inside it).  For the next prefill call
+   * only.  A position before the current one, with nothing in flight, is the next checkpoint()'s instead (one after
+   * another, for several inside one pass): 0 where rewind() would return to it, 1 where its state is gone (nothing
+   * changed).  NULL: always the last one. */
   int (*prefill_snapshot)(flyx_seq* s, int32_t pos);
   /* Stateless vision encoder execution (ABI 44): runs a FLYX_PHASE_VISION plan on `in` and writes
    * [n_out_rows, out_hidden] float32 embeddings into `out_embeds` (capacity `out_cap_rows` rows).
@@ -2419,6 +2433,17 @@ typedef struct flyx_backend_api {
    * state, allocates no device memory and never pins or locks host memory; what it read is used only where the later
    * work asks for exactly those rows (a different prompt reads its own). */
   void (*prefetch_inputs)(const flyx_bmodel* m, const flyx_prefetch_req* req);
+  /* ABI 137: optional (NULL: a sequence takes all of this as it uses it).  One step of getting ahead of a sequence's
+   * first prompt what it otherwise gets in it: the device pages of its K/V's first `positions` positions (0: none), the
+   * host memory of `checkpoints` checkpoint slots for states at up to `positions`, then what its decode rounds record
+   * at their first launch.  A step is shorter than a round, so that another sequence's rounds go on beside the steps.
+   * The caller has made sure that the pages leave the live layout its room.  Returns 1 while there is more to get, 0
+   * when all of it is there, negative on error (what was got stays, and the sequence works as without the call). */
+  int (*seq_commit)(flyx_seq* s, int32_t positions, int32_t checkpoints);
+  /* ABI 137: optional (NULL: a slot is given up by the next checkpoint() into it).  The core restores and saves the
+   * checkpoint in `slot` no more, so a backend that leaves part of its state where the sequence holds it need not copy it
+   * before the sequence writes over it. */
+  void (*checkpoint_drop)(flyx_seq* s, int32_t slot);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

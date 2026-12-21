@@ -823,6 +823,15 @@ bool SnapshotStore::take(const flyx_backend_api* api, size_t n, std::vector<Host
   return false;
 }
 
+bool SnapshotStore::make_ready(const flyx_backend_api* api, size_t pieces) {
+  if (spare_.size() >= pieces || reserved_ + piece_ > budget_) return false;
+  HostBuffer b(api, piece_);
+  if (!b.get()) return false;
+  reserved_ += piece_;
+  spare_.push_back(std::move(b));
+  return true;
+}
+
 void SnapshotStore::own_memory() {
   settle();  // a snapshot being written reads its pieces
   clear_bounce_pool();

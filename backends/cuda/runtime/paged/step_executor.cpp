@@ -1384,7 +1384,8 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   const size_t pf_slot = slot_for_issuer(-1);
   try {
     if (lists.carried_prefill_bytes > 0 && compute_stream_ && evict_bridge_) {
-      evict_bridge_->wait_evict_fences_for_range(compute_stream_, 0, lists.carried_prefill_bytes);
+      evict_bridge_->wait_evict_fences_for_range(compute_stream_, lists.arena_begin,
+                                                 lists.arena_begin + lists.carried_prefill_bytes);
     }
     ensure_stage_pool();
     build_stage_schedule(lists);

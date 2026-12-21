@@ -501,7 +501,7 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_res_object* objects, ui
       }
     }
     if (!st->dense_cpu_mlp) st->dense_cpu_mlp = std::make_unique<DenseCpuMlpRuntime>();
-    st->dense_cpu_mlp->ensure_ready(effective_hybrid_threads(m->opt), m->opt.expert_cpu_spin_us, m->opt.expert_simd,
+    st->dense_cpu_mlp->ensure_ready(dense_cpu_mlp_threads(m->opt), m->opt.expert_cpu_spin_us, m->opt.expert_simd,
                                     FLYX_MAX_ROWS, max_hidden, max_inter);
   }
 }

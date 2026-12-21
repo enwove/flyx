@@ -759,7 +759,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     if (p.phase == 0 && !cur_decode_layout.slots.empty()) {
       arena_opt.decode_layout = &cur_decode_layout;
     }
-    const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
+    plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
     std::string arena_why;
     if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
       out.failure = PrepareFailure::rejected;
@@ -824,7 +824,28 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         }
       }
     } else {
-      if (!cur_decode_layout.slots.empty() && hard_ceil > soft_ceil) {
+      // Where every weight the pass keeps has its decode slot and the slots leave the arena a range, nothing moves: the
+      // pass reads them there and the decode after it finds them.
+      std::vector<uint8_t> kept(manifest.objects.size(), 0);
+      size_t without_slot = 0;
+      for (int id : lreq.objects)
+        if (lreq.fixed_va[size_t(id)] == 0) kept[size_t(id)] = 1, ++without_slot;
+      for (const plan::PoolSlotLayout& s : cur_decode_layout.slots) without_slot -= kept[size_t(s.object_id)];
+      std::optional<uint64_t> arena_at;
+      if (without_slot == 0) {
+        // The slots of weights only the decode reads (a drafter's) are taken too, though this manifest lacks them.
+        plan::PoolLayout taken = cur_decode_layout;
+        std::unordered_set<uint64_t> known;
+        for (const plan::PoolSlotLayout& s : cur_decode_layout.slots)
+          known.insert(key_of(manifest.objects[size_t(s.object_id)]));
+        for (const auto& [key, slot] : decode_pool_slots_)
+          if (!known.count(key)) taken.slots.push_back({-1, slot.offset, slot.bytes, slot.dual_copy});
+        std::sort(taken.slots.begin(), taken.slots.end(),
+                  [](const plan::PoolSlotLayout& a, const plan::PoolSlotLayout& b) { return a.offset < b.offset; });
+        arena_at = plan::prefill_arena_offset(taken, kept, floor_aligned, hard_ceil);
+      }
+      if (arena_at) arena_plan.move_to(*arena_at);
+      if (!arena_at && !cur_decode_layout.slots.empty() && hard_ceil > soft_ceil) {
         // When displaced decode slots (offset < floor_aligned) plus newly promoted prefill residents exceed the
         // interior bytes freed above floor_aligned, keeping stationary slots untouched requires appending the excess
         // above prev_end. Raising soft_ceil (clamped to hard_ceil) avoids triggering try_slide_under's full-pool
@@ -865,8 +886,8 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         }
       }
       active_pool_layout = plan::build_prefill_resident_slots(
-          manifest, lreq, arena_plan.arena_bytes, cur_decode_layout.slots.empty() ? nullptr : &cur_decode_layout,
-          soft_ceil, hard_ceil);
+          manifest, lreq, arena_at ? 0 : arena_plan.arena_bytes,
+          cur_decode_layout.slots.empty() ? nullptr : &cur_decode_layout, soft_ceil, hard_ceil);
     }
     if (!active_pool_layout.valid) {
       out.failure = PrepareFailure::rejected;
@@ -875,7 +896,8 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     }
 
     CompiledEntry compiled;
-    const uint64_t mapped = round_up(active_pool_layout.end_bytes);
+    const uint64_t mapped =
+        round_up(std::max(active_pool_layout.end_bytes, arena_plan.pool_offset + arena_plan.arena_bytes));
     if (mapped > packed) {
       const uint64_t padding = mapped - packed;
       compiled.padded_need = compact_need + std::min(padding, UINT64_MAX - compact_need);

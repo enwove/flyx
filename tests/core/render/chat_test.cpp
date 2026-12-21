@@ -10,7 +10,9 @@
 //   chat_test TINY.flyx CHAT_CASES.json TEMPLATES_DIR
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -658,6 +660,53 @@ int main(int argc, char** argv) {
     }
     for (auto& w : workers) w.join();
     check(thread_errs.load() == 0, "concurrent Jinja renders with shared probe caches match reference");
+  }
+
+  // A template that reads the clock: its cached renderings hold while the clock writes the same, and no longer.
+  {
+    const std::string dated =
+        "[{{ strftime_now('%S') }}] {% for m in messages %}<{{ m['role'] }}>{{ m['content'] }}{% endfor %}"
+        "{% if add_generation_prompt %}<reply>{% endif %}";
+    ChatTemplate ct;
+    check(ct.load(file, dated, &err, false), "a template that reads the clock loads: " + err);
+    const std::vector<ChatMessage> msgs{{"user", "hi", std::nullopt, {}, ""}};
+    RenderedChat before, after;
+    bool ok = ct.render(msgs, {}, {}, &before, &err);
+    const std::time_t second = std::time(nullptr);
+    while (std::time(nullptr) <= second) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ok = ok && ct.render(msgs, {}, {}, &after, &err);
+    check(ok && before.text != after.text, "the clock moved between the two renderings: " + err);
+    for (const RenderedChat* r : {&before, &after})
+      check(r->system_end == r->text.find("hi") && r->first_user_end == r->text.find("<reply>") &&
+                r->conversation_end == r->first_user_end,
+            "the points of a dated rendering are its own: " + r->text);
+
+    // Concurrent strftime_now renders (including empty format) stay thread-safe and well-formed.
+    const std::string concurrent_dated =
+        "[{{ strftime_now('%Y-%m-%d %H:%M:%S') }}|{{ strftime_now('') }}]"
+        "{% for m in messages %}<{{ m['role'] }}>{{ m['content'] }}{% endfor %}"
+        "{% if add_generation_prompt %}<reply>{% endif %}";
+    ChatTemplate cct;
+    check(cct.load(file, concurrent_dated, &err, false), "concurrent clock template loads: " + err);
+    std::atomic<int> clock_errs{0};
+    std::vector<std::thread> clock_workers;
+    for (int t = 0; t < 4; ++t) {
+      clock_workers.emplace_back([&, t] {
+        const std::vector<ChatMessage> m{{"user", "msg-" + std::to_string(t), std::nullopt, {}, ""}};
+        for (int iter = 0; iter < 32; ++iter) {
+          RenderedChat got;
+          std::string e;
+          const std::string suffix = "|]<user>msg-" + std::to_string(t) + "<reply>";
+          if (!cct.render(m, {}, {}, &got, &e) || got.text.size() != 1 + 19 + suffix.size() || got.text[0] != '[' ||
+              got.text.compare(20, suffix.size(), suffix) != 0 || got.system_end != got.text.find("msg-") ||
+              got.conversation_end != got.text.find("<reply>")) {
+            clock_errs.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      });
+    }
+    for (auto& w : clock_workers) w.join();
+    check(clock_errs.load() == 0, "concurrent strftime_now renders (and empty format) succeed");
   }
 
   // probe_conversation_end() must never scan untrusted message content when the 1-message probe does not match.

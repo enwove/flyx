@@ -65,9 +65,11 @@
 #include "tests/common/unified_pass.h"
 #include "tests/common/wide_rounds.h"
 #include "tests/e2e/e2e_common.h"
+#include "tests/e2e/shared_preamble.h"
 
 using namespace flyx;
 using flyx::test::same_tokens;
+using flyx::test::shared_preamble;
 using json = nlohmann::json;
 
 namespace {
@@ -2680,6 +2682,8 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
   const json golden = json::parse(f);
   auto exact = engine(path, backend, {.activations = "exact"});
   auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+  shared_preamble(*exact_long, golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>(), 160,
+                  "tiny muse_glimmer, passes of up to 64 rows");
   for (const auto& item : golden.at("cases")) {
     const auto p = item.at("prompt").get<std::vector<int32_t>>();
     const auto want = item.at("tokens").get<std::vector<int32_t>>();
@@ -2787,6 +2791,9 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
     check(tokens_of(*drafted, p, 24, true) == seeded, "tiny muse_glimmer + DFlash2 GGUF: seeded sampling matches plain");
     two_sessions(*plain, *plain, p, "tiny muse_glimmer");
     one_session(*plain, *plain, p, "tiny muse_glimmer");
+    shared_preamble(*plain, p, 160, "tiny muse_glimmer");
+    shared_preamble(*lookup, p, 160, "tiny muse_glimmer, prompt lookup");
+    shared_preamble(*drafted, p, 160, "tiny muse_glimmer + DFlash2");
     if (unfused) {
       check(tokens_of(*unfused, p, 24) == want, "tiny muse_glimmer: fusion=0 gives the fused kernels' tokens");
       // These prompts keep no margin: where the reference's two best nearly tie, a rounding parts them.  Its
@@ -2894,6 +2901,8 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
             "tiny muse_glimmer Strata (" + label + ") + DFlash2: greedy matches Strata plain");
       check(same_tokens(tokens_of(*s_draft, p0, 24, true), sseeded),
             "tiny muse_glimmer Strata (" + label + ") + DFlash2: seeded sampling matches Strata plain");
+      shared_preamble(*s_plain, p0, 160, "tiny muse_glimmer Strata (" + label + ")");
+      shared_preamble(*s_draft, p0, 160, "tiny muse_glimmer Strata (" + label + ") + DFlash2");
     }
   }
 }

@@ -1024,8 +1024,29 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   return out;
 }
 
+std::optional<uint64_t> prefill_arena_offset(const PoolLayout& decode_layout, const std::vector<uint8_t>& kept,
+                                             uint64_t arena_bytes, uint64_t ceiling_bytes, uint64_t alignment) {
+  const uint64_t top = ceiling_bytes ? ceiling_bytes : UINT64_MAX;
+  const auto keeps = [&](const PoolSlotLayout& s) {
+    return s.object_id < 0 || (size_t(s.object_id) < kept.size() && kept[size_t(s.object_id)] != 0);
+  };
+  for (const PoolSlotLayout& s : decode_layout.slots)
+    if (s.bytes && keeps(s) && s.offset + s.bytes > top) return std::nullopt;
+  for (const bool every_slot : {true, false}) {
+    uint64_t cursor = 0;  // the end of the slots passed so far, aligned
+    for (const PoolSlotLayout& s : decode_layout.slots) {
+      if (s.bytes == 0 || !(every_slot || keeps(s))) continue;
+      if (s.offset >= cursor && s.offset - cursor >= arena_bytes) break;
+      cursor = std::max(cursor, align_up(s.offset + s.bytes, alignment));
+    }
+    if (cursor <= top && top - cursor >= arena_bytes) return cursor;
+  }
+  return std::nullopt;
+}
+
 bool prefill_arena_keeps_slots(const PoolLayout& decode_layout, const std::vector<uint8_t>& kept, uint64_t arena_bytes,
                                uint64_t ceiling_bytes, uint64_t alignment) {
+  if (prefill_arena_offset(decode_layout, kept, arena_bytes, ceiling_bytes, alignment)) return true;
   const auto keeps = [&](const PoolSlotLayout& s) {
     return s.object_id >= 0 && size_t(s.object_id) < kept.size() && kept[size_t(s.object_id)] != 0;
   };

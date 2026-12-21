@@ -415,6 +415,52 @@ int main(int argc, char** argv) {
       check(pool.release_idle_prefix(owner) && pool.size() == 1 && pool.slots().front().id == owner_choice.id,
             "release the idle peer while keeping the incoming history");
     }
+    if (owner && pool.size() == 1) {
+      // Room for the weights: of the conversations at rest beside a continuing one, those asked for leave.
+      PrefixCache::Choice peer, incoming;
+      auto* third = pool.acquire(plan8, {}, {}, &peer, &err);
+      check(third && pool.at_rest(nullptr) == std::vector<Session*>{owner, third} &&
+                pool.at_rest(owner) == std::vector<Session*>{third},
+            "the conversations at rest come least recently used first, without the one kept");
+      pool.make_way(1, owner, 8, &incoming);
+      check(!incoming.place && pool.size() == 1 && pool.slots().front().id == owner_choice.id,
+            "a continuing conversation's peer leaves, and the conversation keeps its own session");
+      // A new conversation takes the slot of one that leaves over: no session is made for it.
+      const int made = scoped_allocations;
+      pool.make_way(1, nullptr, 8, &incoming);
+      check(incoming.place == owner_choice.id && pool.size() == 1 &&
+                pool.acquire(plan8, {}, {}, &incoming, &err) == owner && scoped_allocations == made,
+            "a new conversation takes the place of the one at rest without a new session");
+      PrefixCache::Choice larger;
+      pool.make_way(1, nullptr, 16, &larger);
+      check(!larger.place && pool.size() == 0, "a slot too small for the new conversation is released");
+      owner = pool.acquire(plan8, {}, {}, &owner_choice, &err);
+    }
+    if (owner && pool.size() == 1) {
+      // A session made ahead, beside the conversation there: one at a time, in a free slot.
+      check(pool.has_room(plan8), "a free slot and room for a session");
+      auto* ahead = pool.reserve(plan8, &err);
+      check(ahead && ahead != owner && pool.reserved() == ahead && pool.size() == 2 && !pool.has_room(plan8) &&
+                !pool.reserve(plan8, &err),
+            "one session is made ahead");
+      check(!pool.makes_one(nullptr) && pool.at_rest(nullptr) == std::vector<Session*>{owner} &&
+                pool.at_rest(owner) == std::vector<Session*>{ahead},
+            "it waits for a new conversation, and is at rest beside a continuing one");
+      const int made = scoped_allocations;
+      PrefixCache::Choice fresh;
+      check(pool.acquire(plan8, {}, {}, &fresh, &err) == ahead && !pool.reserved() && scoped_allocations == made,
+            "the new conversation takes it: none is made for it");
+      check(pool.release_idle_prefix(owner) && pool.size() == 1 && pool.reserve(plan8, &err) &&
+                pool.release_idle_prefix(owner) && !pool.reserved() && pool.size() == 1,
+            "under pressure the session made ahead goes");
+      // One a new conversation has outgrown gives its slot up; the conversation at rest beside it stays.
+      const bool reserved = pool.reserve(plan8, &err) != nullptr;
+      PrefixCache::Choice wide;
+      auto* grown = pool.acquire(paged_engine.plan_for_capacity(16), {}, {}, &wide, &err);
+      check(reserved && grown && grown->capacity() >= 16 && !pool.reserved() && pool.size() == 2 &&
+                pool.at_rest(grown) == std::vector<Session*>{owner} && pool.release_idle_prefix(owner),
+            "a longer new conversation takes the slot of the session made ahead, not a conversation's");
+    }
     paged_owner_huge = true;
     PrefixCache::Choice plain;
     auto* refused = pool.acquire(plan8, {}, {}, &plain, &err);

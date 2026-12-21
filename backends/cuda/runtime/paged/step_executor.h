@@ -60,7 +60,8 @@ struct StepLists {
   int workspace_object = -1;  // ObjectTable id for the shared fixed-VA step workspace (-1 if none)
   int pull_ahead = 1;         // steps ahead to issue pull_for_next pieces (>= 1); step i's pull targets step i+pull_ahead
   int stage_ahead = 0;        // steps before the pull issue a stage is emitted (informational; lists carry timing)
-  size_t carried_prefill_bytes = 0;  // [0, carried_prefill_bytes) written by prefill compute from step 0
+  size_t arena_begin = 0;            // where the arena begins in the pool
+  size_t carried_prefill_bytes = 0;  // the arena's first bytes, written by prefill compute from step 0
   size_t stage_ring_bytes = 0;  // capacity priced by ResourceWalk, including FIFO wrap
   std::vector<StepPiece> pull_before_first;
   std::vector<StepPiece> stage_before_first;

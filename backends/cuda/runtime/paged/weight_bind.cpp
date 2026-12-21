@@ -460,7 +460,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       if (want_cpu_mlp &&
           dense_mlp_cpu_fit(*mlp, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4)) {
         if (!st.dense_cpu_mlp) st.dense_cpu_mlp = std::make_unique<DenseCpuMlpRuntime>();
-        st.dense_cpu_mlp->ensure_ready(effective_hybrid_threads(m->opt), m->opt.expert_cpu_spin_us,
+        st.dense_cpu_mlp->ensure_ready(dense_cpu_mlp_threads(m->opt), m->opt.expert_cpu_spin_us,
                                        m->opt.expert_simd, FLYX_MAX_ROWS, mlp->hidden, mlp->inter);
         st.dense_cpu_mlp->sync_layer(obj.layer_index, *mlp);
         mlp->paged_cpu_mlp = true;
@@ -677,7 +677,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   }
 
   // 3. When publishing prefill (phase 0) with the shared phase pool active, pre-populate any decode-resident weight
-  //    objects in the disjoint high zone (offset >= prefill_pool_end) that are not yet valid in VRAM. On load's
+  //    objects in the high zone (the pool outside the prefill's arena) that are not yet valid in VRAM. On load's
   //    phase=0 publish this populates the high zone ONCE outside request 0's timer; on warm phase=1 -> phase=0
   //    transitions every high-zone object is already valid so 0 bytes are copied and warm passes have 0 tail drain.
   size_t high_zone_copied_bytes = 0;
