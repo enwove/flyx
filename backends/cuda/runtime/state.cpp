@@ -1704,16 +1704,12 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   try {
     make_prefill_rows(m, rows);
     if (m->qsa_stage_cap_bytes > 0) ensure_qsa_stage(m, /*allow_oom=*/false);
-  } catch (const InvalidDeviceMapping& e) {
-    return fail_exception(e);
   } catch (const std::exception& e) {
     release_qsa_stage(m);
     // Refused: the buffers the plans alive had, made again where they were (a request plan's width refused while
     // serving left none, and the next prefill read a null buffer); none where even those find no room now.
     if (had > 0 && had != rows) try {
         make_prefill_rows(m, had);
-      } catch (const InvalidDeviceMapping& rollback) {
-        return fail_exception(rollback);
       } catch (const std::exception&) {
       }
     return fail_exception(e, "prefill buffers: ");

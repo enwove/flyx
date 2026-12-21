@@ -772,7 +772,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
                                                    in->n_prev_tokens, boundaries.empty() ? nullptr : boundaries.data(),
                                                    boundaries.empty() ? 0 : int(boundaries.size()) - 1);
     if (!lock.owns_lock()) lock.lock();
-    if (device_lost()) return fail_device_lost();  // A slab resize may have failed while we waited.
+    if (device_lost()) return fail_device_lost();  // the context failed while this pass waited for prefill_mu
     const int sub_rows = layer_major_rows_of(p);
     if ((!p->owned_prefill_alloc && n > s->pass_cap) ||
         (p->owned_prefill_alloc && (sub_rows ? std::min(n, sub_rows) : n) > s->max_pass_rows))
