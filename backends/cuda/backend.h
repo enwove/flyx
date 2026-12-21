@@ -302,8 +302,8 @@ struct BackendOptions {
   // Dense Q4_K MLP CPU offload (-1: auto via planner when Gate 4 bit-exact, 0: off, 1: force CPU for overflow MLPs).
   int dense_cpu = -1;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
-  // off, 1 gate|up, 2 whole pairs).  threads: its workers (0: the cores but one, at most 16; explicit values capped
-  // at 64); wait_us: how long a round waits for them before computing those experts itself.
+  // off, 1 gate|up, 2 whole pairs).  threads: its workers (0: the cores but one; at most 64, and the dense CPU MLPs'
+  // too); wait_us: how long a round waits for them before computing those experts itself.
   int expert_hybrid = 0, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
   // The cold-expert path (runtime/offload/expert_path.h): 0 auto (the default: as expert_hybrid says), 1 mapped, 2
   // hybrid (mapped with part of gate|up on the CPU), 3 cpu (refused with paged weights); the option's exact is 1 or 2
@@ -365,10 +365,12 @@ struct BackendOptions {
 };
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
 // The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
-// ledger's threads less the lead's, at most HybridPool::kMaxThreads), and a RowPool's
-// (RowPool::default_threads, within the ledger's under a quota).  runtime/offload/expert_path_rates.cpp.
+// ledger's threads less the lead's, at most HybridPool::kMaxThreads), a RowPool's (RowPool::default_threads, within the
+// ledger's under a quota), and the dense MLPs' ColdPool's (all of the ledger's: the round waits for the MLP, and the
+// pool's caller is one of its threads).  runtime/offload/expert_path_rates.cpp.
 int hybrid_pool_threads(const BackendOptions& o);
 int effective_hybrid_threads(const BackendOptions& o);
+int dense_cpu_mlp_threads(const BackendOptions& o);
 size_t row_pool_threads(const BackendOptions& o);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
 using EnvLookup = const char* (*)(const char* name);

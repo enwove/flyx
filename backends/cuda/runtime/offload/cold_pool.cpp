@@ -48,7 +48,7 @@ std::string first_line(const std::string& path) {
 }
 #endif
 
-int physical_cores() {
+int count_physical_cores() {
 #if defined(_WIN32)
   DWORD_PTR process = 0, system = 0;
   if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system)) process = ~DWORD_PTR(0);
@@ -84,6 +84,13 @@ int physical_cores() {
 #else
   return int(std::max(1u, std::thread::hardware_concurrency()));
 #endif
+}
+
+// Counted once: on Linux the count reads two files for every processor, milliseconds on a server, and every publish of
+// a plan asks for the pools' threads, once for each layer the CPU computes.
+int physical_cores() {
+  static const int cores = count_physical_cores();
+  return cores;
 }
 }  // namespace
 
