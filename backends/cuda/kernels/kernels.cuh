@@ -353,6 +353,7 @@ constexpr size_t kPlanesStaged = ~size_t(0);
 // The backend owns it: each session one for its rounds, the model one for
 // prefill passes; the kernels of one stream use it in turn.
 constexpr int kQ8Tiles = 4096;  // tiles of a prefill GEMM in 8 bits whose runs of K can go side by side
+constexpr size_t kRoundCounts = 4608;  // the zero-between-launches counters every scratch holds (Scratch::round_count)
 struct Scratch {
   // The 1..16-row GEMMs' three planes, from `planes`: up to planes_rows rows of up to planes_k values each,
   // plane_gap(K) apart (a session's round set: lay_out), or planes_gap apart where it is set (the other scratches,
@@ -395,6 +396,12 @@ struct Scratch {
   size_t round_parts_cap = 0;
   int* round_count = nullptr;
   size_t round_count_cap = 0;
+  // The split schedule of the 1..16-row NVFP4 TMA GEMM (gemm_fp4_tma, Fp4Config::split): its tiles' chunk sums
+  // (fp4_parts_cap floats, gemm_fp4_tma_split_floats), with round_count as the tiles' counters.  Apart from every
+  // staging area (no union aliases it), and only where ScratchRoom::fp4_parts asks (a round set whose GPU's table
+  // names a split configuration: gemm_tuning_nvfp4_split_floats); none on a side stream (side_scratch).
+  float* fp4_parts = nullptr;
+  size_t fp4_parts_cap = 0;
   // The same for a launch on a launch's side stream (side_scratch; kSideColumns a launch): two split launches at once
   // take sums and counters of their own.
   float* side_parts = nullptr;
@@ -444,6 +451,8 @@ struct ScratchRoom {
   // The rows a wide round's launch of the split kernel takes at once (kRoundWideRows at most; 0: none past 16): the
   // partial sums of that many rows (Scratch::round_parts_cap).
   int wide_rows = 0;
+  // The floats of the NVFP4 TMA GEMM's split schedule (Scratch::fp4_parts; 0: none, every such GEMM whole tiles).
+  size_t fp4_parts = 0;
 };
 size_t scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false, bool need_glu = true,
                      bool need_q4 = true, size_t planes_at = kPlanesStaged, const ScratchRoom& room = {});
@@ -451,7 +460,7 @@ Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_part
                       bool need_glu = true, bool need_q4 = true, size_t planes_at = kPlanesStaged,
                       const ScratchRoom& room = {});
 Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
-                   size_t planes_at = kPlanesStaged);
+                   size_t planes_at = kPlanesStaged, const ScratchRoom& room = {});
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
 // act(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives with that act.
 struct RoundGlu {
@@ -585,6 +594,11 @@ const char* gemm_tuning_name(int tuning);
 // Bytes into a session's round set's scratch where an NVFP4 stack's 1..16-row GEMMs' planes start on this table's
 // GPU (its nvfp4_planes_kib; 0 without a table or where it says none): those GEMMs read the high plane alone.
 size_t gemm_tuning_nvfp4_planes_at(int tuning);
+// The floats of the NVFP4 TMA GEMM's split schedule a session's round set holds on this table's GPU
+// (ScratchRoom::fp4_parts): the most any of its shape rules naming a split configuration takes at once
+// (gemm_fp4_tma_split_floats of its N, bn, chunks and rows), its own and those of the tables it inherits; 0 without a
+// table or where none names one (every such GEMM whole tiles, the same bits).
+size_t gemm_tuning_nvfp4_split_floats(int tuning);
 // Whether tuning table `tuning` has its kernels compiled for compute capability `cc` (always true with FLYX_TUNE_CANDIDATES).
 bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.
@@ -727,10 +741,21 @@ extern const int kFp4ConfigCount;
 bool gemm_fp4_wa_takes(int cfg, int rows);
 // Whether the current device runs gemm_fp4_tma's kernels (CC 12.0, sm_120a; false in builds without sm_120).
 bool gemm_fp4_tma_supported();
+// The floats gemm_fp4_tma's split schedule keeps for N columns of configuration c at `rows` rows (Scratch::fp4_parts):
+// every chunk of every tile of c.bn weight rows, each consumer warp's accumulators as its lanes hold them (a tile
+// c.bn x 8 rows of each tile of 8 rows the kernel takes: one for 1..8 rows, two for 9..16), so c.chunks x tiles x
+// c.bn x 8 or 16; 0 where it keeps none (no TMA tile, whole tiles, rows outside 1..16, or more tiles x consumer warps
+// than the scratch's counters).  gen_gemm_tables.py's nvfp4_split_floats is the same rule (gen_gemm_tables_test).
+constexpr size_t gemm_fp4_tma_split_floats(int N, int rows, const Fp4Config& c) {
+  if (!c.bn || !c.split || N < 1 || rows < 1 || rows > 16) return 0;
+  const size_t tiles = (size_t(N) + size_t(c.bn) - 1) / size_t(c.bn);
+  return tiles * size_t(c.cw) <= kRoundCounts ? size_t(c.chunks) * tiles * size_t(c.bn) * (rows > 8 ? 16 : 8) : 0;
+}
 // 1..16 rows of NVFP4 weights on the wide-tile TMA kernel of configuration c (c.bn != 0, c.span 128; K % 256 == 0;
 // xh: the rows' bf16 high parts [rows][K], xh, Q and S 16-byte aligned): the bits k_gemm_skinny_fp4 gives with c's span
-// and chunks.  c.split: blocks share tiles' chunks through the launch's round_parts and round_count where they hold
-// the call, else each block whole tiles (the same bits).  False, launching nothing, where it cannot run.
+// and chunks.  c.split: persistent blocks share the tiles' chunks evenly through the launch's fp4_parts and
+// round_count where they hold the call (gemm_fp4_tma_split_floats), else each block whole tiles (the same bits).
+// False, launching nothing, where it cannot run.
 bool gemm_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
                   int ldy, int rows, bool accumulate, const Fp4Config& c, const Launch& L);
 // gemm_fp4_tma's kernel with gemm_fp4_glu's epilogue (W [2 I, K], out [rows][I]): each block's tile BN / 2 gates and

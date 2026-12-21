@@ -26,10 +26,16 @@
 // scale, and y (k_gemm_skinny_fp4's store, skinny_store: y + v * RS as one fma when it adds, __fmaf_rn there too).
 //
 // Persistent blocks (as many as are resident) walk units of (tile, chunk), tiles first.  whole: each block whole
-// tiles, its totals in registers.  split (Fp4Config::split, with the scratch's round_parts and round_count): each
-// block an even share of the units, a tile's chunks summed in registers where one block has them all, otherwise
-// left in round_parts and added in order by the warp whose chunks complete the tile's count (round_count, back to zero
-// for the next launch).  Neither changes a bit.
+// tiles, its totals in registers, so a GEMM of fewer tiles than SMs leaves SMs idle (Muse Glimmer's down projection,
+// 6656 columns: 104 tiles of 64 on an RTX 5090's 170 SMs) and its consumer warps are N / 16 whatever the tile.  split
+// (Fp4Config::split, with the scratch's fp4_parts and round_count): each block an even share of the units (1664 of
+// them there at 16 chunks: 9 or 10 a block, every SM busy), its run of a tile's chunks [c_a, c_b) handled as a whole
+// tile handles them where c_a == 0 (added in order from zero in registers: the tile's prefix), each other chunk's sums
+// left in its slot of fp4_parts (a warp's accumulators as its lanes hold them, 512 contiguous bytes a store), the
+// prefix's sum so far in the slot of its last chunk.  The warp whose chunks bring its tile's count to the chunks
+// (round_count: chunks added, and the prefix's end above kPrefixShift; back to zero for the next launch) adds the
+// tile up: the prefix's sum, then each later chunk's in order, as one block adds a whole tile's.  Neither schedule
+// changes a bit.
 //
 // GLU (gemm_fp4_tma_glu: an MLP's gate|up weights W [2 I, K], out [rows][I] = bf16(act(gate) up), whole tiles): tile
 // T's BN shared-memory rows are gates T BN / 2 .. + BN / 2 - 1 (rows 0 .. BN / 2 - 1, from one TMA box of BN / 2 rows)
@@ -65,12 +71,16 @@ struct alignas(64) TmaMap {
 };
 static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the driver's map");
 
+// split: a tile's warp's count (Params::count) holds the chunks added so far below kPrefixShift and the end of the
+// tile's prefix (the chunks one block adds from zero) above it.
+constexpr int kPrefixShift = 16, kChunkMask = (1 << kPrefixShift) - 1;
+
 struct Params {
   TmaMap q, s, x;     // codes [N][K/2], scales [N][K/16], the rows' high parts [rows][K] (bf16)
   const float* rs;    // [N]
   float* y;
-  float* parts;       // split: the chunks' sums of tiles blocks share, [chunks][rows][N]
-  int* count;         // split: chunks of a tile's warp in parts so far [tiles][CW], zero between launches
+  float4* parts;      // split: the chunk sums [chunks][tiles][CW][kTiles x NA][32 lanes] (gemm_fp4_tma_split_floats)
+  int* count;         // split: a tile's warp's count [tiles][CW] (kPrefixShift), zero between launches
   int ldy, N, K, rows, chunks, tiles, accumulate, whole;
   bf16* glu;          // GLU: out [rows][glu_I] (the instance's GLU set)
   int glu_I, glu_act, glu_exact;
@@ -217,12 +227,21 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
   // group g: rows g and g + 8 of it) against NA tiles of 8 rows (lane group g: row 8 a + g); lane t's K positions in
   // a span are the plain kernel's, 32 t .. 32 t + 31.
   const int g = lane >> 2, t = lane & 3, wrow0 = warp * kRowsAWarp;
+  // A lane's accumulators: a float4 for each MMA tile and tile of 8 rows (its D elements 0..3).  split: chunk c's of
+  // tile `tile` in their slot (part), vector v of every lane 512 contiguous bytes; the tile's warp adds kBatch slots
+  // at once (32 floats a lane in flight).
+  constexpr int kVecs = kTiles * NA, kBatch = kVecs >= 8 ? 1 : 8 / kVecs;
+  auto part = [&](int c, int tile) {
+    return p.parts + ((size_t(c) * p.tiles + tile) * CW + warp) * size_t(32 * kVecs) + lane;
+  };
   float acc[kTiles][NA][4], tot[kTiles][NA][4];
   int stage = 0;
   for (int u = u_lo; u < u_hi;) {
     const int tile = u / CH, c_a = u - tile * CH, c_b = min(CH, c_a + (u_hi - u));
     const int sp_a = c_a * spans / CH, sp_b = c_b * spans / CH;
-    const bool direct = GLU || (c_a == 0 && c_b == CH);  // the block has all the tile's chunks (GLU: whole tiles)
+    // prefix: the block has the tile's first chunk, so it adds its chunks in order from zero in registers, as a whole
+    // tile's are (GLU: whole tiles); whole: it has them all, its sums go onto y.
+    const bool prefix = GLU || c_a == 0, whole = GLU || (prefix && c_b == CH);
     const int col0 = tile * BN + wrow0;  // the warp's first output column
 #pragma unroll
     for (int i = 0; i < kTiles; ++i)
@@ -230,22 +249,22 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
       for (int a = 0; a < NA; ++a)
 #pragma unroll
         for (int e = 0; e < 4; ++e) acc[i][a][e] = tot[i][a][e] = 0.f;
-    // A chunk's sums: onto the tile's totals (direct) or into parts.
+    // A chunk's sums: onto the tile's totals (prefix) or into the chunk's slot.
     auto fold = [&](int c) {
 #pragma unroll
       for (int i = 0; i < kTiles; ++i)
 #pragma unroll
-        for (int a = 0; a < NA; ++a)
+        for (int a = 0; a < NA; ++a) {
+          if (prefix) {
 #pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            if (GLU || direct) {
-              tot[i][a][e] += acc[i][a][e];
-            } else {
-              const int r = 8 * a + 2 * t + (e & 1), col = col0 + 16 * i + g + 8 * (e >> 1);
-              if (r < p.rows && col < p.N) p.parts[(size_t(c) * p.rows + r) * p.N + col] = acc[i][a][e];
-            }
-            acc[i][a][e] = 0.f;
+            for (int e = 0; e < 4; ++e) tot[i][a][e] += acc[i][a][e];
+          } else {
+            __stcg(part(c, tile) + 32 * (i * NA + a),
+                   make_float4(acc[i][a][0], acc[i][a][1], acc[i][a][2], acc[i][a][3]));
           }
+#pragma unroll
+          for (int e = 0; e < 4; ++e) acc[i][a][e] = 0.f;
+        }
     };
     int chunk = c_a, cend = (c_a + 1) * spans / CH;
     for (int sp0 = sp_a / kSpansAStage * kSpansAStage; sp0 < sp_b; sp0 += kSpansAStage, ++stage) {
@@ -316,7 +335,23 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
       ++chunk;
     }
     // Tile i's D element e: row 8 a + 2 t + (e & 1), weight row 16 i + g + 8 (e >> 1) of the warp's (GLU: e < 2 gate
-    // j = tile kHalf + wrow0 / 2 + 8 i + g, e + 2 its up).
+    // j = tile kHalf + wrow0 / 2 + 8 i + g, e + 2 its up).  The totals onto y: the row scale as one product, fused into
+    // the add onto y (skinny_store's).
+    auto store_y = [&] {
+#pragma unroll
+      for (int i = 0; i < kTiles; ++i)
+#pragma unroll
+        for (int a = 0; a < NA; ++a)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int r = 8 * a + 2 * t + (e & 1), col = col0 + 16 * i + g + 8 * (e >> 1);
+            if (r < p.rows && col < p.N) {
+              float* dst = p.y + size_t(r) * p.ldy + col;
+              const float v = tot[i][a][e], k = p.rs[col];
+              *dst = p.accumulate ? __fmaf_rn(v, k, *dst) : __fmul_rn(v, k);
+            }
+          }
+    };
     if constexpr (GLU) {
 #pragma unroll
       for (int i = 0; i < kTiles; ++i) {
@@ -332,50 +367,65 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
             }
           }
       }
-    } else if (direct) {
-#pragma unroll
-      for (int i = 0; i < kTiles; ++i)
-#pragma unroll
-        for (int a = 0; a < NA; ++a)
-#pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            const int r = 8 * a + 2 * t + (e & 1), col = col0 + 16 * i + g + 8 * (e >> 1);
-            if (r < p.rows && col < p.N) {
-              float* dst = p.y + size_t(r) * p.ldy + col;
-              const float v = tot[i][a][e], k = p.rs[col];
-              *dst = p.accumulate ? __fmaf_rn(v, k, *dst) : __fmul_rn(v, k);
-            }
-          }
+    } else if (whole) {
+      store_y();
     } else {
-      // The warp whose chunks bring the tile's count to CH adds every chunk's sums in order (its kTiles tiles: one
-      // count a warp, as their chunks are always the same).
-      __threadfence();
-      __syncwarp();
-      int last = 0;
-      if (lane == 0) {
-        int* cnt = p.count + tile * CW + warp;
-        const int n = c_b - c_a;
-        last = atomicAdd(cnt, n) + n == CH;
-        if (last) *cnt = 0;
-      }
-      last = __shfl_sync(0xffffffffu, last, 0);
-      if (last) {
-        __threadfence();
+      // A prefix leaves its sum so far in its last chunk's slot.  The warp whose chunks bring the tile's count to CH
+      // (its kTiles tiles: one count a warp, as their chunks are always the same) adds the tile up from there.
+      if (prefix) {
 #pragma unroll
         for (int i = 0; i < kTiles; ++i)
 #pragma unroll
           for (int a = 0; a < NA; ++a)
+            __stcg(part(c_b - 1, tile) + 32 * (i * NA + a),
+                   make_float4(tot[i][a][0], tot[i][a][1], tot[i][a][2], tot[i][a][3]));
+      }
+      __threadfence();
+      __syncwarp();
+      int from = 0;  // the warp adds the tile up: the prefix's end, the first chunk after it (at least 1)
+      if (lane == 0) {
+        int* cnt = p.count + tile * CW + warp;
+        const int add = (c_b - c_a) + (prefix ? c_b << kPrefixShift : 0);
+        const int now = atomicAdd(cnt, add) + add;
+        if ((now & kChunkMask) == CH) {
+          from = now >> kPrefixShift;
+          *cnt = 0;
+        }
+      }
+      from = __shfl_sync(0xffffffffu, from, 0);
+      if (from) {
+        __threadfence();
+        // The prefix's sum (this block's own where it is the prefix), then each later chunk's in order: the additions
+        // one block makes over a whole tile.
+        if (!prefix) {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-              const int r = 8 * a + 2 * t + (e & 1), col = col0 + 16 * i + g + 8 * (e >> 1);
-              if (r < p.rows && col < p.N) {
-                float v = 0.f;
-                for (int c = 0; c < CH; ++c) v += __ldcg(p.parts + (size_t(c) * p.rows + r) * p.N + col);
-                float* dst = p.y + size_t(r) * p.ldy + col;
-                const float k = p.rs[col];
-                *dst = p.accumulate ? __fmaf_rn(v, k, *dst) : __fmul_rn(v, k);
-              }
+          for (int i = 0; i < kTiles; ++i)
+#pragma unroll
+            for (int a = 0; a < NA; ++a) {
+              const float4 v = __ldcg(part(from - 1, tile) + 32 * (i * NA + a));
+              tot[i][a][0] = v.x, tot[i][a][1] = v.y, tot[i][a][2] = v.z, tot[i][a][3] = v.w;
             }
+        }
+        for (int c = from; c < CH; c += kBatch) {
+          float4 v[kBatch][kVecs];
+#pragma unroll
+          for (int b = 0; b < kBatch; ++b)
+#pragma unroll
+            for (int x = 0; x < kVecs; ++x)
+              if (c + b < CH) v[b][x] = __ldcg(part(c + b, tile) + 32 * x);
+#pragma unroll
+          for (int b = 0; b < kBatch; ++b)
+            if (c + b < CH) {
+#pragma unroll
+              for (int i = 0; i < kTiles; ++i)
+#pragma unroll
+                for (int a = 0; a < NA; ++a) {
+                  const float4 w = v[b][i * NA + a];
+                  tot[i][a][0] += w.x, tot[i][a][1] += w.y, tot[i][a][2] += w.z, tot[i][a][3] += w.w;
+                }
+            }
+        }
+        store_y();
       }
     }
     u += c_b - c_a;
@@ -454,11 +504,14 @@ bool launch_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const fl
     p.glu = glu, p.glu_I = N / 2, p.glu_act = act, p.glu_exact = int(exact);
     split = false;  // whole tiles: the split schedule's bits, a tile's gates and ups in one block's registers
   }
+  // split where the launch's scratch holds the partial sums and the tiles' counters (gemm_fp4_tma_split_floats).
   const Scratch* sc = L.scratch;
-  split = split && sc && sc->round_parts && sc->round_count &&
-          size_t(chunks) * rows * N <= sc->round_parts_cap && size_t(p.tiles) * CW <= sc->round_count_cap;
+  const Fp4Config shape{kSpan, chunks, 0, 0, 0, BN, CW, STAGES, 1, 0};
+  const size_t parts = split ? gemm_fp4_tma_split_floats(N, rows, shape) : 0;
+  split = parts && sc && sc->fp4_parts && sc->round_count && parts <= sc->fp4_parts_cap &&
+          size_t(p.tiles) * CW <= sc->round_count_cap;
   p.whole = !split;
-  if (split) p.parts = sc->round_parts, p.count = sc->round_count;
+  if (split) p.parts = reinterpret_cast<float4*>(sc->fp4_parts), p.count = sc->round_count;
   const long long units = split ? (long long)p.tiles * chunks : p.tiles;
   const int grid = int(std::min<long long>(units, resident_ctas<BN, CW, STAGES, NA, GLU>()));
   launch_dependent_smem(kKernel<BN, CW, STAGES, NA, GLU>, dim3(grid), dim3(32 * (CW + 1)),

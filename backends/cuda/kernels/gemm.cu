@@ -260,6 +260,9 @@ bool gemm_skinny_l1(int tuning, int N, int K, int rows, bool listed) {
 size_t gemm_tuning_nvfp4_planes_at(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;
 }
+size_t gemm_tuning_nvfp4_split_floats(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kNvfp4SplitFloats[tuning]) : 0;
+}
 
 bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, uint64_t* free_bytes) {
   if (top_k < 1 || n_experts < 1) return false;

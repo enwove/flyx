@@ -145,7 +145,11 @@ An NVFP4 configuration may name the wide-tile TMA kernel (``bn``, ``cw``,
 ``stages`` and ``split``, FP4_TMA; a rule names it with the same keys): it runs
 where the GPU (sm_120a) and the call allow it, and the plain kernel of the
 configuration's ``nt``, ``warps`` and ``unroll`` elsewhere, both with the bits
-of its span and chunks.
+of its span and chunks.  ``split = 1`` shares each tile's chunks among the
+persistent blocks (every SM busy where the tiles are fewer than the SMs) through
+partial sums a round set holds only where its GPU's table names such a shape
+rule (kNvfp4SplitFloats: the most any of them keeps), so a family rule names
+none, and a split rule takes at most ROUND_COUNTS tiles x consumer warps.
 
 An NVFP4 configuration may name the weights-as-A kernel (``wa = 1``, an even
 ``nt`` and no TMA keys; a rule names it the same way): for 1..8 rows, on code
@@ -228,7 +232,8 @@ FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll", "bn", "cw", "stages", "sp
 # An NVFP4 configuration's wide-tile TMA kernel (gemm_decode_nvfp4_tma.cu, sm_120a): weight rows a block (bn, 0: none),
 # consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; bn / cw weight rows
 # a consumer warp (1, 2 or 4 MMA tiles of 16 that share its reads of the rows; the same bits); split 1: blocks share
-# tiles' chunks through the round scratch.  Left out: none (the plain kernel).  The plain kernel's nt, warps and
+# tiles' chunks through the scratch's fp4_parts, which a round set holds where its GPU's table names such a rule
+# (nvfp4_split_floats); a family rule names none.  Left out: none (the plain kernel).  The plain kernel's nt, warps and
 # unroll serve where the TMA kernel cannot run (other GPUs, K % 256 != 0): the same bits either way.
 # wa 1: the weights-as-A kernel (k_gemm_skinny_fp4_wa, gemm_decode.cu) for 1..8 rows on sm_120 code, the same nt
 # (even: pairs of 8-row tiles make its A tiles of 16 weight rows), warps and unroll; left out: 0, none.
@@ -237,6 +242,8 @@ FP4_DEFAULTS = {"bn": 0, "cw": 0, "stages": 0, "split": 0, "wa": 0}
 # unsigned long long), whose TMA tiles over three K partitions outgrew 32.
 REACH_BITS = {"fp4": 64}
 FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4), (128, 4, 3), (256, 8, 2), (256, 4, 2)}
+# The counters every scratch holds for split launches, one a tile's consumer warp (kernels.cuh: kRoundCounts).
+ROUND_COUNTS = 4608
 BLOCKS_KEYS = ("nt", "nw", "kw")
 Q8_KEYS = ("bn", "qk", "bm")
 ROUND_KEYS = ("rows", "columns", "ahead", "warps", "staged", "parts")
@@ -439,14 +446,48 @@ def mt_rules(rules, where, c: Compiled, family: str):
 
 
 def nvfp4_rules(d, where, c: Compiled):
-    """The configuration of NVFP4 shapes no table lists: (K % 128 == 0, otherwise), one each, so one partition."""
+    """The configuration of NVFP4 shapes no table lists: (K % 128 == 0, otherwise), one each, so one partition.  No
+    split: the partial sums a round set holds are sized by the shapes its table lists (nvfp4_split_floats)."""
     out = []
     for name, k_mult in (("nvfp4_k128", 128), ("nvfp4_k64", 64)):
         k = fp4_key(d[name])
         if k not in c.fp4 or k_mult % k[0]:
             raise SystemExit(f"{where}: {name} is a compiled configuration whose span divides {k_mult}: {d[name]}")
+        if k[8]:
+            raise SystemExit(f"{where}: {name} names no split configuration (a shape no table lists has no partial "
+                             f"sums sized for it, kNvfp4SplitFloats): {d[name]}")
         out.append(c.fp4.index(k))
     return tuple(out)
+
+
+def nvfp4_split_floats(n, hi, cfg):
+    """The floats an NVFP4 rule's configuration keeps for its partial sums at n columns and up to hi rows: the
+    TMA kernel's split schedule, every chunk of every tile of bn weight rows, a consumer warp's accumulators as its
+    lanes hold them, a tile of 8 rows (1..8 rows) or two (9..16); 0 without one (kernels.cuh:
+    gemm_fp4_tma_split_floats, the same rule)."""
+    chunks, bn, cw, split = cfg[1], cfg[5], cfg[6], cfg[8]
+    tiles = -(-n // bn) if bn else 0
+    if not split or not bn or tiles * cw > ROUND_COUNTS:
+        return 0
+    return chunks * tiles * bn * (16 if hi > 8 else 8)
+
+
+def split_floats_by_sku(skus, rules, c: Compiled):
+    """Each table's ScratchRoom::fp4_parts (kNvfp4SplitFloats): the most floats an NVFP4 shape rule it runs keeps
+    (nvfp4_split_floats; a shape whose K the TMA kernel does not take, K % 256, none), the rules of a shape as
+    shape_rule finds them, its own, else those of the nearest table it inherits that lists the shape."""
+    out = []
+    for sid in range(len(skus)):
+        listed, most, s = set(), 0, sid
+        while s >= 0:
+            own = [r for r in rules if r[0] == s and r[1] == 1 and (r[2], r[3]) not in listed]
+            for _, _, n, k, _, hi, cfg, _ in own:
+                if k % 256 == 0:
+                    most = max(most, nvfp4_split_floats(n, hi, c.fp4[cfg]))
+            listed |= {(r[2], r[3]) for r in own}
+            s = skus[s][2]
+        out.append(most)
+    return out
 
 
 def blocks_rules(rules, where, c: Compiled):
@@ -782,6 +823,10 @@ def shape_rules(path, t, sid, c: Compiled):
                 parts.add(k[:2])
                 if g["k"] % k[0]:
                     raise SystemExit(f"{path}: span {k[0]} does not divide K={g['k']}")
+                if k[8] and -(-g["n"] // k[5]) * k[6] > ROUND_COUNTS:
+                    raise SystemExit(f"{where} rows {r['rows']}: a split configuration takes at most {ROUND_COUNTS} "
+                                     f"tiles x consumer warps (the scratch's counters, kRoundCounts), else it would "
+                                     f"run whole tiles: {r}")
             if cfg < 0:
                 raise SystemExit(f"{path}: {g['format']} {g['n']}x{g['k']} rows {r['rows']}: configuration "
                                  f"{ {k: r[k] for k in (FP4_KEYS if fmt == 1 else BF16_KEYS) if k in r} } is not in candidates")
@@ -1238,7 +1283,8 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
 
 def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
          expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts,
-         blocks_decode_once=(), prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=()) -> str:
+         blocks_decode_once=(), prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=(),
+         split_floats=()) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku); built: the
     compute capabilities the build compiles device code for (parse_built_archs; None: unknown)."""
     out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
@@ -1285,6 +1331,11 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("};")
     rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
     out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
+    out.append("// The floats of an NVFP4 round set's partial sums (ScratchRoom::fp4_parts, the TMA GEMM's split "
+               "schedule): the most a shape rule the table runs keeps (0: none names a split configuration).")
+    floats = list(split_floats) or [0] * max(1, len(skus))
+    out.append("inline constexpr unsigned long long kNvfp4SplitFloats[] = {"
+               + ", ".join(f"{v}ull" for v in floats) + "};")
     out.append("// The guessed experts a round asks L2 for before a sparse MoE, a one-row round and a round of more rows "
                "(0: the options' defaults); the blocks a launch's weights are asked of L2 from ahead of it (0: none are); "
                "the rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the least "
@@ -1676,7 +1727,7 @@ def main(argv=None) -> int:
     text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill,
                 attention_rows, flash_gqa_split, gdn, sku_counts=sku_counts,
                 blocks_decode_once=blocks_decode_once, prefill_shapes=prefill_shapes, gdn_round=gdn_round,
-                built=built, w4a4_tma=w4a4_tma, i8_row=i8_row)
+                built=built, w4a4_tma=w4a4_tma, i8_row=i8_row, split_floats=split_floats_by_sku(skus, rules, c))
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:
