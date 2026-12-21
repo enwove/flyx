@@ -1109,7 +1109,6 @@ python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt --parts 6 --label p
 | `flyx bench` | End-to-end decode speed + tokens/round + GPU clocks/power/throttling (`flyx bench MODEL -n 128 --json`). |
 | `bench/prompts/make_coding_prompt.py` | Deterministic `1K–256K` long-context coding and 4-needle NIAH prompt generator from tracked repository sources. |
 | `bench/ab/ab.sh` | Interleaved A/B comparison across builds or env vars: `bench/ab/ab.sh decode\|prefill MODEL A B`. |
-| `bench/drafters_27b.sh` + `bench/drafters_table.py` | Multi-workload drafter comparison across `code`, `cache`, `list` and `reason` prompts. |
 | `bench/tiers/run_tiers.sh` + `bench/tiers/tiers_table.py` | One model's quantization tiers against its drafters on `code`, `cache`, `list` and `reason` prompts: decode speed, size, peak VRAM, KL against the unquantized model, every drafted text checked against plain decoding; the context each gets on every graphics card and RAM size, two tiers to offer per card, those packed with their drafters (`flyx pack`) and checked on a real card, and the repository's `flyx-tiers.json`. The steps are [`bench/tiers/README.md`](../bench/tiers/README.md), a model's configuration is in `bench/tiers/models/`. |
 | `bench/prompts/` | Fixed prefill prompt fixtures (`p512.txt`, `long.txt`, `prompt_6k.txt`) and long chat prompts. |
 | `bench/replay/agent_replay.py` | Multi-turn tool-using OpenAI replay measuring recomputed prompt tokens and TTFT p50/p95. |

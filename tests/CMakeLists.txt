@@ -1054,7 +1054,6 @@ flyx_add_py_test(record_proxy ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/record_pr
 flyx_add_py_test(trace_replay ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/trace_replay_test.py TIMEOUT 120)
 flyx_add_py_test(fetch_prompts ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/fetch_prompts_test.py TIMEOUT 30)
 if(UNIX)
-  flyx_add_py_test(drafter_captures ${CMAKE_CURRENT_SOURCE_DIR}/bench/drafter_captures.py)
   flyx_add_py_test(external_comparisons ${CMAKE_CURRENT_SOURCE_DIR}/bench/external_comparisons.py)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

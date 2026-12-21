@@ -7,7 +7,10 @@ import subprocess
 import sys
 import tempfile
 
-from drafter_captures import stub
+
+def stub(path, body):
+    path.write_text("#!/bin/bash\n" + body)
+    path.chmod(0o755)
 
 
 def invoke(script, env, *args, status=0):
