@@ -1206,15 +1206,15 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
       }
     } else if constexpr (NV) {
       constexpr int CH = HD / 32 + 1;  // HD/32 code chunks (16 B each) + 1 aligned 16-B block-scale chunk
-      const size_t pr = KvRef::nvfp4_row(nkv, HD);
-      const size_t code_off = size_t(kvh) * (HD / 2);
-      const size_t scale_chunk_off = (size_t(nkv) * (HD / 2) + size_t(kvh) * (HD / 16)) & ~size_t(15);
+      const int pr = KvRef::nvfp4_row(nkv, HD);
+      const int code_off = kvh * (HD / 2);
+      const int scale_chunk_off = (nkv * (HD / 2) + kvh * (HD / 16)) & ~15;
+#pragma unroll 1
       for (int i = tid; i < 2 * KT * CH; i += 32 * HB) {
         const int v = i / (KT * CH), r = (i / CH) % KT, ch = i % CH, pos = k0 + r;
         const bool ok = History || pos < kwin;
-        const uint8_t* row_base =
-            static_cast<const uint8_t*>(v ? kv.v : kv.k) + size_t(ok ? pos : win.k_lo) * pr;
-        const uint8_t* src = row_base + (ch < HD / 32 ? code_off + size_t(ch) * 16 : scale_chunk_off);
+        const uint8_t* row_base = static_cast<const uint8_t*>(v ? kv.v : kv.k) + size_t(ok ? pos : win.k_lo) * size_t(pr);
+        const uint8_t* src = row_base + size_t(ch < HD / 32 ? code_off + 16 * ch : scale_chunk_off);
         uint8_t* dst = &Rb[buf][v][r][16 * ch];
         if constexpr (History) cp_async16(dst, src);
         else cp_async16(dst, src, ok);
@@ -1352,16 +1352,17 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
         }
       } else if constexpr (NV) {
         static_assert(ST == 2, "two key groups a tile");
+        const uint8_t* rb0 = &Rb[buf][0][g][0];
+        const int s_base = HD / 2 + nv_scale_in_chunk + (t >> 1);
 #pragma unroll
         for (int c = 0; c < HD / 32; ++c) {
 #pragma unroll
           for (int j = 0; j < ST; ++j) {
-            const int key = j * 8 + g;
-            const uint32_t w = *reinterpret_cast<const uint32_t*>(&Rb[buf][0][key][16 * c + 4 * t]);
-            const uint8_t sb = Rb[buf][0][key][HD / 2 + nv_scale_in_chunk + 2 * c + (t >> 1)];
+            const uint8_t* rj = rb0 + j * 8 * RS;
+            const uint32_t w = *reinterpret_cast<const uint32_t*>(rj + 16 * c + 4 * t);
+            const __half2 sv2 = e4m3_to_f16x2(rj[s_base + 2 * c]);
             uint32_t kh[4];
             e2m1x8_to_f16x8(w, kh);
-            const __half2 sv2 = e4m3_to_f16x2(sb);
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
               const __half2 prod = __hmul2(*reinterpret_cast<const __half2*>(&kh[u]), sv2);

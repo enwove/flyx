@@ -261,8 +261,9 @@ __device__ __forceinline__ float e4m3_to_float(uint8_t c) {
 // Broadcast one finite E4M3 byte to packed binary16x2 (exact for all 254 finite codes).
 __device__ __forceinline__ __half2 e4m3_to_f16x2(uint8_t c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  const __half_raw h = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(c), __NV_E4M3);
-  return __half2half2(__half(h));
+  const __half2_raw h2 =
+      __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(uint16_t(c) * 0x0101u), __NV_E4M3);
+  return __half2(h2);
 #else
   const uint16_t raw = uint16_t(((c & 0x80u) << 8) | ((c & 0x7fu) << 7));
   const __half h = __hmul(__ushort_as_half(raw), __ushort_as_half(0x5c00u));
@@ -296,22 +297,18 @@ __device__ __forceinline__ float e2m1_to_float(uint8_t c) {
 }
 
 // Eight E2M1 codes (nibble i = value i, low nibble first) -> four packed binary16x2 words (exact, branchless).
-// High bytes for magnitudes 0..7 are 00 38 3C 3E 40 42 44 46; low bytes are all zero; bit 3 moves to bit 15.
+// High bytes for magnitudes 0..7 are 00 38 3C 3E 40 42 44 46; low bytes are all zero; bit 3 moves to bit 7 of each high byte.
 __device__ __forceinline__ void e2m1x8_to_f16x8(uint32_t w, uint32_t out[4]) {
   constexpr uint32_t kHi0 = 0x3E3C3800u, kHi1 = 0x46444240u;
   const uint32_t m = w & 0x77777777u;  // 3-bit selectors (bit 3 of a prmt selector would sign-extend)
-  const uint32_t hb0 = __byte_perm(kHi0, kHi1, m & 0xFFFFu);
-  const uint32_t hb1 = __byte_perm(kHi0, kHi1, m >> 16);
+  const uint32_t E = (w << 4) & 0x80808080u;  // byte b bit 7: sign of value 2b
+  const uint32_t O = w & 0x80808080u;         // byte b bit 7: sign of value 2b + 1
+  const uint32_t hb0 = __byte_perm(kHi0, kHi1, m & 0xFFFFu) | __byte_perm(E, O, 0x5140u);
+  const uint32_t hb1 = __byte_perm(kHi0, kHi1, m >> 16) | __byte_perm(E, O, 0x7362u);
   out[0] = __byte_perm(0u, hb0, 0x5040u);
   out[1] = __byte_perm(0u, hb0, 0x7060u);
   out[2] = __byte_perm(0u, hb1, 0x5040u);
   out[3] = __byte_perm(0u, hb1, 0x7060u);
-  const uint32_t E = (w << 4) & 0x80808080u;  // byte b bit 7: sign of value 2b
-  const uint32_t O = w & 0x80808080u;         // byte b bit 7: sign of value 2b + 1
-  out[0] |= __byte_perm(E, O, 0x4000u) & 0x80008000u;
-  out[1] |= __byte_perm(E, O, 0x5010u) & 0x80008000u;
-  out[2] |= __byte_perm(E, O, 0x6020u) & 0x80008000u;
-  out[3] |= __byte_perm(E, O, 0x7030u) & 0x80008000u;
 }
 
 // Eight E2M1 codes (nibble i = value i) -> eight floats (exact through binary16).
