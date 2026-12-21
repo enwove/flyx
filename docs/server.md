@@ -229,7 +229,7 @@ use `expert_hybrid=0` to keep computation on the GPU, `expert_hybrid_threads` to
 | `graphs` | `0` \| `1` | `1` | Capture and replay decode rounds as CUDA graphs (each session's memory budget includes room for its graphs; `0`: none counted). |
 | `fusion` | `0` \| `1` | `1` | Enable fused region overrides (`0` = generic ops only). |
 | `sampled_last` | `0` \| `1` | `1` | A prefill pass that samples runs the blocks only the head reads (Gemma 4 E2B's and E4B's layers on another's K/V) on its last 17 rows alone (`0`: on every row; the same bits). |
-| `gdn_round` | `0` \| `1` | `1` | Fused 1-kernel GDN round path for ≤ 8 rows (fewer where the GPU's tuning table sets `round_max_rows`). |
+| `gdn_round` | `0` \| `1` | `1` | Fused 1-kernel GDN round path for ≤ 8 rows (fewer where the GPU's tuning table sets `round_max_rows`); a gated delta product's (NemoChonk) for ≤ 4 rows (`0`: the separate kernels, the same bits). |
 | `gdn_round_cluster` | `0` \| `1` | `1` | That one kernel as a cluster of blocks a head on sm_90 and later (`0`: one CTA a head, what GPUs before sm_90 run; the same bits). |
 | `stacks` | `0` \| `1` | `1` | Combine adjacent mixed-type projection runs in one round launch (rounds of 1 or 2 rows). |
 | `round_glu` | `0` \| `1` | `1` | Fuse the GLU, act(gate) up (SwiGLU, or Gemma 4's GELU), into the dp4a gate\|up GEMM on GGUF rounds and into the NVFP4 gate\|up GEMM of 1..16 rows (NVFP4 weights on both sides; the same bits either way). |

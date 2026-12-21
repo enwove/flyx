@@ -219,9 +219,9 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         cur->gdn_updates = std::max(g.updates, 1);
         cur->dense_weight_bytes += w;
         cur->dense_flops_per_row += 2.0 * double(g.hidden) * (c + 2.0 * double(g.nv * g.dv));
-        // the fused round takes one update with the norm before the gate and one norm weight for every head; any other
-        // block (a gated delta product, gate_first, out_norm_heads) launches its convolution, gates, recurrence and
-        // gated norm apart
+        // The fused round takes one update a token, the norm before the gate and one norm weight for every head. Any
+        // other block is counted with its convolution, gates, recurrence and gated norm launched apart, as a gated
+        // delta product's rounds of more than a few rows are; its smaller rounds launch fewer.
         const bool split_round = cur->gdn_updates > 1 || g.gate_first || g.out_norm_heads;
         cur->dense_launches += split_round ? 7 : 4;
         break;

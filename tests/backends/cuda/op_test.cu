@@ -386,6 +386,7 @@ void run_shard_hybrid() { test_hybrid_gate_up(); }
 void run_shard_nemochonk() {
   test_hc_read_write();
   test_gdp_recur();
+  test_gdp_round();
   test_gdp_tree_fold();
   test_gdp_gated_norm();
   test_gdp_prefill();

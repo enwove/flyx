@@ -568,6 +568,7 @@ void test_prefill_shapes();  // op_test_prefill_shapes.cu
 void test_hc_read_write();
 // ---- ABI 142: GDP (op_test_nemochonk_gdp.cu) ----
 void test_gdp_recur();
+void test_gdp_round();
 void test_gdp_tree_fold();
 void test_gdp_gated_norm();
 void test_gdp_prefill();

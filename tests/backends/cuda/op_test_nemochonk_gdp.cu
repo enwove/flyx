@@ -1,6 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// NemoChonk's gated delta product (ABI 142 GDN updates) against ops/gdn/ref.h: its rounds, trees and folds, its gated
-// norm, and its prefill on gdn_chunk's pseudo-rows.
+// NemoChonk's gated delta product (ABI 142 GDN updates) against ops/gdn/ref.h: its rounds (by the separate kernels and
+// by gdn_round's one), trees and folds, its gated norm, and its prefill on gdn_chunk's pseudo-rows.
+#include <cmath>
+
+#include "backends/cuda/kernels/common/launch.h"
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
@@ -132,6 +135,15 @@ DevParams* params_of(const DevParams& p) {
   return d;
 }
 
+// The bytes of n values at p on the device.
+template <class V>
+std::vector<unsigned char> raw_bytes(const V* p, size_t n) {
+  CK(cudaDeviceSynchronize());
+  std::vector<unsigned char> b(n * sizeof(V));
+  CK(cudaMemcpy(b.data(), p, b.size(), cudaMemcpyDeviceToHost));
+  return b;
+}
+
 std::string dims_tag(const GdnDims& d) {
   char b[160];
   std::snprintf(b, sizeof b, "nk %d, nv %d, dk %d, dv %d, ck %d, u %d, floor %g", d.nk, d.nv, d.dk, d.dv, d.ck,
@@ -246,6 +258,130 @@ void gdp_recur_case(GdnDims d, int rows, bool steep, double tol) {
     free_dev(g2);
   }
   for (void* p : std::initializer_list<void*>{P, dout, rdev}) CK(cudaFree(p));
+  free_dev(g);
+}
+
+// A round in one kernel (gdn_round at u = 3): its outputs, the gated norm's rows, against float64, and the bits of
+// gdn_conv, gdn_prep, gdn_recur and gdp_gated_norm; the replay set theirs and the state alone; its output staged for
+// the next GEMM as gdp_gated_norm_split stages it, `also` beside it, a batch's slice of the staged rows; the next
+// window and state of plain decoding; after a stopped round nothing but outputs.
+void gdp_round_case(GdnDims d, int rows, bool steep, double tol) {
+  const std::string tag = " (" + dims_tag(d) + ", " + std::to_string(rows) + " rows" + (steep ? ", A -2550" : "") +
+                          (d.gate_first ? ", gate first" : ", gate after") +
+                          (d.norm_per_head ? ", a weight a head" : ", one weight") +
+                          (d.sigmoid_output ? ", sigmoid" : ", silu") + ")";
+  std::printf("gated delta product, a round in one kernel%s\n", tag.c_str());
+  seed("gdp round", d.nk, d.nv, d.dv, int(-d.g_min), rows, int(steep), d.gate_first, d.norm_per_head,
+       d.sigmoid_output);
+  const GdpLayer L = gdp_layer(d, rows, steep);
+  const int vd = L.vd, u = d.updates, ld = L.ld;
+  const size_t n = size_t(rows) * vd;
+  Vec w = randv(size_t(vd), 0.3);
+  for (double& x : w) x = double(float(x + 1.0));
+  Vec S = L.S0, win = L.W0, o(n), want(n);
+  for (int r = 0; r < rows; ++r) {
+    const double* row = &L.proj[size_t(r) * ld];
+    gdp_ref_row(L, row, S, win, &o[size_t(r) * vd]);
+    for (int h = 0; h < d.nv; ++h)
+      ops::gdn_out_norm(&o[size_t(r) * vd + size_t(h) * d.dv], row + L.C + size_t(h) * d.dv,
+                        &w[d.norm_per_head ? size_t(h) * d.dv : 0], d.dv, 1e-6, d.gate_first != 0,
+                        d.sigmoid_output != 0, &want[size_t(r) * vd + size_t(h) * d.dv]);
+  }
+  GdpDev g = gdp_dev(L, rows, 1);
+  float *dw = up(w), *dout = dev<float>(n), *dy = dev<float>(n), *dy1 = dev<float>(n);
+  DevParams* P = params(0, 1);
+  const float *b = g.proj + L.C + vd, *a = b + u * d.nv;
+  auto poison = [](float* p, size_t values) { CK(cudaMemset(p, 0xff, values * sizeof(float))); };
+  float* replay = g.bf.base + g.bf.slot_stride;  // round 1's slot
+  auto round = [&](float* W, float* St, int next, const DevParams* Pr, int m, float* y, bool q8 = false, int total = 0,
+                   int at = 0, float* also = nullptr) {
+    return gdn_round(g.proj, ld, g.convw, W, g.ws, St, g.ss, next, g.alog, g.dtb, dw, 1e-6f, g.bf, Pr, m, y, TL, q8,
+                     total, at, also);
+  };
+  // the separate kernels
+  poison(replay, g.bf.floats());
+  gdp_pass(L, g, g.proj, rows, kSlotCur, -1, g.bf, kSlotCur, P, dout);
+  gdp_gated_norm(dout, vd, g.proj + L.C, ld, dw, 1e-6f, dy, rows, d, 0);
+  const Vec apart = down(dy, n), S0 = down(g.S, 4 * g.ss), W0 = down(g.W, 4 * g.ws);
+  // replay sets as bits: what no kernel writes stays the poison's NaN
+  const std::vector<unsigned char> replay_apart = raw_bytes(replay, g.bf.floats());
+  poison(replay, g.bf.floats());
+  const bool took = round(g.W, g.S, -1, P, rows, dy1);
+  check(took, "one kernel takes the round" + tag);
+  if (took) {
+    const Vec got = down(dy1, n);
+    expect("one kernel" + tag, got, want, tol);
+    expect("one kernel: the separate kernels' output bits", got, apart, 0);
+    check(raw_bytes(replay, g.bf.floats()) == replay_apart, "one kernel: the separate kernels' replay set");
+    expect("one kernel: the state alone", down(g.S, 4 * g.ss), S0, 0);
+    expect("one kernel: the window alone", down(g.W, 4 * g.ws), W0, 0);
+    // staged for the next GEMM: the rows gdp_gated_norm_split leaves (8 bits: its rows; bf16 parts: a GEMM's bits)
+    const int N = 64, off = 2, total = rows + off;
+    Vec wv = randv(size_t(N) * vd, 1.0 / std::sqrt(vd));
+    round_bf16(wv);
+    bf16* bw = up_bf16(wv);
+    float *g1 = dev<float>(size_t(rows) * N), *g2 = dev<float>(size_t(rows) * N);
+    float* dalso = dev<float>(size_t(total) * vd);
+    gdp_gated_norm_split(dout, vd, g.proj + L.C, ld, dw, 1e-6f, rows, d, TL);
+    gemm_presplit(bw, N, vd, g1, N, rows, false, TL);
+    poison(dalso, size_t(total) * vd);
+    round(g.W, g.S, -1, P, rows, nullptr, false, 0, 0, dalso);
+    gemm_presplit(bw, N, vd, g2, N, rows, false, TL);
+    expect("one kernel into the split, a bf16 GEMM: the bits on its rows", down(g2, size_t(rows) * N),
+           down(g1, size_t(rows) * N), 0);
+    expect("one kernel into the split: also the output's bits", down(dalso, n), apart, 0);
+    if (d.dv % 32 == 0) {
+      gdp_gated_norm_split(dout, vd, g.proj + L.C, ld, dw, 1e-6f, rows, d, TL, true);
+      const Q8Rows staged = q8_rows(rows, vd);
+      CK(cudaMemset(TL.scratch->q8, 0x55, n));
+      CK(cudaMemset(TL.scratch->q8_scale, 0x55, n / 32 * sizeof(float)));
+      round(g.W, g.S, -1, P, rows, nullptr, true);
+      check(q8_rows(rows, vd) == staged, "one kernel in 8 bits: gdp_gated_norm_split's rows");
+    }
+    for (const bool q8 : {false, true}) {  // a slice of a batch's staged rows
+      if (q8 && d.dv % 32) continue;
+      poison(dalso, size_t(total) * vd);
+      round(g.W, g.S, -1, P, rows, nullptr, q8, total, off, dalso + size_t(off) * vd);
+      expect(std::string("one kernel, a slice ") + (q8 ? "in 8 bits" : "of the split") + ": also the output's bits",
+             down(dalso + size_t(off) * vd, n), apart, 0);
+      const Vec before = down(dalso, size_t(off) * vd);
+      check(std::all_of(before.begin(), before.end(), [](double v) { return std::isnan(v); }),
+            "one kernel, a slice: no row outside it");
+    }
+    // the first row decoded alone: the next slots' window and state (gdn_recur's and gdn_conv's kSlotNext)
+    {
+      GdpDev g3 = gdp_dev(L, 1, 1);
+      gdn_conv(g.proj, ld, g.convw, g3.W, g.ws, kSlotCur, kSlotNext, kSkipIfStopped, g3.bf, kSlotCur, P, 1, 0);
+      gdn_prep(g3.bf, kSlotCur, b, a, ld, g.alog, g.dtb, P, 1, 0);
+      gdn_recur(g3.S, g.ss, kSlotCur, kSlotNext, g3.bf, kSlotCur, P, dout, 1, nullptr, kSkipIfStopped, 0);
+      const Vec S_apart = down(g3.S, 4 * g.ss), W_apart = down(g3.W, 4 * g.ws);
+      float *S1 = up(S0), *W1 = up(W0), *y1 = dev<float>(vd);
+      round(W1, S1, kSlotNext, P, 1, y1);
+      expect("one kernel, plain decoding: the first row's bits", down(y1, size_t(vd)),
+             Vec(apart.begin(), apart.begin() + vd), 0);
+      expect("one kernel, plain decoding: the next state's bits", down(S1, 4 * g.ss), S_apart, 0);
+      expect("one kernel, plain decoding: the next window's bits", down(W1, 4 * g.ws), W_apart, 0);
+      for (float* p : {S1, W1, y1}) CK(cudaFree(p));
+      free_dev(g3);
+    }
+    // a round after the sequence stopped (P->stopped): outputs alone
+    {
+      DevParams hp{};
+      hp.round = 1;
+      hp.stopped = 1;
+      DevParams* Ps = params_of(hp);
+      CK(cudaMemset(replay, 0x7f, g.bf.floats() * sizeof(float)));
+      const std::vector<unsigned char> before = raw_bytes(replay, g.bf.floats());
+      round(g.W, g.S, rows == 1 ? kSlotNext : -1, Ps, rows, dy1);
+      expect("one kernel, stopped: the output's bits", down(dy1, n), apart, 0);
+      check(raw_bytes(replay, g.bf.floats()) == before, "one kernel, stopped: no replay set written");
+      expect("one kernel, stopped: no state written", down(g.S, 4 * g.ss), S0, 0);
+      expect("one kernel, stopped: no window written", down(g.W, 4 * g.ws), W0, 0);
+      CK(cudaFree(Ps));
+    }
+    for (void* p : std::initializer_list<void*>{bw, g1, g2, dalso}) CK(cudaFree(p));
+  }
+  for (void* p : std::initializer_list<void*>{dw, dout, dy, dy1, P}) CK(cudaFree(p));
   free_dev(g);
 }
 
@@ -624,6 +760,30 @@ void test_gdp_recur() {
   gdp_recur_case(gdp_dims(4, 128, 64, 4, 0.f), 16, true, 1e-5);     // A -2550, no floor: exp(g) 0
   gdp_recur_case(gdp_dims(2, 32, 32, 4, -1.f), 37, false, 1e-5);    // stages, more rows than a conv block
   gdp_recur_case(gdp_dims(2, 24, 40, 3, -1.f), 9, false, 1e-5);     // generic kernels (dk 24, ck 3)
+}
+
+// gdn_round's shapes: NemoChonk's heads (24 of them too), 1 to 4 rows, the norm's forms.
+void test_gdp_round() {
+  auto dims = [](int nv, int dv, float g_min, bool gate_first, bool per_head, bool sigmoid) {
+    GdnDims d = gdp_dims(nv, 128, dv, 4, g_min);
+    d.gate_first = gate_first;
+    d.norm_per_head = per_head;
+    d.sigmoid_output = sigmoid;
+    return d;
+  };
+  const GdnDims flash = dims(4, 64, -1.f, true, true, true);
+  check(gdn_round_fits(flash, 4, nullptr, 4, TL) && !gdn_round_fits(flash, 5, nullptr, 4, TL),
+        "a gated delta product's round of more than 4 rows: the separate kernels");
+  for (const int rows : {1, 2, 3, 4}) gdp_round_case(dims(4, 64, -1.f, true, true, true), rows, false, 1e-5);
+  gdp_round_case(dims(24, 64, 0.f, true, true, true), 1, true, 1e-5);    // Nano's heads, no floor
+  gdp_round_case(dims(24, 64, -20.f, true, true, true), 4, true, 1e-5);  // the floor
+  gdp_round_case(dims(4, 64, 0.f, false, false, false), 4, false, 1e-5);
+  GdnDims shared = dims(4, 64, -1.f, true, true, true);  // two value heads a key head
+  shared.nk = 2;
+  gdp_round_case(shared, 3, false, 1e-5);
+  gdp_round_case(dims(4, 64, 0.f, true, false, false), 2, false, 1e-5);
+  gdp_round_case(dims(2, 48, 0.f, false, true, true), 4, false, 1e-5);  // a head's last group of 16 values
+  gdp_round_case(dims(2, 48, 0.f, true, true, false), 1, false, 1e-5);
 }
 
 void test_gdp_tree_fold() {
