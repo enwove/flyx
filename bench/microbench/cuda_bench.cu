@@ -29,6 +29,9 @@
 //   cuda_bench loopctl [ROWS[,ROWS ...] [FLUSH_MB [REPS [f32]]]]  Inkling-2-Mini's loop gate controllers (three and
 //                          one, a gate block's outputs 1, 2, 4 and the options') and its router in a graph of a
 //                          round's visits: us a visit by rows (loopctl.cu)
+//   cuda_bench seqs [SEQS [ROWS [CTX [REPS [KV [MODEL]]]]]]  a round of several sequences on a GDN layer and an
+//                          attention block: a launch a sequence against one launch for all of them, the kernels
+//                          and us a layer and whether both left the same bytes (round_seqs.cu)
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench place KMAX [unlisted:]NxK...  the 1..16-row GEMMs at 8 placements of a scratch for 16 rows of
 //                          KMAX values, in graphs: bf16 in the table's configuration (unlisted: as a shape no table
@@ -5362,6 +5365,7 @@ int main(int argc, char** argv) {
   else if (what == "group") bench_group(argc, argv);
   else if (what == "sublayer") bench_sublayer(argc, argv);
   else if (what == "loopctl") bench_loopctl(argc, argv);
+  else if (what == "seqs") bench_seqs(argc, argv);
   else if (what == "mma") bench_mma();
   else if (what == "host_read") bench_host_read();
   else if (what == "stream") bench_stream();
@@ -5371,7 +5375,7 @@ int main(int argc, char** argv) {
   else {
     std::printf("usage: cuda_bench "
                 "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|flash_pack|relflash|"
-                "relround|strata|mlp|w4a4|place|pick|dots|blocks|q8runs|rounds|sublayer|loopctl|round|moe|moepf|"
+                "relround|strata|mlp|w4a4|place|pick|dots|blocks|q8runs|rounds|sublayer|loopctl|seqs|round|moe|moepf|"
                 "cold_dot|moe_pass|route|moe_prefill|glu|pass|passtiles|passbands|decode_once|stack|group|mma|"
                 "host_read|stream|graphs|paging|"
                 "sample|"
