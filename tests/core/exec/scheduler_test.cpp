@@ -1242,13 +1242,13 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
   refuse_from = refuse_count = 0;
 }
 
-// The backend as the modes batch-limits, newcomer and newcomer-hold see it: what it is asked for the sequences of the
-// requests they watch (each known by its prompt's token), and when it says that a sequence's pass or oldest round has
-// run (ready(): the reference backend has run each by the time the call that gave it returns, so "not yet" is a
-// mode's rule).  The rules count calls, not time.  The scheduler asks ready() after each step that makes the next
-// conversation's session beside the rounds too (prepare_beside_rounds: a step, and more by its clock, while every
-// request has its first token read and a round in flight), so the pass in which a rule's count runs out can differ
-// from one run to the next.
+// The backend as the modes batch-limits, batch-width, newcomer and newcomer-hold see it: what it is asked for the
+// sequences of the requests they watch (each known by its prompt's token), and when it says that a sequence's pass or
+// oldest round has run (ready(): the reference backend has run each by the time the call that gave it returns, so
+// "not yet" is a mode's rule).  The rules count calls, not time.  The scheduler asks ready() after each step that
+// makes the next conversation's session beside the rounds too (prepare_beside_rounds: a step, and more by its clock,
+// while every request has its first token read and a round in flight), so the pass in which a rule's count runs out
+// can differ from one run to the next.
 namespace watch {
 // ready() calls a sequence's only round in flight is "not yet" run for: the scheduler's next pass at least comes
 // first, and launches the next round behind it where it has one, so rounds run two a sequence deep as on a device
@@ -1298,6 +1298,12 @@ int sent = 0;                       // requests the test has sent since begin()
 int idle = 0;                       // "not yet" answers in a row (kIdle)
 int batches = 0;                    // launch_batch calls that held a watched sequence
 long spare = 0;                     // rounds gone out behind one in flight of their sequence
+// The rows a round of several sequences holds in all, as this backend says (batch_rows: a mode sets it before its
+// engine loads), and what launch_batch is then asked for the watched sequences: the most rows and the most sequences
+// of a call, and the calls refused.  lower() notes each plan's rows.
+int width = FLYX_MAX_ROWS;
+std::map<const flyx_plan*, int> plan_rows;
+int most_rows = 0, most_seqs = 0, refused = 0;
 
 Seq* known(const flyx_seq* s) {
   const auto it = seqs.find(s);
@@ -1428,21 +1434,57 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (rc == 0) went_out(&s, &g, 1, false);
   return rc;
 }
+int lower(flyx_bmodel* m, const flyx_program* program, flyx_plan** out) {
+  const int rc = cpu->lower(m, program, out);
+  if (rc == 0) {
+    std::lock_guard<std::mutex> lock(mu);
+    plan_rows[*out] = program->width + 1;
+  }
+  return rc;
+}
+int32_t batch_rows(flyx_bmodel*) { return width; }
 int launch_batch(flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
-  const int rc = cpu->launch_batch(p, s, g, n);
-  if (rc == 0) went_out(s, g, n, true);
+  int rows = 0;
+  bool watched = false;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    for (int32_t i = 0; i < n; ++i) {
+      rows += plan_rows[p[i]];
+      watched = watched || known(s[i]);
+    }
+    if (watched) {
+      most_rows = std::max(most_rows, rows);
+      most_seqs = std::max(most_seqs, int(n));
+    }
+  }
+  // The reference backend takes FLYX_MAX_ROWS rows a call and runs a call's rounds a sequence at a time: so do the
+  // rounds of a call of more rows go to it, up to this backend's width.  A mode's checks allow no refusal.
+  int rc = 0;
+  if (rows <= FLYX_MAX_ROWS || rows > width) {
+    rc = cpu->launch_batch(p, s, g, n);
+  } else {
+    for (int32_t i = 0; i < n && rc == 0; ++i) rc = cpu->launch(p[i], s[i], g[i]);
+  }
+  if (rc == 0) {
+    went_out(s, g, n, true);
+  } else if (watched) {
+    std::lock_guard<std::mutex> lock(mu);
+    ++refused;
+  }
   return rc;
 }
 
 // The reference backend's table with the watch in it.
 flyx_backend_api table() {
   flyx_backend_api t = *cpu;
+  t.lower = lower;
   t.prefill = prefill;
   t.prefill_ex = prefill_ex;
   t.ready = ready;
   t.read = read;
   t.launch = launch;
   t.launch_batch = launch_batch;
+  t.batch_rows = batch_rows;
   return t;
 }
 
@@ -1455,6 +1497,7 @@ void begin(std::vector<int32_t> prompts, std::map<int32_t, int> first_beside = {
   not_yet = rule;
   sent = idle = batches = 0;
   spare = 0;
+  most_rows = most_seqs = refused = 0;
 }
 // Until the scheduler goes round with nothing to do (kIdle); false: it did not within 10 s.
 bool wait_idle() {
@@ -1469,6 +1512,14 @@ Seq seen(int32_t token) {
 int batch_calls() {
   std::lock_guard<std::mutex> lock(mu);
   return batches;
+}
+// The most rows and the most sequences of a launch_batch call for the watched sequences, and the calls refused.
+struct Calls {
+  int rows = 0, seqs = 0, refused = 0;
+};
+Calls widest_calls() {
+  std::lock_guard<std::mutex> lock(mu);
+  return {most_rows, most_seqs, refused};
 }
 }  // namespace watch
 
@@ -1676,6 +1727,77 @@ void check_batch_limits(const char* model, EngineOptions eo, SchedulerOptions so
   }
   check(texts[1][0] == texts[0][0] && texts[1][1] == texts[0][1] && texts[1][2] == texts[0][2],
         "drafted == plain: the grammar's request and the two beside it");
+}
+
+// The rows of a round of several sessions are the backend's (batch_rows, through Engine::batch_rows to plan_batches).
+// Every session's round is MTP's widest (--cycle: none to choose), and one session more than FLYX_MAX_WIDE_ROWS rows
+// hold of them start beside one another.  A backend that says FLYX_MAX_WIDE_ROWS is asked for rounds of that many
+// rows in all, the sessions they hold in one call and the last one's in the next; a backend that says FLYX_MAX_ROWS
+// for no more than those.  No call is refused, and each reply is its own alone.
+constexpr int32_t kWidthToken = 41;  // the first request's prompt, the next one's the next token
+void check_batch_width(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  const flyx_backend_api watched = watch::table();
+  flyx_test_delegate(&watched);
+  eo.backend = "test-host-kv";
+  eo.speculative = true;
+  eo.drafter = "mtp";
+  eo.lookup = false;
+  eo.lookup_given = true;
+  eo.adaptive = false;
+  int rows = 0;  // of the drafter's widest round
+  {
+    Engine e;
+    if (!e.load(model, eo, &err)) return check(false, "load for the drafter's rounds: " + err);
+    for (size_t i = 0; i < e.widths().size(); ++i)
+      if (e.round_drafters()[i] >= 0 && e.widths()[i] + 1 > rows) {
+        rows = e.widths()[i] + 1;
+        eo.cycle = {i};
+      }
+  }
+  if (rows < FLYX_MAX_ROWS / 2) return check(false, "the drafter's widest round: " + std::to_string(rows) + " rows");
+  const int sessions = FLYX_MAX_WIDE_ROWS / rows + 1;
+  so.max_sessions = sessions;
+  // Five rounds each at least: every session is in its rounds long before the first one's reply ends.
+  const int kTokens = 4 * FLYX_MAX_ROWS + 8;
+  std::vector<std::string> alone;
+  {
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    for (int i = 0; i < sessions; ++i) {
+      auto r = send(sched, token_prompt(kWidthToken + i, kTokens));
+      r->wait();
+      alone.push_back(r->text);
+    }
+  }
+  for (const int width : {FLYX_MAX_WIDE_ROWS, FLYX_MAX_ROWS}) {
+    watch::width = width;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    std::vector<int32_t> prompts;
+    for (int i = 0; i < sessions; ++i) prompts.push_back(kWidthToken + i);
+    limits_awaited = -1;
+    watch::begin(prompts, {{kWidthToken, sessions}}, limits_not_yet);
+    std::vector<std::unique_ptr<Reply>> r;
+    for (int i = 0; i < sessions; ++i) r.push_back(send_watched(sched, token_prompt(kWidthToken + i, kTokens)));
+    for (auto& x : r) x->wait();
+    const watch::Calls calls = watch::widest_calls();
+    watch::begin({});
+    bool own = true;
+    for (int i = 0; i < sessions; ++i) own = own && r[size_t(i)]->done && r[size_t(i)]->text == alone[size_t(i)];
+    const int held = width / rows;  // the sessions whose rounds a call holds
+    check(sched.engine()->batch_rows() == width && calls.rows == held * rows && calls.seqs == held &&
+              calls.refused == 0 && own,
+          "a backend whose rounds of several sequences hold " + std::to_string(width) + " rows, " +
+              std::to_string(sessions) + " sessions' rounds of " + std::to_string(rows) + " rows: " +
+              std::to_string(calls.rows) + " rows and " + std::to_string(calls.seqs) +
+              " sessions in a call at most, " + std::to_string(calls.refused) + " calls refused; each reply " +
+              (own ? "" : "not ") + "its own alone");
+  }
+  watch::width = FLYX_MAX_ROWS;
 }
 
 // A request that starts while two others are in their rounds, the first one's in flight at its limit and unread (the
@@ -2003,6 +2125,10 @@ int main(int argc, char** argv) {
   if (mode == "batch-limits") {
     check_batch_limits(argv[1], eo, so);
     return flyx::test::finish("scheduler batch limits");
+  }
+  if (mode == "batch-width") {
+    check_batch_width(argv[1], eo, so);
+    return flyx::test::finish("scheduler batch width");
   }
   if (mode == "newcomer") {
     check_newcomer(argv[1], eo, so);

@@ -1539,7 +1539,7 @@ int main() {
     // (8 + 8 + 6 + 4 = 26 -> 2 batches), while plan_batches packs all 4 into 1 batch with monotonic widths.
     std::vector<std::vector<RoundCandidate>> s4 = {make_session(0.92), make_session(0.85), make_session(0.78),
                                                    make_session(0.65)};
-    const auto batches = plan_batches(cost, s4);
+    const auto batches = plan_batches(cost, s4, FLYX_MAX_ROWS);
     check(batches.size() == 1 && batches[0].items.size() == 4,
           "4 heterogeneous sessions pack into 1 shared batch instead of splitting into 2");
     int w_by_sess[4] = {};
@@ -1588,7 +1588,7 @@ int main() {
     std::vector<std::vector<RoundCandidate>> mixed = {make_session(0.85), make_session(0.75), make_session(0.60),
                                                       make_session(0.80)};
     for (auto& c : mixed[1]) c.batchable = false;
-    const auto mb = plan_batches(cost, mixed);
+    const auto mb = plan_batches(cost, mixed, FLYX_MAX_ROWS);
     check(mb.size() == 2 &&
               ((mb[0].items.size() == 1 && mb[0].items[0].session == 1 && mb[1].items.size() == 3) ||
                (mb[1].items.size() == 1 && mb[1].items[0].session == 1 && mb[0].items.size() == 3)),
@@ -1601,7 +1601,7 @@ int main() {
         {{true, 2, 15, -1}, 1.0 + 0.75 * 15, 36.5, true, true},
     };
     std::vector<std::vector<RoundCandidate>> with_lk = {lk, make_session(0.75), make_session(0.65)};
-    const auto lb = plan_batches(cost, with_lk);
+    const auto lb = plan_batches(cost, with_lk, FLYX_MAX_ROWS);
     int lk_rows = 0;
     for (const auto& item : lb[0].items) lk_rows += item.choice.width + 1;
     check(lb.size() == 1 && lb[0].items.size() == 3 && lk_rows <= FLYX_MAX_ROWS,
@@ -1616,7 +1616,7 @@ int main() {
     };
     std::vector<std::vector<RoundCandidate>> plains(8, plain_first(1.6));
     plains[7] = plain_first(1.05);
-    const auto widened = plan_batches(cost, plains);
+    const auto widened = plan_batches(cost, plains, FLYX_MAX_ROWS);
     int widened_rows = 0, last_width = -1;
     for (const auto& item : widened[0].items) {
       widened_rows += item.choice.width + 1;
@@ -1632,7 +1632,7 @@ int main() {
       for (auto& c : s) c.preferred = c.choice.width == 3;
       fits.push_back(s);
     }
-    const auto kept = plan_batches(cost, fits);
+    const auto kept = plan_batches(cost, fits, FLYX_MAX_ROWS);
     bool untrimmed = kept.size() == 1 && kept[0].items.size() == 4;
     for (const auto& item : kept[0].items) untrimmed = untrimmed && item.choice.width >= 3;
     check(untrimmed, "preferred rounds that fit one batch keep their rows");
@@ -1664,10 +1664,10 @@ int main() {
         with_others.push_back(session8(0.7));
       }
     }
-    const auto storm = plan_batches(cost, only_lk);
+    const auto storm = plan_batches(cost, only_lk, FLYX_MAX_ROWS);
     check(storm.size() > 3, "three lookup rounds and five drafting sessions, lookup rounds alone to choose from: " +
                                 std::to_string(storm.size()) + " launches");
-    const auto calm = plan_batches(cost, with_others);
+    const auto calm = plan_batches(cost, with_others, FLYX_MAX_ROWS);
     int calm_rows = 0, calm_lookup = 0;
     for (const auto& item : calm[0].items) {
       calm_rows += item.choice.width + 1;
@@ -1727,7 +1727,8 @@ int main() {
       for (int i = 1; i < n; ++i) one_lk.push_back(session8(0.9));
       std::vector<std::vector<RoundCandidate>> none_lk = one_lk;
       none_lk[0] = no_lookup(one_lk[0]);
-      const auto held = plan_batches(cost, one_lk), plain_plan = plan_batches(cost, none_lk);
+      const auto held = plan_batches(cost, one_lk, FLYX_MAX_ROWS);
+      const auto plain_plan = plan_batches(cost, none_lk, FLYX_MAX_ROWS);
       int taken = -1, rows = 0, none = -1, rows_without = 0;
       const auto with = widths_of(held, size_t(n), &taken, &rows);
       const auto without = widths_of(plain_plan, size_t(n), &none, &rows_without);
@@ -1759,7 +1760,8 @@ int main() {
       std::vector<std::vector<RoundCandidate>> four_plain = four;
       four_plain[0] = no_lookup(four[0]);
       int none = 0, taken = 0, dear = 0, rows = 0, rows_without = 0, rows_dear = 0;
-      const auto plan_without = plan_batches(cost, four_plain), plan_with = plan_batches(cost, four);
+      const auto plan_without = plan_batches(cost, four_plain, FLYX_MAX_ROWS);
+      const auto plan_with = plan_batches(cost, four, FLYX_MAX_ROWS);
       const auto without = widths_of(plan_without, 4, &none, &rows_without);
       const auto with = widths_of(plan_with, 4, &taken, &rows);
       const double u = log_u(cost, four, plan_with), u_without = log_u(cost, four, plan_without);
@@ -1771,7 +1773,7 @@ int main() {
                 " rows), log U " + std::to_string(u) + " against " + std::to_string(u_without) + " without it");
       BatchCostModel waits = cost;
       waits.set_turn(40.0);
-      const auto turned = widths_of(plan_batches(waits, four), 4, &dear, &rows_dear);
+      const auto turned = widths_of(plan_batches(waits, four, FLYX_MAX_ROWS), 4, &dear, &rows_dear);
       check(dear < 0 && turned == without && cost.turn_ms() == 0.0 && waits.turn_ms() == 40.0,
             "  a host's turn that costs more than the lookup round adds: the lookup round is left");
     }
@@ -1791,7 +1793,7 @@ int main() {
       }
       std::vector<std::vector<RoundCandidate>> copying(8, copies);
       int lookups16 = 0, rows16 = 0;
-      const auto full = plan_batches(cost, copying);
+      const auto full = plan_batches(cost, copying, FLYX_MAX_ROWS);
       for (const auto& item : full[0].items) {
         lookups16 += item.choice.lookup;
         rows16 += item.choice.width + 1;
@@ -1799,6 +1801,77 @@ int main() {
       check(full.size() == 1 && full[0].items.size() == 8 && rows16 <= FLYX_MAX_ROWS && lookups16 == 0,
             "  within FLYX_MAX_ROWS rows the eight sessions' rounds fill the batch: " + std::to_string(lookups16) +
                 " lookup rounds (" + std::to_string(rows16) + " rows)");
+      // Within FLYX_MAX_WIDE_ROWS rows (a backend whose rounds of several sequences hold that many) the batch has the
+      // rows for lookup rounds beside the others' rounds, and each round's room is what the others leave of them, a
+      // round's FLYX_MAX_ROWS at most.
+      int lookups64 = 0, rows64 = 0;
+      const auto roomy = plan_batches(cost, copying, FLYX_MAX_WIDE_ROWS);
+      for (const auto& item : roomy[0].items) {
+        lookups64 += item.choice.lookup;
+        rows64 += item.choice.width + 1;
+      }
+      bool rooms = true;
+      for (const auto& item : roomy[0].items)
+        rooms = rooms && item.room == std::min(FLYX_MAX_ROWS, FLYX_MAX_WIDE_ROWS - (rows64 - item.choice.width - 1));
+      check(roomy.size() == 1 && roomy[0].items.size() == 8 && rows64 > FLYX_MAX_ROWS &&
+                rows64 <= FLYX_MAX_WIDE_ROWS && lookups64 > 0 && rooms,
+            "  within FLYX_MAX_WIDE_ROWS rows: " + std::to_string(lookups64) + " lookup rounds (" +
+                std::to_string(rows64) + " rows), each round's room the rows the others leave");
+    }
+    // FLYX_MAX_WIDE_ROWS rows to a batch (plan_batches' max_rows): a session's round keeps FLYX_MAX_ROWS rows at most
+    // and a batch FLYX_MAX_ROWS sessions, as at any max_rows.
+    {
+      const int most = FLYX_MAX_WIDE_ROWS;
+      auto sessions_in = [](const std::vector<ScheduledBatch>& plan) {
+        std::vector<size_t> n;
+        for (const ScheduledBatch& batch : plan) n.push_back(batch.items.size());
+        return n;
+      };
+      auto rows_in = [](const std::vector<ScheduledBatch>& plan) {
+        std::vector<int> rows;
+        for (const ScheduledBatch& batch : plan) {
+          rows.push_back(0);
+          for (const ScheduledRound& item : batch.items) rows.back() += item.choice.width + 1;
+        }
+        return rows;
+      };
+      // The four sessions whose preferred rounds are two batches of FLYX_MAX_ROWS rows share one as they stand: no
+      // session's round narrower than its preferred one.
+      const auto wide4 = plan_batches(cost, s4, most);
+      const int rows4 = rows_in(wide4)[0];
+      bool kept4 = sessions_in(wide4) == std::vector<size_t>{4};
+      for (const auto& item : wide4[0].items) {
+        kept4 = kept4 && item.room == FLYX_MAX_ROWS;
+        for (const RoundCandidate& c : s4[item.session])
+          if (c.preferred) kept4 = kept4 && item.choice.width >= c.choice.width;
+      }
+      check(kept4 && rows4 > FLYX_MAX_ROWS && rows4 <= most,
+            "FLYX_MAX_WIDE_ROWS rows to a batch: the four sessions' preferred rounds share one (" +
+                std::to_string(rows4) + " rows)");
+      // Five rounds of FLYX_MAX_ROWS rows: four to a batch, the fifth in the next.
+      const std::vector<RoundCandidate> full_round = {{{false, 6, FLYX_MAX_ROWS - 1, 0}, 8.0, 40.0, true, true}};
+      const auto fives = plan_batches(cost, std::vector<std::vector<RoundCandidate>>(5, full_round), most);
+      check(rows_in(fives) == std::vector<int>{most, FLYX_MAX_ROWS},
+            "  five rounds of FLYX_MAX_ROWS rows: " + std::to_string(fives.size()) + " batches, none of more rows");
+      // Twenty plain rounds: FLYX_MAX_ROWS sessions to a batch, whatever its rows.
+      const std::vector<RoundCandidate> plain_round = {{{false, 0, 0, -1}, 1.0, round_ms[0], true, true}};
+      const auto twenty = plan_batches(cost, std::vector<std::vector<RoundCandidate>>(20, plain_round), most);
+      check(sessions_in(twenty) == std::vector<size_t>{size_t(FLYX_MAX_ROWS), 4},
+            "  twenty plain rounds: " + std::to_string(twenty.size()) + " batches, FLYX_MAX_ROWS sessions the first");
+      // A round of more than FLYX_MAX_ROWS rows goes out alone, whatever its candidate says; the others share.
+      const std::vector<RoundCandidate> wide_round = {{{true, 3, 2 * FLYX_MAX_ROWS - 1, -1}, 20.0, 60.0, true, true}};
+      const auto beside = plan_batches(cost, {wide_round, plain_round, plain_round}, most);
+      check(sessions_in(beside) == std::vector<size_t>{1, 2} && beside[0].items[0].session == 0 &&
+                beside[0].items[0].room == RoundChooser::kAnyRoom && beside[1].items[0].room == FLYX_MAX_ROWS,
+            "  a round of more than FLYX_MAX_ROWS rows goes out alone beside the batch of the others");
+      // A batch's price past FLYX_MAX_ROWS rows: the engine's lookup rounds of that many rows where it timed them,
+      // past the widest timed round the step between the last two.
+      BatchCostModel timed_wide;
+      timed_wide.build(widths, drafters, round_ms, {3, 7, 15, 31, 63}, {16.5, 24.5, 36.5, 61.0, 110.0});
+      check(cost.target_ms(32) == 36.5 + 16 * 1.5 && cost.target_ms(most) == 36.5 + 48 * 1.5 &&
+                timed_wide.target_ms(24) == 48.75 && timed_wide.target_ms(32) == 61.0 &&
+                timed_wide.target_ms(48) == 85.5 && timed_wide.target_ms(most) == 110.0,
+            "  a batch of more than FLYX_MAX_ROWS rows is priced by the timed rounds, past them by their last step");
     }
   }
 

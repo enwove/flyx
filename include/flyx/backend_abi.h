@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 139u
+#define FLYX_BACKEND_ABI_VERSION 140u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1813,15 +1813,16 @@ typedef struct flyx_backend_api {
   int (*snapshot_save)(flyx_seq* s, int32_t slot, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes);
   int (*snapshot_load)(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
   /* One round of several sequences: sequence i runs
-   * round plan plans[i] with gens[i], its rows after sequence i - 1's, at most
-   * FLYX_MAX_ROWS rows in all; the plans may differ in their drafter and
-   * width only.  Each sequence gets what launch(plans[i], seqs[i], gens[i])
-   * gives it, read with read(); the weights are read once for all of them.
-   * Returns without waiting.  It fails only before any sequence's round
-   * went out (the caller launches a refused batch's rounds again one by
-   * one): a sequence whose round fails after another's went out reports
-   * that failure at its read, in that round's place: after its rounds
-   * before and before any launched after it. */
+   * round plan plans[i] with gens[i], its rows after sequence i - 1's: at most
+   * FLYX_MAX_ROWS sequences, each one's round of FLYX_MAX_ROWS rows at most,
+   * batch_rows(m) rows in all (one sequence alone: any round, as launch());
+   * the plans may differ in their drafter and width only.  Each sequence gets
+   * what launch(plans[i], seqs[i], gens[i]) gives it, read with read(); the
+   * weights are read once for all of them.  Returns without waiting.  It fails
+   * only before any sequence's round went out (the caller launches a refused
+   * batch's rounds again one by one): a sequence whose round fails after
+   * another's went out reports that failure at its read, in that round's
+   * place: after its rounds before and before any launched after it. */
   int (*launch_batch)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                       int32_t n);
   /* Host memory the device copies to and from at the bus's speed:
@@ -2004,6 +2005,10 @@ typedef struct flyx_backend_api {
    * checkpoint in `slot` no more, so a backend that leaves part of its state where the sequence holds it need not copy it
    * before the sequence writes over it. */
   void (*checkpoint_drop)(flyx_seq* s, int32_t slot);
+  /* The rows a round of several sequences holds in all (launch_batch): FLYX_MAX_ROWS, or more, up to
+   * FLYX_MAX_WIDE_ROWS, where the model's rounds that wide give every row the bits it has in its own sequence's round
+   * alone.  The same for as long as the model is open. */
+  int32_t (*batch_rows)(flyx_bmodel* m);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

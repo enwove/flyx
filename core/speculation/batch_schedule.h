@@ -6,7 +6,8 @@
 // widths, narrower lookup widths; behind lookup rounds the controller's rounds, none of
 // them preferred; for a session that prefers plain decoding at its own prices, its
 // drafter's narrowest round).  A shared batch reads the target's weights once for
-// all of its rows (at most FLYX_MAX_ROWS), and sessions sharing a drafter also share its
+// all of its rows (at most plan_batches' max_rows in all, the backend's; each session's
+// own round FLYX_MAX_ROWS at most), and sessions sharing a drafter also share its
 // weight reads in lockstep/grouped batches.  BatchCostModel estimates a batch's cost from
 // the round and lookup timings calibrated at load; plan_batches() compares unconstrained First-Fit Decreasing packing against 1-batch joint width allocation
 // maximizing proportional fairness — the geometric mean of every session's expected
@@ -48,8 +49,10 @@ class BatchCostModel {
              const std::vector<int>& lookup_widths, const std::vector<double>& lookup_ms);
   bool ready() const { return !knots_.empty(); }
 
-  // Target-only verification time (ms) for `rows` rows (1..FLYX_MAX_ROWS),
-  // piecewise-linearly interpolated from the calibrated plain and lookup timings.
+  // Target-only verification time (ms) for `rows` rows (1..FLYX_MAX_WIDE_ROWS),
+  // piecewise-linearly interpolated from the calibrated plain and lookup timings (the lookup rounds of more than
+  // FLYX_MAX_ROWS rows among them, where the engine has them: what a batch of that many rows is priced by), and past
+  // the widest of them by the step between the last two.
   double target_ms(int rows) const;
   // Total shared-batch time (ms) for `n_sessions` sharing `rows` rows plus their `draft_ms`:
   // includes per-session mixer/state overhead beyond the single session already in target_ms().
@@ -107,8 +110,9 @@ class HostTurn {
 struct ScheduledRound {
   size_t session = 0;  // index into the input `sessions` vector
   RoundChoice choice{};
-  // The rows a lookup round of this session's would have in its batch (RoundChooser::commit's room): FLYX_MAX_ROWS
-  // less the other rounds' rows; kAnyRoom where the round goes out alone.
+  // The rows a lookup round of this session's would have in its batch (RoundChooser::commit's room): the batch's
+  // rows (plan_batches' max_rows) less the other rounds' rows, a round's FLYX_MAX_ROWS at most; kAnyRoom where the
+  // round goes out alone.
   int room = RoundChooser::kAnyRoom;
 };
 
@@ -117,14 +121,16 @@ struct ScheduledBatch {
 };
 
 // Assigns each session in `sessions` one of its candidates and groups them into
-// batches of at most FLYX_MAX_ROWS total rows.  Non-batchable sessions (tree rounds,
-// relaxed acceptance) are isolated into solo batches so they never prevent other
-// sessions from sharing a batch.  Preferred rounds that already share one batch are
-// never trimmed: the plan may only give a session more rows than its preferred round.
-// A lookup round goes out in the rows the other sessions' rounds leave in the one batch,
-// or not at all (the session then takes another of its candidates).  Every round carries
-// its room (ScheduledRound::room).
+// batches of at most `max_rows` total rows (the rows of a round of several sequences on
+// the backend, Engine::batch_rows: FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS) and FLYX_MAX_ROWS
+// sessions, each session's round there one of FLYX_MAX_ROWS rows at most.  Non-batchable
+// sessions (tree rounds, relaxed acceptance, rounds of more rows) are isolated into solo
+// batches so they never prevent other sessions from sharing a batch.  Preferred rounds
+// that already share one batch are never trimmed: the plan may only give a session more
+// rows than its preferred round.  A lookup round goes out in the rows the other sessions'
+// rounds leave in the one batch, or not at all (the session then takes another of its
+// candidates).  Every round carries its room (ScheduledRound::room).
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
-                                         const std::vector<std::vector<RoundCandidate>>& sessions);
+                                         const std::vector<std::vector<RoundCandidate>>& sessions, int max_rows);
 
 }  // namespace flyx

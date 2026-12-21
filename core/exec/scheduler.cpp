@@ -1040,13 +1040,13 @@ void Scheduler::advance_all() {
   }
 }
 
-// Every running generation's next round, jointly scheduled across sessions into batches of at most FLYX_MAX_ROWS
-// rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its round
-// phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
-// than each keeping its own two in flight at its own times.  While a request's prompt has its last pass out, its
-// first token not yet read, they go out a batch at a time, none behind a round in flight: that token read, the
-// request's first round goes out in the next batch, behind one batch on the device at most, not two (a request whose
-// reply is one token launches no round and holds none).
+// Every running generation's next round, jointly scheduled across sessions into batches of at most the backend's
+// rows of a round of several sequences (Engine::batch_rows; core/speculation/batch_schedule.h). In step: they go out
+// when every generation in its round phase has one to launch (one whose rounds in flight are at its limit reads one
+// soon), so they share rounds rather than each keeping its own two in flight at its own times.  While a request's
+// prompt has its last pass out, its first token not yet read, they go out a batch at a time, none behind a round in
+// flight: that token read, the request's first round goes out in the next batch, behind one batch on the device at
+// most, not two (a request whose reply is one token launches no round and holds none).
 bool Scheduler::launch_rounds() {
   bool first_token_due = false, in_flight = false;
   for (auto& r : running_) {
@@ -1080,7 +1080,7 @@ bool Scheduler::launch_rounds() {
   if (idx == 0) return false;
   batch_cands_.resize(idx);
   batch_cost_.set_turn(turn_.ms());
-  const auto batches = plan_batches(batch_cost_, batch_cands_);
+  const auto batches = plan_batches(batch_cost_, batch_cands_, engine_->batch_rows());
   // alone: these go out with none in flight behind them (every session's rounds read), so the device has had no round
   // of these sessions to run since the last ones ended.  A wait longer than a round of one row is no turn.
   const bool alone = !in_flight;

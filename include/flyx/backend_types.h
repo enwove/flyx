@@ -21,7 +21,8 @@ extern "C" {
 #define FLYX_MAX_ROWS 16       /* rows in one round: the anchor plus up to 15 drafts */
 #define FLYX_DSPINE_MAX_TOPK 16 /* the head's candidates DSpine's walk scores a row, at most (ABI 51) */
 /* Rows of a round whose drafts are given (a lookup round, ABI 36), where the backend lowers such plans: a copy of
- * the context verified up to 63 drafts at once.  A round result holds this many tokens. */
+ * the context verified up to 63 drafts at once.  A round result holds this many tokens.  The rows of a round of
+ * several sequences in all, at most (batch_rows). */
 #define FLYX_MAX_WIDE_ROWS 64
 #define FLYX_MAX_STOP_IDS 8
 #define FLYX_MAX_STOP_BUCKETS 8 /* sorted verify checkpoints in an adaptive round plan */

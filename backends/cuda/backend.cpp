@@ -1771,6 +1771,9 @@ const char* last_error() { return g_error.c_str(); }
 
 int32_t prefill_align(flyx_bmodel* m) { return m->prefill_align; }
 
+// A round of several sequences holds FLYX_MAX_ROWS rows in all (shares_round).
+int32_t batch_rows(flyx_bmodel*) { return FLYX_MAX_ROWS; }
+
 // Page-locked, portable (any context may copy through it): a 32K-token snapshot of the 27B (2.3 GB) moves in about
 // 0.1 s instead of the second or two that fresh pageable memory took.
 void* pinned_alloc(uint64_t bytes) {
@@ -2404,6 +2407,7 @@ const flyx_backend_api kApi = {
     prefetch_inputs,      // ABI 131: host-side read-ahead of PLE rows and on-disk vision weights
     seq_commit,           // ABI 137: runtime/runner.cpp
     checkpoint_drop,
+    batch_rows,
 };
 
 }  // namespace flyx::cuda

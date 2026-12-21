@@ -3921,6 +3921,9 @@ int replay_head(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* sample) {
   return 0;
 }
 
+// A round of several sequences holds FLYX_MAX_ROWS rows in all, whatever the model.
+int32_t batch_rows(flyx_bmodel*) { return FLYX_MAX_ROWS; }
+
 // The float64 reference runs each sequence's round in turn: what each gets alone, by definition.
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n) {
@@ -4118,6 +4121,7 @@ const flyx_backend_api kApi = {
     nullptr,  // prefetch_inputs: cpu_ref keeps every table and weight in host memory it reads in place
     nullptr,  // seq_commit: a sequence's memory is its own from seq_new on
     nullptr,  // checkpoint_drop: a checkpoint is a copy made at once
+    batch_rows,
 };
 
 }  // namespace

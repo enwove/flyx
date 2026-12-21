@@ -1977,6 +1977,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   }
   prefill_align_ = actual_align;
   unmerged_chunk_ = 0;
+  batch_rows_ = std::clamp(int(api_->batch_rows(bm_)), FLYX_MAX_ROWS, FLYX_MAX_WIDE_ROWS);
 
   // 2. Lower execution plans on the open handle.
   {
