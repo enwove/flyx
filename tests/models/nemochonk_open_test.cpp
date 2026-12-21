@@ -12,7 +12,8 @@
 //     blocks (Q8_0, MXFP4);
 //   - the refusals of design 6.3 and 6.7 on the fixture's bad/ copies, each naming what it refuses; the sidecar whose
 //     token_embd differs loads, saying the MTP drafts with the model's; drafters the model has no weights for, and
-//     MXFP4 experts given 16-bit inputs, refused.
+//     MXFP4 experts given inputs other than 8-bit ones (--activations bf16, mxfp8, mxfp8/q8, exact), refused;
+//     --activations exact on the F32 file set, whose experts are not in GGML blocks, opens.
 //
 //   nemochonk_open_test <nemochonk assets dir>
 #include <cstdio>
@@ -274,8 +275,9 @@ void test_refusals(const std::string& dir) {
     refused(std::string("--drafter ") + drafter, open(dir + "/nemochonk-nano-F32.gguf", {}, o),
             std::string("nemochonk: no weights for drafter ") + drafter);
   }
-  // MXFP4 experts take 8-bit inputs only (their squared ReLU as llama.cpp computes it).
-  for (const char* how : {"bf16", "mxfp8"}) {
+  // MXFP4 experts take 8-bit inputs only (their squared ReLU as llama.cpp computes it): bf16, MXFP8 and, with exact,
+  // binary16 ones refused.
+  for (const char* how : {"bf16", "mxfp8", "mxfp8/q8", "exact"}) {
     interfaces::ModelOptions o;
     o.activations = how;
     refused(std::string("--activations ") + how, open(dir + "/nemochonk-flash-MXFP4.gguf", {}, o),
@@ -285,6 +287,11 @@ void test_refusals(const std::string& dir) {
   q8.activations = "q8";
   const Opened eight = open(dir + "/nemochonk-flash-MXFP4.gguf", {}, q8);
   check(eight.model != nullptr, "--activations q8 on MXFP4 experts: " + eight.error);
+  // Experts held as float32 are not GGML blocks: exact leaves their inputs as they are.
+  interfaces::ModelOptions exact;
+  exact.activations = "exact";
+  const Opened f32 = open(dir + "/nemochonk-nano-F32.gguf", {}, exact);
+  check(f32.model != nullptr, "--activations exact on the F32 file set (float32 experts): " + f32.error);
 }
 
 }  // namespace
