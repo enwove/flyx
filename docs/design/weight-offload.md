@@ -230,6 +230,34 @@ The backend options `expert_cache_mb`, `expert_cache_static` and `expert_cache_p
 prints the share of the routed experts found on the GPU, those copied and those read in place; with `-v` for each
 prompt too.
 
+#### Why these defaults
+
+Measured on an RTX 5060 Ti 8 GB (PCIe 5.0 x8, driver 610.88, Windows 11), medians of three interleaved runs of
+`flyx bench MODEL --prompts bench/prompts/moe_offload.jsonl --limit N -n 128 --ctx 8192 --no-spec --no-lookup -v`, the
+cache automatic against `--backend-opt expert_cache_mb=0` (the experts a reply's layout places stay, the others are
+read from host memory). The replies' tokens are the same.
+
+| Model (prompts) | Experts a layer on the device | Routed experts on the device, off / on | Decode tok/s, off / on |
+|---|---:|---:|---:|
+| Inkling-2-Mini UD-IQ2_XXS (6) | 66 of 128 | 84.8% / 94.8% | 46.5 / 59.3 |
+| gpt-oss-20b MXFP4 (4) | 10 of 32 | 61.3% / 75.9% | 29.8 / 46.8 |
+| Gemma 4 26B-A4B UD-Q4_K_XL (4) | 23 of 128 | 37.3% / 71.0% | 38.6 / 61.5 |
+
+On Gemma 4 26B-A4B, `expert_cache_static=50` (the hottest half of each layer's residents never replaced) found 66.5%
+of the routed experts on the device and decoded 56.6 tok/s; `expert_cache_prior=32` found 71.0% at 61.4 tok/s. So every
+resident is a slot (`expert_cache_static=0`) and the prior has no weight (`expert_cache_prior=0`). A round copied 0.42,
+0.96 and 2.3 experts a layer on the three models.
+
+On an RTX 5090 32 GB (PCIe 4.0 x16, driver 595.112.13, Linux), Mistral 5 NemoChonk Nano MXFP4 decodes slower with
+the cache: 142.7 tok/s (270 of 512 experts a layer, 94.9% of the routed experts on the device) against 153 to 156
+without it (`expert_cache_mb=0` with `FLYX_DECODE_EXPERTS=400`, with graphs and without), in `flyx bench --no-spec`
+on 4 chat prompts of 256 tokens at `--ctx 16384`, two interleaved runs. Without the cache the layout gives its hot
+layers up to 400 experts, where the cache gives every layer the same part.
+
+`cuda_op_test --filter expert_cache_rate` times the two kernels: 3.0 us a layer when every routed expert is on the
+device, and one launch copies experts of 3.54 MB at 19 to 23 GB/s where the copy engine moves 21 to 25.5 GB/s, from
+16 blocks to 256 alike.
+
 ## Dense layer streaming
 
 A plan can keep dense weights resident or stream them for the steps that need them. A streamed
