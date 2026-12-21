@@ -12,17 +12,25 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "core/exec/fused_batch_launch.h"
+#include "core/exec/generation.h"
 #include "core/exec/scheduler.h"
+#include "core/grammar/grammar.h"
+#include "core/interfaces/model.h"
 #include "core/os/os.h"
+#include "core/session/session.h"
+#include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -42,6 +50,7 @@ struct Reply {
   bool unavailable = false;
   int finish = 0;
   int new_tokens = 0;
+  int grammar_fixes = 0;  // tokens its grammar refused and that were chosen again
   double first_ms = 0, last_ms = 0;  // the first piece of text, the last event
   std::atomic<bool> started{false};  // text has arrived: the request is running
   std::thread reader;
@@ -59,6 +68,7 @@ struct Reply {
         superseded = ev.superseded;
         finish = ev.result.usage.finish_reason;
         new_tokens = ev.result.usage.new_tokens;
+        grammar_fixes = ev.result.grammar_fixes;
         reuse = ev.result.reuse;
         reused = ev.result.usage.reused_tokens;
         return;
@@ -1232,6 +1242,376 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
   refuse_from = refuse_count = 0;
 }
 
+// The backend as the mode batch-limits sees it: what it is asked for the sequences of the requests it watches (each
+// known by its prompt's token), and when it says that a sequence's oldest round has run (ready(): the reference
+// backend has run each by the time the call that gave it returns, so "not yet" is the mode's rule).  The rule counts
+// calls, not time: a loaded machine changes how long the mode takes, not what it sees.
+namespace watch {
+// ready() calls a sequence's only round in flight is "not yet" run for: the scheduler's next passes come first, and
+// launch the next round behind it where it has one, so rounds run two a sequence deep as on a device that takes a
+// round's time.
+constexpr int kLooks = 2;
+// "Not yet" answers in a row, nothing sent to the backend or read from it between them: the scheduler goes round
+// with nothing to do.
+constexpr int kIdle = 8;
+// ready() calls for one sequence with nothing sent or read for it after which the mode's rule is dropped: a mode gone
+// wrong ends failing its checks, not holding its requests to their time limit.
+constexpr int kPatience = 20000;
+
+struct Seq {
+  int32_t who = -1;  // the request: its prompt's token
+  // Its rounds:
+  int launched = 0;      // gone out
+  int in_flight = 0;     // and not read
+  int deep = 0;          // gone out in a batch of several sessions behind one of its own in flight
+  int masked = 0;        // their first token held by a mask
+  int first_n = 0;       // the sessions of the batch the first went out in (0: its generation's launch)
+  int first_beside = 0;  // the other watched sequences with a round in flight as the first went out
+  int asked = 0;  // ready() calls since its last pass or round went out, or its last result was read
+};
+
+std::mutex mu;
+std::condition_variable cv;
+std::map<const flyx_seq*, Seq> seqs;
+std::vector<int32_t> tokens;        // the prompts watched (none: no request is)
+std::map<int32_t, int> beside;      // a prompt's first pass goes out once the test has sent this many requests
+bool (*not_yet)(Seq&) = nullptr;    // the mode's rule for ready(), asked with mu held
+int sent = 0;                       // requests the test has sent since begin()
+int idle = 0;                       // "not yet" answers in a row (kIdle)
+
+Seq* known(const flyx_seq* s) {
+  const auto it = seqs.find(s);
+  return it == seqs.end() ? nullptr : &it->second;
+}
+Seq* of(int32_t token) {
+  for (auto& [s, q] : seqs)
+    if (q.who == token) return &q;
+  return nullptr;
+}
+// A rule's "not yet" for rounds two deep (kLooks).
+bool waits_for_next(const Seq& q) { return q.in_flight == 1 && q.asked <= kLooks; }
+
+// A prompt's pass goes out.
+void pass_out(const flyx_seq* s, const int32_t* t, int32_t n) {
+  std::unique_lock<std::mutex> lock(mu);
+  if (n <= 0 || std::find(tokens.begin(), tokens.end(), t[0]) == tokens.end()) return;
+  Seq& q = seqs[s];
+  if (q.who != t[0]) {  // the request's first pass
+    q = Seq();
+    q.who = t[0];
+    if (const auto need = beside.find(t[0]); need != beside.end())
+      cv.wait_for(lock, std::chrono::seconds(10), [&] { return sent >= need->second; });
+  }
+  idle = 0;
+  q.asked = 0;
+}
+int prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  pass_out(s, t, n);
+  return cpu->prefill(p, s, t, n, g);
+}
+int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+  pass_out(s, in->tokens, in->n);
+  return cpu->prefill_ex(p, s, in, g);
+}
+
+int ready(flyx_seq* s) {
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (Seq* q = known(s); q && not_yet) {
+      if (++q->asked > kPatience) {
+        not_yet = nullptr;
+      } else if (not_yet(*q)) {
+        if (++idle >= kIdle) cv.notify_all();
+        return 0;
+      }
+    }
+  }
+  return cpu->ready(s);
+}
+
+int read(flyx_seq* s, flyx_round_result* out) {
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (Seq* q = known(s)) {
+      idle = 0;
+      q->asked = 0;
+      if (q->in_flight > 0) --q->in_flight;  // else the reply's first token, which its prompt's last pass chose
+    }
+  }
+  return cpu->read(s, out);
+}
+
+// Rounds went out: launch_batch's of n sessions, or the one a generation launched itself.
+void went_out(flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n, bool batch) {
+  std::lock_guard<std::mutex> lock(mu);
+  bool watched = false;
+  for (int32_t i = 0; i < n; ++i) {
+    Seq* q = known(s[i]);
+    if (!q) continue;
+    watched = true;
+    if (q->in_flight > 0) q->deep += batch && n > 1;
+    if (q->launched == 0) q->first_n = batch ? n : 0;
+    q->masked += g[i] && g[i]->mask;
+    ++q->launched;
+    ++q->in_flight;
+    q->asked = 0;
+  }
+  if (!watched) return;
+  idle = 0;
+  for (int32_t i = 0; i < n; ++i)
+    if (Seq* q = known(s[i]); q && q->launched == 1)
+      for (const auto& [t, o] : seqs) q->first_beside += &o != q && o.in_flight > 0;
+}
+int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  const int rc = cpu->launch(p, s, g);
+  if (rc == 0) went_out(&s, &g, 1, false);
+  return rc;
+}
+int launch_batch(flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
+  const int rc = cpu->launch_batch(p, s, g, n);
+  if (rc == 0) went_out(s, g, n, true);
+  return rc;
+}
+
+// The reference backend's table with the watch in it.
+flyx_backend_api table() {
+  flyx_backend_api t = *cpu;
+  t.prefill = prefill;
+  t.prefill_ex = prefill_ex;
+  t.ready = ready;
+  t.read = read;
+  t.launch = launch;
+  t.launch_batch = launch_batch;
+  return t;
+}
+
+// From here on the requests of these prompts are watched under the mode's rule (no prompts: none is).
+void begin(std::vector<int32_t> prompts, std::map<int32_t, int> first_beside = {}, bool (*rule)(Seq&) = nullptr) {
+  std::lock_guard<std::mutex> lock(mu);
+  seqs.clear();
+  tokens = std::move(prompts);
+  beside = std::move(first_beside);
+  not_yet = rule;
+  sent = idle = 0;
+}
+// Until the scheduler goes round with nothing to do (kIdle); false: it did not within 10 s.
+bool wait_idle() {
+  std::unique_lock<std::mutex> lock(mu);
+  return cv.wait_for(lock, std::chrono::seconds(10), [] { return idle >= kIdle; });
+}
+Seq seen(int32_t token) {
+  std::lock_guard<std::mutex> lock(mu);
+  const Seq* q = of(token);
+  return q ? *q : Seq();
+}
+}  // namespace watch
+
+// A request whose prompt is 64 of one token (the watch knows it by that token), greedy to its limit.
+Request token_prompt(int32_t token, int limit) {
+  Request r;
+  r.label = std::to_string(token);
+  r.chat = false;
+  r.tokens.assign(64, token);
+  r.gen.max_new_tokens = limit;
+  r.gen.ignore_eos = true;
+  return r;
+}
+// send(), counted by the watch (watch::beside).
+std::unique_ptr<Reply> send_watched(Scheduler& sched, const Request& rq) {
+  auto r = send(sched, rq);
+  std::lock_guard<std::mutex> lock(watch::mu);
+  ++watch::sent;
+  watch::cv.notify_all();
+  return r;
+}
+
+// Rounds of several sessions (Scheduler::launch_rounds, launch_batch), two a session deep, as each session's alone:
+// none goes out past a request's max_new_tokens (Generation::round_ready: the tokens it has and its rounds in flight,
+// a token each at least), and a reply's opening round goes out masked where its grammar allows one token there
+// (prepare_round, through commit_round), no other round of the batch or of the sessions masked; the replies their own
+// alone, drafted and plain.
+constexpr int32_t kLimitTokens[3] = {81, 82, 83};  // the prompts of the requests without a grammar
+int32_t limits_awaited = -1;  // the prompt of the request the others' rounds stay unread for until it begins (-1: none)
+bool limits_not_yet(watch::Seq& q) {
+  if (q.in_flight > 0 && limits_awaited >= 0 && !watch::of(limits_awaited)) return true;
+  return watch::waits_for_next(q);
+}
+
+void check_batch_limits(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  const flyx_backend_api watched = watch::table();
+  flyx_test_delegate(&watched);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  eo.lookup = false;  // a session that looks its drafts up holds one round in flight
+  eo.lookup_given = true;
+  eo.adaptive = false;
+  so.max_sessions = 3;
+
+  // Plain decoding, a token a round, three requests beside one another from their prompts' first passes on: each
+  // launches its limit less one round (its prompt's last pass chooses the first token), the two that end beside
+  // another some of theirs in batches of several sessions behind one of their own in flight.
+  {
+    const int limit[3] = {12, 24, 64};
+    std::string alone[3];
+    {
+      Scheduler sched(model, eo, so);
+      if (!sched.ok(&err)) return check(false, err);
+      for (int i = 0; i < 3; ++i) {
+        auto r = send(sched, token_prompt(kLimitTokens[i], limit[i]));
+        r->wait();
+        alone[i] = r->text;
+      }
+    }
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    limits_awaited = -1;
+    watch::begin({kLimitTokens[0], kLimitTokens[1], kLimitTokens[2]}, {{kLimitTokens[0], 3}}, limits_not_yet);
+    std::unique_ptr<Reply> r[3];
+    for (int i = 0; i < 3; ++i) r[i] = send_watched(sched, token_prompt(kLimitTokens[i], limit[i]));
+    for (auto& x : r) x->wait();
+    for (int i = 0; i < 3; ++i) {
+      const watch::Seq q = watch::seen(kLimitTokens[i]);
+      check(r[i]->done && r[i]->new_tokens == limit[i] && r[i]->text == alone[i] && q.launched == limit[i] - 1 &&
+                (i == 2 || q.deep > 0),
+            "plain decoding, " + std::to_string(limit[i]) + " tokens beside two other requests: " +
+                std::to_string(q.launched) + " rounds launched, " + std::to_string(q.deep) +
+                " in batches of several sessions behind one of its own; its text " +
+                (r[i]->text == alone[i] ? "" : "not ") + "its own alone " + r[i]->error);
+    }
+    watch::begin({});
+  }
+
+  // A reply whose grammar allows one token after its first (the first token's text, then a constant), sent while two
+  // requests' rounds are in flight and unread (the scheduler going round with nothing to do), theirs read from its
+  // prompt's first pass on: its opening round goes out masked, beside a round in flight of each of theirs (plain
+  // decoding: in one batch with theirs; with MTP's drafts: in the batch the planner gives it), its only round and the
+  // only one masked, no token chosen again; the three replies as alone, drafted and plain.
+  std::string tag;
+  int32_t grammar_token = -1;
+  {
+    Engine e;
+    if (!e.load(model, eo, &err)) return check(false, "load for the grammar's prompt: " + err);
+    const int vocab = e.model().desc().vocab;
+    for (int32_t token = 90; token < 120 && tag.empty(); ++token) {
+      Session s(&e);
+      if (!s.init(&err)) return check(false, "session for the grammar's prompt: " + err);
+      GenerateRequest rq;
+      rq.prompt.assign(64, token);
+      rq.max_new_tokens = 2;
+      rq.ignore_eos = true;
+      GenerateResult res;
+      std::vector<int32_t> greedy;
+      generate(s, rq,
+               [&](std::string_view, const int32_t* t, int nt) {
+                 greedy.insert(greedy.end(), t, t + nt);
+                 return true;
+               },
+               &res, &err);
+      if (greedy.size() < 2) continue;
+      const std::string first = e.tokenizer().decode({greedy[0]});
+      if (first.empty()) continue;
+      for (const char* rest : {"XYZ_UNIQUE_918273", "QWERTY_SENTINEL_42", "ALPHA_BETA_GAMMA_99"}) {
+        try {
+          const std::string cand =
+              nlohmann::json{{"type", "structural_tag"},
+                             {"format", {{"type", "const_string"}, {"value", first + rest}}}}
+                  .dump();
+          std::string why;
+          auto m = e.grammar().matcher(cand, &why);
+          if (!m || !m->accept(greedy[0])) continue;
+          std::vector<uint32_t> bits(size_t((vocab + 31) / 32), 0);
+          m->allowed(bits.data());
+          int allowed = 0;
+          int32_t only = -1;
+          for (int32_t id = 0; id < vocab; ++id)
+            if (bits[size_t(id) / 32] >> (id % 32) & 1u) ++allowed, only = id;
+          if (allowed == 1 && only != greedy[1]) {  // unmasked, its round would choose a token the grammar refuses
+            tag = cand;
+            grammar_token = token;
+            break;
+          }
+        } catch (const std::exception&) {  // a first token whose text is no UTF-8 of its own
+        }
+      }
+    }
+  }
+  if (tag.empty()) return check(false, "no prompt whose first token a grammar of a single next token follows");
+  const int kLong = 96;  // their rounds go on until its reply has ended: it ends some ten rounds past its first pass
+  std::string texts[2][3];  // plain and drafted: the grammar's request, then the two beside it
+  for (int drafted = 0; drafted < 2; ++drafted) {
+    EngineOptions o = eo;
+    if (drafted) {
+      o.speculative = true;
+      o.drafter = "mtp";
+      o.width = 3;
+    }
+    const std::string how = drafted ? "drafted" : "plain";
+    std::string alone[3];
+    int alone_fixes = -1;
+    {
+      Scheduler sched(model, o, so);
+      if (!sched.ok(&err)) return check(false, err);
+      auto m = sched.engine()->grammar().matcher(tag, &err);
+      if (!m) return check(false, "the grammar: " + err);
+      Request constrained = token_prompt(grammar_token, 2);
+      constrained.gen.grammar = m.get();
+      auto r = send(sched, constrained);
+      r->wait();
+      alone[0] = r->text;
+      alone_fixes = r->grammar_fixes;
+      for (int i = 0; i < 2; ++i) {
+        auto lead = send(sched, token_prompt(kLimitTokens[i], kLong));
+        lead->wait();
+        alone[i + 1] = lead->text;
+      }
+    }
+    Scheduler sched(model, o, so);
+    if (!sched.ok(&err)) return check(false, err);
+    auto m = sched.engine()->grammar().matcher(tag, &err);
+    if (!m) return check(false, "the grammar: " + err);
+    limits_awaited = grammar_token;
+    watch::begin({kLimitTokens[0], kLimitTokens[1], grammar_token}, {{kLimitTokens[0], 2}}, limits_not_yet);
+    auto lead0 = send_watched(sched, token_prompt(kLimitTokens[0], kLong));
+    auto lead1 = send_watched(sched, token_prompt(kLimitTokens[1], kLong));
+    const bool unread = watch::wait_idle();
+    Request constrained = token_prompt(grammar_token, 2);
+    constrained.gen.grammar = m.get();
+    auto r = send_watched(sched, constrained);
+    r->wait();
+    lead0->wait();
+    lead1->wait();
+    const watch::Seq q = watch::seen(grammar_token);
+    const watch::Seq l0 = watch::seen(kLimitTokens[0]), l1 = watch::seen(kLimitTokens[1]);
+    watch::begin({});
+    check(unread && q.launched == 1 && q.masked == 1 && q.first_n >= (drafted ? 1 : 3) && q.first_beside == 2 &&
+              l0.masked == 0 && l1.masked == 0 && r->done && r->new_tokens == 2 && r->grammar_fixes == 0 &&
+              alone_fixes == 0,
+          how + ": the opening round under a grammar of one token, sent while two requests' rounds are in flight" +
+              (unread ? "" : " (they never were unread)") + ": " + std::to_string(q.launched) + " round, " +
+              std::to_string(q.masked) + " masked, in a batch of " + std::to_string(q.first_n) + " beside " +
+              std::to_string(q.first_beside) + " of theirs in flight; " + std::to_string(l0.masked + l1.masked) +
+              " of theirs masked; " + std::to_string(r->grammar_fixes) + " tokens chosen again (alone " +
+              std::to_string(alone_fixes) + ") " + r->error);
+    check(lead0->done && lead1->done && lead0->new_tokens == kLong && lead1->new_tokens == kLong &&
+              l0.launched <= kLong - 1 && l1.launched <= kLong - 1 &&
+              (drafted || l0.launched + l1.launched == 2 * (kLong - 1)),
+          how + ": the two beside it launch no round past their limits (" + std::to_string(l0.launched) + " and " +
+              std::to_string(l1.launched) + " rounds for " + std::to_string(kLong) + " tokens each) " + lead0->error +
+              lead1->error);
+    check(r->text == alone[0] && lead0->text == alone[1] && lead1->text == alone[2],
+          how + ": the three replies as each alone");
+    texts[drafted][0] = r->text;
+    texts[drafted][1] = lead0->text;
+    texts[drafted][2] = lead1->text;
+  }
+  check(texts[1][0] == texts[0][0] && texts[1][1] == texts[0][1] && texts[1][2] == texts[0][2],
+        "drafted == plain: the grammar's request and the two beside it");
+}
+
 // Observe every publication and launch in scheduler order.
 struct FusedLaunchLog {
   std::vector<size_t> published;          // the items whose home was published, in call order
@@ -1333,6 +1713,10 @@ int main(int argc, char** argv) {
   if (mode == "made-ahead") {
     check_made_ahead(argv[1], eo, so);
     return flyx::test::finish("scheduler sessions made ahead");
+  }
+  if (mode == "batch-limits") {
+    check_batch_limits(argv[1], eo, so);
+    return flyx::test::finish("scheduler batch limits");
   }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {
