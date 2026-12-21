@@ -1245,11 +1245,14 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
 // The backend as the modes batch-limits, newcomer and newcomer-hold see it: what it is asked for the sequences of the
 // requests they watch (each known by its prompt's token), and when it says that a sequence's pass or oldest round has
 // run (ready(): the reference backend has run each by the time the call that gave it returns, so "not yet" is a
-// mode's rule).  The rules count calls, not time: a loaded machine changes how long a mode takes, not what it sees.
+// mode's rule).  The rules count calls, not time.  The scheduler asks ready() after each step that makes the next
+// conversation's session beside the rounds too (prepare_beside_rounds: a step, and more by its clock, while every
+// request has its first token read and a round in flight), so the pass in which a rule's count runs out can differ
+// from one run to the next.
 namespace watch {
-// ready() calls a sequence's only round in flight is "not yet" run for: the scheduler's next passes come first, and
-// launch the next round behind it where it has one, so rounds run two a sequence deep as on a device that takes a
-// round's time.
+// ready() calls a sequence's only round in flight is "not yet" run for: the scheduler's next pass at least comes
+// first, and launches the next round behind it where it has one, so rounds run two a sequence deep as on a device
+// that takes a round's time.
 constexpr int kLooks = 2;
 // "Not yet" answers in a row, nothing sent to the backend or read from it between them: the scheduler goes round
 // with nothing to do.
