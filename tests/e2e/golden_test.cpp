@@ -5183,9 +5183,9 @@ int main(int argc, char** argv) {
       const auto& c0 = g["cases"][0];
       const auto prompt = c0["prompt"].get<std::vector<int32_t>>();
       const auto want = c0["tokens"].get<std::vector<int32_t>>();
-      const auto hp_path = std::filesystem::path(dir) /
-                           ("hand_plan_guard_" + (variant.empty() ? "default" : variant) + "_" +
-                            std::to_string(std::hash<std::string>{}(model)) + ".json");
+      // The plan's file is this process's own: registrations of one variant and model run at once.
+      const auto hp_path = std::filesystem::temp_directory_path() /
+                           ("flyx-hand-plan-" + std::to_string(os::process_id()) + ".json");
       {
         std::ofstream f(hp_path, std::ios::binary | std::ios::trunc);
         f << R"({"shape":{"rows":32,"order":"pass_by_pass","pass_rows":32},"default_keep":"resident","rules":[]})";
