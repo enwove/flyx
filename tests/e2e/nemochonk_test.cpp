@@ -11,8 +11,9 @@
 //                  more), however close the entry's indexer and router choices (the least gap is printed).  CUDA's
 //                  plain rounds within 0.04 of cpu_ref's on the same file (the MXFP4 set's: within what its 8-bit
 //                  inputs move);
-//   test_passes    CUDA: the entries' passes of 1, 5 and 16 rows, each size counted apart, near the golden's CUDA copy,
-//                  which rounds what CUDA's passes do and cpu_ref does not (pass_rule);
+//   test_passes    CUDA: the entries' passes of 1, 5 and 16 rows and the long prompts' of 5, 16 and 32, each size
+//                  counted apart, near the golden's CUDA copy, which rounds what CUDA's passes do and cpu_ref does not
+//                  (pass_rule);
 //   test_alone     CUDA: tokens each alone in a sequence, from a plain round and from a pass, within 0.04 of the CUDA
 //                  copy (the MXFP4 set's: half or more of them);
 //   test_greedy    every case's tokens (every set's: the cases are those every engine copy decodes alike); with its
@@ -372,39 +373,50 @@ struct PassRule {
   double within, share;
 };
 
-// A prompt pass runs its gated delta products on gdn_chunk's bf16 products (numerics.md), which move these models'
-// logits by 0.1, and by more than 1 after a selection they turn: cpu_ref's distance from a pass says little, the CUDA
-// copy's, which rounds as the pass does, whether the rounding is all there is.  Not every row's: where the order of
-// CUDA's float32 sums turns a rounding, and that one of the closest selections, the rows that read it lie further off.
+// A prompt pass runs its gated delta products on gdn_chunk's bf16 products (numerics.md), and one of more than 16 rows
+// its linears and its attention on bf16 and binary16 inputs.  They move these models' logits by 0.1, and by more than 1
+// after a selection they turn: cpu_ref's distance from a pass says little, the CUDA copy's, which rounds as the pass
+// does, whether the rounding is all there is.  Not every row's: where the order of CUDA's float32 sums turns a
+// rounding, and that one of the closest selections, the rows that read it lie further off.
 PassRule pass_rule(const FileSet& set, int rows) {
   // Every linear's 8-bit inputs step in a sequence: what those steps move a typical row.
   if (steps(set)) return {typical_move(set), 1. / 2};
+  // So many values rounded that float32's order alone moves a row by 0.1 (make_nemochonk.py's Nudged).
+  if (rows > FLYX_MAX_ROWS) return {0.2, 2. / 3};
   // The BF16 set's MXFP4 experts take 8-bit inputs too.  Once one has stepped, the state keeps the rows after it 0.02
   // to 0.06 off: two thirds of the passes of 1 and 5 rows are within 0.04 all the same, of 16 rows within 0.06.
   if (set.name == "BF16" && rows == FLYX_MAX_ROWS) return {0.06, 2. / 3};
   return {kCudaFromFloat64, 2. / 3};
 }
 
-// CUDA's prompt passes against the golden's CUDA copy: each logits entry's prompt in passes of 1, 5 and 16 rows, each
-// pass's last row, the passes of each size held to pass_rule by themselves (the one-row passes, which run a round's
-// one-row kernels, are most of the rows).
+// CUDA's prompt passes against the golden's CUDA copy, each pass's last row: the logits entries' prompts in passes of
+// 1, 5 and 16 rows, the long prompts in passes of 5, 16 and 32 (each of these of more than 16 rows, 6 of the 13 after
+// another one).  The passes of each size are held to pass_rule by themselves: they run different kernels, and the
+// one-row passes are many.
 //
-// The F32 and BF16 sets' passes of 5 rows alone refuse a pass wrong in one way: the recurrence in float32 or its chunks
-// counted from the pass's start instead of position 0, the streams' or the convolution's state not read, a query 1.02
-// times itself, a block's output 1.05 times itself.  The MXFP4 set's, as wide as its 8-bit steps, refuse the state not
-// read and a GDP's or an MLP's output 1.05 times itself, not an attention's.
+// Of the F32 and BF16 sets, the passes of 5 rows and those of 16 each refuse a pass wrong in one way: the recurrence in
+// float32 or its chunks counted from the pass's start instead of position 0, the streams' or the convolution's state
+// not read, a query 1.02 times itself, a block's output 1.05 times itself.  Those of more than 16 rows refuse these in
+// one flavour or both, but for the chunks' start (theirs is a multiple of 32) and, in the BF16 set, the float32
+// recurrence.  The MXFP4 set's, as wide as its 8-bit steps, refuse at 5 and 16 rows the state not read, a query 1.02
+// times itself and a GDP's or an MLP's output 1.05 times itself, not an attention's or the latent experts'.
 void test_passes(const FileSet& set, bool fused) {
   auto engine = load(set, options(set, "cuda", fused, Mode::kPlain));
   const char* how = engine->prefill_align() > 1 ? "chunked" : "rowwise";  // whether the GPU runs gdn_chunk
   std::map<int, Near> sizes;  // rows a pass
-  for (const Json& entry : set.golden->at("logits"))
-    for (const auto& [size, copy] : entry.at("engine").at(set.name).at("cuda_passes").at(how).items()) {
+  auto hold = [&](const Json& prompt, const Json& copies) {
+    for (const auto& [size, copy] : copies.at(how).items()) {
       const int rows = std::stoi(size);
-      const auto ends = pass_ends(engine.get(), ints(entry.at("prompt")), rows);
+      const auto ends = pass_ends(engine.get(), ints(prompt), rows);
       require(ends.size() == copy.size(), set.label() + ": the golden's passes of " + size + " rows");
       Near& near = sizes.try_emplace(rows, Near{pass_rule(set, rows).within}).first->second;
       for (size_t i = 0; i < ends.size(); ++i) near.add(apart(ends[i].data(), copy[i].get<std::vector<double>>()));
     }
+  };
+  for (const Json& entry : set.golden->at("logits"))
+    hold(entry.at("prompt"), entry.at("engine").at(set.name).at("cuda_passes"));
+  for (const Json& entry : set.golden->at("long_passes"))
+    hold(entry.at("prompt"), entry.at("cuda_passes").at(set.name));
   for (const auto& [rows, near] : sizes) {
     const std::string what = set.label() + " passes of " + std::to_string(rows) + (rows == 1 ? " row" : " rows");
     std::printf("%s: %s\n", what.c_str(), near.text().c_str());

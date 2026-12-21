@@ -37,6 +37,7 @@ and golden_nemochonk_<f>.json, one for all three (their weights decode to the sa
                  "coarse_max_abs": how far the bf16 copy's logits are, SELECTIONS, "mtp": {SELECTIONS},
                  "engine": {set: {"logits": [T][vocab], SELECTIONS, "cuda_passes": PASSES}}}],
      "alone": {"tokens", "cuda": {set: {"round": [tokens][vocab], "pass": [tokens][vocab]}}},
+     "long_passes": [{"prompt", "cuda_passes": {set: PASSES}}],
      "cases": [{"prompt", "tokens", "min_margin", SELECTIONS,
                 "penalty": {"presence", "frequency", "tokens", "min_margin", "differs"} or null,
                 "mtp_rounds": [{"pos", "anchor", "drafts", "n", "margins", ("logits64": [3][vocab], the first two)}],
@@ -55,11 +56,13 @@ inputs for the weights it stores in GGML blocks (the MTP's head aside) and binar
 computes exactly and which move the MXFP4 set's logits further than the bf16 copy's.
 
 "cuda_passes" and "alone" are each set's CUDA copy (CudaCopy, 6 decimals): the engine copy with what the CUDA backend
-rounds beside, K/V in binary16 and a prompt pass's gated delta product on bf16 products ("chunked"; "rowwise" as a GPU
-without gdn_chunk runs it).  "cuda_passes": the entry's prompt in passes of PASS_ROWS rows (more than 16 rows round the
-linears' inputs too, which the copy does not); "alone": ALONE tokens each at position 0 of a sequence of its own, from a
-plain round and from a pass.  A set of 8-bit inputs steps where one crosses from an 8-bit value to the next, and what is
-computed after a step differs; a token alone is short enough for most of them to meet none.
+rounds beside, K/V in binary16, a prompt pass's gated delta product on bf16 products ("chunked"; "rowwise" as a GPU
+without gdn_chunk runs it) and, in a pass of more than 16 rows, the inputs of its linears and its attention.  An
+entry's: its prompt in passes of PASS_ROWS rows.  "alone": ALONE tokens each at position 0 of a sequence of its own,
+from a plain round and from a pass.  "long_passes": prompts of LONG_LENGTHS tokens in passes of LONG_PASS_ROWS rows,
+kept where float32's own roundings (Nudged) leave the logits of their passes of more than 16 rows within LONG_NEAR.
+A set of 8-bit inputs steps where one crosses from an 8-bit value to the next, and what is computed after a step
+differs; a token alone is short enough for most of them to meet none.
 
 The cases decode greedily NEW_TOKENS tokens past their prompt (no stop) and are kept where every choice leads by
 MIN_MARGIN, a copy that rounds every linear's weights and inputs to bfloat16 makes the same choices, and every engine
@@ -124,7 +127,10 @@ FIRST_TEXT = len(CONTROL)  # prompts draw from the bytes and merges
 MIN_MARGIN, NEW_TOKENS, CASES, LONG_CASES = 0.15, 16, 6, 2
 PENALTY = (1.5, 0.25)  # presence, frequency (make_tiny.py's)
 LOGIT_LENGTHS = (6, 9, 48)  # all visible; just past top_k; past top_k and a prefill chunk of 32
-PASS_ROWS = (1, 5, 16)  # the CUDA copy's prompt passes
+PASS_ROWS = (1, 5, 16)  # the CUDA copy's prompt passes of the logits entries
+ROUND_ROWS = 16  # FLYX_MAX_ROWS: a pass of more runs the prompt passes' kernels
+# prompts whose passes of 32 rows are all of more than ROUND_ROWS, near half of them after another one
+LONG_LENGTHS, LONG_PASS_ROWS, LONG_NEAR, NUDGES = (17, 24, 32, 50, 64, 83, 96), (5, 16, 32), 0.2, 3
 ALONE = 16  # tokens each alone in a sequence
 MTP_WIDTH, MTP_LOGIT_ROUNDS = 3, 2
 
@@ -548,18 +554,43 @@ class Engine(nc.NemoChonk):
         return super()._index_key(b, a).astype(np.float16).astype(np.float64)
 
 
+def binary16(x):
+    return x.astype(np.float16).astype(np.float64)
+
+
 class CudaCopy(Engine):
     """The engine copy with what the CUDA backend rounds beside (docs/design/numerics.md), float64 where it sums in
-    float32: K/V in binary16; and in a prompt pass (chunked) the gated delta product as gdn_chunk computes it on three
-    pseudo-rows a token, every product's operands bf16's.  Its rounds, and its passes on a GPU without gdn_chunk, are
-    the copy not chunked; a pass is one forward call."""
+    float32: K/V in binary16; in a prompt pass (chunked) the gated delta product as gdn_chunk computes it on three
+    pseudo-rows a token, every product's operands bf16's; and in a pass of more than ROUND_ROWS rows, on the tensor
+    cores, bf16 inputs for the float linears and experts and binary16 attention queries and probabilities.  Its rounds,
+    and its passes on a GPU without gdn_chunk, are the copy not chunked; a pass is one forward call."""
 
     def __init__(self, cfg: nc.Config, weights: dict, column: str, chunked: bool):
         super().__init__(cfg, weights, column)
-        self.chunked = chunked
+        self.chunked, self.long = chunked, False
+
+    def forward(self, tokens, state, trace=None):
+        self.long = len(tokens) > ROUND_ROWS
+        return super().forward(tokens, state, trace)
+
+    def _lin(self, x, name):
+        # float32 inputs in every pass: the router and indexer.proj (FLYX_ACT_F32), and the head, which a pass runs on
+        # its last row alone
+        exact = name.endswith(("ffn_gate_inp.weight", "indexer.proj.weight")) or name == "output.weight"
+        return super()._lin(nc.bf16_round(x) if self.long and not exact and name not in self.in_blocks else x, name)
+
+    def _expert(self, x, w):
+        return super()._expert(nc.bf16_round(x) if self.long and not self.experts_in_blocks else x, w)
 
     def _cached(self, rows):
-        return rows.astype(np.float16).astype(np.float64)
+        return binary16(rows)
+
+    def _attend(self, q, keys, values):
+        if not self.long:
+            return super()._attend(q, keys, values)
+        logit = np.einsum("hd,sd->hs", binary16(q), keys) / math.sqrt(q.shape[-1])
+        prob = np.exp(logit - logit.max(-1, keepdims=True))
+        return binary16(prob) @ values / prob.sum(-1, keepdims=True)
 
     def _recurrence(self, S, q, k, v, beta, g, first):
         if not self.chunked:
@@ -593,6 +624,20 @@ class CudaCopy(Engine):
         return out[:, reads].swapaxes(0, 1), S
 
 
+class Nudged(CudaCopy):
+    """A CUDA copy whose linears' outputs are a float32 rounding off, a part in 10^7 (another order of CUDA's float32
+    sums).  That alone moves a pass of more than ROUND_ROWS rows by about 0.1: the values it carries over a bf16 step
+    move what follows, whose roundings then fall otherwise; and by more where they turn a close selection."""
+
+    def __init__(self, cfg: nc.Config, weights: dict, column: str, seed: int):
+        super().__init__(cfg, weights, column, chunked=True)
+        self.rng = np.random.default_rng(seed)
+
+    def _lin(self, x, name):
+        y = super()._lin(x, name)
+        return y * (1 + 1e-7 * self.rng.standard_normal(y.shape))
+
+
 # -- the goldens
 
 def gaps(trace: nc.Trace) -> dict:
@@ -619,6 +664,31 @@ def cuda_passes(cfg, weights, column: str, prompt, sizes) -> dict:
     """PASSES of prompt in passes of each of sizes rows, on a file set of the model."""
     return {how: {str(n): decimals(pass_ends(CudaCopy(cfg, weights, column, how == "chunked"), prompt, n))
                   for n in sizes} for how in ("chunked", "rowwise")}
+
+
+def settled(cfg, weights, column: str, prompt) -> bool:
+    """Whether float32's own roundings, NUDGES times over, leave the logits of prompt's long passes within LONG_NEAR."""
+    rows = max(LONG_PASS_ROWS)
+    want = pass_ends(CudaCopy(cfg, weights, column, chunked=True), prompt, rows)
+    return all(np.abs(pass_ends(Nudged(cfg, weights, column, seed), prompt, rows) - want).max() <= LONG_NEAR
+               for seed in range(NUDGES))
+
+
+def long_passes(cfg, weights, columns, rng) -> list:
+    entries, tries = [], 0
+    for length in LONG_LENGTHS:
+        while True:
+            tries += 1
+            assert tries <= 200, f"{len(entries)} prompts of {len(LONG_LENGTHS)} in {tries - 1}"
+            prompt = [BOS] + [int(t) for t in rng.integers(FIRST_TEXT, VOCAB, length - 1)]
+            # (the MXFP4 set's 8-bit inputs step further than this whatever the prompt)
+            if all(settled(cfg, weights, column, prompt) for column in columns if column != "MXFP4"):
+                break
+        entries.append({"prompt": prompt,
+                        "cuda_passes": {column: cuda_passes(cfg, weights, column, prompt, LONG_PASS_ROWS)
+                                        for column in columns}})
+    print(f"{len(entries)} prompts of long passes in {tries}")
+    return entries
 
 
 def alone(cfg, weights, columns) -> dict:
@@ -727,6 +797,7 @@ def golden(flavour: str, cfg: nc.Config, model, files) -> dict:
             "min_margin": MIN_MARGIN, "penalty": list(PENALTY),
             "logits": logit_entries(model, coarse, engines, rng),
             "alone": alone(cfg, model.w, files),
+            "long_passes": long_passes(cfg, model.w, files, rng),
             "cases": cases}
 
 

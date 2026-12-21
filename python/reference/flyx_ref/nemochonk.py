@@ -471,10 +471,14 @@ class NemoChonk:
                 if trace is not None:
                     gap = score[order[cfg.idx_top_k - 1]] - score[order[cfg.idx_top_k]]
                     trace.index.append((b, visible - 1, tuple(int(s) for s in selected), float(gap)))
-            logit = np.einsum("hd,sd->hs", q[t], keys[selected]) / math.sqrt(DH)
-            prob = np.exp(logit - logit.max(-1, keepdims=True))
-            out[t] = (prob / prob.sum(-1, keepdims=True)) @ values[selected]
+            out[t] = self._attend(q[t], keys[selected], values[selected])
         return self._lin(out.reshape(T, HQ * DH), p + "attn_output.weight")
+
+    def _attend(self, q, keys, values):
+        """One position's attention [heads, dim]: its queries q [heads, dim] over the selected keys and values."""
+        logit = np.einsum("hd,sd->hs", q, keys) / math.sqrt(q.shape[-1])
+        prob = np.exp(logit - logit.max(-1, keepdims=True))
+        return (prob / prob.sum(-1, keepdims=True)) @ values
 
     def _cached(self, rows):
         """An attention's keys or values as its cache keeps them."""
