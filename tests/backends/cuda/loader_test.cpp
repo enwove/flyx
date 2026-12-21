@@ -88,6 +88,11 @@ int registered_at_host_forced = -1;
 // The device's memory query (cudaMemGetInfo, gpu_memory's first call) refused the next this many times, its error left
 // as the runtime's last, as a driver's refusal leaves it.
 int mem_info_refusals = 0;
+// The waits of the shared prefill buffers' resize (device_synchronize): the 1-indexed one that answers `sync_error`
+// once the device has waited (0 = none), as WDDM answers a wait while the machine's memory is short.
+int sync_calls = 0;
+int sync_fail_at = 0;
+cudaError_t sync_error = cudaSuccess;
 
 void reset_resource_faults() {
   stream_calls = 0;
@@ -110,6 +115,9 @@ void reset_resource_faults() {
   device_pointer_moved = false;
   registered_at_host_forced = -1;
   mem_info_refusals = 0;
+  sync_calls = 0;
+  sync_fail_at = 0;
+  sync_error = cudaSuccess;
 }
 
 // Whether this device reads registered pages at the host's address (cudaDevAttrCanUseHostPointerForRegisteredMem: 1 on
@@ -252,6 +260,73 @@ void oom_paths() {
   room_error = true;
   require(seq_size(&m, &layout, &size) == -1, "other arena errors retain their status");
   room_error = false;
+}
+
+// The shared prefill buffers when a resize of them fails after the driver made it: a narrower plan gives granules
+// back in place, the device's wait after that answers out of memory (as WDDM answers a wait while the machine's
+// memory is short) and the rows the buffers had are refused their room.  The model keeps the buffers of the rows it
+// records, so a plan of those rows, which lowers with no resize, runs passes whose tokens and residual rows lie
+// apart: the two writes of such a pass (prefill_ex's tokens, its kernels' rows) leave the tokens whole.
+void prefill_rows_after_failed_resize() {
+  if (!vmm_supported()) {
+    std::printf("  skip prefill_rows_after_failed_resize: the driver maps no memory\n");
+    return;
+  }
+  constexpr int kRows = 1024, kFewer = 32;
+  flyx_bmodel m;
+  m.hidden = 4096;  // 16 MiB of residual rows at 1,024 rows: granules that 32 rows give back
+  m.vocab = m.need.k_max = 64;
+  flyx_node node{FLYX_NODE_COMMIT, 0, 0};
+  flyx_program wide{FLYX_PHASE_PREFILL, 0, kRows, 1, &node};
+  flyx_program narrow = wide;
+  narrow.max_rows = kFewer;
+  flyx_plan* plan = nullptr;
+  require(lower(&m, &wide, &plan) == 0 && plan && m.prefill_rows == kRows, "shared prefill buffers of 1,024 rows");
+  plan_free(plan);
+  plan = nullptr;
+  const void* const base = m.prefill_vmm->data();
+  const size_t mapped = m.prefill_vmm->mapped_bytes();
+  require(prefill_carried_bytes(&m, kFewer, LayerMajor{}, nullptr) + vmm_granularity() <= mapped,
+          "32 rows take fewer granules than 1,024");
+
+  // Of the resize's two waits, the one after the buffers changed fails; the retry of 1,024 rows asks for room once.
+  reset_resource_faults();
+  sync_fail_at = 2;
+  sync_error = cudaErrorMemoryAllocation;
+  refuse_room = true;
+  const size_t rooms = room_calls;
+  const int rc = lower(&m, &narrow, &plan);
+  const int waits = sync_calls;
+  refuse_room = false;
+  reset_resource_faults();
+  require(rc == FLYX_ERR_OOM && !plan && !device_lost() && waits == 2 && room_calls == rooms + 1,
+          "a narrower plan refused at its resize's last wait, the rows the buffers had refused their room");
+  require(m.prefill_rows == kRows && m.prefill_vmm->data() == base && m.prefill_vmm->mapped_bytes() == mapped &&
+              m.prefill_vmm_ptr == base && m.prefill_bytes == mapped &&
+              m.prefill_vmm_bytes.load(std::memory_order_relaxed) == mapped,
+          "the buffers of 1,024 rows stay where they were mapped, and their record with them");
+
+  require(lower(&m, &wide, &plan) == 0 && plan && sync_calls == 0, "a plan of the rows recorded lowers with no resize");
+  const RowBufs& b = m.prefill_bufs;
+  const size_t token_bytes = size_t(kRows) * sizeof(int), row_bytes = size_t(kRows) * m.hidden * sizeof(float);
+  const auto at = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  require(b.tokens && b.choice && b.x && at(b.tokens) >= at(base) && at(b.x) + row_bytes <= at(base) + mapped,
+          "the buffers of the rows recorded lie in the mapping");
+  std::vector<int> tokens(kRows), got(kRows);
+  std::iota(tokens.begin(), tokens.end(), 1);
+  CK(cudaMemcpy(b.tokens, tokens.data(), token_bytes, cudaMemcpyHostToDevice));
+  CK(cudaMemset(b.x, 0xff, row_bytes));
+  CK(cudaMemcpy(got.data(), b.tokens, token_bytes, cudaMemcpyDeviceToHost));
+  size_t changed = 0;
+  for (int i = 0; i < kRows; ++i) {
+    if (got[size_t(i)] != tokens[size_t(i)]) ++changed;
+  }
+  const size_t token_room = at(b.choice) - at(b.tokens);
+  require(token_room >= token_bytes && changed == 0,
+          ("1,024 rows recorded after a resize refused late: " + std::to_string(token_room) +
+           " B carved for their tokens, " + std::to_string(changed) + " tokens changed by their rows")
+              .c_str());
+  plan_free(plan);
 }
 
 // NVML's figures as gpu_memory makes them the device's free and total memory on Windows: the total less what the
@@ -5882,6 +5957,12 @@ cudaError_t test_cuda_mem_get_info(size_t* free, size_t* total) {
   return cudaMemGetInfo(free, total);
 }
 
+cudaError_t test_cuda_device_synchronize() {
+  const cudaError_t e = cudaDeviceSynchronize();
+  ++sync_calls;
+  return sync_fail_at > 0 && sync_calls == sync_fail_at ? sync_error : e;
+}
+
 cudaError_t test_cuda_registered_at_host_address(int* yes, int device) {
   if (registered_at_host_forced >= 0) return *yes = registered_at_host_forced, cudaSuccess;
   return cudaDeviceGetAttribute(yes, cudaDevAttrCanUseHostPointerForRegisteredMem, device);
@@ -6310,6 +6391,7 @@ int main(int argc, char** argv) {
     graph_host_copies();
     single_row_bank_and_gather();
     oom_paths();
+    prefill_rows_after_failed_resize();
     resource_oom_and_retry();
     memory_figures();
     pieces_and_alias();
