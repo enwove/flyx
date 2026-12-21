@@ -1459,6 +1459,17 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     if (resolved.expert_hybrid_given && ((path == "hybrid" && !resolved.expert_hybrid) ||
                                         (path == "mapped" && resolved.expert_hybrid)))
       return fail("CUDA expert_path and expert_hybrid conflict. Set only one.");
+    // An option that hands experts to the CPU is refused on a model whose experts it cannot compute.  There
+    // expert_path=exact, which names no processor, only the GPU's bits, is the mapped path.
+    if (const std::string why = cpu_path_refusal(*desc); !why.empty()) {
+      if (path == "exact") resolved.expert_path = int(ExpertPath::mapped);
+      const auto given = ExpertPath(resolved.expert_path);
+      if (given == ExpertPath::hybrid)
+        return fail(why + ". Use expert_path=mapped instead of expert_path=" + expert_path_name(given) + ".");
+      if (resolved.expert_hybrid)
+        return fail(why + ". Use expert_path=mapped instead of expert_hybrid=" +
+                    std::to_string(resolved.expert_hybrid) + ".");
+    }
     audit::start(resolved.alloc_audit.c_str());
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
     try {

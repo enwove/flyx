@@ -392,6 +392,10 @@ set_tests_properties(nemochonk_cpu_ref PROPERTIES FIXTURES_REQUIRED nemochonk_mo
 flyx_add_unit_test(nemochonk_open_test models/nemochonk_open_test.cpp)
 add_test(NAME nemochonk_open COMMAND nemochonk_open_test ${nemochonk_assets})
 set_tests_properties(nemochonk_open PROPERTIES FIXTURES_REQUIRED nemochonk_models)
+# NemoChonk's tree and manifests on the fixture's file sets: every weight in one object, by its name (pure CPU).
+flyx_add_unit_test(nemochonk_tree_test models/nemochonk_tree_test.cpp)
+add_test(NAME nemochonk_tree COMMAND nemochonk_tree_test ${nemochonk_assets})
+set_tests_properties(nemochonk_tree PROPERTIES FIXTURES_REQUIRED nemochonk_models)
 # Qwen4's model-private tree and prefill manifest on the tiny fixtures, no speculation (pure CPU, no CUDA).
 flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
 add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})

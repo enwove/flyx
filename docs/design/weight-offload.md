@@ -139,8 +139,11 @@ automatic choice on a server. See [plan files](../../tools/plans/README.md) for 
 Leave the expert options unset for automatic routing. Use `expert_path=mapped` or
 `expert_hybrid=0` for GPU-only execution. On supported layers `expert_path=hybrid` or
 `expert_hybrid=1` / `2` requests CPU work for eligible pinned groups. Conflicting choices
-fail at load. Use a prefill plan to control placement. The legacy CPU-only path, fixed
-share, mode and take-cache options are retired. See [backend options](../server.md).
+fail at load. NemoChonk's experts (squared ReLU, on latent rows) run on the GPU's paths
+only: resident, read in place from host memory, or paged in groups. No plan gives them to
+the CPU, and `expert_path=hybrid` and `expert_hybrid=1` / `2` fail at load for them, naming
+the layer. Use a prefill plan to control placement. The legacy CPU-only path, fixed share,
+mode and take-cache options are retired. See [backend options](../server.md).
 
 **Paged CPU work.** The model owns one `CpuExecution` and shares its workers across sessions.
 Each session owns its mapped mailbox for inputs, jobs, results and completion tickets. Its host

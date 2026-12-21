@@ -79,7 +79,7 @@ struct LatentExperts : OneBlock {
     e.gate = e.up = -1;
     e.gate_up = experts(n, kExpertInter, width);  // gateless: their up alone
     e.down = experts(n, width, kExpertInter);
-    e.post_conv = e.res_query = -1;
+    e.post_conv = e.res_query = e.sconv = -1;
     e.gate_b = e.up_b = e.down_b = e.router_logit_b = -1;
     e.mlp = e.latent_down = e.latent_up = -1;
     e.latent_norm = none();

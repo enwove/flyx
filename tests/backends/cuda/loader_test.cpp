@@ -1730,10 +1730,12 @@ constexpr interfaces::abi_checks::Implemented kRuns{
     .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
     .relu2 = true, .latent_moe = true};
 
-// Opens a description as a model's file gives it: "" where it opens (then closed), else the backend's error.
-std::string open_refusal(const flyx_model_desc& desc) {
+// Opens a description as a model's file gives it, with the backend's `options`: "" where it opens (then closed), else
+// the backend's error.
+std::string open_refusal(const flyx_model_desc& desc, const char* options = nullptr) {
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options opts{};
+  opts.options = options;
   flyx_bmodel* bm = nullptr;
   const int rc = api->open(&desc, &opts, &bm);
   if (rc == 0) {
@@ -2554,6 +2556,8 @@ void mtp_moe_beside_mlp_is_drafter() {
             "the MLP beside an MTP layer's experts is the drafter's, held at the MTP's precision");
     require(sk.block_is_paged.at(kBeside),
             "the MLP beside an MTP layer's experts is paged with the drafter's weights, never a fixed block");
+    require(sk.is_draft.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.expert_layers.empty(),
+            "an MTP layer's experts are the drafter's too (its layer part, whole), never a layer of cold experts");
     const std::vector<::flyx::models::drafters::DrafterWeightPart> named =
         ::flyx::models::drafters::drafter_weight_parts(
             desc, [&](int w) -> uint64_t { return w >= 0 && w < kWeights ? views[w].nbytes : 0; });
@@ -3465,6 +3469,55 @@ void backend_abilities_report() {
   model.prefill_launch_rows = 4096;
   require(flyx_backend_query_abilities(api, &model, &abilities) == 0 && abilities.prefill_launch_rows == 4096,
           "a model whose kernels launch fewer rows: theirs");
+}
+
+// Experts the CPU computes none of and open refuses the CPU options for (cpu_path_refusal): latent ones, NemoChonk's
+// squared-ReLU experts on latent rows, and SwiGLU's on latent rows too; squared-ReLU experts on hidden rows are refused
+// nothing (Nemotron-H's).  open refuses each option that hands them to the CPU, naming the first such layer; the mapped
+// path, exact (which names no processor) and no option are not refused for it.  An MTP layer's MoE is the drafter's: it
+// refuses nothing.  With no such option the planner has no CPU work for these layers either: their capability bits have
+// none (paged_test.cpp's latent and squared-ReLU layers, tests/core/plan/cold_layer_caps_test.cpp).
+void experts_without_cpu_path() {
+  using M = ::flyx::test::cpu_ref::LatentExperts;
+  const std::string at = "moe block " + std::to_string(M::kMoe) + ": its experts have no CPU path ";
+  M model;
+  require(cpu_path_refusal(model.desc) == at + "(latent experts)", "NemoChonk's experts");
+  {
+    M wide;  // its latent layer dense: the squared-ReLU experts on hidden rows alone
+    wide.blocks[M::kMoe] = wide.blocks[M::kSwiglu];
+    require(cpu_path_refusal(wide.desc).empty(), "squared-ReLU experts on the hidden rows: no option refused");
+    wide.blocks[M::kWide].moe.act = FLYX_MOE_SWIGLU;
+    wide.blocks[M::kWide].moe.latent = M::kLatent;
+    require(cpu_path_refusal(wide.desc) ==
+                "moe block " + std::to_string(M::kWide) + ": its experts have no CPU path (latent experts)",
+            "latent experts");
+  }
+  {
+    M draft;  // the latent layer an MTP layer's, the other experts gone
+    draft.blocks[M::kWide] = draft.blocks[M::kSwiglu];
+    draft.blocks[M::kMlp] = flyx_block{};
+    draft.blocks[M::kMlp].kind = FLYX_BLOCK_MTP;
+    draft.blocks[M::kMlp].mtp.mlp = M::kMoe;
+    require(cpu_path_refusal(draft.desc).empty(), "an MTP layer's experts are the drafter's");
+  }
+  for (const char* option : {"expert_path=hybrid", "expert_hybrid=1", "expert_hybrid=2"}) {
+    const std::string error = open_refusal(model.desc, option);
+    require(error == at + "(latent experts). Use expert_path=mapped instead of " + option + ".",
+            (std::string("open refuses ") + option + " (" + error + ")").c_str());
+  }
+  for (const char* option : {"", "expert_path=auto", "expert_path=mapped", "expert_path=mapped,expert_hybrid=0",
+                             "expert_path=exact", "expert_path=exact,moe_nvfp4_rounds=mma"}) {
+    const flyx_backend_api* api = flyx_backend_get_api();
+    flyx_open_options opts{};
+    opts.options = option;
+    flyx_bmodel* bm = nullptr;
+    const int rc = api->open(&model.desc, &opts, &bm);
+    const std::string error = rc ? api->last_error() : "";
+    const int path = rc ? -1 : bm->opt.expert_path, want = option[0] && !std::strstr(option, "auto") ? 1 : 0;
+    if (!rc) api->close(bm);
+    require(rc == 0 && path == want,
+            (std::string("open takes \"") + option + "\", exact as mapped (" + error + ")").c_str());
+  }
 }
 
 // The descriptor checks that share a drafter's or a table's line with main's kinds (layer_major_refusal).  A kv-shared
@@ -7159,6 +7212,7 @@ int main(int argc, char** argv) {
     backend_abilities_report();
     pinned_budget_left();
     copy_layout();
+    experts_without_cpu_path();
     new_kinds_in_descriptor_checks();
     mlp_body_stages();
     pool_vmm_buf_lifecycle();
