@@ -4081,4 +4081,483 @@ void test_attention_rows_packed() {
   rows_packed_tree_case(128, 4, 2, 700, false, 200, 16);
 }
 
+namespace {
+
+// A sequence's cache of `slots` positions in a format, zeroed: K, V and (FP8, NVFP4) their scales.
+struct SeqsCache {
+  KvRef kv;
+  size_t bytes = 0, scales = 0;  // of K (as of V), of K's scales (as of V's)
+};
+SeqsCache seqs_cache(int slots, int nkv, int hd, kv_storage::KvFormat fmt, int ring) {
+  SeqsCache c;
+  c.bytes = size_t(slots) * size_t(kv_storage::row_bytes(nkv, hd, fmt));
+  c.kv.k = dev<uint8_t>(c.bytes);
+  c.kv.v = dev<uint8_t>(c.bytes);
+  c.kv.fmt = fmt;
+  c.kv.ring = ring;
+  if (fmt != kv_storage::KvFormat::binary16) {
+    c.scales = size_t(slots) * nkv * sizeof(float);
+    c.kv.ks = dev<float>(size_t(slots) * nkv);
+    c.kv.vs = dev<float>(size_t(slots) * nkv);
+  }
+  return c;
+}
+void free_cache(const SeqsCache& c) {
+  for (void* p : std::initializer_list<void*>{c.kv.k, c.kv.v, c.kv.ks, c.kv.vs})
+    if (p) CK(cudaFree(p));
+}
+
+const char* seqs_format(kv_storage::KvFormat fmt) {
+  return fmt == kv_storage::KvFormat::nvfp4 ? "NVFP4" : fmt == kv_storage::KvFormat::fp8 ? "FP8" : "binary16";
+}
+
+// A scratch's rows from `first` on, of K values: what a round of several sequences hands a sequence's own launch.
+Scratch scratch_from_row(const Scratch& sc, int first, int K, bool q8) {
+  Scratch out = sc;
+  const size_t off = size_t(first) * size_t(K);
+  if (q8) {
+    out.q8 += off;
+    out.q8_scale += off / 32;
+    out.q8_sums += off / 16;
+    out.q8_round_cap -= off;
+  } else {
+    out.planes += off;
+    out.planes_rows -= first;
+  }
+  return out;
+}
+
+enum SeqsInto { kSeqsRows, kSeqsParts, kSeqsEight };  // float32 rows; the split's bf16 parts; its 8 bits
+struct SeqsCase {
+  int hd, rot, nh, nkv;
+  kv_storage::KvFormat fmt;
+  std::vector<int> rows;       // each sequence's rows
+  int ctx_lo, ctx_hi;          // each sequence's position: one of [ctx_lo, ctx_hi]
+  int gap = 0;                 // rows of no sequence before the last sequence's
+  int window = 0, ring = 0;
+  SeqsInto into = kSeqsRows;
+  int from = -1;               // KernelOptions::rows_mma_from (-1: as it is)
+  int parts = 0;               // ... rows_mma_parts
+  bool q_e4m3 = false, fp8_mma = false, per_head = false;
+  bool sinks = false, qk_norm = true, yarn = false, sections = false, bias = false;
+  bool table = false;   // the pairs' rotary factors a table of the layer's own
+  bool q_only = false;  // the prep of a layer that reads another's K/V: q alone, no cache written
+  float v_eps = 0.f;
+};
+
+// One launch of attn_prep_seqs and of attention_seqs for the case's sequences against attn_prep and attention for
+// each sequence on its own rows: q, every sequence's cache whole, and the output rows, byte for byte; the rows of no
+// sequence as they were.
+void seqs_case(const SeqsCase& c, const std::string& how) {
+  const int n = int(c.rows.size()), nh = c.nh, nkv = c.nkv, hd = c.hd, w = nh * hd;
+  const int ld = 2 * w + 2 * nkv * hd, k_off = 2 * w, v_off = k_off + nkv * hd;  // [q | gate | k | v]
+  seed("attention of several sequences", hd, c.rot, nh, nkv, int(c.fmt), n, c.ctx_lo, c.ctx_hi, c.window, c.ring,
+       int(c.into), c.from, c.parts, int(c.per_head), int(c.sinks), int(c.yarn), int(c.sections), int(c.table),
+       int(c.q_only));
+  const double theta = 1e6;
+  KernelOptions ko = opts(TL);
+  if (c.from >= 0) ko.rows_mma_from = c.from;
+  ko.rows_mma_parts = c.parts;
+  ko.rows_mma_q8 = c.q_e4m3;
+  ko.fp8_mma = c.fp8_mma;
+  if (c.per_head) ko.attention = kAttnPerHead;
+  Launch L = TL;
+  L.opt = &ko;
+  MRoPE mrope{};
+  if (c.yarn) {  // the layer's YaRN factors, the plain ones of its theta and dims registered beside them
+    mrope.yarn = RopeYaRN::from(ops::rope_yarn_params(8.0, 64, 32.0, 1.0, 0.0, 1.0, 0));
+    rope_register(theta, c.rot);
+    rope_register(theta, c.rot, mrope.yarn);
+  }
+  if (c.sections) {
+    mrope.sec[0] = c.rot / 8;
+    mrope.sec[1] = c.rot / 8;
+    mrope.sec[2] = c.rot / 4;
+  }
+  double* drope = nullptr;
+  if (c.table) {
+    std::vector<double> factors(size_t(c.rot / 2));
+    for (double& f : factors) f = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+    drope = dev<double>(factors.size());
+    CK(cudaMemcpy(drope, factors.data(), factors.size() * sizeof(double), cudaMemcpyHostToDevice));
+  }
+  // The sequences: rows one after the other, a position, a rotary offset and two caches each (attn_prep's and
+  // attention's, [0]; the one launch's, [1]) holding the same positions before it.
+  struct Seq {
+    int first, rows, pos;
+    DevParams* P;
+    SeqsCache cache[2];
+  };
+  std::vector<Seq> seqs(static_cast<size_t>(n));
+  int total = 0, deepest = 0;
+  for (int i = 0; i < n; ++i) {
+    Seq& q = seqs[size_t(i)];
+    if (i == n - 1) total += c.gap;
+    q.first = total;
+    q.rows = c.rows[size_t(i)];
+    q.pos = c.ctx_lo + int(rng() % unsigned(c.ctx_hi - c.ctx_lo + 1));
+    total += q.rows;
+    deepest = std::max(deepest, q.pos);
+    DevParams hp{};
+    hp.position = q.pos;
+    hp.rope_delta = c.sections ? 3 * i : 0;
+    q.P = dev<DevParams>(1);
+    CK(cudaMemcpy(q.P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+  }
+  const float offset = 1.0f, scale = float(1.0 / std::sqrt(hd));
+  const int splits = round_splits(hd, nkv);
+  float *dqn = c.qk_norm ? up(randv(hd, 0.2)) : nullptr, *dkn = c.qk_norm ? up(randv(hd, 0.2)) : nullptr;
+  float* dbias = c.bias ? up(randv(size_t(ld), 0.5)) : nullptr;
+  float* dsinks = c.sinks ? up(randv(nh)) : nullptr;
+  // The positions before the round: rows of one random buffer (a sequence's from a row of its own), through attn_prep.
+  const int before = deepest + n;
+  float *dpre = up(randv(size_t(std::max(before, 1)) * ld)), *dqpre = dev<float>(size_t(std::max(before, 1)) * w);
+  DevParams* P0 = params(0);
+  for (int i = 0; i < n; ++i) {
+    Seq& q = seqs[size_t(i)];
+    const int slots = c.ring > 0 ? c.ring : q.pos + q.rows + 16;
+    for (int k = 0; k < 2; ++k) q.cache[k] = seqs_cache(slots, nkv, hd, c.fmt, c.ring);
+    const int start = c.ring > 0 ? std::max(0, q.pos - c.ring) : 0;  // a ring holds its last positions
+    if (q.pos > start)
+      attn_prep(dpre + size_t(i + start) * ld, ld, 0, k_off, v_off, dqn, dkn, offset, 1e-6f, theta, c.rot, nh, nkv, hd,
+                q.pos - start, P0, kPosPosition, false, dqpre, q.cache[0].kv, 0, start, nullptr, 0, mrope, dbias,
+                nullptr, c.v_eps, drope);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(q.cache[1].kv.k, q.cache[0].kv.k, q.cache[0].bytes, cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(q.cache[1].kv.v, q.cache[0].kv.v, q.cache[0].bytes, cudaMemcpyDeviceToDevice));
+    if (q.cache[0].scales) {
+      CK(cudaMemcpy(q.cache[1].kv.ks, q.cache[0].kv.ks, q.cache[0].scales, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(q.cache[1].kv.vs, q.cache[0].kv.vs, q.cache[0].scales, cudaMemcpyDeviceToDevice));
+    }
+  }
+  float* dqkv = up(randv(size_t(total) * ld));
+  float *dq[2] = {dev<float>(size_t(total) * w), dev<float>(size_t(total) * w)};
+  float *dout[2] = {dev<float>(size_t(total) * w), dev<float>(size_t(total) * w)};
+  float* part = dev<float>(attention_partial_floats(total, nh, hd, splits));
+  const Scratch& sc = *TL.scratch;
+  const bool q8 = c.into == kSeqsEight;
+  std::vector<uint8_t> out[2];
+  bool took = true;
+  for (int k = 0; k < 2; ++k) {  // a launch a sequence, then one launch
+    CK(cudaMemset(dq[k], 0xff, size_t(total) * w * 4));
+    CK(cudaMemset(dout[k], 0xff, size_t(total) * w * 4));
+    if (c.into == kSeqsParts)
+      for (int i = 0; i < 3; ++i) CK(cudaMemset(sc.plane(i, total, w, "test"), 0xff, size_t(total) * w * 2));
+    if (q8) poison_q8(sc, size_t(total) * w);
+    float* y = c.into == kSeqsRows ? dout[k] : nullptr;
+    if (k == 0) {
+      for (const Seq& q : seqs) {
+        if (!q.rows) continue;
+        attn_prep(dqkv + size_t(q.first) * ld, ld, 0, k_off, v_off, dqn, dkn, offset, 1e-6f, theta, c.rot, nh,
+                  c.q_only ? 0 : nkv, hd, q.rows, q.P, kPosPosition, false, dq[0] + size_t(q.first) * w,
+                  c.q_only ? KvRef{} : q.cache[0].kv, 0, 0, nullptr, 0, mrope, dbias, nullptr, c.v_eps, drope);
+        const Scratch own = scratch_from_row(sc, q.first, w, q8);
+        Launch seq_L = L;
+        if (!y) seq_L.scratch = &own;
+        attention(dq[0] + size_t(q.first) * w, q.cache[0].kv, nh, nkv, hd, q.rows, true, 0, scale, q.P,
+                  dqkv + size_t(q.first) * ld + w, ld, y ? y + size_t(q.first) * w : nullptr, w, part, splits, seq_L, 0,
+                  c.window, nullptr, dsinks, FlashForms{}, q8);
+      }
+    } else {
+      std::vector<AttnSeq> table, prep;  // (the prep's: no cache where it makes q alone)
+      for (const Seq& q : seqs) {
+        table.push_back(AttnSeq{q.cache[1].kv, q.P, q.first, q.rows});
+        prep.push_back(AttnSeq{c.q_only ? KvRef{} : q.cache[1].kv, q.P, q.first, q.rows});
+      }
+      took = attention_seqs_takes(table.data(), n, nh, nkv, hd, c.window, L);
+      if (took) {
+        attn_prep_seqs(prep.data(), n, dqkv, ld, 0, k_off, v_off, dqn, dkn, offset, 1e-6f, theta, c.rot, nh,
+                       c.q_only ? 0 : nkv, hd, dq[1], 0, mrope, dbias, c.v_eps, drope);
+        attention_seqs(table.data(), n, dq[1], nh, nkv, hd, scale, dqkv + w, ld, y, w, part, splits, L, c.window,
+                       dsinks, q8);
+      }
+    }
+    if (c.into == kSeqsRows) {
+      out[k] = down_bytes(dout[k], size_t(total) * w * 4);
+    } else if (c.into == kSeqsParts) {
+      for (int i = 0; i < 3; ++i) {
+        const auto plane = down_bytes(sc.plane(i, total, w, "test"), size_t(total) * w * 2);
+        out[k].insert(out[k].end(), plane.begin(), plane.end());
+      }
+    } else {
+      const Q8Rows rows8 = q8_rows(total, w);
+      out[k].assign(reinterpret_cast<const uint8_t*>(rows8.q.data()),
+                    reinterpret_cast<const uint8_t*>(rows8.q.data()) + rows8.q.size());
+      for (const std::vector<float>* f : {&rows8.d, &rows8.sums})
+        out[k].insert(out[k].end(), reinterpret_cast<const uint8_t*>(f->data()),
+                      reinterpret_cast<const uint8_t*>(f->data() + f->size()));
+    }
+  }
+  SameBytes same;
+  if (!took) same.differ = "attention_seqs_takes refuses them";
+  const std::vector<uint8_t> q1 = down_bytes(dq[1], size_t(total) * w * 4);
+  same.add("q", q1, down_bytes(dq[0], size_t(total) * w * 4));
+  same.add("the output rows", out[1], out[0]);
+  for (int i = 0; i < n; ++i) {
+    const SeqsCache &a = seqs[size_t(i)].cache[0], &b = seqs[size_t(i)].cache[1];
+    const std::string of = " of sequence " + std::to_string(i);
+    same.add("K" + of, down_bytes(b.kv.k, b.bytes), down_bytes(a.kv.k, a.bytes));
+    same.add("V" + of, down_bytes(b.kv.v, b.bytes), down_bytes(a.kv.v, a.bytes));
+    if (a.scales) {
+      same.add("K's scales" + of, down_bytes(b.kv.ks, b.scales), down_bytes(a.kv.ks, a.scales));
+      same.add("V's scales" + of, down_bytes(b.kv.vs, b.scales), down_bytes(a.kv.vs, a.scales));
+    }
+  }
+  // Every row of a sequence written, no other: q, and the output where it is float32 rows.
+  bool exact = true;
+  for (int r = 0, i = 0; r < total; ++r) {
+    while (i < n && r >= seqs[size_t(i)].first + seqs[size_t(i)].rows) ++i;
+    const bool held = i < n && r >= seqs[size_t(i)].first;
+    auto untouched = [&](const std::vector<uint8_t>& rows32) {
+      const auto row = rows32.begin() + size_t(r) * w * 4;
+      return std::all_of(row, row + size_t(w) * 4, [](uint8_t b) { return b == 0xff; });
+    };
+    exact = exact && held != untouched(q1) && (c.into != kSeqsRows || held != untouched(out[1]));
+  }
+  if (!exact) same.differ += std::string(same.differ.empty() ? "" : ", ") + "rows written that no sequence has";
+  std::string what = "hd " + std::to_string(hd) + ", " + std::to_string(nh) + " heads over " + std::to_string(nkv) +
+                     ", " + seqs_format(c.fmt) + ", " + std::to_string(n) + " sequences, " + std::to_string(total) +
+                     " rows at " + std::to_string(c.ctx_lo) + ".." + std::to_string(c.ctx_hi);
+  if (c.window) what += ", window " + std::to_string(c.window);
+  if (c.ring) what += " in a ring of " + std::to_string(c.ring);
+  what += c.into == kSeqsRows ? "" : c.into == kSeqsParts ? ", bf16 parts" : ", 8 bits";
+  same.report(what + (how.empty() ? "" : ", " + how));
+  for (const Seq& q : seqs) {
+    CK(cudaFree(q.P));
+    free_cache(q.cache[0]);
+    free_cache(q.cache[1]);
+  }
+  for (void* p : std::initializer_list<void*>{dqn, dkn, dbias, dsinks, drope, dpre, dqpre, P0, dqkv, dq[0], dq[1],
+                                              dout[0], dout[1], part})
+    if (p) CK(cudaFree(p));
+}
+
+// What one launch does not take: attention_seqs_takes says so, and attention_seqs refuses the table; attn_prep_seqs
+// refuses what the kernels' table does not hold.
+void seqs_refusals() {
+  const int nh = 8, nkv = 2, hd = 64, w = nh * hd, ld = w + 2 * nkv * hd;  // [q | k | v]
+  const auto fp16 = kv_storage::KvFormat::binary16, fp8 = kv_storage::KvFormat::fp8;
+  SeqsCache a = seqs_cache(64, nkv, hd, fp16, 0), b = seqs_cache(64, nkv, hd, fp16, 0);
+  SeqsCache e = seqs_cache(64, nkv, hd, fp8, 0);
+  DevParams* P = params(8);
+  constexpr int kRows = 2 * FLYX_MAX_ROWS, kSplits = 64;
+  float *q = dev<float>(size_t(kRows) * w), *out = dev<float>(size_t(kRows) * w), *qkv = dev<float>(size_t(kRows) * ld);
+  float* part = dev<float>(attention_partial_floats(kRows, nh, hd, kSplits));
+  auto takes = [&](const std::vector<AttnSeq>& t, int window = 0) {
+    const bool ok = attention_seqs_takes(t.data(), int(t.size()), nh, nkv, hd, window, TL);
+    bool thrown = false;
+    try {
+      attention_seqs(t.data(), int(t.size()), q, nh, nkv, hd, 0.125f, nullptr, 0, out, w, part, kSplits, TL, window);
+    } catch (const std::invalid_argument&) {
+      thrown = true;
+    }
+    return ok && !thrown ? 1 : !ok && thrown ? 0 : -1;  // -1: the two disagree
+  };
+  auto preps = [&](const std::vector<AttnSeq>& t) {  // whether attn_prep_seqs takes the table
+    try {
+      attn_prep_seqs(t.data(), int(t.size()), qkv, ld, 0, w, w + nkv * hd, nullptr, nullptr, 0.f, 1e-6f, 1e6, hd, nh,
+                     nkv, hd, q, 0);
+    } catch (const std::invalid_argument&) {
+      return 0;
+    }
+    return 1;
+  };
+  auto with = [](AttnSeq s, auto change) {
+    change(s.kv);
+    return s;
+  };
+  const AttnSeq s0{a.kv, P, 0, 2}, s1{b.kv, P, 2, 3};
+  std::vector<AttnSeq> many;
+  for (int i = 0; i <= kRoundSeqs; ++i) many.push_back(AttnSeq{a.kv, P, i, 1});
+  static uint32_t codes[1];
+  struct Check {
+    const char* what;
+    int got, want;
+  };
+  const Check checks[] = {
+      {"two sequences of one format", takes({s0, s1}), 1},
+      {"a sequence of no rows beside them, its cache of another format", takes({s0, AttnSeq{e.kv, P, 2, 0}, s1}), 1},
+      {"caches of two formats", takes({s0, AttnSeq{e.kv, P, 2, 3}}), 0},
+      {"a cache with a low-bit copy", takes({s0, with(s1, [](KvRef& kv) { kv.kq = codes; })}), 0},
+      {"a cache written in host memory too", takes({s0, with(s1, [](KvRef& kv) { kv.host_writes = true; })}), 0},
+      {"a cache with positions in host memory", takes({s0, with(s1, [](KvRef& kv) { kv.host_from = 4; })}), 0},
+      {"a cache with scales in host memory", takes({s0, with(s1, [](KvRef& kv) { kv.scale_split = 4; })}), 0},
+      {"a pageable layer's cache",
+       takes({s0, with(s1, [](KvRef& kv) { kv.page_ctx = reinterpret_cast<PageGatherCtx*>(codes); })}), 0},
+      {"a cache that keeps first positions beside one that keeps none",
+       takes({s0, with(s1, [](KvRef& kv) { kv.sink = 4; })}), 0},
+      {"a block drafter's cache beside a target's", takes({s0, with(s1, [](KvRef& kv) { kv.saturate = true; })}), 0},
+      {"a ring that keeps first positions, on the per-head kernel",
+       takes({with(s0, [](KvRef& kv) { kv.ring = 32, kv.sink = 4; }),
+              with(s1, [](KvRef& kv) { kv.ring = 32, kv.sink = 4; })}, 8), 0},
+      {"rows of two sequences that cross", takes({s0, AttnSeq{b.kv, P, 1, 3}}), 0},
+      {"a sequence of more than 16 rows", takes({AttnSeq{a.kv, P, 0, FLYX_MAX_ROWS + 1}}), 0},
+      {"a first row past 255", takes({s0, AttnSeq{b.kv, P, UINT8_MAX + 1, 3}}), 0},
+      {"more than 16 sequences", takes(many), 0},
+      {"the prep of two sequences of one format", preps({s0, s1}), 1},
+      {"the prep of caches of two formats", preps({s0, AttnSeq{e.kv, P, 2, 3}}), 0},
+      {"the prep of a cache with a low-bit copy", preps({s0, with(s1, [](KvRef& kv) { kv.kq = codes; })}), 0},
+      {"the prep of a cache written in host memory too",
+       preps({s0, with(s1, [](KvRef& kv) { kv.host_writes = true; })}), 0},
+  };
+  for (const Check& k : checks) {
+    const bool ok = k.got == k.want;
+    std::printf("  %-4s %s: %s\n", ok ? "ok" : "FAIL", k.what, k.want ? "taken" : "refused");
+    g_fail += !ok;
+  }
+  free_cache(a);
+  free_cache(b);
+  free_cache(e);
+  CK(cudaDeviceSynchronize());
+  for (void* p : std::initializer_list<void*>{P, q, out, qkv, part}) CK(cudaFree(p));
+}
+
+// The kernels attn_prep_seqs and attention_seqs launch, as a round graph holds them (expect_graph_params): the prep,
+// each format's tensor-core and grouped kernels, the per-head kernel, the combine with sinks and without.
+void seqs_graph_params() {
+  using kv_storage::KvFormat;
+  const int nh = 8, nkv = 2, hd = 64, w = nh * hd, ld = w + 2 * nkv * hd;  // [q | k | v]
+  constexpr int kRows = 5, kSplits = 64;
+  DevParams* P = params(8);
+  float *q = dev<float>(size_t(kRows) * w), *out = dev<float>(size_t(kRows) * w), *qkv = dev<float>(size_t(kRows) * ld);
+  float *part = dev<float>(attention_partial_floats(kRows, nh, hd, kSplits)), *sinks = dev<float>(nh);
+  cudaStream_t cap;
+  CK(cudaStreamCreateWithFlags(&cap, cudaStreamNonBlocking));
+  std::set<void*> kernels;
+  for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+    SeqsCache a = seqs_cache(64, nkv, hd, fmt, 0), b = seqs_cache(64, nkv, hd, fmt, 0);
+    const AttnSeq t[2] = {{a.kv, P, 0, 2}, {b.kv, P, 2, 3}};
+    for (const bool per_head : {false, true}) {
+      if (per_head && fmt != KvFormat::binary16) continue;  // the per-head kernel reads binary16 caches
+      KernelOptions ko = opts(TL);
+      if (per_head) ko.attention = kAttnPerHead;
+      Launch on = TL;
+      on.st = cap;
+      on.opt = &ko;
+      const std::set<void*> own = launched_kernels(cap, [&] {
+        attn_prep_seqs(t, 2, qkv, ld, 0, w, w + nkv * hd, nullptr, nullptr, 0.f, 1e-6f, 1e6, hd, nh, nkv, hd, q, cap);
+        attention_seqs(t, 2, q, nh, nkv, hd, 0.125f, nullptr, 0, out, w, part, kSplits, on, 0,
+                       per_head ? sinks : nullptr);
+      });
+      kernels.insert(own.begin(), own.end());
+    }
+    free_cache(a);
+    free_cache(b);
+  }
+  CK(cudaStreamDestroy(cap));
+  expect_graph_params("the launches' kernels", kernels);
+  for (void* p : std::initializer_list<void*>{P, q, out, qkv, part, sinks}) CK(cudaFree(p));
+}
+
+}  // namespace
+
+// attn_prep_seqs and attention_seqs (seqs_case, seqs_refusals, seqs_graph_params): 2 to 16 sequences of 1 to 16 rows,
+// of none, at different positions, up to 64 rows in all; every format of cache; each kernel attention_split has for a
+// round's rows (grouped, per head, tensor cores, the latter two in one launch across rows_mma_from) with one and two
+// rows a block; sliding windows flat and over a ring that wraps; sinks; the split's bf16 parts and 8 bits; YaRN beside
+// the plain factors of its theta, M-RoPE sections with a sequence's own offset, a layer's own rotary table, a bias, v
+// normed; a prep that makes q alone; what one launch refuses; its kernels' parameters, which a round graph's kernel
+// node holds.
+void test_attention_seqs() {
+  std::printf("attention of several sequences in one launch\n");
+  using kv_storage::KvFormat;
+  cudaDeviceProp prop{};
+  CK(cudaGetDeviceProperties(&prop, 0));
+  const bool fp8_cores = prop.major * 10 + prop.minor >= 90;  // as the backend sets KernelOptions::fp8_mma
+  const std::vector<int> two = {1, 16}, five = {3, 0, 16, 1, 7};
+  const std::vector<int> sixteen = {1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 4, 3};  // 64 rows
+  const std::vector<int> plain(16, 1), round16 = {5, 2, 8, 1};
+  for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+    // Qwen3.5-4B's heads (G 4: two rows a block of the grouped kernel)
+    for (const auto& rows : {two, five, sixteen, plain}) {
+      SeqsCase c{64, 64, 8, 2, fmt, rows, 5, 300};
+      c.gap = rows.size() == 5 ? 2 : 0;
+      seqs_case(c, "");
+      c.from = 96;  // rows on both sides of it: the tensor cores and the grouped kernel in one launch
+      seqs_case(c, "tensor cores from 96 keys");
+    }
+    for (const SeqsInto into : {kSeqsParts, kSeqsEight})
+      for (const auto& rows : {plain, round16}) {
+        SeqsCase c{64, 64, 8, 2, fmt, rows, 40, 200};
+        c.into = into;
+        c.from = 96;
+        seqs_case(c, "tensor cores from 96 keys");
+      }
+    // the 27B's heads (G 6 of 256 dims: one row a block of the grouped kernel), no q/k norms
+    SeqsCase big{256, 64, 12, 2, fmt, five, 30, 200};
+    big.qk_norm = false;
+    seqs_case(big, "no q/k norms");
+    big.from = 64;
+    big.parts = 3;
+    seqs_case(big, "tensor cores from 64 keys, three parts");
+    // sinks, a bias, v normed; M-RoPE sections, a rotary offset a sequence
+    SeqsCase oss{64, 64, 16, 2, fmt, five, 20, 150};
+    oss.sinks = oss.bias = true;
+    oss.v_eps = 1e-6f;
+    seqs_case(oss, "sinks, bias, v normed");
+    SeqsCase sections{128, 64, 8, 4, fmt, round16, 10, 90};
+    sections.sections = true;
+    seqs_case(sections, "M-RoPE sections");
+    // the rotary factors a table of the layer's own (proportional rotary's)
+    SeqsCase own{64, 64, 8, 2, fmt, five, 10, 90};
+    own.table = true;
+    seqs_case(own, "the layer's rotary table");
+    // YaRN, 1 to 16 rows a sequence, positions on both sides of its original context
+    for (const auto& rows : {two, five, sixteen}) {
+      SeqsCase c{64, 64, 8, 2, fmt, rows, 30, 120};
+      c.yarn = true;
+      seqs_case(c, "YaRN");
+    }
+  }
+  // q in e4m3 over FP8 caches, on the binary16 tensor cores and on the FP8 ones
+  for (const bool fp8_mma : {false, true}) {
+    if (fp8_mma && !fp8_cores) continue;
+    SeqsCase c{128, 64, 16, 2, KvFormat::fp8, five, 5, 300};
+    c.from = 0;
+    c.q_e4m3 = true;
+    c.fp8_mma = fp8_mma;
+    seqs_case(c, fp8_mma ? "q in e4m3" : "q in e4m3 on binary16");
+  }
+  // the per-head kernel (binary16 caches): by the options, and at head dim 512 below its tensor cores' keys
+  SeqsCase heads{32, 8, 4, 2, KvFormat::binary16, sixteen, 0, 100};
+  heads.per_head = true;
+  seqs_case(heads, "per head");
+  SeqsCase wide{512, 128, 4, 2, KvFormat::binary16, five, 4050, 4100};
+  seqs_case(wide, "per head below 4096 keys, tensor cores from them");
+  // a layer that reads another's K/V: its prep makes q alone
+  SeqsCase reads{64, 64, 8, 2, KvFormat::binary16, five, 10, 90};
+  reads.q_only = true;
+  seqs_case(reads, "q alone, another layer's K/V");
+  // G 16 (two warps a row on the tensor cores) and G 1
+  SeqsCase g16{128, 64, 32, 2, KvFormat::fp8, two, 100, 400};
+  g16.from = 128;
+  seqs_case(g16, "tensor cores from 128 keys");
+  SeqsCase g1{32, 32, 4, 4, KvFormat::nvfp4, sixteen, 0, 60};
+  seqs_case(g1, "");
+  // sliding windows: the per-head kernel alone (a window the tensor cores' rows do not reach), both kernels, flat and
+  // over a ring the positions wrap in; FP8 caches (every row on the tensor cores)
+  for (const int ring : {0, 80}) {
+    SeqsCase c{64, 64, 8, 2, KvFormat::binary16, five, 10, 500};
+    c.window = 48;
+    c.ring = ring;
+    c.from = 64;
+    seqs_case(c, "per head");
+  }
+  for (const int ring : {0, 160}) {
+    SeqsCase c{128, 64, 8, 2, KvFormat::binary16, sixteen, 20, 600};
+    c.window = 96;
+    c.ring = ring;
+    c.from = 64;
+    seqs_case(c, "tensor cores from 64 keys");
+    c.sinks = true;
+    seqs_case(c, "tensor cores from 64 keys, sinks");
+  }
+  SeqsCase w8{64, 64, 8, 2, KvFormat::fp8, five, 10, 500};
+  w8.window = 100;
+  w8.ring = 128;
+  seqs_case(w8, "");
+  seqs_refusals();
+  seqs_graph_params();
+}
+
 }  // namespace flyx::optest

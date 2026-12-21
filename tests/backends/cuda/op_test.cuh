@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -155,6 +156,13 @@ inline std::vector<int> down_i(const int* p, size_t n) {
   CK(cudaMemcpy(v.data(), p, n * 4, cudaMemcpyDeviceToHost));
   return v;
 }
+// Device memory as it is.
+inline std::vector<uint8_t> down_bytes(const void* p, size_t n) {
+  CK(cudaDeviceSynchronize());
+  std::vector<uint8_t> b(n);
+  if (n) CK(cudaMemcpy(b.data(), p, n, cudaMemcpyDeviceToHost));
+  return b;
+}
 
 // max |a-b| / max(|b|) for a pair of finite outputs.
 inline double relative_error(const Vec& got, const Vec& want) {
@@ -174,8 +182,52 @@ inline void expect(const std::string& what, const Vec& got, const Vec& want, dou
   if (!ok) ++g_fail;
 }
 
+// The buffers of one case held to the same bytes as another launch's (a float's zeros of either sign and its NaNs
+// told apart): one line for the case, naming the buffers that differ.
+struct SameBytes {
+  std::string differ;
+  size_t bytes = 0;
+  void add(const std::string& buffer, const std::vector<uint8_t>& got, const std::vector<uint8_t>& want) {
+    bytes += want.size();
+    if (got != want) differ += (differ.empty() ? "" : ", ") + buffer;
+  }
+  void report(const std::string& what) {
+    const std::string result = differ.empty() ? "the same " + std::to_string(bytes) + " bytes" : "differ: " + differ;
+    std::printf("  %-4s %s: %s\n", differ.empty() ? "ok" : "FAIL", what.c_str(), result.c_str());
+    if (!differ.empty()) ++g_fail;
+  }
+};
+
 // Launches of the tests: the default stream, the scratch set up in main(), the default options.
 inline Launch TL;
+
+// The kernels a call launches on `st`, as the kernel nodes of its graph name them (the call captured: nothing runs).
+template <class F>
+std::set<void*> launched_kernels(cudaStream_t st, F&& call) {
+  cudaGraph_t g;
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  call();
+  CK(cudaStreamEndCapture(st, &g));
+  size_t count = 0;
+  CK(cudaGraphGetNodes(g, nullptr, &count));
+  std::vector<cudaGraphNode_t> nodes(count);
+  CK(cudaGraphGetNodes(g, nodes.data(), &count));
+  std::set<void*> kernels;
+  for (cudaGraphNode_t n : nodes) {
+    cudaGraphNodeType type;
+    CK(cudaGraphNodeGetType(n, &type));
+    if (type != cudaGraphNodeTypeKernel) continue;
+    cudaKernelNodeParams p{};
+    CK(cudaGraphKernelNodeGetParams(n, &p));
+    kernels.insert(p.func);
+  }
+  CK(cudaGraphDestroy(g));
+  return kernels;
+}
+// The kernels of a launch within the parameters a round graph's kernel node is priced with (backends/cuda/backend.h:
+// kGraphParamBytes, which the round graphs' device-memory tests hold every kernel of a round to), by the driver's own
+// figure of each (cuFuncGetParamInfo, from CUDA 12.4; a skip where it has none).
+void expect_graph_params(const std::string& what, const std::set<void*>& kernels);
 
 // GGML block weights (op_test_blocks.cu): a type and where a file block of it keeps its binary16 scales; n random
 // blocks of it as a file stores them; the file's blocks on the device as the kernels read them.
@@ -418,6 +470,7 @@ void test_attention_staged(int nh, int nkv, int ctx);
 void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
+void test_attention_seqs();
 void test_kv16_saturation();
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, kv_storage::KvFormat fmt);
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8);
@@ -444,6 +497,7 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow);
 void test_qsa_store_bits();
 void test_ple();
 void test_gdn(const GdnDims d, const int rows, const double tol);
+void test_gdn_seqs(const GdnDims d);
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);
 void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows);
 void test_gemm_glu(int M, int I, int K);

@@ -23,6 +23,8 @@
 // tensor-core GEMM).
 //
 // The tests live a family a file (op_test_*.cu); main() runs them in this order.
+#include <cuda.h>
+
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
@@ -30,6 +32,38 @@ void test_attention_swa();
 void test_attention_rows_packed();
 void test_attention_flash_packed();
 void test_attention_flash_tiles();
+
+void expect_graph_params(const std::string& what, const std::set<void*>& kernels) {
+  constexpr size_t kNodeParams = 1024;  // kGraphParamBytes (backends/cuda/backend.h)
+  using ParamInfo = CUresult(CUDAAPI*)(CUfunction, size_t, size_t*, size_t*);
+  void* entry = nullptr;
+  cudaDriverEntryPointQueryResult found{};
+  if (cudaGetDriverEntryPointByVersion("cuFuncGetParamInfo", &entry, 12040, cudaEnableDefault, &found) != cudaSuccess ||
+      found != cudaDriverEntryPointSuccess) {
+    cudaGetLastError();
+    std::printf("  skip %s: the driver does not say a kernel's parameter bytes\n", what.c_str());
+    return;
+  }
+  const ParamInfo info = reinterpret_cast<ParamInfo>(entry);
+  size_t most = 0;
+  bool known = !kernels.empty();
+  for (void* kernel : kernels) {
+    cudaFunction_t f = nullptr;
+    CK(cudaGetFuncBySymbol(&f, kernel));
+    size_t end = 0;  // where the last parameter ends
+    for (size_t i = 0;; ++i) {
+      size_t offset = 0, size = 0;
+      if (info(reinterpret_cast<CUfunction>(f), i, &offset, &size) != CUDA_SUCCESS) break;
+      end = std::max(end, offset + size);
+    }
+    known = known && end > 0;
+    most = std::max(most, end);
+  }
+  const bool ok = known && most <= kNodeParams;
+  std::printf("  %-4s %s: %zu kernels, %zu bytes of parameters at most (a round graph's kernel node: %zu)\n",
+              ok ? "ok" : "FAIL", what.c_str(), kernels.size(), most, kNodeParams);
+  g_fail += !ok;
+}
 }  // namespace flyx::optest
 
 using namespace flyx::optest;
@@ -193,6 +227,7 @@ void test_attention_family() {
   test_attention_rows_packed();
   test_attention_flash_packed();
   test_attention_flash_tiles();
+  test_attention_seqs();
   std::printf("strata attention\n");
   test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile
@@ -344,6 +379,11 @@ void run_shard_attention() {
   test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);             // one-kernel round path, 6 rows, a partial block
   test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);             // one-kernel round path, ck 2
+  test_gdn_seqs(GdnDims{2, 4, 16, 16, 4});                 // tiny model
+  test_gdn_seqs(GdnDims{4, 8, 128, 128, 4});               // Qwen3.5 head dims
+  test_gdn_seqs(GdnDims{4, 8, 128, 128, 4, 0, true});      // Qwen4 sigmoid output gate
+  test_gdn_seqs(GdnDims{2, 4, 64, 48, 4});                 // a partial block of state rows
+  test_gdn_seqs(GdnDims{2, 4, 32, 32, 2});                 // ck 2
   for (const bool bf16_rows : {false, true}) {
     test_gdn_conv_prep(GdnDims{2, 4, 128, 128, 4}, bf16_rows);  // Qwen3.5 head dims
     test_gdn_conv_prep(GdnDims{2, 4, 64, 48, 4}, bf16_rows);    // half the block's dims, a partial value block

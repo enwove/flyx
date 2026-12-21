@@ -1059,29 +1059,6 @@ size_t words_differ(const void* a, const void* b, size_t bytes, unsigned long lo
   CK(cudaMemcpy(&d, count, sizeof(d), cudaMemcpyDeviceToHost));
   return size_t(d);
 }
-// The kernels a call launches on `st`, as the kernel nodes of its graph name them (the call captured: nothing runs).
-template <class F>
-std::set<void*> launched_kernels(cudaStream_t st, F&& call) {
-  cudaGraph_t g;
-  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-  call();
-  CK(cudaStreamEndCapture(st, &g));
-  size_t count = 0;
-  CK(cudaGraphGetNodes(g, nullptr, &count));
-  std::vector<cudaGraphNode_t> nodes(count);
-  CK(cudaGraphGetNodes(g, nodes.data(), &count));
-  std::set<void*> kernels;
-  for (cudaGraphNode_t n : nodes) {
-    cudaGraphNodeType type;
-    CK(cudaGraphNodeGetType(n, &type));
-    if (type != cudaGraphNodeTypeKernel) continue;
-    cudaKernelNodeParams p{};
-    CK(cudaGraphKernelNodeGetParams(n, &p));
-    kernels.insert(p.func);
-  }
-  CK(cudaGraphDestroy(g));
-  return kernels;
-}
 }  // namespace
 
 // The prefill GEMM's configurations on a pass's shapes (numerics.md gemm_tc: C, K), bit for bit on the device (the
