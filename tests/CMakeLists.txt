@@ -1220,10 +1220,14 @@ if(TARGET flyx-cuda)
                        ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
   # A tiny Qwen3 of GGML block weights (tiny_qwen3_gguf.gguf is float32, read as bf16), held to its own plain
   # decoding (golden_quant.json): tree rounds of more than 16 rows on packed weights, a round's GEMMs with 8-bit
-  # inputs a part of the rows a launch and its packed head's rows at once; Q8_0, and Q4_K for the K types' round
-  # kernels.
+  # inputs a part of the rows a launch and its packed head's rows at once, the first 16 rows of each wide lookup
+  # round held to plain decoding's logits bit for bit; Q8_0, and Q4_K for the K types' round kernels and the exact
+  # activation a file of Q4_K MLPs takes (moe_situ).
   flyx_add_golden_test(golden_cuda_quant_q8_0 ARGS cuda quant ${ASSETS}/quant_Q8_0.gguf FIXTURES gguf_assets)
   flyx_add_golden_test(golden_cuda_quant_q4_k ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf FIXTURES gguf_assets)
+  # The Q8_0 file with the exact activation named: every MLP row of its wide rounds on it, as its rounds of 16.
+  flyx_add_golden_test(golden_cuda_quant_q8_0_situ_exact ARGS cuda quant ${ASSETS}/quant_Q8_0.gguf
+                       ENV FLYX_BACKEND_OPTIONS=moe_situ=exact FIXTURES gguf_assets)
   # The tiny gpt-oss at gpt-oss's head dimension, 64 (tiny_gpt_oss_hd64.gguf), held to its own plain decoding
   # (golden_gpt_oss_plain.json): tree rounds of up to 63 drafts on wide rows, whose rows attn_prep takes to their
   # depths' positions (not the pass kernel it takes for heads of 64 without a tree).

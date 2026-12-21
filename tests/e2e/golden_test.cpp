@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -1621,10 +1622,90 @@ void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& pro
             std::to_string(walk.cut) + " cut at a wrong draft)");
 }
 
+// Whether a wide round leaves each of its rows' logits in the session, as the model the engine opened says: CUDA's
+// head scores such a round's rows at once where every head of the model is GGML blocks with inputs in 8 bits
+// (FLYX_ACT_Q8) kept packed (the backend's default, blocks=packed), and 16 rows at a time otherwise, the session's
+// logits then the last 16 rows'.
+bool wide_round_keeps_logits(const flyx_model_desc& d) {
+  bool heads = false;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_HEAD) continue;
+    if (d.weights[d.blocks[i].head.w].activations != FLYX_ACT_Q8) return false;
+    heads = true;
+  }
+  return heads;
+}
+
+// Numerics class R on wide lookup rounds' own rows, of a model whose wide rounds leave their logits
+// (wide_round_keeps_logits): rounds of 31, of 47 and of 63 given drafts, each width one round after another over plain
+// decoding's own continuation of the prompt, give plain decoding's tokens, and each round's first FLYX_MAX_ROWS rows
+// (the rows the ABI's logits reads) the logits of plain decoding's rounds at those rows' positions, bit for bit.  The
+// rounds after a wide one do not show its last layer's MLP (they read the K/V, written before it; a model of one
+// layer: no MLP at all): the round's own logits do.
+void wide_round_logits(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what) {
+  constexpr int kTokens = 320;  // as wide_rounds_of walks
+  const size_t vocab = size_t(plain->model().desc().vocab);
+  flyx_gen_params g{};
+  g.top_p = 1.f;
+  flyx_round_result r{};
+  std::string why;
+  // Plain decoding: ref[0] the prompt's choice, then a token a round; round i's logits at alone[i * vocab].
+  Session sp(plain);
+  if (!init_checked(sp)) return;
+  std::vector<int32_t> ref = gen(sp, prompt, 1).tokens;
+  std::vector<float> alone(size_t(kTokens) * vocab), row(vocab);
+  bool ok = ref.size() == 1;
+  for (int i = 0; ok && i < kTokens; ++i) {
+    ok = launch_on(plain, plain->round_plan(0), sp, &g, &why);
+    if (!ok) break;
+    ok = plain->api()->read(sp.seq(), &r) == 0 && r.n_tokens == 1 &&
+         plain->api()->logits(sp.seq(), 0, alone.data() + size_t(i) * vocab) == 0;
+    if (ok) ref.push_back(r.tokens[0]);
+    else why = plain->api()->last_error();
+  }
+  if (!ok) {
+    check(false, what + ": plain decoding's rounds and their logits: launch and read (" + why + ")");
+    return;
+  }
+  for (size_t k : wide_lookup_plans(*wide)) {
+    const int w = wide->lookup_widths()[k];
+    Session s(wide);
+    if (!init_checked(s)) return;
+    gen(s, prompt, 1);  // the prompt and ref[0], the first round's anchor
+    bool read = true, tokens = true;
+    int rounds = 0, rows = 0, same = 0;
+    // A round at ref[at]: its drafts ref[at + 1 .. at + w], its tokens those and ref[at + w + 1], the next round's
+    // anchor; its row j takes ref[at + j], as plain decoding's round at + j.
+    for (int at = 0; read && tokens && at + w + 1 <= kTokens; at += w + 1, ++rounds) {
+      flyx_gen_params given = g;
+      given.drafts = ref.data() + at + 1;
+      given.n_drafts = w;
+      given.drafts_at = static_cast<int32_t>(prompt.size()) + at + 1;
+      read = launch_on(wide, wide->lookup_plan(k), s, &given, &why);
+      if (read && wide->api()->read(s.seq(), &r) != 0) {
+        read = false;
+        why = wide->api()->last_error();
+      }
+      tokens = read && r.n_accepted == w && r.n_tokens == w + 1 &&
+               std::equal(r.tokens, r.tokens + r.n_tokens, ref.begin() + at + 1);
+      for (int j = 0; tokens && j < FLYX_MAX_ROWS; ++j, ++rows)
+        same += wide->api()->logits(s.seq(), j, row.data()) == 0 &&
+                std::memcmp(row.data(), alone.data() + size_t(at + j) * vocab, vocab * sizeof(float)) == 0;
+    }
+    check(read && tokens && rounds > 0 && same == rows,
+          what + ": " + std::to_string(rounds) + " rounds of " + std::to_string(w + 1) +
+              " rows give plain decoding's tokens, and the first " + std::to_string(FLYX_MAX_ROWS) +
+              " rows of each plain decoding's logits bit for bit (" + std::to_string(same) + " of " +
+              std::to_string(rows) + " rows)" + (read ? "" : " (NOT: launch and read " + why + ")") +
+              (!read || tokens ? "" : " (NOT the tokens: " + std::to_string(r.n_accepted) + " drafts accepted)"));
+  }
+}
+
 void wide_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
   auto plain = make(model, backend, false);
   auto wide = make(model, backend, true, "none", KvFormat::binary16, "wide=1", true);  // lookup rounds only
   wide_rounds_of(plain.get(), wide.get(), prompt, "wide rounds");
+  if (wide_round_keeps_logits(wide->model().desc())) wide_round_logits(plain.get(), wide.get(), prompt, "wide rounds");
 }
 
 flyx_graph_stats graph_stats(Engine* e, Session& s);
