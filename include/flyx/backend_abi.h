@@ -1578,7 +1578,7 @@ typedef struct {
   int32_t lock_auto_from, auto_from;
   int32_t ple_placement;
   /* ple_host_room: the host memory the load may take, available memory less the core's reserves (0: unknown); a PLE
-   * table's placement reads it, and the CUDA backend's expert_path=auto keeps its CPU path inside it. */
+   * table's placement reads it. */
   uint64_t ple_hot_bytes, ple_host_room;
   /* ABI 69: what this process's core ledger gives the backend's CPU pools (core/resources/core_ledger.h).  cpu_cap
    * points at the threads they may keep busy now, their submitting thread included: the ledger lowers it while other

@@ -3742,9 +3742,9 @@ void test_hc() {
 
     // Tiny (H=32, C=4, rank=32, R=3) + multi-CTA-Y (R=5 & R=16, exercising blockIdx.y > 0) + real Flash-Next
     // (H=2560, C=4, rank=320, R=1 & R=4) + real qwen4exp (H=2048, C=4, rank=512, R=1 & R=4) + real Qwen4-35B-A3B
-    // (H=2048, C=4, rank=256: every row count the Q8_0 kernels pick a tile for, R=1, 2, 4, 8, 15 (two y blocks, the
-    // second partial) and 16, each against float64, the unfused path and, row by row, R=1) + multi-pass streams (C=8)
-    // + H > 5120 tail (H=5632).
+    // (H=2048, C=4, rank=256: every row count the Q8_0 kernels pick a tile for, R=1, 2, 4, 8, 12 and 15 (two y blocks,
+    // the second partial) and 16, each against float64, the unfused path and, row by row, R=1) + multi-pass streams
+    // (C=8) + H > 2560 (H=5632: k_hc_scatter_rmsnorm's Cache=kNormCache).
     run_hc_shape(R, C, H, 32, true, "hc tiny(R=3,H=32)");
     run_hc_shape(5, 4, 256, 64, true, "hc multi-y(R=5,H=256)");
     run_hc_shape(16, 4, 256, 64, true, "hc multi-y(R=16,H=256)");
@@ -3774,7 +3774,7 @@ void test_hc() {
       auto* d_wnorm16 = dev<float>(size_t(16) * wwide);
       auto* d_wnorm17 = dev<float>(size_t(17) * wwide);
 
-      // R=16 (k_hc_rmsnorm_spread) vs R=17 (k_hc_scatter_rmsnorm) with x_scat == nullptr: bit-identical rows 0..15.
+      // R=16 (k_hc_rmsnorm_spread) vs R=17 (k_hc_row) with x_scat == nullptr: bit-identical rows 0..15.
       hc_scatter_rmsnorm(nullptr, nullptr, d_win, nullptr, d_wrmsw, 1.f, 1e-6f, d_wnorm16, 16, ws, wh, WL, true, true);
       std::vector<float> sc16(size_t(16) * (wwide / 32));
       CK(cudaMemcpy(sc16.data(), wsc.q8_scale, sc16.size() * 4, cudaMemcpyDeviceToHost));
@@ -3793,8 +3793,8 @@ void test_hc() {
     }
 
     // hc_scatter_rmsnorm(stage=false, q8=false, inv_rms_out=nullptr) — the exact HC_SCATTER -> PleBlock fusion path:
-    // 0-ULP bit-identical to hc_rows(FLYX_HC_SCATTER) + hc_rmsnorm for decode (R <= 16) and prefill (R > 16), across
-    // both Cache=5 (H <= 2560) and Cache=kHcNormCache (H > 2560).
+    // 0-ULP bit-identical to hc_rows(FLYX_HC_SCATTER) + hc_rmsnorm for decode (R <= 16: k_hc_scatter_rmsnorm's Cache=4
+    // at H=256, Cache=kNormCache at H=3072) and prefill (R=33: a pass's row kernel, hc_row_kernel_takes).
     for (int ph : {256, 3072}) {
       for (int pr : {1, 7, 16, 33}) {
         const int pc = 4, pw = pc * ph;
@@ -5004,9 +5004,9 @@ void test_grouped_conv() {
   std::printf("  %-4s %-48s\n", split_ok ? "ok" : "FAIL", "grouped_conv_split bf16 3-plane exact");
   g_fail += !split_ok;
 
-  // Gate 1/2/4: grouped_conv_add_rmsnorm matches grouped_conv(accumulate=true) + rmsnorm / rmsnorm_split bit-for-bit
-  // across stage=false, stage=true (q8 and bf16 3-plane), norm_from > 0 (DFlash2 draft_from), prefix B_sub, and wide
-  // H > 5120 (post-kNormCache tail loop).
+  // Gate 1/2: grouped_conv_add_rmsnorm matches grouped_conv(accumulate=true) + rmsnorm / rmsnorm_split bit-for-bit
+  // across stage=false, stage=true (q8 and bf16 3-plane), norm_from > 0 (DFlash2 draft_from), and wide H = 5632 (11
+  // values a thread, within kNormCache: the post-kNormCache tail loop is not reached).
   auto same_f32 = [](const float* a, const float* b, size_t count) {
     CK(cudaDeviceSynchronize());
     std::vector<uint32_t> ha(count), hb(count);
@@ -5103,8 +5103,8 @@ void test_grouped_conv() {
   check_add_norm(8, 2048, 32, 0, 8, true, false, "grouped_conv_add_rmsnorm bf16 3-plane (H=2048)");
   check_add_norm(8, 2048, 32, 1, 7, true, true, "grouped_conv_add_rmsnorm draft_from=1 q8");
   check_add_norm(8, 2048, 32, 1, 7, false, false, "grouped_conv_add_rmsnorm draft_from=1 f32");
-  check_add_norm(4, 5632, 32, 0, 4, true, true, "grouped_conv_add_rmsnorm tail q8 (H=5632)");
-  check_add_norm(4, 5632, 32, 0, 4, true, false, "grouped_conv_add_rmsnorm tail bf16 (H=5632)");
+  check_add_norm(4, 5632, 32, 0, 4, true, true, "grouped_conv_add_rmsnorm wide q8 (H=5632)");
+  check_add_norm(4, 5632, 32, 0, 4, true, false, "grouped_conv_add_rmsnorm wide bf16 (H=5632)");
 }
 
 

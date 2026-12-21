@@ -360,8 +360,9 @@ size_t pending_round_graph_bytes(const flyx_bmodel* m, const flyx_plan* p, const
 bool model_supports_batch_graphs(const flyx_bmodel* m) {
   // Static model blockers matching launch_batch() in runtime/runner.cpp: a model with what only a stack of a shared
   // round runs (needs_stack) shares rounds on its stack alone (BatchRounds::stack, decided at open). Dynamic
-  // residency flags (paged_any_cpu_decode / paged_any_pageable_decode / paged_streamed_dense_decode) can flip on
-  // relayout and are not checked here so seq_size never under-reserves if a later plan enables batch graphs.
+  // residency flags (paged_any_cpu_decode / paged_any_pageable_decode / paged_streamed_dense_decode /
+  // paged_any_cpu_dense_decode) can flip on relayout and are not checked here so seq_size never under-reserves if a
+  // later plan enables batch graphs.
   return m->batch && (m->batch->stack || !needs_stack(m));
 }
 
@@ -537,11 +538,14 @@ size_t graph_room(const flyx_seq& s, bool count) {
 
 namespace {
 
-// Room for `bytes` more in the session's graphs: the graph it ran least lately goes first, its own or a batch graph it
-// is in alike (both by its own rounds' seq_no: a batch graph a session left behind for rounds alone gives way to them
-// however few batches run since), once that launch was read (finished: what the graph holds is the driver's pool's
-// again at once, for the next graph) and it ran the graph in none of its last kGraphRecent rounds.  B: the model's,
-// its lock held.  False: no room.
+// Room for `bytes` more in the session's graphs.  A graph no round launches again goes first, its own before a batch
+// graph it is in, however lately it ran, once its last launch is read: one captured at an earlier opened_epoch of a
+// model with paged weights (gather_gen), before the session's last restart (restart_gen) or on expert group addresses
+// that moved (expert_base_epoch), which the runner drops at its next lookup.  Then the graph it ran least lately, its
+// own or a batch graph it is in alike (both by its own rounds' seq_no: a batch graph a session left behind for rounds
+// alone gives way to them however few batches run since), once that launch was read (finished: what the graph holds
+// is the driver's pool's again at once, for the next graph) and it ran the graph in none of its last kGraphRecent
+// rounds.  B: the model's, its lock held.  False: no room.
 bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
   const size_t room = graph_keep(*s);
   const uint64_t ggen = paged::has_paged_weights(s->m) ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;

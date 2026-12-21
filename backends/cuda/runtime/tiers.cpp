@@ -39,8 +39,6 @@ using namespace flyx::cuda;
 
 namespace {
 
-// The bytes of a piece (kPieceBytes, a multiple of the granularity) and the pieces of `bytes` (a multiple of the
-// granularity): what create_pieces makes and map_pieces / unmap_pieces walk, the last piece the rest.
 void check(CUresult r, const char* what) {
   if (r != CUDA_SUCCESS) throw std::runtime_error(std::string("K/V in host memory: ") + what + " failed (" +
                                                   std::to_string(int(r)) + ")");
@@ -48,6 +46,8 @@ void check(CUresult r, const char* what) {
 
 using vmm::round_up;
 
+// The bytes of a piece (kPieceBytes, a multiple of the granularity) and the pieces of `bytes` (a multiple of the
+// granularity): what create_pieces makes and map_pieces / unmap_pieces walk, the last piece the rest.
 size_t piece_of(const vmm::Caps& v) { return std::max(v.gran, kPieceBytes / v.gran * v.gran); }
 
 // What device_room keeps free for memory in pieces: kPiecesFloor for pieces of kPieceBytes at most, else (a
