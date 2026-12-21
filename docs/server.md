@@ -407,6 +407,8 @@ For image input, load a `qwen35` or `qwen4exp` target with its `qwen3vl_merger` 
 | `/v1/responses` | `{"type":"input_image","image_url":"data:image/png;base64,BASE64"}` |
 | `/v1/messages` | `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"BASE64"}}` |
 
+A tool result can hold them too. The results of parallel calls may come in any order: each image stands where the model's chat template writes its result (NemoChonk's writes them in the order of the calls). Where a template leaves nothing to tell two results' images apart by, the request is refused (HTTP 400).
+
 Where GPU memory is short, an image can be encoded at fewer tokens than its budget gives ([models](models.md#1-supported-models-and-formats)): the count follows the GPU memory free at encode time, so it can differ from one load to the next and with or without a drafter. A reply whose image was capped says so in its `usage`:
 
 ```json

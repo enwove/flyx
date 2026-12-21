@@ -35,7 +35,8 @@
 //                  tokens of a prompt that holds the image, in one pass and in passes of 16 that part inside it, the
 //                  golden's, plain and with the MTP (on cpu_ref its rounds from the golden's own rows the set's
 //                  engine copy's), and the MTP's sampled ones plain decoding's; a prompt that spells [IMG] with no
-//                  image takes none of its rows;
+//                  image takes none of its rows; a chat's images, a user turn's beside text that spells [IMG] and
+//                  those of parallel calls' results in any order, each where its own message is written;
 //   test_refusals  --lora and --drafter dflash2 through Engine; binary16 K/V by default.
 // The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).
 //
@@ -68,6 +69,7 @@
 #include "tests/common/check.h"
 #include "tests/common/decode_home.h"
 #include "tests/e2e/e2e_common.h"
+#include "tests/models/formats/mistral_template.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -1159,6 +1161,87 @@ void image_spelled(const FileSet& set, Engine* e, const std::string& what) {
         what + ": [IMG] in a message's text stays text");
 }
 
+// An image of w x h pixels, and what e's tower makes of it (one of a prompt's three).
+struct Encoded {
+  std::shared_ptr<interfaces::ImageInput> image = std::make_shared<interfaces::ImageInput>();
+  std::shared_ptr<const vision::CachedVision> rows;
+};
+Encoded encoded(Engine* e, int w, int h, const std::string& what) {
+  const std::string head = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+  std::vector<uint8_t> bytes(head.begin(), head.end());
+  for (int i = 0; i < 3 * w * h; ++i) bytes.push_back(uint8_t(i * 7 + w));
+  Encoded out;
+  std::string err;
+  require(vision::make_image_from_bytes(std::move(bytes), "image/x-portable-pixmap", "", out.image.get(), &err) &&
+              e->encode_image(*out.image, e->image_token_budget(out.image->detail, 3), &out.rows, &err),
+          what + ": an image of " + std::to_string(w) + " x " + std::to_string(h) + ": " + err);
+  return out;
+}
+
+// A chat's images as its request is prepared, by a template that writes the results of parallel calls in the calls'
+// order (as NemoChonk's does): a user turn's image beside text that spells [IMG], and a result's image each, the
+// results in the calls' order and in the other.  Every image's tokens and rows are its own, right after its text.
+void image_chat(const FileSet& set, Engine* e, const std::string& what) {
+  const Encoded user = encoded(e, 56, 56, what), wide = encoded(e, 112, 28, what), tall = encoded(e, 28, 56, what);
+  auto message = [](const std::string& role, const std::string& text, const Encoded& image, const std::string& call) {
+    ChatMessage m;
+    m.role = role;
+    m.tool_call_id = call;
+    m.parts = {interfaces::ContentPart::make_text(text), interfaces::ContentPart::make_image(image.image)};
+    return m;
+  };
+  ChatMessage calls;
+  calls.role = "assistant";
+  calls.tool_calls = {{"a", "wide", interfaces::ojson::object()}, {"b", "tall", interfaces::ojson::object()}};
+  const ChatMessage asked = message("user", "a[IMG]b", user, ""), first = message("tool", "W", wide, "a"),
+                    second = message("tool", "T", tall, "b");
+  struct Place {
+    const Encoded* image;
+    std::string before, after;  // the prompt's text up to the image from the one before it, and what follows it
+  };
+  std::vector<int32_t> in_order;
+  for (const bool swapped : {false, true}) {
+    const std::string how = what + ", a chat's images, the results " + (swapped ? "swapped" : "in the calls' order");
+    Request rq;
+    rq.messages = {asked, calls, swapped ? second : first, swapped ? first : second};
+    RenderedChat rendered;
+    PreparedRequest prepared;
+    std::string err;
+    Session s(e);
+    init(s);
+    require(render_request(e->chat(), e->tokenizer(), rq, &rendered, &err) &&
+                prepare_request(*e, s, rq, rendered, &prepared, &err),
+            how + ": " + err);
+    const auto& p = prepared.gen;
+    const std::vector<Place> places = {{&user, "[INST]a[IMG]b", "[/INST]"},
+                                       {&wide, "[TOOL_RESULTS]W", "[/TOOL_RESULTS]"},
+                                       {&tall, "[TOOL_RESULTS]T", "[/TOOL_RESULTS]"}};
+    bool placed = p.media_spans.size() == places.size();
+    std::vector<int32_t> row_tokens;
+    std::vector<float> rows;
+    for (size_t i = 0, done = 0; placed && i < places.size(); ++i) {
+      const auto& span = p.media_spans[i];
+      const vision::CachedVision& own = *places[i].image->rows;
+      const size_t at = size_t(span.token_pos), end = at + own.tokens.size();
+      placed = span.sha256 == places[i].image->image->sha256 && size_t(span.n_tokens) == own.tokens.size() &&
+               done <= at && end <= p.prompt.size() &&
+               std::equal(own.tokens.begin(), own.tokens.end(), p.prompt.begin() + at) &&
+               e->tokenizer().decode({p.prompt.begin() + done, p.prompt.begin() + at}).ends_with(places[i].before) &&
+               e->tokenizer().decode({p.prompt.begin() + end, p.prompt.end()}).starts_with(places[i].after);
+      for (const int32_t offset : own.embed_offsets) row_tokens.push_back(span.token_pos + offset);
+      rows.insert(rows.end(), own.embeds.begin(), own.embeds.end());
+      done = end;
+    }
+    check(placed, how + ": each after its own message's text:\n" + e->tokenizer().decode(p.prompt));
+    check(p.prompt_embed_rows == row_tokens && p.prompt_embeds == rows, how + ": each with its own rows");
+    const int32_t img = e->model().vision()->placeholder_token();
+    check(size_t(std::count(p.prompt.begin(), p.prompt.end(), img)) == row_tokens.size(),
+          how + ": no [IMG] but the images'");
+    if (swapped) check(p.prompt == in_order, how + ": the prompt of the calls' order");
+    else in_order = p.prompt;
+  }
+}
+
 // The image case, its prompt in one pass and in two that part inside the image, plain and with the MTP (where it runs:
 // runs_mtp).
 void test_vision(const std::vector<FileSet>& sets, const std::string& backend, bool fused) {
@@ -1179,6 +1262,7 @@ void test_vision(const std::vector<FileSet>& sets, const std::string& backend, b
         o.prefill_chunk = chunk;
         o.mmproj_file = set.mmproj;
         o.vision_quant = "exact";  // the file's weights, as the golden's tower has them
+        o.chat_template = flyx::test::kMistralTemplate;
         auto e = load(set, o);
         GenerateRequest rq = image_request(set, e.get(), how);
         const Embeds given{rq.prompt_embed_rows, rq.prompt_embeds};
@@ -1220,7 +1304,10 @@ void test_vision(const std::vector<FileSet>& sets, const std::string& backend, b
         // The same tokens with no image: the model's own rows of [IMG].
         check_greedy(cpu.get(), near, prompt, {}, fresh(e.get(), prompt, int(without.size())).tokens, without,
                      how + ": the prompt spelled without its image, greedy tokens");
-        if (mode == Mode::kPlain) image_spelled(set, e.get(), how);
+        if (mode == Mode::kPlain) {
+          image_spelled(set, e.get(), how);
+          image_chat(set, e.get(), how);
+        }
       }
     }
   }

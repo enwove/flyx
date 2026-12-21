@@ -8,7 +8,9 @@
 // a tool's definition, a call's arguments) put their text.  With the GGUF
 // fixtures: the bos token of a document beside Gemma 4's template, and
 // Mistral's format on a Tekken vocabulary (its prompt's control tokens, one
-// <s>, the reasoning effort thinking off asks for).
+// <s>, the reasoning effort thinking off asks for).  A prompt's images are in
+// the order the template writes them, the results of parallel calls too,
+// which NemoChonk's writes in the calls' order.
 //
 //   chat_test TINY.flyx CHAT_CASES.json TEMPLATES_DIR [GEMMA4_TOK.gguf [TEKKEN_TOK.gguf]]
 #include <algorithm>
@@ -57,6 +59,37 @@ int count_id(const std::vector<int32_t>& ids, int32_t id) {
   int n = 0;
   for (int32_t t : ids) n += t == id;
   return n;
+}
+
+// An image known by a number, its sha256's first byte (no pixels: a template sees none).
+ContentPart image(uint8_t number) {
+  auto img = std::make_shared<ImageInput>();
+  img->sha256[0] = number;
+  return ContentPart::make_image(std::move(img));
+}
+ChatMessage message(const std::string& role, std::vector<ContentPart> parts, const std::string& call_id = "") {
+  ChatMessage m;
+  m.role = role;
+  m.tool_call_id = call_id;
+  m.parts = std::move(parts);
+  return m;
+}
+// The prompt with every placeholder the template wrote replaced by the image it stands for ("<image 2>"), as request
+// preparation pairs them: the k-th placeholder is the k-th of the rendering's images.
+std::string with_images(const RenderedChat& r, const std::string& placeholder) {
+  std::string out;
+  size_t done = 0, k = 0;
+  for (size_t p = r.text.find(placeholder); p != std::string::npos; p = r.text.find(placeholder, p + 1)) {
+    const bool written = std::any_of(r.literal.begin(), r.literal.end(), [&](const TextSpan& s) {
+      return s.begin <= p && p + placeholder.size() <= s.end;
+    });
+    if (!written) continue;
+    out += r.text.substr(done, p - done) + "<image " +
+           (k < r.images.size() ? std::to_string(r.images[k].image->sha256[0]) : std::string("missing")) + ">";
+    ++k;
+    done = p + placeholder.size();
+  }
+  return out + r.text.substr(done) + (k < r.images.size() ? " and images it does not write" : "");
 }
 
 // The client's strings and keys with their special-token text taken out ("<|" -> "<_").
@@ -815,6 +848,35 @@ int main(int argc, char** argv) {
           "harmony: after a final answer, the thinking of the turns before it is dropped");
   }
 
+  // Images in the results of parallel calls, by the templates here that write such results as they came (Qwen4's sorts
+  // a run of them by its calls only where none holds an image): the images stay in that order.
+  {
+    const std::vector<ojson> tools = {ojson::parse(
+        R"({"type": "function", "function": {"name": "shot", "parameters": {"type": "object", "properties": {}}}})")};
+    ChatMessage calls;
+    calls.role = "assistant";
+    calls.tool_calls = {{"a", "shot", ojson::object()}, {"b", "shot", ojson::object()}};
+    const std::vector<ChatMessage> msgs{message("user", {ContentPart::make_text("ASKED"), image(9)}), calls,
+                                        message("tool", {ContentPart::make_text("SECOND"), image(2)}, "b"),
+                                        message("tool", {ContentPart::make_text("FIRST"), image(1)}, "a")};
+    const std::vector<std::pair<std::string, std::string>> templates = {{"/qwen3.5.jinja", "<|image_pad|>"},
+                                                                        {"/qwen4.jinja", "<|image_pad|>"},
+                                                                        {"/gemma4.jinja", "<|image|>"},
+                                                                        {"/muse_glimmer.jinja", "<|patch|>"}};
+    for (const auto& [name, placeholder] : templates) {
+      ChatTemplate ct;
+      RenderedChat r;
+      err.clear();
+      const bool ok = ct.load(file, read_file(dir + name), &err, false) && ct.render(msgs, tools, {}, &r, &err);
+      const std::string got = with_images(r, placeholder);
+      size_t at = 0;
+      for (const char* next : {"ASKED", "<image 9>", "SECOND", "<image 2>", "FIRST", "<image 1>"})
+        at = std::min(got.find(next, at), got.size());
+      check(ok && r.images.size() == 3 && at < got.size(),
+            name + ": the results' images in the order they came: " + err + "\n" + got);
+    }
+  }
+
   std::printf("chat: %d renders compared with transformers\n", n);
   {
     // A text as a document (document_tokens, what kld reads): the raw prompt's tokens where the template opens with
@@ -891,6 +953,58 @@ int main(int argc, char** argv) {
                 marks("[THINK]") == 1 && marks("[/THINK]") == 1 && marks("</s>") == 2 &&
                 marks("[MODEL_SETTINGS]") == 1 && marks("[TOOL_RESULTS]") == 1,
             "mistral: control tokens where the template wrote marks, never where a client's string has their text");
+
+      // Images.  The results of parallel calls are written in the calls' order, those that answer none last: each
+      // image goes with its own result, in whatever order the results came.
+      ChatMessage calls;
+      calls.role = "assistant";
+      calls.tool_calls = {{"a", "wide", ojson::object()}, {"b", "tall", ojson::object()}};
+      const std::string asked = "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+                                "[INST]Look: <image 9> [IMG] flyx-image-0-[/INST]"
+                                "[TOOL_CALLS]wide[ARGS]{}[TOOL_CALLS]tall[ARGS]{}</s>";
+      const ChatMessage look = message("user", {ContentPart::make_text("Look: "), image(9),
+                                                ContentPart::make_text(" [IMG] flyx-image-0-")});
+      const ChatMessage wide = message("tool", {ContentPart::make_text("wide: "), image(1)}, "a"),
+                        tall = message("tool", {ContentPart::make_text("tall: "), image(2), image(3)}, "b"),
+                        other = message("tool", {ContentPart::make_text("other: "), image(4)}, "c"),
+                        wide_alone = message("tool", {image(1)}, "a"), tall_alone = message("tool", {image(2)}, "b");
+      auto images = [&](const ChatTemplate& ct, std::vector<ChatMessage> results) {
+        std::vector<ChatMessage> all{look, calls};
+        all.insert(all.end(), results.begin(), results.end());
+        RenderedChat i;
+        std::string why;
+        if (!ct.render(all, {}, {}, &i, &why)) return "error: " + why;
+        return with_images(i, "[IMG]");
+      };
+      const std::string wide_result = "[TOOL_RESULTS]wide: <image 1>[/TOOL_RESULTS]",
+                        tall_result = "[TOOL_RESULTS]tall: <image 2><image 3>[/TOOL_RESULTS]",
+                        other_result = "[TOOL_RESULTS]other: <image 4>[/TOOL_RESULTS]",
+                        alone = "[TOOL_RESULTS]<image 1>[/TOOL_RESULTS][TOOL_RESULTS]<image 2>[/TOOL_RESULTS]";
+      auto holds = [&](const std::string& got, const std::string& want, const std::string& what) {
+        check(got == want, "mistral images, " + what + ":\n" + got + "\nexpected\n" + want);
+      };
+      holds(images(m, {}), "<s>" + asked, "a user turn's, beside text that spells [IMG]");
+      holds(images(m, {wide, tall}), "<s>" + asked + wide_result + tall_result, "results in the calls' order");
+      holds(images(m, {tall, wide}), "<s>" + asked + wide_result + tall_result, "results in another order");
+      holds(images(m, {other, tall, wide}), "<s>" + asked + wide_result + tall_result + other_result,
+            "a result that answers no call, first");
+      holds(images(m, {tall_alone, wide_alone}), "<s>" + asked + alone, "results of nothing but an image");
+      // A template that writes the results as they came; the same without their text, so that nothing tells which image
+      // is whose: refused, where more than one result has any.
+      auto as_they_came = [](const std::string& text) {
+        return "{%- for m in messages if m.role != 'assistant' -%}{{- m.role + '>' -}}{%- for p in m.content -%}"
+               "{%- if p.type == 'image' -%}[IMG]{%- else -%}" + text + "{%- endif -%}{%- endfor -%}{%- endfor -%}";
+      };
+      ChatTemplate as_sent, no_text;
+      check(as_sent.load(mfile, as_they_came("{{- p.text -}}"), &err) && no_text.load(mfile, as_they_came(""), &err),
+            "templates of results as they came: " + err);
+      holds(images(as_sent, {tall, wide}),
+            "user>Look: <image 9> [IMG] flyx-image-0-tool>tall: <image 2><image 3>tool>wide: <image 1>",
+            "a template that writes the results as they came");
+      const std::string refused = images(no_text, {tall, wide});
+      check(refused.starts_with("error: chat template: ") && refused.find("tool results") != std::string::npos,
+            "mistral images, a template that leaves the results' text out: refused, not guessed: " + refused);
+      holds(images(no_text, {wide}), "user><image 9>tool><image 1>", "one result by that template");
 
       // The reasoning effort: low, high or max (high unless told); thinking off, which it has no level for, asks for
       // the least; the other OpenAI words for the nearest level.
