@@ -1504,8 +1504,8 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
     const size_t gran = vmm_granularity();
     device_room((need_all + gran - 1) / gran * gran, pieces_floor());
     void* base = device_malloc(total);
-    CK(cudaMemset(base, 0, total));  // as a session's buffers (flyx_seq::alloc)
-    m->prefill_allocs.push_back(base);
+    m->prefill_allocs.push_back(base);  // before its zeroing: what fails from here on frees it with the rest
+    CK(cudaMemset(base, 0, total));     // as a session's buffers (flyx_seq::alloc)
     m->prefill_bytes = total;
     carve_prefill_rows(m, rows, base, lm);
     m->prefill_dirty = false;
