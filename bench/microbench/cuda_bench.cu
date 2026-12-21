@@ -10,7 +10,8 @@
 //   cuda_bench tune [FAMILIES] [FILE...]  measure every family, print this GPU's tuning table (TOML; tune.cu)
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
 //   cuda_bench decode      the NVFP4 decode GEMMs in graphs, against a read of their bytes
-//   cuda_bench tc          the prefill GEMM's configurations by shape and rows
+//   cuda_bench tc [NxK ...] [ROWS ...]  the prefill GEMM's configurations by shape and rows (the 4B's shapes at
+//                          32..2048 rows unless given)
 //   cuda_bench tcg [ROWS...]  the same on Gemma 4's dense shapes at a short prompt's rows (24..256 by default), us
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
@@ -1537,16 +1538,42 @@ void bench_gdn_prefill(int rows, int layers, bool bf16_rows) {
   cudaStreamDestroy(st);
 }
 
-// The prefill GEMM's configurations (gemm_tc cfg) by shape and rows, TFLOPS,
-// bf16 and NVFP4 weights.  Each call includes the float32 -> bf16 rounding of
-// the activations (k_to_bf16), which a prefill pass mostly leaves to the
-// producer kernels (gemm_tc_staged): the trace of a real pass shows the GEMM
-// alone (bench/trace).
-void bench_tc() {
+// The prefill GEMM's configurations (gemm_tc cfg) by shape and rows, TFLOPS, bf16 and NVFP4 weights, then the
+// default's choice (auto: the GPU table's rule for the shape, else tc_auto_config's); "-" for kTcTma where
+// gemm_tc_tma's kernels do not run (NVFP4 weights, a device without them: it would time configuration 1's tile).
+// Each call includes the float32 -> bf16 rounding of the activations (k_to_bf16), which a prefill pass mostly leaves
+// to the producer kernels (gemm_tc_staged): the trace of a real pass shows the GEMM alone (bench/trace).
+// cuda_bench tc [NxK ...] [ROWS ...]: the shapes given (kShapes unless any) at the rows given (32..2048 unless any).
+void bench_tc(int argc, char** argv) {
   header();
-  std::printf("prefill GEMM TFLOPS per configuration (bf16 | nvfp4), random weights and activations\n");
-  for (const auto& s : kShapes) {
-    if (s.N == 248320) continue;
+  std::vector<Shape> shapes;
+  std::vector<int> rows_list;
+  bool usage = false;
+  for (int i = 2; i < argc; ++i) {
+    int n = 0, k = 0;
+    if (std::sscanf(argv[i], "%dx%d", &n, &k) == 2) {
+      shapes.push_back({argv[i], n, k});
+      usage |= n < 1 || k < 32 || k % 32 != 0;
+    } else {
+      rows_list.push_back(std::atoi(argv[i]));
+      usage |= rows_list.back() < 17;
+    }
+  }
+  if (usage) {
+    std::printf("usage: cuda_bench tc [NxK ...] [ROWS ...]  (K %% 32 == 0, ROWS >= 17)\n");
+    std::exit(2);
+  }
+  if (shapes.empty())
+    for (const auto& s : kShapes)
+      if (s.N != 248320) shapes.push_back(s);
+  if (rows_list.empty()) rows_list = {32, 64, 128, 256, 512, 1024, 2048};
+  const int most = *std::max_element(rows_list.begin(), rows_list.end());
+  int k_most = 0;
+  for (const auto& s : shapes) k_most = std::max(k_most, s.K);
+  if (!bench_scratch_reserve(most, k_most)) std::exit(2);  // any rows: the scratch grows to them
+  std::printf("prefill GEMM TFLOPS per configuration, then the default's (bf16 | nvfp4), random weights and "
+              "activations\n");
+  for (const auto& s : shapes) {
     Weights W(s, true);
     const size_t qb = size_t(s.N) * s.K / 2, sb = size_t(s.N) * s.K / 16;
     uint8_t *q, *sc;
@@ -1557,19 +1584,25 @@ void bench_tc() {
     k_fill<<<1024, 256>>>(sc, sb, 13u, 0x28, 0x18);  // e4m3 scales around 0.125 .. 1
     CK(cudaMalloc(&rs, size_t(s.N) * 4));
     k_fill_f<<<64, 256>>>(rs, size_t(s.N), 17u, 0.01f, 0.01f);
-    CK(cudaMalloc(&x, size_t(2048) * s.K * 4));
-    k_fill_f<<<1024, 256>>>(x, size_t(2048) * s.K, 19u, -2.f, 4.f);
-    CK(cudaMalloc(&y, size_t(2048) * s.N * 4));
-    for (int rows : {32, 64, 128, 256, 512, 1024, 2048}) {
+    CK(cudaMalloc(&x, size_t(most) * s.K * 4));
+    k_fill_f<<<1024, 256>>>(x, size_t(most) * s.K, 19u, -2.f, 4.f);
+    CK(cudaMalloc(&y, size_t(most) * s.N * 4));
+    for (int rows : rows_list) {
       std::printf("%-14s r%-5d", s.name, rows);
       const double tf = 2.0 * rows * s.N * s.K / 1e12;
       for (int fp4 = 0; fp4 < 2; ++fp4) {
-        for (int c = 0; c < kTcConfigs; ++c) {
+        for (int c = 0; c <= kTcConfigs; ++c) {  // the default's (cfg -1) last
+          const int cfg = c < kTcConfigs ? c : -1;
+          if (cfg == kTcTma && (fp4 || !gemm_tc_tma_supported())) {
+            std::printf(" cfg%d     -", cfg);
+            continue;
+          }
           const double ms = time_ms([&] {
-            if (fp4) gemm_fp4_tc(x, s.K, q, sc, rs, s.N, s.K, y, s.N, rows, true, BL(0), c);
-            else gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, true, BL(0), c);
+            if (fp4) gemm_fp4_tc(x, s.K, q, sc, rs, s.N, s.K, y, s.N, rows, true, BL(0), cfg);
+            else gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, true, BL(0), cfg);
           }, 10);
-          std::printf(" cfg%d %5.1f", c, tf / (ms / 1e3));
+          if (cfg >= 0) std::printf(" cfg%d %5.1f", cfg, tf / (ms / 1e3));
+          else std::printf(" auto %5.1f", tf / (ms / 1e3));
         }
         std::printf(fp4 ? "\n" : "  |");
       }
@@ -5294,7 +5327,7 @@ int main(int argc, char** argv) {
   else if (what == "decode") bench_decode();
   else if (what == "fp4cfgs") bench_fp4cfgs(argc, argv);
   else if (what == "fp4rows") bench_fp4rows(argc, argv);
-  else if (what == "tc") bench_tc();
+  else if (what == "tc") bench_tc(argc, argv);
   else if (what == "tcg") bench_tcg(argc, argv);
   else if (what == "attn") bench_attn(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atoi(argv[3]) : 32,
                                        argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 4,

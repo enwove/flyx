@@ -36,13 +36,14 @@ void gemm_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y,
 // benchmarks: cfg picks one of kTcConfigs compiled configurations (all give
 // the same bits), -1 the default.
 // block tiles 64 x 128, 128 x 128, 64 x 64, 64 x 32; 64 x 128 in 4 stages; 64 x 64, 64 x 32, 64 x 128 in k-tiles of
-// 64 (bf16 weights, K % 64 == 0) (gemm_prefill.cu)
-constexpr int kTcConfigs = 8;
+// 64 (bf16 weights, K % 64 == 0); kTcTma (gemm_prefill.cu)
+constexpr int kTcConfigs = 9;
 void gemm_tc(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int M, bool accumulate,
              const Launch& L, int cfg = -1);
 void gemm_fp4_tc(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
                  int ldy, int M, bool accumulate, const Launch& L, int cfg = -1);
-// The configuration whose GEMMs of bf16 weights run on gemm_tc_tma's kernel where the device and the call allow it.
+// The configuration whose GEMMs of bf16 weights run on gemm_tc_tma's kernels where the device and the call allow it
+// (elsewhere, and with NVFP4 weights, on k_gemm_tc's 128 x 128 block tiles).
 constexpr int kTcTma = 8;
 // Whether the current device runs gemm_tc_tma's kernels (CC 12.0, sm_120a; false in builds without sm_120).
 bool gemm_tc_tma_supported();

@@ -50,7 +50,8 @@ __device__ __forceinline__ void mbar_wait(uint32_t bar, uint32_t parity) {
 #endif
 }
 // mbar_wait, a try's thread suspended for up to 10 ms (the hint is in nanoseconds), not the system's own limit:
-// the FP4 tensor-core pipelines' wait (gemm_w4a4.cu, moe_w4a4.cu).
+// the FP4 tensor-core pipelines' wait (gemm_w4a4.cu, moe_w4a4.cu), and the bf16 prefill GEMM's on gemm_w4a4.cu's ring
+// (gemm_prefill_tma.cu).
 __device__ __forceinline__ void mbar_wait_suspended(uint32_t bar, uint32_t parity) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile(
