@@ -432,9 +432,6 @@ if(NOT MSVC)
   target_compile_options(dense_cpu_mlp_test PRIVATE -ffp-contract=off)
 endif()
 flyx_register_test(dense_cpu_mlp dense_cpu_mlp_test)
-# cpu_gate_up_test was removed with the GPU-bits reproduction kernels in Gate 4 (its still-valid
-# assertions - the subnormal q8 truncation regression and float64 accuracy checks - moved into
-# cold_dot_test).
 flyx_add_unit_test(cpu_budget_test core/resources/cpu_budget_test.cpp)
 flyx_register_test(cpu_budget cpu_budget_test)
 flyx_add_unit_test(prefill_resources_test backends/cuda/prefill_resources_test.cpp Threads::Threads)
@@ -1003,9 +1000,9 @@ flyx_add_py_test(rounds_by_kind ${CMAKE_SOURCE_DIR}/tests/bench/ab/rounds_by_kin
 # bench/tiers/tiers_table.py's table, --recommended JSON and --fit card table on an output directory made up (no
 # model): a mismatched drafter excluded and refused, a workload timing no decode a failure, each card's pick.
 flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_test.py)
+flyx_add_py_test(bench_inputs ${CMAKE_SOURCE_DIR}/tests/bench/inputs_test.py LABELS tools smoke)
 # bench/tiers/host_ram.py on a /proc and cgroup made up: the RAM flyx counts as available, a cgroup's limits (v2 and its
 # ancestors, memory.high, v1) included, and the --ram-reserve that leaves fit half of a RAM size.
-flyx_add_py_test(bench_inputs ${CMAKE_SOURCE_DIR}/tests/bench/inputs_test.py LABELS tools smoke)
 flyx_add_py_test(host_ram ${CMAKE_SOURCE_DIR}/tests/bench/tiers/host_ram_test.py)
 # kld --ref-llama-cpp on the tiny model (cpu_ref): kld --save's distributions written in llama.cpp's KL base layout give
 # back the 16-bit codes' rounding alone (each chunk read from the bos at llama.cpp's positions); a first token not
@@ -1051,7 +1048,7 @@ flyx_add_py_test(agent_replay ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/agent_rep
 flyx_add_py_test(trace_layer_roles ${CMAKE_CURRENT_SOURCE_DIR}/bench/trace/layer_roles_test.py)
 flyx_add_py_test(two_at_once ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/two_at_once_test.py TIMEOUT 15)
 # bench/replay/record_proxy.py and trace_replay.py against a stand-in Messages server (no model): a stream passed on
-# event by event and recorded, replayed requests rewritten to fixed-length greedy streams, reply digests, ABBA runs on
+# event by event and recorded, replayed requests rewritten to fixed-length streams, reply digests, ABBA runs on
 # spawned servers and the comparator's verdicts; fetch_prompts.py's pinned prompt cache without the network.
 flyx_add_py_test(record_proxy ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/record_proxy_test.py TIMEOUT 60)
 flyx_add_py_test(trace_replay ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/trace_replay_test.py TIMEOUT 120)

@@ -595,7 +595,7 @@ manifest() {
 # programs), for the layers it streams from RAM and its K/V together: --ram-reserve keeps the rest of this machine's
 # available memory free (host_ram.py, available as flyx reads it, a cgroup's limits included), and --kv-ram is left
 # auto, so that the K/V takes what the streamed layers leave of that half (an explicit --kv-ram is granted beside
-# them: core/plan/budget.cpp host_budget). Exit 3, nothing printed, where this machine has less than half of R
+# them: core/plan/host_keep.cpp kv_host_budget). Exit 3, nothing printed, where this machine has less than half of R
 # available; another status where its memory could not be read (ram_status).
 ram_flags() { python3 "$HERE/host_ram.py" "$1"; }
 # ram_status STATUS PHASE R: what a ram_flags exit status means for PHASE: 0 measured, 3 (host_ram.py SHORT) this
