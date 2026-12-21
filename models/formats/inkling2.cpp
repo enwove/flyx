@@ -20,6 +20,8 @@ constexpr std::string_view kContentInvokeJson = "<|content_invoke_tool_json|>";
 constexpr std::string_view kEndMessage = "<|end_message|>";
 constexpr std::string_view kEndSampling = "<|content_model_end_sampling|>";
 constexpr std::array kReplyMarkers = {kMsgModel, kContentThinking, kContentText, kContentInvokeJson, kEndMessage};
+constexpr std::array kAllMarkers = {kMsgModel,          kContentThinking,   kContentText, kContentToolError,
+                                    kContentInvokeText, kContentInvokeJson, kEndMessage,  kEndSampling};
 
 bool parse_inkling2_tool_call(const std::string& body, const std::string& recipient, interfaces::ToolCall* out) {
   const ojson j = interfaces::parse_json(body);
@@ -81,8 +83,8 @@ class Inkling2Parser final : public BufferedParser {
   }
 
   void run(std::vector<OutputEvent>* ev, bool final) override {
-    auto is_prefix_of = [&](std::initializer_list<std::string_view> tags) {
-      for (std::string_view tag : tags)
+    auto is_prefix_of_marker = [&] {
+      for (std::string_view tag : kAllMarkers)
         if (buf_.size() < tag.size() && tag.starts_with(buf_)) return true;
       return false;
     };
@@ -123,9 +125,7 @@ class Inkling2Parser final : public BufferedParser {
           continue;
         }
         // buf_ starts with '<': wait if it could complete a known Inkling-2 control token.
-        if (!final && is_prefix_of({kMsgModel, kContentThinking, kContentText, kContentToolError, kContentInvokeText,
-                                    kContentInvokeJson, kEndMessage, kEndSampling}))
-          return;
+        if (!final && is_prefix_of_marker()) return;
         push_text(ev, OutputEvent::kContent, "<");
         buf_.erase(0, 1);
         continue;
@@ -147,19 +147,23 @@ class Inkling2Parser final : public BufferedParser {
           buf_.erase(0, lt);
         }
         if (try_enter_content(0)) continue;
-        if (!final && is_prefix_of({kContentThinking, kContentText, kContentToolError, kContentInvokeText,
-                                    kContentInvokeJson, kEndSampling}))
-          return;
+        if (!final && is_prefix_of_marker()) return;
         if (buf_.starts_with(kEndSampling)) {
           buf_.erase(0, kEndSampling.size());
           recipient_.clear();
           mode_ = kIdle;
           continue;
         }
-        // Unexpected tag inside header: fall back to content.
-        push_text(ev, OutputEvent::kContent, recipient_);
-        recipient_.clear();
-        mode_ = kIdle;
+        if (buf_.starts_with(kEndMessage) || buf_.starts_with(kMsgModel)) {
+          // Unexpected control tag inside header: fall back to content.
+          push_text(ev, OutputEvent::kContent, recipient_);
+          recipient_.clear();
+          mode_ = kIdle;
+          continue;
+        }
+        // Ordinary '<' inside a recipient name (e.g. a tool named "calc<v2>").
+        recipient_.push_back('<');
+        buf_.erase(0, 1);
         continue;
       }
 
@@ -228,10 +232,10 @@ ojson json_text_section(const ojson& schema) {
           {"end", "<|end_message|>"}};
 }
 
-// A call's header holds the tool's name between two markers: a name holding a marker's text would put that marker
-// there, where the grammar takes its token and the parser reads the reply's own.
+// A call's header holds the tool's name between two markers: a name holding any control marker's text would put that
+// marker there, where the grammar takes its token and the parser reads the reply's own.
 bool holds_reply_marker(std::string_view name) {
-  for (std::string_view marker : kReplyMarkers)
+  for (std::string_view marker : kAllMarkers)
     if (has(name, marker)) return true;
   return false;
 }

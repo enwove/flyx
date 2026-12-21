@@ -36,6 +36,9 @@ inline ojson parse_json(std::string_view s) {
 // Appends `s` as a compact JSON string literal (including quotes), byte-identical to
 // ojson(std::string(s)).dump(-1, ' ', false, ojson::error_handler_t::replace).
 void append_json_string(std::string* out, std::string_view s);
+// Appends the JSON-escaped body of `s` (without outer quotes), replacing invalid UTF-8 with U+FFFD.
+// When `replaced` is non-null, sets *replaced = true if any invalid UTF-8 sequence was replaced.
+void append_json_escaped(std::string* out, std::string_view s, bool* replaced = nullptr);
 
 // Bytes [begin, end) of a text.
 struct TextSpan {

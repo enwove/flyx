@@ -1082,11 +1082,11 @@ __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-void append_json_string_slow(std::string* out, const char* data, size_t n) {
+void append_json_slow(std::string* out, const char* data, size_t n, bool quotes, bool* replaced) {
   const size_t orig = out->size();
   const auto* p = reinterpret_cast<const uint8_t*>(data);
-  out->reserve(orig + n + 2);
-  out->push_back('"');
+  out->reserve(orig + n + (quotes ? 2 : 0));
+  if (quotes) out->push_back('"');
 #if FLYX_CHAT_SSE2
   const __m128i v_sp = _mm_set1_epi8(0x20);
   const __m128i v_quote = _mm_set1_epi8('"');
@@ -1137,8 +1137,11 @@ void append_json_string_slow(std::string* out, const char* data, size_t n) {
       while (i < n && p[i] >= 0x80) {
         const size_t len = decode_utf8_char(p + i, n - i);
         if (!len) {
+          if (replaced) *replaced = true;
           out->resize(orig);
-          out->append(ojson(std::string(data, n)).dump(-1, ' ', false, ojson::error_handler_t::replace));
+          const std::string dumped = ojson(std::string(data, n)).dump(-1, ' ', false, ojson::error_handler_t::replace);
+          if (quotes) out->append(dumped);
+          else if (dumped.size() >= 2) out->append(dumped.data() + 1, dumped.size() - 2);
           return;
         }
         i += len;
@@ -1146,7 +1149,7 @@ void append_json_string_slow(std::string* out, const char* data, size_t n) {
     }
   }
   if (n > run) out->append(data + run, n - run);
-  out->push_back('"');
+  if (quotes) out->push_back('"');
 }
 
 }  // namespace
@@ -1167,7 +1170,22 @@ void append_json_string(std::string* out, std::string_view s) {
       return;
     }
   }
-  append_json_string_slow(out, data, n);
+  append_json_slow(out, data, n, /*quotes=*/true, nullptr);
+}
+
+void append_json_escaped(std::string* out, std::string_view s, bool* replaced) {
+  const size_t n = s.size();
+  const char* data = s.data();
+  if (n < 16) {
+    const auto* p = reinterpret_cast<const uint8_t*>(data);
+    size_t i = 0;
+    while (i < n && !json_needs_special(p[i])) ++i;
+    if (i == n) {
+      if (n) out->append(data, n);
+      return;
+    }
+  }
+  append_json_slow(out, data, n, /*quotes=*/false, replaced);
 }
 
 }  // namespace interfaces
