@@ -166,12 +166,14 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
   std::vector<std::vector<int32_t>> plain(n), oracle(n);
   int rows = 0;
   bool accepts = false, stops = false;
+  bool scores = false;  // a member's rounds have no drafter: its rows of the head's logits are read (head_rows)
   for (size_t i = 0; i < n; ++i) {
     const Member& mb = members[i];
     plans[i] = mb.given ? lookup_plan_of(*e, mb.drafts) : round_plan_of(*e, mb.drafts);
     rows += mb.drafts + 1;
     accepts = accepts || mb.given || mb.oracle;
     stops = stops || mb.g.limit > 0;
+    scores = scores || mb.given || mb.drafts == 0;
     if (mb.masked) mask[i].assign((V + 31) / 32, 0x55555555u);
     flyx_gen_params g = mb.g;
     g.limit = 0;
@@ -314,9 +316,10 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
   check(total > 0 && same == total && (!accepts || accepted > 0) && (!stops || stopped > 0),
         what + ": each sequence gets what its rounds alone give it (" + of(same, total) + " ring entries, " +
             std::to_string(accepted) + " drafts accepted, " + std::to_string(stopped) + " of a stopped sequence)");
-  check(scored > 0 && scored_same == scored,
-        what + ": every row of the head's logits of a round without a drafter is, bit for bit, the row of the "
-               "sequence's round alone (" + of(scored_same, scored) + " rows)");
+  if (scores)
+    check(scored > 0 && scored_same == scored,
+          what + ": every row of the head's logits of a round without a drafter is, bit for bit, the row of the "
+                 "sequence's round alone (" + of(scored_same, scored) + " rows)");
   check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" + of(states, long(n)) +
                               " checkpoints, byte for byte)");
   check(held_same == held && late == 0,
@@ -392,6 +395,16 @@ void model_rounds(const std::string& dir, const ModelCase& c) {
                   {p6, 0, false, pressed, true}},
                  mixed_rounds, c.what + ": the drafter's rounds of " + b + ", " + a + " and " + b + ", lookup rounds "
                                    "of 15 and 7 and a plain one (" + std::to_string(2 * hi + lo + 28) + " rows)");
+    // As many sequences as a round's tables hold, and the model's rows of the narrowest chain, every one of them
+    // drafting: the MTP layer's steps for all of them together, a DFlash2 block's chains in their groups (run_batch).
+    const int most = std::min(FLYX_MAX_ROWS, c.batch_rows / (lo + 1));
+    std::vector<Member> drafting;
+    for (int i = 0; i < most; ++i)
+      drafting.push_back({seeded_prompt(5 + i, 10 + 6 * i, 3 + 2 * i), lo, false, i % 5 == 4 ? seeded : greedy, false,
+                          i % 3 == 0});
+    batch_rounds(e.get(), drafting, Rounds{},
+                 c.what + ": " + std::to_string(most) + " sequences, each the drafter's round of " + a + " (" +
+                     std::to_string(most * (lo + 1)) + " rows)");
   }
   if (!c.every) return;
   // Sixteen sequences, the most a round's tables hold: three lookup rounds of 15 and thirteen plain ones.
