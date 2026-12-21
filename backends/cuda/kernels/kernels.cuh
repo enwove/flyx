@@ -179,8 +179,8 @@ struct KernelOptions {
   bool head_fp8 = false;      // the target's output head in FP8 (e4m3 per row; gemm_fp8_skinny)
   bool rows_mma = true;       // decode and verification attention on tensor cores, binary16 caches (attention_rows_mma)
   int rows_mma_from = 8192;   // ... for rows of this many keys or more (by the row's own position; fewer: float32)
-  int rows_mma_parts = 0;     // ... q and p as this many binary16 parts (1 to 3; 0: one where llama.cpp rounds them
-                              // to one binary16 itself, three elsewhere)
+  int rows_mma_parts = 0;     // ... q and p as this many binary16 parts (1 to 3; 0: kernel default -- 1 for dense
+                              // attention_rows_mma at every head dim, 3 for QSA qsa_decode_tc_parts)
   bool rows_mma_q8 = false;   // ... over FP8 caches, q as e4m3 and the scores on FP8 tensor cores
   bool fp8_mma = false;       // FP8 tensor cores summing in float32 (sm_90 and later; not sm_89): set at load
   int act_group = 32;         // measurement: the staging kernels' 8-bit scale covers this many values (64, 128, 256:
@@ -434,6 +434,18 @@ struct Scratch {
   float* w_stage_scale = nullptr;
   size_t w_stage_q8_cap = 0;
   size_t w_stage_scale_cap = 0;
+  // Target-only scratch bounds for prefill dispatch predicates (Gate 4: a drafter's wider k_max or glu inflates
+  // physical scratch without altering which kernels target blocks pick).  ~size_t(0): unrestricted.
+  size_t pass_abuf_cap = ~size_t(0);
+  size_t pass_reg_b_bytes = ~size_t(0);
+  size_t pass_f32_tail_bytes = ~size_t(0);
+  size_t dispatch_abuf_cap() const { return std::min(abuf_cap, pass_abuf_cap); }
+  size_t dispatch_reg_b_bytes(uintptr_t lo, uintptr_t hi) const {
+    return hi > lo ? std::min(size_t(hi - lo), pass_reg_b_bytes) : 0;
+  }
+  size_t dispatch_f32_tail_bytes(uintptr_t lo, uintptr_t hi) const {
+    return hi > lo ? std::min(size_t(hi - lo), pass_f32_tail_bytes) : 0;
+  }
 };
 // Scratch for passes of up to `rows` rows whose GEMMs have K <= k_max: its
 // bytes, and its buffers carved from `bytes` of memory at a 256-byte boundary
@@ -1956,10 +1968,12 @@ void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float 
               const float* scale, int rows, int n, cudaStream_t st);
 // x = (x + rmsnorm(y) (post_offset + post_w)) * scale (scale null: 1; on the device), then stages
 // rmsnorm(x) (next_offset + next_w) for the next GEMM (as rmsnorm_split does; also non-null: float32 normed rows
-// beside the staged ones).  Bit-identical to norm_add followed by rmsnorm_split for every row count.
+// beside the staged ones; hi_only: for 1..16-row NVFP4 GEMMs that read plane 0 alone, omit planes 1 and 2).
+// Bit-identical to norm_add followed by rmsnorm_split for every row count.
 void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const float* post_w, float post_offset,
                             float post_eps, const float* scale, const float* next_w, float next_offset,
-                            float next_eps, int rows, int n, const Launch& L, bool q8 = false, float* also = nullptr);
+                            float next_eps, int rows, int n, const Launch& L, bool q8 = false, float* also = nullptr,
+                            bool hi_only = false);
 // x *= s, n values of each of `rows` rows, each the float32 product (none at s = 1): an embedding's scale; on a Launch,
 // launched after the kernel before it (launch_dependent), an adapter's (lora_down's) on its GEMM's product.
 void scale_rows(float* x, int ld, int n, float s, int rows, cudaStream_t st);
@@ -2226,17 +2240,18 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 void grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
                   int group, float* y, int ldy, int rows, bool accumulate, cudaStream_t st);
 // Fused producer form of non-accumulating grouped_conv writing straight into L's split/q8 GEMM staging buffer
-// (q8 requires H % 32 == 0), bit-identical to grouped_conv(accumulate=false) followed by staging.
+// (q8 requires H % 32 == 0; hi_only omits planes 1 and 2 for 1..16-row NVFP4 consumers), bit-identical to
+// grouped_conv(accumulate=false) followed by staging.
 void grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
-                        int group, int rows, const Launch& L, bool q8 = false);
+                        int group, int rows, const Launch& L, bool q8 = false, bool hi_only = false);
 // Fused accumulating grouped_conv (y += conv(x) for all `rows` rows) + downstream RMSNorm over rows
 // [norm_from, norm_from + norm_rows) into norm_y (stride ld_norm) and, when `stage` is true, L's split/q8 GEMM staging
-// buffer (q8 requires H % 32 == 0; staged norm_y requires ld_norm == H).  Bit-identical (0 ULP) to
-// grouped_conv(accumulate=true) followed by rmsnorm / rmsnorm_split.
+// buffer (q8 requires H % 32 == 0; staged norm_y requires ld_norm == H; hi_only omits planes 1 and 2 for 1..16-row
+// NVFP4 consumers).  Bit-identical (0 ULP) to grouped_conv(accumulate=true) followed by rmsnorm / rmsnorm_split.
 void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H,
                               int taps, int group, float* y, int ldy, int rows, const float* norm_w, float norm_offset,
                               float norm_eps, int norm_from, int norm_rows, float* norm_y, int ld_norm,
-                              const Launch& L, bool stage = false, bool q8 = false);
+                              const Launch& L, bool stage = false, bool q8 = false, bool hi_only = false);
 // Candidate walk over k <= kWalkMax candidates a row; writes `width` drafts.  Uses oracle tokens when
 // P->oracle_len > 0.  With G sampling (temperature > 0), each step takes the best ops::coupled_draft_score: the draft
 // at position P->position + 1 + s coupled to the target's noise there; else the best score.  When prob_out or
@@ -2462,9 +2477,10 @@ bool gemm_on_glu_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N
 // where the block kernels read it (blocks_stage's work, the same bits; the
 // width a multiple of 32, of 64 for SwiGLU); gemm_presplit then stages nothing.  A wide round's rows
 // (Launch::round_rows, 17 to FLYX_MAX_WIDE_ROWS) in 8 bits too, laid out as a round's.  also: the same values in
-// float32 [rows][n] beside them (a block's adapters read those; null: none).
+// float32 [rows][n] beside them (a block's adapters read those; null: none).  hi_only: for 1..16-row NVFP4 GEMMs
+// that read plane 0 alone, omit planes 1 and 2.
 void rmsnorm_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, const Launch& L,
-                   bool q8 = false, float* also = nullptr);
+                   bool q8 = false, float* also = nullptr, bool hi_only = false);
 // The same of bf16 rows (a prefill pass's bf16 residual), more than 16 rows.
 void rmsnorm_split(const bf16* x, int ldx, const float* w, float offset, float eps, int rows, int n, const Launch& L,
                    bool q8 = false);

@@ -275,12 +275,18 @@ std::vector<PassRingCache> window_pass_ring_caches(const flyx_bmodel* m) {
 
 RowNeeds row_needs(const flyx_bmodel* m) {
   RowNeeds n;
-  int k = 0;  // largest GEMM K
+  int k = 0;         // largest GEMM K
+  int target_k = 0;  // largest GEMM K among target blocks only (Gate 4: drafters never alter target dispatch)
   int pass0_pushes = 0;
   bool has_rel_attn = false;
   bool mxfp4_moe = false, other_moe = false;  // sparse MoEs of MXFP4 pass experts, and the others
   bool nvfp4_moe = false;                     // ... with NVFP4 experts (not GGML blocks), on the device or cold
-  auto ks = [&](std::initializer_list<int> l) { k = std::max(k, std::max(l)); };
+  bool cur_drafter = false;
+  auto ks = [&](std::initializer_list<int> l) {
+    const int mx = std::max(l);
+    k = std::max(k, mx);
+    if (!cur_drafter) target_k = std::max(target_k, mx);
+  };
   // lora_down_rows' slice sums a row: the stacked a's (`linears` of them on the block's input, K `in`), the last's (K
   // `last_in`)
   auto lora_part = [&](int linears, int rank, int in, int last_in) {
@@ -293,6 +299,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   const std::vector<char> drafter = drafter_owned_blocks(m);
   for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
     const Block& blk = m->blocks[bi];
+    cur_drafter = drafter[bi] != 0;
     const bool q8_before = n.q8;
     n.q8 = false;
     if (const auto* p = std::get_if<PleBlock>(&blk)) {
@@ -346,7 +353,10 @@ RowNeeds row_needs(const flyx_bmodel* m) {
         if (f->w_pl_gate.q8_inputs() || f->w_pl_proj.q8_inputs()) n.q8 = true;
         ks({f->per_layer_dim});
       }
-      if (!f->w_gu.packed() && !f->w_down.packed()) n.glu = true;
+      if (!f->w_gu.packed() && !f->w_down.packed()) {
+        n.glu = true;
+        if (!cur_drafter) n.target_glu = true;
+      }
       if (f->w_gu.q8_inputs() || f->w_down.q8_inputs()) n.q8 = true;
       n.lora = std::max(n.lora, 2 * f->lora.rank);
       lora_part(2, f->lora.rank, f->hidden, f->inter);
@@ -467,6 +477,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   }
   if (has_rel_attn) n.max_bank = std::max(pass0_pushes + 2, 4);
   n.k_max = (k + 63) / 64 * 64;
+  n.target_k_max = target_k ? (target_k + 63) / 64 * 64 : n.k_max;
   n.moe_mxfp4 = mxfp4_moe && !other_moe;
   n.moe_pass = (mxfp4_moe || other_moe) && !nvfp4_moe;
   std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks
@@ -945,6 +956,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   PrefillWorkspaceSpec spec;
   spec.hidden = m->hidden;
   spec.k_max = n.k_max;
+  spec.target_k_max = n.target_k_max;
   spec.proj = n.proj;
   spec.act = n.act;
   spec.gdn_o = n.gdn_o;
@@ -958,6 +970,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.ckv = n.ckv;
   spec.mtp = n.mtp;
   spec.glu = n.glu;
+  spec.target_glu = n.target_glu;
   spec.q8 = n.q8;
   spec.f32_rows = m->opt.kernels.prefill_fp4;
   spec.has_feats = n.feats > 0;
@@ -1014,6 +1027,26 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
     void* mem = lay.scratch.ptr<void>(base);
     b->scratch = scratch_carve(mem, lay.scratch.bytes, lay.scratch_rows, lay.scratch_k_max, spec.q8, spec.f32_rows,
                                spec.glu, spec.f32_rows, kPlanesStaged);
+    // Gate 4: bound target prefill dispatch predicates (per-row INT8 scratch carving, staging gates) by the target's
+    // own scratch layout, so attaching a drafter with a wider k_max (e.g. DFlash2 taps) or non-packed MLP never
+    // inflates which kernels target blocks pick.
+    if (spec.kind != WorkspaceOpKind::drafter_context && lay.scratch_rows > FLYX_MAX_ROWS && spec.target_k_max > 0) {
+      const int target_km =
+          std::min(lay.scratch_k_max, std::max(64, int(ws_sizing::round_up_64(spec.target_k_max))));
+      const size_t t_bytes = scratch_bytes(lay.scratch_rows, target_km, spec.q8, spec.f32_rows, spec.target_glu,
+                                           spec.f32_rows, kPlanesStaged);
+      const Scratch ts = scratch_carve(reinterpret_cast<void*>(256), t_bytes, lay.scratch_rows, target_km, spec.q8,
+                                       spec.f32_rows, spec.target_glu, spec.f32_rows, kPlanesStaged);
+      auto up256 = [](uintptr_t v) { return (v + 255) & ~uintptr_t(255); };
+      const uintptr_t t_reg_b_lo =
+          up256(reinterpret_cast<uintptr_t>(ts.q8_scale) + (ts.abuf_cap / 32) * sizeof(float));
+      const uintptr_t t_f32_lo = up256(reinterpret_cast<uintptr_t>(ts.q8_scale));
+      uintptr_t t_hi = reinterpret_cast<uintptr_t>(ts.run_sums) + (ts.abuf_cap / 16) * sizeof(float);
+      if (ts.glu) t_hi = std::max(t_hi, reinterpret_cast<uintptr_t>(ts.glu) + ts.glu_cap * sizeof(bf16));
+      b->scratch.pass_abuf_cap = ts.abuf_cap;
+      b->scratch.pass_reg_b_bytes = t_hi > t_reg_b_lo ? size_t(t_hi - t_reg_b_lo) : 0;
+      b->scratch.pass_f32_tail_bytes = t_hi > t_f32_lo ? size_t(t_hi - t_f32_lo) : 0;
+    }
     if (!lay.w_stage_q8.empty() && !lay.w_stage_scale.empty()) {
       b->scratch.w_stage_q8 = lay.w_stage_q8.ptr<int8_t>(base);
       b->scratch.w_stage_scale = lay.w_stage_scale.ptr<float>(base);
@@ -1440,7 +1473,8 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
         m->layer_major.sub_rows = m->layer_major.slots = 0;
         m->layer_major.params = nullptr;
       } else if (now_mapped != cur_mapped) {
-        // Growth succeeded but zeroing threw: shrink back to cur_mapped to keep prior state consistent.
+        // Resized in place (grown or shrunk), then a later step threw (the grown tail's zeroing, the carve, the
+        // sync): back to cur_mapped bytes, the mapping of the prior rows' buffers.
         m->prefill_vmm->allocate(&pool, cur_mapped, /*check_wddm_room=*/false);
         m->prefill_vmm_bytes.store(m->prefill_vmm->mapped_bytes(), std::memory_order_relaxed);
         m->prefill_bytes = m->prefill_vmm->mapped_bytes();
@@ -1707,24 +1741,18 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   try {
     make_prefill_rows(m, rows);
     if (m->qsa_stage_cap_bytes > 0) ensure_qsa_stage(m, /*allow_oom=*/false);
-  } catch (const InvalidDeviceMapping& e) {
-    return fail_exception(e);
   } catch (const std::exception& e) {
     release_qsa_stage(m);
     // Refused: the buffers the plans alive had, made again where they were (a request plan's width refused while
     // serving left none, and the next prefill read a null buffer); none where even those find no room now.
     if (had > 0 && had != rows) try {
         make_prefill_rows(m, had);
-      } catch (const InvalidDeviceMapping& rollback) {
-        return fail_exception(rollback);
       } catch (const std::exception&) {
       }
     return fail_exception(e, "prefill buffers: ");
   }
   return 0;
 }
-
-// Re-check wrapper matching old ensure_prefill_rows default signature above -> define parameter cleanly at line 946:
 
 // A temporary plan's own prefill buffers (flyx_program::temporary: wider passes), leaving the shared prefill buffers
 // and the sessions' mappings of them untouched.  Freed on plan_free().  In device pieces where the driver maps them,
@@ -2486,8 +2514,8 @@ void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int ro
   st.sel_stride = std::max(1, st.how.groups(s->cap));
   st.sel = s->alloc<int>(size_t(rows) * nkv * st.sel_stride);
   st.sel_n = s->alloc<int>(size_t(rows) * nkv);
-  // the selection's chunks: about strata_chunk pairs each (default kStrataSelDefaultChunk = 2048),
-  // capped at kStrataSelChunks so contexts past 512K scale up to kStrataSelChunk (4M positions max)
+  // the selection's chunks: about strata_chunk pairs each (default kStrataSelDefaultChunk = 4096),
+  // capped at kStrataSelChunks so contexts past 1M scale up to kStrataSelChunk (4M positions max)
   const int per = m->opt.kernels.strata_chunk;
   st.chunks = int(std::clamp<int64_t>((int64_t(st.lse_stride) + per - 1) / per, 1, kStrataSelChunks));
   if ((st.lse_stride + st.chunks - 1) / st.chunks > kStrataSelChunk)  // past 4M positions
@@ -4001,8 +4029,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   // experts).  A dry sizing (seq_size) and a live build read the same reserve here, and build_sequence
   // copies the probe's rows into the live sequence, so the priced scratch is the built scratch.  The paged reserve
   // itself (max_paged_gather_rows) reads the separate class's measured rates, not the decode flags a first session
-  // has not published yet; the gather_bytes(1) guard stays: it is the size source alloc_rows prices the copies from,
-  // and the paged fits check repeats it per layer at its own pair count.
+  // has not published yet; the paged_gather_bytes(m, 1) guard stays: it is the size source alloc_rows prices the
+  // copies from, and the paged fits check repeats it per layer at its own pair count.
   if (s->own.gather_rows < 0) {
     int g_rows = 0;
     if (m->opt.expert_gather && paged_gather_bytes(m, 1) > 0) {

@@ -62,6 +62,7 @@ struct PagedRowState {
   int tap_rows = 0;
   size_t tap_offset_bytes = 0;
   size_t tap_bytes = 0;
+  bool rows_active = false;  // true iff Class 5 row_result objects are bound (false when paged for taps alone)
   bool taps_consumed = false;
 
   std::vector<const float*> taps_for_block(int block_idx) const;

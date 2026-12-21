@@ -2159,10 +2159,11 @@ void launch_round_glu(const BlockMat& W, int K, float* y, int ldy, int rows, con
 }
 
 // A configuration of the dp4a kernel (variants: blocks_round): R rows held, columns and groups ahead as it names them,
-// NW warps a block, and S: the rows staged in shared memory where they fit (where they do not, K too long: the same
-// configuration on 8 warps reading them from global memory, which gives the same bits).  Fn, Fn2: the types of the
-// runs after the first in the same launch (more), or void.  The grid's turns: ceil(N / C) of the first run, a column
-// each of the others'.
+// NW warps a block, and S: the rows staged in shared memory where they fit (where they do not, K too long: S = 1 in a
+// launch of one run stages them a window of K at a time, as S = 2 does, with kWindowUnitsAhead groups ahead, where two
+// windows fit; else the same configuration on 8 warps reading them from global memory; each gives the same bits).
+// Fn, Fn2: the types of the runs after the first in the same launch (more), or void.  The grid's turns: ceil(N / C) of
+// the first run, a column each of the others'.
 template <class F, int R, int CC, int CU, int NW, int S, int P = 1, class Fn = void, class Fn2 = void>
 void launch_round(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                   RoundMore more = {}) {

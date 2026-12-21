@@ -2698,14 +2698,14 @@ void rows_on_tensor_cores(const std::string& model, const std::string& backend, 
     const char* extra;  // backend options beside `all`
     const char* name;
   };
-  // q and p in the kernel's default parts, in one binary16 part (the default on the 27B's shape), and
+  // q and p in the kernel's default (one binary16 part), in three binary16 parts (rows_attention_parts=3), and
   // q as e4m3 on FP8 tensor cores (binary16 q on GPUs without them), plus NVFP4 K/V.
   const Config configs[] = {{KvFormat::binary16, "", "binary16"},
                             {KvFormat::fp8, "", "fp8"},
-                            {KvFormat::fp8, ",rows_attention_parts=1", "fp8, q and p in one part"},
+                            {KvFormat::fp8, ",rows_attention_parts=3", "fp8, q and p in three parts"},
                             {KvFormat::fp8, ",rows_attention_q=fp8", "fp8, q in e4m3"},
                             {KvFormat::nvfp4, "", "nvfp4"},
-                            {KvFormat::nvfp4, ",rows_attention_parts=1", "nvfp4, q and p in one part"}};
+                            {KvFormat::nvfp4, ",rows_attention_parts=3", "nvfp4, q and p in three parts"}};
   for (const Config& c : configs) {
     const std::string opt = all + c.extra;
     auto plain = make(model, backend, false, "", c.kv, opt, false, 512, kReferenceWidth);

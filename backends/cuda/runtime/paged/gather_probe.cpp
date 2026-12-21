@@ -35,7 +35,7 @@ PagedSeparateLayer probe_separate_layer(const ExpertLayer& el, const MoeBlock& m
 }
 
 // The rows of gather scratch a layer of either class would read for `pairs` pairs, and the bytes the sequences
-// reserve for them (state.cpp alloc_rows: mapped_experts().gather_bytes): a layer whose copies do not fit there is
+// reserve for them (state.cpp alloc_rows: paged_gather_bytes): a layer whose copies do not fit there is
 // refused by the flags as by the round, never enabled to run direct.
 bool separate_gather_fits(const flyx_bmodel* m, const PagedSeparateLayer& l, int pairs) {
   const size_t avail = paged_gather_bytes(m, pairs);

@@ -3742,9 +3742,9 @@ void test_hc() {
 
     // Tiny (H=32, C=4, rank=32, R=3) + multi-CTA-Y (R=5 & R=16, exercising blockIdx.y > 0) + real Flash-Next
     // (H=2560, C=4, rank=320, R=1 & R=4) + real qwen4exp (H=2048, C=4, rank=512, R=1 & R=4) + real Qwen4-35B-A3B
-    // (H=2048, C=4, rank=256: every row count the Q8_0 kernels pick a tile for, R=1, 2, 4, 8, 15 (two y blocks, the
-    // second partial) and 16, each against float64, the unfused path and, row by row, R=1) + multi-pass streams (C=8)
-    // + H > 5120 tail (H=5632).
+    // (H=2048, C=4, rank=256: every row count the Q8_0 kernels pick a tile for, R=1, 2, 4, 8, 12 and 15 (two y blocks,
+    // the second partial) and 16, each against float64, the unfused path and, row by row, R=1) + multi-pass streams
+    // (C=8) + H > 2560 (H=5632: k_hc_scatter_rmsnorm's Cache=kNormCache).
     run_hc_shape(R, C, H, 32, true, "hc tiny(R=3,H=32)");
     run_hc_shape(5, 4, 256, 64, true, "hc multi-y(R=5,H=256)");
     run_hc_shape(16, 4, 256, 64, true, "hc multi-y(R=16,H=256)");
@@ -3774,7 +3774,7 @@ void test_hc() {
       auto* d_wnorm16 = dev<float>(size_t(16) * wwide);
       auto* d_wnorm17 = dev<float>(size_t(17) * wwide);
 
-      // R=16 (k_hc_rmsnorm_spread) vs R=17 (k_hc_scatter_rmsnorm) with x_scat == nullptr: bit-identical rows 0..15.
+      // R=16 (k_hc_rmsnorm_spread) vs R=17 (k_hc_row) with x_scat == nullptr: bit-identical rows 0..15.
       hc_scatter_rmsnorm(nullptr, nullptr, d_win, nullptr, d_wrmsw, 1.f, 1e-6f, d_wnorm16, 16, ws, wh, WL, true, true);
       std::vector<float> sc16(size_t(16) * (wwide / 32));
       CK(cudaMemcpy(sc16.data(), wsc.q8_scale, sc16.size() * 4, cudaMemcpyDeviceToHost));
@@ -3793,8 +3793,8 @@ void test_hc() {
     }
 
     // hc_scatter_rmsnorm(stage=false, q8=false, inv_rms_out=nullptr) — the exact HC_SCATTER -> PleBlock fusion path:
-    // 0-ULP bit-identical to hc_rows(FLYX_HC_SCATTER) + hc_rmsnorm for decode (R <= 16) and prefill (R > 16), across
-    // both Cache=5 (H <= 2560) and Cache=kHcNormCache (H > 2560).
+    // 0-ULP bit-identical to hc_rows(FLYX_HC_SCATTER) + hc_rmsnorm for decode (R <= 16: k_hc_scatter_rmsnorm's Cache=4
+    // at H=256, Cache=kNormCache at H=3072) and prefill (R=33: a pass's row kernel, hc_row_kernel_takes).
     for (int ph : {256, 3072}) {
       for (int pr : {1, 7, 16, 33}) {
         const int pc = 4, pw = pc * ph;
@@ -5004,9 +5004,26 @@ void test_grouped_conv() {
   std::printf("  %-4s %-48s\n", split_ok ? "ok" : "FAIL", "grouped_conv_split bf16 3-plane exact");
   g_fail += !split_ok;
 
+  // hi_only=true (NVFP4 single-plane): writes plane 0 bit-exact and leaves planes 1 & 2 untouched.
+  {
+    for (int p = 0; p < 3; ++p)
+      CK(cudaMemset(TL.scratch->plane(p, B, H, "clr"), 0xA5, n * sizeof(uint16_t)));
+    grouped_conv_split(dx, H, dd, ld_delta, db, H, taps, group, B, TL, false, /*hi_only=*/true);
+    std::vector<uint16_t> h0(n), h1(n), h2(n);
+    CK(cudaMemcpy(h0.data(), TL.scratch->plane(0, B, H, "hi"), n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h1.data(), TL.scratch->plane(1, B, H, "hi"), n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h2.data(), TL.scratch->plane(2, B, H, "hi"), n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    const bool untouched = std::all_of(h1.begin(), h1.end(), [](uint16_t v) { return v == 0xA5A5u; }) &&
+                           std::all_of(h2.begin(), h2.end(), [](uint16_t v) { return v == 0xA5A5u; });
+    const bool hi_ok = (h0 == hi) && untouched;
+    std::printf("  %-4s %-48s\n", hi_ok ? "ok" : "FAIL", "grouped_conv_split bf16 hi_only exact");
+    g_fail += !hi_ok;
+  }
+
   // Gate 1/2/4: grouped_conv_add_rmsnorm matches grouped_conv(accumulate=true) + rmsnorm / rmsnorm_split bit-for-bit
-  // across stage=false, stage=true (q8 and bf16 3-plane), norm_from > 0 (DFlash2 draft_from), prefix B_sub, and wide
-  // H > 5120 (post-kNormCache tail loop).
+  // across stage=false, stage=true (q8, bf16 3-plane, and hi_only), norm_from > 0 (DFlash2 draft_from), wide widths
+  // within kNormCache (H = 5120..8192), the post-kNormCache tail loop (H = 8704 > kNormCache * 512), non-power-of-two
+  // groups, and R=1 vs R=16 row-count independence.
   auto same_f32 = [](const float* a, const float* b, size_t count) {
     CK(cudaDeviceSynchronize());
     std::vector<uint32_t> ha(count), hb(count);
@@ -5077,6 +5094,23 @@ void test_grouped_conv() {
       CK(cudaMemcpy(got_mid.data(), sc.plane(1, n_rows, h_dim, "got"), np * 2, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(got_lo.data(), sc.plane(2, n_rows, h_dim, "got"), np * 2, cudaMemcpyDeviceToHost));
       ok = ok && got_hi == ref_hi && got_mid == ref_mid && got_lo == ref_lo;
+      // Also verify hi_only=true (NVFP4 DFlash2 path): matches plane 0 and leaves planes 1 & 2 untouched.
+      if (n_rows <= 16) {
+        CK(cudaMemcpy(d_y_got, as_f32(vy0).data(), vy0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_n_got, 0xFF, size_t(n_rows) * h_dim * sizeof(float)));
+        for (int p = 0; p < 3; ++p) CK(cudaMemset(sc.plane(p, n_rows, h_dim, "clr"), 0xA5, np * 2));
+        grouped_conv_add_rmsnorm(d_x, h_dim, d_d + taps * g_cnt, ld_d, d_b, h_dim, taps, grp, d_y_got, h_dim, rows, d_w,
+                                 offset, eps, n_from, n_rows, d_n_got, h_dim, L, true, false, /*hi_only=*/true);
+        std::vector<uint16_t> hi_only_p0(np), hi_only_p1(np), hi_only_p2(np);
+        CK(cudaMemcpy(hi_only_p0.data(), sc.plane(0, n_rows, h_dim, "hi"), np * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hi_only_p1.data(), sc.plane(1, n_rows, h_dim, "hi"), np * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hi_only_p2.data(), sc.plane(2, n_rows, h_dim, "hi"), np * 2, cudaMemcpyDeviceToHost));
+        const bool untouched =
+            std::all_of(hi_only_p1.begin(), hi_only_p1.end(), [](uint16_t v) { return v == 0xA5A5u; }) &&
+            std::all_of(hi_only_p2.begin(), hi_only_p2.end(), [](uint16_t v) { return v == 0xA5A5u; });
+        ok = ok && same_f32(d_y_got, d_y_ref, size_t(rows) * h_dim) &&
+             same_f32(d_n_got, d_n_ref, size_t(n_rows) * h_dim) && (hi_only_p0 == ref_hi) && untouched;
+      }
     }
     std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", label);
     g_fail += !ok;
@@ -5103,8 +5137,47 @@ void test_grouped_conv() {
   check_add_norm(8, 2048, 32, 0, 8, true, false, "grouped_conv_add_rmsnorm bf16 3-plane (H=2048)");
   check_add_norm(8, 2048, 32, 1, 7, true, true, "grouped_conv_add_rmsnorm draft_from=1 q8");
   check_add_norm(8, 2048, 32, 1, 7, false, false, "grouped_conv_add_rmsnorm draft_from=1 f32");
-  check_add_norm(4, 5632, 32, 0, 4, true, true, "grouped_conv_add_rmsnorm tail q8 (H=5632)");
-  check_add_norm(4, 5632, 32, 0, 4, true, false, "grouped_conv_add_rmsnorm tail bf16 (H=5632)");
+  check_add_norm(16, 4096, 16, 0, 16, true, false, "grouped_conv_add_rmsnorm bf16 + hi_only (H=4096)");
+  check_add_norm(16, 5120, 32, 0, 16, true, false, "grouped_conv_add_rmsnorm bf16 + hi_only (H=5120)");
+  check_add_norm(16, 6656, 16, 0, 16, true, false, "grouped_conv_add_rmsnorm bf16 + hi_only (H=6656)");
+  check_add_norm(16, 6656, 16, 1, 15, true, false, "grouped_conv_add_rmsnorm draft_from=1 (H=6656)");
+  check_add_norm(16, 8192, 32, 0, 16, true, true, "grouped_conv_add_rmsnorm q8 (H=8192)");
+  check_add_norm(4, 8704, 32, 0, 4, true, false, "grouped_conv_add_rmsnorm tail bf16 (H=8704)");
+  check_add_norm(4, 5632, 32, 0, 4, true, true, "grouped_conv_add_rmsnorm wide q8 (H=5632)");
+  check_add_norm(4, 5632, 32, 0, 4, true, false, "grouped_conv_add_rmsnorm wide bf16 (H=5632)");
+  check_add_norm(4, 384, 3, 0, 4, false, false, "grouped_conv_add_rmsnorm odd group=3 (H=384)");
+  check_add_norm(4, 4098, 6, 0, 4, true, false, "grouped_conv_add_rmsnorm non-pow2 group=6 (H=4098)");
+
+  // Gate 4: R=1 vs R=16 row-count independence at Muse 30B DFlash2 width (H=6656, group=16, hi_only & 3-plane).
+  {
+    const int H6 = 6656, grp6 = 16, G6 = H6 / grp6, ld_d6 = 2 * taps * G6;
+    seed("grouped_conv_add_rmsnorm_gate4", H6, grp6);
+    Vec vx = randv(size_t(16) * H6), vd = randv(size_t(16) * ld_d6, 0.3),
+        vb = randv(size_t(taps) * H6, 0.5), vy0 = randv(size_t(16) * H6), vw = randv(H6, 0.4);
+    float *d_x = up(vx), *d_d = up(vd), *d_b = up(vb), *d_w = up(vw);
+    float *d_y16 = up(vy0), *d_y1 = up(Vec(vy0.begin(), vy0.begin() + H6));
+    float *d_n16 = dev<float>(size_t(16) * H6), *d_n1 = dev<float>(size_t(H6));
+    const size_t sc_bytes = scratch_bytes(16, H6, false);
+    auto* sc_mem = dev<uint8_t>(sc_bytes);
+    const Scratch sc = scratch_in(sc_mem, sc_bytes, 16, H6, false);
+    Launch L = TL;
+    L.scratch = &sc;
+    grouped_conv_add_rmsnorm(d_x, H6, d_d + taps * G6, ld_d6, d_b, H6, taps, grp6, d_y16, H6, 16, d_w, 1.f, 1e-6f,
+                             0, 16, d_n16, H6, L, true, false, /*hi_only=*/true);
+    std::vector<uint16_t> p0_16(H6);
+    CK(cudaMemcpy(p0_16.data(), sc.plane(0, 16, H6, "g4"), size_t(H6) * 2, cudaMemcpyDeviceToHost));
+    grouped_conv_add_rmsnorm(d_x, H6, d_d + taps * G6, ld_d6, d_b, H6, taps, grp6, d_y1, H6, 1, d_w, 1.f, 1e-6f,
+                             0, 1, d_n1, H6, L, true, false, /*hi_only=*/true);
+    std::vector<uint16_t> p0_1(H6);
+    CK(cudaMemcpy(p0_1.data(), sc.plane(0, 1, H6, "g4"), size_t(H6) * 2, cudaMemcpyDeviceToHost));
+    const bool ok = same_f32(d_y1, d_y16, size_t(H6)) && same_f32(d_n1, d_n16, size_t(H6)) && (p0_1 == p0_16);
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "grouped_conv_add_rmsnorm Gate 4 R=1 vs R=16 (H=6656)");
+    g_fail += !ok;
+    for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_d), static_cast<void*>(d_b), static_cast<void*>(d_w),
+                    static_cast<void*>(d_y16), static_cast<void*>(d_y1), static_cast<void*>(d_n16),
+                    static_cast<void*>(d_n1), static_cast<void*>(sc_mem)})
+      CK(cudaFree(p));
+  }
 }
 
 
@@ -5779,6 +5852,137 @@ void test_hc_prefill_tma_mix() {
              2e-2);
       for (void* p : {static_cast<void*>(d_o16), static_cast<void*>(d_z16), static_cast<void*>(d_w),
                       static_cast<void*>(sc_m)})
+        CK(cudaFree(p));
+    }
+
+    // 5. Gate 4 regression: drafter-inflated Scratch (wider k_max / glu) bounded by target-only pass_* caps
+    //    must make identical gemm_blocks_i8_row_f32_takes / gemm_blocks / gemm_blocks_staged dispatch decisions
+    //    and bit-identical outputs vs the target-only Scratch.
+    {
+      const int M = 1024, K = 1024, N = 2048;
+      // Target scratch: k_max = 1024, need_glu = false -> f32_tail = 1024*1024*1.25 = 1.25 MiB (< W = 2 MiB -> false).
+      // Drafter-inflated scratch: k_max = 4096, need_glu = true -> physical f32_tail = 12 MiB (>= 2 MiB -> true without cap).
+      const int target_k = 1024, inflated_k = 4096;
+      const size_t t_bytes = scratch_bytes(M, target_k, true, false, false, false, kPlanesStaged);
+      const size_t i_bytes = scratch_bytes(M, inflated_k, true, false, true, false, kPlanesStaged);
+      void *t_mem = dev<uint8_t>(t_bytes), *i_mem = dev<uint8_t>(i_bytes);
+      Scratch t_sc = scratch_carve(t_mem, t_bytes, M, target_k, true, false, false, false, kPlanesStaged);
+      CK(cudaMemset(t_sc.q8_count, 0, kQ8Tiles * sizeof(int)));
+      CK(cudaMemset(t_sc.round_count, 0, t_sc.round_count_cap * sizeof(int)));
+      CK(cudaMemset(t_sc.side_count, 0, t_sc.side_count_cap * sizeof(int)));
+      Scratch i_sc_uncapped = scratch_carve(i_mem, i_bytes, M, inflated_k, true, false, true, false, kPlanesStaged);
+      CK(cudaMemset(i_sc_uncapped.q8_count, 0, kQ8Tiles * sizeof(int)));
+      CK(cudaMemset(i_sc_uncapped.round_count, 0, i_sc_uncapped.round_count_cap * sizeof(int)));
+      CK(cudaMemset(i_sc_uncapped.side_count, 0, i_sc_uncapped.side_count_cap * sizeof(int)));
+      Scratch i_sc_capped = i_sc_uncapped;
+      auto up256 = [](uintptr_t v) { return (v + 255) & ~uintptr_t(255); };
+      const uintptr_t t_reg_b_lo =
+          up256(reinterpret_cast<uintptr_t>(t_sc.q8_scale) + (t_sc.abuf_cap / 32) * sizeof(float));
+      const uintptr_t t_f32_lo = up256(reinterpret_cast<uintptr_t>(t_sc.q8_scale));
+      uintptr_t t_hi = reinterpret_cast<uintptr_t>(t_sc.run_sums) + (t_sc.abuf_cap / 16) * sizeof(float);
+      if (t_sc.glu) t_hi = std::max(t_hi, reinterpret_cast<uintptr_t>(t_sc.glu) + t_sc.glu_cap * sizeof(bf16));
+      i_sc_capped.pass_abuf_cap = t_sc.abuf_cap;
+      i_sc_capped.pass_reg_b_bytes = t_hi > t_reg_b_lo ? size_t(t_hi - t_reg_b_lo) : 0;
+      i_sc_capped.pass_f32_tail_bytes = t_hi > t_f32_lo ? size_t(t_hi - t_f32_lo) : 0;
+
+      const Vec xf = randv(size_t(M) * K);
+      const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+      const BlockLayout bl = blocks_layout(bt.dtype);
+      const std::vector<uint8_t> wb = random_blocks(bt, size_t(N) * K / 32);
+      std::vector<uint8_t> wpay(size_t(N) * K / 32 * bl.stride);
+      std::vector<uint16_t> wsc(size_t(N) * K / 32 * bl.scales);
+      blocks_pack(bt.dtype, wb.data(), size_t(N) * K / 32, wpay.data(), wsc.data());
+      float *d_xf = up(xf), *d_yt = dev<float>(size_t(M) * N), *d_yi = dev<float>(size_t(M) * N);
+      uint8_t* d_wpay = dev<uint8_t>(wpay.size());
+      uint16_t* d_wsc = dev<uint16_t>(wsc.size());
+      CK(cudaMemcpy(d_wpay, wpay.data(), wpay.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_wsc, wsc.data(), wsc.size() * 2, cudaMemcpyHostToDevice));
+      BlockMat W{};
+      W.data = d_wpay;
+      W.scales = d_wsc;
+      W.rows = N;
+      W.dtype = FLYX_DT_GGML_Q8_0;
+      W.q8 = true;
+      KernelOptions ko = opts(TL);
+      ko.q8_tma = true;
+      ko.tuning = gemm_tuning_named("rtx5070ti");
+      Launch Lt = TL, Li_uncap = TL, Li_cap = TL;
+      Lt.opt = Li_uncap.opt = Li_cap.opt = &ko;
+      Lt.scratch = &t_sc;
+      Li_uncap.scratch = &i_sc_uncapped;
+      Li_cap.scratch = &i_sc_capped;
+      if (ko.tuning >= 0 && gemm_i8_row_takes(ko.tuning, M, N, K)) {
+        check_flag(!gemm_blocks_i8_row_f32_takes(W, K, M, Lt),
+                   "target scratch refuses oversized i8_row_f32 weight");
+        check_flag(gemm_blocks_i8_row_f32_takes(W, K, M, Li_uncap),
+                   "uncapped inflated scratch would flip i8_row_f32 dispatch");
+        check_flag(!gemm_blocks_i8_row_f32_takes(W, K, M, Li_cap),
+                   "capped inflated scratch matches target i8_row_f32 dispatch");
+      }
+      gemm_blocks(d_xf, K, W, K, d_yt, N, M, false, Lt);
+      gemm_blocks(d_xf, K, W, K, d_yi, N, M, false, Li_cap);
+      CK(cudaDeviceSynchronize());
+      std::vector<float> yt(size_t(M) * N), yi(size_t(M) * N);
+      CK(cudaMemcpy(yt.data(), d_yt, yt.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(yi.data(), d_yi, yi.size() * 4, cudaMemcpyDeviceToHost));
+      check_flag(std::memcmp(yt.data(), yi.data(), yt.size() * 4) == 0,
+                 "gemm_blocks capped inflated scratch == target scratch (bit-identical)");
+      for (void* p : {static_cast<void*>(t_mem), static_cast<void*>(i_mem), static_cast<void*>(d_xf),
+                      static_cast<void*>(d_yt), static_cast<void*>(d_yi), static_cast<void*>(d_wpay),
+                      static_cast<void*>(d_wsc)})
+        CK(cudaFree(p));
+    }
+
+    // 6. Gate 2 regression: gemm_blocks_staged_q8_0_bf16 uses the same tma_runs=1 at rows>=512 as gemm_blocks_staged
+    //    even when blocks_q8_runs returns runs>1 (N<=1024).
+    {
+      const int M = 512, N = 512, K = 512;
+      const Vec xf = randv(size_t(M) * K);
+      const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+      const BlockLayout bl = blocks_layout(bt.dtype);
+      const std::vector<uint8_t> wb = random_blocks(bt, size_t(N) * K / 32);
+      std::vector<uint8_t> wpay(size_t(N) * K / 32 * bl.stride);
+      std::vector<uint16_t> wsc(size_t(N) * K / 32 * bl.scales);
+      blocks_pack(bt.dtype, wb.data(), size_t(N) * K / 32, wpay.data(), wsc.data());
+      const size_t sc_b = scratch_bytes(M, K, true, false, false, false, kPlanesStaged);
+      void* sc_m = dev<uint8_t>(sc_b);
+      Scratch sc = scratch_in(sc_m, sc_b, M, K, true, false, kPlanesStaged);
+      float *d_xf = up(xf), *d_yf = dev<float>(size_t(M) * N);
+      bf16* d_y16 = dev<bf16>(size_t(M) * N);
+      uint8_t* d_wpay = dev<uint8_t>(wpay.size());
+      uint16_t* d_wsc = dev<uint16_t>(wsc.size());
+      CK(cudaMemcpy(d_wpay, wpay.data(), wpay.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_wsc, wsc.data(), wsc.size() * 2, cudaMemcpyHostToDevice));
+      BlockMat W{};
+      W.data = d_wpay;
+      W.scales = d_wsc;
+      W.rows = N;
+      W.dtype = FLYX_DT_GGML_Q8_0;
+      W.q8 = true;
+      KernelOptions ko = opts(TL);
+      ko.q8_tma = true;
+      Launch L = TL;
+      L.opt = &ko;
+      L.scratch = &sc;
+      blocks_stage(d_xf, K, K, M, L, true);
+      gemm_blocks_staged(W, K, d_yf, N, M, false, L);
+      round_rows_bf16(d_yf, N, N, M, 0);
+      check_flag(gemm_blocks_staged_q8_0_bf16(W, K, d_y16, N, M, L),
+                 "gemm_blocks_staged_q8_0_bf16 takes rows=512 N=512 K=512");
+      CK(cudaDeviceSynchronize());
+      std::vector<float> yf(size_t(M) * N);
+      std::vector<uint16_t> y16(size_t(M) * N);
+      CK(cudaMemcpy(yf.data(), d_yf, yf.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(y16.data(), d_y16, y16.size() * 2, cudaMemcpyDeviceToHost));
+      bool exact = true;
+      for (size_t i = 0; i < yf.size(); ++i)
+        if (from_bf16(y16[i]) != double(yf[i])) {
+          exact = false;
+          break;
+        }
+      check_flag(exact, "gemm_blocks_staged_q8_0_bf16 == gemm_blocks_staged + round_rows_bf16 at rows=512 (0 ULP)");
+      for (void* p : {static_cast<void*>(sc_m), static_cast<void*>(d_xf), static_cast<void*>(d_yf),
+                      static_cast<void*>(d_y16), static_cast<void*>(d_wpay), static_cast<void*>(d_wsc)})
         CK(cudaFree(p));
     }
   }

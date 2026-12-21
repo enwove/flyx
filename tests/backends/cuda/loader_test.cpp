@@ -1998,7 +1998,7 @@ void graph_room_hosted() {
     m.graph_prices = graph_prices(cc);
     flyx_plan round{};
     plan_lowered(&m, &round);
-    plan_counted(&m, &round, size_t(1) << 20);
+    plan_counted(&m, &round, size_t(1) << 20, m.gather_flips.load());
     flyx_seq s;
     s.dry = true;
     s.m = &m;
@@ -2040,7 +2040,7 @@ void graph_room_hosted() {
     m.graph_prices = graph_prices(cc);
     flyx_plan round{};
     plan_lowered(&m, &round);
-    plan_counted(&m, &round, kGraphBytes + n_kernels * m.graph_prices.kernel);
+    plan_counted(&m, &round, kGraphBytes + n_kernels * m.graph_prices.kernel, m.gather_flips.load());
     flyx_seq s;
     s.dry = true;
     s.m = &m;
@@ -2069,7 +2069,7 @@ void graph_room_hosted() {
     plain.width = 0;
     plain.max_rows = 1;
     plan_lowered(&m, &plain);
-    plan_counted(&m, &plain, size_t(4) << 20);
+    plan_counted(&m, &plain, size_t(4) << 20, m.gather_flips.load());
 
     flyx_plan adaptive{};
     adaptive.m = &m;
@@ -2081,7 +2081,7 @@ void graph_room_hosted() {
     adaptive.nodes = {flyx_node{FLYX_NODE_DRAFT, 0, 15, 0}};
     adaptive.block = {nullptr};
     plan_lowered(&m, &adaptive);
-    plan_counted(&m, &adaptive, size_t(28) << 20);
+    plan_counted(&m, &adaptive, size_t(28) << 20, m.gather_flips.load());
 
     flyx_plan flat_subsumed{};
     flat_subsumed.m = &m;
@@ -2092,7 +2092,7 @@ void graph_room_hosted() {
     flat_subsumed.nodes = {flyx_node{FLYX_NODE_DRAFT, 0, 7, 0}};
     flat_subsumed.block = {nullptr};
     plan_lowered(&m, &flat_subsumed);
-    plan_counted(&m, &flat_subsumed, size_t(6) << 20);
+    plan_counted(&m, &flat_subsumed, size_t(6) << 20, m.gather_flips.load());
 
     flyx_seq s;
     s.dry = true;
@@ -2146,7 +2146,7 @@ void graph_room_hosted() {
     wide15.width = FLYX_MAX_ROWS - 1;
     wide15.max_rows = FLYX_MAX_ROWS;
     plan_lowered(&m, &wide15);
-    plan_counted(&m, &wide15, size_t(5) << 20);
+    plan_counted(&m, &wide15, size_t(5) << 20, m.gather_flips.load());
     require(graph_keep(s) == (size_t(5) << 20) + heads,
             "graph_keep: FLYX_MAX_ROWS-row plan alone reserves zero batch graph share");
     forget_graphs(&m, &wide15);
