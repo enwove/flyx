@@ -997,8 +997,8 @@ flyx_add_py_test(same_runs ${CMAKE_SOURCE_DIR}/tests/bench/ab/same_runs_test.py)
 # Such records' rounds by what they were, their times from the gaps between the host's reads, several runs at the
 # costs they share, and the records refused (bench/ab/rounds_by_kind.py; records made up, no model).
 flyx_add_py_test(rounds_by_kind ${CMAKE_SOURCE_DIR}/tests/bench/ab/rounds_by_kind_test.py)
-# bench/tiers/tiers_table.py's table, --recommended JSON and --fit card table on an output directory made up (no
-# model): a mismatched drafter excluded and refused, a workload timing no decode a failure, each card's pick.
+# bench/tiers/tiers_table.py on an output directory made up (no model): the tables, each card's picks, what a packed
+# file records, the check on a real card and the manifest.
 flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_test.py)
 flyx_add_py_test(bench_inputs ${CMAKE_SOURCE_DIR}/tests/bench/inputs_test.py LABELS tools smoke)
 # bench/tiers/host_ram.py on a /proc and cgroup made up: the RAM flyx counts as available, a cgroup's limits (v2 and its
@@ -1059,6 +1059,8 @@ if(UNIX)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   flyx_add_py_test(quickstart_venv ${CMAKE_CURRENT_SOURCE_DIR}/tools/quickstart_venv.py)
+  # bench/tiers/run_tiers.sh from speed to manifest with a made-up flyx and nvidia-smi.
+  flyx_add_py_test(run_tiers ${CMAKE_CURRENT_SOURCE_DIR}/bench/tiers/run_tiers_test.py TIMEOUT 120)
   flyx_add_py_test(cpu_session_allocation ${CMAKE_CURRENT_SOURCE_DIR}/backends/cpu_ref/allocation_test.py
                    ARGS ${ASSETS}/tiny.flyx $<TARGET_FILE:flyx> FIXTURES assets)
 endif()

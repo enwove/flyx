@@ -169,7 +169,8 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(MODEL, "rb") as src, open(unnamed, "wb") as dst:
         dst.write(src.read().replace(b'"max_pos": 4096', b'"max_pos": 0   ', 1))
     r = flyx("bench", unnamed, "--backend", "cpu_ref", "--kv-ram", "0.02", "-n", "4", "--json")
-    check(r.returncode == 0 and "(upper bound 16777216)" in r.stderr and json.loads(r.stdout)["ctx"] > 4096,
+    check(r.returncode == 0 and "(upper bound 16777216)" in r.stderr and json.loads(r.stdout)["ctx"] > 4096
+          and json.loads(r.stdout)["ctx_wanted"] == 16777216,
           "a missing training length uses the hardware budget up to the supported limit", r.stderr[:200])
     r = flyx("bench", MODEL, "--backend", "cpu_ref", "--strict", "-n", "8", "--json")
     check(r.returncode == 2 and "unknown option --strict" in r.stderr,
