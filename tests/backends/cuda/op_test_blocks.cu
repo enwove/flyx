@@ -962,12 +962,12 @@ void test_blocks() {
       CK(cudaDeviceGetAttribute(&l2_bytes_i, cudaDevAttrL2CacheSize, dev_id));
       const size_t l2_bytes = l2_bytes_i > 0 ? size_t(l2_bytes_i) : size_t(0);
 
-      // Try Qwen3.8's K=17408 first (breaks early at <= 4096 rows on Ada/Blackwell consumer GPUs with zero
-      // extra runtime, and probes up to 32768 rows on huge-L2 GPUs). On high-SM / moderate-L2 datacenter GPUs
-      // (e.g. A100 40 MiB / 108 SMs, H100 50 MiB / 132 SMs), gemm_blocks_q8_band_tiles() can return 0 at
-      // K=17408 because a resident wave's double-buffered output + weight working set exceeds L2 for every band
-      // size >= slots / n_tiles; falling back to narrower K (8192, 4096, 2048) shrinks activation + weight tiles
-      // inside L2 so bands > 1 + short_last_tile is still verified end to end on those GPUs.
+      // Try Qwen3.8's K=17408 first (breaks early at <= 4096 rows on Ada/Blackwell consumer GPUs, and probes up
+      // to 32768 rows on huge-L2 GPUs). Where gemm_blocks_q8_band_tiles() returns 0 (a resident wave's
+      // double-buffered output + weight working set exceeds L2 for every band size >= slots / n_tiles: small-L2
+      // GPUs such as the RTX 3090 at K=17408, and high-SM / moderate-L2 datacenter GPUs such as the A100 and
+      // H100), launch_q8 runs bands of kBandRowsUnfit rows, which the probes reach. Narrower K (8192, 4096,
+      // 2048) where no probe the free VRAM holds runs in bands at 17408.
       int chosen_K = 0, band_rows = 0, band_bm = 128;
       BlockMat W{};
       for (int K : {17408, 8192, 4096, 2048}) {
@@ -975,12 +975,12 @@ void test_blocks() {
         const auto file = random_blocks(*iq3, size_t(N) * (K / block_values));
         BlockMat W_try = up_blocks(iq3->dtype, file, N);
         W_try.q8 = true;
-        // Any non-zero cap from gemm_blocks_q8_band_tiles() satisfies cap * BM * row_bytes < l2_bytes.
-        // Bound probe_cap by that L2 activation ceiling (2x when runs > 1 in case side_by_side fires once at
-        // max_band_rows + 1) and free VRAM so we never OOM or waste high-row probes when max_band_tiles == 0.
+        // Any non-zero cap from gemm_blocks_q8_band_tiles() satisfies cap * BM * row_bytes < l2_bytes, and a 0
+        // gives bands of kBandRowsUnfit rows. Bound probe_cap by the larger of that L2 activation ceiling and
+        // kBandRowsUnfit (2x when runs > 1 in case side_by_side fires once at a band's rows + 1) and by free VRAM.
         const size_t row_bytes = size_t(K) + size_t(K / 32) * sizeof(float);
         const int runs = gemm_blocks_q8_runs(TL.opt ? TL.opt->tuning : -1, N, K);
-        int max_probe = 1024;
+        int max_probe = kBandRowsUnfit;
         const size_t l2_row_cap = l2_bytes / row_bytes;
         while (size_t(max_probe) * 2 <= l2_row_cap && max_probe < 32768) max_probe *= 2;
         if (runs > 1) max_probe = std::min(32768, max_probe * 2);
@@ -1023,7 +1023,7 @@ void test_blocks() {
         CK(cudaFree(const_cast<uint16_t*>(W_try.scales)));
       }
       if (band_rows == 0) {
-        std::printf("  skip IQ3_XXS banded+tail q8: L2 CTA banding inactive on this GPU (L2 = %.1f MiB)\n",
+        std::printf("  skip IQ3_XXS banded+tail q8: no probe the free VRAM holds ran in bands (L2 = %.1f MiB)\n",
                     double(l2_bytes) / (1024.0 * 1024.0));
       } else {
         const int K = chosen_K;

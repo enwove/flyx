@@ -1234,14 +1234,9 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
   float* parts = size_t(runs) * rows * W.rows <= sc.q8_parts_cap ? sc.q8_parts : nullptr;  // else in order
   static const int slots = resident_blocks(k_gemm_blocks_q8<F, BN, QK, BM>, 4 * BN, sizeof(S));
   const bool side = fits && (spread == 1 || (spread < 0 && side_by_side(tiles, runs, slots)));
-  // Banding is considered only for whole passes of at least 1,024 rows (the `rows >= 1024` below). That is a
-  // measured enable threshold on the pass's total rows, not a minimum for each band: the Fix 1 measurements
-  // (Qwen3.8-27B IQ3_XXS prefill on an RTX 5070 Ti, 48 MiB L2) cover 1,024 to 16,384 rows, and the shorter
-  // prompts of the sweep stay on the stock single launch. A band's size and count come from
-  // gemm_blocks_q8_band_tiles (the L2 working set), not from the threshold, and the tiles are then balanced over
-  // the bands, so a band can hold fewer than 1,024 rows: 1,025 rows are 9 tiles in two bands of 640 and 385 rows,
-  // 1,057 rows of 640 and 417. Each band re-reads the packed weights from DRAM once; on the 5070 Ti the cap is 8
-  // tiles or more for K <= 17408, so exactly 1,024 rows run as one band.
+  // Passes of 1,024 rows or more run in bands of rows, one launch each, every band all the columns: a band's tile
+  // count from gemm_blocks_q8_band_tiles (what keeps a wave's rows and weights in L2), and where no band fits the L2
+  // kBandRowsUnfit rows.  The tiles are then balanced over the bands, so a band can hold fewer rows than that.
   int bands = 1;
   if (rows >= 1024 && !side && n_tiles > 1) {
     static const int64_t local_per_cta = [] {
@@ -1251,10 +1246,10 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
       cudaGetLastError();
       return int64_t(-1);
     }();
-    const int max_band_tiles =
+    int band_tiles =
         local_per_cta < 0 ? 0 : gemm_blocks_q8_band_tiles(F::kDtype, n_tiles, K, BM, BN, slots, size_t(local_per_cta));
-    if (max_band_tiles && max_band_tiles < m_tiles)
-      bands = ceil_div(m_tiles, max_band_tiles);
+    if (!band_tiles) band_tiles = kBandRowsUnfit / BM;
+    if (band_tiles < m_tiles) bands = ceil_div(m_tiles, band_tiles);
   }
   // Balance the tiles across the bands so a short final band can use more of the GPU. Every band starts
   // on a tile boundary and uses the same kernel, and only the final tile can be partial.

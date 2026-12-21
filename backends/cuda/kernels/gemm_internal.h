@@ -71,6 +71,10 @@ struct BlockTables {
 const BlockTables& block_tables();
 size_t block_table_device_bytes();
 int gemm_blocks_q8_band_tiles(int dtype, int n_tiles, int K, int bm, int bn, int slots, size_t local_per_cta);
+// The rows of a band of a wide pass where no band fits the L2: RTX 3090 (6 MB), Q5_K, N x K 34816 x 5120, 5120 x
+// 17408 and 6144 x 5120, passes of 8192 rows take 29 to 41% less time in bands of 2048 rows than in one launch, and
+// within 4% of bands of 1024 or 4096 (`cuda_bench passtiles`).
+constexpr int kBandRowsUnfit = 2048;
 
 // Host-side summary of the most recent launch_q8() dispatch (used by op_test_blocks to verify
 // that banded + short-last-tile tests actually trigger bands > 1 and a short last tile together).
