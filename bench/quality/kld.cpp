@@ -4,7 +4,7 @@
 //
 //   kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] [--activations exact]
 //       [-v | --verbose]       show backend diagnostics, including CPU expert visits
-//       [--kv fp8|nvfp4|16]     the K/V cache's format (the model's default otherwise)
+//       [--kv fp8|nvfp4|16]     the K/V cache's format (what the load takes otherwise)
 //       [--kv-method M]         how rounds read it (exact, strata[:BITS])
 //       [--kv-gpu N]            positions of K/V the GPU keeps (the engine's choice otherwise)
 //       [--kv-ram GB]           host memory for K/V the GPU does not hold (the engine's default otherwise)

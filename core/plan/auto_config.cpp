@@ -11,8 +11,8 @@ namespace {
 using kv_storage::KvFormat;
 
 constexpr PrecisionRecord kRecords[] = {
-    {{"qwen35", 5120}, {KvFormat::fp8, true}, 0.0083, 0, 100000, 0},   // Qwen3.8-27B
-    {{"qwen35", 5120}, {KvFormat::nvfp4, false}, 0.0058, 0, 8192, 0},  // Qwen3.8-27B
+    {{"qwen35", 5120}, {KvFormat::fp8, true}, 0.0183, 0.0200, 246000, 262144},    // Qwen3.8-27B
+    {{"qwen35", 5120}, {KvFormat::nvfp4, false}, 0.0139, 0.0200, 246000, 262144},  // Qwen3.8-27B
 };
 
 std::string kv_name(const KvSetup& kv) {
