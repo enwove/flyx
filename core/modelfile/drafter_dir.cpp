@@ -119,9 +119,10 @@ bool read_drafter_dir(const std::string& dir, std::vector<std::unique_ptr<os::Ma
       for (auto it = sf.header.begin(); it != sf.header.end(); ++it) {
         if (it.key() == "__metadata__") continue;
         const json& r = it.value();
+        std::vector<int64_t> shape;
+        if (!read_safetensors_shape(r, &shape, &why)) return *err = it.key() + ": " + why, false;
         flyx_tensor_view v{};
-        if (!fill_safetensors_view(sf, r, safetensors_dtype_of(r.at("dtype").get<std::string>()),
-                                   r.at("shape").get<std::vector<int64_t>>(), &v, &why))
+        if (!fill_safetensors_view(sf, r, safetensors_dtype_of(r.at("dtype").get<std::string>()), shape, &v, &why))
           return *err = it.key() + ": " + why, false;
         if (!out->index.emplace(it.key(), out->tensors.size()).second)
           return *err = dir + ": duplicate tensor " + it.key(), false;
