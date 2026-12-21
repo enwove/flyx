@@ -311,8 +311,7 @@ struct Geometry {
   std::vector<int32_t> draft_homes;  // the drafters' caches', after the target's in seq_kv_geometry's array
 };
 
-Geometry geometry(const flyx_backend_api* api, flyx_bmodel* m, int paged_kv) {
-  const flyx_seq_layout layout = layout_of(paged_kv);
+Geometry geometry(const flyx_backend_api* api, flyx_bmodel* m, const flyx_seq_layout& layout) {
   Geometry g;
   flyx_seq_size count{};
   if ((g.rc = api->seq_kv_geometry(m, &layout, &count, nullptr, 0)) != 0) return g;
@@ -321,6 +320,10 @@ Geometry geometry(const flyx_backend_api* api, flyx_bmodel* m, int paged_kv) {
   g.homes.assign(homes.begin(), homes.begin() + count.n_kv_home);
   g.draft_homes.assign(homes.begin() + count.n_kv_home, homes.end());
   return g;
+}
+
+Geometry geometry(const flyx_backend_api* api, flyx_bmodel* m, int paged_kv) {
+  return geometry(api, m, layout_of(paged_kv));
 }
 
 // Two dry builds that pay the same: device bytes, the part outside the slots, whether they bind them, capacity, homes.
@@ -473,6 +476,17 @@ bool check_prices(const flyx_backend_api* api, PagedModel& p, const Prices& pric
   check(prices.owner.size.device >= prices.owner.size.unpaged_device &&
             prices.owner.size.unpaged_device <= prices.off.size.unpaged_device,
         "OWNER prices the slots' planes, outside its own memory, which is at most OFF's");
+  // K/V in tiers with its low-bit copies is no part of the arena, but as much the sequence's own as the arena is.
+  flyx_seq_layout tiers = layout_of(FLYX_PAGED_KV_OFF);
+  tiers.device_positions = 0;
+  tiers.method = FLYX_KV_AUTO;
+  tiers.strata_from = FLYX_STRATA_AT_ZERO;
+  const Geometry tiered = geometry(api, p.m, tiers);
+  check(tiered.rc == 0 && tiered.size.copies > 0 && count_home(tiered.homes, FLYX_KV_HOME_TIERED) > 0,
+        "K/V in tiers with copies: priced");
+  check(tiered.size.unpaged_device + tiered.size.demand_device == tiered.size.device,
+        "OFF pays for its tiers itself: " + std::to_string(tiered.size.unpaged_device) + " B outside the slots and " +
+            std::to_string(tiered.size.demand_device) + " B on demand of " + std::to_string(tiered.size.device) + " B");
   Seqs seqs(api);
   for (const int mode : {FLYX_PAGED_KV_LIVE, FLYX_PAGED_KV_OFF}) {
     const std::string as = std::string(mode_name(mode)) + " beside the slots";

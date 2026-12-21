@@ -1506,8 +1506,9 @@ typedef struct {
    * at another time (host_pinned) prices the session there with them: where they fit, so do the bytes no spill to
    * pageable memory takes back.  0: none. */
   uint64_t pinned;
-  /* device bytes allocated by the sequence outside PagedRuntime ObjectTable/PagePool (arena round buffers +
-   * VMM padding + page spill ring + decode round graph pool) when paged KV is active, else equal to `device`. */
+  /* device bytes allocated by the sequence outside PagedRuntime ObjectTable/PagePool (arena round buffers + VMM
+   * padding + page spill ring + decode round graph pool + the device part of K/V in tiers with its low-bit copies and
+   * stagings) when paged KV is active, else equal to `device`. */
   uint64_t unpaged_device;
   /* of device and unpaged_device, the room the sequence's round graphs may take, each with the part the driver's pool
    * keeps beside them: graph_device its own rounds' graphs, graph_batch_device its share of the graphs of rounds that

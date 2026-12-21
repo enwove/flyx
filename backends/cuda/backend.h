@@ -2010,6 +2010,7 @@ struct flyx_seq {
     return false;
   }
   size_t dry_bytes = 0, dry_host_bytes = 0, dry_demand_bytes = 0;
+  size_t dry_tier_bytes = 0;    // of dry_bytes: the tiers' device parts and the pool of copies and stagings, not the arena's
   size_t dry_mapped_bytes = 0;  // of dry_host_bytes: the K/V's host parts, mapped for the device only (tiered_alloc)
   size_t dry_pageable_bytes = 0;  // of dry_host_bytes: the K/V's pageable layers (pageable_alloc_raw), never pinned
   // Per-session slab arenas: sized in a dry pass so seq_new() does 1 cudaMalloc + 1 cudaHostAlloc instead of
