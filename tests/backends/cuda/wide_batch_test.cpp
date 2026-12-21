@@ -51,11 +51,12 @@ namespace {
 // A model file and how its engines open it; the rows its rounds of several sequences hold in all.
 struct ModelCase {
   std::string what;
-  std::string file;              // in the tiny models' directory
-  std::string drafter = "none";  // EngineOptions::drafter
-  std::string activations;       // EngineOptions::activations ("": as the file has it)
+  std::string file;                // in the tiny models' directory
+  std::string drafter = "none";    // EngineOptions::drafter
+  std::string activations;         // EngineOptions::activations ("": as the file has it)
+  std::string options = "wide=1";  // EngineOptions::backend_options
+  std::string lora;                // EngineOptions::lora_file, a directory beside the file ("": none)
   int batch_rows = FLYX_MAX_WIDE_ROWS;
-  std::string lora;              // EngineOptions::lora_file, a directory beside the file ("": none)
 };
 
 // A sequence of a round: its prompt and its round's drafts: given (a lookup round: plain decoding's own tokens by its
@@ -95,12 +96,12 @@ Shared shared_of(Engine* e) {
   return B ? Shared{B->launched, B->rows, B->graphed} : Shared{};
 }
 
-// The engine of a model file on the CUDA backend linked into this program, with wide rows, lookup rounds and the
-// drafter's chains; its K/V binary16 on the device, every position read.
+// The engine of a model file on the CUDA backend linked into this program, by the case's backend options (wide rows),
+// with lookup rounds and the drafter's chains; its K/V binary16 on the device, every position read.
 std::unique_ptr<Engine> load(const std::string& dir, const ModelCase& c) {
   EngineOptions opt;
   opt.backend = "cuda";
-  opt.backend_options = "wide=1";
+  opt.backend_options = c.options;
   opt.activations = c.activations;
   if (!c.lora.empty()) opt.lora_file = dir + "/" + c.lora;
   opt.max_ctx = 512;
@@ -408,21 +409,32 @@ int main(int argc, char** argv) {
   register_builtin_backend("cuda", flyx_backend_get_api);
   const std::string dir = argv[1];
   const ModelCase cases[] = {
-      {"bf16 linears (the tiny Qwen3)", "tiny_qwen3.flyx"},
-      {"NVFP4 linears (the tiny Llama's NVFP4 copy)", "tiny_llama_nvfp4.flyx"},
-      {"packed blocks, 8-bit inputs (the tiny Qwen3 of Q8_0 blocks)", "quant_Q8_0.gguf"},
-      {"a gated delta net beside attention (the tiny Qwen3.5)", "tiny.flyx"},
-      {"a gated delta net of NVFP4 linears (the tiny Qwen3.5's NVFP4 copy)", "tiny_nvfp4.flyx"},
-      {"a gated delta net of 128-wide heads", "tiny_gdn128.flyx"},
-      {"experts beside attention (the tiny gpt-oss at gpt-oss's head dimension)", "tiny_gpt_oss_hd64.gguf"},
-      {"the MTP layer drafting (the tiny Qwen3.5)", "tiny.flyx", "mtp"},
-      {"the DFlash2 drafter drafting (the tiny Qwen3.5)", "tiny.flyx", "dflash2"},
-      {"an EAGLE-4 drafter", "tiny_eagle4.flyx", "eagle4"},
-      {"a PEFT adapter on attention, MLP and gated delta net linears (the tiny Qwen3.5)", "tiny.flyx", "none", "",
-       FLYX_MAX_WIDE_ROWS, "peft_qwen35"},
-      {"NVFP4 linears with the file's own adapters (the tiny Llama's NVFP4 copy)", "tiny_llama_nvfp4_lora.flyx"},
-      {"a packed head, binary16 inputs (the tiny Qwen3 of Q8_0 blocks, --activations exact)", "quant_Q8_0.gguf",
-       "none", "exact", FLYX_MAX_ROWS},
+      {.what = "bf16 linears (the tiny Qwen3)", .file = "tiny_qwen3.flyx"},
+      {.what = "NVFP4 linears (the tiny Llama's NVFP4 copy)", .file = "tiny_llama_nvfp4.flyx"},
+      {.what = "packed blocks, 8-bit inputs (the tiny Qwen3 of Q8_0 blocks)", .file = "quant_Q8_0.gguf"},
+      // (the MLP's gate|up and down as one exact SwiGLU on 8-bit inputs: the default of Q4_K blocks, an option of Q8_0)
+      {.what = "packed blocks, 8-bit inputs, the exact SwiGLU (the tiny Qwen3 of Q4_K blocks)",
+       .file = "quant_Q4_K.gguf"},
+      {.what = "packed blocks, 8-bit inputs, the exact SwiGLU (the tiny Qwen3 of Q8_0 blocks, moe_situ=exact)",
+       .file = "quant_Q8_0.gguf",
+       .options = "wide=1,moe_situ=exact"},
+      {.what = "a gated delta net beside attention (the tiny Qwen3.5)", .file = "tiny.flyx"},
+      {.what = "a gated delta net of NVFP4 linears (the tiny Qwen3.5's NVFP4 copy)", .file = "tiny_nvfp4.flyx"},
+      {.what = "a gated delta net of 128-wide heads", .file = "tiny_gdn128.flyx"},
+      {.what = "experts beside attention (the tiny gpt-oss at gpt-oss's head dimension)",
+       .file = "tiny_gpt_oss_hd64.gguf"},
+      {.what = "the MTP layer drafting (the tiny Qwen3.5)", .file = "tiny.flyx", .drafter = "mtp"},
+      {.what = "the DFlash2 drafter drafting (the tiny Qwen3.5)", .file = "tiny.flyx", .drafter = "dflash2"},
+      {.what = "an EAGLE-4 drafter", .file = "tiny_eagle4.flyx", .drafter = "eagle4"},
+      {.what = "a PEFT adapter on attention, MLP and gated delta net linears (the tiny Qwen3.5)",
+       .file = "tiny.flyx",
+       .lora = "peft_qwen35"},
+      {.what = "NVFP4 linears with the file's own adapters (the tiny Llama's NVFP4 copy)",
+       .file = "tiny_llama_nvfp4_lora.flyx"},
+      {.what = "a packed head, binary16 inputs (the tiny Qwen3 of Q8_0 blocks, --activations exact)",
+       .file = "quant_Q8_0.gguf",
+       .activations = "exact",
+       .batch_rows = FLYX_MAX_ROWS},
   };
   bool first = true;
   for (const ModelCase& c : cases) {
