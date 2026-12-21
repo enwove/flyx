@@ -1728,7 +1728,7 @@ void nvfp4_cache_shapes_and_refusals() {
 // What this backend runs of ABI 142's modes (loader/bind.cpp kImplemented): its gate refuses the rest.
 constexpr interfaces::abi_checks::Implemented kRuns{
     .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
-    .relu2 = true, .latent_moe = true};
+    .relu2 = true, .latent_moe = true, .mtp_moe_side = true};
 
 // Opens a description as a model's file gives it, with the backend's `options`: "" where it opens (then closed), else
 // the backend's error.
@@ -1761,8 +1761,7 @@ void abi142_modes_refused() {
     std::string why = "unset";
     require(abi_modes_implemented(zeroed.desc, &why) && why.empty(),
             "the gate passes zeroed HC, GDN, attention, MLP, MoE and MTP blocks, their states and weights");
-    // An MTP layer over an MoE without hyper-connections names no new field: open takes it as before ABI 142
-    // (drafter_oom_names_drafter opens one).
+    // An MTP layer over an MoE without hyper-connections names no new field (drafter_oom_names_drafter opens one)
     ExtendedKinds moe_mtp;
     moe_mtp.blocks[ExtendedKinds::kMtp].mtp.mlp = ExtendedKinds::kMoe;
     require(abi_modes_implemented(moe_mtp.desc, &why) && why.empty(),
@@ -2072,8 +2071,21 @@ void abi142_modes_refused() {
          m.blocks[M::kMlp].mlp.act_limit = -16.f;
        },
        f32_dtype},
+      {"an MTP layer's side rows without a norm, before squared-ReLU experts of a limit below 0: the experts' block "
+       "first, then the MTP layers'",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.act_limit = -16.f;
+         flyx_mtp_block& t = m.blocks[M::kMtp].mtp;
+         t.has_side = 1, t.side_norm.w = -1;
+       },
+       moe_limit},
   };
-  for (const Rule& c : rules) {
+  std::vector<Rule> all = rules;
+  // An MTP layer's MoE without hyper-connections and its side rows (bind.cpp mtp_side_rule), as cpu_ref refuses them
+  for (const ::flyx::test::cpu_ref::MtpCase& c : ::flyx::test::cpu_ref::mtp_cases())
+    all.push_back({c.what, c.set, c.refusal});
+  for (const Rule& c : all) {
     ExtendedKinds model;
     c.set(model);
     std::string why = "unset";
@@ -2321,6 +2333,7 @@ void mtp_layer_stages() {
   std::string why;
   static float one = 1.f;  // only the pointers' presence is read
   static const double still = 0.0;
+  t.norm.w = &one;
   auto layer = [&](const AttnBlock& attn, const MlpBlock& mlp) {
     m.blocks = {e, attn, mlp};
     return supported(&m, t, &why);
@@ -2366,6 +2379,49 @@ void mtp_layer_stages() {
   g = f;
   g.per_layer = 0;
   mlp_refused(g, "an MTP layer's MLP with a per-layer stage is refused");
+  // Its FFN without hyper-connections: an MLP or MoE block that adds to the step's residual, an output norm after it;
+  // an MoE's stages those of moe_layer's one row, no residual bank's or loop's.
+  auto ffn_refused = [&](const Block& ffn, const MtpBlock& layer_of, const char* said, const char* what) {
+    m.blocks = {e, a, ffn};
+    require(!supported(&m, layer_of, &why) && why.find(said) != std::string::npos, what);
+  };
+  MoeBlock x;
+  x.hidden = x.inter = 64;
+  x.n_experts = 4;
+  x.top_k = 2;
+  m.blocks = {e, a, x};
+  require(supported(&m, t, &why), "an MTP layer over an MoE block without hyper-connections");
+  g = f;
+  g.body_only = true;
+  ffn_refused(g, t, "is a body (body_only)", "an MTP layer's MLP body without hyper-connections is refused");
+  MoeBlock y = x;
+  y.body_only = true;
+  ffn_refused(y, t, "is a body (body_only)", "an MTP layer's MoE body without hyper-connections is refused");
+  MtpBlock bare = t;
+  bare.norm.w = nullptr;
+  ffn_refused(x, bare, "without an output norm", "an MTP layer without an output norm is refused");
+  y = x;
+  y.post_conv = &one;
+  ffn_refused(y, t, "an MTP layer's MoE block with a ShortConv", "an MTP layer's MoE before a ShortConv is refused");
+  y = x;
+  y.loop_rank = 2;
+  ffn_refused(y, t, "loop controls", "an MTP layer's MoE with loop controls is refused");
+  // A DSA indexer: with hyper-connections no draft step runs it.
+  b = a;
+  b.index_state = 0;
+  b.index_mode = FLYX_INDEX_DSA;
+  m.blocks = {e, b, f};
+  require(supported(&m, t, &why), "an MTP layer's DSA attention without hyper-connections");
+  HcBlock h;
+  h.streams = 2;
+  h.hidden = 64;
+  m.states.ring_width = 128;
+  m.blocks = {e, b, f, h};
+  MtpBlock wide = t;
+  wide.has_hc = true;
+  wide.hc_attn = wide.hc_ffn = wide.hc_head = 3;
+  require(!supported(&m, wide, &why) && why.find("a DSA indexer") != std::string::npos,
+          "an MTP layer with hyper-connections and a DSA indexer is refused");
 }
 
 // MTP's and EAGLE-4's drafts gather the target's embedding rows as stored: each is refused beside an embedding
@@ -2381,9 +2437,11 @@ void drafters_beside_scaled_embedding() {
   a.nh = a.nkv = 1;
   a.kv = 0;
   a.scale = 0.125f;  // 1 / sqrt(hd), as bind leaves a block without a scale of its own (an MTP layer's attention)
+  static float one = 1.f;  // only the pointer's presence is read
   MtpBlock t;
   t.embed = 0;
   t.attn = 1;
+  t.norm.w = &one;
   Eagle4Block g;
   g.hidden = g.target_hidden = 64;
   g.vocab = 512;
@@ -5277,7 +5335,7 @@ void drafter_oom_names_drafter() {
     mtp_blocks[2].moe.separate_gate_up = 1;
     mtp_blocks[2].moe.gate = 1, mtp_blocks[2].moe.up = 2, mtp_blocks[2].moe.down = 3, mtp_blocks[2].moe.gate_up = -1;
     mtp_blocks[2].moe.router = 4, mtp_blocks[2].moe.router_bias = -1;
-    mtp_blocks[2].moe.norm.w = -1;
+    mtp_blocks[2].moe.norm = {6, 0, 0.0, 1e-6};
     mtp_blocks[2].moe.post_conv = mtp_blocks[2].moe.res_query = mtp_blocks[2].moe.sconv = -1;
     mtp_blocks[2].moe.shared_router = -1;
     mtp_blocks[3].kind = FLYX_BLOCK_HEAD;
@@ -5286,7 +5344,8 @@ void drafter_oom_names_drafter() {
     mtp_blocks[4].mtp.embed = 0, mtp_blocks[4].mtp.head = 3, mtp_blocks[4].mtp.attn = 1;
     mtp_blocks[4].mtp.mlp = 2;
     mtp_blocks[4].mtp.ring = 1;
-    mtp_blocks[4].mtp.norm_emb.w = mtp_blocks[4].mtp.norm_hidden.w = mtp_blocks[4].mtp.norm.w = -1;
+    mtp_blocks[4].mtp.norm_emb.w = mtp_blocks[4].mtp.norm_hidden.w = -1;
+    mtp_blocks[4].mtp.norm = {6, 0, 0.0, 1e-6};
     mtp_blocks[4].mtp.fc = -1;
     flyx_model_desc mtp_desc{};
     mtp_desc.hidden = MH;

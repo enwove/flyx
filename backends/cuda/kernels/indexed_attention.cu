@@ -391,8 +391,9 @@ __global__ void k_write_index_pass(SparseIndex ix, float* proj, IndexCache cache
 // rsqrt(var + k_eps) kn + kb, rounded to binary16 (kv16_of, saturating as ops::round_kv16) where key_bits is 16.  The
 // key goes to the raw ring (float32, the rounded value; its 3 coordinates 0) for rows from raw_lo on (a pass's last
 // raw_ring rows: the ring would drop the ones before them) and, off a tree, to cache.groups at the row's position at
-// cache.prec (a group of one is complete at once).  The queries stay as projected.  A row's key does not depend on its
-// pass or the rows beside it (R, K).
+// cache.prec (a group of one is complete at once).  A row at a negative position writes none: the row before position 0
+// of an MTP layer's context, every row of a round that did nothing (params_at's skip_if_noop).  The queries stay as
+// projected.  A row's key does not depend on its pass or the rows beside it (R, K).
 constexpr int kDsaWriteWarps = 4;
 
 template <int E>
@@ -414,6 +415,7 @@ __global__ void __launch_bounds__(kDsaWriteWarps * 32)
   const float n = float(ix.dim);
   for (int r = int(blockIdx.x) * kDsaWriteWarps + (threadIdx.x >> 5); r < rows;
        r += int(gridDim.x) * kDsaWriteWarps) {
+    if (base + r < 0) continue;
     const float* src = ix.key ? ix.key + size_t(r) * ix.ldk : proj + (size_t(r) * (ix.heads + 1) + ix.heads) * ix.dim;
     float x[E], sum = 0.f;
 #pragma unroll

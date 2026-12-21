@@ -183,6 +183,7 @@ struct AttnBlock {
   bool kv_shared = false;      // its K/V another block's, which writes it: w_in is q's alone (ABI 91)
   float v_eps = 0.f;
   Norm post_norm;
+  bool dsa() const { return index_state >= 0 && index_mode == FLYX_INDEX_DSA; }
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
   int n_in() const { return q_width() + (kv_shared ? 0 : v_from_k ? 1 : 2) * nkv * hd + dsa_key; }
   int v_off() const { return q_width() + (v_from_k ? 0 : nkv * hd); }  // v's rows in w_in's output (k's: v_from_k)
@@ -277,13 +278,17 @@ struct HeadBlock {
 // layer predicts the token after.  Gather: [norm_emb(embed[token]) |
 // norm_hidden(hidden)] with (1 + w) norms -> fc -> the attention and MLP
 // blocks -> norm -> the head's draft logits.  Its context keeps the target's
-// final-normed hidden in the ring.
+// final-normed hidden in the ring.  has_side (ABI 142, without
+// hyper-connections): its MoE routes from side_norm of the layer's input (fc's
+// rows, before the attention), which a draft step writes to its rows' side.
 struct MtpBlock {
   int embed = -1, head = -1, attn = -1, mlp = -1;  // blocks it runs or reads
   bool has_hc = false;
   int hc_attn = -1, hc_ffn = -1, hc_head = -1;
   Norm norm_emb, norm_hidden, norm;
   Lin fc;                                          // [hidden, 2 * hidden]
+  bool has_side = false;
+  Norm side_norm;
 };
 
 // EAGLE-4 (flyx_eagle4_block): MTP's step loop (regions/layers.cpp eagle4_draft) over its own layer.  A step's input

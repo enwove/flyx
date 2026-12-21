@@ -174,9 +174,19 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
         ta.scale != 1.f / std::sqrt(float(ta.hd)))
       return no("an MTP layer's attention of head dim 512, or with proportional rotary, v of k's projection, a v "
                 "norm, another block's K/V, a norm after o or a scale of its own");
+    // (the hyper-connection steps and context run no indexer: mtp_draft's, mtp_context's)
+    if (t->has_hc && ta.dsa()) return no("an MTP layer with hyper-connections and a DSA indexer");
     // A step's MLP is SwiGLU and nothing after it: the hyper-connection steps run it so (mtp_draft's swiglu), as the
-    // reference's steps do, and a per-layer stage has no inputs in a draft step (mlp_body).  (An MoE block: a body.)
+    // reference's steps do, and a per-layer stage has no inputs in a draft step (mlp_body).  An MoE block is
+    // moe_layer's of one row, without the residual bank or loop state of a pass's.  Without hyper-connections either
+    // adds to the step's residual, which the output norm then reads.
     const auto* tf = t->mlp >= 0 ? std::get_if<MlpBlock>(&m->blocks[size_t(t->mlp)]) : nullptr;
+    const auto* te = t->mlp >= 0 ? std::get_if<MoeBlock>(&m->blocks[size_t(t->mlp)]) : nullptr;
+    if (te && (te->post_conv || te->res_query || te->loop_rank))
+      return no("an MTP layer's MoE block with a ShortConv after it, a residual query or loop controls");
+    if (!t->has_hc && ((tf && tf->body_only) || (te && te->body_only) || !t->norm.w))
+      return no("an MTP layer without hyper-connections whose MLP or MoE block is a body (body_only), or without an "
+                "output norm");
     if (tf && !tf->plain())
       return no("an MTP layer's MLP of another activation, or with a norm after down, an out scale or a per-layer "
                 "stage");
@@ -800,6 +810,12 @@ WeightLayers program_weight_layers(const flyx_bmodel* m, const flyx_plan* p) {
   }
   WeightLayers wl = block_weight_layers(lb);
   wl.mtp_context_block = paged::paged_mtp_part_block(m);
+  // An MTP without hyper-connections takes its context's rows through its head block's norm: the program's own head's
+  // where it borrows the target's (its context step then binds the head object: weight_rebind.cpp).
+  if (wl.mtp_context_block >= 0) {
+    const auto& t = std::get<MtpBlock>(m->blocks[size_t(wl.mtp_context_block)]);
+    wl.context_reads_head = !t.has_hc && t.head >= 0 && size_t(t.head) < nb && runs[size_t(t.head)];
+  }
   return wl;
 }
 
@@ -886,11 +902,12 @@ PrefillSteps plan_prefill_steps(const flyx_bmodel* m, const flyx_plan* p, size_t
   const std::vector<ProgramNode> nodes = program_nodes(p, begin, end, wl);
   out.plan = plan_steps(nodes, wl);
   if (!out.plan.error.empty()) throw std::logic_error("cuda: prefill steps: " + out.plan.error);
-  // The head's READ reads the head object's weights (weight_layers() places it with the head), which no other step binds.
+  // The head's READ reads the head object's weights (weight_layers() places it with the head), which the head's step
+  // binds, and that of contexts that read the head.
   for (size_t i : leads_outside_steps(nodes, out.plan, NodeKind::head_lead))
     if (head_weights_read(m, p->nodes[begin + i], p->block[begin + i]))
       throw std::logic_error("cuda: prefill steps: the head's HC READ (node " + std::to_string(begin + i) +
-                             ") runs outside the head's step");
+                             ") runs in no step that binds the head's weights");
   const size_t n = out.plan.spans.size();
   out.first_need.assign(n, 0);
   out.need_count.assign(n, 0);

@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "core/interfaces/abi_checks.h"
@@ -174,6 +175,78 @@ struct ExtendedKinds : OneBlock {
     desc.blocks = blocks.data();
   }
 };
+
+// An MTP layer's MoE without hyper-connections and its side rows (ABI 142, backend_abi.h flyx_mtp_block) on
+// ExtendedKinds: what opens (refusal empty), and each rule broken alone, refused in core/interfaces/abi_checks.h's
+// words.
+struct MtpCase {
+  const char* what;
+  void (*set)(ExtendedKinds&);
+  std::string refusal;
+};
+
+inline const std::vector<MtpCase>& mtp_cases() {
+  namespace rules = flyx::interfaces::abi_checks;
+  using M = ExtendedKinds;
+  static constexpr auto over_moe = [](M& m) { m.blocks[M::kMtp].mtp.mlp = M::kMoe; };
+  // its MoE routed from side_norm of the layer's rows after fc (any norm's weight: the output norm's)
+  static constexpr auto side_rows = [](M& m) {
+    over_moe(m);
+    m.blocks[M::kMoe].moe.routed_from_side = 1;
+    flyx_mtp_block& t = m.blocks[M::kMtp].mtp;
+    t.has_side = 1;
+    t.side_norm = t.norm;
+  };
+  const auto mtp = [](const char* reason) { return rules::block_refusal(FLYX_BLOCK_MTP, M::kMtp, reason); };
+  static const std::vector<MtpCase> cases = {
+      {"an MTP layer over an MoE without hyper-connections", over_moe, ""},
+      {"an MTP layer whose MoE routes from its side rows", side_rows, ""},
+      {"an MTP layer's MoE without its own norm",
+       [](M& m) {
+         over_moe(m);
+         m.blocks[M::kMoe].moe.norm.w = -1;
+       },
+       mtp(rules::kMtpMoeNorm)},
+      {"an MTP layer's has_side 2",
+       [](M& m) {
+         side_rows(m);
+         m.blocks[M::kMtp].mtp.has_side = 2;
+       },
+       mtp(rules::kMtpHasSide)},
+      {"an MTP layer's side rows without their norm",
+       [](M& m) {
+         side_rows(m);
+         m.blocks[M::kMtp].mtp.side_norm.w = -1;
+       },
+       mtp(rules::kMtpSideNorm)},
+      {"an MTP layer's side rows beside hyper-connections",
+       [](M& m) {
+         side_rows(m);
+         m.blocks[M::kMtp].mtp.has_hc = 1;
+       },
+       mtp(rules::kMtpSideHc)},
+      {"an MTP layer's side rows over an MLP",
+       [](M& m) {
+         flyx_mtp_block& t = m.blocks[M::kMtp].mtp;
+         t.has_side = 1;
+         t.side_norm = t.norm;
+       },
+       mtp(rules::kMtpSideReader)},
+      {"an MTP layer's side rows that its MoE does not route from",
+       [](M& m) {
+         side_rows(m);
+         m.blocks[M::kMoe].moe.routed_from_side = 0;
+       },
+       mtp(rules::kMtpSideReader)},
+      {"an MTP layer's MoE routed from side rows the layer does not write",
+       [](M& m) {
+         side_rows(m);
+         m.blocks[M::kMtp].mtp.has_side = 0;
+       },
+       rules::block_refusal(FLYX_BLOCK_MOE, M::kMoe, rules::kRoutedFromSide)},
+  };
+  return cases;
+}
 
 // One ABI 142 mode or field set alone on ExtendedKinds, and what a backend that does not run it yet refuses it with
 // (core/interfaces/abi_checks.h's gate).

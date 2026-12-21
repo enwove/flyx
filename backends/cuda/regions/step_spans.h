@@ -13,12 +13,14 @@
 // COLLAPSE or the head's HC READ, a tap through the head's norm) and ends at the head; the paged drafters' contexts
 // share one.  output_hc's COLLAPSE and the head's READ are head leads: their weights are the head layer's (the head
 // object's), and each runs in the head's step when the node right after it opens that step (a tap through the head's
-// norm or the head); one that does not runs outside every step, where the head's weights are not bound, which
-// leads_outside_steps names (plan.cpp refuses a pass that leaves the head's READ there).  A PLE no weight layer takes,
-// and the block that makes every layer's input of its own (Gemma 4's E2B / E4B), which none takes either (a
-// layer_lead), runs in the step of the visit whose first node follows it right away.  Every other node, and a lead no
-// such step follows, runs outside every step (plan.cpp maps its workspace apart: map_workspace_only).  The manifests
-// price the PLE in its layer's step and the COLLAPSE in the head's (models/qwen4exp/model_tree.cpp).
+// norm or the head), or in the drafters' contexts' where they follow it right away and read the head object too (an
+// MTP's context takes the rows through the target head's norm: context_reads_head), so that the step binds it and the
+// rows are there for every sub-pass's context; one that neither takes runs outside every step, where the head's weights
+// are not bound, which leads_outside_steps names (plan.cpp refuses a pass that leaves the head's READ there).  A PLE no
+// weight layer takes, and the block that makes every layer's input of its own (Gemma 4's E2B / E4B), which none takes
+// either (a layer_lead), runs in the step of the visit whose first node follows it right away.  Every other node, and a
+// lead no such step follows, runs outside every step (plan.cpp maps its workspace apart: map_workspace_only).  The
+// manifests price the PLE in its layer's step and the COLLAPSE in the head's (models/qwen4exp/model_tree.cpp).
 //
 // Plain C++ on block and node shapes: tests/backends/cuda/regions/step_spans_test.cpp checks it without a GPU.
 #pragma once
@@ -60,6 +62,9 @@ struct WeightLayers {
   // The MTP block whose context opens a drafter context step (its layer two drafter_weights parts:
   // paged::paged_mtp_part_block), -1: none (an MTP context then runs outside every step, as before).
   int mtp_context_block = -1;
+  // The MTP's context reads the head layer's weights (the target head's norm), so its step binds the head object, and a
+  // head lead right before the contexts runs there.
+  bool context_reads_head = false;
 };
 
 // weight_layers()' rule: a target mixer starts a layer, an FFN joins the mixer before it (else starts one of its own),
@@ -124,8 +129,9 @@ enum class NodeKind : uint8_t {
   hc_expand,        // an HC EXPAND (no weights): the embedding's rows into the streams, the embedding step's tail
   layer_lead,       // a PLE no weight layer holds, every layer's inputs (Gemma 4's E2B / E4B): in the step of the
                     // visit whose first node follows it right away
-  head_lead,        // output_hc's COLLAPSE or the head's HC READ (the head layer's weights): in the head's step when
-                    // its first node follows right away; else outside every step (leads_outside_steps)
+  head_lead,        // output_hc's COLLAPSE or the head's HC READ (the head layer's weights): in the head's step, or in
+                    // that of contexts that read the head's weights, when its first node follows right away; else
+                    // outside every step (leads_outside_steps)
   tap,              // a feature tap of the rows as they are
   normed_tap,       // a tap through the head's norm (FLYX_TAP_NORMED): the head's input
   res_mix,          // the final AttnRes mix: the head's input
@@ -174,8 +180,8 @@ inline bool tail_of(int span_kind, NodeKind k) {
 // The steps of a program's nodes in order.  Nodes between two nodes of one span are the span's (a free block's
 // weights stay resident: no weight layer holds them); nodes past a span's last node of its own are its tail while they
 // are rows it leaves, and outside every step from the first that is not.  A lead is the span's first node when the node
-// right after it opens the span (of the lead's own kind: a visit for PLE, the head for a COLLAPSE or the head's READ),
-// else outside.
+// right after it opens the span (of the lead's own kind: a visit for PLE; the head, or contexts that read the head's
+// weights, for a COLLAPSE or the head's READ), else outside.
 inline StepPlan plan_steps(const std::vector<ProgramNode>& nodes, const WeightLayers& wl) {
   using step_spans_detail::tail_of;
   StepPlan out;
@@ -206,7 +212,8 @@ inline StepPlan plan_steps(const std::vector<ProgramNode>& nodes, const WeightLa
     for (size_t k = sp.begin; k < end; ++k) out.span_of[k] = open;
     open = -1;
   };
-  // The lead right before node i, when it is of `kind` (PLE for a visit, a COLLAPSE for the head): the span's first.
+  // The lead right before node i, when it is of `kind` (PLE for a visit; a COLLAPSE or the head's READ for the head and
+  // for contexts that read its weights): the span's first.
   auto lead_of = [&](size_t i, NodeKind kind) { return i > 0 && nodes[i - 1].kind == kind ? i - 1 : i; };
   auto start = [&](int kind, size_t i, size_t from) {
     close(from);
@@ -263,7 +270,7 @@ inline StepPlan plan_steps(const std::vector<ProgramNode>& nodes, const WeightLa
         break;
       case NodeKind::drafter_context:
         if (in_open(FLYX_RES_STEP_DRAFTER_CONTEXT)) out.spans[size_t(open)].last_member = i;
-        else start(FLYX_RES_STEP_DRAFTER_CONTEXT, i, i);
+        else start(FLYX_RES_STEP_DRAFTER_CONTEXT, i, wl.context_reads_head ? lead_of(i, NodeKind::head_lead) : i);
         break;
       case NodeKind::loop_next: close(i); break;
       default: break;  // scatter, hc_expand, a lead, tap, pass_through, other: the open span's interior, its tail, a
@@ -275,8 +282,8 @@ inline StepPlan plan_steps(const std::vector<ProgramNode>& nodes, const WeightLa
 }
 
 // The leads of `kind` (layer_lead, head_lead) a plan leaves outside every step: each runs where no step binds the
-// weights of the layer it leads, so a lead whose weights a weight layer holds (output_hc's COLLAPSE and the head's READ
-// in the head's) must never be one of them.
+// weights of the layer it leads, so a lead whose weights a weight layer holds (output_hc's COLLAPSE and the head's
+// READ, the head's) must never be one of them.
 inline std::vector<size_t> leads_outside_steps(const std::vector<ProgramNode>& nodes, const StepPlan& plan,
                                                NodeKind kind) {
   std::vector<size_t> out;

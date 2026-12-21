@@ -454,6 +454,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({h->hidden});
     } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
       n.mtp = true;
+      n.side |= t->has_side;  // its draft steps' side rows, in the session's own (RowBufs::side)
       if (t->fc.q8_inputs()) n.q8 = true;
       ks({2 * m->hidden});
     } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
@@ -2794,8 +2795,9 @@ namespace {
 // The MTP layer's part of the state table's cache i past 8 of option mtp_window's windows (a whole cache of fewer is
 // small, and its every position read exactly anyway): its draft steps read its last `window` positions exactly and
 // the others through a copy of mtp_copy bits where strata attention is compiled for its heads (`copy`), else its first
-// `sink` positions only, at most what the window leaves of the context.  `on` false: no such part (another cache, or a
-// shorter context).
+// `sink` positions only, at most what the window leaves of the context.  `on` false: no such part (another cache, a
+// shorter context, or a layer with a DSA indexer, whose rows read the few positions its selection picks anywhere in the
+// context: the whole cache).
 struct MtpPart {
   bool on = false, copy = false;
   int window = 0, sink = 0;
@@ -2805,7 +2807,7 @@ MtpPart mtp_part(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
   MtpPart p;
   if (!m->drafters.has(DrafterKind::kMtp) || ko.mtp_window <= 0 || (long long)s->cap <= 8ll * ko.mtp_window) return p;
   const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->drafters.block_of(DrafterKind::kMtp)).attn);
-  if (int(i) != a.kv) return p;
+  if (int(i) != a.kv || a.dsa()) return p;
   p.on = true;
   p.copy = ko.mtp_copy > 0 && strata_supported(a.nh, a.nkv, a.hd, ko.mtp_copy);
   p.window = ko.mtp_window;

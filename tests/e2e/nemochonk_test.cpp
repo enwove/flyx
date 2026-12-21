@@ -19,19 +19,21 @@
 //   test_greedy    every case's tokens (every set's: the cases are those every engine copy decodes alike); with its
 //                  penalties, theirs; CUDA's on the MXFP4 set may part from them where cpu_ref, given CUDA's own
 //                  tokens, puts every one of them near its best, printed;
-//   test_mtp       the MTP's drafts and accepted counts the set's engine copy's, round by round; the oracle's accepted
-//                  counts; gate 4: the MTP's tokens are plain decoding's, greedy and sampled (three seeds); after reuse
-//                  its drafts are a fresh session's; two sessions launched together each give what they give alone;
-//   test_state     rounds of given drafts accepted to each depth, chains and trees, then rewound; a checkpoint kept
-//                  mid-prompt, at a prefill chunk's boundary and inside one, and restored; continuing from an earlier
-//                  point; an edited prompt; prompts below and past the indexer's top_k, extended; stop strings;
+//   test_mtp       the MTP's drafts and accepted counts the set's engine copy's, round by round (CUDA's: most of its
+//                  drafts, their margins near the copy's: mtp_rule); the oracle's accepted counts; gate 4: the MTP's
+//                  tokens are plain decoding's, greedy, sampled (three seeds) and after reuse; after reuse its drafts
+//                  are a fresh session's (CUDA's: most of them); two sessions launched together each give what they
+//                  give alone;
+//   test_state     rounds of given drafts accepted to each depth, chains and trees, then rewound, the MTP's round after
+//                  each the one after plain rounds; a checkpoint kept mid-prompt, at a prefill chunk's boundary and
+//                  inside one, and restored; continuing from an earlier point; an edited prompt; prompts below and past
+//                  the indexer's top_k, extended; stop strings;
 //   test_fusion    CUDA, gate 2: the generic regions (fusion=0) give the fused regions' logits bit for bit, in prompt
-//                  passes and in plain rounds, and so their tokens;
+//                  passes and in plain rounds, and so their tokens; and the MTP's rounds, their drafts' margins too;
 //   test_offload   CUDA's expert placements (C25);
 //   test_vision    the image case (C26);
 //   test_refusals  --lora and --drafter dflash2 through Engine; binary16 K/V by default.
-// The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).  On CUDA the MTP's cases are
-// C24's (its non-HC MTP with an MoE): the MTP is not loaded there yet.
+// The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).
 //
 //   nemochonk_e2e_test <nemochonk assets dir> [cuda [unfused|offload]]
 #include <algorithm>
@@ -96,23 +98,28 @@ std::vector<FileSet> file_sets(const std::string& dir) {
   return sets;
 }
 
-enum class Mode { kPlain, kMtp, kGiven };  // plain decoding; the MTP, 3 drafts a round; given drafts (no drafter)
-
-// Whether the MTP's cases run on `backend`: CUDA's non-HC MTP with an MoE, DSA and a side norm is C24's.
-bool runs_mtp(const std::string& backend) { return backend == "cpu_ref"; }
+// Plain decoding; the MTP, 3 drafts a round, with its weights as the files hold them (kMtp) or as a CUDA load takes a
+// float drafter's by default, rounded to 4 or 8 bits (kMtpRounded: other drafts, the same tokens); given drafts
+// (lookup's plans), without a drafter and beside the MTP.
+enum class Mode { kPlain, kMtp, kMtpRounded, kGiven, kGivenMtp };
 
 EngineOptions options(const FileSet& set, const std::string& backend, bool fused, Mode mode) {
   EngineOptions o;
   o.backend = backend;
   if (backend == "cuda" && !fused) o.backend_options = "fusion=0";
+  if (backend == "cuda" && mode == Mode::kMtp)
+    o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + "draft_weights=exact";
   o.prefill_chunk = 32;
   o.max_ctx = 256;
   o.kv = FLYX_KV_16;
   o.drafter_files = set.sidecars;
+  const bool own = mode == Mode::kMtp || mode == Mode::kMtpRounded;  // the MTP's own drafts alone
+  const bool mtp = own || mode == Mode::kGivenMtp;
   o.speculative = mode != Mode::kPlain;
-  o.drafter = mode == Mode::kMtp ? "mtp" : mode == Mode::kGiven ? "none" : "";
-  o.width = mode == Mode::kMtp ? 3 : mode == Mode::kPlain ? 0 : -1;  // the reference's rounds: 3 drafts
-  o.lookup = mode == Mode::kGiven;  // the MTP's own drafts alone, as the reference's
+  o.drafter = mtp ? "mtp" : mode == Mode::kGiven ? "none" : "";
+  // the reference's rounds: 3 drafts; beside given drafts every width, plain rounds among them
+  o.width = own ? 3 : mode == Mode::kPlain ? 0 : -1;
+  o.lookup = mode == Mode::kGiven || mode == Mode::kGivenMtp;
   return o;
 }
 
@@ -251,7 +258,7 @@ double typical_move(const FileSet& set) {
   return rows[rows.size() / 2];
 }
 
-// How many of CUDA's rows lie within `within` of the CUDA copy's, and the furthest one.
+// How many of CUDA's rows (or drafts' margins) lie within `within` of a copy's, and the furthest one.
 struct Near {
   double within = kCudaFromFloat64;
   int rows = 0, near = 0;
@@ -261,9 +268,9 @@ struct Near {
     near += distance <= within;
     furthest = std::max(furthest, distance);
   }
-  std::string text() const {
+  std::string text(const char* copy = "the CUDA copy", const char* what = "rows") const {
     char s[96];
-    std::snprintf(s, sizeof(s), "%d of %d rows within %.2g of the CUDA copy, the furthest %.3g", near, rows, within,
+    std::snprintf(s, sizeof(s), "%d of %d %s within %.2g of %s, the furthest %.3g", near, rows, what, within, copy,
                   furthest);
     return s;
   }
@@ -294,6 +301,22 @@ flyx_plan* plain_round(Engine* e) {
   for (size_t i = 0; i < e->widths().size(); ++i)
     if (e->widths()[i] == 0) return e->round_plan(i);
   throw std::runtime_error("no plain round");
+}
+
+// The round the MTP drafts, null without one.
+flyx_plan* mtp_round(Engine* e) {
+  for (size_t i = 0; i < e->widths().size(); ++i)
+    if (e->round_drafters()[i] >= 0) return e->round_plan(i);
+  return nullptr;
+}
+
+// Whether two rounds are one: their tokens, drafts, accepted counts and positions, and the drafts' margins bit for bit.
+bool same_round(const flyx_round_result& x, const flyx_round_result& y) {
+  const int margins = std::min(x.n_drafts, FLYX_MAX_ROWS);
+  return x.n_tokens == y.n_tokens && x.n_accepted == y.n_accepted && x.position == y.position &&
+         x.n_drafts == y.n_drafts && std::equal(x.tokens, x.tokens + x.n_tokens, y.tokens) &&
+         std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts) &&
+         std::memcmp(x.draft_margin, y.draft_margin, sizeof(float) * size_t(margins)) == 0;
 }
 
 // Every row's logits of `prompt` from plain rounds (decoding's path) from an empty sequence, each round's input the
@@ -518,10 +541,8 @@ bool launch_together(Engine* e, const std::vector<flyx_plan*>& plans, const std:
 // Two sessions' MTP rounds launched together (launch_batch) give, ring entry by ring entry, what each gives launched
 // alone.
 void two_at_once(Engine* e, const std::vector<int32_t>& a, const std::vector<int32_t>& b, const std::string& what) {
-  size_t mtp_round = e->widths().size();
-  for (size_t i = 0; i < e->widths().size(); ++i)
-    if (e->round_drafters()[i] >= 0) mtp_round = i;
-  if (mtp_round == e->widths().size()) {
+  flyx_plan* plan = mtp_round(e);
+  if (!plan) {
     check(false, what + ": an MTP round");
     return;
   }
@@ -537,7 +558,7 @@ void two_at_once(Engine* e, const std::vector<int32_t>& a, const std::vector<int
     gen(*together.back(), *prompt, 1);
     members.push_back(together.back().get());
   }
-  const std::vector<flyx_plan*> plans(2, e->round_plan(mtp_round));
+  const std::vector<flyx_plan*> plans(2, plan);
   flyx_gen_params g{};
   g.top_p = 1.f;
   std::string why;
@@ -550,10 +571,7 @@ void two_at_once(Engine* e, const std::vector<int32_t>& a, const std::vector<int
            api->read(alone[size_t(i)]->seq(), &x[i]) == 0;
     ok = ok && launch_together(e, plans, members, &g, &why);
     for (int i = 0; i < 2 && ok; ++i) ok = api->read(members[size_t(i)]->seq(), &y[i]) == 0;
-    for (int i = 0; i < 2 && ok; ++i, ++total)
-      same += x[i].n_tokens == y[i].n_tokens && x[i].n_accepted == y[i].n_accepted && x[i].position == y[i].position &&
-              x[i].n_drafts == y[i].n_drafts && std::equal(x[i].tokens, x[i].tokens + x[i].n_tokens, y[i].tokens) &&
-              std::equal(x[i].drafts, x[i].drafts + x[i].n_drafts, y[i].drafts);
+    for (int i = 0; i < 2 && ok; ++i, ++total) same += same_round(x[i], y[i]);
   }
   check(ok && total == 12 && same == total, what + ": two sessions launched together each get what they get alone (" +
                                                 std::to_string(same) + " of " + std::to_string(total) +
@@ -562,67 +580,118 @@ void two_at_once(Engine* e, const std::vector<int32_t>& a, const std::vector<int
 
 // How the MTP's rounds compare with the engine copy's.
 struct RoundTally {
-  int rounds = 0, same = 0, drafts = 0;
-  std::string differs;  // the first round that differs, as a check's message says it
+  int rounds = 0, drafts = 0, same = 0;  // compared; the drafts that are the copy's
+  Near margins;                          // those drafts' margins over their runners-up, against the copy's
+  std::string differs;                   // the first round that differs, as a check's message says it
 };
 
-// The MTP's rounds (`trace`: the prefill's result, then each round's) against the engine copy's (`rounds`), from the
-// first: each round's anchor and position, its drafts and its accepted count the copy's.
-RoundTally compare_rounds(const std::vector<flyx_round_result>& trace, const Json& rounds) {
-  RoundTally t;
-  for (size_t i = 1; i < trace.size() && i - 1 < rounds.size() && t.differs.empty(); ++i) {
-    const Json& r = rounds[i - 1];
+// How near the engine copy's CUDA's drafts are: the least share of them that are the copy's, and how far half of those
+// drafts' margins may lie from the copy's.
+//
+// CUDA rounds what the engine copy does not (the CUDA copy's roundings: make_nemochonk.py) in the prompt's passes and
+// in the rounds.  Where one turns a close selection of the MTP's indexer or router, that draft's logits move by whole
+// units, however far the draft led.  No more than those roundings is seen: the CUDA copy's own MTP rounds, given CUDA's
+// tokens, hold 0.94 to 0.98 of CUDA's drafts on the float sets and 0.79 to 0.83 on the MXFP4 ones, where the copy with
+// every linear a float32 rounding off (Nudged) holds 0.91 to 0.96 and 0.82; and they agree with the engine copy as
+// often as CUDA's do (0.87 to 0.92 of the drafts, the MXFP4 sets' 0.70 to 0.75).  The rule refuses index keys written
+// one position off (0.15 to 0.46 of the drafts) and, on the float sets, side rows taken after the attention (0.63).
+struct MtpRule {
+  double share, within;
+};
+
+MtpRule mtp_rule(const FileSet& set) {
+  // (a margin is two logits: each as far as 8-bit inputs move a typical row's; else pass_rule's bound of a long pass)
+  return steps(set) ? MtpRule{1. / 2, 2 * typical_move(set)} : MtpRule{3. / 4, 0.2};
+}
+
+// Adds the MTP's rounds (`trace`: the prefill's result, then each round's) against the engine copy's (`rounds`): each
+// round's anchor and position, its drafts and its accepted count the copy's.  Not exact (CUDA): another draft than the
+// copy's is counted alone (mtp_rule), and the rest of that round, which follows from it, is not compared.  Compared up
+// to position `end`, where the backend's tokens part from the copy's.
+void compare_rounds(const std::vector<flyx_round_result>& trace, const Json& rounds, bool exact, int end,
+                    RoundTally* tally) {
+  RoundTally& t = *tally;
+  size_t at = 0;
+  for (size_t i = 1; i < trace.size() && t.differs.empty(); ++i) {
     const flyx_round_result& x = trace[i];
     const flyx_round_result& before = trace[i - 1];
-    const auto drafts = ints(r.at("drafts"));
+    const int32_t anchor = before.tokens[before.n_tokens - 1];
+    // (a draft of its own accepted, a round starts inside one of the copy's)
+    while (!exact && at < rounds.size() && rounds[at].at("pos").get<int>() < before.position) ++at;
+    if (at == rounds.size() || before.position >= end) return;
+    const Json& r = rounds[at];
+    if (!exact && r.at("pos").get<int>() > before.position) continue;
+    ++at;
     const std::string round = "round " + std::to_string(i - 1);
-    ++t.rounds;
-    if (before.position != r.at("pos").get<int>() || before.tokens[before.n_tokens - 1] != r.at("anchor").get<int>()) {
-      t.differs = round + ": anchor " + std::to_string(before.tokens[before.n_tokens - 1]) + " at " +
-                  std::to_string(before.position) + ", the copy's " + r.at("anchor").dump() + " at " +
-                  r.at("pos").dump();
-      break;
+    if (before.position != r.at("pos").get<int>() || anchor != r.at("anchor").get<int>()) {
+      t.differs = round + ": anchor " + std::to_string(anchor) + " at " + std::to_string(before.position) +
+                  ", the copy's " + r.at("anchor").dump() + " at " + r.at("pos").dump();
+      return;
     }
-    for (int j = 0; j < x.n_drafts && j < int(drafts.size()); ++j) {
+    ++t.rounds;
+    const auto drafts = ints(r.at("drafts"));
+    const auto margins = r.at("margins").get<std::vector<double>>();
+    if (x.n_drafts != int(drafts.size())) {
+      t.differs = round + ": " + std::to_string(x.n_drafts) + " drafts, the copy's " + std::to_string(drafts.size());
+      return;
+    }
+    bool whole = true;
+    for (size_t j = 0; j < drafts.size() && whole; ++j) {
       ++t.drafts;
-      if (x.drafts[j] == drafts[size_t(j)]) {
+      whole = x.drafts[j] == drafts[j];
+      if (whole) {
         ++t.same;
-      } else if (t.differs.empty()) {
-        const auto margins = r.at("margins").get<std::vector<double>>();
+        t.margins.add(std::abs(double(x.draft_margin[j]) - margins[j]));
+      } else if (exact) {
         t.differs = round + " draft " + std::to_string(j) + ": " + std::to_string(x.drafts[j]) + ", the copy's " +
-                    std::to_string(drafts[size_t(j)]) + " by a margin of " + std::to_string(margins[size_t(j)]);
+                    std::to_string(drafts[j]) + " by a margin of " + std::to_string(margins[j]);
       }
     }
-    if (t.differs.empty() && x.n_drafts != int(drafts.size()))
-      t.differs = round + ": " + std::to_string(x.n_drafts) + " drafts, the copy's " + std::to_string(drafts.size());
-    if (t.differs.empty() && x.n_accepted != r.at("n").get<int>())
+    if (whole && x.position < end && x.n_accepted != r.at("n").get<int>())
       t.differs = round + ": " + std::to_string(x.n_accepted) + " drafts accepted, the copy's " + r.at("n").dump();
   }
-  return t;
 }
 
 void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
   auto plain = load(set, options(set, backend, fused, Mode::kPlain));
   auto mtp = load(set, options(set, backend, fused, Mode::kMtp));
   check(std::string(mtp->drafter()) == "mtp" && mtp->width() == 3, set.label() + ": the MTP drafts 3 a round");
+  const bool exact = backend != "cuda";
+  const auto rounded = exact ? nullptr : load(set, options(set, backend, fused, Mode::kMtpRounded));
   int k = 0;
   RoundTally all;
+  all.margins.within = mtp_rule(set).within;
+  int redrafted = 0, redrafts = 0;  // after reuse: the drafts, those of a fresh session
   for (const Json& c : set.golden->at("cases")) {
-    const auto prompt = ints(c.at("prompt")), want = ints(c.at("tokens"));
-    const int N = int(want.size());
+    const auto prompt = ints(c.at("prompt")), theirs = ints(c.at("tokens"));
+    const int N = int(theirs.size()), P = int(prompt.size()), V = plain->model().desc().vocab;
     const std::string what = set.label() + " case " + std::to_string(k++);
+    const auto want = fresh(plain.get(), prompt, N).tokens;  // plain decoding's (test_greedy holds them to the case's)
+    // What follows takes plain decoding's tokens by position (the oracle writes N of them past the prompt): a request
+    // that gave fewer (one refused) fails the case here.
+    check(int(want.size()) == N, what + ": plain decoding's " + std::to_string(N) + " tokens");
+    if (int(want.size()) != N) continue;
     Session s(mtp.get());
     init(s);
     std::vector<flyx_round_result> trace;
-    check(flyx::test::same_tokens(gen(s, prompt, N, {}, &trace).tokens, want), what + ": the MTP's greedy tokens");
-    const RoundTally t = compare_rounds(trace, c.at("engine").at(set.name).at("mtp_rounds"));
-    check(t.differs.empty() && t.rounds > 0, what + ": the MTP's rounds the engine copy's (" + t.differs + ")");
-    all.rounds += t.rounds, all.same += t.same, all.drafts += t.drafts;
-    // Oracle drafts (the case's tokens but at positions 3 mod 7): the accepted counts are the reference's.
+    check(flyx::test::same_tokens(gen(s, prompt, N, {}, &trace).tokens, want),
+          what + ": the MTP's greedy tokens plain decoding's");
+    const int common = int(std::mismatch(want.begin(), want.end(), theirs.begin(), theirs.end()).first - want.begin());
+    all.differs.clear();
+    const int before = all.rounds;
+    compare_rounds(trace, c.at("engine").at(set.name).at("mtp_rounds"), exact, P + common, &all);
+    check(all.differs.empty() && (all.rounds > before || common == 0),
+          what + ": the MTP's rounds the engine copy's (" + all.differs + ")");
+    // Oracle drafts (plain decoding's tokens, wrong at positions 3 mod 7): the accepted counts, which follow from the
+    // positions, are the reference's.
     {
+      auto oracle = prompt;
+      oracle.insert(oracle.end(), want.begin(), want.end());
+      for (int i = P; i < P + N; ++i)
+        if (i % 7 == 3) oracle[size_t(i)] = (oracle[size_t(i)] + 1) % V;
+      check(want != theirs || oracle == ints(c.at("oracle")), what + ": the golden's oracle");
       Session o(mtp.get());
       init(o);
-      const auto oracle = ints(c.at("oracle"));
       mtp->api()->set_oracle(o.seq(), oracle.data(), int32_t(oracle.size()));
       std::vector<flyx_round_result> forced;
       check(flyx::test::same_tokens(gen(o, prompt, N, {}, &forced).tokens, want), what + ": oracle drafts, tokens");
@@ -641,34 +710,71 @@ void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
       const auto a = fresh(plain.get(), prompt, N, sp).tokens, b = fresh(mtp.get(), prompt, N, sp).tokens;
       check(int(a.size()) == N && flyx::test::same_tokens(b, a),
             what + ": sampled (seed " + std::to_string(seed) + "), the MTP's tokens plain decoding's");
+      if (rounded && seed == 11u)
+        check(flyx::test::same_tokens(fresh(rounded.get(), prompt, N, sp).tokens, a) &&
+                  flyx::test::same_tokens(fresh(rounded.get(), prompt, N).tokens, want),
+              what + ": with the MTP's weights rounded as a load does by default, plain decoding's tokens");
     }
-    // Reused (a rewind inside the last rounds, a checkpoint further back): the drafts a fresh session drafts.
+    // Reused (a rewind inside the last rounds, a checkpoint further back): plain decoding's tokens after the same
+    // reuse, and the drafts a fresh session drafts (CUDA's fresh session takes from prompt passes what the reused one
+    // has from rounds, which round otherwise: most of the drafts).
+    Session p(plain.get());
+    init(p);
+    gen(p, prompt, N);
     for (int back : {2, 8}) {
       auto upto = prompt;
       upto.insert(upto.end(), want.begin(), want.end() - back);
       std::vector<flyx_round_result> reused, anew;
       const Out a = gen(s, upto, back, {}, &reused), b = fresh(mtp.get(), upto, back, {}, &anew);
-      bool same = a.tokens == b.tokens && reused.size() == anew.size();
-      for (size_t i = 1; same && i < reused.size(); ++i)
-        same = reused[i].n_drafts == anew[i].n_drafts &&
-               std::equal(reused[i].drafts, reused[i].drafts + reused[i].n_drafts, anew[i].drafts);
-      check(same && a.result.usage.reused_tokens > 0 && std::equal(a.tokens.begin(), a.tokens.end(), want.end() - back),
-            what + ": after reuse (" + std::to_string(a.result.usage.reused_tokens) + " of " +
-                std::to_string(upto.size()) + " reused), the tokens and drafts of a fresh session");
+      const std::string how = what + ": after reuse (" + std::to_string(a.result.usage.reused_tokens) + " of " +
+                              std::to_string(upto.size()) + " reused), ";
+      // Eight tokens back the last rounds are gone: a checkpoint of the prompt's, on CUDA at a prefill chunk's end.
+      const bool kept = back == 2 || P >= plain->prefill_align();
+      check((a.result.usage.reused_tokens > 0) == kept, how + (kept ? "some" : "none") + " to reuse");
+      check(flyx::test::same_tokens(a.tokens, gen(p, upto, back).tokens), how + "plain decoding's tokens");
+      if (!steps(set) || exact)
+        check(std::equal(a.tokens.begin(), a.tokens.end(), want.end() - back) && b.tokens == a.tokens,
+              how + "the tokens it gave before, and a fresh session's");
+      int drafts = 0, same = 0;
+      for (size_t i = 1, j = 1; i < reused.size() && j < anew.size();) {
+        if (const int at = reused[i - 1].position - anew[j - 1].position; at != 0) {
+          ++(at < 0 ? i : j);
+          continue;
+        }
+        const int n = std::min(reused[i].n_drafts, anew[j].n_drafts);
+        const int32_t* x = reused[i].drafts;
+        const int agree = int(std::mismatch(x, x + n, anew[j].drafts).first - x);
+        same += agree;
+        drafts += std::min(agree + 1, n);
+        ++i, ++j;
+      }
+      if (exact) check(drafts > 0 && same == drafts, how + "the drafts of a fresh session");
+      redrafts += same;
+      redrafted += drafts;
     }
   }
-  std::printf("%s: the MTP's drafts %d of %d the engine copy's, over %d rounds\n", set.label().c_str(), all.same,
-              all.drafts, all.rounds);
+  std::printf("%s: the MTP's drafts %d of %d the engine copy's, over %d rounds; margins: %s; after reuse %d of %d a "
+              "fresh session's\n",
+              set.label().c_str(), all.same, all.drafts, all.rounds,
+              all.margins.text("the copy's", "drafts").c_str(), redrafts, redrafted);
+  if (!exact) {
+    const double share = mtp_rule(set).share;
+    check(all.same >= share * all.drafts && 2 * all.margins.near >= all.margins.rows,
+          set.label() + ": the MTP's drafts and their margins near the engine copy's");
+    check(redrafts >= share * redrafted, set.label() + ": after reuse, most of the drafts a fresh session's");
+  }
   const auto& cases = set.golden->at("cases");
   two_at_once(mtp.get(), ints(cases.at(0).at("prompt")), ints(long_case(set).at("prompt")), set.label());
 }
 
 // ---- state
 
-// Rounds of given drafts (`e` lowers them: no drafter, lookup's plans) from the end of `prompt`, plain decoding's
-// tokens after it `seq` (its first the prefill's): a chain accepting k of its drafts for k = 0 to 3 and a tree whose
-// accepted path is two deep, each from the prompt's checkpoint; the round's tokens are plain decoding's, a plain round
-// after it continues them, and rewound into the round, plain decoding's again.
+// Rounds of given drafts (`e` lowers them: lookup's plans) from the end of `prompt`, plain decoding's tokens after it
+// `seq` (its first the prefill's): a chain accepting k of its drafts for k = 0 to 3 and a tree whose accepted path is
+// two deep, each from the prompt's checkpoint; the round's tokens are plain decoding's, a plain round after it
+// continues them, and rewound into the round, plain decoding's again.  Where `e` has the MTP, its own round after the
+// round of given drafts is the one it drafts after as many plain rounds, bit for bit: a tree's accepted path leaves the
+// MTP layer's context (its K/V and index keys) as a chain and as rounds of one row do.
 void given_rounds(Engine* e, const std::vector<int32_t>& prompt, const std::vector<int32_t>& seq,
                   const std::string& what) {
   const auto* api = e->api();
@@ -717,13 +823,21 @@ void given_rounds(Engine* e, const std::vector<int32_t>& prompt, const std::vect
     require(launch_on(e, plan, s, &gp, &err), err);
     return read();
   };
+  flyx_plan* const mtp = mtp_round(e);
+  std::vector<flyx_round_result> after;  // the MTP's round after k + 1 plain rounds
+  for (int k = 0; mtp && k <= 3; ++k) {
+    from_checkpoint();
+    for (int j = 0; j <= k; ++j) round(plain, g);
+    after.push_back(round(mtp, g));
+  }
   for (bool tree : {false, true}) {
     const auto& widths = tree ? e->tree_widths() : e->lookup_widths();
     size_t pick = widths.size();
     for (size_t i = 0; i < widths.size() && pick == widths.size(); ++i)
       if (widths[i] >= 3 && widths[i] <= 15) pick = i;
-    if (pick == widths.size()) {
-      check(false, what + (tree ? ": a tree of given drafts" : ": a chain of given drafts"));
+    if (pick == widths.size()) {  // (cpu_ref verifies no tree beside a drafter with a context of its own)
+      check(tree && mtp && e->options().backend == "cpu_ref",
+            what + (tree ? ": a tree of given drafts" : ": a chain of given drafts"));
       continue;
     }
     const int W = widths[pick];
@@ -756,18 +870,17 @@ void given_rounds(Engine* e, const std::vector<int32_t>& prompt, const std::vect
       check(round(plain, g).tokens[0] == seq[size_t(k + 2)], how + ": the plain round after it continues them");
       require(api->rewind(s.seq(), at + 1, seq[1]) == 1, "rewind into the round");
       check(round(plain, g).tokens[0] == seq[2], how + ": rewound into the round, plain decoding's token");
+      if (!mtp) continue;
+      from_checkpoint();
+      round(plan, given);
+      check(same_round(round(mtp, g), after[size_t(k)]), how + ": the MTP's round after it, as after plain rounds");
     }
   }
 }
 
 void test_state(const FileSet& set, const std::string& backend, bool fused) {
   auto plain = load(set, options(set, backend, fused, Mode::kPlain));
-  auto given = load(set, options(set, backend, fused, Mode::kGiven));
-  // The speculative decoder the reuse checks run beside plain decoding: the MTP, or where it does not run yet (CUDA,
-  // C24) lookup's drafts (rounds of several rows).
-  auto mtp = runs_mtp(backend) ? load(set, options(set, backend, fused, Mode::kMtp)) : nullptr;
-  Engine* spec = mtp ? mtp.get() : given.get();
-  const std::string spec_name = mtp ? "MTP" : "lookup";
+  auto mtp = load(set, options(set, backend, fused, Mode::kMtp));
   const Json& c = long_case(set);
   const auto prompt = ints(c.at("prompt"));
   const int N = int(c.at("tokens").size()), V = plain->model().desc().vocab;
@@ -776,12 +889,15 @@ void test_state(const FileSet& set, const std::string& backend, bool fused) {
   // What follows reads plain decoding's tokens by position: a request that gave fewer (one refused) ends here.
   check(int(want.size()) == N, what + ": plain decoding's " + std::to_string(N) + " tokens");
   if (int(want.size()) != N) return;
-  given_rounds(given.get(), prompt, want, what);
+  for (const Mode mode : {Mode::kGiven, Mode::kGivenMtp}) {
+    auto given = load(set, options(set, backend, fused, mode));
+    given_rounds(given.get(), prompt, want, what + (mode == Mode::kGivenMtp ? " (beside the MTP)" : ""));
+  }
   // A checkpoint kept mid-prompt (a message boundary), then a prompt that leaves the first one there: restored (from
   // the last boundary of the backend's prefill chunks before it: every position's on cpu_ref), the rest prefilled,
   // decoding as a fresh session does.
-  for (Engine* e : {plain.get(), spec}) {
-    const std::string who = what + (e == spec ? " (" + spec_name + ")" : "");
+  for (Engine* e : {plain.get(), mtp.get()}) {
+    const std::string who = what + (e == mtp.get() ? " (MTP)" : "");
     for (const int cut : {32, int(prompt.size()) / 2, int(prompt.size()) - 4}) {
       Session s(e);
       init(s);
@@ -813,25 +929,25 @@ void test_state(const FileSet& set, const std::string& backend, bool fused) {
   // Prompts below the indexer's top_k (dense attention), extended past it (sparse): as a fresh session.
   const int top_k = set.golden->at("top_k").get<int>();
   for (int len : {top_k - 3, top_k, top_k + 1}) {
-    Session s(spec);
+    Session s(mtp.get());
     init(s);
     const std::vector<int32_t> head(prompt.begin(), prompt.begin() + len);
     const std::vector<int32_t> longer(prompt.begin(), prompt.begin() + len + 12);
     const Out a = gen(s, head, 6), b = gen(s, longer, 8);
     check(a.tokens == fresh(plain.get(), head, 6).tokens && b.tokens == fresh(plain.get(), longer, 8).tokens,
           what + ": " + std::to_string(len) + " tokens decoded past top_k " + std::to_string(top_k) + ", then " +
-              std::to_string(longer.size()) + ", " + spec_name + "'s tokens a fresh plain session's");
+              std::to_string(longer.size()) + ", the MTP's tokens a fresh plain session's");
   }
   // A stop string: the output ends before its first occurrence, plain and speculative.
   const std::string full = plain->tokenizer().decode(want);
   const std::string stop = plain->tokenizer().decode({want.begin() + 10, want.begin() + 12});
-  for (Engine* e : {plain.get(), spec}) {
+  for (Engine* e : {plain.get(), mtp.get()}) {
     Session s(e);
     init(s);
     const Out o = gen(s, prompt, N, {}, nullptr, {stop});
     check(!stop.empty() && o.text == full.substr(0, full.find(stop)) && o.result.stop_string == stop &&
               o.result.usage.finish_reason == FLYX_FINISH_STOP,
-          what + (e == spec ? " (" + spec_name + ")" : "") + ": a stop string ends the output before it");
+          what + (e == mtp.get() ? " (MTP)" : "") + ": a stop string ends the output before it");
   }
 }
 
@@ -884,7 +1000,8 @@ Trail trail(Engine* e, const std::vector<int32_t>& prompt, int rounds) {
 
 // Gate 2: the generic regions (fusion=0: hc_read and hc_write apart, the gated delta product's token set spread into
 // its pseudo-rows, relu2_body's and moe_layer's unfused launches) give the fused regions' bits, on the first case's
-// prompt and the long one's (past a pass and the indexer's top_k), and so their tokens.
+// prompt and the long one's (past a pass and the indexer's top_k), and so their tokens; and the MTP's rounds, whose
+// drafts' margins are the only numbers of theirs a round gives.
 void test_fusion(const FileSet& set) {
   auto fused = load(set, options(set, "cuda", true, Mode::kPlain));
   auto generic = load(set, options(set, "cuda", false, Mode::kPlain));
@@ -899,6 +1016,20 @@ void test_fusion(const FileSet& set) {
           set.label() + " fusion (" + std::to_string(prompt.size()) + " tokens): fusion=0 gives the fused passes' " +
               "and rounds' tokens and logits bit for bit (" + std::to_string(differ) + " of " +
               std::to_string(a.logits.size()) + " logits differ)");
+  }
+  fused = load(set, options(set, "cuda", true, Mode::kMtp));
+  generic = load(set, options(set, "cuda", false, Mode::kMtp));
+  for (const Json* c : {&cases.at(0), &long_case(set)}) {
+    const auto prompt = ints(c->at("prompt"));
+    std::vector<flyx_round_result> a, b;
+    const auto tokens = fresh(fused.get(), prompt, 24, {}, &a).tokens;
+    const bool as_fused = fresh(generic.get(), prompt, 24, {}, &b).tokens == tokens;
+    size_t same = 0;
+    for (size_t i = 1; i < a.size() && i < b.size(); ++i) same += same_round(a[i], b[i]);
+    check(as_fused && a.size() > 1 && a.size() == b.size() && same == a.size() - 1,
+          set.label() + " fusion (" + std::to_string(prompt.size()) + " tokens): fusion=0 gives the MTP's rounds, " +
+              "their drafts' margins bit for bit (" + std::to_string(same) + " of " + std::to_string(a.size()) +
+              " less the prefill)");
   }
 }
 
@@ -983,7 +1114,7 @@ int main(int argc, char** argv) {
         test_alone(set, fused);
       }
       test_greedy(set, backend, fused);
-      if (runs_mtp(backend)) test_mtp(set, backend, fused);
+      test_mtp(set, backend, fused);
       test_state(set, backend, fused);
       if (backend == "cuda" && fused) test_fusion(set);
     }

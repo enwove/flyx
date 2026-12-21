@@ -210,9 +210,10 @@ A prefill step covers every node of the layer it binds (`backends/cuda/regions/s
 layer's first node (its PLE, MIX or READ where the mixer has one); a WRITE runs after its body in the body's visit
 and never opens another. A plan that gives a layer two steps starts the second at the FFN's READ or MIX, so the
 mixer's WRITE stays in the first. The head's READ runs in the head's step, which it opens when the head or a tap
-through the head's norm follows it; a pass that would run it anywhere else is refused, since no other step binds the
-head's object. In a layer-major pass whose head step holds only that READ (or the COLLAPSE) and the last row's head,
-both run on the last sub-pass alone.
+through the head's norm follows it, or opens the drafter contexts' step when they follow it and an MTP's context reads
+the head's norm: that step binds the head's object too. A pass that would run it anywhere else is refused, since no
+other step binds that object. In a layer-major pass whose head step holds only that READ (or the COLLAPSE) and the last
+row's head, both run on the last sub-pass alone.
 
 ### Dense weights off the GPU
 

@@ -2,11 +2,12 @@
 // The prefill steps of a program's nodes (backends/cuda/regions/step_spans.h): every node of a weight layer runs while
 // a step bound for that layer is open, whatever the program puts between the layer's blocks (an HC SCATTER, a tap, an
 // HC MIX before the FFN; a PLE its layer holds; a static wide residual's READ before a body and WRITE after it; a lead
-// -- a PLE no layer holds, a COLLAPSE, the head's READ -- right before a step's first node, an HC EXPAND after the
-// embedding), checked by walking the nodes the way PagedPassScope binds a step's weights; the layers are the load's
-// weight_layers() (a PLE in its mixer's layer; a READ and WRITE in their body's), checked against weight_layers() itself
-// on NemoChonk's description with its refusals, and the step work's visits on it (core/plan/step_work.cpp); a COLLAPSE or
-// head's READ left outside the head's step is named (leads_outside_steps); programs no step order takes are refused.
+// -- a PLE no layer holds, a COLLAPSE, the head's READ -- right before a step's first node (the head's, or the
+// contexts' that read the head's weights), an HC EXPAND after the embedding), checked by walking the nodes the way
+// PagedPassScope binds a step's weights; the layers are the load's weight_layers() (a PLE in its mixer's layer; a READ
+// and WRITE in their body's), checked against weight_layers() itself on NemoChonk's description with its refusals, and
+// the step work's visits on it (core/plan/step_work.cpp); a COLLAPSE or head's READ left outside the head's step is
+// named (leads_outside_steps); programs no step order takes are refused.
 // No GPU.
 #include "backends/cuda/regions/step_spans.h"
 
@@ -923,12 +924,12 @@ void layer_major_hc_scatter_lookahead() {
 
 // ---- a static wide residual: an HC READ before each body, an HC WRITE after it (NemoChonk) --------------------------
 
-// NemoChonk's trunk (models/nemochonk, in design 5.9's description order): embed, HC EXPAND; per GGUF block its READ,
-// mixer and WRITE and, where it has an FFN, the FFN's READ, body and WRITE (an MoE's shared expert, the MLP beside its
-// experts, after that WRITE and never run); the head's READ, the head; the MTP drafter's blocks, its context after the
-// head.  The blocks M- (a gated delta product and a dense MLP), *E (an attention and an MoE), ME (a gated delta product
-// and an MoE) and M (a gated delta product alone), each as plan.cpp's classification gives it: a READ before a body
-// an HC MIX's part, a WRITE hc_tail, the head's READ none (its node a head lead).
+// NemoChonk's trunk (models/nemochonk): embed, HC EXPAND; per GGUF block its READ, mixer and WRITE and, where it has an
+// FFN, the FFN's READ, body and WRITE (an MoE's shared expert, the MLP beside its experts, after that WRITE and never
+// run); the head's READ, the MTP drafter's context, the head; the MTP drafter's blocks after them.  The blocks M- (a
+// gated delta product and a dense MLP), *E (an attention and an MoE), ME (a gated delta product and an MoE) and M (a
+// gated delta product alone), each as plan.cpp's classification gives it: a READ before a body an HC MIX's part, a
+// WRITE hc_tail, the head's READ none (its node a head lead).
 struct Nemo {
   Program p;
   std::vector<char> has_ffn;
@@ -973,15 +974,16 @@ Nemo nemochonk(bool mtp_context) {
     q.write_f.push_back(q.has_ffn[l] ? p.run(q.write_f_b[l]) : kNoNode);
   }
   q.read_head = p.node(NodeKind::head_lead, q.read_head_b);  // program_nodes: an HC READ no layer holds
-  q.head = p.node(NodeKind::head, head_b);
   if (mtp_context) q.ctx = p.node(NodeKind::drafter_context, mtp_b);
+  q.head = p.node(NodeKind::head, head_b);
   return q;
 }
 
 void nemochonk_shaped_layers() {
   for (bool mtp_context : {false, true}) {
     const Nemo q = nemochonk(mtp_context);
-    const WeightLayers wl = block_weight_layers(q.p.blocks);
+    WeightLayers wl = block_weight_layers(q.p.blocks);
+    wl.context_reads_head = mtp_context;  // program_weight_layers: the MTP borrows the target's head, its norm with it
     check(wl.blocks.size() == 4, "nemochonk: one weight layer a GGUF block");
     for (size_t l = 0; l < q.has_ffn.size() && l < wl.blocks.size(); ++l) {
       auto owned = [&](int b, LayerPart half, LayerMember member) {
@@ -1016,9 +1018,10 @@ void nemochonk_shaped_layers() {
     check(plan.error.empty(), "nemochonk: the trunk takes a step order");
     std::vector<std::pair<int, int>> want = {{FLYX_RES_STEP_EMBED, -1}, {FLYX_RES_STEP_LAYER, 0},
                                              {FLYX_RES_STEP_LAYER, 1},  {FLYX_RES_STEP_LAYER, 2},
-                                             {FLYX_RES_STEP_LAYER, 3},  {FLYX_RES_STEP_HEAD, -1}};
+                                             {FLYX_RES_STEP_LAYER, 3}};
     if (mtp_context) want.push_back({FLYX_RES_STEP_DRAFTER_CONTEXT, -1});
-    check(identities(plan) == want, "nemochonk: embed, a visit a GGUF block, the head (, the MTP's context)");
+    want.push_back({FLYX_RES_STEP_HEAD, -1});
+    check(identities(plan) == want, "nemochonk: embed, a visit a GGUF block, (the MTP's context,) the head");
     if (identities(plan) != want) continue;
     for (size_t l = 0; l < 4; ++l) {
       const StepSpan& sp = plan.spans[1 + l];
@@ -1038,11 +1041,24 @@ void nemochonk_shaped_layers() {
     check(bound.unbound == 0 && bound.nested == 0 && bound.steps == int(plan.spans.size()),
           "nemochonk: every READ, body and WRITE runs in the step bound for its layer, none nested");
     check(plan.spans[0].begin == q.embed && plan.spans[0].end == q.expand + 1, "nemochonk: EXPAND ends the embed step");
-    check(plan.spans[5].begin == q.read_head && plan.spans[5].end == q.head + 1 && plan.span_of[q.read_head] == 5,
-          "nemochonk: the head's step opens at the head's READ (a head lead: the head object's weights)");
+    check(plan.spans[5].begin == q.read_head && plan.span_of[q.read_head] == 5,
+          "nemochonk: the step after the trunk opens at the head's READ (a head lead: the head object's weights)");
     check(leads_outside_steps(q.p.nodes, plan, NodeKind::head_lead).empty(), "nemochonk: no head lead outside a step");
-    if (mtp_context)
-      check(plan.spans[6].begin == q.ctx && plan.spans[6].end == q.ctx + 1, "nemochonk: the MTP's context, its own step");
+    if (mtp_context) {
+      check(plan.spans[5].end == q.ctx + 1 && plan.spans[5].last_member == q.ctx,
+            "nemochonk: the MTP's context, which reads the head's norm, in the step the head's READ leads");
+      check(plan.spans[6].begin == q.head && plan.spans[6].end == q.head + 1, "nemochonk: the head, its own step");
+      // An MTP with a head of its own reads none of the head object in its context: the READ is no lead of that step,
+      // and named outside every step (plan.cpp refuses the pass).
+      WeightLayers own = wl;
+      own.context_reads_head = false;
+      const StepPlan apart = plan_steps(q.p.nodes, own);
+      check(apart.error.empty() && apart.spans.size() == 7 && apart.spans[5].begin == q.ctx &&
+                leads_outside_steps(q.p.nodes, apart, NodeKind::head_lead) == std::vector<size_t>{q.read_head},
+            "nemochonk: a context that reads none of the head's weights leaves the head's READ outside every step");
+    } else {
+      check(plan.spans[5].end == q.head + 1, "nemochonk: the head's step ends at the head");
+    }
     for (size_t i = 0; i < q.p.nodes.size(); ++i) check(plan.span_of[i] >= 0, "nemochonk: every node in a step");
   }
 

@@ -3049,8 +3049,9 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
 
 // Streaming arena Case A6 (B1): end-to-end PagedPassScope::begin_step -> rebind_step_kv_pointers +
 // rebind_step_weight_pointers -> ~PagedPassScope restore across embed, 2 physical layers, 3 visits (including a
-// looped physical layer's 2nd visit at a DIFFERENT arena offset), and head. Asserts kb.k/v/ks/vs, sc.win (zeroed
-// on allocate), dense/embed/head fixups, moe.paged_groups, GPU dev_bases contents, and pass-exit restore.
+// looped physical layer's 2nd visit at a DIFFERENT arena offset), a drafter context that reads the head's weights (its
+// norm), and head. Asserts kb.k/v/ks/vs, sc.win (zeroed on allocate), dense/embed/head fixups, moe.paged_groups, GPU
+// dev_bases contents, and pass-exit restore.
 void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   flyx_bmodel bm;
   bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
@@ -3097,8 +3098,8 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
     sc[v] = add(("v" + std::to_string(v) + "_SC").c_str(), ObjectKind::recurrent_state, OwnerKind::visit, v, 0, sc_bytes, true);
   }
 
-  // Steps: embed, v0 (phys 0), v1 (phys 1), v2 (phys 0 looped), head.
-  ResourceStep s_emb, s_v0, s_v1, s_v2, s_head;
+  // Steps: embed, v0 (phys 0), v1 (phys 1), v2 (phys 0 looped), drafter context, head.
+  ResourceStep s_emb, s_v0, s_v1, s_v2, s_ctx, s_head;
   s_emb.kind = StepKind::embed;
   s_emb.name = "embed";
   s_emb.rows = 8;
@@ -3142,12 +3143,17 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
                {kv_v[2], 0, kv_bytes, Access::write, 0, 0, 0, 0},
                {sc[2], 0, sc_bytes, Access::write, 0, 0, 0, 0}};
 
+  s_ctx.kind = StepKind::drafter_context;
+  s_ctx.name = "drafter context";
+  s_ctx.rows = 8;
+  s_ctx.uses = {{head, 0, w_bytes, Access::read, 0, 0, 0, 0}};
+
   s_head.kind = StepKind::head;
   s_head.name = "head";
   s_head.rows = 8;
   s_head.uses = {{head, 0, w_bytes, Access::read, 0, 0, 0, 0}};
 
-  m.steps = {s_emb, s_v0, s_v1, s_v2, s_head};
+  m.steps = {s_emb, s_v0, s_v1, s_v2, s_ctx, s_head};
   m.visits = 3;
 
   flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
@@ -3193,6 +3199,12 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   // Block 0 stores its up apart (an up plane in each group's object), block 1 a gate|up matrix: every rebind moves the
   // up with its group's object, and a gate|up layer binds none.
   std::get<MoeBlock>(bm.blocks[0]).separate_gate_up = true;
+  // The target's head (block 2) and an MTP layer without hyper-connections that borrows it: its context reads the head's
+  // norm, so the context step binds the head (drafter_context_reads_head).
+  bm.blocks.emplace_back(HeadBlock{});
+  MtpBlock mtp;
+  mtp.head = 2;
+  bm.blocks.emplace_back(std::move(mtp));
   const size_t up_off = w_bytes / 4;
   uint8_t *p_emb = nullptr, *p_d0 = nullptr, *p_d1 = nullptr, *p_head = nullptr;
   const size_t kFixOff = 256;
@@ -3348,7 +3360,14 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
     EXPECT(read_u32(moe0.paged_groups[1].up.q) == 0xC0300000u + uint32_t(up_off / 4));
     scope.end_step();
 
-    // Step 4: HEAD
+    // Step 4: DRAFTER CONTEXT, which reads the streamed head (a target head's norm)
+    scope.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, 0, 0);
+    EXPECT(p_head == rt.objects().current_device_ptr(tid_of(head)) + kFixOff);
+    EXPECT(p_head >= arena_lo && p_head < arena_hi);
+    EXPECT(read_u32(p_head - kFixOff) == 0xC0700000u);
+    scope.end_step();
+
+    // Step 5: HEAD
     scope.begin_step(FLYX_RES_STEP_HEAD, -1, 0, 0);
     EXPECT(p_head == rt.objects().current_device_ptr(tid_of(head)) + kFixOff);
     EXPECT(read_u32(p_head - kFixOff) == 0xC0700000u);

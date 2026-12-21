@@ -111,8 +111,9 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
     const bool context = step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT;
     if (wst.embed_kept && (context ? wst.embed_drafters.context : wst.embed_drafters.rounds))
       bind_embed_for_reader(wst, rt, tbl, context ? "a drafter's context" : "a drafter's round");
-    // The head's norm, which the context's rows take (kv_shared_mtp_context, mtp_context): the plan holds the head for
-    // this step where it fits, which is not where the head step or the decode layout last bound it.
+    // The head's norm, which the context's rows take (kv_shared_mtp_context, mtp_context), and the head's HC READ where
+    // it leads the step (regions/step_spans.h): the plan holds the head for this step where it fits, which is not where
+    // the head step or the decode layout last bound it.
     if (context && wst.head_read_by_context && wst.head_obj_idx >= 0)
       bind_for_reader(wst.dense_objs[size_t(wst.head_obj_idx)], rt, tbl, wst.from_test, "the head",
                       "a drafter's context");

@@ -14,7 +14,7 @@
 // broken alone, refused in those words; DSA's, each rule in those words (one_block.h dsa_cases);
 // latent_experts.h's (NemoChonk's squared-ReLU MLP and latent experts, the bias on the logits, FLYX_ACT_F32), each
 // refused alone in those words; and an MTP layer over an MoE without hyper-connections, its experts routed from the
-// layer's side rows or not, each of its rules refused alone in those words.
+// layer's side rows or not, each of its rules refused alone in those words (one_block.h mtp_cases).
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -359,78 +359,18 @@ int main() {
     const std::string qsa_why = refusal(qsa);
     check(qsa_why.empty(), "QSA beside DSA's fields, unread: opens" +
                                (qsa_why.empty() ? std::string() : " (refused: " + qsa_why + ")"));
-    // An MTP layer over an MoE without hyper-connections (2.8), the MoE norming its own input, opens, and so does one
-    // whose MoE routes from the layer's side rows (has_side: side_norm of its rows after fc); each rule broken alone
-    // is refused in core/interfaces/abi_checks.h's words.
+    // An MTP layer over an MoE without hyper-connections (2.8), its experts routed from its own norm's rows or from the
+    // layer's side rows (has_side), opens; each rule broken alone is refused in core/interfaces/abi_checks.h's words,
+    // an MoE that is a body in the reference's own.
     using M = ExtendedKinds;
-    struct MtpCase {
-      const char* what;
-      void (*set)(M&);
-      std::string refusal;  // empty: opens
-    };
-    auto mtp = [](const char* reason) { return rules::block_refusal(FLYX_BLOCK_MTP, M::kMtp, reason); };
-    static void (*const over_moe)(M&) = [](M& m) { m.blocks[M::kMtp].mtp.mlp = M::kMoe; };
-    static void (*const side_rows)(M&) = [](M& m) {
-      over_moe(m);
-      m.blocks[M::kMoe].moe.routed_from_side = 1;
-      flyx_mtp_block& t = m.blocks[M::kMtp].mtp;
-      t.has_side = 1;
-      t.side_norm = t.norm;
-    };
-    const MtpCase mtp_cases[] = {
-        {"an MTP layer over an MoE without hyper-connections", over_moe, ""},
-        {"an MTP layer whose MoE routes from its side rows", side_rows, ""},
-        {"an MTP layer's MoE without its own norm",
-         [](M& m) {
-           over_moe(m);
-           m.blocks[M::kMoe].moe.norm.w = -1;
-         },
-         mtp(rules::kMtpMoeNorm)},
-        {"an MTP layer's MoE as a body (body_only)",
-         [](M& m) {
-           over_moe(m);
-           m.blocks[M::kMoe].moe.body_only = 1;
-         },
-         "non-HC MTP block requires an MLP or MoE block (not body_only) and output norm"},
-        {"an MTP layer's has_side 2",
-         [](M& m) {
-           side_rows(m);
-           m.blocks[M::kMtp].mtp.has_side = 2;
-         },
-         mtp(rules::kMtpHasSide)},
-        {"an MTP layer's side rows without their norm",
-         [](M& m) {
-           side_rows(m);
-           m.blocks[M::kMtp].mtp.side_norm.w = -1;
-         },
-         mtp(rules::kMtpSideNorm)},
-        {"an MTP layer's side rows beside hyper-connections",
-         [](M& m) {
-           side_rows(m);
-           m.blocks[M::kMtp].mtp.has_hc = 1;
-         },
-         mtp(rules::kMtpSideHc)},
-        {"an MTP layer's side rows over an MLP",
-         [](M& m) {
-           flyx_mtp_block& t = m.blocks[M::kMtp].mtp;
-           t.has_side = 1;
-           t.side_norm = t.norm;
-         },
-         mtp(rules::kMtpSideReader)},
-        {"an MTP layer's side rows that its MoE does not route from",
-         [](M& m) {
-           side_rows(m);
-           m.blocks[M::kMoe].moe.routed_from_side = 0;
-         },
-         mtp(rules::kMtpSideReader)},
-        {"an MTP layer's MoE routed from side rows the layer does not write",
-         [](M& m) {
-           side_rows(m);
-           m.blocks[M::kMtp].mtp.has_side = 0;
-         },
-         rules::block_refusal(FLYX_BLOCK_MOE, M::kMoe, rules::kRoutedFromSide)},
-    };
-    for (const MtpCase& c : mtp_cases) {
+    std::vector<flyx::test::cpu_ref::MtpCase> mtp_cases = flyx::test::cpu_ref::mtp_cases();
+    mtp_cases.push_back({"an MTP layer's MoE as a body (body_only)",
+                         [](M& m) {
+                           m.blocks[M::kMtp].mtp.mlp = M::kMoe;
+                           m.blocks[M::kMoe].moe.body_only = 1;
+                         },
+                         "non-HC MTP block requires an MLP or MoE block (not body_only) and output norm"});
+    for (const flyx::test::cpu_ref::MtpCase& c : mtp_cases) {
       M model;
       c.set(model);
       const std::string got = refusal(model);

@@ -133,8 +133,8 @@ inline const char* moe_latent_mode(const flyx_moe_block& b) {
 inline const char* moe_logit_bias_mode(const flyx_moe_block& b) {
   return b.router_bias_on_logits ? "router_bias_on_logits" : nullptr;
 }
-// An MTP block's MoE without hyper-connections (2.8) is no new field: each backend's rules take it (cpu_ref runs one
-// with its own norm, kMtpMoeNorm; CUDA's open takes it as before ABI 142 until the commit that runs it).
+// An MTP block's MoE without hyper-connections (2.8) is no new field: each backend's rules take it (kMtpMoeNorm: one
+// with its own norm).
 inline const char* mtp_new_mode(const flyx_mtp_block& t) {
   if (t.has_side) return "has_side";
   if (norm_set(t.side_norm)) return "side_norm";

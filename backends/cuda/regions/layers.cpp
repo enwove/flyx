@@ -816,9 +816,86 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
                   sel_prob ? s->draft_margin : nullptr);
 }
 
+namespace {
+// An attention block's indexer as indexed_attention.cu's launchers take it: QSA's, or DSA's (ABI 142) with its key
+// LayerNorm, key bits and head weights' scale 1 / sqrt(dim heads).  With the rows' index_proj and proj (null: none, for
+// compact_index), a DSA row's head weights are index_proj's columns after the queries (dsa_inputs) and its key proj's
+// last (index_k's rows of w_in).
+SparseIndex sparse_index(const AttnBlock& a, const int32_t* pos_3d, const float* index_proj = nullptr,
+                         const float* proj = nullptr, int ld_proj = 0) {
+  SparseIndex ix{a.index_dim,
+                 a.index_heads,
+                 a.group,
+                 a.budget / a.group,
+                 a.rot,
+                 a.theta,
+                 a.mrope(pos_3d),
+                 a.index_q_norm.w,
+                 a.index_k_norm.w,
+                 a.index_q_norm.eps,
+                 a.index_q_norm.offset};
+  if (a.index_mode != FLYX_INDEX_DSA) return ix;
+  ix.mode = FLYX_INDEX_DSA;
+  ix.kn = a.ik_norm.w;
+  ix.kb = a.ik_norm.b;
+  ix.k_eps = a.ik_norm.eps;
+  ix.key_bits = a.key_bits;
+  ix.w_scale = float(1.0 / std::sqrt(double(a.index_dim) * double(a.index_heads)));
+  if (index_proj) {
+    ix.w = index_proj + size_t(a.index_heads) * a.index_dim;
+    ix.ldw = (a.index_heads + 1) * a.index_dim;
+    ix.key = proj + (a.n_in() - a.dsa_key);
+    ix.ldk = ld_proj;
+  }
+  return ix;
+}
+
+// A DSA indexer's inputs (ABI 142, backend_abi.h) for R rows from the block's normed input x_n (a body's x; else x's
+// norm, here in float32 into h, a prefill pass's qbuf, free until attn_prep): its query heads index_q(LayerNorm(x_n;
+// index_q_in)) (the LayerNorm in act, free until the attention) into index_proj's first heads x dim columns, and its
+// head weights index_w(x_n) into the columns after them, which hold QSA's key (a DSA row's key is w_in's: index_k's
+// rows).  A float index_w takes float32 inputs: linear_f32 in rounds and passes of a round's rows, linear_f32_pass in
+// longer passes (gemm()'s rule for exact weights; FLYX_ACT_F32's, design 5.7).
+void dsa_inputs(const RowView& rv, const AttnBlock& a, const float* x, int R) {
+  const Launch& L = rv.L;
+  const int H = a.hidden, Q = a.index_heads, width = (Q + 1) * a.index_dim;
+  const float* xn = x;
+  if (!a.body_only) {
+    rmsnorm(x, H, a.norm.w, a.norm.offset, a.norm.eps, rv.b.h, H, R, H, L.st);
+    xn = rv.b.h;
+  }
+  layernorm(xn, H, a.iq_norm.w, a.iq_norm.b, a.iq_norm.eps, rv.b.act, H, R, H, L.st);
+  gemm(rv.b.act, H, a.index_in, Q * a.index_dim, H, rv.b.index_proj, width, R, false, L);
+  float* w = rv.b.index_proj + size_t(Q) * a.index_dim;
+  if (!a.index_w.round.f32 && !a.index_w.round.b16) gemm(xn, H, a.index_w, Q, H, w, width, R, false, L);
+  else if (R <= FLYX_MAX_ROWS || L.round_rows) linear_f32(xn, H, a.index_w.round, Q, H, w, width, R, false, L.st, &L);
+  else linear_f32_pass(xn, H, a.index_w.round, Q, H, w, width, R, false, L.st);
+}
+
+// A DSA attention of an MTP draft step, its row at P->position + pos_offset, from the session's own rows (w_in's in
+// proj, attn_prep's queries in qbuf, dsa_inputs' in index_proj): its key cached, then the attention over the positions
+// its selection picks, as a round's row of attn_layer (the same kernels and splits).  The cache is whole, on the device
+// (mtp_part, and no drafter's K/V goes to host memory).  staged: the output in 8 bits where the out projection's
+// gemm_presplit reads it (own.act then scratch), else in own.act.
+void mtp_draft_dsa(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const Launch& L, bool staged) {
+  if (kv.kq || kv.vk || kv.ring) throw std::logic_error("cuda: an MTP layer's DSA over a cache that is not whole");
+  const RowBufs& own = s->own;
+  const int nh = a.nh, hd = a.hd;
+  params_at(s->P, s->P_shift, pos_offset, L.st);
+  const QsaPassTiling tiling = qsa_pass_tiling(s->cap / s->m->need.index_group + 1, s->index_tile,
+                                               s->index_scores_bytes, s->index_selected_cap, a.group, s->cap, false);
+  indexed_attention(sparse_index(a, nullptr, own.index_proj, own.proj, s->ld_proj), own.index_proj,
+                    s->index_bufs.at(a.index_state).ref(), s->index_scores, tiling.stride, s->index_selected,
+                    own.qbuf, kv.ref(), nh, a.nkv, hd, a.gate ? own.proj + nh * hd : nullptr, s->ld_proj, own.act, 1,
+                    s->P_shift, nullptr, L.st, tiling.score_tile, own.part, kQsaDecodeSplits, false,
+                    s->index_select_scratch, nullptr, qsa_decode_tc(L), tiling.attend_tile, &L, staged);
+}
+}  // namespace
+
 // One MTP draft step's attention for one sequence, the step's row at P->position + pos_offset: its key and value
 // written, then attention over what the sequence keeps of the cache (its low-bit copy, its gathered window, or all
-// of it).  out null: the result stays in the split scratch for a fused output projection (gemm_presplit).
+// of it; a DSA layer's, the positions its indexer picks: mtp_draft_dsa, on the session's own rows alone).  out null:
+// the result stays in the split scratch for a fused output projection (gemm_presplit).
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
                          int ld_proj, float* q, float* out, float* part, const Launch& L, bool split_q8) {
   auto& sd = s->drafter.step;
@@ -828,7 +905,9 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
             a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, q, kv.ref(), L.st, pos_offset,
             nullptr, 0, a.mrope());
   s->stage_before(kv, pos_offset, 1, L.st);
-  if (kv.kq) {  // its copy of every position, the last ones exact
+  if (a.dsa()) {
+    mtp_draft_dsa(s, a, kv, pos_offset, L, split_q8);
+  } else if (kv.kq) {  // its copy of every position, the last ones exact
     if (split_q8) throw std::logic_error("cuda: low-bit copy MTP attention does not stage 8-bit inputs");
     params_at(s->P, sd.P_window, pos_offset, L.st);
     attention_strata(q, kv.ref(), sd.mtp_strata, nh, nkv, hd, 1, 1.f / std::sqrt(float(hd)), sd.P_window, gate,
@@ -862,9 +941,11 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
   const KvBuf& kv = s->kv[size_t(a.kv)];
   const RowBufs& own = s->own;
   const int H = a.hidden, nh = a.nh, hd = a.hd;
+  // (a DSA layer's attention writes 8-bit inputs only, where it runs in splits: attn_layer's rule)
   const bool split_o_q8 = fused && !kv.kq && a.w_out.q8_inputs() && hd % 32 == 0 &&
-                          can_stage_lin(a.w_out, nh * hd, 1, L);
-  const bool split_o = (fused && !a.w_out.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
+                          can_stage_lin(a.w_out, nh * hd, 1, L) &&
+                          (!a.dsa() || qsa_decode_splits(a.budget / a.group, a.group, kQsaDecodeSplits) > 1);
+  const bool split_o = (fused && !a.dsa() && !a.w_out.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
   const int K = std::min(ops::kMtpCands, head.vocab);
   cudaStream_t st = L.st;
   if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
@@ -947,18 +1028,33 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
     copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
     return;
   }
-  const auto& f = block<MlpBlock>(m, b.mlp);
+  // Its FFN is an MLP or an MoE block, a round's row of moe_layer's over the step's residual mx (the MLP beside its
+  // experts there too).  With has_side the MoE routes from side_norm of the layer's input, written before the attention
+  // adds to it; else from its own norm of the row after the attention.
+  const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(b.mlp)]);
+  const auto* f_moe = std::get_if<MoeBlock>(&m->blocks[size_t(b.mlp)]);
+  Pass mp{};
+  mp.s = s;
+  mp.rows = 1;
+  mp.round = true;
+  mp.v = rows_of(s);
+  mp.v.L = L;
+  mp.v.b.x = own.mx;
   for (int i = start; i < width; ++i) {
     if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the layer's norm
     mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
                b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st);
     gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.mx, H, 1, false, L);
+    if (b.has_side)
+      rmsnorm(own.mx, H, b.side_norm.w, b.side_norm.offset, b.side_norm.eps, own.side, H, 1, H, st);
     norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
+    if (a.dsa()) dsa_inputs(mp.v, a, own.mx, 1);
     mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L,
                         split_o_q8);
     if (split_o) gemm_presplit(a.w_out, H, nh * hd, own.mx, H, 1, true, L);
     else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
-    mlp_body(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
+    if (f_moe) moe_layer(mp, *f_moe, fused);
+    else mlp_body(own.mx, *f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
     rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
     // the head's best kMtpCands (at most its vocabulary), then the draft: the best, or sampling the one coupled to the
     // target's noise
@@ -1344,6 +1440,11 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
     attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
               a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0,
               a.mrope(ps.mtp_pos_3d));
+  }
+  if (a.dsa()) {  // the entries' index keys at their positions too, none before position 0 or after a no-op round
+    params_at(s->P, s->P_shift, -1, st, sel, ps.round);
+    index_keys(sparse_index(a, nullptr, rv.b.index_proj, rv.b.proj, rv.ld_proj), rv.b.index_proj,
+               s->index_bufs.at(a.index_state).ref(), R, s->P_shift, st);
   }
 }
 
@@ -1962,39 +2063,6 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
   }
 }
 
-// An attention block's indexer as indexed_attention.cu's launchers take it: QSA's, or DSA's (ABI 142) with its key
-// LayerNorm, key bits and head weights' scale 1 / sqrt(dim heads).  With the rows' index_proj and proj (null: none, for
-// compact_index), a DSA row's head weights are index_proj's columns after the queries (dsa_inputs) and its key proj's
-// last (index_k's rows of w_in).
-static SparseIndex sparse_index(const AttnBlock& a, const int32_t* pos_3d, const float* index_proj = nullptr,
-                                const float* proj = nullptr, int ld_proj = 0) {
-  SparseIndex ix{a.index_dim,
-                 a.index_heads,
-                 a.group,
-                 a.budget / a.group,
-                 a.rot,
-                 a.theta,
-                 a.mrope(pos_3d),
-                 a.index_q_norm.w,
-                 a.index_k_norm.w,
-                 a.index_q_norm.eps,
-                 a.index_q_norm.offset};
-  if (a.index_mode != FLYX_INDEX_DSA) return ix;
-  ix.mode = FLYX_INDEX_DSA;
-  ix.kn = a.ik_norm.w;
-  ix.kb = a.ik_norm.b;
-  ix.k_eps = a.ik_norm.eps;
-  ix.key_bits = a.key_bits;
-  ix.w_scale = float(1.0 / std::sqrt(double(a.index_dim) * double(a.index_heads)));
-  if (index_proj) {
-    ix.w = index_proj + size_t(a.index_heads) * a.index_dim;
-    ix.ldw = (a.index_heads + 1) * a.index_dim;
-    ix.key = proj + (a.n_in() - a.dsa_key);
-    ix.ldk = ld_proj;
-  }
-  return ix;
-}
-
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
                    float* out, float* part, const Launch& L, bool may_stage_q8) {
   flyx_seq* s = ps.s;
@@ -2053,28 +2121,6 @@ void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, 
   attn_out_project(rv, a, R, ldu, split);
 }
 
-// A DSA indexer's inputs (ABI 142, backend_abi.h) from the block's normed input x_n (a body's x; else x's norm, here in
-// float32 into h, a prefill pass's qbuf, free until attn_prep): its query heads index_q(LayerNorm(x_n; index_q_in))
-// (the LayerNorm in act, free until the attention) into index_proj's first heads x dim columns, and its head weights
-// index_w(x_n) into the columns after them, which hold QSA's key (a DSA row's key is w_in's: index_k's rows).  A float
-// index_w takes float32 inputs: linear_f32 in rounds and passes of a round's rows, linear_f32_pass in longer passes
-// (gemm()'s rule for exact weights; FLYX_ACT_F32's, design 5.7).
-void dsa_inputs(const Pass& ps, const AttnBlock& a) {
-  const RowView& rv = ps.v;
-  const Launch& L = rv.L;
-  const int H = a.hidden, R = ps.rows, Q = a.index_heads, width = (Q + 1) * a.index_dim;
-  const float* xn = rv.b.x;
-  if (!a.body_only) {
-    rmsnorm(rv.b.x, H, a.norm.w, a.norm.offset, a.norm.eps, rv.b.h, H, R, H, L.st);
-    xn = rv.b.h;
-  }
-  layernorm(xn, H, a.iq_norm.w, a.iq_norm.b, a.iq_norm.eps, rv.b.act, H, R, H, L.st);
-  gemm(rv.b.act, H, a.index_in, Q * a.index_dim, H, rv.b.index_proj, width, R, false, L);
-  float* w = rv.b.index_proj + size_t(Q) * a.index_dim;
-  if (!a.index_w.round.f32 && !a.index_w.round.b16) gemm(xn, H, a.index_w, Q, H, w, width, R, false, L);
-  else if (R <= FLYX_MAX_ROWS || L.round_rows) linear_f32(xn, H, a.index_w.round, Q, H, w, width, R, false, L.st, &L);
-  else linear_f32_pass(xn, H, a.index_w.round, Q, H, w, width, R, false, L.st);
-}
 }  // namespace
 
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
@@ -2130,8 +2176,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // A QSA indexer reads the input the projections read: a body's mixed rows (below), else the normed residual,
   // projected here: h, which the generic producer normalizes into, is a prefill pass's qbuf too (state.cpp's slot B),
   // free only until the queries are prepared.  A DSA indexer's inputs, here for both.
-  if (a.index_state >= 0 && a.index_mode == FLYX_INDEX_DSA) {
-    dsa_inputs(ps, a);
+  if (a.dsa()) {
+    dsa_inputs(rv, a, rv.b.x, R);
     index_proj_done = true;
   } else if (a.index_state >= 0 && !a.body_only) {
     const int width = (a.index_heads + 1) * a.index_dim;
@@ -5964,11 +6010,11 @@ void compact_path(const Pass& ps) {
       const auto& sc = s->sconv.at(p->state);
       ple_compact({sc.win, sc.replay, sc.w_stride, sc.r_stride}, sc.channels, s->P, s->tree, st);
     }
-  if (!s->index_bufs.empty()) {
+  if (!s->index_bufs.empty()) {  // (not a drafter's keys: its context writes the accepted rows' again, as its K/V)
     std::vector<bool> compacted(s->index_bufs.size(), false);
     for (const auto& blk : m->blocks)
       if (const auto* a = std::get_if<AttnBlock>(&blk);
-          a && a->index_state >= 0 && !compacted[size_t(a->index_state)]) {
+          a && a->index_state >= 0 && !m->states.kv[size_t(a->kv)].draft && !compacted[size_t(a->index_state)]) {
         compacted[size_t(a->index_state)] = true;
         compact_index(sparse_index(*a, nullptr), s->index_bufs.at(a->index_state).ref(), s->P, s->tree, st);
       }

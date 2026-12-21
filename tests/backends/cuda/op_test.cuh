@@ -577,6 +577,7 @@ void test_attention_mqa256();
 void test_dsa_index();
 void test_dsa_select();
 void test_dsa_attention();
+void test_dsa_context();
 // ---- ABI 142: RELU2, latent MoE, F32 (op_test_nemochonk_moe.cu) ----
 void test_linear_f32_act();
 void test_moe_route_logit_bias();

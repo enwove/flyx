@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // NemoChonk's attention (ABI 142 DSA indexer, one K/V head of 256) against ops/qsa/ref.h and ops/attention: the dense
-// MQA at head dim 256, the DSA key write and scores, the token selection, and the selected attention.
+// MQA at head dim 256, the DSA key write and scores, the token selection, the selected attention, and an MTP layer's
+// context keys.
 #include "tests/backends/cuda/op_test.cuh"
 #include "ops/attention/ref.h"
 #include "ops/qsa/ref.h"
@@ -1010,6 +1011,58 @@ void test_dsa_attention() {
   dsa_attention_rows(32, 8, 128, 200, 37, true);
   dsa_attention_tree(16, 4, 32, 100, 8);
   dsa_attention_tree(32, 8, 64, 150, 12);
+}
+
+// An MTP layer's context keys (params_at, then index_keys with the keys read apart from the queries): row r's key goes
+// a position before its row's, counted from the pass's position or from the start its round recorded, none before
+// position 0, and none at all after a round that did nothing (skip_if_noop).  Each against the rows written one at a
+// time at their own positions, over cleared caches: the cache and the raw ring bit for bit.
+void test_dsa_context() {
+  std::printf("dsa_context\n");
+  constexpr int D = 128, Q = 4, R = 20, kRing = 64, kPositions = 80, ld = D + 5;
+  seed("dsa_context", D, R);
+  float *d_kw = up(randv(size_t(D), 0.5)), *d_kb = up(randv(size_t(D), 0.25)), *d_keys = up(randv(size_t(R) * ld));
+  SparseIndex ix = dsa_index(D, Q, 16, d_kw, d_kb, 16);
+  ix.ldk = ld;
+  const size_t gbytes = size_t(kPositions) * D * dsa_key_bytes(kIndexFp16), rbytes = size_t(kRing) * (D + 3) * 4;
+  struct Case {
+    const char* what;
+    int position, start, noop, sel;
+    bool skip_if_noop;
+    int first;  // row 0's position
+  };
+  const Case cases[] = {{"a pass from position 0", 0, 17, 0, kPosPosition, false, -1},
+                        {"a pass from position 32", 32, 17, 1, kPosPosition, false, 31},
+                        {"a round from its start", 43, 40, 0, kPosStart, true, 39},
+                        {"a round that did nothing", 43, 40, 1, kPosStart, true, -R}};
+  DevParams *p = dev<DevParams>(1), *at = dev<DevParams>(1);
+  for (const Case& c : cases) {
+    IndexCache cache[2] = {dsa_cache(kPositions, kRing, D, kIndexFp16), dsa_cache(kPositions, kRing, D, kIndexFp16)};
+    for (const IndexCache& k : cache) {
+      CK(cudaMemset(k.groups, 0, gbytes));
+      CK(cudaMemset(k.raw, 0, rbytes));
+    }
+    DevParams h{};
+    h.position = c.position, h.start = c.start, h.noop = c.noop;
+    CK(cudaMemcpy(p, &h, sizeof(h), cudaMemcpyHostToDevice));
+    params_at(p, at, -1, 0, c.sel, c.skip_if_noop);
+    ix.key = d_keys;
+    index_keys(ix, nullptr, cache[0], R, at, 0);
+    CK(cudaDeviceSynchronize());
+    for (int r = std::max(0, -c.first); r < R; ++r) {
+      DevParams own{};
+      own.position = c.first + r;
+      CK(cudaMemcpy(at, &own, sizeof(own), cudaMemcpyHostToDevice));
+      ix.key = d_keys + size_t(r) * ld;
+      index_keys(ix, nullptr, cache[1], 1, at, 0);
+      CK(cudaDeviceSynchronize());
+    }
+    dsa_check(dsa_bytes(cache[0].groups, gbytes) == dsa_bytes(cache[1].groups, gbytes) &&
+                  dsa_bytes(cache[0].raw, rbytes) == dsa_bytes(cache[1].raw, rbytes),
+              std::string("context keys, ") + c.what + ": each row's a position before it");
+    for (IndexCache& k : cache) dsa_free(k);
+  }
+  for (void* ptr : std::initializer_list<void*>{d_kw, d_kb, d_keys, p, at}) CK(cudaFree(ptr));
 }
 
 }  // namespace flyx::optest
