@@ -359,14 +359,18 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
   // Gate 2: contiguous prefill k_moe_q8_0_mmq_fast Q8_RELU2 epilogue + OUT16 down for Q8_0/Q5_0/Q4_0.
   const bool is_fast = dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q5_0 || dtype == FLYX_DT_GGML_Q4_0;
   if (R > FLYX_MAX_ROWS && I % 32 == 0 && H % 64 == 0) {
-    flag(moe_mmq_fast_q8out_takes(w_up, R, top_k, I, H, &msc, TL, FLYX_MOE_RELU2) == is_fast,
+    KernelOptions opt_fast = opts(TL);
+    opt_fast.moe_q8_fast = true;
+    Launch LF = TL;
+    LF.opt = &opt_fast;
+    flag(moe_mmq_fast_q8out_takes(w_up, R, top_k, I, H, &msc, LF, FLYX_MOE_RELU2) == is_fast,
          "gateless mmq_q8out takes " + tag);
     if (is_fast) {
       float* q8_buf = dev<float>(n8);
       for (const bool mins : {false, true}) {
         CK(cudaMemset(q8_buf, 0, n8 * sizeof(float)));
         const MoeQ8Out qo = moe_q8_out_in(q8_buf, M, I, mins);
-        const int grp_m = moe_bank_gate_up_mmq_q8out(d_x, H, w_up, d_e, R, top_k, I, H, qo, &msc, TL);
+        const int grp_m = moe_bank_gate_up_mmq_q8out(d_x, H, w_up, d_e, R, top_k, I, H, qo, &msc, LF);
         std::vector<int8_t> ga(n8);
         std::vector<uint32_t> gd(n8 / 32), gs(mins ? n8 / 16 : 0);
         CK(cudaMemcpy(ga.data(), qo.q8_a, n8, cudaMemcpyDeviceToHost));
@@ -741,9 +745,11 @@ void test_ssm_rounds(const GdnDims d, const int rows, const double tol) {
       DevParams* dpr = dev<DevParams>(static_cast<size_t>(rows));
       CK(cudaMemcpy(dpr, hpr.data(), hpr.size() * sizeof(DevParams), cudaMemcpyHostToDevice));
       float *dS1 = up(S4), *dW1 = up(W4), *do1 = dev<float>(size_t(rows) * vd);
-      for (int r = 0; r < rows; ++r)
+      for (int r = 0; r < rows; ++r) {
         ssm_round_recur(dproj + size_t(r) * ld, ld, dcw, dW1, ws, dS1, ss, kSlotNext, dal, ddt, bf, dpr + r,
                         do1 + size_t(r) * vd, 1, TL);
+        CK(cudaDeviceSynchronize());  // the kernel reads the state before pdl_wait: the row before must be written
+      }
       const size_t fslot = size_t(flyx_round_slot(1 + rows));
       expect("Tier A Gate 4: R=1 vs R outputs", down(do1, size_t(rows) * vd), o4, 0);
       expect("Tier A Gate 4: R=1 vs R state", part(down(dS1, 4 * ss), fslot * ss, ss), part(S_next_ref, 2 * ss, ss), 0);
@@ -834,9 +840,11 @@ void test_ssm_rounds(const GdnDims d, const int rows, const double tol) {
         DevParams* dpr = dev<DevParams>(static_cast<size_t>(rows));
         CK(cudaMemcpy(dpr, hpr.data(), hpr.size() * sizeof(DevParams), cudaMemcpyHostToDevice));
         float *dS1 = up(S4), *dW1 = up(W4), *dy1 = dev<float>(size_t(rows) * vd);
-        for (int r = 0; r < rows; ++r)
+        for (int r = 0; r < rows; ++r) {
           gdn_round(dproj + size_t(r) * ld, ld, dcw, dW1, ws, dS1, ss, kSlotNext, dal, ddt, dw, eps, bf, dpr + r, 1,
                     dy1 + size_t(r) * vd, TL);
+          CK(cudaDeviceSynchronize());  // the kernel reads the state before pdl_wait: the row before must be written
+        }
         const size_t fslot = size_t(flyx_round_slot(1 + rows));
         expect("Tier B Gate 4: R=1 vs R outputs", down(dy1, size_t(rows) * vd), y4, 0);
         expect("Tier B Gate 4: R=1 vs R state", part(down(dS1, 4 * ss), fslot * ss, ss), part(S_next_ref, 2 * ss, ss),
@@ -1159,9 +1167,11 @@ void test_ssm_chunk(const GdnDims d, const int rows, const int pos0, const doubl
     // Mid-pass snapshot at snap_row = 0 when pos0 is aligned
     if (pos0 % A == 0) {
       float* dS_snap0 = up(S4);
+      Vec S0f = S0;
+      for (double& v : S0f) v = float(v);  // as up() stored it
       const PassRes sp0 = run_chunk(0, rows, dS_snap0, kSlotExplicit + 3, 0);
       expect("mid-pass snap_row=0: 0-ULP initial state", part(down(dS_snap0, 4 * s_stride), 3 * s_stride, s_stride),
-             S0, 0);
+             S0f, 0);
       for (void* p : std::initializer_list<void*>{dS_snap0, sp0.out, sp0.bf.base}) CK(cudaFree(p));
     }
     for (void* p : std::initializer_list<void*>{dS_split, a.out, a.bf.base, b.out, b.bf.base, dS_snap, sp.out,
