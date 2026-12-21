@@ -60,6 +60,7 @@ struct UnfoldedVisit {
   const interfaces::ModuleNode* ffn_node = nullptr;   // ModuleKind::moe or ModuleKind::mlp
   int active_loop_rank = 0;
   bool has_kv = false;
+  int kv_cache = -1;  // its place in SessionKvGeometry::cache_home: a description lists its caches as its visits read them
   interfaces::KvCache kv_spec{};
   bool has_kv_draft = false;
   interfaces::KvCache kv_draft_spec{};
@@ -76,6 +77,7 @@ struct UnfoldedTree {
   const interfaces::ModuleNode* head_node = nullptr;
   const interfaces::ModuleNode* drafter_node = nullptr;
   std::vector<UnfoldedVisit> visits;
+  int kv_caches = 0;  // the visits that read one
   std::map<int, const interfaces::ModuleNode*> phys_layer_nodes;
   int core_start_visit = -1;
 };

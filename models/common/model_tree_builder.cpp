@@ -270,6 +270,7 @@ UnfoldedTree unfold_model_tree(const ModuleNode& tree) {
       for (const auto& st : attn->states) {
         if (st.object_kind == ObjectKind::kv_exact && std::holds_alternative<KvCache>(st.data)) {
           uv.has_kv = true;
+          uv.kv_cache = out.kv_caches++;
           uv.kv_spec = std::get<KvCache>(st.data);
         } else if (st.object_kind == ObjectKind::kv_draft && std::holds_alternative<KvCache>(st.data)) {
           uv.has_kv_draft = true;
@@ -344,19 +345,17 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   const auto& visits = unfolded.visits;
   const int V = int(visits.size());
   // A bound request's K/V geometry sizes every cache below (KvCache): one that cannot is refused before any object is
-  // stated.  Only the count of the target caches declared here is checked against cache_home: which home each one has
-  // is the backend's (and a model's own manifest's), never inferred here from a layer.
+  // stated.  Which home each one has is the backend's (and a model's own manifest's), never inferred here from a layer.
   //
   // An explicit FLYX_PAGED_KV_OFF geometry (PagedKvMode::off, frozen by its successful dry quote in
   // core/exec/seq_geometry.h) states no visit K/V, draft or recurrent objects below: the quote already priced them
-  // in the session's own memory, so publishing them under the slots' keys would charge them twice.  Unknown (the
-  // default), owner and live publish exactly as before, whatever the homes say; a caller that wraps this builder and
-  // filters by home itself afterwards (Qwen4) is unaffected, and keeps its own filtering.
+  // in the session's own memory, so publishing them under the slots' keys would charge them twice.  Under any other
+  // geometry the same holds for a cache in tiers (KvHome::tiered) and its low-bit copy, which never take the slots; an
+  // arena home alone says nothing (the session's caches may still move to the slots).  A caller that wraps this builder
+  // and filters by home itself afterwards (Qwen4) keeps its own filtering.
   const bool paged_off = req.kv_geometry && req.kv_geometry->paged_kv_off();
   {
-    size_t target_caches = 0;
-    for (const UnfoldedVisit& uv : visits) target_caches += uv.has_kv ? 1 : 0;
-    std::string why = interfaces::kv_geometry_refusal(req, target_caches);
+    std::string why = interfaces::kv_geometry_refusal(req, size_t(unfolded.kv_caches));
     if (!why.empty()) {
       m.refusal = std::move(why);
       return gen;
@@ -632,15 +631,19 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     return gen;
   }
 
-  // ---- 4. Per-visit persistent state objects (KV, optional 2-bit KV draft, recurrent state).  Under an explicit
-  // OFF geometry none is stated (see above); the model-owned drafter K/V of section 2 and every other object stand.
+  // ---- 4. Per-visit persistent state objects (KV, optional 2-bit KV draft, recurrent state), but those the session
+  // keeps in its own memory (see above); the model-owned drafter K/V of section 2 and every other object stand.
+  const auto kv_in_slots = [&](const UnfoldedVisit& uv) {
+    return !paged_off &&
+           !(req.kv_geometry && req.kv_geometry->cache_home[size_t(uv.kv_cache)] == interfaces::KvHome::tiered);
+  };
   std::vector<int> kv_obj(size_t(V), -1), kv_obj_v(size_t(V), -1), kv_draft_obj(size_t(V), -1), sc_obj(size_t(V), -1);
   std::vector<KvCache> kv_draft_specs(static_cast<size_t>(V));
   for (int v = 0; v < V; ++v) {
     const UnfoldedVisit& uv = visits[size_t(v)];
     const std::string at = " visit " + std::to_string(v) + " (L" + std::to_string(uv.physical_layer) + ")";
 
-    if (uv.has_kv && !paged_off) {
+    if (uv.has_kv && kv_in_slots(uv)) {
       // K and V are separate objects (part 0/1), each [data plane slots][scale plane slots]: the backend's
       // KvRef holds one pointer per plane, so the walk's ranges and the kernels' slot indexing name the same bytes.
       const kv_storage::KvFormat fmt = uv.kv_spec.format(req);
@@ -663,7 +666,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     }
     if (req.kv_draft && uv.has_kv_draft && kv_storage::copy_takes(uv.kv_spec.head_dim, uv.kv_spec.format(req))) {
       kv_draft_specs[size_t(v)] = uv.kv_draft_spec;
-      if (!paged_off) {
+      if (kv_in_slots(uv)) {
         kv_draft_obj[size_t(v)] = add_obj("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v},
                                           uv.kv_draft_spec.capacity_bytes(req), 1, true, 0);
       }
