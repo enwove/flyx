@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <future>
 #include <map>
 #include <memory>
@@ -28,10 +29,13 @@
 #include "core/exec/scheduler.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/model.h"
+#include "core/interfaces/options.h"
 #include "core/os/os.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
+#include "tests/common/shared_rounds.h"
+#include "tests/common/stderr_capture.h"
 
 using namespace flyx;
 
@@ -2082,6 +2086,82 @@ void check_fused_batch_publisher() {
   check(single.calls == Calls{"all", "fail0"}, "a single refused launch is not repeated");
 }
 
+// The CUDA backend's rounds of several sessions hold its rows in all (Engine::batch_rows: FLYX_MAX_WIDE_ROWS where
+// the backend option wide=1 asks for wide rounds, as the run scheduler_cuda_wide does; else FLYX_MAX_ROWS).  Four
+// requests at once, every session's round the MTP layer's of kSharedDrafts drafts, the engine's one round (--width:
+// none to choose), one of them sampling with a seed, their replies long (a request this thread is held up before
+// sending finds the ones before it in their rounds still): each gives the reply it gives alone, and by the backend's
+// report as its model closes the rounds it ran with their rows together hold more than FLYX_MAX_ROWS rows on average
+// where its rows are FLYX_MAX_WIDE_ROWS (the four sessions' rounds in a call), FLYX_MAX_ROWS where they are that (two
+// sessions').
+constexpr int kSharedDrafts = 7;
+void check_shared_rows(const char* model, EngineOptions eo, SchedulerOptions so) {
+  constexpr int kRequests = 4, kNew = 320, kRounds = 32;
+  const int round_rows = kSharedDrafts + 1;
+  eo.speculative = true;
+  eo.drafter = "mtp";
+  eo.width = kSharedDrafts;
+  eo.lookup = false;
+  eo.lookup_given = true;
+  eo.adaptive = false;
+  eo.adaptive_given = true;
+  eo.verbose = 1;  // the backend's report
+  so.max_sessions = kRequests;
+  std::string err;
+  const std::string p[kRequests] = {
+      "alpha beta gamma " + words("one two three", 4),
+      "The quick brown fox " + words("jumps over", 5),
+      "repeat block: " + words("echo delta", 6) + "repeat block: " + words("echo delta", 3),
+      "final sequence " + words("north south east west", 3),
+  };
+  const std::filesystem::path file =
+      std::filesystem::temp_directory_path() / ("flyx-scheduler-test-" + std::to_string(os::process_id()) + ".log");
+  int rows = 0, own = 0;
+  bool asked = false, one_round = false;
+  StderrCapture log(file);
+  {
+    Scheduler sched(model, eo, so);
+    if (sched.ok(&err)) {
+      rows = sched.engine()->batch_rows();
+      asked = interfaces::backend_opt_get(sched.engine()->options().backend_options, "wide") == "1";
+      one_round = sched.engine()->widths().size() == 1 && sched.engine()->width() == kSharedDrafts;
+      Request rq[kRequests];
+      for (int i = 0; i < kRequests; ++i) rq[i] = raw(sched, "shared " + std::to_string(i), p[i], kNew);
+      rq[1].gen.sampling = SamplingParams{0.8f, 0.9f, 40, 1337};
+      std::string alone[kRequests];
+      for (int i = 0; i < kRequests; ++i) {
+        auto r = send(sched, rq[i]);
+        r->wait();
+        alone[i] = r->text;
+      }
+      std::unique_ptr<Reply> at_once[kRequests];
+      for (int i = 0; i < kRequests; ++i) at_once[i] = send(sched, rq[i]);
+      for (int i = 0; i < kRequests; ++i) {
+        at_once[i]->wait();
+        own += at_once[i]->done && at_once[i]->new_tokens == kNew && at_once[i]->text == alone[i];
+      }
+    }
+  }
+  const std::string report = log.finish();
+  std::error_code ec;
+  std::filesystem::remove(file, ec);
+  if (!err.empty()) return check(false, err);
+  const long ran = shared_rounds_reported(report);
+  const double each = shared_rounds_rows(report);
+  char rows_each[32];
+  std::snprintf(rows_each, sizeof rows_each, "%.1f", each);
+  const std::string holds = "rounds of several sequences of " + std::to_string(rows) + " rows";
+  check(rows == (asked ? FLYX_MAX_WIDE_ROWS : FLYX_MAX_ROWS) && one_round,
+        std::string("the backend option wide=1 ") + (asked ? "given" : "not given") + ": " + holds +
+            (one_round ? "" : " (--width " + std::to_string(kSharedDrafts) + ": not the engine's one round)"));
+  check(own == kRequests, holds + ", four requests at once, each session's round of " + std::to_string(round_rows) +
+                              " rows: each the reply it gives alone (" + std::to_string(own) + " of " +
+                              std::to_string(kRequests) + ")");
+  check(ran >= kRounds && (rows > FLYX_MAX_ROWS ? each > FLYX_MAX_ROWS : each == FLYX_MAX_ROWS),
+        holds + ": the backend ran " + std::to_string(ran) + " of them with their rows together, " + rows_each +
+            " rows each");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2581,6 +2661,8 @@ int main(int argc, char** argv) {
             "a relaxed-acceptance request alongside exact requests isolates cleanly without altering exact replies");
     }
   }
+
+  if (eo.backend == "cuda") check_shared_rows(argv[1], eo, so);
 
   // Default max_sessions (0) resolves to the configured ceiling kDefaultSessions (8).
   {

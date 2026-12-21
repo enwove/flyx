@@ -6,8 +6,8 @@
 // entries, their rows of the head's logits and the bytes of their checkpoints compared (shared_rounds, mixed_rounds,
 // rounds_in_flight), and the head's row a sequence reads after a launch of its own that follows such rounds
 // (own_head_after_shared); and what the backend's report says, as a model closes, of the rounds it ran with their
-// rows together (shared_rounds_reported, shared_rounds_by_sequence, shared_rounds_graphs), and of the DSpark
-// drafting of those a test counts as it launches them (DraftTally, tally_drafts).
+// rows together (shared_rounds_reported, shared_rounds_rows, shared_rounds_by_sequence, shared_rounds_graphs), and of
+// the DSpark drafting of those a test counts as it launches them (DraftTally, tally_drafts).
 // A prompt pass, a replayed head and a round go out under the decode home of the sessions they read (DecodeHome).
 // The n sequences of a helper and their n twins are 2n sessions alive at once, each with K/V and state of its own,
 // and the backend runs a round's rows together only while the model's weights and the K/V of the round's sequences
@@ -577,6 +577,15 @@ inline long shared_rounds_reported(const std::string& log) {
   return std::max(0L, reported_before(log, " rounds of several sequences"));
 }
 
+// The rows of one of those rounds, on average, by the same report of one model: 0 where it says none.
+inline double shared_rounds_rows(const std::string& log) {
+  const size_t end = log.find(" rows each)");
+  if (end == std::string::npos) return 0;
+  size_t begin = end;
+  while (begin > 0 && (log[begin - 1] == '.' || (log[begin - 1] >= '0' && log[begin - 1] <= '9'))) --begin;
+  return begin < end ? std::stod(log.substr(begin, end - begin)) : 0;
+}
+
 // Of those rounds, the ones the backend reports it launched a sequence at a time on the sequences' own state (the
 // generic layers do; the fused ones launch once for every sequence's rows): -1 where its report does not say.
 inline long shared_rounds_by_sequence(const std::string& log) {
@@ -825,6 +834,7 @@ using flyx::test::tally_drafts;
 using flyx::test::shared_rounds;
 using flyx::test::own_head_after_shared;
 using flyx::test::shared_rounds_reported;
+using flyx::test::shared_rounds_rows;
 using flyx::test::shared_rounds_by_sequence;
 using flyx::test::DraftsReported;
 using flyx::test::drafting_reported;

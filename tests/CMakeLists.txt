@@ -1314,6 +1314,12 @@ if(TARGET flyx-cuda)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
+  # The same run with the backend's rounds of several sequences of FLYX_MAX_WIDE_ROWS rows (wide=1): the sessions of
+  # its requests at once share rounds of more than FLYX_MAX_ROWS rows, by the backend's report (check_shared_rows),
+  # and every reply is still the one its request gives alone.
+  add_test(NAME scheduler_cuda_wide COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
+  set_tests_properties(scheduler_cuda_wide PROPERTIES FIXTURES_REQUIRED assets
+                       ENVIRONMENT FLYX_BACKEND_OPTIONS=wide=1)
   add_test(NAME scheduler_made_ahead_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda made-ahead)
   set_tests_properties(scheduler_made_ahead_cuda PROPERTIES FIXTURES_REQUIRED assets)
 

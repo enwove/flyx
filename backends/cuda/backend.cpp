@@ -1735,8 +1735,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
 void close_model(flyx_bmodel* m) {
   if (!m) return;
   const auto& batch = m->batch;
-  // (tests/common/shared_rounds.h reads this line: the rounds of several sequences, those from graphs and the graphs,
-  // those a launch a sequence, and the sequences a DSpark drafter drafted for together)
+  // (tests/common/shared_rounds.h reads this line: the rounds of several sequences and their rows each, those from
+  // graphs and the graphs, those a launch a sequence, and the sequences a DSpark drafter drafted for together)
   if (batch && m->verbose && batch->launched) {
     std::fprintf(stderr,
                  "flyx-cuda: %ld rounds of several sequences (%.2f sequences, %.1f rows each), %ld of them from "
