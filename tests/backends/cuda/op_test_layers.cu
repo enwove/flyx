@@ -483,6 +483,32 @@ void test_round_rows_bf16() {
   g_fail += !add_same;
   CK(cudaFree(dx));
   CK(cudaFree(dy));
+  // More rows than grid.y holds (65,535): a prompt pass's expert pairs, 13,000 tokens times top_k 6, are 78,000.
+  {
+    const int many = 70001, nm = 40, ldm = 41;
+    const Vec rx = randv(size_t(many) * ldm, 50.0), ry = randv(rx.size(), 5.0);
+    std::vector<float> hx(rx.begin(), rx.end()), hy(ry.begin(), ry.end());
+    float *mx = dev<float>(hx.size()), *my = dev<float>(hy.size());
+    CK(cudaMemcpy(mx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(my, hy.data(), hy.size() * 4, cudaMemcpyHostToDevice));
+    round_rows_bf16(mx, ldm, nm, many, 0);
+    add_rows_bf16(mx, ldm, my, ldm, nm, many, 0);
+    CK(cudaGetLastError());
+    std::vector<float> got_m(hx.size());
+    CK(cudaMemcpy(got_m.data(), mx, got_m.size() * 4, cudaMemcpyDeviceToHost));
+    bool many_same = true;
+    for (int r = 0; r < many; ++r)
+      for (int c = 0; c < ldm; ++c) {
+        const size_t i = size_t(r) * ldm + c;
+        const float want_m = c < nm ? float(ops::round_bf16(float(ops::round_bf16(hx[i])) + hy[i])) : hx[i];
+        many_same &= std::memcmp(&got_m[i], &want_m, 4) == 0;
+      }
+    std::printf("  %-4s round_rows_bf16 then add_rows_bf16 on %d rows (more than grid.y holds)\n",
+                many_same ? "ok" : "FAIL", many);
+    g_fail += !many_same;
+    CK(cudaFree(mx));
+    CK(cudaFree(my));
+  }
 }
 
 // Rule 2 at the kernel level: a fused producer (writing the next GEMM's input
