@@ -1623,17 +1623,19 @@ __global__ void __launch_bounds__(256)
   *dst = total;
 }
 
-// Fused routed slot weighted sum + scalar-gated shared expert add (bit-identical to k_moe_weighted_sum_vec4<H16>
-// with accumulate=0 followed by k_shared_add_vec4 with base=routed_out).  Safe in-place when x == input:
-// every thread finishes reading input[r] before block512_sum's barrier and writes x[r] after.
+// Fused routed slot weighted sum + shared expert add (bit-identical to k_moe_weighted_sum_vec4<H16>(accumulate)
+// followed by k_shared_add_vec4 with router (or weight 1 when router == nullptr) and base = accumulate ? nullptr :
+// routed_out).  Safe in-place when x == input: every thread finishes reading input[r] before block512_sum's barrier
+// and writes x[r] after.
 template <bool H16 = false>
 __global__ void __launch_bounds__(512)
     k_moe_weighted_sum_shared_vec4(const float* down_buf, const float* ew, int top_k, int H4, float* x,
-                                   const float* input, const float* __restrict__ router, const float* expert) {
+                                   const float* input, const float* __restrict__ router, const float* expert,
+                                   int accumulate) {
   const int tid = threadIdx.x;
   const int r = int(blockIdx.x);
   const float4* r4 = reinterpret_cast<const float4*>(router);
-  const float4 r0 = tid < H4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
+  const float4 r0 = router && tid < H4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
   pdl_wait();
   pdl_trigger();
 
@@ -1641,23 +1643,35 @@ __global__ void __launch_bounds__(512)
   if (tid < top_k) s_w[tid] = ew[size_t(r) * top_k + tid];
 
   const size_t row4 = size_t(r) * H4;
-  const float4* in4 = reinterpret_cast<const float4*>(input) + row4;
-  float dot = 0.f;
-  for (int i4 = tid; i4 < H4; i4 += 512) {
-    const float4 iv = in4[i4];
-    const float4 rv = i4 == tid ? r0 : r4[i4];
-    dot = __fmaf_rn(iv.x, rv.x, dot);
-    dot = __fmaf_rn(iv.y, rv.y, dot);
-    dot = __fmaf_rn(iv.z, rv.z, dot);
-    dot = __fmaf_rn(iv.w, rv.w, dot);
+  float gate = 1.f;
+  if (router) {
+    const float4* in4 = reinterpret_cast<const float4*>(input) + row4;
+    float dot = 0.f;
+    for (int i4 = tid; i4 < H4; i4 += 512) {
+      const float4 iv = in4[i4];
+      const float4 rv = i4 == tid ? r0 : r4[i4];
+      dot = __fmaf_rn(iv.x, rv.x, dot);
+      dot = __fmaf_rn(iv.y, rv.y, dot);
+      dot = __fmaf_rn(iv.z, rv.z, dot);
+      dot = __fmaf_rn(iv.w, rv.w, dot);
+    }
+    // block512_sum synchronizes the CTA, making s_w visible to all threads before the weighted sum.
+    gate = 1.f / (1.f + expf(-block512_sum(dot)));
+  } else {
+    __syncthreads();
   }
-  // block512_sum synchronizes the CTA, making s_w visible to all threads before the weighted sum.
-  const float gate = 1.f / (1.f + expf(-block512_sum(dot)));
   const size_t db_row4 = size_t(r) * top_k * H4;
   const float4* exp4 = reinterpret_cast<const float4*>(expert) + row4;
   float4* dst4 = reinterpret_cast<float4*>(x) + row4;
   for (int i4 = tid; i4 < H4; i4 += 512) {
-    const float4 total = weighted_slots<H16>(down_buf, s_w, top_k, H4, db_row4 + i4);
+    float4 total = weighted_slots<H16>(down_buf, s_w, top_k, H4, db_row4 + i4);
+    if (accumulate) {
+      const float4 cur = dst4[i4];
+      total.x = __fadd_rn(total.x, cur.x);
+      total.y = __fadd_rn(total.y, cur.y);
+      total.z = __fadd_rn(total.z, cur.z);
+      total.w = __fadd_rn(total.w, cur.w);
+    }
     const float4 ev = exp4[i4];
     dst4[i4] = make_float4(__fmaf_rn(gate, ev.x, total.x), __fmaf_rn(gate, ev.y, total.y),
                            __fmaf_rn(gate, ev.z, total.z), __fmaf_rn(gate, ev.w, total.w));
@@ -4091,17 +4105,18 @@ void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k
 bool moe_sum_slots_shared_takes(const float* slots, const float* x, const float* input, const float* router,
                                 const float* expert, int top_k, int hidden, const __half* pairs16) {
   const void* src = pairs16 ? static_cast<const void*>(pairs16) : static_cast<const void*>(slots);
-  if (!src || !x || !input || !router || !expert) return false;
+  if (!src || !x || !expert) return false;
+  if (router && !input) return false;
   if (hidden <= 0 || (hidden & 3) != 0 || top_k <= 0 || top_k > kMoeRouteMaxTopK) return false;
   if ((reinterpret_cast<uintptr_t>(src) & (pairs16 ? 7u : 15u)) != 0) return false;
-  const uintptr_t bits = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(input) |
-                         reinterpret_cast<uintptr_t>(router) | reinterpret_cast<uintptr_t>(expert);
+  const uintptr_t bits = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(expert) |
+                         (router ? (reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(router)) : 0u);
   return (bits & 15u) == 0;
 }
 
 void moe_sum_slots_shared(const float* slots, const float* weights, int rows, int top_k, int hidden, float* x,
                           const float* input, const float* router, const float* expert, const Launch& L,
-                          const __half* pairs16) {
+                          const __half* pairs16, bool accumulate) {
   if (rows <= 0) return;
   if (!moe_sum_slots_shared_takes(slots, x, input, router, expert, top_k, hidden, pairs16))
     throw std::invalid_argument("moe_sum_slots_shared: unaligned pointers or unsupported dimensions");
@@ -4112,8 +4127,9 @@ void moe_sum_slots_shared(const float* slots, const float* weights, int rows, in
     const size_t first = size_t(at) * top_k;
     const size_t off = size_t(at) * hidden;
     const float* src = pairs16 ? reinterpret_cast<const float*>(pairs16 + first * hidden) : slots + first * hidden;
-    launch_dependent(kernel, dim3(count), dim3(512), L, src, weights + first, top_k, H4, x + off, input + off, router,
-                     expert + off);
+    const float* in_ptr = router ? (input + off) : nullptr;
+    launch_dependent(kernel, dim3(count), dim3(512), L, src, weights + first, top_k, H4, x + off, in_ptr, router,
+                     expert + off, int(accumulate));
     at += count;
   }
 }
@@ -4650,7 +4666,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     const int chunk = moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass_rows, W.n_experts, top_k, size_t(top_k) * K,
                                        W.blk.q8 && ops->mmq);
     if (q8_ready && (rows > chunk || !W.blk.q8 || !sc || !sc->q8_a || !sc->q8_d || !sc->down_buf ||
-                     (ops->mins && (!sc->q8_s || K % 128 != 0)) ||
+                     (ops->mins && (!sc->q8_s || K % 32 != 0)) ||
                      sc->q8_capacity() < size_t(rows) * size_t(top_k) * size_t(K)))
       throw std::runtime_error("moe_down: q8_ready requires a single staged Q8 chunk");
     for (int r0 = 0; r0 < rows; r0 += chunk) {
@@ -4806,14 +4822,17 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
 }
 
 bool moe_dp4a_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
-                          const Launch& L, const ExpertMat* W_up) {
+                          const Launch& L, const ExpertMat* W_up, int act) {
   if (rows <= 0 || rows > FLYX_MAX_ROWS || I <= 0 || (I % 32) != 0) return false;
   if (opts(L).moe_dp4a >= 0) return false;
+  const bool gateless = act == FLYX_MOE_RELU2;
   const ExpertMat W = (!W_meta.packed() && W_meta.q) ? nvfp4_q8_view(W_meta) : W_meta;
   if (!W_meta.packed() && W_meta.q && moe_nvfp4_rounds_kind(L, rows) != kNvfp4RoundsQ8) return false;
   if (!W.packed() || !W.blk.q8 || W.blk.mxfp8 || W.blk.bf16) return false;
   if (!moe_round_q8(W, rows, top_k, K, sc)) return false;
-  if (W_up) {
+  if (gateless) {
+    if (W_up || W.N != I) return false;
+  } else if (W_up) {
     const ExpertMat Wu = (!W_up->packed() && W_up->q) ? nvfp4_q8_view(*W_up) : *W_up;
     if (!W_up->packed() && W_up->q && moe_nvfp4_rounds_kind(L, rows) != kNvfp4RoundsQ8) return false;
     if (!Wu.packed() || !Wu.blk.q8 || Wu.blk.dtype != W.blk.dtype || W.N != I || Wu.N != I ||
@@ -4837,8 +4856,14 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
     throw std::logic_error("moe_bank_gate_up_q8out: gt_up requires matching gt ExpertGroupTable");
   if (rows <= 0 || rows > FLYX_MAX_ROWS || I <= 0 || (I % 32) != 0 || !q8_out.q8_a || !q8_out.q8_d)
     throw std::logic_error("moe_bank_gate_up_q8out: invalid shape or Q8 output buffer");
-  if (!moe_act_base(mact))
-    throw std::logic_error("moe_bank_gate_up_q8out: requires base activation (SwiGLU or SiTU without biases)");
+  const bool gateless = mact.kind == FLYX_MOE_RELU2;
+  if (!moe_act_base(mact) && !gateless)
+    throw std::logic_error("moe_bank_gate_up_q8out: requires SwiGLU, SiTU, or RELU2 without biases");
+  if (mact.bias)
+    throw std::logic_error("moe_bank_gate_up_q8out: biases unsupported");
+  if (gateless ? (W_up != nullptr || W_meta.N != I)
+               : (W_up ? (W_meta.N != I || W_up->N != I) : W_meta.N != 2 * I))
+    throw std::logic_error("moe_bank_gate_up_q8out: weight columns do not match activation");
   const ExpertMat W = (!W_meta.packed() && W_meta.q) ? nvfp4_q8_view(W_meta) : W_meta;
   ExpertMat Wu_view;
   const ExpertMat* Wu = nullptr;

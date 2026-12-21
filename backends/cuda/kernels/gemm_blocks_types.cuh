@@ -402,10 +402,43 @@ struct Iq4Table {
   static __device__ __forceinline__ Lane build(const Raw& r, int) { return r; }                        \
   FLYX_LANES_LOAD
 
+// A word's eight 4-bit codes through IQ4's 16 values (tb: four words, value i in byte i): lo = the values of the low
+// nibbles of its bytes 0..3, hi = of the high nibbles.  byte_perm takes a nibble a byte; its bit 3 (which byte_perm
+// reads as "replicate the sign") is overruled by a second byte_perm that takes such a byte from the table's upper
+// half.  The idea is llama.cpp's (get_int_from_table_16; docs/prior-art.md).
+__device__ __forceinline__ void iq4_codes(uint32_t x, const uint32_t* tb, uint32_t* lo, uint32_t* hi) {
+  const uint32_t sel_hl = 0x32103210u | ((x & 0x88888888u) >> 1);  // a result byte from the lower or the upper half
+  uint32_t v[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t sel = x >> (16 * i);
+    const uint32_t l = __byte_perm(tb[0], tb[1], sel), h = __byte_perm(tb[2], tb[3], sel);
+    v[i] = __byte_perm(l, h, sel_hl >> (16 * i));
+  }
+  // v[i]: the values of the nibbles of bytes 2 i, 2 i + 1 in nibble order (lo, hi, lo, hi)
+  *lo = __byte_perm(v[0], v[1], 0x6420u);
+  *hi = __byte_perm(v[0], v[1], 0x7531u);
+}
+// Four 4-bit codes in the low nibbles of x's four bytes through IQ4's 16 values (tb: T.iq4_s8).
+__device__ __forceinline__ uint32_t iq4_code4(uint32_t x, const uint32_t* tb) {
+  const uint32_t y = x & 0x0F0F0F0Fu;
+  const uint32_t sel = (y & 0xFu) | ((y >> 4) & 0xF0u) | ((y >> 8) & 0xF00u) | ((y >> 12) & 0xF000u);
+  const uint32_t l = __byte_perm(tb[0], tb[1], sel), h = __byte_perm(tb[2], tb[3], sel);
+  return __byte_perm(l, h, 0x3210u | ((sel & 0x8888u) >> 1));
+}
+// The 4-bit codes of a block at p as ldmatrix would give lane t of a column's group its B fragment of mma.m16n8k32:
+// weights 4 t .. 4 t + 3 and 16 + 4 t .. 16 + 4 t + 3 (a word of nibbles holds both), less `bias`.
+__device__ __forceinline__ void fragment_of_nibbles(const uint8_t* p, int t, uint32_t bias, uint32_t* w) {
+  const uint32_t q = ld32(p + 4 * t);
+  w[0] = __vsub4(q & 0x0F0F0F0Fu, bias);
+  w[1] = __vsub4((q >> 4) & 0x0F0F0F0Fu, bias);
+}
+
 struct FQ4_0 {  // q = code - 8
   static constexpr int kDtype = FLYX_DT_GGML_Q4_0, kValues = 32, kBytes = 18, kSkip = 2, kStride = 16;
   static constexpr int kScales = 1, kS0 = 0, kS1 = -1, kPlanes = 1;
   static constexpr int kFlatRun = 0;
+  static constexpr bool kNoLocalTable = true;  // unit_codes unpacks nibbles directly: no shared tables or barrier
   using Local = PairTable;
   using Q8Local = Q8EmptyLocal;
   static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
@@ -479,20 +512,11 @@ struct FIQ4_NL {  // q = the 16-value table's entry of the code
   static constexpr int kDtype = FLYX_DT_GGML_IQ4_NL, kValues = 32, kBytes = 18, kSkip = 2, kStride = 16;
   static constexpr int kScales = 1, kS0 = 0, kS1 = -1, kPlanes = 1;
   static constexpr int kFlatRun = 0;
-  using Local = Iq4Table;
-  struct Q8Local {
-    uint16_t pairs8[256];
-  };
-  static __device__ __forceinline__ void q8_tables(const Tables& T, Q8Local& L) {
-    fetch(L.pairs8, T.pair_iq4_s8, 256);
-  }
-  static __device__ __forceinline__ void unit_tables(const Tables& T, Local& L) {
-    fetch(L.pairs8, T.pair_iq4_s8, 256);
-  }
-  static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
-    fetch(L.pairs, T.pair_iq4, 256);
-    unit_tables(T, L);
-  }
+  static constexpr bool kNoLocalTable = true;  // unit_codes decodes via register __byte_perm (T.iq4_s8)
+  using Local = PairTable;
+  using Q8Local = Q8EmptyLocal;
+  static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
+  static __device__ __forceinline__ void tables(const Tables& T, Local& L) { fetch(L.pairs, T.pair_iq4, 256); }
   FLYX_NIBBLES32
   static __device__ __forceinline__ void words(const Local& L, const Lane& n, int, uint32_t* w0, uint32_t*) {
     words_of_nibbles(L.pairs, n, w0);
@@ -500,9 +524,9 @@ struct FIQ4_NL {  // q = the 16-value table's entry of the code
   static __device__ __forceinline__ float coef(int, float d0, float) { return d0; }
   static constexpr int kSub = 32;
   template <class L>
-  static __device__ __forceinline__ void codes(const Tables&, const L& loc, const Lane& n, int, uint32_t* w) {
-    w[0] = nibbles_through(loc.pairs8, n.q[0] >> n.shift);
-    w[1] = nibbles_through(loc.pairs8, n.q[1] >> n.shift);
+  static __device__ __forceinline__ void codes(const Tables& T, const L&, const Lane& n, int, uint32_t* w) {
+    w[0] = iq4_code4(n.q[0] >> n.shift, T.iq4_s8);
+    w[1] = iq4_code4(n.q[1] >> n.shift, T.iq4_s8);
   }
   static __device__ __forceinline__ void factors(const Lane&, int, float d0, float, float* f, float* m) {
     *f = d0, *m = 0.f;
@@ -512,12 +536,9 @@ struct FIQ4_NL {  // q = the 16-value table's entry of the code
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int) { return {ld128(p)}; }
   template <class L>
-  static __device__ __forceinline__ void unit_codes(const Tables&, const L& loc, const Unit& u, int, uint32_t* w) {
+  static __device__ __forceinline__ void unit_codes(const Tables& T, const L&, const Unit& u, int, uint32_t* w) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      w[i] = nibbles_through(loc.pairs8, word(u.q, i));
-      w[4 + i] = nibbles_through(loc.pairs8, word(u.q, i) >> 4);
-    }
+    for (int i = 0; i < 4; ++i) iq4_codes(word(u.q, i), T.iq4_s8, &w[i], &w[4 + i]);
   }
   static __device__ __forceinline__ void unit_factors(const Unit&, int, float d0, float, float* f, float* m) {
     f[0] = d0, m[0] = 0.f;
@@ -698,6 +719,7 @@ struct FQ5_0 {  // q = code - 16
   static constexpr int kDtype = FLYX_DT_GGML_Q5_0, kValues = 32, kBytes = 22, kSkip = 2, kStride = 20;
   static constexpr int kScales = 1, kS0 = 0, kS1 = -1, kPlanes = 1;
   static constexpr int kFlatRun = 0;
+  static constexpr bool kNoLocalTable = true;  // unit_codes unpacks 5-bit codes directly: no shared tables or barrier
   using Local = PairTable;
   using Q8Local = Q8EmptyLocal;
   static __device__ __forceinline__ void q8_tables(const Tables&, Q8EmptyLocal&) {}
