@@ -4618,7 +4618,9 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
         if (chunk_sc.down16) chunk_sc.down16 += size_t(r0) * top_k * H;
         csc = &chunk_sc;
       }
-      const bool pdl_preload = !ran_group && (q8_ready || staged_q8);
+      // (A bank of copies, range.first > 0: its weights may be what the launch right before wrote, a gather's or a
+      // stage's, so none of them are read ahead of the wait.)
+      const bool pdl_preload = !ran_group && (q8_ready || staged_q8) && dispatch.range.first <= 0;
       const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt, mma,
                                        dp4a, L, dispatch.range, bias, gt, pdl_preload);
       if (wrote_buf && !dispatch.defer_reduce)
