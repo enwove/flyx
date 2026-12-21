@@ -4115,7 +4115,7 @@ int main(int argc, char** argv) {
         eo.kv = FLYX_KV_NVFP4;
         Engine e4;
         std::string err4;
-        check(!e4.load(dir + "/qwen4exp_coder.gguf", eo, &err4) &&
+        check(!e4.load(dir + "/qwen4exp_parent.gguf", eo, &err4) &&
                   err4.find("NVFP4 K/V on a sparse (QSA) attention layer is not supported yet") != std::string::npos,
               "QSA refuses --kv nvfp4 in Phase 1 with an explicit message: " + err4);
       }
