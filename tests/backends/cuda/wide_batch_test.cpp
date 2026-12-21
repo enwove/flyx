@@ -405,6 +405,20 @@ void model_rounds(const std::string& dir, const ModelCase& c) {
     batch_rounds(e.get(), drafting, Rounds{},
                  c.what + ": " + std::to_string(most) + " sequences, each the drafter's round of " + a + " (" +
                      std::to_string(most * (lo + 1)) + " rows)");
+    // A batch launched again while its sequences' rounds before are unread, as a scheduler keeps two rounds of a
+    // session in flight: each sequence its twin's entries and state (rounds_in_flight), the model's count as above.
+    const std::vector<RoundMember> flight = {{p1, round_plan_of(*e, hi), 0, greedy},
+                                             {p2, round_plan_of(*e, lo), 0, seeded},
+                                             {p3, round_plan_of(*e, hi), 0, sampled},
+                                             {p4, round_plan_of(*e, 0), 0, greedy},
+                                             {p5, round_plan_of(*e, hi), 0, greedy}};
+    const int flight_rows = 3 * hi + lo + 5;
+    const std::string flying = c.what + ": the drafter's rounds of " + b + ", " + a + ", " + b + " and " + b +
+                               " and a plain one (" + std::to_string(flight_rows) +
+                               " rows), two rounds of every sequence in flight";
+    const Shared before = shared_of(e.get());
+    const int launched = rounds_in_flight(e.get(), flight, flight.size(), 2, flying, 6);
+    counted(before, shared_of(e.get()), launched, flight_rows, wide, flying);
   }
   if (!c.every) return;
   // Sixteen sequences, the most a round's tables hold: three lookup rounds of 15 and thirteen plain ones.
