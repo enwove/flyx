@@ -3604,16 +3604,26 @@ int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_opt
     if (b.attn.has_indexer && b.attn.group_size > 0 && b.attn.token_budget > 0) qsa_kv[size_t(b.attn.kv)] = 1;
     if (b.attn.window > 0) window16[size_t(b.attn.kv)] = 1;
   }
+  const int32_t kv_fmt = opts ? opts->kv_format : 0;
+  if (kv_fmt < 0 || kv_fmt > int32_t(kv_storage::KvFormat::nvfp4))
+    return fail("qsa_host_bytes_per_position: unknown kv_format " + std::to_string(kv_fmt));
+  const auto req_fmt = static_cast<kv_storage::KvFormat>(kv_fmt);
   uint64_t bytes = 0;
   for (int i = 0; i < desc->n_states; ++i) {
     const flyx_state& state = desc->states[i];
     if (state.kind != FLYX_STATE_KV || state.draft || !qsa_kv[size_t(i)]) continue;
-    const bool fp8 = opts && opts->kv_format == int32_t(kv_storage::KvFormat::fp8) && state.layers == 1 &&
-                     !window16[size_t(i)];
-    const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
-    const uint64_t k_row = uint64_t(qsa_host_k_row(mode, state.n_kv, state.head_dim, fp8));
-    const uint64_t v_row = uint64_t(qsa_host_v_row(mode, state.n_kv, state.head_dim, fp8));
-    const uint64_t sc = fp8 ? 2ull * uint64_t(state.n_kv) * sizeof(float) : 0;
+    const kv_storage::KvFormat fmt =
+        (req_fmt != kv_storage::KvFormat::binary16 && state.layers == 1 && !window16[size_t(i)])
+            ? req_fmt
+            : kv_storage::KvFormat::binary16;
+    if (fmt == kv_storage::KvFormat::nvfp4 && bo.qsa_host_store != kQsaStoreAuto &&
+        bo.qsa_host_store != kQsaStoreExact)
+      return fail("qsa_host_store other than auto/exact is not supported with --kv nvfp4 "
+                  "(NVFP4 K/V is already 4-bit packed in host memory)");
+    const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fmt);
+    const uint64_t k_row = uint64_t(qsa_host_k_row(mode, state.n_kv, state.head_dim, fmt));
+    const uint64_t v_row = uint64_t(qsa_host_v_row(mode, state.n_kv, state.head_dim, fmt));
+    const uint64_t sc = fmt != kv_storage::KvFormat::binary16 ? 2ull * uint64_t(state.n_kv) * sizeof(float) : 0;
     bytes += uint64_t(std::max(1, state.layers)) * (k_row + v_row + sc);
   }
   *out_bytes = bytes;

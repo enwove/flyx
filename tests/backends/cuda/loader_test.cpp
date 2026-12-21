@@ -1386,8 +1386,10 @@ void draft_kv_fp8_unsupported_falls_back_to_kv16() {
           "a non-draft target attention block of 12 query heads per KV head still refuses kv_fp8=1");
 }
 
-// Phase 1 NVFP4 K/V rules: standard attention shapes accepted, unsupported shapes / HD=512 / QSA / RelAttn /
-// attention=head refused with explicit messages; bind_states keeps windows and block/DSpark/EAGLE-4 drafters binary16
+// NVFP4 K/V rules (Phase 1 standard attention + Phase 2 QSA): standard attention shapes accepted, QSA accepted for
+// any GQA ratio with qsa_host_store=auto|exact (refusing non-exact host stores), unsupported standard shapes / HD=512
+// / RelAttn / attention=head refused with explicit messages; qsa_host_bytes_per_position sizes QSA NVFP4 exact host
+// storage and refuses non-exact qsa_host_store; bind_states keeps windows and block/DSpark/EAGLE-4 drafters binary16
 // while MTP follows target format unless draft_kv16 is set.
 void nvfp4_cache_shapes_and_refusals() {
   {
@@ -1415,13 +1417,33 @@ void nvfp4_cache_shapes_and_refusals() {
     require(!supported(&m, a, &why) && why.find("an NVFP4 KV cache needs") != std::string::npos &&
                 why.find("5 (40 over 8) at head dim 128") != std::string::npos,
             ("NVFP4 with 5 query heads per KV head is refused: " + why).c_str());
+    // Phase 2 QSA: accepted for G=8 (Qwen4-35B-A3B) and G=12 (Flash-Next) under qsa_host_store=auto|exact.
+    a.hd = m.states.kv[0].hd = 256;
     a.nh = 16;
     a.nkv = m.states.kv[0].nkv = 2;
     a.index_state = 0;
-    a.scale = 1.f / std::sqrt(128.f);
-    require(!supported(&m, a, &why) &&
-                why.find("NVFP4 K/V on a sparse (QSA) attention layer is not supported yet") != std::string::npos,
-            ("NVFP4 on a QSA layer is refused: " + why).c_str());
+    a.scale = 1.f / std::sqrt(256.f);
+    require(supported(&m, a, &why), ("NVFP4 on QSA G=8 with auto host store accepted: " + why).c_str());
+    a.nh = 12;
+    a.nkv = m.states.kv[0].nkv = 1;
+    require(supported(&m, a, &why), ("NVFP4 on QSA G=12 with auto host store accepted: " + why).c_str());
+    {
+      BackendOptions ex_opt;
+      ex_opt.qsa_host_store = kQsaStoreExact;
+      flyx_bmodel mex(ex_opt);
+      mex.states.kv = {m.states.kv[0]};
+      require(supported(&mex, a, &why), ("NVFP4 on QSA with exact host store accepted: " + why).c_str());
+    }
+    for (int bad_store : {kQsaStoreSym4, kQsaStoreQ4_0, kQsaStoreK8V4, kQsaStoreNvfp4}) {
+      BackendOptions bad_opt;
+      bad_opt.qsa_host_store = bad_store;
+      flyx_bmodel mbad(bad_opt);
+      mbad.states.kv = {m.states.kv[0]};
+      require(!supported(&mbad, a, &why) &&
+                  why.find("qsa_host_store other than auto/exact is not supported with --kv nvfp4") !=
+                      std::string::npos,
+              ("NVFP4 on QSA refuses non-exact qsa_host_store=" + std::to_string(bad_store) + ": " + why).c_str());
+    }
     RelAttnBlock r;
     r.hd = 128;
     r.nh = 16;
@@ -1437,9 +1459,59 @@ void nvfp4_cache_shapes_and_refusals() {
     flyx_bmodel mh(head_opt);
     mh.states.kv = {m.states.kv[0]};
     a.index_state = -1;
+    a.nh = 16;
+    a.nkv = mh.states.kv[0].nkv = 2;
     require(!supported(&mh, a, &why) &&
                 why.find("attention=head reads binary16 K/V caches only") != std::string::npos,
             ("NVFP4 with attention=head is refused: " + why).c_str());
+  }
+  // qsa_host_bytes_per_position under NVFP4: Qwen4-35B-A3B's 10 QSA layers (nkv=2, hd=256) take
+  // 10 * (2 * align16(2*256/2 + 2*256/16) + 2 * 2 * 4) = 10 * (2 * 288 + 16) = 5,920 B/pos; non-exact refused.
+  {
+    const flyx_backend_api* api = flyx_backend_get_api();
+    constexpr int kLayers = 10;
+    flyx_state states[kLayers]{};
+    flyx_block blks[kLayers]{};
+    for (int i = 0; i < kLayers; ++i) {
+      states[i].kind = FLYX_STATE_KV;
+      states[i].layers = 1;
+      states[i].n_kv = 2;
+      states[i].head_dim = 256;
+      blks[i].kind = FLYX_BLOCK_ATTN;
+      blks[i].attn.kv = i;
+      blks[i].attn.n_heads = 16;
+      blks[i].attn.n_kv = 2;
+      blks[i].attn.head_dim = 256;
+      blks[i].attn.has_indexer = 1;
+      blks[i].attn.group_size = 4;
+      blks[i].attn.token_budget = 2048;
+    }
+    flyx_model_desc d{};
+    d.states = states, d.n_states = kLayers, d.blocks = blks, d.n_blocks = kLayers;
+    flyx_open_options oo{};
+    oo.kv_format = int32_t(kv_storage::KvFormat::nvfp4);
+    uint64_t bytes_auto = 0, bytes_exact = 0, bytes_fp8 = 0;
+    oo.options = "qsa_host=1,qsa_host_store=auto";
+    require(api->qsa_host_bytes_per_position(&d, &oo, &bytes_auto) == 0 && bytes_auto == 5920,
+            ("NVFP4 QSA host bytes/pos (auto): got " + std::to_string(bytes_auto)).c_str());
+    oo.options = "qsa_host=1,qsa_host_store=exact";
+    require(api->qsa_host_bytes_per_position(&d, &oo, &bytes_exact) == 0 && bytes_exact == 5920,
+            ("NVFP4 QSA host bytes/pos (exact): got " + std::to_string(bytes_exact)).c_str());
+    oo.kv_format = int32_t(kv_storage::KvFormat::fp8);
+    oo.options = "qsa_host=1,qsa_host_store=auto";
+    require(api->qsa_host_bytes_per_position(&d, &oo, &bytes_fp8) == 0 && bytes_fp8 == 10400,
+            ("FP8 QSA host bytes/pos (auto): got " + std::to_string(bytes_fp8)).c_str());
+    oo.kv_format = int32_t(kv_storage::KvFormat::nvfp4);
+    for (const char* bad : {"qsa_host=1,qsa_host_store=q4_0", "qsa_host=1,qsa_host_store=k8v4",
+                            "qsa_host=1,qsa_host_store=sym4", "qsa_host=1,qsa_host_store=nvfp4"}) {
+      oo.options = bad;
+      uint64_t dummy = 0;
+      require(api->qsa_host_bytes_per_position(&d, &oo, &dummy) != 0 &&
+                  std::string(api->last_error())
+                          .find("qsa_host_store other than auto/exact is not supported with --kv nvfp4") !=
+                      std::string::npos,
+              (std::string("NVFP4 qsa_host_bytes_per_position refuses ") + bad + ": " + api->last_error()).c_str());
+    }
   }
   // bind_states: target global -> nvfp4, DFlash2/EAGLE-4 -> binary16, MTP -> nvfp4 unless draft_kv16.
   {

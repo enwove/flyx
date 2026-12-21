@@ -1209,7 +1209,7 @@ struct flyx_bmodel : ModelAllocations {
   int max_ctx = 0;
   int qsa_stage_positions = 0, qsa_stage_groups = 0, qsa_stage_row = 0, qsa_stage_nkv = 0, qsa_stage_slots = 0;
   int qsa_stage_enc_k_row = 0, qsa_stage_enc_v_row = 0, qsa_stage_chunk = 0;
-  bool qsa_stage_fp8 = false;
+  flyx::kv_storage::KvFormat qsa_stage_fmt = flyx::kv_storage::KvFormat::binary16;
   size_t qsa_stage_cap_bytes = 0;
   std::atomic<size_t> qsa_stage_held{0};
   std::atomic<size_t> qsa_stage_vmm_bytes{0};
