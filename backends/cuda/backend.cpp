@@ -2164,10 +2164,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
       }
       size_t fr_before = 0, tot_before = 0;
       if (gpu_memory(&fr_before, &tot_before)) {
-        size_t reserve = device_reserve_floor();
-        reserve = wddm_budget_reserve(fr_before, reserve);
-        const size_t core_res_floor = (std::max<size_t>(size_t(384) << 20, tot_before / 40) + gran - 1) / gran * gran;
-        reserve = std::max(reserve, core_res_floor);
+        // The backend's own floor: the reserve the core keeps (--vram-reserve's) is off plan->device_budget_bytes.
+        const size_t reserve = wddm_budget_reserve(fr_before, device_reserve_floor());
         const size_t phase0_need_outside = reserve + extra_carried_ws + (carried_in_arena ? size_t(0) : (size_t(256) << 20));
         const size_t cur_created = m->paged->device_pool().created_bytes();
         const size_t ext_dev = m->external_pool_bytes() + m->paged->other_session_device_bytes(plan->session_id);
