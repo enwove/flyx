@@ -64,9 +64,9 @@ RoundCosts::Fitted RoundCosts::fit_line(const Line& l, double scale) {
   return {a, b};
 }
 
-// A wider round of a drafter's chain verifies more drafts than the next narrower one, and a tree as many rows as its
-// drafter's widest chain no wider than it, its tree drafted beside: it costs no less, and at least what the load timed
-// between the two more.  An adaptive round that stopped early teaches the narrower round only;
+// A wider round of a drafter's chain verifies more drafts than the next narrower one, and a tree more rows than its
+// drafter's widest chain no wider than its trunk, its tree drafted beside: it costs no less, and at least what the load
+// timed between the two more.  An adaptive round that stopped early teaches the narrower round only;
 // without this a wider one kept its short context's cost and was chosen at a long context where neither pays.
 // The narrower round's price against its load's line says how far the load's start is off on this machine: below it
 // (scale = its price / its load's line, the narrower's own narrower's scale carried along the chain), the wider

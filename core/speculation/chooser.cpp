@@ -277,7 +277,9 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
           break;
         }
     }
-    widened = wider != pref;
+    // A chain the controller prefers already wider than the run's round is the run's next round as it stands (else
+    // the adaptive round would launch in its place, reaching no further than the run just went).
+    widened = wider != pref || (!spec_.is_tree(pref) && (*widths_)[pref] > run_width_);
     pref = wider;
   }
   const int pref_drafter = (*drafters_)[pref];

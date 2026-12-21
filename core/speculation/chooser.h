@@ -308,7 +308,8 @@ class RoundChooser {
   // cannot see it (RTX PRO 6000, the 27B's 7 -> 15 drafts cost 15.2 -> 19.1 ms).  An adaptive round counts by the
   // drafts it verified (its checkpoint), so one that verified its drafter's run width or more and kept all but one
   // starts a run too; a run the drafter has no wider round for holds its width, and a width past the adaptive round's
-  // reach stays a fixed round while its runs last.
+  // reach stays a fixed round while its runs last, as does a chain the controller already prefers wider than the run's
+  // round (its own estimate, which an adaptive round reaching no further than the run went would replace).
   // Only while it pays: every wider round of a drafter (past its run width) is held against the run-width round it
   // replaced, as if that round had kept the same first drafts (its tokens min(accepted, run width) + 1, at its cost),
   // over the last ten or so such rounds of the reply; wider rounds that give fewer tokens a millisecond stop it (prose
