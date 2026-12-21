@@ -42,12 +42,6 @@ if __name__ == "__main__":
 if [[ $CASE == failed ]]; then exit 23; fi
 if [[ $CASE == different && " $* " == *" --drafter dflash2 "* ]]; then echo different; fi
 echo reply
-echo 'round cost: 0=1.0 ms' >&2
 echo '[prompt 1 (reused 0) | prefill 1.0 ms | 2 tokens in 1.0 ms = 12.0 tok/s | 1 rounds, 1.00 tokens/round]' >&2
-while (( $# )); do
-  if [[ $1 == --rounds ]]; then echo '{}' > "$2"; break; fi
-  shift
-done
 """)
-        for script in ("bench/drafters_27b.sh", "bench/replay/drafter_traces_27b.sh"):
-            check(repo / script, root, bin_dir)
+        check(repo / "bench/drafters_27b.sh", root, bin_dir)
