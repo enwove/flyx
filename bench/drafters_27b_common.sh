@@ -1,5 +1,5 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-# Workload shared by the 27B drafter timing and trace drivers.
+# The 27B's files and the drafter workloads, for bench/drafters_27b.sh and bench/tiers/run_tiers.sh.
 F=${BIN:-$HOME/flyx-build/bin}/flyx
 M=${MODELS:-$HOME/models}
 DF=${DRAFTER:-$M/qwen38-27b-dflash2.flyx}
