@@ -1199,6 +1199,16 @@ if(TARGET flyx-cuda)
   target_link_libraries(cuda_wide_head_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_wide_head cuda_wide_head_test ${ASSETS})
   set_tests_properties(cuda_wide_head PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
+  # Rounds of several sequences of more than 16 rows in all (wide=1: up to 64, a sequence's own round 16 at most):
+  # every sequence its twin's ring entries, rows of the head's logits and checkpoint bytes, its tokens plain
+  # decoding's, and the model's own count saying their rows ran together.  Lookup rounds, a drafter's (the MTP layer,
+  # EAGLE-4) and plain decoding, by requests that sample, carry penalties, stop and choose under a mask, on bf16, NVFP4
+  # and packed linears, gated delta nets and experts; a model whose packed head takes binary16 inputs keeps 16 rows.
+  # A batch of more rows than a round holds is refused.  The backend is linked in: the count is its structures'.
+  add_executable(cuda_wide_batch_test backends/cuda/wide_batch_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(cuda_wide_batch_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_wide_batch cuda_wide_batch_test ${ASSETS})
+  set_tests_properties(cuda_wide_batch PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.
