@@ -130,12 +130,14 @@ lora_down_round and lora_up) of up to 64 rows take `k_gemm_skinny_mt` in three p
 once for every 16-row tile and gives each tile the MMAs, chunks and sums the 1..16-row kernel gives it (`gemm` 16 rows
 at a time where it does not fit), so every row has the bits it has alone (R, C).
 
-A wide round's head scores all of the round's rows in one pass over its weights (`flyx_bmodel::head_once_rows`): bf16
-rows on `k_gemm_skinny_mt`, the file's NVFP4 planes through `gemm_fp4_rows`, packed blocks with 8-bit inputs through
-`gemm_blocks_staged`, each row the bits it has in a round of 16 (R), and the session's logits hold every row, the first
-16 the ones the ABI's `logits` reads.  A head of packed blocks with binary16 inputs keeps 16 rows at a time: past 16
-rows its GEMM is a prompt pass's, which adds a row's products in another order.  `cuda_wide_head` holds every row's
-logits of such rounds to the row's round alone.
+A wide round's head scores all of the round's rows before any of them chooses (`flyx_bmodel::head_once_rows`): bf16
+rows on `k_gemm_skinny_mt` and the file's NVFP4 planes through `gemm_fp4_rows`, which read the weights once for the
+rows where their kernels take them (16 rows a launch where not), packed blocks with 8-bit inputs through
+`gemm_blocks_staged` (the rows `round_wide` gives a launch), each row the bits it has in a round of 16 (R), and the
+session's logits hold every row, the first 16 the ones the ABI's `logits` reads.  `cuda_wide_head` holds every row's
+logits of such rounds to the row's round alone.  A head of packed blocks with binary16 inputs keeps 16 rows at a time:
+past 16 rows its GEMM is a prompt pass's, which adds a row's products in another order; each 16 rows of its wide
+round are written over the 16 before them in the session's logits.
 
 The unified loader budgets the target and selected drafters together. A failed load cannot substitute a different drafter or switch to the retired CPU expert path. For the same prompt and settings, speculative decoding must reproduce plain decoding's greedy tokens and its sampled tokens at a fixed seed.
 

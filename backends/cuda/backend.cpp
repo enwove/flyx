@@ -1359,15 +1359,20 @@ void take_table_counts(BackendOptions* r) {
   if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
 }
 
-// Whether a model's head scores a wide round's rows at once: the round GEMM of every head block of the model, a
-// drafter's own head among them, gives each of a wide round's rows the bits it has in a round of 16 (head_gemm): bf16
-// rows (gemm, Launch::round_rows), the file's NVFP4 planes (gemm_fp4_rows) and packed blocks with inputs in 8 bits
-// (gemm_blocks_staged).  Packed blocks with other inputs (binary16) do not: past 16 rows gemm_blocks_staged runs a
-// prompt pass's kernel on them, which adds a row's products in another order.
+// Whether head_gemm gives each of a wide round's rows the bits it has in a round of 16, by the weights it takes, in
+// its order: packed blocks with inputs in 8 bits (gemm_blocks_staged), not with other inputs (binary16: past 16 rows
+// gemm_blocks_staged runs a prompt pass's kernel on them, which adds a row's products in another order); the file's
+// NVFP4 planes (gemm_fp4_rows); bf16 rows (gemm, Launch::round_rows).
+static bool head_block_scores_wide(const HeadBlock& h) {
+  if (h.wb.data) return h.wb.q8;
+  return h.wn.q || h.w;
+}
+
+// Whether a model's head scores a wide round's rows at once: every head block of the model does, a drafter's own
+// head among them.
 static bool head_scores_wide(const flyx_bmodel* m) {
   for (const Block& b : m->blocks)
-    if (const auto* h = std::get_if<HeadBlock>(&b))
-      if (h->wb.data && !h->wb.q8) return false;
+    if (const auto* h = std::get_if<HeadBlock>(&b); h && !head_block_scores_wide(*h)) return false;
   return true;
 }
 

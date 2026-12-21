@@ -5515,13 +5515,13 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   const int r0 = last_only ? ps.rows - 1 : 0, n = last_only ? 1 : ps.rows;
   cudaStream_t st = rv.L.st;
   if (ps.round && n > FLYX_MAX_ROWS) {
-    // A wide round: the choice 16 rows at a time, each row's choice what a round of 16 makes; the head once for every
-    // row where the model's head blocks score a wide round's rows at once (flyx_bmodel::head_once_rows: the weights
-    // read once, each row the bits it has in a round of 16, head_gemm; the session's logits hold them), else with
-    // the choice (a head of packed blocks whose inputs are not in 8 bits: the logits hold a round's 16).  A tree's
-    // row chooses at its depth's position and its penalties count its ancestors' drafts; for the relaxed rules each
-    // row's statistics, and each draft's logit in its parent's row (child_logits: what accept_tree reads of the
-    // logits), are kept as the rows go.
+    // A wide round: the choice 16 rows at a time, each row's choice what a round of 16 makes; the head in one
+    // head_gemm call for every row where the model's head blocks score a wide round's rows at once
+    // (flyx_bmodel::head_once_rows: each row the bits it has in a round of 16; the session's logits hold them),
+    // else with the choice (a head of packed blocks whose inputs are not in 8 bits: the logits hold a round's 16).
+    // A tree's row chooses at its depth's position and its penalties count its ancestors' drafts; for the relaxed
+    // rules each row's statistics, and each draft's logit in its parent's row (child_logits: what accept_tree reads
+    // of the logits), are kept as the rows go.
     const TreeRows* tree = tree_of(ps);
     const bool once = n <= s->m->head_once_rows;
     if (once) {
