@@ -45,7 +45,8 @@ thread_local std::string g_error;
 // What cpu_ref runs of ABI 142's modes and fields: each unit's ops commit sets its own, and checks its rules in
 // open_model with core/interfaces/abi_checks.h's strings (DSA: index_mode_refusal).
 constexpr flyx::interfaces::abi_checks::Implemented kImplemented{
-    .hc_read_write = true, .gated_delta_product = true, .dsa = true};
+    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
+    .relu2 = true, .latent_moe = true};
 
 int fail(const std::string& msg) {
   g_error = msg;
@@ -138,7 +139,9 @@ double residual_add(const RefModel* M, int rows, double x, double y) {
 // inputs when the weight says so and the engine's GEMM takes more than FLYX_MAX_ROWS rows at once.  This
 // reference computes some layers a row at a time: `rows` are the rows of this call, `gemm_rows` those the engine's
 // GEMM takes together (the pass's, for a layer it runs over the whole pass).  This backend lowers no wide rounds (a
-// round has at most FLYX_MAX_ROWS rows): more rows than that are a prefill pass's.
+// round has at most FLYX_MAX_ROWS rows): more rows than that are a prefill pass's.  An F32 or BF16 weight held as
+// the file has it takes its inputs as they are in every pass: FLYX_ACT_F32's meaning (open refuses it on other
+// dtypes).
 void lin(const RefModel* M, int wi, const double* x, int rows, int K, int N, double* y, int gemm_rows) {
   const flyx_tensor_view* w = M->w(wi);
   if (M->q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
@@ -1056,12 +1059,19 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
 }
 
 // An MLP block's output y for one row x, before anything adds it: post_norm(down(act(gate(h)) * up(h))), h = norm(x),
-// each linear with its adapter; the engine's GEMMs take gemm_rows rows at once.
+// each linear with its adapter; the engine's GEMMs take gemm_rows rows at once.  RELU2 (NemoChonk's) has no gate:
+// down(relu2(up(h))), with neither adapters nor the ABI 91 stages (refused at open).
 void mlp_out(const RefModel* M, const flyx_mlp_block& F, const double* x, int gemm_rows, double* y) {
   const int H = F.hidden, I = F.inter;
   Vec h(H), g(I), u(I);
   if (F.body_only) std::copy_n(x, H, h.data());  // a hyper-connection's body: its input is mixed already
   else norm(M, F.norm, x, H, h.data());
+  if (F.act == FLYX_MOE_RELU2) {
+    lin(M, F.up, h.data(), 1, H, I, u.data(), gemm_rows);
+    for (int i = 0; i < I; ++i) u[i] = flyx::ops::relu2(u[i], F.act_limit);
+    lin(M, F.down, u.data(), 1, I, H, y, gemm_rows);
+    return;
+  }
   lin(M, F.gate, h.data(), 1, H, I, g.data(), gemm_rows);
   lin(M, F.up, h.data(), 1, H, I, u.data(), gemm_rows);
   lora(M, F.lora[0], h.data(), 1, H, I, g.data());
@@ -1273,10 +1283,31 @@ void rel_attn_mixer(RefSeq* s, const flyx_rel_attn_block& B, bool verify) {
   }
 }
 
+// Latent experts (latent > 0, NemoChonk's; RELU2's alone, gate_up their up [E, I, L]): z = latent_down(r), expert e
+// down_e(relu2(up_e(z))) of width L, their outputs summed with the routing's weights w in rank order, and
+// latent_up(latent_norm(the sum)) into dst.  (No biases, adapters or shared expert beside them: open refuses those.)
+void latent_experts(const RefModel* M, const flyx_moe_block& B, const double* r, const int32_t* eidx, const double* w,
+                    double* dst, int gemm_rows) {
+  const int H = B.hidden, I = B.inter, L = B.latent;
+  Vec z(static_cast<size_t>(L)), t(static_cast<size_t>(I)), o(static_cast<size_t>(L)),
+      sum(static_cast<size_t>(L), 0.0);
+  lin(M, B.latent_down, r, 1, H, L, z.data(), gemm_rows);
+  for (int k = 0; k < B.top_k; ++k) {
+    lin_expert(M, B.gate_up, eidx[k], z.data(), L, I, t.data(), gemm_rows);
+    for (double& v : t) v = flyx::ops::relu2(v, B.act_limit);
+    lin_expert(M, B.down, eidx[k], t.data(), I, L, o.data(), gemm_rows);
+    for (int c = 0; c < L; ++c) sum[size_t(c)] += w[k] * o[size_t(c)];
+  }
+  norm(M, B.latent_norm, sum.data(), L, sum.data());
+  lin(M, B.latent_up, sum.data(), 1, L, H, dst, gemm_rows);
+}
+
 // One row of an MoE block: its routed experts' sum (and its shared expert's) on hr, the row's normed input, into dst.
-// The router reads hr, or (has_router_norm, Gemma 4's) its own input from xr, the block's input row.
+// The router reads hr, or (has_router_norm, Gemma 4's) its own input from xr, the block's input row, or
+// (routed_from_side, NemoChonk's) the row's side rows `side`, which latent experts' latent_down reads too.  Gateless
+// experts (RELU2) read their up alone from gate_up, and so does the shared expert beside them.
 void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const double* hr, double* dst,
-             int gemm_rows) {
+             int gemm_rows, const double* side = nullptr) {
   const int H = B.hidden, I = B.inter, E = B.n_experts, K = B.top_k;
   const bool gateless = B.act == FLYX_MOE_RELU2;
   if ((B.gate_up >= 0) == (B.gate >= 0) || (B.gate >= 0) != (B.up >= 0))
@@ -1288,6 +1319,8 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
                               : B.act != FLYX_MOE_SWIGLU && B.act != FLYX_MOE_SWIGLU_OAI &&
                                     B.act != FLYX_MOE_GELU_TANH && !gateless)
     throw std::runtime_error("an MoE block's activation out of range");
+  if (B.routed_from_side && !side) throw std::runtime_error("an MoE block routed from side rows it was not given");
+  const double* r_in = B.routed_from_side ? side : hr;  // what the router and latent_down read
   Vec r_logits(static_cast<size_t>(E));
   if (B.has_router_norm) {  // the router's own input: router_norm(x) * router_in * router_mul (Gemma 4's)
     Vec ri(static_cast<size_t>(H));
@@ -1298,7 +1331,7 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
     for (int c = 0; c < H; ++c) ri[size_t(c)] *= (in ? in[c] : 1.0) * mul;
     lin(M, B.router, ri.data(), 1, H, E, r_logits.data(), gemm_rows);
   } else {
-    lin(M, B.router, hr, 1, H, E, r_logits.data(), gemm_rows);
+    lin(M, B.router, r_in, 1, H, E, r_logits.data(), gemm_rows);
   }
   if (B.router_logit_b >= 0)
     for (int e = 0; e < E; ++e) r_logits[size_t(e)] += M->vec(B.router_logit_b)[size_t(e)];
@@ -1310,7 +1343,8 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
       down_out(static_cast<size_t>(H));
   const double* expert_scale = B.has_expert_scale ? M->vec(B.expert_scale).data() : nullptr;
   moe_route(r_logits.data(), r_bias, E, K, B.gating != 0, B.norm_weights != 0, B.norm_eps, B.route_scale, eidx.data(),
-            ew.data(), expert_scale);
+            ew.data(), expert_scale, B.router_bias_on_logits != 0);
+  if (B.latent > 0) return latent_experts(M, B, r_in, eidx.data(), ew.data(), dst, gemm_rows);
   std::fill_n(dst, H, 0.0);
   // The routed experts' adapters (ABI 92): gate's and up's first products, one a row (their a every expert's), and
   // down's weighted first product, summed over the row's experts.
@@ -1341,7 +1375,7 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
       act[size_t(i)] = B.act == FLYX_MOE_SITU         ? situ(g, u, B.situ_beta, B.situ_linear_beta)
                        : B.act == FLYX_MOE_SWIGLU_OAI ? swiglu_oai(g, u, B.act_alpha, B.act_limit)
                        : B.act == FLYX_MOE_GELU_TANH  ? flyx::ops::gelu_tanh(g) * u
-                       : gateless                     ? flyx::ops::relu2(u)
+                       : gateless                     ? flyx::ops::relu2(u, B.act_limit)
                                                       : silu(g) * u;
     }
     lin_expert(M, B.down, e, act.data(), I, H, down_out.data(), gemm_rows);
@@ -1356,7 +1390,8 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
     Vec gate(static_cast<size_t>(B.shared_inter)), up(static_cast<size_t>(B.shared_inter));
     if (!gateless) lin(M, B.shared_gate, hr, 1, H, B.shared_inter, gate.data(), gemm_rows);
     lin(M, B.shared_up, hr, 1, H, B.shared_inter, up.data(), gemm_rows);
-    for (int i = 0; i < B.shared_inter; ++i) gate[i] = gateless ? flyx::ops::relu2(up[i]) : silu(gate[i]) * up[i];
+    for (int i = 0; i < B.shared_inter; ++i)
+      gate[i] = gateless ? flyx::ops::relu2(up[i], B.act_limit) : silu(gate[i]) * up[i];
     lin(M, B.shared_down, gate.data(), 1, B.shared_inter, H, down_out.data(), gemm_rows);
     double weight = 1.0;
     if (B.shared_router >= 0) {
@@ -1389,9 +1424,14 @@ void moe_ffn(RefSeq* s, const flyx_moe_block& B, bool verify) {
   else for (int r = 0; r < R; ++r)
     norm(M, B.norm, cur.data() + size_t(r) * size_t(H), H, h.data() + size_t(r) * size_t(H));
 
+  // routed_from_side: the router and latent_down read the pass's side rows, which a block before this one in its
+  // layer wrote (an HC READ's has_side; open checks that one does)
+  if (B.routed_from_side && s->side.size() < size_t(R) * size_t(H))
+    throw std::runtime_error("an MoE block routed from the side rows of a pass that has none");
   Vec moe_raw(size_t(R) * size_t(H), 0.0);
   for (int r = 0; r < R; ++r)
-    moe_row(M, B, &cur[size_t(r) * size_t(H)], &h[size_t(r) * size_t(H)], &moe_raw[size_t(r) * size_t(H)], R);
+    moe_row(M, B, &cur[size_t(r) * size_t(H)], &h[size_t(r) * size_t(H)], &moe_raw[size_t(r) * size_t(H)], R,
+            B.routed_from_side ? &s->side[size_t(r) * size_t(H)] : nullptr);
   Vec moe_out;
   if (B.post_conv >= 0) {
     run_shortconv_slice(s, B.sconv, B.sconv_offset, H, B.conv, 0, moe_raw.data(), B.post_conv, nullptr, verify,
@@ -2650,6 +2690,84 @@ bool read_options(const char* options, RefModel* m) {
   return true;
 }
 
+// ---- open rules of ABI 142's squared ReLU, latent experts and bias on the logits (design 2.6, 2.7) -------------
+// Each gives the first rule a block breaks, as its refusal's reason (core/interfaces/abi_checks.h's words, which the
+// CUDA backend's bind uses), or null where it keeps them.
+
+// RELU2's limit: a finite act_limit of 0 (the plain square) or above (an infinite one would make relu2 0 times
+// infinity).
+bool relu2_limit(float limit) { return std::isfinite(limit) && limit >= 0.f; }
+
+// An MLP block (2.6).  An act_limit beside another activation is unread.
+const char* mlp_relu2_rule(const flyx_mlp_block& f) {
+  namespace ac = flyx::interfaces::abi_checks;
+  if (f.act != FLYX_MOE_RELU2) return nullptr;
+  if (!relu2_limit(f.act_limit)) return ac::kRelu2Limit;
+  if (f.gate >= 0) return ac::kRelu2Gate;
+  if (f.up < 0 || f.down < 0) return ac::kRelu2Weights;
+  if (f.has_post_norm || f.has_out_scale || f.has_per_layer || any_adapter(f.lora, 3)) return ac::kRelu2MlpStages;
+  return nullptr;
+}
+
+// Whether the side rows MoE block i reads (routed_from_side) are written before it in its layer (design 5.9): by an
+// HC READ with has_side between it and its layer's mixer, or the READ that leads the mixer; or, where i is an MTP
+// layer's MoE, by that MTP block's side norm (has_side).
+bool side_rows_written(const flyx_model_desc& d, int i) {
+  for (int j = 0; j < d.n_blocks; ++j)
+    if (d.blocks[j].kind == FLYX_BLOCK_MTP && d.blocks[j].mtp.mlp == i) return d.blocks[j].mtp.has_side != 0;
+  const flyx_moe_block& e = d.blocks[i].moe;
+  bool mixer = false;
+  for (int j = i - 1; j >= 0; --j) {
+    const flyx_block& b = d.blocks[j];
+    if (b.kind == FLYX_BLOCK_HC) {
+      if (b.hc.phase == FLYX_HC_READ && b.hc.has_side) return true;
+      if (mixer) return false;  // the mixer's lead, its layer's first block
+      continue;                 // the FFN's lead, the mixer's write
+    }
+    if (mixer) return false;  // a mixer without a lead: the block before it is another layer's
+    if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN) {
+      mixer = true;
+      continue;
+    }
+    if (e.has_mlp && j == e.mlp) continue;  // its own MLP beside it, placed before it (Gemma 4's order)
+    return false;
+  }
+  return false;
+}
+
+// An MoE block i (2.7; the addendum's A4.2 and A4.4).  Latent experts are RELU2's alone, and side rows feed the
+// router in place of the experts' normed rows, not a router norm's: two refusals of this backend's own words.
+const char* moe_abi142_rule(const flyx_model_desc& d, int i) {
+  namespace ac = flyx::interfaces::abi_checks;
+  const flyx_moe_block& e = d.blocks[i].moe;
+  if (e.act == FLYX_MOE_RELU2) {
+    if (!relu2_limit(e.act_limit)) return ac::kRelu2Limit;
+    if (e.gate >= 0 || e.up >= 0 || e.gate_b >= 0 || e.up_b >= 0 || e.down_b >= 0 || e.situ_beta != 0.f ||
+        e.situ_linear_beta != 0.f || any_adapter(e.lora, 3) || (e.has_shared && e.shared_gate >= 0))
+      return ac::kRelu2Experts;
+    if (e.gate_up < 0 || e.down < 0) return ac::kRelu2Weights;
+  }
+  if (e.latent < 0) return "latent below 0";
+  if (e.latent > 0) {
+    if (e.act != FLYX_MOE_RELU2) return "latent experts of an activation other than RELU2";
+    if (e.latent_down < 0 || e.latent_up < 0 || e.latent_norm.w < 0) return ac::kLatentWeights;
+    if (e.has_post_norm || e.has_out_norm) return ac::kLatentNorms;
+    if (e.has_shared) return ac::kLatentShared;
+    if (e.post_conv >= 0 || e.res_query >= 0 || e.loop_rank != 0) return ac::kLatentConvMix;
+    const bool mlp = e.has_mlp && e.mlp >= 0 && e.mlp < d.n_blocks && d.blocks[e.mlp].kind == FLYX_BLOCK_MLP;
+    if (mlp && d.blocks[e.mlp].mlp.act != FLYX_MOE_RELU2 && d.blocks[e.mlp].mlp.act != FLYX_MOE_SWIGLU)
+      return ac::kLatentBesideMlp;
+  }
+  if (e.routed_from_side) {
+    if (e.has_router_norm) return "routed_from_side beside a router norm";
+    if (!side_rows_written(d, i)) return ac::kRoutedFromSide;
+  }
+  if (e.router_bias_on_logits) {
+    if (e.router_bias < 0 || !e.gating) return ac::kBiasOnLogitsNeeds;
+    if (e.router_logit_b >= 0) return ac::kBiasOnLogitsBeside;
+  }
+  return nullptr;
+}
 
 inline RefModel* as_m(flyx_bmodel* p) { return reinterpret_cast<RefModel*>(p); }
 inline const RefModel* as_m(const flyx_bmodel* p) { return reinterpret_cast<const RefModel*>(p); }
@@ -2773,6 +2891,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     for (int i = 0; i < desc->n_weights; ++i) {
       const flyx_weight& w = desc->weights[i];
       if (!w.t) throw std::runtime_error("weight " + std::to_string(i) + " has no tensor");
+      // FLYX_ACT_F32 (ABI 142): float32 inputs as they are, which lin gives an F32 or BF16 weight held as it is
+      if (w.activations == FLYX_ACT_F32 && w.t->dtype != FLYX_DT_F32 && w.t->dtype != FLYX_DT_BF16)
+        throw std::runtime_error(
+            flyx::interfaces::abi_checks::weight_refusal(i, flyx::interfaces::abi_checks::kActF32Dtype));
       if (lookup_tables.count(i)) {
         flyx::backends::PackedRows::Options ple_opts{};
         ple_opts.io_threads = 0;  // single-threaded reference backend: run page reads inline without worker threads
@@ -2917,15 +3039,22 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         throw std::runtime_error(flyx::interfaces::abi_checks::block_refusal(k, i, why));
       if (k == FLYX_BLOCK_ATTN && b.attn.kv_shared && (b.attn.k >= 0 || b.attn.v >= 0 || b.attn.v_from_k))
         throw std::runtime_error("an attention block reading another's K/V with a k or v projection of its own");
-      // an MLP's activation: a flyx_moe_act without parameters (an MoE block holds SITU's and SWIGLU_OAI's)
-      if (k == FLYX_BLOCK_MLP && b.mlp.act != FLYX_MOE_SWIGLU && b.mlp.act != FLYX_MOE_GELU_TANH)
-        throw std::runtime_error("an MLP block's activation is not SwiGLU or GELU (tanh)");
+      // ABI 142's squared-ReLU MLP and experts, latent experts and bias on the logits, before the rules below
+      if (const char* why = k == FLYX_BLOCK_MLP   ? mlp_relu2_rule(b.mlp)
+                            : k == FLYX_BLOCK_MOE ? moe_abi142_rule(*desc, i)
+                                                  : nullptr)
+        throw std::runtime_error(flyx::interfaces::abi_checks::block_refusal(k, i, why));
+      // an MLP's activation: a flyx_moe_act without parameters but RELU2's limit (an MoE block holds SITU's and
+      // SWIGLU_OAI's)
+      if (k == FLYX_BLOCK_MLP && b.mlp.act != FLYX_MOE_SWIGLU && b.mlp.act != FLYX_MOE_GELU_TANH &&
+          b.mlp.act != FLYX_MOE_RELU2)
+        throw std::runtime_error("an MLP block's activation is not SwiGLU, GELU (tanh) or RELU2");
       // a layer scalar and a per-layer stage come with the norm after down (backend_abi.h), as in every Gemma MLP
       if (k == FLYX_BLOCK_MLP && (b.mlp.has_out_scale || b.mlp.has_per_layer) && !b.mlp.has_post_norm)
         throw std::runtime_error("an MLP block's layer scalar or per-layer stage without its norm after down");
-      // a body between hyper-connections (body_only) is a plain MLP (backend_abi.h): what comes after down adds to the
-      // residual, which a body does not write
-      if (k == FLYX_BLOCK_MLP && b.mlp.body_only && !mlp_plain(b.mlp))
+      // a body between hyper-connections (body_only) is a plain MLP or a RELU2 one (backend_abi.h): what comes after
+      // down adds to the residual, which a body does not write
+      if (k == FLYX_BLOCK_MLP && b.mlp.body_only && !mlp_plain(b.mlp) && b.mlp.act != FLYX_MOE_RELU2)
         throw std::runtime_error("an MLP body (body_only) of another activation, a post-norm or an out scale");
       // adapters on a plain MLP alone (backend_abi.h), as the CUDA bind takes them: never on Gemma's, nor on the MLP
       // beside an MoE block's experts (normed after down)
@@ -2939,12 +3068,14 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (k == FLYX_BLOCK_MOE && b.moe.has_router_norm && b.moe.router_norm.w < 0 && b.moe.router_norm.offset != 0.0)
         throw std::runtime_error("an MoE block's weightless router norm with an offset");
       // an MoE block's MLP beside its experts: an MLP block of its width whose output (mlp_out, normed after down) is
-      // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar or a per-layer stage
+      // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar or a per-layer stage.
+      // Beside latent experts (ABI 142, NemoChonk's shared expert) it may come without its norm after down.
       if (k == FLYX_BLOCK_MOE && b.moe.has_mlp) {
         const int j = b.moe.mlp;
         const bool is_mlp = j >= 0 && j < desc->n_blocks && desc->blocks[j].kind == FLYX_BLOCK_MLP;
         const flyx_mlp_block* f = is_mlp ? &desc->blocks[j].mlp : nullptr;
-        if (!f || f->hidden != b.moe.hidden || !f->has_post_norm || f->has_out_scale || f->has_per_layer)
+        if (!f || f->hidden != b.moe.hidden || (!f->has_post_norm && b.moe.latent <= 0) || f->has_out_scale ||
+            f->has_per_layer)
           throw std::runtime_error("an MoE block's MLP beside its experts: not an MLP block of its width with its "
                                    "norm after down, or one with a layer scalar or a per-layer stage");
       }

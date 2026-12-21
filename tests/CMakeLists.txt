@@ -3,8 +3,10 @@
 #   core/tokenizer/      tokenizer vs HuggingFace on recorded cases; its BPE vs the rule on vocabularies made there
 #   core/modelfile/      the GGUF reader (the container); make_gguf.py writes the GGUF fixtures with the gguf package;
 #                        the .flyx reader on files that are wrong (write_flyx.h writes them)
+#   ops/activation/      NemoChonk's squared ReLU vs values worked out apart
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
 #                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
+#   ops/moe/             the router's bias on its logits vs selections written out, and today's on its scores
 #   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads vs the interleaved reference
 #   ops/draft/           a drafter's tree (best_first_tree): its trunk the walk's chain, at most 7 drafts, then branches
 #                        best first, greedy and sampled, over blocks narrower and wider than the tree
@@ -28,7 +30,8 @@
 #                        copy (sliding-window layers', the MTP layer's: their slots, what they hold for rewinds)
 #   backends/cpu_ref/    the MLP and attention blocks the float64 backend refuses at open, as the CUDA backend does at
 #                        load; a session's allocation failed back to its caller; a wide residual's rules at open and
-#                        its READ and WRITE through prefill passes
+#                        its READ and WRITE through prefill passes; NemoChonk's FFN blocks run one by one against
+#                        their composition written out (latent_moe_test.cpp, built with the backend's source)
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
 #                        models and their golden outputs), and a real model vs transformers; Mistral 3's Pixtral
 #                        tower on the backends and vs transformers (pixtral_oracle.py writes its mmproj)
@@ -309,9 +312,13 @@ flyx_add_unit_test(gguf_test core/modelfile/gguf_test.cpp)
 # ABI 142's struct sizes, and every zeroed block keeping its old meaning (include/flyx/backend_abi.h).
 flyx_add_unit_test(abi_defaults_test include/flyx/abi_defaults_test.cpp)
 add_test(NAME abi_defaults COMMAND abi_defaults_test)
+flyx_add_unit_test(relu2_test ops/activation/relu2_test.cpp)
+add_test(NAME relu2 COMMAND relu2_test)
 flyx_add_unit_test(ggml_test ops/dtype/ggml_test.cpp)
 flyx_add_unit_test(quantize_test ops/dtype/quantize_test.cpp)
 add_test(NAME dtype_quantize COMMAND quantize_test)
+flyx_add_unit_test(route_logit_test ops/moe/route_logit_test.cpp)
+add_test(NAME route_logit COMMAND route_logit_test)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
 # DeepSeek's lightning indexer (DSA, ABI 142) in float64 (ops/qsa/ref.h): its key, its scores and their selection.
@@ -348,6 +355,9 @@ add_test(NAME cpu_ref_gdp COMMAND cpu_ref_gdp_test)
 flyx_add_unit_test(cpu_ref_dsa_test backends/cpu_ref/dsa_test.cpp)
 add_dependencies(cpu_ref_dsa_test flyx-cpu_ref)
 add_test(NAME cpu_ref_dsa COMMAND cpu_ref_dsa_test)
+# ABI 142 on the reference: NemoChonk's squared-ReLU MLP and latent experts run block by block, side rows by hand.
+flyx_add_unit_test(cpu_ref_latent_moe_test backends/cpu_ref/latent_moe_test.cpp)
+add_test(NAME cpu_ref_latent_moe COMMAND cpu_ref_latent_moe_test)
 # ABI 113 on the reference: paged_kv modes and seq_kv_geometry from its own facts (no paged slots).
 flyx_add_unit_test(cpu_ref_seq_geometry_test backends/cpu_ref/seq_geometry_test.cpp)
 add_dependencies(cpu_ref_seq_geometry_test flyx-cpu_ref)

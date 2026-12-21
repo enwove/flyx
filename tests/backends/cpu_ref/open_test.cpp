@@ -11,7 +11,9 @@
 // ExtendedKinds); the ones it runs held to their rules instead: a wide residual of HC READ and WRITE opens, and each
 // rule broken alone is refused in core/interfaces/abi_checks.h's words (one_block.h WideResidual, hc_rule_cases);
 // the gated delta product (one_block.h GatedDeltaProduct): what opens, its state's width, and each of its rules
-// broken alone, refused in those words; DSA's, each rule in those words (one_block.h dsa_cases).
+// broken alone, refused in those words; DSA's, each rule in those words (one_block.h dsa_cases); and
+// latent_experts.h's (NemoChonk's squared-ReLU MLP and latent experts, the bias on the logits, FLYX_ACT_F32), each
+// refused alone in those words.
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -20,6 +22,7 @@
 
 #include "core/exec/engine.h"
 #include "core/interfaces/abi_checks.h"
+#include "tests/backends/cpu_ref/latent_experts.h"
 #include "tests/backends/cpu_ref/one_block.h"
 #include "tests/common/check.h"
 
@@ -28,7 +31,9 @@ namespace {
 namespace checks = flyx::interfaces::abi_checks;
 
 // What the reference runs of ABI 142's modes (backends/cpu_ref/cpu_ref.cpp kImplemented): its gate refuses the rest.
-constexpr checks::Implemented kReferenceRuns{.hc_read_write = true, .gated_delta_product = true, .dsa = true};
+constexpr checks::Implemented kReferenceRuns{
+    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
+    .relu2 = true, .latent_moe = true};
 
 using flyx::test::check;
 using flyx::test::cpu_ref::kHead;
@@ -279,6 +284,16 @@ int main() {
       else
         check(got.find(checks::kNotImplemented) == std::string::npos,
               std::string(c.what) + ": run, so not refused as not implemented (" + got + ")");
+    }
+    // NemoChonk's FFN blocks open; each of their rules, broken alone, is refused in its words.
+    for (const flyx::test::cpu_ref::LatentExpertsCase& c : flyx::test::cpu_ref::latent_experts_cases()) {
+      flyx::test::cpu_ref::LatentExperts model;
+      c.set(model);
+      const std::string got = refusal(model);
+      if (c.refusal.empty())
+        check(got.empty(), std::string(c.what) + ": opens" + (got.empty() ? "" : " (refused: " + got + ")"));
+      else
+        check(got == c.refusal, std::string(c.what) + ": refused (" + got + ")");
     }
     // DSA (the reference runs it): NemoChonk's attention opens, and each rule broken alone is refused by name.
     using flyx::test::cpu_ref::DsaModel;
