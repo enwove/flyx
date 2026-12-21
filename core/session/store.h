@@ -73,8 +73,8 @@ class HostBuffer {
   uint64_t cap_ = 0;
 };
 
-// Whether a restore point at `pos` serves a prompt of n tokens, where `in_pass` says an aligned backend kept it inside
-// a prefill pass of more than a round's rows (checkpoint(): the multiple of the alignment the pass crossed, short of
+// Whether a restore point at `pos` serves a prompt of n tokens, where `in_pass` says the backend kept it inside a
+// prefill pass of more than a round's rows (checkpoint(): the multiple of the alignment the pass crossed, short of
 // its end).  Only where more than a round's rows follow it: the rows after it were that pass's, and a restart of a
 // round's rows or fewer computes them as a round (numerics.md: K), so the same prompt again would not give what it
 // gave.
@@ -107,10 +107,11 @@ class SnapshotStore {
   uint64_t disk_bytes() const { return disk_bytes_; }
   int on_disk() const;
   // Its memory comes in pieces of one size, any snapshot's for any other's (flyx_host_pieces), so a snapshot of any
-  // length takes what another gave back and page-locked memory is got once.
-  static constexpr uint64_t kPieceBytes = uint64_t(32) << 20;
+  // length takes what another gave back and page-locked memory is got once.  A piece takes less long to get than a
+  // round to run, so make_ready's hide behind one.
+  static constexpr uint64_t kPieceBytes = uint64_t(8) << 20;
   // A snapshot larger than the budget goes to and from its file through this many pieces (128 MB), held only then.
-  static constexpr size_t kBounce = 4;
+  static constexpr size_t kBounce = 16;
   static_assert(kBounce >= 2, "disk streaming requires at least two bounce pieces");
   // Host memory the store holds: its snapshots' pieces and the spare ones it keeps for the next (within budget()).
   uint64_t reserved() const { return reserved_; }
@@ -187,6 +188,13 @@ class SnapshotStore {
            std::string* why) {
     return put(api, seq, slot, prefix, why, PutOptions{});
   }
+  // Gets one piece of memory for the next snapshots while nothing waits for it (spare_), where the budget has room and
+  // fewer than `pieces` are there.  False: nothing got.
+  bool make_ready(const flyx_backend_api* api, size_t pieces);
+  // What is got ready for a new conversation: where it has a session of its own, what the checkpoints of a short one
+  // take (its template's opening goes to the next session through the store); where it takes another's slot, what that
+  // one's checkpoints take (Session::save_to): at 8 MB a piece, two of 1,400 tokens of a 30B model and its drafter.
+  static constexpr size_t kReady = 4, kReadyToPark = 24;
   // The snapshot holding the most tokens of `prompt`: more than `floor` and at
   // most `limit` of them (and holding a prompt-end pre-head vector when `require_head`), one that serves the prompt
   // (kept_state_serves).  Null: none.
@@ -276,8 +284,8 @@ class SnapshotStore {
   CkptValueStats stats_;
   std::vector<std::unique_ptr<Entry>> entries_;
   std::unordered_map<uint64_t, Entry*> by_id_;
-  // Pieces of snapshots that went, kept for the next ones: page-locked memory costs about as much to get as to fill
-  // the first time (the kernel faults and pins every page), nothing the next.
+  // Pieces of snapshots that went, kept for the next ones, and those make_ready got: page-locked memory costs about as
+  // much to get as to fill the first time (the kernel faults and pins every page), nothing the next.
   std::vector<HostBuffer> spare_;
   std::string disk_dir_;  // empty: no disk tier
   uint64_t disk_budget_ = 0, disk_bytes_ = 0, files_ = 0, stale_freed_ = 0;

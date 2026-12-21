@@ -332,6 +332,16 @@ void test_empty_history_text_tokenize(const char* model, const flyx_backend_api*
   const auto got = s.tokenize(next);
   const auto expected = engine.tokenizer().encode(next);
   check(got == expected, "Session::tokenize() does not prepend empty-text history tokens to a new text prompt");
+
+  const std::vector<TextSpan> literal{{0, next.size()}};
+  const PromptEncoding encoding{true, literal};
+  s.publish(expected, {empty_id}, 1, -1, nullptr, nullptr, nullptr, &encoding);
+  auto longer = expected;
+  longer.push_back(empty_id);
+  const auto rest = engine.tokenizer().encode(" again", &literal);
+  longer.insert(longer.end(), rest.begin(), rest.end());
+  check(s.history_text() == next && s.tokenize(next, &literal) == expected && s.tokenize(next + " again", &literal) == longer,
+        "the same prompt again is its own tokens; one that goes on keeps the reply's, text or none");
 }
 
 // The costs the rounds read teach (Engine::round_costs, lookup_costs): text that repeats, so that rounds draft by

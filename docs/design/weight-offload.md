@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 136. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 137. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -49,6 +49,14 @@ pools as the prefixes grow. `--sessions` limits the number of resident sessions.
 the KV budget by the context length. Admission accounts for the prompt and the requested reply, can
 release idle prefixes and can queue work behind running requests. Two sessions may each be within
 `--ctx` and still exceed the pool together.
+
+A conversation at rest keeps its state on the device in room the weights do not need. Where a layer or
+the head is off the device, admission solves the decode layout again without the conversations at rest
+(`Scheduler::make_way`). It parks the number of them, least recently used first, that saves the request
+the most time beyond what their states' way to host memory and back costs at the measured rates
+(`conversations_to_park`). A new conversation takes the slot of one that leaves over. What it saves is the
+time of its rounds on the weights that take the room (at most `DecodeLayoutAmortization::idle_state_rounds`,
+64) and of the prompt rows that slot's session already holds and no stored snapshot does.
 
 ## Output-head memory
 

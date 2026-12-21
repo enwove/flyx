@@ -1810,6 +1810,31 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   return 0;
 }
 
+// Carves a temporary plan's carried buffers from the bytes the paged runtime's prefill plan reserves for them, the
+// arena's first (0 driver allocations).  The arena's place is the published plan's, so a kept plan carves again.
+void carve_pool_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
+  const size_t total = prefill_carried_bytes(m, rows, p->owned_layer_major, nullptr);
+  const size_t at = m->paged->carried_prefill_offset();
+  uint8_t* const pool = m->paged->objects().stream_arena_ptr();
+  if (!pool || total > m->paged->carried_prefill_bytes() ||
+      m->paged->objects().stream_arena_mapped_bytes() < at + total) {
+    throw std::out_of_range("carried prefill (" + std::to_string(total) + " B) exceeds the arena's carried bytes (" +
+                            std::to_string(m->paged->carried_prefill_bytes()) + " B)");
+  }
+  size_t off = 0;
+  carve_prefill(m, rows, &p->owned_layer_major, &p->owned_prefill_bufs, [&](size_t bytes) {
+    void* q = bytes ? pool + at + off : nullptr;
+    off += (bytes + 255) / 256 * 256;
+    return q;
+  });
+  audit::row_extents(p->owned_prefill_bufs, pool + at, off);
+  p->owned_prefill_alloc = pool + at;
+  p->owned_prefill_bytes = 0;
+  p->owned_prefill_in_pool = true;
+  p->owned_prefill_pool_bytes = total;
+  p->owned_prefill_pieces.reset();
+}
+
 // A temporary plan's own prefill buffers (flyx_program::temporary: wider passes), leaving the shared prefill buffers
 // and the sessions' mappings of them untouched.  Freed on plan_free().  In device pieces where the driver maps them,
 // as the shared buffers are (ensure_prefill_rows): on Windows one allocation keeps kPagedFloor free and pieces
@@ -1821,29 +1846,8 @@ int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
   size_t total = 0, held = 0;
   auto pieces = std::make_unique<DevicePieces>();
   try {
-    // ABI 123 fast path: when PagedRuntime reserved [0, carried_prefill_bytes) inside stream_arena for this
-    // prefill shape, carve carried buffers directly from the fixed-VA DevicePool (0 driver allocations).
     if (p->temporary && m->paged && m->paged->owns_carried_prefill_in_arena(rows, p->owned_layer_major.sub_rows)) {
-      total = prefill_carried_bytes(m, rows, p->owned_layer_major, nullptr);
-      uint8_t* const arena_base = m->paged->objects().stream_arena_ptr();
-      if (!arena_base || total > m->paged->carried_prefill_bytes() ||
-          m->paged->objects().stream_arena_mapped_bytes() < total) {
-        throw std::out_of_range("carried prefill (" + std::to_string(total) +
-                                " B) exceeds reserved stream_arena prefix (" +
-                                std::to_string(m->paged->carried_prefill_bytes()) + " B)");
-      }
-      size_t off = 0;
-      carve_prefill(m, rows, &p->owned_layer_major, &p->owned_prefill_bufs, [&](size_t bytes) {
-        void* q = bytes ? arena_base + off : nullptr;
-        off += (bytes + 255) / 256 * 256;
-        return q;
-      });
-      audit::row_extents(p->owned_prefill_bufs, arena_base, off);
-      p->owned_prefill_alloc = arena_base;
-      p->owned_prefill_bytes = 0;
-      p->owned_prefill_in_pool = true;
-      p->owned_prefill_pool_bytes = total;
-      p->owned_prefill_pieces.reset();
+      carve_pool_prefill(m, p, rows);
       return 0;
     }
     // Allocate ONLY carried buffers in owned_prefill_alloc; per-step temporaries map on demand in PagedRuntime
@@ -2353,7 +2357,6 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   // directly via delete without calling seq_free; registering them in active_seqs leaves a dangling
   // flyx_seq* whose destroyed cudaStream_t crashes drain_model_weight_streams in nvcuda64.dll.
   if (!capture_only) {
-    prewarm_round_graphs(s.get());
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
     m->active_seqs.push_back(s.get());
     if (!layout->session_id) anonymous.settle_locked(s.get(), s->binds_paged_slots());

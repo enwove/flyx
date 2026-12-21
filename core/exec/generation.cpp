@@ -300,16 +300,10 @@ bool Generation::admit(bool wait) {
   result_.usage.reused_tokens = reused;
   if (e_->unified_loop_available()) unified_bind_session(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
-  for (int32_t at : req_.checkpoints) {
-    // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
-    // that the conversation ends where the prompt does.  No pass is cut there; prefill() keeps the last pass's start.
-    if (at == n_) ends_at_boundary_ = true;
-    at = at / align * align;
-    if (at > reused && at < n_ && !vision::inside_media_span(req_.media_spans, at)) cuts_.push_back(at);
-  }
-  std::sort(cuts_.begin(), cuts_.end());
-  cuts_.erase(std::unique(cuts_.begin(), cuts_.end()), cuts_.end());
-  if (cuts_.size() > 2) cuts_.erase(cuts_.begin(), cuts_.end() - 2);
+  // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
+  // that the conversation ends where the prompt does.  No pass is cut there; prefill() keeps the last pass's start.
+  ends_at_boundary_ = std::find(req_.checkpoints.begin(), req_.checkpoints.end(), n_) != req_.checkpoints.end();
+  cuts_ = message_cuts(reused);
   // Inject dynamic checkpoint cuts at the last occurrence of any learned mid-prompt divergence signature,
   // preserving alignment, checkpoint_floor, media-span boundaries, round-tail semantics, and Class K long-pass
   // invariants.  When a fresh prefill on align == 1 already ends in a <= FLYX_MAX_ROWS round tail, skip dynamic
@@ -459,26 +453,51 @@ const flyx_seq_limits& Generation::prefill_limits() {
   return *prefill_limits_;
 }
 
+std::vector<int> Generation::message_cuts(int from) const {
+  const int align = e_->prefill_align();
+  std::vector<int> cuts;
+  for (int32_t at : req_.checkpoints) {
+    at = at / align * align;
+    if (at > from && at < n_ && !vision::inside_media_span(req_.media_spans, at)) cuts.push_back(at);
+  }
+  std::sort(cuts.begin(), cuts.end());
+  cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+  if (cuts.size() > 2) cuts.erase(cuts.begin(), cuts.end() - 2);
+  return cuts;
+}
+
 FreshPasses Generation::fresh_passes() const {
   FreshPasses fresh;
-  for (int32_t at : req_.checkpoints)  // a fresh request's last cut: its passes restart there (prefill())
-    if (at > 0 && at < n_ && !vision::inside_media_span(req_.media_spans, at)) fresh.cut = std::max(fresh.cut, int(at));
+  const std::vector<int> cuts = message_cuts(0);
+  if (!cuts.empty()) fresh.cut = cuts.back();  // a fresh request's last cut: its passes restart there (prefill())
   // On the load's own grid (prefill_base): passes joined wider keep its last pass of a round's rows or fewer, so a
   // fresh prefill ends in a long pass, or not, as at the load's size (a 2,049-token prompt in passes of 1,024 joined to
   // 4,096: a pass of 2,048 rows and the last row's round; on the joined grid it was one pass of 2,049).
   const int chunk = e_->prefill_base();
-  if (e_->prefill_align() == 1 && chunk > FLYX_MAX_ROWS) fresh.last = fresh.cut + (n_ - 1 - fresh.cut) / chunk * chunk;
+  if (e_->prefill_align() != 1 || chunk <= FLYX_MAX_ROWS) return fresh;
+  const int lag = api_->prefill_snapshot ? e_->pass_limits(*s_, n_).max_snap_lag : 0;
+  if (lag <= 0) {
+    fresh.last = fresh.cut + (n_ - 1 - fresh.cut) / chunk * chunk;
+    return fresh;
+  }
+  // The backend keeps the state at a cut inside a pass: the passes restart at none, and every pass of a prompt longer
+  // than a round's rows is longer than those too where the chunk lets them be (end_prefill_pass), so that a prompt that
+  // goes back to any position (Session::rewind_target) gives a fresh one's bits.
+  fresh.cut = 0;
+  fresh.last = Session::first_long_pass(n_, chunk) > 0 ? n_ - FLYX_MAX_ROWS - 1 : (n_ - 1) / chunk * chunk;
   return fresh;
 }
 
 bool Generation::prefill(bool wait) {
   const auto& prompt = req_.prompt;
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
+  const int align = e_->prefill_align();
   if (cancelled()) {  // between passes: only expose live state if it does not split a MediaSpan
     if (vision::inside_media_span(req_.media_spans, pos_)) {
       s_->reset_after_error();
     } else {
       s_->advanced(prompt, pos_, media);
+      if (align == 1) checkpoint_crossed();
       if (checkpoint_due_)
         s_->take_checkpoint(prompt, pos_, due_keep_, Session::Anchor::None, false, media, due_kind_);
     }
@@ -487,10 +506,9 @@ bool Generation::prefill(bool wait) {
     phase_ = Phase::kDone;
     return false;
   }
-  const int align = e_->prefill_align();
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
   int end = 0;
-  int crossed = -1;
+  plan::PrefillCuts crossed;
   const bool use_unified_prefill = unified_active_;
   if (api_->prefetch_inputs && s_->seq() && pos_ < n_) {
     // Beat 2 of input preparation (core/exec/input_prep.h): the coming passes' token-table rows (PLE n-gram rows,
@@ -526,34 +544,24 @@ bool Generation::prefill(bool wait) {
     if (!unified_prepare_prefill_pass(align, &end, &crossed, &unified_handle)) return false;
   } else {
     end = e_->active_prefill_end(*s_, pos_, n_, cut_ < cuts_.size() ? cuts_[cut_] : n_);
-    // A cut the pass crosses needs no pass of its own: the backend keeps the state there (checkpoint() gives it, the
-    // bits a pass ending there gives), and the pass goes on to its end; the last multiple of the alignment it crosses,
-    // or any one where the backend takes prefill_snapshot.  A short prompt cut at its last message boundary took two
-    // passes, each reading every weight (the 27B: 52 ms for 44 tokens against 28 in one); a 3.6K-token chat whose
-    // boundary fell 37 tokens before its end, 261 ms against 217.  A second cut in the same pass still ends it at the
-    // first (one kept state a pass).
-    // The backend keeps a crossed cut's state only as far back from the pass end as the session's rings hold its window
-    // (seq_limits' max_snap_lag): a cut further back ends the pass there.
-    if (cut_ < cuts_.size() && cuts_[cut_] < end) {
-      const int c = cuts_[cut_];
-      const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
-      const bool kept = align > 1 && (c == end / align * align || (api_->prefill_snapshot && alone));
-      if (kept && end - c <= prefill_limits().max_snap_lag) crossed = c;
-      else end = c;
-    }
-    // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do the passes from a state past
-    // its last cut: each longer than a round's rows too, the first as long as the rest allow (Session::first_long_pass;
-    // numerics.md: K, the same bits in any pass longer than that).  From a state on the fresh prefill's grid they are
-    // its own passes; Session::prepare restarts a round tail only where they can be such passes (restart_serves).
-    if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && pos_ >= fresh_.cut)
-      if (const int rows = Session::first_long_pass(n_ - pos_, e_->active_prefill_chunk(*s_))) end = pos_ + rows;
+    // A cut the pass crosses needs no pass of its own where the backend keeps the state there (checkpoint() gives it,
+    // the bits a pass ending there gives): ending the pass there would take another, which reads every weight again.
+    plan::PrefillPassInputs in = prefill_pass_inputs(align);
+    int64_t to = end;
+    while (plan::end_prefill_pass(in, pos_, e_->active_prefill_chunk(*s_), &to, &crossed) ==
+           plan::PrefillSplitStatus::needs_limits)
+      in.limits = plan::PrefillPassLimits{prefill_limits().max_rows, prefill_limits().max_snap_lag};
+    end = static_cast<int>(to);
   }
   // Inspect, but never split, the passes chosen above. A checkpoint just before the client's boundary is
   // usable even when the following message changes; inserting a short pass here could change the math.
   Session::Anchor anchor = Session::Anchor::None;
+  // Where a checkpoint taken now is: with an alignment above 1, at the cut the pass before crossed.
+  const int kept_at = align > 1 && crossed_.count > 0 ? int(crossed_.at[0]) : -1;
+  const int ckpt_at = kept_at >= 0 ? kept_at : pos_;
   if (pos_ > result_.usage.reused_tokens) {
     const auto mark = std::lower_bound(req_.cache_prefixes.begin(), req_.cache_prefixes.end(), pos_);
-    if (pos_ <= req_.system_end && req_.system_end < end) anchor = Session::Anchor::System;
+    if (ckpt_at <= req_.system_end && req_.system_end < end) anchor = Session::Anchor::System;
     else if ((mark != req_.cache_prefixes.end() && *mark < end) ||
              ((s_->disk_cache() || !req_.cache_prefixes.empty()) && (pos_ - 1) / kAnchorTokens != (end - 1) / kAnchorTokens))
       anchor = Session::Anchor::Prefix;
@@ -583,6 +591,10 @@ bool Generation::prefill(bool wait) {
     anchor = Session::Anchor::Prefix;  // the disk anchor the prompt's end would have been
   const bool before_last = (((req_.prefill_only || ends_at_boundary_) && n_ % align == 0) || tail_here) && last &&
                            pos_ > result_.usage.reused_tokens;
+  if (align == 1 && crossed_.count > 0) {
+    if (!vision::inside_media_span(req_.media_spans, pos_)) s_->advanced(prompt, pos_, media);
+    checkpoint_crossed();
+  }
   if (checkpoint_due_ || anchor != Session::Anchor::None || before_last) {
     const CkptKind ck_kind = anchor == Session::Anchor::System ? CkptKind::kSystem
                              : checkpoint_due_                 ? due_kind_
@@ -590,21 +602,21 @@ bool Generation::prefill(bool wait) {
                                                                : CkptKind::kPromptEnd;
     if (!vision::inside_media_span(req_.media_spans, pos_)) {
       s_->advanced(prompt, pos_, media);
-      const bool share = pos_ <= req_.share_system_prefix && req_.share_system_prefix < end;
+      const bool share = ckpt_at <= req_.share_system_prefix && req_.share_system_prefix < end;
       s_->take_checkpoint(prompt, pos_, (checkpoint_due_ && due_keep_) || (tail_keep && tail_here), anchor, share,
                           media, ck_kind);
-    } else if (checkpoint_due_ && crossed_cut_ >= 0) {
-      // Pass ended inside a MediaSpan, but its intra-pass snapshot sits at crossed_cut_ (outside any span).
+    } else if (checkpoint_due_ && kept_at >= 0) {
+      // Pass ended inside a MediaSpan, but its intra-pass snapshot sits at the cut it crossed (outside any span).
       s_->take_checkpoint(prompt, pos_, due_keep_, anchor, false, media, ck_kind);
     }
     checkpoint_due_ = false;
-    crossed_cut_ = -1;
+    crossed_ = {};
   }
   if (tail_keep && tail_start_ > 0) s_->touch_checkpoint(prompt, tail_start_, true, false, media);
   const bool sample = last && !req_.prefill_only;
   // Never let the backend's implicit intra-pass snapshot land inside a MediaSpan: walk backward to an aligned
   // position outside all spans, or suppress intra-pass snapshotting so checkpoint_prompt_end() captures `end`.
-  int snap_pos = crossed;
+  int snap_pos = crossed.count == 1 ? int(crossed.at[0]) : -1;  // several are named once the pass has run
   if (align > 1 && api_->prefill_snapshot && snap_pos < 0 && !req_.media_spans.empty()) {
     const int nat = end / align * align;
     if (nat >= pos_ && nat < end && vision::inside_media_span(req_.media_spans, nat)) {
@@ -614,7 +626,7 @@ bool Generation::prefill(bool wait) {
       snap_pos = (b > 0 && b >= pos_ && end - b <= prefill_limits().max_snap_lag) ? b : FLYX_PREFILL_SNAP_NONE;
     }
   }
-  if (align > 1 && api_->prefill_snapshot && api_->prefill_snapshot(s_->seq(), snap_pos) != 0)
+  if ((align > 1 || snap_pos >= 0) && api_->prefill_snapshot && api_->prefill_snapshot(s_->seq(), snap_pos) != 0)
     return fail(std::string("prefill_snapshot: ") + api_->last_error(), true);
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
   flyx_plan* active_pf_plan = use_unified_prefill ? unified_handle : e_->active_prefill_plan(*s_);
@@ -698,7 +710,7 @@ bool Generation::prefill(bool wait) {
         in.rope_delta = end_delta;
       }
       const int eff_snap =
-          (align <= 1 || snap_pos == FLYX_PREFILL_SNAP_NONE)
+          snap_pos == FLYX_PREFILL_SNAP_NONE
               ? -1
               : (snap_pos >= pos_ && snap_pos < end && snap_pos % align == 0)
                     ? snap_pos
@@ -719,13 +731,10 @@ bool Generation::prefill(bool wait) {
   s_->prefilled(pos_, end);
   pos_ = end;
   if (req_.on_prefill) req_.on_prefill(pos_, n_);
-  auto is_dynamic_cut = [&](int at) {
-    return std::find(dynamic_cuts_.begin(), dynamic_cuts_.end(), at) != dynamic_cuts_.end();
-  };
+  crossed_ = crossed;
   if (!last) {
-    checkpoint_due_ = crossed >= 0 || (cut_ < cuts_.size() && cuts_[cut_] == pos_);
-    crossed_cut_ = crossed;
-    const int due_at = crossed >= 0 ? crossed : pos_;
+    const int due_at = align > 1 && crossed.count > 0 ? int(crossed.at[0]) : pos_;
+    checkpoint_due_ = due_at != pos_ || std::binary_search(cuts_.begin(), cuts_.end(), pos_);
     due_keep_ = due_at == keep_;
     due_kind_ = is_dynamic_cut(due_at) ? CkptKind::kDivergence : CkptKind::kMessage;
     return true;
@@ -733,8 +742,9 @@ bool Generation::prefill(bool wait) {
   // The question's checkpoint, kept through the tool calls that follow it, is the one taken at the prompt's end where
   // the last pass crossed the question's end, or where the question ends with the prompt (no generation prompt after
   // it: the next question's prompt differs from this conversation right there).
-  end_keep_ = (crossed >= 0 && crossed == keep_) || keep_ == n_;
-  end_dynamic_ = crossed >= 0 && is_dynamic_cut(crossed);
+  const int end_at = align > 1 && crossed.count > 0 ? int(crossed.at[0]) : n_;
+  end_keep_ = keep_ == end_at || keep_ == n_;
+  end_dynamic_ = is_dynamic_cut(end_at);
   s_->advanced(prompt, n_, media);
   if (tail_start_ >= 0) s_->round_tail(tail_start_, n_);
   if (e_->options().lookup && !e_->lookup_widths().empty() && !req_.prefill_only &&
@@ -828,6 +838,27 @@ bool Generation::deliver(const flyx_round_result& r) {
   return !finish_;
 }
 
+bool Generation::is_dynamic_cut(int at) const {
+  return std::find(dynamic_cuts_.begin(), dynamic_cuts_.end(), at) != dynamic_cuts_.end();
+}
+
+bool Generation::checkpoint_crossed() {
+  const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
+  const plan::PrefillCuts crossed = std::exchange(crossed_, {});
+  for (const int64_t c : crossed.all()) {
+    const int at = static_cast<int>(c);
+    if (crossed.count > 1 && api_->prefill_snapshot(s_->seq(), at) != 0) continue;  // (one was named before the pass)
+    const bool system = at == req_.system_end;
+    if (!s_->take_checkpoint(req_.prompt, pos_, at == keep_, system ? Session::Anchor::System : Session::Anchor::None,
+                             at == req_.share_system_prefix, media,
+                             is_dynamic_cut(at) ? CkptKind::kDivergence
+                             : system           ? CkptKind::kSystem
+                                                : CkptKind::kMessage))
+      return false;
+  }
+  return true;
+}
+
 bool Generation::checkpoint_prompt_end() {
   // A checkpoint at the end of the prompt (nothing in flight now): a retry
   // with an edited reply, or a client that rewrites the reply, starts here. The backend keeps the last multiple of
@@ -835,6 +866,17 @@ bool Generation::checkpoint_prompt_end() {
   // A follow-up can reuse a long decoded tail. Its end-of-prefill checkpoint can now own those staged
   // KV pages and a restorable recurrent state. Short continuations keep their usual cheap checkpoint.
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
+  // The cuts' states first, then the prompt end's below, with its pre-head vector (backend_abi.h: checkpoint).
+  if (e_->prefill_align() == 1 && !checkpoint_crossed()) return false;
+  crossed_ = {};
+  // What the template opens every conversation with, for the next one (Session::share_system_checkpoint): the state a
+  // round's rows short of its end, so that whatever follows it runs in a pass longer than a round's rows, as a fresh
+  // prefill's does (numerics.md: K).  The passes ran on past it, so only where the backend still holds it, and none of
+  // them took one at its start.
+  const int preamble = req_.system_end - FLYX_MAX_ROWS, reused = result_.usage.reused_tokens;
+  if (preamble > reused && s_->system_checkpoint() <= reused && e_->prefill_align() == 1 && api_->prefill_snapshot &&
+      api_->prefill_snapshot(s_->seq(), preamble) == 0)
+    s_->take_checkpoint(req_.prompt, n_, false, Session::Anchor::System, false, media, CkptKind::kSystem);
   // The last pass computed as a round: its start is the prompt's restore point (prefill()).  The checkpoint at the
   // end, its pre-head vector for the same prompt again (Session::round_tail), only where the backend replays a head;
   // one that fails fails as any other.
@@ -882,6 +924,10 @@ bool Generation::finish_prefill() {
   }
   s_->record(r, -2);
   if (rejected(r, false) >= 0) return fail("the first token does not fit the reply's grammar", true);
+  // The first token goes out before the decode home and the checkpoint: nothing is in flight until the rounds below, so
+  // both find the same state after it, and their copies (the weights the prefill displaced; a slot's first use pins its
+  // host memory, ~30 ms on the 27B) stay off the time to the first token.
+  const bool more = deliver(r);
   {
     std::string dec_err;
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
@@ -891,10 +937,6 @@ bool Generation::finish_prefill() {
     if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
-  // The first token goes out before the checkpoint: nothing is in flight until the rounds below, so the checkpoint
-  // takes the same state after it, and its copies (and a slot's first use: pinning its host memory, ~30 ms on the
-  // 27B) stay off the time to the first token.
-  const bool more = deliver(r);
   checkpoint_prompt_end();
   decoding_ms_ = os::now_ms();
 
@@ -1286,6 +1328,10 @@ bool Generation::finish_up() {
   if (unified_active_ && result_.usage.rounds > 0) {
     e_->ingest_router_hits(/*is_decode=*/true);
   }
+  if (unified_active_) {
+    std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
+    unified_loop_.reply_ended();
+  }
   e_->observe_first_request(s_->snapshot_store_reserved());
   s_->publish(req_.prompt, reply_.tokens(), reply_.published(), result_.stop_token,
               req_.media_spans.empty() ? nullptr : &req_.media_spans,
@@ -1507,7 +1553,7 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   }
 }
 
-plan::PrefillPassInputs Generation::unified_prefill_inputs(int align) const {
+plan::PrefillPassInputs Generation::prefill_pass_inputs(int align) const {
   plan::PrefillPassInputs in;
   in.begin = pos_;
   in.end = n_;
@@ -1518,6 +1564,9 @@ plan::PrefillPassInputs Generation::unified_prefill_inputs(int align) const {
   in.explicit_chunk = raw_explicit > 0 ? std::max(in.align, raw_explicit / in.align * in.align) : 0;
   in.base_chunk = e_->prefill_base();
   in.prefill_snapshot = api_->prefill_snapshot != nullptr;
+  // K/V by position alone: a state behind the pass's end is still there after it, unless the decode positions of the
+  // prompt moved off its tokens' (prefill_snapshot names one with the offset at the pass's end).
+  in.keeps_any = in.prefill_snapshot && in.align == 1 && req_.rope_delta == 0;
   in.fresh_cut = fresh_.cut;
   in.fresh_last = fresh_.last;
   for (size_t i = cut_; i < cuts_.size(); ++i) {
@@ -1556,11 +1605,12 @@ exec::PreparedStep Generation::plan_remaining_prefill(int align, exec::PrefillPr
     return plan::PrefillPassLimits{lim.max_rows, lim.max_snap_lag};
   };
   plan::WorkBatch work = unified_work_batch(std::max(1, n_ - pos_), pos_, false);
-  work.prefill_passes = unified_prefill_inputs(align);
+  work.prefill_passes = prefill_pass_inputs(align);
   return unified_loop_.prepare_step(work, read_limits, preview);
 }
 
-bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out) {
+bool Generation::unified_prepare_prefill_pass(int align, int* end_out, plan::PrefillCuts* crossed_out,
+                                              flyx_plan** handle_out) {
   const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
   auto live_epoch = [alloc] { return alloc ? alloc->epoch() : uint64_t(0); };
   plan::PrefillPassSchedule& sched = unified_prefill_schedule_;
@@ -1669,7 +1719,7 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
   }
 
   *end_out = int(pass.end());
-  *crossed_out = int(pass.crossed);
+  *crossed_out = pass.crossed;
   *handle_out = unified_prefill_handle_;
   return true;
 }

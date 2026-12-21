@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -63,6 +64,34 @@ int load(flyx_seq* seq, const flyx_host_pieces* src, uint64_t bytes, int32_t) {
 }
 
 int host_allocations = 0, host_frees = 0;
+
+// Conversations at rest leave where the request beside them gains more than their way out and back costs.
+void conversations_at_rest_priced() {
+  using flyx::conversations_to_park;
+  // Three of them; each layer whose room comes free takes 10 ms off each of the request's rounds, and the prompt rows
+  // it shares with the one whose session it takes over take `shared` ms.
+  int asked = 0;
+  auto saved = [&asked](int rounds, std::vector<double> layers, double shared = 0.0) {
+    return [&asked, rounds, layers, shared](size_t gone) -> std::optional<double> {
+      return ++asked, rounds * 10.0 * layers[gone] + shared;
+    };
+  };
+  const std::vector<double> small{50.0, 50.0, 50.0};
+  check(conversations_to_park(small, saved(64, {0, 1, 2, 3})) == 3, "each frees a layer: all of them leave");
+  check(conversations_to_park(small, saved(64, {0, 1, 1, 1})) == 1, "one frees all there is: one leaves");
+  check(conversations_to_park(small, saved(64, {0, 0, 1, 1})) == 2, "a layer takes the room of two");
+  check(conversations_to_park(small, saved(4, {0, 1, 1, 1})) == 0, "a short reply does not pay for one");
+  check(conversations_to_park(small, saved(4, {0, 1, 1, 1}, 20.0)) == 1,
+        "a short reply that also shares prompt rows with one pays for that one");
+  check(conversations_to_park({50.0, 2000.0, 50.0}, saved(64, {0, 1, 2, 3})) == 1,
+        "a long history costs more than the layer in its place");
+  asked = 0;
+  check(conversations_to_park(small, saved(64, {0, 0, 0, 0})) == 0 && asked == 1,
+        "no layer comes back with all of them gone: told by one forecast");
+  check(conversations_to_park(small, [](size_t) { return std::optional<double>(); }) == 0 &&
+            conversations_to_park({}, saved(64, {0})) == 0,
+        "no forecast, or none at rest: none leaves");
+}
 
 // A checkpoint's snapshot is kept at the floor (one default prompt pass) on any device, and below it only where the
 // device measured its rates and the copy out and back costs less than recomputing the tokens.
@@ -168,10 +197,13 @@ int main() {
               store.load(&api, &restored, *incoming, 0, &why) == source.pos && restored.rows == prefix,
           "a protected checkpoint alone can spill and restore when the host lease needs its last piece");
   }
+  // More pieces than are ever in flight, so that a capture this long waits for its first writes.
+  const int long_end = int(flyx::SnapshotStore::kBounce + 2) * 4096 / int(sizeof(int32_t));
   auto failed_write = [&](int end, bool unlinkable) {
     flyx::SnapshotStore store(0, 4096);
     std::string why;
-    if (!store.set_disk(flyx::os::from_path(dir), 30000, &why)) return check(false, "a disk tier for the failed write");
+    if (!store.set_disk(flyx::os::from_path(dir), source.rows.size() * sizeof(int32_t), &why))
+      return check(false, "a disk tier for the failed write");
     uint64_t tip = 0;
     auto put = [&](int pos) {
       source.pos = pos;
@@ -199,8 +231,11 @@ int main() {
     check(!put(600) && !put(650) && sizes == source.sizes && captures == source.captures,
           "later requests skip sizing and device capture after the write failure");
   };
-  for (int end : {500, 6600})
+  const std::vector<int32_t> rows = source.rows;
+  for (int i = int(rows.size()); i < long_end + 400; ++i) source.rows.push_back(i * 19 % 997);
+  for (int end : {500, long_end})
     for (bool unlinkable : {true, false}) failed_write(end, unlinkable);
+  source.rows = rows;
   {
     // Old processes leave flat directories of numbered snapshot files. Other files in the cache root belong to
     // the user, even if their names resemble a snapshot directory.
@@ -284,6 +319,21 @@ int main() {
     bool on_disk = true;
     check(store.put(&api, &source, 0, prefix, &why, {.on_disk = &on_disk}) && !on_disk && store.reserved() == 2 * 4096,
           "a larger cache budget can again retain new checkpoints in RAM");
+  }
+  {
+    // Pieces got ahead of the snapshots that go to them: a short conversation's two take four, within the budget.
+    flyx::SnapshotStore store(5 * 4096, 4096), small(4096, 4096), none(0, 4096);
+    int got = 0;
+    while (store.make_ready(&api, 4)) ++got;
+    check(got == 4 && store.reserved() == 4 * 4096, "four pieces are got ready");
+    std::string why;
+    source.pos = 500;
+    const std::vector<int32_t> prefix(source.rows.begin(), source.rows.begin() + source.pos);
+    check(store.put(&api, &source, 0, prefix, &why) && store.reserved() == 4 * 4096, "a snapshot takes one: " + why);
+    check(store.make_ready(&api, 4) && !store.make_ready(&api, 4) && store.reserved() == 5 * 4096,
+          "the one taken is got again, the budget's room allowing");
+    check(small.make_ready(&api, 4) && !small.make_ready(&api, 4) && !none.make_ready(&api, 4) && none.reserved() == 0,
+          "never past the budget");
   }
   {
     flyx::SnapshotStore store(8192, 4096);
@@ -570,5 +620,6 @@ int main() {
   }
   fs::remove(dir);
   snapshot_worth_crossover();
+  conversations_at_rest_priced();
   return flyx::test::finish("snapshot_store_test");
 }

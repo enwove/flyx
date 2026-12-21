@@ -10,6 +10,7 @@
 #include "core/exec/fused_batch_launch.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
+#include "core/session/snapshot_worth.h"
 
 namespace flyx {
 namespace {
@@ -238,6 +239,8 @@ bool Scheduler::load(std::string* err) {
   unreserved_.clear();
   publish_model();  // the load's plan (its full-context sessions), before the reserved session's lease
   reserve_session();
+  next_due_ = true;
+  next_fits_.reset();
   if (opt_.verbose || thread_.joinable())
     log::info("flyx: model loaded in %.2f s", (os::now_ms() - t0) / 1000);
   return true;
@@ -289,10 +292,7 @@ bool gpu_part_of(const Engine& engine, const plan::SessionPlan& like, uint64_t r
 // session reserved, said plainly (a log line, ModelInfo::unreserved: the server's load lines and /v1/load notes), and
 // the first request makes its own, which tries again then.
 void Scheduler::reserve_session() {
-  GenerateRequest unbounded;
-  unbounded.prompt = {0};
-  const plan::SessionPlan wanted = max_sessions_ == 1 ? engine_->full_session()
-                                                      : engine_->plan_for_capacity(request_capacity(*engine_, unbounded));
+  const plan::SessionPlan wanted = unbounded_session();
   const bool on_gpu = wanted.size.device_positions >= wanted.layout.max_ctx &&
                       std::min(wanted.layout.copy_host, wanted.size.copies) == 0;
   const double t0 = os::now_ms();
@@ -322,6 +322,52 @@ void Scheduler::reserve_session() {
               gb(wanted.size.device).c_str(), gb(wanted.size.host).c_str());
   }
   publish_memory(session_slots(*prefix_cache_));
+}
+
+plan::SessionPlan Scheduler::unbounded_session() const {
+  if (max_sessions_ == 1) return engine_->full_session();
+  GenerateRequest unbounded;
+  unbounded.prompt = {0};
+  return engine_->plan_for_capacity(request_capacity(*engine_, unbounded));
+}
+
+std::vector<Engine::KvForecast> Scheduler::running_forecasts() const {
+  std::vector<Engine::KvForecast> out;
+  for (const auto& task : running_) {
+    out.push_back(task->growth);
+    out.back().session_id = task->session->plan_session_id();
+  }
+  return out;
+}
+
+// What a new conversation takes besides its prompt's rows: page-locked memory for the snapshots of the one whose
+// slot it gets (SnapshotStore::make_ready), or, where a slot is free, a session of its own with the device pages and
+// checkpoints' memory of a short prompt and its decode rounds recorded (PrefixCache::reserve, Session::commit).  The
+// session only where it takes nothing from anyone: memory no session and no parked conversation gives up for it, its
+// K/V in pages that come with its tokens, and every layer's weights on the device beside it (elsewhere make_way
+// weighs its room against theirs, for the request that wants it).
+bool Scheduler::prepare_next() {
+  constexpr int kPromptPositions = 256;  // a question behind a chat template's opening
+  constexpr int kPromptCheckpoints = 3;  // what the template opens with, the last message's end and the prompt's
+  if (!next_due_) return false;
+  Session* const reserved = prefix_cache_->reserved();
+  if (!next_fits_) {
+    const bool made = reserved != nullptr;
+    const plan::SessionPlan plan = unbounded_session();
+    Engine::KvForecast next;
+    next_fits_ = engine_->api()->kv_pool_usage && (made || prefix_cache_->has_room(plan)) &&
+                 engine_->fits_shared_kv(kPromptPositions, reserved, running_forecasts(), &next, &plan, {{}, !made}) &&
+                 next.holds_layers && next.pages.ram_bytes == 0;
+    std::string err;
+    if (*next_fits_ && !made) {
+      next_fits_ = prefix_cache_->reserve(plan, &err) != nullptr;
+      publish_memory(session_slots(*prefix_cache_));
+    }
+    return true;
+  }
+  if (store_.make_ready(engine_->api(), *next_fits_ ? SnapshotStore::kReady : SnapshotStore::kReadyToPark)) return true;
+  next_due_ = *next_fits_ && reserved && reserved->commit(kPromptPositions, kPromptCheckpoints);
+  return next_due_;
 }
 
 void Scheduler::publish_model() {
@@ -577,6 +623,12 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
 void Scheduler::loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
+    if (running_.empty() && next_due_ && queue_.empty() && !stop_) {
+      lock.unlock();
+      prepare_next();
+      lock.lock();
+      continue;
+    }
     if (running_.empty()) {
       // Nothing runs: wait for the queue or the sessions to change (admit_due_: a job added or cancelled, a session
       // freed), else a second for the queue's time limits.  Woken by a queue that only held a job waiting, the thread
@@ -755,6 +807,35 @@ void Scheduler::forward(Job& job, std::vector<OutputEvent> events) {
   }
 }
 
+void Scheduler::make_way(const GenerateRequest& gen, int end, const Session* history,
+                         const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
+                         Engine::KvForecast* growth, PrefixCache::Choice* choice) {
+  if (growth->holds_layers) return;  // the weights lack no room
+  std::vector<uint64_t> ids;
+  std::vector<double> round_trip_ms;
+  for (const Session* s : prefix_cache_->at_rest(history)) {
+    const auto ms = s->round_trip_ms(store_.keeps(), growth->prompt_row_ms);
+    if (!ms) break;
+    ids.push_back(s->plan_session_id());
+    round_trip_ms.push_back(*ms);
+  }
+  const Session* const runs_in = history ? history : prefix_cache_->reserved();
+  const int rounds = std::min(end - int(gen.prompt.size()), plan::DecodeLayoutAmortization{}.idle_state_rounds);
+  const SnapshotStore::Entry* const kept = store_.find(gen.prompt, gen.prompt.size() - 1, 0, &gen.media_spans);
+  const int stored = kept ? int(kept->prefix.size()) : 0;
+  std::vector<Engine::KvForecast> without(ids.size() + 1);
+  const size_t n = conversations_to_park(round_trip_ms, [&](size_t gone) -> std::optional<double> {
+    const SessionChange change{{ids.begin(), ids.begin() + gone}, prefix_cache_->makes_one(history, gone)};
+    if (!engine_->fits_shared_kv(end, runs_in, active, &without[gone], &plan, change)) return std::nullopt;
+    const Session* const place = prefix_cache_->taken_over(gone, history, plan.layout.max_ctx, *choice);
+    const int shared = place ? std::max(0, place->resumes_at(gen.prompt, gen.media_spans) - stored) : 0;
+    return rounds * (growth->round_ms - without[gone].round_ms) + shared * growth->prompt_row_ms;
+  });
+  if (!n) return;
+  *growth = without[n];
+  prefix_cache_->make_way(n, history, plan.layout.max_ctx, choice);
+}
+
 Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out) {
   const Request& in = job->in_;
   auto r = std::make_unique<Running>();
@@ -806,16 +887,13 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     plan = max_sessions_ == 1 ? engine_->full_session() : engine_->plan_for_capacity(needed);
   }
   if (max_sessions_ > 1 && engine_->api()->kv_pool_usage) {
-    std::vector<Engine::KvForecast> active;
-    for (const auto& task : running_) {
-      auto forecast = task->growth;
-      forecast.session_id = task->session->plan_session_id();
-      active.push_back(forecast);
-    }
+    const std::vector<Engine::KvForecast> active = running_forecasts();
     // The sequence capacity includes promotion tiers and guard rows. Only the
     // logical end drives page demand. The planner adds its verification guard once.
     const int end = request_kv_end(*engine_, gen);
-    while (!engine_->fits_shared_kv(end, history, active, &r->growth, &plan)) {
+    // A new conversation takes the session made ahead, whose pages are its own then.
+    while (!engine_->fits_shared_kv(end, history ? history : prefix_cache_->reserved(), active, &r->growth, &plan,
+                                    {{}, prefix_cache_->makes_one(history)})) {
       if (prefix_cache_->release_idle_prefix(history)) continue;
       // Admission holds no pages. Existing requests can finish and wake the queue; admit()
       // refuses immediately when nobody can free space.
@@ -823,6 +901,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
       job->waits_for_ = "shared KV pages for the requested context";
       return Start::kPressure;
     }
+    make_way(gen, end, history, active, plan, &r->growth, &choice);
   }
   Session* s = prefix_cache_->acquire(plan, gen.prompt, gen.media_spans, &choice, &err);
   if (!s) {
@@ -848,6 +927,8 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     ev.unavailable = choice.refused_memory;
     return failed(*r, std::move(ev)), Start::kOver;
   }
+  next_due_ |= !history;
+  next_fits_.reset();  // the running requests changed
   r->session = s;
   r->assignment = choice.assignment;
   r->rec.session = choice.id;
@@ -893,12 +974,34 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
   return Start::kRunning;
 }
 
+// Beside the rounds in flight, once every reply has begun: what waits for its first token, or for its next round to be
+// launched, waits for nothing else.  A step of prepare_next, and more while one as long ends before the next round
+// does, by the time since the last ones went out.
+void Scheduler::prepare_beside_rounds() {
+  const double begun = os::now_ms(), round_ms = begun - std::exchange(rounds_at_, begun);
+  if (!std::all_of(running_.begin(), running_.end(), [](const auto& r) {
+        return r->gen->in_rounds() && r->gen->in_flight() > 0 && r->job->ttft_ms_ >= 0;
+      }))
+    return;
+  for (double at = begun, step_ms = 0; at + step_ms - begun < round_ms && prepare_next();) {
+    for (const auto& r : running_) r->gen->untime_round();
+    if (std::any_of(running_.begin(), running_.end(), [](const auto& r) { return r->gen->device_ready(); })) return;
+    step_ms = os::now_ms() - at;
+    at += step_ms;
+  }
+}
+
 void Scheduler::advance_all() {
   if (running_.size() == 1) {  // alone: wait for the device, as a request always did
+    Generation& gen = *running_.front()->gen;
     turn_.forget_read();
-    running_.front()->gen->set_batched(false);
-    running_.front()->gen->set_alone(true);
-    running_.front()->gen->advance(true);
+    gen.set_batched(false);
+    gen.set_alone(true);
+    if (next_due_ && gen.in_rounds()) {
+      gen.advance(false);  // the round due now goes out first
+      prepare_beside_rounds();
+    }
+    gen.advance(true);
     return;
   }
   // Several: the rounds they would launch now go out together, the weights read once for all of them;
@@ -911,6 +1014,7 @@ void Scheduler::advance_all() {
     if (r->gen->advance(false) != Generation::Progress::kBusy) worked = true;
     if (r->gen->in_flight() < in_flight) turn_.read(os::now_ms());
   }
+  if (next_due_) prepare_beside_rounds();
   // The device is working for every one of them: look again shortly.
   if (!worked) {
     const double now = os::now_ms();

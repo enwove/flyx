@@ -284,7 +284,8 @@ inline std::string pass_plan(const flyx_res_pass_plan* p) {
     << " stage0=" << pieces(p->stage_before_first, p->n_stage_before_first)
     << " resident=" << slots(p->resident, p->n_resident) << " clobbers=" << p->n_clobbers
     << " spans=" << pieces(p->resident_spans, p->n_resident_spans) << " cold_splits=" << p->n_cold_splits
-    << " arena=" << p->stream_arena_bytes << "/" << p->stream_arena_align << " carried=" << p->carried_prefill_bytes
+    << " arena=" << p->stream_arena_offset << "+" << p->stream_arena_bytes << "/" << p->stream_arena_align
+    << " carried=" << p->carried_prefill_bytes
     << " ws=" << p->max_workspace_bytes << " held=" << p->held_peak_bytes << " pinned=" << p->pinned_peak_bytes
     << " pageable=" << p->pageable_peak_bytes << " ring=" << p->stage_ring_bytes
     << " out=" << (p->out_vmm_cost ? 1 : 0) << (p->out_active_classes_mask ? 1 : 0)
@@ -692,6 +693,17 @@ inline int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p) {
   push("seq_stops_on_device", a + rc(r));
   return r;
 }
+inline int seq_commit(flyx_seq* s, int32_t positions, int32_t checkpoints) {
+  const std::string a =
+      handle("seq", s) + " positions=" + std::to_string(positions) + " checkpoints=" + std::to_string(checkpoints);
+  const int r = real().seq_commit(s, positions, checkpoints);
+  push("seq_commit", a + rc(r));
+  return r;
+}
+inline void checkpoint_drop(flyx_seq* s, int32_t slot) {
+  push("checkpoint_drop", handle("seq", s) + " slot=" + std::to_string(slot));
+  real().checkpoint_drop(s, slot);
+}
 inline void prefetch_inputs(const flyx_bmodel* m, const flyx_prefetch_req* req) {
   std::string a = handle("bm", m);
   if (req)
@@ -776,6 +788,8 @@ class AbiRecorder {
     FLYX_ABI_RECORD(kv_pool_usage);
     FLYX_ABI_RECORD(seq_stops_on_device);
     FLYX_ABI_RECORD(prefetch_inputs);
+    FLYX_ABI_RECORD(seq_commit);
+    FLYX_ABI_RECORD(checkpoint_drop);
 #undef FLYX_ABI_RECORD
   }
   ~AbiRecorder() {

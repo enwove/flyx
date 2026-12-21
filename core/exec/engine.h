@@ -308,6 +308,13 @@ CommittedRoom committed_session_room(plan::SessionRoomInputs in, const Committed
 
 }  // namespace exec
 
+// What admission changes in the sessions there are: those at rest forecast as gone (their ids), with the pages and
+// arenas they hold now, and whether the request gets a session made for it.
+struct SessionChange {
+  std::vector<uint64_t> leaving;
+  bool made = false;
+};
+
 class Engine {
  public:
   ~Engine();
@@ -630,9 +637,14 @@ class Engine {
     uint64_t session_id = 0;
     plan::PrefillBudgets pages{};
     uint64_t demand_device = 0;  // linear buffers outside the manifest
+    // The layout an incoming request was admitted with: a decode round of one row on it, what each further row of a
+    // prompt pass takes (0: not priced), and whether every layer's weights stay on the device beside the sessions.
+    double round_ms = 0.0;
+    double prompt_row_ms = 0.0;
+    bool holds_layers = true;
   };
   bool fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running, KvForecast* incoming,
-                      const plan::SessionPlan* requested = nullptr);
+                      const plan::SessionPlan* requested = nullptr, const SessionChange& change = {});
   plan::SessionPlan plan_for_capacity(int capacity) const;
   // A session of `layout` with its bill (seq_size): another placement of the same caches for Session::relayout,
   // whose snapshots load across placements only.  So `layout` keeps the loaded sessions' method, its argument and
@@ -718,7 +730,8 @@ class Engine {
   bool check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                            KvForecast* incoming, const plan::SessionPlan* requested,
                            plan::CtxLimit* limit_out = nullptr,
-                           std::string* why_out = nullptr, bool* fatal_out = nullptr);
+                           std::string* why_out = nullptr, bool* fatal_out = nullptr,
+                           const SessionChange& change = {});
   bool reconcile_post_publish_context(int initial_copy_host, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (zero target weight I/O, zero LayerRing/MappedExperts),

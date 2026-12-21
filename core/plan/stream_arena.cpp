@@ -1440,6 +1440,17 @@ StreamArenaSize measure_stream_arena(const ResourceManifest& m, const WalkPlan& 
   return {p.valid, p.arena_bytes, p.peak_streamed_bytes, p.peak_transient_bytes};
 }
 
+void StreamArenaPlan::move_to(uint64_t offset) {
+  const uint64_t by = offset - pool_offset;  // modulo 2^64: a move down too
+  for (StreamLifetime& lt : lifetimes) lt.arena_offset += by;
+  for (uint64_t& ws : step_workspace_offsets)
+    if (ws != ~0ull) ws += by;
+  for (CoalescedCopy& c : pull_before_first_copies) c.arena_offset += by;
+  for (std::vector<CoalescedCopy>& copies : step_pull_copies)
+    for (CoalescedCopy& c : copies) c.arena_offset += by;
+  pool_offset = offset;
+}
+
 bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk,
                            const StreamArenaPlan& plan, std::string* err) {
   auto fail = [&](const std::string& msg) {

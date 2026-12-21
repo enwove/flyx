@@ -741,7 +741,8 @@ size_t UnifiedPlanner::WideCacheKeyHash::operator()(const WideCacheKey& k) const
   h = fnv1a_mix(h, uint64_t(k.kv_format));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
   const PassSplitKey& ps = k.passes;
-  h = fnv1a_mix(h, uint64_t(ps.present) | (uint64_t(ps.prefill_snapshot) << 1) | (uint64_t(ps.limits_frozen) << 2));
+  h = fnv1a_mix(h, uint64_t(ps.present) | (uint64_t(ps.prefill_snapshot) << 1) | (uint64_t(ps.limits_frozen) << 2) |
+                       (uint64_t(ps.keeps_any) << 3));
   if (ps.present) {
     h = fnv1a_mix(h, uint64_t(ps.begin));
     h = fnv1a_mix(h, uint64_t(ps.end));
@@ -797,6 +798,17 @@ bool holds_every_weight(const UnifiedPlan& plan) {
   return std::all_of(plan.layers.begin(), plan.layers.end(), [](const LayerResidency2D& l) {
     return l.dense_on_device && l.resident_experts >= l.total_experts;
   });
+}
+
+bool holds_every_layer(const UnifiedPlan& plan) {
+  if (!plan.ok || !plan.manifest) return false;
+  for (const ResourceObject& o : plan.manifest->objects) {
+    if (o.bytes == 0 || !(o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group ||
+                          o.kind == ObjectKind::head_weights))
+      continue;
+    if (size_t(o.id) >= plan.walk_plan.keep.size() || plan.walk_plan.keep[size_t(o.id)] != Keep::resident) return false;
+  }
+  return true;
 }
 
 bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout) {
@@ -3139,6 +3151,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     ps.explicit_chunk = in.explicit_chunk;
     ps.base_chunk = in.base_chunk;
     ps.prefill_snapshot = in.prefill_snapshot;
+    ps.keeps_any = in.keeps_any;
     ps.fresh_cut = in.fresh_cut;
     ps.fresh_last = in.fresh_last;
     ps.cut_count = in.cut_count;  // past kMaxCuts: refused by the split, kept as it is so it keys apart
@@ -3353,10 +3366,11 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       for (const ResourceObject& o : sm.objects)
         if (is_weight_kind(o.kind)) stay_by_key.emplace(object_key_of(o), size_t(o.id));
       home_to_stay.assign(home_m->objects.size(), SIZE_MAX);
-      for (const PoolSlotLayout& s : home_pool.slots)
-        if (const auto it = stay_by_key.find(object_key_of(home_m->objects[size_t(s.object_id)]));
-            it != stay_by_key.end())
-          home_to_stay[size_t(s.object_id)] = it->second;
+      for (PoolSlotLayout& s : home_pool.slots) {
+        const auto it = stay_by_key.find(object_key_of(home_m->objects[size_t(s.object_id)]));
+        if (it != stay_by_key.end()) home_to_stay[size_t(s.object_id)] = it->second;
+        else s.object_id = -1;  // only the decode reads it (a drafter's)
+      }
     }
     // The pass's pool may end as high as its arena and packed weights, the walk's charge, plus what the device budget
     // leaves past the walk's need, each on the VMM page.
@@ -3375,10 +3389,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     const auto arena_moves_home = [&] {
       if (!home_pool.valid || home_pool.slots.empty() || !swr.valid || swr.stream_arena_bytes == 0) return false;
       std::vector<uint8_t> kept(home_to_stay.size(), 0);
-      for (const PoolSlotLayout& s : home_pool.slots) {
-        const size_t sid = home_to_stay[size_t(s.object_id)];
-        kept[size_t(s.object_id)] = sid != SIZE_MAX && swp.keep[sid] == Keep::resident;
-      }
+      for (const PoolSlotLayout& s : home_pool.slots)
+        if (s.object_id >= 0) kept[size_t(s.object_id)] = swp.keep[home_to_stay[size_t(s.object_id)]] == Keep::resident;
       return !prefill_arena_keeps_slots(home_pool, kept, swr.stream_arena_bytes, pool_ceiling());
     };
 

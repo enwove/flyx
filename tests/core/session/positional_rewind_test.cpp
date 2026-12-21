@@ -1,0 +1,359 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// What a prompt reuses, and the passes it runs, on a backend whose state is K/V by position alone (prefill_align 1
+// with prefill_snapshot: CUDA's of a model without recurrent state):
+// 1. A message boundary inside a pass takes no pass of its own; its checkpoint and the prompt end's both exist.
+// 2. A prompt goes back to where it parts from the session's, however long the reply since, in passes longer than a
+//    round's rows, and gives a fresh session's tokens.
+// 3. Where the K/V there is gone (a sliding window's ring), the checkpoints serve it.
+// 4. No prompt longer than a round's rows ends in a pass of a round's rows or fewer.
+// 5. Where the session keeps no state inside a pass (max_snap_lag 0), a boundary ends its pass.
+// 6. A conversation given up takes a snapshot for its last message boundary and one for its prompt's end, so that both
+//    a next message and the same prompt again go on from it.
+// 7. What the template opens every conversation with is kept, and a new session starts from it.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/exec/engine.h"
+#include "core/exec/generation.h"
+#include "core/os/os.h"
+#include "core/session/session.h"
+#include "core/session/store.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using flyx::test::check;
+
+extern "C" void flyx_test_delegate(const flyx_backend_api*);
+
+namespace {
+
+using Passes = std::vector<std::pair<int, int>>;  // first row, rows
+
+// cpu_ref as such a backend.  A state kept inside a pass is the checkpoint at the pass's end with the position it
+// stands for: restored, the sequence goes back to it (cpu_ref's caches hold every position).
+struct Positional {
+  const flyx_backend_api* cpu = nullptr;
+  int32_t lag = INT32_MAX;  // seq_limits' max_snap_lag
+  int32_t floor = 0;        // the first position a rewind finds (a ring gone round: those before it overwritten)
+  int32_t pos = 0, want = -1, snap = -1;
+  int32_t slot_at[FLYX_CHECKPOINTS]{};
+  std::map<const void*, int32_t> saved;  // the position of a snapshot in host memory, by its first byte
+  Passes passes;
+} g;
+
+void ran(int32_t n) {
+  g.passes.emplace_back(g.pos, n);
+  g.snap = g.want >= g.pos && g.want < g.pos + n ? g.want : -1;
+  g.want = -1;
+  g.pos += n;
+}
+int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
+  g.pos = 0;
+  g.want = g.snap = -1;
+  return g.cpu->seq_new_in(m, layout, out);
+}
+int prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* gp) {
+  const int rc = g.cpu->prefill(p, s, t, n, gp);
+  if (rc == 0) ran(n);
+  return rc;
+}
+int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* gp) {
+  const int rc = g.cpu->prefill_ex(p, s, in, gp);
+  if (rc == 0) ran(in->n);
+  return rc;
+}
+int prefill_snapshot(flyx_seq*, int32_t pos) {
+  if (pos >= 0 && pos < g.pos) {
+    if (pos < g.floor) return 1;
+    g.snap = pos;
+  } else {
+    g.want = pos;
+  }
+  return 0;
+}
+int seq_limits(flyx_seq*, int32_t, flyx_seq_limits* out) {
+  *out = {INT32_MAX, g.lag, 0};
+  return 0;
+}
+int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* gp) {
+  g.snap = -1;
+  return g.cpu->launch(p, s, gp);
+}
+int read(flyx_seq* s, flyx_round_result* r) {
+  const int rc = g.cpu->read(s, r);
+  if (rc == 0) g.pos = r->position;
+  return rc;
+}
+int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
+  const bool held = pos == 0 || pos >= g.floor;
+  const int rc = g.cpu->rewind(s, held ? pos : 0, anchor);
+  g.snap = -1;
+  g.pos = held && rc == 1 ? pos : 0;
+  return held ? rc : 0;
+}
+int checkpoint(flyx_seq* s, int32_t c) {
+  const int rc = g.cpu->checkpoint(s, c);
+  if (rc < 0) return rc;
+  g.slot_at[c] = g.snap >= 0 ? g.snap : rc;
+  g.snap = -1;
+  return g.slot_at[c];
+}
+int restore(flyx_seq* s, int32_t c, int32_t anchor) {
+  const int rc = g.cpu->restore(s, c, anchor);
+  if (rc < 0) return rc;
+  if (g.slot_at[c] < rc && g.cpu->rewind(s, g.slot_at[c], anchor) != 1) return -1;
+  return g.pos = g.slot_at[c];
+}
+int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes) {
+  const int rc = g.cpu->snapshot_save(s, c, begin, dst, bytes);
+  return rc < 0 ? rc : g.saved[dst->pieces[0]] = g.slot_at[c];
+}
+int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
+  const int rc = g.cpu->snapshot_load(s, src, bytes, anchor);
+  if (rc < 0) return rc;
+  const int32_t at = g.saved.at(src->pieces[0]);
+  if (at < rc && g.cpu->rewind(s, at, anchor) != 1) return -1;
+  return g.pos = at;
+}
+
+struct Run {
+  std::vector<int32_t> tokens;
+  GenerateResult result;
+  Passes passes;
+};
+
+Run run(Session& s, const std::vector<int32_t>& prompt, int max_new, std::vector<int32_t> boundaries, int keep = -1,
+        int system_end = 0) {
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.max_new_tokens = max_new;
+  rq.ignore_eos = true;
+  rq.checkpoints = std::move(boundaries);
+  rq.keep_checkpoint = keep;
+  rq.system_end = system_end;
+  Run r;
+  std::string err;
+  g.passes.clear();
+  const int rc = generate(s, rq,
+                          [&](std::string_view, const int32_t* t, int n) {
+                            r.tokens.insert(r.tokens.end(), t, t + n);
+                            return true;
+                          },
+                          &r.result, &err);
+  check(rc == 0, "generate: " + err);
+  r.passes = g.passes;
+  return r;
+}
+
+std::string said(const Run& r) {
+  std::string out = "reused " + std::to_string(r.result.usage.reused_tokens) + " (" + r.result.reuse + "), passes";
+  for (const auto& [pos, rows] : r.passes) out += " " + std::to_string(pos) + "+" + std::to_string(rows);
+  return out;
+}
+
+std::vector<int> positions(const Session& s) {
+  std::vector<int> out;
+  for (const auto& [pos, kind] : s.checkpoints()) out.push_back(pos);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+// A prompt of n tokens: the first `shared` of any other, then its own.
+std::vector<int32_t> prompt_of(int n, int shared, int seed, int vocab) {
+  std::vector<int32_t> p;
+  for (int i = 0; i < n; ++i) p.push_back(1 + (i < shared ? i * 7 + 3 : i * 11 + seed * 13 + 5) % (vocab - 1));
+  return p;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  flyx::test::print_passes = true;
+  if (argc != 2) {
+    std::fprintf(stderr, "usage: positional_rewind_test TINY_QWEN3.flyx\n");
+    return 2;
+  }
+  EngineOptions probe;
+  probe.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(probe, &lib, &g.cpu, &device, &err)) {
+    std::fprintf(stderr, "%s\n", err.c_str());
+    return 1;
+  }
+  auto api = *g.cpu;
+  api.seq_new_in = seq_new_in;
+  api.prefill = prefill;
+  api.prefill_ex = g.cpu->prefill_ex ? prefill_ex : nullptr;
+  api.prefill_snapshot = prefill_snapshot;
+  api.seq_limits = seq_limits;
+  api.launch = launch;
+  api.launch_batch = nullptr;
+  api.read = read;
+  api.rewind = rewind;
+  api.checkpoint = checkpoint;
+  api.restore = restore;
+  api.snapshot_save = snapshot_save;
+  api.snapshot_load = snapshot_load;
+  flyx_test_delegate(&api);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 1024;
+  eo.prefill_chunk = 64;
+  eo.speculative = false;
+  eo.lookup = false;
+  Engine engine;
+  if (!engine.load(argv[1], eo, &err)) {
+    std::fprintf(stderr, "%s\n", err.c_str());
+    return 1;
+  }
+  const int vocab = engine.model().desc().vocab;
+  check(engine.prefill_align() == 1 && engine.prefill_chunk() == 64, "alignment 1, passes of 64 rows");
+  // `prompt`'s tokens in a session of its own.
+  auto fresh = [&](const std::vector<int32_t>& prompt, std::vector<int32_t> boundaries) {
+    const int floor = std::exchange(g.floor, 0);
+    Session s(&engine);
+    check(s.init(&err), "session init: " + err);
+    Run r = run(s, prompt, 8, std::move(boundaries));
+    g.floor = floor;
+    return r;
+  };
+
+  Session s(&engine);
+  check(s.init(&err), "session init: " + err);
+  const std::vector<int32_t> a = prompt_of(60, 40, 1, vocab), b = prompt_of(60, 40, 2, vocab);
+
+  Run r = run(s, a, 300, {57});
+  check(r.passes == Passes{{0, 60}}, "a boundary 3 rows before the prompt's end takes no pass of its own: " + said(r));
+  check(positions(s) == std::vector<int>{57, 60}, "its checkpoint and the prompt end's are both taken");
+
+  r = run(s, b, 8, {57});
+  check(r.result.usage.reused_tokens == 40 && r.passes == Passes{{40, 20}},
+        "300 tokens later, another prompt goes back to where it parts from this one: " + said(r));
+  check(r.tokens == fresh(b, {57}).tokens, "with a fresh session's tokens");
+
+  std::vector<int32_t> c = b;
+  for (size_t i = 55; i < c.size(); ++i) c[i] = 1 + (c[i] + 5) % (vocab - 1);
+  r = run(s, c, 8, {});
+  check(r.result.usage.reused_tokens == 60 - FLYX_MAX_ROWS - 1 && r.passes == Passes{{43, 17}},
+        "one that parts 5 rows before its end goes back further, to a pass longer than a round's rows: " + said(r));
+  check(r.tokens == fresh(c, {}).tokens, "with a fresh session's tokens");
+
+  r = run(s, c, 8, {});
+  check(r.result.usage.reused_tokens == 60 && r.passes.empty(), "the same prompt again replays its end: " + said(r));
+
+  // The K/V before the reply gone round a ring: the checkpoints hold their own.
+  run(s, a, 300, {57});
+  g.floor = 200;
+  std::vector<int32_t> next(a.begin(), a.begin() + 57);
+  for (int i = 0; i < 30; ++i) next.push_back(1 + (i * 17 + 2) % (vocab - 1));
+  r = run(s, next, 300, {84});
+  check(r.result.usage.reused_tokens == 57 && r.passes == Passes{{57, 30}},
+        "past what a rewind finds, a prompt resumes at the boundary kept inside the pass: " + said(r));
+  check(r.tokens.size() == 300 && std::equal(r.tokens.begin(), r.tokens.begin() + 8, fresh(next, {84}).tokens.begin()),
+        "with a fresh session's tokens");
+  r = run(s, next, 8, {84});
+  check(r.result.usage.reused_tokens == 87 && r.passes.empty(),
+        "and the same prompt again at its end's checkpoint: " + said(r));
+  g.floor = 0;
+
+  // Given up to another prompt, a conversation goes to host memory with its last message boundary and its prompt's end,
+  // however few tokens the template puts between them.
+  for (const int boundary : {317, 300}) {
+    SnapshotStore store(64ull << 20);
+    Session t(&engine), u(&engine), v(&engine);
+    check(t.init(&err) && u.init(&err) && v.init(&err), "session init: " + err);
+    const std::vector<int32_t> p = prompt_of(320, 40, 4, vocab);
+    const Run first = run(t, p, 8, {boundary}, boundary);
+    std::string why;
+    check(t.save_to(store, &why) == 320 && store.size() == 2,
+          "a boundary at " + std::to_string(boundary) + " of 320 tokens: " + why);
+    u.set_store(&store);
+    v.set_store(&store);
+    std::vector<int32_t> more(p.begin(), p.begin() + boundary);
+    for (int i = 0; i < 30; ++i) more.push_back(1 + (i * 17 + 2) % (vocab - 1));
+    r = run(u, more, 8, {});
+    check(r.result.usage.reused_tokens == boundary && r.tokens == fresh(more, {}).tokens,
+          "another session goes on from the boundary's snapshot with a fresh session's tokens: " + said(r));
+    r = run(v, p, 8, {boundary}, boundary);
+    check(r.result.usage.reused_tokens == 320 && r.passes.empty() && r.tokens == first.tokens,
+          "and one takes the same prompt again from its end's: " + said(r));
+  }
+
+  // What the template opens every conversation with is kept a round's rows short of its end, whatever the pass that ran
+  // over it, so that a prompt of a few tokens past it resumes there where the rings hold it no longer.
+  {
+    Session t(&engine), u(&engine);
+    check(t.init(&err) && u.init(&err), "session init: " + err);
+    const int kept = 40 - FLYX_MAX_ROWS;
+    const std::vector<int32_t> p = prompt_of(44, 40, 7, vocab);
+    run(t, a, 8, {57}, 57, 40);
+    check(positions(t) == std::vector<int>{kept, 57, 60}, "the preamble's, the last message's and the end's states");
+    g.floor = 41;
+    r = run(t, p, 8, {}, -1, 40);
+    check(r.result.usage.reused_tokens == kept && r.passes == Passes{{kept, 44 - kept}},
+          "a prompt of 4 tokens past the preamble starts from it: " + said(r));
+    check(r.tokens == fresh(p, {}).tokens, "with a fresh session's tokens");
+    g.floor = kept + 1;
+    run(u, a, 8, {57}, 57, 40);
+    check(positions(u) == std::vector<int>{57, 60}, "a preamble the rings no longer hold is not kept");
+    g.floor = 0;
+  }
+
+  // A preamble of several passes is kept where the pass over its end starts, and a session at rest gives it to a new one.
+  {
+    SnapshotStore store(64ull << 20);
+    Session t(&engine), u(&engine);
+    check(t.init(&err) && u.init(&err), "session init: " + err);
+    t.set_store(&store);
+    u.set_store(&store);
+    const std::vector<int32_t> p = prompt_of(330, 300, 5, vocab), q = prompt_of(304, 300, 6, vocab);
+    run(t, p, 8, {327}, 327, 300);
+    check(positions(t) == std::vector<int>{256, 327, 330}, "the pass's start is the preamble's one checkpoint");
+    t.share_system_checkpoint(nullptr);
+    check(store.size() == 1, "the preamble goes to the store alone");
+    r = run(u, q, 8, {301}, 301, 300);
+    check(r.result.usage.reused_tokens == 256 && r.passes == Passes{{256, 48}},
+          "a new session's prompt of 4 tokens past the preamble starts from it: " + said(r));
+    check(r.tokens == fresh(q, {301}).tokens, "with a fresh session's tokens");
+  }
+
+  r = fresh(prompt_of(69, 40, 3, vocab), {});
+  check(r.passes == Passes{{0, 52}, {52, 17}}, "69 rows in passes of 64 end in one longer than a round's: " + said(r));
+  {
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    const std::vector<int32_t> p = prompt_of(120, 40, 3, vocab);
+    r = run(t, p, 8, {30, 50});
+    check(r.passes == Passes{{0, 64}, {64, 56}} && positions(t) == std::vector<int>{30, 50, 120},
+          "two boundaries in one pass take none of their own, and both states are kept: " + said(r));
+  }
+  // A reply shorter than a round's rows: the next prompt goes back to its start, whatever boundaries follow closely.
+  {
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    const std::vector<int32_t> p = prompt_of(60, 40, 8, vocab);
+    run(t, p, 8, {57}, 57);
+    std::vector<int32_t> more(p.begin(), p.begin() + 58);
+    for (int i = 0; i < 60; ++i) more.push_back(1 + (i * 19 + 4) % (vocab - 1));
+    r = run(t, more, 8, {66, 115}, 115);
+    check(r.result.usage.reused_tokens == 58 && r.passes == Passes{{58, 60}},
+          "a boundary 8 tokens past where the prompts part ends no pass: " + said(r));
+    check(positions(t) == std::vector<int>{57, 66, 115, 118} && r.tokens == fresh(more, {66, 115}).tokens,
+          "its state is kept, with a fresh session's tokens");
+  }
+
+  g.lag = 0;
+  r = fresh(a, {57});
+  check(r.passes == Passes{{0, 57}, {57, 3}}, "a session that keeps none inside a pass ends it there: " + said(r));
+  flyx_test_delegate(nullptr);
+  return flyx::test::finish("positional_rewind_test");
+}

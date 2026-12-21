@@ -128,7 +128,7 @@ class PagedRuntime {
 
   // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
   // inside ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end). Decode-resident weights
-  // placed at offset >= prefill_pool_end survive prefill untouched and need zero re-copy on warm requests.
+  // outside the prefill's arena survive it untouched and need zero re-copy on warm requests.
   struct PoolSlot {
     int tid = -1;
     size_t offset = 0;
@@ -145,7 +145,7 @@ class PagedRuntime {
   std::vector<PoolSlot> decode_pool_weights() const;
   uint8_t* decode_pool_ptr(int tid) const;
   size_t shared_pool_prefill_end_bytes() const { return prefill_pool_end_bytes_; }
-  size_t shared_pool_prefill_arena_end_bytes() const { return prefill_arena_end_bytes_; }
+  size_t shared_pool_prefill_arena_bytes() const { return prefill_arena_end_ - prefill_arena_begin_; }
   size_t shared_pool_decode_end_bytes() const { return decode_pool_end_bytes_; }
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
@@ -215,6 +215,7 @@ class PagedRuntime {
   int plan_order() const { return plan_order_; }
   bool workspace_in_arena() const { return workspace_in_arena_; }
   size_t carried_prefill_bytes() const { return carried_prefill_bytes_; }
+  size_t carried_prefill_offset() const { return prefill_arena_begin_; }  // where they begin in the pool
   bool owns_prefill_workspace_in_arena(int rows, int sub_rows) const {
     if (!has_plan_ || plan_phase_ != 0u || !workspace_in_arena_ || rows != plan_rows_) return false;
     const int eff_sub = (sub_rows > 0 && sub_rows < rows) ? sub_rows : rows;
@@ -395,9 +396,10 @@ class PagedRuntime {
   std::unordered_set<int> decode_resident_tids_;
   std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
   size_t decode_pool_end_bytes_ = 0;
-  size_t prefill_pool_end_bytes_ = 0;                       // high-water end of [0, prefill_pool_end) touched by prefill
-  size_t prefill_arena_end_bytes_ = 0;                      // streaming arena end [0, needed_arena_bytes) clobbered by prefill
-  size_t carried_prefill_bytes_ = 0;                        // [0, carried_prefill_bytes_) reserved inside stream_arena for carried prefill bufs
+  size_t prefill_pool_end_bytes_ = 0;                       // high-water end of what the prefills touched
+  size_t prefill_arena_begin_ = 0;                          // the last prefill's arena, the pool range it overwrote
+  size_t prefill_arena_end_ = 0;
+  size_t carried_prefill_bytes_ = 0;                        // the arena's first bytes, for the carried prefill bufs
   uintptr_t pool_valid_va_base_ = 0;
   std::unordered_map<int, PoolSlot> pool_valid_contents_;   // pool-resident objects whose GPU bytes are currently valid
   std::map<size_t, PoolSlot> pool_valid_spans_;             // pairwise-disjoint offset index for pool_valid_contents_

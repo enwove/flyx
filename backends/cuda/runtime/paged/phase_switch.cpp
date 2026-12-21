@@ -100,7 +100,7 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.decode_pool_layout_.clear();
   rt.decode_pool_end_bytes_ = 0;
   rt.prefill_pool_end_bytes_ = 0;
-  rt.prefill_arena_end_bytes_ = 0;
+  rt.prefill_arena_begin_ = rt.prefill_arena_end_ = 0;
   rt.carried_prefill_bytes_ = 0;
   rt.pool_valid_va_base_ = 0;
   rt.clear_pool_valid_contents();
@@ -581,7 +581,8 @@ void PhaseSwitch::reserve_and_evict() {
         // its overlapping segment's fence_step before allocating host spans or mutating pool bindings.
         std::vector<EvictAccess> accesses;
         if (tp_.carried_bytes > 0) {
-          accesses.push_back({EvictAccessKind::step_write, 0, 0, tp_.carried_bytes, -1, {}});
+          accesses.push_back(
+              {EvictAccessKind::step_write, 0, tp_.arena_begin, tp_.arena_begin + tp_.carried_bytes, -1, {}});
         }
         for (const auto& p : tp_.lists.pull_before_first) {
           if (p.bytes > 0 && p.arena_offset != kNoArenaOffset && is_active(p.object)) {
@@ -1013,7 +1014,7 @@ void PhaseSwitch::reserve_and_evict() {
       retired_before.push_back(old);
     }
     rt_.table_.clear_all_resident_pool_bindings();
-    if (!tp_.next_shared_pool_enabled && plan_.phase == 1u && tp_.needed_arena_bytes == 0 &&
+    if (!tp_.next_shared_pool_enabled && plan_.phase == 1u && tp_.arena_end == 0 &&
         tp_.prev_arena_mapped > 0) {
       rt_.table_.unmap_stream_arena_tail(0, &rt_.load_vmm_stats_);
       arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
@@ -1657,7 +1658,7 @@ void PhaseSwitch::commit_bindings() {
   rt_.plan_phase_ = plan_.phase;
   rt_.workspace_in_arena_ =
       (!tp_.is_load_va_phase && tp_.ws_active && tp_.saw_ws_in_arena && !tp_.saw_ws_outside_arena &&
-       rt_.workspace_id_ >= 0 && tp_.needed_arena_bytes > 0);
+       rt_.workspace_id_ >= 0 && tp_.arena_end > 0);
   rt_.carried_prefill_bytes_ = (!tp_.is_load_va_phase && plan_.phase == 0u) ? tp_.carried_bytes : 0;
   rt_.has_plan_ = true;
   rt_.active_session_ = plan_.session_id;
@@ -1679,7 +1680,10 @@ void PhaseSwitch::commit_bindings() {
     if (tp_.decode_layout_changed) rt_.decode_pool_layout_ = std::move(tp_.next_decode_layout);
     rt_.decode_pool_end_bytes_ = tp_.next_decode_pool_end;
     rt_.prefill_pool_end_bytes_ = tp_.next_prefill_pool_end;
-    if (plan_.phase == 0u) rt_.prefill_arena_end_bytes_ = tp_.needed_arena_bytes;
+    if (plan_.phase == 0u) {
+      rt_.prefill_arena_begin_ = tp_.arena_end > 0 ? tp_.arena_begin : 0;
+      rt_.prefill_arena_end_ = tp_.arena_end;
+    }
 
     const uintptr_t cur_va = uintptr_t(rt_.table_.stream_arena_ptr());
     if (cur_va != rt_.pool_valid_va_base_) {
@@ -1700,7 +1704,7 @@ void PhaseSwitch::commit_bindings() {
         const size_t lo = it->second.offset;
         const size_t hi = lo + it->second.bytes;
         const size_t bytes = it->second.bytes;
-        bool clobbered = (lo < tp_.needed_arena_bytes);
+        bool clobbered = lo < tp_.arena_end && tp_.arena_begin < hi;
         if (!clobbered) {
           // Slot spans carry hi = offset + bytes, so hi - lo gives a slot's bytes back exactly.
           clobbered = slot_index.any_other(int64_t(it->first), lo, hi, [&](const KeyedSpanOverlapExcept::Item& s) {

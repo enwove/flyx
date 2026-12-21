@@ -71,7 +71,7 @@ struct GenerateRequest {
   PromptEncoding prompt_encoding;         // how its text was read (prepare_request); unknown for given tokens
   std::vector<int32_t> checkpoints;       // prompt positions worth a checkpoint (message boundaries)
   std::vector<int32_t> cache_prefixes;    // explicit client cache breakpoints in ascending order
-  int32_t system_end = 0;                 // system instructions and tools precede the first user
+  int32_t system_end = 0;                 // the template's preamble, instructions and tools precede the first user
   int max_new_tokens = 0;                 // 0 = until a stop or the context is full
   bool prefill_only = false;              // prepare the prompt's reusable state without choosing an output token
   bool park_previous = false;             // another conversation is giving up this slot
@@ -234,11 +234,16 @@ class Generation {
     if (on != alone_) read_ms_ = 0;
     alone_ = on;
   }
+  // The scheduler worked beside the rounds in flight (the next conversation's session made ahead), sharing the host and
+  // the driver with them: the round read next tells no cost.
+  void untime_round() { read_ms_ = 0; }
   // In the round phase with its reply going on: it will want rounds (round_ready: one now).
   bool in_rounds() const { return phase_ == Phase::kRounds && launching_; }
   bool round_ready() const;
   // Rounds launched and not yet read.
   int in_flight() const { return in_flight_; }
+  // The next call that waits for the device would not wait.
+  bool device_ready() const;
   // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
   bool next_round(NextRound* out);
   // Publish this generation's decode home at its live position (UnifiedExecutionLoop::prepare_step on a 1-row decode
@@ -272,6 +277,12 @@ class Generation {
   bool prefill(bool wait);
   bool finish_prefill();
   bool checkpoint_prompt_end();
+  // The checkpoints at the cuts the last pass crossed (crossed_), at alignment 1.
+  bool checkpoint_crossed();
+  bool is_dynamic_cut(int at) const;
+  // The cuts a prefill from `from` takes for the request's message boundaries (the last two past it, at multiples of
+  // the backend's prefill alignment, outside any image), ascending.
+  std::vector<int> message_cuts(int from) const;
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
   FreshPasses fresh_passes() const;
@@ -283,8 +294,6 @@ class Generation {
   bool round(bool wait, bool* busy);
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
-  // The next call that waits for the device would not wait.
-  bool device_ready() const;
   // The request is over with an error; reset: the device state is unknown.
   bool fail(std::string msg, bool reset);
   bool cancelled() const;
@@ -338,14 +347,14 @@ class Generation {
   double started_ms_ = 0, decoding_ms_ = 0;
   // prefill
   std::optional<flyx_seq_limits> prefill_limits_;
-  std::vector<int> cuts_;          // prompt positions where a pass ends and a checkpoint is taken
+  std::vector<int> cuts_;          // prompt positions a checkpoint is taken at: a pass ends there or keeps the state
   std::vector<int> dynamic_cuts_;  // subset of cuts_ injected from learned divergence signatures
   size_t cut_ = 0;
   int pos_ = 0;                    // prompt tokens given to the device
   int keep_ = -1;                  // the cut whose checkpoint is kept
   bool ends_at_boundary_ = false;  // a requested checkpoint is the prompt's end: the last pass's start is kept for it
   bool checkpoint_due_ = false;    // the pass in flight ends at a cut, or crosses one: its checkpoint, once it has run
-  int crossed_cut_ = -1;           // when >= 0, the intra-pass cut that checkpoint_due_ will capture
+  plan::PrefillCuts crossed_;      // the cuts the last pass crossed, their checkpoints still to take
   bool due_keep_ = false;          // that checkpoint is the kept one (keep_)
   CkptKind due_kind_ = CkptKind::kMessage;  // kind of the pending cut checkpoint
   bool end_keep_ = false;          // the last pass crossed keep_, or keep_ is the prompt's end: the checkpoint after
@@ -420,9 +429,9 @@ class Generation {
   // the backend's bound plan may be another session's, even when its geometry and capacity are identical.
   void unified_bind_session(int pos_begin);
   void unified_check_mid_decode_heat_rebalance();
-  bool unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out);
+  bool unified_prepare_prefill_pass(int align, int* end_out, plan::PrefillCuts* crossed_out, flyx_plan** handle_out);
   // What decides where the remaining prompt's passes end, besides the solved shape (the unified prefill's split).
-  plan::PrefillPassInputs unified_prefill_inputs(int align) const;
+  plan::PrefillPassInputs prefill_pass_inputs(int align) const;
   exec::PreparedStep plan_remaining_prefill(int align, exec::PrefillPreview* preview = nullptr);
   void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);

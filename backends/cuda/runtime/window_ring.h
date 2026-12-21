@@ -31,9 +31,10 @@ inline int window_ring_slots(int64_t window, int64_t sink, int rows_cap, int wid
 // The first position whose window the ring holds, positions before `ring_hi` the last written (and past the sink, of
 // those the ring - sink latest): the row there reads [pos - window + 1, pos], its own written by its round.  The MTP
 // layer keeps its entries a position behind (a pass from p writes entries p - 1 on; its draft step at p reads
-// [p - window, p - 1] and writes p - 1): the same floor.
+// [p - window, p - 1] and writes p - 1): the same floor.  Until the ring has gone round (ring_hi at most its slots)
+// every position is still in a slot of its own.
 inline int64_t window_ring_floor(int64_t ring_hi, int ring, int sink, int64_t window) {
-  return ring_hi - (ring - sink) + window - 1;
+  return ring_hi <= ring ? 0 : ring_hi - (ring - sink) + window - 1;
 }
 
 // What a checkpoint at `pos` keeps of a ring, by position: the sink's positions [0, sink_n), then the `window` before

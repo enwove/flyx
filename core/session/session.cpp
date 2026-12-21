@@ -416,7 +416,7 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
   out->moved = true;
   // The new sequence holds the state at `pos` and no checkpoint.  Its bits are the old sequence's there, so the round
   // tail, the canonical prefix and the disk lineage up to `pos` still hold.
-  for (auto& ck : ck_) ck = {};
+  drop_checkpoints();
   if (pos == 0) {
     forget_state();
   } else {
@@ -473,7 +473,7 @@ void Session::forget_state() {
   tokens_.clear();
   media_.clear();
   rounds_.forget();
-  for (auto& ck : ck_) ck = {};
+  drop_checkpoints();
   tail_from_ = tail_to_ = -1;
   canon_ = 0;
   disk_tip_ = 0;
@@ -548,9 +548,10 @@ std::vector<int32_t> Session::tokenize(const std::string& text, const std::vecto
   // checkpoints are in the store (so they still match). Text-only histories only; multimodal requests use
   // prepare_request()'s media-aware path.  And only where this text's rules read the history's prompt alike: a chat
   // template reads no special token in what a user wrote and a raw prompt reads them everywhere, so after a chat
-  // prewarm a raw prompt of the same bytes is encoded as it would be in a fresh session.
+  // prewarm a raw prompt of the same bytes is encoded as it would be in a fresh session.  A reply's tokens are kept
+  // for the text they give: the history's own prompt again is its tokens alone, whatever followed without any.
   const std::vector<int32_t>* kept = nullptr;
-  size_t h = 0;
+  size_t h = 0, n_kept = 0;
   bool other_rules = false;
   auto keep = [&](const std::vector<int32_t>& tokens, const std::string& history_text, const PromptEncoding& was,
                   const char* said) {
@@ -560,6 +561,7 @@ std::vector<int32_t> Session::tokenize(const std::string& text, const std::vecto
     }
     kept = &tokens;
     h = history_text.size();
+    n_kept = text.size() == was.bytes ? was.tokens : tokens.size();
     if (how) *how = said;
   };
   if (history_media_.empty() && !history_text_.empty() && text.starts_with(history_text_)) {
@@ -568,7 +570,7 @@ std::vector<int32_t> Session::tokenize(const std::string& text, const std::vecto
     keep(st->tokens, st->text, st->encoding, "a stored conversation's history kept its tokens");
   }
   if (kept) {
-    std::vector<int32_t> ids = *kept;
+    std::vector<int32_t> ids(kept->begin(), kept->begin() + static_cast<std::ptrdiff_t>(n_kept));
     std::vector<TextSpan> tail_literal;  // the spans past the history, shifted to the tail
     if (literal)
       for (const auto& s : *literal)
@@ -591,9 +593,18 @@ void Session::reset_after_error() {
   clear_history();
 }
 
+void Session::drop(Ckpt& ck) {
+  if (ck.valid && seq_ && e_->api()->checkpoint_drop) e_->api()->checkpoint_drop(seq_, static_cast<int32_t>(&ck - ck_));
+  ck = {};
+}
+
+void Session::drop_checkpoints() {
+  for (auto& ck : ck_) drop(ck);
+}
+
 void Session::cut_checkpoints(int pos) {
   for (auto& ck : ck_)
-    if (ck.valid && ck.prefix.size() > static_cast<size_t>(pos)) ck = {};
+    if (ck.valid && ck.prefix.size() > static_cast<size_t>(pos)) drop(ck);
   // A position inside a round tail keeps the tail's rows before it; at or before its start, none.
   if (pos <= tail_from_) tail_from_ = tail_to_ = -1;
   else if (pos < tail_to_) tail_to_ = pos;
@@ -622,6 +633,14 @@ bool Session::restart_serves(int pos, size_t n, const FreshPasses& fresh) const 
   if (fresh.last < 0 || int64_t(n) - fresh.last <= FLYX_MAX_ROWS || pos < fresh.cut || int64_t(pos) >= int64_t(n))
     return true;
   return first_long_pass(int64_t(n) - pos, pass_rows()) > 0;
+}
+
+int Session::rewind_target(int shared, size_t n, const FreshPasses& fresh,
+                           const std::vector<interfaces::MediaSpan>& media) const {
+  if (fresh.last < 0) return shared;
+  int to = shared;
+  while (to > 0 && (!restart_serves(to, n, fresh) || vision::inside_media_span(media, to))) --to;
+  return to;
 }
 
 void Session::prefilled(int from, int to) {
@@ -758,8 +777,8 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
     for (auto& c : ck_) c.system = false;
   const bool has_head = anchor != Anchor::Staging && api->replay_head != nullptr && at > 0 &&
                         api->replay_head(e_->prefill_plan(), seq_, nullptr) == at;
-  // An aligned backend's state at a multiple of its alignment that the last pass, of more than a round's rows, ran on
-  // past (checkpoint()): the rows after it took that pass's bits, which a restart of a round's rows or fewer from it
+  // The backend's state at a position inside the last pass, of more than a round's rows, that ran on past it
+  // (checkpoint()): the rows after it took that pass's bits, which a restart of a round's rows or fewer from it
   // does not give (kept_state_serves).  The same state where a pass ended (the same bits, numerics.md: K) is marked so
   // too, here and in the store, whichever came first.
   bool in_pass = at < pos && pos == pass_to_ && pass_from_ < at && pass_to_ - pass_from_ > FLYX_MAX_ROWS;
@@ -781,8 +800,14 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
   } else if (share) {
     share_checkpoint(slot, true);
   }
-  if (anchor == Anchor::Staging) ck_[slot] = {};
+  if (anchor == Anchor::Staging) drop(ck_[slot]);
   return true;
+}
+
+int Session::system_checkpoint() const {
+  for (const Ckpt& c : ck_)
+    if (c.valid && c.system) return static_cast<int>(c.prefix.size());
+  return -1;
 }
 
 bool Session::touch_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, bool require_head,
@@ -818,6 +843,11 @@ double recompute_flops(const plan::ExactStepWorkModel* work, size_t tokens) {
 }
 }  // namespace
 
+bool Session::commit(int positions, int checkpoints) {
+  const auto* api = e_->api();
+  return api->seq_commit && api->seq_commit(seq_, positions, checkpoints) > 0;
+}
+
 void Session::share_system_checkpoint(const SnapshotStore::Entry* restore) {
   if (in_use_) return;
   for (int slot = 0; slot < FLYX_CHECKPOINTS; ++slot)
@@ -849,24 +879,40 @@ void Session::share_checkpoint(int slot, bool spare_only, const SnapshotStore::E
                .kind = ck_[slot].kind});
 }
 
+bool Session::saves(int c, const SnapshotRates& rates) const {
+  const Ckpt& k = ck_[c];
+  if (!k.valid || k.tail_from >= 0 || !vision::media_prefix_equal(k.prefix, k.media, tokens_, media_)) return false;
+  const size_t n = k.prefix.size();
+  if (n >= kSnapshotFloorTokens) return true;
+  uint64_t bytes = 0;
+  return rates.priced() && seq_ && e_->api()->snapshot_bytes(seq_, c, 0, &bytes) == 0 &&
+         snapshot_worth(n, recompute_flops(e_->step_work_model(), n), bytes, rates);
+}
+
+std::optional<double> Session::round_trip_ms(bool kept, double row_ms) const {
+  std::unique_lock lock(e_->resource_plan_mu(), std::try_to_lock);
+  if (!lock.owns_lock()) return std::nullopt;
+  const SnapshotRates rates = planned_snapshot_rates(e_->hardware_speeds_, e_->prefill_chunk()),
+                      measured = measured_snapshot_rates(e_->hardware_speeds_, e_->prefill_chunk());
+  lock.unlock();
+  if (!rates.priced() || !(row_ms > 0.0)) return std::nullopt;
+  int newest = -1;
+  for (int c = 0; c < FLYX_CHECKPOINTS && kept; ++c)
+    if (saves(c, measured) && (newest < 0 || ck_[c].prefix.size() > ck_[newest].prefix.size())) newest = c;
+  uint64_t bytes = 0;
+  if (newest >= 0 && e_->api()->snapshot_bytes(seq_, newest, 0, &bytes) != 0) return std::nullopt;
+  const size_t held = newest >= 0 ? ck_[newest].prefix.size() : 0;
+  return double(bytes) / rates.save_bytes_per_ms + double(bytes) / rates.load_bytes_per_ms +
+         double(tokens_.size() - held) * row_ms;
+}
+
 int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore) {
   // The checkpoints of the tokens this session holds now: the one kept through tool turns, the latest
   // divergence-signature checkpoint (if distinct), and the newest.  Each worth its snapshot (snapshot_worth.h).
   const SnapshotRates rates = snapshot_rates_now(e_->resource_plan_mu(), e_->hardware_speeds_, e_->prefill_chunk());
-  auto worth = [&](int c) {
-    const size_t n = ck_[c].prefix.size();
-    if (n >= kSnapshotFloorTokens) return true;
-    uint64_t bytes = 0;
-    return rates.priced() && seq_ && e_->api()->snapshot_bytes(seq_, c, 0, &bytes) == 0 &&
-           snapshot_worth(n, recompute_flops(e_->step_work_model(), n), bytes, rates);
-  };
-  auto current = [&](int c) {
-    const Ckpt& k = ck_[c];
-    return k.valid && k.tail_from < 0 && worth(c) && vision::media_prefix_equal(k.prefix, k.media, tokens_, media_);
-  };
   int kept = -1, divergence = -1, newest = -1;
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
-    if (!current(c)) continue;
+    if (!saves(c, rates)) continue;
     if (ck_[c].keep) kept = c;
     if (ck_[c].kind == CkptKind::kDivergence &&
         (divergence < 0 || ck_[c].prefix.size() > ck_[divergence].prefix.size()))
@@ -1000,7 +1046,7 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
   }
   // Positional storage is now the restored sequence's, even where a discarded sequence happened to have
   // identical tokens. Its old recurrent checkpoints must not be paired with these new bytes.
-  for (auto& ck : ck_) ck = {};
+  drop_checkpoints();
   tail_from_ = tail_to_ = -1;
   canon_ = pos;  // a stored snapshot is a checkpoint (store.h)
   disk_tip_ = e->disk_id;
@@ -1043,6 +1089,13 @@ std::pair<int, int> Session::checkpoint_for(const std::vector<int32_t>& prompt, 
   return {best, best_pos};
 }
 
+int Session::resumes_at(const std::vector<int32_t>& prompt, const std::vector<interfaces::MediaSpan>& media) const {
+  // A deep edit may be outside the backend's rewind window. Until prepare tries it, only the matching
+  // local checkpoint is guaranteed to survive.
+  const int shared = static_cast<int>(std::min(prompt.size() - 1, common_prefix(prompt, &media)));
+  return state_pos_ <= shared ? state_pos_ : checkpoint_for(prompt, shared, media).second;
+}
+
 void Session::park_for(const std::vector<int32_t>& prompt, std::string* why,
                        const std::vector<interfaces::MediaSpan>* media) {
   if (!store_ || prompt.empty()) return;
@@ -1051,13 +1104,8 @@ void Session::park_for(const std::vector<int32_t>& prompt, std::string* why,
   const SnapshotStore::Entry* restore = nullptr;
   if (e_->api()->replay_head)
     restore = store_->find(prompt, prompt.size(), prompt.size() - 1, &pm, /*require_head=*/true);
-  if (!restore) {
-    const int shared = static_cast<int>(std::min(prompt.size() - 1, common_prefix(prompt, &pm)));
-    // A deep edit may be outside the backend's rewind window. Until prepare tries it, only the matching
-    // local checkpoint is guaranteed to survive; parking must leave a better stored one available.
-    const int floor = state_pos_ <= shared ? state_pos_ : checkpoint_for(prompt, shared, pm).second;
-    restore = store_->find(prompt, prompt.size() - 1, floor, &pm);
-  }
+  // Parking must leave a stored snapshot available that holds more of the prompt than this session does.
+  if (!restore) restore = store_->find(prompt, prompt.size() - 1, resumes_at(prompt, pm), &pm);
   save_to(*store_, why, restore);
 }
 
@@ -1196,19 +1244,22 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   }
   const std::string at = " (prompt differs from the session at token " + std::to_string(shared) + ")";
   if (!device_reset) {
-    const int r = api->rewind(seq_, L, prompt[L]);
+    // Inside the last reply as far as the prompt goes with it (the last rounds, or a state that is K/V by position
+    // alone); inside the prompt before it, which only the latter holds, where a fresh prefill's passes can follow.
+    const int to = L < prompt_len_ ? rewind_target(L, prompt.size(), fresh, pm) : L;
+    const int r = api->rewind(seq_, to, prompt[to]);
     if (r < 0) return rewind_failed();
-    if (r == 1) {
-      state_pos_ = L;
-      cut_checkpoints(L);
-      sync_prefix(L);
+    if (r == 1 && (to > 0 || L == 0)) {
+      state_pos_ = to;
+      cut_checkpoints(to);
+      sync_prefix(to);
       // A stored snapshot may hold more of the prompt than the session shares with it (another conversation's).
-      if (auto got = load_snapshot(prompt, n - 1, L, pm, how, err, false, restart, observe_div)) {
+      if (auto got = load_snapshot(prompt, n - 1, to, pm, how, err, false, restart, observe_div)) {
         if (*got > 0) *how += at;
         return *got;
       }
-      *how = "rolled back to token " + std::to_string(L) + at;
-      return L;
+      *how = "rolled back to token " + std::to_string(to) + at;
+      return to;
     }
   }
   // Outside the rollback window: newest usable checkpoint, else from scratch.

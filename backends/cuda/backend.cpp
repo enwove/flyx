@@ -2422,6 +2422,8 @@ const flyx_backend_api kApi = {
     kv_pool_usage,
     seq_stops_on_device,  // ABI 122: runtime/runner.cpp
     prefetch_inputs,      // ABI 131: host-side read-ahead of PLE rows and on-disk vision weights
+    seq_commit,           // ABI 137: runtime/runner.cpp
+    checkpoint_drop,
 };
 
 }  // namespace flyx::cuda

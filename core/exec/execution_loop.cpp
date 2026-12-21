@@ -95,17 +95,16 @@ struct PrefillBudgetScopeGuard {
 
 // Whether a split of `in` under some solved shape may read seq_limits (PrefillPassSplit::make): a pass wider than the
 // base pass (no solve's pass takes more rows than remain, nor than --prefill-chunk), or a cut the backend may keep inside
-// a pass (an alignment above 1, and the cut aligned or prefill_snapshot taken).  A superset of make()'s reads, so limits
-// frozen where it holds serve every split a solve of `in` gets.
+// a pass (prefill_snapshot taken, or the cut at a multiple of an alignment above 1).  A superset of make()'s reads, so
+// limits frozen where it holds serve every split a solve of `in` gets.
 bool split_may_read_limits(const plan::PrefillPassInputs& in) {
   int64_t widest = in.end - in.begin;
   if (in.explicit_chunk > 0) widest = std::min<int64_t>(widest, in.explicit_chunk);
   const int base = in.base_chunk > 0 ? in.base_chunk : in.explicit_chunk;
   if (base > 0 && widest > base) return true;
-  if (in.align <= 1) return false;
   const int cuts = std::clamp(in.cut_count, 0, plan::PrefillPassInputs::kMaxCuts);
   for (int i = 0; i < cuts; ++i)
-    if (in.prefill_snapshot || in.cuts[size_t(i)] % in.align == 0) return true;
+    if (in.prefill_snapshot || (in.align > 1 && in.cuts[size_t(i)] % in.align == 0)) return true;
   return false;
 }
 
@@ -449,6 +448,11 @@ size_t UnifiedExecutionLoop::drain_feedback(bool decode_round) {
   }
   metrics_ingested_ += applied;
   return applied;
+}
+
+void UnifiedExecutionLoop::reply_ended() {
+  decode_drain_due_ = true;
+  drain_feedback(/*decode_round=*/true);
 }
 
 PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBatch& work,
