@@ -2043,7 +2043,6 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   if (use_stage) flush_strata(ps, kb, nkv, kv);
   if (a.index_state >= 0) {
-    if (kb.ref().nvfp4()) throw std::logic_error("cuda: QSA attention does not read NVFP4 K/V caches");
     const int width = (a.index_heads + 1) * a.index_dim;
     if (a.body_only && !index_proj_done) gemm(rv.b.x, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
     SparseIndex ix{a.index_dim,
@@ -2065,10 +2064,12 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     // pass of a round's rows or fewer computes as a round, its rows all QSA as a round's (the device keeps their
     // positions), whatever they see.
     const int keep = a.budget / a.group;
-    // An FP8 cache whose shape the causal kernels do not take (kv_fp8_supported: Flash-Next's 12 query heads a K/V
-    // head) runs every row of its passes through the indexed path, whatever the pass: still the pass's kernel (the
-    // wide pass's tensor cores, a round's split-K), never its rows'.
-    const bool causal = !kb.ks || kv_fp8_supported(opts(L), nh, nkv, hd);
+    // A scaled (FP8/NVFP4) cache whose shape the causal kernels do not take (Flash-Next's 12 query heads a K/V head)
+    // runs every row of its passes through the indexed path, whatever the pass: still the pass's kernel (the wide
+    // pass's tensor cores, a round's split-K), never its rows'.
+    const bool causal = !kb.ks || (kb.fmt == kv_storage::KvFormat::nvfp4
+                                       ? kv_nvfp4_supported(opts(L), nh, nkv, hd)
+                                       : kv_fp8_supported(opts(L), nh, nkv, hd));
     const bool wide = !ps.round && !tree && R > FLYX_MAX_ROWS;
     const int dense = wide && causal ? std::clamp((keep + 1) * a.group - 1 - s->position, 0, R) : 0;
     if (dense > 0) {

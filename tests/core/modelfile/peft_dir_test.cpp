@@ -358,6 +358,55 @@ int main() {
     check(!ok && err.find("pickle") != std::string::npos, "pickle refused: " + err);
   }
 
+  // Safetensors header must be a JSON object and reject float-truncated data_offsets or shape dimensions.
+  auto write_raw_st = [&](const std::string& name, const std::string& hdr_json, size_t payload_bytes) {
+    const fs::path dir = root / name;
+    fs::create_directories(dir);
+    std::ofstream(dir / "adapter_config.json") << config(8, 16).dump();
+    const uint64_t hlen = hdr_json.size();
+    std::vector<uint8_t> payload(payload_bytes, 0);
+    std::ofstream f(dir / "adapter_model.safetensors", std::ios::binary);
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hdr_json.data(), std::streamsize(hdr_json.size()));
+    if (!payload.empty()) f.write(reinterpret_cast<const char*>(payload.data()), std::streamsize(payload.size()));
+    return dir;
+  };
+  {
+    flyx::ModelFile f;
+    std::string err;
+    const fs::path dir = write_raw_st("st_non_obj", "[]", 0);
+    flyx::modelfile::SafetensorsFile sf;
+    check(!flyx::modelfile::open_safetensors((dir / "adapter_model.safetensors").string(), &sf, &err) &&
+              err.find("JSON object") != std::string::npos,
+          "open_safetensors refuses non-object header directly: " + err);
+    err.clear();
+    check(!add(dir, &f, &err) && err.find("JSON object") != std::string::npos,
+          "non-object safetensors header refused by open_safetensors: " + err);
+  }
+  {
+    const std::string hdr =
+        R"({")" + L0 + R"(self_attn.q_proj.lora_A.weight":{"dtype":"F32","shape":[8,16],"data_offsets":[0.5,512.5]},")" +
+        L0 + R"(self_attn.q_proj.lora_B.weight":{"dtype":"F32","shape":[16,8],"data_offsets":[512,1024]}})";
+    flyx::ModelFile f;
+    std::string err;
+    const fs::path dir = write_raw_st("st_float_offsets", hdr, 1024);
+    check(!add(dir, &f, &err) && err.find("data_offsets") != std::string::npos,
+          "float data_offsets in safetensors refused: " + err);
+  }
+  {
+    const std::string hdr =
+        R"({")" + L0 + R"(self_attn.q_proj.lora_A.weight":{"dtype":"F32","shape":[8.5,16],"data_offsets":[0,512]},")" +
+        L0 + R"(self_attn.q_proj.lora_B.weight":{"dtype":"F32","shape":[16,8],"data_offsets":[512,1024]}})";
+    flyx::ModelFile f;
+    std::string err;
+    const fs::path dir = write_raw_st("st_float_shape", hdr, 1024);
+    check(!add(dir, &f, &err) && err.find("shape") != std::string::npos,
+          "float shape in safetensors refused: " + err);
+    std::string why;
+    check(!flyx::modelfile::peft_header_ok(hdr, 8, &why) && why.find("shape") != std::string::npos,
+          "float shape in safetensors refused by listing: " + why);
+  }
+
   fs::remove_all(root);
   return flyx::test::finish("peft_dir_test");
 }

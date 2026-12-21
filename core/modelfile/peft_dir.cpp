@@ -232,10 +232,13 @@ bool check_tensor(const std::string& key, const json& r, int64_t rank, Tensor* t
   const std::string name = shown(key);
   std::string no;
   if (!parse_name(key, &t->layer, &t->linear, &t->side, &no)) return *why = name + ": " + no, false;
-  const std::string dtype = shown(r.at("dtype").get<std::string>());
+  if (!r.is_object() || !r.contains("dtype") || !r["dtype"].is_string())
+    return *why = name + ": tensor entry missing string dtype", false;
+  const std::string dtype = shown(r["dtype"].get<std::string>());
   t->dtype = lora_dtype_of(dtype);
   if (t->dtype < 0) return *why = name + ": dtype " + dtype + " (F32, BF16 or F16)", false;
-  t->shape = r.at("shape").get<std::vector<int64_t>>();
+  if (!read_safetensors_shape(r, &t->shape, &no)) return *why = name + ": " + no, false;
+  const std::vector<int64_t> raw_shape = t->shape;
   for (int64_t d : t->shape)
     if (d <= 0) return *why = name + ": shape " + dims(t->shape) + " has an empty dimension", false;
   if (t->linear.starts_with("moe.")) {
@@ -251,7 +254,7 @@ bool check_tensor(const std::string& key, const json& r, int64_t rank, Tensor* t
     return *why = name + ": shape " + dims(t->shape) + ", not a matrix", false;
   }
   if ((t->side == 'A' ? t->shape[t->shape.size() - 2] : t->shape.back()) != rank)
-    return *why = name + ": shape " + dims(r.at("shape").get<std::vector<int64_t>>()) + " is not of rank r = " +
+    return *why = name + ": shape " + dims(raw_shape) + " is not of rank r = " +
                   std::to_string(rank) + " (lora_A [r, in], lora_B [out, r])",
            false;
   return true;

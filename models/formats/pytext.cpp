@@ -8,6 +8,8 @@
 namespace flyx::models::formats {
 namespace {
 
+bool is_cont(unsigned char c) { return (c & 0xC0) == 0x80; }
+
 // Length of the Unicode whitespace character (as Python's str.isspace sees
 // it) starting at s[i], or 0.
 size_t space_len(std::string_view s, size_t i) {
@@ -16,17 +18,20 @@ size_t space_len(std::string_view s, size_t i) {
   if (c < 0x80) return 0;
   uint32_t cp = 0;
   size_t n = 0;
-  if ((c >> 5) == 6) cp = c & 0x1F, n = 2;
-  else if ((c >> 4) == 14) cp = c & 0x0F, n = 3;
+  if (c >= 0xC2 && c <= 0xDF) cp = c & 0x1F, n = 2;
+  else if (c >= 0xE0 && c <= 0xEF) cp = c & 0x0F, n = 3;
   else return 0;
   if (i + n > s.size()) return 0;
-  for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+  for (size_t k = 1; k < n; ++k) {
+    const unsigned char b = static_cast<unsigned char>(s[i + k]);
+    if (!is_cont(b)) return 0;
+    cp = (cp << 6) | (b & 0x3F);
+  }
+  if (n == 3 && cp < 0x800) return 0;
   bool sp = cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 ||
             cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000;
   return sp ? n : 0;
 }
-
-bool is_cont(unsigned char c) { return (c & 0xC0) == 0x80; }
 
 void dump(const ojson& j, std::string* out) {
   switch (j.type()) {

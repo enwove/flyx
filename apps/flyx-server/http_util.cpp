@@ -267,11 +267,23 @@ bool read_sampling(const ojson& body, bool thinking, apps::SamplingOverrides* ou
     return true;
   };
   if (!num("temperature", 0, 100, out->temperature) || !num("top_p", 0, 1, out->top_p) ||
-      !num("top_k", -1, 1e9, out->top_k) || !num("presence_penalty", -2, 2, out->presence_penalty) ||
+      !num("presence_penalty", -2, 2, out->presence_penalty) ||
       !num("frequency_penalty", -2, 2, out->frequency_penalty) || !num("accept_min_p", 0, 1, out->accept_min_p) ||
       !num("accept_typical", 0, 1, out->accept_typical)) return false;
-  if (out->top_k && *out->top_k < 0) out->top_k = 0;
-  if (out->top_p && body["top_p"] == 0) {
+  if (const auto it = body.find("top_k"); it != body.end() && !it->is_null()) {
+    constexpr int kMaxTopK = 1'000'000'000;
+    if (!it->is_number_integer()) return *err = "top_k must be an integer", false;
+    if (it->is_number_unsigned()) {
+      const uint64_t u = it->get<uint64_t>();
+      if (u > static_cast<uint64_t>(kMaxTopK)) return *err = "top_k out of range", false;
+      out->top_k = static_cast<int>(u);
+    } else {
+      const int64_t v = it->get<int64_t>();
+      if (v < -1 || v > kMaxTopK) return *err = "top_k out of range", false;
+      out->top_k = v < 0 ? 0 : static_cast<int>(v);
+    }
+  }
+  if (out->top_p && *out->top_p == 0.f) {
     out->top_p = 1.f;
     out->top_k = 1;
   }

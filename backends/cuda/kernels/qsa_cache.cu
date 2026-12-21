@@ -524,7 +524,8 @@ int blocks_for(size_t work) { return int(std::min<size_t>(std::max<size_t>((work
 }  // namespace
 
 void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, int coming, cudaStream_t st) {
-  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: QSA cache does not support NVFP4 K/V yet");
+  if (kv.nvfp4() && c.host_store != kQsaStoreExact)
+    throw std::logic_error("flyx-cuda: QSA NVFP4 K/V requires qsa_host_store=exact");
   // Enough threads for a pass's rows (a round's, or a prompt pass's add); more positions take a thread in turn.
   const size_t rows = size_t(std::max(add, FLYX_MAX_ROWS));
   if (c.packed_host()) {
@@ -552,7 +553,8 @@ static void launch_fetch_store(const QsaCache& c, const KvRef& kv, const DevPara
 
 void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,
                  const DevParams* p, const TreeRows* tree, cudaStream_t st) {
-  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: QSA cache does not support NVFP4 K/V yet");
+  if (kv.nvfp4() && c.host_store != kQsaStoreExact)
+    throw std::logic_error("flyx-cuda: QSA NVFP4 K/V requires qsa_host_store=exact");
   k_qsa_begin<<<ceil_div(kQsaCacheTile * c.keep, kThreads), kThreads, 0, st>>>(c);
   k_qsa_mark<<<n, kThreads, 0, st>>>(c, selected, first, reach, p, tree);
   k_qsa_place<<<1, kPlaceThreads, 0, st>>>(c);
@@ -566,7 +568,8 @@ void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int r
 }
 
 void qsa_sync(const QsaCache& c, const KvRef& kv, int committed, int pos, cudaStream_t st) {
-  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: QSA cache does not support NVFP4 K/V yet");
+  if (kv.nvfp4() && c.host_store != kQsaStoreExact)
+    throw std::logic_error("flyx-cuda: QSA NVFP4 K/V requires qsa_host_store=exact");
   if (c.packed_host()) {
     const int hd = c.row / c.nkv / (kv.ks ? 1 : 2);
     const int blocks =

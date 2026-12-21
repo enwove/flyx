@@ -85,16 +85,46 @@ bool open_safetensors(const std::string& path, SafetensorsFile* out, std::string
   } catch (const std::exception& e) {
     return *err = path + ": " + e.what(), false;
   }
+  if (!out->header.is_object()) return *err = path + ": header is not a JSON object", false;
   out->data_start = 8 + size_t(hlen);
   out->data_size = size - out->data_start;
   out->map = std::move(map);
   return true;
 }
 
+bool read_safetensors_shape(const nlohmann::json& entry, std::vector<int64_t>* out, std::string* err) {
+  out->clear();
+  if (!entry.is_object()) return *err = "tensor entry is not a JSON object", false;
+  const auto it = entry.find("shape");
+  if (it == entry.end() || !it->is_array()) return *err = "shape must be a list of integers", false;
+  out->reserve(it->size());
+  for (const auto& d : *it) {
+    if (!d.is_number_integer()) return *err = "shape must be a list of integers", false;
+    if (d.is_number_unsigned() && d.get<uint64_t>() > uint64_t(INT64_MAX))
+      return *err = "shape dimension out of range", false;
+    out->push_back(d.get<int64_t>());
+  }
+  return true;
+}
+
 bool fill_safetensors_view(const SafetensorsFile& sf, const nlohmann::json& entry, int dtype,
                            const std::vector<int64_t>& shape, flyx_tensor_view* out, std::string* err) {
-  const auto offsets = entry.at("data_offsets").get<std::vector<uint64_t>>();
-  if (dtype < 0 || shape.size() > 4 || offsets.size() != 2 || offsets[0] > offsets[1] || offsets[1] > sf.data_size)
+  if (!entry.is_object()) return *err = "tensor entry is not a JSON object", false;
+  const auto off_it = entry.find("data_offsets");
+  if (off_it == entry.end() || !off_it->is_array() || off_it->size() != 2)
+    return *err = "data_offsets must be two non-negative integers", false;
+  uint64_t offsets[2];
+  for (size_t i = 0; i < 2; ++i) {
+    const auto& el = (*off_it)[i];
+    if (el.is_number_unsigned()) {
+      offsets[i] = el.get<uint64_t>();
+    } else if (el.is_number_integer() && el.get<int64_t>() >= 0) {
+      offsets[i] = uint64_t(el.get<int64_t>());
+    } else {
+      return *err = "data_offsets must be two non-negative integers", false;
+    }
+  }
+  if (dtype < 0 || shape.size() > 4 || offsets[0] > offsets[1] || offsets[1] > sf.data_size)
     return *err = "unsupported dtype or rank, or outside the file (truncated download?)", false;
   flyx_tensor_view v{};
   v.dtype = dtype;

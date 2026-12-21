@@ -499,6 +499,38 @@ int main(int argc, char** argv) {
     check(!rules_from_openai(ojson::parse(R"({"response_format": {"type": "json_schema", "json_schema": "bad"}})"),
                              {}, &bad_r, &err),
           "non-object response_format.json_schema refused");
+    for (const char* bad_schema : {"123", "\"bad\"", "[]"}) {
+      check(!rules_from_openai(
+                ojson::parse(std::string(R"({"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":)") +
+                             bad_schema + "}}}"),
+                {}, &bad_r, &err) &&
+                err.find("schema") != std::string::npos,
+            std::string("non-object/non-boolean response_format schema refused: ") + bad_schema);
+      check(!rules_from_responses(
+                ojson::parse(std::string(R"({"text":{"format":{"type":"json_schema","name":"x","schema":)") +
+                             bad_schema + "}}}"),
+                {}, &bad_r, &err) &&
+                err.find("schema") != std::string::npos,
+            std::string("non-object/non-boolean text.format schema refused: ") + bad_schema);
+    }
+    check(rules_from_openai(ojson::parse(R"({"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":true}}})"),
+                            {}, &bad_r, &err) &&
+              bad_r.json && bad_r.schema == ojson(true),
+          "boolean response_format schema accepted");
+    check(rules_from_openai(ojson::parse(R"({"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":null}}})"),
+                            {}, &bad_r, &err) &&
+              bad_r.json && bad_r.schema == ojson(true),
+          "null response_format schema defaults to true");
+
+    // reasoning_text skips empty / non-text summary parts instead of emitting duplicate or trailing "\n\n".
+    check(reasoning_text(ojson::parse(
+              R"({"type":"reasoning","summary":[{"type":"summary_text","text":"Part 1"},{"type":"other"},{"type":"summary_text","text":""},{"type":"summary_text","text":"Part 2"}]})")) ==
+              "Part 1\n\nPart 2",
+          "reasoning_text omits empty/non-text summary separators");
+    check(reasoning_text(ojson::parse(
+              R"({"type":"reasoning","summary":[{"type":"summary_text","text":"Only"},{"type":"summary_text","text":""}]})")) ==
+              "Only",
+          "reasoning_text omits trailing separator after empty summary entry");
     check(!rules_from_openai(ojson::parse(R"({"parallel_tool_calls": "no"})"), {}, &bad_r, &err),
           "non-boolean parallel_tool_calls refused");
     check(!rules_from_responses(ojson::parse(R"({"text": "bad"})"), {}, &bad_r, &err) &&
@@ -651,6 +683,33 @@ int main(int argc, char** argv) {
     yes_think.enable_thinking = true;
     check(ct.render(msgs, {}, yes_think, &r_yes, &err) && r_yes.in_reasoning,
           "trailing template literal '<think>' still opens in_reasoning when gen probe fails");
+  }
+
+  // option_variables() must follow effective_thinking when kwargs["enable_thinking"] overrides opt.enable_thinking.
+  {
+    const std::string inkling_tpl =
+        "{% for m in messages %}<|message_model|><|content_text|>{{ m.content }}<|end_message|>{% endfor %}"
+        "{% if add_generation_prompt %}<|message_model|><|content_thinking|>"
+        "effort={{ reasoning_effort | default('default') }}<|end_message|>{% endif %}";
+    ChatTemplate ct;
+    check(ct.load(file, inkling_tpl, &err, false) && std::string(ct.format()) == "inkling2",
+          "inline inkling2 template loads for option_variables check: " + err);
+    const std::vector<ChatMessage> msgs{{"user", "hi", std::nullopt, {}, ""}};
+    ChatOptions opt_off, opt_kw_off, opt_on, opt_kw_on;
+    opt_off.enable_thinking = false;
+    opt_kw_off.enable_thinking = true;
+    opt_kw_off.kwargs = {{"enable_thinking", false}};
+    opt_on.enable_thinking = true;
+    opt_kw_on.enable_thinking = false;
+    opt_kw_on.kwargs = {{"enable_thinking", true}};
+    RenderedChat r_off, r_kw_off, r_on, r_kw_on;
+    check(ct.render(msgs, {}, opt_off, &r_off, &err) && ct.render(msgs, {}, opt_kw_off, &r_kw_off, &err) &&
+              ct.render(msgs, {}, opt_on, &r_on, &err) && ct.render(msgs, {}, opt_kw_on, &r_kw_on, &err),
+          "inkling2 option_variables renders succeed: " + err);
+    check(r_kw_off.text == r_off.text && r_off.text.find("effort=none") != std::string::npos,
+          "kwargs enable_thinking=false drives option_variables (got: " + r_kw_off.text + ")");
+    check(r_kw_on.text == r_on.text && r_on.text.find("effort=default") != std::string::npos,
+          "kwargs enable_thinking=true overrides opt.enable_thinking=false in option_variables (got: " + r_kw_on.text + ")");
   }
 
   // Anthropic user message whose content array contains only empty text block(s) must still emit a user message.

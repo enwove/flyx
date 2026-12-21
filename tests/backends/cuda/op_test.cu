@@ -72,11 +72,14 @@ void test_inkling2_rounds() {
 }
 
 void test_qsa_all() {
+  using kv_storage::KvFormat;
   test_sparse_index();
   for (bool rotary : {false, true}) {
-    test_sparse_index_wide(false, rotary);
-    test_sparse_index_wide(true, rotary);
+    test_sparse_index_wide(KvFormat::binary16, rotary);
+    test_sparse_index_wide(KvFormat::fp8, rotary);
+    test_sparse_index_wide(KvFormat::nvfp4, rotary);
   }
+  test_sparse_index_wide(KvFormat::nvfp4, true, true);
   test_sparse_index_indirection();
   test_sparse_index_prefill_tc();
   test_qsa_dynamic_tiling();
@@ -88,8 +91,9 @@ void test_qsa_all() {
   test_qsa_score_vec();
   test_qsa_store_bits();
   for (bool overflow : {false, true}) {
-    test_qsa_cache(false, overflow);
-    test_qsa_cache(true, overflow);
+    test_qsa_cache(KvFormat::binary16, overflow);
+    test_qsa_cache(KvFormat::fp8, overflow);
+    test_qsa_cache(KvFormat::nvfp4, overflow);
   }
 }
 

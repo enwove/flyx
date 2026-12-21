@@ -123,6 +123,12 @@ def check_compat(url):
     assert r_none["usage"]["output_tokens_details"]["reasoning_tokens"] == 0, r_none
     # Chained continuation with list input borrows items into the combined array and restores body for RequestLog + store.
     follow_input = [{"type": "message", "role": "user", "content": "follow up"}]
+    st_nulls, r_nulls = cl.post("/v1/responses", {
+        "model": MODEL_NAME, "input": "hi", "max_output_tokens": 1,
+        "text": {"format": None}, "tool_choice": None,
+    })
+    assert st_nulls == 200 and r_nulls["text"]["format"] == {"type": "text"} and r_nulls["tool_choice"] == "auto", (
+        st_nulls, r_nulls)
     st_f, r_follow = cl.post("/v1/responses", {"model": MODEL_NAME, "previous_response_id": r_none["id"],
                                                "input": follow_input, "max_output_tokens": 1, "temperature": 0})
     assert st_f == 200 and r_follow["previous_response_id"] == r_none["id"], (st_f, r_follow)
@@ -206,7 +212,8 @@ def check_compat(url):
             assert st == 400 and r["error"]["type"] == "invalid_request_error" and \
                 r["error"]["message"].startswith("thinking: ") and "no thinking" in r["error"]["message"], \
                 (path, thinking, extra, st, r)
-    for thinking in ({"type": "adaptive"}, {"type": "disabled"}, {"type": "adaptive", "budget_tokens": 2048}):
+    for thinking in ({"type": "adaptive"}, {"type": "disabled"}, {"type": "adaptive", "budget_tokens": 2048},
+                     {"type": "adaptive", "budget_tokens": 18446744073709551615}):
         st, r = cl.post("/v1/messages", {**ask, "thinking": thinking})
         assert st == 200 and r["type"] == "message", (thinking, st, r)
         events = [name for name, _ in cl.stream("/v1/messages", {**ask, "thinking": thinking, "stream": True})]
@@ -284,7 +291,8 @@ def check_compat(url):
         r["error"]["message"].startswith("prompt is too long: ") and \
         r["error"]["message"].endswith(" maximum"), (st, r)
 
-    for bad in ({"thinking": "enabled"}, {"thinking": {"type": 123}},
+    for bad in ({"thinking": "enabled"}, {"thinking": {"type": 123}}, {"thinking": {"type": "bogus"}},
+                {"thinking": {"type": "adaptive", "budget_tokens": 1.5}},
                 {"output_config": {"effort": "turbo"}}, {"output_config": {"effort": 42}},
                 {"max_tokens": -1}, {"max_tokens": "10"}, {"max_tokens": 1.5},
                 {"tool_choice": "auto"}, {"system": 123}, {"tools": "bad"}):

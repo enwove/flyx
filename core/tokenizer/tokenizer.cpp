@@ -415,16 +415,6 @@ inline uint32_t hash_piece32(std::string_view sv) noexcept {
   return static_cast<uint32_t>(h ^ (h >> 32));
 }
 
-// Length of one valid UTF-8 character starting at s[pos], or 0 if invalid/truncated.
-inline size_t utf8_char_len(std::string_view s, size_t pos) noexcept {
-  const auto c0 = static_cast<unsigned char>(s[pos]);
-  const size_t len = c0 < 0x80 ? 1 : (c0 >> 5) == 6 ? 2 : (c0 >> 4) == 14 ? 3 : (c0 >> 3) == 30 ? 4 : 0;
-  if (len == 0 || pos + len > s.size()) return 0;
-  for (size_t k = 1; k < len; ++k)
-    if ((static_cast<unsigned char>(s[pos + k]) & 0xC0) != 0x80) return 0;
-  return len;
-}
-
 // SentencePiece's normalizer (Gemma 4's), the gemma4 pre-tokenizer's first step: each space written U+2581, into
 // `out` (its buffer kept from one segment to the next).
 void spaces_as_metaspace(std::string_view s, std::string* out) {
@@ -524,28 +514,46 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
                                                            : Pretokenizer::kQwen35;
   normalize_nfc_ = normalizer == "nfc";
   symbols_by_text_ = byte_tokens;
-  token_data_.clear();
-  token_off_.clear();
-  n_tokens_ = 0;
-  by_bytes_.clear();
-  by_bytes_mask_ = 0;
-  merges_.clear();
-  merges_mask_ = 0;
-  added_.clear();
-  added_by_first_.clear();
-  added_bucket_off_.fill(0);
-  added_has_first_.fill(0);
-  added_single_first_ = -1;
-  for (auto& second : added_second_) second.fill(0);
-  added_one_byte_.fill(0);
-  piece_cache_slots_.clear();
-  piece_cache_mask_ = 0;
-  piece_cache_count_ = 0;
-  piece_cache_keys_.clear();
-  piece_cache_vals_.clear();
+  auto clear_state = [&] {
+    token_data_.clear();
+    token_off_.clear();
+    n_tokens_ = 0;
+    special_.clear();
+    prefix_.clear();
+    by_bytes_.clear();
+    by_bytes_mask_ = 0;
+    merges_.clear();
+    merges_mask_ = 0;
+    added_.clear();
+    added_by_first_.clear();
+    added_bucket_off_.fill(0);
+    added_has_first_.fill(0);
+    added_single_first_ = -1;
+    for (auto& second : added_second_) second.fill(0);
+    added_one_byte_.fill(0);
+    std::fill(std::begin(byte_id_), std::end(byte_id_), -1);
+    std::fill(std::begin(ascii_char_id_), std::end(ascii_char_id_), -1);
+    metaspace_id_ = -1;
+    piece_cache_slots_.clear();
+    piece_cache_mask_ = 0;
+    piece_cache_count_ = 0;
+    piece_cache_keys_.clear();
+    piece_cache_vals_.clear();
+  };
+  bool loaded = false;
+  struct ResetOnFail {
+    decltype(clear_state)& reset;
+    bool& ok;
+    ~ResetOnFail() {
+      if (!ok) reset();
+    }
+  } guard{clear_state, loaded};
+  clear_state();
+  constexpr int64_t kMaxVocabTokens = 1 << 24;
+  constexpr size_t kMergeRecordBytes = 12;
   const int64_t n64 = t.contains("n_tokens") && t["n_tokens"].is_number_integer() ? t["n_tokens"].get<int64_t>() : 0;
   auto vb = file.blob("tokenizer.vocab");
-  if (n64 <= 0 || n64 > (1 << 24) || vb.size() / 4 < static_cast<size_t>(n64) + 1) {
+  if (n64 <= 0 || n64 > kMaxVocabTokens || vb.size() / 4 < static_cast<size_t>(n64) + 1) {
     *err = "tokenizer.vocab blob is truncated";
     return false;
   }
@@ -569,7 +577,6 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   token_data_.resize(prev_off);
   if (prev_off > 0) std::memcpy(token_data_.data(), base, prev_off);
   n_tokens_ = n;
-  std::fill(std::begin(byte_id_), std::end(byte_id_), -1);
   auto ab = file.blob("tokenizer.added");
   auto added = nlohmann::json::parse(ab.begin(), ab.end(), nullptr, false);
   if (!added.is_array()) {
@@ -662,7 +669,8 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
         return false;
       }
       // character_symbols() only looks up single valid UTF-8 characters (with ' ' mapped to U+2581).
-      if (utf8_char_len(text, 0) == text.size()) indexed_ids.push_back(i);
+      if (decode_utf8_char(reinterpret_cast<const uint8_t*>(text.data()), text.size()) == text.size())
+        indexed_ids.push_back(i);
     }
   } else {
     if (ignore_merges_) indexed_ids.reserve(size_t(n));
@@ -720,8 +728,6 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
       }
     }
   }
-  std::fill(std::begin(ascii_char_id_), std::end(ascii_char_id_), -1);
-  metaspace_id_ = -1;
   if (symbols_by_text_) {
     for (int b = 0; b < 128; ++b) {
       const char ch = static_cast<char>(b);
@@ -731,7 +737,11 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
     metaspace_id_ = find_by_bytes(std::string_view("\xE2\x96\x81", 3));
   }
   auto mb = file.blob("tokenizer.merges");
-  const size_t nm = mb.size() / 12;
+  if (mb.size() % kMergeRecordBytes != 0) {
+    *err = "tokenizer.merges blob is truncated";
+    return false;
+  }
+  const size_t nm = mb.size() / kMergeRecordBytes;
   if (nm > 0) {
     static_assert(sizeof(MergeEntry) == 16);
     size_t cap = 16;
@@ -783,7 +793,6 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   }
   // Each a special token: render_request writes a raw prompt's prefix as its tokens' text where special tokens are
   // read, which must give these tokens back.
-  prefix_.clear();
   const nlohmann::json none = nlohmann::json::array();
   const auto& prefix = t.contains("prefix_ids") ? t["prefix_ids"] : none;
   if (!prefix.is_array()) {
@@ -798,6 +807,7 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
     }
     prefix_.push_back(static_cast<int32_t>(v));
   }
+  loaded = true;
   return true;
 }
 
@@ -1073,7 +1083,7 @@ void Tokenizer::character_symbols(std::string_view piece, std::vector<int32_t>* 
       i += 3;
       continue;
     }
-    const size_t len = utf8_char_len(piece, i);
+    const size_t len = decode_utf8_char(p + i, n - i);
     if (len == 0) {  // not a character: the byte alone
       sym->push_back(byte_id_[b]);
       ++i;
@@ -1416,7 +1426,11 @@ std::string StreamDecoder::feed(const int32_t* ids, int n) {
   while (back < 4 && back < pending_.size()) {
     unsigned char c = static_cast<unsigned char>(pending_[pending_.size() - 1 - back]);
     if ((c & 0xC0) != 0x80) {  // a lead byte or ASCII
-      int need = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+      const int need = c < 0x80                   ? 1
+                       : (c >= 0xC2 && c <= 0xDF) ? 2
+                       : (c >= 0xE0 && c <= 0xEF) ? 3
+                       : (c >= 0xF0 && c <= 0xF4) ? 4
+                                                  : 1;
       if (static_cast<int>(back) + 1 < need) cut = pending_.size() - 1 - back;
       break;
     }

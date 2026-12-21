@@ -107,14 +107,17 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
     if (const auto ty = t_it->find("type"); ty != t_it->end() && !ty->is_null()) {
       if (!ty->is_string()) return *err = "thinking.type must be a string", false;
       t = ty->get<std::string>();
+      if (t != "enabled" && t != "disabled" && t != "adaptive")
+        return *err = "thinking.type must be enabled, disabled, or adaptive", false;
     }
     request_kwargs["enable_thinking"] = t != "disabled";
     enabled = t == "enabled";
     // The most tokens the reply thinks: its thinking is closed when they are spent (core/exec/thinking_budget.h).
-    if (const auto b = t_it->find("budget_tokens"); t != "disabled" && b != t_it->end() && !b->is_null()) {
-      if (!b->is_number_integer() || b->get<int64_t>() < 1)
-        return *err = "thinking.budget_tokens must be a positive integer", false;
-      in->thinking_budget = int(std::min<int64_t>(b->get<int64_t>(), INT_MAX));
+    if (t != "disabled") {
+      if (!read_optional_token_limit(*t_it, "budget_tokens", false, nullptr, &in->thinking_budget, err)) {
+        *err = "thinking." + *err;
+        return false;
+      }
     }
   } else if (!s->cfg.chat_defaults.contains("enable_thinking") && !s->cfg.chat_defaults.contains("reasoning_effort")) {
     // No thinking asked for: none, as Anthropic's API gives (a client that wants it says so; Claude Code sends
@@ -201,7 +204,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
                  {"model", model},
                  {"content", content},
                  {"stop_reason", stop_reason(c.result, int(c.calls.size()))},
-                 {"stop_sequence", c.result.stop_string.empty() ? ojson(nullptr) : ojson(c.result.stop_string)},
+                 {"stop_sequence", str_or_null(c.result.stop_string)},
                  {"usage", usage_json(c.result)}};
     return send_json(res, 200, out);
   }
@@ -336,7 +339,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
                  event("message_delta",
                        {{"type", "message_delta"},
                         {"delta", {{"stop_reason", stop_reason(r, calls)},
-                                   {"stop_sequence", r.stop_string.empty() ? ojson(nullptr) : ojson(r.stop_string)}}},
+                                   {"stop_sequence", str_or_null(r.stop_string)}}},
                         {"usage", usage_json(r)}}) &&
                  event("message_stop", {{"type", "message_stop"}});
             return true;

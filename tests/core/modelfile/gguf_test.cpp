@@ -954,6 +954,75 @@ void padded_four_dim_tensors() {
   fs::remove_all(tmp, ec);
 }
 
+void nested_array_peek() {
+  auto append_u32 = [](std::vector<uint8_t>* b, uint32_t v) {
+    const size_t at = b->size();
+    b->resize(at + 4);
+    std::memcpy(b->data() + at, &v, 4);
+  };
+  auto append_u64 = [](std::vector<uint8_t>* b, uint64_t v) {
+    const size_t at = b->size();
+    b->resize(at + 8);
+    std::memcpy(b->data() + at, &v, 8);
+  };
+  auto append_str = [&](std::vector<uint8_t>* b, const std::string& s) {
+    append_u64(b, s.size());
+    b->insert(b->end(), s.begin(), s.end());
+  };
+  std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+  append_u32(&buf, 3);  // version
+  append_u64(&buf, 1);  // 1 tensor
+  append_u64(&buf, 2);  // 2 kv pairs
+  // KV 1: nested array [[10, 20], [30]]
+  append_str(&buf, "meta.nested");
+  append_u32(&buf, 9);  // GGUF_TYPE_ARRAY
+  append_u32(&buf, 9);  // element type: GGUF_TYPE_ARRAY
+  append_u64(&buf, 2);  // 2 inner arrays
+  append_u32(&buf, 5);  // inner[0]: INT32
+  append_u64(&buf, 2);
+  append_u32(&buf, 10);
+  append_u32(&buf, 20);
+  append_u32(&buf, 5);  // inner[1]: INT32
+  append_u64(&buf, 1);
+  append_u32(&buf, 30);
+  // KV 2: general.architecture = "qwen35"
+  append_str(&buf, "general.architecture");
+  append_u32(&buf, 8);
+  append_str(&buf, "qwen35");
+  // Tensor info
+  append_str(&buf, "w");
+  append_u32(&buf, 1);
+  append_u64(&buf, 1);
+  append_u32(&buf, 0);  // F32
+  append_u64(&buf, 0);
+  while (buf.size() % 32 != 0) buf.push_back(0);
+  append_u32(&buf, 0);
+
+  ModelFile::Contents c;
+  std::string err;
+  check(modelfile::read_gguf(buf.data(), buf.size(), "nested.gguf", &c, &err, /*need_tokenizer=*/false),
+        "valid GGUF with nested array metadata loads: " + err);
+  const GgufPeek p = gguf_peek_prefix(std::string(reinterpret_cast<const char*>(buf.data()), buf.size()));
+  check(p.valid && p.arch == "qwen35" && p.tensors == 1 && p.first_tensor == "w",
+        "gguf_peek_prefix accepts valid GGUF containing nested array metadata");
+
+  // Arrays nested deeper than GGUF's limit (8) must be rejected cleanly by gguf_peek_prefix.
+  std::vector<uint8_t> deep = {'G', 'G', 'U', 'F'};
+  append_u32(&deep, 3);
+  append_u64(&deep, 0);
+  append_u64(&deep, 1);
+  append_str(&deep, "meta.deep");
+  append_u32(&deep, 9);
+  for (int d = 0; d < 9; ++d) {
+    append_u32(&deep, 9);
+    append_u64(&deep, 1);
+  }
+  append_u32(&deep, 5);
+  append_u64(&deep, 0);
+  check(!gguf_peek_prefix(std::string(reinterpret_cast<const char*>(deep.data()), deep.size())).valid,
+        "gguf_peek_prefix rejects arrays nested deeper than 8");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -975,5 +1044,6 @@ int main(int argc, char** argv) {
   dflash_gguf_peek_and_open(dir);
   qwen4_pretokenizer();
   padded_four_dim_tensors();
+  nested_array_peek();
   return flyx::test::finish("gguf_test");
 }

@@ -16,6 +16,7 @@
 #include "apps/common/defaults.h"
 #include "apps/common/numbers.h"
 #include "apps/flyx-server/drafter_speeds.h"
+#include "apps/flyx-server/http_util.h"
 #include "core/interfaces/options.h"
 #include "core/modelfile/modelfile.h"
 #include "core/os/env.h"
@@ -35,8 +36,6 @@ using os::to_path;
 std::string naming(const std::string& model, const std::string& why) {
   return why.find(model) != std::string::npos ? why : model + ": " + why;
 }
-
-ojson str_or_null(const std::string& s) { return s.empty() ? ojson(nullptr) : ojson(s); }
 
 ojson want_json(const ModelHost::Want& w) {
   return {{"model", w.model},

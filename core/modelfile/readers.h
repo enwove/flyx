@@ -149,6 +149,7 @@ bool is_config_dir(const std::string& path, const char* config_file, const PathA
 bool read_bounded_json_file(const std::filesystem::path& file, uint64_t max_bytes, const std::string& what,
                             const std::string& limit_desc, nlohmann::json* out, std::string* err);
 bool open_safetensors(const std::string& path, SafetensorsFile* out, std::string* err);
+bool read_safetensors_shape(const nlohmann::json& entry, std::vector<int64_t>* out, std::string* err);
 bool fill_safetensors_view(const SafetensorsFile& sf, const nlohmann::json& entry, int dtype,
                            const std::vector<int64_t>& shape, flyx_tensor_view* out, std::string* err);
 

@@ -753,7 +753,7 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
       std::copy(tmp.begin(), tmp.end(), &KC[(size_t(pos) * nkv + j) * hd]);
       std::copy(&v[(size_t(r) * nkv + j) * hd], &v[(size_t(r) * nkv + j) * hd] + hd, &VC[(size_t(pos) * nkv + j) * hd]);
     }
-    if (M->kv_format == flyx::kv_storage::KvFormat::nvfp4 && B.window == 0 && !B.has_indexer &&
+    if (M->kv_format == flyx::kv_storage::KvFormat::nvfp4 && B.window == 0 &&
         M->states[size_t(B.kv)].layers == 1 && hd <= 256 && hd % 16 == 0) {
       round_kv_nvfp4(nkv, hd, &KC[size_t(pos) * nkv * hd]);
       round_kv_nvfp4(nkv, hd, &VC[size_t(pos) * nkv * hd]);
@@ -1701,7 +1701,7 @@ void mtp_qkv(RefSeq* s, const flyx_attn_block& A, const double* x, int pos, doub
     std::copy(tmp.begin(), tmp.end(), &mK[(size_t(pos) * nkv + j) * hd]);
     std::copy(&v[size_t(j) * hd], &v[size_t(j) * hd] + hd, &mV[(size_t(pos) * nkv + j) * hd]);
   }
-  if (M->kv_format == flyx::kv_storage::KvFormat::nvfp4 && A.window == 0 && !A.has_indexer &&
+  if (M->kv_format == flyx::kv_storage::KvFormat::nvfp4 && A.window == 0 &&
       M->states[size_t(A.kv)].layers == 1 && hd <= 256 && hd % 16 == 0) {
     round_kv_nvfp4(nkv, hd, &mK[size_t(pos) * nkv * hd]);
     round_kv_nvfp4(nkv, hd, &mV[size_t(pos) * nkv * hd]);

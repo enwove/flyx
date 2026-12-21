@@ -85,9 +85,12 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       return no("a sparse attention block of head dim 512, reading another's K/V, or with a norm after o, "
                 "proportional rotary or a scale of its own");
     const KvSpec& kv_spec = m->states.kv[size_t(a->kv)];
-    if (kv_spec.nvfp4() && a->index_state >= 0)
-      return no("NVFP4 K/V on a sparse (QSA) attention layer is not supported yet (--kv fp8 or 16)");
-    if (kv_spec.nvfp4() && !kv_nvfp4_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
+    if (kv_spec.nvfp4() && a->index_state >= 0 && m->opt.qsa_host_store != kQsaStoreAuto &&
+        m->opt.qsa_host_store != kQsaStoreExact)
+      return no("qsa_host_store other than auto/exact is not supported with --kv nvfp4 "
+                "(NVFP4 K/V is already 4-bit packed in host memory)");
+    // A QSA layer reads NVFP4 and FP8 caches of any shape (qsa_selected_attention, in prompt passes too: layers.cpp).
+    if (kv_spec.nvfp4() && a->index_state < 0 && !kv_nvfp4_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
                     : "an NVFP4 KV cache needs head dim 256 or less with 1, 2 or 4 query heads per KV head, 6 at head "
@@ -1055,7 +1058,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
       const QsaCache& c = kb.qsa;
       if (s->position <= c.sink || s->position - c.sink > s->m->qsa_stage_positions) continue;
       if (c.row != s->m->qsa_stage_row || c.nkv != s->m->qsa_stage_nkv ||
-          (kb.ks != nullptr) != s->m->qsa_stage_fp8)
+          kb.fmt != s->m->qsa_stage_fmt)
         continue;
       qsa_staged.push_back(a->kv);
     }

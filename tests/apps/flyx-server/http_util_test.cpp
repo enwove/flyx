@@ -720,6 +720,23 @@ void test_read_sampling() {
         "explicit HTTP top_p zero requests one candidate");
 
   request = {};
+  err.clear();
+  check(read_sampling({{"top_p", 1e-50}, {"top_k", 20}}, false, &request, &mode, &err) &&
+            request.top_k == 1 && request.top_p == 1.f,
+        "tiny top_p underflowing to 0.0f still requests greedy one candidate");
+
+  for (const ojson& bad_k : {ojson(0.5), ojson(1.9), ojson("5"), ojson(true)}) {
+    request = {};
+    err.clear();
+    check(!read_sampling({{"top_k", bad_k}}, false, &request, &mode, &err) && err.find("top_k") != std::string::npos,
+          "non-integer top_k refused: " + bad_k.dump());
+  }
+  request = {};
+  err.clear();
+  check(read_sampling({{"top_k", -1}}, false, &request, &mode, &err) && request.top_k == 0,
+        "top_k -1 disables top_k");
+
+  request = {};
   explicit_profile = true;
   check(read_sampling(ojson::object(), true, &request, &mode, &err, &explicit_profile) &&
             mode == Mode::Thinking && !explicit_profile,
