@@ -1,11 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// DeepSeek's lightning indexer (ABI 142 index_mode DSA) on the float64 reference backend.  one_block.h's DsaModel (an
+// DeepSeek's lightning indexer (ABI 142 index_mode DSA) through the backend ABI.  one_block.h's DsaModel (an
 // embedding, NemoChonk's attention at test sizes, a head) with random weights gives, prefilled, every row's logits as
 // backend_abi.h's flyx_attn_block says, computed here from that text alone: a row's index key written before its
 // scores (its own competes), every position while there are no more than token_budget, else the token_budget best
 // positions by score, equal scores to the earlier one.  With index keys of 16 and of 32 bits, in one pass and in two
 // (the second's rows score the first's keys, kept in the INDEXER state); and the rows past the budget do read fewer
 // positions (their logits are not dense attention's).
+//
+//   cpu_ref_dsa_test [BACKEND]   (cpu_ref; cuda: the CUDA backend's float32 kernels on weights whose values are bf16
+//                                 values, which it holds exactly, and its binary16 K/V cache, against the same text)
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +22,7 @@
 #include "ops/dtype/ref.h"
 #include "ops/norm/ref.h"
 #include "tests/backends/cpu_ref/one_block.h"
+#include "tests/backends/cpu_ref/place_resident.h"
 #include "tests/common/check.h"
 
 namespace {
@@ -71,8 +75,9 @@ std::vector<int> selected(const DsaModel& m, const std::vector<Vec>& keys, const
   return all;
 }
 
-// Every row's logits for tokens from position 0; dense: every row attends to every position up to its own.
-std::vector<Vec> expected(const DsaModel& m, const std::vector<int32_t>& tokens, bool dense) {
+// Every row's logits for tokens from position 0; dense: every row attends to every position up to its own; kv16: K and
+// V cached as binary16 values (a backend's binary16 K/V cache).
+std::vector<Vec> expected(const DsaModel& m, const std::vector<int32_t>& tokens, bool dense, bool kv16) {
   const flyx_attn_block& a = m.blocks[DsaModel::kAttn].attn;
   const flyx_head_block& head = m.blocks[DsaModel::kHead].head;
   const int H = a.hidden, D = a.index_dim, hd = a.head_dim, T = int(tokens.size());
@@ -85,6 +90,9 @@ std::vector<Vec> expected(const DsaModel& m, const std::vector<int32_t>& tokens,
     flyx::ops::rmsnorm(x.data(), tensor_of(m, a.norm.w).data(), H, a.norm.eps, a.norm.offset, h.data());
     k.push_back(times(m, a.k, h));
     v.push_back(times(m, a.v, h));
+    if (kv16)
+      for (Vec* cached : {&k.back(), &v.back()})
+        for (double& e : *cached) e = flyx::ops::round_kv16(e);
     Vec key(D);
     flyx::ops::layernorm(times(m, a.index_k, h).data(), tensor_of(m, a.index_k_out.w).data(),
                          tensor_of(m, a.index_k_out.b).data(), D, a.index_k_out.eps, key.data());
@@ -118,15 +126,19 @@ std::vector<Vec> expected(const DsaModel& m, const std::vector<int32_t>& tokens,
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   flyx::EngineOptions eo;
-  eo.backend = "cpu_ref";
+  eo.backend = argc > 1 ? argv[1] : "cpu_ref";
+  const bool float32 = eo.backend != "cpu_ref";
+  // the logits come back as float32; a float32 backend's sums in their order besides
+  const double kTol = float32 ? 2e-5 : 1e-6;
   std::unique_ptr<flyx::os::DynLib> lib;
   const flyx_backend_api* api = nullptr;
   flyx_device_info info{};
   std::string err;
-  if (!flyx::open_backend(eo, &lib, &api, &info, &err)) return std::fprintf(stderr, "cpu_ref: %s\n", err.c_str()), 1;
+  if (!flyx::open_backend(eo, &lib, &api, &info, &err))
+    return std::fprintf(stderr, "%s: %s\n", eo.backend.c_str(), err.c_str()), 1;
   std::mt19937 rng(20261219);
   std::uniform_int_distribution<int32_t> token(0, DsaModel::kVocab - 1);
   std::vector<int32_t> tokens(kTokens);
@@ -143,15 +155,22 @@ int main() {
     DsaModel model;
     std::uniform_real_distribution<float> value(-0.25f, 0.25f);
     for (std::vector<float>& t : model.data)  // in place: the views keep pointing at them
-      for (float& e : t) e = value(rng);
+      for (float& e : t) e = float32 ? float(flyx::ops::round_bf16(value(rng))) : value(rng);
     model.attn().index_key_bits = bits;
     const std::string with = "keys of " + std::to_string(bits) + " bits";
-    const std::vector<Vec> want = expected(model, tokens, false), dense = expected(model, tokens, true);
+    const std::vector<Vec> want = expected(model, tokens, false, float32),
+                           dense = expected(model, tokens, true, float32);
     flyx_open_options opts{};
     flyx_bmodel* bm = nullptr;
     flyx_plan* plan = nullptr;
-    if (api->open(&model.desc, &opts, &bm) != 0 || api->lower(bm, &prefill, &plan) != 0) {
-      check(false, with + ": the model opens and its prefill lowers (" + api->last_error() + ")");
+    flyx::test::cpu_ref::Placed placed;
+    std::string placing;
+    if (api->open(&model.desc, &opts, &bm) == 0 && float32)
+      placing = flyx::test::cpu_ref::place_resident(
+          api, bm, {DsaModel::kEmbed, kTokens, 1, kTokens + FLYX_MAX_ROWS}, &placed);
+    if (!bm || !placing.empty() || api->lower(bm, &prefill, &plan) != 0) {
+      check(false, with + ": the model opens and its prefill lowers (" + (placing.empty() ? api->last_error() :
+                                                                                             placing) + ")");
       if (bm) api->close(bm);
       continue;
     }
@@ -163,6 +182,7 @@ int main() {
       double worst = 0, from_dense = 0;
       bool ok = true;
       for (int n : passes) {
+        ok = ok && (!float32 || api->enter_prefill(bm, placed.prefill.c_pass()) == 0);
         ok = ok && api->prefill(plan, seq, tokens.data() + first, n, nullptr) == 0;
         std::vector<float> got(DsaModel::kVocab);
         for (int r = 0; ok && r < n; ++r) {
@@ -178,7 +198,8 @@ int main() {
       }
       const std::string why = ok ? "" : std::string(" (") + api->last_error() + ")";
       check(ok, what + ": prefilled, every row's logits read" + why);
-      check(ok && worst <= 1e-6, what + ": every row as backend_abi.h's DSA gives it (worst " + sci(worst) + " apart)");
+      check(ok && worst <= kTol, what + ": every row as backend_abi.h's DSA gives it (worst " + sci(worst) +
+                                     " apart)");
       check(from_dense > 1e-3, what + ": the rows past the budget read fewer positions than dense attention (" +
                                    sci(from_dense) + " apart)");
       api->seq_free(seq);
@@ -188,5 +209,5 @@ int main() {
     api->plan_free(plan);
     api->close(bm);
   }
-  return flyx::test::finish("cpu_ref_dsa_test");
+  return flyx::test::finish(float32 ? "cpu_ref_dsa_test " + eo.backend : std::string("cpu_ref_dsa_test"));
 }

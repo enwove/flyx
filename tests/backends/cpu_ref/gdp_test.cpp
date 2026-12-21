@@ -21,9 +21,8 @@
 #include <vector>
 
 #include "core/exec/engine.h"
-#include "core/interfaces/resource_manifest.h"
-#include "core/plan/resource_walk.h"
 #include "tests/backends/cpu_ref/one_block.h"
+#include "tests/backends/cpu_ref/place_resident.h"
 #include "tests/common/check.h"
 
 namespace {
@@ -31,6 +30,7 @@ namespace {
 using flyx::test::check;
 using flyx::test::cpu_ref::kHidden;
 using flyx::test::cpu_ref::OneBlock;
+using flyx::test::cpu_ref::Placed;
 using Vec = std::vector<double>;
 
 constexpr int kVocab = 32, kDk = 32, kDv = 16, kConv = 4;
@@ -221,86 +221,6 @@ int argmax(const Vec& v) { return int(std::max_element(v.begin(), v.end()) - v.b
 
 constexpr int kPassRows = 16, kRoundRows = 3, kContext = 64;
 
-// The resource plans of a backend that takes its weights through them (the CUDA backend's load): the model's three
-// weight objects, every one resident, for prefill passes and for rounds.
-struct Placed {
-  flyx::plan::FlatResourcePlan prefill, round;
-};
-
-// Reserves and places the model's weights (embedding, the GDN block's, head) and enters prefill; empty or the error.
-std::string place_resident(const flyx_backend_api* api, flyx_bmodel* bm, Placed* out) {
-  using namespace flyx::interfaces;
-  auto manifest = [](const std::vector<uint64_t>* sizes) {
-    ResourceManifest m;
-    auto add = [&](const char* name, ObjectKind kind, OwnerKind owner, int index) {
-      ResourceObject o;
-      o.name = name;
-      o.kind = kind;
-      o.owner = {owner, index};
-      const size_t at = m.objects.size();
-      o.bytes = sizes && at < sizes->size() && (*sizes)[at] > 0 ? (*sizes)[at] : uint64_t(1024);
-      return m.add_object(o);
-    };
-    const int embed = add("embed", ObjectKind::embed_weights, OwnerKind::model, 0);
-    const int layer = add("L0.dense", ObjectKind::dense_weights, OwnerKind::layer, 0);
-    const int head = add("head", ObjectKind::head_weights, OwnerKind::model, 1);
-    auto step = [&](StepKind kind, const char* name, int visit, int object) {
-      ResourceStep s;
-      s.kind = kind;
-      s.name = name;
-      s.visit = visit;
-      s.physical_layer = visit;
-      s.uses.push_back({object, 0, m.objects[size_t(object)].bytes, Access::read, 0, 0, 0, 0});
-      m.steps.push_back(s);
-    };
-    step(StepKind::embed, "embed", -1, embed);
-    step(StepKind::layer, "L0", 0, layer);
-    step(StepKind::head, "head", -1, head);
-    return m;
-  };
-  auto resident = [](const ResourceManifest& m) {
-    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
-    wp.keep.assign(m.objects.size(), flyx::plan::Keep::resident);
-    return wp;
-  };
-  auto failed = [&](const char* what) { return std::string(what) + ": " + api->last_error(); };
-  ManifestRequest req{};
-  req.phase = ManifestPhase::prefill;
-  req.rows = req.pass_rows = kPassRows;
-  req.context = kContext;
-  const flyx_node embed{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0};
-  flyx_program pass{};
-  pass.phase = FLYX_PHASE_PREFILL;
-  pass.max_rows = kPassRows;
-  pass.n_nodes = 1;
-  pass.nodes = &embed;
-  pass.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
-  uint64_t workspace = 0, carried_per_row = 0;
-  if (api->prefill_workspace(bm, &pass, &workspace, &carried_per_row) != 0) return failed("prefill_workspace");
-  // the objects' sizes as the backend holds them, then the plans of those
-  const ResourceManifest probe_manifest = manifest(nullptr);
-  const flyx::plan::WalkPlan probe_wp = resident(probe_manifest);
-  const auto probe_walk = flyx::plan::walk(probe_manifest, probe_wp);
-  std::vector<uint64_t> sizes(probe_manifest.objects.size(), 0);
-  auto probe = flyx::plan::flatten_resource_plan(probe_manifest, probe_walk, req, workspace, nullptr, &probe_wp,
-                                                 nullptr);
-  flyx_res_layout reserve = probe.make_layout();
-  reserve.out_object_bytes = sizes.data();
-  if (api->reserve_resources(bm, &reserve) != 0) return failed("reserve_resources");
-  const ResourceManifest m = manifest(&sizes);
-  const flyx::plan::WalkPlan wp = resident(m);
-  const auto walked = flyx::plan::walk(m, wp);
-  out->prefill = flyx::plan::flatten_resource_plan(m, walked, req, workspace, nullptr, &wp, nullptr);
-  const flyx_res_layout place = out->prefill.make_layout();
-  if (api->place_weights(bm, &place) != 0) return failed("place_weights");
-  if (api->enter_prefill(bm, out->prefill.c_pass()) != 0) return failed("enter_prefill");
-  ManifestRequest round = req;
-  round.phase = ManifestPhase::decode;
-  round.rows = round.pass_rows = round.round_rows = kRoundRows;
-  out->round = flyx::plan::flatten_resource_plan(m, walked, round, 0, nullptr, &wp, nullptr);
-  return {};
-}
-
 class Run {
  public:
   // place: the backend takes its weights through resource plans (place_resident), entered before each prefill and
@@ -314,7 +234,8 @@ class Run {
       return;
     }
     if (place_) {
-      error = place_resident(api_, bm_, &placed_);
+      error = flyx::test::cpu_ref::place_resident(api_, bm_, {GdpModel::kEmbed, kPassRows, kRoundRows, kContext},
+                                                  &placed_);
       if (!error.empty()) return;
     }
     const flyx_node pre[] = {{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0}, {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},

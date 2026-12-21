@@ -591,8 +591,8 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     a.index_heads = b.index_heads;
     a.group = b.group_size;
     a.budget = b.token_budget;
-    a.index_q_norm = norm(L, b.index_q_norm);
-    a.index_k_norm = norm(L, b.index_k_norm);
+    // QSA's per-head query and key norms; DSA has none (dsa_refusal: weights -1), its keys' LayerNorm is index_k_out
+    if (!dsa) a.index_q_norm = norm(L, b.index_q_norm), a.index_k_norm = norm(L, b.index_k_norm);
     if (dsa) {  // its open rules: dsa_refusal (abi_modes_implemented, in abi142_refusal's block loop)
       a.index_mode = FLYX_INDEX_DSA;
       a.key_bits = b.index_key_bits;

@@ -1178,6 +1178,9 @@ if(TARGET flyx-cuda)
   # cpu_ref_gdp's gated delta product through the CUDA backend against the same formulas (its weights bf16 values).
   add_dependencies(cpu_ref_gdp_test flyx-cuda)
   flyx_register_test(cuda_gdp cpu_ref_gdp_test cuda)
+  # cpu_ref_dsa's DSA attention through the CUDA backend against the same text (its weights bf16 values).
+  add_dependencies(cpu_ref_dsa_test flyx-cuda)
+  flyx_register_test(cuda_dsa cpu_ref_dsa_test cuda)
   add_dependencies(unified_load_test flyx-cuda)
   flyx_register_test(cuda_unified_load unified_load_test --cuda ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_unified_load PROPERTIES FIXTURES_REQUIRED assets)
