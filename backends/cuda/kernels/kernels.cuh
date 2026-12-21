@@ -1584,36 +1584,36 @@ struct SparseIndex {
 // of this pass and of a round before it (wide_rows) leave of its tail, less a group: a selected group from there on is
 // read in the ring (`window`, when set, at most that many: an ablation).  trace (qsa_trace, null: none): per tile its
 // first row's position and selected groups, trace_cap tiles round.
-// QSA host store modes: auto (-1, resolves by qsa_store_resolve: q4_0 over a binary16 cache, exact over an FP8 one),
-// exact (0), sym4 (1, emulated: 32 values a scale, amax/7), q4_0 (2, packed: WHT + ggml Q4_0, 18 B per 32 vals),
-// k8v4 (3, packed: K native FP8 when kv_fp8 else INT8 64-val blocks, V packed WHT + Q4_0), nvfp4 (4, emulated: E2M1
-// codes, E4M3 scale per 16, K transformed).  The transform and formats follow Basalt's kv_q4 / kv_q8 / kv_fp4
+// QSA host store modes: auto (-1, resolves by qsa_store_resolve: q4_0 over a binary16 cache, exact over an FP8 or
+// NVFP4 one), exact (0), sym4 (1, emulated: 32 values a scale, amax/7), q4_0 (2, packed: WHT + ggml Q4_0, 18 B per 32
+// vals), k8v4 (3, packed: K native FP8 when kv_fp8 else INT8 64-val blocks, V packed WHT + Q4_0), nvfp4 (4, emulated:
+// E2M1 codes, E4M3 scale per 16, K transformed).  The transform and formats follow Basalt's kv_q4 / kv_q8 / kv_fp4
 // (docs/prior-art.md).
 constexpr int kQsaStoreAuto = -1, kQsaStoreExact = 0, kQsaStoreSym4 = 1, kQsaStoreQ4_0 = 2, kQsaStoreK8V4 = 3,
               kQsaStoreNvfp4 = 4;
 __host__ __device__ inline bool qsa_store_packed(int mode) {
   return mode == kQsaStoreQ4_0 || mode == kQsaStoreK8V4;
 }
-// auto: q4_0 over a binary16 cache (power-of-two head dims 32..256; exact otherwise); exact over an FP8 cache, whose
-// own rounding the 4-bit store would add to (docs/design/numerics.md: Flash-Next's KL with FP8 K/V and q4_0 or k8v4
-// past the owner's bar at 256K, with exact under it).
-inline int qsa_store_resolve(int opt_mode, int hd, bool fp8) {
+// auto: q4_0 over a binary16 cache (power-of-two head dims 32..256; exact otherwise); exact over FP8 and NVFP4 caches
+// (over FP8, q4_0 or k8v4 added rounding past the owner's bar at 256K; NVFP4 is already 4-bit packed in host memory).
+inline int qsa_store_resolve(int opt_mode, int hd, kv_storage::KvFormat fmt) {
   const bool valid_hd = hd >= 32 && hd <= 256 && (hd & (hd - 1)) == 0;
-  if (opt_mode == kQsaStoreAuto) return valid_hd && !fp8 ? kQsaStoreQ4_0 : kQsaStoreExact;
+  if (opt_mode == kQsaStoreAuto)
+    return valid_hd && fmt == kv_storage::KvFormat::binary16 ? kQsaStoreQ4_0 : kQsaStoreExact;
   return opt_mode;
 }
-__host__ __device__ inline int qsa_host_k_row(int mode, int nkv, int hd, bool fp8) {
+__host__ __device__ inline int qsa_host_k_row(int mode, int nkv, int hd, kv_storage::KvFormat fmt) {
   if (mode == kQsaStoreQ4_0) return nkv * (hd / 32) * 18;
   if (mode == kQsaStoreK8V4) {
-    if (fp8) return nkv * hd;
+    if (fmt == kv_storage::KvFormat::fp8) return nkv * hd;
     const int blk = hd >= 64 ? 64 : hd;
     return nkv * (hd / blk) * (2 + blk);
   }
-  return nkv * hd * (fp8 ? 1 : 2);
+  return int(kv_storage::row_bytes(nkv, hd, fmt));
 }
-__host__ __device__ inline int qsa_host_v_row(int mode, int nkv, int hd, bool fp8) {
+__host__ __device__ inline int qsa_host_v_row(int mode, int nkv, int hd, kv_storage::KvFormat fmt) {
   if (mode == kQsaStoreQ4_0 || mode == kQsaStoreK8V4) return nkv * (hd / 32) * 18;
-  return nkv * hd * (fp8 ? 1 : 2);
+  return int(kv_storage::row_bytes(nkv, hd, fmt));
 }
 // Reuse distances of a tile's groups that the cache keeps (not below sink, not in the ring's window): how many tiles
 // since the group was last selected, in log2 buckets (bucket b: [2^b, 2^(b+1)) tiles), groups never selected before

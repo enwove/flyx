@@ -1350,8 +1350,9 @@ size_t prefill_set_bytes(const flyx_bmodel* m, int rows, int sub) {
 paged::QsaStageLayout qsa_stage_parts(const flyx_bmodel* m) {
   const size_t kv_bytes = size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_row));
   const size_t sc_bytes =
-      m->qsa_stage_fp8 ? size_mul(size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_nkv)), sizeof(float))
-                       : 0;
+      m->qsa_stage_fmt != kv_storage::KvFormat::binary16
+          ? size_mul(size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_nkv)), sizeof(float))
+          : 0;
   const size_t enc_k_bytes = m->qsa_stage_chunk > 0 && m->qsa_stage_enc_k_row > 0
                                  ? size_mul(size_t(m->qsa_stage_chunk), size_t(m->qsa_stage_enc_k_row))
                                  : 0;
@@ -1561,12 +1562,13 @@ void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
 void init_qsa_stage_shape(flyx_bmodel* m) {
   m->qsa_stage_positions = m->qsa_stage_groups = m->qsa_stage_row = m->qsa_stage_nkv = m->qsa_stage_slots = 0;
   m->qsa_stage_enc_k_row = m->qsa_stage_enc_v_row = m->qsa_stage_chunk = 0;
-  m->qsa_stage_fp8 = false;
+  m->qsa_stage_fmt = kv_storage::KvFormat::binary16;
   m->qsa_stage_cap_bytes = 0;
   if (!m || m->opt.qsa_stage != 1 || m->opt.qsa_host == 0 || m->max_ctx <= 0) return;
   int layers = 0, min_sink = INT_MAX, min_group = INT_MAX, max_row = 0, max_nkv = 0;
   int max_enc_k_row = 0, max_enc_v_row = 0;
-  bool any_fp8 = false, any_packed = false;
+  kv_storage::KvFormat stage_fmt = kv_storage::KvFormat::binary16;
+  bool any_packed = false;
   for (const Block& blk : m->blocks) {
     const auto* a = std::get_if<AttnBlock>(&blk);
     if (!a || a->index_state < 0 || a->group <= 0 || a->budget <= 0 || a->kv < 0 ||
@@ -1580,15 +1582,15 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
     ++layers;
     min_sink = std::min(min_sink, sink);
     min_group = std::min(min_group, a->group);
-    max_row = std::max(max_row, k.nkv * k.hd * (k.fp8() ? 1 : 2));
+    max_row = std::max(max_row, int(kv_storage::row_bytes(k.nkv, k.hd, k.fmt)));
     max_nkv = std::max(max_nkv, k.nkv);
-    any_fp8 = any_fp8 || k.fp8();
-    const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8());
+    if (k.scaled()) stage_fmt = k.fmt;
+    const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
     if (qsa_store_packed(mode)) {
       any_packed = true;
       if (!(mode == kQsaStoreK8V4 && k.fp8()))
-        max_enc_k_row = std::max(max_enc_k_row, qsa_host_k_row(mode, k.nkv, k.hd, k.fp8()));
-      max_enc_v_row = std::max(max_enc_v_row, qsa_host_v_row(mode, k.nkv, k.hd, k.fp8()));
+        max_enc_k_row = std::max(max_enc_k_row, qsa_host_k_row(mode, k.nkv, k.hd, k.fmt));
+      max_enc_v_row = std::max(max_enc_v_row, qsa_host_v_row(mode, k.nkv, k.hd, k.fmt));
     }
   }
   if (layers == 0 || m->max_ctx <= min_sink) return;
@@ -1596,7 +1598,7 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
   m->qsa_stage_groups = (m->max_ctx + min_group - 1) / min_group + 1;
   m->qsa_stage_row = max_row;
   m->qsa_stage_nkv = max_nkv;
-  m->qsa_stage_fp8 = any_fp8;
+  m->qsa_stage_fmt = stage_fmt;
   m->qsa_stage_slots = layers >= 2 ? 2 : 1;
   if (any_packed) {
     m->qsa_stage_chunk = std::min(m->qsa_stage_positions, 8192);
@@ -1660,6 +1662,7 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
       m->qsa_stage_kv[i].v = at(lay.v[i]);
       m->qsa_stage_kv[i].ks = static_cast<float*>(at(lay.ks[i]));
       m->qsa_stage_kv[i].vs = static_cast<float*>(at(lay.vs[i]));
+      m->qsa_stage_kv[i].fmt = m->qsa_stage_fmt;
       m->qsa_stage_enc_k[i] = at(lay.enc_k[i]);
       m->qsa_stage_enc_v[i] = at(lay.enc_v[i]);
     }
@@ -2808,16 +2811,16 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
     } else if (m->states.kv[i].sparse) {
       const KvSpec& k = m->states.kv[i];
       const QsaShape qs = qsa_shape(m, int(i));
-      const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8());
+      const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
       // Hosted as alloc_state hosts it: by the cache's own device part (cache_device_positions), never the
       // sequence's scalar (the least of the tiered caches' parts), which can leave a hosted QSA cache's window out
       // (ensure_checkpoint_slot then refuses the checkpoint) or count one kept on the device.
       const int dp = paged::cache_device_positions(s->device_positions_per_cache, ord_i, s->device_positions, s->cap);
       const int v_idx = ckpt_kv_visit[i] >= 0 ? ckpt_kv_visit[i] : ord_i;
       if (!qsa_uses_paged(m, s, int(i), v_idx) && qsa_hosted(m, s, qs, dp) && qsa_store_packed(mode)) {
-        const size_t heads = size_mul(size_t(qs.keep * qs.group), size_t(k.nkv));
-        add(size_mul(size_mul(heads, size_t(k.hd)), k.fp8() ? 1 : sizeof(kv16)), 2);
-        if (k.fp8()) add(size_mul(heads, sizeof(float)), 2);
+        const size_t rows = size_t(qs.keep * qs.group);
+        add(size_mul(rows, kv_row_bytes(k)), 2);
+        if (k.scaled()) add(size_mul(size_mul(rows, size_t(k.nkv)), sizeof(float)), 2);
       }
     }
   };
@@ -3054,9 +3057,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
             kv_visit[size_t(kv_idx)] >= 0 ? kv_visit[size_t(kv_idx)] : target_ord_of[size_t(kv_idx)];
         if (!qsa_uses_paged(m, s, kv_idx, paged_v_i) && qsa_hosted(m, s, qs, cache_dev_pos[size_t(kv_idx)])) {
           // The home below allocates exactly these parts (qsa_home_bytes): its own ledger, never a pageable tier.
-          const int store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8());
-          prio1_base += paged::qsa_home_bytes(s->cap, qsa_host_k_row(store, k.nkv, k.hd, k.fp8()),
-                                              qsa_host_v_row(store, k.nkv, k.hd, k.fp8()), k.nkv, k.fp8())
+          const int store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
+          prio1_base += paged::qsa_home_bytes(s->cap, qsa_host_k_row(store, k.nkv, k.hd, k.fmt),
+                                              qsa_host_v_row(store, k.nkv, k.hd, k.fmt), k.nkv, k.scaled())
                             .pinned();
         }
         if (!tiered_cache(m, k)) continue;
@@ -3313,7 +3316,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       // ring (the fits size them as positions on the device), never fewer than a row keeps (a tile's groups past
       // them come into the session's spill cells), nor more than the context's groups; qsa_slots=N instead
       // (ablation).
-      c.host_store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8());
+      c.host_store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
+      if (k.nvfp4() && c.host_store != kQsaStoreExact)
+        throw std::runtime_error("qsa_host_store other than auto/exact is not supported with --kv nvfp4 "
+                                 "(NVFP4 K/V is already 4-bit packed in host memory)");
       if (c.host_store && (k.hd < 32 || k.hd > 256 || (k.hd & (k.hd - 1)) != 0))
         throw std::runtime_error("qsa_host_store: power-of-two head dims 32 to 256");
       c.exact_window = c.host_store ? qs.keep * qs.group : 0;
@@ -3332,9 +3338,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.slots = std::max(c.slots, qs.keep);
       c.protect = m->opt.qsa_protect;
       c.nkv = k.nkv;
-      c.row = int(size_t(k.nkv) * k.hd * (k.fp8() ? 1 : sizeof(kv16)));
-      c.host_k_row = qsa_host_k_row(c.host_store, k.nkv, k.hd, k.fp8());
-      c.host_v_row = qsa_host_v_row(c.host_store, k.nkv, k.hd, k.fp8());
+      c.row = int(kv_row_bytes(k));
+      c.host_k_row = qsa_host_k_row(c.host_store, k.nkv, k.hd, k.fmt);
+      c.host_v_row = qsa_host_v_row(c.host_store, k.nkv, k.hd, k.fmt);
       positions = b.qsa_cells();
     }
     b.layer_stride = size_t(positions) * k.nkv * k.hd;
@@ -3527,7 +3533,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (qsa) {  // every position in host memory, and the cache's bookkeeping (qsa_cache.cu)
       QsaCache& c = b.qsa;
       // The parts the pinned budget's split counted (qsa_home_bytes: one count for both).
-      const paged::QsaHomeBytes home = paged::qsa_home_bytes(s->cap, c.host_k_row, c.host_v_row, k.nkv, k.fp8());
+      const paged::QsaHomeBytes home = paged::qsa_home_bytes(s->cap, c.host_k_row, c.host_v_row, k.nkv, k.scaled());
       // Shadow accounting (reconcile_home_bytes): what the parts took of the dry count or the host arena; a part the
       // arena could not hold leaves the live count unmeasured.
       const size_t taken_before = s->dry ? s->dry_host_bytes : s->host_arena_off;
@@ -3561,7 +3567,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       // The session's spill cells, which every QSA layer's tiles take in turn: a tile's groups, its rows' keep.
       const size_t spill_cells = size_t(kQsaCacheTile) * m->need.index_keep * c.group;
       s->qsa_spill_kv_bytes = std::max(s->qsa_spill_kv_bytes, spill_cells * size_t(c.row));
-      if (k.fp8()) s->qsa_spill_scale_bytes = std::max(s->qsa_spill_scale_bytes, spill_cells * size_t(k.nkv) * sizeof(float));
+      if (k.scaled())
+        s->qsa_spill_scale_bytes = std::max(s->qsa_spill_scale_bytes, spill_cells * size_t(k.nkv) * sizeof(float));
       if (m->opt.qsa_trace > 0) {
         c.trace_cap = m->opt.qsa_trace;
         c.trace = s->alloc<int>(size_t(c.trace_cap) * (c.keep + 1));
@@ -4143,7 +4150,10 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       s->qsa_spill.ks = reinterpret_cast<float*>(base + 2 * spill_kv_b);
       s->qsa_spill.vs = reinterpret_cast<float*>(base + 2 * spill_kv_b + spill_sc_b);
     }
-    for (int qi : s->qsa_layers) s->kv[size_t(qi)].qsa.spill = s->qsa_spill;
+    for (int qi : s->qsa_layers) {
+      s->kv[size_t(qi)].qsa.spill = s->qsa_spill;
+      s->kv[size_t(qi)].qsa.spill.fmt = s->kv[size_t(qi)].fmt;
+    }
   }
   if (!lse_base && part_b > 0) s->own.part = reinterpret_cast<float*>(pool + spill_b);
   if (gather_b > 0) s->own.gathered = gather_in_lse ? lse_base : pool;
