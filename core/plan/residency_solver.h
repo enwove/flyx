@@ -211,6 +211,9 @@ struct DecodeTransitionContext {
   std::span<const uint8_t> decode_resident_in_other_phase;
   uint64_t decode_held_peak_bytes = 0;
   uint64_t held_granule_bytes = 2ull << 20;
+  // Shared pre-mapped phase pool (WalkOptions::pack_resident_weights_in_pool): pool VA granules stay mapped across
+  // phase=0 <-> phase=1, so returning to decode touches VMM only for fixed-VA KV reloads and net pool growth.
+  bool pack_resident_weights_in_pool = false;
 };
 
 // Prices a WalkResult under a priced three-timeline model of StepExecutor's ring (nominal issue points;

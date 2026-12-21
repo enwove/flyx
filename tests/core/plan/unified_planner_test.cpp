@@ -1091,6 +1091,89 @@ void test_default_trees_need_every_weight_on_device() {
   }
 }
 
+// Regression test for shared-pool repack avoidance and shared-pool VMM pricing in UnifiedPlanner::plan():
+// 1. On a narrow stay-home prefill (rows = 64 < wide_floor) where head_weights sits at offset 0 of a tight decode
+//    pool and collides with the prefill stream arena, eval_stay_home evicts the overlapping bottom slot so the rest
+//    of the pool stays stationary (zero full-pool repack).
+// 2. On a wide prefill (rows = 512) under realistic VMM granule costs, shared-pool VMM pricing charges only net pool
+//    growth (not the entire stream arena), keeping move_to_decode_ms bounded by real copy-back + net growth.
+void test_shared_pool_repack_beats_stay_home() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;  // 2 GiB experts + 500 MiB head + 240 MiB dense = ~2.74 GiB weights
+  MoeRig rig(sh, 31);
+  rig.hw.vmm = VmmCostModel{2 * kMiB, 0.05, 0.25, 0.10};  // ~0.40 ms/granule
+  rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
+  rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
+  rig.hw.host_read_bytes_per_ms = 50.0e6;
+  rig.hw.pcie_mapped_bytes_per_ms = 50.0e6;
+  rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
+
+  UnifiedPlanner planner;
+  PlanRequest dr = rig.req;
+  dr.state.budgets.device_bytes = 2200 * kMiB;
+  dr.state.budgets.pinned_bytes = 4 * kGiB;
+  dr.state.budgets.ram_bytes = 12 * kGiB;
+  dr.state.vmm_cost = rig.hw.vmm;
+  dr.work.is_decode_round = true;
+  dr.work.rows = 1;
+  dr.work.pos_begin = 1;
+  const UnifiedPlan dec = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+  check(dec.ok && dec.manifest, "shared-pool repack test: decode layout ok: " + dec.error);
+  check(!dec.host_read_keys.empty(), "shared-pool repack test: decode layout has cold host_read experts");
+
+  auto live = std::make_shared<ActiveWeightLayout>();
+  live->known_classes_mask = dr.state.active_classes_mask;
+  for (const auto& o : dec.manifest->objects) {
+    if (is_weight_object_kind(o.kind) && o.bytes > 0 && dec.walk_plan.keep[size_t(o.id)] == Keep::resident) {
+      live->resident.emplace(object_key_of(o), ActiveWeightLayout::Entry{o.bytes, /*single_copy=*/false});
+    }
+  }
+
+  // 1. Narrow stay-home prefill (rows = 64): head_weights at offset 0 is evicted from the pool so the remaining
+  //    resident weights keep their decode offsets with zero full-pool repack.
+  {
+    PlanRequest pr = dr;
+    pr.state.decode_budgets = dr.state.budgets;
+    pr.state.weights_on_disk = false;
+    pr.state.active_weights = live;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 64;
+    pr.work.pos_begin = 0;
+
+    const UnifiedPlan pf = planner.plan(pr);
+    check(pf.ok && pf.manifest, "shared-pool repack test: 64-row stay-home plan ok: " + pf.error);
+    int head_id = -1;
+    for (const auto& o : pf.manifest->objects) {
+      if (o.kind == ObjectKind::head_weights) {
+        head_id = o.id;
+        break;
+      }
+    }
+    check(head_id >= 0 && pf.walk_plan.keep[size_t(head_id)] != Keep::resident,
+          "shared-pool repack test: overlapping head_weights at offset 0 evicted to keep pool stationary");
+  }
+
+  // 2. Wide prefill (rows = 512): shared-pool VMM pricing avoids charging full stream_arena VMM on return to decode.
+  {
+    PlanRequest pr = dr;
+    pr.state.decode_budgets = dr.state.budgets;
+    pr.state.weights_on_disk = false;
+    pr.state.active_weights = live;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 512;
+    pr.work.pos_begin = 0;
+
+    const UnifiedPlan pf = planner.plan(pr);
+    check(pf.ok && pf.manifest, "shared-pool repack test: 512-row prefill plan ok: " + pf.error);
+    check(pf.move_to_decode_ms < 120.0,
+          "shared-pool repack test: shared-pool return_to_decode avoids spurious full-arena VMM charge");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1111,6 +1194,7 @@ int main(int argc, char** argv) {
   test_walk_digest();
   test_dflash2_host_codebooks_placement();
   test_default_trees_need_every_weight_on_device();
+  test_shared_pool_repack_beats_stay_home();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();
   if (dump) std::fclose(dump);

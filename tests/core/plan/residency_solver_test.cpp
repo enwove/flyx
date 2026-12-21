@@ -1143,6 +1143,26 @@ void test_decode_transition_ttft_formula(bool tier_only) {
                                       with_trans.transition_vmm_ms)) < 1e-6,
         "ttft = pass + decode_copy_back + kv_reload + trans_vmm");
   check(std::abs(with_trans.total_ms - with_trans.ttft_ms) < 1e-6, "total_ms tracks ttft_ms");
+
+  // Under the shared pre-mapped phase pool (pack_resident_weights_in_pool = true), pool VA granules stay mapped
+  // across phase=0 <-> phase=1: returning to decode charges VMM only for fixed-VA KV reload + net pool growth
+  // (decode_held_peak - prefill_held_peak), NOT for unmapping stream_arena or remapping non-overlapped weights;
+  // similarly count_move_in(..., packed=true) charges 0 unmap granules and maps only net enter - leave growth.
+  plan::DecodeTransitionContext packed_ctx = ctx;
+  packed_ctx.pack_resident_weights_in_pool = true;
+  const plan::PassTiming with_packed = plan::price_walk_pass(m, wp, wr, sp, &packed_ctx);
+  check(with_packed.valid, "packed ttft timing valid");
+  const uint64_t expect_packed_gran = (8 * MiB + 20 * MiB + 2 * MiB - 1) / (2 * MiB);  // kv_reload (8M) + pool_grow (20M)
+  check(std::abs(with_packed.transition_vmm_ms - double(expect_packed_gran) * 1.0) < 1e-6,
+        "packed transition VMM charges only kv_reload + net pool growth");
+  check(with_packed.transition_vmm_ms < with_trans.transition_vmm_ms,
+        "packed transition VMM is strictly smaller than unpacked per-object VMM");
+  const std::vector<uint8_t> all_dev_copy(m.objects.size(), plan::kMoveInDeviceCopy);
+  const plan::MoveInCost mi_packed = plan::count_move_in(m, wp, all_dev_copy, {}, {}, 2 * MiB, /*packed=*/true);
+  const plan::MoveInCost mi_unpacked = plan::count_move_in(m, wp, all_dev_copy, {}, {}, 2 * MiB, /*packed=*/false);
+  check(mi_packed.leave_bytes == 50 * MiB && mi_packed.unmap_granules == 0 && mi_packed.map_granules == 0,
+        "packed move_in leaving weights into shared arena pays 0 VMM unmap/map granules");
+  check(mi_unpacked.unmap_granules > 0, "unpacked move_in still charges unmap granules");
 }
 
 // ---- R2: host DDR shared by the staging thread and the PCIe copy stream (OFFLOAD_REFACTOR.md section 6) ----

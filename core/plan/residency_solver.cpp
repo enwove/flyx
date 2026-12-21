@@ -418,6 +418,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       trans.decode_resident_in_other_phase = input.decode_resident_in_other_phase;
       trans.decode_held_peak_bytes = input.decode_held_peak_bytes;
       trans.held_granule_bytes = base_wopt.held_granule_bytes;
+      trans.pack_resident_weights_in_pool = base_wopt.pack_resident_weights_in_pool;
       ev.timing = price_walk_pass(m, cand_wp, ev.wr, input.speeds,
                                   input.decode_resident_in_other_phase.empty() ? nullptr : &trans);
       // Every candidate (each fallback below included) carries its move from the bound layout before anything
@@ -948,8 +949,12 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
     }
   }
   if (packed) {
-    c.map_granules = ceil_granules(c.h2d_pinned_bytes + c.h2d_pageable_bytes, granule_bytes);
-    c.unmap_granules = ceil_granules(c.leave_bytes, granule_bytes);
+    // Shared pre-mapped phase pool: entering weights reuse granules already mapped for leaving weights, and
+    // leaving weights do not unmap pool granules across phases (plan_translate.cpp keeps the pool mapped at
+    // max(cur_mapped_pool, this_phase_need, other_phase_need)). Only net growth maps granules.
+    const uint64_t enter_bytes = c.h2d_pinned_bytes + c.h2d_pageable_bytes;
+    c.map_granules = enter_bytes > c.leave_bytes ? ceil_granules(enter_bytes - c.leave_bytes, granule_bytes) : 0;
+    c.unmap_granules = 0;
   }
   return c;
 }
@@ -1722,9 +1727,20 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
     tr.h2d_pageable_bytes = out.non_overlappable_pageable_bytes;
     tr.kv_reload_bytes = out.kv_reload_bytes;
     if (speeds.vmm.has_value() && speeds.vmm->valid()) {
-      const uint64_t non_overlapped = out.non_overlappable_pinned_bytes + out.non_overlappable_pageable_bytes;
-      tr.vmm_granules =
-          ceil_granules(non_overlapped + out.kv_reload_bytes + walk_result.stream_arena_bytes, speeds.vmm->granule_bytes);
+      if (transition->pack_resident_weights_in_pool) {
+        // Shared pre-mapped phase pool stays mapped across phase=0 <-> phase=1: returning to decode touches VMM
+        // only for fixed-VA persistent KV reloads and any net growth back up to decode_held_peak_bytes.
+        const uint64_t pool_grow =
+            transition->decode_held_peak_bytes > walk_result.held_peak_bytes
+                ? (transition->decode_held_peak_bytes - walk_result.held_peak_bytes)
+                : 0;
+        tr.vmm_granules = ceil_granules(out.kv_reload_bytes + pool_grow, speeds.vmm->granule_bytes);
+      } else {
+        const uint64_t non_overlapped = out.non_overlappable_pinned_bytes + out.non_overlappable_pageable_bytes;
+        tr.vmm_granules =
+            ceil_granules(non_overlapped + out.kv_reload_bytes + walk_result.stream_arena_bytes,
+                          speeds.vmm->granule_bytes);
+      }
     }
     const TransitionTiming tt = hs.price_transition_components(tr);
     out.decode_copy_back_ms = tt.decode_copy_back_ms;
