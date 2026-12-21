@@ -15,8 +15,8 @@
 // Bits: each output is k_gemm_tc's sum, the k-tiles of 32 in order, two m16n8k16 a k-tile (k 0..15, 16..31) into
 // one float32 accumulator from zero, the output (r, c) at (r % 16, c % 8) of its MMA tile, the fragments from the
 // same 64-byte swizzle (TMA's SWIZZLE_64B is tc_swz), values past M, N and K zeros (a box wholly past the weight
-// rows not copied: its stage rows feed only outputs never stored), and k_gemm_tc's epilogue; the units only decide
-// which block computes an output.
+// rows not copied, and with GLU a gate box's rows past I the up weights' first rows: such stage rows feed only
+// outputs never stored), and k_gemm_tc's epilogue; the units only decide which block computes an output.
 #include <cuda.h>
 
 #include <atomic>

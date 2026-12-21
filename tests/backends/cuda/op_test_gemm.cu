@@ -1059,6 +1059,29 @@ size_t words_differ(const void* a, const void* b, size_t bytes, unsigned long lo
   CK(cudaMemcpy(&d, count, sizeof(d), cudaMemcpyDeviceToHost));
   return size_t(d);
 }
+// The kernels a call launches on `st`, as the kernel nodes of its graph name them (the call captured: nothing runs).
+template <class F>
+std::set<void*> launched_kernels(cudaStream_t st, F&& call) {
+  cudaGraph_t g;
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  call();
+  CK(cudaStreamEndCapture(st, &g));
+  size_t count = 0;
+  CK(cudaGraphGetNodes(g, nullptr, &count));
+  std::vector<cudaGraphNode_t> nodes(count);
+  CK(cudaGraphGetNodes(g, nodes.data(), &count));
+  std::set<void*> kernels;
+  for (cudaGraphNode_t n : nodes) {
+    cudaGraphNodeType type;
+    CK(cudaGraphNodeGetType(n, &type));
+    if (type != cudaGraphNodeTypeKernel) continue;
+    cudaKernelNodeParams p{};
+    CK(cudaGraphKernelNodeGetParams(n, &p));
+    kernels.insert(p.func);
+  }
+  CK(cudaGraphDestroy(g));
+  return kernels;
+}
 }  // namespace
 
 // The prefill GEMM's configurations on a pass's shapes (numerics.md gemm_tc: C, K), bit for bit on the device (the
@@ -1071,7 +1094,9 @@ size_t words_differ(const void* a, const void* b, size_t bytes, unsigned long lo
 // multiple of 32 (136), either activation; y at an odd float offset and rows an odd count of floats apart.
 // gemm_tc_tma itself on each shape and row count: it runs where gemm_tc_tma_supported says, which a device that runs
 // the build's W4A4 GEMM must, and launches nothing elsewhere, nor for a call it cannot map.  With the probe's refusal
-// injected, configuration kTcTma's GEMMs keep their bits (on k_gemm_tc) and gemm_tc_tma launches nothing.
+// injected, configuration kTcTma's GEMMs keep their bits (on k_gemm_tc) and gemm_tc_tma launches nothing.  The
+// kernels configuration kTcTma launches through gemm_tc and gemm_glu_staged (the calls captured) are others than
+// configuration 1's where gemm_tc_tma's run, and configuration 1's elsewhere and under that refusal.
 // Configuration 0 against float64 on sampled outputs (1e-4 to K = 17408; with the activation 1e-2, its bf16
 // rounding).
 void test_gemm_tc_units() {
@@ -1316,6 +1341,30 @@ void test_gemm_tc_units() {
                 "nothing launched; its own answer after (%d %d %d %d)\n", ok ? "ok" : "FAIL", kTcTma, int(refused),
                 int(kept), int(idle), int(back));
     g_fail += !ok;
+    // The kernels configuration kTcTma launches as the engine runs it: equal bits do not tell gemm_tc_tma's from
+    // k_gemm_tc's, which the configuration falls to.
+    cudaStream_t cap;
+    CK(cudaStreamCreateWithFlags(&cap, cudaStreamNonBlocking));
+    Launch on = L;
+    on.st = cap;
+    auto kernels = [&](int cfg, bool glu) {
+      return launched_kernels(cap, [&] {
+        if (glu) gemm_glu_staged(w, nullptr, nullptr, nullptr, N / 2, K, M, on, cfg);
+        else gemm_tc(x, K, w, N, K, y0, N, M, false, on, cfg);
+      });
+    };
+    bool own = true;
+    for (const bool glu : {false, true}) own &= (kernels(kTcTma, glu) != kernels(1, glu)) == tma;
+    gemm_tc_tma_probe_fault_for_test(true);
+    bool fallen = !gemm_tc_tma_supported();  // the device asked here, not within a capture
+    for (const bool glu : {false, true}) fallen &= kernels(kTcTma, glu) == kernels(1, glu);
+    gemm_tc_tma_probe_fault_for_test(false);
+    CK(cudaStreamDestroy(cap));
+    CK(cudaGetLastError());
+    std::printf("  %-4s configuration %d through gemm_tc and gemm_glu_staged launches %s, and configuration 1's with "
+                "the probe refusing gemm_tc_tma's (%d %d)\n", own && fallen ? "ok" : "FAIL", kTcTma,
+                tma ? "other kernels than configuration 1's" : "configuration 1's kernels", int(own), int(fallen));
+    g_fail += !(own && fallen);
     for (void* p : {static_cast<void*>(w), static_cast<void*>(x), static_cast<void*>(y0), static_cast<void*>(y1)})
       CK(cudaFree(p));
   }

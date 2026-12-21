@@ -1616,7 +1616,8 @@ void bench_tc(int argc, char** argv) {
 }
 
 // The prefill GEMM's configurations on Gemma 4's dense shapes at the row counts of short prompts
-// (`cuda_bench tcg [ROWS...]`): us a call and the weights' GB/s, bf16 weights; auto: the default's choice.
+// (`cuda_bench tcg [ROWS...]`): us a call and the weights' GB/s, bf16 weights; auto: the default's choice; "-" for
+// kTcTma where gemm_tc_tma's kernels do not run.
 void bench_tcg(int argc, char** argv) {
   header();
   const Shape shapes[] = {{"12B qkv", 8192, 3840},    {"12B o", 3840, 4096},     {"12B gate|up", 30720, 3840},
@@ -1646,6 +1647,10 @@ void bench_tcg(int argc, char** argv) {
     for (int rows : rows_list) {
       std::printf("%-12s r%-4d", s.name, rows);
       for (int c = -1; c < kTcConfigs; ++c) {
+        if (c == kTcTma && !gemm_tc_tma_supported()) {  // it would time configuration 1's tile
+          std::printf(" %13s", "-");
+          continue;
+        }
         const double ms =
             time_ms([&] { gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0), c); }, 20);
         std::printf(" %s%7.1f(%4.0f)", c < 0 ? "auto" : "", ms * 1e3, gb / (ms / 1e3));
