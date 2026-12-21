@@ -61,6 +61,12 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
   const auto on_cpu = [&](size_t id) {
     return model.locations && id < model.locations->size() && (*model.locations)[id] == ObjectLocation::host_compute;
   };
+  const auto cpu_fit = [&](const ResourceObject& o) -> const DenseCpuFit* {
+    if (!model.dense_cpu || o.owner.kind != OwnerKind::layer) return nullptr;
+    for (const DenseCpuFit& f : *model.dense_cpu)
+      if (f.physical_layer == o.owner.index) return &f;
+    return nullptr;
+  };
   const double hbm_rate = std::max(sp.gpu_hbm_bytes_per_ms, 1.0);
   const double gemm_rate = std::max(sp.effective_flops_per_ms(r), 1.0);
   const double stage_rate =
@@ -69,6 +75,13 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
           : (sp.decode_copy_bytes_per_ms > 0.0 ? sp.decode_copy_bytes_per_ms
                                                : HardwareSpeeds::conservative_defaults().stage_bytes_per_ms);
 
+  // The dense layers the decode dense ring carries or the CPU runs the MLP of: such a round runs step by step with no
+  // captured graph, its copies beside its steps (dense_offload.h dense_ring_round_ms).
+  const DenseRates dense_rates = DenseRates::of(sp);
+  std::vector<DenseRingPiece> ring;
+  int carried = -1;
+  bool off_gpu = false;
+
   double total = 0.0, gpu_only = 0.0;
   for (size_t s = 0; s < m.steps.size(); ++s) {
     const interfaces::ResourceStep& st = m.steps[s];
@@ -76,6 +89,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
     StepWorkEstimate w = model.estimate(m, int(s), r, c);
     const int top_k = std::max(w.moe_top_k, 1);
     const double fpr = w.moe_flops_per_route;
+    const double gemm_row_flops = std::max(0.0, w.compute_flops - w.attn_flops) / double(r);
 
     // Routed experts: the estimate counts the uniform touch share of every group; the round reads each group's
     // distinct touched bytes by its share, wherever the group lives.
@@ -83,11 +97,14 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
     double share_sum = 0.0, cold_cpu_share = 0.0, staged_ms = 0.0;
     int cpu_layer = -1;
     double dense_host_b = 0.0, kv_uses = 0.0, kv_host_pinned = 0.0, kv_host_pageable = 0.0;
+    std::vector<const ResourceObject*> dense_off;  // streamed, or its MLP on the CPU
+    double dense_layer_b = 0.0;                    // the step's dense layer weights, wherever they live
     for (const auto& u : st.uses) {
       if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
       const size_t id = size_t(u.object);
       const ResourceObject& o = m.objects[id];
       const Keep keep = keep_of(id);
+      if (o.kind == ObjectKind::dense_weights) dense_layer_b += double(o.bytes);
       if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
         const double full_b = double(u.bytes > 0 ? u.bytes : o.bytes);
         moe_uses += double(u.bytes);
@@ -117,6 +134,8 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
         } else {
           hot_b += distinct;
         }
+      } else if (o.kind == ObjectKind::dense_weights && (keep == Keep::streamed || (on_cpu(id) && cpu_fit(o)))) {
+        dense_off.push_back(&o);
       } else if (is_dense(o.kind) && keep == Keep::host_read) {
         dense_host_b += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
       } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
@@ -173,12 +192,37 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
       w.row_handoff_bytes +=
           w.moe_hidden > 0 ? 2.0 * std::min(double(r), cold_routes) * double(w.moe_hidden) * 2.0 : 4096.0;
     }
+    DenseRingPiece piece;
+    for (const ResourceObject* o : dense_off) {
+      const size_t id = size_t(o->id);
+      const bool streamed = keep_of(id) == Keep::streamed;
+      DenseOffloadObject d;
+      d.id = o->id;
+      d.bytes = o->bytes;
+      d.flops_per_row = gemm_row_flops * double(o->bytes) / dense_layer_b;
+      d.pageable = wp && id < wp->host_tier.size() && wp->host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
+      if (!streamed) d.cpu = *cpu_fit(*o);
+      const DensePathPrice p = price_dense_paths(d, r, sp, dense_rates);
+      if (!streamed) {  // its bytes and FLOPs leave the GPU's; a streamed layer is read from device memory
+        step_ms += p.cpu_ms;
+        extra_ms += std::max(0.0, p.cpu_ms - p.gpu_ms);
+        w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(d.bytes));
+        w.compute_flops = std::max(w.attn_flops, w.compute_flops - double(r) * d.flops_per_row);
+      }
+      if (o->id != carried) piece.copy_ms = streamed ? p.streamed_copy_ms() : p.rest_dma_ms;
+      carried = o->id;
+      off_gpu = true;
+    }
     const double compute_ms = sp.price_step_compute_ms(w, r);
     step_ms += compute_ms;
-    const double in_place_b = pinned_b + dense_host_b;
-    if (in_place_b > 0.0) {
-      const double experts = w.moe_expert_bytes_one > 0.0 ? in_place_b / w.moe_expert_bytes_one : 1.0;
-      const ColdMoeCost gc = sp.price_cold_moe_ms(r, /*hot_gpu_ms=*/0.0, in_place_b, /*cold_flops=*/0.0, experts,
+    if (dense_host_b > 0.0) {
+      const double add = dense_host_b / dense_rates.mapped_bytes_per_ms;
+      step_ms += add;
+      extra_ms += add;
+    }
+    if (pinned_b > 0.0) {
+      const double experts = w.moe_expert_bytes_one > 0.0 ? pinned_b / w.moe_expert_bytes_one : 1.0;
+      const ColdMoeCost gc = sp.price_cold_moe_ms(r, /*hot_gpu_ms=*/0.0, pinned_b, /*cold_flops=*/0.0, experts,
                                                   /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
       const double add = std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
       step_ms += add;
@@ -192,7 +236,12 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
     }
     total += step_ms;
     gpu_only += step_ms - extra_ms;
+    piece.serial_ms = step_ms;
+    piece.holds_link = dense_host_b + pinned_b > 0.0;
+    ring.push_back(piece);
   }
+  if (off_gpu)
+    total += std::max(0.0, dense_ring_round_ms(ring) - total) + double(ring.size()) * sp.gpu_launch_overhead_ms;
   out.ms = total;
   out.cold_ms = std::max(0.0, total - gpu_only);
   out.ok = true;

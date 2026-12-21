@@ -755,6 +755,7 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   if (step_work_model_) round_model.estimate = step_work_model_->make_planner_callback();
   round_model.heat = &expert_heat_;
   round_model.speeds = &hardware_speeds_;
+  round_model.dense_cpu = &cached_dense_cpu_fits_;
   std::map<int, double> target_prices;  // by verified rows
   const auto target = [&](int verify_rows) -> double {
     const int r = std::max(1, verify_rows);

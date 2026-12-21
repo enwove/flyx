@@ -376,8 +376,8 @@ class Engine {
   const std::vector<double>& round_ms() const { return round_ms_; }
   const std::vector<double>& round_ms_per_token() const { return round_ms_per_token_; }
   int round_ms_at() const { return round_ms_at_; }
-  // What this engine's sessions' trees gave a round beyond their trunks, and their lookup rounds' acceptance: the
-  // means every reply's estimate of them starts from (a session's first reply's too; SharedTokens, SpecController).
+  // What this engine's sessions' trees gave a round beyond their trunks, their drafters' acceptance by position and
+  // their lookup rounds': the means a session's estimates of them start from (SharedTokens, SpecController).
   SharedTokens* round_tokens() const { return &round_tokens_; }
   // What this engine's sessions' verified rounds taught each drafter's trees to rate their edges by (TreeCalibration:
   // a tree round launches with it, flyx_gen_params::tree_calibration).

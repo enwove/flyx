@@ -11,7 +11,10 @@
 //     expected time over the hot GPU work (HardwareSpeeds::expected_split_ms over the plan's cold split, the overlap,
 //     not their serial sum), read in place over PCIe from pinned RAM (price_cold_moe_ms: the faster of mapped reads
 //     and a gather), or staged from pageable RAM (one copy per hit group);
-//   * dense weights and K/V the placement reads in place from host RAM at the mapped read rate.
+//   * dense layers off the device by their path (dense_offload.h): the MLP the CPU runs at T_cpu(rows), which climbs
+//     with the rows past the CPU's memory rate; a streamed layer, or a CPU layer's rest, where its copy outlasts what
+//     runs beside it; read in place at the round GEMV's rate;
+//   * K/V the placement reads in place from host RAM at the mapped read rate.
 // Speculation seeds its round-cost priors from it (Engine::seed_unified_round_costs) where the load timed no round;
 // RoundCosts refines the priors online.  The drafter's own steps are not priced here (StepKind::drafter_*).
 #pragma once
@@ -21,6 +24,7 @@
 
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/dense_offload.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/resource_walk.h"
@@ -41,11 +45,13 @@ struct DecodeRoundModel {
   EstimateWorkForStepFn estimate;            // the step work model (ExactStepWorkModel::make_planner_callback)
   const ExpertHeatTable* heat = nullptr;     // null or no signal at a layer: the manifest's prior, else uniform
   const HardwareSpeeds* speeds = nullptr;    // must be valid()
+  const std::vector<DenseCpuFit>* dense_cpu = nullptr;  // the MLPs the CPU can run (PlanRequest::dense_cpu_fits)
 };
 
 struct DecodeRoundPrice {
   double ms = 0.0;               // the round's time through the target's layers, embed and head
-  double cold_ms = 0.0;          // of ms: what cold experts and host reads add past the GPU's own work
+  double cold_ms = 0.0;          // of ms: what cold experts, dense layers off the device and host reads add past the
+                                 // GPU's own work
   double expert_bytes = 0.0;     // distinct routed-expert bytes the round touches (every location)
   double cold_expert_bytes = 0.0;  // of those, the ones off the device
   double kv_read_bytes = 0.0;    // K/V the round's attention reads
