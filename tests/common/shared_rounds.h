@@ -8,6 +8,9 @@
 // (own_head_after_shared); and what the backend's report says, as a model closes, of the rounds it ran with their
 // rows together (shared_rounds_reported, shared_rounds_rows, shared_rounds_by_sequence, shared_rounds_graphs), and of
 // the DSpark drafting of those a test counts as it launches them (DraftTally, tally_drafts).
+// twin_rounds drives a round's sequences and their twins: for shared_rounds, and through its hooks for the tests that
+// hold such rounds to more on the CUDA backend's own structures (wide_batch_test.cpp: more than FLYX_MAX_ROWS rows in
+// all; eagle4_batch_test.cpp: sequences that draft EAGLE-4 chains).
 // A prompt pass, a replayed head and a round go out under the decode home of the sessions they read (DecodeHome).
 // The n sequences of a helper and their n twins are 2n sessions alive at once, each with K/V and state of its own,
 // and the backend runs a round's rows together only while the model's weights and the K/V of the round's sequences
@@ -43,6 +46,9 @@ struct RoundMember {
   flyx_gen_params g{};  // sampling, penalties, stop ids, limit
   bool masked = false;  // each round's first row chooses among the even tokens only
   bool oracle = false;  // its drafter drafts the tokens plain greedy decoding gives it, one in seven of them changed
+  // Plain decoding's tokens from the one its prompt's end chooses on, as its caller decoded them (plain_reply): its
+  // lookup rounds are given these and its oracle drafts these, in place of plain greedy decoding's.
+  std::vector<int32_t> reply{};
 };
 
 inline flyx_gen_params greedy_params() {
@@ -221,20 +227,80 @@ inline void tally_drafts(Engine* e, flyx_plan* const* plans, size_t n) {
   g_draft_tally->seqs += seqs;
 }
 
-// Rounds of several sequences (launch_batch): the sequences, each at the end of its own prompt, run `rounds` rounds
-// together, each by its own plan and request, and each gets, round after round, the ring entry (tokens, drafts, how
-// many accepted, position, stopped) the same rounds give it alone, and is left in the state they leave it in alone:
-// the bytes a checkpoint of it saves (its K/V, its ShortConv windows, its drafter's caches and ring).  rewind_at:
-// before that round every sequence goes back to where its last round started, with another anchor; checkpoint_at and
-// restore_at: the state every sequence keeps before the one round, it takes back before the other.  logits (an engine
-// whose rounds here all run together): after each round every sequence without drafts also reads its rows of the
-// head's logits (the ABI's logits), the bits of its round alone, and no row beyond its own; and once the round's lead
-// sequence, whose buffers hold them, has run another round, the other sequences' rows are refused.  said: each
-// sequence's tokens of the rounds it ran with the others, after the one its prompt's end chose (its reply so far,
-// where no round is rewound or restored).  Returns the rounds launched together.
-inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std::string& what, int rounds = 12,
-                         int rewind_at = -1, int checkpoint_at = -1, int restore_at = -1, bool logits = false,
-                         std::vector<std::vector<int32_t>>* said = nullptr) {
+// The mask of a masked member's rounds: the even tokens.
+inline std::vector<uint32_t> even_tokens(Engine* e) {
+  return std::vector<uint32_t>(size_t(e->model().desc().vocab + 31) / 32, 0x55555555u);
+}
+
+// Plain decoding of `prompt` by g: the token the prompt's end chooses and those of `rounds` rounds of one row after
+// it, as far as they go (the round that stops the reply is its last).  masked: each round chooses among the even
+// tokens, as the first row of a masked member's rounds does.
+inline std::vector<int32_t> plain_reply(Engine* e, const std::vector<int32_t>& prompt, flyx_gen_params g, bool masked,
+                                        int rounds, const std::string& what) {
+  const auto* api = e->api();
+  flyx_plan* plain = round_plan_of(*e, 0);
+  const std::vector<uint32_t> mask = masked ? even_tokens(e) : std::vector<uint32_t>();
+  int position = 0;
+  int32_t first = 0;
+  const auto s = prompted_session(e, prompt, g, what, &position, &first);
+  std::vector<int32_t> reply{first};
+  if (masked) g.mask = mask.data();
+  flyx_round_result r{};
+  for (int t = 0; t < rounds && !r.stopped; ++t) {
+    const DecodeHome home(e, *s, what);
+    if (api->launch(plain, s->seq(), &g) != 0 || api->read(s->seq(), &r) != 0)
+      throw std::runtime_error(what + ": a plain round: " + api->last_error());
+    reply.insert(reply.end(), r.tokens, r.tokens + r.n_tokens);
+  }
+  return reply;
+}
+
+// How twin_rounds' rounds go out, and its hooks: what its caller reads of the rounds as they go.
+struct TwinRounds {
+  int rounds = 12;
+  // Before that round every sequence goes back to where its last round started, with another anchor.
+  int rewind_at = -1;
+  // The state every sequence keeps before the one round, it takes back before the other.
+  int checkpoint_at = -1, restore_at = -1;
+  // After each round every sequence without drafts also reads its row of the head's logits (the ABI's logits) and no
+  // row beyond its own; and once the round's lead sequence, whose buffers hold them, has run another round, the other
+  // sequences' rows are refused (an engine whose rounds here all run together, none of them a sequence's own).
+  bool logits = false;
+  // Every own_every-th round each sequence launches by itself between the rounds with the others (0: none).
+  int own_every = 0;
+  // A sequence's round is read and nothing launched since: member i's twin's sequence (twin), or its own.
+  std::function<void(size_t i, bool twin, flyx_seq* s)> read{};
+  // A round is over: member i's twin's sequence and entry (a), its own sequence and entry (b).
+  std::function<void(size_t i, flyx_seq* twin, const flyx_round_result& a, flyx_seq* s, const flyx_round_result& b)>
+      round{};
+  // Set: a batch the backend refuses, nothing of it out, is its caller's to look at (the error, the batch's
+  // sequences), and each sequence then launches that round by itself.  Not set: a refused batch throws.
+  std::function<void(const std::string& error, const std::vector<flyx_seq*>& seqs)> refused{};
+};
+
+// What twin_rounds counts of its rounds.
+struct TwinTally {
+  int launched = 0;               // the batches given to launch_batch
+  int total = 0, same = 0;        // the sequences' ring entries, and those that are their twins' (same_entry)
+  int accepted = 0, stopped = 0;  // the drafts the twins' rounds accepted, and their entries of a stopped sequence
+  int states = 0;                 // the sequences whose checkpoint is, byte for byte, their twin's
+  bool rooms = true;              // every sequence's graphs within its room
+  // With logits: the rows read of the rounds with the others, those of them the bits of the twin's row, and the rows
+  // read beyond a sequence's own; after the lead's next round, its row the bits of its twin's, the others' refused.
+  int scored = 0, scored_same = 0, past = 0;
+  bool lead_same = true, others_refused = true;
+};
+
+// Rounds of several sequences (launch_batch) beside the same rounds of their twins alone, the one driver of them: the
+// sequences, each at the end of its own prompt, run how.rounds rounds together, each by its own plan and request,
+// each round after its twin has run it alone.  It counts (TwinTally) the ring entries (tokens, drafts, how many
+// accepted, position, stopped) that are the twins', and after the rounds the sequences left in the state their twins
+// are left in: the bytes a checkpoint of it saves (its K/V, its ShortConv windows, its drafter's caches and ring).
+// It makes no check: its caller holds the counts to what it expects of the rounds (shared_rounds), and reads what
+// else it holds a round to through how's hooks.  said: each sequence's tokens of the rounds it ran, after the one its
+// prompt's end chose (its reply so far, where no round is rewound or restored).
+inline TwinTally twin_rounds(Engine* e, const std::vector<RoundMember>& members, const TwinRounds& how,
+                             const std::string& what, std::vector<std::vector<int32_t>>* said = nullptr) {
   const auto* api = e->api();
   const size_t n = members.size();
   const int vocab = e->model().desc().vocab;
@@ -252,27 +318,19 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
   auto start = [&](Seq& q, const RoundMember& m, const flyx_gen_params& g) {
     q.s = prompted_session(e, m.prompt, g, what, &q.position, &q.next);
   };
-  // A lookup sequence's reply by plain greedy rounds: its rounds are given those tokens as drafts, one in five of
-  // them changed, so that a round accepts some of its drafts and rejects the rest.  A sequence with an oracle: its
-  // drafter's drafts are that reply's tokens, one in seven changed (its rounds accept runs of drafts, where the
-  // drafter's own are mostly rejected).
+  // A lookup sequence's reply (the member's, else by plain greedy rounds): its rounds are given those tokens as
+  // drafts, one in five of them changed, so that a round accepts some of its drafts and rejects the rest.  A sequence
+  // with an oracle: its drafter's drafts are that reply's tokens, one in seven changed (its rounds accept runs of
+  // drafts, where the drafter's own are mostly rejected).
   std::vector<std::vector<int32_t>> reply(n), oracle(n);
   std::vector<std::vector<uint32_t>> mask(n);
   for (size_t i = 0; i < n; ++i) {
-    if (members[i].masked) mask[i].assign(size_t(vocab + 31) / 32, 0x55555555u);
+    if (members[i].masked) mask[i] = even_tokens(e);
     if (members[i].given <= 0 && !members[i].oracle) continue;
-    must(e->widths()[0] == 0, "the engine's first round is plain decoding");
-    const flyx_gen_params g = greedy_params();
-    Seq q;
-    start(q, members[i], g);
-    reply[i].push_back(q.next);
     const int each = members[i].oracle ? 8 : members[i].given + 1;  // a round's tokens at most (a drafter's: 7 drafts)
-    for (int t = 0; t < (rounds + 2) * each; ++t) {
-      flyx_round_result r{};
-      const DecodeHome home(e, *q.s, what);
-      must(api->launch(e->round_plan(0), q.s->seq(), &g) == 0 && api->read(q.s->seq(), &r) == 0, "a plain round");
-      reply[i].push_back(r.tokens[0]);
-    }
+    reply[i] = members[i].reply;
+    if (reply[i].empty())
+      reply[i] = plain_reply(e, members[i].prompt, greedy_params(), false, (how.rounds + 2) * each, what);
     if (!members[i].oracle) continue;
     oracle[i] = members[i].prompt;  // a draft for position p is oracle[p]
     for (const int32_t t : reply[i]) oracle[i].push_back(oracle[i].size() % 7 == 3 ? (t + 1) % 240 : t);
@@ -326,22 +384,22 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
   };
   std::vector<float> beyond(static_cast<size_t>(vocab));
   int launched = 0, same = 0, total = 0, accepted = 0, stopped = 0, scored = 0, scored_same = 0, past = 0;
-  for (int r = 0; r < rounds; ++r) {
+  for (int r = 0; r < how.rounds; ++r) {
     for (auto* set : {&alone, &together})
       for (Seq& q : *set) {
         flyx_seq* s = q.s->seq();
-        if (r == rewind_at) {
+        if (r == how.rewind_at) {
           const int32_t anchor = (q.anchor + 1) % 240;
           must(api->rewind(s, q.before, anchor) == 1, "a rewind into the last round");
           q.position = q.before;
           q.next = anchor;
         }
-        if (r == checkpoint_at) {
+        if (r == how.checkpoint_at) {
           q.kept = api->checkpoint(s, 0);
           must(q.kept == q.position, "a checkpoint between rounds");
           q.kept_next = q.next;
         }
-        if (r == restore_at) {
+        if (r == how.restore_at) {
           must(api->restore(s, 0, q.kept_next) == q.kept, "the checkpoint restored");
           q.position = q.kept;
           q.next = q.kept_next;
@@ -356,20 +414,37 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
       const DecodeHome home(e, *alone[i].s, what);
       must(api->launch(plans[i], alone[i].s->seq(), &ga[i]) == 0 && api->read(alone[i].s->seq(), &a[i]) == 0,
            "a round alone");
-      if (logits && a[i].n_drafts == 0) must(head_rows(alone[i].s->seq(), 1, &la[i]), "a round's logits alone");
+      if (how.logits && a[i].n_drafts == 0) must(head_rows(alone[i].s->seq(), 1, &la[i]), "a round's logits alone");
+      if (how.read) how.read(i, true, alone[i].s->seq());
       gb[i] = params(together[i], i);
       gens[i] = &gb[i];
     }
-    {
-      const DecodeHome home(e, sessions.data(), n, what);
-      must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "launch_batch");
-      tally_drafts(e, plans.data(), n);
+    // The sequences' round: a batch of them all, or, every own_every-th round and where the backend refused the batch
+    // (nothing of it is out), each sequence's own launch.
+    bool own = how.own_every > 0 && r % how.own_every == how.own_every - 1;
+    if (!own) {
+      {
+        const DecodeHome home(e, sessions.data(), n, what);
+        own = api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) != 0;
+      }
       ++launched;
+      if (!own) tally_drafts(e, plans.data(), n);
+      must(!own || how.refused, "launch_batch");
+      if (own) how.refused(api->last_error(), seqs);
     }
-    for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
+    if (own) {
+      for (size_t i = 0; i < n; ++i) {
+        const DecodeHome home(e, *sessions[i], what);
+        must(api->launch(plans[i], seqs[i], &gb[i]) == 0 && api->read(seqs[i], &b[i]) == 0, "a sequence's own round");
+        if (how.read) how.read(i, false, seqs[i]);
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
+      for (size_t i = 0; how.read && i < n; ++i) how.read(i, false, seqs[i]);
+    }
     for (size_t i = 0; said && i < n; ++i)
       (*said)[i].insert((*said)[i].end(), b[i].tokens, b[i].tokens + b[i].n_tokens);
-    for (size_t i = 0; logits && i < n; ++i) {
+    for (size_t i = 0; how.logits && i < n; ++i) {
       if (b[i].n_drafts != 0) continue;
       std::vector<float> lb;
       must(head_rows(seqs[i], 1, &lb), "a sequence's logits of a round with others");
@@ -382,6 +457,7 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
       same += same_entry(x, y);
       accepted += x.n_accepted;
       stopped += x.stopped;
+      if (how.round) how.round(i, alone[i].s->seq(), x, seqs[i], y);
       const std::pair<Seq*, const flyx_round_result*> ends[2] = {{&alone[i], &x}, {&together[i], &y}};
       for (const auto& [q, res] : ends) {
         q->before = q->position;
@@ -395,7 +471,7 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
   // another round, alone, as its twin does: it reads that round's logits, and the other sequences' rows of the
   // round they shared, which the lead's buffers no longer hold, are refused.
   bool lead_same = true, others_refused = true;
-  if (logits) {
+  if (how.logits) {
     size_t lead = 0;
     for (size_t i = 1; i < n; ++i)
       if (std::less<const flyx_seq*>()(seqs[i], seqs[lead])) lead = i;
@@ -431,22 +507,38 @@ inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, con
     must(px >= 0 && py >= 0, "a checkpoint's bytes");
     states += px == py && x == y;
   }
-  check(total > 0 && same == total && rooms,
-        what + ": each sequence gets what it gets alone (" + std::to_string(same) + " of " + std::to_string(total) +
-            " ring entries, " + std::to_string(accepted) + " drafts accepted, " + std::to_string(stopped) +
-            " stopped), its graphs within its room");
-  check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
-                              std::to_string(states) + " of " + std::to_string(n) + " checkpoints, byte for byte)");
+  return {.launched = launched, .total = total, .same = same, .accepted = accepted, .stopped = stopped,
+          .states = states, .rooms = rooms, .scored = scored, .scored_same = scored_same, .past = past,
+          .lead_same = lead_same, .others_refused = others_refused};
+}
+
+// twin_rounds held to each sequence's rounds alone: each sequence gets, round after round, the ring entry the same
+// rounds give its twin, and is left in the state they leave its twin in.  rewind_at, checkpoint_at, restore_at and
+// logits: TwinRounds'; with logits the row a sequence reads is, bit for bit, its twin's.  said: twin_rounds'.  Returns
+// the rounds launched together.
+inline int shared_rounds(Engine* e, const std::vector<RoundMember>& members, const std::string& what, int rounds = 12,
+                         int rewind_at = -1, int checkpoint_at = -1, int restore_at = -1, bool logits = false,
+                         std::vector<std::vector<int32_t>>* said = nullptr) {
+  const TwinRounds how{.rounds = rounds, .rewind_at = rewind_at, .checkpoint_at = checkpoint_at,
+                       .restore_at = restore_at, .logits = logits};
+  const TwinTally t = twin_rounds(e, members, how, what, said);
+  check(t.total > 0 && t.same == t.total && t.rooms,
+        what + ": each sequence gets what it gets alone (" + std::to_string(t.same) + " of " +
+            std::to_string(t.total) + " ring entries, " + std::to_string(t.accepted) + " drafts accepted, " +
+            std::to_string(t.stopped) + " stopped), its graphs within its room");
+  check(t.states == int(members.size()),
+        what + ": each sequence's state is the one its rounds alone leave (" + std::to_string(t.states) + " of " +
+            std::to_string(members.size()) + " checkpoints, byte for byte)");
   if (logits) {
-    check(scored > 0 && scored_same == scored && past == 0,
+    check(t.scored > 0 && t.scored_same == t.scored && t.past == 0,
           what + ": each sequence reads its own row of the round's logits, the bits of its round alone (" +
-              std::to_string(scored_same) + " of " + std::to_string(scored) + "), and no other sequence's (" +
-              std::to_string(past) + " read)");
-    check(lead_same && others_refused,
+              std::to_string(t.scored_same) + " of " + std::to_string(t.scored) + "), and no other sequence's (" +
+              std::to_string(t.past) + " read)");
+    check(t.lead_same && t.others_refused,
           what + ": after the lead's next round it reads that round's logits, and the other sequences' rows of the "
                  "round they shared are refused");
   }
-  return launched;
+  return t.launched;
 }
 
 // The head of a sequence's own launch after rounds it ran with others (launch_batch): the sequences, each at the end
@@ -831,6 +923,10 @@ using flyx::test::reported_before;
 using flyx::test::DraftTally;
 using flyx::test::g_draft_tally;
 using flyx::test::tally_drafts;
+using flyx::test::plain_reply;
+using flyx::test::TwinRounds;
+using flyx::test::TwinTally;
+using flyx::test::twin_rounds;
 using flyx::test::shared_rounds;
 using flyx::test::own_head_after_shared;
 using flyx::test::shared_rounds_reported;

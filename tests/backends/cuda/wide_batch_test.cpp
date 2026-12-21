@@ -160,9 +160,10 @@ std::unique_ptr<Engine> load(const std::string& dir, const ModelCase& c) {
   return e;
 }
 
-// The members' rounds (how): each round a batch of all of them (launch_batch), each by its own plan and request, and
-// before it the same round of each one's twin alone.  What the header says of a sequence and its twin, of plain
-// decoding, and of the model's count of the rounds whose rows it ran together.
+// The members' rounds (how), by the driver the tests of such rounds share (twin_rounds): each round a batch of all of
+// them (launch_batch), each by its own plan and request, and before it the same round of each one's twin alone.  What
+// the header says of a sequence and its twin, of plain decoding, and of the model's count of the rounds whose rows it
+// ran together.
 void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& how, const std::string& what) {
   const auto* api = e->api();
   const size_t n = members.size();
@@ -171,79 +172,24 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
     if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
   };
   auto of = [](long x, long y) { return std::to_string(x) + " of " + std::to_string(y); };
-  flyx_plan* plain_plan = round_plan_of(*e, 0);
-  // Each member's plan and mask, and plain decoding by its request without the request's limit (a round of one row
+  // Each member with its plan, and with plain decoding by its request without the request's limit (a round of one row
   // after the other, as many as its rounds' rows: all it can say): the tokens from the one its prompt's end chooses
   // on, which its lookup rounds are given as drafts and its oracle drafts.
-  std::vector<flyx_plan*> plans(n);
-  std::vector<std::vector<uint32_t>> mask(n);
-  std::vector<std::vector<int32_t>> plain(n), oracle(n);
+  std::vector<RoundMember> twins;
   int rows = 0;
   bool accepts = false, stops = false;
   bool scores = false;  // a member's rounds have no drafter: its rows of the head's logits are read (head_rows)
-  for (size_t i = 0; i < n; ++i) {
-    const Member& mb = members[i];
-    plans[i] = mb.given ? lookup_plan_of(*e, mb.drafts) : round_plan_of(*e, mb.drafts);
+  for (const Member& mb : members) {
+    flyx_gen_params g = mb.g;
+    g.limit = 0;
+    twins.push_back({mb.prompt, mb.given ? lookup_plan_of(*e, mb.drafts) : round_plan_of(*e, mb.drafts),
+                     mb.given ? mb.drafts : 0, mb.g, mb.masked, mb.oracle,
+                     plain_reply(e, mb.prompt, g, mb.masked, how.rounds * (mb.drafts + 1), what)});
     rows += mb.drafts + 1;
     accepts = accepts || mb.given || mb.oracle;
     stops = stops || mb.g.limit > 0;
     scores = scores || mb.given || mb.drafts == 0;
-    if (mb.masked) mask[i].assign((V + 31) / 32, 0x55555555u);
-    flyx_gen_params g = mb.g;
-    g.limit = 0;
-    int position = 0;
-    int32_t first = 0;
-    auto s = prompted_session(e, mb.prompt, g, what, &position, &first);
-    plain[i].push_back(first);
-    if (mb.masked) g.mask = mask[i].data();
-    for (int t = 0; t < how.rounds * (mb.drafts + 1); ++t) {
-      flyx_round_result r{};
-      const DecodeHome home(e, *s, what);
-      must(api->launch(plain_plan, s->seq(), &g) == 0 && api->read(s->seq(), &r) == 0, "a plain round");
-      plain[i].insert(plain[i].end(), r.tokens, r.tokens + r.n_tokens);
-    }
-    if (!mb.oracle) continue;
-    oracle[i] = mb.prompt;  // a draft for position p is oracle[p]
-    for (const int32_t t : plain[i]) oracle[i].push_back(oracle[i].size() % 7 == 3 ? (t + 1) % 240 : t);
   }
-  struct Seq {
-    std::unique_ptr<Session> s;
-    int position = 0;
-    std::vector<int32_t> drafts;  // a lookup round's
-  };
-  std::vector<Seq> alone(n), with(n);
-  std::vector<flyx_seq*> seqs(n);
-  std::vector<Session*> sessions(n);  // seqs' sessions: a batch's decode homes are theirs, in its order
-  std::vector<std::vector<int32_t>> said(n);
-  for (size_t i = 0; i < n; ++i) {
-    for (Seq* q : {&alone[i], &with[i]}) {
-      int32_t first = 0;
-      q->s = prompted_session(e, members[i].prompt, members[i].g, what, &q->position, &first);
-      if (members[i].oracle)
-        must(api->set_oracle(q->s->seq(), oracle[i].data(), int32_t(oracle[i].size())) == 0, "set_oracle");
-      if (q == &with[i]) said[i].push_back(first);
-    }
-    seqs[i] = with[i].s->seq();
-    sessions[i] = with[i].s.get();
-  }
-  auto params = [&](Seq& q, size_t i) {
-    flyx_gen_params g = members[i].g;
-    if (members[i].masked) g.mask = mask[i].data();
-    if (members[i].given) {
-      const int P = int(members[i].prompt.size());
-      q.drafts.assign(size_t(members[i].drafts), 0);
-      for (int j = 0; j < members[i].drafts; ++j) {
-        const int at = q.position + 1 + j;  // the position the draft is for
-        const size_t k = size_t(at - P);
-        const int32_t d = k < plain[i].size() ? plain[i][k] : 0;
-        q.drafts[size_t(j)] = at % 5 == 2 ? (d + 1) % 240 : d;
-      }
-      g.drafts = q.drafts.data();
-      g.n_drafts = members[i].drafts;
-      g.drafts_at = q.position + 1;
-    }
-    return g;
-  };
   // A sequence's rows of its last round's logits as the ABI reads them (its first FLYX_MAX_ROWS), where the round
   // has no drafter and the sequence had not stopped before it (`ended`: a stopped sequence's rows are no round's).
   std::vector<bool> ended(n, false);
@@ -254,98 +200,61 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
     for (int row = 0; row < count; ++row)
       must(api->logits(s, row, out->data() + size_t(row) * V) == 0, "a round's logits");
   };
-  const Shared before = shared_of(e);
-  int batches = 0, refusals = 0, idle = 0, same = 0, total = 0, accepted = 0, stopped = 0, scored = 0, scored_same = 0;
+  std::vector<std::vector<float>> la(n), lb(n);  // a round's rows: the twin's, the sequence's
+  int refusals = 0, idle = 0, scored = 0, scored_same = 0;
   int late = 0;  // the tokens of a sequence's rounds after the one that stopped it
-  for (int r = 0; r < how.rounds; ++r) {
-    std::vector<flyx_gen_params> ga(n), gb(n);
-    std::vector<const flyx_gen_params*> gens(n);
-    std::vector<flyx_round_result> a(n), b(n);
-    std::vector<std::vector<float>> la(n), lb(n);
-    for (size_t i = 0; i < n; ++i) {
-      ga[i] = params(alone[i], i);
-      const DecodeHome home(e, *alone[i].s, what);
-      must(api->launch(plans[i], alone[i].s->seq(), &ga[i]) == 0 && api->read(alone[i].s->seq(), &a[i]) == 0,
-           "a round alone");
-      head_rows(alone[i].s->seq(), i, &la[i]);
-      gb[i] = params(with[i], i);
-      gens[i] = &gb[i];
-    }
-    bool own = how.own_every > 0 && r % how.own_every == how.own_every - 1;
-    if (!own) {
-      int rc = 0;
-      {
-        const DecodeHome home(e, sessions.data(), n, what);
-        rc = api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n));
-      }
-      ++batches;
-      if (how.refused.empty()) must(rc == 0, "launch_batch");
-      if (rc != 0) {  // nothing of the batch is out: each sequence launches its round by itself
-        refusals += std::string(api->last_error()).find(how.refused) != std::string::npos;
-        bool pending = false;
-        for (size_t i = 0; i < n; ++i) pending = pending || !seqs[i]->pending.empty();
-        idle += !pending;
-        own = true;
-      }
-    }
-    if (own) {
-      for (size_t i = 0; i < n; ++i) {
-        const DecodeHome home(e, *with[i].s, what);
-        must(api->launch(plans[i], seqs[i], &gb[i]) == 0 && api->read(seqs[i], &b[i]) == 0, "a sequence's own round");
-        head_rows(seqs[i], i, &lb[i]);
-      }
-    } else {
-      for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
-      for (size_t i = 0; i < n; ++i) head_rows(seqs[i], i, &lb[i]);
-    }
-    for (size_t i = 0; i < n; ++i, ++total) {
-      same += same_entry(a[i], b[i]);
-      accepted += b[i].n_accepted;
-      stopped += b[i].stopped != 0;
-      if (ended[i]) late += b[i].n_tokens;
-      said[i].insert(said[i].end(), b[i].tokens, b[i].tokens + b[i].n_tokens);
-      alone[i].position = a[i].position;
-      with[i].position = b[i].position;
-      for (size_t row = 0; row * V < la[i].size(); ++row, ++scored)
-        scored_same += std::memcmp(la[i].data() + row * V, lb[i].data() + row * V, V * sizeof(float)) == 0;
-      ended[i] = b[i].stopped != 0;
-    }
-  }
+  TwinRounds twin;
+  twin.rounds = how.rounds;
+  twin.own_every = how.own_every;
+  twin.read = [&](size_t i, bool alone, flyx_seq* s) { head_rows(s, i, alone ? &la[i] : &lb[i]); };
+  twin.round = [&](size_t i, flyx_seq*, const flyx_round_result&, flyx_seq*, const flyx_round_result& b) {
+    if (ended[i]) late += b.n_tokens;
+    for (size_t row = 0; row * V < la[i].size(); ++row, ++scored)
+      scored_same += std::memcmp(la[i].data() + row * V, lb[i].data() + row * V, V * sizeof(float)) == 0;
+    ended[i] = b.stopped != 0;
+  };
+  if (!how.refused.empty())  // (nothing of a refused batch is out: each sequence then launches its round by itself)
+    twin.refused = [&](const std::string& error, const std::vector<flyx_seq*>& seqs) {
+      refusals += error.find(how.refused) != std::string::npos;
+      bool pending = false;
+      for (const flyx_seq* s : seqs) pending = pending || !s->pending.empty();
+      idle += !pending;
+    };
+  std::vector<std::vector<int32_t>> said;
+  const Shared before = shared_of(e);
+  const TwinTally t = twin_rounds(e, twins, twin, what, &said);
   const Shared after = shared_of(e);
-  // Each sequence's state after its rounds: a checkpoint of it saved, byte for byte its twin's.
-  int states = 0, held = 0, held_same = 0;
+  int held = 0, held_same = 0;
   for (size_t i = 0; i < n; ++i) {
-    std::vector<uint8_t> x, y;
-    const int px = test::saved_state(api, alone[i].s->seq(), &x), py = test::saved_state(api, seqs[i], &y);
-    must(px >= 0 && py >= 0, "a checkpoint's bytes");
-    states += px == py && x == y;
     // (a lookup round's mask is its first row's alone, plain decoding's every token's: not held to it)
     if (members[i].masked && members[i].drafts > 0) continue;
     ++held;
     // All it said: a round of several rows ends past the request's limit where its drafts are accepted past it (the
     // reply ends after the round, ops/sampling/sampling.h reply_ends), and those tokens too are the ones plain
     // decoding gives without the limit.
-    held_same += said[i].size() <= plain[i].size() && std::equal(said[i].begin(), said[i].end(), plain[i].begin());
+    const std::vector<int32_t>& plain = twins[i].reply;
+    held_same += said[i].size() <= plain.size() && std::equal(said[i].begin(), said[i].end(), plain.begin());
   }
-  check(total > 0 && same == total && (!accepts || accepted > 0) && (!stops || stopped > 0),
-        what + ": each sequence gets what its rounds alone give it (" + of(same, total) + " ring entries, " +
-            std::to_string(accepted) + " drafts accepted, " + std::to_string(stopped) + " of a stopped sequence)");
+  check(t.total > 0 && t.same == t.total && (!accepts || t.accepted > 0) && (!stops || t.stopped > 0),
+        what + ": each sequence gets what its rounds alone give it (" + of(t.same, t.total) + " ring entries, " +
+            std::to_string(t.accepted) + " drafts accepted, " + std::to_string(t.stopped) + " of a stopped sequence)");
   if (scores)
     check(scored > 0 && scored_same == scored,
           what + ": every row of the head's logits of a round without a drafter is, bit for bit, the row of the "
                  "sequence's round alone (" + of(scored_same, scored) + " rows)");
-  check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" + of(states, long(n)) +
-                              " checkpoints, byte for byte)");
+  check(t.states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
+                                of(t.states, long(n)) + " checkpoints, byte for byte)");
   check(held_same == held && late == 0,
         what + ": all a sequence said is plain decoding's by its request, a limit of its left out (" +
             of(held_same, held) + " sequences), and once stopped it says nothing in the rounds after (" +
             std::to_string(late) + " tokens)");
   if (!how.refused.empty())
-    check(refusals == batches && idle == batches && after.rounds == before.rounds,
-          what + ": every batch is refused before a round of it went out (" + of(refusals, batches) +
-              " refused naming " + how.refused + ", " + of(idle, batches) + " with nothing of a sequence's to read)");
+    check(refusals == t.launched && idle == t.launched && after.rounds == before.rounds,
+          what + ": every batch is refused before a round of it went out (" + of(refusals, t.launched) +
+              " refused naming " + how.refused + ", " + of(idle, t.launched) +
+              " with nothing of a sequence's to read)");
   else
-    counted(before, after, batches, rows, how.together, what);
+    counted(before, after, t.launched, rows, how.together, what);
 }
 
 // A model's rounds of several sequences: of 16 rows and fewer, and of more; where the case says so (ModelCase::every)

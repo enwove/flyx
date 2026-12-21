@@ -76,13 +76,6 @@ struct Member {
   bool oracle = false;
 };
 
-// How the members' rounds go out: every own_every-th round each sequence launches by itself between the rounds with
-// the others (0: none).
-struct Rounds {
-  int rounds = 12;
-  int own_every = 0;
-};
-
 // What a model counts of its rounds of several sequences whose rows it ran together: the rounds, their rows, and the
 // rounds it launched from a graph.
 struct Shared {
@@ -178,145 +171,53 @@ Left left_of(flyx_seq* s) {
   return x;
 }
 
-// The members' rounds (how): each round a batch of all of them (launch_batch), each by its own plan and request, and
-// before it the same round of each one's twin alone.  What the header says of a sequence and its twin, and of the
-// model's count of the rounds whose rows it ran together.
-void member_rounds(Engine* e, const std::vector<Member>& members, const Rounds& how, const std::string& what) {
-  const auto* api = e->api();
+// The members' rounds, by the driver the tests of such rounds share (twin_rounds): `rounds` of them, each a batch of
+// all the members (launch_batch), each by its own plan and request, and before it the same round of each one's twin
+// alone; every own_every-th round each sequence launches by itself between the rounds with the others (0: none).
+// What the header says of a sequence and its twin, and of the model's count of the rounds whose rows it ran together.
+void member_rounds(Engine* e, const std::vector<Member>& members, int rounds, int own_every, const std::string& what) {
   const size_t n = members.size();
-  const size_t V = size_t(e->model().desc().vocab);
-  auto must = [&](bool ok, const char* at) {
-    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
-  };
   auto of = [](long x, long y) { return std::to_string(x) + " of " + std::to_string(y); };
-  flyx_plan* plain_plan = round_plan_of(*e, 0);
-  // Each member's plan and mask; and where its rounds are given drafts or its drafter drafts by the oracle, plain
+  // Each member with its plan; and where its rounds are given drafts or its drafter drafts by the oracle, with plain
   // decoding by its request (a round of one row after the other) from the token its prompt's end chooses on.
-  std::vector<flyx_plan*> plans(n);
-  std::vector<std::vector<uint32_t>> mask(n);
-  std::vector<std::vector<int32_t>> plain(n), oracle(n);
+  std::vector<RoundMember> twins;
   int rows = 0;
   bool accepts = false, stops = false;
-  for (size_t i = 0; i < n; ++i) {
-    const Member& mb = members[i];
-    plans[i] = mb.given ? lookup_plan_of(*e, mb.drafts) : round_plan_of(*e, mb.drafts);
+  for (const Member& mb : members) {
+    twins.push_back({mb.prompt, mb.given ? lookup_plan_of(*e, mb.drafts) : round_plan_of(*e, mb.drafts),
+                     mb.given ? mb.drafts : 0, mb.g, mb.masked, mb.oracle});
     rows += mb.drafts + 1;
     accepts = accepts || mb.given || mb.oracle;
     stops = stops || mb.g.limit > 0;
-    if (mb.masked) mask[i].assign((V + 31) / 32, 0x55555555u);
-    if (!mb.given && !mb.oracle) continue;
-    flyx_gen_params g = mb.g;
-    if (mb.masked) g.mask = mask[i].data();
-    int position = 0;
-    int32_t first = 0;
-    auto s = prompted_session(e, mb.prompt, mb.g, what, &position, &first);
-    plain[i].push_back(first);
-    bool stopped = false;
-    for (int t = 0; t < how.rounds * (mb.drafts + 1) && !stopped; ++t) {
-      flyx_round_result r{};
-      const DecodeHome home(e, *s, what);
-      must(api->launch(plain_plan, s->seq(), &g) == 0 && api->read(s->seq(), &r) == 0, "a plain round");
-      plain[i].insert(plain[i].end(), r.tokens, r.tokens + r.n_tokens);
-      stopped = r.stopped != 0;
-    }
-    if (!mb.oracle) continue;
-    oracle[i] = mb.prompt;  // a draft for position p is oracle[p]
-    for (const int32_t t : plain[i]) oracle[i].push_back(oracle[i].size() % 7 == 3 ? (t + 1) % 240 : t);
+    if (mb.given || mb.oracle)
+      twins.back().reply = plain_reply(e, mb.prompt, mb.g, mb.masked, rounds * (mb.drafts + 1), what);
   }
-  struct Seq {
-    std::unique_ptr<Session> s;
-    int position = 0;
-    std::vector<int32_t> drafts;  // a lookup round's
-  };
-  std::vector<Seq> alone(n), with(n);
-  std::vector<flyx_seq*> seqs(n);
-  std::vector<Session*> sessions(n);  // seqs' sessions: a batch's decode homes are theirs, in its order
-  for (size_t i = 0; i < n; ++i) {
-    for (Seq* q : {&alone[i], &with[i]}) {
-      int32_t first = 0;
-      q->s = prompted_session(e, members[i].prompt, members[i].g, what, &q->position, &first);
-      if (members[i].oracle)
-        must(api->set_oracle(q->s->seq(), oracle[i].data(), int32_t(oracle[i].size())) == 0, "set_oracle");
-    }
-    seqs[i] = with[i].s->seq();
-    sessions[i] = with[i].s.get();
-  }
-  auto params = [&](Seq& q, size_t i) {
-    flyx_gen_params g = members[i].g;
-    if (members[i].masked) g.mask = mask[i].data();
-    if (members[i].given) {
-      const int P = int(members[i].prompt.size());
-      q.drafts.assign(size_t(members[i].drafts), 0);
-      for (int j = 0; j < members[i].drafts; ++j) {
-        const int at = q.position + 1 + j;  // the position the draft is for
-        const size_t k = size_t(at - P);
-        const int32_t d = k < plain[i].size() ? plain[i][k] : 0;
-        q.drafts[size_t(j)] = at % 5 == 2 ? (d + 1) % 240 : d;
-      }
-      g.drafts = q.drafts.data();
-      g.n_drafts = members[i].drafts;
-      g.drafts_at = q.position + 1;
-    }
-    return g;
+  int same = 0, drafted = 0;
+  int same_drafts = 0, same_margins = 0, same_probs = 0, same_chain = 0, same_kv = 0, same_ring = 0;
+  TwinRounds twin;
+  twin.rounds = rounds;
+  twin.own_every = own_every;
+  twin.round = [&](size_t i, flyx_seq* alone, const flyx_round_result& a, flyx_seq* s, const flyx_round_result& b) {
+    CK(cudaDeviceSynchronize());  // (the device has finished the round: left_of)
+    same += same_drafted(a, b);
+    if (!members[i].given) drafted += b.n_drafts;
+    const Left x = left_of(alone), y = left_of(s);
+    same_drafts += x.drafts == y.drafts;
+    same_margins += x.margins == y.margins;
+    same_probs += std::equal(x.probs.begin(), x.probs.end(), y.probs.begin(), same_prob);
+    same_chain += x.chain == y.chain;
+    same_kv += x.kv == y.kv;
+    same_ring += x.ring == y.ring;
   };
   const Shared before = shared_of(e);
-  int batches = 0, same = 0, total = 0, drafted = 0, accepted = 0, stopped = 0;
-  int same_drafts = 0, same_margins = 0, same_probs = 0, same_chain = 0, same_kv = 0, same_ring = 0;
-  for (int r = 0; r < how.rounds; ++r) {
-    std::vector<flyx_gen_params> ga(n), gb(n);
-    std::vector<const flyx_gen_params*> gens(n);
-    std::vector<flyx_round_result> a(n), b(n);
-    for (size_t i = 0; i < n; ++i) {
-      ga[i] = params(alone[i], i);
-      const DecodeHome home(e, *alone[i].s, what);
-      must(api->launch(plans[i], alone[i].s->seq(), &ga[i]) == 0 && api->read(alone[i].s->seq(), &a[i]) == 0,
-           "a round alone");
-      gb[i] = params(with[i], i);
-      gens[i] = &gb[i];
-    }
-    if (how.own_every > 0 && r % how.own_every == how.own_every - 1) {
-      for (size_t i = 0; i < n; ++i) {
-        const DecodeHome home(e, *with[i].s, what);
-        must(api->launch(plans[i], seqs[i], &gb[i]) == 0 && api->read(seqs[i], &b[i]) == 0, "a sequence's own round");
-      }
-    } else {
-      {
-        const DecodeHome home(e, sessions.data(), n, what);
-        must(api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(n)) == 0, "launch_batch");
-      }
-      ++batches;
-      for (size_t i = 0; i < n; ++i) must(api->read(seqs[i], &b[i]) == 0, "a round's entry");
-    }
-    CK(cudaDeviceSynchronize());
-    for (size_t i = 0; i < n; ++i, ++total) {
-      same += same_drafted(a[i], b[i]);
-      if (!members[i].given) drafted += b[i].n_drafts;
-      accepted += b[i].n_accepted;
-      stopped += b[i].stopped != 0;
-      alone[i].position = a[i].position;
-      with[i].position = b[i].position;
-      const Left x = left_of(alone[i].s->seq()), y = left_of(seqs[i]);
-      same_drafts += x.drafts == y.drafts;
-      same_margins += x.margins == y.margins;
-      same_probs += std::equal(x.probs.begin(), x.probs.end(), y.probs.begin(), same_prob);
-      same_chain += x.chain == y.chain;
-      same_kv += x.kv == y.kv;
-      same_ring += x.ring == y.ring;
-    }
-  }
+  const TwinTally t = twin_rounds(e, twins, twin, what);
   const Shared after = shared_of(e);
-  int states = 0;
-  for (size_t i = 0; i < n; ++i) {
-    std::vector<uint8_t> x, y;
-    const int px = test::saved_state(api, alone[i].s->seq(), &x), py = test::saved_state(api, seqs[i], &y);
-    must(px >= 0 && py >= 0, "a checkpoint's bytes");
-    states += px == py && x == y;
-  }
-  check(total > 0 && same == total && drafted > 0 && (!accepts || accepted > 0) && (!stops || stopped > 0),
+  const int total = t.total;
+  check(total > 0 && same == total && drafted > 0 && (!accepts || t.accepted > 0) && (!stops || t.stopped > 0),
         what + ": each sequence gets its twin's ring entries, the drafts' margins in them bit for bit and their " +
             "probabilities to the rounding of a sum (" + of(same, total) + " entries, " + std::to_string(drafted) +
-            " of the drafter's drafts, " + std::to_string(accepted) + " drafts accepted, " + std::to_string(stopped) +
-            " of a stopped sequence)");
+            " of the drafter's drafts, " + std::to_string(t.accepted) + " drafts accepted, " +
+            std::to_string(t.stopped) + " of a stopped sequence)");
   check(same_drafts == total && same_margins == total && same_probs == total && same_chain == total &&
             same_kv == total && same_ring == total,
         what + ": a round leaves of each sequence on the device what it leaves of its twin (of " +
@@ -324,12 +225,12 @@ void member_rounds(Engine* e, const std::vector<Member>& members, const Rounds& 
             ", their margins " + std::to_string(same_margins) + ", the chain's state " + std::to_string(same_chain) +
             ", the drafter's K/V " + std::to_string(same_kv) + ", the ring " + std::to_string(same_ring) +
             "; to the rounding of a sum: the drafts' probabilities " + std::to_string(same_probs) + ")");
-  check(states == int(n), what + ": each sequence's state is the one its rounds alone leave (" + of(states, long(n)) +
-                              " checkpoints, byte for byte)");
+  check(t.states == int(n), what + ": each sequence's state is the one its rounds alone leave (" +
+                                of(t.states, long(n)) + " checkpoints, byte for byte)");
   const long ran = after.rounds - before.rounds, ran_rows = after.rows - before.rows;
   const long graphed = after.graphed - before.graphed;
-  check(ran == batches && ran_rows == long(batches) * rows && (how.own_every > 0 || graphed > 0),
-        what + ": the model ran each round's " + std::to_string(rows) + " rows together (" + of(ran, batches) +
+  check(ran == t.launched && ran_rows == long(t.launched) * rows && (own_every > 0 || graphed > 0),
+        what + ": the model ran each round's " + std::to_string(rows) + " rows together (" + of(ran, t.launched) +
             " rounds, " + std::to_string(ran_rows) + " rows; " + std::to_string(graphed) +
             " of the rounds from a graph)");
 }
@@ -483,8 +384,8 @@ void model_rounds(const std::string& dir, const ModelCase& c) {
                  {p2, mid, false, pressed, true},
                  {p3, lo, false, limited},
                  {p4, lo, false, sampled}},
-                Rounds{}, c.what + ": chains of " + z + ", " + y + ", " + x + " and " + x + " drafts (" +
-                              std::to_string(hi + mid + 2 * lo + 4) + " rows)");
+                12, 0, c.what + ": chains of " + z + ", " + y + ", " + x + " and " + x + " drafts (" +
+                           std::to_string(hi + mid + 2 * lo + 4) + " rows)");
   member_rounds(e.get(),
                 {{p1, hi, false, greedy, false, true},
                  {p2, hi, false, sampled},
@@ -492,8 +393,8 @@ void model_rounds(const std::string& dir, const ModelCase& c) {
                  {p4, lo, false, pressed, true},
                  {p5, 7, true, seeded},
                  {p6, 0, false, greedy}},
-                Rounds{15, 4}, c.what + ": chains of " + z + ", " + z + ", " + y + " and " + x + " drafts, a lookup " +
-                                   "round of 7 and a plain one (" + std::to_string(2 * hi + mid + lo + 13) + " rows)");
+                15, 4, c.what + ": chains of " + z + ", " + z + ", " + y + " and " + x + " drafts, a lookup " +
+                           "round of 7 and a plain one (" + std::to_string(2 * hi + mid + lo + 13) + " rows)");
   // Sixteen sequences, the most a round's tables hold, every one drafting: a step's rows are the round's sequences.
   // Each its narrowest chain, and in turn a wider one where the model's rounds still hold the rows.
   std::vector<Member> sixteen;
@@ -506,7 +407,7 @@ void model_rounds(const std::string& dir, const ModelCase& c) {
     sixteen.push_back({seeded_prompt(5 + i, 10 + 6 * i, 3 + 2 * i), w, false,
                        i % 5 == 4 ? seeded : i % 5 == 2 ? pressed : greedy, i % 5 == 2, i % 3 == 0});
   }
-  member_rounds(e.get(), sixteen, Rounds{},
+  member_rounds(e.get(), sixteen, 12, 0,
                 c.what + ": sixteen chains of " + z + " drafts at most (" + std::to_string(rows) + " rows)");
   // The round whose kernels are counted: the three chains for as far as FLYX_MAX_ROWS rows hold them beside a
   // sequence that decodes plainly.
