@@ -3,7 +3,7 @@
 // through their low-bit copy, and the draft trees.  What the caller named is a condition, not a choice.  The rest is
 // computed from this machine and this model:
 //   1. load_setups lists the setups allowed.  One that loses precision is allowed by what was measured of it
-//      (precision_records) at the level asked for (AutoLevel);
+//      (precision_records) at the level asked for (AutoLevel), and those come in order of that loss, the least first;
 //   2. the engine opens each setup without reading a weight, solves its decode layout and quotes it (SetupQuote: the
 //      context it holds, what a round costs there, whether anything is left off the GPU);
 //   3. SetupSearch takes the first setup that leaves nothing off the GPU, else the best of all quoted.
@@ -30,7 +30,8 @@ enum class AutoLevel : uint8_t {
   kDefault,     // only what was verified on this model at this context: PrecisionRecord::verified_ctx
   kAggressive,  // a small loss (kAggressiveMostKl) measured on this architecture, at any context
 };
-// A default loss is one nobody notices: a KL of kDefaultMostKl at most, or of the model's own rounding noise.
+// A setup's loss is the KL it adds to the model's own K/V format read exactly, which the engine takes unasked.  A
+// default loss is one nobody notices: kDefaultMostKl at most, or the model's own rounding noise.
 inline constexpr double kDefaultMostKl = 0.01, kAggressiveMostKl = 0.03;
 bool parse_auto_level(std::string_view word, AutoLevel* out);
 const char* auto_level_name(AutoLevel level);
@@ -51,26 +52,31 @@ struct KvSetup {
   bool operator==(const KvSetup&) const = default;
 };
 
-// What a K/V setup costs a model against exact reads of binary16 K/V, all else equal (docs/design/numerics.md has the
-// runs).
+// A K/V setup's KL against exact reads of binary16 K/V on a model and a text, all else equal (docs/design/numerics.md
+// has the runs).  The model's own format read exactly has records of its own, from the same runs: what a loss counts
+// from, text by text.
 struct PrecisionRecord {
   ModelShape model;
   KvSetup kv;
-  double kl = 0;         // the mean KL, the worst of the texts and contexts measured
-  double noise_kl = 0;   // what two equally precise settings of the model differ by (0: not measured)
+  double kl = 0;         // the mean KL, the worst of the contexts measured
+  double noise_kl = 0;   // what two equally precise settings of the model differ by on the text (0: not measured)
   int measured_ctx = 0;  // the longest context the KL was measured at, tokens
   // The longest context at which it was also found to recall a long text and to do real tasks (code, math) as well as
   // exact binary16; 0: not checked.
   int verified_ctx = 0;
+  std::string_view text;  // what it was measured on ("code", "prose")
 };
 std::span<const PrecisionRecord> precision_records();
 
 struct PrecisionVerdict {
   bool allowed = false;
   bool verified = false;  // on this model at this context
+  double loss = 0;        // the KL it adds to the base, the largest of a text's (below 0: less than the base's)
   std::string why;        // for the log: the measurement it rests on, or what is missing
 };
-PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, int ctx,
+// base: the model's own format, read exactly.  The loss is the largest of a text's; a text without a record of the base
+// counts the setup's whole KL.
+PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
                               std::span<const PrecisionRecord> records = precision_records());
 
 struct LoadSetup {

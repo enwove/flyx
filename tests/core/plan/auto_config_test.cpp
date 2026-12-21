@@ -47,7 +47,7 @@ void test_levels() {
   check(parse_auto_level("aggressive", &level) && level == AutoLevel::kAggressive && !parse_auto_level("fast", &level),
         "the levels' words");
   const auto allowed = [](AutoLevel l, ModelShape m, int ctx, const std::vector<PrecisionRecord>& r) {
-    return kv_precision(l, m, kNvfp4, ctx, r).allowed;
+    return kv_precision(l, m, kNvfp4, kFp8, ctx, r).allowed;
   };
   const auto kD = AutoLevel::kDefault, kA = AutoLevel::kAggressive;
   check(allowed(kD, kModel, kFull, kVerified) && !allowed(kD, kModel, kFull + 1, kVerified),
@@ -64,6 +64,30 @@ void test_levels() {
   check(!allowed(kD, kModel, 1024, lossy) && allowed(kA, kModel, 1024, lossy), "default's loss is under 0.01");
   check(allowed(kD, kModel, 1024, noisy), "or within the model's own noise");
   check(!allowed(kA, kModel, 1024, worse), "aggressive's is under 0.03");
+  // A loss is counted from the model's own format read exactly, measured in the same runs.
+  const std::vector<PrecisionRecord> over_fp8 = {{kModel, kFp8, 0.014, 0.008, kFull, kFull},
+                                                 {kModel, kNvfp4, 0.015, 0.008, kFull, kFull}};
+  check(allowed(kD, kModel, 1024, over_fp8) && !allowed(kD, kModel, 1024, {over_fp8[1]}),
+        "default: 0.001 over FP8, not the 0.015 against binary16");
+  const std::string why = kv_precision(kD, kModel, kNvfp4, kFp8, 1024, over_fp8).why;
+  check(why.find("0.0010 more than FP8 K/V") != std::string::npos, "the log names the loss and what it counts from");
+  const std::vector<PrecisionRecord> copy_over = {{kModel, kFp8, 0.014, 0.008, kFull, kFull},
+                                                  {kModel, kCopy, 0.025, 0.008, kFull, kFull}};
+  check(!kv_precision(kD, kModel, kCopy, kFp8, 1024, copy_over).allowed &&
+            kv_precision(kA, kModel, kCopy, kFp8, 1024, copy_over).allowed,
+        "0.011 over FP8: aggressive alone");
+  const std::vector<PrecisionRecord> texts = {{kModel, kFp8, 0.014, 0.008, kFull, kFull, "code"},
+                                              {kModel, kNvfp4, 0.015, 0.008, kFull, kFull, "code"},
+                                              {kModel, kFp8, 0.002, 0.002, kFull, kFull, "prose"},
+                                              {kModel, kNvfp4, 0.013, 0.002, kFull, kFull, "prose"}};
+  check(!allowed(kD, kModel, 1024, texts) &&
+            kv_precision(kD, kModel, kNvfp4, kFp8, 1024, texts).why.find("0.0110 more than FP8 K/V on prose") !=
+                std::string::npos,
+        "a loss text by text: the largest, not the largest KL's");
+  const std::vector<PrecisionRecord> kin_base = {{kKin, kFp8, 0.014, 0, kFull, 0}, {kKin, kNvfp4, 0.02, 0, kFull, 0},
+                                                 {kModel, kFp8, 0.001, 0, kFull, kFull}};
+  check(kv_precision(kA, {"arch", 64}, kNvfp4, kFp8, 1024, kin_base).why.find("0.0060 more") != std::string::npos,
+        "another model's record: the base of its own runs");
   for (const PrecisionRecord& r : precision_records())
     check(r.kl > 0 && r.measured_ctx > 0 && r.verified_ctx >= 0 && !r.model.arch.empty(), "a record is a measurement");
 }
@@ -77,8 +101,21 @@ void test_setups() {
   check(names(load_setups(f, kVerified)) == "FP8 K/V | binary16 K/V?", "strata reads named: no 4-bit K/V");
   f = facts();
   check(names(load_setups(f, kBoth)) ==
+            "FP8 K/V | binary16 K/V? | NVFP4 K/V | FP8 K/V in host memory read through a 2-bit copy",
+        "the copy measured: a setup of its own, after the setup that loses less");
+  const std::vector<PrecisionRecord> copy_first = {{kModel, kNvfp4, 0.008, 0, 8192, kFull},
+                                                   {kModel, kCopy, 0.006, 0, kFull, kFull}};
+  check(names(load_setups(f, copy_first)) ==
             "FP8 K/V | binary16 K/V? | FP8 K/V in host memory read through a 2-bit copy | NVFP4 K/V",
-        "the copy measured: a setup of its own");
+        "the lossy setups in order of their measured loss");
+  SetupFacts qwen38 = facts(AutoLevel::kAggressive);
+  qwen38.model = {"qwen35", 5120};
+  check(names(load_setups(qwen38)) ==
+            "FP8 K/V | binary16 K/V? | NVFP4 K/V | FP8 K/V in host memory read through a 2-bit copy",
+        "Qwen3.8-27B's records, aggressive: NVFP4 K/V adds 0.0024 to FP8's KL, the copy 0.0105");
+  qwen38.level = AutoLevel::kDefault;
+  check(names(load_setups(qwen38)) == "FP8 K/V | binary16 K/V? | NVFP4 K/V",
+        "and default: the copy's loss is past 0.01");
   f.kv_given = true;
   check(names(load_setups(f, kVerified)) == "FP8 K/V", "--kv named: that one, no fallback");
   check(names(load_setups(f, kBoth)) == "FP8 K/V | FP8 K/V in host memory read through a 2-bit copy",
@@ -159,7 +196,8 @@ void test_search() {
     SetupSearch s = search(facts(), kBoth);
     s.next();
     s.refuse(SetupSearch::Refusal::kFormat, "no FP8 kernels");
-    check(*s.next() == wide && !s.take(quote(kFull, 10, 40, false)) && *s.next() == nvfp4,
+    check(*s.next() == wide && !s.take(quote(kFull, 10, 40, false)) && *s.next() == nvfp4 &&
+              !s.take(quote(kFull, 10, 39, false)) && *s.next() == wide,
           "a format refused is not tried again through its copy");
   }
   {
@@ -177,8 +215,16 @@ void test_search() {
     SetupQuote split = quote(kFull, 10, 37, false);
     split.kv_on_gpu = 57344;
     check(walk(s, {{fp8, quote(kFull, 10, 160, false)}, {copy, split}, {nvfp4, quote(kFull, 10, 80, false)}}) == copy &&
-              s.opened() == 4 && s.reason().find("57344 of them on the GPU") != std::string::npos,
+              s.opened() == 3 && s.reason().find("57344 of them on the GPU") != std::string::npos,
           "the copy where it is the fastest");
+  }
+  {
+    SetupSearch s = search(facts(), kBoth);
+    SetupQuote split = quote(kFull, 10, 13.5, false);
+    split.kv_on_gpu = 57344;
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false)}, {copy, split}, {nvfp4, quote(kFull, 10, 14, true)}}) == nvfp4 &&
+              s.opened() == 2 && s.chosen(),
+          "4-bit K/V all on the GPU: taken before the copy that loses more, its rounds within 5%");
   }
   SetupFacts with_trees = facts();
   with_trees.draft_trees = true;
