@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <mutex>
 #include <optional>
@@ -373,7 +374,6 @@ struct ChatTemplate::Impl {
   jinja::program program;
   ojson own_tokens;       // chat->template_tokens(), read once at load
   bool native = false;    // the chat format's own renderer instead of the engine
-  bool uses_time = false; // template calls strftime_now(); probe outputs are not pure functions
 
   struct EffortCaps {
     bool strict = false;
@@ -388,6 +388,7 @@ struct ChatTemplate::Impl {
     std::span<const ChatMessage> msgs;
     const std::vector<ojson>& tools;
     const ChatOptions& opt;
+    std::time_t now;  // what strftime_now() reads: one clock for a request's renderings
   };
 
   // Map standard OpenAI/Anthropic reasoning_effort synonyms onto the levels accepted by a template that strictly
@@ -472,9 +473,10 @@ struct ChatTemplate::Impl {
     probe_msg.content = "x";
     const std::vector<ChatMessage> msgs{std::move(probe_msg)};
     const std::vector<ojson> no_tools;
+    const std::time_t now = std::time(nullptr);
     auto try_render = [&](const ChatOptions& o, bool gen, RenderedChat* out) {
       try {
-        engine_render(msgs, 1, no_tools, o, gen, out);
+        engine_render({msgs, no_tools, o, now}, 1, gen, out);
         return true;
       } catch (const std::exception&) {
         return false;
@@ -522,7 +524,7 @@ struct ChatTemplate::Impl {
   bool render(const Conversation& c, size_t count, bool gen, RenderedChat* out, std::string* err) const {
     if (native) return chat->render(c.msgs.first(count), c.tools, c.opt, gen, out, err);
     try {
-      engine_render(c.msgs, count, c.tools, c.opt, gen, out);
+      engine_render(c, count, gen, out);
       return true;
     } catch (const std::exception& e) {
       *err = short_error(e.what());
@@ -530,9 +532,19 @@ struct ChatTemplate::Impl {
     }
   }
 
-  void engine_render(std::span<const ChatMessage> msgs, size_t count, const std::vector<ojson>& tools,
-                     const ChatOptions& opt, bool gen, RenderedChat* out) const {
+  void engine_render(const Conversation& c, size_t count, bool gen, RenderedChat* out) const {
+    const auto& [msgs, tools, opt, now] = c;
     jinja::context ctx(chat->template_source());
+    ctx.current_time = now;
+    ctx.set_val("strftime_now", jinja::mk_val<jinja::value_func>("strftime_now", [this](const jinja::func_args& args) {
+                  args.ensure_vals<jinja::value_string>();
+                  const std::string format = args.get_pos(0)->as_string().str();
+                  std::string formatted;
+                  if (!format_local_time(args.ctx.current_time, format, &formatted))
+                    throw jinja::raised_exception("strftime_now: failed to format time");
+                  read_clock(format);
+                  return jinja::mk_val<jinja::value_string>(std::move(formatted));
+                }));
     bool effective_thinking = opt.enable_thinking;
     bool has_enable_thinking = false;
     if (opt.kwargs.is_object()) {
@@ -582,7 +594,9 @@ struct ChatTemplate::Impl {
     ctx.set_val("add_generation_prompt", jinja::mk_val<jinja::value_bool>(gen));
     if (!has_enable_thinking) ctx.set_val("enable_thinking", jinja::mk_val<jinja::value_bool>(opt.enable_thinking));
     // The same options under the names this template reads them by, unless the request set those itself.
-    const ojson named = chat->option_variables(opt);
+    ChatOptions eff_opt = opt;
+    eff_opt.enable_thinking = effective_thinking;
+    const ojson named = chat->option_variables(eff_opt);
     for (auto it = named.begin(); it != named.end(); ++it)
       if (!opt.kwargs.is_object() || !opt.kwargs.contains(it.key()) ||
           (effort_dropped && it.key() == "reasoning_effort"))
@@ -663,11 +677,14 @@ struct ChatTemplate::Impl {
   static constexpr size_t kPrefixCache = 16;
   static constexpr size_t kMaxCachedPrefixBytes = 256u << 10;
 
-  // Pure-function probe caches for Jinja-rendered templates (!native && !uses_time).
+  // Pure-function probe caches for Jinja-rendered templates (!native).
   // Both avoid re-executing the interpreter on repeated generation-prompt and stable-prefix probes
   // across multi-turn agent loops with large tool lists.  mu is never held across render().
+  // A template that reads the clock (Muse's dates its preamble) is as pure given what it read: `clock` is what every
+  // format it gave strftime_now() so far writes at the rendering's time.
   struct GenPromptEntry {
     uint64_t hash = 0;
+    std::string clock;
     bool enable_thinking = true;
     ojson kwargs;
     std::vector<ojson> tools;
@@ -675,6 +692,7 @@ struct ChatTemplate::Impl {
   };
   struct PrefixEntry {
     uint64_t hash = 0;
+    std::string clock;
     bool enable_thinking = true;
     ojson kwargs;
     std::vector<ojson> tools;
@@ -687,8 +705,43 @@ struct ChatTemplate::Impl {
   std::vector<Ending> endings;
   mutable std::vector<GenPromptEntry> gen_cache;
   mutable std::vector<PrefixEntry> prefix_cache;
+  mutable std::vector<std::string> clock_formats;
   mutable std::once_flag opening_bos_once;
   mutable std::string opening_bos_cached;
+
+  void read_clock(const std::string& format) const {
+    std::lock_guard<std::mutex> lock(mu);
+    if (std::find(clock_formats.begin(), clock_formats.end(), format) == clock_formats.end())
+      clock_formats.push_back(format);
+  }
+
+  static bool format_local_time(std::time_t now, const std::string& format, std::string* out) {
+    std::tm tm{};
+#if defined(_WIN32)
+    if (localtime_s(&tm, &now) != 0) return false;
+#else
+    if (!localtime_r(&now, &tm)) return false;
+#endif
+    if (format.empty()) {
+      out->clear();
+      return true;
+    }
+    char buf[100];
+    const size_t n = std::strftime(buf, sizeof(buf), format.c_str(), &tm);
+    if (n == 0) return false;
+    out->assign(buf, n);
+    return true;
+  }
+
+  // What the formats read so far write at `now` (the caller holds mu).
+  std::string clock_at(std::time_t now) const {
+    std::string text, piece;
+    for (const auto& format : clock_formats) {
+      if (format_local_time(now, format, &piece)) text += piece;
+      text += '\0';
+    }
+    return text;
+  }
 
   // The ends of remembered conversations that `text` continues, before `limit`.
   std::vector<size_t> continued(const std::string& text, size_t limit, EndingHasher& prefix) {
@@ -727,14 +780,15 @@ struct ChatTemplate::Impl {
     if (!opt.add_generation_prompt) return text.size();
     std::optional<std::string> gen;
     bool hit = false;
-    const bool cacheable = !native && !uses_time;
+    const bool cacheable = !native;
     const uint64_t h = cacheable ? hash_base_key(opt.enable_thinking, opt.kwargs, tools) : 0;
     if (cacheable) {
       std::lock_guard<std::mutex> lock(mu);
+      const std::string clock = clock_at(conv.now);
       for (size_t i = gen_cache.size(); i-- > 0;) {
         const auto& e = gen_cache[i];
-        if (e.hash == h && e.enable_thinking == opt.enable_thinking && same_ojson(e.kwargs, opt.kwargs) &&
-            same_ojson_vec(e.tools, tools)) {
+        if (e.hash == h && e.clock == clock && e.enable_thinking == opt.enable_thinking &&
+            same_ojson(e.kwargs, opt.kwargs) && same_ojson_vec(e.tools, tools)) {
           gen = e.gen;
           if (i + 1 != gen_cache.size()) std::rotate(gen_cache.begin() + i, gen_cache.begin() + i + 1, gen_cache.end());
           hit = true;
@@ -744,7 +798,7 @@ struct ChatTemplate::Impl {
     }
     if (!hit) {
       const std::vector<ChatMessage> probe_msgs{{"user", "x", std::nullopt, {}, ""}};
-      const Conversation probe{probe_msgs, tools, opt};
+      const Conversation probe{probe_msgs, tools, opt, conv.now};
       RenderedChat with, without;
       std::string ignored;
       if (render(probe, 1, true, &with, &ignored) && render(probe, 1, false, &without, &ignored) &&
@@ -752,17 +806,18 @@ struct ChatTemplate::Impl {
         gen = with.text.substr(without.text.size());
       if (cacheable) {
         std::lock_guard<std::mutex> lock(mu);
+        const std::string clock = clock_at(conv.now);
         bool exists = false;
         for (const auto& e : gen_cache) {
-          if (e.hash == h && e.enable_thinking == opt.enable_thinking && same_ojson(e.kwargs, opt.kwargs) &&
-              same_ojson_vec(e.tools, tools)) {
+          if (e.hash == h && e.clock == clock && e.enable_thinking == opt.enable_thinking &&
+              same_ojson(e.kwargs, opt.kwargs) && same_ojson_vec(e.tools, tools)) {
             exists = true;
             break;
           }
         }
         if (!exists) {
           if (gen_cache.size() >= kGenCache) gen_cache.erase(gen_cache.begin());
-          gen_cache.push_back({h, opt.enable_thinking, opt.kwargs, tools, gen});
+          gen_cache.push_back({h, clock, opt.enable_thinking, opt.kwargs, tools, gen});
         }
       }
     }
@@ -789,19 +844,21 @@ struct ChatTemplate::Impl {
   }
 
   // Render a prefix without the generation prompt, reusing cached Jinja outputs when pure.
-  bool render_prefix_text(std::span<const ChatMessage> part, const std::vector<ojson>& definitions,
-                          const ChatOptions& opt, std::string* out_text) const {
-    const bool cacheable = !native && !uses_time;
+  bool render_prefix_text(const Conversation& prefix, std::string* out_text) const {
+    const auto& [part, definitions, opt, now] = prefix;
+    const bool cacheable = !native;
     uint64_t h = 0;
     if (cacheable) {
       h = hash_base_key(opt.enable_thinking, opt.kwargs, definitions);
       hash_u64(h, part.size());
       for (const auto& m : part) hash_chat_message(h, m);
       std::lock_guard<std::mutex> lock(mu);
+      const std::string clock = clock_at(now);
       for (size_t i = prefix_cache.size(); i-- > 0;) {
         const auto& e = prefix_cache[i];
-        if (e.hash == h && e.enable_thinking == opt.enable_thinking && same_ojson(e.kwargs, opt.kwargs) &&
-            same_ojson_vec(e.tools, definitions) && same_chat_messages(e.msgs, part)) {
+        if (e.hash == h && e.clock == clock && e.enable_thinking == opt.enable_thinking &&
+            same_ojson(e.kwargs, opt.kwargs) && same_ojson_vec(e.tools, definitions) &&
+            same_chat_messages(e.msgs, part)) {
           const bool ok = e.ok;
           if (ok) *out_text = e.text;
           if (i + 1 != prefix_cache.size())
@@ -812,14 +869,15 @@ struct ChatTemplate::Impl {
     }
     RenderedChat r;
     std::string ignored;
-    const Conversation prefix{part, definitions, opt};
     const bool ok = render(prefix, part.size(), false, &r, &ignored);
     if (cacheable && (!ok || r.text.size() <= kMaxCachedPrefixBytes)) {
       std::lock_guard<std::mutex> lock(mu);
+      const std::string clock = clock_at(now);
       bool exists = false;
       for (const auto& e : prefix_cache) {
-        if (e.hash == h && e.enable_thinking == opt.enable_thinking && same_ojson(e.kwargs, opt.kwargs) &&
-            same_ojson_vec(e.tools, definitions) && same_chat_messages(e.msgs, part)) {
+        if (e.hash == h && e.clock == clock && e.enable_thinking == opt.enable_thinking &&
+            same_ojson(e.kwargs, opt.kwargs) && same_ojson_vec(e.tools, definitions) &&
+            same_chat_messages(e.msgs, part)) {
           exists = true;
           break;
         }
@@ -827,7 +885,7 @@ struct ChatTemplate::Impl {
       if (!exists) {
         if (prefix_cache.size() >= kPrefixCache) prefix_cache.erase(prefix_cache.begin());
         prefix_cache.push_back(
-            {h, opt.enable_thinking, opt.kwargs, definitions, {part.begin(), part.end()}, ok, ok ? r.text : ""});
+            {h, clock, opt.enable_thinking, opt.kwargs, definitions, {part.begin(), part.end()}, ok, ok ? r.text : ""});
       }
     }
     if (ok) *out_text = std::move(r.text);
@@ -836,15 +894,15 @@ struct ChatTemplate::Impl {
 
   // A template can trim or rearrange fields, or reject a conversation without a user turn. Use only the
   // leading bytes shared with the real rendering; offsets of strings in the input JSON are not prompt offsets.
-  size_t probe_cache_prefix(const std::string& text, std::span<const ChatMessage> part,
-                            const std::vector<ojson>& definitions, const ChatOptions& opt) const {
+  size_t probe_cache_prefix(const std::string& text, const Conversation& prefix) const {
+    const auto& [part, definitions, opt, now] = prefix;
     std::string rendered;
     if (part.empty() || part.back().role == "system") {
       std::vector<ChatMessage> padded(part.begin(), part.end());
       padded.push_back({"user", "", std::nullopt, {}, ""});
-      if (!render_prefix_text(padded, definitions, opt, &rendered)) return 0;
+      if (!render_prefix_text({padded, definitions, opt, now}, &rendered)) return 0;
     } else {
-      if (!render_prefix_text(part, definitions, opt, &rendered)) return 0;
+      if (!render_prefix_text(prefix, &rendered)) return 0;
     }
     const auto common = std::mismatch(text.begin(), text.end(), rendered.begin(), rendered.end());
     return static_cast<size_t>(common.first - text.begin());
@@ -859,15 +917,16 @@ struct ChatTemplate::Impl {
     const size_t n = msgs.size();
     size_t instructions = 0;
     while (instructions < n && msgs[instructions].role == "system") ++instructions;
-    if (instructions || !tools.empty())
-      out->system_end = probe_cache_prefix(text, msgs.first(instructions), tools, opt);
+    // Without instructions or tools too: a template's own preamble (Muse's: 149 tokens) is shared by every conversation.
+    out->system_end = probe_cache_prefix(text, {msgs.first(instructions), tools, opt, conv.now});
     for (const auto& h : cache_points) {
       size_t at = 0;
       if (!h.messages && h.tool_count && h.tool_count <= tools.size()) {
-        at = h.tool_count == tools.size()
-                 ? out->system_end
-                 : probe_cache_prefix(text, msgs.first(instructions),
-                                      {tools.begin(), tools.begin() + h.tool_count}, opt);
+        at = out->system_end;
+        if (h.tool_count < tools.size()) {
+          const std::vector<ojson> some(tools.begin(), tools.begin() + h.tool_count);
+          at = probe_cache_prefix(text, {msgs.first(instructions), some, opt, conv.now});
+        }
       } else if (h.messages && h.messages <= n) {
         const auto& m = msgs[h.messages - 1];
         const bool parts_whole = m.parts.empty() || h.parts >= m.parts.size();
@@ -876,7 +935,7 @@ struct ChatTemplate::Impl {
         if (whole && h.messages == n && end) {
           at = *end;
         } else if (whole && m.role != "system") {
-          at = probe_cache_prefix(text, msgs.first(h.messages), tools, opt);
+          at = probe_cache_prefix(text, {msgs.first(h.messages), tools, opt, conv.now});
         } else {
           std::vector<ChatMessage> part(msgs.begin(), msgs.begin() + h.messages);
           auto& last = part.back();
@@ -887,7 +946,7 @@ struct ChatTemplate::Impl {
           if (last.role == "system") last.content += '\x01';
           if (last.reasoning) last.reasoning->resize(std::min(last.reasoning->size(), h.reasoning_bytes));
           last.tool_calls.resize(std::min(last.tool_calls.size(), h.calls));
-          at = probe_cache_prefix(text, part, tools, opt);
+          at = probe_cache_prefix(text, {part, tools, opt, conv.now});
         }
       }
       if (at) out->cache_prefixes.push_back(at);
@@ -940,9 +999,10 @@ struct ChatTemplate::Impl {
       if (msgs[k - 1].role != "user") continue;
       if (k == n && end) {
         out->first_user_end = *end;
-      } else if (!native && !uses_time) {
+      } else if (!native) {
         std::string rendered;
-        if (render_prefix_text(msgs.first(k), conv.tools, conv.opt, &rendered) && text.starts_with(rendered))
+        if (render_prefix_text({msgs.first(k), conv.tools, conv.opt, conv.now}, &rendered) &&
+            text.starts_with(rendered))
           out->first_user_end = rendered.size();
       } else {
         RenderedChat r;
@@ -969,7 +1029,6 @@ bool ChatTemplate::load(const ModelFile& file, const std::string& template_overr
   auto impl = std::make_unique<Impl>();
   impl->own_tokens = chat->template_tokens();
   impl->native = native && chat->native();
-  impl->uses_time = !impl->native && chat->template_source().find("strftime_now") != std::string::npos;
   if (!impl->native) {
     try {
       jinja::lexer lexer;
@@ -1002,7 +1061,7 @@ bool ChatTemplate::render(const std::vector<ChatMessage>& msgs, const std::vecto
     return *err = std::string("tools: this model's chat template has no tool-call format this build reads (") +
                   impl_->chat->format() + ")",
            false;
-  const Impl::Conversation conv{msgs, tools, opt};
+  const Impl::Conversation conv{msgs, tools, opt, std::time(nullptr)};
   if (!impl_->render(conv, msgs.size(), opt.add_generation_prompt, out, err)) {
     *err = "chat template: " + *err;
     return false;
@@ -1082,11 +1141,11 @@ __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-void append_json_string_slow(std::string* out, const char* data, size_t n) {
+void append_json_slow(std::string* out, const char* data, size_t n, bool quotes, bool* replaced) {
   const size_t orig = out->size();
   const auto* p = reinterpret_cast<const uint8_t*>(data);
-  out->reserve(orig + n + 2);
-  out->push_back('"');
+  out->reserve(orig + n + (quotes ? 2 : 0));
+  if (quotes) out->push_back('"');
 #if FLYX_CHAT_SSE2
   const __m128i v_sp = _mm_set1_epi8(0x20);
   const __m128i v_quote = _mm_set1_epi8('"');
@@ -1137,8 +1196,11 @@ void append_json_string_slow(std::string* out, const char* data, size_t n) {
       while (i < n && p[i] >= 0x80) {
         const size_t len = decode_utf8_char(p + i, n - i);
         if (!len) {
+          if (replaced) *replaced = true;
           out->resize(orig);
-          out->append(ojson(std::string(data, n)).dump(-1, ' ', false, ojson::error_handler_t::replace));
+          const std::string dumped = ojson(std::string(data, n)).dump(-1, ' ', false, ojson::error_handler_t::replace);
+          if (quotes) out->append(dumped);
+          else if (dumped.size() >= 2) out->append(dumped.data() + 1, dumped.size() - 2);
           return;
         }
         i += len;
@@ -1146,7 +1208,7 @@ void append_json_string_slow(std::string* out, const char* data, size_t n) {
     }
   }
   if (n > run) out->append(data + run, n - run);
-  out->push_back('"');
+  if (quotes) out->push_back('"');
 }
 
 }  // namespace
@@ -1167,7 +1229,22 @@ void append_json_string(std::string* out, std::string_view s) {
       return;
     }
   }
-  append_json_string_slow(out, data, n);
+  append_json_slow(out, data, n, /*quotes=*/true, nullptr);
+}
+
+void append_json_escaped(std::string* out, std::string_view s, bool* replaced) {
+  const size_t n = s.size();
+  const char* data = s.data();
+  if (n < 16) {
+    const auto* p = reinterpret_cast<const uint8_t*>(data);
+    size_t i = 0;
+    while (i < n && !json_needs_special(p[i])) ++i;
+    if (i == n) {
+      if (n) out->append(data, n);
+      return;
+    }
+  }
+  append_json_slow(out, data, n, /*quotes=*/false, replaced);
 }
 
 }  // namespace interfaces

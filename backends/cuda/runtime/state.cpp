@@ -486,14 +486,60 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (t->attn >= 0) mtp_parts[size_t(t->attn)] = true;
       if (t->mlp >= 0) mtp_parts[size_t(t->mlp)] = true;
     }
+  auto lin_fp4 = [](const Lin& l) { return l.q != nullptr; };
+  auto loop_fp4 = [&](const LoopWeights& lw) {
+    return lin_fp4(lw.down) || lin_fp4(lw.gain) || lin_fp4(lw.forget) || lin_fp4(lw.gain_forget);
+  };
   n.fp4 = true;
   for (size_t i = 0; i < m->blocks.size(); ++i) {
-    if (mtp_parts[i]) continue;
     const Block& b = m->blocks[i];
-    if (const auto* g = std::get_if<GdnBlock>(&b)) n.fp4 = n.fp4 && g->w_in.q && g->w_out.q;
-    else if (const auto* a = std::get_if<AttnBlock>(&b)) n.fp4 = n.fp4 && a->w_in.q && a->w_out.q;
-    else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && f->w_gu.q && f->w_down.q;
-    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = false;
+    if (const auto* g = std::get_if<GdnBlock>(&b)) {
+      if (!mtp_parts[i]) n.fp4 = n.fp4 && g->w_in.q && g->w_out.q;
+      n.fp4_lin = n.fp4_lin || lin_fp4(g->w_in) || lin_fp4(g->w_out);
+    } else if (const auto* a = std::get_if<AttnBlock>(&b)) {
+      if (!mtp_parts[i]) n.fp4 = n.fp4 && a->w_in.q && a->w_out.q;
+      n.fp4_lin = n.fp4_lin || lin_fp4(a->w_in) || lin_fp4(a->w_out) || lin_fp4(a->index_in);
+    } else if (const auto* f = std::get_if<MlpBlock>(&b)) {
+      if (!mtp_parts[i]) n.fp4 = n.fp4 && f->w_gu.q && f->w_down.q;
+      n.fp4_lin = n.fp4_lin || lin_fp4(f->w_gu) || lin_fp4(f->w_down) || lin_fp4(f->w_pl_gate) || lin_fp4(f->w_pl_proj);
+    } else if (const auto* r = std::get_if<RelAttnBlock>(&b)) {
+      if (!mtp_parts[i]) n.fp4 = false;
+      n.fp4_lin = n.fp4_lin || lin_fp4(r->w_qgr) || lin_fp4(r->w_q) || lin_fp4(r->w_gate) || lin_fp4(r->w_rel) ||
+                  lin_fp4(r->w_k) || lin_fp4(r->w_v) || lin_fp4(r->w_o) || lin_fp4(r->w_sink) ||
+                  lin_fp4(r->w_k_conv_proj) || lin_fp4(r->w_v_conv_proj) || loop_fp4(r->loop_ctrl[0]) ||
+                  loop_fp4(r->loop_ctrl[1]) || loop_fp4(r->loop_ctrl[2]);
+    } else if (const auto* e = std::get_if<MoeBlock>(&b)) {
+      if (!mtp_parts[i]) n.fp4 = false;
+      const bool sh_fp4 = lin_fp4(e->shared_gu) || lin_fp4(e->shared_down);
+      n.moe_shared_fp4 = n.moe_shared_fp4 || sh_fp4;
+      n.fp4_lin = n.fp4_lin || lin_fp4(e->router) || sh_fp4 || loop_fp4(e->loop_ctrl);
+    } else if (const auto* q = std::get_if<PerLayerInputBlock>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(q->w_proj);
+    } else if (const auto* p = std::get_if<PleBlock>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(p->key) || lin_fp4(p->value);
+    } else if (const auto* hc = std::get_if<HcBlock>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(hc->down) || lin_fp4(hc->up) || lin_fp4(hc->inject) || lin_fp4(hc->down_inject);
+    } else if (const auto* h = std::get_if<HeadBlock>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(h->wn) || lin_fp4(h->draft);
+    } else if (const auto* t = std::get_if<MtpBlock>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(t->fc);
+    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(g->pre_proj) || lin_fp4(g->post_proj) || lin_fp4(g->centroids);
+    } else if (const auto* e = std::get_if<Eagle4Block>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(e->fc) || lin_fp4(e->cand_down) || lin_fp4(e->cand_up) ||
+                  lin_fp4(e->attn.w_in) || lin_fp4(e->attn.w_out) || lin_fp4(e->mlp.w_gu) || lin_fp4(e->mlp.w_down);
+    } else if (const auto* d = std::get_if<DFlashBlock>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(d->fc) || lin_fp4(d->ctx) || lin_fp4(d->sel_hid);
+    } else if (const auto* dl = std::get_if<DFlashLayer>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(dl->w_qkv) || lin_fp4(dl->w_o) || lin_fp4(dl->w_gu) || lin_fp4(dl->w_down) ||
+                  lin_fp4(dl->attn_proj) || lin_fp4(dl->mlp_proj) || lin_fp4(dl->read) || lin_fp4(dl->write);
+    } else if (const auto* ds = std::get_if<DSparkBlock>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(ds->markov_w2) || lin_fp4(ds->joint_proj);
+    } else if (const auto* dsl = std::get_if<DSparkLayer>(&b)) {
+      n.fp4_lin = n.fp4_lin || lin_fp4(dsl->w_qkv) || lin_fp4(dsl->w_q) || lin_fp4(dsl->w_k) || lin_fp4(dsl->w_v) ||
+                  lin_fp4(dsl->w_o) || lin_fp4(dsl->w_ctx_kv) || lin_fp4(dsl->w_k_ctx) || lin_fp4(dsl->w_v_ctx) ||
+                  lin_fp4(dsl->w_gu) || lin_fp4(dsl->w_gate) || lin_fp4(dsl->w_up) || lin_fp4(dsl->w_down);
+    }
   }
   // Settled here once, so a prefill workspace quote reads them without a look over the blocks.
   n.load_q8 = hc_made_q8(m, n) || (n.q8_drafter && !n.q8_target);
@@ -614,9 +660,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const size_t planes = n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
   ScratchRoom room;
   room.round_q8 = n.round_q8;  // a round's group launches (rel_attn_layer)
-  // An NVFP4 stack's split TMA GEMMs' partial sums, as many as its GPU's table's split rules keep (none where they
-  // name no split configuration; other stacks' NVFP4 GEMMs take whole tiles, the same bits).
-  room.fp4_parts = n.fp4 ? gemm_tuning_nvfp4_split_floats(m->opt.kernels.tuning) : 0;
+  // Split TMA GEMM partial sums (Scratch::fp4_parts) are bound in build_seq alongside the session's disjoint
+  // transient pool (aliasing cz+ci at 0 extra VRAM on real-vocab models, or dedicated when MoE shared NVFP4 overlaps
+  // gather_side), so alloc_rows keeps room.fp4_parts = 0 here.
   if (R > FLYX_MAX_ROWS && n.q8) {
     // A wide round's rows in 8 bits, staged at once (regions/linear.cpp: gemm), a group launch's inputs of them,
     // and the split kernel's partial sums of the rows one of its launches takes.
@@ -1350,8 +1396,9 @@ size_t prefill_set_bytes(const flyx_bmodel* m, int rows, int sub) {
 paged::QsaStageLayout qsa_stage_parts(const flyx_bmodel* m) {
   const size_t kv_bytes = size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_row));
   const size_t sc_bytes =
-      m->qsa_stage_fp8 ? size_mul(size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_nkv)), sizeof(float))
-                       : 0;
+      m->qsa_stage_fmt != kv_storage::KvFormat::binary16
+          ? size_mul(size_mul(size_t(m->qsa_stage_positions), size_t(m->qsa_stage_nkv)), sizeof(float))
+          : 0;
   const size_t enc_k_bytes = m->qsa_stage_chunk > 0 && m->qsa_stage_enc_k_row > 0
                                  ? size_mul(size_t(m->qsa_stage_chunk), size_t(m->qsa_stage_enc_k_row))
                                  : 0;
@@ -1429,7 +1476,7 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
     if (m->prefill_vmm && !m->prefill_vmm->empty() &&
         (want_mapped < cur_mapped || want_mapped > m->prefill_vmm->va_bytes())) {
       // Wait for any in-flight work touching the old mapping before unmapping tail or relocating VA.
-      CK(cudaDeviceSynchronize());
+      CK(device_synchronize());
     }
     // Check total room (carried + peak paged workspace) beyond what is already held or idle in DevicePool.
     const size_t avail = cur_mapped + pool.free_bytes();
@@ -1438,6 +1485,7 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
     }
     const void* prev_ptr = m->prefill_vmm ? m->prefill_vmm->data() : nullptr;
     if (!m->prefill_vmm) m->prefill_vmm.reset(new paged::PoolVmmBuf());
+    bool recorded = false;
     try {
       m->prefill_vmm->allocate(&pool, total, /*check_wddm_room=*/true, reserve);
       void* base = m->prefill_vmm->data();
@@ -1447,20 +1495,32 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
       } else if (now_mapped > cur_mapped) {
         CK(cudaMemset(static_cast<uint8_t*>(base) + cur_mapped, 0, now_mapped - cur_mapped));
       }
+      CK(device_synchronize());
+      // Every step the driver can refuse is made: the mapping's record, the carve and the rows change together.
+      recorded = true;
       m->prefill_vmm_ptr = base;
       m->prefill_vmm_bytes.store(now_mapped, std::memory_order_relaxed);
       m->prefill_bytes = now_mapped;
       m->prefill_bufs = {};
       carve_prefill_rows(m, rows, base, lm);
       m->prefill_dirty = (prev_ptr != nullptr && base == prev_ptr);
-      CK(cudaDeviceSynchronize());
       m->prefill_rows = rows;
       return;
     } catch (...) {
-      // Keep the prior buffer intact if allocate failed before changing VA/mapping; otherwise reset cleanly.
+      // The buffers stay as they were, carved for the rows recorded, where no record changed and their mapping is the
+      // one they had: allocate left it alone, or a resize in place is put back here.  Otherwise (no buffers before, a
+      // moved mapping, a resize the driver does not put back, a throw among the records) none stay.
       const void* cur_ptr = m->prefill_vmm ? m->prefill_vmm->data() : nullptr;
       const size_t now_mapped = m->prefill_vmm ? m->prefill_vmm->mapped_bytes() : 0;
-      if (prev_ptr == nullptr || cur_ptr != prev_ptr) {
+      bool kept = !recorded && prev_ptr != nullptr && cur_ptr == prev_ptr;
+      if (kept && now_mapped != cur_mapped) {
+        try {
+          m->prefill_vmm->allocate(&pool, cur_mapped, /*check_wddm_room=*/false);
+        } catch (...) {
+          kept = false;
+        }
+      }
+      if (!kept) {
         if (m->prefill_vmm) m->prefill_vmm->release();
         m->prefill_vmm_ptr = nullptr;
         m->prefill_vmm_bytes.store(0, std::memory_order_relaxed);
@@ -1472,12 +1532,6 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
         m->prefill_dirty = false;
         m->layer_major.sub_rows = m->layer_major.slots = 0;
         m->layer_major.params = nullptr;
-      } else if (now_mapped != cur_mapped) {
-        // Resized in place (grown or shrunk), then a later step threw (the grown tail's zeroing, the carve, the
-        // sync): back to cur_mapped bytes, the mapping of the prior rows' buffers.
-        m->prefill_vmm->allocate(&pool, cur_mapped, /*check_wddm_room=*/false);
-        m->prefill_vmm_bytes.store(m->prefill_vmm->mapped_bytes(), std::memory_order_relaxed);
-        m->prefill_bytes = m->prefill_vmm->mapped_bytes();
       }
       throw;
     }
@@ -1497,8 +1551,8 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
     const size_t gran = vmm_granularity();
     device_room((need_all + gran - 1) / gran * gran, pieces_floor());
     void* base = device_malloc(total);
-    CK(cudaMemset(base, 0, total));  // as a session's buffers (flyx_seq::alloc)
-    m->prefill_allocs.push_back(base);
+    m->prefill_allocs.push_back(base);  // before its zeroing: what fails from here on frees it with the rest
+    CK(cudaMemset(base, 0, total));     // as a session's buffers (flyx_seq::alloc)
     m->prefill_bytes = total;
     carve_prefill_rows(m, rows, base, lm);
     m->prefill_dirty = false;
@@ -1561,12 +1615,13 @@ void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
 void init_qsa_stage_shape(flyx_bmodel* m) {
   m->qsa_stage_positions = m->qsa_stage_groups = m->qsa_stage_row = m->qsa_stage_nkv = m->qsa_stage_slots = 0;
   m->qsa_stage_enc_k_row = m->qsa_stage_enc_v_row = m->qsa_stage_chunk = 0;
-  m->qsa_stage_fp8 = false;
+  m->qsa_stage_fmt = kv_storage::KvFormat::binary16;
   m->qsa_stage_cap_bytes = 0;
   if (!m || m->opt.qsa_stage != 1 || m->opt.qsa_host == 0 || m->max_ctx <= 0) return;
   int layers = 0, min_sink = INT_MAX, min_group = INT_MAX, max_row = 0, max_nkv = 0;
   int max_enc_k_row = 0, max_enc_v_row = 0;
-  bool any_fp8 = false, any_packed = false;
+  kv_storage::KvFormat stage_fmt = kv_storage::KvFormat::binary16;
+  bool any_packed = false;
   for (const Block& blk : m->blocks) {
     const auto* a = std::get_if<AttnBlock>(&blk);
     if (!a || a->index_state < 0 || a->group <= 0 || a->budget <= 0 || a->kv < 0 ||
@@ -1580,15 +1635,15 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
     ++layers;
     min_sink = std::min(min_sink, sink);
     min_group = std::min(min_group, a->group);
-    max_row = std::max(max_row, k.nkv * k.hd * (k.fp8() ? 1 : 2));
+    max_row = std::max(max_row, int(kv_storage::row_bytes(k.nkv, k.hd, k.fmt)));
     max_nkv = std::max(max_nkv, k.nkv);
-    any_fp8 = any_fp8 || k.fp8();
-    const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8());
+    if (k.scaled()) stage_fmt = k.fmt;
+    const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
     if (qsa_store_packed(mode)) {
       any_packed = true;
       if (!(mode == kQsaStoreK8V4 && k.fp8()))
-        max_enc_k_row = std::max(max_enc_k_row, qsa_host_k_row(mode, k.nkv, k.hd, k.fp8()));
-      max_enc_v_row = std::max(max_enc_v_row, qsa_host_v_row(mode, k.nkv, k.hd, k.fp8()));
+        max_enc_k_row = std::max(max_enc_k_row, qsa_host_k_row(mode, k.nkv, k.hd, k.fmt));
+      max_enc_v_row = std::max(max_enc_v_row, qsa_host_v_row(mode, k.nkv, k.hd, k.fmt));
     }
   }
   if (layers == 0 || m->max_ctx <= min_sink) return;
@@ -1596,7 +1651,7 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
   m->qsa_stage_groups = (m->max_ctx + min_group - 1) / min_group + 1;
   m->qsa_stage_row = max_row;
   m->qsa_stage_nkv = max_nkv;
-  m->qsa_stage_fp8 = any_fp8;
+  m->qsa_stage_fmt = stage_fmt;
   m->qsa_stage_slots = layers >= 2 ? 2 : 1;
   if (any_packed) {
     m->qsa_stage_chunk = std::min(m->qsa_stage_positions, 8192);
@@ -1660,6 +1715,7 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
       m->qsa_stage_kv[i].v = at(lay.v[i]);
       m->qsa_stage_kv[i].ks = static_cast<float*>(at(lay.ks[i]));
       m->qsa_stage_kv[i].vs = static_cast<float*>(at(lay.vs[i]));
+      m->qsa_stage_kv[i].fmt = m->qsa_stage_fmt;
       m->qsa_stage_enc_k[i] = at(lay.enc_k[i]);
       m->qsa_stage_enc_v[i] = at(lay.enc_v[i]);
     }
@@ -1754,6 +1810,31 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   return 0;
 }
 
+// Carves a temporary plan's carried buffers from the bytes the paged runtime's prefill plan reserves for them, the
+// arena's first (0 driver allocations).  The arena's place is the published plan's, so a kept plan carves again.
+void carve_pool_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
+  const size_t total = prefill_carried_bytes(m, rows, p->owned_layer_major, nullptr);
+  const size_t at = m->paged->carried_prefill_offset();
+  uint8_t* const pool = m->paged->objects().stream_arena_ptr();
+  if (!pool || total > m->paged->carried_prefill_bytes() ||
+      m->paged->objects().stream_arena_mapped_bytes() < at + total) {
+    throw std::out_of_range("carried prefill (" + std::to_string(total) + " B) exceeds the arena's carried bytes (" +
+                            std::to_string(m->paged->carried_prefill_bytes()) + " B)");
+  }
+  size_t off = 0;
+  carve_prefill(m, rows, &p->owned_layer_major, &p->owned_prefill_bufs, [&](size_t bytes) {
+    void* q = bytes ? pool + at + off : nullptr;
+    off += (bytes + 255) / 256 * 256;
+    return q;
+  });
+  audit::row_extents(p->owned_prefill_bufs, pool + at, off);
+  p->owned_prefill_alloc = pool + at;
+  p->owned_prefill_bytes = 0;
+  p->owned_prefill_in_pool = true;
+  p->owned_prefill_pool_bytes = total;
+  p->owned_prefill_pieces.reset();
+}
+
 // A temporary plan's own prefill buffers (flyx_program::temporary: wider passes), leaving the shared prefill buffers
 // and the sessions' mappings of them untouched.  Freed on plan_free().  In device pieces where the driver maps them,
 // as the shared buffers are (ensure_prefill_rows): on Windows one allocation keeps kPagedFloor free and pieces
@@ -1765,29 +1846,8 @@ int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
   size_t total = 0, held = 0;
   auto pieces = std::make_unique<DevicePieces>();
   try {
-    // ABI 123 fast path: when PagedRuntime reserved [0, carried_prefill_bytes) inside stream_arena for this
-    // prefill shape, carve carried buffers directly from the fixed-VA DevicePool (0 driver allocations).
     if (p->temporary && m->paged && m->paged->owns_carried_prefill_in_arena(rows, p->owned_layer_major.sub_rows)) {
-      total = prefill_carried_bytes(m, rows, p->owned_layer_major, nullptr);
-      uint8_t* const arena_base = m->paged->objects().stream_arena_ptr();
-      if (!arena_base || total > m->paged->carried_prefill_bytes() ||
-          m->paged->objects().stream_arena_mapped_bytes() < total) {
-        throw std::out_of_range("carried prefill (" + std::to_string(total) +
-                                " B) exceeds reserved stream_arena prefix (" +
-                                std::to_string(m->paged->carried_prefill_bytes()) + " B)");
-      }
-      size_t off = 0;
-      carve_prefill(m, rows, &p->owned_layer_major, &p->owned_prefill_bufs, [&](size_t bytes) {
-        void* q = bytes ? arena_base + off : nullptr;
-        off += (bytes + 255) / 256 * 256;
-        return q;
-      });
-      audit::row_extents(p->owned_prefill_bufs, arena_base, off);
-      p->owned_prefill_alloc = arena_base;
-      p->owned_prefill_bytes = 0;
-      p->owned_prefill_in_pool = true;
-      p->owned_prefill_pool_bytes = total;
-      p->owned_prefill_pieces.reset();
+      carve_pool_prefill(m, p, rows);
       return 0;
     }
     // Allocate ONLY carried buffers in owned_prefill_alloc; per-step temporaries map on demand in PagedRuntime
@@ -2069,8 +2129,7 @@ bool strata_takes(const flyx_bmodel* m, int bits) {
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       const KvSpec& k = m->states.kv[size_t(a->kv)];
-      if (tiered_cache(m, k) &&
-          (k.nvfp4() || a->sinks || a->rope || !strata_supported(a->nh, a->nkv, a->hd, bits)))
+      if (tiered_cache(m, k) && (a->sinks || a->rope || !strata_supported(a->nh, a->nkv, a->hd, bits)))
         return false;
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       const KvSpec& k = m->states.kv[size_t(r->kv)];
@@ -2298,7 +2357,6 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   // directly via delete without calling seq_free; registering them in active_seqs leaves a dangling
   // flyx_seq* whose destroyed cudaStream_t crashes drain_model_weight_streams in nvcuda64.dll.
   if (!capture_only) {
-    prewarm_round_graphs(s.get());
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
     m->active_seqs.push_back(s.get());
     if (!layout->session_id) anonymous.settle_locked(s.get(), s->binds_paged_slots());
@@ -2636,13 +2694,15 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
 // Count separately from the arena. Adding this to the arena probe would allocate it twice.
 size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
   if (s->paged_strata_nh <= 0) return 0;
-  int layers = 0, elem = 1;
-  bool fp8 = false;
+  int layers = 0;
+  size_t row_most = 0, head_bytes_most = 0;
+  bool scaled = false;
   for (const KvBuf& kb : s->kv) {
     if (kb.paged_draft_id < 0) continue;
     ++layers;
-    if (kb.paged_k_scale_off > 0) fp8 = true;
-    else elem = int(sizeof(kv16));
+    row_most = std::max(row_most, kb.row);
+    head_bytes_most = std::max(head_bytes_most, size_t(kv_storage::row_bytes(1, kb.paged_kv_hd, kb.fmt)));
+    if (kb.paged_k_scale_off > 0) scaled = true;
   }
   if (!layers) return 0;
   const int rows = std::clamp(m->round_rows, 1, FLYX_MAX_ROWS);
@@ -2652,15 +2712,15 @@ size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
     return (b > 0 && gran > 1) ? ((b + gran - 1) / gran * gran) : b;
   };
   const size_t scratch = round_vmm(paged_strata_layout(m, s, st, rows));
-  const int nkv = s->paged_strata_nkv, hd = s->paged_strata_hd;
+  const int nkv = s->paged_strata_nkv;
   // The fetcher's rings and gather, and the one staging its materializations reuse (at the session's capacity): the
   // device buffers sync_bindings and materialize_from_pageable allocate past the arena (each one PoolVmmBuf when VMM
   // is active, rounded up to a VMM granule).
   const size_t fetcher = size_add(
-      round_vmm(paged::SparseKvFetcher::estimate_vram_bytes(layers, nkv, hd, elem, fp8, rows, st.sel_stride)),
-      round_vmm(paged::SparseKvFetcher::estimate_materialize_bytes(s->cap, nkv, hd, elem, fp8)));
-  const size_t pinned = paged::SparseKvFetcher::estimate_pinned_bytes(
-      layers, nkv, hd, elem, fp8, rows, std::max(m->wide_rows, 1), st.sel_stride);
+      round_vmm(paged::SparseKvFetcher::estimate_vram_bytes_row(layers, nkv, row_most, scaled, rows, st.sel_stride)),
+      round_vmm(paged::SparseKvFetcher::estimate_materialize_bytes_row(s->cap, nkv, row_most, scaled)));
+  const size_t pinned = paged::SparseKvFetcher::estimate_pinned_bytes_row(
+      layers, nkv, row_most, head_bytes_most, scaled, rows, std::max(m->wide_rows, 1), st.sel_stride);
   s->dry_host_bytes = size_add(s->dry_host_bytes, pinned);
   return size_add(scratch, fetcher);
 }
@@ -2707,7 +2767,7 @@ MtpPart mtp_part(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
   const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->drafters.block_of(DrafterKind::kMtp)).attn);
   if (int(i) != a.kv) return p;
   p.on = true;
-  p.copy = !m->states.kv[i].nvfp4() && ko.mtp_copy > 0 && strata_supported(a.nh, a.nkv, a.hd, ko.mtp_copy);
+  p.copy = ko.mtp_copy > 0 && strata_supported(a.nh, a.nkv, a.hd, ko.mtp_copy);
   p.window = ko.mtp_window;
   p.sink = p.copy ? 0 : std::min(ko.mtp_sink, s->cap - p.window);
   return p;
@@ -2807,16 +2867,16 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
     } else if (m->states.kv[i].sparse) {
       const KvSpec& k = m->states.kv[i];
       const QsaShape qs = qsa_shape(m, int(i));
-      const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8());
+      const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
       // Hosted as alloc_state hosts it: by the cache's own device part (cache_device_positions), never the
       // sequence's scalar (the least of the tiered caches' parts), which can leave a hosted QSA cache's window out
       // (ensure_checkpoint_slot then refuses the checkpoint) or count one kept on the device.
       const int dp = paged::cache_device_positions(s->device_positions_per_cache, ord_i, s->device_positions, s->cap);
       const int v_idx = ckpt_kv_visit[i] >= 0 ? ckpt_kv_visit[i] : ord_i;
       if (!qsa_uses_paged(m, s, int(i), v_idx) && qsa_hosted(m, s, qs, dp) && qsa_store_packed(mode)) {
-        const size_t heads = size_mul(size_t(qs.keep * qs.group), size_t(k.nkv));
-        add(size_mul(size_mul(heads, size_t(k.hd)), k.fp8() ? 1 : sizeof(kv16)), 2);
-        if (k.fp8()) add(size_mul(heads, sizeof(float)), 2);
+        const size_t rows = size_t(qs.keep * qs.group);
+        add(size_mul(rows, kv_row_bytes(k)), 2);
+        if (k.scaled()) add(size_mul(size_mul(rows, size_t(k.nkv)), sizeof(float)), 2);
       }
     }
   };
@@ -2889,11 +2949,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // and caches are not split into tiered host K/V, paged runtime owns both exact KV and 2-bit draft copies.
   // For non-RelAttn models (whose eager k_attn_prep quantizes pre-rounding float32 K/V), keep explicit FLYX_KV_STRATA
   // on the eager Strata path so GPU-resident and host-tiered caches produce bit-identical codes and logits.
-  bool any_nvfp4_tiered = false;
-  for (const KvSpec& k : m->states.kv)
-    if (tiered_cache(m, k) && k.nvfp4()) any_nvfp4_tiered = true;
   const bool can_page_draft =
-      paged::has_paged_kv_draft(m) && !any_host_tiered && !any_nvfp4_tiered &&
+      paged::has_paged_kv_draft(m) && !any_host_tiered &&
       !(s->kv_method == FLYX_KV_STRATA && (s->kv_bits != 2 || has_non_rel_global_attn)) &&
       m->opt.pageable_kv != PageableKvMode::on;
   const bool use_paged_draft = s->allow_paged_kv && can_page_draft;
@@ -2902,7 +2959,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   int paged_nh_most = 0, paged_nkv_most = 0, paged_hd_most = 0, paged_g_hd_most = 0;
   auto check_strata = [&](int kv_idx, int nh, int nkv, int hd, bool sinks = false, bool own_rotary = false) {
     const KvSpec& k = m->states.kv[size_t(kv_idx)];
-    if (use_paged_draft && !k.draft && !k.nvfp4() && k.layers == 1 && k.window == 0 && !sinks && !own_rotary &&
+    if (use_paged_draft && !k.draft && k.layers == 1 && k.window == 0 && !sinks && !own_rotary &&
         strata_supported(nh, nkv, hd, 2)) {
       paged_nh_most = std::max(paged_nh_most, nh);
       paged_nkv_most = std::max(paged_nkv_most, nkv);
@@ -2910,10 +2967,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       paged_hd_most = std::max(paged_hd_most, hd);
     }
     if (!strata || !tiered_cache(m, k)) return;
-    if (k.nvfp4())
-      throw std::runtime_error(
-          "--kv-method strata reads low-bit copies of FP8 or binary16 caches; NVFP4 caches are read exactly "
-          "(--kv-method exact or auto)");
     if (sinks) throw std::runtime_error("strata attention: its low-bit copy's kernels take no attention sinks");
     if (own_rotary)
       throw std::runtime_error("strata attention: its low-bit copy takes no attention block with proportional rotary");
@@ -2977,9 +3030,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     }
     return hosted(copy_idx);
   };
-  int elem_most = 1;
+  size_t head_bytes_most = 0;
   for (const KvSpec& k : m->states.kv)
-    if (tiered_cache(m, k)) elem_most = std::max(elem_most, k.fp8() ? 1 : int(sizeof(kv16)));
+    if (tiered_cache(m, k)) head_bytes_most = std::max(head_bytes_most, size_t(kv_storage::row_bytes(1, k.hd, k.fmt)));
   StrataSel page_how{};
   page_how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom
                                                  : kv_storage::strata_default_denom(s->kv_bits);
@@ -2988,17 +3041,17 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   page_how.most = m->opt.kernels.strata_most;
   const int page_sel_stride = std::max(1, page_how.groups(s->cap));
   const uint64_t page_bounce_est =
-      kv_storage::pageable_gather_bytes(FLYX_MAX_ROWS, std::max(1, nkv_most), hd_most, elem_most, page_sel_stride);
-  const bool page_eligible = strata && !any_nvfp4_tiered && nh_most > 0 && s->copies > 0 && any_host_tiered &&
+      kv_storage::pageable_gather_bytes_head(FLYX_MAX_ROWS, std::max(1, nkv_most), head_bytes_most, page_sel_stride);
+  const bool page_eligible = strata && nh_most > 0 && s->copies > 0 && any_host_tiered &&
                              m->opt.pageable_kv != PageableKvMode::off &&
                              page_bounce_est <= kv_storage::kPageableBounceLimit;
   // What the pinned split books for the gather's head once a layer goes pageable: the head the page buffers below lay
-  // out (page_gather_layout at the same misses: s->strata.sel_stride is page_how's groups at s->cap), each part
+  // out (page_gather_layout_head at the same misses: s->strata.sel_stride is page_how's groups at s->cap), each part
   // 256-aligned and the miss count's word in it.  page_bounce_est packs the parts (up to ~1 KiB less) and stays the
   // eligibility gate above.
   const uint64_t page_bounce_pinned =
-      paged::page_gather_layout(size_t(FLYX_MAX_ROWS) * size_t(std::max(1, nkv_most)) * size_t(page_sel_stride),
-                                hd_most, elem_most)
+      paged::page_gather_layout_head(size_t(FLYX_MAX_ROWS) * size_t(std::max(1, nkv_most)) * size_t(page_sel_stride),
+                                     head_bytes_most)
           .drains_at;
   // Every cache in tiers keeps positions on the device up to a boundary of the mapping's
   // granularity (tiered_device_positions): a layer's scales, its pageable buffers and its tail ring are split there
@@ -3060,9 +3113,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
             kv_visit[size_t(kv_idx)] >= 0 ? kv_visit[size_t(kv_idx)] : target_ord_of[size_t(kv_idx)];
         if (!qsa_uses_paged(m, s, kv_idx, paged_v_i) && qsa_hosted(m, s, qs, cache_dev_pos[size_t(kv_idx)])) {
           // The home below allocates exactly these parts (qsa_home_bytes): its own ledger, never a pageable tier.
-          const int store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8());
-          prio1_base += paged::qsa_home_bytes(s->cap, qsa_host_k_row(store, k.nkv, k.hd, k.fp8()),
-                                              qsa_host_v_row(store, k.nkv, k.hd, k.fp8()), k.nkv, k.fp8())
+          const int store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
+          prio1_base += paged::qsa_home_bytes(s->cap, qsa_host_k_row(store, k.nkv, k.hd, k.fmt),
+                                              qsa_host_v_row(store, k.nkv, k.hd, k.fmt), k.nkv, k.scaled())
                             .pinned();
         }
         if (!tiered_cache(m, k)) continue;
@@ -3319,7 +3372,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       // ring (the fits size them as positions on the device), never fewer than a row keeps (a tile's groups past
       // them come into the session's spill cells), nor more than the context's groups; qsa_slots=N instead
       // (ablation).
-      c.host_store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8());
+      c.host_store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
+      if (k.nvfp4() && c.host_store != kQsaStoreExact)
+        throw std::runtime_error("qsa_host_store other than auto/exact is not supported with --kv nvfp4 "
+                                 "(NVFP4 K/V is already 4-bit packed in host memory)");
       if (c.host_store && (k.hd < 32 || k.hd > 256 || (k.hd & (k.hd - 1)) != 0))
         throw std::runtime_error("qsa_host_store: power-of-two head dims 32 to 256");
       c.exact_window = c.host_store ? qs.keep * qs.group : 0;
@@ -3338,9 +3394,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.slots = std::max(c.slots, qs.keep);
       c.protect = m->opt.qsa_protect;
       c.nkv = k.nkv;
-      c.row = int(size_t(k.nkv) * k.hd * (k.fp8() ? 1 : sizeof(kv16)));
-      c.host_k_row = qsa_host_k_row(c.host_store, k.nkv, k.hd, k.fp8());
-      c.host_v_row = qsa_host_v_row(c.host_store, k.nkv, k.hd, k.fp8());
+      c.row = int(kv_row_bytes(k));
+      c.host_k_row = qsa_host_k_row(c.host_store, k.nkv, k.hd, k.fmt);
+      c.host_v_row = qsa_host_v_row(c.host_store, k.nkv, k.hd, k.fmt);
       positions = b.qsa_cells();
     }
     b.layer_stride = size_t(positions) * k.nkv * k.hd;
@@ -3381,7 +3437,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         m->paged->objects().clear_host_valid(planes.k_id);
         m->paged->objects().clear_host_valid(planes.v_id);
       }
-      if (use_paged_draft && k.window == 0 && !k.nvfp4()) {
+      if (use_paged_draft && k.window == 0) {
         const paged::PagedKvDraft draft =
             paged::paged_kv_draft(m, paged_v, s->cap, k.nkv, k.hd, 2, own_layout, s->session_id);
         if (draft.bound) {
@@ -3473,13 +3529,13 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           b.vqs = s->alloc<__half2>(size_t(s->cap) * k.nkv);
         }
         const int hot = m->opt.kernels.strata_hot;
-        if ((k.fp8() || b.pageable) && hot > 0 && b.device_positions < s->cap) {  // the pairs re-read lately
+        if ((k.scaled() || b.pageable) && hot > 0 && b.device_positions < s->cap) {  // the pairs re-read lately
           while ((1 << b.hot_bits) < hot) ++b.hot_bits;
           b.hot_tags = size_t(k.nkv) << b.hot_bits;
           b.hot_tag = s->alloc<int32_t>(b.hot_tags);
           b.hot_claim = s->alloc<int32_t>(b.hot_tags);
-          b.hot = s->alloc<uint8_t>(b.hot_tags * 4 * size_t(k.hd) * (k.fp8() ? 1 : sizeof(kv16)));
-          if (k.fp8()) b.hot_scale = s->alloc<float>(b.hot_tags * 4);  // their scales
+          b.hot = s->alloc<uint8_t>(b.hot_tags * 4 * size_t(kv_storage::row_bytes(1, k.hd, k.fmt)));
+          if (k.scaled()) b.hot_scale = s->alloc<float>(b.hot_tags * 4);  // their scales
         }
       }
     } else {
@@ -3533,7 +3589,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (qsa) {  // every position in host memory, and the cache's bookkeeping (qsa_cache.cu)
       QsaCache& c = b.qsa;
       // The parts the pinned budget's split counted (qsa_home_bytes: one count for both).
-      const paged::QsaHomeBytes home = paged::qsa_home_bytes(s->cap, c.host_k_row, c.host_v_row, k.nkv, k.fp8());
+      const paged::QsaHomeBytes home = paged::qsa_home_bytes(s->cap, c.host_k_row, c.host_v_row, k.nkv, k.scaled());
       // Shadow accounting (reconcile_home_bytes): what the parts took of the dry count or the host arena; a part the
       // arena could not hold leaves the live count unmeasured.
       const size_t taken_before = s->dry ? s->dry_host_bytes : s->host_arena_off;
@@ -3567,7 +3623,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       // The session's spill cells, which every QSA layer's tiles take in turn: a tile's groups, its rows' keep.
       const size_t spill_cells = size_t(kQsaCacheTile) * m->need.index_keep * c.group;
       s->qsa_spill_kv_bytes = std::max(s->qsa_spill_kv_bytes, spill_cells * size_t(c.row));
-      if (k.fp8()) s->qsa_spill_scale_bytes = std::max(s->qsa_spill_scale_bytes, spill_cells * size_t(k.nkv) * sizeof(float));
+      if (k.scaled())
+        s->qsa_spill_scale_bytes = std::max(s->qsa_spill_scale_bytes, spill_cells * size_t(k.nkv) * sizeof(float));
       if (m->opt.qsa_trace > 0) {
         c.trace_cap = m->opt.qsa_trace;
         c.trace = s->alloc<int>(size_t(c.trace_cap) * (c.keep + 1));
@@ -3664,7 +3721,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     s->page_drain_dev = s->alloc<PageDrainLayer>(s->page_layers.size());
     // SparseKvFetcher's layout (sparse_kv_plan.h): the gather's head, then each pageable layer's drain; the budget's
     // split and the worst-case reservation below count the same parts.
-    const paged::PageGatherLayout head = paged::page_gather_layout(max_misses, hd_most, elem_most);
+    const paged::PageGatherLayout head = paged::page_gather_layout_head(max_misses, head_bytes_most);
     size_t off = head.drains_at;
     const size_t req_off = head.req;
     const size_t cnt_off = head.cnt;
@@ -3727,7 +3784,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         ctx.bounce_scale_dev = bsc_d;
         ctx.nkv = ks.nkv;
         ctx.hd = ks.hd;
-        ctx.elem = ks.fp8() ? 1 : int(sizeof(kv16));
+        ctx.fmt = ks.fmt;
         ctx.max_misses = int(max_misses);
         ctx.cap = s->cap;
         ctx.device_positions = b.device_positions;
@@ -3777,7 +3834,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     size_t cur_layer_host = 0, sum_pinned_host = 0, sum_max_host = 0, cur_drain_host = 0;
     const int hot = m->opt.kernels.strata_hot;
     const size_t max_misses = size_t(FLYX_MAX_ROWS) * size_t(nkv_most) * size_t(s->strata.sel_stride);
-    const size_t bounce_host = paged::page_gather_layout(max_misses, hd_most, elem_most).drains_at;
+    const size_t bounce_host = paged::page_gather_layout_head(max_misses, head_bytes_most).drains_at;
     for (size_t i = 0; i < s->kv.size(); ++i) {
       const KvBuf& b = s->kv[i];
       const KvSpec& k = m->states.kv[i];
@@ -3798,7 +3855,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       const size_t ring_bytes = size_t(page_ring_tail) * b.row;
       const size_t ring_vmm_bytes = size_t(page_ring_tail + ring_pad) * b.row;
       extra_vram += 2 * (dev_v == 0 ? align256(ring_bytes) : round_up_g(ring_vmm_bytes));
-      if (k.fp8()) {
+      if (k.scaled()) {
         extra_vram += 2 * align256(size_t(page_ring_tail + ring_pad) * size_t(k.nkv) * sizeof(float));
       } else if (hot > 0) {
         int hb = 0;
@@ -4082,11 +4139,21 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   //   3. attention: qsa_spill + own.part (live together inside qsa_selected_attention; own.part stays outside the pool
   //      when strata.lse is present because attention_strata reads strata.lse and own.part concurrently)
   //   4. MoE gather: own.gathered (live only inside moe_layer / gathered_experts during R > 1 rounds)
+  //   5. NVFP4 split-K TMA partial sums: own.scratch.fp4_parts (live only during a single main-stream gemm_fp4_tma
+  //      launch; side_scratch clears it). Aliases cz+ci (always disjoint from logits) at 0 extra VRAM whenever
+  //      cz+ci >= fp4_parts_b and MoE gather cannot overlap an NVFP4 shared expert (gather_b == 0 || !n.moe_shared_fp4);
+  //      otherwise carved dedicatedly inside seq_bytes.
   auto align256 = [](size_t bytes) { return checkpoint_align(bytes); };
+  const size_t fp4_parts_floats =
+      (n.fp4 || n.fp4_lin) ? gemm_tuning_nvfp4_split_floats(m->opt.kernels.tuning) : 0;
+  const size_t fp4_parts_b = align256(fp4_parts_floats * sizeof(float));
   const size_t logits_b = align256(size_t(logit_rows) * logit_cols * sizeof(float));
   const size_t cz_b = align256(size_t(head_rows) * V * sizeof(float));
   const size_t ci_b = align256(size_t(head_rows) * V * sizeof(int));
-  const size_t head_b = logits_b + cz_b + ci_b;
+  const size_t gather_b = align256(s->own.gather_buf_bytes);
+  const bool fp4_shares_cz = fp4_parts_floats > 0 && (gather_b == 0 || !n.moe_shared_fp4);
+  const size_t head_tail_b = std::max(cz_b + ci_b, fp4_shares_cz ? fp4_parts_b : size_t(0));
+  const size_t head_b = logits_b + head_tail_b;
 
   const size_t idx_scores_b = align256(s->index_scores_bytes);
   const size_t idx_scratch_b = align256(s->index_select_scratch_bytes);
@@ -4096,16 +4163,15 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const size_t spill_sc_b = align256(s->qsa_spill_scale_bytes);
   const size_t spill_b = 2 * spill_kv_b + 2 * spill_sc_b;
   const size_t part_b = align256(s->own.part_floats * sizeof(float));
-  const size_t gather_b = align256(s->own.gather_buf_bytes);
 
   unsigned char* lse_base = reinterpret_cast<unsigned char*>(s->strata.lse);
   const size_t lse_b = lse_base ? s->strata_lse_bytes : 0;
   if (lse_base && s->own.part_floats) s->own.part = s->alloc<float>(s->own.part_floats);
 
   const bool head_all_lse = lse_base && lse_b >= head_b;
-  const bool head_czci_lse = !head_all_lse && lse_base && lse_b >= cz_b + ci_b;
+  const bool head_czci_lse = !head_all_lse && lse_base && lse_b >= head_tail_b;
   const bool head_logits_lse = !head_all_lse && !head_czci_lse && lse_base && lse_b >= logits_b;
-  const size_t head_pool_b = head_all_lse ? 0 : head_czci_lse ? logits_b : head_logits_lse ? (cz_b + ci_b) : head_b;
+  const size_t head_pool_b = head_all_lse ? 0 : head_czci_lse ? logits_b : head_logits_lse ? head_tail_b : head_b;
   const bool idx_in_lse = idx_b > 0 && lse_base && lse_b >= idx_b;
   const bool spill_in_lse = spill_b > 0 && lse_base && lse_b >= spill_b;
   const bool gather_in_lse = gather_b > 0 && lse_base && lse_b >= gather_b;
@@ -4136,6 +4202,10 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->cz = reinterpret_cast<float*>(pool + logits_b);
     s->ci = reinterpret_cast<int*>(pool + logits_b + cz_b);
   }
+  if (fp4_parts_floats > 0) {
+    s->own.scratch.fp4_parts_cap = fp4_parts_floats;
+    s->own.scratch.fp4_parts = fp4_shares_cz ? s->cz : s->alloc<float>(fp4_parts_floats);
+  }
   if (idx_b > 0) {
     unsigned char* base = idx_in_lse ? lse_base : pool;
     if (idx_scores_b) s->index_scores = reinterpret_cast<float*>(base);
@@ -4149,7 +4219,10 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       s->qsa_spill.ks = reinterpret_cast<float*>(base + 2 * spill_kv_b);
       s->qsa_spill.vs = reinterpret_cast<float*>(base + 2 * spill_kv_b + spill_sc_b);
     }
-    for (int qi : s->qsa_layers) s->kv[size_t(qi)].qsa.spill = s->qsa_spill;
+    for (int qi : s->qsa_layers) {
+      s->kv[size_t(qi)].qsa.spill = s->qsa_spill;
+      s->kv[size_t(qi)].qsa.spill.fmt = s->kv[size_t(qi)].fmt;
+    }
   }
   if (!lse_base && part_b > 0) s->own.part = reinterpret_cast<float*>(pool + spill_b);
   if (gather_b > 0) s->own.gathered = gather_in_lse ? lse_base : pool;

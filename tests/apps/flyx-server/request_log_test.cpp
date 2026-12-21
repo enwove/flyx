@@ -201,5 +201,18 @@ int main() {
       check(!usage.contains("images"), "a request without images has no usage.images");
   }
 
+  // If-None-Match ETag matching: weak tags, comma inside opaque tag, wildcard with trailing whitespace or in a list.
+  {
+    using flyx::server::matches_etag;
+    check(matches_etag("\"abc\"", "\"abc\""), "exact etag matches");
+    check(matches_etag("W/\"abc\"", "\"abc\""), "weak etag matches");
+    check(matches_etag("\"x,y\", \"abc\"", "\"abc\""), "etag list with comma inside quoted tag matches");
+    check(matches_etag("*", "\"abc\""), "bare wildcard etag matches");
+    check(matches_etag("* ", "\"abc\""), "wildcard etag with trailing space matches");
+    check(matches_etag("*, \"other\"", "\"abc\""), "wildcard etag in list matches");
+    check(!matches_etag("*foo", "\"abc\""), "malformed *foo does not match wildcard");
+    check(!matches_etag("\"other\"", "\"abc\""), "mismatched etag does not match");
+  }
+
   return flyx::test::finish("request_log_test");
 }

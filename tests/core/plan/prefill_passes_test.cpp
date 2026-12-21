@@ -82,6 +82,9 @@ std::vector<PrefillPass> all(const PrefillPassSplit& s) {
   return out;
 }
 
+// The one cut a pass crosses (-1: none; -2: several).
+int64_t crossed(const PrefillPass& p) { return p.crossed.count == 0 ? -1 : p.crossed.count == 1 ? p.crossed.at[0] : -2; }
+
 std::vector<int> rows_of(const std::vector<PrefillPass>& ps) {
   std::vector<int> r;
   for (const auto& p : ps) r.push_back(p.rows);
@@ -117,7 +120,7 @@ void test_cut_3000() {
     CHECK(s.passes() == 3 && s.planned_pass() == 4096 && s.width() == 4096);
     CHECK(ps.size() == 3 && ps[0].narrowed && !ps[1].narrowed && ps[2].narrowed);
     CHECK(ps.size() == 3 && !ps[0].last && !ps[1].last && ps[2].last);
-    CHECK(ps.size() == 3 && ps[0].crossed < 0 && ps[1].crossed < 0 && ps[2].crossed < 0);
+    CHECK(ps.size() == 3 && crossed(ps[0]) < 0 && crossed(ps[1]) < 0 && crossed(ps[2]) < 0);
     CHECK(ps.size() == 3 && ps[0].index == 0 && ps[2].index == 2);
     CHECK(lim.reads == 0);  // no pass wider than the base pass, no cut the backend could keep
     CHECK(s.first().rows == 3000 && s.first().pos == 0);
@@ -153,7 +156,7 @@ void test_crossed_cut() {
     CHECK(make_ok(in, shape(8192, 4096), &s, lim.reader()));
     const auto ps = all(s);
     CHECK((rows_of(ps) == std::vector<int>{4096, 4096}));
-    CHECK(ps.size() == 2 && ps[0].crossed == 992 && ps[1].crossed < 0);
+    CHECK(ps.size() == 2 && crossed(ps[0]) == 992 && crossed(ps[1]) < 0);
     CHECK(lim.reads == 1);
     // Further back than max_snap_lag: the pass ends at the cut.
     lim.limits.max_snap_lag = 100;
@@ -161,7 +164,7 @@ void test_crossed_cut() {
     CHECK(make_ok(in, shape(8192, 4096), &s, lim.reader()));
     const auto pl = all(s);
     CHECK((rows_of(pl) == std::vector<int>{992, 4096, 3104}));
-    CHECK(pl.size() == 3 && pl[0].crossed < 0 && pl[0].narrowed);
+    CHECK(pl.size() == 3 && crossed(pl[0]) < 0 && pl[0].narrowed);
     CHECK(lim.reads == 1);
     // No reader and none carried: refused before anything binds.
     std::string err;
@@ -184,7 +187,7 @@ void test_crossed_cut() {
     CHECK(make_ok(in, shape(8192, 4096), &s, lim.reader()));
     const auto ps = all(s);
     CHECK((rows_of(ps) == std::vector<int>{992, 4096, 3104}));
-    CHECK(ps.size() == 3 && ps[0].crossed < 0 && ps[1].crossed == 2000);
+    CHECK(ps.size() == 3 && crossed(ps[0]) < 0 && crossed(ps[1]) == 2000);
     CHECK(lim.reads == 1);  // once for the whole split, however many passes need them
   }
   // Without prefill_snapshot, a cut on the pass's last aligned row is kept; a shorter lag ends the pass there.
@@ -195,18 +198,90 @@ void test_crossed_cut() {
     Counted lim;
     CHECK(make_ok(in, shape(4100, 0), &s, lim.reader()));
     auto ps = all(s);
-    CHECK(ps.size() == 1 && ps[0].rows == 4100 && ps[0].crossed == 4096);
+    CHECK(ps.size() == 1 && ps[0].rows == 4100 && crossed(ps[0]) == 4096);
     lim.limits.max_snap_lag = 2;
     CHECK(make_ok(in, shape(4100, 0), &s, lim.reader()));
     ps = all(s);
     CHECK((rows_of(ps) == std::vector<int>{4096, 4}));
-    // Alignment 1: no cut is ever kept, and seq_limits are not read for it (the pass is within the base pass).
+    // Alignment 1 without prefill_snapshot: no cut is kept, and seq_limits are not read for it (the pass is within the
+    // base pass).
     PrefillPassInputs a1 = inputs(0, 4100, 1, 8192);
     CHECK(a1.add_cut(4096));
     lim.reads = 0;
     CHECK(make_ok(a1, shape(4100, 0), &s, lim.reader()));
     CHECK((rows_of(all(s)) == std::vector<int>{4096, 4}));
     CHECK(lim.reads == 0);
+    // With it, a lone cut anywhere, as far back as the session keeps one; not at all where it keeps none (0).
+    a1.prefill_snapshot = true;
+    lim.limits.max_snap_lag = 4;
+    CHECK(make_ok(a1, shape(4100, 0), &s, lim.reader()));
+    ps = all(s);
+    CHECK(ps.size() == 1 && ps[0].rows == 4100 && crossed(ps[0]) == 4096);
+    for (const int lag : {3, 0}) {
+      lim.limits.max_snap_lag = lag;
+      CHECK(make_ok(a1, shape(4100, 0), &s, lim.reader()));
+      ps = all(s);
+      CHECK((rows_of(ps) == std::vector<int>{4096, 4}) && crossed(ps[0]) < 0 && crossed(ps[1]) < 0);
+    }
+    PrefillPassInputs a2 = inputs(0, 4100, 1, 8192);  // two in one pass: it ends at the first
+    a2.prefill_snapshot = true;
+    CHECK(a2.add_cut(301) && a2.add_cut(4093));
+    lim.limits.max_snap_lag = 4096;
+    CHECK(make_ok(a2, shape(4100, 0), &s, lim.reader()));
+    ps = all(s);
+    CHECK((rows_of(ps) == std::vector<int>{301, 3799}) && crossed(ps[0]) < 0 && crossed(ps[1]) == 4093);
+  }
+}
+
+// A backend that still holds the state at any position behind a pass's end (keeps_any): every cut in reach is kept, and
+// no pass is a round's rows or fewer for a cut's sake.
+void test_every_cut_kept() {
+  constexpr int kLong = FLYX_MAX_ROWS + 1;
+  auto of = [](int64_t begin, int64_t n, std::initializer_list<int64_t> cuts, int base, int lag) {
+    PrefillPassInputs in = inputs(begin, n, 1, base);
+    in.prefill_snapshot = in.keeps_any = true;
+    in.fresh_last = n - kLong;
+    in.limits = PrefillPassLimits{INT32_MAX, lag};
+    for (const int64_t c : cuts) CHECK(in.add_cut(c));
+    PrefillPassSplit s;
+    CHECK(make_ok(in, shape(int(n - begin), 0), &s));
+    return all(s);
+  };
+  auto ps = of(0, 4100, {301, 4093}, 8192, 8192);
+  CHECK((rows_of(ps) == std::vector<int>{4100}) && ps[0].crossed.count == 2 && ps[0].crossed.at[0] == 301 &&
+        ps[0].crossed.at[1] == 4093);
+  // Out of reach of the pass's end, a cut ends the pass; the next one is kept inside the pass after it.
+  ps = of(0, 4100, {301, 4093}, 8192, 2048);
+  CHECK((rows_of(ps) == std::vector<int>{301, 3799}) && crossed(ps[0]) < 0 && crossed(ps[1]) == 4093);
+  // Not where the pass up to it would be a round's rows or fewer.
+  ps = of(290, 4100, {301, 4093}, 8192, 2048);
+  CHECK((rows_of(ps) == std::vector<int>{3810}) && crossed(ps[0]) == 4093);
+
+  std::mt19937 rng(20261221);
+  for (int iter = 0; iter < 20000; ++iter) {
+    const int n = kLong + int(rng() % 9000), begin = int(rng() % uint32_t(n - FLYX_MAX_ROWS));
+    const int base = 33 + int(rng() % 4096), lag = FLYX_MAX_ROWS + int(rng() % 4096);
+    PrefillPassInputs in = inputs(begin, n, 1, base);
+    in.prefill_snapshot = in.keeps_any = true;
+    in.fresh_last = n - kLong;
+    in.limits = PrefillPassLimits{INT32_MAX, lag};
+    std::vector<int64_t> cuts;
+    for (int k = int(rng() % 5); k > 0; --k) cuts.push_back(begin + 1 + int64_t(rng() % uint32_t(n - begin)));
+    std::sort(cuts.begin(), cuts.end());
+    std::erase_if(cuts, [&](int64_t c) { return !in.add_cut(c); });
+    PrefillPassSplit s;
+    CHECK(make_ok(in, shape(n - begin, base), &s));
+    bool ok = true;
+    for (const PrefillPass& p : all(s)) {
+      ok = ok && p.rows > FLYX_MAX_ROWS && p.rows <= base;
+      std::vector<int64_t> want;
+      for (const int64_t c : cuts)
+        if (c > p.pos && c < p.end() && p.end() - c <= lag) want.push_back(c);
+        else if (c > p.pos && c < p.end()) ok = ok && (c - p.pos <= FLYX_MAX_ROWS || n - c < kLong);
+      ok = ok && std::equal(want.begin(), want.end(), p.crossed.all().begin(), p.crossed.all().end());
+    }
+    if (!ok) std::fprintf(stderr, "  n=%d begin=%d base=%d lag=%d cuts=%zu\n", n, begin, base, lag, cuts.size());
+    CHECK(ok);
   }
 }
 
@@ -465,7 +540,7 @@ std::vector<OldPass> old_unified(int pos0, int n, const std::vector<int>& cuts, 
     if (cidx < cuts.size() && cuts[cidx] < step_end) {
       const int c = cuts[cidx];
       const bool alone = cidx + 1 >= cuts.size() || cuts[cidx + 1] >= step_end;
-      const bool kept = align > 1 && (c == step_end / align * align || (snapshot && alone));
+      const bool kept = c == step_end / align * align || (snapshot && alone);
       if (!(kept && step_end - c <= get_limits().max_snap_lag)) step_end = c;
     }
     if (fresh.last >= 0 && n - fresh.last > FLYX_MAX_ROWS && cur >= fresh.cut) {
@@ -485,7 +560,7 @@ std::vector<OldPass> old_unified(int pos0, int n, const std::vector<int>& cuts, 
     int crossed = -1;
     if (next_cut < end) {
       const bool alone = cut + 1 >= cuts.size() || cuts[cut + 1] >= end;
-      const bool kept = align > 1 && (next_cut == end / align * align || (snapshot && alone));
+      const bool kept = next_cut == end / align * align || (snapshot && alone);
       if (kept && end - next_cut <= get_limits().max_snap_lag) crossed = next_cut;
     }
     out.push_back({rows, crossed});
@@ -547,7 +622,7 @@ void test_same_passes_as_old_unified_split() {
     bool same = ps.size() == old.size() && s.passes() == int(ps.size());
     int64_t pos = reused;
     for (size_t i = 0; same && i < ps.size(); ++i) {
-      same = ps[i].rows == old[i].rows && ps[i].crossed == old[i].crossed && ps[i].pos == pos &&
+      same = ps[i].rows == old[i].rows && crossed(ps[i]) == old[i].crossed && ps[i].pos == pos &&
              ps[i].index == int(i) && ps[i].last == (i + 1 == ps.size());
       // Every later pass ran under the old projection's shape (unified_pass_plan): lbl below its sub-batch or at an
       // unaligned start (align > 1) is pbp.
@@ -578,6 +653,7 @@ int main() {
   test_cut_3000();
   test_continuation_64k();
   test_crossed_cut();
+  test_every_cut_kept();
   test_short_tail();
   test_explicit_and_backend_caps();
   test_window_model_widths();

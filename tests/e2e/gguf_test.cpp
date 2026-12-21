@@ -65,9 +65,11 @@
 #include "tests/common/unified_pass.h"
 #include "tests/common/wide_rounds.h"
 #include "tests/e2e/e2e_common.h"
+#include "tests/e2e/shared_preamble.h"
 
 using namespace flyx;
 using flyx::test::same_tokens;
+using flyx::test::shared_preamble;
 using json = nlohmann::json;
 
 namespace {
@@ -478,7 +480,7 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
                                                                       .lookup = true});
   {
     auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
-    check(def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_FP8,
+    check(def->model().default_kv_format() == kv_storage::KvFormat::fp8 && def->options().kv == FLYX_KV_FP8,
           "tiny gpt_oss: default K/V cache resolves to FP8");
   }
   auto plain_bf16 = engine(path, backend, {.activations = "bf16"});
@@ -853,8 +855,8 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
                                                                       .lookup = true});
   {
     auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
-    check(!def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_16,
-          "tiny gemma4: default K/V cache stays binary16 (no head-dim-512 FP8 kernels yet)");
+    check(def->model().default_kv_format() == kv_storage::KvFormat::binary16 && def->options().kv == FLYX_KV_16,
+          "tiny gemma4: default K/V cache stays binary16 (no head-dim-512 scaled kernels yet)");
   }
   std::unique_ptr<Engine> unfused, ref;
   if (backend != "cpu_ref") {
@@ -2680,6 +2682,8 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
   const json golden = json::parse(f);
   auto exact = engine(path, backend, {.activations = "exact"});
   auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+  shared_preamble(*exact_long, golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>(), 160,
+                  "tiny muse_glimmer, passes of up to 64 rows");
   for (const auto& item : golden.at("cases")) {
     const auto p = item.at("prompt").get<std::vector<int32_t>>();
     const auto want = item.at("tokens").get<std::vector<int32_t>>();
@@ -2691,8 +2695,60 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
                                                                       .lookup = true});
   {
     auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
-    check(def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_FP8,
-          "tiny muse_glimmer: default K/V cache resolves to FP8");
+    check(def->model().default_kv_format() == kv_storage::KvFormat::nvfp4 && def->options().kv == FLYX_KV_NVFP4,
+          "tiny muse_glimmer: default K/V cache resolves to NVFP4");
+    const auto p0 = golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>();
+    check(tokens_of(*def, p0, 8).size() == 8, "tiny muse_glimmer: default NVFP4 K/V decodes");
+    if (backend == "cpu_ref") {
+      // Verify default cascade nvfp4 -> fp8 -> binary16 and explicit --kv nvfp4 refusal on CPU without a GPU.
+      static const flyx_backend_api* s_host = nullptr;
+      static flyx_backend_api s_probe{};
+      static int s_opens = 0, s_refuse_mask = 0;
+      std::unique_ptr<os::DynLib> lib;
+      flyx_device_info dev{};
+      EngineOptions bo;
+      bo.backend = "cpu_ref";
+      std::string berr;
+      if (open_backend(bo, &lib, &s_host, &dev, &berr)) {
+        s_probe = *s_host;
+        s_probe.name = "muse-kv-probe";
+        s_probe.open = [](const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+          ++s_opens;
+          const int fmt = opts ? opts->kv_format : 0;
+          if ((s_refuse_mask & (1 << fmt)) != 0) return -1;
+          return s_host->open(desc, opts, out);
+        };
+        s_probe.last_error = []() { return "injected scaled K/V refusal"; };
+        register_builtin_backend("muse-kv-probe", []() -> const flyx_backend_api* { return &s_probe; });
+        s_opens = 0;
+        s_refuse_mask = 1 << int(kv_storage::KvFormat::nvfp4);
+        auto to_fp8 = engine(path, "muse-kv-probe", {.kv = FLYX_KV_DEFAULT});
+        check(to_fp8->options().kv == FLYX_KV_FP8 && s_opens == 2,
+              "tiny muse_glimmer: default K/V cascades nvfp4 -> fp8 on plain refusal (2 opens)");
+        s_opens = 0;
+        s_refuse_mask = (1 << int(kv_storage::KvFormat::nvfp4)) | (1 << int(kv_storage::KvFormat::fp8));
+        auto to_f16 = engine(path, "muse-kv-probe", {.kv = FLYX_KV_DEFAULT});
+        check(to_f16->options().kv == FLYX_KV_16 && s_opens == 3,
+              "tiny muse_glimmer: default K/V cascades nvfp4 -> fp8 -> binary16 on plain refusal (3 opens)");
+        s_opens = 0;
+        std::string refused;
+        auto expl = engine(path, "muse-kv-probe", {.kv = FLYX_KV_NVFP4}, &refused);
+        check(!expl && s_opens == 1 && refused.find("injected scaled K/V refusal") != std::string::npos,
+              "tiny muse_glimmer: explicit --kv nvfp4 refuses in 1 open with no cascade");
+      } else {
+        check(false, "tiny muse_glimmer: open cpu_ref for cascade probe: " + berr);
+      }
+    } else {
+      // On CUDA, attention=head refuses both NVFP4 and FP8: default cascades cleanly to binary16, while explicit
+      // --kv nvfp4 refuses immediately.
+      auto head_def = engine(path, backend, {.options = "attention=head", .kv = FLYX_KV_DEFAULT});
+      check(head_def->options().kv == FLYX_KV_16,
+            "tiny muse_glimmer: default K/V with attention=head cascades cleanly to binary16");
+      std::string head_err;
+      auto head_nvfp4 = engine(path, backend, {.options = "attention=head", .kv = FLYX_KV_NVFP4}, &head_err);
+      check(!head_nvfp4 && head_err.find("attention=head") != std::string::npos,
+            "tiny muse_glimmer: explicit --kv nvfp4 with attention=head is refused: " + head_err);
+    }
   }
   auto drafted = engine(path, backend, {.speculative = true, .drafter = "dflash2",
                                         .drafter_files = {dir + "/tiny_muse_glimmer_draft.gguf"}});
@@ -2735,6 +2791,9 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
     check(tokens_of(*drafted, p, 24, true) == seeded, "tiny muse_glimmer + DFlash2 GGUF: seeded sampling matches plain");
     two_sessions(*plain, *plain, p, "tiny muse_glimmer");
     one_session(*plain, *plain, p, "tiny muse_glimmer");
+    shared_preamble(*plain, p, 160, "tiny muse_glimmer");
+    shared_preamble(*lookup, p, 160, "tiny muse_glimmer, prompt lookup");
+    shared_preamble(*drafted, p, 160, "tiny muse_glimmer + DFlash2");
     if (unfused) {
       check(tokens_of(*unfused, p, 24) == want, "tiny muse_glimmer: fusion=0 gives the fused kernels' tokens");
       // These prompts keep no margin: where the reference's two best nearly tie, a rounding parts them.  Its
@@ -2812,29 +2871,39 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
           "runs, and chooses plain decoding's token (" + drafted_wide.error + ")");
   }
   // Global layer Strata KV support (like Qwen3.5/3.8): verify FLYX_KV_AUTO switches at strata_from=0 on CUDA,
-  // paged kv_draft is declared for global layers, and Gate 4 holds between plain and DFlash2 under Strata.
+  // paged kv_draft is declared for global layers, and Gate 4 holds between plain and DFlash2 under Strata
+  // for both binary16 and the model's default NVFP4 K/V cache.
   if (backend != "cpu_ref") {
     const std::string strata_opts = "strata_from=0,strata_denom=8,strata_least=1";
-    auto s_plain = engine(path, backend, {.options = strata_opts, .kv_method = "auto"});
-    auto s_draft = engine(path, backend,
-                          {.speculative = true,
-                           .drafter = "dflash2",
-                           .drafter_files = {dir + "/tiny_muse_glimmer_draft.gguf"},
-                           .options = strata_opts,
-                           .kv_method = "auto"});
-    flyx_seq_size sz{};
-    const bool switched =
-        s_plain->api()->seq_size(s_plain->bmodel(), &s_plain->kv_layout(), &sz) == 0 && sz.strata_from == 0;
-    check(switched, "tiny muse_glimmer: Strata KV auto-switch engages at strata_from=0");
     auto p0 = golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>();
     const size_t n0 = p0.size();
     for (size_t i = 0; i < 2 * n0; ++i) p0.push_back(p0[i % n0]);
-    const auto swant = tokens_of(*s_plain, p0, 24);
-    const auto sseeded = tokens_of(*s_plain, p0, 24, true);
-    check(same_tokens(tokens_of(*s_draft, p0, 24), swant),
-          "tiny muse_glimmer Strata + DFlash2: greedy matches Strata plain");
-    check(same_tokens(tokens_of(*s_draft, p0, 24, true), sseeded),
-          "tiny muse_glimmer Strata + DFlash2: seeded sampling matches Strata plain");
+    for (const int kv_mode : {FLYX_KV_16, FLYX_KV_DEFAULT}) {
+      const std::string label = kv_mode == FLYX_KV_DEFAULT ? "default NVFP4" : "binary16";
+      auto s_plain = engine(path, backend, {.options = strata_opts, .kv = kv_mode, .kv_method = "auto"});
+      auto s_draft = engine(path, backend,
+                            {.speculative = true,
+                             .drafter = "dflash2",
+                             .drafter_files = {dir + "/tiny_muse_glimmer_draft.gguf"},
+                             .options = strata_opts,
+                             .kv = kv_mode,
+                             .kv_method = "auto"});
+      if (kv_mode == FLYX_KV_DEFAULT)
+        check(s_plain->options().kv == FLYX_KV_NVFP4 && s_draft->options().kv == FLYX_KV_NVFP4,
+              "tiny muse_glimmer Strata: default K/V resolves to NVFP4");
+      flyx_seq_size sz{};
+      const bool switched =
+          s_plain->api()->seq_size(s_plain->bmodel(), &s_plain->kv_layout(), &sz) == 0 && sz.strata_from == 0;
+      check(switched, "tiny muse_glimmer (" + label + "): Strata KV auto-switch engages at strata_from=0");
+      const auto swant = tokens_of(*s_plain, p0, 24);
+      const auto sseeded = tokens_of(*s_plain, p0, 24, true);
+      check(same_tokens(tokens_of(*s_draft, p0, 24), swant),
+            "tiny muse_glimmer Strata (" + label + ") + DFlash2: greedy matches Strata plain");
+      check(same_tokens(tokens_of(*s_draft, p0, 24, true), sseeded),
+            "tiny muse_glimmer Strata (" + label + ") + DFlash2: seeded sampling matches Strata plain");
+      shared_preamble(*s_plain, p0, 160, "tiny muse_glimmer Strata (" + label + ")");
+      shared_preamble(*s_draft, p0, 160, "tiny muse_glimmer Strata (" + label + ") + DFlash2");
+    }
   }
 }
 

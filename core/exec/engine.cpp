@@ -755,6 +755,7 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   if (step_work_model_) round_model.estimate = step_work_model_->make_planner_callback();
   round_model.heat = &expert_heat_;
   round_model.speeds = &hardware_speeds_;
+  round_model.dense_cpu = &cached_dense_cpu_fits_;
   std::map<int, double> target_prices;  // by verified rows
   const auto target = [&](int verify_rows) -> double {
     const int r = std::max(1, verify_rows);
@@ -1124,13 +1125,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
         return kv_option_value(interfaces::backend_opt_get(clean_backend_opts, key), fallback);
       };
       const int bits = kv_method.bits;
-      if (opt_.kv != FLYX_KV_NVFP4 || strata) {
-        kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
-            "strata-" + std::to_string(bits) + "bit", bits,
-            option("strata_denom", kv_storage::strata_default_denom(bits)),
-            option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
-            option("strata_recent", 0)));
-      }
+      kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
+          "strata-" + std::to_string(bits) + "bit", bits,
+          option("strata_denom", kv_storage::strata_default_denom(bits)),
+          option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
+          option("strata_recent", 0)));
     }
   };
   configure_kv();
@@ -1205,7 +1204,8 @@ void debit_extra_arenas(plan::PrefillBudgets& budget, const flyx_seq_size& size,
 
 bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                                  KvForecast* incoming, const plan::SessionPlan* requested,
-                                 plan::CtxLimit* limit_out, std::string* why_out, bool* fatal_out) {
+                                 plan::CtxLimit* limit_out, std::string* why_out, bool* fatal_out,
+                                 const SessionChange& change) {
   *incoming = {};
   if (limit_out) *limit_out = plan::CtxLimit::kNone;
   if (why_out) why_out->clear();
@@ -1262,6 +1262,16 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   plan::PrefillBudgets held{current.other_device, current.other_pinned,
                             current.other_pinned + current.other_pageable};
   auto add = [](uint64_t& total, uint64_t n) { total += std::min(UINT64_MAX - total, n); };
+  auto difference = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
+  for (const uint64_t peer : change.leaving) {
+    flyx_kv_pool_usage others{};
+    if (api_->kv_pool_usage(bm_, peer, 0, &others) != 0) return fail_fatal("cannot query idle session KV pool usage");
+    const uint64_t pinned = difference(all.other_pinned, others.other_pinned);
+    const uint64_t pageable = difference(all.other_pageable, others.other_pageable);
+    held.device_bytes = difference(held.device_bytes, difference(all.other_device, others.other_device));
+    held.pinned_bytes = difference(held.pinned_bytes, pinned);
+    held.ram_bytes = difference(held.ram_bytes, pinned + pageable);
+  }
   add(held.device_bytes, incoming->demand_device);
   // A peer's physical pages are already in held. Only add the still-unmapped part
   // of its forecast. Simulated peers at load have no session ID and no live pages.
@@ -1269,7 +1279,6 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
     flyx_kv_pool_usage others = all;
     if (r.session_id && api_->kv_pool_usage(bm_, r.session_id, 0, &others) != 0)
       return fail_fatal("cannot query peer session KV pool usage");
-    auto difference = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
     const uint64_t device = difference(all.other_device, others.other_device);
     const uint64_t pinned = difference(all.other_pinned, others.other_pinned);
     const uint64_t pageable = difference(all.other_pageable, others.other_pageable);
@@ -1280,7 +1289,8 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   }
   auto budget = *steady_decode_budgets_;
   debit_extra_arenas(budget, full_session_.size,
-                     std::max(running.size() + 1, size_t(ledger_.reservations("session"))),
+                     std::max(running.size() + 1, size_t(ledger_.reservations("session")) - change.leaving.size() +
+                                                      size_t(change.made)),
                      committed_sessions_.load(std::memory_order_acquire));
   auto debit = [](uint64_t& room, uint64_t bytes) {
     if (!room) return true;  // unbounded
@@ -1327,6 +1337,21 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
     return fail_short(plan::CtxLimit::kHost, "decode RAM", ram_need, budget.ram_bytes);
   }
 
+  incoming->round_ms = candidate.exec_ms;
+  incoming->holds_layers = plan::holds_every_layer(candidate);
+  if (!incoming->holds_layers) {
+    // No CPU MLPs: a prompt pass streams the dense layers off the device, whose further rows cost the GPU's work alone.
+    plan::DecodeRoundModel rows;
+    rows.manifest = candidate.manifest.get();
+    rows.walk = &candidate.walk_plan;
+    rows.locations = &candidate.object_locations;
+    rows.estimate = loop.estimate_step_work;
+    rows.heat = &expert_heat_;
+    rows.speeds = &hardware_speeds_;
+    const int wide = std::max(2, prefill_base());
+    const auto one = plan::price_decode_round(rows, 1, end), pass = plan::price_decode_round(rows, wide, end);
+    if (one.ok && pass.ok) incoming->prompt_row_ms = std::max(0.0, pass.ms - one.ms) / (wide - 1);
+  }
   const auto& layout = candidate.walk_plan;
   const uint64_t gran = std::max<uint64_t>(1, candidate.walk_granule_bytes);
   for (const auto& obj : candidate.manifest->objects) {
@@ -1346,8 +1371,9 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
 }
 
 bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running,
-                            KvForecast* incoming, const plan::SessionPlan* requested) {
-  return check_shared_kv_fit(end, reuse, running, incoming, requested);
+                            KvForecast* incoming, const plan::SessionPlan* requested,
+                            const SessionChange& change) {
+  return check_shared_kv_fit(end, reuse, running, incoming, requested, nullptr, nullptr, nullptr, change);
 }
 
 plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
@@ -1624,9 +1650,9 @@ void Engine::observe_session_alloc(const plan::SessionPlan& plan, const os::Host
 
 void Engine::observe_first_request(uint64_t snapshot_reserved) {
   if (host_keep_measured_.load(std::memory_order_acquire)) return;
-  const os::HostMemory after = os::host_memory();
   std::lock_guard<std::mutex> lock(host_keep_mu_);
   if (!host_keep_session_pending_ || host_keep_planned_host_ == 0) return;
+  const os::HostMemory after = os::host_memory();
   // Bound observation strictly to the first completed request so a long-lived single-session server never
   // ratchets measured_extra upward over subsequent requests; also skip updating if another session or a parked
   // SnapshotStore conversation modified host allocations during the first request.
@@ -2202,12 +2228,22 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     return fail_load("invalid context length " + std::to_string(target_ctx));
   opt_.max_ctx = target_ctx;
 
-  // Resolve the cache precision once, before opening the model.  The default's FP8 is a preference: the open below
-  // takes binary16 caches instead where the backend refuses FP8 ones for this model (shapes its FP8 kernels lack),
-  // where an explicit --kv fp8 is refused.
-  const bool kv_fp8_preferred = opt_.kv == FLYX_KV_DEFAULT && model_->kv_fp8_by_default();
-  if (opt_.kv == FLYX_KV_DEFAULT)
-    opt_.kv = model_->kv_fp8_by_default() ? FLYX_KV_FP8 : FLYX_KV_16;
+  // Resolve the cache precision once, before opening the model.  The model's default is a preference: on a plain
+  // backend open refusal (-1: shapes or options the backend's scaled kernels lack, e.g. Qwen3-14B's G=5 or
+  // attention=head), cascade nvfp4 -> fp8 -> binary16; an explicit --kv fp8 or --kv nvfp4 refuses immediately.
+  const bool kv_default = opt_.kv == FLYX_KV_DEFAULT;
+  auto kv_flag_of = [](kv_storage::KvFormat f) {
+    return f == kv_storage::KvFormat::nvfp4 ? FLYX_KV_NVFP4
+           : f == kv_storage::KvFormat::fp8 ? FLYX_KV_FP8
+                                            : FLYX_KV_16;
+  };
+  auto kv_name_of = [](kv_storage::KvFormat f) {
+    return f == kv_storage::KvFormat::nvfp4 ? "NVFP4"
+           : f == kv_storage::KvFormat::fp8 ? "FP8"
+                                            : "binary16";
+  };
+  const kv_storage::KvFormat initial_kv = kv_default ? model_->default_kv_format() : opt_.kv_format();
+  if (kv_default) opt_.kv = kv_flag_of(initial_kv);
 
   const auto* ple = interfaces::ple_table(file_);
   // The selected model, including its drafters, is fixed before backend open.
@@ -2253,21 +2289,36 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.round_rows =
       plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
   int opened = api_->open(&model_->desc(), &open_oo, &bm_);
-  // A plain refusal (-1: not device or host memory, nor a failed device) of the preferred FP8 caches: the same open
-  // with binary16 ones.  The two differ in kv_format alone, so where the second opens the K/V precision is what the
-  // first refused, and opt_.kv says binary16 from here on: the ModelTree's requests, the planner's step work and
-  // every session price and bind binary16 rows, as under --kv 16.
-  if (opened == -1 && kv_fp8_preferred) {
-    const char* message = api_->last_error ? api_->last_error() : nullptr;
-    const std::string fp8_refusal = message && *message ? message : "backend open failed";
-    if (bm_) api_->close(bm_);
-    bm_ = nullptr;
-    open_oo.kv_format = int32_t(kv_storage::KvFormat::binary16);
-    opened = api_->open(&model_->desc(), &open_oo, &bm_);
-    if (opened == 0) {
-      opt_.kv = FLYX_KV_16;
-      log::info("flyx: binary16 K/V caches: the backend refused FP8 ones (%s); --kv fp8 refuses the load",
-                fp8_refusal.c_str());
+  // A plain refusal (-1: not device or host memory, nor a failed device) of the default scaled caches: cascade
+  // nvfp4 -> fp8 -> binary16.  Each retry differs in kv_format alone, so where a retry opens the K/V precision is
+  // what the earlier attempt refused, and opt_.kv records the accepted format from here on: the ModelTree's
+  // requests, the planner's step work and every session price and bind rows in that format.
+  if (opened == -1 && kv_default) {
+    std::vector<kv_storage::KvFormat> fallbacks;
+    if (initial_kv == kv_storage::KvFormat::nvfp4) {
+      fallbacks = {kv_storage::KvFormat::fp8, kv_storage::KvFormat::binary16};
+    } else if (initial_kv == kv_storage::KvFormat::fp8) {
+      fallbacks = {kv_storage::KvFormat::binary16};
+    }
+    kv_storage::KvFormat refused_fmt = initial_kv;
+    for (const kv_storage::KvFormat next : fallbacks) {
+      const char* message = api_->last_error ? api_->last_error() : nullptr;
+      const std::string refusal = message && *message ? message : "backend open failed";
+      if (bm_) api_->close(bm_);
+      bm_ = nullptr;
+      open_oo.kv_format = int32_t(next);
+      opened = api_->open(&model_->desc(), &open_oo, &bm_);
+      if (opened == 0) {
+        opt_.kv = kv_flag_of(next);
+        const bool cascaded_two =
+            (initial_kv == kv_storage::KvFormat::nvfp4 && next == kv_storage::KvFormat::binary16);
+        log::info("flyx: %s K/V caches: the backend refused %s ones (%s); --kv %s refuses the load",
+                  kv_name_of(next), cascaded_two ? "NVFP4 and FP8" : kv_name_of(refused_fmt), refusal.c_str(),
+                  initial_kv == kv_storage::KvFormat::nvfp4 ? "nvfp4" : "fp8");
+        break;
+      }
+      if (opened != -1) break;  // non-plain failure (e.g., OOM or device error): stop cascading
+      refused_fmt = next;
     }
   }
   if (opened != 0) {

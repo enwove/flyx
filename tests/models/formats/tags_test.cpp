@@ -8,6 +8,7 @@
 
 #include "models/formats/calls.h"
 #include "models/formats/inkling2.h"
+#include "models/formats/pytext.h"
 #include "models/formats/tags.h"
 #include "tests/common/check.h"
 
@@ -117,6 +118,13 @@ int main() {
   expect("qwen3_coder: truncated string param closes cleanly on finish", xml, false,
          "<tool_call>\n<function=get_weather>\n<parameter=location>\nHel",
          "[call get_weather {\"location\":\"Hel\"}]");
+  expect("qwen3_coder: invalid UTF-8 in streamed string param replaced to valid JSON", xml, false,
+         std::string("<tool_call>\n<function=get_weather>\n<parameter=location>\nParis \xFF\xFE\n"
+                     "</parameter>\n<parameter=city>\n\xE2\x82\n</parameter>\n</function>\n</tool_call>"),
+         "[call get_weather {\"location\":\"Paris \xEF\xBF\xBD\xEF\xBF\xBD\",\"city\":\"\xEF\xBF\xBD\"}]");
+  expect("qwen3_coder: invalid UTF-8 at truncated EOF in string param replaced to valid JSON", xml, false,
+         std::string("<tool_call>\n<function=get_weather>\n<parameter=location>\nRome \xE2\x82"),
+         "[call get_weather {\"location\":\"Rome \xEF\xBF\xBD\"}]");
   expect("hermes: the model opens its own thinking block", json, false,
          "<think>\nhmm\n</think>\n\nSure.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": "
          "{\"location\": \"Paris\", \"days\": 2}}\n</tool_call>",
@@ -278,6 +286,53 @@ int main() {
     check(!gj.is_discarded() && gj.contains("type") && gj["type"] == "structural_tag" &&
               g.find("<|content_invoke_tool_json|>") != std::string::npos,
           "inkling2 reply grammar produces valid structural_tag JSON");
+
+    // Inkling-2 tool names containing '<' must not leak into kContent or corrupt recipient fallback.
+    const std::vector<ojson> lt_tools = {ojson::parse(
+        R"({"type":"function","function":{"name":"calc<v2>","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}})")};
+    const std::string lt_reply =
+        "<|message_model|>calc<v2><|content_invoke_tool_json|>{\"args\":{\"x\":7}}<|end_message|>";
+    for (size_t step : {size_t(1), size_t(2), size_t(3), size_t(17), lt_reply.size()}) {
+      auto p = make_inkling2_parser(&lt_tools);
+      std::string got_text, got_name, got_args;
+      int calls = 0;
+      auto consume = [&](const std::vector<OutputEvent>& evs) {
+        for (const auto& e : evs) {
+          if (e.kind == OutputEvent::kContent) got_text += e.text;
+          else if (e.kind == OutputEvent::kToolCall) {
+            ++calls;
+            got_name = e.call.name;
+            got_args = e.call.arguments.dump();
+          }
+        }
+      };
+      for (size_t i = 0; i < lt_reply.size(); i += step) consume(p->feed(std::string_view(lt_reply).substr(i, step)));
+      consume(p->finish());
+      check(got_text.empty() && calls == 1 && got_name == "calc<v2>" && got_args == "{\"x\":7}",
+            "inkling2 parser keeps '<' in tool recipient without leaking content step=" + std::to_string(step) +
+                " text=" + got_text + " name=" + got_name);
+    }
+
+    // Inkling-2 reply grammar must exclude tools whose names contain any Inkling-2 control marker.
+    for (const char* bad_name : {"a<|content_model_end_sampling|>b", "a<|content_tool_error|>b",
+                                 "a<|content_invoke_tool_text|>b"}) {
+      const std::vector<ojson> bad_tools = {
+          {{"type", "function"}, {"function", {{"name", bad_name}, {"parameters", {{"type", "object"}}}}}}};
+      flyx::interfaces::ReplyRules req_rules;
+      req_rules.tools = flyx::interfaces::ReplyRules::kRequired;
+      check(inkling2_reply_grammar(bad_tools, req_rules).empty(),
+            std::string("inkling2 reply grammar excludes tool containing control marker: ") + bad_name);
+    }
+  }
+
+  // py_strip must validate UTF-8 continuation bytes and reject overlong sequences, while stripping valid Unicode space.
+  {
+    check(py_strip("\xC2`hello") == "\xC2`hello", "py_strip does not eat ASCII '`' after invalid lead 0xC2");
+    check(py_strip("\xC2%hello") == "\xC2%hello", "py_strip does not eat ASCII '%' after invalid lead 0xC2");
+    check(py_strip("\xE0\x82\xA0hello") == "\xE0\x82\xA0hello", "py_strip does not strip leading overlong U+00A0");
+    check(py_strip("hello\xE0\x82\xA0") == "hello\xE0\x82\xA0", "py_strip does not strip trailing overlong U+00A0");
+    check(py_strip("\xC2\xA0\xC2\x85\xE3\x80\x80hello\xE2\x80\x83\xC2\xA0") == "hello",
+          "py_strip strips valid Unicode whitespace");
   }
 
   return flyx::test::finish("tags_test");

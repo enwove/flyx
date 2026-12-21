@@ -57,22 +57,33 @@ class DraftRing {
     floor_ = std::max(floor_, to - slots_);
     for (Kept& k : kept_)
       if (k.ok && (from < k.end || to - slots_ > k.low)) k.ok = false;
+    if (replay_ >= 0 && !copied_ && !kept_[replay_].ok) replay_ = -1;
   }
   // The sequence back at position 0: nothing before it to hold.  Checkpoints keep what they hold.
   void reset() { floor_ = 0; }
   // Checkpoint c taken at pos: its window, if the ring holds it now (else the checkpoint keeps none).
   bool keep(int c, int pos, bool replay = false) {
     if (c == replay_) replay_ = -1;
-    if (slots_ && replay && holds(pos)) replay_ = c;
+    if (slots_ && replay && holds(pos)) replay_ = c, copied_ = false;
     kept_[c] = {holds(pos), low(pos), pos};
     return kept_[c].ok;
   }
   // Checkpoint c's window is still in the ring: it may be restored or saved as a snapshot.
   bool kept(int c) const { return slots_ == 0 || kept_[c].ok; }
   // One host copy belongs to the latest replayable prompt end. Only a local restore can consume
-  // it. A rewind has no checkpoint, and a snapshot reads the device window.
-  bool has_replay(int c) const { return replay_ == c; }
-  void forget_replay() { replay_ = -1; }
+  // it. A rewind has no checkpoint, and a snapshot reads the device window.  It is made once the ring is about to lose
+  // that window: ahead of a launch that may write positions [from, to), whose rows follow it (else the prompt end's
+  // history changes and the window is worth nothing).  The position it is due for, -1: none.
+  int copy_due(int from, int64_t to) const {
+    if (replay_ < 0 || copied_ || from < kept_[replay_].end || to - slots_ <= kept_[replay_].low) return -1;
+    return kept_[replay_].end;
+  }
+  void copied() { copied_ = true; }
+  bool has_replay(int c) const { return replay_ == c && copied_; }
+  // Checkpoint c given up: no copy is made for it.
+  void drop(int c) {
+    if (c == replay_) replay_ = -1;
+  }
 
   // The sequence restored to checkpoint c: the ring holds its window, nothing before it.
   void restored(int c) {
@@ -98,7 +109,8 @@ class DraftRing {
     int low = 0, end = 0;
   };
   int slots_ = 0, reach_ = 0, floor_ = 0;
-  int replay_ = -1;
+  int replay_ = -1;      // the checkpoint of the latest replayable prompt end
+  bool copied_ = false;  // its window is in host memory
   Kept kept_[FLYX_CHECKPOINTS]{};
 };
 

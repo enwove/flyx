@@ -17,6 +17,7 @@
 #include "core/interfaces/resource_manifest.h"
 #include "core/interfaces/vision.h"
 #include "flyx/backend_abi.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx {
 class ModelFile;
@@ -82,9 +83,10 @@ class Model {
   // kind (DFlash2's, DSpark's and EAGLE-4's on attention-only targets, EAGLE-4's beside a gated delta net too; none
   // where the target's layers read a round's rows in order).
   virtual bool draft_trees_by_default() const { return false; }
-  // The target's K/V caches in FP8 when the caller does not say: true on every architecture whose global layers
-  // support FP8 K/V caches, false where they do not (Gemma 4's head dim 512).
-  virtual bool kv_fp8_by_default() const = 0;
+  // The target's K/V cache format when the caller does not say (FLYX_KV_DEFAULT): FP8 on most architectures,
+  // NVFP4 on Muse Glimmer global layers (Gate 5 measured in docs/design/numerics.md), binary16 on Gemma 4
+  // (head dim 512 has no scaled K/V kernels yet).
+  virtual kv_storage::KvFormat default_kv_format() const = 0;
 
   // Prompt processing: every layer, every drafter's taps and context, the head on the last row.
   virtual std::vector<flyx_node> prefill_program() const = 0;

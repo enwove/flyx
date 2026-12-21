@@ -2,8 +2,9 @@
 // The decode phase pool's layout, decided in core: where each pool-resident decode object sits in the shared
 // pre-mapped phase pool, which of them keep a host mirror across a prefill, and what a prefill pass does to them.
 //
-// The prefill's transient arena grows from offset 0 of the same pool, so a decode slot low in the pool is the first a
-// prefill overwrites.  The layout is a reverse-layer watermark (offset 0 -> top):
+// The prefill's transient arena lies in the same pool: in a range the slots leave free where one is wide enough
+// (prefill_arena_offset), else from offset 0, so a decode slot low in the pool is the first a prefill overwrites.  The
+// layout is a reverse-layer watermark (offset 0 -> top):
 //   drafter_weights   never used by a prefill: lowest
 //   head_weights      used only at a prefill's last step (with any dense / expert weights no layer owns)
 //   layer L_{N-1} .. L_0   descending layer: within a layer its expert groups (coldest first when heat is given,
@@ -23,6 +24,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -101,8 +103,19 @@ PoolLayout build_prefill_resident_slots(const interfaces::ResourceManifest& mani
                                         uint64_t arena_bytes, const PoolLayout* decode_layout = nullptr,
                                         uint64_t ceiling_bytes = 0, uint64_t hard_ceiling_bytes = 0);
 
+// Where a prefill arena of `arena_bytes` lies in the pool with no slot of `decode_layout` the prefill keeps resident
+// (`kept`, per decode object id; a slot of no object, id -1, is one the prefill does not read and leaves where it is)
+// moved, below `ceiling_bytes` (the most the pass's pool may take; 0: no limit): the lowest range no decode slot holds
+// (the room above the layout's end is one), so that the next decode finds them all as they were, else the lowest over
+// slots the prefill gives up.  None where no range is wide enough, or a kept slot ends past the ceiling: the arena then
+// takes the pool from offset 0 and the slots it reaches move (prefill_arena_keeps_slots, build_prefill_resident_slots).
+std::optional<uint64_t> prefill_arena_offset(const PoolLayout& decode_layout, const std::vector<uint8_t>& kept,
+                                             uint64_t arena_bytes, uint64_t ceiling_bytes = 0,
+                                             uint64_t alignment = kPoolSlotAlignment);
+
 // Whether a prefill arena of `arena_bytes` leaves in place every slot of `decode_layout` the prefill keeps resident
-// (`kept`, per decode object id) that it does not reach.  The kept slots the arena reaches, and any ending past
+// (`kept`, per decode object id) that it does not reach.  It reaches none where a free range takes it whole
+// (prefill_arena_offset).  From offset 0, the kept slots the arena reaches, and any ending past
 // `ceiling_bytes` (the most the pass's pool may take; 0: no limit), take the lowest gap the other kept slots leave
 // (first fit in slot order, as build_prefill_resident_slots places them): from the arena up to the soft ceiling
 // PlanAllocator gives the layout, the decode layout's end raised by what the slots the prefill gives up above the

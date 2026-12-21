@@ -70,13 +70,22 @@ void test_row_bytes_and_sizing() {
     }
   }
 
-  // copy_takes: NVFP4 never keeps a Strata copy; binary16/FP8 follow kCopyHeadDimMost (256).
+  // copy_takes: all three K/V formats (binary16, FP8, NVFP4) follow kCopyHeadDimMost (256).
   static_assert(kv_storage::copy_takes(256, KvFormat::binary16));
   static_assert(kv_storage::copy_takes(256, KvFormat::fp8));
+  static_assert(kv_storage::copy_takes(256, KvFormat::nvfp4));
+  static_assert(kv_storage::copy_takes(128, KvFormat::nvfp4));
+  static_assert(kv_storage::copy_takes(32, KvFormat::nvfp4));
   static_assert(!kv_storage::copy_takes(512, KvFormat::binary16));
-  static_assert(!kv_storage::copy_takes(128, KvFormat::nvfp4));
-  static_assert(!kv_storage::copy_takes(256, KvFormat::nvfp4));
-  static_assert(!kv_storage::copy_takes(32, KvFormat::nvfp4));
+  static_assert(!kv_storage::copy_takes(512, KvFormat::nvfp4));
+
+  // Pageable gather bounce bytes under NVFP4 use per-head NVFP4 row bytes (align16(hd/2 + hd/16)).
+  for (int hd : {32, 64, 128, 256}) {
+    const size_t hb = size_t(kv_storage::row_bytes(1, hd, KvFormat::nvfp4));
+    check(kv_storage::pageable_gather_bytes(16, 4, hd, KvFormat::nvfp4, 32) ==
+              kv_storage::pageable_gather_bytes_head(16, 4, hb, 32),
+          "pageable_gather_bytes(nvfp4) matches pageable_gather_bytes_head for hd=" + std::to_string(hd));
+  }
 
   // KvCache honors allow_scaled: global uses NVFP4, sliding window stays binary16.
   interfaces::KvCache global_kv;
@@ -112,8 +121,10 @@ void test_row_bytes_and_sizing() {
   d.states = &st;
   d.n_blocks = 1;
   d.blocks = &blk;
-  check(plan::copy_position_bytes(d, 2, KvFormat::fp8) > 0, "FP8 tiered cache has copy_position_bytes > 0");
-  check(plan::copy_position_bytes(d, 2, KvFormat::nvfp4) == 0, "NVFP4 tiered cache has copy_position_bytes == 0");
+  const uint64_t fp8_copy = plan::copy_position_bytes(d, 2, KvFormat::fp8);
+  check(fp8_copy > 0, "FP8 tiered cache has copy_position_bytes > 0");
+  check(plan::copy_position_bytes(d, 2, KvFormat::nvfp4) == fp8_copy,
+        "NVFP4 tiered cache has the same Strata copy_position_bytes as FP8");
   const auto sw4 = plan::ExactStepWorkModel::from_desc(d, {}, KvFormat::nvfp4);
   check(sw4->visits().size() == 1 && sw4->visits()[0].kv_bytes_per_token == 304.0,
         "ExactStepWorkModel NVFP4 Muse 128x2 = 304 B/tok");

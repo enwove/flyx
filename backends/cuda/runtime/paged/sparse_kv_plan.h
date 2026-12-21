@@ -110,7 +110,7 @@ struct PageGatherLayout {
   size_t req = 0, cnt = 0, bounce_kv = 0, bounce_scale = 0;
   size_t drains_at = 0;  // the head's bytes
 };
-inline PageGatherLayout page_gather_layout(size_t max_misses, int hd_most, int elem_most) {
+inline PageGatherLayout page_gather_layout_head(size_t max_misses, size_t head_bytes_most) {
   PageGatherLayout l;
   size_t off = 0;
   l.req = off;
@@ -118,11 +118,14 @@ inline PageGatherLayout page_gather_layout(size_t max_misses, int hd_most, int e
   l.cnt = off;
   off += 256;
   l.bounce_kv = off;
-  off += sparse_align(max_misses * 4 * size_t(hd_most) * size_t(elem_most));
+  off += sparse_align(max_misses * 4 * head_bytes_most);
   l.bounce_scale = off;
   off += sparse_align(max_misses * 4 * sizeof(float));
   l.drains_at = off;
   return l;
+}
+inline PageGatherLayout page_gather_layout(size_t max_misses, int hd_most, int elem_most) {
+  return page_gather_layout_head(max_misses, size_t(hd_most) * size_t(elem_most));
 }
 
 // A pageable layer's round drain (PageDrainLayer): `ring_entries` (kRing) entries of `wide_rows` rows, K's then V's,
@@ -172,8 +175,8 @@ inline MaterializeStagingBytes materialize_staging_bytes(int positions, size_t r
 }
 
 // A QSA layer's home in page-locked memory: every position's K and V rows as its store keeps them (k_row, v_row:
-// qsa_host_k_row / qsa_host_v_row) and an FP8 cache's scales, each part as flyx_seq::host_alloc takes it.  alloc_state
-// allocates these parts and the pinned budget's split counts pinned(): one count.
+// qsa_host_k_row / qsa_host_v_row) and a scaled (FP8/NVFP4) cache's scales, each part as flyx_seq::host_alloc takes it.
+// alloc_state allocates these parts and the pinned budget's split counts pinned(): one count.
 struct QsaHomeBytes {
   size_t k = 0, v = 0;
   size_t scale_floats = 0;  // each of K's and V's; 0 for a binary16 cache
@@ -183,11 +186,11 @@ struct QsaHomeBytes {
     return n;
   }
 };
-inline QsaHomeBytes qsa_home_bytes(int cap, int k_row, int v_row, int nkv, bool fp8) {
+inline QsaHomeBytes qsa_home_bytes(int cap, int k_row, int v_row, int nkv, bool scaled) {
   QsaHomeBytes h;
   h.k = size_mul(size_t(std::max(cap, 0)), size_t(std::max(k_row, 0)));
   h.v = size_mul(size_t(std::max(cap, 0)), size_t(std::max(v_row, 0)));
-  h.scale_floats = fp8 ? size_mul(size_t(std::max(cap, 0)), size_t(std::max(nkv, 0))) : 0;
+  h.scale_floats = scaled ? size_mul(size_t(std::max(cap, 0)), size_t(std::max(nkv, 0))) : 0;
   return h;
 }
 
@@ -206,8 +209,8 @@ inline KvIndexerTraits strata_home_traits(int cap, int origin, size_t row, int n
 }
 
 // A QSA home's bytes (KvIndexerTraits): qsa_home_bytes' pinned parts at the capacity; its device cells are the cache's.
-inline KvIndexerTraits qsa_home_traits(int cap, int host_k_row, int host_v_row, int nkv, bool fp8) {
-  const size_t host = cap > 0 ? qsa_home_bytes(cap, host_k_row, host_v_row, nkv, fp8).pinned() : 0;
+inline KvIndexerTraits qsa_home_traits(int cap, int host_k_row, int host_v_row, int nkv, bool scaled) {
+  const size_t host = cap > 0 ? qsa_home_bytes(cap, host_k_row, host_v_row, nkv, scaled).pinned() : 0;
   return indexer_traits(KvIndexerKind::kQsa, host, 0);
 }
 

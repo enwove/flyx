@@ -358,6 +358,69 @@ int main(int argc, char** argv) {
     t = good;
     t.added = "[";
     check(!loads(t, &err), "added tokens that are not JSON");
+    // Truncated tokenizer.merges (trailing bytes not divisible by 12) must be rejected, and any failed load must
+    // leave the Tokenizer cleanly cleared (n_tokens() == 0) rather than half-populated.
+    t = good;
+    t.merges.push_back('\x00');
+    {
+      ModelFile file;
+      Tokenizer tok;
+      err.clear();
+      check(Vocabulary::write(path, t) && file.open(path, &err) && !tok.load(file, &err) &&
+                err.find("truncated") != std::string::npos && tok.n_tokens() == 0,
+            "truncated tokenizer.merges refused and tokenizer state cleared: " + err);
+    }
+    t = good;
+    t.added = "[";
+    {
+      ModelFile file;
+      Tokenizer tok;
+      err.clear();
+      check(Vocabulary::write(path, t) && file.open(path, &err) && !tok.load(file, &err) && tok.n_tokens() == 0,
+            "failed load after vocab parse clears n_tokens() to 0");
+    }
+
+    // StreamDecoder must emit invalid RFC 3629 UTF-8 lead bytes (0xC0, 0xC1, 0xF5..0xF7) immediately rather than
+    // stalling in pending_, while still buffering valid incomplete multi-byte UTF-8 sequences.
+    {
+      ModelFile file;
+      Tokenizer tok;
+      check(Vocabulary::write(path, good) && file.open(path, &err) && tok.load(file, &err),
+            "stream decoder test vocab loads: " + err);
+      for (uint8_t bad_lead : {uint8_t(0xC0), uint8_t(0xC1), uint8_t(0xF5), uint8_t(0xF6), uint8_t(0xF7)}) {
+        StreamDecoder dec(&tok);
+        const int32_t id = bad_lead;
+        const std::string emitted = dec.feed(&id, 1);
+        const std::string flushed = dec.flush();
+        check(emitted.size() == 1 && static_cast<uint8_t>(emitted[0]) == bad_lead && flushed.empty(),
+              "StreamDecoder emits invalid lead byte immediately: " + std::to_string(bad_lead));
+      }
+      StreamDecoder dec(&tok);
+      const int32_t euro[3] = {0xE2, 0x82, 0xAC};
+      check(dec.feed(&euro[0], 1).empty() && dec.feed(&euro[1], 1).empty() &&
+                dec.feed(&euro[2], 1) == "\xE2\x82\xAC" && dec.flush().empty(),
+            "StreamDecoder still buffers valid split 3-byte UTF-8");
+    }
+
+    // SentencePiece character_symbols must reject overlong, surrogate, and >U+10FFFF UTF-8 sequences per RFC 3629
+    // and fall back to byte tokens rather than matching them as valid single UTF-8 characters.
+    {
+      ModelFile file;
+      Tokenizer tok;
+      const std::vector<std::string> invalid_pieces = {
+          std::string("\xC0\xAF", 2),         // overlong '/'
+          std::string("\xED\xA0\x80", 3),     // UTF-16 high surrogate U+D800
+          std::string("\xF4\x90\x80\x80", 4)  // > U+10FFFF
+      };
+      check(write_sentencepiece(path, invalid_pieces, {}, {}) && file.open(path, &err) && tok.load(file, &err),
+            "sentencepiece invalid-UTF-8 vocab loads: " + err);
+      check(tok.encode(invalid_pieces[0]) == std::vector<int32_t>({0xC0, 0xAF}),
+            "sentencepiece overlong UTF-8 falls back to byte tokens");
+      check(tok.encode(invalid_pieces[1]) == std::vector<int32_t>({0xED, 0xA0, 0x80}),
+            "sentencepiece surrogate UTF-8 falls back to byte tokens");
+      check(tok.encode(invalid_pieces[2]) == std::vector<int32_t>({0xF4, 0x90, 0x80, 0x80}),
+            "sentencepiece >U+10FFFF UTF-8 falls back to byte tokens");
+    }
   }
 
   // Inkling-2 (GPT-4o / o200k) pre-tokenizer splits: camelCase, contractions, 1..3 digit chunks, punctuation + /.

@@ -116,6 +116,11 @@ struct StreamArenaPlan {
   uint64_t raw_pull_pieces = 0;              // total uncoalesced H2D pull pieces across the pass
   uint64_t coalesced_pull_copies = 0;        // total H2D copies after coalescing adjacent experts
 
+  // Where the arena begins in the phase pool.  Every offset above counts from the pool's base, so it includes this.
+  uint64_t pool_offset = 0;
+  // Places the arena at `offset` (alignment_bytes-aligned) of the pool.
+  void move_to(uint64_t offset);
+
   bool valid = true;
   std::string error;
 };
@@ -128,13 +133,15 @@ struct StreamArenaSize {
 StreamArenaSize measure_stream_arena(const interfaces::ResourceManifest& manifest, const WalkPlan& walk_plan,
                                      const WalkResult& walk, const StreamArenaOptions& options);
 
-// Compute static non-overlapping arena offsets and coalesced H2D copy lists for every streamed piece in `walk`.
+// Compute static non-overlapping arena offsets and coalesced H2D copy lists for every streamed piece in `walk`, the
+// arena at the pool's base.
 StreamArenaPlan plan_stream_arena(const interfaces::ResourceManifest& manifest, const WalkPlan& walk_plan,
                                   const WalkResult& walk, const StreamArenaOptions& options = {});
 
 // Exhaustively verify a StreamArenaPlan: no address overlap among simultaneously live lifetimes, alignment of every
 // standalone lifetime and coalesced copy block, arena_bytes >= peak_streamed_bytes, per-step live sum == walk
-// streamed + prefetch bytes, and back-to-back model-order adjacency inside every coalesced copy.
+// streamed + prefetch bytes, and back-to-back model-order adjacency inside every coalesced copy.  For an arena at the
+// pool's base (before move_to).
 bool validate_stream_arena(const interfaces::ResourceManifest& manifest, const WalkPlan& walk_plan,
                            const WalkResult& walk, const StreamArenaPlan& plan, std::string* err = nullptr);
 

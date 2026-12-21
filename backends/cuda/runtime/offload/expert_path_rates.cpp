@@ -383,6 +383,10 @@ int effective_hybrid_threads(const BackendOptions& o) {
                                      : hybrid_pool_threads(o);
 }
 
+int dense_cpu_mlp_threads(const BackendOptions& o) {
+  return o.expert_hybrid_threads > 0 ? effective_hybrid_threads(o) : cpu_static_threads(o.cpu_quota_milli);
+}
+
 size_t row_pool_threads(const BackendOptions& o) {
   const size_t n = RowPool::default_threads();
   return o.cpu_quota_milli > 0 ? std::min(n, size_t(cpu_static_threads(o.cpu_quota_milli))) : n;
@@ -627,10 +631,9 @@ uint64_t expert_path_machine_key(const BackendOptions& o) {
 
 namespace {
 
-// One Q4_K kernel's rates (`rows`: q4k_rows_cuda_exact, else the 16-row panels): kept in memory, else the cache's file,
-// else measured and written there.
-Q4KPanelRates cached_q4k_rates(const BackendOptions& o, bool rows, const char** source) {
-  const int threads = effective_hybrid_threads(o);
+// One Q4_K kernel's rates on `threads` threads (`rows`: q4k_rows_cuda_exact, else the 16-row panels): kept in memory,
+// else the cache's file, else measured and written there.
+Q4KPanelRates cached_q4k_rates(const BackendOptions& o, int threads, bool rows, const char** source) {
   const CpuIsa limit = hybrid_isa(o);
   const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
   {
@@ -676,12 +679,12 @@ Q4KPanelRates cached_q4k_rates(const BackendOptions& o, bool rows, const char** 
 }  // namespace
 
 Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source) {
-  return cached_q4k_rates(o, false, source);
+  return cached_q4k_rates(o, effective_hybrid_threads(o), false, source);
 }
 
 Q4KPanelRates cached_dense_cpu_mlp_rates(const BackendOptions& o, const char** source) {
   const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(hybrid_isa(o));
-  return cached_q4k_rates(o, dense_cpu_mlp_layout(isa) == DenseCpuMlpLayout::in_place, source);
+  return cached_q4k_rates(o, dense_cpu_mlp_threads(o), dense_cpu_mlp_layout(isa) == DenseCpuMlpLayout::in_place, source);
 }
 
 static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 2, "nvfp4_decode_for's rounds (expert_path.cpp)");

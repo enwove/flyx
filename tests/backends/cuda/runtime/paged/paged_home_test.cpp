@@ -649,6 +649,17 @@ void sparse_page_bounce_quote() {
                     std::to_string(nkv) + "x" + std::to_string(hd) + "x" + std::to_string(elem) + ", " +
                     std::to_string(groups) + " groups)");
         }
+  for (const int nkv : {1, 2, 4})
+    for (const int hd : {32, 64, 128, 256})
+      for (const int groups : {1, 3, 256}) {
+        const int rows = 16;
+        const size_t hb = size_t(kvs::row_bytes(1, hd, kvs::KvFormat::nvfp4));
+        const uint64_t packed = kvs::pageable_gather_bytes(rows, nkv, hd, kvs::KvFormat::nvfp4, groups);
+        const size_t laid = page_gather_layout_head(size_t(rows) * nkv * groups, hb).drains_at;
+        check(laid > packed && laid - packed <= 3 * 255 + 256,
+              "bounce quote (nvfp4): laid-out head is packed count plus alignment and count word (" +
+                  std::to_string(nkv) + "x" + std::to_string(hd) + ", " + std::to_string(groups) + " groups)");
+      }
   // At the split's boundary: a budget the packed quote meets to the byte is short of the head the buffers take.
   const size_t misses = 16 * 4 * 3;
   const uint64_t packed = kvs::pageable_gather_bytes(16, 4, 128, 2, 3);

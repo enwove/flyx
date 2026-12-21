@@ -42,6 +42,7 @@ struct PlanInput {
   const flyx_res_piece* resident_spans = nullptr;
   uint32_t n_resident_spans = 0;
   uint64_t stream_arena_bytes = 0;
+  uint64_t stream_arena_offset = 0;
   uint64_t carried_prefill_bytes = 0;
   uint64_t max_workspace_bytes = 0;
   uint64_t peak_bytes = 0;
@@ -63,7 +64,8 @@ struct TranslatedPlan {
   bool saw_ws_in_arena = false;
   bool saw_ws_outside_arena = false;
   size_t carried_bytes = 0;
-  size_t needed_arena_bytes = 0;
+  size_t arena_begin = 0;  // the prefill arena in the pool: [arena_begin, arena_end), the carried bytes first
+  size_t arena_end = 0;    // 0 where the plan writes no arena
   size_t prev_arena_mapped = 0;
   size_t arena_mapped_target = 0;
   DeviceBudget device;

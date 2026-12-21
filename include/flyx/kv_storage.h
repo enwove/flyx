@@ -30,9 +30,12 @@ struct PageGatherReq {
 };
 
 inline constexpr uint64_t kPageableBounceLimit = 64ull << 20;
-inline uint64_t pageable_gather_bytes(int rows, int heads, int head_dim, int element_bytes, int groups) {
-  const uint64_t per_pair = 4ull * head_dim * element_bytes + 4 * sizeof(float) + sizeof(PageGatherReq);
+inline uint64_t pageable_gather_bytes_head(int rows, int heads, size_t head_bytes, int groups) {
+  const uint64_t per_pair = 4ull * head_bytes + 4 * sizeof(float) + sizeof(PageGatherReq);
   return uint64_t(rows) * heads * groups * per_pair;
+}
+inline uint64_t pageable_gather_bytes(int rows, int heads, int head_dim, int element_bytes, int groups) {
+  return pageable_gather_bytes_head(rows, heads, size_t(head_dim) * size_t(element_bytes), groups);
 }
 
 // Device pages end at the last mapping boundary below the requested row, leaving whole pairs when required.
@@ -69,7 +72,7 @@ constexpr bool tier_candidate(int layers, bool draft, int window, bool indexed, 
 }
 
 // The widest heads the low-bit copy lays out (StrataLayout; strata attention's kernels take 32 to 256: CUDA's
-// strata_supported).  A cache in tiers of wider ones (512) or in NVFP4 keeps no copy and is read exactly: FLYX_KV_AUTO
+// strata_supported).  A cache in tiers of wider ones (512) keeps no copy and is read exactly: FLYX_KV_AUTO
 // then reads every position of the model exactly, and FLYX_KV_STRATA refuses it.
 inline constexpr int kCopyHeadDimMost = 256;
 
@@ -99,8 +102,12 @@ inline constexpr uint64_t scale_row_bytes(int heads, KvFormat fmt) {
 #ifdef __CUDACC__
 __host__ __device__
 #endif
-inline constexpr bool copy_takes(int head_dim, KvFormat fmt) {
-  return head_dim <= kCopyHeadDimMost && fmt != KvFormat::nvfp4;
+inline constexpr bool copy_takes(int head_dim, KvFormat) {
+  return head_dim <= kCopyHeadDimMost;
+}
+
+inline uint64_t pageable_gather_bytes(int rows, int heads, int head_dim, KvFormat fmt, int groups) {
+  return pageable_gather_bytes_head(rows, heads, size_t(row_bytes(1, head_dim, fmt)), groups);
 }
 
 constexpr int qsa_sink(int group, int keep) { return (keep + 1) * group; }

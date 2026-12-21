@@ -125,7 +125,7 @@ class TinyModel final : public Model {
   std::vector<int> draft_widths(int) const override { return {}; }
   int block_drafts(int) const override { return 0; }
   int trained_ctx() const override { return 32768; }
-  bool kv_fp8_by_default() const override { return true; }
+  kv_storage::KvFormat default_kv_format() const override { return kv_storage::KvFormat::fp8; }
   std::vector<flyx_node> prefill_program() const override { return {}; }
   std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
   const ModuleNode* model_tree() const override { return &tree_; }
@@ -473,7 +473,7 @@ void test_epoch_recompute_from_position() {
 // Prefetch is optional. Require the current ABI regardless of which optional hooks are present.
 void test_optional_prefetch_inputs() {
   Fixture f;
-  CHECK(FLYX_BACKEND_ABI_VERSION == 136u);
+  CHECK(FLYX_BACKEND_ABI_VERSION == 137u);
   CHECK(f.api.prefetch_inputs == nullptr);
   CHECK(flyx_backend_abi_compatible(&f.api) != 0);
 

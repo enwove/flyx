@@ -84,6 +84,7 @@ PlanInput pass_to_input(const flyx_res_pass_plan& p, uint32_t phase, const char*
   in.resident_spans = p.resident_spans;
   in.n_resident_spans = p.n_resident_spans;
   in.stream_arena_bytes = p.stream_arena_bytes;
+  in.stream_arena_offset = p.stream_arena_offset;
   in.carried_prefill_bytes = p.carried_prefill_bytes;
   in.max_workspace_bytes = p.max_workspace_bytes;
   in.peak_bytes = p.held_peak_bytes;
@@ -302,7 +303,15 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
                             std::to_string(tp.carried_bytes) + ") exceeds stream_arena_bytes (" +
                             std::to_string(plan.stream_arena_bytes) + ")");
   }
-  size_t active_arena_end = tp.carried_bytes;
+  // The arena is [arena_begin, arena_end) of the pool, the carried buffers its first bytes.
+  if ((plan.stream_arena_offset & 255u) != 0 || plan.stream_arena_offset > UINT64_MAX - plan.stream_arena_bytes) {
+    throw std::invalid_argument("paged PagedRuntime::load_plan: stream_arena_offset (" +
+                                std::to_string(plan.stream_arena_offset) + ") is not 256-byte aligned or overflows");
+  }
+  tp.arena_begin = size_t(plan.stream_arena_offset);
+  const size_t arena_end = size_t(plan.stream_arena_offset + plan.stream_arena_bytes);
+  const size_t carried_end = tp.arena_begin + tp.carried_bytes;
+  bool uses_arena = tp.carried_bytes > 0;
   bool has_unarena_step_pieces = false;
   // A decode plan's streamed dense_weights move through the dense decode ring, not the step lists: their pieces
   // are dropped here (the plan's walk states them so its arena and lanes are priced).
@@ -341,18 +350,18 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
           throw std::invalid_argument("paged PagedRuntime::load_plan: decode plan uses streaming-arena offset on '" +
                                       rec.name + "' (captured CUDA graphs hold fixed pointers)");
         }
-        if (sp.arena_offset < tp.carried_bytes) {
+        if (sp.arena_offset < carried_end) {
           throw std::out_of_range("paged PagedRuntime::load_plan: piece arena offset (" +
-                                  std::to_string(sp.arena_offset) + ") overlaps carried_prefill_bytes (" +
-                                  std::to_string(tp.carried_bytes) + ") for " + rec.name);
+                                  std::to_string(sp.arena_offset) + ") overlaps carried_prefill_bytes (up to " +
+                                  std::to_string(carried_end) + ") for " + rec.name);
         }
-        if (sp.arena_offset > plan.stream_arena_bytes || sp.bytes > plan.stream_arena_bytes - sp.arena_offset) {
+        if (sp.arena_offset > arena_end || sp.bytes > arena_end - sp.arena_offset) {
           throw std::out_of_range("paged PagedRuntime::load_plan: piece arena range [" +
                                   std::to_string(sp.arena_offset) + ", " +
-                                  std::to_string(sp.arena_offset + sp.bytes) + ") exceeds stream_arena_bytes (" +
-                                  std::to_string(plan.stream_arena_bytes) + ") for " + rec.name);
+                                  std::to_string(sp.arena_offset + sp.bytes) + ") exceeds stream_arena_bytes (up to " +
+                                  std::to_string(arena_end) + ") for " + rec.name);
         }
-        active_arena_end = std::max(active_arena_end, sp.arena_offset + sp.bytes);
+        uses_arena = true;
       } else if (is_pull || (is_device_lifecycle && obj_streamed)) {
         throw std::invalid_argument("paged PagedRuntime::load_plan: streamed piece on '" + rec.name +
                                     "' has no arena_offset (per-pull VMM mapping is deleted; provide a StreamArenaPlan)");
@@ -372,6 +381,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   tp.lists.stage_ring_bytes = plan.stage_ring_bytes;
   tp.lists.pull_ahead = pull_ahead;
   tp.lists.stage_ahead = plan.stage_ahead;
+  tp.lists.arena_begin = tp.arena_begin;
   tp.lists.carried_prefill_bytes = tp.carried_bytes;
   tp.lists.pull_before_first.reserve(plan.n_pull_before_first);
   for (uint32_t i = 0; i < plan.n_pull_before_first; ++i) {
@@ -418,19 +428,18 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         throw std::invalid_argument("paged PagedRuntime::load_plan: decode plan places workspace in streaming arena "
                                     "(captured CUDA graphs hold fixed pointers)");
       }
-      if (e.workspace_arena_offset < tp.carried_bytes) {
+      if (e.workspace_arena_offset < carried_end) {
         throw std::out_of_range("paged PagedRuntime::load_plan: step " + std::to_string(i) +
                                 " workspace arena offset (" + std::to_string(e.workspace_arena_offset) +
-                                ") overlaps carried_prefill_bytes (" + std::to_string(tp.carried_bytes) + " B)");
+                                ") overlaps carried_prefill_bytes (up to " + std::to_string(carried_end) + ")");
       }
-      if (e.workspace_arena_offset > plan.stream_arena_bytes ||
-          e.workspace_bytes > plan.stream_arena_bytes - e.workspace_arena_offset) {
+      if (e.workspace_arena_offset > arena_end || e.workspace_bytes > arena_end - e.workspace_arena_offset) {
         throw std::out_of_range("paged PagedRuntime::load_plan: step " + std::to_string(i) +
                                 " workspace arena range [" + std::to_string(e.workspace_arena_offset) + ", " +
                                 std::to_string(e.workspace_arena_offset + e.workspace_bytes) +
-                                ") exceeds stream_arena_bytes (" + std::to_string(plan.stream_arena_bytes) + " B)");
+                                ") exceeds stream_arena_bytes (up to " + std::to_string(arena_end) + ")");
       }
-      active_arena_end = std::max(active_arena_end, e.workspace_arena_offset + e.workspace_bytes);
+      uses_arena = true;
     }
     auto copy_range = [&](uint32_t off, uint32_t cnt, std::vector<StepPiece>* dst, bool is_pull, bool is_dev) {
       if (cnt == 0) return;
@@ -489,7 +498,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
 
   // Phase 3b: validate and consume core-owned resident slot assignments (plan.resident[]), host_read sets, and
   // sparse resident_spans.
-  tp.needed_arena_bytes = active_arena_end > 0 ? size_t(plan.stream_arena_bytes) : 0;
+  tp.arena_end = uses_arena ? arena_end : 0;
   if (!tp.keep_resident_holds && plan.resident_spans && plan.n_resident_spans > 0) {
     for (uint32_t i = 0; i < plan.n_resident_spans; ++i) {
       const flyx_res_piece& fp = plan.resident_spans[i];
@@ -569,10 +578,11 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
           throw std::invalid_argument("paged PagedRuntime::load_plan: resident pool slot offset overflows on '" +
                                       rec.name + "'");
         }
-        if (plan.phase == 0u && tp.needed_arena_bytes > 0 && slot.pool_offset < tp.needed_arena_bytes) {
+        if (plan.phase == 0u && slot.pool_offset < tp.arena_end && tp.arena_begin < slot.pool_offset + slot.bytes) {
           throw std::invalid_argument("paged PagedRuntime::load_plan: prefill resident pool slot '" + rec.name +
                                       "' at offset " + std::to_string(slot.pool_offset) +
-                                      " overlaps streaming arena [0, " + std::to_string(tp.needed_arena_bytes) + ")");
+                                      " overlaps streaming arena [" + std::to_string(tp.arena_begin) + ", " +
+                                      std::to_string(tp.arena_end) + ")");
         }
         const PoolSlot ps{tid, size_t(slot.pool_offset), size_t(slot.bytes)};
         core_pool_slots.push_back(ps);
@@ -637,7 +647,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   }
 
   tp.next_shared_pool_enabled = rt.shared_phase_pool_enabled_ || (plan.phase == 2u) || !tp.pool_slots.empty() ||
-                                tp.needed_arena_bytes > 0 || rt.table_.stream_arena_mapped_bytes() > 0;
+                                tp.arena_end > 0 || rt.table_.stream_arena_mapped_bytes() > 0;
   // next_decode_layout is filled only when this plan changes the decode layout (decode_layout_changed); otherwise the
   // runtime keeps its own (~10^4 entries) instead of a deep copy on every prefill load_plan.
   tp.next_decode_pool_end = rt.decode_pool_end_bytes_;
@@ -652,7 +662,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
           tp.pool_slots.empty() ? 0 : (tp.pool_slots.back().offset + tp.pool_slots.back().bytes);
     } else if (plan.phase == 0u) {
       tp.next_prefill_pool_end = std::max(
-          tp.needed_arena_bytes,
+          tp.arena_end,
           tp.pool_slots.empty() ? 0 : (tp.pool_slots.back().offset + tp.pool_slots.back().bytes));
       for (const StepPiece& sp : tp.fixed_resident) {
         if (rt.decode_pool_layout_.count(sp.object) != 0) {
@@ -702,11 +712,11 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     size_t min_pool_need = 0;
     size_t desired_pool_need = 0;
     if (!tp.next_shared_pool_enabled) {
-      const bool release_arena_for_decode = (plan.phase == 1u && tp.needed_arena_bytes == 0);
+      const bool release_arena_for_decode = (plan.phase == 1u && tp.arena_end == 0);
       min_pool_need = release_arena_for_decode
                           ? 0
-                          : (tp.needed_arena_bytes > 0
-                                 ? std::max(cur_mapped_pool, vmm::round_up(tp.needed_arena_bytes, gran))
+                          : (tp.arena_end > 0
+                                 ? std::max(cur_mapped_pool, vmm::round_up(tp.arena_end, gran))
                                  : cur_mapped_pool);
       desired_pool_need = min_pool_need;
     } else {
@@ -908,7 +918,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         tp.prev_pool_by_tid[tid] = slot;
       }
     }
-    if (plan.phase == 0u && tp.needed_arena_bytes > 0 && tp.next_shared_pool_enabled && va_valid) {
+    if (plan.phase == 0u && tp.arena_end > 0 && tp.next_shared_pool_enabled && va_valid) {
       const size_t preserved_end = std::min(tp.prev_arena_mapped, tp.arena_mapped_target);
       std::vector<PoolSlot> decode_sorted;
       const auto& next_layout = tp.decode_layout_changed ? tp.next_decode_layout : rt.decode_pool_layout_;
@@ -932,7 +942,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         }
         const size_t need_b = rec.logical_bytes > 0 ? rec.logical_bytes : slot.bytes;
         if (need_b == 0 || slot.bytes < need_b) continue;
-        if (slot.offset < tp.needed_arena_bytes || slot.offset + slot.bytes > preserved_end) continue;
+        if (slot.offset < tp.arena_end && tp.arena_begin < slot.offset + slot.bytes) continue;
+        if (slot.offset + slot.bytes > preserved_end) continue;
         const auto vit = rt.pool_valid_contents_.find(tid);
         if (vit == rt.pool_valid_contents_.end() || vit->second.offset != slot.offset || vit->second.bytes < need_b) {
           continue;

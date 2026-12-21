@@ -52,6 +52,7 @@ class PrefixCache {
     int id = 0;
     uint64_t assignment = 0;  // identifies this use of the slot until it goes to another request
     int sibling = 0, share = 0;  // related resident slots, when this conversation has no continuation
+    int place = 0;               // make_way: the slot a new conversation takes over from the one at rest there
     bool busy = false;
     bool pressure = false;
     // Null from acquire because the backend refused the session's memory (Session::InitFailure::kBackendOom or
@@ -72,12 +73,17 @@ class PrefixCache {
                    const std::string& session_key = {}) const;
   Session* acquire(const plan::SessionPlan& plan, const std::vector<int32_t>& prompt,
                    const std::vector<interfaces::MediaSpan>& media, Choice* choice, std::string* err);
-  // A session made before any request (the server's load), so that the GPU memory the load's plan counted for it is
-  // held from then on, not left for another program to take before the first request.  The first new conversation
-  // takes it as its own: as it is where the request fits in it, else grown into a larger one as a conversation's own
-  // session is (acquire: the new one made first, then this one released).  Null where it could not be made (*err):
-  // none reserved, the requests make theirs as before.
+  // A session made ahead of the new conversation that takes it: at the server's load, so that the GPU memory the load's
+  // plan counted for it is held from then on, not left for another program to take before the first request; and while
+  // a conversation's reply runs, so that the next one's first token does not wait for it.  The new conversation takes
+  // it as its own: as it is where the request fits in it, else grown into a larger one as a conversation's own session
+  // is (acquire: the new one made first, then this one released).  One at a time, in a free slot; the first to go
+  // where its memory is wanted.  Null where it could not be made (*err): none reserved, the request makes its own.
   Session* reserve(const plan::SessionPlan& plan, std::string* err);
+  Session* reserved() const;  // the one no conversation has taken yet, else null
+  // Whether a session of `plan` could be made now beside everything held: none reserved, a free slot, and memory that
+  // no session and no parked conversation would give up for it.
+  bool has_room(const plan::SessionPlan& plan) const;
   // GPU memory held before any request for the first one's session where that session cannot be made then without
   // pinning host memory (a long context's K/V past the GPU's part): a session of `plan` that no request runs in, in no
   // slot, given back as acquire begins so that the session it makes has that memory.  Null where it could not be made.
@@ -95,6 +101,21 @@ class PrefixCache {
   void clear();
   // Free the oldest reusable prefix under physical page pressure. Never touch live work or the selected history.
   bool release_idle_prefix(const Session* keep);
+  // Whether a request beside its `history` gets one more session made, once `gone` conversations at rest left: a new
+  // conversation does, unless the reserved one is there for it or every slot is taken.
+  bool makes_one(const Session* history, size_t gone = 0) const {
+    return !history && !reserved_ && slots_.size() - gone < size_t(max_);
+  }
+  // The conversations at rest beside `keep`, the least recently used first; before them the reserved session, where the
+  // request does not take it itself (it has a `keep`).
+  std::vector<Session*> at_rest(const Session* keep) const;
+  // Parks the first `n` of at_rest(keep): the device memory they hold goes to the weights.  A new conversation (no
+  // `keep`) of `capacity` positions takes the slot of one of them over (choice->place, taken_over's), so that its
+  // session is not made, and what the two share is not run, again.
+  void make_way(size_t n, const Session* keep, int capacity, Choice* choice);
+  // The one of those n whose slot it takes: the one it shares a prefix with (choice.sibling) before the others.  Null:
+  // none has the capacity, or the request has a session (`keep`, or the reserved one).
+  const Session* taken_over(size_t n, const Session* keep, int capacity, const Choice& choice) const;
 
  private:
   struct Slot {
@@ -103,10 +124,19 @@ class PrefixCache {
     int id = 0;
     std::string owner;  // the session key of the request it last ran (empty: none)
   };
+  // The memory sessions can still take.
+  struct Room {
+    uint64_t device = 0, host = 0, pageable = 0;
+    bool holds(const flyx_seq_size& size) const;
+  };
+  Room room() const;
+  // What the store may hold beside the sessions and `pending_host` more bytes (`pending_mapped` of them mapped).
+  uint64_t cache_budget(uint64_t pending_host, uint64_t pending_mapped) const;
   // Returns false when a non-null `restore` could not be protected and budget fell back to an unprotected shrink.
   bool cache_room(uint64_t pending_host, uint64_t pending_mapped = 0, const SnapshotStore::Entry* restore = nullptr);
   void save_if_resident(Session& s, const SnapshotStore::Entry* restore = nullptr);
-  std::unique_ptr<Session> make_initial(const plan::SessionPlan& plan, std::string* err);
+  std::vector<Slot>::const_iterator slot_of(const Session* s) const;
+  std::unique_ptr<Session> make_ahead(const plan::SessionPlan& plan, std::string* err);
   Engine* e_;
   int max_;
   SnapshotStore* store_ = nullptr;
@@ -116,7 +146,7 @@ class PrefixCache {
   CkptValueStats ckpt_stats_;
   uint64_t clock_ = 0;
   int next_id_ = 1;
-  int reserved_ = 0;  // reserve()'s slot until a request takes it or it is released (0: none)
+  int reserved_ = 0;  // reserve()'s slot until a new conversation takes it or it is released (0: none)
   std::unique_ptr<Session> held_;  // hold()'s, until the first acquire
 };
 

@@ -290,6 +290,11 @@ void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t fli
   it->second.gather_flips = flips;
 }
 
+void plan_ran(flyx_bmodel* m, const flyx_plan* p) {
+  std::lock_guard<std::mutex> lock(m->graph_mu);
+  if (const auto it = m->round_graphs.find(p); it != m->round_graphs.end()) ++it->second.rounds;
+}
+
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p) {
   std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs.erase(p);
@@ -545,7 +550,7 @@ namespace {
 // own or a batch graph it is in alike (both by its own rounds' seq_no: a batch graph a session left behind for rounds
 // alone gives way to them however few batches run since), once that launch was read (finished: what the graph holds
 // is the driver's pool's again at once, for the next graph) and it ran the graph in none of its last kGraphRecent
-// rounds.  B: the model's, its lock held.  False: no room.
+// rounds (0: made ahead, launched by none yet: at once).  B: the model's, its lock held.  False: no room.
 bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
   const size_t room = graph_keep(*s);
   const uint64_t ggen = paged::has_paged_weights(s->m) ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
@@ -554,7 +559,9 @@ bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
     return g.gather_gen != ggen || g.restart_gen != s->restart_gen ||
            (g.expert_base_epoch && g.expert_base_epoch != bepoch);
   };
-  auto idle = [&](unsigned long long ran) { return ran <= s->read_no && ran + kGraphRecent <= s->seq_no; };
+  auto idle = [&](unsigned long long ran) {
+    return ran == 0 || (ran <= s->read_no && ran + kGraphRecent <= s->seq_no);
+  };
   bool synced = false;
   while (s->graph_held + bytes > room) {
     // Reclaim finished graphs from superseded epochs immediately without waiting kGraphRecent rounds: they can

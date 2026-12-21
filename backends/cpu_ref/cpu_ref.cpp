@@ -703,7 +703,7 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B) {
       std::copy(tmp.begin(), tmp.end(), &KC[(size_t(pos) * nkv + j) * hd]);
       std::copy(&v[(size_t(r) * nkv + j) * hd], &v[(size_t(r) * nkv + j) * hd] + hd, &VC[(size_t(pos) * nkv + j) * hd]);
     }
-    if (M->kv_format == flyx::kv_storage::KvFormat::nvfp4 && B.window == 0 && !B.has_indexer &&
+    if (M->kv_format == flyx::kv_storage::KvFormat::nvfp4 && B.window == 0 &&
         M->states[size_t(B.kv)].layers == 1 && hd <= 256 && hd % 16 == 0) {
       round_kv_nvfp4(nkv, hd, &KC[size_t(pos) * nkv * hd]);
       round_kv_nvfp4(nkv, hd, &VC[size_t(pos) * nkv * hd]);
@@ -1640,7 +1640,7 @@ void mtp_qkv(RefSeq* s, const flyx_attn_block& A, const double* x, int pos, doub
     std::copy(tmp.begin(), tmp.end(), &mK[(size_t(pos) * nkv + j) * hd]);
     std::copy(&v[size_t(j) * hd], &v[size_t(j) * hd] + hd, &mV[(size_t(pos) * nkv + j) * hd]);
   }
-  if (M->kv_format == flyx::kv_storage::KvFormat::nvfp4 && A.window == 0 && !A.has_indexer &&
+  if (M->kv_format == flyx::kv_storage::KvFormat::nvfp4 && A.window == 0 &&
       M->states[size_t(A.kv)].layers == 1 && hd <= 256 && hd % 16 == 0) {
     round_kv_nvfp4(nkv, hd, &mK[size_t(pos) * nkv * hd]);
     round_kv_nvfp4(nkv, hd, &mV[size_t(pos) * nkv * hd]);
@@ -3445,6 +3445,14 @@ int read_result(flyx_seq* bs, flyx_round_result* out) {
   return 0;
 }
 
+// Whether the state after any token is all by position here (K and V, the hidden ring): no gated delta net, ShortConv,
+// PLE or index state a later row replaces.
+bool positional(const RefSeq* s) {
+  return std::all_of(s->m->states.begin(), s->m->states.end(), [](const flyx_state& st) {
+    return st.kind == FLYX_STATE_KV || st.kind == FLYX_STATE_RING;
+  });
+}
+
 int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
   RefSeq* s = as_s(bs);
   if (pos > s->position) return fail("cannot rewind forward");
@@ -3472,6 +3480,15 @@ int rewind(flyx_seq* bs, int32_t pos, int32_t anchor) {
     s->prev_pos3d_at = -1;
     if (pos < s->head_pos) s->head_pos = -1;
     s->round = r + 1;
+    s->position = pos;
+    s->anchor = anchor;
+    s->stopped = false;
+    return 1;
+  }
+  if (positional(s) && s->rope_delta == 0) {  // before the last rounds
+    for (auto& sl : s->slot) sl.replay_valid = false;
+    s->prev_pos3d_at = -1;
+    if (pos < s->head_pos) s->head_pos = -1;
     s->position = pos;
     s->anchor = anchor;
     s->stopped = false;
@@ -4018,6 +4035,8 @@ const flyx_backend_api kApi = {
     nullptr,  // kv_pool_usage: no paged K/V pool
     seq_stops_on_device,
     nullptr,  // prefetch_inputs: cpu_ref keeps every table and weight in host memory it reads in place
+    nullptr,  // seq_commit: a sequence's memory is its own from seq_new on
+    nullptr,  // checkpoint_drop: a checkpoint is a copy made at once
 };
 
 }  // namespace

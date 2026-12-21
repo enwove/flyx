@@ -421,7 +421,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
 }
 
 // A decode round's prepare drains only after a sampled round's push, at most kMaxDecodeDrain samples, with the version
-// bump held; the next wide pass's drain commits what was held.
+// bump held, as the reply's end does; the next wide pass's drain commits what was held.
 void test_decode_drain_bounded_and_version_held() {
   HardwareSpeeds speeds = make_test_speeds();
   SpeedFeedbackQueue q;
@@ -456,6 +456,10 @@ void test_decode_drain_bounded_and_version_held() {
   // Nothing more until another sampled round.
   CHECK(loop.drain_feedback(/*decode_round=*/true) == 0);
   CHECK(q.pending() == 10 - UnifiedExecutionLoop::kMaxDecodeDrain);
+  // The reply's end takes as many, sampled round or not, the version still held.
+  loop.reply_ended();
+  CHECK(q.pending() == 10 - 2 * UnifiedExecutionLoop::kMaxDecodeDrain);
+  CHECK(speeds.version == v0);
   // A wide pass's drain takes the rest and commits the held drift.
   loop.drain_feedback(/*decode_round=*/false);
   CHECK(q.pending() == 0);

@@ -812,6 +812,34 @@ int main() {
               std::to_string(after) + " after a session, " + std::to_string(first) + " in a new engine)");
   }
 
+  // A session's acceptance by position starts from the engine's sessions' too, where they accepted more than the guess
+  // a new engine starts from: after a session whose drafts were all accepted the next one drafts the chain of 12 from
+  // its first round; after one whose drafts were never accepted it still drafts first.
+  {
+    const std::vector<int> widths = {0, 4, 12}, drafters = {-1, 0, 0};
+    const std::vector<double> cost = {5.0, 7.0, 11.0};
+    auto first = [&](SharedTokens* engine) {
+      SpecController c;
+      c.reset(&widths, &drafters, &cost, nullptr, nullptr, 0, engine);
+      return c.choose();
+    };
+    auto after = [&](bool accepted) {
+      SharedTokens engine;
+      engine.resize(widths.size());
+      SpecController c;
+      c.reset(&widths, &drafters, &cost, nullptr, nullptr, 0, &engine);
+      for (int i = 0; i < 100; ++i) c.observe(2, accepted ? 12 : 0);
+      return first(&engine);
+    };
+    SharedTokens fresh;
+    fresh.resize(widths.size());
+    const int guessed = first(&fresh), all = after(true), none = after(false);
+    check(guessed == 1 && all == 2 && none == guessed,
+          "a session's first round goes by the engine's sessions' acceptance (round " + std::to_string(guessed) +
+              " in a new engine, " + std::to_string(all) + " after drafts all accepted, " + std::to_string(none) +
+              " after none)");
+  }
+
   // A calibrated tree's trunk is each round's own (tree_chain_rows, at most trunks[i]): its rounds teach the chain only
   // the drafts their trunk held, and the controller prices the tree by how far its trunk reaches.  The drafter's chain
   // of 7 is accepted whole every chain round; its tree of 15's trunk is 2 drafts every tree round, both accepted, and a
@@ -2294,7 +2322,7 @@ int main() {
       flyx_stop_mode stop_mode(int) const override { return FLYX_STOP_BLOCK; }
       int block_drafts(int) const override { return 7; }
       int trained_ctx() const override { return 0; }
-      bool kv_fp8_by_default() const override { return false; }
+      kv_storage::KvFormat default_kv_format() const override { return kv_storage::KvFormat::binary16; }
       std::vector<flyx_node> prefill_program() const override { return {}; }
       std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
     } block_model;

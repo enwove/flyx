@@ -167,8 +167,7 @@ class Gemma4Parser final : public BufferedParser {
     }
   }
 
-  void end_call(std::vector<OutputEvent>* ev, bool closed) {
-    std::string_view body = call_;
+  void end_call(std::vector<OutputEvent>* ev, std::string_view body, bool closed) {
     const bool named = body.starts_with(kCallPrefix);
     const size_t brace = body.find('{');
     ojson args;
@@ -185,9 +184,12 @@ class Gemma4Parser final : public BufferedParser {
       ++n_calls_;
     } else {  // not a call: its text as written
       mode_ = kText;
-      out(ev, std::string(kCallOpen) + call_ + (closed ? std::string(kCallClose) : std::string()));
+      std::string raw;
+      raw.reserve(kCallOpen.size() + body.size() + (closed ? kCallClose.size() : 0));
+      raw.append(kCallOpen).append(body);
+      if (closed) raw.append(kCallClose);
+      out(ev, raw);
     }
-    call_.clear();
   }
 
   void run(std::vector<OutputEvent>* ev, bool final) override {
@@ -204,15 +206,13 @@ class Gemma4Parser final : public BufferedParser {
         const size_t at = buf_.find(kCallClose);
         if (at == std::string::npos) {
           if (!final) return;
-          call_ += buf_;
+          end_call(ev, buf_, false);
           buf_.clear();
-          end_call(ev, false);
           return;
         }
-        call_.append(buf_, 0, at);
-        buf_.erase(0, at + kCallClose.size());
         mode_ = kText;
-        end_call(ev, true);
+        end_call(ev, std::string_view(buf_).substr(0, at), true);
+        buf_.erase(0, at + kCallClose.size());
         continue;
       }
       // text or a thought: the first mark
@@ -246,7 +246,7 @@ class Gemma4Parser final : public BufferedParser {
 
   bool tools_;
   Mode mode_;
-  std::string nl_, call_;
+  std::string nl_;
   bool text_started_ = false;
 };
 

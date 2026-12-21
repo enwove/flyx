@@ -177,7 +177,7 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   mock->last_pull_ahead = plan->pull_ahead;
   mock->last_stage_ahead = plan->stage_ahead;
   mock->last_device_budget_bytes = plan->device_budget_bytes;
-  mock->pool_end = plan->stream_arena_bytes;
+  mock->pool_end = plan->stream_arena_offset + plan->stream_arena_bytes;
   mock->bound.clear();
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& o = plan->objects[i];

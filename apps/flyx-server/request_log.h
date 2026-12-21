@@ -107,4 +107,7 @@ inline ojson with_capped_images(ojson usage, const ImageRows& r) {
   return usage;
 }
 
+// Weak ETag matching for If-None-Match headers (RFC 9110).
+bool matches_etag(std::string_view values, std::string_view tag);
+
 }  // namespace flyx::server

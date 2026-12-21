@@ -678,8 +678,8 @@ int main(int argc, char** argv) {
       opens = closes = fp8_opens = 0;
       err.clear();
       fallback_ok = e->load(argv[1], kv_opts, &err);
-      check(fallback_ok && e->model().kv_fp8_by_default() && e->options().kv == FLYX_KV_16 && opens == 2 &&
-                fp8_opens == 1 && fp8_desc == opened_desc && !closes,
+      check(fallback_ok && e->model().default_kv_format() == kv_storage::KvFormat::fp8 &&
+                e->options().kv == FLYX_KV_16 && opens == 2 && fp8_opens == 1 && fp8_desc == opened_desc && !closes,
             "the default K/V refused in FP8 by the backend: binary16 caches from a second open of the model: " + err);
       if (fallback_ok) {
         fallback_session = e->full_session();

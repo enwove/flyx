@@ -69,6 +69,7 @@ cudaError_t test_cuda_malloc(void** ptr, size_t bytes);
 cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int priority, bool with_priority);
 cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags);
 cudaError_t test_cuda_mem_get_info(size_t* free, size_t* total);
+cudaError_t test_cuda_device_synchronize();
 cudaError_t test_cuda_host_alloc(void** out, size_t bytes, unsigned flags);
 cudaError_t test_cuda_host_register(void* p, size_t bytes, unsigned flags);
 cudaError_t test_cuda_host_device_pointer(void** out, void* p);
@@ -104,6 +105,14 @@ cudaError_t mem_get_info(size_t* free, size_t* total) {
   return test_cuda_mem_get_info(free, total);
 #else
   return cudaMemGetInfo(free, total);
+#endif
+}
+
+cudaError_t device_synchronize() {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_device_synchronize();
+#else
+  return cudaDeviceSynchronize();
 #endif
 }
 
@@ -2155,10 +2164,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
       }
       size_t fr_before = 0, tot_before = 0;
       if (gpu_memory(&fr_before, &tot_before)) {
-        size_t reserve = device_reserve_floor();
-        reserve = wddm_budget_reserve(fr_before, reserve);
-        const size_t core_res_floor = (std::max<size_t>(size_t(384) << 20, tot_before / 40) + gran - 1) / gran * gran;
-        reserve = std::max(reserve, core_res_floor);
+        // The backend's own floor: the reserve the core keeps (--vram-reserve's) is off plan->device_budget_bytes.
+        const size_t reserve = wddm_budget_reserve(fr_before, device_reserve_floor());
         const size_t phase0_need_outside = reserve + extra_carried_ws + (carried_in_arena ? size_t(0) : (size_t(256) << 20));
         const size_t cur_created = m->paged->device_pool().created_bytes();
         const size_t ext_dev = m->external_pool_bytes() + m->paged->other_session_device_bytes(plan->session_id);
@@ -2413,6 +2420,8 @@ const flyx_backend_api kApi = {
     kv_pool_usage,
     seq_stops_on_device,  // ABI 122: runtime/runner.cpp
     prefetch_inputs,      // ABI 131: host-side read-ahead of PLE rows and on-disk vision weights
+    seq_commit,           // ABI 137: runtime/runner.cpp
+    checkpoint_drop,
 };
 
 }  // namespace flyx::cuda

@@ -246,6 +246,8 @@ bool holds_every_weight(const UnifiedPlan& plan);
 // so where any weight is off the device the load runs chains.  No layout solved (a host backend, no measured speeds):
 // kept, nothing is off a device.
 bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout);
+// Whether every layer's weights and the head are on the device: no room would make its rounds read less over the link.
+bool holds_every_layer(const UnifiedPlan& plan);
 
 // Callbacks connecting UnifiedPlanner to a model's manifest & per-step work without leaking models/ into core/plan/.
 using BuildManifestForRequestFn = std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)>;
@@ -259,14 +261,19 @@ using BudgetForShapeQueryFn = std::function<std::optional<PrefillBudgets>(const 
 //     against the cold reads saved each round);
 //   kv_pin_rounds: pin an indexed K/V plane rather than stage it (VMM map/unmap/access of its granules against the
 //     staging saved each round);
-//   kv_switch_rounds: flip Exact <-> Indexed in steady decode (moving the live K/V against the round time saved).
+//   kv_switch_rounds: flip Exact <-> Indexed in steady decode (moving the live K/V against the round time saved);
+//   idle_state_rounds: keep an idle conversation's state on the device rather than park it (the round time of the
+//     weights it takes the room of against its state's way out and back: Scheduler::make_way, no solve reads it).
 // The defaults are the planner's long-standing values.  Any value < 1 is refused (UnifiedPlan::error), never clamped.
 // decode layout and wide plans are cached per policy: one priced under a policy is never served under another.
 struct DecodeLayoutAmortization {
   int expert_swap_rounds = 64;
   int kv_pin_rounds = 256;
   int kv_switch_rounds = 64;
-  bool valid() const { return expert_swap_rounds >= 1 && kv_pin_rounds >= 1 && kv_switch_rounds >= 1; }
+  int idle_state_rounds = 64;
+  bool valid() const {
+    return expert_swap_rounds >= 1 && kv_pin_rounds >= 1 && kv_switch_rounds >= 1 && idle_state_rounds >= 1;
+  }
   bool operator==(const DecodeLayoutAmortization&) const = default;
 };
 
@@ -460,6 +467,7 @@ class UnifiedPlanner {
     int explicit_chunk = 0;
     int base_chunk = 0;
     bool prefill_snapshot = false;
+    bool keeps_any = false;
     int64_t fresh_cut = 0;
     int64_t fresh_last = -1;
     int cut_count = 0;

@@ -402,12 +402,31 @@ bool env_exists(const char* name) { return std::getenv(name) != nullptr; }
 
 namespace {
 
-// A "Key:   123 kB" line of a /proc file, in bytes (0 when absent).
-uint64_t proc_kb(const char* path, const std::string& key) {
-  std::ifstream f(path);
-  std::string line;
-  while (std::getline(f, line))
-    if (line.compare(0, key.size(), key) == 0) return std::strtoull(line.c_str() + key.size(), nullptr, 10) * 1024;
+// A /proc, /sys or cgroup file's text (empty when unreadable): their sizes are not known before they are read.
+std::string kernel_text(const std::string& path) {
+  std::string text;
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return text;
+  char buf[16384];
+  for (;;) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    text.append(buf, size_t(n));
+  }
+  ::close(fd);
+  return text;
+}
+
+// A "Key:   123 kB" line of a /proc file's text, in bytes (0 when absent).
+uint64_t proc_kb(const std::string& text, std::string_view key) {
+  for (size_t at = 0; at < text.size();) {
+    if (text.compare(at, key.size(), key) == 0)
+      return std::strtoull(text.c_str() + at + key.size(), nullptr, 10) * 1024;
+    const size_t end = text.find('\n', at);
+    if (end == std::string::npos) break;
+    at = end + 1;
+  }
   return 0;
 }
 
@@ -418,40 +437,40 @@ ProcessUsage process_usage() {
   rusage r{};
   if (getrusage(RUSAGE_SELF, &r) == 0)
     u.cpu_seconds = double(r.ru_utime.tv_sec + r.ru_stime.tv_sec) + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) / 1e6;
-  u.rss_bytes = proc_kb("/proc/self/status", "VmRSS:");
+  u.rss_bytes = proc_kb(kernel_text("/proc/self/status"), "VmRSS:");
   return u;
 }
 
 HostMemory platform_host_memory() {
   HostMemory m;
-  m.host_total = proc_kb("/proc/meminfo", "MemTotal:");
-  m.host_available = proc_kb("/proc/meminfo", "MemAvailable:");
+  const std::string meminfo = kernel_text("/proc/meminfo"), status = kernel_text("/proc/self/status");
+  m.host_total = proc_kb(meminfo, "MemTotal:");
+  m.host_available = proc_kb(meminfo, "MemAvailable:");
   // Unmovable pinned host allocations cannot claim MIGRATE_CMA pages even when page cache currently sits inside CMA
   // (counted in MemAvailable) or when Linux 7.0 reports dynamic hugetlb CMA in CmaFree with CmaTotal=0.
-  m.cma_free = std::max(proc_kb("/proc/meminfo", "CmaTotal:"), proc_kb("/proc/meminfo", "CmaFree:"));
+  m.cma_free = std::max(proc_kb(meminfo, "CmaTotal:"), proc_kb(meminfo, "CmaFree:"));
   if (m.host_total == 0) {
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page > 0) m.host_total = uint64_t(pages) * uint64_t(page);
   }
   m.total = m.host_total;
   m.available = m.host_available;
-  m.process_rss = proc_kb("/proc/self/status", "VmRSS:");
-  m.process_anon = proc_kb("/proc/self/status", "RssAnon:");
-  m.process_file = proc_kb("/proc/self/status", "RssFile:");
-  m.process_shmem = proc_kb("/proc/self/status", "RssShmem:");
+  m.process_rss = proc_kb(status, "VmRSS:");
+  m.process_anon = proc_kb(status, "RssAnon:");
+  m.process_file = proc_kb(status, "RssFile:");
+  m.process_shmem = proc_kb(status, "RssShmem:");
 #if defined(__linux__)
   if (std::ifstream mf("/proc/sys/vm/min_free_kbytes"); mf) {
     uint64_t kb = 0;
     if (mf >> kb) m.min_free = kb * 1024;
   }
-  const auto read = [](const std::string& path) {
-    std::ifstream f(path);
-    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    return text;
-  };
-  const long page = sysconf(_SC_PAGESIZE);
-  const uint64_t page_size = page > 0 ? uint64_t(page) : 4096ull;
-  m.watermark_headroom = zoneinfo_watermark_headroom(read("/proc/zoneinfo"), page_size);
+  // The zones' bands follow sysctls and the installed memory: read once.  The file lists every zone's lists of every
+  // CPU, over 1 ms of text on a server, and prefills ask for the memory available.
+  static const uint64_t zone_bands = [] {
+    const long page = sysconf(_SC_PAGESIZE);
+    return zoneinfo_watermark_headroom(kernel_text("/proc/zoneinfo"), page > 0 ? uint64_t(page) : 4096ull);
+  }();
+  m.watermark_headroom = zone_bands;
   if (m.watermark_headroom == 0 && (m.min_free > 0 || m.host_total > 0)) {
     uint64_t wsf = 10;  // Linux default /proc/sys/vm/watermark_scale_factor (0.1%)
     if (std::ifstream sf("/proc/sys/vm/watermark_scale_factor"); sf) {
@@ -465,8 +484,8 @@ HostMemory platform_host_memory() {
   // the process, however much the machine has free.  On Linux >= 7.0, freed cuMemCreate(HOST) pages kept in the
   // NVIDIA driver's reclaimable pool appear in /proc/meminfo's KReclaimable - SReclaimable (NR_KERNEL_MISC_RECLAIMABLE)
   // while remaining charged to cgroup v2's `kernel` counter.
-  const HostKernelMisc host_km = parse_meminfo_kernel_misc(read("/proc/meminfo"));
-  const CgroupMemory cg = cgroup_memory(read("/proc/self/cgroup"), read, host_km);
+  const HostKernelMisc host_km = parse_meminfo_kernel_misc(meminfo);
+  const CgroupMemory cg = cgroup_memory(kernel_text("/proc/self/cgroup"), kernel_text, host_km);
   m.cgroup_v2 = cg.v2;
   m.cgroup_limit = cg.limit;
   m.cgroup_available = cg.available;

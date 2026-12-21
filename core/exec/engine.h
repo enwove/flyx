@@ -107,12 +107,12 @@ struct EngineOptions {
   // Requested prefill width. Zero lets the planner choose the split for each prompt.
   int prefill_chunk = 0;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
-  // FLYX_KV_NVFP4 (opt-in 4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head),
-  // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: FLYX_KV_FP8 on every architecture whose kernels support
-  // FP8 K/V (interfaces::Model::kv_fp8_by_default), else FLYX_KV_16 (Gemma 4, whose global layers use head dim 512
-  // without FP8 K/V kernels yet).  The default's FP8 is a preference: where the backend refuses FP8 caches for the
-  // model's shapes (a plain -1 from its open), the load opens it with FLYX_KV_16 and leaves that here, while an
-  // explicit FLYX_KV_FP8 or FLYX_KV_NVFP4 refuses the load.
+  // FLYX_KV_NVFP4 (4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head),
+  // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: resolved from interfaces::Model::default_kv_format()
+  // (NVFP4 on Muse Glimmer global layers, FP8 on other architectures with FP8 K/V kernels, binary16 on Gemma 4).
+  // The default is a preference: where the backend refuses it for the model's shapes or options (a plain -1 from
+  // open), the load cascades nvfp4 -> fp8 -> binary16 and leaves the accepted format here, while an explicit
+  // FLYX_KV_FP8 or FLYX_KV_NVFP4 refuses the load.
   int kv = FLYX_KV_DEFAULT;
   kv_storage::KvFormat kv_format() const {
     return kv == FLYX_KV_NVFP4 ? kv_storage::KvFormat::nvfp4
@@ -308,6 +308,13 @@ CommittedRoom committed_session_room(plan::SessionRoomInputs in, const Committed
 
 }  // namespace exec
 
+// What admission changes in the sessions there are: those at rest forecast as gone (their ids), with the pages and
+// arenas they hold now, and whether the request gets a session made for it.
+struct SessionChange {
+  std::vector<uint64_t> leaving;
+  bool made = false;
+};
+
 class Engine {
  public:
   ~Engine();
@@ -376,8 +383,8 @@ class Engine {
   const std::vector<double>& round_ms() const { return round_ms_; }
   const std::vector<double>& round_ms_per_token() const { return round_ms_per_token_; }
   int round_ms_at() const { return round_ms_at_; }
-  // What this engine's sessions' trees gave a round beyond their trunks, and their lookup rounds' acceptance: the
-  // means every reply's estimate of them starts from (a session's first reply's too; SharedTokens, SpecController).
+  // What this engine's sessions' trees gave a round beyond their trunks, their drafters' acceptance by position and
+  // their lookup rounds': the means a session's estimates of them start from (SharedTokens, SpecController).
   SharedTokens* round_tokens() const { return &round_tokens_; }
   // What this engine's sessions' verified rounds taught each drafter's trees to rate their edges by (TreeCalibration:
   // a tree round launches with it, flyx_gen_params::tree_calibration).
@@ -630,9 +637,14 @@ class Engine {
     uint64_t session_id = 0;
     plan::PrefillBudgets pages{};
     uint64_t demand_device = 0;  // linear buffers outside the manifest
+    // The layout an incoming request was admitted with: a decode round of one row on it, what each further row of a
+    // prompt pass takes (0: not priced), and whether every layer's weights stay on the device beside the sessions.
+    double round_ms = 0.0;
+    double prompt_row_ms = 0.0;
+    bool holds_layers = true;
   };
   bool fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running, KvForecast* incoming,
-                      const plan::SessionPlan* requested = nullptr);
+                      const plan::SessionPlan* requested = nullptr, const SessionChange& change = {});
   plan::SessionPlan plan_for_capacity(int capacity) const;
   // A session of `layout` with its bill (seq_size): another placement of the same caches for Session::relayout,
   // whose snapshots load across placements only.  So `layout` keeps the loaded sessions' method, its argument and
@@ -718,7 +730,8 @@ class Engine {
   bool check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                            KvForecast* incoming, const plan::SessionPlan* requested,
                            plan::CtxLimit* limit_out = nullptr,
-                           std::string* why_out = nullptr, bool* fatal_out = nullptr);
+                           std::string* why_out = nullptr, bool* fatal_out = nullptr,
+                           const SessionChange& change = {});
   bool reconcile_post_publish_context(int initial_copy_host, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (zero target weight I/O, zero LayerRing/MappedExperts),
