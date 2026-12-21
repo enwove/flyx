@@ -336,20 +336,24 @@ top-1 99.76%, ppl 2.4934 against 2.4913; in e4m3 (`rows_attention_q=fp8`) KL mea
 
 ### K/V settings `--auto` may take
 
-The runs behind `core/plan/auto_config.cpp`'s records of Qwen3.8-27B. KL (`kld --start 245000 --tokens 1024 --ctx 262144`,
-RTX 5090, driver 595.112.13, Qwen3.8-27B-NVFP4-MTP-N4_0) against exact reads of binary16 K/V, in the prompt of
-`bench/prompts/make_coding_prompt.py` (code, reference ppl 1.7700) and in War and Peace (prose, 8.7020):
+The runs behind `core/plan/auto_config.cpp`'s records of Qwen3.8-27B. KL (`kld --ctx 262144 --start 236000 --tokens
+8192`, RTX 5090, driver 595.112.13, Qwen3.8-27B-NVFP4-MTP-N4_0) against exact reads of binary16 K/V, in the prompt of
+`bench/prompts/make_coding_prompt.py` (code, reference ppl 1.9448) and in War and Peace (prose, 8.7664). The prompt's
+attention sums in binary16 on this GeForce card (`flash_sums`); the rows with float32 sums are what the others take:
 
 | Setting | Code: KL mean, p99, same top-1, ppl | Prose: the same |
 |---|---|---|
-| the control: binary16 K/V, `--activations exact` | 0.01998, 0.1635, 98.44%, 1.8118 | 0.00225, 0.0187, 98.05%, 8.6763 |
-| FP8 | 0.01634, 0.0904, 97.95%, 1.7645 | 0.00239, 0.0184, 97.36%, 8.6887 |
-| NVFP4 | 0.01388, 0.2752, 96.78%, 1.7653 | 0.00420, 0.0328, 97.36%, 8.6959 |
-| FP8 through the 2-bit copy, 38,368 positions on the GPU | 0.01829, 0.1771, 97.75%, 1.7751 | 0.00420, 0.0279, 96.39%, 8.7087 |
+| the control: binary16 K/V, `--activations exact` | 0.00777, 0.0786, 98.27%, 1.9436 | 0.00201, 0.0208, 97.96%, 8.7520 |
+| FP8 | 0.01431, 0.0995, 98.02%, 1.9848 | 0.00245, 0.0234, 97.80%, 8.7535 |
+| FP8, float32 sums | 0.01105, 0.0999, 98.00%, 1.9665 | 0.00247, 0.0246, 97.71%, 8.7654 |
+| NVFP4 | 0.01493, 0.1336, 97.41%, 1.9765 | 0.00487, 0.0408, 96.55%, 8.7675 |
+| NVFP4, float32 sums | 0.01278, 0.1358, 97.29%, 1.9470 | 0.00507, 0.0451, 96.26%, 8.7662 |
+| FP8 through the 2-bit copy, 38,368 positions on the GPU | 0.02476, 0.1694, 97.40%, 2.0105 | 0.00442, 0.0322, 96.91%, 8.7866 |
 
-On code this deep the mean is the model's own rounding noise (`PrecisionRecord::noise_kl` is the control's): at a few line
-ends it is torn between ending its reply and going on, and any change of rounding, the finer activations' too, moves those
-positions by several nats.
+A setting's loss is its KL less FP8's, the model's own format, on the same text, the larger of the two: NVFP4 0.0024
+(prose), the copy 0.0105 (code). The control is what two equally precise settings differ by (`PrecisionRecord::noise_kl`):
+on code this deep, at a few line ends the model is torn between ending its reply and going on, and any change of
+rounding, the finer activations' too, moves those positions by several nats.
 
 Real tasks (`bench/quality/tasks.py`, right answers of 64 recalled codes, HumanEval's 164 and GSM8K's first 164):
 

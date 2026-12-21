@@ -10,10 +10,15 @@ namespace {
 
 using kv_storage::KvFormat;
 
+// Qwen3.8-27B: the 256K coding prompt and War and Peace, 8,192 positions from 236,000 tokens on.
 constexpr PrecisionRecord kRecords[] = {
-    {{"qwen35", 5120}, {KvFormat::fp8, true}, 0.0183, 0.0200, 246000, 262144},    // Qwen3.8-27B
-    {{"qwen35", 5120}, {KvFormat::nvfp4, false}, 0.0139, 0.0200, 246000, 262144},  // Qwen3.8-27B
-    {{"muse-glimmer", 6656}, {KvFormat::nvfp4, false}, 0.0072, 0, 2048, 0},        // Muse-Glimmer-1.5-30B
+    {{"qwen35", 5120}, {KvFormat::fp8, false}, 0.01431, 0.00777, 244192, 262144, "code"},
+    {{"qwen35", 5120}, {KvFormat::fp8, false}, 0.00245, 0.00201, 244192, 262144, "prose"},
+    {{"qwen35", 5120}, {KvFormat::fp8, true}, 0.02476, 0.00777, 244192, 262144, "code"},
+    {{"qwen35", 5120}, {KvFormat::fp8, true}, 0.00442, 0.00201, 244192, 262144, "prose"},
+    {{"qwen35", 5120}, {KvFormat::nvfp4, false}, 0.01493, 0.00777, 244192, 262144, "code"},
+    {{"qwen35", 5120}, {KvFormat::nvfp4, false}, 0.00487, 0.00201, 244192, 262144, "prose"},
+    {{"muse-glimmer", 6656}, {KvFormat::nvfp4, false}, 0.0072, 0, 2048, 0},  // Muse-Glimmer-1.5-30B
 };
 
 std::string kv_name(const KvSetup& kv) {
@@ -43,21 +48,30 @@ const char* auto_level_name(AutoLevel level) { return level == AutoLevel::kAggre
 
 std::span<const PrecisionRecord> precision_records() { return kRecords; }
 
-PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, int ctx,
+PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
                               std::span<const PrecisionRecord> records) {
-  const PrecisionRecord* r = nullptr;  // this model's, else the architecture's worst
+  const auto loss = [&](const PrecisionRecord& x) {
+    for (const PrecisionRecord& b : records)
+      if (b.kv == base && b.model == x.model && b.text == x.text) return x.kl - b.kl;
+    return x.kl;
+  };
+  const PrecisionRecord* r = nullptr;  // this model's largest loss, else the architecture's
   for (const PrecisionRecord& x : records) {
     if (x.kv != kv || x.model.arch != model.arch) continue;
     const bool own = x.model == model, have_own = r && r->model == model;
-    if (!r || (own && !have_own) || (own == have_own && x.kl > r->kl)) r = &x;
+    if (!r || (own && !have_own) || (own == have_own && loss(x) > loss(*r))) r = &x;
   }
   PrecisionVerdict v;
   if (!r) return v.why = kv_name(kv) + " was not measured on this architecture", v;
+  const double most = loss(*r);
   const bool own = r->model == model;
   v.verified = own && r->verified_ctx >= ctx;
-  v.allowed = level == AutoLevel::kAggressive ? r->kl <= kAggressiveMostKl
-                                              : v.verified && r->kl <= std::max(kDefaultMostKl, r->noise_kl);
-  v.why = text("KL %.4f up to %d tokens%s%s", r->kl, r->measured_ctx,
+  v.loss = most;
+  v.allowed = level == AutoLevel::kAggressive ? most <= kAggressiveMostKl
+                                              : v.verified && most <= std::max(kDefaultMostKl, r->noise_kl);
+  const std::string over = most != r->kl ? text(", %.4f more than %s", most, kv_name(base).c_str()) : "";
+  const std::string on = r->text.empty() ? "" : " on " + std::string(r->text);
+  v.why = text("KL %.4f%s%s up to %d tokens%s%s", r->kl, over.c_str(), on.c_str(), r->measured_ctx,
                own ? "" : " on another model of the architecture", v.verified ? "" : ", not verified at this context");
   return v;
 }
@@ -74,9 +88,12 @@ std::vector<SetupOption> load_setups(const SetupFacts& facts, std::span<const Pr
     if (facts.draft_trees && !kv.copy) out.push_back({{kv, true}, fallback, trees_optional, why});
     if (!facts.draft_trees || trees_optional) out.push_back({{kv, false}, fallback, false, why});
   };
+  // Those that lose precision, allowed by their measured loss, in order of it, the least first: SetupSearch takes a
+  // later setup over one before it only for a longer context or faster rounds, which pay for the precision it gives.
+  std::vector<std::pair<PrecisionVerdict, KvSetup>> lossy;
   const auto add_measured = [&](KvSetup kv) {
-    if (const auto v = kv_precision(facts.level, facts.model, kv, facts.ctx, records); v.allowed)
-      add(kv, false, v.why);
+    if (auto v = kv_precision(facts.level, facts.model, kv, {facts.kv, false}, facts.ctx, records); v.allowed)
+      lossy.emplace_back(std::move(v), kv);
   };
   add({facts.kv, false}, false, "");
   if (!facts.kv_given && facts.kv == KvFormat::nvfp4) add({KvFormat::fp8, false}, true, "");
@@ -86,6 +103,9 @@ std::vector<SetupOption> load_setups(const SetupFacts& facts, std::span<const Pr
     add_measured({KvFormat::nvfp4, false});
     if (facts.copy_allowed) add_measured({KvFormat::nvfp4, true});
   }
+  std::stable_sort(lossy.begin(), lossy.end(),
+                   [](const auto& a, const auto& b) { return a.first.loss < b.first.loss; });
+  for (const auto& [verdict, kv] : lossy) add(kv, false, verdict.why);
   return out;
 }
 

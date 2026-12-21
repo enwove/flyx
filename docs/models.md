@@ -119,20 +119,20 @@ By model:
 
 A load opens each setup it may take without reading a weight, solves where the weights and the K/V go on this machine, and prices a decode round where a conversation starts and where its context ends. It takes the first setup that holds the whole context with nothing off the GPU, else the one with the longest context, else (within 5%) the one with the faster rounds. A setup is fixed for the load: every session and round uses it, so drafting never changes the text within it. The log names the setup taken, its numbers and those of the others; naming a setting (`--kv`, `--kv-method`, `--kv-gpu`, `--draft-trees`) fixes it.
 
-The setups, in this order:
+The setups, the model's default K/V format first, then those that lose precision in order of their measured loss, the least first: a setup is taken over one before it, which loses less, only for a context longer by 5% or rounds faster by 5%.
 
 | Setup | Taken |
 |---|---|
 | the model's default K/V format, read exactly (the next finer where the kernels refuse it for the shape) | first |
 | the same with its positions past the GPU's part in host memory, read through a 2-bit copy on the GPU | by its measured loss |
-| 4-bit K/V (`nvfp4`), read exactly, then through the copy | by its measured loss |
+| 4-bit K/V (`nvfp4`), read exactly or through the copy | by its measured loss |
 
 Draft trees nobody asked for are left out where the GPU cannot hold every weight beside them.
 
-`--auto` says how much precision a setup may give. The losses measured are in `core/plan/auto_config.cpp`, a row per model shape (a fine-tune or a quantization shares its model's), against exact reads of binary16 K/V:
+`--auto` says how much precision a setup may give. A setup's loss is the mean KL it adds to the model's own K/V format read exactly, which the engine takes unasked: the largest of the texts measured. The KL of each, against exact reads of binary16 K/V, are in `core/plan/auto_config.cpp`, rows per model shape and text (a fine-tune or a quantization shares its model's):
 
-- **`default`**: a mean KL of at most 0.01 (or the model's own rounding noise), and on this model at this context length, recall of a long text and real tasks (code, math) as good as with exact reads.
-- **`aggressive`**: a mean KL of at most 0.03, measured on the same architecture at any length. The log says where the setup was not verified at this context.
+- **`default`**: a loss of at most 0.01 (or the model's own rounding noise), and on this model at this context length, recall of a long text and real tasks (code, math) as good as with exact reads.
+- **`aggressive`**: a loss of at most 0.03, measured on the same architecture at any length. The log says where the setup was not verified at this context.
 
 A setup never measured is taken at neither level, and `--auto` never changes the quantization of the weights a file holds.
 
