@@ -53,6 +53,7 @@ struct ModelCase {
   std::string what;
   std::string file;                // in the tiny models' directory
   std::string drafter = "none";    // EngineOptions::drafter
+  std::string drafter_file;        // EngineOptions::drafter_files' one, beside the file ("": the file's own drafter)
   std::string activations;         // EngineOptions::activations ("": as the file has it)
   std::string options = "wide=1";  // EngineOptions::backend_options
   std::string lora;                // EngineOptions::lora_file, a directory beside the file ("": none)
@@ -111,6 +112,7 @@ std::unique_ptr<Engine> load(const std::string& dir, const ModelCase& c) {
   opt.kv_method = "exact";
   opt.speculative = true;
   opt.drafter = c.drafter;
+  if (!c.drafter_file.empty()) opt.drafter_files = {dir + "/" + c.drafter_file};
   opt.lookup = opt.lookup_given = true;
   opt.draft_trees = false;
   opt.draft_trees_given = true;
@@ -431,6 +433,22 @@ int main(int argc, char** argv) {
        .lora = "peft_qwen35"},
       {.what = "NVFP4 linears with the file's own adapters (the tiny Llama's NVFP4 copy)",
        .file = "tiny_llama_nvfp4_lora.flyx"},
+      // Gemma 4 (tests/e2e/gguf_test.cpp loads the files so): sliding and global layers, the head's logits capped.
+      {.what = "Gemma 4's E2B and E4B layers, an input of its own for every layer (the tiny Gemma 4 E)",
+       .file = "tiny_gemma4_e.gguf"},
+      {.what = "Gemma 4's assistant drafting, its head clustered (the tiny Gemma 4 E)",
+       .file = "tiny_gemma4_e.gguf",
+       .drafter = "mtp",
+       .drafter_file = "tiny_gemma4_e_assistant"},
+      {.what = "Gemma 4 with NVFP4 MLPs (the tiny Gemma 4's NVFP4 copy)",
+       .file = "tiny_gemma4_nvfp4.flyx",
+       .activations = "exact"},
+      {.what = "Gemma 4's assistant drafting (the tiny Gemma 4's NVFP4 copy)",
+       .file = "tiny_gemma4_nvfp4.flyx",
+       .drafter = "mtp",
+       .drafter_file = "tiny_gemma4_assistant",
+       .activations = "exact"},
+      {.what = "Gemma 4 with experts beside every MLP (the tiny Gemma 4 MoE)", .file = "tiny_gemma4_moe.gguf"},
       {.what = "a packed head, binary16 inputs (the tiny Qwen3 of Q8_0 blocks, --activations exact)",
        .file = "quant_Q8_0.gguf",
        .activations = "exact",
