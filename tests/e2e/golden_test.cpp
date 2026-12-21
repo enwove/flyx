@@ -782,21 +782,23 @@ std::unique_ptr<Engine> make(const std::string& path, const std::string& backend
 
 // Exercise streamed prefill with the production loader. Decode returns to the solved layout.
 std::unique_ptr<Engine> streamed_prefill(const std::string& model, EngineOptions opt, bool keep_first) {
-  const auto path = std::filesystem::temp_directory_path() /
-                    ("flyx-streamed-" + std::to_string(os::process_id()) + ".json");
-  json rules = json::array({{{"kind", "dense_weights"}, {"keep", "streamed"}}});
-  if (keep_first) rules.push_back({{"kind", "dense_weights"}, {"layers", {0}}, {"keep", "resident"}});
-  {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out << json{{"shape", {{"rows", opt.prefill_chunk}, {"order", "pass_by_pass"}}},
-                {"default_keep", "resident"}, {"rules", rules}};
-  }
-  opt.resource_plan_file = path.string();
   auto e = std::make_unique<Engine>();
   std::string err;
-  const bool ok = e->load(model, opt, &err);
-  std::error_code ec;
-  std::filesystem::remove(path, ec);
+  bool ok = false;
+  {
+    const ScratchDir scratch("flyx-streamed");
+    std::filesystem::create_directories(scratch.path());
+    const auto path = scratch.path() / "plan.json";
+    json rules = json::array({{{"kind", "dense_weights"}, {"keep", "streamed"}}});
+    if (keep_first) rules.push_back({{"kind", "dense_weights"}, {"layers", {0}}, {"keep", "resident"}});
+    {
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      out << json{{"shape", {{"rows", opt.prefill_chunk}, {"order", "pass_by_pass"}}},
+                  {"default_keep", "resident"}, {"rules", rules}};
+    }
+    opt.resource_plan_file = path.string();
+    ok = e->load(model, opt, &err);
+  }
   if (!ok) {
     std::fprintf(stderr, "streamed prefill load failed: %s\n", err.c_str());
     std::exit(1);
@@ -5098,7 +5100,9 @@ int main(int argc, char** argv) {
       const auto& c0 = g["cases"][0];
       const auto prompt = c0["prompt"].get<std::vector<int32_t>>();
       const auto want = c0["tokens"].get<std::vector<int32_t>>();
-      const auto hp_path = std::filesystem::path(dir) /
+      const ScratchDir hp_dir("flyx-golden-hand-plan");
+      std::filesystem::create_directories(hp_dir.path());
+      const auto hp_path = hp_dir.path() /
                            ("hand_plan_guard_" + (variant.empty() ? "default" : variant) + "_" +
                             std::to_string(std::hash<std::string>{}(model)) + ".json");
       {
@@ -5117,8 +5121,6 @@ int main(int argc, char** argv) {
       Engine hp_eng;
       std::string hp_err;
       const bool hp_loaded = hp_eng.load(model, hp_opt, &hp_err);
-      std::error_code ec;
-      std::filesystem::remove(hp_path, ec);
       check(hp_loaded, "zero-legacy guard (hand plan load): " + hp_err);
       if (hp_loaded) {
         check_zero_legacy(hp_eng, "zero-legacy guard (hand plan pre-gen)");
