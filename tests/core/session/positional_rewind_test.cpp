@@ -12,6 +12,8 @@
 // 7. What the template opens every conversation with is kept, and a new session starts from it.
 // 8. A client's cache mark inside a pass is kept on disk.
 // 9. A conversation given up takes no room of the snapshot the incoming prompt starts from.
+// 10. Passes too narrow to split every prompt into longer ones than a round's rows: a restart ends them where a fresh
+//    prefill does.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -415,6 +417,25 @@ int main(int argc, char** argv) {
       check(pool.size() == 1 && store.find(p, 320, 0) == restore && !store.find(q, 320, 0),
             released ? "one released for shared pages leaves it there" : "one that makes way leaves it there");
     }
+  }
+
+  // Passes too narrow to split every prompt into ones longer than a round's rows: a fresh prefill of 50 rows by 20
+  // ends in a round's, and a restart runs the rows before that one's in longer passes too.
+  {
+    EngineOptions narrow = eo;
+    narrow.prefill_chunk = 20;
+    Engine by20;
+    check(by20.load(argv[1], narrow, &err), "passes of 20 rows: " + err);
+    Session t(&by20);
+    check(t.init(&err), "session init: " + err);
+    const std::vector<int32_t> p = prompt_of(50, 35, 14, vocab), q = prompt_of(50, 35, 15, vocab);
+    r = run(t, p, 8, {});
+    check(r.passes == Passes{{0, 20}, {20, 20}, {40, 10}}, "50 rows by 20: " + said(r));
+    r = run(t, q, 8, {});
+    check(r.result.usage.reused_tokens == 23 && r.passes == Passes{{23, 17}, {40, 10}},
+          "one that parts at 35 goes back to where 17 rows lead up to the last pass: " + said(r));
+    Session u(&by20);
+    check(u.init(&err) && r.tokens == run(u, q, 8, {}).tokens, "with a fresh session's tokens");
   }
 
   g.lag = 0;

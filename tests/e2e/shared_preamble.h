@@ -54,16 +54,18 @@ inline Turn turn(Session& s, const std::vector<int32_t>& prompt, int n, std::vec
 inline void shared_preamble(Engine& e, const std::vector<int32_t>& seed, int ring, const std::string& what) {
   constexpr int kShared = 40, kPrompt = 70, kReply = 16;
   const bool deep = by_position(e) && !e.options().speculative;
-  // Where a fresh prefill ends in a pass longer than a round's rows (a backend that keeps states inside its passes), so
-  // does the rest after a rollback; where its last pass is a round's rows (chunk > FLYX_MAX_ROWS without
-  // prefill_snapshot), a rollback stops at that pass's start rather than reuse Class K rows inside it.
+  // Where a rollback goes (Session::rewind_target): as far as a fresh prefill runs in passes longer than a round's rows
+  // (FreshPasses::long_end; on a backend that keeps states inside its passes, any past a round's rows where the chunk
+  // lets them be), so do the passes after it, and it goes back as far as that takes.  Where the last pass is a round's
+  // rows, so was the last prompt's, and a rollback goes on inside it.
   const int chunk = e.prefill_chunk();
-  const int fresh_last = (kPrompt - 1) / chunk * chunk;
-  const int tail = chunk <= FLYX_MAX_ROWS
-                       ? 5
-                       : (e.api()->prefill_snapshot || kPrompt - fresh_last > FLYX_MAX_ROWS
-                              ? FLYX_MAX_ROWS + 1
-                              : std::max(5, kPrompt - fresh_last));
+  const int fresh_last = chunk <= FLYX_MAX_ROWS ? -1
+                         : e.api()->prefill_snapshot && Session::first_long_pass(kPrompt, chunk) > 0
+                             ? kPrompt - FLYX_MAX_ROWS - 1
+                             : (kPrompt - 1) / chunk * chunk;
+  const int64_t long_end = FreshPasses{0, fresh_last}.long_end(kPrompt);
+  int reach = kPrompt - 5;  // where `late` parts from b
+  while (fresh_last >= 0 && reach < long_end && Session::first_long_pass(long_end - reach, chunk) == 0) --reach;
   const int vocab = e.model().desc().vocab;
   auto prompt = [&](int own) {
     std::vector<int32_t> p;
@@ -100,7 +102,7 @@ inline void shared_preamble(Engine& e, const std::vector<int32_t>& seed, int rin
   require(s.init(&err), err);
   turn(s, a, 48, {});
   same(turn(s, b, 48, {}), b, deep ? kShared : -1, "a prompt that shares 40 tokens with the last one");
-  same(turn(s, late, 48, {}), late, deep ? kPrompt - tail : -1, "one that shares all but 5");
+  same(turn(s, late, 48, {}), late, deep ? reach : -1, "one that shares all but 5");
   same(turn(s, late, kReply, {}), late, deep ? kPrompt : -1, "the same one again");
   if (!ring) return;
   same(turn(s, a, ring, {}), a, deep ? kShared : -1, "the first one again");

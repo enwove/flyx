@@ -54,10 +54,11 @@ bool PrefillPassInputs::add_cut(int64_t at) {
 PrefillSplitStatus end_prefill_pass(const PrefillPassInputs& in, int64_t pos, int width, int64_t* end,
                                     PrefillCuts* crossed) {
   int64_t to = *end;
-  // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do these passes, every one.
-  const bool long_passes = in.fresh_last >= 0 && in.end - in.fresh_last > FLYX_MAX_ROWS && pos >= in.fresh_cut;
+  // As far as a fresh prefill of the prompt runs in passes longer than a round's rows, so do these passes, every one.
+  const int64_t long_end = FreshPasses{int(in.fresh_cut), int(in.fresh_last)}.long_end(in.end);
+  const bool long_passes = in.fresh_last >= 0 && pos >= in.fresh_cut && pos < long_end;
   if (long_passes)
-    if (const int rows = Session::first_long_pass(in.end - pos, width)) to = pos + rows;
+    if (const int rows = Session::first_long_pass(long_end - pos, width)) to = pos + rows;
   int first = 0;
   while (first < in.cut_count && in.cuts[size_t(first)] <= pos) ++first;
   // A cut the pass would cross ends it there, unless the backend keeps the state at the cut.
@@ -67,7 +68,7 @@ PrefillSplitStatus end_prefill_pass(const PrefillPassInputs& in, int64_t pos, in
       if (!in.limits) return PrefillSplitStatus::needs_limits;
       if (to - c <= in.limits->max_snap_lag) continue;
     }
-    if (long_passes && (c - pos <= FLYX_MAX_ROWS || Session::first_long_pass(in.end - c, width) == 0)) continue;
+    if (long_passes && (c - pos <= FLYX_MAX_ROWS || Session::first_long_pass(long_end - c, width) == 0)) continue;
     to = c;
     break;
   }

@@ -628,11 +628,14 @@ int Session::first_long_pass(int64_t rows, int chunk) {
   return static_cast<int>(std::min<int64_t>(chunk, rows - (k - 1) * least));
 }
 
-bool Session::restart_serves(int pos, size_t n, const FreshPasses& fresh) const {
+bool Session::runs_as_fresh(int pos, size_t n, const FreshPasses& fresh) const {
   // From before the fresh prefill's last boundary, the passes past it are its own.
-  if (fresh.last < 0 || int64_t(n) - fresh.last <= FLYX_MAX_ROWS || pos < fresh.cut || int64_t(pos) >= int64_t(n))
-    return true;
-  return first_long_pass(int64_t(n) - pos, pass_rows()) > 0;
+  const int64_t long_end = fresh.long_end(int64_t(n));
+  return fresh.last < 0 || pos < fresh.cut || pos >= long_end || first_long_pass(long_end - pos, pass_rows()) > 0;
+}
+
+bool Session::restart_serves(int pos, size_t n, const FreshPasses& fresh) const {
+  return int64_t(n) - fresh.last <= FLYX_MAX_ROWS || runs_as_fresh(pos, n, fresh);
 }
 
 int Session::rewind_target(int shared, size_t n, const FreshPasses& fresh,
@@ -642,7 +645,7 @@ int Session::rewind_target(int shared, size_t n, const FreshPasses& fresh,
   // If a fresh prefill computes [fresh.last, n) in round class (<= FLYX_MAX_ROWS), do not reuse Class K rows inside it.
   if (int64_t(n) - fresh.last <= FLYX_MAX_ROWS && canon_ > fresh.last && to > fresh.last)
     to = fresh.last;
-  while (to > 0 && (!restart_serves(to, n, fresh) || vision::inside_media_span(media, to))) --to;
+  while (to > 0 && (!runs_as_fresh(to, n, fresh) || vision::inside_media_span(media, to))) --to;
   return to;
 }
 
@@ -1003,14 +1006,18 @@ void Session::observe_divergence(const std::vector<int32_t>& prompt, const std::
 // changed the sequence, so rewind it to zero before trying a shorter snapshot or starting a fresh prefill.
 std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, int limit, int floor,
                                          const std::vector<interfaces::MediaSpan>& media, std::string* how,
-                                         std::string* err, bool require_head, const FreshPasses* restart,
+                                         std::string* err, bool require_head, const FreshPasses& fresh, bool restart,
                                          bool observe_div) {
   if (!store_ || limit <= floor) return std::nullopt;
-  // The longest snapshot in (lo, hi] a restart there serves, the first one tried and any fallback after a failed
-  // read alike.
+  // The longest snapshot in (lo, hi] that serves the prompt, the first one tried and any fallback after a failed read
+  // alike.
   auto serving = [&](size_t hi, size_t lo, bool head) {
     const SnapshotStore::Entry* got = store_->find(prompt, hi, lo, &media, head);
-    while (got && restart && !restart_serves(static_cast<int>(got->prefix.size()), prompt.size(), *restart))
+    auto serves = [&](int pos) {
+      return (!restart || restart_serves(pos, prompt.size(), fresh)) &&
+             (!got->in_pass || runs_as_fresh(pos, prompt.size(), fresh));
+    };
+    while (got && !serves(static_cast<int>(got->prefix.size())))
       got = store_->find(prompt, got->prefix.size() - 1, lo, &media, head);
     return got;
   };
@@ -1081,6 +1088,7 @@ std::pair<int, int> Session::checkpoint_for(const std::vector<int32_t>& prompt, 
     if (!ck.valid || pos <= 0 || (require_head && !ck.has_head) || pos > limit || pos < best_pos ||
         !kept_state_serves(ck.in_pass, size_t(pos), prompt.size()) ||
         !tail_serves(ck.tail_from, pos, prompt.size(), fresh.last) ||
+        (ck.in_pass && !runs_as_fresh(pos, prompt.size(), fresh)) ||
         (restart && !restart_serves(pos, prompt.size(), fresh)))
       continue;
     if (pos == best_pos && best >= 0 && (!ck.has_head || ck_[best].has_head)) continue;
@@ -1160,7 +1168,6 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   int common = shared;
   if (tail_again)
     for (common = tail_from_; common > 0 && !restart_serves(common, prompt.size(), fresh);) --common;
-  const FreshPasses* restart = tail_again ? &fresh : nullptr;
   const bool can_replay = allow_replay && api->replay_head != nullptr && n > 0;
   auto head_ready = [&]() { return can_replay && api->replay_head(e_->prefill_plan(), seq_, nullptr) == n; };
   auto rewind_failed = [&]() {
@@ -1227,7 +1234,8 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
       device_reset = true;
     }
     // 4. Stored snapshot (host memory or disk) at prompt end with saved pre-head vector.
-    if (auto got = load_snapshot(prompt, n, n - 1, pm, how, err, /*require_head=*/true, restart, observe_div)) {
+    if (auto got =
+            load_snapshot(prompt, n, n - 1, pm, how, err, /*require_head=*/true, fresh, tail_again, observe_div)) {
       if (*got < 0) return -1;
       if (*got == n && head_ready()) return n;
       if (*got < n) return *got;
@@ -1240,7 +1248,8 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   const int L = std::min(common, n - 1);  // the last prompt token must run to produce the first output
   if (!device_reset && state_pos_ <= L) {
     // A stored snapshot may hold more of the prompt than the live state (any of it but the last token).
-    if (auto got = load_snapshot(prompt, n - 1, state_pos_, pm, how, err, false, restart, observe_div)) return *got;
+    if (auto got = load_snapshot(prompt, n - 1, state_pos_, pm, how, err, false, fresh, tail_again, observe_div))
+      return *got;
     *how = state_pos_ == 0 ? (tokens_.empty() ? "cold start" : "nothing reusable") : "continued the live state";
     sync_prefix(state_pos_);
     return state_pos_;
@@ -1257,7 +1266,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
       cut_checkpoints(to);
       sync_prefix(to);
       // A stored snapshot may hold more of the prompt than the session shares with it (another conversation's).
-      if (auto got = load_snapshot(prompt, n - 1, to, pm, how, err, false, restart, observe_div)) {
+      if (auto got = load_snapshot(prompt, n - 1, to, pm, how, err, false, fresh, tail_again, observe_div)) {
         if (*got > 0) *how += at;
         return *got;
       }
@@ -1269,7 +1278,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   const auto [best, best_pos] = checkpoint_for(prompt, L, pm, false, fresh, tail_again);
   state_pos_ = 0;
   // A stored snapshot may hold more of the prompt than any checkpoint here.
-  if (auto got = load_snapshot(prompt, n - 1, best_pos, pm, how, err, false, restart, observe_div)) {
+  if (auto got = load_snapshot(prompt, n - 1, best_pos, pm, how, err, false, fresh, tail_again, observe_div)) {
     if (*got > 0) *how += at;
     return *got;
   }

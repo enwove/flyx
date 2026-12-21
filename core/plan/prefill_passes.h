@@ -5,12 +5,12 @@
 //
 // The rules are the unified prefill's own: the plan's pass width, capped by --prefill-chunk and (only past the load's
 // base pass, prefill_base) by seq_limits' max_rows; past a fresh prefill's last restart every pass is longer than a
-// round's rows (FreshPasses, Session::first_long_pass); a checkpoint cut ends a pass unless the backend keeps the state
-// there (the cut on the pass's last aligned row short of its end, a lone cut with prefill_snapshot, or each of them
-// with keeps_any, no further back than seq_limits' max_snap_lag), then the pass crosses it; where passes are longer
-// than a round's rows, a cut that would end one shorter is passed over, no state kept there; a pass narrower than a
-// layer-major sub-batch is pass-major. Positions are absolute. A continuation begins at its state's position without
-// rounding down.
+// round's rows as far as its are (FreshPasses, Session::first_long_pass); a checkpoint cut ends a pass unless the
+// backend keeps the state there (the cut on the pass's last aligned row short of its end, a lone cut with
+// prefill_snapshot, or each of them with keeps_any, no further back than seq_limits' max_snap_lag), then the pass
+// crosses it; where passes are longer than a round's rows, a cut that would end one shorter is passed over, no state
+// kept there; a pass narrower than a layer-major sub-batch is pass-major. Positions are absolute. A continuation
+// begins at its state's position without rounding down.
 //
 // Plain owned data in and out: no backend calls, clocks, spans or references, so a WorkBatch may carry the inputs and
 // be copied or cached.  seq_limits are read through a caller's reader only where a pass needs them.

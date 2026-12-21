@@ -308,6 +308,12 @@ void test_short_tail() {
   CHECK((rows_of(ps) == std::vector<int>{4093, 17}));
   CHECK((pos_of(ps) == std::vector<int64_t>{4140, 8233}));
   CHECK(Session::first_long_pass(4110, 4096) == 4093);
+  // One whose last pass is a round's rows or fewer: the long passes end where that pass starts, and it is run alone.
+  PrefillPassInputs rt = inputs(4140, 8200, 1, 4096);
+  fresh_from(&rt, 0, 8200);  // its last pass starts at 8,192: 8 rows
+  CHECK(make_ok(rt, shape(4060, 4096), &s));
+  CHECK((rows_of(all(s)) == std::vector<int>{4052, 8}));
+
   PrefillPassInputs plain = fl;
   plain.fresh_last = -1;
   CHECK(make_ok(plain, shape(4110, 4096), &s));
@@ -543,8 +549,9 @@ std::vector<OldPass> old_unified(int pos0, int n, const std::vector<int>& cuts, 
       const bool kept = c == step_end / align * align || (snapshot && alone);
       if (!(kept && step_end - c <= get_limits().max_snap_lag)) step_end = c;
     }
-    if (fresh.last >= 0 && n - fresh.last > FLYX_MAX_ROWS && cur >= fresh.cut) {
-      if (const int rows = Session::first_long_pass(n - cur, capped_pass)) step_end = std::min(step_end, cur + rows);
+    if (fresh.last >= 0 && cur >= fresh.cut) {
+      const int64_t left = fresh.long_end(n) - cur;
+      if (const int rows = Session::first_long_pass(left, capped_pass)) step_end = std::min(step_end, cur + rows);
     }
     if (step_end <= cur) step_end = std::min(n, cur + std::max(align, 1));
     passes.push_back(step_end - cur);
