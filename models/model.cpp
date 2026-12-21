@@ -644,7 +644,7 @@ constexpr ArchEntry kArchitectures[] = {
     {"gemma4", gemma4::open, true, false, false, nullptr},
     {"muse-glimmer", muse_glimmer::open, true, true, false, nullptr},
     {"nemotron_h_moe", nemotron_h::open, true, false, false, nullptr},
-    {"nemochonk", nemochonk::open, true, false, false, nullptr},
+    {"nemochonk", nemochonk::open, true, true, false, nullptr},
 };
 
 // Other names a GGUF's general.architecture gives a model one of the entries above reads, as llama.cpp names a

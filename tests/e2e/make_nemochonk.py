@@ -27,7 +27,10 @@ experts E2M1 codes times a power of two (MXFP4), stream retentions of 8 bits (BF
 * nemochonk-<f>-MXFP4.gguf and mtp-nemochonk-<f>-MXFP4.gguf: ggml-org's types (matrices Q8_0, experts MXFP4, stream
   mixes and indexer.proj BF16, router, conv and vectors F32).
 
-and golden_nemochonk_<f>.json, one for all three (their weights decode to the same float64 values, checked here):
+Beside them mmproj-nemochonk-<f>.gguf, the flavour's vision tower as llama.cpp's converter writes NemoChonk's
+(pixtral_mmproj.py: patches of 14, 64 wide, two layers, projecting to 256; its patch merger F32);
+image-nemochonk.ppm, an image of 56 x 56 pixels, two tiles a side, which no preprocessing resizes; and
+golden_nemochonk_<f>.json, one for all three file sets (their weights decode to the same float64 values, checked here):
 
     {"flavour", "files": {"F32": [model], "BF16": [model, mtp], "MXFP4": [model, mtp]},
      "bos", "eos": [ids], "top_k", "new_tokens", "min_margin", "penalty": [presence, frequency],
@@ -43,7 +46,11 @@ and golden_nemochonk_<f>.json, one for all three (their weights decode to the sa
                 "mtp_rounds": [{"pos", "anchor", "drafts", "n", "margins", ("logits64": [3][vocab], the first two)}],
                 "oracle": prompt + tokens wrong where the position is 3 mod 7, "mtp_oracle_n": [accepted a round],
                 "engine": {set: {"min_margin", SELECTIONS, "mtp_rounds": [{"pos", "anchor", "drafts", "n",
-                                                                           "margins"}]}}}]}
+                                                                           "margins"}]}}}],
+     "image": {"mmproj", "file", "at": the image's first position in the prompt,
+               "image_tokens", "embed_offsets", "embeds64": [4][256] the tower's rows (float32 of them decoded),
+               "prompt", "tokens", "min_margin", "without": the first tokens where the prompt has no image,
+               "engine": {set: {"min_margin", "mtp_rounds"}}}}
 
 SELECTIONS: "index_gap_min" and "expert_gap_min", the least gap between the last chosen and the first left-out indexer
 score or router key (null: none chosen from more), "index_ties" and "expert_ties", the rows whose boundary fell
@@ -71,12 +78,20 @@ are greedy_spec_mtp's (3 drafts a round, entries (h_j, t_{j+1}), no (t_0, 0) ent
 copy's; the oracle's as golden_test's MTP oracle runs them (its accepted counts every copy's: they follow from the
 tokens).
 
+"image" is a case whose prompt holds the image as mistral_common writes it ([IMG] [IMG] [IMG_BREAK] [IMG] [IMG]
+[IMG_END]), at IMAGE_AT, so that a prompt pass of 32 tokens ends between the two [IMG] of its second row.  The [IMG]
+tokens take the tower's rows (transformers' Pixtral on the mmproj's weights in float64, rounded to float32 as an engine
+takes them), in the MTP's entries too, the others the model's own.  It is kept where every copy makes the same choices
+by MIN_MARGIN, the bf16 one, the engine's and CUDA's, whose prompt goes in passes of 32 tokens and in one; and where
+the tokens are others with the tower's rows in column order, and from the first on with the table's own [IMG] rows
+("without": the prompt as a text spells it, with no image).  Its tokens are IMAGE_NEW, "without" WITHOUT_NEW.
+
 Every file's tokenizer is Tekken's as the real files write it: tokenizer.ggml.pre tekken-num3 and add_bos_token true
 (a raw prompt begins with <s>), over the real vocabulary's first 40 control tokens, GPT-2's bytes and merges of them.
 The goldens' prompts are token ids, each beginning with <s> as a raw prompt does.
 
-bad/ holds copies of the nano flavour's MXFP4 set, each the good file but for what it is named for (checked here key
-by key and tensor by tensor; the reference's load refuses each):
+bad/ holds copies of the nano flavour's MXFP4 set and of its mmproj, each the good file but for what it is named for
+(checked here key by key and tensor by tensor; the reference's load refuses each it reads the difference of):
 
 * nemochonk-nano-MXFP4-mix.gguf: an entry off blk.7.hc_attn_mix's diagonal (a retention that mixes streams);
 * nemochonk-nano-MXFP4-decay.gguf: blk.7.ssm_a's last head positive (a decay that grows);
@@ -88,10 +103,13 @@ by key and tensor by tensor; the reference's load refuses each):
   model's 8); no-experts, its block 8 attention alone (expert_feed_forward_length's last entry 0, none of the block's
   FFN tensors); token-embd, its token_embd's last row negated, the last row an engine compares with the model's: the
   one copy that loads (the MTP drafting with the model's table, and the load saying so), which the reference refuses
-  (it takes a sidecar's token_embd only where it is the model's).
+  (it takes a sidecar's token_embd only where it is the model's);
+* nemochonk-nano-MXFP4-image-ids.gguf, its tokenizer's [IMG] and [IMG_BREAK] in each other's place (a load refuses it
+  beside the good mmproj-nemochonk-nano.gguf), and mmproj-nemochonk-nano-projector.gguf, its clip.projector_type another
+  tower's: the reference reads neither a tokenizer nor a tower.
 
 The files are made again where one is missing or the stamp is not the digest of what they are made from (this script,
-the reference, fixture_common.py, the packages' versions).
+the reference, pixtral_mmproj.py, fixture_common.py, the packages' versions).
 """
 from __future__ import annotations
 
@@ -108,6 +126,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "python" / "reference"), str(ROOT / "tests" / "core" / "modelfile")]
 from fixture_common import byte_tokens, inputs_digest  # noqa: E402
 from flyx_ref import nemochonk as nc  # noqa: E402
+import pixtral_mmproj as px  # noqa: E402
 
 EMBD, VOCAB, TOP_K, CONTEXT = 256, 512, 8, 4096
 HEAD_DIM, INDEX_DIM, SSM_DK, SSM_DV, CONV = 256, 128, 128, 64, 4
@@ -133,6 +152,11 @@ ROUND_ROWS = 16  # FLYX_MAX_ROWS: a pass of more runs the prompt passes' kernels
 LONG_LENGTHS, LONG_PASS_ROWS, LONG_NEAR, NUDGES = (17, 24, 32, 50, 64, 83, 96), (5, 16, 32), 0.2, 3
 ALONE = 16  # tokens each alone in a sequence
 MTP_WIDTH, MTP_LOGIT_ROUNDS = 3, 2
+TOWER = px.Tower(patch=14, hidden=64, heads=2, inter=144, layers=2, max_image=112, out=EMBD)
+IMAGE_FILE, IMAGE_TILES = "image-nemochonk.ppm", 2  # tiles a side
+# the image case: its prompt's tokens and the image's first of them, the tokens decoded with the image and without it,
+# and the rows of the prompt's passes on CUDA
+IMAGE_PROMPT, IMAGE_AT, IMAGE_NEW, WITHOUT_NEW, IMAGE_PASS_ROWS = 44, 28, 8, 4, (32, 64)
 
 
 @dataclass(frozen=True)
@@ -420,14 +444,16 @@ def write_files(out: Path, flavour: str, fl: Flavour, cfg: nc.Config, weights) -
 BAD_FLAVOUR, BAD_COLUMN = "nano", "MXFP4"
 BAD_STEM = f"nemochonk-{BAD_FLAVOUR}-{BAD_COLUMN}"  # the good set they copy: BAD_STEM.gguf and mtp-BAD_STEM.gguf
 BAD_FILES = tuple(f"{BAD_STEM}-{defect}.gguf" for defect in ("mix", "decay", "bias-space", "u2")) + \
-    tuple(f"mtp-{BAD_STEM}-{defect}.gguf" for defect in ("block-count", "indexer", "no-experts", "token-embd"))
+    tuple(f"mtp-{BAD_STEM}-{defect}.gguf" for defect in ("block-count", "indexer", "no-experts", "token-embd")) + \
+    (f"{BAD_STEM}-image-ids.gguf",)
+BAD_PROJECTOR = f"mmproj-nemochonk-{BAD_FLAVOUR}-projector.gguf"
 # a GDP block's tensors that hold a part for each of its updates (rows of attn_k, attn_v and ssm_beta, conv channels)
 PER_UPDATE = ("attn_k.weight", "attn_v.weight", "ssm_beta.weight", "ssm_conv1d.weight")
 
 
 def with_key(keys, name: str, value):
-    """keys with nemochonk.<name>'s value replaced."""
-    name = f"{nc.ARCH}.{name}"
+    """keys with <name>'s value replaced, a nemochonk one's without its prefix."""
+    name = name if name.startswith("tokenizer.") else f"{nc.ARCH}.{name}"
     assert any(k == name for k, _, _ in keys), name
     return [(k, kind, value if k == name else v) for k, kind, v in keys]
 
@@ -448,8 +474,8 @@ def fewer_updates(cfg: nc.Config, weights, u: int) -> dict:
 
 
 def write_bad(out: Path, fl: Flavour, cfg: nc.Config, weights) -> dict[str, set[str]]:
-    """BAD_FILES in bad/ (the docstring's list) from BAD_FLAVOUR's description and weights.  Returns each one's path
-    and the keys and tensors it differs from its good file in."""
+    """BAD_FILES in bad/ (the docstring's list, the mmproj aside) from BAD_FLAVOUR's description and weights.  Returns
+    each one's path and the keys and tensors it differs from its good file in."""
     _, trunk, sidecar = file_parts(cfg, weights)
     trunk_keys, sidecar_keys = (model_keys(BAD_FLAVOUR, fl, cfg, BAD_COLUMN, mtp) for mtp in (False, True))
     gdp = [b for b in range(cfg.n_layer) if not cfg.attention(b)]
@@ -461,6 +487,8 @@ def write_bad(out: Path, fl: Flavour, cfg: nc.Config, weights) -> dict[str, set[
     attention_only = replace(cfg, expert_ffn_length=cfg.expert_ffn_length[:-1] + (0,))
     mtp_block = nc.weight_shapes(attention_only, trunk=False, mtp_shortcut=fl.mtp_shortcut)
     no_ffn = [n for n in sidecar if n in mtp_block or not n.startswith(f"blk.{cfg.n_layer}.")]
+    tokens = list(dict((name, value) for name, _, value in trunk_keys)["tokenizer.ggml.tokens"])
+    tokens[px.IMG], tokens[px.IMG_BREAK] = tokens[px.IMG_BREAK], tokens[px.IMG]
     a = f"{nc.ARCH}."
     copies = {  # name: its keys, its weights, the tensors it holds, and what makes it differ from its good file
         f"{BAD_STEM}-mix.gguf": (trunk_keys, {**weights, mix: mixing}, trunk, {mix}),
@@ -476,6 +504,8 @@ def write_bad(out: Path, fl: Flavour, cfg: nc.Config, weights) -> dict[str, set[
         f"mtp-{BAD_STEM}-no-experts.gguf": (model_keys(BAD_FLAVOUR, fl, attention_only, BAD_COLUMN, True), weights,
                                             no_ffn, {a + "expert_feed_forward_length", *set(sidecar) - set(no_ffn)}),
         f"mtp-{BAD_STEM}-token-embd.gguf": (sidecar_keys, {**weights, embd: other_embd}, sidecar, {embd}),
+        f"{BAD_STEM}-image-ids.gguf": (with_key(trunk_keys, "tokenizer.ggml.tokens", tokens), weights, trunk,
+                                       {"tokenizer.ggml.tokens"}),
     }
     assert tuple(copies) == BAD_FILES, tuple(copies)
     (out / "bad").mkdir(exist_ok=True)
@@ -497,11 +527,14 @@ def differences(a: Path, b: Path) -> set[str]:
 
 
 def check_bad(out: Path, copies: dict[str, set[str]]):
-    """Each copy differs from its good file in what it is named for alone, and the reference's load refuses it."""
+    """Each copy differs from its good file in what it is named for alone, and the reference's load refuses it (but for
+    a tokenizer's, which the reference does not read)."""
     for name, differs in copies.items():
         sidecar = Path(name).name.startswith("mtp-")
         found = differences(out / f"{'mtp-' if sidecar else ''}{BAD_STEM}.gguf", out / name)
         assert found == differs, (name, sorted(found ^ differs))
+        if all(key.startswith("tokenizer.") for key in differs):
+            continue
         try:
             nc.load(out / f"{BAD_STEM}.gguf", mtp=out / name) if sidecar else nc.load(out / name)
         except ValueError:
@@ -536,10 +569,10 @@ class Engine(nc.NemoChonk):
         self.experts_in_blocks = any(name.endswith("_exps.weight") for name in self.in_blocks)
         self.drafting = False
 
-    def mtp_forward(self, state, tokens, hiddens, trace=None):
+    def mtp_forward(self, state, tokens, hiddens, trace=None, embeds=None):
         self.drafting = True
         try:
-            return super().mtp_forward(state, tokens, hiddens, trace)
+            return super().mtp_forward(state, tokens, hiddens, trace, embeds)
         finally:
             self.drafting = False
 
@@ -569,9 +602,9 @@ class CudaCopy(Engine):
         super().__init__(cfg, weights, column)
         self.chunked, self.long = chunked, False
 
-    def forward(self, tokens, state, trace=None):
+    def forward(self, tokens, state, trace=None, embeds=None):
         self.long = len(tokens) > ROUND_ROWS
-        return super().forward(tokens, state, trace)
+        return super().forward(tokens, state, trace, embeds)
 
     def _lin(self, x, name):
         # float32 inputs in every pass: the router and indexer.proj (FLYX_ACT_F32), and the head, which a pass runs on
@@ -636,6 +669,25 @@ class Nudged(CudaCopy):
     def _lin(self, x, name):
         y = super()._lin(x, name)
         return y * (1 + 1e-7 * self.rng.standard_normal(y.shape))
+
+
+class CudaDecoding(CudaCopy):
+    """The CUDA copy decoding a prompt: its tokens in passes of `rows`, chunked, then a token a round."""
+
+    def __init__(self, cfg: nc.Config, weights: dict, column: str, rows: int):
+        super().__init__(cfg, weights, column, chunked=True)
+        self.rows = rows
+
+    def forward(self, tokens, state, trace=None, embeds=None):
+        self.chunked = len(tokens) > 1
+        passes = []
+        for at in range(0, len(tokens), self.rows):
+            part = None
+            if embeds is not None:
+                inside = (embeds[0] >= at) & (embeds[0] < at + self.rows)
+                part = embeds[0][inside] - at, embeds[1][inside]
+            passes.append(super().forward(tokens[at:at + self.rows], state, trace, part))
+        return tuple(np.concatenate(rows) for rows in zip(*passes))
 
 
 # -- the goldens
@@ -720,10 +772,10 @@ def logit_entries(model, coarse, engines, rng):
     return entries
 
 
-def same_choices(copies, prompt, tokens, **penalty) -> bool:
-    """Every copy decodes prompt's tokens, each choice by MIN_MARGIN or more."""
+def same_choices(copies, prompt, tokens, **how) -> bool:
+    """Every copy decodes prompt's tokens (`how`: greedy's penalties or embeds), each choice by MIN_MARGIN or more."""
     for copy in copies:
-        chosen, margins = nc.greedy(copy, prompt, NEW_TOKENS, **penalty)
+        chosen, margins = nc.greedy(copy, prompt, len(tokens), **how)
         if chosen != tokens or min(margins) < MIN_MARGIN:
             return False
     return True
@@ -776,7 +828,65 @@ def case(model, coarse, engines, prompt, penalty_changes: bool):
             "mtp_oracle_n": [r["n"] for r in forced_rounds], "engine": engine}
 
 
-def golden(flavour: str, cfg: nc.Config, model, files) -> dict:
+def write_image(out: Path) -> np.ndarray:
+    """IMAGE_FILE, as a PPM; returns its pixels [h, w, 3]."""
+    side = IMAGE_TILES * TOWER.tile
+    rgb = np.random.default_rng(56).integers(0, 256, (side, side, 3), dtype=np.uint8)
+    (out / IMAGE_FILE).write_bytes(f"P6\n{side} {side}\n255\n".encode() + rgb.tobytes())
+    return rgb
+
+
+def write_tower(out: Path, flavour: str, weights, rgb) -> dict:
+    """The flavour's mmproj, and what the image `rgb` is through it: the golden's "image" but for its prompt."""
+    w = px.weights(TOWER, np.random.default_rng(FLAVOURS[flavour].seed + 200))
+    name, img_break = f"mmproj-nemochonk-{flavour}.gguf", weights["token_embd.weight"][px.IMG_BREAK]
+    px.write_mmproj(out / name, TOWER, w, img_break)
+    if flavour == BAD_FLAVOUR:
+        px.write_mmproj(out / "bad" / BAD_PROJECTOR, TOWER, w, img_break, projector="another")
+        found = differences(out / name, out / "bad" / BAD_PROJECTOR)
+        assert found == {"clip.projector_type"}, sorted(found)
+    tokens, offsets = px.tokens_of(IMAGE_TILES, IMAGE_TILES)
+    embeds = px.transformers_tower(TOWER, w)(px.normalized(rgb))
+    assert embeds.shape == (len(offsets), EMBD) and embeds.dtype == np.float64
+    return {"mmproj": name, "file": IMAGE_FILE, "at": IMAGE_AT, "image_tokens": tokens, "embed_offsets": offsets,
+            "embeds64": embeds.tolist()}
+
+
+def image_case(cfg, model, coarse, engines, image, rng) -> dict:
+    """The golden's "image": write_tower's `image` in the first drawn prompt that keeps the docstring's rule.  The
+    image's rows are decoded as float32, as an engine takes them: that rounding alone can step an 8-bit input."""
+    rows = IMAGE_AT + np.array(image["embed_offsets"])
+    embeds = np.array(image["embeds64"]).astype(np.float32).astype(np.float64)
+    in_columns = embeds.reshape(IMAGE_TILES, IMAGE_TILES, EMBD).swapaxes(0, 1).reshape(embeds.shape)
+    copies = [coarse, *engines.values(),
+              *(CudaDecoding(cfg, model.w, column, n) for column in engines for n in IMAGE_PASS_ROWS)]
+    tries, given = 0, {"embeds": (rows, embeds)}
+    while True:
+        tries += 1
+        assert tries <= 400, "no prompt for the image case"
+        text = [int(t) for t in rng.integers(FIRST_TEXT, VOCAB, IMAGE_PROMPT - 1 - len(image["image_tokens"]))]
+        prompt = [BOS] + text[:IMAGE_AT - 1] + image["image_tokens"] + text[IMAGE_AT - 1:]
+        plain, margins = nc.greedy(model, prompt, IMAGE_NEW, **given)
+        if min(margins) < MIN_MARGIN:
+            continue
+        without, text_margins = nc.greedy(model, prompt, WITHOUT_NEW)
+        if min(text_margins) < MIN_MARGIN or without[0] == plain[0] or \
+                nc.greedy(model, prompt, IMAGE_NEW, embeds=(rows, in_columns))[0] == plain:
+            continue
+        if same_choices(copies, prompt, plain, **given) and same_choices(copies, prompt, without):
+            break
+    engine = {}
+    for column, copy in engines.items():
+        spec, rounds = nc.greedy_spec_mtp(copy, prompt, IMAGE_NEW, width=MTP_WIDTH, **given)
+        assert spec == plain, (column, spec, plain)
+        engine[column] = {"min_margin": min(nc.greedy(copy, prompt, IMAGE_NEW, **given)[1]),
+                          "mtp_rounds": mtp_rounds(rounds)}
+    print(f"the image case in {tries} prompts; the RMS of its rows {math.sqrt(np.mean(embeds ** 2)):.2f}")
+    return {**image, "prompt": prompt, "tokens": plain, "min_margin": min(margins), "without": without,
+            "engine": engine}
+
+
+def golden(flavour: str, cfg: nc.Config, model, files, image) -> dict:
     coarse = nc.NemoChonk(cfg, model.w, coarse=True)
     engines = {column: Engine(cfg, model.w, column) for column in files}
     rng = np.random.default_rng(FLAVOURS[flavour].seed + 100)
@@ -798,7 +908,8 @@ def golden(flavour: str, cfg: nc.Config, model, files) -> dict:
             "logits": logit_entries(model, coarse, engines, rng),
             "alone": alone(cfg, model.w, files),
             "long_passes": long_passes(cfg, model.w, files, rng),
-            "cases": cases}
+            "cases": cases,
+            "image": image_case(cfg, model, coarse, engines, image, rng)}
 
 
 def check_files(out: Path, files, cfg: nc.Config, weights):
@@ -812,10 +923,11 @@ def check_files(out: Path, files, cfg: nc.Config, weights):
 
 
 def made_from() -> str:
-    """What the files are made from (their stamp): this script, the reference, fixture_common.py (byte_tokens) and
-    the packages' versions."""
-    return inputs_digest(Path(__file__), ("gguf", "numpy"),
+    """What the files are made from (their stamp): this script, the reference, the towers' pixtral_mmproj.py,
+    fixture_common.py (byte_tokens) and the packages' versions."""
+    return inputs_digest(Path(__file__), ("gguf", "numpy", "torch", "transformers"),
                          files=(ROOT / "python" / "reference" / "flyx_ref" / "nemochonk.py",
+                                ROOT / "tests" / "e2e" / "pixtral_mmproj.py",
                                 ROOT / "tests" / "core" / "modelfile" / "fixture_common.py"))
 
 
@@ -826,10 +938,12 @@ def main(out: Path):
     made = [out / f"golden_nemochonk_{f}.json" for f in FLAVOURS]
     made += [out / f"{prefix}nemochonk-{f}-{c}.gguf" for f in FLAVOURS for c in ("F32", "BF16", "MXFP4")
              for prefix in ("", "mtp-") if prefix == "" or c != "F32"]
-    made += [out / "bad" / name for name in BAD_FILES]
+    made += [out / f"mmproj-nemochonk-{f}.gguf" for f in FLAVOURS] + [out / IMAGE_FILE]
+    made += [out / "bad" / name for name in (*BAD_FILES, BAD_PROJECTOR)]
     if stamp.exists() and stamp.read_text() == digest and all(m.exists() for m in made):
         return
     stamp.unlink(missing_ok=True)
+    rgb = write_image(out)
     for flavour, fl in FLAVOURS.items():
         cfg = config(fl)
         weights = draw_weights(cfg, fl)
@@ -837,11 +951,12 @@ def main(out: Path):
         check_files(out, files, cfg, weights)
         if flavour == BAD_FLAVOUR:
             check_bad(out, write_bad(out, fl, cfg, weights))
+        image = write_tower(out, flavour, weights, rgb)
         model = nc.NemoChonk(cfg, weights)
         report = nc.self_test(model, list(range(FIRST_TEXT, FIRST_TEXT + TOP_K + 5)), splits=(TOP_K, TOP_K + 1))
         assert all(v < 1e-11 for v in report.values()), report
         with open(out / f"golden_nemochonk_{flavour}.json", "w", encoding="utf-8") as f:
-            json.dump(golden(flavour, cfg, model, files), f, separators=(",", ":"))
+            json.dump(golden(flavour, cfg, model, files, image), f, separators=(",", ":"))
     stamp.write_text(digest)
 
 

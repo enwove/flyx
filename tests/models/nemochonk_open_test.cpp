@@ -13,7 +13,10 @@
 //   - the refusals of design 6.3 and 6.7 on the fixture's bad/ copies, each naming what it refuses; the sidecar whose
 //     token_embd differs loads, saying the MTP drafts with the model's; drafters the model has no weights for, and
 //     MXFP4 experts given inputs other than 8-bit ones (--activations bf16, mxfp8, mxfp8/q8, exact), refused;
-//     --activations exact on the F32 file set, whose experts are not in GGML blocks, opens.
+//     --activations exact on the F32 file set, whose experts are not in GGML blocks, opens;
+//   - its Pixtral mmproj (design 6.8): claimed on every file set, the text model and its MTP beside it as without it,
+//     the images written with the tokenizer's [IMG], [IMG_BREAK] and [IMG_END]; unread with --no-vision; refused where
+//     the tokenizer has other ids for them, beside another projector, and where it is another tower's.
 //
 //   nemochonk_open_test <nemochonk assets dir>
 #include <cstdio>
@@ -23,10 +26,12 @@
 #include <source_location>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
+#include "models/model.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
@@ -63,11 +68,13 @@ struct Opened {
 };
 
 Opened open(const std::string& path, const std::vector<std::string>& sidecars = {},
-            const interfaces::ModelOptions& o = {}) {
+            const interfaces::ModelOptions& o = {}, const std::vector<std::string>& projectors = {}) {
   Opened r;
   if (!r.file->open(path, &r.error)) return r;
   for (const std::string& s : sidecars)
     if (!r.file->add(s, &r.error, {}, ModelFile::CompanionRole::Drafter)) return r;
+  for (const std::string& s : projectors)
+    if (!r.file->add(s, &r.error, {}, ModelFile::CompanionRole::Projector)) return r;
   r.model = interfaces::open_model(*r.file, o, &r.error);
   return r;
 }
@@ -206,25 +213,35 @@ void check_blocks(const Flavour& f, const std::string& set, const interfaces::Mo
         what + "the MTP drafts with the trunk's embedding and head");
 }
 
+// The files of every set of a flavour's golden file: the model's, then its sidecars'.
+std::vector<std::pair<std::string, std::vector<std::string>>> file_sets(const std::string& dir, const Flavour& f) {
+  const auto golden = nlohmann::json::parse(std::ifstream(dir + "/golden_nemochonk_" + f.name + ".json"));
+  std::vector<std::pair<std::string, std::vector<std::string>>> sets;
+  for (const auto& [set, names] : golden.at("files").items()) {
+    std::vector<std::string> paths;
+    for (const auto& name : names) paths.push_back(dir + "/" + name.get<std::string>());
+    sets.emplace_back(set, std::move(paths));
+  }
+  return sets;
+}
+
 // Every file set of a flavour, as the golden file lists them, opens as the same model.
 void test_flavour(const std::string& dir, const Flavour& f) {
-  const auto golden = nlohmann::json::parse(std::ifstream(dir + "/golden_nemochonk_" + f.name + ".json"));
-  for (const auto& [set, names] : golden.at("files").items()) {
-    std::vector<std::string> sidecars;
-    for (size_t i = 1; i < names.size(); ++i) sidecars.push_back(dir + "/" + names[i].get<std::string>());
-    const Opened o = open(dir + "/" + names[0].get<std::string>(), sidecars);
+  for (const auto& [set, paths] : file_sets(dir, f)) {
+    const std::vector<std::string> sidecars(paths.begin() + 1, paths.end());
+    const Opened o = open(paths[0], sidecars);
     if (!expect(o.model != nullptr, std::string(f.name) + " " + set + " opens: " + o.error)) continue;
     check_blocks(f, set, *o.model);
     check(o.model->load_note() == nullptr,
           std::string(f.name) + " " + set + ": no note (its sidecar's tables are the model's)");
     // Without its sidecar the BF16 and MXFP4 models decode plainly; the MTP asked for is refused.
     if (sidecars.empty()) continue;
-    const Opened alone = open(dir + "/" + names[0].get<std::string>());
+    const Opened alone = open(paths[0]);
     check(alone.model && std::string(alone.model->drafter()) == "none" && the_mtp(*alone.model) == nullptr,
           std::string(f.name) + " " + set + " without its sidecar: no drafter");
     interfaces::ModelOptions mtp;
     mtp.drafter = "mtp";
-    const Opened asked = open(dir + "/" + names[0].get<std::string>(), {}, mtp);
+    const Opened asked = open(paths[0], {}, mtp);
     check(!asked.model && contains(asked.error, "no MTP layer"),
           std::string(f.name) + " " + set + " without its sidecar, --drafter mtp: " + asked.error);
   }
@@ -294,6 +311,41 @@ void test_refusals(const std::string& dir) {
   check(f32.model != nullptr, "--activations exact on the F32 file set (float32 experts): " + f32.error);
 }
 
+// The mmproj beside the model (6.8).
+void test_projector(const std::string& dir) {
+  interfaces::ModelOptions unread;
+  unread.vision = false;
+  for (const Flavour& f : kFlavours) {
+    const std::string mmproj = dir + "/mmproj-nemochonk-" + f.name + ".gguf";
+    for (const auto& [set, paths] : file_sets(dir, f)) {
+      const std::string what = std::string(f.name) + " " + set + " with its mmproj";
+      const std::vector<std::string> sidecars(paths.begin() + 1, paths.end());
+      const Opened o = open(paths[0], sidecars, {}, {mmproj});
+      if (!expect(o.model != nullptr, what + " opens: " + o.error)) continue;
+      check_blocks(f, set, *o.model);
+      const interfaces::VisionAdapter* v = o.model->vision();
+      check(v && std::string(v->name()) == "pixtral" && v->out_hidden() == 256 &&
+                v->placeholder_token() == models::find_added_token(*o.file, "[IMG]"),
+            what + ": a Pixtral tower of the model's width, its rows on [IMG]");
+      check(!o.model->vision_program().empty() && o.model->model_tree() != nullptr, what + ": its program, and a tree");
+      const Opened without = open(paths[0], sidecars, unread, {mmproj});
+      check(without.model && !without.model->vision() && without.model->vision_program().empty() &&
+                without.model->desc().n_blocks == open(paths[0], sidecars).model->desc().n_blocks,
+            what + ", --no-vision: the text model alone " + without.error);
+    }
+  }
+  const std::string model = dir + "/nemochonk-nano-MXFP4.gguf", mmproj = dir + "/mmproj-nemochonk-nano.gguf";
+  const std::string swapped = dir + "/bad/nemochonk-nano-MXFP4-image-ids.gguf";
+  refused("two projectors", open(model, {}, {}, {mmproj, dir + "/mmproj-nemochonk-flash.gguf"}),
+          "nemochonk: companion file 2: a second vision projector");
+  refused("another tower's projector", open(model, {}, {}, {dir + "/bad/mmproj-nemochonk-nano-projector.gguf"}),
+          "nemochonk: companion file 1: not a drafter or vision projector it takes");
+  refused("a tokenizer with other image tokens", open(swapped, {}, {}, {mmproj}),
+          "nemochonk: a vision projector writes images with [IMG] as token 10; the model's tokenizer has it as 12");
+  check(open(swapped).model && open(swapped, {}, unread, {mmproj}).model,
+        "a tokenizer with other image tokens, no projector read: opens");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -304,6 +356,7 @@ int main(int argc, char** argv) {
   try {
     for (const Flavour& f : kFlavours) test_flavour(argv[1], f);
     test_refusals(argv[1]);
+    test_projector(argv[1]);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;

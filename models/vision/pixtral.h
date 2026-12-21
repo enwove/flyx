@@ -1,27 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Mistral 3's Pixtral vision tower (NemoChonk, Mistral 5's) as llama.cpp's mmproj GGUF files hold it
 // (clip.projector_type "pixtral"): its description and program (docs/models.md) and the adapter that feeds it
-// as mistral_common does (models/vision/mistral_image.h).  The text model whose checkpoints come with this tower
-// (NemoChonk's) claims the mmproj among its companions in its open(), as Inkling-2 claims its projector:
-//
-//   std::vector<int> unclaimed;
-//   drafters_reg_.scan(file, target, nullptr, &unclaimed);  // its drafters' files first
-//   int projector = -1;
-//   for (int i : unclaimed) {
-//     if (is_lora_companion(file, i)) continue;  // find_lora's
-//     if (!vision::is_pixtral_mmproj(file.header().at("companions").at(size_t(i))))
-//       return *err = "companion file " + std::to_string(i + 1) + ": not a drafter or vision projector it takes", false;
-//     if (projector >= 0) return *err = "a second vision projector", false;
-//     projector = i;
-//   }
-//   ...  // its own blocks, after tables_.set_activations
-//   if (o.vision && projector >= 0) {  // ModelOptions::vision: --no-vision leaves a given projector unread
-//     auto v = vision::build_pixtral_vision(file, tables_, projector, {hidden, vocab});  // throws with the reason
-//     set_vision(std::move(v.adapter), std::move(v.program));
-//   }
-//   finish(hidden, vocab);
-//
-// with its entry in models/model.cpp's kArchitectures marked vision, so a Hub repository's mmproj is fetched beside it.
+// as mistral_common does (models/vision/mistral_image.h).  The text model whose checkpoints come with this tower,
+// NemoChonk, claims the mmproj among its companions in its build (models/nemochonk/nemochonk.cpp): is_pixtral_mmproj
+// tells it from another file, build_pixtral_vision builds it after the text model's own blocks, and set_vision gives
+// it to the engine.
 // [IMG_BREAK] and [IMG_END] are prompt tokens the text model embeds itself (its own token_embd rows; the mmproj's
 // v.token_embd.img_break, a copy of the row, is not read); only the [IMG] tokens take the tower's embeddings, at the
 // prepared image's embed_offsets.  Positions stay the text model's 1D ones.

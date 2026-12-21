@@ -31,7 +31,11 @@
 //   test_fusion    CUDA, gate 2: the generic regions (fusion=0) give the fused regions' logits bit for bit, in prompt
 //                  passes and in plain rounds, and so their tokens; and the MTP's rounds, their drafts' margins too;
 //   test_offload   CUDA's expert placements (C25);
-//   test_vision    the image case (C26);
+//   test_vision    the image case, the flavour's mmproj beside each file set: the tower's rows transformers'; the
+//                  tokens of a prompt that holds the image, in one pass and in passes of 16 that part inside it, the
+//                  golden's, plain and with the MTP (on cpu_ref its rounds from the golden's own rows the set's
+//                  engine copy's), and the MTP's sampled ones plain decoding's; a prompt that spells [IMG] with no
+//                  image takes none of its rows;
 //   test_refusals  --lora and --drafter dflash2 through Engine; binary16 K/V by default.
 // The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).
 //
@@ -56,8 +60,10 @@
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/exec/plans.h"
+#include "core/exec/request.h"
 #include "core/os/os.h"
 #include "core/session/session.h"
+#include "core/vision/image.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 #include "tests/common/decode_home.h"
@@ -78,6 +84,7 @@ struct FileSet {
   std::string flavour, name;  // "nano", "F32"
   std::string model;
   std::vector<std::string> sidecars;  // its mtp-*.gguf (none: the MTP is in the model file)
+  std::string mmproj, image;          // the flavour's vision tower, and the image case's image
   std::shared_ptr<const Json> golden;
   std::string label() const { return flavour + " " + name; }
 };
@@ -90,7 +97,10 @@ std::vector<FileSet> file_sets(const std::string& dir) {
     require(bool(f), "cannot open " + path);
     auto golden = std::make_shared<const Json>(Json::parse(f));
     for (const auto& [name, files] : golden->at("files").items()) {
-      FileSet s{flavour, name, dir + "/" + files.at(0).get<std::string>(), {}, golden};
+      const Json& image = golden->at("image");
+      FileSet s{flavour, name, dir + "/" + files.at(0).get<std::string>(), {},
+                dir + "/" + image.at("mmproj").get<std::string>(), dir + "/" + image.at("file").get<std::string>(),
+                golden};
       for (size_t i = 1; i < files.size(); ++i) s.sidecars.push_back(dir + "/" + files.at(i).get<std::string>());
       sets.push_back(std::move(s));
     }
@@ -102,6 +112,9 @@ std::vector<FileSet> file_sets(const std::string& dir) {
 // float drafter's by default, rounded to 4 or 8 bits (kMtpRounded: other drafts, the same tokens); given drafts
 // (lookup's plans), without a drafter and beside the MTP.
 enum class Mode { kPlain, kMtp, kMtpRounded, kGiven, kGivenMtp };
+
+// Whether the image case runs with the MTP on `backend`.
+bool runs_mtp(const std::string& backend) { return backend == "cpu_ref"; }
 
 EngineOptions options(const FileSet& set, const std::string& backend, bool fused, Mode mode) {
   EngineOptions o;
@@ -136,18 +149,8 @@ struct Out {
   GenerateResult result;
 };
 
-// n tokens after `prompt` on session s (greedy unless `sp` samples), past any end of sequence; `trace`: the
-// prefill's result, then each round's.
-Out gen(Session& s, const std::vector<int32_t>& prompt, int n, const SamplingParams& sp = {},
-        std::vector<flyx_round_result>* trace = nullptr, const std::vector<std::string>& stop = {},
-        const std::vector<int32_t>& checkpoints = {}) {
-  GenerateRequest rq;
-  rq.prompt = prompt;
-  rq.max_new_tokens = n;
-  rq.ignore_eos = true;
-  rq.sampling = sp;
-  rq.stop = stop;
-  rq.checkpoints = checkpoints;
+// What request `rq` gives on session s; `trace`: the prefill's result, then each round's.
+Out run(Session& s, const GenerateRequest& rq, std::vector<flyx_round_result>* trace = nullptr) {
   Out o;
   std::string err;
   s.trace = trace;
@@ -162,6 +165,20 @@ Out gen(Session& s, const std::vector<int32_t>& prompt, int n, const SamplingPar
   s.trace = nullptr;
   check(rc == 0, "generate: " + err);
   return o;
+}
+
+// n tokens after `prompt` on session s (greedy unless `sp` samples), past any end of sequence.
+Out gen(Session& s, const std::vector<int32_t>& prompt, int n, const SamplingParams& sp = {},
+        std::vector<flyx_round_result>* trace = nullptr, const std::vector<std::string>& stop = {},
+        const std::vector<int32_t>& checkpoints = {}) {
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.max_new_tokens = n;
+  rq.ignore_eos = true;
+  rq.sampling = sp;
+  rq.stop = stop;
+  rq.checkpoints = checkpoints;
+  return run(s, rq, trace);
 }
 
 void init(Session& s) {
@@ -473,18 +490,56 @@ void test_alone(const FileSet& set, bool fused) {
 
 // ---- greedy decoding
 
+// Positions of a prompt whose embeddings are given (an image's), and those embeddings, a row each.
+struct Embeds {
+  std::vector<int32_t> at;
+  std::vector<float> rows;
+};
+
+// Every row's logits of `sequence`, whose first positions are a prompt's with `given`, on cpu_ref: a pass there keeps
+// each of its rows', and passes of any length give the rounds' bits (test_logits).
+std::vector<float> given_rows(Engine* cpu, const std::vector<int32_t>& sequence, const Embeds& given) {
+  const auto* api = cpu->api();
+  const size_t V = size_t(cpu->model().desc().vocab), D = size_t(cpu->model().desc().hidden);
+  const int T = int(sequence.size()), most = cpu->options().prefill_chunk;
+  Session s(cpu);
+  init(s);
+  flyx_gen_params g{};
+  g.top_p = 1;
+  std::vector<float> logits(sequence.size() * V);
+  size_t next = 0;  // of the given rows, the first past the passes before
+  for (int i = 0; i < T; i += most) {
+    flyx_prefill_input in{};
+    in.tokens = sequence.data() + i;
+    in.n = std::min(most, T - i);
+    std::vector<int32_t> rows;
+    const size_t first = next;
+    for (; next < given.at.size() && given.at[next] < i + in.n; ++next) rows.push_back(given.at[next] - i);
+    in.embeds = given.rows.data() + first * D;
+    in.embed_rows = rows.data();
+    in.n_embeds = int32_t(rows.size());
+    require(api->prefill_ex(cpu->prefill_plan(), s.seq(), &in, &g) == 0, api->last_error());
+    flyx_round_result r{};
+    require(api->read(s.seq(), &r) == 0, api->last_error());
+    for (int j = 0; j < in.n; ++j)
+      require(api->logits(s.seq(), j, logits.data() + size_t(i + j) * V) == 0, api->last_error());
+  }
+  return logits;
+}
+
 // `got` against the case's tokens `want`.  With `cpu` (cpu_ref on a set that steps()), tokens that part from them are
-// right where cpu_ref, given the prompt and the tokens got before it, puts each token got no further than `near` below
-// its best one.
+// right where cpu_ref, given the prompt (its image's embeddings `given`) and the tokens got before it, puts each token
+// got no further than `near` below its best one.
 void check_greedy(Engine* cpu, double near, const std::vector<int32_t>& prompt, const SamplingParams& sp,
-                  const std::vector<int32_t>& got, const std::vector<int32_t>& want, const std::string& what) {
+                  const std::vector<int32_t>& got, const std::vector<int32_t>& want, const std::string& what,
+                  const Embeds& given = {}) {
   if (!cpu || got.size() != want.size() || got == want) {
     check(flyx::test::same_tokens(got, want), what);
     return;
   }
   auto sequence = prompt;
   sequence.insert(sequence.end(), got.begin(), got.end() - 1);
-  const std::vector<float> rows = round_rows(cpu, sequence);
+  const std::vector<float> rows = given.at.empty() ? round_rows(cpu, sequence) : given_rows(cpu, sequence, given);
   const size_t V = rows.size() / sequence.size();
   double furthest = 0;
   for (size_t i = 0; i < got.size(); ++i) {
@@ -1029,14 +1084,147 @@ void test_fusion(const FileSet& set) {
   }
 }
 
-// ---- C25, C26
+// ---- C25
 
 // Gate 4 across residency: the tokens and one chunking's logits bit-equal with the experts resident, mapped
 // (expert_path=mapped) and in paged groups (C25, CUDA).
 void test_offload(const std::vector<FileSet>&, const std::string&, bool) {}
 
-// The image case with and without the MTP, its prompt whole and split inside the image (C26).
-void test_vision(const std::vector<FileSet>&, const std::string&, bool) {}
+// ---- the image case
+
+// The image case's request on `e`: its prompt with the image encoded by e's tower, as a chat's is prepared (its span,
+// its rows on the [IMG] tokens).  The tower's tokens and rows are the golden's.
+GenerateRequest image_request(const FileSet& set, Engine* e, const std::string& what) {
+  const Json& c = set.golden->at("image");
+  interfaces::ImageInput img;
+  std::shared_ptr<const vision::CachedVision> cv;
+  std::string err;
+  require(vision::load_image_file(set.image, &img, &err), err);
+  require(e->has_vision(), what + ": no vision tower");
+  require(e->encode_image(img, e->image_token_budget(img.detail, 1), &cv, &err), what + ": the image: " + err);
+  const auto want = c.at("embeds64").get<std::vector<std::vector<double>>>();
+  const size_t D = size_t(e->model().desc().hidden);
+  require(cv->tokens == ints(c.at("image_tokens")) && cv->embed_offsets == ints(c.at("embed_offsets")) &&
+              cv->n_embeds == int(want.size()) && cv->embeds.size() == want.size() * D,
+          what + ": the image's tokens and the offsets of its rows");
+  double off = 0, all = 0;
+  for (size_t i = 0; i < want.size(); ++i)
+    for (size_t j = 0; j < D; ++j) {
+      off += (cv->embeds[i * D + j] - want[i][j]) * (cv->embeds[i * D + j] - want[i][j]);
+      all += want[i][j] * want[i][j];
+    }
+  std::printf("%s: the tower's rows %.2g from transformers' (RMS relative)\n", what.c_str(), std::sqrt(off / all));
+  // pixtral_oracle.py's bound for the float32 rows, which 16 patches take on CUDA too
+  check(std::sqrt(off / all) < 1e-5, what + ": the tower's rows are transformers'");
+
+  GenerateRequest rq;
+  rq.prompt = ints(c.at("prompt"));
+  rq.max_new_tokens = int(c.at("tokens").size());
+  rq.ignore_eos = true;
+  interfaces::MediaSpan span;
+  span.token_pos = c.at("at").get<int>();
+  span.n_tokens = int32_t(cv->tokens.size());
+  span.sha256 = img.sha256;
+  std::copy_n(cv->grid_thw.begin(), 3, span.grid_thw);
+  span.n_embeds = cv->n_embeds;
+  span.embed_offsets = cv->embed_offsets;
+  rq.media_spans = {span};
+  rq.prompt_embeds = cv->embeds;
+  for (int32_t offset : cv->embed_offsets) rq.prompt_embed_rows.push_back(span.token_pos + offset);
+  return rq;
+}
+
+// A text that spells [IMG] where no image is: read as the token where a caller writes a raw prompt, as plain bytes in a
+// chat message's text, and never given a row of the tower's.
+void image_spelled(const FileSet& set, Engine* e, const std::string& what) {
+  Request text;
+  text.chat = false;
+  text.text = "a[IMG]b";
+  RenderedChat rendered;
+  PreparedRequest prepared;
+  std::string err;
+  Session s(e);
+  init(s);
+  require(render_request(e->chat(), e->tokenizer(), text, &rendered, &err) &&
+              prepare_request(*e, s, text, rendered, &prepared, &err),
+          what + ": a raw prompt that spells [IMG]: " + err);
+  const int32_t img = e->model().vision()->placeholder_token();
+  const auto& p = prepared.gen;
+  check(std::count(p.prompt.begin(), p.prompt.end(), img) == 1 && p.media_spans.empty() && p.prompt_embeds.empty() &&
+            p.prompt_embed_rows.empty(),
+        what + ": a raw prompt that spells [IMG] has the token, and no image's rows");
+  const std::vector<TextSpan> none;  // no span of a chat message's text is read for control tokens
+  const auto user = e->tokenizer().encode(text.text, &none);
+  check(!user.empty() && std::count(user.begin(), user.end(), img) == 0 && e->tokenizer().decode(user) == text.text,
+        what + ": [IMG] in a message's text stays text");
+}
+
+// The image case, its prompt in one pass and in two that part inside the image, plain and with the MTP (where it runs:
+// runs_mtp).
+void test_vision(const std::vector<FileSet>& sets, const std::string& backend, bool fused) {
+  for (const FileSet& set : sets) {
+    const Json& c = set.golden->at("image");
+    const auto prompt = ints(c.at("prompt")), want = ints(c.at("tokens")), without = ints(c.at("without"));
+    const int at = c.at("at").get<int>(), end = at + int(c.at("image_tokens").size()), T = int(prompt.size());
+    const auto cpu =
+        backend == "cuda" && steps(set) ? load(set, options(set, "cpu_ref", true, Mode::kPlain)) : nullptr;
+    const double near = 2 * typical_move(set);
+    for (const int chunk : {64, 16}) {
+      const std::string what = set.label() + " image, passes of " + std::to_string(chunk);
+      std::vector<int32_t> sampled;  // plain decoding's
+      for (const Mode mode : {Mode::kPlain, Mode::kMtp}) {
+        if (mode == Mode::kMtp && !runs_mtp(backend)) continue;
+        const std::string how = what + (mode == Mode::kMtp ? ", the MTP" : "");
+        EngineOptions o = options(set, backend, fused, mode);
+        o.prefill_chunk = chunk;
+        o.mmproj_file = set.mmproj;
+        o.vision_quant = "exact";  // the file's weights, as the golden's tower has them
+        auto e = load(set, o);
+        GenerateRequest rq = image_request(set, e.get(), how);
+        const Embeds given{rq.prompt_embed_rows, rq.prompt_embeds};
+        std::vector<int> ends;  // the prompt's tokens done before its first pass and after each
+        rq.on_prefill = [&](int done, int) {
+          if (ends.empty() || ends.back() != done) ends.push_back(done);
+        };
+        Session s(e.get());
+        init(s);
+        const Out greedy = run(s, rq);
+        const bool split = std::any_of(ends.begin(), ends.end(), [&](int i) { return at < i && i < end; });
+        check(ends.back() == T && split == (chunk < T), how + ": the prompt parted inside the image where it should");
+        check_greedy(cpu.get(), near, prompt, {}, greedy.tokens, want, how + ": greedy tokens", given);
+        rq.on_prefill = nullptr;
+        if (mode == Mode::kMtp && backend == "cpu_ref") {
+          // From the very rows the copy decoded: the tower's differ from them by float32's rounding, which can step an
+          // 8-bit input of the MXFP4 set and so a draft (a token's lead is MIN_MARGIN, a draft's may be anything).
+          GenerateRequest golden = rq;
+          golden.prompt_embeds.clear();
+          for (const auto& row : c.at("embeds64").get<std::vector<std::vector<double>>>())
+            for (const double x : row) golden.prompt_embeds.push_back(float(x));
+          std::vector<flyx_round_result> trace;
+          Session g(e.get());
+          init(g);
+          check(flyx::test::same_tokens(run(g, golden, &trace).tokens, want), how + ": the golden's rows, tokens");
+          RoundTally t;
+          compare_rounds(trace, c.at("engine").at(set.name).at("mtp_rounds"), true, std::numeric_limits<int>::max(),
+                         &t);
+          check(t.differs.empty() && t.rounds > 0, how + ": its rounds the engine copy's (" + t.differs + ")");
+        }
+        rq.sampling.temperature = 0.8f;
+        rq.sampling.top_p = 0.95f;
+        rq.sampling.seed = 11;
+        Session other(e.get());
+        init(other);
+        const auto tokens = run(other, rq).tokens;
+        if (mode == Mode::kPlain) sampled = tokens;
+        else check(flyx::test::same_tokens(tokens, sampled), how + ": sampled, the tokens plain decoding's");
+        // The same tokens with no image: the model's own rows of [IMG].
+        check_greedy(cpu.get(), near, prompt, {}, fresh(e.get(), prompt, int(without.size())).tokens, without,
+                     how + ": the prompt spelled without its image, greedy tokens");
+        if (mode == Mode::kPlain) image_spelled(set, e.get(), how);
+      }
+    }
+  }
+}
 
 // ---- refusals
 

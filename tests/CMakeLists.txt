@@ -34,7 +34,7 @@
 #                        their composition written out (latent_moe_test.cpp, built with the backend's source)
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
 #                        models and their golden outputs), and a real model vs transformers; Mistral 3's Pixtral
-#                        tower on the backends and vs transformers (pixtral_oracle.py writes its mmproj)
+#                        tower on the backends and vs transformers (pixtral_mmproj.py writes its mmproj)
 #   apps/flyx-server/    the stored responses and the HTTP API (run against a live server)
 #   apps/flyx-cli/       the command line's file paths and flags, flyx bench on a prompt set (the tiny model),
 #                        flyx monitor's frame (a stand-in server)
@@ -377,11 +377,13 @@ set_tests_properties(make_qwen4exp PROPERTIES FIXTURES_SETUP qwen4exp_models LAB
 add_test(NAME qwen4exp_cpu_ref COMMAND qwen4exp_e2e_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
 # The tiny NemoChonk (Mistral 5) flavours in llama.cpp's GGUF layout (F32 with the MTP layer inside, BF16 and
-# ggml-org's MXFP4 with an mtp-*.gguf beside) and their goldens from the float64 reference.
+# ggml-org's MXFP4 with an mtp-*.gguf beside, a Pixtral mmproj each) and their goldens from the float64 reference (the
+# image's rows from transformers).
 set(nemochonk_assets ${CMAKE_BINARY_DIR}/nemochonk)
 add_test(NAME make_nemochonk
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_nemochonk.py ${nemochonk_assets})
-set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS tiny)
+# TIMEOUT: minutes of numpy on every core, half an hour on a busy machine.
+set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS tiny TIMEOUT 3600)
 # NemoChonk end to end (design 10.4): both flavours on every file set of the fixture against the float64 goldens; the
 # reference backend here, CUDA's cases as their arguments say.
 flyx_add_unit_test(nemochonk_e2e_test e2e/nemochonk_test.cpp)

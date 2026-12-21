@@ -520,13 +520,21 @@ class NemoChonk:
 
     # -- the model
 
-    def forward(self, tokens, state: State, trace: Trace | None = None):
-        """Runs tokens after what state holds; returns their logits [T, vocab] and hidden [T, n_embd] (the head's
-        input, after output_norm: what the MTP reads)."""
+    def _embed(self, tokens, embeds):
+        """Each token's row of token_embd; `embeds` (rows, values), an image's: tokens[rows[i]] is values[i] instead."""
+        x = self.w["token_embd.weight"][tokens]
+        if embeds is not None:
+            rows, values = embeds
+            x[np.asarray(rows, dtype=np.int64)] = values
+        return x
+
+    def forward(self, tokens, state: State, trace: Trace | None = None, embeds=None):
+        """Runs tokens after what state holds, those `embeds` (_embed) names from its rows; returns their logits
+        [T, vocab] and hidden [T, n_embd] (the head's input, after output_norm: what the MTP reads)."""
         cfg = self.cfg
         tokens = np.asarray(tokens, dtype=np.int64).reshape(-1)
         first = state.n
-        streams = np.repeat(self.w["token_embd.weight"][tokens][:, None, :], cfg.n_stream, axis=1)
+        streams = np.repeat(self._embed(tokens, embeds)[:, None, :], cfg.n_stream, axis=1)
         for b in range(cfg.n_layer):
             p = f"blk.{b}."
             x = self._read(streams, p + "hc_attn_read.weight", p + "attn_norm.weight")
@@ -547,17 +555,18 @@ class NemoChonk:
         """Every position's logits of a sequence from its start."""
         return self.forward(tokens, self.new_state())[0]
 
-    def mtp_forward(self, state: State, tokens, hiddens, trace: Trace | None = None):
+    def mtp_forward(self, state: State, tokens, hiddens, trace: Trace | None = None, embeds=None):
         """MTP entries after what state holds, entry r from (tokens[r], hiddens[r]): the context pass's (h_j,
-        t_{j+1}) and a draft step's (token, h) alike.  Returns their logits [T, vocab] and outputs g [T, n_embd]
-        (after shared_head_norm: what the next draft step reads)."""
+        t_{j+1}) and a draft step's (token, h) alike; a token `embeds` (_embed) names is embedded as forward embeds it.
+        Returns their logits [T, vocab] and outputs g [T, n_embd] (after shared_head_norm: what the next draft step
+        reads)."""
         if not self.has_mtp:
             raise ValueError("the model has no MTP block")
         cfg = self.cfg
         b, p = cfg.n_layer, f"blk.{cfg.n_layer}."
         tokens = np.asarray(tokens, dtype=np.int64).reshape(-1)
         first = state.n
-        embedded = self._norm(self.w["token_embd.weight"][tokens], p + "nextn.enorm.weight")
+        embedded = self._norm(self._embed(tokens, embeds), p + "nextn.enorm.weight")
         hidden = self._norm(np.asarray(hiddens, dtype=np.float64).reshape(len(tokens), cfg.n_embd),
                             p + "nextn.hnorm.weight")
         x0 = self._lin(np.concatenate([embedded, hidden], axis=1), p + "nextn.eh_proj.weight")
@@ -619,11 +628,12 @@ def _margin(row):
 
 
 def greedy(model: NemoChonk, prompt, max_new: int, stop=(), presence: float = 0.0, frequency: float = 0.0,
-           trace: Trace | None = None):
+           trace: Trace | None = None, embeds=None):
     """Plain greedy decoding; presence / frequency: what a token already chosen in this reply loses from its logit,
-    once and per time (ops/sampling/sampling.h).  Returns the tokens and each choice's top-2 margin."""
+    once and per time (ops/sampling/sampling.h); embeds: the prompt's rows given as embeddings (forward's).  Returns
+    the tokens and each choice's top-2 margin."""
     state = model.new_state()
-    row = model.forward(prompt, state, trace)[0][-1]
+    row = model.forward(prompt, state, trace, embeds)[0][-1]
     out, margins, counts = [], [], {}
     while True:
         row = row.copy()
@@ -638,14 +648,17 @@ def greedy(model: NemoChonk, prompt, max_new: int, stop=(), presence: float = 0.
         row = model.forward([token], state, trace)[0][-1]
 
 
-def greedy_spec_mtp(model: NemoChonk, prompt, max_new: int, width: int = 3, stop=(), oracle=None):
-    """Greedy decoding verified with the MTP layer's drafts, width a round: the same tokens as greedy().
-    oracle(pos, token) -> token replaces each draft as it is made, and feeds the next step (tests: long accepted
+def greedy_spec_mtp(model: NemoChonk, prompt, max_new: int, width: int = 3, stop=(), oracle=None, embeds=None):
+    """Greedy decoding verified with the MTP layer's drafts, width a round: the same tokens as greedy(), embeds as
+    its.  oracle(pos, token) -> token replaces each draft as it is made, and feeds the next step (tests: long accepted
     runs).  Returns the tokens and the rounds: pos (the anchor's position), anchor, drafts, logits (each draft step's
     [width, vocab]), margins (their top-2 margins), n (drafts accepted)."""
     state, mtp = model.new_state(), model.new_state()
-    logits, hidden = model.forward(prompt, state)
-    model.mtp_forward(mtp, list(prompt[1:]), hidden[:-1])
+    logits, hidden = model.forward(prompt, state, embeds=embeds)
+    if embeds is not None:  # the MTP's entry j reads token j + 1, none the first
+        rows, values = (np.asarray(part) for part in embeds)
+        embeds = rows[rows > 0] - 1, values[rows > 0]
+    model.mtp_forward(mtp, list(prompt[1:]), hidden[:-1], embeds=embeds)
     pending = hidden[-1]
     out, rounds = [int(np.argmax(logits[-1]))], []
     while len(out) < max_new and out[-1] not in stop:
@@ -688,8 +701,9 @@ def _close(a, b, tol, what):
 
 def self_test(model: NemoChonk, tokens, splits=(), tol: float = 1e-11) -> dict:
     """The reference against itself on `tokens`: the GDP as UPDATES delta rules and as one product of Householder
-    factors; every position at once, in the chunks `splits` cut, and one at a time; the MTP layer's entries at once
-    and one at a time, and its recursive drafts against entries written one by one.  Returns the relative
+    factors; every position at once, in the chunks `splits` cut, and one at a time; every other token given as an
+    embedding (its row of the table, another token's id there); the MTP layer's entries at once, one at a time and
+    from those embeddings, and its recursive drafts against entries written one by one.  Returns the relative
     differences."""
     tokens = list(tokens)
     full, hidden = model.forward(tokens, model.new_state())
@@ -704,6 +718,11 @@ def self_test(model: NemoChonk, tokens, splits=(), tol: float = 1e-11) -> dict:
     for token in tokens:
         rows.append(model.forward([token], state)[0][0])
     report["step"] = _close(full, np.array(rows), tol, "one position at a time")
+    odd = np.arange(1, len(tokens), 2)
+    ids, given = np.array(tokens), model.w["token_embd.weight"][np.array(tokens)[odd]]
+    ids[odd] = tokens[0]
+    report["embeds"] = _close(full, model.forward(ids, model.new_state(), embeds=(odd, given))[0], tol,
+                              "tokens given as embeddings")
     if model.has_mtp:
         mtp = model.new_state()
         whole = model.mtp_forward(mtp, tokens[1:], hidden[:-1])[0]
@@ -711,6 +730,8 @@ def self_test(model: NemoChonk, tokens, splits=(), tol: float = 1e-11) -> dict:
         for r in range(len(tokens) - 1):
             rows.append(model.mtp_forward(mtp_step, [tokens[r + 1]], hidden[r:r + 1])[0][0])
         report["mtp_step"] = _close(whole, np.array(rows), tol, "MTP entries one at a time")
+        entries = model.mtp_forward(model.new_state(), ids[1:], hidden[:-1], embeds=(odd - 1, given))[0]
+        report["mtp_embeds"] = _close(whole, entries, tol, "MTP entries of tokens given as embeddings")
         context = model.new_state()
         p = len(tokens) - 1
         model.mtp_forward(context, tokens[1:p], hidden[:p - 1])

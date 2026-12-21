@@ -5,6 +5,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/interfaces/options.h"
@@ -12,6 +13,7 @@
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/nemochonk/config.h"
+#include "models/vision/pixtral.h"
 
 namespace flyx::models::nemochonk {
 namespace {
@@ -41,6 +43,23 @@ bool same_as_model(const ModelFile& file, int companion, const std::string& name
     if (std::memcmp(a + uint64_t(row) * row_bytes, b + uint64_t(row) * row_bytes, row_bytes) != 0) return false;
   }
   return true;
+}
+
+// What the model gives its vision tower: its width, its vocabulary, and the ids an image is written with (Tekken's, as
+// PixtralTarget has them), each its token in the file's tokenizer: with other ids the tower's rows would land on other
+// tokens than the prompt's images.
+vision::PixtralTarget vision_target(const ModelFile& file, int hidden, int vocab) {
+  vision::PixtralTarget t;
+  t.hidden = hidden;
+  t.vocab = vocab;
+  for (const auto& [token, id] : {std::pair{"[IMG]", t.image_token}, std::pair{"[IMG_BREAK]", t.break_token},
+                                  std::pair{"[IMG_END]", t.end_token}}) {
+    const int32_t found = find_added_token(file, token);
+    require(found == id, std::string("a vision projector writes images with ") + token + " as token " +
+                             std::to_string(id) + "; the model's tokenizer has " +
+                             (found < 0 ? "no such token" : "it as " + std::to_string(found)));
+  }
+  return t;
 }
 
 class NemoChonk final : public common::DecoderTreeModel {
@@ -359,9 +378,14 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
 
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, &mtp, &unclaimed);
-  if (!unclaimed.empty())
-    throw std::runtime_error("companion file " + std::to_string(unclaimed.front() + 1) +
-                             ": holds no drafter a nemochonk model takes (its MTP layer, an mtp-*.gguf)");
+  int projector = -1;  // Mistral 3's Pixtral tower (--mmproj) among them
+  for (int i : unclaimed) {
+    const std::string what = "companion file " + std::to_string(i + 1) + ": ";
+    require(vision::is_pixtral_mmproj(file.header().at("companions").at(size_t(i))),
+            what + "not a drafter or vision projector it takes (its MTP layer, an mtp-*.gguf; its Pixtral mmproj)");
+    require(projector < 0, what + "a second vision projector");
+    projector = i;
+  }
   const DrafterSources& sources = drafters_reg_.sources();
   if (sources.block != Drafter::kNone || sources.dspark_gguf) {
     const Drafter beside = sources.block != Drafter::kNone ? sources.block : Drafter::kDSpark;
@@ -449,6 +473,11 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
         require(!blocks || x.activations == FLYX_ACT_Q8,
                 "--activations " + o.activations + ": its RELU2 latent experts take 8-bit inputs");
       }
+
+  if (o.vision && projector >= 0) {  // --no-vision leaves a projector it was given unread
+    auto tower = vision::build_pixtral_vision(file, tables_, projector, vision_target(file, D, V));
+    set_vision(std::move(tower.adapter), std::move(tower.program));
+  }
 
   finish(D, V);
   init_decoder_tree("nemochonk", embed_, head_, mixers_, ffns_, /*paged_copy=*/false, /*require_kv_geometry=*/true,
