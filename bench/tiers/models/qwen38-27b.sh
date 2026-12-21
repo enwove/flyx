@@ -5,7 +5,7 @@
 # MODEL: the name the card tables give it (default: this file's name).
 MODEL=Qwen3.8-27B
 # PPL_BASIS: models with the same one are ranked against each other by ppl in a merged card table (tiers_table.py
-# --cards): Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B share one vocabulary and its merges (the 27B's tokenizer adds
+# cards): Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B share one vocabulary and its merges (the 27B's tokenizer adds
 # audio tokens no text uses), and run_tiers.sh adds the KL texts' hash.
 PPL_BASIS=qwen3.5-vocab
 # SMALLER: the repository flyx-tiers.json names for a card too small for this model (8 GB, 12 GB with a desktop)

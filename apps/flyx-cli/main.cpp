@@ -762,6 +762,7 @@ nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
                            {"device", std::string(e.device().name)},
                            {"max_new_tokens", max_new},
                            {"ctx", e.options().max_ctx},
+                           {"ctx_wanted", e.wanted_ctx()},  // --ctx max: the model's own, of which memory gave "ctx"
                            {"drafter", e.drafter()},
                            {"widths", e.widths()},
                            {"rounds", round_names},
