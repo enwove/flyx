@@ -3302,6 +3302,120 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   EXPECT(std::get<MoeBlock>(bm.blocks[0]).paged_groups[1].up.q == base_eg0[1] + up_off);
 }
 
+// A drafter's context that takes the target head's norm (kv_shared_mtp_context): the context step binds the head where
+// the plan holds it for that step, as the head step does, and a plan that holds it nowhere the GPU reads is refused at
+// the step, before a kernel reads the head's unmapped fixed VA.
+void test_drafter_context_binds_target_head() {
+  using namespace flyx::interfaces;
+  const size_t w_bytes = 64 * 1024;
+  const size_t kFixOff = 256;
+  // `listed`: the context step lists the head among its uses, as the manifest of such a drafter does.
+  for (const bool listed : {true, false}) {
+    flyx_bmodel bm;
+    bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+    PagedRuntime& rt = *bm.paged;
+    const size_t g = rt.device_pool().granule();
+
+    ResourceManifest m;
+    auto add = [&](const char* name, ObjectKind kind, OwnerKind owner) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {owner, 0};
+      o.bytes = w_bytes;
+      return m.add_object(std::move(o));
+    };
+    const int d0 = add("L0_dense", ObjectKind::dense_weights, OwnerKind::layer);
+    const int head = add("head", ObjectKind::head_weights, OwnerKind::model);
+    ResourceStep s_layer, s_context, s_head;
+    s_layer.kind = StepKind::layer;
+    s_layer.name = "v0_phys0";
+    s_layer.visit = 0;
+    s_layer.physical_layer = 0;
+    s_layer.rows = 8;
+    s_layer.uses = {{d0, 0, w_bytes, Access::read, 0, 0, 0, 0}};
+    s_context.kind = StepKind::drafter_context;
+    s_context.name = "drafter context";
+    s_context.rows = 8;
+    if (listed) s_context.uses = {{head, 0, w_bytes, Access::read, 0, 0, 0, 0}};
+    s_head.kind = StepKind::head;
+    s_head.name = "head";
+    s_head.rows = 8;
+    s_head.uses = {{head, 0, w_bytes, Access::read, 0, 0, 0, 0}};
+    m.steps = {s_layer, s_context, s_head};
+    m.visits = 1;
+
+    const flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);  // every weight streamed through the arena
+    const auto wr = flyx::plan::walk(m, wp);
+    EXPECT(wr.valid);
+    ManifestRequest req;
+    req.phase = ManifestPhase::prefill;
+    req.rows = 8;
+    req.pass_rows = 8;
+    const auto ap = flyx::plan::plan_stream_arena(m, wp, wr);
+    const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, g, nullptr, &wp, &ap);
+    publish_flat(rt, flat);
+
+    const int tid_d0 = rt.find_object_by_key(flat.objects[size_t(d0)].key);
+    const int tid_head = rt.find_object_by_key(flat.objects[size_t(head)].key);
+    rt.objects().ensure_host_backing_batch({{tid_d0, w_bytes}, {tid_head, w_bytes}}, HostTier::pinned);
+    const int tids[] = {tid_d0, tid_head};
+    for (int i = 0; i < 2; ++i) {
+      auto* dst = reinterpret_cast<uint32_t*>(rt.objects().get(tids[i]).host_ptr());
+      for (size_t k = 0; k < w_bytes / 4; ++k) dst[k] = uint32_t(0xC0000000u + (i << 20)) + uint32_t(k);
+      rt.objects().add_host_valid_range(tids[i], 0, w_bytes);
+    }
+
+    // The target's head and a drafter whose context reads it: what makes the head a context step's weight.
+    bm.blocks.emplace_back(HeadBlock{});
+    KvSharedMtpBlock drafter;
+    drafter.target_head = 0;
+    bm.blocks.emplace_back(std::move(drafter));
+    uint8_t *p_d0 = nullptr, *p_head = nullptr;
+    // The head's host copy is not GPU-readable: only the plan's device range serves a reader of it.
+    install_paged_weight_bindings_for_test(
+        &bm,
+        {
+            {tid_d0, int(ObjectClass::dense_weights), 0, w_bytes, &p_d0, kFixOff, true},
+            {tid_head, int(ObjectClass::head_weights), -1, w_bytes, &p_head, kFixOff, /*gpu_accessible=*/false},
+        },
+        {});
+    uint8_t* const fixed_head = rt.objects().get(tid_head).fixed_device_ptr() + kFixOff;
+    EXPECT(p_head == fixed_head);
+    uint8_t* const arena_lo = rt.objects().stream_arena_ptr();
+    uint8_t* const arena_hi = arena_lo + rt.stream_arena_mapped_bytes();
+
+    CudaStream compute;
+    compute.create();
+    bool refused = false;
+    try {
+      PagedPassScope scope(&bm, compute, /*pass_rows=*/8, /*sub_rows=*/0, /*layer_major=*/false, /*active=*/true,
+                           /*release_on_exit=*/false);
+      scope.begin_step(FLYX_RES_STEP_LAYER, 0, 0, 0);
+      EXPECT(p_head == fixed_head);  // a layer's step leaves the head where it was
+      scope.end_step();
+
+      scope.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, 0, 0);
+      EXPECT(listed);
+      EXPECT(p_head == rt.objects().current_device_ptr(tid_head) + kFixOff);
+      EXPECT(p_head >= arena_lo && p_head < arena_hi);
+      EXPECT(read_device_u32(p_head - kFixOff, compute) == 0xC0100000u);
+      scope.end_step();
+
+      scope.begin_step(FLYX_RES_STEP_HEAD, -1, 0, 0);
+      EXPECT(p_head == rt.objects().current_device_ptr(tid_head) + kFixOff);
+      EXPECT(read_device_u32(p_head - kFixOff, compute) == 0xC0100000u);
+      scope.end_step();
+    } catch (const std::logic_error& e) {
+      refused = true;
+      EXPECT(std::string(e.what()).find("a drafter's context reads the head") != std::string::npos);
+    }
+    EXPECT(refused == !listed);
+    EXPECT(!rt.executor().in_pass());
+    EXPECT(p_head == fixed_head);  // the pass's exit puts the pointer back
+  }
+}
+
 // Streaming arena L3 guard: ObjectTable::bind_arena_range must throw loudly if a new binding overlaps any
 // currently live streaming-arena binding (same object or different object).
 void test_stream_arena_overlap_guard() {
@@ -9938,6 +10052,7 @@ int main() {
   run("test_stream_arena_mixed_resident_streamed_and_decode_retire",
       test_stream_arena_mixed_resident_streamed_and_decode_retire);
   run("test_stream_arena_rebind_kv_and_weights_end_to_end", test_stream_arena_rebind_kv_and_weights_end_to_end);
+  run("test_drafter_context_binds_target_head", test_drafter_context_binds_target_head);
   run("test_stream_arena_overlap_guard", test_stream_arena_overlap_guard);
   run("test_stream_arena_rebind_row_pointers_and_restore", test_stream_arena_rebind_row_pointers_and_restore);
   run("test_stream_arena_row_multislice_and_host_release_sync",

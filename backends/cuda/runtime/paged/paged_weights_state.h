@@ -175,6 +175,11 @@ struct EmbedDrafterReaders {
 
 EmbedDrafterReaders embed_drafter_readers(const flyx_bmodel* m, int embed);
 
+// Whether a drafter's prefill context reads the target's head (its norm): kv_shared_mtp_context, and mtp_context of an
+// MTP layer that has the target's head and no HC streams.  The manifest's drafter_context step uses the head's
+// weights then (DrafterWeightPart::context_reads_target_head), so the plan may hold them anywhere for it.
+bool drafter_context_reads_head(const flyx_bmodel* m);
+
 // A layout class's paged gather rates from the load-time probe (ms; measure_paged_gather): per cold expert saved by
 // gathering it rather than reading it in place, and the gather's fixed cost a layer visit, for single-row rounds and
 // rounds of multi_rows rows.  Zero saving: not measured, refused (refusal) or not paying, and never enabled.
@@ -266,6 +271,7 @@ struct PagedWeightsState {
   int embed_block = -1;
   int embed_tied_heads = 0;
   EmbedDrafterReaders embed_drafters;
+  bool head_read_by_context = false;  // drafter_context_reads_head: the head is read outside its own step too
   std::vector<int> drafter_obj_idx;  // dense_objs index of each migrated drafter_weights part
   std::unordered_map<int, size_t> resident_populated; // table id -> logical_bytes already populated in VRAM (M4)
   // Last committed decode (phase 1) baseline pointer signature: avoids bumping m->opened_epoch (and re-capturing
