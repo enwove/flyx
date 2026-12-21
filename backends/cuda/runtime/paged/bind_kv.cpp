@@ -839,7 +839,7 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
   PagedRuntime& rt = *m->paged;
   const int64_t target_end = std::min<int64_t>(std::max<int64_t>(s->cap, 1), std::max<int64_t>(active_end, 1));
   if (s->paged_backed_epoch == rt.backing_epoch() && target_end <= s->paged_backed_pos) return false;
-  std::unique_lock<std::mutex> plock(const_cast<flyx_bmodel*>(m)->prefill_mu, std::defer_lock);
+  std::unique_lock plock(const_cast<flyx_bmodel*>(m)->prefill_mu, std::defer_lock);
   if (lock_prefill) plock.lock();
   if (s->paged_backed_epoch == rt.backing_epoch() && target_end <= s->paged_backed_pos) return false;
   if (rt.executor().in_pass()) return false;
@@ -895,7 +895,7 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
 bool commit_paged_kv(const flyx_bmodel* m, const flyx_seq* s, int64_t positions, size_t granules) {
   if (!m || !m->paged || !s) return false;
   PagedRuntime& rt = *m->paged;
-  std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(m)->prefill_mu);
+  std::lock_guard plock(const_cast<flyx_bmodel*>(m)->prefill_mu);
   if (rt.executor().in_pass()) throw std::logic_error("commit_paged_kv: a pass is running");
   const ObjectTable& table = rt.objects();
   const size_t granule = rt.device_pool().granule();

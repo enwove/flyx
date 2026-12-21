@@ -57,6 +57,7 @@ AllocateRequest allocate_request(const LoopContext& ctx, const interfaces::Bound
   areq.include_lent_in_arena = state.include_lent_in_arena;
   areq.build_manifest = std::move(build);
   areq.budget_for_shape = ctx.budget_for_shape;
+  areq.expert_cache = state.expert_cache;
   // Decode (phase 1) skips budget_for_shape on the steady path, so forward the steady decode ceiling to trim any
   // transient phase-0 pool growth back to steady budget. Prefill (phase 0) queries budget_for_shape for its exact
   // winning pass shape instead of using the full-prompt pass-by-pass snapshot budget.
@@ -79,6 +80,8 @@ plan::RuntimeStateSnapshot copy_light_decode_state(const plan::RuntimeStateSnaps
   dst.pageable_weights_only = src.pageable_weights_only;
   dst.decode_streamed_weights = src.decode_streamed_weights;
   dst.decode_stream_all = src.decode_stream_all;
+  dst.expert_cache = src.expert_cache;
+  dst.decode_experts = src.decode_experts;
   return dst;
 }
 
@@ -315,7 +318,9 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       snapshot_taken = true;
     }
     ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
-    if (auto active = ctx_.planner->active_decode(preq, ctx_.allocator->active_decode_resident_hash(work.session_id))) {
+    const auto active =
+        ctx_.planner->active_decode(preq, ctx_.allocator->active_decode_resident_hash(work.session_id));
+    if (active) {
       PreparedExecution fast_exec;
       if (ctx_.allocator->try_active_decode(
               allocate_request(ctx_, &bound_model_, active.get(), work, preq.state, {}), &fast_exec)) {
@@ -332,6 +337,10 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
         snapshot_taken = true;
         ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
       }
+    }
+    // The bound layout does not serve this round.  One solved before the rounds since replaced its experts names others
+    // than the device holds: it is solved anew.
+    if (active && !learn_expert_moves()) {
       const plan::BuildManifestForRequestFn build_manifest =
           manifest_builder(ctx_, bound_model_.session.kv_geometry);
       ++steps_planned_;
@@ -356,6 +365,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
     if (ctx_.snapshot_state) preq.state = ctx_.snapshot_state(work);
     snapshot_taken = true;
   }
+  if (!preview) (void)learn_expert_moves();
   const plan::RuntimeStateSnapshot& state = preq.state;
   ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/!work.is_decode_round);
   complete_plan_request(ctx_, &preq);
@@ -447,6 +457,23 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   }
   out.ok = true;
   return out;
+}
+
+bool UnifiedExecutionLoop::learn_expert_moves() {
+  const flyx_backend_api* api = ctx_.api;
+  // (Under a prompt pass's plan no round ran on a cache since its publish, which learnt the moves before.)
+  if (!api || !api->expert_cache_moves || !ctx_.bmodel || !ctx_.allocator->expert_cache_live() ||
+      ctx_.allocator->active_phase() == 0)
+    return false;
+  std::vector<flyx_expert_move> moves(256);
+  bool any = false;
+  for (int more = 1; more > 0;) {
+    uint32_t n = 0;
+    more = api->expert_cache_moves(ctx_.bmodel, moves.data(), uint32_t(moves.size()), &n);
+    if (more < 0 || (n == 0 && more > 0)) break;  // (what the device holds stays the backend's to say: names only)
+    any |= ctx_.allocator->exchange_residents(moves.data(), n);
+  }
+  return any;
 }
 
 size_t UnifiedExecutionLoop::drain_feedback(bool decode_round) {

@@ -767,6 +767,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     fin_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - f0).count();
   }
 
+  alloc_expert_cache(m, st);
+
   // 7. Single join & sync, build optional 1-bit draft head, lock pageable working set, and free skeleton metadata.
   access_pipe.wait_open(access_pipe.pieces.size());
   access_pipe.worker.join();

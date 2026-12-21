@@ -704,6 +704,16 @@ inline void checkpoint_drop(flyx_seq* s, int32_t slot) {
   push("checkpoint_drop", handle("seq", s) + " slot=" + std::to_string(slot));
   real().checkpoint_drop(s, slot);
 }
+inline int expert_cache_moves(flyx_bmodel* m, flyx_expert_move* moves, uint32_t capacity, uint32_t* n) {
+  const int r = real().expert_cache_moves(m, moves, capacity, n);
+  push("expert_cache_moves", handle("bm", m) + rc(r));
+  return r;
+}
+inline int expert_cache_stats(flyx_bmodel* m, flyx_expert_cache_stats* out) {
+  const int r = real().expert_cache_stats(m, out);
+  push("expert_cache_stats", handle("bm", m) + rc(r));
+  return r;
+}
 inline void prefetch_inputs(const flyx_bmodel* m, const flyx_prefetch_req* req) {
   std::string a = handle("bm", m);
   if (req)
@@ -790,6 +800,8 @@ class AbiRecorder {
     FLYX_ABI_RECORD(prefetch_inputs);
     FLYX_ABI_RECORD(seq_commit);
     FLYX_ABI_RECORD(checkpoint_drop);
+    FLYX_ABI_RECORD(expert_cache_moves);
+    FLYX_ABI_RECORD(expert_cache_stats);
 #undef FLYX_ABI_RECORD
   }
   ~AbiRecorder() {

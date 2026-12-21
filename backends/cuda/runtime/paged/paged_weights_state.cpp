@@ -79,6 +79,10 @@ bool is_object_resident(const PagedRuntime& rt, int tid) {
   return rt.is_resident_object(tid);
 }
 
+void copy_on_stream(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t stream) {
+  CK(cudaMemcpyAsync(dst, src, bytes, kind, stream));
+}
+
 void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
                          HostTransferEngine& xfer, cudaStream_t stream) {
   if (bytes == 0) return;
@@ -86,7 +90,7 @@ void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes
     throw std::logic_error("paged copy_resident_bytes: null device or host pointer");
   }
   if (host_gpu_accessible) {
-    CK(cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream));
+    copy_on_stream(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream);
     return;
   }
   xfer.copy_pageable_h2d(dev_dst, host_src, bytes, stream, /*parallel=*/true);
@@ -98,7 +102,7 @@ void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, si
   if (host_gpu_accessible) {
     // `stream` is a lane's (inside TransferLanes::issue's work): the copy goes on it as is.
     uint8_t* const dst = rt.resident_load_target(tid, host_src, bytes);
-    CK(cudaMemcpyAsync(dst, host_src, bytes, cudaMemcpyHostToDevice, stream));
+    copy_on_stream(dst, host_src, bytes, cudaMemcpyHostToDevice, stream);
     return;
   }
   uint8_t* dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(tid));

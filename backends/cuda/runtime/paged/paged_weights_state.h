@@ -9,6 +9,7 @@
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/dense_cpu_mlp_runtime.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 
@@ -141,6 +142,9 @@ struct TailPreloadItem {
   bool low_zone = false;  // true: overlaps a prefill arena slot released after ready_after_step (needs step event wait)
   bool is_expert = false;
 };
+
+// One copy between pinned host and device memory on `stream`: a lane's inside TransferLanes' work, or the caller's.
+void copy_on_stream(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t stream);
 
 // Enqueue on `stream`: a lane's, inside TransferLanes::issue's work (they never call the lanes themselves).
 void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
@@ -306,6 +310,7 @@ struct PagedWeightsState {
   size_t pageable_stage_planned = 0;  // what the bound plan's rounds take: take_pageable_stage holds it
   DecodeDenseRing dense_ring;
   std::unique_ptr<DenseCpuMlpRuntime> dense_cpu_mlp;
+  ExpertCacheState expert_cache;
   size_t last_retier_moves = 0;
   size_t last_retier_bytes = 0;
   double last_retier_ms = 0.0;
@@ -398,6 +403,11 @@ void sync_hybrid_planes(PagedWeightsState& st, const ObjectTable& tbl);
 ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& moe, const PagedGroupLayout& lo,
                                         HybridScratchShape* scratch, int* max_K, int* max_N);
 bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string* why = nullptr);
+
+// weight_bind.cpp
+// Every expert layer's route counters into host_hist_pinned (hist_offsets), once the rounds and passes that count are
+// done.  False on an error, the counters as they were.
+bool fetch_route_histograms(PagedWeightsState& st);
 
 // gather_probe.cpp
 void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,

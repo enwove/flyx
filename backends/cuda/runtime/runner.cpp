@@ -4,6 +4,7 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include <algorithm>
@@ -934,7 +935,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     // (fixed with the plan), or the shared buffers' (another session's plan may lay them out again, under prefill_mu),
     // read under the lock where it is free.  A pass that would wait for the lock begins its reads as one batch before
     // it waits, so that they run beside the wait.
-    std::unique_lock<std::mutex> lock(m->prefill_mu, std::defer_lock);
+    std::unique_lock lock(m->prefill_mu, std::defer_lock);
     if (!p->owned_prefill_alloc) (void)lock.try_lock();
     const bool layout_known = p->owned_prefill_alloc || lock.owns_lock();
     std::vector<int> boundaries;
@@ -1111,6 +1112,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
           s->qsa_join();
         }
       } qsa_join{s};
+      paged::ExpertCacheTurn turn(m, s->st);
       forward(ps);
     }
     if (s->route_error) {
@@ -1465,7 +1467,7 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     // destruction runs strictly in order on both normal return and exceptions:
     //   1. join disk IO thread -> 2. sync & destroy CUDA streams -> 3. destroy CUDA events ->
     //   4. free disk_chunks / meta_host / disk_vec_buf / fallback / device guards -> 5. release prefill_mu.
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    std::lock_guard lock(m->prefill_mu);
 
     constexpr size_t kDiskChunkBytes = size_t(8) << 20;  // 8 MiB per host ring slot -> <= 16 MiB total pinned ring
     unsigned char* host_ring = nullptr;
@@ -2149,7 +2151,7 @@ int vision_room(flyx_plan* p, int32_t* out_patches) {
     const int class_rows = stem.cls_token.present() ? 1 : 0;
     size_t workspace = 0;
     {
-      std::lock_guard<std::mutex> lock(m->prefill_mu);
+      std::lock_guard lock(m->prefill_mu);
       if (m->prefill_vmm_ptr || !m->prefill_allocs.empty()) workspace = m->prefill_bytes;
     }
     const bool use_paged_vmm = m->paged != nullptr && vmm_supported();
@@ -2394,7 +2396,7 @@ namespace {
 std::vector<flyx_plan*> plans_ahead(flyx_seq* s) {
   std::vector<std::tuple<uint64_t, int, int, flyx_plan*>> order;  // rounds, kind, width
   {
-    std::lock_guard<std::mutex> lock(s->m->graph_mu);
+    const auto lock = lock_round_graphs(s->m);
     for (const auto& [plan, g] : s->m->round_graphs) {
       if (plan->adaptive() && !adaptive_graph::can_stop(s, plan)) continue;
       const int kind = plan->adaptive() ? 3 : plan->drafted_tree ? 2 : !plan->has_draft ? 1 : 0;
@@ -2556,7 +2558,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         // Under prefill_mu, as launch() maps them and seq_free's drain gives holds back: launch_serial_batch reaches
         // here with no other mapping, and the holds are the model's (PagedRuntime), not this sequence's.  No caller
         // holds prefill_mu here (launch released its own; the batch takes it later, after the expert page lock).
-        std::lock_guard<std::mutex> plock(s->m->prefill_mu);
+        std::lock_guard plock(s->m->prefill_mu);
         paged::ensure_direct_kv_mapped(s->m, s, s->st, est_round_end);
       } else if (s->m->paged->plan_phase() == 1u) {
         paged::ensure_active_paged_kv(s->m, s, est_round_end, s->st, /*lock_prefill=*/true);
@@ -2569,7 +2571,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     if (!s->qsa_layers.empty()) {
       s->qsa_round_dirty = true;
       if (s->m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
-        std::lock_guard<std::mutex> prefill_lock(s->m->prefill_mu);
+        std::lock_guard prefill_lock(s->m->prefill_mu);
         release_qsa_stage(s->m);
       }
     }
@@ -2678,13 +2680,16 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
       }
     }
-    if (it != s->graph.end()) {
-      CK(cudaGraphLaunch(it->second.exec, s->st));
-      it->second.used = s->seq_no + 1;
-      ++s->graph_stats.from_graph;
-    } else {
-      record();
-      ++s->graph_stats.without_graph;
+    {
+      paged::ExpertCacheTurn turn(s->m, s->st);
+      if (it != s->graph.end()) {
+        CK(cudaGraphLaunch(it->second.exec, s->st));
+        it->second.used = s->seq_no + 1;
+        ++s->graph_stats.from_graph;
+      } else {
+        record();
+        ++s->graph_stats.without_graph;
+      }
     }
     own_entry(s, 'R', ps.rows);
     if (ps.keeps_taps) s->kept_taps.span = (ps.kept_chunks > 0 ? 0 : s->kept_taps.span) + ps.rows;
@@ -2717,7 +2722,7 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   const int64_t active_end = int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(round_rows);
   if (s->m->paged && (s->m->paged->plan_phase() == 2u || s->m->paged->plan_phase() == 3u)) {
     try {
-      std::lock_guard<std::mutex> plock(s->m->prefill_mu);
+      std::lock_guard plock(s->m->prefill_mu);
       paged::ensure_direct_kv_mapped(s->m, s, s->st, active_end);
     } catch (const std::exception& e) {
       return fail_exception(e, "launch: ");
@@ -2759,7 +2764,7 @@ namespace {
 // their drafting (same_target) share one number, which no later plan is given once they are freed.  0: a plan the
 // model keeps no count of.
 int target_class(flyx_bmodel* m, const flyx_plan* p) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   const auto it = m->round_graphs.find(p);
   if (it == m->round_graphs.end()) return 0;
   if (!it->second.target) {
@@ -2923,7 +2928,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       for (int i = 0; i < n; ++i)
         if (!seqs[ord[i]]->qsa_layers.empty()) seqs[ord[i]]->qsa_round_dirty = true;
       if (m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
-        std::lock_guard<std::mutex> prefill_lock(m->prefill_mu);
+        std::lock_guard prefill_lock(m->prefill_mu);
         release_qsa_stage(m);
       }
     }
@@ -3014,7 +3019,13 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       drafted = run_batch(bp);
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
+    // A plain MoE model's rounds share one launch with experts off the device (batch_takes): on a layer with a live
+    // expert cache, what the round launches on the batch's stream follows the last other stream's turn, as a round
+    // alone does (submit_round), in turns of the round's own (paged::ExpertCacheTurn): its sequences' drafting and
+    // tokens ahead of the rows here, then the rows and what follows them.  The round graphs' books (graph_mu, before
+    // the cache's mutex in the lock order) and the capture, which launches nothing, are kept between the two.
     if (rows_only) {
+      paged::ExpertCacheTurn cache_turn(m, B.st);
       out = true;  // (each sequence's drafting and its rows' tokens, ahead of the rows)
       drafted = run_batch(bp, kBatchBefore);
     }
@@ -3089,21 +3100,24 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         }
       }
     }
-    if (it != B.graphs.end()) {
-      it->second.used = uint64_t(B.launched);
-      for (int i = 0; i < holders; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
-      batch_fault(kBatchFaultRows);
-      CK(cudaGraphLaunch(it->second.exec, B.st));  // (refused, it launched nothing)
-    } else {
-      out = true;  // (kernel by kernel: out once its launches begin, whichever of them fails)
-      batch_fault(kBatchFaultRows);
-      record();
-    }
-    out = true;
-    if (rows_only) {
-      run_batch(bp, kBatchAfter);
-      batch_fault(kBatchFaultOwn);
-      for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
+    {
+      paged::ExpertCacheTurn cache_turn(m, B.st);
+      if (it != B.graphs.end()) {
+        it->second.used = uint64_t(B.launched);
+        for (int i = 0; i < holders; ++i) it->second.ran[i] = seqs[ord[i]]->seq_no + 1;  // the seq_no this launch takes
+        batch_fault(kBatchFaultRows);
+        CK(cudaGraphLaunch(it->second.exec, B.st));  // (refused, it launched nothing)
+      } else {
+        out = true;  // (kernel by kernel: out once its launches begin, whichever of them fails)
+        batch_fault(kBatchFaultRows);
+        record();
+      }
+      out = true;
+      if (rows_only) {
+        run_batch(bp, kBatchAfter);
+        batch_fault(kBatchFaultOwn);
+        for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
+      }
     }
     if (it != B.graphs.end()) ++B.graphed;
     if (stack && stack->one_launch && !one_launch) ++B.by_sequence;
@@ -3304,7 +3318,7 @@ void shrink_to_kept(flyx_seq* s, int prev_pos) {
   sync_stream(s);
   if (shrink_demand) shrink_seq_demand_buffers(s, keep_hi);
   if (shrink_paged) {
-    std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+    std::lock_guard plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
     paged::trim_paged_kv_tail(s->m, s, keep_hi);
   }
 }
@@ -3325,7 +3339,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
       reset_state(s, anchor);
       shrink_seq_demand_buffers(s, 0);
       if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
-        std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+        std::lock_guard plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
         paged::trim_paged_kv_tail(s->m, s, 0);
       }
       return int(pos == 0);
@@ -4269,7 +4283,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
       }
       if ((h.pos == 0 || prev_pos - h.pos >= 4096) && s->m->paged && s->m->paged->has_plan() &&
           !s->m->paged->executor().in_pass()) {
-        std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+        std::lock_guard plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
         paged::trim_paged_kv_tail(s->m, s, h.pos);
       }
     }

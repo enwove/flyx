@@ -16,6 +16,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 
 namespace flyx::cuda {
 
@@ -243,12 +244,30 @@ void load_graph_kernels(cudaGraph_t g) {
   cudaGetLastError();
 }
 
+std::unique_lock<std::mutex> lock_round_graphs(const flyx_bmodel* m) {
+  if (paged::ExpertCacheTurn::held())
+    throw std::logic_error("cuda: the round graphs' lock asked for under an expert cache turn (lock order)");
+  return std::unique_lock<std::mutex>(const_cast<flyx_bmodel*>(m)->graph_mu);
+}
+
+void PrefillMutex::lock() {
+  if (paged::ExpertCacheTurn::held())
+    throw std::logic_error("cuda: the prompt passes' lock asked for under an expert cache turn (lock order)");
+  mu_.lock();
+}
+
+bool PrefillMutex::try_lock() {
+  if (paged::ExpertCacheTurn::held())
+    throw std::logic_error("cuda: the prompt passes' lock asked for under an expert cache turn (lock order)");
+  return mu_.try_lock();
+}
+
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {
   PlanGraph g;
   for (size_t i = 0; i < p->nodes.size(); ++i)
     if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]))
       g.mtp_steps += std::max(0, p->nodes[i].arg0);
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   m->round_graphs[p] = g;
   // Graph captures are invalidated via opened_epoch on layout changes.
 }
@@ -281,7 +300,7 @@ size_t count_gathered_moe(const flyx_bmodel* m, const flyx_plan* p) {
 }  // namespace
 
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   const auto it = m->round_graphs.find(p);
   if (it == m->round_graphs.end() || (it->second.counted && it->second.gather_flips >= flips)) return;
   it->second.bytes = bytes;
@@ -291,12 +310,12 @@ void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t fli
 }
 
 void plan_ran(flyx_bmodel* m, const flyx_plan* p) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   if (const auto it = m->round_graphs.find(p); it != m->round_graphs.end()) ++it->second.rounds;
 }
 
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   m->round_graphs.erase(p);
 }
 
@@ -449,7 +468,7 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     kernels += 1 + page_n;  // kv_drain_pageable + extra claim/list/install kernel per pageable layer
     others += page_n;       // cudaLaunchHostFunc node per pageable layer
   }
-  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto lock = lock_round_graphs(m);
   // Before the experts open deferred are packed, a plan no session counted is given a provisional estimate, not captured
   // (pending_round_graph_bytes).  Only seq_size counts (count): no sequence of the model exists until the pack.
   const bool pending = count && experts_pending(m);

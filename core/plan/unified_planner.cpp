@@ -701,7 +701,9 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
                        (uint64_t(k.force_kv_indexed_mode) << 4) | (uint64_t(k.prev_kv_indexed) << 6) |
                        (uint64_t(k.force_host_compute) << 7) | (uint64_t(k.host_tiers_fixed) << 8) |
                        (uint64_t(k.single_copy_experts) << 9) | (uint64_t(k.pageable_weights_only) << 10) |
-                       (uint64_t(k.decode_streamed_weights) << 11) | (uint64_t(k.decode_stream_all) << 12));
+                       (uint64_t(k.decode_streamed_weights) << 11) | (uint64_t(k.decode_stream_all) << 12) |
+                       (uint64_t(k.expert_cache) << 13));
+  h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_experts)));
   h = fnv1a_mix(h, uint64_t(k.kv_format));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_sessions)));
   h = fnv1a_mix(h, k.dense_cpu_fits_hash);
@@ -876,6 +878,8 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   ckey.single_copy_experts = req.state.single_copy_experts;
   ckey.decode_streamed_weights = req.state.decode_streamed_weights;
   ckey.decode_stream_all = req.state.decode_stream_all;
+  ckey.expert_cache = req.state.expert_cache;
+  ckey.decode_experts = req.state.decode_experts;
   ckey.decode_sessions = std::max(1, req.state.decode_sessions);
   {
     uint64_t h = req.dense_cpu_fits.empty() ? 0 : 14695981039346656037ull;
@@ -1250,6 +1254,18 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       }
     }
 
+    // The layers whose residents the rounds may replace by the experts they route to: every expert an object of its own,
+    // all of one size, with its host copy in pinned memory.
+    const auto takes_expert_cache = [&](const std::vector<int>& ids) {
+      if (!req.state.expert_cache || req.work.force_host_compute || req.state.pageable_weights_only || ids.size() < 2)
+        return false;
+      const uint64_t bytes = m.objects[size_t(ids.front())].bytes;
+      return std::all_of(ids.begin(), ids.end(), [&](int id) {
+        const ResourceObject& o = m.objects[size_t(id)];
+        return o.expert_count <= 1 && o.bytes == bytes && !req.state.pageable_weight(object_key_of(o));
+      });
+    };
+
     // A layer's MoE gain depends on the whole expert prefix. The steady-state DP also
     // supplies the cost of giving up VRAM for indexed KV.
     auto& dense_ids = data.dense;
@@ -1307,7 +1323,20 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           std::max(hsp.decode_copy_bytes_per_ms > 0.0 ? hsp.decode_copy_bytes_per_ms : hsp.stage_bytes_per_ms, 1.0);
       const double h_r_cold =
           std::max({hsp.cpu_cold_bytes_per_ms, hsp.host_read_bytes_per_ms, hsp.pcie_mapped_bytes_per_ms, h_r_h2d, 1.0});
-      const double expert_swap_rounds = double(amort.expert_swap_rounds);
+      // Residents that rounds replace by the experts they route to (a layer that takes the cache) all stay: a hotter
+      // expert comes in with the first round that routes to it, for the same copy (one round's cold reads are at least
+      // any share).  Such a layer's experts are ranked by what the device holds even without heat; every other layer's
+      // are priced and ranked as without the cache.
+      std::unordered_set<int> cache_capable;
+      for (const auto& [p, ids] : layer_expert_groups)
+        if (takes_expert_cache(ids)) cache_capable.insert(p);
+      const auto expert_swap_rounds = [&](int layer) {
+        return cache_capable.count(layer) != 0 ? 1.0 : double(amort.expert_swap_rounds);
+      };
+      const auto ranked = [&](int layer) {
+        return any_heat_signal ||
+               (cache_capable.count(layer) != 0 && !req.state.prev_decode_resident_keys.empty());
+      };
       data.step_work.reserve(m.steps.size());
       for (size_t s = 0; s < m.steps.size(); ++s) {
         data.step_work.push_back(work_at(s, dec_rows));
@@ -1327,23 +1356,24 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const double cold_round_ms =
                 double(visits) * double(topk) * double(dec_rows) * (double(o.bytes) / h_r_cold);
             if (cold_round_ms > 1e-9) {
-              s += swap_ms / (expert_swap_rounds * cold_round_ms);
+              s += swap_ms / (expert_swap_rounds(o.owner.index) * cold_round_ms);
             }
           }
         }
         return s;
       };
       // Heat and swap cost are constant for this request. Evaluate once per group.
-      std::vector<float> score(any_heat_signal ? m.objects.size() : 0);
+      std::vector<float> score(m.objects.size(), 0.f);
       data.bonus.assign(N, 0.0);
       for (auto& [p, vec] : layer_expert_groups) {
+        const bool by_score = ranked(p);
         for (int id : vec) {
           const double sc = expert_sort_score(m.objects[size_t(id)]);
           data.bonus[size_t(id)] = std::max(0.0, sc - data.share[size_t(id)]);
-          if (any_heat_signal) score[size_t(id)] = sort_value(sc);
+          score[size_t(id)] = sort_value(sc);
         }
         std::sort(vec.begin(), vec.end(), [&](int a, int b) {
-          if (any_heat_signal) {
+          if (by_score) {
             const float sa = score[size_t(a)], sb = score[size_t(b)];
             if (sa != sb) return sa > sb;
           }
@@ -1393,6 +1423,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           if (f.physical_layer == o.owner.index) d.cpu = f;
       return d;
     };
+
+    std::unordered_set<int> cached_layers;  // of them, those this residency leaves enough experts to replace
 
     // The weights the residency placed on the device and what each saves a round per byte held: the order the dense
     // offload below gives them up in when a streaming arena needs their room (least valuable first).
@@ -1733,6 +1765,75 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                 dg = grp.choices[1].gain_ms;
               }
               promoted.push_back({id, dg / double(b)});
+            }
+          }
+        }
+
+        if (req.state.decode_experts >= 0) {
+          std::vector<uint8_t> housed(N, 0);
+          for (const auto& pi : promoted) housed[size_t(pi.obj_id)] = 1;
+          for (const auto& [p, ids] : layer_expert_groups) {
+            int left = req.state.decode_experts;
+            for (int id : ids) {
+              left -= std::max<int>(int(m.objects[size_t(id)].expert_count), 1);
+              if (left < 0) housed[size_t(id)] = 0;
+            }
+          }
+          std::erase_if(promoted, [&](const PromotedItem& pi) { return !housed[size_t(pi.obj_id)]; });
+        }
+        // The gain curves price a fixed set of residents, and may give one layer all of its experts and another none.
+        // Where the rounds replace them, a layer's hits follow from how many it holds: the layers share the room the
+        // curves gave them, each the same part of its experts, hottest first.
+        {
+          struct Share {
+            int layer = -1;
+            std::vector<int> ids;  // hottest first
+            size_t n = 0;
+            uint64_t bytes = 0;  // an expert's
+          };
+          std::vector<Share> shares;
+          std::vector<uint8_t> housed(N, 0);
+          for (const auto& pi : promoted) housed[size_t(pi.obj_id)] = 1;
+          uint64_t room = 0, all = 0;
+          for (const auto& [p, ids] : layer_expert_groups) {
+            if (!takes_expert_cache(ids)) continue;
+            Share s;
+            s.layer = p;
+            s.bytes = m.objects[size_t(ids.front())].bytes;
+            for (int id : ids) {
+              if (wp.keep[size_t(id)] == Keep::resident) continue;
+              s.ids.push_back(id);
+              all += s.bytes;
+              if (housed[size_t(id)]) room += s.bytes;
+            }
+            shares.push_back(std::move(s));
+          }
+          if (room > 0 && room < all) {
+            uint64_t left = room;
+            for (Share& s : shares) {
+              s.n = size_t(double(room) / double(all) * double(s.ids.size()));
+              left -= std::min(left, uint64_t(s.n) * s.bytes);
+            }
+            for (Share& s : shares) {
+              if (s.n >= s.ids.size() || left < s.bytes) continue;
+              ++s.n;
+              left -= s.bytes;
+            }
+            const bool serves = std::all_of(shares.begin(), shares.end(),
+                                            [&](const Share& s) { return s.n >= size_t(layer_top_k(s.layer)); });
+            if (serves) {
+              double least = std::numeric_limits<double>::infinity();
+              for (const Share& s : shares)
+                for (int id : s.ids) housed[size_t(id)] = 2;  // (the shares')
+              for (const auto& pi : promoted)
+                if (housed[size_t(pi.obj_id)] == 2) least = std::min(least, pi.marginal_density);
+              std::erase_if(promoted, [&](const PromotedItem& pi) { return housed[size_t(pi.obj_id)] == 2; });
+              for (const Share& s : shares) {
+                cached_layers.insert(s.layer);
+                // (Room taken back comes off every layer's coldest experts alike.)
+                for (size_t i = 0; i < s.n; ++i)
+                  promoted.push_back({s.ids[i], least * (1.0 - 0.5 * double(i) / double(s.ids.size()))});
+              }
             }
           }
         }
@@ -2326,6 +2427,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           }
         }
         if (exp_layer < 0 || !req.speeds->cold_cpu_auto_eligible(exp_layer)) continue;
+        if (cached_layers.count(exp_layer) != 0) continue;  // its rounds bring the experts they miss to the device
         const auto w1 = dec_rows == 1 ? data.step_work[s] : work_at(s, 1);
         const double top_k = double(std::max(w1.moe_top_k, 1));
         double cold_b_1 = 0.0, hot_b_1 = 0.0;

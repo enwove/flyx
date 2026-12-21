@@ -4591,6 +4591,8 @@ const flyx_backend_api kApi = {
     nullptr,  // prefetch_inputs: cpu_ref keeps every table and weight in host memory it reads in place
     nullptr,  // seq_commit: a sequence's memory is its own from seq_new on
     nullptr,  // checkpoint_drop: a checkpoint is a copy made at once
+    nullptr,  // expert_cache_moves: no expert leaves its place
+    nullptr,  // expert_cache_stats
 };
 
 }  // namespace

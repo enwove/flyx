@@ -535,6 +535,21 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   const int widest_round = m->round_plan_rows.empty() ? 0 : *m->round_plan_rows.rbegin();
   const int stage_rows = std::max({rt.plan_rows(), widest_round, 1});
   size_t stage_need = 0;
+  // The decode expert cache (expert_cache.h) is this plan's: its slots are the residents bound here.  A bind that
+  // throws from here on leaves no layer live, none planning on tables it did not upload.
+  retire_expert_cache(st);
+  struct CacheUnlessBound {
+    flyx_bmodel* m;
+    PagedWeightsState& st;
+    bool bound = false;
+    ~CacheUnlessBound() {
+      if (bound) return;
+      retire_expert_cache(st);
+      for (auto& b : m->blocks)
+        if (auto* moe = std::get_if<MoeBlock>(&b)) moe->paged_cache = nullptr;
+    }
+  } cache_unless_bound{m, st};
+  const bool seed_cache = rt.plan_phase() == 1u && !st.from_test && st.expert_cache.device;
   for (auto& el : st.expert_layers) {
     const int n_groups = int(el.groups.size());
     std::vector<const uint8_t*> cur_bases(size_t(n_groups), nullptr);
@@ -545,6 +560,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     int res_experts = 0;
     bool any_cpu_in_layer = false;
     bool any_pageable_cold_in_layer = false;
+    bool cold_in_place = true;  // every expert off the device is one the GPU reads from its pinned pages
     std::vector<uint64_t> pageable_slabs;
 
     for (int gi = 0; gi < n_groups; ++gi) {
@@ -598,6 +614,21 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e)
           cur_cpu_ok[size_t(e)] = 1;
       }
+      if (!resident && (!host_read || !ge.gpu_accessible || rec.compute_target == FLYX_RES_COMPUTE_CPU))
+        cold_in_place = false;
+    }
+    const size_t li = size_t(&el - st.expert_layers.data());
+    const bool cached =
+        seed_cache && seed_expert_cache_layer(m, st, li, cur_bases, cur_hosts, cur_resident, cold_in_place);
+    // A slot's expert may be another one by the next round: only the layer's tables say where an expert is, and a
+    // launch on a group's own address (moe_layer's banks) reads the host copy, which stays.
+    for (int gi = 0; cached && gi < n_groups; ++gi) {
+      if (!expert_cache_slot_holds(st, li, gi)) continue;
+      PagedExpertGroup& pg = new_groups[size_t(gi)];
+      const ExpertGroupEntry& ge = el.groups[size_t(gi)];
+      pg.resident = false;
+      pg.host_read = true;
+      bind_paged_group_mats(pg, ge.layout, ge.host_ptr, ge.count);
     }
 
     el.resident_experts = res_experts;
@@ -613,6 +644,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     for (int blk : el.moe_blocks) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
       moe.paged_groups = new_groups;
+      moe.paged_cache = cached ? &st.expert_cache.layers[li].tables : nullptr;
       // Keep full-layer metadata on moe.gate_up / moe.down (and a separately stored up) valid for shape/dtype
       // predicates.
       bind_paged_layer_mats(moe, el.n_experts);
@@ -752,6 +784,13 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     }
   }
 
+  if (upload_expert_cache(m, st)) {
+    any_copy = true;
+    if (m->verbose && !std::exchange(st.expert_cache.told, true))
+      std::fprintf(stderr, "flyx-cuda: decode expert cache: %d layers, %zu experts the rounds may replace (%.1f MiB)\n",
+                   st.expert_cache.live_layers, st.expert_cache.live_slots,
+                   double(st.expert_cache.slot_bytes) / double(1 << 20));
+  }
   for (const auto& pc : pending_pageable_copies) {
     (void)lanes.h2d([&](cudaStream_t s) { copy_resident_object(rt, pc.tid, pc.host_ptr, pc.bytes, false, s); });
   }
@@ -854,8 +893,11 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     cur_exp_gather.reserve(st.expert_layers.size());
     int n_r1 = 0, n_multi = 0, n_all_res = 0;
     for (const auto& el : st.expert_layers) {
-      // The graph binds the device tables. Only bank loops capture the addresses stored in them.
-      cur_exp_bases.insert(cur_exp_bases.end(), el.last_bases.begin(), el.last_bases.end());
+      // The graph binds the device tables. Only bank loops capture the addresses stored in them (a cached slot's: its
+      // expert's host copy).
+      const size_t li = size_t(&el - st.expert_layers.data());
+      for (size_t gi = 0; gi < el.last_bases.size(); ++gi)
+        cur_exp_bases.push_back(expert_cache_slot_holds(st, li, int(gi)) ? el.last_hosts[gi] : el.last_bases[gi]);
       uint8_t gbits = 0;
       if (!el.moe_blocks.empty()) {
         const auto& moe0 = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
@@ -876,6 +918,9 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         }
         if (moe0.paged_any_pageable_cold) {
           gbits |= 16u;
+        }
+        if (moe0.paged_cache) {
+          gbits |= 32u;
         }
       }
       cur_exp_gather.push_back(gbits);
@@ -938,6 +983,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
                    double(resident_copied_bytes) / double(1 << 20), pop_ms);
     }
   }
+  cache_unless_bound.bound = true;
 }
 
 void settle_paged_weights(flyx_bmodel* m, const flyx_res_pass_plan& plan) {
@@ -1057,6 +1103,39 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
   return false;
 }
 
+bool fetch_route_histograms(PagedWeightsState& st) {
+  // Every layer's small counters in one pinned transfer on a stream of their own: one wait, beside a tail preload.
+  if (!st.hist_stream && cudaStreamCreateWithFlags(&st.hist_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+  st.hist_offsets.assign(st.expert_layers.size(), 0);
+  size_t total_u32 = 0;
+  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
+    st.hist_offsets[li] = total_u32;
+    if (st.expert_layers[li].route_histogram && st.expert_layers[li].n_experts > 0)
+      total_u32 += size_t(st.expert_layers[li].n_experts) * 2u;
+  }
+  if (total_u32 > st.host_hist_cap) {
+    if (st.host_hist_pinned) {
+      (void)cudaFreeHost(st.host_hist_pinned);
+      st.host_hist_pinned = nullptr;
+      st.host_hist_cap = 0;
+    }
+    if (cuda_alloc_pinned(&st.host_hist_pinned, total_u32 * sizeof(uint32_t)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    st.host_hist_cap = total_u32;
+  }
+  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
+    const auto& el = st.expert_layers[li];
+    if (!el.route_histogram || el.n_experts <= 0) continue;
+    if (cudaMemcpyAsync(st.host_hist_pinned + st.hist_offsets[li], el.route_histogram,
+                        size_t(el.n_experts) * 2u * sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                        st.hist_stream) != cudaSuccess)
+      return false;
+  }
+  return cudaStreamSynchronize(st.hist_stream) == cudaSuccess;
+}
+
 int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* out_distinct, uint64_t* out_rows,
                            uint64_t* per_expert, int32_t n_per_expert) {
   if (!has_paged_weights(m) || !moe || !moe->route_histogram || moe->n_experts <= 0) return -1;
@@ -1076,45 +1155,12 @@ int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* 
   if (found_idx >= st.expert_layers.size()) return -1;
   const ExpertLayer* found = &st.expert_layers[found_idx];
   const int E = moe->n_experts;
-  // Batch all layers' small (1 KiB) route_histogram D2H copies into ONE non-blocking pinned async transfer so
-  // Engine::ingest_router_hits pays 1 async sync instead of N legacy stream-0 stalls against tail_preload.
+  // One transfer of every layer's counters serves Engine::ingest_router_hits' reads of all of them.
   if (st.hist_valid.size() != st.expert_layers.size()) {
     st.hist_valid.assign(st.expert_layers.size(), 0);
   }
   if (!st.hist_valid[found_idx]) {
-    if (!st.hist_stream) {
-      if (cudaStreamCreateWithFlags(&st.hist_stream, cudaStreamNonBlocking) != cudaSuccess) return -1;
-    }
-    st.hist_offsets.assign(st.expert_layers.size(), 0);
-    size_t total_u32 = 0;
-    for (size_t li = 0; li < st.expert_layers.size(); ++li) {
-      st.hist_offsets[li] = total_u32;
-      if (st.expert_layers[li].route_histogram && st.expert_layers[li].n_experts > 0) {
-        total_u32 += size_t(st.expert_layers[li].n_experts) * 2u;
-      }
-    }
-    if (total_u32 > st.host_hist_cap) {
-      if (st.host_hist_pinned) {
-        (void)cudaFreeHost(st.host_hist_pinned);
-        st.host_hist_pinned = nullptr;
-        st.host_hist_cap = 0;
-      }
-      if (cuda_alloc_pinned(&st.host_hist_pinned, total_u32 * sizeof(uint32_t)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return -1;
-      }
-      st.host_hist_cap = total_u32;
-    }
-    for (size_t li = 0; li < st.expert_layers.size(); ++li) {
-      const auto& el = st.expert_layers[li];
-      if (!el.route_histogram || el.n_experts <= 0) continue;
-      if (cudaMemcpyAsync(st.host_hist_pinned + st.hist_offsets[li], el.route_histogram,
-                          size_t(el.n_experts) * 2u * sizeof(uint32_t), cudaMemcpyDeviceToHost,
-                          st.hist_stream) != cudaSuccess) {
-        return -1;
-      }
-    }
-    if (cudaStreamSynchronize(st.hist_stream) != cudaSuccess) return -1;
+    if (!fetch_route_histograms(st)) return -1;
     std::fill(st.hist_valid.begin(), st.hist_valid.end(), uint8_t(1));
     st.hist_cached_for_gather = true;
   }

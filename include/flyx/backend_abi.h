@@ -1814,6 +1814,27 @@ typedef struct flyx_prefetch_req {
   int32_t n_prev;
 } flyx_prefetch_req;
 
+/* Two experts of one layer that changed places (expert_cache_moves): the resource plan keys (flyx_res_object::key) of
+ * the one that left the device for host memory, and of the one that took its bytes there. */
+typedef struct flyx_expert_move {
+  uint64_t out_key, in_key;
+} flyx_expert_move;
+
+/* expert_cache_stats.  An expert is counted once a round and layer that routes to it. */
+typedef struct flyx_expert_cache_stats {
+  int32_t enabled;            /* a decode plan that leaves pinned experts off the device may get a cache */
+  int32_t layers;             /* the bound decode plan's layers with a cache (0: none) */
+  int32_t slots;              /* their experts on the device that rounds may replace, all layers' */
+  int32_t pad0;
+  uint64_t slot_bytes;        /* those experts' bytes */
+  uint64_t rounds;            /* layer visits that planned the cache */
+  uint64_t pinned;            /* routed experts found on the device at a place no round changes */
+  uint64_t hits;              /* ... found in a slot */
+  uint64_t fills;             /* ... copied into one */
+  uint64_t mapped;            /* ... read from host memory: more of them than the layer's slots */
+  uint64_t route_reads;       /* binds that waited for the prompt's routes to order a layer's slots */
+} flyx_expert_cache_stats;
+
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -2091,6 +2112,16 @@ typedef struct flyx_backend_api {
    * checkpoint in `slot` no more, so a backend that leaves part of its state where the sequence holds it need not copy it
    * before the sequence writes over it. */
   void (*checkpoint_drop)(flyx_seq* s, int32_t slot);
+  /* optional (NULL: the decode plan's resident experts stay where the plan put them).  Decode rounds may let
+   * an expert the plan keeps on the device and a cold one of its layer change places (the backend's expert cache: the
+   * plan's bytes, other experts in them).  Waits for the model's rounds, then gives what changed since the last call,
+   * oldest first: at most `capacity` moves into `moves`, their number in *n.  Returns 1 while more are left, 0 when
+   * none is, negative on error.  The core renames its layout's residents by them before it plans on it; a plan made
+   * without them stays correct (the backend moves the experts it names back).  Call outside launch / read_result. */
+  int (*expert_cache_moves)(flyx_bmodel* m, flyx_expert_move* moves, uint32_t capacity, uint32_t* n);
+  /* optional (NULL: no expert cache).  The cache's size under the bound decode plan and what its rounds found
+   * in it since the model opened.  Waits for the model's rounds.  0 with *out set, negative on error. */
+  int (*expert_cache_stats)(flyx_bmodel* m, flyx_expert_cache_stats* out);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

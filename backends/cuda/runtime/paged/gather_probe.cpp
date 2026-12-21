@@ -588,7 +588,9 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
     max_K = std::max(max_K, K);
     max_E = std::max(max_E, E);
     total_visits += el.moe_blocks.size();
-    const bool want_all_res = (el.resident_experts >= E);
+    // (a cached layer's rounds bring their cold experts into its slots: nothing is left to gather)
+    const bool cached = li < st.expert_cache.layers.size() && st.expert_cache.layers[li].live;
+    const bool want_all_res = cached || el.resident_experts >= E;
     const bool separate = layer_separate(m, el);
     const PagedGatherRates& rates = rates_of(separate);
     const int r_multi = std::max(rates.multi_rows, 2);

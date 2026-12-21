@@ -4741,7 +4741,7 @@ struct MoeRun {
   // ids: the grouped dp4a and MXFP4 GEMMs alone take them, over all the experts at once (never a gather's copies, a
   // hybrid's rounds or a bank, whose ids are slots), the others' layers run the per-group loop.
   const bool biased = f.act.bias || f.down_b;
-  const bool tables = !f.lora && f.paged_group_bases_dev && f.paged_group_experts > 0;
+  const bool tables = !f.lora && f.paged_group_bases_dev && f.paged_group_experts > 0 && opts(L).moe_tables;
   const ExpertGroupTable gt_gu = group_table(f, f.gate_up, f.paged_gu), gt_up = group_table(f, f.up, f.paged_up),
                          gt_dn = group_table(f, f.down, f.paged_dn);
   GroupedMoe gu_by = GroupedMoe::none, dn_by = GroupedMoe::none;
@@ -5182,6 +5182,15 @@ void MoeRun::paged_experts() {
   }
   if (f.paged_any_pageable_cold && !f.paged_all_resident && ps.round) {
     paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);
+  }
+  // The layer's expert cache: the routed experts in host memory to their slots, ahead of every GEMM that reads the
+  // group tables.  Neither launch is a dependent one or lets the next start early, and the next is a kernel that waits
+  // before it reads anything (the gate GEMM or what stages its rows): a down GEMM reading its experts ahead of its own
+  // wait (moe_bank_down) starts after that kernel's, so after the copies.  A pass of more pairs than a plan takes reads
+  // the experts where they are.
+  if (f.paged_cache && R * K <= kExpertCachePairs) {
+    expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, st);
+    expert_cache_fill(*f.paged_cache, st);
   }
   if (tables) {
     // (gateless experts' MXFP4 blocks on the block kernels too, so that every pass of NemoChonk's reads the table)

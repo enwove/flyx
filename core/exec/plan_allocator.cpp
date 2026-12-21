@@ -413,6 +413,49 @@ void PlanAllocator::DecodePool::seal() {
   hash = h ? h : 1ull;
 }
 
+bool PlanAllocator::exchange_residents(const flyx_expert_move* moves, size_t n) {
+  if (n == 0 || (active_valid_ && active_phase_ != 1)) return false;
+  // Each of these is shared with the plans bound on it (CompiledEntry): changed in copies, never in place.
+  std::shared_ptr<DecodePool> pool = decode_pool_ ? std::make_shared<DecodePool>(*decode_pool_) : nullptr;
+  std::shared_ptr<plan::ActiveWeightLayout> weights =
+      active_weights_ ? std::make_shared<plan::ActiveWeightLayout>(*active_weights_) : nullptr;
+  plan::KeySet residents = last_decode_resident_keys_;
+  bool changed = false;
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t a = moves[i].out_key, b = moves[i].in_key;
+    if (pool)
+      for (DecodePool::Slot& slot : pool->slots) {
+        if (slot.key == a) slot.key = b;
+        else if (slot.key == b) slot.key = a;
+      }
+    if (weights) {
+      auto& map = weights->resident;
+      const auto x = map.find(a), y = map.find(b);
+      const std::optional<plan::ActiveWeightLayout::Entry> ea =
+          x != map.end() ? std::optional(x->second) : std::nullopt;
+      const std::optional<plan::ActiveWeightLayout::Entry> eb =
+          y != map.end() ? std::optional(y->second) : std::nullopt;
+      map.erase(a);
+      map.erase(b);
+      if (ea) map[b] = *ea;
+      if (eb) map[a] = *eb;
+    }
+    const bool had_a = residents.erase(a) > 0, had_b = residents.erase(b) > 0;
+    if (had_a) residents.insert(b);
+    if (had_b) residents.insert(a);
+    changed |= had_a != had_b;
+  }
+  if (!changed) return false;
+  if (pool) {
+    pool->seal();
+    decode_pool_ = std::move(pool);
+  }
+  if (weights) active_weights_ = std::move(weights);
+  last_decode_resident_keys_ = std::move(residents);
+  ++epoch_;
+  return true;
+}
+
 void PlanAllocator::invalidate() noexcept {
   active_valid_ = false;
   active_ = {};
@@ -434,6 +477,7 @@ void PlanAllocator::clear() {
   invalidate();
   kv_geometries_.clear();
   last_decode_resident_keys_.clear();
+  expert_cache_live_ = false;
   session_pinned_keys_.clear();
   other_phase_off_gpu_keys_.clear();
   has_fixed_host_tiers_ = false;
@@ -1130,6 +1174,11 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     const char* berr = req.api->last_error ? req.api->last_error() : "resource publish failed";
     out.error = std::string("PlanAllocator::prepare ") + op + " failed: " + (berr ? berr : "unknown error");
     return out;
+  }
+  expert_cache_live_ = false;
+  if (p.phase == 1 && req.expert_cache && req.api->expert_cache_stats) {
+    flyx_expert_cache_stats cache{};
+    expert_cache_live_ = req.api->expert_cache_stats(req.bmodel, &cache) == 0 && cache.layers > 0;
   }
 
   // Reconcile allocator-owned host-tier facts against the backend's actual post-publish live backing (ABI 120)

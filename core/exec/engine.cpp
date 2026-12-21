@@ -294,6 +294,7 @@ void apply_environment(EngineOptions* o) {
     o->decode_stream = *b;
     o->decode_stream_all = false;
   }
+  if (o->decode_experts < 0) o->decode_experts = os::env_int(env::kDecodeExperts, -1, -1, 1 << 20);
 }
 
 namespace {
@@ -2550,6 +2551,9 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights
   //    session (`session_pinned_keys_`) so prefill/decode transitions never re-tier.
   decode_layout_published_ = false;
   active_resource_phase_ = -1;
+  // Whether the decode rounds may replace the experts a layout keeps on the device (RuntimeStateSnapshot::expert_cache).
+  flyx_expert_cache_stats cache{};
+  expert_cache_ = api_->expert_cache_stats && api_->expert_cache_stats(bm_, &cache) == 0 && cache.enabled;
   plan::UnifiedPlan pre_decode_plan;
   if (unified_manifest_load_ && hardware_speeds_.valid()) {
     // Skeleton load: solve steady decode layout on live free VRAM before phase=2 so Stage 1 places all decode-resident
@@ -3286,6 +3290,8 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.pageable_weights_only = pageable_weights_only;
     st.decode_streamed_weights = opt_.decode_stream;
     st.decode_stream_all = opt_.decode_stream && opt_.decode_stream_all;
+    st.expert_cache = expert_cache_;
+    st.decode_experts = opt_.decode_experts;
     st.decode_sessions = sessions_.limit() == 0 ? 2 : std::max(1, sessions_.limit());
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);

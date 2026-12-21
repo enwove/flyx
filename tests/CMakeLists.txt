@@ -1329,6 +1329,12 @@ if(TARGET flyx-cuda)
   # Rounds of several sequences on a stack of hyper-connections (regions/batch_hc.cpp): fused and generic layers.
   add_test(NAME qwen4exp_cuda_shared COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda shared)
   set_tests_properties(qwen4exp_cuda_shared PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
+  # The decode expert cache: MoE models with most of their experts in host memory, against the same with none there.
+  flyx_add_unit_test(expert_cache_test e2e/expert_cache_test.cpp)
+  add_dependencies(expert_cache_test flyx-cuda)
+  add_test(NAME expert_cache_cuda COMMAND expert_cache_test ${qwen4exp_assets} ${ASSETS} ${nemochonk_assets})
+  set_tests_properties(expert_cache_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;gguf_assets;nemochonk_models"
+                       LABELS "gpu;golden")
   # NemoChonk on CUDA: the logits, greedy, MTP and state cases, long prompts among them, with the generic regions
   # (fusion=0) checked to give the fused regions' bits; and the same cases on fusion=0.
   add_dependencies(nemochonk_e2e_test flyx-cuda)

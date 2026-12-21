@@ -874,6 +874,157 @@ void test_long_prompt_layer_major() {
                        std::to_string(trips) + " < 4)");
 }
 
+// Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): every layer gets the
+// same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the device holds
+// already stay; no layer of them computes its misses on the CPU; a layer whose host copies the GPU cannot read keeps
+// the planner's own split, and where no layer takes the cache the layout is the one without it.
+void test_expert_cache_layout() {
+  MoeShape sh;
+  sh.layers = 12;
+  sh.experts = 64;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh);
+  rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
+  rig.hw.cpu_cold_bytes_per_ms = 200.0e6;  // a CPU that beats the bus where misses are not rare
+  rig.hw.cpu_cold_flops_per_ms = 50.0e9;
+  rig.hw.cpu_cold_bit_exact_with_gpu = true;
+  rig.hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE |
+                                                       FLYX_COLD_CAP_CPU_EXACT | FLYX_COLD_CAP_GPU_MAPPED);
+  rig.req.work.rows = 1;
+  rig.req.work.pos_begin = 4096;
+  rig.req.work.is_decode_round = true;
+  rig.req.work.allow_host_compute = true;
+  auto solve = [&](UnifiedPlanner& planner, bool use_cache = false) {
+    UnifiedPlan p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), use_cache);
+    check(p.ok, "expert cache: plan ok: " + p.error);
+    check(p.walk_result.peak_bytes <= rig.req.state.budgets.device_bytes, "expert cache: within the device budget");
+    return p;
+  };
+  struct Held {
+    std::vector<int> n;
+    uint64_t bytes = 0;
+    bool hottest = true;  // no cold expert of a layer has a higher prior than a resident one
+  };
+  auto held = [&](const UnifiedPlan& p) {
+    Held h;
+    h.n.assign(size_t(sh.layers), 0);
+    std::vector<double> least(size_t(sh.layers), 1e300), most(size_t(sh.layers), -1.0);
+    for (const auto& o : p.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      const size_t l = size_t(o.owner.index);
+      if (p.resident_keys.count(o.key)) {
+        ++h.n[l];
+        h.bytes += o.bytes;
+        least[l] = std::min(least[l], double(o.prior_heat));
+      } else {
+        most[l] = std::max(most[l], double(o.prior_heat));
+      }
+    }
+    for (size_t l = 0; l < h.n.size(); ++l) h.hottest &= most[l] <= least[l];
+    return h;
+  };
+  auto spread = [](const std::vector<int>& n) {
+    return *std::max_element(n.begin(), n.end()) - *std::min_element(n.begin(), n.end());
+  };
+  UnifiedPlanner planner;
+  const UnifiedPlan fixed = solve(planner, /*use_cache=*/true);
+  const Held a = held(fixed);
+  rig.req.state.expert_cache = true;
+  const UnifiedPlan cached = solve(planner, /*use_cache=*/true);  // (the layout cache tells the two apart)
+  const Held b = held(cached);
+  std::printf("  expert cache: %d..%d experts a layer (fixed set %d..%d of %d), %.0f MiB (%.0f)\n",
+              *std::min_element(b.n.begin(), b.n.end()), *std::max_element(b.n.begin(), b.n.end()),
+              *std::min_element(a.n.begin(), a.n.end()), *std::max_element(a.n.begin(), a.n.end()), sh.experts,
+              double(b.bytes) / double(kMiB), double(a.bytes) / double(kMiB));
+  check(spread(a.n) > 1, "expert cache: the fixed set's layers differ");
+  check(spread(b.n) <= 1, "expert cache: every layer holds the same number of experts");
+  check(b.n[0] >= sh.top_k && b.n[0] < sh.experts,
+        "expert cache: some of the experts, no fewer than a round routes to");
+  check(b.hottest, "expert cache: a layer's hottest experts");
+
+  // What the device holds stays, whatever the priors say: here each layer's hottest resident was replaced by its coldest
+  // expert.  And with no priors at all, where the layout would else be the first experts of each layer.
+  auto traded = [&](const UnifiedPlan& p) {
+    std::vector<const interfaces::ResourceObject*> out(size_t(sh.layers)), in(size_t(sh.layers));
+    for (const auto& o : p.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      const size_t l = size_t(o.owner.index);
+      if (p.resident_keys.count(o.key)) {
+        if (!out[l] || o.prior_heat > out[l]->prior_heat) out[l] = &o;
+      } else if (!in[l] || o.prior_heat <= in[l]->prior_heat) {
+        in[l] = &o;
+      }
+    }
+    KeySet holds = p.resident_keys;
+    for (size_t l = 0; l < out.size(); ++l) {
+      holds.erase(out[l]->key);
+      holds.insert(in[l]->key);
+    }
+    return holds;
+  };
+  rig.req.amortization.expert_swap_rounds = 4096;  // (a fixed set's residents would go for any hotter expert)
+  rig.req.state.prev_decode_resident_keys = traded(cached);
+  check(solve(planner).resident_keys == rig.req.state.prev_decode_resident_keys,
+        "expert cache: a layout solved anew keeps the experts the rounds brought in");
+  rig.req.state.prev_decode_resident_keys.clear();
+  const auto with_priors = rig.req.build_manifest;
+  rig.req.build_manifest = [&](const ManifestRequest& mr) {
+    ResourceManifest m = with_priors(mr);
+    for (auto& o : m.objects) o.prior_heat = 0.0;
+    return m;
+  };
+  rig.req.state.prev_decode_resident_keys = traded(solve(planner));
+  check(solve(planner).resident_keys == rig.req.state.prev_decode_resident_keys,
+        "expert cache: and where nothing ranks a layer's experts");
+  rig.req.state.prev_decode_resident_keys.clear();
+  rig.req.build_manifest = with_priors;
+
+  // At most so many experts a layer (the diagnostic option), with the cache and without it: the many misses then go to
+  // the CPU, but for the cache's layers.
+  rig.req.state.decode_experts = sh.top_k + 3;
+  const UnifiedPlan few = solve(planner);
+  for (int n : held(few).n) check(n == sh.top_k + 3, "expert cache: decode_experts bounds every layer");
+  check(few.host_compute_keys.empty(), "expert cache: no layer computes its misses on the CPU");
+  rig.req.state.expert_cache = false;
+  const UnifiedPlan few_fixed = solve(planner);
+  for (int n : held(few_fixed).n) check(n <= sh.top_k + 3, "decode_experts bounds a fixed set of residents");
+  check(!few_fixed.host_compute_keys.empty(), "a fixed set of few residents leaves its misses to the CPU here");
+  rig.req.state.expert_cache = true;
+  rig.req.state.decode_experts = sh.top_k - 1;  // fewer than a round routes to: not a cache's
+  check(held(solve(planner)).n[0] <= sh.top_k - 1, "decode_experts below top_k");
+  rig.req.state.decode_experts = -1;
+
+  // One layer's experts have pageable host copies, which no kernel reads: it keeps the split it has without the cache,
+  // and the other layers share the rest.
+  const size_t odd = size_t(std::max_element(a.n.begin(), a.n.end()) - a.n.begin());
+  rig.req.state.host_tiers_fixed = true;
+  for (const auto& o : cached.manifest->objects)
+    if (o.kind == ObjectKind::expert_group && size_t(o.owner.index) == odd)
+      rig.req.state.fixed_host_pageable_keys.insert(o.key);
+  rig.req.state.expert_cache = false;
+  const int alone = held(solve(planner)).n[odd];
+  rig.req.state.expert_cache = true;
+  std::vector<int> others = held(solve(planner)).n;
+  const int beside = others[odd];
+  others.erase(others.begin() + std::ptrdiff_t(odd));
+  check(beside == alone && beside > *std::max_element(others.begin(), others.end()) + 1 && spread(others) <= 1,
+        "expert cache: a layer without pinned host copies keeps its split (" + std::to_string(beside) + " of " +
+            std::to_string(alone) + "), the others share");
+
+  // No layer takes the cache (here every layer's host copies are pageable): the layout is the one without it, the
+  // experts the device holds priced as a fixed set's residents, which go for hotter experts.
+  for (const auto& o : cached.manifest->objects)
+    if (o.kind == ObjectKind::expert_group) rig.req.state.fixed_host_pageable_keys.insert(o.key);
+  rig.req.state.prev_decode_resident_keys = traded(cached);
+  rig.req.state.expert_cache = false;
+  const UnifiedPlan none = solve(planner);
+  rig.req.state.expert_cache = true;
+  const UnifiedPlan none_cached = solve(planner);
+  check(none_cached.resident_keys == none.resident_keys && none_cached.host_compute_keys == none.host_compute_keys &&
+            none.resident_keys != rig.req.state.prev_decode_resident_keys,
+        "expert cache: where no layer takes it, the layout it has without it");
+}
+
 void test_dflash2_host_codebooks_placement() {
   auto make_rig = [](bool sparse_codebooks) {
     MoeShape sh;
@@ -1810,6 +1961,7 @@ int main(int argc, char** argv) {
   }
   test_active_state_bytes_match_reference();
   test_walk_digest();
+  test_expert_cache_layout();
   test_dflash2_host_codebooks_placement();
   test_holds_all_of();
   test_drafter_weights_by_draft_share();

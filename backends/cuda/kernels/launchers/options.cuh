@@ -203,6 +203,8 @@ struct KernelOptions {
                                 // the weighted sums of the down pairs in float4
   bool moe_group_wide = true;   // a prompt pass's routed pairs grouped into expert tiles by 1024 threads, the
                                 // experts' ids read once in one batch (group_tasks)
+  bool moe_tables = true;       // a paged MoE layer's experts read through its group tables where a kernel takes them;
+                                // off (tests): each group at its own address (the per-group loop)
   bool moe_pairs_f16 = false;   // a prompt pass's MoE down pairs in binary16 where its expert kernels write them so
                                 // (moe_down_pairs16): auto resolves to on for NVFP4 expert files and off for GGML-type
                                 // MoE files (numerics.md, moe_pairs_f16)

@@ -162,6 +162,13 @@ struct RuntimeStateSnapshot {
   // With decode_streamed_weights, every dense layer is streamed in decode, resident or not (FLYX_DECODE_STREAM=all: the
   // tests' way to run the streamed rounds on models the device holds whole).
   bool decode_stream_all = false;
+  // Decode rounds may replace a layer's resident experts by the ones they route to (flyx_expert_cache_stats::enabled),
+  // where every expert of the layer is an object of its own with its host copy pinned.  A decode layout then gives such
+  // layers equal shares of the experts' room, keeps the residents it finds, and leaves their cold experts to the GPU.
+  // Every other layer is planned as it is without the flag.
+  bool expert_cache = false;
+  // The most experts of a layer a decode layout keeps on the device (FLYX_DECODE_EXPERTS; -1: what the budget holds).
+  int decode_experts = -1;
   // Concurrent decode sessions the scheduler may batch over a single host_read sweep (1: single-session CLI/bench;
   // >= 2: multi-session server, priced by core/plan/dense_offload.h).
   int decode_sessions = 1;
@@ -471,6 +478,8 @@ class UnifiedPlanner {
     bool single_copy_experts = false;
     bool decode_streamed_weights = false;
     bool decode_stream_all = false;
+    bool expert_cache = false;
+    int decode_experts = -1;
     int decode_sessions = 1;
     uint64_t dense_cpu_fits_hash = 0;  // PlanRequest::dense_cpu_fits, every field
     int round_width = 0;

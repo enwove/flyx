@@ -2255,7 +2255,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       if (const int rc = alloc_prefill_buffers(m, p.get(), prog->max_rows); rc != 0) return rc;
       if (!p->temporary) {
         try {
-          std::lock_guard<std::mutex> lock(m->prefill_mu);
+          std::lock_guard lock(m->prefill_mu);
           m->owned_prefill_widths.insert(explicit_layout.sub_rows ? explicit_layout.sub_rows : p->max_rows);
         } catch (const std::exception& e) {
           free_prefill_buffers(m, p.get());
@@ -2264,7 +2264,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       }
     } else {
       if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;
-      std::lock_guard<std::mutex> lock(m->prefill_mu);
+      std::lock_guard lock(m->prefill_mu);
       m->prefill_plans.insert(prog->max_rows);
     }
   }
@@ -2279,7 +2279,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   if (p->phase == FLYX_PHASE_ROUND && !(p->tree && !p->drafted_tree)) plan_lowered(m, p.get());
   if (p->phase == FLYX_PHASE_ROUND) m->round_rows = std::max(m->round_rows, std::min(p->max_rows, FLYX_MAX_ROWS));
   if (p->phase == FLYX_PHASE_ROUND) {
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    std::lock_guard lock(m->prefill_mu);
     m->round_plan_rows.insert(p->max_rows);
   }
   // (a wide tree reads no strata copy: validate_round)
@@ -2291,20 +2291,20 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
 void plan_free(flyx_plan* p) {
   if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
   if (p && p->phase == FLYX_PHASE_ROUND && p->m) {
-    std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+    std::lock_guard lock(p->m->prefill_mu);
     if (const auto it = p->m->round_plan_rows.find(p->max_rows); it != p->m->round_plan_rows.end())
       p->m->round_plan_rows.erase(it);
   }
   if (p && p->owned_prefill_alloc) {
     if (!p->temporary) {
       const int width = p->owned_layer_major.sub_rows ? p->owned_layer_major.sub_rows : p->max_rows;
-      std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+      std::lock_guard lock(p->m->prefill_mu);
       auto& widths = p->m->owned_prefill_widths;
       if (const auto at = widths.find(width); at != widths.end()) widths.erase(at);
     }
     free_prefill_buffers(p->m, p);
   } else if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered
-    std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+    std::lock_guard lock(p->m->prefill_mu);
     if (const auto it = p->m->prefill_plans.find(p->max_rows); it != p->m->prefill_plans.end())
       p->m->prefill_plans.erase(it);
   }

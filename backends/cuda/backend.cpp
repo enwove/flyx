@@ -13,6 +13,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/kept_state.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/runtime/module_loading.h"
@@ -587,6 +588,16 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("expert_hybrid_wait_us", &BackendOptions::expert_hybrid_wait_us),
       flag_opt("expert_gather", &BackendOptions::expert_gather),
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
+      {"expert_cache_mb",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == "auto" || val == "-1") return o->expert_cache_mb = -1, true;
+         return parse_whole_val(key, val, &o->expert_cache_mb, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_cache_mb == def.expert_cache_mb ? "" : "expert_cache_mb=" + std::to_string(o.expert_cache_mb);
+       }},
+      whole_opt("expert_cache_static", &BackendOptions::expert_cache_static),
+      whole_opt("expert_cache_prior", &BackendOptions::expert_cache_prior),
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
@@ -958,6 +969,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("moe_nvfp4_tile", &KernelOptions::moe_nvfp4_tile, {"16", "64"}),
       kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
       kernel_flag_opt("moe_group_wide", &KernelOptions::moe_group_wide),
+      kernel_flag_opt("moe_tables", &KernelOptions::moe_tables),
       kernel_flag_opt("norm_a4", &KernelOptions::norm_a4),
       kernel_flag_opt("prefill_proj_fuse", &KernelOptions::prefill_proj_fuse),
       kernel_flag_opt("attn_rb_stage", &KernelOptions::attn_rb_stage),
@@ -1904,15 +1916,18 @@ static void drain_model_weight_streams(flyx_bmodel* m) {
     if (m->batch->side.st) CK(cudaStreamSynchronize(m->batch->side.st));
     m->batch->drain_seq_sides();
   }
-  std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-  for (flyx_seq* seq : m->active_seqs) {
-    if (!seq) continue;
-    if (seq->st) CK(cudaStreamSynchronize(seq->st));
-    if (seq->side.st) CK(cudaStreamSynchronize(seq->side.st));
-    if (seq->expert_side.st) CK(cudaStreamSynchronize(seq->expert_side.st));
-    if (seq->ahead_side.st) CK(cudaStreamSynchronize(seq->ahead_side.st));
-    if (seq->gather_side.st) CK(cudaStreamSynchronize(seq->gather_side.st));
+  {
+    std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+    for (flyx_seq* seq : m->active_seqs) {
+      if (!seq) continue;
+      if (seq->st) CK(cudaStreamSynchronize(seq->st));
+      if (seq->side.st) CK(cudaStreamSynchronize(seq->side.st));
+      if (seq->expert_side.st) CK(cudaStreamSynchronize(seq->expert_side.st));
+      if (seq->ahead_side.st) CK(cudaStreamSynchronize(seq->ahead_side.st));
+      if (seq->gather_side.st) CK(cudaStreamSynchronize(seq->gather_side.st));
+    }
   }
+  paged::sync_expert_cache(m);  // the rounds are done: the object table names the experts they left on the device
 }
 
 static size_t compute_live_pinned_ceiling(const flyx_bmodel* m) {
@@ -1974,7 +1989,7 @@ static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
   // Both locks are held through the handler: launch, prefill, rewind and checkpoint read the plan it clears under
   // residency_mu shared, and every other user of the direct K/V holds it gives back takes prefill_mu.
   std::unique_lock<std::shared_mutex> residency(m->residency_mu);
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  std::lock_guard lock(m->prefill_mu);
   try {
     paged::ensure_runtime(m);
     if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != 3u) {
@@ -2011,7 +2026,7 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
   if (!vmm_supported()) return fail("place_weights: CUDA VMM is not supported on this device");
   // Both locks are held through the handler, as in reserve_resources.
   std::unique_lock<std::shared_mutex> residency(m->residency_mu);
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  std::lock_guard lock(m->prefill_mu);
   try {
     // ABI 114: core's reader for deferred expert packing, scoped strictly to this call.
     struct PackReads {
@@ -2065,7 +2080,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
   // Both locks are held through the handler, as in reserve_resources: it clears the plan or, with paged weights,
   // reclaims pinned memory, trims the device pool and reports the objects' live host tiers.
   std::unique_lock<std::shared_mutex> residency(m->residency_mu);
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  std::lock_guard lock(m->prefill_mu);
   try {
     paged::ensure_runtime(m);
     const auto pub_t0 = std::chrono::steady_clock::now();
@@ -2079,7 +2094,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     // Drain only the streams on this model that can access migrating weight objects, and only when the resident
     // pin set or bound weight base pointers actually change (B3: never cudaDeviceSynchronize).
     if (paged::has_paged_weights(m) &&
-        ((m->paged->has_plan() && m->paged->plan_phase() != phase) ||
+        (paged::expert_cache_dirty(m) || (m->paged->has_plan() && m->paged->plan_phase() != phase) ||
          paged::plan_changes_paged_weights(m, plan, phase))) {
       drain_model_weight_streams(m);
     }
@@ -2305,6 +2320,36 @@ static int enter_decode(flyx_bmodel* m, const flyx_res_pass_plan* plan) {
   return enter_pass_plan(m, plan, /*is_decode=*/true);
 }
 
+// ABI 142: what the decode rounds' expert cache moved and found (runtime/paged/expert_cache.h), once every round
+// launched is done.
+template <class Read>
+static int after_expert_rounds(flyx_bmodel* m, const char* op, Read&& read) {
+  if (!m) return fail(std::string(op) + ": null model");
+  if (device_lost()) return fail_device_lost();
+  std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+  std::lock_guard lock(m->prefill_mu);
+  try {
+    if (paged::expert_cache_dirty(m)) drain_model_weight_streams(m);
+    return read();
+  } catch (const std::exception& e) {
+    return fail_exception(e, std::string(op) + ": ");
+  }
+}
+
+static int expert_cache_moves(flyx_bmodel* m, flyx_expert_move* moves, uint32_t capacity, uint32_t* n) {
+  if (!n || (capacity && !moves)) return fail("expert_cache_moves: missing output");
+  return after_expert_rounds(m, "expert_cache_moves",
+                             [&] { return paged::take_expert_moves(m, moves, capacity, n); });
+}
+
+static int expert_cache_stats(flyx_bmodel* m, flyx_expert_cache_stats* out) {
+  if (!out) return fail("expert_cache_stats: missing output");
+  return after_expert_rounds(m, "expert_cache_stats", [&] {
+    paged::read_expert_cache_stats(m, out);
+    return 0;
+  });
+}
+
 // ABI 90 (PR 4) read-only observation hook: a target MoE layer's router hit counters.
 int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows, uint64_t* per_expert,
                 int32_t n_per_expert) {
@@ -2422,6 +2467,8 @@ const flyx_backend_api kApi = {
     prefetch_inputs,      // ABI 131: host-side read-ahead of PLE rows and on-disk vision weights
     seq_commit,           // ABI 137: runtime/runner.cpp
     checkpoint_drop,
+    expert_cache_moves,   // ABI 142
+    expert_cache_stats,
 };
 
 }  // namespace flyx::cuda

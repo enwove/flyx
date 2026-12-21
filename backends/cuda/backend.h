@@ -284,6 +284,11 @@ struct BackendOptions {
   bool draft_kv16 = false;       // draft_kv=16: the MTP layer's cache in binary16 beside the target's FP8
   bool expert_gather = true;
   bool expert_overlap = true;  // gathered rounds copy only host-resident experts, beside the device-resident GEMMs
+  // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
+  // rounds may replace (-1: every resident expert with a host copy; 0: none, no cache); expert_cache_static, the
+  // percent of a layer's residents, the hottest, that keep their place; expert_cache_prior, how many rounds later than
+  // it was an expert of the layer's highest routing prior counts as used (the others in proportion).
+  int expert_cache_mb = -1, expert_cache_static = 0, expert_cache_prior = 0;
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
@@ -1053,6 +1058,17 @@ struct SkeletonData;
 struct SkeletonDataDeleter {
   void operator()(SkeletonData* p) const noexcept;
 };
+// flyx_bmodel::prefill_mu's mutex, which comes before an expert cache turn's in the lock order: asked for under a turn
+// (paged::ExpertCacheTurn::held), it throws std::logic_error.
+class PrefillMutex {
+ public:
+  void lock();
+  bool try_lock();
+  void unlock() noexcept { mu_.unlock(); }
+
+ private:
+  std::mutex mu_;
+};
 }  // namespace flyx::cuda
 
 // Device and pinned allocations outlive all model-owned DMA streams and graph handles.
@@ -1250,7 +1266,9 @@ struct flyx_bmodel : ModelAllocations {
   cudaEvent_t prefill_ev = nullptr;  // the last prefill pass that used prefill_bufs
   // Held from a pass's wait for prefill_ev to its record, and while the buffers are replaced: sessions on two
   // threads take them one pass after the other.
-  std::mutex prefill_mu;  // lock order: residency_mu, batch->mu, graph_mu, prefill_mu, active_seqs_mu
+  // Lock order: residency_mu, batch->mu, graph_mu, prefill_mu, the expert cache's (paged::ExpertCacheTurn),
+  // active_seqs_mu.
+  flyx::cuda::PrefillMutex prefill_mu;
   // The QSA caches' reuse distances over every session's rounds (QsaCtl::reuse, collected at request boundaries and
   // when a session ends: qsa_collect), what seq_size prices a cache of a layout with (qsa_round_bytes).
   struct QsaReuse {
@@ -1269,6 +1287,7 @@ struct flyx_bmodel : ModelAllocations {
   std::atomic<long> loop_together{0}, loop_each{0};
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
+  // Taken through lock_round_graphs.
   std::mutex graph_mu;
   int targets = 0;  // the classes given to round plans' targets so far (PlanGraph::target; graph_mu)
   // How many decode publishes changed a paged gather flag (update_paged_gather_flags, under prefill_mu, so without
@@ -2659,6 +2678,9 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
 // them (round_graph_size).
 void load_graph_kernels(cudaGraph_t g);
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
+// graph_mu, which comes before an expert cache turn's mutex in the lock order (flyx_bmodel::prefill_mu): asked for
+// under a turn, it throws std::logic_error.
+std::unique_lock<std::mutex> lock_round_graphs(const flyx_bmodel* m);
 // A captured graph's bytes as the plan's count, where the plan has none or one of fewer `flips`: the model's
 // gather_flips as the caller read them ahead of the capture.
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips);

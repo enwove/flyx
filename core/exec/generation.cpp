@@ -1216,6 +1216,8 @@ bool Generation::ensure_decode_home(std::string* err) {
 
 void Generation::unified_check_mid_decode_heat_rebalance() {
   if (!unified_active_ || !launching_ || batched_ || unified_replan_due_) return;
+  // (A live expert cache: the rounds themselves bring in the experts they route to.)
+  if (const exec::PlanAllocator* alloc = unified_loop_.context().allocator; alloc && alloc->expert_cache_live()) return;
   const int64_t remaining_tok = (max_new_ > 0) ? std::max<int64_t>(0, max_new_ - int64_t(emitted_)) : 0;
   if (max_new_ > 0 && remaining_tok < 64) return;
   std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());

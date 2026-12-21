@@ -635,6 +635,9 @@ struct MoeBlock {
   bool paged_hybrid_down = false;
   bool paged_hybrid_ready = false;
   bool paged_any_cpu_compute = false;     // true iff >= 1 off-GPU expert_group declares FLYX_RES_COMPUTE_CPU
+  // Set while the decode plan's rounds run the layer's expert cache (paged/expert_cache.h): the tables a round plans
+  // with once it has routed, ahead of the GEMMs that read them.
+  const ExpertCacheTables* paged_cache = nullptr;
   bool paged_any_pageable_cold = false;   // true iff >= 1 off-GPU expert_group stays in PageablePool during decode
 };
 

@@ -117,6 +117,7 @@
         "FLYX_SPEC_TRACE": "",
         "FLYX_STRATA_PROFILE_DIR": "",
         "FLYX_LOAD_READS": "",
+        "FLYX_DECODE_EXPERTS": "",
         "FLYX_DECODE_STREAM": "",
         "FLYX_API_KEY": "",
         "FLYX_KEY": "",

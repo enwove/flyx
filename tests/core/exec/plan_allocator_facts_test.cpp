@@ -1707,6 +1707,61 @@ void test_multi_session_batched_decode_fast_path() {
   CHECK(f.mock.calls == 7);
 }
 
+// Experts that changed places while rounds ran (flyx_backend_api::expert_cache_moves): the bound facts name what the
+// device holds, move by move, the next layout keeps each expert at the pool bytes it came to, and the bound plan stays
+// active.  Nothing is learnt before a decode layout was bound or under a prompt's; once the allocator forgot what it
+// bound, the decode residents the next solve keeps are still renamed.
+void test_exchange_residents() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  uint64_t e[kExperts];
+  for (int i = 0; i < kExperts; ++i) e[i] = key_at(ids.exp[i]);
+  const flyx_expert_move first{e[0], e[3]};
+  CHECK(!f.alloc.exchange_residents(&first, 1));  // nothing bound yet
+
+  const UnifiedPlan d = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xE1);
+  AllocateRequest other = f.req(&d);
+  other.work.session_id = 9;
+  CHECK(f.alloc.prepare(f.req(&d)).ok && f.alloc.prepare(other).ok);
+  const std::shared_ptr<const ActiveWeightLayout> before = f.alloc.active_weights();
+  const uint64_t at0 = f.mock.bound.at(e[0]).pool_offset, at1 = f.mock.bound.at(e[1]).pool_offset;
+  CHECK(at0 != at1 && at0 != FLYX_RES_FIXED_VA && at1 != FLYX_RES_FIXED_VA);
+  const uint64_t epoch = f.alloc.epoch(), hash = f.alloc.last_decode_resident_hash();
+  CHECK(!f.alloc.exchange_residents(nullptr, 0) && f.alloc.epoch() == epoch);
+
+  // Expert 3 takes 0's place, 0 comes back in 1's, 2 takes 3's: the slots hold 2 and 0.
+  const flyx_expert_move moves[] = {{e[0], e[3]}, {e[1], e[0]}, {e[3], e[2]}};
+  CHECK(f.alloc.exchange_residents(moves, 3));
+  CHECK(f.alloc.epoch() != epoch && f.alloc.last_decode_resident_hash() != hash);
+  const KeySet& residents = f.alloc.last_decode_resident_keys();
+  CHECK(residents.count(e[2]) && residents.count(e[0]) && !residents.count(e[1]) && !residents.count(e[3]));
+  RuntimeStateSnapshot st;
+  f.alloc.fill_snapshot(&st);
+  CHECK(st.prev_decode_resident_keys == residents);
+  CHECK(st.active_weights && resident_keys(*st.active_weights).count(e[2]) && !st.active_weights->resident.count(e[1]));
+  CHECK(st.active_weights->resident.size() == before->resident.size());
+  CHECK(before->resident.count(e[1]) && !before->resident.count(e[2]));  // an earlier snapshot keeps its facts
+
+  // Both sessions' bound plans stay active, without a publish.
+  const int calls = f.mock.calls;
+  CHECK(f.alloc.prepare(f.req(&d)).already_active && f.alloc.prepare(other).already_active);
+  CHECK(f.mock.calls == calls);
+
+  // The layout solved from those facts leaves the experts where they are; a fresh packing would put 0 before 2.
+  const UnifiedPlan next = make_plan(1, 1, {0, 2}, /*kv_resident=*/true, 0xE2);
+  CHECK(f.alloc.prepare(f.req(&next)).ok && f.mock.calls == calls + 1);
+  CHECK(f.mock.bound.at(e[2]).pool_offset == at0);
+  CHECK(f.mock.bound.at(e[0]).pool_offset == at1);
+
+  // A prompt's layout, and none.
+  const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0xE3);
+  CHECK(f.alloc.prepare(f.req(&pf)).ok && !f.alloc.exchange_residents(&first, 1));
+  CHECK(f.alloc.prepare(f.req(&next)).ok);
+  f.alloc.invalidate();
+  CHECK(f.alloc.exchange_residents(&first, 1));  // e[0] out, e[3] in
+  CHECK(f.alloc.last_decode_resident_keys().count(e[3]) && !f.alloc.last_decode_resident_keys().count(e[0]));
+}
+
 // PlanAllocator::cache_ uses LRU eviction (retaining hot entries past 64 inserts and protecting active entries)
 // rather than cliff-clearing the entire cache at capacity.
 void test_compile_cache_lru_eviction() {
@@ -1903,6 +1958,7 @@ int main() {
   test_decode_pool_room_published_to_backend();
   test_prefill_stationary_soft_ceil_no_cascade();
   test_multi_session_batched_decode_fast_path();
+  test_exchange_residents();
   test_compile_cache_lru_eviction();
   test_typed_oom_classification_and_tier_reconcile();
   return flyx::test::finish("plan_allocator_facts_test");

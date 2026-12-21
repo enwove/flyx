@@ -14,6 +14,7 @@
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/kv_slot_policy.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
@@ -54,7 +55,7 @@ size_t demand_bytes(const flyx_seq::DemandBufEntry& d, int64_t end) {
 int kv_pool_usage(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out) {
   if (!m || !out || end < 0) return -1;
   *out = {};
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  std::lock_guard lock(m->prefill_mu);
   if (m->paged)
     m->paged->other_session_bytes(session_id, out->other_device, out->other_pinned, out->other_pageable);
   std::lock_guard<std::mutex> sequences(m->active_seqs_mu);
@@ -1836,7 +1837,7 @@ void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out
 // from one VMM slab when the driver supports VMM so tiered strata pools can
 // share the same physical memory during decode.
 int ensure_prefill_rows(flyx_bmodel* m, int rows) {
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  std::lock_guard lock(m->prefill_mu);
   if (device_lost()) return fail_device_lost();
   if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
   const bool want_lm = layer_major_for_rows(m, rows).sub_rows > 0;
@@ -1893,7 +1894,7 @@ void carve_pool_prefill(flyx_bmodel* m, flyx_plan* p, int rows) {
 // as the shared buffers are (ensure_prefill_rows): on Windows one allocation keeps kPagedFloor free and pieces
 // kPiecesFloor.
 int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
-  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  std::lock_guard lock(m->prefill_mu);
   const audit::Scope audit_scope("workspace", "loan prefill buffers");
   void* base = nullptr;
   size_t total = 0, held = 0;
@@ -1948,7 +1949,7 @@ void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p) {
   if (!p || !p->owned_prefill_alloc) return;
   if (p->owned_prefill_in_pool) {
     if (m) {
-      std::lock_guard<std::mutex> lock(m->prefill_mu);
+      std::lock_guard lock(m->prefill_mu);
       if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
     }
     p->owned_prefill_alloc = nullptr;
@@ -1959,7 +1960,7 @@ void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p) {
     return;
   }
   if (m) {
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    std::lock_guard lock(m->prefill_mu);
     if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
     if (p->owned_prefill_pieces)
       p->owned_prefill_pieces.reset();
@@ -2573,7 +2574,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   std::shared_lock residency(m->residency_mu);
   out->weights = m->bytes;
   {
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    std::lock_guard lock(m->prefill_mu);
     out->workspace = m->prefill_bytes + m->owned_prefill_bytes.load(std::memory_order_relaxed) +
                      m->qsa_stage_held.load(std::memory_order_acquire) +
                      m->prefill_embeds_cap * sizeof(float) +
@@ -4532,7 +4533,7 @@ void seq_free(flyx_seq* s) {
   }
   if (s && s->m && !s->capture_only) {
     flyx_bmodel* const bm = s->m;
-    std::lock_guard<std::mutex> plock(bm->prefill_mu);
+    std::lock_guard plock(bm->prefill_mu);
     {
       std::lock_guard<std::mutex> slock(bm->active_seqs_mu);
       auto& v = bm->active_seqs;
@@ -4553,6 +4554,7 @@ void seq_free(flyx_seq* s) {
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
   if (m && m->cpu_execution) detach_cpu_session(m, s);
+  if (m) paged::leave_expert_cache(m, s->st);
   delete s;
 }
 

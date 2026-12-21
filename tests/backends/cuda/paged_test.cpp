@@ -11,12 +11,14 @@
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/phase_switch.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
@@ -8834,6 +8836,220 @@ void test_exchange_contents_between_decode_plans() {
   rt.clear();
 }
 
+// Rounds of several sequences run on streams of their own, and while an expert cache is live each may move the experts
+// the next one reads: what a stream launches inside an ExpertCacheTurn runs after all that the last stream launched in
+// its own, also when that stream is given up since.  The first stream's work here is a host function that waits.
+void test_expert_cache_turns_follow_one_another() {
+  flyx_bmodel bm;
+  bm.paged_weights.reset(new PagedWeightsState);
+  ExpertCacheState& cache = bm.paged_weights->expert_cache;
+  CK(cudaEventCreateWithFlags(&cache.turn, cudaEventDisableTiming));
+  int* word = nullptr;
+  CK(cudaMalloc(&word, sizeof(int)));
+  cudaEvent_t second_done = nullptr;
+  CK(cudaEventCreateWithFlags(&second_done, cudaEventDisableTiming));
+  for (const bool live : {true, false})
+    for (const bool gone : {false, true}) {
+      cache.live_layers = live ? 3 : 0;
+      cache.last = nullptr;
+      cache.dirty = false;
+      std::atomic<bool> open{false};
+      cudaStream_t a = nullptr, b = nullptr;
+      CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking));
+      CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking));
+      {
+        ExpertCacheTurn turn(&bm, a);
+        CK(cudaLaunchHostFunc(
+            a, [](void* p) { while (!*static_cast<std::atomic<bool>*>(p)) std::this_thread::yield(); }, &open));
+      }
+      EXPECT(cache.dirty == live && expert_cache_dirty(&bm) == live);
+      if (gone) leave_expert_cache(&bm, a);
+      {
+        ExpertCacheTurn turn(&bm, b);
+        CK(cudaMemsetAsync(word, 1, sizeof(int), b));
+        CK(cudaEventRecord(second_done, b));
+      }
+      const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(live ? 100 : 5000);
+      bool ran = false;
+      while (!ran && std::chrono::steady_clock::now() < until) {
+        (void)cudaStreamQuery(a);  // (a query hands what is batched to the GPU)
+        ran = cudaEventQuery(second_done) == cudaSuccess;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      EXPECT(ran == !live);  // no cache: the streams run on their own
+      open = true;
+      CK(cudaStreamSynchronize(b));
+      CK(cudaStreamSynchronize(a));
+      CK(cudaStreamDestroy(a));
+      CK(cudaStreamDestroy(b));
+    }
+  CK(cudaEventDestroy(second_done));
+  CK(cudaFree(word));
+  cache.live_layers = 0;
+  cache.dirty = false;
+}
+
+// A turn's wait is for the last turn's end, which that turn recorded on its own stream as it ended: no turn records on
+// another's stream, which may be capturing a round's graph by then (a round is captured outside its turn).  Here a's
+// next round is captured while b's turn launches: the capture holds nothing of b's, and b's work runs.
+void test_expert_cache_turn_beside_a_capture() {
+  flyx_bmodel bm;
+  bm.paged_weights.reset(new PagedWeightsState);
+  ExpertCacheState& cache = bm.paged_weights->expert_cache;
+  CK(cudaEventCreateWithFlags(&cache.turn, cudaEventDisableTiming));
+  cache.live_layers = 1;
+  int* word = nullptr;
+  CK(cudaMalloc(&word, sizeof(int)));
+  CK(cudaMemset(word, 0, sizeof(int)));
+  cudaStream_t a = nullptr, b = nullptr;
+  CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking));
+  CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking));
+  {
+    ExpertCacheTurn turn(&bm, a);
+    CK(cudaMemsetAsync(word, 0, sizeof(int), a));
+    // The locks before the turn's in the lock order refuse a thread that holds one.
+    bool graphs = false, prompts = false;
+    try {
+      (void)lock_round_graphs(&bm);
+    } catch (const std::logic_error&) {
+      graphs = true;
+    }
+    try {
+      std::lock_guard lock(bm.prefill_mu);
+    } catch (const std::logic_error&) {
+      prompts = true;
+    }
+    EXPECT(graphs && prompts);
+  }
+  EXPECT(!ExpertCacheTurn::held());
+  { std::lock_guard lock(bm.prefill_mu); }  // (and take one that holds none)
+  cudaGraph_t graph = nullptr;
+  EXPECT(cudaStreamBeginCapture(a, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+  {
+    ExpertCacheTurn turn(&bm, b);
+    EXPECT(ExpertCacheTurn::held());
+    EXPECT(cudaMemsetAsync(word, 1, sizeof(int), b) == cudaSuccess);
+  }
+  EXPECT(!ExpertCacheTurn::held());
+  const cudaError_t ended = cudaStreamEndCapture(a, &graph);
+  EXPECT(ended == cudaSuccess && graph != nullptr);
+  size_t nodes = 1;
+  if (graph) EXPECT(cudaGraphGetNodes(graph, nullptr, &nodes) == cudaSuccess && nodes == 0);
+  int value = 0;
+  EXPECT(cudaStreamSynchronize(b) == cudaSuccess &&
+         cudaMemcpy(&value, word, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess && value == 0x01010101);
+  (void)cudaGetLastError();
+  if (graph) (void)cudaGraphDestroy(graph);
+  (void)cudaStreamSynchronize(a);
+  (void)cudaStreamDestroy(a);
+  (void)cudaStreamDestroy(b);
+  (void)cudaFree(word);
+  (void)cudaGetLastError();
+  cache.live_layers = 0;
+  cache.dirty = false;
+}
+
+// A slot's expert must be there to read again once another took its place: a resident whose host copy goes when it
+// moves (one copy, no pinned mirror kept) is no slot of a layer the cache seeds; with its mirror kept it is.
+void test_expert_cache_seeds_no_single_copy() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  constexpr int kExperts = 4;
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  ResourceManifest m;
+  int ex[kExperts];
+  for (int e = 0; e < kExperts; ++e) {
+    ResourceObject o;
+    o.name = "e" + std::to_string(e);
+    o.kind = ObjectKind::expert_group;
+    o.owner = {OwnerKind::layer, 3};
+    o.part = e;
+    o.expert_first = uint32_t(e);
+    o.expert_count = 1;
+    o.bytes = g;
+    o.key = default_object_key(o.kind, o.owner, e);
+    ex[e] = m.add_object(o);
+  }
+  m.visits = 1;
+  ResourceStep step;
+  step.kind = StepKind::layer;
+  step.name = "L3";
+  step.physical_layer = 3;
+  step.rows = 1;
+  for (const auto& o : m.objects) step.uses.push_back({o.id, 0, g, Access::read, 0, 0, 0, 0});
+  m.steps.push_back(step);
+  ManifestRequest req{};
+  req.phase = ManifestPhase::prefill;
+  req.rows = req.pass_rows = 1;
+  WalkPlan wp = floor_plan(m);
+  wp.keep.assign(m.objects.size(), Keep::host_read);
+  FlatResourcePlan load = flatten_resource_plan(m, walk(m, wp), req, 0, nullptr, &wp);
+  load.header.stream_arena_bytes = 8 * g;
+  place_flat(rt, load);
+  int tid[kExperts];
+  for (int e = 0; e < kExperts; ++e) {
+    tid[e] = rt.find_object_by_key(m.objects[size_t(ex[e])].key);
+    rt.objects().ensure_host_backing_range(tid[e], 0, g, HostTier::pinned);
+    rt.objects().add_host_valid_range(tid[e], 0, g);
+  }
+
+  // The layer: one MoE block that reads its experts through the group tables.
+  static uint8_t page;  // an address the host never reads
+  static const uint8_t* const bases_dev[1] = {&page};
+  auto& moe = bm.blocks.emplace_back().emplace<MoeBlock>();
+  moe.paged_group_bases_dev = bases_dev;
+  moe.paged_group_experts = 1;
+  for (ExpertMat* w : {&moe.gate_up, &moe.down}) {
+    w->blk.data = &page;
+    w->blk.q8 = true;
+  }
+  bm.paged_weights.reset(new PagedWeightsState);
+  PagedWeightsState& st = *bm.paged_weights;
+  ExpertLayer& el = st.expert_layers.emplace_back();
+  el.physical_layer = 3;
+  el.moe_blocks = {0};
+  el.n_experts = kExperts;
+  el.top_k = 1;
+  el.group_experts = 1;
+  el.groups.resize(kExperts);
+  for (int e = 0; e < kExperts; ++e) {
+    el.groups[size_t(e)].tid = tid[e];
+    el.groups[size_t(e)].first_expert = e;
+    el.groups[size_t(e)].count = 1;
+    el.groups[size_t(e)].slab_bytes = g;
+  }
+  st.hist_cached_for_gather = true;  // (no prompt routes to read)
+  ExpertCacheState& cache = st.expert_cache;
+  std::vector<uint8_t> image(size_t(1) << 16, 0);
+  static ExpertCacheHead head;  // (the device's tables: never read here)
+  cache.host = image.data();
+  cache.layers.resize(1);
+  cache.layers[0].tables.head = &head;
+  cache.layers[0].tables.bytes = g;
+  cache.layers[0].prompt_seen.assign(kExperts, 0);
+  std::vector<const uint8_t*> hosts(kExperts);
+  for (int e = 0; e < kExperts; ++e) hosts[size_t(e)] = rt.objects().get(tid[e]).host_ptr();
+  const std::vector<uint8_t> resident = {1, 1, 0, 0};
+
+  // Experts 0 and 1 on the device, 1's host copy released once it moves: 0 alone is a slot.
+  rt.objects().set_release_host_on_move(tid[1], true);
+  EXPECT(seed_expert_cache_layer(&bm, st, 0, hosts, hosts, resident, /*cold=*/true));
+  EXPECT(cache.layers[0].slot_tid == std::vector<int>{tid[0]});
+  EXPECT(expert_cache_slot_holds(st, 0, 0) && !expert_cache_slot_holds(st, 0, 1));
+  // Its pinned mirror kept: both are.
+  retire_expert_cache(st);
+  rt.mark_dual_copy_host(tid[1]);
+  EXPECT(seed_expert_cache_layer(&bm, st, 0, hosts, hosts, resident, /*cold=*/true));
+  EXPECT(cache.layers[0].slot_tid.size() == 2 && expert_cache_slot_holds(st, 0, 1));
+  retire_expert_cache(st);
+  cache.host = nullptr;
+  bm.paged_weights.reset();
+  rt.clear();
+}
+
 void test_resident_slot_validation() {
   PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
   const size_t g = rt.device_pool().granule();
@@ -10939,6 +11155,9 @@ int main() {
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_exchange_contents_between_decode_plans", test_exchange_contents_between_decode_plans);
+  run("test_expert_cache_turns_follow_one_another", test_expert_cache_turns_follow_one_another);
+  run("test_expert_cache_turn_beside_a_capture", test_expert_cache_turn_beside_a_capture);
+  run("test_expert_cache_seeds_no_single_copy", test_expert_cache_seeds_no_single_copy);
   run("test_resident_slot_validation", test_resident_slot_validation);
   run("test_settled_weights_stay_as_the_whole_publish_leaves_them",
       test_settled_weights_stay_as_the_whole_publish_leaves_them);

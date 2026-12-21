@@ -188,6 +188,46 @@ python tests/e2e/check_paged_experts.py --flyx build/bin/flyx \
   --reserve 6 --out-dir runs/paged-experts --long
 ```
 
+### Decode expert cache
+
+Where a decode layout leaves some of a layer's experts in pinned host memory, the experts it keeps on the
+device are a cache: a round that routes to a cold expert copies it over the one its layer used longest ago, and
+the layer's GEMMs read it from the device. The output is that of full residency bit for bit, since the device
+and the host hold the same bytes of every expert. The cache takes no memory of its own. Its slots are the pool
+bytes the plan gave the layer's resident experts, so the device budget and the prompt passes see what they see
+without it.
+
+**Which layers.** A layer takes the cache when each of its experts is an object of its own and all are of one
+size, when every expert has a pinned host copy the GPU reads in place, when its rounds read the experts through
+the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4 but on the vector kernels), when it has at
+least as many slots as a row routes to, and when no adapter is on its experts. An expert the plan holds without
+a host copy keeps its place. Other layers run as [routed experts](#routed-experts) do.
+
+**A round.** After the router, `expert_cache_plan` (one block) looks the round's distinct experts up in the
+layer's slots, gives each missing one the slot whose expert was routed to longest ago, never one the round
+itself needs, and rewrites the address table. `expert_cache_fill` then copies the missing experts from mapped
+host memory, one launch for all of them. Both are nodes of the round's captured graph, whose addresses do not
+change. Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are read from host memory.
+Rounds of one session or of several at once, and prompt passes, follow one another on the GPU while a cache is live.
+
+**Between rounds.** Before a layout is bound, and before the core solves one, the backend waits for the rounds
+and brings its object table to what the slots hold: two experts that changed places swap names, keys and host
+copies, and keep their addresses (`ObjectTable::exchange_contents`). The core learns the same exchanges
+(`flyx_backend_api::expert_cache_moves`), so the next layout is priced from what the device holds. A layout solved
+from older names is still correct, and copies the experts it names back in.
+
+**The plan.** With the cache on, the planner gives each of these layers the same part of its experts, within the
+bytes the fixed split would have used. It keeps the experts the device holds, so a new reply waits for no copies but
+of those the prompt passes overwrote. The first layout takes the hottest experts of the prompt's routes, of the
+[learned profile](#per-request-plans) or of the model's own priors. The order in which a reply's first rounds give
+slots up starts from the prompt's routes. None of these layers' misses go to the CPU. Every other layer is planned
+as it is without the cache. While the bound layout has a cache, a reply makes no mid-decode rebalance: its rounds
+bring in what they route to.
+
+The backend options `expert_cache_mb`, `expert_cache_static` and `expert_cache_prior`
+([server options](../server.md#execution-fusion-and-profiling)) size the cache and its policy.
+`FLYX_DECODE_EXPERTS` bounds the experts a layer keeps, to measure a smaller device.
+
 ## Dense layer streaming
 
 A plan can keep dense weights resident or stream them for the steps that need them. A streamed

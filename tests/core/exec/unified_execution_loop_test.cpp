@@ -184,6 +184,9 @@ HardwareSpeeds make_test_speeds() { return flyx::test::default_test_speeds(/*wit
 struct MockBackendState {
   int set_plan_calls = 0;
   int last_phase = -1;
+  std::vector<flyx_expert_move> moves;  // experts that changed places and the core has not taken
+  int moves_calls = 0;
+  int cache_layers = 0;  // the bound decode plan's layers with an expert cache
 };
 
 int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
@@ -4366,6 +4369,144 @@ void test_decode_bucket_transitions() {
   CHECK(w.decode_bucket_end(INT64_MAX, INT64_MAX) == INT64_MAX);
 }
 
+int mock_expert_cache_moves(flyx_bmodel* bm, flyx_expert_move* out, uint32_t capacity, uint32_t* n) {
+  auto* st = reinterpret_cast<MockBackendState*>(bm);
+  ++st->moves_calls;
+  *n = std::min<uint32_t>({capacity, uint32_t(st->moves.size()), 1u});  // one at a time: the loop asks until none is left
+  std::copy_n(st->moves.begin(), *n, out);
+  st->moves.erase(st->moves.begin(), st->moves.begin() + *n);
+  return st->moves.empty() ? 0 : 1;
+}
+
+int mock_expert_cache_stats(flyx_bmodel* bm, flyx_expert_cache_stats* out) {
+  *out = {};
+  out->enabled = 1;
+  out->layers = reinterpret_cast<MockBackendState*>(bm)->cache_layers;
+  return 0;
+}
+
+// Rounds that replace a layer's experts (flyx_backend_api::expert_cache_moves): a steady round asks nothing, the round
+// that solves a layout anew learns every move first and keeps the experts the device holds, also once the allocator
+// forgot what it bound.  A decode plan the backend gave no live cache layer asks nothing at all.
+void test_expert_moves_learnt_before_a_solve() {
+  auto model = make_synthetic_model();
+  HardwareSpeeds speeds = make_test_speeds();
+  speeds.cpu_cold_bytes_per_ms = 0.0;
+  speeds.cold_layer_caps.clear();
+  ExpertHeatTable heat;
+  UnifiedPlanner planner;
+  PlanAllocator allocator;
+  MockBackendState mock_bm{};
+  flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+  mock_api.expert_cache_moves = mock_expert_cache_moves;
+  mock_api.expert_cache_stats = mock_expert_cache_stats;
+  mock_bm.cache_layers = 1;
+
+  LoopContext lctx;
+  lctx.api = &mock_api;
+  lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
+  lctx.model = &model;
+  lctx.planner = &planner;
+  lctx.allocator = &allocator;
+  lctx.speeds = &speeds;
+  lctx.expert_heat = &heat;
+  lctx.model_name = "synthetic_moe";
+  lctx.decode_state_epoch = []() { return uint64_t(1); };
+  lctx.snapshot_state = [](const WorkBatch&) {
+    RuntimeStateSnapshot st;
+    st.budgets.device_bytes = 1800ull << 20;
+    st.budgets.pinned_bytes = 4096ull << 20;
+    st.budgets.ram_bytes = 8192ull << 20;
+    st.decode_budgets = st.budgets;
+    st.active_classes_mask = ~0u;
+    st.allow_layer_by_layer = true;
+    st.include_lent_in_arena = true;
+    st.expert_cache = true;
+    return st;
+  };
+  UnifiedExecutionLoop loop;
+  SessionBinding sb;
+  sb.session_id = 1;
+  sb.context_cap = 16384;
+  loop.bind(lctx, sb);
+  auto decode_at = [](int64_t pos) {
+    WorkBatch w;
+    w.rows = 1;
+    w.pos_begin = pos;
+    w.max_ctx = 16384;
+    w.session_id = 1;
+    w.is_decode_round = true;
+    return w;
+  };
+  WorkBatch prompt = decode_at(0);
+  prompt.is_decode_round = false;
+  prompt.rows = 512;
+  CHECK(loop.prepare_step(prompt).ok);
+  CHECK(loop.prepare_step(decode_at(512)).ok && allocator.active_phase() == 1 && allocator.expert_cache_live());
+
+  // A layer with experts on both sides.
+  std::vector<uint64_t> in, out;
+  for (int layer = 0; layer < 3 && (in.size() < 2 || out.size() < 2); ++layer) {
+    in.clear();
+    out.clear();
+    for (int g = 0; g < 8; ++g) {
+      const uint64_t k = default_object_key(ObjectKind::expert_group, {OwnerKind::layer, layer}, g);
+      (allocator.last_decode_resident_keys().count(k) ? out : in).push_back(k);
+    }
+  }
+  CHECK(in.size() >= 2 && out.size() >= 2);
+  if (in.size() < 2 || out.size() < 2) return;
+  mock_bm.moves = {{out[0], in[0]}, {out[1], in[1]}};
+  const std::vector<flyx_expert_move> moved = mock_bm.moves;
+
+  const int asked = mock_bm.moves_calls, published = mock_bm.set_plan_calls;
+  for (int i = 0; i < 5; ++i) CHECK(loop.prepare_decode_launch(decode_at(513 + i)).already_active);
+  CHECK(mock_bm.moves_calls == asked && mock_bm.set_plan_calls == published);
+
+  plan::KeySet held = allocator.last_decode_resident_keys();  // what the device holds by then
+  for (const flyx_expert_move& m : moved) {
+    held.erase(m.out_key);
+    held.insert(m.in_key);
+  }
+  CHECK(loop.prepare_decode_launch(decode_at(4096)).ok);  // the next bucket's layout
+  CHECK(mock_bm.moves.empty() && mock_bm.moves_calls > asked);
+  // (Its longer K/V may take some of their room.)
+  const plan::KeySet& next = allocator.last_decode_resident_keys();
+  CHECK(std::all_of(next.begin(), next.end(), [&](uint64_t k) { return held.count(k) == 1; }));
+  CHECK(std::any_of(moved.begin(), moved.end(), [&](const flyx_expert_move& m) { return next.count(m.in_key) == 1; }));
+
+  // The allocator forgets what it bound (a failed publish, a test's invalidate): the backend still holds it, rounds
+  // moved more since, and the layout solved next keeps those too.
+  auto trade = [&](const plan::KeySet& residents) {
+    for (int layer = 0; layer < 3; ++layer) {
+      std::optional<uint64_t> held_one, cold_one;
+      for (int g = 0; g < 8; ++g) {
+        const uint64_t k = default_object_key(ObjectKind::expert_group, {OwnerKind::layer, layer}, g);
+        (residents.count(k) ? held_one : cold_one) = k;
+      }
+      if (held_one && cold_one) return std::vector<flyx_expert_move>{{*held_one, *cold_one}};
+    }
+    return std::vector<flyx_expert_move>{};
+  };
+  mock_bm.moves = trade(next);
+  CHECK(mock_bm.moves.size() == 1);
+  if (mock_bm.moves.empty()) return;
+  const flyx_expert_move again = mock_bm.moves.front();
+  allocator.invalidate();
+  CHECK(loop.prepare_decode_launch(decode_at(4097)).ok && mock_bm.moves.empty());
+  const plan::KeySet& kept = allocator.last_decode_resident_keys();
+  CHECK(kept.count(again.in_key) == 1 && kept.count(again.out_key) == 0);
+
+  // A decode plan with no live layer (every expert on the device, or none the backend may replace): its rounds move
+  // nothing, and the core does not ask.
+  mock_bm.cache_layers = 0;
+  CHECK(loop.prepare_decode_launch(decode_at(8192)).ok && !allocator.expert_cache_live());
+  mock_bm.moves = trade(allocator.last_decode_resident_keys());
+  const int before = mock_bm.moves_calls;
+  CHECK(loop.prepare_decode_launch(decode_at(12288)).ok && mock_bm.moves_calls == before);
+  mock_bm.moves.clear();
+}
+
 // Solo and multi-session batched steady decode fast path: skips snapshot_state() and full re-plan on steady rounds
 // when decode_state_epoch matches, and still invalidates cleanly on phase switch, bucket crossing, heat rebalance,
 // speeds version bump, decode_state_epoch bump, planner cache clear, and multi-session layout eviction.
@@ -4587,6 +4728,7 @@ int main() {
   test_r6_amortization_policy_keys_home_and_wide();
   test_r6_policy_flip_changes_home_choice();
   test_r6_home_key_reads_rates_through_version_band();
+  test_expert_moves_learnt_before_a_solve();
   test_solo_and_batched_steady_decode_skips_snapshot_state();
   return flyx::test::finish("unified_execution_loop_test");
 }

@@ -66,6 +66,9 @@ struct AllocateRequest {
   uint64_t device_budget_ceiling_bytes = 0;
   // Only the bound shape changes between passes. All decisions belong to the original immutable solve.
   std::optional<plan::HandPlanShape> pass_shape;
+  // The backend may give a decode plan an expert cache (RuntimeStateSnapshot::expert_cache): after such a plan's
+  // publish the allocator asks whether it did (expert_cache_live).
+  bool expert_cache = false;
   const plan::HandPlanShape& shape() const { return pass_shape ? *pass_shape : plan->shape; }
 };
 
@@ -122,6 +125,17 @@ class PlanAllocator {
   // The backend's residency is no longer what this allocator bound: Engine's own publish_* paths call this BEFORE
   // their set_resource_plan, so a failed or throwing external call leaves the state unknown too.
   void invalidate() noexcept;
+
+  // Decode rounds let experts of the bound layout change places with cold ones (flyx_backend_api::expert_cache_moves):
+  // the facts about the bound state name what the device holds now, so the next layout is priced and packed from it.
+  // The bound plans of the sessions stay active: their residency is the backend's to keep.  After invalidate() the
+  // decode residents the next solve keeps are renamed (the backend still holds what it bound); under a prompt pass's
+  // plan nothing is.  Returns whether any fact changed.
+  bool exchange_residents(const flyx_expert_move* moves, size_t n);
+  // Whether the last decode plan published has a layer whose rounds replace its experts (flyx_expert_cache_stats::
+  // layers, asked after the publish where AllocateRequest::expert_cache): its rounds may move experts, which the core
+  // learns before it plans again.  A prompt pass's plan has none; invalidate() leaves it, as the backend does.
+  bool expert_cache_live() const noexcept { return expert_cache_live_; }
 
   // The room a decode pool may take past what its plan packs (plan::decode_pool_fragment_bytes), which the caller's
   // steady decode budget leaves out: prepare() adds it to a decode pass's device budget, both for the layout's hard
@@ -303,6 +317,7 @@ class PlanAllocator {
   // the shared decode weights layout is unchanged; cleared on invalidate(), phase=0, or any decode weight/tier change).
   std::vector<ActiveEntry> active_decode_keys_;
   int active_phase_ = -1;
+  bool expert_cache_live_ = false;  // expert_cache_live()
   bool active_kv_indexed_ = false;
   bool active_recheck_ = false;       // a prefill pass: its fast path re-checks active_peaks_ (budgets drift)
   plan::WalkResult active_peaks_;     // the bound walk's scalar peaks

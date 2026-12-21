@@ -198,6 +198,9 @@ struct EngineOptions {
   // FLYX_DECODE_STREAM=all: every dense layer streamed in decode, whatever fits (the tests' way to run streamed rounds
   // on models the device holds whole).
   bool decode_stream_all = false;
+  // FLYX_DECODE_EXPERTS: the most experts of a layer a decode layout keeps on the device (-1: what the budget holds).
+  // It measures a smaller card's decode on a larger one, and lets the tests read cold experts on models that fit.
+  int decode_experts = -1;
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;
@@ -763,6 +766,7 @@ class Engine {
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
   exec::PlacementOptions placement_;        // the backend options the planner follows
+  bool expert_cache_ = false;  // the backend's flyx_expert_cache_stats::enabled (RuntimeStateSnapshot::expert_cache)
   std::vector<plan::DenseCpuFit> dense_cpu_fits_;
   // What the lowered decode rounds and their pool take (compute_*), for the plans solved while they stay lowered.
   struct DecodeShape {
