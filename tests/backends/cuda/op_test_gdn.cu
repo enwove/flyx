@@ -5781,6 +5781,137 @@ void test_hc_prefill_tma_mix() {
                       static_cast<void*>(sc_m)})
         CK(cudaFree(p));
     }
+
+    // 5. Gate 4 regression: drafter-inflated Scratch (wider k_max / glu) bounded by target-only pass_* caps
+    //    must make identical gemm_blocks_i8_row_f32_takes / gemm_blocks / gemm_blocks_staged dispatch decisions
+    //    and bit-identical outputs vs the target-only Scratch.
+    {
+      const int M = 1024, K = 1024, N = 2048;
+      // Target scratch: k_max = 1024, need_glu = false -> f32_tail = 1024*1024*1.25 = 1.25 MiB (< W = 2 MiB -> false).
+      // Drafter-inflated scratch: k_max = 4096, need_glu = true -> physical f32_tail = 12 MiB (>= 2 MiB -> true without cap).
+      const int target_k = 1024, inflated_k = 4096;
+      const size_t t_bytes = scratch_bytes(M, target_k, true, false, false, false, kPlanesStaged);
+      const size_t i_bytes = scratch_bytes(M, inflated_k, true, false, true, false, kPlanesStaged);
+      void *t_mem = dev<uint8_t>(t_bytes), *i_mem = dev<uint8_t>(i_bytes);
+      Scratch t_sc = scratch_carve(t_mem, t_bytes, M, target_k, true, false, false, false, kPlanesStaged);
+      CK(cudaMemset(t_sc.q8_count, 0, kQ8Tiles * sizeof(int)));
+      CK(cudaMemset(t_sc.round_count, 0, t_sc.round_count_cap * sizeof(int)));
+      CK(cudaMemset(t_sc.side_count, 0, t_sc.side_count_cap * sizeof(int)));
+      Scratch i_sc_uncapped = scratch_carve(i_mem, i_bytes, M, inflated_k, true, false, true, false, kPlanesStaged);
+      CK(cudaMemset(i_sc_uncapped.q8_count, 0, kQ8Tiles * sizeof(int)));
+      CK(cudaMemset(i_sc_uncapped.round_count, 0, i_sc_uncapped.round_count_cap * sizeof(int)));
+      CK(cudaMemset(i_sc_uncapped.side_count, 0, i_sc_uncapped.side_count_cap * sizeof(int)));
+      Scratch i_sc_capped = i_sc_uncapped;
+      auto up256 = [](uintptr_t v) { return (v + 255) & ~uintptr_t(255); };
+      const uintptr_t t_reg_b_lo =
+          up256(reinterpret_cast<uintptr_t>(t_sc.q8_scale) + (t_sc.abuf_cap / 32) * sizeof(float));
+      const uintptr_t t_f32_lo = up256(reinterpret_cast<uintptr_t>(t_sc.q8_scale));
+      uintptr_t t_hi = reinterpret_cast<uintptr_t>(t_sc.run_sums) + (t_sc.abuf_cap / 16) * sizeof(float);
+      if (t_sc.glu) t_hi = std::max(t_hi, reinterpret_cast<uintptr_t>(t_sc.glu) + t_sc.glu_cap * sizeof(bf16));
+      i_sc_capped.pass_abuf_cap = t_sc.abuf_cap;
+      i_sc_capped.pass_reg_b_bytes = t_hi > t_reg_b_lo ? size_t(t_hi - t_reg_b_lo) : 0;
+      i_sc_capped.pass_f32_tail_bytes = t_hi > t_f32_lo ? size_t(t_hi - t_f32_lo) : 0;
+
+      const Vec xf = randv(size_t(M) * K);
+      const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+      const BlockLayout bl = blocks_layout(bt.dtype);
+      const std::vector<uint8_t> wb = random_blocks(bt, size_t(N) * K / 32);
+      std::vector<uint8_t> wpay(size_t(N) * K / 32 * bl.stride);
+      std::vector<uint16_t> wsc(size_t(N) * K / 32 * bl.scales);
+      blocks_pack(bt.dtype, wb.data(), size_t(N) * K / 32, wpay.data(), wsc.data());
+      float *d_xf = up(xf), *d_yt = dev<float>(size_t(M) * N), *d_yi = dev<float>(size_t(M) * N);
+      uint8_t* d_wpay = dev<uint8_t>(wpay.size());
+      uint16_t* d_wsc = dev<uint16_t>(wsc.size());
+      CK(cudaMemcpy(d_wpay, wpay.data(), wpay.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_wsc, wsc.data(), wsc.size() * 2, cudaMemcpyHostToDevice));
+      BlockMat W{};
+      W.data = d_wpay;
+      W.scales = d_wsc;
+      W.rows = N;
+      W.dtype = FLYX_DT_GGML_Q8_0;
+      W.q8 = true;
+      KernelOptions ko = opts(TL);
+      ko.q8_tma = true;
+      ko.tuning = gemm_tuning_named("rtx5070ti");
+      Launch Lt = TL, Li_uncap = TL, Li_cap = TL;
+      Lt.opt = Li_uncap.opt = Li_cap.opt = &ko;
+      Lt.scratch = &t_sc;
+      Li_uncap.scratch = &i_sc_uncapped;
+      Li_cap.scratch = &i_sc_capped;
+      if (ko.tuning >= 0 && gemm_i8_row_takes(ko.tuning, M, N, K)) {
+        check_flag(!gemm_blocks_i8_row_f32_takes(W, K, M, Lt),
+                   "target scratch refuses oversized i8_row_f32 weight");
+        check_flag(gemm_blocks_i8_row_f32_takes(W, K, M, Li_uncap),
+                   "uncapped inflated scratch would flip i8_row_f32 dispatch");
+        check_flag(!gemm_blocks_i8_row_f32_takes(W, K, M, Li_cap),
+                   "capped inflated scratch matches target i8_row_f32 dispatch");
+      }
+      gemm_blocks(d_xf, K, W, K, d_yt, N, M, false, Lt);
+      gemm_blocks(d_xf, K, W, K, d_yi, N, M, false, Li_cap);
+      CK(cudaDeviceSynchronize());
+      std::vector<float> yt(size_t(M) * N), yi(size_t(M) * N);
+      CK(cudaMemcpy(yt.data(), d_yt, yt.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(yi.data(), d_yi, yi.size() * 4, cudaMemcpyDeviceToHost));
+      check_flag(std::memcmp(yt.data(), yi.data(), yt.size() * 4) == 0,
+                 "gemm_blocks capped inflated scratch == target scratch (bit-identical)");
+      for (void* p : {static_cast<void*>(t_mem), static_cast<void*>(i_mem), static_cast<void*>(d_xf),
+                      static_cast<void*>(d_yt), static_cast<void*>(d_yi), static_cast<void*>(d_wpay),
+                      static_cast<void*>(d_wsc)})
+        CK(cudaFree(p));
+    }
+
+    // 6. Gate 2 regression: gemm_blocks_staged_q8_0_bf16 uses the same tma_runs=1 at rows>=512 as gemm_blocks_staged
+    //    even when blocks_q8_runs returns runs>1 (N<=1024).
+    {
+      const int M = 512, N = 512, K = 512;
+      const Vec xf = randv(size_t(M) * K);
+      const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+      const BlockLayout bl = blocks_layout(bt.dtype);
+      const std::vector<uint8_t> wb = random_blocks(bt, size_t(N) * K / 32);
+      std::vector<uint8_t> wpay(size_t(N) * K / 32 * bl.stride);
+      std::vector<uint16_t> wsc(size_t(N) * K / 32 * bl.scales);
+      blocks_pack(bt.dtype, wb.data(), size_t(N) * K / 32, wpay.data(), wsc.data());
+      const size_t sc_b = scratch_bytes(M, K, true, false, false, false, kPlanesStaged);
+      void* sc_m = dev<uint8_t>(sc_b);
+      Scratch sc = scratch_in(sc_m, sc_b, M, K, true, false, kPlanesStaged);
+      float *d_xf = up(xf), *d_yf = dev<float>(size_t(M) * N);
+      bf16* d_y16 = dev<bf16>(size_t(M) * N);
+      uint8_t* d_wpay = dev<uint8_t>(wpay.size());
+      uint16_t* d_wsc = dev<uint16_t>(wsc.size());
+      CK(cudaMemcpy(d_wpay, wpay.data(), wpay.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_wsc, wsc.data(), wsc.size() * 2, cudaMemcpyHostToDevice));
+      BlockMat W{};
+      W.data = d_wpay;
+      W.scales = d_wsc;
+      W.rows = N;
+      W.dtype = FLYX_DT_GGML_Q8_0;
+      W.q8 = true;
+      KernelOptions ko = opts(TL);
+      ko.q8_tma = true;
+      Launch L = TL;
+      L.opt = &ko;
+      L.scratch = &sc;
+      blocks_stage(d_xf, K, K, M, L, true);
+      gemm_blocks_staged(W, K, d_yf, N, M, false, L);
+      round_rows_bf16(d_yf, N, N, M, 0);
+      check_flag(gemm_blocks_staged_q8_0_bf16(W, K, d_y16, N, M, L),
+                 "gemm_blocks_staged_q8_0_bf16 takes rows=512 N=512 K=512");
+      CK(cudaDeviceSynchronize());
+      std::vector<float> yf(size_t(M) * N);
+      std::vector<uint16_t> y16(size_t(M) * N);
+      CK(cudaMemcpy(yf.data(), d_yf, yf.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(y16.data(), d_y16, y16.size() * 2, cudaMemcpyDeviceToHost));
+      bool exact = true;
+      for (size_t i = 0; i < yf.size(); ++i)
+        if (from_bf16(y16[i]) != double(yf[i])) {
+          exact = false;
+          break;
+        }
+      check_flag(exact, "gemm_blocks_staged_q8_0_bf16 == gemm_blocks_staged + round_rows_bf16 at rows=512 (0 ULP)");
+      for (void* p : {static_cast<void*>(sc_m), static_cast<void*>(d_xf), static_cast<void*>(d_yf),
+                      static_cast<void*>(d_y16), static_cast<void*>(d_wpay), static_cast<void*>(d_wsc)})
+        CK(cudaFree(p));
+    }
   }
 }
 

@@ -1703,7 +1703,7 @@ void gdn_gated_norm_split_o16(const bf16* o16, const bf16* z, int ld_z, const fl
 bool gdn_gated_norm_o16_row_i8_takes(const GdnDims& d, int rows, const Launch& L) {
   return rows > FLYX_MAX_ROWS && !L.round_rows && gdn_gated_norm_o16_takes(d) && d.nv <= 64 && L.scratch &&
          L.scratch->q8 && L.scratch->row_scale &&
-         size_t(rows) * size_t(d.nv) * size_t(d.dv) <= L.scratch->abuf_cap &&
+         size_t(rows) * size_t(d.nv) * size_t(d.dv) <= L.scratch->dispatch_abuf_cap() &&
          (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0;
 }
 
