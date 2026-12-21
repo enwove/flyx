@@ -1674,13 +1674,13 @@ void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8)
   if (hd == 32 && nh == 4 && nkv == 2 && ctx == 100) strata_select_chunks_case();
 }
 
+void strata_g16_unpacked_case();
+
 // A 2-bit copy's scan of the row counts rounds have (1 to 16), on the CTA-packed kernel (strata_cta2: two warps'
 // columns or more, 2 to 4 warps, a CTA along x or more: 10 and 12 rows of 3 query heads a KV head take CTAs of 4
 // warps, 12 two of them) and a warp each: the same partials, pair scores and output bits.
 // test_strata holds both against float64 at some of these shapes; here each row count, at a context that ends inside
 // a tile.
-void strata_g16_unpacked_case();
-
 void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx) {
   seed("strata_cta2_rows", hd, nh, nkv, ctx);
   constexpr int kMostRows = 16, bits = 2, slots = 64;

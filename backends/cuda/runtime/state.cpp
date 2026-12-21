@@ -1440,7 +1440,8 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
         m->layer_major.sub_rows = m->layer_major.slots = 0;
         m->layer_major.params = nullptr;
       } else if (now_mapped != cur_mapped) {
-        // Growth succeeded but zeroing threw: shrink back to cur_mapped to keep prior state consistent.
+        // Resized in place (grown or shrunk), then a later step threw (the grown tail's zeroing, the carve, the
+        // sync): back to cur_mapped bytes, the mapping of the prior rows' buffers.
         m->prefill_vmm->allocate(&pool, cur_mapped, /*check_wddm_room=*/false);
         m->prefill_vmm_bytes.store(m->prefill_vmm->mapped_bytes(), std::memory_order_relaxed);
         m->prefill_bytes = m->prefill_vmm->mapped_bytes();
@@ -1707,24 +1708,18 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   try {
     make_prefill_rows(m, rows);
     if (m->qsa_stage_cap_bytes > 0) ensure_qsa_stage(m, /*allow_oom=*/false);
-  } catch (const InvalidDeviceMapping& e) {
-    return fail_exception(e);
   } catch (const std::exception& e) {
     release_qsa_stage(m);
     // Refused: the buffers the plans alive had, made again where they were (a request plan's width refused while
     // serving left none, and the next prefill read a null buffer); none where even those find no room now.
     if (had > 0 && had != rows) try {
         make_prefill_rows(m, had);
-      } catch (const InvalidDeviceMapping& rollback) {
-        return fail_exception(rollback);
       } catch (const std::exception&) {
       }
     return fail_exception(e, "prefill buffers: ");
   }
   return 0;
 }
-
-// Re-check wrapper matching old ensure_prefill_rows default signature above -> define parameter cleanly at line 946:
 
 // A temporary plan's own prefill buffers (flyx_program::temporary: wider passes), leaving the shared prefill buffers
 // and the sessions' mappings of them untouched.  Freed on plan_free().  In device pieces where the driver maps them,
@@ -2482,8 +2477,8 @@ void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int ro
   st.sel_stride = std::max(1, st.how.groups(s->cap));
   st.sel = s->alloc<int>(size_t(rows) * nkv * st.sel_stride);
   st.sel_n = s->alloc<int>(size_t(rows) * nkv);
-  // the selection's chunks: about strata_chunk pairs each (default kStrataSelDefaultChunk = 2048),
-  // capped at kStrataSelChunks so contexts past 512K scale up to kStrataSelChunk (4M positions max)
+  // the selection's chunks: about strata_chunk pairs each (default kStrataSelDefaultChunk = 4096),
+  // capped at kStrataSelChunks so contexts past 1M scale up to kStrataSelChunk (4M positions max)
   const int per = m->opt.kernels.strata_chunk;
   st.chunks = int(std::clamp<int64_t>((int64_t(st.lse_stride) + per - 1) / per, 1, kStrataSelChunks));
   if ((st.lse_stride + st.chunks - 1) / st.chunks > kStrataSelChunk)  // past 4M positions
@@ -3988,8 +3983,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   // experts).  A dry sizing (seq_size) and a live build read the same reserve here, and build_sequence
   // copies the probe's rows into the live sequence, so the priced scratch is the built scratch.  The paged reserve
   // itself (max_paged_gather_rows) reads the separate class's measured rates, not the decode flags a first session
-  // has not published yet; the gather_bytes(1) guard stays: it is the size source alloc_rows prices the copies from,
-  // and the paged fits check repeats it per layer at its own pair count.
+  // has not published yet; the paged_gather_bytes(m, 1) guard stays: it is the size source alloc_rows prices the
+  // copies from, and the paged fits check repeats it per layer at its own pair count.
   if (s->own.gather_rows < 0) {
     int g_rows = 0;
     if (m->opt.expert_gather && paged_gather_bytes(m, 1) > 0) {

@@ -3378,7 +3378,7 @@ int moe_mma_rows(const Launch& L, int pass, int rc, int M, int n_experts, bool m
 int moe_packed_chunk(const MoeScratch* sc, const Launch& L, int rows, int pass, int n_experts, int top_k,
                      size_t inputs, bool mmq) {
   if (!sc) return rows;
-  // A chunk of a whole pass (MoeScratch::chunk_rows where state.cpp's moe_chunk_rows gives the pass) within grid.y on
+  // A chunk of a whole pass (MoeScratch::chunk_rows where moe_stage_chunk_rows gives the pass) within grid.y on
   // the smallest tasks the callers group, of 4 rows (the dp4a and a16h kernels': their bm), as chunks of 256 rows were
   // at any top_k: max_work_tiles(rows * top_k, n_experts, 4) <= kMaxGridY.  A pass of kMaxPrefillRows is within it
   // whole up to a top_k of 15; a row's bits are the same in any chunk.

@@ -400,7 +400,7 @@ int main(int argc, char** argv) {
                  "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
-                 "gemma4|moe_lora|prefill_shapes|sampling]\n");
+                 "gemma4|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

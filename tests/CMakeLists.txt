@@ -4,8 +4,8 @@
 #   core/modelfile/      the GGUF reader (the container); make_gguf.py writes the GGUF fixtures with the gguf package;
 #                        the .flyx reader on files that are wrong (write_flyx.h writes them)
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
-#   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads, vs the interleaved reference
 #                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
+#   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads vs the interleaved reference
 #   ops/draft/           a drafter's tree (best_first_tree): its trunk the walk's chain, at most 7 drafts, then branches
 #                        best first, greedy and sampled, over blocks narrower and wider than the tree
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone

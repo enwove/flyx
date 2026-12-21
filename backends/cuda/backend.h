@@ -100,17 +100,12 @@ cudaError_t registered_at_host_address(int* yes);
 // Records m for last_error(); returns -1 (or FLYX_ERR_OOM for device memory exhaustion).
 int fail(const std::string& m);
 int fail_oom(const std::string& m);
-// A driver refusal left a virtual address that live plans can no longer use.
-struct InvalidDeviceMapping : std::runtime_error {
-  using std::runtime_error::runtime_error;
-};
 // A call that threw: FLYX_ERR_DEVICE where the device's context failed (told by the device, not the message: past
 // the error it still fails to synchronize twice over, the second time with any error the context does not keep
 // cleared first, and not for out of memory: a device short of it), else FLYX_ERR_OOM for device memory, else -1;
 // `what` before the exception's message.  The probe runs only here, on a call that already failed: a call that
 // succeeds waits for nothing more.  The failed context is latched for the process (device_lost), its first error kept
-// for every later message. An address mapping that could not be restored also latches the device before any later
-// launch can use the address.
+// for every later message.
 int fail_exception(const std::exception& e, const std::string& what = {});
 // Whether the device's context failed earlier in this process (fail_exception); fail_device_lost() records the
 // message naming its first error and returns FLYX_ERR_DEVICE.
@@ -339,7 +334,7 @@ struct BackendOptions {
   std::string cpu_brand;
   int cpu_quota_milli = 0;
   // Not an option: the host room the core gives the load (flyx_open_options::ple_host_room: available host memory less
-  // the core's reserves; 0: not given), which expert_path=auto's CPU path must fit in (cpu_path_fits_host).
+  // the core's reserves; 0: not given).
   uint64_t host_room = 0;
   // Not an option: expected decode rows per round (flyx_open_options::round_rows; ABI 76; 1: plain decoding,
   // >1: drafter verify round rows).  Priced by expert_path=auto from measured per-row-count rates.
@@ -535,8 +530,9 @@ struct RowBufs {
   int gather_id_rows = 0;
   size_t part_floats = 0;       // round attention partials deferred to build_seq's transient scratch pool
   size_t part_cap_floats = 0;   // prefill attention partials capacity in floats carved into `part`
-  size_t gather_buf_bytes = 0;  // gather_bytes(pairs) deferred to build_seq's transient scratch pool
-  uint8_t* gathered = nullptr;  // gather_bytes(pairs): the selected experts' copies, a projection at a time
+  size_t gather_buf_bytes = 0;  // paged_gather_bytes(m, pairs) deferred to build_seq's transient scratch pool
+  uint8_t* gathered = nullptr;  // paged_gather_bytes(m, pairs): the selected experts' copies, a projection at a time,
+                                // or a separately stored layer's gate's and up's together (one fused launch)
   int* gather_ids = nullptr;
   int* gather_slot = nullptr;   // gather_plan's copy a pair makes
   // The hybrid cold experts (rounds): the sequence's mailbox (mapped host memory), its visits' record, and the GPU's
@@ -589,7 +585,7 @@ struct RowNeeds {
   bool moe_mxfp4 = false;
   bool moe_bf16 = false;   // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16): the MoE stage holds their rows in bf16
   // no MoE block with an NVFP4 expert (Gemma 4's GGML blocks or bf16 experts): a pass's rows through the experts at
-  // once there too (moe_chunk_rows)
+  // once there too (moe_stage_chunk_rows)
   bool moe_pass = false;
   // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
   // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
@@ -666,10 +662,13 @@ struct GraphSize {
   size_t bodies = 0;          // graphs its nodes hold (a conditional node's bodies), each priced as a graph
   size_t bodies_unknown = 0;  // conditional nodes whose bodies the driver did not give (priced as the node alone)
 };
-// A session's room holds a graph of every round plan lowered: what a greedy round of it takes on a session whose
-// K/V are all on the GPU and read exactly (its first graph, the load's, or one captured on a session of
-// kGraphCountCtx tokens), and what the session's other rounds of it take more, in kernel and copy nodes (measured on
-// the tiny test model's rounds, -v):
+// A session's room holds a graph of every round plan lowered (graph_keep: an adaptive plan's conditional graph only
+// where the session's rounds may stop on the device, and once it is counted never both it and its drafter's plans of
+// fixed widths up to its own; two of each where the CPU workers may run cold experts' whole pairs): what a greedy
+// round of it takes on a session whose K/V are all on the GPU and read exactly (its first graph, the load's, or one
+// captured on a session of kGraphCountCtx tokens; replaced by its next capture once a decode publish changes a paged
+// gather flag, PlanGraph::gather_flips), and what the session's other rounds of it take more, in kernel and copy
+// nodes (measured on the tiny test model's rounds, -v):
 //   kGraphHeadNodes      a plan counted at another head's graph than the one a round runs (heads differ by a few
 //                        kernels: Qwen3-0.6B's greedy round 322, sampled with a penalty 318);
 //   kMtpWindowNodes      an MTP draft step where the context holds more than 8 MTP windows (the window's gather: +3);
@@ -681,6 +680,10 @@ struct GraphSize {
 //                        staged ahead, 2 branches a chunk between the stage stream and the attention's (the graph's
 //                        first kGraphForkBytes, each other kGraphForkMoreBytes); its DMA's copies, from host memory,
 //                        nothing (graph_size prices no copy to or from host memory).
+// Beside these, where the session's gather rows take the plan's rounds (any for a plan of one row, more than one for
+// a wider plan), 10 kernels and 3 branches for each paged MoE block that may gather cold experts (not all resident,
+// no bias, no adapter) and does not in the plan's counted graph (PlanGraph::gathered_at_count): a decode publish may
+// turn its gather on before the plan is counted again.
 // And a share of a batch graph (graph_keep: what the session's graphs may hold), and a kGraphPoolPart-th of that more,
 // which they may not hold, for the driver's pool (graph_room: what seq_bytes counts): it keeps what the graphs a
 // session gave up held and gives that to later graphs only where they fit.  In the memory tests, where sessions give up
@@ -694,12 +697,12 @@ struct PlanGraph {
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
-  uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips when bytes was counted; behind it, the plan is counted again
+  uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips read ahead of bytes' capture; behind it, counted again
   int target = 0;         // the class of its target among the model's round plans (runner.cpp target_class); 0: none yet
 };
-// A graph the session launched in its last kGraphRecent rounds stays when another needs room: that round runs without
-// a graph instead, and the session tries no other capture for kGraphRecent rounds (rounds of kinds that alternate
-// never take each other's place, round after round).
+// A graph the session launched in its last kGraphRecent rounds stays when another needs room (make_room: unless no
+// round launches it again): that round runs without a graph instead, and the session tries no other capture for
+// kGraphRecent rounds (rounds of kinds that alternate never take each other's place, round after round).
 constexpr unsigned long long kGraphRecent = 8;
 
 // Fixed-capacity graph cache key for a batch round (no heap allocation per launch).  A graph of a round's rows alone
@@ -1161,7 +1164,9 @@ struct flyx_bmodel : ModelAllocations {
   bool can_place_embed = false;
   int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
-  // FLYX_MAX_ROWS.  Each sequence's round buffers hold this many rows.
+  // FLYX_MAX_ROWS.  Each sequence's row buffers for rounds hold this many rows (build_seq); its GDN and ShortConv
+  // replay buffers hold the rows of the widest round plan lowered and not yet freed as the sequence is built
+  // (round_plan_rows), this many where there is none (alloc_state).
   int wide_rows = FLYX_MAX_ROWS;
   // The rows of a wide round the head scores at once (settle_rows): wide_rows where the round GEMM of every head
   // block of the model is its packed blocks' with inputs in 8 bits, whose launches take a wide round's rows; else
@@ -1250,8 +1255,8 @@ struct flyx_bmodel : ModelAllocations {
   std::mutex graph_mu;
   int targets = 0;  // the classes given to round plans' targets so far (PlanGraph::target; graph_mu)
   // How many decode publishes changed a paged gather flag (update_paged_gather_flags, under prefill_mu, so without
-  // graph_mu): a round graph counted before the last of them is counted again (PlanGraph::gather_flips).  Added
-  // with release and read with acquire: a count that reads a publish's add reads the flags it wrote.
+  // graph_mu): a round graph captured before the last of them is counted again (PlanGraph::gather_flips).  Added
+  // with release and read with acquire: a capture past a read of a publish's add reads the flags it wrote.
   std::atomic<uint64_t> gather_flips{0};
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
@@ -2541,10 +2546,12 @@ bool ensure_paged_strata_scratch(const flyx_bmodel* m, flyx_seq* s, int want_row
 void copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s);
 
 // runtime/graphs.cpp: a captured graph's nodes by kind and what it takes at most once instantiated; a
-// round plan lowered, its first graph's size (counted once: the first capture's), freed; the room for a session's
-// graphs (0 with graphs off; `count`: the plans no session captured yet sized first, on a session of their own, which
-// throws where that cannot be made); room for a graph of `bytes` beside the session's own and its shares of batch
-// graphs, the ones it ran least lately given up (false: none, the round runs without a graph).
+// round plan lowered, a captured graph's size as its count (plan_counted), freed; the room for a session's
+// graphs (0 with graphs off; `count`: the plans without a count, or with one behind the gather flags, sized first, on
+// a session of their own, which throws where that cannot be made; before the experts are packed, a plan without a
+// count priced at a provisional estimate instead); room for a graph of `bytes` beside the session's own and its
+// shares of batch graphs, those no round launches again and then the ones it ran least lately given up (false: none,
+// the round runs without a graph).
 GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
 // The kernels a captured graph holds (its conditional bodies' and child graphs' too) loaded into the process: CUDA
 // loads a kernel's module at its first launch or at the instantiation of a graph that holds it (lazy module loading),
@@ -2553,7 +2560,9 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
 // them (round_graph_size).
 void load_graph_kernels(cudaGraph_t g);
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
-void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes);
+// A captured graph's bytes as the plan's count, where the plan has none or one of fewer `flips`: the model's
+// gather_flips as the caller read them ahead of the capture.
+void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips);
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
 size_t graph_keep(const flyx_seq& s, bool count = false);  // what the session's graphs may hold
 size_t graph_room(const flyx_seq& s, bool count = false);  // and the pool's part beside it: what seq_bytes counts
