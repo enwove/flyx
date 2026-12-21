@@ -38,8 +38,7 @@ measure() {  # one number for side $1, the other arguments passed on to flyx
   fi
 }
 
-# Odd pairs run B first: the second run of a pair finds a warmer GPU (on an RTX 5090 at its power cap, MTP decoding:
-# A then B every pair read B 1.5% slower, 1 of 8 pairs faster; the same builds swapped, the same median).
+# Odd pairs run B first: the second run of a pair finds a warmer GPU.
 a=() b=()
 for ((i = 0; i < PAIRS; ++i)); do
   if ((i % 2)); then

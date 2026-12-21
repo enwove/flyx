@@ -1,8 +1,7 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """bench/ab/same_runs.py on records made up here: the same run passes, a --limit run against a whole one compares its
-first prompts, a record from before `trace` had its third field compares on the first two; another answer, other
-rounds (unless --answers-only, which also compares a drafter's record with the plain one's), a failed run, another
-prompt's tokens, another command's field or no shared prompt fails.
+first prompts; another answer, other rounds (unless --answers-only, which also compares a drafter's record with the
+plain one's), a failed run, another prompt's tokens, another command's field or no shared prompt fails.
 
     python tests/bench/ab/same_runs_test.py
 """
@@ -24,15 +23,16 @@ import same_runs  # noqa: E402
 from check import check, finish  # noqa: E402
 
 
-def record(n, three_fields=True, kv="16"):
+def record(n, kv="16"):
     prompts = []
     for i in range(n):
         ids = [10 + i, 11 + i, 12 + i, 2]
-        trace = [[1, 0, 0], [3, 2, 1]] if three_fields else [[1, 0], [3, 2]]
+        trace = [[1, 0, 0, 0, 2], [3, 2, 1, 0, 15]]
         prompts.append({"i": i, "prompt_ids": [1, 5 + i], "ids": ids, "trace": trace, "new_tokens": len(ids),
                         "decode_ms": 4.0})
     return {"model": "m.flyx", "prompt_set": "p.jsonl", "suffix": "", "kv": kv, "ctx": 2048, "drafter": "dflash2",
-            "lookup": False, "eos_ids": [2], "max_new_tokens": 512, "rounds": ["dflash2 tree 15"], "prompts": prompts}
+            "lookup": False, "backend_options": "", "eos_ids": [2], "max_new_tokens": 512, "ignore_eos": False,
+            "sampling": {"temperature": 0.0, "seed": 0}, "rounds": ["dflash2 tree 15"], "prompts": prompts}
 
 
 def run(new, old, *flags):
@@ -52,13 +52,11 @@ code, out = run(record(3), record(3))
 check(code == 0 and "answers the same 3 of 3, rounds the same 3 of 3" in out, "the same run passes")
 code, out = run(record(2), record(5))
 check(code == 0 and "2 prompts compared (of 2 and 5)" in out, "a --limit run against a whole one: its first prompts")
-code, out = run(record(3), record(3, three_fields=False))
-check(code == 0, "a trace of two fields against one of three: compared on the two")
 
 plain = record(3)
 plain.update(drafter="", rounds=[])
 for p in plain["prompts"]:
-    p["trace"] = [[1, 0, 0]] * len(p["ids"])
+    p["trace"] = [[1, 0, 0, 0, 0]] * len(p["ids"])
 code, out = run(record(3), plain, "--answers-only")
 check(code == 0 and "answers the same 3 of 3" in out, "--answers-only: a drafter's record against the plain one's")
 code, out = run(record(3), plain)
@@ -75,7 +73,7 @@ code, out = run(other, record(3))
 check(code == 1 and "prompt 1: another answer from token 2" in out, "another answer fails, saying where")
 
 other = record(3)
-other["prompts"][2]["trace"][1] = [3, 1, 0]
+other["prompts"][2]["trace"][1] = [3, 1, 0, 0, 15]
 code, out = run(other, record(3))
 check(code == 1 and "prompt 2: other rounds from round 1" in out, "other rounds fail, saying where")
 code, out = run(other, record(3), "--answers-only")

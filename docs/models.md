@@ -341,4 +341,4 @@ For the other rows, substitute the listed context and the corresponding `ids_<pr
 
 > **8–10 GB GPUs (e.g., RTX 3080 10 GB, RTX 4060 / 5060 8 GB):** Cannot fit 27B weights alongside session recurrent state; use smaller models such as `Qwen/Qwen3.5-4B` (BF16/NVFP4/GGUF). Allow room for desktop usage, prefill workspace and session state. The [CUDA loader](design/weight-offload.md#output-head-memory) keeps the planned output head and allocates physical KV pages as sessions grow.
 >
-> **GPU tuning tables** live under [backends/cuda/variants](../backends/cuda/variants/), organized by architecture and GPU. A device can override just a few shapes and inherit the remaining rules. See the [GGUF measurements](../bench/ab/gguf_tables.md) for the GPUs tested, model and commands.
+> **GPU tuning tables** live under [backends/cuda/variants](../backends/cuda/variants/), organized by architecture and GPU. A device can override just a few shapes and inherit the remaining rules. See [how a table's GGUF rules are measured](../bench/ab/gguf_tables.md).

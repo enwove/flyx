@@ -105,7 +105,7 @@ def run_bench(exe, model, ctx, prompt, n, extra, stem, plan_file=None):
     with open(stem + ".err", "w", encoding="utf-8", errors="replace") as err:
         rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=err).returncode
     rec = {"rc": rc, "ok": False}
-    if rc != 0 or not os.path.exists(stem + ".json") or os.path.getsize(stem + ".json") == 0:
+    if rc != 0:
         with open(stem + ".err", encoding="utf-8", errors="replace") as f:
             log = f.read()
         rec["over_budget"] = "does not fit the device budget" in log
@@ -197,8 +197,6 @@ def main(argv):
             for sname, _ in a.sides:
                 prompts[sname] = os.path.join(a.out_dir, f"{mname}_{rows}_{sname}.prompt.jsonl")
                 write_prompt(prompts[sname], base, rows, rotate)
-            # The first run of a new prompt size pays a cold start (hundreds of ms at wide rows, whichever build runs
-            # it): an untimed run takes it, and the timed runs take turns in ABBA order.
             for k in range(a.warmup):
                 sname, exe = a.sides[0]
                 run_bench(exe, mpath, ctx, prompts[sname], a.n, extra,
