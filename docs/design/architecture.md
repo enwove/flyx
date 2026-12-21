@@ -9,13 +9,14 @@ System architecture, repository layout, execution pipeline, memory hierarchy, an
 Directory boundaries are architecture boundaries enforced by `tools/check_layering.py` (ctest `layering`). Dependencies point strictly inward: `core/` depends only on itself and `include/`; `ops/` only on `core/interfaces/` and `include/`; `models/` on `core/interfaces/` and `core/modelfile/`; `backends/` on `core/interfaces/`, `ops/`, and `include/`; `apps/` wire layers together. The CUDA kernels (`backends/cuda/kernels/`) and what they include take the ABI's limits, enums and plain structs from `include/flyx/backend_types.h`, never `backend_abi.h`: a change to the callbacks or the model description recompiles no kernel.
 
 ```text
-include/flyx/         Public C API (flyx.h, version 8) and engine <-> backend ABI (backend_abi.h, version 149)
+include/flyx/         Public C API (flyx.h, version 9) and engine <-> backend ABI (backend_abi.h, version 149)
                       and the part of it device code shares (backend_types.h)
 core/                 Plain C++20 engine, zero CUDA headers
   interfaces/         Shared headers: model.h (open_model), chat.h (open_chat), options.h, vision.h
   modelfile/          Format-agnostic mmap container: .flyx (flyx_format.cpp) & GGUF container (gguf_format.cpp)
   hub/                Hugging Face Hub client (parallel range download, SHA-256, lock/resume, cache scanner)
-  plan/               Unified placement and pass selection (unified_planner.cpp), residency solver, memory budgets
+  plan/               Unified placement and pass selection (unified_planner.cpp), residency solver, memory budgets,
+                      the settings a load leaves open (auto_config.h)
   session/            Session state & prefix reuse rules, PrefixCache, host/disk SnapshotStore
   exec/               Engine load/unload and its parts (committed_sessions, round_prices, host_keep_monitor,
                       placement_options), unified Request pipeline (request.h), Generation state machine,
@@ -150,6 +151,7 @@ All device and host memory is accounted for by `ResourceLedger` before allocatio
 - **Pageable experts.** A decode plan reserves one staging buffer for the largest layer's pageable groups at the widest lowered round. Layers use it in turn. Pinned groups, resident groups and experts computed on the CPU do not need this buffer. The allocator checks the stage and device pool together. The model reports the stage as part of its paged device memory so a replacement plan can count it as reclaimable.
 - **Paged KV.** Each CUDA session has stable virtual addresses for graph replay. Physical pages come from shared device and host pools as prefixes grow. The planner counts the current session's demand and pages held by other sessions. Two requests can each fit the context limit and still exceed the pool together.
 - **KV layout.** `core/plan/budget.cpp` provides memory accounting formulas. `core/exec/budget.cpp` queries backend sizes to choose a layout subject to the GPU and host limits. Every architecture whose kernels support FP8 K/V defaults to FP8 regardless of free VRAM (Gemma 4 stays binary16 until head-dim-512 FP8 kernels exist). Set `--kv fp8` or `--kv 16` to choose explicitly.
+- **Automatic settings (`--auto default` / `aggressive`, `core/plan/auto_config.h`):** The K/V format, reads through the 2-bit copy and draft trees are chosen in one place where the caller names none. `load_setups` lists the setups the level allows, by the loss measured of each (`precision_records`; the runs are in [numerics.md](numerics.md)). The engine opens each without reading a weight, solves its layout and quotes the context it holds, a round's time at both ends of that context, and whether anything is left off the GPU. `SetupSearch` takes the first setup that leaves nothing off the GPU, else the one with the longest context, else the faster one. A setting the caller names is a condition of the search.
 - **2-bit StrataFlux attention (`--kv-method auto` / `strata`):** Before preflight the engine fixes the AUTO switch from the requested GPU position cap or the estimated K/V capacity of the text target alone. With host K/V disabled all positions default to exact. An explicit `strata_from` overrides the switch. A retry can change where positions are stored while preserving when attention reads the low-bit copy. StrataFlux maintains a compact low-bit Walsh-Hadamard summary copy (default **2-bit** for both target and MTP layers) per position:
   - A fast 1-warp tensor-core scan (`attention_strata`) scores all positions from the 2-bit copy and computes per-pair log-sum-exp importance scores.
   - Only the highest-scoring pairs per row (`strata_denom=16`, clamped to `32..256` pairs) are refined using exact FP8/FP16 KV fetched from host RAM and cached on GPU in a per-head LRU table (`strata_hot=2048`).

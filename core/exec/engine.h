@@ -32,6 +32,7 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/load_reads.h"
 #include "core/modelfile/modelfile.h"
+#include "core/plan/auto_config.h"
 #include "core/plan/budget.h"
 #include "core/plan/layout_rental.h"
 #include "core/plan/expert_heat.h"
@@ -70,6 +71,8 @@ struct EngineOptions {
   // A positive caller-supplied length is exact. Zero and --ctx max request capacity fitting.
   int max_ctx = 0;
   bool ctx_given = false;
+  // --auto: how much precision the settings nobody named may give for speed or context (core/plan/auto_config.h).
+  plan::AutoLevel auto_level = plan::AutoLevel::kDefault;
   bool ctx_max = false;
   std::string backend;       // empty = auto
   std::string backend_dir;   // empty = next to the executable
@@ -118,12 +121,12 @@ struct EngineOptions {
   // (Engine::priced_bound_pass_rows), 0 none (every prompt publishes its own layout), N that many rows.
   int bound_pass_rows = -1;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
-  // FLYX_KV_NVFP4 (4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head),
-  // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: resolved from interfaces::Model::default_kv_format()
-  // (NVFP4 on Muse Glimmer global layers, FP8 on other architectures with FP8 K/V kernels, binary16 on Gemma 4).
-  // The default is a preference: where the backend refuses it for the model's shapes or options (a plain -1 from
-  // open), the load cascades nvfp4 -> fp8 -> binary16 and leaves the accepted format here, while an explicit
-  // FLYX_KV_FP8 or FLYX_KV_NVFP4 refuses the load.
+  // FLYX_KV_NVFP4 (4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head), FLYX_KV_16
+  // (binary16, llama.cpp's), or FLYX_KV_DEFAULT: --auto's choice (plan::load_setups), which a load leaves here.  It
+  // starts from interfaces::Model::default_kv_format() (NVFP4 on Muse Glimmer global layers, FP8 on other
+  // architectures with FP8 K/V kernels, binary16 on Gemma 4), takes the next finer format where the backend refuses
+  // one for the model's shapes or options, and a coarser one where auto_level allows it and it pays.  A format named
+  // here is the only one tried.
   int kv = FLYX_KV_DEFAULT;
   kv_storage::KvFormat kv_format() const {
     return kv == FLYX_KV_NVFP4 ? kv_storage::KvFormat::nvfp4
@@ -179,10 +182,10 @@ struct EngineOptions {
   // Rounds whose drafter drafts a tree of drafts (FLYX_DRAFT_TREE; DFlash2's and DSpark's candidates, best first by
   // their calibrated edge probabilities) besides its chains, the controller choosing among all of them by measured cost
   // and acceptance; with a pinned width, the drafter's tree of that many drafts in place of its chain.  FLYX_DRAFT_TREES
-  // says too.  Not given: on where the model's drafter takes them by default and no width is pinned
+  // says too.  Not given: --auto's choice, on where the model's drafter takes them by default and no width is pinned
   // (Model::draft_trees_by_default: DFlash2, DSpark and EAGLE-4 on attention-only targets, EAGLE-4 beside a gated
-  // delta net too) and the device holds every weight beside them (plan::keeps_draft_trees: else chains, the load opened
-  // again without them).  The output is the same either way.
+  // delta net too) and the device holds every weight beside them (plan::SetupOption::needs_weights: else chains).  The
+  // output is the same either way.
   bool draft_trees = false;
   bool draft_trees_given = false;
   // Intra-round confidence optimal stopping on drafters that support adaptive plans; FLYX_ADAPTIVE=0 turns it off.
@@ -650,8 +653,10 @@ class Engine {
   // (phase 3): no weight is placed and nothing is mapped.
   bool reserve_load_resource_vas(const flyx_seq_layout& layout, std::string* err);
   // Solves where the weights live and places them there (phase 2).  pack_reads (ABI 114): the reads of the file the
-  // open was given, for the experts that open deferred; valid for the call.
-  bool place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights* out, std::string* err);
+  // open was given, for the experts that open deferred; valid for the call.  setups: --auto's walk, which takes the
+  // decode layout's quote here, before a weight is read (false with *err: another setup is opened instead).
+  bool place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSearch* setups, PlacedWeights* out,
+                          std::string* err);
   // Then enters the decode layout (phase 1), or a hand plan's prefill pass, and fits the context and the sessions the
   // load commits to into the memory the weights left.
   bool settle_load(const PlacedWeights& placed, LoadRoom* room, std::string* err);
@@ -730,6 +735,9 @@ class Engine {
   bool settle_context(const char* when, plan::ContextFit (Engine::*check)(), std::string* err);
   plan::ContextFit context_fits_before_weights();
   plan::ContextFit context_fits_after_weights();
+  // Reads through the copy (KvReadConfig::split_open): beside the context taken, the GPU keeps the most positions that
+  // make a round no slower.  The context stays.
+  bool split_load_kv(std::string* err);
   plan::ContextFit check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                                        KvForecast* incoming, const plan::SessionPlan* requested,
                                        const SessionChange& change = {});
@@ -755,7 +763,9 @@ class Engine {
   // the weights still on disk, materializes all weights in a single sequential file sweep directly into their final
   // VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and enters the decode layout (phase=1).
   bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                    int dw_abi, bool ahead_started, std::string* err);
+                    int dw_abi, bool ahead_started, plan::SetupSearch* setups, std::string* err);
+  // The context the options ask for: --ctx max, or none given, the model's own.
+  int asked_ctx() const;
   bool load_backend(std::string* err);
   // The round prices of the lowered plans (prices_), timed on a host backend (spec::time_rounds).
   bool time_load_rounds(std::string* err);
@@ -982,11 +992,7 @@ class Engine {
   std::optional<uint64_t> decode_pool_fragment_room_override_;
   bool unified_manifest_ready_ = false;
   bool unified_manifest_load_ = false;  // unified_manifest_load()
-  // This load's draft trees came on by default (Model::draft_trees_by_default), not asked for; and the decode layout it
-  // solved with them left a weight off the device (plan::keeps_draft_trees), so Engine::load opens it again with
-  // chains, before any weight is read.
-  bool trees_by_default_ = false;
-  bool trees_leave_weights_off_ = false;
+  plan::SetupQuote load_quote_;  // what the setup being opened does on this machine, for plan::SetupSearch::take
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (close_model).
   LoadKvGeometry load_kv_geometry_;

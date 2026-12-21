@@ -261,7 +261,7 @@ const normDraftWeights = (v) => (v === "nvfp4" || v === "fp4") ? "nvfp4" : (v ==
 function shown(w) {
   const vOn = w.vision !== false;
   const dw = normDraftWeights(w.draft_weights);
-  return { ctx: w.ctx || "auto", kv: w.kv === "16" ? "16-bit" : w.kv === "nvfp4" ? "nvfp4" : w.kv === "fp8" ? "fp8" : "auto",
+  return { ctx: w.ctx || "auto", auto: w.auto || "default", kv: w.kv === "16" ? "16-bit" : w.kv === "nvfp4" ? "nvfp4" : w.kv === "fp8" ? "fp8" : "auto",
            kv_ram: typeof w.kv_ram === "number" ? w.kv_ram + " GB" : "auto", kv_gpu: typeof w.kv_gpu === "number" ? fmt(w.kv_gpu) : "as many as fit",
            vram_reserve: typeof w.vram_reserve === "number" ? w.vram_reserve + " GB" : "auto",
            ram_reserve: typeof w.ram_reserve === "number" ? w.ram_reserve + " GB" : "auto",
@@ -291,7 +291,7 @@ function draftingOf(w) {
 // The form's fields from a want ({model, ctx, kv, drafters, ...}).
 function formOf(w) {
   const vOn = w.vision !== false;
-  return { ctx: w.ctx || "", kv: w.kv === "16" || w.kv === "fp8" || w.kv === "nvfp4" ? w.kv : "", kvram: typeof w.kv_ram === "number" ? String(w.kv_ram) : "",
+  return { ctx: w.ctx || "", auto: w.auto || "", kv: w.kv === "16" || w.kv === "fp8" || w.kv === "nvfp4" ? w.kv : "", kvram: typeof w.kv_ram === "number" ? String(w.kv_ram) : "",
            kvgpu: typeof w.kv_gpu === "number" ? String(w.kv_gpu) : "",
            vramres: typeof w.vram_reserve === "number" ? String(w.vram_reserve) : "",
            ramres: typeof w.ram_reserve === "number" ? String(w.ram_reserve) : "",
@@ -330,8 +330,9 @@ function loadBody(chosen, f, hasLoaded = false) {
   const vis = { vision: f.vision, mmproj, vision_device: normVisionDev(f.vision_device),
                 vision_quant: normVisionQuant(f.vision_quant),
                 vision_max_tokens: Number.isFinite(vmax) && vmax > 0 ? vmax : null };
-  // kv "auto": the engine's default, not the server's --kv (null would keep that)
-  return Object.assign({ model: chosen, ctx, kv: f.kv || "auto", kv_ram: kvRam >= 0 ? kvRam : "auto",
+  // kv "auto" and auto "default", as the form shows them: the engine's defaults, not the server's --kv and --auto (null
+  // would keep those)
+  return Object.assign({ model: chosen, ctx, auto: f.auto || "default", kv: f.kv || "auto", kv_ram: kvRam >= 0 ? kvRam : "auto",
                          kv_gpu: kvGpu >= 0 ? kvGpu : blankReserve,
                          vram_reserve: vramRes >= 0 ? vramRes : blankReserve, ram_reserve: ramRes >= 0 ? ramRes : blankReserve,
                          name: name || null, lora: lora || null, prefer: f.prefer || null, speculative: f.spec },
@@ -350,6 +351,7 @@ function commandOf(b, shell) {
   const parts = [b.model ? q(b.model) : "MODEL"];
   for (const s of b.shards || []) parts.push("--shard " + q(s));
   if (b.ctx) parts.push("--ctx " + b.ctx);
+  if (b.auto && b.auto !== "default") parts.push("--auto " + b.auto);
   if (b.kv !== "auto") parts.push("--kv " + b.kv);
   if (b.kv_ram !== "auto") parts.push("--kv-ram " + b.kv_ram);
   if (typeof b.kv_gpu === "number") parts.push("--kv-gpu " + b.kv_gpu);
@@ -1006,7 +1008,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     return { tag: "", tone: "", line: t("Auto-loads mmproj from Hugging Face if available.") };
   };
   const vdflt = visDefault();
-  const genChg = ["ctx", "kv", "kv_ram", "kv_gpu", "vram_reserve", "ram_reserve", "name"].filter((k) => changed.includes(k)).length;
+  const genChg = ["ctx", "auto", "kv", "kv_ram", "kv_gpu", "vram_reserve", "ram_reserve", "name"].filter((k) => changed.includes(k)).length;
   const specChg = ["spec", "drafter", "width", "head", "weights", "lookup", "trees"].filter((k) => changed.includes(k)).length;
   const loraChg = changed.includes("lora") ? 1 : 0;
   const visChg = ["vision", "mmproj", "vision_device", "vision_quant", "vision_max_tokens"].filter((k) => changed.includes(k)).length;
@@ -1121,8 +1123,10 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
             <${Field} k="ctx" label="Context length" was=${was("ctx")} hint="Tokens, or empty (auto) for the model's full context, or the longest the GPU and host memory hold.">
               <input type="text" id="mf-ctx" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder=${t("auto")}
                      value=${f.ctx} onInput=${set("ctx")}/><//>
-            <${Field} k="kv" label="KV cache" was=${was("kv")} hint="fp8 holds twice the context; nvfp4 (opt-in) is about 0.58x fp8.">
-              <select id="mf-kv" value=${f.kv} onChange=${set("kv")}><option value="">${t("auto")}</option><option value="fp8">fp8</option><option value="nvfp4">${t("NVFP4 (4-bit, opt-in)")}</option><option value="16">${t("16-bit")}</option></select><//>
+            <${Field} k="auto" label="Automatic choices" was=${was("auto")} hint="The precision flyx may give for speed or context: only what was verified, or any small measured loss.">
+              <select id="mf-auto" value=${f.auto || "default"} onChange=${set("auto")}><option value="default">${t("default")}</option><option value="aggressive">${t("aggressive")}</option></select><//>
+            <${Field} k="kv" label="KV cache" was=${was("kv")} hint="fp8 holds twice the context of 16-bit; nvfp4 is about 0.58x fp8.">
+              <select id="mf-kv" value=${f.kv} onChange=${set("kv")}><option value="">${t("auto")}</option><option value="fp8">fp8</option><option value="nvfp4">${t("NVFP4 (4-bit)")}</option><option value="16">${t("16-bit")}</option></select><//>
             <${Field} k="kv_ram" label="KV in host RAM" was=${was("kv_ram")} hint="GB, for context past the GPU.">
               <input type="number" id="mf-kvram" min="0" step="1" placeholder=${t("auto")} value=${f.kvram} onInput=${set("kvram")}/><//>
             <${Field} k="kv_gpu" label="KV on the GPU" was=${was("kv_gpu")} hint="Tokens, at most.">

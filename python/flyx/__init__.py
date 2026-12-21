@@ -29,7 +29,7 @@ __all__ = [
 
 # The version of the C API the structures below mirror (FLYX_API_VERSION in include/flyx/flyx.h): they
 # change together.  A library of another version lays its structs out differently, so it is refused when loaded.
-_API_VERSION = 8
+_API_VERSION = 9
 FLYX_MAX_TOP_LOGPROBS = 20
 
 FLYX_EVENT_TEXT = 1
@@ -64,7 +64,7 @@ class _LoadOpts(C.Structure):
                 ("backend_options", C.c_char_p), ("activations", C.c_char_p), ("chat_template", C.c_char_p),
                 ("drafter_file", C.c_char_p), ("mmproj_file", C.c_char_p), ("no_vision", C.c_int32),
                 ("vision_device", C.c_char_p), ("vision_quant", C.c_char_p), ("vision_max_tokens", C.c_int32),
-                ("shard_file", C.c_char_p), ("resource_plan_file", C.c_char_p)]
+                ("shard_file", C.c_char_p), ("resource_plan_file", C.c_char_p), ("auto_level", C.c_int32)]
 
 
 class _Msg(C.Structure):
@@ -210,15 +210,19 @@ class Engine:
                  mmproj_file: str | None = None, vision: bool = True,
                  vision_device: str | None = None, vision_quant: str | None = None,
                  vision_max_tokens: int = 0, ple: str | None = None, ple_hot_mb: int | None = None,
-                 shard_file: str | list[str] | None = None, resource_plan_file: str | None = None):
+                 shard_file: str | list[str] | None = None, resource_plan_file: str | None = None,
+                 auto: str = "default"):
         """max_ctx: tokens, or "max": the model's own context, or the longest the GPU and host memory hold.
         width: drafts per round (0: chosen each round by the speculation controller).
         activations: PREFILL[/DECODE] (docs/models.md, Precision), None as the file has it: "q8", "bf16", "mxfp8",
         "mxfp8/q8" (gpt-oss's MXFP4 experts), "nvfp4/bf16" or "nvfp4" (NVFP4 weights' NVFP4 prefill whatever the file
         says) or "exact" (every format's own rounding everywhere).
-        kv: None (FP8 on every architecture whose kernels support FP8 K/V, binary16 on Gemma 4), "fp8",
-        "nvfp4" (opt-in 4-bit K/V, about 0.58x FP8's bytes; CUDA standard attention only) or "16"
-        (binary16, llama.cpp's).
+        kv: None (chosen at load as `auto` allows, from FP8 on every architecture whose kernels support FP8 K/V,
+        binary16 on Gemma 4), "fp8", "nvfp4" (4-bit K/V, about 0.58x FP8's bytes; CUDA standard attention only) or
+        "16" (binary16, llama.cpp's).
+        auto: how much precision the settings left at their default may give for speed or context (docs/models.md,
+        Automatic settings): "default" (only what was verified on the model at the context) or "aggressive" (a small
+        loss measured on the architecture).
         chat_template: a Jinja template's source (not a path), used instead of the model file's.
         drafter_file: drafters in files of their own, one path or a list: the MTP layer from a GGUF (unsloth's
         MTP/mtp-*.gguf; a Gemma 4 model's is its assistant), for a GGUF without it, Gemma 4's assistant as Google ships
@@ -259,6 +263,9 @@ class Engine:
         kv_modes = {None: 0, "fp8": 1, "16": 2, "nvfp4": 3}
         if kv not in kv_modes:
             raise ValueError(f"kv must be None, 'fp8', 'nvfp4', or '16' (got {kv!r})")
+        auto_levels = {"default": 0, "aggressive": 1}
+        if auto not in auto_levels:
+            raise ValueError(f"auto must be 'default' or 'aggressive' (got {auto!r})")
         opts = _LoadOpts(-1 if max_ctx == "max" else max_ctx, backend.encode() if backend else None,
                          os.path.expanduser(backend_dir).encode() if backend_dir else None, int(speculative), int(verbose),
                          drafter.encode() if drafter else None, int(width), prefill_chunk, kv_modes[kv],
@@ -272,7 +279,8 @@ class Engine:
                          vision_quant.encode() if vision_quant else None,
                          int(vision_max_tokens),
                          shard_file.encode() if shard_file else None,
-                         os.path.expanduser(os.fspath(resource_plan_file)).encode() if resource_plan_file else None)
+                         os.path.expanduser(os.fspath(resource_plan_file)).encode() if resource_plan_file else None,
+                         auto_levels[auto])
         err = _Err()
         self._h = self._lib.flyx_load(os.path.expanduser(model).encode(), C.byref(opts), C.byref(err))
         if not self._h:

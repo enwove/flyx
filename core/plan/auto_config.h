@@ -1,0 +1,161 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The one place a load's open settings are chosen (--auto): the K/V caches' format, whether a long context is read
+// through their low-bit copy, and the draft trees.  What the caller named is a condition, not a choice.  The rest is
+// computed from this machine and this model:
+//   1. load_setups lists the setups allowed.  One that loses precision is allowed by what was measured of it
+//      (precision_records) at the level asked for (AutoLevel);
+//   2. the engine opens each setup without reading a weight, solves its decode layout and quotes it (SetupQuote: the
+//      context it holds, what a round costs there, whether anything is left off the GPU);
+//   3. SetupSearch takes the first setup that leaves nothing off the GPU, else the best of all quoted.
+// The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
+// a desktop, under WSL2 or beside another program, which the quotes see and a table would not.
+//
+// A setup is fixed for the load and the same for every session and round, so speculation never changes the output
+// within it.  Two loads may take different setups (a drafter's bytes count in what fits): the log names the one taken,
+// and naming it (--kv, --kv-method) fixes it.
+#pragma once
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "flyx/kv_storage.h"
+
+namespace flyx::plan {
+
+// How much precision --auto may give for speed or context.
+enum class AutoLevel : uint8_t {
+  kDefault,     // only what was verified on this model at this context: PrecisionRecord::verified_ctx
+  kAggressive,  // a small loss (kAggressiveMostKl) measured on this architecture, at any context
+};
+// A default loss is one nobody notices: a KL of kDefaultMostKl at most, or of the model's own rounding noise.
+inline constexpr double kDefaultMostKl = 0.01, kAggressiveMostKl = 0.03;
+bool parse_auto_level(std::string_view word, AutoLevel* out);
+const char* auto_level_name(AutoLevel level);
+
+// The model a loss was measured on: its fine-tunes and its quantizations have the same shape and share the record.
+struct ModelShape {
+  std::string_view arch;  // ModelFile::arch
+  int hidden = 0;         // flyx_model_desc::hidden
+  bool operator==(const ModelShape&) const = default;
+};
+
+// How a session's K/V is kept and read.  copy: the positions the GPU does not keep lie in host memory and are read
+// through a 2-bit copy of the caches on the GPU, each row's most attended pairs from the caches themselves
+// (--kv-gpu N under --kv-method auto).
+struct KvSetup {
+  kv_storage::KvFormat format = kv_storage::KvFormat::binary16;
+  bool copy = false;
+  bool operator==(const KvSetup&) const = default;
+};
+
+// What a K/V setup costs a model against exact reads of binary16 K/V, all else equal (docs/design/numerics.md has the
+// runs).
+struct PrecisionRecord {
+  ModelShape model;
+  KvSetup kv;
+  double kl = 0;         // the mean KL, the worst of the texts and contexts measured
+  double noise_kl = 0;   // what two equally precise settings of the model differ by (0: not measured)
+  int measured_ctx = 0;  // the longest context the KL was measured at, tokens
+  // The longest context at which it was also found to recall a long text and to do real tasks (code, math) as well as
+  // exact binary16; 0: not checked.
+  int verified_ctx = 0;
+};
+std::span<const PrecisionRecord> precision_records();
+
+struct PrecisionVerdict {
+  bool allowed = false;
+  bool verified = false;  // on this model at this context
+  std::string why;        // for the log: the measurement it rests on, or what is missing
+};
+PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, int ctx,
+                              std::span<const PrecisionRecord> records = precision_records());
+
+struct LoadSetup {
+  KvSetup kv;
+  bool draft_trees = false;
+  bool operator==(const LoadSetup&) const = default;
+};
+std::string setup_name(const LoadSetup& setup);  // "FP8 K/V with draft trees"
+
+// What load_setups chooses from.
+struct SetupFacts {
+  AutoLevel level = AutoLevel::kDefault;
+  ModelShape model;
+  int ctx = 0;  // the context asked for (--ctx max: the model's own)
+  // The K/V format the caller named (kv_given), else the model's own (interfaces::Model::default_kv_format).
+  kv_storage::KvFormat kv = kv_storage::KvFormat::fp8;
+  bool kv_given = false;
+  bool copy_named = false;    // the caller asked for reads through the copy: another format's loss under it adds up
+  bool copy_allowed = false;  // the caller left how the K/V is read open, and the model's attention can read a copy
+  // Trees asked for, or on by default for the model's drafter (draft_trees_given: the caller said which).
+  bool draft_trees = false;
+  bool draft_trees_given = false;
+};
+struct SetupOption {
+  LoadSetup setup;
+  bool fallback = false;       // tried only where the format before it does not open: the next finer one
+  bool needs_weights = false;  // taken only with every weight on the GPU: draft trees nobody asked for
+  std::string why;             // the measurement a lossier setup rests on; "" for the first
+};
+std::vector<SetupOption> load_setups(const SetupFacts& facts,
+                                     std::span<const PrecisionRecord> records = precision_records());
+
+// A setup opened and solved on this machine, no weight read.
+struct SetupQuote {
+  int ctx = 0;                 // the context it holds
+  int kv_on_gpu = 0;           // of them, the positions whose K/V is kept on the GPU where the setup splits it (copy)
+  double start_ms = 0;         // a decode round where a conversation starts, and
+  double end_ms = 0;           // where that context ends (0: not priced)
+  bool weights_on_gpu = true;  // where a conversation starts, every weight is on the GPU
+  bool all_on_gpu = true;      // where the context ends, every weight and all of the K/V is
+};
+
+// The walk over a load's setups.  next() is the setup to open; the engine then says what came of it: take() with its
+// quote (true: go on and load it; false: close it and ask next()), or refuse() with why it does not load.
+class SetupSearch {
+ public:
+  // A later (lossier) setup is taken for a context longer by this share, or for rounds faster by this one.
+  static constexpr double kLongerCtx = 0.05, kFasterRound = 0.05;
+  enum class Refusal {
+    kFormat,  // the backend does not take the setup's K/V format for this model
+    kLoad,    // anything else: it does not fit, a wrong option ...
+  };
+
+  // ctx: the context asked for (SetupFacts::ctx).
+  SetupSearch(std::vector<SetupOption> options, int ctx);
+  const LoadSetup* next();  // null: none is left
+  bool take(const SetupQuote& quote);
+  void refuse(Refusal kind, std::string why);
+
+  // The setup next() gave has had no outcome yet, or is the one taken: a load that fails there is to be refused.
+  bool undecided() const { return open_ || state_ == State::kChosen; }
+  int opened() const { return opened_; }
+  bool chosen() const { return state_ == State::kChosen; }
+  const std::string& refusal() const { return refusal_; }  // why nothing loads: the first setup's own reason
+  // The setup taken and why, a line for the log; "" where no setup but the first was tried.
+  std::string reason() const;
+
+ private:
+  enum class State { kSearching, kReopening, kChosen, kFailed };
+  struct Tried {
+    size_t option = 0;
+    SetupQuote quote;
+  };
+  bool beats(const Tried& later, const Tried& best) const;
+  bool more_to_try() const;
+
+  std::vector<SetupOption> options_;
+  int ctx_;
+  State state_ = State::kSearching;
+  size_t at_ = 0;  // the option next() gives, options_.size() at the end
+  std::vector<Tried> quoted_;
+  size_t best_ = 0;  // of quoted_
+  bool open_ = false;  // next() gave a setup that neither take() nor refuse() answered
+  int opened_ = 0;
+  std::string refusal_, left_out_;
+};
+
+}  // namespace flyx::plan

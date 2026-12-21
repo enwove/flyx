@@ -59,6 +59,8 @@
 namespace flyx {
 
 namespace {
+// Where --auto reads K/V in host memory through its low-bit copy: the positions the GPU keeps at least, read exactly.
+constexpr int kLeastExactKv = 4096;
 
 // The inputs each kind of quantized weight takes, PREFILL/DECODE as --activations names them (one name: the same in
 // both), e.g. "GGML blocks q8, MXFP4 experts mxfp8/q8"; empty for a model of floating-point weights alone.
@@ -1151,17 +1153,24 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
-  // By default only where the controller chooses the width: a pinned one (--width N) drafts the drafter's chain of N
-  // unless trees are asked for (its tree of N, plans.h build), so no tree round would need the exact K/V below.  Trees
-  // on by default stay only where the device holds every weight beside them (load_unified: plan::keeps_draft_trees).
-  const bool trees_asked = opt_.draft_trees;
-  opt_.draft_trees = trees_asked || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
-                                     model_->draft_trees_by_default() && !strata);
-  trees_by_default_ = opt_.draft_trees && !trees_asked;
-  trees_leave_weights_off_ = false;
-  // The K/V caches' method follows the trees (a tree round reads its context exactly): set again where the load
-  // leaves its default trees out.
-  const auto configure_kv = [&] {
+  plan::SetupFacts facts;
+  facts.level = opt_.auto_level;
+  facts.model = {file_.arch(), model_->desc().hidden};
+  facts.ctx = asked_ctx();
+  facts.kv_given = opt_.kv != FLYX_KV_DEFAULT;
+  facts.kv = facts.kv_given ? opt_.kv_format() : model_->default_kv_format();
+  facts.copy_named = strata;
+  facts.copy_allowed = kv_method.kind == interfaces::KvMethodKind::kAuto && opt_.kv_gpu < 0 && opt_.kv_ram != 0 &&
+                       interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty();
+  // Trees nobody asked for, only where the controller chooses the width: a pinned one (--width N) drafts the drafter's
+  // chain of N unless trees are asked for (its tree of N, plans.h build), so no tree round would need the exact K/V
+  // below.
+  facts.draft_trees_given = opt_.draft_trees;
+  facts.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
+                                           model_->draft_trees_by_default() && !strata);
+  plan::SetupSearch setups(plan::load_setups(facts), facts.ctx);
+  // The K/V caches' method follows the setup: a tree round reads its context exactly, and 4-bit caches keep no copy.
+  const auto configure_kv = [&](bool copy) {
     kv_config_ = {};
     auto& tiers = kv_config_;
     tiers.gpu = opt_.kv_gpu;
@@ -1184,9 +1193,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
           option("strata_denom", kv_storage::strata_default_denom(bits)),
           option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
           option("strata_recent", 0)));
+      tiers.split_open = copy;
+      if (copy) tiers.split_at(std::min(kLeastExactKv, asked_ctx()));
     }
   };
-  configure_kv();
   if (opt_.vision && !opt_.mmproj_file.empty() && !model_->vision())
     return *err = "--mmproj " + opt_.mmproj_file + ": file is not a supported vision projector (mmproj)", false;
   if (const std::string modes = activations_summary(model_->desc()); !modes.empty())
@@ -1208,23 +1218,25 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   std::future<void> vocab;
   if (opt_.prepare_reply_vocab && chat_.writes_reply_grammars())
     vocab = std::async([this] { grammar(); });
-  const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context, K/V precision ...)
-  const auto open_and_place = [&] {
-    return load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
-                        to_abi_draft_weights(cur_dw), ahead.started(), err);
-  };
-  bool loaded = open_and_place();
-  if (!loaded && trees_leave_weights_off_) {
-    // The decode layout solved with the default trees left a weight off the device (load_unified stopped there, before
-    // reading any): the same load again with chains alone, whose K/V method no tree round constrains.
+  // Each setup --auto may take is opened and solved, no weight read, until one is taken: that one loads.
+  const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context)
+  bool loaded = false;
+  while (const plan::LoadSetup* setup = loaded ? nullptr : setups.next()) {
     opt_ = opened_with;
-    opt_.draft_trees = false;
-    trees_by_default_ = trees_leave_weights_off_ = false;
+    opt_.kv = setup->kv.format == kv_storage::KvFormat::nvfp4 ? FLYX_KV_NVFP4
+              : setup->kv.format == kv_storage::KvFormat::fp8 ? FLYX_KV_FP8
+                                                              : FLYX_KV_16;
+    opt_.draft_trees = setup->draft_trees;
     load_kv_geometry_.clear();
-    configure_kv();
-    err->clear();
-    loaded = open_and_place();
+    configure_kv(setup->kv.copy);
+    std::string why;
+    loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
+                          to_abi_draft_weights(cur_dw), ahead.started(), &setups, &why);
+    if (!loaded && setups.undecided()) setups.refuse(plan::SetupSearch::Refusal::kLoad, std::move(why));
   }
+  if (!loaded) *err = setups.refusal();
+  else if (const std::string reason = setups.reason(); !reason.empty())
+    log::info("flyx: --auto %s: %s", plan::auto_level_name(opt_.auto_level), reason.c_str());
   if (vocab.valid()) {
     try {
       vocab.get();
@@ -2024,6 +2036,12 @@ void Engine::initialize_load_prices() {
   rebuild_dense_cpu_fits();
 }
 
+int Engine::asked_ctx() const {
+  const int trained = model_->trained_ctx();
+  const int ceiling = trained > 0 ? std::min(trained, interfaces::kMaxContext) : interfaces::kMaxContext;
+  return opt_.ctx_max || (!opt_.ctx_given && opt_.max_ctx == 0) ? ceiling : opt_.max_ctx;
+}
+
 flyx_seq_size Engine::loaded_session_size(flyx_seq_size size, int ctx) const {
   if (kv_config_.gpu < 0 || (api_->kv_pool_usage && (size.paged || size.demand_device)))
     size.device = plan::session_device_bill(size, true);
@@ -2125,7 +2143,21 @@ plan::ContextFit Engine::context_fits_before_weights() {
     return ContextFit::shortage(CtxLimit::kGpu,
                                 "no decode VRAM remains after reserving session memory and device headroom");
   }
-  return decode_layout_fit(unified_planner_.solve_decode_layout(request, opt_.max_ctx, /*use_cache=*/false), budget);
+  const plan::UnifiedPlan end = unified_planner_.solve_decode_layout(request, opt_.max_ctx, /*use_cache=*/false);
+  plan::ContextFit fit = decode_layout_fit(end, budget);
+  if (!fit.fits()) return fit;
+  // What the setup being opened does at the end of the context, for --auto (plan::SetupSearch::take).
+  const int ctx = opt_.max_ctx, on_gpu = std::min(ctx, full_session_.layout.device_positions);
+  load_quote_.end_ms = end.exec_ms;
+  load_quote_.all_on_gpu = plan::holds_weights_and_kv(end) && on_gpu >= ctx;
+  if (opt_.verbose) {
+    const auto mib = [](uint64_t bytes) { return double(bytes) / 1048576.0; };
+    log::info("flyx: load quote at %d tokens, %d of them on the GPU: %.2f ms a round, %.1f MiB of weights off the GPU, "
+              "%.1f of %.1f MiB taken beside a session of %.1f",
+              ctx, on_gpu, end.exec_ms, mib(plan::weight_bytes_off_gpu(end)),
+              mib(plan::walk_device_need(end.walk_result)), mib(budget.device_bytes), mib(pending.device));
+  }
+  return fit;
 }
 
 // With the weights placed: admission's own check of a request that fills the context, on the budgets the placement
@@ -2134,6 +2166,32 @@ plan::ContextFit Engine::context_fits_before_weights() {
 plan::ContextFit Engine::context_fits_after_weights() {
   KvForecast forecast;
   return check_shared_kv_fit(opt_.max_ctx, nullptr, {}, &forecast, nullptr);
+}
+
+// Whatever else leaves the GPU for them (the embedding table costs a round nothing), each split checked before the
+// weights are read.
+bool Engine::split_load_kv(std::string* err) {
+  if (!kv_config_.split_open) return true;
+  const int ctx = opt_.max_ctx;
+  const auto split = [&](int positions) -> std::optional<bool> {
+    kv_config_.split_at(positions);
+    if (!take_context(ctx, err)) return std::nullopt;
+    plan::ContextFit fit = context_fits_before_weights();
+    if (fit.state == plan::ContextFit::State::unknown) return *err = std::move(fit.why), std::nullopt;
+    return fit.fits();
+  };
+  int kept = std::min(kLeastExactKv, ctx);
+  const auto least = split(kept);
+  if (!least) return false;
+  const double least_ms = load_quote_.end_ms;
+  for (int over = ctx; *least && over - kept > kLeastExactKv / 4;) {
+    const int mid = kept + (over - kept) / 2;
+    const auto ok = split(mid);
+    if (!ok) return false;
+    (*ok && load_quote_.end_ms <= least_ms * 1.001 ? kept : over) = mid;
+  }
+  kv_config_.split_at(kept);
+  return take_context(ctx, err);
 }
 
 struct Engine::LoadResources {
@@ -2176,7 +2234,7 @@ struct Engine::LoadRoom {
 };
 
 bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                          int dw_abi, bool ahead_started, std::string* err) {
+                          int dw_abi, bool ahead_started, plan::SetupSearch* setups, std::string* err) {
   const auto& tiers = kv_config_;
   const double t_load0 = os::now_ms();
   load_reads_ = LoadReads::Record{};
@@ -2195,30 +2253,11 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (unified_manifest_load_ && (!flyx_backend_has_resource_plan(api_) || !api_->seq_kv_geometry))
     return fail_load("unified CUDA loading requires resource plan entry points and seq_kv_geometry. Use a matching CUDA backend.");
 
+  const int target_ctx = asked_ctx();
   opt_.ctx_max = opt_.ctx_max || (!opt_.ctx_given && opt_.max_ctx == 0);
-  const int trained = model_->trained_ctx();
-  const int ceiling = trained > 0 ? std::min(trained, interfaces::kMaxContext) : interfaces::kMaxContext;
-  const int target_ctx = opt_.ctx_max ? ceiling : opt_.max_ctx;
   if (target_ctx <= 0 || target_ctx > interfaces::kMaxContext)
     return fail_load("invalid context length " + std::to_string(target_ctx));
   opt_.max_ctx = target_ctx;
-
-  // Resolve the cache precision once, before opening the model.  The model's default is a preference: on a plain
-  // backend open refusal (-1: shapes or options the backend's scaled kernels lack, e.g. Qwen3-14B's G=5 or
-  // attention=head), cascade nvfp4 -> fp8 -> binary16; an explicit --kv fp8 or --kv nvfp4 refuses immediately.
-  const bool kv_default = opt_.kv == FLYX_KV_DEFAULT;
-  auto kv_flag_of = [](kv_storage::KvFormat f) {
-    return f == kv_storage::KvFormat::nvfp4 ? FLYX_KV_NVFP4
-           : f == kv_storage::KvFormat::fp8 ? FLYX_KV_FP8
-                                            : FLYX_KV_16;
-  };
-  auto kv_name_of = [](kv_storage::KvFormat f) {
-    return f == kv_storage::KvFormat::nvfp4 ? "NVFP4"
-           : f == kv_storage::KvFormat::fp8 ? "FP8"
-                                            : "binary16";
-  };
-  const kv_storage::KvFormat initial_kv = kv_default ? model_->default_kv_format() : opt_.kv_format();
-  if (kv_default) opt_.kv = kv_flag_of(initial_kv);
 
   const auto* ple = interfaces::ple_table(file_);
   // The selected model, including its drafters, is fixed before backend open.
@@ -2266,39 +2305,13 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   }
   open_oo.round_rows =
       plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
-  int opened = api_->open(&model_->desc(), &open_oo, &bm_);
-  // A plain refusal (-1: not device or host memory, nor a failed device) of the default scaled caches: cascade
-  // nvfp4 -> fp8 -> binary16.  Each retry differs in kv_format alone, so where a retry opens the K/V precision is
-  // what the earlier attempt refused, and opt_.kv records the accepted format from here on: the ModelTree's
-  // requests, the planner's step work and every session price and bind rows in that format.
-  if (opened == -1 && kv_default) {
-    std::vector<kv_storage::KvFormat> fallbacks;
-    if (initial_kv == kv_storage::KvFormat::nvfp4) {
-      fallbacks = {kv_storage::KvFormat::fp8, kv_storage::KvFormat::binary16};
-    } else if (initial_kv == kv_storage::KvFormat::fp8) {
-      fallbacks = {kv_storage::KvFormat::binary16};
-    }
-    kv_storage::KvFormat refused_fmt = initial_kv;
-    for (const kv_storage::KvFormat next : fallbacks) {
-      const std::string refusal = backend_message("backend open failed");
-      if (bm_) api_->close(bm_);
-      bm_ = nullptr;
-      open_oo.kv_format = int32_t(next);
-      opened = api_->open(&model_->desc(), &open_oo, &bm_);
-      if (opened == 0) {
-        opt_.kv = kv_flag_of(next);
-        const bool cascaded_two =
-            (initial_kv == kv_storage::KvFormat::nvfp4 && next == kv_storage::KvFormat::binary16);
-        log::info("flyx: %s K/V caches: the backend refused %s ones (%s); --kv %s refuses the load",
-                  kv_name_of(next), cascaded_two ? "NVFP4 and FP8" : kv_name_of(refused_fmt), refusal.c_str(),
-                  initial_kv == kv_storage::KvFormat::nvfp4 ? "nvfp4" : "fp8");
-        break;
-      }
-      if (opened != -1) break;  // non-plain failure (e.g., OOM or device error): stop cascading
-      refused_fmt = next;
-    }
+  if (const int opened = api_->open(&model_->desc(), &open_oo, &bm_); opened != 0) {
+    const std::string why = backend_message("unified backend open failed");
+    // A plain refusal (-1: not device or host memory, nor a failed device) is taken as the K/V format's: another
+    // format's open differs in that alone.
+    if (opened == -1) setups->refuse(plan::SetupSearch::Refusal::kFormat, why);
+    return fail_load(why);
   }
-  if (opened != 0) return fail_load(backend_message("unified backend open failed"));
   if (!bm_) return fail_load("unified backend open returned no model");
   const double t_skel_ms = os::now_ms() - t_skel0;
   if (flyx_backend_abilities ab{}; flyx_backend_query_abilities(api_, bm_, &ab) == 0)
@@ -2403,7 +2416,16 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (unified_manifest_load_) initialize_load_prices();
 
   wanted_ctx_ = target_ctx;
-  if (!settle_context("", &Engine::context_fits_before_weights, &load_err)) return fail_load(load_err);
+  load_quote_ = {};
+  if (!split_load_kv(&load_err) || !settle_context("", &Engine::context_fits_before_weights, &load_err))
+    return fail_load(load_err);
+  if (kv_config_.split_open && opt_.max_ctx != target_ctx) {
+    // A shorter context than asked: the split again beside it, and its quote.
+    if (!split_load_kv(&load_err)) return fail_load(load_err);
+    if (plan::ContextFit fit = context_fits_before_weights(); !fit.fits()) return fail_load(fit.why);
+  }
+  load_quote_.ctx = opt_.max_ctx;
+  load_quote_.kv_on_gpu = kv_config_.split_open ? kv_config_.gpu : opt_.max_ctx;
   invalidate_session_bills();  // Publication prices the starting footprint of demand-paged caches.
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
@@ -2414,6 +2436,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   // 5. Place all weights in one sequential disk sweep, directly into their final VRAM/pinned/pageable slabs (phase=2).
   // A host backend already has all its weights. Time its actual rounds without a device packing pass.
   if (!unified_manifest_load_) {
+    setups->take(load_quote_);
     std::string why;
     if (!time_load_rounds(&why)) return fail_load(why);
   }
@@ -2433,7 +2456,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     }
   }
   PlacedWeights placed;
-  const bool ok = place_load_weights(pack_reads ? pack_reads->abi() : nullptr, &placed, &load_err);
+  const bool ok = place_load_weights(pack_reads ? pack_reads->abi() : nullptr,
+                                     unified_manifest_load_ ? setups : nullptr, &placed, &load_err);
   if (pack_reads) {
     load_reads_ = pack_reads->record();
     const LoadReads::Report& r = load_reads_.report;
@@ -2978,7 +3002,8 @@ plan::UnifiedPlan Engine::choose_draft_layouts(const plan::PlanRequest& request,
   return other;
 }
 
-bool Engine::place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights* out, std::string* err) {
+bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSearch* setups, PlacedWeights* out,
+                                std::string* err) {
   session_pinned_keys_.clear();
   decode_off_gpu_keys_.clear();
   if (!flyx_backend_has_resource_plan(api_)) return true;
@@ -3017,24 +3042,13 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights
     // weights directly into their final monotonic shared-pool slots (dual-copy prefix [0..D_dual) + single-copy suffix).
     plan::WorkBatch work;
     pre_decode_plan = solve_load_decode(*out, /*weights_on_disk=*/true, &work);
-    // Draft trees on by default stay only where the device holds every weight beside them: here, before a weight is
-    // read, the decode layout solved with their rounds' graphs and rows in the budgets says whether it does.  Where it
-    // does not, Engine::load opens the model again with chains.
-    if (pre_decode_plan.ok && trees_by_default_ && !plan::keeps_draft_trees(false, &pre_decode_plan)) {
-      int dense_gpu = 0, layers = 0;
-      long long experts_gpu = 0, experts = 0;
-      for (size_t li = 1; li + 1 < pre_decode_plan.layers.size(); ++li, ++layers) {
-        dense_gpu += pre_decode_plan.layers[li].dense_on_device;
-        experts_gpu += pre_decode_plan.layers[li].resident_experts;
-        experts += pre_decode_plan.layers[li].total_experts;
-      }
-      log::info("flyx: draft trees left out: beside them the device holds part of the weights (dense layers %d/%d, "
-                "experts %lld/%lld on the GPU), so the model runs chains (--draft-trees keeps trees)",
-                dense_gpu, layers, experts_gpu, experts);
-      trees_leave_weights_off_ = true;
-      return *err = "draft trees on by default leave weights off the device", false;
+    if (pre_decode_plan.ok) {
+      load_quote_.start_ms = pre_decode_plan.exec_ms;
+      load_quote_.weights_on_gpu = plan::holds_every_weight(pre_decode_plan);
     }
   }
+  // Nothing was read yet: a setup --auto passes over ends here, and Engine::load opens the next one.
+  if (setups && !setups->take(load_quote_)) return *err = "another setup is tried", false;
 
   std::optional<HandLoad> hand;
   if (hand_plan_ && !check_hand_plan(&resources, &hand.emplace(), err)) return false;

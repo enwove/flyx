@@ -315,6 +315,7 @@ endif()
 flyx_add_unit_test(prefill_preview_test core/exec/prefill_preview_test.cpp)
 add_dependencies(prefill_preview_test flyx-cpu_ref)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
+flyx_add_unit_test(auto_config_test core/plan/auto_config_test.cpp)
 flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_width_test.cpp)
 add_dependencies(bench_per_request_width_test flyx-cpu_ref)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
@@ -917,6 +918,8 @@ set_tests_properties(prefill_preview PROPERTIES FIXTURES_REQUIRED assets)
 # file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
 # with 32 and 64 GB of RAM (no model, no GPU).
 add_test(NAME file_fit COMMAND file_fit_test)
+# --auto's choice of a load's K/V format and draft trees from what each setup would do on a machine (no model, no GPU).
+add_test(NAME auto_config COMMAND auto_config_test)
 # The round plans: plain decoding's, lookup's and a drafter's where the backend runs them.
 add_test(NAME round_plans COMMAND plans_test)
 # A reply's text: characters shown whole, stop strings, which tokens count as shown (the tiny model's tokenizer).

@@ -310,18 +310,16 @@ struct UnifiedPlan {
   bool prefill_depth_probe_won = false;
 };
 
+// The bytes of a plan's weights that are not resident on the device.  The plan carries its manifest.
+uint64_t weight_bytes_off_gpu(const UnifiedPlan& plan);
+
 // Whether a solved layout keeps every weight of the model on the device: each weight object (the target's and its
 // drafters') Keep::resident, none streamed, read in place from host memory or computed on the CPU (by its walk plan;
 // by its layer summary where it carries no manifest).  A plan not solved holds none.
 bool holds_every_weight(const UnifiedPlan& plan);
 
-// Whether a load keeps its draft trees (EngineOptions::draft_trees).  Asked for (--draft-trees, FLYX_DRAFT_TREES=1):
-// always.  On only by default (Model::draft_trees_by_default): while the decode layout the load solved with them holds
-// every weight on the device (holds_every_weight).  Their rounds' graphs and rows take device memory the weights would
-// have, and a model that already reads weights over the link pays that link again for each extra row a tree verifies,
-// so where any weight is off the device the load runs chains.  No layout solved (a host backend, no measured speeds):
-// kept, nothing is off a device.
-bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout);
+// ... and every K/V cache besides, read there exactly (no low-bit copy in its place).
+bool holds_weights_and_kv(const UnifiedPlan& plan);
 // Whether every layer's weights and the head are on the device: no room would make its rounds read less over the link.
 bool holds_every_layer(const UnifiedPlan& plan);
 // Decode layout `plan`'s rounds_share_launch and round_graph_bits (core/plan/resource_walk.h), its pass plan's

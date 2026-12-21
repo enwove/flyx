@@ -995,16 +995,19 @@ void UnifiedPlan::update_pinned_reads(KeySet& pinned) const {
     if (pageable_host_read(walk_plan, size_t(o.id))) pinned.erase(object_key_of(o));
 }
 
+uint64_t weight_bytes_off_gpu(const UnifiedPlan& plan) {
+  uint64_t bytes = 0;
+  for (const ResourceObject& o : plan.manifest->objects) {
+    if (!is_weight_kind(o.kind)) continue;
+    if (o.id < 0 || size_t(o.id) >= plan.walk_plan.keep.size() || plan.walk_plan.keep[size_t(o.id)] != Keep::resident)
+      bytes += o.bytes;
+  }
+  return bytes;
+}
+
 bool holds_every_weight(const UnifiedPlan& plan) {
   if (!plan.ok) return false;
-  if (plan.manifest) {
-    for (const ResourceObject& o : plan.manifest->objects) {
-      if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
-      if (o.id < 0 || size_t(o.id) >= plan.walk_plan.keep.size() || plan.walk_plan.keep[size_t(o.id)] != Keep::resident)
-        return false;
-    }
-    return true;
-  }
+  if (plan.manifest) return weight_bytes_off_gpu(plan) == 0;
   return std::all_of(plan.layers.begin(), plan.layers.end(), [](const LayerResidency2D& l) {
     return l.dense_on_device && l.resident_experts >= l.total_experts;
   });
@@ -1045,8 +1048,14 @@ uint64_t RuntimeStateSnapshot::GraphRoom::lent(uint32_t round_graphs) const {
          ((round_graphs & FLYX_ROUND_GRAPHS_BATCH) ? 0 : left(batch, batch_taken));
 }
 
-bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout) {
-  return asked || !decode_layout || holds_every_weight(*decode_layout);
+bool holds_weights_and_kv(const UnifiedPlan& plan) {
+  if (!holds_every_weight(plan) || plan.kv_indexed) return false;
+  if (!plan.manifest) return true;
+  return std::none_of(plan.manifest->objects.begin(), plan.manifest->objects.end(), [&](const ResourceObject& o) {
+    if (o.kind != ObjectKind::kv_exact || o.bytes == 0) return false;
+    const Keep keep = plan.walk_plan.keep[size_t(o.id)];
+    return keep == Keep::streamed || keep == Keep::host_read;
+  });
 }
 
 UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanRequest& req, int64_t post_ctx,

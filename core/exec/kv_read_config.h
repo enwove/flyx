@@ -28,6 +28,8 @@ struct KvReadConfig {
   int method = FLYX_KV_READ_ALL, method_arg = 0;
   int strata_from = FLYX_STRATA_INHERIT;
   int copy_host = 0;  // the copies past copy_gpu a session with positions in host memory keeps there (sized at load)
+  // --auto's reads through the copy: the load finds how many positions the GPU keeps (split_at).
+  bool split_open = false;
   std::optional<interfaces::KvIndexerSpec> indexer;
 
   flyx_seq_layout layout(int ctx) const {
@@ -53,6 +55,14 @@ struct KvReadConfig {
   void take_indexer(interfaces::KvIndexerSpec spec) {
     spec.min_read_ctx = method == FLYX_KV_AUTO ? auto_switch() : 0;
     indexer = std::move(spec);
+  }
+
+  // The first `positions` stay on the GPU and are read exactly, the rest lie in host memory and are read through the
+  // copy: the switch is where the GPU's part ends, so no row reads host positions whole.
+  void split_at(int positions) {
+    gpu = positions;
+    strata_from = positions > 0 ? positions : FLYX_STRATA_AT_ZERO;
+    if (indexer) indexer->min_read_ctx = auto_switch();
   }
 
   // WorkBatch::force_kv_indexed for a load of `ctx` positions: no copy, exact; --kv-method strata, or auto's explicit

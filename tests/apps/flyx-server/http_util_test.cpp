@@ -73,6 +73,29 @@ void test_load_kv_gpu() {
   }
 }
 
+void test_load_auto() {
+  using ojson = nlohmann::ordered_json;
+  using flyx::plan::AutoLevel;
+  flyx::EngineOptions cli;
+  cli.auto_level = AutoLevel::kAggressive;  // flyx serve --auto aggressive
+  auto level = [&](const ojson& j, std::string* err) {
+    ModelHost::Want w;
+    return want_from_json(j, cli, &w, err) ? int(w.eo.auto_level) : -1;
+  };
+  std::string err;
+  check(level({{"model", "m"}}, &err) == int(AutoLevel::kAggressive) &&
+            level({{"model", "m"}, {"auto", nullptr}}, &err) == int(AutoLevel::kAggressive),
+        "auto absent or null: the server's --auto");
+  check(level({{"model", "m"}, {"auto", "default"}}, &err) == int(AutoLevel::kDefault) &&
+            level({{"model", "m"}, {"auto", "aggressive"}}, &err) == int(AutoLevel::kAggressive),
+        "auto \"default\" or \"aggressive\": that, whatever the server's");
+  for (const ojson& bad : {ojson("on"), ojson(true), ojson(1)}) {
+    err.clear();
+    check(level({{"model", "m"}, {"auto", bad}}, &err) == -1 && err.find("\"auto\"") != std::string::npos,
+          "auto " + bad.dump() + " refused: " + err);
+  }
+}
+
 void test_load_prefer() {
   using ojson = nlohmann::ordered_json;
   flyx::EngineOptions cli;
@@ -934,6 +957,7 @@ int main() {
   flyx::test::print_passes = true;
   test_read_whole();
   test_load_kv_gpu();
+  test_load_auto();
   test_load_prefer();
   test_chat_kwargs();
   test_dns_rebinding_and_lan_hosts();

@@ -1313,9 +1313,10 @@ def check_switch_companions(open_page, want):
 
 
 # What a load from the library posts with nothing served and its settings never opened: the defaults, as before the
-# settings could be opened first.  kv "auto": the engine's default, not the server's --kv (null would keep that);
-# kv_gpu, vram_reserve and ram_reserve null, so that the server's --kv-gpu, --vram-reserve and --ram-reserve hold.
-DEFAULT_LOAD = {"ctx": None, "kv": "auto", "kv_ram": "auto", "kv_gpu": None, "vram_reserve": None, "ram_reserve": None,
+# settings could be opened first.  kv "auto" and auto "default": the engine's defaults, not the server's --kv and --auto
+# (null would keep those); kv_gpu, vram_reserve and ram_reserve null, so that the server's --kv-gpu, --vram-reserve and
+# --ram-reserve hold.
+DEFAULT_LOAD = {"ctx": None, "auto": "default", "kv": "auto", "kv_ram": "auto", "kv_gpu": None, "vram_reserve": None, "ram_reserve": None,
                 "name": None, "lora": None, "prefer": None, "speculative": True, "drafter": "", "drafters": [],
                 "width": None, "draft_trees": None, "lookup": True, "draft_head": None, "draft_weights": None,
                 "vision": True, "mmproj": None, "vision_device": "disk", "vision_quant": "q8", "vision_max_tokens": None}

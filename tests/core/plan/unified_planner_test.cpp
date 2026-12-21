@@ -1726,11 +1726,9 @@ void test_drafter_experts_in_the_fallback() {
             std::to_string(held_share(zero, false)) + ")");
 }
 
-// Draft trees on by default stay only where the decode layout holds every weight on the device
-// (plan::keeps_draft_trees): the same model, its budget room for all of it or for its dense weights and part of its
-// experts (as a tree's rounds' graphs and rows take room a VRAM-tight load had for weights).  The whole model keeps the
-// trees; the one in part runs chains; trees asked for stay either way; no layout solved (a host backend) keeps them.
-void test_default_trees_need_every_weight_on_device() {
+// What a layout says of the device to --auto (holds_every_weight, holds_weights_and_kv): the same model, its budget
+// room for all of it or for its dense weights and part of its experts.
+void test_what_a_layout_holds() {
   MoeShape sh;
   sh.layers = 8;
   sh.experts = 32;
@@ -1753,45 +1751,46 @@ void test_default_trees_need_every_weight_on_device() {
     return planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
   };
   const UnifiedPlan whole = solve(8 * kGiB);
-  check(whole.ok && whole.manifest, "default trees: the ample decode layout is solved: " + whole.error);
-  check(holds_every_weight(whole), "default trees: an ample budget holds every weight (embed and head included)");
-  check(keeps_draft_trees(false, &whole) && keeps_draft_trees(true, &whole),
-        "default trees: kept where the device holds the whole model");
+  check(whole.ok && whole.manifest, "layout: the ample decode layout is solved: " + whole.error);
+  check(holds_every_weight(whole), "layout: an ample budget holds every weight (embed and head included)");
+  check(holds_weights_and_kv(whole), "layout: and the K/V caches");
 
   const UnifiedPlan part = solve(2200 * kMiB);
-  check(part.ok && part.manifest, "default trees: the tight decode layout is solved: " + part.error);
-  check(!holds_every_weight(part), "default trees: a tight budget leaves weights off the device");
-  check(!keeps_draft_trees(false, &part), "default trees: left out where weights are off the device");
-  check(keeps_draft_trees(true, &part), "default trees: trees asked for (--draft-trees) stay where weights are off");
-  check(keeps_draft_trees(false, nullptr), "default trees: kept where no decode layout is solved (a host backend)");
+  check(part.ok && part.manifest, "layout: the tight decode layout is solved: " + part.error);
+  check(!holds_every_weight(part), "layout: a tight budget leaves weights off the device");
+  check(!holds_weights_and_kv(part), "layout: which is not all of it either");
 
-  // Weights decide alone: a weight read in place leaves the model in part; a K/V cache in host memory does not.
+  // A weight read in place leaves the weights in part; a K/V cache in host memory leaves them whole.
   if (whole.ok && whole.manifest) {
     int dense = -1, kv = -1;
     for (const auto& o : whole.manifest->objects) {
       if (dense < 0 && o.kind == ObjectKind::dense_weights && o.bytes) dense = o.id;
-      if (kv < 0 && !is_weight_object_kind(o.kind) && o.bytes) kv = o.id;
+      if (kv < 0 && o.kind == ObjectKind::kv_exact && o.bytes) kv = o.id;
     }
-    check(dense >= 0 && kv >= 0, "default trees: the manifest has a dense weight and a non-weight object");
+    check(dense >= 0 && kv >= 0, "layout: the manifest has a dense weight and a K/V cache");
     if (dense >= 0 && kv >= 0) {
       UnifiedPlan host_dense = whole;
       host_dense.walk_plan.keep[size_t(dense)] = Keep::host_read;
-      check(!holds_every_weight(host_dense), "default trees: a dense layer read from host memory is off the device");
+      check(!holds_every_weight(host_dense), "layout: a dense layer read from host memory is off the device");
       UnifiedPlan host_kv = whole;
       host_kv.walk_plan.keep[size_t(kv)] = Keep::host_read;
-      check(holds_every_weight(host_kv), "default trees: an object other than a weight off the device does not count");
+      check(holds_every_weight(host_kv) && !holds_weights_and_kv(host_kv),
+            "layout: a K/V cache read from host memory is no weight, and is off the device");
     }
     // Without a manifest, the layer summary: an expert of a layer off the device leaves the model in part.
     UnifiedPlan summary = whole;
     summary.manifest.reset();
-    check(holds_every_weight(summary), "default trees: the layer summary of the whole model holds every weight");
+    check(holds_every_weight(summary), "layout: the layer summary of the whole model holds every weight");
     if (summary.layers.size() > 2) {
       summary.layers[1].resident_experts = summary.layers[1].total_experts - 1;
-      check(!holds_every_weight(summary), "default trees: a layer summary with an expert on the host holds part");
+      check(!holds_every_weight(summary), "layout: a layer summary with an expert on the host holds part");
     }
+    UnifiedPlan indexed = whole;
+    indexed.kv_indexed = true;
+    check(holds_every_weight(indexed) && !holds_weights_and_kv(indexed), "layout: a low-bit copy is not the K/V");
     UnifiedPlan failed = whole;
     failed.ok = false;
-    check(!holds_every_weight(failed), "default trees: a plan not solved holds no weight");
+    check(!holds_every_weight(failed), "layout: a plan not solved holds no weight");
   }
 }
 
@@ -2990,7 +2989,7 @@ int main(int argc, char** argv) {
   test_layout_move_lays_out_cpu_mlps();
   test_drafter_weights_by_draft_share();
   test_drafter_experts_in_the_fallback();
-  test_default_trees_need_every_weight_on_device();
+  test_what_a_layout_holds();
   test_settled_decode_layout();
   test_heat_gap_skips_expert_cache_layers();
   test_settled_decode_layout_guards();
