@@ -639,9 +639,9 @@ double HardwareSpeeds::price_transition_ms(const TransitionBytes& tr) const {
 namespace {
 
 constexpr int kWideCalibrationRows = 512;  // a pass this wide rescales the GEMM curve; a narrower one refines an anchor
-// The most of a compute window held at current rates (attention at its rate, memory-bound bytes at HBM) when GEMM is
-// fitted from the rest.  Past it the held parts' own errors would dominate: GEMM and attention are not separable from
-// that window, and it fits neither.
+// The most of a compute window held at current rates (attention at its rate, memory-bound bytes at HBM, in-place reads
+// at theirs) when GEMM is fitted from the rest.  Past it the held parts' own errors would dominate: GEMM and attention
+// are not separable from that window, and it fits neither.
 constexpr double kMaxHeldShare = 0.25;
 constexpr double kVersionDrift = 0.15;
 constexpr size_t kMaxGemmAnchors = 16;
@@ -757,50 +757,47 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
         refit(&gpu_hbm_bytes_per_ms, blend_rate(gpu_hbm_bytes_per_ms, obs_bw, kOnlineEwmaAlpha), SpeedParam::hbm);
       }
     }
-  } else if (m.compute_events && m.host_in_kernels && !m.cpu_in_kernels && m.host_read_bytes >= double(1ull << 20) &&
-             m.compute_ms > 0.1 && m.rows > 0 && m.total_flops >= 0.0 && std::isfinite(m.total_flops) &&
-             std::isfinite(m.compute_ms) && std::isfinite(m.host_read_bytes)) {
-    // Mapped reads inside the window and nothing on the CPU: the reads' rate from what is left once the window's GEMM,
-    // attention and memory-bound bytes are held at their current prices, fitted only where the held part is at most
-    // kMaxHeldShare of the window.  A kernel's reads overlap its arithmetic, so the serial split understates the reads'
-    // time by at most the held part: the fit is at most 1 / (1 - kMaxHeldShare) of the window's whole-window rate.
-    const double attn = std::clamp(m.attn_flops, 0.0, m.total_flops);
-    const double gemm = m.total_flops - attn;
-    const bool has_tail = m.tail_rows > 0 && m.tail_rows < m.rows;
-    const double tail = has_tail ? std::clamp(m.tail_flops, 0.0, gemm) : 0.0;
-    const double gemm_rate = std::max(effective_flops_per_ms(m.rows), kMinRate);
-    const double attn_rate = (gpu_attn_flops_per_ms > kMinRate) ? gpu_attn_flops_per_ms : gemm_rate;
-    const double held_ms = (gemm - tail) / gemm_rate +
-                           (tail > 0.0 ? tail / std::max(effective_flops_per_ms(m.tail_rows), kMinRate) : 0.0) +
-                           attn / std::max(attn_rate, kMinRate) +
-                           std::max(0.0, m.held_hbm_bytes) / std::max(gpu_hbm_bytes_per_ms, kMinRate);
-    if (held_ms <= kMaxHeldShare * m.compute_ms) {
-      const double obs = safe_rate(m.host_read_bytes, m.compute_ms - held_ms);
-      if (obs > 0.0) {
-        refit_fitted(&fitted_host_read_bytes_per_ms, host_read_bytes_per_ms, sane(obs, SpeedParam::host_read),
-                     SpeedParam::host_read);
-      }
-    }
-  } else if (m.compute_events && !m.host_in_kernels && m.compute_ms > 0.1 && m.rows > 0 && m.total_flops > 0.0 &&
-             std::isfinite(m.total_flops) && std::isfinite(m.compute_ms)) {
-    // GEMM is fitted from what is left of the window once its other work is held at its current price: attention
-    // (never rescaled by a GEMM sample) and memory-bound reads.  A narrower last slice is priced at its own width.
+  } else if (m.compute_events && !m.cpu_in_kernels && m.compute_ms > 0.1 && m.rows > 0 && m.total_flops >= 0.0 &&
+             std::isfinite(m.total_flops) && std::isfinite(m.compute_ms) && std::isfinite(m.host_read_bytes)) {
+    // A prompt pass's window: its GEMMs, its attention, its memory-bound reads and what its kernels read in place from
+    // host memory.  The rate of the larger of its GEMMs and its in-place reads, as priced, is fitted from what is left
+    // of the window once the rest is held at its current price (attention is never rescaled by such a sample), only
+    // where that rest is at most kMaxHeldShare of it.  A narrower last slice is priced at its own width.
     const double attn = std::clamp(m.attn_flops, 0.0, m.total_flops);
     const double gemm = m.total_flops - attn;
     const bool has_tail = m.tail_rows > 0 && m.tail_rows < m.rows;
     const double tail = has_tail ? std::clamp(m.tail_flops, 0.0, gemm) : 0.0;
     const double gemm_rate = effective_flops_per_ms(m.rows);
     const double attn_rate = (gpu_attn_flops_per_ms > kMinRate) ? gpu_attn_flops_per_ms : gemm_rate;  // as priced
-    const double held_ms = (attn > 0.0 ? attn / std::max(attn_rate, kMinRate) : 0.0) +
-                           std::max(0.0, m.held_hbm_bytes) / std::max(gpu_hbm_bytes_per_ms, kMinRate);
-    const double gemm_ms = m.compute_ms - held_ms;
     const double priced_gemm_ms =
         (gemm - tail) / std::max(gemm_rate, kMinRate) +
         (tail > 0.0 ? tail / std::max(effective_flops_per_ms(m.tail_rows), kMinRate) : 0.0);
+    const double device_ms = (attn > 0.0 ? attn / std::max(attn_rate, kMinRate) : 0.0) +
+                             std::max(0.0, m.held_hbm_bytes) / std::max(gpu_hbm_bytes_per_ms, kMinRate);
+    const double reads = m.host_in_kernels ? std::max(0.0, m.host_read_bytes) : 0.0;
+    const double priced_reads_ms = reads / std::max(host_read_bytes_per_ms, kMinRate);
+    const bool reads_lead = priced_reads_ms > priced_gemm_ms;
+    if (reads_lead && reads >= double(1ull << 20) && priced_gemm_ms + device_ms <= kMaxHeldShare * m.compute_ms) {
+      // A kernel's reads overlap its arithmetic, so the serial split understates the reads' time by at most the held
+      // part: the fit is at most 1 / (1 - kMaxHeldShare) of the window's whole-window rate.
+      const double obs = safe_rate(reads, m.compute_ms - priced_gemm_ms - device_ms);
+      if (obs > 0.0) {
+        refit_fitted(&fitted_host_read_bytes_per_ms, host_read_bytes_per_ms, sane(obs, SpeedParam::host_read),
+                     SpeedParam::host_read);
+      }
+    }
+    // The GEMMs beside in-place reads only where the reads' price holds: their bytes known (host_read_bytes 0 beside
+    // host_in_kernels: not known) and the link theirs alone, no copy or staging in the window to slow them or to keep
+    // the kernels waiting on it.
+    const bool reads_priced =
+        !m.host_in_kernels || (reads > 0.0 && m.h2d_bytes == 0 && m.d2h_bytes == 0 && m.stage_bytes == 0);
+    const double held_ms = device_ms + priced_reads_ms;
+    const double gemm_ms = m.compute_ms - held_ms;
     // > 1: the GEMM curve is faster than it is priced.
-    const double scale = (gemm > 0.0 && gemm_rate > kMinRate && held_ms <= kMaxHeldShare * m.compute_ms)
-                             ? priced_gemm_ms / gemm_ms
-                             : 0.0;
+    const double scale =
+        (!reads_lead && reads_priced && gemm > 0.0 && gemm_rate > kMinRate && held_ms <= kMaxHeldShare * m.compute_ms)
+            ? priced_gemm_ms / gemm_ms
+            : 0.0;
     if (scale > 0.0 && std::isfinite(scale)) {
       if (m.rows >= kWideCalibrationRows) {
         // Converge briskly on the first real wide pass (replacing the heuristic seed), then gentle Huber-bounded EWMA

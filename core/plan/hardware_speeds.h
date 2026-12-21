@@ -106,7 +106,8 @@ struct ExecutionMetrics {
   int step_count = 0;
 
   // Prefill compute window.  compute_ms feeds GPU rates only when it was timed by device events around the window's
-  // kernels (never a host wall clock) and no kernel read host memory in place or waited on CPU cold experts.
+  // kernels (never a host wall clock), no kernel waited on CPU cold experts, and what the kernels read in place from
+  // host memory is known (host_read_bytes), a small part of the window and alone on the link (no copy or staging).
   bool compute_events = false;
   bool host_in_kernels = false;  // also: mapped reads share the link with the window's H2D/D2H copies
   double total_flops = 0.0;      // the window's layer GEMM + attention FLOPs, from the formulas pricing uses
@@ -131,8 +132,9 @@ struct ExecutionMetrics {
   double stage_ms = 0.0;
 
   // In-place reads inside a prefill compute window (host_in_kernels): the bytes its kernels read from host memory over
-  // the link, set only where the producer knows them for this very pass.  With no CPU work in the window
-  // (!cpu_in_kernels), a window the reads dominate fits host_read_bytes_per_ms the way a GEMM window fits the curve.
+  // the link, set only where the producer knows them for this very pass (0 beside host_in_kernels: not known).  With no
+  // CPU work in the window (!cpu_in_kernels), a window the reads dominate fits host_read_bytes_per_ms the way a GEMM
+  // window fits the curve, and one they are a small part of (an embedding table in host memory) fits the curve.
   bool cpu_in_kernels = false;  // CPU cold experts ran inside the compute window
   double host_read_bytes = 0.0;
 
