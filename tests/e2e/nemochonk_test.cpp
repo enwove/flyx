@@ -21,9 +21,9 @@
 //                  tokens, puts every one of them near its best, printed;
 //   test_mtp       the MTP's drafts and accepted counts the set's engine copy's, round by round (CUDA's: most of its
 //                  drafts, their margins near the copy's: mtp_rule); the oracle's accepted counts; gate 4: the MTP's
-//                  tokens are plain decoding's, greedy, sampled (three seeds) and after reuse; after reuse its drafts
-//                  are a fresh session's (CUDA's: most of them); two sessions launched together each give what they
-//                  give alone;
+//                  tokens are plain decoding's, greedy, sampled (three seeds) and after reuse; after reuse its rounds
+//                  are bit for bit a fresh session's (CUDA's after a rewind: a session's that stopped there); two
+//                  sessions launched together each give what they give alone;
 //   test_state     rounds of given drafts accepted to each depth, chains and trees, then rewound, the MTP's round after
 //                  each the one after plain rounds; a checkpoint kept mid-prompt, at a prefill chunk's boundary and
 //                  inside one, and restored; continuing from an earlier point; an edited prompt; prompts below and past
@@ -310,7 +310,8 @@ flyx_plan* mtp_round(Engine* e) {
   return nullptr;
 }
 
-// Whether two rounds are one: their tokens, drafts, accepted counts and positions, and the drafts' margins bit for bit.
+// Whether two rounds are one: their tokens, drafts, accepted counts and positions, and the drafts' margins bit for bit
+// (cpu_ref reports none).
 bool same_round(const flyx_round_result& x, const flyx_round_result& y) {
   const int margins = std::min(x.n_drafts, FLYX_MAX_ROWS);
   return x.n_tokens == y.n_tokens && x.n_accepted == y.n_accepted && x.position == y.position &&
@@ -581,27 +582,31 @@ void two_at_once(Engine* e, const std::vector<int32_t>& a, const std::vector<int
 // How the MTP's rounds compare with the engine copy's.
 struct RoundTally {
   int rounds = 0, drafts = 0, same = 0;  // compared; the drafts that are the copy's
-  Near margins;                          // those drafts' margins over their runners-up, against the copy's
+  Near margins;                          // CUDA's margins of those over their runners-up (cpu_ref reports none)
   std::string differs;                   // the first round that differs, as a check's message says it
 };
 
-// How near the engine copy's CUDA's drafts are: the least share of them that are the copy's, and how far half of those
-// drafts' margins may lie from the copy's.
+// How near the engine copy's CUDA's drafts are: the least share of them that are the copy's, and how far from the
+// copy's a draft's margin may lie for it to be near.  Half of all the drafts compared are the copy's and near.
 //
 // CUDA rounds what the engine copy does not (the CUDA copy's roundings: make_nemochonk.py) in the prompt's passes and
 // in the rounds.  Where one turns a close selection of the MTP's indexer or router, that draft's logits move by whole
 // units, however far the draft led.  No more than those roundings is seen: the CUDA copy's own MTP rounds, given CUDA's
 // tokens, hold 0.94 to 0.98 of CUDA's drafts on the float sets and 0.79 to 0.83 on the MXFP4 ones, where the copy with
 // every linear a float32 rounding off (Nudged) holds 0.91 to 0.96 and 0.82; and they agree with the engine copy as
-// often as CUDA's do (0.87 to 0.92 of the drafts, the MXFP4 sets' 0.70 to 0.75).  The rule refuses index keys written
-// one position off (0.15 to 0.46 of the drafts) and, on the float sets, side rows taken after the attention (0.63).
+// often as CUDA's do (0.87 to 0.92 of the drafts, the MXFP4 sets' 0.70 to 0.75).
+//
+// 0.88 to 0.90 of CUDA's drafts are the copy's on the float sets and 0.61 to 0.69 near too, on the MXFP4 ones 0.68 and
+// 0.76, 0.59 and 0.62 near.  The rule refuses, on every set, index keys written one position off (0.15 to 0.44, at most
+// 0.26 near) and, on each of Nano's, whose MTP layer has a side norm, side rows taken after the attention (the float
+// sets' 0.63 and 0.64, 0.11 near; the MXFP4 set's 0.55, 0.37 near).
 struct MtpRule {
   double share, within;
 };
 
 MtpRule mtp_rule(const FileSet& set) {
   // (a margin is two logits: each as far as 8-bit inputs move a typical row's; else pass_rule's bound of a long pass)
-  return steps(set) ? MtpRule{1. / 2, 2 * typical_move(set)} : MtpRule{3. / 4, 0.2};
+  return steps(set) ? MtpRule{3. / 5, 2 * typical_move(set)} : MtpRule{4. / 5, 0.2};
 }
 
 // Adds the MTP's rounds (`trace`: the prefill's result, then each round's) against the engine copy's (`rounds`): each
@@ -641,7 +646,7 @@ void compare_rounds(const std::vector<flyx_round_result>& trace, const Json& rou
       whole = x.drafts[j] == drafts[j];
       if (whole) {
         ++t.same;
-        t.margins.add(std::abs(double(x.draft_margin[j]) - margins[j]));
+        if (!exact) t.margins.add(std::abs(double(x.draft_margin[j]) - margins[j]));
       } else if (exact) {
         t.differs = round + " draft " + std::to_string(j) + ": " + std::to_string(x.drafts[j]) + ", the copy's " +
                     std::to_string(drafts[j]) + " by a margin of " + std::to_string(margins[j]);
@@ -661,7 +666,6 @@ void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
   int k = 0;
   RoundTally all;
   all.margins.within = mtp_rule(set).within;
-  int redrafted = 0, redrafts = 0;  // after reuse: the drafts, those of a fresh session
   for (const Json& c : set.golden->at("cases")) {
     const auto prompt = ints(c.at("prompt")), theirs = ints(c.at("tokens"));
     const int N = int(theirs.size()), P = int(prompt.size()), V = plain->model().desc().vocab;
@@ -716,8 +720,9 @@ void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
               what + ": with the MTP's weights rounded as a load does by default, plain decoding's tokens");
     }
     // Reused (a rewind inside the last rounds, a checkpoint further back): plain decoding's tokens after the same
-    // reuse, and the drafts a fresh session drafts (CUDA's fresh session takes from prompt passes what the reused one
-    // has from rounds, which round otherwise: most of the drafts).
+    // reuse, and a fresh session's rounds, bit for bit: from a checkpoint at a prefill chunk's end the passes are the
+    // fresh session's.  Rewound, CUDA has from rounds what a fresh session takes from passes, which round otherwise:
+    // its rounds are those of a session that had decoded no further than `upto`.
     Session p(plain.get());
     init(p);
     gen(p, prompt, N);
@@ -735,34 +740,25 @@ void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
       if (!steps(set) || exact)
         check(std::equal(a.tokens.begin(), a.tokens.end(), want.end() - back) && b.tokens == a.tokens,
               how + "the tokens it gave before, and a fresh session's");
-      int drafts = 0, same = 0;
-      for (size_t i = 1, j = 1; i < reused.size() && j < anew.size();) {
-        if (const int at = reused[i - 1].position - anew[j - 1].position; at != 0) {
-          ++(at < 0 ? i : j);
-          continue;
-        }
-        const int n = std::min(reused[i].n_drafts, anew[j].n_drafts);
-        const int32_t* x = reused[i].drafts;
-        const int agree = int(std::mismatch(x, x + n, anew[j].drafts).first - x);
-        same += agree;
-        drafts += std::min(agree + 1, n);
-        ++i, ++j;
+      const bool stopped = !exact && back == 2;
+      if (stopped) {
+        Session t(mtp.get());
+        init(t);
+        gen(t, prompt, N - back);
+        anew.clear();
+        gen(t, upto, back, {}, &anew);
       }
-      if (exact) check(drafts > 0 && same == drafts, how + "the drafts of a fresh session");
-      redrafts += same;
-      redrafted += drafts;
+      check(reused.size() > 1 && reused.size() == anew.size() &&
+                std::equal(reused.begin() + 1, reused.end(), anew.begin() + 1, same_round),
+            how + (stopped ? "the rounds of a session that stopped there" : "a fresh session's rounds"));
     }
   }
-  std::printf("%s: the MTP's drafts %d of %d the engine copy's, over %d rounds; margins: %s; after reuse %d of %d a "
-              "fresh session's\n",
-              set.label().c_str(), all.same, all.drafts, all.rounds,
-              all.margins.text("the copy's", "drafts").c_str(), redrafts, redrafted);
-  if (!exact) {
-    const double share = mtp_rule(set).share;
-    check(all.same >= share * all.drafts && 2 * all.margins.near >= all.margins.rows,
+  std::printf("%s: the MTP's drafts %d of %d the engine copy's, over %d rounds%s\n", set.label().c_str(), all.same,
+              all.drafts, all.rounds,
+              exact ? "" : ("; margins: " + all.margins.text("the copy's", "drafts")).c_str());
+  if (!exact)
+    check(all.same >= mtp_rule(set).share * all.drafts && 2 * all.margins.near >= all.drafts,
           set.label() + ": the MTP's drafts and their margins near the engine copy's");
-    check(redrafts >= share * redrafted, set.label() + ": after reuse, most of the drafts a fresh session's");
-  }
   const auto& cases = set.golden->at("cases");
   two_at_once(mtp.get(), ints(cases.at(0).at("prompt")), ints(long_case(set).at("prompt")), set.label());
 }
