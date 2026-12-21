@@ -36,6 +36,7 @@
 
 ## 最新消息
 
+- **`v0.4.2`** — 新增 Nemotron-H MoE（`Nemotron-3-Nano-30B-A3B`、Cascade-3）、CUDA 上支持 Gemma 4 E2B/E4B、4-bit `--kv nvfp4` KV 缓存（Muse Glimmer 1.5 默认开启，标准与 QSA 注意力可选）、校准最佳优先 DFlash2 草稿树、共享前缀预热会话、8–16 GB 显卡运行 Muse Q4_K、Blackwell TMA / NVFP4 / 预填充 / 归一化算子大幅提速，以及更新的 RTX 5070 Ti / 5090 调优表。
 - **`v0.4.1`** — 新增 Muse Glimmer 1.5 30B（视觉、DFlash2 与 2-bit StrataFlux）、CUDA 上支持 Gemma 4 助手草稿器及 Gemma 4 / gpt-oss / MoE 批处理解码、默认开启 FP8 KV、稠密与 MoE 卸载的 CPU Q4_K 面板混合加速、Qwen4 / Muse / Strata 算子大幅提速，以及 RTX 5070 Ti / 5090 / 4090 / H100 / A100 实测调优表。
 - **`v0.4.0`** — Gemma 4、gpt-oss-20b/120b、Inkling-2 LoRA、统一分页卸载与规划器、Qwen4/Blackwell 算子大幅提速、控制台系统监控条，以及更新的 RTX 5060 / 5060 Ti / 5090 调优表。
 - **`v0.3.1`** — Qwen4-35B-A3B 在 16 GB 显存上提速：更快的提示词处理、模型加载与 MTP，以及达 205–210 tok/s 的因果 DFlash2。
@@ -91,7 +92,7 @@
 
 从 [GitHub Releases](https://github.com/enwove/flyx/releases) 下载对应平台包，只需 NVIDIA 驱动（≥ 580）：
 
-- **Windows**：下载单个 `flyx-0.4.1-windows-x86_64-cuda13.exe`，**双击即启动服务并打开浏览器面板**（若 8080 端口被占会自动顺延空闲端口）；也可在 PowerShell 中运行 `.\flyx-0.4.1-windows-x86_64-cuda13.exe serve`。
+- **Windows**：下载单个 `flyx-0.4.2-windows-x86_64-cuda13.exe`，**双击即启动服务并打开浏览器面板**（若 8080 端口被占会自动顺延空闲端口）；也可在 PowerShell 中运行 `.\flyx-0.4.2-windows-x86_64-cuda13.exe serve`。
 - **Linux / WSL2**：解压发布包后运行：
 
 ```sh

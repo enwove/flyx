@@ -36,6 +36,7 @@
 
 ## Aktuell
 
+- **`v0.4.2`** — Nemotron-H MoE (`Nemotron-3-Nano-30B-A3B`, Cascade-3), Gemma 4 E2B/E4B auf CUDA, 4-Bit-`--kv nvfp4`-K/V-Cache (standardmäßig für Muse Glimmer 1.5, opt-in für Standard- & QSA-Attention), kalibrierte Best-First-DFlash2-Entwurfsbäume, Shared-Preamble-Sitzungen, Muse Q4_K auf 8–16-GB-GPUs, deutliche Blackwell-TMA- / NVFP4- / Flash-Prefill- / Norm-Beschleunigungen und aktualisierte RTX 5070 Ti / 5090 Tuning-Tabellen.
 - **`v0.4.1`** — Muse Glimmer 1.5 30B (Vision, DFlash2 & 2-Bit-StrataFlux), Gemma-4-Assistent & gebatchtes Gemma-4- / gpt-oss- / MoE-Dekodieren auf CUDA, standardmäßiges FP8-K/V, CPU-Q4_K-Panel-Hybrid für Dense- & MoE-Offload, deutliche Qwen4- / Muse- / Strata-Kernel-Beschleunigungen und verifizierte Tuning-Tabellen für RTX 5070 Ti / 5090 / 4090 / H100 / A100.
 - **`v0.4.0`** — Gemma 4, gpt-oss-20b/120b, Inkling-2 LoRA, vereinheitlichtes Paged-Offload & Planer, deutliche Qwen4/Blackwell-Kernel-Beschleunigungen, System-Telemetriezeile und aktualisierte Tuning-Tabellen für RTX 5060 / 5060 Ti / 5090.
 - **`v0.3.1`** — Qwen4-35B-A3B auf 16 GB: schnellere Prompts, Ladevorgänge und MTP sowie kausales DFlash2 mit 205–210 tok/s.
@@ -91,7 +92,7 @@ Dekodiergeschwindigkeit in Token/s (`v0.4.1`, greedy, FP8-K/V), verifiziert auf 
 
 Laden Sie das aktuelle Release von [GitHub Releases](https://github.com/enwove/flyx/releases) herunter — es wird lediglich ein NVIDIA-Treiber (≥ 580) benötigt:
 
-- **Windows:** Doppelklicken Sie auf `flyx-0.4.1-windows-x86_64-cuda13.exe` (oder führen Sie `.\flyx-0.4.1-windows-x86_64-cuda13.exe serve` in PowerShell aus). Der Server startet und öffnet das Dashboard automatisch (und wählt einen anderen freien Port, falls `8080` belegt ist).
+- **Windows:** Doppelklicken Sie auf `flyx-0.4.2-windows-x86_64-cuda13.exe` (oder führen Sie `.\flyx-0.4.2-windows-x86_64-cuda13.exe serve` in PowerShell aus). Der Server startet und öffnet das Dashboard automatisch (und wählt einen anderen freien Port, falls `8080` belegt ist).
 - **Linux / WSL2:** Archiv entpacken und starten:
 
 ```sh
