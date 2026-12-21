@@ -86,8 +86,17 @@ inline void shared_preamble(Engine& e, const std::vector<int32_t>& seed, int rin
               std::to_string(p.size()) + " reused" +
               (reused < 0 || got.reused == reused ? "" : ", not " + std::to_string(reused)) + "; " + got.how + ")");
   };
-  Session s(&e);
   std::string err;
+  if (!by_position(e) && !ring) {
+    // A state that is not K/V by position alone (a drafter's hidden ring, a recurrent state) goes back no further than
+    // the last rounds (backend_abi.h: rewind): before them it is reset.
+    Session r(&e);
+    require(r.init(&err), err);
+    turn(r, a, 48, {});
+    check(e.api()->rewind(r.seq(), kShared, a[kShared]) == 0,
+          what + ": a rewind before the last rounds resets the state");
+  }
+  Session s(&e);
   require(s.init(&err), err);
   turn(s, a, 48, {});
   same(turn(s, b, 48, {}), b, deep ? kShared : -1, "a prompt that shares 40 tokens with the last one");
