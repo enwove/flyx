@@ -8090,6 +8090,19 @@ void test_moe_prompt_fast() {
         std::printf("  FAIL moe_nvfp4_act16_takes refused valid shape\n");
         ++g_fail;
       }
+      if (ac.gateless) {  // its relu^2 has no limit: experts with an act_limit run unfused (MoeRun::act16_pass)
+        bool refused = false;
+        try {
+          moe_bank_gate_up_grouped_nvfp4_act16(dx4, H4, mg, gt_g, de4, R4, tk4, I4, H4,
+                                               MoeAct{FLYX_MOE_RELU2, 0.f, 16.f, nullptr}, d_act16, I4, &s4, L4,
+                                               nullptr, nullptr, 0, 1);
+        } catch (const std::logic_error&) {
+          refused = true;
+        }
+        std::printf("  %-4s moe_bank_gate_up_grouped_nvfp4_act16 refuses a RELU2 limit, %s\n", refused ? "ok" : "FAIL",
+                    kind.c_str());
+        g_fail += !refused;
+      }
       const int grp = moe_bank_gate_up_grouped_nvfp4_act16(
           dx4, H4, mg, gt_g, de4, R4, tk4, I4, H4, MoeAct{ac.gateless ? FLYX_MOE_RELU2 : FLYX_MOE_SWIGLU}, d_act16, I4,
           &s4, L4, ac.gateless ? nullptr : &gt_u, nullptr, 0, 1);

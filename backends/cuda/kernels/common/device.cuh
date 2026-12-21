@@ -101,8 +101,16 @@ __device__ __forceinline__ float gelu_tanh(float v) {
 __device__ __forceinline__ float glu_act(int act, float v) {
   return act == FLYX_MOE_GELU_TANH ? gelu_tanh(v) : silu(v);
 }
-// FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  A NaN stays one.
-__device__ __forceinline__ float relu2(float v) { return v < 0.f ? 0.f : __fmul_rn(v, v); }
+// FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  limit > 0 (an act_limit, ABI 142):
+// (limit tanh(max(v, 0) / limit))^2, float32 tanhf then the square.  v < 0 ? 0 : v keeps a NaN as ops::relu2's
+// std::max does (fmaxf would make it 0).
+__device__ __forceinline__ float relu2(float v, float limit = 0.f) {
+  if (limit > 0.f) {
+    const float t = limit * tanhf((v < 0.f ? 0.f : v) / limit);
+    return t * t;
+  }
+  return v < 0.f ? 0.f : __fmul_rn(v, v);
+}
 // A GLU's output from its gate g and up u, as swiglu_split computes it: situ_exact::situ(g, u, 0, 0) where `exact`
 // (moe_situ=exact) and the act is SiLU, else glu_act(act, g) u.  The NVFP4 gate|up GEMMs' fused epilogue
 // (gemm_fp4_glu, gemm_decode.cu and gemm_decode_nvfp4_tma.cu) takes this one expression on the same g and u, so its

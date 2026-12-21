@@ -85,7 +85,9 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
   *out = {};
   out->probed = true;
   const char* cls = separate ? "separate" : "gate|up";
-  const int E = el.n_experts, K = std::max(el.top_k, 1), H = moe.hidden, I = moe.inter;
+  // H: the experts' width, their gate|up GEMM's K and their down GEMM's rows (MoeBlock::expert_in: the latent's where
+  // they run in it)
+  const int E = el.n_experts, K = std::max(el.top_k, 1), H = moe.expert_in(), I = moe.inter;
   const bool fused = m->opt.fusion && moe_act_base(moe.act);
   int R_multi = std::min(8, std::min(FLYX_MAX_ROWS, std::min(E, kGatherPlanPairs) / K));
   if (R_multi < 2) R_multi = 1;

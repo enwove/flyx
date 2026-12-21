@@ -165,12 +165,13 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
 
 // Fused gateless RELU2 prompt MMQ -> Q8 activation output (k_moe_q8_0_mmq_fast contiguous 128-col epilogue writing
 // int8 codes, per-32 scales, and optional half-group sums into MoeQ8Out inside rv.b.moe_act, 0-ULP bit-identical to
-// unfused moe_gate_up + swiglu_moe_q8).
+// unfused moe_gate_up + swiglu_moe_q8).  relu2_limit: the experts' act_limit (launchers/moe.cuh moe_relu2_limit; 0:
+// the plain square).
 bool moe_mmq_fast_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
                               const Launch& L, int act);
 int moe_bank_gate_up_mmq_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
                                int I, int K, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
-                               const ExpertGroupTable* gt = nullptr, int grouped_in = 0);
+                               const ExpertGroupTable* gt = nullptr, int grouped_in = 0, float relu2_limit = 0.f);
 
 // Fused top-k routing + saturating expert histogram increment for E <= 512 without slot remapping or logit bias:
 // bit-identical to moe_route + moe_place_ids(slots=nullptr, counts=route_counts), each weight times its expert's

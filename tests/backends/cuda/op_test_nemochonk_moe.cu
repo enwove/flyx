@@ -1,15 +1,22 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // NemoChonk's FFNs (ABI 142 FLYX_ACT_F32, router bias on the logits, squared ReLU, latent experts) against
-// ops/linear/ref.h, ops/activation/ref.h and ops/moe/ref.h.  The squared ReLU and latent experts are empty until their
-// CUDA commit (the design's U4, C19).
+// ops/linear/ref.h, ops/activation/ref.h and ops/moe/ref.h.  The latent experts' layer is empty until its CUDA commit
+// (the design's U4, C19b).
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "tests/backends/cuda/op_test.cuh"
+
+#include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/regions/paged_gather.h"
+#include "ops/dtype/ggml.h"
 
 namespace flyx::optest {
 
@@ -295,9 +302,1055 @@ void test_moe_route_logit_bias() {
   }
 }
 
-void test_relu2() { std::printf("relu2\n"); }
-void test_mlp_relu2() { std::printf("mlp_relu2\n"); }
-void test_relu2_experts() { std::printf("relu2_experts\n"); }
+// ---- the squared ReLU (ABI 142's FLYX_MOE_RELU2): an MLP's and the experts' ----
+
+namespace {
+
+constexpr float kLimit = 16.f;  // NemoChonk's act_limit
+
+// The largest |got - want| / max(|want|, float32's least normal): an error relative to each value, from 1e-30 to 1e30
+// in magnitude (a value under the least normal held to that step).
+void expect_each(const std::string& what, const Vec& got, const Vec& want, double tol) {
+  const double least = double(std::numeric_limits<float>::min()), inf = std::numeric_limits<double>::infinity();
+  double err = got.size() == want.size() ? 0.0 : inf;
+  for (size_t i = 0; i < want.size() && std::isfinite(err); ++i)
+    err = std::isfinite(got[i]) && std::isfinite(want[i])
+              ? std::max(err, std::fabs(got[i] - want[i]) / std::max(std::fabs(want[i]), least))
+              : inf;
+  const bool ok = err <= tol;
+  std::printf("  %-4s %-48s rel err each %.2e (tol %.0e)\n", ok ? "ok" : "FAIL", what.c_str(), err, tol);
+  if (!ok) ++g_fail;
+}
+
+// n floats with every bit set (NaN): what a path leaves unwritten cannot pass for another path's bits.
+void poison(float* p, size_t n) { CK(cudaMemset(p, 0xFF, n * sizeof(float))); }
+float* poisoned(size_t n) {
+  float* p = dev<float>(n);
+  poison(p, n);
+  return p;
+}
+void free_all(std::initializer_list<const void*> device) {
+  for (const void* p : device) CK(cudaFree(const_cast<void*>(p)));
+}
+
+// `rows` rows of n packed floats copied to rows ld apart, on the device.
+float* spread(const float* packed, int rows, int n, int ld) {
+  float* p = poisoned(size_t(rows) * ld);
+  CK(cudaMemcpy2D(p, size_t(ld) * sizeof(float), packed, size_t(n) * sizeof(float), size_t(n) * sizeof(float),
+                  size_t(rows), cudaMemcpyDeviceToDevice));
+  return p;
+}
+
+// relu2's three regimes among up values u, each at least 5% of them (the rest u <= 0): its square (0 < u <= limit / 2),
+// its bend (limit / 2 < u <= 2 limit) and past it.
+void expect_regimes(const std::string& what, const Vec& u) {
+  double square = 0, bend = 0, past = 0;
+  for (const double v : u) {
+    if (v > 2 * kLimit) past += 1;
+    else if (v > kLimit / 2) bend += 1;
+    else if (v > 0) square += 1;
+  }
+  const double n = std::max(1.0, double(u.size()));
+  const bool ok = square >= 0.05 * n && bend >= 0.05 * n && past >= 0.05 * n;
+  std::printf("  %-4s %-48s %.0f%% in the square, %.0f%% the bend, %.0f%% past it\n", ok ? "ok" : "FAIL",
+              what.c_str(), 100 * square / n, 100 * bend / n, 100 * past / n);
+  if (!ok) ++g_fail;
+}
+
+double rms_of(const Vec& v) {
+  double s = 0;
+  for (const double a : v) s += a * a;
+  return std::sqrt(s / std::max(1.0, double(v.size())));
+}
+// The power of two nearest v: a scale the 8-bit rows follow exactly.
+double pow2_near(double v) { return std::ldexp(1.0, int(std::lround(std::log2(v)))); }
+
+// A GGML file's blocks as float64 values (ops::ggml::value), a share a thread.
+Vec ggml_values(int dtype, const std::vector<uint8_t>& raw, size_t n) {
+  Vec v(n);
+  const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+  std::vector<std::thread> pool;
+  for (unsigned t = 0; t < threads; ++t)
+    pool.emplace_back([&, t] {
+      for (size_t i = n * t / threads; i < n * (t + 1) / threads; ++i) v[i] = ops::ggml::value(dtype, raw.data(), i);
+    });
+  for (std::thread& t : pool) t.join();
+  return v;
+}
+
+int* up_i(const std::vector<int>& v) {
+  int* p = dev<int>(v.size());
+  CK(cudaMemcpy(p, v.data(), v.size() * sizeof(int), cudaMemcpyHostToDevice));
+  return p;
+}
+
+Vec slice(const Vec& v, size_t from, size_t n) {
+  return Vec(v.begin() + ptrdiff_t(from), v.begin() + ptrdiff_t(from + n));
+}
+
+// Whether call throws std::logic_error (a launcher's refusal, before any launch).
+template <class F>
+bool refused(F&& call) {
+  try {
+    call();
+  } catch (const std::logic_error&) {
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+// relu2 (swiglu's FLYX_MOE_RELU2 with a limit, rows.cu swiglu_row) against ops::relu2 in float64 on the float32 values
+// it reads, limit 16 (NemoChonk's act_limit): rows of 4,096 values N(0, 24) (about the limit and past it) and a row of
+// magnitudes from 1e-30 to 1e30 of either sign, each value within 1e-6 of its own; 0, -0, -1, -1e30, -inf and 1e-30
+// (its square under float32's least value) +0, inf and 1e30 the limit's square exactly, a NaN kept; in 1, 16, 17 and
+// 300 rows; rows apart (ld past the width on both sides) the packed rows' bits; R, a row alone the bits it has among
+// 16; an odd width (a lone last value); swiglu_split's of a width of pairs not one of fours (its rows go in pairs, as
+// the loader takes no odd K: a down weight's K is a multiple of 8) swiglu's bits in `also`.  swiglu_split's RELU2 (F):
+// relu2's values in the down GEMM's staged input as the GEMM stages its own, in 1, 5, 16 and 40 rows: q8 blocks_stage's
+// 8-bit rows (a round's layout with its sums up to 16 rows, a pass's past them), and a bf16 GEMM, an NVFP4 GEMM and a
+// Q8_0 GEMM on what it stages the bits of the GEMM on relu2's float32 rows; `also` relu2's bits, beside 8-bit rows and
+// bf16 ones.
+void test_relu2() {
+  std::printf("relu2\n");
+  constexpr int I = 4096, kRows = 300, N = 192, kPass = 40;
+  seed("relu2", I, kRows);
+  Vec u = randv(size_t(kRows) * I, 24.0);
+  std::uniform_real_distribution<double> decade(-30.0, 30.0);
+  for (int i = 0; i < I; ++i) u[size_t(I) + i] = (i % 2 ? -1.0 : 1.0) * std::pow(10.0, decade(rng));
+  const double inf = std::numeric_limits<double>::infinity();
+  const Vec specials{0.0, -0.0, -1.0, -1e30, -inf, 1e-30, inf, 1e30, std::nan("")};
+  const float square = kLimit * kLimit;
+  const std::vector<float> special_out{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, square, square, std::nanf("")};
+  std::copy(specials.begin(), specials.end(), u.begin());
+  const std::vector<float> uf = as_f32(u);  // what the device reads
+  Vec want(uf.size());
+  for (size_t i = 0; i < uf.size(); ++i) want[i] = ops::relu2(double(uf[i]), kLimit);
+  const size_t ns = specials.size();
+  float* du = up_f(uf);
+  float* out = poisoned(size_t(kRows) * I);
+  for (const int rows : {1, 16, 17, kRows}) {
+    const std::string tag = " rows " + std::to_string(rows);
+    poison(out, size_t(kRows) * I);
+    swiglu(du, I, I, out, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
+    const Vec got = down(out, size_t(rows) * I);
+    bool exact = true;
+    for (size_t i = 0; i < ns; ++i) {
+      const float g = float(got[i]), w = special_out[i];
+      exact = exact && (std::isnan(w) ? std::isnan(g) : std::memcmp(&g, &w, sizeof g) == 0);
+    }
+    expect_true("relu2 of 0, -0, -1, -1e30, -inf, 1e-30, inf, 1e30, NaN: +0 (5), +0, 256, 256, NaN" + tag, exact);
+    expect_each("relu2" + tag, slice(got, ns, size_t(rows) * I - ns), slice(want, ns, size_t(rows) * I - ns), 1e-6);
+  }
+  {  // rows apart; R; an odd width
+    swiglu(du, I, I, out, I, 16, 0, FLYX_MOE_RELU2, false, kLimit);
+    float* wide_u = spread(du, 16, I, I + 96);
+    float* wide_out = poisoned(size_t(16) * (I + 32));
+    swiglu(wide_u, I + 96, I, wide_out, I + 32, 16, 0, FLYX_MOE_RELU2, false, kLimit);
+    float* packed = poisoned(size_t(16) * I);
+    CK(cudaMemcpy2D(packed, size_t(I) * sizeof(float), wide_out, size_t(I + 32) * sizeof(float),
+                    size_t(I) * sizeof(float), 16, cudaMemcpyDeviceToDevice));
+    expect_device_bits("relu2 rows apart = packed (16 rows)", packed, out, size_t(16) * I);
+    float* one = poisoned(size_t(I));
+    for (const int r : {0, 9, 15}) {
+      swiglu(du + size_t(r) * I, I, I, one, I, 1, 0, FLYX_MOE_RELU2, false, kLimit);
+      expect_device_bits("relu2 row " + std::to_string(r) + " alone = among 16", one, out + size_t(r) * I, size_t(I));
+    }
+    constexpr int kOdd = 777, kPairs = 778;
+    float* odd = poisoned(size_t(3) * kOdd);
+    swiglu(du + size_t(2) * I, I, kOdd, odd, kOdd, 3, 0, FLYX_MOE_RELU2, false, kLimit);
+    Vec want_odd;
+    for (int r = 2; r < 5; ++r) {
+      const Vec row = slice(want, size_t(r) * I, kOdd);
+      want_odd.insert(want_odd.end(), row.begin(), row.end());
+    }
+    expect_each("relu2 of 777 values a row", down(odd, size_t(3) * kOdd), want_odd, 1e-6);
+    float* pairs = poisoned(size_t(3) * kPairs);
+    float* also = poisoned(size_t(3) * kPairs);
+    swiglu(du + size_t(2) * I, I, kPairs, pairs, kPairs, 3, 0, FLYX_MOE_RELU2, false, kLimit);
+    swiglu_split(du + size_t(2) * I, I, kPairs, 3, TL, false, also, {}, FLYX_MOE_RELU2, false, kLimit);
+    expect_device_bits("swiglu_split RELU2 of 778 values a row: also = swiglu's", also, pairs, size_t(3) * kPairs);
+    for (float* p : {wide_u, wide_out, packed, one, odd, pairs, also}) CK(cudaFree(p));
+  }
+
+  // swiglu_split's RELU2 (F), on rows of N(0, 24) values (row 2 on)
+  Vec w = randv(size_t(N) * I, 1.0 / 64);
+  round_bf16(w);
+  bf16* bw = up_bf16(w);
+  uint8_t* fq = dev<uint8_t>(size_t(N) * I / 2);
+  uint8_t* fs = dev<uint8_t>(size_t(N) * I / 16);
+  float* frs = dev<float>(size_t(N));
+  quantize_nvfp4(bw, N, I, fq, fs, frs, 0);
+  const BlockType& q8_0 = block_type(FLYX_DT_GGML_Q8_0);
+  BlockMat qw = up_blocks(q8_0.dtype, random_blocks(q8_0, size_t(N) * I / 32), N);
+  qw.q8 = true;
+  const float* src = du + size_t(2) * I;
+  float* act = poisoned(size_t(kPass) * I);
+  float* also = poisoned(size_t(kPass) * I);
+  float* y1 = poisoned(size_t(kPass) * N);
+  float* y2 = poisoned(size_t(kPass) * N);
+  for (const int rows : {1, 5, 16, kPass}) {
+    const std::string tag = " (" + std::to_string(rows) + " rows)";
+    auto same = [&](const std::string& what) { expect_device_bits(what + tag, y2, y1, size_t(rows) * N); };
+    auto fresh = [&] {
+      poison(y1, size_t(rows) * N);
+      poison(y2, size_t(rows) * N);
+      poison(also, size_t(rows) * I);
+    };
+    fresh();
+    swiglu(src, I, I, act, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
+    gemm(act, I, bw, N, I, y1, N, rows, false, TL);
+    swiglu_split(src, I, I, rows, TL, false, also, {}, FLYX_MOE_RELU2, false, kLimit);
+    gemm_presplit(bw, N, I, y2, N, rows, false, TL);
+    same("swiglu_split RELU2, bf16 GEMM = relu2, GEMM");
+    expect_device_bits("swiglu_split RELU2's also = relu2's" + tag, also, act, size_t(rows) * I);
+    fresh();
+    gemm_fp4(act, I, fq, fs, frs, N, I, y1, N, rows, false, TL);
+    swiglu_split(src, I, I, rows, TL, false, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
+    gemm_fp4_presplit(fq, fs, frs, N, I, y2, N, rows, false, TL);
+    same("swiglu_split RELU2, NVFP4 GEMM = relu2, GEMM");
+    fresh();
+    blocks_stage(act, I, I, rows, TL, true);
+    const Q8Rows staged = q8_rows(rows, I);
+    gemm_blocks_staged(qw, I, y1, N, rows, false, TL);
+    swiglu_split(src, I, I, rows, TL, true, also, {}, FLYX_MOE_RELU2, false, kLimit);
+    expect_true("swiglu_split RELU2 in 8 bits: blocks_stage's rows" + tag, q8_rows(rows, I) == staged);
+    gemm_blocks_staged(qw, I, y2, N, rows, false, TL);
+    same("swiglu_split RELU2 in 8 bits, Q8_0 GEMM = relu2, GEMM");
+    expect_device_bits("swiglu_split RELU2 in 8 bits' also = relu2's" + tag, also, act, size_t(rows) * I);
+  }
+  free_all({du, out, bw, fq, fs, frs, act, also, y1, y2, qw.data, qw.scales});
+}
+
+// The squared-ReLU MLP (regions/layers.cpp relu2_body: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's widths (3,072
+// wide, 4,096 inner, act_limit 16) on Q8_0 up and down in 8 bits, its region spelled out (cuda_op_test links no
+// regions: linear.cpp's gemm on one matrix of blocks is gemm_blocks, its gemm_presplit gemm_blocks_staged_runs).  F:
+// fusion=0's rmsnorm, gemm, relu2, gemm onto x and the fused rmsnorm_split, gemm_presplit, swiglu_split, gemm_presplit
+// give the same bits, in 1, 4, 16, 17 and 300 rows.  Against float64 in 16 and 300 rows (a sample of them), each stage
+// on the GPU's input to it rounded as its GEMM takes it: the norm 1e-5, up 5e-5, relu2 1e-6 of each value, x 5e-5; up's
+// values about the limit and past it.  R: a row alone the bits it has among 16, either way.
+void test_mlp_relu2() {
+  std::printf("mlp_relu2\n");
+  constexpr int H = 3072, I = 4096, kRows = 300;
+  constexpr float kEps = 1e-5f;
+  seed("mlp_relu2", H, I, kRows);
+  const BlockType& q8_0 = block_type(FLYX_DT_GGML_Q8_0);
+  const std::vector<uint8_t> raw_up = random_blocks(q8_0, size_t(I) * H / 32);
+  const std::vector<uint8_t> raw_dn = random_blocks(q8_0, size_t(H) * I / 32);
+  const Vec f_up = ggml_values(q8_0.dtype, raw_up, size_t(I) * H);
+  const Vec f_dn = ggml_values(q8_0.dtype, raw_dn, size_t(H) * I);
+  BlockMat w_up = up_blocks(q8_0.dtype, raw_up, I), w_dn = up_blocks(q8_0.dtype, raw_dn, H);
+  w_up.q8 = w_dn.q8 = true;
+  // the norm's weights: up's values about twice the limit
+  Vec wn = randv(size_t(H), pow2_near(2 * kLimit / (std::sqrt(double(H)) * rms_of(f_up))));
+  Vec x = randv(size_t(kRows) * H, 1e4);
+  for (Vec* v : {&wn, &x})
+    for (double& a : *v) a = double(float(a));
+  float* dx = up(x);
+  float* dwn = up(wn);
+  float* xa = poisoned(size_t(kRows) * H);
+  float* xb = poisoned(size_t(kRows) * H);
+  float* h = poisoned(size_t(kRows) * H);
+  float* pa = poisoned(size_t(kRows) * I);
+  float* pb = poisoned(size_t(kRows) * I);
+  float* act = poisoned(size_t(kRows) * I);
+  auto unfused = [&](const float* x0, int rows, float* xo, float* proj) {
+    CK(cudaMemcpy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
+    rmsnorm(xo, H, dwn, 0.f, kEps, h, H, rows, H, 0);
+    gemm_blocks(h, H, w_up, H, proj, I, rows, false, TL);
+    swiglu(proj, I, I, act, I, rows, 0, FLYX_MOE_RELU2, false, kLimit);
+    gemm_blocks(act, I, w_dn, I, xo, H, rows, true, TL);
+  };
+  auto fused = [&](const float* x0, int rows, float* xo, float* proj) {
+    CK(cudaMemcpy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
+    rmsnorm_split(xo, H, dwn, 0.f, kEps, rows, H, TL, true);
+    gemm_blocks_staged_runs(&w_up, 1, H, proj, I, rows, false, TL);
+    swiglu_split(proj, I, I, rows, TL, true, nullptr, {}, FLYX_MOE_RELU2, false, kLimit);
+    gemm_blocks_staged_runs(&w_dn, 1, I, xo, H, rows, true, TL);
+  };
+  for (const int rows : {1, 4, 16, 17, kRows}) {
+    const std::string tag = " rows " + std::to_string(rows);
+    for (float* p : {xa, xb, h, pa, pb, act}) poison(p, size_t(kRows) * (p == xa || p == xb || p == h ? H : I));
+    unfused(dx, rows, xa, pa);
+    fused(dx, rows, xb, pb);
+    expect_device_bits("mlp_relu2 fused up = fusion=0's" + tag, pb, pa, size_t(rows) * I);
+    expect_device_bits("mlp_relu2 fused = fusion=0" + tag, xb, xa, size_t(rows) * H);
+    if (rows != 16 && rows != kRows) continue;
+    std::vector<int> sample;
+    if (rows == 16)
+      for (int r = 0; r < 16; ++r) sample.push_back(r);
+    else
+      sample = {0, 1, 16, 17, 150, 298, 299};
+    const Vec hg = down(h, size_t(rows) * H), pg = down(pa, size_t(rows) * I), ag = down(act, size_t(rows) * I);
+    const Vec yg = down(xa, size_t(rows) * H);
+    Vec got_h, want_h, got_u, want_u, got_a, want_a, got_y, want_y;
+    Vec u_out(static_cast<size_t>(I)), d_out(static_cast<size_t>(H));
+    auto append = [](Vec& to, const Vec& from) { to.insert(to.end(), from.begin(), from.end()); };
+    for (const int r : sample) {
+      const Vec xr = slice(x, size_t(r) * H, H), hr = slice(hg, size_t(r) * H, H);
+      const Vec pr = slice(pg, size_t(r) * I, I), ar = slice(ag, size_t(r) * I, I);
+      double ss = 0;
+      for (const double v : xr) ss += v * v;
+      const double inv = 1.0 / std::sqrt(ss / H + double(kEps));
+      for (int k = 0; k < H; ++k) want_h.push_back(xr[size_t(k)] * inv * wn[size_t(k)]);
+      append(got_h, hr);
+      Vec hq = hr;
+      round_q8_row(hq.data(), H);
+      ops::linear_expert_f64(hq.data(), H, f_up.data(), 0, I, u_out.data());
+      append(want_u, u_out);
+      append(got_u, pr);
+      for (const double v : pr) want_a.push_back(ops::relu2(v, kLimit));
+      append(got_a, ar);
+      Vec aq = ar;
+      round_q8_row(aq.data(), I);
+      ops::linear_expert_f64(aq.data(), I, f_dn.data(), 0, H, d_out.data());
+      for (int c = 0; c < H; ++c) want_y.push_back(xr[size_t(c)] + d_out[size_t(c)]);
+      append(got_y, slice(yg, size_t(r) * H, H));
+    }
+    expect("mlp_relu2 norm" + tag, got_h, want_h, 1e-5);
+    expect("mlp_relu2 up" + tag, got_u, want_u, 5e-5);
+    expect_each("mlp_relu2 relu2" + tag, got_a, want_a, 1e-6);
+    expect("mlp_relu2 x + down" + tag, got_y, want_y, 5e-5);
+    expect_regimes("mlp_relu2 up's values" + tag, got_u);
+  }
+  // R: a row alone, as among 16
+  unfused(dx, 16, xa, pa);
+  float* x1 = poisoned(size_t(H));
+  float* p1 = poisoned(size_t(I));
+  for (const int r : {0, 7, 15}) {
+    const std::string tag = " row " + std::to_string(r) + " alone = among 16";
+    unfused(dx + size_t(r) * H, 1, x1, p1);
+    expect_device_bits("mlp_relu2" + tag, x1, xa + size_t(r) * H, size_t(H));
+    poison(x1, size_t(H));
+    fused(dx + size_t(r) * H, 1, x1, p1);
+    expect_device_bits("mlp_relu2 fused" + tag, x1, xa + size_t(r) * H, size_t(H));
+  }
+  free_all({dx, dwn, xa, xb, h, pa, pb, act, x1, p1, w_up.data, w_up.scales, w_dn.data, w_dn.scales});
+}
+
+namespace {
+
+// E experts [N][K] of a GGML block type in 8 bits (FLYX_ACT_Q8): the file's blocks, their float64 values, the matrix in
+// device memory.
+struct ExpertSet {
+  int dtype = 0, E = 0, N = 0, K = 0;
+  std::vector<uint8_t> raw;
+  Vec f64;
+  ExpertMat w;
+};
+ExpertSet expert_set(int dtype, int E, int N, int K) {
+  ExpertSet s;
+  s.dtype = dtype, s.E = E, s.N = N, s.K = K;
+  s.raw = random_blocks(block_type(dtype), size_t(E) * N * K / size_t(flyx_block_values(dtype)));
+  s.f64 = ggml_values(dtype, s.raw, size_t(E) * N * K);
+  s.w.n_experts = E;
+  s.w.N = N;
+  s.w.blk = up_blocks(dtype, s.raw, E * N);
+  s.w.blk.q8 = true;
+  return s;
+}
+// The same matrix in mapped host memory, which the GEMMs read over the bus.
+ExpertMat mapped_of(const ExpertSet& s) {
+  ExpertMat m = s.w;
+  m.blk = up_blocks(s.dtype, s.raw, s.E * s.N, true);
+  m.blk.q8 = true;
+  return m;
+}
+void free_mat(const ExpertMat& m, bool host) {
+  for (const void* p : {static_cast<const void*>(m.blk.data), static_cast<const void*>(m.blk.scales)})
+    CK(host ? cudaFreeHost(const_cast<void*>(p)) : cudaFree(const_cast<void*>(p)));
+}
+
+size_t align256(size_t n) { return (n + 255) / 256 * 256; }
+
+// A file's blocks as the device holds them: their codes and their binary16 scales (as bytes).
+void pack_planes(int dtype, const std::vector<uint8_t>& raw, std::vector<uint8_t>* codes,
+                 std::vector<uint8_t>* scales) {
+  const BlockLayout l = blocks_layout(dtype);
+  const size_t n = raw.size() / size_t(l.bytes);
+  std::vector<uint16_t> s(n * size_t(l.scales));
+  codes->assign(n * size_t(l.stride), 0);
+  blocks_pack(dtype, raw.data(), n, codes->data(), s.empty() ? nullptr : s.data());
+  scales->assign(s.size() * sizeof(uint16_t), 0);
+  if (!s.empty()) std::memcpy(scales->data(), s.data(), scales->size());
+}
+
+// A paged layer's experts as its expert_group objects hold them (moe_layer's paged paths): groups of G experts, a
+// group's object up's codes, up's scales, down's codes and down's scales, each at a 256-byte boundary, an expert's
+// planes as the whole matrix holds them; the groups below dev_groups in device memory, the others read in place from
+// mapped host memory.  bases: what the GEMMs read (ExpertGroupTable's); hosts: every group's host copy, which a
+// gathered round copies from.
+struct PagedExperts {
+  int G = 0, groups = 0;
+  size_t up_ds = 0, up_ss = 0, dn_ds = 0, dn_ss = 0;  // an expert's bytes of codes and of scales, up's and down's
+  size_t up_data = 0, up_scales = 0, dn_data = 0, dn_scales = 0, bytes = 0;  // where a group holds them; its size
+  std::vector<uint8_t*> host, vram;
+  std::vector<const uint8_t*> base_of;
+  const uint8_t** bases = nullptr;
+  const uint8_t** hosts = nullptr;
+  ExpertGroupTable up_table() const { return {bases, up_data, up_scales, 0, G, 0}; }
+  ExpertGroupTable down_table() const { return {bases, dn_data, dn_scales, 0, G, 0}; }
+  // group g of a projection as a matrix of its own (moe_layer's per-group loop: a bank a group); a type without
+  // binary16 scales (MXFP4) keeps the whole matrix's scales pointer, which its kernels never read
+  ExpertMat group(const ExpertMat& whole, int g, bool is_down) const {
+    ExpertMat v = whole;
+    v.n_experts = G;
+    v.blk.data = base_of[size_t(g)] + (is_down ? dn_data : up_data);
+    if (is_down ? dn_ss : up_ss)
+      v.blk.scales = reinterpret_cast<const uint16_t*>(base_of[size_t(g)] + (is_down ? dn_scales : up_scales));
+    v.blk.rows = G * whole.N;
+    return v;
+  }
+};
+PagedExperts paged_experts(const ExpertSet& wu, const ExpertSet& wd, int G, int dev_groups) {
+  PagedExperts pg;
+  pg.G = G;
+  pg.groups = wu.E / G;
+  std::vector<uint8_t> uc, us, dc, ds;
+  pack_planes(wu.dtype, wu.raw, &uc, &us);
+  pack_planes(wd.dtype, wd.raw, &dc, &ds);
+  pg.up_ds = uc.size() / size_t(wu.E), pg.up_ss = us.size() / size_t(wu.E);
+  pg.dn_ds = dc.size() / size_t(wd.E), pg.dn_ss = ds.size() / size_t(wd.E);
+  pg.up_scales = align256(size_t(G) * pg.up_ds);
+  pg.dn_data = align256(pg.up_scales + size_t(G) * pg.up_ss);
+  pg.dn_scales = align256(pg.dn_data + size_t(G) * pg.dn_ds);
+  pg.bytes = align256(pg.dn_scales + size_t(G) * pg.dn_ss);
+  std::vector<const uint8_t*> mapped;
+  for (int g = 0; g < pg.groups; ++g) {
+    uint8_t* h = nullptr;
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&h), pg.bytes, cudaHostAllocMapped));
+    std::memset(h, 0, pg.bytes);
+    const size_t e0 = size_t(g) * G;
+    auto put = [&](size_t at, const std::vector<uint8_t>& plane, size_t stride) {
+      if (stride) std::memcpy(h + at, plane.data() + e0 * stride, size_t(G) * stride);
+    };
+    put(pg.up_data, uc, pg.up_ds);
+    put(pg.up_scales, us, pg.up_ss);
+    put(pg.dn_data, dc, pg.dn_ds);
+    put(pg.dn_scales, ds, pg.dn_ss);
+    void* d = nullptr;
+    CK(cudaHostGetDevicePointer(&d, h, 0));
+    pg.host.push_back(h);
+    mapped.push_back(static_cast<const uint8_t*>(d));
+    if (g < dev_groups) {
+      uint8_t* v = dev<uint8_t>(pg.bytes);
+      CK(cudaMemcpy(v, h, pg.bytes, cudaMemcpyHostToDevice));
+      pg.vram.push_back(v);
+      pg.base_of.push_back(v);
+    } else {
+      pg.base_of.push_back(mapped.back());
+    }
+  }
+  pg.bases = dev<const uint8_t*>(size_t(pg.groups));
+  pg.hosts = dev<const uint8_t*>(size_t(pg.groups));
+  CK(cudaMemcpy(pg.bases, pg.base_of.data(), size_t(pg.groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(pg.hosts, mapped.data(), size_t(pg.groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+  return pg;
+}
+void free_paged(const PagedExperts& pg) {
+  for (uint8_t* h : pg.host) CK(cudaFreeHost(h));
+  for (uint8_t* v : pg.vram) CK(cudaFree(v));
+  CK(cudaFree(pg.bases));
+  CK(cudaFree(pg.hosts));
+}
+
+// A gathered round's copies of one projection (paged_gather.h run_paged_gather's append_copies): `copies` experts'
+// codes, then their scales from the next 256-byte boundary, in the one buffer the gate|up and the down copies take in
+// turn; a matrix of `copies` experts (the ids gather_plan gives their pairs, from E on) and the planes
+// gather_copy_grouped fills from the groups' host copies.
+ExpertMat gather_copies(const ExpertMat& whole, const PagedExperts& pg, bool is_down, int copies, uint8_t* buf,
+                        GroupedGatherPlanes* planes) {
+  const size_t codes = is_down ? pg.dn_ds : pg.up_ds, scales = is_down ? pg.dn_ss : pg.up_ss;
+  const size_t scales_at = align256(codes * size_t(copies));
+  *planes = {};
+  planes->group_experts = pg.G;
+  auto add = [&](size_t group_off, size_t stride, size_t at) {
+    if (!stride) return;
+    const int blocks = int(std::min<size_t>(128, (stride + 2047) / 2048));
+    planes->plane[planes->count++] = {pg.hosts, group_off, buf + at, stride, blocks};
+    planes->blocks += blocks;
+  };
+  add(is_down ? pg.dn_data : pg.up_data, codes, 0);
+  add(is_down ? pg.dn_scales : pg.up_scales, scales, scales_at);
+  ExpertMat c = whole;
+  c.n_experts = copies;
+  c.blk.data = buf;
+  if (scales) c.blk.scales = reinterpret_cast<const uint16_t*>(buf + scales_at);
+  c.blk.rows = copies * whole.N;
+  return c;
+}
+size_t gather_bytes(const PagedExperts& pg, int copies) {
+  const size_t n = size_t(copies);
+  return std::max(align256(pg.up_ds * n) + align256(pg.up_ss * n), align256(pg.dn_ds * n) + align256(pg.dn_ss * n));
+}
+
+// The rows' experts by float64 routing (softmax, top_k, the weights normalized) on random logits, the weights float32.
+void route_rows(int rows, int E, int top_k, std::vector<int>* eidx, Vec* ew) {
+  const Vec logits = randv(size_t(rows) * E, 1.0);
+  eidx->assign(size_t(rows) * top_k, -1);
+  ew->assign(size_t(rows) * top_k, 0.0);
+  for (int r = 0; r < rows; ++r)
+    ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, false, true, 0.0, 1.0, &(*eidx)[size_t(r) * top_k],
+                   &(*ew)[size_t(r) * top_k]);
+  for (double& w : *ew) w = double(float(w));
+}
+
+// The first `rows` rows from some row whose experts are some resident (below `resident`) and some not, two of those
+// apart where there are any (a gathered round of one copy then reads the other in place from host memory).
+int mixed_rows(const std::vector<int>& eidx, int top_k, int rows, int total, int resident) {
+  int fallback = -1;
+  for (int r0 = 0; r0 + rows <= total; ++r0) {
+    std::vector<int> cold;
+    bool vram = false;
+    for (int p = r0 * top_k; p < (r0 + rows) * top_k; ++p) {
+      const int e = eidx[size_t(p)];
+      if (e < resident) vram = true;
+      else if (std::find(cold.begin(), cold.end(), e) == cold.end()) cold.push_back(e);
+    }
+    if (vram && cold.size() >= 2) return r0;
+    if (vram && !cold.empty() && fallback < 0) fallback = r0;
+  }
+  return std::max(fallback, 0);
+}
+
+// The expert GEMMs' 8-bit rows where moe_stage_q8 leaves them (MoeScratch's q8_a, q8_d and, with minima, q8_s): the
+// integers, the scale of each 32 and the sums of each 16.
+Q8Rows moe_q8_planes(const MoeScratch& sc, int rows, int K, bool mins) {
+  CK(cudaDeviceSynchronize());
+  Q8Rows r;
+  r.q.resize(size_t(rows) * K);
+  r.d.resize(size_t(rows) * K / 32);
+  CK(cudaMemcpy(r.q.data(), sc.q8_a, r.q.size(), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(r.d.data(), sc.q8_d, r.d.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  if (mins) {
+    r.sums.resize(size_t(rows) * K / 16);
+    CK(cudaMemcpy(r.sums.data(), sc.q8_s, r.sums.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  }
+  return r;
+}
+void poison_moe_q8(const MoeScratch& sc, int rows, int K) {
+  CK(cudaMemset(sc.q8_a, 0x55, size_t(rows) * K));
+  CK(cudaMemset(sc.q8_d, 0x55, size_t(rows) * K / 32 * sizeof(float)));
+  CK(cudaMemset(sc.q8_s, 0x55, size_t(rows) * K / 16 * sizeof(float)));
+}
+
+// The fused 8-bit outputs of gateless experts where they take them (Q8_0 here: kNoLocalTable and moe_q8_fast's types),
+// relu2 of the limit in their epilogues: the dp4a GEMM's in rounds of 1, 4 and 16 rows (moe_bank_gate_up_q8out,
+// moe_dp4a_q8out_takes) and the prompt kernel's in a pass of 40 (moe_bank_gate_up_mmq_q8out, moe_mmq_fast_q8out_takes,
+// moe_q8_fast) give the bits of the raw up GEMM, then swiglu_moe_q8 of the same limit, with and without minima; limit
+// 0 (the plain square) gives other rows, so the limit is not dropped.
+void q8out_limit_case(const ExpertSet& wu, const float* d_x, const int* d_eidx, float* raw, const MoeScratch& msc,
+                      const std::string& tag) {
+  constexpr int top_k = 2;
+  const int H = wu.K, I = wu.N;
+  const bool fast_type = wu.dtype == FLYX_DT_GGML_Q8_0;
+  KernelOptions opt_fast = opts(TL);
+  opt_fast.moe_q8_fast = true;
+  Launch Lfast = TL;
+  Lfast.opt = &opt_fast;
+  const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr}, square{FLYX_MOE_RELU2, 0.f, 0.f, nullptr};
+  for (const int rows : {1, 4, 16, 40}) {
+    const bool pass = rows > FLYX_MAX_ROWS;
+    const Launch& L = pass ? Lfast : TL;
+    const bool takes = pass ? moe_mmq_fast_q8out_takes(wu.w, rows, top_k, I, H, &msc, L, FLYX_MOE_RELU2)
+                            : moe_dp4a_q8out_takes(wu.w, rows, top_k, I, H, &msc, L, nullptr, FLYX_MOE_RELU2);
+    const std::string rt = tag + " rows " + std::to_string(rows);
+    const std::string kernel = pass ? "mmq_q8out" : "dp4a_q8out";
+    if (fast_type) expect_true("gateless " + kernel + " takes the RELU2 experts" + rt, takes);
+    if (!takes) continue;
+    const int M = rows * top_k;
+    moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, L);
+    float* buf = poisoned(size_t(M) * I);
+    for (const bool mins : {false, true}) {
+      MoeScratch sc = msc;
+      poison_moe_q8(sc, M, I);
+      swiglu_moe_q8(raw, I, I, M, sc, mins, 0, FLYX_MOE_RELU2, kLimit);
+      const Q8Rows want = moe_q8_planes(sc, M, I, mins);
+      auto fused = [&](const MoeAct& a) {
+        poison(buf, size_t(M) * I);
+        const MoeQ8Out qo = moe_q8_out_in(buf, M, I, mins);
+        if (pass) moe_bank_gate_up_mmq_q8out(d_x, H, wu.w, d_eidx, rows, top_k, I, H, qo, &msc, L, nullptr, 0, a.b);
+        else moe_bank_gate_up_q8out(d_x, H, wu.w, d_eidx, rows, top_k, I, H, a, qo, &msc, L, false);
+        sc.q8_a = qo.q8_a, sc.q8_d = qo.q8_d, sc.q8_s = qo.q8_s;
+        return moe_q8_planes(sc, M, I, mins);
+      };
+      const std::string m = mins ? " with minima" : "";
+      expect_true("gateless " + kernel + " of the limit = up GEMM, swiglu_moe_q8" + m + rt, fused(act) == want);
+      expect_true("gateless " + kernel + " of limit 0 differs" + m + rt, !(fused(square) == want));
+    }
+    CK(cudaFree(buf));
+  }
+}
+
+// What the expert GEMMs gave: the raw up rows, relu2 of them, the layer's output.
+struct ExpertRun {
+  Vec u, a, y;
+};
+
+// RELU2 experts of one shape on every GPU path moe_layer takes for them (test_relu2_experts): up [E][I][H] of up_dtype
+// and down [E][H][I] of dn_dtype in 8 bits, H the experts' width (the latent's, or the hidden's).
+void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
+  constexpr int E = 16, top_k = 2, kRows = 40, G = 4, kDevGroups = 2;
+  seed("relu2_experts", up_dtype, dn_dtype, H, I);
+  const std::string tag = std::string(" (") + block_type(up_dtype).name + " up, " + block_type(dn_dtype).name +
+                          " down, H " + std::to_string(H) + ", I " + std::to_string(I) + ")";
+  const ExpertSet wu = expert_set(up_dtype, E, I, H), wd = expert_set(dn_dtype, E, H, I);
+  const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr};
+  // the rows: up's values about twice the limit
+  const double x_scale = pow2_near(2 * kLimit / (std::sqrt(double(H)) * rms_of(wu.f64)));
+  Vec x = randv(size_t(kRows) * H, 1.0);
+  for (double& v : x) v = double(float(v * x_scale));
+  std::vector<int> eidx;
+  Vec ew;
+  route_rows(kRows, E, top_k, &eidx, &ew);
+  float* d_x = up(x);
+  float* d_ew = up(ew);
+  int* d_eidx = up_i(eidx);
+  MoeScratch msc = moe_scratch(kRows, top_k, E, H, I);
+  const size_t pairs = size_t(kRows) * top_k;
+  float* raw = poisoned(pairs * I);
+  float* av = poisoned(pairs * I);
+  float* y = poisoned(size_t(kRows) * H);
+  float* nan_act = poisoned(pairs * I);  // a down GEMM's float32 input it must not read (q8_ready)
+  auto poison_all = [&] {
+    poison(raw, pairs * I);
+    poison(av, pairs * I);
+    poison(y, size_t(kRows) * H);
+  };
+  auto result = [&](int rows) {
+    const size_t M = size_t(rows) * top_k;
+    return ExpertRun{down(raw, M * I), down(av, M * I), down(y, size_t(rows) * H)};
+  };
+  // moe_layer on resident experts (MoeRun::resident_experts): the raw up rows, relu2 after them, the down GEMM and its
+  // sum
+  auto unified = [&](const ExpertMat& u_m, const ExpertMat& d_m, int rows, int r0) {
+    poison_all();
+    const int* ids = d_eidx + size_t(r0) * top_k;
+    const int g = moe_gate_up(d_x + size_t(r0) * H, H, u_m, ids, rows, top_k, I, H, act, false, raw, I, &msc, TL);
+    moe_act_rows(raw, I, I, act, ids, av, I, rows * top_k, 0);
+    moe_down(av, I, d_m, ids, d_ew + size_t(r0) * top_k, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g);
+    return result(rows);
+  };
+  std::vector<ExpertRun> res(size_t(kRows) + 1);
+  for (const int rows : {1, 4, 8, 16, kRows}) res[size_t(rows)] = unified(wu.w, wd.w, rows, 0);
+
+  // float64, each GEMM on the 8-bit rows it takes of its input
+  for (const int rows : {16, kRows}) {
+    const ExpertRun& run = res[size_t(rows)];
+    const int M = rows * top_k;
+    Vec want_u(size_t(M) * I), want_a(size_t(M) * I), want_y(size_t(rows) * H, 0.0), yo(static_cast<size_t>(H));
+    for (int p = 0; p < M; ++p) {
+      const int e = eidx[size_t(p)], r = p / top_k;
+      Vec xr = slice(x, size_t(r) * H, H), ar = slice(run.a, size_t(p) * I, I);
+      round_q8_row(xr.data(), H);
+      ops::linear_expert_f64(xr.data(), H, wu.f64.data(), e, I, &want_u[size_t(p) * I]);
+      for (int i = 0; i < I; ++i) want_a[size_t(p) * I + i] = ops::relu2(run.u[size_t(p) * I + i], kLimit);
+      round_q8_row(ar.data(), I);
+      ops::linear_expert_f64(ar.data(), I, wd.f64.data(), e, H, yo.data());
+      for (int c = 0; c < H; ++c) want_y[size_t(r) * H + c] += ew[size_t(p)] * yo[size_t(c)];
+    }
+    const std::string rt = tag + " rows " + std::to_string(rows);
+    expect("RELU2 experts' up" + rt, run.u, want_u, 5e-5);
+    expect_each("RELU2 experts' relu2" + rt, run.a, want_a, 1e-6);
+    expect("RELU2 experts' output" + rt, run.y, want_y, 5e-5);
+    if (rows == kRows) expect_regimes("RELU2 experts' up values" + tag, run.u);
+  }
+  {  // moe_act_rows = relu2; R: the first rows of 16 and a row alone, the bits they have among 16
+    const int M = 16 * top_k;
+    float* du = up(res[16].u);
+    float* r2 = poisoned(size_t(M) * I);
+    swiglu(du, I, I, r2, I, M, 0, FLYX_MOE_RELU2, false, kLimit);
+    expect_bits("RELU2 experts' moe_act_rows = relu2" + tag, down(r2, size_t(M) * I), res[16].a);
+    for (const int rows : {1, 4, 8}) {
+      const size_t m = size_t(rows) * top_k;
+      const std::string rt = tag + ": rows " + std::to_string(rows) + " = among 16";
+      expect_bits("RELU2 experts' up" + rt, res[size_t(rows)].u, slice(res[16].u, 0, m * I));
+      expect_bits("RELU2 experts' relu2" + rt, res[size_t(rows)].a, slice(res[16].a, 0, m * I));
+      expect_bits("RELU2 experts' output" + rt, res[size_t(rows)].y, slice(res[16].y, 0, size_t(rows) * H));
+    }
+    const ExpertRun alone = unified(wu.w, wd.w, 1, 13);
+    const std::string rt = tag + ": row 13 alone = among 16";
+    expect_bits("RELU2 experts' up" + rt, alone.u, slice(res[16].u, size_t(13) * top_k * I, size_t(top_k) * I));
+    expect_bits("RELU2 experts' output" + rt, alone.y, slice(res[16].y, size_t(13) * H, size_t(H)));
+
+    // swiglu_moe_q8's RELU2 = moe_act_rows then moe_stage_q8 (F)
+    float* da = up(res[16].a);
+    Q8Rows plain;
+    for (const bool mins : {false, true}) {
+      poison_moe_q8(msc, M, I);
+      moe_stage_q8(da, I, I, M, msc, mins, 0);
+      const Q8Rows staged = moe_q8_planes(msc, M, I, mins);
+      poison_moe_q8(msc, M, I);
+      swiglu_moe_q8(du, I, I, M, msc, mins, 0, FLYX_MOE_RELU2, kLimit);
+      expect_true(std::string("swiglu_moe_q8 RELU2 = moe_act_rows, moe_stage_q8") + (mins ? " with minima" : "") + tag,
+                  moe_q8_planes(msc, M, I, mins) == staged);
+      if (!mins) plain = staged;
+    }
+    float* wide = spread(du, M, I, I + 1);
+    poison_moe_q8(msc, M, I);
+    swiglu_moe_q8(wide, I + 1, I, M, msc, false, 0, FLYX_MOE_RELU2, kLimit);
+    expect_true("swiglu_moe_q8 RELU2 of rows apart off 16 bytes" + tag, moe_q8_planes(msc, M, I, false) == plain);
+    for (float* p : {du, r2, da, wide}) CK(cudaFree(p));
+  }
+  // rounds: relu2 into the down GEMM's 8-bit rows (swiglu_moe_q8, q8_ready) where moe_round_q8_down takes them, the
+  // bits of moe_act_rows' path
+  for (const int rows : {1, 4, 16}) {
+    const std::string rt = tag + " rows " + std::to_string(rows);
+    const bool takes = moe_round_q8_down(wd.w, rows, top_k, I, &msc, TL);
+    expect_true("moe_round_q8_down takes the RELU2 experts' down" + rt, takes);
+    if (!takes) continue;
+    poison_all();
+    const int g = moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
+    swiglu_moe_q8(raw, I, I, rows * top_k, msc, moe_q8_mins(wd.w), 0, FLYX_MOE_RELU2, kLimit);
+    moe_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g, nullptr, nullptr,
+             NextNorm{}, true);
+    expect_bits("RELU2 experts' swiglu_moe_q8 into the down GEMM = moe_act_rows" + rt, down(y, size_t(rows) * H),
+                res[size_t(rows)].y);
+  }
+  q8out_limit_case(wu, d_x, d_eidx, raw, msc, tag);
+  expect_true("moe_gate_up refuses RELU2 fused in the GEMM" + tag, refused([&] {
+                moe_gate_up(d_x, H, wu.w, d_eidx, 4, top_k, I, H, act, true, av, I, &msc, TL);
+              }));
+
+  {  // mapped: the whole matrices in mapped host memory
+    const ExpertMat mu = mapped_of(wu), md = mapped_of(wd);
+    for (const int rows : {4, 16, kRows}) {
+      const ExpertRun m = unified(mu, md, rows, 0);
+      const std::string rt = tag + " rows " + std::to_string(rows);
+      expect_bits("RELU2 experts mapped: up = resident" + rt, m.u, res[size_t(rows)].u);
+      expect_bits("RELU2 experts mapped: output = resident" + rt, m.y, res[size_t(rows)].y);
+    }
+    free_mat(mu, true);
+    free_mat(md, true);
+  }
+
+  // paged groups: groups of G, kDevGroups of them in device memory, the others read in place from mapped host memory
+  const PagedExperts pg = paged_experts(wu, wd, G, kDevGroups);
+  const ExpertGroupTable up_gt = pg.up_table(), dn_gt = pg.down_table();
+  expect_true("moe_bank_gate_up_grouped refuses RELU2 fused in the GEMM" + tag, refused([&] {
+                moe_bank_gate_up_grouped(d_x, H, wu.w, up_gt, d_eidx, 4, top_k, I, H, act, true, av, I, &msc, TL);
+              }));
+  for (const int rows : {1, 4, 16}) {  // rounds: the grouped dp4a GEMMs (GroupedMoe::dp4a)
+    const int M = rows * top_k;
+    const std::string rt = tag + " rows " + std::to_string(rows);
+    const bool takes = moe_grouped_dp4a_takes(wu.w, rows, top_k, H, &msc, TL) &&
+                       moe_grouped_dp4a_takes(wd.w, rows, top_k, I, &msc, TL);
+    expect_true("RELU2 experts in paged groups: the grouped dp4a GEMMs take their rounds" + rt, takes);
+    if (!takes) continue;
+    poison_all();
+    const int g =
+        moe_bank_gate_up_grouped(d_x, H, wu.w, up_gt, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
+    moe_act_rows(raw, I, I, act, d_eidx, av, I, M, 0);
+    moe_bank_down_grouped(av, I, wd.w, dn_gt, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g);
+    const ExpertRun p = result(rows);
+    expect_bits("RELU2 experts in paged groups: up = resident" + rt, p.u, res[size_t(rows)].u);
+    expect_bits("RELU2 experts in paged groups: output = resident" + rt, p.y, res[size_t(rows)].y);
+    poison(y, size_t(rows) * H);
+    swiglu_moe_q8(raw, I, I, M, msc, moe_q8_mins(wd.w), 0, FLYX_MOE_RELU2, kLimit);
+    moe_bank_down_grouped(nan_act, I, wd.w, dn_gt, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g,
+                          {}, true);
+    expect_bits("RELU2 experts in paged groups: swiglu_moe_q8 into the down GEMM" + rt, down(y, size_t(rows) * H),
+                res[size_t(rows)].y);
+  }
+  {  // a pass: the group tables where moe_grouped_blocks_takes (gu_blocks, dn_blocks), else a bank a group
+    const int rows = kRows, M = rows * top_k;
+    poison_all();
+    int grouped = 0;
+    const bool up_table = moe_grouped_blocks_takes(wu.w, rows, top_k, H, &msc, TL);
+    if (up_table)
+      grouped = moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL, false, nullptr,
+                                 BankRange{}, nullptr, nullptr, &up_gt);
+    else
+      for (int g = 0; g < pg.groups; ++g)
+        moe_bank_gate_up(d_x, H, pg.group(wu.w, g, false), d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL,
+                         false, nullptr, BankRange{g * G, G});
+    moe_act_rows(raw, I, I, act, d_eidx, av, I, M, 0);
+    const bool dn_table = moe_grouped_blocks_takes(wd.w, rows, top_k, I, &msc, TL);
+    if (dn_table) {
+      moe_bank_down(av, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, grouped,
+                    {BankRange{}, false}, nullptr, false, &dn_gt);
+    } else {
+      for (int g = 0; g < pg.groups; ++g)
+        moe_bank_down(av, I, pg.group(wd.w, g, true), d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr,
+                      0, {BankRange{g * G, G}, true});
+      moe_sum_slots(msc.down_buf, d_ew, rows, top_k, H, y, false, 0, true, msc.down16, d_eidx, nullptr);
+    }
+    const ExpertRun p = result(rows);
+    const std::string rt = tag + " rows " + std::to_string(rows) +
+                           (up_table ? ", up's tables" : ", up a bank a group") +
+                           (dn_table ? ", down's tables" : ", down a bank a group");
+    expect_bits("RELU2 experts in paged groups, a pass: up = resident" + rt, p.u, res[size_t(rows)].u);
+    expect_bits("RELU2 experts in paged groups, a pass: output = resident" + rt, p.y, res[size_t(rows)].y);
+  }
+  {  // gathered rounds (P2): every cold expert of the round copied, then one alone (the others read in place)
+    std::vector<uint8_t> resident(size_t(E), 0);
+    std::fill_n(resident.begin(), kDevGroups * G, uint8_t(1));
+    uint8_t* d_res = dev<uint8_t>(size_t(E));
+    CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+    int* d_ids = dev<int>(size_t(E));
+    int* d_slot = dev<int>(size_t(E));
+    uint8_t* gathered = dev<uint8_t>(gather_bytes(pg, E));
+    int copied = 0, in_vram = 0, in_host = 0;
+    for (const int rows : {1, 4, 8}) {
+      const int M = rows * top_k;
+      const int r0 = mixed_rows(eidx, top_k, rows, kRows, kDevGroups * G);
+      const ExpertRun want = unified(wu.w, wd.w, rows, r0);
+      const float* xs = d_x + size_t(r0) * H;
+      const int* es = d_eidx + size_t(r0) * top_k;
+      const float* ws = d_ew + size_t(r0) * top_k;
+      for (const int copies : {M, 1}) {
+        gather_plan(es, M, d_res, E, copies, d_ids, d_slot, 0);
+        GroupedGatherPlanes planes;
+        const ExpertMat up_copies = gather_copies(wu.w, pg, false, copies, gathered, &planes);
+        gather_copy_grouped(planes, es, d_slot, M, 0);
+        poison_all();
+        moe_bank_gate_up_grouped(xs, H, wu.w, up_gt, d_ids, rows, top_k, I, H, act, false, raw, I, &msc, TL, false,
+                                 nullptr, BankRange{0, E});
+        moe_bank_gate_up(xs, H, up_copies, d_ids, rows, top_k, I, H, act, false, raw, I, &msc, TL, true, nullptr,
+                         BankRange{E, copies});
+        const ExpertMat dn_copies = gather_copies(wd.w, pg, true, copies, gathered, &planes);
+        gather_copy_grouped(planes, es, d_slot, M, 0);
+        moe_act_rows(raw, I, I, act, d_ids, av, I, M, 0);
+        moe_bank_down_grouped(av, I, wd.w, dn_gt, d_ids, ws, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, 0,
+                              {BankRange{0, E}, true}, false);
+        moe_bank_down(av, I, dn_copies, d_ids, ws, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, 0,
+                      {BankRange{E, copies}, true}, nullptr, true);
+        moe_sum_slots(msc.down_buf, ws, rows, top_k, H, y, false, 0);
+        const ExpertRun got = result(rows);
+        for (const int id : down_i(d_ids, size_t(M))) {
+          if (id >= E) ++copied;
+          else if (resident[size_t(id)]) ++in_vram;
+          else ++in_host;
+        }
+        const std::string rt = tag + " rows " + std::to_string(r0) + ".." + std::to_string(r0 + rows) + ", " +
+                               std::to_string(copies) + (copies == 1 ? " copy" : " copies");
+        expect_bits("RELU2 experts gathered: up = resident" + rt, got.u, want.u);
+        expect_bits("RELU2 experts gathered: relu2 = resident" + rt, got.a, want.a);
+        expect_bits("RELU2 experts gathered: output = resident" + rt, got.y, want.y);
+      }
+    }
+    expect_true("RELU2 experts gathered" + tag + ": " + std::to_string(copied) + " pairs on copies, " +
+                    std::to_string(in_vram) + " in device memory, " + std::to_string(in_host) +
+                    " in place in host memory",
+                copied > 0 && in_vram > 0 && in_host > 0);
+    free_all({d_res, d_ids, d_slot, gathered});
+  }
+  {  // the gathered round as the layer runs it (paged_gather.h): the direct round and the gathered one, every cold
+     // expert of the round copied and one alone, unfused and fused (fused: up's activations in 8 bits where
+     // moe_dp4a_q8out_takes them, GateUp::q8_out), the resident experts' bits
+    std::vector<uint8_t> resident(size_t(E), 0);
+    std::fill_n(resident.begin(), kDevGroups * G, uint8_t(1));
+    uint8_t* d_res = dev<uint8_t>(size_t(E));
+    CK(cudaMemcpy(d_res, resident.data(), size_t(E), cudaMemcpyHostToDevice));
+    PagedGatherLayer l;
+    l.gate = wu.w;
+    l.down = wd.w;
+    l.gate_planes = {pg.up_data, pg.up_scales, 0, pg.up_ds, pg.up_ss};
+    l.down_planes = {pg.dn_data, pg.dn_scales, 0, pg.dn_ds, pg.dn_ss};
+    l.group_bases = pg.bases;
+    l.group_hosts = pg.hosts;
+    l.resident = d_res;
+    l.group_experts = G;
+    l.hidden = H;
+    l.inter = I;
+    l.n_experts = E;
+    l.top_k = top_k;
+    l.act = act;
+    PagedGatherRound r;
+    r.gu = raw;
+    r.act = av;
+    r.out = y;
+    r.sc = &msc;
+    r.L = TL;
+    r.gather_ids = dev<int>(size_t(E));
+    r.gather_slot = dev<int>(size_t(E));
+    r.gathered_bytes = paged_layer_gather_bytes(l, E, /*fuse=*/true);
+    r.gathered = dev<uint8_t>(r.gathered_bytes);
+    CK(cudaStreamCreateWithFlags(&r.side.st, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&r.side.fork, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&r.side.join, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&r.copied, cudaEventDisableTiming));
+    // gate_up_of's rows: 2 I apart (an unfused round's raw up rows, the first I of each)
+    auto up_rows = [&](int M) {
+      const Vec wide = down(raw, size_t(M) * 2 * I);
+      Vec u(size_t(M) * I);
+      for (size_t p = 0; p < size_t(M); ++p)
+        for (size_t i = 0; i < size_t(I); ++i) u[p * I + i] = wide[p * 2 * I + i];
+      return u;
+    };
+    int copied = 0, in_vram = 0, in_host = 0, q8_out = 0;
+    for (const int rows : {1, 4, 8}) {
+      const int M = rows * top_k;
+      const int r0 = mixed_rows(eidx, top_k, rows, kRows, kDevGroups * G);
+      const ExpertRun want = unified(wu.w, wd.w, rows, r0);
+      r.x = d_x + size_t(r0) * H;
+      r.ids = d_eidx + size_t(r0) * top_k;
+      r.weights = d_ew + size_t(r0) * top_k;
+      r.rows = rows;
+      const std::string rt = tag + " rows " + std::to_string(r0) + ".." + std::to_string(r0 + rows);
+      const char* why = paged_gather_refusal(l, rows, &msc, TL);
+      expect_true("RELU2 experts' gathered round admitted" + rt + (why ? std::string(": ") + why : ""), !why);
+      if (why) continue;
+      for (const bool fuse : {false, true}) {
+        const GateUp gu = gate_up_of(l, r, fuse);
+        q8_out += gu.q8_out;
+        const std::string how = rt + (fuse ? (gu.q8_out ? ", fused, up's activations in 8 bits" : ", fused") : "");
+        auto expect_run = [&](const std::string& what) {
+          if (!gu.fuse_act) {
+            expect_bits(what + ": up = resident" + how, up_rows(M), want.u);
+            expect_bits(what + ": relu2 = resident" + how, down(av, size_t(M) * I), want.a);
+          }
+          expect_bits(what + ": output = resident" + how, down(y, size_t(rows) * H), want.y);
+        };
+        poison_all();
+        run_paged_direct(l, r, fuse);
+        expect_run("RELU2 experts' direct round");
+        for (const int copies : {M, 1}) {
+          r.max_copies = copies;
+          poison_all();
+          CK(cudaMemset(r.gathered, 0xee, r.gathered_bytes));
+          int waits = 0;
+          run_paged_gather(l, r, [&] { ++waits; }, fuse);
+          expect_run("RELU2 experts' gathered round, " + std::to_string(copies) + (copies == 1 ? " copy" : " copies"));
+          expect_true("RELU2 experts' gathered round waits once for down's copies" + how, waits == 1);
+          if (fuse) continue;
+          for (const int id : down_i(r.gather_ids, size_t(M))) {
+            if (id >= E) ++copied;
+            else if (resident[size_t(id)]) ++in_vram;
+            else ++in_host;
+          }
+        }
+      }
+    }
+    expect_true("RELU2 experts' gathered rounds" + tag + ": " + std::to_string(copied) + " pairs on copies, " +
+                    std::to_string(in_vram) + " in device memory, " + std::to_string(in_host) +
+                    " in place in host memory; " + std::to_string(q8_out) +
+                    " fused rounds with up's activations in 8 bits",
+                copied > 0 && in_vram > 0 && in_host > 0);
+    CK(cudaEventDestroy(r.copied));
+    CK(cudaEventDestroy(r.side.join));
+    CK(cudaEventDestroy(r.side.fork));
+    CK(cudaStreamDestroy(r.side.st));
+    free_all({d_res, r.gather_ids, r.gather_slot, r.gathered});
+  }
+  free_paged(pg);
+  free_all({d_x, d_ew, d_eidx, raw, av, y, nan_act});
+  free_scratch(msc);
+  free_mat(wu.w, false);
+  free_mat(wd.w, false);
+}
+
+// RELU2 experts in bf16 rows (bind's bf16 experts, an F32, BF16 or F16 file's: the tiny model's): float32 inputs in
+// rounds, bf16 in a pass (moe_bf16_pass), against float64 at 3e-5; R in rounds; the fused call refused.
+void relu2_bf16_experts_case(int H, int I) {
+  constexpr int E = 8, top_k = 2, kRows = 40;
+  seed("relu2_bf16_experts", H, I);
+  const std::string tag = " (bf16 rows, H " + std::to_string(H) + ", I " + std::to_string(I) + ")";
+  Vec fu = randv(size_t(E) * I * H, 1.0 / std::sqrt(double(H)));
+  Vec fd = randv(size_t(E) * H * I, 1.0 / std::sqrt(double(I)));
+  round_bf16(fu);
+  round_bf16(fd);
+  ExpertMat w_up{}, w_dn{};
+  w_up.n_experts = w_dn.n_experts = E;
+  w_up.N = I;
+  w_dn.N = H;
+  w_up.w = up_bf16(fu);
+  w_dn.w = up_bf16(fd);
+  Vec x = randv(size_t(kRows) * H, 2.0 * kLimit);  // up's values about twice the limit
+  for (double& v : x) v = double(float(v));
+  std::vector<int> eidx;
+  Vec ew;
+  route_rows(kRows, E, top_k, &eidx, &ew);
+  float* d_x = up(x);
+  float* d_ew = up(ew);
+  int* d_eidx = up_i(eidx);
+  MoeScratch msc = moe_scratch(kRows, top_k, E, H, I);
+  const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr};
+  const size_t pairs = size_t(kRows) * top_k;
+  float* raw = poisoned(pairs * I);
+  float* av = poisoned(pairs * I);
+  float* y = poisoned(size_t(kRows) * H);
+  std::vector<ExpertRun> res(size_t(kRows) + 1);
+  for (const int rows : {1, 4, 16, kRows}) {
+    const int M = rows * top_k;
+    poison(raw, pairs * I);
+    poison(av, pairs * I);
+    poison(y, size_t(kRows) * H);
+    const int g = moe_gate_up(d_x, H, w_up, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
+    moe_act_rows(raw, I, I, act, d_eidx, av, I, M, 0);
+    moe_down(av, I, w_dn, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g);
+    res[size_t(rows)] = ExpertRun{down(raw, size_t(M) * I), down(av, size_t(M) * I), down(y, size_t(rows) * H)};
+  }
+  for (const int rows : {16, kRows}) {
+    const bool pass = rows > FLYX_MAX_ROWS;
+    auto round_in = [&](Vec& v) {
+      if (pass)
+        for (double& a : v) a = ops::round_bf16(a);
+    };
+    const ExpertRun& run = res[size_t(rows)];
+    const int M = rows * top_k;
+    Vec want_u(size_t(M) * I), want_a(size_t(M) * I), want_y(size_t(rows) * H, 0.0), yo(static_cast<size_t>(H));
+    for (int p = 0; p < M; ++p) {
+      const int e = eidx[size_t(p)], r = p / top_k;
+      Vec xr = slice(x, size_t(r) * H, H), ar = slice(run.a, size_t(p) * I, I);
+      round_in(xr);
+      ops::linear_expert_f64(xr.data(), H, fu.data(), e, I, &want_u[size_t(p) * I]);
+      for (int i = 0; i < I; ++i) want_a[size_t(p) * I + i] = ops::relu2(run.u[size_t(p) * I + i], kLimit);
+      round_in(ar);
+      ops::linear_expert_f64(ar.data(), I, fd.data(), e, H, yo.data());
+      for (int c = 0; c < H; ++c) want_y[size_t(r) * H + c] += ew[size_t(p)] * yo[size_t(c)];
+    }
+    const std::string rt = tag + " rows " + std::to_string(rows);
+    expect("RELU2 experts' up" + rt, run.u, want_u, 3e-5);
+    expect_each("RELU2 experts' relu2" + rt, run.a, want_a, 1e-6);
+    expect("RELU2 experts' output" + rt, run.y, want_y, 3e-5);
+    if (rows == kRows) expect_regimes("RELU2 experts' up values" + tag, run.u);
+  }
+  for (const int rows : {1, 4}) {
+    const size_t m = size_t(rows) * top_k;
+    const std::string rt = tag + ": rows " + std::to_string(rows) + " = among 16";
+    expect_bits("RELU2 experts' up" + rt, res[size_t(rows)].u, slice(res[16].u, 0, m * I));
+    expect_bits("RELU2 experts' output" + rt, res[size_t(rows)].y, slice(res[16].y, 0, size_t(rows) * H));
+  }
+  expect_true("moe_gate_up refuses RELU2 fused in the GEMM" + tag, refused([&] {
+                moe_gate_up(d_x, H, w_up, d_eidx, 4, top_k, I, H, act, true, av, I, &msc, TL);
+              }));
+  free_all({d_x, d_ew, d_eidx, raw, av, y, w_up.w, w_dn.w});
+  free_scratch(msc);
+}
+
+}  // namespace
+
+// RELU2 experts (ABI 142's gateless experts: up alone, I rows an expert) on every GPU path moe_layer takes
+// for them, spelled out (cuda_op_test links no regions): the raw up GEMM (fuse_act false, N = I), relu2 after it
+// (moe_act_rows), the down GEMM and its weighted sum; NemoChonk's widths (the latent's 768 and the hidden's 3,072) on
+// MXFP4 up and down, Q2_K up with MXFP4 down, and Q8_0, all in 8 bits.  Against float64 (up and output 5e-5 on the
+// 8-bit rows the GEMMs take, relu2 1e-6 of each value; up's values about the limit and past it) in 16 and 40 rows;
+// moe_act_rows relu2's bits; R, the first rows of 16 and a row alone the bits they have among 16; swiglu_moe_q8 the
+// bits of moe_act_rows then moe_stage_q8 (with and without minima, rows apart off 16 bytes), and in rounds where
+// moe_round_q8_down takes the down experts the down GEMM on those rows (q8_ready, its float32 input NaN: unread) the
+// bits of moe_act_rows' path; the fused 8-bit outputs of the limit (q8out_limit_case), and moe_gate_up's and
+// moe_bank_gate_up_grouped's refusal of an activation fused in the GEMM.  Every path the bits of the resident experts':
+// mapped (the whole matrices in mapped host memory) in 4, 16 and 40 rows; paged groups (of 4, two in device memory and
+// two read in place from mapped host memory, through ExpertGroupTable): the grouped dp4a GEMMs' rounds of 1, 4 and 16
+// rows (and swiglu_moe_q8 into the grouped down GEMM's rows), a pass of 40 on the group tables where
+// moe_grouped_blocks_takes, else a bank a group and moe_sum_slots; gathered rounds (P2, the 5090's decode: gather_plan,
+// gather_copy_grouped's copies in one buffer, gate|up's then down's, the grouped GEMMs in place over every expert and a
+// bank on the copies, moe_sum_slots) of 1, 4 and 8 rows, every cold expert of the round copied, then one alone (the
+// others read in place from host memory).  Then bf16 rows (bind's bf16 experts).
+void test_relu2_experts() {
+  std::printf("relu2_experts\n");
+  struct Types {
+    int up, down;
+  };
+  for (const int H : {768, 3072})
+    for (const Types t : {Types{FLYX_DT_GGML_MXFP4, FLYX_DT_GGML_MXFP4}, Types{FLYX_DT_GGML_Q2_K, FLYX_DT_GGML_MXFP4},
+                          Types{FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0}})
+      relu2_experts_case(t.up, t.down, H, H == 768 ? 1024 : 256);
+  relu2_bf16_experts_case(768, 512);
+}
+
 void test_moe_latent() { std::printf("moe_latent\n"); }
 
 }  // namespace flyx::optest

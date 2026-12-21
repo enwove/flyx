@@ -557,11 +557,15 @@ void test_relu2_nvfp4(int R, int H, int I) {
 }
 
 // Gateless NVFP4 experts under moe_nvfp4_rounds=q8: moe_bank_gate_up_q8out matches unfused moe_gate_up +
-// moe_act_rows(FLYX_MOE_RELU2) + moe_stage_q8 bit-for-bit across R=1, 4, 16 with and without minima.
-void test_relu2_nvfp4_q8out(int R, int H, int I) {
+// moe_act_rows(FLYX_MOE_RELU2) + moe_stage_q8 bit-for-bit across R=1, 4, 16 with and without minima, and
+// moe_act_rows' relu2 matches float64's (ops::relu2) of the up rows; at limit 0 (Nemotron-H's) and at an act_limit
+// (ABI 142, NemoChonk's 16: MoeAct::b, up's values about 24, under the limit and past it).
+void test_relu2_nvfp4_q8out(int R, int H, int I, float limit) {
   const int E = 8, top_k = 2, M = R * top_k, iu = I / 32;
-  seed("relu2_nvfp4_q8out", R, H, I);
-  const std::string tag = "NVFP4 " + std::to_string(H) + "x" + std::to_string(I) + " R=" + std::to_string(R);
+  if (limit > 0.f) seed("relu2_nvfp4_q8out limit", R, H, I, int(limit));
+  else seed("relu2_nvfp4_q8out", R, H, I);
+  std::string tag = "NVFP4 " + std::to_string(H) + "x" + std::to_string(I) + " R=" + std::to_string(R);
+  if (limit > 0.f) tag += " limit " + std::to_string(int(limit));
   const size_t rows_w = size_t(E) * I;
   const Vec w = randv(rows_w * H, 0.4);
   bf16* d_bf = up_bf16(w);
@@ -576,7 +580,19 @@ void test_relu2_nvfp4_q8out(int R, int H, int I) {
   w_up.N = I;
   w_up.q = dq;
   w_up.s = ds;
-  Vec x = randv(size_t(R) * H, 0.05);
+  // At a limit, x sized for up's values of about 24: the experts are read without their row scales (w_up.rs), a row
+  // as w / (max |w| / (6 * 448)), quantize_nvfp4's RS.
+  double x_scale = 0.05;
+  if (limit > 0.f) {
+    double sum = 0.0;
+    for (size_t n = 0; n < rows_w; ++n) {
+      double amax = 0.0;
+      for (int k = 0; k < H; ++k) amax = std::max(amax, std::fabs(w[n * H + k]));
+      for (int k = 0; k < H; ++k) sum += std::pow(w[n * H + k] * (6 * 448) / amax, 2);
+    }
+    x_scale = 24.0 / std::sqrt(sum / double(rows_w));
+  }
+  Vec x = randv(size_t(R) * H, x_scale);
   std::vector<int> eidx(static_cast<size_t>(M));
   for (int r = 0; r < R; ++r) {
     eidx[size_t(r) * top_k] = int(rng() % E);
@@ -590,7 +606,7 @@ void test_relu2_nvfp4_q8out(int R, int H, int I) {
   oq.moe_nvfp4_rounds = kNvfp4RoundsQ8;
   Launch Lq = TL;
   Lq.opt = &oq;
-  const MoeAct act{FLYX_MOE_RELU2, 0.f, 0.f, nullptr};
+  const MoeAct act{FLYX_MOE_RELU2, 0.f, limit, nullptr};
   const MoeScratch msc = moe_scratch(R, top_k, E, H, I);
   flag(moe_dp4a_q8out_takes(w_up, R, top_k, I, H, &msc, Lq, nullptr, FLYX_MOE_RELU2),
        "gateless dp4a_q8out takes " + tag);
@@ -650,6 +666,22 @@ void test_relu2_nvfp4_q8out(int R, int H, int I) {
       CK(cudaFree(r1_buf));
     }
     flag(ok, "gateless dp4a_q8out " + tag + " mins=" + std::to_string(int(mins)) + ": bit-exact & row-independent");
+  }
+  const Vec raw = down(d_raw, size_t(M) * 2 * I), got_act = down(d_act, size_t(M) * I);
+  Vec want_act(size_t(M) * I);
+  for (int p = 0; p < M; ++p)
+    for (int i = 0; i < I; ++i)
+      want_act[size_t(p) * I + i] = ops::relu2(raw[size_t(p) * 2 * I + i], double(limit));
+  expect("gateless moe_act_rows relu2 = float64's " + tag, got_act, want_act, 1e-6);
+  if (limit > 0.f) {
+    size_t under = 0, past = 0;
+    for (int p = 0; p < M; ++p)
+      for (int i = 0; i < I; ++i) {
+        const double u = raw[size_t(p) * 2 * I + i];
+        under += u > 0.0 && u <= double(limit) / 2;
+        past += u > 2.0 * double(limit);
+      }
+    flag(under > 0 && past > 0, "up's values under half the limit and past twice it " + tag);
   }
   free_scratch(msc);
   for (void* p : std::initializer_list<void*>{dq, ds, d_x, d_raw, d_act, q8_buf, d_e, ref_sc.q8_a, ref_sc.q8_d,
@@ -1346,10 +1378,11 @@ void test_nemotron_h() {
   // and 1856 do: a round and the prompt pass's 64-row kernel across Q5_0, Q4_0, and IQ4_NL.
   for (const int dtype : {FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ4_NL})
     for (const int R : {4, 100}) test_relu2_experts(dtype, R, 672, 448);
-  for (const int R : {1, 4, 16}) {
-    test_relu2_nvfp4_q8out(R, 256, 224);
-    test_relu2_nvfp4_q8out(R, 256, 256);
-  }
+  for (const float limit : {0.f, 16.f})
+    for (const int R : {1, 4, 16}) {
+      test_relu2_nvfp4_q8out(R, 256, 224, limit);
+      test_relu2_nvfp4_q8out(R, 256, 256, limit);
+    }
   // NVFP4: 64- and 128-row tasks (25 and 100 rows an expert), K ending inside a stage in down, in up and in neither
   for (const int R : {100, 400}) {
     test_relu2_nvfp4(R, 384, 320);

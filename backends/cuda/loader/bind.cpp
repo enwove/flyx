@@ -758,13 +758,18 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
   expect(!f.body_only || !block_rank(b.lora, 3), "an MLP body (body_only) with adapters");
   f.norm = f.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
-  f.w_gu = L.lin_stack_quant({b.gate, b.up}, dq, &rows);
-  expect(rows == 2 * f.inter, "MLP gate|up rows do not match its dimensions");
+  // RELU2 (ABI 142) is ungated: its up alone in w_gu, inter rows; open's rules hold its limit and its
+  // weights (abi142_refusal)
+  const bool relu2 = b.act == FLYX_MOE_RELU2;
+  f.w_gu = relu2 ? L.lin_stack_quant({b.up}, dq, &rows) : L.lin_stack_quant({b.gate, b.up}, dq, &rows);
+  expect(rows == (relu2 ? 1 : 2) * f.inter, "MLP gate|up rows do not match its dimensions");
   f.w_down = L.lin_quant(b.down, dq);
-  // an MLP's activation: a flyx_moe_act without parameters (an MoE block holds SITU's and SWIGLU_OAI's)
-  expect(b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_GELU_TANH,
-         "an MLP block's activation is not SwiGLU or GELU (tanh)");
+  // an MLP's activation: a flyx_moe_act without parameters but RELU2's limit (an MoE block holds SITU's and
+  // SWIGLU_OAI's)
+  expect(b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_GELU_TANH || relu2,
+         "an MLP block's activation is not SwiGLU, GELU (tanh) or RELU2");
   f.act = b.act;
+  if (relu2) f.act_limit = b.act_limit;
   if (b.has_post_norm) f.post_norm = norm(L, b.post_norm);
   if (b.has_out_scale) {  // mlp_body applies it with the norm after down (norm_add), which it comes with
     expect(b.has_post_norm && L.t(b.out_scale)->ndim >= 1 && L.t(b.out_scale)->shape[0] == 1,
@@ -785,8 +790,10 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
     f.w_pl_proj = L.lin(b.per_layer_proj);
     f.pl_norm = norm(L, b.per_layer_norm);
   }
-  // mlp_body's body path runs SwiGLU and writes down's rows: nothing after it (backend_abi.h; cpu_ref refuses it too)
-  expect(!f.body_only || f.plain(), "an MLP body (body_only) of another activation, a post-norm or an out scale");
+  // mlp_body's body path runs SwiGLU or RELU2 and writes down's rows: nothing after it (backend_abi.h; cpu_ref refuses
+  // it too)
+  expect(!f.body_only || f.plain() || (relu2 && !f.post_norm.w && !f.out_scale && f.per_layer < 0),
+         "an MLP body (body_only) of another activation, a post-norm or an out scale");
   expect(f.plain() || (!b.lora[0].rank && !b.lora[1].rank && !b.lora[2].rank),
          "adapters on an MLP block of another activation, a post-norm or an out scale");
   int in[3], out[3];
@@ -1116,6 +1123,8 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   const bool gateless = b.act == FLYX_MOE_RELU2;
   const bool oai = b.act == FLYX_MOE_SWIGLU_OAI;
   f.act = MoeAct{b.act, oai ? b.act_alpha : b.situ_beta, oai ? b.act_limit : b.situ_linear_beta, nullptr};
+  if (gateless) f.act = MoeAct{b.act, 0.f, b.act_limit, nullptr};  // b: relu2's limit (ABI 142; 0: the plain square)
+  f.latent = b.latent;
   f.body_only = b.body_only != 0;
   f.norm = f.body_only ? Norm{} : norm(L, b.norm);
   f.router = L.lin_f32(b.router);
@@ -2202,7 +2211,8 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         f.hidden = x.hidden;
         f.inter = x.inter;
         f.body_only = x.body_only != 0;
-        f.w_gu = shape_lin_quant(d, o, {x.gate, x.up}, q);
+        f.w_gu = x.act == FLYX_MOE_RELU2 ? shape_lin_quant(d, o, {x.up}, q)  // ungated: up alone (mlp())
+                                         : shape_lin_quant(d, o, {x.gate, x.up}, q);
         f.w_down = shape_lin_quant(d, o, {x.down}, q);
         if (x.has_per_layer) {  // its per-layer stage's GEMMs, as mlp() reads them (RowNeeds: their K, 8-bit inputs)
           if (x.per_layer_input < 0 || x.per_layer_input >= d.n_blocks ||
@@ -2257,6 +2267,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         f.conv = x.conv;
         f.body_only = x.body_only != 0;
         f.act.kind = x.act;  // its experts' kernels, as bind gives them (RowNeeds::moe_mxfp4)
+        f.latent = x.latent;
         f.separate_gate_up = x.separate_gate_up != 0;
         if (f.separate_gate_up) {
           f.gate_up = shape_experts(d, o, x.gate, x.n_experts);
@@ -2513,9 +2524,10 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 
 // What this backend runs of ABI 142's modes and fields: each unit's CUDA commit sets its own, and checks its rules
 // with abi_checks.h's strings at open, before the bind (abi_modes_implemented: hc_read_write_refusal,
-// gated_delta_product_refusal, dsa_refusal, act_f32_logit_bias_refusal).
+// gated_delta_product_refusal, dsa_refusal, abi142_refusal).
 constexpr interfaces::abi_checks::Implemented kImplemented{
-    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true};
+    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
+    .relu2 = true};
 
 // ABI 142's rules for a target's HC READ and WRITE (backend_abi.h flyx_hc_block), cpu_ref's check_hc_read_write in its
 // order and core/interfaces/abi_checks.h's words, so both backends refuse a description first for the same rule: the
@@ -2684,12 +2696,45 @@ const char* dsa_refusal(const flyx_attn_block& b) {
   return nullptr;
 }
 
-// The rules of FLYX_ACT_F32 and of an MoE router's bias on the logits, in abi_checks.h's words and cpu_ref's order
-// (the weights', then the blocks'): FLYX_ACT_F32 on F32 or BF16 weights alone (lin_f32 holds them exact), the bias on
-// the logits with its router_bias and sigmoid gating and not beside a logit bias (moe_route's bias_on_logits).  On
-// the description before anything is bound, not in the binds: open refuses them in these words before any device
-// work, drafters' and paged layers' blocks too.
-std::string act_f32_logit_bias_refusal(const flyx_model_desc& d) {
+// RELU2's limit: finite, 0 (the plain square) or above (an infinite one would make relu2 0 times infinity), cpu_ref's
+// relu2_limit.
+bool relu2_limit(float limit) { return std::isfinite(limit) && limit >= 0.f; }
+bool any_adapter(const flyx_lora* l, int n) {
+  for (int i = 0; i < n; ++i)
+    if (l[i].rank > 0) return true;
+  return false;
+}
+
+// A squared-ReLU MLP's or MoE block's first broken rule (abi_checks.h's words, cpu_ref's mlp_relu2_rule and
+// moe_abi142_rule's RELU2 part, in their order), null where it keeps them: the limit, no gate, up and down named (the
+// experts' up in gate_up), and none of the stages RELU2 has no path beside (an MLP's norm after down, out scale,
+// per-layer stage and adapters; the experts' biases, SiTU parameters, adapters and a gated shared expert).
+const char* relu2_rule(const flyx_block& b) {
+  namespace ac = interfaces::abi_checks;
+  if (b.kind == FLYX_BLOCK_MLP && b.mlp.act == FLYX_MOE_RELU2) {
+    const flyx_mlp_block& f = b.mlp;
+    if (!relu2_limit(f.act_limit)) return ac::kRelu2Limit;
+    if (f.gate >= 0) return ac::kRelu2Gate;
+    if (f.up < 0 || f.down < 0) return ac::kRelu2Weights;
+    if (f.has_post_norm || f.has_out_scale || f.has_per_layer || any_adapter(f.lora, 3)) return ac::kRelu2MlpStages;
+  }
+  if (b.kind == FLYX_BLOCK_MOE && b.moe.act == FLYX_MOE_RELU2) {
+    const flyx_moe_block& e = b.moe;
+    if (!relu2_limit(e.act_limit)) return ac::kRelu2Limit;
+    if (e.gate >= 0 || e.up >= 0 || e.gate_b >= 0 || e.up_b >= 0 || e.down_b >= 0 || e.situ_beta != 0.f ||
+        e.situ_linear_beta != 0.f || any_adapter(e.lora, 3) || (e.has_shared && e.shared_gate >= 0))
+      return ac::kRelu2Experts;
+    if (e.gate_up < 0 || e.down < 0) return ac::kRelu2Weights;
+  }
+  return nullptr;
+}
+
+// The rules of ABI 142's modes this backend runs, in abi_checks.h's words and cpu_ref's order (the weights', then each
+// block's): FLYX_ACT_F32 on F32 or BF16 weights alone (lin_f32 holds them exact); a squared-ReLU MLP's or experts'
+// (relu2_rule); the bias on the logits with its router_bias and sigmoid gating and not beside a logit bias
+// (moe_route's bias_on_logits).  On the description before anything is bound, not in the binds: open refuses them in
+// these words before any device work, drafters' and paged layers' blocks too.
+std::string abi142_refusal(const flyx_model_desc& d) {
   namespace ac = interfaces::abi_checks;
   for (int i = 0; d.weights && i < d.n_weights; ++i) {
     const flyx_weight& w = d.weights[i];
@@ -2698,6 +2743,7 @@ std::string act_f32_logit_bias_refusal(const flyx_model_desc& d) {
   }
   for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
+    if (const char* why = relu2_rule(b)) return ac::block_refusal(b.kind, i, why);
     if (b.kind != FLYX_BLOCK_MOE || !b.moe.router_bias_on_logits) continue;
     if (b.moe.router_bias < 0 || !b.moe.gating) return ac::block_refusal(b.kind, i, ac::kBiasOnLogitsNeeds);
     if (b.moe.router_logit_b >= 0) return ac::block_refusal(b.kind, i, ac::kBiasOnLogitsBeside);
@@ -2715,7 +2761,7 @@ bool abi_modes_implemented(const flyx_model_desc& d, std::string* why) {
     if (d.blocks[i].kind == FLYX_BLOCK_ATTN)
       if (const char* rule = dsa_refusal(d.blocks[i].attn))
         *why = interfaces::abi_checks::block_refusal(FLYX_BLOCK_ATTN, i, rule);
-  if (why->empty()) *why = act_f32_logit_bias_refusal(d);
+  if (why->empty()) *why = abi142_refusal(d);
   return why->empty();
 }
 
@@ -3335,6 +3381,10 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
           key = (uint64_t(5u) << 61) | uint64_t(uint32_t(b.mlp.gate));
           break;
         }
+        if (b.kind == FLYX_BLOCK_MLP && b.mlp.act == FLYX_MOE_RELU2 && b.mlp.up >= 0) {  // ungated: its up
+          key = (uint64_t(5u) << 61) | uint64_t(uint32_t(b.mlp.up));
+          break;
+        }
       }
     }
     if (key) {
@@ -3493,10 +3543,11 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
       fill_lin_w(g->w_out, b.gdn.out);
     } else if (auto* f = std::get_if<MlpBlock>(&blk)) {
       f->act = b.mlp.act;
+      if (b.mlp.act == FLYX_MOE_RELU2) f->act_limit = b.mlp.act_limit;
       if (!f->body_only) f->norm = fill_norm(b.mlp.norm);
       if (b.mlp.has_post_norm) f->post_norm = fill_norm(b.mlp.post_norm);
       if (b.mlp.has_out_scale) f->out_scale = sent_f;
-      fill_lin_w(f->w_gu, b.mlp.gate);
+      fill_lin_w(f->w_gu, b.mlp.act == FLYX_MOE_RELU2 ? b.mlp.up : b.mlp.gate);
       fill_lin_w(f->w_down, b.mlp.down);
     } else if (auto* r = std::get_if<RelAttnBlock>(&blk)) {
       const flyx_rel_attn_block& x = b.rel_attn;
@@ -3520,6 +3571,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
       f->norm_eps = x.norm_eps;
       const bool oai = x.act == FLYX_MOE_SWIGLU_OAI;
       f->act = MoeAct{x.act, oai ? x.act_alpha : x.situ_beta, oai ? x.act_limit : x.situ_linear_beta, nullptr};
+      if (x.act == FLYX_MOE_RELU2) f->act = MoeAct{x.act, 0.f, x.act_limit, nullptr};  // relu2's limit, as moe()
       if (x.post_conv >= 0) f->post_conv = sent_f;
       if (x.res_query >= 0) f->res_query = sent_f;
       if (x.has_post_norm) f->post_norm = fill_norm(x.post_norm);

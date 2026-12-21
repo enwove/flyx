@@ -33,9 +33,9 @@ void build_rows(const DevParams* P, const int* drafts, int fill, int* tokens, in
 // out = act(a) * b, a and b are column blocks of the same rows (act: an MLP block's, flyx_moe_act FLYX_MOE_SWIGLU
 // for SiLU or FLYX_MOE_GELU_TANH for GELU's tanh form; device.cuh glu_act; exact: binary32 situ_exact::situ for
 // FLYX_MOE_SWIGLU matching CPU dense Q4_K MLP at 0 ULP).  FLYX_MOE_RELU2: no gate, out = relu(a)^2 of the rows' one
-// block (a gateless shared expert's).
+// block (a gateless shared expert's, or a squared-ReLU MLP's), limit > 0 its act_limit (device.cuh relu2).
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st,
-            int act = FLYX_MOE_SWIGLU, bool exact = false);
+            int act = FLYX_MOE_SWIGLU, bool exact = false, float limit = 0.f);
 // x = (x + rmsnorm(y) (offset + w)) * scale (scale null: 1; on the device), n values of each of `rows` rows: a norm
 // after a projection, before the residual add (Gemma's), and its layer scalar.
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
@@ -154,7 +154,8 @@ struct LoraGlu {
   float scale = 1.f;
 };
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8 = false, float* also = nullptr,
-                  const LoraGlu& lora = {}, int act = FLYX_MOE_SWIGLU, bool exact = false);  // act/exact: as swiglu's
+                  const LoraGlu& lora = {}, int act = FLYX_MOE_SWIGLU, bool exact = false,
+                  float limit = 0.f);  // act, exact and limit: as swiglu's
 // A round's norm before a sparse MoE for both its readers at once (1..16 rows, n % 32 == 0): the float32 rows the
 // router reads (y), rmsnorm's bits, and what moe_stage_q8 makes of them for the gate|up GEMM.
 void rmsnorm_moe_q8(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,

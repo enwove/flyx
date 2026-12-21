@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1725,7 +1726,8 @@ void nvfp4_cache_shapes_and_refusals() {
 
 // What this backend runs of ABI 142's modes (loader/bind.cpp kImplemented): its gate refuses the rest.
 constexpr interfaces::abi_checks::Implemented kRuns{
-    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true};
+    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
+    .relu2 = true};
 
 // Opens a description as a model's file gives it: "" where it opens (then closed), else the backend's error.
 std::string open_refusal(const flyx_model_desc& desc) {
@@ -1779,9 +1781,11 @@ void abi142_modes_refused() {
               (std::string(c.what) + ": run, so not refused as not implemented (" + error + ")").c_str());
     }
   }
-  // FLYX_ACT_F32's rule and those of an MoE router's bias on the logits (bind.cpp), each broken alone, refused by the
-  // gate and by open before any device work in abi_checks.h's words (cpu_ref's: latent_experts_cases), the weights'
-  // first; kept, the gate passes them.
+  // FLYX_ACT_F32's rule and those of an MoE router's bias on the logits and of a squared-ReLU MLP and squared-ReLU
+  // experts (bind.cpp abi142_refusal, relu2_rule), each broken alone, refused by the gate and by open before any device
+  // work in abi_checks.h's words (cpu_ref's: latent_experts_cases), the weights' first, then the blocks' in order, a
+  // block's RELU2 rules in theirs (the limit, the gate, up and down, the stages beside) before its bias on the logits;
+  // kept, the gate passes them.
   using M = ExtendedKinds;
   struct Rule {
     const char* what;
@@ -1800,7 +1804,23 @@ void abi142_modes_refused() {
     e.router_bias_on_logits = 1;
     e.router_bias = router_bias, e.gating = gating, e.router_logit_b = logit_b;
   };
+  // a squared-ReLU MLP (no gate) and squared-ReLU experts (gate_up their up alone), each with NemoChonk's limit
+  static constexpr auto relu2_mlp = [](M& m) {
+    flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
+    f.act = FLYX_MOE_RELU2, f.act_limit = 16.f, f.gate = -1;
+  };
+  static constexpr auto relu2_moe = [](M& m) {
+    flyx_moe_block& e = m.blocks[M::kMoe].moe;
+    e.act = FLYX_MOE_RELU2, e.act_limit = 16.f;
+  };
   const std::string f32_dtype = ac::weight_refusal(M().blocks[M::kMoe].moe.router, ac::kActF32Dtype);
+  const std::string mlp_limit = ac::block_refusal(FLYX_BLOCK_MLP, M::kMlp, ac::kRelu2Limit);
+  const std::string mlp_gate = ac::block_refusal(FLYX_BLOCK_MLP, M::kMlp, ac::kRelu2Gate);
+  const std::string mlp_weights = ac::block_refusal(FLYX_BLOCK_MLP, M::kMlp, ac::kRelu2Weights);
+  const std::string mlp_stages = ac::block_refusal(FLYX_BLOCK_MLP, M::kMlp, ac::kRelu2MlpStages);
+  const std::string moe_limit = ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Limit);
+  const std::string moe_weights = ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Weights);
+  const std::string moe_beside = ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kRelu2Experts);
   const std::vector<Rule> rules = {
       {"FLYX_ACT_F32 on an F32 weight", [](M& m) { act_f32(m, FLYX_DT_F32); }, ""},
       {"FLYX_ACT_F32 on a BF16 weight", [](M& m) { act_f32(m, FLYX_DT_BF16); }, ""},
@@ -1819,6 +1839,209 @@ void abi142_modes_refused() {
        [](M& m) {
          act_f32(m, FLYX_DT_F16);
          on_logits(m, -1, 1, -1);
+       },
+       f32_dtype},
+      // a squared-ReLU MLP
+      {"a squared-ReLU MLP with its limit, up and down", [](M& m) { relu2_mlp(m); }, ""},
+      {"a squared-ReLU MLP of limit 0 (the plain square)",
+       [](M& m) {
+         relu2_mlp(m);
+         m.blocks[M::kMlp].mlp.act_limit = 0.f;
+       },
+       ""},
+      {"a squared-ReLU MLP of a limit below 0",
+       [](M& m) {
+         relu2_mlp(m);
+         m.blocks[M::kMlp].mlp.act_limit = -16.f;
+       },
+       mlp_limit},
+      {"a squared-ReLU MLP of an infinite limit",
+       [](M& m) {
+         relu2_mlp(m);
+         m.blocks[M::kMlp].mlp.act_limit = std::numeric_limits<float>::infinity();
+       },
+       mlp_limit},
+      {"a squared-ReLU MLP of a NaN limit",
+       [](M& m) {
+         relu2_mlp(m);
+         m.blocks[M::kMlp].mlp.act_limit = std::numeric_limits<float>::quiet_NaN();
+       },
+       mlp_limit},
+      {"a squared-ReLU MLP with a gate",
+       [](M& m) {
+         relu2_mlp(m);
+         m.blocks[M::kMlp].mlp.gate = m.blocks[M::kMlp].mlp.up;
+       },
+       mlp_gate},
+      {"a squared-ReLU MLP without up",
+       [](M& m) {
+         relu2_mlp(m);
+         m.blocks[M::kMlp].mlp.up = -1;
+       },
+       mlp_weights},
+      {"a squared-ReLU MLP without down",
+       [](M& m) {
+         relu2_mlp(m);
+         m.blocks[M::kMlp].mlp.down = -1;
+       },
+       mlp_weights},
+      {"a squared-ReLU MLP with a norm after down",
+       [](M& m) {
+         relu2_mlp(m);
+         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
+         f.has_post_norm = 1, f.post_norm = f.norm;
+       },
+       mlp_stages},
+      {"a squared-ReLU MLP with an out scale",
+       [](M& m) {
+         relu2_mlp(m);
+         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
+         f.has_out_scale = 1, f.out_scale = f.norm.w;
+       },
+       mlp_stages},
+      {"a squared-ReLU MLP with a per-layer stage",
+       [](M& m) {
+         relu2_mlp(m);
+         m.blocks[M::kMlp].mlp.has_per_layer = 1;
+       },
+       mlp_stages},
+      {"a squared-ReLU MLP with an adapter on up",
+       [](M& m) {
+         relu2_mlp(m);
+         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
+         f.lora[1] = flyx_lora{f.up, f.down, 4, 0.5f};
+       },
+       mlp_stages},
+      {"a squared-ReLU MLP of a limit below 0, with a gate: the limit first",
+       [](M& m) {
+         relu2_mlp(m);
+         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
+         f.act_limit = -16.f, f.gate = f.up;
+       },
+       mlp_limit},
+      {"a squared-ReLU MLP with a gate, without up: the gate first",
+       [](M& m) {
+         relu2_mlp(m);
+         flyx_mlp_block& f = m.blocks[M::kMlp].mlp;
+         f.gate = f.down, f.up = -1;
+       },
+       mlp_gate},
+      // squared-ReLU experts (gate_up their up)
+      {"squared-ReLU experts with their limit, up and down", [](M& m) { relu2_moe(m); }, ""},
+      {"squared-ReLU experts of limit 0 (the plain square)",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.act_limit = 0.f;
+       },
+       ""},
+      {"squared-ReLU experts of a limit below 0",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.act_limit = -16.f;
+       },
+       moe_limit},
+      {"squared-ReLU experts of an infinite limit",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.act_limit = std::numeric_limits<float>::infinity();
+       },
+       moe_limit},
+      {"squared-ReLU experts with a gate",
+       [](M& m) {
+         relu2_moe(m);
+         flyx_moe_block& e = m.blocks[M::kMoe].moe;
+         e.gate = e.gate_up;
+       },
+       moe_beside},
+      {"squared-ReLU experts with up apart",
+       [](M& m) {
+         relu2_moe(m);
+         flyx_moe_block& e = m.blocks[M::kMoe].moe;
+         e.up = e.gate_up;
+       },
+       moe_beside},
+      {"squared-ReLU experts without up (gate_up)",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.gate_up = -1;
+       },
+       moe_weights},
+      {"squared-ReLU experts without down",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.down = -1;
+       },
+       moe_weights},
+      {"squared-ReLU experts with gate biases",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.gate_b = m.blocks[M::kMoe].moe.norm.w;
+       },
+       moe_beside},
+      {"squared-ReLU experts with up biases",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.up_b = m.blocks[M::kMoe].moe.norm.w;
+       },
+       moe_beside},
+      {"squared-ReLU experts with down biases",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.down_b = m.blocks[M::kMoe].moe.norm.w;
+       },
+       moe_beside},
+      {"squared-ReLU experts with a SiTU beta",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.situ_beta = 1.f;
+       },
+       moe_beside},
+      {"squared-ReLU experts with a SiTU linear beta",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.situ_linear_beta = 0.5f;
+       },
+       moe_beside},
+      {"squared-ReLU experts with an adapter on up",
+       [](M& m) {
+         relu2_moe(m);
+         flyx_moe_block& e = m.blocks[M::kMoe].moe;
+         e.lora[1] = flyx_lora{e.router, e.gate_up, 4, 0.5f};
+       },
+       moe_beside},
+      {"squared-ReLU experts beside a gated shared expert",
+       [](M& m) {
+         relu2_moe(m);
+         flyx_moe_block& e = m.blocks[M::kMoe].moe;
+         e.has_shared = 1, e.shared_gate = e.shared_up = e.shared_down = e.router;
+       },
+       moe_beside},
+      {"squared-ReLU experts beside the bias on the logits with its bias and sigmoid gating",
+       [](M& m) {
+         relu2_moe(m);
+         on_logits(m, m.blocks[M::kMoe].moe.norm.w, 1, -1);
+       },
+       ""},
+      // the order: the weights' rule, then the blocks' in order, a block's RELU2 rules before its bias on the logits
+      {"squared-ReLU experts of a limit below 0 beside the bias on the logits without a bias: the limit first",
+       [](M& m) {
+         relu2_moe(m);
+         m.blocks[M::kMoe].moe.act_limit = -16.f;
+         on_logits(m, -1, 1, -1);
+       },
+       moe_limit},
+      {"a squared-ReLU MLP and squared-ReLU experts, both of a limit below 0: the MLP's block first",
+       [](M& m) {
+         relu2_mlp(m);
+         relu2_moe(m);
+         m.blocks[M::kMlp].mlp.act_limit = m.blocks[M::kMoe].moe.act_limit = -16.f;
+       },
+       mlp_limit},
+      {"FLYX_ACT_F32 on an F16 weight beside a squared-ReLU MLP of a limit below 0: the weights' rule first",
+       [](M& m) {
+         act_f32(m, FLYX_DT_F16);
+         relu2_mlp(m);
+         m.blocks[M::kMlp].mlp.act_limit = -16.f;
        },
        f32_dtype},
   };

@@ -254,11 +254,52 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
   return na;
 }
 
+// A squared-ReLU MLP (ABI 142, gateless: w_gu holds up alone): x += down(relu2(up(norm(x)))); a body's
+// x = down(relu2(up(x))), written, not added; beside experts down's rows into branch (x read alone), not added.
+// Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x_staged: x staged by the
+// MIX before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its SwiGLU's),
+// the bits of the unfused calls.  Never the GLU epilogue or the round GLU (SwiGLU's), nothing after down (open's
+// rules).
+void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
+                const Launch& L, bool fused, float* branch, bool norm_staged, bool x_staged) {
+  const int H = f.hidden, I = f.inter;
+  if (f.post_norm.w || f.out_scale || f.per_layer >= 0 || f.lora)
+    throw std::logic_error("cuda: a squared-ReLU MLP with a stage after down or adapters");
+  if (f.body_only && branch) throw std::logic_error("cuda: a squared-ReLU MLP body beside experts");
+  float* const out = branch ? branch : x;
+  const bool add = !f.body_only && !branch;
+  if (f.body_only) {
+    if (fused && x_staged) gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
+    else gemm(x, H, f.w_gu, I, H, proj, ld_proj, R, false, L);
+  } else if (fused) {
+    if (!norm_staged) rmsnorm_split(x, H, f.norm.w, f.norm.offset, f.norm.eps, R, H, L, f.w_gu.q8_inputs());
+    gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
+  } else {
+    rmsnorm(x, H, f.norm.w, f.norm.offset, f.norm.eps, h, H, R, H, L.st);
+    gemm(h, H, f.w_gu, I, H, proj, ld_proj, R, false, L);
+  }
+  // swiglu_split's 8-bit rows hold a warp's 64 values (I % 64 == 0); else swiglu and the down GEMM's own staging,
+  // which give the same bits
+  const bool split = f.body_only ? can_stage_lin(f.w_down, I, R, L) && I % 64 == 0
+                                 : !f.w_down.q8_inputs() || I % 64 == 0;
+  if (fused && split) {
+    swiglu_split(proj, ld_proj, I, R, L, f.w_down.q8_inputs(), nullptr, {}, FLYX_MOE_RELU2, false, f.act_limit);
+    gemm_presplit(f.w_down, H, I, out, H, R, add, L);
+  } else {
+    swiglu(proj, ld_proj, I, act, ld_act, R, L.st, FLYX_MOE_RELU2, false, f.act_limit);
+    gemm(act, ld_act, f.w_down, H, I, out, H, R, add, L);
+  }
+}
+
 void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
                    const Launch& L, bool fused, bool add16, float* branch, const float* pli, int ld_pli,
                    bool norm_staged, const Norm* next_norm, bool next_q8, bool next_hi_only = false) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
+  if (f.act == FLYX_MOE_RELU2) {  // its own path; a bf16 residual's pass never runs one (residual16_model: plain())
+    if (add16) throw std::logic_error("cuda: a bf16 residual's squared-ReLU MLP");
+    return relu2_body(x, f, R, h, proj, ld_proj, act, ld_act, L, fused, branch, norm_staged, false);
+  }
   if (f.body_only) {  // a hyper-connection's body (ABI 61): x mixed already, x = down(silu(gate(x)) * up(x)), no add
     gemm(x, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
     swiglu(proj, ld_proj, I, act, ld_act, R, L.st);
@@ -2441,6 +2482,11 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
     if (ps.res) {
       ps.res->x_staged = false;
       ps.res->x_staged_moe_q8 = false;
+    }
+    if (f.act == FLYX_MOE_RELU2) {  // ABI 142's squared-ReLU MLP: a body's x staged by the MIX before, else the norm
+      relu2_body(rv.b.x, f, ps.rows, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, rv.L, fused, nullptr,
+                 norm_staged, staged);
+      return;
     }
     if (f.body_only && fused) {
       const int H = f.hidden, I = f.inter, R = ps.rows;
@@ -4866,6 +4912,7 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
   shared_body_done = true;
   const int I_shared = f.shared_inter, gu_n = gateless ? I_shared : 2 * I_shared;
   const int act = gateless ? FLYX_MOE_RELU2 : FLYX_MOE_SWIGLU;
+  const float limit = moe_relu2_limit(f.act);
   if (fused) {
     const bool sh_staged = (staged_ok && x_staged_lin && router_kept_scratch &&
                             x_staged_lin_q8 == f.shared_gu.q8_inputs() && can_stage_lin(f.shared_gu, H, R, L_sh)) ||
@@ -4884,16 +4931,16 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
       if (sh_staged) gemm_presplit(f.shared_gu, gu_n, H, rv.b.proj, gu_n, R, false, L_sh);
       else gemm(moe_in, H, f.shared_gu, gu_n, H, rv.b.proj, gu_n, R, false, L_sh);
       if (can_stage_lin(f.shared_down, I_shared, R, L_sh) && I_shared % 64 == 0) {
-        swiglu_split(rv.b.proj, gu_n, I_shared, R, L_sh, f.shared_down.q8_inputs(), nullptr, {}, act);
+        swiglu_split(rv.b.proj, gu_n, I_shared, R, L_sh, f.shared_down.q8_inputs(), nullptr, {}, act, false, limit);
         gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
       } else {
-        swiglu(rv.b.proj, gu_n, I_shared, rv.b.act, I_shared, R, L_sh.st, act);
+        swiglu(rv.b.proj, gu_n, I_shared, rv.b.act, I_shared, R, L_sh.st, act, false, limit);
         gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
       }
     }
   } else {
     gemm(moe_in, H, f.shared_gu, gu_n, H, rv.b.proj, gu_n, R, false, L_sh);
-    swiglu(rv.b.proj, gu_n, I_shared, rv.b.act, I_shared, R, L_sh.st, act);
+    swiglu(rv.b.proj, gu_n, I_shared, rv.b.act, I_shared, R, L_sh.st, act, false, limit);
     gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
   }
 }
@@ -4938,7 +4985,7 @@ void MoeRun::lora_down(const Slice& x) {
 void MoeRun::activate(const Slice& x, Activations& a, bool to_q8) {
   lora_gate_up(x);
   if (to_q8 && moe_round_q8_down(f.down, x.rows, K, I, msc, L)) {
-    swiglu_moe_q8(rv.b.moe_gu, 2 * I, I, x.rows * K, *msc, moe_q8_mins(f.down), st, f.act.kind);
+    swiglu_moe_q8(rv.b.moe_gu, 2 * I, I, x.rows * K, *msc, moe_q8_mins(f.down), st, f.act.kind, moe_relu2_limit(f.act));
     a.q8_ready = true;
     return;
   }
@@ -4955,7 +5002,8 @@ bool MoeRun::mmq_gate_up_q8(const Slice& x, Activations& a, const ExpertGroupTab
   const MoeQ8Out act = act_q8(x.rows);
   const MoeScratch down_sc = moe_down_scratch(*msc, act, x.rows * K, I);
   if (!moe_round_q8_down(f.down, x.rows, K, I, &down_sc, L)) return false;
-  a.grouped = moe_bank_gate_up_mmq_q8out(x.in, H, f.gate_up, x.idx, x.rows, K, I, H, act, msc, L, gt);
+  a.grouped = moe_bank_gate_up_mmq_q8out(x.in, H, f.gate_up, x.idx, x.rows, K, I, H, act, msc, L, gt, 0,
+                                         moe_relu2_limit(f.act));
   a.set_in_act(down_sc);
   return true;
 }
@@ -5221,8 +5269,10 @@ void MoeRun::direct_experts() {
 // Whether an NVFP4 pass's activations go to down in bf16, with moe_a4_gu_terms and moe_a4_dn_terms (option moe_act16).
 bool MoeRun::act16_pass(int rows) const {
   const auto& o = s->m->opt;
+  // (a gateless expert's relu^2 in the act16 up GEMM has no limit: a limited one, moe_relu2_limit, runs unfused)
   return dn_by == GroupedMoe::nvfp4 && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && o.moe_act16 &&
          f.gate_up.N == ((f.separate_gate_up || gateless) ? I : 2 * I) && gt_gu.group_base && gt_dn.group_base &&
+         (!gateless || moe_relu2_limit(f.act) == 0.f) &&
          (!f.separate_gate_up || (f.up.N == I && gt_up.group_base)) &&
          moe_nvfp4_act16_takes(L, rows, f.gate_up.n_experts, K, H, I, msc, o.moe_a4_gu_terms, o.moe_a4_dn_terms);
 }

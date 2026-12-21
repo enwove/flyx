@@ -227,6 +227,10 @@ struct MlpBlock {
   // none) on down's output before the add, and out_scale ([1] on the device, null: none) multiplying the residual
   // after it.
   int act = FLYX_MOE_SWIGLU;
+  // ABI 142 (NemoChonk): act FLYX_MOE_RELU2, gateless (as MoeBlock::gateless): w_gu holds up alone (inter rows) and
+  // the block is down(relu2(up(norm(x)))), act_limit relu2's limit (0: the plain square).
+  float act_limit = 0.f;
+  bool gateless() const { return act == FLYX_MOE_RELU2; }
   Norm post_norm;
   const float* out_scale = nullptr;
   // Gemma 4's E2B / E4B (ABI 91): after the residual add, x += pl_norm(w_pl_proj(act(w_pl_gate(x)) * pli)), pli
@@ -565,6 +569,10 @@ struct MoeBlock {
   bool gating_sigmoid = true, norm_weights = true;
   float route_scale = 1.f, norm_eps = 1e-20f;
   MoeAct act;  // its bias: an expert's gate then up biases [E, 2 I] (either zeros where the block has none)
+  // ABI 142: the experts' input width, latent (> 0) where they read the latent rows, else hidden (expert_in); act.b is
+  // gateless experts' relu2 limit (launchers/moe.cuh moe_relu2_limit).
+  int latent = 0;
+  int expert_in() const { return latent > 0 ? latent : hidden; }
   float* down_b = nullptr;     // [E, H]
   float* router_logit_b = nullptr;  // [E], added to the router's logits
   Norm norm;

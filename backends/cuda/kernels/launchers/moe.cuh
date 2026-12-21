@@ -224,8 +224,9 @@ void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta,
                cudaStream_t st, bool exact = false);
 // The activation an expert's gate value g and up value u go through (kind a flyx_moe_act): SWIGLU silu(g) u; SITU
 // with a, b its betas; SWIGLU_OAI with a its alpha and b its limit; GELU_TANH gelu_tanh(g) u; RELU2 relu(u)^2, an
-// expert with no gate, whose up GEMM is I rows wide and never fuses its activation (moe_layer).  bias (null: none):
-// the experts' gate | up biases [E, 2 I], gate's I then up's, added to g and u first.
+// expert with no gate, whose up GEMM is I rows wide and never fuses its activation (moe_layer), b its limit (ABI 142's
+// act_limit; 0: the plain square, device.cuh relu2).  bias (null: none): the experts' gate | up biases [E, 2 I], gate's
+// I then up's, added to g and u first.
 struct MoeAct {
   int kind = FLYX_MOE_SWIGLU;
   float a = 0.f, b = 0.f;
@@ -243,6 +244,7 @@ inline bool moe_act_base(const MoeAct& a) {
 }
 inline float moe_situ_beta(const MoeAct& a) { return a.kind == FLYX_MOE_SITU ? a.a : 0.f; }
 inline float moe_situ_linear_beta(const MoeAct& a) { return a.kind == FLYX_MOE_SITU ? a.b : 0.f; }
+inline float moe_relu2_limit(const MoeAct& a) { return a.kind == FLYX_MOE_RELU2 ? a.b : 0.f; }
 // rows (r: a row and one of its experts, eidx[r]) of gate | up [2 I] -> act's activation [I]; SwiGLU and SiTU with
 // no biases (moe_act_base) as situ_rows writes them, exact as it takes it, the others with no exact form.
 void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const int* eidx, float* out, int ld_out,
@@ -304,9 +306,10 @@ bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const M
 // what moe_down takes as `grouped` for the same eidx and rows.
 // SwiGLU directly into MoeScratch's contiguous 8-bit layout (sc.q8_a/q8_d/q8_s) for packed expert down projections
 // (I % 32 == 0, and I % 128 == 0 when mins is true; bit-identical to swiglu followed by moe_stage_q8).  act
-// FLYX_MOE_RELU2: a gateless expert's, gu its up [I] a row (moe_act_rows then moe_stage_q8, bit for bit).
+// FLYX_MOE_RELU2: a gateless expert's, gu its up [I] a row, limit its MoeAct's (moe_relu2_limit; moe_act_rows then
+// moe_stage_q8, bit for bit).
 void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch& sc, bool mins, cudaStream_t st,
-                   int act = FLYX_MOE_SWIGLU);
+                   int act = FLYX_MOE_SWIGLU, float limit = 0.f);
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                 const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                 bool q8_ready = false, bf16* act_bf16 = nullptr, uint8_t* act8 = nullptr,
