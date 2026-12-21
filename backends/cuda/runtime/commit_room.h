@@ -2,8 +2,7 @@
 // Machine-wide commit room (Windows: current commit headroom plus reachable page-file growth, bounded per page file
 // by its maximum size and its volume's free space; UINT64_MAX where no host commit limit applies).
 //
-// CUDA-free so both the CUDA backend (page-locked budget and CPU-path commit guard) and CPU-only unit tests share the
-// exact same implementation.
+// CUDA-free so both the CUDA backend (page-locked budget) and CPU-only unit tests share the exact same implementation.
 #pragma once
 
 #include <cstdint>
@@ -122,8 +121,8 @@ using WindowsCommitProbeFn = std::function<std::optional<CommitRoomResult>()>;
 using WddmProbeFn = std::function<WddmPinnedProbe()>;
 void set_pinned_room_probes_for_test(WindowsCommitProbeFn windows_commit_probe, WddmProbeFn wddm_probe);
 
-// Single commit-room reader used by the page-locked budget (host_pinned_budget / host_pinned) and the CPU-path guard
-// (check_cpu_path_host_commit / resolve_expert_path). Returns UINT64_MAX where no host commit cap applies.
+// Single commit-room reader used by the page-locked budget (host_pinned_budget / host_pinned). Returns UINT64_MAX
+// where no host commit cap applies.
 uint64_t commit_room();
 
 // Testing: override what commit_room() returns in place of the system's figure (0 restores the system's reading).

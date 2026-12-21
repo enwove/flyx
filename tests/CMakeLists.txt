@@ -4,8 +4,8 @@
 #   core/modelfile/      the GGUF reader (the container); make_gguf.py writes the GGUF fixtures with the gguf package;
 #                        the .flyx reader on files that are wrong (write_flyx.h writes them)
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
-#   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads, vs the interleaved reference
 #                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
+#   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads vs the interleaved reference
 #   ops/draft/           a drafter's tree (best_first_tree): its trunk the walk's chain, at most 7 drafts, then branches
 #                        best first, greedy and sampled, over blocks narrower and wider than the tree
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
@@ -225,6 +225,7 @@ flyx_add_unit_test(gemma4_format_test models/formats/gemma4_test.cpp)
 flyx_add_unit_test(muse_glimmer_format_test models/formats/muse_glimmer_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp NO_PCH flyx_xgrammar)
+flyx_add_unit_test(jinja_local_changes_test third_party/jinja/local_changes_test.cpp NO_PCH flyx_jinja)
 flyx_add_unit_test(telemetry_test core/exec/telemetry_test.cpp)
 flyx_add_unit_test(cgroup_memory_test core/os/cgroup_memory_test.cpp)
 flyx_add_unit_test(disk_bytes_test core/os/disk_bytes_test.cpp)
@@ -239,6 +240,7 @@ flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(confidence_test core/speculation/confidence_test.cpp)
+flyx_add_unit_test(tree_calibration_test core/speculation/tree_calibration_test.cpp)
 flyx_add_unit_test(decode_round_cost_test core/plan/decode_round_cost_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 flyx_add_unit_test(image_budget_test core/exec/image_budget_test.cpp)
@@ -272,6 +274,7 @@ flyx_add_unit_test(inkling2_manifest_test models/inkling2_manifest_test.cpp)
 flyx_add_unit_test(decoder_tree_test models/common/decoder_tree_test.cpp)
 flyx_add_unit_test(model_tree_test models/model_tree_test.cpp)
 flyx_add_unit_test(step_position_test models/common/step_position_test.cpp)
+flyx_add_unit_test(shared_blocks_test models/common/shared_blocks_test.cpp)
 flyx_add_unit_test(cold_layer_caps_test core/plan/cold_layer_caps_test.cpp)
 flyx_add_unit_test(tied_head_decode_test core/plan/tied_head_decode_test.cpp)
 flyx_add_unit_test(decode_cadence_test core/exec/decode_cadence_test.cpp)
@@ -304,6 +307,8 @@ flyx_add_unit_test(ple_hash_test ops/ple/hash_test.cpp)
 add_test(NAME ple_hash COMMAND ple_hash_test)
 flyx_add_unit_test(rope_interleaved_test ops/rope/interleaved_test.cpp)
 add_test(NAME rope_interleaved COMMAND rope_interleaved_test)
+flyx_add_unit_test(kv_nvfp4_test ops/attention/kv_nvfp4_test.cpp)
+add_test(NAME kv_nvfp4 COMMAND kv_nvfp4_test)
 flyx_add_unit_test(draft_tree_test ops/draft/tree_test.cpp)
 add_test(NAME draft_tree COMMAND draft_tree_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
@@ -364,6 +369,8 @@ flyx_register_test(commit_room commit_room_test)
 flyx_add_unit_test(tune_files_test bench/tune_files_test.cpp)
 target_sources(tune_files_test PRIVATE ${CMAKE_SOURCE_DIR}/bench/microbench/tune_files.cpp)
 flyx_register_test(tune_files tune_files_test)
+flyx_add_unit_test(scratch_cover_test bench/scratch_cover_test.cpp)
+flyx_register_test(scratch_cover scratch_cover_test)
 flyx_add_unit_test(paged_group_offsets_test backends/cuda/paged_group_offsets_test.cpp)
 flyx_register_test(paged_group_offsets paged_group_offsets_test)
 flyx_add_unit_test(expert_destination_test backends/cuda/expert_destination_test.cpp)
@@ -375,6 +382,10 @@ flyx_register_test(step_preflight step_preflight_test)
 # Single-source-of-truth CUDA prefill workspace layout exactness & step floors across all model families (pure CPU).
 flyx_add_unit_test(prefill_workspace_layout_test backends/cuda/runtime/prefill_workspace_layout_test.cpp)
 flyx_register_test(prefill_workspace_layout prefill_workspace_layout_test)
+# What a round's attention reads of a cache with a low-bit copy: the sequence's own method and switch say, never what a
+# plan bound, so a drafter's bytes that change the placement change no read (Gate 4) (pure CPU).
+flyx_add_unit_test(strata_phase_test backends/cuda/runtime/strata_phase_test.cpp)
+flyx_register_test(strata_phase strata_phase_test)
 flyx_add_unit_test(slot_owner_test backends/cuda/runtime/paged/slot_owner_test.cpp)
 flyx_register_test(slot_owner slot_owner_test)
 # A visit's K/V plane objects against the cache a sequence sizes: slots per plane, ring exact (pure CPU, no CUDA).
@@ -386,6 +397,10 @@ flyx_register_test(kv_slot_policy kv_slot_policy_test)
 # Where a paged K/V plane or ShortConv window range lives between passes, and where a restore writes it (pure CPU).
 flyx_add_unit_test(paged_home_test backends/cuda/runtime/paged/paged_home_test.cpp)
 flyx_register_test(paged_home paged_home_test)
+# Where a paged weight's bytes are once a plan binds it: resident, host, the pool's high zone (a decode-only part a
+# prefill leaves unread there, with no host copy), or refused as lost (pure CPU).
+flyx_add_unit_test(weight_home_test backends/cuda/runtime/paged/weight_home_test.cpp)
+flyx_register_test(weight_home weight_home_test)
 # One span allocator for the pinned and pageable host pools over mock chunk backing: coalescing, budget-bounded
 # growth, all-or-nothing batches, trim of empty top chunks, transient vs persistent spans (pure CPU, no CUDA).
 flyx_add_unit_test(host_span_pool_test backends/cuda/runtime/paged/host_span_pool_test.cpp)
@@ -665,6 +680,7 @@ add_test(NAME chat_qwen35 COMMAND qwen35_format_test ${ASSETS}/tiny.flyx
 # Reply grammars (tool_choice, response_format) in both call languages and in Gemma 4's, on the tiny model's tokenizer.
 add_test(NAME reply_grammars COMMAND grammar_test ${ASSETS}/tiny.flyx)
 flyx_register_test(xgrammar_local_changes xgrammar_local_changes_test)
+flyx_register_test(jinja_local_changes jinja_local_changes_test)
 add_test(NAME telemetry COMMAND telemetry_test)
 add_test(NAME cgroup_memory COMMAND cgroup_memory_test)
 add_test(NAME disk_bytes COMMAND disk_bytes_test)
@@ -698,6 +714,8 @@ add_test(NAME round_calibration COMMAND calibrate_test)
 add_test(NAME round_costs_learned COMMAND round_costs_test)
 # A drafter's stopping policy: live round costs in, what it learned kept, a round's real time its throughput (no model).
 add_test(NAME confidence_stopper COMMAND confidence_test)
+# A drafter's trees' per-depth Platt calibration: from the identity, what verified rounds teach each depth (no model).
+add_test(NAME tree_calibration COMMAND tree_calibration_test)
 # How each drafter kind's adaptive rounds stop and their checkpoints, a block drafter's from 0 (no model file).
 add_test(NAME drafter_stop COMMAND drafter_stop_test)
 # A decode round's price over the decode placement, the planner's physics: routed experts by their heat, cold experts
@@ -745,6 +763,8 @@ add_test(NAME inkling2_manifest COMMAND inkling2_manifest_test)
 add_test(NAME decoder_tree COMMAND decoder_tree_test)
 add_test(NAME model_tree COMMAND model_tree_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME step_position COMMAND step_position_test)
+# What architectures share to build their descriptions, on tables made in the test (no file).
+add_test(NAME shared_blocks COMMAND shared_blocks_test)
 add_test(NAME cold_layer_caps COMMAND cold_layer_caps_test)
 # A tied head's whole-table read keeps the embedding's table on the card in the decode layout (pure CPU).
 add_test(NAME tied_head_decode COMMAND tied_head_decode_test)
@@ -1033,6 +1053,10 @@ add_test(NAME committed_sessions COMMAND committed_sessions_test)
 # The bound session's K/V geometry through every runtime plan, projection and cache (pure CPU, no CUDA).
 flyx_add_unit_test(kv_geometry_identity_test core/exec/kv_geometry_identity_test.cpp)
 add_test(NAME kv_geometry_identity COMMAND kv_geometry_identity_test)
+# A load's K/V read config: --kv-method auto's switch, the open's lock and the planner's floor under it, and what the
+# planner is told to force (pure CPU).
+flyx_add_unit_test(kv_read_config_test core/exec/kv_read_config_test.cpp)
+add_test(NAME kv_read_config COMMAND kv_read_config_test)
 
 # A visit's packed Strata copy (kv_draft) against the cache a sequence sizes (pure CPU, no CUDA).
 flyx_add_unit_test(kv_draft_fit_test backends/cuda/runtime/paged/kv_draft_fit_test.cpp)
@@ -1299,7 +1323,9 @@ if(TARGET flyx-cuda)
   flyx_add_golden_test(golden_cuda_llama ARGS cuda llama)
   flyx_add_golden_test(golden_cuda_llama_unfused ARGS cuda llama ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_llama_rows_mma ARGS cuda llama ENV FLYX_BACKEND_OPTIONS=rows_attention_from=0)
-  # The tiny Llama's NVFP4 copy, held to its own plain decoding: tree rounds past 16 rows on gemm_fp4_rows.
+  # The tiny Llama's NVFP4 copy, held to its own plain decoding: tree rounds past 16 rows on gemm_fp4_rows. On sm_120a
+  # its passes of more than 16 rows take NVFP4 inputs by default (rounds bf16 ones), so a prompt in one such pass is
+  # held to that decoding with bf16 inputs (--activations bf16).
   flyx_add_golden_test(golden_cuda_llama_nvfp4 ARGS cuda llama_nvfp4)
   flyx_add_golden_test(golden_cuda_llama_nvfp4_unfused ARGS cuda llama_nvfp4 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   # A V-LoRA (the target's own adapters, ABI 43) on every pass: against transformers with it merged, with the generic

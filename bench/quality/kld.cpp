@@ -4,7 +4,7 @@
 //
 //   kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] [--activations exact]
 //       [-v | --verbose]       show backend diagnostics, including CPU expert visits
-//       [--kv fp8|16]           the K/V cache's format (the model's default otherwise)
+//       [--kv fp8|nvfp4|16]     the K/V cache's format (the model's default otherwise)
 //       [--kv-method M]         how rounds read it (exact, strata[:BITS])
 //       [--kv-ram GB]           host memory for K/V the GPU does not hold (the engine's default otherwise)
 //       [--ctx N]               context length (default: auto)
@@ -291,7 +291,15 @@ int main(int argc, char** argv) {
   if (prefill_chunk > 0)
     o.prefill_chunk = sub_rows != 0 ? (ref_width > 0 ? ref_width : std::min(prefill_chunk, 16384)) : prefill_chunk;
   o.activations = activations;
-  if (!kv.empty()) o.kv = kv == "fp8" ? FLYX_KV_FP8 : FLYX_KV_16;
+  if (!kv.empty()) {
+    if (kv == "fp8") o.kv = FLYX_KV_FP8;
+    else if (kv == "nvfp4") o.kv = FLYX_KV_NVFP4;
+    else if (kv == "16") o.kv = FLYX_KV_16;
+    else {
+      std::fprintf(stderr, "kld: --kv fp8, nvfp4 or 16 (got %s)\n", kv.c_str());
+      return 2;
+    }
+  }
   if (!kv_method.empty()) o.kv_method = kv_method;
   if (kv_ram >= 0) o.kv_ram = int64_t(kv_ram * 1e9);
   if (!mmproj.empty()) o.mmproj_file = mmproj;

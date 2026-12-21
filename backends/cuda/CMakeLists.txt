@@ -117,7 +117,7 @@ set(flyx_arch_numbers ${FLYX_CUDA_ARCHS})
 list(TRANSFORM flyx_arch_numbers REPLACE "-(real|virtual)$" "")
 if("120" IN_LIST flyx_arch_numbers)
   add_library(flyx_cuda_sm120a STATIC kernels/gemm_w4a4.cu kernels/moe_w4a4.cu kernels/gemm_q8_tma.cu kernels/gemm_i8_row_tma.cu
-              kernels/moe_mxfp4_mxfp8.cu kernels/gemm_decode_nvfp4_tma.cu)
+              kernels/moe_mxfp4_mxfp8.cu kernels/gemm_decode_nvfp4_tma.cu kernels/norm_nvfp4.cu)
   flyx_configure_cuda_lib(flyx_cuda_sm120a "120a-real")
   target_link_libraries(flyx_cuda_kernels PUBLIC flyx_cuda_sm120a)
 else()
@@ -134,6 +134,7 @@ set(FLYX_CUDA_HOST_SOURCES
   loader/draft_experts.cpp loader/weights.cpp
   runtime/offload/expert_path_rates.cpp
   runtime/module_loading.cpp
+  runtime/offload/dense_read.cpp
   runtime/offload/ddr_envelope.cpp
   runtime/offload/dense_cpu_mlp_runtime.cpp
   runtime/cpu_execution.cpp

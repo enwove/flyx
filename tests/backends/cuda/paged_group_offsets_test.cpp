@@ -25,7 +25,7 @@ namespace flyx::cuda {
 // none of it.
 BlockLayout blocks_layout(int dtype) {
   switch (dtype) {
-    case FLYX_DT_GGML_Q4_K: return {256, 144, 144, 2};
+    case FLYX_DT_GGML_Q4_K: return {256, 144, 144, 0};
     case FLYX_DT_GGML_IQ4_XS: return {256, 136, 128, 4};
     case FLYX_DT_GGML_MXFP4: return {32, 17, 16, 1};
     case FLYX_DT_GGML_Q8_0: return {32, 34, 32, 1};
@@ -215,13 +215,13 @@ int main() {
   check(packed_same, "a gate|up layer's planes keep the offsets of the packed formula");
 
   // Qwen4-35B-A3B UD-IQ4_XS: gate and up IQ4_XS [256, 512, 2048] (128 payload bytes and 4 binary16 scales a block of
-  // 256), down Q4_K [256, 2048, 512] (144 and 2): 1,720,320 bytes an expert, a group of G experts G times that.
+  // 256), down Q4_K [256, 2048, 512] (144 and none): 1,703,936 bytes an expert, a group of G experts G times that.
   const PagedProjectionBytes gate{512 * 8 * 128, 512 * 8 * 8, false};
   const PagedProjectionBytes up = gate;
-  const PagedProjectionBytes down{2048 * 2 * 144, 2048 * 2 * 4, false};
+  const PagedProjectionBytes down{2048 * 2 * 144, 0, false};
   for (int G : {1, 2, 8, 32, 256}) {
     const PagedGroupOffsets o = paged_group_offsets(G, gate, &up, down);
-    check(o.bytes == size_t(G) * 1720320, "Qwen4-35B-A3B's experts take 1,720,320 bytes each in a group");
+    check(o.bytes == size_t(G) * 1703936, "Qwen4-35B-A3B's experts take 1,703,936 bytes each in a group");
     check(o.gu_data == 0 && o.gu_scales == size_t(G) * gate.data &&
               o.up_data == size_t(G) * (gate.data + gate.scales) &&
               o.up_scales == o.up_data + size_t(G) * up.data && o.dn_data == o.up_scales + size_t(G) * up.scales &&
@@ -236,8 +236,8 @@ int main() {
                   o.bytes),
           "Qwen4-35B-A3B's planes are disjoint, aligned and inside the object");
   }
-  check(paged_group_offsets(256, gate, &up, down).bytes == 440401920ull,
-        "one Qwen4-35B-A3B layer of 256 experts is 420 MiB");
+  check(paged_group_offsets(256, gate, &up, down).bytes == 436207616ull,
+        "one Qwen4-35B-A3B layer of 256 experts is 416 MiB");
   // The up's planes never alias gate's: an up of the gate's strides lands one whole gate plane set later.
   {
     const PagedGroupOffsets o = paged_group_offsets(4, gate, &up, down);
@@ -348,7 +348,7 @@ int main() {
     }
   }
   {
-    // Qwen4-35B-A3B UD-IQ4_XS's layer, gate and up run apart (8 of its 256 experts): 1,720,320 bytes an expert in
+    // Qwen4-35B-A3B UD-IQ4_XS's layer, gate and up run apart (8 of its 256 experts): 1,703,936 bytes an expert in
     // every group, the partial last one too.
     Model m;
     const int g = m.experts("gate", FLYX_DT_GGML_IQ4_XS, 8, 512, 2048);
@@ -365,8 +365,8 @@ int main() {
     for (int G : {3, 2}) {
       const PagedGroupGeometry geo = l.group(G);
       check(same_bytes(geo.gu, {512 * 8 * 128, 512 * 8 * 8, false}) && same_bytes(geo.up, geo.gu) &&
-                same_bytes(geo.dn, {2048 * 2 * 144, 2048 * 2 * 4, false}) &&
-                geo.offsets.bytes == size_t(G) * 1720320 && geo.offsets.up_data == size_t(G) * (4096 * 128 + 4096 * 8),
+                same_bytes(geo.dn, {2048 * 2 * 144, 0, false}) &&
+                geo.offsets.bytes == size_t(G) * 1703936 && geo.offsets.up_data == size_t(G) * (4096 * 128 + 4096 * 8),
             "Qwen4-35B-A3B's separate group from its description");
     }
     // Unpacked (packed_blocks off): every projection in bf16 rows, no scales.
@@ -384,7 +384,7 @@ int main() {
     f.down = dn;
     const PagedExpertLayer l = paged_expert_layer(m.weights.data(), int(m.weights.size()), f, true);
     const PagedGroupGeometry g = l.group(2);
-    check(same_bytes(g.gu, {64 * 144, 64 * 4, true}) && same_bytes(g.dn, {256 * 32, 256 * 2, false}) &&
+    check(same_bytes(g.gu, {64 * 144, 0, true}) && same_bytes(g.dn, {256 * 32, 256 * 2, false}) &&
               g.offsets.has_rs && g.offsets.dn_rs == g.offsets.gu_rs + 8,
           "a Q4_K gate|up with per-expert scales over a Q8_0 down without");
     check(same(l.group(1).offsets, paged_group_offsets(1, g.gu, nullptr, g.dn)), "the last group of one expert");

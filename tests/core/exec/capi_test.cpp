@@ -159,6 +159,22 @@ int main(int argc, char** argv) {
   }
   check(flyx_api_version() == FLYX_API_VERSION, "the library answers the header's API version");
   {
+    flyx_load_options o{};
+    o.max_ctx = 64;
+    o.backend = argv[2];
+    o.speculative = 0;
+    o.kv = 99;
+    flyx_error e{};
+    check(flyx_load(argv[1], &o, &e) == nullptr &&
+              std::string(e.message).find("kv: unknown value 99") != std::string::npos,
+          "flyx_load refuses an unknown kv value instead of ignoring it");
+    o.kv = FLYX_KV_NVFP4;
+    e = {};
+    flyx_engine* eng4 = flyx_load(argv[1], &o, &e);
+    check(eng4 != nullptr, std::string("flyx_load accepts FLYX_KV_NVFP4: ") + e.message);
+    flyx_unload(eng4);
+  }
+  {
     flyx_error e{};
     check(flyx_load(nullptr, nullptr, &e) == nullptr, "flyx_load rejects null path");
     check(flyx_session_new(nullptr) == nullptr, "flyx_session_new rejects null engine");

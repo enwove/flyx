@@ -129,7 +129,7 @@ extern "C" {
  * flyx_seq_layout::paged_kv (appended; FLYX_PAGED_KV_LIVE 0 keeps the ABI 112 behavior), FLYX_ERR_BUSY (seq_new_in of
  * FLYX_PAGED_KV_OWNER while the slots are held), flyx_seq_size::{kv_cap, rows_cap, wide_rows, paged, n_kv_home}
  * (appended: the dry build's capacity, whether it bound the slots' objects, the target's K/V caches), the
- * optional flyx_backend_api::seq_kv_geometry (seq_size's dry build plus each target cache's FLYX_KV_HOME_*), and
+ * optional flyx_backend_api::seq_kv_geometry (seq_size plus each target cache's FLYX_KV_HOME_* in its dry build), and
  * the optional flyx_backend_api::prefill_workspace_minimum (appended at the table's tail before publication: a
  * pure-host floor a prefill step's declared workspace stands at when the backend's own ops carve more than the
  * model's generic sizing of them; 0 bytes: the manifest stands as written), and the optional
@@ -199,11 +199,15 @@ extern "C" {
 /* ABI 134: FLYX_COLD_CAP_DENSE_MLP_CPU (bit 6) and FLYX_COLD_CAP_DENSE_MLP_EXACT (bit 7) on cold_layer_caps so
  * per-physical-layer capabilities report both cold routed experts (bits 0-5) and CPU-executable dense MLPs (bits 6-7)
  * without adding a new callback. */
-/* ABI 135: Mamba-2 mixers and gateless experts (Nemotron-H).  flyx_gdn_rule: flyx_gdn_block::rule with conv_b and D
+/* ABI 135: flyx_gen_params::tree_calibration (flyx_tree_calibration, FLYX_TREE_*): a drafted tree's edges
+ * rated by the core's online per-depth Platt calibration, best first with no forced trunk; such a tree's rows start
+ * with its chain, and its round result's draft_prob holds each draft's own edge probability. */
+/* ABI 136: flyx_open_options::kv_format replaces kv_fp8 (0 binary16, 1 FP8, 2 NVFP4). */
+/* ABI 137: Mamba-2 mixers and gateless experts (Nemotron-H).  flyx_gdn_rule: flyx_gdn_block::rule with conv_b and D
  * (appended), flyx_state::gdn_rule (in place of pad0), since a commit folds the state by the same rule.
  * FLYX_MOE_RELU2: an MoE block, and its shared expert, with no gate (gate_up the experts' up alone, shared_gate -1),
  * and a shared expert added as it is (shared_router -1). */
-#define FLYX_BACKEND_ABI_VERSION 135u
+#define FLYX_BACKEND_ABI_VERSION 137u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -464,7 +468,7 @@ typedef struct {
   int32_t head_order;                  /* GDN: flyx_gdn_head_order */
   int32_t window;                      /* KV (ABI 45): sliding window size (> 0: fixed ring); 0 = full context */
   int32_t channels;                    /* SHORTCONV (ABI 45): channel count per logical layer */
-  int32_t gdn_rule;                    /* GDN (ABI 135): flyx_gdn_rule, its block's: how a commit folds its rows */
+  int32_t gdn_rule;                    /* GDN (ABI 137): flyx_gdn_rule, its block's: how a commit folds its rows */
 } flyx_state;
 
 /* Layouts a model file may store the same weights in.  A description names
@@ -494,7 +498,7 @@ typedef enum {
   FLYX_GDN_DECAY_NEG_EXP = 1        /* -exp(A_log) (GGUF's ssm_a) */
 } flyx_gdn_decay;
 
-/* The recurrence of a FLYX_BLOCK_GDN block (ABI 135): a state row s [dk] per value channel either way, decayed by e^g
+/* The recurrence of a FLYX_BLOCK_GDN block (ABI 137): a state row s [dk] per value channel either way, decayed by e^g
  * and moved along k, read by q. */
 typedef enum {
   FLYX_GDN_RULE_DELTA = 0,          /* gated delta net: s += k beta (v - s . k) */
@@ -676,7 +680,7 @@ typedef struct {
   flyx_lora lora[FLYX_GDN_LINS];
   int32_t lora_head_order;             /* flyx_gdn_head_order */
   int32_t body_only, out_gate_act;     /* output gate: 0 SiLU, 1 sigmoid. The convolution always uses SiLU. */
-  /* ABI 135.  rule FLYX_GDN_RULE_SSM: Mamba-2's mixer (ops/gdn/ref.h ssm_row) on the same shapes, nk its groups, nv its
+  /* ABI 137.  rule FLYX_GDN_RULE_SSM: Mamba-2's mixer (ops/gdn/ref.h ssm_row) on the same shapes, nk its groups, nv its
    * heads of dv channels, dk its state size.  qkv's rows are x [nv dv] | B [nk dk] | C [nk dk] (v | k | q), through the
    * causal conv with conv_b [2 nk dk + nv dv] (-1: none) and SiLU, not normalised; b is dt's projection, a is -1:
    *   dt = softplus(b(h) + dt_bias),  g = -exp(A_log) dt,  s = e^g s + dt B x,  o = s . C + D x   (D [nv])
@@ -1054,7 +1058,7 @@ typedef struct {
 /* An expert's activation on its gate and up rows (ABI 86), and an MLP block's (ABI 91: SWIGLU or GELU_TANH,
  * flyx_mlp_block.act).  SWIGLU: silu(gate) * up.  SITU: Inkling-2's (situ_beta, situ_linear_beta).  SWIGLU_OAI
  * (gpt-oss): g = min(gate, act_limit), u = clamp(up, -act_limit, act_limit), (u + 1) * g * sigmoid(act_alpha * g).
- * GELU_TANH (ABI 91, Gemma 4): gelu_tanh(gate) * up.  RELU2 (ABI 135, Nemotron-H): relu(up)^2, an expert with no
+ * GELU_TANH (ABI 91, Gemma 4): gelu_tanh(gate) * up.  RELU2 (ABI 137, Nemotron-H): relu(up)^2, an expert with no
  * gate: gate_up is its one matrix before down, [E, I, H] (gate and up -1; no separate_gate_up, biases or adapters),
  * and its shared expert has no gate either (shared_gate -1).  ops/activation/ref.h. */
 typedef enum {
@@ -1085,7 +1089,7 @@ typedef struct {
   /* gate_up -1: gate and up apart as two [E, I, H] weights; separate_gate_up runs them as two GEMMs, each in its
    * own dtype, else they are stacked at load into one [E, 2*I, H]. */
   int32_t body_only, separate_gate_up, gate, up;
-  /* A shared expert's output times sigmoid(shared_router . h), or as it is (shared_router -1, ABI 135). */
+  /* A shared expert's output times sigmoid(shared_router . h), or as it is (shared_router -1, ABI 137). */
   int32_t has_shared, shared_inter, shared_gate, shared_up, shared_down, shared_router;
   /* ABI 66: optional routing count prior per expert, [n_experts] non-negative counts
    * (0-65535, lossless integer routing counts from a model-provided reference corpus;
@@ -1242,8 +1246,9 @@ typedef enum {
 /* FLYX_NODE_GIVEN's arg1: the round verifies a tree of drafts (docs/design/tree-verification.md). */
 #define FLYX_GIVEN_TREE 1
 /* FLYX_NODE_DRAFT's arg1: the drafter proposes its arg0 drafts as a tree, best first by its own scores (each node
- * the most likely continuation of one already in the tree), and the round verifies the tree.  A backend refuses a
- * drafter that cannot (ABI 24). */
+ * the most likely continuation of one already in the tree; DFlash2's block: by those scores as the launch's
+ * flyx_tree_calibration rates them, ABI 135), and the round verifies the tree.  A backend refuses a drafter that
+ * cannot (ABI 24). */
 #define FLYX_DRAFT_TREE 1
 
 typedef struct { int32_t kind, block, arg0, arg1; } flyx_node;
@@ -1318,6 +1323,21 @@ typedef struct {
   float lambda;                             /* online throughput estimate (tokens / ms) */
 } flyx_stop_policy;
 
+/* A drafted tree's per-depth Platt calibration (ABI 135; ops/draft/ref.h best_first_tree, docs/design/
+ * tree-verification.md): the edge from a node at depth d (0: the anchor) to its candidate c is worth
+ * log sigmoid(a[d] * logit(q_c) + b[d]), q_c the candidate's share of the softmax of the node's candidates' scores
+ * (sampling: of their coupled scores, ops::coupled_draft_score), and a node's value is its path's sum of them: the
+ * tree is the width most valuable nodes.  a[d] is taken within [FLYX_TREE_SLOPE_MIN, FLYX_TREE_SLOPE_MAX], so every
+ * depth keeps its candidates in their scores' order, and b[d] within +-FLYX_TREE_BIAS_MAX (a NaN: the low end).
+ * Identity (a = 1, b = 0): the edge is log q_c. */
+#define FLYX_TREE_SLOPE_MIN 0.05f
+#define FLYX_TREE_SLOPE_MAX 16.0f
+#define FLYX_TREE_BIAS_MAX 16.0f
+typedef struct {
+  float a[FLYX_MAX_ROWS];
+  float b[FLYX_MAX_ROWS];
+} flyx_tree_calibration;
+
 /* ---- Generation parameters and results ------------------------------------- */
 
 /* Token choice and stop conditions, see ops/sampling/sampling.h for the exact meaning. */
@@ -1364,6 +1384,9 @@ typedef struct {
   /* Optional intra-round confidence stopping policy (ABI 41): read during launch() on adaptive plans (copied);
    * NULL or !enabled runs the plan's full width. */
   const flyx_stop_policy* stop_policy;
+  /* Optional calibration of a drafted tree's edges (ABI 135): read during launch() of a round whose plan's DRAFT
+   * node has arg1 = FLYX_DRAFT_TREE (copied); NULL: the identity. */
+  const flyx_tree_calibration* tree_calibration;
 } flyx_gen_params;
 
 /* One entry of the token ring: what a round (or the last prefill chunk) produced. */
@@ -1380,7 +1403,9 @@ typedef struct {
    * accepted tokens it names the branch that was accepted (siblings are distinct tokens). */
   int32_t parents[FLYX_MAX_WIDE_ROWS];
   /* Per-draft confidence from the drafter's head (ABI 40; 0 when unavailable): truncated softmax probability of the
-   * top candidate and logit margin over the runner-up, independent of drafter architecture. */
+   * top candidate and logit margin over the runner-up, independent of drafter architecture.  A tree its drafter
+   * rated by a flyx_tree_calibration (ABI 135): each draft's own edge probability q (its share of its parent's
+   * candidates, the quantity the calibration maps; 0 for a duplicate) and no margin. */
   float draft_prob[FLYX_MAX_ROWS];
   float draft_margin[FLYX_MAX_ROWS];
 } flyx_round_result;
@@ -1485,7 +1510,8 @@ typedef struct {
   /* ABI 111: measured mapped-host read rate, multi-row CPU cold FLOP/s ceiling, and gather break-even telemetry. */
   double link_mapped;             /* solo GPU kernel mapped-host read rate (bytes/s, 0 if unmeasured) */
   double cpu_cold_flops[3];       /* CPU multi-row cold-expert compute ceiling (FLOP/s) per rounds kernel */
-  double host_read_measured;      /* measured in-place kernel host-read rate (bytes/s, 0 if unmeasured) */
+  double host_read_measured;      /* a round's GEMV reading a dense layer in place in host memory mapped as the
+                                   * backend maps its weights (bytes/s, 0 if unmeasured): the dense layers' host_read */
   double gather_overhead_ms;      /* measured side-stream cold-expert gather fixed overhead (ms) */
   double gather_save_per_cold_ms; /* measured side-stream gather saving per cold expert (ms) */
   int32_t cold_worker_threads; /* ABI 118: worker count used to select a concurrent DDR measurement */
@@ -1564,9 +1590,10 @@ typedef struct {
 typedef struct {
   int32_t max_ctx;              /* tokens per sequence */
   int32_t verbose;
-  int32_t kv_fp8;               /* K/V caches the target reads (state.draft == 0) in FP8 (e4m3, a scale per position and
-                                   head); a drafter's as the backend chooses (CUDA: the MTP layer's too, a
-                                   DFlash2 drafter's never) */
+  int32_t kv_format;            /* K/V caches the target reads (state.draft == 0): 0 binary16, 1 FP8 (e4m3, a scale
+                                   per position and head), 2 NVFP4 (e2m1 codes, e4m3 scale per 16 values, float row
+                                   factor per head); a drafter's as the backend chooses (CUDA: the MTP layer's in this
+                                   format, DFlash2/DSpine/EAGLE-4/DSpark's binary16). Unknown values return -1. */
   /* Backend options, "key=value,key=value" (NULL or "" = none).  Each backend
    * documents its keys and fails open() on one it does not know; a key given
    * twice takes the later value.  The engine passes them through unread. */
@@ -1580,7 +1607,7 @@ typedef struct {
   int32_t lock_auto_from, auto_from;
   int32_t ple_placement;
   /* ple_host_room: the host memory the load may take, available memory less the core's reserves (0: unknown); a PLE
-   * table's placement reads it, and the CUDA backend's expert_path=auto keeps its CPU path inside it. */
+   * table's placement reads it. */
   uint64_t ple_hot_bytes, ple_host_room;
   /* ABI 69: what this process's core ledger gives the backend's CPU pools (core/resources/core_ledger.h).  cpu_cap
    * points at the threads they may keep busy now, their submitting thread included: the ledger lowers it while other
@@ -2287,7 +2314,7 @@ typedef struct flyx_backend_api {
    * NULL: text-only backend (engine falls back to prefill() when inputs are text-only). */
   int (*prefill_ex)(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
   /* ABI 129: optional, before any open.  The host bytes a position of the target's QSA layers takes in host memory
-   * under `opts` (its options' qsa_host and qsa_host_store, its kv_fp8): *out_bytes 0 where no QSA layer is hosted
+   * under `opts` (its options' qsa_host and qsa_host_store, its kv_format): *out_bytes 0 where no QSA layer is hosted
    * (none in the description, or qsa_host=0).  Pure host: no device work or allocation.  0 on success, negative where
    * the options do not parse.  NULL: the backend hosts no QSA layer. */
   int (*qsa_host_bytes_per_position)(const flyx_model_desc* model, const flyx_open_options* opts, uint64_t* out_bytes);
@@ -2371,11 +2398,14 @@ typedef struct flyx_backend_api {
    * binding: nothing is executable yet). A layer it does not know, or one with neither routed experts nor an eligible
    * dense MLP, gets 0. Returns 0 on success, negative on error. */
   int (*cold_layer_caps)(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
-  /* ABI 113: optional, read-only (seq_size's dry build: no sequence, claim, mapping or device work).  *out as seq_size
-   * fills it for `layout` (paged_kv included), and for each of the target's K/V caches i < min(n, out->n_kv_home), in
-   * the ABI 90 per-cache order, homes[i] = its FLYX_KV_HOME_*.  n = 0 (homes may be NULL): the count alone.  Copied
-   * into the caller's array: nothing returned points into the backend.  Refused (-1): a NULL m, layout or out, n < 0,
-   * or homes NULL with n > 0; else seq_size's errors. */
+  /* ABI 113: optional.  seq_size for `layout` with the homes its dry build gives the target's K/V caches: *out as
+   * seq_size fills it (paged_kv included), and for each of the target's K/V caches i < min(n, out->n_kv_home), in the
+   * ABI 90 per-cache order, homes[i] = its FLYX_KV_HOME_*.  n = 0 (homes may be NULL): the count alone.  Copied into
+   * the caller's array: nothing returned points into the backend.  The dry build makes no sequence, claim or mapping
+   * and does no device work.  *out's device bytes hold the round graphs' room as seq_size's do: where a round plan's
+   * graph is to be sized, CUDA makes seq_size's counting sequence (seq_new_capture) for the call, in device and
+   * page-locked host memory, and captures a round of each such plan on it, none run.  Refused (-1): a NULL m, layout
+   * or out, n < 0, or homes NULL with n > 0; else seq_size's errors. */
   int (*seq_kv_geometry)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes,
                          int32_t n);
   /* ABI 113 (appended at the tail before publication): optional, pure host only (no device work, allocation,

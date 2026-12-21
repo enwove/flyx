@@ -45,7 +45,10 @@ ojson want_json(const ModelHost::Want& w) {
           {"drafter", w.eo.drafter},
           {"speculative", w.eo.speculative},
           {"prefer", w.eo.prefer_quality ? "quality" : "context"},
-          {"kv", w.eo.kv == FLYX_KV_FP8 ? ojson("fp8") : w.eo.kv == FLYX_KV_16 ? ojson("16") : ojson(nullptr)},
+          {"kv", w.eo.kv == FLYX_KV_FP8 ? ojson("fp8")
+                 : w.eo.kv == FLYX_KV_NVFP4 ? ojson("nvfp4")
+                 : w.eo.kv == FLYX_KV_16 ? ojson("16")
+                 : ojson(nullptr)},
           {"kv_ram", w.eo.kv_ram < 0 ? ojson("auto") : ojson(double(w.eo.kv_ram) / 1e9)},
           {"kv_gpu", w.eo.kv_gpu < 0 ? ojson("auto") : ojson(w.eo.kv_gpu)},
           {"vram_reserve", w.eo.vram_reserve < 0 ? ojson("auto") : ojson(double(w.eo.vram_reserve) / 1e9)},
@@ -397,11 +400,15 @@ bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* 
     out.eo.prefer_quality = j["prefer"] == "quality";
   }
   if (j.contains("kv") && !j["kv"].is_null()) {
-    if (!j["kv"].is_string()) return *err = "\"kv\": fp8, 16 or auto", false;
+    if (!j["kv"].is_string()) return *err = "\"kv\": fp8, nvfp4, 16 or auto", false;
     const std::string kv = j["kv"].get<std::string>();
     if (!kv.empty()) {  // "auto": the engine's default (Engine::load), whatever the server's --kv
-      if (kv != "fp8" && kv != "16" && kv != "auto") return *err = "\"kv\": fp8, 16 or auto", false;
-      out.eo.kv = kv == "fp8" ? FLYX_KV_FP8 : kv == "16" ? FLYX_KV_16 : FLYX_KV_DEFAULT;
+      if (kv != "fp8" && kv != "nvfp4" && kv != "16" && kv != "auto")
+        return *err = "\"kv\": fp8, nvfp4, 16 or auto", false;
+      out.eo.kv = kv == "fp8" ? FLYX_KV_FP8
+                  : kv == "nvfp4" ? FLYX_KV_NVFP4
+                  : kv == "16" ? FLYX_KV_16
+                               : FLYX_KV_DEFAULT;
     }
   }
   auto parse_gb_field = [&](const char* key, const char* desc, int64_t* dst) {

@@ -34,6 +34,7 @@ constexpr size_t kQ8PartsFloats = size_t(6) << 20;
 // A round's GEMM whose streams are split among blocks: the most columns a launch takes (a wider layer, an output head,
 // takes slices of them in turn): the 27B's MLP gate and up in one run, 34816.
 constexpr int kRoundPartsColumns = 36864;
+static_assert(kRoundCounts == kRoundPartsColumns / 8, "a counter for each tile of 8 of a split launch's columns");
 constexpr uintptr_t kScratchAlign = 256;
 
 }  // namespace
@@ -105,8 +106,14 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   // Dedicated zeroed tile counters and per-row scales (tiny, shared across paths).
   s->row_scale = c.take<float>(size_t(std::max(rows, 16) + 3) / 4 * 4, 16);
   // Shared by split Q8 round GEMMs (k_round_blocks_split) and fused relative-attention round combine (k_rel_round_gqa).
-  s->round_count_cap = kRoundPartsColumns / 8;
+  s->round_count_cap = kRoundCounts;
   s->round_count = c.take<int>(s->round_count_cap, 16);
+  // The NVFP4 TMA GEMM's split partial sums (ScratchRoom::fp4_parts): dedicated as the counters are, so no staging
+  // area a launch's inputs may lie in (a wide round's rows, a GLU's) is ever written under them.
+  if (room.fp4_parts) {
+    s->fp4_parts_cap = room.fp4_parts;
+    s->fp4_parts = c.take<float>(room.fp4_parts, 256);
+  }
   if (rows > 16 && q8_parts) s->q8_count = c.take<int>(kQ8Tiles, 16);
   if (q8_parts) {
     s->side_count_cap = kSideColumns / 8;
@@ -202,8 +209,9 @@ Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_part
   return s;
 }
 
-Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, size_t planes_at) {
-  Scratch s = scratch_carve(mem, bytes, rows, k_max, q8_parts, f32_rows, true, true, planes_at);
+Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, size_t planes_at,
+                   const ScratchRoom& room) {
+  Scratch s = scratch_carve(mem, bytes, rows, k_max, q8_parts, f32_rows, true, true, planes_at, room);
   // The tiles' counters start at zero; every GEMM leaves them so.  Waited for: callers launch on streams that do
   // not wait for the default one.
   if ((s.q8_count && cudaMemset(s.q8_count, 0, kQ8Tiles * sizeof(int)) != cudaSuccess) ||
@@ -231,6 +239,17 @@ Scratch side_scratch(const Scratch& s) {
   g.round_parts_cap = s.side_parts_cap;
   g.round_count = s.side_count;
   g.round_count_cap = s.side_count_cap;
+  g.fp4_parts = nullptr;  // one set of NVFP4 split sums a round set: a launch beside the main stream takes whole tiles
+  g.fp4_parts_cap = 0;
+  return g;
+}
+
+Scratch planes_scratch(const Scratch& s, bf16* planes, int rows, int K) {
+  Scratch g = s;
+  g.planes = planes;
+  g.planes_rows = rows;
+  g.planes_k = K;
+  g.planes_gap = size_t(rows) * size_t(K);
   return g;
 }
 

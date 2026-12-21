@@ -9,6 +9,7 @@
 #include "core/plan/host_keep.h"
 #include "core/resources/ledger.h"
 #include "flyx/backend_abi.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx::plan {
 
@@ -134,6 +135,7 @@ bool drafter_reads_state(const flyx_model_desc& model, int state);
 // target K/V cache without a window or an indexer that no drafter reads apart from the pass (drafter_reads_state).
 bool tier_candidate_state(const flyx_model_desc& model, int state);
 // A low-bit copy's bytes a position for one layer: the first candidate for tiers whose heads the copy lays out.
-uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
+uint64_t copy_position_bytes(const flyx_model_desc& model, int bits,
+                             kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8);
 
 }  // namespace flyx::plan

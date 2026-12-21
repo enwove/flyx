@@ -40,9 +40,16 @@ Drafter drafter_named(std::string_view name);  // kNone when no drafter is calle
 // A drafter of the target's taps the registry's one slot holds (models/drafters/registry.h): a block drafter or
 // EAGLE-4.
 bool is_tapped_drafter(Drafter d);
-// A drafter whose trees beside its chains pay on attention-only targets (DSpark's, EAGLE-4's), and on a target of
-// gated delta nets too where `recurrent` (EAGLE-4's): drafted by default there.
+// A drafter whose trees beside its chains pay on attention-only targets (DFlash2's, DSpark's, EAGLE-4's), and on a
+// target of gated delta nets too where `recurrent` (EAGLE-4's): drafted by default there.
 bool drafts_trees_by_default(Drafter d, bool recurrent);
+// Whether a target of these blocks drafts trees by default with these drafters (Model::draft_trees_by_default): one
+// of them drafts_trees_by_default on it, `recurrent` where a block is a gated delta net (its tree recurrence runs a
+// tree's rows), and the target verifies trees at all: none where a block reads a round's rows in their order
+// (relative-position attention scores them as consecutive positions; a ShortConv, an attention's or an MoE's, folds
+// them in order with no replay of a fork), which verifies chains only.  The drafters' own blocks are not the target's
+// and never decide it.
+bool target_drafts_trees_by_default(const std::vector<flyx_block>& blocks, const std::vector<Drafter>& drafters);
 // How a drafter's adaptive rounds stop (flyx_program::stop_mode) and the verify checkpoints they stop at, by its kind:
 // its round widths (Model::draft_widths), the most it drafts as trained, and whether the target's verify cost climbs
 // steeply with the rows a round verifies (a sparse MoE: every row reads its own experts).  FLYX_STOP_NONE and no
@@ -176,13 +183,18 @@ class Tables {
   int attn_block(const std::string& prefix, const AttnBlockSpec& s, const NameFn& n);
   int mlp_block(const std::string& prefix, int hidden, int inter, double norm_offset, double eps, const NameFn& n);
   // How weights round their inputs: `how` (ModelOptions::activations) PREFILL[/DECODE], the inputs of passes of more
-  // rows then of rounds (the same where left out): "" = as the file has it, "exact" = the formats' own rounding in
-  // every pass, "q8" = GGML blocks' 8 bits (their default), "nvfp4/bf16" (or "nvfp4") = NVFP4 weights take NVFP4
-  // inputs in passes of more rows whatever the file says, "bf16" / "mxfp8" / "mxfp8/q8" = MXFP4 weights take bf16,
-  // MXFP8, or MXFP8 then 8 bits (other weights as the file has it); `declared` what the file says of its NVFP4
-  // weights' inputs ("bf16", "nvfp4", or "": NVFP4); `fp4_inputs` whether the device computes NVFP4 inputs (else bf16
-  // ones by default, asked for, NVFP4 ones, which the backend refuses). False with *err set for anything else.
+  // rows then of rounds (the same where left out): "" = each format's default, "exact" = the formats' own rounding in
+  // every pass, "q8" = GGML blocks' 8 bits (their default), "nvfp4/bf16" (or "nvfp4") = every 2D NVFP4 weight takes
+  // NVFP4 inputs in passes of more rows whatever the file and the device, "bf16" / "mxfp8" / "mxfp8/q8" = MXFP4
+  // weights take bf16, MXFP8, or MXFP8 then 8 bits.  2D NVFP4 weights by default ("") take NVFP4 inputs in those
+  // passes where `fp4_inputs` (the device computes them) and their K is a multiple of kNvfp4InputTile, whatever the
+  // file declares, and bf16 ones otherwise; with any word but nvfp4 they take bf16 ones.  `declared` is what the file
+  // says of its NVFP4 weights' inputs ("bf16", "nvfp4", or ""), checked for its form alone.  False with *err set for
+  // anything else.
   bool set_activations(const std::string& how, const std::string& declared, bool fp4_inputs, std::string* err);
+  // The K of a 2D NVFP4 weight whose inputs the W4A4 kernels round (their tiles of 128 values of K): a weight of
+  // another K keeps bf16 inputs by default (finer).
+  static constexpr int64_t kNvfp4InputTile = 128;
 
   std::vector<flyx_weight> weights;
   std::vector<flyx_state> states;
@@ -195,7 +207,10 @@ class Tables {
   std::set<std::string> split_;                     // merged matrices whose parts are views already
   std::map<std::string, int> index_;
   bool exact_ = false;
-  bool nvfp4_inputs_ = true;  // NVFP4 weights take NVFP4 inputs in passes of more rows
+  // Which 2D NVFP4 weights take NVFP4 inputs in passes of more rows (FLYX_ACT_NVFP4_BF16): none; those whose K is a
+  // multiple of kNvfp4InputTile (the default on a device that computes them); all (asked for by name).
+  enum class Nvfp4Inputs { kNone, kByK, kAll };
+  Nvfp4Inputs nvfp4_inputs_ = Nvfp4Inputs::kByK;
   std::string mxfp4_inputs_;  // "bf16", "mxfp8", "mxfp8/q8": MXFP4 weights' inputs (FLYX_ACT_BF16, _MXFP8, _MXFP8_Q8)
 };
 
@@ -216,7 +231,7 @@ class Model : public interfaces::Model {
   int trained_ctx() const override { return trained_ctx_; }
   bool widest_trees(int d) const override;
   bool draft_trees_by_default() const override { return draft_trees_by_default_; }
-  bool kv_fp8_by_default() const override { return kv_fp8_by_default_; }
+  kv_storage::KvFormat default_kv_format() const override { return default_kv_format_; }
   const interfaces::VisionAdapter* vision() const override { return vision_adapter_.get(); }
   std::shared_ptr<const interfaces::VisionAdapter> vision_shared() const override { return vision_adapter_; }
   std::vector<flyx_node> vision_program() const override { return vision_nodes_; }
@@ -244,8 +259,8 @@ class Model : public interfaces::Model {
   std::vector<Drafter> passed_over_;  // choose_drafters': fallbacks past drafters_ (drafter_fallbacks)
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;
   std::vector<flyx_node> vision_nodes_;
-  bool kv_fp8_by_default_ = true;         // FP8 on every architecture whose global layers support FP8 K/V
-  bool draft_trees_by_default_ = false;   // its tapped drafter drafts trees by default (drafts_trees_by_default)
+  kv_storage::KvFormat default_kv_format_ = kv_storage::KvFormat::fp8;  // default K/V format for global layers
+  bool draft_trees_by_default_ = false;   // finish(): target_drafts_trees_by_default of its blocks and drafters
   bool verify_scales_with_width_ = false; // sparse-MoE targets whose verify cost climbs steeply with verify width
 
  private:

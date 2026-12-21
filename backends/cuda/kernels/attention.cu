@@ -94,6 +94,47 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
           kv.kscales(cell)[size_t(cell) * nkv + head] = ksc;
           kv.vscales(cell)[size_t(cell) * nkv + head] = vsc;
         }
+      } else if (kv.nvfp4()) {  // three-level NVFP4: e2m1 codes + e4m3 scale per 16 + fp32 row factor inv = 1 / g
+        float amax[2] = {fabsf(out), fabsf(vv)};
+        block_max_n(amax);
+        const float kg = nvfp4_row_scale(amax[0]), vg = nvfp4_row_scale(amax[1]);
+        float kb = fabsf(out), vb = fabsf(vv);
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+          kb = fmaxf(kb, __shfl_xor_sync(0xffffffffu, kb, o));
+          vb = fmaxf(vb, __shfl_xor_sync(0xffffffffu, vb, o));
+        }
+        const Nvfp4Block kblk = nvfp4_block(kb, kg), vblk = nvfp4_block(vb, vg);
+        const uint8_t ck = e2m1_nearest(__fmul_rn(out, kblk.fac));
+        const uint8_t cv = e2m1_nearest(__fmul_rn(vv, vblk.fac));
+        const uint32_t ck1 = __shfl_xor_sync(0xffffffffu, uint32_t(ck), 1);
+        const uint32_t cv1 = __shfl_xor_sync(0xffffffffu, uint32_t(cv), 1);
+        const size_t pr = size_t(KvRef::nvfp4_row(nkv, hd));
+        const size_t code_bytes = size_t(nkv) * size_t(hd >> 1);
+        uint8_t* krow = static_cast<uint8_t*>(kv.k) + size_t(cell) * pr;
+        uint8_t* vrow = static_cast<uint8_t*>(kv.v) + size_t(cell) * pr;
+        if ((d & 1) == 0) {
+          const size_t coff = size_t(head) * size_t(hd >> 1) + size_t(d >> 1);
+          krow[coff] = uint8_t(ck | (ck1 << 4));
+          vrow[coff] = uint8_t(cv | (cv1 << 4));
+        }
+        if ((d & 15) == 0) {
+          const size_t soff = code_bytes + size_t(head) * size_t(hd >> 4) + size_t(d >> 4);
+          krow[soff] = kblk.sc;
+          vrow[soff] = vblk.sc;
+        }
+        if (d == 0) {
+          kv.kscales(cell)[size_t(cell) * nkv + head] = nvfp4_row_inv(kg);
+          kv.vscales(cell)[size_t(cell) * nkv + head] = nvfp4_row_inv(vg);
+        }
+        if (head == nkv - 1) {
+          const size_t used = code_bytes + size_t(nkv) * size_t(hd >> 4);
+          const int pad = int(pr - used);
+          if (d < pad) {
+            krow[used + size_t(d)] = 0;
+            vrow[used + size_t(d)] = 0;
+          }
+        }
       } else {
         attn_prep_kv16(static_cast<kv16*>(kv.k), static_cast<kv16*>(kv.v), at, out, vv, kv.saturate);
       }
@@ -342,13 +383,16 @@ __global__ void __launch_bounds__(128) k_attention(const float* q, const kv16* K
 // the rows last, a round deep in a long prompt read the whole cache from DRAM
 // again for every few rows).  block 128.  Same partials as k_attention.
 // A tree round's row (RT == 1, tree != nullptr) reads its round keys through s_path; RT == 2 has none of that code.
-template <int HD, int G, int RT, bool FP8>
+template <int HD, int G, int RT, kv_storage::KvFormat F>
 __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__ q, KvRef kv, int nh, int nkv, int rows,
                                                        int causal, int extra, float scale, const DevParams* P,
                                                        float* __restrict__ part, int pos_add, int below,
                                                        int slots, const TreeRows* __restrict__ tree,
                                                        SplitWindow sw = {}) {
   pdl_trigger();
+  constexpr bool FP8 = F == kv_storage::KvFormat::fp8;
+  constexpr bool NV = F == kv_storage::KvFormat::nvfp4;
+  constexpr bool SCALED = FP8 || NV;
   constexpr int QN = G * RT, DPL = HD / 32, CH = HD / 8;
   __shared__ __align__(16) float Qs[QN][HD];
   __shared__ float s_m[4][QN], s_l[4][QN];
@@ -455,97 +499,162 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
     // key row, two batches of values) where loads issued 8 at a time waited
     // eight; the sums run in the same order.  (32 keys per batch: slower, the
     // compiler no longer keeps them all in flight.)
-    constexpr int VBYTES = DPL * (FP8 ? 1 : 2), VW = VBYTES >= 4 ? VBYTES / 4 : 1, VB = 16;
+    constexpr int VBYTES = NV ? (DPL > 1 ? DPL / 2 : 1) : DPL * (FP8 ? 1 : 2);
+    constexpr int VW = VBYTES >= 4 ? VBYTES / 4 : 1, VB = 16;
     for (int t = t0 + ((warp - t0) & 3); t <= t1; t += 4) {
       const int j = (t << 5) + lane;
       const int kn = min(32, hi - (t << 5));  // keys of the tile below hi (the same for the whole warp)
       // The first batch of value slices loads while the softmax runs.
       uint32_t vw[VB][VW];
-      float vsc[FP8 ? VB : 1];
+      uint8_t vbs[NV ? VB : 1];
+      float vsc[SCALED ? VB : 1];
       auto load_values = [&](int k0) {
 #pragma unroll
         for (int b = 0; b < VB; ++b) {
           const int kk = min(k0 + b, kn - 1);  // past kn: a valid row whose p is never used
           const int key = slot((t << 5) + kk);
-          const size_t row = (size_t(key) * nkv + kvh) * HD + lane * DPL;
-          const void* src = FP8 ? static_cast<const void*>(static_cast<const uint8_t*>(kv.v) + row)
-                                : static_cast<const void*>(static_cast<const kv16*>(kv.v) + row);
-          if constexpr (VBYTES == 16) {
-            const uint4 x = __ldg(reinterpret_cast<const uint4*>(src));
-            vw[b][0] = x.x, vw[b][1] = x.y, vw[b][2] = x.z, vw[b][3] = x.w;
-          } else if constexpr (VBYTES == 8) {
-            const uint2 x = __ldg(reinterpret_cast<const uint2*>(src));
-            vw[b][0] = x.x, vw[b][1] = x.y;
-          } else if constexpr (VBYTES == 4) {
-            vw[b][0] = __ldg(reinterpret_cast<const unsigned int*>(src));
-          } else if constexpr (VBYTES == 2) {
-            vw[b][0] = __ldg(reinterpret_cast<const unsigned short*>(src));
+          if constexpr (NV) {
+            const size_t pr = size_t(KvRef::nvfp4_row(nkv, HD));
+            const size_t code_bytes = size_t(nkv) * size_t(HD / 2);
+            const uint8_t* vrow = static_cast<const uint8_t*>(kv.v) + size_t(key) * pr;
+            const uint8_t* vc = vrow + size_t(kvh) * size_t(HD / 2) + ((lane * DPL) >> 1);
+            if constexpr (DPL == 8) {
+              vw[b][0] = __ldg(reinterpret_cast<const unsigned int*>(vc));
+            } else if constexpr (DPL == 4) {
+              vw[b][0] = __ldg(reinterpret_cast<const unsigned short*>(vc));
+            } else {
+              vw[b][0] = __ldg(vc);
+            }
+            vbs[b] = __ldg(vrow + code_bytes + size_t(kvh) * size_t(HD / 16) + ((lane * DPL) >> 4));
+            vsc[b] = __ldg(kv.vscales(key) + size_t(key) * nkv + kvh);
           } else {
-            vw[b][0] = __ldg(reinterpret_cast<const unsigned char*>(src));
+            const size_t row = (size_t(key) * nkv + kvh) * HD + lane * DPL;
+            const void* src = FP8 ? static_cast<const void*>(static_cast<const uint8_t*>(kv.v) + row)
+                                  : static_cast<const void*>(static_cast<const kv16*>(kv.v) + row);
+            if constexpr (VBYTES == 16) {
+              const uint4 x = __ldg(reinterpret_cast<const uint4*>(src));
+              vw[b][0] = x.x, vw[b][1] = x.y, vw[b][2] = x.z, vw[b][3] = x.w;
+            } else if constexpr (VBYTES == 8) {
+              const uint2 x = __ldg(reinterpret_cast<const uint2*>(src));
+              vw[b][0] = x.x, vw[b][1] = x.y;
+            } else if constexpr (VBYTES == 4) {
+              vw[b][0] = __ldg(reinterpret_cast<const unsigned int*>(src));
+            } else if constexpr (VBYTES == 2) {
+              vw[b][0] = __ldg(reinterpret_cast<const unsigned short*>(src));
+            } else {
+              vw[b][0] = __ldg(reinterpret_cast<const unsigned char*>(src));
+            }
+            if constexpr (FP8) vsc[b] = __ldg(kv.vscales(key) + size_t(key) * nkv + kvh);
           }
-          if constexpr (FP8) vsc[b] = __ldg(kv.vscales(key) + size_t(key) * nkv + kvh);
         }
       };
       float sc[QN], ksj = 1.f;
 #pragma unroll
       for (int qi = 0; qi < QN; ++qi) sc[qi] = 0.f;
       const int jslot = j < hi ? slot(j) : j;
-      if (FP8 && j < hi) {  // the codes' dot product, times the key's scale below
-        const uint4* kr = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.k) + (size_t(jslot) * nkv + kvh) * HD);
-        ksj = __ldg(kv.kscales(jslot) + size_t(jslot) * nkv + kvh);
-        uint4 kq[HD / 16];
+      if constexpr (NV) {
+        if (j < hi) {
+          const size_t pr = size_t(KvRef::nvfp4_row(nkv, HD));
+          const size_t code_bytes = size_t(nkv) * size_t(HD / 2);
+          const uint8_t* krow = static_cast<const uint8_t*>(kv.k) + size_t(jslot) * pr;
+          const uint4* kr = reinterpret_cast<const uint4*>(krow + size_t(kvh) * size_t(HD / 2));
+          ksj = __ldg(kv.kscales(jslot) + size_t(jslot) * nkv + kvh);
+          uint4 kc[HD / 32];
 #pragma unroll
-        for (int c = 0; c < HD / 16; ++c) kq[c] = __ldg(kr + c);
+          for (int u = 0; u < HD / 32; ++u) kc[u] = __ldg(kr + u);
+          const size_t soff = size_t(kvh) * size_t(HD / 16);
+          const uint4 ks_chunk = __ldg(reinterpret_cast<const uint4*>(krow + code_bytes + (soff & ~size_t(15))));
+          const int sbase = int(soff & size_t(15));
+          const uint32_t ksw[4] = {ks_chunk.x, ks_chunk.y, ks_chunk.z, ks_chunk.w};
 #pragma unroll
-        for (int c = 0; c < HD / 16; ++c) {
-          float kf[16];
-          e4m3x4_to_float(kq[c].x, kf);
-          e4m3x4_to_float(kq[c].y, kf + 4);
-          e4m3x4_to_float(kq[c].z, kf + 8);
-          e4m3x4_to_float(kq[c].w, kf + 12);
+          for (int c = 0; c < HD / 16; ++c) {
+            const int idx = sbase + c;
+            const uint8_t scb = uint8_t((ksw[idx >> 2] >> (8 * (idx & 3))) & 0xFFu);
+            const float sv = e4m3_to_float(scb);
+            const uint32_t w0 = (c & 1) ? kc[c >> 1].z : kc[c >> 1].x;
+            const uint32_t w1 = (c & 1) ? kc[c >> 1].w : kc[c >> 1].y;
+            float kf[16];
+            e2m1x8_to_float(w0, kf);
+            e2m1x8_to_float(w1, kf + 8);
 #pragma unroll
-          for (int qi = 0; qi < QN; ++qi) {
-            float s = sc[qi];
+            for (int e = 0; e < 16; ++e) kf[e] = __fmul_rn(kf[e], sv);
 #pragma unroll
-            for (int h4 = 0; h4 < 4; ++h4) {
-              const float4 a = *reinterpret_cast<const float4*>(&Qs[qi][16 * c + 4 * h4]);
-              s = __fmaf_rn(a.x, kf[4 * h4], s);
-              s = __fmaf_rn(a.y, kf[4 * h4 + 1], s);
-              s = __fmaf_rn(a.z, kf[4 * h4 + 2], s);
-              s = __fmaf_rn(a.w, kf[4 * h4 + 3], s);
+            for (int qi = 0; qi < QN; ++qi) {
+              float s = sc[qi];
+#pragma unroll
+              for (int h4 = 0; h4 < 4; ++h4) {
+                const float4 a = *reinterpret_cast<const float4*>(&Qs[qi][16 * c + 4 * h4]);
+                s = __fmaf_rn(a.x, kf[4 * h4], s);
+                s = __fmaf_rn(a.y, kf[4 * h4 + 1], s);
+                s = __fmaf_rn(a.z, kf[4 * h4 + 2], s);
+                s = __fmaf_rn(a.w, kf[4 * h4 + 3], s);
+              }
+              sc[qi] = s;
             }
-            sc[qi] = s;
           }
         }
-      } else if (!FP8 && j < hi) {
-        const uint4* kr = reinterpret_cast<const uint4*>(static_cast<const kv16*>(kv.k) + (size_t(jslot) * nkv + kvh) * HD);
-        uint4 kq[CH];
+      } else if constexpr (FP8) {
+        if (j < hi) {  // the codes' dot product, times the key's scale below
+          const uint4* kr =
+              reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.k) + (size_t(jslot) * nkv + kvh) * HD);
+          ksj = __ldg(kv.kscales(jslot) + size_t(jslot) * nkv + kvh);
+          uint4 kq[HD / 16];
 #pragma unroll
-        for (int c = 0; c < CH; ++c) kq[c] = __ldg(kr + c);
+          for (int c = 0; c < HD / 16; ++c) kq[c] = __ldg(kr + c);
 #pragma unroll
-        for (int c = 0; c < CH; ++c) {
-          const uint32_t w[4] = {kq[c].x, kq[c].y, kq[c].z, kq[c].w};
-          float kf[8];
+          for (int c = 0; c < HD / 16; ++c) {
+            float kf[16];
+            e4m3x4_to_float(kq[c].x, kf);
+            e4m3x4_to_float(kq[c].y, kf + 4);
+            e4m3x4_to_float(kq[c].z, kf + 8);
+            e4m3x4_to_float(kq[c].w, kf + 12);
 #pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w[e]));
-            kf[2 * e] = f.x;
-            kf[2 * e + 1] = f.y;
+            for (int qi = 0; qi < QN; ++qi) {
+              float s = sc[qi];
+#pragma unroll
+              for (int h4 = 0; h4 < 4; ++h4) {
+                const float4 a = *reinterpret_cast<const float4*>(&Qs[qi][16 * c + 4 * h4]);
+                s = __fmaf_rn(a.x, kf[4 * h4], s);
+                s = __fmaf_rn(a.y, kf[4 * h4 + 1], s);
+                s = __fmaf_rn(a.z, kf[4 * h4 + 2], s);
+                s = __fmaf_rn(a.w, kf[4 * h4 + 3], s);
+              }
+              sc[qi] = s;
+            }
           }
+        }
+      } else {
+        if (j < hi) {
+          const uint4* kr =
+              reinterpret_cast<const uint4*>(static_cast<const kv16*>(kv.k) + (size_t(jslot) * nkv + kvh) * HD);
+          uint4 kq[CH];
 #pragma unroll
-          for (int qi = 0; qi < QN; ++qi) {
-            const float4 a = *reinterpret_cast<const float4*>(&Qs[qi][8 * c]);
-            const float4 b = *reinterpret_cast<const float4*>(&Qs[qi][8 * c + 4]);
-            float s = sc[qi];
-            s = __fmaf_rn(a.x, kf[0], s);
-            s = __fmaf_rn(a.y, kf[1], s);
-            s = __fmaf_rn(a.z, kf[2], s);
-            s = __fmaf_rn(a.w, kf[3], s);
-            s = __fmaf_rn(b.x, kf[4], s);
-            s = __fmaf_rn(b.y, kf[5], s);
-            s = __fmaf_rn(b.z, kf[6], s);
-            s = __fmaf_rn(b.w, kf[7], s);
-            sc[qi] = s;
+          for (int c = 0; c < CH; ++c) kq[c] = __ldg(kr + c);
+#pragma unroll
+          for (int c = 0; c < CH; ++c) {
+            const uint32_t w[4] = {kq[c].x, kq[c].y, kq[c].z, kq[c].w};
+            float kf[8];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w[e]));
+              kf[2 * e] = f.x;
+              kf[2 * e + 1] = f.y;
+            }
+#pragma unroll
+            for (int qi = 0; qi < QN; ++qi) {
+              const float4 a = *reinterpret_cast<const float4*>(&Qs[qi][8 * c]);
+              const float4 b = *reinterpret_cast<const float4*>(&Qs[qi][8 * c + 4]);
+              float s = sc[qi];
+              s = __fmaf_rn(a.x, kf[0], s);
+              s = __fmaf_rn(a.y, kf[1], s);
+              s = __fmaf_rn(a.z, kf[2], s);
+              s = __fmaf_rn(a.w, kf[3], s);
+              s = __fmaf_rn(b.x, kf[4], s);
+              s = __fmaf_rn(b.y, kf[5], s);
+              s = __fmaf_rn(b.z, kf[6], s);
+              s = __fmaf_rn(b.w, kf[7], s);
+              sc[qi] = s;
+            }
           }
         }
       }
@@ -555,7 +664,7 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
       for (int qi = 0; qi < QN; ++qi) {
         const int i = qi / G;
         const bool ok = i < nrows && j >= ks[i] && j < ke[i];
-        const float v = ok ? __fmul_rn(FP8 ? __fmul_rn(sc[qi], ksj) : sc[qi], scale) : -INFINITY;
+        const float v = ok ? __fmul_rn(SCALED ? __fmul_rn(sc[qi], ksj) : sc[qi], scale) : -INFINITY;
         float mt = v;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
@@ -573,7 +682,24 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
         for (int b = 0; b < VB; ++b) {
           if (k0 + b >= kn) break;  // uniform across the warp
           float vf[DPL];
-          if constexpr (FP8 && VBYTES >= 4) {
+          if constexpr (NV) {
+            const float sv = e4m3_to_float(vbs[b]);
+            if constexpr (DPL == 8) {
+              e2m1x8_to_float(vw[b][0], vf);
+#pragma unroll
+              for (int e = 0; e < 8; ++e) vf[e] = __fmul_rn(vf[e], sv);
+            } else if constexpr (DPL == 4) {
+#pragma unroll
+              for (int e = 0; e < 4; ++e)
+                vf[e] = __fmul_rn(e2m1_to_float(uint8_t((vw[b][0] >> (4 * e)) & 0xFu)), sv);
+            } else if constexpr (DPL == 2) {
+              vf[0] = __fmul_rn(e2m1_to_float(uint8_t(vw[b][0] & 0xFu)), sv);
+              vf[1] = __fmul_rn(e2m1_to_float(uint8_t((vw[b][0] >> 4) & 0xFu)), sv);
+            } else {
+              const uint8_t nib = uint8_t((vw[b][0] >> ((lane & 1) * 4)) & 0xFu);
+              vf[0] = __fmul_rn(e2m1_to_float(nib), sv);
+            }
+          } else if constexpr (FP8 && VBYTES >= 4) {
 #pragma unroll
             for (int w = 0; w < VW; ++w) e4m3x4_to_float(vw[b][w], vf + 4 * w);
           } else if constexpr (FP8) {
@@ -592,7 +718,7 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
 #pragma unroll
           for (int qi = 0; qi < QN; ++qi) {
             const float p = __shfl_sync(0xffffffffu, pj[qi], k0 + b);
-            const float pv = FP8 ? __fmul_rn(p, vsc[b]) : p;  // the value's scale folded into p
+            const float pv = SCALED ? __fmul_rn(p, vsc[b]) : p;  // the value's scale folded into p
 #pragma unroll
             for (int e = 0; e < DPL; ++e) acc[qi][e] = __fmaf_rn(pv, vf[e], acc[qi][e]);
           }
@@ -767,7 +893,7 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
   const double* rtab = rope ? rope : rope_table(theta, rot_dim, mrope.yarn);
   // A pass's heads of 64 with no norm (of q, k or v), rotated whole into a binary16 cache from a registered table
   // (gpt-oss's): a warp a head.  Not a tree's round (tree, a device pointer, holds its rows' depths: k_attn_prep's).
-  if (rows > FLYX_MAX_ROWS && hd == 64 && rot_dim == hd && !q_norm && !k_norm && !(v_eps > 0.f) && !kv.fp8() &&
+  if (rows > FLYX_MAX_ROWS && hd == 64 && rot_dim == hd && !q_norm && !k_norm && !(v_eps > 0.f) && !kv.scaled() &&
       !kv.kq && !tree && rtab && !use_mrope && nh + nkv <= kPrepPassWarps * kPrepPassHeads) {
     k_attn_prep_pass<64><<<rows, 32 * kPrepPassWarps, 0, st>>>(qkv, ld, q_off, k_off, v_off, nh, nkv, P, pos_sel,
                                                                 int(skip_if_noop), q_out, kv, pos_add, rtab,
@@ -831,7 +957,7 @@ void params_at(const DevParams* P, DevParams* P_out, int pos_add, cudaStream_t s
 
 void kv_window(const KvRef& src, const KvRef& dst, int nkv, int hd, int window, const DevParams* P, DevParams* P_out,
                int pos_add, cudaStream_t st) {
-  const size_t row16 = size_t(nkv) * hd * (src.fp8() ? 1 : sizeof(kv16)) / 16;
+  const size_t row16 = size_t(kv_storage::row_bytes(nkv, hd, src.format())) / 16;
   k_kv_window<<<128, 256, 0, st>>>(src, dst, nkv, row16, window, P, P_out, pos_add);
 }
 
@@ -923,12 +1049,12 @@ void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, 
 bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const Launch& L) {
   if (rows <= FLYX_MAX_ROWS || L.round_rows || opts(L).attention == kAttnSplit) return false;
   if (hd != 512 && !attention_head_dim(hd)) return false;
-  if (hd == 512 && kv.fp8()) return false;
-  return window == 0 || (kv.sink == 0 && !kv.fp8());
+  if (hd == 512 && kv.scaled()) return false;
+  return window == 0 || (kv.sink == 0 && !kv.scaled());
 }
 
 bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const Launch& L) {
-  return attention_flash_takes(kv, hd, rows, window, L) && hd == 64 && !kv.fp8();
+  return attention_flash_takes(kv, hd, rows, window, L) && hd == 64 && !kv.scaled();
 }
 
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
@@ -968,7 +1094,7 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
                   pos_add, window, tree, SplitWindow{}, sinks, q8);
 }
 
-template <int HD, int G, bool FP8>
+template <int HD, int G, kv_storage::KvFormat F>
 void launch_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal, int extra, float scale,
                 const DevParams* P, float* partial, int splits, cudaStream_t st, int pos_add, int below,
                 const TreeRows* tree, const SplitWindow& sw) {
@@ -977,10 +1103,10 @@ void launch_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal
   // other branches read other keys of the round) or a split window.  A row's result does not depend on RT.
   constexpr bool kTwoRows = size_t(5) * 2 * G * HD * sizeof(float) <= 48 * 1024;
   if (tree || sw.state || rows == 1 || !kTwoRows) {
-    k_attention_gqa<HD, G, 1, FP8><<<dim3(rows, nkv, std::min(splits, kAttnCoresSplits)), 128, 0, st>>>(
+    k_attention_gqa<HD, G, 1, F><<<dim3(rows, nkv, std::min(splits, kAttnCoresSplits)), 128, 0, st>>>(
         q, kv, nh, nkv, rows, causal, extra, scale, P, partial, pos_add, below, splits, tree, sw);
   } else if constexpr (kTwoRows) {
-    k_attention_gqa<HD, G, 2, FP8><<<dim3(ceil_div(rows, 2), nkv, std::min(splits, kAttnCoresSplits)), 128, 0, st>>>(
+    k_attention_gqa<HD, G, 2, F><<<dim3(ceil_div(rows, 2), nkv, std::min(splits, kAttnCoresSplits)), 128, 0, st>>>(
         q, kv, nh, nkv, rows, causal, extra, scale, P, partial, pos_add, below, splits, nullptr);
   }
 }
@@ -1019,21 +1145,30 @@ bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd) {
   return gqa_compiled(hd, nh / nkv);
 }
 
+bool kv_nvfp4_supported(const KernelOptions& opt, int nh, int nkv, int hd) {
+  if (opt.attention == kAttnPerHead || nkv <= 0 || nh % nkv != 0) return false;
+  return gqa_compiled(hd, nh / nkv);
+}
+
 namespace {
 // The KV-head-grouped kernel for the G = nh / nkv and head dims gqa_compiled names.
 bool attention_gqa(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                    const DevParams* P, float* partial, int splits, cudaStream_t st, int pos_add,
                    const KernelOptions& opt, int below, const TreeRows* tree, const SplitWindow& sw) {
-  if (!kv_fp8_supported(opt, nh, nkv, hd)) return false;  // the shapes this kernel takes, FP8 or not
+  const bool ok = kv.nvfp4() ? kv_nvfp4_supported(opt, nh, nkv, hd) : kv_fp8_supported(opt, nh, nkv, hd);
+  if (!ok) return false;
   const int g = nh / nkv;
 #define FLYX_GQA(HD_, G_)                                                                                     \
   if (hd == HD_ && g == G_) {                                                                                 \
-    if (kv.fp8())                                                                                             \
-      launch_gqa<HD_, G_, true>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, st, pos_add,  \
-                                below, tree, sw);                                                             \
+    if (kv.nvfp4())                                                                                           \
+      launch_gqa<HD_, G_, kv_storage::KvFormat::nvfp4>(q, kv, nh, nkv, rows, causal, extra, scale, P,         \
+                                                       partial, splits, st, pos_add, below, tree, sw);        \
+    else if (kv.fp8())                                                                                        \
+      launch_gqa<HD_, G_, kv_storage::KvFormat::fp8>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial,  \
+                                                     splits, st, pos_add, below, tree, sw);                   \
     else                                                                                                      \
-      launch_gqa<HD_, G_, false>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, st, pos_add, \
-                                 below, tree, sw);                                                            \
+      launch_gqa<HD_, G_, kv_storage::KvFormat::binary16>(q, kv, nh, nkv, rows, causal, extra, scale, P,      \
+                                                          partial, splits, st, pos_add, below, tree, sw);     \
     return true;                                                                                              \
   }
   FLYX_GQA(32, 1) FLYX_GQA(32, 2) FLYX_GQA(32, 4)
@@ -1073,7 +1208,7 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   int from = INT_MAX;
   if (opts(L).rows_mma && opts(L).attention != kAttnPerHead) {
     const int want = (window > 0 && hd <= 256)
-                         ? (kv.fp8() ? 0 : std::min(opts(L).rows_mma_from, kSwaRowsMmaFrom))
+                         ? (kv.scaled() ? 0 : std::min(opts(L).rows_mma_from, kSwaRowsMmaFrom))
                          : attention_rows_mma_from(opts(L), nh, nkv, hd);
     const bool swa_unreachable = window > 0 && (causal ? window : 2 * window - 1) < want;
     if (!swa_unreachable &&
@@ -1085,8 +1220,9 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   if (from > 0 && (window > 0 || !attention_gqa(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits,
                                                 st, pos_add, opts(L), from, tree, sw))) {
     short_per_head = true;
-    if (kv.fp8())  // the backend refuses FP8 caches of other shapes at load
-      throw std::runtime_error("flyx-cuda: FP8 KV cache with an unsupported attention shape");
+    if (kv.scaled())  // the backend refuses scaled caches of other shapes at load
+      throw std::runtime_error(kv.nvfp4() ? "flyx-cuda: NVFP4 KV cache with an unsupported attention shape"
+                                          : "flyx-cuda: FP8 KV cache with an unsupported attention shape");
     const int ring = window > 0 ? kv.ring : 0;
     if (ring > 0 && kv.sink > 0)
       throw std::logic_error("flyx-cuda: sliding-window ring attention expects sink == 0");

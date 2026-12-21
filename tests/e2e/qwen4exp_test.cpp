@@ -227,7 +227,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     Engine engine;
     std::string err;
     require(engine.load(file.empty() ? stem + ".gguf" : file, opt, &err), err);
-    check(engine.model().kv_fp8_by_default(), "qwen4exp enables FP8 K/V by default");
+    check(engine.model().default_kv_format() == kv_storage::KvFormat::fp8, "qwen4exp enables FP8 K/V by default");
     if (backend == "cuda" && engine.model().model_tree() != nullptr) {
       check(engine.unified_manifest_load() && engine.unified_loop_available(),
             "qwen4exp zero-legacy guard: unified load & loop");
@@ -1472,6 +1472,41 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     check(!same_bits(full_logits, f16_logits) && f16_logits.size() == full_logits.size(),
           "qwen4exp_wide (Q8_0-down MoE): explicit moe_pairs_f16=1 exercises binary16 down pairs");
   }
+  if (fused) {
+    // Gate 2 regression for NVFP4 MoE + shared expert in both narrow prefill (R <= 16: dn_dp4a + moe_overlay
+    // aliasing bug where fuse_shared_sum ran shared_body after routed down_buf) and wide prefill (R > 16:
+    // moe_act16 / 1-term 4over6 W4A4).  Compare fusion=1 vs fusion=0 directly on prefill logits.
+    auto nvfp4_prefill_logits = [&](bool f, int n_rows) {
+      Engine e;
+      EngineOptions opt;
+      opt.backend = "cuda";
+      opt.backend_options = f ? "expert_profile=0" : "fusion=0,expert_profile=0";
+      opt.prefill_chunk = 32;
+      opt.max_ctx = 128;
+      load_or_throw(e, dir + "/qwen4exp_nvfp4.gguf", opt,
+                    std::string("qwen4exp_nvfp4 prefill ") + (f ? "f1" : "f0"));
+      Session s(&e);
+      std::string err;
+      require(s.init(&err), err);
+      const auto* api = e.api();
+      flyx_gen_params gen{};
+      flyx_round_result res{};
+      require(api->prefill(e.prefill_plan(), s.seq(), prompt.data(), n_rows, &gen) == 0, api->last_error());
+      require(api->read(s.seq(), &res) == 0, api->last_error());
+      std::vector<float> logits(e.model().desc().vocab);
+      require(api->logits(s.seq(), 0, logits.data()) == 0, api->last_error());
+      return logits;
+    };
+    for (int n_rows : {1, 13, 16, 32}) {
+      const auto lf1 = nvfp4_prefill_logits(true, n_rows);
+      const auto lf0 = nvfp4_prefill_logits(false, n_rows);
+      double max_diff = 0.0;
+      for (size_t i = 0; i < lf1.size(); ++i)
+        max_diff = std::max(max_diff, std::abs(double(lf1[i]) - double(lf0[i])));
+      check(max_diff < 1e-4, "qwen4exp_nvfp4 prefill R=" + std::to_string(n_rows) +
+                                 " fusion=1 == fusion=0 (max_diff=" + std::to_string(max_diff) + ")");
+    }
+  }
   for (const std::string stem : {"qwen4exp_wide", "qwen4exp_nvfp4"}) {
     const int groups = stem == "qwen4exp_wide" ? 4 : 8;
     auto run = [&](const Json& rules, const std::string& mode) {
@@ -2610,7 +2645,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
       const std::string opt_pk = std::string("qsa_host=1,qsa_host_store=") + store;
       const std::string opt_ex = "qsa_host=1,qsa_host_store=exact";
       oo_pk.max_ctx = oo_ex.max_ctx = 2048;
-      oo_pk.kv_fp8 = oo_ex.kv_fp8 = kv == FLYX_KV_FP8 ? 1 : 0;
+      oo_pk.kv_format = oo_ex.kv_format = kv == FLYX_KV_FP8 ? 1 : 0;
       oo_pk.options = opt_pk.c_str();
       oo_ex.options = opt_ex.c_str();
       uint64_t b_pk = 0, b_ex = 0;
@@ -2730,7 +2765,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
     flyx_open_options o_auto{}, o_want{};
     const std::string s_want = std::string("qsa_host=1,qsa_host_store=") + want;
     o_auto.max_ctx = o_want.max_ctx = 2048;
-    o_auto.kv_fp8 = o_want.kv_fp8 = kv_mode == FLYX_KV_FP8 ? 1 : 0;
+    o_auto.kv_format = o_want.kv_format = kv_mode == FLYX_KV_FP8 ? 1 : 0;
     o_auto.options = "qsa_host=1";
     o_want.options = s_want.c_str();
     uint64_t b_auto = 0, b_want = 0;
@@ -3951,7 +3986,7 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
   // Direct Gate 2 bit-exact prefill check (fusion=1 vs fusion=0) on both pass_by_pass (HC_SCATTER -> PleBlock) and
   // layer_by_layer (intra-span HC_SCATTER -> HC_MIX, cross-span HC_SCATTER -> PleBlock/HC_COLLAPSE, FLYX_TAP_HC_MEAN
   // tap flush in dspark_lbl, and skipped head collapse before MTP context in mtp_lbl).
-  std::vector<float> pbp_fused_logits;
+  std::vector<float> pbp_fused_logits, plain_lbl_fused_logits;
   if (fused) {
     pbp_fused_logits = prefill_logits(ref_eng, tag + " pbp fused");
     EngineOptions uopt = make_opts("none", {});
@@ -3967,7 +4002,7 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
     Engine eng;
     load_or_throw(eng, model_path, make_opts(c.drafter, c.dfiles, plan), tag + "/" + c.name + " load");
     check_lbl_plan(eng, c.stream_2d, tag + "/" + c.name);
-    if (fused && (c.name == "plain_lbl" || c.name == "dspark_lbl" || c.name == "mtp_lbl")) {
+    if (fused && (c.name == "plain_lbl" || c.name == "dflash2_lbl" || c.name == "dspark_lbl" || c.name == "mtp_lbl")) {
       EngineOptions uopt = make_opts(c.drafter, c.dfiles, plan);
       uopt.backend_options = "index_prec=fp32,fusion=0";
       Engine ueng;
@@ -3977,6 +4012,10 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
       const auto u_logits = prefill_logits(ueng, tag + "/" + c.name + " unfused");
       check(same_bits(f_logits, u_logits),
             tag + "/" + c.name + " fused == fusion=0 prefill logits bit for bit");
+      if (c.name == "plain_lbl") plain_lbl_fused_logits = f_logits;
+      else if (c.name == "dflash2_lbl")
+        check(same_bits(f_logits, plain_lbl_fused_logits),
+              tag + "/dflash2_lbl fused == plain_lbl fused prefill logits bit for bit (Gate 4)");
     }
     check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy,
           tag + "/" + c.name + " greedy == pass_by_pass");
@@ -4068,6 +4107,18 @@ int main(int argc, char** argv) {
     test_qwen4(dir, backend, fused);
     test_qwen4_passes(dir, backend, fused);
     if (backend == "cuda") {
+      {
+        EngineOptions eo;
+        eo.backend = "cuda";
+        eo.max_ctx = 512;
+        eo.speculative = false;
+        eo.kv = FLYX_KV_NVFP4;
+        Engine e4;
+        std::string err4;
+        check(!e4.load(dir + "/qwen4exp_parent.gguf", eo, &err4) &&
+                  err4.find("NVFP4 K/V on a sparse (QSA) attention layer is not supported yet") != std::string::npos,
+              "QSA refuses --kv nvfp4 in Phase 1 with an explicit message: " + err4);
+      }
       test_qsa_layout_and_lag(dir, fused);
       test_qsa_host(dir, fused);
       test_ple_long_passes(dir, fused);

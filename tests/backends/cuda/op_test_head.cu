@@ -66,9 +66,11 @@ void test_gemm_fp8(int N, int K) {
 }
 
 // The drafts' two-stage head (draft_pick): the 1-bit copy as the host makes
-// it, rough scores against float64 of its weights, and the picked top k equal
-// to the exact top k over the whole vocabulary when the best tokens stand out
-// (planted rows) or when every token is a candidate (V <= kDraftCands).  pick false: the rough scores only.
+// it, rough scores against float64 of its weights, candidates scored exactly
+// against float64 (draft_score_bf16's fast form, a lane's loads 4096 values a
+// pass, giving its generic form's sums at every width), and the picked top k
+// equal to the exact top k over the whole vocabulary when the best tokens stand
+// out (planted rows) or when every token is a candidate (V <= kDraftCands).  pick false: no pick.
 void test_draft_pick(int V, int K, bool plant, bool pick) {
   std::printf("draft_pick (%d x %d%s%s)\n", V, K, plant ? ", planted best rows" : "", pick ? "" : ", rough scores");
   seed("draft_pick", V, K, plant ? 1 : 0);
@@ -179,6 +181,43 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
     one_same = one_same && !std::equal(alone.begin(), alone.end(), ref_bits.begin() + size_t(rows - 1) * V);
     std::printf("  %-4s %-48s\n", one_same ? "ok" : "FAIL", "gemm_sign_rough_rows, one row: its bits among 5 rows");
     g_fail += !one_same;
+  }
+  {  // candidates scored exactly (draft_score_bf16), rows of up to kDraftCandCap of them laid out as a pick leaves
+     // them: the fast form (overwriting, k_draft_score) against float64, and its sums as the generic form
+     // (k_draft_score_gen, accumulating onto zeros) gives them, at every width
+    const int ld = std::max(V, kDraftPickFloats), cands = std::min(V, kDraftCandCap);
+    std::vector<float> laid(size_t(rows) * ld, 0.f);
+    for (int r = 0; r < rows; ++r) {
+      int* ci = reinterpret_cast<int*>(laid.data() + size_t(r) * ld);
+      for (int c = 0; c < cands; ++c) ci[c] = int((size_t(c) * 7919 + size_t(r) * 131) % size_t(V));
+      ci[2 * kDraftCandCap] = cands - r;  // each row a candidate fewer than the row before
+    }
+    float* dl = dev<float>(laid.size());
+    std::vector<float> fast_v(laid.size()), gen_v(laid.size());
+    for (bool accumulate : {false, true}) {
+      CK(cudaMemcpy(dl, laid.data(), laid.size() * 4, cudaMemcpyHostToDevice));
+      draft_score_bf16(dx, K, dw, nullptr, K, rows, dl, ld, accumulate, 0.f, 0, kDraftCandCap, &TL);
+      CK(cudaDeviceSynchronize());
+      CK(cudaMemcpy((accumulate ? gen_v : fast_v).data(), dl, laid.size() * 4, cudaMemcpyDeviceToHost));
+    }
+    bool sums_same = true;
+    Vec got_v, want_v;
+    for (int r = 0; r < rows; ++r) {
+      const size_t at = size_t(r) * ld;
+      const int* ci = reinterpret_cast<const int*>(laid.data() + at);
+      for (int c = 0; c < cands - r; ++c) {
+        const float f = fast_v[at + kDraftCandCap + c], g = gen_v[at + kDraftCandCap + c];
+        sums_same = sums_same && f == g;
+        double a = 0;
+        for (int q = 0; q < K; ++q) a += double(float(x[size_t(r) * K + q])) * w[size_t(ci[c]) * K + q];
+        got_v.push_back(f);
+        want_v.push_back(a);
+      }
+    }
+    expect("candidates scored exactly (draft_score_bf16)", got_v, want_v, 1e-5);
+    std::printf("  %-4s %-48s\n", sums_same ? "ok" : "FAIL", "draft_score_bf16: the generic form's sums");
+    g_fail += !sums_same;
+    CK(cudaFree(dl));
   }
   if (!pick) return;
   int* di = dev<int>(size_t(rows) * k);

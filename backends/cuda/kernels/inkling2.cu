@@ -2017,7 +2017,21 @@ __global__ void __launch_bounds__(256)
   const size_t at = (size_t(cell) * nkv + kh) * hd + d;
   float ko = 0.f, vo = 0.f;
   if (d < hd) {
-    if (kv.fp8()) {
+    if (kv.nvfp4()) {
+      const size_t pr = size_t(KvRef::nvfp4_row(nkv, hd));
+      const size_t code_off = size_t(cell) * pr + size_t(kh) * size_t(hd >> 1) + size_t(d >> 1);
+      const size_t bs_off =
+          size_t(cell) * pr + size_t(nkv) * size_t(hd >> 1) + size_t(kh) * size_t(hd >> 4) + size_t(d >> 4);
+      const uint8_t* kbase = static_cast<const uint8_t*>(kv.k);
+      const uint8_t* vbase = static_cast<const uint8_t*>(kv.v);
+      const uint8_t kb = kbase[code_off], vb = vbase[code_off];
+      const uint8_t kc = (d & 1) ? uint8_t(kb >> 4) : uint8_t(kb & 0xFu);
+      const uint8_t vc = (d & 1) ? uint8_t(vb >> 4) : uint8_t(vb & 0xFu);
+      const float ksc = kv.kscales(cell)[size_t(cell) * nkv + kh];
+      const float vsc = kv.vscales(cell)[size_t(cell) * nkv + kh];
+      ko = __fmul_rn(__fmul_rn(e2m1_to_float(kc), e4m3_to_float(kbase[bs_off])), ksc);
+      vo = __fmul_rn(__fmul_rn(e2m1_to_float(vc), e4m3_to_float(vbase[bs_off])), vsc);
+    } else if (kv.fp8()) {
       const float ksc = kv.kscales(cell)[size_t(cell) * nkv + kh];
       const float vsc = kv.vscales(cell)[size_t(cell) * nkv + kh];
       ko = __half2float(__nv_cvt_fp8_to_halfraw(static_cast<const uint8_t*>(kv.k)[at], __NV_E4M3)) * ksc;
@@ -2047,8 +2061,10 @@ __global__ void __launch_bounds__(256)
   if (tile_len <= 0) return;
 
   const int src_tile = tile_pos - src_base;
+  const bool is_nvfp4 = kv.nvfp4();
   const bool is_fp8 = kv.fp8();
-  const size_t row_bytes = size_t(nkv) * size_t(hd) * (is_fp8 ? 1u : 2u);
+  const bool is_scaled = kv.scaled();
+  const size_t row_bytes = size_t(kv_storage::row_bytes(nkv, hd, kv.format()));
   const size_t row_u4 = row_bytes >> 4;
   uint4* sh_k = sh_raw;
   uint4* sh_v = sh_k + size_t(chunk_pos) * row_u4;
@@ -2056,7 +2072,7 @@ __global__ void __launch_bounds__(256)
   float* sh_ks = sh_fwht + 2 * hd;
   float* sh_vs = sh_ks + 16 * nkv;
 
-  if (is_fp8) {
+  if (is_scaled) {
     const int n_sc = tile_len * nkv;
     const float* ks_src = kv.kscales(src_tile) + size_t(src_tile) * nkv;
     const float* vs_src = kv.vscales(src_tile) + size_t(src_tile) * nkv;
@@ -2082,14 +2098,27 @@ __global__ void __launch_bounds__(256)
     for (int dt = 0; dt < cur_p; ++dt) {
       const int pos = tile_pos + t0 + dt;
       for (int kh = 0; kh < nkv; ++kh) {
-        const size_t idx = (size_t(dt) * nkv + kh) * hd + d;
         float ko, vo;
-        if (is_fp8) {
+        if (is_nvfp4) {
+          const uint8_t* krow = reinterpret_cast<const uint8_t*>(sh_k) + size_t(dt) * row_bytes;
+          const uint8_t* vrow = reinterpret_cast<const uint8_t*>(sh_v) + size_t(dt) * row_bytes;
+          const size_t code_off = size_t(kh) * size_t(hd >> 1) + size_t(d >> 1);
+          const size_t bs_off = size_t(nkv) * size_t(hd >> 1) + size_t(kh) * size_t(hd >> 4) + size_t(d >> 4);
+          const uint8_t kb = krow[code_off], vb = vrow[code_off];
+          const uint8_t kc = (d & 1) ? uint8_t(kb >> 4) : uint8_t(kb & 0xFu);
+          const uint8_t vc = (d & 1) ? uint8_t(vb >> 4) : uint8_t(vb & 0xFu);
+          const float ksc = sh_ks[(t0 + dt) * nkv + kh];
+          const float vsc = sh_vs[(t0 + dt) * nkv + kh];
+          ko = __fmul_rn(__fmul_rn(e2m1_to_float(kc), e4m3_to_float(krow[bs_off])), ksc);
+          vo = __fmul_rn(__fmul_rn(e2m1_to_float(vc), e4m3_to_float(vrow[bs_off])), vsc);
+        } else if (is_fp8) {
+          const size_t idx = (size_t(dt) * nkv + kh) * hd + d;
           const float ksc = sh_ks[(t0 + dt) * nkv + kh];
           const float vsc = sh_vs[(t0 + dt) * nkv + kh];
           ko = __half2float(__nv_cvt_fp8_to_halfraw(reinterpret_cast<const uint8_t*>(sh_k)[idx], __NV_E4M3)) * ksc;
           vo = __half2float(__nv_cvt_fp8_to_halfraw(reinterpret_cast<const uint8_t*>(sh_v)[idx], __NV_E4M3)) * vsc;
         } else {
+          const size_t idx = (size_t(dt) * nkv + kh) * hd + d;
           ko = __half2float(reinterpret_cast<const kv16*>(sh_k)[idx]);
           vo = __half2float(reinterpret_cast<const kv16*>(sh_v)[idx]);
         }
@@ -6891,6 +6920,7 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel,
                    int rows, const DevParams* P, int pos_sel, bool is_swa, float* q_out, float* r_out, KvRef kv,
                    cudaStream_t st, int pos_add, int strata_base, const KvShortConv* kv_sc, bool warp_heads) {
+  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: relative attention does not support NVFP4 K/V caches");
   const int threads = std::max(32, ((std::max(hd, d_rel) + 31) / 32) * 32);
   const bool has_sc = kv_sc && kv_sc->k_w && kv_sc->v_w;
   if (warp_heads && threads == 128 && !has_sc) {  // option attn_prep_warp
@@ -6937,13 +6967,13 @@ void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int po
   const int count = pos_end - pos_begin;
   const int threads = std::max(32, ((hd + 31) / 32) * 32);
   const bool compact = kv.compact(hd);
-  const size_t row_bytes = size_t(nkv) * size_t(hd) * (kv.fp8() ? 1u : 2u);
+  const size_t row_bytes = size_t(kv_storage::row_bytes(nkv, hd, kv.format()));
   const bool aligned16 = (row_bytes % 16u) == 0u &&
                          (reinterpret_cast<uintptr_t>(kv.k) & 15u) == 0u &&
                          (reinterpret_cast<uintptr_t>(kv.v) & 15u) == 0u;
   const int src_begin = pos_begin - src_base;
   const int src_end = pos_end - src_base;
-  const bool no_split_cross = (!kv.fp8()) || (kv.scale_split <= 0) || (src_end <= kv.scale_split) ||
+  const bool no_split_cross = (!kv.scaled()) || (kv.scale_split <= 0) || (src_end <= kv.scale_split) ||
                               (src_begin >= kv.scale_split);
   const bool can_tile = (kv.ring == 0) && (hd == threads) && (hd <= 256) && (nkv <= 32) && aligned16 && no_split_cross;
   if (can_tile) {
@@ -6951,7 +6981,7 @@ void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int po
     while (chunk_pos > 1 && size_t(2) * size_t(chunk_pos) * row_bytes > 16384u) chunk_pos >>= 1;
     const size_t kv_stage = size_t(2) * size_t(chunk_pos) * row_bytes;
     const size_t fwht_b = size_t(2) * size_t(hd) * sizeof(float);
-    const size_t sc_b = kv.fp8() ? size_t(2) * 16u * size_t(nkv) * sizeof(float) : 0u;
+    const size_t sc_b = kv.scaled() ? size_t(2) * 16u * size_t(nkv) * sizeof(float) : 0u;
     const size_t smem = kv_stage + fwht_b + sc_b;
     if (smem <= 32768u) {
       const dim3 grid(ceil_div(count, 16));
@@ -6983,6 +7013,7 @@ void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bi
                    const float* gate, int ld_gate, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
                    int rows, const DevParams* P, float* out, int ld_out, float* partial, int splits, const Launch& L,
                    int pos_add, const RelWindow& win, bool q8) {
+  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: relative attention does not support NVFP4 K/V caches");
   if (q8 && (out || win.state || rows < 1))
     throw std::invalid_argument("rel_attention: Q8 output needs null out and no prefill window state");
   const float scale = 1.f / std::sqrt(float(hd));
@@ -7030,6 +7061,7 @@ RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what
     };
     if (!e.P || !whole_seq_rows(seqs, rows, r, same_cache))
       throw std::invalid_argument(std::string(what) + ": the table's entries are not whole sequences' rows");
+    if (e.kv.nvfp4()) throw std::logic_error("flyx-cuda: relative attention does not support NVFP4 K/V caches");
     const bool fp8 = e.kv.fp8(), copy = e.kv.kq != nullptr;
     const bool compact = copy && e.kv.compact(hd);
     if (k.any && fp8 != k.fp8) k.mixed_fp8 = true;

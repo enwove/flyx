@@ -2,8 +2,8 @@
 // What a round that verifies a tree of drafts costs (docs/design/tree-verification.md), by width and shape, against
 // plain decoding's round and a chain of given drafts, at a context:
 //
-//   tree_bench MODEL [--ctx-at P] [--widths 1,2,...] [--rounds N] [--backend-options O] [--kv 16|fp8] [--check T]
-//   tree_bench MODEL --drafted T [--drafter D] [--drafter-file F] [--backend-options O] [--kv 16|fp8]
+//   tree_bench MODEL [--ctx-at P] [--widths 1,2,...] [--rounds N] [--backend-options O] [--kv 16|fp8|nvfp4] [--check T]
+//   tree_bench MODEL --drafted T [--drafter D] [--drafter-file F] [--backend-options O] [--kv 16|fp8|nvfp4]
 //
 // Widths up to FLYX_MAX_WIDE_ROWS - 1 (63): trees of more than 16 rows on the backend's wide rows (backend option
 // wide=1, added where a width past 15 is asked and the options name none).  --kv: the K/V cache's format (the
@@ -182,10 +182,12 @@ int drafted_rounds(const std::string& model, EngineOptions o, int tokens) {
   std::printf("%5s %9s %9s %10s %8s %8s\n", "w", "accepted", "tok/round", "round", "tok/ms", "x plain");
   for (int w = 1; w <= W; ++w) {
     const double per = 1 + got[size_t(w)] / std::max(1, n_rounds);
-    size_t plan = e.widths().size();  // a round of w drafts of this drafter: its chain up to its depth, else a tree
+    // a round of w drafts of this drafter: its tree of w where it has one (the widest tree's rows branch once its
+    // chain, a round's own length, ends), else its chain of w
+    size_t plan = e.widths().size();
     for (size_t i : kinds)
       if (e.widths()[i] == w && e.round_drafters()[i] == e.round_drafters()[widest] &&
-          (plan == e.widths().size() || e.round_trees()[i] == (w > e.round_trunks()[widest])))
+          (plan == e.widths().size() || e.round_trees()[i]))
         plan = i;
     if (plan < e.widths().size())
       std::printf("%5d %9.3f %9.3f %10s %8.4f %8.3f\n", w, per - 1, per, e.round_name(plan).c_str(),
@@ -201,7 +203,7 @@ int drafted_rounds(const std::string& model, EngineOptions o, int tokens) {
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr, "usage: tree_bench MODEL [--ctx-at P] [--widths 1,2,...] [--rounds N] [--backend-options O] "
-                         "[--kv 16|fp8] [--check T]\n");
+                         "[--kv 16|fp8|nvfp4] [--check T]\n");
     return 2;
   }
   const std::string model = argv[1];
@@ -215,7 +217,15 @@ int main(int argc, char** argv) {
     else if (k == "--widths") widths = parse_list(v);
     else if (k == "--rounds") rounds = std::atoi(v.c_str());
     else if (k == "--backend-options") o.backend_options = v;
-    else if (k == "--kv") o.kv = v == "fp8" ? FLYX_KV_FP8 : FLYX_KV_16;
+    else if (k == "--kv") {
+      if (v == "fp8") o.kv = FLYX_KV_FP8;
+      else if (v == "nvfp4") o.kv = FLYX_KV_NVFP4;
+      else if (v == "16") o.kv = FLYX_KV_16;
+      else {
+        std::fprintf(stderr, "tree_bench: --kv 16, fp8 or nvfp4 (got %s)\n", v.c_str());
+        return 2;
+      }
+    }
     else if (k == "--check") check = std::atoi(v.c_str());
     else if (k == "--drafted") drafted = std::atoi(v.c_str());
     else if (k == "--drafter") drafter = v;

@@ -113,7 +113,7 @@ bool publish_reservation(const flyx_backend_api* api, const flyx::interfaces::Mo
   req.pass_rows = kPassRows;
   req.context = context;
   req.speculation = false;
-  req.kv_fp8 = fp8;
+  req.kv_format = fp8 ? flyx::kv_storage::KvFormat::fp8 : flyx::kv_storage::KvFormat::binary16;
   req.kv_draft = kv_draft;
   req.kv_geometry = std::move(geometry);
   flyx::interfaces::ResourceManifest manifest =
@@ -160,7 +160,7 @@ bool open_paged(const flyx_backend_api* api, const flyx::interfaces::Model& mode
   p->api = api;
   flyx_open_options opts{};
   opts.max_ctx = kCtx;
-  opts.kv_fp8 = fp8 ? 1 : 0;  // the target caches' format: the manifest asks the same (ManifestRequest::kv_fp8)
+  opts.kv_format = fp8 ? 1 : 0;  // the target caches' format: the manifest asks the same (ManifestRequest::kv_format)
   if (api->open(&model.desc(), &opts, &p->m) != 0 || !p->m) {
     *why = std::string("open: ") + api->last_error();
     return false;
@@ -177,7 +177,7 @@ bool open_paged(const flyx_backend_api* api, const flyx::interfaces::Model& mode
     mreq.rows = mreq.pass_rows = mreq.round_rows = 1;
     mreq.context = kCtx;
     mreq.speculation = (model.drafters() > 0);
-    mreq.kv_fp8 = fp8;
+    mreq.kv_format = fp8 ? flyx::kv_storage::KvFormat::fp8 : flyx::kv_storage::KvFormat::binary16;
     mreq.kv_draft = kv_draft;
     mreq.kv_geometry = geometry;
     flyx::interfaces::ResourceManifest man =
@@ -804,7 +804,7 @@ bool publish_decode_resident(const flyx_backend_api* api, const flyx::interfaces
   req.pass_rows = 1;
   req.context = context;
   req.speculation = false;
-  req.kv_fp8 = true;
+  req.kv_format = flyx::kv_storage::KvFormat::fp8;
   req.kv_draft = false;
   req.kv_geometry = std::move(geometry);
   flyx::interfaces::ResourceManifest manifest =
@@ -1161,7 +1161,7 @@ bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interf
   req.pass_rows = 1;
   req.context = context;
   req.speculation = false;
-  req.kv_fp8 = true;
+  req.kv_format = flyx::kv_storage::KvFormat::fp8;
   req.kv_draft = false;
   req.kv_geometry = std::move(geometry);
   flyx::interfaces::ResourceManifest manifest =

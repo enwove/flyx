@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
@@ -102,6 +103,14 @@ __device__ __forceinline__ float glu_act(int act, float v) {
 }
 // FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  A NaN stays one.
 __device__ __forceinline__ float relu2(float v) { return v < 0.f ? 0.f : __fmul_rn(v, v); }
+// A GLU's output from its gate g and up u, as swiglu_split computes it: situ_exact::situ(g, u, 0, 0) where `exact`
+// (moe_situ=exact) and the act is SiLU, else glu_act(act, g) u.  The NVFP4 gate|up GEMMs' fused epilogue
+// (gemm_fp4_glu, gemm_decode.cu and gemm_decode_nvfp4_tma.cu) takes this one expression on the same g and u, so its
+// rows have swiglu_split's bits.
+__device__ __forceinline__ float eval_glu_act(int act, bool exact, float g, float u) {
+  if (exact && act == FLYX_MOE_SWIGLU) return situ_exact::situ(g, u, 0.f, 0.f);
+  return glu_act(act, g) * u;
+}
 // A row value where rows are float32 or bf16 (a prefill pass's bf16 rows: residual, in-projection).
 __device__ __forceinline__ float in_value(const float* p) { return *p; }
 __device__ __forceinline__ float in_value(const bf16* p) { return __bfloat162float(*p); }
@@ -249,6 +258,71 @@ __device__ __forceinline__ float e4m3_to_float(uint8_t c) {
 #else
   return e4m3_to_float_sw(c);
 #endif
+}
+
+// Broadcast one finite E4M3 byte to packed binary16x2 (exact for all 254 finite codes).
+__device__ __forceinline__ __half2 e4m3_to_f16x2(uint8_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  const __half2_raw h2 =
+      __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(uint16_t(c) * 0x0101u), __NV_E4M3);
+  return __half2(h2);
+#else
+  const uint16_t raw = uint16_t(((c & 0x80u) << 8) | ((c & 0x7fu) << 7));
+  const __half h = __hmul(__ushort_as_half(raw), __ushort_as_half(0x5c00u));
+  return __half2half2(h);
+#endif
+}
+
+// Portable NVFP4 row and block scaling helpers (shared by W4A4 row quantizers and NVFP4 K/V caches).
+// A row's scale g = kNvfp4RowRange / max|x| from its largest magnitude amax (1 for a row of zeros);
+// the row factor stored is nvfp4_row_inv(g) = 1 / g.
+__device__ __forceinline__ float nvfp4_row_scale(float amax) {
+  return amax > 0.f ? __fdiv_rn(kNvfp4RowRange, amax) : 1.f;
+}
+__device__ __forceinline__ float nvfp4_row_inv(float gs) { return __fdiv_rn(1.f, gs); }
+struct Nvfp4Block {
+  uint8_t sc;
+  float sv, fac;
+};
+__device__ __forceinline__ Nvfp4Block nvfp4_block(float bmax, float gs) {
+  const uint8_t sc = nvfp4_block_scale(bmax, gs);
+  const float sv = e4m3_to_float(sc);
+  return {sc, sv, sv > 0.f ? __fdiv_rn(gs, sv) : 0.f};
+}
+
+// One E2M1 4-bit code -> float32 (exact; low 3 bits select {0, .5, 1, 1.5, 2, 3, 4, 6}, bit 3 sign).
+__device__ __forceinline__ float e2m1_to_float(uint8_t c) {
+  constexpr uint32_t kHi0 = 0x3E3C3800u, kHi1 = 0x46444240u;
+  const uint32_t hi = __byte_perm(kHi0, kHi1, uint32_t(c & 7u)) & 0xFFu;
+  const uint16_t raw = uint16_t((hi << 8) | ((uint32_t(c) & 8u) << 12));
+  return __half2float(__ushort_as_half(raw));
+}
+
+// Eight E2M1 codes (nibble i = value i, low nibble first) -> four packed binary16x2 words (exact, branchless).
+// High bytes for magnitudes 0..7 are 00 38 3C 3E 40 42 44 46; low bytes are all zero; bit 3 moves to bit 7 of each high byte.
+__device__ __forceinline__ void e2m1x8_to_f16x8(uint32_t w, uint32_t out[4]) {
+  constexpr uint32_t kHi0 = 0x3E3C3800u, kHi1 = 0x46444240u;
+  const uint32_t m = w & 0x77777777u;  // 3-bit selectors (bit 3 of a prmt selector would sign-extend)
+  const uint32_t E = (w << 4) & 0x80808080u;  // byte b bit 7: sign of value 2b
+  const uint32_t O = w & 0x80808080u;         // byte b bit 7: sign of value 2b + 1
+  const uint32_t hb0 = __byte_perm(kHi0, kHi1, m & 0xFFFFu) | __byte_perm(E, O, 0x5140u);
+  const uint32_t hb1 = __byte_perm(kHi0, kHi1, m >> 16) | __byte_perm(E, O, 0x7362u);
+  out[0] = __byte_perm(0u, hb0, 0x5040u);
+  out[1] = __byte_perm(0u, hb0, 0x7060u);
+  out[2] = __byte_perm(0u, hb1, 0x5040u);
+  out[3] = __byte_perm(0u, hb1, 0x7060u);
+}
+
+// Eight E2M1 codes (nibble i = value i) -> eight floats (exact through binary16).
+__device__ __forceinline__ void e2m1x8_to_float(uint32_t w, float* f) {
+  uint32_t h[4];
+  e2m1x8_to_f16x8(w, h);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 p = __half22float2(*reinterpret_cast<const __half2*>(&h[i]));
+    f[2 * i] = p.x;
+    f[2 * i + 1] = p.y;
+  }
 }
 
 // The rows of a round with inputs in 8 bits as k_stage_q8_round leaves them: row r's K integers at r K, in

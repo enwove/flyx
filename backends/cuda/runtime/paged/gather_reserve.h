@@ -20,7 +20,7 @@ namespace flyx::cuda::paged {
 // The rows one eligible separate layer asks a sequence to reserve.  `eligible` is the caller's structural verdict
 // (separate gate/up, not biased, paged groups and tables present, the shape paged_separate_gather_shape_refusal
 // admits); `fits_r1` / `fits_multi` say the layer's copies for 1 / for the multi candidate fit the scratch the
-// sequences size from mapped_experts().gather_bytes.  `measured` is the probe's per-class verdict (rates present),
+// sequences size from paged_gather_bytes.  `measured` is the probe's per-class verdict (rates present),
 // as distinct from a class no probe layer could time yet.
 inline int separate_gather_reserve_rows(bool eligible, bool measured, bool r1_save, bool multi_save, int multi_rows,
                                         bool fits_r1, bool fits_multi, int planned_rows) {

@@ -139,10 +139,10 @@ class KvCache {
   // The rows_cap the unbound sizing assumes for a ring (the backend session's default before plan lowering).  A bound
   // request ignores it: the session's own rows_cap and wide_rows size the ring.
   int64_t ring_session_rows_cap = op_sizing::kDefaultRingSessionRowsCap;
-  // True when this attention block honors ManifestRequest::kv_fp8 (e.g., all FLYX_BLOCK_REL_ATTN visits,
-  // both global and sliding-window: backends/cuda/loader/bind.cpp:132,3727,3743). Set false for caches whose
-  // kernel requires binary16 (FLYX_BLOCK_ATTN sliding-window layers at bind.cpp:574,1992 and drafter caches).
-  bool allow_fp8 = true;
+  // True when this attention block honors ManifestRequest::kv_format (e.g., all FLYX_BLOCK_REL_ATTN visits,
+  // both global and sliding-window: backends/cuda/loader/bind.cpp). Set false for caches whose
+  // kernel requires binary16 (FLYX_BLOCK_ATTN sliding-window layers and drafter caches).
+  bool allow_scaled = true;
   bool is_draft_2bit = false;  // true: KV indexer state (e.g. 2-bit strata draft kv_draft); false: exact K/V (kv_exact)
   // True when this KV indexer can be reconstructed on demand from kv_exact (e.g. Strata 2-bit FWHT+quant), so it may
   // stay completely unallocated (0 bytes VRAM/Host) while Exact mode is active; false for hidden-projected indexers
@@ -171,11 +171,13 @@ class KvCache {
     return request_context_cap(req);
   }
 
-  bool uses_fp8(const ManifestRequest& req) const { return !is_draft_2bit && allow_fp8 && req.kv_fp8; }
+  kv_storage::KvFormat format(const ManifestRequest& req) const {
+    return (!is_draft_2bit && allow_scaled) ? req.kv_format : kv_storage::KvFormat::binary16;
+  }
 
   uint64_t row_bytes(const ManifestRequest& req) const {
     if (is_draft_2bit) return op_sizing::kv_draft_2bit_row_bytes(n_kv, head_dim);
-    return op_sizing::kv_exact_row_bytes(n_kv, head_dim, uses_fp8(req));
+    return op_sizing::kv_exact_row_bytes(n_kv, head_dim, format(req));
   }
 
   int64_t ring_slots(const ManifestRequest& req) const {
@@ -488,14 +490,6 @@ struct PortDecl {
   ObjectScope scope = ObjectScope::pass;
 };
 
-// A directed data-flow edge referencing a producer module's output port (producer owns the data; readers reference it).
-struct PortEdge {
-  int producer_node = -1;
-  std::string producer_port;
-  int consumer_node = -1;
-  std::string consumer_port;
-};
-
 // ---- scratch sizing hooks per leaf ----------------------------------------------------------
 
 using ScratchSizingFn = std::function<std::vector<WorkspaceOp>(int rows, bool prefill)>;
@@ -600,7 +594,7 @@ struct SessionBinding {
   uint64_t session_id = 0;  // 0: primary/default session; >0: distinct session key for multi-session KV
   int64_t pos_begin = 0;    // tokens already resident/valid in session KV before this step
   int64_t context_cap = 0;  // allocated max_ctx of this session
-  bool kv_fp8 = true;
+  kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
   bool kv_draft = false;    // 2-bit strata draft KV active
   bool speculation = false;
   int expert_group_size = 8;
@@ -632,7 +626,7 @@ struct BoundModelTree {
     req.session_id = session.session_id;
     req.round_rows = is_decode_round ? std::max(rows, 1) : 1;
     req.speculation = session.speculation;
-    req.kv_fp8 = session.kv_fp8;
+    req.kv_format = session.kv_format;
     req.kv_draft = session.kv_draft;
     req.expert_group = session.expert_group_size > 0 ? session.expert_group_size : 8;
     req.kv_geometry = session.kv_geometry;

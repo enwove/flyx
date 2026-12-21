@@ -165,6 +165,7 @@ struct KernelOptions {
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's GLU, act(gate) up, in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
+                              // or its NVFP4 one of 1..16 rows (gemm_fp4_glu_takes): the same bits
   int moe_tc = -1;            // measurement: bf16 experts' prefill GEMMs on this of kMoeBf16PassConfigs (kTcConfigs
                               // numbers; -1: moe_bf16_pass's default, the GPU table's: gemm_tuning_moe_bf16_k64)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
@@ -178,8 +179,8 @@ struct KernelOptions {
   bool head_fp8 = false;      // the target's output head in FP8 (e4m3 per row; gemm_fp8_skinny)
   bool rows_mma = true;       // decode and verification attention on tensor cores, binary16 caches (attention_rows_mma)
   int rows_mma_from = 8192;   // ... for rows of this many keys or more (by the row's own position; fewer: float32)
-  int rows_mma_parts = 0;     // ... q and p as this many binary16 parts (1 to 3; 0: one where llama.cpp rounds them
-                              // to one binary16 itself, three elsewhere)
+  int rows_mma_parts = 0;     // ... q and p as this many binary16 parts (1 to 3; 0: kernel default -- 1 for dense
+                              // attention_rows_mma at every head dim, 3 for QSA qsa_decode_tc_parts)
   bool rows_mma_q8 = false;   // ... over FP8 caches, q as e4m3 and the scores on FP8 tensor cores
   bool fp8_mma = false;       // FP8 tensor cores summing in float32 (sm_90 and later; not sm_89): set at load
   int act_group = 32;         // measurement: the staging kernels' 8-bit scale covers this many values (64, 128, 256:
@@ -311,6 +312,8 @@ struct KernelOptions {
                                 // (moe_down_pairs16): auto resolves to on for NVFP4 expert files and off for GGML-type
                                 // MoE files (numerics.md, moe_pairs_f16)
   // Prompt-pass fusion and launch options, each the same bits as without it, on by default:
+  bool norm_a4 = true;             // a block's input norm whose rows only W4A4 GEMMs read written in NVFP4 where they
+                                   // read it (rmsnorm_nvfp4), not as float32 rows each GEMM rounds again
   bool prefill_proj_fuse = true;   // Inkling-2 prefill: LoopCtrl's normed concat and the MoE router's input written
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
   bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
@@ -351,6 +354,7 @@ constexpr size_t kPlanesStaged = ~size_t(0);
 // The backend owns it: each session one for its rounds, the model one for
 // prefill passes; the kernels of one stream use it in turn.
 constexpr int kQ8Tiles = 4096;  // tiles of a prefill GEMM in 8 bits whose runs of K can go side by side
+constexpr size_t kRoundCounts = 4608;  // the zero-between-launches counters every scratch holds (Scratch::round_count)
 struct Scratch {
   // The 1..16-row GEMMs' three planes, from `planes`: up to planes_rows rows of up to planes_k values each,
   // plane_gap(K) apart (a session's round set: lay_out), or planes_gap apart where it is set (the other scratches,
@@ -393,6 +397,12 @@ struct Scratch {
   size_t round_parts_cap = 0;
   int* round_count = nullptr;
   size_t round_count_cap = 0;
+  // The split schedule of the 1..16-row NVFP4 TMA GEMM (gemm_fp4_tma, Fp4Config::split): its tiles' chunk sums
+  // (fp4_parts_cap floats, gemm_fp4_tma_split_floats), with round_count as the tiles' counters.  Apart from every
+  // staging area (no union aliases it), and only where ScratchRoom::fp4_parts asks (a round set whose GPU's table
+  // names a split configuration: gemm_tuning_nvfp4_split_floats); none on a side stream (side_scratch).
+  float* fp4_parts = nullptr;
+  size_t fp4_parts_cap = 0;
   // The same for a launch on a launch's side stream (side_scratch; kSideColumns a launch): two split launches at once
   // take sums and counters of their own.
   float* side_parts = nullptr;
@@ -425,6 +435,18 @@ struct Scratch {
   float* w_stage_scale = nullptr;
   size_t w_stage_q8_cap = 0;
   size_t w_stage_scale_cap = 0;
+  // Target-only scratch bounds for prefill dispatch predicates (Gate 4: a drafter's wider k_max or glu inflates
+  // physical scratch without altering which kernels target blocks pick).  ~size_t(0): unrestricted.
+  size_t pass_abuf_cap = ~size_t(0);
+  size_t pass_reg_b_bytes = ~size_t(0);
+  size_t pass_f32_tail_bytes = ~size_t(0);
+  size_t dispatch_abuf_cap() const { return std::min(abuf_cap, pass_abuf_cap); }
+  size_t dispatch_reg_b_bytes(uintptr_t lo, uintptr_t hi) const {
+    return hi > lo ? std::min(size_t(hi - lo), pass_reg_b_bytes) : 0;
+  }
+  size_t dispatch_f32_tail_bytes(uintptr_t lo, uintptr_t hi) const {
+    return hi > lo ? std::min(size_t(hi - lo), pass_f32_tail_bytes) : 0;
+  }
 };
 // Scratch for passes of up to `rows` rows whose GEMMs have K <= k_max: its
 // bytes, and its buffers carved from `bytes` of memory at a 256-byte boundary
@@ -442,6 +464,8 @@ struct ScratchRoom {
   // The rows a wide round's launch of the split kernel takes at once (kRoundWideRows at most; 0: none past 16): the
   // partial sums of that many rows (Scratch::round_parts_cap).
   int wide_rows = 0;
+  // The floats of the NVFP4 TMA GEMM's split schedule (Scratch::fp4_parts; 0: none, every such GEMM whole tiles).
+  size_t fp4_parts = 0;
 };
 size_t scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false, bool need_glu = true,
                      bool need_q4 = true, size_t planes_at = kPlanesStaged, const ScratchRoom& room = {});
@@ -449,7 +473,7 @@ Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_part
                       bool need_glu = true, bool need_q4 = true, size_t planes_at = kPlanesStaged,
                       const ScratchRoom& room = {});
 Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
-                   size_t planes_at = kPlanesStaged);
+                   size_t planes_at = kPlanesStaged, const ScratchRoom& room = {});
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
 // act(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives with that act.
 struct RoundGlu {
@@ -484,6 +508,12 @@ struct Launch {
   // bits and a pass of 16 rows or fewer takes the rounds' kernels however many pairs (moe.cu's moe_mma_rows,
   // numerics class K).
   int pass_rows = 0;
+  // A prompt pass's rows a fused norm left in the scratch in NVFP4 alone (rmsnorm_nvfp4 into q4, q4_scale and q4_inv;
+  // nothing in af32): their K, 0 none.  The W4A4 GEMMs on staged rows (gemm_tc_staged, gemm_glu_staged,
+  // gemm_staged_bf16) read those planes as they are instead of rounding af32; a launch that carries them to any other
+  // reader of the staged rows (another K, weights that take no NVFP4 inputs here) aborts: it would read rows nobody
+  // wrote.
+  int a4_k = 0;
   // A gate|up GEMM's epilogue activation (gemm_glu_staged), as swiglu's.  The last member: a braced Launch names the
   // ones before it by place.
   int glu_act = FLYX_MOE_SWIGLU;
@@ -495,6 +525,10 @@ const KernelOptions& opts(const Launch& L);
 Scratch glu_inputs(const Scratch& s);
 // The scratch of a launch on the side stream: the same rows, the split kernel's sums and counters of its own.
 Scratch side_scratch(const Scratch& s);
+// The scratch whose three planes (Scratch::plane) are `rows` rows of K values from `planes`, one plane after the other
+// (3 rows K bf16 values): a down GEMM's input where gemm_fp4_glu left its high parts (an MLP's gate|up rows, free
+// past it); the rest of s's buffers as they are.
+Scratch planes_scratch(const Scratch& s, bf16* planes, int rows, int K);
 // The scratch whose 8-bit rows are input `input` of a group's (gemm_blocks_round_group: `rows` rows of K values an
 // input, one input after the other): what a launch of one run on those rows takes.
 Scratch group_input(const Scratch& s, int input, int rows, int K);
@@ -573,6 +607,11 @@ const char* gemm_tuning_name(int tuning);
 // Bytes into a session's round set's scratch where an NVFP4 stack's 1..16-row GEMMs' planes start on this table's
 // GPU (its nvfp4_planes_kib; 0 without a table or where it says none): those GEMMs read the high plane alone.
 size_t gemm_tuning_nvfp4_planes_at(int tuning);
+// The floats of the NVFP4 TMA GEMM's split schedule a session's round set holds on this table's GPU
+// (ScratchRoom::fp4_parts): the most any of its shape rules naming a split configuration takes at once
+// (gemm_fp4_tma_split_floats of its N, bn, chunks and rows), its own and those of the tables it inherits; 0 without a
+// table or where none names one (every such GEMM whole tiles, the same bits).
+size_t gemm_tuning_nvfp4_split_floats(int tuning);
 // Whether tuning table `tuning` has its kernels compiled for compute capability `cc` (always true with FLYX_TUNE_CANDIDATES).
 bool gemm_tuning_compiled_for(int tuning, int cc);
 // Whether kernels launch as programmatic dependents on the GPU of this table unless the options say.
@@ -676,6 +715,22 @@ void gemm_fp4(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const
               int ldy, int rows, bool accumulate, const Launch& L);
 void gemm_fp4_skinny_cfg(int cfg, const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N,
                          int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
+// An MLP's NVFP4 gate|up GEMM on 1..16 rows with its GLU in the epilogue: W [2 I, K] (Q, S, RS; rows 0..I-1 the
+// gates, I..2 I-1 the ups) times the rows (x as gemm_fp4 reads it, or null: the launch's split scratch, as
+// gemm_fp4_presplit reads it), and out [rows][I] (bf16, a row every I values) = act(g) u for each gate g and up u
+// with the high part swiglu_split leaves for the down GEMM (eval_glu_act, rounded to bf16 once): no float32 gate|up
+// rows, no kernel of its own.  g and u are the bits gemm_fp4 gives them (configuration cfg, which gemm_fp4_glu picks
+// as gemm_fp4 does for 2 I outputs: the same K partition, kernel and bits for every row count), so out is
+// swiglu_split's high plane on gemm_fp4's 2 I columns bit for bit.  Only where gemm_fp4_glu_takes says so (aborts
+// elsewhere).  out must not overlap the rows or the scratch planes.
+void gemm_fp4_glu_cfg(int cfg, const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int I,
+                      int K, bf16* out, int rows, int act, bool exact, const Launch& L);
+void gemm_fp4_glu(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
+                  int rows, int act, bool exact, const Launch& L);
+// Whether gemm_fp4_glu takes the call: option round_glu (KernelOptions), 1..16 rows, I % 8 == 0, K % 64 == 0, out on
+// 16 bytes, a scratch; x (null: presplit) where gemm_fp4 runs its 1..16-row kernels on it (an even row stride, 8-byte
+// aligned).  False: gemm_fp4 or gemm_fp4_presplit, swiglu_split, the same bits in more launches.
+bool gemm_fp4_glu_takes(const float* x, int ldx, const bf16* out, int I, int K, int rows, const Launch& L);
 // A round's NVFP4 GEMM of any number of rows, every row's bits those of the 1..16-row kernels (the shape's K
 // partition): 17..64 rows (staged in the scratch's prefill rows) decode each span of weights once for up to four
 // tiles of 16 rows (k_gemm_skinny_fp4_mt);
@@ -689,20 +744,42 @@ void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, c
 // (tile, warps, unroll) only the speed.  bn != 0: the wide-tile TMA kernel
 // (gemm_fp4_tma: bn weight rows a block, cw consumer warps, stages, split) where
 // the GPU and the call allow it, else k_gemm_skinny_fp4 with (nt, warps, unroll):
-// the same bits.
+// the same bits.  wa != 0 (nt even): 1..8 rows on k_gemm_skinny_fp4_wa, the
+// weights the MMA's A operand, where gemm_fp4_wa_takes says, else
+// k_gemm_skinny_fp4 with (nt, warps, unroll): the same bits.
 struct Fp4Config {
-  int span, chunks, nt, warps, unroll, bn, cw, stages, split;
+  int span, chunks, nt, warps, unroll, bn, cw, stages, split, wa;
 };
 extern const Fp4Config kFp4Configs[];
 extern const int kFp4ConfigCount;
+// Whether gemm_fp4_skinny_cfg runs configuration cfg on its weights-as-A kernel for `rows` (Fp4Config::wa, 1..8 rows,
+// on code compiled for sm_120 that holds it) rather than on its plain kernel: the same bits either way.
+bool gemm_fp4_wa_takes(int cfg, int rows);
 // Whether the current device runs gemm_fp4_tma's kernels (CC 12.0, sm_120a; false in builds without sm_120).
 bool gemm_fp4_tma_supported();
+// The floats gemm_fp4_tma's split schedule keeps for N columns of configuration c at `rows` rows (Scratch::fp4_parts):
+// every chunk of every tile of c.bn weight rows, each consumer warp's accumulators as its lanes hold them (a tile
+// c.bn x 8 rows of each tile of 8 rows the kernel takes: one for 1..8 rows, two for 9..16), so c.chunks x tiles x
+// c.bn x 8 or 16; 0 where it keeps none (no TMA tile, whole tiles, rows outside 1..16, or more tiles x consumer warps
+// than the scratch's counters).  gen_gemm_tables.py's nvfp4_split_floats is the same rule (gen_gemm_tables_test).
+constexpr size_t gemm_fp4_tma_split_floats(int N, int rows, const Fp4Config& c) {
+  if (!c.bn || !c.split || N < 1 || rows < 1 || rows > 16) return 0;
+  const size_t tiles = (size_t(N) + size_t(c.bn) - 1) / size_t(c.bn);
+  return tiles * size_t(c.cw) <= kRoundCounts ? size_t(c.chunks) * tiles * size_t(c.bn) * (rows > 8 ? 16 : 8) : 0;
+}
 // 1..16 rows of NVFP4 weights on the wide-tile TMA kernel of configuration c (c.bn != 0, c.span 128; K % 256 == 0;
 // xh: the rows' bf16 high parts [rows][K], xh, Q and S 16-byte aligned): the bits k_gemm_skinny_fp4 gives with c's span
-// and chunks.  c.split: blocks share tiles' chunks through the launch's round_parts and round_count where they hold
-// the call, else each block whole tiles (the same bits).  False, launching nothing, where it cannot run.
+// and chunks.  c.split: persistent blocks share the tiles' chunks evenly through the launch's fp4_parts and
+// round_count where they hold the call (gemm_fp4_tma_split_floats), else each block whole tiles (the same bits).
+// False, launching nothing, where it cannot run.
 bool gemm_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
                   int ldy, int rows, bool accumulate, const Fp4Config& c, const Launch& L);
+// gemm_fp4_tma's kernel with gemm_fp4_glu's epilogue (W [2 I, K], out [rows][I]): each block's tile BN / 2 gates and
+// the BN / 2 ups I rows on, a consumer warp's MMA tile 8 of each (A rows g and g + 8: gate j and up j), so a lane
+// holds g and u of its outputs; whole tiles a block (the split schedule's bits).  The same conditions as gemm_fp4_tma
+// (and an even cw); false, launching nothing, where it cannot run (gemm_fp4_glu then runs the plain kernel's GLU).
+bool gemm_fp4_tma_glu(const bf16* xh, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
+                      int rows, int act, bool exact, const Fp4Config& c, const Launch& L);
 // FP8 weights for the output head (opt-in, KernelOptions::head_fp8): Q [N, K]
 // e4m3 codes, RS [N] = max|W[n]| / 448 (quantize_fp8_rows rounds to nearest).
 void quantize_fp8_rows(const bf16* W, int N, int K, uint8_t* Q, float* RS, cudaStream_t st);
@@ -714,10 +791,13 @@ void gemm_fp8_skinny(const float* x, int ldx, const uint8_t* W, const float* RS,
 // A [rows, K] weight of a GGML block type (flyx_dtype), K / values blocks a
 // row: per block its payload (the file's block without the binary16 scales
 // that lead or trail it, so its fields are aligned) and those scales as bits
-// in a plane of their own.  blocks_pack lays the file's blocks out that way.
+// in a plane of their own; Q4_K's and Q5_K's fields are aligned in the file's
+// block, which is their payload, its scales in it and no plane beside it.
+// blocks_pack lays the file's blocks out that way.
 struct BlockMat {
   const uint8_t* data = nullptr;    // [rows * K / values] payloads
-  const uint16_t* scales = nullptr; // their binary16 scales (null on MXFP4 experts with MXFP8 inputs alone: e8)
+  const uint16_t* scales = nullptr; // their binary16 scales (null where the payloads have them, blocks_layout's scales
+                                    // 0, and on MXFP4 experts with MXFP8 inputs alone: e8)
   int dtype = 0;
   int rows = 0;
   bool q8 = false;                  // every pass takes its inputs in 8 bits (FLYX_ACT_Q8)
@@ -928,8 +1008,8 @@ void dots_blocks(const BlockMat& W, int K, const int* idx, const int* count, flo
                  const float* x, int ldx, int rows, cudaStream_t st, const Launch* L = nullptr);
 
 // Draft tokens from a two-stage head (draft_head.cu): a 1-bit copy of the
-// head W [N][K] (K % 128 == 0, K <= 4096) gives rough scores of every token, the
-// kDraftCands best of a row are scored exactly against the bf16 rows of W,
+// head W [N][K] (K % 128 == 0, any width: the exact scores read a candidate's bf16 row 4096 values a pass) gives
+// rough scores of every token, the kDraftCands best of a row are scored exactly against the bf16 rows of W,
 // and their top k (high to low, the lowest index on ties) come out as idx
 // [rows][k] and val [rows][k] (val may be null).  rough: scratch of rows x
 // max(N, kDraftPickFloats) floats.  For drafts only: the target verifies every one.
@@ -1072,7 +1152,8 @@ struct PageGatherCtx {
   uint8_t* bounce_kv_dev = nullptr;
   float* bounce_scale_host = nullptr;
   float* bounce_scale_dev = nullptr;
-  int nkv = 0, hd = 0, elem = 1;     // elem: 1 (FP8 e4m3) or 2 (binary16)
+  int nkv = 0, hd = 0;
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;
   int max_misses = 0;
   int cap = 0;
   int device_positions = 0;          // k_page/v_page/ks_page/vs_page start at position device_positions
@@ -1084,7 +1165,7 @@ struct PageDrainLayer {
   const uint8_t *k = nullptr, *v = nullptr;
   const float *ks = nullptr, *vs = nullptr;
   uint8_t *drain_k = nullptr, *drain_v = nullptr;  // device pointer to [kRing][max_rows][row_bytes]
-  float *drain_ks = nullptr, *drain_vs = nullptr;  // device pointer to [kRing][max_rows][nkv] (FP8 only)
+  float *drain_ks = nullptr, *drain_vs = nullptr;  // device pointer to [kRing][max_rows][nkv] (FP8/NVFP4 scaled caches)
   uint8_t *drain_k_host = nullptr, *drain_v_host = nullptr;
   float *drain_ks_host = nullptr, *drain_vs_host = nullptr;
   size_t row_bytes = 0;
@@ -1114,7 +1195,8 @@ struct KvRef {
   int grid = 0;
   // Pairs of positions in host memory strata attention re-read lately, kept on the device (null:
   // none): per KV head 2^hot_bits slots, a pair q in slot hot_slot(q); a slot's tag the pair it holds (-1: none), its
-  // bytes [K, V][2 positions][hd] (FP8 caches only), hot_claim the winning pair * rows + row (kHotFree: none).
+  // bytes [K, V][2 positions][row_bytes(1, hd, fmt)] (FP8/NVFP4 scaled caches and pageable layers), hot_claim the
+  // winning pair * rows + row (kHotFree: none).
   // host_from: the first position in host memory.
   int32_t* hot_tag = nullptr;
   int32_t* hot_claim = nullptr;
@@ -1144,7 +1226,18 @@ struct KvRef {
   // A pass's writes go to host memory too (K/V past the device part, a copy in host memory): the writer fences them
   // (host_writes_done) before it ends.
   bool host_writes = false;
-  __host__ __device__ bool fp8() const { return ks != nullptr; }
+  // Data-plane format when ks != nullptr: fp8 (default for legacy {k, v, ks, vs} initializers) or nvfp4.
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;
+  __host__ __device__ bool scaled() const { return ks != nullptr; }
+  __host__ __device__ bool nvfp4() const { return fmt == kv_storage::KvFormat::nvfp4; }
+  __host__ __device__ bool fp8() const { return ks != nullptr && fmt != kv_storage::KvFormat::nvfp4; }
+  __host__ __device__ kv_storage::KvFormat format() const {
+    return nvfp4() ? kv_storage::KvFormat::nvfp4
+                   : (ks != nullptr ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16);
+  }
+  __host__ __device__ static int nvfp4_row(int nkv, int hd) {
+    return int(kv_storage::row_bytes(nkv, hd, kv_storage::KvFormat::nvfp4));
+  }
   // Whether the low-bit copy has the compact layout (the strata kernels' Compact): head dim 256 at three bits in 24
   // words a position, the codes of dimensions 240 to 255 in the words' spare bits 15 and 31 (pack_strata_words).
   __host__ __device__ bool compact(int hd) const { return hd == 256 && bits == 3 && words == 24; }
@@ -1346,8 +1439,8 @@ int round_splits(int hd, int nkv);
 bool attention_head_dim(int hd);
 // The head dims an attention block (FLYX_BLOCK_ATTN) may have: attention_head_dim's, and 512 (Gemma 4's global
 // layers) on binary16 caches, which no float32 grouped kernel takes: a prefill pass on the tensor-core kernel
-// (attention_flash; no sliding window), a round's rows on attention_rows_mma from attention_rows_mma_from's keys and
-// on the per-head kernel below them.
+// (attention_flash; a sliding window too, on a cache that keeps no first positions for good), a round's rows on
+// attention_rows_mma from attention_rows_mma_from's keys and on the per-head kernel below them.
 bool attention_block_head_dim(int hd);
 // The keys from which attention_split runs a row on the tensor-core rows kernel (attention_rows_mma, where the options
 // turn it on; sliding-window layers at head dim <= 256 switch at min(rows_mma_from, 512) active keys per row), by the
@@ -1358,6 +1451,8 @@ bool attention_block_head_dim(int hd);
 int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an FP8 cache of this shape.
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
+// Whether decode, verification and prefill can read an NVFP4 cache of this shape.
+bool kv_nvfp4_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 
 // YaRN rotary frequency scaling (ABI 76): active when factor > 1.0 (default: inactive / plain RoPE).
 struct RopeYaRN {
@@ -1736,8 +1831,8 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
                const float* sinks = nullptr, FlashForms forms = {}, bool q8 = false);
 // Whether attention() gives a pass's causal rows to the tensor-core prefill kernels: more rows than a round
 // has (no Launch::round_rows), unless the options ask for the float32 kernel, of a shape attention_flash takes
-// (attention_head_dim's head dims on binary16 or FP8 caches, a sliding window on binary16 ones that keep no first
-// positions for good; 512 on binary16 caches with no window).  Those kernels write the out projection's input where
+// (attention_head_dim's head dims on binary16 or FP8 caches, 512 on binary16 ones; a sliding window, at every head
+// dim, on binary16 caches that keep no first positions for good).  Those kernels write the out projection's input where
 // split_out puts it (out null); a pass of more than 16 rows at head dim 512 that they do not take attention() runs 16
 // rows at a time, into float32 rows alone (out given).
 bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const Launch& L);
@@ -1803,7 +1898,8 @@ struct FlashWindow {
   // A sliding window (attention()'s window, binary16 caches): a query at p attends to keys (p - sliding, p], held in
   // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more).  Grouped binary16 prefill
   // (k_flash_gqa EXT) takes sliding windows and rings without sinks at head dims 128 and 256 when nh % (4 * nkv) == 0;
-  // heads of 64 take k_flash_prefill_pipe; sinks and all other shapes take k_flash_prefill's EXT instance.
+  // heads of 64 take k_flash_prefill_pipe; sinks and all other shapes take k_flash_prefill's EXT instance (two query
+  // heads of a KV head a block where it packs them: the same bits).
   int sliding = 0, ring = 0;
 };
 // forms: FlashForms, on binary16 caches and heads of 64 alone (attention_takes_forms).
@@ -1814,6 +1910,13 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
 bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                              const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                              int pos_add = 0, const FlashWindow& win = FlashWindow{}, bool partial_history = false);
+// The per-head prefill kernel (k_flash_prefill) whatever grouped kernel attention_flash would take the shape to, with
+// `heads` query heads of a KV head a block: 1, or 2 (GQA packing: the tiles read once for both) where G >= 2 and the
+// device has the packed block's shared memory (bit tests and cuda_bench flash_pack).  False (nothing launched): a shape
+// or a packing it does not take (head dims 32 to 256, 64 on FP8 caches alone; no sliding window or ring on FP8 caches).
+bool attention_flash_prefill_cfg(int heads, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
+                                 const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
+                                 const Launch& L, int pos_add = 0, const FlashWindow& win = FlashWindow{});
 // Strata attention for a round's causal rows at P->position + r: the low-bit copy's attention for
 // every position, each row's StrataScratch::how pairs most attended to replaced by the cache's own values (kv.k / kv.v,
 // FP8 or binary16, in device or host memory).  The shapes strata_supported names; `partial` as attention_split's.
@@ -1873,10 +1976,12 @@ void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float 
               const float* scale, int rows, int n, cudaStream_t st);
 // x = (x + rmsnorm(y) (post_offset + post_w)) * scale (scale null: 1; on the device), then stages
 // rmsnorm(x) (next_offset + next_w) for the next GEMM (as rmsnorm_split does; also non-null: float32 normed rows
-// beside the staged ones).  Bit-identical to norm_add followed by rmsnorm_split for every row count.
+// beside the staged ones; hi_only: for 1..16-row NVFP4 GEMMs that read plane 0 alone, omit planes 1 and 2).
+// Bit-identical to norm_add followed by rmsnorm_split for every row count.
 void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const float* post_w, float post_offset,
                             float post_eps, const float* scale, const float* next_w, float next_offset,
-                            float next_eps, int rows, int n, const Launch& L, bool q8 = false, float* also = nullptr);
+                            float next_eps, int rows, int n, const Launch& L, bool q8 = false, float* also = nullptr,
+                            bool hi_only = false);
 // x *= s, n values of each of `rows` rows, each the float32 product (none at s = 1): an embedding's scale; on a Launch,
 // launched after the kernel before it (launch_dependent), an adapter's (lora_down's) on its GEMM's product.
 void scale_rows(float* x, int ld, int n, float s, int rows, cudaStream_t st);
@@ -2153,17 +2258,18 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 void grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
                   int group, float* y, int ldy, int rows, bool accumulate, cudaStream_t st);
 // Fused producer form of non-accumulating grouped_conv writing straight into L's split/q8 GEMM staging buffer
-// (q8 requires H % 32 == 0), bit-identical to grouped_conv(accumulate=false) followed by staging.
+// (q8 requires H % 32 == 0; hi_only omits planes 1 and 2 for 1..16-row NVFP4 consumers), bit-identical to
+// grouped_conv(accumulate=false) followed by staging.
 void grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
-                        int group, int rows, const Launch& L, bool q8 = false);
+                        int group, int rows, const Launch& L, bool q8 = false, bool hi_only = false);
 // Fused accumulating grouped_conv (y += conv(x) for all `rows` rows) + downstream RMSNorm over rows
 // [norm_from, norm_from + norm_rows) into norm_y (stride ld_norm) and, when `stage` is true, L's split/q8 GEMM staging
-// buffer (q8 requires H % 32 == 0; staged norm_y requires ld_norm == H).  Bit-identical (0 ULP) to
-// grouped_conv(accumulate=true) followed by rmsnorm / rmsnorm_split.
+// buffer (q8 requires H % 32 == 0; staged norm_y requires ld_norm == H; hi_only omits planes 1 and 2 for 1..16-row
+// NVFP4 consumers).  Bit-identical (0 ULP) to grouped_conv(accumulate=true) followed by rmsnorm / rmsnorm_split.
 void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H,
                               int taps, int group, float* y, int ldy, int rows, const float* norm_w, float norm_offset,
                               float norm_eps, int norm_from, int norm_rows, float* norm_y, int ld_norm,
-                              const Launch& L, bool stage = false, bool q8 = false);
+                              const Launch& L, bool stage = false, bool q8 = false, bool hi_only = false);
 // Candidate walk over k <= kWalkMax candidates a row; writes `width` drafts.  Uses oracle tokens when
 // P->oracle_len > 0.  With G sampling (temperature > 0), each step takes the best ops::coupled_draft_score: the draft
 // at position P->position + 1 + s coupled to the target's noise there; else the best score.  When prob_out or
@@ -2173,12 +2279,17 @@ void selector_walk(const DevParams* P, const int* cand, const float* unary, int 
                    const bf16* pred, const bf16* succ, int width, const int* oracle, int* drafts, cudaStream_t st,
                    float softcap, int softcap_mode, const DevGen* G, float* prob_out = nullptr,
                    float* margin_out = nullptr);
-// The candidates (k <= kWalkMax a position) as a tree of `width` drafts, best first by the selector's scores
-// (ops/draft/ref.h), candidates at `depths` positions: drafts and the round's TreeRows.  Its trunk is the walk's
-// chain (selector_walk; sampling, the coupled choices).  The oracle tokens as a chain when P->oracle_len > 0.
+// The candidates (k <= kWalkMax a position) as a tree of `width` drafts, best first by the selector's scores as calib
+// (a device copy of the launch's flyx_tree_calibration; null: the identity) rates their edges (ops/draft/ref.h
+// best_first_tree; sampling, the coupled scores), candidates at `depths` positions: drafts in chain-first order (the
+// walk's chain as far as the tree reaches down it, selector_walk's), the round's TreeRows, and when not null each
+// draft's own edge probability (prob_out) and a margin of 0 (margin_out).  The oracle tokens as a chain when
+// P->oracle_len > 0.
 void selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, int depths, const int* oracle, int* drafts,
-                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G);
+                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G,
+                   const flyx_tree_calibration* calib = nullptr, float* prob_out = nullptr,
+                   float* margin_out = nullptr);
 // DSpine (kernels/dspine.cu, ops/dspine/ref.h; regions/layers.cpp's dspine_block runs them between its GEMMs).
 // The bridge's write after a layer: per row rms = sqrt(mean(x^2)) and xn = x / (rms + eps) (the read GEMM's input);
 // the read rows' codes in place (row 0: sqrt(C) codebook[P->anchor]; else sqrt(C) u / (|u| + eps)); the messages
@@ -2384,9 +2495,10 @@ bool gemm_on_glu_bf16(const uint8_t* Q, const uint8_t* S, const float* RS, int N
 // where the block kernels read it (blocks_stage's work, the same bits; the
 // width a multiple of 32, of 64 for SwiGLU); gemm_presplit then stages nothing.  A wide round's rows
 // (Launch::round_rows, 17 to FLYX_MAX_WIDE_ROWS) in 8 bits too, laid out as a round's.  also: the same values in
-// float32 [rows][n] beside them (a block's adapters read those; null: none).
+// float32 [rows][n] beside them (a block's adapters read those; null: none).  hi_only: for 1..16-row NVFP4 GEMMs
+// that read plane 0 alone, omit planes 1 and 2.
 void rmsnorm_split(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, const Launch& L,
-                   bool q8 = false, float* also = nullptr);
+                   bool q8 = false, float* also = nullptr, bool hi_only = false);
 // The same of bf16 rows (a prefill pass's bf16 residual), more than 16 rows.
 void rmsnorm_split(const bf16* x, int ldx, const float* w, float offset, float eps, int rows, int n, const Launch& L,
                    bool q8 = false);
@@ -2507,11 +2619,24 @@ void quantize_rows_nvfp4(const float* x, int ldx, int M, int K, uint8_t* q, uint
 // found where amax is null: the codes quantize_rows_nvfp4 gives on the rows as float32.
 void quantize_rows_nvfp4_bf16(const bf16* x, int ldx, int M, int K, const float* amax, uint8_t* q, uint8_t* s,
                               float* inv, cudaStream_t st);
+// Whether rmsnorm_nvfp4 takes rows of n values: the W4A4 kernels run here (gemm_w4a4_supported), n % 128 == 0 and n up
+// to 8,192 (a row's values one a thread in registers, as rmsnorm_split's prompt-pass kernel holds them).
+bool rmsnorm_nvfp4_takes(int n);
+// rmsnorm_split's prompt-pass rows of x (float32 or bf16 [rows][ldx]) straight into NVFP4 in one launch: q [rows][n/2],
+// block scales s [rows][n/16], inv [rows], the bytes quantize_rows_nvfp4 makes of the float32 rows rmsnorm_split
+// writes, bit for bit (its sums in its order, then the same row maximum, block scales and e2m1 conversions); f32
+// non-null: those float32 rows too, [rows][n].  A prompt pass's norm whose staged rows only W4A4 GEMMs read
+// (regions/layers.cpp: into the scratch's q4 planes, Launch::a4_k), which then round no float32 rows.  n: as
+// rmsnorm_nvfp4_takes says.
+void rmsnorm_nvfp4(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, uint8_t* q,
+                   uint8_t* s, float* inv, float* f32, cudaStream_t st);
+void rmsnorm_nvfp4(const bf16* x, int ldx, const float* w, float offset, float eps, int rows, int n, uint8_t* q,
+                   uint8_t* s, float* inv, float* f32, cudaStream_t st);
 // y [M, N] (=|+=) dequant(A) dequant(W)^T on NVFP4 rows A and NVFP4 weights (Q, S, RS).
 // cfg: a tile configuration (0: 128 x 128, 4 stages; 1: 128 x 256, 3; 2: 128 x 128, 2; 3: 128 x 128, 2 stages of 256
 // values of K, where K % 256 == 0, else 2; 4: 256 x 128 on a warp-specialized TMA pipeline, where K % 256 == 0, else
-// 3's rule), all the same bits; -1: 2 where K % 256 != 0, else 4 past 512 rows or with glu, else 3 (gemm_w4a4_cfg:
-// a GPU table's own cut).
+// 3's rule), all the same bits; -1: 2 where K % 256 != 0, else 4 past 512 rows (with glu past 128), else 3
+// (gemm_w4a4_cfg: a GPU table's own cut).
 // glu non-null: W is a gate|up weight [N = 2 I, K], glu [M][I] = bf16(act(g) u), act glu_act, and glu_amax [M] each
 // row's largest |stored value| (gemm_glu_staged; quantize_rows_nvfp4_bf16 rounds them for the down projection, as
 // vLLM's and SGLang's bf16 SwiGLU rows are rounded), y unused.  y16 non-null (a plain product): the product, or with

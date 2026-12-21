@@ -88,6 +88,16 @@ class GgufMeta {
     if (!has(key)) throw std::runtime_error("GGUF without " + prefix_ + key);
     return meta_.at(prefix_ + key);
   }
+  // An attention head's width: attention.key_length, else `hidden` / `n_heads` (a whole number of heads); V's as
+  // K's (attention.value_length where given).  `what` begins a refusal's message ("DFlash2 ", or "").
+  int head_dim(int hidden, int n_heads, std::string_view what) const {
+    if (!has("attention.key_length") && hidden % n_heads)
+      throw std::runtime_error(std::string(what) + "GGUF hidden size is not a whole number of heads");
+    const int k = count_or("attention.key_length", hidden / n_heads);
+    if (count_or("attention.value_length", k) != k)
+      throw std::runtime_error(std::string(what) + "GGUF attention key and value lengths differ");
+    return k;
+  }
 
   // What the dense decoders here do not implement: scaled rotary, sliding
   // windows, another activation, scaled embeddings or logits, experts.
@@ -106,6 +116,13 @@ class GgufMeta {
   std::string prefix_;
 };
 
+// The vocabulary of a GGUF model: its token_embd.weight matrix's rows.
+inline int gguf_embed_vocab(const ModelFile& file) {
+  const auto* embed = file.tensor("token_embd.weight");
+  if (!embed || embed->ndim != 2) throw std::runtime_error("GGUF without a token_embd.weight matrix");
+  return int(embed->shape[0]);
+}
+
 // Common dense-decoder metadata shared by Qwen3 and Qwen3.5 GGUF files.
 struct GgufDecoderBase {
   int hidden = 0, blocks = 0, vocab = 0, inter = 0, n_heads = 0, n_kv = 0, head_dim = 0, rot_dim = 0;
@@ -117,19 +134,13 @@ inline GgufDecoderBase read_gguf_decoder_base(const ModelFile& file, bool allow_
   const GgufMeta m(file);
   m.expect_plain_decoder();
   GgufDecoderBase f{};
-  const auto* embed = file.tensor("token_embd.weight");
-  if (!embed || embed->ndim != 2) throw std::runtime_error("GGUF without a token_embd.weight matrix");
-  f.vocab = int(embed->shape[0]);
+  f.vocab = gguf_embed_vocab(file);
   f.hidden = m.count("embedding_length");
   f.blocks = m.count("block_count");
   f.inter = m.count("feed_forward_length");
   f.n_heads = m.count("attention.head_count");
   f.n_kv = m.count("attention.head_count_kv");
-  if (!m.has("attention.key_length") && f.hidden % f.n_heads)
-    throw std::runtime_error("GGUF hidden size is not a whole number of heads");
-  f.head_dim = m.count_or("attention.key_length", f.hidden / f.n_heads);
-  if (m.count_or("attention.value_length", f.head_dim) != f.head_dim)
-    throw std::runtime_error("GGUF attention key and value lengths differ");
+  f.head_dim = m.head_dim(f.hidden, f.n_heads, "");
   f.rot_dim = m.count_or("rope.dimension_count", f.head_dim);
   if (!allow_partial_rotary && f.rot_dim != f.head_dim)
     throw std::runtime_error("GGUF rotary dimension is not the head's");
@@ -160,6 +171,37 @@ inline const char* gguf_dense_layer_name(std::string_view suffix, const char* po
   if (suffix == "attn.o") return "attn_output.weight";
   if (suffix == "attn.q_norm") return "attn_q_norm.weight";
   if (suffix == "attn.k_norm") return "attn_k_norm.weight";
+  return nullptr;
+}
+
+// A Gated DeltaNet layer's tensor (python/convert's suffix: "gdn.qkv") in a GGUF block; null for another suffix.
+inline const char* gguf_gdn_layer_name(std::string_view suffix) {
+  if (suffix == "gdn.qkv") return "attn_qkv.weight";
+  if (suffix == "gdn.z") return "attn_gate.weight";
+  if (suffix == "gdn.a") return "ssm_alpha.weight";
+  if (suffix == "gdn.b") return "ssm_beta.weight";
+  if (suffix == "gdn.out") return "ssm_out.weight";
+  if (suffix == "gdn.conv") return "ssm_conv1d.weight";
+  if (suffix == "gdn.A_log") return "ssm_a";
+  if (suffix == "gdn.dt_bias") return "ssm_dt.bias";
+  if (suffix == "gdn.norm") return "ssm_norm.weight";
+  return nullptr;
+}
+
+// An MTP layer's GGUF block: the one after the target's `layers` ("blk.<layers>."), in companion `companion` when
+// >= 0.
+inline std::string gguf_mtp_block(int layers, int companion) {
+  const std::string blk = "blk." + std::to_string(layers) + ".";
+  return companion >= 0 ? ModelFile::companion_name(companion, blk) : blk;
+}
+
+// An MTP layer's own tensor (python/convert's top-level "mtp.fc", "mtp.norm_emb", "mtp.norm_hidden", "mtp.norm") in
+// its GGUF block; null for another name.
+inline const char* gguf_mtp_name(std::string_view canonical) {
+  if (canonical == "mtp.fc") return "nextn.eh_proj.weight";
+  if (canonical == "mtp.norm_emb") return "nextn.enorm.weight";
+  if (canonical == "mtp.norm_hidden") return "nextn.hnorm.weight";
+  if (canonical == "mtp.norm") return "nextn.shared_head_norm.weight";
   return nullptr;
 }
 

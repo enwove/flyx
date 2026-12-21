@@ -23,11 +23,20 @@ using UnrepackedQ8KFn = void (*)(const uint8_t* raw_row, const Q8KBlock* const* 
 using PanelQ8KTable = std::array<PanelQ8KFn, kQ4KPanelMaxM>;
 using PanelCudaTable = std::array<PanelCudaFn, kQ4KPanelMaxM>;
 using UnrepackedQ8KTable = std::array<UnrepackedQ8KFn, kQ4KPanelMaxM>;
+// Raw block_q4_K rows (row r at W + r * row_bytes, n_sb blocks each) x M per-32 Q8 rows (A[m][sb], any M >= 1), in
+// the GPU round kernels' order: Y[m * ldy + r] for r in [0, n_rows) (q4k_rows_cuda_exact).
+using RowsCudaFn = void (*)(const uint8_t* W, size_t row_bytes, int n_rows, const Q8CudaSB* const* A, int M, int n_sb,
+                            float* Y, size_t ldy);
+// The same, the M rows given side by side (q4k_rows_transpose: ceil(M / 8) sets of n_sb blocks).
+using Rows8CudaFn = void (*)(const uint8_t* W, size_t row_bytes, int n_rows, const Q8CudaT8* T, int M, int n_sb,
+                             float* Y, size_t ldy);
 
 struct IsaSet {
   const PanelQ8KTable* panel_q8k = nullptr;
   const PanelCudaTable* panel_cuda = nullptr;
   const UnrepackedQ8KTable* unrepacked_q8k = nullptr;
+  RowsCudaFn rows_cuda = nullptr;  // null: the 256-bit set's (AVX-512 sets)
+  Rows8CudaFn rows8_cuda = nullptr;
 };
 
 #ifdef FLYX_COLD_X86

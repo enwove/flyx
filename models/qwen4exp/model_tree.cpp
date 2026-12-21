@@ -298,8 +298,8 @@ void drop_objects(interfaces::GeneratedManifest& gen, const std::vector<uint8_t>
 // the bytes the step writes), only where fewer than the use's span: the read a host-memory plane costs on the link,
 // and the HBM credit the step's dedupe takes.  A layer whose budget is not whole groups (the backend refuses it)
 // claims nothing.
-void stamp_native_indexers(const Qwen4Trunk& trunk, const std::vector<Qwen4KvHome>& kv_home, bool kv_fp8,
-                           interfaces::ResourceManifest* m) {
+void stamp_native_indexers(const Qwen4Trunk& trunk, const std::vector<Qwen4KvHome>& kv_home,
+                           kv_storage::KvFormat kv_format, interfaces::ResourceManifest* m) {
   std::vector<int> spec_of(trunk.layers.size(), -1);
   std::vector<const TrunkLayer*> layer_at(trunk.layers.size(), nullptr);
   for (const TrunkLayer& L : trunk.layers) {
@@ -328,8 +328,8 @@ void stamp_native_indexers(const Qwen4Trunk& trunk, const std::vector<Qwen4KvHom
     if (L.window != 0 || size_t(st.visit) >= kv_home.size() || kv_home[size_t(st.visit)] != Qwen4KvHome::paged_object)
       continue;
     const interfaces::KvIndexerSpec& s = m->kv_indexers[size_t(id)];
-    // A plane's row as KvCache sizes it (reconcile_qwen4_manifest's kv_row): data, then the FP8 scales.
-    const auto [prow, srow] = common::kv_plane_rows(L.n_kv, L.head_dim, kv_fp8);  // full context: FP8 when asked
+    // A plane's row as KvCache sizes it (reconcile_qwen4_manifest's kv_row): data, then the row scales.
+    const auto [prow, srow] = common::kv_plane_rows(L.n_kv, L.head_dim, kv_format);
     if (prow == 0) continue;
     for (interfaces::StepUse& use : st.uses) {
       if (use.object < 0 || size_t(use.object) >= m->objects.size()) continue;
@@ -679,7 +679,7 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
       kv.n_kv = L.n_kv;
       kv.head_dim = L.head_dim;
       kv.window = L.window;
-      kv.allow_fp8 = L.window == 0;  // a windowed attention block's cache stays binary16 (bind.cpp)
+      kv.allow_scaled = L.window == 0;  // a windowed attention block's cache stays binary16 (bind.cpp)
       common::ModelTreeBuilder::add_kv_states(mixer, kv, /*attach_rebuildable_draft_2bit=*/false);
     }
 
@@ -954,7 +954,7 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
       drop[i] = 1;
   }
   drop_objects(out.gen, drop);
-  stamp_native_indexers(trunk, out.kv_home, req.kv_fp8, &out.gen.manifest);
+  stamp_native_indexers(trunk, out.kv_home, req.kv_format, &out.gen.manifest);
 
   // The session's own state as fixed objects: identity and floor, never planned (ResourceManifest::fixed_objects).
   add_stores();

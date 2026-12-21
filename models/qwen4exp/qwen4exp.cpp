@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "models/common/expert_prior.h"
+#include "models/common/gdn_block.h"
 #include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
@@ -302,25 +303,8 @@ int Decoder::gdn_block(const std::string& p) {
   tables_.split_merged(p, "ssm_beta_alpha.weight", "ssm_beta.weight", g.nv, "ssm_alpha.weight", g.nv);
   g.head_order = FLYX_GDN_HEADS_TILED;
   g.decay = FLYX_GDN_DECAY_NEG_EXP;
-  g.qkv = tables_.weight(p + "attn_qkv.weight", {channels, h_});
-  g.z = tables_.weight(p + "attn_gate.weight", {v, h_});
-  g.b = tables_.weight(p + "ssm_beta.weight", {g.nv, h_});
-  g.a = tables_.weight(p + "ssm_alpha.weight", {g.nv, h_});
-  g.out = tables_.weight(p + "ssm_out.weight", {h_, v});
-  g.conv_w = tables_.weight(p + "ssm_conv1d.weight", {channels, g.conv});
-  g.A_log = tables_.weight(p + "ssm_a", {g.nv});
-  g.dt_bias = tables_.weight(p + "ssm_dt.bias", {g.nv});
-  g.out_norm = tables_.norm(p + "ssm_norm.weight", g.dv, 0, eps_);
-  flyx_state st{};
-  st.kind = FLYX_STATE_GDN;
-  st.nk = g.nk;
-  st.nv = g.nv;
-  st.dk = g.dk;
-  st.dv = g.dv;
-  st.conv = g.conv;
-  st.head_order = g.head_order;
-  g.state = tables_.state(st);
-  return tables_.block(b);
+  return common::gdn_block(
+      tables_, b, [&](const std::string& suffix) { return p + gguf_gdn_layer_name(suffix); }, eps_);
 }
 
 int Decoder::attn_block(const std::string& p, int ratio, bool draft, const GgufMeta& m, double eps) {
@@ -618,7 +602,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   require(gate == "sigmoid" || gate == "silu", "ssm.output_gate_type '" + gate + "' (sigmoid or silu)");
   out_gate_act_ = gate == "sigmoid" ? 1 : 0;
   trained_ctx_ = m.count("context_length");
-  kv_fp8_by_default_ = true;  // measured on Qwen4-35B-A3B-NVFP4 at 16K (docs/design/numerics.md)
+  default_kv_format_ = kv_storage::KvFormat::fp8;  // measured on Qwen4-35B-A3B-NVFP4 at 16K (docs/design/numerics.md)
   // A sparse MoE's verify cost climbs with the rows a round verifies (each reads its own experts); a dense FFN's not.
   const bool routed = m.count_or("expert_count", 0, 0) > 0;
   verify_scales_with_width_ = routed;
@@ -674,10 +658,6 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   target.dspark_taps = true;
   target.hc_taps = hc_;
 
-  auto mtp_blk_prefix = [n](int comp) {
-    const std::string blk = "blk." + std::to_string(n) + ".";
-    return comp >= 0 ? ModelFile::companion_name(comp, blk) : blk;
-  };
   // The MTP layer: between hyper-connections as the target's layers (its head's input their collapse), or a plain
   // pre-norm layer with its own final norm (shared_head_norm, as Qwen3.5's).  The backends run a plain MTP layer's
   // FFN only as a dense MLP, so a plain MoE model's MTP layer is not offered.
@@ -688,15 +668,12 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   mtp_hooks.has_norm = !hc_;
   mtp_hooks.norm_offset = 0.0;
   mtp_hooks.eps = eps_;
-  mtp_hooks.tensor_name = [mtp_blk_prefix](const std::string& canonical, int comp) -> std::string {
-    const std::string p = mtp_blk_prefix(comp);
-    if (canonical == "mtp.fc") return p + "nextn.eh_proj.weight";
-    if (canonical == "mtp.norm_emb") return p + "nextn.enorm.weight";
-    if (canonical == "mtp.norm_hidden") return p + "nextn.hnorm.weight";
-    if (canonical == "mtp.norm") return p + "nextn.shared_head_norm.weight";
-    throw std::runtime_error("qwen4exp: unknown MTP tensor: " + canonical);
+  mtp_hooks.tensor_name = [n](const std::string& canonical, int comp) -> std::string {
+    const char* name = gguf_mtp_name(canonical);
+    if (!name) throw std::runtime_error("qwen4exp: unknown MTP tensor: " + canonical);
+    return gguf_mtp_block(n, comp) + name;
   };
-  mtp_hooks.build_blocks = [this, &file, mtp_blk_prefix](int comp) -> drafters::MtpLayerBlocks {
+  mtp_hooks.build_blocks = [this, &file, n](int comp) -> drafters::MtpLayerBlocks {
     const GgufMeta cm = comp >= 0 ? GgufMeta(file.header().at("companions").at(size_t(comp))) : meta_;
     if (comp >= 0) {
       const int cs = cm.count_or("hyper_connection.count", 1, 1);
@@ -706,7 +683,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
             "an MTP layer without hyper-connections whose FFN is routed experts (the backends run a dense one)");
     const int mtp_rank = hc_ ? cm.count("hyper_connection.low_rank") : 0;
     const double mtp_eps = cm.real_or("attention.layer_norm_rms_epsilon", eps_);
-    const std::string p = mtp_blk_prefix(comp);
+    const std::string p = gguf_mtp_block(n, comp);
     drafters::MtpLayerBlocks lb{};
     if (comp >= 0) {
       bool shared = false;
@@ -763,8 +740,6 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   std::vector<Drafter> requested;
   if (!choose_drafters(options, drafters_reg_.sources(), &requested, &err, &passed_over_)) throw std::runtime_error(err);
   drafters_reg_.validate_selected(file, requested, target);
-  draft_trees_by_default_ = std::any_of(requested.begin(), requested.end(),
-                                        [](Drafter d) { return drafts_trees_by_default(d, true); });
   if (!tables_.set_activations(options.activations, declared_activations(file), options.fp4_inputs, &err))
     throw std::runtime_error(err);
 

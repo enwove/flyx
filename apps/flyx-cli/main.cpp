@@ -611,7 +611,7 @@ std::string unescape_suffix(const std::string& s) {
 }
 
 const char* kv_name(int kv) {
-  return kv == FLYX_KV_FP8 ? "fp8" : kv == FLYX_KV_16 ? "16" : "default";
+  return kv == FLYX_KV_FP8 ? "fp8" : kv == FLYX_KV_NVFP4 ? "nvfp4" : kv == FLYX_KV_16 ? "16" : "default";
 }
 
 // One line of a prompt set as the request it asks for (see usage: --prompts).  Chats without thinking, as the

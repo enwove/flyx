@@ -158,12 +158,13 @@ struct PrefillWorkspaceSpec {
   // Model-level row needs (mirrors RowNeeds + flyx_bmodel::hidden).
   int hidden = 0;
   int k_max = 0;
+  int target_k_max = 0;
   int proj = 0, act = 0, gdn_o = 0, q = 0;
   int attn_state = 0, split_state = 0;
   int lora = 0, lora_part = 0;
   bool lora_moe = false;
   int cx = 0, ckv = 0;
-  bool mtp = false, glu = false, q8 = false, f32_rows = false;
+  bool mtp = false, glu = false, target_glu = false, q8 = false, f32_rows = false;
   bool has_feats = false;
   int ple_embed = 0, ple_input = 0, ple_heads = 0;
   int hc_streams = 0, index_proj = 0;

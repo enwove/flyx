@@ -29,7 +29,7 @@ extern "C" {
  * the structs (python/flyx/__init__.py) carries the number it was written
  * for and refuses a library that answers another, rather than reading a
  * struct laid out differently from the one it writes. */
-#define FLYX_API_VERSION 5u  /* 5: added resource_plan_file to flyx_load_options (4: shard_file; 3: mmproj_file,
+#define FLYX_API_VERSION 6u  /* 6: added FLYX_KV_NVFP4 (5: resource_plan_file; 4: shard_file; 3: mmproj_file,
                                  no_vision, vision_device, vision_quant, vision_max_tokens) */
 FLYX_API uint32_t flyx_api_version(void);
 
@@ -44,6 +44,10 @@ typedef struct {
 #define FLYX_KV_DEFAULT 0
 #define FLYX_KV_FP8 1
 #define FLYX_KV_16 2
+/* 4-bit K/V (E2M1, an E4M3 scale per 16 values, a float row factor per head):
+ * default on Muse Glimmer 1.5 global layers, opt-in on other standard-attention models;
+ * refused where the kernels lack it. */
+#define FLYX_KV_NVFP4 3
 
 typedef struct {
   int32_t max_ctx;          /* exact tokens per session. 0 and -1 select the largest length that fits,
@@ -58,9 +62,12 @@ typedef struct {
                                block drafter (DFlash2, DFlash, DSpark, DSpine or EAGLE-4) */
   int32_t width;            /* drafts per round; 0 = choose each round (default) */
   int32_t prefill_chunk;    /* requested prefill width in rows, 0 = plan each prompt automatically */
-  int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: FP8 on every architecture whose kernels support
-                               FP8 K/V, binary16 otherwise such as Gemma 4), FLYX_KV_FP8 (e4m3, a scale per
-                               position and head: half the memory) or FLYX_KV_16 (binary16, llama.cpp's) */
+  int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: model default — NVFP4 on Muse Glimmer 1.5
+                               global layers, FP8 on other architectures whose kernels support FP8 K/V,
+                               binary16 on Gemma 4; cascades nvfp4 -> fp8 -> binary16 on backend refusal),
+                               FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory),
+                               FLYX_KV_NVFP4 (4-bit K/V, about 0.58x FP8's bytes) or FLYX_KV_16 (binary16,
+                               llama.cpp's) */
   const char* backend_options; /* "key=value,..." for the backend (see its documentation); NULL = none */
   const char* activations;  /* PREFILL[/DECODE], the inputs of prefill passes then of rounds (DECODE = PREFILL where
                                left out); NULL = as each weight's file has it. "q8": GGML blocks in 8 bits (their

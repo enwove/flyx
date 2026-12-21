@@ -3762,6 +3762,112 @@ void test_unified_transient_arena_workspace_and_vmm_zero() {
   EXPECT(rt.stream_arena_live_bytes() == 0);
 }
 
+// PagedPassScope::bind_op zeroes the tile counters of a scratch only where the op carved one.  An op that carves
+// none (res_mix, tap, embed: the head step's first ops are the final bank mix and the last feature tap) leaves the
+// pass's RowBufs::scratch where an earlier step's op carved it, in that step's arena slice: released at that step's end
+// and filled by the pulls for later steps, which the fence program orders after that step's compute and not after this
+// one.  Zeroing those counters on the compute stream would write over what such a pull landed there first: DSpark's
+// feature taps for its context step, whose context K/V took zeros for rows of a prompt pass under load (the ring
+// snapshot check of inkling2_cuda_*).  The stand-in for the pull here: the released slice's counters overwritten.
+void test_bind_op_zeroes_only_its_own_counters() {
+  flyx_bmodel bm;
+  bm.hidden = 64;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  constexpr int R = 16;
+  const size_t head_bytes =
+      carve_prefill_workspace(&bm, R, 0, WorkspaceOpKind::head, true, false, 0, nullptr, nullptr);
+  const size_t ws = (head_bytes + g - 1) / g * g;
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  auto add = [&](const char* name, int layer) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, layer};
+    o.bytes = g;
+    return m.add_object(std::move(o));
+  };
+  const int w0 = add("L0", 0);
+  const int w1 = add("L1", 1);
+  auto mk = [&](int v, int obj) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "v" + std::to_string(v);
+    st.visit = v;
+    st.physical_layer = v;
+    st.rows = R;
+    st.workspace_carry_bytes = ws;
+    st.uses = {{obj, 0, g, Access::read, 0, 0, 0, 0}};
+    return st;
+  };
+  m.steps = {mk(0, w0), mk(1, w1)};
+  m.visits = 2;
+  const auto wp = flyx::plan::floor_plan(m);
+  flyx::plan::WalkOptions wo;
+  wo.held_granule_bytes = g;
+  const auto wr = flyx::plan::walk(m, wp, wo);
+  EXPECT(wr.valid);
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.rows = R;
+  req.pass_rows = R;
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 2 * g, nullptr, &wp);
+  publish_flat(rt, flat);
+  for (int k = 0; k < 2; ++k) {
+    const int tid = rt.find_object_by_key(flat.objects[size_t(k)].key);
+    rt.objects().ensure_host_backing(tid, g, HostTier::pinned);
+    std::memset(rt.objects().get(tid).host_ptr(), 0x11 * (k + 1), g);
+    rt.objects().add_host_valid_range(tid, 0, g);
+  }
+
+  CudaStream compute;
+  compute.create();
+  auto counters_hold = [&](const int* dev, size_t n, uint8_t byte) {
+    std::vector<uint8_t> host(n * sizeof(int));
+    CK(cudaMemcpyAsync(host.data(), dev, host.size(), cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+    return std::all_of(host.begin(), host.end(), [&](uint8_t b) { return b == byte; });
+  };
+  auto inside = [](const void* p, const uint8_t* lo, size_t bytes) {
+    const auto* q = static_cast<const uint8_t*>(p);
+    return q >= lo && q < lo + bytes;
+  };
+  ResState res_state{};
+  Pass pass{};
+  pass.rows = R;
+  pass.res = &res_state;
+  {
+    PagedPassScope scope(&bm, compute, R, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/false);
+    EXPECT(scope.plan_active());
+    // Step 0: a layer's op carves a scratch in the step's slice; its counters start at zero.
+    uint8_t* const ws0 = scope.begin_step(FLYX_RES_STEP_LAYER, 0, 0, ws);
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::head, true, false, 0, &pass);
+    const Scratch sc0 = pass.v.b.scratch;
+    EXPECT(sc0.round_count && sc0.round_count_cap > 0 && inside(sc0.round_count, ws0, ws));
+    EXPECT(counters_hold(sc0.round_count, sc0.round_count_cap, 0x00));
+    scope.end_step();
+    // A later step's pull lands in the slice step 0 released.
+    CK(cudaMemsetAsync(sc0.round_count, 0x5A, sc0.round_count_cap * sizeof(int), compute));
+    // Step 1's first op carves no scratch: the scratch stays step 0's, and nothing is written there.
+    uint8_t* const ws1 = scope.begin_step(FLYX_RES_STEP_LAYER, 1, 0, ws);
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::res_mix, false, false, 0, &pass);
+    EXPECT(pass.v.b.scratch.round_count == sc0.round_count);
+    EXPECT(counters_hold(sc0.round_count, sc0.round_count_cap, 0x5A));
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::tap, false, false, 0, &pass);
+    EXPECT(counters_hold(sc0.round_count, sc0.round_count_cap, 0x5A));
+    // An op of step 1 that carves a scratch zeroes the counters it carved, in step 1's slice.
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::head, true, false, 0, &pass);
+    const Scratch sc1 = pass.v.b.scratch;
+    EXPECT(sc1.round_count && inside(sc1.round_count, ws1, ws));
+    EXPECT(counters_hold(sc1.round_count, sc1.round_count_cap, 0x00));
+    scope.end_step();
+  }
+  EXPECT(rt.stream_arena_live_bytes() == 0);
+}
+
 // B1 + S1: direct unaligned row pass acquires only live-root slices and releases dead slices on step exit
 // (never whole-segment 13*slice_bytes) and S1 throws when max_bank > 0 lacks row objects.
 void test_direct_unaligned_row_pass_bounded_by_live_roots() {
@@ -7859,6 +7965,154 @@ static void test_high_zone_single_copy_d2d_pull_and_lifecycle() {
   rt.clear();
 }
 
+// Regression (multi-turn HTTP 500 "drafter ... DFlash2 selector codebooks is session-resident with no host copy"): a
+// single-copy weight that only decode reads (a drafter part never in prefill's manifest, like DFlash2's selector
+// codebooks) loses its host copy on turn 1's decode publish.  Turn 2's prefill leaves it in the shared pool's high zone
+// (above the prefill arena, not retired), where no step pulls it: bind_paged_weights must accept it there instead of
+// refusing the plan, and turn 2's decode finds its bytes intact in the same slot.
+static void test_high_zone_decode_only_weight_survives_prefill_bind() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const size_t w_b = 2 * g;
+
+  // Object 0 is the decode-only weight (layer 0: the reverse-layer watermark puts it highest in the decode pool,
+  // [6g, 8g)); objects 1..3 are layers 1..3, which prefill streams.  Decode's manifest reads all four; prefill's never
+  // reads object 0.
+  ResourceManifest m_dec;
+  for (int i = 0; i < 4; ++i) {
+    ResourceObject o;
+    o.id = i;
+    o.key = 0xBC300ull + uint64_t(i);
+    o.name = i == 0 ? "hz_decode_only" : "hz_layer_" + std::to_string(i);
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.part = 0;
+    o.bytes = w_b;
+    m_dec.objects.push_back(o);
+  }
+  for (int i = 0; i < 4; ++i) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(i);
+    st.visit = i;
+    st.physical_layer = i;
+    st.rows = 16;
+    st.uses.push_back({i, 0, w_b, Access::read, 0, 0, 0, 0});
+    m_dec.steps.push_back(st);
+  }
+  m_dec.visits = 4;
+  ResourceManifest m_pf = m_dec;
+  m_pf.steps[0].uses.clear();
+
+  // Load: everything host_read, 10g of shared-pool VA.
+  WalkPlan wp_load = floor_plan(m_pf);
+  wp_load.keep = {Keep::host_read, Keep::host_read, Keep::host_read, Keep::host_read};
+  const WalkResult wr_load = walk(m_pf, wp_load);
+  ManifestRequest req_pf{};
+  req_pf.phase = ManifestPhase::prefill;
+  req_pf.rows = req_pf.pass_rows = 16;
+  FlatResourcePlan flat_load = flatten_resource_plan(m_pf, wr_load, req_pf, 0, nullptr, &wp_load);
+  flat_load.header.stream_arena_bytes = 10 * g;
+  place_flat(rt, flat_load);
+
+  std::array<int, 4> tids{};
+  std::array<uint8_t*, 4> bound{};
+  std::vector<PagedDenseTestBinding> dense_descs;
+  for (int i = 0; i < 4; ++i) {
+    tids[size_t(i)] = rt.find_object_by_key(m_dec.objects[size_t(i)].key);
+    EXPECT(tids[size_t(i)] >= 0);
+    rt.objects().ensure_host_backing(tids[size_t(i)], w_b, HostTier::pinned);
+    std::memset(rt.objects().get(tids[size_t(i)]).host_ptr(), uint8_t(0xC0 + i), w_b);
+    rt.objects().add_host_valid_range(tids[size_t(i)], 0, w_b);
+    PagedDenseTestBinding d;
+    d.tid = tids[size_t(i)];
+    d.kind = int(ObjectClass::dense_weights);
+    d.layer_index = i;
+    d.packed_bytes = w_b;
+    d.target_ptr = &bound[size_t(i)];
+    d.gpu_accessible = true;
+    dense_descs.push_back(d);
+  }
+  install_paged_weight_bindings_for_test(&bm, dense_descs, {});
+  const int dec_only = tids[0];
+
+  // Turn 1 decode: all four single-copy resident; publishing it releases every host copy.
+  WalkPlan wp_dec = floor_plan(m_dec);
+  wp_dec.keep = {Keep::resident, Keep::resident, Keep::resident, Keep::resident};
+  wp_dec.ownership = {OwnershipPolicy::single_copy, OwnershipPolicy::single_copy,
+                      OwnershipPolicy::single_copy, OwnershipPolicy::single_copy};
+  wp_dec.host_tier = {int8_t(FLYX_RES_HOST_NONE), int8_t(FLYX_RES_HOST_NONE),
+                      int8_t(FLYX_RES_HOST_NONE), int8_t(FLYX_RES_HOST_NONE)};
+  const WalkResult wr_dec = walk(m_dec, wp_dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec{};
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = req_dec.pass_rows = 1;
+  FlatResourcePlan flat_dec = flatten_resource_plan(m_dec, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  publish_flat(rt, flat_dec);
+  bind_paged_weights(&bm);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT(rt.is_resident_object(tids[size_t(i)]));
+    EXPECT(!rt.objects().get(tids[size_t(i)]).has_host_backing());
+    EXPECT(rt.is_pool_contents_valid(tids[size_t(i)], w_b));
+  }
+  const uint8_t* const dec_only_ptr = rt.resident_device_ptr(dec_only);
+  EXPECT(dec_only_ptr != nullptr && rt.objects().get(dec_only).resident_pool_offset >= 4 * g);
+
+  // Turn 2 prefill streams layers 1..3 through a 4g arena; the decode-only weight sits above it, unread.
+  WalkPlan wp_pf = floor_plan(m_pf);
+  wp_pf.keep = {Keep::streamed, Keep::streamed, Keep::streamed, Keep::streamed};
+  wp_pf.host_pageable = {1, 1, 1, 1};
+  wp_pf.pull_ahead = 1;
+  wp_pf.stage_ahead = 1;
+  WalkOptions wopt{};
+  wopt.held_granule_bytes = g;
+  wopt.stream_arena_kind_mask = kAllObjectClasses;
+  const WalkResult wr_pf = walk(m_pf, wp_pf, wopt);
+  EXPECT(wr_pf.valid);
+  const StreamArenaPlan arena_pf = plan_stream_arena(m_pf, wp_pf, wr_pf);
+  EXPECT(arena_pf.arena_bytes == 4 * g);
+  FlatResourcePlan flat_pf = flatten_resource_plan(m_pf, wr_pf, req_pf, 0, nullptr, &wp_pf, &arena_pf);
+  rt.enter_prefill(*flat_pf.c_pass());
+  EXPECT(!rt.lists().steps.empty());
+  EXPECT(!rt.is_resident_object(dec_only));
+  EXPECT(!rt.objects().get(dec_only).has_host_backing());
+  EXPECT(rt.is_high_zone_vram_valid(dec_only, w_b));
+  bool dec_only_moved = false;  // no stage or pull names it: bind_weights' "streamed" is false for it
+  for (const auto& p : rt.lists().stage_before_first) dec_only_moved |= p.object == dec_only;
+  for (const auto& st : rt.lists().steps) {
+    for (const auto& p : st.stage) dec_only_moved |= p.object == dec_only;
+    for (const auto& p : st.pull_for_next) dec_only_moved |= p.object == dec_only;
+  }
+  EXPECT(!dec_only_moved);
+  std::string refused;
+  try {
+    bind_paged_weights(&bm);
+  } catch (const std::logic_error& e) {
+    refused = e.what();
+  }
+  EXPECT(refused.empty());
+  if (!refused.empty()) std::fprintf(stderr, "  bind_paged_weights refused: %s\n", refused.c_str());
+
+  // Turn 3 decode: the decode-only weight is resident in the same slot with its turn-1 bytes; no host copy came back.
+  publish_flat(rt, flat_dec);
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_resident_object(dec_only));
+  EXPECT(rt.resident_device_ptr(dec_only) == dec_only_ptr);
+  EXPECT(rt.is_pool_contents_valid(dec_only, w_b));
+  EXPECT(!rt.objects().get(dec_only).has_host_backing());
+  std::vector<uint8_t> readback(w_b);
+  CK(cudaMemcpy(readback.data(), rt.resident_device_ptr(dec_only), w_b, cudaMemcpyDeviceToHost));
+  EXPECT(std::all_of(readback.begin(), readback.end(), [](uint8_t b) { return b == 0xC0; }));
+  rt.clear();
+}
+
 void test_stage1_monotonic_dual_copy_and_single_copy_pool() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
@@ -8508,30 +8762,48 @@ void test_hybrid_pool_quiesce_sleeps_immediately() {
   using flyx::cuda::HybridPool;
 
   // HybridPool::quiesce() clears awake_until_ immediately so workers enter CV wait instead of spinning kAwakeMs,
-  // and wake() while paused keeps workers asleep.
+  // and wake() while paused keeps workers asleep.  The awake window is read exactly; what the workers do is polled,
+  // to deadlines only a stuck worker misses: under ctest -j a worker can be kept off a core for longer than a fixed
+  // 25 ms or kAwakeMs, and a wait also ends every 200 ms and starts again (all_sleeping() false for a moment).
   HybridPool pool(3, flyx::cuda::CpuIsa::scalar);
-  auto wait_sleeping = [&](bool want, int limit_ms) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
-    while (pool.all_sleeping() != want && std::chrono::steady_clock::now() < deadline) {
+  auto wait_sleeping = [&](bool want) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+      if (pool.all_sleeping() == want) return true;
+      if (std::chrono::steady_clock::now() >= deadline) return false;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return pool.all_sleeping() == want;
   };
-  EXPECT(wait_sleeping(true, 200));
-  pool.wake();
-  EXPECT(wait_sleeping(false, 200));
+  // A launch wakes them: launches kAwakeMs apart until a worker is seen out of its wait.  One launch alone can pass
+  // unseen: a worker kept off a core until its window has closed again goes back to waiting.
+  auto wake_until_awake = [&] {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+      pool.wake();
+      if (pool.awake_until_for_test() == 0) return false;  // the launch opened no window
+      const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(HybridPool::kAwakeMs);
+      while (std::chrono::steady_clock::now() < next) {
+        if (!pool.all_sleeping()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+    }
+  };
+  EXPECT(wait_sleeping(true));
+  EXPECT(wake_until_awake());
   pool.quiesce();
   EXPECT(pool.paused());
-  EXPECT(wait_sleeping(true, 25));  // much faster than kAwakeMs (50 ms)
+  EXPECT(pool.awake_until_for_test() == 0);  // at once: no worker spins out kAwakeMs (50 ms)
+  EXPECT(wait_sleeping(true));
   pool.wake();
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  EXPECT(pool.all_sleeping());
+  EXPECT(pool.awake_until_for_test() == 0);  // paused: the launch opens no window
+  EXPECT(wait_sleeping(true));
   pool.resume();
   EXPECT(!pool.paused());
-  pool.wake();
-  EXPECT(wait_sleeping(false, 200));
+  EXPECT(wake_until_awake());
   pool.quiesce();
-  EXPECT(wait_sleeping(true, 25));
+  EXPECT(pool.awake_until_for_test() == 0);
+  EXPECT(wait_sleeping(true));
 }
 
 void test_object_va_slab_suballoc_and_grow_coalescing() {
@@ -9182,6 +9454,7 @@ int main() {
   run("test_stream_arena_row_multislice_and_host_release_sync",
       test_stream_arena_row_multislice_and_host_release_sync);
   run("test_unified_transient_arena_workspace_and_vmm_zero", test_unified_transient_arena_workspace_and_vmm_zero);
+  run("test_bind_op_zeroes_only_its_own_counters", test_bind_op_zeroes_only_its_own_counters);
   run("test_direct_unaligned_row_pass_bounded_by_live_roots", test_direct_unaligned_row_pass_bounded_by_live_roots);
   run("test_decode_sim_skips_phantom_lent_row_granules", test_decode_sim_skips_phantom_lent_row_granules);
   run("test_workspace_in_arena_flag_and_shape_match", test_workspace_in_arena_flag_and_shape_match);
@@ -9223,6 +9496,8 @@ int main() {
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
+  run("test_high_zone_decode_only_weight_survives_prefill_bind",
+      test_high_zone_decode_only_weight_survives_prefill_bind);
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_resident_slot_validation", test_resident_slot_validation);

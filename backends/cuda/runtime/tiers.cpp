@@ -39,8 +39,6 @@ using namespace flyx::cuda;
 
 namespace {
 
-// The bytes of a piece (kPieceBytes, a multiple of the granularity) and the pieces of `bytes` (a multiple of the
-// granularity): what create_pieces makes and map_pieces / unmap_pieces walk, the last piece the rest.
 void check(CUresult r, const char* what) {
   if (r != CUDA_SUCCESS) throw std::runtime_error(std::string("K/V in host memory: ") + what + " failed (" +
                                                   std::to_string(int(r)) + ")");
@@ -48,6 +46,8 @@ void check(CUresult r, const char* what) {
 
 using vmm::round_up;
 
+// The bytes of a piece (kPieceBytes, a multiple of the granularity) and the pieces of `bytes` (a multiple of the
+// granularity): what create_pieces makes and map_pieces / unmap_pieces walk, the last piece the rest.
 size_t piece_of(const vmm::Caps& v) { return std::max(v.gran, kPieceBytes / v.gran * v.gran); }
 
 // What device_room keeps free for memory in pieces: kPiecesFloor for pieces of kPieceBytes at most, else (a
@@ -365,8 +365,6 @@ bool expert_pages_supported() {
   }
   return g_probe == 1 && vmm_supported();
 }
-
-void vmm_fallback_for_test(bool on) { g_vmm_fallback.store(on, std::memory_order_relaxed); }
 
 std::string expert_pages_refusal() {
   {
@@ -1168,6 +1166,7 @@ flyx::cuda::KvRef flyx_seq::window_before(const KvBuf& kb, int w0, int w1, int r
     if (w1 > position) window_stage(kb, w0, w1, parity, rows, kStagePass, kStageBlocksAll, s);
   }
   KvRef r{shifted(kb.wk[parity], w0, kb.row), shifted(kb.wv[parity], w0, kb.row), kb.ks, kb.vs};
+  r.fmt = kb.fmt;
   if (kb.ks_host || kb.ks_page) {  // the window's scales past the device part, staged with it
     r.ks_far = kb.scales_from(kb.wks[parity], w0), r.vs_far = kb.scales_from(kb.wvs[parity], w0);
     r.scale_split = kb.device_positions;

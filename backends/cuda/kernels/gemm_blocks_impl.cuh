@@ -209,8 +209,9 @@ __global__ void __launch_bounds__(32 * NW * KW) k_gemm_blocks(Tables T, const ui
 #pragma unroll
       for (int bw = 0; bw < PER; ++bw) {
         ln[i][bw] = F::share(raw[i][bw], t, lane);
-        const size_t at = size_t(min(w * PER + bw, blocks - 1)) * F::kScales;
-        const float d0 = scale_of<F>(dp[i], at), d1 = F::kScales > 1 ? scale_of<F>(dp[i], at + 1) : 0.f;
+        const size_t at = size_t(min(w * PER + bw, blocks - 1));
+        const float d0 = block_scale<F>(wp[i], dp[i], at, 0);
+        const float d1 = F::kScales > 1 ? block_scale<F>(wp[i], dp[i], at, 1) : 0.f;
 #pragma unroll
         for (int p = 0; p < P; ++p) cf[i][bw][p] = wv[i] ? F::coef(p, d0, d1) : 0.f;  // a column past N: nothing
       }
@@ -414,9 +415,9 @@ k_gemm_blocks_rows(Tables T, const uint16_t* A, int lda, const float* row_scale,
     for (int i = 0; i < MINE; ++i) {
       const int bw = t + 4 * i;
       if (bw >= PER) continue;
-      const size_t at = block_at(k0 + bw * UNIT) * F::kScales;
-      scales[i][0] = scale_of<F>(D, at);
-      scales[i][1] = F::kScales > 1 ? scale_of<F>(D, at + 1) : 0.f;
+      const size_t at = block_at(k0 + bw * UNIT);
+      scales[i][0] = block_scale<F>(W, D, at, 0);
+      scales[i][1] = F::kScales > 1 ? block_scale<F>(W, D, at, 1) : 0.f;
     }
   };
   // A run's value of the flat plane, for the MMA step of its eight runs.
@@ -814,7 +815,7 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
     for (int bw = 0; bw < PER; ++bw) {
       const size_t at = block_at(k0 + bw * UNIT);
       raw[bw] = block_load<F>(W, D, at, t);
-      ds[bw] = F::kScales > 1 ? *reinterpret_cast<const uint32_t*>(D + at * F::kScales) : uint32_t(D[at]);
+      ds[bw] = block_scales_word<F>(W, D, at);
     }
   };
   auto decode_window = [&](int k0) {  // what load_window(k0) loaded: codes and factors into shared memory
@@ -1010,7 +1011,7 @@ __device__ __forceinline__ void row_values8(const typename F::Local& local, cons
   const typename F::Lane ln = block_lane<F>(W, D, at, (kb >> 3) & 3);
   uint32_t w[2][4];
   words_at<F>(local, ln, kb / 32, w[0], w[P - 1]);
-  const float d0 = scale_of<F>(D, at * F::kScales), d1 = F::kScales > 1 ? scale_of<F>(D, at * F::kScales + 1) : 0.f;
+  const float d0 = block_scale<F>(W, D, at, 0), d1 = F::kScales > 1 ? block_scale<F>(W, D, at, 1) : 0.f;
   const float c0 = F::coef(0, d0, d1), c1 = P > 1 ? F::coef(P - 1, d0, d1) : 0.f;
 #pragma unroll
   for (int e = 0; e < 4; ++e) {
@@ -1162,28 +1163,30 @@ bool try_gemm_i8_row_tma(const Scratch& sc, const BlockMat& W, int K, float* y, 
     return false;
   if (OUT_BF16 && (accumulate || !y16)) return false;
   const size_t live_a = size_t(rows) * size_t(K);
-  if (sc.abuf_cap < live_a) return false;
+  const size_t cap = sc.dispatch_abuf_cap();
+  if (cap < live_a) return false;
   auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
   const size_t need_a = up256(live_a);
   const size_t need_w = up256(size_t(W.rows) * size_t(K));
   const size_t need_as = up256(size_t(rows) * sizeof(float));
   const size_t need_ws = up256(size_t(W.rows) * sizeof(float));
   const uintptr_t reg_a_lo = up256(reinterpret_cast<uintptr_t>(sc.q8) + live_a);
-  const uintptr_t reg_a_hi = reinterpret_cast<uintptr_t>(sc.q8) + sc.abuf_cap;
+  const uintptr_t reg_a_hi = reinterpret_cast<uintptr_t>(sc.q8) + cap;
   const uintptr_t reg_b_lo = up256(reinterpret_cast<uintptr_t>(sc.q8_scale) + (sc.abuf_cap / 32) * sizeof(float));
   uintptr_t reg_b_hi = reinterpret_cast<uintptr_t>(sc.run_sums) + (sc.abuf_cap / 16) * sizeof(float);
   if (sc.glu) reg_b_hi = std::max(reg_b_hi, reinterpret_cast<uintptr_t>(sc.glu) + sc.glu_cap * sizeof(bf16));
+  const uintptr_t reg_b_cap_hi = reg_b_lo + sc.dispatch_reg_b_bytes(reg_b_lo, reg_b_hi);
   int8_t* a_row = nullptr;
   uintptr_t cur_b = reg_b_lo;
   if (reg_a_hi > reg_a_lo && reg_a_hi - reg_a_lo >= need_a) {
     a_row = reinterpret_cast<int8_t*>(reg_a_lo);
-  } else if (reg_b_hi > cur_b && reg_b_hi - cur_b >= need_a) {
+  } else if (reg_b_cap_hi > cur_b && reg_b_cap_hi - cur_b >= need_a) {
     a_row = reinterpret_cast<int8_t*>(cur_b);
     cur_b += need_a;
   } else {
     return false;
   }
-  if (reg_b_hi <= cur_b || reg_b_hi - cur_b < need_w + need_as + need_ws) return false;
+  if (reg_b_cap_hi <= cur_b || reg_b_cap_hi - cur_b < need_w + need_as + need_ws) return false;
   auto* w_row = reinterpret_cast<int8_t*>(cur_b);
   auto* a_rs = reinterpret_cast<float*>(cur_b + need_w);
   auto* w_rs = reinterpret_cast<float*>(cur_b + need_w + need_as);

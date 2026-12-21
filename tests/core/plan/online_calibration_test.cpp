@@ -395,7 +395,7 @@ std::shared_ptr<ExactStepWorkModel> reads_model(std::vector<flyx_tensor_view>* t
   d.n_weights = int32_t(weights->size());
   d.blocks = blocks.data();
   d.n_blocks = int32_t(blocks.size());
-  return ExactStepWorkModel::from_desc(d, {}, /*kv_fp8=*/false);
+  return ExactStepWorkModel::from_desc(d, {}, kv_storage::KvFormat::binary16);
 }
 
 void test_decode_round_reads_by_placement() {

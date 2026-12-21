@@ -48,7 +48,7 @@ class StubModel final : public interfaces::Model {
   std::vector<int> draft_widths(int) const override { return {}; }
   int block_drafts(int) const override { return 0; }
   int trained_ctx() const override { return trained_ctx_; }
-  bool kv_fp8_by_default() const override { return true; }
+  kv_storage::KvFormat default_kv_format() const override { return kv_storage::KvFormat::fp8; }
   std::vector<flyx_node> prefill_program() const override { return {}; }
   std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
   const interfaces::ModuleNode* model_tree() const override { return with_tree_ ? &tree_ : nullptr; }

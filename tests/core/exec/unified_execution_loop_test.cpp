@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -583,6 +584,45 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
       }
     }
     CHECK(any_draft_host_read);
+  }
+
+  // 5) --kv-method auto's switch (KvIndexerSpec::min_read_ctx, a position): below it the indexed candidate is never
+  //    tried, so neither the cost that picked it in 2), an indexed layout still active, nor exact K/V overflowing VRAM
+  //    (where a drafter's bytes can push an exact plan) puts a round on the copy (Gate 4).  At or past it the choice
+  //    is the planner's as before, and a forced copy (--kv-method strata, a switch inside the context) is not floored.
+  //    Fresh planners: the decode layout cache is keyed per load, whose indexer is fixed.
+  {
+    const uint64_t tight_vram = 2800ull << 20;
+    auto with_switch = [&](PlanRequest req, int min_read_ctx) {
+      KvIndexerSpec spec = KvIndexerSpec::pair_indexer("strata-2bit", 2);
+      spec.min_read_ctx = min_read_ctx;
+      req.work.kv_indexer = spec;
+      return req;
+    };
+    auto solve = [](const PlanRequest& req, int64_t ctx) {
+      UnifiedPlanner fresh;
+      return fresh.solve_decode_layout(req, ctx);
+    };
+    const auto base = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, std::nullopt);
+    const UnifiedPlan no_floor = solve(with_switch(base, 0), 131072);
+    CHECK(no_floor.ok && no_floor.kv_indexed);  // as 2): the cost picks the copy
+    const UnifiedPlan past = solve(with_switch(base, INT32_MAX), 131072);
+    CHECK(past.ok && !past.kv_indexed);
+    const auto active = make_req(131072, 131072, tight_vram, /*active_indexed=*/true, std::nullopt);
+    const UnifiedPlan past_active = solve(with_switch(active, INT32_MAX), 131072);
+    CHECK(past_active.ok && !past_active.kv_indexed);
+    const UnifiedPlan inside = solve(with_switch(base, 65536), 131072);
+    CHECK(inside.ok && inside.kv_indexed);
+    const auto forced = make_req(131072, 131072, tight_vram, false, true);
+    const UnifiedPlan forced_past = solve(with_switch(forced, INT32_MAX), 131072);
+    CHECK(forced_past.ok && forced_past.kv_indexed);
+    // Exact overflowing VRAM: with no floor the copy is tried and taken; under the switch the plan stays exact, its
+    // K/V read exactly wherever the walk placed it.
+    const auto overflow = make_req(/*active_ctx=*/524288, /*max_ctx=*/524288, /*dev_bytes=*/1200ull << 20, false);
+    const UnifiedPlan overflow_free = solve(with_switch(overflow, 0), 524288);
+    CHECK(overflow_free.ok && overflow_free.kv_indexed);
+    const UnifiedPlan overflow_past = solve(with_switch(overflow, INT32_MAX), 524288);
+    CHECK(!overflow_past.kv_indexed);
   }
 }
 
@@ -1307,7 +1347,7 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   req.work.rows = 1;
   req.work.pos_begin = 1000000;
   req.work.max_ctx = 1048576;
-  req.work.kv_fp8 = true;
+  req.work.kv_format = kv_storage::KvFormat::fp8;
   req.work.kv_draft = true;
   req.work.is_decode_round = true;
   req.work.expert_group_size = 1;
@@ -1527,9 +1567,11 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp1.cpu_cold_bytes_per_ms - 28.0e6) < 1.0);
   CHECK(std::fabs(sp1.cpu_cold_flops_per_ms - 140.0e6) < 1.0);
   CHECK(!sp1.cpu_cold_bit_exact_with_gpu);  // rounds=1 (q8): ggml AVX CPU != GPU dp4a warp order (Gate 4)
-  CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 51.0e6) < 1.0);
-  CHECK(std::fabs(sp1.host_read_bytes_per_ms - 51.0e6) < 1.0);
-  CHECK(std::fabs(sp1.mapped_read_bytes_per_ms() - 51.0e6) < 1.0);
+  // The mapped read is link_mapped's; host_read_measured (a dense layer's round GEMV over mapped pages) is its own.
+  CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.host_read_bytes_per_ms - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.mapped_read_bytes_per_ms() - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.dense_host_read_bytes_per_ms - 51.0e6) < 1.0);
   CHECK(std::fabs(sp1.gather_overhead_ms - 0.057) < 1e-6);
   CHECK(std::fabs(sp1.gather_save_per_cold_ms - 0.012) < 1e-6);
   CHECK(sp1.ddr_contention_curve.size() == 2);
@@ -1540,7 +1582,7 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp1.query_metric(MetricId::kGpuHbmBpms) - expected_hbm) < 1.0);
   CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdBwBpms) - 28.0e6) < 1.0);
   CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdFlopsPms) - 140.0e6) < 1.0);
-  CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 51.0e6) < 1.0);
+  CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 53.0e6) < 1.0);
   CHECK(sp1.query_metric(MetricId::kDdrContentionCurve) == 2.0);
 
   // Canonical mapped-read unification: calibrated slow link_mapped is preserved without a 0.95*link clamp,
@@ -1765,7 +1807,8 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
       n.block = i;
       prog.push_back(n);
     }
-    return ExactStepWorkModel::from_desc(d, prog, kv_fp8);
+    return ExactStepWorkModel::from_desc(d, prog,
+                                         kv_fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16);
   };
 
   auto m_bf16 = build_work_model(2.0, 128, 8, /*kv_fp8=*/false);

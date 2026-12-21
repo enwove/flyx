@@ -96,7 +96,6 @@ void TransferEngine::block(FenceRef wanted, const char* where) {
                            ": nothing is in flight and nothing may be issued (window " +
                            std::to_string(arbiter_.window()) + ")");
   }
-  ++stats_.blocked_waits;
   backend_.wait_progress(wanted.valid() ? wanted : hint());
 }
 

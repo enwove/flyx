@@ -421,7 +421,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_mode
     kv.head_dim = ls.head_dim;
     kv.window = ls.window;
     kv.ring_session_rows_cap = op_sizing::kDefaultRingSessionRowsCap;
-    kv.allow_fp8 = true;  // RelAttnBlock supports FP8 K/V on both global and SWA layers
+    kv.allow_scaled = true;  // RelAttnBlock supports FP8 K/V on both global and SWA layers
     common::ModelTreeBuilder::add_kv_states(attn, kv, /*attach_rebuildable_draft_2bit=*/true);
 
     const int channels = 2 * ls.n_kv * ls.head_dim + 2 * H;

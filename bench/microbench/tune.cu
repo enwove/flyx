@@ -682,14 +682,21 @@ const char* const kFmtName[] = {"bf16", "nvfp4"};
 // bands (one for all bands).  Returns ms[shape][configuration][band].
 std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vector<GemmShape>& shapes) {
   int max_k = 0;
-  for (const GemmShape& s : shapes) max_k = std::max(max_k, s.K);
+  size_t parts = 0;  // the NVFP4 split configurations' partial sums, as a round set whose table names one holds them
+  for (const GemmShape& s : shapes) {
+    max_k = std::max(max_k, s.K);
+    for (int c = 0; s.fmt == 1 && c < kFp4ConfigCount; ++c)
+      parts = std::max(parts, gemm_fp4_tma_split_floats(s.N, 16, kFp4Configs[c]));
+  }
   void* extra_mem = nullptr;
   Scratch extra_scratch{};
   Launch L = BL(0);
-  if (max_k > g_bench_scratch.planes_k) {
-    const size_t sb = scratch_bytes(16, max_k);
+  if (max_k > g_bench_scratch.planes_k || parts > g_bench_scratch.fp4_parts_cap) {
+    ScratchRoom room;
+    room.fp4_parts = parts;
+    const size_t sb = scratch_bytes(16, max_k, true, false, true, true, kPlanesStaged, room);
     CK(cudaMalloc(&extra_mem, sb));
-    extra_scratch = scratch_in(extra_mem, sb, 16, max_k);
+    extra_scratch = scratch_in(extra_mem, sb, 16, max_k, true, false, kPlanesStaged, room);
     L = Launch{0, &extra_scratch, &g_bench_opts};
   }
   std::vector<std::vector<std::array<double, 4>>> all;
@@ -779,6 +786,8 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
       if (fp4 && kFp4Configs[c].bn)  // a wide TMA tile (its plain kernel where TMA cannot run)
         std::printf(", bn = %d, cw = %d, stages = %d, split = %d", kFp4Configs[c].bn, kFp4Configs[c].cw,
                     kFp4Configs[c].stages, kFp4Configs[c].split);
+      if (fp4 && kFp4Configs[c].wa)  // the weights-as-A kernel (1..8 rows on sm_120; its plain kernel elsewhere)
+        std::printf(", wa = %d", kFp4Configs[c].wa);
       std::printf(" },  #");
       for (int k = b; k <= e; ++k) std::printf(" r%d %.0f", kBands[k][2], bytes / 1e9 / (ms[c][k] / 1e3));
       std::printf("\n");
@@ -852,8 +861,8 @@ std::vector<GemmShape> file_gemm_shapes(const std::vector<std::string>& files, b
 
 // The bf16 and nvfp4 rules for shapes no table lists, from the shapes' timings: per band the bf16 configuration
 // least slower than each shape's best on average; for NVFP4 one configuration for every row count (one partition),
-// for K % 128 == 0 and one whose span is 64 for the rest (plain ones: a wide TMA tile runs on sm_120a only, so it
-// goes in a GPU's own table, never in the defaults every GPU takes).
+// for K % 128 == 0 and one whose span is 64 for the rest (plain ones: a wide TMA tile runs on sm_120a only and the
+// weights-as-A kernel on sm_120 only, so they go in a GPU's own table, never in the defaults every GPU takes).
 void print_gemm_rules(const std::vector<std::vector<std::array<double, 4>>>& ms) {
   // the sum over the shapes of a format (NVFP4 with K % 128 == 0 only, if asked) of a configuration's time over
   // the shape's best, in band b
@@ -888,7 +897,9 @@ void print_gemm_rules(const std::vector<std::vector<std::array<double, 4>>>& ms)
     int best = -1;
     double best_s = kInfiniteCost;
     for (int c = 0; c < kFp4ConfigCount; ++c) {
-      if ((span == 64 && kFp4Configs[c].span != 64) || 128 % kFp4Configs[c].span || kFp4Configs[c].bn) continue;
+      if ((span == 64 && kFp4Configs[c].span != 64) || 128 % kFp4Configs[c].span || kFp4Configs[c].bn ||
+          kFp4Configs[c].wa)
+        continue;
       double s = 0;
       for (int b = 0; b < 4; ++b) s += slowdown(1, c, b, span == 128);
       if (s < best_s) best_s = s, best = c;

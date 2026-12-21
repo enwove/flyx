@@ -4324,7 +4324,7 @@ void test_inkling2_moe() {
     const uint8_t** base_table = dev<const uint8_t*>(1);
     const uint8_t* h_base = input;
     CK(cudaMemcpy(base_table, &h_base, sizeof(h_base), cudaMemcpyHostToDevice));
-    for (int count : {1, 4}) {  // one plane; four (the first three a launch, the fourth one of its own)
+    for (int count : {1, 4}) {  // one plane; four in one launch (the first of three blocks, the others of one each)
       GroupedGatherPlanes planes;
       planes.group_experts = split;
       uint8_t* targets[4];
@@ -5072,7 +5072,7 @@ void test_inkling2_moe() {
       }
       // The 37 rows over and over in one pass of 300 (some 75 rows an expert: several 16-row slices and tasks), and
       // in passes of 260 and 257 rows the scratch splits as a sequence's does where a MoE block has an NVFP4 expert
-      // (MoeScratch::chunk_rows: min(R, 256) there, the pass's rows in any other model; moe_chunk_rows, state.cpp),
+      // (MoeScratch::chunk_rows: min(R, 256) there, the pass's rows in any other model; moe_stage_chunk_rows),
       // into 256 rows and a last chunk of 4 or 1: each row has its bits of the 37-row pass.
       // NVFP4 experts also on rows staged in bf16 (the 64-row tasks, k_moe_nvfp4_mma_wide, where they hold some 75
       // rows an expert: several row tiles a task), then again on 16-row tasks (option moe_nvfp4_tile=16): each row's
@@ -7082,10 +7082,14 @@ void test_inkling2_moe() {
       // streams' tree differ by a few float32 steps on each (measured against float64: 2.1e-5 and 7.1e-6 of the
       // largest activation on IQ3_XXS, 2.8e-5 and 1.3e-5 on Q4_K); on Q6_K they are up to 1.3e-4 apart over
       // FLYX_OPS_SEED 0-7, so it gets the 64-row kernel's float64 tolerance above.
-      // At 70 rows the two kernels are held to the float64 tolerance of each: the largest difference is over more
-      // activations than at 19 (IQ4_XS: 1.04e-4).
+      // Each is held to float64 above on the same 8-bit rows, 1.5e-4 apiece, so the two (the same products, a float32
+      // sum in another order) may differ by the two tolerances added: 3e-4, what Q6_K's pair had already (its bound,
+      // 4.5e-4 with the 64-row kernel's 3e-4, is past the 1.3e-4 it reaches).  The pair's own tolerance had been the
+      // largest difference over the seeds measured then (1e-4 at 19 rows, 1.5e-4 at 70: IQ4_XS 1.04e-4), and
+      // FLYX_OPS_SEED=7 gave IQ4_XS 1.67e-4 at 19 rows: the two kernels' 1.08e-4 and 5.9e-5 against float64 added,
+      // each within its tolerance, on either side of it.
       expect(std::string("moe multispan 2304x1152 gate|up moe_mmq vs moe_mmq=0 ") + gbt.name, act_mmq, act_rounds,
-             gu_dt == FLYX_DT_GGML_Q6_K ? 3e-4 : RM > 19 ? 1.5e-4 : 1e-4);
+             3e-4);
       moe_down(d_act_m, IM, wdn, deim, dewm, RM, KM, HM, IM, d_y_m, HM, false, &sm, TL);
       TL.opt = entry_opts;
       Vec ym = down(d_y_m, size_t(RM) * HM);
@@ -10899,9 +10903,13 @@ void test_inkling2_materialize_strata() {
   const int pos_end = 43;
   const int split_pos = 19;
 
-  for (bool fp8 : {false, true}) {
+  for (const kv_storage::KvFormat fmt :
+       {kv_storage::KvFormat::binary16, kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
+    const bool fp8 = fmt == kv_storage::KvFormat::fp8;
+    const bool nvfp4 = fmt == kv_storage::KvFormat::nvfp4;
+    const bool scaled = fp8 || nvfp4;
     for (int grid_mode : {0, 1}) {
-      seed("inkling2_mat_strata", fp8 ? 1 : 0, grid_mode);
+      seed("inkling2_mat_strata", int(fmt), grid_mode);
       const size_t kv_elems = size_t(cap) * nkv * hd;
       const Vec h_k_src_d = randv(kv_elems, 0.7);
       const Vec h_v_src_d = randv(kv_elems, 0.7);
@@ -10912,10 +10920,41 @@ void test_inkling2_materialize_strata() {
       }
       std::vector<double> h_k_exact(kv_elems, 0.0), h_v_exact(kv_elems, 0.0);
 
-      // Prepare exact stored KV (FP8+scales or binary16) on host + GPU + pinned host (host_read) and exact float64 copy.
+      // Prepare exact stored KV (NVFP4+scales, FP8+scales or binary16) on host + GPU + pinned host (host_read) and exact float64 copy.
       void *d_k = nullptr, *d_v = nullptr, *h_k_pin = nullptr, *h_v_pin = nullptr;
       float *d_ks = nullptr, *d_vs = nullptr, *h_ks_pin = nullptr, *h_vs_pin = nullptr;
-      if (fp8) {
+      if (nvfp4) {
+        const size_t pr = ops::kv_nvfp4_row_bytes(nkv, hd);
+        const size_t kv_bytes = size_t(cap) * pr;
+        std::vector<uint8_t> kq4(kv_bytes, 0), vq4(kv_bytes, 0);
+        std::vector<float> ksc(g_elems, 1.f), vsc(g_elems, 1.f);
+        for (int p = 0; p < pos_end; ++p) {
+          ops::kv_nvfp4_pack(&h_k_src[size_t(p) * nkv * hd], nkv, hd, kq4.data() + size_t(p) * pr,
+                             ksc.data() + size_t(p) * nkv);
+          ops::kv_nvfp4_pack(&h_v_src[size_t(p) * nkv * hd], nkv, hd, vq4.data() + size_t(p) * pr,
+                             vsc.data() + size_t(p) * nkv);
+          ops::kv_nvfp4_unpack(kq4.data() + size_t(p) * pr, ksc.data() + size_t(p) * nkv, nkv, hd,
+                               h_k_exact.data() + size_t(p) * nkv * hd);
+          ops::kv_nvfp4_unpack(vq4.data() + size_t(p) * pr, vsc.data() + size_t(p) * nkv, nkv, hd,
+                               h_v_exact.data() + size_t(p) * nkv * hd);
+        }
+        CK(cudaMalloc(&d_k, kv_bytes));
+        CK(cudaMalloc(&d_v, kv_bytes));
+        CK(cudaMalloc(&d_ks, g_elems * sizeof(float)));
+        CK(cudaMalloc(&d_vs, g_elems * sizeof(float)));
+        CK(cudaMemcpy(d_k, kq4.data(), kv_bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_v, vq4.data(), kv_bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaHostAlloc(&h_k_pin, kv_bytes, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_v_pin, kv_bytes, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_ks_pin, g_elems * sizeof(float), cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_vs_pin, g_elems * sizeof(float), cudaHostAllocMapped));
+        std::memcpy(h_k_pin, kq4.data(), kv_bytes);
+        std::memcpy(h_v_pin, vq4.data(), kv_bytes);
+        std::memcpy(h_ks_pin, ksc.data(), g_elems * sizeof(float));
+        std::memcpy(h_vs_pin, vsc.data(), g_elems * sizeof(float));
+      } else if (fp8) {
         std::vector<uint8_t> kq8(kv_elems), vq8(kv_elems);
         std::vector<float> ksc(g_elems), vsc(g_elems);
         for (int p = 0; p < pos_end; ++p) {
@@ -10997,6 +11036,7 @@ void test_inkling2_materialize_strata() {
       KvRef kv_inc{d_k, d_v, d_ks, d_vs, b_inc.kq, b_inc.vq, b_inc.kqs, b_inc.vqs, bits, words, grid_mode};
       KvRef kv_host{h_k_pin, h_v_pin, h_ks_pin, h_vs_pin, b_host.kq, b_host.vq, b_host.kqs, b_host.vqs, bits, words,
                     grid_mode};
+      kv_full.fmt = kv_inc.fmt = kv_host.fmt = fmt;
       kv_host.host_writes = true;
 
       materialize_strata_from_kv(kv_full, nkv, hd, 0, pos_end, 0);
@@ -11095,8 +11135,8 @@ void test_inkling2_materialize_strata() {
       }
       const bool ref_ok = (max_grid_err <= 2e-3) && (code_mismatch == 0);
       const bool all_ok = inc_ok && host_ok && ref_ok;
-      const std::string tag =
-          std::string("materialize_strata ") + (fp8 ? "fp8" : "f16") + " grid=" + std::to_string(grid_mode);
+      const std::string tag = std::string("materialize_strata ") + (nvfp4 ? "nvfp4" : fp8 ? "fp8" : "f16") +
+                              " grid=" + std::to_string(grid_mode);
       std::printf("  %-4s %-48s inc=%d host=%d grid_err=%.2e mismatch=%d\n", all_ok ? "ok" : "FAIL", tag.c_str(),
                   int(inc_ok), int(host_ok), max_grid_err, code_mismatch);
       g_fail += !all_ok;
@@ -11111,7 +11151,7 @@ void test_inkling2_materialize_strata() {
       cudaFree(d_v);
       cudaFreeHost(h_k_pin);
       cudaFreeHost(h_v_pin);
-      if (fp8) {
+      if (scaled) {
         cudaFree(d_ks);
         cudaFree(d_vs);
         cudaFreeHost(h_ks_pin);

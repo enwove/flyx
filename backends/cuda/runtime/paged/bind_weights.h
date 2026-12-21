@@ -128,9 +128,10 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
                                    cudaStream_t st);
 
 // The decode dense ring (decode_dense_ring.cpp) for a round's nodes [begin, end) of `p` on compute stream `st`: begin
-// orders the round's streamed dense objects and copies the first two; acquire, ahead of a node of `block`, waits for
-// its layer's copy, binds the layer to its slot and copies the layer after it into the other; end binds the objects
-// back to their baselines.  No-ops unless the bound decode plan streams dense weights (paged_streamed_dense_decode).
+// orders the round's ring objects (streamed dense layers, CPU dense layers' rests) and copies the first; acquire, ahead
+// of a node of `block`, waits for its object's copy, binds the object to its slot and copies the one after it into the
+// other; end binds the objects back to their baselines.  No-ops unless the bound decode plan streams dense weights or
+// runs dense MLPs on the CPU (paged_streamed_dense_decode).
 void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, size_t end, cudaStream_t st);
 bool decode_dense_will_switch(const flyx_bmodel* m, int block);
 void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st);

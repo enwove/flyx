@@ -84,10 +84,21 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                                 a->scale != 1.f / std::sqrt(float(a->hd))))
       return no("a sparse attention block of head dim 512, reading another's K/V, or with a norm after o, "
                 "proportional rotary or a scale of its own");
+    const KvSpec& kv_spec = m->states.kv[size_t(a->kv)];
+    if (kv_spec.nvfp4() && a->index_state >= 0)
+      return no("NVFP4 K/V on a sparse (QSA) attention layer is not supported yet (--kv fp8 or 16)");
+    if (kv_spec.nvfp4() && !kv_nvfp4_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
+      return no(m->opt.kernels.attention == kAttnPerHead
+                    ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
+                    : "an NVFP4 KV cache needs head dim 256 or less with 1, 2 or 4 query heads per KV head, 6 at head "
+                      "dim 128 or 256, 8 at head dim 64, 128 or 256, or 16 at head dim 128, where an attention "
+                      "block has " + std::to_string(a->nh / a->nkv) + " (" + std::to_string(a->nh) + " over " +
+                      std::to_string(a->nkv) + ") at head dim " + std::to_string(a->hd) +
+                      " (--kv fp8 or 16)");
     // A QSA layer reads FP8 caches of any shape (qsa_selected_attention, in prompt passes too: layers.cpp).  A plain
     // refusal (fail: -1), which the engine's default K/V answers by opening the model again with binary16 caches; an
     // explicit --kv fp8 is refused with it.
-    if (m->states.kv[size_t(a->kv)].fp8 && a->index_state < 0 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
+    if (kv_spec.fp8() && a->index_state < 0 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
                     : "an FP8 KV cache needs head dim 256 or less with 1, 2 or 4 query heads per KV head, 6 at head "
@@ -96,6 +107,8 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                       std::to_string(a->nkv) + ") at head dim " + std::to_string(a->hd) +
                       " (binary16 K/V: --kv 16, which the default --kv takes there)");
   } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
+    if (m->states.kv[size_t(r->kv)].nvfp4())
+      return no("Inkling-2's relative attention reads FP8 or binary16 K/V");
     if (!attention_head_dim(r->hd) || r->nkv < 1 || r->nh % r->nkv || r->d_rel < 1 || r->conv < 2 || r->conv > 64)
       return no("rel_attn dimensions outside what the CUDA kernels take (head dim 32, 64, 128 or 256, conv 2..64)");
   } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
@@ -166,7 +179,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (e->in_norm.offset != e->hidden_norm.offset || e->in_norm.eps != e->hidden_norm.eps)
       return no("the EAGLE-4 gather takes one offset and eps for its two norms");
     if (m->states.ring_width != e->hidden) return no("the EAGLE-4 ring keeps one hidden vector per position");
-    if (m->states.kv[size_t(a.kv)].fp8) return no("the EAGLE-4 cache in binary16 (its window's attention reads it)");
+    if (m->states.kv[size_t(a.kv)].scaled()) return no("the EAGLE-4 cache in binary16 (its window's attention reads it)");
     if (scaled(e->embed))
       return no("an EAGLE-4 drafter beside a scaled embedding (its gather reads the rows unscaled)");
   } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
@@ -181,7 +194,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       if (!a.kv_shared || a.hidden != g->hidden || a.gate || a.lora || !a.post_norm.w || a.sinks || a.qkv_b ||
           (a.window > 0 && a.window < 2))
         return no("a kv-shared MTP layer outside what its draft step runs");
-      if (m->states.kv[size_t(a.kv)].fp8)
+      if (m->states.kv[size_t(a.kv)].scaled())
         return no("the kv-shared MTP drafter reads binary16 K/V caches only (--kv 16)");
     }
   } else if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
@@ -623,11 +636,11 @@ NodeOp node_op(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int 
   return op;
 }
 
-// The rows a node runs on in a (sub-)pass of `rows` from pass row `first`: a paged DFlash2/DSpine context, the rows its
-// tap window holds (draft_context; 0: the slice opens no context step, as its manifest has none), else every row.
+// The rows a node runs on in a (sub-)pass of `rows` from pass row `first`: a DFlash2/DSpine context, the rows of its
+// pass's tap window (draft_context; paged taps or not, the last op_sizing::ring_context_rows of the pass beside a
+// context ring; 0: the slice opens no context step, as its manifest has none), else every row.
 int node_rows(const PagedTapWindow& taps, const flyx_node& nd, const Block* blk, int first, int rows) {
-  if (!taps.active() || nd.kind != FLYX_NODE_CONTEXT || !blk || !std::holds_alternative<DFlashBlock>(*blk))
-    return rows;
+  if (nd.kind != FLYX_NODE_CONTEXT || !blk || !std::holds_alternative<DFlashBlock>(*blk)) return rows;
   return tap_slice_rows(taps, first, rows, 0).rows;
 }
 
@@ -1088,8 +1101,8 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   // The node after the last a split round's part runs is the other part's: what a node reads of the next one (its
   // fusions and warm-ups) is the whole round's.
   const size_t look_end = carry ? ps.p->nodes.size() : end;
-  // A decode plan streaming dense weights: each streamed layer copied a layer ahead into the decode dense ring, bound
-  // ahead of its first node (bind_weights.h decode_dense_*).
+  // A decode plan streaming dense weights or running dense MLPs on the CPU: each streamed layer, or a CPU layer's rest,
+  // copied a layer ahead into the decode dense ring, bound ahead of its first node (bind_weights.h decode_dense_*).
   const bool dense_ring = ps.round && s->m->paged_streamed_dense_decode;
   paged::DecodeDenseRoundGuard dense_ring_guard(bm, ps.p, begin, end, cur.v.L.st, dense_ring);
   for (size_t i = begin; i < end; ++i) {
@@ -1625,7 +1638,8 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       else draft_context(ps, std::get<DFlashBlock>(*b));
       break;
     case FLYX_NODE_ACCEPT: {
-      const bool conf = ps.p->has_draft && !ps.p->tree && ps.draft_conf;
+      // A drafted round's confidences (a selector tree's: its drafts' edge probabilities, TreeCalibration's to learn).
+      const bool conf = ps.p->has_draft && (!ps.p->tree || ps.p->selector_tree) && ps.draft_conf;
       const float* dp = conf ? s->draft_prob : nullptr;
       const float* dm = conf ? s->draft_margin : nullptr;
       const int w = ps.width();
@@ -1777,6 +1791,13 @@ int explicit_prefill_layout(flyx_bmodel* m, const flyx_program& prog, LayerMajor
   *out = prefill_layout(m, prog.max_rows, prog.sub_rows, *out);
   return 0;
 }
+
+// A prefill plan with row buffers of its own (a prefill loan's, flyx_program::temporary, or an explicit layer-by-layer
+// one): lower allocates them, with the pass rings its passes past a session's sliding-window ring room take
+// (LayerMajor::pass_rings), and a quote of the plan prices them.  Another borrows the shared buffers, which hold none.
+bool owns_prefill_buffers(const flyx_program& prog) {
+  return prog.temporary || prog.order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+}
 }  // namespace
 
 int prefill_workspace_quote(flyx_bmodel* m, const flyx_program* prog, bool assume_ws_in_arena, uint64_t* bytes,
@@ -1785,6 +1806,7 @@ int prefill_workspace_quote(flyx_bmodel* m, const flyx_program* prog, bool assum
   try {
     LayerMajor lm;
     if (const int rc = explicit_prefill_layout(m, *prog, &lm); rc != 0) return rc;
+    lm.pass_rings = owns_prefill_buffers(*prog);
     // When the active prefill PagedRuntime reserves carried prefill buffers inside stream_arena [0, carried),
     // lower_prefill allocates 0 bytes outside DevicePool (prefill_workspace returns *bytes = 0 while
     // prefill_carried_workspace still reports the real carried size so core can size the arena prefix).
@@ -1920,6 +1942,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       if (eagle && prog->width < FLYX_MAX_ROWS - 1)
         return fail("lower: EAGLE-4 drafts trees of " + std::to_string(FLYX_MAX_ROWS - 1) + " drafts");
       p->tree = p->drafted_tree = p->has_draft = true;
+      p->selector_tree = f != nullptr;
       most = FLYX_MAX_ROWS - 1;
     } else if (n.kind == FLYX_NODE_DRAFT) {
       if (n.arg1 != 0) return fail("lower: unknown draft node option " + std::to_string(n.arg1));
@@ -1986,8 +2009,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     // A temporary plan (a prefill loan's) has row buffers of its own: growing the shared ones while sessions live would
     // keep the old pieces mapped beside the new until every session let go of them (ensure_prefill_rows).  It is not
     // one of prefill_plans: the shared buffers' rows are the other plans'.
-    if (prog->temporary || explicit_layer) {
+    if (owns_prefill_buffers(*prog)) {
       p->owned_layer_major = explicit_layout;
+      p->owned_layer_major.pass_rings = true;
       if (const int rc = alloc_prefill_buffers(m, p.get(), prog->max_rows); rc != 0) return rc;
       if (!p->temporary) {
         try {

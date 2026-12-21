@@ -15,6 +15,10 @@ namespace flyx::cuda {
 // map encoder, the kernels' shared memory).  Per device, probed once.
 bool gemm_i8_row_tma_supported();
 
+// Whether gemm_blocks (direct float32 -> per-row INT8 path) takes Q8_0 weight W on `rows` rows of width K under L's
+// tuning and target-only scratch bounds.  A query: no launch.
+bool gemm_blocks_i8_row_f32_takes(const BlockMat& W, int K, int rows, const Launch& L);
+
 // ---- Q8_0 -> per-row INT8 (one pass over the codes) ----
 // A row's per-row scale d = max over its blocks of |block scale|, and each code q' = rn(q * (s_b * rn(1 / d))) (each
 // product rounded to nearest, ties to even), so |q'| <= |q| (|s_b / d| <= 1 to within one rounding): no code

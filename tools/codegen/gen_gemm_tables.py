@@ -148,7 +148,18 @@ An NVFP4 configuration may name the wide-tile TMA kernel (``bn``, ``cw``,
 ``stages`` and ``split``, FP4_TMA; a rule names it with the same keys): it runs
 where the GPU (sm_120a) and the call allow it, and the plain kernel of the
 configuration's ``nt``, ``warps`` and ``unroll`` elsewhere, both with the bits
-of its span and chunks.
+of its span and chunks.  ``split = 1`` shares each tile's chunks among the
+persistent blocks (every SM busy where the tiles are fewer than the SMs) through
+partial sums a round set holds only where its GPU's table names such a shape
+rule (kNvfp4SplitFloats: the most any of them keeps), so a family rule names
+none, and a split rule takes at most ROUND_COUNTS tiles x consumer warps.
+
+An NVFP4 configuration may name the weights-as-A kernel (``wa = 1``, an even
+``nt`` and no TMA keys; a rule names it the same way): for 1..8 rows, on code
+compiled for sm_120, k_gemm_skinny_fp4_wa multiplies the block's 8 nt weight
+rows as the MMA's A operand (16 a tile) by the rows as its B, half the plain
+kernel's MMAs; for 9..16 rows and on other GPUs the plain kernel of its ``nt``,
+``warps`` and ``unroll`` runs.  Both give the bits of its span and chunks.
 
 bf16 GEMMs of 17..64 rows run on k_gemm_skinny_mt (``bf16_mt``: tile, chunks,
 unroll, input parts), with rules of their own by the rows and, per shape, as
@@ -220,13 +231,22 @@ BF16_KEYS = ("nt", "warps", "unroll")
 # more than k_min and at most k_max.
 BF16_BOX = {"n_min": 0, "n_max": INF, "k_min": 0, "k_max": INF}
 MT_KEYS = ("nt", "chunks", "unroll", "parts")
-FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll", "bn", "cw", "stages", "split")
+FP4_KEYS = ("span", "chunks", "nt", "warps", "unroll", "bn", "cw", "stages", "split", "wa")
 # An NVFP4 configuration's wide-tile TMA kernel (gemm_decode_nvfp4_tma.cu, sm_120a): weight rows a block (bn, 0: none),
-# consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; split 1: blocks
-# share tiles' chunks through the round scratch.  Left out: none (the plain kernel).  The plain kernel's nt, warps
-# and unroll serve where the TMA kernel cannot run (other GPUs, K % 256 != 0): the same bits either way.
-FP4_DEFAULTS = {"bn": 0, "cw": 0, "stages": 0, "split": 0}
-FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4)}
+# consumer warps (cw) and stages, the instances FLYX_FP4_TMA_INSTANCES compiles, for spans of 128; bn / cw weight rows
+# a consumer warp (1, 2 or 4 MMA tiles of 16 that share its reads of the rows; the same bits); split 1: blocks share
+# tiles' chunks through the scratch's fp4_parts, which a round set holds where its GPU's table names such a rule
+# (nvfp4_split_floats); a family rule names none.  Left out: none (the plain kernel).  The plain kernel's nt, warps and
+# unroll serve where the TMA kernel cannot run (other GPUs, K % 256 != 0): the same bits either way.
+# wa 1: the weights-as-A kernel (k_gemm_skinny_fp4_wa, gemm_decode.cu) for 1..8 rows on sm_120 code, the same nt
+# (even: pairs of 8-row tiles make its A tiles of 16 weight rows), warps and unroll; left out: 0, none.
+FP4_DEFAULTS = {"bn": 0, "cw": 0, "stages": 0, "split": 0, "wa": 0}
+# The bits of a family's kReach* mask where it is not 32 (unsigned): the NVFP4 configurations' (kReachFp4Skinny,
+# unsigned long long), whose TMA tiles over three K partitions outgrew 32.
+REACH_BITS = {"fp4": 64}
+FP4_TMA = {(0, 0, 0), (128, 8, 3), (64, 4, 4), (128, 4, 3), (256, 8, 2), (256, 4, 2)}
+# The counters every scratch holds for split launches, one a tile's consumer warp (kernels.cuh: kRoundCounts).
+ROUND_COUNTS = 4608
 BLOCKS_KEYS = ("nt", "nw", "kw")
 Q8_KEYS = ("bn", "qk", "bm")
 ROUND_KEYS = ("rows", "columns", "ahead", "warps", "staged", "parts")
@@ -317,12 +337,15 @@ class Compiled:
         self.bf16 = [key(c, BF16_KEYS) for c in cand["bf16_skinny"]]
         self.fp4 = [fp4_key(c) for c in cand["nvfp4_skinny"]]
         for c in self.fp4:
-            span, chunks, nt, warps, _, bn, cw, stages, split = c
+            span, chunks, nt, warps, _, bn, cw, stages, split, wa = c
             if span not in (64, 128) or chunks % warps:
                 raise SystemExit(f"{where}: bad nvfp4 configuration {c}")
             if (bn, cw, stages) not in FP4_TMA or split not in (0, 1) or (bn and span != 128) or (split and not bn):
                 raise SystemExit(f"{where}: an nvfp4 configuration's TMA kernel takes (bn, cw, stages) of "
                                  f"{sorted(FP4_TMA - {(0, 0, 0)})}, span 128 and split 0 or 1 (none: all left out): {c}")
+            if wa not in (0, 1) or (wa and (nt % 2 or bn)):
+                raise SystemExit(f"{where}: an nvfp4 configuration's weights-as-A kernel takes wa 0 or 1, and wa 1 an "
+                                 f"even nt (A tiles of 16 weight rows) and no TMA keys: {c}")
         if len(set(self.fp4)) != len(self.fp4):
             raise SystemExit(f"{where}: an nvfp4 configuration listed twice")
         for c in self.bf16:
@@ -362,8 +385,9 @@ class Compiled:
                              f"with units 1 or 2, each configuration once; got {self.moe}")
         for fam, items in (("bf16", self.bf16), ("fp4", self.fp4), ("blocks", self.blocks),
                            ("blocks_q8", self.q8), ("rounds", self.rounds), ("moe_dp4a", self.moe)):
-            if len(items) >= 32:
-                raise SystemExit(f"{where}: {fam}: {len(items)} candidates exceeds 32-bit reachability mask")
+            bits = REACH_BITS.get(fam, 32)
+            if len(items) >= bits:
+                raise SystemExit(f"{where}: {fam}: {len(items)} candidates exceeds {bits}-bit reachability mask")
 
 
 def skinny_l1_of(r: dict, where: str) -> int:
@@ -426,14 +450,48 @@ def mt_rules(rules, where, c: Compiled, family: str):
 
 
 def nvfp4_rules(d, where, c: Compiled):
-    """The configuration of NVFP4 shapes no table lists: (K % 128 == 0, otherwise), one each, so one partition."""
+    """The configuration of NVFP4 shapes no table lists: (K % 128 == 0, otherwise), one each, so one partition.  No
+    split: the partial sums a round set holds are sized by the shapes its table lists (nvfp4_split_floats)."""
     out = []
     for name, k_mult in (("nvfp4_k128", 128), ("nvfp4_k64", 64)):
         k = fp4_key(d[name])
         if k not in c.fp4 or k_mult % k[0]:
             raise SystemExit(f"{where}: {name} is a compiled configuration whose span divides {k_mult}: {d[name]}")
+        if k[8]:
+            raise SystemExit(f"{where}: {name} names no split configuration (a shape no table lists has no partial "
+                             f"sums sized for it, kNvfp4SplitFloats): {d[name]}")
         out.append(c.fp4.index(k))
     return tuple(out)
+
+
+def nvfp4_split_floats(n, hi, cfg):
+    """The floats an NVFP4 rule's configuration keeps for its partial sums at n columns and up to hi rows: the
+    TMA kernel's split schedule, every chunk of every tile of bn weight rows, a consumer warp's accumulators as its
+    lanes hold them, a tile of 8 rows (1..8 rows) or two (9..16); 0 without one (kernels.cuh:
+    gemm_fp4_tma_split_floats, the same rule)."""
+    chunks, bn, cw, split = cfg[1], cfg[5], cfg[6], cfg[8]
+    tiles = -(-n // bn) if bn else 0
+    if not split or not bn or tiles * cw > ROUND_COUNTS:
+        return 0
+    return chunks * tiles * bn * (16 if hi > 8 else 8)
+
+
+def split_floats_by_sku(skus, rules, c: Compiled):
+    """Each table's ScratchRoom::fp4_parts (kNvfp4SplitFloats): the most floats an NVFP4 shape rule it runs keeps
+    (nvfp4_split_floats; a shape whose K the TMA kernel does not take, K % 256, none), the rules of a shape as
+    shape_rule finds them, its own, else those of the nearest table it inherits that lists the shape."""
+    out = []
+    for sid in range(len(skus)):
+        listed, most, s = set(), 0, sid
+        while s >= 0:
+            own = [r for r in rules if r[0] == s and r[1] == 1 and (r[2], r[3]) not in listed]
+            for _, _, n, k, _, hi, cfg, _ in own:
+                if k % 256 == 0:
+                    most = max(most, nvfp4_split_floats(n, hi, c.fp4[cfg]))
+            listed |= {(r[2], r[3]) for r in own}
+            s = skus[s][2]
+        out.append(most)
+    return out
 
 
 def blocks_rules(rules, where, c: Compiled):
@@ -769,6 +827,10 @@ def shape_rules(path, t, sid, c: Compiled):
                 parts.add(k[:2])
                 if g["k"] % k[0]:
                     raise SystemExit(f"{path}: span {k[0]} does not divide K={g['k']}")
+                if k[8] and -(-g["n"] // k[5]) * k[6] > ROUND_COUNTS:
+                    raise SystemExit(f"{where} rows {r['rows']}: a split configuration takes at most {ROUND_COUNTS} "
+                                     f"tiles x consumer warps (the scratch's counters, kRoundCounts), else it would "
+                                     f"run whole tiles: {r}")
             if cfg < 0:
                 raise SystemExit(f"{path}: {g['format']} {g['n']}x{g['k']} rows {r['rows']}: configuration "
                                  f"{ {k: r[k] for k in (FP4_KEYS if fmt == 1 else BF16_KEYS) if k in r} } is not in candidates")
@@ -1228,7 +1290,8 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
 
 def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
          expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts,
-         blocks_decode_once=(), prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=()) -> str:
+         blocks_decode_once=(), prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=(),
+         split_floats=()) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku); built: the
     compute capabilities the build compiles device code for (parse_built_archs; None: unknown)."""
     out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
@@ -1244,7 +1307,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
 
     emit_xmacro("FLYX_BF16_SKINNY", "X(index, nt, warps, unroll)", c.bf16)
     emit_xmacro("FLYX_BF16_MT", "X(index, nt, chunks, unroll, parts)", c.mt)
-    emit_xmacro("FLYX_FP4_SKINNY", "X(index, span, chunks, nt, warps, unroll, bn, cw, stages, split)", c.fp4)
+    emit_xmacro("FLYX_FP4_SKINNY", "X(index, span, chunks, nt, warps, unroll, bn, cw, stages, split, wa)", c.fp4)
     emit_xmacro("FLYX_BLOCKS_SKINNY", "X(index, nt, nw, kw)", c.blocks)
     emit_xmacro("FLYX_BLOCKS_Q8", "X(index, bn, qk, bm)", c.q8)
     emit_xmacro("FLYX_BLOCKS_ROUND", "X(index, rows, columns, ahead, warps, staged, parts)", c.rounds)
@@ -1276,6 +1339,11 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("};")
     rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
     out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
+    out.append("// The floats of an NVFP4 round set's partial sums (ScratchRoom::fp4_parts, the TMA GEMM's split "
+               "schedule): the most a shape rule the table runs keeps (0: none names a split configuration).")
+    floats = list(split_floats) or [0] * max(1, len(skus))
+    out.append("inline constexpr unsigned long long kNvfp4SplitFloats[] = {"
+               + ", ".join(f"{v}ull" for v in floats) + "};")
     out.append("// The guessed experts a round asks L2 for before a sparse MoE, a one-row round and a round of more rows "
                "(0: the options' defaults); the blocks a launch's weights are asked of L2 from ahead of it (0: none are); "
                "the rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the least "
@@ -1480,9 +1548,11 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append(f"inline constexpr unsigned kReachBlocksSkinny[{n_buckets}] = {{" +
                ", ".join(f"{v:#x}u" for v in reach["blocks_skinny"]) + "};")
     out.append("inline constexpr unsigned kReachBf16Mt[7] = {" + ", ".join(f"{v:#x}u" for v in reach["mt"]) + "};")
-    for name, key_name in (("kReachBf16Skinny", "bf16"), ("kReachFp4Skinny", "fp4")):
-        out.append(f"inline constexpr unsigned {name}[{n_buckets}][2] = {{" +
-                   ", ".join(f"{{{lo:#x}u, {hi:#x}u}}" for lo, hi in reach[key_name]) + "};")
+    # The NVFP4 configurations' mask holds 64 (REACH_BITS), the others' 32.
+    for name, key_name, ctype, suffix in (("kReachBf16Skinny", "bf16", "unsigned", "u"),
+                                          ("kReachFp4Skinny", "fp4", "unsigned long long", "ull")):
+        out.append(f"inline constexpr {ctype} {name}[{n_buckets}][2] = {{" +
+                   ", ".join(f"{{{lo:#x}{suffix}, {hi:#x}{suffix}}}" for lo, hi in reach[key_name]) + "};")
     out.append("}  // namespace flyx::cuda::tables")
     return "\n".join(out) + "\n"
 
@@ -1666,7 +1736,7 @@ def main(argv=None) -> int:
     text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs, expert_prefill,
                 attention_rows, flash_gqa_split, gdn, sku_counts=sku_counts,
                 blocks_decode_once=blocks_decode_once, prefill_shapes=prefill_shapes, gdn_round=gdn_round,
-                built=built, w4a4_tma=w4a4_tma, i8_row=i8_row)
+                built=built, w4a4_tma=w4a4_tma, i8_row=i8_row, split_floats=split_floats_by_sku(skus, rules, c))
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:

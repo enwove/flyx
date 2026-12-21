@@ -47,16 +47,10 @@ TransferLanes* paged_lanes(const flyx_bmodel* m) noexcept;
 // its bytes unknown).
 SparseKvHome strata_page_home(const KvBuf& b);
 SparseKvHome qsa_exact_home(const QsaCache& c, int cap = 0);
-// A session's sparse homes (every pageable Strata layer's, every hosted QSA layer's), summed by indexer.
-SparseHomeBudget sparse_home_budget(const flyx_seq* s);
-// Shadow accounting: `home`'s traits against what was allocated for it (home_bytes_match).  Counts the check and any
-// mismatch (home_reconcile_for_test); a mismatch is reported on stderr when `verbose`.  Changes nothing.
+// Shadow accounting: `home`'s traits against what was allocated for it (home_bytes_match); a mismatch is reported on
+// stderr when `verbose`.  Changes nothing.
 void reconcile_home_bytes(const SparseKvHome& home, const HomeAllocated& allocated, bool verbose,
                           const char* where) noexcept;
-struct HomeReconcileCounts {
-  uint64_t checked = 0, mismatched = 0;
-};
-HomeReconcileCounts home_reconcile_for_test();
 
 // Positions [lo, hi) (none before the home's origin) between a home and the device cells `cells` (KvRef::slot_of's
 // ring: KvBuf::ref()), run by run (for_each_cell_run): K, V, then the scales of an FP8 home, ordered on stream `st`.
@@ -86,7 +80,12 @@ class SparseKvFetcher {
   static interfaces::SparseKvTier tier_of(const KvBuf& kb);
 
   // Conservative dry-run memory estimates for seq_size() accounting (AGENTS.md): the layouts sync_bindings allocates
-  // (tail_ring_bytes, page_gather_layout, page_drain_bytes) at the widest layer's dims.
+  // (tail_ring_bytes, page_gather_layout_head, page_drain_bytes) at the widest layer's dims.
+  static size_t estimate_vram_bytes_row(int n_global_layers, int nkv_most, size_t row_most, bool scaled, int max_rows,
+                                        int sel_stride);
+  static size_t estimate_pinned_bytes_row(int n_global_layers, int nkv_most, size_t row_most, size_t head_bytes_most,
+                                          bool scaled, int max_rows, int wide_rows, int sel_stride);
+  static size_t estimate_materialize_bytes_row(int cap, int nkv_most, size_t row_most, bool scaled);
   static size_t estimate_vram_bytes(int n_global_layers, int nkv_most, int hd_most, int elem_most, bool fp8,
                                     int max_rows, int sel_stride);
   static size_t estimate_pinned_bytes(int n_global_layers, int nkv_most, int hd_most, int elem_most, bool fp8,
@@ -136,8 +135,8 @@ class SparseKvFetcher {
   };
 
   void set_session_ext_bytes(std::atomic<size_t>* counter, size_t& slot, size_t next) noexcept;
-  // The gather's head (page_gather_layout) and each bound layer's drain (page_drain_bytes), in one mapped block.
-  void ensure_gather_pinned(size_t max_misses, int hd_most, int elem_most, const std::vector<PageDrainBytes>& drains);
+  // The gather's head (page_gather_layout_head) and each bound layer's drain (page_drain_bytes), in one mapped block.
+  void ensure_gather_pinned(size_t max_misses, size_t head_bytes_most, const std::vector<PageDrainBytes>& drains);
 
   struct PoolBufDeleter {
     void operator()(PoolVmmBuf* p) const noexcept;

@@ -59,7 +59,7 @@ struct WorkBatch {
   // round): the rounds a decode plan's pageable expert stage is priced for (core/plan/pageable_stage.h).
   int widest_round_rows = 0;
   bool is_decode_round = false;    // true for steady narrow decode/speculative rounds; false for wide prompt passes
-  bool kv_fp8 = true;
+  kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
   bool kv_draft = false;           // model/session supports a sparse KV indexer (e.g. 2-bit draft KV)
   std::optional<interfaces::KvIndexerSpec> kv_indexer;  // indexer-agnostic parameters (nullopt -> generic defaults)
   std::optional<bool> force_kv_indexed;  // nullopt = auto planner choice; false = force exact; true = force indexed
@@ -202,8 +202,9 @@ struct UnifiedPlan {
   std::unordered_set<uint64_t> host_compute_keys;
   std::unordered_set<uint64_t> off_gpu_keys;
   uint64_t held_peak_bytes = 0;
-  // A decode plan's dense ring (the backend's decode dense ring: two pool-granule slots of its largest streamed dense
-  // object), inside held_peak_bytes in place of the walk's arena share, which phase 1 does not map; 0 without one.
+  // A decode plan's dense ring (the backend's decode dense ring: two pool-granule slots of the largest streamed dense
+  // object or CPU layer's rest it carries), inside held_peak_bytes in place of the walk's arena share, which phase 1
+  // does not map; 0 without one.
   uint64_t decode_ring_bytes = 0;
   HandPlan hand_plan;
   // Move from the bound layout (RuntimeStateSnapshot::active_weights) into this plan, priced before the plan won any
@@ -232,6 +233,19 @@ struct UnifiedPlan {
   bool prefill_depth_probe_truncated = false;
   bool prefill_depth_probe_won = false;
 };
+
+// Whether a solved layout keeps every weight of the model on the device: each weight object (the target's and its
+// drafters') Keep::resident, none streamed, read in place from host memory or computed on the CPU (by its walk plan;
+// by its layer summary where it carries no manifest).  A plan not solved holds none.
+bool holds_every_weight(const UnifiedPlan& plan);
+
+// Whether a load keeps its draft trees (EngineOptions::draft_trees).  Asked for (--draft-trees, FLYX_DRAFT_TREES=1):
+// always.  On only by default (Model::draft_trees_by_default): while the decode layout the load solved with them holds
+// every weight on the device (holds_every_weight).  Their rounds' graphs and rows take device memory the weights would
+// have, and a model that already reads weights over the link pays that link again for each extra row a tree verifies,
+// so where any weight is off the device the load runs chains.  No layout solved (a host backend, no measured speeds):
+// kept, nothing is off a device.
+bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout);
 
 // Callbacks connecting UnifiedPlanner to a model's manifest & per-step work without leaking models/ into core/plan/.
 using BuildManifestForRequestFn = std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)>;
@@ -409,7 +423,7 @@ class UnifiedPlanner {
     // The request geometry's own price (not the canonical geometry's, which may hold an older quote): decode layout's step
     // time bills the hosted caches' fetches by it.
     KvGeometryPrice kv_price;
-    bool kv_fp8 = true;
+    kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
     bool kv_draft = false;
     uint8_t force_kv_indexed_mode = 0;  // 0 = auto, 1 = exact, 2 = indexed
     bool prev_kv_indexed = false;
@@ -469,7 +483,7 @@ class UnifiedPlanner {
     uint64_t speeds_version = 0;   // HardwareSpeeds::version: the replanning signal (>= 15% drift)
     uint64_t price_revision = 0;   // HardwareSpeeds::price_revision: any priced rate the solve read changed
     uint32_t active_classes_mask = 0;
-    bool kv_fp8 = true;
+    kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
     bool kv_draft = false;
     bool speculation = false;
     int expert_group_size = 8;

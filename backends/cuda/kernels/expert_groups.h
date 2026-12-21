@@ -60,7 +60,7 @@ int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_m
                                    const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
                                    bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                                    const ExpertGroupTable* gt_up = nullptr, MoeStaged* staged = nullptr,
-                                   int grouped_in = 0);
+                                   int grouped_in = 0, int terms = kMoeA4Terms);
 
 // Scalar-gated shared expert addition fused into the per-chunk weighted sum of a grouped NVFP4 down pass
 // (replaces the intermediate routed buffer write + shared_expert_add(x, input, router, expert, base=down_out)).
@@ -79,7 +79,7 @@ struct SharedExpertSum {
 void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                  const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
                                  int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped = 0,
-                                 SharedExpertSum shared = {});
+                                 SharedExpertSum shared = {}, int terms = kMoeA4Terms);
 // moe_bank_down_grouped_nvfp4 with `shared` for a prefill pass whose next node, in the same step, takes the sum
 // (regions/layers.cpp: the HC SCATTER after the MoE, hc_moe_scatter): where one chunk of the W4A4 path holds every
 // row, its binary16 pairs stay in sc->down16 and nothing is summed (true: the caller owes moe_sum_slots_shared's sum

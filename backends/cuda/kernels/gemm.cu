@@ -264,6 +264,9 @@ bool gemm_skinny_l1(int tuning, int N, int K, int rows, bool listed) {
 size_t gemm_tuning_nvfp4_planes_at(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;
 }
+size_t gemm_tuning_nvfp4_split_floats(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kNvfp4SplitFloats[tuning]) : 0;
+}
 
 bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, uint64_t* free_bytes) {
   if (top_k < 1 || n_experts < 1) return false;
@@ -674,6 +677,13 @@ void gemm_fp4_presplit(const uint8_t* Q, const uint8_t* S, const float* RS, int 
   else
     gemm_fp4_skinny_cfg(pick_config(opts(L).tuning, 1, N, K, rows), nullptr, K, Q, S, RS, N, K, y, ldy, rows,
                         accumulate, L);
+}
+
+// gemm_fp4's and gemm_fp4_presplit's configuration for the 2 I gate|up columns: theirs for those rows, so the GLU's g
+// and u have their bits (the same K partition and kernel).
+void gemm_fp4_glu(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
+                  int rows, int act, bool exact, const Launch& L) {
+  gemm_fp4_glu_cfg(pick_config(opts(L).tuning, 1, 2 * I, K, rows), x, ldx, Q, S, RS, I, K, out, rows, act, exact, L);
 }
 
 void gemm_fp4(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,

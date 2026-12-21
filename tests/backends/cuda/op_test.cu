@@ -26,6 +26,9 @@
 
 namespace flyx::optest {
 void test_attention_swa();
+void test_attention_rows_packed();
+void test_attention_flash_packed();
+void test_attention_flash_tiles();
 }  // namespace flyx::optest
 
 using namespace flyx::optest;
@@ -162,12 +165,28 @@ void test_attention_family() {
   test_attention_fp8(256, 64, 16, 2, 7, 2048, 1e7);  // Qwen4's heads, a few dense rows of a prompt pass
   test_attention_fp8(128, 128, 16, 2, 100, 50, 5e6, false);  // MiniCPM5-1B's layer, no q/k norms: a prefill chunk
   test_attention_fp8(128, 128, 16, 2, 1, 1000, 5e6, false);  // ... decode
+  std::printf("attention, nvfp4 kv cache\n");
+  test_attention_nvfp4(32, 8, 4, 2, 5, 9, 1e7);             // tiny padding case (32x2 -> 48 B)
+  test_attention_nvfp4(64, 64, 64, 8, 16, 300, 1e6, false); // gpt-oss global shape, no q/k norms
+  test_attention_nvfp4(64, 64, 64, 8, 70, 200, 1e6, false); // gpt-oss prefill (must skip binary16 k_attn_prep_pass)
+  test_attention_nvfp4(128, 0, 32, 2, 16, 300, 5e5);        // Muse Glimmer global G=16 verify
+  test_attention_nvfp4(128, 0, 32, 2, 100, 200, 5e5);       // Muse Glimmer global G=16 prefill
+  test_attention_nvfp4(128, 64, 32, 8, 16, 300, 1e6);       // Llama / Qwen3 128x8
+  test_attention_nvfp4(128, 64, 64, 8, 9, 300, 1e6);        // Qwen3-32B G=8
+  test_attention_nvfp4(128, 128, 16, 2, 100, 50, 5e6, false);  // no q/k norms prefill
+  test_attention_nvfp4(256, 64, 24, 4, 16, 300, 1e7);       // Qwen3.5/3.8-27B G=6 verify
+  test_attention_nvfp4(256, 64, 24, 4, 70, 400, 1e7);       // Qwen3.5/3.8-27B G=6 prefill
+  test_attention_nvfp4(256, 64, 16, 2, 7, 500, 1e7);        // G=8 at head dim 256
+  test_attention_nvfp4(256, 64, 8, 4, 37, 300, 1e7);        // G=2 at head dim 256
   // A tree round of more than 16 rows: MiniCPM5-1B's layer, then about rows_attention_from (some rows on tensor
   // cores), then four query heads a KV head.
   test_attention_tree(128, 16, 2, 300);
   test_attention_tree(128, 16, 2, 8180);
   test_attention_tree(64, 16, 4, 1000);
   test_attention_swa();
+  test_attention_rows_packed();
+  test_attention_flash_packed();
+  test_attention_flash_tiles();
   std::printf("strata attention\n");
   test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile
@@ -180,6 +199,11 @@ void test_attention_family() {
   test_strata(128, 16, 2, 5, 500, 2, false);   // head dim 128, G = 8
   test_strata(128, 32, 2, 16, 1000, 2, false); // Muse Glimmer 1.5's global layer (G = 16, DFlash2 16 rows)
   test_strata(128, 32, 2, 5, 500, 3, true);    // Muse Glimmer 1.5's global layer, 3 bits, FP8 cache
+  // NVFP4 K/V caches across VRAM-resident, hot-cache (k_strata_fill), pageable host gather, and Gate 4 (R=1 vs R=16):
+  test_strata(128, 32, 2, 16, 500, 2, kv_storage::KvFormat::nvfp4);  // Muse Glimmer global (HD=128, G=16, DPL=4)
+  test_strata(256, 24, 4, 16, 500, 3, kv_storage::KvFormat::nvfp4);  // Qwen3.8 27B (HD=256, G=6, DPL=8, compact3 too)
+  test_strata(64, 8, 2, 3, 300, 2, kv_storage::KvFormat::nvfp4);     // HD=64 (DPL=2)
+  test_strata(32, 4, 2, 5, 100, 3, kv_storage::KvFormat::nvfp4);     // tiny model (HD=32, DPL=1)
   test_strata(64, 8, 2, 3, 300, 3, true);      // head dim 64 (the layout's shared words)
   test_strata(32, 4, 2, 5, 100, 3, false);     // the tiny model's
   // A round whose later rows fill one split more than its first (129 keys after 128, 257 after 256): their splits are
@@ -228,21 +252,28 @@ int report_result() {
 
 void run_shard_gemm() {
   test_gemm();
+  test_gemm_fp4_glu();  // the NVFP4 decode gate|up GEMM with the GLU in its epilogue
   test_gemm_round();
   test_gemm_tables_compiled();
   test_gemm_tuning_auto();
   test_quantize_nvfp4();
   test_quantize_rows_nvfp4_widths();
+  test_rmsnorm_nvfp4();             // the fused norm's NVFP4 planes == rmsnorm, then quantize_rows_nvfp4
   test_gemm_w4a4(200, 384, 512);   // rows and columns not multiples of the 128 x 128 tile
   test_gemm_w4a4(256, 256, 2560);
   test_gemm_w4a4(130, 256, 384);   // K no multiple of 256: the 128-value stages
   test_gemm_glu(40, 136, 96);      // a partial tile; NVFP4 scales the slow way (K % 256 != 0)
   test_gemm_glu(200, 384, 512);    // W4A4 too
+  test_gemm_glu(23, 384, 512);     // a short pass: its 128-row tiles, not the TMA pipeline's blocks of 256
   test_gemm_glu(300, 1024, 2560);
   test_gemm_fp8(1000, 2560);       // a partial column tile
   test_draft_pick(20000, 512, true);
   test_draft_pick(200, 256, false);
   test_draft_pick(3000, 5120, false, false);  // K 5120 (the 27B's): the one-row tables past 48 KB of shared memory
+  // bf16 heads of every width pick from their 1-bit copy, the exact scores' loads 4096 values a pass: one pass, a
+  // short second one, two whole ones
+  for (int K : {4096, 5120, 8192}) test_draft_pick(2048, K, true);
+  test_draft_pick(5000, 6656, true);  // a second pass of 2560, and a wide pick's 1024 candidates
   test_draft_pick_rough(20000, 512);          // EAGLE-4's candidate head
   test_draft_pick_blocks();
   test_draft_pick_fp4();  // a head kept as NVFP4 planes (HeadBlock::wn)
@@ -389,7 +420,7 @@ int main(int argc, char** argv) {
                  "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
-                 "gemma4|nemotron_h|moe_lora|prefill_shapes|sampling]\n");
+                 "gemma4|nemotron_h|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

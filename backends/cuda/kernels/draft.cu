@@ -15,31 +15,96 @@
 namespace flyx::cuda {
 namespace {
 
-__global__ void k_grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H,
-                               int taps, int group, float* y, int ldy, int accumulate) {
-  pdl_trigger();
-  const int r = blockIdx.y;
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (c >= H) return;
-  const int G = H / group;
-  float acc = 0.f;
-  for (int t = 0; t < taps && t <= r; ++t)
-    acc += (base[size_t(t) * H + c] + delta[size_t(r) * ld_delta + t * G + c / group]) * x[size_t(r - t) * ldx + c];
-  float* dst = y + size_t(r) * ldy + c;
-  *dst = accumulate ? *dst + acc : acc;
+inline int pow2_shift(int v) {
+  if (v <= 0 || (v & (v - 1)) != 0) return -1;
+  int s = 0;
+  while ((1 << s) < v) ++s;
+  return s;
 }
 
-__global__ void k_grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base,
-                                     int H, int taps, int group, Out out) {
+__global__ void k_grouped_conv(const float* x, int ldx, const float* delta, int ld_delta,
+                               const float* __restrict__ base, int H, int taps, int group, int group_shift, float* y,
+                               int ldy, int accumulate) {
+  pdl_trigger();
   const int r = blockIdx.y;
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= H) return;
   const int G = H / group;
+  const int g = group_shift >= 0 ? (c >> group_shift) : (c / group);
+  const int ntaps = r + 1 < taps ? r + 1 : taps;
+  const float* dr = delta + size_t(r) * ld_delta + g;
+  float acc = 0.f;
+  for (int t = 0; t < ntaps; ++t)
+    acc = __fmaf_rn(__fadd_rn(base[size_t(t) * H + c], dr[size_t(t) * G]), x[size_t(r - t) * ldx + c], acc);
+  float* dst = y + size_t(r) * ldy + c;
+  *dst = accumulate ? __fadd_rn(*dst, acc) : acc;
+}
+
+template <int VEC = 1>
+__global__ void k_grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta,
+                                     const float* __restrict__ base, int H, int taps, int group, int group_shift,
+                                     Out out) {
+  const int r = blockIdx.y;
+  const int c = VEC * (blockIdx.x * blockDim.x + threadIdx.x);
+  if (c >= H) return;
+  const int G = H / group;
+  const int g = group_shift >= 0 ? (c >> group_shift) : (c / group);
+  const int ntaps = r + 1 < taps ? r + 1 : taps;
+  if constexpr (VEC == 2) {
+    // Preload static base tap weights ahead of pdl_wait() during PDL overlap with the preceding GEMM.
+    const float2 b0 = ntaps >= 1 ? *reinterpret_cast<const float2*>(base + c) : make_float2(0.f, 0.f);
+    const float2 b1 = ntaps >= 2 ? *reinterpret_cast<const float2*>(base + size_t(H) + c) : make_float2(0.f, 0.f);
+    pdl_wait();
+    pdl_trigger();
+    const float* dr = delta + size_t(r) * ld_delta + g;
+    float a0 = 0.f, a1 = 0.f;
+    if (ntaps >= 1) {
+      const float d0 = dr[0];
+      const float2 x0 = *reinterpret_cast<const float2*>(x + size_t(r) * ldx + c);
+      a0 = __fmaf_rn(__fadd_rn(b0.x, d0), x0.x, a0);
+      a1 = __fmaf_rn(__fadd_rn(b0.y, d0), x0.y, a1);
+    }
+    if (ntaps >= 2) {
+      const float d1 = dr[G];
+      const float2 x1 = *reinterpret_cast<const float2*>(x + size_t(r - 1) * ldx + c);
+      a0 = __fmaf_rn(__fadd_rn(b1.x, d1), x1.x, a0);
+      a1 = __fmaf_rn(__fadd_rn(b1.y, d1), x1.y, a1);
+    }
+    for (int t = 2; t < ntaps; ++t) {
+      const float dt = dr[size_t(t) * G];
+      const float2 bt = *reinterpret_cast<const float2*>(base + size_t(t) * H + c);
+      const float2 xt = *reinterpret_cast<const float2*>(x + size_t(r - t) * ldx + c);
+      a0 = __fmaf_rn(__fadd_rn(bt.x, dt), xt.x, a0);
+      a1 = __fmaf_rn(__fadd_rn(bt.y, dt), xt.y, a1);
+    }
+    const size_t at = size_t(r) * H + c;
+    if (out.f32) {
+      *reinterpret_cast<float2*>(out.f32 + at) = make_float2(a0, a1);
+    } else if (out.hi) {
+      if (out.mid) {
+        uint32_t h, m, l;
+        split3(a0, a1, &h, &m, &l);
+        *reinterpret_cast<uint32_t*>(out.hi + at) = h;
+        *reinterpret_cast<uint32_t*>(out.mid + at) = m;
+        *reinterpret_cast<uint32_t*>(out.lo + at) = l;
+      } else {
+        *reinterpret_cast<uint32_t*>(out.hi + at) = pack_bf16(a0, a1);
+      }
+    } else {
+      *reinterpret_cast<float2*>(out.y + at) = make_float2(a0, a1);
+    }
+    return;
+  }
+  const float b0 = ntaps >= 1 ? base[c] : 0.f;
+  const float b1 = ntaps >= 2 ? base[size_t(H) + c] : 0.f;
   pdl_wait();
   pdl_trigger();
+  const float* dr = delta + size_t(r) * ld_delta + g;
   float acc = 0.f;
-  for (int t = 0; t < taps && t <= r; ++t)
-    acc += (base[size_t(t) * H + c] + delta[size_t(r) * ld_delta + t * G + c / group]) * x[size_t(r - t) * ldx + c];
+  if (ntaps >= 1) acc = __fmaf_rn(__fadd_rn(b0, dr[0]), x[size_t(r) * ldx + c], acc);
+  if (ntaps >= 2) acc = __fmaf_rn(__fadd_rn(b1, dr[G]), x[size_t(r - 1) * ldx + c], acc);
+  for (int t = 2; t < ntaps; ++t)
+    acc = __fmaf_rn(__fadd_rn(base[size_t(t) * H + c], dr[size_t(t) * G]), x[size_t(r - t) * ldx + c], acc);
   if (out.q8) {
     put_q8(out, r, c >> 5, acc);
   } else {
@@ -50,43 +115,312 @@ __global__ void k_grouped_conv_split(const float* x, int ldx, const float* delta
 
 // Fused DFlash2 post-attention / post-MLP accumulating grouped_conv + downstream RMSNorm (+ optional GEMM staging):
 // updates residual y[r, :] += conv(x)[r, :] for all r in [0, rows), and for r in [norm_from, norm_from + norm_rows)
-// computes RMSNorm in k_rmsnorm's exact 512-thread kNormCache + block512_sum order directly from registers (zero DRAM
+// computes RMSNorm in k_rmsnorm's exact 512-lane kNormCache + block512_sum order directly from registers (zero DRAM
 // re-read of y), writing row out_r = r - norm_from to Out o (float32 norm_y, or split/q8 staging with optional o.also).
-__global__ void __launch_bounds__(512, 2)
-k_grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H,
-                           int taps, int group, float* y, int ldy, const float* norm_w, float norm_offset,
-                           float norm_eps, int norm_from, int norm_rows, Out o, int ld_norm) {
-  const int r = blockIdx.x;
-  const int tid = threadIdx.x;
+// Static weights (norm_w with norm_offset pre-added, plus the first two conv base taps) are preloaded ahead of
+// pdl_wait(); VEC == 4 (128 threads, float4, CACHE == 8, H <= 4096) and VEC == 2 (256 threads, float2, CACHE == 16)
+// keep <= ~158 regs/thread (zero spills) and match grouped_conv(accumulate=true) + rmsnorm/rmsnorm_split bit-for-bit.
+template <NormStage STAGE, int VEC, int CACHE>
+__global__ void __launch_bounds__(512 / VEC, VEC == 4 ? 2 : 1)
+k_grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_delta, const float* __restrict__ base,
+                           int H, int taps, int group, int group_shift, float* y, int ldy,
+                           const float* __restrict__ norm_w, float norm_offset, float norm_eps, int norm_from,
+                           int norm_rows, Out o, int ld_norm) {
+  const int r = int(blockIdx.x);
+  const int tid = int(threadIdx.x);
   const int G = H / group;
-  float* yr = y + size_t(r) * ldy;
+  const int ntaps = r + 1 < taps ? r + 1 : taps;
   const bool do_norm = r >= norm_from && r < norm_from + norm_rows;
+
+  if constexpr (VEC == 4) {
+    __shared__ float sh[16];
+    const int base_off = 4 * tid;
+    float4 ng[CACHE], b0[CACHE], b1[CACHE];
+    if (do_norm) {
+#pragma unroll
+      for (int u = 0; u < CACHE; ++u) {
+        const int c = base_off + u * 512;
+        if (c < H) {
+          const float4 nw = *reinterpret_cast<const float4*>(norm_w + c);
+          ng[u] = make_float4(__fadd_rn(norm_offset, nw.x), __fadd_rn(norm_offset, nw.y),
+                              __fadd_rn(norm_offset, nw.z), __fadd_rn(norm_offset, nw.w));
+        }
+      }
+    }
+    if (ntaps >= 1) {
+#pragma unroll
+      for (int u = 0; u < CACHE; ++u) {
+        const int c = base_off + u * 512;
+        if (c < H) b0[u] = *reinterpret_cast<const float4*>(base + c);
+      }
+    }
+    if (ntaps >= 2) {
+#pragma unroll
+      for (int u = 0; u < CACHE; ++u) {
+        const int c = base_off + u * 512;
+        if (c < H) b1[u] = *reinterpret_cast<const float4*>(base + size_t(H) + c);
+      }
+    }
+    pdl_wait();
+    pdl_trigger();
+
+    float* yr = y + size_t(r) * ldy;
+    const float* delta_r = delta + size_t(r) * ld_delta;
+    const float* x_r0 = x + size_t(r) * ldx;
+    const float* x_r1 = ntaps >= 2 ? (x + size_t(r - 1) * ldx) : nullptr;
+    float4 xv[CACHE];
+
+#pragma unroll
+    for (int u = 0; u < CACHE; ++u) {
+      const int c = base_off + u * 512;
+      if (c < H) {
+        const int g = group_shift >= 0 ? (c >> group_shift) : (c / group);
+        const float* dr = delta_r + g;
+        const float4 yv = *reinterpret_cast<const float4*>(yr + c);
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        if (ntaps >= 1) {
+          const float d0 = dr[0];
+          const float4 x0 = *reinterpret_cast<const float4*>(x_r0 + c);
+          a0 = __fmaf_rn(__fadd_rn(b0[u].x, d0), x0.x, a0);
+          a1 = __fmaf_rn(__fadd_rn(b0[u].y, d0), x0.y, a1);
+          a2 = __fmaf_rn(__fadd_rn(b0[u].z, d0), x0.z, a2);
+          a3 = __fmaf_rn(__fadd_rn(b0[u].w, d0), x0.w, a3);
+        }
+        if (ntaps >= 2) {
+          const float d1 = dr[G];
+          const float4 x1 = *reinterpret_cast<const float4*>(x_r1 + c);
+          a0 = __fmaf_rn(__fadd_rn(b1[u].x, d1), x1.x, a0);
+          a1 = __fmaf_rn(__fadd_rn(b1[u].y, d1), x1.y, a1);
+          a2 = __fmaf_rn(__fadd_rn(b1[u].z, d1), x1.z, a2);
+          a3 = __fmaf_rn(__fadd_rn(b1[u].w, d1), x1.w, a3);
+        }
+        for (int t = 2; t < ntaps; ++t) {
+          const float dt = dr[size_t(t) * G];
+          const float4 bt = *reinterpret_cast<const float4*>(base + size_t(t) * H + c);
+          const float4 xt = *reinterpret_cast<const float4*>(x + size_t(r - t) * ldx + c);
+          a0 = __fmaf_rn(__fadd_rn(bt.x, dt), xt.x, a0);
+          a1 = __fmaf_rn(__fadd_rn(bt.y, dt), xt.y, a1);
+          a2 = __fmaf_rn(__fadd_rn(bt.z, dt), xt.z, a2);
+          a3 = __fmaf_rn(__fadd_rn(bt.w, dt), xt.w, a3);
+        }
+        const float4 v = make_float4(__fadd_rn(yv.x, a0), __fadd_rn(yv.y, a1), __fadd_rn(yv.z, a2), __fadd_rn(yv.w, a3));
+        *reinterpret_cast<float4*>(yr + c) = v;
+        xv[u] = v;
+      }
+    }
+    if (!do_norm) return;
+    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#pragma unroll
+    for (int u = 0; u < CACHE; ++u) {
+      if (base_off + u * 512 < H) {
+        s0 = __fmaf_rn(xv[u].x, xv[u].x, s0);
+        s1 = __fmaf_rn(xv[u].y, xv[u].y, s1);
+        s2 = __fmaf_rn(xv[u].z, xv[u].z, s2);
+        s3 = __fmaf_rn(xv[u].w, xv[u].w, s3);
+      }
+    }
+    const float inv = rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh) / H + norm_eps);
+    const int out_r = r - norm_from;
+#pragma unroll
+    for (int u = 0; u < CACHE; ++u) {
+      if (u * 512 < H) {
+        const int c = base_off + u * 512;
+        const bool active = c < H;
+        float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+        if (active) {
+          v0 = rms_value_gain(xv[u].x, inv, ng[u].x);
+          v1 = rms_value_gain(xv[u].y, inv, ng[u].y);
+          v2 = rms_value_gain(xv[u].z, inv, ng[u].z);
+          v3 = rms_value_gain(xv[u].w, inv, ng[u].w);
+        }
+        store_norm_vec4<STAGE>(o, out_r, ld_norm, H, c, v0, v1, v2, v3, active);
+      }
+    }
+    return;
+  }
+
+  if constexpr (VEC == 2) {
+    __shared__ float sh[16];
+    const int base_off = 2 * tid;
+    float2 ng[CACHE], b0[CACHE], b1[CACHE];
+    if (do_norm) {
+#pragma unroll
+      for (int u = 0; u < CACHE; ++u) {
+        const int c = base_off + u * 512;
+        if (c < H) {
+          const float2 nw = *reinterpret_cast<const float2*>(norm_w + c);
+          ng[u] = make_float2(__fadd_rn(norm_offset, nw.x), __fadd_rn(norm_offset, nw.y));
+        }
+      }
+    }
+    if (ntaps >= 1) {
+#pragma unroll
+      for (int u = 0; u < CACHE; ++u) {
+        const int c = base_off + u * 512;
+        if (c < H) b0[u] = *reinterpret_cast<const float2*>(base + c);
+      }
+    }
+    if (ntaps >= 2) {
+#pragma unroll
+      for (int u = 0; u < CACHE; ++u) {
+        const int c = base_off + u * 512;
+        if (c < H) b1[u] = *reinterpret_cast<const float2*>(base + size_t(H) + c);
+      }
+    }
+    pdl_wait();
+    pdl_trigger();
+
+    float* yr = y + size_t(r) * ldy;
+    const float* delta_r = delta + size_t(r) * ld_delta;
+    const float* x_r0 = x + size_t(r) * ldx;
+    const float* x_r1 = ntaps >= 2 ? (x + size_t(r - 1) * ldx) : nullptr;
+    float2 xv[CACHE];
+
+#pragma unroll
+    for (int u = 0; u < CACHE; ++u) {
+      const int c = base_off + u * 512;
+      if (c < H) {
+        const int g = group_shift >= 0 ? (c >> group_shift) : (c / group);
+        const float* dr = delta_r + g;
+        const float2 yv = *reinterpret_cast<const float2*>(yr + c);
+        float a0 = 0.f, a1 = 0.f;
+        if (ntaps >= 1) {
+          const float d0 = dr[0];
+          const float2 x0 = *reinterpret_cast<const float2*>(x_r0 + c);
+          a0 = __fmaf_rn(__fadd_rn(b0[u].x, d0), x0.x, a0);
+          a1 = __fmaf_rn(__fadd_rn(b0[u].y, d0), x0.y, a1);
+        }
+        if (ntaps >= 2) {
+          const float d1 = dr[G];
+          const float2 x1 = *reinterpret_cast<const float2*>(x_r1 + c);
+          a0 = __fmaf_rn(__fadd_rn(b1[u].x, d1), x1.x, a0);
+          a1 = __fmaf_rn(__fadd_rn(b1[u].y, d1), x1.y, a1);
+        }
+        for (int t = 2; t < ntaps; ++t) {
+          const float dt = dr[size_t(t) * G];
+          const float2 bt = *reinterpret_cast<const float2*>(base + size_t(t) * H + c);
+          const float2 xt = *reinterpret_cast<const float2*>(x + size_t(r - t) * ldx + c);
+          a0 = __fmaf_rn(__fadd_rn(bt.x, dt), xt.x, a0);
+          a1 = __fmaf_rn(__fadd_rn(bt.y, dt), xt.y, a1);
+        }
+        const float2 v = make_float2(__fadd_rn(yv.x, a0), __fadd_rn(yv.y, a1));
+        *reinterpret_cast<float2*>(yr + c) = v;
+        xv[u] = v;
+      }
+    }
+    float s0 = 0.f, s1 = 0.f;
+    if (do_norm) {
+#pragma unroll
+      for (int u = 0; u < CACHE; ++u) {
+        if (base_off + u * 512 < H) {
+          s0 = __fmaf_rn(xv[u].x, xv[u].x, s0);
+          s1 = __fmaf_rn(xv[u].y, xv[u].y, s1);
+        }
+      }
+    }
+    for (int base_c = CACHE * 512; base_c < H; base_c += 512) {
+      const int c = base_c + base_off;
+      if (c < H) {
+        const int g = group_shift >= 0 ? (c >> group_shift) : (c / group);
+        const float* dr = delta_r + g;
+        const float2 yv = *reinterpret_cast<const float2*>(yr + c);
+        float a0 = 0.f, a1 = 0.f;
+        for (int t = 0; t < ntaps; ++t) {
+          const float dt = dr[size_t(t) * G];
+          const float2 bt = *reinterpret_cast<const float2*>(base + size_t(t) * H + c);
+          const float2 xt = *reinterpret_cast<const float2*>(x + size_t(r - t) * ldx + c);
+          a0 = __fmaf_rn(__fadd_rn(bt.x, dt), xt.x, a0);
+          a1 = __fmaf_rn(__fadd_rn(bt.y, dt), xt.y, a1);
+        }
+        const float2 v = make_float2(__fadd_rn(yv.x, a0), __fadd_rn(yv.y, a1));
+        *reinterpret_cast<float2*>(yr + c) = v;
+        if (do_norm) {
+          s0 = __fmaf_rn(v.x, v.x, s0);
+          s1 = __fmaf_rn(v.y, v.y, s1);
+        }
+      }
+    }
+    if (!do_norm) return;
+    const float inv = rsqrtf(block512_sum_from256(s0, s1, sh) / H + norm_eps);
+    const int out_r = r - norm_from;
+#pragma unroll
+    for (int u = 0; u < CACHE; ++u) {
+      if (u * 512 < H) {
+        const int c = base_off + u * 512;
+        const bool active = c < H;
+        float v0 = 0.f, v1 = 0.f;
+        if (active) {
+          v0 = rms_value_gain(xv[u].x, inv, ng[u].x);
+          v1 = rms_value_gain(xv[u].y, inv, ng[u].y);
+        }
+        store_norm_vec2<STAGE>(o, out_r, ld_norm, H, c, v0, v1, active);
+      }
+    }
+    for (int base_c = CACHE * 512; base_c < H; base_c += 512) {
+      const int c = base_c + base_off;
+      const bool active = c < H;
+      float v0 = 0.f, v1 = 0.f;
+      if (active) {
+        const float2 yv = *reinterpret_cast<const float2*>(yr + c);
+        const float2 nw = *reinterpret_cast<const float2*>(norm_w + c);
+        v0 = rms_value<true>(yv.x, inv, norm_offset, nw.x);
+        v1 = rms_value<true>(yv.y, inv, norm_offset, nw.y);
+      }
+      store_norm_vec2<STAGE>(o, out_r, ld_norm, H, c, v0, v1, active);
+    }
+    return;
+  }
+
+  // Scalar 512-thread fallback (odd H/group or unaligned pointers): preloads norm_w and base[0] ahead of pdl_wait()
+  // and runs at 1 CTA/SM (no 64-reg spill cap).
+  float ng[kNormCache], b0[kNormCache];
+  if (do_norm) {
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u) {
+      const int c = tid + u * 512;
+      if (c < H) ng[u] = __fadd_rn(norm_offset, norm_w[c]);
+    }
+  }
+  if (ntaps >= 1) {
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u) {
+      const int c = tid + u * 512;
+      if (c < H) b0[u] = base[c];
+    }
+  }
   pdl_wait();
   pdl_trigger();
-  float xv[kNormCache], wv[kNormCache];
-  float ss = 0.f;
+
+  float* yr = y + size_t(r) * ldy;
+  const float* delta_r = delta + size_t(r) * ld_delta;
+  float xv[kNormCache];
 #pragma unroll
   for (int u = 0; u < kNormCache; ++u) {
     const int c = tid + u * 512;
     if (c < H) {
+      const int g = group_shift >= 0 ? (c >> group_shift) : (c / group);
+      const float* dr = delta_r + g;
       float acc = 0.f;
-      for (int t = 0; t < taps && t <= r; ++t)
-        acc += (base[size_t(t) * H + c] + delta[size_t(r) * ld_delta + t * G + c / group]) *
-               x[size_t(r - t) * ldx + c];
+      if (ntaps >= 1) acc = __fmaf_rn(__fadd_rn(b0[u], dr[0]), x[size_t(r) * ldx + c], acc);
+      for (int t = 1; t < ntaps; ++t)
+        acc = __fmaf_rn(__fadd_rn(base[size_t(t) * H + c], dr[size_t(t) * G]), x[size_t(r - t) * ldx + c], acc);
       const float v = __fadd_rn(yr[c], acc);
       yr[c] = v;
       xv[u] = v;
-      if (do_norm) {
-        wv[u] = norm_w[c];
-        ss = __fmaf_rn(v, v, ss);
-      }
     }
   }
+  float ss = 0.f;
+  if (do_norm) {
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u)
+      if (tid + u * 512 < H) ss = __fmaf_rn(xv[u], xv[u], ss);
+  }
   for (int c = tid + kNormCache * 512; c < H; c += 512) {
+    const int g = group_shift >= 0 ? (c >> group_shift) : (c / group);
+    const float* dr = delta_r + g;
     float acc = 0.f;
-    for (int t = 0; t < taps && t <= r; ++t)
-      acc += (base[size_t(t) * H + c] + delta[size_t(r) * ld_delta + t * G + c / group]) *
-             x[size_t(r - t) * ldx + c];
+    for (int t = 0; t < ntaps; ++t)
+      acc = __fmaf_rn(__fadd_rn(base[size_t(t) * H + c], dr[size_t(t) * G]), x[size_t(r - t) * ldx + c], acc);
     const float v = __fadd_rn(yr[c], acc);
     yr[c] = v;
     if (do_norm) ss = __fmaf_rn(v, v, ss);
@@ -98,7 +432,7 @@ k_grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_d
 #pragma unroll
     for (int u = 0; u < kNormCache; ++u) {
       const int c = tid + u * 512;
-      if (c < H) put_q8<false, true>(o, out_r, c >> 5, rms_value<true>(xv[u], inv, norm_offset, wv[u]));
+      if (c < H) put_q8<false, true>(o, out_r, c >> 5, rms_value_gain(xv[u], inv, ng[u]));
     }
     for (int c = tid + kNormCache * 512; c < H; c += 512)
       put_q8<false, true>(o, out_r, c >> 5, rms_value<true>(yr[c], inv, norm_offset, norm_w[c]));
@@ -108,8 +442,7 @@ k_grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_d
   for (int u = 0; u < kNormCache; ++u) {
     const int c = tid + u * 512;
     if (c < H)
-      put<true>(o, size_t(out_r) * ld_norm + c, size_t(out_r) * H + c,
-                rms_value<true>(xv[u], inv, norm_offset, wv[u]));
+      put<true>(o, size_t(out_r) * ld_norm + c, size_t(out_r) * H + c, rms_value_gain(xv[u], inv, ng[u]));
   }
   for (int c = tid + kNormCache * 512; c < H; c += 512)
     put<true>(o, size_t(out_r) * ld_norm + c, size_t(out_r) * H + c,
@@ -199,24 +532,28 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
   }
 }
 
-// ops/draft/ref.h's best_first_tree on the selector's scores (the walk's chain for its first `trunk` drafts,
-// ops::tree_trunk; then branches best first), the tree written as the round reads it (TreeRows).  One block of
-// 32 * min(k, 32) threads: warp w scores candidates w, w + 32, ... of the node being expanded (as k_selector_walk
-// does), the block normalises them, warp 0 picks the next node.  With the test's drafts (P->oracle_len), a chain of
-// them.
+// ops/draft/ref.h's best_first_tree on the selector's scores: each edge rated by the launch's calibration (calib, a
+// device copy of flyx_tree_calibration; null: the identity), every draft the most valuable child not yet taken, then
+// the rows put chain first, the tree written as the round reads it (TreeRows).  One block of 32 * min(k, 32) threads:
+// warp w scores candidates w, w + 32, ... of the node being expanded (as k_selector_walk does, coupled to the target's
+// noise when sampling), the block normalises them into edges, warp 0 picks the next node.  prob_out[i]: draft i's own
+// edge probability (inverted from its edge; 0 for a duplicate), margin_out 0.  With the test's drafts
+// (P->oracle_len), a chain of them.
 __global__ void k_selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
-                                int rank, const bf16* pred, const bf16* succ, int width, int depths, int trunk,
+                                int rank, const bf16* pred, const bf16* succ, int width, int depths,
                                 const int* oracle, int* drafts, TreeRows* tree, float softcap, int softcap_mode,
-                                const DevGen* G, bool cache_pr) {
+                                const DevGen* G, bool cache_pr, const flyx_tree_calibration* calib, float* prob_out,
+                                float* margin_out) {
   pdl_trigger();
   constexpr int kRows = FLYX_MAX_ROWS;
   extern __shared__ float tree_smem[];
-  // [kRows * k]: node n's child c at n * k + c; -inf: none (a node at depth `depths` keeps its row -inf), or taken
+  // [kRows * k]: the edge from node n to its child c at n * k + c; -inf: none (a node at depth `depths` and a
+  // duplicate keep their rows -inf), or taken.  A child's value is its parent's (row_val) plus its edge.
   float* val = tree_smem;
-  float* score = tree_smem + kRows * k;             // [k]: the node being expanded, its candidates' scores
+  float* score = tree_smem + kRows * k;             // [k]: the node being expanded, its candidates' pick scores
   bf16* s_pr = reinterpret_cast<bf16*>(score + k);  // [rank] when cache_pr: cached pred[row_tok[n]]
-  __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows];
-  __shared__ float row_val[kRows];
+  __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows], order[kRows], at[kRows];
+  __shared__ float row_val[kRows], row_q[kRows];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
   for (int i = threadIdx.x; i < kRows * k; i += blockDim.x) val[i] = -INFINITY;
   for (int i = threadIdx.x; i < kRows * kRows; i += blockDim.x) tree->path[i / kRows][i % kRows] = 0;
@@ -225,21 +562,23 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
     row_parent[0] = -1;
     row_depth[0] = 0;
     row_val[0] = 0.f;
+    row_q[0] = 0.f;
   }
   __syncthreads();
   if (P->oracle_len > 0) {
     if (threadIdx.x == 0)
       for (int i = 0; i < width; ++i) {
         const int pos = P->position + 1 + i;
-        drafts[i] = pos < P->oracle_len ? oracle[pos] : 0;
+        row_tok[i + 1] = pos < P->oracle_len ? oracle[pos] : 0;
         row_parent[i + 1] = i;
         row_depth[i + 1] = i + 1;
+        row_q[i + 1] = 0.f;
       }
   } else {
     const float T = G ? G->temperature : 0.f;
     for (int n = 0; n < width; ++n) {
       const int d = row_depth[n];
-      if (d < depths) {  // node n's children: their log-probabilities over the node's k candidates
+      if (d < depths && row_val[n] > -INFINITY) {  // node n's children: their edges over the node's k candidates
         const bf16* pr = rank ? pred + size_t(row_tok[n]) * rank : nullptr;
         if (cache_pr) {
           for (int i = threadIdx.x; i < rank; i += blockDim.x) s_pr[i] = pr[i];
@@ -248,11 +587,15 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
         }
         const float* hs = rank ? hid + size_t(d) * rank : nullptr;
         for (int c = warp; c < k; c += warps) {
-          const bf16* sc = rank ? succ + size_t(cand[d * k + c]) * rank : nullptr;
+          const int cid = cand[d * k + c];
+          const bf16* sc = rank ? succ + size_t(cid) * rank : nullptr;
           float e = 0.f;
           for (int i = lane; i < rank; i += 32) e += __bfloat162float(pr[i]) * hs[i] * __bfloat162float(sc[i]);
           e = warp_sum(e);
-          if (lane == 0) score[c] = dflash2_score(unary[d * k + c], e, softcap, softcap_mode);
+          if (lane == 0) {
+            const float v = dflash2_score(unary[d * k + c], e, softcap, softcap_mode);
+            score[c] = T > 0.f ? ops::coupled_draft_score(v, T, G->seed, int64_t(P->position) + 1 + d, cid) : v;
+          }
         }
         __syncthreads();
         float m = -INFINITY;
@@ -261,36 +604,31 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
         float z = 0.f;
         for (int c = threadIdx.x; c < k; c += blockDim.x) z += expf(score[c] - m);
         z = block_sum(z);
-        for (int c = threadIdx.x; c < k; c += blockDim.x) val[n * k + c] = row_val[n] + (score[c] - m - logf(z));
+        const int at_d = d < kRows - 1 ? d : kRows - 1;
+        const float ca = calib ? fminf(fmaxf(calib->a[at_d], FLYX_TREE_SLOPE_MIN), FLYX_TREE_SLOPE_MAX) : 1.f;
+        const float cb = calib ? fminf(fmaxf(calib->b[at_d], -FLYX_TREE_BIAS_MAX), FLYX_TREE_BIAS_MAX) : 0.f;
+        const float lz = logf(z);
+        for (int c = threadIdx.x; c < k; c += blockDim.x) {
+          const float lq = score[c] - m - lz;
+          float edge = -INFINITY;
+          if (lq > -INFINITY) {  // tree_edge: log sigmoid(a x + b), x = logit(q) (q = 1: +inf, the edge 0)
+            const float y = ca * (lq - log1pf(-expf(lq))) + cb;
+            edge = y < 0.f ? y - log1pf(expf(y)) : -log1pf(expf(-y));
+          }
+          val[n * k + c] = edge;
+        }
       }
       __syncthreads();
-      if (T > 0.f && n < trunk) {  // the trunk, sampling: the walk's coupled choice (k_selector_walk)
-        if (threadIdx.x == 0) {
-          int best = 0;
-          float bs = -INFINITY;
-          for (int c = 0; c < k; ++c) {
-            const float v =
-                ops::coupled_draft_score(score[c], T, G->seed, int64_t(P->position) + 1 + d, cand[d * k + c]);
-            if (v > bs) bs = v, best = c;
-          }
-          const int r = n + 1, bi = n * k + best;
-          row_parent[r] = n;
-          row_tok[r] = cand[d * k + best];
-          row_val[r] = val[bi];
-          val[bi] = -INFINITY;
-          row_depth[r] = d + 1;
-          drafts[n] = row_tok[r];
-        }
-        __syncthreads();
-        continue;
-      }
-      if (warp == 0) {  // the highest-valued child: ties to the lower index (the earlier node, the lower candidate)
-        // The trunk (the walk's chain): node n's children only, node n being the trunk's last.
-        const int from = n < trunk ? n * k : 0;
+      if (warp == 0) {  // the most valuable child: ties to the lower index (the earlier node, the lower candidate)
         float bv = -INFINITY;
         int bi = -1;
-        for (int i = from + lane; i < (n + 1) * k; i += 32)
-          if (val[i] > bv) bv = val[i], bi = i;
+        for (int u = 0; u <= n; ++u) {
+          const float base = row_val[u];
+          for (int c = lane; c < k; c += 32) {
+            const int i = u * k + c;
+            if (val[i] > -INFINITY && (bi < 0 || base + val[i] > bv)) bv = base + val[i], bi = i;
+          }
+        }
         for (int o = 16; o > 0; o >>= 1) {
           const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
           const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
@@ -302,30 +640,60 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
             row_parent[r] = 0;
             row_tok[r] = cand[0];
             row_val[r] = -INFINITY;
+            row_q[r] = 0.f;
           } else {
-            const int u = bi / k;
+            const int u = bi / k, du = row_depth[u];
+            const int at_u = du < kRows - 1 ? du : kRows - 1;
+            const float ca = calib ? fminf(fmaxf(calib->a[at_u], FLYX_TREE_SLOPE_MIN), FLYX_TREE_SLOPE_MAX) : 1.f;
+            const float cb = calib ? fminf(fmaxf(calib->b[at_u], -FLYX_TREE_BIAS_MAX), FLYX_TREE_BIAS_MAX) : 0.f;
+            // The edge's own probability back from its value: y = e - log(1 - e^e), x = (y - b) / a, q = sigmoid(x).
+            const float e = val[bi], miss = -expm1f(e);
+            const float x = ((miss > 0.f ? e - logf(miss) : INFINITY) - cb) / ca;
             row_parent[r] = u;
-            row_tok[r] = cand[row_depth[u] * k + bi % k];
+            row_tok[r] = cand[du * k + bi % k];
             row_val[r] = bv;
+            row_q[r] = 1.f / (1.f + expf(-x));
             val[bi] = -INFINITY;
           }
           row_depth[r] = row_depth[row_parent[r]] + 1;
-          drafts[n] = row_tok[r];
         }
       }
       __syncthreads();
     }
   }
   __syncthreads();
-  if (threadIdx.x == 0) {  // as set_tree writes a given tree
+  if (threadIdx.x == 0) {
+    // Chain first (best_first_tree): from the anchor down each node's first child taken, then the rest as taken.
+    for (int r = 0; r <= width; ++r) at[r] = -1;
+    int n_order = 0;
+    order[n_order] = 0;
+    at[0] = n_order++;
+    for (int u = 0;;) {
+      int next = -1;
+      for (int r = 1; r <= width && next < 0; ++r)
+        if (row_parent[r] == u && at[r] < 0) next = r;
+      if (next < 0) break;
+      order[n_order] = next;
+      at[next] = n_order++;
+      u = next;
+    }
+    for (int r = 1; r <= width; ++r)
+      if (at[r] < 0) {
+        order[n_order] = r;
+        at[r] = n_order++;
+      }
+    // as set_tree writes a given tree
     tree->n = width + 1;
     tree->n_taken = 0;
     tree->depth[0] = 0;
-    for (int r = 1; r <= width; ++r) {
-      const int p = row_parent[r];
-      tree->depth[r] = row_depth[r];
-      for (int d = 0; d < row_depth[p] + 1; ++d) tree->path[r][d] = tree->path[p][d];
-      tree->path[r][row_depth[r]] = static_cast<unsigned char>(r);
+    for (int j = 1; j <= width; ++j) {
+      const int r = order[j], p = at[row_parent[r]], dj = row_depth[r];
+      drafts[j - 1] = row_tok[r];
+      if (prob_out) prob_out[j - 1] = row_q[r];
+      if (margin_out) margin_out[j - 1] = 0.f;
+      tree->depth[j] = dj;
+      for (int d = 0; d < dj; ++d) tree->path[j][d] = tree->path[p][d];
+      tree->path[j][dj] = static_cast<unsigned char>(j);
     }
   }
 }
@@ -649,23 +1017,37 @@ void copy_ints(const int* src, int* dst, int n, cudaStream_t st) { k_copy_ints<<
 
 void grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
                   int group, float* y, int ldy, int rows, bool accumulate, cudaStream_t st) {
-  k_grouped_conv<<<dim3(ceil_div(H, 256), rows), 256, 0, st>>>(x, ldx, delta, ld_delta, base, H, taps, group, y, ldy,
-                                                               accumulate);
+  const int group_shift = pow2_shift(group);
+  k_grouped_conv<<<dim3(ceil_div(H, 256), rows), 256, 0, st>>>(x, ldx, delta, ld_delta, base, H, taps, group,
+                                                               group_shift, y, ldy, accumulate);
 }
 
 void grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
-                        int group, int rows, const Launch& L, bool q8) {
+                        int group, int rows, const Launch& L, bool q8, bool hi_only) {
   if (rows <= 0) return;
   if (q8 && H % 32 != 0) throw std::runtime_error("grouped_conv_split: q8 requires H % 32 == 0");
-  const Out out = split_out(L, rows, H, q8);
-  launch_dependent(k_grouped_conv_split, dim3(ceil_div(H, 256), rows), dim3(256), L, x, ldx, delta, ld_delta, base, H,
-                   taps, group, out);
+  Out out = split_out(L, rows, H, q8);
+  if (hi_only && rows <= 16 && !q8) {
+    out.mid = nullptr;
+    out.lo = nullptr;
+  }
+  const int group_shift = pow2_shift(group);
+  const NormStage st = norm_stage_of(out);
+  const bool vec2 = !q8 && (H & 1) == 0 && (group & 1) == 0 && (ldx & 1) == 0 && norm_aligned(x, 8) &&
+                    norm_aligned(base, 8) && norm_out_aligned_vec2(out, st, H, H);
+  if (vec2) {
+    launch_dependent(k_grouped_conv_split<2>, dim3(ceil_div(H / 2, 256), rows), dim3(256), L, x, ldx, delta, ld_delta,
+                     base, H, taps, group, group_shift, out);
+  } else {
+    launch_dependent(k_grouped_conv_split<1>, dim3(ceil_div(H, 256), rows), dim3(256), L, x, ldx, delta, ld_delta,
+                     base, H, taps, group, group_shift, out);
+  }
 }
 
 void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H,
                               int taps, int group, float* y, int ldy, int rows, const float* norm_w, float norm_offset,
                               float norm_eps, int norm_from, int norm_rows, float* norm_y, int ld_norm,
-                              const Launch& L, bool stage, bool q8) {
+                              const Launch& L, bool stage, bool q8, bool hi_only) {
   if (rows <= 0) return;
   if (stage && q8 && H % 32 != 0) throw std::runtime_error("grouped_conv_add_rmsnorm: q8 requires H % 32 == 0");
   if (stage && norm_y && ld_norm != H)
@@ -673,10 +1055,58 @@ void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int l
   Out o{norm_y, nullptr, nullptr, nullptr};
   if (stage && norm_rows > 0) {
     o = split_out(L, norm_rows, H, q8);
+    if (hi_only && norm_rows <= 16 && !q8) {
+      o.mid = nullptr;
+      o.lo = nullptr;
+    }
     o.also = norm_y;
   }
-  launch_dependent(k_grouped_conv_add_rmsnorm, dim3(rows), dim3(512), L, x, ldx, delta, ld_delta, base, H, taps, group,
-                   y, ldy, norm_w, norm_offset, norm_eps, norm_from, norm_rows, o, ld_norm);
+  const int group_shift = pow2_shift(group);
+  const NormStage st = norm_stage_of(o);
+  auto dispatch = [&](auto vec_tag, auto cache_tag) {
+    constexpr int V = decltype(vec_tag)::value;
+    constexpr int C = decltype(cache_tag)::value;
+    const dim3 block(512 / V);
+    switch (st) {
+      case NormStage::HiOnly:
+        launch_dependent(k_grouped_conv_add_rmsnorm<NormStage::HiOnly, V, C>, dim3(rows), block, L, x, ldx, delta,
+                         ld_delta, base, H, taps, group, group_shift, y, ldy, norm_w, norm_offset, norm_eps, norm_from,
+                         norm_rows, o, ld_norm);
+        break;
+      case NormStage::Split3:
+        launch_dependent(k_grouped_conv_add_rmsnorm<NormStage::Split3, V, C>, dim3(rows), block, L, x, ldx, delta,
+                         ld_delta, base, H, taps, group, group_shift, y, ldy, norm_w, norm_offset, norm_eps, norm_from,
+                         norm_rows, o, ld_norm);
+        break;
+      case NormStage::F32:
+        launch_dependent(k_grouped_conv_add_rmsnorm<NormStage::F32, V, C>, dim3(rows), block, L, x, ldx, delta,
+                         ld_delta, base, H, taps, group, group_shift, y, ldy, norm_w, norm_offset, norm_eps, norm_from,
+                         norm_rows, o, ld_norm);
+        break;
+      case NormStage::Q8:
+        launch_dependent(k_grouped_conv_add_rmsnorm<NormStage::Q8, V, C>, dim3(rows), block, L, x, ldx, delta, ld_delta,
+                         base, H, taps, group, group_shift, y, ldy, norm_w, norm_offset, norm_eps, norm_from,
+                         norm_rows, o, ld_norm);
+        break;
+      case NormStage::Plain:
+        launch_dependent(k_grouped_conv_add_rmsnorm<NormStage::Plain, V, C>, dim3(rows), block, L, x, ldx, delta,
+                         ld_delta, base, H, taps, group, group_shift, y, ldy, norm_w, norm_offset, norm_eps, norm_from,
+                         norm_rows, o, ld_norm);
+        break;
+    }
+  };
+  if (H <= 8 * 512 && (group & 3) == 0 && (ldx & 3) == 0 && (ldy & 3) == 0 && norm_aligned(x, 16) &&
+      norm_aligned(base, 16) && norm_aligned(y, 16) && (!norm_w || norm_aligned(norm_w, 16)) &&
+      norm_out_aligned_vec4(o, st, ld_norm, H)) {
+    dispatch(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{});
+  } else if ((group & 1) == 0 && (ldx & 1) == 0 && (ldy & 1) == 0 && norm_aligned(x, 8) && norm_aligned(base, 8) &&
+             norm_aligned(y, 8) && (!norm_w || norm_aligned(norm_w, 8)) && norm_out_aligned_vec2(o, st, ld_norm, H)) {
+    dispatch(std::integral_constant<int, 2>{}, std::integral_constant<int, kNormCache>{});
+  } else {
+    launch_dependent(k_grouped_conv_add_rmsnorm<NormStage::Plain, 1, kNormCache>, dim3(rows), dim3(512), L, x, ldx,
+                     delta, ld_delta, base, H, taps, group, group_shift, y, ldy, norm_w, norm_offset, norm_eps,
+                     norm_from, norm_rows, o, ld_norm);
+  }
 }
 
 void selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
@@ -710,14 +1140,15 @@ size_t tree_shared_bytes(int k, int rank, bool has_pred, bool* cache_pr) {
 
 void selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, int depths, const int* oracle, int* drafts,
-                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G) {
+                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G,
+                   const flyx_tree_calibration* calib, float* prob_out, float* margin_out) {
   if (k < 1 || k > kWalkMax || width < 1 || width >= FLYX_MAX_ROWS)
     throw std::runtime_error("selector_tree: candidates or width out of range");
   bool cache_pr = false;
   const size_t smem = tree_shared_bytes(k, rank, pred != nullptr, &cache_pr);
   k_selector_tree<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, depths,
-                                                         ops::tree_trunk(width, depths), oracle, drafts, tree,
-                                                         softcap, softcap_mode, G, cache_pr);
+                                                         oracle, drafts, tree, softcap, softcap_mode, G, cache_pr,
+                                                         calib, prob_out, margin_out);
 }
 
 void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams) {

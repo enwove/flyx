@@ -145,6 +145,220 @@ void test_quantize_rows_nvfp4_widths() {
   }
 }
 
+// rmsnorm_nvfp4 (a prompt pass's norm straight into the NVFP4 rows the W4A4 GEMMs read) against the unfused pair:
+// rmsnorm's float32 rows (k_rmsnorm, which rmsnorm_split stages a prompt pass's rows with) then quantize_rows_nvfp4.
+// The codes, block scales and row factors bit for bit, and the float32 rows too where it writes them, over every row
+// count and width listed, float32 and bf16 rows (strided ones too), plain and zero-centred weights, with an all-zero
+// row, a row spread over 30 binades and one reaching e4m3's subnormal block scales; the normed rows against float64
+// (ops::rmsnorm) and their NVFP4 values against the reference's rounding of them (ops::round_nvfp4).  Then the launch:
+// the W4A4 GEMMs on the planes it leaves (Launch::a4_k: gemm_fp4_presplit, gemm_staged_bf16, gemm_glu_staged), with
+// the scratch's float32 rows poisoned, against the same GEMMs on rmsnorm_split's float32 rows and the generic layer's
+// (rmsnorm into h, gemm_fp4): the same bits.
+void test_rmsnorm_nvfp4() {
+  std::printf("rmsnorm straight into NVFP4 (rmsnorm_nvfp4)\n");
+  if (!gemm_w4a4_supported()) {
+    std::printf("  (not on this device or build)\n");
+    return;
+  }
+  const bool takes = rmsnorm_nvfp4_takes(128) && rmsnorm_nvfp4_takes(8192) && !rmsnorm_nvfp4_takes(8320) &&
+                     !rmsnorm_nvfp4_takes(192) && !rmsnorm_nvfp4_takes(64);
+  std::printf("  %-4s %-48s\n", takes ? "ok" : "FAIL", "rmsnorm_nvfp4_takes: n % 128 == 0, 128 to 8192");
+  if (!takes) ++g_fail;
+  const int kRows[] = {17, 32, 64, 128, 512};
+  const int kWidths[] = {128, 256, 2048, 5120, 6656, 8192};
+  constexpr int kMaxR = 512, kMaxH = 8192, kPad = 64;
+  constexpr float kEps = 1e-6f;
+  // the largest case's buffers, reused by every case
+  const size_t xn = size_t(kMaxR) * (kMaxH + kPad), yn = size_t(kMaxR) * kMaxH;
+  float *dx = dev<float>(xn), *dw = dev<float>(kMaxH), *dy = dev<float>(yn), *df = dev<float>(yn);
+  bf16* dxb = dev<bf16>(xn);
+  uint8_t *dq0 = dev<uint8_t>(yn / 2), *ds0 = dev<uint8_t>(yn / 16), *dq1 = dev<uint8_t>(yn / 2),
+          *ds1 = dev<uint8_t>(yn / 16);
+  float *di0 = dev<float>(kMaxR), *di1 = dev<float>(kMaxR);
+  for (const int H : kWidths) {
+    bool same = true, same_f32 = true, same_no_f32 = true, same_ref = true;
+    double worst = 0;
+    for (const int R : kRows)
+      for (const int offset : {0, 1}) {
+        seed("rmsnorm nvfp4", R, H, offset);
+        const int ldx = R == 17 ? H + kPad : H;  // strided rows in one case a width
+        Vec x = randv(size_t(R) * ldx);
+        for (int k = 0; k < H; ++k) {
+          x[size_t(R - 1) * ldx + k] = 0.0;                     // an all-zero row
+          x[size_t(R - 2) * ldx + k] *= std::ldexp(1.0, -(k % 30));  // 30 binades
+          // every other block 2^-13 to 2^-18 of the rest: block scales near 255 times that, e4m3's smallest normal
+          // ones, its subnormal ones (below 2^-6) and zero
+          if ((k / 16) % 2) x[size_t(R - 3) * ldx + k] *= std::ldexp(1.0, -13 - (k / 32) % 6);
+        }
+        // plain weights near 1 (a few zeros: normed zeros), zero-centred ones near 0 (Qwen3.5's, offset 1)
+        Vec w = randv(H, offset ? 0.1 : 0.3);
+        if (!offset)
+          for (int k = 0; k < H; ++k) w[size_t(k)] = k % 97 == 5 ? 0.0 : w[size_t(k)] + 1.0;
+        // the rows as bf16 values, so the float32 and the bf16 rows hold the same numbers
+        std::vector<uint16_t> xb(x.size());
+        std::vector<float> xf(x.size());
+        for (size_t i = 0; i < x.size(); ++i) {
+          xb[i] = to_bf16(x[i]);
+          const uint32_t u = uint32_t(xb[i]) << 16;
+          std::memcpy(&xf[i], &u, 4);
+          x[i] = xf[i];
+        }
+        const std::vector<float> wf = as_f32(w);
+        CK(cudaMemcpy(dx, xf.data(), xf.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dxb, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dw, wf.data(), wf.size() * 4, cudaMemcpyHostToDevice));
+        const size_t n = size_t(R) * H;
+        auto bytes_of = [&](const uint8_t* dq, const uint8_t* ds, const float* di) {
+          std::vector<uint8_t> b(n / 2 + n / 16 + size_t(R) * 4);
+          CK(cudaDeviceSynchronize());
+          CK(cudaMemcpy(b.data(), dq, n / 2, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(b.data() + n / 2, ds, n / 16, cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(b.data() + n / 2 + n / 16, di, size_t(R) * 4, cudaMemcpyDeviceToHost));
+          return b;
+        };
+        auto poison = [&] {
+          CK(cudaMemset(dq1, 0xa5, n / 2));
+          CK(cudaMemset(ds1, 0xa5, n / 16));
+          CK(cudaMemset(di1, 0xa5, size_t(R) * 4));
+          CK(cudaMemset(df, 0xa5, n * 4));
+        };
+        for (const bool bf16_rows : {false, true}) {
+          // unfused: the float32 rows, then their rounding
+          if (bf16_rows) rmsnorm(dxb, ldx, dw, float(offset), kEps, dy, H, R, H, 0);
+          else rmsnorm(dx, ldx, dw, float(offset), kEps, dy, H, R, H, 0);
+          quantize_rows_nvfp4(dy, H, R, H, dq0, ds0, di0, 0);
+          const std::vector<uint8_t> want = bytes_of(dq0, ds0, di0);
+          std::vector<float> yf(n), ff(n);
+          CK(cudaMemcpy(yf.data(), dy, n * 4, cudaMemcpyDeviceToHost));
+          // fused, with the float32 rows beside the planes and without them
+          poison();
+          if (bf16_rows) rmsnorm_nvfp4(dxb, ldx, dw, float(offset), kEps, R, H, dq1, ds1, di1, df, 0);
+          else rmsnorm_nvfp4(dx, ldx, dw, float(offset), kEps, R, H, dq1, ds1, di1, df, 0);
+          same = same && bytes_of(dq1, ds1, di1) == want;
+          CK(cudaMemcpy(ff.data(), df, n * 4, cudaMemcpyDeviceToHost));
+          same_f32 = same_f32 && std::memcmp(ff.data(), yf.data(), n * 4) == 0;
+          poison();
+          if (bf16_rows) rmsnorm_nvfp4(dxb, ldx, dw, float(offset), kEps, R, H, dq1, ds1, di1, nullptr, 0);
+          else rmsnorm_nvfp4(dx, ldx, dw, float(offset), kEps, R, H, dq1, ds1, di1, nullptr, 0);
+          same_no_f32 = same_no_f32 && bytes_of(dq1, ds1, di1) == want;
+          if (bf16_rows) continue;  // the same numbers: the float64 checks once
+          // the normed rows against float64, and the planes' values against the reference's rounding of those rows
+          const std::vector<uint8_t> got = bytes_of(dq1, ds1, di1);
+          Vec want64(H), row(H);
+          double err = 0, scale = 1e-30;
+          for (int r = 0; r < R; ++r) {
+            ops::rmsnorm(&x[size_t(r) * ldx], w.data(), H, double(kEps), double(offset), want64.data());
+            for (int k = 0; k < H; ++k) {
+              row[size_t(k)] = yf[size_t(r) * H + k];
+              err = std::max(err, std::fabs(row[size_t(k)] - want64[size_t(k)]));
+              scale = std::max(scale, std::fabs(want64[size_t(k)]));
+            }
+            ops::round_nvfp4(row.data(), H);
+            float inv;
+            std::memcpy(&inv, got.data() + n / 2 + n / 16 + size_t(r) * 4, 4);
+            for (int k = 0; k < H; ++k) {
+              const size_t at = size_t(r) * H + k;
+              const uint8_t code = uint8_t((got[at / 2] >> (4 * (k & 1))) & 15u);
+              same_ref = same_ref && row[size_t(k)] == ops::e2m1_to_double(code) *
+                                                           ops::e4m3_to_double(got[n / 2 + at / 16]) * double(inv);
+            }
+          }
+          worst = std::max(worst, err / scale);
+        }
+      }
+    char what[112];
+    std::snprintf(what, sizeof what, "n %d: rmsnorm then quantize_rows_nvfp4's bytes", H);
+    std::printf("  %-4s %-48s (rows 17-512, plain and zero-centred, float32 and bf16)\n", same ? "ok" : "FAIL", what);
+    std::snprintf(what, sizeof what, "n %d: its float32 rows, rmsnorm's bits", H);
+    std::printf("  %-4s %-48s\n", same_f32 ? "ok" : "FAIL", what);
+    std::snprintf(what, sizeof what, "n %d: no float32 rows, the same bytes", H);
+    std::printf("  %-4s %-48s\n", same_no_f32 ? "ok" : "FAIL", what);
+    std::snprintf(what, sizeof what, "n %d: the values of ops::round_nvfp4 of the rows", H);
+    std::printf("  %-4s %-48s\n", same_ref ? "ok" : "FAIL", what);
+    const bool near = worst <= 1e-5;
+    std::snprintf(what, sizeof what, "n %d: the rows against float64 (ops::rmsnorm)", H);
+    std::printf("  %-4s %-48s rel err %.2e (tol 1e-05)\n", near ? "ok" : "FAIL", what, worst);
+    g_fail += !same + !same_f32 + !same_no_f32 + !same_ref + !near;
+  }
+  CK(cudaFree(dx));
+  CK(cudaFree(dxb));
+  CK(cudaFree(dw));
+  CK(cudaFree(dy));
+  CK(cudaFree(df));
+  CK(cudaFree(dq0));
+  CK(cudaFree(ds0));
+  CK(cudaFree(dq1));
+  CK(cudaFree(ds1));
+  CK(cudaFree(di0));
+  CK(cudaFree(di1));
+
+  // The launch: the W4A4 GEMMs on the planes (Launch::a4_k), the scratch's float32 rows poisoned, against the same
+  // GEMMs on rmsnorm_split's float32 rows and the generic layer's.  K % 256 != 0 once (the 128-value stages).
+  struct Shape {
+    int R, H, I;
+  };
+  for (const Shape& c : {Shape{37, 384, 128}, Shape{300, 2048, 256}, Shape{130, 5120, 192}}) {
+    const int R = c.R, H = c.H, I = c.I, N = 2 * I;
+    seed("rmsnorm nvfp4 launch", R, H, I);
+    const std::string tag = " (" + std::to_string(R) + " rows, K " + std::to_string(H) + ")";
+    static KernelOptions o;
+    o.prefill_fp4 = true;
+    const size_t bytes = scratch_bytes(R, H, true, true);
+    unsigned char* mem = dev<unsigned char>(bytes);
+    const Scratch s4 = scratch_in(mem, bytes, R, H, true, true);
+    Launch L4 = TL;
+    L4.opt = &o;
+    L4.scratch = &s4;
+    Launch La = L4;
+    La.a4_k = H;
+    Vec x = randv(size_t(R) * H), w = randv(H, 0.1);
+    std::vector<uint8_t> Qh(size_t(N) * H / 2), Sh(size_t(N) * H / 16);
+    for (auto& b : Qh) b = uint8_t(rng());
+    for (auto& b : Sh) b = uint8_t(0x28 + rng() % 0x18);
+    Vec rsv(N);
+    for (auto& v : rsv) v = 0.01 + 0.01 * double(rng() % 1000) / 1000.0;
+    uint8_t *dQ = up_plane(Qh), *dS = up_plane(Sh);
+    float *dRS = up(rsv), *dxr = up(x), *dwn = up(w), *dh = dev<float>(size_t(R) * H);
+    float *y0 = dev<float>(size_t(R) * N), *y1 = dev<float>(size_t(R) * N), *y2 = dev<float>(size_t(R) * N);
+    bf16 *z1 = dev<bf16>(size_t(R) * N), *z2 = dev<bf16>(size_t(R) * N);
+    auto norm_a4 = [&] {
+      CK(cudaMemset(s4.af32, 0xff, size_t(R) * H * 4));  // NaN: rows nobody may read
+      rmsnorm_nvfp4(dxr, H, dwn, 1.f, kEps, R, H, s4.q4, s4.q4_scale, s4.q4_inv, nullptr, 0);
+    };
+    rmsnorm(dxr, H, dwn, 1.f, kEps, dh, H, R, H, 0);  // the generic layer's
+    gemm_fp4(dh, H, dQ, dS, dRS, N, H, y0, N, R, false, L4);
+    rmsnorm_split(dxr, H, dwn, 1.f, kEps, R, H, L4);  // rmsnorm_split's float32 rows
+    gemm_fp4_presplit(dQ, dS, dRS, N, H, y1, N, R, false, L4);
+    norm_a4();
+    gemm_fp4_presplit(dQ, dS, dRS, N, H, y2, N, R, false, La);
+    const Vec want = down(y0, size_t(R) * N);
+    expect("rmsnorm_split, gemm_fp4_presplit: the generic bits" + tag, down(y1, want.size()), want, 0);
+    expect("rmsnorm_nvfp4, gemm_fp4_presplit: the same bits" + tag, down(y2, want.size()), want, 0);
+    // into bf16 rows (a GDN block's in-projection)
+    rmsnorm_split(dxr, H, dwn, 1.f, kEps, R, H, L4);
+    const bool took1 = gemm_staged_bf16(dQ, dS, dRS, N, H, z1, N, R, L4);
+    norm_a4();
+    const bool took2 = gemm_staged_bf16(dQ, dS, dRS, N, H, z2, N, R, La);
+    const bool took = took1 && took2;
+    std::printf("  %-4s %-48s\n", took ? "ok" : "FAIL", ("gemm_staged_bf16 takes both" + tag).c_str());
+    if (!took) ++g_fail;
+    expect("gemm_staged_bf16 on the planes: the same bits" + tag, down_bf16(z2, want.size()),
+           down_bf16(z1, want.size()), 0);
+    // the gate|up GEMM with SwiGLU in its epilogue: its bf16 rows and their maxima
+    rmsnorm_split(dxr, H, dwn, 1.f, kEps, R, H, L4);
+    gemm_glu_staged(nullptr, dQ, dS, dRS, I, H, R, L4);
+    const Vec glu1 = down_bf16(s4.glu, size_t(R) * I), amax1 = down(s4.glu_amax, R);
+    norm_a4();
+    gemm_glu_staged(nullptr, dQ, dS, dRS, I, H, R, La);
+    expect("gemm_glu_staged on the planes: SwiGLU rows, same bits" + tag, down_bf16(s4.glu, glu1.size()), glu1, 0);
+    expect("gemm_glu_staged on the planes: row maxima, same bits" + tag, down(s4.glu_amax, R), amax1, 0);
+    for (void* p : {static_cast<void*>(mem), static_cast<void*>(dQ), static_cast<void*>(dS), static_cast<void*>(dRS),
+                    static_cast<void*>(dxr), static_cast<void*>(dwn), static_cast<void*>(dh), static_cast<void*>(y0),
+                    static_cast<void*>(y1), static_cast<void*>(y2), static_cast<void*>(z1), static_cast<void*>(z2)})
+      CK(cudaFree(p));
+  }
+}
+
 void test_gemm_w4a4(int M, int N, int K) {
   std::printf("W4A4 prefill GEMM (%d x %d x %d)\n", M, N, K);
   seed("w4a4", M, N, K);

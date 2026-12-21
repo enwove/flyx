@@ -186,6 +186,8 @@ inline std::string gen(const flyx_gen_params* g) {
     const int32_t n = std::max<int32_t>(0, std::min<int32_t>(g->stop_policy->n_buckets, FLYX_MAX_STOP_BUCKETS));
     o << " policy{on=" << g->stop_policy->enabled << " widths=" << array(g->stop_policy->widths, n) << "}";
   }
+  // A tree's calibration is what the engine's rounds taught it: only that one was given is canonical.
+  if (g->tree_calibration) o << " tree_calibration";
   o << "}";
   return o.str();
 }
@@ -319,7 +321,7 @@ inline int open(const flyx_model_desc* model, const flyx_open_options* opts, fly
   }
   // cpu_cap, cpu_brand, cpu_quota_milli and the PLE rooms are the machine's: left out.
   if (opts)
-    o << " opts{ctx=" << opts->max_ctx << " kv_fp8=" << opts->kv_fp8 << " options=\""
+    o << " opts{ctx=" << opts->max_ctx << " kv_format=" << opts->kv_format << " options=\""
       << (opts->options ? opts->options : "") << "\" vision=" << opts->vision_device << "/" << opts->vision_quant
       << " draft_weights=" << opts->draft_weights << " auto_from=" << opts->lock_auto_from << "/" << opts->auto_from
       << " ple=" << opts->ple_placement << " round_rows=" << opts->round_rows

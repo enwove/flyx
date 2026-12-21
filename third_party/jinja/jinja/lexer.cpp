@@ -183,10 +183,6 @@ lexer_result lexer::tokenize(const std::string & source) {
                 size_t current = end;
                 while (current > start) {
                     char c = src[current - 1];
-                    if (current == 1) {
-                        end = 0; // Trim from the start of the string
-                        break;
-                    }
                     if (c == '\n') {
                         end = current; // Trim from the start of the line
                         break;
@@ -195,6 +191,12 @@ lexer_result lexer::tokenize(const std::string & source) {
                         break; // Found non-whitespace before newline, keep
                     }
                     --current;
+                    // flyx: the start of the string only once whitespace alone stands before the block; upstream
+                    // trimmed there whatever the string's first character was ("a{% ... %}" lost its "a").
+                    if (current == 0) {
+                        end = 0; // Trim from the start of the string
+                        break;
+                    }
                 }
             }
 

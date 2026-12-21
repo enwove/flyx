@@ -46,15 +46,11 @@ Config read_config(const ModelFile& file) {
   if (!GgufMeta::is(file)) throw std::runtime_error("Nemotron-H is read from its GGUF file");
   const GgufMeta m(file);
   Config c;
-  const auto* embed = file.tensor("token_embd.weight");
-  if (!embed || embed->ndim != 2) throw std::runtime_error("GGUF without a token_embd.weight matrix");
-  c.vocab = int(embed->shape[0]);
+  c.vocab = gguf_embed_vocab(file);
   c.hidden = m.count("embedding_length");
   c.layers = m.count("block_count");
   c.n_heads = m.count("attention.head_count");
-  c.head_dim = m.count("attention.key_length");
-  if (m.count("attention.value_length") != c.head_dim)
-    throw std::runtime_error("attention key and value lengths differ");
+  c.head_dim = m.head_dim(c.hidden, c.n_heads, "");
   if (c.layers > kMaxLayers) throw std::runtime_error("too many layers");
   c.n_kv = layer_counts(m, "attention.head_count_kv", c.layers);
   c.inter = layer_counts(m, "feed_forward_length", c.layers);
@@ -100,15 +96,17 @@ class NemotronH final : public common::DecoderTreeModel {
  public:
   explicit NemotronH(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  std::vector<flyx_node> prefill_program() const override;
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override;
+  std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(drafter_reg_); }
+  std::vector<flyx_node> round_program(int width, int d, bool given) const override {
+    if (width > 0 && !given) throw std::logic_error("Nemotron-H holds no drafter of its own");
+    return decoder_round_program(drafter_reg_, width, d, given);
+  }
 
  private:
   int mamba(int layer, const Config& c);
   int moe(int layer, const Config& c);
 
-  int embed_ = -1, head_ = -1;
-  std::vector<int> run_;  // the file's layers' blocks in their order
+  drafters::DrafterRegistry drafter_reg_;
 };
 
 int NemotronH::mamba(int layer, const Config& c) {
@@ -196,15 +194,15 @@ bool NemotronH::build(const ModelFile& file, const ModelOptions& o, std::string*
     return *err = "a Nemotron-H model takes no file beside it (no drafter or projector of its own)", false;
   trained_ctx_ = c.trained_ctx;
   // binary16 K/V: 3 KB a position (six attention layers of two K/V heads), and FP8's drop is visible (docs/models.md)
-  kv_fp8_by_default_ = false;
+  default_kv_format_ = kv_storage::KvFormat::binary16;
   verify_scales_with_width_ = true;  // every row reads its own experts
   std::vector<Drafter> drafters;
   if (!choose_drafters(o, DrafterSources{}, &drafters, err)) return false;
   if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
 
   Tables& T = tables_;
-  embed_ = T.embed_block(c.hidden, c.vocab, gguf_name);
-  head_ = T.head_block(c.hidden, c.vocab, embed_, 0.0, c.eps, gguf_name);
+  const int embed = T.embed_block(c.hidden, c.vocab, gguf_name);
+  const int head = T.head_block(c.hidden, c.vocab, embed, 0.0, c.eps, gguf_name);
   std::vector<int> mixers, ffns;  // the tree's layers: a mixer and the MoE after it, if one is
   for (int i = 0; i < c.layers; ++i) {
     const size_t at = size_t(i);
@@ -212,7 +210,6 @@ bool NemotronH::build(const ModelFile& file, const ModelOptions& o, std::string*
       if (c.n_kv[at] || mixers.empty() || ffns.back() >= 0)
         throw std::runtime_error("layer " + std::to_string(i) + ": experts without a mixer of their own before them");
       ffns.back() = moe(i, c);
-      run_.push_back(ffns.back());
       continue;
     }
     if (c.n_kv[at]) {
@@ -224,34 +221,10 @@ bool NemotronH::build(const ModelFile& file, const ModelOptions& o, std::string*
       mixers.push_back(mamba(i, c));
     }
     ffns.push_back(-1);
-    run_.push_back(mixers.back());
   }
   finish(c.hidden, c.vocab);
-  init_decoder_tree(kArch, embed_, head_, std::move(mixers), std::move(ffns));
+  init_decoder_tree(kArch, embed, head, std::move(mixers), std::move(ffns));
   return true;
-}
-
-std::vector<flyx_node> NemotronH::prefill_program() const {
-  std::vector<flyx_node> p;
-  p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  for (int b : run_) p.push_back({FLYX_NODE_RUN, b, 0, 0});
-  p.push_back({FLYX_NODE_RUN, head_, 1, 0});
-  return p;
-}
-
-// Plain decoding (width 0) or a round of given drafts (prompt lookup).
-std::vector<flyx_node> NemotronH::round_program(int width, int /*d*/, bool given) const {
-  std::vector<flyx_node> p;
-  if (width > 0) {
-    if (!given) throw std::logic_error("Nemotron-H holds no drafter of its own");
-    p.push_back({FLYX_NODE_GIVEN, -1, width, 0});
-  }
-  p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  for (int b : run_) p.push_back({FLYX_NODE_RUN, b, 0, 0});
-  p.push_back({FLYX_NODE_RUN, head_, 0, 0});
-  p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
-  p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
-  return p;
 }
 
 }  // namespace

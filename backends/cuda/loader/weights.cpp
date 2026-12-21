@@ -45,12 +45,11 @@ BlockMat block_mat(const uint8_t* data, const uint16_t* scales, int dtype, int r
 }
 
 // Whether drafts pick their candidates from a 1-bit copy of head h (draft_pick, draft_head=pick): a head of whole
-// groups of 128 values and kDraftPickFloats tokens or more, packed (GGML blocks or NVFP4 planes: any width) or at
-// most 4096 wide.
+// groups of 128 values and kDraftPickFloats tokens or more, bf16 or packed (GGML blocks or NVFP4 planes), of any
+// width (the 1-bit scans take K a span of 128 at a time, draft_score_bf16 a bf16 candidate row 4096 values at a time).
 bool want_sign_head(const HeadBlock& h, const BackendOptions& o) {
   const bool packed = h.wb.data || h.wn.q;
-  return !o.full_draft_head && (h.w || packed) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats &&
-         (packed || h.hidden <= 4096);
+  return !o.full_draft_head && (h.w || packed) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats;
 }
 
 // Compute a 1-bit SignHead for a bf16 matrix (w), a packed GGML BlockMat (wb) or NVFP4 planes (fp4: q, s, rs) into
@@ -1979,7 +1978,10 @@ BlockMat WeightLoader::pack_run(const std::vector<int>& ws, const std::vector<Ro
   const bool use_slab = (m_->slab_sink != nullptr);
   const bool to_host = host || (use_slab && !m_->slab_sink->device);
   auto* data = (host && !use_slab) ? m_->host_alloc<uint8_t>(total * row_bytes) : m_->alloc<uint8_t>(total * row_bytes);
-  auto* scales = (host && !use_slab) ? m_->host_alloc<uint16_t>(total * row_scales) : m_->alloc<uint16_t>(total * row_scales);
+  uint16_t* scales = nullptr;  // the types with a scales plane
+  if (row_scales)
+    scales = (host && !use_slab) ? m_->host_alloc<uint16_t>(total * row_scales)
+                                 : m_->alloc<uint16_t>(total * row_scales);
   size_t r_first = 0;
   for (size_t i = 0; i < ws.size(); ++i) {
     pack_rows(ws[i], i < orders.size() ? orders[i] : RowOrder{}, data + r_first * row_bytes,
@@ -2151,7 +2153,7 @@ void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16
     auto* hs = reinterpret_cast<uint16_t*>(hp + (n * row_bytes + 15) / 16 * 16);
     parallel_rows(n, [&](size_t a, size_t e) { lay_out(at, r0, r0 + a, e - a, hp + a * row_bytes, hs + a * row_scales); });
     CK(cudaMemcpyAsync(data + r0 * row_bytes, hp, n * row_bytes, cudaMemcpyHostToDevice, S.st));
-    CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, n * scale_bytes, cudaMemcpyHostToDevice, S.st));
+    if (row_scales) CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, n * scale_bytes, cudaMemcpyHostToDevice, S.st));
     CK(cudaEventRecord(S.slots[b].done, S.st));
     times_.copy_s += t1 - t0;
     times_.read_s += t2 - t1;

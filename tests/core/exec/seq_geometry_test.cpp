@@ -571,7 +571,7 @@ ManifestRequest primary_request(int rows, bool speculation) {
   r.pass_rows = rows;
   r.context = rows;
   r.speculation = speculation;
-  r.kv_fp8 = false;
+  r.kv_format = kv_storage::KvFormat::binary16;
   return r;
 }
 

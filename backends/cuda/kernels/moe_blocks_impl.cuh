@@ -186,8 +186,8 @@ __device__ __forceinline__ void moe_dp4a_tile(
     for (int c = 0; c < NC; ++c) {
       raw[slot][c] = block_unit<F>(wn[c], dn[c], blk, G);
       if constexpr (EXT_SCALE) {
-        d0[slot][c] = dn[c][blk * F::kScales];
-        if constexpr (F::kScales > 1) d1[slot][c] = dn[c][blk * F::kScales + 1];
+        d0[slot][c] = block_scales<F>(wn[c], dn[c], blk)[0];
+        if constexpr (F::kScales > 1) d1[slot][c] = block_scales<F>(wn[c], dn[c], blk)[1];
       }
     }
   };
@@ -546,8 +546,8 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
       for (int c = 0; c < NC; ++c) {
         raw[slot][c] = block_unit<F>(wn[c], dn[c], blk, G);
         if constexpr (EXT_SCALE) {
-          d0[slot][c] = dn[c][blk * F::kScales];
-          if constexpr (F::kScales > 1) d1[slot][c] = dn[c][blk * F::kScales + 1];
+          d0[slot][c] = block_scales<F>(wn[c], dn[c], blk)[0];
+          if constexpr (F::kScales > 1) d1[slot][c] = block_scales<F>(wn[c], dn[c], blk)[1];
         }
       }
     };
@@ -762,8 +762,8 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const int8_t
         const uint16_t* dn = D + r0 * size_t(units) * F::kScales;
         pre_raw[c] = block_unit<F>(wn, dn, size_t(u), 0);
         if constexpr (EXT_SCALE) {
-          pre_d0[c] = dn[size_t(u) * F::kScales];
-          if constexpr (F::kScales > 1) pre_d1[c] = dn[size_t(u) * F::kScales + 1];
+          pre_d0[c] = block_scales<F>(wn, dn, size_t(u))[0];
+          if constexpr (F::kScales > 1) pre_d1[c] = block_scales<F>(wn, dn, size_t(u))[1];
         }
       }
     }
@@ -814,8 +814,8 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const int8_t
           const uint16_t* dn = D + r0 * size_t(units) * F::kScales;
           raw_buf[c] = block_unit<F>(wn, dn, size_t(u), 0);
           if constexpr (EXT_SCALE) {
-            d0_buf[c] = dn[size_t(u) * F::kScales];
-            if constexpr (F::kScales > 1) d1_buf[c] = dn[size_t(u) * F::kScales + 1];
+            d0_buf[c] = block_scales<F>(wn, dn, size_t(u))[0];
+            if constexpr (F::kScales > 1) d1_buf[c] = block_scales<F>(wn, dn, size_t(u))[1];
           }
         }
       }
@@ -1022,8 +1022,8 @@ __device__ __forceinline__ MoeBlockAhead<F> moe_block_ahead(const uint8_t* __res
                                                             const uint16_t* __restrict__ dn, int blk, int t4) {
   MoeBlockAhead<F> a;
   a.raw = block_load<F>(wn, dn, size_t(blk), t4);
-  a.s0 = scale_of<F>(dn, size_t(blk) * F::kScales);
-  a.s1 = F::kScales > 1 ? scale_of<F>(dn, size_t(blk) * F::kScales + 1) : 0.f;
+  a.s0 = block_scale<F>(wn, dn, size_t(blk), 0);
+  a.s1 = F::kScales > 1 ? block_scale<F>(wn, dn, size_t(blk), 1) : 0.f;
   return a;
 }
 // The 8 units of a span a stream group takes (8 sg + s, s < 8, of span j: 8 / GROUPS blocks from base_blk, those
@@ -1047,8 +1047,8 @@ __device__ __forceinline__ void moe_unit_walk(const Tables& T, const typename F:
     if constexpr (BPW > 1) {
       if (bi + 1 < BPW && b_idx + 1 < blocks) {
         cur = block_load<F>(wn, dn, size_t(b_idx + 1), t4);
-        s0_cur = scale_of<F>(dn, size_t(b_idx + 1) * F::kScales);
-        s1_cur = F::kScales > 1 ? scale_of<F>(dn, size_t(b_idx + 1) * F::kScales + 1) : 0.f;
+        s0_cur = block_scale<F>(wn, dn, size_t(b_idx + 1), 0);
+        s1_cur = F::kScales > 1 ? block_scale<F>(wn, dn, size_t(b_idx + 1), 1) : 0.f;
       }
     }
 #pragma unroll
@@ -1474,8 +1474,8 @@ __device__ __forceinline__ void step_a16h_smem(const Tables& T, const typename F
   const int G = lane % GROUPS;
   const size_t blk = size_t(u / GROUPS);
   const typename F::Unit raw = block_unit<F>(w_row, d_row, blk, G);
-  const float d0 = scale_bits<F>(d_row[blk * F::kScales]);
-  const float d1 = F::kScales > 1 ? scale_bits<F>(d_row[blk * F::kScales + 1]) : 0.f;
+  const float d0 = scale_bits<F>(block_scales<F>(w_row, d_row, blk)[0]);
+  const float d1 = F::kScales > 1 ? scale_bits<F>(block_scales<F>(w_row, d_row, blk)[1]) : 0.f;
   uint32_t w[8];
   float f[2], m[2];
   F::unit_codes(T, local, raw, G, w);
@@ -1916,8 +1916,8 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
 #pragma unroll
     for (int p = 0; p < NP; ++p) {
       ahead[p].raw = block_load<F>(wn[p], dn[p], size_t(blk), t4);
-      ahead[p].s0 = scale_of<F>(dn[p], size_t(blk) * F::kScales);
-      ahead[p].s1 = F::kScales > 1 ? scale_of<F>(dn[p], size_t(blk) * F::kScales + 1) : 0.f;
+      ahead[p].s0 = block_scale<F>(wn[p], dn[p], size_t(blk), 0);
+      ahead[p].s1 = F::kScales > 1 ? block_scale<F>(wn[p], dn[p], size_t(blk), 1) : 0.f;
     }
   };
   auto compute = [&](int j, int buf) {
@@ -1956,8 +1956,8 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
 #pragma unroll
           for (int p = 0; p < NP; ++p) {
             cur[p] = block_load<F>(wn[p], dn[p], size_t(b_idx + 1), t4);
-            s0[p] = scale_of<F>(dn[p], size_t(b_idx + 1) * F::kScales);
-            s1[p] = F::kScales > 1 ? scale_of<F>(dn[p], size_t(b_idx + 1) * F::kScales + 1) : 0.f;
+            s0[p] = block_scale<F>(wn[p], dn[p], size_t(b_idx + 1), 0);
+            s1[p] = F::kScales > 1 ? block_scale<F>(wn[p], dn[p], size_t(b_idx + 1), 1) : 0.f;
           }
         }
       }

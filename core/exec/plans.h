@@ -22,7 +22,10 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
 bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, int rows, bool allow_layered,
                                 std::string* err);
 
-// Lower the load's prefill, vision and round programs with explicit placement and order.
+// Lower the load's prefill, vision and round programs with explicit placement and order.  fixed_width >= 0 pins each
+// drafter's round at that many drafts (0: plain decoding only); draft_trees: each drafter's tree rounds beside its
+// chains (draft_tree_widths), or with a pinned width its tree of that many drafts (at most FLYX_MAX_ROWS - 1) in place
+// of its chain, where the backend lowers one (else the chain).
 bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,
            int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive = true);
 

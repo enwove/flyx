@@ -119,7 +119,7 @@ ModuleNode build_synth_tree(const char* name, const std::vector<int>& windows, c
   dr.weights.push_back(weight("drafter", ObjectKind::drafter_weights, 1ull << 20));
   for (int i = 0; i < int(drafter_windows.size()); ++i) {
     KvCache dkv{};
-    dkv.n_kv = kNkv, dkv.head_dim = kHeadDim, dkv.window = drafter_windows[size_t(i)], dkv.allow_fp8 = false;
+    dkv.n_kv = kNkv, dkv.head_dim = kHeadDim, dkv.window = drafter_windows[size_t(i)], dkv.allow_scaled = false;
     dr.states.push_back({"drafter K/V " + std::to_string(i), dkv, ObjectKind::kv_exact, true, i});
   }
   root.children.push_back(std::move(dr));
@@ -138,7 +138,7 @@ ManifestRequest prefill_request(ManifestOrder order, int rows, int pass_rows, in
   r.sub_rows = sub_rows;
   r.pos_begin = pos_begin;
   r.context = pos_begin + rows;
-  r.kv_fp8 = false;  // one K/V plane per object: a write offset is a position times its row
+  r.kv_format = kv_storage::KvFormat::binary16;  // one K/V plane per object: a write offset is a position times its row
   r.speculation = true;
   return r;
 }
@@ -278,7 +278,7 @@ void test_decode(const ModuleNode& tree) {
   r.phase = ManifestPhase::decode;
   r.round_rows = 8;
   r.context = 131072;
-  r.kv_fp8 = false;
+  r.kv_format = kv_storage::KvFormat::binary16;
   r.speculation = true;
   const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr);
   bool stated = !gm.manifest.steps.empty(), decode = true, round_seen = false;
@@ -347,7 +347,7 @@ SessionBinding geometry_binding(std::shared_ptr<const SessionKvGeometry> g, int6
   sb.session_id = 0;
   sb.pos_begin = pos_begin;
   sb.context_cap = kGeoCtx;
-  sb.kv_fp8 = true;
+  sb.kv_format = kv_storage::KvFormat::fp8;
   sb.kv_draft = true;
   sb.speculation = true;
   sb.kv_geometry = std::move(g);

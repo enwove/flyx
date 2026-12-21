@@ -637,7 +637,7 @@ mt_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + MT_SHAPE})
 check(mt_t is not None, "a table with a rule of 17..64 rows generates", err)
 if plain_t and mt_t:
     reach = lambda t: [l for l in t.split("\n")
-                       if l.startswith("inline constexpr unsigned kReach") and "Bf16Mt" not in l]
+                       if re.match(r"inline constexpr unsigned (long long )?kReach", l) and "Bf16Mt" not in l]
     check(reach(mt_t) == reach(plain_t), "its rule reaches no 1..16-row kernel",
           [a for a, b in zip(reach(mt_t), reach(plain_t)) if a != b])
     mt_reach = lambda t: [int(v.rstrip("u"), 16) for v in
@@ -649,6 +649,119 @@ if plain_t and mt_t:
           [hex(v) for v in mt_reach(mt_t)])
     check(len(set(defaults[:6])) == 1 and defaults[0] != 0 and defaults[6] == defaults[0],
           "every architecture reaches the defaults' bf16_mt configurations", [hex(v) for v in defaults])
+
+# The NVFP4 configurations' mask holds 64 bits (kReachFp4Skinny, unsigned long long: REACH_BITS): a rule naming a
+# configuration past bit 31 reaches it on its architecture (sm_120) and in a build for any, and nothing else moves.
+with open(CANDIDATES, "rb") as f:
+    FP4 = [gen.fp4_key(c) for c in gen.tomllib.load(f)["nvfp4_skinny"]]
+
+
+def fp4_reach(t):  # kReachFp4Skinny: per architecture bucket, the configurations of 1..8 rows and of 9..16
+    pairs = re.search(r"inline constexpr unsigned long long kReachFp4Skinny\[7\]\[2\] = \{(.*?)\};", t).group(1)
+    return [tuple(int(v.rstrip("ul"), 16) for v in p.split(", ")) for p in re.findall(r"\{([^{}]*)\}", pairs)]
+
+
+far = [i for i, c in enumerate(FP4) if i >= 32]
+check(len(FP4) > 32 and bool(far), "candidates.toml lists NVFP4 configurations past bit 31", len(FP4))
+if plain_t and far:
+    rule = ", ".join(f"{k} = {v}" for k, v in zip(gen.FP4_KEYS, FP4[far[-1]]))
+    far_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 4096\n'
+                                f"rules = [{{ rows = [1, 16], {rule} }}]\n"})
+    check(far_t is not None, "a table naming an NVFP4 configuration past bit 31 generates", err)
+    if far_t:
+        bit, base = 1 << far[-1], fp4_reach(plain_t)
+        want = [(lo | bit, hi | bit) if b >= 5 else (lo, hi) for b, (lo, hi) in enumerate(base)]
+        check(fp4_reach(far_t) == want and not any((lo | hi) & bit for lo, hi in base),
+              "its bit (past 31) is reached on its architecture (sm_120) and in a build for any, alone",
+              [(hex(lo), hex(hi)) for lo, hi in fp4_reach(far_t)])
+
+# Every wide-tile TMA instance FP4_TMA accepts is one gemm_decode_nvfp4_tma.cu compiles (FLYX_FP4_TMA_INSTANCES) and the
+# other way round; candidates.toml names each at least once.
+with open(os.path.join(ROOT, "backends/cuda/kernels/gemm_decode_nvfp4_tma.cu"), encoding="utf-8") as f:
+    instances = re.search(r"#define FLYX_FP4_TMA_INSTANCES\(X\)([^\n]*)", f.read()).group(1)
+compiled_tma = {tuple(map(int, m)) for m in re.findall(r"X\((\d+), (\d+), (\d+)\)", instances)}
+check(compiled_tma | {(0, 0, 0)} == gen.FP4_TMA and len(compiled_tma) == len(gen.FP4_TMA) - 1,
+      "FP4_TMA lists the instances FLYX_FP4_TMA_INSTANCES compiles", (sorted(compiled_tma), sorted(gen.FP4_TMA)))
+check({c[5:8] for c in FP4 if c[5]} == compiled_tma, "candidates.toml names every TMA instance",
+      sorted({c[5:8] for c in FP4 if c[5]}))
+check(all(bn % (16 * cw) == 0 and bn // cw in (16, 32, 64) and bn <= 256 for bn, cw, _ in compiled_tma),
+      "a TMA instance's consumer warp takes 1, 2 or 4 tiles of 16 weight rows, a block 256 at most",
+      sorted(compiled_tma))
+
+# The split schedule on every multi-tile instance (2 or 4 MMA tiles a consumer warp: (128, 4, 3), (256, 8, 2),
+# (256, 4, 2)) at each 128-value partition, appended after the weights-as-A configurations so every other keeps its
+# index; each split configuration the same keys as a whole-tile one but split; 63 at most (the 64-bit masks).
+MULTI_TILE = [(128, 4, 3), (256, 8, 2), (256, 4, 2)]
+split_multi = sorted((c[5], c[6], c[7], c[1]) for c in FP4 if c[8] and c[5] // c[6] > 16)
+check(split_multi == sorted((bn, cw, st, ch) for bn, cw, st in MULTI_TILE for ch in (4, 8, 16)),
+      "candidates.toml splits each multi-tile instance at chunks 4, 8 and 16", split_multi)
+check(len(FP4) == 48 and len(FP4) <= gen.REACH_BITS["fp4"] - 1 and
+      all(c[8] and c[5] // c[6] > 16 for c in FP4[39:]) and not any(c[8] for c in FP4[26:39]),
+      "48 NVFP4 configurations, the 9 multi-tile split ones last (indices 39..47), within the 64-bit mask", len(FP4))
+check(all(c[:8] + (0,) + c[9:] in FP4 for c in FP4 if c[8]),
+      "every split configuration has the whole-tile one of the same keys",
+      [c for c in FP4 if c[8] and c[:8] + (0,) + c[9:] not in FP4])
+empty_t, err = generate({})
+check(empty_t is not None, "no tables generate", err)
+if empty_t:
+    split_bits = sum(1 << i for i, c in enumerate(FP4) if c[8])
+    empty_reach = fp4_reach(empty_t)
+    check(len(empty_reach) == len(gen.ARCH_BUCKETS) and all(lo and hi for lo, hi in empty_reach) and
+          not any((lo | hi) & split_bits for lo, hi in empty_reach),
+          "the defaults name no split configuration and no architecture reaches one",
+          [(hex(lo), hex(hi)) for lo, hi in empty_reach])
+
+# The split schedule's partial sums an NVFP4 round set holds by GPU (kNvfp4SplitFloats, ScratchRoom::fp4_parts): the
+# most a shape rule the table runs keeps (nvfp4_split_floats: chunks x tiles x bn x 8 for 1..8 rows, 16 past them;
+# kernels.cuh's gemm_fp4_tma_split_floats), its own shapes' and, where it lists a shape not itself, the nearest
+# inherited table's (shape_rule's walk); none for a shape whose K the TMA kernel does not take (K % 256), and none
+# where no rule names one.
+with open(os.path.join(ROOT, "backends/cuda/kernels/kernels.cuh"), encoding="utf-8") as f:
+    kernels_cuh = f.read()
+m = re.search(r"constexpr size_t kRoundCounts = (\d+);", kernels_cuh)
+check(m is not None and int(m.group(1)) == gen.ROUND_COUNTS, "ROUND_COUNTS is kernels.cuh's kRoundCounts",
+      m and m.group(1))
+check(re.search(r"tiles \* size_t\(c\.cw\) <= kRoundCounts \? size_t\(c\.chunks\) \* tiles \* size_t\(c\.bn\) \* "
+                r"\(rows > 8 \? 16 : 8\) : 0;", kernels_cuh) is not None,
+      "gemm_fp4_tma_split_floats is nvfp4_split_floats' rule (chunks x tiles x bn x 8 or 16, within the counters)")
+
+
+def split_floats(t):  # kNvfp4SplitFloats: a table's floats each
+    m = re.search(r"inline constexpr unsigned long long kNvfp4SplitFloats\[\] = \{([^}]*)\};", t)
+    return [int(v.strip().rstrip("ul")) for v in m.group(1).split(",")] if m and m.group(1).strip() else []
+
+
+DOWN_SPLIT = ('[[gemm]]\nformat = "nvfp4"\nn = 6656\nk = 19968\nrules = [\n'
+              '  { rows = [1, 8], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 4, stages = 3, '
+              'split = 1 },\n'
+              '  { rows = [9, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 256, cw = 8, stages = 2, '
+              'split = 1 },\n]\n')
+DOWN_WHOLE = ('[[gemm]]\nformat = "nvfp4"\nn = 6656\nk = 19968\nrules = [\n'
+              '  { rows = [1, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4 },'
+              '\n]\n')
+QKV_SPLIT = ('[[gemm]]\nformat = "nvfp4"\nn = 8704\nk = 6656\nrules = [\n'
+             '  { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, '
+             'split = 1 },\n]\n')
+NO_TMA_K = ('[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 4224\nrules = [\n'
+            '  { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, '
+            'split = 1 },\n]\n')
+down_floats = max(16 * 52 * 128 * 8, 16 * 26 * 256 * 16)  # 1..8 rows on tiles of 128, 9..16 on tiles of 256
+qkv_floats = 4 * 136 * 64 * 16
+check([gen.nvfp4_split_floats(6656, 8, FP4[i]) for i in range(len(FP4)) if FP4[i] == (128, 16, 1, 16, 2, 128, 4, 3, 1, 0)]
+      == [16 * 52 * 128 * 8] and gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 256, 8, 2, 1, 0)) == 1703936 and
+      gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 256, 8, 2, 0, 0)) == 0 and
+      gen.nvfp4_split_floats(202048, 16, (128, 4, 1, 4, 4, 64, 4, 4, 1, 0)) == 0,
+      "nvfp4_split_floats: chunks x tiles x bn x 8 or 16; none whole or past the counters")
+split_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + DOWN_SPLIT + QKV_SPLIT,
+                         "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\n' + DOWN_WHOLE,
+                         "d": 'sku = "d"\n', "e": 'sku = "e"\n' + NO_TMA_K})
+check(split_t is not None, "tables naming split configurations generate", err)
+if split_t:
+    got = split_floats(split_t)
+    check(len(got) == 5 and got == [down_floats, down_floats, qkv_floats, 0, 0],
+          "kNvfp4SplitFloats: the table's most, inherited, its own shape whole over the inherited split one (the "
+          "other shape's still), none, none for a K the TMA kernel does not take", got)
+    check(split_floats(empty_t or "") == [0], "no tables: one entry, none", split_floats(empty_t or ""))
 
 # bf16_mt only compiles three-part configurations (16 chunks).
 with open(CANDIDATES, encoding="utf-8") as f:
@@ -665,6 +778,75 @@ with tempfile.TemporaryDirectory() as d:
         err = str(e)
 check(err is not None and "parts 3 with chunks 16" in err,
       "refused: a one-part bf16_mt configuration", err)
+
+# NVFP4's weights-as-A kernel (wa = 1, k_gemm_skinny_fp4_wa): candidates.toml compiles it for configurations of an even
+# nt and no TMA keys, X(..., wa) the X-macro's last field; measured on no GPU yet, so the defaults name none and reach
+# none; a GPU's table names one by its keys, reaching it for 1..8 rows on its architecture alone.
+base, _ = generate({})
+if base:
+    listed = base.split("#define FLYX_FP4_SKINNY(X)")[1].split("#define FLYX_FP4_SKINNY_COUNT")[0]
+    fp4 = [tuple(int(v) for v in m.split(", ")) for m in re.findall(r"X\(([\d, ]+)\)", listed)]
+    wa_cfgs = [f[0] for f in fp4 if len(f) == 11 and f[10]]
+    check(len(fp4) == len(gen.Compiled(gen._load_toml(CANDIDATES), CANDIDATES).fp4) and all(len(f) == 11 for f in fp4)
+          and wa_cfgs and all(fp4[i][3] % 2 == 0 and fp4[i][6:10] == (0, 0, 0, 0) for i in wa_cfgs),
+          "the candidates' weights-as-A configurations: wa last, an even nt, no TMA keys", [fp4[i] for i in wa_cfgs])
+    defaults = [int(v) for v in entries(base, "kNvfp4Rules")[-1].strip("{}").split(", ")]
+    # fp4_reach above parses the 64-bit masks (ull); a bucket of each architecture, every one reaching the defaults'
+    # configurations, so a parse that finds nothing fails here rather than passing every check below on empty lists.
+    base_reach = fp4_reach(base)
+    check(len(base_reach) == len(gen.ARCH_BUCKETS) and all(lo and hi for lo, hi in base_reach),
+          "kReachFp4Skinny parses: a non-zero (1..8 rows, 9..16 rows) pair for each architecture bucket",
+          [(hex(lo), hex(hi)) for lo, hi in base_reach])
+    wa_bits = sum(1 << i for i in wa_cfgs)
+    check(defaults[0] == -1 and not set(defaults[1:]) & set(wa_cfgs) and
+          not any((lo | hi) & wa_bits for lo, hi in base_reach),
+          "the defaults name no weights-as-A configuration and no architecture reaches one",
+          (defaults, [(hex(lo), hex(hi)) for lo, hi in base_reach]))
+    WA_SHAPE = ('[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 5120\nrules = [\n'
+                '  { rows = [1, 8], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4, wa = 1 },\n'
+                '  { rows = [9, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },\n]\n')
+    wa_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + WA_SHAPE})
+    check(wa_t is not None, "a table with a weights-as-A rule generates", err)
+    if wa_t:
+        wa_cfg = [f[0] for f in fp4 if f[1:] == (128, 8, 2, 8, 4, 0, 0, 0, 0, 1)][0]
+        plain_cfg = [f[0] for f in fp4 if f[1:] == (128, 8, 2, 8, 4, 0, 0, 0, 0, 0)][0]
+        check([r for r in entries(wa_t, "kRules") if r.startswith("{0,")] ==
+              [f"{{0, 1, 4096, 5120, 1, 8, {wa_cfg}, -1}}", f"{{0, 1, 4096, 5120, 9, 16, {plain_cfg}, -1}}"],
+              "the rule names its weights-as-A configuration for 1..8 rows", entries(wa_t, "kRules")[:2])
+        sm120, any_arch = gen.ARCH_BUCKETS.index(120), gen.ARCH_BUCKETS.index(0)
+        want = [(lo | (1 << wa_cfg) | (1 << plain_cfg), hi | (1 << plain_cfg)) if b in (sm120, any_arch) else (lo, hi)
+                for b, (lo, hi) in enumerate(base_reach)]
+        got = fp4_reach(wa_t)
+        check(len(got) == len(gen.ARCH_BUCKETS) and got == want and got[sm120][0] & (1 << wa_cfg) and
+              not got[sm120][1] & (1 << wa_cfg),
+              "it reaches the weights-as-A configuration for 1..8 rows on sm_120 (and any)",
+              [(hex(lo), hex(hi)) for lo, hi in got])
+
+
+def candidates_refusal(extra):
+    """The generator's refusal of candidates.toml with an nvfp4 configuration added first, or None."""
+    with open(CANDIDATES, encoding="utf-8") as f:
+        text = f.read().replace("[[nvfp4_skinny]]", extra + "[[nvfp4_skinny]]", 1)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "candidates.toml")
+        open(path, "w", encoding="utf-8").write(text)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+        except SystemExit as e:
+            return str(e)
+    return None
+
+
+WA_BASE = "[[nvfp4_skinny]]\nspan = 128\nchunks = 4\nunroll = 4\n"
+for what, extra in (("an odd nt", "nt = 1\nwarps = 4\nwa = 1\n"),
+                    ("TMA keys", "nt = 2\nwarps = 4\nwa = 1\nbn = 128\ncw = 8\nstages = 3\n"),
+                    ("wa 2", "nt = 2\nwarps = 2\nwa = 2\n")):
+    err = candidates_refusal(WA_BASE + extra + "\n")
+    check(err is not None and "weights-as-A kernel takes" in err,
+          "refused: a weights-as-A configuration with " + what, err)
+err = candidates_refusal(WA_BASE + "nt = 2\nwarps = 2\nwa = 1\n\n")
+check(err is None, "a new weights-as-A configuration of an even nt and no TMA keys is accepted", err)
 
 # MoE layers' fused gate|up GEMMs (moe_gate_up): a GPU's own rules by type and rows, the original tiles for every other
 # type; a release build compiles what they reach for that type, and the original tiles for every type everywhere.
@@ -1091,6 +1273,14 @@ refusals = {
         "[rules]\nblocks_round = [{ rows = [2, 2], columns = 1, ahead = 0, staged = 1 }]\n", "is not compiled"),
     "half of a family": ("[rules]\nnvfp4_k128 = { span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 }\n",
                          "take nvfp4_k128, nvfp4_k64"),
+    "an NVFP4 family rule naming a split configuration": (
+        "[rules]\nnvfp4_k128 = { span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, "
+        "split = 1 }\nnvfp4_k64 = { span = 64, chunks = 4, nt = 1, warps = 4, unroll = 4 }\n",
+        "names no split configuration"),
+    "a split rule past the scratch's counters": (
+        '[[gemm]]\nformat = "nvfp4"\nn = 202048\nk = 6656\nrules = [\n  { rows = [1, 16], span = 128, chunks = 4, nt = 1, '
+        "warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, split = 1 },\n]\n",
+        "a split configuration takes at most 4608"),
     "a family that does not exist": ("[rules]\nblocks_rounds = []\n", "unknown rules"),
     "a configuration that is not compiled": ("[rules]\nblocks = [{ rows = [1, 16], nt = 3, nw = 1, kw = 1 }]\n",
                                              "compiled configuration"),
@@ -1157,6 +1347,9 @@ with tempfile.TemporaryDirectory() as d:
         text, err = None, str(e)
 check(text is not None, f"the {len(committed)} committed tables generate", err)
 if text is not None:
+    floats = split_floats(text)
+    check(len(floats) == len(committed) and not any(floats),
+          "no committed table names a split NVFP4 configuration: every round set holds no partial sums", floats)
     skus = [re.match(r'\{"([^"]+)", kDevices(\d+), (\d+),', e) for e in entries(text, "kSkus")]
     sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [

@@ -206,6 +206,93 @@ void test_rmsnorm() {
     for (float* p : {dx, dw, y_all, y_at, y_most}) CK(cudaFree(p));
   }
   both_layouts(16, 5408, test_rmsnorm_q8_split);
+
+  // Vectorized (128-thread float4) vs scalar (512-thread) and spread (R <= 16) vs block (R > 16) bit-identity across
+  // H in {4096, 5120, 6656, 8192, 8704} plus odd/non-multiple-of-4 widths {257, 4098, 6658}, partial Q8 tail stripes
+  // {32, 2080, 5408, 8224}, bf16 inputs, and hi_only=true NVFP4 single-plane staging.
+  for (const int H : {4096, 5120, 6656, 8192, 8704, 257, 4098, 6658}) {
+    seed("rmsnorm_widths", H);
+    const int R_wide = 37, R_round = 16;
+    Vec vx = randv(size_t(R_wide) * H), vw = randv(H, 0.3);
+    for (double& v : vx) v = float(v);
+    for (double& v : vw) v = float(v);
+    float *dx = up(vx), *dw = up(vw);
+    float *y1 = dev<float>(size_t(H)), *y16 = dev<float>(size_t(R_round) * H), *y37 = dev<float>(size_t(R_wide) * H);
+    rmsnorm(dx, H, dw, 1.f, 1e-6f, y1, H, 1, H, 0);
+    rmsnorm(dx, H, dw, 1.f, 1e-6f, y16, H, R_round, H, 0);
+    rmsnorm(dx, H, dw, 1.f, 1e-6f, y37, H, R_wide, H, 0);
+    const Vec g1 = down(y1, size_t(H)), g16 = down(y16, size_t(R_round) * H), g37 = down(y37, size_t(R_wide) * H);
+    Vec want1(static_cast<size_t>(H));
+    ops::rmsnorm(vx.data(), vw.data(), H, 1e-6, 1.0, want1.data());
+    const std::string tag = " (H=" + std::to_string(H) + ")";
+    expect("rmsnorm vs float64" + tag, g1, want1, 1e-5);
+    expect("rmsnorm R=16 row0 == R=1" + tag, Vec(g16.begin(), g16.begin() + H), g1, 0);
+    expect("rmsnorm R=37 == R=16 (block == spread)" + tag, Vec(g37.begin(), g37.begin() + size_t(R_round) * H), g16, 0);
+    // bf16 rows match float32 rows on the same values (covers load_norm_vec4<bf16> and scalar fallback).
+    Vec vxb(vx.begin(), vx.begin() + size_t(R_wide) * H);
+    round_bf16(vxb);
+    float *dxf = up(vxb), *yb_ref = dev<float>(vxb.size()), *yb_got = dev<float>(vxb.size());
+    bf16* dxb = up_bf16(vxb);
+    rmsnorm(dxf, H, dw, 0.f, 1e-6f, yb_ref, H, R_wide, H, 0);
+    rmsnorm(dxb, H, dw, 0.f, 1e-6f, yb_got, H, R_wide, H, 0);
+    expect("rmsnorm bf16 == f32" + tag, down(yb_got, vxb.size()), down(yb_ref, vxb.size()), 0);
+    if (H == 4096 || H == 6656) {
+      const size_t sb = scratch_bytes(16, H, false, false);
+      auto* sm = dev<uint8_t>(sb);
+      const Scratch sc = scratch_in(sm, sb, 16, H, false, false);
+      Launch Ls = TL;
+      Ls.scratch = &sc;
+      for (const int R : {1, 16}) {
+        const size_t cnt = size_t(R) * H;
+        rmsnorm_split(dx, H, dw, 1.f, 1e-6f, R, H, Ls, false, nullptr, /*hi_only=*/false);
+        std::vector<uint16_t> ref_hi(cnt), got_hi(cnt), got_mid(cnt), got_lo(cnt);
+        CK(cudaMemcpy(ref_hi.data(), sc.plane(0, R, H, "ref"), cnt * 2, cudaMemcpyDeviceToHost));
+        for (int p = 0; p < 3; ++p) CK(cudaMemset(sc.plane(p, R, H, "clr"), 0xA5, cnt * 2));
+        rmsnorm_split(dx, H, dw, 1.f, 1e-6f, R, H, Ls, false, nullptr, /*hi_only=*/true);
+        CK(cudaMemcpy(got_hi.data(), sc.plane(0, R, H, "got"), cnt * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(got_mid.data(), sc.plane(1, R, H, "got"), cnt * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(got_lo.data(), sc.plane(2, R, H, "got"), cnt * 2, cudaMemcpyDeviceToHost));
+        const bool ok = got_hi == ref_hi &&
+                        std::all_of(got_mid.begin(), got_mid.end(), [](uint16_t v) { return v == 0xA5A5u; }) &&
+                        std::all_of(got_lo.begin(), got_lo.end(), [](uint16_t v) { return v == 0xA5A5u; });
+        std::printf("  %-4s rmsnorm_split hi_only (H=%d, R=%d)\n", ok ? "ok" : "FAIL", H, R);
+        g_fail += !ok;
+      }
+      CK(cudaFree(sm));
+    }
+    for (void* p : {static_cast<void*>(dx), static_cast<void*>(dw), static_cast<void*>(y1), static_cast<void*>(y16),
+                    static_cast<void*>(y37), static_cast<void*>(dxf), static_cast<void*>(yb_ref),
+                    static_cast<void*>(yb_got), static_cast<void*>(dxb)})
+      CK(cudaFree(p));
+  }
+
+  // Partial Q8 tail stripes (H % 512 != 0 and H > 8192): verifies warp-safe put_q8_quad_norm across R in {1, 16, 37}.
+  for (const int H : {32, 2080, 5408, 8224}) {
+    for (const int R : {1, 16, 37}) {
+      seed("rmsnorm_q8_partial", H, R);
+      Vec vx = randv(size_t(R) * H), vw = randv(H, 0.3);
+      for (double& v : vx) v = float(v);
+      for (double& v : vw) v = float(v);
+      float *dx = up(vx), *dw = up(vw), *dh = dev<float>(vx.size());
+      const size_t sb = scratch_bytes(std::max(R, 16), H, false, false);
+      auto* sm = dev<uint8_t>(sb);
+      const Scratch sc = scratch_in(sm, sb, std::max(R, 16), H, false, false);
+      Launch Ls = TL;
+      Ls.scratch = &sc;
+      poison_q8(sc, vx.size());
+      rmsnorm_split(dx, H, dw, 1.f, 1e-6f, R, H, Ls, true);
+      const Q8Rows got = q8_rows_of(sc, 0, R, H, R <= 16);
+      rmsnorm(dx, H, dw, 1.f, 1e-6f, dh, H, R, H, 0);
+      poison_q8(sc, vx.size());
+      blocks_stage(dh, H, H, R, Ls, true);
+      const Q8Rows ref = q8_rows_of(sc, 0, R, H, R <= 16);
+      const bool ok = (got == ref);
+      std::printf("  %-4s rmsnorm_split q8 partial stripe == blocks_stage (H=%d, R=%d)\n", ok ? "ok" : "FAIL", H, R);
+      g_fail += !ok;
+      for (void* p : {static_cast<void*>(dx), static_cast<void*>(dw), static_cast<void*>(dh), static_cast<void*>(sm)})
+        CK(cudaFree(p));
+    }
+  }
 }
 
 // rmsnorm_q8_inputs: every input's rows in 8 bits, one input after the other in the scratch, are the integers,

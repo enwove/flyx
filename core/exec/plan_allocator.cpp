@@ -169,7 +169,7 @@ interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const p
     mr.session_id = req.work.session_id;
     mr.round_rows = decode ? std::max(1, 1 + req.work.round_width) : 1;
     mr.speculation = req.work.speculation;
-    mr.kv_fp8 = req.work.kv_fp8;
+    mr.kv_format = req.work.kv_format;
     mr.kv_draft = req.work.kv_draft;
     mr.expert_group = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
     // A binding without a model tree is still the session's: its caches are sized on its geometry, never the static
@@ -198,7 +198,7 @@ bool manifest_req_matches(const interfaces::ManifestRequest& a, const interfaces
   return a.phase == b.phase && a.order == b.order && a.rows == b.rows && a.pass_rows == b.pass_rows &&
          a.sub_rows == b.sub_rows && a.pos_begin == b.pos_begin && a.context == b.context &&
          a.session_id == b.session_id && a.round_rows == b.round_rows && a.speculation == b.speculation &&
-         a.kv_fp8 == b.kv_fp8 && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
+         a.kv_format == b.kv_format && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
          a.expert_group == b.expert_group && a.graph_kernel_nodes == b.graph_kernel_nodes &&
          a.gather_rows == b.gather_rows && a.ring_slots == b.ring_slots && a.ring_slot_bytes == b.ring_slot_bytes &&
          plan::same_kv_geometry_content(a.kv_geometry.get(), b.kv_geometry.get());
@@ -212,8 +212,10 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   h = mix(h, k.layout_hash);
   h = mix(h, k.source_sig);
   h = mix(h, uint64_t(k.phase) | (uint64_t(k.order) << 8) | (uint64_t(k.speculation) << 16) |
-                 (uint64_t(k.kv_draft) << 17) | (uint64_t(k.kv_indexed) << 18) | (uint64_t(k.kv_fp8) << 19) |
+                 (uint64_t(k.kv_draft) << 17) | (uint64_t(k.kv_indexed) << 18) |
+                 (uint64_t(k.kv_format == kv_storage::KvFormat::fp8) << 19) |
                  (uint64_t(k.include_lent) << 20) | (uint64_t(k.has_vmm) << 21));
+  h = mix(h, uint64_t(k.kv_format));
   h = mix(h, uint64_t(uint32_t(k.rows)) | (uint64_t(uint32_t(k.pass_rows)) << 32));
   h = mix(h, uint64_t(uint32_t(k.sub_rows)) | (uint64_t(uint32_t(k.round_rows)) << 32));
   h = mix(h, uint64_t(k.context));
@@ -251,7 +253,7 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
   k.speculation = mr.speculation;
   k.kv_draft = mr.kv_draft;
   k.kv_indexed = mr.kv_indexed;
-  k.kv_fp8 = mr.kv_fp8;
+  k.kv_format = mr.kv_format;
   k.expert_group = mr.expert_group;
   k.active_classes_mask = req.active_classes_mask;
   k.include_lent = (p.phase == 0) && req.include_lent_in_arena;
@@ -1177,7 +1179,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   auto same_shared_decode_base = [](const CompileKey& a, const CompileKey& b) noexcept -> bool {
     return a.bm == b.bm && a.phase == interfaces::ManifestPhase::decode &&
            b.phase == interfaces::ManifestPhase::decode && a.order == b.order && a.speculation == b.speculation &&
-           a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed && a.kv_fp8 == b.kv_fp8 &&
+           a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed && a.kv_format == b.kv_format &&
            a.expert_group == b.expert_group && a.active_classes_mask == b.active_classes_mask &&
            a.granule_bytes == b.granule_bytes && a.has_vmm == b.has_vmm && a.vmm_map_bits == b.vmm_map_bits &&
            a.vmm_unmap_bits == b.vmm_unmap_bits && a.vmm_access_bits == b.vmm_access_bits &&

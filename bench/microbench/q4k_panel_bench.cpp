@@ -74,6 +74,11 @@ std::vector<uint8_t> make_q4k_weights(int N, int K, uint32_t seed) {
   return w;
 }
 
+int g_rows_chunk = 32;  // --rows-chunk: rows a task of the raw rows kernel
+bool g_cuda_only = false;  // --cuda-only: the CUDA-order kernels (and the un-repacked baseline) alone
+int g_threads = 0;  // --threads: this many threads alone (0: 1, 4, 8 and every physical core)
+std::vector<int> g_m_list;  // --m 1,2,8: these row counts alone
+
 double median_ms(std::vector<double>& v) {
   std::sort(v.begin(), v.end());
   const size_t n = v.size();
@@ -225,7 +230,7 @@ void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, cons
                 sh.layers, ms_1t * sh.layers / 1000.0, n_phys, ms_mt, sh.layers, ms_mt * sh.layers / 1000.0);
   }
 
-  const int max_m = 8;
+  const int max_m = std::max(8, *std::max_element(m_list.begin(), m_list.end()));
   std::mt19937 rng(42);
   std::vector<float> x_in(size_t(max_m) * size_t(sh.hidden));
   for (float& v : x_in) v = float(int(rng() % 1024) - 512) / 512.f;
@@ -350,7 +355,7 @@ void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, cons
         isas_to_run = {Q4KPanelIsa::avx2, Q4KPanelIsa::avx_vnni, Q4KPanelIsa::avx512, Q4KPanelIsa::avx512_vnni};
       }
       for (Q4KPanelIsa isa : isas_to_run) {
-        if (!cuda::q4k_panel_isa_available(isa)) continue;
+        if (!cuda::q4k_panel_isa_available(isa) || g_cuda_only) continue;
         const double pan_ms = time_layer(
             [&](int c) {
               quantize_q8k_rows(x_in.data(), q8k_in.data(), M, sh.gu_k(), cpool);
@@ -388,6 +393,52 @@ void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, cons
         std::printf("  %-3d | %-22s | %8.3f | %8.2f | %8s | %7.2fx | %9.2f | %.4g\n", M, label.c_str(), cu_ms, bw,
                     vs_f32.c_str(), unrep_ms / cu_ms, tok_s, double(y_dn[0]));
       }
+
+      // E) Raw Q4_K rows x Q8_Cuda: the same CUDA order on the bytes the GPU reads (no repacked copy), rows taken in
+      // chunks of g_rows_chunk by whichever thread is free (P and E cores finish together); rows8: more than one input
+      // row side by side (the input rows transposed once a GEMV, inside the timing)
+      for (const bool side_by_side : {false, true}) {
+        if (side_by_side && M == 1) continue;
+        std::vector<cuda::Q8CudaT8> t8(cuda::q4k_rows_transposed_blocks(M, std::max(sh.gu_k(), sh.dn_k())));
+        auto rows_mt = [&](const uint8_t* raw, int rows, int cols, const Q8CudaSB* const* A, float* Y) {
+          const size_t row_bytes = size_t(cols / 256) * sizeof(ops::ggml::block_q4_K);
+          const cuda::Q8CudaT8* T = nullptr;
+          if (side_by_side) {
+            cuda::q4k_rows_transpose(A, M, cols, t8.data());
+            T = t8.data();
+          }
+          const int chunk = g_rows_chunk;
+          const int tasks = (rows + chunk - 1) / chunk;
+          auto work = [&](int t) {
+            const int a = t * chunk;
+            cuda::q4k_rows_cuda_exact(raw, row_bytes, cols, A, T, M, Y, size_t(rows), a, std::min(rows, a + chunk),
+                                      best_isa);
+          };
+          if (threads > 1 && tasks > 1) cpool.run(tasks, work);
+          else for (int t = 0; t < tasks; ++t) work(t);
+        };
+        auto layer = [&](int c) {
+          quantize_q8_cuda_rows(x_in.data(), qcu_in.data(), M, sh.gu_k(), cpool);
+          rows_mt(raw_gu[size_t(c)].data(), sh.gu_n(), sh.gu_k(), p_qcu_in.data(), y_gu.data());
+          run_swiglu(y_gu.data(), act_mid.data(), M, sh.inter, cpool);
+          quantize_q8_cuda_rows(act_mid.data(), qcu_mid.data(), M, sh.dn_k(), cpool);
+          rows_mt(raw_dn[size_t(c)].data(), sh.dn_n(), sh.dn_k(), p_qcu_mid.data(), y_dn.data());
+        };
+        // the panel kernel's bits on copy 0 first, then the rows kernel's on the same inputs
+        quantize_q8_cuda_rows(x_in.data(), qcu_in.data(), M, sh.gu_k(), cpool);
+        cuda::q4k_panel_gemm_cuda_exact_mt(pan_gu[0], p_qcu_in.data(), M, y_gu.data(), sh.gu_n(), &cpool, best_isa);
+        const std::vector<float> want(y_gu.begin(), y_gu.begin() + size_t(M) * size_t(sh.gu_n()));
+        rows_mt(raw_gu[0].data(), sh.gu_n(), sh.gu_k(), p_qcu_in.data(), y_gu.data());
+        const bool same = std::memcmp(want.data(), y_gu.data(), want.size() * sizeof(float)) == 0;
+        const double rw_ms = time_layer(layer, trials);
+        const double bw = raw_gb / (rw_ms / 1000.0);
+        const double tok_s = double(M) / (rw_ms * sh.layers / 1000.0);
+        const std::string label = std::string(side_by_side ? "rows8_cu32_" : "rows_cu32_") +
+                                  cuda::q4k_panel_isa_name(best_isa) + (same ? "" : "!");
+        std::printf("  %-3d | %-22s | %8.3f | %8.2f | %8s | %7.2fx | %9.2f | %.4g\n", M, label.c_str(), rw_ms, bw,
+                    "-", unrep_ms / rw_ms, tok_s, double(y_dn[0]));
+        if (!same) std::printf("  %s differs from panel_cu32 (gate|up, copy 0)\n", label.c_str());
+      }
     }
   }
 }
@@ -406,15 +457,6 @@ struct MoeColdShape {
   size_t visit_raw_bytes() const { return size_t(experts) * (gu_expert_raw_bytes() + dn_expert_raw_bytes()); }
 };
 
-std::vector<uint8_t> extract_q4k_scales(const std::vector<uint8_t>& raw_payload) {
-  const size_t n_blocks = raw_payload.size() / sizeof(ops::ggml::block_q4_K);
-  std::vector<uint8_t> scales(n_blocks * 4);
-  for (size_t b = 0; b < n_blocks; ++b) {
-    std::memcpy(scales.data() + b * 4, raw_payload.data() + b * sizeof(ops::ggml::block_q4_K), 4);
-  }
-  return scales;
-}
-
 void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thread_counts,
                             const std::vector<int>& m_list, int trials) {
   std::printf("\n==========================================================================================\n");
@@ -430,20 +472,16 @@ void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thre
               double(n_copies) * double(sh.visit_raw_bytes()) / 1e6);
 
   struct ExpertCopy {
-    std::vector<std::vector<uint8_t>> gu_p, gu_s, dn_p, dn_s;
+    std::vector<std::vector<uint8_t>> gu_p, dn_p;
   };
   std::vector<ExpertCopy> copies(static_cast<size_t>(n_copies));
   for (int c = 0; c < n_copies; ++c) {
     auto& cp = copies[size_t(c)];
     cp.gu_p.resize(size_t(sh.experts));
-    cp.gu_s.resize(size_t(sh.experts));
     cp.dn_p.resize(size_t(sh.experts));
-    cp.dn_s.resize(size_t(sh.experts));
     for (int e = 0; e < sh.experts; ++e) {
       cp.gu_p[size_t(e)] = make_q4k_weights(sh.gu_n(), sh.gu_k(), 1000u + uint32_t(c * 32 + e));
-      cp.gu_s[size_t(e)] = extract_q4k_scales(cp.gu_p[size_t(e)]);
       cp.dn_p[size_t(e)] = make_q4k_weights(sh.dn_n(), sh.dn_k(), 5000u + uint32_t(c * 32 + e));
-      cp.dn_s[size_t(e)] = extract_q4k_scales(cp.dn_p[size_t(e)]);
     }
   }
 
@@ -483,9 +521,7 @@ void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thre
       const auto& cp = copies[size_t(c)];
       for (int e = 0; e < sh.experts; ++e) {
         pool.register_readable_slab(cp.gu_p[size_t(e)].data(), cp.gu_p[size_t(e)].size());
-        pool.register_readable_slab(cp.gu_s[size_t(e)].data(), cp.gu_s[size_t(e)].size());
         pool.register_readable_slab(cp.dn_p[size_t(e)].data(), cp.dn_p[size_t(e)].size());
-        pool.register_readable_slab(cp.dn_s[size_t(e)].data(), cp.dn_s[size_t(e)].size());
       }
     }
     cuda::HybridScratchShape sc{};
@@ -503,17 +539,13 @@ void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thre
     std::vector<cuda::HybridPool::Q4KPanelDesc> panel_descs;
     panel_descs.reserve(size_t(n_copies) * size_t(sh.experts) * 2);
     const size_t gu_pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, sh.gu_k());
-    const size_t gu_sr = cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, sh.gu_k());
     const size_t dn_pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, sh.dn_k());
-    const size_t dn_sr = cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, sh.dn_k());
     for (int c = 0; c < n_copies; ++c) {
       const auto& cp = copies[size_t(c)];
       for (int e = 0; e < sh.experts; ++e) {
         const uint64_t base_tag = uint64_t(c) * 64ull + uint64_t(e) * 2ull + 1ull;
-        panel_descs.push_back(
-            {cp.gu_p[size_t(e)].data(), cp.gu_s[size_t(e)].data(), gu_pr, gu_sr, sh.gu_n(), sh.gu_k(), base_tag});
-        panel_descs.push_back(
-            {cp.dn_p[size_t(e)].data(), cp.dn_s[size_t(e)].data(), dn_pr, dn_sr, sh.dn_n(), sh.dn_k(), base_tag + 1});
+        panel_descs.push_back({cp.gu_p[size_t(e)].data(), gu_pr, sh.gu_n(), sh.gu_k(), base_tag});
+        panel_descs.push_back({cp.dn_p[size_t(e)].data(), dn_pr, sh.dn_n(), sh.dn_k(), base_tag + 1});
       }
     }
     const auto rep_t0 = std::chrono::steady_clock::now();
@@ -546,9 +578,7 @@ void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thre
         cuda::HybridJob& hj = box->job[e];
         hj = {};
         hj.payload = reinterpret_cast<uintptr_t>(cp.gu_p[size_t(e)].data());
-        hj.scales = reinterpret_cast<uintptr_t>(cp.gu_s[size_t(e)].data());
         hj.down_payload = reinterpret_cast<uintptr_t>(cp.dn_p[size_t(e)].data());
-        hj.down_scales = reinterpret_cast<uintptr_t>(cp.dn_s[size_t(e)].data());
         hj.gain = 1.f;
         hj.down_gain = 1.f;
         hj.rows = M;
@@ -612,6 +642,16 @@ int main(int argc, char** argv) {
     else if (arg == "--no-f32") run_f32 = false;
     else if (arg == "--moe") moe_only = true;
     else if (arg == "--shape" && i + 1 < argc) only_shape = argv[++i];
+    else if (arg == "--rows-chunk" && i + 1 < argc) g_rows_chunk = std::max(1, std::atoi(argv[++i]));
+    else if (arg == "--cuda-only") g_cuda_only = true;
+    else if (arg == "--threads" && i + 1 < argc) g_threads = std::max(1, std::atoi(argv[++i]));
+    else if (arg == "--m" && i + 1 < argc) {
+      for (const char* p = argv[++i]; *p;) {
+        g_m_list.push_back(std::max(1, std::atoi(p)));
+        while (*p && *p != ',') ++p;
+        if (*p == ',') ++p;
+      }
+    }
   }
 
   const cuda::ColdCpu& cpu = cuda::cold_cpu();
@@ -649,6 +689,7 @@ int main(int argc, char** argv) {
     if (t <= n_phys) thread_counts.push_back(t);
   }
   if (thread_counts.empty() || thread_counts.back() != n_phys) thread_counts.push_back(n_phys);
+  if (g_threads > 0) thread_counts = {g_threads};
 
   std::printf("\nRaw sequential DRAM read ceiling (512 MiB buffer):\n");
   for (int t : thread_counts) {
@@ -659,7 +700,7 @@ int main(int argc, char** argv) {
       {"Muse-Glimmer-1.5-30B", 6656, 19968, 52},
       {"Qwen3.8-27B", 5120, 17408, 64},
   };
-  const std::vector<int> m_list = {1, 2, 4, 6, 8};
+  const std::vector<int> m_list = g_m_list.empty() ? std::vector<int>{1, 2, 4, 6, 8} : g_m_list;
 
   for (const MlpShape& sh : shapes) {
     if (!only_shape.empty() && std::string(sh.name).find(only_shape) == std::string::npos) continue;

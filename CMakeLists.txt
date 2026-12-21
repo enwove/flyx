@@ -237,6 +237,7 @@ add_library(flyx_core STATIC
   core/speculation/controller.cpp
   core/speculation/round_costs.cpp
   core/speculation/confidence.cpp
+  core/speculation/tree_calibration.cpp
   core/speculation/lookup.cpp
   core/speculation/chooser.cpp
   core/speculation/batch_schedule.cpp

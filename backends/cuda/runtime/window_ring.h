@@ -3,12 +3,15 @@
 // window (and the ring's sink) to host memory (KvBuf::swa_ring: the target's and DSpark's sliding-window layers, and
 // past 8 of option mtp_window's windows DSpark's Full layer and the MTP layer): how many slots they take, from which
 // position on they still hold the window a row reads, which positions and slots a checkpoint's copy holds, and how
-// many rows later that copy may be made.  Host only (tests/backends/cuda/window_ring_test.cpp).
+// many rows later that copy may be made; and the pass ring a pass wider than a sliding-window layer's ring takes past
+// its window writes and reads that layer's cache through.  Host only (tests/backends/cuda/window_ring_test.cpp).
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
+#include "core/interfaces/op_sizing.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::cuda {
@@ -79,6 +82,104 @@ inline RingRuns window_ring_runs(int lo, int n, int ring, int sink) {
   r.slot[1] = sink;
   r.n[1] = n - r.n[0];
   return r;
+}
+
+// ---- passes wider than a sliding-window layer's ring room: the plan's pass ring -------------------------------------
+// A pass of more rows than a sliding-window cache's ring takes past its window (window_ring_room) writes and reads the
+// cache through a pass ring (op_sizing::window_pass_ring_slots: the window and the pass's rows) in its plan's prefill
+// buffers, the session's ring keeping its size.  Before the pass's attention prep: the slots of the positions the pass
+// neither copies in nor writes are zeroed (what an attention tile reads past the window is then finite, as the
+// session's ring's always is), and the window before the pass is copied in.  The pass's rows are written and attended
+// there, by the kernels and to the keys a ring holding them all gives (the attention reads a position's slot in
+// whichever ring, and a key past the window adds nothing: the same bits).  After it: the rows the session's ring keeps
+// of them are copied back, which leaves that ring as passes of its room would have.  The session's ring takes only
+// positions of the pass's own rows, as a pass written straight into it does: the launch's late_before (runner.cpp,
+// for the pass's rows) has already made the copies of checkpoints whose window those rows reach (flyx_seq::ckp_late).
+// Rings hold position p at p % slots (KvRef::slot_of without a sink, which a pass ring's cache has none of).
+struct WindowPassCopies {
+  int64_t clear_first = 0, clear_count = 0;  // positions whose pass-ring slots are zeroed
+  int64_t in_first = 0, in_count = 0;        // from the session's ring into the pass ring
+  int64_t back_first = 0, back_count = 0;    // from the pass ring back into the session's ring
+};
+// A pass of `rows` rows from `pos` on a layer whose rows read their last `window` positions (the row at p reads
+// [p - window + 1, p]), its session's ring `ring` slots and its pass ring `pass_ring` (window_pass_ring_slots).
+inline WindowPassCopies window_pass_copies(int64_t pos, int64_t rows, int64_t window, int64_t ring, int64_t pass_ring) {
+  WindowPassCopies c;
+  c.in_first = std::max<int64_t>(0, pos - window + 1);
+  c.in_count = pos - c.in_first;
+  c.clear_first = pos + rows;
+  c.clear_count = std::max<int64_t>(0, pass_ring - c.in_count - rows);
+  c.back_count = std::min(rows, ring);
+  c.back_first = pos + rows - c.back_count;
+  return c;
+}
+
+// Positions [first, first + count) in runs that stay within whole slots of two rings (`a` and `b` slots; 0: a slot a
+// position, no wrap): one copy a run, cut where either ring wraps.
+struct PassRingRun {
+  int64_t first = 0, count = 0;
+};
+inline std::vector<PassRingRun> pass_ring_runs(int64_t first, int64_t count, int64_t a, int64_t b) {
+  std::vector<PassRingRun> out;
+  for (int64_t p = first, end = first + count; p < end;) {
+    int64_t take = end - p;
+    if (a > 0) take = std::min(take, a - p % a);
+    if (b > 0) take = std::min(take, b - p % b);
+    out.push_back({p, take});
+    p += take;
+  }
+  return out;
+}
+
+// The most rows a pass run as one writes into a sliding-window cache's ring of `ring` slots (seq_limits' max_rows of
+// it): rows_cap, or what the ring holds past its window where that is more; no bound of the ring's where a pass ring
+// takes the cache's wider passes.
+inline int64_t window_ring_pass_rows(int ring, int sink, int64_t window, int rows_cap, bool pass_ring) {
+  if (pass_ring) return INT64_MAX;
+  return std::max(rows_cap, window_ring_room(ring, sink, window));
+}
+
+// A sliding-window cache a pass ring takes (runtime/state.cpp window_pass_ring_caches): its index in the state table,
+// the widest window its attention blocks read, its K/V heads and head dim, and whether a later block of the pass reads
+// what it wrote there (kv_shared: Gemma 4's E2B / E4B), which keeps that pass ring its own through the pass; the
+// other caches take turns in one, a layer at a time.
+struct PassRingCache {
+  int kv = -1;
+  int64_t window = 0;
+  int nkv = 0, hd = 0;
+  bool fp8 = false, read_later = false;
+};
+struct PassRingPlace {
+  int64_t slots = 0;  // 0: no pass ring
+  uint64_t at = 0;    // from the pass rings' start
+  flyx::interfaces::op_sizing::WindowPassRingPlanes planes;
+};
+// The pass rings for passes of `rows` rows at once (a layer-major pass's sub-passes): the shared one first, as large
+// as the largest of its caches', then each read_later cache's own in the table's order.  place[kv] for each of the
+// table's n_kv caches.
+struct PassRingLayout {
+  std::vector<PassRingPlace> place;
+  uint64_t bytes = 0;
+};
+inline PassRingLayout pass_ring_layout(const std::vector<PassRingCache>& caches, int n_kv, int64_t rows) {
+  namespace sz = flyx::interfaces::op_sizing;
+  PassRingLayout out;
+  out.place.assign(size_t(std::max(n_kv, 0)), PassRingPlace{});
+  if (rows <= 0) return out;
+  for (const PassRingCache& c : caches) {
+    if (c.kv < 0 || c.kv >= n_kv) continue;
+    PassRingPlace& p = out.place[size_t(c.kv)];
+    p.slots = sz::window_pass_ring_slots(c.window, rows);
+    p.planes = sz::window_pass_ring_planes(p.slots, c.nkv, c.hd, c.fp8);
+    if (!c.read_later) out.bytes = std::max(out.bytes, p.planes.bytes);
+  }
+  for (const PassRingCache& c : caches) {
+    if (c.kv < 0 || c.kv >= n_kv || !c.read_later) continue;
+    PassRingPlace& p = out.place[size_t(c.kv)];
+    p.at = out.bytes;
+    out.bytes += p.planes.bytes;
+  }
+  return out;
 }
 
 }  // namespace flyx::cuda

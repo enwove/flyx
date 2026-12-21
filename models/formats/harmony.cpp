@@ -5,6 +5,7 @@
 #include <array>
 #include <utility>
 
+#include "models/formats/buffered_parser.h"
 #include "models/formats/parse_util.h"
 
 namespace flyx::models::formats {
@@ -85,25 +86,10 @@ size_t unended(std::string_view text, bool body, size_t* last_end, Ended&& ended
 // How much of s's end could be the start of one of the end tokens: held back until the next text says.
 size_t partial_end(std::string_view s) { return max_partial_tail(s, {kEnd, kReturn, kCall}); }
 
-class HarmonyParser final : public interfaces::OutputParser {
+class HarmonyParser final : public BufferedParser {
  public:
   HarmonyParser(bool in_reasoning, const std::vector<ojson>* tools)
       : tools_(tools), mode_(in_reasoning ? kReasoning : kHeader), messages_(in_reasoning ? 1 : 0) {}
-
-  std::vector<OutputEvent> feed(std::string_view text) override {
-    std::vector<OutputEvent> ev;
-    buf_.append(text);
-    run(&ev, false);
-    return ev;
-  }
-
-  std::vector<OutputEvent> finish() override {
-    std::vector<OutputEvent> ev;
-    run(&ev, true);
-    return ev;
-  }
-
-  int tool_calls() const override { return n_calls_; }
 
  private:
   enum Mode { kHeader, kReasoning, kText, kTool };
@@ -128,7 +114,7 @@ class HarmonyParser final : public interfaces::OutputParser {
     call_.clear();
   }
 
-  void run(std::vector<OutputEvent>* ev, bool final) {
+  void run(std::vector<OutputEvent>* ev, bool final) override {
     for (;;) {
       if (mode_ == kHeader) {
         const size_t m = buf_.find(kMessage);
@@ -176,11 +162,10 @@ class HarmonyParser final : public interfaces::OutputParser {
   }
 
   const std::vector<ojson>* tools_;
-  std::string buf_, header_, call_, tool_;
+  std::string header_, call_, tool_;
   // The generation prompt ends "<|start|>assistant": the reply's first message's header; or inside an analysis
   // message: its body.
   Mode mode_;
-  int n_calls_ = 0;
   int messages_;  // messages begun (their headers read, or the prompt's)
 };
 

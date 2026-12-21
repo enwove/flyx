@@ -391,6 +391,7 @@ inline void round_q8_row(double* row, int K) {
 }
 
 void test_gemm();
+void test_gemm_fp4_glu();
 void test_gemm_round();
 void test_gemm_tables_compiled();
 void test_gemm_tuning_auto();
@@ -411,14 +412,17 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
                     bool qk_norm = true);
 void test_attention_staged(int nh, int nkv, int ctx);
 void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
+void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
 void test_kv16_saturation();
+void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, kv_storage::KvFormat fmt);
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8);
 void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx);
 void test_pageable_kv_ops();
 void test_ring_publish();
 void test_quantize_nvfp4();
 void test_quantize_rows_nvfp4_widths();
+void test_rmsnorm_nvfp4();
 void test_hc();
 void test_hc_prefill_tma_mix();
 void test_sparse_index();

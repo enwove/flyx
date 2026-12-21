@@ -10,6 +10,7 @@
 #include "ops/activation/ref.h"
 #include "ops/rope/ref.h"
 #include "ops/attention/ref.h"
+#include "ops/attention/kv_nvfp4.h"
 #include "ops/attnres/ref.h"
 #include "ops/shortconv/ref.h"
 #include "ops/moe/ref.h"

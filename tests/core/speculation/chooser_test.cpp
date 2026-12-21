@@ -3,7 +3,9 @@
 // next.  The drafter's widths by acceptance and cost; with two drafters the
 // better one, the other tried now and then; rounds of drafts looked up in the
 // sequence when its last tokens occurred before; one round in flight while
-// such a round is due; the rest after a poor one.  No model.
+// such a round is due; the rest after a poor one.  And a decode simulation
+// (decode_sim): auto against the best fixed choice on a block drafter's chains
+// and calibrated trees.  No model.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -19,7 +21,10 @@
 #include "core/speculation/batch_schedule.h"
 #include "core/speculation/chooser.h"
 #include "core/speculation/round_costs.h"
+#include "core/speculation/tree_calibration.h"
 #include "nlohmann/json.hpp"
+#include "ops/draft/ref.h"
+#include "ops/speculation/ref.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -40,6 +45,277 @@ const std::vector<int> kWidths = {0, 1, 3, 7};
 const std::vector<int> kDrafters = {-1, 0, 0, 0};          // plain decoding, then the drafter's rounds
 const std::vector<double> kCost = {5.0, 5.6, 6.3, 8.4};  // ms a round, as measured at load
 const std::vector<int> kLookupWidths = {15};
+
+// A decode simulation: one engine's sessions replying to a prompt set in turn, a block drafter of DFlash2's shape (a
+// trained chain of 7 drafts, stretched to 15) beside the target.  Each reply's RoundChooser chooses among plain
+// decoding, the drafter's chains of 1, 2, 3, 5, 7 and 15 (adaptive stopping at 0, 1, 2, 3, 5 or 7 drafts on the
+// device, emulated by ops::stop_decide_block_ref) and its calibrated trees of 9, 11 and 15 drafts (trunk 7:
+// ops::best_first_tree on the engine's TreeCalibration), as generation does: the engine's RoundCosts, SharedTokens
+// and TreeCalibration learn across replies, each reply's first round untimed, the tree's narrower round in RoundCosts
+// the engine's (the widest chain no wider than its trunk).  The text, position by position: an acceptance logit (an
+// AR(1) process about mu, kRho a position, less by `depth` a draft deeper and by `stretch` past the trained chain);
+// the target's token the drafter's top candidate with its sigmoid, else, with chance kAlt, one of its next three
+// (55/30/15), each less likely once the accepted path left the drafter's chain (kOffTrunk); the drafter's confidence
+// in its top candidate a noisy function of the same logit.  The costs are Muse-Glimmer-1.5-30B NVFP4's with DFlash2
+// on an RTX 5090 (plain 11.3 ms, a round of 16 rows 16.2: Wave 88), a tree's rows dearer by tree_ms.  The same rounds
+// on every compiler (splitmix64; Box-Muller).
+namespace decode_sim {
+
+constexpr int kDepths = 15, kCand = 4, kChain = 7;
+constexpr double kRho = 0.6, kOffTrunk = 0.8, kAlt = 0.7, kConfSlope = 0.8, kConfBias = -0.6, kConfNoise = 0.7;
+constexpr double kPlainMs = 11.3, kDraftMs = 3.8, kRowMs = 0.05, kStretchMs = 0.15, kAdaptiveMs = 0.1;
+constexpr double kShare[kCand] = {0, 0.55, 0.30, 0.15};  // the other candidates' shares of what the top one leaves
+
+struct Rng {
+  uint64_t s;
+  uint64_t next() {
+    uint64_t z = (s += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+  }
+  double uniform() { return double(next() >> 11) * (1.0 / 9007199254740992.0); }
+  double normal() {
+    const double u1 = std::max(uniform(), 1e-300), u2 = uniform();
+    return std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+  }
+};
+
+struct Workload {
+  double mu, sigma, depth, stretch;  // the acceptance logit: its mean, its spread, less a draft deeper, past the chain
+  int replies, tokens, prompt;       // the prompt set: replies of `tokens` tokens after a prompt of `prompt`
+  double tree_ms = 0.0;              // a tree round's cost past its rows (a slow tree at a long context)
+  double load_tree = 1.0;            // the load's price of a tree against what its rounds take
+};
+
+// What a reply decodes with: auto (every round), the chains alone (auto without trees), or one fixed round.
+enum Policy { kAuto, kChains, kTree15, kChain15, kTree11, kTree9, kChain7, kPolicies };
+
+struct Result {
+  double tokens = 0, ms = 0;
+  long rounds = 0, trees = 0, wide = 0;  // wide: chains of 15
+  double rate() const { return tokens / ms; }
+  void add(const Result& o) {
+    tokens += o.tokens, ms += o.ms, rounds += o.rounds, trees += o.trees, wide += o.wide;
+  }
+};
+
+double sigmoid(double z) { return 1.0 / (1.0 + std::exp(-z)); }
+double chain_ms(int width) {
+  return width == 0 ? kPlainMs : kPlainMs + kDraftMs + kRowMs * width + (width > kChain ? kStretchMs : 0.0);
+}
+
+struct Text {
+  std::vector<double> lam, u, v, e;  // per position: the acceptance logit, two uniforms, the confidence's noise
+};
+
+Text make_text(const Workload& w, Rng* rng, int n) {
+  Text t;
+  double s = rng->normal() * w.sigma;
+  for (int i = 0; i < n; ++i) {
+    s = kRho * s + std::sqrt(1 - kRho * kRho) * w.sigma * rng->normal();
+    t.lam.push_back(w.mu + s);
+    t.u.push_back(rng->uniform());
+    t.v.push_back(rng->uniform());
+    t.e.push_back(rng->normal());
+  }
+  return t;
+}
+
+double logit_at(const Workload& w, const Text& t, int pos, int d) {
+  return t.lam[size_t(pos)] - w.depth * d - (d >= kChain ? w.stretch : 0.0);
+}
+
+// The target's token at position `pos`, reached by a draft at depth d: candidate c of the drafter's, or -1 (none).
+int target_choice(const Workload& w, const Text& t, int pos, int d, bool off_trunk) {
+  const double factor = off_trunk ? kOffTrunk : 1.0;
+  if (t.u[size_t(pos)] < sigmoid(logit_at(w, t, pos, d)) * factor) return 0;
+  double acc = 0;
+  for (int c = 1; c < kCand; ++c) {
+    acc += kAlt * factor * kShare[c];
+    if (t.v[size_t(pos)] < acc) return c;
+  }
+  return -1;
+}
+
+// The drafter's probabilities of its candidates at depth d.
+void drafter_probs(const Workload& w, const Text& t, int pos, int d, double* q) {
+  q[0] = std::clamp(sigmoid(kConfSlope * logit_at(w, t, pos, d) + kConfBias + kConfNoise * t.e[size_t(pos)]), 0.02,
+                    0.999);
+  for (int c = 1; c < kCand; ++c) q[c] = (1 - q[0]) * kShare[c];
+}
+
+int32_t token_of(int d, int c) { return 1000 + 10 * d + c; }
+
+struct Plans {
+  std::vector<int> widths, drafters, trunks, narrower, trained{kChain}, lookup;
+  std::vector<double> load, cost;  // the load's prices and what the rounds take
+  std::vector<std::vector<int>> checkpoints;
+};
+
+Plans make_plans(const Workload& w, Policy p) {
+  Plans pl;
+  auto add = [&](int width, int drafter, int trunk) {
+    const double ms = trunk > 0 ? kPlainMs + kDraftMs + kRowMs * width + w.tree_ms : chain_ms(width);
+    pl.widths.push_back(width);
+    pl.drafters.push_back(drafter);
+    pl.trunks.push_back(trunk);
+    pl.cost.push_back(ms);
+    pl.load.push_back(trunk > 0 ? ms * w.load_tree : ms);
+  };
+  switch (p) {
+    case kTree15: add(15, 0, kChain); break;
+    case kChain15: add(15, 0, 0); break;
+    case kTree11: add(11, 0, kChain); break;
+    case kTree9: add(9, 0, kChain); break;
+    case kChain7: add(7, 0, 0); break;
+    default:
+      add(0, -1, 0);
+      for (const int width : {1, 2, 3, 5, 7, 15}) add(width, 0, 0);
+      if (p == kAuto)
+        for (const int width : {9, 11, 15}) add(width, 0, kChain);
+      pl.checkpoints = {{0, 1, 2, 3, 5, 7}};
+  }
+  // RoundCosts' narrower rounds as the engine's (a chain's: the next narrower chain; a tree's: the widest chain no
+  // wider than its trunk), and the load's prices rising with them.
+  pl.narrower.assign(pl.widths.size(), -1);
+  for (size_t i = 0; i < pl.widths.size(); ++i) {
+    if (pl.drafters[i] < 0) continue;
+    const int most = pl.trunks[i] > 0 ? pl.trunks[i] : pl.widths[i] - 1;
+    for (size_t j = 0; j < pl.widths.size(); ++j)
+      if (pl.drafters[j] == pl.drafters[i] && pl.trunks[j] == 0 && pl.widths[j] <= most &&
+          (pl.narrower[i] < 0 || pl.widths[j] > pl.widths[size_t(pl.narrower[i])]))
+        pl.narrower[i] = int(j);
+  }
+  for (size_t i = 0; i < pl.widths.size(); ++i)
+    if (pl.narrower[i] >= 0 && pl.load[i] <= pl.load[size_t(pl.narrower[i])])
+      pl.load[i] = pl.load[size_t(pl.narrower[i])] + 0.05;
+  return pl;
+}
+
+Result run(const Workload& w, Policy policy, uint64_t seed) {
+  const Plans pl = make_plans(w, policy);
+  const bool adaptive = !pl.checkpoints.empty();
+  RoundCosts costs;
+  costs.reset(pl.load, nullptr, w.prompt, &pl.narrower);
+  SharedTokens shared;
+  shared.resize(pl.widths.size());
+  TreeCalibration calibration;
+  calibration.resize(1);
+  Rng rng{seed};
+  Result res;
+  for (int reply = 0; reply < w.replies; ++reply) {
+    const Text t = make_text(w, &rng, w.tokens + 64);
+    RoundChooser c;
+    c.configure(&pl.widths, &pl.drafters, &pl.load, &pl.lookup, &pl.trunks, nullptr,
+                adaptive ? &pl.checkpoints : nullptr, nullptr, w.prompt, &shared, &costs, nullptr, &pl.trained);
+    c.begin(false, true, adaptive);
+    std::vector<int32_t> tokens(size_t(w.prompt), 7);
+    bool first = true;
+    for (int made = 0; made < w.tokens;) {
+      const int n = made, context = int(tokens.size());
+      const RoundChoice r = c.next(tokens, 0);
+      const bool tree = pl.trunks[r.index] > 0;
+      int accepted = 0, actual = -1, trunk = -1, trunk_accepted = 0;
+      double ms = 0;
+      float prob[FLYX_MAX_ROWS] = {}, margin[FLYX_MAX_ROWS] = {};
+      std::vector<int32_t> drafts, parents, emitted;
+      std::vector<float> edge;
+      if (r.drafter < 0) {
+        ms = pl.cost[r.index];
+      } else if (tree) {
+        flyx_tree_calibration cal{};
+        calibration.get(0, false, &cal);
+        std::vector<int32_t> cand(size_t(kDepths) * kCand);
+        std::vector<double> lq(size_t(kDepths) * kCand);
+        for (int d = 0; d < kDepths; ++d) {
+          double q[kCand];
+          drafter_probs(w, t, n + d, d, q);
+          for (int k = 0; k < kCand; ++k) {
+            cand[size_t(d * kCand + k)] = token_of(d, k);
+            lq[size_t(d * kCand + k)] = std::log(q[k]);
+          }
+        }
+        drafts.assign(size_t(r.width), 0);
+        parents.assign(size_t(r.width), 0);
+        std::vector<double> ep(static_cast<size_t>(r.width));
+        ops::best_first_tree(r.width, kChain, kCand, 0, cand.data(),
+                             [&](int32_t, int d, int k) { return lq[size_t(d * kCand + k)]; }, drafts.data(),
+                             parents.data(), &cal, {}, ep.data());
+        for (const double q : ep) edge.push_back(float(q));
+        // The target walks the tree.
+        int at = -1;
+        bool off = false;
+        for (int d = 0; d < kChain; ++d) {
+          const int choice = target_choice(w, t, n + d, d, off);
+          int child = -1;
+          for (int i = 0; i < r.width && child < 0 && choice >= 0; ++i)
+            if (parents[size_t(i)] == at && drafts[size_t(i)] == token_of(d, choice)) child = i;
+          if (child < 0) break;
+          emitted.push_back(drafts[size_t(child)]);
+          off = off || choice != 0;
+          at = child;
+        }
+        accepted = int(emitted.size());
+        trunk = tree_chain_rows(parents.data(), r.width, pl.trunks[r.index]);
+        while (trunk_accepted < accepted && trunk_accepted < trunk &&
+               drafts[size_t(trunk_accepted)] == emitted[size_t(trunk_accepted)])
+          ++trunk_accepted;
+        ms = pl.cost[r.index];
+        ++res.trees;
+      } else {
+        // A chain: fixed, or adaptive (the device's stop on the drafter's confidences).
+        int width = r.width;
+        double q[kCand], dprob[FLYX_MAX_ROWS] = {}, dmargin[FLYX_MAX_ROWS] = {};
+        for (int d = 0; d < std::min(r.width, kDepths); ++d) {
+          drafter_probs(w, t, n + d, d, q);
+          prob[d] = float(q[0]);
+          dprob[d] = q[0];
+        }
+        if (r.adaptive) {
+          const flyx_stop_policy* sp = c.stop_policy_at(r.drafter, context);
+          width = actual = sp->widths[ops::stop_decide_block_ref(dprob, dmargin, *sp)];
+          ms = (width == 0 ? kPlainMs + kDraftMs : chain_ms(width)) + kAdaptiveMs;
+        } else {
+          ms = pl.cost[r.index];
+          res.wide += r.width > kChain;
+        }
+        for (int d = 0; d < width; ++d) {
+          drafts.push_back(token_of(d, 0));
+          parents.push_back(d - 1);
+          edge.push_back(prob[d]);
+          if (int(emitted.size()) == d && target_choice(w, t, n + d, d, false) == 0) emitted.push_back(token_of(d, 0));
+        }
+        accepted = int(emitted.size());
+      }
+      emitted.push_back(1);  // the target's own token
+      for (int i = 0; i <= accepted; ++i) tokens.push_back(7);
+      made += accepted + 1;
+      // The clock: every round but the reply's first; a fixed round's cost, or an adaptive one's that drafted its plan.
+      const bool timed = !first;
+      first = false;
+      long ran = long(r.index);
+      if (r.adaptive) {
+        ran = -1;
+        for (size_t i = 0; actual > 0 && i < pl.widths.size(); ++i)
+          if (pl.drafters[i] == r.drafter && pl.widths[i] == actual && pl.trunks[i] == 0) ran = long(i);
+      }
+      const bool learned = timed && ran >= 0 && (!r.adaptive || actual == r.width);
+      if (learned) costs.observe(size_t(ran), context, ms);
+      c.result(r, true, accepted, tokens, 0, true, trunk_accepted, r.adaptive ? actual : -1, prob, margin,
+               timed ? ms : 0.0, learned, trunk);
+      if (r.drafter >= 0 && !drafts.empty())
+        calibration.observe(0, false, drafts.data(), parents.data(), edge.data(), int(drafts.size()), emitted.data(),
+                            accepted);
+      res.tokens += accepted + 1;
+      res.ms += ms;
+      ++res.rounds;
+    }
+  }
+  return res;
+}
+
+}  // namespace decode_sim
 
 }  // namespace
 
@@ -534,6 +810,155 @@ int main() {
     check(after >= 28 && first <= 4,
           "a session's tree starts from the engine's sessions' branches (trees in its first 32 rounds: " +
               std::to_string(after) + " after a session, " + std::to_string(first) + " in a new engine)");
+  }
+
+  // A calibrated tree's trunk is each round's own (tree_chain_rows, at most trunks[i]): its rounds teach the chain only
+  // the drafts their trunk held, and the controller prices the tree by how far its trunk reaches.  The drafter's chain
+  // of 7 is accepted whole every chain round; its tree of 15's trunk is 2 drafts every tree round, both accepted, and a
+  // branch adds a token (4 tokens a round).
+  {
+    const std::vector<int> widths = {0, 7, 15}, drafters = {-1, 0, 0}, trunks = {0, 0, 7};
+    const std::vector<double> cost = {5.0, 8.0, 10.0};
+    SpecController dynamic, fixed;
+    dynamic.reset(&widths, &drafters, &cost, &trunks);
+    fixed.reset(&widths, &drafters, &cost, &trunks);
+    for (int i = 0; i < 60; ++i) {
+      dynamic.observe(1, 7);
+      fixed.observe(1, 7);
+      dynamic.observe(2, 3, 2, 2);  // the trunk's 2 drafts accepted, the round 3
+      fixed.observe(2, 3, 2);       // ... read as a trunk of 7 (its third draft rejected)
+    }
+    check(dynamic.expected_tokens(0, 7) > 7.0 && fixed.expected_tokens(0, 7) < 6.0,
+          "a tree's rounds teach the chain only the drafts its trunk held (the chain of 7 expected to give " +
+              std::to_string(dynamic.expected_tokens(0, 7)) + " tokens; read as a trunk of 7: " +
+              std::to_string(fixed.expected_tokens(0, 7)) + ")");
+    const double tree = dynamic.round_tokens(2);
+    check(tree > 3.6 && tree < 4.6,
+          "the tree priced by how far its trunk reaches: about its 4 tokens a round (" + std::to_string(tree) + ")");
+    // A static trunk (EAGLE-4's, every round trunks[i]): told or not, the same account.
+    SpecController told, untold;
+    told.reset(&widths, &drafters, &cost, &trunks);
+    untold.reset(&widths, &drafters, &cost, &trunks);
+    for (int i = 0; i < 40; ++i) {
+      const int trunk_accepted = i % 8, accepted = std::min(trunk_accepted + i % 3, 15);
+      told.observe(2, accepted, trunk_accepted, 7);
+      untold.observe(2, accepted, trunk_accepted);
+    }
+    check(told.round_tokens(2) == untold.round_tokens(2) && told.expected_tokens(0, 7) == untold.expected_tokens(0, 7),
+          "a static trunk: its rounds' account whether the trunk is told or not");
+  }
+
+  // A tree slower at a long context than the load priced it: the drafter's chain of 7 and its tree of 15 priced at 30
+  // and 33 ms at load (64 tokens); from 12000 tokens on the chain's rounds take 40 ms and give 4 tokens, the tree's
+  // take 62 ms and give 5.  The engine's costs (RoundCosts, the tree priced from its chain: narrower) learn each timed
+  // round as generation does (RoundChoice::measures_fixed_cost); every 24 rounds a publish changes the layout
+  // (RoundCosts::layout_changed), and the round after it and each plan's first launch after it go untimed (the
+  // clock's read, the graph's capture).  The tree gives way to the chain within its first readings, and runs only its
+  // probes (one in SpecController::kTreeProbe drafter rounds) after, whatever the publishes.
+  {
+    const std::vector<int> widths = {0, 7, 15}, drafters = {-1, 0, 0}, trunks = {0, 0, 7}, narrower = {-1, -1, 1};
+    const std::vector<double> load = {20.0, 30.0, 33.0}, took = {25.0, 40.0, 62.0};
+    RoundCosts engine;
+    engine.reset(load, nullptr, 64, &narrower);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &load, nullptr, &trunks, nullptr, nullptr, nullptr, 64, nullptr, &engine);
+    c.begin(false);
+    std::vector<int32_t> text = range(1, 12000);
+    std::vector<bool> captured(widths.size(), true);
+    bool after_change = false;
+    int trees = 0, trees_late = 0;
+    double tokens = 0, spent = 0;
+    constexpr int kRounds = 256, kChangeEvery = 24, kFirstReadings = 16;
+    for (int k = 0; k < kRounds; ++k) {
+      if (k > 0 && k % kChangeEvery == 0) {
+        engine.layout_changed();
+        captured.assign(widths.size(), false);
+        after_change = true;
+      }
+      const RoundChoice r = c.next(text, 0);
+      const bool tree = trunks[r.index] > 0;
+      const int accepted = r.drafter < 0 ? 0 : tree ? 4 : 3;  // a tree: its trunk's 3 and a branch's token
+      const int ran_at = int(text.size());
+      for (int t = 0; t <= accepted; ++t) text.push_back(7);
+      const bool timed = !after_change && captured[r.index];
+      after_change = false;
+      captured[r.index] = true;
+      if (timed) engine.observe(r.index, ran_at, took[r.index]);
+      c.result(r, true, accepted, text, 0, true, tree ? 3 : 0, -1, nullptr, nullptr, timed ? took[r.index] : 0.0, timed,
+               tree ? trunks[r.index] : -1);
+      trees += tree;
+      trees_late += tree && k >= kFirstReadings;
+      tokens += accepted + 1;
+      spent += took[r.index];
+    }
+    check(trees_late <= kRounds / SpecController::kTreeProbe + 2 && trees >= 2,
+          "a tree read at 62 ms at 12K against its chain's 40 (33 and 30 at load): after its first readings only its "
+          "probes, across " +
+              std::to_string(kRounds / kChangeEvery) + " layout changes (" + std::to_string(trees_late) +
+              " tree rounds of " + std::to_string(kRounds - kFirstReadings) + ", " + std::to_string(trees) +
+              " in all)");
+    check(tokens / spent >= 0.99 * (4.0 / 40.0),
+          "  the throughput the chain's (" + std::to_string(tokens / spent) + " tokens a ms against 0.1)");
+  }
+
+  // Auto against the best fixed choice on the decode simulation (decode_sim), over three prompt sets of each workload:
+  // the oracle the chains alone (auto without trees) or one fixed round (a tree of 15, 11 or 9, a chain of 15 or 7),
+  // whichever decodes fastest.  Wave 88 (RTX 5090, Muse-Glimmer-1.5-30B NVFP4 + DFlash2) found auto 3 to 8% behind a
+  // fixed tree of 15 on conv, prose, code_short and chat_short, a chain of 15 best on struct.  Here auto as it was
+  // (main before the engine's account of each tree, its probes over the sessions' rounds and the tree's price from
+  // its trunk's chain) gave conv 0.969 of the oracle, prose 0.958, code_short 0.961, chat_short 0.972: a tree of 15
+  // priced below the trees of 9 and 11 at every reply's start (its reach taken as a whole trunk, its branches the
+  // engine's few tenths of a token, so the trees differed by what they add past their trunks: least for the longest),
+  // and no probe in replies of a few dozen rounds, nor of a tree while another tree was chosen.  struct gave 0.937, the
+  // slow trees at 12K 0.954.  forms (a chain of 15 accepted almost whole) gave 0.549: the controller chose the chain of
+  // 15 and an adaptive round of 7 ran in its place every round, the run that followed one widening to nothing wider.
+  {
+    using decode_sim::Workload;
+    struct Case {
+      const char* name;
+      Workload w;
+    };
+    const Case cases[] = {
+        {"conv", {1.2, 1.6, 0.15, 1.0, 24, 256, 1500}},
+        {"prose", {0.6, 1.4, 0.15, 1.0, 16, 512, 600}},
+        {"code_short", {2.6, 1.8, 0.12, 1.0, 32, 128, 400}},
+        {"chat_short", {1.3, 1.6, 0.15, 1.0, 32, 128, 300}},
+        // a chain of 15 best, a tree of 15 0.97 of it (Wave 88: 940 tok/s against 970)
+        {"struct", {3.0, 1.5, 0.10, 2.0, 16, 256, 800}},
+        // conv at 12K tokens, a tree round 15 ms dearer than its rows (about twice a chain's), the load pricing it at
+        // 0.55 of that (#557's slow trees: 62 ms against the chain's 40 at 12K, 33 and 30 at load)
+        {"slow trees at 12K", {1.2, 1.6, 0.15, 1.0, 16, 256, 12000, 15.0, 0.55}},
+        {"forms", {5.0, 1.0, 0.05, 0.0, 16, 256, 800}},
+    };
+    const char* names[] = {"auto", "the chains", "a tree of 15", "a chain of 15", "a tree of 11", "a tree of 9",
+                           "a chain of 7"};
+    for (const Case& k : cases) {
+      decode_sim::Result r[decode_sim::kPolicies];
+      for (uint64_t seed = 1; seed <= 3; ++seed)
+        for (int p = 0; p < decode_sim::kPolicies; ++p) r[p].add(decode_sim::run(k.w, decode_sim::Policy(p), seed));
+      int best = decode_sim::kChains;
+      for (int p = decode_sim::kChains; p < decode_sim::kPolicies; ++p)
+        if (r[p].rate() > r[best].rate()) best = p;
+      const decode_sim::Result& a = r[decode_sim::kAuto];
+      const double of_oracle = a.rate() / r[best].rate(), of_chains = a.rate() / r[decode_sim::kChains].rate();
+      const std::string what = std::string(k.name) + ": auto " + std::to_string(of_oracle) + " of the oracle (" +
+                               names[best] + "), " + std::to_string(of_chains) + " of the chains alone, " +
+                               std::to_string(a.trees) + " tree rounds and " + std::to_string(a.wide) +
+                               " chains of 15 of " + std::to_string(a.rounds);
+      const std::string name = k.name;
+      if (name == "struct") {
+        check(of_oracle >= 0.94 && of_chains >= 0.99, "where a chain beats the trees, they cost auto under 1%: " + what);
+      } else if (name == "slow trees at 12K") {
+        check(of_oracle >= 0.96 && a.trees <= 3 * a.rounds / SpecController::kTreeProbe,
+              "trees twice a chain's cost: their probes stretched by it, under 1/kTreeProbe of the rounds each: " +
+                  what);
+      } else if (name == "forms") {
+        check(of_oracle >= 0.8 && a.wide >= a.rounds / 2,
+              "a chain of 15 the controller prefers runs, past the adaptive round's reach: " + what);
+      } else {
+        check(of_oracle >= 0.975, "where a tree of 15 is best, auto within 2.5% of it: " + what);
+      }
+    }
   }
 
   // Lookup: the last tokens occurred before, so a round verifies what
@@ -1869,7 +2294,7 @@ int main() {
       flyx_stop_mode stop_mode(int) const override { return FLYX_STOP_BLOCK; }
       int block_drafts(int) const override { return 7; }
       int trained_ctx() const override { return 0; }
-      bool kv_fp8_by_default() const override { return false; }
+      kv_storage::KvFormat default_kv_format() const override { return kv_storage::KvFormat::binary16; }
       std::vector<flyx_node> prefill_program() const override { return {}; }
       std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
     } block_model;

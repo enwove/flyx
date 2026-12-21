@@ -1910,7 +1910,7 @@ bool hc_scatter_rmsnorm_bf16_row_i8_takes(const float* x_scat, const bf16* wide1
   auto mis = [](const void* p, uintptr_t m) { return (reinterpret_cast<uintptr_t>(p) & (m - 1)) != 0; };
   if (!hc_row_kernel_takes(rows, streams, hidden, L) || streams > 4 || hidden > 2048) return false;
   if (!wide16 || !w || !L.scratch || !L.scratch->q8 || !L.scratch->row_scale ||
-      size_t(rows) * size_t(streams) * size_t(hidden) > L.scratch->abuf_cap)
+      size_t(rows) * size_t(streams) * size_t(hidden) > L.scratch->dispatch_abuf_cap())
     return false;
   if (mis(wide16, 8) || mis(w, 16) || mis(L.scratch->q8, 16)) return false;
   if (x_scat && mis(x_scat, 16)) return false;

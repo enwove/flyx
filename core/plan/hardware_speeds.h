@@ -263,7 +263,10 @@ class HardwareSpeeds final {
   double stage_bytes_per_ms = 0.0;          // CPU pageable -> pinned staging rate (single/pipeline copy thread)
   double decode_copy_bytes_per_ms = 0.0;    // CPU multi-thread pageable -> pinned copy-back rate
   double host_read_bytes_per_ms = 0.0;      // GPU direct in-place read of pinned host memory (host_read)
-  double pcie_mapped_bytes_per_ms = 0.0;    // GPU zero-copy kernel mapped-host read rate (link_mapped / host_read_measured)
+  double pcie_mapped_bytes_per_ms = 0.0;    // GPU zero-copy kernel mapped-host read rate (link_mapped)
+  // A round's GEMV reading a dense layer in place where its weights lie in host memory (host_read_measured), which
+  // can be well below a coalesced stream's rate; 0: unmeasured, mapped_read_bytes_per_ms prices dense reads too.
+  double dense_host_read_bytes_per_ms = 0.0;
   double cpu_cold_bytes_per_ms = 0.0;       // CPU cold-expert R=1 effective bandwidth for active rounds mode (bytes/ms)
   double cpu_cold_flops_per_ms = 0.0;       // CPU cold-expert multi-row compute ceiling for active rounds mode (FLOP/ms)
   int cold_worker_threads = 0;

@@ -4,8 +4,8 @@
 // the normalized Walsh-Hadamard transform (q.k and the softmax's weights do not change under it) and quantized
 // uniformly per position and head (attn_prep writes it).  A round's attention reads the copy for every position
 // (strata_scan), then picks each row's most attended pairs of positions by the copy's softmax, the largest over the
-// query heads of a KV head (strata_select), and replaces their contributions with the K/V cache's own values, FP8 or
-// binary16 wherever the cache is (strata_correct: StrataFlux's equation 8).  A row's result depends on its own query
+// query heads of a KV head (strata_select), and replaces their contributions with the K/V cache's own values, FP8,
+// NVFP4 or binary16 wherever the cache is (strata_correct: StrataFlux's equation 8).  A row's result depends on its own query
 // and position only, so it is the same bits alone or among a round's rows (rule 4).
 #include <algorithm>
 #include <climits>
@@ -1696,18 +1696,48 @@ __global__ void __launch_bounds__(256) k_strata_fill(KvRef kv, int nkv, int hd, 
   const int* list = sel + (size_t(r) * nkv + kvh) * sel_stride;
   int32_t* tag = kv.hot_tag + (size_t(kvh) << kv.hot_bits);
   int32_t* claim = kv.hot_claim + (size_t(kvh) << kv.hot_bits);
+  const bool nvfp4 = kv.nvfp4();
+  const size_t head_bytes = size_t(kv_storage::row_bytes(1, hd, kv.format()));
+  const size_t pr = nvfp4 ? size_t(KvRef::nvfp4_row(nkv, hd)) : 0;
+  const size_t code_bytes = size_t(hd >> 1), sc_bytes = size_t(hd >> 4);
+  const size_t pad_bytes = nvfp4 ? (head_bytes - code_bytes - sc_bytes) : 0;
+  const size_t code_off = size_t(kvh) * code_bytes;
+  const size_t sc_off = size_t(nkv) * code_bytes + size_t(kvh) * sc_bytes;
   const int hd2 = hd >> 1, hd8 = hd >> 3, hd8_sh = __ffs(hd8) - 1, hd8_mask = hd8 - 1;
+  const int code_u2 = hd >> 4, code_u2_sh = __ffs(code_u2) - 1, code_u2_mask = code_u2 - 1;
   for (int i = i0 + warp; i < i1; i += 8) {
     const int q = list[i];
     if (!hot_pair(kv, q, P->position)) continue;
     const int sl = kv.hot_slot(q);
     if (tag[sl] == q || claim[sl] != hot_claim_key(q)) continue;
-    uint8_t* dst = kv.hot + ((size_t(kvh) << kv.hot_bits) + sl) * 4 * size_t(hd);  // [K, V][2 positions][hd]
-    for (int x = lane; x < hd2; x += 32) {  // 4 hd bytes, 8 a lane
-      const int part = x >> hd8_sh, c = x & hd8_mask;  // part: K of 2q, K of 2q + 1, V of 2q, V of 2q + 1
-      const uint8_t* src = static_cast<const uint8_t*>(part < 2 ? kv.k : kv.v) +
-                           (size_t(2 * q + (part & 1)) * nkv + kvh) * size_t(hd) + 8 * c;
-      *reinterpret_cast<uint2*>(dst + part * hd + 8 * c) = *reinterpret_cast<const uint2*>(src);
+    uint8_t* dst = kv.hot + ((size_t(kvh) << kv.hot_bits) + sl) * 4 * head_bytes;  // [K, V][2 positions][head_bytes]
+    if (nvfp4) {
+      for (int x = lane; x < 4 * code_u2; x += 32) {
+        const int part = x >> code_u2_sh, c = x & code_u2_mask;
+        const uint8_t* src = static_cast<const uint8_t*>(part < 2 ? kv.k : kv.v) +
+                             size_t(2 * q + (part & 1)) * pr + code_off + 8 * c;
+        *reinterpret_cast<uint2*>(dst + size_t(part) * head_bytes + 8 * c) = *reinterpret_cast<const uint2*>(src);
+      }
+      for (int x = lane; x < 4 * code_u2; x += 32) {  // sc_bytes == hd >> 4 == code_u2
+        const int part = x >> code_u2_sh, c = x & code_u2_mask;
+        const uint8_t* src = static_cast<const uint8_t*>(part < 2 ? kv.k : kv.v) +
+                             size_t(2 * q + (part & 1)) * pr + sc_off + c;
+        dst[size_t(part) * head_bytes + code_bytes + c] = *src;
+      }
+      if (pad_bytes > 0) {
+        const int pb = int(pad_bytes);
+        for (int x = lane; x < 4 * pb; x += 32) {
+          const int part = x / pb, c = x - part * pb;
+          dst[size_t(part) * head_bytes + code_bytes + sc_bytes + c] = 0;
+        }
+      }
+    } else {
+      for (int x = lane; x < hd2; x += 32) {  // 4 hd bytes, 8 a lane
+        const int part = x >> hd8_sh, c = x & hd8_mask;  // part: K of 2q, K of 2q + 1, V of 2q, V of 2q + 1
+        const uint8_t* src = static_cast<const uint8_t*>(part < 2 ? kv.k : kv.v) +
+                             (size_t(2 * q + (part & 1)) * nkv + kvh) * size_t(hd) + 8 * c;
+        *reinterpret_cast<uint2*>(dst + part * hd + 8 * c) = *reinterpret_cast<const uint2*>(src);
+      }
     }
     if (kv.hot_scale && lane < 4) {  // the pair's scales with its bytes
       const int pos = 2 * q + (lane & 1);
@@ -1810,8 +1840,12 @@ void CUDART_CB strata_page_gather_host(void* ud) {
   const int n = *c->miss_count_host;
   if (n <= 0) return;
   const int lim = n < c->max_misses ? n : c->max_misses;
-  const size_t head_bytes = size_t(c->hd) * size_t(c->elem);
-  const size_t pos_stride = size_t(c->nkv) * head_bytes;
+  const size_t head_bytes = size_t(kv_storage::row_bytes(1, c->hd, c->fmt));
+  const size_t pos_stride = size_t(kv_storage::row_bytes(c->nkv, c->hd, c->fmt));
+  const bool nvfp4 = (c->fmt == kv_storage::KvFormat::nvfp4);
+  const size_t code_bytes = nvfp4 ? size_t(c->hd >> 1) : head_bytes;
+  const size_t sc_bytes = nvfp4 ? size_t(c->hd >> 4) : 0;
+  const size_t pad_bytes = head_bytes - code_bytes - sc_bytes;
   for (int m = 0; m < lim; ++m) {
     const PageGatherReq req = c->req_host[m];
     const int p0 = 2 * req.q;
@@ -1819,13 +1853,24 @@ void CUDART_CB strata_page_gather_host(void* ud) {
     const size_t i0 = size_t(p0 - c->device_positions);
     const size_t i1 = size_t(p1 - c->device_positions);
     uint8_t* dst = c->bounce_kv_host + size_t(m) * 4 * head_bytes;
-    const size_t h_off = size_t(req.kvh) * head_bytes;
-    std::memcpy(dst, c->k_page + i0 * pos_stride + h_off, head_bytes);
-    if (p1 < c->cap) std::memcpy(dst + head_bytes, c->k_page + i1 * pos_stride + h_off, head_bytes);
-    else std::memset(dst + head_bytes, 0, head_bytes);
-    std::memcpy(dst + 2 * head_bytes, c->v_page + i0 * pos_stride + h_off, head_bytes);
-    if (p1 < c->cap) std::memcpy(dst + 3 * head_bytes, c->v_page + i1 * pos_stride + h_off, head_bytes);
-    else std::memset(dst + 3 * head_bytes, 0, head_bytes);
+    auto copy_one = [&](uint8_t* out, const uint8_t* plane, size_t row_idx, bool valid) {
+      if (!valid) {
+        std::memset(out, 0, head_bytes);
+        return;
+      }
+      const uint8_t* row = plane + row_idx * pos_stride;
+      if (nvfp4) {
+        std::memcpy(out, row + size_t(req.kvh) * code_bytes, code_bytes);
+        std::memcpy(out + code_bytes, row + size_t(c->nkv) * code_bytes + size_t(req.kvh) * sc_bytes, sc_bytes);
+        if (pad_bytes) std::memset(out + code_bytes + sc_bytes, 0, pad_bytes);
+      } else {
+        std::memcpy(out, row + size_t(req.kvh) * head_bytes, head_bytes);
+      }
+    };
+    copy_one(dst, c->k_page, i0, true);
+    copy_one(dst + head_bytes, c->k_page, i1, p1 < c->cap);
+    copy_one(dst + 2 * head_bytes, c->v_page, i0, true);
+    copy_one(dst + 3 * head_bytes, c->v_page, i1, p1 < c->cap);
     if (c->ks_page) {
       float* sd = c->bounce_scale_host + size_t(m) * 4;
       sd[0] = c->ks_page[i0 * c->nkv + req.kvh];
@@ -1851,9 +1896,10 @@ __global__ void __launch_bounds__(256)
   const int warp = int(tid >> 5);
   const int total_warps = int(stride >> 5);
   const int lane = int(threadIdx.x) & 31;
-  const bool fp8 = kv.fp8();
-  const size_t pair_u32 = size_t(hd) * size_t(fp8 ? 1 : 2);
-  const size_t pair_bytes = 4 * pair_u32;
+  const bool scaled = kv.scaled();
+  const size_t head_bytes = size_t(kv_storage::row_bytes(1, hd, kv.format()));
+  const size_t pair_bytes = 4 * head_bytes;
+  const size_t pair_u32 = pair_bytes >> 2;
   for (int m = warp; m < n; m += total_warps) {
     const PageGatherReq req = req_dev[m];
     if (req.hot_slot < 0) continue;
@@ -1861,7 +1907,7 @@ __global__ void __launch_bounds__(256)
     uint32_t* dst = reinterpret_cast<uint32_t*>(kv.hot + hidx * pair_bytes);
     const uint32_t* src = reinterpret_cast<const uint32_t*>(bounce_kv + size_t(m) * pair_bytes);
     for (size_t x = lane; x < pair_u32; x += 32) dst[x] = src[x];
-    if (fp8 && kv.hot_scale && lane < 4) kv.hot_scale[(hidx << 2) + lane] = bounce_scale[size_t(m) * 4 + lane];
+    if (scaled && kv.hot_scale && lane < 4) kv.hot_scale[(hidx << 2) + lane] = bounce_scale[size_t(m) * 4 + lane];
     __syncwarp();
     if (lane == 0) kv.hot_tag[hidx] = req.q;
   }
@@ -2014,7 +2060,44 @@ __device__ __forceinline__ void delta_decode_v(int bits, bool compact, uint32_t 
   }
 }
 
-template <int HD, int G, bool FP8>
+// Unpack DPL = HD/32 consecutive E2M1 codes for one warp lane (all inside one 16-value NVFP4 block,
+// since DPL in {1, 2, 4, 8} divides 16) multiplied by their E4M3 block scale `bs`.
+// Matches ops::kv_nvfp4_unpack bit-for-bit (e2m1 * e4m3 is exact in binary16 for all 16 x 127 codes).
+template <int DPL>
+__device__ __forceinline__ void nvfp4_unpack_dpl(uint32_t codes, uint8_t bs, int lane, float (&out)[DPL]) {
+  if constexpr (DPL == 8) {
+    uint32_t h[4];
+    e2m1x8_to_f16x8(codes, h);
+    const __half2 b2 = e4m3_to_f16x2(bs);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&h[i]), b2));
+      out[2 * i] = f.x;
+      out[2 * i + 1] = f.y;
+    }
+  } else if constexpr (DPL == 4) {
+    uint32_t h[4];
+    e2m1x8_to_f16x8(codes, h);  // low 16 bits hold the 4 nibbles
+    const __half2 b2 = e4m3_to_f16x2(bs);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const float2 f = __half22float2(__hmul2(*reinterpret_cast<const __half2*>(&h[i]), b2));
+      out[2 * i] = f.x;
+      out[2 * i + 1] = f.y;
+    }
+  } else if constexpr (DPL == 2) {
+    const float sv = e4m3_to_float(bs);
+    out[0] = __fmul_rn(e2m1_to_float(uint8_t(codes & 0xFu)), sv);
+    out[1] = __fmul_rn(e2m1_to_float(uint8_t((codes >> 4) & 0xFu)), sv);
+  } else {
+    static_assert(DPL == 1);
+    const float sv = e4m3_to_float(bs);
+    const uint8_t nib = (lane & 1) ? uint8_t((codes >> 4) & 0xFu) : uint8_t(codes & 0xFu);
+    out[0] = __fmul_rn(e2m1_to_float(nib), sv);
+  }
+}
+
+template <int HD, int G, kv_storage::KvFormat FMT>
 __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
     k_strata_delta(const float* __restrict__ q, const float* __restrict__ qr, KvRef kv, int nh, int nkv, float scale,
                    const DevParams* P, const DevParams* P_hot,
@@ -2023,6 +2106,10 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
                    PageBounce pb = {}, StrataRefine rf = {}) {
   pdl_trigger();
   constexpr int DPL = HD / 32, NW = kDeltaWarps;
+  constexpr bool FP8 = (FMT == kv_storage::KvFormat::fp8);
+  constexpr bool NV = (FMT == kv_storage::KvFormat::nvfp4);
+  constexpr bool SCALED = FP8 || NV;
+  constexpr size_t kHeadBytes = size_t(kv_storage::row_bytes(1, HD, FMT));
   constexpr uint32_t FULL = 0xffffffffu;
   const bool compact = kv.compact(HD);
   // Transposed [G][DPL][33] eliminates 8-way bank conflicts; unioning Q/Qr with F/C halves SMEM (12.7 KB for HD=256, G=6).
@@ -2068,63 +2155,111 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
   const int n2 = 2 * sel_n[size_t(r) * nkv + kvh], per = (n2 + slices - 1) / slices;
   const int p0 = min(n2, slice * per), p1 = min(n2, p0 + per);
   const int* list = sel + (size_t(r) * nkv + kvh) * sel_stride;
+  const size_t nv_pr = NV ? size_t(KvRef::nvfp4_row(nkv, HD)) : 0;
   for (int p = p0 + warp; p < p1; p += NW) {
     const int j = 2 * list[p >> 1] + (p & 1);
     if (j >= total) continue;  // uniform across the warp
     const int cj = kv.slot_of(j);  // the exact values' slot (a ring's); the copy's is j's
-    const size_t at = (size_t(cj) * nkv + kvh) * HD + lane * DPL;
 
     // Issue all exact-KV and low-bit-KV loads up front so DRAM / PCIe latencies overlap.
     float kscale = 1.f, vscale = 1.f;
-    uint32_t kx4 = 0, vx4 = 0;
+    uint32_t kx4 = 0, vx4 = 0, nv_bs = 0;
     uint2 kx8 = {0, 0}, vx8 = {0, 0};
     uint4 kx16 = {0, 0, 0, 0}, vx16 = {0, 0, 0, 0};
     float kf_small[DPL], vf_small[DPL];
     constexpr int kElem = FP8 ? 1 : 2;
-    const uint8_t* ksrc = static_cast<const uint8_t*>(kv.k) + at * kElem;
-    const uint8_t* vsrc = static_cast<const uint8_t*>(kv.v) + at * kElem;
+    const uint8_t* ksrc = nullptr;
+    const uint8_t* vsrc = nullptr;
+    const uint8_t* kbs_src = nullptr;
+    const uint8_t* vbs_src = nullptr;
+    if constexpr (NV) {
+      const size_t code_off = size_t(cj) * nv_pr + size_t(kvh) * size_t(HD >> 1) + size_t((lane * DPL) >> 1);
+      const size_t bs_off =
+          size_t(cj) * nv_pr + size_t(nkv) * size_t(HD >> 1) + size_t(kvh) * size_t(HD >> 4) + size_t((lane * DPL) >> 4);
+      ksrc = static_cast<const uint8_t*>(kv.k) + code_off;
+      vsrc = static_cast<const uint8_t*>(kv.v) + code_off;
+      kbs_src = static_cast<const uint8_t*>(kv.k) + bs_off;
+      vbs_src = static_cast<const uint8_t*>(kv.v) + bs_off;
+    } else {
+      const size_t at = (size_t(cj) * nkv + kvh) * HD + lane * DPL;
+      ksrc = static_cast<const uint8_t*>(kv.k) + at * kElem;
+      vsrc = static_cast<const uint8_t*>(kv.v) + at * kElem;
+    }
     const float *kscale_at = nullptr, *vscale_at = nullptr;
     if (pb.bounce_kv) {
       const int q_pair = j >> 1;
       const int ring_lo = page_ring_lo(kv, P_hot->position);
       if (2 * q_pair >= kv.host_from && 2 * q_pair + 1 < ring_lo) {
         const int sl = kv.hot ? kv.hot_slot(q_pair) : -1;
-        if (kv.hot && kv.hot_tag[(size_t(kvh) << kv.hot_bits) + sl] == q_pair) {
-          const uint8_t* held = kv.hot + ((size_t(kvh) << kv.hot_bits) + sl) * 4 * HD * kElem + lane * DPL * kElem;
-          ksrc = held + (j & 1) * HD * kElem;
-          vsrc = held + (2 + (j & 1)) * HD * kElem;
-          if constexpr (FP8) {
+        const size_t hidx = kv.hot ? ((size_t(kvh) << kv.hot_bits) + size_t(sl)) : 0;
+        const uint8_t* pair_base = nullptr;
+        if (kv.hot && kv.hot_tag[hidx] == q_pair) {
+          pair_base = kv.hot + hidx * 4 * kHeadBytes;
+          if constexpr (SCALED) {
             if (kv.hot_scale) {
-              kscale_at = kv.hot_scale + ((((size_t(kvh) << kv.hot_bits) + sl) << 2) + (j & 1));
+              kscale_at = kv.hot_scale + ((hidx << 2) + (j & 1));
               vscale_at = kscale_at + 2;
             }
           }
         } else {
           const int m = pb.miss_map[(size_t(r) * nkv + kvh) * sel_stride + (p >> 1)];
-          const uint8_t* held = pb.bounce_kv + size_t(m) * 4 * HD * kElem + lane * DPL * kElem;
-          ksrc = held + (j & 1) * HD * kElem;
-          vsrc = held + (2 + (j & 1)) * HD * kElem;
-          if constexpr (FP8) {
+          pair_base = pb.bounce_kv + size_t(m) * 4 * kHeadBytes;
+          if constexpr (SCALED) {
             kscale_at = pb.bounce_scale + size_t(m) * 4 + (j & 1);
             vscale_at = kscale_at + 2;
           }
         }
+        const uint8_t* k_head = pair_base + size_t(j & 1) * kHeadBytes;
+        const uint8_t* v_head = pair_base + size_t(2 + (j & 1)) * kHeadBytes;
+        if constexpr (NV) {
+          ksrc = k_head + size_t((lane * DPL) >> 1);
+          vsrc = v_head + size_t((lane * DPL) >> 1);
+          kbs_src = k_head + size_t(HD >> 1) + size_t((lane * DPL) >> 4);
+          vbs_src = v_head + size_t(HD >> 1) + size_t((lane * DPL) >> 4);
+        } else {
+          ksrc = k_head + size_t(lane * DPL) * kElem;
+          vsrc = v_head + size_t(lane * DPL) * kElem;
+        }
       }
-    } else if constexpr (FP8 && (DPL == 8 || DPL == 4)) {
+    } else if constexpr (SCALED) {
       if (kv.hot) {
         const int q_pair = j >> 1, sl = kv.hot_slot(q_pair);
-        if (hot_pair(kv, q_pair, P_hot->position) && kv.hot_tag[(size_t(kvh) << kv.hot_bits) + sl] == q_pair) {
-          const uint8_t* held = kv.hot + ((size_t(kvh) << kv.hot_bits) + sl) * 4 * HD + lane * DPL;
-          ksrc = held + (j & 1) * HD;
-          vsrc = held + (2 + (j & 1)) * HD;
+        const size_t hidx = (size_t(kvh) << kv.hot_bits) + size_t(sl);
+        if (hot_pair(kv, q_pair, P_hot->position) && kv.hot_tag[hidx] == q_pair) {
+          const uint8_t* pair_base = kv.hot + hidx * 4 * kHeadBytes;
+          const uint8_t* k_head = pair_base + size_t(j & 1) * kHeadBytes;
+          const uint8_t* v_head = pair_base + size_t(2 + (j & 1)) * kHeadBytes;
+          if constexpr (NV) {
+            ksrc = k_head + size_t((lane * DPL) >> 1);
+            vsrc = v_head + size_t((lane * DPL) >> 1);
+            kbs_src = k_head + size_t(HD >> 1) + size_t((lane * DPL) >> 4);
+            vbs_src = v_head + size_t(HD >> 1) + size_t((lane * DPL) >> 4);
+          } else {
+            ksrc = k_head + size_t(lane * DPL);
+            vsrc = v_head + size_t(lane * DPL);
+          }
           if (kv.hot_scale) {
-            kscale_at = kv.hot_scale + ((((size_t(kvh) << kv.hot_bits) + sl) << 2) + (j & 1));
+            kscale_at = kv.hot_scale + ((hidx << 2) + (j & 1));
             vscale_at = kscale_at + 2;
           }
         }
       }
     }
-    if constexpr (FP8 && DPL == 4) {
+    if constexpr (NV) {
+      if constexpr (DPL == 8) {
+        kx4 = *reinterpret_cast<const uint32_t*>(ksrc);
+        vx4 = *reinterpret_cast<const uint32_t*>(vsrc);
+      } else if constexpr (DPL == 4) {
+        kx4 = *reinterpret_cast<const uint16_t*>(ksrc);
+        vx4 = *reinterpret_cast<const uint16_t*>(vsrc);
+      } else {
+        kx4 = *ksrc;
+        vx4 = *vsrc;
+      }
+      nv_bs = uint32_t(*kbs_src) | (uint32_t(*vbs_src) << 8);
+      kscale = kscale_at ? *kscale_at : kv.kscales(cj)[size_t(cj) * nkv + kvh];
+      vscale = vscale_at ? *vscale_at : kv.vscales(cj)[size_t(cj) * nkv + kvh];
+    } else if constexpr (FP8 && DPL == 4) {
       kx4 = *reinterpret_cast<const uint32_t*>(ksrc);
       vx4 = *reinterpret_cast<const uint32_t*>(vsrc);
       kscale = kscale_at ? *kscale_at : kv.kscales(cj)[size_t(cj) * nkv + kvh];
@@ -2182,7 +2317,9 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
 
     // Phase 1: Exact K -> pf[G], then Exact V -> accF[G][DPL] (reusing one DPL temp array).
     float kv_tmp[DPL];
-    if constexpr (FP8 && DPL == 8) {
+    if constexpr (NV) {
+      nvfp4_unpack_dpl<DPL>(kx4, uint8_t(nv_bs & 0xFFu), lane, kv_tmp);
+    } else if constexpr (FP8 && DPL == 8) {
       e4m3x4_to_float(kx8.x, kv_tmp);
       e4m3x4_to_float(kx8.y, kv_tmp + 4);
     } else if constexpr (FP8 && DPL == 4) {
@@ -2210,7 +2347,9 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
       if (rel.btab) sf = __fadd_rn(sf, rb[g]);
       pf[g] = __expf(sf - s_M[g]);
     }
-    if constexpr (FP8 && DPL == 8) {
+    if constexpr (NV) {
+      nvfp4_unpack_dpl<DPL>(vx4, uint8_t((nv_bs >> 8) & 0xFFu), lane, kv_tmp);
+    } else if constexpr (FP8 && DPL == 8) {
       e4m3x4_to_float(vx8.x, kv_tmp);
       e4m3x4_to_float(vx8.y, kv_tmp + 4);
     } else if constexpr (FP8 && DPL == 4) {
@@ -2370,10 +2509,10 @@ void prefer_shared_scan_mma_cta() {
   (void)set;
 }
 
-template <int HD, int G, bool FP8>
+template <int HD, int G, kv_storage::KvFormat FMT>
 void prefer_shared_delta() {
   static const bool set = [] {
-    cudaFuncSetAttribute(k_strata_delta<HD, G, FP8>, cudaFuncAttributePreferredSharedMemoryCarveout,
+    cudaFuncSetAttribute(k_strata_delta<HD, G, FMT>, cudaFuncAttributePreferredSharedMemoryCarveout,
                          cudaSharedmemCarveoutMaxShared);
     return true;
   }();
@@ -2478,16 +2617,25 @@ void launch_strata_delta_pair(const float* q, KvRef kv, const StrataScratch& sc,
                               float scale, const DevParams* P, const DevParams* P_hot, const float* partial, int slots,
                               int splits, cudaStream_t st, RelStrata rel, PageBounce pb, StrataRefine rf) {
   const dim3 dg(rows, nkv, kStrataSlices);
-  if (kv.fp8()) {
-    prefer_shared_delta<HD, G, true>();
-    k_strata_delta<HD, G, true><<<dg, 32 * kDeltaWarps, 0, st>>>(
-        q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta, rel,
-        pb, rf);
-  } else {
-    prefer_shared_delta<HD, G, false>();
-    k_strata_delta<HD, G, false><<<dg, 32 * kDeltaWarps, 0, st>>>(
-        q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta, rel,
-        pb, rf);
+  switch (kv.format()) {
+    case kv_storage::KvFormat::nvfp4:
+      prefer_shared_delta<HD, G, kv_storage::KvFormat::nvfp4>();
+      k_strata_delta<HD, G, kv_storage::KvFormat::nvfp4><<<dg, 32 * kDeltaWarps, 0, st>>>(
+          q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta,
+          rel, pb, rf);
+      return;
+    case kv_storage::KvFormat::fp8:
+      prefer_shared_delta<HD, G, kv_storage::KvFormat::fp8>();
+      k_strata_delta<HD, G, kv_storage::KvFormat::fp8><<<dg, 32 * kDeltaWarps, 0, st>>>(
+          q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta,
+          rel, pb, rf);
+      return;
+    default:
+      prefer_shared_delta<HD, G, kv_storage::KvFormat::binary16>();
+      k_strata_delta<HD, G, kv_storage::KvFormat::binary16><<<dg, 32 * kDeltaWarps, 0, st>>>(
+          q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta,
+          rel, pb, rf);
+      return;
   }
 }
 
@@ -2671,7 +2819,7 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
                                                            pc->bounce_kv_dev, pc->bounce_scale_dev);
     }
     pb = {pc->bounce_kv_dev, pc->bounce_scale_dev, pc->miss_map};
-  } else if (kv.hot && kv.fp8()) {
+  } else if (kv.hot && kv.scaled()) {
     k_strata_claim<<<dim3(rows, nkv), 256, 0, st>>>(kv, nkv, sc.sel, sc.sel_stride, sc.sel_n, hot_P);
     k_strata_fill<<<dim3(rows, nkv, kStrataSlices), 256, 0, st>>>(kv, nkv, hd, sc.sel, sc.sel_stride, sc.sel_n, hot_P);
   }

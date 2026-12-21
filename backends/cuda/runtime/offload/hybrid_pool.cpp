@@ -290,10 +290,8 @@ void HybridPool::update_panel_bytes_locked(size_t new_total) noexcept {
   }
 }
 
-const Q4KPanelMatrix* HybridPool::find_q4k_panel_locked(uint64_t payload, uint64_t scales, int rows,
-                                                        int cols) const noexcept {
-  const Q4KPanelKey key{uintptr_t(payload), uintptr_t(scales)};
-  const auto it = q4k_panels_.find(key);
+const Q4KPanelMatrix* HybridPool::find_q4k_panel_locked(uint64_t payload, int rows, int cols) const noexcept {
+  const auto it = q4k_panels_.find(uintptr_t(payload));
   if (it == q4k_panels_.end() || !it->second) return nullptr;
   const Q4KPanelMatrix& m = it->second->mat;
   return (m.rows == rows && m.cols == cols && m.panels != nullptr) ? &m : nullptr;
@@ -326,11 +324,9 @@ void HybridPool::set_panel_bytes_callback(std::function<void(int64_t)> cb) {
 bool HybridPool::register_q4k_panel(const Q4KPanelDesc& desc) noexcept {
   if (!desc.payload || desc.rows <= 0 || desc.cols <= 0 || (desc.cols % 256) != 0) return false;
   const size_t p_stride = desc.payload_stride ? desc.payload_stride : cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, desc.cols);
-  const size_t s_stride =
-      desc.scales ? (desc.scale_stride ? desc.scale_stride : cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, desc.cols)) : 0;
   std::lock_guard lock(lead_mu_);
   wait_current();
-  const Q4KPanelKey key{reinterpret_cast<uintptr_t>(desc.payload), reinterpret_cast<uintptr_t>(desc.scales)};
+  const auto key = reinterpret_cast<uintptr_t>(desc.payload);
   if (const auto it = q4k_panels_.find(key);
       it != q4k_panels_.end() && it->second && it->second->tag == desc.tag && it->second->mat.rows == desc.rows &&
       it->second->mat.cols == desc.cols) {
@@ -339,7 +335,7 @@ bool HybridPool::register_q4k_panel(const Q4KPanelDesc& desc) noexcept {
   try {
     auto entry = std::make_unique<Q4KPanelEntry>();
     entry->tag = desc.tag;
-    entry->mat = repack_q4k_panels_split(desc.payload, p_stride, desc.scales, s_stride, desc.rows, desc.cols, nullptr);
+    entry->mat = repack_q4k_panels_strided(desc.payload, p_stride, desc.rows, desc.cols);
     size_t live = panel_bytes_.load(std::memory_order_acquire);
     if (const auto it = q4k_panels_.find(key); it != q4k_panels_.end() && it->second) {
       live -= it->second->mat.storage_bytes();
@@ -357,12 +353,12 @@ bool HybridPool::sync_q4k_panels(const std::vector<Q4KPanelDesc>& descs) noexcep
   std::lock_guard lock(lead_mu_);
   wait_current();
   try {
-    std::unordered_map<Q4KPanelKey, size_t, Q4KPanelKeyHash> wanted;
+    std::unordered_map<uintptr_t, size_t> wanted;
     wanted.reserve(descs.size());
     for (size_t i = 0; i < descs.size(); ++i) {
       const Q4KPanelDesc& d = descs[i];
       if (!d.payload || d.rows <= 0 || d.cols <= 0 || (d.cols % 256) != 0) continue;
-      wanted[Q4KPanelKey{reinterpret_cast<uintptr_t>(d.payload), reinterpret_cast<uintptr_t>(d.scales)}] = i;
+      wanted[reinterpret_cast<uintptr_t>(d.payload)] = i;
     }
 
     size_t live = panel_bytes_.load(std::memory_order_acquire);
@@ -396,12 +392,10 @@ bool HybridPool::sync_q4k_panels(const std::vector<Q4KPanelDesc>& descs) noexcep
     auto pack_one = [&](size_t i, ColdPool* inner_pool) {
       const Q4KPanelDesc& d = descs[to_pack[i]];
       const size_t p_stride = d.payload_stride ? d.payload_stride : cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, d.cols);
-      const size_t s_stride =
-          d.scales ? (d.scale_stride ? d.scale_stride : cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, d.cols)) : 0;
       try {
         auto e = std::make_unique<Q4KPanelEntry>();
         e->tag = d.tag;
-        e->mat = repack_q4k_panels_split(d.payload, p_stride, d.scales, s_stride, d.rows, d.cols, inner_pool);
+        e->mat = repack_q4k_panels_strided(d.payload, p_stride, d.rows, d.cols, inner_pool);
         built[i] = std::move(e);
       } catch (...) {
         any_fail.store(true, std::memory_order_relaxed);
@@ -420,10 +414,8 @@ bool HybridPool::sync_q4k_panels(const std::vector<Q4KPanelDesc>& descs) noexcep
 
     for (size_t i = 0; i < to_pack.size(); ++i) {
       if (!built[i]) continue;
-      const Q4KPanelDesc& d = descs[to_pack[i]];
-      const Q4KPanelKey key{reinterpret_cast<uintptr_t>(d.payload), reinterpret_cast<uintptr_t>(d.scales)};
       live += built[i]->mat.storage_bytes();
-      q4k_panels_[key] = std::move(built[i]);
+      q4k_panels_[reinterpret_cast<uintptr_t>(descs[to_pack[i]].payload)] = std::move(built[i]);
     }
     update_panel_bytes_locked(live);
     return !any_fail.load(std::memory_order_relaxed);
@@ -445,12 +437,7 @@ void HybridPool::prune_unreadable_q4k_panels() noexcept {
       if (it->second && it->second->mat.rows > 0 && it->second->mat.cols > 0) {
         const size_t p_bytes =
             size_t(it->second->mat.rows) * cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, it->second->mat.cols);
-        const size_t s_bytes =
-            it->first.scales
-                ? size_t(it->second->mat.rows) * cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, it->second->mat.cols)
-                : 0;
-        keep = readable_locked(reinterpret_cast<const void*>(it->first.payload), p_bytes) &&
-               (s_bytes == 0 || readable_locked(reinterpret_cast<const void*>(it->first.scales), s_bytes));
+        keep = readable_locked(reinterpret_cast<const void*>(it->first), p_bytes);
       }
       if (!keep) {
         if (it->second) live -= it->second->mat.storage_bytes();
@@ -689,8 +676,8 @@ void HybridPool::run_chunk(Visit& v, int chunk, int worker_index) {
         q4k_panel_project_cuda_exact(*panel, q8_cu, hj.out_rows, hj.rows, gain, out, ld_out, c0, c1, p_isa);
         ok = true;
       } else {
-        ok = q4k_split_project_cuda_exact(payload, p_row, scales, s_row, half, v.K, q8_cu, hj.out_rows, hj.rows, gain,
-                                          out, ld_out, c0, c1, p_isa);
+        ok = q4k_raw_project_cuda_exact(payload, p_row, half, v.K, q8_cu, hj.out_rows, hj.rows, gain, out, ld_out, c0,
+                                        c1, p_isa);
       }
     } else if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4) {
       const ColdQ8* q8_in[kHybridMaxRows]{};
@@ -744,8 +731,8 @@ void HybridPool::run_down_chunk(Visit& v, int chunk, int worker_index) {
         q4k_panel_project_cuda_exact(*panel, q8_cu, hj.out_rows, hj.rows, hj.down_gain, out, ld_out, c0, c1, p_isa);
         ok = true;
       } else {
-        ok = q4k_split_project_cuda_exact(payload, p_row, scales, s_row, v.down_N, v.I, q8_cu, hj.out_rows, hj.rows,
-                                          hj.down_gain, out, ld_out, c0, c1, p_isa);
+        ok = q4k_raw_project_cuda_exact(payload, p_row, v.down_N, v.I, q8_cu, hj.out_rows, hj.rows, hj.down_gain, out,
+                                        ld_out, c0, c1, p_isa);
       }
     } else if (v.down_dtype == FLYX_DT_GGML_Q8_0 || v.down_dtype == FLYX_DT_GGML_NVFP4) {
       const ColdQ8* q8_in[kHybridMaxRows]{};
@@ -952,11 +939,11 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   for (int j = 0; j < jobs; ++j) {
     const HybridJob& job = v.job[j];
     v.q4k_gu_panel[j] =
-        (dtype == FLYX_DT_GGML_Q4_K) ? find_q4k_panel_locked(job.payload, job.scales, half, K) : nullptr;
+        (dtype == FLYX_DT_GGML_Q4_K) ? find_q4k_panel_locked(job.payload, half, K) : nullptr;
     v.q4k_up_panel[j] =
-        (up_dtype == FLYX_DT_GGML_Q4_K) ? find_q4k_panel_locked(job.up_payload, job.up_scales, half, K) : nullptr;
+        (up_dtype == FLYX_DT_GGML_Q4_K) ? find_q4k_panel_locked(job.up_payload, half, K) : nullptr;
     v.q4k_down_panel[j] = (down_dtype == FLYX_DT_GGML_Q4_K)
-                              ? find_q4k_panel_locked(job.down_payload, job.down_scales, down_N, I)
+                              ? find_q4k_panel_locked(job.down_payload, down_N, I)
                               : nullptr;
   }
   v.box = b.box;

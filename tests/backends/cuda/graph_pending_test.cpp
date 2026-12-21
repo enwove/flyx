@@ -9,6 +9,9 @@
 //   shapes:   the ceiling grows with MTP steps, a drafter's own layers (the model's blocks no node runs), each drafting
 //             node's body and other node, and an adaptive plan's checkpoints.
 //   packed:   with the experts packed, the counted path alone (the first launch's count, plan_counted), as before.
+//   flipped:  a count made before a decode publish changed a gather flag (flyx_bmodel::gather_flips) keeps its bytes
+//             in the room until the plan's next count takes its place; a count made since stays.  A capture begun
+//             before the flip and counted after it (a prewarm's, beside the publish) is a count made before it.
 //   refusals: every sequence (capture-only too) is refused while the experts wait.
 #include <cstdio>
 #include <stdexcept>
@@ -57,6 +60,12 @@ bool counted(flyx_bmodel& m, const flyx_plan* p) {
   return it != m.round_graphs.end() && it->second.counted;
 }
 
+size_t count_of(flyx_bmodel& m, const flyx_plan* p) {
+  std::lock_guard<std::mutex> lock(m.graph_mu);
+  const auto it = m.round_graphs.find(p);
+  return it != m.round_graphs.end() && it->second.counted ? it->second.bytes : 0;
+}
+
 void pending_and_packed() {
   BackendOptions options;
   options.graphs = true;
@@ -80,17 +89,55 @@ void pending_and_packed() {
   flyx_plan other{};
   make_round(other, &m, 3);
   plan_lowered(&m, &other);
-  plan_counted(&m, &other, size_t(1) << 20);
+  plan_counted(&m, &other, size_t(1) << 20, m.gather_flips.load());
   require(graph_keep(s, true) == keep + (size_t(1) << 20) + heads, "pending: a counted plan at its count");
 
   // The experts packed (materialize_from_disk frees the skeleton), the plan counted by its first launch: the count alone.
   m.skeleton.reset();
-  plan_counted(&m, &round, size_t(3) << 20);
+  plan_counted(&m, &round, size_t(3) << 20, m.gather_flips.load());
   require(counted(m, &round), "packed: the first launch counts the plan");
   require(graph_keep(s, true) == (size_t(3) << 20) + (size_t(1) << 20) + 2 * heads,
           "packed: both plans at their counts, no ceiling");
   forget_graphs(&m, &round);
   forget_graphs(&m, &other);
+}
+
+void flipped() {
+  BackendOptions options;
+  options.graphs = true;
+  flyx_bmodel m(options);
+  m.graph_prices = graph_prices(120);
+  flyx_plan round{}, late{};
+  make_round(round, &m, 10);
+  make_round(late, &m, 3);
+  plan_lowered(&m, &round);
+  flyx_seq s;
+  make_dry(s, &m);
+  const size_t heads = kGraphHeadNodes * m.graph_prices.kernel;
+  const size_t first = size_t(1) << 20, next = size_t(2) << 20;
+  const uint64_t before = m.gather_flips.load();  // what a capture begun now reads
+  plan_counted(&m, &round, first, before);
+  plan_counted(&m, &round, next, before);
+  require(count_of(m, &round) == first, "flipped: a count of the gather flags as they are stays");
+  m.gather_flips.fetch_add(1);  // a decode publish changed a gather flag (update_paged_gather_flags)
+  const uint64_t since = m.gather_flips.load();
+  require(count_of(m, &round) == first && graph_keep(s, false) == first + heads,
+          "flipped: a count behind keeps its bytes in the room");
+  plan_counted(&m, &round, next, since);
+  require(count_of(m, &round) == next && graph_keep(s, false) == next + heads,
+          "flipped: the plan's next count takes its place");
+  plan_counted(&m, &round, size_t(3) << 20, since);
+  require(count_of(m, &round) == next, "flipped: a count made since the flip stays");
+  // A capture the publish changed a flag beside: begun before the flip, counted after it.
+  plan_counted(&m, &round, first, before);
+  require(count_of(m, &round) == next, "flipped: a capture begun before the flip takes no later count's place");
+  plan_lowered(&m, &late);
+  plan_counted(&m, &late, first, before);
+  require(count_of(m, &late) == first, "flipped: a plan with no count takes a capture begun before the flip");
+  plan_counted(&m, &late, next, since);
+  require(count_of(m, &late) == next, "flipped: where it is the plan's only count, the next capture's replaces it");
+  forget_graphs(&m, &round);
+  forget_graphs(&m, &late);
 }
 
 void ceiling_shapes() {
@@ -167,6 +214,7 @@ void refusals() {
 int main() {
   try {
     pending_and_packed();
+    flipped();
     ceiling_shapes();
     refusals();
   } catch (const std::exception& e) {

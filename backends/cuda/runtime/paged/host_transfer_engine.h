@@ -123,7 +123,6 @@ class HostTransferEngine {
   HostTransferEngine& operator=(const HostTransferEngine&) = delete;
   ~HostTransferEngine();
 
-  void set_pinned_bytes_callback(BytesCallback cb) { on_pinned_bytes_ = std::move(cb); }
   bool write_combined_enabled() const noexcept { return use_write_combined_; }
 
   // --- Transient pinned budget (staging lease, H2D ring, D2H ring, write-back bounces) ---

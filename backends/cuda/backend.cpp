@@ -260,18 +260,12 @@ int fail_device_lost() {
 int fail_exception(const std::exception& e, const std::string& what) {
   if (device_lost()) return fail_device_lost();
   std::string device;
-  const bool bad_mapping = dynamic_cast<const InvalidDeviceMapping*>(&e) != nullptr;
-  if (bad_mapping || context_failed(&device)) {
+  if (context_failed(&device)) {
     {
       std::lock_guard<std::mutex> lock(g_device_lost_mu);
-      if (g_device_lost_why.empty()) {
-        if (bad_mapping)
-          g_device_lost_why = "the GPU's CUDA address space could not be restored (" + what + e.what() +
-                              "); restart flyx";
-        else
-          g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
-                              "); every later call on the GPU fails the same way: restart flyx";
-      }
+      if (g_device_lost_why.empty())
+        g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
+                            "); every later call on the GPU fails the same way: restart flyx";
     }
     g_device_lost.store(true, std::memory_order_release);
     return fail_device_lost();
@@ -980,6 +974,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
       kernel_flag_opt("moe_w4a4_fast", &KernelOptions::moe_w4a4_fast),
       kernel_flag_opt("moe_group_wide", &KernelOptions::moe_group_wide),
+      kernel_flag_opt("norm_a4", &KernelOptions::norm_a4),
       kernel_flag_opt("prefill_proj_fuse", &KernelOptions::prefill_proj_fuse),
       kernel_flag_opt("attn_rb_stage", &KernelOptions::attn_rb_stage),
       kernel_flag_opt("attn_kv_prefetch", &KernelOptions::attn_kv_prefetch),
@@ -1198,25 +1193,33 @@ bool parse_options(const char* text, BackendOptions* o, std::string* err) {
 }
 
 // Whether the model's NVFP4 weights take NVFP4 inputs in passes of more than 16 rows (FLYX_ACT_NVFP4_BF16: the W4A4
-// kernels): all of them or none, on a device that has those kernels, every K a multiple of 128 (their tile).
-// A contract this backend cannot compute fails here rather than turning into another one.
+// kernels), on a device that has those kernels.  The prefill GEMMs pick them by K (gemm_prefill.cu w4a4: K a multiple
+// of 128, their tile), so where any 2D NVFP4 weight takes them every one of such a K does, and the others (another K,
+// which those kernels do not take) take bf16 ones; 3D expert stacks take what their kernels give them (FLYX_ACT_FORMAT,
+// option moe_nvfp4).  A contract this backend cannot compute fails here rather than turning into another one.
 bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err) {
-  int with = 0, without = 0;
+  constexpr int64_t kTile = 128;
+  int with = 0;
+  const flyx_tensor_view* bf16_in_tile = nullptr;  // a 2D NVFP4 weight of such a K without NVFP4 inputs
   for (int i = 0; i < desc.n_weights; ++i) {
     const flyx_weight& w = desc.weights[i];
     if (!w.t || (w.t->dtype != FLYX_DT_NVFP4 && w.t->dtype != FLYX_DT_GGML_NVFP4)) continue;
     if (w.activations != FLYX_ACT_NVFP4_BF16) {
-      if (w.t->ndim == 2) ++without;  // 3D MoE experts always use bf16 activations (FLYX_ACT_FORMAT)
+      if (w.t->ndim == 2 && w.t->shape[1] % kTile == 0 && !bf16_in_tile) bf16_in_tile = w.t;
       continue;
     }
     ++with;
-    if (w.t->ndim != 2 || w.t->shape[1] % 128)
-      return *err = std::string(w.t->name) + ": NVFP4 inputs need K a multiple of 128 (use --activations exact)", false;
+    if (w.t->ndim != 2 || w.t->shape[1] % kTile)
+      return *err = std::string(w.t->name) + ": NVFP4 inputs need K a multiple of 128 (asked for with --activations "
+                    "nvfp4; left unset, such matrices take bf16 inputs)", false;
   }
-  if (with && without) return *err = "NVFP4 weights that round their inputs apart: one model, one way", false;
+  if (with && bf16_in_tile)
+    return *err = std::string(bf16_in_tile->name) + ": bf16 inputs beside NVFP4 weights of NVFP4 inputs, at a K the "
+                  "W4A4 kernels take (they pick by K: one K, one way)", false;
   if (with && !gemm_w4a4_supported())
-    return *err = "the model's NVFP4 weights take NVFP4 inputs, which this device or build cannot compute (use "
-                  "--activations exact)", false;
+    return *err = "the model's NVFP4 weights take NVFP4 inputs, which this device or build cannot compute (they need "
+                  "the FP4 tensor cores of sm_120a: RTX 50 series, RTX PRO Blackwell; leave --activations unset for bf16 "
+                  "inputs here, or use --activations bf16)", false;
   *on = with > 0;
   return true;
 }
@@ -1612,7 +1615,13 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     m->ple_auto = !opts || opts->ple_placement == FLYX_PLE_AUTO;
     m->ple_hot_bytes = ple_hot_bytes;
     m->verbose = opts ? opts->verbose : 0;
-    m->kv_fp8 = opts && opts->kv_fp8;
+    static_assert(int32_t(flyx::kv_storage::KvFormat::binary16) == 0 &&
+                  int32_t(flyx::kv_storage::KvFormat::fp8) == 1 &&
+                  int32_t(flyx::kv_storage::KvFormat::nvfp4) == 2);
+    const int32_t kv_fmt = opts ? opts->kv_format : 0;
+    if (kv_fmt < 0 || kv_fmt > int32_t(flyx::kv_storage::KvFormat::nvfp4))
+      return fail("cuda: unknown kv_format " + std::to_string(kv_fmt));
+    m->kv_format = static_cast<flyx::kv_storage::KvFormat>(kv_fmt);
     m->max_ctx = opts ? opts->max_ctx : 0;
     m->graph_prices = graph_prices(dev_cc);
     if (const char* late = module_loading_warning()) {
@@ -1988,9 +1997,11 @@ static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
   if (!layout) return fail("reserve_resources: null layout");
   if (device_lost()) return fail_device_lost();
   if (!vmm_supported()) return fail("reserve_resources: CUDA VMM is not supported on this device");
+  // Both locks are held through the handler: launch, prefill, rewind and checkpoint read the plan it clears under
+  // residency_mu shared, and every other user of the direct K/V holds it gives back takes prefill_mu.
+  std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
   try {
-    std::unique_lock<std::shared_mutex> residency(m->residency_mu);
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
     paged::ensure_runtime(m);
     if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != 3u) {
       drain_model_weight_streams(m);
@@ -2024,9 +2035,10 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
   if (!layout) return fail("place_weights: null layout");
   if (device_lost()) return fail_device_lost();
   if (!vmm_supported()) return fail("place_weights: CUDA VMM is not supported on this device");
+  // Both locks are held through the handler, as in reserve_resources.
+  std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
   try {
-    std::unique_lock<std::shared_mutex> residency(m->residency_mu);
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
     // ABI 114: core's reader for deferred expert packing, scoped strictly to this call.
     struct PackReads {
       flyx_bmodel* m;
@@ -2076,9 +2088,11 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
   if (!plan) return fail(std::string(op) + ": null pass plan");
   if (device_lost()) return fail_device_lost();
   if (!vmm_supported()) return fail(std::string(op) + ": CUDA VMM is not supported on this device");
+  // Both locks are held through the handler, as in reserve_resources: it clears the plan or, with paged weights,
+  // reclaims pinned memory, trims the device pool and reports the objects' live host tiers.
+  std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
   try {
-    std::unique_lock<std::shared_mutex> residency(m->residency_mu);
-    std::lock_guard<std::mutex> lock(m->prefill_mu);
     paged::ensure_runtime(m);
     const auto pub_t0 = std::chrono::steady_clock::now();
     // Drain only the streams on this model that can access migrating weight objects, and only when the resident

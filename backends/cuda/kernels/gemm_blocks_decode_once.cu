@@ -77,8 +77,7 @@ __global__ void __launch_bounds__(256, 2)
     const bool in = blk < total_blocks;
     const size_t at = in ? blk : size_t(0);
     const typename F::Raw raw = block_load<F>(W, D, at, t);
-    const uint32_t ds =
-        F::kScales > 1 ? *reinterpret_cast<const uint32_t*>(D + at * F::kScales) : uint32_t(D[at]);
+    const uint32_t ds = block_scales_word<F>(W, D, at);
     const typename F::Lane ln = F::share(raw, t, lane);
     const float d0 = scale_bits<F>(ds & 0xFFFFu);
     const float d1 = F::kScales > 1 ? scale_bits<F>(ds >> 16) : 0.f;

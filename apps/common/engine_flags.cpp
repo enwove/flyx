@@ -79,8 +79,9 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     eo->prefill_chunk = whole_flag("--prefill-chunk", value(), 1, INT_MAX);
   } else if (a == "--kv") {
     const std::string v = value();
-    if (v != "fp8" && v != "16") std::fprintf(stderr, "error: --kv fp8 or --kv 16\n"), std::exit(2);
-    eo->kv = v == "fp8" ? FLYX_KV_FP8 : FLYX_KV_16;
+    if (v != "fp8" && v != "nvfp4" && v != "16")
+      std::fprintf(stderr, "error: --kv fp8, nvfp4 or 16\n"), std::exit(2);
+    eo->kv = v == "fp8" ? FLYX_KV_FP8 : v == "nvfp4" ? FLYX_KV_NVFP4 : FLYX_KV_16;
   } else if (a == "--kv-gpu") {
     eo->kv_gpu = whole_flag("--kv-gpu", value(), 0, INT_MAX);
   } else if (a == "--kv-copy-gpu") {
@@ -204,9 +205,11 @@ std::string engine_flags_help() {
          "                       an explicit length must fit without shrinking\n"
          "  --prefill-chunk N    request a prefill width in rows, adjusted for backend alignment\n"
          "                       by default the planner chooses a split for each prompt\n"
-         "  --kv fp8|16          the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
-         "                       attention reads; default on every architecture whose kernels support FP8 K/V) or\n"
-         "                       16 (binary16, llama.cpp's; default on Gemma 4, which has no head-dim-512 FP8\n"
+         "  --kv fp8|nvfp4|16    the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
+         "                       attention reads; default on most architectures whose kernels support FP8 K/V),\n"
+         "                       nvfp4 (4-bit K/V, about 0.58x FP8's bytes; default on Muse Glimmer 1.5 global\n"
+         "                       layers; opt-in on other standard-attention models; works with Strata) or 16\n"
+         "                       (binary16, llama.cpp's; default on Gemma 4, which has no head-dim-512 scaled\n"
          "                       kernels yet)\n"
          "  --kv-ram GB|auto     host memory for the K/V a context's GPU part does not hold: the GPU reads it over\n"
          "                       the bus, the same bits, slower past that part (default auto: what the machine can\n"
@@ -241,10 +244,14 @@ std::string engine_flags_help() {
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"
          "  --no-spec            plain decoding, ignore the drafter\n"
          "  --no-lookup          no rounds drafted from the text itself where it repeats\n"
-         "  --draft-trees        the drafter also drafts trees (DFlash2, DSpark: its candidates, best first; EAGLE-4:\n"
-         "                       a beam a step), chosen per round by cost and acceptance like its chains (also\n"
-         "                       FLYX_DRAFT_TREES=1); on by default with a DSpark drafter on a Qwen3 or Llama target\n"
-         "                       and with an EAGLE-4 drafter (under --kv-method auto where the context reads exactly)\n"
+         "  --draft-trees        the drafter also drafts trees (DFlash2, DSpark: its candidates, best first by\n"
+         "                       their calibrated probabilities; EAGLE-4: a beam a step), chosen per round by cost and\n"
+         "                       acceptance like its chains (also FLYX_DRAFT_TREES=1); with --width N, its tree of N\n"
+         "                       drafts in place of its chain; on by default (without --width) with a DFlash2,\n"
+         "                       DSpark or EAGLE-4 drafter on an attention-only target (Qwen3, Llama, Muse\n"
+         "                       Glimmer), and with EAGLE-4 beside a gated delta net (Qwen3.5) too, where the GPU\n"
+         "                       holds every weight beside them (else chains); never on a target whose layers\n"
+         "                       read a round's rows in order (Inkling-2)\n"
          "  --no-draft-trees     chains only (also FLYX_DRAFT_TREES=0)\n"
          "  --drafter D          mtp | dflash2 | dflash | dspark | dspine | eagle4 | all | none; with several, the\n"
          "                       drafter is chosen every round (default: every drafter given in a file of its own,\n"
@@ -276,7 +283,8 @@ std::string engine_flags_help() {
          "  --vision-quant Q     q8 | exact | nvfp4 (default q8: Q8_0 linear weights, ~46% smaller; exact keeps\n"
          "                       file precision; nvfp4 ~70% smaller)\n"
          "  --vision-max-tokens N cap merged visual tokens per image (default: auto by context and detail)\n"
-         "  --width N            fix the model drafter's width at N, up to its maximum (default: chosen per round)\n"
+         "  --width N            fix the model drafter's width at N, up to its maximum (default: chosen per round;\n"
+         "                       with --draft-trees, a tree of N drafts, at most 15)\n"
          "                       prompt lookup can still verify 15 drafts from earlier text (disable with --no-lookup)\n"
          "  --cycle I,J,...      measurements: launch these rounds in turn (indices into the rounds -v lists),\n"
          "                       no lookup round, instead of choosing\n"

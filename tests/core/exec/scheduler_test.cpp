@@ -796,6 +796,16 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
 }
 
 void check_mixed_capacity(const char* model, EngineOptions eo) {
+  // The host beside the synthetic 5090, as the device is: 128 GiB, 96 GiB of it free, which holds the 48 GB of host
+  // K/V (kv_ram) this test and the checks after it give the sessions.  A load's plan is checked against the sessions'
+  // host bytes taken off the RAM free (compute_prefill_budgets): read from the machine running the test, a 16 or 32 GB
+  // host refused the load ("private host RAM budget 1 byte") and the RAM others held there moved the placement.
+  const os::ScopedHostMemoryForTest host_memory([] {
+    os::HostMemory m;
+    m.total = m.host_total = 128ull << 30;
+    m.available = m.host_available = 96ull << 30;
+    return m;
+  });
   std::unique_ptr<os::DynLib> lib;
   flyx_device_info device{};
   std::string err;
