@@ -4,7 +4,7 @@
 # A GGUF's decoding in every engine at hand, in one sitting: untraced speed (llama-bench pp512 / tg128,
 # flyx bench), a kernel trace of each decode (bench/trace/kernel_trace.cpp), and SGLang's GGUF mat-vec over
 # the model's matrices (sgl_gguf_matrices.py), traced the same way; then the matrices matched across them
-# (bench/trace/per_matrix.py). was made so.
+# (bench/trace/per_matrix.py).
 #
 #   OUT=~/trace27 bash bench/external/trace_27b_baselines.sh MODEL.gguf
 #
