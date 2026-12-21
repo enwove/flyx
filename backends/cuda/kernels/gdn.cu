@@ -397,7 +397,74 @@ __global__ void k_ssm_gates(GdnBufs bufs, int bufs_sel, const TIn* b, int ld_b, 
   float* B = slot_base(bufs, P, bufs_sel);
   const float dt = softplus(in_value(b + size_t(r) * ld_b + h) + dt_bias[h]);
   B[bufs.o_beta() + at] = dt;
-  B[bufs.o_g() + at] = -__expf(A_log[h]) * dt;
+  B[bufs.o_g() + at] = __fmul_rn(-__expf(A_log[h]), dt);
+}
+
+// Fused Mamba-2 prefill causal conv (+ conv_b + SiLU) + gates (dt = softplus(b + dt_bias), g = -exp(A_log) * dt)
+// in one pass (slot_stride == 0): 0-ULP bit-identical to k_gdn_conv<CK, TIn, true> + k_ssm_gates<TIn>.
+// grid (ceil(C / 256) + 1, ceil(rows / r_step)), block 256: blocks < ceil(C / 256) run 256 conv channels over rows
+// [r0, r0 + n) (advancing window from blockIdx.y == 0 and writing optional snapshot at snap_row); the last block
+// computes (dt, g) over rows [r0, r0 + n) x [0, nv).
+template <int CK, class TIn = float>
+__global__ void __launch_bounds__(256)
+    k_ssm_conv_gates(const TIn* __restrict__ mixed, int ld_mixed, const TIn* __restrict__ b, int ld_b,
+                     const float* __restrict__ conv_w, float* __restrict__ win, size_t win_stride, int win_sel,
+                     int win_out_sel, GdnBufs bufs, int bufs_sel, const float* __restrict__ A_log,
+                     const float* __restrict__ dt_bias, const DevParams* P, int rows, int r_step, int snap_sel,
+                     int snap_row) {
+  pdl_trigger();
+  constexpr int kPipe = 4;
+  const GdnDims d = bufs.d;
+  const int C = d.C(), ck = CK > 0 ? CK : d.ck;
+  const int c_blocks = (C + 255) / 256;
+  const int bx = int(blockIdx.x), i = int(threadIdx.x);
+  const int r0 = int(blockIdx.y) * r_step, n = min(r_step, rows - r0);
+  float* __restrict__ B = slot_base(bufs, P, bufs_sel);
+  if (bx == c_blocks) {
+    for (int e = i; e < n * d.nv; e += 256) {
+      const int r = r0 + e / d.nv, h = e % d.nv;
+      const float dt = softplus(in_value(b + size_t(r) * ld_b + h) + dt_bias[h]);
+      B[bufs.o_beta() + size_t(r) * d.nv + h] = dt;
+      B[bufs.o_g() + size_t(r) * d.nv + h] = __fmul_rn(-__expf(A_log[h]), dt);
+    }
+    return;
+  }
+  const int c = bx * 256 + i;
+  if (c >= C) return;
+  const float* w = win + size_t(slot_of(P, win_sel)) * win_stride;
+  float* w_out = win_out_sel >= 0 && blockIdx.y == 0 ? win + size_t(slot_of(P, win_out_sel)) * win_stride : nullptr;
+  const int snap_local = (snap_sel >= 0 && int(blockIdx.y) == max(snap_row - 1, 0) / r_step) ? (snap_row - r0) : -1;
+  float* ws = snap_local >= 0 ? win + size_t(slot_of(P, snap_sel)) * win_stride : nullptr;
+
+  GdnConvStream<CK> st;
+  gdn_conv_start(st, mixed, ld_mixed, conv_w, w, C, ck, c, r0);
+  if (snap_local == 0) st.store_window(ws, C, ck, c);
+
+  const GdnConvOut dst = gdn_conv_out<true>(bufs, B, c);
+  float* out_dst = dst.at;
+  const size_t out_stride = dst.stride;
+  const float bias = bufs.conv_b ? bufs.conv_b[c] : 0.f;
+  float xv[kPipe];
+#pragma unroll
+  for (int k = 0; k < kPipe; ++k)
+    if (k < n) xv[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + c);
+  for (int rb = 0; rb < n; rb += kPipe) {
+    float nx[kPipe];
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k)
+      if (rb + kPipe + k < n) nx[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + c);
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) {
+      const int r = rb + k;
+      if (r < n) {
+        out_dst[size_t(r0 + r) * out_stride] = st.template step<false, true>(xv[k], ck, bias);
+        if (r + 1 == snap_local) st.store_window(ws, C, ck, c);
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) xv[k] = nx[k];
+  }
+  if (w_out) gdn_conv_advance(st, w_out, mixed, ld_mixed, C, ck, c, rows, r_step);
 }
 
 // k_gdn_conv then k_gdn_prep in one kernel, for a prefill pass (slot_stride 0, dk <= 128): q and k stay in registers
@@ -2096,7 +2163,27 @@ bool launch_gdn_conv_prep(const TIn* mixed, int ld_mixed, const TIn* b, const TI
                           const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
                           int snap_sel, int snap_row, int r_step) {
   const GdnDims& d = bufs.d;
-  if (bufs.slot_stride != 0 || d.ssm || d.dk < 1 || d.dk > 128 || d.ck < 1 || d.ck > 8) return false;
+  if (d.ssm) {
+    if constexpr (OUT16 || V16) return false;
+    else {
+      if (bufs.slot_stride != 0 || d.ck < 1 || d.ck > 8) return false;
+      if (rows <= 0) return true;
+      if (r_step <= 0) r_step = gdn_conv_prep_rows(rows);
+      r_step = std::max(r_step, 8);  // >= ck - 1: only the first block reads the window
+      if (snap_row < 0 || snap_row > rows) snap_sel = -1;
+      const dim3 grid(ceil_div(d.C(), 256) + 1, ceil_div(rows, r_step));
+      if (d.ck == 4)
+        k_ssm_conv_gates<4, TIn><<<grid, 256, 0, st>>>(mixed, ld_mixed, b, ld_ba, conv_w, win, win_stride, win_sel,
+                                                       win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, r_step,
+                                                       snap_sel, snap_row);
+      else
+        k_ssm_conv_gates<0, TIn><<<grid, 256, 0, st>>>(mixed, ld_mixed, b, ld_ba, conv_w, win, win_stride, win_sel,
+                                                       win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, r_step,
+                                                       snap_sel, snap_row);
+      return true;
+    }
+  }
+  if (bufs.slot_stride != 0 || d.dk < 1 || d.dk > 128 || d.ck < 1 || d.ck > 8) return false;
   if (rows <= 0) return true;
   if (r_step <= 0) r_step = gdn_conv_prep_rows(rows);
   r_step = std::max(r_step, 8);  // >= ck - 1: only the first block reads the window

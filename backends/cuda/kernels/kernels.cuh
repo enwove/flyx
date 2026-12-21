@@ -2059,8 +2059,10 @@ void shared_expert_add(float* x, const float* input, const float* router, const 
 // ---- gated delta net ------------------------------------------------------------
 // Mamba-2's mixer (flyx_gdn_rule FLYX_GDN_RULE_SSM) runs on the same launchers, dims and buffers with ssm set: nk its
 // groups, nv its heads, dk its state size; the conv's channels v | k | q (x | B | C) with bufs.conv_b, gdn_prep the
-// gates alone (beta: dt; a unread), gdn_recur with its step and bufs.D, gdn_gated_norm the gate then the group norm
-// (w [nv dv]).  The one-kernel paths (gdn_conv_prep, gdn_chunk, gdn_round, the o16 norms) take none of it.
+// gates alone (beta: dt; a unread), gdn_conv_prep the fused conv+gates (k_ssm_conv_gates), gdn_chunk the TF32
+// tensor-core chunked SSD prefill (dk in {64, 128}, dv % 32 == 0), gdn_recur the scalar recurrence with bufs.D,
+// gdn_round the sm_90+ cluster-CS fused round (k_ssm_round), ssm_round_recur the universal sm_80+ fused conv+gates+
+// recur round, and gdn_gated_norm the gate then the group norm (w [nv dv]).  The bf16-only o16/all16 paths take none.
 struct GdnDims {
   int nk, nv, dk, dv, ck;   // heads, head dims, conv kernel
   int tiled = 0;            // how value heads map to key heads (flyx_gdn_head_order)

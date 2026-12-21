@@ -611,6 +611,22 @@ __device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, const uint3
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+// Round float32 to TF32 (10-bit mantissa, 8-bit exponent; round to nearest ties away, sm_80+).
+__device__ __forceinline__ uint32_t float_to_tf32(float x) {
+  uint32_t r;
+  asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+  return r;
+}
+
+// D (+)= A B on mma.m16n8k8: TF32 inputs, fp32 accumulators (sm_80+).
+__device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+      "{%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
 // D (+)= A B on mma.m16n8k32: e4m3 inputs, fp32 accumulators (FP8 tensor cores: sm_89 and later; callers check
 // KernelOptions::fp8_mma, which leaves out sm_89, whose sums miss the op tests' tolerance).
 __device__ __forceinline__ void mma_e4m3(float* c, const uint32_t* a, const uint32_t* b) {
