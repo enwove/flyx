@@ -11,6 +11,7 @@
 //    a next message and the same prompt again go on from it.
 // 7. What the template opens every conversation with is kept, and a new session starts from it.
 // 8. A client's cache mark inside a pass is kept on disk.
+// 9. A conversation given up takes no room of the snapshot the incoming prompt starts from.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include "core/exec/generation.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/session/prefix_cache.h"
 #include "core/session/session.h"
 #include "core/session/store.h"
 #include "tests/common/check.h"
@@ -385,6 +387,34 @@ int main(int argc, char** argv) {
     store.clear();
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+  }
+
+  // A conversation that leaves takes no room of the snapshot the incoming prompt starts from.
+  {
+    const std::vector<int32_t> p = prompt_of(320, 0, 11, vocab), q = prompt_of(320, 0, 12, vocab);
+    SnapshotStore store(64ull << 20, 4096);
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    run(t, p, 8, {});
+    std::string why;
+    check(t.save_to(store, &why) == 320 && store.size() == 1, "a parked conversation: " + why);
+    store.set_budget(store.reserved());
+    for (const bool released : {false, true}) {
+      PrefixCache pool(&engine, 2, &store);
+      PrefixCache::Choice stays, leaves, none;
+      const auto& plan = engine.full_session();
+      Session* const keep = pool.acquire(plan, {}, {}, &stays, &err);
+      Session* const rest = pool.acquire(plan, {}, {}, &leaves, &err);
+      check(keep && rest && keep != rest, "two conversations: " + err);
+      if (!keep || !rest) break;
+      run(*rest, q, 8, {});
+      const auto* const restore = pool.stored(p, {});
+      check(restore && restore->prefix.size() == 320, "the snapshot a prompt starts from");
+      if (released) pool.release_idle_prefix(keep, restore);
+      else pool.make_way(1, keep, plan.layout.max_ctx, &none, restore);
+      check(pool.size() == 1 && store.find(p, 320, 0) == restore && !store.find(q, 320, 0),
+            released ? "one released for shared pages leaves it there" : "one that makes way leaves it there");
+    }
   }
 
   g.lag = 0;

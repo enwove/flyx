@@ -288,15 +288,24 @@ void PrefixCache::save_if_resident(Session& s, const SnapshotStore::Entry* resto
   s.save_to(*store_, &why, restore);
 }
 
-bool PrefixCache::release_idle_prefix(const Session* keep) {
+const SnapshotStore::Entry* PrefixCache::stored(const std::vector<int32_t>& prompt,
+                                                const std::vector<interfaces::MediaSpan>& media) const {
+  if (!store_ || prompt.empty()) return nullptr;
+  if (e_->api()->replay_head)
+    if (const auto* end = store_->find(prompt, prompt.size(), prompt.size() - 1, &media, /*require_head=*/true))
+      return end;
+  return store_->find(prompt, prompt.size() - 1, 0, &media);
+}
+
+bool PrefixCache::release_idle_prefix(const Session* keep, const SnapshotStore::Entry* restore) {
   const auto order = at_rest(keep);
   if (order.empty()) return false;
   const auto victim = std::find_if(slots_.begin(), slots_.end(),
                                    [&](const Slot& slot) { return slot.s.get() == order.front(); });
-  save_if_resident(*victim->s);
+  save_if_resident(*victim->s, restore);
   if (victim->id == reserved_) reserved_ = 0;
   slots_.erase(victim);
-  cache_room(0);
+  cache_room(0, 0, restore);
   return true;
 }
 
@@ -325,19 +334,20 @@ const Session* PrefixCache::taken_over(size_t n, const Session* keep, int capaci
   return place;
 }
 
-void PrefixCache::make_way(size_t n, const Session* keep, int capacity, Choice* choice) {
+void PrefixCache::make_way(size_t n, const Session* keep, int capacity, Choice* choice,
+                           const SnapshotStore::Entry* restore) {
   auto leaving = at_rest(keep);
   leaving.resize(std::min(n, leaving.size()));
   const Session* const place = taken_over(n, keep, capacity, *choice);
   if (place) choice->place = slot_of(place)->id;
   for (Session* s : leaving) {
     if (s == place) continue;
-    save_if_resident(*s);
+    save_if_resident(*s, restore);
     const auto slot = slot_of(s);
     if (slot->id == reserved_) reserved_ = 0;
     slots_.erase(slot);
   }
-  cache_room(0);
+  cache_room(0, 0, restore);
 }
 
 Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vector<int32_t>& prompt,
@@ -356,14 +366,8 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     restore_cached = nullptr;
   };
   auto restore = [&]() -> const SnapshotStore::Entry* {
-    if (!store_ || prompt.empty()) return nullptr;
-    if (!restore_valid) {
-      restore_cached = nullptr;
-      if (e_->api()->replay_head)
-        restore_cached = store_->find(prompt, prompt.size(), prompt.size() - 1, &media, /*require_head=*/true);
-      if (!restore_cached) restore_cached = store_->find(prompt, prompt.size() - 1, 0, &media);
-      restore_valid = true;
-    }
+    if (!restore_valid) restore_cached = stored(prompt, media);
+    restore_valid = true;
     return restore_cached;
   };
   auto park = [&](auto victim) {

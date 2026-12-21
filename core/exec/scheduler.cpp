@@ -824,8 +824,8 @@ void Scheduler::make_way(const GenerateRequest& gen, int end, const Session* his
   }
   const Session* const runs_in = history ? history : prefix_cache_->reserved();
   const int rounds = std::min(end - int(gen.prompt.size()), plan::DecodeLayoutAmortization{}.idle_state_rounds);
-  const SnapshotStore::Entry* const kept = store_.find(gen.prompt, gen.prompt.size() - 1, 0, &gen.media_spans);
-  const int stored = kept ? int(kept->prefix.size()) : 0;
+  const SnapshotStore::Entry* const restore = prefix_cache_->stored(gen.prompt, gen.media_spans);
+  const int stored = restore ? int(restore->prefix.size()) : 0;
   std::vector<Engine::KvForecast> without(ids.size() + 1);
   const size_t n = conversations_to_park(round_trip_ms, [&](size_t gone) -> std::optional<double> {
     const SessionChange change{{ids.begin(), ids.begin() + gone}, prefix_cache_->makes_one(history, gone)};
@@ -836,7 +836,7 @@ void Scheduler::make_way(const GenerateRequest& gen, int end, const Session* his
   });
   if (!n) return;
   *growth = without[n];
-  prefix_cache_->make_way(n, history, plan.layout.max_ctx, choice);
+  prefix_cache_->make_way(n, history, plan.layout.max_ctx, choice, restore);
 }
 
 Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out) {
@@ -897,7 +897,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     // A new conversation takes the session made ahead, whose pages are its own then.
     while (!engine_->fits_shared_kv(end, history ? history : prefix_cache_->reserved(), active, &r->growth, &plan,
                                     {{}, prefix_cache_->makes_one(history)})) {
-      if (prefix_cache_->release_idle_prefix(history)) continue;
+      if (prefix_cache_->release_idle_prefix(history, prefix_cache_->stored(gen.prompt, gen.media_spans))) continue;
       // Admission holds no pages. Existing requests can finish and wake the queue; admit()
       // refuses immediately when nobody can free space.
       job->pending_ = std::make_unique<Job::Pending>(Job::Pending{std::move(r->prepared), plan});
