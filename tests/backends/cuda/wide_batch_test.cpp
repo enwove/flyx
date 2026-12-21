@@ -442,6 +442,30 @@ void model_rounds(const std::string& dir, const ModelCase& c) {
                c.what + ": seventeen plain sequences");
 }
 
+// The backend's own choice of wide rows (no wide option), on an NVFP4 model: its sequences' own rounds are wide where
+// the device has the room for them (settle_rows), and its rounds of several sequences hold FLYX_MAX_ROWS rows in all
+// either way (batch_row_limit).  A batch of fewer rows runs them together; a batch of more runs one sequence after
+// the other, each what it is alone.
+void default_rounds(const std::string& dir) {
+  const ModelCase c{.what = "the backend's own choice of wide rows (the tiny Qwen3.5's NVFP4 copy, no wide option)",
+                    .file = "tiny_nvfp4.flyx",
+                    .options = "",
+                    .batch_rows = FLYX_MAX_ROWS};
+  auto e = load(dir, c);
+  const int says = e->api()->batch_rows(e->bmodel());
+  check(says == c.batch_rows && e->batch_rows() == c.batch_rows,
+        c.what + ": the backend says its rounds of several sequences hold " + std::to_string(says) +
+            " rows in all, and the engine plans them of " + std::to_string(e->batch_rows()) +
+            " (a sequence's own round holds " + std::to_string(e->bmodel()->wide_rows) + " rows)");
+  const std::vector<int32_t> p1 = seeded_prompt(20, 10, 7), p2 = seeded_prompt(16, 30, 11),
+                             p3 = seeded_prompt(9, 50, 13);
+  const flyx_gen_params greedy = greedy_params(), seeded = seeded_params(7);
+  batch_rounds(e.get(), {{p1, 7, true, greedy}, {p2, 3, true, seeded}, {p3, 0, false, greedy}}, Rounds{},
+               c.what + ": lookup rounds of 7 and 3 beside a plain one (13 rows)");
+  batch_rounds(e.get(), {{p1, 15, true, greedy}, {p2, 7, true, seeded}, {p3, 0, false, greedy}}, Rounds{4, 0, false},
+               c.what + ": lookup rounds of 15 and 7 beside a plain one (25 rows), one after the other");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -510,6 +534,11 @@ int main(int argc, char** argv) {
     } catch (const std::exception& ex) {
       check(false, c.what + ": " + ex.what());
     }
+  }
+  try {
+    default_rounds(dir);
+  } catch (const std::exception& ex) {
+    check(false, std::string("the backend's own choice of wide rows: ") + ex.what());
   }
   return flyx::test::finish("wide_batch_test");
 }
