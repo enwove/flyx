@@ -1761,8 +1761,9 @@ void check_batch_width(const char* model, EngineOptions eo, SchedulerOptions so)
   if (rows < FLYX_MAX_ROWS / 2) return check(false, "the drafter's widest round: " + std::to_string(rows) + " rows");
   const int sessions = FLYX_MAX_WIDE_ROWS / rows + 1;
   so.max_sessions = sessions;
-  // Five rounds each at least: every session is in its rounds long before the first one's reply ends.
-  const int kTokens = 4 * FLYX_MAX_ROWS + 8;
+  // Three rounds each at least, and many more where the drafter's drafts are mostly rejected, as the tiny model's are
+  // (the checks say the fewest of a session): every session is in its rounds long before the first one's reply ends.
+  const int kTokens = 2 * FLYX_MAX_ROWS + 8;
   std::vector<std::string> alone;
   {
     Scheduler sched(model, eo, so);
@@ -1785,6 +1786,8 @@ void check_batch_width(const char* model, EngineOptions eo, SchedulerOptions so)
     for (int i = 0; i < sessions; ++i) r.push_back(send_watched(sched, token_prompt(kWidthToken + i, kTokens)));
     for (auto& x : r) x->wait();
     const watch::Calls calls = watch::widest_calls();
+    int fewest = watch::seen(kWidthToken).launched;  // a session's rounds
+    for (int i = 1; i < sessions; ++i) fewest = std::min(fewest, watch::seen(kWidthToken + i).launched);
     watch::begin({});
     bool own = true;
     for (int i = 0; i < sessions; ++i) own = own && r[size_t(i)]->done && r[size_t(i)]->text == alone[size_t(i)];
@@ -1792,10 +1795,10 @@ void check_batch_width(const char* model, EngineOptions eo, SchedulerOptions so)
     check(sched.engine()->batch_rows() == width && calls.rows == held * rows && calls.seqs == held &&
               calls.refused == 0 && own,
           "a backend whose rounds of several sequences hold " + std::to_string(width) + " rows, " +
-              std::to_string(sessions) + " sessions' rounds of " + std::to_string(rows) + " rows: " +
-              std::to_string(calls.rows) + " rows and " + std::to_string(calls.seqs) +
-              " sessions in a call at most, " + std::to_string(calls.refused) + " calls refused; each reply " +
-              (own ? "" : "not ") + "its own alone");
+              std::to_string(sessions) + " sessions' rounds of " + std::to_string(rows) + " rows (" +
+              std::to_string(fewest) + " a session at least): " + std::to_string(calls.rows) + " rows and " +
+              std::to_string(calls.seqs) + " sessions in a call at most, " + std::to_string(calls.refused) +
+              " calls refused; each reply " + (own ? "" : "not ") + "its own alone");
   }
   watch::width = FLYX_MAX_ROWS;
 }
