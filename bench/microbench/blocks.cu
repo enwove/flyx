@@ -327,41 +327,59 @@ void bench_round(int argc, char** argv) {
   }
 }
 
-// gemm_q8_0_pass's tiles against the configuration the table's blocks_q8 rules give k_gemm_blocks_q8, by rows: the
-// median of 7 timings in turns, us a GEMM, and whether the two gave the same bits.
+// gemm_q8_0_pass (Q8_0, Q5_0, Q4_0, IQ4_NL) and gemm_blocks_decode_once (its types) against the configuration the
+// table's blocks_q8 rules give, by rows: the median of 7 timings in turns, us a GEMM, and whether they gave the same
+// bits.
 void bench_passtiles(int argc, char** argv) {
   const BlockType* t = block_type(arg_or(argc, argv, 2, ""));
-  if (!t || argc < 4 ||
-      (t->dtype != FLYX_DT_GGML_Q8_0 && t->dtype != FLYX_DT_GGML_Q5_0 && t->dtype != FLYX_DT_GGML_Q4_0 &&
-       t->dtype != FLYX_DT_GGML_IQ4_NL)) {
-    std::fprintf(stderr, "usage: cuda_bench passtiles Q8_0|Q5_0|Q4_0|IQ4_NL NxK...\n");
+  const bool q8_0_type = t && (t->dtype == FLYX_DT_GGML_Q8_0 || t->dtype == FLYX_DT_GGML_Q5_0 ||
+                               t->dtype == FLYX_DT_GGML_Q4_0 || t->dtype == FLYX_DT_GGML_IQ4_NL);
+  if (!t || argc < 4 || (!q8_0_type && !gemm_blocks_decode_once_supported(t->dtype, 256))) {
+    std::fprintf(stderr,
+                 "usage: cuda_bench passtiles Q8_0|Q5_0|Q4_0|IQ4_NL|(a type of gemm_blocks_decode_once) NxK...\n");
     std::exit(2);
   }
+  // The kernel's K: gemm_q8_0_pass's 64 or 128 values a step, decode-once's 256-value blocks.
+  const int k_unit = !q8_0_type                                                      ? 256
+                     : t->dtype == FLYX_DT_GGML_Q8_0 || t->dtype == FLYX_DT_GGML_Q4_0 ? 64
+                                                                                      : 128;
   header();
   const int max_rows = 8192;
   for (int a = 3; a < argc; ++a) {
     int N = 0, K = 0;
-    const int whole = t->dtype == FLYX_DT_GGML_Q8_0 || t->dtype == FLYX_DT_GGML_Q4_0 ? 64 : 128;  // the kernel's K
-    if (std::sscanf(argv[a], "%dx%d", &N, &K) != 2 || N < 1024 || K < 128 || K % whole) {
-      std::fprintf(stderr, "passtiles: %s is no NxK of 1,024 columns or more and K a multiple of %d\n", argv[a], whole);
+    if (std::sscanf(argv[a], "%dx%d", &N, &K) != 2 || N < 1024 || K < 128 || K % k_unit) {
+      std::fprintf(stderr, "passtiles: %s is no NxK of 1,024 columns or more and K a multiple of %d\n", argv[a],
+                   k_unit);
       std::exit(2);
     }
     Buffers mem;
-    const Scratch scratch = pass_scratch(mem, max_rows, K);
+    Scratch scratch = pass_scratch(mem, max_rows, K);
+    if (!q8_0_type) {  // gemm_blocks_decode_once's codes and scales
+      scratch.w_stage_q8_cap = gemm_blocks_decode_once_codes_bytes(t->dtype, N, K);
+      scratch.w_stage_scale_cap = gemm_blocks_decode_once_scales_bytes(t->dtype, N, K);
+      scratch.w_stage_q8 = mem.alloc<int8_t>(scratch.w_stage_q8_cap);
+      scratch.w_stage_scale = mem.alloc<float>(scratch.w_stage_scale_cap / sizeof(float));
+    }
     const Launch L{0, &scratch, &g_bench_opts};
+    KernelOptions rules_opts = g_bench_opts;
+    rules_opts.q8_tma = false;  // the configuration's own kernel: launch_q8 tries Q8_0's TMA kernels first otherwise
+    const Launch LR{0, &scratch, &rules_opts};
     float* x = mem.floats(size_t(max_rows) * K, 7u, -1.f, 2.f);
     float* y = mem.alloc<float>(size_t(max_rows) * N);
     std::vector<BlockMat> w = block_copies(mem, t->dtype, N, K);
     for (BlockMat& b : w) b.q8 = true;
-    for (int rows : {24, 32, 64, 96, 128, 192, 256, 384, 512, 588, 1024, 2048, 4096, 8192}) {
+    for (int rows : {32, 64, 96, 128, 192, 256, 384, 512, 588, 1024, 2048, 4096, 8192}) {
       blocks_stage(x, K, K, rows, L, true);
       const int cfg = gemm_blocks_q8_default(g_bench_opts.tuning, t->dtype, N, rows);
       size_t i = 0;
-      auto blocks = [&] { gemm_blocks_q8_cfg(cfg, w[i++ % w.size()], K, y, N, rows, false, L); };
-      auto tiles = [&] { gemm_q8_0_pass(w[i++ % w.size()], K, y, N, rows, false, L); };
-      std::vector<double> tb, tp;
-      for (int n = 0; n < 7; ++n) tb.push_back(time_ms(blocks, 10)), tp.push_back(time_ms(tiles, 10));
-      std::sort(tb.begin(), tb.end()), std::sort(tp.begin(), tp.end());
+      auto rules = [&] { gemm_blocks_q8_cfg(cfg, w[i++ % w.size()], K, y, N, rows, false, LR); };
+      auto other = [&] {
+        if (q8_0_type) gemm_q8_0_pass(w[i++ % w.size()], K, y, N, rows, false, L);
+        else gemm_blocks_decode_once(w[i++ % w.size()], K, y, N, rows, false, L);
+      };
+      std::vector<double> tr, to;
+      for (int n = 0; n < 7; ++n) tr.push_back(time_ms(rules, 10)), to.push_back(time_ms(other, 10));
+      std::sort(tr.begin(), tr.end()), std::sort(to.begin(), to.end());
       auto result = [&](auto&& gemm) {
         i = 0;
         gemm();
@@ -370,9 +388,11 @@ void bench_passtiles(int argc, char** argv) {
         CK(cudaMemcpy(out.data(), y, out.size(), cudaMemcpyDeviceToHost));
         return out;
       };
-      const bool same = result(blocks) == result(tiles);
-      std::printf("%-5s %6d x %5d r%-5d blocks_q8 %8.1f us, pass tiles %8.1f us (%+5.1f%%), %s bits\n", t->name, N, K,
-                  rows, tb[3] * 1e3, tp[3] * 1e3, 100 * (tp[3] / tb[3] - 1), same ? "the same" : "OTHER");
+      const bool same = result(rules) == result(other);
+      std::printf("%-7s %6d x %5d r%-5d blocks_q8 bn%-3d qk%-3d bm%-3d %8.1f us, %s %8.1f us (%+5.1f%%), %s bits\n",
+                  t->name, N, K, rows, kBlocksQ8Configs[cfg].bn, kBlocksQ8Configs[cfg].qk, kBlocksQ8Configs[cfg].bm,
+                  tr[3] * 1e3, q8_0_type ? "q8_0_pass" : "decode_once", to[3] * 1e3, 100 * (to[3] / tr[3] - 1),
+                  same ? "the same" : "OTHER");
     }
   }
 }
@@ -1170,7 +1190,8 @@ std::vector<Benchmark> block_benchmarks() {
        [](int c, char** v) { return bench_round(c, v), 0; }},
       {"pass", "TYPE LAYER|NxK ROWS", "one prefill pass's GEMM on one layer, for a profiler", kScratch,
        [](int c, char** v) { return bench_pass(c, v), 0; }},
-      {"passtiles", "TYPE NxK...", "a prompt pass on gemm_q8_0_pass's tiles against the blocks_q8 rules' configuration",
+      {"passtiles", "TYPE NxK...",
+       "a prompt pass on gemm_q8_0_pass or gemm_blocks_decode_once against the blocks_q8 rules' configuration",
        kScratch, [](int c, char** v) { return bench_passtiles(c, v), 0; }},
       {"passbands", "TYPE NxK...", "the orders of gemm_q8_0_pass's tiles on one layer: columns fastest, bands of rows",
        kOwnMemory, [](int c, char** v) { return bench_passbands(c, v), 0; }},
