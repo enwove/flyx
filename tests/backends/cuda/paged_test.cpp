@@ -8706,6 +8706,134 @@ void test_stage1_monotonic_dual_copy_and_single_copy_pool() {
   rt.clear();
 }
 
+// Two experts whose bytes a round exchanged on the device (ObjectTable::exchange_contents): keys, owners and host copies
+// follow the bytes, addresses stay, so a plan with the new names moves nothing and one with the old names (an older
+// layout) brings the named experts back.  Objects of different sorts or with bytes only the device holds are refused.
+void test_exchange_contents_between_decode_plans() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  constexpr int kExperts = 4;
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses);
+  const size_t g = rt.device_pool().granule();
+
+  ResourceManifest m;
+  auto add_obj = [&](const char* name, ObjectKind kind, int part) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {OwnerKind::layer, 3};
+    o.part = part;
+    o.expert_first = kind == ObjectKind::expert_group ? uint32_t(part) : 0u;
+    o.expert_count = kind == ObjectKind::expert_group ? 1u : 0u;
+    o.bytes = g;
+    o.key = default_object_key(kind, o.owner, part);
+    return m.add_object(o);
+  };
+  int ex[kExperts];
+  for (int e = 0; e < kExperts; ++e) ex[e] = add_obj(("e" + std::to_string(e)).c_str(), ObjectKind::expert_group, e);
+  const int dense = add_obj("dense", ObjectKind::dense_weights, 0);
+  m.visits = 1;
+  ResourceStep st;
+  st.kind = StepKind::layer;
+  st.name = "L3";
+  st.physical_layer = 3;
+  st.rows = 1;
+  for (const auto& o : m.objects) st.uses.push_back({o.id, 0, g, Access::read, 0, 0, 0, 0});
+  m.steps.push_back(st);
+
+  // Everything read in place first, for the host copies: each object's bytes its own pattern.
+  ManifestRequest req{};
+  req.phase = ManifestPhase::prefill;
+  req.rows = req.pass_rows = 1;
+  WalkPlan wp = floor_plan(m);
+  wp.keep.assign(m.objects.size(), Keep::host_read);
+  FlatResourcePlan load = flatten_resource_plan(m, walk(m, wp), req, 0, nullptr, &wp);
+  load.header.stream_arena_bytes = 8 * g;
+  place_flat(rt, load);
+  auto tid_of = [&](int id) { return rt.find_object_by_key(m.objects[size_t(id)].key); };
+  std::vector<uint8_t> want[kExperts + 1];
+  for (const auto& o : m.objects) {
+    const int t = tid_of(o.id);
+    rt.objects().ensure_host_backing_range(t, 0, g, HostTier::pinned);
+    want[o.id].resize(g);
+    for (size_t i = 0; i < g; ++i) want[o.id][i] = uint8_t(size_t(o.id) * 37 + i * 7 + (i >> 8) * 13);
+    std::memcpy(rt.objects().get(t).host_ptr(), want[o.id].data(), g);
+    rt.objects().add_host_valid_range(t, 0, g);
+  }
+  auto host_holds = [&](int tid, int id) {
+    return std::memcmp(rt.objects().get(tid).host_ptr(), want[id].data(), g) == 0;
+  };
+
+  // Decode plans with two experts and the dense weights resident at given places, every host copy kept.
+  req.phase = ManifestPhase::decode;
+  auto decode_plan = [&](int at0, int at1) {
+    WalkPlan d = floor_plan(m);
+    d.keep.assign(m.objects.size(), Keep::host_read);
+    for (int id : {ex[at0], ex[at1], dense}) d.keep[size_t(id)] = Keep::resident;
+    d.ownership.assign(m.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+    d.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+    FlatResourcePlan f = flatten_resource_plan(m, walk(m, d), req, 0, nullptr, &d);
+    for (auto& s : f.resident_slots) s.pool_offset = (s.object == ex[at0] ? 0 : s.object == ex[at1] ? 1 : 2) * g;
+    f.rebind_pointers();
+    return f;
+  };
+  auto device_holds = [&](int tid, int id) {
+    std::vector<uint8_t> b(g);
+    CK(cudaMemcpy(b.data(), rt.resident_device_ptr(tid), g, cudaMemcpyDeviceToHost));
+    return b == want[id];
+  };
+  // Publishes a plan and fills the residents the device does not hold yet from their host copies, as bind_paged_weights
+  // does: the bytes copied.
+  auto bind = [&](const FlatResourcePlan& f) {
+    publish_flat(rt, f);
+    size_t copied = rt.last_load_diag().stepc_bytes + rt.last_load_diag().reloc_bytes;
+    for (const auto& slot : f.resident_slots) {
+      const int t = tid_of(slot.object);
+      if (rt.is_pool_contents_valid(t, g)) continue;
+      load_resident(rt, t, static_cast<const uint8_t*>(rt.objects().get(t).host_ptr()), g, nullptr);
+      rt.lanes().sync(FenceStream::kH2DCritical);
+      rt.mark_pool_contents_valid(t, rt.objects().get(t).resident_pool_offset, g);
+      copied += g;
+    }
+    return copied;
+  };
+  const FlatResourcePlan plan01 = decode_plan(0, 1);
+  EXPECT(bind(plan01) == 3 * g);
+  const int t0 = tid_of(ex[0]), t2 = tid_of(ex[2]);
+  EXPECT(device_holds(t0, ex[0]) && device_holds(tid_of(ex[1]), ex[1]));
+
+  // A round copies expert 2 over expert 0.
+  const uint8_t* slot = rt.resident_device_ptr(t0);
+  CK(cudaMemcpy(const_cast<uint8_t*>(slot), rt.objects().get(t2).host_ptr(), g, cudaMemcpyHostToDevice));
+  const uint64_t changes = rt.objects().weight_changes();
+  rt.objects().exchange_contents(t0, t2);
+  EXPECT(rt.objects().weight_changes() > changes);  // (a publish that found the weights settled looks again)
+  EXPECT(tid_of(ex[2]) == t0 && tid_of(ex[0]) == t2);
+  EXPECT(rt.objects().find_by_owner(ObjectClass::expert_group, int(OwnerKind::layer), 3, 2) == t0);
+  EXPECT(rt.objects().find_by_owner(ObjectClass::expert_group, int(OwnerKind::layer), 3, 0) == t2);
+  EXPECT(rt.objects().get(t0).name == "e2" && rt.objects().get(t0).expert_first == 2u);
+  EXPECT(rt.resident_device_ptr(t0) == slot && rt.is_resident_object(t0) && !rt.is_resident_object(t2));
+  EXPECT(host_holds(t0, ex[2]) && host_holds(t2, ex[0]));
+
+  // The layout that names what the device holds: nothing moves.
+  EXPECT(bind(decode_plan(2, 1)) == 0);
+  EXPECT(tid_of(ex[2]) == t0 && device_holds(t0, ex[2]) && rt.resident_device_ptr(t0) == slot);
+
+  // The older one: expert 0 comes back, and every expert's bytes are its own again.
+  EXPECT(bind(plan01) == g);
+  EXPECT(device_holds(tid_of(ex[0]), ex[0]) && device_holds(tid_of(ex[1]), ex[1]));
+  for (int e = 0; e < kExperts; ++e) EXPECT(host_holds(tid_of(ex[e]), ex[e]));
+
+  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_contents(tid_of(ex[0]), tid_of(dense)); }));
+  rt.objects().mark_dirty_range(tid_of(ex[0]), 0, g);
+  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_contents(tid_of(ex[0]), tid_of(ex[3])); }));
+  rt.objects().mark_dirty(tid_of(ex[0]), false);
+  rt.objects().clear_host_valid_range(tid_of(ex[3]), 0, g);
+  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_contents(tid_of(ex[0]), tid_of(ex[3])); }));
+  EXPECT(host_holds(tid_of(ex[0]), ex[0]) && host_holds(tid_of(ex[3]), ex[3]));  // (a refusal changes nothing)
+  rt.clear();
+}
+
 void test_resident_slot_validation() {
   PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
   const size_t g = rt.device_pool().granule();
@@ -10810,6 +10938,7 @@ int main() {
       test_high_zone_decode_only_weight_survives_prefill_bind);
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
+  run("test_exchange_contents_between_decode_plans", test_exchange_contents_between_decode_plans);
   run("test_resident_slot_validation", test_resident_slot_validation);
   run("test_settled_weights_stay_as_the_whole_publish_leaves_them",
       test_settled_weights_stay_as_the_whole_publish_leaves_them);
