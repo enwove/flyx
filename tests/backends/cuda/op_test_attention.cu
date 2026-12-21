@@ -3160,4 +3160,313 @@ void test_attention_flash_tiles() {
   flash_tiles_case(256, 8, 2, 100, 300, true, 0, false, false, 0);
 }
 
+
+namespace {
+
+// A cache for the rows kernel's tests (k_attention_rows_mma): positions [0, total) of nkv heads, random, binary16 or
+// FP8 (e4m3 codes, a scale a position and head, as attn_prep writes them); K and V the values the kernels read.
+struct RowsCache {
+  int total, nkv, hd;
+  bool fp8;
+  Vec K, V;
+  std::vector<uint8_t> K8, V8;
+  std::vector<float> Ks, Vs;
+  RowsCache(int total_, int nkv_, int hd_, bool fp8_) : total(total_), nkv(nkv_), hd(hd_), fp8(fp8_) {
+    const size_t n = size_t(total) * nkv * hd;
+    if (!fp8) {
+      K = randv(n);
+      V = randv(n);
+      round_f16(K);
+      round_f16(V);
+      return;
+    }
+    K.resize(n);
+    V.resize(n);
+    K8.resize(n);
+    V8.resize(n);
+    Ks.resize(size_t(total) * nkv);
+    Vs.resize(Ks.size());
+    for (int pos = 0; pos < total; ++pos)
+      for (int j = 0; j < nkv; ++j)
+        for (int v = 0; v < 2; ++v) {
+          const Vec x = randv(hd);
+          double amax = 1e-30;
+          for (double y : x) amax = std::max(amax, std::fabs(y));
+          const float sc = float(amax) / 448.f;
+          (v ? Vs : Ks)[size_t(pos) * nkv + j] = sc;
+          for (int d = 0; d < hd; ++d) {
+            const size_t at = (size_t(pos) * nkv + j) * hd + d;
+            const uint8_t b = __nv_cvt_float_to_fp8(float(x[d]) / sc, __NV_SATFINITE, __NV_E4M3);
+            (v ? V8 : K8)[at] = b;
+            (v ? V : K)[at] = e4m3_value(b) * sc;
+          }
+        }
+  }
+  // On the device, each KV head `rep` times over (rep heads where there was one: G query heads a KV head laid out as
+  // a KV head a query head when rep = G), and as a ring of `slots` slots where slots < total (position p at p % slots,
+  // the last `slots` positions); the buffers to free go to bufs.
+  KvRef up(int rep, int slots, std::vector<void*>& bufs) const {
+    const int heads = nkv * rep;
+    const int first = std::max(0, total - slots);
+    auto spread = [&](auto& out, const auto& in, int width) {  // in: [total][nkv][width] -> out: [slots][heads][width]
+      for (int pos = first; pos < total; ++pos)
+        for (int j = 0; j < heads; ++j)
+          std::copy_n(&in[(size_t(pos) * nkv + j / rep) * width], width,
+                      &out[(size_t(pos % slots) * heads + j) * width]);
+    };
+    KvRef kv;
+    if (fp8) {
+      std::vector<uint8_t> k8(size_t(slots) * heads * hd, 0), v8(k8.size(), 0);
+      std::vector<float> ks(size_t(slots) * heads, 0.f), vs(ks.size(), 0.f);
+      spread(k8, K8, hd);
+      spread(v8, V8, hd);
+      spread(ks, Ks, 1);
+      spread(vs, Vs, 1);
+      kv = KvRef{up_plane(k8), up_plane(v8), up_plane(ks), up_plane(vs)};
+      bufs.insert(bufs.end(), {kv.k, kv.v, kv.ks, kv.vs});
+    } else {
+      Vec k(size_t(slots) * heads * hd, 0.0), v(k.size(), 0.0);
+      spread(k, K, hd);
+      spread(v, V, hd);
+      kv = KvRef{up_f16(k), up_f16(v), nullptr, nullptr};
+      bufs.insert(bufs.end(), {kv.k, kv.v});
+    }
+    if (slots < total) kv.ring = slots;
+    return kv;
+  }
+};
+
+// The parts of q and p the rows kernel takes by default for G query heads a KV head (attention_rows.cu): one at head
+// dim 512, and where G > 4 at head dim 256; else three.
+int rows_default_parts(int G, int hd) { return hd > 256 || (G > 4 && hd >= 256) ? 1 : 3; }
+
+// The tensor-core rows kernel for every row (rows_mma_from 0) with G query heads on each of nkv KV heads, rows from
+// position ctx: a block's (row, query head) pairs in its warps' MMA columns, the next row's heads in a warp's free
+// columns where G is not a multiple of 8 (numerics.md, attention_rows_mma).  window > 0: a sliding window, flat and
+// over a ring that wraps (window + 31 slots); sinks: a sink a head; gate: an output gate.  Each row decoded alone is
+// within the float32 sums' tolerance of float64 attention on the q and caches the kernel reads, and rounds of 4, 8,
+// 16 and 24 rows (a wide round: blocks of 8 rows) give every row those bits; over the ring too.  The partials of the
+// splits past a row's own (attn_split_used) stay unwritten (they are poisoned first: k_attention_combine never reads
+// them), and the G query heads laid out as a KV head each (the K/V repeated, the same parts) give the same bits: a
+// column's bits do not depend on where in a warp it sits.
+void rows_packed_case(int hd, int G, int nkv, int ctx, bool fp8, int window, bool sinks, bool gate) {
+  constexpr int kMost = 24;
+  const int nh = G * nkv, qw = nh * hd, total = ctx + kMost, splits = kRoundSplits;
+  seed("attention rows packed", hd, G, nkv, ctx, fp8 ? 1 : 0, window, sinks ? 1 : 0, gate ? 1 : 0);
+  const float scale = float(1.0 / std::sqrt(double(hd)));
+  Vec q = randv(size_t(kMost) * qw), gv = gate ? randv(size_t(kMost) * qw) : Vec(),
+      sv = sinks ? randv(size_t(nh), 2.0) : Vec();
+  for (Vec* v : {&q, &gv, &sv})
+    for (double& x : *v) x = double(float(x));
+  const RowsCache cache(total, nkv, hd, fp8);
+  const std::string tag = "hd " + std::to_string(hd) + " G " + std::to_string(G) + " (" + std::to_string(nh) +
+                          " over " + std::to_string(nkv) + ") ctx " + std::to_string(ctx) + (fp8 ? " fp8" : "") +
+                          (window > 0 ? " window " + std::to_string(window) : "") + (sinks ? " sinks" : "") +
+                          (gate ? " gate" : "");
+  // float64: row r at position ctx + r, its keys [lo, ctx + r + 1)
+  auto keys_of = [&](int r, int* lo) {
+    const int p = ctx + r;
+    *lo = window > 0 ? std::max(0, p - window + 1) : 0;
+    return p + 1 - *lo;
+  };
+  Vec want(size_t(kMost) * qw);
+  for (int r = 0; r < kMost; ++r)
+    for (int h = 0; h < nh; ++h) {
+      int lo = 0;
+      const int n = keys_of(r, &lo), end = lo + n;
+      const double* qr = &q[(size_t(r) * nh + h) * hd];
+      double* o = &want[(size_t(r) * nh + h) * hd];
+      if (sinks)
+        ops::attend_range_sink(qr, cache.K.data(), cache.V.data(), lo, end, nkv, hd, h / G, scale, sv[size_t(h)], o);
+      else
+        ops::attend_range(qr, cache.K.data(), cache.V.data(), lo, end, nkv, hd, h / G, scale, o);
+      if (gate)
+        for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gv[(size_t(r) * nh + h) * hd + d]);
+    }
+  std::vector<void*> bufs;
+  const KvRef flat = cache.up(1, total, bufs);
+  float *dq = up(q), *dg = gate ? up(gv) : nullptr, *ds = sinks ? up(sv) : nullptr;
+  float* dout = dev<float>(want.size());
+  const size_t part_n = attention_partial_floats(kMost, nh, hd, splits);
+  float* part = dev<float>(part_n);
+  DevParams* P = params(ctx);
+  KernelOptions o = opts(TL);
+  o.rows_mma = true;
+  o.rows_mma_from = 0;  // every row on the tensor-core kernel
+  Launch L = TL;
+  L.opt = &o;
+  // the rows [r0, r0 + rows) of the round on kv (kv_heads KV heads), the partials poisoned (NaN) first
+  auto run = [&](const KvRef& kv, int kv_heads, int rows, int r0) {
+    CK(cudaMemset(part, 0xFF, part_n * sizeof(float)));
+    attention_split(dq + size_t(r0) * qw, kv, nh, kv_heads, hd, rows, true, 0, scale, P,
+                    dg ? dg + size_t(r0) * qw : nullptr, qw, dout + size_t(r0) * qw, qw, part, splits, L, r0, window,
+                    nullptr, SplitWindow{}, ds);
+  };
+  for (int r = 0; r < kMost; ++r) run(flat, nkv, 1, r);
+  const Vec alone = down(dout, want.size());
+  const int widest = window > 0 ? std::min(window, total) : total;
+  expect("rows kernel, each row alone " + tag, alone, want, rows_tolerance(true, 0, nh, nkv, hd, widest));
+  for (const int R : {4, 8, 16, kMost}) {
+    run(flat, nkv, R, 0);
+    const size_t n = size_t(R) * qw;
+    expect_same_bits("rows kernel, a round of " + std::to_string(R) + " rows: each row's bits alone " + tag,
+                     down(dout, n), Vec(alone.begin(), alone.begin() + ptrdiff_t(n)));
+  }
+  {  // the round of kMost rows just run: no partial past a row's own splits written
+    std::vector<uint32_t> bits(part_n);
+    CK(cudaMemcpy(bits.data(), part, part_n * sizeof(float), cudaMemcpyDeviceToHost));
+    bool untouched = true;
+    for (int r = 0; r < kMost; ++r) {
+      int lo = 0;
+      const int used = attn_split_used(keys_of(r, &lo), splits);
+      for (int h = 0; h < nh; ++h)
+        for (int sp = used; sp < splits; ++sp)
+          for (int e = 0; e < hd + 2; ++e)
+            untouched &= bits[((size_t(r) * nh + h) * splits + sp) * (hd + 2) + e] == 0xFFFFFFFFu;
+    }
+    std::printf("  %-4s rows kernel, the splits past each row's own left unwritten %s\n", untouched ? "ok" : "FAIL",
+                tag.c_str());
+    g_fail += !untouched;
+  }
+  if (window > 0) {  // over a ring whose slots wrap inside the round's windows
+    const KvRef ring = cache.up(1, window + 31, bufs);
+    run(ring, nkv, kMost, 0);
+    expect_same_bits("rows kernel, a round of " + std::to_string(kMost) + " rows over a ring of " +
+                         std::to_string(window + 31) + " slots: each row's bits alone " + tag,
+                     down(dout, want.size()), alone);
+  }
+  if (G > 1) {  // the query heads as KV heads of their own: the same column bits elsewhere in the warps
+    const KvRef each = cache.up(G, total, bufs);
+    o.rows_mma_parts = rows_default_parts(G, hd);
+    run(each, nh, kMost, 0);
+    o.rows_mma_parts = 0;
+    expect_same_bits("rows kernel, a KV head a query head (the K/V repeated): the grouped bits " + tag,
+                     down(dout, want.size()), alone);
+  }
+  for (void* p : bufs) CK(cudaFree(p));
+  for (void* p : std::initializer_list<void*>{dq, dg, ds, dout, part, P})
+    if (p) CK(cudaFree(p));
+}
+
+// A tree round of `rows` rows (TreeRows: a random tree) on the tensor-core rows kernel for every row: within the
+// float32 sums' tolerance of float64 attention over each row's context and path, and every row the bits of decoding
+// its path alone (its path's K/V where decoding it has them).  Where G is not a multiple of 8 a warp holds more than
+// one row, each of whose round tiles is its own step (the warp's other rows' columns take exact no-ops there).
+void rows_packed_tree_case(int hd, int G, int nkv, int ctx, bool fp8, int window, int rows) {
+  const int nh = G * nkv, qw = nh * hd, total = ctx + rows, splits = kRoundSplits;
+  seed("attention rows packed tree", hd, G, nkv, ctx, fp8 ? 1 : 0, window, rows);
+  const float scale = float(1.0 / std::sqrt(double(hd)));
+  TreeRows t{};
+  t.n = rows;
+  int deepest = 0;
+  for (int r = 1; r < rows; ++r) {
+    const int p = int(rng() % uint32_t(r));
+    t.depth[r] = t.depth[p] + 1;
+    for (int d = 0; d < t.depth[r]; ++d) t.path[r][d] = t.path[p][d];
+    t.path[r][t.depth[r]] = static_cast<unsigned char>(r);
+    deepest = std::max(deepest, t.depth[r]);
+  }
+  Vec q = randv(size_t(rows) * qw);
+  for (double& x : q) x = double(float(x));
+  const RowsCache cache(total, nkv, hd, fp8);
+  const std::string tag = "a random tree of " + std::to_string(rows) + " rows (depth " + std::to_string(deepest) +
+                          "), hd " + std::to_string(hd) + " G " + std::to_string(G) + " ctx " + std::to_string(ctx) +
+                          (fp8 ? " fp8" : "") + (window > 0 ? " window " + std::to_string(window) : "");
+  const size_t kv_row = size_t(nkv) * hd;
+  Vec want(size_t(rows) * qw);
+  for (int r = 0; r < rows; ++r) {  // row r's keys: the context's, then its path's
+    const int n = ctx + t.depth[r] + 1, lo = window > 0 ? std::max(0, n - window) : 0;
+    Vec Kr(size_t(n) * kv_row), Vr(Kr.size());
+    for (int j = 0; j < n; ++j) {
+      const int s = j < ctx ? j : ctx + t.path[r][j - ctx];
+      std::copy_n(&cache.K[size_t(s) * kv_row], kv_row, &Kr[size_t(j) * kv_row]);
+      std::copy_n(&cache.V[size_t(s) * kv_row], kv_row, &Vr[size_t(j) * kv_row]);
+    }
+    for (int h = 0; h < nh; ++h)
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), lo, n, nkv, hd, h / G, scale,
+                        &want[(size_t(r) * nh + h) * hd]);
+  }
+  std::vector<void*> bufs;
+  const KvRef kv = cache.up(1, total, bufs), path_kv = cache.up(1, total, bufs);
+  float *dq = up(q), *dout = dev<float>(want.size()), *d1 = dev<float>(size_t(qw));
+  float* part = dev<float>(attention_partial_floats(rows, nh, hd, splits));
+  TreeRows* dtree = dev<TreeRows>(1);
+  CK(cudaMemcpy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  DevParams* P = params(ctx);
+  KernelOptions o = opts(TL);
+  o.rows_mma = true;
+  o.rows_mma_from = 0;
+  Launch L = TL;
+  L.opt = &o;
+  attention_split(dq, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L, 0, window,
+                  dtree);
+  const Vec all = down(dout, want.size());
+  expect("rows kernel, " + tag, all, want, rows_tolerance(true, 0, nh, nkv, hd, ctx));
+  // a position's bytes in each plane: binary16 or e4m3 K and V, and FP8's scales
+  const size_t kv_bytes = kv_row * (fp8 ? 1 : sizeof(kv16)), sc_bytes = size_t(nkv) * sizeof(float);
+  auto move = [&](void* dst, const void* src, size_t bytes, int to, int from) {
+    CK(cudaMemcpy(static_cast<char*>(dst) + size_t(to) * bytes, static_cast<const char*>(src) + size_t(from) * bytes,
+                  bytes, cudaMemcpyDeviceToDevice));
+  };
+  bool same = true;
+  for (int r = 0; r < rows; ++r) {
+    for (int d = 0; d <= t.depth[r]; ++d) {  // the path's K/V where decoding it alone has them
+      const int to = ctx + d, from = ctx + t.path[r][d];
+      move(path_kv.k, kv.k, kv_bytes, to, from);
+      move(path_kv.v, kv.v, kv_bytes, to, from);
+      if (fp8) {
+        move(path_kv.ks, kv.ks, sc_bytes, to, from);
+        move(path_kv.vs, kv.vs, sc_bytes, to, from);
+      }
+    }
+    attention_split(dq + size_t(r) * qw, path_kv, nh, nkv, hd, 1, true, 0, scale, P, nullptr, 0, d1, qw, part, splits,
+                    L, t.depth[r], window);
+    const Vec one = down(d1, size_t(qw));
+    same &= same_bits(one, Vec(all.begin() + ptrdiff_t(size_t(r) * qw), all.begin() + ptrdiff_t(size_t(r + 1) * qw)));
+  }
+  std::printf("  %-4s rows kernel, %s: every row the bits of decoding its path alone\n", same ? "ok" : "FAIL",
+              tag.c_str());
+  g_fail += !same;
+  for (void* p : bufs) CK(cudaFree(p));
+  for (void* p : std::initializer_list<void*>{dq, dout, d1, part, dtree, P}) CK(cudaFree(p));
+}
+
+}  // namespace
+
+// k_attention_rows_mma with its (row, query head) pairs packed in its warps' columns, every row on it
+// (rows_packed_case, rows_packed_tree_case)
+void test_attention_rows_packed() {
+  std::printf("decode and verification attention on tensor cores, a block's (row, query head) pairs in its warps' "
+              "columns\n");
+  // every group a KV head has (3, 5, 6 and 12 off a warp's 8 columns; G 1 eight rows a warp), head dim 128, binary16,
+  // rows after 1020 keys (the round crosses 1024: rows of 8 splits and of 9 in one block)
+  for (const int G : {1, 2, 3, 4, 5, 6, 8, 12, 16}) rows_packed_case(128, G, 2, 1020, false, 0, false, false);
+  // FP8 caches (a column's output scale its own row's, rows sharing a warp)
+  for (const int G : {1, 4, 5, 6, 16}) rows_packed_case(128, G, 2, 1020, true, 0, false, false);
+  // head dims 32, 64 and 256 (one part at G > 4), rows off the key tiles, sinks and gates
+  rows_packed_case(32, 4, 2, 200, false, 0, false, true);
+  rows_packed_case(64, 4, 2, 300, false, 0, true, false);
+  rows_packed_case(64, 6, 2, 300, true, 0, false, true);
+  rows_packed_case(256, 2, 2, 300, false, 0, false, false);
+  rows_packed_case(256, 5, 2, 300, false, 0, true, true);
+  rows_packed_case(256, 4, 2, 300, true, 0, false, false);
+  rows_packed_case(256, 6, 2, 300, true, 0, true, false);
+  // sliding windows, flat and over a ring (Muse Glimmer 1.5's drafter's G 4 over 8, its target's G 16 over 2)
+  rows_packed_case(128, 4, 8, 1000, false, 300, true, true);
+  rows_packed_case(128, 16, 2, 1500, false, 512, false, true);
+  rows_packed_case(128, 6, 2, 700, false, 200, true, false);
+  rows_packed_case(64, 5, 2, 400, false, 160, false, false);
+  rows_packed_case(128, 4, 2, 1000, true, 300, true, true);
+  rows_packed_case(256, 3, 2, 600, true, 250, false, true);
+  // trees of 16 and 24 rows: two rows a warp at G 4, eight at G 1, a row's two warps at G 16
+  rows_packed_tree_case(128, 4, 2, 300, false, 0, 16);
+  rows_packed_tree_case(128, 4, 2, 300, true, 0, 24);
+  rows_packed_tree_case(128, 1, 2, 300, false, 0, 24);
+  rows_packed_tree_case(64, 5, 2, 200, false, 0, 16);
+  rows_packed_tree_case(128, 6, 2, 1020, true, 0, 16);
+  rows_packed_tree_case(128, 16, 2, 300, false, 0, 24);
+  rows_packed_tree_case(256, 4, 2, 300, false, 0, 16);
+  rows_packed_tree_case(128, 4, 2, 700, false, 200, 16);
+}
+
 }  // namespace flyx::optest
