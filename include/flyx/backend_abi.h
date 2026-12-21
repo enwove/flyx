@@ -1815,7 +1815,9 @@ typedef struct flyx_backend_api {
   /* One round of several sequences: sequence i runs
    * round plan plans[i] with gens[i], its rows after sequence i - 1's: at most
    * FLYX_MAX_ROWS sequences, each one's round of FLYX_MAX_ROWS rows at most,
-   * batch_rows(m) rows in all (one sequence alone: any round, as launch());
+   * batch_rows(m) rows in all (one sequence alone: any round, as launch(); a
+   * call past these is refused, or run one sequence after the other, as the
+   * backend chooses);
    * the plans may differ in their drafter and width only.  Each sequence gets
    * what launch(plans[i], seqs[i], gens[i]) gives it, read with read(); the
    * weights are read once for all of them.  Returns without waiting.  It fails

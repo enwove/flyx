@@ -50,9 +50,9 @@ class BatchCostModel {
   bool ready() const { return !knots_.empty(); }
 
   // Target-only verification time (ms) for `rows` rows (1..FLYX_MAX_WIDE_ROWS),
-  // piecewise-linearly interpolated from the calibrated plain and lookup timings (the lookup rounds of more than
-  // FLYX_MAX_ROWS rows among them, where the engine has them: what a batch of that many rows is priced by), and past
-  // the widest of them by the step between the last two.
+  // piecewise-linearly interpolated from the engine's plain and lookup round costs at load, timed or priced from
+  // the hardware's speeds (the lookup rounds of more than FLYX_MAX_ROWS rows among them, where the engine has them:
+  // what a batch of that many rows is priced by), and past the widest of them by the step between the last two.
   double target_ms(int rows) const;
   // Total shared-batch time (ms) for `n_sessions` sharing `rows` rows plus their `draft_ms`:
   // includes per-session mixer/state overhead beyond the single session already in target_ms().
