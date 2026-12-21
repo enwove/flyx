@@ -571,6 +571,78 @@ int main() {
     check(emb_head_with == emb_head_without, "the embedding and head the drafter shares are counted once");
   }
 
+  // DFlash2 with selector codebooks (sel_pred / sel_succ): split out of Part 0 into a dedicated decode-only
+  // drafter_weights part (read_by_context = false) priced by its true sparse read_in_place_bytes per step.
+  {
+    Model sel;
+    make(&sel, 0, true);
+    const int kSelRank = 32, kSelTopk = 16;
+    int dfb = -1;
+    for (int b = 0; b < int(sel.d.blocks.size()); ++b)
+      if (sel.d.blocks[size_t(b)].kind == FLYX_BLOCK_DFLASH2) dfb = b;
+    {
+      flyx_dflash2_block& x = sel.d.blocks[size_t(dfb)].dflash2;
+      x.sel_rank = kSelRank;
+      x.sel_topk = kSelTopk;
+      x.sel_pred = sel.d.w({V, kSelRank});
+      x.sel_succ = sel.d.w({V, kSelRank});
+      x.sel_hid = sel.d.w({kSelRank, H});
+    }
+    const flyx_model_desc sd = sel.d.view();
+    const auto pb = [&](int w) { return models::common::packed_weight_bytes(sd, w); };
+    const flyx_dflash2_block& x = sd.blocks[size_t(dfb)].dflash2;
+    const uint64_t cb_bytes = pb(x.sel_pred) + pb(x.sel_succ);
+    const uint64_t expected_sparse_step = uint64_t(1 + kSelTopk) * uint64_t(kSelRank) * 2ull;
+    const ModuleNode ts = tree(sel);
+    const auto& dw = ts.children[2].weights;
+    check(dw.size() == 4, "DFlash2 with selector codebooks: 4 parts (shared, layer 0, layer 1, selector codebooks)");
+    check(dw.size() == 4 && dw[0].read_by_context && dw[0].sparse_read_bytes_per_step == 0,
+          "DFlash2 shared part remains read_by_context and dense (sel_pred/sel_succ excluded)");
+    check(dw.size() == 4 && !dw[1].read_by_context && dw[1].sparse_read_bytes_per_step == 0 &&
+              !dw[2].read_by_context && dw[2].sparse_read_bytes_per_step == 0,
+          "DFlash2 layer parts remain dense decode-only parts");
+    check(dw.size() == 4 && dw[3].kind == ObjectKind::drafter_weights && dw[3].part == 3 &&
+              !dw[3].read_by_context && dw[3].bytes == cb_bytes &&
+              dw[3].sparse_read_bytes_per_step == expected_sparse_step,
+          "DFlash2 selector codebooks part: decode-only, exact codebook bytes, sparse per-step read size");
+    // Part 0 must NOT include sel_pred or sel_succ bytes (only sel_hid + norms + fc + context K/V).
+    check(dw.size() == 4 && dw[0].bytes < td.children[2].weights[0].bytes + pb(x.sel_hid) + 4096,
+          "DFlash2 shared part excludes sel_pred/sel_succ bytes");
+
+    // Prefill context step reads Part 0 alone; selector codebooks are never read or pulled in prefill.
+    const ResourceManifest spm = models::common::generate_tree_manifest(ts, prompt, opts).manifest;
+    bool prefill_skips_codebooks = true;
+    for (const auto& st : spm.steps) {
+      for (const auto& u : st.uses) {
+        const ResourceObject& o = spm.objects[size_t(u.object)];
+        if (o.kind == ObjectKind::drafter_weights && o.part == 3) prefill_skips_codebooks = false;
+      }
+    }
+    check(prefill_skips_codebooks, "prefill manifest never reads or pulls DFlash2 selector codebooks");
+
+    // Decode drafter_round emits sparse read_in_place_bytes for Part 3 and 0 for dense Parts 0..2.
+    const ResourceManifest sdm = models::common::generate_tree_manifest(ts, round, opts).manifest;
+    uint64_t dense_rip = 0, cb_rip = 0, cb_full = 0;
+    bool saw_cb = false;
+    for (const auto& st : sdm.steps) {
+      if (st.kind != StepKind::drafter_round) continue;
+      for (const auto& u : st.uses) {
+        const ResourceObject& o = sdm.objects[size_t(u.object)];
+        if (o.kind != ObjectKind::drafter_weights) continue;
+        if (o.part == 3) {
+          saw_cb = true;
+          cb_full = u.bytes;
+          cb_rip = u.read_in_place_bytes;
+        } else {
+          dense_rip += u.read_in_place_bytes;
+        }
+      }
+    }
+    check(saw_cb && dense_rip == 0 && cb_full == cb_bytes &&
+              cb_rip == std::min(cb_bytes, uint64_t(round.round_rows) * expected_sparse_step) && cb_rip < cb_full,
+          "decode drafter_round emits true sparse read_in_place_bytes for selector codebooks and 0 for dense parts");
+  }
+
   // DSpark, alone and beside DFlash2: each layer projects its own context K/V, so the context step reads every part;
   // two drafters' parts in block order, each header before its layers.
   {

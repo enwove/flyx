@@ -16,7 +16,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # as <function name=...> with no <tool_call> around them, a format this build does not read: "plain", tools refused.
 # Qwen4's has no renderer of its own: the Jinja engine renders it, its XML calls read as Qwen3-Coder's.
 TEMPLATES = {"qwen3.5.jinja": "qwen35", "qwen3.jinja": "hermes", "minicpm5.jinja": "plain",
-             "qwen4.jinja": "qwen3_coder", "gemma4.jinja": "gemma4", "gemma4_early.jinja": "gemma4"}
+             "qwen4.jinja": "qwen3_coder", "gemma4.jinja": "gemma4", "gemma4_early.jinja": "gemma4",
+             "muse_glimmer.jinja": "muse_glimmer"}
+
+# Template fixture -> the variables every request gives it (OpenAI's chat_template_kwargs), the engine and
+# transformers alike: Muse Glimmer's writes the day it renders on unless it is given a date.
+KWARGS = {"muse_glimmer.jinja": {"current_date": "2026-03-02"}}
+
+# Template fixture -> what the engine gives it for a reply without thinking (models/formats: option_variables), which
+# transformers is handed by name: Muse Glimmer's has no enable_thinking, and "low" is its least reasoning strength.
+NO_THINKING = {"muse_glimmer.jinja": {"reasoning_effort": "low"}}
 
 WEATHER = {"type": "function", "function": {
     "name": "get_weather", "description": "查询天气 (current weather)",
@@ -145,9 +154,10 @@ def joined(messages, template: str):
     templates that take string content.  A template written for strings only
     (Qwen3's) would otherwise render a list of parts as nothing.  Thinking given
     as a list of blocks is joined too for a template that adds a turn's thinking
-    to a string (Gemma 4's: interfaces::Chat::thinking_as_text), which transformers
-    refuses for a list; any other template gets the blocks."""
-    thinking_as_text = "<|channel>" in template
+    to a string or prints it as one (Gemma 4's, which transformers refuses for a
+    list, and Muse Glimmer's, which would print the list's repr:
+    interfaces::Chat::thinking_as_text); any other template gets the blocks."""
+    thinking_as_text = "<|channel>" in template or "assistant to=self<|message|>" in template
     out = []
     for m in messages:
         c = m.get("content")
@@ -160,18 +170,19 @@ def joined(messages, template: str):
     return out
 
 
-def expected(tok, template: str, messages, tools, thinking: bool) -> dict:
+def expected(tok, template: str, messages, tools, thinking: bool, kwargs=None) -> dict:
     """What transformers renders, and what the engine should find on a first
     request (core/render/chat.cpp): the generation prompt (from a one-message
     probe) and whether it leaves a thinking block open; the branch points, as
     byte offsets: where the conversation ends before the generation prompt (if
     it ends with a user message or tool results) and the nearest earlier such
-    end whose prefix renders the same (two tries)."""
+    end whose prefix renders the same (two tries).  kwargs: more variables for
+    the template (KWARGS, NO_THINKING)."""
     messages = joined(messages, template)
 
     def render(msgs, gen):
         return tok.apply_chat_template(msgs, tools=tools, chat_template=template, tokenize=False,
-                                       add_generation_prompt=gen, enable_thinking=thinking)
+                                       add_generation_prompt=gen, enable_thinking=thinking, **(kwargs or {}))
 
     def candidate(k):
         role = messages[k - 1]["role"]

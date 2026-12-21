@@ -110,6 +110,32 @@ string & string::append(const string & other) {
     return *this;
 }
 
+// flyx: see string.h
+string string::bytes_at(const std::vector<int64_t> & positions) const {
+    std::vector<size_t> ends;  // one past each part's last byte in str()
+    ends.reserve(parts.size());
+    size_t total = 0;
+    for (const auto & part : parts) {
+        total += part.val.size();
+        ends.push_back(total);
+    }
+    string out;
+    for (const int64_t pos : positions) {
+        // the first part ending past pos holds it (an empty part never does)
+        const size_t k = std::upper_bound(ends.begin(), ends.end(), static_cast<size_t>(pos)) - ends.begin();
+        const string_part & part = parts[k];
+        const char c = part.val[static_cast<size_t>(pos) - (k ? ends[k - 1] : 0)];
+        if (out.parts.empty() || out.parts.back().is_input != part.is_input) {
+            out.parts.push_back({part.is_input, std::string()});
+        }
+        out.parts.back().val.push_back(c);
+    }
+    if (out.parts.empty()) {
+        out.parts.push_back({all_parts_are_input(), std::string()});
+    }
+    return out;
+}
+
 // in-place transformation
 
 using transform_fn = std::function<std::string(const std::string&)>;

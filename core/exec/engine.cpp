@@ -300,6 +300,12 @@ int first_qsa_sink(const flyx_model_desc& d) {
   return sink == INT32_MAX ? 0 : sink;
 }
 
+// A tree round's longest trunk (round_trunks): the most of its first drafts that can be the chain one pass of its
+// drafter's block makes (`chain`, Model::block_drafts: a sequential drafter's FLYX_SEQUENTIAL_TRUNK, EAGLE-4's static
+// trunk; 0: as wide as the tree).  A calibrated tree's own trunk is as long as its best-first order reaches down its
+// chain (ops/draft/ref.h best_first_tree), the rows its round result starts its drafts with (tree_chain_rows).
+int tree_trunk(int width, int chain) { return std::min(width, chain > 0 ? chain : width); }
+
 std::mutex& builtin_backends_mu() {
   static std::mutex mu;
   return mu;
@@ -565,9 +571,133 @@ void Engine::refresh_cold_layer_caps() {
     flyx_plan_facts pf{};
     if (api_->plan_facts(bm_, &pf) == 0) {
       hardware_speeds_.cpu_cold_bit_exact_with_gpu = (pf.cpu_gpu_order != 0 && pf.exact_situ != 0);
+      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 3) ? pf.rounds : -1;
+      if (rounds_idx >= 0 && pf.hybrid_dot[rounds_idx] > 0.0) {
+        const double bw = pf.hybrid_dot[rounds_idx] / 1000.0;
+        if (hardware_speeds_.param_stamps[size_t(plan::SpeedParam::cpu_cold)].source == plan::ParamProvenance::kPrior) {
+          hardware_speeds_.cpu_cold_bytes_per_ms = bw;
+          hardware_speeds_.stamp_probe(plan::SpeedParam::cpu_cold);
+          ++hardware_speeds_.version;
+        }
+      }
+      if (rounds_idx >= 0 && pf.cpu_cold_flops[rounds_idx] > 0.0) {
+        const double fl = pf.cpu_cold_flops[rounds_idx] / 1000.0;
+        if (fl > hardware_speeds_.cpu_cold_flops_per_ms) hardware_speeds_.cpu_cold_flops_per_ms = fl;
+      }
     }
   }
+  rebuild_dense_cpu_fits();
 }
+
+void Engine::rebuild_dense_cpu_fits() {
+  cached_dense_cpu_fits_.clear();
+  if (cached_disable_dense_cpu_ || !model_ || hardware_speeds_.cold_layer_caps.empty()) return;
+  const flyx_model_desc& d = model_->desc();
+  if (d.n_blocks <= 0 || !d.blocks || d.n_weights <= 0 || !d.weights) return;
+
+  std::vector<uint8_t> non_target(size_t(d.n_blocks), 0);
+  auto mark = [&](int bi) {
+    if (bi >= 0 && bi < d.n_blocks) non_target[size_t(bi)] = 1;
+  };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      mark(b.mtp.mlp);
+    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
+      for (int l = 0; l < b.kv_shared_mtp.layers; ++l) {
+        mark(b.kv_shared_mtp.first_layer + 2 * l);
+        mark(b.kv_shared_mtp.first_layer + 2 * l + 1);
+      }
+    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
+      mark(b.moe.mlp);
+    }
+  }
+
+  std::vector<int32_t> run_blocks;
+  if (!prefill_nodes_.empty()) {
+    run_blocks.reserve(prefill_nodes_.size());
+    for (const flyx_node& n : prefill_nodes_) {
+      if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) run_blocks.push_back(n.block);
+    }
+  } else {
+    const std::vector<flyx_node> prog = model_->prefill_program();
+    run_blocks.reserve(prog.size());
+    for (const flyx_node& n : prog) {
+      if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) run_blocks.push_back(n.block);
+    }
+  }
+  if (run_blocks.empty()) {
+    run_blocks.reserve(size_t(d.n_blocks));
+    for (int32_t i = 0; i < d.n_blocks; ++i) run_blocks.push_back(i);
+  }
+
+  auto weight_bytes = [&](int w) -> uint64_t {
+    if (w < 0 || w >= d.n_weights || !d.weights[w].t) return 0;
+    uint64_t b = d.weights[w].t->nbytes;
+    if (d.weights[w].scale) b += d.weights[w].scale->nbytes;
+    if (d.weights[w].scale2) b += d.weights[w].scale2->nbytes;
+    return b;
+  };
+
+  std::unordered_map<int32_t, int> opener_to_phys;
+  std::unordered_set<int> seen_phys;
+  int next_phys = 0;
+  int cur_phys = -1;
+  const auto& caps = hardware_speeds_.cold_layer_caps;
+  for (int32_t bi : run_blocks) {
+    const flyx_block& blk = d.blocks[bi];
+    if (blk.kind == FLYX_BLOCK_ATTN || blk.kind == FLYX_BLOCK_REL_ATTN || blk.kind == FLYX_BLOCK_GDN) {
+      auto [it, ins] = opener_to_phys.emplace(bi, next_phys);
+      if (ins) ++next_phys;
+      cur_phys = it->second;
+      continue;
+    }
+    if (blk.kind != FLYX_BLOCK_MLP || non_target[size_t(bi)]) continue;
+    int p = cur_phys;
+    if (p < 0) {
+      auto [it, ins] = opener_to_phys.emplace(bi, next_phys);
+      if (ins) ++next_phys;
+      p = it->second;
+    }
+    if (p < 0 || size_t(p) >= caps.size() || !seen_phys.insert(p).second) continue;
+    const uint32_t c = caps[size_t(p)];
+    if ((c & FLYX_COLD_CAP_DENSE_MLP_CPU) == 0) continue;
+    const auto& f = blk.mlp;
+    const uint64_t mlp_bytes = weight_bytes(f.gate) + weight_bytes(f.up) + weight_bytes(f.down);
+    if (mlp_bytes == 0 || f.hidden <= 0 || f.inter <= 0) continue;
+    plan::DenseCpuFit fit;
+    fit.physical_layer = p;
+    fit.mlp_bytes = mlp_bytes;
+    fit.mlp_flops_per_row = 6.0 * double(f.hidden) * double(f.inter);
+    fit.hidden = f.hidden;
+    fit.executable = true;
+    fit.bit_exact = (c & FLYX_COLD_CAP_DENSE_MLP_EXACT) != 0;
+    cached_dense_cpu_fits_.push_back(fit);
+  }
+}
+
+namespace {
+// RoundCosts::reset's `narrower`: a drafter's chain round, its next narrower chain; a tree round (trunks[i] > 0), its
+// drafter's widest chain no wider than its trunk (the chain its trunk drafts as one pass of the drafter drafts it, in
+// fewer rows, and no tree to draft); -1 for plain decoding and where there is none.  Not a chain as wide as the tree:
+// past the trunk a chain is the drafter's block stretched (DFlash2's 15), which drafts more than the tree's pass does,
+// and a tree held to that chain's price was priced above what its own rounds took, and lost its rounds to narrower
+// trees.
+std::vector<int> narrower_rounds(const plan::Plans& p, const std::vector<int>& trunks) {
+  std::vector<int> narrower(p.widths.size(), -1);
+  for (size_t i = 0; i < p.widths.size(); ++i) {
+    const int d = p.drafters[i];
+    if (d < 0) continue;
+    const bool tree = p.drafter_trees[i];
+    const int most = tree && i < trunks.size() && trunks[i] > 0 ? std::min(trunks[i], p.widths[i]) : p.widths[i];
+    for (size_t j = 0; j < p.widths.size(); ++j)
+      if (p.drafters[j] == d && !p.drafter_trees[j] && (tree ? p.widths[j] <= most : p.widths[j] < p.widths[i]) &&
+          (narrower[i] < 0 || p.widths[j] > p.widths[size_t(narrower[i])]))
+        narrower[i] = int(j);
+  }
+  return narrower;
+}
+}  // namespace
 
 bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                       std::string* err) {
@@ -579,11 +709,10 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   round_tokens_.resize(n_plans);
   round_ms_at_ = 64;
   round_trunks_.assign(n_plans, 0);
+  tree_calibration_.resize(model_->drafters());
   for (size_t i = 0; i < n_plans; ++i) {
-    if (plans_.drafter_trees[i]) {
-      const int chain = model_->block_drafts(plans_.drafters[i]);
-      round_trunks_[i] = std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
-    }
+    if (plans_.drafter_trees[i])
+      round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
   }
   scratch_keep_ = scratch_short_ = 0;
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
@@ -658,16 +787,10 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   }
 
   costs_chosen_ = plans_.widths.size() > 1 || !plans_.given.empty();
-  std::vector<int> narrower(n_plans, -1), lookup_narrower(lookup_ms_.size(), -1);
-  for (size_t i = 0; i < n_plans; ++i) {
-    const int d = plans_.drafters[i];
-    if (d < 0 || plans_.drafter_trees[i]) continue;
-    for (size_t j = 0; j < n_plans; ++j)
-      if (plans_.drafters[j] == d && !plans_.drafter_trees[j] && plans_.widths[j] < plans_.widths[i] &&
-          (narrower[i] < 0 || plans_.widths[j] > plans_.widths[size_t(narrower[i])]))
-        narrower[i] = int(j);
-  }
-  // Ensure strict monotonic prior along each drafter chain before handing to RoundCosts (online observe() refines).
+  const std::vector<int> narrower = narrower_rounds(plans_, round_trunks_);
+  std::vector<int> lookup_narrower(lookup_ms_.size(), -1);
+  // Ensure strict monotonic prior along each drafter chain (a tree above its chain) before handing to RoundCosts
+  // (online observe() refines).
   for (size_t i = 0; i < n_plans; ++i) {
     if (narrower[i] >= 0 && round_ms_[i] <= round_ms_[size_t(narrower[i])]) {
       round_ms_[i] = round_ms_[size_t(narrower[i])] + 0.05;
@@ -697,12 +820,10 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   round_tokens_.resize(plans_.widths.size());
   round_ms_at_ = 0;
   round_trunks_.assign(plans_.widths.size(), 0);
-  // A tree's trunk: the chain one pass of its drafter's block makes (ops/draft/ref.h).
+  tree_calibration_.resize(model_->drafters());
   for (size_t i = 0; i < plans_.widths.size(); ++i)
-    if (plans_.drafter_trees[i]) {
-      const int chain = model_->block_drafts(plans_.drafters[i]);
-      round_trunks_[i] = std::min(plans_.widths[i], chain > 0 ? chain : plans_.widths[i]);
-    }
+    if (plans_.drafter_trees[i])
+      round_trunks_[i] = tree_trunk(plans_.widths[i], model_->block_drafts(plans_.drafters[i]));
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
@@ -743,17 +864,11 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
   // where they choose (one plan and no lookup: nothing timed, nothing to learn).  A drafter's wider chain costs no
-  // less than its next narrower one; so does a lookup round of more drafts (given_widths ascend).
+  // less than its next narrower one, a tree no less than its drafter's widest chain no wider than its trunk; so does a
+  // lookup round of more drafts (given_widths ascend).
   costs_chosen_ = plans_.widths.size() > 1 || !plans_.given.empty();
-  std::vector<int> narrower(plans_.widths.size(), -1), lookup_narrower(lookup_ms_.size(), -1);
-  for (size_t i = 0; i < plans_.widths.size(); ++i) {
-    const int d = plans_.drafters[i];
-    if (d < 0 || plans_.drafter_trees[i]) continue;
-    for (size_t j = 0; j < plans_.widths.size(); ++j)
-      if (plans_.drafters[j] == d && !plans_.drafter_trees[j] && plans_.widths[j] < plans_.widths[i] &&
-          (narrower[i] < 0 || plans_.widths[j] > plans_.widths[size_t(narrower[i])]))
-        narrower[i] = int(j);
-  }
+  const std::vector<int> narrower = narrower_rounds(plans_, round_trunks_);
+  std::vector<int> lookup_narrower(lookup_ms_.size(), -1);
   for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
   round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
   lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
@@ -852,8 +967,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   {
     const std::string eh = interfaces::backend_opt_get(opt_.backend_options, "expert_hybrid");
     const std::string ep = interfaces::backend_opt_get(opt_.backend_options, "expert_path");
+    const std::string dc = interfaces::backend_opt_get(opt_.backend_options, "dense_cpu");
+    cached_disable_dense_cpu_ = (dc == "0");
     cached_allow_host_compute_ = (eh != "0" && ep != "mapped");
-    cached_force_host_compute_ = (eh == "1" || eh == "2" || ep == "hybrid");
+    cached_force_host_compute_ = (eh == "1" || eh == "2" || ep == "hybrid" || dc == "1");
   }
   interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
   interfaces::VisionQuantMode vquant = interfaces::VisionQuantMode::kQ8;
@@ -876,8 +993,15 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (!file_.add(f, err, opt_.allow_path, ModelFile::CompanionRole::Drafter)) return false;
   if (!opt_.lora_file.empty() && !file_.add(opt_.lora_file, err, opt_.allow_path, ModelFile::CompanionRole::Lora))
     return false;
-  if (opt_.vision && !opt_.mmproj_file.empty())
+  if (opt_.vision && !opt_.mmproj_file.empty()) {
+    // Said here, not as a companion the model's build finds no use for (which it names as no drafter it takes).
+    const std::vector<std::string> vision = interfaces::vision_architectures();
+    if (std::find(vision.begin(), vision.end(), file_.arch()) == vision.end())
+      return *err = "--mmproj " + opt_.mmproj_file + ": this build reads no vision projector beside a " +
+                    file_.arch() + " model (it serves text only): load it without one",
+             false;
     if (!file_.add(opt_.mmproj_file, err, opt_.allow_path, ModelFile::CompanionRole::Projector)) return false;
+  }
   const auto* ple = interfaces::ple_table(file_);
   ReadAhead ahead;
   if (!ple) ahead.start(file_);
@@ -972,31 +1096,42 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   cached_decode_pool_fragment_room_ = compute_decode_pool_fragment_room();
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
-  opt_.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative &&
-                                          model_->draft_trees_by_default() && !strata);
-  kv_config_ = {};
-  auto& tiers = kv_config_;
-  tiers.gpu = opt_.kv_gpu;
-  tiers.ram = opt_.kv_ram;
-  tiers.copy_gpu = opt_.kv_copy_gpu;
-  const bool exact = opt_.draft_trees;
-  if (!exact && kv_method.kind != interfaces::KvMethodKind::kExact) {
-    tiers.method = strata ? FLYX_KV_STRATA : FLYX_KV_AUTO;
-    tiers.method_arg = kv_method.bits;
-    if (!strata) {
-      const int start = kv_option_value(interfaces::backend_opt_get_switch(clean_backend_opts), -1);
-      if (start >= 0) tiers.strata_from = start == 0 ? FLYX_STRATA_AT_ZERO : start;
+  // By default only where the controller chooses the width: a pinned one (--width N) drafts the drafter's chain of N
+  // unless trees are asked for (its tree of N, plans.h build), so no tree round would need the exact K/V below.  Trees
+  // on by default stay only where the device holds every weight beside them (load_unified: plan::keeps_draft_trees).
+  const bool trees_asked = opt_.draft_trees;
+  opt_.draft_trees = trees_asked || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
+                                     model_->draft_trees_by_default() && !strata);
+  trees_by_default_ = opt_.draft_trees && !trees_asked;
+  trees_leave_weights_off_ = false;
+  // The K/V caches' method follows the trees (a tree round reads its context exactly): set again where the load
+  // leaves its default trees out.
+  const auto configure_kv = [&] {
+    kv_config_ = {};
+    auto& tiers = kv_config_;
+    tiers.gpu = opt_.kv_gpu;
+    tiers.ram = opt_.kv_ram;
+    tiers.copy_gpu = opt_.kv_copy_gpu;
+    const bool exact = opt_.draft_trees;
+    if (!exact && kv_method.kind != interfaces::KvMethodKind::kExact) {
+      tiers.method = strata ? FLYX_KV_STRATA : FLYX_KV_AUTO;
+      tiers.method_arg = kv_method.bits;
+      if (!strata) {
+        const int start = kv_option_value(interfaces::backend_opt_get_switch(clean_backend_opts), -1);
+        if (start >= 0) tiers.strata_from = start == 0 ? FLYX_STRATA_AT_ZERO : start;
+      }
+      auto option = [&](const char* key, int fallback) {
+        return kv_option_value(interfaces::backend_opt_get(clean_backend_opts, key), fallback);
+      };
+      const int bits = kv_method.bits;
+      kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
+          "strata-" + std::to_string(bits) + "bit", bits,
+          option("strata_denom", kv_storage::strata_default_denom(bits)),
+          option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
+          option("strata_recent", 0)));
     }
-    auto option = [&](const char* key, int fallback) {
-      return kv_option_value(interfaces::backend_opt_get(clean_backend_opts, key), fallback);
-    };
-    const int bits = kv_method.bits;
-    kv_config_.indexer = interfaces::KvIndexerSpec::pair_indexer(
-        "strata-" + std::to_string(bits) + "bit", bits,
-        option("strata_denom", kv_storage::strata_default_denom(bits)),
-        option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
-        option("strata_recent", 0));
-  }
+  };
+  configure_kv();
   if (opt_.vision && !opt_.mmproj_file.empty() && !model_->vision())
     return *err = "--mmproj " + opt_.mmproj_file + ": file is not a supported vision projector (mmproj)", false;
   if (const std::string modes = activations_summary(model_->desc()); !modes.empty())
@@ -1018,8 +1153,21 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   std::future<void> vocab;
   if (opt_.prepare_reply_vocab && chat_.writes_reply_grammars())
     vocab = std::async([this] { grammar(); });
-  const bool loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev),
-                                   to_abi_vision_quant(vquant), to_abi_draft_weights(cur_dw), ahead.started(), err);
+  const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context, K/V precision ...)
+  bool loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
+                             to_abi_draft_weights(cur_dw), ahead.started(), err);
+  if (!loaded && trees_leave_weights_off_) {
+    // The decode layout solved with the default trees left a weight off the device (load_unified stopped there, before
+    // reading any): the same load again with chains alone, whose K/V method no tree round constrains.
+    opt_ = opened_with;
+    opt_.draft_trees = false;
+    trees_by_default_ = trees_leave_weights_off_ = false;
+    load_kv_geometry_.clear();
+    configure_kv();
+    if (err) err->clear();
+    loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
+                          to_abi_draft_weights(cur_dw), ahead.started(), err);
+  }
   if (vocab.valid()) {
     try {
       vocab.get();
@@ -1155,6 +1303,7 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   request.bound_model = &bound;
   request.speeds = &hardware_speeds_;
   request.expert_heat = &expert_heat_;
+  request.dense_cpu_fits = cached_dense_cpu_fits_;
   request.build_manifest = loop.build_manifest;
   request.estimate_step_work = loop.estimate_step_work;
   request.model_name = model_file().arch();
@@ -1537,26 +1686,30 @@ std::string Engine::memory_report() const {
   return r;
 }
 
-int Engine::image_token_budget_for(int max_ctx, int vision_max_tokens, const std::string& detail) {
+int Engine::image_token_budget_for(int max_ctx, int vision_max_tokens, int model_max_tokens,
+                                   const std::string& detail) {
   const int avail = std::max(256, prompt_limit(max_ctx) - 256);
+  // The most the model's image processor gives an image (its own resolution), within the prompt's room.
+  const int most = model_max_tokens > 0 ? std::min(model_max_tokens, avail) : avail;
   std::string norm;
   if (!interfaces::normalize_image_detail(detail, &norm, nullptr)) norm = "auto";
   int budget = 0;
   if (norm == "low") {
-    budget = std::min(256, avail);
+    budget = std::min(256, most);
   } else if (norm == "high") {
-    budget = std::min(4096, avail);
+    budget = most;
   } else {
-    // Keep per-image auto budget independent of conversation image count so adding an image on a later
-    // turn never changes earlier turns' VisionCache keys or invalidates their KV/GDN prefix cache.
-    budget = std::min(2048, std::max(256, avail / 2));
+    // Within half the prompt's room.  Kept per image, independent of the conversation's image count, so adding an
+    // image on a later turn never changes earlier turns' VisionCache keys or invalidates their KV/GDN prefix cache.
+    budget = std::min(most, std::max(256, avail / 2));
   }
   if (vision_max_tokens > 0) budget = std::min(budget, vision_max_tokens);
   return std::max(16, budget);
 }
 
 int Engine::image_token_budget(const std::string& detail, size_t /*n_images*/) const {
-  return image_token_budget_for(opt_.max_ctx, opt_.vision_max_tokens, detail);
+  const interfaces::VisionAdapter* adapter = model_ ? model_->vision() : nullptr;
+  return image_token_budget_for(opt_.max_ctx, opt_.vision_max_tokens, adapter ? adapter->max_tokens() : 0, detail);
 }
 
 int32_t Engine::image_full_embeds(const interfaces::ImageInput& img, int max_tokens, int32_t n_embeds) const {
@@ -1771,6 +1924,7 @@ void Engine::initialize_load_prices() {
       (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
   hpr.cache_dir = os::strata_profile_dir() + "/plan_cache";
   hardware_speeds_ = exec::probe_hardware(hpr);
+  rebuild_dense_cpu_fits();
 }
 
 // A context probe changes only the session layout. The open model, drafters and weights stay fixed.
@@ -1841,6 +1995,7 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
     request.bound_model = &bound;
     request.speeds = &hardware_speeds_;
     request.expert_heat = &expert_heat_;
+    request.dense_cpu_fits = cached_dense_cpu_fits_;
     request.build_manifest = loop.build_manifest;
     request.estimate_step_work = loop.estimate_step_work;
     request.model_name = model_file().arch();
@@ -2045,16 +2200,12 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     return fail_load("invalid context length " + std::to_string(target_ctx));
   opt_.max_ctx = target_ctx;
 
-  // Resolve the cache precision once, before opening the model.
-  {
-    uint64_t weights = 0;
-    for (int i = 0; i < model_->desc().n_weights; ++i)
-      if (const auto* w = model_->desc().weights[i].t) weights += w->nbytes;
-    constexpr uint64_t kRoomyBytes = 32000000000ull;
-    roomy_ = device_.mem_free >= weights && device_.mem_free - weights >= kRoomyBytes;
-    if (opt_.kv == FLYX_KV_DEFAULT)
-      opt_.kv = roomy() || !model_->kv_fp8_by_default() ? FLYX_KV_16 : FLYX_KV_FP8;
-  }
+  // Resolve the cache precision once, before opening the model.  The default's FP8 is a preference: the open below
+  // takes binary16 caches instead where the backend refuses FP8 ones for this model (shapes its FP8 kernels lack),
+  // where an explicit --kv fp8 is refused.
+  const bool kv_fp8_preferred = opt_.kv == FLYX_KV_DEFAULT && model_->kv_fp8_by_default();
+  if (opt_.kv == FLYX_KV_DEFAULT)
+    opt_.kv = model_->kv_fp8_by_default() ? FLYX_KV_FP8 : FLYX_KV_16;
 
   const auto* ple = interfaces::ple_table(file_);
   // The selected model, including its drafters, is fixed before backend open.
@@ -2079,7 +2230,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (ple && open_oo.ple_placement == FLYX_PLE_AUTO)
     open_oo.ple_placement = ple->read_at ? FLYX_PLE_DISK : FLYX_PLE_HOST;
   open_oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
-  open_oo.auto_from = tiers.gpu >= 0 && tiers.ram != 0 ? tiers.gpu : INT32_MAX;
+  open_oo.auto_from = tiers.open_auto_from();
   open_oo.kv_fp8 = opt_.kv == FLYX_KV_FP8;
   open_oo.vision_device = vdev_abi;
   open_oo.vision_quant = vquant_abi;
@@ -2097,8 +2248,27 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
                      (why.empty() ? std::string() : " (" + why + ")") +
                      ". Use --backend cpu_ref for reference execution.");
   }
-  open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
-  if (api_->open(&model_->desc(), &open_oo, &bm_) != 0) {
+  open_oo.round_rows =
+      plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
+  int opened = api_->open(&model_->desc(), &open_oo, &bm_);
+  // A plain refusal (-1: not device or host memory, nor a failed device) of the preferred FP8 caches: the same open
+  // with binary16 ones.  The two differ in kv_fp8 alone, so where the second opens the K/V precision is what the
+  // first refused, and opt_.kv says binary16 from here on: the ModelTree's requests, the planner's step work and
+  // every session price and bind binary16 rows, as under --kv 16.
+  if (opened == -1 && kv_fp8_preferred) {
+    const char* message = api_->last_error ? api_->last_error() : nullptr;
+    const std::string fp8_refusal = message && *message ? message : "backend open failed";
+    if (bm_) api_->close(bm_);
+    bm_ = nullptr;
+    open_oo.kv_fp8 = 0;
+    opened = api_->open(&model_->desc(), &open_oo, &bm_);
+    if (opened == 0) {
+      opt_.kv = FLYX_KV_16;
+      log::info("flyx: binary16 K/V caches: the backend refused FP8 ones (%s); --kv fp8 refuses the load",
+                fp8_refusal.c_str());
+    }
+  }
+  if (opened != 0) {
     const char* message = api_->last_error ? api_->last_error() : nullptr;
     return fail_load(message && *message ? message : "unified backend open failed");
   }
@@ -2608,7 +2778,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   const auto& primary_req = resources.primary;
   const auto& kv_geometry = primary_req.kv_geometry;
   const auto& manifest = shapes.prefill;
-  const auto& dec_manifest = shapes.decode;
 
   expert_heat_.clear();
   phys_to_first_visit_.clear();
@@ -2689,6 +2858,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     pre_hreq.speeds = &hardware_speeds_;
     pre_hreq.expert_heat = &expert_heat_;
     pre_hreq.work = pre_dec_work;
+    pre_hreq.dense_cpu_fits = cached_dense_cpu_fits_;
     pre_hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
     pre_hreq.estimate_step_work = pre_lctx.estimate_step_work;
     pre_hreq.model_name = model_file().arch();
@@ -2701,6 +2871,25 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       decode_layout_published_ = !pre_decode_plan.layers.empty();
       pre_decode_plan.update_pinned_reads(session_pinned_keys_);
       for (uint64_t k : pre_decode_plan.off_gpu_keys) decode_off_gpu_keys_.insert(k);
+    }
+    // Draft trees on by default stay only where the device holds every weight beside them: here, before a weight is
+    // read, the decode layout solved with their rounds' graphs and rows in the budgets says whether it does.  Where it
+    // does not, Engine::load opens the model again with chains.
+    if (pre_decode_plan.ok && trees_by_default_ && !plan::keeps_draft_trees(false, &pre_decode_plan)) {
+      int dense_gpu = 0, layers = 0;
+      long long experts_gpu = 0, experts = 0;
+      for (size_t li = 1; li + 1 < pre_decode_plan.layers.size(); ++li, ++layers) {
+        dense_gpu += pre_decode_plan.layers[li].dense_on_device;
+        experts_gpu += pre_decode_plan.layers[li].resident_experts;
+        experts += pre_decode_plan.layers[li].total_experts;
+      }
+      log::info("flyx: draft trees left out: beside them the device holds part of the weights (dense layers %d/%d, "
+                "experts %lld/%lld on the GPU), so the model runs chains (--draft-trees keeps trees)",
+                dense_gpu, layers, experts_gpu, experts);
+      trees_leave_weights_off_ = true;
+      resource_plan_error_ = "draft trees on by default leave weights off the device";
+      if (err) *err = resource_plan_error_;
+      return false;
     }
   }
 
@@ -2805,6 +2994,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     pf_req.speeds = &hardware_speeds_;
     pf_req.expert_heat = &expert_heat_;
     pf_req.work = pf_work;
+    pf_req.dense_cpu_fits = lctx.dense_cpu_fits;
     pf_req.build_manifest = lctx.build_manifest;
     pf_req.estimate_step_work = lctx.estimate_step_work;
     pf_req.hand_plan_override = lctx.hand_plan_override;
@@ -2964,21 +3154,25 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     hreq.speeds = &hardware_speeds_;
     hreq.expert_heat = &expert_heat_;
     hreq.work = load_dec_work;
+    hreq.dense_cpu_fits = cached_dense_cpu_fits_;
     hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
     hreq.estimate_step_work = lctx.estimate_step_work;
     hreq.model_name = model_file().arch();
     load_decode_plan = unified_planner_.solve_decode_layout(hreq, /*post_ctx=*/load_home_ctx);
     if (opt_.verbose && !hardware_speeds_.cold_layer_caps.empty()) {
-      int eligible = 0, exact = 0, whole = 0;
+      int eligible = 0, exact = 0, whole = 0, dense_exec = 0, dense_exact = 0;
       for (int layer = 0; layer < int(hardware_speeds_.cold_layer_caps.size()); ++layer) {
         const auto caps = hardware_speeds_.cold_layer_caps[size_t(layer)];
         exact += (caps & FLYX_COLD_CAP_CPU_EXACT) != 0;
         whole += (caps & FLYX_COLD_CAP_CPU_WHOLE) != 0;
         eligible += hardware_speeds_.cold_cpu_auto_eligible(layer);
+        dense_exec += (caps & FLYX_COLD_CAP_DENSE_MLP_CPU) != 0;
+        dense_exact += (caps & FLYX_COLD_CAP_DENSE_MLP_EXACT) != 0;
       }
-      log::info("flyx: cold expert policy: CPU allowed=%d forced=%d exact=%d whole=%d auto_eligible=%d, %zu CPU candidate groups",
+      log::info("flyx: cold CPU policy: allowed=%d forced=%d experts(exact=%d whole=%d auto_eligible=%d) "
+                "dense_mlp(exec=%d exact=%d fits=%zu), %zu CPU candidate objects",
                 int(load_dec_work.allow_host_compute), int(load_dec_work.force_host_compute), exact, whole, eligible,
-                load_decode_plan.host_compute_keys.size());
+                dense_exec, dense_exact, cached_dense_cpu_fits_.size(), load_decode_plan.host_compute_keys.size());
     }
     if (load_decode_plan.ok) {
       if (!load_decode_plan.layers.empty()) decode_layout_published_ = true;
@@ -3476,6 +3670,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   ctx.expert_heat = &expert_heat_;
   ctx.hand_plan_override = hand_plan_ ? &*hand_plan_ : nullptr;
   ctx.model_name = model_file().arch();
+  ctx.dense_cpu_fits = cached_dense_cpu_fits_;
   if (step_work_model_) ctx.estimate_step_work = step_work_model_->make_planner_callback();
   // Engine-owned facts only: the allocator's fields (active phase/layout/layers, host tiers, active_weights) are
   // written once by exec::snapshot_runtime_state, never from the engine's own resource phase.
@@ -3735,7 +3930,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.is_decode_round = is_decode_round;
   wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   wb.kv_draft = uses_kv_indexer();
-  wb.force_kv_indexed = kv_config_.force_indexed();
+  wb.force_kv_indexed = kv_config_.force_indexed(opt_.max_ctx);
   wb.kv_indexer = kv_config_.indexer;
   wb.speculation = has_drafter();
   wb.expert_group_size = default_expert_group_size();
@@ -3825,6 +4020,9 @@ bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, 
   prog.cold_path = FLYX_PROGRAM_COLD_AUTO;
   prog.order = lbl ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   prog.sub_rows = lbl ? std::min(sub_rows, width) : 0;  // a sub-pass wider than the pass is the pass
+  // Row buffers of its own (flyx_program::temporary): the quote below prices the buffers lower allocates, with the
+  // pass rings its passes past a session's sliding-window ring room take.
+  prog.temporary = 1;
   // The pass's workspace must fit beside what the device holds now (less the reserve) before it is lowered.
   if (api_->prefill_workspace && api_->memory) {
     uint64_t workspace = 0, carried_per_row = 0;
@@ -3844,7 +4042,6 @@ bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, 
                       " B device reserve after residency change)");
     }
   }
-  prog.temporary = 1;
   if (api_->lower(bm_, &prog, out) != 0) return refuse(backend_error("lower prefill"));
   return true;
 }

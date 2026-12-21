@@ -13,6 +13,7 @@
 #include "models/gpt_oss/gpt_oss.h"
 #include "models/inkling2/inkling2.h"
 #include "models/llama/llama.h"
+#include "models/muse_glimmer/muse_glimmer.h"
 #include "models/qwen35/qwen35.h"
 #include "models/qwen4exp/qwen4exp.h"
 
@@ -51,7 +52,8 @@ struct DrafterInfo {
 };
 constexpr DrafterInfo kDrafters[] = {
     {Drafter::kMtp, interfaces::DrafterMode::kMtp, "MTP", {.sequential = true, .stop = FLYX_STOP_STEP}},
-    {Drafter::kDFlash2, interfaces::DrafterMode::kDFlash2, "DFlash2", {.block = true, .stop = FLYX_STOP_BLOCK}},
+    {Drafter::kDFlash2, interfaces::DrafterMode::kDFlash2, "DFlash2",
+     {.block = true, .trees_by_default = true, .stop = FLYX_STOP_BLOCK}},
     {Drafter::kDFlash, interfaces::DrafterMode::kDFlash, "DFlash", {.block = true, .stop = FLYX_STOP_BLOCK}},
     {Drafter::kDSpark, interfaces::DrafterMode::kDSpark, "DSpark",
      {.block = true, .trees_by_default = true, .stop = FLYX_STOP_STEP_EARLIER}},
@@ -103,6 +105,16 @@ bool is_tapped_drafter(Drafter d) { return drafter_traits(d).block || drafter_tr
 bool drafts_trees_by_default(Drafter d, bool recurrent) {
   const DrafterTraits& t = drafter_traits(d);
   return t.trees_by_default && (!recurrent || t.trees_beside_recurrence);
+}
+
+bool target_drafts_trees_by_default(const std::vector<flyx_block>& blocks, const std::vector<Drafter>& drafters) {
+  bool recurrent = false;
+  for (const flyx_block& b : blocks) {
+    if (b.kind == FLYX_BLOCK_REL_ATTN || (b.kind == FLYX_BLOCK_MOE && b.moe.sconv >= 0)) return false;
+    recurrent = recurrent || b.kind == FLYX_BLOCK_GDN;
+  }
+  return std::any_of(drafters.begin(), drafters.end(),
+                     [recurrent](Drafter d) { return drafts_trees_by_default(d, recurrent); });
 }
 
 // Width ladder, driven by drafter traits + target structure (drafter_stop: the checkpoints of its adaptive rounds):
@@ -302,6 +314,18 @@ flyx_lora Tables::lora(const CompanionLora& l, const std::string& name, std::vec
   return a;
 }
 
+void Tables::add_f32(const std::string& name, std::vector<float> values) {
+  if (has(name)) throw std::runtime_error(name + ": the model names a tensor of its own that it already has");
+  const std::vector<float>& kept = owned_.emplace_back(std::move(values));
+  flyx_tensor_view v{};
+  v.dtype = FLYX_DT_F32;
+  v.ndim = 1;
+  v.shape[0] = int64_t(kept.size());
+  v.data = kept.data();
+  v.nbytes = uint64_t(kept.size()) * sizeof(float);
+  add_view(name, v);
+}
+
 // llama.cpp's converter writes two matrices that read the same input as one, their rows one after the other
 // (ggml-org/llama.cpp#31028, #32102: [a | b] along the output rows), from an unquantized checkpoint: a GDN layer's
 // attn_qkv and attn_gate as attn_qkv_gate, ssm_beta and ssm_alpha as ssm_beta_alpha, a dense MLP's ffn_gate and
@@ -354,10 +378,9 @@ int Tables::weight(const std::string& name, std::vector<int64_t> shape, const st
     throw std::runtime_error(name + ": shape " + have + ", the config says " + want);
   }
   flyx_weight w{t, nullptr, nullptr, FLYX_ACT_FORMAT, 0};
-  // In passes of more rows GGML block weights take 8-bit inputs and NVFP4 weights (ModelOpt's or GGML's) NVFP4 ones,
-  // unless the file says otherwise: what their quantizations were made and measured with.
-  // GGML's NVFP4 as llama.cpp reads the same file: NVFP4 inputs in prefill (rounded once from float32, as its FP4
-  // ones), bf16 in rounds (finer than its 8 bits).
+  // In passes of more rows GGML block weights take 8-bit inputs, and NVFP4 matrices (ModelOpt's or GGML's) NVFP4 ones
+  // where set_activations says (rounded once from float32, as llama.cpp's FP4 ones), bf16 in rounds (finer than its
+  // 8 bits).
   const bool fp4 = t->dtype == FLYX_DT_NVFP4 || t->dtype == FLYX_DT_GGML_NVFP4;
   if (flyx_block_values(t->dtype) && !fp4 && !exact_) w.activations = FLYX_ACT_Q8;
   // Asked for, MXFP4 weights (gpt-oss's experts) take bf16 inputs in prefill and rounds, as vLLM gives them, or MXFP8
@@ -365,8 +388,13 @@ int Tables::weight(const std::string& name, std::vector<int64_t> shape, const st
   if (t->dtype == FLYX_DT_GGML_MXFP4 && mxfp4_inputs_ == "bf16") w.activations = FLYX_ACT_BF16;
   if (t->dtype == FLYX_DT_GGML_MXFP4 && mxfp4_inputs_ == "mxfp8") w.activations = FLYX_ACT_MXFP8;
   if (t->dtype == FLYX_DT_GGML_MXFP4 && mxfp4_inputs_ == "mxfp8/q8") w.activations = FLYX_ACT_MXFP8_Q8;
-  // 3D NVFP4 expert tensors keep bf16 activations (finer than FP4 and row-independent across sparse MoE dispatches).
-  if (fp4 && t->ndim == 2 && !exact_ && nvfp4_inputs_) w.activations = FLYX_ACT_NVFP4_BF16;
+  // A matrix whose K the W4A4 kernels do not take keeps bf16 inputs by default; asked for by name, every one takes
+  // NVFP4 ones (its backend refuses what it cannot compute).  3D NVFP4 expert tensors keep FLYX_ACT_FORMAT: their
+  // backend's expert kernels say how they round their inputs (the CUDA option moe_nvfp4).
+  if (fp4 && t->ndim == 2 &&
+      (nvfp4_inputs_ == Nvfp4Inputs::kAll ||
+       (nvfp4_inputs_ == Nvfp4Inputs::kByK && t->shape[1] % kNvfp4InputTile == 0)))
+    w.activations = FLYX_ACT_NVFP4_BF16;
   if (t->dtype == FLYX_DT_NVFP4) {
     w.scale = file_->tensor(name + ".scale");
     w.scale2 = file_->tensor(name + ".scale2");
@@ -421,11 +449,9 @@ bool Tables::set_activations(const std::string& how, const std::string& declared
     return *err = "the file's activations: '" + declared + "' (bf16 or nvfp4)", false;
   exact_ = mode == "exact";
   mxfp4_inputs_ = mode == "bf16" || mode == "mxfp8" || mode == "mxfp8/q8" ? mode : "";
-  // A GGUF file may name tensors whose inputs are not to be rounded to 4 bits (llama.cpp's
-  // general.tensor_extra.prec_a4, false for them; by default NVFP4 weights take FP4 inputs on Blackwell). The
-  // backend rounds one model's NVFP4 inputs one way, so then none are: finer than llama.cpp for the others. A file
-  // whose flags do not name one tensor each is refused whatever the word.
-  bool flagged = false;
+  // A GGUF file may name tensors llama.cpp keeps from FP4 inputs (general.tensor_extra.prec_a4, false for them).
+  // They take NVFP4 inputs here as the others do (below); a file whose flags do not name one tensor each is refused
+  // whatever the word.
   const auto& h = file_->header();
   if (h.contains("gguf") && h.at("gguf").contains("general.tensor_extra.prec_a4")) {
     const auto& g = h.at("gguf");
@@ -433,24 +459,21 @@ bool Tables::set_activations(const std::string& how, const std::string& declared
     if (!g.contains("general.tensor_extra.name") || !flags.is_array() ||
         g.at("general.tensor_extra.name").size() != flags.size())
       return *err = "general.tensor_extra.prec_a4: not one flag a named tensor", false;
-    for (const auto& f : flags) flagged = flagged || (f.is_boolean() && !f.get<bool>());
   }
-  // NVFP4 inputs go through the FP4 tensor cores in tiles of 128 values of K: a GGUF file with a GGML NVFP4 matrix
-  // of another K (a tiny model's 64-wide layers) keeps bf16 inputs for all of them (finer).
-  bool other_k = false;
-  for (const auto& name : file_->tensor_names()) {
-    const flyx_tensor_view* t = file_->tensor(name);
-    other_k = other_k || (t && t->dtype == FLYX_DT_GGML_NVFP4 && (t->ndim == 2 || t->ndim == 3) &&
-                          t->shape[t->ndim - 1] % 128);
-  }
-  // Asked for by name, NVFP4 weights take NVFP4 inputs whatever the file says: a file converted with bf16 inputs
-  // takes them without a second conversion, and neither the device nor the GGUF rules above
-  // take them back. A backend that cannot compute them (no FP4 tensor cores, a K its kernels do not take) refuses the
-  // model at open rather than giving bf16 ones (no silent change of contract). A model without NVFP4
-  // weights is what it is without the word, as with "exact" on a bf16 model: a server that switches models keeps it.
-  // Otherwise a GPU without FP4 tensor cores gives NVFP4 weights bf16 inputs: finer than the 8 bits llama.cpp gives
-  // them there.
-  nvfp4_inputs_ = mode == "nvfp4/bf16" || (declared != "bf16" && fp4_inputs && !flagged && !other_k);
+  // The inputs of 2D NVFP4 weights in passes of more than 16 rows (FLYX_ACT_NVFP4_BF16; bf16 in rounds either way):
+  // - Unset: NVFP4 on a device that computes them (the FP4 tensor cores of sm_120a, RTX 50 series), for each matrix
+  //   whose K the W4A4 kernels take (kNvfp4InputTile), whatever the file declares (a file converted with bf16 inputs,
+  //   a GGUF's prec_a4 flags): the owner's choice (2026-12-19), for the W4A4 prefill's speed there.  A matrix of
+  //   another K (a tiny model's 64-wide layers) keeps bf16 inputs (finer), as does every one on any other device
+  //   (W4A16: finer than the 8 bits llama.cpp gives them there).
+  // - "nvfp4/bf16" (or "nvfp4"): NVFP4 for every one, whatever the file and the device.  A backend that cannot compute
+  //   them (no FP4 tensor cores, a K its kernels do not take) refuses the model at open rather than giving bf16 ones
+  //   (no silent change of contract).  A model without NVFP4 weights is what it is without the word, as with "exact"
+  //   on a bf16 model: a server that switches models keeps it.
+  // - Any other word (exact, bf16, q8, mxfp8, mxfp8/q8): bf16 for every one.
+  nvfp4_inputs_ = mode == "nvfp4/bf16"         ? Nvfp4Inputs::kAll
+                  : mode.empty() && fp4_inputs ? Nvfp4Inputs::kByK
+                                               : Nvfp4Inputs::kNone;
   return true;
 }
 
@@ -484,7 +507,8 @@ int Tables::head_block(int hidden, int vocab, int embed_block_idx, double norm_o
 
 int Tables::attn_block(const std::string& prefix, const AttnBlockSpec& s, const NameFn& n) {
   const int H = s.hidden, q = s.n_heads * s.head_dim, kv = s.n_kv * s.head_dim;
-  const int q_rows = (s.gate == FLYX_GATE_NONE ? 1 : 2) * q;
+  // q's weight holds the gate's rows too, except where the gate has a weight of its own ("attn.gate")
+  const int q_rows = (s.gate == FLYX_GATE_NONE || s.gate == FLYX_GATE_SEPARATE ? 1 : 2) * q;
   flyx_state st{};
   st.kind = FLYX_STATE_KV;
   st.draft = s.draft;
@@ -507,6 +531,7 @@ int Tables::attn_block(const std::string& prefix, const AttnBlockSpec& s, const 
     throw std::logic_error("an attention block reading another's K/V with a k or v of its own");
   a.norm = norm(n(prefix + "in_norm"), H, s.norm_offset, s.eps);
   a.q = weight(n(prefix + "attn.q"), {q_rows, H});
+  a.gate_w = s.gate == FLYX_GATE_SEPARATE ? weight(n(prefix + "attn.gate"), {q, H}) : -1;
   a.k = shared ? -1 : weight(n(prefix + "attn.k"), {kv, H});
   a.v = shared || s.v_from_k ? -1 : weight(n(prefix + "attn.v"), {kv, H});
   a.o = weight(n(prefix + "attn.o"), {H, q});
@@ -561,6 +586,9 @@ void Model::finish(int hidden, int vocab) {
   desc_.weights = tables_.weights.data();
   desc_.states = tables_.states.data();
   desc_.blocks = tables_.blocks.data();
+  std::vector<Drafter> kinds;
+  for (const DrafterBlock& d : drafters_) kinds.push_back(d.kind);
+  draft_trees_by_default_ = target_drafts_trees_by_default(tables_.blocks, kinds);
 }
 
 namespace {
@@ -603,6 +631,7 @@ constexpr ArchEntry kArchitectures[] = {
     {"inkling2_loop", inkling2::open, true, true, true, nullptr},
     {"gpt-oss", gpt_oss::open, true, false, false, nullptr},
     {"gemma4", gemma4::open, true, false, false, nullptr},
+    {"muse-glimmer", muse_glimmer::open, true, true, false, nullptr},
 };
 
 // Other names a GGUF's general.architecture gives a model one of the entries above reads, as llama.cpp names a

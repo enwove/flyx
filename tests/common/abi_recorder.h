@@ -186,6 +186,8 @@ inline std::string gen(const flyx_gen_params* g) {
     const int32_t n = std::max<int32_t>(0, std::min<int32_t>(g->stop_policy->n_buckets, FLYX_MAX_STOP_BUCKETS));
     o << " policy{on=" << g->stop_policy->enabled << " widths=" << array(g->stop_policy->widths, n) << "}";
   }
+  // A tree's calibration is what the engine's rounds taught it: only that one was given is canonical.
+  if (g->tree_calibration) o << " tree_calibration";
   o << "}";
   return o.str();
 }

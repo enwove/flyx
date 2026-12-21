@@ -186,8 +186,8 @@ __device__ __forceinline__ void moe_dp4a_tile(
     for (int c = 0; c < NC; ++c) {
       raw[slot][c] = block_unit<F>(wn[c], dn[c], blk, G);
       if constexpr (EXT_SCALE) {
-        d0[slot][c] = dn[c][blk * F::kScales];
-        if constexpr (F::kScales > 1) d1[slot][c] = dn[c][blk * F::kScales + 1];
+        d0[slot][c] = block_scales<F>(wn[c], dn[c], blk)[0];
+        if constexpr (F::kScales > 1) d1[slot][c] = block_scales<F>(wn[c], dn[c], blk)[1];
       }
     }
   };
@@ -546,8 +546,8 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
       for (int c = 0; c < NC; ++c) {
         raw[slot][c] = block_unit<F>(wn[c], dn[c], blk, G);
         if constexpr (EXT_SCALE) {
-          d0[slot][c] = dn[c][blk * F::kScales];
-          if constexpr (F::kScales > 1) d1[slot][c] = dn[c][blk * F::kScales + 1];
+          d0[slot][c] = block_scales<F>(wn[c], dn[c], blk)[0];
+          if constexpr (F::kScales > 1) d1[slot][c] = block_scales<F>(wn[c], dn[c], blk)[1];
         }
       }
     };
@@ -762,8 +762,8 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const int8_t
         const uint16_t* dn = D + r0 * size_t(units) * F::kScales;
         pre_raw[c] = block_unit<F>(wn, dn, size_t(u), 0);
         if constexpr (EXT_SCALE) {
-          pre_d0[c] = dn[size_t(u) * F::kScales];
-          if constexpr (F::kScales > 1) pre_d1[c] = dn[size_t(u) * F::kScales + 1];
+          pre_d0[c] = block_scales<F>(wn, dn, size_t(u))[0];
+          if constexpr (F::kScales > 1) pre_d1[c] = block_scales<F>(wn, dn, size_t(u))[1];
         }
       }
     }
@@ -814,8 +814,8 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const int8_t
           const uint16_t* dn = D + r0 * size_t(units) * F::kScales;
           raw_buf[c] = block_unit<F>(wn, dn, size_t(u), 0);
           if constexpr (EXT_SCALE) {
-            d0_buf[c] = dn[size_t(u) * F::kScales];
-            if constexpr (F::kScales > 1) d1_buf[c] = dn[size_t(u) * F::kScales + 1];
+            d0_buf[c] = block_scales<F>(wn, dn, size_t(u))[0];
+            if constexpr (F::kScales > 1) d1_buf[c] = block_scales<F>(wn, dn, size_t(u))[1];
           }
         }
       }
@@ -1022,8 +1022,8 @@ __device__ __forceinline__ MoeBlockAhead<F> moe_block_ahead(const uint8_t* __res
                                                             const uint16_t* __restrict__ dn, int blk, int t4) {
   MoeBlockAhead<F> a;
   a.raw = block_load<F>(wn, dn, size_t(blk), t4);
-  a.s0 = scale_of<F>(dn, size_t(blk) * F::kScales);
-  a.s1 = F::kScales > 1 ? scale_of<F>(dn, size_t(blk) * F::kScales + 1) : 0.f;
+  a.s0 = block_scale<F>(wn, dn, size_t(blk), 0);
+  a.s1 = F::kScales > 1 ? block_scale<F>(wn, dn, size_t(blk), 1) : 0.f;
   return a;
 }
 // The 8 units of a span a stream group takes (8 sg + s, s < 8, of span j: 8 / GROUPS blocks from base_blk, those
@@ -1047,8 +1047,8 @@ __device__ __forceinline__ void moe_unit_walk(const Tables& T, const typename F:
     if constexpr (BPW > 1) {
       if (bi + 1 < BPW && b_idx + 1 < blocks) {
         cur = block_load<F>(wn, dn, size_t(b_idx + 1), t4);
-        s0_cur = scale_of<F>(dn, size_t(b_idx + 1) * F::kScales);
-        s1_cur = F::kScales > 1 ? scale_of<F>(dn, size_t(b_idx + 1) * F::kScales + 1) : 0.f;
+        s0_cur = block_scale<F>(wn, dn, size_t(b_idx + 1), 0);
+        s1_cur = F::kScales > 1 ? block_scale<F>(wn, dn, size_t(b_idx + 1), 1) : 0.f;
       }
     }
 #pragma unroll
@@ -1275,9 +1275,7 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
 // 16 / MT warps take 8 columns at a time, `sets` times: a warp takes the MMA kernel's four warps' stream groups in
 // turn (their trees in registers, then the tree's last two steps), a unit's weights decoded once for its MT tiles of
 // 16 rows, so the rows are staged once for 128 sets / MT columns, not once a span for 16, with no barrier a span.  K
-// up to kMoeWideMaxK: the rows' values, scales and sums in shared memory (moe_wide_layout).
-constexpr int kMoeWideMaxK = 4096;
-constexpr size_t kMoeWideMaxSmem = 96 * 1024;
+// as long as the rows' values, scales and sums fit a block's shared memory (moe_wide_layout; moe_wide_room).
 struct MoeWideLayout {
   int lda, dld, sld;  // a row's bytes of values (K rounded up to 128 and 32 more: 8 rows' uint2 loads avoid
                       // bank conflicts), words of scales (odd), of sums (twice odd)
@@ -1476,8 +1474,8 @@ __device__ __forceinline__ void step_a16h_smem(const Tables& T, const typename F
   const int G = lane % GROUPS;
   const size_t blk = size_t(u / GROUPS);
   const typename F::Unit raw = block_unit<F>(w_row, d_row, blk, G);
-  const float d0 = scale_bits<F>(d_row[blk * F::kScales]);
-  const float d1 = F::kScales > 1 ? scale_bits<F>(d_row[blk * F::kScales + 1]) : 0.f;
+  const float d0 = scale_bits<F>(block_scales<F>(w_row, d_row, blk)[0]);
+  const float d1 = F::kScales > 1 ? scale_bits<F>(block_scales<F>(w_row, d_row, blk)[1]) : 0.f;
   uint32_t w[8];
   float f[2], m[2];
   F::unit_codes(T, local, raw, G, w);
@@ -1707,7 +1705,21 @@ constexpr int kMoeMmaCT = std::is_same_v<F, FMXFP4> ? 8 : 2;
 // rows, 14 -> 19 TOPS), else 16.  The same bits at every height: a row's sums are its own.
 template <class F>
 int moe_wide_rows(int M, int n_experts, int K) {
-  return M >= 32 * n_experts && K <= 1536 && moe_wide_layout<F>(K, 32).bytes <= kMoeWideMaxSmem ? 32 : 16;
+  return M >= 32 * n_experts && K <= 1536 && moe_wide_layout<F>(K, 32).bytes <= device_max_smem_optin() ? 32 : 16;
+}
+
+// The dynamic shared memory an instance of the wide kernel may take: the device's opt-in limit for a block
+// (cudaDevAttrMaxSharedMemoryPerBlockOptin, device_max_smem_optin: 99 KB on sm_86, sm_89 and sm_120, 163 KB on A100,
+// 227 KB on H100 and B200; the kernel declares no static shared memory), opted in once, else a block's default 48 KB.
+// A task's rows of K past 4,096 thus stay on the wide kernel where the device holds them (H100's and B200's rows of
+// 6,144 and 7,168 values), the MMA kernel past it: the same bits either way.
+template <class F, bool FUSE_ACT, int MT, bool MACT>
+size_t moe_wide_room() {
+  static const size_t room = [] {
+    const size_t optin = device_max_smem_optin();
+    return set_dynamic_smem(k_moe_blocks_q8_wide<F, FUSE_ACT, MT, MACT>, optin) ? optin : size_t(48 * 1024);
+  }();
+  return room;
 }
 
 // The MMA kernels on tasks of `rows` rows (16, or 32 where moe_wide_rows gives them: always the wide kernel's two
@@ -1736,15 +1748,13 @@ void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
   const bool cheap = F::kValues == 32 && F::kFlatRun == 0;
   const bool dense = kMoeMmaCT<F> == 2 && max_tiles >= 4 * W.n_experts;
   const bool wide = !cheap || K <= 1024 || rows == 32 || dense;
-  if (wide && K <= kMoeWideMaxK && lay.bytes <= kMoeWideMaxSmem) {
+  const size_t room = rows == 32 ? moe_wide_room<F, FUSE_ACT, 2, MACT>() : moe_wide_room<F, FUSE_ACT, 1, MACT>();
+  if (wide && lay.bytes <= room) {
     // A warp's column sets: 4 where there are many tasks (an RTX 5060 Ti, 26B-A4B's experts in a pass of 4096 rows:
     // 26 -> 28 TOPS gate|up, 13 -> 14 down; at 256 rows one is as fast), so its block stages its rows for 512 columns
     const int N_work = FUSE_ACT ? I_or_H : W.N, sets = max_tiles >= 1024 ? 4 : 1;
     auto run = [&](auto mt) {
       constexpr int MT = decltype(mt)::value;
-      static const bool ready =
-          set_dynamic_smem(k_moe_blocks_q8_wide<F, FUSE_ACT, MT, MACT>, kMoeWideMaxSmem);
-      (void)ready;
       k_moe_blocks_q8_wide<F, FUSE_ACT, MT, MACT>
           <<<dim3(ceil_div(N_work, 128 / MT * sets), max_tiles), 512 / MT, lay.bytes, st>>>(
               block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
@@ -1906,8 +1916,8 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
 #pragma unroll
     for (int p = 0; p < NP; ++p) {
       ahead[p].raw = block_load<F>(wn[p], dn[p], size_t(blk), t4);
-      ahead[p].s0 = scale_of<F>(dn[p], size_t(blk) * F::kScales);
-      ahead[p].s1 = F::kScales > 1 ? scale_of<F>(dn[p], size_t(blk) * F::kScales + 1) : 0.f;
+      ahead[p].s0 = block_scale<F>(wn[p], dn[p], size_t(blk), 0);
+      ahead[p].s1 = F::kScales > 1 ? block_scale<F>(wn[p], dn[p], size_t(blk), 1) : 0.f;
     }
   };
   auto compute = [&](int j, int buf) {
@@ -1946,8 +1956,8 @@ __global__ void __launch_bounds__(32 * kMmqWarps)
 #pragma unroll
           for (int p = 0; p < NP; ++p) {
             cur[p] = block_load<F>(wn[p], dn[p], size_t(b_idx + 1), t4);
-            s0[p] = scale_of<F>(dn[p], size_t(b_idx + 1) * F::kScales);
-            s1[p] = F::kScales > 1 ? scale_of<F>(dn[p], size_t(b_idx + 1) * F::kScales + 1) : 0.f;
+            s0[p] = block_scale<F>(wn[p], dn[p], size_t(b_idx + 1), 0);
+            s1[p] = F::kScales > 1 ? block_scale<F>(wn[p], dn[p], size_t(b_idx + 1), 1) : 0.f;
           }
         }
       }
@@ -2469,7 +2479,7 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
                            std::to_string(F::kDtype));
 }
 
-template <class F, int U = 1>
+template <class F, int U = 1, int U_MULTI = U>
 void launch_dp4a_q8_q8out(const Tables& T, const ExpertMat& W, int I, int K, const int* eidx, int rows, int top_k,
                           MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
                           bool exact_situ = false, BankRange bank = {}, const ExpertMat* W_up = nullptr,
@@ -2490,7 +2500,7 @@ void launch_dp4a_q8_q8out(const Tables& T, const ExpertMat& W, int I, int K, con
                      sc->n_tasks, sc->pairs, top_k, moe_blocks_beta(mact), moe_situ_linear_beta(mact), q8_out,
                      int(exact_situ), bank_first, bank_count, mact, gt_val, gt_up_val);
   } else {
-    launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, false, U>, dim3(max_tiles, nx), dim3(32 * 16), L, T,
+    launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, false, U_MULTI>, dim3(max_tiles, nx), dim3(32 * 16), L, T,
                      sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, N_exp, I, K,
                      eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k, moe_blocks_beta(mact), moe_situ_linear_beta(mact),
                      q8_out, int(exact_situ), bank_first, bank_count, mact, gt_val, gt_up_val);

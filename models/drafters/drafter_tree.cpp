@@ -273,9 +273,10 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       out.push_back(std::move(h));
     } else if (blk.kind == FLYX_BLOCK_DFLASH2) {
       const auto& df = blk.dflash2;
+      const bool has_selector_codebooks = df.sel_rank > 0 && (df.sel_pred >= 0 || df.sel_succ >= 0);
       DrafterWeightPart h =
           make_header(b, "DFlash2 shared weights",
-                      sum({df.hidden_norm.w, df.norm.w, df.fc, df.sel_hid, df.sel_pred, df.sel_succ}),
+                      sum({df.hidden_norm.w, df.norm.w, df.fc, df.sel_hid}),
                       /*read_by_ctx=*/true);
       if (df.layers > 0 && df.head_dim > 0)  // every layer's K norm, stacked for the context step
         h.bytes += aligned_buf(uint64_t(df.layers) * uint64_t(df.head_dim) * sizeof(float));
@@ -294,6 +295,22 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                   sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.attn_conv_base, l.mlp_conv_base, l.q, l.k,
                        l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj}),
                   /*read_by_ctx=*/false);
+      }
+      // Selector codebooks (sel_pred + sel_succ): accessed only in draft selector_walk/selector_tree (1 pred row +
+      // sel_topk succ rows per draft step), never in prefill context.  Splitting them into their own decode-only part
+      // with sparse_read_bytes_per_step lets the planner keep them GPU-resident when VRAM is ample and place them in
+      // pinned host_read when VRAM is tight.
+      if (has_selector_codebooks) {
+        DrafterWeightPart cb =
+            make_header(b, "DFlash2 selector codebooks", sum({df.sel_pred, df.sel_succ}), /*read_by_ctx=*/false);
+        // k_selector_walk / k_selector_tree always store and read sel_pred and sel_succ as bf16 [vocab, sel_rank]:
+        // each draft step touches 1 pred row and sel_topk succ rows.
+        const uint64_t row_bytes = uint64_t(df.sel_rank) * sizeof(uint16_t);
+        const uint64_t pred_row = (df.sel_pred >= 0 && bytes(df.sel_pred) > 0) ? row_bytes : 0;
+        const uint64_t succ_row = (df.sel_succ >= 0 && bytes(df.sel_succ) > 0) ? row_bytes : 0;
+        const uint64_t per_step = pred_row + uint64_t(std::max(df.sel_topk, 1)) * succ_row;
+        cb.sparse_read_bytes_per_step = cb.bytes > 0 ? std::min(cb.bytes, std::max<uint64_t>(per_step, 1)) : 0;
+        out.push_back(std::move(cb));
       }
     } else if (blk.kind == FLYX_BLOCK_DSPINE) {
       const auto& sp = blk.dspine;

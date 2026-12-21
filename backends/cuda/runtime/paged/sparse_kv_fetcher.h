@@ -47,16 +47,10 @@ TransferLanes* paged_lanes(const flyx_bmodel* m) noexcept;
 // its bytes unknown).
 SparseKvHome strata_page_home(const KvBuf& b);
 SparseKvHome qsa_exact_home(const QsaCache& c, int cap = 0);
-// A session's sparse homes (every pageable Strata layer's, every hosted QSA layer's), summed by indexer.
-SparseHomeBudget sparse_home_budget(const flyx_seq* s);
-// Shadow accounting: `home`'s traits against what was allocated for it (home_bytes_match).  Counts the check and any
-// mismatch (home_reconcile_for_test); a mismatch is reported on stderr when `verbose`.  Changes nothing.
+// Shadow accounting: `home`'s traits against what was allocated for it (home_bytes_match); a mismatch is reported on
+// stderr when `verbose`.  Changes nothing.
 void reconcile_home_bytes(const SparseKvHome& home, const HomeAllocated& allocated, bool verbose,
                           const char* where) noexcept;
-struct HomeReconcileCounts {
-  uint64_t checked = 0, mismatched = 0;
-};
-HomeReconcileCounts home_reconcile_for_test();
 
 // Positions [lo, hi) (none before the home's origin) between a home and the device cells `cells` (KvRef::slot_of's
 // ring: KvBuf::ref()), run by run (for_each_cell_run): K, V, then the scales of an FP8 home, ordered on stream `st`.

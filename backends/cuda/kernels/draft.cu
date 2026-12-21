@@ -9,6 +9,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/norm.cuh"
+#include "ops/draft/ref.h"
 #include "ops/sampling/sampling.h"
 
 namespace flyx::cuda {
@@ -123,6 +124,11 @@ __device__ __forceinline__ float dflash2_score(float u, float e, float softcap, 
   return u + e;
 }
 
+// Maximum selector rank cached per step in k_selector_walk's dynamic shared memory (32 KiB of bf16, fitting beside
+// score[kWalkMax] inside every GPU's default 48 KiB shared-memory budget without opt-in). Larger ranks fall back to
+// reading pred directly from global/host-mapped memory.
+constexpr int kMaxSelPredSmem = 16384;
+
 // One block of 32 * min(k, 32) threads: warp w scores candidates w, w + 32, ...; thread 0 takes the best (the first
 // on ties).  Sampling (G's temperature > 0): the scores coupled to the target's noise (ops::coupled_draft_score).
 __global__ void k_selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
@@ -131,6 +137,9 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
                                 float* margin_out) {
   pdl_trigger();
   const float T = G ? G->temperature : 0.f;
+  extern __shared__ __align__(16) unsigned char walk_smem[];
+  bf16* s_pr = reinterpret_cast<bf16*>(walk_smem);
+  const bool cache_pr = rank > 0 && rank <= kMaxSelPredSmem && pred != nullptr;
   __shared__ float score[kWalkMax];
   __shared__ int prev;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
@@ -148,8 +157,14 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
   if (threadIdx.x == 0) prev = P->anchor;
   __syncthreads();
   for (int s = 0; s < width; ++s) {
-    // rank 0 (no selector): the candidates' logits alone, no selector weights read
+    // rank 0 (no selector): the candidates' logits alone, no selector weights read.
+    // Otherwise load pred[prev] once per step into shared memory so all warps reuse it without redundant DRAM/PCIe reads.
     const bf16* pr = rank ? pred + size_t(prev) * rank : nullptr;
+    if (cache_pr) {
+      for (int i = threadIdx.x; i < rank; i += blockDim.x) s_pr[i] = pr[i];
+      __syncthreads();
+      pr = s_pr;
+    }
     const float* hs = rank ? hid + size_t(s) * rank : nullptr;
     for (int c = warp; c < k; c += warps) {
       const int cid = cand[s * k + c];
@@ -184,21 +199,28 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
   }
 }
 
-// ops/draft/ref.h's best_first_tree on the selector's scores (the walk's chain, then branches best first), the tree
-// written as the round reads it (TreeRows).  One block of 32 * min(k, 32) threads: warp w scores candidates w, w + 32,
-// ... of the node being expanded (as k_selector_walk does), the block normalises them, warp 0 picks the next node.
-// With the test's drafts (P->oracle_len), a chain of them.
+// ops/draft/ref.h's best_first_tree on the selector's scores: each edge rated by the launch's calibration (calib, a
+// device copy of flyx_tree_calibration; null: the identity), every draft the most valuable child not yet taken, then
+// the rows put chain first, the tree written as the round reads it (TreeRows).  One block of 32 * min(k, 32) threads:
+// warp w scores candidates w, w + 32, ... of the node being expanded (as k_selector_walk does, coupled to the target's
+// noise when sampling), the block normalises them into edges, warp 0 picks the next node.  prob_out[i]: draft i's own
+// edge probability (inverted from its edge; 0 for a duplicate), margin_out 0.  With the test's drafts
+// (P->oracle_len), a chain of them.
 __global__ void k_selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
                                 int rank, const bf16* pred, const bf16* succ, int width, int depths,
                                 const int* oracle, int* drafts, TreeRows* tree, float softcap, int softcap_mode,
-                                const DevGen* G) {
+                                const DevGen* G, bool cache_pr, const flyx_tree_calibration* calib, float* prob_out,
+                                float* margin_out) {
   pdl_trigger();
   constexpr int kRows = FLYX_MAX_ROWS;
   extern __shared__ float tree_smem[];
-  float* val = tree_smem;              // [kRows * k]: node n's child c at n * k + c; -inf: none, or taken
-  float* score = tree_smem + kRows * k;  // [k]: the node being expanded, its candidates' scores
-  __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows];
-  __shared__ float row_val[kRows];
+  // [kRows * k]: the edge from node n to its child c at n * k + c; -inf: none (a node at depth `depths` and a
+  // duplicate keep their rows -inf), or taken.  A child's value is its parent's (row_val) plus its edge.
+  float* val = tree_smem;
+  float* score = tree_smem + kRows * k;             // [k]: the node being expanded, its candidates' pick scores
+  bf16* s_pr = reinterpret_cast<bf16*>(score + k);  // [rank] when cache_pr: cached pred[row_tok[n]]
+  __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows], order[kRows], at[kRows];
+  __shared__ float row_val[kRows], row_q[kRows];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
   for (int i = threadIdx.x; i < kRows * k; i += blockDim.x) val[i] = -INFINITY;
   for (int i = threadIdx.x; i < kRows * kRows; i += blockDim.x) tree->path[i / kRows][i % kRows] = 0;
@@ -207,29 +229,40 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
     row_parent[0] = -1;
     row_depth[0] = 0;
     row_val[0] = 0.f;
+    row_q[0] = 0.f;
   }
   __syncthreads();
   if (P->oracle_len > 0) {
     if (threadIdx.x == 0)
       for (int i = 0; i < width; ++i) {
         const int pos = P->position + 1 + i;
-        drafts[i] = pos < P->oracle_len ? oracle[pos] : 0;
+        row_tok[i + 1] = pos < P->oracle_len ? oracle[pos] : 0;
         row_parent[i + 1] = i;
         row_depth[i + 1] = i + 1;
+        row_q[i + 1] = 0.f;
       }
   } else {
     const float T = G ? G->temperature : 0.f;
     for (int n = 0; n < width; ++n) {
       const int d = row_depth[n];
-      if (d < depths) {  // node n's children: their log-probabilities over the node's k candidates
+      if (d < depths && row_val[n] > -INFINITY) {  // node n's children: their edges over the node's k candidates
         const bf16* pr = rank ? pred + size_t(row_tok[n]) * rank : nullptr;
+        if (cache_pr) {
+          for (int i = threadIdx.x; i < rank; i += blockDim.x) s_pr[i] = pr[i];
+          __syncthreads();
+          pr = s_pr;
+        }
         const float* hs = rank ? hid + size_t(d) * rank : nullptr;
         for (int c = warp; c < k; c += warps) {
-          const bf16* sc = rank ? succ + size_t(cand[d * k + c]) * rank : nullptr;
+          const int cid = cand[d * k + c];
+          const bf16* sc = rank ? succ + size_t(cid) * rank : nullptr;
           float e = 0.f;
           for (int i = lane; i < rank; i += 32) e += __bfloat162float(pr[i]) * hs[i] * __bfloat162float(sc[i]);
           e = warp_sum(e);
-          if (lane == 0) score[c] = dflash2_score(unary[d * k + c], e, softcap, softcap_mode);
+          if (lane == 0) {
+            const float v = dflash2_score(unary[d * k + c], e, softcap, softcap_mode);
+            score[c] = T > 0.f ? ops::coupled_draft_score(v, T, G->seed, int64_t(P->position) + 1 + d, cid) : v;
+          }
         }
         __syncthreads();
         float m = -INFINITY;
@@ -238,36 +271,31 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
         float z = 0.f;
         for (int c = threadIdx.x; c < k; c += blockDim.x) z += expf(score[c] - m);
         z = block_sum(z);
-        for (int c = threadIdx.x; c < k; c += blockDim.x) val[n * k + c] = row_val[n] + (score[c] - m - logf(z));
+        const int at_d = d < kRows - 1 ? d : kRows - 1;
+        const float ca = calib ? fminf(fmaxf(calib->a[at_d], FLYX_TREE_SLOPE_MIN), FLYX_TREE_SLOPE_MAX) : 1.f;
+        const float cb = calib ? fminf(fmaxf(calib->b[at_d], -FLYX_TREE_BIAS_MAX), FLYX_TREE_BIAS_MAX) : 0.f;
+        const float lz = logf(z);
+        for (int c = threadIdx.x; c < k; c += blockDim.x) {
+          const float lq = score[c] - m - lz;
+          float edge = -INFINITY;
+          if (lq > -INFINITY) {  // tree_edge: log sigmoid(a x + b), x = logit(q) (q = 1: +inf, the edge 0)
+            const float y = ca * (lq - log1pf(-expf(lq))) + cb;
+            edge = y < 0.f ? y - log1pf(expf(y)) : -log1pf(expf(-y));
+          }
+          val[n * k + c] = edge;
+        }
       }
       __syncthreads();
-      if (T > 0.f && n < min(width, depths)) {  // the trunk, sampling: the walk's coupled choice (k_selector_walk)
-        if (threadIdx.x == 0) {
-          int best = 0;
-          float bs = -INFINITY;
-          for (int c = 0; c < k; ++c) {
-            const float v =
-                ops::coupled_draft_score(score[c], T, G->seed, int64_t(P->position) + 1 + d, cand[d * k + c]);
-            if (v > bs) bs = v, best = c;
-          }
-          const int r = n + 1, bi = n * k + best;
-          row_parent[r] = n;
-          row_tok[r] = cand[d * k + best];
-          row_val[r] = val[bi];
-          val[bi] = -INFINITY;
-          row_depth[r] = d + 1;
-          drafts[n] = row_tok[r];
-        }
-        __syncthreads();
-        continue;
-      }
-      if (warp == 0) {  // the highest-valued child: ties to the lower index (the earlier node, the lower candidate)
-        // The trunk (the walk's chain): node n's children only, node n being the trunk's last.
-        const int from = n < min(width, depths) ? n * k : 0;
+      if (warp == 0) {  // the most valuable child: ties to the lower index (the earlier node, the lower candidate)
         float bv = -INFINITY;
         int bi = -1;
-        for (int i = from + lane; i < (n + 1) * k; i += 32)
-          if (val[i] > bv) bv = val[i], bi = i;
+        for (int u = 0; u <= n; ++u) {
+          const float base = row_val[u];
+          for (int c = lane; c < k; c += 32) {
+            const int i = u * k + c;
+            if (val[i] > -INFINITY && (bi < 0 || base + val[i] > bv)) bv = base + val[i], bi = i;
+          }
+        }
         for (int o = 16; o > 0; o >>= 1) {
           const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
           const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
@@ -279,30 +307,60 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
             row_parent[r] = 0;
             row_tok[r] = cand[0];
             row_val[r] = -INFINITY;
+            row_q[r] = 0.f;
           } else {
-            const int u = bi / k;
+            const int u = bi / k, du = row_depth[u];
+            const int at_u = du < kRows - 1 ? du : kRows - 1;
+            const float ca = calib ? fminf(fmaxf(calib->a[at_u], FLYX_TREE_SLOPE_MIN), FLYX_TREE_SLOPE_MAX) : 1.f;
+            const float cb = calib ? fminf(fmaxf(calib->b[at_u], -FLYX_TREE_BIAS_MAX), FLYX_TREE_BIAS_MAX) : 0.f;
+            // The edge's own probability back from its value: y = e - log(1 - e^e), x = (y - b) / a, q = sigmoid(x).
+            const float e = val[bi], miss = -expm1f(e);
+            const float x = ((miss > 0.f ? e - logf(miss) : INFINITY) - cb) / ca;
             row_parent[r] = u;
-            row_tok[r] = cand[row_depth[u] * k + bi % k];
+            row_tok[r] = cand[du * k + bi % k];
             row_val[r] = bv;
+            row_q[r] = 1.f / (1.f + expf(-x));
             val[bi] = -INFINITY;
           }
           row_depth[r] = row_depth[row_parent[r]] + 1;
-          drafts[n] = row_tok[r];
         }
       }
       __syncthreads();
     }
   }
   __syncthreads();
-  if (threadIdx.x == 0) {  // as set_tree writes a given tree
+  if (threadIdx.x == 0) {
+    // Chain first (best_first_tree): from the anchor down each node's first child taken, then the rest as taken.
+    for (int r = 0; r <= width; ++r) at[r] = -1;
+    int n_order = 0;
+    order[n_order] = 0;
+    at[0] = n_order++;
+    for (int u = 0;;) {
+      int next = -1;
+      for (int r = 1; r <= width && next < 0; ++r)
+        if (row_parent[r] == u && at[r] < 0) next = r;
+      if (next < 0) break;
+      order[n_order] = next;
+      at[next] = n_order++;
+      u = next;
+    }
+    for (int r = 1; r <= width; ++r)
+      if (at[r] < 0) {
+        order[n_order] = r;
+        at[r] = n_order++;
+      }
+    // as set_tree writes a given tree
     tree->n = width + 1;
     tree->n_taken = 0;
     tree->depth[0] = 0;
-    for (int r = 1; r <= width; ++r) {
-      const int p = row_parent[r];
-      tree->depth[r] = row_depth[r];
-      for (int d = 0; d < row_depth[p] + 1; ++d) tree->path[r][d] = tree->path[p][d];
-      tree->path[r][row_depth[r]] = static_cast<unsigned char>(r);
+    for (int j = 1; j <= width; ++j) {
+      const int r = order[j], p = at[row_parent[r]], dj = row_depth[r];
+      drafts[j - 1] = row_tok[r];
+      if (prob_out) prob_out[j - 1] = row_q[r];
+      if (margin_out) margin_out[j - 1] = 0.f;
+      tree->depth[j] = dj;
+      for (int d = 0; d < dj; ++d) tree->path[j][d] = tree->path[p][d];
+      tree->path[j][dj] = static_cast<unsigned char>(j);
     }
   }
 }
@@ -340,14 +398,15 @@ __global__ void k_tap_hc_mean(const float* x, int H, int streams, float* feats, 
   }
 }
 
-// grid (layers * nkv, rows); block hd.
-__global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int nkv, int hd,
-                               const DevParams* P, int pos_sel, int skip_if_noop, kv16* dK, kv16* dV,
-                               size_t layer_stride, const double* rope, int ring) {
-  pdl_trigger();
+// A block's head of row r of kv (layer and head by blockIdx.x) into a sequence's caches: k_draft_ctx_kv's, and
+// k_draft_ctx_kv_seqs' for its sequence (the same code in both kernels).
+__device__ __forceinline__ void draft_ctx_kv_block(const float* kv, int ld, const float* k_norms, float eps,
+                                                   double theta, int nkv, int hd, const DevParams* P, int pos_sel,
+                                                   int skip_if_noop, kv16* dK, kv16* dV, size_t layer_stride,
+                                                   const double* rope, int ring, int r) {
   extern __shared__ float sh[];
   if (skip_if_noop && P->noop) return;
-  const int layer = blockIdx.x / nkv, kh = blockIdx.x - layer * nkv, r = blockIdx.y, d = threadIdx.x;
+  const int layer = blockIdx.x / nkv, kh = blockIdx.x - layer * nkv, d = threadIdx.x;
   const int pos = (pos_sel == kPosStart ? P->start : P->position) + r;
   const float* row = kv + size_t(r) * ld + size_t(layer) * 2 * nkv * hd;
   const float v = row[kh * hd + d];
@@ -364,6 +423,26 @@ __global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, fl
   const size_t at = size_t(layer) * layer_stride + (size_t(cell) * nkv + kh) * hd + d;
   dK[at] = kv16_of(out);
   dV[at] = kv16_of(row[nkv * hd + kh * hd + d]);
+}
+
+// grid (layers * nkv, rows); block hd.
+__global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int nkv, int hd,
+                               const DevParams* P, int pos_sel, int skip_if_noop, kv16* dK, kv16* dV,
+                               size_t layer_stride, const double* rope, int ring) {
+  pdl_trigger();
+  draft_ctx_kv_block(kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dK, dV, layer_stride, rope, ring,
+                     blockIdx.y);
+}
+
+// grid (layers * nkv, a sequence's rows at most, sequences); block hd.  Row blockIdx.y of sequence blockIdx.z.
+__global__ void k_draft_ctx_kv_seqs(const __grid_constant__ CtxKvSeqs t, const float* kv, int ld,
+                                    const float* k_norms, float eps, double theta, int nkv, int hd, int pos_sel,
+                                    int skip_if_noop, const double* rope) {
+  pdl_trigger();
+  const CtxKvSeq& q = t.e[blockIdx.z];
+  if (int(blockIdx.y) >= q.rows) return;
+  draft_ctx_kv_block(kv + size_t(q.first) * ld, ld, k_norms, eps, theta, nkv, hd, q.P, pos_sel, skip_if_noop, q.dK,
+                     q.dV, q.layer_stride, rope, q.ring, blockIdx.y);
 }
 
 constexpr int kMtpThreads = 512;
@@ -471,15 +550,30 @@ __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather_hc(const DevParams* 
   mtp_gather_row(e, ef, h, we, wh_c, offset, eps, H, cat + size_t(blockIdx.x) * 2 * H);
 }
 
-__global__ void k_hring_put(const DevParams* P, int pos_sel, int skip_if_noop, const float* hn, int ldh, int rows,
-                            float* hring, int H) {
-  pdl_trigger();
+// A block's row r of a sequence's `rows` rows of hn into its ring: k_hring_put's, and k_hring_put_seqs' for its
+// sequence (the same code in both kernels).
+__device__ __forceinline__ void hring_put_block(const DevParams* P, int pos_sel, int skip_if_noop, const float* hn,
+                                                int ldh, int rows, float* hring, int H, int r) {
   if (skip_if_noop && P->noop) return;
-  const int r = blockIdx.x;
   if (r < rows - kHring) return;  // only the last kHring rows land in the ring
   const int base = pos_sel == kPosStart ? P->start : P->position;
   float* dst = hring + size_t((base + r) % kHring) * H;
   for (int c = threadIdx.x; c < H; c += blockDim.x) dst[c] = hn[size_t(r) * ldh + c];
+}
+
+__global__ void k_hring_put(const DevParams* P, int pos_sel, int skip_if_noop, const float* hn, int ldh, int rows,
+                            float* hring, int H) {
+  pdl_trigger();
+  hring_put_block(P, pos_sel, skip_if_noop, hn, ldh, rows, hring, H, blockIdx.x);
+}
+
+// grid (a sequence's rows at most, sequences).  Row blockIdx.x of sequence blockIdx.y.
+__global__ void k_hring_put_seqs(const __grid_constant__ HringSeqs t, int pos_sel, int skip_if_noop, const float* hn,
+                                 int ldh, int H) {
+  pdl_trigger();
+  const HringSeq& q = t.e[blockIdx.y];
+  if (int(blockIdx.x) >= q.rows) return;
+  hring_put_block(q.P, pos_sel, skip_if_noop, hn + size_t(q.first) * ldh, ldh, q.rows, q.hring, H, blockIdx.x);
 }
 
 // The hidden row 0 of mtp_gather reads (h0, else the ring's at base - 1) copied to out.
@@ -543,6 +637,18 @@ void mtp_gather(const DevParams* P, int pos_sel, bool skip_if_noop, const float*
 void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int rows, float* hring,
                int H, cudaStream_t st) {
   k_hring_put<<<rows, 256, 0, st>>>(P, pos_sel, skip_if_noop, hn, ldh, rows, hring, H);
+}
+
+void hring_put_seqs(const HringSeq* seqs, int n, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int H,
+                    cudaStream_t st) {
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("hring_put_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  HringSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  int rows = 0;
+  for (int i = 0; i < n; ++i) rows = std::max(rows, t.e[i].rows);
+  if (rows > 0) k_hring_put_seqs<<<dim3(rows, n), 256, 0, st>>>(t, pos_sel, skip_if_noop, hn, ldh, H);
 }
 
 void pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* hring, int H, float* out,
@@ -613,31 +719,41 @@ void selector_walk(const DevParams* P, const int* cand, const float* unary, int 
                    float softcap, int softcap_mode, const DevGen* G, float* prob_out, float* margin_out) {
   if (k < 1 || k > kWalkMax || width < 1 || width > FLYX_MAX_WIDE_ROWS)
     throw std::runtime_error("selector_walk: candidates or width out of range");
-  k_selector_walk<<<1, 32 * std::min(k, 32), 0, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, oracle,
-                                                      drafts, softcap, softcap_mode, G, prob_out, margin_out);
+  const size_t smem = (rank > 0 && rank <= kMaxSelPredSmem && pred != nullptr) ? size_t(rank) * sizeof(bf16) : 0;
+  k_selector_walk<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, oracle,
+                                                         drafts, softcap, softcap_mode, G, prob_out, margin_out);
 }
 
 namespace {
 
-// The dynamic shared memory a tree of k candidates a position takes (kWalkMax: 69 KB), within what the device gives
-// the kernel beside its static shared memory (optin_dynamic_smem, opted in to once).
-size_t tree_shared_bytes(int k) {
+// The dynamic shared memory a tree of k candidates a position takes (kWalkMax: 69 KB), plus rank bf16s for caching
+// pred[row_tok[n]] once per expansion when it fits in the device's opt-in room beside static shared memory.
+size_t tree_shared_bytes(int k, int rank, bool has_pred, bool* cache_pr) {
   static const int room = optin_dynamic_smem(k_selector_tree);
-  const size_t bytes = (size_t(FLYX_MAX_ROWS) + 1) * size_t(k) * sizeof(float);
-  if (bytes > size_t(room)) throw std::runtime_error("selector_tree: the device takes no tree this wide");
-  return bytes;
+  const size_t base = (size_t(FLYX_MAX_ROWS) + 1) * size_t(k) * sizeof(float);
+  if (base > size_t(room)) throw std::runtime_error("selector_tree: the device takes no tree this wide");
+  const size_t pr_bytes = (rank > 0 && has_pred) ? size_t(rank) * sizeof(bf16) : 0;
+  if (pr_bytes > 0 && pr_bytes <= size_t(room) - base) {
+    if (cache_pr) *cache_pr = true;
+    return base + pr_bytes;
+  }
+  if (cache_pr) *cache_pr = false;
+  return base;
 }
 
 }  // namespace
 
 void selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, int depths, const int* oracle, int* drafts,
-                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G) {
+                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G,
+                   const flyx_tree_calibration* calib, float* prob_out, float* margin_out) {
   if (k < 1 || k > kWalkMax || width < 1 || width >= FLYX_MAX_ROWS)
     throw std::runtime_error("selector_tree: candidates or width out of range");
-  k_selector_tree<<<1, 32 * std::min(k, 32), tree_shared_bytes(k), st>>>(P, cand, unary, k, hid, rank, pred, succ,
-                                                                         width, depths, oracle, drafts, tree, softcap,
-                                                                         softcap_mode, G);
+  bool cache_pr = false;
+  const size_t smem = tree_shared_bytes(k, rank, pred != nullptr, &cache_pr);
+  k_selector_tree<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, depths,
+                                                         oracle, drafts, tree, softcap, softcap_mode, G, cache_pr,
+                                                         calib, prob_out, margin_out);
 }
 
 void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams) {
@@ -664,6 +780,20 @@ void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, doub
   k_draft_ctx_kv<<<dim3(layers * nkv, rows), hd, hd * sizeof(float), st>>>(kv, ld, k_norms, eps, theta, nkv, hd, P,
                                                                             pos_sel, skip_if_noop, dK, dV,
                                                                             layer_stride, rope_table(theta, hd), ring);
+}
+
+void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, const float* k_norms, float eps,
+                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st) {
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("draft_ctx_kv_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  CtxKvSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  int rows = 0;
+  for (int i = 0; i < n; ++i) rows = std::max(rows, t.e[i].rows);
+  if (rows > 0)
+    k_draft_ctx_kv_seqs<<<dim3(layers * nkv, rows, n), hd, hd * sizeof(float), st>>>(
+        t, kv, ld, k_norms, eps, theta, nkv, hd, pos_sel, skip_if_noop, rope_table(theta, hd));
 }
 
 }  // namespace flyx::cuda

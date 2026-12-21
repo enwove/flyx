@@ -32,7 +32,7 @@
 //   prompt's last row the same logits, bit for bit, whichever passes of more
 //   than 16 rows prefill it; replay_head's pre-head vector after a pass that
 //   samples nothing (none where it skipped E2B's shared-K/V layers).  On CUDA, whose load takes the model's tree,
-//   the dense and MoE models alone: E2B's and E4B's layers and the assistant refused there, saying why.
+//   the dense and MoE models and the assistant beside them: E2B's and E4B's layers refused there, saying why.
 // * Gemma 4's layers placed by a prompt pass's plan (CUDA): experts read from host memory beside the dense MLP, the
 //   dense weights streamed, full residency's tokens.
 #include <algorithm>
@@ -41,6 +41,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -52,6 +54,7 @@
 #include "core/os/os.h"
 #include "core/exec/plans.h"
 #include "core/plan/plans.h"
+#include "core/vision/image.h"
 #include "flyx/backend_abi.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"
@@ -59,6 +62,8 @@
 #include "tests/common/check.h"
 #include "tests/common/gpu.h"
 #include "tests/common/placement_plan.h"
+#include "tests/common/unified_pass.h"
+#include "tests/common/wide_rounds.h"
 #include "tests/e2e/e2e_common.h"
 
 using namespace flyx;
@@ -78,11 +83,16 @@ struct Load {
   std::string options{};  // backend options, after the tested backend's own
   std::string activations{};  // EngineOptions::activations ("": as the file has it)
   std::string lora_file{};  // EngineOptions::lora_file
+  std::string mmproj_file{};  // EngineOptions::mmproj_file
+  std::string vision_quant{};  // EngineOptions::vision_quant ("": its default)
   int kv = FLYX_KV_16;  // the golden tokens and drafts are binary16 K/V's
+  std::string kv_method{};  // EngineOptions::kv_method ("": default)
   bool lookup = false;  // prompt lookup's rounds (speculative, drafter "none")
   std::string chat_template{};  // EngineOptions::chat_template ("": the file's)
   int load_reads = 0;  // EngineOptions::load_reads (1: the core's reads of the file, -1: the mapping)
   std::string resource_plan_file{};  // EngineOptions::resource_plan_file (a prompt pass's placement)
+  int width = -2;  // EngineOptions::width when speculative (-2: the reference's rounds; -1: chosen every round)
+  bool draft_trees = false;  // EngineOptions::draft_trees given (--draft-trees); else the drafter's default
 };
 
 // The engine; a load that fails throws, or with `failed` says why there.
@@ -95,13 +105,18 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   options.max_ctx = how.max_ctx;
   options.prefill_chunk = how.prefill_chunk;
   options.lookup = how.lookup;
-  options.width = !how.speculative ? 0 : how.drafter == "mtp" ? 3 : 15;  // the reference's rounds
+  // the reference's rounds (MTP 3, a block drafter 15) unless a width is given
+  options.width = !how.speculative ? 0 : how.width != -2 ? how.width : how.drafter == "mtp" ? 3 : 15;
+  if (how.draft_trees) options.draft_trees = options.draft_trees_given = true;
   options.speculative = how.speculative;
   options.drafter = how.speculative ? how.drafter : "none";
   options.drafter_files = how.drafter_files;
   options.activations = how.activations;
   options.lora_file = how.lora_file;
+  options.mmproj_file = how.mmproj_file;
+  if (!how.vision_quant.empty()) options.vision_quant = how.vision_quant;
   options.kv = how.kv;
+  if (!how.kv_method.empty()) options.kv_method = how.kv_method;
   options.chat_template = how.chat_template;
   options.load_reads = how.load_reads;
   options.resource_plan_file = how.resource_plan_file;
@@ -121,9 +136,10 @@ std::string refusal(const std::string& path, const std::string& backend, const L
   return why.empty() ? "refused, no reason given" : why;
 }
 
-// The inputs a file's NVFP4 matrices take here, for the float64 backend to round its the same way: as the file has
-// it (""), or, on a GPU without FP4 tensor cores (before sm_120), where the engine gives them bf16 inputs by itself,
-// bf16 ones ("exact", --activations exact). The file loads either way.
+// The inputs a file's NVFP4 matrices take here, for the float64 backend to round its the same way: the default ("":
+// on FP4 tensor cores NVFP4 ones in passes of more than 16 rows for each matrix whose K is a multiple of 128), or, on
+// a GPU without FP4 tensor cores (before sm_120), where the engine gives them bf16 inputs by itself, bf16 ones
+// ("exact", --activations exact). The file loads either way.
 std::string fp4_inputs_here(const std::string& path, const std::string& backend, const std::string& what) {
   std::string why;
   const auto e = engine(path, backend, {.prefill_chunk = 64}, &why);
@@ -160,10 +176,10 @@ std::vector<int32_t> tokens_of(Engine& e, const std::vector<int32_t>& prompt, in
 }
 
 // Two sessions of one engine generating at once, their rounds launched together (launch_batch, as the scheduler
-// launches concurrent requests' rounds): each one's tokens, greedy, and how many rounds ran as a pair.
+// launches concurrent requests' rounds): each one's tokens, greedy or sampled, and how many rounds ran as a pair.
 std::pair<std::vector<int32_t>, std::vector<int32_t>> dual_batched(Engine& e, const std::vector<int32_t>& pa,
                                                                    const std::vector<int32_t>& pb, int n,
-                                                                   int* paired) {
+                                                                   int* paired, bool sampling = false) {
   Session sa(&e), sb(&e);
   std::string err;
   if (!sa.init(&err) || !sb.init(&err)) throw std::runtime_error("dual session init: " + err);
@@ -172,6 +188,7 @@ std::pair<std::vector<int32_t>, std::vector<int32_t>> dual_batched(Engine& e, co
   ra.prompt = pa, rb.prompt = pb;
   ra.max_new_tokens = rb.max_new_tokens = n;
   ra.ignore_eos = rb.ignore_eos = true;
+  if (sampling) ra.sampling = rb.sampling = {0.7f, 0.9f, 20, 123, 0.5f, 0.1f};
   Generation ga(&sa, ra, [&](std::string_view, const int32_t* ids, int cnt) {
     out_a.insert(out_a.end(), ids, ids + cnt);
     return true;
@@ -256,14 +273,14 @@ void one_session(Engine& e, Engine& fresh, const std::vector<int32_t>& prompt, c
         what + ": then the prompt with its last token edited, a fresh session's tokens");
 }
 
-// Two requests decoding at once, their rounds launched together (dual_batched; a backend may run each alone, as CUDA
-// does a model whose blocks are no batch's): the prompt and its reverse, each the tokens a fresh session of `plain`
-// gives it (e itself, or plain decoding's engine beside a drafter's).
-void two_sessions(Engine& e, Engine& plain, const std::vector<int32_t>& p, const std::string& what) {
+// Two requests decoding at once, their rounds launched together (dual_batched): the prompt and its reverse, each the
+// tokens a fresh session of `plain` gives it (e itself, or plain decoding's engine beside a drafter's).
+void two_sessions(Engine& e, Engine& plain, const std::vector<int32_t>& p, const std::string& what,
+                  bool sampling = false) {
   const std::vector<int32_t> q(p.rbegin(), p.rend());
   int paired = 0;
-  const auto [ta, tb] = dual_batched(e, p, q, 24, &paired);
-  check(paired > 0 && ta == tokens_of(plain, p, 24) && tb == tokens_of(plain, q, 24),
+  const auto [ta, tb] = dual_batched(e, p, q, 24, &paired, sampling);
+  check(paired > 0 && ta == tokens_of(plain, p, 24, sampling) && tb == tokens_of(plain, q, 24, sampling),
         what + ": two sessions' rounds launched together (" + std::to_string(paired) +
             " paired) give each session's own tokens");
 }
@@ -356,11 +373,26 @@ void packed(const std::string& dir, const std::string& backend) {
   // attention's q | gate rows reordered as they go, the MTP layer's too.
   const std::string nv = dir + "/tiny_nvfp4.gguf";
   const std::string act = fp4_inputs_here(nv, backend, "GGML NVFP4 Qwen3.5");
+  // Passes of up to 64 rows are held to the float64 backend's tokens with bf16 inputs (W4A16; the W4A4 kernels read the
+  // same planes). By default, on FP4 tensor cores, its 128-wide matrices (attention's out projection, the MLP's down,
+  // the MTP layer's eh_proj) take NVFP4 inputs in passes of more than 16 rows, and this file's long prompts sit on
+  // their 4-bit boundaries: on the float64 backend alone, rounding K/V to FP8 instead of 16 bits parts 17 of the first
+  // case's 24 places teacher forced with NVFP4 inputs by K (each place whose prompt's last pass has more than 16 rows)
+  // and none with bf16 inputs; tiny_nvfp4.flyx (the same layers, other values) parts none either way. So the float64
+  // backend's tokens cannot hold this file's NVFP4 inputs: nvfp4_inputs holds those of tiny_nvfp4.flyx teacher forced,
+  // and here the default is held to plain decoding with the MTP drafter (rule 4). Passes of up to 16 rows take bf16
+  // inputs either way.
+  const std::string act_long = act.empty() ? "bf16" : act;
   auto nref = engine(nv, "cpu_ref", {.activations = act});
-  auto nref_long = engine(nv, "cpu_ref", {.prefill_chunk = 64, .activations = act});
+  auto nref_long = engine(nv, "cpu_ref", {.prefill_chunk = 64, .activations = act_long});
   auto nplain = engine(nv, backend, {.activations = act});
-  auto nplain_long = engine(nv, backend, {.prefill_chunk = 64, .activations = act});
+  auto nplain_long = engine(nv, backend, {.prefill_chunk = 64, .activations = act_long});
   auto nspec = engine(nv, backend, {.speculative = true, .activations = act});
+  std::unique_ptr<Engine> by_k_long, by_k_spec_long;  // the default on FP4 tensor cores: NVFP4 inputs by K
+  if (act.empty()) {
+    by_k_long = engine(nv, backend, {.prefill_chunk = 64});
+    by_k_spec_long = engine(nv, backend, {.speculative = true, .prefill_chunk = 64});
+  }
   for (const auto& item : golden.at("cases")) {
     const auto p = item.at("prompt").get<std::vector<int32_t>>();
     const auto want = tokens_of(*nref, p, 48);
@@ -369,7 +401,14 @@ void packed(const std::string& dir, const std::string& backend) {
     auto longer = p;
     for (int i = 0; i < 70; ++i) longer.push_back(want[size_t(i) % want.size()]);
     check(tokens_of(*nplain_long, longer, 24) == tokens_of(*nref_long, longer, 24),
-          "GGML NVFP4 Qwen3.5: a long prompt, prefill in passes of up to 64 rows");
+          "GGML NVFP4 Qwen3.5: a long prompt, prefill in passes of up to 64 rows (" + act_long + " inputs)");
+    if (by_k_long) {
+      check(tokens_of(*by_k_spec_long, longer, 24) == tokens_of(*by_k_long, longer, 24),
+            "GGML NVFP4 Qwen3.5: a long prompt in passes of up to 64 rows, NVFP4 inputs by K: the MTP drafter changes "
+            "nothing");
+      check(tokens_of(*by_k_spec_long, longer, 24, true) == tokens_of(*by_k_long, longer, 24, true),
+            "  the same, seeded sampling");
+    }
   }
 }
 
@@ -437,6 +476,11 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
   const json golden = json::parse(f);
   auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
                                                                       .lookup = true});
+  {
+    auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
+    check(def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_FP8,
+          "tiny gpt_oss: default K/V cache resolves to FP8");
+  }
   auto plain_bf16 = engine(path, backend, {.activations = "bf16"});
   auto lookup_bf16 = engine(path, backend, {.speculative = true, .drafter = "none", .activations = "bf16",
                                             .lookup = true});
@@ -473,14 +517,13 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
     if (plain_mxfp8)
       check(tokens_of(*lookup_mxfp8, p, 24) == tokens_of(*plain_mxfp8, p, 24),
             "tiny gpt_oss, the experts' inputs in MXFP8: prompt lookup's rounds give plain decoding's tokens");
-    {  // two requests decoding at once (their rounds launched together: the backend runs each alone, gpt-oss's
-       // blocks being no batch's), each its own tokens, past the window's ring
-      std::vector<int32_t> q(p.rbegin(), p.rend());
-      int paired = 0;
-      const auto [ta, tb] = dual_batched(*plain, p, q, 24, &paired);
-      check(paired > 0 && ta == want && tb == tokens_of(*plain, q, 24),
-            "tiny gpt_oss: two sessions' rounds launched together (" + std::to_string(paired) +
-                " paired) give each session's own tokens");
+    {  // two requests decoding at once (truly batched in launch_batch: attention with biases/sinks/window + GPU MoE),
+       // each its own tokens, past the window's ring (greedy, sampled, bf16, MXFP8, and fusion=0)
+      two_sessions(*plain, *plain, p, "tiny gpt_oss");
+      two_sessions(*plain, *plain, p, "tiny gpt_oss (sampled)", true);
+      two_sessions(*plain_bf16, *plain_bf16, p, "tiny gpt_oss, bf16 inputs");
+      if (plain_mxfp8) two_sessions(*plain_mxfp8, *plain_mxfp8, p, "tiny gpt_oss, MXFP8 inputs");
+      if (unfused) two_sessions(*unfused, *plain, p, "tiny gpt_oss (fusion=0)");
     }
     if (plain_mxfp8_q8)
       check(tokens_of(*lookup_mxfp8_q8, p, 24) == tokens_of(*plain_mxfp8_q8, p, 24),
@@ -508,62 +551,82 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
     }
   }
   if (backend != "cpu_ref") {
-    // seq_limits: attention writes a pass's rows into a sliding window's ring before it attends, so a session takes
-    // a pass (a temporary plan's, a prefill borrow's) only as wide as the ring holds past the window.  Here the ring is
-    // 128 slots (round64(8 + max(3 * 16 + wide_rows, 16)): the window of 8 beside the rounds' rows or the session's
-    // 16-row passes, wide_rows 16 or 64 alike), so 120 rows: a wider pass is refused, and one of 120 rows from
-    // position 16 gives its last row the logits of an engine whose ring holds more (passes of 128 rows: 192 slots)
-    // with the same passes, bit for bit (a cap one window wider would overwrite the keys rows 16..23 read).
-    const auto* api = plain->api();
-    Session s(plain.get());
+    // seq_limits: attention writes a pass's rows into a sliding window's ring before it attends.  The session's ring is
+    // 128 slots here (round64(8 + max(3 * 16 + wide_rows, 16)): the window of 8 beside the rounds' rows or the session's
+    // 16-row passes, wide_rows 16 or 64 alike), so it holds 120 rows past the window.  A wider pass (a temporary plan's,
+    // a layer-major one's, a request's published pass) runs through a ring of its own for the pass (the backend's pass
+    // ring: round64(8 + rows) slots in the plan's own prefill buffers), so the window caps no pass: max_rows is the
+    // backend's launch width, while max_snap_lag stays the ring's 120 (a checkpoint copies its window from the
+    // session's ring).  A pass of three session rings from position 16 then gives its last row, and a 16-row pass after
+    // it on the engine's own plan (the window the pass ring copied back), the logits of an engine whose session ring
+    // holds the whole pass (passes of 384 rows: 448 slots), bit for bit; so does a layer-major pass of sub-passes of up
+    // to 192 rows (past the 120 where the alignment cuts them no shorter).  A cache the pass ring does not take (a
+    // relative attention's, a ring with sinks, a drafter's, an indexed or pageable one) keeps the ring's room as its cap
+    // (window_ring_pass_rows: window_ring_test's pass_rows; inkling2_test's 5f a pageable ring's); none of this model's
+    // does.  The engines hold 1024 positions (the passes take 416), their passes the defaults' 16 rows (the ring of 128).
+    constexpr int kWide = 384, kAfter = 16;  // three session rings; a pass of the engine's own after it
+    auto narrow = engine(path, backend, {.max_ctx = 1024});
+    const auto* api = narrow->api();
+    Session s(narrow.get());
     std::string err;
     check(s.init(&err), "tiny gpt_oss: seq_limits: Session::init: " + err);
     flyx_seq_limits lim{};
     check(api->seq_limits && api->seq_limits(s.seq(), 0, &lim) == 0, "tiny gpt_oss: seq_limits: the backend reports them");
-    check(lim.max_rows == 120, "tiny gpt_oss: seq_limits: the window's ring caps a pass at 120 rows (" +
-                                   std::to_string(lim.max_rows) + ")");
-    const int align = std::max(1, int(api->prefill_align(plain->bmodel())));
-    const int over = (lim.max_rows / align + 1) * align;
+    // Queried before the check: a call's arguments are evaluated in no set order, and MSVC built the message (reading
+    // the abilities) before the condition (the query) ran, printing the zero-initialized "launch 0".
+    flyx_backend_abilities abilities{};
+    const bool queried = flyx_backend_query_abilities(api, narrow->bmodel(), &abilities) == 0;
+    check(queried && abilities.prefill_launch_rows > kWide,
+          "tiny gpt_oss: seq_limits: the backend reports a launch width past the pass (" +
+              std::to_string(abilities.prefill_launch_rows) + ")");
+    check(lim.max_rows > 120 && lim.max_rows >= abilities.prefill_launch_rows,
+          "tiny gpt_oss: seq_limits: the window's ring caps no pass, max_rows the launch width (" +
+              std::to_string(lim.max_rows) + ", launch " + std::to_string(abilities.prefill_launch_rows) + ")");
+    check(lim.max_snap_lag == 120, "tiny gpt_oss: seq_limits: a checkpoint lags the pass end by the ring's 120 rows at "
+                                   "most (" + std::to_string(lim.max_snap_lag) + ")");
     flyx_plan* wide = nullptr;
-    check(plan::lower_prefill(api, plain->bmodel(), plain->model(), over, &wide, /*temporary=*/true) == 0,
-          "tiny gpt_oss: seq_limits: a plan " + std::to_string(over) + " rows wide lowers");
+    check(plan::lower_prefill(api, narrow->bmodel(), narrow->model(), kWide, &wide, /*temporary=*/true) == 0,
+          "tiny gpt_oss: seq_limits: a temporary plan " + std::to_string(kWide) + " rows wide lowers");
     const auto prompt = golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>();
-    std::vector<int32_t> toks(16 + static_cast<size_t>(over));
+    std::vector<int32_t> toks(16 + static_cast<size_t>(kWide) + kAfter);
     for (size_t i = 0; i < toks.size(); ++i) toks[i] = prompt[i % prompt.size()];
-    check(wide && api->prefill(wide, s.seq(), toks.data(), over, nullptr) != 0,
-          "tiny gpt_oss: seq_limits: a pass past the session's max_rows is refused");
-    // The last row's logits, greedy, after 16 rows on the engine's own plan and then max_rows rows on `pass`.
-    auto last_logits = [&](Engine& e, flyx_plan* pass, int rows) {
+    // The last row's logits, greedy, after 16 rows on the engine's own plan, `rows` rows on `pass`, then `after` rows
+    // on the engine's own plan again.
+    auto last_logits = [&](Engine& e, flyx_plan* pass, int rows, int after) {
       Session t(&e);
       flyx_gen_params g{};
       g.top_p = 1.f;
       flyx_round_result rr{};
       std::vector<float> z(size_t(e.model().desc().vocab));
-      const bool ok = pass && t.init(&err) && api->prefill(e.prefill_plan(), t.seq(), toks.data(), 16, nullptr) == 0 &&
-                      api->prefill(pass, t.seq(), toks.data() + 16, rows, &g) == 0 &&
-                      api->read(t.seq(), &rr) == 0 && api->logits(t.seq(), 0, z.data()) == 0;
+      bool ok = pass && t.init(&err) && api->prefill(e.prefill_plan(), t.seq(), toks.data(), 16, nullptr) == 0 &&
+                api->prefill(pass, t.seq(), toks.data() + 16, rows, after > 0 ? nullptr : &g) == 0;
+      if (ok && after > 0) ok = api->prefill(e.prefill_plan(), t.seq(), toks.data() + 16 + rows, after, &g) == 0;
+      ok = ok && api->read(t.seq(), &rr) == 0 && api->logits(t.seq(), 0, z.data()) == 0;
       if (!ok) z.clear();
       return z;
     };
-    auto roomy = engine(path, backend, {.prefill_chunk = 128});
-    const auto got = last_logits(*plain, wide, lim.max_rows);
-    const auto want = last_logits(*roomy, roomy->prefill_plan(), lim.max_rows);
-    check(!got.empty() && got.size() == want.size() && std::memcmp(got.data(), want.data(), got.size() * 4) == 0,
-          "tiny gpt_oss: seq_limits: a pass of max_rows from position 16 gives its last row the logits of a ring "
-          "that holds more, bit for bit");
+    auto roomy = engine(path, backend, {.prefill_chunk = kWide, .max_ctx = 1024});
+    auto same_bits = [](const std::vector<float>& a, const std::vector<float>& b) {
+      return !a.empty() && a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    check(same_bits(last_logits(*narrow, wide, kWide, 0), last_logits(*roomy, roomy->prefill_plan(), kWide, 0)),
+          "tiny gpt_oss: seq_limits: a pass of three rings from position 16 gives its last row the logits of a ring "
+          "that holds it, bit for bit");
+    check(same_bits(last_logits(*narrow, wide, kWide, kAfter), last_logits(*roomy, roomy->prefill_plan(), kWide, kAfter)),
+          "tiny gpt_oss: seq_limits: a 16-row pass after it reads the window the pass ring left in the session's ring");
     if (wide) api->plan_free(wide);
 
-    const auto nodes = plain->model().prefill_program();
-    flyx_program split{FLYX_PHASE_PREFILL, 0, over, int32_t(nodes.size()), nodes.data()};
+    const auto nodes = narrow->model().prefill_program();
+    flyx_program split{FLYX_PHASE_PREFILL, 0, kWide, int32_t(nodes.size()), nodes.data()};
     split.temporary = 1;
     split.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
-    split.sub_rows = 64;
+    split.sub_rows = kWide / 2;
     flyx_plan* layered = nullptr;
-    check(api->lower(plain->bmodel(), &split, &layered) == 0,
-          "tiny gpt_oss: layer-major temporary plan lowers over the window ring");
-    const auto split_logits = last_logits(*plain, layered, over);
-    check(!split_logits.empty() && split_logits == last_logits(*roomy, roomy->prefill_plan(), over),
-          "tiny gpt_oss: window and sinks over sub-passes match pass-by-pass logits beyond the narrow ring cap");
+    check(api->lower(narrow->bmodel(), &split, &layered) == 0,
+          "tiny gpt_oss: a layer-major temporary plan of 192-row sub-passes lowers");
+    check(same_bits(last_logits(*narrow, layered, kWide, kAfter),
+                    last_logits(*roomy, roomy->prefill_plan(), kWide, kAfter)),
+          "tiny gpt_oss: window and sinks over sub-passes past the ring's room match one pass in a ring that holds it");
     if (layered) api->plan_free(layered);
   }
 }
@@ -788,6 +851,11 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
   const json golden = json::parse(f);
   auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
                                                                       .lookup = true});
+  {
+    auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
+    check(!def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_16,
+          "tiny gemma4: default K/V cache stays binary16 (no head-dim-512 FP8 kernels yet)");
+  }
   std::unique_ptr<Engine> unfused, ref;
   if (backend != "cpu_ref") {
     unfused = engine(path, backend, {.options = "fusion=0"});
@@ -802,9 +870,11 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
     check(tokens_of(*lookup, p, 24, true) == tokens_of(*plain, p, 24, true),
           "tiny gemma4: prompt lookup preserves seeded sampling");
     two_sessions(*plain, *plain, p, "tiny gemma4");
+    two_sessions(*plain, *plain, p, "tiny gemma4 (sampled)", true);
     one_session(*plain, *plain, p, "tiny gemma4");
     if (unfused) {
       check(tokens_of(*unfused, p, 24) == want, "tiny gemma4: fusion=0 gives the fused kernels' tokens");
+      two_sessions(*unfused, *plain, p, "tiny gemma4 (fusion=0)");
       const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
       check(agree >= 20, "tiny gemma4: teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
                              " of 24 places (8-bit inputs)");
@@ -818,7 +888,9 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
 // cores) and on Q8_0 weights (half-precision inputs).  A row's experts are the router's two best of eight: of the
 // hundreds of choices a case makes some nearly tie, and the rounding of an input moves an expert there, which can move
 // a token.  Prompt lookup's rounds and the unfused kernels give plain decoding's tokens; the float64 backend's,
-// teacher forced, at 8-bit inputs.
+// teacher forced, at 8-bit inputs.  On CUDA, wide lookup rounds (wide=1: the generic MoE layer on every row, the MLP
+// beside the experts included) give plain decoding's tokens, and drafts that go wrong part way are rejected there
+// (wide_lookup_walk), on the Q8_0 file and the float32 one.
 void gemma4_moe(const std::string& dir, const std::string& backend) {
   const std::string moe = dir + "/tiny_gemma4_moe.gguf", moe32 = dir + "/tiny_gemma4_moe_f32.gguf";
   std::ifstream fm(dir + "/golden_gemma4_moe.json"), fm32(dir + "/golden_gemma4_moe_f32.json");
@@ -854,6 +926,24 @@ void gemma4_moe(const std::string& dir, const std::string& backend) {
     check(agree + 2 >= int(want.size()), "tiny gemma4_moe: transformers' tokens teacher forced, at " +
                                          std::to_string(agree) + " of " + std::to_string(want.size()));
   }
+  if (backend != "cpu_ref") {
+    const auto p = gm.at("cases")[0].at("prompt").get<std::vector<int32_t>>();
+    for (const std::string& file : {moe, moe32}) {
+      auto plain = engine(file, backend);
+      auto wide = engine(file, backend, {.speculative = true, .drafter = "none", .options = "wide=1", .lookup = true});
+      const std::vector<int32_t> ref = tokens_of(*plain, p, 200);
+      Session s(wide.get());
+      std::string error;
+      if (!s.init(&error)) throw std::runtime_error(error);
+      generate_tokens(s, p, 1);  // the prompt and ref[0], the next round's anchor
+      const WideWalk walk = wide_lookup_walk(*wide, s, p, ref);
+      check(walk.launched && walk.same && walk.rounds >= 4 && walk.longest == FLYX_MAX_WIDE_ROWS - 1 && walk.cut > 0,
+            "tiny gemma4 MoE (" + std::filesystem::path(file).filename().string() +
+                "): wide lookup rounds of 31 to 63 drafts give plain decoding's tokens (" +
+                std::to_string(walk.rounds) + " rounds; " + std::to_string(walk.longest) + " accepted at most, " +
+                std::to_string(walk.cut) + " cut at a wrong draft)");
+    }
+  }
   auto m_plain = engine(moe, backend);
   auto m_lookup = engine(moe, backend, {.speculative = true, .drafter = "none", .lookup = true});
   std::unique_ptr<Engine> m_unfused, m_ref;
@@ -867,8 +957,11 @@ void gemma4_moe(const std::string& dir, const std::string& backend) {
     for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);
     const auto want = tokens_of(*m_plain, p, 24);
     check(tokens_of(*m_lookup, p, 24) == want, "tiny gemma4 MoE: prompt lookup's rounds give plain decoding's");
+    two_sessions(*m_plain, *m_plain, p, "tiny gemma4 MoE");
+    two_sessions(*m_plain, *m_plain, p, "tiny gemma4 MoE (sampled)", true);
     if (m_unfused) {
       check(tokens_of(*m_unfused, p, 24) == want, "tiny gemma4 MoE: fusion=0 gives the fused kernels' tokens");
+      two_sessions(*m_unfused, *m_plain, p, "tiny gemma4 MoE (fusion=0)");
       const int agree = forced_agreement(*m_plain, p, tokens_of(*m_ref, p, 24));
       check(agree >= 18, "tiny gemma4 MoE: teacher forced, the float64 backend's tokens at " +
                              std::to_string(agree) + " of 24 places (8-bit inputs)");
@@ -889,11 +982,12 @@ void gemma4_moe_nvfp4(const std::string& dir, const std::string& backend) {
     const auto want = item.at("tokens").get<std::vector<int32_t>>();
     if (backend == "cpu_ref") {
       check(same_tokens(tokens_of(*nv, p, int(want.size())), want), "tiny gemma4_moe_nvfp4: transformers' tokens");
-      continue;
+    } else {
+      const int agree = forced_agreement(*nv, p, want);
+      check(agree + 1 >= int(want.size()), "tiny gemma4_moe_nvfp4: transformers' tokens teacher forced, at " +
+                                           std::to_string(agree) + " of " + std::to_string(want.size()));
     }
-    const int agree = forced_agreement(*nv, p, want);
-    check(agree + 1 >= int(want.size()), "tiny gemma4_moe_nvfp4: transformers' tokens teacher forced, at " +
-                                         std::to_string(agree) + " of " + std::to_string(want.size()));
+    two_sessions(*nv, *nv, p, "tiny gemma4_moe_nvfp4");
   }
 }
 
@@ -996,11 +1090,8 @@ void gemma4_flyx(const std::string& dir, const std::string& backend) {
   auto fp4_plain = engine(fp4, backend, {.activations = "exact"});
   auto fp4_lookup = engine(fp4, backend, {.speculative = true, .drafter = "none", .activations = "exact",
                                           .lookup = true});
-  // its assistant on the backends that take it (CUDA's load refuses it: gemma4_cuda_refusals)
-  std::unique_ptr<Engine> fp4_mtp =
-      backend == "cuda" ? nullptr
-                        : engine(fp4, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
-                                                .activations = "exact"});
+  auto fp4_mtp =
+      engine(fp4, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant}, .activations = "exact"});
   std::unique_ptr<Engine> fp4_ref = backend != "cpu_ref" ? engine(fp4, "cpu_ref") : nullptr;
   for (const auto& item : golden.at("cases")) {
     auto p = item.at("prompt").get<std::vector<int32_t>>();
@@ -1008,8 +1099,7 @@ void gemma4_flyx(const std::string& dir, const std::string& backend) {
     for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);
     const auto want = tokens_of(*fp4_plain, p, 24);
     check(tokens_of(*fp4_lookup, p, 24) == want, "tiny gemma4 NVFP4: prompt lookup's rounds give plain decoding's");
-    if (fp4_mtp)
-      check(tokens_of(*fp4_mtp, p, 24) == want, "tiny gemma4 NVFP4: its assistant's rounds give plain decoding's");
+    check(tokens_of(*fp4_mtp, p, 24) == want, "tiny gemma4 NVFP4: its assistant's rounds give plain decoding's");
     if (fp4_ref) {
       const int agree = forced_agreement(*fp4_plain, p, tokens_of(*fp4_ref, p, 24));
       check(agree >= 20, "tiny gemma4 NVFP4: teacher forced, the float64 backend's tokens at " +
@@ -1054,8 +1144,12 @@ void gemma4_e(const std::string& dir, const std::string& backend) {
     for (size_t i = 0; i < 2 * n; ++i) q.push_back(q[i % n]);  // the prompt three times over: lookup drafts
     const auto plain_q = tokens_of(*plain, q, 24);
     check(tokens_of(*lookup, q, 24) == plain_q, "tiny gemma4_e: prompt lookup's rounds give plain decoding's tokens");
-    if (unfused) check(tokens_of(*unfused, q, 24) == plain_q, "tiny gemma4_e: fusion=0 gives the fused kernels' tokens");
+    if (unfused) {
+      check(tokens_of(*unfused, q, 24) == plain_q, "tiny gemma4_e: fusion=0 gives the fused kernels' tokens");
+      two_sessions(*unfused, *plain, q, "tiny gemma4_e (fusion=0)");
+    }
     two_sessions(*plain, *plain, q, "tiny gemma4_e");
+    two_sessions(*plain, *plain, q, "tiny gemma4_e (sampled)", true);
     one_session(*plain, *plain, q, "tiny gemma4_e");
     const auto plain_p = tokens_of(*plain, p, 24);
     check(tokens_of(*mtp, p, 24) == plain_p, "tiny gemma4_e: its assistant's rounds give plain decoding's tokens");
@@ -1110,6 +1204,8 @@ void gemma4_head_dim_512(const std::string& dir, const std::string& backend) {
           const auto want = tokens_of(*plain, q, 24);
           check(tokens_of(*lookup, q, 24) == want, what + ": prompt lookup's rounds give plain decoding's tokens");
           check(tokens_of(*unfused, q, 24) == want, what + ": fusion=0 gives the fused kernels' tokens");
+          two_sessions(*plain, *plain, q, what);
+          two_sessions(*unfused, *plain, q, what + " (fusion=0)");
         }
       }
     }
@@ -1122,6 +1218,45 @@ void gemma4_head_dim_512(const std::string& dir, const std::string& backend) {
             "tiny " + stem + ", attention=split: transformers' tokens, prefill in passes of up to 64 rows");
     }
   }
+}
+
+// Gemma 4's assistant on CUDA beside a target of global heads of 512 (every real Gemma 4's: their own kernels), the
+// dense Q8_0 model (tiny_gemma4_hd512.gguf): its rounds give plain decoding's tokens, greedy and seeded, in two
+// sessions at once and over a session's continuation, its linears as stored (auto) and in NVFP4; with exact inputs
+// and its linears as stored, its first drafts transformers'.
+void gemma4_head_dim_512_assistant(const std::string& dir, const std::string& backend) {
+  if (backend != "cuda") return;
+  const std::string path = dir + "/tiny_gemma4_hd512.gguf", assistant = dir + "/tiny_gemma4_hd512_assistant";
+  std::ifstream f(dir + "/golden_gemma4_hd512.json");
+  const json golden = json::parse(f);
+  auto plain = engine(path, backend);
+  for (const std::string weights : {"", "draft_weights=nvfp4"}) {
+    auto mtp = engine(path, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
+                                      .options = weights});
+    const std::string what = "tiny gemma4_hd512, its assistant" + (weights.empty() ? "" : " (" + weights + ")");
+    for (const auto& item : golden.at("cases")) {
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      check(tokens_of(*mtp, p, 24) == tokens_of(*plain, p, 24), what + ": its rounds give plain decoding's tokens");
+      check(tokens_of(*mtp, p, 24, true) == tokens_of(*plain, p, 24, true), what + ": its rounds keep seeded sampling");
+      two_sessions(*mtp, *plain, p, what + "'s rounds");
+      one_session(*mtp, *plain, p, what + "'s rounds");
+    }
+  }
+  auto exact = engine(path, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
+                                      .options = "draft_weights=exact", .activations = "exact"});
+  size_t compared = 0;
+  for (const auto& item : golden.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto drafts = item.at("drafts").get<std::vector<int32_t>>();
+    std::vector<int32_t> got;
+    const auto trace = traced(*exact, p, 24, &got);
+    const flyx_round_result* first = trace.size() > 1 ? &trace[1] : nullptr;
+    const size_t n = first ? std::min(size_t(first->n_drafts), drafts.size()) : 0;
+    check(first && first->n_drafts > 0 && std::equal(drafts.begin(), drafts.begin() + std::ptrdiff_t(n), first->drafts),
+          "tiny gemma4_hd512: its assistant's first drafts are transformers'");
+    compared += n;
+  }
+  check(compared >= 10, "tiny gemma4_hd512: " + std::to_string(compared) + " of its assistant's drafts compared");
 }
 
 // Gemma 4's layers placed by a prompt pass's plan (--resource-plan-file) through its tree: the experts beside the
@@ -1178,6 +1313,9 @@ void gemma4_placed(const std::string& dir) {
                 std::to_string(got.streamed_layers) + " streamed, " + std::to_string(got.host_expert_layers) +
                 " with experts on the host)");
       check(tokens(*placed) == want, what + (lookup ? ", prompt lookup's rounds" : "") + ": full residency's tokens");
+      if (!streamed_rule)
+        two_sessions(*placed, *resident, prompts[0],
+                     what + (lookup ? ", prompt lookup's rounds" : "") + " (batched mapped MoE)");
     }
   }
 }
@@ -1512,7 +1650,9 @@ void gemma4_replay_after_skip(const std::string& dir, const std::string& backend
 }
 
 // What the CUDA load takes of Gemma 4 through its tree: not yet E2B's and E4B's layers (per-layer inputs, layers on
-// another's K/V) nor its assistant, refused at the load with the reason (a clear error, never a crash).
+// another's K/V), refused at the load with the reason (a clear error, never a crash).  Its assistant is in the tree:
+// one --drafter auto chose (the companion `flyx pack` bundles or the Hub gives) stays beside the model, its rounds
+// plain decoding's tokens (gemma4_assistant checks it named).
 void gemma4_cuda_refusals(const std::string& dir) {
   for (const std::string stem : {"gemma4_e"}) {
     const auto why = refusal(dir + "/tiny_" + stem + ".gguf", "cuda", {});
@@ -1522,23 +1662,16 @@ void gemma4_cuda_refusals(const std::string& dir) {
   }
   const std::string assistant = dir + "/tiny_gemma4_assistant";
   for (const std::string file : {assistant, assistant + ".gguf"}) {
-    const auto why = refusal(dir + "/tiny_gemma4.gguf", "cuda",
-                             {.speculative = true, .drafter = "mtp", .drafter_files = {file}});
-    check(why.find("unified CUDA loading requires a ModelTree for gemma4") != std::string::npos &&
-              why.find("assistant") != std::string::npos,
-          "tiny gemma4 with its assistant: refused on CUDA, saying why (" + why + ")");
-    // Not named (--drafter auto, the companion `flyx pack` bundles or the Hub gives): left out, the model loads
-    // without it and decodes as plain decoding does.
     std::string failed;
     auto chosen = engine(dir + "/tiny_gemma4.gguf", "cuda",
                          {.speculative = true, .drafter = "", .drafter_files = {file}}, &failed);
-    check(chosen && chosen->model().drafters() == 0,
-          "tiny gemma4 with its assistant, drafter auto: loads on CUDA without it (" + failed + ")");
+    check(chosen && chosen->model().drafters() == 1,
+          "tiny gemma4 with its assistant, drafter auto: loads on CUDA with it (" + failed + ")");
     if (chosen) {
       auto plain = engine(dir + "/tiny_gemma4.gguf", "cuda");
       const std::vector<int32_t> p = {5, 17, 99, 3, 250, 41, 7, 12};
       check(tokens_of(*chosen, p, 16) == tokens_of(*plain, p, 16),
-            "tiny gemma4, its assistant left out: plain decoding's tokens");
+            "tiny gemma4, its assistant chosen by auto: plain decoding's tokens");
     }
   }
 }
@@ -1936,6 +2069,29 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
            decode_from(*ring_eng, dst, prompt[size_t(at)], 24, &loaded, &loaded_dr);
       check(ok && same(loaded, loaded_dr, want_at, want_at_dr),
             "  saved after the ring went round and loaded elsewhere: a fresh prefill's tokens and drafts");
+      // The same bytes in a session whose passes take 64 rows: its ring has other slots, and a snapshot holds the
+      // ring's sink and window by position, of as many bytes at either pass size (a checkpoint where a pass ends
+      // holds the head's input vector too, one kept inside a pass none).
+      Load small_load = ring_load;
+      small_load.prefill_chunk = 64;
+      auto small_eng = engine(model, backend, small_load);
+      Session small_dst(small_eng.get()), sized_at(small_eng.get());
+      const auto* small_api = small_eng->api();
+      const uint64_t head_bytes = inside ? uint64_t(ring_eng->model().desc().hidden) * sizeof(float) : 0;
+      uint64_t small_sb = 0;
+      const bool same_size = ok && sized_at.init(&err) &&
+                             prefill_span(*small_eng, sized_at, prompt, 0, size_t(at), 64) &&
+                             small_api->checkpoint(sized_at.seq(), 0) == at &&
+                             small_api->snapshot_bytes(sized_at.seq(), 0, 0, &small_sb) == 0 &&
+                             small_sb == sb + head_bytes;
+      std::vector<int32_t> other, other_dr;
+      ok = ok && small_dst.init(&err) &&
+           small_api->snapshot_load(small_dst.seq(), &pieces, sb, prompt[size_t(at)]) == at &&
+           decode_from(*small_eng, small_dst, prompt[size_t(at)], 24, &other, &other_dr);
+      check(ok && same_size && same(other, other_dr, want_at, want_at_dr),
+            "  loaded into a session of passes of 64 rows (a ring of other slots; a checkpoint's " +
+                std::to_string(small_sb) + " bytes there, " + std::to_string(sb) +
+                " here): a fresh prefill's tokens and drafts");
     }
     // Rounds after a prompt, then prefill passes past them (the next turn's prompt, its reply not asked for), then a
     // rewind into the last round: past one pass of 64 rows the ring still holds the window there, past three not.
@@ -2216,6 +2372,36 @@ void dflash_file(const std::string& dir, const std::string& backend) {
                 " drafts)");
       check(tokens_of(*spec_dense, prompt, 24, true) == want_s,
             std::string(t.model) + " + DFlash2 GGUF: seeded sampling matches plain");
+      spec_dense.reset();
+      // The width chosen every round: DFlash2's trees beside its chains by default on these attention-only targets
+      // (Model::draft_trees_by_default; the reference backend has no tree rounds and drafts its chains); and with
+      // --width 11 --draft-trees a tree of 11 drafts in its chain's place. Plain decoding's tokens, greedy and seeded.
+      auto trees_of = [](const Engine& e) {
+        int n = 0;
+        for (size_t i = 0; i < e.widths().size(); ++i) n += e.round_trees()[i] && e.widths()[i] > 0;
+        return n;
+      };
+      const std::string drafter_file = dir + "/" + t.drafter;
+      auto chosen = engine(model, backend,
+                           {.speculative = true, .drafter = "dflash2", .drafter_files = {drafter_file}, .width = -1});
+      const bool by_default = chosen->model().draft_trees_by_default() && chosen->options().draft_trees;
+      check(by_default && (backend == "cpu_ref" || trees_of(*chosen) > 0) &&
+                same_tokens(tokens_of(*chosen, prompt, 32, false), want_g) &&
+                tokens_of(*chosen, prompt, 24, true) == want_s,
+            std::string(t.model) + " + DFlash2 GGUF, width chosen every round: trees by default (" +
+                std::to_string(trees_of(*chosen)) + " tree rounds), plain decoding's tokens, greedy and seeded");
+      chosen.reset();
+      auto tree = engine(model, backend,
+                         {.speculative = true, .drafter = "dflash2", .drafter_files = {drafter_file}, .width = 11,
+                          .draft_trees = true});
+      bool one_tree = backend == "cpu_ref" || trees_of(*tree) == 1;
+      for (size_t i = 0; i < tree->widths().size(); ++i)
+        one_tree = one_tree && (tree->widths()[i] == 0 || tree->widths()[i] == 11);
+      check(one_tree && same_tokens(tokens_of(*tree, prompt, 32, false), want_g) &&
+                tokens_of(*tree, prompt, 24, true) == want_s,
+            std::string(t.model) + " + DFlash2 GGUF, --width 11 --draft-trees: " +
+                (backend == "cpu_ref" ? "its chain of 11 (no tree rounds here)" : "a tree of 11 drafts") +
+                ", plain decoding's tokens, greedy and seeded");
     }
   }
   {  // The drafters a model holds unless one is named (models/model.h: choose_drafters).
@@ -2286,26 +2472,43 @@ void nvfp4_inputs(const std::string& dir, const std::string& backend) {
   }
   auto spec = engine(path, backend, {.speculative = true, .prefill_chunk = 64});
   check(tokens_of(*plain, prompt, 32) == tokens_of(*spec, prompt, 32), "NVFP4 inputs: the MTP drafter changes nothing");
-  // Asked for by name (--activations nvfp4/bf16, or nvfp4 alone) in a file of the same weights that says bf16 inputs:
-  // the tokens of the file that says NVFP4, greedy and sampled; by default, that file's with --activations exact.
+  // A file of the same weights that says bf16 inputs: NVFP4 ones by default on FP4 tensor cores (whatever the file
+  // says), and asked for by name (--activations nvfp4/bf16, or nvfp4 alone), the tokens of the file that says NVFP4,
+  // greedy and sampled; any other word (bf16, exact) gives bf16 inputs, that file's tokens with --activations exact.
   const std::string a16 = dir + "/tiny_w4a4_a16.flyx";
   auto asked = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4/bf16"});
   auto asked_bare = engine(a16, backend, {.prefill_chunk = 64, .activations = "nvfp4"});
   auto as_said = engine(a16, backend, {.prefill_chunk = 64});
+  auto bf16_asked = engine(a16, backend, {.prefill_chunk = 64, .activations = "bf16"});
   auto exact = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+  auto exact_a16 = engine(a16, backend, {.prefill_chunk = 64, .activations = "exact"});
   for (bool sampling : {false, true}) {
     const std::string how = sampling ? "sampled" : "greedy";
     const std::vector<int32_t> said_nvfp4 = tokens_of(*plain, prompt, 32, sampling);
+    const std::vector<int32_t> bf16_inputs = tokens_of(*exact, prompt, 32, sampling);
     check(tokens_of(*asked, prompt, 32, sampling) == said_nvfp4,
           "NVFP4 inputs asked for in a file that says bf16: the tokens of the file that says NVFP4 (" + how + ")");
     check(tokens_of(*asked_bare, prompt, 32, sampling) == said_nvfp4,
           "  asked for as nvfp4 alone: the same tokens (" + how + ")");
-    check(tokens_of(*as_said, prompt, 32, sampling) == tokens_of(*exact, prompt, 32, sampling),
-          "  not asked for: that file's with --activations exact (" + how + ")");
+    check(tokens_of(*as_said, prompt, 32, sampling) == said_nvfp4,
+          "  not asked for: the same tokens, NVFP4 inputs by default on FP4 tensor cores (" + how + ")");
+    check(tokens_of(*bf16_asked, prompt, 32, sampling) == bf16_inputs &&
+              tokens_of(*exact_a16, prompt, 32, sampling) == bf16_inputs,
+          "  --activations bf16 or exact: bf16 inputs, the tokens of the file that says NVFP4 with exact (" + how + ")");
   }
-  // Asked for where this backend cannot compute them, refused: 64-wide NVFP4 weights (the W4A4 kernels' tile of K is
-  // 128). A model without NVFP4 weights gives what it gives without the word.
-  const std::string why = refusal(dir + "/tiny_nvfp4.flyx", backend, {.activations = "nvfp4/bf16"});
+  // 64-wide NVFP4 weights beside 128-wide ones (the tiny Qwen3.5: its attention's out projection and its MLP's down
+  // 128 wide): by default NVFP4 inputs for the 128-wide ones alone (the W4A4 kernels' tile of K is 128), the float64
+  // backend's tokens teacher forced; asked for by name, refused (the 64-wide ones cannot take them here). A model
+  // without NVFP4 weights gives what it gives without the word.
+  const std::string narrow = dir + "/tiny_nvfp4.flyx";
+  for (int chunk : {16, 64}) {
+    const auto want = tokens_of(*engine(narrow, "cpu_ref", {.prefill_chunk = chunk}), prompt, 32);
+    const int agree = forced_agreement(*engine(narrow, backend, {.prefill_chunk = chunk}), prompt, want);
+    check(agree >= 30, "NVFP4 inputs by K (64-wide beside 128-wide matrices): teacher forced, the float64 backend's "
+                       "tokens at " + std::to_string(agree) + " of 32 places, prefill in passes of up to " +
+                       std::to_string(chunk) + " rows");
+  }
+  const std::string why = refusal(narrow, backend, {.activations = "nvfp4/bf16"});
   check(why.find("a multiple of 128") != std::string::npos,
         "NVFP4 inputs asked for with K = 64: refused (" + why + ")");
   const std::vector<int32_t> short_prompt(prompt.begin(), prompt.begin() + 40);
@@ -2424,6 +2627,293 @@ void prefill_chunk_range(const std::string& dir, const std::string& backend) {
                           " refused at load (" + why + ")");
 }
 
+// The greedy tokens a fresh session of e gives after `prompt`, the rows `at` taking `embeds` in place of their tokens'
+// embeddings (an image's rows).
+std::vector<int32_t> tokens_with_rows(Engine& e, const std::vector<int32_t>& prompt, const std::vector<int32_t>& at,
+                                      const std::vector<float>& embeds, int n) {
+  Session s(&e);
+  std::string error;
+  if (!s.init(&error)) throw std::runtime_error(error);
+  GenerateRequest request;
+  request.prompt = prompt;
+  request.prompt_embed_rows = at;
+  request.prompt_embeds = embeds;
+  request.max_new_tokens = n;
+  request.ignore_eos = true;
+  GenerateResult result;
+  std::vector<int32_t> tokens;
+  if (generate(s, request,
+               [&](std::string_view, const int32_t* ids, int count) {
+                 tokens.insert(tokens.end(), ids, ids + count);
+                 return true;
+               },
+               &result, &error) != 0)
+    throw std::runtime_error(error);
+  return tokens;
+}
+
+// An image file as the request path reads it.
+std::shared_ptr<interfaces::ImageInput> image_file(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  auto image = std::make_shared<interfaces::ImageInput>();
+  std::string why;
+  if (bytes.empty() || !vision::make_image_from_bytes(std::move(bytes), "image/x-portable-pixmap", "", image.get(), &why))
+    throw std::runtime_error(path + ": " + why);
+  return image;
+}
+
+// Muse Glimmer 1.5 (tiny_muse_glimmer.gguf, tests/core/modelfile/tiny_muse_glimmer.py): sliding windows of 8 beside a
+// full layer without rotary, q and k RMS-normed without a weight and q then scaled (the file's q norm weight), the
+// attention's output gated by the sigmoid of a projection of the layer's normed input, centered norms before and after
+// attention and the MLP, a weightless norm on the embedding, the head's logits scaled and softcapped; q's and k's rows
+// in ggml's interleaved rotary order.  With exact inputs transformers' tokens on every golden case, prefill in passes
+// of up to 16 and 64 rows.  A raw prompt and a chat each begin with one <|begin_of_text|> (the file's add_bos_token;
+// its template writes the token itself).  Its default 8-bit inputs: prompt lookup's rounds and a DFlash2 drafter's
+// (tiny_muse_glimmer_draft.gguf, random weights) give plain decoding's tokens, greedy and seeded; two sessions whose
+// rounds are launched together each their own, past the window's ring; golden()'s sequence in one session a fresh
+// session's; on CUDA the unfused kernels the fused ones' and, teacher forced, the float64 backend's next token at all
+// but at most three of 24 places with exact inputs, six with 8-bit ones.
+void muse_glimmer(const std::string& dir, const std::string& backend) {
+  const std::string path = dir + "/tiny_muse_glimmer.gguf";
+  std::ifstream f(dir + "/golden_muse_glimmer.json");
+  const json golden = json::parse(f);
+  auto exact = engine(path, backend, {.activations = "exact"});
+  auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+  for (const auto& item : golden.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto want = item.at("tokens").get<std::vector<int32_t>>();
+    check(same_tokens(tokens_of(*exact, p, int(want.size())), want), "tiny muse_glimmer: transformers' tokens");
+    check(same_tokens(tokens_of(*exact_long, p, int(want.size())), want),
+          "tiny muse_glimmer: transformers' tokens, prefill in passes of up to 64 rows");
+  }
+  auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
+                                                                      .lookup = true});
+  {
+    auto def = engine(path, backend, {.kv = FLYX_KV_DEFAULT});
+    check(def->model().kv_fp8_by_default() && def->options().kv == FLYX_KV_FP8,
+          "tiny muse_glimmer: default K/V cache resolves to FP8");
+  }
+  auto drafted = engine(path, backend, {.speculative = true, .drafter = "dflash2",
+                                        .drafter_files = {dir + "/tiny_muse_glimmer_draft.gguf"}});
+  {
+    const int32_t bos = plain->tokenizer().added_id("<|begin_of_text|>");
+    const auto raw = plain->tokenizer().encode_prompt("the weather");
+    Request request;
+    request.messages.push_back(ChatMessage{.role = "user", .content = "the weather"});
+    Session session(plain.get());
+    RenderedChat rendered;
+    PreparedRequest prepared;
+    std::string why;
+    if (!session.init(&why) || !render_request(plain->chat(), plain->tokenizer(), request, &rendered, &why) ||
+        !prepare_request(*plain, session, request, rendered, &prepared, &why))
+      throw std::runtime_error("tiny muse_glimmer: a chat: " + why);
+    const auto& chat = prepared.gen.prompt;
+    check(bos >= 0 && raw.size() > 1 && raw[0] == bos && raw[1] != bos && chat.size() > 1 && chat[0] == bos &&
+              chat[1] != bos,
+          "tiny muse_glimmer: a raw prompt and a chat each begin with one <|begin_of_text|>");
+  }
+  std::unique_ptr<Engine> unfused, ref, ref_exact;
+  if (backend != "cpu_ref") {
+    unfused = engine(path, backend, {.options = "fusion=0"});
+    ref = engine(path, "cpu_ref");
+    ref_exact = engine(path, "cpu_ref", {.activations = "exact"});
+  }
+  for (const auto& item : golden.at("cases")) {
+    auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const size_t n = p.size();
+    for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);  // the prompt three times over: lookup drafts
+    const auto want = tokens_of(*plain, p, 24);
+    check(tokens_of(*lookup, p, 24) == want, "tiny muse_glimmer: prompt lookup's rounds give plain decoding's tokens");
+    const auto seeded = tokens_of(*plain, p, 24, true);
+    check(tokens_of(*lookup, p, 24, true) == seeded, "tiny muse_glimmer: prompt lookup preserves seeded sampling");
+    std::vector<int32_t> got;
+    int drafts = 0;
+    for (const auto& r : traced(*drafted, p, 24, &got)) drafts += r.n_drafts;
+    check(same_tokens(got, want) && drafts > 0,
+          "tiny muse_glimmer + DFlash2 GGUF: greedy matches plain (" + std::to_string(drafts) + " drafts)");
+    check(tokens_of(*drafted, p, 24, true) == seeded, "tiny muse_glimmer + DFlash2 GGUF: seeded sampling matches plain");
+    two_sessions(*plain, *plain, p, "tiny muse_glimmer");
+    one_session(*plain, *plain, p, "tiny muse_glimmer");
+    if (unfused) {
+      check(tokens_of(*unfused, p, 24) == want, "tiny muse_glimmer: fusion=0 gives the fused kernels' tokens");
+      // These prompts keep no margin: where the reference's two best nearly tie, a rounding parts them.  Its
+      // attention (q times 3.87 over unit-RMS q and k) is sharp: an 8-bit input that rounds the other way moves a
+      // key's weight further than in other models, so 8-bit inputs part more places.
+      const int exact_agree = forced_agreement(*exact, p, tokens_of(*ref_exact, p, 24));
+      check(exact_agree >= 21, "tiny muse_glimmer: teacher forced, the float64 backend's tokens at " +
+                                   std::to_string(exact_agree) + " of 24 places (exact inputs)");
+      const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
+      check(agree >= 18, "tiny muse_glimmer: teacher forced, the float64 backend's tokens at " +
+                             std::to_string(agree) + " of 24 places (8-bit inputs)");
+    }
+  }
+  // A prompt pass wider than the session's sliding-window ring holds past its window (128 slots, 120 rows: the pass
+  // runs through its pass ring) and than DFlash2's context ring, published the way a request's is (the planner's solve
+  // and the allocator's publish, then the backend's step preflight against the plan's steps): the drafter's context
+  // step is priced, packed and carved for the ring's last rows alone (op_sizing::ring_context_rows; a carve of the
+  // whole pass past the plan's bytes refused every such pass with drafter_context "carves ... past ... its plan
+  // packed"), and the pass chooses plain decoding's token.
+  if (backend != "cpu_ref") {
+    constexpr int kWide = 640;
+    const std::string draft_file = dir + "/tiny_muse_glimmer_draft.gguf";
+    auto narrow_plain = engine(path, backend, {.max_ctx = 1024});
+    auto narrow_drafted =
+        engine(path, backend, {.speculative = true, .max_ctx = 1024, .drafter = "dflash2", .drafter_files = {draft_file}});
+    std::vector<int32_t> wide_prompt;
+    for (size_t c = 0; wide_prompt.size() < size_t(kWide); ++c) {
+      const auto p = golden.at("cases").at(c % golden.at("cases").size()).at("prompt").get<std::vector<int32_t>>();
+      wide_prompt.insert(wide_prompt.end(), p.begin(), p.end());
+    }
+    wide_prompt.resize(size_t(kWide));
+    struct WidePass {
+      int token = -1;
+      std::string error;
+    };
+    auto wide_pass = [&](Engine& e, const char* what) {
+      WidePass out;
+      const auto* api = e.api();
+      Session t(&e);
+      std::string err;
+      if (!t.init(&err)) return out.error = what + std::string(": Session::init: ") + err, out;
+      flyx_seq_limits lim{};
+      flyx_seq_size sz{};
+      if (!api->seq_limits || api->seq_limits(t.seq(), 0, &lim) != 0 || lim.max_rows < kWide ||
+          api->seq_size(e.bmodel(), &e.kv_layout(), &sz) != 0 || sz.rows_cap >= kWide)
+        return out.error = what + std::string(": a session whose passes are narrower than its max_rows (") +
+                           std::to_string(lim.max_rows) + ", rows_cap " + std::to_string(sz.rows_cap) + ")",
+               out;
+      if (e.has_drafter() && !(sz.draft_ring_slots > 0 && sz.draft_ring_slots < kWide))
+        return out.error = what + std::string(": the drafter's context ring of ") +
+                           std::to_string(sz.draft_ring_slots) + " slots is not narrower than the pass",
+               out;
+      try {
+        std::lock_guard<std::recursive_mutex> rlock(e.resource_plan_mu());
+        flyx_plan* pass = test::publish_unified_pass(e, t, 0, kWide, std::string("tiny muse_glimmer ") + what, kWide);
+        flyx_gen_params g{};
+        g.top_p = 1.f;
+        flyx_round_result rr{};
+        if (api->prefill(pass, t.seq(), wide_prompt.data(), kWide, &g) != 0 || api->read(t.seq(), &rr) != 0 ||
+            rr.n_tokens < 1)
+          return out.error = what + std::string(": the wide pass: ") + api->last_error(), out;
+        out.token = rr.tokens[0];
+      } catch (const std::exception& ex) {
+        out.error = ex.what();
+      }
+      return out;
+    };
+    const WidePass plain_wide = wide_pass(*narrow_plain, "plain");
+    const WidePass drafted_wide = wide_pass(*narrow_drafted, "DFlash2");
+    check(plain_wide.error.empty() && plain_wide.token >= 0,
+          "tiny muse_glimmer: a published 640-row pass past the sliding window's ring room runs (" + plain_wide.error +
+              ")");
+    check(drafted_wide.error.empty() && drafted_wide.token == plain_wide.token,
+          "tiny muse_glimmer + DFlash2: a published 640-row pass past the window's ring room and the context ring "
+          "runs, and chooses plain decoding's token (" + drafted_wide.error + ")");
+  }
+  // Global layer Strata KV support (like Qwen3.5/3.8): verify FLYX_KV_AUTO switches at strata_from=0 on CUDA,
+  // paged kv_draft is declared for global layers, and Gate 4 holds between plain and DFlash2 under Strata.
+  if (backend != "cpu_ref") {
+    const std::string strata_opts = "strata_from=0,strata_denom=8,strata_least=1";
+    auto s_plain = engine(path, backend, {.options = strata_opts, .kv_method = "auto"});
+    auto s_draft = engine(path, backend,
+                          {.speculative = true,
+                           .drafter = "dflash2",
+                           .drafter_files = {dir + "/tiny_muse_glimmer_draft.gguf"},
+                           .options = strata_opts,
+                           .kv_method = "auto"});
+    flyx_seq_size sz{};
+    const bool switched =
+        s_plain->api()->seq_size(s_plain->bmodel(), &s_plain->kv_layout(), &sz) == 0 && sz.strata_from == 0;
+    check(switched, "tiny muse_glimmer: Strata KV auto-switch engages at strata_from=0");
+    auto p0 = golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>();
+    const size_t n0 = p0.size();
+    for (size_t i = 0; i < 2 * n0; ++i) p0.push_back(p0[i % n0]);
+    const auto swant = tokens_of(*s_plain, p0, 24);
+    const auto sseeded = tokens_of(*s_plain, p0, 24, true);
+    check(same_tokens(tokens_of(*s_draft, p0, 24), swant),
+          "tiny muse_glimmer Strata + DFlash2: greedy matches Strata plain");
+    check(same_tokens(tokens_of(*s_draft, p0, 24, true), sseeded),
+          "tiny muse_glimmer Strata + DFlash2: seeded sampling matches Strata plain");
+  }
+}
+
+// Muse Glimmer's projector (mmproj-tiny_muse_glimmer.gguf): each image's rows transformers' features (close on the
+// float64 backend, within the inputs' rounding elsewhere), and transformers' tokens after a prompt that holds them; in
+// a chat the image becomes <|image_start|>, a <|patch|> per row and <|image_end|>, the rows its encoding's.
+void muse_glimmer_vision(const std::string& dir, const std::string& backend) {
+  const std::string path = dir + "/tiny_muse_glimmer.gguf", proj = dir + "/mmproj-tiny_muse_glimmer.gguf";
+  std::ifstream f(dir + "/golden_muse_glimmer.json");
+  const json golden = json::parse(f);
+  // exact: the projector's linears as the file holds them, their inputs unrounded
+  auto exact = engine(path, backend, {.max_ctx = 512, .activations = "exact", .mmproj_file = proj,
+                                      .vision_quant = "exact"});
+  auto plain = engine(path, backend, {.max_ctx = 512, .mmproj_file = proj});
+  for (const auto& item : golden.at("images")) {
+    const std::string name = item.at("file").get<std::string>();
+    const auto features = item.at("features").get<std::vector<float>>();
+    const int rows = item.at("rows").get<int>();
+    const auto image = image_file(dir + "/" + name);
+    for (Engine* e : {exact.get(), plain.get()}) {
+      const bool exact_inputs = e == exact.get();
+      std::shared_ptr<const vision::CachedVision> out;
+      std::string why;
+      check(e->encode_image(*image, 0, &out, &why), "tiny muse_glimmer: " + name + " encodes (" + why + ")");
+      if (!out) continue;
+      check(out->n_embeds == rows && out->grid_thw == item.at("grid").get<std::vector<int32_t>>() &&
+                out->embeds.size() == features.size(),
+            "tiny muse_glimmer: " + name + ": transformers' grid and rows (" + std::to_string(out->n_embeds) + ")");
+      if (out->embeds.size() != features.size()) continue;
+      double worst = 0;
+      for (size_t i = 0; i < features.size(); ++i) worst = std::max(worst, double(std::fabs(out->embeds[i] - features[i])));
+      // the rows leave an RMS norm: each about 1 in size; transformers' features take the inputs the float64
+      // backend's exact linears take (the fixture's blocks_bf16)
+      const double bound = backend == "cpu_ref" && exact_inputs ? 1e-5 : exact_inputs ? 0.05 : 0.15;
+      std::printf("  muse_glimmer %s %s inputs: worst feature difference %.3g\n", name.c_str(),
+                  exact_inputs ? "exact" : "default", worst);
+      check(worst <= bound, "tiny muse_glimmer: " + name + ": transformers' features within " +
+                                std::to_string(bound) + " (" + std::to_string(worst) + ", " +
+                                (exact_inputs ? "exact" : "default") + " inputs)");
+      if (!exact_inputs) continue;
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      const auto at = item.at("embed_rows").get<std::vector<int32_t>>();
+      const auto want = item.at("tokens").get<std::vector<int32_t>>();
+      check(same_tokens(tokens_with_rows(*e, p, at, out->embeds, int(want.size())), want),
+            "tiny muse_glimmer: " + name + ": transformers' tokens after a prompt that holds its rows");
+    }
+    // A chat's image: its placeholders between the image's start and end tokens, a row each, the rows its encoding's
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto at = item.at("embed_rows").get<std::vector<int32_t>>();
+    const int32_t start = p[size_t(at.front()) - 1], patch = p[size_t(at.front())], end = p[size_t(at.back()) + 1];
+    Request request;
+    ChatMessage message;
+    message.role = "user";
+    message.parts = {interfaces::ContentPart::make_image(image), interfaces::ContentPart::make_text("describe")};
+    request.messages.push_back(message);
+    request.gen.max_new_tokens = 4;
+    Session session(plain.get());
+    RenderedChat rendered;
+    PreparedRequest prepared;
+    std::string why;
+    if (!session.init(&why) || !render_request(plain->chat(), plain->tokenizer(), request, &rendered, &why) ||
+        !prepare_request(*plain, session, request, rendered, &prepared, &why))
+      throw std::runtime_error("tiny muse_glimmer: a chat with " + name + ": " + why);
+    const auto& gen = prepared.gen;
+    bool placed = gen.media_spans.size() == 1 && gen.prompt_embed_rows.size() == size_t(rows) &&
+                  gen.prompt_embeds.size() == features.size();
+    if (placed) {  // the span: the image's start, its rows, its end
+      const auto& span = gen.media_spans.front();
+      const auto first = gen.prompt.begin() + span.token_pos, last = first + span.n_tokens - 1;
+      placed = span.n_tokens == rows + 2 && *first == start && *last == end &&
+               std::all_of(first + 1, last, [&](int32_t id) { return id == patch; }) &&
+               gen.prompt_embed_rows.front() == span.token_pos + 1 && gen.prompt_embed_rows.back() == span.token_pos + rows;
+    }
+    check(placed, "tiny muse_glimmer: a chat with " + name + ": <|image_start|>, " + std::to_string(rows) +
+                      " <|patch|> rows, <|image_end|> (" + std::to_string(gen.media_spans.size()) + " spans, " +
+                      std::to_string(gen.prompt_embed_rows.size()) + " rows)");
+  }
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 3 && argc != 4) return 2;
@@ -2454,19 +2944,27 @@ int main(int argc, char** argv) {
     gpt_oss_passes(dir, backend);
     gpt_oss_thinking_budget(dir, backend);
     if (backend == "cuda") gpt_oss_placed(dir);
-    // Gemma 4's dense and MoE layers run on every backend; on CUDA, whose load takes the model's tree, E2B's and
-    // E4B's layers and the assistant are refused until the tree describes them (gemma4_cuda_refusals).
+    // Gemma 4's dense and MoE layers and its assistant run on every backend; on CUDA, whose load takes the model's
+    // tree, E2B's and E4B's layers are refused until the tree describes them (gemma4_cuda_refusals).
     gemma4_dense(dir, backend);
     gemma4_moe(dir, backend);
     gemma4_moe_nvfp4(dir, backend);
     gemma4_flyx(dir, backend);
     gemma4_passes(dir, backend);
+    gemma4_assistant(dir, backend);
+    {  // A projector beside a model whose vision this build does not read: said before the file is opened as one.
+      const auto why = refusal(dir + "/tiny_gemma4.gguf", backend, {.mmproj_file = dir + "/mmproj-tiny.gguf"});
+      check(why.find("reads no vision projector beside a gemma4 model") != std::string::npos,
+            "tiny gemma4: --mmproj refused, as a projector (" + why + ")");
+    }
+    muse_glimmer(dir, backend);
+    muse_glimmer_vision(dir, backend);
     if (backend == "cuda") {
       gemma4_placed(dir);
       gemma4_cuda_refusals(dir);
       gemma4_head_dim_512(dir, backend);
+      gemma4_head_dim_512_assistant(dir, backend);
     } else {
-      gemma4_assistant(dir, backend);
       gemma4_e(dir, backend);
     }
     if (backend != "cpu_ref") packed(dir, backend);

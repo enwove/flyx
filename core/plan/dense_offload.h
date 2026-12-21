@@ -1,19 +1,26 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Overflow dense weights: a layer's dense_weights (its attention, MLP and norms, one object) a layout leaves off the
-// device, and the three ways their reads reach the GPU's work.  Pure functions of rows, bytes and the measured rates:
-// they know no phase, model or backend.  A decode round (rows 1, or 1 + draft_k) and a prompt pass (hundreds of rows)
-// are priced by the same formulas at their own rows, so the crossover between paths moves with the rows alone.
+// Overflow dense weights: a layer's dense_weights (its attention, MLP and norms, one object) a decode layout leaves off
+// the device, and the three ways their reads reach the GPU's work.  Pure functions of rows, bytes and the measured
+// rates: they know no model or backend.  A round of 1 row and a verify round of 1 + draft_k rows are priced by the same
+// formulas at their own rows, so the crossover between paths moves with the rows alone.
 //
 //   host_read  pinned host copy, every GEMM reads it in place over the link (zero-copy, no device bytes):
-//                T_host_read(R) = max(bytes / host_read_bw, T_gpu(R))
-//   streamed   pinned or pageable host copy, copied into a device arena a step ahead of its use (the walk's
-//              pull_before_first and pull_for_next; a decode round's through the backend's decode dense ring) by async
-//              DMA that overlaps the previous step's kernels; a pageable copy is first staged into the pinned ring:
-//                T_streamed(R) = max(bytes / h2d_bw, bytes / stage_bw (pageable), T_gpu(R)) + the arena's cost
+//                T_host_read(R) = max(bytes / host_read_bw, T_gpu(R)); host_read_bw the backend's measured GEMV
+//                rate where it gave one
+//   streamed   pinned or pageable host copy, copied into the backend's decode dense ring and read from device memory;
+//              a pageable copy is staged through pinned memory on its way:
+//                T_gpu(R), its copy max(bytes / h2d_bw, bytes / stage_bw (pageable))
 //   cpu        pinned host copy; the CPU runs the object's MLP (its gate|up, activation and down) in place from host
-//              memory, the GPU the rest (read in place), the [R, H] rows handed over each way:
-//                T_cpu(R) = max(mlp_bytes / cpu_bw, flops(R) / cpu_flops) + handoff(R) + wake + T_host_read(rest)
+//              memory, the GPU the rest (its attention and norms), the [R, H] rows handed over each way.  The ring
+//              copies the rest as it copies a streamed object:
+//                T_cpu(R) = max(mlp_bytes / cpu_bw, flops(R) / cpu_flops) + handoff(R) + wake + T_gpu(rest),
+//                its copy rest / h2d_bw
 //   where T_gpu(R) = max(bytes / hbm_bw, flops(R) / gpu_flops(R)) on the measured GEMM curve.
+// The ring has two device slots, each the size of the largest object it carries (a streamed object, else a rest): the
+// copy of its next object starts as its current one does (the last reader of that slot, the object before, is done),
+// runs beside whatever runs until the next one starts, and the next one waits for it.  A round is priced as the ring
+// runs it (dense_ring_round_ms): a copy only shows where it outlasts what runs beside it, and the ring's slots take
+// device room from the residents.
 // No row count is a threshold anywhere: which path wins at which R follows from the measured rates alone (a slow link
 // and a wide CPU can keep the CPU ahead at 8 rows; a fast link and a slow CPU keep the GPU ahead at 1).
 //
@@ -49,10 +56,13 @@ struct DenseCpuFit {
 struct DenseOffloadObject {
   int id = -1;                       // manifest object id
   uint64_t bytes = 0;                // the whole object
-  int visits = 1;                    // steps of one step plan (a round, a pass) that read it whole
+  int visits = 1;                    // steps of one round that read it whole
   double flops_per_row = 0.0;        // the GEMM FLOPs one row of its matrices costs (MLP and the rest together)
   bool pageable = false;             // its host copy sits in pageable memory (host_read and cpu are then refused)
   DenseCpuFit cpu;                   // physical_layer < 0 or !executable: no CPU path
+  // The round's other serial work (resident weights' steps, what the objects' own steps run besides their weights)
+  // between the object before this one, or the round's start, and this one: the ring's copies run beside it.
+  double serial_before_ms = 0.0;
 };
 
 // The rates the formulas read, resolved once from HardwareSpeeds (their fallbacks are HardwareSpeeds' own).
@@ -64,16 +74,17 @@ struct DenseRates {
   static DenseRates of(const HardwareSpeeds& speeds);
 };
 
-// What one object costs a step plan of `rows` rows, path by path, over all its visits.  Serial-lane terms are time the
-// round's kernels wait for (host_read, cpu, and a streamed object's own GPU work); lane terms run beside the kernels
-// (dense_round_ms).  A path the object cannot take prices +inf.
+// What one object costs a round of `rows` rows, path by path, over all its visits.  Serial terms are time the round
+// waits for (host_read, cpu, and a streamed object's own GPU work); a copy runs beside the round (dense_ring_round_ms).
+// A path the object cannot take prices +inf.
 struct DensePathPrice {
   double gpu_ms = 0.0;        // T_gpu(R): its GEMMs reading it from device memory (resident or streamed)
   double host_read_ms = 0.0;  // T_host_read(R), serial
-  double cpu_ms = 0.0;        // T_cpu(R), serial: the MLP on the CPU and the rest read in place
-  double dma_ms = 0.0;        // streamed: bytes / h2d_bw, the H2D lane
-  double stage_ms = 0.0;      // streamed from pageable memory: bytes / stage_bw, the CPU staging lane
-  double streamed_ms() const { return std::max({dma_ms, stage_ms, gpu_ms}); }  // T_streamed(R), the arena aside
+  double cpu_ms = 0.0;        // T_cpu(R), serial: the MLP on the CPU, the rest from the ring
+  double dma_ms = 0.0;        // streamed: bytes / h2d_bw
+  double stage_ms = 0.0;      // streamed from pageable memory: bytes / stage_bw, the staging the copy waits for
+  double rest_dma_ms = 0.0;   // cpu: the rest's copy, rest / h2d_bw
+  double streamed_copy_ms() const { return std::max(dma_ms, stage_ms); }  // what lands a streamed object in the ring
 };
 DensePathPrice price_dense_paths(const DenseOffloadObject& o, int rows, const HardwareSpeeds& speeds,
                                  const DenseRates& rates);
@@ -82,20 +93,17 @@ DensePathPrice price_dense_paths(const DenseOffloadObject& o, int rows, const Ha
 // with the global Gate 4 evidence).
 bool dense_cpu_allowed(const DenseOffloadObject& o, const HardwareSpeeds& speeds, bool allow_auto, bool force);
 
-// A step plan's round as lanes: the serial lane (every step's GPU time, in-place reads and CPU branches) against the
-// copy lanes (H2D, CPU staging) the streamed pieces put beside each step.  `serial_ms[s]` is step s's serial time,
-// `dma_ms[s]` the H2D issued during step s for a later step, `stage_ms[s]` the staging copied during step s; the first
-// step's pulls (`first_dma_ms`) stall it.  A step plan with no streamed piece (every dma and stage 0) prices exactly
-// the sum of serial_ms, in its order.
-struct DenseRoundLanes {
-  std::vector<double> serial_ms;
-  std::vector<double> dma_ms;
-  std::vector<double> stage_ms;
-  double first_dma_ms = 0.0;
+// A decode round as the backend's decode dense ring runs it: its serial pieces in order, some of them the first piece of
+// an object the ring carries (a streamed object, or a CPU object's rest), which waits for the copy that lands it.  The
+// first such copy starts with the round, every later one as the ring's object before it starts; a copy advances beside
+// the pieces that follow, except those that read host memory in place over the link.  With no copy the round is
+// exactly the sum of the pieces' serial times, in their order.
+struct DenseRingPiece {
+  double serial_ms = 0.0;
+  double copy_ms = -1.0;    // >= 0: the piece starts an object the ring carries, landed by a copy this long
+  bool holds_link = false;  // it reads host memory in place over the link: no copy advances beside it
 };
-double dense_round_ms(const DenseRoundLanes& lanes);
-// The part of dense_round_ms past the serial lane's sum: what the copy lanes leave exposed.
-double dense_round_exposed_ms(const DenseRoundLanes& lanes);
+double dense_ring_round_ms(const std::vector<DenseRingPiece>& pieces);
 
 // The choice for a layout's overflow dense objects at `rows` rows.
 struct DenseChoiceRequest {
@@ -105,14 +113,16 @@ struct DenseChoiceRequest {
   // object fits in pinned host memory, eager streamed decode disables batching (paying S rounds and S weight copies
   // per batch) while batched host_read shares one PCIe weight read across S * R rows.
   int decode_sessions = 1;
-  // The step plan's serial time without the objects' link costs (its GPU work, other in-place reads): what the copy
-  // lanes of streamed objects can hide under.
+  // The round's serial time without the objects' own terms (its GPU work, other in-place reads): each object's
+  // serial_before_ms of it lies before that object, the rest after the last.
   double base_serial_ms = 0.0;
-  bool streaming_allowed = false;  // the backend runs such step plans with streamed weights
-  bool arena_held = false;         // a streaming arena is already held (another object is streamed): no cost to add one
-  // What holding the streaming arena costs a round (the residents it displaces, at their densities): charged once
-  // when the choice streams anything and arena_held is false.
+  bool streaming_allowed = false;  // the backend runs decode rounds with streamed weights
+  bool arena_held = false;         // the ring's room is already held: no cost to add it
+  // What the ring's room costs a round (the residents it displaces, at their densities), charged once unless
+  // arena_held: arena_cost_ms, two slots of the largest object, when the choice streams anything; else
+  // rest_ring_cost_ms, two slots of the largest CPU object's rest, when it runs an MLP on the CPU.
   double arena_cost_ms = 0.0;
+  double rest_ring_cost_ms = 0.0;
   bool allow_auto_cpu = false;     // WorkBatch::allow_host_compute
   bool force_cpu = false;          // WorkBatch::force_host_compute
   bool force_streamed = false;     // every object not forced onto the CPU streamed (RuntimeStateSnapshot::decode_stream_all)
@@ -120,19 +130,20 @@ struct DenseChoiceRequest {
 
 struct DenseChoice {
   std::vector<DensePath> path;     // per DenseChoiceRequest::objects entry
-  double round_ms = 0.0;           // the priced step plan: base_serial_ms, the objects' serial costs, exposed lanes
-  double host_read_round_ms = 0.0; // the same step plan with every object read in place (+inf where one is pageable)
+  double round_ms = 0.0;           // the priced round: base_serial_ms, the objects' serial costs, the ring's stalls
+                                   // and room
+  double host_read_round_ms = 0.0; // the same round with every object read in place (+inf where one is pageable)
   bool any_streamed = false;
   bool any_cpu = false;
 };
 
 // Chooses each object's path to minimize the priced round: a pageable object is streamed (no kernel reads pageable
-// memory in place); every other one takes the cheaper of T_host_read(R) and an allowed T_cpu(R) on the serial lane.
-// Ordered by serial saving per lane millisecond, every prefix of them moved to the copy lanes (their serial cost
-// becoming T_gpu(R)) is priced, the arena's cost paid once, and the cheapest round taken (the shortest prefix among
-// equals; force_streamed: all of them).  base_serial_ms is the step plan's serial time without the objects' own terms.
-// Deterministic: ties keep the object order.  Without streaming_allowed a pageable object leaves the choice infeasible
-// (round_ms +inf).
+// memory in place); every other one takes the cheaper of T_host_read(R) and an allowed T_cpu(R).  Ordered by serial
+// saving per copy millisecond, every prefix of them streamed is priced as the ring runs it, the objects in their
+// order, the streamed ones of the tie group at the cut spread evenly through it (a streamed object's copy runs beside
+// the object before it), and the cheapest round taken (the shortest prefix among equals; force_streamed: all of
+// them).  Deterministic: ties keep the object order.  Without streaming_allowed a pageable object leaves the choice
+// infeasible (round_ms +inf).
 DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpeeds& speeds);
 
 }  // namespace flyx::plan

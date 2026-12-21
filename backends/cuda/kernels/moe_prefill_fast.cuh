@@ -44,10 +44,11 @@ void moe_w4a4_fast_grouped(bool paired, bool is_down, const uint8_t* planes, int
                            bool act16 = false, bool out16 = false, int tile_rows = kMoeA4Rows,
                            const ExpertGroupTable* gt_up = nullptr);
 
-// A prefill pass's router of 129 to 256 experts with bf16 weights (W.b16, no W.f32): rows >= 256, not a round's rows
+// A prefill pass's router of 129 to 512 experts with bf16 weights (W.b16, no W.f32): rows >= 256, not a round's rows
 // (Launch::round_rows false), top_k 1 .. min(n_experts, 32), K % 32 == 0, ldx % 4 == 0, x and W 16-byte aligned.
-// k_moe_route_pass256 computes the logits (the bits of rows_to_bf16 and k_gemm_tc's bf16 tensor-core sums) and routes
-// as k_moe_route_512 in one launch over all 256 experts, 32 rows a block, without logits scratch.
+// k_moe_route_pass (and, up to 256 experts, k_moe_route_pass256_x64) computes the logits (the bits of rows_to_bf16 and
+// k_gemm_tc's bf16 tensor-core sums) and routes as k_moe_route_512 in one launch over all the experts, 32 rows a block
+// (64 on the x64 block), without logits scratch.
 bool moe_route_pass256_takes(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
                              const Launch& L);
 bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,

@@ -20,11 +20,13 @@ namespace flyx::models::drafters {
 void widen_workspace(const flyx_model_desc& d, interfaces::op_sizing::GenericWorkspaceDims* ws);
 
 // One weight object of the paged drafters (DFlash2, DSpine, DSpark, EAGLE-4, MTP, KV-shared MTP): a drafter
-// block's own weights (its header: tapped-feature projection, stacked context K/V, bridge/selector/Markov/codebook,
-// norms) or one of its layers' (attention, MLP/MoE, convs, LoRA adapters), each a drafter_weights object of the
-// manifest with part = its index in drafter_weight_parts' order.  That order is the binding's: the CUDA backend
-// (backends/cuda/runtime/paged/bind_weights.cpp, drafter_part_blocks) binds part k to the same blocks, so every
-// drafter in the repository is objectified, placed, streamed and budgeted on its own like a target layer's weights.
+// block's own weights (its header: tapped-feature projection, stacked context K/V, bridge/Markov/codebook,
+// norms), one of its layers' (attention, MLP/MoE, convs, LoRA adapters), or a DFlash2 block's decode-only sparse
+// selector codebooks (sel_pred + sel_succ), each a drafter_weights object of the manifest with part = its index in
+// drafter_weight_parts' order.  That order is the binding's: the CUDA backend
+// (backends/cuda/runtime/paged/paged_weights_state.cpp, drafter_part_blocks) binds part k to the same blocks/slice,
+// so every drafter in the repository is objectified, placed, streamed and budgeted on its own like a target layer's
+// weights.
 //
 // An MTP layer (FLYX_BLOCK_MTP) is two parts:
 //   - its context part: the MTP block's own (norm_emb, norm_hidden, norm, fc), optional hc_attn mix, attention, and
@@ -35,7 +37,7 @@ struct DrafterWeightPart {
   std::string name;
   int header_block = -1;  // the drafter header block the part belongs to
   int block = -1;         // the block whose weights the part holds: the header itself, or one of its layer blocks
-  int layer = -1;         // -1: the header; j: the drafter's layer j (MTP: its layer part)
+  int layer = -1;         // -1: the header (or its selector codebooks); j: the drafter's layer j (MTP: its layer part)
   std::vector<int> blocks;  // every block whose weights the part holds, in description order (block among them)
   uint64_t bytes = 0;
   // The drafter's prefill context step reads this part (false: only its draft round does, so prefill evicts it).
@@ -46,6 +48,9 @@ struct DrafterWeightPart {
   // embedding table, which stays the target's embed_weights object (no part holds it).
   interfaces::EmbedRead draft_embed_read = interfaces::EmbedRead::none;
   interfaces::EmbedRead context_embed_read = interfaces::EmbedRead::none;
+  // > 0 for sparse-lookup drafter parts (e.g. DFlash2 selector codebooks: 1 pred row + sel_topk succ rows per step):
+  // bytes read in place per draft step (0: whole object read in place).
+  uint64_t sparse_read_bytes_per_step = 0;
 };
 
 // Why the MTP block `b` of `d` is malformed and cannot produce weight parts ("" for every valid MTP block, with or

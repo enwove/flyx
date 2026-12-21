@@ -192,7 +192,17 @@ extern "C" {
  * decode. */
 /* ABI 132: the DV drafter removed: its two block kinds with their structs and tree enum, its canvas state kind, and
  * flyx_state::slots / topk / rank (the canvas's alone). */
-#define FLYX_BACKEND_ABI_VERSION 132u
+/* ABI 133 (Muse Glimmer): FLYX_GATE_SEPARATE with flyx_attn_block::gate_w, FLYX_ROPE_INTERLEAVED; the vision
+ * blocks' FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO, flyx_vit_attn_block::window (in place of pad1),
+ * FLYX_VMERGE_SPATIAL_INTERLEAVE and flyx_vision_merge_block's fc2_out, act2, fc3 / fc3_b and out_norm;
+ * flyx_head_block::logit_scale (in place of pad0) and flyx_dflash2_block::embed_raw. */
+/* ABI 134: FLYX_COLD_CAP_DENSE_MLP_CPU (bit 6) and FLYX_COLD_CAP_DENSE_MLP_EXACT (bit 7) on cold_layer_caps so
+ * per-physical-layer capabilities report both cold routed experts (bits 0-5) and CPU-executable dense MLPs (bits 6-7)
+ * without adding a new callback. */
+/* ABI 135: flyx_gen_params::tree_calibration (flyx_tree_calibration, FLYX_TREE_*): a drafted tree's edges
+ * rated by the core's online per-depth Platt calibration, best first with no forced trunk; such a tree's rows start
+ * with its chain, and its round result's draft_prob holds each draft's own edge probability. */
+#define FLYX_BACKEND_ABI_VERSION 135u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -460,11 +470,14 @@ typedef struct {
  * the one its file has; nobody reorders a tensor on the host, a backend
  * reads (or uploads) it as it is. */
 
-/* The rows of a gated attention's q weight (2 * n_heads * head_dim of them). */
+/* The rows of a gated attention's q weight (2 * n_heads * head_dim of them; with FLYX_GATE_SEPARATE n_heads * head_dim,
+ * the gate's rows in flyx_attn_block::gate_w). */
 typedef enum {
   FLYX_GATE_NONE = 0,               /* no output gate: n_heads * head_dim rows */
   FLYX_GATE_AFTER_Q = 1,            /* every head's q, then every head's gate */
-  FLYX_GATE_PER_HEAD = 2            /* a head's q, then its gate, head after head (Qwen3.5 checkpoints, GGUF) */
+  FLYX_GATE_PER_HEAD = 2,           /* a head's q, then its gate, head after head (Qwen3.5 checkpoints, GGUF) */
+  FLYX_GATE_SEPARATE = 3            /* ABI 133: q's weight n_heads * head_dim rows, the gate's a weight of its own
+                                     * (flyx_attn_block::gate_w; Muse Glimmer's GGUF) */
 } flyx_gate_layout;
 
 /* The key head value head v of a gated delta net reads, r = nv / nk value
@@ -554,7 +567,11 @@ typedef struct {
  * rotated, pair i (dims i and i + head_dim / 2) at theta^(-2i / head_dim) for i < rot_dim / 2 and not rotated past
  * it: rot_dim dims turn, at the frequencies the whole head would give them; without YaRN and without 3D sections
  * (the backends refuse either beside it).  ops/rope/ref.h (proportional_inv_freq). */
-typedef enum { FLYX_ROPE_PLAIN = 0, FLYX_ROPE_PROPORTIONAL = 1 } flyx_rope_kind;
+typedef enum { FLYX_ROPE_PLAIN = 0, FLYX_ROPE_PROPORTIONAL = 1, FLYX_ROPE_INTERLEAVED = 2 } flyx_rope_kind;
+/* ABI 133: INTERLEAVED (q and k rows as llama.cpp's converters store a head, e.g. Muse Glimmer's GGUF): the first
+ * rot_dim dims, adjacent dims 2i and 2i + 1 rotated as pair i, at theta^(-2i / rot_dim): PLAIN's rotation of the same
+ * head with its dims in the other order (ops/rope/ref.h rope_interleaved); without YaRN, 3D sections, v from k, an
+ * indexer or adapters on q and k. */
 
 /* ABI 77: YaRN rotary frequency scaling (Peng et al., 2023) on an attention block's rotary dims.
  * Inactive when factor <= 1.0 (zero-initialized: plain RoPE).  When active, pair i of [0, rot_dim / 2) blends
@@ -574,8 +591,9 @@ typedef struct {
 /* x += o(attention(rope(q_norm(q)), rope(k_norm(k)), v) [* sigmoid(gate)]) with
  * q, k, v projections of norm(x); per head, causal over the sequence, keys
  * and values from its cache.  gate: the q weight also holds the gate's rows
- * (flyx_gate_layout).  Rotary (theta) on the first rot_dim dims of each
- * head, halves rotated.  q_norm and k_norm may be none (w -1: Llama's heads
+ * (flyx_gate_layout), or gate_w does (FLYX_GATE_SEPARATE).  Rotary (theta)
+ * as rope_kind says (PLAIN: the first rot_dim dims of each head, halves
+ * rotated).  q_norm and k_norm may be none (w -1: Llama's heads
  * go to the rotary as projected).  A backend built before
  * fails on such a block ("weight -1 missing": CUDA's at open, cpu_ref's in
  * the first pass) rather than computing anything else, so the ABI kept its
@@ -623,6 +641,10 @@ typedef struct {
   int32_t has_post_norm;
   int32_t kv_shared;
   flyx_norm post_norm;
+  /* ABI 133 (Muse Glimmer): gate_w, the output gate's weight [n_heads * head_dim, hidden] where gate is
+   * FLYX_GATE_SEPARATE (read only then; q's weight holds q's rows alone), without adapters beside it. */
+  int32_t gate_w;
+  int32_t pad1;
 } flyx_attn_block;
 
 /* Gated delta net, as ops/ops.h: from h = norm(x), mixed = qkv(h) through
@@ -679,15 +701,18 @@ typedef struct {
   flyx_norm per_layer_norm;
 } flyx_mlp_block;
 
-/* logits = w(norm(x)), optional softcapping (cap * tanh(logit / cap) when softcap > 0, ABI 45),
- * optional truncation to vocab_out unpadded tokens (0 = vocab, ABI 45), then token choice per row. */
+/* logits = w(norm(x)), scaled by logit_scale (ABI 133; 0 = 1), optional softcapping (cap * tanh(logit / cap) when
+ * softcap > 0, ABI 45, of the scaled logit), optional truncation to vocab_out unpadded tokens (0 = vocab, ABI 45),
+ * then token choice per row. */
 typedef struct {
   int32_t hidden, vocab;
   flyx_norm norm;
   int32_t w;                           /* [vocab, hidden]; the embedding's table when tied */
   int32_t vocab_out;                   /* ABI 45: unpadded vocab exposed to sampling (0 = vocab) */
   float softcap;                       /* ABI 45: final logit softcap (0 = none) */
-  int32_t pad0;
+  float logit_scale;                   /* ABI 133: every logit times this before the softcap (0: 1; Muse Glimmer's
+                                        * logit_scale).  The target's logits take it; a drafter that borrows the head
+                                        * drafts from w alone, as it does past the softcap. */
   /* ABI 92: the head's own adapter (a PEFT adapter: --lora), logits = w h + scale b (a h) before the softcap, a
    * [rank, hidden], b [vocab, rank] (every row of w's, the padding's too).  The target's logits take it; a drafter
    * that borrows this head may draft from w alone (its drafts, never the tokens decoding gives).  rank 0: none. */
@@ -754,6 +779,9 @@ typedef struct {
   int32_t draft_from;                  /* ABI 49: the block's first row that drafts: 1, or 0 (the anchor's) */
   int32_t q8_weights;                  /* ABI 49: beside float target weights, 0: backend chooses, 1: request Q8_0 */
   int32_t causal;                      /* ABI 80: nonzero, the block's rows attend causally (see above) */
+  int32_t embed_raw;                   /* ABI 133: nonzero, the block's rows are the embed block's table rows without
+                                        * its norm (has_norm), as a DFlash drafter of a target with a normed embedding
+                                        * (Muse Glimmer's) reads them */
 } flyx_dflash2_block;
 
 /* A DFlash2 layer: attention (q, k, v, o; q/k norms; rotary on all dims) and
@@ -887,7 +915,9 @@ typedef enum {
   FLYX_VPOS_ADD_FIXED = 1,   /* pos_w [N, hidden] added directly row-by-row */
   FLYX_VPOS_BILINEAR_2D = 2, /* pos_w [pos_grid_h * pos_grid_w, hidden] bilinearly interpolated (align_corners=1)
                               * and ordered into spatial-merge blocks of merge_size x merge_size */
-  FLYX_VPOS_BILINEAR_HALF_PIXEL = 3 /* half-pixel centers with border clamping */
+  FLYX_VPOS_BILINEAR_HALF_PIXEL = 3, /* half-pixel centers with border clamping */
+  FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO = 4 /* ABI 133: half-pixel centers, a tap outside the table 0 (zero padding:
+                                          * Muse Glimmer's grid_sample) */
 } flyx_vpos_kind;
 
 typedef enum {
@@ -899,7 +929,9 @@ typedef enum {
 typedef enum {
   FLYX_VMERGE_NONE = 0,
   FLYX_VMERGE_SPATIAL_CONCAT = 1, /* merge_size^2 consecutive rows concatenated -> [N / m^2, hidden * m^2] */
-  FLYX_VMERGE_AVG_POOL_2D = 2     /* 2D average pool merge_size x merge_size per grid -> [N / m^2, hidden] */
+  FLYX_VMERGE_AVG_POOL_2D = 2,    /* 2D average pool merge_size x merge_size per grid -> [N / m^2, hidden] */
+  FLYX_VMERGE_SPATIAL_INTERLEAVE = 3 /* ABI 133: merge_size^2 consecutive rows interleaved channel by channel ->
+                                      * [N / m^2, hidden * m^2], out[c * m^2 + j] = row j's c (Muse Glimmer) */
 } flyx_vmerge_kind;
 
 /* Patch embedding linear (single weight or split temporal pair W0|W1 as in GGUF mmproj),
@@ -936,7 +968,11 @@ typedef struct {
   int32_t q_b, k_b, v_b;     /* split biases (-1 = none) */
   int32_t o, o_b;            /* [hidden, nh*hd] & [hidden] (-1 = none) */
   int32_t layer_scale;       /* optional [hidden] residual scale (-1 = none) */
-  int32_t pad1;
+  /* ABI 133 (Muse Glimmer): window > 0, a patch attends only to the patches of its window x window tile of the
+   * image's patch grid (tiles from the grid's top-left corner, partial ones at its right and bottom edges), by the
+   * patches' (h, w) coordinates (spatial-merge order, merge_size), without class rows; 0: to the whole image (its
+   * cu_seqlens segment).  ops/vision/ref.h vision_window_order. */
+  int32_t window;
 } flyx_vit_attn_block;
 
 /* ViT FFN: x += [layer_scale *] fc2(act(fc1(h)) [* up]) where h = norm(x). */
@@ -964,7 +1000,15 @@ typedef struct {
   int32_t pad0;
   flyx_vnorm norm;           /* post_ln (w = -1: none) */
   int32_t fc1, fc1_b;        /* [fc1_out, merged_dim] & [fc1_out] (-1 if fc1_out == 0) */
-  int32_t fc2, fc2_b;        /* [out_hidden, fc1_out or merged_dim] & [out_hidden] (-1 = none) */
+  int32_t fc2, fc2_b;        /* [out_hidden, fc1_out or merged_dim] & [out_hidden] (-1 = none); with a third
+                              * linear, [fc2_out, fc1_out] & [fc2_out] */
+  /* ABI 133 (Muse Glimmer): fc2_out > 0, a third linear after fc1 and fc2, out = out_norm(fc3(act2(fc2(...)))):
+   * fc3 [out_hidden, fc2_out] & [out_hidden] (fc3_b -1: none), out_norm over out_hidden (w = -1: none); 0 (as
+   * zero-initialized): fc2 the last, act2, fc3, fc3_b and out_norm unread. */
+  int32_t fc2_out;
+  int32_t act2;              /* flyx_vact_kind between fc2 and fc3 */
+  int32_t fc3, fc3_b;
+  flyx_vnorm out_norm;
 } flyx_vision_merge_block;
 
 /* Relative-position-bias attention with per-query sink, Q/K/R L2 clipping, no-gamma V RMSNorm,
@@ -1174,8 +1218,9 @@ typedef enum {
 /* FLYX_NODE_GIVEN's arg1: the round verifies a tree of drafts (docs/design/tree-verification.md). */
 #define FLYX_GIVEN_TREE 1
 /* FLYX_NODE_DRAFT's arg1: the drafter proposes its arg0 drafts as a tree, best first by its own scores (each node
- * the most likely continuation of one already in the tree), and the round verifies the tree.  A backend refuses a
- * drafter that cannot (ABI 24). */
+ * the most likely continuation of one already in the tree; DFlash2's block: by those scores as the launch's
+ * flyx_tree_calibration rates them, ABI 135), and the round verifies the tree.  A backend refuses a drafter that
+ * cannot (ABI 24). */
 #define FLYX_DRAFT_TREE 1
 
 typedef struct { int32_t kind, block, arg0, arg1; } flyx_node;
@@ -1250,6 +1295,21 @@ typedef struct {
   float lambda;                             /* online throughput estimate (tokens / ms) */
 } flyx_stop_policy;
 
+/* A drafted tree's per-depth Platt calibration (ABI 135; ops/draft/ref.h best_first_tree, docs/design/
+ * tree-verification.md): the edge from a node at depth d (0: the anchor) to its candidate c is worth
+ * log sigmoid(a[d] * logit(q_c) + b[d]), q_c the candidate's share of the softmax of the node's candidates' scores
+ * (sampling: of their coupled scores, ops::coupled_draft_score), and a node's value is its path's sum of them: the
+ * tree is the width most valuable nodes.  a[d] is taken within [FLYX_TREE_SLOPE_MIN, FLYX_TREE_SLOPE_MAX], so every
+ * depth keeps its candidates in their scores' order, and b[d] within +-FLYX_TREE_BIAS_MAX (a NaN: the low end).
+ * Identity (a = 1, b = 0): the edge is log q_c. */
+#define FLYX_TREE_SLOPE_MIN 0.05f
+#define FLYX_TREE_SLOPE_MAX 16.0f
+#define FLYX_TREE_BIAS_MAX 16.0f
+typedef struct {
+  float a[FLYX_MAX_ROWS];
+  float b[FLYX_MAX_ROWS];
+} flyx_tree_calibration;
+
 /* ---- Generation parameters and results ------------------------------------- */
 
 /* Token choice and stop conditions, see ops/sampling/sampling.h for the exact meaning. */
@@ -1296,6 +1356,9 @@ typedef struct {
   /* Optional intra-round confidence stopping policy (ABI 41): read during launch() on adaptive plans (copied);
    * NULL or !enabled runs the plan's full width. */
   const flyx_stop_policy* stop_policy;
+  /* Optional calibration of a drafted tree's edges (ABI 135): read during launch() of a round whose plan's DRAFT
+   * node has arg1 = FLYX_DRAFT_TREE (copied); NULL: the identity. */
+  const flyx_tree_calibration* tree_calibration;
 } flyx_gen_params;
 
 /* One entry of the token ring: what a round (or the last prefill chunk) produced. */
@@ -1312,7 +1375,9 @@ typedef struct {
    * accepted tokens it names the branch that was accepted (siblings are distinct tokens). */
   int32_t parents[FLYX_MAX_WIDE_ROWS];
   /* Per-draft confidence from the drafter's head (ABI 40; 0 when unavailable): truncated softmax probability of the
-   * top candidate and logit margin over the runner-up, independent of drafter architecture. */
+   * top candidate and logit margin over the runner-up, independent of drafter architecture.  A tree its drafter
+   * rated by a flyx_tree_calibration (ABI 135): each draft's own edge probability q (its share of its parent's
+   * candidates, the quantity the calibration maps; 0 for a duplicate) and no margin. */
   float draft_prob[FLYX_MAX_ROWS];
   float draft_margin[FLYX_MAX_ROWS];
 } flyx_round_result;
@@ -1417,7 +1482,8 @@ typedef struct {
   /* ABI 111: measured mapped-host read rate, multi-row CPU cold FLOP/s ceiling, and gather break-even telemetry. */
   double link_mapped;             /* solo GPU kernel mapped-host read rate (bytes/s, 0 if unmeasured) */
   double cpu_cold_flops[3];       /* CPU multi-row cold-expert compute ceiling (FLOP/s) per rounds kernel */
-  double host_read_measured;      /* measured in-place kernel host-read rate (bytes/s, 0 if unmeasured) */
+  double host_read_measured;      /* a round's GEMV reading a dense layer in place in host memory mapped as the
+                                   * backend maps its weights (bytes/s, 0 if unmeasured): the dense layers' host_read */
   double gather_overhead_ms;      /* measured side-stream cold-expert gather fixed overhead (ms) */
   double gather_save_per_cold_ms; /* measured side-stream gather saving per cold expert (ms) */
   int32_t cold_worker_threads; /* ABI 118: worker count used to select a concurrent DDR measurement */
@@ -1865,17 +1931,20 @@ typedef enum {
   FLYX_RES_COMPUTE_CPU = 2
 } flyx_res_compute_target;
 
-/* ABI 112: flyx_backend_api::cold_layer_caps bits for one physical layer's cold routed experts. A CPU bit is structure
- * only (shapes, dtypes, activation, worker slot): it does not mean workers or scratch exist yet; the backend prepares
- * those when a plan first hands it the layer and refuses that plan, changing nothing bound, if it cannot. The exact,
- * mapped and gather bits are evidence, set only where the backend holds it. */
+/* ABI 112 / ABI 134: flyx_backend_api::cold_layer_caps bits for one physical layer's cold routed experts (bits 0-5)
+ * and dense MLP (bits 6-7). A CPU bit is structure only (shapes, dtypes, activation, worker slot): it does not mean
+ * workers or scratch exist yet; the backend prepares those when a plan first hands it the layer and refuses that plan,
+ * changing nothing bound, if it cannot. The exact, mapped and gather bits are evidence, set only where the backend
+ * holds it. */
 enum {
-  FLYX_COLD_CAP_CPU_GATE_UP = 1u << 0,  /* the CPU can run the cold experts' gate|up (the GPU finishes each pair) */
-  FLYX_COLD_CAP_CPU_WHOLE = 1u << 1,    /* the CPU can run whole cold pairs (gate|up, activation and down) */
-  FLYX_COLD_CAP_CPU_EXACT = 1u << 2,    /* the layer's CPU arithmetic is the GPU kernel's, bit for bit */
-  FLYX_COLD_CAP_GPU_MAPPED = 1u << 3,   /* the GPU reads the cold experts in place from mapped host memory */
-  FLYX_COLD_CAP_GATHER_R1 = 1u << 4,    /* a measured side-stream gather serves one-row rounds */
-  FLYX_COLD_CAP_GATHER_MULTI = 1u << 5  /* a measured side-stream gather serves multi-row rounds */
+  FLYX_COLD_CAP_CPU_GATE_UP = 1u << 0,     /* the CPU can run the cold experts' gate|up (the GPU finishes each pair) */
+  FLYX_COLD_CAP_CPU_WHOLE = 1u << 1,       /* the CPU can run whole cold pairs (gate|up, activation and down) */
+  FLYX_COLD_CAP_CPU_EXACT = 1u << 2,       /* the layer's CPU expert arithmetic is the GPU kernel's, bit for bit */
+  FLYX_COLD_CAP_GPU_MAPPED = 1u << 3,      /* the GPU reads the cold experts in place from mapped host memory */
+  FLYX_COLD_CAP_GATHER_R1 = 1u << 4,       /* a measured side-stream gather serves one-row rounds */
+  FLYX_COLD_CAP_GATHER_MULTI = 1u << 5,    /* a measured side-stream gather serves multi-row rounds */
+  FLYX_COLD_CAP_DENSE_MLP_CPU = 1u << 6,   /* ABI 134: the CPU can run the layer's dense MLP (gate, up, act, down) */
+  FLYX_COLD_CAP_DENSE_MLP_EXACT = 1u << 7  /* ABI 134: the dense MLP's CPU arithmetic is the GPU kernel's, bit for bit */
 };
 
 typedef enum {
@@ -2294,10 +2363,11 @@ typedef struct flyx_backend_api {
                                    uint64_t* carried_bytes_per_row);
   /* ABI 111: optional. Return separated compute / H2D / D2H / stage telemetry from the last paged pass. */
   int (*last_pass_telemetry)(flyx_bmodel* m, flyx_pass_telemetry* out);
-  /* ABI 112: optional, read-only (no pool, worker, scratch or measurement starts). For each physical layer p <
-   * capacity, out_caps[p] = the FLYX_COLD_CAP_* bits the weights bound now can execute for that layer's cold routed
-   * experts; *out_n_layers = the physical layers it knows (0 before any binding: nothing is executable yet). A layer
-   * it does not know, or one without routed experts, gets 0. Returns 0 on success, negative on error. */
+  /* ABI 112 / ABI 134: optional, read-only (no pool, worker, scratch or measurement starts). For each physical layer
+   * p < capacity, out_caps[p] = the FLYX_COLD_CAP_* bits the weights bound now can execute for that layer's cold
+   * routed experts (bits 0-5) and dense MLP (bits 6-7); *out_n_layers = the physical layers it knows (0 before any
+   * binding: nothing is executable yet). A layer it does not know, or one with neither routed experts nor an eligible
+   * dense MLP, gets 0. Returns 0 on success, negative on error. */
   int (*cold_layer_caps)(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
   /* ABI 113: optional, read-only (seq_size's dry build: no sequence, claim, mapping or device work).  *out as seq_size
    * fills it for `layout` (paged_kv included), and for each of the target's K/V caches i < min(n, out->n_kv_home), in

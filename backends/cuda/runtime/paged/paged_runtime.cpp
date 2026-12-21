@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
+#include "backends/cuda/runtime/paged/granule_runs.h"
 #include "backends/cuda/runtime/paged/phase_switch.h"
 #include "backends/cuda/runtime/paged/plan_translate.h"
 #include "backends/cuda/runtime/paged/span_overlap.h"
@@ -32,6 +33,18 @@ std::mutex& vmm_cost_cache_mu() {
 std::unordered_map<int, flyx_res_vmm_cost>& vmm_cost_cache() {
   static std::unordered_map<int, flyx_res_vmm_cost> cache;
   return cache;
+}
+
+// Object `tid`'s holds become `pieces`, in the fixed holds and the resident set alike.
+void replace_object_holds(std::vector<StepPiece>& fixed, std::vector<StepPiece>& resident, int tid,
+                          const std::vector<StepPiece>& pieces) {
+  auto of_tid = [tid](const StepPiece& p) { return p.object == tid; };
+  fixed.erase(std::remove_if(fixed.begin(), fixed.end(), of_tid), fixed.end());
+  resident.erase(std::remove_if(resident.begin(), resident.end(), of_tid), resident.end());
+  for (const StepPiece& p : pieces) {
+    fixed.push_back(p);
+    resident.push_back(p);
+  }
 }
 
 }  // namespace
@@ -84,11 +97,13 @@ PagedRuntime::~PagedRuntime() {
 }
 
 void PagedRuntime::release_transition_resources() noexcept {
-  // The streams are lanes_'s (they live as long as the runtime): only what is queued on them drains here.
+  // The streams are lanes_'s (they live as long as the runtime): drain them and tear down every transient transfer
+  // buffer (including the D2H eviction ring, which holds non-owning lanes_.stream(kD2H) and a worker thread, plus the
+  // WC H2D ring and write-back bounces) BEFORE ~TransferLanes() destroys the streams.
   if (d2h_stream_) (void)cudaStreamSynchronize(d2h_stream_);
   if (h2d_stream_) (void)cudaStreamSynchronize(h2d_stream_);
   (void)cudaGetLastError();
-  transfer_engine_.release_transient_bounces();
+  transfer_engine_.release_transient_buffers();
 }
 
 size_t PagedRuntime::active_host_lent_bytes() const noexcept {
@@ -188,7 +203,7 @@ bool PagedRuntime::reclaim_pinned_weights(size_t target, const TranslatedPlan* i
     for (const auto& sp : incoming->resident) priority[size_t(sp.object)] = 1;
   auto mark = [&](const auto& pulls, int step) {
     for (const auto& p : pulls) {
-      if (!p.bytes || p.object < 0 || table_.get(p.object).planned_host_pageable == 1) continue;
+      if (!p.bytes || p.object < 0 || table_.get(p.object).planned_host_tier == HostTier::pageable) continue;
       auto& rank = priority[size_t(p.object)];
       if (rank < 2) rank = 2 + int(lists.steps.size()) - step;
     }
@@ -208,7 +223,7 @@ bool PagedRuntime::reclaim_pinned_weights(size_t target, const TranslatedPlan* i
     const int tid = int(i);
     if (priority[i] < 0 || has_pending_eviction_for_object(tid)) continue;
     const auto& rec = table_.get(tid);
-    if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pinned ||
+    if (!is_weight_object_class(rec.kind) || rec.host_tier != HostTier::pinned ||
         !rec.logical_bytes || rec.is_dirty() || !rec.host_range_valid(0, rec.logical_bytes)) continue;
     candidates.push_back(tid);
   }
@@ -379,10 +394,7 @@ void PagedRuntime::prewarm_pools(size_t dev_bytes, size_t host_bytes, size_t dev
   if (host_bytes > 0) host_pool_.prewarm(host_bytes, stats);
 }
 
-int PagedRuntime::find_object_by_key(uint64_t key) const {
-  const auto it = key_to_id_.find(key);
-  return it == key_to_id_.end() ? -1 : it->second;
-}
+int PagedRuntime::find_object_by_key(uint64_t key) const { return table_.find_by_key(key); }
 
 bool PagedRuntime::is_resident_object(int tid) const { return resident_bytes_for_object(tid) > 0; }
 
@@ -447,25 +459,11 @@ bool PagedRuntime::grow_resident_span(int tid, size_t offset, size_t bytes) {
 
   // Collect granules already held by fixed_resident_holds_ for this object.
   std::vector<uint8_t> held(std::max(g1, rec.va_bytes / gran + 1), 0);
-  for (const auto& sp : fixed_resident_holds_) {
-    if (sp.object != tid || sp.bytes == 0) continue;
-    const size_t s0 = sp.offset / gran;
-    const size_t s1 = (sp.offset + sp.bytes + gran - 1) / gran;
-    for (size_t g = s0; g < s1 && g < held.size(); ++g) held[g] = 1;
-  }
+  for (const auto& sp : fixed_resident_holds_)
+    if (sp.object == tid && sp.bytes != 0) mark_granules(held, sp.offset, sp.bytes, gran);
   std::vector<std::pair<size_t, size_t>> missing_runs;
-  size_t g = g0;
-  while (g < g1) {
-    if (held[g]) {
-      ++g;
-      continue;
-    }
-    const size_t r0 = g;
-    while (g < g1 && !held[g]) ++g;
-    const size_t lo = r0 * gran;
-    const size_t hi = std::min(g * gran, rec.va_bytes);
-    if (hi > lo) missing_runs.emplace_back(lo, hi - lo);
-  }
+  for_each_granule_run(g0, g1, gran, rec.va_bytes, [&](size_t g) { return !held[g]; },
+                       [&](size_t lo, size_t len) { missing_runs.emplace_back(lo, len); });
   if (missing_runs.empty()) return false;
 
   std::vector<std::pair<size_t, size_t>> acquired;
@@ -486,29 +484,9 @@ bool PagedRuntime::grow_resident_span(int tid, size_t offset, size_t bytes) {
 
   for (size_t gg = g0; gg < g1 && gg < held.size(); ++gg) held[gg] = 1;
   std::vector<StepPiece> merged;
-  for (size_t idx = 0; idx < held.size();) {
-    if (!held[idx]) {
-      ++idx;
-      continue;
-    }
-    const size_t r0 = idx;
-    while (idx < held.size() && held[idx]) ++idx;
-    const size_t lo = r0 * gran;
-    const size_t hi = std::min(idx * gran, rec.va_bytes);
-    if (hi > lo) merged.push_back({tid, 0, hi - lo, lo});
-  }
-  fixed_resident_holds_.erase(
-      std::remove_if(fixed_resident_holds_.begin(), fixed_resident_holds_.end(),
-                     [tid](const StepPiece& p) { return p.object == tid; }),
-      fixed_resident_holds_.end());
-  resident_holds_.erase(
-      std::remove_if(resident_holds_.begin(), resident_holds_.end(),
-                     [tid](const StepPiece& p) { return p.object == tid; }),
-      resident_holds_.end());
-  for (const StepPiece& p : merged) {
-    fixed_resident_holds_.push_back(p);
-    resident_holds_.push_back(p);
-  }
+  for_each_granule_run(0, held.size(), gran, rec.va_bytes, [&](size_t g) { return held[g] != 0; },
+                       [&](size_t lo, size_t len) { merged.push_back({tid, 0, len, lo}); });
+  replace_object_holds(fixed_resident_holds_, resident_holds_, tid, merged);
   rebuild_resident_bytes_index();
   note_backing_change();
   return true;
@@ -523,35 +501,14 @@ bool PagedRuntime::trim_resident_object_spans(int tid, const std::vector<std::pa
   const size_t n_gran = (rec.va_bytes + gran - 1) / gran;
   std::vector<uint8_t> old_g(n_gran, 0), keep_g(n_gran, 0);
   bool any_old = false;
-  for (const auto& sp : fixed_resident_holds_) {
-    if (sp.object != tid || sp.bytes == 0) continue;
-    const size_t s0 = sp.offset / gran;
-    const size_t s1 = std::min(n_gran, (sp.offset + sp.bytes + gran - 1) / gran);
-    for (size_t g = s0; g < s1; ++g) {
-      old_g[g] = 1;
-      any_old = true;
-    }
-  }
+  for (const auto& sp : fixed_resident_holds_)
+    if (sp.object == tid && sp.bytes != 0) any_old |= mark_granules(old_g, sp.offset, sp.bytes, gran);
   if (!any_old) return false;
-  for (const auto& [lo, len] : keep_spans) {
-    if (len == 0 || lo >= rec.va_bytes) continue;
-    const size_t hi = std::min(lo + len, rec.va_bytes);
-    const size_t s0 = lo / gran;
-    const size_t s1 = std::min(n_gran, (hi + gran - 1) / gran);
-    for (size_t g = s0; g < s1; ++g) keep_g[g] = 1;
-  }
+  for (const auto& [lo, len] : keep_spans)
+    if (len != 0 && lo < rec.va_bytes) mark_granules(keep_g, lo, std::min(lo + len, rec.va_bytes) - lo, gran);
   std::vector<std::pair<size_t, size_t>> release_runs;
-  for (size_t g = 0; g < n_gran;) {
-    if (!(old_g[g] && !keep_g[g])) {
-      ++g;
-      continue;
-    }
-    const size_t r0 = g;
-    while (g < n_gran && old_g[g] && !keep_g[g]) ++g;
-    const size_t lo = r0 * gran;
-    const size_t hi = std::min(g * gran, rec.va_bytes);
-    if (hi > lo) release_runs.emplace_back(lo, hi - lo);
-  }
+  for_each_granule_run(0, n_gran, gran, rec.va_bytes, [&](size_t g) { return old_g[g] && !keep_g[g]; },
+                       [&](size_t lo, size_t len) { release_runs.emplace_back(lo, len); });
   if (release_runs.empty()) return false;
   note_backing_change();
   for (const auto& [lo, len] : release_runs) {
@@ -559,29 +516,9 @@ bool PagedRuntime::trim_resident_object_spans(int tid, const std::vector<std::pa
   }
   runtime_populated_.erase(tid);
   std::vector<StepPiece> kept;
-  for (size_t g = 0; g < n_gran;) {
-    if (!(old_g[g] && keep_g[g])) {
-      ++g;
-      continue;
-    }
-    const size_t r0 = g;
-    while (g < n_gran && old_g[g] && keep_g[g]) ++g;
-    const size_t lo = r0 * gran;
-    const size_t hi = std::min(g * gran, rec.va_bytes);
-    if (hi > lo) kept.push_back({tid, 0, hi - lo, lo});
-  }
-  fixed_resident_holds_.erase(
-      std::remove_if(fixed_resident_holds_.begin(), fixed_resident_holds_.end(),
-                     [tid](const StepPiece& p) { return p.object == tid; }),
-      fixed_resident_holds_.end());
-  resident_holds_.erase(
-      std::remove_if(resident_holds_.begin(), resident_holds_.end(),
-                     [tid](const StepPiece& p) { return p.object == tid; }),
-      resident_holds_.end());
-  for (const StepPiece& p : kept) {
-    fixed_resident_holds_.push_back(p);
-    resident_holds_.push_back(p);
-  }
+  for_each_granule_run(0, n_gran, gran, rec.va_bytes, [&](size_t g) { return old_g[g] && keep_g[g]; },
+                       [&](size_t lo, size_t len) { kept.push_back({tid, 0, len, lo}); });
+  replace_object_holds(fixed_resident_holds_, resident_holds_, tid, kept);
   rebuild_resident_bytes_index();
   if (rec.kind == ObjectClass::kv_draft) {
     kv_draft_epoch_[tid] = next_kv_draft_epoch_++;
@@ -858,11 +795,11 @@ void PagedRuntime::attach_session(uint64_t id) {
       if (!is_kv_or_state_kind(base.kind) || session_of_.count(i)) continue;
       const auto key = interfaces::scoped_object_key(interfaces::ObjectKind(base.kind),
           {interfaces::OwnerKind(base.owner_kind), base.owner_index}, base.part, interfaces::ObjectScope::session, id);
-      if (key_to_id_.count(key)) throw std::logic_error("duplicate scoped session key");
+      if (table_.find_by_key(key) >= 0) throw std::logic_error("duplicate scoped session key");
       int tid;
       if (auto it = objects.find(i); it != objects.end()) {
         tid = it->second;
-        table_.get(tid).key = key;
+        table_.set_key(tid, key);
         table_.set_logical_bytes(tid, base.logical_bytes);
       } else {
         ObjectDesc d;
@@ -880,7 +817,6 @@ void PagedRuntime::attach_session(uint64_t id) {
         objects.emplace(i, tid);
       }
       session_of_[tid] = id;
-      key_to_id_.emplace(key, tid);
     }
   } catch (...) {
     detach_session(id);
@@ -918,14 +854,13 @@ void PagedRuntime::detach_session(uint64_t id) {
   forget(decode_resident_specs_);
   rebuild_resident_bytes_index();
   for (const auto& [base, tid] : it->second) {
-    auto& rec = table_.get(tid);
     table_.unmap_device(tid, &load_vmm_stats_);
     table_.release_host_backing(tid, &load_vmm_stats_);
     table_.clear_host_valid(tid);
     host_read_tids_.erase(tid);
     decode_resident_tids_.erase(tid);
     kv_draft_epoch_.erase(tid);
-    key_to_id_.erase(rec.key);
+    table_.set_key(tid, 0);
     session_of_[tid] = 0;
   }
   idle_sessions_.push_back(std::move(it->second));
@@ -1264,16 +1199,16 @@ void PagedRuntime::fill_live_host_tier(const flyx_res_object* objects, uint32_t 
   for (uint32_t i = 0; i < n_objects; ++i) {
     const flyx_res_object& fo = objects[i];
     const uint64_t key = fo.key ? fo.key : fallback_object_key(fo);
-    const auto it = key_to_id_.find(key);
-    if (it == key_to_id_.end()) {
+    const int tid = table_.find_by_key(key);
+    if (tid < 0) {
       out_tier[i] = 2u;
       continue;
     }
-    const ObjectRecord& rec = table_.get(it->second);
+    const ObjectRecord& rec = table_.get(tid);
     if (!rec.has_host_backing()) {
       out_tier[i] = 2u;
     } else {
-      const bool is_pg = rec.external_host ? rec.host_pageable : (rec.host_tier == HostTier::pageable);
+      const bool is_pg = (rec.host_tier == HostTier::pageable);
       out_tier[i] = is_pg ? 1u : 0u;
     }
   }

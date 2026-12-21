@@ -48,14 +48,6 @@ void round_in(In in, double* row, int K) {
   else ops::round_a16h(row, K);
 }
 
-template <class T>
-T* up_plane(const std::vector<T>& v) {
-  if (v.empty()) return nullptr;
-  T* d = dev<T>(v.size());
-  CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
-  return d;
-}
-
 // E MXFP4 experts [N][K] from the file's blocks raw, taking inputs as `in` says, in the planes the loader makes
 // (WeightLoader::expert_mat, ExpertLayout): the codes; the blocks' binary16 scales but where every pass takes MXFP8
 // inputs; their E8M0 exponents where passes take MXFP8 inputs.  So a kernel that read a plane the loader leaves out
@@ -1230,6 +1222,86 @@ void prep_pass_case(int R, int base, int ring) {
     CK(cudaFree(p));
 }
 
+// Regression: k_flash_prefill_pipe rounds unscaled q to binary16 and scales scores by scale * log2(e) in float32
+// (__fmul_rn) after Q K^T (matching k_flash_prefill / k_flash_gqa / k_flash_prefill512).  Pre-multiplying q * sl2
+// before binary16 rounding pushed small-magnitude queries into binary16 subnormals and added rounding drift across
+// full (kWhole) and masked loops.
+void flash_pipe_small_q_case() {
+  // 1) Small-magnitude normal binary16 queries (|q| ~ 1.5e-4, above 6.1e-5 min normal; q * sl2 ~ 2.7e-5 would fall
+  //    into binary16 subnormals) across both kWhole (full) and masked tiles, with split-pass 0-ULP invariance.
+  {
+    const int nh = 16, nkv = 2, hd = 64, base = 128, R = 160, T = base + R, qw = nh * hd;
+    seed("flash_pipe_small_q", nh, nkv, hd, base, R);
+    const Vec q = randv(size_t(R) * qw, 1.5e-4);
+    Vec K = randv(size_t(T) * nkv * hd, 4000.0), V = randv(size_t(T) * nkv * hd, 1.0);
+    round_f16(K);
+    round_f16(V);
+    kv16 *dk = up_f16(K), *dv = up_f16(V);
+    KvRef kv{dk, dv, nullptr, nullptr};
+    float *dq = up(q), *d_one = dev<float>(size_t(R) * qw), *d_split = dev<float>(size_t(R) * qw);
+    const float scale = 0.125f;
+    DevParams* dP = params(base);
+    attention_flash(dq, kv, nh, nkv, hd, R, scale, dP, nullptr, 0, d_one, qw, TL, 0);
+    const Vec one = down(d_one, size_t(R) * qw);
+    Vec want(size_t(R) * qw);
+    for (int r = 0; r < R; ++r)
+      for (int h = 0; h < nh; ++h)
+        ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), 0, base + r + 1, nkv, hd, h / (nh / nkv),
+                          scale, &want[(size_t(r) * nh + h) * hd]);
+    expect("flash pipe small-Q (unscaled f16 Q, fp32 * sl2) vs float64", one, want, 2e-3);
+    // Split across kWhole and masked boundaries: 0-ULP bit-identical.
+    const int cuts[] = {0, 37, 129, R};
+    for (int i = 0; i < 3; ++i) {
+      const int s = cuts[i], rows = cuts[i + 1] - s;
+      DevParams* ps = params(base + s);
+      attention_flash(dq + size_t(s) * qw, kv, nh, nkv, hd, rows, scale, ps, nullptr, 0, d_split + size_t(s) * qw, qw,
+                      TL, 0);
+      CK(cudaFree(ps));
+    }
+    expect("flash pipe small-Q split passes (kWhole vs masked): same bits", down(d_split, size_t(R) * qw), one, 0.0);
+    for (void* p : {static_cast<void*>(dk), static_cast<void*>(dv), static_cast<void*>(dq), static_cast<void*>(d_one),
+                    static_cast<void*>(d_split), static_cast<void*>(dP)})
+      CK(cudaFree(p));
+  }
+  // 2) Qwen4 plain MoE shape (nh=16, nkv=2, hd=64, base=0, R=24, gated): float64 accuracy and split-pass 0-ULP parity.
+  {
+    const int nh = 16, nkv = 2, hd = 64, R = 24, qw = nh * hd;
+    seed("flash_pipe_qwen4_plain_moe", nh, nkv, hd, R);
+    const Vec q = randv(size_t(R) * qw, 1.0), gate = randv(size_t(R) * qw, 1.0);
+    Vec K = randv(size_t(R) * nkv * hd, 1.0), V = randv(size_t(R) * nkv * hd, 1.0);
+    round_f16(K);
+    round_f16(V);
+    kv16 *dk = up_f16(K), *dv = up_f16(V);
+    KvRef kv{dk, dv, nullptr, nullptr};
+    float *dq = up(q), *dg = up(gate), *d_one = dev<float>(size_t(R) * qw), *d_split = dev<float>(size_t(R) * qw);
+    const float scale = 0.125f;
+    DevParams* dP = params(0);
+    attention_flash(dq, kv, nh, nkv, hd, R, scale, dP, dg, qw, d_one, qw, TL, 0);
+    const Vec one = down(d_one, size_t(R) * qw);
+    Vec want(size_t(R) * qw);
+    for (int r = 0; r < R; ++r)
+      for (int h = 0; h < nh; ++h) {
+        double* o = &want[(size_t(r) * nh + h) * hd];
+        ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), 0, r + 1, nkv, hd, h / (nh / nkv), scale,
+                          o);
+        for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
+      }
+    expect("flash pipe 16/2x64 R=24 gated vs float64", one, want, 3e-3);
+    const int cuts[] = {0, 7, 17, R};
+    for (int i = 0; i < 3; ++i) {
+      const int s = cuts[i], rows = cuts[i + 1] - s;
+      DevParams* ps = params(s);
+      attention_flash(dq + size_t(s) * qw, kv, nh, nkv, hd, rows, scale, ps, dg + size_t(s) * qw, qw,
+                      d_split + size_t(s) * qw, qw, TL, 0);
+      CK(cudaFree(ps));
+    }
+    expect("flash pipe 16/2x64 R=24 gated split passes: same bits", down(d_split, size_t(R) * qw), one, 0.0);
+    for (void* p : {static_cast<void*>(dk), static_cast<void*>(dv), static_cast<void*>(dq), static_cast<void*>(dg),
+                    static_cast<void*>(d_one), static_cast<void*>(d_split), static_cast<void*>(dP)})
+      CK(cudaFree(p));
+  }
+}
+
 // A ring of fewer slots than a tile's 64 keys at gpt-oss's heads: refused (window_ring_slots gives whole tiles).
 void flash_pipe_short_ring_case() {
   const int nh = 64, nkv = 8, hd = 64, R = 32, ring = 48, qw = nh * hd;
@@ -1891,6 +1963,75 @@ void tree_prep_case(int R, int base) {
   for (TreeRows* p : parts) CK(cudaFree(p));
 }
 
+// moe_weighted_sum_norm on its own past gpt-oss's shapes: rows of 6,144, 7,168 and 8,192 values (k_rmsnorm's widest)
+// and 2,880, with 8 experts a row (their weights held in registers) and 16 (read as the sum reaches them), with and
+// without the experts' down biases.  The rows against the float64 weighted sum; the rows and their 8-bit rows against
+// moe_sum_slots' weighted sum (k_moe_weighted_sum, the unfused pass's) then rmsnorm_split, bit for bit, all at once and
+// as two chunks (the second from r0 > 0).
+void test_moe_weighted_sum_norm() {
+  constexpr int R = 40, E = 32;
+  struct Case {
+    int H, top_k;
+    bool bias;
+  };
+  for (const Case& cs : {Case{2880, 16, true}, Case{6144, 8, false}, Case{6144, 16, true}, Case{7168, 8, true},
+                         Case{7168, 16, false}, Case{8192, 16, true}}) {
+    const int H = cs.H, top_k = cs.top_k;
+    const std::string tag =
+        "H " + std::to_string(H) + ", " + std::to_string(top_k) + " experts" + (cs.bias ? ", biases" : "");
+    if (!scratch_holds(size_t(R) * H, "moe_weighted_sum_norm's 8-bit rows, " + tag)) continue;
+    seed("moe_weighted_sum_norm", H, top_k, int(cs.bias));
+    const Vec slots = randv(size_t(R) * top_k * H, 1.0), ew = randv(size_t(R) * top_k, 0.5);
+    const Vec bias = cs.bias ? randv(size_t(E) * H, 0.5) : Vec{}, x0 = randv(size_t(R) * H, 1.0);
+    Vec nw = randv(size_t(H), 0.2);
+    for (double& v : nw) v += 1.0;
+    std::vector<int> eidx(size_t(R) * top_k);
+    for (int& e : eidx) e = int(rng() % E);
+    float *d_slots = up(slots), *d_ew = up(ew), *d_nw = up(nw), *d_bias = cs.bias ? up(bias) : nullptr;
+    int* d_eidx = dev<int>(eidx.size());
+    CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+    const NextNorm then{d_nw, 0.f, 1e-5f};
+    // the unfused pass: the weighted sum, then the next block's norm in 8 bits
+    float* d_want = up(x0);
+    moe_sum_slots(d_slots, d_ew, R, top_k, H, d_want, true, TL.st, false, nullptr, cs.bias ? d_eidx : nullptr, d_bias);
+    rmsnorm_split(d_want, H, d_nw, 0.f, 1e-5f, R, H, TL, true);
+    const Vec want = down(d_want, x0.size());
+    const Q8Rows want8 = q8_rows(R, H);
+    // float64 of the same float32 inputs: each row's x plus its experts' weighted (down + bias) terms
+    auto f32 = [](double v) { return double(float(v)); };
+    Vec exact(x0.size());
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < H; ++c) {
+        double s = f32(x0[size_t(r) * H + c]);
+        for (int k = 0; k < top_k; ++k) {
+          const size_t at = size_t(r) * top_k + k;
+          const double b = cs.bias ? f32(bias[size_t(eidx[at]) * H + c]) : 0.0;
+          s += f32(ew[at]) * (f32(slots[at * H + c]) + b);
+        }
+        exact[size_t(r) * H + c] = s;
+      }
+    float *d_x1 = up(x0), *d_x2 = up(x0);
+    moe_weighted_sum_norm(d_slots, d_ew, top_k, H, d_x1, H, true, d_eidx, d_bias, then, R, 0, R, TL);
+    const Vec x1 = down(d_x1, x0.size());
+    const bool all8 = q8_rows(R, H) == want8;
+    expect("moe_weighted_sum_norm against float64, " + tag, x1, exact, 1e-5);
+    const int c = R / 3 + 1;  // the second chunk's first row
+    moe_weighted_sum_norm(d_slots, d_ew, top_k, H, d_x2, H, true, d_eidx, d_bias, then, c, 0, R, TL);
+    moe_weighted_sum_norm(d_slots + size_t(c) * top_k * H, d_ew + size_t(c) * top_k, top_k, H, d_x2 + size_t(c) * H,
+                          H, true, d_eidx + size_t(c) * top_k, d_bias, then, R - c, c, R, TL);
+    const bool all = x1 == want, two = down(d_x2, x0.size()) == want && q8_rows(R, H) == want8;
+    std::printf("  %-4s %-48s\n", all && all8 && two ? "ok" : "FAIL",
+                ("moe_weighted_sum_norm == the weighted sum then rmsnorm_split, at once" +
+                 std::string(all && all8 ? "" : " (differs)") + " and from row " + std::to_string(c) +
+                 (two ? "" : " (differs)") + ": the rows and 8-bit rows, " + tag)
+                    .c_str());
+    g_fail += !(all && all8 && two);
+    for (float* q : {d_slots, d_ew, d_nw, d_bias, d_want, d_x1, d_x2})
+      if (q) CK(cudaFree(q));
+    CK(cudaFree(d_eidx));
+  }
+}
+
 }  // namespace
 
 void test_gpt_oss() {
@@ -2047,6 +2188,7 @@ void test_gpt_oss() {
   flash_pipe_case(2000, 500, 128, 128 + 500 + 37, true, false);  // a sliding window over a ring tiles wrap inside
   flash_pipe_case(300, 256, 128, 448, true, true);               // a ring of whole tiles (window_ring_slots')
   flash_pipe_case(700, 300, 128, 0, true, false);                // a sliding window on a slot a position (no ring)
+  flash_pipe_small_q_case();
   flash_pipe_short_ring_case();
   yarn_case();
   route_case();
@@ -2236,6 +2378,7 @@ void test_gpt_oss() {
   for (int base : {0, 70000}) prep_pass_case(300, base, 0);
   prep_pass_case(77, 1000, 77 + 200);
   for (int R : {2 * FLYX_MAX_ROWS + 16, FLYX_MAX_WIDE_ROWS}) tree_prep_case(R, 1000);
+  test_moe_weighted_sum_norm();
 }
 
 }  // namespace flyx::optest

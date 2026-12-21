@@ -98,9 +98,9 @@ void test_looped_lifetimes_and_alignment() {
     const plan::WalkResult wr = plan::walk(gen.manifest, wp);
     check(wr.valid, "synthetic walk valid for g=" + std::to_string(g));
 
-    for (auto strat : {plan::StreamArenaStrategy::step_order_first_fit, plan::StreamArenaStrategy::largest_first}) {
+    {
       plan::StreamArenaOptions aopt;
-      aopt.strategy = strat;
+      aopt.strategy = plan::StreamArenaStrategy::largest_first;
       const plan::StreamArenaPlan ap = plan::plan_stream_arena(gen.manifest, wp, wr, aopt);
       auto pricing = aopt;
       pricing.optimize_wb_overlap = false;
@@ -269,9 +269,9 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
     const plan::WalkResult wr = plan::walk(m, wp, wo);
     check(wr.valid, std::string("walk valid: ") + label);
 
-    for (auto strat : {plan::StreamArenaStrategy::step_order_first_fit, plan::StreamArenaStrategy::largest_first}) {
+    {
       plan::StreamArenaOptions opt;
-      opt.strategy = strat;
+      opt.strategy = plan::StreamArenaStrategy::largest_first;
       const plan::StreamArenaPlan ap = plan::plan_stream_arena(m, wp, wr, opt);
       std::string verr;
       check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr),
@@ -287,29 +287,23 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
       }
       if (!has_lent) {
         const uint64_t arena_g = wr.stream_arena_bytes > 0 ? (wr.stream_arena_bytes + gran - 1) / gran : 0;
-        check(ap.legacy_vmm_mapped_granules == ap.legacy_vmm_unmapped_granules &&
-                  arena_g + res_g == wr.vmm_mapped_granules_total &&
-                  wr.vmm_unmapped_granules_total == 0,
+        check(arena_g + res_g == wr.vmm_mapped_granules_total && wr.vmm_unmapped_granules_total == 0,
               std::string("unified transient-arena VMM granules reconcile with walk() (0 unmaps) on ") + label);
       }
-      if (strat == plan::StreamArenaStrategy::largest_first) {
-        const auto flat = plan::flatten_resource_plan(m, wr, ring_req, 0, nullptr, &wp, &ap);
-        const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, gran);
-        check(wr.held_peak_bytes == sim_peak,
-              std::string("walk held_peak_bytes matches backend publish sim byte-for-byte on ") + label);
-      }
+      const auto flat = plan::flatten_resource_plan(m, wr, ring_req, 0, nullptr, &wp, &ap);
+      const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, gran);
+      check(wr.held_peak_bytes == sim_peak,
+            std::string("walk held_peak_bytes matches backend publish sim byte-for-byte on ") + label);
 
       const double peak_mib = double(ap.peak_transient_bytes) / double(1ull << 20);
       const double arena_mib = double(ap.arena_bytes) / double(1ull << 20);
       const double held_mib = double(wr.held_peak_bytes) / double(1ull << 20);
       const double gap_mib = arena_mib - peak_mib;
       const double gap_pct = ap.peak_transient_bytes > 0 ? (100.0 * gap_mib / peak_mib) : 0.0;
-      const char* sname = strat == plan::StreamArenaStrategy::step_order_first_fit ? "step_first_fit" : "largest_first ";
-      std::printf("  %-44s | %s | trans=%8.2f MiB | arena=%8.2f MiB | waste=%+6.2f MiB (%4.2f%%) | "
-                  "held=%8.2f MiB | copies=%5llu -> %4llu | vmm_gran=%5llu/%5llu\n",
-                  label, sname, peak_mib, arena_mib, gap_mib, gap_pct, held_mib, (unsigned long long)ap.raw_pull_pieces,
-                  (unsigned long long)ap.coalesced_pull_copies, (unsigned long long)ap.legacy_vmm_mapped_granules,
-                  (unsigned long long)ap.legacy_vmm_unmapped_granules);
+      std::printf("  %-44s | largest_first  | trans=%8.2f MiB | arena=%8.2f MiB | waste=%+6.2f MiB (%4.2f%%) | "
+                  "held=%8.2f MiB | copies=%5llu -> %4llu\n",
+                  label, peak_mib, arena_mib, gap_mib, gap_pct, held_mib, (unsigned long long)ap.raw_pull_pieces,
+                  (unsigned long long)ap.coalesced_pull_copies);
     }
   };
 
@@ -1057,7 +1051,6 @@ void test_promotion_at_moe_scale() {
         plan::StreamArenaOptions base;  // as PlanAllocator::prepare plans a prefill
         base.alignment_bytes = align;
         base.optimize_wb_overlap = wb;
-        base.compute_legacy_vmm = false;
         plan::StreamArenaOptions prom = base;
         prom.decode_layout = &c.dec;
         const plan::StreamArenaPlan ap_base = plan::plan_stream_arena(c.m, c.wp, c.wr, base);
@@ -1449,13 +1442,11 @@ void test_scattered_moe_scale() {
 
     plan::StreamArenaOptions mopt;
     mopt.optimize_wb_overlap = false;
-    mopt.compute_legacy_vmm = false;
     const plan::StreamArenaSize sz = plan::measure_stream_arena(c.m, c.wp, c.wr, mopt);
     check(sz.valid && sz.arena_bytes > 0, std::string("scattered MoE measure_stream_arena valid (") + sh.name + ")");
 
     plan::StreamArenaOptions popt;
     popt.optimize_wb_overlap = true;
-    popt.compute_legacy_vmm = false;
     popt.decode_layout = &c.dec;
     const plan::StreamArenaPlan cur_ap = plan::plan_stream_arena(c.m, c.wp, c.wr, popt);
     std::string verr;

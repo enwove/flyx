@@ -93,7 +93,7 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
   // G = nh / nkv query heads a KV head at run time (the measurement scan: one kernel a head dim and copy), up to GM
   // (strata_supported's); every loop over them unrolled to GM with the heads past G skipped, so a head's arithmetic
   // and order are those of a kernel compiled for its G.
-  constexpr int GM = HD == 256 ? 8 : 4;
+  constexpr int GM = HD == 128 ? 16 : (HD == 256 ? 8 : 4);
   const int G = nh / nkv;
   constexpr int DPL = HD / 32, VB = 4;
   constexpr StrataLayout SL(HD, BITS);
@@ -481,16 +481,353 @@ __device__ __forceinline__ void scan_store_split(float* part, int splits, int sp
   }
 }
 
+template <bool FixedEnd>
+__device__ __forceinline__ void scan_setup_packed_cols(int global_warp, int t, int total_cols, int G, int nh, int kvh,
+                                                       int pos0, int split, int splits, int fixed_end, bool (&cok)[2],
+                                                       int (&lse_rh)[2], int (&cke)[2]) {
+  (void)pos0;
+  (void)split;
+  (void)splits;
+  (void)fixed_end;
+  const int col_base = global_warp * 8;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const int cc = col_base + 2 * t + j;
+    cok[j] = cc < total_cols;
+    const int cr = cok[j] ? cc / G : 0;
+    const int ch = cok[j] ? cc - cr * G : 0;
+    lse_rh[j] = cr * nh + kvh * G + ch;
+    if constexpr (FixedEnd) {
+      cke[j] = fixed_end;
+    } else if (cok[j]) {
+      int rb, re;
+      attn_split_range(pos0 + cr + 1, split, splits, &rb, &re);
+      cke[j] = re;
+    } else {
+      cke[j] = 0;
+    }
+  }
+}
+
+template <int HD>
+__device__ __forceinline__ void scan_zero_empty_heads(float* __restrict__ part, int tail_row, int head_base, int nh,
+                                                      int kvh, int G, int split, int splits, int lane) {
+  const int h_end = min(head_base + 8, G);
+  for (int h = head_base; h < h_end; ++h) {
+    const size_t base = ((size_t(tail_row) * nh + kvh * G + h) * splits + split) * (HD + 2);
+    for (int e = lane; e < HD + 2; e += 32) part[base + e] = e == 0 ? -INFINITY : 0.f;
+  }
+}
+
+template <int HD, int BITS, class Store>
+__device__ __forceinline__ void scan_load_query(const float* qr, bool packed, bool my_active, int global_warp,
+                                                int tail_row, int head_base, int total_cols, int G, int nh, int kvh,
+                                                int g, int t, float scale, Store store, float (&cs)[2],
+                                                float (&qoff)[2], float (&qsum)[2]) {
+  bool qok;
+  int qrow, qh;
+  if (packed) {
+    const int cg = global_warp * 8 + g;
+    qok = cg < total_cols;
+    qrow = qok ? cg / G : 0;
+    qh = qok ? cg - qrow * G : 0;
+  } else {
+    const int c = head_base + g;
+    qok = my_active && c < G;
+    qrow = my_active ? tail_row : 0;
+    qh = qok ? c : 0;
+  }
+  const float* qp = qr + (size_t(qrow) * nh + kvh * G + qh) * HD;
+  scan_pack_query<HD, BITS>(qp, qok, t, scale, store, cs, qoff, qsum);
+}
+
+template <int HD, int BITS, int SUB, bool FullAligned, class FetchKw, class FetchBq, class FetchKgrid>
+__device__ __forceinline__ void scan_qk_scores(int tile, int g, int t, bool tile_ok, const bool (&cok)[2],
+                                               const int (&lse_rh)[2], const int (&cke)[2], const int (&col_pos)[2],
+                                               const float (&cs)[2], const float (&qoff)[2], const float (&qsum)[2],
+                                               RelStrata rel, FetchKw fetch_kw, FetchBq fetch_bq,
+                                               FetchKgrid fetch_kgrid, float (&v_out)[SUB][4]) {
+  if constexpr (FullAligned) {
+    (void)cke;
+    (void)col_pos;
+    (void)lse_rh;
+    (void)rel;
+  }
+  constexpr StrataLayout L(HD, BITS);
+  constexpr int KS = HD / 16, RB = FoldSlots<BITS>::R * BITS;
+  float sp[SUB][2][4];
+#pragma unroll
+  for (int sb = 0; sb < SUB; ++sb)
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) sp[sb][h][e] = 0.f;
+  int cached_wi = -1;
+  uint32_t kw_c[SUB][2], kw_s[SUB][2];
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    const int j0 = 2 * ks, j1 = 2 * ks + 1;
+    const int wi0 = j0 < L.kown * L.cph ? j0 / L.cph : L.kown;
+    const int wi1 = j1 < L.kown * L.cph ? j1 / L.cph : L.kown;
+    if (wi0 != cached_wi) {
+#pragma unroll
+      for (int sb = 0; sb < SUB; ++sb)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          kw_c[sb][h] = fetch_kw(sb, h, wi0);
+          kw_s[sb][h] = kw_c[sb][h] >> RB;
+        }
+      cached_wi = wi0;
+    }
+    uint32_t kw_n[SUB][2], kw_ns[SUB][2];
+    if (wi1 != wi0) {
+#pragma unroll
+      for (int sb = 0; sb < SUB; ++sb)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          kw_n[sb][h] = fetch_kw(sb, h, wi1);
+          kw_ns[sb][h] = kw_n[sb][h] >> RB;
+        }
+    }
+    int w0 = 0, s0 = 0, w1 = 0, s1 = 0;
+    L.k_at(t, j0, &w0, &s0);
+    L.k_at(t, j1, &w1, &s1);
+    uint32_t bq_cur[2];
+    fetch_bq(ks, bq_cur);
+#pragma unroll
+    for (int sb = 0; sb < SUB; ++sb) {
+      uint32_t a[4];
+      a[0] = FoldSlots<BITS>::pair(kw_c[sb][0], kw_s[sb][0], s0);
+      a[1] = FoldSlots<BITS>::pair(kw_c[sb][1], kw_s[sb][1], s0);
+      if (wi1 == wi0) {
+        a[2] = FoldSlots<BITS>::pair(kw_c[sb][0], kw_s[sb][0], s1);
+        a[3] = FoldSlots<BITS>::pair(kw_c[sb][1], kw_s[sb][1], s1);
+      } else {
+        a[2] = FoldSlots<BITS>::pair(kw_n[sb][0], kw_ns[sb][0], s1);
+        a[3] = FoldSlots<BITS>::pair(kw_n[sb][1], kw_ns[sb][1], s1);
+      }
+      mma_f16(sp[sb][ks & 1], a, bq_cur);
+    }
+    if (wi1 != wi0) {
+#pragma unroll
+      for (int sb = 0; sb < SUB; ++sb)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          kw_c[sb][h] = kw_n[sb][h];
+          kw_s[sb][h] = kw_ns[sb][h];
+        }
+      cached_wi = wi1;
+    }
+  }
+#pragma unroll
+  for (int sb = 0; sb < SUB; ++sb) {
+    float kstep[2], kbase[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const float2 sl = __half22float2(fetch_kgrid(sb, h));
+      kstep[h] = sl.y;
+      kbase[h] = __fmaf_rn(0.5f, sl.y, sl.x);
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int j = e & 1, h = e >> 1, key = tile * kScanTile + 16 * sb + g + 8 * h;
+      const float x = __fmaf_rn(kstep[h], __fsub_rn(__fadd_rn(sp[sb][0][e], sp[sb][1][e]), qoff[j]),
+                                __fmul_rn(kbase[h], qsum[j]));
+      float sc = -INFINITY;
+      if (tile_ok && cok[j] && (FullAligned || key < cke[j])) {
+        sc = __fmul_rn(x, cs[j]);
+        if constexpr (!FullAligned) {
+          if (rel.btab) {
+            const int dist = col_pos[j] - key;
+            if (dist >= 0 && dist < rel.extent)
+              sc = __fadd_rn(sc, __ldg(rel.btab + size_t(lse_rh[j]) * rel.extent + dist));
+          }
+        }
+      }
+      v_out[sb][e] = sc;
+    }
+  }
+}
+
+template <int SUB, bool FullAligned>
+__device__ __forceinline__ void scan_store_lse(__half* __restrict__ lse, int lse_stride, int tile, int g, bool do_tile,
+                                               const bool (&cok)[2], const int (&lse_rh)[2], const int (&cke)[2],
+                                               const float (&m)[2], const float (&p)[SUB][4]) {
+  if constexpr (!FullAligned) {
+    if (!lse) return;
+  } else {
+    (void)cke;
+  }
+  constexpr uint32_t FULL = 0xffffffffu;
+  const bool upper = g & 1;
+#pragma unroll
+  for (int sb = 0; sb < SUB; ++sb)
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const float lo = p[sb][j], hi = p[sb][j + 2];
+      const float local = upper ? hi : lo;
+      const float peer = __shfl_xor_sync(FULL, upper ? lo : hi, 4);
+      const int key = tile * kScanTile + 16 * sb + (g & ~1) + 8 * int(upper);
+      if (do_tile && cok[j] && (FullAligned || key < cke[j])) {
+        const float sum = upper ? __fadd_rn(peer, local) : __fadd_rn(local, peer);
+        const float s = __fadd_rn(m[j], __logf(sum));
+        lse[size_t(lse_rh[j]) * lse_stride + (key >> 1)] = __float2half_rn(s);
+      }
+    }
+}
+
+template <int HD, int SUB, bool FullAligned, class FetchVgrid>
+__device__ __forceinline__ void scan_rescale_and_accum(int tile, int g, bool do_tile, bool first_tile, bool moved,
+                                                       const int (&cke)[2], const float (&corr)[2],
+                                                       const float (&p)[SUB][4], FetchVgrid fetch_vgrid, float (&l)[2],
+                                                       float (&beta)[2], int (&vs)[2], float (&o)[HD / 16][4],
+                                                       float (&vstep)[SUB][2]) {
+  constexpr int KS = HD / 16;
+  constexpr uint32_t FULL = 0xffffffffu;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    float x = __fmul_rn(l[j], corr[j]);
+#pragma unroll
+    for (int sb = 0; sb < SUB; ++sb) x = __fadd_rn(__fadd_rn(x, p[sb][j]), p[sb][j + 2]);
+    l[j] = x;
+  }
+
+  float vbase[SUB][2];
+  if constexpr (FullAligned) {
+    (void)tile;
+    (void)g;
+    (void)do_tile;
+    (void)cke;
+    float most = 0.f;
+#pragma unroll
+    for (int sb = 0; sb < SUB; ++sb)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const float2 sl = __half22float2(fetch_vgrid(sb, h));
+        vstep[sb][h] = sl.y;
+        vbase[sb][h] = __fmaf_rn(0.5f, sl.y, sl.x);
+        most = fmaxf(most, sl.y);
+      }
+#pragma unroll
+    for (int x = 4; x < 32; x <<= 1) most = fmaxf(most, __shfl_xor_sync(FULL, most, x));
+    const int ex = most > 0.f ? int((__float_as_uint(most) >> 23) & 0xff) - 126 : 0;
+    const int vs_new = first_tile ? kScanPTop - ex : min(vs[0], kScanPTop - ex);
+    if (__any_sync(FULL, moved) || vs_new != vs[0]) {
+      float f[2];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) f[j] = __fmul_rn(corr[j], pow2(vs_new - vs[0]));
+#pragma unroll
+      for (int mt = 0; mt < KS; ++mt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) o[mt][e] = __fmul_rn(o[mt][e], f[e & 1]);
+      vs[0] = vs[1] = vs_new;
+    }
+  } else {
+    float most[2] = {0.f, 0.f};
+#pragma unroll
+    for (int sb = 0; sb < SUB; ++sb)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int key = tile * kScanTile + 16 * sb + g + 8 * h;
+        const float2 sl = __half22float2(fetch_vgrid(sb, h));
+        vstep[sb][h] = sl.y;
+        vbase[sb][h] = __fmaf_rn(0.5f, sl.y, sl.x);
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+          if (key < cke[j]) most[j] = fmaxf(most[j], sl.y);
+      }
+    int vs_new[2];
+    bool vs_changed = false;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+      for (int x = 4; x < 32; x <<= 1) most[j] = fmaxf(most[j], __shfl_xor_sync(FULL, most[j], x));
+      if (do_tile && tile * kScanTile < cke[j]) {
+        const int ex = most[j] > 0.f ? int((__float_as_uint(most[j]) >> 23) & 0xff) - 126 : 0;
+        vs_new[j] = first_tile ? kScanPTop - ex : min(vs[j], kScanPTop - ex);
+      } else {
+        vs_new[j] = vs[j];
+      }
+      vs_changed |= vs_new[j] != vs[j];
+    }
+    if (__any_sync(FULL, moved || vs_changed)) {
+      float f[2];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) f[j] = __fmul_rn(corr[j], pow2(vs_new[j] - vs[j]));
+#pragma unroll
+      for (int mt = 0; mt < KS; ++mt)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) o[mt][e] = __fmul_rn(o[mt][e], f[e & 1]);
+      vs[0] = vs_new[0];
+      vs[1] = vs_new[1];
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    float x = __fmul_rn(beta[j], corr[j]);
+#pragma unroll
+    for (int sb = 0; sb < SUB; ++sb)
+      x = __fmaf_rn(p[sb][j + 2], vbase[sb][1], __fmaf_rn(p[sb][j], vbase[sb][0], x));
+    beta[j] = x;
+  }
+}
+
+template <int HD, int BITS, bool FullAligned, class FetchVw>
+__device__ __forceinline__ void scan_pv_sub(int g, const float (&p_sb)[4], const float (&vstep_sb)[2], float p2_0,
+                                            float p2_1, __half2 k1024, FetchVw fetch_vw, float (&o)[HD / 16][4]) {
+  constexpr StrataLayout L(HD, BITS);
+  constexpr int KS = HD / 16, RB = FoldSlots<BITS>::R * BITS;
+  constexpr int VWL = L.vown + (L.vleft ? 1 : 0);
+  uint32_t bp[2];
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const float f0 = __fmul_rn(vstep_sb[h], p2_0);
+    const float f1 = FullAligned ? f0 : __fmul_rn(vstep_sb[h], p2_1);
+    bp[h] = movmatrix_trans(
+        pack_halves(__float2half_rn(__fmul_rn(p_sb[2 * h], f0)), __float2half_rn(__fmul_rn(p_sb[2 * h + 1], f1))));
+  }
+#pragma unroll
+  for (int wi = 0; wi < VWL; ++wi) {
+    uint32_t vlo[2], vhi[2], vlo_sh[2], vhi_sh[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      uint32_t w0, w1;
+      fetch_vw(wi, h, w0, w1);
+      vlo[h] = __byte_perm(w0, w1, 0x5410);
+      vhi[h] = __byte_perm(w0, w1, 0x7632);
+      vlo_sh[h] = vlo[h] >> RB;
+      vhi_sh[h] = vhi[h] >> RB;
+    }
+    const int mt0 = wi * L.cph;
+    const int mt1 = (wi + 1) * L.cph < KS ? (wi + 1) * L.cph : KS;
+#pragma unroll
+    for (int mt = mt0; mt < mt1; ++mt) {
+      int w = 0, s = 0;
+      L.v_at(g, mt, &w, &s);
+      uint32_t a[4];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const uint32_t b0 = FoldSlots<BITS>::pair(vlo[h], vlo_sh[h], s);
+        const uint32_t b1 = FoldSlots<BITS>::pair(vhi[h], vhi_sh[h], s);
+        const __half2 c0 = __hsub2(*reinterpret_cast<const __half2*>(&b0), k1024);
+        const __half2 c1 = __hsub2(*reinterpret_cast<const __half2*>(&b1), k1024);
+        a[2 * h] = *reinterpret_cast<const uint32_t*>(&c0);
+        a[2 * h + 1] = *reinterpret_cast<const uint32_t*>(&c1);
+      }
+      mma_f16(o[mt], a, bp);
+    }
+  }
+}
+
 template <int HD, int BITS, bool FullAligned, bool Compact = false>
 __device__ __forceinline__ void strata_scan_1w_body(
     const float* qr, KvRef kv, int nh, int nkv, int G, int rows, float scale, float* __restrict__ part,
     __half* __restrict__ lse, int lse_stride, int split, int splits, int kvh, int global_warp, bool packed,
-    int tail_row, int my_cks, int max_cke_warp, const bool (&cok)[2], const int (&lse_rh)[2], const int (&cke)[2],
-    int pos0 = 0, RelStrata rel = {}) {
+    int tail_row, int head_base, int my_cks, int max_cke_warp, const bool (&cok)[2], const int (&lse_rh)[2],
+    const int (&cke)[2], int pos0 = 0, RelStrata rel = {}) {
   constexpr StrataLayout L(HD, BITS);
-  constexpr int KS = HD / 16, SUB = kScanTile / 16, RB = FoldSlots<BITS>::R * BITS;
+  constexpr int KS = HD / 16, SUB = kScanTile / 16;
   constexpr int KWL = L.kown + (L.kleft ? 1 : 0), VWL = L.vown + (L.vleft ? 1 : 0);
-  constexpr uint32_t FULL = 0xffffffffu;
   const int lane = threadIdx.x, g = lane >> 2, t = lane & 3;
   const int total_cols = rows * G;
   const int col_pos[2] = {rel.btab ? pos0 + lse_rh[0] / nh : 0, rel.btab ? pos0 + lse_rh[1] / nh : 0};
@@ -498,24 +835,12 @@ __device__ __forceinline__ void strata_scan_1w_body(
   uint32_t bq[KS][2];
   float cs[2], qoff[2], qsum[2];
   {
-    bool qok;
-    int qrow, qh;
-    if (packed) {
-      const int cg = global_warp * 8 + g;
-      qok = cg < total_cols;
-      qrow = qok ? cg / G : 0;
-      qh = qok ? cg - qrow * G : 0;
-    } else {
-      qok = g < G;
-      qrow = tail_row;
-      qh = qok ? g : 0;
-    }
-    const float* qp = qr + (size_t(qrow) * nh + kvh * G + qh) * HD;
     auto store = [&](int ks, uint32_t p0, uint32_t p1) {
       bq[ks][0] = p0;
       bq[ks][1] = p1;
     };
-    scan_pack_query<HD, BITS>(qp, qok, t, scale, store, cs, qoff, qsum);
+    scan_load_query<HD, BITS>(qr, packed, true, global_warp, tail_row, head_base, total_cols, G, nh, kvh, g, t, scale,
+                              store, cs, qoff, qsum);
   }
   float o[KS][4];
 #pragma unroll
@@ -572,97 +897,15 @@ __device__ __forceinline__ void strata_scan_1w_body(
       }
     }
   };
+  auto fetch_kw = [&](int sb, int h, int wi) -> uint32_t { return kw[sb][h][wi < KWL ? wi : KWL - 1]; };
+  auto fetch_bq = [&](int ks, uint32_t (&bq_cur)[2]) {
+    bq_cur[0] = bq[ks][0];
+    bq_cur[1] = bq[ks][1];
+  };
+  auto fetch_kgrid = [&](int sb, int h) -> __half2 { return kgrid[sb][h]; };
   auto qk_to_v = [&](int tile, float (&v_out)[SUB][4]) {
-    float sp[SUB][2][4];
-#pragma unroll
-    for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-      for (int h = 0; h < 2; ++h)
-#pragma unroll
-        for (int e = 0; e < 4; ++e) sp[sb][h][e] = 0.f;
-    int cached_wi = -1;
-    uint32_t kw_c[SUB][2], kw_s[SUB][2];
-#pragma unroll
-    for (int ks = 0; ks < KS; ++ks) {
-      const int j0 = 2 * ks, j1 = 2 * ks + 1;
-      const int wi0 = j0 < L.kown * L.cph ? j0 / L.cph : KWL - 1;
-      const int wi1 = j1 < L.kown * L.cph ? j1 / L.cph : KWL - 1;
-      if (wi0 != cached_wi) {
-#pragma unroll
-        for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            kw_c[sb][h] = kw[sb][h][wi0];
-            kw_s[sb][h] = kw_c[sb][h] >> RB;
-          }
-        cached_wi = wi0;
-      }
-      uint32_t kw_n[SUB][2], kw_ns[SUB][2];
-      if (wi1 != wi0) {
-#pragma unroll
-        for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            kw_n[sb][h] = kw[sb][h][wi1];
-            kw_ns[sb][h] = kw_n[sb][h] >> RB;
-          }
-      }
-      int w0 = 0, s0 = 0, w1 = 0, s1 = 0;
-      L.k_at(t, j0, &w0, &s0);
-      L.k_at(t, j1, &w1, &s1);
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb) {
-        uint32_t a[4];
-        a[0] = FoldSlots<BITS>::pair(kw_c[sb][0], kw_s[sb][0], s0);
-        a[1] = FoldSlots<BITS>::pair(kw_c[sb][1], kw_s[sb][1], s0);
-        if (wi1 == wi0) {
-          a[2] = FoldSlots<BITS>::pair(kw_c[sb][0], kw_s[sb][0], s1);
-          a[3] = FoldSlots<BITS>::pair(kw_c[sb][1], kw_s[sb][1], s1);
-        } else {
-          a[2] = FoldSlots<BITS>::pair(kw_n[sb][0], kw_ns[sb][0], s1);
-          a[3] = FoldSlots<BITS>::pair(kw_n[sb][1], kw_ns[sb][1], s1);
-        }
-        mma_f16(sp[sb][ks & 1], a, bq[ks]);
-      }
-      if (wi1 != wi0) {
-#pragma unroll
-        for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            kw_c[sb][h] = kw_n[sb][h];
-            kw_s[sb][h] = kw_ns[sb][h];
-          }
-        cached_wi = wi1;
-      }
-    }
-#pragma unroll
-    for (int sb = 0; sb < SUB; ++sb) {
-      float kstep[2], kbase[2];
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const float2 sl = __half22float2(kgrid[sb][h]);
-        kstep[h] = sl.y;
-        kbase[h] = __fmaf_rn(0.5f, sl.y, sl.x);
-      }
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int j = e & 1, h = e >> 1, key = tile * kScanTile + 16 * sb + g + 8 * h;
-        const float x = __fmaf_rn(kstep[h], __fsub_rn(__fadd_rn(sp[sb][0][e], sp[sb][1][e]), qoff[j]),
-                                  __fmul_rn(kbase[h], qsum[j]));
-        float sc = -INFINITY;
-        if (cok[j] && (FullAligned || key < cke[j])) {
-          sc = __fmul_rn(x, cs[j]);
-          if constexpr (!FullAligned) {
-            if (rel.btab) {
-              const int dist = col_pos[j] - key;
-              if (dist >= 0 && dist < rel.extent)
-                sc = __fadd_rn(sc, __ldg(rel.btab + size_t(lse_rh[j]) * rel.extent + dist));
-            }
-          }
-        }
-        v_out[sb][e] = sc;
-      }
-    }
+    scan_qk_scores<HD, BITS, SUB, FullAligned>(tile, g, t, true, cok, lse_rh, cke, col_pos, cs, qoff, qsum, rel,
+                                               fetch_kw, fetch_bq, fetch_kgrid, v_out);
   };
 
   const __half2 k1024 = __float2half2_rn(1024.f);
@@ -680,162 +923,20 @@ __device__ __forceinline__ void strata_scan_1w_body(
     float corr[2], p[SUB][4];
     const bool moved = scan_softmax(v, m, corr, p);
 
-    if constexpr (FullAligned) {
-      const bool upper = g & 1;
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          const float lo = p[sb][j], hi = p[sb][j + 2];
-          const float local = upper ? hi : lo;
-          const float peer = __shfl_xor_sync(FULL, upper ? lo : hi, 4);
-          const int key = tile * kScanTile + 16 * sb + (g & ~1) + 8 * int(upper);
-          if (cok[j]) {
-            const float sum = upper ? __fadd_rn(peer, local) : __fadd_rn(local, peer);
-            const float s = __fadd_rn(m[j], __logf(sum));
-            lse[size_t(lse_rh[j]) * lse_stride + (key >> 1)] = __float2half_rn(s);
-          }
-        }
-    } else if (lse) {
-      const bool upper = g & 1;
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          const float lo = p[sb][j], hi = p[sb][j + 2];
-          const float local = upper ? hi : lo;
-          const float peer = __shfl_xor_sync(FULL, upper ? lo : hi, 4);
-          const int key = tile * kScanTile + 16 * sb + (g & ~1) + 8 * int(upper);
-          if (cok[j] && key < cke[j]) {
-            const float sum = upper ? __fadd_rn(peer, local) : __fadd_rn(local, peer);
-            const float s = __fadd_rn(m[j], __logf(sum));
-            lse[size_t(lse_rh[j]) * lse_stride + (key >> 1)] = __float2half_rn(s);
-          }
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      float x = __fmul_rn(l[j], corr[j]);
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb) x = __fadd_rn(__fadd_rn(x, p[sb][j]), p[sb][j + 2]);
-      l[j] = x;
-    }
-
-    float vstep[SUB][2], vbase[SUB][2];
-    if constexpr (FullAligned) {
-      float most = 0.f;
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const float2 sl = __half22float2(vgrid[sb][h]);
-          vstep[sb][h] = sl.y;
-          vbase[sb][h] = __fmaf_rn(0.5f, sl.y, sl.x);
-          most = fmaxf(most, sl.y);
-        }
-#pragma unroll
-      for (int x = 4; x < 32; x <<= 1) most = fmaxf(most, __shfl_xor_sync(FULL, most, x));
-      const int ex = most > 0.f ? int((__float_as_uint(most) >> 23) & 0xff) - 126 : 0;
-      const int vs_new = tile == t0 ? kScanPTop - ex : min(vs[0], kScanPTop - ex);
-      if (__any_sync(FULL, moved) || vs_new != vs[0]) {
-        float f[2];
-#pragma unroll
-        for (int j = 0; j < 2; ++j) f[j] = __fmul_rn(corr[j], pow2(vs_new - vs[0]));
-#pragma unroll
-        for (int mt = 0; mt < KS; ++mt)
-#pragma unroll
-          for (int e = 0; e < 4; ++e) o[mt][e] = __fmul_rn(o[mt][e], f[e & 1]);
-        vs[0] = vs[1] = vs_new;
-      }
-    } else {
-      float most[2] = {0.f, 0.f};
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const int key = tile * kScanTile + 16 * sb + g + 8 * h;
-          const float2 sl = __half22float2(vgrid[sb][h]);
-          vstep[sb][h] = sl.y;
-          vbase[sb][h] = __fmaf_rn(0.5f, sl.y, sl.x);
-#pragma unroll
-          for (int j = 0; j < 2; ++j)
-            if (key < cke[j]) most[j] = fmaxf(most[j], sl.y);
-        }
-      int vs_new[2];
-      bool vs_changed = false;
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-#pragma unroll
-        for (int x = 4; x < 32; x <<= 1) most[j] = fmaxf(most[j], __shfl_xor_sync(FULL, most[j], x));
-        if (tile * kScanTile < cke[j]) {
-          const int ex = most[j] > 0.f ? int((__float_as_uint(most[j]) >> 23) & 0xff) - 126 : 0;
-          vs_new[j] = tile == t0 ? kScanPTop - ex : min(vs[j], kScanPTop - ex);
-        } else {
-          vs_new[j] = vs[j];
-        }
-        vs_changed |= vs_new[j] != vs[j];
-      }
-      if (__any_sync(FULL, moved || vs_changed)) {
-        float f[2];
-#pragma unroll
-        for (int j = 0; j < 2; ++j) f[j] = __fmul_rn(corr[j], pow2(vs_new[j] - vs[j]));
-#pragma unroll
-        for (int mt = 0; mt < KS; ++mt)
-#pragma unroll
-          for (int e = 0; e < 4; ++e) o[mt][e] = __fmul_rn(o[mt][e], f[e & 1]);
-        vs[0] = vs_new[0];
-        vs[1] = vs_new[1];
-      }
-    }
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      float x = __fmul_rn(beta[j], corr[j]);
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb)
-        x = __fmaf_rn(p[sb][j + 2], vbase[sb][1], __fmaf_rn(p[sb][j], vbase[sb][0], x));
-      beta[j] = x;
-    }
+    scan_store_lse<SUB, FullAligned>(lse, lse_stride, tile, g, true, cok, lse_rh, cke, m, p);
+    float vstep[SUB][2];
+    auto fetch_vgrid = [&](int sb, int h) -> __half2 { return vgrid[sb][h]; };
+    scan_rescale_and_accum<HD, SUB, FullAligned>(tile, g, true, tile == t0, moved, cke, corr, p, fetch_vgrid, l, beta,
+                                                 vs, o, vstep);
 
     const float p2_0 = pow2(vs[0]), p2_1 = FullAligned ? p2_0 : pow2(vs[1]);
 #pragma unroll
     for (int sb = 0; sb < SUB; ++sb) {
-      uint32_t bp[2];
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const float f0 = __fmul_rn(vstep[sb][h], p2_0);
-        const float f1 = FullAligned ? f0 : __fmul_rn(vstep[sb][h], p2_1);
-        bp[h] = movmatrix_trans(
-            pack_halves(__float2half_rn(__fmul_rn(p[sb][2 * h], f0)), __float2half_rn(__fmul_rn(p[sb][2 * h + 1], f1))));
-      }
-#pragma unroll
-      for (int wi = 0; wi < VWL; ++wi) {
-        uint32_t vlo[2], vhi[2], vlo_sh[2], vhi_sh[2];
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          vlo[h] = __byte_perm(vw[sb][h][0][wi], vw[sb][h][1][wi], 0x5410);
-          vhi[h] = __byte_perm(vw[sb][h][0][wi], vw[sb][h][1][wi], 0x7632);
-          vlo_sh[h] = vlo[h] >> RB;
-          vhi_sh[h] = vhi[h] >> RB;
-        }
-        const int mt0 = wi * L.cph;
-        const int mt1 = (wi + 1) * L.cph < KS ? (wi + 1) * L.cph : KS;
-#pragma unroll
-        for (int mt = mt0; mt < mt1; ++mt) {
-          int w = 0, s = 0;
-          L.v_at(g, mt, &w, &s);
-          uint32_t a[4];
-#pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            const uint32_t b0 = FoldSlots<BITS>::pair(vlo[h], vlo_sh[h], s);
-            const uint32_t b1 = FoldSlots<BITS>::pair(vhi[h], vhi_sh[h], s);
-            const __half2 c0 = __hsub2(*reinterpret_cast<const __half2*>(&b0), k1024);
-            const __half2 c1 = __hsub2(*reinterpret_cast<const __half2*>(&b1), k1024);
-            a[2 * h] = *reinterpret_cast<const uint32_t*>(&c0);
-            a[2 * h + 1] = *reinterpret_cast<const uint32_t*>(&c1);
-          }
-          mma_f16(o[mt], a, bp);
-        }
-      }
+      auto fetch_vw = [&](int wi, int h, uint32_t& w0, uint32_t& w1) {
+        w0 = vw[sb][h][0][wi];
+        w1 = vw[sb][h][1][wi];
+      };
+      scan_pv_sub<HD, BITS, FullAligned>(g, p[sb], vstep[sb], p2_0, p2_1, k1024, fetch_vw, o);
     }
     load_v(min(tile + 1, t1));
 #pragma unroll
@@ -869,62 +970,43 @@ __global__ void __launch_bounds__(32)
     if (!rel.btab && packed && lse && one_end && end % kScanTile == 0) {
       bool cok[2];
       int lse_rh[2], cke[2];
-      const int col_base = global_warp * 8;
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const int cc = col_base + 2 * t + j;
-        cok[j] = cc < total_cols;
-        const int cr = cok[j] ? cc / G : 0;
-        const int ch = cok[j] ? cc - cr * G : 0;
-        lse_rh[j] = cr * nh + kvh * G + ch;
-        cke[j] = end;
-      }
+      scan_setup_packed_cols<true>(global_warp, t, total_cols, G, nh, kvh, P->position, split, splits, end, cok, lse_rh,
+                                   cke);
       strata_scan_1w_body<HD, BITS, true, Compact>(
-          qr, kv, nh, nkv, G, rows, scale, part, lse, lse_stride, split, splits, kvh, global_warp, true, 0, b0, end,
+          qr, kv, nh, nkv, G, rows, scale, part, lse, lse_stride, split, splits, kvh, global_warp, true, 0, 0, b0, end,
           cok, lse_rh, cke);
       return;
     }
   }
 
-  const int passes = packed ? 1 : ((rows + total_warps - 1) / total_warps);
+  // Unpacked rounds (!packed, e.g. straddling a split boundary) assign one 8-head warp task per (row, head_group)
+  // so G > 8 (such as G = 16) covers every query head with R = 1's exact warp-to-column mapping (rule 4).
+  const int wpr = (G + 7) / 8;
+  const int total_tasks = rows * wpr;
+  const int passes = packed ? 1 : ((total_tasks + total_warps - 1) / total_warps);
   for (int pass = 0; pass < passes; ++pass) {
     bool cok[2];
     int lse_rh[2], cke[2];
-    int my_cks = b0, max_cke_warp = end, tail_row = 0;
+    int my_cks = b0, max_cke_warp = end, tail_row = 0, head_base = 0;
     if (packed) {
-      const int col_base = global_warp * 8;
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const int cc = col_base + 2 * t + j;
-        cok[j] = cc < total_cols;
-        const int cr = cok[j] ? cc / G : 0;
-        const int ch = cok[j] ? cc - cr * G : 0;
-        lse_rh[j] = cr * nh + kvh * G + ch;
-        if (cok[j]) {
-          int rb, re;
-          attn_split_range(P->position + cr + 1, split, splits, &rb, &re);
-          cke[j] = re;
-        } else {
-          cke[j] = 0;
-        }
-      }
+      scan_setup_packed_cols<false>(global_warp, t, total_cols, G, nh, kvh, P->position, split, splits, 0, cok, lse_rh,
+                                    cke);
     } else {
-      tail_row = global_warp + pass * total_warps;
-      if (tail_row >= rows) break;
+      const int task = global_warp + pass * total_warps;
+      if (task >= total_tasks) break;
+      tail_row = task / wpr;
+      head_base = (task - tail_row * wpr) * 8;
       int rb, re;
       attn_split_range(P->position + tail_row + 1, split, splits, &rb, &re);
       if (rb >= re) {
-        for (int h = 0; h < G; ++h) {
-          const size_t base = ((size_t(tail_row) * nh + kvh * G + h) * splits + split) * (HD + 2);
-          for (int e = lane; e < HD + 2; e += 32) part[base + e] = e == 0 ? -INFINITY : 0.f;
-        }
+        scan_zero_empty_heads<HD>(part, tail_row, head_base, nh, kvh, G, split, splits, lane);
         continue;
       }
       my_cks = rb;
       max_cke_warp = re;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        const int c = 2 * t + j;
+        const int c = head_base + 2 * t + j;
         cok[j] = c < G;
         lse_rh[j] = tail_row * nh + kvh * G + (cok[j] ? c : 0);
         cke[j] = cok[j] ? re : 0;
@@ -932,7 +1014,7 @@ __global__ void __launch_bounds__(32)
     }
     strata_scan_1w_body<HD, BITS, false, Compact>(
         qr, kv, nh, nkv, G, rows, scale, part, lse, lse_stride, split, splits, kvh, global_warp, packed, tail_row,
-        my_cks, max_cke_warp, cok, lse_rh, cke, P->position, rel);
+        head_base, my_cks, max_cke_warp, cok, lse_rh, cke, P->position, rel);
   }
 }
 
@@ -948,14 +1030,12 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
                              int first_split = 0, int total_splits = 0, RelStrata rel = {}) {
   pdl_trigger();
   constexpr StrataLayout L(HD, BITS);
-  constexpr int KS = HD / 16, SUB = kScanTile / 16, RB = FoldSlots<BITS>::R * BITS;
-  constexpr int VWL = L.vown + (L.vleft ? 1 : 0);
+  constexpr int KS = HD / 16, SUB = kScanTile / 16;
   constexpr int KW_SUB = Compact ? 384 : 16 * L.kwords();
   constexpr int VW_SUB = Compact ? 384 : 16 * L.vwords();
   constexpr int K_V4 = KW_SUB / 4, V_V4 = VW_SUB / 4;
   constexpr int NBUF_K = 2, NBUF_V = 3;
   constexpr int THREADS = 32 * W;
-  constexpr uint32_t FULL = 0xffffffffu;
 
   constexpr int BQ_SMEM = KS / 2;  // upper half of bq in SMEM (6 KB for W=3, HD=256): frees 16 regs -> 0 spills!
   __shared__ __align__(16) uint32_t s_k[NBUF_K][SUB][KW_SUB];
@@ -976,7 +1056,9 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
 
   int b0 = 0, packed_end = 0;
   const bool packed = strata_split_same_cks(P->position, rows, split, splits, &b0, &packed_end);
-  const int passes = packed ? 1 : ((rows + total_warps - 1) / total_warps);
+  const int wpr = (G + 7) / 8;
+  const int total_tasks = rows * wpr;
+  const int passes = packed ? 1 : ((total_tasks + total_warps - 1) / total_warps);
 
   const size_t stride16 = Compact ? size_t(nkv) * 384 : size_t(nkv) * 16 * kv.words;
   const uint32_t* kb = kv.kq + (Compact ? size_t(kvh) * 384 : size_t(kvh) * 16 * kv.words);
@@ -984,7 +1066,7 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
   const __half2 k1024 = __float2half2_rn(1024.f);
 
   for (int pass = 0; pass < passes; ++pass) {
-    const int tail_row = global_warp + pass * total_warps;
+    int tail_row = 0, head_base = 0;
     int my_cks = b0;
     int cke[2] = {0, 0};
     bool cok[2];
@@ -993,39 +1075,27 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
     int t0_cta = b0 / kScanTile, t1_cta = -1, max_cke_cta = 0;
 
     if (packed) {
-      const int col_base = global_warp * 8;
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const int cc = col_base + 2 * t + j;
-        cok[j] = cc < total_cols;
-        const int cr = cok[j] ? cc / G : 0;
-        const int ch = cok[j] ? cc - cr * G : 0;
-        lse_rh[j] = cr * nh + kvh * G + ch;
-        if (cok[j]) {
-          int rb, re;
-          attn_split_range(P->position + cr + 1, split, splits, &rb, &re);
-          cke[j] = re;
-        }
-      }
+      scan_setup_packed_cols<false>(global_warp, t, total_cols, G, nh, kvh, P->position, split, splits, 0, cok, lse_rh,
+                                    cke);
       // The CTA's tiles end where the last of the rows' ranges does (not the last row's: strata_split_same_cks).
       max_cke_cta = packed_end;
       t1_cta = (max_cke_cta - 1) / kScanTile;
     } else {
-      my_active = tail_row < rows;
+      const int task = global_warp + pass * total_warps;
+      my_active = task < total_tasks;
       int re = 0;
       if (my_active) {
+        tail_row = task / wpr;
+        head_base = (task - tail_row * wpr) * 8;
         attn_split_range(P->position + tail_row + 1, split, splits, &my_cks, &re);
         if (my_cks >= re) {
-          for (int h = 0; h < G; ++h) {
-            const size_t base = ((size_t(tail_row) * nh + kvh * G + h) * splits + split) * (HD + 2);
-            for (int e = lane; e < HD + 2; e += 32) part[base + e] = e == 0 ? -INFINITY : 0.f;
-          }
+          scan_zero_empty_heads<HD>(part, tail_row, head_base, nh, kvh, G, split, splits, lane);
           my_active = false;
         }
       }
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        const int c = 2 * t + j;
+        const int c = head_base + 2 * t + j;
         cok[j] = my_active && c < G;
         lse_rh[j] = (my_active ? tail_row : 0) * nh + kvh * G + (cok[j] ? c : 0);
         cke[j] = cok[j] ? re : 0;
@@ -1033,10 +1103,11 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
       t0_cta = INT_MAX;
       t1_cta = -1;
       max_cke_cta = 0;
-      const int cta_row0 = int(blockIdx.x) * W + pass * total_warps;
+      const int cta_task0 = int(blockIdx.x) * W + pass * total_warps;
       for (int w = 0; w < W; ++w) {
-        const int rw = cta_row0 + w;
-        if (rw >= rows) break;
+        const int tw = cta_task0 + w;
+        if (tw >= total_tasks) break;
+        const int rw = tw / wpr;
         int rb, r_end;
         attn_split_range(P->position + rw + 1, split, splits, &rb, &r_end);
         if (rb < r_end) {
@@ -1054,19 +1125,6 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
     uint32_t bq[KS - BQ_SMEM][2];
     float cs[2], qoff[2], qsum[2];
     {
-      bool qok;
-      int qrow, qh;
-      if (packed) {
-        const int cg = global_warp * 8 + g;
-        qok = cg < total_cols;
-        qrow = qok ? cg / G : 0;
-        qh = qok ? cg - qrow * G : 0;
-      } else {
-        qok = my_active && g < G;
-        qrow = my_active ? tail_row : 0;
-        qh = qok ? g : 0;
-      }
-      const float* qp = qr + (size_t(qrow) * nh + kvh * G + qh) * HD;
       auto store = [&](int ks, uint32_t p0, uint32_t p1) {
         if (ks < KS - BQ_SMEM) {
           bq[ks][0] = p0;
@@ -1075,7 +1133,8 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
           s_bq[warp][ks - (KS - BQ_SMEM)][lane] = make_uint2(p0, p1);
         }
       };
-      scan_pack_query<HD, BITS>(qp, qok, t, scale, store, cs, qoff, qsum);
+      scan_load_query<HD, BITS>(qr, packed, my_active, global_warp, tail_row, head_base, total_cols, G, nh, kvh, g, t,
+                                scale, store, cs, qoff, qsum);
     }
 
     float o[KS][4];
@@ -1106,15 +1165,17 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
       cp_async_commit();
     };
 
+    auto fetch_bq = [&](int ks, uint32_t (&bq_cur)[2]) {
+      if (ks < KS - BQ_SMEM) {
+        bq_cur[0] = bq[ks][0];
+        bq_cur[1] = bq[ks][1];
+      } else {
+        const uint2 bq2 = s_bq[warp][ks - (KS - BQ_SMEM)][lane];
+        bq_cur[0] = bq2.x;
+        bq_cur[1] = bq2.y;
+      }
+    };
     auto qk_to_v = [&](int tile, int buf, float (&v_out)[SUB][4]) {
-      float sp[SUB][2][4];
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-        for (int h = 0; h < 2; ++h)
-#pragma unroll
-          for (int e = 0; e < 4; ++e) sp[sb][h][e] = 0.f;
-
       uint32_t ktail[SUB][2];
       if constexpr (Compact) {
 #pragma unroll
@@ -1132,97 +1193,9 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
         if constexpr (Compact) return ktail[sb][h];
         return s_k[buf][sb][L.kown * 64 + (h * 8 + g) * L.ksh + t / L.kgpw];
       };
-      int cached_wi = -1;
-      uint32_t kw_c[SUB][2], kw_s[SUB][2];
-#pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        const int j0 = 2 * ks, j1 = 2 * ks + 1;
-        const int wi0 = j0 < L.kown * L.cph ? j0 / L.cph : L.kown;
-        const int wi1 = j1 < L.kown * L.cph ? j1 / L.cph : L.kown;
-        if (wi0 != cached_wi) {
-#pragma unroll
-          for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-              kw_c[sb][h] = fetch_kw(sb, h, wi0);
-              kw_s[sb][h] = kw_c[sb][h] >> RB;
-            }
-          cached_wi = wi0;
-        }
-        uint32_t kw_n[SUB][2], kw_ns[SUB][2];
-        if (wi1 != wi0) {
-#pragma unroll
-          for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-              kw_n[sb][h] = fetch_kw(sb, h, wi1);
-              kw_ns[sb][h] = kw_n[sb][h] >> RB;
-            }
-        }
-        int w0 = 0, s0 = 0, w1 = 0, s1 = 0;
-        L.k_at(t, j0, &w0, &s0);
-        L.k_at(t, j1, &w1, &s1);
-        uint32_t bq_cur[2];
-        if (ks < KS - BQ_SMEM) {
-          bq_cur[0] = bq[ks][0];
-          bq_cur[1] = bq[ks][1];
-        } else {
-          const uint2 bq2 = s_bq[warp][ks - (KS - BQ_SMEM)][lane];
-          bq_cur[0] = bq2.x;
-          bq_cur[1] = bq2.y;
-        }
-#pragma unroll
-        for (int sb = 0; sb < SUB; ++sb) {
-          uint32_t a[4];
-          a[0] = FoldSlots<BITS>::pair(kw_c[sb][0], kw_s[sb][0], s0);
-          a[1] = FoldSlots<BITS>::pair(kw_c[sb][1], kw_s[sb][1], s0);
-          if (wi1 == wi0) {
-            a[2] = FoldSlots<BITS>::pair(kw_c[sb][0], kw_s[sb][0], s1);
-            a[3] = FoldSlots<BITS>::pair(kw_c[sb][1], kw_s[sb][1], s1);
-          } else {
-            a[2] = FoldSlots<BITS>::pair(kw_n[sb][0], kw_ns[sb][0], s1);
-            a[3] = FoldSlots<BITS>::pair(kw_n[sb][1], kw_ns[sb][1], s1);
-          }
-          mma_f16(sp[sb][ks & 1], a, bq_cur);
-        }
-        if (wi1 != wi0) {
-#pragma unroll
-          for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-              kw_c[sb][h] = kw_n[sb][h];
-              kw_s[sb][h] = kw_ns[sb][h];
-            }
-          cached_wi = wi1;
-        }
-      }
-      const bool tile_ok = my_active && tile >= my_t0;
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb) {
-        float kstep[2], kbase[2];
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const float2 sl = __half22float2(s_kg[buf][16 * sb + g + 8 * h]);
-          kstep[h] = sl.y;
-          kbase[h] = __fmaf_rn(0.5f, sl.y, sl.x);
-        }
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          const int j = e & 1, h = e >> 1, key = tile * kScanTile + 16 * sb + g + 8 * h;
-          const float x = __fmaf_rn(kstep[h], __fsub_rn(__fadd_rn(sp[sb][0][e], sp[sb][1][e]), qoff[j]),
-                                    __fmul_rn(kbase[h], qsum[j]));
-          float sc = -INFINITY;
-          if (tile_ok && cok[j] && key < cke[j]) {
-            sc = __fmul_rn(x, cs[j]);
-            if (rel.btab) {
-              const int dist = col_pos[j] - key;
-              if (dist >= 0 && dist < rel.extent)
-                sc = __fadd_rn(sc, __ldg(rel.btab + size_t(lse_rh[j]) * rel.extent + dist));
-            }
-          }
-          v_out[sb][e] = sc;
-        }
-      }
+      auto fetch_kgrid = [&](int sb, int h) -> __half2 { return s_kg[buf][16 * sb + g + 8 * h]; };
+      scan_qk_scores<HD, BITS, SUB, false>(tile, g, t, my_active && tile >= my_t0, cok, lse_rh, cke, col_pos, cs, qoff,
+                                           qsum, rel, fetch_kw, fetch_bq, fetch_kgrid, v_out);
     };
 
     async_load_tile(t0_cta, 0, 0);
@@ -1254,90 +1227,15 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
       float corr[2], p[SUB][4];
       const bool moved = scan_softmax(v, m, corr, p);
 
-      if (lse) {
-        const bool upper = g & 1;
-#pragma unroll
-        for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-          for (int j = 0; j < 2; ++j) {
-            const float lo = p[sb][j], hi = p[sb][j + 2];
-            const float local = upper ? hi : lo;
-            const float peer = __shfl_xor_sync(FULL, upper ? lo : hi, 4);
-            const int key = tile * kScanTile + 16 * sb + (g & ~1) + 8 * int(upper);
-            if (do_tile && cok[j] && key < cke[j]) {
-              const float sum = upper ? __fadd_rn(peer, local) : __fadd_rn(local, peer);
-              const float s = __fadd_rn(m[j], __logf(sum));
-              lse[size_t(lse_rh[j]) * lse_stride + (key >> 1)] = __float2half_rn(s);
-            }
-          }
-      }
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        float x = __fmul_rn(l[j], corr[j]);
-#pragma unroll
-        for (int sb = 0; sb < SUB; ++sb) x = __fadd_rn(__fadd_rn(x, p[sb][j]), p[sb][j + 2]);
-        l[j] = x;
-      }
-
-      float vstep[SUB][2], vbase[SUB][2];
-      float most[2] = {0.f, 0.f};
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const int key = tile * kScanTile + 16 * sb + g + 8 * h;
-          const float2 sl = __half22float2(s_vg[cur][16 * sb + g + 8 * h]);
-          vstep[sb][h] = sl.y;
-          vbase[sb][h] = __fmaf_rn(0.5f, sl.y, sl.x);
-#pragma unroll
-          for (int j = 0; j < 2; ++j)
-            if (key < cke[j]) most[j] = fmaxf(most[j], sl.y);
-        }
-      int vs_new[2];
-      bool vs_changed = false;
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-#pragma unroll
-        for (int x = 4; x < 32; x <<= 1) most[j] = fmaxf(most[j], __shfl_xor_sync(FULL, most[j], x));
-        if (do_tile && tile * kScanTile < cke[j]) {
-          const int ex = most[j] > 0.f ? int((__float_as_uint(most[j]) >> 23) & 0xff) - 126 : 0;
-          vs_new[j] = tile == my_t0 ? kScanPTop - ex : min(vs[j], kScanPTop - ex);
-        } else {
-          vs_new[j] = vs[j];
-        }
-        vs_changed |= vs_new[j] != vs[j];
-      }
-      if (__any_sync(FULL, moved || vs_changed)) {
-        float f[2];
-#pragma unroll
-        for (int j = 0; j < 2; ++j) f[j] = __fmul_rn(corr[j], pow2(vs_new[j] - vs[j]));
-#pragma unroll
-        for (int mt = 0; mt < KS; ++mt)
-#pragma unroll
-          for (int e = 0; e < 4; ++e) o[mt][e] = __fmul_rn(o[mt][e], f[e & 1]);
-        vs[0] = vs_new[0];
-        vs[1] = vs_new[1];
-      }
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        float x = __fmul_rn(beta[j], corr[j]);
-#pragma unroll
-        for (int sb = 0; sb < SUB; ++sb)
-          x = __fmaf_rn(p[sb][j + 2], vbase[sb][1], __fmaf_rn(p[sb][j], vbase[sb][0], x));
-        beta[j] = x;
-      }
+      scan_store_lse<SUB, false>(lse, lse_stride, tile, g, do_tile, cok, lse_rh, cke, m, p);
+      float vstep[SUB][2];
+      auto fetch_vgrid = [&](int sb, int h) -> __half2 { return s_vg[cur][16 * sb + g + 8 * h]; };
+      scan_rescale_and_accum<HD, SUB, false>(tile, g, do_tile, tile == my_t0, moved, cke, corr, p, fetch_vgrid, l, beta,
+                                             vs, o, vstep);
 
       const float p2_0 = pow2(vs[0]), p2_1 = pow2(vs[1]);
 #pragma unroll
       for (int sb = 0; sb < SUB; ++sb) {
-        uint32_t bp[2];
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const float f0 = __fmul_rn(vstep[sb][h], p2_0);
-          const float f1 = __fmul_rn(vstep[sb][h], p2_1);
-          bp[h] = movmatrix_trans(
-              pack_halves(__float2half_rn(__fmul_rn(p[sb][2 * h], f0)), __float2half_rn(__fmul_rn(p[sb][2 * h + 1], f1))));
-        }
         uint32_t vtail[2][2];
         if constexpr (Compact) {
 #pragma unroll
@@ -1345,51 +1243,24 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
 #pragma unroll
             for (int e = 0; e < 2; ++e) vtail[h][e] = 0;
         }
-#pragma unroll
-        for (int wi = 0; wi < VWL; ++wi) {
-          uint32_t vlo[2], vhi[2], vlo_sh[2], vhi_sh[2];
-#pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            uint32_t w0, w1;
-            if (wi < L.vown) {
-              w0 = s_v[cur][sb][((wi * 2 + h) * 2 + 0) * 32 + lane];
-              w1 = s_v[cur][sb][((wi * 2 + h) * 2 + 1) * 32 + lane];
-              if constexpr (Compact) {
-                vtail[h][0] |= ((w0 >> 15) & 0x10001u) << wi;
-                vtail[h][1] |= ((w1 >> 15) & 0x10001u) << wi;
-              }
-            } else if constexpr (Compact) {
-              const int sh_g = 3 * (g % 5);
-              w0 = vtail[h][0] << sh_g;
-              w1 = vtail[h][1] << sh_g;
-            } else {
-              w0 = s_v[cur][sb][L.vown * 128 + ((h * 2 + 0) * 4 + t) * L.vsh + g / L.vgpw];
-              w1 = s_v[cur][sb][L.vown * 128 + ((h * 2 + 1) * 4 + t) * L.vsh + g / L.vgpw];
+        auto fetch_vw = [&](int wi, int h, uint32_t& w0, uint32_t& w1) {
+          if (wi < L.vown) {
+            w0 = s_v[cur][sb][((wi * 2 + h) * 2 + 0) * 32 + lane];
+            w1 = s_v[cur][sb][((wi * 2 + h) * 2 + 1) * 32 + lane];
+            if constexpr (Compact) {
+              vtail[h][0] |= ((w0 >> 15) & 0x10001u) << wi;
+              vtail[h][1] |= ((w1 >> 15) & 0x10001u) << wi;
             }
-            vlo[h] = __byte_perm(w0, w1, 0x5410);
-            vhi[h] = __byte_perm(w0, w1, 0x7632);
-            vlo_sh[h] = vlo[h] >> RB;
-            vhi_sh[h] = vhi[h] >> RB;
+          } else if constexpr (Compact) {
+            const int sh_g = 3 * (g % 5);
+            w0 = vtail[h][0] << sh_g;
+            w1 = vtail[h][1] << sh_g;
+          } else {
+            w0 = s_v[cur][sb][L.vown * 128 + ((h * 2 + 0) * 4 + t) * L.vsh + g / L.vgpw];
+            w1 = s_v[cur][sb][L.vown * 128 + ((h * 2 + 1) * 4 + t) * L.vsh + g / L.vgpw];
           }
-          const int mt0 = wi * L.cph;
-          const int mt1 = (wi + 1) * L.cph < KS ? (wi + 1) * L.cph : KS;
-#pragma unroll
-          for (int mt = mt0; mt < mt1; ++mt) {
-            int w = 0, s = 0;
-            L.v_at(g, mt, &w, &s);
-            uint32_t a[4];
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-              const uint32_t b0 = FoldSlots<BITS>::pair(vlo[h], vlo_sh[h], s);
-              const uint32_t b1 = FoldSlots<BITS>::pair(vhi[h], vhi_sh[h], s);
-              const __half2 c0 = __hsub2(*reinterpret_cast<const __half2*>(&b0), k1024);
-              const __half2 c1 = __hsub2(*reinterpret_cast<const __half2*>(&b1), k1024);
-              a[2 * h] = *reinterpret_cast<const uint32_t*>(&c0);
-              a[2 * h + 1] = *reinterpret_cast<const uint32_t*>(&c1);
-            }
-            mma_f16(o[mt], a, bp);
-          }
-        }
+        };
+        scan_pv_sub<HD, BITS, false>(g, p[sb], vstep[sb], p2_0, p2_1, k1024, fetch_vw, o);
       }
 #pragma unroll
       for (int sb = 0; sb < SUB; ++sb)
@@ -1426,40 +1297,60 @@ __device__ int block_exclusive_sum(int v, int* tmp) {
 
 // The pairs a row refines: StrataSel::groups(total) of its (total + 1) / 2 pairs, the largest scores first (the
 // largest over the KV head's query heads of the pair's softmax weight), ties to the lower position; their indices in
-// ascending order to sel[row][kvh][..], their number to sel_n. In two steps, so that a long context's
-// pairs spread over many blocks: strata_select_part, grid (rows, nkv, chunks), the keys of a chunk of the pairs and
-// its own best groups(total), ties to the lower position, to cand; strata_select, grid (rows, nkv), the best of the
-// chunks' candidates.  Every pair the whole would pick is among its chunk's best, ties included (a chunk keeps its
-// pairs above the k-th key and its ties in position order, up to k), so the pick is the one-step selection's.
-constexpr int kSelThreads = 1024, kSelPartThreads = 512, kSelBins = 2048;
-constexpr int kSelPartPer = kStrataSelChunk / kSelPartThreads;
-static_assert(kSelPartPer % 8 == 0, "a selection thread's run: whole loads of 8 log-sum-exps");
+// ascending order to sel[row][kvh][..], their number to sel_n.  When chunks == 1, k_strata_select_part<PER, true>
+// writes directly to sel and sel_n in one launch; otherwise k_strata_select_part<PER, false> writes each chunk's best
+// groups(total) (ties to the lower position) to cand and k_strata_select merges them directly from cand/cand_key (in
+// registers when total_c <= 8192, or via prefix-summed chunk offsets above that).  Every pair the whole would pick is
+// among its chunk's best, ties included, so the pick is 0-ULP bit-identical across chunkings.
+constexpr int kSelThreads = 1024, kSelPartThreads = 512, kSelBins = 2048, kSelRegPer = 8;
+static_assert(kStrataSelChunk == 32 * kSelPartThreads,
+              "kStrataSelChunk must match the widest k_strata_select_part<32> capacity");
+static_assert(kStrataSelChunk % 16 == 0, "kStrataSelChunk must align with sel_chunk's 16-pair rounding");
+static_assert(kStrataSelDefaultChunk <= kStrataSelChunk && kStrataSelDefaultChunk % 16 == 0,
+              "kStrataSelDefaultChunk must fit inside kStrataSelChunk and align to 16 pairs");
+
+// Caller-owned shared state for block_kth / block_top / block_top_regs so mutually exclusive paths in a kernel
+// (e.g. k_strata_select's register-cached and overflow paths) share a single 8 KB histogram.
+template <int THREADS>
+struct SelBlockShared {
+  int hist[kSelBins];
+  int warp[THREADS / 32];
+  int base[32];
+  int digit;
+  int want;
+};
 
 // The `want`-th largest of the block's keys, 11 + 11 + 10 bits at a time (each(f) calls f(key) for every key the
 // thread holds): the key, and in *ties how many keys equal to it are among the `want` largest.  Every thread of the
 // block calls it.
 template <int THREADS, class Each>
-__device__ uint32_t block_kth(int want, Each each, int* ties) {
-  __shared__ int hist[kSelBins];
-  __shared__ int s_digit, s_want;
-  __shared__ int s_warp[THREADS / 32][2];
+__device__ uint32_t block_kth(int want, SelBlockShared<THREADS>& sm, Each each, int* ties) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   uint32_t prefix = 0, mask = 0;
   const int shifts[3] = {21, 10, 0}, widths[3] = {11, 11, 10};
   for (int pass = 0; pass < 3; ++pass) {
     const int shift = shifts[pass];
     const uint32_t dmask = (1u << widths[pass]) - 1u;
-    for (int b = tid; b < kSelBins; b += THREADS) hist[b] = 0;
+    for (int b = tid; b < kSelBins; b += THREADS) sm.hist[b] = 0;
     __syncthreads();
     each([&](uint32_t k) {
-      if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & dmask], 1);
+      if ((k & mask) == prefix) {
+        const uint32_t d = (k >> shift) & dmask;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        const uint32_t active = __activemask();
+        const uint32_t eq = __match_any_sync(active, d);
+        if (lane == __ffs(int(eq)) - 1) atomicAdd(&sm.hist[d], __popc(eq));
+#else
+        atomicAdd(&sm.hist[d], 1);
+#endif
+      }
     });
     __syncthreads();
     {  // the digit where the count from the top reaches `want`: each thread PER bins, the threads' sums from the top
       constexpr int PER = kSelBins / THREADS;
       const int bins = int(dmask) + 1, b0 = tid * PER;
       int mine = 0;
-      for (int b = 0; b < PER; ++b) mine += b0 + b < bins ? hist[b0 + b] : 0;
+      for (int b = 0; b < PER; ++b) mine += b0 + b < bins ? sm.hist[b0 + b] : 0;
       int above = 0;  // the bins of the threads after this one: a suffix sum, warp by warp
       int x = mine;
 #pragma unroll
@@ -1468,24 +1359,24 @@ __device__ uint32_t block_kth(int want, Each each, int* ties) {
         if (lane + o < 32) x += y;
       }
       above = x - mine;  // within the warp
-      if (lane == 0) s_warp[warp][0] = x;  // the warp's total
+      if (lane == 0) sm.warp[warp] = x;  // the warp's total
       __syncthreads();
-      for (int w = warp + 1; w < THREADS / 32; ++w) above += s_warp[w][0];
+      for (int w = warp + 1; w < THREADS / 32; ++w) above += sm.warp[w];
       if (above < want && above + mine >= want) {
         int cum = above, d = b0 + PER - 1;
         for (; d > b0; --d) {
-          const int h = d < bins ? hist[d] : 0;
+          const int h = d < bins ? sm.hist[d] : 0;
           if (cum + h >= want) break;
           cum += h;
         }
-        s_digit = d;
-        s_want = want - cum;
+        sm.digit = d;
+        sm.want = want - cum;
       }
       __syncthreads();
     }
-    prefix |= uint32_t(s_digit) << shift;
+    prefix |= uint32_t(sm.digit) << shift;
     mask |= dmask << shift;
-    want = s_want;
+    want = sm.want;
     __syncthreads();
   }
   *ties = want;
@@ -1496,12 +1387,11 @@ __device__ uint32_t block_kth(int want, Each each, int* ties) {
 // in ascending order of i.  The k-th largest key (block_kth), then the picks in order: each thread a run of i, its
 // counts summed over the runs before it.  Every thread of the block calls it.
 template <class Key, class Emit>
-__device__ void block_top(int n, int want_all, Key key, Emit emit) {
-  __shared__ int s_base[32];
+__device__ void block_top(int n, int want_all, SelBlockShared<kSelThreads>& sm, Key key, Emit emit) {
   const int tid = threadIdx.x;
   int want = 0;
   const uint32_t prefix = block_kth<kSelThreads>(
-      want_all, [&](auto f) {
+      want_all, sm, [&](auto f) {
         for (int i = tid; i < n; i += kSelThreads) f(key(i));
       },
       &want);
@@ -1512,9 +1402,9 @@ __device__ void block_top(int n, int want_all, Key key, Emit emit) {
     n_above += k > prefix;
     n_tie += k == prefix;
   }
-  const int tie_before = block_exclusive_sum(n_tie, s_base);
+  const int tie_before = block_exclusive_sum(n_tie, sm.base);
   const int ties = min(n_tie, max(0, want - tie_before));
-  int at = block_exclusive_sum(n_above + ties, s_base);
+  int at = block_exclusive_sum(n_above + ties, sm.base);
   for (int i = i0, t = tie_before; i < i1; ++i) {
     const uint32_t k = key(i);
     if (k > prefix) emit(at++, i);
@@ -1525,11 +1415,11 @@ __device__ void block_top(int n, int want_all, Key key, Emit emit) {
 // block_top over keys the threads hold in registers: thread t keys[0 .. nk) for its run of indices, the runs in
 // thread order; emit(slot, j, key) for the thread's j-th.  The same picks as block_top.
 template <int THREADS, int PER, class Emit>
-__device__ void block_top_regs(int want_all, const uint32_t (&keys)[PER], int nk, Emit emit) {
-  __shared__ int s_base[32];
+__device__ void block_top_regs(int want_all, const uint32_t (&keys)[PER], int nk, SelBlockShared<THREADS>& sm,
+                               Emit emit) {
   int want = 0;
   const uint32_t prefix = block_kth<THREADS>(
-      want_all, [&](auto f) {
+      want_all, sm, [&](auto f) {
 #pragma unroll
         for (int j = 0; j < PER; ++j)
           if (j < nk) f(keys[j]);
@@ -1539,9 +1429,9 @@ __device__ void block_top_regs(int want_all, const uint32_t (&keys)[PER], int nk
 #pragma unroll
   for (int j = 0; j < PER; ++j)
     if (j < nk) n_above += keys[j] > prefix, n_tie += keys[j] == prefix;
-  const int tie_before = block_exclusive_sum(n_tie, s_base);
+  const int tie_before = block_exclusive_sum(n_tie, sm.base);
   const int ties = min(n_tie, max(0, want - tie_before));
-  int at = block_exclusive_sum(n_above + ties, s_base), tc = tie_before;
+  int at = block_exclusive_sum(n_above + ties, sm.base), tc = tie_before;
 #pragma unroll
   for (int j = 0; j < PER; ++j) {
     if (j >= nk) continue;
@@ -1550,26 +1440,62 @@ __device__ void block_top_regs(int want_all, const uint32_t (&keys)[PER], int nk
   }
 }
 
-// A chunk of the row's pairs: [c0, c1) of ng, chunks of equal size (a multiple of 16 pairs: whole loads of 8).
+// A chunk of the row's pairs: [c0, c1) of ng, chunks of equal size (a multiple of 16 pairs: whole loads of 4 or 8).
 __device__ __forceinline__ void sel_chunk(int ng, int chunk, int chunks, int* c0, int* c1) {
   const int per = ((ng + chunks - 1) / chunks + 15) / 16 * 16;
   *c0 = min(ng, chunk * per);
   *c1 = min(ng, *c0 + per);
 }
 
-// 512 threads (2 blocks/SM on sm_120 -> 140 blocks/wave, fitting 200k x 4 rows in 1 wave) with warp-parallel head_mass.
+// Chunk c in [0, chunks) owning linear candidate index idx (0 <= idx < s_off[chunks]): s_off[c] <= idx < s_off[c + 1].
+__device__ __forceinline__ int find_cand_chunk(const int* s_off, int chunks, int idx) {
+  int lo = 0, hi = chunks;
+  while (lo + 1 < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (s_off[mid] <= idx) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// 512 threads (2 blocks/SM) with warp-parallel head_mass, templated over per-thread register capacity PER in
+// {4, 8, 16, 32} (chosen statically from graph-invariant lse_stride / chunks so PER <= 16 keeps zero spills) and
+// Direct (true when chunks == 1: writes directly to sel and sel_n, skipping k_strata_select).
+template <int PER, bool Direct>
 __global__ void __launch_bounds__(kSelPartThreads, 2)
     k_strata_select_part(const float* part, int nh, int nkv, int G, int hd, int slots, int used_cap, const __half* lse,
-                         int lse_stride, uint32_t* cand_key, int* cand, int* cand_n, int sel_stride,
+                         int lse_stride, uint32_t* out_key, int* out_idx, int* out_n, int sel_stride,
                          const DevParams* P, StrataSel how, RelStrata rel = {}) {
   pdl_trigger();
+  static_assert(PER == 4 || PER == 8 || PER == 16 || PER == 32);
+  constexpr int VEC = PER == 4 ? 4 : 8;
   __shared__ float s_c[16];
-  const int r = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z, chunks = gridDim.z, tid = threadIdx.x;
+  __shared__ SelBlockShared<kSelPartThreads> sm;
+  const int r = blockIdx.x, kvh = blockIdx.y;
+  const int chunk = Direct ? 0 : int(blockIdx.z), chunks = Direct ? 1 : int(gridDim.z), tid = threadIdx.x;
   const int total = P->position + r + 1, ng = (total + 1) / 2, k = how.groups(total);
-  const size_t rc = (size_t(r) * nkv + kvh) * chunks + chunk;
-  if (k == 0 || k >= ng) return;  // none, or every pair: strata_select decides alone
-  int c0, c1;
-  sel_chunk(ng, chunk, chunks, &c0, &c1);
+  const size_t rc = Direct ? (size_t(r) * nkv + kvh) : ((size_t(r) * nkv + kvh) * chunks + chunk);
+  int* out = out_idx + rc * sel_stride;
+  if (k == 0) {
+    if constexpr (Direct) {
+      if (tid == 0) out_n[rc] = 0;
+    }
+    return;
+  }
+  if (k >= ng) {
+    if constexpr (Direct) {
+      for (int i = tid; i < ng; i += kSelPartThreads) out[i] = i;
+      if (tid == 0) out_n[rc] = ng;
+    }
+    return;
+  }
+  int c0 = 0, c1 = ng;
+  if constexpr (!Direct) sel_chunk(ng, chunk, chunks, &c0, &c1);
+  const int n = c1 - c0;
+  if (n <= 0) {  // a chunk past the row's pairs (chunks are whole 16s)
+    if (tid == 0) out_n[rc] = 0;
+    return;
+  }
   const int used = attn_split_used(total, used_cap);
   const int warp = tid >> 5, lane = tid & 31;
   if (warp < G) {  // 1 warp per query head (kSelPartThreads / 32 = 16 >= G)
@@ -1593,54 +1519,63 @@ __global__ void __launch_bounds__(kSelPartThreads, 2)
     }
   }
   __syncthreads();
-  // The thread's run of the chunk's pairs (a multiple of 8, in thread order), their keys in registers: the log-sum-exps
-  // read once, 8 a load (the rows' strides and the chunks are multiples of 8 and 16; a load past ng stays in the row).
-  const int n = c1 - c0, run = ((n + kSelPartThreads - 1) / kSelPartThreads + 7) / 8 * 8;
-  if (n <= 0) {  // a chunk past the row's pairs (chunks are whole 16s)
-    if (tid == 0) cand_n[rc] = 0;
-    return;
-  }
+  // The thread's run of the chunk's pairs (a multiple of VEC, in thread order), held in a single PER-register array
+  // reused in place from float32 max-score to sortable uint32 radix key.  lse_stride is a multiple of 8 halves (16 B),
+  // c0 of 16 halves (32 B), and i0 of VEC halves (8 B for uint2 / 16 B for uint4), so vector loads are always aligned
+  // and in-bounds within the row.
+  const int run = ((n + kSelPartThreads - 1) / kSelPartThreads + VEC - 1) / VEC * VEC;
   const int i0 = min(n, tid * run), nk = min(n, i0 + run) - i0;
   const int recent_from = ng - how.recent_pairs(total);  // these first, whatever their scores
-  float s[kSelPartPer];
+  uint32_t key[PER];
 #pragma unroll
-  for (int j = 0; j < kSelPartPer; ++j) s[j] = -INFINITY;
+  for (int j = 0; j < PER; ++j) key[j] = __float_as_uint(-INFINITY);
 #pragma unroll
-  for (int g = 0; g < 8; ++g) {  // every load in flight at once (G is at most 8)
+  for (int g = 0; g < 16; ++g) {  // every load in flight at once (G is at most 16)
     if (g >= G) break;
     const __half* lg = lse + (size_t(r) * nh + kvh * G + g) * lse_stride + c0 + i0;
     const float c = s_c[g];
 #pragma unroll
-    for (int j8 = 0; j8 < kSelPartPer; j8 += 8) {
-      if (j8 >= nk) break;
-      const uint4 x = __ldg(reinterpret_cast<const uint4*>(lg + j8));
-      const uint32_t w[4] = {x.x, x.y, x.z, x.w};
+    for (int jv = 0; jv < PER; jv += VEC) {
+      if (jv >= nk) break;
+      if constexpr (VEC == 4) {
+        const uint2 x = __ldg(reinterpret_cast<const uint2*>(lg + jv));
+        const uint32_t w[2] = {x.x, x.y};
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const __half2 h2 = *reinterpret_cast<const __half2*>(&w[e >> 1]);
-        const float v = (e & 1) ? __high2float(h2) : __low2float(h2);
-        s[j8 + e] = fmaxf(s[j8 + e], v - c);
+        for (int e = 0; e < 4; ++e) {
+          const __half2 h2 = *reinterpret_cast<const __half2*>(&w[e >> 1]);
+          const float v = (e & 1) ? __high2float(h2) : __low2float(h2);
+          key[jv + e] = __float_as_uint(fmaxf(__uint_as_float(key[jv + e]), v - c));
+        }
+      } else {
+        const uint4 x = __ldg(reinterpret_cast<const uint4*>(lg + jv));
+        const uint32_t w[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const __half2 h2 = *reinterpret_cast<const __half2*>(&w[e >> 1]);
+          const float v = (e & 1) ? __high2float(h2) : __low2float(h2);
+          key[jv + e] = __float_as_uint(fmaxf(__uint_as_float(key[jv + e]), v - c));
+        }
       }
     }
   }
-  uint32_t key[kSelPartPer];
 #pragma unroll
-  for (int j = 0; j < kSelPartPer; ++j) key[j] = c0 + i0 + j >= recent_from ? 0xffffffffu : float_order_u32(s[j]);
+  for (int j = 0; j < PER; ++j)
+    key[j] = c0 + i0 + j >= recent_from ? 0xffffffffu : float_order_u32(__uint_as_float(key[j]));
   const int want = min(k, n);
-  int* out = cand + rc * sel_stride;
-  uint32_t* out_key = cand_key + rc * sel_stride;
-  block_top_regs<kSelPartThreads>(want, key, nk, [&](int at, int j, uint32_t kk) {
+  uint32_t* out_k = Direct ? nullptr : (out_key + rc * sel_stride);
+  block_top_regs<kSelPartThreads, PER>(want, key, nk, sm, [&](int at, int j, uint32_t kk) {
     out[at] = c0 + i0 + j;
-    out_key[at] = kk;
+    if constexpr (!Direct) out_k[at] = kk;
   });
-  if (tid == 0) cand_n[rc] = want;
+  if (tid == 0) out_n[rc] = want;
 }
 
 __global__ void __launch_bounds__(kSelThreads)
-    k_strata_select(int nkv, const uint32_t* cand_key, const int* cand, const int* cand_n, int chunks, int* gathered,
-                    uint32_t* gathered_key, int* sel, int sel_stride, int* sel_n, const DevParams* P, StrataSel how) {
+    k_strata_select(int nkv, const uint32_t* cand_key, const int* cand, const int* cand_n, int chunks, int* sel,
+                    int sel_stride, int* sel_n, const DevParams* P, StrataSel how) {
   pdl_trigger();
   __shared__ int s_off[kStrataSelChunks + 1];
+  __shared__ SelBlockShared<kSelThreads> sm;
   const int r = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x;
   const int total = P->position + r + 1, ng = (total + 1) / 2, k = how.groups(total);
   int* out = sel + (size_t(r) * nkv + kvh) * sel_stride;
@@ -1653,22 +1588,64 @@ __global__ void __launch_bounds__(kSelThreads)
     if (tid == 0) sel_n[size_t(r) * nkv + kvh] = ng;
     return;
   }
-  // the chunks' candidates, in chunk order (so in position order), into one list
+  // Prefix sums of per-chunk candidate counts (chunks <= kStrataSelChunks = 128); chunk order is ascending pair order.
   const size_t rc0 = (size_t(r) * nkv + kvh) * chunks;
-  if (tid == 0) {
+  if (chunks <= 32) {
+    if (tid < 32) {
+      int v = tid < chunks ? cand_n[rc0 + tid] : 0;
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, v, o);
+        if (tid >= o) v += y;
+      }
+      if (tid == 0) s_off[0] = 0;
+      if (tid < chunks) s_off[tid + 1] = v;
+    }
+  } else if (tid == 0) {
     s_off[0] = 0;
     for (int c = 0; c < chunks; ++c) s_off[c + 1] = s_off[c] + cand_n[rc0 + c];
   }
   __syncthreads();
-  int* list = gathered + rc0 * sel_stride;
-  uint32_t* lk = gathered_key + rc0 * sel_stride;
-  for (int c = 0; c < chunks; ++c)
-    for (int i = tid; i < s_off[c + 1] - s_off[c]; i += kSelThreads) {
-      list[s_off[c] + i] = cand[(rc0 + c) * sel_stride + i];
-      lk[s_off[c] + i] = cand_key[(rc0 + c) * sel_stride + i];
+  const int total_c = s_off[chunks];
+  if (total_c <= kSelRegPer * kSelThreads) {
+    // Register-cached fast path (<= 8192 total candidates): read cand/cand_key once with O(1)-amortized chunk walk.
+    const int per = (total_c + kSelThreads - 1) / kSelThreads;
+    const int i0 = min(total_c, tid * per), nk = min(total_c, i0 + per) - i0;
+    uint32_t keys[kSelRegPer];
+    int vals[kSelRegPer];
+#pragma unroll
+    for (int j = 0; j < kSelRegPer; ++j) {
+      keys[j] = 0u;
+      vals[j] = 0;
     }
-  __syncthreads();
-  block_top(s_off[chunks], k, [&](int i) { return lk[i]; }, [&](int at, int i) { out[at] = list[i]; });
+    if (nk > 0) {
+      int c = find_cand_chunk(s_off, chunks, i0);
+      int local = i0 - s_off[c];
+      int c_end = s_off[c + 1] - s_off[c];
+#pragma unroll
+      for (int j = 0; j < kSelRegPer; ++j) {
+        if (j >= nk) break;
+        while (local >= c_end) {
+          ++c;
+          local = 0;
+          c_end = s_off[c + 1] - s_off[c];
+        }
+        const size_t pos = (rc0 + c) * sel_stride + local;
+        keys[j] = cand_key[pos];
+        vals[j] = cand[pos];
+        ++local;
+      }
+    }
+    block_top_regs<kSelThreads, kSelRegPer>(k, keys, nk, sm, [&](int at, int j, uint32_t) { out[at] = vals[j]; });
+    if (tid == 0) sel_n[size_t(r) * nkv + kvh] = k;
+    return;
+  }
+  auto cand_pos = [&](int idx) -> size_t {
+    const int c = find_cand_chunk(s_off, chunks, idx);
+    return (rc0 + c) * sel_stride + (idx - s_off[c]);
+  };
+  block_top(total_c, k, sm, [&](int i) { return cand_key[cand_pos(i)]; },
+            [&](int at, int i) { out[at] = cand[cand_pos(i)]; });
   if (tid == 0) sel_n[size_t(r) * nkv + kvh] = k;
 }
 
@@ -1709,9 +1686,9 @@ __global__ void __launch_bounds__(256) k_strata_claim(KvRef kv, int nkv, const i
     if (tag[sl] != q) atomicMin(&claim[sl], hot_claim_key(q));
   }
 }
-template <int HD>
-__global__ void __launch_bounds__(256) k_strata_fill(KvRef kv, int nkv, const int* __restrict__ sel, int sel_stride,
-                                                     const int* __restrict__ sel_n, const DevParams* P) {
+__global__ void __launch_bounds__(256) k_strata_fill(KvRef kv, int nkv, int hd, const int* __restrict__ sel,
+                                                     int sel_stride, const int* __restrict__ sel_n,
+                                                     const DevParams* P) {
   pdl_trigger();
   const int r = blockIdx.x, kvh = blockIdx.y, n = sel_n[size_t(r) * nkv + kvh];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1719,17 +1696,18 @@ __global__ void __launch_bounds__(256) k_strata_fill(KvRef kv, int nkv, const in
   const int* list = sel + (size_t(r) * nkv + kvh) * sel_stride;
   int32_t* tag = kv.hot_tag + (size_t(kvh) << kv.hot_bits);
   int32_t* claim = kv.hot_claim + (size_t(kvh) << kv.hot_bits);
+  const int hd2 = hd >> 1, hd8 = hd >> 3, hd8_sh = __ffs(hd8) - 1, hd8_mask = hd8 - 1;
   for (int i = i0 + warp; i < i1; i += 8) {
     const int q = list[i];
     if (!hot_pair(kv, q, P->position)) continue;
     const int sl = kv.hot_slot(q);
     if (tag[sl] == q || claim[sl] != hot_claim_key(q)) continue;
-    uint8_t* dst = kv.hot + ((size_t(kvh) << kv.hot_bits) + sl) * 4 * HD;  // [K, V][2 positions][HD]
-    for (int x = lane; x < HD / 2; x += 32) {  // 4 HD bytes, 8 a lane
-      const int part = x / (HD / 8), c = x % (HD / 8);  // part: K of 2q, K of 2q + 1, V of 2q, V of 2q + 1
+    uint8_t* dst = kv.hot + ((size_t(kvh) << kv.hot_bits) + sl) * 4 * size_t(hd);  // [K, V][2 positions][hd]
+    for (int x = lane; x < hd2; x += 32) {  // 4 hd bytes, 8 a lane
+      const int part = x >> hd8_sh, c = x & hd8_mask;  // part: K of 2q, K of 2q + 1, V of 2q, V of 2q + 1
       const uint8_t* src = static_cast<const uint8_t*>(part < 2 ? kv.k : kv.v) +
-                           (size_t(2 * q + (part & 1)) * nkv + kvh) * HD + 8 * c;
-      *reinterpret_cast<uint2*>(dst + part * HD + 8 * c) = *reinterpret_cast<const uint2*>(src);
+                           (size_t(2 * q + (part & 1)) * nkv + kvh) * size_t(hd) + 8 * c;
+      *reinterpret_cast<uint2*>(dst + part * hd + 8 * c) = *reinterpret_cast<const uint2*>(src);
     }
     if (kv.hot_scale && lane < 4) {  // the pair's scales with its bytes
       const int pos = 2 * q + (lane & 1);
@@ -1858,9 +1836,8 @@ void CUDART_CB strata_page_gather_host(void* ud) {
   }
 }
 
-template <int HD, int Elem>
 __global__ void __launch_bounds__(256)
-    k_strata_page_install(KvRef kv, int nkv, const PageGatherReq* __restrict__ req_dev,
+    k_strata_page_install(KvRef kv, int nkv, int hd, const PageGatherReq* __restrict__ req_dev,
                           const int32_t* __restrict__ miss_count, const uint8_t* __restrict__ bounce_kv,
                           const float* __restrict__ bounce_scale) {
   pdl_trigger();
@@ -1874,8 +1851,9 @@ __global__ void __launch_bounds__(256)
   const int warp = int(tid >> 5);
   const int total_warps = int(stride >> 5);
   const int lane = int(threadIdx.x) & 31;
-  constexpr size_t pair_bytes = 4 * size_t(HD) * size_t(Elem);
-  constexpr size_t pair_u32 = pair_bytes / 4;
+  const bool fp8 = kv.fp8();
+  const size_t pair_u32 = size_t(hd) * size_t(fp8 ? 1 : 2);
+  const size_t pair_bytes = 4 * pair_u32;
   for (int m = warp; m < n; m += total_warps) {
     const PageGatherReq req = req_dev[m];
     if (req.hot_slot < 0) continue;
@@ -1883,9 +1861,7 @@ __global__ void __launch_bounds__(256)
     uint32_t* dst = reinterpret_cast<uint32_t*>(kv.hot + hidx * pair_bytes);
     const uint32_t* src = reinterpret_cast<const uint32_t*>(bounce_kv + size_t(m) * pair_bytes);
     for (size_t x = lane; x < pair_u32; x += 32) dst[x] = src[x];
-    if constexpr (Elem == 1) {
-      if (kv.hot_scale && lane < 4) kv.hot_scale[(hidx << 2) + lane] = bounce_scale[size_t(m) * 4 + lane];
-    }
+    if (fp8 && kv.hot_scale && lane < 4) kv.hot_scale[(hidx << 2) + lane] = bounce_scale[size_t(m) * 4 + lane];
     __syncwarp();
     if (lane == 0) kv.hot_tag[hidx] = req.q;
   }
@@ -1906,7 +1882,139 @@ struct StrataRefine {
   int from = INT_MAX;
 };
 
-template <int HD, int G, int BITS, bool FP8, bool Compact = false>
+// Low-bit K/V load and decode helpers for k_strata_delta: grid-uniform kv.bits / compact dispatch keeps compile-time
+// StrataLayout math and exact bit-for-bit shuffles without duplicating k_strata_delta per (BITS, Compact).
+template <int HD, int BITS, bool Compact>
+__device__ __forceinline__ void delta_load_kv_words_impl(const uint32_t* kq, const uint32_t* vq, size_t at16, int p16,
+                                                         int lane, uint32_t& kword, uint32_t& vword) {
+  constexpr StrataLayout SL(HD, BITS);
+  constexpr int KW_POS = Compact ? 24 : SL.kwords();
+  constexpr int VW_POS = Compact ? 24 : SL.vwords();
+  constexpr bool COMB_KV = (KW_POS + VW_POS <= 32);
+  if constexpr (COMB_KV) {
+    (void)vword;
+    if (lane < KW_POS) kword = __ldg(kq + at16 + SL.k_index(p16, lane));
+    else if (lane < KW_POS + VW_POS) kword = __ldg(vq + at16 + SL.v_index(p16, lane - KW_POS));
+  } else {
+    if (lane < KW_POS) kword = __ldg(kq + at16 + SL.k_index(p16, lane));
+    if (lane < VW_POS) vword = __ldg(vq + at16 + SL.v_index(p16, lane));
+  }
+}
+
+template <int HD>
+__device__ __forceinline__ void delta_load_kv_words(int bits, bool compact, const uint32_t* kq, const uint32_t* vq,
+                                                    size_t at16, int p16, int lane, uint32_t& kword, uint32_t& vword) {
+  (void)compact;
+  switch (bits) {
+    case 2: delta_load_kv_words_impl<HD, 2, false>(kq, vq, at16, p16, lane, kword, vword); break;
+    case 3:
+      if constexpr (HD == 256) {
+        if (compact) {
+          delta_load_kv_words_impl<HD, 3, true>(kq, vq, at16, p16, lane, kword, vword);
+          break;
+        }
+      }
+      delta_load_kv_words_impl<HD, 3, false>(kq, vq, at16, p16, lane, kword, vword);
+      break;
+    default: delta_load_kv_words_impl<HD, 4, false>(kq, vq, at16, p16, lane, kword, vword); break;
+  }
+}
+
+template <int HD, int BITS, bool Compact>
+__device__ __forceinline__ void delta_decode_k_impl(uint32_t kword, float kstep, float kbase, int lane,
+                                                    float (&kv_tmp)[HD / 32]) {
+  constexpr int DPL = HD / 32;
+  constexpr StrataLayout SL(HD, BITS);
+  constexpr uint32_t FULL = 0xffffffffu;
+#pragma unroll
+  for (int e = 0; e < DPL; ++e) {
+    const int d = lane * DPL + e;
+    int kw_i = 0, ks = 0;
+    SL.k_at((d >> 1) & 3, d >> 3, &kw_i, &ks);
+    const uint32_t w = __shfl_sync(FULL, kword, Compact && d >= 240 ? 0 : kw_i);
+    uint32_t code = (w >> ((d & 1) * 16 + ks * BITS)) & ((1u << BITS) - 1u);
+    if constexpr (Compact) {
+      const int grp = (d >> 1) & 3;
+      const int first = d >= 240 ? (6 * grp + 3 * ((d >> 3) - 30)) : 0;
+      const int sh = 15 + 16 * (d & 1);
+      const uint32_t w0 = __shfl_sync(FULL, kword, first);
+      const uint32_t w1 = __shfl_sync(FULL, kword, first + 1);
+      const uint32_t w2 = __shfl_sync(FULL, kword, first + 2);
+      if (d >= 240) code = ((w0 >> sh) & 1u) | (((w1 >> sh) & 1u) << 1) | (((w2 >> sh) & 1u) << 2);
+    }
+    kv_tmp[e] = __fmaf_rn(float(code), kstep, kbase);
+  }
+}
+
+template <int HD>
+__device__ __forceinline__ void delta_decode_k(int bits, bool compact, uint32_t kword, float kstep, float kbase,
+                                               int lane, float (&kv_tmp)[HD / 32]) {
+  (void)compact;
+  switch (bits) {
+    case 2: delta_decode_k_impl<HD, 2, false>(kword, kstep, kbase, lane, kv_tmp); break;
+    case 3:
+      if constexpr (HD == 256) {
+        if (compact) {
+          delta_decode_k_impl<HD, 3, true>(kword, kstep, kbase, lane, kv_tmp);
+          break;
+        }
+      }
+      delta_decode_k_impl<HD, 3, false>(kword, kstep, kbase, lane, kv_tmp);
+      break;
+    default: delta_decode_k_impl<HD, 4, false>(kword, kstep, kbase, lane, kv_tmp); break;
+  }
+}
+
+template <int HD, int BITS, bool Compact>
+__device__ __forceinline__ void delta_decode_v_impl(uint32_t kword, uint32_t vword, float vstep, float vbase, int lane,
+                                                    float (&kv_tmp)[HD / 32]) {
+  constexpr int DPL = HD / 32;
+  constexpr StrataLayout SL(HD, BITS);
+  constexpr int KW_POS = Compact ? 24 : SL.kwords();
+  constexpr int VW_POS = Compact ? 24 : SL.vwords();
+  constexpr bool COMB_KV = (KW_POS + VW_POS <= 32);
+  constexpr uint32_t FULL = 0xffffffffu;
+  const uint32_t vsrc_w = COMB_KV ? kword : vword;
+  constexpr int V_OFF = COMB_KV ? KW_POS : 0;
+#pragma unroll
+  for (int e = 0; e < DPL; ++e) {
+    const int d = lane * DPL + e;
+    int vw_i = 0, vs_s = 0;
+    SL.v_at(d & 7, d >> 4, &vw_i, &vs_s);
+    const uint32_t w = __shfl_sync(FULL, vsrc_w, V_OFF + (Compact && d >= 240 ? 0 : vw_i));
+    uint32_t code = (w >> (((d >> 3) & 1) * 16 + vs_s * BITS)) & ((1u << BITS) - 1u);
+    if constexpr (Compact) {
+      const int first = 3 * (d & 7);
+      const int sh = 15 + 16 * ((d >> 3) & 1);
+      const uint32_t w0 = __shfl_sync(FULL, vsrc_w, first);
+      const uint32_t w1 = __shfl_sync(FULL, vsrc_w, first + 1);
+      const uint32_t w2 = __shfl_sync(FULL, vsrc_w, first + 2);
+      if (d >= 240) code = ((w0 >> sh) & 1u) | (((w1 >> sh) & 1u) << 1) | (((w2 >> sh) & 1u) << 2);
+    }
+    kv_tmp[e] = __fmaf_rn(float(code), vstep, vbase);
+  }
+}
+
+template <int HD>
+__device__ __forceinline__ void delta_decode_v(int bits, bool compact, uint32_t kword, uint32_t vword, float vstep,
+                                               float vbase, int lane, float (&kv_tmp)[HD / 32]) {
+  (void)compact;
+  switch (bits) {
+    case 2: delta_decode_v_impl<HD, 2, false>(kword, vword, vstep, vbase, lane, kv_tmp); break;
+    case 3:
+      if constexpr (HD == 256) {
+        if (compact) {
+          delta_decode_v_impl<HD, 3, true>(kword, vword, vstep, vbase, lane, kv_tmp);
+          break;
+        }
+      }
+      delta_decode_v_impl<HD, 3, false>(kword, vword, vstep, vbase, lane, kv_tmp);
+      break;
+    default: delta_decode_v_impl<HD, 4, false>(kword, vword, vstep, vbase, lane, kv_tmp); break;
+  }
+}
+
+template <int HD, int G, bool FP8>
 __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
     k_strata_delta(const float* __restrict__ q, const float* __restrict__ qr, KvRef kv, int nh, int nkv, float scale,
                    const DevParams* P, const DevParams* P_hot,
@@ -1915,11 +2023,8 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
                    PageBounce pb = {}, StrataRefine rf = {}) {
   pdl_trigger();
   constexpr int DPL = HD / 32, NW = kDeltaWarps;
-  constexpr StrataLayout SL(HD, BITS);
-  constexpr int KW_POS = Compact ? 24 : SL.kwords();
-  constexpr int VW_POS = Compact ? 24 : SL.vwords();
-  constexpr bool COMB_KV = (KW_POS + VW_POS <= 32);
   constexpr uint32_t FULL = 0xffffffffu;
+  const bool compact = kv.compact(HD);
   // Transposed [G][DPL][33] eliminates 8-way bank conflicts; unioning Q/Qr with F/C halves SMEM (12.7 KB for HD=256, G=6).
   __shared__ union {
     struct {
@@ -2060,13 +2165,7 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
     const size_t at16 = strata_words_at(j, kvh, nkv, kv.words);
     const int p16 = j & 15;
     uint32_t kword = 0u, vword = 0u;
-    if constexpr (COMB_KV) {
-      if (lane < KW_POS) kword = __ldg(kq + at16 + SL.k_index(p16, lane));
-      else if (lane < KW_POS + VW_POS) kword = __ldg(vq + at16 + SL.v_index(p16, lane - KW_POS));
-    } else {
-      if (lane < KW_POS) kword = __ldg(kq + at16 + SL.k_index(p16, lane));
-      if (lane < VW_POS) vword = __ldg(vq + at16 + SL.v_index(p16, lane));
-    }
+    delta_load_kv_words<HD>(kv.bits, compact, kq, vq, at16, p16, lane, kword, vword);
     const __half2 kqs_h = __ldg(kqs + size_t(j) * nkv + kvh);
     const __half2 vqs_h = __ldg(vqs + size_t(j) * nkv + kvh);
 
@@ -2139,24 +2238,7 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
     {
       const float2 ksl = __half22float2(kqs_h);
       const float kbase = __fmaf_rn(0.5f, ksl.y, ksl.x);
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) {
-        const int d = lane * DPL + e;
-        int kw_i = 0, ks = 0;
-        SL.k_at((d >> 1) & 3, d >> 3, &kw_i, &ks);
-        const uint32_t w = __shfl_sync(FULL, kword, Compact && d >= 240 ? 0 : kw_i);
-        uint32_t code = (w >> ((d & 1) * 16 + ks * BITS)) & ((1u << BITS) - 1u);
-        if constexpr (Compact) {
-          const int grp = (d >> 1) & 3;
-          const int first = d >= 240 ? (6 * grp + 3 * ((d >> 3) - 30)) : 0;
-          const int sh = 15 + 16 * (d & 1);
-          const uint32_t w0 = __shfl_sync(FULL, kword, first);
-          const uint32_t w1 = __shfl_sync(FULL, kword, first + 1);
-          const uint32_t w2 = __shfl_sync(FULL, kword, first + 2);
-          if (d >= 240) code = ((w0 >> sh) & 1u) | (((w1 >> sh) & 1u) << 1) | (((w2 >> sh) & 1u) << 2);
-        }
-        kv_tmp[e] = __fmaf_rn(float(code), ksl.y, kbase);
-      }
+      delta_decode_k<HD>(kv.bits, compact, kword, ksl.y, kbase, lane, kv_tmp);
     }
     float pc[G];
 #pragma unroll
@@ -2173,25 +2255,7 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, 12 / kDeltaWarps)
     {
       const float2 vsl = __half22float2(vqs_h);
       const float vbase = __fmaf_rn(0.5f, vsl.y, vsl.x);
-      const uint32_t vsrc_w = COMB_KV ? kword : vword;
-      constexpr int V_OFF = COMB_KV ? KW_POS : 0;
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) {
-        const int d = lane * DPL + e;
-        int vw_i = 0, vs_s = 0;
-        SL.v_at(d & 7, d >> 4, &vw_i, &vs_s);
-        const uint32_t w = __shfl_sync(FULL, vsrc_w, V_OFF + (Compact && d >= 240 ? 0 : vw_i));
-        uint32_t code = (w >> (((d >> 3) & 1) * 16 + vs_s * BITS)) & ((1u << BITS) - 1u);
-        if constexpr (Compact) {
-          const int first = 3 * (d & 7);
-          const int sh = 15 + 16 * ((d >> 3) & 1);
-          const uint32_t w0 = __shfl_sync(FULL, vsrc_w, first);
-          const uint32_t w1 = __shfl_sync(FULL, vsrc_w, first + 1);
-          const uint32_t w2 = __shfl_sync(FULL, vsrc_w, first + 2);
-          if (d >= 240) code = ((w0 >> sh) & 1u) | (((w1 >> sh) & 1u) << 1) | (((w2 >> sh) & 1u) << 2);
-        }
-        kv_tmp[e] = __fmaf_rn(float(code), vsl.y, vbase);
-      }
+      delta_decode_v<HD>(kv.bits, compact, kword, vword, vsl.y, vbase, lane, kv_tmp);
     }
 #pragma unroll
     for (int g = 0; g < G; ++g) {
@@ -2293,9 +2357,9 @@ __global__ void __launch_bounds__(HD)
   put(out, size_t(r) * ld_out + h * HD + d, size_t(r) * nh * HD + h * HD + d, o);
 }
 
-// k_strata_scan_mma_cta's shared-memory carveout, set once for each of its configurations.  A function of its own:
-// MSVC (the host compiler under nvcc on Windows) takes a lambda's local constant for a member of the lambda that names
-// it, never a constant there (C3493, C2664), so the static's initializer cannot sit inside launch_strata's lambda.
+// Shared-memory carveouts set once per configuration. Standalone function templates: MSVC (the host compiler under
+// nvcc on Windows) takes a lambda's local constant for a member of the lambda that names it, never a constant there
+// (C3493, C2664), so static initializers cannot sit inside a host lambda.
 template <int HD, int BITS, int W, bool Compact>
 void prefer_shared_scan_mma_cta() {
   static const bool set = [] {
@@ -2306,12 +2370,221 @@ void prefer_shared_scan_mma_cta() {
   (void)set;
 }
 
-template <int HD, int G, int BITS, bool Compact = false>
-void launch_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int rows, float scale,
-                   const DevParams* P, const float* gate, int ld_gate, Out o, int ld_out, float* partial, int slots,
-                   cudaStream_t st, bool cores, int from, cudaEvent_t second_ready, const DevParams* P_hot,
-                   RelStrata rel, const StrataChunks* chunks, bool cta2) {
-  k_strata_rotate_q<HD><<<dim3(rows, nh), HD, 0, st>>>(q, sc.qr);
+template <int HD, int G, bool FP8>
+void prefer_shared_delta() {
+  static const bool set = [] {
+    cudaFuncSetAttribute(k_strata_delta<HD, G, FP8>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                         cudaSharedmemCarveoutMaxShared);
+    return true;
+  }();
+  (void)set;
+}
+
+void launch_strata_rotate_q(int hd, const float* q, float* qr, int rows, int nh, cudaStream_t st) {
+  switch (hd) {
+    case 32: k_strata_rotate_q<32><<<dim3(rows, nh), 32, 0, st>>>(q, qr); return;
+    case 64: k_strata_rotate_q<64><<<dim3(rows, nh), 64, 0, st>>>(q, qr); return;
+    case 128: k_strata_rotate_q<128><<<dim3(rows, nh), 128, 0, st>>>(q, qr); return;
+    case 256: k_strata_rotate_q<256><<<dim3(rows, nh), 256, 0, st>>>(q, qr); return;
+  }
+}
+
+// G-independent scan launch (instantiated only per unique (HD, BITS, Compact), decoupled from the 17 (HD, G) pairs).
+template <int HD, int BITS, bool Compact = false>
+void launch_strata_scan_range_impl(const float* q, const KvRef& kv, const StrataScratch& sc, int nh, int nkv, int G,
+                                   int rows, float scale, const DevParams* P, float* partial, int slots,
+                                   cudaStream_t st, bool cores, RelStrata rel, bool cta2, int first_split, int count,
+                                   int total_splits) {
+  if (cores) {
+    k_strata_scan<HD, BITS, Compact><<<dim3(rows, nkv, count), 128, 0, st>>>(
+        q, kv, nh, nkv, scale, P, partial, slots, sc.lse, sc.lse_stride, rel, first_split, total_splits);
+    return;
+  }
+  const int total_warps = (rows * G + 7) / 8;
+  // The CTA-packed scan stages each tile once for its warps' columns (rows x query heads, 8 a warp): the same
+  // per-column arithmetic, key order and partials as a warp each.  2 bits: the head dims the models have (128,
+  // 256), the other shapes a warp each.
+  if constexpr (BITS >= 3 || HD == 128 || HD == 256) {
+    if (rows >= 2 && total_warps >= 2 && (BITS >= 3 || cta2)) {
+      auto run_packed = [&](auto w_tag) {
+        constexpr int W = decltype(w_tag)::value;
+        prefer_shared_scan_mma_cta<HD, BITS, W, Compact>();
+        const int bx = (total_warps + W - 1) / W;
+        k_strata_scan_mma_cta<HD, BITS, W, Compact><<<dim3(bx, nkv, count), 32 * W, 0, st>>>(
+            sc.qr, kv, nh, nkv, rows, scale, P, partial, sc.lse, sc.lse_stride, first_split, total_splits, rel);
+      };
+      if (total_warps == 2) run_packed(std::integral_constant<int, 2>{});
+      else if (total_warps == 3 || total_warps % 3 == 0) run_packed(std::integral_constant<int, 3>{});
+      else run_packed(std::integral_constant<int, 4>{});
+      return;
+    }
+  }
+  k_strata_scan_mma<HD, BITS, Compact><<<dim3(total_warps, nkv, count), 32, 0, st>>>(
+      sc.qr, kv, nh, nkv, rows, scale, P, partial, sc.lse, sc.lse_stride, first_split, total_splits, rel);
+}
+
+template <int HD>
+void launch_strata_scan_hd(const float* q, const KvRef& kv, const StrataScratch& sc, int nh, int nkv, int G, int rows,
+                           float scale, const DevParams* P, float* partial, int slots, cudaStream_t st, bool cores,
+                           RelStrata rel, bool cta2, int first_split, int count, int total_splits) {
+  switch (kv.bits) {
+    case 2:
+      launch_strata_scan_range_impl<HD, 2>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
+                                           first_split, count, total_splits);
+      return;
+    case 3:
+      if constexpr (HD == 256) {
+        if (kv.words == 24) {
+          launch_strata_scan_range_impl<HD, 3, true>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores,
+                                                     rel, cta2, first_split, count, total_splits);
+          return;
+        }
+      }
+      launch_strata_scan_range_impl<HD, 3>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
+                                           first_split, count, total_splits);
+      return;
+    case 4:
+      launch_strata_scan_range_impl<HD, 4>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
+                                           first_split, count, total_splits);
+      return;
+  }
+}
+
+void launch_strata_scan_range(int hd, const float* q, const KvRef& kv, const StrataScratch& sc, int nh, int nkv, int G,
+                              int rows, float scale, const DevParams* P, float* partial, int slots, cudaStream_t st,
+                              bool cores, RelStrata rel, bool cta2, int first_split, int count, int total_splits) {
+  switch (hd) {
+    case 32:
+      launch_strata_scan_hd<32>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
+                                first_split, count, total_splits);
+      return;
+    case 64:
+      launch_strata_scan_hd<64>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
+                                first_split, count, total_splits);
+      return;
+    case 128:
+      launch_strata_scan_hd<128>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
+                                 first_split, count, total_splits);
+      return;
+    case 256:
+      launch_strata_scan_hd<256>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
+                                 first_split, count, total_splits);
+      return;
+  }
+}
+
+template <int HD, int G>
+void launch_strata_delta_pair(const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int rows,
+                              float scale, const DevParams* P, const DevParams* P_hot, const float* partial, int slots,
+                              int splits, cudaStream_t st, RelStrata rel, PageBounce pb, StrataRefine rf) {
+  const dim3 dg(rows, nkv, kStrataSlices);
+  if (kv.fp8()) {
+    prefer_shared_delta<HD, G, true>();
+    k_strata_delta<HD, G, true><<<dg, 32 * kDeltaWarps, 0, st>>>(
+        q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta, rel,
+        pb, rf);
+  } else {
+    prefer_shared_delta<HD, G, false>();
+    k_strata_delta<HD, G, false><<<dg, 32 * kDeltaWarps, 0, st>>>(
+        q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta, rel,
+        pb, rf);
+  }
+}
+
+void launch_strata_delta(int hd, int g, const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int rows,
+                         float scale, const DevParams* P, const DevParams* P_hot, const float* partial, int slots,
+                         int splits, cudaStream_t st, RelStrata rel, PageBounce pb, StrataRefine rf) {
+#define FLYX_STRATA_DELTA(HD_, G_)                                                                                \
+  if (hd == HD_ && g == G_) {                                                                                     \
+    launch_strata_delta_pair<HD_, G_>(q, kv, sc, nh, nkv, rows, scale, P, P_hot, partial, slots, splits, st, rel, \
+                                      pb, rf);                                                                    \
+    return;                                                                                                       \
+  }
+  FLYX_STRATA_DELTA(32, 1) FLYX_STRATA_DELTA(32, 2) FLYX_STRATA_DELTA(32, 3) FLYX_STRATA_DELTA(32, 4)
+  FLYX_STRATA_DELTA(64, 1) FLYX_STRATA_DELTA(64, 2) FLYX_STRATA_DELTA(64, 3) FLYX_STRATA_DELTA(64, 4)
+  FLYX_STRATA_DELTA(128, 1) FLYX_STRATA_DELTA(128, 2) FLYX_STRATA_DELTA(128, 3) FLYX_STRATA_DELTA(128, 4)
+  FLYX_STRATA_DELTA(128, 8) FLYX_STRATA_DELTA(128, 16)
+  FLYX_STRATA_DELTA(256, 1) FLYX_STRATA_DELTA(256, 2) FLYX_STRATA_DELTA(256, 4) FLYX_STRATA_DELTA(256, 6)
+  FLYX_STRATA_DELTA(256, 8)
+#undef FLYX_STRATA_DELTA
+}
+
+template <bool Direct>
+void launch_strata_select_part(int max_pairs_per_chunk, const float* part, int nh, int nkv, int G, int hd, int slots,
+                               int splits, const __half* lse, int lse_stride, uint32_t* out_key, int* out_idx,
+                               int* out_n, int sel_stride, int rows, int chunks, const DevParams* P, StrataSel how,
+                               RelStrata rel, cudaStream_t st) {
+  const dim3 grid(rows, nkv, Direct ? 1 : chunks);
+  if (max_pairs_per_chunk <= 4 * kSelPartThreads) {
+    k_strata_select_part<4, Direct><<<grid, kSelPartThreads, 0, st>>>(
+        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+  } else if (max_pairs_per_chunk <= 8 * kSelPartThreads) {
+    k_strata_select_part<8, Direct><<<grid, kSelPartThreads, 0, st>>>(
+        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+  } else if (max_pairs_per_chunk <= 16 * kSelPartThreads) {
+    k_strata_select_part<16, Direct><<<grid, kSelPartThreads, 0, st>>>(
+        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+  } else {
+    k_strata_select_part<32, Direct><<<grid, kSelPartThreads, 0, st>>>(
+        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+  }
+}
+
+void launch_strata_finish(int hd, int nh, int nkv, int rows, const DevParams* P, const float* partial, int slots,
+                          int splits, const float* delta, const float* gate, int ld_gate, Out o, int ld_out, int from,
+                          RelStrata rel, cudaStream_t st) {
+  switch (hd) {
+    case 32:
+      k_strata_finish<32><<<dim3(rows, nh), 32, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, kStrataSlices, gate,
+                                                         ld_gate, o, ld_out, from, rel);
+      return;
+    case 64:
+      k_strata_finish<64><<<dim3(rows, nh), 64, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, kStrataSlices, gate,
+                                                         ld_gate, o, ld_out, from, rel);
+      return;
+    case 128:
+      k_strata_finish<128><<<dim3(rows, nh), 128, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, kStrataSlices,
+                                                           gate, ld_gate, o, ld_out, from, rel);
+      return;
+    case 256:
+      k_strata_finish<256><<<dim3(rows, nh), 256, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, kStrataSlices,
+                                                           gate, ld_gate, o, ld_out, from, rel);
+      return;
+  }
+}
+
+}  // namespace
+
+bool strata_supported(int nh, int nkv, int hd, int bits) {
+  if (nkv <= 0 || nh % nkv != 0 || bits < 2 || bits > 4) return false;
+  const int g = nh / nkv;
+  if (hd == 256) return g == 1 || g == 2 || g == 4 || g == 6 || g == 8;
+  if (hd == 128) return g == 1 || g == 2 || g == 3 || g == 4 || g == 8 || g == 16;
+  if (hd == 64 || hd == 32) return g == 1 || g == 2 || g == 3 || g == 4;
+  return false;
+}
+
+int strata_words(int hd, int bits) {  // codes of a position and head, in 32-bit words
+  return StrataLayout(hd, bits).words();
+}
+
+void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int hd, int rows,
+                      float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
+                      float* partial, int slots, const Launch& L, int from, cudaEvent_t second_ready,
+                      const DevParams* P_hot, RelStrata rel, const StrataChunks* chunks) {
+  if (chunks && chunks->n > 0 && second_ready)
+    throw std::logic_error("flyx-cuda: strata attention of a copy in chunks waits for each chunk, not a second half");
+  if (!strata_supported(nh, nkv, hd, kv.bits))  // the backend refuses other shapes at load (strata_supported)
+    throw std::runtime_error("flyx-cuda: strata attention with head dim " + std::to_string(hd) + ", " +
+                             std::to_string(nkv > 0 ? nh / nkv : 0) + " query heads a KV head, " +
+                             std::to_string(kv.bits) + " bits");
+  const DevParams* hot_P = P_hot ? P_hot : P;
+  const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd);
+  const int g = nh / nkv;
+  const bool cores = !opts(L).strata_mma, cta2 = opts(L).strata_cta2;
+  const cudaStream_t st = L.st;
+
+  launch_strata_rotate_q(hd, q, sc.qr, rows, nh, st);
   auto wait_for_copy = [&] {
     const cudaError_t status = cudaStreamWaitEvent(st, second_ready, 0);
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -2321,31 +2594,6 @@ void launch_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, in
     second_ready = nullptr;
   }
   int splits;
-  auto launch_scan_mma = [&](const KvRef& src, int offset, int count, bool subset) {
-    const int total_warps = (rows * G + 7) / 8;
-    const int fs = subset ? offset : 0;
-    const int ts = subset ? splits : 0;
-    // The CTA-packed scan stages each tile once for its warps' columns (rows x query heads, 8 a warp): the same
-    // per-column arithmetic, key order and partials as a warp each.  2 bits: the head dims the models have (128,
-    // 256), the other shapes a warp each.
-    if constexpr (BITS >= 3 || HD == 128 || HD == 256) {
-      if (rows >= 2 && total_warps >= 2 && (BITS >= 3 || cta2)) {
-        auto run_packed = [&](auto w_tag) {
-          constexpr int W = decltype(w_tag)::value;
-          prefer_shared_scan_mma_cta<HD, BITS, W, Compact>();
-          const int bx = (total_warps + W - 1) / W;
-          k_strata_scan_mma_cta<HD, BITS, W, Compact><<<dim3(bx, nkv, count), 32 * W, 0, st>>>(
-              sc.qr, src, nh, nkv, rows, scale, P, partial, sc.lse, sc.lse_stride, fs, ts, rel);
-        };
-        if (total_warps == 2) run_packed(std::integral_constant<int, 2>{});
-        else if (total_warps == 3 || total_warps % 3 == 0) run_packed(std::integral_constant<int, 3>{});
-        else run_packed(std::integral_constant<int, 4>{});
-        return;
-      }
-    }
-    k_strata_scan_mma<HD, BITS, Compact><<<dim3(total_warps, nkv, count), 32, 0, st>>>(
-        sc.qr, src, nh, nkv, rows, scale, P, partial, sc.lse, sc.lse_stride, fs, ts, rel);
-  };
   StrataRefine rf;
   if (chunks && chunks->n > 0) {
     // A copy in host memory a chunk of splits at a time (StrataChunks): each chunk's grid keeps its splits' keys and
@@ -2362,45 +2610,56 @@ void launch_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, in
       v.vq = chunks->view[c].vq;
       v.kqs = chunks->view[c].kqs;
       v.vqs = chunks->view[c].vqs;
-      if (n > 0 && cores)
-        k_strata_scan<HD, BITS, Compact><<<dim3(rows, nkv, n), 128, 0, st>>>(q, v, nh, nkv, scale, P, partial, slots,
-                                                                          sc.lse, sc.lse_stride, rel, s0, splits);
-      else if (n > 0)
-        launch_scan_mma(v, s0, n, true);
+      if (n > 0)
+        launch_strata_scan_range(hd, q, v, sc, nh, nkv, g, rows, scale, P, partial, slots, st, cores, rel, cta2, s0, n,
+                                 splits);
       if (c + 1 < chunks->n) chunks->after(c);
     }
   } else if (cores) {  // the float32 scan (measurement): 64 splits measured slower than 32 (3.03 against 2.70 ms a step)
     splits = std::min(slots, kAttnCoresSplits);
-    k_strata_scan<HD, BITS, Compact><<<dim3(rows, nkv, splits), 128, 0, st>>>(q, kv, nh, nkv, scale, P, partial, slots,
-                                                                         sc.lse, sc.lse_stride, rel);
+    launch_strata_scan_range(hd, q, kv, sc, nh, nkv, g, rows, scale, P, partial, slots, st, true, rel, cta2, 0, splits,
+                             0);
   } else if (second_ready) {
     // Each block keeps the original split, key order and partial output slot. The first grid can read its
     // complete key ranges while DMA fills the remaining codes and grids.
     splits = slots;
     const int first = splits / 2;
-    launch_scan_mma(kv, 0, first, true);
+    launch_strata_scan_range(hd, q, kv, sc, nh, nkv, g, rows, scale, P, partial, slots, st, false, rel, cta2, 0, first,
+                             splits);
     wait_for_copy();
-    launch_scan_mma(kv, first, splits - first, true);
+    launch_strata_scan_range(hd, q, kv, sc, nh, nkv, g, rows, scale, P, partial, slots, st, false, rel, cta2, first,
+                             splits - first, splits);
   } else {
     splits = slots;  // the partials' stride is the grid's splits
-    launch_scan_mma(kv, 0, splits, false);
+    launch_strata_scan_range(hd, q, kv, sc, nh, nkv, g, rows, scale, P, partial, slots, st, false, rel, cta2, 0,
+                             splits, 0);
   }
   if (sc.lse) {
-    k_strata_select_part<<<dim3(rows, nkv, sc.chunks), kSelPartThreads, 0, st>>>(
-        partial, nh, nkv, G, HD, slots, splits, sc.lse, sc.lse_stride, sc.cand_key, sc.cand, sc.cand_n, sc.sel_stride, P,
-        sc.how, rel);
-    k_strata_select<<<dim3(rows, nkv), kSelThreads, 0, st>>>(nkv, sc.cand_key, sc.cand, sc.cand_n, sc.chunks,
-                                                              sc.gathered, sc.gathered_key, sc.sel, sc.sel_stride,
-                                                              sc.sel_n, P, sc.how);
+    if (sc.chunks < 1 || sc.chunks > kStrataSelChunks)
+      throw std::runtime_error("flyx-cuda: invalid strata selection chunk count");
+    const int max_pairs_per_chunk = ((sc.lse_stride + sc.chunks - 1) / sc.chunks + 15) / 16 * 16;
+    if (max_pairs_per_chunk > kStrataSelChunk)
+      throw std::runtime_error("flyx-cuda: strata selection chunk exceeds kStrataSelChunk");
+    if (sc.chunks == 1) {
+      launch_strata_select_part<true>(max_pairs_per_chunk, partial, nh, nkv, g, hd, slots, splits, sc.lse,
+                                      sc.lse_stride, nullptr, sc.sel, sc.sel_n, sc.sel_stride, rows, 1, P, sc.how, rel,
+                                      st);
+    } else {
+      launch_strata_select_part<false>(max_pairs_per_chunk, partial, nh, nkv, g, hd, slots, splits, sc.lse,
+                                       sc.lse_stride, sc.cand_key, sc.cand, sc.cand_n, sc.sel_stride, rows, sc.chunks,
+                                       P, sc.how, rel, st);
+      k_strata_select<<<dim3(rows, nkv), kSelThreads, 0, st>>>(nkv, sc.cand_key, sc.cand, sc.cand_n, sc.chunks, sc.sel,
+                                                               sc.sel_stride, sc.sel_n, P, sc.how);
+    }
   } else {
     k_strata_select_recent<<<dim3(rows, nkv), 128, 0, st>>>(P, sc.how.most, sc.sel, sc.sel_stride, sc.sel_n);
   }
   PageBounce pb{};
   if (kv.page_ctx) {
     PageGatherCtx* pc = kv.page_ctx;
-    k_strata_page_claim<<<dim3(rows, nkv), 256, 0, st>>>(kv, nkv, sc.sel, sc.sel_stride, sc.sel_n, P_hot,
+    k_strata_page_claim<<<dim3(rows, nkv), 256, 0, st>>>(kv, nkv, sc.sel, sc.sel_stride, sc.sel_n, hot_P,
                                                          pc->miss_count_dev);
-    k_strata_page_list<<<dim3(rows, nkv), 256, 0, st>>>(kv, nkv, sc.sel, sc.sel_stride, sc.sel_n, P_hot, pc->req_dev,
+    k_strata_page_list<<<dim3(rows, nkv), 256, 0, st>>>(kv, nkv, sc.sel, sc.sel_stride, sc.sel_n, hot_P, pc->req_dev,
                                                         pc->miss_count_dev, pc->miss_map);
     const cudaError_t copy_err = cudaMemcpyAsync(pc->miss_count_host, pc->miss_count_dev, sizeof(int32_t),
                                                  cudaMemcpyDeviceToHost, st);
@@ -2408,107 +2667,17 @@ void launch_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, in
     const cudaError_t host_err = cudaLaunchHostFunc(st, strata_page_gather_host, pc);
     if (host_err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(host_err));
     if (kv.hot) {
-      if (kv.fp8())
-        k_strata_page_install<HD, 1><<<kStrataSlices, 256, 0, st>>>(kv, nkv, pc->req_dev, pc->miss_count_dev,
-                                                                    pc->bounce_kv_dev, pc->bounce_scale_dev);
-      else
-        k_strata_page_install<HD, 2><<<kStrataSlices, 256, 0, st>>>(kv, nkv, pc->req_dev, pc->miss_count_dev,
-                                                                    pc->bounce_kv_dev, pc->bounce_scale_dev);
+      k_strata_page_install<<<kStrataSlices, 256, 0, st>>>(kv, nkv, hd, pc->req_dev, pc->miss_count_dev,
+                                                           pc->bounce_kv_dev, pc->bounce_scale_dev);
     }
     pb = {pc->bounce_kv_dev, pc->bounce_scale_dev, pc->miss_map};
   } else if (kv.hot && kv.fp8()) {
-    k_strata_claim<<<dim3(rows, nkv), 256, 0, st>>>(kv, nkv, sc.sel, sc.sel_stride, sc.sel_n, P_hot);
-    k_strata_fill<HD><<<dim3(rows, nkv, kStrataSlices), 256, 0, st>>>(kv, nkv, sc.sel, sc.sel_stride, sc.sel_n, P_hot);
+    k_strata_claim<<<dim3(rows, nkv), 256, 0, st>>>(kv, nkv, sc.sel, sc.sel_stride, sc.sel_n, hot_P);
+    k_strata_fill<<<dim3(rows, nkv, kStrataSlices), 256, 0, st>>>(kv, nkv, hd, sc.sel, sc.sel_stride, sc.sel_n, hot_P);
   }
-  const dim3 dg(rows, nkv, kStrataSlices);
-  if (kv.fp8()) {
-    static const bool delta_fp8_carveout = [] {
-      cudaFuncSetAttribute(k_strata_delta<HD, G, BITS, true, Compact>,
-                           cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-      return true;
-    }();
-    (void)delta_fp8_carveout;
-    k_strata_delta<HD, G, BITS, true, Compact><<<dg, 32 * kDeltaWarps, 0, st>>>(
-        q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta, rel,
-        pb, rf);
-  } else {
-    static const bool delta_f16_carveout = [] {
-      cudaFuncSetAttribute(k_strata_delta<HD, G, BITS, false, Compact>,
-                           cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-      return true;
-    }();
-    (void)delta_f16_carveout;
-    k_strata_delta<HD, G, BITS, false, Compact><<<dg, 32 * kDeltaWarps, 0, st>>>(
-        q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta, rel,
-        pb, rf);
-  }
+  launch_strata_delta(hd, g, q, kv, sc, nh, nkv, rows, scale, P, hot_P, partial, slots, splits, st, rel, pb, rf);
   if (chunks && chunks->n > 0) chunks->after(chunks->n - 1);  // the pairs refined: the last chunk's buffer free
-  k_strata_finish<HD><<<dim3(rows, nh), HD, 0, st>>>(nh, nkv, P, partial, slots, splits, sc.delta, kStrataSlices,
-                                                      gate, ld_gate, o, ld_out, from, rel);
-}
-
-template <int HD, int G>
-bool by_bits(const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int rows, float scale,
-             const DevParams* P, const float* gate, int ld_gate, Out o, int ld_out, float* partial, int slots,
-             cudaStream_t st, bool cores, int from, cudaEvent_t second_ready, const DevParams* P_hot, RelStrata rel,
-             const StrataChunks* chunks, bool cta2) {
-  switch (kv.bits) {
-    case 2: launch_strata<HD, G, 2>(q, kv, sc, nh, nkv, rows, scale, P, gate, ld_gate, o, ld_out, partial, slots, st,
-                                    cores, from, second_ready, P_hot, rel, chunks, cta2);
-      return true;
-    case 3:
-      if constexpr (HD == 256) if (kv.words == 24) {
-        launch_strata<HD, G, 3, true>(q, kv, sc, nh, nkv, rows, scale, P, gate, ld_gate, o, ld_out, partial, slots,
-                                      st, cores, from, second_ready, P_hot, rel, chunks, cta2);
-        return true;
-      }
-      launch_strata<HD, G, 3>(q, kv, sc, nh, nkv, rows, scale, P, gate, ld_gate, o, ld_out, partial, slots, st,
-                                    cores, from, second_ready, P_hot, rel, chunks, cta2);
-      return true;
-    case 4: launch_strata<HD, G, 4>(q, kv, sc, nh, nkv, rows, scale, P, gate, ld_gate, o, ld_out, partial, slots, st,
-                                    cores, from, second_ready, P_hot, rel, chunks, cta2);
-      return true;
-    default: return false;
-  }
-}
-
-}  // namespace
-
-bool strata_supported(int nh, int nkv, int hd, int bits) {
-  if (nkv <= 0 || nh % nkv != 0 || bits < 2 || bits > 4) return false;
-  const int g = nh / nkv;
-  if (hd == 256) return g == 1 || g == 2 || g == 4 || g == 6 || g == 8;
-  if (hd == 128) return g == 1 || g == 2 || g == 3 || g == 4;
-  if (hd == 64 || hd == 32) return g == 1 || g == 2 || g == 3 || g == 4;
-  return false;
-}
-
-int strata_words(int hd, int bits) {  // codes of a position and head, in 32-bit words
-  return StrataLayout(hd, bits).words();
-}
-
-void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int hd, int rows,
-                      float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
-                      float* partial, int slots, const Launch& L, int from, cudaEvent_t second_ready,
-                      const DevParams* P_hot, RelStrata rel, const StrataChunks* chunks) {
-  if (chunks && chunks->n > 0 && second_ready)
-    throw std::logic_error("flyx-cuda: strata attention of a copy in chunks waits for each chunk, not a second half");
-  const DevParams* hot_P = P_hot ? P_hot : P;
-  const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd);
-  const int g = nh / nkv;
-  bool ok = false;
-  const bool cores = !opts(L).strata_mma, cta2 = opts(L).strata_cta2;
-#define FLYX_STRATA(HD_, G_) \
-  if (hd == HD_ && g == G_) ok = by_bits<HD_, G_>(q, kv, sc, nh, nkv, rows, scale, P, gate, ld_gate, o, ld_out, partial, slots, L.st, \
-                                    cores, from, second_ready, hot_P, rel, chunks, cta2);
-  FLYX_STRATA(32, 1) FLYX_STRATA(32, 2) FLYX_STRATA(32, 3) FLYX_STRATA(32, 4)
-  FLYX_STRATA(64, 1) FLYX_STRATA(64, 2) FLYX_STRATA(64, 3) FLYX_STRATA(64, 4)
-  FLYX_STRATA(128, 1) FLYX_STRATA(128, 2) FLYX_STRATA(128, 3) FLYX_STRATA(128, 4)
-  FLYX_STRATA(256, 1) FLYX_STRATA(256, 2) FLYX_STRATA(256, 4) FLYX_STRATA(256, 6) FLYX_STRATA(256, 8)
-#undef FLYX_STRATA
-  if (!ok)  // the backend refuses other shapes at load (strata_supported)
-    throw std::runtime_error("flyx-cuda: strata attention with head dim " + std::to_string(hd) + ", " +
-                             std::to_string(g) + " query heads a KV head, " + std::to_string(kv.bits) + " bits");
+  launch_strata_finish(hd, nh, nkv, rows, P, partial, slots, splits, sc.delta, gate, ld_gate, o, ld_out, from, rel, st);
 }
 
 }  // namespace flyx::cuda

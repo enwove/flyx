@@ -251,7 +251,6 @@ UnfoldedTree unfold_model_tree(const ModuleNode& tree) {
     uv.visit = int(out.visits.size());
     uv.physical_layer = layer.physical_layer;
     uv.pass = pass;
-    uv.is_loop_body = in_loop;
     uv.is_loop_prelude = is_prelude_entry;
     uv.is_loop_next = is_next_entry;
     uv.layer_node = &layer;
@@ -646,7 +645,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     const int S = int(co.rows.size());
     const std::string cn = chunks > 1 ? " chunk " + std::to_string(c) : "";
     const uint64_t chunk_hv_bytes = hv_hidden.capacity_bytes(req, co.chunk_rows);
-    co.tap_rows = tap_ring_rows > 0 ? int(std::min<int64_t>(co.chunk_rows, tap_ring_rows)) : co.chunk_rows;
+    co.tap_rows = op_sizing::ring_context_rows(co.chunk_rows, tap_ring_rows);
     co.tap_start = co.chunk_rows - co.tap_rows;
 
     co.hidden.assign(size_t(V) + 1, -1);
@@ -850,7 +849,17 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       st.kind = StepKind::drafter_round;
       st.name = "drafter round";
       st.rows = B;
-      for (int w : drafter_w) add_whole_use(st, w);  // the round runs every drafter layer: it reads every part
+      const StepContext ctx0 = make_step_ctx(0, -1, 0);
+      stamp_position(st, ctx0);
+      // The round reads every drafter part; sparse lookup parts (e.g. DFlash2 selector codebooks) state their
+      // per-round in-place bytes so the planner prices host_read accurately.
+      StepContext draft_ctx = ctx0;
+      draft_ctx.rows = std::max({B, req.round_rows, 1});
+      for (size_t k = 0; k < drafter_w.size(); ++k) {
+        const uint64_t obj_b = m.objects[size_t(drafter_w[k])].bytes;
+        const uint64_t in_place = unfolded.drafter_node->weights[k].read_in_place_bytes(draft_ctx);
+        st.uses.push_back({drafter_w[k], 0, obj_b, Access::read, 0, in_place, 0, 0});
+      }
       for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
         const uint64_t d_row = drafter_row_bytes[ki];
         const uint64_t d_bytes = m.objects[size_t(drafter_kv[ki])].bytes;
@@ -860,8 +869,6 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       // The round gathers its tokens' rows (a block of B, or an MTP chain as wide as the round) from the target's
       // table, or reads it whole through a tied target head.
       add_embed_read(st, drafter_round_embed_read, std::max(B, req.round_rows));
-      const StepContext ctx0 = make_step_ctx(0, -1, 0);
-      stamp_position(st, ctx0);
       for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx0, Access::read);
       const uint64_t proj = std::max<uint64_t>(u(dnh + 2 * dnkv) * u(dhd), 2 * u(dinter));
       const uint64_t ws_b = u(B) * (2 * u(dh) + proj + std::max<uint64_t>(u(dnh) * u(dhd), u(dinter)) +

@@ -753,7 +753,6 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     arena_opt.object_kind_mask = req.active_classes_mask;
     arena_opt.include_workspace = (p.phase == 0);
     arena_opt.include_lent = ckey.include_lent;
-    arena_opt.compute_legacy_vmm = false;
     arena_opt.carried_prefill_bytes = carried_bytes;
     if (p.phase == 0 && !cur_decode_layout.slots.empty()) {
       arena_opt.decode_layout = &cur_decode_layout;
@@ -1064,7 +1063,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       }
       if (changed) mark_inputs_changed();
     }
-    out.failure = PrepareFailure::backend_unknown;
+    out.backend_rc = rc;
+    if (rc == FLYX_ERR_OOM) out.failure = PrepareFailure::backend_oom;
+    else if (rc == FLYX_ERR_HOST_OOM) out.failure = PrepareFailure::backend_host_oom;
+    else out.failure = PrepareFailure::backend_unknown;
     const char* op = (p.phase == 1) ? "enter_decode" : "enter_prefill";
     const char* berr = req.api->last_error ? req.api->last_error() : "resource publish failed";
     out.error = std::string("PlanAllocator::prepare ") + op + " failed: " + (berr ? berr : "unknown error");

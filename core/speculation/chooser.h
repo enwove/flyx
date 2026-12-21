@@ -25,10 +25,23 @@
 // its context brings lookup back).  A lookup round
 // that accepts fewer than kLookupWorth drafts cost more than the drafter's
 // round would have (a chance match): lookup then rests for kLookupRest tokens.
+//
+// Among several sessions' rounds (the scheduler's: candidates(), commit()) the
+// same rule says whether a lookup round is due, and the scheduler places it,
+// rating it as that rule does (lookup_tokens: the engine's chance, a reply's
+// probe as a copy): it goes out only in the rows the other sessions' rounds
+// leave it (commit()'s `room`), and holding one round in flight makes every
+// session's next round wait for the host.  So the session keeps to its
+// drafter's rounds, two in flight, while no lookup round fits those rows, and a
+// lookup round that was due and was passed over rests lookup twice as long each
+// time in a row (a probe passed over is still the reply's to take).
+//
 // The generation loop launches what next() names and reports each result; it
 // holds no speculation policy of its own.
 #pragma once
 
+#include <array>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -78,6 +91,15 @@ class RoundChooser {
   RoundChooser(const RoundChooser&) = delete;  // its controller prices rounds through priced_, a member
   RoundChooser& operator=(const RoundChooser&) = delete;
   static constexpr int kLookupWorth = 4, kLookupRest = 32;
+  // A lookup round passed over (commit() of another of the session's candidates) rests lookup kLookupRest tokens,
+  // twice as long for each one passed over since the last lookup round taken or the reply's start, up to
+  // kLookupRest << kPassedMost.
+  static constexpr int kPassedMost = 6;
+  // commit()'s room of a round that goes out alone.
+  static constexpr int kAnyRoom = FLYX_MAX_WIDE_ROWS;
+  // Rounds in a row that put no draft of a drafter's to the test at a position, after which the scheduler's
+  // candidates rate that draft by the drafter estimate (shared_tokens).
+  static constexpr int kUnreadRounds = 2;
 
   // The rounds to choose from (plan::Plans): round i verifies widths[i] drafts
   // of drafter drafters[i] (-1: none, plain decoding) at its measured cost.
@@ -86,7 +108,10 @@ class RoundChooser {
   // no trees; a round's cost whatever the context).  lookup_cost_ms: measured
   // costs of lookup_widths (optional).  costs, lookup_costs: what the rounds and
   // the lookup rounds cost at a context (RoundCosts) in place of the measured
-  // costs (null: those).  The vectors and the models must outlive the chooser.
+  // costs (null: those).  trained_chains[d]: the drafts one pass of drafter d
+  // drafts as it was trained (Model::block_drafts), the width a round of it
+  // must reach to start a run (copied; null or past its end: no runs for that
+  // drafter).  The other vectors and the models must outlive the chooser.
   // Starts the acceptance history over.
   void configure(const std::vector<int>* widths, const std::vector<int>* drafters, const std::vector<double>* cost_ms,
                  const std::vector<int>* lookup_widths, const std::vector<int>* trunks = nullptr,
@@ -94,7 +119,7 @@ class RoundChooser {
                  const std::vector<std::vector<int>>* adaptive_checkpoints = nullptr,
                  const std::vector<double>* cost_per_token = nullptr, int cost_at = 0,
                  SharedTokens* shared = nullptr, const RoundCostModel* costs = nullptr,
-                 const RoundCostModel* lookup_costs = nullptr);
+                 const RoundCostModel* lookup_costs = nullptr, const std::vector<int>* trained_chains = nullptr);
   bool configured() const { return widths_ != nullptr; }
   // Diagnostics: writes one JSON record per decision and result to this stream.
   void trace_to(std::FILE* stream) { trace_ = stream; }
@@ -131,11 +156,22 @@ class RoundChooser {
   // Candidate rounds for joint scheduling across concurrent sessions.  Does not
   // advance chooser counters; follow with commit() for the chosen candidate.
   // If lookup candidates are returned, drafts() holds the lookup proposal until
-  // the next call.  A tree round never shares a round with other sessions'
-  // (batchable false).
+  // the next call, and the controller's rounds follow them as the scheduler's
+  // other choices (none preferred, none adaptive): what the session runs where a
+  // round of several sessions does not take its lookup round (next() takes the
+  // lookup round; commit() of another rests lookup).
+  // Where the controller holds plain decoding the better round at the session's
+  // own prices, the narrowest round of each drafter follows it (not preferred):
+  // a row of a round of several sessions costs a fraction of a round of its own.
+  // The first draft the session's rounds have not put to the test for
+  // kUnreadRounds rounds is rated by the drafter estimate where that says more
+  // than the moving average, in the narrowest round that holds it (shared_tokens).
+  // A tree round never shares a round with other sessions' (batchable false).
   void candidates(const std::vector<int32_t>& tokens, int in_flight, std::vector<RoundCandidate>* out);
-  // Commits one of the candidates returned by candidates().
-  void commit(const RoundChoice& choice, int in_flight);
+  // Commits one of the candidates returned by candidates().  room: the rows a lookup round of the session's could
+  // take in the round of several sessions this one goes out in (the rows such a round takes less the other
+  // sessions' rows); kAnyRoom: it goes out alone.
+  void commit(const RoundChoice& choice, int in_flight, int room = kAnyRoom);
   // The drafts of the lookup round next() / candidates() just proposed (valid until the next call).
   const std::vector<int32_t>& drafts() const { return proposal_; }
   // The drafter's round whatever the text, at a context of `context` tokens:
@@ -157,28 +193,56 @@ class RoundChooser {
   // ms: what the round took where the clock tells it (the session's rounds alone on the device:
   // RoundCosts::observe's), else 0.  costs_learned: that time taught the
   // engine's costs (configure's `costs`) the round's plan (RoundChoice::measures_fixed_cost), so Priced need not.
+  // trunk: a tree's drafts that were its trunk (tree_chain_rows; -1: the round's trunks[i]).
   void result(const RoundChoice& round, bool emitted, int accepted, const std::vector<int32_t>& tokens, int in_flight,
               bool learn, int trunk_accepted = 0, int actual_width = -1, const float* draft_prob = nullptr,
-              const float* draft_margin = nullptr, double ms = 0, bool costs_learned = false);
+              const float* draft_margin = nullptr, double ms = 0, bool costs_learned = false, int trunk = -1);
 
   // The sequence was cut back to n tokens (a rollback, a new prompt).
   void cut(size_t n) { lookup_.cut(n); }
   // The sequence is gone (after an error).
   void forget() { lookup_.reset(); }
+  // The session's rounds go out with other sessions' (the scheduler's rounds of several sessions) or alone again:
+  // the session's rounds are priced at the engine's costs, without what its own clock measured alone (Priced).
+  void batched(bool on) {
+    priced_.shared = on;
+    if (!on) room_ = kAnyRoom;
+  }
 
  private:
   void trace_choice(const RoundChoice& choice, int context, int in_flight) const;
   void trace_result(const RoundChoice& choice, bool emitted, int accepted, size_t context, int in_flight,
                     bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
-                    const float* draft_margin, double ms) const;
+                    const float* draft_margin, double ms, int trunk) const;
 
   // Whether a round may be looked up at this context: lookup is on and not
   // resting, and the controller would not run a drafter that keeps a state.
   bool looks_up(size_t context) const;
+  // Round i runs alone, never in a round of several sessions: a tree's (launch_batch), or one of more rows than such
+  // a round holds.
+  bool runs_alone(size_t i) const;
+  // The scheduler's other choices beside the controller's round `pref` of drafter pref_drafter (candidates()): the
+  // drafter's other rounds and plain decoding (an untried drafter's: its own alone), or, where plain decoding is
+  // the controller's round, the narrowest round of each drafter.
+  void alternates(size_t pref, int pref_drafter, bool untried, bool plain, std::vector<RoundCandidate>* out) const;
+  // The tokens round i is expected to give, as the scheduler's candidates rate it: the moving average's, but the
+  // narrowest round of its drafter that puts the drafter's first unread draft to the test by the drafter estimate
+  // from that draft on, where that says more.  A draft is unread once the session's rounds have not put it to the
+  // test for kUnreadRounds rounds in a row (unread_; with `plain`, plain decoding the controller's round, the first
+  // draft at once).  The scheduler gives a session the rounds its ratings earn, and a draft it does not give
+  // teaches nothing: by the moving average alone a draft that a few rejections rated low would stay there, the
+  // first one (the session left to plain decoding) as much as the second or the third (the session held to a
+  // narrower round than its text pays for).  The estimate is optimistic where it has seen little, so the draft is
+  // put to the test again, one round wider, and its average moves.  Plain decoding, a tree and a round of more rows
+  // than a round of several sessions holds: the controller's rating.
+  double shared_tokens(size_t i, bool plain) const;
 
   SpecController spec_;
   LookupDrafter lookup_;
   std::vector<ConfidenceStopper> stoppers_;
+  // Per drafter: its narrowest round of at least one draft that may share a round of several sessions (-1: none; no
+  // tree, no round of more than FLYX_MAX_ROWS rows).
+  std::vector<int> narrowest_;
   std::vector<std::vector<size_t>> stop_rounds_;  // per drafter: the round of each of its stopper's checkpoints
   std::vector<char> device_stops_;                // per drafter: stops_on_device()
   size_t plain_ = SIZE_MAX;                       // plain decoding's round (SIZE_MAX: none)
@@ -192,7 +256,6 @@ class RoundChooser {
   const std::vector<int>* lookup_widths_ = nullptr;
   const std::vector<double>* lookup_cost_ = nullptr;
   const RoundCostModel* lookup_costs_ = nullptr;
-  double lookup_accept_ = 0.75;  // EMA of accepted / width on lookup rounds
   bool lookup_on_ = false;       // this reply may use lookup rounds
   bool probed_ = false;          // this reply has taken a lookup round (its probe)
   SharedTokens* shared_ = nullptr;  // the engine's lookup acceptance (null: each reply's own from the prior)
@@ -201,6 +264,12 @@ class RoundChooser {
   // be looked up, as while a drafter that keeps a state drafts, it is cleared);
   // a rest clears it.
   bool lookup_mode_ = false;
+  bool offered_lookup_ = false;  // the last candidates() held lookup rounds (commit())
+  int passed_ = 0;               // lookup rounds passed over since the last one taken or the reply's start
+  int room_ = kAnyRoom;          // commit()'s room of the session's last round
+  // Per drafter and position: the rounds committed in a row that put no draft of the drafter's to the test there
+  // (plain decoding, a narrower round, another drafter's), up to kUnreadRounds.
+  std::vector<std::array<int, FLYX_MAX_ROWS>> unread_;
   size_t rests_until_ = 0;       // sequence length before which lookup proposes nothing
   // Wide lookup rounds (lookup widths past FLYX_MAX_ROWS - 1, as YASAKANI's wide copy passes): taken after
   // wide_need_ lookup rounds of FLYX_MAX_ROWS - 1 drafts in a row were accepted whole (full_runs_); every
@@ -219,6 +288,10 @@ class RoundChooser {
   double look_ = kLookPriorDrafts, miss_ = kLookPriorMisses;
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
   double lookup_cost(size_t k) const;
+  // The tokens a lookup round of width k is expected to give, each draft accepted with the one chance lookup rounds
+  // have shown (look_, miss_); probe: with the chance before any lookup round (a reply's first is taken expecting a
+  // copy).  What lookup_rate divides by the cost, and what candidates() rates its lookup rounds by.
+  double lookup_tokens(size_t k, bool probe) const;
   double lookup_rate(size_t k) const;  // expected tokens a millisecond of lookup width k
   // The lookup width to launch where the proposal fills widths up to max_lookup: the widest narrow one (at most
   // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths), or a wide one expected to give more tokens a millisecond once
@@ -228,20 +301,28 @@ class RoundChooser {
   // would launch in its place (its drafter's or plain decoding's: their expected tokens at their cost).
   bool lookup_pays(size_t k, int context) const;
   bool lookup_due(size_t k, int context) const { return !probed_ || lookup_pays(k, context); }
-  // A drafter round that kept almost all of a long chain (at least kRunWidth drafts, all but one accepted): the next
-  // round of that drafter goes one width wider (a DFlash2 block of 8 drafting 15: basalt's wide block after a window
-  // that kept most of a block).  Its drafts past the chain are accepted far more often after such a round than on
-  // average, where the controller's per-width choice cannot see it (RTX PRO 6000, the 27B's 7 -> 15 drafts cost
-  // 15.2 -> 19.1 ms).  An adaptive round counts by the drafts it verified (its checkpoint), so one that verified
-  // kRunWidth or more and kept all but one starts a run too; a run the drafter has no wider round for holds its width,
-  // and a width past the adaptive round's reach stays a fixed round while its runs last.
-  // Only while it pays: every wider round of a drafter (past kRunWidth drafts) is held against the kRunWidth round it
-  // replaced, as if that round had kept the same first drafts (its tokens min(accepted, kRunWidth) + 1, at its cost),
+  // A drafter round that kept almost all of the chain its drafter was trained to draft (run_width: at least that many
+  // drafts, all but one accepted): the next round of that drafter goes one width wider (a DFlash2 block of 8, its
+  // trained chain 7, drafting 15: basalt's wide block after a window that kept most of a block).  Its drafts past the
+  // chain are accepted far more often after such a round than on average, where the controller's per-width choice
+  // cannot see it (RTX PRO 6000, the 27B's 7 -> 15 drafts cost 15.2 -> 19.1 ms).  An adaptive round counts by the
+  // drafts it verified (its checkpoint), so one that verified its drafter's run width or more and kept all but one
+  // starts a run too; a run the drafter has no wider round for holds its width, and a width past the adaptive round's
+  // reach stays a fixed round while its runs last, as does a chain the controller already prefers wider than the run's
+  // round (its own estimate, which an adaptive round reaching no further than the run went would replace).
+  // Only while it pays: every wider round of a drafter (past its run width) is held against the run-width round it
+  // replaced, as if that round had kept the same first drafts (its tokens min(accepted, run width) + 1, at its cost),
   // over the last ten or so such rounds of the reply; wider rounds that give fewer tokens a millisecond stop it (prose
   // and lists on the 27B, where a near-whole chain of 7 says little of the drafts past it), with a try every kRunProbe
   // runs.
-  static constexpr int kRunWidth = 7, kRunProbe = 16;
+  static constexpr int kRunProbe = 16;
   static constexpr double kRunDecay = 0.9;
+  // Per drafter, the drafts a round must reach to start a run: configure()'s trained chains (Model::block_drafts),
+  // INT_MAX for a drafter the chooser was not told of (no runs: nothing says where its training ends).
+  std::vector<int> run_widths_;
+  int run_width(int drafter) const {
+    return drafter >= 0 && size_t(drafter) < run_widths_.size() ? run_widths_[size_t(drafter)] : INT_MAX;
+  }
   int run_drafter_ = -1, run_width_ = 0;  // the last round's drafter and width when it was such a run, else -1
   double wide_run_tok_ = 0, wide_run_ms_ = 0, alt_run_tok_ = 0, alt_run_ms_ = 0;
   int run_skips_ = 0;
@@ -263,6 +344,9 @@ class RoundChooser {
   // would count the same time twice; plain decoding's, lookup's and trees' costs are the engine's.  So where no
   // adaptive round runs (the session's device cannot stop one: stops_on_device) every scale stays 1: the controller
   // prices every round at the engine's costs, which every round read teaches.
+  // The ratio is the session's reading of its rounds alone on the device.  Among several sessions' rounds (`shared`,
+  // batched()) the clock times none, so a ratio could be neither checked nor corrected there, and a session's drafts
+  // cost a batch what any other session's do: every round is priced at the engine's costs.
   class Priced final : public RoundCostModel {
    public:
     double cost(size_t round, int context) const override;
@@ -271,6 +355,7 @@ class RoundChooser {
     // (which would capture extra fixed CUDA graphs) for them while adaptive stopping is active.
     bool learned(size_t round) const override;
     double unscaled(size_t round, int context) const;  // the engine's (or the load's) cost
+    bool shared = false;                                // the session's rounds go out among other sessions'
     const RoundCostModel* engine = nullptr;           // null: the load's timings below
     const std::vector<double>* load = nullptr;
     const std::vector<double>* per_token = nullptr;

@@ -12,6 +12,26 @@
 
 namespace flyx {
 
+// Online Platt scaling p(y = 1 | x) = sigmoid(bias + slope * x): exact 2x2 projected online Newton steps on (1, x)
+// from the identity (bias 0, slope 1), the Fisher curvature decayed a sample, a gentle pull toward the identity, the
+// slope and bias kept within `Limits` (the slope projected first, the bias then fitted given it).  ConfidenceStopper
+// fits the head's top probability by it (x = logit(p_max)); TreeCalibration a drafted tree's edges, depth by depth.
+class PlattScaler {
+ public:
+  struct Limits {
+    float slope_lo, slope_hi, bias_lo, bias_hi;
+  };
+  float bias() const { return bias_; }
+  float slope() const { return slope_; }
+  float p(float x) const;
+  // One sample: feature x, outcome y (1 or 0).
+  void observe(float x, float y, const Limits& limits);
+
+ private:
+  float bias_ = 0.f, slope_ = 1.f;
+  float h00_ = 2.f, h01_ = 0.f, h11_ = 2.f;  // exact 2x2 Fisher curvature for (bias, slope)
+};
+
 class ConfidenceStopper {
  public:
   // Configure sorted verify checkpoints `widths` and their measured solo costs `costs_ms` (ms),
@@ -60,8 +80,8 @@ class ConfidenceStopper {
 
   flyx_stop_policy policy_{};
   double plain_ms_ = 1.0;
-  // Exact 2x2 Fisher curvature matrix for (bias, logit_p) Platt scaling.
-  float h00_ = 2.f, h01_ = 0.f, h11_ = 2.f;
+  // Platt scaling of the head's top probability: (w_bias, w_logit_p) of policy_.
+  PlattScaler platt_;
   // Renewal-reward throughput accumulators (lambda = lam_tok_ / lam_ms_).
   double lam_tok_ = 0.0, lam_ms_ = 0.0;
   // Prior bucket costs (from configure / update_costs) and per-bucket adaptive EWMA observations.

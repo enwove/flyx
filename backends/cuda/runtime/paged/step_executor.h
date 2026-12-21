@@ -104,8 +104,6 @@ struct StepExecStats {
   uint64_t d2h_bytes = 0;
   uint64_t pull_ops = 0;     // H2D cudaMemcpyAsync transfers issued (1 per contiguous CoalescedCopy run)
   uint64_t pull_pieces = 0;  // raw pull pieces transferred across those copies
-  uint64_t alloc_ops = 0;
-  uint64_t write_back_ops = 0;
   uint64_t release_ops = 0;
   uint64_t unreleased_pass_acquisitions = 0;  // acquisitions finish_pass had to retire itself (a walk bug; see M-2)
   uint64_t unreleased_pass_bytes = 0;
@@ -286,7 +284,6 @@ class StepExecutor {
   void enqueue_stage_piece(const StepPiece& p, size_t ring_off, size_t aligned_len);
   void submit_stage_copy(uint64_t seq, uint32_t ref_count, const uint8_t* src, uint8_t* dst, size_t bytes);
   void pump_stage_queue(int cur_step);
-  void issue_stage(const std::vector<StepPiece>& pieces);
   void wait_stage(uint64_t seq);
   void drain_stage_workers();
   size_t slot_for_issuer(int64_t issuer) const;

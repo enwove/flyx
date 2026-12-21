@@ -31,7 +31,7 @@ double cpu_seconds() {
 
 // Drain only work belonging to this sequence. The side streams can run past a node's compute work.
 void fence(flyx_seq* s) {
-  for (auto st : {s->st, s->stage_side.st, s->expert_side.st, s->gather_side.st, s->side.st})
+  for (auto st : {s->st, s->stage_side.st, s->expert_side.st, s->ahead_side.st, s->gather_side.st, s->side.st})
     if (st) CK(cudaStreamSynchronize(st));
 }
 }  // namespace
@@ -274,22 +274,6 @@ void BusBill::charge(flyx_seq* s, flyx_bus_class kind, int represents) {
   bill_.classes[kind].seconds += v.seconds * represents;
   phase_ = stamp;
 }
-BusBill::OpenMaintenance BusBill::open_session(flyx_bmodel* /*m*/, flyx_seq* /*s*/) {
-  return {};
-}
-
-void BusBill::take_open_maintenance(OpenMaintenance& open) {
-  if (!open.present) return;
-  valid_ &= open.valid;
-  bill_.shared_device = open.shared;
-  bill_.observed[FLYX_BUS_MAINTENANCE] = bill_.classes[FLYX_BUS_MAINTENANCE] = open.traffic;
-  bill_.observed_visits[FLYX_BUS_MAINTENANCE] = bill_.represented_visits[FLYX_BUS_MAINTENANCE] = 1;
-  if (owner_->verbose)
-    std::fprintf(stderr, "flyx-cuda: bus bill maintenance_steady_s=[%.9f,%.9f]\n",
-                 open.start_s, open.start_s + open.traffic.seconds);
-  open = {};
-}
-
 void BusBill::finish_copy_transition(flyx_seq* s) {
   fence(s);
   const auto end = read();

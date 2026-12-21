@@ -119,7 +119,10 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.head_dim = std::max(ws.head_dim, a.head_dim);
       ws.k_max = std::max({ws.k_max, a.hidden, q_dim});
       if (a.window == 0) ws.has_global_attn = true;
-      add_decode_once(ws, d, {a.q, a.k, a.v}, a.hidden);
+      if (a.gate == FLYX_GATE_SEPARATE)  // the backend stacks q | gate | k | v
+        add_decode_once(ws, d, {a.q, a.gate_w, a.k, a.v}, a.hidden);
+      else
+        add_decode_once(ws, d, {a.q, a.k, a.v}, a.hidden);
       add_decode_once(ws, d, {a.o}, q_dim);
       add_lora_part(ws, 3, max_lora_rank(a.lora), a.hidden, q_dim);
     } else if (blk.kind == FLYX_BLOCK_GDN) {
@@ -239,12 +242,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   };
   // The head runs on the pass's last row, a round's every row.
   auto head_ws = [H = d.hidden, ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-    const int hr = prefill ? 1 : rows;
-    uint64_t b = op_sizing::gemm_scratch_bytes(hr, H, ws.q8_parts, /*f32_rows=*/false, ws.need_glu);
-    b = align256(b) + uint64_t(hr) * uint64_t(H) * sizeof(float);
-    if (ws.lora > 0) b = align256(b) + uint64_t(hr) * uint64_t(ws.lora) * sizeof(float);
-    if (ws.lora_part > 0) b = align256(b) + uint64_t(std::min(hr, 256)) * uint64_t(ws.lora_part) * sizeof(float);
-    b = align256(b);
+    const uint64_t b = op_sizing::head_workspace_bytes(rows, H, ws, prefill);
     return {{"head", b, {{"head", b}}}};
   };
 
@@ -307,7 +305,8 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       an.dims.sliding_window = a.window;
       ModelTreeBuilder::add_dense_weights(an, lp + " attn dense",
                         node_bytes(d, {a.norm.w, a.q, a.k, a.v, a.o, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b, a.o_b,
-                                       a.sinks, a.has_post_norm ? a.post_norm.w : -1},
+                                       a.sinks, a.has_post_norm ? a.post_norm.w : -1,
+                                       a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1},
                                    spec.mixers[i]));
       KvCache kv{};
       kv.n_kv = a.n_kv;

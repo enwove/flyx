@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <set>
@@ -30,6 +31,7 @@
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/loader/expert_planes.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/row_pool.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
@@ -37,6 +39,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
+#include "backends/cuda/variants/prefill_shapes.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
@@ -735,6 +738,69 @@ int sticky_main() {
   return 0;
 }
 
+// The driver's loader threads (runtime/module_loading.h): a host's first call for the backend's API names them, the
+// count of the hardware threads the process may run on, in an environment that names none, and leaves an
+// environment's own count alone; named once a process, so a run of its own each (cuda_loader_test module-loading
+// [given]).  What the environment holds is read right after that first call, before any call of the test's own.
+// Nothing of the device is touched.  The backend names them on Linux alone.
+int module_loading_main(bool given) {
+  static_assert(loader_threads(0) == 1 && loader_threads(1) == 1 && loader_threads(6) == 6 &&
+                loader_threads(kMaxLoaderThreads) == kMaxLoaderThreads && loader_threads(64) == kMaxLoaderThreads);
+#if defined(__linux__)
+  constexpr char kVariable[] = "CUDA_BINARY_LOADER_THREAD_COUNT";
+  const auto held = [&] {
+    const char* v = std::getenv(kVariable);
+    return std::string(v ? v : "(unset)");
+  };
+  if (given) setenv(kVariable, "3", 1);
+  else unsetenv(kVariable);
+  flyx_backend_get_api();
+  const std::string after_entry = held();
+  const std::string want = given ? "3" : std::to_string(loader_threads(loader_cpus()));
+  const std::string said = configure_module_loading();
+  g_error = std::string(kVariable) + " " + after_entry + " after the backend's first call, which says: " + said;
+  require(after_entry == want, given ? "the environment's loader threads stay"
+                                     : "the backend's first call names the count of the process's hardware threads");
+  require(said.find(std::string(kVariable) + "=" + want + " ") == 0 &&
+              (said.find("the environment's") != std::string::npos) == given &&
+              (said.find("set by flyx:") != std::string::npos) == !given,
+          "a load's log says what the driver was given and by whom");
+  require(!module_loading_warning(), "named before CUDA started in the process: nothing to tell the user");
+  setenv(kVariable, "5", 1);
+  flyx_backend_get_api();
+  require(held() == "5" && said == configure_module_loading(), "named once a process: a later call changes nothing");
+  g_error.clear();
+#else
+  (void)given;
+  std::printf("  skip module loading: the backend names the driver's loader threads on Linux alone\n");
+#endif
+  return 0;
+}
+
+// A host that used CUDA before it asked for the backend's API: the driver read its environment when it started, so
+// the threads flyx names then come too late.  The load's log says so instead of claiming them, and the backend has a
+// line for the user (cuda_loader_test module-loading late: a run of its own, CUDA started by a call of the test's).
+int module_loading_late_main() {
+#if defined(__linux__)
+  constexpr char kVariable[] = "CUDA_BINARY_LOADER_THREAD_COUNT";
+  unsetenv(kVariable);
+  int devices = 0;
+  CK(cudaGetDeviceCount(&devices));
+  flyx_backend_get_api();
+  const std::string said = configure_module_loading();
+  const char* warning = module_loading_warning();
+  g_error = "the backend says: " + said + "; its warning: " + (warning ? warning : "(none)");
+  require(said.find("after CUDA had started") != std::string::npos && said.find("set by flyx:") == std::string::npos,
+          "a load's log says that the threads were named after CUDA had started");
+  require(warning && std::string(warning).find(kVariable) != std::string::npos,
+          "the backend's line for the user names the variable to set");
+  g_error.clear();
+#else
+  std::printf("  skip module loading: the backend names the driver's loader threads on Linux alone\n");
+#endif
+  return 0;
+}
+
 // plane_gap: room for 16 rows of K values, never less for a wider K, and 16 rows of each of the three planes in a
 // round set's first 2 MiB page up to K = 16384; the spacings measured (launch.cu) at the K of the shapes they were
 // measured on.  lay_out: a round set's 1..16-row GEMMs' planes first, planes_at into it (0, or an NVFP4 stack's on
@@ -807,6 +873,91 @@ void scratch_planes() {
                           end <= addr(s.pairs),
                       "another scratch's planes between its 8-bit staging and its pairs");
           }
+}
+
+// A round set with room for a group launch's inputs in 8 bits (ScratchRoom::round_q8: more than 16 rows of k_max):
+// q8 holds them, while the SwiGLU's rows stay 16 of k_max, and that is the room the views on them name (glu_inputs,
+// on the side stream's scratch too), inside the scratch.
+void scratch_group_room() {
+  auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  for (int k_max : {4608, 17408})
+    for (size_t inputs : {size_t(0), size_t(3) * 16 * 2304, size_t(3) * 16 * 17408 + 5}) {
+      const ScratchRoom room{inputs};
+      const size_t bytes = scratch_bytes(16, k_max, true, false, true, true, kPlanesStaged, room);
+      unsigned char* base = reinterpret_cast<unsigned char*>(uintptr_t(1) << 40);
+      const Scratch s = scratch_carve(base, bytes, 16, k_max, true, false, true, true, kPlanesStaged, room);
+      const size_t glu = size_t(16) * k_max, q8 = std::max(glu, (inputs + 31) / 32 * 32);
+      require(s.q8_round_cap == q8 && s.q8_glu_cap == glu, "a round's 8-bit rows: the inputs' room, the SwiGLU's 16");
+      for (const Scratch& g : {glu_inputs(s), glu_inputs(side_scratch(s))})
+        require(g.q8 == s.q8_glu && g.q8_scale == s.q8_glu_scale && g.q8_sums == s.q8_glu_sums &&
+                    g.q8_round_cap == glu,
+                "glu_inputs: the SwiGLU's rows and their room, not the inputs'");
+      require(addr(s.q8_glu_scale) + glu / 32 * sizeof(float) <= addr(s.q8_glu_sums) &&
+                  addr(s.q8_glu_sums) + glu / 16 * sizeof(float) <= addr(s.q8_glu) &&
+                  addr(s.q8_glu) + glu <= addr(s.round_parts) && addr(s.q8) + q8 <= addr(s.q8_scale) &&
+                  addr(s.q8_scale) + q8 / 32 * sizeof(float) <= addr(s.q8_glu_scale) &&
+                  addr(s.q8_sums) + q8 / 16 * sizeof(float) <= addr(s.q8_glu_scale) &&
+                  addr(s.side_parts) + s.side_parts_cap * sizeof(float) <= addr(base) + bytes,
+              "the rows, their scales and sums each in room of their own");
+      const Scratch in = group_input(s, 2, 16, int(q8 / 48));
+      require(in.q8 == s.q8 + 2 * 16 * (q8 / 48) && in.q8_round_cap == q8 - 2 * 16 * (q8 / 48),
+              "group_input: an input's rows after the inputs before it, the room left");
+    }
+}
+
+// The table a launch asks a table's own counts by (own_table) on a GPU that runs `tuning` as the table of compute
+// capability arch_cc (0: its own table, or the one the options name).
+int own_table_of(int tuning, int arch_cc) {
+  KernelOptions k;
+  k.tuning = tuning;
+  k.tuning_arch = arch_cc;
+  return own_table(k);
+}
+
+// The blocks a GPU asks L2 ahead from are its own table's (gemm_tuning_ahead_blocks): the count of the GPUs the table
+// names, 8 on the two whose rounds were timed; none where the table says none, though it inherits one that has a
+// count, and none on a GPU that runs a table as its architecture's (an sm_120 GPU no table names runs the RTX
+// 5090's).  And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide) and the
+// blocks of its wide rounds' relative attention: its table's.
+void tuning_ahead_blocks() {
+  const int rtx5090 = gemm_tuning_named("rtx5090");
+  require(rtx5090 >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 8 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 && gemm_tuning_ahead_blocks(-1) == 0,
+          "the tables' blocks that ask L2 ahead");
+  auto every = [](int, int) { return true; };  // (whatever kernels this build compiled the tables' for)
+  const char* const unnamed = "An sm_120 GPU no table names";
+  bool by_arch = false;
+  int arch_cc = -1;
+  require(gemm_tuning_for(unnamed, 120, &by_arch) == rtx5090 && by_arch &&
+              gemm_tuning_auto(unnamed, 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 120 &&
+              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 0,
+          "a GPU that runs the RTX 5090's table as its architecture's asks none");
+  require(gemm_tuning_auto("NVIDIA GeForce RTX 5090", 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 0 &&
+              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8,
+          "the RTX 5090 asks from its own table's blocks");
+  // The rows a launch of a wide round's packed GEMMs takes on the GPUs a table names: its own blocks_round_wide,
+  // else 16.
+  require(gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000")) == kRoundWideRows &&
+              gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000ws")) == 16 &&
+              gemm_tuning_round_wide(gemm_tuning_named("rtx5090")) == kRoundWideRows &&
+              gemm_tuning_round_wide(gemm_tuning_named("rtx5070")) == 16 &&
+              gemm_tuning_round_wide(gemm_tuning_named("h100sxm")) == 16 && gemm_tuning_round_wide(-1) == 16,
+          "the tables' rows a launch of a wide round takes");
+  // The least blocks a wide round's relative attention launch gives a row and KV head.
+  require(gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000")) == 5 &&
+              gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000ws")) == 0 &&
+              gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtx5090")) == 5 &&
+              gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_rel_round_wide_least(gemm_tuning_named("h100sxm")) == 0 &&
+              gemm_tuning_rel_round_wide_least(-1) == 0,
+          "the tables' blocks of a wide round's relative attention");
+  const int pro6000 = gemm_tuning_named("rtxpro6000");
+  require(gemm_tuning_auto("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, 120, &arch_cc, every) == pro6000 &&
+              arch_cc == 0,
+          "the RTX PRO 6000 Blackwell Server Edition runs its own table");
 }
 
 // A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
@@ -916,7 +1067,6 @@ void explicit_pinned_cap_sessions() {
 // machine busy with other programs can refuse a session whose room the lend alone says it has (serve's first start on a
 // PC running other builds: 6.52 GB asked, DXGI's room 7.0 GB, the driver out of memory (2)).  A commit room below what
 // a session pins is a pinned shortfall (pinned_short).
-// The CPU-path commit guard (check_cpu_path_host_commit) reads the same commit_room().
 void pinned_commit_bound() {
   CK(cudaSetDevice(0));
   remember_device(0);  // DXGI's lend of this device (not Windows: none)
@@ -957,17 +1107,54 @@ void pinned_commit_bound() {
   require(seq_size(&m, &layout, &tight) == 0 && tight.pinned_short > 0,
           ("one byte of commit leaves the session short of it (" + std::to_string(tight.pinned_short) + " bytes short)")
               .c_str());
-  // The CPU-path commit guard reads the same commit_room() (75% rule, no pinned_left reserve).
-  BackendOptions guard_opts;
-  guard_opts.host_room = 0;
-  std::string guard_why;
-  commit_room_for_test(10ull << 30);
-  require(!check_cpu_path_host_commit(guard_opts, 4ull << 30, 4ull << 30, &guard_why) && !guard_why.empty(),
-          "CPU-path commit guard rejects 8 GiB at 10 GiB forced commit room");
-  commit_room_for_test(20ull << 30);
-  require(check_cpu_path_host_commit(guard_opts, 4ull << 30, 4ull << 30, &guard_why),
-          "CPU-path commit guard accepts 8 GiB at 20 GiB forced commit room");
   commit_room_for_test(0);
+}
+
+// The outputs a block of loop_control's gate kernel takes for a launch's rows and controllers (loop_gate_outs): the
+// rule of the table the GPU is named in (gemm_tuning_loop_gate: the Workstation Edition's table inherits the Server
+// Edition's and the RTX 5070's the RTX 5090's, and neither names a rule; a GPU that runs a table as its
+// architecture's takes none of it); the kernel's rule where no count is named; of either rule two at most for a down
+// matrix in float32; the option's count before any of them; no more outputs than the rank.
+void tuning_loop_gate() {
+  KernelOptions o;
+  Launch L;
+  L.opt = &o;
+  int rank = 64;
+  bool down_f32 = false;
+  auto outs = [&](const char* table, int rows, int n, int arch_cc = 0) {
+    o.tuning = table ? gemm_tuning_named(table) : -1;
+    o.tuning_arch = arch_cc;
+    gemm_tuning_loop_gate(own_table(o), &o.loop_gate_two, &o.loop_gate_four);
+    return loop_gate_outs(L, rows, n, rank, down_f32);
+  };
+  require(outs("rtxpro6000", 1, 3) == 1 && outs("rtxpro6000", 2, 3) == 2 && outs("rtxpro6000", 5, 3) == 2 &&
+              outs("rtxpro6000", 6, 3) == 4 && outs("rtxpro6000", 5, 1) == 1 && outs("rtxpro6000", 6, 1) == 2 &&
+              outs("rtxpro6000", 17, 1) == 2 && outs("rtxpro6000", 18, 1) == 4,
+          "the RTX PRO 6000's gate blocks: two outputs from 6 rows times controllers, four from 18");
+  require(outs("rtx5090", 1, 3) == 1 && outs("rtx5090", 2, 3) == 2 && outs("rtx5090", 5, 3) == 2 &&
+              outs("rtx5090", 6, 3) == 4 && outs("rtx5090", 5, 1) == 1 && outs("rtx5090", 6, 1) == 2 &&
+              outs("rtx5090", 15, 1) == 2 && outs("rtx5090", 16, 1) == 4,
+          "the RTX 5090's gate blocks: two outputs from 6 rows times controllers, four from 16");
+  for (const char* table : {"rtxpro6000ws", "rtx5070", "h100sxm", static_cast<const char*>(nullptr)})
+    require(outs(table, 3, 3) == 1 && outs(table, 4, 3) == 2 && outs(table, 64, 3) == 2 && outs(table, 4, 2) == 2 &&
+                outs(table, 64, 1) == 1,
+            "a table that names no gate rule, and no table: two outputs for several controllers on four rows and more");
+  require(outs("rtx5090", 16, 3, 120) == 2 && outs("rtx5090", 16, 1, 120) == 1 &&
+              outs("rtxpro6000", 16, 3, 120) == 2 && outs("rtxpro6000", 16, 1, 120) == 1,
+          "a table run as an architecture's: none of its gate rule");
+  down_f32 = true;
+  require(outs("rtxpro6000", 16, 3) == 2 && outs("rtx5090", 16, 3) == 2 && outs("rtxpro6000", 1, 3) == 1 &&
+              outs(nullptr, 16, 3) == 2 && outs(nullptr, 2, 3) == 1,
+          "a down matrix in float32: two outputs at most by a table's rule and by the kernel's");
+  o.loop_gate_outs = 4;
+  require(outs("rtxpro6000", 1, 1) == 4 && outs(nullptr, 1, 1) == 4,
+          "option loop_gate_outs before the table's rule, for a down matrix in float32 too");
+  down_f32 = false;
+  require(outs("rtxpro6000", 1, 1) == 4 && outs(nullptr, 1, 1) == 4, "option loop_gate_outs before the table's rule");
+  rank = 3;
+  require(outs("rtxpro6000", 16, 3) == 2 && outs(nullptr, 1, 1) == 2, "no more outputs a block than the rank: 2 of 3");
+  rank = 1;
+  require(outs("rtxpro6000", 16, 3) == 1, "no more outputs a block than the rank: 1 of 1");
 }
 
 void residual_query_extent() {
@@ -1040,6 +1227,34 @@ void clustered_assistant_head() {
   require(supported(&m, g, &why), "an assistant head scored whole, of GGML blocks");
 }
 
+// Drafts pick from a 1-bit copy of a head of whole groups of 128 values and kDraftPickFloats tokens or more, bf16 or
+// packed, whatever its width, unless draft_head=full asks for the whole head.
+void sign_head_widths() {
+  BackendOptions o;
+  HeadBlock h;
+  h.vocab = 151936;
+  for (const bool packed : {false, true}) {
+    h.w = packed ? nullptr : reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
+    h.wb.data = packed ? reinterpret_cast<const uint8_t*>(uintptr_t(16)) : nullptr;
+    for (const int hidden : {2560, 4096, 5120, 6656, 8192, 16384}) {
+      h.hidden = hidden;
+      require(want_sign_head(h, o), "a head of any width a multiple of 128 picks from its 1-bit copy");
+    }
+    h.hidden = 5184;  // 81 groups of 64: not whole groups of 128
+    require(!want_sign_head(h, o), "a head of part of a group of 128 reads its whole rows");
+  }
+  h.hidden = 6656;
+  h.vocab = kDraftPickFloats - 1;
+  require(!want_sign_head(h, o), "a vocabulary under kDraftPickFloats reads the whole head");
+  h.vocab = 151936;
+  o.full_draft_head = true;
+  require(!want_sign_head(h, o), "draft_head=full reads the whole head");
+  o.full_draft_head = false;
+  h.w = nullptr;
+  h.wb.data = nullptr;
+  require(!want_sign_head(h, o), "a head of neither bf16 rows nor packed ones has no 1-bit copy");
+}
+
 // An FP8 cache is refused at load where its kernels do not take the attention's shape, head dim 512 (Gemma 4's global
 // layers) among them, with the shapes an FP8 cache takes.
 void fp8_cache_shapes() {
@@ -1061,6 +1276,67 @@ void fp8_cache_shapes() {
   a.hd = m.states.kv[0].hd = 256;
   a.rot = 64;
   require(supported(&m, a, &why), "an FP8 cache at head dim 256, 4 query heads a KV head");
+  // Qwen3-14B's global layers: 40 query heads over 8 KV heads of 128, 5 a KV head, which no grouped kernel has
+  a.hd = m.states.kv[0].hd = 128;
+  a.nh = 40;
+  a.nkv = m.states.kv[0].nkv = 8;
+  require(!supported(&m, a, &why) && why.find("an FP8 KV cache needs") != std::string::npos &&
+              why.find("5 (40 over 8) at head dim 128") != std::string::npos,
+          ("an FP8 cache of 5 query heads a KV head is refused, naming the block's shape: " + why).c_str());
+}
+
+// A target attention block of 5 query heads a KV head at head dim 128 (Qwen3-14B's), which the FP8 kernels lack: open
+// refuses its cache in FP8 (kv_fp8=1: an explicit --kv fp8), naming the shape, and opens it in binary16 (kv_fp8=0:
+// what the default K/V takes there, core/exec/engine.cpp load_unified).
+void target_kv_fp8_unsupported_shape() {
+  const flyx_backend_api* api = flyx_backend_get_api();
+  constexpr int H = 64, HD = 128, NH = 40, NKV = 8;
+  std::vector<uint16_t> w_q(size_t(NH * HD) * H, 0x3C00u);
+  std::vector<uint16_t> w_kv(size_t(NKV * HD) * H, 0x3C00u);
+  std::vector<uint16_t> w_o(size_t(H) * (NH * HD), 0x3C00u);
+  flyx_tensor_view views[3]{};
+  views[0].name = "q", views[0].dtype = FLYX_DT_BF16, views[0].ndim = 2;
+  views[0].shape[0] = NH * HD, views[0].shape[1] = H, views[0].data = w_q.data(), views[0].nbytes = w_q.size() * 2;
+  views[1].name = "kv", views[1].dtype = FLYX_DT_BF16, views[1].ndim = 2;
+  views[1].shape[0] = NKV * HD, views[1].shape[1] = H, views[1].data = w_kv.data(), views[1].nbytes = w_kv.size() * 2;
+  views[2].name = "o", views[2].dtype = FLYX_DT_BF16, views[2].ndim = 2;
+  views[2].shape[0] = H, views[2].shape[1] = NH * HD, views[2].data = w_o.data(), views[2].nbytes = w_o.size() * 2;
+  flyx_weight weights[3] = {{&views[0]}, {&views[1]}, {&views[2]}};
+  flyx_state st{};
+  st.kind = FLYX_STATE_KV, st.layers = 1, st.n_kv = NKV, st.head_dim = HD, st.draft = 0;
+  flyx_block blk{};
+  blk.kind = FLYX_BLOCK_ATTN;
+  blk.attn.hidden = H, blk.attn.n_heads = NH, blk.attn.n_kv = NKV, blk.attn.head_dim = HD;
+  blk.attn.theta = 10000.0, blk.attn.body_only = 1;
+  blk.attn.q = 0, blk.attn.k = 1, blk.attn.v = 1, blk.attn.o = 2;
+  blk.attn.q_norm.w = blk.attn.k_norm.w = blk.attn.norm.w = blk.attn.post_norm.w = -1;
+  blk.attn.kv = 0;
+  flyx_model_desc desc{};
+  desc.hidden = H, desc.vocab = 64, desc.weights = weights, desc.n_weights = 3;
+  desc.blocks = &blk, desc.n_blocks = 1, desc.states = &st, desc.n_states = 1;
+  flyx_open_options opts{};
+  opts.max_ctx = 64;
+
+  opts.kv_fp8 = 1;
+  flyx_bmodel* bm = nullptr;
+  const int refused = api->open(&desc, &opts, &bm);
+  const std::string why = refused != 0 && api->last_error() ? api->last_error() : "";
+  require(refused == -1 && bm == nullptr && why.find("an FP8 KV cache needs") != std::string::npos &&
+              why.find("5 (40 over 8) at head dim 128") != std::string::npos,
+          ("a target attention block of 5 query heads a KV head refuses kv_fp8=1 plainly (-1), naming its shape: " +
+           why)
+              .c_str());
+  if (bm) api->close(bm);
+
+  opts.kv_fp8 = 0;
+  bm = nullptr;
+  require(api->open(&desc, &opts, &bm) == 0 && bm != nullptr,
+          "the same target attention block opens under kv_fp8=0 (the default K/V's binary16)");
+  if (bm) {
+    require(bm->states.kv.size() == 1 && !bm->states.kv[0].fp8 && !bm->states.kv[0].draft,
+            "its target K/V cache is binary16");
+    api->close(bm);
+  }
 }
 
 // A draft attention block whose shape FP8 causal kernels reject (e.g. 12 query heads per KV head on an MTP layer
@@ -1259,20 +1535,135 @@ void drafters_beside_scaled_embedding() {
   }
 }
 
-// Sessions' rounds launch together only on the attention attn_rows runs: a plain block's, not one that reads
-// another block's K/V (kv_shared), whose w_in holds q alone.
+// Sessions' rounds launch together on every block run_batch supports (full AttnBlock parity, PerLayerInputBlock,
+// stateless GPU-resident/mapped MoeBlock) and refuse stateful blocks, indexed attention, and CPU/hybrid/pageable MoE.
 void batched_attention() {
+  float dummy_f = 1.f;
+  double dummy_d = 1.0;
   AttnBlock a;
   a.hd = 64;
   a.scale = 0.125f;  // 1 / sqrt(hd)
   Block blk = a;
   flyx_plan p{};
-  p.nodes = {flyx_node{FLYX_NODE_RUN, 0, 0}};
+  p.nodes = {flyx_node{FLYX_NODE_RUN, 0, 0, 0}};
   p.block = {&blk};
   require(batch_takes(&p), "a plain attention block's rounds are batched");
   a.kv_shared = true;
+  a.v_from_k = true;
+  a.v_eps = 1e-6f;
+  a.qkv_b = &dummy_f;
+  a.o_b = &dummy_f;
+  a.sinks = &dummy_f;
+  a.window = 128;
+  a.rope = &dummy_d;
+  a.scale = 1.f;
+  a.post_norm.w = &dummy_f;
+  a.gate = true;
   blk = a;
-  require(!batch_takes(&p), "an attention block reading another's K/V is not batched");
+  require(batch_takes(&p), "attention with biases, sinks, window, custom rope/scale, v_from_k, v_norm, kv_shared, "
+                           "post_norm and gate is batched");
+  a.body_only = true;
+  blk = a;
+  require(!batch_takes(&p), "a body_only attention block is not batched");
+  a.body_only = false;
+  a.index_state = 0;
+  blk = a;
+  require(!batch_takes(&p), "a QSA indexed attention block is not batched");
+
+  blk = PerLayerInputBlock{};
+  require(batch_takes(&p), "a PerLayerInputBlock is batched");
+
+  {
+    GdnBlock g;
+    blk = g;
+    require(batch_takes(&p), "a plain GdnBlock is batched");
+    g.body_only = true;
+    blk = g;
+    require(!batch_takes(&p), "a body_only GdnBlock is not batched");
+  }
+  {
+    MlpBlock f;
+    blk = f;
+    require(batch_takes(&p), "a plain MlpBlock is batched");
+    f.body_only = true;
+    blk = f;
+    require(!batch_takes(&p), "a body_only MlpBlock is not batched");
+  }
+
+  // Stateless GPU-resident and GPU-mapped MoE blocks are batched; stateful or CPU/hybrid/pageable MoE blocks are not.
+  {
+    MoeBlock e;
+    e.n_experts = 8;
+    e.top_k = 2;
+    e.mlp = 0;
+    e.router_in = &dummy_f;
+    e.expert_scale = &dummy_f;
+    e.post_norm.w = &dummy_f;
+    e.out_norm.w = &dummy_f;
+    e.down_b = &dummy_f;
+    e.router_logit_b = &dummy_f;
+    e.shared_inter = 64;
+    blk = e;
+    require(batch_takes(&p), "a stateless resident MoeBlock (Gemma 4 / gpt-oss / shared expert) is batched");
+
+    auto check_moe_refused = [&](auto mutate, const char* msg) {
+      MoeBlock bad = e;
+      mutate(bad);
+      blk = bad;
+      require(!batch_takes(&p), msg);
+    };
+    check_moe_refused([](MoeBlock& x) { x.body_only = true; }, "a body_only MoeBlock is not batched");
+    check_moe_refused([&](MoeBlock& x) { x.post_conv = &dummy_f; }, "a MoeBlock with post_conv is not batched");
+    check_moe_refused([](MoeBlock& x) { x.sconv = 0; }, "a MoeBlock with sconv state is not batched");
+    check_moe_refused([&](MoeBlock& x) { x.res_query = &dummy_f; }, "a MoeBlock with AttnRes is not batched");
+    check_moe_refused([](MoeBlock& x) { x.loop_rank = 1; }, "a MoeBlock with loop control is not batched");
+    check_moe_refused([](MoeBlock& x) { x.paged_any_cpu_compute = true; },
+                      "a MoeBlock with CPU cold experts is not batched");
+    check_moe_refused([](MoeBlock& x) { x.paged_any_pageable_cold = true; },
+                      "a MoeBlock with pageable cold experts is not batched");
+
+    // Paged MoE with ColdWorkExecutor policy checks.
+    flyx_bmodel m;
+    m.cpu_execution = std::make_unique<CpuExecution>();
+    p.m = &m;
+    MoeBlock paged_moe = e;
+    paged_moe.paged_groups.resize(1);
+    paged_moe.paged_all_resident = true;
+    blk = paged_moe;
+    require(batch_takes(&p), "an all-resident paged MoeBlock is batched");
+    paged_moe.paged_all_resident = false;
+    blk = paged_moe;
+    const void* key = &std::get<MoeBlock>(blk);
+    // No policy/mechanics registered -> default plan_work has run_cpu_path=true -> refused.
+    require(!batch_takes(&p), "a non-all-resident paged MoeBlock without mapped policy is not batched");
+    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_reads_ram, 0});
+    require(batch_takes(&p), "a paged GPU-mapped MoeBlock (gpu_reads_ram) is batched");
+    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_and_cpu, 128});
+    require(!batch_takes(&p), "a paged hybrid MoeBlock (gpu_and_cpu) is not batched");
+    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::cpu, 255});
+    require(!batch_takes(&p), "a paged CPU MoeBlock (cpu) is not batched");
+    p.m = nullptr;
+  }
+
+  blk = RelAttnBlock{};
+  require(!batch_takes(&p), "a RelAttnBlock is not batched");
+  blk = HcBlock{};
+  require(!batch_takes(&p), "an HcBlock is not batched");
+  blk = PleBlock{};
+  require(!batch_takes(&p), "a PleBlock is not batched");
+
+  // Stateful target nodes and HC mean taps are not batched.
+  blk = EmbedBlock{};
+  for (int kind : {FLYX_NODE_RES_RESET, FLYX_NODE_RES_MIX, FLYX_NODE_LOOP_PRELUDE, FLYX_NODE_LOOP_NEXT}) {
+    p.nodes = {flyx_node{kind, 0, 0, 0}};
+    p.block = {nullptr};
+    require(!batch_takes(&p), "a stateful residual/loop target node is not batched");
+  }
+  p.nodes = {flyx_node{FLYX_NODE_TAP, 0, 0, FLYX_TAP_HC_MEAN}};
+  p.block = {&blk};
+  require(!batch_takes(&p), "a FLYX_TAP_HC_MEAN tap node is not batched");
+  p.nodes = {flyx_node{FLYX_NODE_TAP, 0, 0, 0}};
+  require(batch_takes(&p), "a plain tap node is batched");
 }
 
 // A staging slot's chunk of GGML-block rows (pack_rows, expert_mat) is at most the slot in the file too, so the core's
@@ -1570,6 +1961,161 @@ void graph_room_hosted() {
   const size_t room86 = room_for_kernels(86, 200), room120 = room_for_kernels(120, 200);
   require(room120 < (size_t(2) << 20) && room86 > (size_t(2) << 20) && room86 > 2 * room120,
           "sm_8x round-graph room exceeds 2 MiB where sm_90+ stays below it");
+
+  // Batch graph share: only flat batch-eligible plans (< FLYX_MAX_ROWS rows, non-adaptive, non-tree, model without
+  // static serial blockers) contribute to batch_most; adaptive graphs never inflate the batch share.
+  {
+    BackendOptions options;
+    options.graphs = true;
+    flyx_bmodel m(options);
+    m.graph_prices = graph_prices(120);
+    m.batch = std::make_unique<BatchRounds>();
+    const size_t heads = kGraphHeadNodes * m.graph_prices.kernel;
+
+    flyx_plan plain{};
+    plain.m = &m;
+    plain.phase = FLYX_PHASE_ROUND;
+    plain.width = 0;
+    plain.max_rows = 1;
+    plan_lowered(&m, &plain);
+    plan_counted(&m, &plain, size_t(4) << 20);
+
+    flyx_plan adaptive{};
+    adaptive.m = &m;
+    adaptive.phase = FLYX_PHASE_ROUND;
+    adaptive.width = 15;
+    adaptive.max_rows = 16;
+    adaptive.has_draft = true;
+    adaptive.checkpoints = {3, 7, 11, 15};
+    adaptive.nodes = {flyx_node{FLYX_NODE_DRAFT, 0, 15, 0}};
+    adaptive.block = {nullptr};
+    plan_lowered(&m, &adaptive);
+    plan_counted(&m, &adaptive, size_t(28) << 20);
+
+    flyx_plan flat_subsumed{};
+    flat_subsumed.m = &m;
+    flat_subsumed.phase = FLYX_PHASE_ROUND;
+    flat_subsumed.width = 7;
+    flat_subsumed.max_rows = 8;
+    flat_subsumed.has_draft = true;
+    flat_subsumed.nodes = {flyx_node{FLYX_NODE_DRAFT, 0, 7, 0}};
+    flat_subsumed.block = {nullptr};
+    plan_lowered(&m, &flat_subsumed);
+    plan_counted(&m, &flat_subsumed, size_t(6) << 20);
+
+    flyx_seq s;
+    s.dry = true;
+    s.m = &m;
+    const size_t plain_round = (size_t(4) << 20) + heads;
+    const size_t flat7_round = (size_t(6) << 20) + heads;
+    const size_t adaptive_round = (size_t(28) << 20) + 4 * heads;
+    // flat_subsumed is subsumed for solo rounds, but still bounds batch_most (6 MiB), NOT the 28 MiB adaptive graph.
+    require(graph_keep(s) == plain_round + adaptive_round + flat7_round,
+            "graph_keep: batch share uses largest batchable flat round, never adaptive graph");
+
+    // Static serial blockers (QSA index_group, PLE, an AttnRes bank without its stack: needs_stack, and no
+    // BatchRounds::stack decided at open) zero the batch share completely; an AttnRes bank with its stack of shared
+    // rounds keeps it.
+    m.need.index_group = 64;
+    require(graph_keep(s) == plain_round + adaptive_round,
+            "graph_keep: QSA model reserves zero batch graph share");
+    m.need.index_group = 0;
+    m.need.max_bank = 4;
+    m.batch->stack = &kRelStack;
+    require(graph_keep(s) == plain_round + adaptive_round + flat7_round,
+            "graph_keep: AttnRes model keeps the batch graph share of its stack's shared rounds");
+    m.batch->stack = nullptr;  // (an adapter's: the open gives such a model no stack, rel_model)
+    require(graph_keep(s) == plain_round + adaptive_round,
+            "graph_keep: AttnRes model without its stack (an adapter's) reserves zero batch graph share");
+    m.need.max_bank = 0;
+    m.need.ple_embed = 64;
+    require(graph_keep(s) == plain_round + adaptive_round,
+            "graph_keep: PLE model reserves zero batch graph share");
+    m.need.ple_embed = 0;
+
+    // Under page_spill_auto, pinned mode runs the adaptive graph and pageable mode evicts it for subsumed flat plans:
+    // room keeps max(adaptive_pinned, sum_subsumed_flats), not their sum.
+    s.page_spill_auto = true;
+    s.copies = 8;
+    const size_t page_extra = (1 + size_t(s.copies)) * m.graph_prices.kernel + size_t(s.copies) * kGraphOtherBytes;
+    const size_t plain_paged = plain_round + page_extra;
+    const size_t flat7_paged = flat7_round + page_extra;
+    require(graph_keep(s) == plain_paged + std::max(adaptive_round, flat7_paged) + flat7_paged,
+            "graph_keep: page_spill_auto takes max(adaptive, subsumed flats) instead of summing both");
+
+    // A width=15 (16-row) flat plan alone cannot join a batch of n >= 2 within FLYX_MAX_ROWS, so batch share is 0.
+    forget_graphs(&m, &plain);
+    forget_graphs(&m, &adaptive);
+    forget_graphs(&m, &flat_subsumed);
+    s.page_spill_auto = false;
+    s.copies = 0;
+    flyx_plan wide15{};
+    wide15.m = &m;
+    wide15.phase = FLYX_PHASE_ROUND;
+    wide15.width = FLYX_MAX_ROWS - 1;
+    wide15.max_rows = FLYX_MAX_ROWS;
+    plan_lowered(&m, &wide15);
+    plan_counted(&m, &wide15, size_t(5) << 20);
+    require(graph_keep(s) == (size_t(5) << 20) + heads,
+            "graph_keep: FLYX_MAX_ROWS-row plan alone reserves zero batch graph share");
+    forget_graphs(&m, &wide15);
+  }
+}
+
+void replay_rows_right_sizing() {
+  BackendOptions options;
+  options.graphs = false;
+  options.pinned_host_mb = 0;
+  const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+
+  // 30 Qwen4-35B-shaped GDN layers: plain (1 row) vs 8-row drafter vs 16-row wide vs 64-row wide.
+  {
+    flyx_bmodel m(options);
+    m.hidden = 64;
+    m.vocab = 64;
+    m.wide_rows = FLYX_MAX_ROWS;
+    const GdnDims gd{16, 32, 128, 128, 4};
+    m.states.gdn.assign(30, gd);
+
+    flyx_seq_size sz_empty{}, sz_16{}, sz_8{}, sz_1{};
+    require(seq_size(&m, &layout, &sz_empty) == 0, "replay_rows: dry seq_size with no lowered round plans");
+    m.round_plan_rows = {1, FLYX_MAX_ROWS};
+    require(seq_size(&m, &layout, &sz_16) == 0 && sz_16.device == sz_empty.device,
+            "replay_rows: empty round_plan_rows falls back to wide_rows");
+    m.round_plan_rows = {1, 8};
+    require(seq_size(&m, &layout, &sz_8) == 0 && sz_8.device < sz_16.device,
+            "replay_rows: 8-row max plan shrinks GDN replay below 16-row allocation");
+    m.round_plan_rows = {1};
+    require(seq_size(&m, &layout, &sz_1) == 0 && sz_1.device < sz_8.device,
+            "replay_rows: 1-row plain plan shrinks GDN replay below 8-row allocation");
+    // 30 layers * 2 replay slots * 15 saved rows * 14400 floats * 4 B = 49.44 MiB (plus 120 KiB gdn_qn).
+    require(sz_16.device - sz_1.device >= (size_t(47) << 20),
+            "replay_rows: 1-row plain GDN model reclaims ~49 MiB vs 16-row allocation");
+
+    m.wide_rows = FLYX_MAX_WIDE_ROWS;
+    m.round_plan_rows = {1, FLYX_MAX_WIDE_ROWS};
+    flyx_seq_size sz_64{}, sz_64_cap16{};
+    require(seq_size(&m, &layout, &sz_64) == 0, "replay_rows: dry seq_size at wide_rows=64");
+    m.round_plan_rows = {1, 4, 8, FLYX_MAX_ROWS};
+    require(seq_size(&m, &layout, &sz_64_cap16) == 0 && sz_64.device - sz_64_cap16.device >= (size_t(150) << 20),
+            "replay_rows: wide_rows=64 model without wide lookup plans reclaims ~158 MiB GDN replay");
+  }
+
+  // ShortConv replay scales with widest lowered round plan too.
+  {
+    flyx_bmodel m(options);
+    m.hidden = 64;
+    m.vocab = 64;
+    m.wide_rows = FLYX_MAX_ROWS;
+    m.states.sconv.assign(8, ShortConvSpec{4, 4096});
+
+    flyx_seq_size sz_16{}, sz_1{};
+    m.round_plan_rows = {1, FLYX_MAX_ROWS};
+    require(seq_size(&m, &layout, &sz_16) == 0, "replay_rows: ShortConv dry seq_size at 16 rows");
+    m.round_plan_rows = {1};
+    require(seq_size(&m, &layout, &sz_1) == 0 && sz_16.device - sz_1.device >= (size_t(2) << 20),
+            "replay_rows: ShortConv plain plan shrinks replay below 16-row allocation");
+  }
 }
 
 // A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
@@ -3254,6 +3800,84 @@ void packed_drafter(bool compact) {
   require(std::string(held_precision({&lin})) == (compact ? "nvfp4" : "q8"), "a drafter's precision as it is held");
 }
 
+// An untied head of NVFP4 rows binds as the file's planes (HeadBlock::wn, no bf16 copy): the head_weights object
+// measures the planes' bytes (probe_packed_weight_bytes' measure-only bind), its draft logits read the same planes, its
+// 1-bit copy is made from them, and its fixups move both when the object moves.  A tied head, or a clustered assistant
+// head (its pick gathers bf16 rows), keeps its bf16 rows.
+void native_nvfp4_head() {
+  constexpr int V = 1100, K = 128;  // past kDraftPickFloats tokens; two GGML NVFP4 blocks a row
+  std::vector<uint8_t> file(size_t(V) * (K / 64) * 36);
+  flyx_tensor_view head_view{"output.weight", FLYX_DT_GGML_NVFP4, 2, {V, K}, file.data(), file.size()};
+  flyx_tensor_view table_view{"token_embd.weight", FLYX_DT_BF16, 2, {V, K}, nullptr, size_t(V) * K * 2};
+  flyx_weight weights[2] = {{&head_view}, {&table_view}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_HEAD;
+  blocks[0].head.hidden = K;
+  blocks[0].head.vocab = V;
+  blocks[0].head.w = 0;
+  blocks[0].head.norm.w = -1;
+  blocks[1].kind = FLYX_BLOCK_EMBED;
+  blocks[1].embed.table = 1;
+  blocks[1].embed.norm.w = -1;
+  flyx_model_desc desc{};
+  desc.n_weights = 2;
+  desc.weights = weights;
+  desc.n_blocks = 2;
+  desc.blocks = blocks;
+  desc.hidden = K;
+  desc.vocab = V;
+  BackendOptions options;
+  flyx_bmodel m(options);
+  m.hidden = K;
+  auto bind_head = [&](size_t* bytes) {
+    WeightLoader loader(&m, desc);
+    SlabSink sink{};
+    sink.measure_only = true;
+    m.slab_sink = &sink;
+    Block b = bind_single_block(loader, desc, 0, StateMap{}, DraftQuants{}, DraftQuant::kNone, false, nullptr, nullptr,
+                                -1, nullptr);
+    m.slab_sink = nullptr;
+    *bytes = sink.cursor;
+    return b;
+  };
+  auto align = [](size_t v) { return (v + 255) & ~size_t(255); };
+  const size_t planes = align(align(size_t(V) * K / 2) + size_t(V) * K / 16) + size_t(V) * sizeof(float);
+  const size_t widened = size_t(V) * K * sizeof(uint16_t);
+
+  size_t bytes = 0;
+  Block b = bind_head(&bytes);
+  HeadBlock& h = std::get<HeadBlock>(b);
+  require(!h.w && !h.wb.data && h.wn.q && h.wn.s && h.wn.rs && !h.wn.packed() && !h.wn.w,
+          "an untied NVFP4 head binds as its planes, no bf16 copy");
+  require(h.draft.q == h.wn.q && h.draft.s == h.wn.s && h.draft.rs == h.wn.rs, "its draft logits read the same planes");
+  require(bytes == planes && bytes < widened / 3, "the head object measures the planes' bytes, not bf16's");
+  require(want_sign_head(h, options), "its 1-bit copy is made from the planes");
+  std::vector<PagedFixup> fixups;
+  const auto* base = reinterpret_cast<const uint8_t*>(h.wn.q);  // the measure's first carve
+  collect_block_slab_fixups(b, base, bytes, &fixups);
+  std::vector<uint8_t> moved(bytes);
+  for (const PagedFixup& f : fixups) f.set(moved.data() + f.offset);
+  const size_t s_at = align(size_t(V) * K / 2), rs_at = align(s_at + size_t(V) * K / 16);
+  require(fixups.size() == 6 && h.wn.q == moved.data() && h.wn.s == moved.data() + s_at &&
+              reinterpret_cast<uint8_t*>(h.wn.rs) == moved.data() + rs_at && h.draft.q == h.wn.q &&
+              h.draft.s == h.wn.s && h.draft.rs == h.wn.rs,
+          "a moved head object moves the planes the head and its drafts read");
+
+  blocks[1].embed.table = 0;  // tied: the embedding's table
+  h = std::get<HeadBlock>(bind_head(&bytes));
+  require(h.w && !h.wn.q && !h.draft.q && bytes == widened, "a tied NVFP4 head keeps its bf16 rows");
+  blocks[1].embed.table = 1;
+
+  blocks[2].kind = FLYX_BLOCK_KV_SHARED_MTP;  // a clustered assistant head
+  blocks[2].kv_shared_mtp.head = 0;
+  blocks[2].kv_shared_mtp.target_head = 0;
+  blocks[2].kv_shared_mtp.centroids = 1;
+  blocks[2].kv_shared_mtp.n_centroids = 16;
+  desc.n_blocks = 3;
+  h = std::get<HeadBlock>(bind_head(&bytes));
+  require(h.w && !h.wn.q && bytes == widened, "a clustered assistant head keeps its bf16 rows");
+}
+
 void held_labels() {
   Lin dense, fp4, q8, q4k, unbound;
   dense.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
@@ -3276,7 +3900,7 @@ const char* fake_env(const char* name) {
 }
 
 const char* const kAliasNames[] = {"FLYX_SC_CLUSTER", "FLYX_MOE_VEC", "FLYX_WARM", "FLYX_EXPERT_PREFETCH", "FLYX_GUESS",
-                                   "FLYX_GUESS_K", "FLYX_SIDE_LOOP_MSG", "FLYX_SIDE_COMPANION", "FLYX_SIDE_KV"};
+                                   "FLYX_SIDE_LOOP_MSG", "FLYX_SIDE_COMPANION", "FLYX_SIDE_KV"};
 
 // The options a load gets from the legacy environment spellings and its options text (resolve_options).
 BackendOptions resolved(const char* text, std::vector<std::pair<const char*, const char*>> env) {
@@ -3295,7 +3919,7 @@ bool kernel_defaults(const KernelOptions& k) {
          def.guess_k == 4 && k.side_loop_msg && k.side_companion && k.side_kv;
 }
 
-// The nine options' environment spellings: unset, empty or not an integer leave the defaults (an empty value read as 0
+// The eight options' environment spellings: unset, empty or not an integer leave the defaults (an empty value read as 0
 // turned warming, the expert guesses and the side streams off before); an integer keeps its old meaning; the options
 // given (FLYX_BACKEND_OPTIONS, --backend-opt) override them; and a load reads them again, not once for the process.
 void env_aliases() {
@@ -3315,19 +3939,19 @@ void env_aliases() {
 
   const KernelOptions set = resolved(nullptr, {{"FLYX_SC_CLUSTER", "4"}, {"FLYX_MOE_VEC", "1"}, {"FLYX_WARM", "0"},
                                                {"FLYX_EXPERT_PREFETCH", "0"}, {"FLYX_GUESS", "0"},
-                                               {"FLYX_GUESS_K", "0"}, {"FLYX_SIDE_LOOP_MSG", "0"},
-                                               {"FLYX_SIDE_COMPANION", "0"}, {"FLYX_SIDE_KV", "0"}})
+                                               {"FLYX_SIDE_LOOP_MSG", "0"}, {"FLYX_SIDE_COMPANION", "0"},
+                                               {"FLYX_SIDE_KV", "0"}})
                                 .kernels;
   require(set.sc_cluster == 4 && set.moe_vec && set.warm == 0 && set.expert_prefetch == 0 && set.guess == 0 &&
-              set.guess_k == 0 && !set.side_loop_msg && !set.side_companion && !set.side_kv,
+              !set.side_loop_msg && !set.side_companion && !set.side_kv,
           "every variable read");
   // The integers' old meanings, in the options' values.
   const KernelOptions old = resolved(nullptr, {{"FLYX_SC_CLUSTER", "2"}, {"FLYX_MOE_VEC", "-3"}, {"FLYX_WARM", "-1"},
                                                {"FLYX_EXPERT_PREFETCH", "5"}, {"FLYX_GUESS", "21"},
-                                               {"FLYX_GUESS_K", "-2"}, {"FLYX_SIDE_LOOP_MSG", "2"}})
+                                               {"FLYX_SIDE_LOOP_MSG", "2"}})
                                 .kernels;
   require(old.sc_cluster == 1 && old.moe_vec && old.warm == kWarmAll && old.expert_prefetch == 1 && old.guess == 5 &&
-              old.guess_k == 0 && old.side_loop_msg,
+              old.side_loop_msg,
           "integers keep their old meanings");
   require(resolved(nullptr, {{"FLYX_SC_CLUSTER", "8"}, {"FLYX_GUESS", "-4"}}).kernels.guess == 0, "a negative guess");
 
@@ -3335,7 +3959,7 @@ void env_aliases() {
   const BackendOptions over =
       resolved("sc_cluster=8,moe_vec=0,warm=16,expert_prefetch=2,guess=9,guess_k=3,side_kv=1",
                {{"FLYX_SC_CLUSTER", "1"}, {"FLYX_MOE_VEC", "1"}, {"FLYX_WARM", "0"}, {"FLYX_EXPERT_PREFETCH", "0"},
-                {"FLYX_GUESS", "0"}, {"FLYX_GUESS_K", "0"}, {"FLYX_SIDE_KV", "0"}});
+                {"FLYX_GUESS", "0"}, {"FLYX_SIDE_KV", "0"}});
   const KernelOptions& k = over.kernels;
   require(k.sc_cluster == 8 && !k.moe_vec && k.warm == 16 && k.expert_prefetch == 2 && k.guess == 9 &&
               k.guess_k == 3 && k.side_kv,
@@ -3443,6 +4067,9 @@ void env_aliases() {
     require(is(load("moe_nvfp4_rounds=mma"), {kNvfp4RoundsMma, false, true}) &&
                 is(load("moe_vec=1"), {kNvfp4RoundsMma, false, true}) &&
                 is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
+                is(load("expert_path=mapped"), q8exact) &&
+                is(load("expert_path=mapped,expert_hybrid=0"), q8exact) &&
+                is(load("expert_path=mapped,moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
                 is(load("moe_nvfp4_rounds=vec"), {kNvfp4RoundsVec, false, true}) &&
                 is(load("moe_pairs_f16=0"), {kNvfp4RoundsQ8, true, false}) && is(load("moe_pairs_f16=auto"), q8exact),
             "NVFP4 decode: a given option keeps its value; the rest follow the bundle only where it holds");
@@ -3501,7 +4128,9 @@ void env_aliases() {
   // The options' own values: strict.
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "moe_nvfp4_rounds=1",
-                          "moe_nvfp4_rounds=", "moe_vec_rounds=vec", "moe_pairs_f16=2", "moe_pairs_f16="}) {
+                          "moe_nvfp4_rounds=", "moe_vec_rounds=vec", "moe_pairs_f16=2", "moe_pairs_f16=",
+                          "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "round_wide=24", "round_wide=0",
+                          "round_wide=64", "round_wide="}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
@@ -4263,14 +4892,343 @@ void nvfp4_experts_and_rates_keys() {
   }
 }
 
+// resolve_tuning leaves in the options how the GPU came by its table (kernels.tuning_arch), on this device: the
+// compute capability whose table it runs as an architecture's, and 0 for its own table, for a table the options
+// name and for none.  A launch tells a table's own rules from an architecture's by it.
+void tuning_resolved() {
+  std::string why;
+  BackendOptions o = resolved(nullptr, {});
+  o.kernels.tuning_arch = 77;
+  require(resolve_tuning(&o, &why) && o.kernels.tuning_arch != 77 && o.kernels.tuning_arch >= 0 &&
+              (o.kernels.tuning >= 0 || o.kernels.tuning_arch == 0),
+          "resolve_tuning: the options say whether the GPU runs its table as its architecture's");
+  BackendOptions none = resolved("tuning=defaults", {});
+  none.kernels.tuning_arch = 77;
+  require(resolve_tuning(&none, &why) && none.kernels.tuning == -1 && none.kernels.tuning_arch == 0,
+          "tuning=defaults: no table, and none run as an architecture's");
+  if (o.kernels.tuning >= 0) {
+    // the same table named by the options: the options' own, whatever GPU runs it
+    BackendOptions named = resolved(("tuning=" + std::string(gemm_tuning_name(o.kernels.tuning))).c_str(), {});
+    named.kernels.tuning_arch = 77;
+    require(resolve_tuning(&named, &why) && named.kernels.tuning == o.kernels.tuning &&
+                named.kernels.tuning_arch == 0,
+            "a table the options name is not run as an architecture's");
+    require(own_table(named.kernels) == o.kernels.tuning, "own_table: a table the options name");
+  }
+  // own_table: what a launch asks a table's own rules by.
+  KernelOptions k;
+  require(own_table(k) == -1 && own_table(none.kernels) == -1 &&
+              own_table(o.kernels) == (o.kernels.tuning_arch ? -1 : o.kernels.tuning),
+          "own_table: none without a table, this device's table only where the table names it");
+  k.tuning = 3, k.tuning_arch = 0;
+  require(own_table(k) == 3, "own_table: the GPU's own table");
+  k.tuning_arch = 120;
+  require(own_table(k) == -1, "own_table: none where the GPU runs the table as its architecture's");
+}
+
+// The options as open_model settles them on a GPU of this CUDA device name and compute capability (resolve_tuning,
+// then take_table_counts), with every table's kernels compiled: the table it runs, how it came by it, the table's
+// counts.
+BackendOptions settled_on(const char* device, int cc, const char* text = nullptr) {
+  BackendOptions o = resolved(text, {});
+  o.kernels.tuning =
+      gemm_tuning_auto(device, cc, cc, &o.kernels.tuning_arch, [](int, int) { return true; });
+  take_table_counts(&o);
+  return o;
+}
+
+// The options with a GPU table's counts (take_table_counts) after the options `text`: of `table` (null: none), as the
+// table of the GPU it names (arch_cc 0) or as the table a GPU of compute capability arch_cc runs as its
+// architecture's.
+BackendOptions taken(const char* table, const char* text, int arch_cc) {
+  BackendOptions o = resolved(text, {});
+  o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
+  o.kernels.tuning_arch = arch_cc;
+  take_table_counts(&o);
+  return o;
+}
+
+// What a GPU table sets in the options (take_table_counts), each count where no option gives it: its guessed experts
+// (guess_experts, prefetch_experts), its blocks that ask L2 ahead (ahead_blocks) and a wide round's launches
+// (blocks_round_wide, rel_round_wide_least); on the GPUs the table names, not on a GPU that runs it as its
+// architecture's; as the open settles them with a table named (resolve_tuning); and what the options' line says.
+void tuning_table_counts() {
+  // A GPU table's counts of guessed experts (guess_experts, prefetch_experts) apply unless the options name theirs.
+  require(!resolved(nullptr, {}).guess_k_given && !resolved(nullptr, {}).prefetch_k_given &&
+              resolved("guess_k=4", {}).guess_k_given && resolved("prefetch_k=0", {}).prefetch_k_given &&
+              !resolved("prefetch_k=0", {}).guess_k_given,
+          "guess_k and prefetch_k given by option");
+  // The table's counts go to the GPUs it names (the RTX PRO 6000 Blackwell's: five guessed experts in a one-row
+  // round; the RTX 5090's: six in a round of more rows), not to a GPU that runs the table as its architecture's (as
+  // every sm_120 GPU without a table runs the RTX 5090's: tuning_unlisted_device), nor past an option; a table that
+  // inherits another's rules has no count of its own.
+  const KernelOptions own;  // the options' defaults
+  const KernelOptions workstation = taken("rtxpro6000ws", nullptr, 0).kernels;
+  require(taken("rtxpro6000", nullptr, 0).kernels.guess_k == 5 &&
+              taken("rtxpro6000", nullptr, 120).kernels.guess_k == own.guess_k &&
+              taken("rtxpro6000", "guess_k=3", 0).kernels.guess_k == 3 && workstation.guess_k == own.guess_k &&
+              workstation.prefetch_k == own.prefetch_k &&
+              taken("rtx5090", "prefetch_k=8", 0).kernels.prefetch_k == 8,
+          "a table's counts of guessed experts: the GPUs it names, no option given");
+  // So does its count of blocks that ask L2 ahead (ahead_blocks), 0 to 64: a given 0 stands against the table's count,
+  // and the options' line says it.
+  require(!resolved(nullptr, {}).ahead_blocks_given && resolved(nullptr, {}).kernels.ahead_blocks == 0 &&
+              resolved("ahead_blocks=0", {}).ahead_blocks_given && resolved("ahead_blocks=64", {}).ahead_blocks_given &&
+              resolved("ahead_blocks=64", {}).kernels.ahead_blocks == 64 &&
+              describe(resolved("ahead_blocks=0", {})) == "ahead_blocks=0" &&
+              describe(resolved("ahead_blocks=8", {})) == "ahead_blocks=8",
+          "ahead_blocks given by option, and said where given");
+  // The rows a launch of a wide round's packed GEMMs takes (round_wide): 16 or the split kernel's; a GPU table's
+  // blocks_round_wide applies unless the option is given.  A build whose loaded code has no kernel of a launch of
+  // the split kernel's rows (a release build, for code that runs no GPU table that names blocks_round_wide:
+  // tables::bucket_runs) refuses those rows, naming the option, its value and what the build lacks.
+  require(!resolved(nullptr, {}).round_wide_given && resolved("round_wide=16", {}).round_wide_given &&
+              resolved("round_wide=16", {}).kernels.round_wide == 16,
+          "round_wide given: 16 rows a launch");
+  const bool wide_launch = gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows);
+  {
+    BackendOptions o;
+    std::string why;
+    if (parse_options("round_wide=32", &o, &why))
+      require(wide_launch && o.round_wide_given && o.kernels.round_wide == kRoundWideRows,
+              "round_wide=32 given: the split kernel's rows, where the loaded code has that kernel");
+    else
+      require(!wide_launch && why.find("round_wide=32") != std::string::npos &&
+                  why.find("is not compiled for loaded sm_") != std::string::npos,
+              ("round_wide=32 refused: only where the loaded code has no kernel of such a launch, saying so (" + why +
+               ")").c_str());
+  }
+  using Wide = std::array<int, 2>;
+  // The options' launches of a wide round: the rows a launch of its packed GEMMs takes, the least blocks its relative
+  // attention gives a row and KV head.
+  const auto wide = [](const BackendOptions& o) {
+    return Wide{round_wide_rows(Launch{nullptr, nullptr, &o.kernels}), o.kernels.rel_wide_least};
+  };
+  // take_table_counts: a wide round's table values go to the GPUs the table names, not to one that runs the table
+  // as its architecture's (every sm_120 GPU without a table runs the RTX 5090's: 16 rows a launch and the rule of a
+  // round of 16 rows there, tuning_unlisted_device), nor past option round_wide; a table without the entries (the
+  // Workstation Edition's, which inherits the Server Edition's rules) and no table: 16 rows a launch, no least blocks.
+  require(wide(taken("rtxpro6000", nullptr, 0)) == Wide{kRoundWideRows, 5} &&
+              wide(taken("rtxpro6000ws", nullptr, 0)) == Wide{16, 0} &&
+              wide(taken("rtx5070", nullptr, 0)) == Wide{16, 0} && wide(taken("h100sxm", nullptr, 0)) == Wide{16, 0} &&
+              wide(taken(nullptr, nullptr, 0)) == Wide{16, 0} &&
+              wide(taken("rtx5090", "round_wide=16", 0)) == Wide{16, 5} &&
+              (!wide_launch || wide(taken("rtx5090", "round_wide=32", 120)) == Wide{kRoundWideRows, 0}),
+          "a wide round's table values: the GPUs the table names, no option given");
+  // As open_model settles the options (resolve_tuning, then take_table_counts) with a table named:
+  // the named table's counts, whichever GPU runs the test.  A release build without a table's kernels for the
+  // loaded code refuses its name: that table's cell is left out.
+  {
+    struct Settled {
+      const char* text;
+      Wide wide;
+    };
+    int checked = 0, held = 0;
+    for (const Settled& c : {Settled{"tuning=rtxpro6000", {kRoundWideRows, 5}},
+                             Settled{"tuning=rtxpro6000,round_wide=16", {16, 5}},
+                             Settled{"tuning=rtxpro6000ws", {16, 0}}, Settled{"tuning=rtx5090", {kRoundWideRows, 5}},
+                             Settled{"tuning=defaults", {16, 0}}}) {
+      BackendOptions o = resolved(c.text, {});
+      std::string why;
+      if (!resolve_tuning(&o, &why)) {
+        require(why.find("is not compiled for") != std::string::npos, c.text);
+        continue;
+      }
+      take_table_counts(&o);
+      ++checked;
+      held += o.kernels.tuning_arch == 0 && wide(o) == c.wide;
+    }
+    require(checked > 0 && held == checked, "a named table's counts as the open settles them");
+  }
+  // The options' line (describe, -v) says an option a GPU's table sets where it was given, at its default too, and
+  // where its value is not the default: a table's (the RTX 5090's 32 rows a launch of a wide round), not the ones the
+  // table leaves at their defaults (its guessed experts).
+  require(describe(resolved("guess_k=4,prefetch_k=0,round_wide=16", {})) == "guess_k=4,prefetch_k=0,round_wide=16",
+          "the options a table sets: said where given, at their defaults too");
+  const std::string said = describe(taken("rtx5090", nullptr, 0));
+  require(said.find("round_wide=" + std::to_string(kRoundWideRows)) != std::string::npos &&
+              said.find("guess_k=") == std::string::npos,
+          ("the options a table sets: said where the table's value is not the default (" + said + ")").c_str());
+}
+
+// The far key tiles of relative-position attention are the counts of a GPU's own table (gemm_tuning_attn_far,
+// take_table_counts): the tiles from which a round's row takes them on binary16 tensor cores (option attn_round_far:
+// other bits for such a row than the float32 kernel's, so off on every GPU whose own table names none) and the rows
+// times far keys from which a prompt pass takes them on a kernel of their own (option attn_far_pairs: the same bits).
+// The two GPUs they were measured on take their tables'; no other table names attn_round_far; the Workstation
+// Edition, whose table inherits the Server Edition's, a GPU that runs a table as its architecture's and a GPU
+// without a table take neither count; an option given stands on any GPU, a 0 against a table's count too; and the
+// options' line says what a load runs.
+void tuning_attn_far() {
+  const KernelOptions own;  // the options' defaults
+  require(own.attn_round_far == 0 && own.attn_far_pairs == 0,
+          "the options' own: no far tile on tensor cores in a round, no far kernel in a prompt pass");
+  const BackendOptions pro = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120);
+  const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  require(pro.kernels.tuning == gemm_tuning_named("rtxpro6000") && pro.kernels.tuning_arch == 0 &&
+              pro.kernels.attn_round_far == 128 && pro.kernels.attn_far_pairs == 1 << 20,
+          "the RTX PRO 6000 Blackwell Server Edition takes its table's far tiles: a round's row from 128, a prompt "
+          "pass from 2^20 rows times far keys");
+  require(rtx5090.kernels.tuning == gemm_tuning_named("rtx5090") && rtx5090.kernels.tuning_arch == 0 &&
+              rtx5090.kernels.attn_round_far == 128 && rtx5090.kernels.attn_far_pairs == 1 << 20,
+          "the RTX 5090 takes its table's far tiles: a round's row from 128, a prompt pass from its own 2^20 rows "
+          "times far keys");
+  // No other table names attn_round_far, the count that changes bits (a new one comes with its GPU's timing and with
+  // the accuracy held for that GPU's caches); attn_far_pairs, which changes none, is any table's to name from its
+  // GPU's measurement; and a table run by a GPU it does not name gives neither.
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    int round_far = -1, far_pairs = -1;
+    gemm_tuning_attn_far(tuning, &round_far, &far_pairs);
+    const bool measured = name == "rtxpro6000" || name == "rtx5090";
+    require(measured ? round_far > 0 && far_pairs > 0 : round_far == 0,
+            ("table " + name + ": far tiles on tensor cores on the GPUs they were measured on alone").c_str());
+    gemm_tuning_attn_far(own_table_of(tuning, 120), &round_far, &far_pairs);
+    require(round_far == 0 && far_pairs == 0, ("table " + name + " as an architecture's: no far tiles").c_str());
+  }
+  int round_far = -1, far_pairs = -1;
+  gemm_tuning_attn_far(-1, &round_far, &far_pairs);
+  require(round_far == 0 && far_pairs == 0, "no table: no far tiles");
+  struct Device {
+    const char* name;
+    int cc;
+    const char* table;  // null: none
+    int arch;           // the compute capability it runs the table by; 0: by its name
+  };
+  for (const Device& d : {Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, "rtxpro6000ws", 0},
+                          Device{"An sm_120 GPU no table names", 120, "rtx5090", 120},
+                          Device{"NVIDIA GeForce RTX 5070 Ti", 120, "rtx5070ti", 0},
+                          Device{"NVIDIA B200", 100, nullptr, 0},
+                          Device{"NVIDIA H100 80GB HBM3", 90, "h100sxm", 0},
+                          Device{"NVIDIA L4", 89, "l4", 0},
+                          Device{"An sm_89 GPU no table names", 89, "rtx4080super", 89},
+                          Device{"NVIDIA GeForce RTX 3090", 86, "rtx3090", 0},
+                          Device{"NVIDIA A100-PCIE-40GB", 80, "a100pcie40gb", 0},
+                          Device{"NVIDIA A100-SXM4-80GB", 80, "a100pcie40gb", 80}}) {
+    const BackendOptions o = settled_on(d.name, d.cc);
+    require(o.kernels.tuning == (d.table ? gemm_tuning_named(d.table) : -1) && o.kernels.tuning_arch == d.arch,
+            (std::string(d.name) + ": the table it runs").c_str());
+    // a prompt pass's far kernel: by the count of the GPU's own table, where the table names the GPU
+    int own_round = -1, own_pairs = -1;
+    gemm_tuning_attn_far(o.kernels.tuning, &own_round, &own_pairs);
+    const int pairs = d.arch ? 0 : own_pairs;
+    require(o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == pairs &&
+                (pairs || describe(o) == "defaults"),
+            (std::string(d.name) + ": no far tile on tensor cores, a prompt pass's far kernel by its own table alone")
+                .c_str());
+    const BackendOptions given = settled_on(d.name, d.cc, "attn_round_far=96,attn_far_pairs=4096");
+    require(given.kernels.attn_round_far == 96 && given.kernels.attn_far_pairs == 4096,
+            (std::string(d.name) + ": the options' far tiles").c_str());
+  }
+  // The options given: over a table's counts, a 0 too, and said in the options' line; the tables' counts are said
+  // there as well (what the load runs).
+  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "attn_round_far=0,attn_far_pairs=0");
+  require(off.attn_round_far_given && off.attn_far_pairs_given && off.kernels.attn_round_far == 0 &&
+              off.kernels.attn_far_pairs == 0 &&
+              describe(off).find("attn_round_far=0") != std::string::npos &&
+              describe(off).find("attn_far_pairs=0") != std::string::npos,
+          "attn_round_far=0 and attn_far_pairs=0 stand against the table's counts, and are said");
+  const BackendOptions more = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, "attn_round_far=1");
+  require(more.kernels.attn_round_far == 1 && more.kernels.attn_far_pairs == 1 << 20,
+          "attn_round_far given, attn_far_pairs the table's");
+  require(!resolved(nullptr, {}).attn_round_far_given && !resolved(nullptr, {}).attn_far_pairs_given &&
+              describe(pro).find("attn_round_far=128") != std::string::npos &&
+              describe(pro).find("attn_far_pairs=1048576") != std::string::npos,
+          "a table's far tiles in the options' line");
+  // What takes a prompt pass to the far kernel: the launch's count against the pass's rows times the keys its last
+  // row has beyond the bias extent; never without a count, on a sliding-window layer or before the extent.
+  KernelOptions k;
+  Launch L;
+  L.opt = &k;
+  require(!rel_far_pass(L, 1 << 20, 4096, 1024, 0), "no count: no pass takes the far kernel");
+  k.attn_far_pairs = 1 << 20;
+  require(rel_far_pass(L, 1024, 1024, 1024, 0) && !rel_far_pass(L, 1023, 1024, 1024, 0) &&
+              rel_far_pass(L, 0, 4096, 1024, 0) && !rel_far_pass(L, 2048, 64, 1024, 0) &&
+              !rel_far_pass(L, 1 << 20, 4096, 1024, 1024) && !rel_far_pass(L, 0, 1024, 1024, 0),
+          "a pass takes the far kernel from the count's rows times far keys on, on a layer without a sliding window");
+  k.attn_far_pairs = 1;
+  require(rel_far_pass(L, 1024, 17, 1024, 0) && !rel_far_pass(L, 1000, 24, 1024, 0),
+          "a count of 1: every pass whose last row has a key beyond the bias extent");
+}
+
+// A GPU no table names runs the table that serves its architecture (an sm_120 one the RTX 5090's) for its GEMM
+// rules, and takes none of the rules that are the measurements of the GPUs a table names: no far tile on tensor
+// cores and no far kernel in a prompt pass (attn_round_far, attn_far_pairs), the options' own counts of guessed
+// experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks), the kernel's rule for the
+// loop gate's outputs (loop_gate_two, loop_gate_four), no [[rel_flash_block]] entry (the prompt-pass kernel's block
+// is a KV head's group with 64 rows of each head, as on a GPU without a table), the options' own launches of a wide
+// round (blocks_round_wide, rel_round_wide_least).  The RTX 5090 itself, by its name, takes each of them from the
+// same table.
+void tuning_unlisted_device() {
+  const int table = gemm_tuning_named("rtx5090");
+  const KernelOptions own;  // the options' defaults
+  const BackendOptions named = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions unlisted = settled_on("An sm_120 GPU no table names", 120);
+  require(table >= 0 && named.kernels.tuning == table && named.kernels.tuning_arch == 0 &&
+              unlisted.kernels.tuning == table && unlisted.kernels.tuning_arch == 120,
+          "an sm_120 GPU no table names runs the RTX 5090's table, as its architecture's");
+  require(own_table(named.kernels) == table && own_table(unlisted.kernels) == -1 && own_table(own) == -1,
+          "own_table: the table of the GPU it names, none on a GPU that runs it as its architecture's");
+  // the far key tiles
+  require(named.kernels.attn_round_far > 0 && named.kernels.attn_far_pairs > 0 &&
+              unlisted.kernels.attn_round_far == 0 && unlisted.kernels.attn_far_pairs == 0,
+          "an unlisted GPU: no far tile on tensor cores, no far kernel in a prompt pass");
+  // the guessed experts
+  require(named.kernels.prefetch_k == 6 && unlisted.kernels.guess_k == own.guess_k &&
+              unlisted.kernels.prefetch_k == own.prefetch_k,
+          "an unlisted GPU: the options' own counts of guessed experts");
+  // the blocks that ask L2 ahead
+  require(named.kernels.ahead_blocks == 8 && unlisted.kernels.ahead_blocks == own.ahead_blocks,
+          "an unlisted GPU: no block asks L2 ahead");
+  // the loop gate's outputs
+  require(unlisted.kernels.loop_gate_two == 0 && unlisted.kernels.loop_gate_four == 0,
+          "an unlisted GPU: no count for the loop gate's outputs");
+  require(named.kernels.loop_gate_two == 6 && named.kernels.loop_gate_four == 16,
+          "the RTX 5090: its table's counts for the loop gate's outputs");
+  // the prompt-pass kernel's block at Inkling-2-Mini's head shape (24 query heads over 8 KV heads of 128), asked as
+  // launch_rel_flash asks it, of the table the GPU runs and of the launch's own: the table has the entry (0: a head
+  // a block), an unlisted GPU does not take it (1: a pass of 4,096 rows on a sliding-window layer and on a
+  // full-context one)
+  auto block = [](const KernelOptions& k, bool fp8, int window) {
+    return rel_flash_block(k.tuning, own_table(k), 24, 8, 128, fp8, 16, 1024, window, 4096);
+  };
+  for (bool fp8 : {false, true})
+    for (int window : {1024, 0}) {
+      require(block(named.kernels, fp8, window) == 0,
+              "the RTX 5090: its table's [[rel_flash_block]] entry, a head a block");
+      require(rel_flash_block(table, table, 24, 8, 128, fp8, 16, 1024, window, 4096) == 0 &&
+                  block(unlisted.kernels, fp8, window) == 1,
+              "an unlisted GPU: no [[rel_flash_block]] entry of the table it runs (the group's block of 64 rows)");
+    }
+  // (Every own-table key and rule list of the tables is held here, `named` against `unlisted`.)
+  // a wide round's launches: the rows a launch of its packed GEMMs takes, the blocks its relative attention gives a
+  // row and KV head
+  require(named.kernels.round_wide == 32 && named.kernels.rel_wide_least == 5 &&
+              round_wide_rows(Launch{nullptr, nullptr, &unlisted.kernels}) ==
+                  round_wide_rows(Launch{nullptr, nullptr, &own}) &&
+              unlisted.kernels.rel_wide_least == own.rel_wide_least,
+          "an unlisted GPU: the options' own launches of a wide round");
+  // the same on the other architectures' tables that serve unlisted GPUs: none names an entry, and none is taken
+  for (const auto& [device, cc] : {std::pair{"An sm_89 GPU no table names", 89}, std::pair{"An sm_86 GPU", 86},
+                                   std::pair{"An sm_80 GPU", 80}}) {
+    const BackendOptions o = settled_on(device, cc);
+    require(o.kernels.tuning >= 0 && o.kernels.tuning_arch == cc && own_table(o.kernels) == -1 &&
+                o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == 0 &&
+                o.kernels.guess_k == own.guess_k && o.kernels.prefetch_k == own.prefetch_k &&
+                o.kernels.ahead_blocks == own.ahead_blocks,
+            (std::string(device) + ": its architecture's table, none of that table's own counts").c_str());
+  }
+}
 }  // namespace
 
 cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
-cudaError_t ddr_handoff_visit(uint32_t* mapped_ticket, const uint32_t* mapped_published, const uint32_t* mapped_abort,
-                              uint32_t* mapped_timed_out, uint32_t generation, uint64_t deadline_ns, cudaStream_t st);
 
 namespace {
-void ddr_handoff_bounded_cancel() {
+void ddr_mapped_read_smoke() {
   int dev = 0;
   cudaDeviceProp prop{};
   if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess ||
@@ -4278,34 +5236,8 @@ void ddr_handoff_bounded_cancel() {
     cudaGetLastError();
     return;
   }
-  void *host_words = nullptr, *dev_words = nullptr;
   cudaStream_t st = nullptr;
-  require(cudaHostAlloc(&host_words, 256, cudaHostAllocMapped) == cudaSuccess, "alloc mapped mailbox");
-  require(cudaHostGetDevicePointer(&dev_words, host_words, 0) == cudaSuccess, "device ptr for mailbox");
-  require(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "create stream for mailbox");
-  auto* hw = static_cast<uint32_t*>(host_words);
-  auto* dw = static_cast<uint32_t*>(dev_words);
-
-  // 1) Deadline exit: no host reply and abort=0 -> GPU exits after 5 ms and marks timed_out=1.
-  hw[0] = hw[16] = hw[32] = hw[48] = 0;
-  require(ddr_handoff_visit(dw, dw + 16, dw + 32, dw + 48, 1u, 5'000'000ull, st) == cudaSuccess,
-          "ddr_handoff_visit deadline launch succeeds");
-  require(cudaStreamSynchronize(st) == cudaSuccess, "ddr_handoff_visit deadline synchronizes cleanly");
-  require(std::atomic_ref<uint32_t>(hw[0]).load(std::memory_order_acquire) == 1u &&
-              std::atomic_ref<uint32_t>(hw[48]).load(std::memory_order_acquire) == 1u,
-          "ddr_handoff_visit records ticket and sets timed_out on deadline");
-
-  // 2) Host abort exit: host sets abort=1 -> GPU exits without timing out.
-  hw[0] = hw[16] = hw[32] = hw[48] = 0;
-  require(ddr_handoff_visit(dw, dw + 16, dw + 32, dw + 48, 1u, 5'000'000'000ull, st) == cudaSuccess,
-          "ddr_handoff_visit abort launch succeeds");
-  (void)cudaStreamQuery(st);
-  std::atomic_ref<uint32_t>(hw[32]).store(1u, std::memory_order_release);
-  require(cudaStreamSynchronize(st) == cudaSuccess, "ddr_handoff_visit abort synchronizes cleanly");
-  require(std::atomic_ref<uint32_t>(hw[48]).load(std::memory_order_acquire) == 0u,
-          "ddr_handoff_visit host abort exits before deadline");
-
-  // 3) ddr_mapped_read launch check + checksum verification.
+  require(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess, "create stream for mapped scan");
   constexpr size_t kBytes = 1u << 20;
   void *scan_host = nullptr, *scan_dev = nullptr;
   unsigned* check = nullptr;
@@ -4325,12 +5257,11 @@ void ddr_handoff_bounded_cancel() {
   cudaFree(check);
   cudaFreeHost(scan_host);
   cudaStreamDestroy(st);
-  cudaFreeHost(host_words);
 }
 
-// Worker-thread exceptions in expert_path_rates (best_pass, hybrid concurrent workers, ticketed visit driver) must be
-// caught, signal the owner/GPU immediately without hanging or calling std::terminate, leave the failed rate zero,
-// refrain from caching the incomplete probe, and allow a subsequent retry on the same machine key to succeed.
+// Worker-thread exceptions in expert_path_rates (best_pass) must be caught without calling std::terminate, leave the
+// failed rate zero, refrain from caching the incomplete probe, and allow a subsequent retry on the same machine key to
+// succeed.
 void probe_worker_exception_handling() {
   int dev = 0;
   cudaDeviceProp prop{};
@@ -4394,51 +5325,17 @@ void probe_worker_exception_handling() {
     require(dir_empty(), "stage 0 incomplete probe is not persisted to disk");
   }
 
-  // Stage 1: measure_hybrid_concurrent worker throws std::bad_alloc before publishing first chunk progress.
-  if (prop.canMapHostMemory) {
-    HookState st;
-    st.target_stage = 1;
-    st.target_worker = hybrid_pool_threads(o) >= 2 ? 1 : 0;
-    expert_path_probe_worker_hook_for_test(hook_fn, &st);
-    const char* src = nullptr;
-    const PathRates r = expert_path_rates(o, &src);
-    require(st.thrown.load() >= 1, "stage 1 fault hook fired in hybrid concurrent worker");
-    require(src && std::string(src) == "measured", "stage 1 failure reports measured");
-    require(r.hybrid_link_vec == 0.0 && r.hybrid_exact_vec == 0.0,
-            "stage 1 worker exception aborts hybrid concurrent probe without hanging");
-    require(dir_empty(), "stage 1 incomplete probe is not persisted to disk");
-  }
-
-  // Stage 2: measure_cpu_visit ticketed driver thread throws std::bad_alloc -> cancels GPU wait promptly.
-  double stage2_s = 0.0;
-  if (prop.canMapHostMemory) {
-    HookState st;
-    st.target_stage = 2;
-    st.target_worker = 0;
-    expert_path_probe_worker_hook_for_test(hook_fn, &st);
-    const char* src = nullptr;
-    const auto t0 = std::chrono::steady_clock::now();
-    const PathRates r = expert_path_rates(o, &src);
-    stage2_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    require(st.thrown.load() >= 1, "stage 2 fault hook fired in ticketed visit driver");
-    require(src && std::string(src) == "measured", "stage 2 failure reports measured");
-    require(r.cpu_ggml_r1 == 0.0 && r.cpu_gpu_r1 == 0.0, "stage 2 driver exception zeros visit rates");
-    require(dir_empty(), "stage 2 incomplete probe is not persisted to disk");
-  }
-
   // Retry after clearing hook must re-probe cleanly and populate cache + kept map.
   expert_path_probe_worker_hook_for_test(nullptr, nullptr);
   {
     const char* src = nullptr;
-    const auto t0 = std::chrono::steady_clock::now();
     const PathRates r = expert_path_rates(o, &src);
-    const double retry_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     require(src && std::string(src) == "measured", "retry after failed worker probes re-measures");
-    require(r.cpu_ggml > 0.0 && r.cpu_ggml_r1 > 0.0 && r.cpu_ggml_r4 > 0.0 && r.exact_vec > 0.0 && r.exact_q8 > 0.0,
-            "retry produces positive CPU, visit, and exact rates");
+    require(r.cpu_ggml > 0.0 && r.exact_vec > 0.0 && r.exact_q8 > 0.0 && r.exact_vec_gflops > 0.0 &&
+                r.exact_q8_gflops > 0.0,
+            "retry produces positive CPU, exact, and GFLOP/s rates");
     if (prop.canMapHostMemory) {
-      require(r.hybrid_link_vec > 0.0 && r.hybrid_exact_vec > 0.0, "retry produces positive hybrid rates");
-      require(stage2_s < retry_s + 3.5, "stage 2 driver exception cancels GPU handoff without waiting for 5s deadline");
+      require(r.link_mapped > 0.0, "retry produces positive mapped link rate");
     }
     require(!dir_empty(), "complete retry writes cache file to disk");
     const char* src2 = nullptr;
@@ -4610,14 +5507,14 @@ void probe_capability_failure_and_incomplete_disk_record() {
 
   const char* src2 = "";
   const PathRates r2 = expert_path_rates(o_cap, &src2);
-  require(std::string(src2) == "measured" && r2.link > 0 && r2.cpu_ggml_r1 > 0 && r2.exact_vec > 0 &&
-              r2.exact_q8 > 0 && std::filesystem::exists(file_cap),
-          "R2-M4: retry after capability error remeasures (not kept) and persists complete v5 record");
+  require(std::string(src2) == "measured" && r2.link > 0 && r2.exact_vec > 0 && r2.exact_q8 > 0 &&
+              r2.exact_vec_gflops > 0 && r2.exact_q8_gflops > 0 && std::filesystem::exists(file_cap),
+          "R2-M4: retry after capability error remeasures (not kept) and persists complete v7 record");
   const char* src3 = "";
   (void)expert_path_rates(o_cap, &src3);
   require(std::string(src3) == "kept", "R2-M4: complete measurement is kept in process cache");
 
-  // (2) Syntactically valid checksummed v5 disk record with zero required endpoints must be rejected and overwritten.
+  // (2) Syntactically valid checksummed v7 disk record with zero required endpoints must be rejected and overwritten.
   BackendOptions o_inc{};
   o_inc.expert_path_cache = dir.string();
   o_inc.cpu_brand = "r2_m4_incomplete_disk_unique";
@@ -4627,21 +5524,19 @@ void probe_capability_failure_and_incomplete_disk_record() {
 
   PathRates partial{};
   partial.link = 35.0;
+  partial.link_mapped = 0.0;  // missing mapped endpoint
   partial.cpu_threads = 4;
   partial.hybrid_threads = 2;
   partial.cpu_ggml = 22.0;
   partial.cpu_gpu = 0.0;
   partial.exact_vec = 0.0;  // missing required vec endpoint
   partial.exact_q8 = 12.0;
-  partial.cpu_ggml_r1 = 0.0;  // missing required visit endpoint
-  partial.cpu_ggml_r4 = 0.0;  // missing required visit endpoint
-  partial.cpu_gpu_r1 = 0.0;
-  partial.cpu_gpu_r4 = 0.0;
-  partial.link_mapped = 0.0;  // missing mapped endpoint
+  partial.exact_vec_gflops = 0.0;
+  partial.exact_q8_gflops = 100.0;
   const std::string encoded = encode_path_rates(k_inc, partial);
   PathRates check_dec{};
-  require(!encoded.empty() && decode_path_rates(encoded, k_inc, &check_dec) && check_dec.cpu_ggml_r1 == 0.0,
-          "R2-M4: fixture writes a syntactically valid checksummed incomplete v5 record");
+  require(!encoded.empty() && decode_path_rates(encoded, k_inc, &check_dec) && check_dec.exact_vec == 0.0,
+          "R2-M4: fixture writes a syntactically valid checksummed incomplete v7 record");
   {
     std::ofstream out(file_inc, std::ios::binary | std::ios::trunc);
     out.write(encoded.data(), std::streamsize(encoded.size()));
@@ -4649,32 +5544,32 @@ void probe_capability_failure_and_incomplete_disk_record() {
   }
   const char* src_inc = "";
   const PathRates r_inc = expert_path_rates(o_inc, &src_inc);
-  require(std::string(src_inc) == "measured" && r_inc.cpu_ggml_r1 > 0 && r_inc.cpu_ggml_r4 > 0 &&
-              r_inc.exact_vec > 0 && r_inc.exact_q8 > 0,
+  require(std::string(src_inc) == "measured" && r_inc.exact_vec > 0 && r_inc.exact_q8 > 0 &&
+              r_inc.exact_vec_gflops > 0 && r_inc.exact_q8_gflops > 0,
           "R2-M4: incomplete disk record is rejected and remeasured");
   const auto rewritten = interfaces::read_small_file(file_inc, 64u << 10);
   PathRates after{};
-  require(rewritten.has_value() && decode_path_rates(*rewritten, k_inc, &after) && after.cpu_ggml_r1 > 0 &&
-              after.cpu_ggml_r4 > 0 && after.exact_vec > 0,
-          "R2-M4: remeasured complete v5 record overwrites the incomplete disk file");
+  require(rewritten.has_value() && decode_path_rates(*rewritten, k_inc, &after) && after.exact_vec > 0 &&
+              after.exact_q8 > 0 && after.exact_vec_gflops > 0 && after.exact_q8_gflops > 0,
+          "R2-M4: remeasured complete v7 record overwrites the incomplete disk file");
 
-  // (3) Blocking #4: old v4 disk record is rejected by v5 decoder, and cold vs warmed v5 cache agrees on vec eligibility.
+  // (3) Blocking #4: old v6 disk record is rejected by v7 decoder, and cold vs warmed v7 cache agrees on rates.
   {
-    const auto v4_file = dir / ("v4-" + file_inc.filename().string().substr(3));
-    std::string v4_body = "flyx expert path rates 4\n";
+    const auto v6_file = dir / ("v6-" + file_inc.filename().string().substr(3));
+    std::string v6_body = "flyx expert path rates 6\n";
     const auto nl = encoded.find('\n');
-    v4_body += encoded.substr(nl + 1, encoded.rfind("sum ") - (nl + 1));
+    v6_body += encoded.substr(nl + 1, encoded.rfind("sum ") - (nl + 1));
     char sum[32];
     std::snprintf(sum, sizeof(sum), "sum %016llx\n",
-                  static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, v4_body.data(), v4_body.size())));
-    std::ofstream v4_out(v4_file, std::ios::binary | std::ios::trunc);
-    v4_out << v4_body << sum;
-    v4_out.close();
+                  static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, v6_body.data(), v6_body.size())));
+    std::ofstream v6_out(v6_file, std::ios::binary | std::ios::trunc);
+    v6_out << v6_body << sum;
+    v6_out.close();
     PathRates old_dec{};
-    require(!decode_path_rates(v4_body + sum, k_inc, &old_dec), "Blocking #4: v5 decoder rejects valid v4 rates file");
+    require(!decode_path_rates(v6_body + sum, k_inc, &old_dec), "Blocking #4: v7 decoder rejects old v6 rates file");
   }
   {
-    // Cold vs warmed v5 cache produces identical vec rates and resolve_expert_path choice.
+    // Cold vs warmed v7 cache produces identical vec/q8/mapped/GFLOP rates.
     BackendOptions o_vec{};
     o_vec.expert_path_cache = dir.string();
     o_vec.cpu_brand = "pr3_vec_consistency_unique";
@@ -4684,11 +5579,12 @@ void probe_capability_failure_and_incomplete_disk_record() {
     const PathRates cold_vec = expert_path_rates(o_vec, &s_cold);
     const char* s_warm = "";
     const PathRates warm_vec = expert_path_rates(o_vec, &s_warm);
-    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" &&
-                cold_vec.exact_vec > 0 && cold_vec.exact == cold_vec.exact_vec &&
-                warm_vec.exact == cold_vec.exact_vec && warm_vec.hybrid_exact == cold_vec.hybrid_exact_vec &&
-                warm_vec.hybrid_link == cold_vec.hybrid_link_vec,
-            "Blocking #4: cold and warmed v5 rates cache agree on vec rates and active selection");
+    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && cold_vec.exact_vec > 0 &&
+                warm_vec.exact_vec == cold_vec.exact_vec && warm_vec.exact_q8 == cold_vec.exact_q8 &&
+                warm_vec.link_mapped == cold_vec.link_mapped &&
+                warm_vec.exact_vec_gflops == cold_vec.exact_vec_gflops &&
+                warm_vec.exact_q8_gflops == cold_vec.exact_q8_gflops,
+            "Blocking #4: cold and warmed v7 rates cache agree on all measured rates");
   }
 }
 
@@ -5207,6 +6103,9 @@ void expert_group_delivery() {
 int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
+    if (argc > 2 && std::string(argv[1]) == "module-loading" && std::string(argv[2]) == "late")
+      return module_loading_late_main();
+    if (argc > 1 && std::string(argv[1]) == "module-loading") return module_loading_main(argc > 2);
     if (argc > 1 && std::string(argv[1]) == "decode-once") {
       decode_once_workspace_conditional();
       std::printf("cuda_loader_test decode-once: ok\n");
@@ -5284,9 +6183,17 @@ int main(int argc, char** argv) {
     layer_major_carried_enclosing_rows();
     residual_query_extent();
     scratch_planes();
+    scratch_group_room();
+    tuning_ahead_blocks();
+    tuning_resolved();
+    tuning_attn_far();
+    tuning_unlisted_device();
+    tuning_table_counts();
     drafter_dimensions();
     clustered_assistant_head();
+    sign_head_widths();
     fp8_cache_shapes();
+    target_kv_fp8_unsupported_shape();
     draft_kv_fp8_unsupported_falls_back_to_kv16();
     sparse_attention_head_dim();
     post_norm_adapters();
@@ -5306,6 +6213,7 @@ int main(int argc, char** argv) {
     copy_ring_shapes();
     copy_ring_auto();
     graph_room_hosted();
+    replay_rows_right_sizing();
     graph_host_copies();
     single_row_bank_and_gather();
     oom_paths();
@@ -5320,11 +6228,13 @@ int main(int argc, char** argv) {
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
     packed_drafter(true);
+    native_nvfp4_head();
+    tuning_loop_gate();
     held_labels();
     env_aliases();
     plan_facts_static_key_and_cache();
     nvfp4_experts_and_rates_keys();
-    ddr_handoff_bounded_cancel();
+    ddr_mapped_read_smoke();
     probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();
     probe_out_of_memory();

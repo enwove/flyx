@@ -34,6 +34,7 @@ constexpr size_t kQ8PartsFloats = size_t(6) << 20;
 // A round's GEMM whose streams are split among blocks: the most columns a launch takes (a wider layer, an output head,
 // takes slices of them in turn): the 27B's MLP gate and up in one run, 34816.
 constexpr int kRoundPartsColumns = 36864;
+static_assert(kRoundCounts == kRoundPartsColumns / 8, "a counter for each tile of 8 of a split launch's columns");
 constexpr uintptr_t kScratchAlign = 256;
 
 }  // namespace
@@ -86,11 +87,11 @@ struct Carve {
 // A round set's 1..16-row GEMMs' planes come first, plane_gap(K) apart, planes_at into it (a session's round set
 // starts its arena: build_seq): 0, or for an NVFP4 stack (RowNeeds::fp4, whose GEMMs read the high plane alone) its
 // GPU's table's nvfp4_planes_kib (the measurements: there).  Counters stay dedicated (kernels expect them zeroed
-// between launches); the other GEMM staging areas are mutually exclusive per launch (1..16-row round staging vs
-// >16-row 8-bit block GEMMs vs >16-row bf16/NVFP4/non-Q8 GEMMs) and share one union base, where another scratch's
-// planes lie one after the other.
+// between launches); the other GEMM staging areas are mutually exclusive per launch (the round kernels' 8-bit
+// staging, of 1..16 rows or a wide round's, vs >16-row 8-bit block GEMMs of a prompt pass vs >16-row bf16/NVFP4/non-Q8
+// GEMMs) and share one union base, where another scratch's planes lie one after the other.
 uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4,
-                  size_t planes_at, Scratch* s) {
+                  size_t planes_at, const ScratchRoom& room, Scratch* s) {
   Carve c{base};
   const bool first = planes_at != kPlanesStaged;
   s->planes_rows = std::min(rows, 16);
@@ -105,8 +106,14 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   // Dedicated zeroed tile counters and per-row scales (tiny, shared across paths).
   s->row_scale = c.take<float>(size_t(std::max(rows, 16) + 3) / 4 * 4, 16);
   // Shared by split Q8 round GEMMs (k_round_blocks_split) and fused relative-attention round combine (k_rel_round_gqa).
-  s->round_count_cap = kRoundPartsColumns / 8;
+  s->round_count_cap = kRoundCounts;
   s->round_count = c.take<int>(s->round_count_cap, 16);
+  // The NVFP4 TMA GEMM's split partial sums (ScratchRoom::fp4_parts): dedicated as the counters are, so no staging
+  // area a launch's inputs may lie in (a wide round's rows, a GLU's) is ever written under them.
+  if (room.fp4_parts) {
+    s->fp4_parts_cap = room.fp4_parts;
+    s->fp4_parts = c.take<float>(room.fp4_parts, 256);
+  }
   if (rows > 16 && q8_parts) s->q8_count = c.take<int>(kQ8Tiles, 16);
   if (q8_parts) {
     s->side_count_cap = kSideColumns / 8;
@@ -114,14 +121,17 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   }
   const uintptr_t work = (c.at + kScratchAlign - 1) / kScratchAlign * kScratchAlign;
 
-  // Branch 1: 8-bit block-weight staging (q8, q8_scale) followed by either >16-row q8_parts OR <=16-row round staging
-  // (the planes where not first, pairs, q8_sums, q8_glu, round_parts, side_parts).  A single launch never runs both >16
-  // and <=16 rows.
+  // Branch 1: 8-bit block-weight staging (q8, q8_scale) followed by either a prompt pass's q8_parts (more than 16
+  // rows) OR the round kernels' staging (the planes where not first, pairs, q8_sums, q8_glu, round_parts,
+  // side_parts).  A pass takes one of them: its 8-bit GEMMs are the round kernels at 1..16 rows and in a round of any
+  // rows (a wide round's: Launch::round_rows; gemm_blocks.cu), else the prompt pass's, which alone read q8_parts.
   Carve cq{work};
-  const size_t q8 = size_t(std::max(rows, 16)) * k_max;
+  // A round's rows: 16 of k_max, or more where a group launch's inputs or a wide round's rows take them
+  // (ScratchRoom::round_q8).
+  s->q8_round_cap = std::max(size_t(16) * k_max, (room.round_q8 + 31) / 32 * 32);
+  const size_t q8 = std::max(size_t(std::max(rows, 16)) * k_max, s->q8_round_cap);
   s->q8 = cq.take<int8_t>(q8, 256);
   s->q8_scale = cq.take<float>(q8 / 32, 16);  // 16-byte aligned: k_round_blocks_warps reads 4 groups' at once
-  s->q8_round_cap = size_t(16) * k_max;
   const uintptr_t q_tail = (cq.at + kScratchAlign - 1) / kScratchAlign * kScratchAlign;
 
   Carve cb{q_tail};
@@ -134,13 +144,15 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   if (!first) s->planes = ca.take<bf16>(planes, 256);
   s->pairs_cap = pairs_values(rows, k_max);
   s->pairs = ca.take<uint16_t>(s->pairs_cap, 256);
-  s->q8_sums = ca.take<float>(size_t(k_max), 16);  // a round's: 16 rows, K / 16 each
+  s->q8_sums = ca.take<float>(s->q8_round_cap / 16, 16);  // a round's: a sum each 16 values
   // a round's GLU in 8 bits, beside the gate|up GEMM's input (Launch::glu)
-  s->q8_glu_scale = ca.take<float>(size_t(16) * k_max / 32, 256);
-  s->q8_glu_sums = ca.take<float>(size_t(k_max), 256);
-  s->q8_glu = ca.take<int8_t>(size_t(16) * k_max, 256);
+  s->q8_glu_cap = size_t(16) * k_max;
+  s->q8_glu_scale = ca.take<float>(s->q8_glu_cap / 32, 256);
+  s->q8_glu_sums = ca.take<float>(s->q8_glu_cap / 16, 256);
+  s->q8_glu = ca.take<int8_t>(s->q8_glu_cap, 256);
   if (q8_parts) {  // a round's split streams (k_round_blocks_split): 4 sets of 16 rows, kRoundPartsColumns a launch
-    s->round_parts_cap = size_t(4) * 16 * kRoundPartsColumns;
+    // (a wide round's launch: of its rows, ScratchRoom::wide_rows)
+    s->round_parts_cap = size_t(4) * std::clamp(room.wide_rows, 16, kRoundWideRows) * kRoundPartsColumns;
     s->round_parts = ca.take<float>(s->round_parts_cap, 256);
     s->side_parts_cap = size_t(4) * 16 * kSideColumns;  // a launch on the side stream (side_scratch)
     s->side_parts = ca.take<float>(s->side_parts_cap, 256);
@@ -178,16 +190,17 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
 }
 }  // namespace
 
-size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4, size_t planes_at) {
+size_t scratch_bytes(int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4, size_t planes_at,
+                     const ScratchRoom& room) {
   Scratch s;
-  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, &s);
+  return lay_out(0, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, room, &s);
 }
 
 Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu,
-                      bool need_q4, size_t planes_at) {
+                      bool need_q4, size_t planes_at, const ScratchRoom& room) {
   Scratch s;
   const uintptr_t base = reinterpret_cast<uintptr_t>(mem);
-  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, &s);
+  const uintptr_t end = lay_out(base, rows, k_max, q8_parts, f32_rows, need_glu, need_q4, planes_at, room, &s);
   if (base % kScratchAlign || end - base > bytes) {  // a sizing bug in the caller, not a condition to recover from
     std::fprintf(stderr, "flyx-cuda: scratch for %d rows of %d needs %zu bytes from a %zu-byte boundary, has %zu\n",
                  rows, k_max, size_t(end - base), size_t(kScratchAlign), bytes);
@@ -196,8 +209,9 @@ Scratch scratch_carve(void* mem, size_t bytes, int rows, int k_max, bool q8_part
   return s;
 }
 
-Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, size_t planes_at) {
-  Scratch s = scratch_carve(mem, bytes, rows, k_max, q8_parts, f32_rows, true, true, planes_at);
+Scratch scratch_in(void* mem, size_t bytes, int rows, int k_max, bool q8_parts, bool f32_rows, size_t planes_at,
+                   const ScratchRoom& room) {
+  Scratch s = scratch_carve(mem, bytes, rows, k_max, q8_parts, f32_rows, true, true, planes_at, room);
   // The tiles' counters start at zero; every GEMM leaves them so.  Waited for: callers launch on streams that do
   // not wait for the default one.
   if ((s.q8_count && cudaMemset(s.q8_count, 0, kQ8Tiles * sizeof(int)) != cudaSuccess) ||
@@ -215,6 +229,7 @@ Scratch glu_inputs(const Scratch& s) {
   g.q8 = s.q8_glu;
   g.q8_scale = s.q8_glu_scale;
   g.q8_sums = s.q8_glu_sums;
+  g.q8_round_cap = s.q8_glu_cap;
   return g;
 }
 
@@ -224,6 +239,34 @@ Scratch side_scratch(const Scratch& s) {
   g.round_parts_cap = s.side_parts_cap;
   g.round_count = s.side_count;
   g.round_count_cap = s.side_count_cap;
+  g.fp4_parts = nullptr;  // one set of NVFP4 split sums a round set: a launch beside the main stream takes whole tiles
+  g.fp4_parts_cap = 0;
+  return g;
+}
+
+Scratch planes_scratch(const Scratch& s, bf16* planes, int rows, int K) {
+  Scratch g = s;
+  g.planes = planes;
+  g.planes_rows = rows;
+  g.planes_k = K;
+  g.planes_gap = size_t(rows) * size_t(K);
+  return g;
+}
+
+Scratch group_input(const Scratch& s, int input, int rows, int K) {
+  const size_t at = size_t(input) * size_t(rows) * size_t(K);
+  check_fits(at + size_t(rows) * size_t(K), s.q8_round_cap, "a group's input in 8 bits");
+  return round_rows_from(s, size_t(input) * size_t(rows), K);  // (an input's rows after those of the inputs before)
+}
+
+Scratch round_rows_from(const Scratch& s, size_t row0, int K) {
+  const size_t at = row0 * size_t(K);
+  check_fits(at, s.q8_round_cap, "a wide round's rows in 8 bits");
+  Scratch g = s;
+  g.q8 = s.q8 + at;
+  g.q8_scale = s.q8_scale + at / 32;
+  g.q8_sums = s.q8_sums + at / 16;
+  g.q8_round_cap = s.q8_round_cap - at;
   return g;
 }
 
@@ -239,16 +282,17 @@ void check_fits(size_t n, size_t cap, const char* what) {
 // to bf16 in the prefill GEMM's input buffer, or in float32 where the scratch
 // has room for them (NVFP4 inputs: the W4A4 kernels round once);
 // q8 (GGML block weights with 8-bit inputs): in 8 bits where the block
-// kernels read them, a round's layout with its sums up to 16 rows, a prefill
-// pass's beyond.
+// kernels read them, a round's layout with its sums up to 16 rows and for a
+// wide round's rows (Launch::round_rows), a prefill pass's beyond.
 Out split_out(const Launch& L, int rows, int K, bool q8) {
   const Scratch& sc = scratch(L);
   if (q8) {
-    check_fits(size_t(rows) * K, rows <= 16 ? sc.q8_round_cap : sc.abuf_cap, "a fused producer in 8 bits");
+    const bool round = rows <= 16 || L.round_rows;
+    check_fits(size_t(rows) * K, round ? sc.q8_round_cap : sc.abuf_cap, "a fused producer in 8 bits");
     Out o{nullptr, nullptr, nullptr, nullptr};
     o.q8 = sc.q8;
     o.q8_d = sc.q8_scale;
-    o.q8_sums = rows <= 16 ? sc.q8_sums : nullptr;
+    o.q8_sums = round ? sc.q8_sums : nullptr;
     o.q8_k = K;
     return o;
   }

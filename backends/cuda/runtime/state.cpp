@@ -19,7 +19,6 @@
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/vmm.h"
-#include "backends/cuda/runtime/vmm_demand.h"
 #include "core/interfaces/op_sizing.h"
 #include "flyx/gemm_tables.inc"
 #include "flyx/kv_storage.h"
@@ -28,6 +27,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 
 void flyx_seq::DemandBufDeleter::operator()(flyx::cuda::VmmDemandBuf* p) const noexcept { delete p; }
 
@@ -240,6 +240,39 @@ bool experts_take_q8(const Block& blk) {
 }
 }  // namespace
 
+std::vector<PassRingCache> window_pass_ring_caches(const flyx_bmodel* m) {
+  const std::vector<char> drafter = drafter_owned_blocks(m);
+  std::vector<PassRingCache> out;
+  for (size_t i = 0; i < m->states.kv.size(); ++i) {
+    const KvSpec& k = m->states.kv[i];
+    if (k.window <= 0 || k.draft || k.layers != 1 || k.sparse) continue;
+    const int kv = int(i);
+    PassRingCache c{kv, k.window, k.nkv, k.hd, k.fp8, false};
+    bool read = false, other = false;
+    for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+      const Block& blk = m->blocks[bi];
+      if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv) {
+        // A drafter's step (Gemma 4's assistant) reads the session's ring after the pass, as it would have been.
+        if (drafter[bi]) continue;
+        other = other || a->window <= 0 || a->index_state >= 0;
+        read = true;
+        c.window = std::max<int64_t>(c.window, a->window);
+        c.read_later = c.read_later || a->kv_shared;
+      } else if (const auto* r = std::get_if<RelAttnBlock>(&blk); r && r->kv == kv) {
+        other = true;  // rel_attn_layer writes its wide passes in pieces of its ring
+      } else if (const auto* d = std::get_if<DSparkLayer>(&blk); d && d->kv == kv) {
+        other = true;
+      } else if (const auto* f = std::get_if<DFlashBlock>(&blk); f && f->kv == kv) {
+        other = true;
+      } else if (const auto* e = std::get_if<Eagle4Block>(&blk); e && e->attn.kv == kv) {
+        other = true;
+      }
+    }
+    if (read && !other) out.push_back(c);
+  }
+  return out;
+}
+
 RowNeeds row_needs(const flyx_bmodel* m) {
   RowNeeds n;
   int k = 0;  // largest GEMM K
@@ -335,6 +368,9 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (r->window == 0) n.kv_dyn = std::max(n.kv_dyn, r->nkv * r->conv);
       n.max_loop_rank = std::max(n.max_loop_rank, r->loop_rank);
       if (r->res_push && r->loop_rank == 0) ++pass0_pushes;
+      // (a skeleton's shaped block has no projections bound to tell by, and the group's room and the ahead stream
+      // are settled here, once, before materialize_from_disk binds them: asked for every such block)
+      n.round_q8 = std::max(n.round_q8, size_t(kRoundGroupInputs) * FLYX_MAX_ROWS * size_t(r->hidden));
       n.lora = std::max(n.lora, 3 * r->lora.rank);  // q|gate|rel's; k's, v's and o's one at a time after
       lora_part(3, r->lora.rank, r->hidden, q_dim);
       ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank, r->lora.rank});
@@ -451,6 +487,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   // Settled here once, so a prefill workspace quote reads them without a look over the blocks.
   n.load_q8 = hc_made_q8(m, n) || (n.q8_drafter && !n.q8_target);
   n.decode_once_from = decode_once_first_width(m);
+  n.pass_rings = window_pass_ring_caches(m);
   return n;
 }
 
@@ -464,39 +501,15 @@ int max_drafts(const Block& drafter) {
 
 namespace {
 // The MoE stage buffer of a set of R rows: one buffer whose views alias (q8_a with q8_d and q8_s, bf16_a, a4), as big
-// as the most any expert kernel stages at once.  Every kernel that stages takes a chunk's rows (moe_chunk_rows: 256,
-// the whole pass where every MoE layer is gpt-oss's, RowNeeds::moe_mxfp4, or none has an NVFP4 expert,
-// RowNeeds::moe_pass), in 8 bits or bf16 (stage_elems values); a prompt pass of a model with NVFP4 experts more: the
-// bf16 rows of the whole pass for the 16-row kernel (moe_nvfp4=1, or 2 where moe_w4a4 does not run), or the FP4 input
-// planes of the whole pass (moe_nvfp4=2 on sm_120a: moe_a4_bytes of gate|up's rows and of down's pairs, in turn).  A
-// model whose every MoE layer is gpt-oss's stages bf16 rows only where they take bf16 inputs (RowNeeds::moe_bf16); in
-// 8 bits or MXFP8 its rows are q8_a's and q8_d's, and it has no bf16_a.  stage_elems (and bf16_a, of 2 bytes a value)
-// is a whole pass's only where a block's kernels take it so (stage_pass_block); a model of GGML blocks of other types
-// alone keeps 256 rows of it and holds a pass in the 8-bit views (1.375 bytes a value), whose kernels read no other.
-// Part of the prefill scratch: ensure_prefill_rows allocates (and the fit sees) what this says, for any R.
-struct MoeStage {
-  size_t elems = 0, q8_elems = 0, q8_d_at = 0, q8_s_at = 0, bytes = 0;
-  bool a4 = false;
-  bool bf16 = true;  // bf16_a: stage_elems bf16 values
-};
-// The rows a chunk of the expert GEMMs takes: 256 (the scratch's size bounded), a pass's rows at once where every
-// MoE block's experts are MXFP4 pass experts (RowNeeds::moe_mxfp4: gpt-oss's), whose kernels give a row the same bits
-// at any rows an expert gets (moe_mxfp4_mxfp8_pass, moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass): each expert's weights
-// read once a pass, not once every 256 rows.  The same where no MoE block has an NVFP4 expert (RowNeeds::moe_pass),
-// for GGML blocks of other types (moe_blocks_q8_wide) and bf16 experts (moe_bf16_pass): 26B-A4B's 200K-token prompt on
-// an RTX PRO 6000, its experts 30 -> 21 s; the staged rows grow with the chunk (passes of 4096 rows: 46 MB in bf16,
-// from 3; 32 in 8 bits).  NVFP4 experts keep chunks of 256.
-int moe_chunk_rows(const flyx_bmodel* m, int R) {
-  return m->need.moe_mxfp4 || m->need.moe_pass ? R : std::min(R, 256);
-}
-void bind_moe_stage(MoeScratch& sc, const MoeStage& stage, uint8_t* base, const flyx_bmodel* m, int R) {
+// as the most any expert kernel stages at once (exact layout in prefill_workspace_layout.h::compute_moe_stage_layout).
+void bind_moe_stage(MoeScratch& sc, const MoeStageLayout& stage, uint8_t* base, const flyx_bmodel* m, int R) {
   sc.q8_a = reinterpret_cast<int8_t*>(base);
   sc.q8_d = reinterpret_cast<float*>(base + stage.q8_d_at);
   sc.q8_s = reinterpret_cast<float*>(base + stage.q8_s_at);
   sc.bf16_a = stage.bf16 ? reinterpret_cast<bf16*>(base) : nullptr;
   sc.stage_elems = stage.elems;
   sc.prompt_q8_elems = stage.q8_elems;
-  sc.chunk_rows = moe_chunk_rows(m, R);
+  sc.chunk_rows = stage.chunk_rows;
   sc.mxfp4_passes = m->need.moe_mxfp4;
   sc.group_rows = R;
   if (stage.a4) {
@@ -513,38 +526,26 @@ bool nvfp4_pass_stage_bf16(const flyx_bmodel* m, int R) {
   const int mode = m->opt.kernels.moe_nvfp4;
   return m->need.moe_nvfp4 && R > FLYX_MAX_ROWS && mode >= 1 && !(mode == 2 && moe_w4a4_supported());
 }
-MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
+MoeStageSpec moe_stage_spec(const flyx_bmodel* m, int R, bool prefill) {
   const RowNeeds& n = m->need;
-  const size_t H = size_t(m->hidden), I = size_t(n.moe_inter), K = size_t(n.moe_topk);
-  const size_t chunk = size_t(moe_chunk_rows(m, R));
-  auto align256 = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
-  MoeStage st;
-  // The bf16 view's rows: a chunk's where a kernel takes stage_elems values of one (stage_pass_block), else 256, the
-  // chunks every model had before a pass went through GGML blocks at once: those kernels check the 8-bit views alone
-  bool whole = false;
+  MoeStageSpec s;
+  s.hidden = m->hidden;
+  s.moe_inter = n.moe_inter;
+  s.moe_topk = n.moe_topk;
+  s.moe_mxfp4 = n.moe_mxfp4;
+  s.moe_pass = n.moe_pass;
+  s.moe_nvfp4 = n.moe_nvfp4;
+  s.moe_bf16 = n.moe_bf16;
   for (const Block& blk : m->blocks)
-    if (const auto* e = std::get_if<MoeBlock>(&blk)) whole = whole || stage_pass_block(*e);
-  const size_t wide = whole ? chunk : std::min(chunk, size_t(256));
-  st.elems = std::max(wide * H, wide * K * I);
-  size_t a4_bytes = 0;
+    if (const auto* e = std::get_if<MoeBlock>(&blk)) s.stage_whole_pass = s.stage_whole_pass || stage_pass_block(*e);
+  s.nvfp4_pass_bf16 = nvfp4_pass_stage_bf16(m, R);
   const int mode = m->opt.kernels.moe_nvfp4;
-  if (prefill && n.moe_nvfp4 && R > FLYX_MAX_ROWS && mode >= 1) {
-    if (nvfp4_pass_stage_bf16(m, R))
-      st.elems = std::max({st.elems, size_t(R) * H, size_t(R) * K * I});
-    else
-      a4_bytes = std::max(moe_a4_bytes(R, int(H)), moe_a4_bytes(R * n.moe_topk, int(I)));
-  }
-  // The 8-bit views hold a chunk's rows, and a prompt pass's packed MMQ inputs, without a bf16 array of that size.
-  st.q8_elems = std::max({st.elems, chunk * H, chunk * K * I,
-                          prefill ? size_mul(size_t(R), n.moe_mmq_inputs) : size_t(0)});
-  const size_t q8_a = align256(st.q8_elems), q8_d = align256((st.q8_elems + 31) / 32 * sizeof(float));
-  const size_t q8_s = align256((st.q8_elems + 15) / 16 * sizeof(float));
-  st.q8_d_at = q8_a;
-  st.q8_s_at = q8_a + q8_d;
-  st.bf16 = !n.moe_mxfp4 || n.moe_nvfp4 || n.moe_bf16;
-  st.bytes = std::max({st.bf16 ? st.elems * sizeof(bf16) : 0, q8_a + q8_d + q8_s, a4_bytes});
-  st.a4 = a4_bytes > 0;
-  return st;
+  s.nvfp4_pass_a4 = prefill && n.moe_nvfp4 && R > FLYX_MAX_ROWS && mode >= 1 && !s.nvfp4_pass_bf16;
+  s.moe_mmq_inputs = n.moe_mmq_inputs;
+  return s;
+}
+MoeStageLayout moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
+  return compute_moe_stage_layout(moe_stage_spec(m, R, prefill), R, prefill);
 }
 }  // namespace
 
@@ -600,9 +601,20 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   // Decode round buffers (in session arena).
   const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
   const size_t planes = n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
+  ScratchRoom room;
+  room.round_q8 = n.round_q8;  // a round's group launches (rel_attn_layer)
+  // An NVFP4 stack's split TMA GEMMs' partial sums, as many as its GPU's table's split rules keep (none where they
+  // name no split configuration; other stacks' NVFP4 GEMMs take whole tiles, the same bits).
+  room.fp4_parts = n.fp4 ? gemm_tuning_nvfp4_split_floats(m->opt.kernels.tuning) : 0;
+  if (R > FLYX_MAX_ROWS && n.q8) {
+    // A wide round's rows in 8 bits, staged at once (regions/linear.cpp: gemm), a group launch's inputs of them,
+    // and the split kernel's partial sums of the rows one of its launches takes.
+    room.round_q8 = std::max(n.round_q8 / FLYX_MAX_ROWS * size_t(R), size_t(R) * size_t(n.k_max));
+    room.wide_rows = std::min(R, kRoundWideRows);
+  }
   {
-    const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, false, false, false, planes);
-    b->scratch = scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, false, false, false, planes);
+    const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, false, false, false, planes, room);
+    b->scratch = scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, false, false, false, planes, room);
   }
   b->tokens = static_cast<int*>(alloc(across_layers(sizeof(int))));
   b->choice = static_cast<int*>(alloc(size_t(R) * sizeof(int)));
@@ -672,11 +684,15 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->moe_w = f(size_t(R) * n.moe_topk);
     if (b->gather_rows > 0) {
       const int pairs = b->gather_rows * n.moe_topk;
+      const int id_rows = std::max(b->gather_rows, std::min(R, FLYX_MAX_ROWS));
+      const int id_pairs = id_rows * n.moe_topk;
+      b->gather_id_rows = id_rows;
       b->gather_buf_bytes = paged_gather_bytes(m, pairs);
-      b->gather_ids = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
-      b->gather_slot = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
+      b->gather_ids = static_cast<int*>(alloc(size_t(id_pairs) * sizeof(int)));
+      b->gather_slot = static_cast<int*>(alloc(size_t(id_pairs) * sizeof(int)));
     }
-    b->moe_guess = f(size_t(n.moe_experts) + size_t(H));
+    // The experts' scores moe_prefetch guesses from, then the mixed rows moe_guess_scores reads the first of.
+    b->moe_guess = f(size_t(n.moe_experts) + size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(H));
     const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
     const size_t gu_floats = size_t(R) * size_t(n.moe_topk) * gu_or_down;
     b->moe_gu = f(gu_floats);
@@ -686,7 +702,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
         alloc(size_t(moe_task_room(m->opt.kernels.tuning, R * n.moe_topk, n.moe_experts, R)) * sizeof(MoeTask)));
     b->moe_sc.n_tasks = static_cast<int*>(alloc(kMoeTaskClasses * sizeof(int)));
     b->moe_sc.down_buf = b->moe_gu;
-    const MoeStage stage = moe_stage_size(m, R, false);
+    const MoeStageLayout stage = moe_stage_size(m, R, false);
     auto* stage_base = static_cast<uint8_t*>(alloc(stage.bytes));
     bind_moe_stage(b->moe_sc, stage, stage_base, m, R);
   }
@@ -858,6 +874,17 @@ void carve_prefill(const flyx_bmodel* m, int rows, LayerMajor* lm, RowBufs* buff
     buffers->in_embed_rows = reinterpret_cast<int32_t*>(inputs + size_t(rows) * m->hidden * sizeof(float));
     buffers->in_pos3d = buffers->in_embed_rows + rows;
   }
+  // A plan's own buffers: the pass rings of its passes' rows at once (a sub-pass's in layer-major order), which its
+  // passes past a session's sliding-window ring room write and read those caches through (window_pass_ring); in the
+  // set, so every quote of a plan's own buffers holds them.  None in the shared buffers, nor without such a cache.
+  if (lm->pass_rings) {
+    const int at_once = lm->sub_rows ? lm->sub_rows : rows;
+    const PassRingLayout rings = pass_ring_layout(m->need.pass_rings, int(m->states.kv.size()), at_once);
+    if (rings.bytes) {
+      buffers->pass_rings = static_cast<uint8_t*>(take(size_t(rings.bytes)));
+      buffers->pass_ring_rows = at_once;
+    }
+  }
 }
 }  // namespace
 
@@ -902,526 +929,169 @@ size_t prefill_part_floats(const flyx_bmodel* m, int R, int enclosing_rows) {
   return part;
 }
 
+static_assert(sizeof(MoeTask) == ws_sizing::kMoeTaskBytes, "MoeTask size must match op_sizing::kMoeTaskBytes");
+static_assert(kMoeTaskClasses == ws_sizing::kMoeTaskClasses, "kMoeTaskClasses must match op_sizing");
+static_assert(kLoopGates == ws_sizing::kLoopControlGates, "kLoopGates must match op_sizing");
+static_assert(kLoraEarlyRows == ws_sizing::kLoraEarlyRows, "kLoraEarlyRows must match op_sizing");
+static_assert(kQ8Tiles == ws_sizing::detail::kQ8PrefillTiles, "kQ8Tiles must match op_sizing");
+static_assert(kSideColumns == ws_sizing::detail::kSideStreamColumns, "kSideColumns must match op_sizing");
+static_assert(kPrefillSplits == ws_sizing::detail::kPrefillAttentionSplits, "kPrefillSplits must match op_sizing");
+static_assert(kRoundSplits == ws_sizing::detail::kRoundAttentionSplits, "kRoundSplits must match op_sizing");
+static_assert(kQsaDecodeSplits == ws_sizing::detail::kQsaDecodeSplits, "kQsaDecodeSplits must match op_sizing");
+
+PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind,
+                                                 bool is_global, bool has_loop, int moe_experts) {
+  const RowNeeds& n = m->need;
+  PrefillWorkspaceSpec spec;
+  spec.hidden = m->hidden;
+  spec.k_max = n.k_max;
+  spec.proj = n.proj;
+  spec.act = n.act;
+  spec.gdn_o = n.gdn_o;
+  spec.q = n.q;
+  spec.attn_state = n.attn_state;
+  spec.split_state = n.split_state;
+  spec.lora = n.lora;
+  spec.lora_part = n.lora_part;
+  spec.lora_moe = n.lora_moe;
+  spec.cx = n.cx;
+  spec.ckv = n.ckv;
+  spec.mtp = n.mtp;
+  spec.glu = n.glu;
+  spec.q8 = n.q8;
+  spec.f32_rows = m->opt.kernels.prefill_fp4;
+  spec.has_feats = n.feats > 0;
+  spec.ple_embed = n.ple_embed;
+  spec.ple_input = n.ple_input;
+  spec.ple_heads = n.ple_heads;
+  spec.hc_streams = n.hc_streams;
+  spec.index_proj = n.index_proj;
+  spec.max_bank = n.max_bank;
+  spec.max_loop_rank = n.max_loop_rank;
+  spec.rel_q = n.rel_q;
+  spec.max_rel_extent = n.max_rel_extent;
+  spec.sink = n.sink;
+  spec.kv_dim = n.kv_dim;
+  spec.kv_dyn = n.kv_dyn;
+  spec.moe_experts = n.moe_experts;
+  spec.moe_topk = n.moe_topk;
+  spec.moe_inter = n.moe_inter;
+  spec.rows = R;
+  spec.kind = kind;
+  spec.is_global = is_global;
+  spec.has_loop = has_loop;
+  spec.op_moe_experts = moe_experts;
+
+  const int s_rows = prefill_scratch_rows(kind, R, n.mtp, n.hc_streams);
+  decode_once_stage_need(m, s_rows, &spec.decode_once_codes_bytes, &spec.decode_once_scales_bytes);
+
+  if (kind == WorkspaceOpKind::moe || (kind == WorkspaceOpKind::generic && n.moe_experts > 0)) {
+    const int mr = prefill_moe_rows(kind, R, n.moe_mxfp4);
+    spec.moe_stage = moe_stage_spec(m, mr, /*prefill=*/true);
+    spec.moe_task_room = size_t(moe_task_room(m->opt.kernels.tuning, mr * n.moe_topk, n.moe_experts, mr));
+  }
+  if (kind == WorkspaceOpKind::rel_attn || kind == WorkspaceOpKind::generic) {
+    spec.part_floats = prefill_part_floats(m, R, enclosing_rows);
+  }
+  if (kind == WorkspaceOpKind::generic && !m->states.gdn.empty()) {
+    const int Rg = std::max(R, gdn_chunk_rows());
+    for (const GdnDims& gd : m->states.gdn)
+      spec.gdn_pre_floats = std::max(spec.gdn_pre_floats, GdnBufs::prefill(Rg, gd).floats());
+  }
+  if (kind == WorkspaceOpKind::drafter_context) {
+    if (const int at = m->drafters.dflash_block(); at >= 0) {
+      const auto& df = block<DFlashBlock>(m, at);
+      spec.dflash_stage_taps = df.n_taps;
+      spec.dflash_target_hidden = df.target_hidden;
+    }
+  }
+  return spec;
+}
+
+void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceSpec& spec,
+                                   const PrefillWorkspaceLayout& lay, void* base, RowBufs* b) {
+  if (!lay.scratch.empty()) {
+    void* mem = lay.scratch.ptr<void>(base);
+    b->scratch = scratch_carve(mem, lay.scratch.bytes, lay.scratch_rows, lay.scratch_k_max, spec.q8, spec.f32_rows,
+                               spec.glu, spec.f32_rows, kPlanesStaged);
+    if (!lay.w_stage_q8.empty() && !lay.w_stage_scale.empty()) {
+      b->scratch.w_stage_q8 = lay.w_stage_q8.ptr<int8_t>(base);
+      b->scratch.w_stage_scale = lay.w_stage_scale.ptr<float>(base);
+      b->scratch.w_stage_q8_cap = lay.w_stage_q8.bytes;
+      b->scratch.w_stage_scale_cap = lay.w_stage_scale.bytes;
+    }
+  }
+  if (lay.loop_msg.valid()) b->loop_msg = lay.loop_msg.ptr<float>(base);
+  if (lay.index_proj.valid()) b->index_proj = lay.index_proj.ptr<float>(base);
+  if (lay.lora.valid()) b->lora = lay.lora.ptr<float>(base);
+  if (lay.lora_part.valid()) b->lora_part = lay.lora_part.ptr<float>(base);
+  if (lay.h.valid()) b->h = lay.h.ptr<float>(base);
+  if (lay.bind_cx_ckv_clear || lay.proj.valid() || spec.kind == WorkspaceOpKind::generic ||
+      spec.kind == WorkspaceOpKind::moe)
+    b->proj = lay.proj.ptr<float>(base);
+  if (lay.bind_cx_ckv_clear || lay.act.valid() || spec.kind == WorkspaceOpKind::generic)
+    b->act = lay.act.ptr<float>(base);
+  if (lay.post_raw.valid()) b->post_raw = lay.post_raw.ptr<float>(base);
+  if (lay.attn_in.valid()) b->attn_in = lay.attn_in.ptr<float>(base);
+  if (lay.ctrl_cat.valid()) b->ctrl_cat = lay.ctrl_cat.ptr<float>(base);
+  if (lay.ctrl_gf.valid()) b->ctrl_gf = lay.ctrl_gf.ptr<float>(base);
+  if (lay.ctrl_gate.valid()) b->ctrl_gate = lay.ctrl_gate.ptr<float>(base);
+  if (lay.ctrl_scratch.valid()) b->ctrl_scratch = lay.ctrl_scratch.ptr<float>(base);
+  if (lay.rel_q.valid()) b->rel_q = lay.rel_q.ptr<float>(base);
+  if (lay.sink.valid()) b->sink = lay.sink.ptr<float>(base);
+  if (lay.kv_conv.valid()) b->kv_conv = lay.kv_conv.ptr<float>(base);
+  if (lay.bind_kv_dyn_clear || lay.kv_dyn.valid()) b->kv_dyn = lay.kv_dyn.ptr<float>(base);
+  if (lay.bind_cx_ckv_clear || lay.cx.valid()) b->cx = lay.cx.ptr<float>(base);
+  if (lay.bind_cx_ckv_clear || lay.ckv.valid()) b->ckv = lay.ckv.ptr<float>(base);
+  if (lay.bind_tap_stage_clear || lay.tap_stage.valid()) b->tap_stage = lay.tap_stage.ptr<float>(base);
+  if (lay.mcat.valid()) b->mcat = lay.mcat.ptr<float>(base);
+  if (lay.mhn.valid()) b->mhn = lay.mhn.ptr<float>(base);
+  if (lay.mx.valid()) b->mx = lay.mx.ptr<float>(base);
+  if (lay.ple_embed.valid()) b->ple_embed = lay.ple_embed.ptr<float>(base);
+  if (lay.ple_input.valid()) b->ple_input = lay.ple_input.ptr<float>(base);
+  if (lay.hc_norm.valid()) b->hc_norm = lay.hc_norm.ptr<float>(base);
+  if (lay.gdn_qbuf_fallback_h) {
+    b->gdn_o = b->h;
+    b->qbuf = b->h;
+    b->part = nullptr;
+  } else {
+    if (lay.gdn_o.valid()) b->gdn_o = lay.gdn_o.ptr<float>(base);
+    if (lay.qbuf.valid()) b->qbuf = lay.qbuf.ptr<float>(base);
+    if (lay.part.valid()) b->part = lay.part.ptr<float>(base);
+  }
+  if (lay.bind_part_cap) b->part_cap_floats = lay.part_cap_floats;
+  if (lay.attn_state.valid()) b->attn_state = lay.attn_state.ptr<float>(base);
+  if (lay.split_state.valid()) b->split_state = lay.split_state.ptr<float>(base);
+  if (lay.bind_gdn_pre && !m->states.gdn.empty()) {
+    b->pre = GdnBufs::prefill(std::max(spec.rows, gdn_chunk_rows()), m->states.gdn[0]);
+    b->pre.base = lay.act.ptr<float>(base);
+  }
+  if (lay.moe_idx.valid()) b->moe_idx = lay.moe_idx.ptr<int>(base);
+  if (lay.bind_lora_ids_clear || lay.lora_ids.valid()) b->lora_ids = lay.lora_ids.ptr<int>(base);
+  if (lay.moe_w.valid()) b->moe_w = lay.moe_w.ptr<float>(base);
+  if (lay.bind_moe_stage) {
+    b->moe_gu = lay.moe_gu.ptr<float>(base);
+    b->moe_act = lay.moe_act.ptr<float>(base);
+    b->moe_sc.pairs = lay.moe_pairs.ptr<int>(base);
+    b->moe_sc.tasks = lay.moe_tasks.ptr<MoeTask>(base);
+    b->moe_sc.n_tasks = lay.moe_n_tasks.ptr<int>(base);
+    b->moe_sc.down_buf = b->moe_gu;
+    bind_moe_stage(b->moe_sc, lay.moe_stage, lay.moe_stage_buf.ptr<uint8_t>(base), m, lay.moe_group_rows);
+  }
+}
+
 }  // namespace
 
 size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
-                               bool has_loop, int moe_experts, void* base, RowBufs* b) {
+                               bool has_loop, int moe_experts, void* base, RowBufs* b, bool* carved_scratch) {
+  if (carved_scratch) *carved_scratch = false;
   if (R <= 0) return 0;
-  const RowNeeds& n = m->need;
-  const int H = m->hidden;
-  size_t off = 0;
-  auto align256 = [](size_t x) { return (x + 255) / 256 * 256; };
-  auto align_f = [](size_t floats) { return (floats + 63) / 64 * 64; };
-  auto take = [&](size_t bytes) -> void* {
-    if (bytes == 0) return nullptr;
-    const size_t at = off;
-    off += align256(bytes);
-    return base ? static_cast<unsigned char*>(base) + at : reinterpret_cast<void*>(uintptr_t(256) + at);
-  };
-  auto f = [&](size_t count) -> float* { return static_cast<float*>(take(count * sizeof(float))); };
-  auto round64 = [](int k) { return (k + 63) / 64 * 64; };
-
-  const bool f32_rows = m->opt.kernels.prefill_fp4;
-  const bool need_glu = n.glu;
-  const int scratch_rows = n.mtp && n.hc_streams ? std::max(R, n.hc_streams) : R;
-
-  auto carve_scratch_k = [&](int s_rows, int k_max_op) {
-    const int km = std::max(64, std::min(n.k_max, round64(k_max_op)));
-    const size_t bytes = scratch_bytes(s_rows, km, n.q8, f32_rows, need_glu, f32_rows, kPlanesStaged);
-    void* mem = take(bytes);
-    if (b) {
-      b->scratch = scratch_carve(mem, bytes, s_rows, km, n.q8, f32_rows, need_glu, f32_rows, kPlanesStaged);
-      size_t w_codes = 0, w_scales = 0;
-      decode_once_stage_need(m, s_rows, &w_codes, &w_scales);
-      if (w_codes > 0 && w_scales > 0) {
-        b->scratch.w_stage_q8 = static_cast<int8_t*>(take(w_codes));
-        b->scratch.w_stage_scale = static_cast<float*>(take(w_scales));
-        b->scratch.w_stage_q8_cap = w_codes;
-        b->scratch.w_stage_scale_cap = w_scales;
-      }
-    } else {
-      size_t w_codes = 0, w_scales = 0;
-      decode_once_stage_need(m, s_rows, &w_codes, &w_scales);
-      if (w_codes > 0 && w_scales > 0) {
-        take(w_codes);
-        take(w_scales);
-      }
-    }
-  };
-
-  if (kind == WorkspaceOpKind::embed) {
-    return 0;
-  }
-  if (kind == WorkspaceOpKind::res_mix || kind == WorkspaceOpKind::tap) {
-    float* h = f(size_t(R) * size_t(H));
-    if (b) b->h = h;
-    return off;
-  }
-  if (kind == WorkspaceOpKind::head) {
-    carve_scratch_k(R, H);
-    float* h = f(size_t(R) * size_t(H));
-    if (b) b->h = h;
-    if (n.lora) {
-      float* lo = f(size_t(R) * size_t(n.lora));
-      if (b) b->lora = lo;
-    }
-    if (n.lora_part) {
-      float* lp = f(size_t(std::min(R, kLoraEarlyRows)) * size_t(n.lora_part));
-      if (b) b->lora_part = lp;
-    }
-    return off;
-  }
-
-  if (kind == WorkspaceOpKind::rel_attn) {
-    // 1. Fixed carry prefix shared between RelAttn and Moe inside the same layer visit.
-    //    Only loop_msg[3] ([3*R*H .. 4*R*H)) survives into Moe; loop_msg[0..2] ([0 .. 3*R*H)) is dead once
-    //    loop_control finishes (before Q/K/V projections and attention run), so post-loop-control buffers
-    //    (act, sink, kv_conv, kv_dyn) alias safely into [0 .. 3*R*H) whenever they fit.
-    float* lm_ptr = nullptr;
-    if (has_loop && n.max_loop_rank > 0) {
-      lm_ptr = f(size_t(4) * size_t(R) * size_t(H));
-      if (b) b->loop_msg = lm_ptr;
-    }
-    // 2. GEMM scratch at a fixed offset right after carry (keeps tile counters at one address across rel_attn and moe).
-    const int op_k = has_loop ? std::max({2 * H, n.q, n.k_max}) : std::max(H, n.q);
-    carve_scratch_k(R, op_k);
-    // 3. Projections + attention output overlaid with loop-control scratch (loop control runs strictly before proj/act).
-    const size_t proj_f = align_f(size_t(R) * size_t(n.proj));
-    const size_t act_f = align_f(size_t(R) * size_t(n.act));
-    const size_t sk_f = align_f(size_t(R) * size_t(n.sink));
-    const size_t kc_f = align_f(size_t(R) * 2 * size_t(n.kv_dim));
-    const size_t kd_f = (is_global && n.kv_dyn > 0) ? align_f(size_t(R) * 2 * size_t(n.kv_dyn)) : 0;
-    const bool reuse_lm_dead = (lm_ptr != nullptr) && (act_f + sk_f + kc_f + kd_f <= size_t(3) * size_t(R) * size_t(H));
-    const size_t ctrl_cat_f = has_loop && n.max_loop_rank > 0 ? align_f(size_t(R) * 2 * size_t(H)) : 0;
-    const size_t ctrl_gf_f = ctrl_cat_f;
-    const size_t ctrl_gate_f = has_loop && n.max_loop_rank > 0 ? align_f(size_t(R) * size_t(n.max_loop_rank)) : 0;
-    const size_t ctrl_sc_f =
-        has_loop && n.max_loop_rank > 0
-            ? align_f(size_t(kLoopGates) * size_t(std::min(R, FLYX_MAX_ROWS)) * loop_row_floats(n.max_loop_rank))
-            : 0;
-    const size_t ctrl_total_f = ctrl_cat_f + ctrl_gf_f + ctrl_gate_f + ctrl_sc_f;
-    float* r1 = f(std::max(reuse_lm_dead ? proj_f : (proj_f + act_f), ctrl_total_f));
-    if (b) {
-      b->proj = r1;
-      b->post_raw = r1;  // post_raw is written by w_o strictly after rel_attention finishes with proj
-      b->act = reuse_lm_dead ? lm_ptr : (r1 + proj_f);
-      if (ctrl_total_f > 0) {
-        b->ctrl_cat = r1;
-        b->ctrl_gf = r1 + ctrl_cat_f;
-        b->ctrl_gate = b->ctrl_gf + ctrl_gf_f;
-        b->ctrl_scratch = b->ctrl_gate + ctrl_gate_f;
-      }
-    }
-    // 4. Queries (aliased with h, as Slot B).
-    const size_t q_off = align_f(std::max(size_t(R) * size_t(n.q), size_t(R) * size_t(H)));
-    float* qb = f(q_off);
-    if (b) {
-      b->h = qb;
-      b->qbuf = qb;
-    }
-    // 5. Mixed inputs (3 slices for global or looped; 1 for unlooped sliding) overlaid with post-QKV attention
-    //    scratch (part, attn_state/split_state, rel_q): attn_in is dead once Q/K/V projections finish, strictly
-    //    before rel_attn_prep writes rel_q or rel_attention touches part / attn_state / split_state.
-    const size_t nq = (is_global || has_loop) ? 3 : 1;
-    const size_t ai_f = align_f(nq * size_t(R) * size_t(H));
-    const size_t part = prefill_part_floats(m, R, enclosing_rows);
-    const size_t part_span = align_f(part);
-    const size_t split_st = 2 * size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(n.split_state);
-    const size_t state_f = size_t(R) * size_t(n.attn_state);
-    const size_t state_span = align_f(std::max(split_st, state_f));
-    const size_t rq_f = align_f(size_t(R) * size_t(n.rel_q));
-    float* ai_union = f(std::max(ai_f, part_span + state_span + rq_f));
-    float* sk = reuse_lm_dead ? (lm_ptr + act_f) : f(size_t(R) * size_t(n.sink));
-    float* kc = reuse_lm_dead ? (lm_ptr + act_f + sk_f) : f(size_t(R) * 2 * size_t(n.kv_dim));
-    float* kd = (is_global && n.kv_dyn > 0)
-                    ? (reuse_lm_dead ? (lm_ptr + act_f + sk_f + kc_f) : f(size_t(R) * 2 * size_t(n.kv_dyn)))
-                    : nullptr;
-    if (b) {
-      b->attn_in = ai_union;
-      b->part = ai_union;
-      b->part_cap_floats = part;
-      if (n.attn_state > 0) b->attn_state = ai_union + part_span;
-      if (n.split_state > 0) b->split_state = ai_union + part_span;
-      b->rel_q = ai_union + part_span + state_span;
-      b->sink = sk;
-      b->kv_conv = kc;
-      b->kv_dyn = kd;
-    }
-    if (n.lora) {
-      float* lo = f(size_t(R) * size_t(n.lora));
-      if (b) b->lora = lo;
-    }
-    if (n.lora_part) {
-      float* lp = f(size_t(std::min(R, kLoraEarlyRows)) * size_t(n.lora_part));
-      if (b) b->lora_part = lp;
-    }
-    return off;
-  }
-
-  if (kind == WorkspaceOpKind::moe) {
-    // 1. Same carry prefix as rel_attn so loop_msg[3] stays at identical address across the layer visit.
-    //    MoE reads only loop_msg[3] ([3*R*H .. 4*R*H)), so [0 .. 3*R*H) is free for ai, hp, and router logits.
-    float* lm_ptr = nullptr;
-    if (has_loop && n.max_loop_rank > 0) {
-      lm_ptr = f(size_t(4) * size_t(R) * size_t(H));
-      if (b) b->loop_msg = lm_ptr;
-    }
-    // 2. GEMM scratch at the exact same offset after carry.
-    const int op_k = has_loop ? std::max(2 * H, n.k_max) : H;
-    carve_scratch_k(R, op_k);
-    // 3. MoE execution buffers (gu, act, pairs/tasks, staged inputs) overlaid with loop-control scratch:
-    //    loop_control finishes strictly before routing & MoE dispatch. Very wide prefills (> kMoePrefillSliceRows)
-    //    slice MoE into kMoePrefillSliceRows chunks to bound workspace while keeping 16K single-slice (1x HBM reads).
-    const int mr = (!m->need.moe_mxfp4 && R > flyx::interfaces::op_sizing::kMoePrefillSliceRows)
-                       ? flyx::interfaces::op_sizing::kMoePrefillSliceRows
-                       : R;
-    const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
-    const size_t gu_floats = size_t(mr) * size_t(n.moe_topk) * gu_or_down;
-    const size_t ctrl_cat_f = has_loop && n.max_loop_rank > 0 ? align_f(size_t(R) * 2 * size_t(H)) : 0;
-    const size_t ctrl_gf_f = ctrl_cat_f;
-    const size_t ctrl_gate_f = has_loop && n.max_loop_rank > 0 ? align_f(size_t(R) * size_t(n.max_loop_rank)) : 0;
-    const size_t ctrl_sc_f =
-        has_loop && n.max_loop_rank > 0
-            ? align_f(size_t(kLoopGates) * size_t(std::min(R, FLYX_MAX_ROWS)) * loop_row_floats(n.max_loop_rank))
-            : 0;
-    const size_t ctrl_total_f = ctrl_cat_f + ctrl_gf_f + ctrl_gate_f + ctrl_sc_f;
-    const size_t gu_bytes = align256(gu_floats * sizeof(float));
-    const size_t act_bytes = align256(size_t(mr) * size_t(n.moe_topk) * size_t(n.moe_inter) * sizeof(float));
-    const size_t pairs_bytes = align256(size_t(mr) * size_t(n.moe_topk) * sizeof(int));
-    const size_t tasks_bytes = align256(
-        size_t(moe_task_room(m->opt.kernels.tuning, mr * n.moe_topk, n.moe_experts, mr)) * sizeof(MoeTask));
-    const size_t ntasks_bytes = align256(kMoeTaskClasses * sizeof(int));
-    const MoeStage stage = moe_stage_size(m, mr, true);
-    const size_t stage_bytes = align256(stage.bytes);
-    const size_t moe_exec_bytes = gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes + stage_bytes;
-    const size_t ctrl_total_bytes = align256(ctrl_total_f * sizeof(float));
-    auto* moe_union = static_cast<uint8_t*>(take(std::max(moe_exec_bytes, ctrl_total_bytes)));
-    float* gu = reinterpret_cast<float*>(moe_union);
-    float* act = reinterpret_cast<float*>(moe_union + gu_bytes);
-    int* mpairs = reinterpret_cast<int*>(moe_union + gu_bytes + act_bytes);
-    MoeTask* mtasks = reinterpret_cast<MoeTask*>(moe_union + gu_bytes + act_bytes + pairs_bytes);
-    int* mntasks = reinterpret_cast<int*>(moe_union + gu_bytes + act_bytes + pairs_bytes + tasks_bytes);
-    uint8_t* stage_base = moe_union + gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes;
-    const int E = moe_experts > 0 ? moe_experts : n.moe_experts;
-    const size_t ai_f = align_f(size_t(R) * size_t(H));
-    const size_t hp_f = align_f(size_t(R) * size_t(H));
-    const size_t rproj_f = align_f(size_t(R) * size_t(E));
-    const bool reuse_lm_dead = (lm_ptr != nullptr) && (ai_f + hp_f + rproj_f <= size_t(3) * size_t(R) * size_t(H));
-    float* rproj = reuse_lm_dead ? (lm_ptr + ai_f + hp_f) : f(size_t(R) * size_t(E));
-    int* midx = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
-    int* lids = n.lora_moe ? static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int))) : nullptr;
-    float* mw = f(size_t(R) * size_t(n.moe_topk));
-    float* ai = reuse_lm_dead ? lm_ptr : f(size_t(R) * size_t(H));
-    float* hp = reuse_lm_dead ? (lm_ptr + ai_f) : f(size_t(R) * size_t(H));
-    if (b) {
-      b->moe_gu = gu;
-      b->moe_sc.down_buf = gu;
-      if (ctrl_total_f > 0) {
-        b->ctrl_cat = gu;
-        b->ctrl_gf = gu + ctrl_cat_f;
-        b->ctrl_gate = b->ctrl_gf + ctrl_gf_f;
-        b->ctrl_scratch = b->ctrl_gate + ctrl_gate_f;
-      }
-      b->moe_act = act;
-      b->proj = rproj;
-      b->moe_idx = midx;
-      b->lora_ids = lids;
-      b->moe_w = mw;
-      b->moe_sc.pairs = mpairs;
-      b->moe_sc.tasks = mtasks;
-      b->moe_sc.n_tasks = mntasks;
-      bind_moe_stage(b->moe_sc, stage, stage_base, m, mr);
-      b->attn_in = ai;
-      b->post_raw = ai;  // post_raw is written by moe_down strictly after rmsnorm finishes reading attn_in
-      b->h = hp;
-    }
-    if (n.lora) {
-      float* lo = f(size_t(R) * size_t(n.lora));
-      if (b) b->lora = lo;
-    }
-    if (n.lora_part) {
-      float* lp = f(size_t(std::min(R, kLoraEarlyRows)) * size_t(n.lora_part));
-      if (b) b->lora_part = lp;
-    }
-    return off;
-  }
-
-  if (kind == WorkspaceOpKind::drafter_context) {
-    // DFlash2 and DSpine both pack the paged taps before the context projection.
-    carve_scratch_k(scratch_rows, n.k_max);
-    float* cx = n.cx ? f(size_t(R) * size_t(n.cx)) : nullptr;
-    float* ckv = n.ckv ? f(size_t(R) * size_t(n.ckv)) : nullptr;
-    float* hp = f(size_t(R) * size_t(H));
-    float* tap_stage = nullptr;
-    if (const int at = m->drafters.dflash_block(); at >= 0) {
-      const auto& df = block<DFlashBlock>(m, at);
-      if (df.n_taps > 0 && df.target_hidden > 0) {
-        tap_stage = f(size_t(std::min(R, 256)) * size_t(df.n_taps) * size_t(df.target_hidden));
-      }
-    }
-    if (b) {
-      b->cx = cx;
-      b->act = cx;
-      b->ckv = ckv;
-      b->proj = ckv;
-      b->h = hp;
-      b->tap_stage = tap_stage;
-    }
-    return off;
-  }
-
-  // WorkspaceOpKind::generic (all other blocks and non-manifest models).
-  const bool ctrl_in_gu = n.max_bank > 0 && n.max_loop_rank > 0;
-  const bool moe_overlay = n.moe_experts > 0 && n.rel_q == 0 && !ctrl_in_gu;
-  if (n.max_bank > 0 && n.max_loop_rank > 0) {
-    float* lm_ptr = f(size_t(4) * size_t(R) * size_t(H));
-    if (b) b->loop_msg = lm_ptr;
-  }
-  carve_scratch_k(scratch_rows, n.k_max);
-  if (n.index_proj && !moe_overlay) {
-    float* ip = f(size_t(R) * size_t(n.index_proj));
-    if (b) b->index_proj = ip;
-  }
-  if (n.lora) {
-    float* lo = f(size_t(R) * size_t(n.lora));
-    if (b) b->lora = lo;
-  }
-  if (n.lora_part) {
-    float* lp = f(size_t(std::min(R, kLoraEarlyRows)) * size_t(n.lora_part));
-    if (b) b->lora_part = lp;
-  }
-  const size_t part = prefill_part_floats(m, R, enclosing_rows);
-  if (n.max_bank > 0) {
-    float* ai = f(size_t(3) * size_t(R) * size_t(H));
-    if (b) b->attn_in = ai;
-    if (n.max_loop_rank > 0) {
-      if (!(n.moe_experts > 0)) {
-        float* cc = f(size_t(R) * 2 * size_t(H));
-        if (b) b->ctrl_cat = cc;
-      }
-      float* cg = f(size_t(R) * size_t(n.max_loop_rank));
-      if (b) b->ctrl_gate = cg;
-      if (!(n.moe_experts > 0)) {
-        float* cgf = f(size_t(R) * 2 * size_t(H));
-        if (b) b->ctrl_gf = cgf;
-      }
-      float* cs = f(size_t(kLoopGates) * size_t(std::min(R, FLYX_MAX_ROWS)) * loop_row_floats(n.max_loop_rank));
-      if (b) b->ctrl_scratch = cs;
-    }
-  }
-  const bool attn_in_moe_act = n.moe_experts > 0;
-  if (n.rel_q > 0 && !attn_in_moe_act) {
-    float* rq = f(size_t(R) * size_t(n.rel_q));
-    float* sk = f(size_t(R) * size_t(n.sink));
-    float* kc = f(size_t(R) * 2 * size_t(n.kv_dim));
-    float* kd = n.kv_dyn > 0 ? f(size_t(R) * 2 * size_t(n.kv_dyn)) : nullptr;
-    if (b) {
-      b->rel_q = rq;
-      b->sink = sk;
-      b->kv_conv = kc;
-      b->kv_dyn = kd;
-    }
-  }
-  if (n.rel_q > 0 || n.moe_experts > 0) {
-    float* pr = f(size_t(R) * size_t(H));
-    if (b) b->post_raw = pr;
-  }
-  // Slots p (projections, MTP's mcat|mhn, a context's ckv), a (activations, GDN's chunk scratch, MTP's mx, a context's
-  // cx, PLE's embedded rows then its input rows, and beside the MoE overlay QSA's index_proj right after R * act) and
-  // b (h, GDN's output, attention queries and partials, and without the MoE overlay the HC norm past h).  ple_layer
-  // reads ple_embed only into proj and h, before it first writes act, and writes ple_input only once its gates have
-  // read act: the three share slot a.  hc_norm lives only inside an HC block, a PLE gate or an MTP context, never
-  // simultaneously with GDN (GdnBufs + gdn_o) or Attention (qbuf + attn_aux); ple_gates and the MTP context's gather
-  // read h beside it, so it never shares h's rows (with the MoE overlay h is outside and hc_norm sits right after the
-  // non-GDN part of slot a, overlaying GDN's chunk scratch and slot b; otherwise past h's rows in slot b).  index_proj
-  // lives only inside a QSA AttnBlock (beside proj, act, qbuf, part, attn_state, h), never with GDN, PLE, hc_norm,
-  // mx or cx, so beside the MoE overlay it sits in slot a right after R * act.
-  size_t pre_floats = 0;
-  const int Rg = std::max(R, gdn_chunk_rows());
-  if (!m->states.gdn.empty())
-    for (const GdnDims& gd : m->states.gdn) pre_floats = std::max(pre_floats, GdnBufs::prefill(Rg, gd).floats());
-  const int mcat_rows = n.hc_streams ? std::max(R, n.hc_streams) : R;
-  size_t slot_p = size_t(R) * size_t(n.proj);
-  if (n.mtp) slot_p = std::max(slot_p, align_f(size_t(mcat_rows) * 2 * size_t(H)) + size_t(R) * size_t(H));
-  if (n.feats) slot_p = std::max(slot_p, size_t(R) * size_t(n.ckv));
-  size_t hc_a_floats = size_t(R) * size_t(n.act);
-  if (n.mtp) hc_a_floats = std::max(hc_a_floats, size_t(R) * size_t(H));
-  if (n.feats) hc_a_floats = std::max(hc_a_floats, size_t(R) * size_t(n.cx));
-  if (n.ple_heads)
-    hc_a_floats = std::max({hc_a_floats, size_t(R) * size_t(n.ple_embed), size_t(R) * size_t(n.ple_input)});
-  const size_t slot_a = std::max(hc_a_floats, pre_floats);
-  const size_t q_off = align_f(size_t(R) * size_t(n.q));
-  const size_t part_span = align_f(part);
-  const size_t split_st = 2 * size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(n.split_state);
-  const bool separate_state = n.max_rel_extent > 0 && n.attn_state > 0;
-  const size_t state_floats = size_t(R) * size_t(n.attn_state);
-  const size_t attn_aux =
-      separate_state ? part_span + std::max(split_st, state_floats) : std::max(state_floats, part_span + split_st);
-  const size_t hc_norm_floats = size_t(R) * size_t(n.hc_streams) * size_t(H);
-  const size_t h_span = align_f(size_t(R) * size_t(H));
-  const size_t slot_b_non_h = std::max(size_t(R) * size_t(n.gdn_o), q_off + attn_aux);
-  const size_t slot_b =
-      std::max({size_t(R) * size_t(H), slot_b_non_h, hc_norm_floats ? h_span + hc_norm_floats : size_t(0)});
-
-  // A prefill pass's MoE execution buffers (gate|up then down rows, activations, pairs, tasks, the input stage) live
-  // only inside moe_layer's expert GEMMs, which run strictly between its routing (the router's logits in proj, an
-  // own router input in act, Gemma 4's MLP beside the experts in h, proj and act) and its shared expert (proj, act):
-  // in a pass no expert launch overlaps either (a round alone overlaps the shared expert, can_overlap_shared), and
-  // no other block touches them.  So they overlay slots p, a and b; what lives across the experts stays outside: h
-  // (their input, or Gemma 4's down output), post_raw, the routes' ids, adapters' ids and weights.  Not where the
-  // attention's rel_q / sink / kv_conv / kv_dyn sit in moe_act (rel_q: live beside proj, act, qbuf and part) or the
-  // loop controllers' ctrl_cat / ctrl_gf in moe_gu (loops beside a bank): there the sequential layout stays.
-  if (moe_overlay) {
-    float* hp = f(size_t(R) * size_t(H));
-    int* midx = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
-    int* lids = n.lora_moe ? static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int))) : nullptr;
-    float* mw = f(size_t(R) * size_t(n.moe_topk));
-    // Branch A (the experts), each piece 256-aligned from the overlay's base.
-    const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
-    const size_t gu_bytes = align256(size_t(R) * size_t(n.moe_topk) * gu_or_down * sizeof(float));
-    const size_t act_bytes = align256(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter) * sizeof(float));
-    const size_t pairs_bytes = align256(size_t(R) * size_t(n.moe_topk) * sizeof(int));
-    const size_t tasks_bytes =
-        align256(size_t(moe_task_room(m->opt.kernels.tuning, R * n.moe_topk, n.moe_experts, R)) * sizeof(MoeTask));
-    const size_t ntasks_bytes = align256(kMoeTaskClasses * sizeof(int));
-    const MoeStage stage = moe_stage_size(m, R, true);
-    const size_t stage_bytes = align256(stage.bytes);
-    const size_t moe_exec_bytes = gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes + stage_bytes;
-    // Branch B (slots p, a and b without h; index_proj in slot a after R * act; hc_norm after non-GDN slot a
-    // overlaying GDN/attention), each piece 256-aligned from the overlay's base.
-    const size_t p_bytes = align256(slot_p * sizeof(float));
-    const size_t act_only_bytes = align256(size_t(R) * size_t(n.act) * sizeof(float));
-    const size_t index_proj_bytes = align256(size_t(R) * size_t(n.index_proj) * sizeof(float));
-    const size_t a_bytes = std::max(align256(slot_a * sizeof(float)),
-                                    index_proj_bytes ? act_only_bytes + index_proj_bytes : size_t(0));
-    const size_t b_bytes = align256(slot_b_non_h * sizeof(float));
-    const size_t hc_a_bytes = align256(hc_a_floats * sizeof(float));
-    const size_t hc_norm_bytes = align256(hc_norm_floats * sizeof(float));
-    const size_t non_moe_bytes =
-        p_bytes + std::max(a_bytes + b_bytes, hc_norm_bytes ? hc_a_bytes + hc_norm_bytes : size_t(0));
-    auto* overlay = static_cast<uint8_t*>(take(std::max(moe_exec_bytes, non_moe_bytes)));
-    if (b) {
-      auto at = [&](size_t off, size_t bytes) -> uint8_t* { return bytes ? overlay + off : nullptr; };
-      uint8_t* stage_base = at(gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes, stage.bytes);
-      b->h = hp;
-      b->moe_idx = midx;
-      b->lora_ids = lids;
-      b->moe_w = mw;
-      b->moe_gu = reinterpret_cast<float*>(at(0, gu_bytes));
-      b->moe_act = reinterpret_cast<float*>(at(gu_bytes, act_bytes));
-      b->moe_sc.pairs = reinterpret_cast<int*>(at(gu_bytes + act_bytes, pairs_bytes));
-      b->moe_sc.tasks = reinterpret_cast<MoeTask*>(at(gu_bytes + act_bytes + pairs_bytes, tasks_bytes));
-      b->moe_sc.n_tasks = reinterpret_cast<int*>(at(gu_bytes + act_bytes + pairs_bytes + tasks_bytes, ntasks_bytes));
-      b->moe_sc.down_buf = b->moe_gu;
-      bind_moe_stage(b->moe_sc, stage, stage_base, m, R);
-
-      float* base_p = reinterpret_cast<float*>(at(0, p_bytes));
-      float* base_a = reinterpret_cast<float*>(at(p_bytes, a_bytes));
-      float* base_b = reinterpret_cast<float*>(at(p_bytes + a_bytes, b_bytes));
-      b->proj = base_p;
-      if (n.mtp) {
-        b->mcat = base_p;
-        b->mhn = base_p + align_f(size_t(mcat_rows) * 2 * size_t(H));
-      }
-      if (n.feats) b->ckv = base_p;
-      b->act = base_a;
-      if (n.index_proj) b->index_proj = reinterpret_cast<float*>(at(p_bytes + act_only_bytes, index_proj_bytes));
-      if (!m->states.gdn.empty()) {
-        b->pre = GdnBufs::prefill(Rg, m->states.gdn[0]);
-        b->pre.base = base_a;
-      }
-      if (n.mtp) b->mx = base_a;
-      if (n.feats) b->cx = base_a;
-      if (n.ple_heads) b->ple_embed = b->ple_input = base_a;
-      if (n.hc_streams) b->hc_norm = reinterpret_cast<float*>(at(p_bytes + hc_a_bytes, hc_norm_bytes));  // h apart (hp)
-      if (base_b) {
-        b->gdn_o = base_b;
-        b->qbuf = base_b;
-        b->part = base_b + q_off;
-        if (n.attn_state > 0) b->attn_state = separate_state ? b->part + part_span : base_b + q_off;
-        if (n.split_state > 0) b->split_state = b->part + part_span;
-      } else {  // no GDN output, queries or partials: nothing reads them
-        b->gdn_o = hp;
-        b->qbuf = hp;
-        b->part = nullptr;
-      }
-      b->part_cap_floats = part;
-    }
-    return off;
-  }
-
-  if (n.moe_experts > 0) {
-    int* midx = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
-    int* lids = n.lora_moe ? static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int))) : nullptr;
-    float* mw = f(size_t(R) * size_t(n.moe_topk));
-    const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
-    const size_t gu_floats = size_t(R) * size_t(n.moe_topk) * gu_or_down;
-    const size_t ctrl_rows = align_f(size_t(R) * 2 * size_t(H));
-    float* gu = f(std::max(gu_floats, ctrl_in_gu ? 2 * ctrl_rows : size_t(0)));
-    const size_t act_floats = size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter);
-    const size_t rel_q_floats = align_f(size_t(R) * size_t(n.rel_q)), sink_floats = align_f(size_t(R) * size_t(n.sink)),
-                 kv_conv_floats = align_f(size_t(R) * 2 * size_t(n.kv_dim)),
-                 kv_dyn_floats = align_f(size_t(R) * 2 * size_t(n.kv_dyn));
-    const size_t attn_floats =
-        attn_in_moe_act && n.rel_q > 0 ? rel_q_floats + sink_floats + kv_conv_floats + kv_dyn_floats : 0;
-    float* act = f(std::max(act_floats, attn_floats));
-    int* mpairs = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
-    MoeTask* mtasks = static_cast<MoeTask*>(
-        take(size_t(moe_task_room(m->opt.kernels.tuning, R * n.moe_topk, n.moe_experts, R)) * sizeof(MoeTask)));
-    int* mntasks = static_cast<int*>(take(kMoeTaskClasses * sizeof(int)));
-    const MoeStage stage = moe_stage_size(m, R, true);
-    auto* stage_base = static_cast<uint8_t*>(take(stage.bytes));
-    if (b) {
-      b->moe_idx = midx;
-      b->lora_ids = lids;
-      b->moe_w = mw;
-      b->moe_gu = gu;
-      if (ctrl_in_gu) {
-        b->ctrl_cat = gu;
-        b->ctrl_gf = gu + ctrl_rows;
-      }
-      b->moe_act = act;
-      if (attn_floats) {
-        b->rel_q = act;
-        b->sink = b->rel_q + rel_q_floats;
-        b->kv_conv = b->sink + sink_floats;
-        if (n.kv_dyn > 0) b->kv_dyn = b->kv_conv + kv_conv_floats;
-      }
-      b->moe_sc.pairs = mpairs;
-      b->moe_sc.tasks = mtasks;
-      b->moe_sc.n_tasks = mntasks;
-      b->moe_sc.down_buf = gu;
-      bind_moe_stage(b->moe_sc, stage, stage_base, m, R);
-    }
-  }
-  float* base_p = f(slot_p);
-  float* base_a = f(slot_a);
-  float* base_b = f(slot_b);
-  if (b) {
-    b->proj = base_p;
-    if (n.mtp) {
-      b->mcat = base_p;
-      b->mhn = base_p + align_f(size_t(mcat_rows) * 2 * size_t(H));
-    }
-    if (n.feats) b->ckv = base_p;
-    b->act = base_a;
-    if (!m->states.gdn.empty()) {
-      b->pre = GdnBufs::prefill(Rg, m->states.gdn[0]);
-      b->pre.base = base_a;
-    }
-    if (n.mtp) b->mx = base_a;
-    if (n.feats) b->cx = base_a;
-    if (n.ple_heads) b->ple_embed = b->ple_input = base_a;
-    if (n.hc_streams) b->hc_norm = base_b + h_span;  // past h's rows
-    b->h = base_b;
-    b->gdn_o = base_b;
-    b->qbuf = base_b;
-    b->part = base_b + q_off;
-    b->part_cap_floats = part;
-    if (n.attn_state > 0) b->attn_state = separate_state ? b->part + part_span : base_b + q_off;
-    if (n.split_state > 0) b->split_state = b->part + part_span;
-  }
-  return off;
+  const PrefillWorkspaceSpec spec =
+      make_prefill_workspace_spec(m, R, enclosing_rows, kind, is_global, has_loop, moe_experts);
+  const PrefillWorkspaceLayout lay = layout_prefill_workspace(spec);
+  if (b) bind_prefill_workspace_layout(m, spec, lay, base, b);
+  if (carved_scratch) *carved_scratch = b && !lay.scratch.empty();
+  return lay.total_bytes;
 }
 
 size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_rows) {
@@ -1518,37 +1188,30 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   //   planes and 256-row chunks of sm_120a (op_sizing::moe_stage_bytes): the stage lands in the carve of every op
   //   that takes the MoE's scratch, so the same kinds as decode-once name their carve.
   // -1 (any step) names the largest of its kinds' floors.
-  const bool split = m->opt.kernels.attention == kAttnSplit;
-  const bool load_q8 = m->need.load_q8;
-  const bool decode_once = rows > FLYX_MAX_ROWS && rows >= m->need.decode_once_from;
-  const bool staging = load_q8 || decode_once || nvfp4_pass_stage_bf16(m, rows);
-  uint64_t floor_bytes = 0;
-  if (split || staging) {
-    const bool any = step_kind == -1;
-    const auto generic = [&]() -> uint64_t {
-      return carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::generic, true,
-                                     m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr);
-    };
-    if (any || step_kind == FLYX_RES_STEP_LAYER) floor_bytes = prefill_max_workspace_bytes(m, rows, enclosing_rows);
-    if ((any || step_kind == FLYX_RES_STEP_EMBED) && hc_phase_in_step(m, FLYX_HC_EXPAND))
-      floor_bytes = std::max(floor_bytes, generic());
-    if (any || step_kind == FLYX_RES_STEP_HEAD) {
-      if (hc_phase_in_step(m, FLYX_HC_COLLAPSE)) floor_bytes = std::max(floor_bytes, generic());
-      if (load_q8)
-        floor_bytes = std::max<uint64_t>(
-            floor_bytes, carve_prefill_workspace(m, 1, enclosing_rows, WorkspaceOpKind::head, true,
-                                                 m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr));
-    }
-    if (staging && (any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) && has_paged_drafter_context(m))
-      floor_bytes = std::max<uint64_t>(
-          floor_bytes, carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::drafter_context, false,
-                                               false, 0, nullptr, nullptr));
-    // MTP and EAGLE-4 drafters run their context in StepKind::drafter_context on the generic carve (classify_node_workspace).
-    if ((any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) &&
-        (paged::paged_mtp_part_block(m) >= 0 || m->drafters.has(DrafterKind::kEagle4)))
-      floor_bytes = std::max(floor_bytes, generic());
-  }
-  *out_bytes = floor_bytes;
+  PrefillStepFloorPolicy policy;
+  policy.split_attention = m->opt.kernels.attention == kAttnSplit;
+  policy.load_q8 = m->need.load_q8;
+  policy.decode_once_from = m->need.decode_once_from;
+  policy.nvfp4_pass_bf16 = nvfp4_pass_stage_bf16(m, rows);
+  policy.has_hc_expand_step = hc_phase_in_step(m, FLYX_HC_EXPAND);
+  policy.has_hc_collapse_step = hc_phase_in_step(m, FLYX_HC_COLLAPSE);
+  policy.has_paged_drafter_context = has_paged_drafter_context(m);
+  policy.has_generic_drafter_context =
+      paged::paged_mtp_part_block(m) >= 0 || m->drafters.has(DrafterKind::kEagle4);
+  *out_bytes = compute_prefill_workspace_minimum(
+      rows, step_kind, policy, [&] { return uint64_t(prefill_max_workspace_bytes(m, rows, enclosing_rows)); },
+      [&] {
+        return uint64_t(carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::generic, true,
+                                                m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr));
+      },
+      [&] {
+        return uint64_t(carve_prefill_workspace(m, 1, enclosing_rows, WorkspaceOpKind::head, true,
+                                                m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr));
+      },
+      [&] {
+        return uint64_t(carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::drafter_context, false,
+                                                false, 0, nullptr, nullptr));
+      });
   return 0;
 } catch (const std::exception& e) {
   return fail_exception(e, "prefill_workspace_minimum: ");
@@ -2179,22 +1842,46 @@ namespace {
 
 size_t kv_row_bytes(const KvSpec& k) { return size_t(kv_storage::row_bytes(k.nkv, k.hd, k.fp8)); }
 
+// The caches a drafter reads apart from the pass (kv_storage::tier_candidate's drafter_reads), by index in
+// m->states.kv: a kv-shared MTP drafter's attention layers (KvSharedMtpBlock, blocks first_layer + 2 i; the drafter
+// whose traits say shares_target_kv) read the target's caches in its draft steps a row at a time, at the position
+// before the round's (stage_before(kb, -1, 1)).  The core reads the same blocks of the description (plan::
+// drafter_reads_state).
+std::vector<bool> drafter_read_caches(const flyx_bmodel* m) {
+  std::vector<bool> reads(m->states.kv.size());
+  for (const Block& b : m->blocks) {
+    const auto* g = std::get_if<KvSharedMtpBlock>(&b);
+    if (!g || g->first_layer < 0) continue;
+    for (int l = 0; l < g->layers; ++l) {
+      const size_t at = size_t(g->first_layer) + 2 * size_t(l);
+      if (at >= m->blocks.size()) break;
+      if (const auto* a = std::get_if<AttnBlock>(&m->blocks[at]); a && a->kv >= 0 && size_t(a->kv) < reads.size())
+        reads[size_t(a->kv)] = true;
+    }
+  }
+  return reads;
+}
+
 // Caches in tiers: the target's, one layer's each, of a size two or more share, since the caches of a size share
 // stagings on the device (as large as one's host part): a cache alone of its size would save no device memory.  A
-// drafter's stays on the device: its draft steps read it a row at a time.
+// drafter's stays on the device, and so does every cache a drafter's steps read (drafter_read_caches): Gemma 4's
+// global caches (head dim 512) beside its assistant, which stage-ahead's copies of a pass's own rows do not serve.
+// Without the assistant they are in tiers as any other: the attentions read the staged view (KvBuf::staged) at every
+// head dim they take, 512 on the per-head kernel, attention_rows_mma and k_flash_prefill512 (whose windows of keys,
+// FlashWindow, op_test checks), and strata attention, which has no kernels of 512 (strata_supported), keeps no copy
+// of such a model's caches: auto reads its every position exactly, an explicit strata is refused (check_strata).
+// The rule is tier_candidate's, which the core prices a session by.
 bool tiered_cache(const flyx_bmodel* m, const KvSpec& k) {
-  // Head dim 512 (Gemma 4's global layers) stays on the device: Gemma 4's assistant reads those caches in its draft
-  // steps a row at a time, at the position before the round's (stage_before(kb, -1, 1)), which a cache in tiers does
-  // not take (stage-ahead stages a pass's own rows and refuses others; without it each step restages the host
-  // part), and no whole-model test runs a cache of 512 in tiers.  k_flash_prefill512 keeps its windows of keys
-  // (FlashWindow, attn_windows'), whose bits op_test checks, for when these caches go to tiers.  The rule is
-  // tier_candidate's (kv_storage::kTierHeadDimMost), which the core prices a session by: such a cache is no other's
-  // partner of a row size either.  The width is what keeps the assistant's reads off a cache in tiers, not a rule
-  // about the assistant: no load check stops one over narrower caches (kv_storage.h says where that rule goes).
-  if (!kv_storage::tier_candidate(k.layers, k.draft, k.window, k.sparse, k.hd)) return false;
+  const std::vector<KvSpec>& kv = m->states.kv;
+  const auto own = std::find_if(kv.begin(), kv.end(), [&](const KvSpec& c) { return &c == &k; });
+  if (own == kv.end()) throw std::logic_error("cuda: tiered_cache of a cache not in the model's state table");
+  const std::vector<bool> reads = drafter_read_caches(m);
+  auto candidate = [&](size_t i) {
+    return kv_storage::tier_candidate(kv[i].layers, kv[i].draft, kv[i].window, kv[i].sparse, reads[i]);
+  };
+  if (!candidate(size_t(own - kv.begin()))) return false;
   int n = 0;
-  for (const KvSpec& o : m->states.kv)
-    n += kv_storage::tier_candidate(o.layers, o.draft, o.window, o.sparse, o.hd) && kv_row_bytes(o) == kv_row_bytes(k);
+  for (size_t i = 0; i < kv.size(); ++i) n += candidate(i) && kv_row_bytes(kv[i]) == kv_row_bytes(k);
   return n >= 2;
 }
 
@@ -2210,12 +1897,119 @@ QsaShape qsa_shape(const flyx_bmodel* m, int kv) {
 
 // Whether an attention block reads cache kv through a sliding window (AttnBlock::window: gpt-oss's).  attn_layer
 // writes a pass's rows into the window's ring before it attends, in one piece (rel_attn_layer and the drafters'
-// contexts write a wide pass's rows in sub-chunks), so a pass takes no more rows than the ring holds past the window.
+// contexts write a wide pass's rows in sub-chunks), so a pass takes no more rows than the ring holds past the window,
+// or, where a pass ring takes the cache (window_pass_ring_caches), a wider one writes and attends through that.
 bool attn_window_ring(const flyx_bmodel* m, int kv) {
   for (const Block& blk : m->blocks)
     if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv && a->window > 0) return true;
   return false;
 }
+
+}  // namespace
+
+namespace {
+const PassRingCache* pass_ring_cache(const flyx_bmodel* m, int kv) {
+  for (const PassRingCache& c : m->need.pass_rings)
+    if (c.kv == kv) return &c;
+  return nullptr;
+}
+
+// The copies take the pass's position from the host: a capture would replay them at the position it saw.
+void refuse_pass_ring_capture(cudaStream_t st) {
+  cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(st, &capturing));
+  if (capturing != cudaStreamCaptureStatusNone)
+    throw std::logic_error("cuda: a pass ring's copies in a graph capture");
+}
+
+// Positions [first, first + count) from a ring of `from_slots` slots to one of `to_slots`, `row` bytes a slot: one
+// copy a run of slots both hold in order (pass_ring_runs).
+void copy_ring_positions(const void* from, int64_t from_slots, void* to, int64_t to_slots, size_t row, int64_t first,
+                         int64_t count, cudaStream_t st) {
+  for (const PassRingRun& r : pass_ring_runs(first, count, from_slots, to_slots))
+    CK(cudaMemcpyAsync(static_cast<uint8_t*>(to) + size_t(r.first % to_slots) * row,
+                       static_cast<const uint8_t*>(from) + size_t(r.first % from_slots) * row, size_t(r.count) * row,
+                       cudaMemcpyDefault, st));
+}
+
+void clear_ring_positions(void* ring, int64_t slots, size_t row, int64_t first, int64_t count, cudaStream_t st) {
+  for (const PassRingRun& r : pass_ring_runs(first, count, slots, 0))
+    CK(cudaMemsetAsync(static_cast<uint8_t*>(ring) + size_t(r.first % slots) * row, 0, size_t(r.count) * row, st));
+}
+
+// The copies of a pass of `rows` rows from s->position through `ring` (window_pass_copies), and the bytes a slot of
+// the cache's K (and V) and of its scales.
+struct PassRingCopies {
+  WindowPassCopies at;
+  size_t row = 0, scale_row = 0;
+};
+PassRingCopies pass_ring_copies(const flyx_seq* s, int kv, const KvRef& ring, int rows) {
+  const PassRingCache* c = pass_ring_cache(s->m, kv);
+  if (!c || !ring.k || ring.ring <= 0) throw std::logic_error("cuda: no pass ring for cache " + std::to_string(kv));
+  PassRingCopies p;
+  p.at = window_pass_copies(s->position, rows, c->window, s->kv[size_t(kv)].ring, ring.ring);
+  p.row = size_t(c->nkv) * size_t(c->hd) * (c->fp8 ? 1 : sizeof(kv16));
+  p.scale_row = c->fp8 ? size_t(c->nkv) * sizeof(float) : 0;
+  return p;
+}
+}  // namespace
+
+KvRef window_pass_ring(const flyx_seq* s, const RowBufs& b, int kv, int rows) {
+  const KvBuf& kb = s->kv[size_t(kv)];
+  const PassRingCache* c = pass_ring_cache(s->m, kv);
+  if (!c || !kb.swa_ring || kb.ring <= 0) return {};
+  const int64_t room = window_ring_room(kb.ring, kb.sink, c->window);
+  if (rows <= room) return {};
+  if (!b.pass_rings || rows > b.pass_ring_rows || kb.sink != 0 || kb.vk || kb.pageable || kb.qsa_host() || kb.kq)
+    throw std::logic_error("cuda: a pass of " + std::to_string(rows) + " rows, more than the " + std::to_string(room) +
+                           " cache " + std::to_string(kv) + "'s ring holds past its window, without a pass ring for it");
+  const PassRingLayout layout = pass_ring_layout(s->m->need.pass_rings, int(s->m->states.kv.size()), b.pass_ring_rows);
+  const PassRingPlace& p = layout.place[size_t(kv)];
+  uint8_t* base = b.pass_rings + p.at;
+  KvRef r;
+  r.k = base + p.planes.k;
+  r.v = base + p.planes.v;
+  if (c->fp8) {
+    r.ks = reinterpret_cast<float*>(base + p.planes.ks);
+    r.vs = reinterpret_cast<float*>(base + p.planes.vs);
+  }
+  r.ring = int(p.slots);
+  return r;
+}
+
+void window_pass_ring_begin(const flyx_seq* s, int kv, const KvRef& ring, int rows, cudaStream_t st) {
+  refuse_pass_ring_capture(st);
+  const PassRingCopies p = pass_ring_copies(s, kv, ring, rows);
+  const KvRef cache = s->kv[size_t(kv)].ref();
+  const int64_t slots = s->kv[size_t(kv)].ring;
+  const WindowPassCopies& at = p.at;
+  clear_ring_positions(ring.k, ring.ring, p.row, at.clear_first, at.clear_count, st);
+  clear_ring_positions(ring.v, ring.ring, p.row, at.clear_first, at.clear_count, st);
+  copy_ring_positions(cache.k, slots, ring.k, ring.ring, p.row, at.in_first, at.in_count, st);
+  copy_ring_positions(cache.v, slots, ring.v, ring.ring, p.row, at.in_first, at.in_count, st);
+  if (p.scale_row) {
+    clear_ring_positions(ring.ks, ring.ring, p.scale_row, at.clear_first, at.clear_count, st);
+    clear_ring_positions(ring.vs, ring.ring, p.scale_row, at.clear_first, at.clear_count, st);
+    copy_ring_positions(cache.ks, slots, ring.ks, ring.ring, p.scale_row, at.in_first, at.in_count, st);
+    copy_ring_positions(cache.vs, slots, ring.vs, ring.ring, p.scale_row, at.in_first, at.in_count, st);
+  }
+}
+
+void window_pass_ring_end(const flyx_seq* s, int kv, const KvRef& ring, int rows, cudaStream_t st) {
+  refuse_pass_ring_capture(st);
+  const PassRingCopies p = pass_ring_copies(s, kv, ring, rows);
+  const KvRef cache = s->kv[size_t(kv)].ref();
+  const int64_t slots = s->kv[size_t(kv)].ring;
+  const WindowPassCopies& at = p.at;
+  copy_ring_positions(ring.k, ring.ring, cache.k, slots, p.row, at.back_first, at.back_count, st);
+  copy_ring_positions(ring.v, ring.ring, cache.v, slots, p.row, at.back_first, at.back_count, st);
+  if (p.scale_row) {
+    copy_ring_positions(ring.ks, ring.ring, cache.ks, slots, p.scale_row, at.back_first, at.back_count, st);
+    copy_ring_positions(ring.vs, ring.ring, cache.vs, slots, p.scale_row, at.back_first, at.back_count, st);
+  }
+}
+
+namespace {
 
 // Whether that cache goes to host memory (BackendOptions::qsa_host): asked for, or (auto) where the layout puts
 // positions in host memory, for a context past the positions below sink.  The layout's device part sets nothing
@@ -2319,8 +2113,6 @@ int advise_switch(const flyx_bmodel* m, const flyx_seq_layout* l) {
 }
 
 }  // namespace
-
-bool auto_keeps_copy(const flyx_bmodel* m) { return strata_takes(m, 2); }
 
 // The layout's method for the sequence: exact, strata with a low-bit copy of 2 to 4 bits, or exact below a switch
 // and strata past it.  FLYX_KV_AUTO's switch, the first match of: a backend option's strata_from (the user's); the
@@ -2690,24 +2482,28 @@ void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int ro
   st.sel_stride = std::max(1, st.how.groups(s->cap));
   st.sel = s->alloc<int>(size_t(rows) * nkv * st.sel_stride);
   st.sel_n = s->alloc<int>(size_t(rows) * nkv);
-  // the selection's chunks: about kStrataSelChunk pairs each at the session's longest context
+  // the selection's chunks: about strata_chunk pairs each (default kStrataSelDefaultChunk = 2048),
+  // capped at kStrataSelChunks so contexts past 512K scale up to kStrataSelChunk (4M positions max)
   const int per = m->opt.kernels.strata_chunk;
-  st.chunks = std::clamp((st.lse_stride + per - 1) / per, 1, kStrataSelChunks);
+  st.chunks = int(std::clamp<int64_t>((int64_t(st.lse_stride) + per - 1) / per, 1, kStrataSelChunks));
   if ((st.lse_stride + st.chunks - 1) / st.chunks > kStrataSelChunk)  // past 4M positions
     throw std::runtime_error("flyx-cuda: strata attention takes contexts up to " +
                              std::to_string(2 * kStrataSelChunk * kStrataSelChunks) + " positions");
   size_t lse_bytes = 0;
+  st.cand = nullptr;
+  st.cand_key = nullptr;
+  st.cand_n = nullptr;
   if (!st.how.recent_only()) {
     const size_t lse_elems = size_t(rows) * nh * st.lse_stride;
     lse_bytes = lse_elems * sizeof(__half);
     st.lse = s->alloc<__half>(lse_elems);
     if (&st == &s->strata) s->strata_lse_bytes = lse_bytes;
-    const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
-    st.cand = s->alloc<int>(ncand);
-    st.cand_key = s->alloc<uint32_t>(ncand);
-    st.cand_n = s->alloc<int>(size_t(rows) * nkv * st.chunks);
-    st.gathered = s->alloc<int>(ncand);
-    st.gathered_key = s->alloc<uint32_t>(ncand);
+    if (st.chunks > 1) {
+      const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
+      st.cand = s->alloc<int>(ncand);
+      st.cand_key = s->alloc<uint32_t>(ncand);
+      st.cand_n = s->alloc<int>(size_t(rows) * nkv * st.chunks);
+    }
   }
   st.qr = s->alloc<float>(size_t(rows) * nh * hd);
   const size_t delta_floats = size_t(rows) * nkv * kStrataSlices * (2 * size_t(g_hd) + 8);
@@ -2733,7 +2529,7 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
   st.lse_stride = ((s->cap + 1) / 2 + 7) / 8 * 8;
   st.sel_stride = std::max(1, st.how.groups(s->cap));
   const int per = m->opt.kernels.strata_chunk;
-  st.chunks = std::clamp((st.lse_stride + per - 1) / per, 1, kStrataSelChunks);
+  st.chunks = int(std::clamp<int64_t>((int64_t(st.lse_stride) + per - 1) / per, 1, kStrataSelChunks));
   if ((st.lse_stride + st.chunks - 1) / st.chunks > kStrataSelChunk)
     throw std::runtime_error("flyx-cuda: strata attention takes contexts up to " +
                              std::to_string(2 * kStrataSelChunk * kStrataSelChunks) + " positions");
@@ -2745,16 +2541,17 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
   };
   const size_t sel_off = reserve(size_t(rows) * nkv * st.sel_stride * sizeof(int));
   const size_t sel_n_off = reserve(size_t(rows) * nkv * sizeof(int));
-  size_t lse_off = 0, lse_bytes = 0, cand_off = 0, cand_key_off = 0, cand_n_off = 0, gath_off = 0, gath_key_off = 0;
-  const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
+  size_t lse_off = 0, lse_bytes = 0, cand_off = 0, cand_key_off = 0, cand_n_off = 0;
+  const bool need_cand = !st.how.recent_only() && st.chunks > 1;
   if (!st.how.recent_only()) {
     lse_bytes = size_t(rows) * nh * st.lse_stride * sizeof(__half);
     lse_off = reserve(lse_bytes);
-    cand_off = reserve(ncand * sizeof(int));
-    cand_key_off = reserve(ncand * sizeof(uint32_t));
-    cand_n_off = reserve(size_t(rows) * nkv * st.chunks * sizeof(int));
-    gath_off = reserve(ncand * sizeof(int));
-    gath_key_off = reserve(ncand * sizeof(uint32_t));
+    if (need_cand) {
+      const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
+      cand_off = reserve(ncand * sizeof(int));
+      cand_key_off = reserve(ncand * sizeof(uint32_t));
+      cand_n_off = reserve(size_t(rows) * nkv * st.chunks * sizeof(int));
+    }
   }
   const size_t qr_off = reserve(size_t(rows) * nh * hd * sizeof(float));
   const size_t delta_bytes = size_t(rows) * nkv * kStrataSlices * (2 * size_t(g_hd) + 8) * sizeof(float);
@@ -2781,13 +2578,17 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
   uint8_t* base = s->paged_strata_buf;
   st.sel = reinterpret_cast<int*>(base + sel_off);
   st.sel_n = reinterpret_cast<int*>(base + sel_n_off);
+  st.lse = nullptr;
+  st.cand = nullptr;
+  st.cand_key = nullptr;
+  st.cand_n = nullptr;
   if (!st.how.recent_only()) {
     st.lse = reinterpret_cast<__half*>(base + lse_off);
-    st.cand = reinterpret_cast<int*>(base + cand_off);
-    st.cand_key = reinterpret_cast<uint32_t*>(base + cand_key_off);
-    st.cand_n = reinterpret_cast<int*>(base + cand_n_off);
-    st.gathered = reinterpret_cast<int*>(base + gath_off);
-    st.gathered_key = reinterpret_cast<uint32_t*>(base + gath_key_off);
+    if (need_cand) {
+      st.cand = reinterpret_cast<int*>(base + cand_off);
+      st.cand_key = reinterpret_cast<uint32_t*>(base + cand_key_off);
+      st.cand_n = reinterpret_cast<int*>(base + cand_n_off);
+    }
   }
   st.qr = reinterpret_cast<float*>(base + qr_off);
   st.delta = reinterpret_cast<float*>(base + delta_off);
@@ -2881,29 +2682,35 @@ MtpPart mtp_part(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
 }
 }  // namespace
 
-// The slots of the ring of the state table's cache i (KvBuf::swa_ring: a sliding-window layer, the target's or
-// DSpark's, and past 8 of option mtp_window's windows a DSpark Full layer and the MTP layer, with option mtp_ring): its
-// sink, the window its rows read and one prefill chunk or rollback span (window_ring_slots); 0 where that is not fewer
-// than the context's positions (a slot a position).  The cache's allocation and every checkpoint's copy of it
-// (checkpoint_slot_bytes) take this many.
-int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
+// The ring of the state table's cache i (KvBuf::swa_ring: a sliding-window layer, the target's or DSpark's, and past 8
+// of option mtp_window's windows a DSpark Full layer and the MTP layer, with option mtp_ring): the sink and the window
+// its rows read, and its slots, which hold them and one prefill chunk or rollback span (window_ring_slots); 0 slots
+// where that is not fewer than the context's positions (a slot a position).  The cache's allocation takes the slots,
+// every checkpoint's copy of it (checkpoint_slot_bytes) the sink and the window.
+struct SwaRing {
+  int slots = 0, sink = 0;
+  int64_t window = 0;
+};
+SwaRing swa_ring_of(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
   const KvSpec& k = m->states.kv[i];
   const auto& ko = m->opt.kernels;
   const bool long_ctx = ko.mtp_window > 0 && (long long)s->cap > 8ll * ko.mtp_window;
-  int64_t window = 0, sink = 0;
+  SwaRing r;
   if (const MtpPart mp = mtp_part(m, s, i); mp.on) {
-    if (!ko.mtp_ring) return 0;
-    window = mp.window;
-    sink = mp.sink;
+    if (!ko.mtp_ring) return r;
+    r.window = mp.window;
+    r.sink = mp.sink;
   } else if (k.window > 0) {
-    window = k.window;
+    r.window = k.window;
   } else if (m->drafters.has(DrafterKind::kDSpark) && k.draft && k.layers == 1 && long_ctx && ko.mtp_ring) {
     const auto& ds = block<DSparkBlock>(m, m->drafters.block_of(DrafterKind::kDSpark));
     for (int j = 0; j < ds.layers(); ++j)
-      if (block<DSparkLayer>(m, ds.first_layer + j).kv == int(i)) window = ko.mtp_window;
+      if (block<DSparkLayer>(m, ds.first_layer + j).kv == int(i)) r.window = ko.mtp_window;
   }
-  return window_ring_slots(window, sink, s->rows_cap, m->wide_rows, s->cap);
+  r.slots = window_ring_slots(r.window, r.sink, s->rows_cap, m->wide_rows, s->cap);
+  return r;
 }
+int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) { return swa_ring_of(m, s, i).slots; }
 
 // The ring a LIVE binding of the state table's cache i takes from the manifest (bind_kv.h paged_kv_slots: the slots the
 // record declares, the layout the walk maps for it), or -1 where swa_ring_slots' own ring stands: an OWNER session (its
@@ -2940,9 +2747,10 @@ std::vector<int> target_kv_visits(const flyx_bmodel* m) {
 }  // namespace
 
 // The bytes of a checkpoint's slot in host memory (ensure_checkpoint_slot lays it out): per gated delta net its
-// state and convolution window, per ring of slots its K and V (and their FP8 scales), per ShortConv its window, and
-// the hidden ring's row, each 256-byte aligned.  The pinned budget's split (alloc_state) and the dry sizing count
-// FLYX_CHECKPOINTS of them, which the checkpoints take as they are made.
+// state and convolution window, per ring of slots the K and V (and their FP8 scales) of its sink and window
+// (window_ring_keep_rows), per ShortConv its window, and the hidden ring's row, each 256-byte aligned.  The pinned
+// budget's split (alloc_state) and the dry sizing count FLYX_CHECKPOINTS of them, which the checkpoints take as they
+// are made.
 size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
   size_t n = 0;
   auto add = [&](size_t bytes, size_t copies = 1) { n = size_add(n, size_mul(copies, checkpoint_align(bytes))); };
@@ -2950,17 +2758,18 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
   int target_ord = 0;
   auto kv_part = [&](size_t i) {
     // A LIVE-bound window cache's ring is the manifest's slot count (alloc_state takes it, linear at or past the
-    // cap), so its checkpoint slot is sized by the same count; any other ring is swa_ring_slots' (live_manifest_ring).
-    int ring = swa_ring_slots(m, s, i);
+    // cap), so its checkpoint slot is sized by the same count; any other ring is swa_ring_of's (live_manifest_ring).
+    SwaRing ring = swa_ring_of(m, s, i);
     {
       const int v_idx = ckpt_kv_visit[i] >= 0 ? ckpt_kv_visit[i] : target_ord;
-      if (const int64_t slots = live_manifest_ring(m, s, i, v_idx); slots > 0) ring = slots < s->cap ? int(slots) : 0;
+      if (const int64_t slots = live_manifest_ring(m, s, i, v_idx); slots > 0)
+        ring.slots = slots < s->cap ? int(slots) : 0;
     }
     const int ord_i = m->states.kv[i].draft ? -1 : target_ord;
     if (!m->states.kv[i].draft) ++target_ord;
-    if (ring) {
+    if (ring.slots) {
       const KvSpec& k = m->states.kv[i];
-      const size_t heads = size_mul(ring, k.nkv);
+      const size_t heads = size_mul(window_ring_keep_rows(ring.slots, ring.sink, ring.window), k.nkv);
       add(size_mul(size_mul(heads, k.hd), k.fp8 ? 1 : sizeof(kv16)), 2);
       if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
     } else if (m->states.kv[i].sparse) {
@@ -3360,12 +3169,13 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     int positions = s->cap;
     // The MTP layer's cache at long contexts (mtp_part): its draft steps attend to its first sink positions and its
     // last window (and to every position through a copy, mtp.copy), which a ring of slots holds as a sliding-window
-    // layer's does: copied with every checkpoint, since later positions overwrite the window a restore, a snapshot or
-    // a rewind goes back to.
+    // layer's does: its sink and window copied with every checkpoint, since later positions overwrite the window a
+    // restore, a snapshot or a rewind goes back to.
     const MtpPart mtp = mtp_part(m, s, s->kv.size());
     if (mtp.on) {
       b.window = mtp.window;
       b.sink = mtp.sink;
+      b.lags = true;
       if (const int ring = swa_ring_slots(m, s, s->kv.size())) {  // option mtp_ring, and fewer slots than positions
         b.swa_ring = true;
         b.ring = positions = ring;
@@ -3433,11 +3243,23 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
     }
     if (b.swa_ring) {
-      const int win = b.window > 0 ? b.window : k.window;
+      const int win = ring_window(b, k);
+      // A checkpoint copies this ring's sink and window later (flyx_seq::ckp_late), while the launches after it
+      // write its other slots: window_ring_room rows.  Not the MTP layer's, whose draft steps write inside that window.
+      if (!b.lags) {
+        const int room = window_ring_room(b.ring, b.sink, win);
+        s->ckp_room = s->ckp_room < 0 ? room : std::min(s->ckp_room, room);
+      }
       s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, b.ring - win - b.sink));
-      // A temporary plan's passes (a prefill loan's) run as one only as far as the ring holds past the window.
-      if (attn_window_ring(m, int(s->kv.size())))
-        s->max_pass_rows = std::min(s->max_pass_rows, std::max(s->rows_cap, b.ring - win - b.sink));
+      // A temporary plan's passes (a prefill loan's) run as one only as far as the ring holds past the window, unless
+      // the plan's pass ring takes the cache's wider passes (window_pass_ring): then as wide as the plan's buffers.
+      const int kv_i = int(s->kv.size());
+      if (attn_window_ring(m, kv_i)) {
+        const bool pass_ring = b.sink == 0 && std::any_of(m->need.pass_rings.begin(), m->need.pass_rings.end(),
+                                                          [&](const PassRingCache& c) { return c.kv == kv_i; });
+        s->max_pass_rows = int(std::min<int64_t>(
+            s->max_pass_rows, window_ring_pass_rows(b.ring, b.sink, win, s->rows_cap, pass_ring)));
+      }
     }
     // A QSA layer's K/V in host memory: on the device the positions below sink (every position a row that keeps all
     // its groups reads, the prompt's dense rows among them), the cache's slots (at least the most groups a tile reads:
@@ -3954,9 +3776,14 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     s->page_spill_vram = extra_vram;
     s->page_spill_host = worst_host > cur_host ? worst_host - cur_host : 0;
   }
+  // Right-size GDN and ShortConv round replay buffers to the widest lowered round plan (guarded by prefill_mu, held
+  // by build_seq), falling back to m->wide_rows before any round plan is lowered.  At least 1 row is always kept
+  // because k_gdn_round, unfused gdn_conv/prep/recur, and rewind() unconditionally index slot_base(replay) for 0..R-1.
+  const int replay_rows =
+      m->round_plan_rows.empty() ? m->wide_rows : std::clamp(*m->round_plan_rows.rbegin(), 1, m->wide_rows);
   size_t gdn_qn_floats = 0;
   for (const GdnDims& gd : m->states.gdn)
-    gdn_qn_floats = std::max(gdn_qn_floats, size_t(m->wide_rows) * gd.nk * gd.dk);
+    gdn_qn_floats = std::max(gdn_qn_floats, size_t(replay_rows) * gd.nk * gd.dk);
   if (gdn_qn_floats) s->gdn_qn = s->alloc<float>(gdn_qn_floats);
   for (const GdnDims& gd : m->states.gdn) {
     GdnBuf b;
@@ -3964,7 +3791,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     b.w_stride = size_t(gd.ck - 1) * gd.C();
     b.S = s->alloc<float>(FLYX_ROUND_SLOTS * b.s_stride);
     b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);
-    b.replay = GdnBufs::round(m->wide_rows, gd);  // a round's rows: 64 where lookup rounds may be wide
+    b.replay = GdnBufs::round(replay_rows, gd);
     b.replay.base = s->alloc<float>(kGdnReplaySlots * b.replay.slot_stride);
     b.replay.qn = s->gdn_qn;
     // Checkpoint host buffers are allocated lazily per slot in checkpoint (checkpoint_slot_bytes).
@@ -4007,7 +3834,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.conv = sc.conv;
       b.channels = sc.channels;
       b.w_stride = size_t(sc.conv - 1) * size_t(sc.channels);
-      b.r_stride = size_t(m->wide_rows) * size_t(sc.channels);
+      b.r_stride = (size_t(replay_rows) * size_t(sc.channels) + 3) / 4 * 4;
       const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * b.w_stride * sizeof(float);
       int sc_tid = -1;
       if (uint8_t* win = s->allow_paged_kv ? paged::paged_recurrent_win(m, sconv_visit[i], win_bytes, &sc_tid, s->session_id) : nullptr) {
@@ -4112,6 +3939,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       create_side(&s->expert_side);
       CK(create_event_flags(&s->expert_read, cudaEventDisableTiming));
     }
+    // A group's weights asked of L2 ahead, where the GPU's table or the options name the blocks to ask from.
+    if (m->need.round_q8 && m->opt.kernels.ahead_blocks > 0 && sm90_or_newer()) create_side(&s->ahead_side);
     if (paged_gather_bytes(m, 1) > 0) {
       create_side(&s->gather_side);
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
@@ -4144,6 +3973,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->drafts_host = s->pinned_alloc<int>(size_t(flyx_seq::kDraftSlots) * (FLYX_MAX_WIDE_ROWS + 1));
   s->tree_host = s->pinned_alloc<TreeRows>(size_t(flyx_seq::kDraftSlots));
   s->stop_host = s->pinned_alloc<flyx_stop_policy>(size_t(flyx_seq::kDraftSlots));
+  s->tree_cal_host = s->pinned_alloc<flyx_tree_calibration>(size_t(flyx_seq::kDraftSlots));
   s->ring_host = s->pinned_alloc<flyx_round_result>(size_t(kRing));
   if (!s->dry) CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->ring_host_dev), s->ring_host, 0));
   s->tok_host = s->pinned_alloc<int>(size_t(prefill_rows));
@@ -4195,6 +4025,9 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
   s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
+  // The rows `logits` holds of a round's head: a round's 16 (or a block drafter's rows), or a wide round's where the
+  // head scores them at once (flyx_bmodel::head_once_rows).
+  const int logit_rows = std::max(head_rows, m->head_once_rows);
   const int logit_cols = std::max(V, m->drafters.any() ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;
   s->argv = s->alloc<float>(size_t(head_rows) * chunks);
@@ -4209,7 +4042,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   //      when strata.lse is present because attention_strata reads strata.lse and own.part concurrently)
   //   4. MoE gather: own.gathered (live only inside moe_layer / gathered_experts during R > 1 rounds)
   auto align256 = [](size_t bytes) { return checkpoint_align(bytes); };
-  const size_t logits_b = align256(size_t(head_rows) * logit_cols * sizeof(float));
+  const size_t logits_b = align256(size_t(logit_rows) * logit_cols * sizeof(float));
   const size_t cz_b = align256(size_t(head_rows) * V * sizeof(float));
   const size_t ci_b = align256(size_t(head_rows) * V * sizeof(int));
   const size_t head_b = logits_b + cz_b + ci_b;
@@ -4358,12 +4191,13 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   // Tree rounds and relaxed acceptance (runner.cpp), last: the buffers above keep the addresses they have without them.
   s->tree = s->alloc<TreeRows>(1);
   s->tree_kv = s->alloc<KvRows>(std::max<size_t>(m->states.kv.size(), 1));
-  s->accept_stats = s->alloc<float>(3 * size_t(R));  // a wide round's every row (its head 16 rows at a time)
+  s->accept_stats = s->alloc<float>(3 * size_t(R));  // a wide round's every row (its choice 16 rows at a time)
   if (R > FLYX_MAX_ROWS) s->child_z = s->alloc<float>(FLYX_MAX_WIDE_ROWS);
   s->draft_prob = s->alloc<float>(FLYX_MAX_ROWS);
   s->draft_margin = s->alloc<float>(FLYX_MAX_ROWS);
   s->stop_dev = s->alloc<flyx_stop_policy>(1);
   s->stop_state = s->alloc<DevStopState>(1);
+  s->tree_cal_dev = s->alloc<flyx_tree_calibration>(1);
   if (!s->dry) set_params(s, 0, 0, 0);  // the device arena is already zeroed on s->st
 }
 
@@ -4427,10 +4261,16 @@ void seq_free(flyx_seq* s) {
                          "held of its room's %.2f\n", (unsigned long long)s->graph_stats.from_graph,
                  (unsigned long long)s->graph_stats.without_graph, (unsigned long long)s->graph_stats.captured,
                  double(s->graph_held) / 1048576.0, graph_room(*s) / 1048576.0);
-  // The graphs of batch rounds it ran in hold its buffers: they go first, once the batch's stream is done.
+  // The graphs of batch rounds it ran in hold its buffers: they go first, once the batch's stream is done.  The wait
+  // for the batch's seq_sides is here too, under the batch's mutex (drain_seq_sides) and not under prefill_mu: a
+  // round takes graph_mu under the batch's mutex (target_class, make_batch_room), and seq_size's count of the round
+  // graphs takes prefill_mu under graph_mu.  What the wait throws is rethrown where the session's pages are retired
+  // below, and let go where the session has none to retire.
+  std::exception_ptr sides_failed;
   if (s && s->m && s->m->batch) {
     BatchRounds& B = *s->m->batch;
     std::lock_guard<std::mutex> lock(B.mu);
+    if (B.last_lead == s) B.last_lead = nullptr;  // (its logits held the last batch round's rows)
     bool synced = false;
     for (auto it = B.graphs.begin(); it != B.graphs.end();) {
       bool uses = false;
@@ -4450,6 +4290,12 @@ void seq_free(flyx_seq* s) {
         }
       it = uses ? B.hits.erase(it) : std::next(it);
     }
+    try {
+      B.drain_seq_sides();
+    } catch (const std::exception&) {
+      (void)cudaGetLastError();  // what CK left as the runtime's last error, as for the QSA caches above
+      sides_failed = std::current_exception();
+    }
   }
   if (s && s->m && !s->capture_only) {
     flyx_bmodel* const bm = s->m;
@@ -4461,8 +4307,9 @@ void seq_free(flyx_seq* s) {
     }
     if (bm->paged && (s->session_id || s->binds_paged_slots() || !s->demand_bufs.empty())) {
       try {
-        for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->gather_side.st,
-                                s->qsa_side.st, s->qsa_stage_side.st, s->ple_prefetch.side()})
+        if (sides_failed) std::rethrow_exception(sides_failed);
+        for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->ahead_side.st,
+                                s->gather_side.st, s->qsa_side.st, s->qsa_stage_side.st, s->ple_prefetch.side()})
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);
@@ -4511,6 +4358,45 @@ void alloc_batch(flyx_bmodel* m) {
     B->dflash.cand = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * d->sel_topk * sizeof(int)));
     B->dflash.unary = af(size_t(FLYX_MAX_ROWS) * d->sel_topk);
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
+  }
+  B->stack = shared_stack(m);
+  // A stack of relative-position attention: the tables its sequences' kernels find their rows' sequence in
+  // (regions/batch_rel.cpp seq_tables), a table a ShortConv state, which holds the K/V cache of the one attention
+  // block whose visit the state is (rel_model).
+  if (B->stack == &kRelStack) {
+    // The rounds' rows lie in their lead sequence's buffers and logits: FLYX_MAX_ROWS in all.
+    B->seq_entries = m->states.sconv.size() * size_t(FLYX_MAX_ROWS);
+    B->seq_dev = m->alloc<RelSeq>(B->seq_entries);
+    B->seq_host = m->host_pinned<RelSeq>(B->seq_entries * BatchRounds::kSeqSlots);
+    for (cudaEvent_t& e : B->seq_ev) CK(create_event_flags(&e, cudaEventDisableTiming));
+    // DSpark beside that stack, whose rounds' drafting sequences draft as one group (regions/batch_rel.cpp
+    // rel_draft): the block rows of a round's drafting sequences, and a row a sequence.
+    for (const Block& blk : m->blocks)
+      if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
+        BatchDSpark& d = B->dspark;
+        const size_t S = size_t(FLYX_MAX_ROWS / 2), R = size_t(FLYX_MAX_ROWS);
+        const size_t Rk = size_t(ds->markov_rank), DH = size_t(ds->hidden);
+        auto af = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
+        d.ld_proj = std::max((ds->nh + 2 * ds->nkv) * ds->hd, 2 * ds->inter);
+        d.ld_act = std::max(ds->nh * ds->hd, ds->inter);
+        d.x = af(R * DH);
+        d.h = af(R * DH);
+        d.proj = af(R * size_t(d.ld_proj));
+        d.act = af(R * size_t(d.ld_act));
+        d.q = af(R * size_t(ds->nh) * ds->hd);
+        d.hn = af(R * DH);
+        d.part = af(attention_partial_floats(FLYX_MAX_ROWS, ds->nh, ds->hd, std::min(kRoundSplits, kAttnCoresSplits)));
+        d.tok = static_cast<int*>(alloc(S * sizeof(int)));
+        d.emb = af(S * size_t(block<EmbedBlock>(m, ds->embed).hidden));
+        d.prev = static_cast<int*>(alloc(S * sizeof(int)));
+        d.state = af(S * Rk);
+        d.joint = af(S * (2 * Rk + 2 * DH));
+        d.jout = af(S * 3 * Rk);
+        d.markov = af(S * Rk);
+        d.bias = af(S * size_t(kDraftCandCap));
+        d.w1 = af(S * Rk);
+        break;
+      }
   }
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
   create_side(&B->side);

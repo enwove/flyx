@@ -5,8 +5,8 @@
 //
 // One description for every machine: one GPU, several GPUs of one vendor (peer links between them), or GPUs of several
 // vendors sharing one host's DDR (no direct link between an NVIDIA and an AMD device: such a copy crosses host pinned
-// memory, both of its links on Host DDR).  The formulas in core/plan/formula/ (bandwidth.h, space.h, time.h) read only
-// this; no search, no vendor API.
+// memory, both of its links on Host DDR).  The formulas in core/plan/formula/ (bandwidth.h, space.h, tree_formula.h)
+// read only this; no search, no vendor API.
 //
 // Units: bytes, bytes per second (`*_bps`), milliseconds (`*_ms`).
 #pragma once

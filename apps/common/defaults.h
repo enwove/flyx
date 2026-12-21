@@ -16,7 +16,6 @@ inline constexpr const char* kDefaultServerUrl = "http://127.0.0.1:8080";
 // sessions and the queue together (8 and 16 by default), so that /health, the dashboard and a refusal of what the
 // queue does not hold still find one.
 inline constexpr int kDefaultHttpThreads = 64;
-inline constexpr int kServerDefaultCtx = 32768;
 inline constexpr uint64_t kDefaultDiskCacheBytes = 64'000'000'000ull;
 inline constexpr uint64_t kHttpMaxPayloadBytes = 64ull << 20;
 inline constexpr int kHttpTimeoutSec = 600;

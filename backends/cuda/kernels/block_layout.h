@@ -9,7 +9,9 @@ namespace flyx::cuda {
 void blocks_unpack(int dtype, const uint8_t* payload, const uint16_t* scales, size_t n, uint8_t* file);
 
 struct BlockLayout {
-  int values, bytes, stride, scales;  // per block: weights, bytes in the file, payload bytes and scales on the device
+  // Per block: weights, bytes in the file, payload bytes on the device and scales beside them (0: the payload has
+  // them).
+  int values, bytes, stride, scales;
 };
 BlockLayout blocks_layout(int dtype);  // values 0: not a type the kernels take
 

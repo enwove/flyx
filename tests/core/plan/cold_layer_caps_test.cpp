@@ -179,6 +179,13 @@ void test_speeds_rules() {
   sp.cpu_cold_bit_exact_with_gpu = false;
   check(sp.cold_cpu_executable(0) && !sp.cold_cpu_auto_eligible(0),
         "without the global Gate 4 evidence a layer's exact bit does not allow automatic CPU");
+  // ABI 134: dense MLP CPU bits (6-7) are distinct from routed-expert bits (0-5) and never trigger MoE CPU rules.
+  check(FLYX_COLD_CAP_DENSE_MLP_CPU == (1u << 6) && FLYX_COLD_CAP_DENSE_MLP_EXACT == (1u << 7),
+        "ABI 134 dense MLP capability bit positions");
+  sp.cpu_cold_bit_exact_with_gpu = true;
+  sp.cold_layer_caps = {FLYX_COLD_CAP_DENSE_MLP_CPU | FLYX_COLD_CAP_DENSE_MLP_EXACT};
+  check(!sp.cold_cpu_executable(0) && !sp.cold_cpu_auto_eligible(0),
+        "dense MLP bits alone never trigger MoE cold_cpu_executable / cold_cpu_auto_eligible");
 }
 
 void test_routed_split() {

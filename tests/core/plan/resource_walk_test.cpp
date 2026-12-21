@@ -478,17 +478,17 @@ void arena_failures_refuse_the_walk() {
 
     const uint64_t huge = 1ull << 40;
     std::string err;
-    check(plan::check_hand_plan_fit(r, m, huge, huge, &err), "the valid walk fits generous budgets (" + err + ")");
+    plan::PrefillBudgets b;
+    b.device_bytes = huge;
+    b.pinned_bytes = huge;
+    check(plan::check_hand_plan_fit(r, m, b, &err), "the valid walk fits generous budgets (" + err + ")");
     const auto bad = plan::walk(m, plan::WalkPlan{});
     check(!bad.valid && bad.error != nullptr && bad.held_peak_bytes == 0 && bad.arena_peak_bytes == 0 &&
               bad.peak_bytes == 0 && bad.host_peak_bytes == 0,
           "an invalid walk carries a reason and no bytes");
     err.clear();
-    check(!plan::check_hand_plan_fit(bad, m, huge, huge, &err) && err.find(bad.error) != std::string::npos,
+    check(!plan::check_hand_plan_fit(bad, m, b, &err) && err.find(bad.error) != std::string::npos,
           "the device and pinned fit refuses an invalid walk and names its reason");
-    plan::PrefillBudgets b;
-    b.device_bytes = huge;
-    b.pinned_bytes = huge;
     b.ram_bytes = huge;
     check(!plan::check_hand_plan_fit(bad, m, b, nullptr), "the prefill budget fit refuses an invalid walk");
   }

@@ -14,6 +14,8 @@
 struct flyx_bmodel;
 
 namespace flyx::cuda {
+struct Launch;
+struct MlpBlock;
 struct MoeBlock;
 struct PagedSeparateLayer;  // regions/paged_separate_gather.h
 }
@@ -82,6 +84,12 @@ bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1
 // metadata when skeleton weights are not yet bound. The caller adds exact SiTU.
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
 
+// Gate 4 / capability check for one dense Q4_K SwiGLU MLP block (dense_cpu_mlp_runtime.cpp).
+bool dense_mlp_cpu_fit(const MlpBlock& f, bool exact_situ, int act_group, int act_fp4, bool* out_exact = nullptr);
+
+// Dispatches a decode round's CPU-assigned dense Q4_K MLP block (GPU RMSNorm -> CPU Q4_K panel MLP -> GPU post_norm/add).
+void execute_dense_cpu_mlp(flyx_bmodel* m, const MlpBlock& f, float* x, int rows, float* h, const Launch& L);
+
 // ABI 112 cold_layer_caps, read-only (no worker, scratch or measurement starts): FLYX_COLD_CAP_* bits of each bound
 // paged expert layer at its physical layer; *out_n_layers 0 before weights migrate.
 int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
@@ -120,9 +128,10 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
                                    cudaStream_t st);
 
 // The decode dense ring (decode_dense_ring.cpp) for a round's nodes [begin, end) of `p` on compute stream `st`: begin
-// orders the round's streamed dense objects and copies the first two; acquire, ahead of a node of `block`, waits for
-// its layer's copy, binds the layer to its slot and copies the layer after it into the other; end binds the objects
-// back to their baselines.  No-ops unless the bound decode plan streams dense weights (paged_streamed_dense_decode).
+// orders the round's ring objects (streamed dense layers, CPU dense layers' rests) and copies the first; acquire, ahead
+// of a node of `block`, waits for its object's copy, binds the object to its slot and copies the one after it into the
+// other; end binds the objects back to their baselines.  No-ops unless the bound decode plan streams dense weights or
+// runs dense MLPs on the CPU (paged_streamed_dense_decode).
 void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, size_t end, cudaStream_t st);
 bool decode_dense_will_switch(const flyx_bmodel* m, int block);
 void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st);

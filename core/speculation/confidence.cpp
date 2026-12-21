@@ -7,11 +7,9 @@
 namespace flyx {
 
 namespace {
-// Identity Platt initialization: sigmoid(0 + 1 * logit(p)) == p on round 0 before any draft is observed.
-constexpr float kInitBias = 0.0f;
+// Platt scaling starts at the identity, sigmoid(0 + 1 * logit(p)) == p, before any draft is observed (PlattScaler's
+// bias 0, slope 1 and curvature 2 I).
 constexpr float kInitMargin = 0.0f;
-constexpr float kInitLogitP = 1.0f;
-constexpr float kInitCurv = 2.0f;
 constexpr float kReg = 2.0f;
 constexpr float kCurvDecay = 0.985f;
 constexpr float kPriorPull = 0.01f;  // gentle pull toward identity (0, 1); likelihood overrides on miscalibrated heads
@@ -27,12 +25,45 @@ constexpr double kIdleCostDecay = 0.975;
 constexpr double kCostPriorN = 1.0;
 constexpr double kGlobalScalePriorN = 4.0;
 constexpr double kCostClip = 1.35;
+constexpr PlattScaler::Limits kHeadLimits{0.f, 4.f, -4.f, 4.f};
 
 float sigmoidf(float z) {
   z = std::clamp(z, -20.f, 20.f);
   return 1.f / (1.f + std::exp(-z));
 }
 }  // namespace
+
+float PlattScaler::p(float x) const { return sigmoidf(bias_ + slope_ * x); }
+
+void PlattScaler::observe(float x, float y, const Limits& limits) {
+  const float pk = p(x);
+  const float err = y - pk;
+  const float var = std::max(pk * (1.f - pk), 0.05f);
+  h00_ = kCurvDecay * h00_ + var;
+  h01_ = kCurvDecay * h01_ + var * x;
+  h11_ = kCurvDecay * h11_ + var * x * x;
+  const float a00 = h00_ + kReg;
+  const float a01 = h01_;
+  const float a11 = h11_ + kReg;
+  const float g0 = err - kPriorPull * bias_;
+  const float g1 = err * x - kPriorPull * (slope_ - 1.f);
+  const float det = a00 * a11 - a01 * a01;
+  if (det > 1e-6f) {
+    float db = (a11 * g0 - a01 * g1) / det;
+    const float dl = (-a01 * g0 + a00 * g1) / det;
+    const float next_l = slope_ + dl;
+    if (next_l < limits.slope_lo || next_l > limits.slope_hi) {
+      // Active-set projection: adjust bias conditioned on the clamped slope so uncalibrated heads settle cleanly
+      // to their empirical base rate without cross-term overshoot.
+      const float clamped_l = std::clamp(next_l, limits.slope_lo, limits.slope_hi);
+      db = (g0 - a01 * (clamped_l - slope_)) / a00;
+      slope_ = clamped_l;
+    } else {
+      slope_ = next_l;
+    }
+    bias_ = std::clamp(bias_ + db, limits.bias_lo, limits.bias_hi);
+  }
+}
 
 void ConfidenceStopper::configure(const std::vector<int>& widths, const std::vector<double>& costs_ms,
                                   double plain_ms) {
@@ -41,18 +72,16 @@ void ConfidenceStopper::configure(const std::vector<int>& widths, const std::vec
   cost_sum_.fill(0.0);
   cost_n_.fill(0.0);
   plain_ms_ = plain_ms > 1e-6 ? plain_ms : 1.0;
+  platt_ = PlattScaler{};
   const int n = static_cast<int>(std::min<size_t>({widths.size(), costs_ms.size(), FLYX_MAX_STOP_BUCKETS}));
   if (n < 2) return;
   policy_.enabled = 1;
   policy_.n_buckets = n;
   for (int i = 0; i < n; ++i) policy_.widths[i] = widths[size_t(i)];
   set_costs(costs_ms, n);
-  policy_.w_bias = kInitBias;
+  policy_.w_bias = platt_.bias();
   policy_.w_margin = kInitMargin;
-  policy_.w_logit_p = kInitLogitP;
-  h00_ = kInitCurv;
-  h01_ = 0.f;
-  h11_ = kInitCurv;
+  policy_.w_logit_p = platt_.slope();
   init_rates();
 }
 
@@ -261,33 +290,9 @@ void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob
     if (!draft_prob || draft_prob[k] <= 0.f) continue;
     const float p = std::clamp(draft_prob[k], 1e-5f, 1.f - 1e-5f);
     const float lp = std::clamp(std::log(p / (1.f - p)), -6.f, 10.f);
-    const float pk = sigmoidf(policy_.w_bias + policy_.w_logit_p * lp);
-    const float err = y - pk;
-    const float var = std::max(pk * (1.f - pk), 0.05f);
-    h00_ = kCurvDecay * h00_ + var;
-    h01_ = kCurvDecay * h01_ + var * lp;
-    h11_ = kCurvDecay * h11_ + var * lp * lp;
-    const float a00 = h00_ + kReg;
-    const float a01 = h01_;
-    const float a11 = h11_ + kReg;
-    const float g0 = err - kPriorPull * policy_.w_bias;
-    const float g1 = err * lp - kPriorPull * (policy_.w_logit_p - 1.f);
-    const float det = a00 * a11 - a01 * a01;
-    if (det > 1e-6f) {
-      float db = (a11 * g0 - a01 * g1) / det;
-      const float dl = (-a01 * g0 + a00 * g1) / det;
-      const float next_l = policy_.w_logit_p + dl;
-      if (next_l < 0.f || next_l > 4.f) {
-        // Active-set projection: adjust bias conditioned on the clamped slope so uncalibrated heads settle cleanly
-        // to their empirical base rate without cross-term overshoot.
-        const float clamped_l = std::clamp(next_l, 0.f, 4.f);
-        db = (g0 - a01 * (clamped_l - policy_.w_logit_p)) / a00;
-        policy_.w_logit_p = clamped_l;
-      } else {
-        policy_.w_logit_p = next_l;
-      }
-      policy_.w_bias = std::clamp(policy_.w_bias + db, -4.f, 4.f);
-    }
+    platt_.observe(lp, y, kHeadLimits);
+    policy_.w_bias = platt_.bias();
+    policy_.w_logit_p = platt_.slope();
   }
   refresh_pos_probs();
 }

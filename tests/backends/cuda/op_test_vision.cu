@@ -132,7 +132,7 @@ void test_gemm_f32() {
   }
 }
 
-void test_bilinear_positions(const std::vector<int32_t>& grids, int side, bool half_pixel) {
+void test_bilinear_positions(const std::vector<int32_t>& grids, int side, bool half_pixel, bool zero_pad = false) {
   const int hidden = 128, merge = 2, n_grids = int(grids.size()) / 3;
   std::vector<int32_t> ch, cw, rgh, rgw;
   ops::vision_spatial_coords(grids.data(), n_grids, merge, &ch, &cw);
@@ -145,7 +145,7 @@ void test_bilinear_positions(const std::vector<int32_t>& grids, int side, bool h
   const Vec x = randv(size_t(rows) * hidden), table = randv(size_t(side) * side * hidden);
   Vec expected = x;
   ops::vision_pos_embed_bilinear_add(expected.data(), table.data(), side, side, hidden, grids.data(), n_grids,
-                                     merge, half_pixel);
+                                     merge, half_pixel, zero_pad);
   auto upload = [&](const std::vector<int32_t>& coords) {
     auto* p = dev<int32_t>(rows);
     CK(cudaMemcpy(p, coords.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice));
@@ -153,8 +153,10 @@ void test_bilinear_positions(const std::vector<int32_t>& grids, int side, bool h
   };
   auto *dch = upload(ch), *dcw = upload(cw), *dgh = upload(rgh), *dgw = upload(rgw);
   float *dx = up(x), *dpos = up(table);
-  vision_pos_embed_bilinear_add(dx, dpos, side, side, hidden, dch, dcw, dgh, dgw, rows, 0, half_pixel);
-  expect(half_pixel ? "half-pixel vision positions" : "align-corners vision positions",
+  vision_pos_embed_bilinear_add(dx, dpos, side, side, hidden, dch, dcw, dgh, dgw, rows, 0, half_pixel, zero_pad);
+  expect(zero_pad     ? "half-pixel vision positions, zero past the table"
+         : half_pixel ? "half-pixel vision positions"
+                      : "align-corners vision positions",
          down(dx, x.size()), expected, 1e-5);
   cudaFree(dx);
   cudaFree(dpos);
@@ -171,6 +173,10 @@ void test_vision_pos_embed() {
   test_bilinear_positions(grids, 48, false);
   test_bilinear_positions(grids, 48, true);
   test_bilinear_positions({1, 64, 2, 1, 70, 70, 1, 2, 128}, 32, true);
+  // Muse Glimmer's: a tap past the table's edge weighs 0 (grid_sample's "zeros"), on grids larger and smaller than it
+  test_bilinear_positions(grids, 48, true, true);
+  test_bilinear_positions({1, 64, 2, 1, 70, 70, 1, 2, 128}, 32, true, true);
+  test_bilinear_positions({1, 16, 16, 1, 8, 24, 1, 12, 20, 1, 2, 4}, 4, true, true);
 
   // Fixed positions wrap at the end of the table.
   const int rows = 272, pos_rows = 64, hidden = 128;
@@ -247,6 +253,55 @@ void test_vision_attention() {
     cudaFree(dqkv);
     cudaFree(dout);
     cudaFree(dcu);
+  }
+}
+
+// A windowed ViT attention's rows (flyx_vit_attn_block::window) grouped by window and back again, whole rows copied:
+// ops::vision_window_order's windows of 4 x 4 patches over grids that cut them at the right and the bottom.
+void test_vision_windows() {
+  std::printf("vision_permute_rows\n");
+  seed("vision_permute_rows", 4, 96);
+  const std::vector<int32_t> grids = {1, 16, 16, 1, 12, 20, 1, 2, 4};
+  std::vector<int32_t> order, bounds;
+  ops::vision_window_order(grids.data(), int(grids.size()) / 3, 2, 4, &order, &bounds);
+  const int rows = int(order.size()), cols = 96, ld = 104;  // the source's rows wider than what moves
+  const Vec x = randv(size_t(rows) * ld);
+  Vec grouped(size_t(rows) * cols), back(size_t(rows) * ld, 0.0);
+  for (int i = 0; i < rows; ++i)
+    for (int c = 0; c < cols; ++c) {
+      const double v = double(float(x[size_t(order[size_t(i)]) * ld + c]));  // the float32 the kernel moves
+      grouped[size_t(i) * cols + c] = v;
+      back[size_t(order[size_t(i)]) * ld + c] = v;
+    }
+  float *dx = up(x), *dgrouped = dev<float>(grouped.size()), *dback = dev<float>(back.size());
+  int32_t* dorder = dev<int32_t>(rows);
+  CK(cudaMemcpy(dorder, order.data(), size_t(rows) * sizeof(int32_t), cudaMemcpyHostToDevice));
+  CK(cudaMemset(dback, 0, back.size() * sizeof(float)));
+  vision_permute_rows(dx, ld, dorder, rows, cols, dgrouped, cols, false, 0);
+  vision_permute_rows(dgrouped, cols, dorder, rows, cols, dback, ld, true, 0);
+  expect("vision_permute_rows: the rows grouped by window", down(dgrouped, grouped.size()), grouped, 0.0);
+  expect("vision_permute_rows: scattered back", down(dback, back.size()), back, 0.0);
+  cudaFree(dx);
+  cudaFree(dgrouped);
+  cudaFree(dback);
+  cudaFree(dorder);
+}
+
+// Each 2 x 2 patches' features as one row of their channels interleaved (FLYX_VMERGE_SPATIAL_INTERLEAVE).
+void test_vision_interleave() {
+  std::printf("vision_interleave_blocks\n");
+  seed("vision_interleave_blocks", 24, 4, 1152);
+  for (int H : {1152, 37}) {
+    const int nb = 24, grp = 4;
+    Vec x = randv(size_t(nb) * grp * H);
+    for (double& v : x) v = double(float(v));  // the float32 the kernel moves
+    Vec want(x.size());
+    ops::vision_interleave_blocks(x.data(), nb, grp, H, want.data());
+    float *dx = up(x), *dout = dev<float>(want.size());
+    vision_interleave_blocks(dx, nb, grp, H, dout, 0);
+    expect("vision_interleave_blocks 24x4x" + std::to_string(H), down(dout, want.size()), want, 0.0);
+    cudaFree(dx);
+    cudaFree(dout);
   }
 }
 

@@ -36,6 +36,7 @@
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/manifest_objects.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
@@ -832,6 +833,264 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
   }
 }
 
+// A 128K prompt on the MoE rig, whose 20 GiB of experts stream through a 12 GiB device, over a link a tenth as fast
+// (2.5 GB/s: there each trip over the streamed weights costs more than the pass's compute hides; at the rig's own
+// 25 GB/s the attention's compute hides them and every width costs about the same) with kernels of 4,096 rows (a
+// session's K/V geometry may cap them so): its layer-major passes hold as many sub-passes as their rows need, so it
+// streams its weights fewer times than passes of 8 sub-passes (32K rows, 4 trips) would.
+void test_long_prompt_layer_major() {
+  constexpr int kRows = 131072, kKernel = 4096;
+  MoeShape sh;
+  MoeRig rig(sh);
+  for (double* rate : {&rig.hw.pcie_h2d_bytes_per_ms, &rig.hw.pcie_d2h_bytes_per_ms, &rig.hw.stage_bytes_per_ms,
+                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms,
+                       &rig.hw.pcie_mapped_bytes_per_ms})
+    *rate *= 0.1;
+  rig.req.state.max_prefill_rows = kKernel;
+  rig.req.work.max_ctx = kRows + 4096;
+  UnifiedPlanner planner;
+  PlanRequest req = rig.req;
+  req.work.rows = kRows;
+  req.work.pos_begin = 0;
+  req.work.is_decode_round = false;
+  const double t0 = now_ms();
+  const UnifiedPlan p = planner.plan(req);
+  const double ms = now_ms() - t0;
+  check(p.ok, "128K prompt: plan ok: " + p.error);
+  const int pass = p.shape.pass_rows > 0 && p.shape.pass_rows < kRows ? p.shape.pass_rows : kRows;
+  const bool layered = p.shape.order == ManifestOrder::layer_by_layer && p.shape.sub_rows > 0 && p.shape.sub_rows < pass;
+  const int slices = layered ? (pass + p.shape.sub_rows - 1) / p.shape.sub_rows : 1;
+  const int trips = (kRows + pass - 1) / pass;
+  std::printf("  128K prompt: plan %.2f ms (manifest builds %d, %.2f ms), shape %s pass %d sub %d: %d sub-passes, %d "
+              "trips over the weights, total %.1f ms\n",
+              ms, rig.builds, rig.build_ms, layered ? "lbl" : "pbp", pass, p.shape.sub_rows, slices, trips,
+              p.total_cost_ms);
+  check(layered && slices > 8 && p.shape.sub_rows <= kKernel,
+        "128K prompt: a layer-major pass of more than 8 sub-passes of at most 4,096 rows (" + std::to_string(slices) +
+            ")");
+  check(trips < 4, "128K prompt: fewer trips over the streamed weights than passes of 8 sub-passes take (" +
+                       std::to_string(trips) + " < 4)");
+}
+
+void test_dflash2_host_codebooks_placement() {
+  auto make_rig = [](bool sparse_codebooks) {
+    MoeShape sh;
+    sh.layers = 8;
+    sh.experts = 32;
+    sh.top_k = 4;
+    sh.attention_every = 4;
+    sh.expert_bytes_per_layer = 256 * kMiB;  // 8 MiB per expert, 2048 MiB total experts
+    auto rig = std::make_unique<MoeRig>(sh, 19);
+
+    // Attach a DFlash2 drafter node whose selector codebooks match Qwen4's exact size (248320 * 256 * 2 * 2 = 242.5 MiB).
+    models::common::ModelTreeBuilder tb;
+    ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+    drafter.dims.hidden = 2048;
+    auto add_part = [&](int part, const char* name, uint64_t bytes, bool ctx, uint64_t sparse_step) {
+      WeightBlock w;
+      w.name = name;
+      w.kind = ObjectKind::drafter_weights;
+      w.part = part;
+      w.bytes = bytes;
+      w.read_by_context = ctx;
+      w.sparse_read_bytes_per_step = sparse_step;
+      drafter.weights.push_back(std::move(w));
+    };
+    const uint64_t kCodebookBytes = 2ull * 248320ull * 256ull * 2ull;  // 254,279,680 B (~242.5 MiB)
+    const uint64_t kSparseStep = uint64_t(1 + 16) * 256ull * 2ull;     // 8,704 B / draft step
+    add_part(0, "drafter 0 DFlash2 shared weights", 64 * kMiB, true, 0);
+    add_part(1, "drafter 0 DFlash2 layer 0", 48 * kMiB, false, 0);
+    add_part(2, "drafter 0 DFlash2 layer 1", 48 * kMiB, false, 0);
+    add_part(3, "drafter 0 DFlash2 selector codebooks", kCodebookBytes, false, sparse_codebooks ? kSparseStep : 0);
+    // Insert drafter before head (matching DecoderTreeBuilder layout).
+    auto& kids = rig->tree.children;
+    kids.insert(kids.end() - 1, std::move(drafter));
+
+    rig->req.work.round_width = 8;
+    rig->req.work.speculation = true;
+    rig->req.work.max_ctx = 8192;
+    rig->req.state.budgets.pinned_bytes = 6 * kGiB;
+    rig->req.state.budgets.ram_bytes = 16 * kGiB;
+    return rig;
+  };
+
+  auto find_part = [](const ResourceManifest& m, int part) -> int {
+    for (const auto& o : m.objects)
+      if (o.kind == ObjectKind::drafter_weights && o.part == part) return o.id;
+    return -1;
+  };
+  auto resident_expert_bytes = [](const UnifiedPlan& p) -> uint64_t {
+    uint64_t bytes = 0;
+    if (!p.manifest) return 0;
+    for (size_t i = 0; i < p.manifest->objects.size(); ++i) {
+      if (p.manifest->objects[i].kind == ObjectKind::expert_group && p.walk_plan.keep[i] == Keep::resident)
+        bytes += p.manifest->objects[i].bytes;
+    }
+    return bytes;
+  };
+
+  auto sparse_rig = make_rig(/*sparse_codebooks=*/true);
+  auto dense_rig = make_rig(/*sparse_codebooks=*/false);
+
+  // 1. Tight VRAM budget (fits dense weights + dense drafter parts + ~half the experts, not all experts + codebooks):
+  //    default tree planner places selector codebooks in pinned host_read and reclaims their VRAM for hot experts.
+  const uint64_t kTightVram = 2200 * kMiB;
+  {
+    UnifiedPlanner planner;
+    PlanRequest sr = sparse_rig->req;
+    sr.state.budgets.device_bytes = kTightVram;
+    sr.work.is_decode_round = true;
+    sr.work.rows = 8;
+    sr.work.pos_begin = 2048;
+    const UnifiedPlan sp = planner.solve_decode_layout(sr, sr.work.post_ctx(), /*use_cache=*/false);
+    check(sp.ok && sp.manifest, "tight VRAM DFlash2 decode plan ok: " + sp.error);
+    const int p0 = find_part(*sp.manifest, 0), p1 = find_part(*sp.manifest, 1), p2 = find_part(*sp.manifest, 2),
+              p3 = find_part(*sp.manifest, 3);
+    check(p0 >= 0 && p1 >= 0 && p2 >= 0 && p3 >= 0, "tight VRAM decode manifest has all 4 drafter parts");
+    check(sp.walk_plan.keep[size_t(p3)] == Keep::host_read &&
+              sp.walk_plan.host_tier[size_t(p3)] == FLYX_RES_HOST_PINNED,
+          "tight VRAM: DFlash2 selector codebooks placed in pinned Keep::host_read");
+    check(sp.walk_plan.keep[size_t(p0)] == Keep::resident && sp.walk_plan.keep[size_t(p1)] == Keep::resident &&
+              sp.walk_plan.keep[size_t(p2)] == Keep::resident,
+          "tight VRAM: dense DFlash2 parts stay Keep::resident");
+
+    // Compare against the unsplit/dense baseline (where codebooks have dense full-size read pricing):
+    // sparse codebook offloading reclaims ~242 MiB of VRAM for target experts.
+    PlanRequest dr = dense_rig->req;
+    dr.state.budgets.device_bytes = kTightVram;
+    dr.work.is_decode_round = true;
+    dr.work.rows = 8;
+    dr.work.pos_begin = 2048;
+    const UnifiedPlan dp = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+    check(dp.ok && dp.manifest, "tight VRAM dense-baseline plan ok: " + dp.error);
+    const uint64_t exp_sparse = resident_expert_bytes(sp);
+    const uint64_t exp_dense = resident_expert_bytes(dp);
+    check(exp_sparse >= exp_dense + 200 * kMiB,
+          "tight VRAM: offloading DFlash2 selector codebooks reclaims >= 200 MiB for hot target experts");
+  }
+
+  // 2. Tight VRAM with knapsack DP fallback (force_host_compute): same host_read placement for selector codebooks.
+  {
+    UnifiedPlanner planner;
+    PlanRequest sr = sparse_rig->req;
+    sr.state.budgets.device_bytes = kTightVram;
+    sr.work.force_host_compute = true;
+    sr.work.is_decode_round = true;
+    sr.work.rows = 8;
+    sr.work.pos_begin = 2048;
+    const UnifiedPlan sp = planner.solve_decode_layout(sr, sr.work.post_ctx(), /*use_cache=*/false);
+    check(sp.ok && sp.manifest, "tight VRAM DP-fallback DFlash2 decode plan ok: " + sp.error);
+    const int p0 = find_part(*sp.manifest, 0), p3 = find_part(*sp.manifest, 3);
+    check(p0 >= 0 && p3 >= 0 && sp.walk_plan.keep[size_t(p3)] == Keep::host_read &&
+              sp.walk_plan.host_tier[size_t(p3)] == FLYX_RES_HOST_PINNED &&
+              sp.walk_plan.keep[size_t(p0)] == Keep::resident,
+          "tight VRAM DP-fallback: selector codebooks in pinned Keep::host_read, dense shared part resident");
+  }
+
+  // 3. Ample VRAM budget: selector codebooks stay GPU-resident automatically (no hardcoded host placement).
+  {
+    UnifiedPlanner planner;
+    PlanRequest sr = sparse_rig->req;
+    sr.state.budgets.device_bytes = 8 * kGiB;
+    sr.work.is_decode_round = true;
+    sr.work.rows = 8;
+    sr.work.pos_begin = 2048;
+    const UnifiedPlan sp = planner.solve_decode_layout(sr, sr.work.post_ctx(), /*use_cache=*/false);
+    check(sp.ok && sp.manifest, "ample VRAM DFlash2 decode plan ok: " + sp.error);
+    const int p3 = find_part(*sp.manifest, 3);
+    check(p3 >= 0 && sp.walk_plan.keep[size_t(p3)] == Keep::resident,
+          "ample VRAM: DFlash2 selector codebooks automatically stay Keep::resident on GPU");
+  }
+
+  // 4. Prefill pass: selector codebooks are decode-only and never referenced or pulled during prefill.
+  {
+    UnifiedPlanner planner;
+    PlanRequest pr = sparse_rig->req;
+    pr.state.budgets.device_bytes = kTightVram;
+    pr.work.is_decode_round = false;
+    pr.work.rows = 512;
+    pr.work.pos_begin = 0;
+    const UnifiedPlan pp = planner.plan(pr);
+    check(pp.ok && pp.manifest, "tight VRAM DFlash2 prefill plan ok: " + pp.error);
+    const int p3 = find_part(*pp.manifest, 3);
+    bool used_in_prefill = false;
+    for (const auto& st : pp.manifest->steps) {
+      for (const auto& u : st.uses)
+        if (u.object == p3) used_in_prefill = true;
+    }
+    check(p3 >= 0 && !used_in_prefill, "prefill pass never uses DFlash2 selector codebooks");
+  }
+}
+
+// Draft trees on by default stay only where the decode layout holds every weight on the device
+// (plan::keeps_draft_trees): the same model, its budget room for all of it or for its dense weights and part of its
+// experts (as a tree's rounds' graphs and rows take room a VRAM-tight load had for weights).  The whole model keeps the
+// trees; the one in part runs chains; trees asked for stay either way; no layout solved (a host backend) keeps them.
+void test_default_trees_need_every_weight_on_device() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;  // 2 GiB of experts beside 1.2 GiB of embed, head and dense layers
+  MoeRig rig(sh, 23);
+  auto solve = [&](uint64_t device_bytes) {
+    UnifiedPlanner planner;
+    PlanRequest r = rig.req;
+    r.state.budgets.device_bytes = device_bytes;
+    r.state.budgets.pinned_bytes = 6 * kGiB;
+    r.state.budgets.ram_bytes = 16 * kGiB;
+    r.work.is_decode_round = true;
+    r.work.speculation = true;
+    r.work.round_width = 7;
+    r.work.rows = 8;
+    r.work.max_ctx = 8192;
+    r.work.pos_begin = 1;
+    return planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
+  };
+  const UnifiedPlan whole = solve(8 * kGiB);
+  check(whole.ok && whole.manifest, "default trees: the ample decode layout is solved: " + whole.error);
+  check(holds_every_weight(whole), "default trees: an ample budget holds every weight (embed and head included)");
+  check(keeps_draft_trees(false, &whole) && keeps_draft_trees(true, &whole),
+        "default trees: kept where the device holds the whole model");
+
+  const UnifiedPlan part = solve(2200 * kMiB);
+  check(part.ok && part.manifest, "default trees: the tight decode layout is solved: " + part.error);
+  check(!holds_every_weight(part), "default trees: a tight budget leaves weights off the device");
+  check(!keeps_draft_trees(false, &part), "default trees: left out where weights are off the device");
+  check(keeps_draft_trees(true, &part), "default trees: trees asked for (--draft-trees) stay where weights are off");
+  check(keeps_draft_trees(false, nullptr), "default trees: kept where no decode layout is solved (a host backend)");
+
+  // Weights decide alone: a weight read in place leaves the model in part; a K/V cache in host memory does not.
+  if (whole.ok && whole.manifest) {
+    int dense = -1, kv = -1;
+    for (const auto& o : whole.manifest->objects) {
+      if (dense < 0 && o.kind == ObjectKind::dense_weights && o.bytes) dense = o.id;
+      if (kv < 0 && !is_weight_object_kind(o.kind) && o.bytes) kv = o.id;
+    }
+    check(dense >= 0 && kv >= 0, "default trees: the manifest has a dense weight and a non-weight object");
+    if (dense >= 0 && kv >= 0) {
+      UnifiedPlan host_dense = whole;
+      host_dense.walk_plan.keep[size_t(dense)] = Keep::host_read;
+      check(!holds_every_weight(host_dense), "default trees: a dense layer read from host memory is off the device");
+      UnifiedPlan host_kv = whole;
+      host_kv.walk_plan.keep[size_t(kv)] = Keep::host_read;
+      check(holds_every_weight(host_kv), "default trees: an object other than a weight off the device does not count");
+    }
+    // Without a manifest, the layer summary: an expert of a layer off the device leaves the model in part.
+    UnifiedPlan summary = whole;
+    summary.manifest.reset();
+    check(holds_every_weight(summary), "default trees: the layer summary of the whole model holds every weight");
+    if (summary.layers.size() > 2) {
+      summary.layers[1].resident_experts = summary.layers[1].total_experts - 1;
+      check(!holds_every_weight(summary), "default trees: a layer summary with an expert on the host holds part");
+    }
+    UnifiedPlan failed = whole;
+    failed.ok = false;
+    check(!holds_every_weight(failed), "default trees: a plan not solved holds no weight");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -850,7 +1109,10 @@ int main(int argc, char** argv) {
   }
   test_active_state_bytes_match_reference();
   test_walk_digest();
+  test_dflash2_host_codebooks_placement();
+  test_default_trees_need_every_weight_on_device();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
+  test_long_prompt_layer_major();
   if (dump) std::fclose(dump);
   return flyx::test::finish("unified_planner_test");
 }

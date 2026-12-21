@@ -169,17 +169,9 @@ PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& inputs);
 // 1 (compute_prefill_budgets' known no-room value); only 0 (unknown) keeps the frozen budget.
 uint64_t synced_steady_decode_device_bytes(uint64_t frozen_device_bytes, uint64_t post_device_bytes);
 
-// Refuses (false, *err naming the peak step, what is live there, the need, the budget and the shortfall) when the
-// walk's peak live bytes exceed `device_budget_bytes`, or its LIVE host-backed peak (host_peak_bytes, not the
-// ever-touched sum) exceeds `pinned_budget_bytes`.
-// A budget of 0 is unchecked (the engine does not know one).  For the by-kind breakdown of the peak step, walk
-// with WalkOptions::detail; without it the breakdown is by placement category.
-bool check_hand_plan_fit(const WalkResult& walk_result, const interfaces::ResourceManifest& manifest,
-                         uint64_t device_budget_bytes, uint64_t pinned_budget_bytes, std::string* err,
-                         uint64_t ram_budget_bytes = 0, uint64_t legacy_freed_host_bytes = 0);
-
 // Unified prefill fit check against PrefillBudgets (device held VRAM, live pinned peak, and joint private host RAM
-// `host_peak_bytes + private_pageable_bytes <= budgets.ram_bytes`). Shared by runtime validation and the solver.
+// `host_peak_bytes + private_pageable_bytes <= budgets.ram_bytes`). A budget of 0 is unchecked. Shared by runtime
+// validation and the solver.
 bool check_hand_plan_fit(const WalkResult& walk_result, const interfaces::ResourceManifest& manifest,
                          const PrefillBudgets& budgets, std::string* err);
 

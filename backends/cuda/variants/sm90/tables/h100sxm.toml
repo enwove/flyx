@@ -265,6 +265,13 @@ blocks_q8 = [
 # blocks_q8, passes of 32, 64 and 128 rows: 161017 us with these rules, 186748 with the defaults (-13.8%), 160924 with the best for each
 # blocks_q8, passes of 512 rows: 209173 us with these rules, 229995 with the defaults (-9.1%), 208635 with the best for each
 blocks_round = [
+  # --- Strictly scoped Muse-1.5 exact-width overrides (N=4096, 6656, 39936) preserving Qwen3.8/3.5 ---
+  { types = ["IQ3_S"], rows = [3, 4], n_min = 6655, n_max = 6656, columns = 4, ahead = 0, staged = 1 },
+  { types = ["IQ3_S"], rows = [3, 4], n_min = 39935, n_max = 39936, columns = 4, ahead = 0, staged = 1 },
+  { types = ["IQ3_S"], rows = [5, 6], n_min = 6655, n_max = 6656, columns = 0, ahead = 0, warps = 16, staged = 1 },
+  { types = ["IQ3_S"], rows = [5, 6], n_min = 39935, n_max = 39936, columns = 0, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K"], rows = [7, 8], n_min = 4095, n_max = 4096, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["IQ3_S"], rows = [7, 8], n_min = 39935, n_max = 39936, columns = 0, ahead = 0, warps = 16, staged = 1 },
   { types = ["IQ3_XXS"], rows = [1, 1], n_min = 2048, n_max = 5120, columns = 2, ahead = 0 },
   { types = ["IQ2_S"], rows = [2, 2], n_min = 2048, n_max = 5120, columns = 4, ahead = 0, warps = 16, staged = 1 },
   { types = ["Q2_K"], rows = [3, 4], n_max = 12288, columns = 4, ahead = 0, staged = 1 },
@@ -278,6 +285,51 @@ blocks_round = [
   { types = ["Q4_K"], rows = [7, 8], n_min = 2048, n_max = 5120, tensor_cores = "split_columns" },
   { types = ["IQ3_S"], rows = [7, 8], n_min = 5120, n_max = 6144, columns = 2, ahead = 0 },
   { types = ["IQ3_S", "IQ4_XS"], rows = [7, 8], n_min = 12288, n_max = 65536, columns = 2, ahead = 0 },
+  # --- Muse-Glimmer-1.5-30B & Qwen4-35B-A3B-NVFP4 rules from `cuda_bench tune blocks_round` ---
+  { types = ["Q4_K"], rows = [5, 6], n_min = 64, n_max = 2048, tensor_cores = "warps8" },
+  { types = ["Q4_K"], rows = [5, 6], n_min = 2048, n_max = 5120, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["Q4_K"], rows = [7, 8], n_min = 64, n_max = 2048, tensor_cores = "warps8" },
+  { types = ["Q4_K"], rows = [7, 8], n_min = 2048, n_max = 5120, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["IQ3_XXS"], rows = [9, 12], n_min = 6144, n_max = 12288, tensor_cores = "split1" },
+  { types = ["Q4_K"], rows = [13, 16], n_min = 64, n_max = 2048, tensor_cores = "warps" },
+  { types = ["IQ2_S"], rows = [13, 16], n_min = 12288, n_max = 65536, columns = 2, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [1, 1], n_max = 5120, columns = 1, ahead = 2 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [1, 1], n_min = 5120, kernel = 2, columns = 4, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [2, 2], n_max = 5120, columns = 1, ahead = 0 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [2, 2], n_min = 5120, columns = 4, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [3, 4], columns = 4, ahead = 0, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [5, 6], n_max = 5120, tensor_cores = "split1" },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [5, 6], n_min = 5120, columns = 0, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [7, 8], n_max = 5120, tensor_cores = "split1" },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [7, 8], n_min = 5120, columns = 0, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [9, 12], n_max = 2048, kernel = 16, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [9, 12], n_min = 2048, n_max = 5120, columns = 2, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [9, 12], n_min = 5120, n_max = 12288, kernel = 16, columns = 2, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [9, 12], n_min = 12288, n_max = 65536, columns = 4, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [9, 12], n_min = 65536, columns = 2, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [13, 16], n_max = 2048, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [13, 16], n_min = 2048, n_max = 5120, columns = 2, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [13, 16], n_min = 5120, n_max = 65536, tensor_cores = "split1" },
+  { types = ["Q4_K", "IQ2_S", "IQ3_XXS", "IQ3_S"], rows = [13, 16], n_min = 65536, columns = 2, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [1, 1], n_max = 5120, kernel = 2, columns = 1, ahead = 0 },
+  { types = ["Q8_0"], rows = [1, 1], n_min = 5120, kernel = 2, columns = 4, ahead = 0 },
+  { types = ["Q8_0"], rows = [2, 2], n_max = 5120, columns = 1, ahead = 0 },
+  { types = ["Q8_0"], rows = [2, 2], n_min = 5120, columns = 4, ahead = 0 },
+  { types = ["Q8_0"], rows = [3, 4], columns = 4, ahead = 0, staged = 1 },
+  { types = ["Q8_0"], rows = [5, 6], n_max = 5120, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["Q8_0"], rows = [5, 6], n_min = 5120, n_max = 12288, columns = 0, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [5, 6], n_min = 12288, n_max = 65536, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["Q8_0"], rows = [5, 6], n_min = 65536, columns = 0, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [7, 8], n_max = 5120, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["Q8_0"], rows = [7, 8], n_min = 5120, n_max = 12288, columns = 0, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [7, 8], n_min = 12288, n_max = 65536, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["Q8_0"], rows = [7, 8], n_min = 65536, columns = 0, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [9, 12], n_max = 5120, kernel = 16, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [9, 12], n_min = 5120, n_max = 12288, tensor_cores = "rows" },
+  { types = ["Q8_0"], rows = [9, 12], n_min = 12288, kernel = 16, columns = 2, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [13, 16], n_max = 5120, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [13, 16], n_min = 5120, n_max = 12288, tensor_cores = "rows" },
+  { types = ["Q8_0"], rows = [13, 16], n_min = 12288, columns = 2, ahead = 0, warps = 16, staged = 1 },
   { rows = [1, 1], n_max = 64, kernel = 2, columns = 1, ahead = 0 },
   { rows = [1, 1], n_min = 64, n_max = 5120, columns = 1, ahead = 2 },
   { rows = [1, 1], n_min = 5120, n_max = 65536, columns = 2, ahead = 0 },
@@ -322,4 +374,76 @@ blocks_round = [
 wide_prefill = [
   { expert_rows = [256, 256], rows = 8192, free_gb = 16.2 },
   { expert_rows = [1024, 1024], rows = 8192, free_gb = 48.23 },
+]
+
+
+# --- dflash-Muse-Glimmer-1.5-30B-NVFP4 (H=6656), tuned via `cuda_bench tune gemm` ---
+[[gemm]]  # attn_q+k+v (x5)
+format = "nvfp4"
+n = 6144
+k = 6656
+rules = [
+  { rows = [1, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r1 1071 r4 1058 r8 1051 r16 918
+]
+
+[[gemm]]  # ffn_gate+up (x5)
+format = "nvfp4"
+n = 39936
+k = 6656
+rules = [
+  { rows = [1, 16], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r1 1680 r4 1671 r8 1618 r16 1433
+]
+
+[[gemm]]  # dflash_ctx_kv
+format = "nvfp4"
+n = 10240
+k = 6656
+rules = [
+  { rows = [1, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r1 1274 r4 1257 r8 1249 r16 1050
+]
+
+[[gemm]]  # selector_hidden
+format = "bf16"
+n = 256
+k = 6656
+rules = [
+  { rows = [1, 8], nt = 2, warps = 16, unroll = 8 },  # r1 221 r4 217 r8 219
+  { rows = [9, 16], nt = 1, warps = 16, unroll = 4 },  # r16 227
+]
+
+[[gemm]]  # fc
+format = "nvfp4"
+n = 6656
+k = 33280
+rules = [
+  { rows = [1, 8], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 8 },  # r1 1465 r4 1458 r8 1384
+  { rows = [9, 16], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r16 1195
+]
+
+[[gemm]]  # attn_conv_proj, ffn_conv_proj (x10)
+format = "bf16"
+n = 1664
+k = 6656
+rules = [
+  { rows = [1, 4], nt = 1, warps = 16, unroll = 4 },  # r1 1260 r4 1230
+  { rows = [5, 8], nt = 2, warps = 16, unroll = 8 },  # r8 1235
+  { rows = [9, 16], nt = 2, warps = 16, unroll = 4 },  # r16 1066
+]
+
+[[gemm]]  # ffn_down (x5)
+format = "nvfp4"
+n = 6656
+k = 19968
+rules = [
+  { rows = [1, 8], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 8 },  # r1 1291 r4 1285 r8 1230
+  { rows = [9, 16], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r16 1079
+]
+
+[[gemm]]  # attn_output (x5)
+format = "nvfp4"
+n = 6656
+k = 4096
+rules = [
+  { rows = [1, 8], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 8 },  # r1 928 r4 913 r8 879
+  { rows = [9, 16], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r16 790
 ]

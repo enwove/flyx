@@ -317,6 +317,28 @@ check(text and entries(text, "kFlashGqaSplit") == [
           "{0, 24, 4, 256, 8192, 17, 728, 2, 7}",
           "{0, 24, 4, 256, 8192, 729, 1048576, 2, 2}",
       ], "grouped split-KV attention emits non-overlapping row bands per SKU and shape", err)
+REL_FLASH_BLOCK = """
+[[rel_flash_block]]
+nh = 24
+nkv = 8
+hd = 128
+kv = "binary16"
+attn_gqa_block = 0
+"""
+REL_FLASH_BLOCK_FP8 = REL_FLASH_BLOCK.replace('"binary16"', '"fp8"').replace("attn_gqa_block = 0", "attn_gqa_block = 1")
+text, err = generate({"a": OWN + REL_FLASH_BLOCK + REL_FLASH_BLOCK_FP8, "b": INHERITS})
+check(text and entries(text, "kRelFlashBlock") == ["{0, 24, 8, 128, 0, 0}", "{0, 24, 8, 128, 1, 1}"]
+      and "kRelFlashBlockCount = 2;" in text,
+      "a relative attention block names one SKU, one head shape and one cache dtype (none for the table that "
+      "inherits it)", err)
+text, err = generate({"a": OWN, "b": INHERITS})
+check(text and "kRelFlashBlockCount = 0;" in text, "tables without such a rule leave none", err)
+# One table may name a head shape and cache in [[rel_flash_heads]] (PREFILL_SHAPES: the FP8 cache) and in
+# [[rel_flash_block]]: a pass the first names takes its head a block, any other the second's block (prefill_shapes.h).
+text, err = generate({"a": OWN + PREFILL_SHAPES + REL_FLASH_BLOCK_FP8})
+check(text and len(entries(text, "kRelFlashHeads")) == 2
+      and entries(text, "kRelFlashBlock") == ["{0, 24, 8, 128, 1, 1}"],
+      "a table's two sections of relative attention's blocks may name one head shape and cache", err)
 
 PLACEMENT = """
 [[strata_placement]]
@@ -421,6 +443,109 @@ if text:
     check(got == "{{768, 1024, 4096}, {1024, 2048, 1024}, %s, %s}, {%s, %s, %s, %s}" % ((none,) * 6),
           "i8_row_tma: the table's own rules in order, not inherited", got)
 
+# The guessed experts a round prefetches, by GPU: a table's own alone (a table that inherits takes none), else none (0).
+text, err = generate({"a": 'sku = "a"\nprefetch_experts = 8\nguess_experts = 6\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "b"\nprefetch_experts = 6\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say prefetch_experts and guess_experts generate", err)
+if text:
+    experts = entries(text, "kPrefetchExperts")[0].split(", ")
+    check(experts == ["8", "0", "6", "0"],
+          "prefetch_experts: the table's own, none inherited, an inheriting table's own, none", experts)
+    experts = entries(text, "kGuessExperts")[0].split(", ")
+    check(experts == ["6", "0", "0", "0"], "guess_experts: the table's own, none inherited by a child or its child, none",
+          experts)
+
+# From how many blocks a launch's weights are asked of L2 ahead of it, by GPU: a table's own count, else none (0):
+# no table inherits one.
+text, err = generate({"a": 'sku = "a"\nahead_blocks = 11\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "b"\nahead_blocks = 6\n', "d": 'sku = "d"\n',
+                      "e": 'sku = "e"\ninherit = "a"\nahead_blocks = 0\n'})
+check(text is not None, "tables that say ahead_blocks generate", err)
+if text:
+    blocks = entries(text, "kAheadBlocks")[0].split(", ")
+    check(blocks == ["11", "0", "6", "0", "0"],
+          "ahead_blocks: the table's own, none inherited, an inheriting table's own, none, a table's 0", blocks)
+
+# The rows of a wide round a launch of a packed GEMM in 8 bits takes, by GPU: a table's own, else none (0: 16 rows a
+# launch): no table inherits them; the split kernel that takes them (bit 12 of a type's tensor-core kernels) is
+# compiled for a bucket of architectures where a table that the bucket's cubin runs says so (bucket_accepts).
+def wide_split(text):
+    """Whether each row of kReachRoundTc (a bucket's: the tables that its cubin runs, bucket_accepts) has bit 12 for
+    every type."""
+    body = re.search(r"kReachRoundTc\[\d+\]\[\d+\] = \{(.*?)\};", text, re.S).group(1)
+    return [all(int(v, 16) & (1 << gen.ROUND_WIDE_TC_BIT) for v in re.findall(r"0x[0-9a-f]+", row))
+            for row in body.strip().splitlines()]
+
+
+ROUND_WIDE = {"a": 'sku = "a"\narchitectures = ["12.0"]\nblocks_round_wide = true\n',
+              "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\narchitectures = ["8.9"]\n',
+              "d": 'sku = "d"\ninherit = "b"\narchitectures = ["9.0"]\nblocks_round_wide = true\n'}
+text, err = generate(ROUND_WIDE)
+check(text is not None, "tables that say blocks_round_wide generate", err)
+if text:
+    wide = entries(text, "kBlocksRoundWide")[0].split(", ")
+    check(wide == ["32", "0", "0", "32"],
+          "blocks_round_wide: the table's own, none inherited, none, an inheriting table's own", wide)
+    by_arch = dict(zip(gen.ARCH_BUCKETS, wide_split(text)))
+    others = any(by_arch[cc] for cc in (80, 86, 89, 100))
+    check(by_arch[120] and by_arch[90] and by_arch[0] and not others,
+          "blocks_round_wide, no architectures given: the buckets of the tables that say so, the any bucket too",
+          by_arch)
+# With the build's architectures given, the any bucket has the kernel where a table that a built cubin runs says so,
+# and in a build with an architecture that has no bucket of its own where any table says so (the any bucket: every
+# table's).
+for archs, in_any in (("80-real", False), ("120-real", True), ("87-real", True)):
+    text, err = generate(ROUND_WIDE, archs)
+    check(text is not None, f"tables that say blocks_round_wide generate for a build of {archs}", err)
+    if text:
+        by_arch = dict(zip(gen.ARCH_BUCKETS, wide_split(text)))
+        others = any(by_arch[cc] for cc in (80, 86, 89, 100))
+        check(by_arch[120] and by_arch[90] and by_arch[0] == in_any and not others,
+              f"blocks_round_wide, a build of {archs}: the buckets of the tables that say so, the any bucket "
+              f"{'too' if in_any else 'not'}", by_arch)
+text, err = generate({"a": 'sku = "a"\n'})
+if text:
+    check(not any(wide_split(text)), "blocks_round_wide: no wide split kernel where no table says so")
+
+# The least blocks a wide round's relative attention launch gives a row and KV head: a table's own, else none (0: the
+# rule of 16 rows or fewer): no table inherits it.
+text, err = generate({"a": 'sku = "a"\nrel_round_wide_least = 4\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nrel_round_wide_least = 2\n'})
+check(text is not None, "tables that say rel_round_wide_least generate", err)
+if text:
+    least = entries(text, "kRelRoundWideLeast")[0].split(", ")
+    check(least == ["4", "0", "2"], "rel_round_wide_least: the table's own, none inherited, an inheriting table's own",
+          least)
+
+# The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
+# table's own counts, else none (0): no table inherits them.
+text, err = generate({"a": 'sku = "a"\nloop_gate_two = 5\nloop_gate_four = 25\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nloop_gate_four = 12\n', "d": 'sku = "d"\n'})
+check(text is not None, "tables that say loop_gate_two and loop_gate_four generate", err)
+if text:
+    two = entries(text, "kLoopGateTwo")[0].split(", ")
+    four = entries(text, "kLoopGateFour")[0].split(", ")
+    check(two == ["5", "0", "0", "0"] and four == ["25", "0", "12", "0"],
+          "loop_gate_two, loop_gate_four: the table's own, none inherited, an inheriting table's own, none", (two, four))
+
+# The far key tiles of relative-position attention, by GPU: the tiles from which a round's row takes them on tensor
+# cores (of the two counts the one that changes bits) and the rows times far keys from which a prompt pass takes them
+# on a kernel of their own: a table's own counts, else none (0, never): no table inherits them, a table that serves an
+# architecture's other GPUs included.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nattn_round_far = 128\nattn_far_pairs = 1048576\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nattn_far_pairs = 4096\n',
+                      "d": 'sku = "d"\n', "e": 'sku = "e"\ninherit = "a"\nattn_round_far = 0\n'})
+check(text is not None, "tables that say attn_round_far and attn_far_pairs generate", err)
+if text:
+    tiles = entries(text, "kAttnRoundFar")[0].split(", ")
+    pairs = entries(text, "kAttnFarPairs")[0].split(", ")
+    check(tiles == ["128", "0", "0", "0", "0"] and pairs == ["1048576", "0", "4096", "0", "0"],
+          "attn_round_far, attn_far_pairs: the table's own, none inherited, an inheriting table's own, none, a "
+          "table's 0", (tiles, pairs))
+base, _ = generate({"d": 'sku = "d"\n'})
+check(base and entries(base, "kAttnRoundFar") == ["0"] and entries(base, "kAttnFarPairs") == ["0"],
+      "attn_round_far, attn_far_pairs: 0 where no table says")
+
 # The 1..16-row bf16 GEMM's carveout by rule: a bf16 rule, of a shape or of the rules for shapes no table lists, says
 # skinny_l1 itself (1, 0) or leaves it to the table of the GPU that runs it (-1); a rule of the family may serve a box
 # of shapes alone, before the rule for every shape at its rows, in a configuration of its own too.
@@ -492,7 +617,7 @@ mt_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + MT_SHAPE})
 check(mt_t is not None, "a table with a rule of 17..64 rows generates", err)
 if plain_t and mt_t:
     reach = lambda t: [l for l in t.split("\n")
-                       if l.startswith("inline constexpr unsigned kReach") and "Bf16Mt" not in l]
+                       if re.match(r"inline constexpr unsigned (long long )?kReach", l) and "Bf16Mt" not in l]
     check(reach(mt_t) == reach(plain_t), "its rule reaches no 1..16-row kernel",
           [a for a, b in zip(reach(mt_t), reach(plain_t)) if a != b])
     mt_reach = lambda t: [int(v.rstrip("u"), 16) for v in
@@ -504,6 +629,119 @@ if plain_t and mt_t:
           [hex(v) for v in mt_reach(mt_t)])
     check(len(set(defaults[:6])) == 1 and defaults[0] != 0 and defaults[6] == defaults[0],
           "every architecture reaches the defaults' bf16_mt configurations", [hex(v) for v in defaults])
+
+# The NVFP4 configurations' mask holds 64 bits (kReachFp4Skinny, unsigned long long: REACH_BITS): a rule naming a
+# configuration past bit 31 reaches it on its architecture (sm_120) and in a build for any, and nothing else moves.
+with open(CANDIDATES, "rb") as f:
+    FP4 = [gen.fp4_key(c) for c in gen.tomllib.load(f)["nvfp4_skinny"]]
+
+
+def fp4_reach(t):  # kReachFp4Skinny: per architecture bucket, the configurations of 1..8 rows and of 9..16
+    pairs = re.search(r"inline constexpr unsigned long long kReachFp4Skinny\[7\]\[2\] = \{(.*?)\};", t).group(1)
+    return [tuple(int(v.rstrip("ul"), 16) for v in p.split(", ")) for p in re.findall(r"\{([^{}]*)\}", pairs)]
+
+
+far = [i for i, c in enumerate(FP4) if i >= 32]
+check(len(FP4) > 32 and bool(far), "candidates.toml lists NVFP4 configurations past bit 31", len(FP4))
+if plain_t and far:
+    rule = ", ".join(f"{k} = {v}" for k, v in zip(gen.FP4_KEYS, FP4[far[-1]]))
+    far_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 4096\n'
+                                f"rules = [{{ rows = [1, 16], {rule} }}]\n"})
+    check(far_t is not None, "a table naming an NVFP4 configuration past bit 31 generates", err)
+    if far_t:
+        bit, base = 1 << far[-1], fp4_reach(plain_t)
+        want = [(lo | bit, hi | bit) if b >= 5 else (lo, hi) for b, (lo, hi) in enumerate(base)]
+        check(fp4_reach(far_t) == want and not any((lo | hi) & bit for lo, hi in base),
+              "its bit (past 31) is reached on its architecture (sm_120) and in a build for any, alone",
+              [(hex(lo), hex(hi)) for lo, hi in fp4_reach(far_t)])
+
+# Every wide-tile TMA instance FP4_TMA accepts is one gemm_decode_nvfp4_tma.cu compiles (FLYX_FP4_TMA_INSTANCES) and the
+# other way round; candidates.toml names each at least once.
+with open(os.path.join(ROOT, "backends/cuda/kernels/gemm_decode_nvfp4_tma.cu"), encoding="utf-8") as f:
+    instances = re.search(r"#define FLYX_FP4_TMA_INSTANCES\(X\)([^\n]*)", f.read()).group(1)
+compiled_tma = {tuple(map(int, m)) for m in re.findall(r"X\((\d+), (\d+), (\d+)\)", instances)}
+check(compiled_tma | {(0, 0, 0)} == gen.FP4_TMA and len(compiled_tma) == len(gen.FP4_TMA) - 1,
+      "FP4_TMA lists the instances FLYX_FP4_TMA_INSTANCES compiles", (sorted(compiled_tma), sorted(gen.FP4_TMA)))
+check({c[5:8] for c in FP4 if c[5]} == compiled_tma, "candidates.toml names every TMA instance",
+      sorted({c[5:8] for c in FP4 if c[5]}))
+check(all(bn % (16 * cw) == 0 and bn // cw in (16, 32, 64) and bn <= 256 for bn, cw, _ in compiled_tma),
+      "a TMA instance's consumer warp takes 1, 2 or 4 tiles of 16 weight rows, a block 256 at most",
+      sorted(compiled_tma))
+
+# The split schedule on every multi-tile instance (2 or 4 MMA tiles a consumer warp: (128, 4, 3), (256, 8, 2),
+# (256, 4, 2)) at each 128-value partition, appended after the weights-as-A configurations so every other keeps its
+# index; each split configuration the same keys as a whole-tile one but split; 63 at most (the 64-bit masks).
+MULTI_TILE = [(128, 4, 3), (256, 8, 2), (256, 4, 2)]
+split_multi = sorted((c[5], c[6], c[7], c[1]) for c in FP4 if c[8] and c[5] // c[6] > 16)
+check(split_multi == sorted((bn, cw, st, ch) for bn, cw, st in MULTI_TILE for ch in (4, 8, 16)),
+      "candidates.toml splits each multi-tile instance at chunks 4, 8 and 16", split_multi)
+check(len(FP4) == 48 and len(FP4) <= gen.REACH_BITS["fp4"] - 1 and
+      all(c[8] and c[5] // c[6] > 16 for c in FP4[39:]) and not any(c[8] for c in FP4[26:39]),
+      "48 NVFP4 configurations, the 9 multi-tile split ones last (indices 39..47), within the 64-bit mask", len(FP4))
+check(all(c[:8] + (0,) + c[9:] in FP4 for c in FP4 if c[8]),
+      "every split configuration has the whole-tile one of the same keys",
+      [c for c in FP4 if c[8] and c[:8] + (0,) + c[9:] not in FP4])
+empty_t, err = generate({})
+check(empty_t is not None, "no tables generate", err)
+if empty_t:
+    split_bits = sum(1 << i for i, c in enumerate(FP4) if c[8])
+    empty_reach = fp4_reach(empty_t)
+    check(len(empty_reach) == len(gen.ARCH_BUCKETS) and all(lo and hi for lo, hi in empty_reach) and
+          not any((lo | hi) & split_bits for lo, hi in empty_reach),
+          "the defaults name no split configuration and no architecture reaches one",
+          [(hex(lo), hex(hi)) for lo, hi in empty_reach])
+
+# The split schedule's partial sums an NVFP4 round set holds by GPU (kNvfp4SplitFloats, ScratchRoom::fp4_parts): the
+# most a shape rule the table runs keeps (nvfp4_split_floats: chunks x tiles x bn x 8 for 1..8 rows, 16 past them;
+# kernels.cuh's gemm_fp4_tma_split_floats), its own shapes' and, where it lists a shape not itself, the nearest
+# inherited table's (shape_rule's walk); none for a shape whose K the TMA kernel does not take (K % 256), and none
+# where no rule names one.
+with open(os.path.join(ROOT, "backends/cuda/kernels/kernels.cuh"), encoding="utf-8") as f:
+    kernels_cuh = f.read()
+m = re.search(r"constexpr size_t kRoundCounts = (\d+);", kernels_cuh)
+check(m is not None and int(m.group(1)) == gen.ROUND_COUNTS, "ROUND_COUNTS is kernels.cuh's kRoundCounts",
+      m and m.group(1))
+check(re.search(r"tiles \* size_t\(c\.cw\) <= kRoundCounts \? size_t\(c\.chunks\) \* tiles \* size_t\(c\.bn\) \* "
+                r"\(rows > 8 \? 16 : 8\) : 0;", kernels_cuh) is not None,
+      "gemm_fp4_tma_split_floats is nvfp4_split_floats' rule (chunks x tiles x bn x 8 or 16, within the counters)")
+
+
+def split_floats(t):  # kNvfp4SplitFloats: a table's floats each
+    m = re.search(r"inline constexpr unsigned long long kNvfp4SplitFloats\[\] = \{([^}]*)\};", t)
+    return [int(v.strip().rstrip("ul")) for v in m.group(1).split(",")] if m and m.group(1).strip() else []
+
+
+DOWN_SPLIT = ('[[gemm]]\nformat = "nvfp4"\nn = 6656\nk = 19968\nrules = [\n'
+              '  { rows = [1, 8], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 4, stages = 3, '
+              'split = 1 },\n'
+              '  { rows = [9, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 256, cw = 8, stages = 2, '
+              'split = 1 },\n]\n')
+DOWN_WHOLE = ('[[gemm]]\nformat = "nvfp4"\nn = 6656\nk = 19968\nrules = [\n'
+              '  { rows = [1, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4 },'
+              '\n]\n')
+QKV_SPLIT = ('[[gemm]]\nformat = "nvfp4"\nn = 8704\nk = 6656\nrules = [\n'
+             '  { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, '
+             'split = 1 },\n]\n')
+NO_TMA_K = ('[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 4224\nrules = [\n'
+            '  { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, '
+            'split = 1 },\n]\n')
+down_floats = max(16 * 52 * 128 * 8, 16 * 26 * 256 * 16)  # 1..8 rows on tiles of 128, 9..16 on tiles of 256
+qkv_floats = 4 * 136 * 64 * 16
+check([gen.nvfp4_split_floats(6656, 8, FP4[i]) for i in range(len(FP4)) if FP4[i] == (128, 16, 1, 16, 2, 128, 4, 3, 1, 0)]
+      == [16 * 52 * 128 * 8] and gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 256, 8, 2, 1, 0)) == 1703936 and
+      gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 256, 8, 2, 0, 0)) == 0 and
+      gen.nvfp4_split_floats(202048, 16, (128, 4, 1, 4, 4, 64, 4, 4, 1, 0)) == 0,
+      "nvfp4_split_floats: chunks x tiles x bn x 8 or 16; none whole or past the counters")
+split_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + DOWN_SPLIT + QKV_SPLIT,
+                         "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\n' + DOWN_WHOLE,
+                         "d": 'sku = "d"\n', "e": 'sku = "e"\n' + NO_TMA_K})
+check(split_t is not None, "tables naming split configurations generate", err)
+if split_t:
+    got = split_floats(split_t)
+    check(len(got) == 5 and got == [down_floats, down_floats, qkv_floats, 0, 0],
+          "kNvfp4SplitFloats: the table's most, inherited, its own shape whole over the inherited split one (the "
+          "other shape's still), none, none for a K the TMA kernel does not take", got)
+    check(split_floats(empty_t or "") == [0], "no tables: one entry, none", split_floats(empty_t or ""))
 
 # bf16_mt only compiles three-part configurations (16 chunks).
 with open(CANDIDATES, encoding="utf-8") as f:
@@ -520,6 +758,75 @@ with tempfile.TemporaryDirectory() as d:
         err = str(e)
 check(err is not None and "parts 3 with chunks 16" in err,
       "refused: a one-part bf16_mt configuration", err)
+
+# NVFP4's weights-as-A kernel (wa = 1, k_gemm_skinny_fp4_wa): candidates.toml compiles it for configurations of an even
+# nt and no TMA keys, X(..., wa) the X-macro's last field; measured on no GPU yet, so the defaults name none and reach
+# none; a GPU's table names one by its keys, reaching it for 1..8 rows on its architecture alone.
+base, _ = generate({})
+if base:
+    listed = base.split("#define FLYX_FP4_SKINNY(X)")[1].split("#define FLYX_FP4_SKINNY_COUNT")[0]
+    fp4 = [tuple(int(v) for v in m.split(", ")) for m in re.findall(r"X\(([\d, ]+)\)", listed)]
+    wa_cfgs = [f[0] for f in fp4 if len(f) == 11 and f[10]]
+    check(len(fp4) == len(gen.Compiled(gen._load_toml(CANDIDATES), CANDIDATES).fp4) and all(len(f) == 11 for f in fp4)
+          and wa_cfgs and all(fp4[i][3] % 2 == 0 and fp4[i][6:10] == (0, 0, 0, 0) for i in wa_cfgs),
+          "the candidates' weights-as-A configurations: wa last, an even nt, no TMA keys", [fp4[i] for i in wa_cfgs])
+    defaults = [int(v) for v in entries(base, "kNvfp4Rules")[-1].strip("{}").split(", ")]
+    # fp4_reach above parses the 64-bit masks (ull); a bucket of each architecture, every one reaching the defaults'
+    # configurations, so a parse that finds nothing fails here rather than passing every check below on empty lists.
+    base_reach = fp4_reach(base)
+    check(len(base_reach) == len(gen.ARCH_BUCKETS) and all(lo and hi for lo, hi in base_reach),
+          "kReachFp4Skinny parses: a non-zero (1..8 rows, 9..16 rows) pair for each architecture bucket",
+          [(hex(lo), hex(hi)) for lo, hi in base_reach])
+    wa_bits = sum(1 << i for i in wa_cfgs)
+    check(defaults[0] == -1 and not set(defaults[1:]) & set(wa_cfgs) and
+          not any((lo | hi) & wa_bits for lo, hi in base_reach),
+          "the defaults name no weights-as-A configuration and no architecture reaches one",
+          (defaults, [(hex(lo), hex(hi)) for lo, hi in base_reach]))
+    WA_SHAPE = ('[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 5120\nrules = [\n'
+                '  { rows = [1, 8], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4, wa = 1 },\n'
+                '  { rows = [9, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },\n]\n')
+    wa_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + WA_SHAPE})
+    check(wa_t is not None, "a table with a weights-as-A rule generates", err)
+    if wa_t:
+        wa_cfg = [f[0] for f in fp4 if f[1:] == (128, 8, 2, 8, 4, 0, 0, 0, 0, 1)][0]
+        plain_cfg = [f[0] for f in fp4 if f[1:] == (128, 8, 2, 8, 4, 0, 0, 0, 0, 0)][0]
+        check([r for r in entries(wa_t, "kRules") if r.startswith("{0,")] ==
+              [f"{{0, 1, 4096, 5120, 1, 8, {wa_cfg}, -1}}", f"{{0, 1, 4096, 5120, 9, 16, {plain_cfg}, -1}}"],
+              "the rule names its weights-as-A configuration for 1..8 rows", entries(wa_t, "kRules")[:2])
+        sm120, any_arch = gen.ARCH_BUCKETS.index(120), gen.ARCH_BUCKETS.index(0)
+        want = [(lo | (1 << wa_cfg) | (1 << plain_cfg), hi | (1 << plain_cfg)) if b in (sm120, any_arch) else (lo, hi)
+                for b, (lo, hi) in enumerate(base_reach)]
+        got = fp4_reach(wa_t)
+        check(len(got) == len(gen.ARCH_BUCKETS) and got == want and got[sm120][0] & (1 << wa_cfg) and
+              not got[sm120][1] & (1 << wa_cfg),
+              "it reaches the weights-as-A configuration for 1..8 rows on sm_120 (and any)",
+              [(hex(lo), hex(hi)) for lo, hi in got])
+
+
+def candidates_refusal(extra):
+    """The generator's refusal of candidates.toml with an nvfp4 configuration added first, or None."""
+    with open(CANDIDATES, encoding="utf-8") as f:
+        text = f.read().replace("[[nvfp4_skinny]]", extra + "[[nvfp4_skinny]]", 1)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "candidates.toml")
+        open(path, "w", encoding="utf-8").write(text)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+        except SystemExit as e:
+            return str(e)
+    return None
+
+
+WA_BASE = "[[nvfp4_skinny]]\nspan = 128\nchunks = 4\nunroll = 4\n"
+for what, extra in (("an odd nt", "nt = 1\nwarps = 4\nwa = 1\n"),
+                    ("TMA keys", "nt = 2\nwarps = 4\nwa = 1\nbn = 128\ncw = 8\nstages = 3\n"),
+                    ("wa 2", "nt = 2\nwarps = 2\nwa = 2\n")):
+    err = candidates_refusal(WA_BASE + extra + "\n")
+    check(err is not None and "weights-as-A kernel takes" in err,
+          "refused: a weights-as-A configuration with " + what, err)
+err = candidates_refusal(WA_BASE + "nt = 2\nwarps = 2\nwa = 1\n\n")
+check(err is None, "a new weights-as-A configuration of an even nt and no TMA keys is accepted", err)
 
 # MoE layers' fused gate|up GEMMs (moe_gate_up): a GPU's own rules by type and rows, the original tiles for every other
 # type; a release build compiles what they reach for that type, and the original tiles for every type everywhere.
@@ -877,6 +1184,18 @@ refusals = {
     "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "split-KV configuration with too many partitions": (FLASH_SPLIT.replace("splits = 7", "splits = 9"), "not compiled"),
     "split-KV configuration with overlapping shape": (FLASH_SPLIT + FLASH_SPLIT, "overlapping flash_gqa_split"),
+    "a relative attention block the option does not name": (
+        REL_FLASH_BLOCK.replace("attn_gqa_block = 0", "attn_gqa_block = 2"), "attn_gqa_block 0 or 1"),
+    "a relative attention block with a band of rows": (
+        REL_FLASH_BLOCK + "rows = [17, 2147483647]\n", "rel_flash_block takes nh, nkv, hd, kv, attn_gqa_block"),
+    "a relative attention block for a head shape without its kernels": (
+        REL_FLASH_BLOCK.replace("nkv = 8", "nkv = 6"), "rel_flash_block takes the grouped kernel's shapes"),
+    "two relative attention blocks for one shape and cache dtype": (
+        REL_FLASH_BLOCK + REL_FLASH_BLOCK.replace("attn_gqa_block = 0", "attn_gqa_block = 1"),
+        "duplicate rel_flash_block"),
+    "a relative attention block without its cache dtype": (
+        REL_FLASH_BLOCK.replace('kv = "binary16"\n', ""),
+        "rel_flash_block takes nh, nkv, hd, kv, attn_gqa_block"),
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "skinny_l1 that is not true or false": ("skinny_l1 = 1\n", "skinny_l1 takes true or false"),
     "moe_bf16_k64 that is not true or false": ('moe_bf16_k64 = "yes"\n', "moe_bf16_k64 takes true or false"),
@@ -907,6 +1226,22 @@ refusals = {
     "i8_row_tma within a round's rows": ('[[i8_row_tma]]\nrows = 8\nn_min = 0\nk_min = 0\n', "[[i8_row_tma]] takes"),
     "i8_row_tma as one table": ('[i8_row_tma]\nrows = 1024\nn_min = 0\nk_min = 0\n', "[[i8_row_tma]] takes"),
     "i8_row_tma past four rules": ("[[i8_row_tma]]\nrows = 1024\nn_min = 0\nk_min = 0\n" * 5, "[[i8_row_tma]] takes"),
+    "prefetch_experts that is no count": ('prefetch_experts = "all"\n', "prefetch_experts takes a count"),
+    "prefetch_experts past every bank": ('prefetch_experts = 257\n', "prefetch_experts takes a count"),
+    "ahead_blocks that is no count": ('ahead_blocks = 1.5\n', "ahead_blocks takes a count"),
+    "ahead_blocks past the blocks a launch asks from": ('ahead_blocks = 65\n', "ahead_blocks takes a count"),
+    "loop_gate_two that is no count": ('loop_gate_two = "rows"\n', "loop_gate_two takes a count"),
+    "loop_gate_four past the rows of three controllers": ('loop_gate_four = 193\n', "loop_gate_four takes a count"),
+    "loop_gate_four under loop_gate_two": ('loop_gate_two = 12\nloop_gate_four = 8\n',
+                                           "loop_gate_four takes no less than loop_gate_two"),
+    "guess_experts that is no count": ('guess_experts = true\n', "guess_experts takes a count"),
+    "attn_round_far that is no count": ('attn_round_far = true\n', "attn_round_far takes a count"),
+    "attn_round_far below none": ('attn_round_far = -1\n', "attn_round_far takes a count"),
+    "attn_round_far past any context's tiles": (f'attn_round_far = {(1 << 20) + 1}\n', "attn_round_far takes a count"),
+    "attn_far_pairs that is no count": ('attn_far_pairs = "2^20"\n', "attn_far_pairs takes a count"),
+    "attn_far_pairs past a pass's pairs": (f'attn_far_pairs = {(1 << 30) + 1}\n', "attn_far_pairs takes a count"),
+    "blocks_round_wide that is a count": ('blocks_round_wide = 32\n', "blocks_round_wide takes true or false"),
+    "rel_round_wide_least past a row's blocks": ('rel_round_wide_least = 65\n', "rel_round_wide_least takes a count"),
     "bf16_rows rules that leave rows uncovered": (
         "[rules]\nbf16_rows = [{ rows = [17, 48], nt = 2, chunks = 16, unroll = 4, parts = 3 }]\n",
         "cover rows 17..64 once"),
@@ -917,6 +1252,14 @@ refusals = {
         "[rules]\nblocks_round = [{ rows = [2, 2], columns = 1, ahead = 0, staged = 1 }]\n", "is not compiled"),
     "half of a family": ("[rules]\nnvfp4_k128 = { span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 }\n",
                          "take nvfp4_k128, nvfp4_k64"),
+    "an NVFP4 family rule naming a split configuration": (
+        "[rules]\nnvfp4_k128 = { span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, "
+        "split = 1 }\nnvfp4_k64 = { span = 64, chunks = 4, nt = 1, warps = 4, unroll = 4 }\n",
+        "names no split configuration"),
+    "a split rule past the scratch's counters": (
+        '[[gemm]]\nformat = "nvfp4"\nn = 202048\nk = 6656\nrules = [\n  { rows = [1, 16], span = 128, chunks = 4, nt = 1, '
+        "warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, split = 1 },\n]\n",
+        "a split configuration takes at most 4608"),
     "a family that does not exist": ("[rules]\nblocks_rounds = []\n", "unknown rules"),
     "a configuration that is not compiled": ("[rules]\nblocks = [{ rows = [1, 16], nt = 3, nw = 1, kw = 1 }]\n",
                                              "compiled configuration"),
@@ -983,6 +1326,9 @@ with tempfile.TemporaryDirectory() as d:
         text, err = None, str(e)
 check(text is not None, f"the {len(committed)} committed tables generate", err)
 if text is not None:
+    floats = split_floats(text)
+    check(len(floats) == len(committed) and not any(floats),
+          "no committed table names a split NVFP4 configuration: every round set holds no partial sums", floats)
     skus = [re.match(r'\{"([^"]+)", kDevices(\d+), (\d+),', e) for e in entries(text, "kSkus")]
     sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [
@@ -1145,5 +1491,139 @@ if stack_t:
     check(all(m & (narrow | wide) == narrow | wide for m in dp4a), "every configuration is compiled for rounds", dp4a)
     check(all(m & narrow == narrow and not m & wide for m in stack), "only the 1..2-row ones with a stack's runs",
           stack)
+
+# WarpsType<F> parity and IQ2_S/IQ2_XS/IQ3_XXS/IQ3_S warps/warps8 rules (PR #515), plus 9-12 / 13-16 / 9-16 dp4a
+# rules emitted by `cuda_bench tune blocks_round`.
+with open(os.path.join(ROOT, "backends/cuda/kernels/gemm_blocks_round_impl.cuh"), encoding="utf-8") as f:
+    impl_warps_types = frozenset(re.findall(r"struct WarpsType<F([A-Z0-9_]+)>", f.read()))
+check(gen.WARPS_TYPES == impl_warps_types, "WARPS_TYPES matches WarpsType<F> specializations in CUDA header",
+      (sorted(gen.WARPS_TYPES), sorted(impl_warps_types)))
+check(gen.WARPS8_TYPES == impl_warps_types - {"Q6_K"}, "WARPS8_TYPES matches WarpsType<F> excluding Q6_K",
+      (sorted(gen.WARPS8_TYPES), sorted(impl_warps_types - {"Q6_K"})))
+
+IQ_WARPS_AND_DP4A = """
+sku = "a"
+architectures = ["12.0"]
+[rules]
+blocks_round = [
+  { types = ["IQ2_S"], rows = [5, 6], n_max = 5120, tensor_cores = "warps" },
+  { types = ["IQ2_S"], rows = [9, 12], n_max = 5120, tensor_cores = "warps8" },
+  { types = ["IQ2_XS"], rows = [7, 8], n_max = 5120, tensor_cores = "warps8" },
+  { types = ["IQ2_XS"], rows = [13, 16], n_max = 5120, tensor_cores = "warps" },
+  { types = ["IQ3_XXS"], rows = [5, 6], n_min = 2048, n_max = 5120, tensor_cores = "warps8" },
+  { types = ["IQ3_XXS"], rows = [9, 16], n_min = 2048, n_max = 5120, tensor_cores = "warps" },
+  { types = ["IQ3_S"], rows = [7, 8], n_min = 6144, n_max = 12288, tensor_cores = "warps" },
+  { types = ["IQ3_S"], rows = [9, 16], n_min = 6144, n_max = 12288, tensor_cores = "warps8" },
+  { types = ["Q6_K"], rows = [7, 8], n_max = 5120, tensor_cores = "warps" },
+  { types = ["Q8_0"], rows = [9, 12], n_max = 5120, kernel = 16, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [13, 16], n_max = 5120, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { types = ["IQ2_S"], rows = [9, 12], n_min = 5120, columns = 4, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q5_1"], rows = [9, 16], n_max = 5120, columns = 1, ahead = 0, warps = 16, staged = 1 },
+  { defaults = true },
+]
+"""
+iq_t, iq_err = generate({"a": IQ_WARPS_AND_DP4A})
+check(iq_t is not None, "IQ2_S/IQ2_XS/IQ3_XXS/IQ3_S warps/warps8 and 9-12/13-16/9-16 dp4a rules generate", iq_err)
+if iq_t:
+    own_r = [r for r in entries(iq_t, "kBlocksRound") if r.startswith("{0,")]
+    cfg16_c1 = int(re.search(r"X\((\d+), 16, 1, 0, 16, 1, 1\)", iq_t).group(1))
+    cfg12_c4 = int(re.search(r"X\((\d+), 12, 4, 0, 16, 1, 1\)", iq_t).group(1))
+    expected_head = [
+        "{0, FLYX_DT_GGML_IQ2_S, 5, 6, 0, 5120, -1, 5}",
+        "{0, FLYX_DT_GGML_IQ2_S, 9, 12, 0, 5120, -1, 7}",
+        "{0, FLYX_DT_GGML_IQ2_XS, 7, 8, 0, 5120, -1, 7}",
+        "{0, FLYX_DT_GGML_IQ2_XS, 13, 16, 0, 5120, -1, 5}",
+        "{0, FLYX_DT_GGML_IQ3_XXS, 5, 6, 2048, 5120, -1, 7}",
+        "{0, FLYX_DT_GGML_IQ3_XXS, 9, 16, 2048, 5120, -1, 5}",
+        "{0, FLYX_DT_GGML_IQ3_S, 7, 8, 6144, 12288, -1, 5}",
+        "{0, FLYX_DT_GGML_IQ3_S, 9, 16, 6144, 12288, -1, 7}",
+        "{0, FLYX_DT_GGML_Q6_K, 7, 8, 0, 5120, -1, 5}",
+        f"{{0, FLYX_DT_GGML_Q8_0, 9, 12, 0, 5120, {cfg16_c1}, 0}}",
+        f"{{0, FLYX_DT_GGML_Q8_0, 13, 16, 0, 5120, {cfg16_c1}, 0}}",
+        f"{{0, FLYX_DT_GGML_IQ2_S, 9, 12, 5120, {INF}, {cfg12_c4}, 0}}",
+        f"{{0, FLYX_DT_GGML_Q5_1, 9, 16, 0, 5120, {cfg16_c1}, 0}}",
+    ]
+    check(own_r[:len(expected_head)] == expected_head,
+          "emitted kBlocksRound tuples match kernel IDs (5 warps, 7 warps8) and 12/16-row dp4a configs",
+          own_r[:len(expected_head)])
+    tc_mat = reach_mat(iq_t, "kReachRoundTc")
+    dp4a_mat = reach_mat(iq_t, "kReachRoundDp4a")
+    for dt, want_bits in (("IQ2_S", (1 << 6) | (1 << 11)), ("IQ2_XS", (1 << 10) | (1 << 7)),
+                          ("IQ3_XXS", (1 << 10) | (1 << 7)), ("IQ3_S", (1 << 6) | (1 << 11))):
+        di = gen.GGML_TYPES.index(dt)
+        check((tc_mat[5][di] & want_bits) == want_bits and (tc_mat[6][di] & want_bits) == want_bits,
+              f"{dt}: sm_120 and any buckets reach its warps/warps8 kernels", (hex(tc_mat[5][di]), hex(want_bits)))
+        check((tc_mat[0][di] & want_bits) == 0,
+              f"{dt}: unrelated sm_80 bucket does not reach sm_120-only warps/warps8 kernels", hex(tc_mat[0][di]))
+    check((dp4a_mat[5][gen.GGML_TYPES.index("Q8_0")] & (1 << cfg16_c1)) != 0 and
+          (dp4a_mat[5][gen.GGML_TYPES.index("IQ2_S")] & (1 << cfg12_c4)) != 0,
+          "kReachRoundDp4a marks both 12-row and kernel=16 9-12 dp4a configs reachable on sm_120")
+
+round_refusals = {
+    "Q6_K with warps8": (
+        '{ types = ["Q6_K"], rows = [5, 8], tensor_cores = "warps8" }', '"warps8"'),
+    "mixed IQ3_S and Q6_K with warps8": (
+        '{ types = ["IQ3_S", "Q6_K"], rows = [5, 8], tensor_cores = "warps8" }', '"warps8"'),
+    "unsupported IQ2_XXS with warps": (
+        '{ types = ["IQ2_XXS"], rows = [5, 8], tensor_cores = "warps" }', '"warps"'),
+    "unsupported Q8_0 with warps8": (
+        '{ types = ["Q8_0"], rows = [5, 8], tensor_cores = "warps8" }', '"warps8"'),
+    "untyped rule with warps": (
+        '{ rows = [5, 8], tensor_cores = "warps" }', '"warps"'),
+    "untyped rule with warps8": (
+        '{ rows = [5, 8], tensor_cores = "warps8" }', '"warps8"'),
+    "9-12 dp4a rule missing kernel = 16 for 16-row-only config": (
+        '{ types = ["Q8_0"], rows = [9, 12], n_max = 5120, columns = 1, ahead = 0, warps = 16, staged = 1 }',
+        "configuration (12, 1, 0, 16, 1, 1) is not compiled"),
+    "9-16 dp4a rule with kernel = 12 smaller than hi": (
+        '{ types = ["Q8_0"], rows = [9, 16], kernel = 12, columns = 2, ahead = 0, warps = 16, staged = 1 }',
+        "a kernel that holds them"),
+    "10-16 dp4a rule straddling 12/16 without kernel = 16": (
+        '{ types = ["Q8_0"], rows = [10, 16], columns = 1, ahead = 0, warps = 16, staged = 1 }',
+        "rows within one kernel's"),
+}
+for what, (rule, says) in round_refusals.items():
+    _, err = generate({"a": f'sku = "a"\n[rules]\nblocks_round = [{rule}, {{ defaults = true }}]\n'})
+    check(err is not None and says in err, "refused: " + what, err)
+
+# Exhaustive mirror of bench/microbench/tune.cu's kRoundClasses + round_candidates + print_round_rule: every rule
+# cuda_bench tune blocks_round can emit for any row class and candidate must be accepted by gen_gemm_tables.py.
+cand_rounds = [gen.round_key(c) for c in gen._load_toml(CANDIDATES)["blocks_round"]]
+tune_held = lambda rows: 1 if rows <= 1 else 2 if rows <= 2 else 4 if rows <= 4 else 8 if rows <= 8 else 12 if rows <= 12 else 16  # noqa: E731
+tune_classes = ((1, 1, 1), (2, 2, 2), (3, 4, 4), (5, 6, 6), (7, 8, 8), (9, 12, 12), (13, 16, 16))
+with open(os.path.join(ROOT, "bench/microbench/tune.cu"), encoding="utf-8") as f:
+    tune_src = f.read()
+m_classes = re.search(r"kRoundClasses\[\]\s*=\s*\{(.*?)\};", tune_src)
+parsed_classes = tuple(tuple(int(x) for x in m) for m in re.findall(r"\{(\d+),\s*(\d+),\s*(\d+)\}", m_classes.group(1))) if m_classes else ()
+check(parsed_classes == tune_classes, "tune.cu kRoundClasses matches tested 7 row classes (splitting 9-12 and 13-16)",
+      parsed_classes)
+emitted_rules = []
+for lo, hi, rows in tune_classes:
+    h = tune_held(rows)
+    for r, col, ahead, warps, staged, parts in cand_rounds:
+        if r == h or (rows == 1 and r == 2) or (h == 12 and r == 16):
+            fields = [f'types = ["Q8_0"]', f"rows = [{lo}, {hi}]"]
+            if r != tune_held(hi) or tune_held(lo) != tune_held(hi):
+                fields.append(f"kernel = {r}")
+            fields += [f"columns = {col}", f"ahead = {ahead}"]
+            if warps != 8:
+                fields.append(f"warps = {warps}")
+            if staged:
+                fields.append(f"staged = {staged}")
+            if parts != 1:
+                fields.append(f"parts = {parts}")
+            emitted_rules.append("  { " + ", ".join(fields) + " },")
+    for eng in ("rows", "split", "split1") + (("columns", "split_columns") if rows <= 8 else ()):
+        emitted_rules.append(f'  {{ types = ["Q8_0"], rows = [{lo}, {hi}], tensor_cores = "{eng}" }},')
+    emitted_rules.append(
+        f'  {{ types = [{", ".join(chr(34) + t + chr(34) for t in sorted(gen.WARPS_TYPES))}], '
+        f'rows = [{lo}, {hi}], tensor_cores = "warps" }},')
+    emitted_rules.append(
+        f'  {{ types = [{", ".join(chr(34) + t + chr(34) for t in sorted(gen.WARPS8_TYPES))}], '
+        f'rows = [{lo}, {hi}], tensor_cores = "warps8" }},')
+emitted_rules.append("  { defaults = true },")
+all_tune_t, all_tune_err = generate({"a": 'sku = "a"\n[rules]\nblocks_round = [\n' + "\n".join(emitted_rules) + "\n]\n"})
+check(all_tune_t is not None,
+      f"all {len(emitted_rules) - 1} candidate rules emitted by tune.cu pass gen_gemm_tables.py cleanly", all_tune_err)
 
 sys.exit(finish("gen_gemm_tables_test"))

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include "backends/cuda/kernels/attn_prep.cuh"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -64,8 +65,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
       }
       rpos = ax == 0 ? pt : (ax == 1 ? ph : pw);
     }
-    if (rope) rope_cs_inv(rpos, rope[d], &cs[d], &cs[half + d], mrope.yarn.mscale());
-    else rope_cs(rpos, d, rot_dim, theta, &cs[d], &cs[half + d], mrope.yarn);
+    attn_prep_factors(rpos, d, rot_dim, theta, rope, cs, mrope.yarn);
   }
   const int h_end = min(nh + nkv, (blockIdx.x + 1) * hpb);
   for (int hidx = blockIdx.x * hpb; hidx < h_end; ++hidx) {
@@ -75,23 +75,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
     const float* norm_w = is_q ? q_norm : k_norm;  // null: no norm (block-uniform, like is_q)
     float nv = src[d];
     if (bias) nv += bias[(is_q ? q_off : k_off) + head * hd + d];  // the row's q or k bias
-    if (norm_w) {
-      const float v = nv, nw = norm_w[d];  // the weight loads with v, not after the sum
-      const float inv = rsqrtf(block_sum(v * v) / hd + eps);
-      nv = v * inv * (norm_offset + nw);
-    } else {
-      __syncthreads();  // what block_sum's barriers do otherwise: the last head's reads of sh before this one's write
-    }
-    sh[d] = nv;
-    __syncthreads();
-    float out = nv;
-    if (d < rot_dim) {
-      const int i = d < half ? d : d - half;
-      const float c = cs[i], s = cs[half + i];
-      // The roundings spelled out (nvcc contracts x c - y s either way, by architecture): k_attn_prep_pass's and
-      // FlashForms' rotations take the same, so a row's q and K are one kernel's bits whichever rotates it.
-      out = d < half ? __fmaf_rn(nv, c, -__fmul_rn(sh[d + half], s)) : __fmaf_rn(nv, c, __fmul_rn(sh[d - half], s));
-    }
+    const float out = attn_prep_head(nv, d, norm_w, norm_offset, eps, hd, rot_dim, cs, sh);
     if (is_q) {
       q_out[(size_t(r) * nh + head) * hd + d] = out;
     } else if (slot >= 0) {  // block-uniform, like is_q
@@ -111,8 +95,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
           kv.vscales(cell)[size_t(cell) * nkv + head] = vsc;
         }
       } else {
-        static_cast<kv16*>(kv.k)[at] = kv.saturate ? kv16_of(out) : __float2half_rn(out);
-        static_cast<kv16*>(kv.v)[at] = kv.saturate ? kv16_of(vv) : __float2half_rn(vv);
+        attn_prep_kv16(static_cast<kv16*>(kv.k), static_cast<kv16*>(kv.v), at, out, vv, kv.saturate);
       }
       if (kv.kq)
         write_strata_codes<Compact, false>(kv, nkv, hd, slot, head, d, strata_base, out, vv, sh + hd + rot_dim);
@@ -201,7 +184,8 @@ __global__ void __launch_bounds__(32 * kPrepPassWarps)
 // position + 1 keys), never by the rows it shares the launch with, so
 // verifying k rows gives each row the bits that decoding it alone gives.
 // window > 0: a row at position p sees only the keys j with |p - j| < window.
-// mma_from: a row of this many keys or more is attention_rows_mma's (head dim 512): it neither reads nor writes it.
+// mma_from: a row of this many active keys or more is attention_rows_mma's (head dim 512 or sliding window): it
+// neither reads nor writes it.
 // RT = 1 only for a tree round (its rows' round keys read from their ancestors' slots, tree_slot); RT = 4 has none of
 // that code.
 template <int HD, int RT>
@@ -225,16 +209,18 @@ __global__ void __launch_bounds__(128) k_attention(const float* q, const kv16* K
   for (int i = 0; i < RT; ++i) {
     const int p = base + (RT == 1 ? tree_depth(tree, r0 + i) : r0 + i), all = causal ? p + 1 : base + extra;
     const int first = window > 0 ? max(0, p - window + 1) : 0, total = window > 0 ? min(all, p + window) : all;
-    const int chunk = (total - first + splits - 1) / splits;
-    const bool own = window > 0 || all < mma_from;
+    const int len = max(0, total - first);
+    const int chunk = (len + splits - 1) / splits;
+    const bool own = i < nrows && len < mma_from;
     mine |= unsigned(own) << i;
     ks[i] = own ? min(total, first + split * chunk) : 0;
     ke[i] = own ? min(total, ks[i] + chunk) : 0;
-    if (i < nrows && ks[i] < ke[i]) {
+    if (own && ks[i] < ke[i]) {
       lo = min(lo, ks[i]);
       hi = max(hi, ke[i]);
     }
   }
+  if (!mine) return;
   const int orig_ks = ks[0], orig_ke = ke[0];
   if constexpr (RT == 1) {
     if (sw.state) {
@@ -688,7 +674,8 @@ __global__ void __launch_bounds__(128) k_attention_gqa(const float* __restrict__
 template <bool TREE, bool SINKS>
 __global__ void k_attention_combine(const float* part, int nh, int hd, int splits, const float* gate, int ld_gate,
                                     Out out, int ld_out, const DevParams* P, int causal, int extra, int pos_add,
-                                    int from, const TreeRows* tree, const float* sinks, int short_per_head) {
+                                    int from, const TreeRows* tree, const float* sinks, int short_per_head,
+                                    int window) {
   pdl_trigger();
   constexpr int kFastSplits = 128;
   __shared__ float s_m[kFastSplits], s_l[kFastSplits], s_f[kFastSplits];
@@ -700,9 +687,12 @@ __global__ void k_attention_combine(const float* part, int nh, int hd, int split
   const int cores = min(splits, kAttnCoresSplits);
   int used = cores;
   if (from >= 0) {
-    const int at = TREE ? tree_depth(tree, r) : r;  // a tree's row: its depth's keys
-    const int total = causal ? P->position + pos_add + at + 1 : P->position + pos_add + extra;
-    used = total >= from ? attn_split_used(total, splits) : short_per_head ? cores : attn_split_used(total, cores);
+    const int p = P->position + pos_add + (TREE ? tree_depth(tree, r) : r);
+    const int all = causal ? p + 1 : P->position + pos_add + extra;
+    const int first = window > 0 ? max(0, p - window + 1) : 0;
+    const int end = window > 0 ? min(all, p + window) : all;
+    const int len = max(0, end - first);
+    used = len >= from ? attn_split_used(len, splits) : short_per_head ? cores : attn_split_used(len, cores);
   }
   pdl_wait();
   float L = 0.f, A = 0.f;
@@ -790,7 +780,7 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
                                    nkv, hd, P, pos_sel, skip_if_noop, q_out, kv, pos_add, hpb, tree, rtab, strata_base,
                                    mrope, bias, v_eps);
   };
-  if (hd == 256 && kv.bits == 3 && kv.words == 24) run(std::true_type{});
+  if (kv.compact(hd)) run(std::true_type{});
   else run(std::false_type{});
   return false;
 }
@@ -928,12 +918,13 @@ void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, 
 
 // The rows attention() gives the tensor-core prefill kernels: more causal rows than a round has,
 // unless the options ask for the float32 kernel, of a shape attention_flash takes (it declines the others): a sliding
-// window's on a binary16 cache with no first positions kept for good; at head dim 512 (k_flash_prefill512) binary16
-// caches and no window.
+// window's on a binary16 cache with no first positions kept for good, at every head dim; at head dim 512
+// (k_flash_prefill512) binary16 caches only.
 bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const Launch& L) {
   if (rows <= FLYX_MAX_ROWS || L.round_rows || opts(L).attention == kAttnSplit) return false;
-  if (hd == 512) return !kv.fp8() && window == 0;
-  return attention_head_dim(hd) && (window == 0 || (kv.sink == 0 && !kv.fp8()));
+  if (hd != 512 && !attention_head_dim(hd)) return false;
+  if (hd == 512 && kv.fp8()) return false;
+  return window == 0 || (kv.sink == 0 && !kv.fp8());
 }
 
 bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const Launch& L) {
@@ -957,7 +948,8 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
   if (forms.cs || forms.q8) throw std::logic_error("attention: FlashForms on the tensor-core prefill kernel alone");
   if (causal && rows > FLYX_MAX_ROWS && !L.round_rows && !attention_head_dim(hd)) {
     // A prefill pass at head dim 512 that the tensor-core kernel does not take (option attention=split; a sliding
-    // window, which k_flash_prefill512 has not; FP8 caches are refused there at load): attention_split 16 rows at a
+    // window over a cache with first positions kept for good (KvRef::sink), whose slots k_flash_prefill512 does not
+    // map; FP8 caches are refused there at load): attention_split 16 rows at a
     // time, as many as the prefill partials hold where that kernel is on (alloc_rows), each row the bits it has alone
     // at the pass's splits, into float32 rows (the caller's: attention_flash_takes tells it where).  A wide round's
     // rows take attention_split together below, as at every head dim.
@@ -995,10 +987,12 @@ void launch_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal
 
 namespace {
 // The query heads a KV head has that the grouped kernel is compiled for: 1, 2 and 4 at every head dim; 6 (Qwen3.5's
-// 27B: 24 over 4) and 8 (Qwen3's 32B: 64 over 8; gpt-oss: 64 over 8 of 64 dims) at the head dims of real models.
+// 27B: 24 over 4), 8 (Qwen3's 32B: 64 over 8; gpt-oss: 64 over 8 of 64 dims) and 16 (Muse Glimmer 1.5 30B: 32 over 2
+// of 128 dims) at the head dims of real models.
 bool gqa_compiled(int hd, int g) {
   if (g == 1 || g == 2 || g == 4) return attention_head_dim(hd);
-  return (g == 6 && (hd == 128 || hd == 256)) || (g == 8 && (hd == 64 || hd == 128 || hd == 256));
+  return (g == 6 && (hd == 128 || hd == 256)) || (g == 8 && (hd == 64 || hd == 128 || hd == 256)) ||
+         (g == 16 && hd == 128);
 }
 // Head dim 512, which no float32 grouped kernel takes: a round's rows of fewer keys than this go to the per-head
 // kernel, which reads a row's keys once a query head, the others to the tensor-core one, which reads them once a KV
@@ -1006,10 +1000,13 @@ bool gqa_compiled(int hd, int g) {
 // per-head 10-20 us a layer, tensor cores 25-34; they cross near 16384 / nh keys (E2B's 8 heads over one KV head 2.3K,
 // 26B-A4B's 16 over 2 1.1K, 12B's 16 over 4 0.8K, 31B's 32 over 4 0.55K).  The layer's: one for every round.
 int per_head_keys_512(int nh) { return std::max(1, 16384 / std::max(nh, 1)); }
+// Sliding-window layers (hd <= 256): below 512 active keys per-head k_attention beats k_attention_rows_mma
+// (narrow windows such as window = 128 stay on k_attention; long windows switch to k_attention_rows_mma at 512).
+constexpr int kSwaRowsMmaFrom = 512;
 }  // namespace
 
 int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd) {
-  if (nkv > 0 && nh % nkv == 0 && gqa_compiled(hd, nh / nkv)) return opt.rows_mma_from;
+  if (nkv > 0 && nh % nkv == 0 && nh / nkv <= 8 && gqa_compiled(hd, nh / nkv)) return opt.rows_mma_from;
   return hd > 256 ? std::min(opt.rows_mma_from, per_head_keys_512(nh)) : 0;
 }
 
@@ -1041,7 +1038,7 @@ bool attention_gqa(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, 
   }
   FLYX_GQA(32, 1) FLYX_GQA(32, 2) FLYX_GQA(32, 4)
   FLYX_GQA(64, 1) FLYX_GQA(64, 2) FLYX_GQA(64, 4) FLYX_GQA(64, 8)
-  FLYX_GQA(128, 1) FLYX_GQA(128, 2) FLYX_GQA(128, 4) FLYX_GQA(128, 6) FLYX_GQA(128, 8)
+  FLYX_GQA(128, 1) FLYX_GQA(128, 2) FLYX_GQA(128, 4) FLYX_GQA(128, 6) FLYX_GQA(128, 8) FLYX_GQA(128, 16)
   FLYX_GQA(256, 1) FLYX_GQA(256, 2) FLYX_GQA(256, 4) FLYX_GQA(256, 6) FLYX_GQA(256, 8)
 #undef FLYX_GQA
   return false;
@@ -1067,18 +1064,24 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   dim3 grid(nh, std::min(splits, kAttnCoresSplits), ceil_div(rows, rt));
   const kv16* Kc = static_cast<const kv16*>(kv.k);
   const kv16* Vc = static_cast<const kv16*>(kv.v);
-  // A window (a drafter's, binary16 cache) takes the per-head kernel: its rows' keys start anywhere.  A row of `from`
-  // keys or more takes the tensor-core kernel (binary16 and FP8 caches), the others the float32 ones: by its own
-  // position, so decoding it alone and verifying it with others take the same kernel.  Both launch; each skips the
-  // other's rows.  FP8 caches take only the shapes the grouped kernel has (kv_fp8_supported).
+  // A row of `from` active keys or more takes the tensor-core kernel (binary16 and FP8 caches; sliding-window
+  // layers at head dim <= 256 switch at min(rows_mma_from, 512) active keys per row so narrow windows and short
+  // prompts stay on per-head k_attention while long windows run k_attention_rows_mma), the others the float32 ones:
+  // by its own active key count, so decoding it alone and verifying it with others take the same kernel.  Both launch
+  // only when from > 0 (and only when a row of the window can reach `from`); each skips the other's rows.  FP8 caches
+  // take only the shapes the grouped kernel has (kv_fp8_supported).
   int from = INT_MAX;
-  if (window == 0 && opts(L).rows_mma && opts(L).attention != kAttnPerHead) {
-    const int want = attention_rows_mma_from(opts(L), nh, nkv, hd);
-    if (attention_rows_mma(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits, L, pos_add, want,
-                           tree, sw))
+  if (opts(L).rows_mma && opts(L).attention != kAttnPerHead) {
+    const int want = (window > 0 && hd <= 256)
+                         ? (kv.fp8() ? 0 : std::min(opts(L).rows_mma_from, kSwaRowsMmaFrom))
+                         : attention_rows_mma_from(opts(L), nh, nkv, hd);
+    const bool swa_unreachable = window > 0 && (causal ? window : 2 * window - 1) < want;
+    if (!swa_unreachable &&
+        attention_rows_mma(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits, L, pos_add, want,
+                           tree, sw, window))
       from = want;
   }
-  bool short_per_head = false;  // rows below `from` on the per-head kernel (head dim 512)
+  bool short_per_head = false;  // rows below `from` on the per-head kernel (head dim 512 or sliding window)
   if (from > 0 && (window > 0 || !attention_gqa(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits,
                                                 st, pos_add, opts(L), from, tree, sw))) {
     short_per_head = true;
@@ -1109,7 +1112,7 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   auto combine = [&](auto tree_tag, auto sinks_tag) {
     launch_dependent(k_attention_combine<decltype(tree_tag)::value, decltype(sinks_tag)::value>, dim3(nh, rows),
                      dim3(hd), L, partial, nh, hd, splits, gate, ld_gate, o, ld_out, P, causal, extra, pos_add,
-                     used_from, tree, sinks, int(short_per_head));
+                     used_from, tree, sinks, int(short_per_head), window);
   };
   if (tree && sinks) combine(std::true_type{}, std::true_type{});
   else if (tree) combine(std::true_type{}, std::false_type{});

@@ -1,6 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Compute: how long one leaf's work takes on one compute device (the CPU or any GPU, all described alike), and the
-// calibrator that fits those devices' throughput curves to measured execution.
+// Compute: how long one leaf's work takes on one compute device (the CPU or any GPU, all described alike).
 //
 // Per leaf i on device d at slice rows s and context position u (a roofline, continuous in s and u):
 //   c_i(d, s, u) = l_i + max( F_i(s, u) / v(d, op_i, q_i, s, u),  B_local(s, u) / v_mem(d) )
@@ -47,11 +46,13 @@ struct OpThroughput {
 struct ComputeDevice {
   std::string name;
   bool is_cpu = false;
+  // Gate 4 contract (speculation never changes output): automatic CPU offload requires bit-exact arithmetic with the
+  // GPU kernel (HardwareSpeeds::cpu_cold_bit_exact_with_gpu).  Defaults true for synthetic devices in unit tests.
+  bool bit_exact_with_gpu = true;
   NodeId home_node = 0;      // the memory node it computes from (a GPU's device memory, host memory for the CPU)
   CopySet local_nodes = 0;   // every node it reads at v_mem without a link (the CPU: pinned and pageable host memory)
   double mem_bw_bps = 0.0;   // v_mem
   OpThroughput ops[kOpKinds][kDtypeBuckets];
-  uint64_t version = 0;      // bumped each time a calibration is applied
 
   // The op's throughput; a bucket never set falls back to kWide, then to any set bucket of the op.
   const OpThroughput& op(OpKind kind, DtypeBucket dtype) const;
@@ -72,57 +73,5 @@ struct LeafWork {
 // The roofline time c_i(d, s, u) in milliseconds.  No flops and no bytes: 0 (no launch either).  A throughput of 0 with
 // flops to do: +inf.
 double leaf_compute_ms(const ComputeDevice& device, const LeafWork& work);
-
-// ---- calibration ----
-//
-// Measured windows come in two kinds: pure compute (the device ran kernels on local data, nothing else on its links)
-// and mixed (host reads in place or copies contending on the same memory ran alongside).  Only pure windows fit the
-// throughput curves; a mixed window's slowdown is the links' to explain, so it is counted apart and never folded into a
-// curve.  Updates are staged and applied by commit(); a commit with hold_version set (a captured graph is being
-// replayed) applies nothing and keeps every device's version, so a steady graph is never invalidated mid-run.
-
-struct ExecTelemetry {
-  int device = 0;  // index into the devices commit() is given
-  OpKind op = OpKind::kDense;
-  DtypeBucket dtype = DtypeBucket::kWide;
-  double slice_rows = 1.0;
-  double ctx_pos = 0.0;
-  double flops = 0.0;
-  double local_bytes = 0.0;
-  double measured_ms = 0.0;
-  bool mixed_window = false;  // host reads or transfers overlapped the window
-};
-
-class ComputeCalibrator {
- public:
-  // alpha: the weight a new sample takes in a knot's running value (0 < alpha <= 1).
-  explicit ComputeCalibrator(double alpha = 0.25) : alpha_(alpha) {}
-
-  // Stages a pure, compute-bound sample (true); a mixed window, a sample without flops or time, or one the device's
-  // memory bound explains (B_local / v_mem above the flops term) is not staged (false).
-  bool ingest(const ExecTelemetry& sample, const std::vector<ComputeDevice>& devices);
-
-  // Applies the staged samples to `devices` and bumps each changed device's version; returns the number applied.
-  // hold_version: applies none, keeps them staged (0).
-  int commit(std::vector<ComputeDevice>& devices, bool hold_version);
-
-  size_t staged() const { return staged_.size(); }
-  size_t mixed_windows() const { return mixed_; }
-  // The running ratio measured / predicted over mixed windows (1: no contention seen).
-  double mixed_slowdown() const { return mixed_ ? mixed_slowdown_ : 1.0; }
-
- private:
-  struct Sample {
-    int device;
-    OpKind op;
-    DtypeBucket dtype;
-    double rows;
-    double flops_per_ms;
-  };
-  double alpha_;
-  std::vector<Sample> staged_;
-  size_t mixed_ = 0;
-  double mixed_slowdown_ = 1.0;
-};
 
 }  // namespace flyx::plan::formula

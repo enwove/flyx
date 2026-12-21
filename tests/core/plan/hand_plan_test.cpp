@@ -330,42 +330,41 @@ void fit_refusals_name_the_peak() {
   check(wr.held_peak_bytes == gran, "held_peak_bytes rounds the unified transient arena to 2 MiB granules");
 
   std::string err;
-  check(plan::check_hand_plan_fit(wr, m, gran, 300, &err), "an exact held-VRAM budget fits (" + err + ")");
-  check(!plan::check_hand_plan_fit(wr, m, 220, 300, &err),
+  auto budgets = [](uint64_t dev, uint64_t pin, uint64_t ram = 0) {
+    plan::PrefillBudgets b;
+    b.device_bytes = dev;
+    b.pinned_bytes = pin;
+    b.ram_bytes = ram;
+    return b;
+  };
+  check(plan::check_hand_plan_fit(wr, m, budgets(gran, 300), &err), "an exact held-VRAM budget fits (" + err + ")");
+  check(!plan::check_hand_plan_fit(wr, m, budgets(220, 300), &err),
         "logical peak alone (220 B) refuses when held VRAM is 2 MiB");
-  check(!plan::check_hand_plan_fit(wr, m, gran - 1, 300, &err), "one byte under the held-VRAM budget refuses");
+  check(!plan::check_hand_plan_fit(wr, m, budgets(gran - 1, 300), &err), "one byte under the held-VRAM budget refuses");
   check(contains(err, "step ") && contains(err, "peak held") && contains(err, "220 bytes") &&
             contains(err, "shortfall 1 bytes"),
         "the device refusal names peak step, held peak, logical peak and shortfall: " + err);
   check(contains(err, "dense_weights") && contains(err, "workspace"),
         "and what is live at the peak step: " + err);
-  check(!plan::check_hand_plan_fit(wr, m, gran, 299, &err), "one byte over the pinned budget refuses");
+  check(!plan::check_hand_plan_fit(wr, m, budgets(gran, 299), &err), "one byte over the pinned budget refuses");
   check(contains(err, "pinned") && contains(err, "300 bytes") && contains(err, "299 bytes") &&
             contains(err, "shortfall 1 bytes"),
         "the pinned refusal names need, budget and shortfall: " + err);
-  check(plan::check_hand_plan_fit(wr, m, 0, 0, &err), "a 0 budget is unchecked");
-  {  // Only private pageable copies count against available RAM, not file-backed bytes or the pinned cap.
+  check(plan::check_hand_plan_fit(wr, m, budgets(0, 0), &err), "a 0 budget is unchecked");
+  {  // Only private pageable copies plus live pinned peak count against RAM, not file-backed bytes or the pinned cap.
     plan::WalkResult pw = wr;
     pw.pageable_bytes = 500;
-    // Use held_granule_bytes = 2 MiB (plan::kLegacyVmmGranuleBytes) or walk granule here; private pageable
-    // counts against net RAM budget (after crediting legacy_freed).
     pw.private_pageable_bytes = 500;
-    check(plan::check_hand_plan_fit(pw, m, gran, 300, &err, 500), "private pageable bytes exactly at the RAM budget fit");
-    check(!plan::check_hand_plan_fit(pw, m, gran, 300, &err, 499), "one byte over the RAM budget refuses");
-    check(contains(err, "private pageable") && contains(err, "500 bytes") && contains(err, "499 bytes") &&
+    check(plan::check_hand_plan_fit(pw, m, budgets(gran, 300, 800), &err),
+          "pinned peak (300) + private pageable (500) exactly at the RAM budget fits");
+    check(!plan::check_hand_plan_fit(pw, m, budgets(gran, 300, 799), &err), "one byte over the RAM budget refuses");
+    check(contains(err, "private pageable") && contains(err, "500 bytes") && contains(err, "799 bytes") &&
               contains(err, "shortfall 1 bytes"),
-          "the RAM refusal names private pageable bytes, available RAM and shortfall: " + err);
-    check(plan::check_hand_plan_fit(pw, m, gran, 300, &err, 200, 300),
-          "legacy bytes freed by migration credit against final private bytes (500 - 300 <= 200)");
-    check(!plan::check_hand_plan_fit(pw, m, gran, 300, &err, 199, 300),
-          "net need exceeding available RAM refuses even after crediting legacy freed bytes");
-    check(contains(err, "legacy freed 300 bytes") && contains(err, "net need 200 bytes") &&
-              contains(err, "shortfall 1 bytes"),
-          "net RAM refusal names final private, legacy freed, net need, available, shortfall: " + err);
-    check(plan::check_hand_plan_fit(pw, m, gran, 300, &err, 0), "a 0 RAM budget is unchecked");
+          "the RAM refusal names private pageable bytes, budget and shortfall: " + err);
+    check(plan::check_hand_plan_fit(pw, m, budgets(gran, 300, 0), &err), "a 0 RAM budget is unchecked");
     pw.private_pageable_bytes = 0;
-    check(plan::check_hand_plan_fit(pw, m, gran, 300, &err, 100),
-          "file-backed pageable bytes (private_pageable_bytes == 0) fit inside small RAM budget");
+    check(plan::check_hand_plan_fit(pw, m, budgets(gran, 300, 300), &err),
+          "file-backed pageable bytes (private_pageable_bytes == 0) fit inside RAM budget equal to pinned peak");
   }
   {  // Pinned session union forces decode host_read keys pinned across prefill and refuses host_read+pageable rules.
     plan::HandPlan hp;
@@ -524,9 +523,9 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
       check(pwr.held_peak_bytes == sim_peak,
             "synthetic ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
       std::string fit_err;
-      check(plan::check_hand_plan_fit(pwr, m, pwr.held_peak_bytes, 0, &fit_err),
+      check(plan::check_hand_plan_fit(pwr, m, plan::PrefillBudgets{pwr.held_peak_bytes, 0, 0}, &fit_err),
             "synthetic ring-2-pageable fits at exact held_peak_bytes (" + fit_err + ")");
-      check(!plan::check_hand_plan_fit(pwr, m, pwr.held_peak_bytes - 1, 0, &fit_err),
+      check(!plan::check_hand_plan_fit(pwr, m, plan::PrefillBudgets{pwr.held_peak_bytes - 1, 0, 0}, &fit_err),
             "synthetic ring-2-pageable refuses 1 byte under held_peak_bytes");
       std::printf("hand_plan_test inkling2(synthetic) ring-2-pageable: logical peak %llu B, held peak %llu B "
                   "(sim %llu B), pinned host peak %llu B (step %d, ring %llu B), pageable %llu B, stage %.3f ms\n",
@@ -614,7 +613,7 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         // (2) A prefill-resident weight evicted by decode (L4 moves_off_device_in_other_phase=1) gets a host
         //     copy following its plan tier (pageable -> private_pageable_bytes);
         // (3) Decode host_read objects (embed + L20-23 cold experts) stay pinned via apply_pinned_object_keys,
-        //     and check_hand_plan_fit charges only net private bytes (private - min(private, legacy_freed)).
+        //     and check_hand_plan_fit charges joint private RAM (host_peak_bytes + private_pageable_bytes).
         {
           plan::WalkPlan comp = pwp;
           comp.moves_off_device_in_other_phase.assign(m.objects.size(), 0);
@@ -644,12 +643,11 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
                 "real manifest: composition keeps L4 private-pageable, L0-3 host-free, and decode host_read pinned");
           const uint64_t dev_ok = cwr.held_peak_bytes;
           const uint64_t pin_ok = cwr.host_peak_bytes;
-          const uint64_t legacy_freed = 8ull << 30;
-          const uint64_t net_priv = cwr.private_pageable_bytes - std::min(cwr.private_pageable_bytes, legacy_freed);
-          check(plan::check_hand_plan_fit(cwr, m, dev_ok, pin_ok, &err, net_priv, legacy_freed),
-                "real manifest: net private RAM fit passes at exact net_priv with legacy_freed credit (" + err + ")");
-          check(!plan::check_hand_plan_fit(cwr, m, dev_ok, pin_ok, &err, net_priv - 1, legacy_freed),
-                "real manifest: net private RAM fit refuses at net_priv - 1");
+          const uint64_t total_priv = cwr.host_peak_bytes + cwr.private_pageable_bytes;
+          check(plan::check_hand_plan_fit(cwr, m, plan::PrefillBudgets{dev_ok, pin_ok, total_priv}, &err),
+                "real manifest: joint private RAM fit passes at exact total_priv (" + err + ")");
+          check(!plan::check_hand_plan_fit(cwr, m, plan::PrefillBudgets{dev_ok, pin_ok, total_priv - 1}, &err),
+                "real manifest: joint private RAM fit refuses at total_priv - 1");
         }
       }
     }

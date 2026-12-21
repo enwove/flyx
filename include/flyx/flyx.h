@@ -58,10 +58,9 @@ typedef struct {
                                block drafter (DFlash2, DFlash, DSpark, DSpine or EAGLE-4) */
   int32_t width;            /* drafts per round; 0 = choose each round (default) */
   int32_t prefill_chunk;    /* requested prefill width in rows, 0 = plan each prompt automatically */
-  int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: binary16 where 32 GB of GPU memory are left after
-                               the weights or on Llama, gpt-oss and Gemma 4 models, else FP8), FLYX_KV_FP8
-                               (e4m3, a scale per position and head: half the memory) or FLYX_KV_16 (binary16,
-                               llama.cpp's) */
+  int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: FP8 on every architecture whose kernels support
+                               FP8 K/V, binary16 otherwise such as Gemma 4), FLYX_KV_FP8 (e4m3, a scale per
+                               position and head: half the memory) or FLYX_KV_16 (binary16, llama.cpp's) */
   const char* backend_options; /* "key=value,..." for the backend (see its documentation); NULL = none */
   const char* activations;  /* PREFILL[/DECODE], the inputs of prefill passes then of rounds (DECODE = PREFILL where
                                left out); NULL = as each weight's file has it. "q8": GGML blocks in 8 bits (their

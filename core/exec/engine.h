@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "core/exec/execution_loop.h"
+#include "core/exec/kv_read_config.h"
 #include "core/exec/plan_allocator.h"
 #include "core/exec/seq_geometry.h"
 #include "core/exec/telemetry.h"
@@ -32,7 +33,6 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/step_work.h"
-#include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
 #include "core/os/os.h"
@@ -40,6 +40,7 @@
 #include "core/speculation/calibrate.h"
 #include "core/speculation/controller.h"
 #include "core/speculation/round_costs.h"
+#include "core/speculation/tree_calibration.h"
 #include "core/tokenizer/tokenizer.h"
 #include "core/resources/ledger.h"
 #include "core/vision/image.h"
@@ -105,12 +106,12 @@ struct EngineOptions {
   int verbose = 0;
   // Requested prefill width. Zero lets the planner choose the split for each prompt.
   int prefill_chunk = 0;
-  // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and the attention reads, the
-  // next-token distributions as close to binary16's as the 8-bit inputs of the weights already make them),
-  // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: binary16 where the device has room for it (Engine::load:
-  // 32 GB or more left after the weights), which is finer and faster to fill, or where the model asks for it
-  // (interfaces::Model::kv_fp8_by_default: binary16 on Llama, whose next tokens FP8 moves visibly, on gpt-oss and on
-  // Gemma 4), else FP8.
+  // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
+  // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: FLYX_KV_FP8 on every architecture whose kernels support
+  // FP8 K/V (interfaces::Model::kv_fp8_by_default), else FLYX_KV_16 (Gemma 4, whose global layers use head dim 512
+  // without FP8 K/V kernels yet).  The default's FP8 is a preference: where the backend refuses FP8 caches for the
+  // model's shapes (a plain -1 from its open), the load opens it with FLYX_KV_16 and leaves that here, while an
+  // explicit FLYX_KV_FP8 refuses the load.
   int kv = FLYX_KV_DEFAULT;
   // Where the K/V caches go: GPU memory first, then page-locked host memory the GPU reads over the
   // bus (the same bits; decoding past the GPU's part reads the rest over the bus every step).  kv_gpu: positions
@@ -166,10 +167,13 @@ struct EngineOptions {
   // FLYX_LOOKUP=0 turns it off.  The output is the same either way.
   bool lookup = true;
   bool lookup_given = false;
-  // Rounds whose drafter drafts a tree of drafts (FLYX_DRAFT_TREE; DFlash2's and DSpark's candidates, best first)
-  // besides its chains, the controller choosing among all of them by measured cost and acceptance; FLYX_DRAFT_TREES
-  // says too.  Not given: on where the model's drafter takes them by default (Model::draft_trees_by_default: DSpark).
-  // The output is the same either way.
+  // Rounds whose drafter drafts a tree of drafts (FLYX_DRAFT_TREE; DFlash2's and DSpark's candidates, best first by
+  // their calibrated edge probabilities) besides its chains, the controller choosing among all of them by measured cost
+  // and acceptance; with a pinned width, the drafter's tree of that many drafts in place of its chain.  FLYX_DRAFT_TREES
+  // says too.  Not given: on where the model's drafter takes them by default and no width is pinned
+  // (Model::draft_trees_by_default: DFlash2, DSpark and EAGLE-4 on attention-only targets, EAGLE-4 beside a gated
+  // delta net too) and the device holds every weight beside them (plan::keeps_draft_trees: else chains, the load opened
+  // again without them).  The output is the same either way.
   bool draft_trees = false;
   bool draft_trees_given = false;
   // Intra-round confidence optimal stopping on drafters that support adaptive plans; FLYX_ADAPTIVE=0 turns it off.
@@ -350,18 +354,28 @@ class Engine {
   // The rounds to choose from: round i verifies widths()[i] drafts of drafter round_drafters()[i] (-1: none), as a
   // tree when round_trees()[i], and costs round_ms()[i] at a context of round_ms_at() tokens and
   // round_ms_per_token()[i] more for every token past it (0 at load, a round costing the same at any context: RoundCosts
-  // learns more); round_name(i) says so ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's trunk, the
-  // drafter's chain its first drafts are (its widest chain's width); 0 for a chain.
+  // learns more); round_name(i) says so ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's longest trunk,
+  // the most of its first drafts that can be the drafter's chain (one pass of its block; EAGLE-4's static trunk of
+  // FLYX_SEQUENTIAL_TRUNK); each round's own is tree_chain_rows of its result; 0 for a chain.
   const std::vector<int>& widths() const { return plans_.widths; }
   const std::vector<int>& round_drafters() const { return plans_.drafters; }
   const std::vector<bool>& round_trees() const { return plans_.drafter_trees; }
   const std::vector<int>& round_trunks() const { return round_trunks_; }
+  // Whether drafter d drafts tree rounds (round_trees: one of its rounds is a tree).
+  bool drafts_trees(int d) const {
+    for (size_t i = 0; i < plans_.drafters.size(); ++i)
+      if (plans_.drafters[i] == d && plans_.drafter_trees[i]) return true;
+    return false;
+  }
   const std::vector<double>& round_ms() const { return round_ms_; }
   const std::vector<double>& round_ms_per_token() const { return round_ms_per_token_; }
   int round_ms_at() const { return round_ms_at_; }
   // What this engine's sessions' trees gave a round beyond their trunks, and their lookup rounds' acceptance: the
   // means every reply's estimate of them starts from (a session's first reply's too; SharedTokens, SpecController).
   SharedTokens* round_tokens() const { return &round_tokens_; }
+  // What this engine's sessions' verified rounds taught each drafter's trees to rate their edges by (TreeCalibration:
+  // a tree round launches with it, flyx_gen_params::tree_calibration).
+  TreeCalibration* tree_calibration() const { return &tree_calibration_; }
   // What the rounds and the lookup rounds cost at a context, learned from the rounds this engine's sessions read
   // (RoundCosts: round_ms() and lookup_ms() their start); null where EngineOptions::learn_costs is off, or with one
   // plan and no lookup rounds (no costs choose among them: round_ms() is no timing).
@@ -434,8 +448,12 @@ class Engine {
   bool has_vision() const {
     return model_ && model_->vision() != nullptr && plans_.vision != nullptr && api_ && api_->encode_vision != nullptr;
   }
-  // Compute per-image merged visual token budget from detail level, context size, and vision_max_tokens.
-  static int image_token_budget_for(int max_ctx, int vision_max_tokens, const std::string& detail);
+  // One image's merged visual token budget at `detail`: "low" 256; "high" the most the model's image processor gives
+  // an image (model_max_tokens, VisionAdapter::max_tokens; 0: no limit of its own), within the prompt's room; "auto"
+  // (any other) the same within half of it; each at most vision_max_tokens (> 0).  None depends on the GPU's memory:
+  // an encode takes no more patches than it holds then, and says so (encode_image).
+  static int image_token_budget_for(int max_ctx, int vision_max_tokens, int model_max_tokens,
+                                    const std::string& detail);
   int image_token_budget(const std::string& detail, size_t n_images) const;
   // Decode, preprocess, and encode one image into projected embeddings (cached by SHA-256 + detail + max_tokens).
   // An image takes no more patches than the encoder's buffers hold at the time (the backend's vision_room): where
@@ -571,7 +589,6 @@ class Engine {
   // Admits a prepared request on `s`: opens its request boundary under admission's lock.  No result means the caller
   // should retry admission.
   std::optional<int> open_request(Session& s, bool wait);
-  bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   const std::vector<int32_t>& eos() const { return eos_; }
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
   // the context's end.
@@ -714,6 +731,7 @@ class Engine {
   bool seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                 std::string* err);
   void refresh_cold_layer_caps();
+  void rebuild_dense_cpu_fits();
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // The prompt the load's rounds are timed on and its prefill warm-up runs on, its last 64
@@ -731,7 +749,6 @@ class Engine {
   const flyx_backend_api* api_ = nullptr;
   std::string backend_name_;
   flyx_device_info device_{};
-  bool roomy_ = false;
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
   mutable const flyx_bmodel* cached_prefill_launch_bm_ = nullptr;
@@ -746,6 +763,8 @@ class Engine {
     drafter_ = "none";
     cached_allow_host_compute_ = true;
     cached_force_host_compute_ = false;
+    cached_disable_dense_cpu_ = false;
+    cached_dense_cpu_fits_.clear();
     cached_explicit_pinned_mb_ = -1;
     cached_decode_round_width_ = 0;
     cached_widest_round_rows_ = 0;
@@ -756,6 +775,8 @@ class Engine {
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
   bool cached_allow_host_compute_ = true;
   bool cached_force_host_compute_ = false;
+  bool cached_disable_dense_cpu_ = false;
+  std::vector<plan::DenseCpuFit> cached_dense_cpu_fits_;
   int64_t cached_explicit_pinned_mb_ = -1;
   int cached_decode_round_width_ = 0;
   int cached_widest_round_rows_ = 0;
@@ -766,6 +787,7 @@ class Engine {
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
+  mutable TreeCalibration tree_calibration_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()
   bool costs_chosen_ = false;                       // ... learned
   mutable std::mutex generations_mu_;               // a generation's beginning and end, while_sole_generation
@@ -784,31 +806,8 @@ class Engine {
   std::unique_ptr<Grammar> grammar_;
   std::mutex grammar_mu_;
   mutable vision::VisionCache vision_cache_;
-  // Resolve once after model defaults, before backend open. Session capacities can change
-  // without reinterpreting CLI options or changing the indexer's precision.
-  struct ResolvedKvConfig {
-    int gpu = -1, copy_gpu = -1;
-    int64_t ram = -1;
-    int method = FLYX_KV_READ_ALL, method_arg = 0;
-    int strata_from = FLYX_STRATA_INHERIT;
-    std::optional<interfaces::KvIndexerSpec> indexer;
-
-    flyx_seq_layout layout(int ctx) const {
-      flyx_seq_layout sl{};
-      sl.max_ctx = ctx;
-      sl.device_positions = gpu >= 0 ? std::min(ctx, gpu) : INT32_MAX;
-      sl.method = method;
-      sl.method_arg = method_arg;
-      sl.strata_from = method == FLYX_KV_READ_ALL ? ctx : std::min(ctx, strata_from);
-      return sl;
-    }
-
-    std::optional<bool> force_indexed() const {
-      if (!indexer) return false;
-      if (method == FLYX_KV_STRATA || strata_from != FLYX_STRATA_INHERIT) return true;
-      return std::nullopt;
-    }
-  } kv_config_;
+  // Resolved once after model defaults, before backend open (kv_read_config.h).
+  exec::KvReadConfig kv_config_;
   ResourceLedger ledger_;
   plan::Budget budget_;                     // leases from ledger_
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
@@ -909,6 +908,11 @@ class Engine {
   // explicit expert placement selects the legacy weight loader. Other routes keep static sizing.
   bool unified_manifest_load_ = false;
   bool packed_experts_at_publish_ = false;
+  // This load's draft trees came on by default (Model::draft_trees_by_default), not asked for; and the decode layout it
+  // solved with them left a weight off the device (plan::keeps_draft_trees), so Engine::load opens it again with
+  // chains, before any weight is read.
+  bool trees_by_default_ = false;
+  bool trees_leave_weights_off_ = false;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (clear_model_placement).
   LoadKvGeometry load_kv_geometry_;

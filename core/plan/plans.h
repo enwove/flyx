@@ -65,15 +65,17 @@ inline const std::vector<int>& tree_widths() {
   return w;
 }
 
-// The drafts of a round whose drafter drafts them as a tree (EngineOptions::draft_trees): the drafter's chain and 2,
-// 4 or 8 branches (DFlash2: its chain of 7; ops/draft/ref.h).
+// The drafts of a round whose drafter drafts them as a tree (EngineOptions::draft_trees): best first by the drafter's
+// calibrated edge probabilities (ops/draft/ref.h best_first_tree; EAGLE-4: its chain of 7 and a beam beside it).
 inline const std::vector<int>& draft_tree_widths() {
   static const std::vector<int> w = {9, 11, FLYX_MAX_ROWS - 1};
   return w;
 }
 
 // Expected verify rows per decode round (drafts + 1) for backend cold-path pricing, matching build()'s width and
-// tree-only drafter pinning rules.  Returns 1 for plain decoding, fixed_width == 0, or models with no drafters.
-int expected_round_rows(const interfaces::Model& model, bool speculative, int fixed_width, bool adaptive);
+// tree-only drafter pinning rules (draft_trees with a pinned width: its tree's).  Returns 1 for plain decoding,
+// fixed_width == 0, or models with no drafters.
+int expected_round_rows(const interfaces::Model& model, bool speculative, int fixed_width, bool adaptive,
+                        bool draft_trees = false);
 
 }  // namespace flyx::plan

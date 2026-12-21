@@ -63,5 +63,9 @@ inline const ojson* function_of(const ojson& tool) {
 bool read_xml_call(const std::string& body, const std::vector<ojson>* tools, ToolCall* out);
 // JSON: arguments as an object, or as an object written as JSON text.
 bool read_json_call(const std::string& body, const std::vector<ojson>* tools, ToolCall* out);
+// Muse Glimmer's atem block: <atem:invoke name="NAME"><atem:parameter name="P">VALUE</atem:parameter>...</atem:invoke>,
+// the names with the XML escapes the template writes them with; a value exactly as written (strings keep their
+// whitespace), typed by the tool's JSON schema as in read_xml_call.
+bool read_atem_call(const std::string& body, const std::vector<ojson>* tools, ToolCall* out);
 
 }  // namespace flyx::models::formats

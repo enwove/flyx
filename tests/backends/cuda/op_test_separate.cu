@@ -497,7 +497,7 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
   float* gu = dev<float>(size_t(Mmax) * 2 * I);
   float* act = dev<float>(size_t(Mmax) * I);
   float* out = dev<float>(size_t(Rmax) * H);
-  const size_t scratch_bytes = paged_separate_gather_bytes(l, Mmax);
+  const size_t scratch_bytes = paged_separate_gather_bytes(l, Mmax, /*fuse=*/true);
   // A round's launches (Launch::round_rows), as moe_layer's: the 1..16-row kernels and sums.
   Launch RL = TL;
   RL.round_rows = true;
@@ -568,19 +568,28 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
     CK(cudaMemset(r.gathered, 0xee, scratch_bytes));  // nothing of an earlier round's copies may be read
     run_paged_separate_gather(l, r);
     const auto gathered = snapshot(R);
+    poison();
+    CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
+    run_paged_separate_gather(l, r, paged_separate_detail::NoopDownWait{}, /*fuse=*/true);
+    const auto gathered_fused = snapshot(R);
     const size_t out_at = size_t(R) * top_k * 2 * I;
     const bool same_direct = std::memcmp(plain.data(), direct.data(), plain.size() * sizeof(float)) == 0;
     const bool same_fused =
         std::memcmp(plain.data() + out_at, direct_fused.data() + out_at, size_t(R) * H * sizeof(float)) == 0;
     const bool same_gather = std::memcmp(direct.data(), gathered.data(), direct.size() * sizeof(float)) == 0;
+    const bool same_gather_fused =
+        std::memcmp(plain.data() + out_at, gathered_fused.data() + out_at, size_t(R) * H * sizeof(float)) == 0;
     std::printf("  %-4s %s %s: direct (tables) == plain, bit for bit\n", same_direct ? "ok" : "FAIL", label.c_str(),
                 what);
     std::printf("  %-4s %s %s: direct fused (gt_up) == plain, bit for bit\n", same_fused ? "ok" : "FAIL",
                 label.c_str(), what);
     std::printf("  %-4s %s %s: gathered == direct, bit for bit\n", same_gather ? "ok" : "FAIL", label.c_str(), what);
+    std::printf("  %-4s %s %s: gathered fused == plain, bit for bit\n", same_gather_fused ? "ok" : "FAIL",
+                label.c_str(), what);
     if (!same_direct) ++g_fail;
     if (!same_fused) ++g_fail;
     if (!same_gather) ++g_fail;
+    if (!same_gather_fused) ++g_fail;
   }
   // The same sequence again without clearing the scratch between rounds: each round's copies are its own.
   bool repeat_same = true;
@@ -1253,7 +1262,7 @@ void grouped_prefetch_case() {
   const ExpertGroupTable gt_gu{bases_d, gu_q_off, gu_s_off, 0, G, 0};
   const ExpertGroupTable gt_dn{bases_d, dn_q_off, dn_s_off, 0, G, 0};
   moe_prefetch_grouped(scores_d, E, top_k, H, I, gu, dn, gt_gu, gt_dn, res_d, 5, 4, 0);
-  moe_prefetch_grouped(scores_d, E, top_k, H, I, gu, dn, gt_gu, gt_dn, nullptr, -1, 0, 0);
+  moe_prefetch_grouped(scores_d, E, top_k, H, I, gu, dn, gt_gu, gt_dn, nullptr, 15, 0, 0);
   const bool ok = cudaDeviceSynchronize() == cudaSuccess;
   std::printf("  %-4s moe_prefetch_grouped mixed VRAM/host + resident mask\n", ok ? "ok" : "FAIL");
   if (!ok) ++g_fail;

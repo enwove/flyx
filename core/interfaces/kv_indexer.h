@@ -47,6 +47,10 @@ struct KvIndexerSpec {
   int keep_blocks = 0;
   // The model's own selection (see above): never switched off, no low-bit copy; it states a fixed budget.
   bool native = false;
+  // Below this active ctx the low-bit copy is never read, not even where exact overflows VRAM (min_quality_ctx yields
+  // there): --kv-method auto's switch, a position (INT32_MAX: none inside any context), so what fits in VRAM -- a
+  // drafter's bytes among it -- never decides which rows read the copy (Gate 4).  0: no such floor.
+  int min_read_ctx = 0;
 
   // A fixed budget's tokens (keep_blocks whole blocks); 0 for a ratio budget and for a fixed one that is not whole
   // (no block size or no block kept).  Two ints: their product fits.
@@ -197,7 +201,7 @@ struct KvIndexerSpec {
     return bits_per_elem == o.bits_per_elem && block_tokens == o.block_tokens && min_quality_ctx == o.min_quality_ctx &&
            select_denom == o.select_denom && select_least == o.select_least && select_most == o.select_most &&
            recent_tokens == o.recent_tokens && fixed_scan_overhead_ms == o.fixed_scan_overhead_ms &&
-           keep_blocks == o.keep_blocks && native == o.native;
+           keep_blocks == o.keep_blocks && native == o.native && min_read_ctx == o.min_read_ctx;
   }
 };
 

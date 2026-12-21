@@ -83,6 +83,12 @@ class VisionAdapter {
   // Output embedding width (matches LLM hidden_size).
   virtual int32_t out_hidden() const = 0;
   virtual AlphaBackground alpha_background() const { return {}; }
+  // The most visual tokens (embedding rows) and encoder patches preprocess gives one image at a budget of at most
+  // max_tokens(): what its budget of 0, the model's default (the most its image processor makes of an image), gives at
+  // most.  0: no limit of its own (an image is then bounded by the context alone).  Core asks no more tokens
+  // (Engine::image_token_budget_for) and lowers the encoder for that many patches (plan::build).
+  virtual int32_t max_tokens() const { return 0; }
+  virtual int32_t max_patches() const { return 0; }
   // Preprocess one decoded RGB image into encoder input patches and expanded LLM tokens.
   // max_tokens_budget: maximum visual tokens allowed for this image (0 = model default).
   virtual bool preprocess(const RgbImage& img, int max_tokens_budget,

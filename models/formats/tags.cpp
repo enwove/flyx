@@ -122,16 +122,8 @@ void TaggedParser::run(std::vector<OutputEvent>* ev, bool final) {
   }
 }
 
-std::vector<OutputEvent> TaggedParser::feed(std::string_view text) {
-  std::vector<OutputEvent> ev;
-  buf_.append(text);
-  run(&ev, false);
-  return ev;
-}
-
 std::vector<OutputEvent> TaggedParser::finish() {
-  std::vector<OutputEvent> ev;
-  run(&ev, true);
+  std::vector<OutputEvent> ev = BufferedParser::finish();
   nl_.clear();  // trailing newlines of the answer: templates trim them
   return ev;
 }

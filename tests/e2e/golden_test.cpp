@@ -41,6 +41,7 @@
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
+#include "tests/common/wide_rounds.h"
 
 using namespace flyx;
 using json = nlohmann::json;
@@ -53,6 +54,29 @@ std::string g_block;
 std::string block_label() { return g_block == "dspine" ? "DSpine" : g_block == "dflash" ? "DFlash" : "DFlash2"; }
 // EAGLE-4's trunk: the chain a tree of its drafts starts with (Model::block_drafts, kEagleTrunk)
 constexpr int kEagleTrunkDrafts = 7;
+
+// A directory of this process's own under the temp directory, emptied when made and removed with what it holds when
+// it goes. The program's ctest registrations (27) and other worktrees' suites run at once, so a fixed name would be
+// shared by all of them, each one's removal racing the others' writes. Declare it before anything that writes into
+// it (a SnapshotStore's disk tier), so it goes after them.
+class ScratchDir {
+ public:
+  explicit ScratchDir(const std::string& name)
+      : path_(std::filesystem::temp_directory_path() / (name + "-" + std::to_string(os::process_id()))) {
+    std::error_code ignored;
+    std::filesystem::remove_all(path_, ignored);  // left by an earlier process of this id that was killed
+  }
+  ~ScratchDir() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path_, ignored);
+  }
+  ScratchDir(const ScratchDir&) = delete;
+  ScratchDir& operator=(const ScratchDir&) = delete;
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
 
 // Session::init, checked.  A session the engine refuses (no room left for it, as on a GPU other programs hold, or
 // seq_new failed) has no sequence: a FAIL naming this file's line and why, and false.  generate refuses such a
@@ -248,10 +272,10 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
   // The disk tier: a store with memory for one snapshot sends the older of two to disk; a session
   // continuing it reads it back (sending the other there) and gets the tokens of one that prefilled it all.
   {
+    const ScratchDir dir("flyx-golden-disk");
     SnapshotStore small(SnapshotStore::kPieceBytes);
-    const auto dir = std::filesystem::temp_directory_path() / "flyx-golden-disk";
     std::string why;
-    check(small.set_disk(os::from_path(dir), uint64_t(1) << 30, &why), what + ": a disk tier (" + why + ")");
+    check(small.set_disk(os::from_path(dir.path()), uint64_t(1) << 30, &why), what + ": a disk tier (" + why + ")");
     auto other = prompt;
     other[0] = (other[0] + 5) % 300;
     Session sa(e), sb(e), back(e);
@@ -276,10 +300,11 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
   // ABI 31), and loaded from there the same way, the file kept.  No memory at all, and pieces of 4096 bytes: the
   // snapshot takes many calls each way.
   {
+    const ScratchDir dir("flyx-golden-direct");
     SnapshotStore none(0, 4096);
-    const auto dir = std::filesystem::temp_directory_path() / "flyx-golden-direct";
     std::string why;
-    check(none.set_disk(os::from_path(dir), uint64_t(1) << 30, &why), what + ": a disk tier alone (" + why + ")");
+    check(none.set_disk(os::from_path(dir.path()), uint64_t(1) << 30, &why),
+          what + ": a disk tier alone (" + why + ")");
     Session sa(e), back(e);
     init_checked(sa);
     init_checked(back);
@@ -328,12 +353,15 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
 
 // Rounds of several sequences: sequences, each at the end of its own prompt, run rounds together
 // (launch_batch) with the plans given, whose drafters and widths may differ; each gets, round after round, the ring
-// entries (tokens, drafts, how many accepted, position) the same rounds give it alone.
+// entries (tokens, drafts, how many accepted, position) the same rounds give it alone, and where every plan is plain
+// decoding its row of the head's logits too (the ABI's logits): the bits of its round alone, whichever sequence's
+// buffers the backend scored the round's rows into.
 // The second creation order exercises independent page bindings in a permuted batch.
 void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<size_t>& plan_of,
                   const std::string& what, int expected_drafts = -1, bool permuted = false) {
   const auto* api = e->api();
-  const size_t n = prompts.size();
+  const size_t n = prompts.size(), vocab = size_t(e->model().desc().vocab);
+  const bool plain = std::all_of(plan_of.begin(), plan_of.end(), [&](size_t p) { return e->widths()[p] == 0; });
   std::string err;
   std::vector<std::unique_ptr<Session>> alone, together;
   std::vector<flyx_plan*> plans;
@@ -416,9 +444,11 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
   std::string why;
   for (int r = 0; r < 6 && ok; ++r) {
     std::vector<flyx_round_result> a(n), b(n);
+    std::vector<std::vector<float>> la(plain ? n : 0, std::vector<float>(vocab)), lb(la);
     // Interleave independent rounds with batches so the most recent publication belongs to a different session.
     for (size_t i = 0; i < n; ++i)
-      ok = ok && launch_on(e, plans[i], *alone[i], &g, &why) && api->read(alone[i]->seq(), &a[i]) == 0;
+      ok = ok && launch_on(e, plans[i], *alone[i], &g, &why) && api->read(alone[i]->seq(), &a[i]) == 0 &&
+           (!plain || api->logits(alone[i]->seq(), 0, la[i].data()) == 0);
     ok = ok && launch_together(e, plans, members, gens, &why);
     for (size_t i = 0; i < n; ++i) ok = ok && api->read(seqs[i], &b[i]) == 0;
     if (!ok) {
@@ -431,11 +461,13 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
               x.stopped == y.stopped && x.n_drafts == y.n_drafts &&
               (expected_drafts < 0 || x.n_drafts == expected_drafts) &&
               std::equal(x.tokens, x.tokens + x.n_tokens, y.tokens) &&
-              std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts);
+              std::equal(x.drafts, x.drafts + x.n_drafts, y.drafts) &&
+              (!plain || (api->logits(seqs[i], 0, lb[i].data()) == 0 && la[i] == lb[i]));
     }
   }
   check(ok && total > 0 && same == total, what + ": each sequence gets what it gets alone (" + std::to_string(same) +
-                                              " of " + std::to_string(total) + " ring entries)");
+                                              " of " + std::to_string(total) + " ring entries" +
+                                              (plain ? " and rows of the logits" : "") + ")");
   if (permuted) {
     const auto remaining = pool_bytes(alone.back()->plan_session_id());
     alone.pop_back();
@@ -719,7 +751,11 @@ std::unique_ptr<Engine> make(const std::string& path, const std::string& backend
   o.kv_ram = kv_gpu >= 0 ? 1'000'000'000 : 0;
   o.kv_method = kv_method;
   o.lookup = lookup;  // off unless asked: the reference drafts are the drafter's own
+  // Trees unless asked for: the drafter's default (Model::draft_trees_by_default), but with a K/V method named
+  // other than exact the drafter's chains, as a tree reads every position (its exact K/V would leave the method
+  // untested, Engine::load).
   o.draft_trees = draft_trees;
+  o.draft_trees_given = draft_trees || kv_method != "exact";
   o.backend_options = backend_options;
   o.kv = kv_fp8 ? FLYX_KV_FP8 : FLYX_KV_16;
   o.max_ctx = max_ctx;
@@ -926,8 +962,8 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
     std::printf("  --   a tree round before strata's switch: the file reads every position\n");
     return;
   }
-  // Auto takes no switch only where strata's kernels do not take the model's attention (the tiny Llama's 8 query
-  // heads a KV head), where an explicit strata is refused; there auto reads every position exactly.
+  // Auto takes no switch only where strata's kernels do not take the model's attention (gpt-oss's sinks), where an
+  // explicit strata is refused; there auto reads every position exactly.
   flyx_seq_size size{};
   const bool no_switch =
       e->api()->seq_size(e->bmodel(), &e->kv_layout(), &size) == 0 && size.strata_from >= o.max_ctx;
@@ -935,18 +971,14 @@ void tree_round_before_strata(const std::string& model, const std::string& backe
   seven.method_arg = 7;
   check(e->api()->seq_size(e->bmodel(), &seven, &size) != 0, "auto with a copy of 7 bits: refused, switch or not");
   // What to expect apart from the backend's own say (strata_supported and the copy's sinks, which auto and an explicit
-  // strata both read): of the models this runs on, the tiny Llama's attention (MiniCPM5-1B's: 8 query heads a KV head
-  // of 128) has no strata kernels, and the tiny gpt-oss's has sinks, which the copy's kernels do not take.
+  // strata both read): of the models this runs on, the tiny gpt-oss has sinks, which the copy's kernels do not take
+  // (hd=128 G=8/16 gained strata kernels in attention_strata.cu).
   bool kernels = true;
   const flyx_model_desc& d = e->model().desc();
   for (int i = 0; i < d.n_blocks; ++i)
-    if (const flyx_block& b = d.blocks[i];
-        b.kind == FLYX_BLOCK_ATTN &&
-        ((b.attn.head_dim == 128 && b.attn.n_heads == 8 * b.attn.n_kv) || b.attn.sinks >= 0))
-      kernels = false;
+    if (const flyx_block& b = d.blocks[i]; b.kind == FLYX_BLOCK_ATTN && b.attn.sinks >= 0) kernels = false;
   check(no_switch != kernels, kernels ? "a model strata has kernels for: auto switches"
-                                     : "a model strata has no kernels for (the tiny Llama's heads, gpt-oss's sinks): "
-                                       "auto takes no switch");
+                                     : "a model strata has no kernels for (gpt-oss's sinks): auto takes no switch");
   EngineOptions strata = o;
   strata.kv_method = "strata";
   std::string why;
@@ -1033,15 +1065,41 @@ void adaptive_stopping(const std::string& model, const std::string& backend, con
   sampled.temperature = 0.8f;
   sampled.seed = 7;
   constexpr int kTokens = 48;
-  bool same = true;
+  bool same = true, verified = true;
+  int stopped = 0;  // drafter's rounds that verified a checkpoint of its adaptive plan
   for (const SamplingParams& sp : {SamplingParams{}, sampled}) {
     Session a(on.get()), b(off.get());
     if (!init_checked(a) || !init_checked(b)) return;
-    same = same && gen(a, prompt, kTokens, nullptr, sp).tokens == gen(b, prompt, kTokens, nullptr, sp).tokens;
+    std::vector<flyx_round_result> trace;
+    std::vector<int> which;
+    a.trace_rounds = &which;
+    const std::vector<int32_t> tokens = gen(a, prompt, kTokens, &trace, sp).tokens;
+    a.trace_rounds = nullptr;
+    same = same && tokens == gen(b, prompt, kTokens, nullptr, sp).tokens;
+    // The drafts a round's result says it verified (the ring's n_drafts; `flyx bench --prompts --json` records it a
+    // round): plain decoding's none, a drafter's round its chain's width or, stopped by the drafter's adaptive plan,
+    // one of its checkpoints; never fewer than the round accepted.
+    const auto& cps = on->adaptive_checkpoints();
+    for (size_t k = 1; k < trace.size() && k < which.size(); ++k) {
+      const flyx_round_result& r = trace[k];
+      bool ok = r.n_accepted <= r.n_drafts;
+      if (which[k] >= 0) {
+        const size_t i = size_t(which[k]);
+        const int d = on->round_drafters()[i];
+        const bool at_checkpoint = d >= 0 && on->adaptive_plan(d) && size_t(d) < cps.size() &&
+                                   std::find(cps[size_t(d)].begin(), cps[size_t(d)].end(), r.n_drafts) !=
+                                       cps[size_t(d)].end();
+        ok = ok && (d < 0 ? r.n_drafts == 0 : r.n_drafts == on->widths()[i] || at_checkpoint);
+        stopped += at_checkpoint;
+      }
+      verified = verified && ok;
+    }
   }
   check(same, "adaptive stopping on and off (" + std::string(planned ? "active, " : "inactive, ") +
                   std::to_string(planned) + " of " + std::to_string(on->model().drafters()) +
                   " drafters planned): the same tokens, greedy and sampled");
+  check(verified, "adaptive stopping: a round's result says the drafts it verified, a drafter's its chain's width "
+                  "or a checkpoint of its adaptive plan (" + std::to_string(stopped) + " rounds at a checkpoint)");
 }
 
 // The end of the context, the same on every backend (flyx_room): plain
@@ -1534,13 +1592,11 @@ void wide_block(const std::string& model, const std::string& backend,
 
 // Wide lookup rounds (the backend option wide=1: up to FLYX_MAX_WIDE_ROWS rows, every row a 16-row round's bits):
 // rounds of 31, 47 and 63 given drafts, plain decoding's own continuation so that every row is accepted, give its
-// tokens; so do drafts that go wrong part way, rejected there.  An NVFP4 model takes the 17..64-row GEMMs, a bf16 one
-// 16 rows at a time.
+// tokens; so do drafts that go wrong part way, rejected there (wide_lookup_walk).  An NVFP4 model takes the 17..64-row
+// GEMMs, a bf16 one 16 rows at a time.
 // `plain`: the engine whose plain decoding they are held to; `wide`: one with wide rows (wide=1) and lookup rounds.
 void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what) {
-  std::vector<size_t> ks;
-  for (size_t k = 0; k < wide->lookup_widths().size(); ++k)
-    if (wide->lookup_widths()[k] > FLYX_MAX_ROWS - 1) ks.push_back(k);
+  const std::vector<size_t> ks = wide_lookup_plans(*wide);
   check(ks.size() == plan::wide_given_widths().size(), what + ": lookup rounds of 31, 47 and 63 drafts lowered");
   if (ks.empty()) return;
   constexpr int kTokens = 320;
@@ -1550,41 +1606,16 @@ void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& pro
   Session s(wide);
   if (!init_checked(s)) return;
   gen(s, prompt, 1);  // the prompt and ref[0], the next round's anchor
-  size_t at = 1;      // ref[at]: the token after the anchor
-  bool same = true;
-  int rounds = 0, longest = 0, cut = 0;
-  for (int i = 0; same; ++i) {
-    const size_t k = ks[size_t(i) % ks.size()];
-    const int w = wide->lookup_widths()[k];
-    if (at + size_t(w) + 1 > ref.size()) break;
-    std::vector<int32_t> d(ref.begin() + std::ptrdiff_t(at), ref.begin() + std::ptrdiff_t(at) + w);
-    const bool wrong = i % 4 == 3;  // one draft wrong past the first 16 rows (after a whole round of each width)
-    if (wrong) {
-      const size_t j = size_t(FLYX_MAX_ROWS + (i * 7) % (w - FLYX_MAX_ROWS));
-      d[j] = d[j] == 1 ? 2 : 1;
-    }
-    flyx_gen_params g{};
-    g.top_p = 1.f;
-    g.drafts = d.data();
-    g.n_drafts = w;
-    g.drafts_at = static_cast<int32_t>(prompt.size() + at);
-    flyx_round_result r{};
-    if (wide->api()->launch(wide->lookup_plan(k), s.seq(), &g) != 0 || wide->api()->read(s.seq(), &r) != 0) {
-      check(false, what + ": launch and read");
-      return;
-    }
-    for (int t = 0; t < r.n_tokens && same; ++t)
-      same = at + size_t(t) < ref.size() && r.tokens[t] == ref[at + size_t(t)];
-    if (wrong) cut += r.n_accepted < w;
-    longest = std::max(longest, r.n_accepted);
-    at += size_t(r.n_tokens);
-    ++rounds;
+  const WideWalk walk = wide_lookup_walk(*wide, s, prompt, ref);
+  if (!walk.launched) {
+    check(false, what + ": launch and read");
+    return;
   }
-  check(same && rounds >= 4 && longest == FLYX_MAX_WIDE_ROWS - 1 && cut > 0,
-        what + ": " + std::to_string(rounds) + " rounds of 31 to 63 drafts give plain decoding's tokens" +
-            (same ? "" : " (NOT: they differ at " + std::to_string(at) + ")") + " (" +
-            std::to_string(at) + " of them; " + std::to_string(longest) + " accepted at most, " + std::to_string(cut) +
-            " cut at a wrong draft)");
+  check(walk.same && walk.rounds >= 4 && walk.longest == FLYX_MAX_WIDE_ROWS - 1 && walk.cut > 0,
+        what + ": " + std::to_string(walk.rounds) + " rounds of 31 to 63 drafts give plain decoding's tokens" +
+            (walk.same ? "" : " (NOT: they differ at " + std::to_string(walk.at) + ")") + " (" +
+            std::to_string(walk.at) + " of them; " + std::to_string(walk.longest) + " accepted at most, " +
+            std::to_string(walk.cut) + " cut at a wrong draft)");
 }
 
 void wide_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt) {
@@ -2391,16 +2422,23 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
                   ": short-tail windowed prefill with a split ending inside a window matches pinned bit-for-bit");
         // Budget contract (AGENTS.md): under finite WDDM auto budget even when a single session uses <25% of it
         // (picking 0 pageable layers at seq_size()), seq_size() must still bound full-spill VRAM and host memory.
-        auto auto_big = make(model, backend, false, "", fp8, base + ",pageable_kv=auto,pinned_host_mb=8192", false,
-                             512, kReferenceWidth, false, 0, method, 0, 48);
+        // Compared at paged's round width: wide=auto widens an NVFP4 stack's rounds to FLYX_MAX_WIDE_ROWS only where
+        // the device has 24 GB free as the engine opens (CUDA settle_rows), which other processes' memory decides
+        // (ctest -j 8 on a 32 GB card: paged opened wide, auto_big narrow, its quote a granule short of paged's).
+        const std::string paged_width = sz_pg.wide_rows > FLYX_MAX_ROWS ? ",wide=1" : ",wide=0";
+        auto auto_big = make(model, backend, false, "", fp8,
+                             base + ",pageable_kv=auto,pinned_host_mb=8192" + paged_width, false, 512,
+                             kReferenceWidth, false, 0, method, 0, 48);
         flyx_seq_size sz_auto{};
         const flyx_seq_layout la = auto_big->kv_layout();
         const bool ok_auto = auto_big->api()->seq_size(auto_big->bmodel(), &la, &sz_auto) == 0;
-        check(ok_auto && sz_auto.device >= sz_pg.device && sz_auto.host >= sz_pg.host,
+        check(ok_auto && sz_auto.wide_rows == sz_pg.wide_rows && sz_auto.device >= sz_pg.device &&
+                  sz_auto.host >= sz_pg.host,
               std::string("pageable_kv=auto (<25% budget), ") + method + (fp8 ? ", fp8" : ", binary16") +
                   ": seq_size bounds full-spill VRAM (" + std::to_string(sz_auto.device) + " >= " +
                   std::to_string(sz_pg.device) + ") and host (" + std::to_string(sz_auto.host) + " >= " +
-                  std::to_string(sz_pg.host) + ")");
+                  std::to_string(sz_pg.host) + ") at " + std::to_string(sz_pg.wide_rows) + "-row rounds (" +
+                  std::to_string(sz_auto.wide_rows) + ")");
       }
     // Rollback (edited prompt), checkpoint restore, and cross-mode snapshots (pinned <-> pageable).
     {
@@ -2543,20 +2581,26 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
     {
       auto ad_pin = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=off", false, 512, -1, false, 0,
                          "strata:2", 0, 64, 1);
-      auto ad_pg = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=on", false, 512, -1, false, 0,
-                        "strata:2", 0, 64, 1);
-      auto ad_auto0 = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=auto,pinned_host_mb=0", false, 512,
-                           -1, false, 0, "strata:2", 0, 64, 1);
       flyx_seq_size sz_ad_pin{}, sz_ad_pg{}, sz_ad_auto0{};
-      const flyx_seq_layout l_ad_pin = ad_pin->kv_layout(), l_ad_pg = ad_pg->kv_layout(),
-                            l_ad_auto0 = ad_auto0->kv_layout();
-      const bool ok_ad_sz = ad_pin->api()->seq_size(ad_pin->bmodel(), &l_ad_pin, &sz_ad_pin) == 0 &&
-                            ad_pg->api()->seq_size(ad_pg->bmodel(), &l_ad_pg, &sz_ad_pg) == 0 &&
+      const flyx_seq_layout l_ad_pin = ad_pin->kv_layout();
+      const bool ok_ad_pin = ad_pin->api()->seq_size(ad_pin->bmodel(), &l_ad_pin, &sz_ad_pin) == 0;
+      // The three at ad_pin's round width, which wide=auto takes from the device's free memory as each one opens (the
+      // full-spill bound above).
+      const std::string pin_width = sz_ad_pin.wide_rows > FLYX_MAX_ROWS ? ",wide=1" : ",wide=0";
+      auto ad_pg = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=on" + pin_width, false, 512, -1,
+                        false, 0, "strata:2", 0, 64, 1);
+      auto ad_auto0 = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=auto,pinned_host_mb=0" + pin_width,
+                           false, 512, -1, false, 0, "strata:2", 0, 64, 1);
+      const flyx_seq_layout l_ad_pg = ad_pg->kv_layout(), l_ad_auto0 = ad_auto0->kv_layout();
+      const bool ok_ad_sz = ok_ad_pin && ad_pg->api()->seq_size(ad_pg->bmodel(), &l_ad_pg, &sz_ad_pg) == 0 &&
                             ad_auto0->api()->seq_size(ad_auto0->bmodel(), &l_ad_auto0, &sz_ad_auto0) == 0;
-      check(ok_ad_sz && sz_ad_auto0.device >= sz_ad_pin.device && sz_ad_auto0.device >= sz_ad_pg.device,
+      check(ok_ad_sz && sz_ad_pg.wide_rows == sz_ad_pin.wide_rows && sz_ad_auto0.wide_rows == sz_ad_pin.wide_rows &&
+                sz_ad_auto0.device >= sz_ad_pin.device && sz_ad_auto0.device >= sz_ad_pg.device,
             "pageable_kv=auto adaptive MTP: seq_size bounds both pinned adaptive (" +
                 std::to_string(sz_ad_pin.device) + ") and paged flat (" + std::to_string(sz_ad_pg.device) +
-                ") <= " + std::to_string(sz_ad_auto0.device));
+                ") <= " + std::to_string(sz_ad_auto0.device) + " at " + std::to_string(sz_ad_pin.wide_rows) +
+                "-row rounds (" + std::to_string(sz_ad_pg.wide_rows) + ", " + std::to_string(sz_ad_auto0.wide_rows) +
+                ")");
       Session sp(ad_pin.get()), sg(ad_pg.get());
       check(sp.init(&err) && sg.init(&err), "pageable_kv=on adaptive: init sessions");
       const auto tp = gen(sp, prompt, N).tokens, tg = gen(sg, prompt, N).tokens;
@@ -2637,10 +2681,11 @@ void rows_on_tensor_cores(const std::string& model, const std::string& backend, 
 
 // A model without a drafter: plain decoding against the reference, and the
 // session paths that do not need drafts.
-// The drafter's own trees (FLYX_DRAFT_TREE: DFlash2's candidates, best first, ops/draft/ref.h): its trees of every
-// size taking turns with its chain give the reference's tokens; chosen every round with the chains, too; sampled,
-// plain decoding's for one seed; with oracle drafts (a chain of them in a tree round) the long accepted runs; and a
-// session continued from inside its last rounds.
+// The drafter's own trees (FLYX_DRAFT_TREE: DFlash2's candidates, best first by calibrated edge value,
+// ops/draft/ref.h): its trees of every size taking turns with its chain give the reference's tokens, their rows chain
+// first and each draft's edge probability reported, the rounds teaching the drafter's calibration; chosen every round
+// with the chains, too; sampled, plain decoding's for one seed; with oracle drafts (a chain of them in a tree round)
+// the long accepted runs; and a session continued from inside its last rounds.
 void drafted_trees(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt,
                    const std::vector<int32_t>& want, const std::vector<int32_t>& oracle) {
   const int N = static_cast<int>(want.size());
@@ -2652,10 +2697,37 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   // EAGLE-4's trees are of 15 drafts (its chain of 7 and branches; narrower ones its chains price better)
   check(turns.size() == (g_block == "eagle4" ? 1 : plan::draft_tree_widths().size()),
         who + " drafts trees of every size it has");
+  // Each tree's trunk bound (Engine::round_trunks: the most drafts SpecController learns the chain from): EAGLE-4's
+  // chain of 7 (its kernel drafts it first), DFlash2's whole tree, whose trunk is its leading chain rows
+  // (tree_chain_rows), as long as best first makes it (the tiny DFlash2's block of 16 rows reaches past every tree).
+  bool trunk_bounds = true;
+  for (size_t i : turns)
+    trunk_bounds = trunk_bounds && trees->round_trunks()[i] == (g_block == "eagle4"
+                                                                    ? std::min(trees->widths()[i], kEagleTrunkDrafts)
+                                                                    : trees->widths()[i]);
+  check(trunk_bounds, "  " + who + "'s trees: " +
+                    (g_block == "eagle4" ? "a trunk of its chain's first 7 drafts" : "a trunk up to the whole tree"));
+  const int tree_drafter = turns.empty() ? 0 : trees->round_drafters()[turns[0]];
   for (size_t i = 0; i < trees->widths().size(); ++i)  // and its chains
     if (!trees->round_trees()[i] && trees->widths()[i] > 0) turns.push_back(i);
   std::string err;
   int tree_rounds = 0;
+  // DFlash2's calibrated trees: rows chain first (the anchor's first-taken child, its first-taken child, ... to a
+  // draft with none in the tree, then the rest), each draft's edge probability q in [0, 1] (0: a duplicate or an
+  // oracle draft) and no margin. EAGLE-4's trees keep their own layout and report no confidence.
+  int chain_first = 0, rated = 0, rounds_seen = 0;
+  auto check_rows = [&](const flyx_round_result& t, size_t plan) {
+    if (g_block == "eagle4" || t.n_drafts <= 0) return;
+    ++rounds_seen;
+    const int n = std::min(t.n_drafts, FLYX_MAX_ROWS - 1);
+    const int chain = tree_chain_rows(t.parents, n, trees->round_trunks()[plan]);
+    bool ok = chain >= 1;
+    for (int j = chain; j < n; ++j) ok = ok && t.parents[j] >= -1 && t.parents[j] < j && t.parents[j] != chain - 1;
+    chain_first += ok;
+    bool probs = true;
+    for (int j = 0; j < n; ++j) probs = probs && t.draft_prob[j] >= 0.f && t.draft_prob[j] <= 1.f && t.draft_margin[j] == 0.f;
+    rated += probs;
+  };
   auto turn_rounds = [&](const std::vector<int32_t>* with_oracle, int* tree_accepted) {
     Session s(trees.get());
     init_checked(s);
@@ -2664,8 +2736,12 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
     std::vector<flyx_round_result> trace;
     const auto out = gen(s, prompt, N, &trace).tokens;
     *tree_accepted = tree_rounds = 0;
-    for (size_t r = 1; r < trace.size(); ++r)
-      if (trees->round_trees()[turns[(r - 1) % turns.size()]]) *tree_accepted += trace[r].n_accepted, ++tree_rounds;
+    for (size_t r = 1; r < trace.size(); ++r) {
+      const size_t plan = turns[(r - 1) % turns.size()];
+      if (!trees->round_trees()[plan]) continue;
+      *tree_accepted += trace[r].n_accepted, ++tree_rounds;
+      check_rows(trace[r], plan);
+    }
     if (with_oracle) trees->api()->set_oracle(s.seq(), nullptr, 0);
     return out;
   };
@@ -2673,6 +2749,17 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   const bool same = turn_rounds(nullptr, &accepted) == want;
   check(same, who + " trees taking turns with its chains: the reference's tokens (" +
                   std::to_string(accepted) + " drafts accepted in tree rounds)");
+  if (g_block != "eagle4") {
+    check(rounds_seen > 0 && chain_first == rounds_seen && rated == rounds_seen,
+          "  its rows chain first, each draft's edge probability in [0, 1] and no margin (" +
+              std::to_string(chain_first) + " and " + std::to_string(rated) + " of " + std::to_string(rounds_seen) +
+              " tree rounds)");
+    // greedy rounds teach the greedy calibration (Engine::tree_calibration), sampled ones (below) the sampled
+    check(trees->tree_calibration()->samples(tree_drafter, false) > 0 &&
+              trees->tree_calibration()->samples(tree_drafter, true) == 0,
+          "  the greedy rounds teach its calibration (" +
+              std::to_string(trees->tree_calibration()->samples(tree_drafter, false)) + " drafts)");
+  }
   const bool same_oracle = turn_rounds(&oracle, &oracle_accepted) == want;
   // EAGLE-4's trees of 15 are 10 steps deep: the oracle's path whole (but in the last round, which the token limit
   // cuts)
@@ -2711,6 +2798,13 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   const auto a = sampled(plain.get(), false);
   check(static_cast<int>(a.size()) == N && sampled(trees.get(), true) == a,
         "  sampled (T=0.8): trees taking turns == plain for one seed");
+  if (g_block != "eagle4") {
+    // ... and a calibration learned from the sampled rounds' coupled scores steers the next sampled reply's trees,
+    // whose tokens stay plain decoding's
+    check(trees->tree_calibration()->samples(tree_drafter, true) > 0 && sampled(trees.get(), true) == a,
+          "  sampled again with the calibration learned: plain decoding's tokens (" +
+              std::to_string(trees->tree_calibration()->samples(tree_drafter, true)) + " sampled drafts taught it)");
+  }
   if (g_block != "eagle4" || backend != "cuda") return;
   // EAGLE-4's trunk is its chain, sampling and with penalties too (each trunk node's child the chain's draft there:
   // mtp_choose's choice from the same candidates, counts and noise): from each of 8 prompts, the first round of a
@@ -2737,6 +2831,78 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   }
   check(prompts == 8 && trunks == prompts, "  sampled with penalties: a tree's first 7 drafts are its chain's (" +
                                              std::to_string(trunks) + " of " + std::to_string(prompts) + " prompts)");
+}
+
+// DFlash2's trees by default (Model::draft_trees_by_default): with the width chosen every round, its trees beside its
+// chains on an attention-only target (a gated delta net's target drafts chains unless trees are asked for), the
+// reference's tokens and plain decoding's for one seed; a pinned width (--width N) its chain of N, unless trees are
+// asked for (--draft-trees): then a tree of N drafts in its place (plans.h build), the same tokens. A width of one
+// draft has no tree.
+void dflash2_trees_by_default(const std::string& model, const std::string& backend,
+                              const std::vector<int32_t>& prompt, const std::vector<int32_t>& want) {
+  const int N = static_cast<int>(want.size());
+  std::string err;
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.max_new_tokens = N;
+  rq.ignore_eos = true;
+  rq.sampling = SamplingParams{0.8f, 1.f, 0, 23};
+  auto sampled = [&](Engine* e) {
+    Session s(e);
+    init_checked(s);
+    std::vector<int32_t> toks;
+    GenerateResult res;
+    generate(s, rq, [&](std::string_view, const int32_t* t, int nt) {
+      toks.insert(toks.end(), t, t + nt);
+      return true;
+    }, &res, &err);
+    return toks;
+  };
+  auto greedy = [&](Engine* e) {
+    Session s(e);
+    init_checked(s);
+    return gen(s, prompt, N).tokens;
+  };
+  auto has_trees = [](const Engine& e) {
+    return std::find(e.round_trees().begin(), e.round_trees().end(), true) != e.round_trees().end();
+  };
+  auto plain = make(model, backend, false);
+  const auto plain_sampled = sampled(plain.get());
+  // the tiny Llama and Qwen3 targets attend alone; the tiny Qwen3.5's gated delta net layers keep chains by default
+  const flyx_model_desc& desc = plain->model().desc();
+  bool by_default = true;
+  for (int i = 0; i < desc.n_blocks; ++i) by_default = by_default && desc.blocks[i].kind != FLYX_BLOCK_GDN;
+  {
+    auto chosen = make(model, backend, true, g_block, false, "", false, 512, -1);
+    check(chosen->model().draft_trees_by_default() == by_default && chosen->options().draft_trees == by_default &&
+              has_trees(*chosen) == by_default,
+          std::string("DFlash2, width chosen every round: ") +
+              (by_default ? "trees beside its chains by default (attention-only target)"
+                          : "chains alone by default (a gated delta net's target)"));
+    check(greedy(chosen.get()) == want && sampled(chosen.get()) == plain_sampled,
+          "  its chosen rounds: the reference's tokens, plain decoding's sampled (T=0.8) for one seed");
+  }
+  constexpr int kWidth = 11;
+  {
+    auto chain = make(model, backend, true, g_block, false, "", false, 512, kWidth);
+    check(!chain->options().draft_trees && !has_trees(*chain),
+          "DFlash2 --width " + std::to_string(kWidth) + ": its chain of " + std::to_string(kWidth) + ", no trees");
+  }
+  {
+    auto tree = make(model, backend, true, g_block, false, "", false, 512, kWidth, true);
+    bool only_tree = has_trees(*tree);
+    for (size_t i = 0; i < tree->widths().size(); ++i)
+      if (tree->widths()[i] > 0) only_tree = only_tree && tree->round_trees()[i] && tree->widths()[i] == kWidth;
+    check(only_tree, "DFlash2 --width " + std::to_string(kWidth) + " --draft-trees: a tree of " +
+                         std::to_string(kWidth) + " drafts in its chain's place");
+    check(greedy(tree.get()) == want && sampled(tree.get()) == plain_sampled,
+          "  its tree rounds: the reference's tokens, plain decoding's sampled (T=0.8) for one seed");
+  }
+  {
+    auto one = make(model, backend, true, g_block, false, "", false, 512, 1, true);
+    check(!has_trees(*one) && greedy(one.get()) == want,
+          "DFlash2 --width 1 --draft-trees: a chain of one draft (no tree of one), the reference's tokens");
+  }
 }
 
 // Repeated-prompt end-checkpoint first-token replay: live state, rollback window, local checkpoint restore,
@@ -2908,14 +3074,11 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
                 std::to_string(from_ram.usage.reused_tokens) + "/" + std::to_string(n) + ", " +
                 first_difference(from_ram.tokens, want_b.tokens) + ")");
 
-      const auto disk_dir =
-          std::filesystem::temp_directory_path() / ("flyx-replay-disk-" + std::to_string(os::process_id()));
-      std::error_code ec;
-      std::filesystem::remove_all(disk_dir, ec);
       {
+        const ScratchDir disk_dir("flyx-replay-disk");
         SnapshotStore disk_store(0, 65536);
         std::string derr;
-        check(disk_store.set_disk(os::from_path(disk_dir), uint64_t(128) << 20, &derr),
+        check(disk_store.set_disk(os::from_path(disk_dir.path()), uint64_t(128) << 20, &derr),
               "prompt-end replay: set_disk: " + derr);
         const int saved_disk = s.save_to(disk_store, &why);
         disk_store.settle();
@@ -2930,7 +3093,6 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
                   std::to_string(from_disk.usage.reused_tokens) + "/" + std::to_string(n) + ", " +
                   first_difference(from_disk.tokens, want_a.tokens) + ")");
       }
-      std::filesystem::remove_all(disk_dir, ec);
     }
 
     // Edited prompt fallbacks past rollback window: extended reuses full prompt-end checkpoint `n`, while
@@ -3133,6 +3295,26 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     }
     batch_rounds(sdec.get(), {prompt, g["cases"][1]["prompt"].get<std::vector<int32_t>>()}, {0, 0},
                  "streamed decode: rounds of two sessions one after the other");
+    // The dense MLPs on the CPU (dense_cpu=1, where the CPU runs them) and each such layer's rest through the decode
+    // dense ring: the CPU Q4_K MLP gives the GPU's bits, so the tokens are plain decoding's.
+    EngineOptions cpu_options = plain->options();
+    cpu_options.backend_options += std::string(cpu_options.backend_options.empty() ? "" : ",") + "dense_cpu=1";
+    auto cdec = streamed_decode(model, cpu_options);
+    {
+      Session s(cdec.get());
+      init_checked(s);
+      check(gen(s, prompt, 12).tokens == expected,
+            "dense MLPs on the CPU, their layers' rests through the decode dense ring: greedy tokens");
+      SamplingParams samp;
+      samp.temperature = 0.8f;
+      samp.top_p = 0.95f;
+      samp.seed = 42;
+      Session sp_plain(plain.get()), sp_cpu(cdec.get());
+      init_checked(sp_plain);
+      init_checked(sp_cpu);
+      check(gen(sp_cpu, prompt, 12, nullptr, samp).tokens == gen(sp_plain, prompt, 12, nullptr, samp).tokens,
+            "dense MLPs on the CPU: seeded sampling matches non-streamed decode");
+    }
   }
   prefill_only_checks(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   repeated_prompt_replay(plain.get(), nullptr, g["cases"][0]["prompt"].get<std::vector<int32_t>>());
@@ -3169,28 +3351,61 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   }
   int k = 0;
   std::string err;
-  {  // The K/V cache the caller does not choose: binary16 on a Llama (FP8 moves its next tokens visibly), on a gpt-oss
-     // (models/gpt_oss: until a real model's measures say FP8 costs nothing) and where the device has room for it
-     // (Engine::roomy: 32 GB left after the weights), else FP8
+  {  // The K/V cache the caller does not choose: FP8 on every architecture whose kernels support FP8 K/V
+     // (Model::kv_fp8_by_default), regardless of free GPU memory.
     EngineOptions o;
     o.backend = backend;
     o.max_ctx = 512;
     o.speculative = false;
     Engine e;
     check(e.load(model, o, &err), "default K/V cache: load: " + err);
-    const std::string arch = e.model_file().arch();
-    const bool llama = arch == "llama", oss = arch == "gpt-oss", roomy = e.roomy();
-    check(e.options().kv == (llama || oss || roomy ? FLYX_KV_16 : FLYX_KV_FP8),
-          std::string("default K/V cache: ") +
-              (llama   ? "binary16 on a Llama"
-               : oss   ? "binary16 on a gpt-oss"
-               : roomy ? "binary16 with room"
-                       : "FP8 on a Qwen3"));
+    check(e.model().kv_fp8_by_default() && e.options().kv == FLYX_KV_FP8,
+          "default K/V cache: FP8 on " + e.model_file().arch());
   }
   // A file held to its own plain decoding is held to it after a prompt's pass of more than 16 rows too, but where its
-  // golden file says its passes round apart from its rounds ("own_through_passes": false: the tiny gpt-oss, whose
-  // 8-bit inputs on the pass kernels give other bits than a round's, numerics.md), so that a near tie parts them.
-  const bool own_through_passes = g.value("own_through_passes", true);
+  // passes round apart from its rounds, so that a near tie parts them: where its golden file says so
+  // ("own_through_passes": false: the tiny gpt-oss, whose 8-bit inputs on the pass kernels give other bits than a
+  // round's, numerics.md), or where the model the engine opened gives a weight one rounding of its inputs in passes of
+  // more than 16 rows and another in rounds (FLYX_ACT_NVFP4_BF16: on sm_120a, with --activations unset, every NVFP4
+  // matrix whose K is a multiple of 128, the tiny Llama's NVFP4 copy whatever its file declares; FLYX_ACT_MXFP8_Q8).
+  const flyx_model_desc& opened = plain->model().desc();
+  bool inputs_round_apart = false;
+  for (int i = 0; i < opened.n_weights; ++i)
+    inputs_round_apart = inputs_round_apart || opened.weights[i].activations == FLYX_ACT_NVFP4_BF16 ||
+                         opened.weights[i].activations == FLYX_ACT_MXFP8_Q8;
+  const bool own_through_passes = g.value("own_through_passes", true) && !inputs_round_apart;
+  // There the same pass is held with bf16 inputs (--activations bf16) to that engine's own plain decoding, so the pass
+  // kernels and the prefill MLP's epilogue stay held on every GPU.
+  const auto bf16_inputs = [&](int prefill_chunk) {
+    EngineOptions o = plain->options();
+    o.activations = "bf16";
+    o.prefill_chunk = prefill_chunk;
+    auto e = std::make_unique<Engine>();
+    std::string why;
+    if (!e->load(model, o, &why)) {
+      std::printf("load failed (--activations bf16): %s\n", why.c_str());
+      std::exit(1);
+    }
+    return e;
+  };
+  std::unique_ptr<Engine> plain_bf16, passes64_bf16;
+  if (inputs_round_apart && g.value("own_through_passes", true)) {
+    plain_bf16 = bf16_inputs(plain->options().prefill_chunk);
+    passes64_bf16 = bf16_inputs(64);
+  }
+  // The prompt and its first N - 8 tokens in one pass of more than 16 rows, then its last 8 tokens.
+  const auto through_pass = [](Engine* passes, const std::vector<int32_t>& prompt, const std::vector<int32_t>& want,
+                               const std::string& what) {
+    const int N = static_cast<int>(want.size()), at = N - 8;
+    auto p5 = prompt;
+    p5.insert(p5.end(), want.begin(), want.begin() + at);
+    Session s64(passes);
+    init_checked(s64);
+    const auto got = gen(s64, p5, N - at).tokens;
+    check(got == std::vector<int32_t>(want.begin() + at, want.end()),
+          "a prompt of " + std::to_string(p5.size()) + " tokens in one pass" + what + " (" +
+              first_difference(got, std::vector<int32_t>(want.begin() + at, want.end())) + ")");
+  };
   for (const auto& c : g["cases"]) {
     auto prompt = c["prompt"].get<std::vector<int32_t>>();
     Session sp(plain.get());
@@ -3238,17 +3453,16 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     init_checked(fresh);
     check(o.tokens == gen(fresh, p4, 16).tokens, "edited prompt: reused session == fresh session");
     if (own && !own_through_passes) {
-      std::printf("  --   a prompt in one pass of more than 16 rows: its own tokens not held (passes round apart)\n");
-    } else {  // the prompt and the reference's first 40 tokens in one pass of more than 16 rows, then its last 8 tokens
-      const int at = N - 8;
-      auto p5 = prompt;
-      p5.insert(p5.end(), want.begin(), want.begin() + at);
-      Session s64(passes64.get());
-      init_checked(s64);
-      const auto got = gen(s64, p5, N - at).tokens;
-      check(got == std::vector<int32_t>(want.begin() + at, want.end()),
-            "a prompt of " + std::to_string(p5.size()) + " tokens in one pass: the reference's tokens after it (" +
-                first_difference(got, std::vector<int32_t>(want.begin() + at, want.end())) + ")");
+      std::printf("  --   a prompt in one pass of more than 16 rows: its own tokens not held (passes round apart%s)\n",
+                  inputs_round_apart ? ": its inputs" : "");
+      if (passes64_bf16) {
+        Session sb(plain_bf16.get());
+        init_checked(sb);
+        through_pass(passes64_bf16.get(), prompt, gen(sb, prompt, N).tokens,
+                     ", bf16 inputs: its own tokens with bf16 inputs after it");
+      }
+    } else {
+      through_pass(passes64.get(), prompt, want, ": the reference's tokens after it");
     }
     if (k == 1) {  // rounds of several sequences (launch_batch: the server's, two requests or more), plain decoding
       size_t round = plain->widths().size();
@@ -3618,23 +3832,15 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
   for (size_t i = 0; i < a->widths().size(); ++i)
     if (a->widths()[i] > 0 && a->round_drafters()[i] >= 0 && !a->round_trees()[i])
       rounds.emplace_back(a->widths()[i], a->round_drafters()[i]);
-  for (const auto& [w, d] : rounds)
-    for (Lowered* on : {&on_a, &on_b}) {
-      auto program = on->e->model().round_program(w, d, false);
-      const flyx_program rp{FLYX_PHASE_ROUND, w, w + 1, static_cast<int32_t>(program.size()), program.data()};
-      flyx_plan* p = nullptr;
-      if (on->e->api()->lower(on->e->bmodel(), &rp, &p) == 0) on->plans.push_back(p);
-    }
   const auto* api = b->api();
   const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
-  // The session that runs them is a Session of b (its admission, its lease, the paged K/V slots' owner count), its
-  // rounds launched under its own decode home (launch_on), as every round past generate() in this file: a bare
-  // sequence of seq_new_in is no session the engine admitted, and its rounds ran under whichever plan was published
-  // last.  Freed before the two seq_size below, as the bare sequence was.
+  // Open s before lowering on_a.plans / on_b.plans: s.init() quotes seq_size and prewarms the load's own round graphs
+  // (prewarm_round_graphs). Lowering the extra plans afterward ensures seq_size does not pre-count on_b.plans on the
+  // counting sequence before s runs them, and prewarm_round_graphs never races between the load's plans and on_b.plans
+  // in the unordered_map iteration order. Freed before the two seq_size below, as the bare sequence was.
   std::string why;
-  flyx_graph_stats st{};
-  bool ran = on_a.plans.size() == rounds.size() && on_b.plans.size() == rounds.size();
-  if (!ran) why = "a plan not lowered";
+  flyx_graph_stats st_before{}, st{};
+  bool ran = true;
   {
     plan::SessionPlan bill;
     bill.layout = layout;
@@ -3645,6 +3851,21 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
     }
     Session s(b.get());
     if (ran && !s.init(bill, &why)) ran = false;
+    if (ran && api->graph_stats(s.seq(), &st_before) != 0) {
+      ran = false;
+      why = std::string("graph_stats(before): ") + api->last_error();
+    }
+    for (const auto& [w, d] : rounds)
+      for (Lowered* on : {&on_a, &on_b}) {
+        auto program = on->e->model().round_program(w, d, false);
+        const flyx_program rp{FLYX_PHASE_ROUND, w, w + 1, static_cast<int32_t>(program.size()), program.data()};
+        flyx_plan* p = nullptr;
+        if (on->e->api()->lower(on->e->bmodel(), &rp, &p) == 0) on->plans.push_back(p);
+      }
+    if (ran && (on_a.plans.size() != rounds.size() || on_b.plans.size() != rounds.size())) {
+      ran = false;
+      why = "a plan not lowered";
+    }
     flyx_gen_params g{};
     g.limit = 0;
     flyx_round_result r{};
@@ -3663,12 +3884,13 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
       why = std::string("graph_stats: ") + api->last_error();
     }
   }
+  const uint64_t new_captured = st.captured - st_before.captured;
   flyx_seq_size counted{}, run{};
   const bool sized = a->api()->seq_size(a->bmodel(), &layout, &counted) == 0 &&
                      api->seq_size(b->bmodel(), &layout, &run) == 0;
-  check(ran && st.captured == rounds.size() && sized && counted.device == run.device,
+  check(ran && new_captured == rounds.size() && sized && counted.device == run.device,
         "round graphs counted on the counting sequence as on a session that runs them (" +
-            std::to_string(rounds.size()) + " plans lowered past the load's, " + std::to_string(st.captured) +
+            std::to_string(rounds.size()) + " plans lowered past the load's, " + std::to_string(new_captured) +
             " graphs captured on the session" + (ran ? std::string() : ", not run: " + why) + "): " +
             std::to_string(counted.device) + " and " + std::to_string(run.device) + " bytes a session of 64 tokens");
 }
@@ -4123,6 +4345,7 @@ int main(int argc, char** argv) {
       // DFlash (one candidate a row) and DSpine draft chains only; EAGLE-4 trees on CUDA (cpu_ref drafts its chains)
       if (g_block == "dflash2" || (g_block == "eagle4" && backend == "cuda"))
         drafted_trees(model, backend, prompt, want, oracle);
+      if (g_block == "dflash2") dflash2_trees_by_default(model, backend, prompt, want);
     }
 
     // MTP drafter: same tokens; drafts equal to the reference's; state kept
@@ -4522,8 +4745,12 @@ int main(int argc, char** argv) {
         asked.insert(asked.end(), {5, 6, 7});  // the generation prompt
         run(sk, asked, {qn}, keep ? qn : -1, nullptr);
         std::vector<int32_t> loop = asked;
+        // Each tool turn must advance past at least one prefill_align() boundary before loop.size() - 4 so that aligned
+        // backends (e.g. GDN chunk alignment = 32) actually place a distinct message-boundary checkpoint on every turn
+        // rather than only prompt-end checkpoints (which value-aware eviction rightly ranks below the question's cut).
+        const int turn_step = std::max(9, plain->prefill_align() + 4);
         for (int t = 0; t < 6; ++t) {  // tool turns, two checkpoints each
-          for (int j = 0; j < 9; ++j) loop.push_back(10 + (t * 9 + j) * 7 % 250);
+          for (int j = 0; j < turn_step; ++j) loop.push_back(10 + (t * turn_step + j) * 7 % 250);
           run(sk, loop, {static_cast<int>(loop.size()) - 4, static_cast<int>(loop.size())}, -1, nullptr);
         }
         std::vector<int32_t> next = q;  // the next question: different right after the first
@@ -4762,6 +4989,7 @@ int main(int argc, char** argv) {
       EngineOptions hp_opt;
       hp_opt.backend = backend;
       hp_opt.backend_options = plain->options().backend_options;
+      hp_opt.kv = plain->options().kv;
       hp_opt.speculative = false;
       hp_opt.drafter = "none";
       hp_opt.max_ctx = 512;

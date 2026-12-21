@@ -315,6 +315,26 @@ void test_explicit_and_backend_caps() {
   }
 }
 
+// A sliding-window model's planned passes as wide as its window or wider: seq_limits' max_rows on a CUDA session is
+// no longer the ring's room past the window (256 rows at the default rows_cap) where the plan's pass ring takes the
+// cache, only the backend's launch rows, so a 2048-window model's 2048-row passes and a 4096-window model's 4096-row
+// ones run as planned; the old bound narrowed both to the base pass.
+void test_window_model_widths() {
+  constexpr int kLaunchRows = 65535;  // the CUDA backend's prefill_launch_rows ceiling
+  constexpr int kRingRoom = 256;      // a window ring's room past its window at rows_cap 256 (window_ring_slots)
+  for (const int window : {2048, 4096}) {
+    Counted lim;
+    PrefillPassSplit s;
+    lim.limits = PrefillPassLimits{kLaunchRows, kRingRoom};
+    CHECK(make_ok(inputs(0, 3 * window + 100, 1, 256), shape(3 * window + 100, window), &s, lim.reader()));
+    CHECK(s.width() == window && lim.reads == 1);
+    CHECK((rows_of(all(s)) == std::vector<int>{window, window, window, 100}));
+    lim.limits = PrefillPassLimits{kRingRoom, kRingRoom};
+    CHECK(make_ok(inputs(0, 3 * window + 100, 1, 256), shape(3 * window + 100, window), &s, lim.reader()));
+    CHECK(s.width() == 256);
+  }
+}
+
 // The cover is refused before anything binds.
 void test_refusals() {
   PrefillPassSplit s;
@@ -560,6 +580,7 @@ int main() {
   test_crossed_cut();
   test_short_tail();
   test_explicit_and_backend_caps();
+  test_window_model_widths();
   test_refusals();
   test_schedule_epoch();
   test_projection_keeps_source_walk();

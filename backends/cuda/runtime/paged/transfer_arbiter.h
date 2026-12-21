@@ -145,7 +145,6 @@ class TransferArbiter {
     if (offer < 0 || size_t(offer) >= offers_.size()) throw std::out_of_range("transfer arbiter: no such offer");
     offers_[size_t(offer)] = 1;
   }
-  bool offer_registered(int offer) const { return offers_.at(size_t(offer)) != 0; }
 
   bool issued(uint32_t op) const { return state_[op] >= kIssued; }
   bool completed(uint32_t op) const {

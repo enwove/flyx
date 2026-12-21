@@ -96,8 +96,7 @@ inline void check_group_projection(const PagedExpertProjection& p, const char* w
 // its description alone: paged_group_geometry's strides and offsets (layer.group), and templates whose fields are
 // expert_mat's (expert_mat_at) on no address, their planes in *_planes (PagedGroupLayout::described).  The groups'
 // biases are the layer's (MoeBlock's act.bias and down_b, beside its experts, not in their objects); a separate gate
-// and up with biases is refused by the geometry, as describe_paged_group refuses it.  gather_r1 / gather_multi stay
-// false: they are a priced runtime choice of the opened layer (MappedExpertPair::gather_for), not its layout.
+// and up with biases is refused by the geometry, as describe_paged_group refuses it.
 // Refused, as WeightLoader::expert_into refuses to pack them: bf16 rows, E8M0 exponent planes, a group of no experts
 // or of more than the layer has.
 inline PagedGroupLayout paged_group_layout(const PagedExpertLayer& layer, int group_experts) {

@@ -53,7 +53,6 @@ struct UnfoldedVisit {
   int visit = 0;
   int physical_layer = 0;
   int pass = 0;
-  bool is_loop_body = false;
   bool is_loop_prelude = false;  // first visit of pass 0 inside a ModuleKind::loop node
   bool is_loop_next = false;     // first visit of pass > 0 inside a ModuleKind::loop node
   const interfaces::ModuleNode* layer_node = nullptr;
@@ -175,11 +174,12 @@ class ModelTreeBuilder {
       w.context_reads_target_head = parts[k].context_reads_target_head;
       w.embed_read = parts[k].draft_embed_read;
       w.context_embed_read = parts[k].context_embed_read;
+      if constexpr (requires { parts[k].sparse_read_bytes_per_step; }) {
+        w.sparse_read_bytes_per_step = parts[k].sparse_read_bytes_per_step;
+      }
       drafter.weights.push_back(std::move(w));
     }
   }
-
-  int next_id() const { return next_id_; }
 
  private:
   int next_id_ = 0;

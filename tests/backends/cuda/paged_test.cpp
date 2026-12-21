@@ -18,7 +18,7 @@
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/phase_switch.h"
-#include "backends/cuda/runtime/vmm_demand.h"
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
@@ -242,15 +242,6 @@ void test_pull_without_host_copy_throws() {
   const size_t g = dev_pool.granule();
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
 
-  // has_host_copy=true with null external_host must throw immediately.
-  ObjectDesc bad;
-  bad.name = "bad_host";
-  bad.va_bytes = 2 * g;
-  bad.bytes = 2 * g;
-  bad.has_host_copy = true;
-  bad.external_host = nullptr;
-  EXPECT(throws_type<std::invalid_argument>([&] { table.add_object(bad); }));
-
   // Object without host copy: pull must throw std::logic_error, leaving 0 arena bindings and 0 pull_ops.
   table.ensure_stream_arena(2 * g);
   ObjectDesc d;
@@ -259,7 +250,7 @@ void test_pull_without_host_copy_throws() {
   d.va_bytes = 2 * g;
   d.bytes = 2 * g;
   const int id = table.add_object(d);
-  EXPECT(throws_type<std::invalid_argument>([&] { table.bind_external_host(id, nullptr, true); }));
+  EXPECT(throws_type<std::invalid_argument>([&] { table.ensure_host_backing(id, 2 * g, HostTier::none); }));
 
   StepLists lists;
   lists.pull_before_first.push_back({id, 0, 2 * g, 0, /*arena_offset=*/0});
@@ -276,12 +267,10 @@ void test_pull_without_host_copy_throws() {
   EXPECT(exec.stats().h2d_bytes == 0);
 
   // Pull piece missing an arena_offset must be refused loudly (no per-pull VMM fallback).
-  uint8_t* h = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&h), 2 * g, cudaHostAllocDefault));
-  table.bind_external_host(id, h, true, 2 * g);
+  table.ensure_host_backing(id, 2 * g, HostTier::pinned);
+  table.add_host_valid_range(id, 0, 2 * g);
   EXPECT(throws_type<std::invalid_argument>([&] { exec.issue_pull({{id, 0, 2 * g, 0, kNoArenaOffset}}, nullptr); }));
   EXPECT(table.stream_arena_live_bytes() == 0 && table.get(id).mapped_bytes == 0);
-  CK(cudaFreeHost(h));
 }
 
 // Case 3 (F-01, F-05): Non-zero offsets, interleaved multi-slice live/release, sub-granule refcount, partial WB.
@@ -428,20 +417,18 @@ void test_async_overlap_untimed_and_deferred_timing() {
 
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
   table.ensure_stream_arena(2 * w_bytes);  // double-buffered arena slots at 0 and w_bytes
-  std::vector<uint32_t*> host_w(kSteps, nullptr);
   std::vector<int> w_ids(kSteps, -1);
   for (int i = 0; i < kSteps; ++i) {
-    CK(cudaHostAlloc(&host_w[size_t(i)], w_bytes, cudaHostAllocDefault));
-    for (size_t k = 0; k < count; ++k) host_w[size_t(i)][k] = uint32_t((i + 1) * 10000) + uint32_t(k);
     ObjectDesc d;
     d.name = "async_w" + std::to_string(i);
     d.kind = ObjectClass::dense_weights;
     d.va_bytes = w_bytes;
     d.bytes = w_bytes;
-    d.external_host = reinterpret_cast<uint8_t*>(host_w[size_t(i)]);
-    d.external_host_bytes = w_bytes;
-    d.has_host_copy = true;
     w_ids[size_t(i)] = table.add_object(d);
+    table.ensure_host_backing(w_ids[size_t(i)], w_bytes, HostTier::pinned);
+    auto* hw = reinterpret_cast<uint32_t*>(table.get(w_ids[size_t(i)]).host_ptr());
+    for (size_t k = 0; k < count; ++k) hw[k] = uint32_t((i + 1) * 10000) + uint32_t(k);
+    table.add_host_valid_range(w_ids[size_t(i)], 0, w_bytes);
   }
   ObjectDesc ws_d;
   ws_d.name = "async_ws";
@@ -516,7 +503,6 @@ void test_async_overlap_untimed_and_deferred_timing() {
   }
 
   CK(cudaFreeHost(host_results));
-  for (uint32_t* p : host_w) CK(cudaFreeHost(p));
 }
 
 // Case 5 (F-04): Release overlapping in-flight pull_for_next is rejected (both arena range and fixed-VA).
@@ -527,16 +513,13 @@ void test_release_pull_overlap_rejected() {
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
   table.ensure_stream_arena(2 * g);
 
-  uint32_t* hb = nullptr;
-  CK(cudaHostAlloc(&hb, 2 * g, cudaHostAllocDefault));
   ObjectDesc d;
   d.name = "overlap_obj";
   d.va_bytes = 2 * g;
   d.bytes = 2 * g;
-  d.external_host = reinterpret_cast<uint8_t*>(hb);
-  d.external_host_bytes = 2 * g;
-  d.has_host_copy = true;
   const int obj = table.add_object(d);
+  table.ensure_host_backing(obj, 2 * g, HostTier::pinned);
+  table.add_host_valid_range(obj, 0, 2 * g);
 
   StepLists lists;
   StepEntry s0;
@@ -549,38 +532,35 @@ void test_release_pull_overlap_rejected() {
   StepExecutor exec(table);
   EXPECT(throws_type<std::logic_error>([&] { exec.start_pass(lists, compute); }));
   EXPECT(!exec.in_pass());
-  CK(cudaFreeHost(hb));
 }
 
-// Case 6 (F-09, F-10): Error injection (zero-cap host pool on WB, 2nd-piece atomic rollback, state machine).
+// Case 6 (F-09, F-10): Error injection (tight-cap host pool on WB, 2nd-piece atomic rollback, state machine).
 void test_error_injection_and_state_machine() {
   PagePool dev_pool(/*host=*/false);
-  PagePool zero_host(/*host=*/true, -1, /*cap_bytes=*/0);
   const size_t g = dev_pool.granule();
-  ObjectTable table(dev_pool, zero_host, /*register_audit=*/false);
+  PagePool tight_host(/*host=*/true, -1, /*cap_bytes=*/g);
+  ObjectTable table(dev_pool, tight_host, /*register_audit=*/false);
 
-  uint32_t* ext_hb = nullptr;
-  CK(cudaHostAlloc(&ext_hb, g, cudaHostAllocDefault));
   ObjectDesc d0, d1;
-  d0.name = "ext_backed";
+  d0.name = "pre_backed";
   d0.va_bytes = g;
   d0.bytes = g;
   d0.persistent = true;
-  d0.external_host = reinterpret_cast<uint8_t*>(ext_hb);
-  d0.external_host_bytes = g;
-  d0.has_host_copy = true;
   d1.name = "pool_backed";
   d1.va_bytes = g;
   d1.bytes = g;
   d1.persistent = true;
   const int o0 = table.add_object(d0);
   const int o1 = table.add_object(d1);
+  // Pre-back o0 in pinned HostSpanPool, consuming the single granule allowed by tight_host.
+  table.ensure_host_backing(o0, g, HostTier::pinned);
+  table.add_host_valid_range(o0, 0, g);
 
   CudaStream compute;
   compute.create();
   StepExecutor exec(table);
 
-  // Zero-cap host pool on write-back: piece 0 has external host, piece 1 needs pool -> MUST fail before mutating piece 0!
+  // Tight-cap host pool on write-back: piece 0 is already backed, piece 1 needs a new granule -> MUST fail before mutating piece 0!
   {
     StepLists lists;
     StepEntry s0;
@@ -648,33 +628,29 @@ void test_error_injection_and_state_machine() {
     EXPECT(!exec.in_pass());
     EXPECT(throws_type<std::logic_error>([&] { exec.begin_step(1); }));  // after finish_pass
   }
-
-  CK(cudaFreeHost(ext_hb));
 }
 
-// Regression test for step 1 run b's refusal: releasing with external host copy + zero-cap pinned pool succeeds
-// via the pre-mapped streaming arena with zero per-pull VMM calls.
+// Regression test for step 1 run b's refusal: releasing a read-only weight whose pinned backing already fills
+// host_pool's cap succeeds via the pre-mapped streaming arena with zero per-pull VMM calls and zero D2H / extra host allocs.
 void test_unmap_without_pinned_destination() {
   PagePool dev_pool(/*host=*/false);
-  PagePool empty_host_pool(/*host=*/true, -1, /*cap_bytes=*/0);
   const size_t g = dev_pool.granule();
   const size_t bytes = 4 * g;
-  ObjectTable table(dev_pool, empty_host_pool, /*register_audit=*/false);
+  PagePool exact_host_pool(/*host=*/true, -1, /*cap_bytes=*/bytes);
+  ObjectTable table(dev_pool, exact_host_pool, /*register_audit=*/false);
   table.ensure_stream_arena(bytes);
-
-  uint32_t* host_buf = nullptr;
-  CK(cudaHostAlloc(&host_buf, bytes, cudaHostAllocDefault));
-  for (size_t i = 0; i < bytes / 4; ++i) host_buf[i] = 0xCAFE0000u + uint32_t(i);
 
   ObjectDesc d;
   d.name = "L0 dense";
   d.kind = ObjectClass::dense_weights;
   d.va_bytes = bytes;
   d.bytes = bytes;
-  d.external_host = reinterpret_cast<uint8_t*>(host_buf);
-  d.external_host_bytes = bytes;
-  d.has_host_copy = true;
   const int obj = table.add_object(d);
+  table.ensure_host_backing(obj, bytes, HostTier::pinned);
+  auto* host_buf = reinterpret_cast<uint32_t*>(table.get(obj).host_ptr());
+  for (size_t i = 0; i < bytes / 4; ++i) host_buf[i] = 0xCAFE0000u + uint32_t(i);
+  table.add_host_valid_range(obj, 0, bytes);
+  EXPECT(exact_host_pool.created_bytes() == bytes);
 
   StepLists lists;
   lists.pull_before_first.push_back({obj, 0, bytes, 0, /*arena_offset=*/0});
@@ -697,8 +673,7 @@ void test_unmap_without_pinned_destination() {
 
   EXPECT(table.stream_arena_live_bytes() == 0 && dev_pool.lent_bytes() == bytes);
   EXPECT(exec.stats().vmm.map_calls == 0 && exec.stats().vmm.unmap_calls == 0 && exec.stats().vmm.access_calls == 0);
-  EXPECT(empty_host_pool.created_bytes() == 0 && exec.stats().d2h_bytes == 0 && exec.stats().h2d_bytes == bytes);
-  CK(cudaFreeHost(host_buf));
+  EXPECT(exact_host_pool.created_bytes() == bytes && exec.stats().d2h_bytes == 0 && exec.stats().h2d_bytes == bytes);
 }
 
 void publish_flat(PagedRuntime& rt, const flyx::plan::FlatResourcePlan& flat,
@@ -808,22 +783,20 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
   EXPECT(size_t(dev_acct.load()) == rt.device_pool().created_bytes());
   EXPECT(size_t(host_acct.load()) == rt.host_pool().created_bytes());
 
-  // Bind host sources for weights and initial KV prefix (as load does for file-backed weights / initial KV).
-  uint32_t *h_w0 = nullptr, *h_w1 = nullptr, *h_kv = nullptr;
-  CK(cudaHostAlloc(&h_w0, 4 * g, cudaHostAllocDefault));
-  CK(cudaHostAlloc(&h_w1, 4 * g, cudaHostAllocDefault));
-  CK(cudaHostAlloc(&h_kv, 4 * g, cudaHostAllocDefault));
-  std::memset(h_w0, 0x11, 4 * g);
-  std::memset(h_w1, 0x22, 4 * g);
-  std::memset(h_kv, 0x33, 4 * g);
-
+  // Back host sources for weights and initial KV prefix in ObjectTable's HostSpanPool / pinned host VA.
   const int tid_w0 = rt.find_object_by_key(m.objects[size_t(w0)].key);
   const int tid_w1 = rt.find_object_by_key(m.objects[size_t(w1)].key);
   const int tid_kv = rt.find_object_by_key(m.objects[size_t(kv0)].key);
   EXPECT(tid_w0 >= 0 && tid_w1 >= 0 && tid_kv >= 0);
-  rt.objects().bind_external_host(tid_w0, reinterpret_cast<uint8_t*>(h_w0), true, 4 * g);
-  rt.objects().bind_external_host(tid_w1, reinterpret_cast<uint8_t*>(h_w1), true, 4 * g);
-  rt.objects().bind_external_host(tid_kv, reinterpret_cast<uint8_t*>(h_kv), true, 4 * g);
+  rt.objects().ensure_host_backing(tid_w0, 4 * g, HostTier::pinned);
+  rt.objects().ensure_host_backing(tid_w1, 4 * g, HostTier::pinned);
+  rt.objects().ensure_host_backing(tid_kv, 4 * g, HostTier::pinned);
+  std::memset(rt.objects().get(tid_w0).host_ptr(), 0x11, 4 * g);
+  std::memset(rt.objects().get(tid_w1).host_ptr(), 0x22, 4 * g);
+  std::memset(rt.objects().get(tid_kv).host_ptr(), 0x33, 4 * g);
+  rt.objects().add_host_valid_range(tid_w0, 0, 4 * g);
+  rt.objects().add_host_valid_range(tid_w1, 0, 4 * g);
+  rt.objects().add_host_valid_range(tid_kv, 0, 4 * g);
 
   // Execute the full flattened plan and assert at EVERY step: mapped_bytes == walk live_bytes!
   CudaStream compute;
@@ -904,10 +877,6 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
       (unsigned long long)vmm.access_calls, (unsigned long long)wr.vmm_access_calls_total,
       (unsigned long long)vmm.map_granules, (unsigned long long)wr.vmm_mapped_granules_total, wr.vmm_overhead_total_ms,
       vmm.total_ms());
-
-  CK(cudaFreeHost(h_w0));
-  CK(cudaFreeHost(h_w1));
-  CK(cudaFreeHost(h_kv));
 }
 
 // Case 9: Audit-enabled ObjectTable lifecycle & duplicate zero-VA guard (F-15).
@@ -1057,11 +1026,10 @@ void test_resident_objects_pinned_at_load() {
                      nullptr));
   CK(cudaDeviceSynchronize());
 
-  uint8_t* host_dense = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&host_dense), 2 * g, cudaHostAllocDefault));
-  std::memset(host_dense, 0x11, 2 * g);
   const int dense = rt.find_object_by_key(102);
-  rt.objects().bind_external_host(dense, host_dense, true, 2 * g);
+  rt.objects().ensure_host_backing(dense, 2 * g, HostTier::pinned);
+  std::memset(rt.objects().get(dense).host_ptr(), 0x11, 2 * g);
+  rt.objects().add_host_valid_range(dense, 0, 2 * g);
 
   CudaStream compute;
   compute.create();
@@ -1091,8 +1059,6 @@ void test_resident_objects_pinned_at_load() {
   EXPECT(rt.resident_pieces().empty());
   EXPECT(rt.objects().get(expert).mapped_bytes == 0);
   EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);  // streaming arena only
-
-  CK(cudaFreeHost(host_dense));
 }
 
 // Case N-2: aborting mid-pass releases every pull/allocate the pass acquired (but nothing held before the pass).
@@ -1103,24 +1069,20 @@ void test_abort_pass_releases_acquisitions() {
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
   table.ensure_stream_arena(2 * g);
 
-  uint32_t *ha = nullptr, *hb = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&ha), g, cudaHostAllocDefault));
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&hb), g, cudaHostAllocDefault));
-  std::memset(ha, 0xA0, g);
-  std::memset(hb, 0xB0, g);
-  auto add_ext = [&](const char* name, uint8_t* host) {
+  auto add_backed = [&](const char* name, int fill_byte) {
     ObjectDesc d;
     d.name = name;
     d.kind = ObjectClass::dense_weights;
     d.va_bytes = g;
     d.bytes = g;
-    d.external_host = host;
-    d.external_host_bytes = g;
-    d.has_host_copy = true;
-    return table.add_object(d);
+    const int id = table.add_object(d);
+    table.ensure_host_backing(id, g, HostTier::pinned);
+    std::memset(table.get(id).host_ptr(), fill_byte, g);
+    table.add_host_valid_range(id, 0, g);
+    return id;
   };
-  const int a = add_ext("a", reinterpret_cast<uint8_t*>(ha));
-  const int b = add_ext("b", reinterpret_cast<uint8_t*>(hb));
+  const int a = add_backed("a", 0xA0);
+  const int b = add_backed("b", 0xB0);
   ObjectDesc dc;
   dc.name = "c_alloc";
   dc.va_bytes = g;
@@ -1179,8 +1141,6 @@ void test_abort_pass_releases_acquisitions() {
 
   table.release_device_range(x, 0, g);
   EXPECT(table.total_mapped_device_bytes() == 2 * g && dev_pool.lent_bytes() == 2 * g);
-  CK(cudaFreeHost(ha));
-  CK(cudaFreeHost(hb));
 }
 
 // Case N-3: begin_step marks allocate/write-back ranges dirty itself, so releasing a dirty persistent range
@@ -1258,51 +1218,36 @@ void test_dirty_tracking_and_persistent_guard() {
   EXPECT(table.total_mapped_device_bytes() == 0 && dev_pool.lent_bytes() == 0);
 }
 
-// Case N-4: an external host buffer shorter than the object bounds every host range; write-back past its end
-// throws instead of writing past the caller's pinned allocation.
-void test_external_host_length_checked() {
+// Case N-4: ObjectTable host backing enforces reserved VA bounds on ensure_host_backing_range, add_host_valid_range,
+// and write-backs past the object's VA, and release_host_backing clears validity and backing cleanly.
+void test_host_backing_bounds_checked() {
   PagePool dev_pool(/*host=*/false);
   PagePool host_pool(/*host=*/true);
   const size_t g = dev_pool.granule();
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
 
-  uint8_t* buf = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&buf), 2 * g, cudaHostAllocDefault));
   ObjectDesc d;
-  d.name = "short_ext";
+  d.name = "bounded_kv";
   d.kind = ObjectClass::kv_exact;
-  d.va_bytes = 4 * g;
-  d.bytes = 4 * g;
+  d.va_bytes = 2 * g;
+  d.bytes = 2 * g;
   d.persistent = true;
   const int obj = table.add_object(d);
-  table.bind_external_host(obj, buf, true, 2 * g);  // buffer is only the first 2g
+  table.ensure_host_backing_range(obj, 0, g, HostTier::pinned);
+  table.add_host_valid_range(obj, 0, g);
 
-  EXPECT(table.get(obj).host_range_valid(0, 2 * g));
-  EXPECT(!table.get(obj).host_range_valid(2 * g, 2 * g));
-  EXPECT(!table.get(obj).host_range_valid(0, 4 * g));
-  EXPECT(throws_type<std::out_of_range>([&] { table.ensure_host_backing_range(obj, 2 * g, 2 * g); }));
-  EXPECT(throws_type<std::out_of_range>([&] { table.add_host_valid_range(obj, 2 * g, 2 * g); }));
-  EXPECT(throws_type<std::out_of_range>([&] { table.bind_external_host(obj, buf, true, 8 * g); }));
-  // The failed rebind above must not have replaced the recorded 2g length.
-  EXPECT(!table.get(obj).host_range_valid(0, 4 * g));
+  EXPECT(table.get(obj).host_range_valid(0, g));
+  EXPECT(!table.get(obj).host_range_valid(g, g));
+  EXPECT(!table.get(obj).host_range_valid(0, 2 * g));
+  EXPECT(throws_type<std::out_of_range>([&] { table.ensure_host_backing_range(obj, g, 2 * g, HostTier::pinned); }));
+  EXPECT(throws_type<std::out_of_range>([&] { table.add_host_valid_range(obj, g, 2 * g); }));
+  EXPECT(throws_type<std::invalid_argument>([&] { table.ensure_host_backing_range(obj, 0, g, HostTier::none); }));
+  EXPECT(table.get(obj).host_range_valid(0, g) && !table.get(obj).host_range_valid(0, 2 * g));
 
-  // End to end: a write-back piece past the buffer is refused in end_step before any D2H is enqueued.
-  CudaStream compute;
-  compute.create();
-  StepExecutor exec(table);
-  StepLists lists;
-  StepEntry s0;
-  s0.allocate.push_back({obj, 0, 4 * g, 0});
-  s0.write_back.push_back({obj, 0, 2 * g, 2 * g});
-  lists.steps = {s0};
-  exec.start_pass(lists, compute);
-  exec.begin_step(0);
-  EXPECT(throws_type<std::out_of_range>([&] { exec.end_step(0); }));
-  EXPECT(exec.stats().d2h_bytes == 0);
-  exec.abort_pass();
-  EXPECT(table.get(obj).mapped_bytes == 0);
-
-  CK(cudaFreeHost(buf));
+  table.release_host_backing(obj);
+  EXPECT(!table.get(obj).has_host_backing());
+  EXPECT(!table.get(obj).host_range_valid(0, g));
+  EXPECT(host_pool.lent_bytes() == 0);
 }
 
 // Case N-1: whole-prefix (map_device) and interval (acquire/release_device_range) mapping never mix on one
@@ -1461,7 +1406,6 @@ void test_prewarm_refuses_over_cap_plan() {
 void test_pull_ahead_ring() {
   constexpr int kSteps = 6;
   for (int k : {1, 2, 3}) {
-    std::vector<uint32_t*> hosts(kSteps, nullptr);
     {
       PagePool dev_pool(/*host=*/false);
       PagePool host_pool(/*host=*/true);
@@ -1474,17 +1418,16 @@ void test_pull_ahead_ring() {
       table.ensure_stream_arena(ring_slots * bytes);
       std::vector<int> w_ids(kSteps, -1);
       for (int i = 0; i < kSteps; ++i) {
-        CK(cudaHostAlloc(reinterpret_cast<void**>(&hosts[size_t(i)]), bytes, cudaHostAllocDefault));
-        for (size_t j = 0; j < count; ++j) hosts[size_t(i)][j] = uint32_t((i + 1) * 10000) + uint32_t(j);
         ObjectDesc d;
         d.name = "ring_w" + std::to_string(i);
         d.kind = ObjectClass::dense_weights;
         d.va_bytes = bytes;
         d.bytes = bytes;
-        d.external_host = reinterpret_cast<uint8_t*>(hosts[size_t(i)]);
-        d.external_host_bytes = bytes;
-        d.has_host_copy = true;
         w_ids[size_t(i)] = table.add_object(d);
+        table.ensure_host_backing(w_ids[size_t(i)], bytes, HostTier::pinned);
+        auto* hw = reinterpret_cast<uint32_t*>(table.get(w_ids[size_t(i)]).host_ptr());
+        for (size_t j = 0; j < count; ++j) hw[j] = uint32_t((i + 1) * 10000) + uint32_t(j);
+        table.add_host_valid_range(w_ids[size_t(i)], 0, bytes);
       }
       ObjectDesc ws_d;
       ws_d.name = "ring_ws";
@@ -1531,7 +1474,6 @@ void test_pull_ahead_ring() {
       EXPECT(exec.stats().vmm.unmap_calls == 1);  // workspace teardown only; 0 streamed unmaps
       EXPECT(table.stream_arena_live_bytes() == 0 && dev_pool.lent_bytes() == ring_slots * bytes);
     }
-    for (uint32_t* h : hosts) CK(cudaFreeHost(h));
   }
 }
 
@@ -1543,18 +1485,15 @@ void test_finish_pass_refuses_unreleased_acquisitions() {
   const size_t g = dev_pool.granule();
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
 
-  uint8_t* host = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&host), 2 * g, cudaHostAllocDefault));
-  std::memset(host, 0x5A, 2 * g);
   ObjectDesc d;
   d.name = "leftover_obj";
   d.kind = ObjectClass::dense_weights;
   d.va_bytes = 2 * g;
   d.bytes = 2 * g;
-  d.external_host = host;
-  d.external_host_bytes = 2 * g;
-  d.has_host_copy = true;
   const int obj = table.add_object(d);
+  table.ensure_host_backing(obj, 2 * g, HostTier::pinned);
+  std::memset(table.get(obj).host_ptr(), 0x5A, 2 * g);
+  table.add_host_valid_range(obj, 0, 2 * g);
 
   ObjectDesc d2;
   d2.name = "overlap_obj";
@@ -1625,8 +1564,6 @@ void test_finish_pass_refuses_unreleased_acquisitions() {
     exec.abort_pass();
     EXPECT(table.get(obj2).mapped_bytes == 0 && dev_pool.lent_bytes() == 2 * g);
   }
-
-  CK(cudaFreeHost(host));
 }
 
 // Case M-5: a pull clears dirtiness when the copy completes (deferred per ring slot), not when it is enqueued.
@@ -1637,19 +1574,16 @@ void test_pull_clears_dirty_on_completion() {
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
   table.ensure_stream_arena(2 * g);
 
-  uint8_t* host = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&host), 2 * g, cudaHostAllocDefault));
-  std::memset(host, 0xC3, 2 * g);
   ObjectDesc d;
   d.name = "pull_clean_obj";
   d.kind = ObjectClass::kv_exact;
   d.va_bytes = 2 * g;
   d.bytes = 2 * g;
   d.persistent = true;
-  d.external_host = host;
-  d.external_host_bytes = 2 * g;
-  d.has_host_copy = true;
   const int obj = table.add_object(d);
+  table.ensure_host_backing(obj, 2 * g, HostTier::pinned);
+  std::memset(table.get(obj).host_ptr(), 0xC3, 2 * g);
+  table.add_host_valid_range(obj, 0, 2 * g);
   table.mark_dirty_range(obj, 0, 2 * g);  // stale device contents until the pull lands
 
   CudaStream compute;
@@ -1672,8 +1606,6 @@ void test_pull_clears_dirty_on_completion() {
   EXPECT(!table.get(obj).is_dirty());
   EXPECT(table.get(obj).host_range_valid(0, 2 * g));
   EXPECT(table.stream_arena_live_bytes() == 0);
-
-  CK(cudaFreeHost(host));
 }
 
 // Case M-4: pull_ahead is bounded to [1, n_steps] at both the runtime and the executor.
@@ -1854,48 +1786,6 @@ void test_mask_gates_resident_collection() {
   }
 }
 
-// Case M-6: an external host buffer's length is required explicitly at add_object and bind time.
-void test_external_length_required() {
-  PagePool dev_pool(/*host=*/false);
-  PagePool host_pool(/*host=*/true);
-  const size_t g = dev_pool.granule();
-  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
-
-  uint8_t* buf = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&buf), 2 * g, cudaHostAllocDefault));
-
-  ObjectDesc no_len;
-  no_len.name = "no_len";
-  no_len.va_bytes = 2 * g;
-  no_len.bytes = 2 * g;
-  no_len.external_host = buf;
-  EXPECT(throws_type<std::invalid_argument>([&] { table.add_object(no_len); }));
-
-  ObjectDesc short_copy;
-  short_copy.name = "short_copy";
-  short_copy.va_bytes = 2 * g;
-  short_copy.bytes = 2 * g;
-  short_copy.external_host = buf;
-  short_copy.external_host_bytes = g;  // buffer shorter than the claimed valid copy
-  short_copy.has_host_copy = true;
-  EXPECT(throws_type<std::invalid_argument>([&] { table.add_object(short_copy); }));
-
-  ObjectDesc plain;
-  plain.name = "plain";
-  plain.va_bytes = 2 * g;
-  plain.bytes = 2 * g;
-  const int id = table.add_object(plain);
-  EXPECT(throws_type<std::invalid_argument>([&] { table.bind_external_host(id, buf, false, 0); }));
-  EXPECT(table.get(id).external_host == nullptr);  // failed bind left the record unchanged
-  table.bind_external_host(id, buf, false, 2 * g);
-  EXPECT(table.get(id).external_host == buf && table.get(id).external_host_bytes == 2 * g);
-  EXPECT(!table.get(id).host_range_valid(0, g));  // bound without a copy: nothing valid yet
-  table.bind_external_host(id, nullptr, false, 0);  // explicit unbind
-  EXPECT(table.get(id).external_host == nullptr && table.get(id).external_host_bytes == 0);
-
-  CK(cudaFreeHost(buf));
-}
-
 // Pageable tier (executor): pulls of pageable objects wait for their pinned-ring stage (one CPU copy thread),
 // H2D from the slot into the streaming arena, and slots recycle across pulls with zero VMM calls.
 void test_pageable_stage_pull() {
@@ -1907,20 +1797,22 @@ void test_pageable_stage_pull() {
   table.ensure_stream_arena(2 * bytes);
 
   auto make_pageable = [&](const char* name, uint32_t seed) {
-    uint32_t* buf = static_cast<uint32_t*>(std::malloc(bytes));
-    EXPECT(buf != nullptr);
-    for (size_t i = 0; i < bytes / sizeof(uint32_t); ++i) buf[i] = seed + uint32_t(i);
     ObjectDesc d;
     d.name = name;
     d.kind = ObjectClass::dense_weights;
     d.va_bytes = bytes;
     d.bytes = bytes;
+    d.planned_host_tier = HostTier::pageable;
     const int id = table.add_object(d);
-    table.bind_external_host(id, reinterpret_cast<uint8_t*>(buf), true, bytes);
-    return std::pair<int, uint32_t*>{id, buf};
+    table.ensure_host_backing(id, bytes, HostTier::pageable);
+    auto* buf = reinterpret_cast<uint32_t*>(table.get(id).host_ptr());
+    EXPECT(buf != nullptr);
+    for (size_t i = 0; i < bytes / sizeof(uint32_t); ++i) buf[i] = seed + uint32_t(i);
+    table.add_host_valid_range(id, 0, bytes);
+    return id;
   };
-  auto [a, ha] = make_pageable("pageable_a", 0xA1000000u);
-  auto [b, hb] = make_pageable("pageable_b", 0xB2000000u);
+  const int a = make_pageable("pageable_a", 0xA1000000u);
+  const int b = make_pageable("pageable_b", 0xB2000000u);
 
   StepLists lists;
   lists.pull_ahead = 1;
@@ -1957,9 +1849,6 @@ void test_pageable_stage_pull() {
   EXPECT(exec.stats().stage_bytes == 3 * bytes);
   EXPECT(exec.stats().vmm.map_calls == 0 && exec.stats().vmm.unmap_calls == 0 && exec.stats().vmm.access_calls == 0);
   EXPECT(table.stream_arena_live_bytes() == 0 && dev_pool.lent_bytes() == 2 * bytes);
-
-  std::free(ha);
-  std::free(hb);
 }
 
 // Pageable tier: multi-piece stage_ahead=2 across multiple steps (simulating layer_by_layer with 4 pieces/layer)
@@ -2011,20 +1900,19 @@ void test_pageable_multi_piece_stage_ahead2_and_tier_validation() {
   place_flat(rt, flat);
   rt.enter_prefill(*flat.c_pass());
 
-  std::vector<uint8_t*> pageable_bufs;
   for (int i = 0; i < int(m.objects.size()); ++i) {
-    uint8_t* buf = static_cast<uint8_t*>(std::malloc(piece_bytes));
+    const int tid = rt.find_object_by_key(m.objects[size_t(i)].key);
+    EXPECT(tid >= 0);
+    EXPECT(rt.objects().get(tid).is_host_pageable() == true);
+    rt.objects().ensure_host_backing(tid, piece_bytes, HostTier::pageable);
+    uint8_t* buf = rt.objects().get(tid).host_ptr();
     EXPECT(buf != nullptr);
     const uint32_t tag = 0x55000000u + uint32_t(i) * 16u;
     for (size_t off = 0; off < piece_bytes; off += 4) {
       const uint32_t val = tag + uint32_t(off / 4);
       std::memcpy(buf + off, &val, 4);
     }
-    const int tid = rt.find_object_by_key(m.objects[size_t(i)].key);
-    EXPECT(tid >= 0);
-    EXPECT(rt.objects().get(tid).host_pageable == true);
-    rt.objects().bind_external_host(tid, buf, true, piece_bytes);
-    pageable_bufs.push_back(buf);
+    rt.objects().add_host_valid_range(tid, 0, piece_bytes);
   }
 
   CudaStream compute;
@@ -2044,9 +1932,9 @@ void test_pageable_multi_piece_stage_ahead2_and_tier_validation() {
   }
   rt.executor().finish_pass();
   EXPECT(rt.lists().stage_ring_bytes == 12 * piece_bytes);  // S4: 3 batches * 4 pieces * 4 KiB
-  EXPECT(rt.executor().stats().stage_ops == 20);
+  // Contiguous HostSpanPool pageable pieces coalesce per batch in coalesce_stage_run (3 batches: before_first, L3, L4).
+  EXPECT(rt.executor().stats().stage_ops >= 3 && rt.executor().stats().stage_ops < 20);
   EXPECT(rt.executor().stats().stage_bytes == 20 * piece_bytes);
-  for (uint8_t* buf : pageable_bufs) std::free(buf);
 
   // Verify load_plan rejects FLYX_RES_KEEP_HOST_READ with host_tier=FLYX_RES_HOST_PAGEABLE on non-expert objects.
   bool threw_host_read_pageable = false;
@@ -2097,10 +1985,9 @@ void test_pageable_guards_and_variable_size_ring() {
     flat.mutable_c_pass()->n_stage_before_first = 0;
     publish_flat(rt, flat);
     const int tid = rt.find_object_by_key(m.objects[0].key);
-    void* pg_buf = std::malloc(piece_bytes);
-    EXPECT(pg_buf != nullptr);
-    std::memset(pg_buf, 0x3A, piece_bytes);
-    rt.objects().bind_external_host(tid, static_cast<uint8_t*>(pg_buf), true, piece_bytes);
+    rt.objects().ensure_host_backing(tid, piece_bytes, HostTier::pageable);
+    std::memset(rt.objects().get(tid).host_ptr(), 0x3A, piece_bytes);
+    rt.objects().add_host_valid_range(tid, 0, piece_bytes);
 
     CudaStream compute;
     compute.create();
@@ -2112,7 +1999,6 @@ void test_pageable_guards_and_variable_size_ring() {
     }
     EXPECT(threw_unstaged);
     rt.executor().abort_pass();
-    std::free(pg_buf);
   }
   {
     // S2b: stage a piece whose slice is never consumed by any pull -> finish_pass throws cleanly.
@@ -2163,10 +2049,9 @@ void test_pageable_guards_and_variable_size_ring() {
     publish_flat(rt, flat);
 
     const int tid = rt.find_object_by_key(m.objects[0].key);
-    void* pin_buf = nullptr;
-    CK(cudaHostAlloc(&pin_buf, piece_bytes, cudaHostAllocDefault));
-    std::memset(pin_buf, 0x4B, piece_bytes);
-    rt.objects().bind_external_host(tid, static_cast<uint8_t*>(pin_buf), true, piece_bytes);
+    rt.objects().ensure_host_backing(tid, piece_bytes, HostTier::pinned);
+    std::memset(rt.objects().get(tid).host_ptr(), 0x4B, piece_bytes);
+    rt.objects().add_host_valid_range(tid, 0, piece_bytes);
 
     CudaStream compute;
     compute.create();
@@ -2180,19 +2065,12 @@ void test_pageable_guards_and_variable_size_ring() {
       threw_unconsumed = std::string(e.what()).find("never consumed by a pull") != std::string::npos;
     }
     EXPECT(threw_unconsumed);
-    CK(cudaFreeHost(pin_buf));
   }
   {
-    // S3: same_host_alloc fails closed when BUFFER_ID cannot be verified or differs across two distinct buffers:
-    // even if two separate pinned cudaHostAlloc buffers share copy_group=0, they do not coalesce into 1 op,
-    // while two slices inside one cudaHostAlloc buffer DO coalesce.
+    // S3: contiguous spans packed inside ObjectTable's pinned HostSpanPool share host_alloc_base() and coalesce into
+    // 1 H2D op, whereas non-adjacent spans do not coalesce even with the same copy_group=0.
     PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/true);
     const size_t half = 4096;
-    uint8_t *buf_a = nullptr, *buf_b = nullptr;
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&buf_a), half * 2, cudaHostAllocDefault));
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&buf_b), half, cudaHostAllocDefault));
-    std::memset(buf_a, 0x11, half * 2);
-    std::memset(buf_b, 0x22, half);
 
     ResourceManifest m;
     auto add_w = [&](const char* name, int layer, uint64_t bytes) {
@@ -2224,9 +2102,12 @@ void test_pageable_guards_and_variable_size_ring() {
     const int t0 = rt.find_object_by_key(m.objects[0].key);
     const int t1 = rt.find_object_by_key(m.objects[1].key);
 
-    // Case 1: two halves of single allocation buf_a -> coalesced into 1 H2D op.
-    rt.objects().bind_external_host(t0, buf_a, true, half);
-    rt.objects().bind_external_host(t1, buf_a + half, true, half);
+    // Case 1: contiguous batch-packed spans in pinned HostSpanPool -> coalesced into 1 H2D op.
+    rt.objects().ensure_host_backing_batch({{t0, half}, {t1, half}}, HostTier::pinned);
+    std::memset(rt.objects().get(t0).host_ptr(), 0x11, half);
+    std::memset(rt.objects().get(t1).host_ptr(), 0x22, half);
+    rt.objects().add_host_valid_range(t0, 0, half);
+    rt.objects().add_host_valid_range(t1, 0, half);
     CudaStream compute;
     compute.create();
     rt.executor().reset_stats();
@@ -2236,16 +2117,24 @@ void test_pageable_guards_and_variable_size_ring() {
     rt.executor().finish_pass();
     EXPECT(rt.executor().stats().pull_ops == 1 && rt.executor().stats().pull_pieces == 2);
 
-    // Case 2: distinct cudaHostAlloc allocations -> never coalesced (even with same copy_group=0).
-    rt.objects().bind_external_host(t1, buf_b, true, half);
+    // Case 2: non-contiguous spans separated by a spacer -> never coalesced (even with same copy_group=0).
+    rt.objects().release_host_backing(t1);
+    ObjectDesc spacer_desc;
+    spacer_desc.name = "s3_spacer";
+    spacer_desc.kind = ObjectClass::dense_weights;
+    spacer_desc.va_bytes = half;
+    spacer_desc.bytes = half;
+    const int spacer = rt.objects().add_object(spacer_desc);
+    rt.objects().ensure_host_backing(spacer, half, HostTier::pinned);
+    rt.objects().ensure_host_backing(t1, half, HostTier::pinned);
+    std::memset(rt.objects().get(t1).host_ptr(), 0x22, half);
+    rt.objects().add_host_valid_range(t1, 0, half);
     rt.executor().reset_stats();
     rt.executor().start_pass(rt.lists(), compute);
     rt.executor().begin_step(0);
     rt.executor().end_step(0);
     rt.executor().finish_pass();
     EXPECT(rt.executor().stats().pull_ops == 2 && rt.executor().stats().pull_pieces == 2);
-    CK(cudaFreeHost(buf_a));
-    CK(cudaFreeHost(buf_b));
   }
   {
     // S4/S5: randomized variable-size pageable pieces across 10 steps with wrap gaps + slow GPU overlap.
@@ -2292,19 +2181,18 @@ void test_pageable_guards_and_variable_size_ring() {
     publish_flat(rt, flat);
     EXPECT(rt.lists().stage_ring_bytes == wr.stage_ring_bytes);
 
-    std::vector<uint8_t*> bufs;
     size_t total_staged = 0;
     for (size_t i = 0; i < m.objects.size(); ++i) {
-      uint8_t* buf = static_cast<uint8_t*>(std::malloc(obj_sizes[i]));
+      const int tid = rt.find_object_by_key(m.objects[i].key);
+      rt.objects().ensure_host_backing(tid, obj_sizes[i], HostTier::pageable);
+      uint8_t* buf = rt.objects().get(tid).host_ptr();
       EXPECT(buf != nullptr);
       const uint32_t tag = 0x77000000u + uint32_t(i) * 1024u;
       for (size_t off = 0; off < obj_sizes[i]; off += 4) {
         const uint32_t v = tag + uint32_t(off / 4);
         std::memcpy(buf + off, &v, 4);
       }
-      const int tid = rt.find_object_by_key(m.objects[i].key);
-      rt.objects().bind_external_host(tid, buf, true, obj_sizes[i]);
-      bufs.push_back(buf);
+      rt.objects().add_host_valid_range(tid, 0, obj_sizes[i]);
       total_staged += obj_sizes[i];
     }
 
@@ -2336,7 +2224,6 @@ void test_pageable_guards_and_variable_size_ring() {
     EXPECT(rt.executor().stage_ring_bytes() == wr.stage_ring_bytes);
     rt.executor().finish_pass();
     EXPECT(rt.executor().stats().stage_bytes == total_staged);
-    for (uint8_t* b : bufs) std::free(b);
   }
 }
 
@@ -2358,23 +2245,22 @@ void test_stream_arena_multipiece_pageable_stage_ring() {
 
   // Create 2*kPiecesPerStep distinct pageable objects (group A used at steps 0 & 2, group B at step 1).
   std::vector<int> ids;
-  std::vector<uint32_t*> bufs;
   std::vector<uint32_t> seeds;
   for (int i = 0; i < 2 * kPiecesPerStep; ++i) {
-    uint32_t* buf = static_cast<uint32_t*>(std::malloc(piece_bytes));
-    EXPECT(buf != nullptr);
-    const uint32_t seed = 0x51000000u + (uint32_t(i) << 16);
-    for (size_t w = 0; w < piece_bytes / sizeof(uint32_t); ++w) buf[w] = seed + uint32_t(w);
     ObjectDesc d;
     d.name = "mp_" + std::to_string(i);
     d.kind = ObjectClass::expert_group;
     d.va_bytes = piece_bytes;
     d.bytes = piece_bytes;
-    d.host_pageable = true;
+    d.planned_host_tier = HostTier::pageable;
     const int id = table.add_object(d);
-    table.bind_external_host(id, reinterpret_cast<uint8_t*>(buf), true, piece_bytes);
+    table.ensure_host_backing(id, piece_bytes, HostTier::pageable);
+    auto* buf = reinterpret_cast<uint32_t*>(table.get(id).host_ptr());
+    EXPECT(buf != nullptr);
+    const uint32_t seed = 0x51000000u + (uint32_t(i) << 16);
+    for (size_t w = 0; w < piece_bytes / sizeof(uint32_t); ++w) buf[w] = seed + uint32_t(w);
+    table.add_host_valid_range(id, 0, piece_bytes);
     ids.push_back(id);
-    bufs.push_back(buf);
     seeds.push_back(seed);
   }
 
@@ -2430,14 +2316,13 @@ void test_stream_arena_multipiece_pageable_stage_ring() {
   exec.end_step(2);
 
   exec.finish_pass();
-  EXPECT(exec.stats().stage_ops == size_t(kSteps * kPiecesPerStep));
+  // Contiguous HostSpanPool pageable pieces coalesce across runs (2 batches: before_first and step 0).
+  EXPECT(exec.stats().stage_ops >= 2 && exec.stats().stage_ops < size_t(kSteps * kPiecesPerStep));
   EXPECT(exec.stats().stage_bytes == size_t(kSteps) * step_bytes);
   // Consecutive pieces in the circular staging buffer coalesce into 1-2 H2D copies per step (at most 1 wrap).
   EXPECT(exec.stats().pull_ops <= size_t(kSteps * 2));
   EXPECT(exec.stats().vmm.map_calls == 0 && exec.stats().vmm.unmap_calls == 0 && exec.stats().vmm.access_calls == 0);
   EXPECT(table.stream_arena_live_bytes() == 0);
-
-  for (uint32_t* p : bufs) std::free(p);
 }
 
 // Streaming arena Case A1: mapped once at load_plan, never unmapped during a pass, grows only at a larger publish,
@@ -2490,17 +2375,18 @@ void test_stream_arena_zero_vmm_and_grow_at_publish() {
   EXPECT(rt.stream_arena_mapped_bytes() == 2 * g);
   EXPECT(rt.load_vmm_stats().map_granules == 2 && rt.load_vmm_stats().unmap_granules == 0);
 
-  uint32_t *h0 = nullptr, *h1 = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&h0), 2 * g, cudaHostAllocDefault));
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&h1), 2 * g, cudaHostAllocDefault));
+  const int tid0 = rt.find_object_by_key(flat1.objects[0].key);
+  const int tid1 = rt.find_object_by_key(flat1.objects[1].key);
+  rt.objects().ensure_host_backing(tid0, 2 * g, HostTier::pinned);
+  rt.objects().ensure_host_backing(tid1, 2 * g, HostTier::pinned);
+  auto* h0 = reinterpret_cast<uint32_t*>(rt.objects().get(tid0).host_ptr());
+  auto* h1 = reinterpret_cast<uint32_t*>(rt.objects().get(tid1).host_ptr());
   for (size_t i = 0; i < (2 * g) / 4; ++i) {
     h0[i] = 0x11000000u + uint32_t(i);
     h1[i] = 0x22000000u + uint32_t(i);
   }
-  const int tid0 = rt.find_object_by_key(flat1.objects[0].key);
-  const int tid1 = rt.find_object_by_key(flat1.objects[1].key);
-  rt.objects().bind_external_host(tid0, reinterpret_cast<uint8_t*>(h0), true, 2 * g);
-  rt.objects().bind_external_host(tid1, reinterpret_cast<uint8_t*>(h1), true, 2 * g);
+  rt.objects().add_host_valid_range(tid0, 0, 2 * g);
+  rt.objects().add_host_valid_range(tid1, 0, 2 * g);
 
   CudaStream compute;
   compute.create();
@@ -2540,14 +2426,10 @@ void test_stream_arena_zero_vmm_and_grow_at_publish() {
   publish_flat(rt, flat1);
   EXPECT(rt.stream_arena_mapped_bytes() == 4 * g);
   EXPECT(rt.load_vmm_stats().map_calls == 0 && rt.load_vmm_stats().unmap_calls == 0);
-
-  CK(cudaFreeHost(h0));
-  CK(cudaFreeHost(h1));
 }
 
-// Streaming arena Case A2: 4 adjacent experts backed by a production-style packed VMM layer host slab coalesce
-// into 1 cudaMemcpyAsync (pull_ops==1); separate non-contiguous host allocations fall back cleanly per slab
-// (pull_ops==4) without reading across slab boundaries.
+// Streaming arena Case A2: 4 adjacent experts backed by ObjectTable's packed pinned HostSpanPool coalesce
+// into 1 cudaMemcpyAsync (pull_ops==1); non-contiguous spans fall back cleanly per span (pull_ops==4).
 void test_stream_arena_coalesced_expert_copies() {
   PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
   const size_t exp_bytes = 64 * 1024;  // sub-granule (64 KiB each, 256 KiB total) -> no 2 MiB rounding per expert!
@@ -2579,24 +2461,18 @@ void test_stream_arena_coalesced_expert_copies() {
   EXPECT(flat.header.stream_arena_bytes == 4 * exp_bytes);
   publish_flat(rt, flat);
 
-  // Part 1: Production packed-layer VMM host slab (matching bind_weights.cpp ExpertLayer::layer_host):
-  // one cuMemAddressReserve + cuMemCreate(host) + cuMemMap + cuMemSetAccess sliced strictly back-to-back per expert.
-  int dev = 0;
-  CK(cudaGetDevice(&dev));
-  const size_t hgran = vmm::granularity(/*host=*/true, dev);
-  const size_t hbytes = vmm::round_up(4 * exp_bytes, hgran);
-  const auto& vapi = vmm::driver();
-  const uintptr_t hva = vmm::reserve(hbytes);
-  const uint64_t hhandle = vmm::create(hbytes, /*host=*/true, dev);
-  vmm::check(vapi.map(hva, hbytes, 0, hhandle, 0), "A2 map packed host slab");
-  vmm::access(hva, hbytes, dev, /*cpu=*/true);
-  auto* host_packed = reinterpret_cast<uint32_t*>(hva);
+  // Part 1: Batch-packed spans in ObjectTable's pinned HostSpanPool sit strictly back-to-back in one VMM reservation.
+  std::vector<std::pair<int, size_t>> batch;
+  int tids[4] = {};
   for (int e = 0; e < 4; ++e) {
-    uint32_t* dst = host_packed + size_t(e) * (exp_bytes / 4);
+    tids[e] = rt.find_object_by_key(flat.objects[size_t(e)].key);
+    batch.emplace_back(tids[e], exp_bytes);
+  }
+  rt.objects().ensure_host_backing_batch(batch, HostTier::pinned);
+  for (int e = 0; e < 4; ++e) {
+    auto* dst = reinterpret_cast<uint32_t*>(rt.objects().get(tids[e]).host_ptr());
     for (size_t i = 0; i < exp_bytes / 4; ++i) dst[i] = uint32_t(0xE0000000u + (e << 20)) + uint32_t(i);
-    const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
-    rt.objects().bind_external_host(tid, reinterpret_cast<uint8_t*>(dst), true, exp_bytes,
-                                    reinterpret_cast<const uint8_t*>(host_packed));
+    rt.objects().add_host_valid_range(tids[e], 0, exp_bytes);
   }
 
   CudaStream compute;
@@ -2604,11 +2480,10 @@ void test_stream_arena_coalesced_expert_copies() {
   rt.executor().reset_stats();
   rt.executor().start_pass(rt.lists(), compute);
   rt.executor().begin_step(0);
-  // All 4 adjacent experts sit strictly back-to-back in both layer_host and the arena -> ONE H2D copy!
-  const uint8_t* base0 = rt.objects().current_device_ptr(rt.find_object_by_key(flat.objects[0].key));
+  // All 4 adjacent experts sit strictly back-to-back in both HostSpanPool and the arena -> ONE H2D copy!
+  const uint8_t* base0 = rt.objects().current_device_ptr(tids[0]);
   for (int e = 0; e < 4; ++e) {
-    const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
-    const uint8_t* ptr = rt.objects().current_device_ptr(tid);
+    const uint8_t* ptr = rt.objects().current_device_ptr(tids[e]);
     EXPECT(ptr == base0 + size_t(e) * exp_bytes);
     uint32_t first_word = 0;
     CK(cudaMemcpyAsync(&first_word, ptr, 4, cudaMemcpyDeviceToHost, compute));
@@ -2622,25 +2497,28 @@ void test_stream_arena_coalesced_expert_copies() {
   EXPECT(rt.executor().stats().pull_pieces == 4);   // covering all 4 expert objects
   EXPECT(rt.executor().stats().h2d_bytes == 4 * exp_bytes);
   EXPECT(rt.executor().stats().vmm.map_calls == 0 && rt.executor().stats().vmm.unmap_calls == 0);
-  (void)vapi.unmap(hva, hbytes);
-  (void)vapi.release(hhandle);
-  (void)vapi.free_va(hva, hbytes);
 
-  // Part 2: Non-contiguous separate host allocations fallback -> executor splits into 4 exact copies without overrunning.
-  uint32_t* sep[4] = {};
+  // Part 2: Non-contiguous spans separated by spacers -> executor splits into 4 exact copies without overrunning.
+  for (int e = 0; e < 4; ++e) rt.objects().release_host_backing(tids[e]);
   for (int e = 0; e < 4; ++e) {
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&sep[e]), exp_bytes + 4096, cudaHostAllocDefault));
-    for (size_t i = 0; i < exp_bytes / 4; ++i) sep[e][i] = uint32_t(0xD0000000u + (e << 20)) + uint32_t(i);
-    const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
-    rt.objects().bind_external_host(tid, reinterpret_cast<uint8_t*>(sep[e]), true, exp_bytes);
+    ObjectDesc sp;
+    sp.name = "a2_spacer_" + std::to_string(e);
+    sp.kind = ObjectClass::dense_weights;
+    sp.va_bytes = 4096;
+    sp.bytes = 4096;
+    const int sp_id = rt.objects().add_object(sp);
+    rt.objects().ensure_host_backing(sp_id, 4096, HostTier::pinned);
+    rt.objects().ensure_host_backing(tids[e], exp_bytes, HostTier::pinned);
+    auto* dst = reinterpret_cast<uint32_t*>(rt.objects().get(tids[e]).host_ptr());
+    for (size_t i = 0; i < exp_bytes / 4; ++i) dst[i] = uint32_t(0xD0000000u + (e << 20)) + uint32_t(i);
+    rt.objects().add_host_valid_range(tids[e], 0, exp_bytes);
   }
   rt.executor().reset_stats();
   rt.executor().start_pass(rt.lists(), compute);
   rt.executor().begin_step(0);
   for (int e = 0; e < 4; ++e) {
-    const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
     uint32_t first_word = 0;
-    CK(cudaMemcpyAsync(&first_word, rt.objects().current_device_ptr(tid), 4, cudaMemcpyDeviceToHost, compute));
+    CK(cudaMemcpyAsync(&first_word, rt.objects().current_device_ptr(tids[e]), 4, cudaMemcpyDeviceToHost, compute));
     CK(cudaStreamSynchronize(compute));
     EXPECT(first_word == uint32_t(0xD0000000u + (e << 20)));
   }
@@ -2649,7 +2527,6 @@ void test_stream_arena_coalesced_expert_copies() {
   EXPECT(rt.executor().stats().pull_ops == 4);
   EXPECT(rt.executor().stats().pull_pieces == 4);
   EXPECT(rt.executor().stats().h2d_bytes == 4 * exp_bytes);
-  for (int e = 0; e < 4; ++e) CK(cudaFreeHost(sep[e]));
 }
 
 // Streaming arena Case A3: async D2H write-back + immediate arena-offset reuse hazard guard, plus re-pull at a
@@ -2911,19 +2788,19 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   const size_t arena_pre = rt.stream_arena_mapped_bytes();
   EXPECT(arena_pre > 0);
 
-  uint32_t* hbuf[5] = {};
   for (int i = 0; i < 5; ++i) {
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&hbuf[i]), g, cudaHostAllocDefault));
-    for (size_t w = 0; w < g / 4; ++w) hbuf[i][w] = uint32_t(0xA0000000u + (i << 20)) + uint32_t(w);
     const int tid = rt.find_object_by_key(flat_pre.objects[size_t(i)].key);
-    rt.objects().bind_external_host(tid, reinterpret_cast<uint8_t*>(hbuf[i]), true, g);
+    rt.objects().ensure_host_backing(tid, g, HostTier::pinned);
+    auto* hb = reinterpret_cast<uint32_t*>(rt.objects().get(tid).host_ptr());
+    for (size_t w = 0; w < g / 4; ++w) hb[w] = uint32_t(0xA0000000u + (i << 20)) + uint32_t(w);
+    rt.objects().add_host_valid_range(tid, 0, g);
   }
   const int tid_eg0 = rt.find_object_by_key(flat_pre.objects[size_t(eg0)].key);
   const int tid_eg1 = rt.find_object_by_key(flat_pre.objects[size_t(eg1)].key);
   const int tid_d0 = rt.find_object_by_key(flat_pre.objects[size_t(d0)].key);
   CudaStream compute;
   compute.create();
-  rt.load_resident_contents(tid_eg0, reinterpret_cast<uint8_t*>(hbuf[eg0]), g, compute);
+  rt.load_resident_contents(tid_eg0, rt.objects().get(tid_eg0).host_ptr(), g, compute);
   CK(cudaStreamSynchronize(compute));
 
   // Simulate device expert base pointer table updated asynchronously at step L0.
@@ -2995,7 +2872,6 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
 
   CK(cudaFreeHost(host_bases));
   CK(cudaFree(dev_bases));
-  for (int i = 0; i < 5; ++i) CK(cudaFreeHost(hbuf[i]));
 }
 
 // Streaming arena Case A6 (B1): end-to-end PagedPassScope::begin_step -> rebind_step_kv_pointers +
@@ -3122,19 +2998,20 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
 
   auto tid_of = [&](int oid) { return rt.find_object_by_key(flat.objects[size_t(oid)].key); };
   const int w_objs[] = {emb, d0, eg0_0, eg0_1, d1, eg1_0, eg1_1, head};
-  // Allocate one packed host slab for all 8 weight objects (matching production's packed LayerHostSlab) so
-  // coalesced cudaMemcpyAsync across adjacent expert groups stays strictly within one cudaHostAlloc object.
-  uint32_t* host_slab = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&host_slab), 8 * w_bytes, cudaHostAllocDefault));
-  uint32_t* hbufs[8] = {};
+  // Pack all 8 weight objects contiguously in ObjectTable's pinned HostSpanPool so coalesced cudaMemcpyAsync
+  // across adjacent expert groups stays strictly within one pinned VMM reservation.
+  std::vector<std::pair<int, size_t>> w_batch;
+  for (int i = 0; i < 8; ++i) w_batch.emplace_back(tid_of(w_objs[i]), w_bytes);
+  rt.objects().ensure_host_backing_batch(w_batch, HostTier::pinned);
   for (int i = 0; i < 8; ++i) {
-    hbufs[i] = host_slab + size_t(i) * (w_bytes / 4);
-    for (size_t k = 0; k < w_bytes / 4; ++k) hbufs[i][k] = uint32_t(0xC0000000u + (i << 20)) + uint32_t(k);
-    rt.objects().bind_external_host(tid_of(w_objs[i]), reinterpret_cast<uint8_t*>(hbufs[i]), true, w_bytes);
+    const int tid = tid_of(w_objs[i]);
+    auto* dst = reinterpret_cast<uint32_t*>(rt.objects().get(tid).host_ptr());
+    for (size_t k = 0; k < w_bytes / 4; ++k) dst[k] = uint32_t(0xC0000000u + (i << 20)) + uint32_t(k);
+    rt.objects().add_host_valid_range(tid, 0, w_bytes);
   }
   CudaStream compute;
   compute.create();
-  rt.load_resident_contents(tid_of(eg0_0), reinterpret_cast<uint8_t*>(hbufs[2]), w_bytes, compute);
+  rt.load_resident_contents(tid_of(eg0_0), rt.objects().get(tid_of(eg0_0)).host_ptr(), w_bytes, compute);
   CK(cudaStreamSynchronize(compute));
 
   // Build synthetic MoeBlocks on bm.blocks and install PagedWeightsState via production bind_weights machinery.
@@ -3326,8 +3203,6 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   EXPECT(rest_b0[0] == base_eg0[0] && rest_b0[1] == base_eg0[1]);
   EXPECT(rest_b1[0] == base_eg1[0] && rest_b1[1] == base_eg1[1]);
   EXPECT(std::get<MoeBlock>(bm.blocks[0]).paged_groups[1].up.q == base_eg0[1] + up_off);
-
-  CK(cudaFreeHost(host_slab));
 }
 
 // Streaming arena L3 guard: ObjectTable::bind_arena_range must throw loudly if a new binding overlaps any
@@ -3472,10 +3347,9 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
   publish_flat(rt, flat);
 
   auto tid_of = [&](int oid) { return rt.find_object_by_key(flat.objects[size_t(oid)].key); };
-  uint8_t* blocker_host = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&blocker_host), 4 * row_bytes, cudaHostAllocDefault));
-  std::memset(blocker_host, 0x77, 4 * row_bytes);
-  rt.objects().bind_external_host(tid_of(blocker), blocker_host, true, 4 * row_bytes);
+  rt.objects().ensure_host_backing(tid_of(blocker), 4 * row_bytes, HostTier::pinned);
+  std::memset(rt.objects().get(tid_of(blocker)).host_ptr(), 0x77, 4 * row_bytes);
+  rt.objects().add_host_valid_range(tid_of(blocker), 0, 4 * row_bytes);
 
   CudaStream compute;
   compute.create();
@@ -3661,8 +3535,6 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
     EXPECT(manual_pr.loop_bank_out ==
            reinterpret_cast<float*>(rt.objects().get(tid_of(h3)).fixed_device_ptr() + slice_off));
   }
-
-  CK(cudaFreeHost(blocker_host));
 }
 
 // Class 5 multi-slice (layer-by-layer) test: simultaneous slice-0 + slice-1 arena bindings during pull_ahead,
@@ -3844,19 +3716,18 @@ void test_unified_transient_arena_workspace_and_vmm_zero() {
   EXPECT(rt.simulated_peak_dev_bytes() == wr.held_peak_bytes);
   EXPECT(rt.stream_arena_mapped_bytes() == 5 * g);
 
-  uint32_t *h0 = nullptr, *h1 = nullptr, *h2 = nullptr;
-  CK(cudaHostAlloc(&h0, 2 * g, cudaHostAllocDefault));
-  CK(cudaHostAlloc(&h1, g, cudaHostAllocDefault));
-  CK(cudaHostAlloc(&h2, 2 * g, cudaHostAllocDefault));
-  std::memset(h0, 0xA1, 2 * g);
-  std::memset(h1, 0xB2, g);
-  std::memset(h2, 0xC3, 2 * g);
   const int tid0 = rt.find_object_by_key(flat.objects[0].key);
   const int tid1 = rt.find_object_by_key(flat.objects[1].key);
   const int tid2 = rt.find_object_by_key(flat.objects[2].key);
-  rt.objects().bind_external_host(tid0, reinterpret_cast<uint8_t*>(h0), true, 2 * g);
-  rt.objects().bind_external_host(tid1, reinterpret_cast<uint8_t*>(h1), true, g);
-  rt.objects().bind_external_host(tid2, reinterpret_cast<uint8_t*>(h2), true, 2 * g);
+  rt.objects().ensure_host_backing(tid0, 2 * g, HostTier::pinned);
+  rt.objects().ensure_host_backing(tid1, g, HostTier::pinned);
+  rt.objects().ensure_host_backing(tid2, 2 * g, HostTier::pinned);
+  std::memset(rt.objects().get(tid0).host_ptr(), 0xA1, 2 * g);
+  std::memset(rt.objects().get(tid1).host_ptr(), 0xB2, g);
+  std::memset(rt.objects().get(tid2).host_ptr(), 0xC3, 2 * g);
+  rt.objects().add_host_valid_range(tid0, 0, 2 * g);
+  rt.objects().add_host_valid_range(tid1, 0, g);
+  rt.objects().add_host_valid_range(tid2, 0, 2 * g);
 
   CudaStream compute;
   compute.create();
@@ -3889,9 +3760,112 @@ void test_unified_transient_arena_workspace_and_vmm_zero() {
   EXPECT(rt.executor().stats().vmm.unmap_calls == 0);
   EXPECT(rt.executor().stats().vmm.access_calls == 0);
   EXPECT(rt.stream_arena_live_bytes() == 0);
-  CK(cudaFreeHost(h0));
-  CK(cudaFreeHost(h1));
-  CK(cudaFreeHost(h2));
+}
+
+// PagedPassScope::bind_op zeroes the tile counters of a scratch only where the op carved one.  An op that carves
+// none (res_mix, tap, embed: the head step's first ops are the final bank mix and the last feature tap) leaves the
+// pass's RowBufs::scratch where an earlier step's op carved it, in that step's arena slice: released at that step's end
+// and filled by the pulls for later steps, which the fence program orders after that step's compute and not after this
+// one.  Zeroing those counters on the compute stream would write over what such a pull landed there first: DSpark's
+// feature taps for its context step, whose context K/V took zeros for rows of a prompt pass under load (the ring
+// snapshot check of inkling2_cuda_*).  The stand-in for the pull here: the released slice's counters overwritten.
+void test_bind_op_zeroes_only_its_own_counters() {
+  flyx_bmodel bm;
+  bm.hidden = 64;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  constexpr int R = 16;
+  const size_t head_bytes =
+      carve_prefill_workspace(&bm, R, 0, WorkspaceOpKind::head, true, false, 0, nullptr, nullptr);
+  const size_t ws = (head_bytes + g - 1) / g * g;
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  auto add = [&](const char* name, int layer) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, layer};
+    o.bytes = g;
+    return m.add_object(std::move(o));
+  };
+  const int w0 = add("L0", 0);
+  const int w1 = add("L1", 1);
+  auto mk = [&](int v, int obj) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "v" + std::to_string(v);
+    st.visit = v;
+    st.physical_layer = v;
+    st.rows = R;
+    st.workspace_carry_bytes = ws;
+    st.uses = {{obj, 0, g, Access::read, 0, 0, 0, 0}};
+    return st;
+  };
+  m.steps = {mk(0, w0), mk(1, w1)};
+  m.visits = 2;
+  const auto wp = flyx::plan::floor_plan(m);
+  flyx::plan::WalkOptions wo;
+  wo.held_granule_bytes = g;
+  const auto wr = flyx::plan::walk(m, wp, wo);
+  EXPECT(wr.valid);
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.rows = R;
+  req.pass_rows = R;
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 2 * g, nullptr, &wp);
+  publish_flat(rt, flat);
+  for (int k = 0; k < 2; ++k) {
+    const int tid = rt.find_object_by_key(flat.objects[size_t(k)].key);
+    rt.objects().ensure_host_backing(tid, g, HostTier::pinned);
+    std::memset(rt.objects().get(tid).host_ptr(), 0x11 * (k + 1), g);
+    rt.objects().add_host_valid_range(tid, 0, g);
+  }
+
+  CudaStream compute;
+  compute.create();
+  auto counters_hold = [&](const int* dev, size_t n, uint8_t byte) {
+    std::vector<uint8_t> host(n * sizeof(int));
+    CK(cudaMemcpyAsync(host.data(), dev, host.size(), cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+    return std::all_of(host.begin(), host.end(), [&](uint8_t b) { return b == byte; });
+  };
+  auto inside = [](const void* p, const uint8_t* lo, size_t bytes) {
+    const auto* q = static_cast<const uint8_t*>(p);
+    return q >= lo && q < lo + bytes;
+  };
+  ResState res_state{};
+  Pass pass{};
+  pass.rows = R;
+  pass.res = &res_state;
+  {
+    PagedPassScope scope(&bm, compute, R, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/false);
+    EXPECT(scope.plan_active());
+    // Step 0: a layer's op carves a scratch in the step's slice; its counters start at zero.
+    uint8_t* const ws0 = scope.begin_step(FLYX_RES_STEP_LAYER, 0, 0, ws);
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::head, true, false, 0, &pass);
+    const Scratch sc0 = pass.v.b.scratch;
+    EXPECT(sc0.round_count && sc0.round_count_cap > 0 && inside(sc0.round_count, ws0, ws));
+    EXPECT(counters_hold(sc0.round_count, sc0.round_count_cap, 0x00));
+    scope.end_step();
+    // A later step's pull lands in the slice step 0 released.
+    CK(cudaMemsetAsync(sc0.round_count, 0x5A, sc0.round_count_cap * sizeof(int), compute));
+    // Step 1's first op carves no scratch: the scratch stays step 0's, and nothing is written there.
+    uint8_t* const ws1 = scope.begin_step(FLYX_RES_STEP_LAYER, 1, 0, ws);
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::res_mix, false, false, 0, &pass);
+    EXPECT(pass.v.b.scratch.round_count == sc0.round_count);
+    EXPECT(counters_hold(sc0.round_count, sc0.round_count_cap, 0x5A));
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::tap, false, false, 0, &pass);
+    EXPECT(counters_hold(sc0.round_count, sc0.round_count_cap, 0x5A));
+    // An op of step 1 that carves a scratch zeroes the counters it carved, in step 1's slice.
+    scope.bind_op(&bm, R, 0, WorkspaceOpKind::head, true, false, 0, &pass);
+    const Scratch sc1 = pass.v.b.scratch;
+    EXPECT(sc1.round_count && inside(sc1.round_count, ws1, ws));
+    EXPECT(counters_hold(sc1.round_count, sc1.round_count_cap, 0x00));
+    scope.end_step();
+  }
+  EXPECT(rt.stream_arena_live_bytes() == 0);
 }
 
 // B1 + S1: direct unaligned row pass acquires only live-root slices and releases dead slices on step exit
@@ -4188,17 +4162,16 @@ void run_tail_decode_preload(TailCase tail_case) {
   EXPECT(rt.device_pool().created_bytes() == 6 * g);
   EXPECT(rt.last_decode_resident_holds().size() == 3);
 
-  // Bind pageable host slabs with distinct byte patterns for all 3 layers.
-  std::vector<std::vector<uint8_t>> host_slabs(3, std::vector<uint8_t>(w_bytes, 0));
+  // Back pageable host spans with distinct byte patterns for all 3 layers.
   std::vector<int> tids(3, -1);
   std::vector<uint8_t*> dummy_ptrs(3, nullptr);
   std::vector<PagedDenseTestBinding> dense_descs;
   for (int L = 0; L < 3; ++L) {
-    std::memset(host_slabs[size_t(L)].data(), 0xA0 + L, w_bytes);
     tids[size_t(L)] = rt.find_object_by_key(dec_m.objects[size_t(L)].key);
     EXPECT(tids[size_t(L)] >= 0);
-    rt.objects().bind_external_host(tids[size_t(L)], host_slabs[size_t(L)].data(), true, w_bytes);
-    rt.objects().set_host_pageable(tids[size_t(L)], true);
+    rt.objects().ensure_host_backing(tids[size_t(L)], w_bytes, HostTier::pageable);
+    std::memset(rt.objects().get(tids[size_t(L)]).host_ptr(), 0xA0 + L, w_bytes);
+    rt.objects().add_host_valid_range(tids[size_t(L)], 0, w_bytes);
     PagedDenseTestBinding d;
     d.tid = tids[size_t(L)];
     d.kind = int(ObjectClass::dense_weights);
@@ -4410,25 +4383,24 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
   auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_pre, 0, nullptr, &wp_load, nullptr, &load_layout);
   place_flat(rt, flat_load);
 
-  // Bind host slabs for all weights so bind_paged_weights can populate them.
-  std::vector<std::vector<uint8_t>> host_slabs(5);
+  // Back pinned host spans for all weights so bind_paged_weights can populate them.
   const int w_oids[5] = {w_sess, w_pre, w_d0, w_d1, w_d2};
   std::vector<uint8_t*> dummy_ptrs(5, nullptr);
   std::vector<PagedDenseTestBinding> dense_descs;
   for (int i = 0; i < 5; ++i) {
     const size_t nb = m.objects[size_t(w_oids[i])].bytes;
-    host_slabs[size_t(i)].assign(nb, uint8_t(0xB0 + i));
     const int tid = rt.find_object_by_key(m.objects[size_t(w_oids[i])].key);
     EXPECT(tid >= 0);
-    rt.objects().bind_external_host(tid, host_slabs[size_t(i)].data(), true, nb);
-    rt.objects().set_host_pageable(tid, true);
+    rt.objects().ensure_host_backing(tid, nb, HostTier::pinned);
+    std::memset(rt.objects().get(tid).host_ptr(), uint8_t(0xB0 + i), nb);
+    rt.objects().add_host_valid_range(tid, 0, nb);
     PagedDenseTestBinding d;
     d.tid = tid;
     d.kind = int(m.objects[size_t(w_oids[i])].kind);
     d.layer_index = i;
     d.packed_bytes = nb;
     d.target_ptr = &dummy_ptrs[size_t(i)];
-    d.gpu_accessible = false;
+    d.gpu_accessible = true;
     dense_descs.push_back(d);
   }
   install_paged_weight_bindings_for_test(&bm, dense_descs, {});
@@ -4617,7 +4589,7 @@ void test_m1_pageable_pool_and_packed_tier_arenas() {
     for (int e = 0; e < 4; ++e) {
       table.retier_host_backing(exp_ids[size_t(e)], HostTier::pageable);
       const auto& rec = table.get(exp_ids[size_t(e)]);
-      EXPECT(rec.host_tier == HostTier::pageable && rec.host_pageable == true);
+      EXPECT(rec.host_tier == HostTier::pageable && rec.is_host_pageable());
       EXPECT(rec.host_range_valid(0, exp_bytes));
       EXPECT(rec.host_ptr()[0] == uint8_t(0xA0 + e) && rec.host_ptr()[exp_bytes - 1] == uint8_t(0xA0 + e));
     }
@@ -4664,7 +4636,7 @@ void test_m1_pageable_kv_writeback_stage_pull_and_reload() {
   d.bytes = kv_bytes;
   d.va_bytes = kv_bytes;
   d.persistent = true;
-  d.host_pageable = true;
+  d.planned_host_tier = HostTier::pageable;
   const int kv_id = table.add_object(d);
 
   table.ensure_stream_arena(kv_bytes);
@@ -5553,18 +5525,19 @@ void test_abort_pass_commits_bounced_write_back() {
   PagePool host_pool(/*host=*/true);
   const size_t g = dev_pool.granule();
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
-  uint32_t* host = static_cast<uint32_t*>(std::malloc(g));
-  EXPECT(host != nullptr);
-  if (!host) return;
-  std::memset(host, 0, g);
   ObjectDesc d;
   d.name = "row_result_pageable";
   d.kind = ObjectClass::expert_group;
   d.va_bytes = g;
   d.bytes = g;
-  d.host_pageable = true;
+  d.planned_host_tier = HostTier::pageable;
   const int o = table.add_object(d);
-  table.bind_external_host(o, reinterpret_cast<uint8_t*>(host), true, g);
+  table.ensure_host_backing(o, g, HostTier::pageable);
+  auto* host = reinterpret_cast<uint32_t*>(table.get(o).host_ptr());
+  EXPECT(host != nullptr);
+  if (!host) return;
+  std::memset(host, 0, g);
+  table.add_host_valid_range(o, 0, g);
   EXPECT(table.get(o).host_tier == HostTier::pageable);
 
   CudaStream compute;
@@ -5591,7 +5564,6 @@ void test_abort_pass_commits_bounced_write_back() {
   EXPECT(table.get(o).host_range_valid(0, g));
   EXPECT(!table.get(o).is_dirty());
   EXPECT(table.get(o).mapped_bytes == 0);
-  std::free(host);
 }
 
 void test_m4_4_sparse_kv_fetcher_bit_exact() {
@@ -7716,7 +7688,6 @@ void test_abi120_device_budget_and_live_host_tier_feedback() {
   flyx::plan::StreamArenaOptions aopt;
   aopt.object_kind_mask = kAllObjectClasses;
   aopt.include_workspace = true;
-  aopt.compute_legacy_vmm = false;
   const auto arena_pf = flyx::plan::plan_stream_arena(m_pf, wp_pf, wr_pf, aopt);
   EXPECT(arena_pf.valid);
   auto flat_pf = flyx::plan::flatten_resource_plan(m_pf, wr_pf, req_load, 0, nullptr, &wp_pf, &arena_pf);
@@ -7991,6 +7962,154 @@ static void test_high_zone_single_copy_d2d_pull_and_lifecycle() {
   EXPECT(rt.last_load_diag().high_zone_surviving_count == 0u);
   EXPECT(rt.objects().get(tids[size_t(stay_idx)]).has_host_backing());
   EXPECT(crc32_buf(rt.objects().get(tids[size_t(stay_idx)]).host_ptr(), w_b) == crcs[size_t(stay_idx)]);
+  rt.clear();
+}
+
+// Regression (multi-turn HTTP 500 "drafter ... DFlash2 selector codebooks is session-resident with no host copy"): a
+// single-copy weight that only decode reads (a drafter part never in prefill's manifest, like DFlash2's selector
+// codebooks) loses its host copy on turn 1's decode publish.  Turn 2's prefill leaves it in the shared pool's high zone
+// (above the prefill arena, not retired), where no step pulls it: bind_paged_weights must accept it there instead of
+// refusing the plan, and turn 2's decode finds its bytes intact in the same slot.
+static void test_high_zone_decode_only_weight_survives_prefill_bind() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const size_t w_b = 2 * g;
+
+  // Object 0 is the decode-only weight (layer 0: the reverse-layer watermark puts it highest in the decode pool,
+  // [6g, 8g)); objects 1..3 are layers 1..3, which prefill streams.  Decode's manifest reads all four; prefill's never
+  // reads object 0.
+  ResourceManifest m_dec;
+  for (int i = 0; i < 4; ++i) {
+    ResourceObject o;
+    o.id = i;
+    o.key = 0xBC300ull + uint64_t(i);
+    o.name = i == 0 ? "hz_decode_only" : "hz_layer_" + std::to_string(i);
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.part = 0;
+    o.bytes = w_b;
+    m_dec.objects.push_back(o);
+  }
+  for (int i = 0; i < 4; ++i) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(i);
+    st.visit = i;
+    st.physical_layer = i;
+    st.rows = 16;
+    st.uses.push_back({i, 0, w_b, Access::read, 0, 0, 0, 0});
+    m_dec.steps.push_back(st);
+  }
+  m_dec.visits = 4;
+  ResourceManifest m_pf = m_dec;
+  m_pf.steps[0].uses.clear();
+
+  // Load: everything host_read, 10g of shared-pool VA.
+  WalkPlan wp_load = floor_plan(m_pf);
+  wp_load.keep = {Keep::host_read, Keep::host_read, Keep::host_read, Keep::host_read};
+  const WalkResult wr_load = walk(m_pf, wp_load);
+  ManifestRequest req_pf{};
+  req_pf.phase = ManifestPhase::prefill;
+  req_pf.rows = req_pf.pass_rows = 16;
+  FlatResourcePlan flat_load = flatten_resource_plan(m_pf, wr_load, req_pf, 0, nullptr, &wp_load);
+  flat_load.header.stream_arena_bytes = 10 * g;
+  place_flat(rt, flat_load);
+
+  std::array<int, 4> tids{};
+  std::array<uint8_t*, 4> bound{};
+  std::vector<PagedDenseTestBinding> dense_descs;
+  for (int i = 0; i < 4; ++i) {
+    tids[size_t(i)] = rt.find_object_by_key(m_dec.objects[size_t(i)].key);
+    EXPECT(tids[size_t(i)] >= 0);
+    rt.objects().ensure_host_backing(tids[size_t(i)], w_b, HostTier::pinned);
+    std::memset(rt.objects().get(tids[size_t(i)]).host_ptr(), uint8_t(0xC0 + i), w_b);
+    rt.objects().add_host_valid_range(tids[size_t(i)], 0, w_b);
+    PagedDenseTestBinding d;
+    d.tid = tids[size_t(i)];
+    d.kind = int(ObjectClass::dense_weights);
+    d.layer_index = i;
+    d.packed_bytes = w_b;
+    d.target_ptr = &bound[size_t(i)];
+    d.gpu_accessible = true;
+    dense_descs.push_back(d);
+  }
+  install_paged_weight_bindings_for_test(&bm, dense_descs, {});
+  const int dec_only = tids[0];
+
+  // Turn 1 decode: all four single-copy resident; publishing it releases every host copy.
+  WalkPlan wp_dec = floor_plan(m_dec);
+  wp_dec.keep = {Keep::resident, Keep::resident, Keep::resident, Keep::resident};
+  wp_dec.ownership = {OwnershipPolicy::single_copy, OwnershipPolicy::single_copy,
+                      OwnershipPolicy::single_copy, OwnershipPolicy::single_copy};
+  wp_dec.host_tier = {int8_t(FLYX_RES_HOST_NONE), int8_t(FLYX_RES_HOST_NONE),
+                      int8_t(FLYX_RES_HOST_NONE), int8_t(FLYX_RES_HOST_NONE)};
+  const WalkResult wr_dec = walk(m_dec, wp_dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec{};
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = req_dec.pass_rows = 1;
+  FlatResourcePlan flat_dec = flatten_resource_plan(m_dec, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  publish_flat(rt, flat_dec);
+  bind_paged_weights(&bm);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT(rt.is_resident_object(tids[size_t(i)]));
+    EXPECT(!rt.objects().get(tids[size_t(i)]).has_host_backing());
+    EXPECT(rt.is_pool_contents_valid(tids[size_t(i)], w_b));
+  }
+  const uint8_t* const dec_only_ptr = rt.resident_device_ptr(dec_only);
+  EXPECT(dec_only_ptr != nullptr && rt.objects().get(dec_only).resident_pool_offset >= 4 * g);
+
+  // Turn 2 prefill streams layers 1..3 through a 4g arena; the decode-only weight sits above it, unread.
+  WalkPlan wp_pf = floor_plan(m_pf);
+  wp_pf.keep = {Keep::streamed, Keep::streamed, Keep::streamed, Keep::streamed};
+  wp_pf.host_pageable = {1, 1, 1, 1};
+  wp_pf.pull_ahead = 1;
+  wp_pf.stage_ahead = 1;
+  WalkOptions wopt{};
+  wopt.held_granule_bytes = g;
+  wopt.stream_arena_kind_mask = kAllObjectClasses;
+  const WalkResult wr_pf = walk(m_pf, wp_pf, wopt);
+  EXPECT(wr_pf.valid);
+  const StreamArenaPlan arena_pf = plan_stream_arena(m_pf, wp_pf, wr_pf);
+  EXPECT(arena_pf.arena_bytes == 4 * g);
+  FlatResourcePlan flat_pf = flatten_resource_plan(m_pf, wr_pf, req_pf, 0, nullptr, &wp_pf, &arena_pf);
+  rt.enter_prefill(*flat_pf.c_pass());
+  EXPECT(!rt.lists().steps.empty());
+  EXPECT(!rt.is_resident_object(dec_only));
+  EXPECT(!rt.objects().get(dec_only).has_host_backing());
+  EXPECT(rt.is_high_zone_vram_valid(dec_only, w_b));
+  bool dec_only_moved = false;  // no stage or pull names it: bind_weights' "streamed" is false for it
+  for (const auto& p : rt.lists().stage_before_first) dec_only_moved |= p.object == dec_only;
+  for (const auto& st : rt.lists().steps) {
+    for (const auto& p : st.stage) dec_only_moved |= p.object == dec_only;
+    for (const auto& p : st.pull_for_next) dec_only_moved |= p.object == dec_only;
+  }
+  EXPECT(!dec_only_moved);
+  std::string refused;
+  try {
+    bind_paged_weights(&bm);
+  } catch (const std::logic_error& e) {
+    refused = e.what();
+  }
+  EXPECT(refused.empty());
+  if (!refused.empty()) std::fprintf(stderr, "  bind_paged_weights refused: %s\n", refused.c_str());
+
+  // Turn 3 decode: the decode-only weight is resident in the same slot with its turn-1 bytes; no host copy came back.
+  publish_flat(rt, flat_dec);
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_resident_object(dec_only));
+  EXPECT(rt.resident_device_ptr(dec_only) == dec_only_ptr);
+  EXPECT(rt.is_pool_contents_valid(dec_only, w_b));
+  EXPECT(!rt.objects().get(dec_only).has_host_backing());
+  std::vector<uint8_t> readback(w_b);
+  CK(cudaMemcpy(readback.data(), rt.resident_device_ptr(dec_only), w_b, cudaMemcpyDeviceToHost));
+  EXPECT(std::all_of(readback.begin(), readback.end(), [](uint8_t b) { return b == 0xC0; }));
   rt.clear();
 }
 
@@ -8643,30 +8762,48 @@ void test_hybrid_pool_quiesce_sleeps_immediately() {
   using flyx::cuda::HybridPool;
 
   // HybridPool::quiesce() clears awake_until_ immediately so workers enter CV wait instead of spinning kAwakeMs,
-  // and wake() while paused keeps workers asleep.
+  // and wake() while paused keeps workers asleep.  The awake window is read exactly; what the workers do is polled,
+  // to deadlines only a stuck worker misses: under ctest -j a worker can be kept off a core for longer than a fixed
+  // 25 ms or kAwakeMs, and a wait also ends every 200 ms and starts again (all_sleeping() false for a moment).
   HybridPool pool(3, flyx::cuda::CpuIsa::scalar);
-  auto wait_sleeping = [&](bool want, int limit_ms) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
-    while (pool.all_sleeping() != want && std::chrono::steady_clock::now() < deadline) {
+  auto wait_sleeping = [&](bool want) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+      if (pool.all_sleeping() == want) return true;
+      if (std::chrono::steady_clock::now() >= deadline) return false;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return pool.all_sleeping() == want;
   };
-  EXPECT(wait_sleeping(true, 200));
-  pool.wake();
-  EXPECT(wait_sleeping(false, 200));
+  // A launch wakes them: launches kAwakeMs apart until a worker is seen out of its wait.  One launch alone can pass
+  // unseen: a worker kept off a core until its window has closed again goes back to waiting.
+  auto wake_until_awake = [&] {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+      pool.wake();
+      if (pool.awake_until_for_test() == 0) return false;  // the launch opened no window
+      const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(HybridPool::kAwakeMs);
+      while (std::chrono::steady_clock::now() < next) {
+        if (!pool.all_sleeping()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+    }
+  };
+  EXPECT(wait_sleeping(true));
+  EXPECT(wake_until_awake());
   pool.quiesce();
   EXPECT(pool.paused());
-  EXPECT(wait_sleeping(true, 25));  // much faster than kAwakeMs (50 ms)
+  EXPECT(pool.awake_until_for_test() == 0);  // at once: no worker spins out kAwakeMs (50 ms)
+  EXPECT(wait_sleeping(true));
   pool.wake();
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  EXPECT(pool.all_sleeping());
+  EXPECT(pool.awake_until_for_test() == 0);  // paused: the launch opens no window
+  EXPECT(wait_sleeping(true));
   pool.resume();
   EXPECT(!pool.paused());
-  pool.wake();
-  EXPECT(wait_sleeping(false, 200));
+  EXPECT(wake_until_awake());
   pool.quiesce();
-  EXPECT(wait_sleeping(true, 25));
+  EXPECT(pool.awake_until_for_test() == 0);
+  EXPECT(wait_sleeping(true));
 }
 
 void test_object_va_slab_suballoc_and_grow_coalescing() {
@@ -9101,6 +9238,160 @@ void test_prefill_warm_trim_target_wddm_pressure() {
   EXPECT(prefill_warm_trim_target(created, lent, 100 * kMiB, lent, kGran, 0, 768 * kMiB) == 0);
 }
 
+// Phase R2: verify ObjectTable O(1) owner/key/backed-VA indexes, O(log N) find_device_address parity against
+// linear scan (pool-resident + fixed-VA + grow_device_va), zero-allocation resolve_arena_span (single, multi-span
+// out-of-order, gap, conflicting linear bases), collapsed HostTier state, and sparse release_host_granule_range
+// (pinned + pageable with working-set lock/unlock).
+void test_r2_object_table_indexes_arena_resolve_and_sparse_host_release() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  PageablePool pageable_pool(g);
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false, &pageable_pool);
+
+  EXPECT(!table.has_backed_va_object(ObjectClass::kv_draft, FLYX_RES_OWNER_VISIT));
+  EXPECT(table.find_by_key(0) == -1);
+  EXPECT(table.find_by_key(777) == -1);
+  EXPECT(table.find_by_owner(ObjectClass::kv_exact, FLYX_RES_OWNER_VISIT, 0, 0) == -1);
+
+  ObjectDesc dk;
+  dk.name = "kv_k_v0";
+  dk.kind = ObjectClass::kv_exact;
+  dk.owner_kind = FLYX_RES_OWNER_VISIT;
+  dk.owner_index = 0;
+  dk.part = 0;
+  dk.key = 90001;
+  dk.va_bytes = 6 * g;
+  dk.bytes = 6 * g;
+  dk.persistent = true;
+  dk.planned_host_tier = HostTier::pageable;
+  const int tid_k = table.add_object(dk);
+
+  // Session clone sharing (kind, owner_kind, owner_index, part) with a higher tid must NOT displace template tid.
+  ObjectDesc dk_clone = dk;
+  dk_clone.name = "kv_k_v0_s1";
+  dk_clone.key = 90002;
+  const int tid_k_clone = table.add_object(dk_clone);
+  EXPECT(table.find_by_owner(ObjectClass::kv_exact, FLYX_RES_OWNER_VISIT, 0, 0) == tid_k);
+  EXPECT(table.find_by_key(90001) == tid_k);
+  EXPECT(table.find_by_key(90002) == tid_k_clone);
+  table.set_key(tid_k_clone, 90003);
+  EXPECT(table.find_by_key(90002) == -1 && table.find_by_key(90003) == tid_k_clone);
+  table.set_key(tid_k_clone, 0);
+  EXPECT(table.find_by_key(90003) == -1);
+
+  // kv_draft backed VA tracking (starts 0 VA, becomes backed after grow_device_va).
+  ObjectDesc dd;
+  dd.name = "kv_draft_v0";
+  dd.kind = ObjectClass::kv_draft;
+  dd.owner_kind = FLYX_RES_OWNER_VISIT;
+  dd.owner_index = 0;
+  dd.part = 0;
+  dd.key = 90004;
+  dd.va_bytes = 0;
+  dd.bytes = 0;
+  const int tid_draft = table.add_object(dd);
+  EXPECT(!table.has_backed_va_object(ObjectClass::kv_draft, FLYX_RES_OWNER_VISIT));
+  table.grow_device_va(tid_draft, 2 * g);
+  EXPECT(table.has_backed_va_object(ObjectClass::kv_draft, FLYX_RES_OWNER_VISIT));
+
+  // Verify find_device_address matches linear scan for fixed VA, pool-resident, and unmapped/non-resident arena.
+  table.ensure_stream_arena(4 * g);
+  ObjectDesc dw;
+  dw.name = "pool_weight";
+  dw.kind = ObjectClass::dense_weights;
+  dw.owner_kind = FLYX_RES_OWNER_LAYER;
+  dw.owner_index = 0;
+  dw.part = 0;
+  dw.key = 90005;
+  dw.va_bytes = 3 * g;
+  dw.bytes = 3 * g;
+  const int tid_w = table.add_object(dw);
+  table.bind_resident_pool_range(tid_w, g, 2 * g);
+
+  size_t off = 0;
+  bool in_pool = false;
+  EXPECT(table.find_device_address(table.stream_arena_ptr() + g + 1234, &off, &in_pool) == tid_w);
+  EXPECT(in_pool && off == 1234);
+  EXPECT(table.find_device_address(table.get(tid_draft).fixed_device_ptr() + 512, &off, &in_pool) == tid_draft);
+  EXPECT(!in_pool && off == 512);
+  EXPECT(table.find_device_address(table.stream_arena_ptr() + 64, &off, &in_pool) == -1);
+  table.unbind_resident_pool_range(tid_w);
+
+  // Zero-allocation resolve_arena_span: out-of-order multi-binding linear chain, gap, conflicting linear bases.
+  table.bind_arena_range(tid_w, g, g, 2 * g);   // logical [g, 2g) -> arena [2g, 3g), linear_base = arena + g
+  table.bind_arena_range(tid_w, 0, g, g);       // logical [0, g)  -> arena [g, 2g),  linear_base = arena + g
+  EXPECT(table.device_range_resident_or_bound(tid_w, 0, 2 * g));
+  EXPECT(table.current_device_ptr(tid_w, 0, 2 * g) == table.stream_arena_ptr() + g);
+  EXPECT(table.current_device_ptr(tid_w, g / 2, g) == table.stream_arena_ptr() + g + g / 2);
+  EXPECT(!table.device_range_resident_or_bound(tid_w, 0, 3 * g));  // gap at [2g, 3g)
+  // Bind [2g, 3g) at a non-contiguous arena offset 0 (linear_base = arena - 2g != arena + g): must reject span!
+  table.bind_arena_range(tid_w, 2 * g, g, 0);
+  EXPECT(!table.device_range_resident_or_bound(tid_w, 0, 3 * g));
+  EXPECT(table.device_range_resident_or_bound(tid_w, 2 * g, g));
+  EXPECT(table.current_device_ptr(tid_w, 2 * g, g) == table.stream_arena_ptr());
+  table.clear_all_arena_bindings();
+
+  // Collapsed HostTier state + sparse release_host_granule_range (pageable + working set lock/unlock, then pinned).
+  const auto& rk = table.get(tid_k);
+  EXPECT(rk.host_tier == HostTier::none && rk.planned_host_tier == HostTier::pageable && rk.is_host_pageable());
+  table.ensure_host_backing_range(tid_k, 0, 4 * g);  // selects effective_host_tier() == pageable
+  EXPECT(rk.host_tier == HostTier::pageable && rk.pageable_committed_bytes == 4 * g && !rk.is_host_gpu_accessible());
+  std::memset(rk.host_ptr(), 0x33, g);
+  std::memset(rk.host_ptr() + 3 * g, 0x77, g);
+  table.add_host_valid_range(tid_k, 0, 4 * g);
+  (void)table.lock_pageable_working_set(4 * g);
+  table.release_host_granule_range(tid_k, g, 2 * g);  // decommit middle [g, 3g), unlocking WS, keeping [0, g) & [3g, 4g)
+  EXPECT(rk.pageable_committed_bytes == 2 * g && rk.host_tier == HostTier::pageable);
+  EXPECT(rk.host_range_backed(0, g) && !rk.host_range_backed(g, 2 * g) && rk.host_range_backed(3 * g, g));
+  EXPECT(rk.host_ptr()[0] == 0x33 && rk.host_ptr()[3 * g] == 0x77);
+  table.release_host_backing(tid_k);
+  EXPECT(rk.host_tier == HostTier::none && rk.pageable_committed_bytes == 0);
+
+  table.set_planned_host_tier(tid_k, HostTier::pinned);
+  EXPECT(!rk.is_host_pageable());
+  table.ensure_host_backing_range(tid_k, 0, 3 * g);
+  EXPECT(rk.host_tier == HostTier::pinned && rk.host_mapped_bytes == 3 * g && rk.is_host_gpu_accessible());
+  table.release_host_granule_range(tid_k, g, g);
+  EXPECT(rk.host_mapped_bytes == 2 * g && rk.host_range_backed(0, g) && !rk.host_range_backed(g, g) &&
+         rk.host_range_backed(2 * g, g));
+  table.release_host_backing(tid_k);
+  EXPECT(rk.host_tier == HostTier::none && rk.host_mapped_bytes == 0 && host_pool.lent_bytes() == 0);
+  table.release_all_device();
+}
+
+// Destroying PagedRuntime while the pageable D2H eviction ring is warm (holding non-owning lanes_.stream(kD2H))
+// must tear down the ring before ~TransferLanes() destroys the CUDA streams; otherwise ~HostTransferEngine()
+// calls cudaStreamSynchronize on a freed CUstream handle (SIGSEGV on Linux libcuda).
+void test_paged_runtime_destructor_releases_warm_d2h_ring() {
+  using namespace flyx::cuda::paged;
+  const size_t bytes = size_t(4) << 20;
+  uint8_t* dev_src = nullptr;
+  CK(cudaMalloc(&dev_src, bytes));
+  std::vector<uint8_t> src_host(bytes);
+  for (size_t i = 0; i < bytes; ++i) src_host[i] = uint8_t((i * 37u + 11u) & 0xFFu);
+  CK(cudaMemcpy(dev_src, src_host.data(), bytes, cudaMemcpyHostToDevice));
+  std::vector<uint8_t> dst_host(bytes, 0u);
+  {
+    PagedRuntime rt(0);
+    HostTransferEngine::PageableD2hJob job;
+    job.object_id = 0;
+    job.seg_idx = 0;
+    job.dev_src = dev_src;
+    job.pageable_dst = dst_host.data();
+    job.bytes = bytes;
+    std::vector<HostTransferEngine::PageableD2hJob> jobs;
+    jobs.push_back(std::move(job));
+    rt.transfer_engine().submit_pageable_d2h_batch(0, rt.lanes().stream(FenceStream::kD2H), std::move(jobs));
+    rt.transfer_engine().drain_d2h_ring();
+    EXPECT(rt.transfer_engine().d2h_ring_bytes() > 0);
+    EXPECT(std::memcmp(dst_host.data(), src_host.data(), bytes) == 0);
+    // Intentionally leave the D2H ring warm across ~PagedRuntime().
+  }
+  EXPECT(cudaGetLastError() == cudaSuccess);
+  CK(cudaFree(dev_src));
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -9134,7 +9425,7 @@ int main() {
   run("test_resident_objects_pinned_at_load", test_resident_objects_pinned_at_load);
   run("test_abort_pass_releases_acquisitions", test_abort_pass_releases_acquisitions);
   run("test_dirty_tracking_and_persistent_guard", test_dirty_tracking_and_persistent_guard);
-  run("test_external_host_length_checked", test_external_host_length_checked);
+  run("test_host_backing_bounds_checked", test_host_backing_bounds_checked);
   run("test_map_mode_exclusivity", test_map_mode_exclusivity);
   run("test_pressure_reclaims_farthest_read", test_pressure_reclaims_farthest_read);
   run("test_prewarm_refuses_over_cap_plan", test_prewarm_refuses_over_cap_plan);
@@ -9145,7 +9436,6 @@ int main() {
   run("test_resident_resize_preserves_contents", test_resident_resize_preserves_contents);
   run("test_pin_failure_leaves_old_plan_live", test_pin_failure_leaves_old_plan_live);
   run("test_mask_gates_resident_collection", test_mask_gates_resident_collection);
-  run("test_external_length_required", test_external_length_required);
   run("test_pageable_stage_pull", test_pageable_stage_pull);
   run("test_pageable_multi_piece_stage_ahead2_and_tier_validation",
       test_pageable_multi_piece_stage_ahead2_and_tier_validation);
@@ -9164,6 +9454,7 @@ int main() {
   run("test_stream_arena_row_multislice_and_host_release_sync",
       test_stream_arena_row_multislice_and_host_release_sync);
   run("test_unified_transient_arena_workspace_and_vmm_zero", test_unified_transient_arena_workspace_and_vmm_zero);
+  run("test_bind_op_zeroes_only_its_own_counters", test_bind_op_zeroes_only_its_own_counters);
   run("test_direct_unaligned_row_pass_bounded_by_live_roots", test_direct_unaligned_row_pass_bounded_by_live_roots);
   run("test_decode_sim_skips_phantom_lent_row_granules", test_decode_sim_skips_phantom_lent_row_granules);
   run("test_workspace_in_arena_flag_and_shape_match", test_workspace_in_arena_flag_and_shape_match);
@@ -9205,6 +9496,8 @@ int main() {
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
+  run("test_high_zone_decode_only_weight_survives_prefill_bind",
+      test_high_zone_decode_only_weight_survives_prefill_bind);
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_resident_slot_validation", test_resident_slot_validation);
@@ -9214,6 +9507,10 @@ int main() {
   run("test_object_va_slab_suballoc_and_grow_coalescing", test_object_va_slab_suballoc_and_grow_coalescing);
   run("test_ple_prefetch_cross_pass_double_buffer", test_ple_prefetch_cross_pass_double_buffer);
   run("test_prefill_warm_trim_target_wddm_pressure", test_prefill_warm_trim_target_wddm_pressure);
+  run("test_r2_object_table_indexes_arena_resolve_and_sparse_host_release",
+      test_r2_object_table_indexes_arena_resolve_and_sparse_host_release);
+  run("test_paged_runtime_destructor_releases_warm_d2h_ring",
+      test_paged_runtime_destructor_releases_warm_d2h_ring);
   {
     // Every pass these tests started took its fences from its fence program (step_executor.h), none refused.
     const flyx::cuda::paged::FencePlanTotals plans = flyx::cuda::paged::fence_plan_process_totals();

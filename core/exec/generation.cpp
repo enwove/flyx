@@ -814,8 +814,13 @@ bool Generation::deliver(const flyx_round_result& r) {
   }
   if (n_shown > 0) {
     reply_.push(shown, n_shown);
-    // A stop string inside these tokens ends the reply, whatever else did.
-    if (!reply_.stop_string().empty()) finish_ = FLYX_FINISH_STOP;
+    // A stop string inside these tokens ends the reply, whatever else did, at the token completing it: the tokens
+    // after that one (a speculative round's) are no reply's, as a stop token's are not, so a reply's count is plain
+    // decoding's whatever its rounds accepted.
+    if (!reply_.stop_string().empty()) {
+      finish_ = FLYX_FINISH_STOP;
+      emitted_ -= static_cast<int>(reply_.tokens().size() - reply_.generated());
+    }
     if (reply_.refused()) s_->cancel();
   }
   if (!finish_ && cancelled()) finish_ = FLYX_FINISH_CANCEL;
@@ -899,10 +904,14 @@ bool Generation::finish_prefill() {
   // Bit-exact output hides a chooser running on stand-in costs (all widths 1.0 ms: every round the widest), so fail
   // loudly in debug builds where the load did not time the rounds it may choose (Engine::time_load_rounds).
   assert(e_->round_costs_timed() && "speculation chooser entered with untimed round costs");
-  if (!rounds.configured())
+  if (!rounds.configured()) {
+    // Each drafter's trained chain, where its runs start (RoundChooser: a round that kept nearly all of it widens).
+    std::vector<int> trained_chains(size_t(std::max(e_->model().drafters(), 0)));
+    for (size_t d = 0; d < trained_chains.size(); ++d) trained_chains[d] = e_->model().block_drafts(int(d));
     rounds.configure(&e_->widths(), &e_->round_drafters(), &e_->round_ms(), &e_->lookup_widths(), &e_->round_trunks(),
                      &e_->lookup_ms(), &e_->adaptive_checkpoints(), &e_->round_ms_per_token(), e_->round_ms_at(),
-                     e_->round_tokens(), e_->round_costs(), e_->lookup_costs());
+                     e_->round_tokens(), e_->round_costs(), e_->lookup_costs(), &trained_chains);
+  }
   // The reference for grammar tests masks every round's first token, one round at a time.
   every_ = req_.grammar && req_.grammar_reference;
   const std::vector<size_t>& cycle = e_->options().cycle;
@@ -988,6 +997,10 @@ void Generation::prepare_round(RoundChoice* chosen, bool masked, bool again, fly
     // Nothing stops it on the device: the fixed round the choice names, and the round read as that round.
     chosen->adaptive = false;
     chosen->width = e_->widths()[round.index];
+  }
+  if (e_->round_trees()[round.index]) {  // its edges rated as the drafter's verified rounds taught (TreeCalibration)
+    e_->tree_calibration()->get(round.drafter, g_.temperature > 0.f, &tree_cal_);
+    params->tree_calibration = &tree_cal_;
   }
   *plan = e_->round_plan(round.index);
 }
@@ -1075,8 +1088,8 @@ bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
   return !out->empty();
 }
 
-void Generation::commit_round(const RoundChoice& choice, NextRound* out) {
-  s_->rounds().commit(choice, in_flight_);
+void Generation::commit_round(const RoundChoice& choice, NextRound* out, int room) {
+  s_->rounds().commit(choice, in_flight_, room);
   RoundChoice round = choice;
   prepare_round(&round, every_, false, &out->g, &out->plan);
   out->round = round;
@@ -1196,14 +1209,24 @@ bool Generation::round(bool wait, bool* busy) {
       result_.round_accepted[choice_idx] += r.n_accepted;
     }
   }
-  // A tree's trunk (its first drafts, the drafter's chain) accepted the accepted tokens it starts with.
-  int trunk_accepted = 0;
-  if (!was.lookup && e_->round_trunks()[was.index] > 0)
-    while (trunk_accepted < r.n_accepted && trunk_accepted < e_->round_trunks()[was.index] &&
+  // A tree's trunk (its first drafts that are the drafter's chain: tree_chain_rows) accepted the accepted tokens it
+  // starts with.
+  int trunk = -1, trunk_accepted = 0;
+  if (!was.lookup && e_->round_trunks()[was.index] > 0) {
+    trunk = tree_chain_rows(r.parents, r.n_drafts, e_->round_trunks()[was.index]);
+    while (trunk_accepted < r.n_accepted && trunk_accepted < trunk &&
            r.drafts[trunk_accepted] == r.tokens[trunk_accepted])
       ++trunk_accepted;
+  }
   rounds.result(was, r.n_tokens > 0, r.n_accepted, s_->tokens(), in_flight_, !finish_, trunk_accepted,
-                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took, costs_learned);
+                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took, costs_learned, trunk);
+  // What the round's drafts were accepted for teaches its drafter's trees (TreeCalibration): its own tree's edges, or
+  // its chain's (each draft its walk's best candidate: a tree's chain).  Not a round its stop or limit ended (its
+  // drafts past the stop went untested), nor relaxed acceptance (a draft accepted that is not the target's choice).
+  if (r.n_tokens > 0 && !finish_ && !r.stopped && !was.lookup && was.drafter >= 0 && g_.accept_min_p <= 0.f &&
+      g_.accept_typical <= 0.f && e_->drafts_trees(was.drafter))
+    e_->tree_calibration()->observe(was.drafter, g_.temperature > 0.f, r.drafts, r.parents, r.draft_prob, r.n_drafts,
+                                    r.tokens, r.n_accepted);
   if (finish_) return true;  // the reply has ended: the rounds still in flight are read, nothing more is shown
   const int bad = rejected(r, again);
   if (bad >= 0) return choose_again(r, bad);
@@ -1418,11 +1441,13 @@ bool Generation::ensure_decode_home(std::string* err) {
   }
   if (!prep.allocated.already_active) {
     // A real layout publish (e.g. mid-decode expert rebalance) stalled the stream and invalidated CUDA graphs; never
-    // bill the next round across it, and drop stale pre-rebalance observations so every width re-measures cleanly.
+    // bill the next round across it, and drop stale pre-rebalance observations so every width re-measures cleanly,
+    // each keeping the context growth its rounds measured (RoundCosts::layout_changed): a tree read slow at a long
+    // context is not priced at its short-context load again.
     read_ms_ = 0;
     if (e_->generations() <= 1 && result_.usage.rounds > 0) {
-      if (RoundCosts* costs = e_->round_costs()) costs->clear_observations();
-      if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->clear_observations();
+      if (RoundCosts* costs = e_->round_costs()) costs->layout_changed();
+      if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->layout_changed();
       s_->rounds().clear_stopper_costs();
     }
   }
@@ -1595,14 +1620,10 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
     result_.plan_ms += prep.plan_ms;
     if (!prep.ok) {
       // Re-solve once before failing when a narrowed first pass, a live-budget drift between plan() and prepare(),
-      // or a transient host/WDDM pinned OOM (after backend emergency reclaim updated live host tiers) refused the bind.
+      // or a backend device/host OOM (after backend emergency reclaim updated live host tiers) refused the bind.
       const bool narrowed = prep.passes && prep.passes->first().narrowed;
       const bool budget_drift = prep.plan.ok && !prep.allocated.ok && prep.allocated.budget_checked;
-      const bool oom_reclaimed =
-          prep.plan.ok && !prep.allocated.ok && prep.failure == exec::PrepareFailure::backend_unknown &&
-          (prep.error.find("out of memory") != std::string::npos ||
-           prep.error.find("setting host+device access") != std::string::npos ||
-           prep.error.find("pinned allocation refused") != std::string::npos);
+      const bool oom_reclaimed = prep.plan.ok && !prep.allocated.ok && exec::is_backend_oom(prep.failure);
       if (recomputed ||
           (prep.failure == exec::PrepareFailure::rejected && !narrowed && !budget_drift) ||
           (prep.failure != exec::PrepareFailure::rejected && !oom_reclaimed))

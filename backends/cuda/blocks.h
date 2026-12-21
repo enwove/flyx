@@ -197,6 +197,9 @@ struct MlpBlock {
   int per_layer = -1, per_layer_dim = 0;
   Lin w_pl_gate, w_pl_proj;
   Norm pl_norm;
+  // The active paged decode plan computes this Q4_K SwiGLU MLP on the CPU (dense_cpu_mlp_runtime.h).
+  bool paged_cpu_mlp = false;
+  int paged_cpu_mlp_layer = -1;
   bool plain() const {  // SwiGLU with none of Gemma 4's stages: added as it is, or a body's (which has none of them)
     return act == FLYX_MOE_SWIGLU && !post_norm.w && !out_scale && per_layer < 0;
   }
@@ -218,10 +221,12 @@ struct PerLayerInputBlock {
 struct HeadBlock {
   int hidden = 0, vocab = 0;   // vocab is vocab_out (unpadded) when vocab_out > 0
   float softcap = 0.f;         // >0: z = softcap * tanh(z / softcap)
+  float logit_scale = 1.f;     // every logit times this before the softcap (flyx_head_block::logit_scale)
   Norm norm;
   bf16* w = nullptr;           // [vocab, hidden]; the embedding table when tied; null when packed
   BlockMat wb;                 // the head as packed GGML blocks (data null: bf16); no copies below then
-  Lin draft;                   // NVFP4 copy draft logits read; empty: w
+  Lin wn;                      // the head as the file's NVFP4 planes (q null: none; w null then; bind native_fp4_head)
+  Lin draft;                   // NVFP4 rows draft logits read (wn's own where the head is NVFP4); empty: w
   uint8_t* w8 = nullptr;       // option head_fp8: an e4m3 copy [vocab, hidden]
   float* rs8 = nullptr;        // its row scales
   SignHead coarse;             // drafts' 1-bit copy (draft_pick); bits null: none
@@ -306,6 +311,7 @@ struct DFlashBlock {
   int block = 0, mask_token = 0;
   int window = 0;                             // sliding window of every layer (0: none)
   bool causal = false;                        // its rows attend to the block's rows up to their own only (DSpine's)
+  bool embed_raw = false;                     // its rows the embed block's table rows without its norm (ABI 133)
   float softcap = 0.f;                        // selector logit softcap (0: none)
   int softcap_mode = FLYX_DFLASH2_SOFTCAP_BEFORE;  // flyx_dflash2_softcap_mode
   int n_taps = 0, target_hidden = 0;          // context features: n_taps target hidden rows
@@ -420,6 +426,7 @@ struct VitAttnBlock {
   VisionVec qkv_b;               // [3 * nh * hd] (optional)
   VisionVec o_b;                 // [hidden] (optional)
   VisionVec layer_scale;         // [hidden] (optional)
+  int window = 0;                // > 0: attention within window x window tiles of patches (flyx_vit_attn_block)
 };
 
 // ViT MLP (plain or gated, optional biases and LayerScale).
@@ -433,7 +440,8 @@ struct VitMlpBlock {
   VisionVec layer_scale;
 };
 
-// Spatial token merger + multimodal projector (spatial concat / avg pool / none + 1 or 2 linear layers).
+// Spatial token merger + multimodal projector (spatial concat or interleave / avg pool / none + 1, 2 or 3 linear
+// layers, an optional norm of the output).
 struct VisionMergeBlock {
   int in_hidden = 0, merge_hidden = 0, out_hidden = 0;
   int merge_mode = FLYX_VMERGE_NONE;
@@ -443,6 +451,11 @@ struct VisionMergeBlock {
   VNorm norm;
   VisionLin w_fc1, w_fc2;
   VisionVec fc1_b, fc2_b;
+  // fc2_out > 0, a third linear: out = out_norm(fc3(act2(fc2(...)))), fc2 fc2_out wide
+  int fc2_out = 0, act2 = FLYX_VACT_NONE;
+  VisionLin w_fc3;
+  VisionVec fc3_b;
+  VNorm out_norm;
 };
 
 // down [rank][2 hidden], gain and forget [hidden][rank]. Rounds read each linear's round weight.
@@ -462,6 +475,10 @@ struct RelAttnBlock {
   Lin w_qgr, w_q, w_gate, w_rel;  // stacked {q, gate, rel} when compatible, else separate
   bool stacked_qgr = false;
   Lin w_k, w_v, w_o, w_sink, w_k_conv_proj, w_v_conv_proj;
+  // The input projections (q|gate|rel, sink, k, v and a global block's taps) each one run of packed blocks with 8-bit
+  // inputs, all of one type that one round launch takes together (gemm_blocks_round_group): a round stages each of
+  // the block's inputs once and runs them in that launch.
+  bool in_group = false;
   float *rel_bias = nullptr, *q_clip_w = nullptr, *rel_clip_w = nullptr;
   float *k_conv = nullptr, *v_conv = nullptr, *post_conv = nullptr;
   float *res_query = nullptr, *loop_msg_query = nullptr;
@@ -656,11 +673,15 @@ struct KvBuf {
   size_t hot_tags = 0;  // slots, all heads
   // Sliding-window caches kept as a ring of `ring` physical slots holding positions via KvRef::slot_of (0: a slot a
   // position): a sliding-window DFlash2 drafter's context (s->dring says what it still holds), and, with `swa_ring`
-  // (copied to host with every checkpoint, rewinds bounded by flyx_seq::rewind_floor), the SWA target layers and
-  // DSpark's (KvSpec::window > 0, or DSpark's Full layer at long contexts) and the MTP layer's at long contexts (its
-  // draft steps attend to its first `sink` positions and its last `window`).
+  // (its sink and the window before the position copied to host with every checkpoint, window_ring_keep; rewinds
+  // bounded by flyx_seq::rewind_floor), the SWA target layers and DSpark's (KvSpec::window > 0, or DSpark's Full layer
+  // at long contexts) and the MTP layer's at long contexts (its draft steps attend to its first `sink` positions and
+  // its last `window`).
   int ring = 0, sink = 0, window = 0;
   bool swa_ring = false;
+  // Its entries a position behind the sequence's (the MTP layer's: a draft step at p writes entry p - 1, inside the
+  // window before p).
+  bool lags = false;
   void* ckp_k[FLYX_CHECKPOINTS]{};
   void* ckp_v[FLYX_CHECKPOINTS]{};
   float* ckp_ks[FLYX_CHECKPOINTS]{};

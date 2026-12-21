@@ -55,23 +55,23 @@ inline int tiered_device_positions(int positions, const size_t* rows, size_t n, 
   return positions;
 }
 
-// The widest heads of a cache in tiers.  A cache of wider ones (512, which an attention block may have on a binary16
-// cache) stays whole on the device: its readers take it a row at a time, which a cache in tiers does not serve.
-// The width stands in for that reader, a kv-shared MTP drafter (FLYX_BLOCK_KV_SHARED_MTP), whose draft steps read the
-// target's cache at a position that is not the pass's: every shipped model with one has it over caches of 512, and
-// the width is all the core and the backend both hold of a cache where they ask tier_candidate.  It is not the
-// feature: a description with such a drafter over two narrower caches of a row size has them in tiers, where each
-// draft step restages the host part or, with stage-ahead (the default), throws in the round (a staged attention's
-// rows past the pass's); no load check refuses it.  The rule by the feature is one more input to tier_candidate ("a
-// drafter reads its rows"), which the backend (a KvSpec flag, set where it binds the drafter's layers) and the core's
-// callers (from the description's blocks) both give, so the two still place and price a cache by one rule.
-inline constexpr int kTierHeadDimMost = 256;
-
-// Only single-layer target caches of the same row size can share device staging.  The backend places a cache by this
-// and the core prices it by this: one rule, so neither counts a cache in tiers that the other keeps on the device.
-constexpr bool tier_candidate(int layers, bool draft, int window, bool indexed, int head_dim) {
-  return layers == 1 && !draft && window == 0 && !indexed && head_dim <= kTierHeadDimMost;
+// Only single-layer target caches of the same row size can share device staging, and only those no drafter reads
+// apart from the pass (`drafter_reads`): a kv-shared MTP drafter (FLYX_BLOCK_KV_SHARED_MTP, Gemma 4's assistant) reads
+// its target's caches in its draft steps a row at a time, at a position that is not the pass's, which a cache in
+// tiers does not serve (stage-ahead, the default, stages a pass's own rows and refuses others; without it each step
+// restages the host part).  The backend gives drafter_reads from the drafter's layers it binds, the core from the
+// description's blocks.  The head dim is no input: a cache in tiers is read through one view of all its positions,
+// rows of any width staged whole, which the attention kernels read as they read a cache on the device (512 too: the
+// per-head kernel, attention_rows_mma and k_flash_prefill512, binary16 caches alone).  The backend places a cache by
+// this and the core prices it by this: one rule, so neither counts a cache in tiers that the other keeps on the device.
+constexpr bool tier_candidate(int layers, bool draft, int window, bool indexed, bool drafter_reads) {
+  return layers == 1 && !draft && window == 0 && !indexed && !drafter_reads;
 }
+
+// The widest heads the low-bit copy lays out (StrataLayout; strata attention's kernels take 32 to 256: CUDA's
+// strata_supported).  A cache in tiers of wider ones (512) keeps no copy and is read exactly: FLYX_KV_AUTO then reads
+// every position of the model exactly, and FLYX_KV_STRATA refuses it.
+inline constexpr int kCopyHeadDimMost = 256;
 
 constexpr uint64_t row_bytes(int heads, int head_dim, bool fp8) { return uint64_t(heads) * head_dim * (fp8 ? 1 : 2); }
 

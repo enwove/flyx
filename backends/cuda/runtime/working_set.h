@@ -34,16 +34,19 @@ ProcessMemorySample sample_process_memory();
 struct WorkingSetFloorResult {
   bool ok = false;
   bool hard_min = false;
-  size_t requested_min_bytes = 0;
   size_t applied_min_bytes = 0;
   uint32_t os_error = 0;
 };
 WorkingSetFloorResult set_working_set_floor(size_t min_bytes);
 
+// The physical memory left to Windows and WDDM (dxgmms2.sys) beside a working-set floor and locked weight slabs: an
+// eighth of total_phys, at least 2 GiB and at most 8 GiB (2 GiB on a 16 GiB PC, 8 GiB from 64 GiB on).
+size_t os_memory_reserve(size_t total_phys) noexcept;
+
 // Maximum bytes of private pageable weight slabs safe to VirtualLock given the machine's current
 // physical memory sample and remaining unallocated pinned-pool demand. Leaves OS, WDDM
 // (dxgmms2.sys), and runtime pinned allocations generous free physical RAM so VirtualLock never
-// starves MmResidentAvailablePages.
+// starves MmResidentAvailablePages: os_memory_reserve plus 512 MiB.
 size_t pageable_ws_lock_budget(size_t pageable_total, const ProcessMemorySample& pm, size_t rem_pinned_need) noexcept;
 
 // Locks/unlocks a private pageable range into the process working set (Windows VirtualLock/VirtualUnlock; does NOT

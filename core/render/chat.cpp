@@ -542,13 +542,17 @@ struct ChatTemplate::Impl {
       }
     }
     // What the client sent is input (marked, so its special-token text stays text) ...
+    bool effort_dropped = false;  // a reasoning_effort the template takes none of here: as if the request named none
     if (opt.kwargs.is_object()) {
       for (auto it = opt.kwargs.begin(); it != opt.kwargs.end(); ++it) {
         if (it.key() == "messages" || it.key() == "tools" || it.key() == "add_generation_prompt") continue;
         const std::string& k = it.key();
         if (k == "reasoning_effort") {
           ojson normalized;
-          if (!normalize_effort(effective_thinking, it.value(), &normalized)) continue;
+          if (!normalize_effort(effective_thinking, it.value(), &normalized)) {
+            effort_dropped = true;
+            continue;
+          }
           ctx.set_val(k, to_jinja_value(normalized, true, 0));
           continue;
         }
@@ -580,7 +584,8 @@ struct ChatTemplate::Impl {
     // The same options under the names this template reads them by, unless the request set those itself.
     const ojson named = chat->option_variables(opt);
     for (auto it = named.begin(); it != named.end(); ++it)
-      if (!opt.kwargs.is_object() || !opt.kwargs.contains(it.key()))
+      if (!opt.kwargs.is_object() || !opt.kwargs.contains(it.key()) ||
+          (effort_dropped && it.key() == "reasoning_effort"))
         ctx.set_val(it.key(), to_jinja_value(it.value(), false, 0));
 
     jinja::runtime runtime(ctx);

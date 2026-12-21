@@ -818,18 +818,19 @@ void test_no_host_read_ignores_the_mapped_rate() {
 }
 
 void test_mapped_rate_has_one_source() {
-  // price_host_read_ms and build_step_speeds_from_hardware read one rate: the mapped kernel, else the in-place MoE
-  // kernel, else the DMA link.
+  // price_host_read_ms, mapped_read_bytes_per_ms and build_step_speeds_from_hardware read one canonical rate:
+  // host_read_bytes_per_ms, else pcie_mapped_bytes_per_ms, else 0.95 * pcie_h2d_bytes_per_ms (unmeasured fallback).
   HardwareSpeeds hs = HardwareSpeeds::conservative_defaults();
   hs.pcie_h2d_bytes_per_ms = 40.0e6;
   hs.pcie_mapped_bytes_per_ms = 0.0;
   hs.host_read_bytes_per_ms = 0.0;
-  CHECK(hs.mapped_read_bytes_per_ms() == 40.0e6);
-  hs.host_read_bytes_per_ms = 30.0e6;
-  CHECK(hs.mapped_read_bytes_per_ms() == 30.0e6);
+  CHECK(hs.mapped_read_bytes_per_ms() == 38.0e6);
   hs.pcie_mapped_bytes_per_ms = 25.0e6;
   CHECK(hs.mapped_read_bytes_per_ms() == 25.0e6);
   CHECK(hs.price_host_read_ms(50'000'000) == 50'000'000.0 / 25.0e6);
+  hs.host_read_bytes_per_ms = 30.0e6;
+  CHECK(hs.mapped_read_bytes_per_ms() == 30.0e6);
+  CHECK(hs.price_host_read_ms(60'000'000) == 60'000'000.0 / 30.0e6);
 
   ResourceManifest m;
   ResourceObject o;
@@ -849,14 +850,14 @@ void test_mapped_rate_has_one_source() {
   m.steps.push_back(st);
   PrefillStepSpeeds sp;
   CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp));
-  CHECK(sp.pcie_mapped_bytes_per_ms == 25.0e6 && sp.pcie_h2d_bytes_per_ms == 40.0e6);
+  CHECK(sp.pcie_mapped_bytes_per_ms == 30.0e6 && sp.pcie_h2d_bytes_per_ms == 40.0e6);
   hs.pcie_mapped_bytes_per_ms = 0.0;
   hs.host_read_bytes_per_ms = 0.0;
-  CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp) && sp.pcie_mapped_bytes_per_ms == 40.0e6);
+  CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp) && sp.pcie_mapped_bytes_per_ms == 38.0e6);
 }
 
 void test_stage_waits_for_prior_write_back_of_same_object() {
-  // StepExecutor::issue_stage snapshots pageable host bytes only after sync_and_commit_wb_for has waited for
+  // StepExecutor's staging path snapshots pageable host bytes only after sync_and_commit_wb_for has waited for
   // every already-enqueued write-back of the same object (object equality, not range intersection; the host
   // bounce commit after the D2H has no independent measured rate and stays unmodelled, so wb_end is a lower
   // bound for the stage start). Hand-built walks price that edge directly: a 12 MiB pull issued at step 0
@@ -1105,8 +1106,8 @@ void test_decode_pageable_expert_stage() {
   wr.pageable_stage_bytes = decode_pageable_stage_bytes(m, wp, r);
   CHECK(walk_device_need(wr) == pool + 4 * g64);
   std::string err;
-  CHECK(check_hand_plan_fit(wr, m, pool + 4 * g64, 0, &err));
-  CHECK(!check_hand_plan_fit(wr, m, pool + 4 * g64 - 1, 0, &err));
+  CHECK(check_hand_plan_fit(wr, m, PrefillBudgets{pool + 4 * g64, 0, 0}, &err));
+  CHECK(!check_hand_plan_fit(wr, m, PrefillBudgets{pool + 4 * g64 - 1, 0, 0}, &err));
   CHECK(err.find("pageable expert stage") != std::string::npos && err.find("shortfall 1 bytes") != std::string::npos);
   PrefillBudgets b;
   b.device_bytes = pool + 4 * g64 - 1;
@@ -1176,8 +1177,9 @@ void test_decode_pageable_expert_stage() {
     CHECK(tight.walk_result.pageable_stage_bytes == expect);          // rows 4 x top_k 2, not every group
     CHECK(tight.pageable_stage_rounds.round_rows == 4 && top_k_asked > 0);
     CHECK(walk_device_need(tight.walk_result) <= (512ull << 20));     // pool + stage inside the device budget
-    CHECK(check_hand_plan_fit(tight.walk_result, pm, 512ull << 20, 0, nullptr));
-    CHECK(!check_hand_plan_fit(tight.walk_result, pm, walk_device_need(tight.walk_result) - 1, 0, nullptr));
+    CHECK(check_hand_plan_fit(tight.walk_result, pm, PrefillBudgets{512ull << 20, 0, 0}, nullptr));
+    CHECK(!check_hand_plan_fit(tight.walk_result, pm, PrefillBudgets{walk_device_need(tight.walk_result) - 1, 0, 0},
+                               nullptr));
     CHECK(groups > 8 && expect < stage_by_hand(pm, tight.walk_plan, -1));
   }
   // Unknown top_k: the stage takes every pageable group of the largest layer.  With room for it the plan holds it

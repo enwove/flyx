@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -583,6 +584,45 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
       }
     }
     CHECK(any_draft_host_read);
+  }
+
+  // 5) --kv-method auto's switch (KvIndexerSpec::min_read_ctx, a position): below it the indexed candidate is never
+  //    tried, so neither the cost that picked it in 2), an indexed layout still active, nor exact K/V overflowing VRAM
+  //    (where a drafter's bytes can push an exact plan) puts a round on the copy (Gate 4).  At or past it the choice
+  //    is the planner's as before, and a forced copy (--kv-method strata, a switch inside the context) is not floored.
+  //    Fresh planners: the decode layout cache is keyed per load, whose indexer is fixed.
+  {
+    const uint64_t tight_vram = 2800ull << 20;
+    auto with_switch = [&](PlanRequest req, int min_read_ctx) {
+      KvIndexerSpec spec = KvIndexerSpec::pair_indexer("strata-2bit", 2);
+      spec.min_read_ctx = min_read_ctx;
+      req.work.kv_indexer = spec;
+      return req;
+    };
+    auto solve = [](const PlanRequest& req, int64_t ctx) {
+      UnifiedPlanner fresh;
+      return fresh.solve_decode_layout(req, ctx);
+    };
+    const auto base = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, std::nullopt);
+    const UnifiedPlan no_floor = solve(with_switch(base, 0), 131072);
+    CHECK(no_floor.ok && no_floor.kv_indexed);  // as 2): the cost picks the copy
+    const UnifiedPlan past = solve(with_switch(base, INT32_MAX), 131072);
+    CHECK(past.ok && !past.kv_indexed);
+    const auto active = make_req(131072, 131072, tight_vram, /*active_indexed=*/true, std::nullopt);
+    const UnifiedPlan past_active = solve(with_switch(active, INT32_MAX), 131072);
+    CHECK(past_active.ok && !past_active.kv_indexed);
+    const UnifiedPlan inside = solve(with_switch(base, 65536), 131072);
+    CHECK(inside.ok && inside.kv_indexed);
+    const auto forced = make_req(131072, 131072, tight_vram, false, true);
+    const UnifiedPlan forced_past = solve(with_switch(forced, INT32_MAX), 131072);
+    CHECK(forced_past.ok && forced_past.kv_indexed);
+    // Exact overflowing VRAM: with no floor the copy is tried and taken; under the switch the plan stays exact, its
+    // K/V read exactly wherever the walk placed it.
+    const auto overflow = make_req(/*active_ctx=*/524288, /*max_ctx=*/524288, /*dev_bytes=*/1200ull << 20, false);
+    const UnifiedPlan overflow_free = solve(with_switch(overflow, 0), 524288);
+    CHECK(overflow_free.ok && overflow_free.kv_indexed);
+    const UnifiedPlan overflow_past = solve(with_switch(overflow, INT32_MAX), 524288);
+    CHECK(!overflow_past.kv_indexed);
   }
 }
 
@@ -1369,7 +1409,13 @@ struct MockProbeBackendState {
   int plan_facts_ret = 0;
   int32_t pf_cpu_gpu_order = 0;
   int32_t pf_exact_situ = 0;
+  double pf_link_mapped = 53.0e9;
+  double pf_host_read_measured = 51.0e9;
   int event_ovh_calls = 0;
+  uint64_t mem_total = 16ull << 30;     // the device memory mock_probe_dev reports
+  uint64_t mem_free = 15ull << 30;      // and the part of it free
+  double d2d_bytes_per_ms = 838.8608e6;  // the mock device memory's rate: a D2D copy moves 2 * its bytes at it
+  uint64_t d2d_bytes = 0;                // the last D2D probe's bytes per buffer
 };
 
 MockProbeBackendState* g_mock_probe = nullptr;
@@ -1380,20 +1426,22 @@ int mock_probe_dev(flyx_device_info* out) {
   out->sm_major = 12;
   out->sm_minor = 0;
   out->sm_count = 70;
-  out->mem_total = 16ull << 30;
-  out->mem_free = 15ull << 30;
+  out->mem_total = g_mock_probe ? g_mock_probe->mem_total : 16ull << 30;
+  out->mem_free = g_mock_probe ? g_mock_probe->mem_free : 15ull << 30;
   return 0;
 }
 
-int mock_startup_pcie(int direction, int /*pinned*/, uint64_t /*bytes*/, int /*reps*/,
-                      flyx_startup_point_result* out) {
+int mock_startup_pcie(int direction, int /*pinned*/, uint64_t bytes, int /*reps*/, flyx_startup_point_result* out) {
   if (!g_mock_probe || direction < 0 || direction > 2 || !out) return -1;
   g_mock_probe->pcie_calls[direction]++;
   *out = {};
   out->ok = 1;
   if (direction == 0) out->min_ms = 0.64;       // 32 MiB / 0.64 ms = 52.4288 GB/s
   else if (direction == 1) out->min_ms = 0.70;  // 32 MiB / 0.70 ms = 47.9349 GB/s
-  else out->min_ms = 0.16;                      // 2 * 64 MiB / 0.16 ms = 838.8608 GB/s
+  else {
+    g_mock_probe->d2d_bytes = bytes;
+    out->min_ms = 2.0 * double(bytes) / g_mock_probe->d2d_bytes_per_ms;  // read + write of each byte
+  }
   out->max_ms = out->min_ms;
   out->sample_count = 3;
   return 0;
@@ -1426,8 +1474,8 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   out->cpu_gpu_order = g_mock_probe->pf_cpu_gpu_order;
   out->exact_situ = g_mock_probe->pf_exact_situ;
   out->link = 52.0e9;
-  out->link_mapped = 53.0e9;
-  out->host_read_measured = 51.0e9;
+  out->link_mapped = g_mock_probe->pf_link_mapped;
+  out->host_read_measured = g_mock_probe->pf_host_read_measured;
   out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (vec)!
   out->hybrid_dot[0] = 90.0e9;    // Unrelated vec kernel â€” MUST NOT be picked via std::max!
   out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel â€” MUST be picked!
@@ -1502,24 +1550,28 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(sp1.host_pin_alloc_bytes_per_ms <= double(128ull << 20) / 4.0);
   CHECK(sp1.query_metric(MetricId::kHostPinAllocBpms) == sp1.host_pin_alloc_bytes_per_ms);
   {
-    bool v3_file = false;
+    bool v4_file = false;
     for (const auto& e : std::filesystem::directory_iterator(tmp_dir, ec)) {
-      v3_file = v3_file || e.path().filename().string().rfind("hw_profile_v3_", 0) == 0;
+      v4_file = v4_file || e.path().filename().string().rfind("hw_profile_v4_", 0) == 0;
     }
-    CHECK(v3_file);
+    CHECK(v4_file);
   }
   CHECK(st.plan_facts_calls == 1);
   CHECK(st.event_ovh_calls == 1);
 
-  // P3: real D2D HBM rate = 2 * 64 MiB / 0.16 ms = 838.8608e6 B/ms (NOT hardcoded 600e6!).
-  const double expected_hbm = 2.0 * double(64ull << 20) / 0.16;
+  // P3: the real D2D rate (NOT a hardcoded 600e6), timed on two buffers of 1/32 of the 16 GiB each, past any L2.
+  CHECK(st.d2d_bytes == (16ull << 30) / 32);
+  const double expected_hbm = st.d2d_bytes_per_ms;
   CHECK(std::fabs(sp1.gpu_hbm_bytes_per_ms - expected_hbm) < 1.0);
   // P2: active rounds=1 selected (28 GB/s, 140 GFLOP/s), NOT std::max across rounds=0 (90 GB/s, 500 GFLOP/s)!
   CHECK(std::fabs(sp1.cpu_cold_bytes_per_ms - 28.0e6) < 1.0);
   CHECK(std::fabs(sp1.cpu_cold_flops_per_ms - 140.0e6) < 1.0);
   CHECK(!sp1.cpu_cold_bit_exact_with_gpu);  // rounds=1 (q8): ggml AVX CPU != GPU dp4a warp order (Gate 4)
+  // The mapped read is link_mapped's; host_read_measured (a dense layer's round GEMV over mapped pages) is its own.
   CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 53.0e6) < 1.0);
-  CHECK(std::fabs(sp1.host_read_bytes_per_ms - 51.0e6) < 1.0);
+  CHECK(std::fabs(sp1.host_read_bytes_per_ms - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.mapped_read_bytes_per_ms() - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.dense_host_read_bytes_per_ms - 51.0e6) < 1.0);
   CHECK(std::fabs(sp1.gather_overhead_ms - 0.057) < 1e-6);
   CHECK(std::fabs(sp1.gather_save_per_cold_ms - 0.012) < 1e-6);
   CHECK(sp1.ddr_contention_curve.size() == 2);
@@ -1533,7 +1585,26 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 53.0e6) < 1.0);
   CHECK(sp1.query_metric(MetricId::kDdrContentionCurve) == 2.0);
 
-  // 3. Second populate must hit hw_profile_v3 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
+  // Canonical mapped-read unification: calibrated slow link_mapped is preserved without a 0.95*link clamp,
+  // while completely unmeasured mapped reads fall back to 0.95 * link (or 0.95 * pcie_h2d without plan_facts).
+  {
+    st.pf_host_read_measured = 0.0;
+    st.pf_link_mapped = 20.0e9;  // deliberately slower than 0.95 * 52 GB/s
+    const auto sp_slow = probe_hardware(req);
+    CHECK(std::fabs(sp_slow.host_read_bytes_per_ms - 20.0e6) < 1.0);
+    CHECK(std::fabs(sp_slow.pcie_mapped_bytes_per_ms - 20.0e6) < 1.0);
+    CHECK(std::fabs(sp_slow.mapped_read_bytes_per_ms() - 20.0e6) < 1.0);
+
+    st.pf_link_mapped = 0.0;
+    const auto sp_link_fb = probe_hardware(req);
+    CHECK(std::fabs(sp_link_fb.host_read_bytes_per_ms - 52.0e6 * 0.95) < 1.0);
+    CHECK(std::fabs(sp_link_fb.pcie_mapped_bytes_per_ms - 52.0e6 * 0.95) < 1.0);
+
+    st.pf_host_read_measured = 51.0e9;
+    st.pf_link_mapped = 53.0e9;
+  }
+
+  // 3. Second populate must hit hw_profile_v4 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
   bool cached2 = false;
   const auto sp2 = probe_hardware(req, &cached2);
   CHECK(cached2);
@@ -1557,6 +1628,8 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
     req_no_pf.api = &api_no_pf;
     const auto sp_no_pf = probe_hardware(req_no_pf);
     CHECK(!sp_no_pf.cpu_cold_bit_exact_with_gpu);
+    CHECK(std::fabs(sp_no_pf.host_read_bytes_per_ms - sp_no_pf.pcie_h2d_bytes_per_ms * 0.95) < 1.0);
+    CHECK(std::fabs(sp_no_pf.pcie_mapped_bytes_per_ms - sp_no_pf.host_read_bytes_per_ms) < 1.0);
   }
   st.plan_facts_ret = -1;
   {
@@ -1584,6 +1657,63 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
 
   g_mock_probe = nullptr;
   std::filesystem::remove_all(tmp_dir, ec);
+}
+
+// The D2D memory probe reads any rate the event timer resolves, with no ceiling (memory past 8 TB/s reads as is), on
+// buffers sized past any last-level cache, and skips itself on a card without the free memory for them.
+void test_hbm_probe_unclipped_sized_against_free_memory() {
+  MockProbeBackendState st{};
+  g_mock_probe = &st;
+  flyx_backend_api api{};
+  api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  api.struct_size = sizeof(api);
+  api.name = "mock_cuda";
+  api.probe = mock_probe_dev;
+  api.startup_measure_pcie = mock_startup_pcie;
+  api.startup_measure_event_overhead = mock_event_overhead;
+  HardwareProbeRequest req{};
+  req.api = &api;  // no cache_dir: every call probes
+  const auto hbm_source = [](const HardwareSpeeds& sp) { return sp.param_stamps[size_t(SpeedParam::hbm)].source; };
+
+  // 20 TB/s on a card of 192 GiB: past the 8 TB/s the probe once clipped every reading to.  Its buffers of 6 GiB
+  // (1/32 of its memory, 48x a 128 MiB L2) copy in 0.64 ms, 80 event-timer floors.
+  st.mem_total = 192ull << 30;
+  st.mem_free = 180ull << 30;
+  st.d2d_bytes_per_ms = 20.0e9;
+  HardwareSpeeds sp = probe_hardware(req);
+  CHECK(st.pcie_calls[2] == 1);
+  CHECK(st.d2d_bytes == (192ull << 30) / 32);
+  CHECK(std::fabs(sp.gpu_hbm_bytes_per_ms - 20.0e9) <= 1e-9 * 20.0e9);
+  CHECK(hbm_source(sp) == ParamProvenance::kProbe);
+  CHECK(std::fabs(sp.gpu_launch_overhead_ms - 0.008) < 1e-12);  // measured first: it is the copy's resolution
+
+  // The mock's 16 GiB card: buffers of 512 MiB (1/32 of its memory, 4x any L2 of its card).
+  st.mem_total = 16ull << 30;
+  st.mem_free = 15ull << 30;
+  constexpr uint64_t kBuffer = (16ull << 30) / 32;
+
+  // A copy shorter than 10 event-timer floors (2 * 512 MiB at 1e13 B/ms is ~0.1 us): dropped, never clipped.
+  st.d2d_bytes_per_ms = 1.0e13;
+  sp = probe_hardware(req);
+  CHECK(st.pcie_calls[2] == 2);
+  CHECK(st.d2d_bytes == kBuffer);
+  CHECK(sp.gpu_hbm_bytes_per_ms == 600.0e6);  // the unmeasured device's prior
+  CHECK(hbm_source(sp) == ParamProvenance::kPrior);
+
+  // A card whose free memory holds the pair only 4x over is probed; one with less is not (never an OOM).
+  st.d2d_bytes_per_ms = 838.8608e6;
+  st.mem_free = 4 * 2 * kBuffer;
+  sp = probe_hardware(req);
+  CHECK(st.pcie_calls[2] == 3);
+  CHECK(std::fabs(sp.gpu_hbm_bytes_per_ms - 838.8608e6) < 1.0);
+  st.mem_free = 4 * 2 * kBuffer - 1;
+  sp = probe_hardware(req);
+  CHECK(st.pcie_calls[2] == 3);  // skipped
+  CHECK(st.pcie_calls[0] == 4);  // the PCIe probes still ran
+  CHECK(sp.gpu_hbm_bytes_per_ms == 600.0e6);
+  CHECK(hbm_source(sp) == ParamProvenance::kPrior);
+
+  g_mock_probe = nullptr;
 }
 
 void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
@@ -1896,9 +2026,8 @@ void test_a3_calibration_polluted_windows_fit_nothing() {
 // A3 calibration: clean windows fit exactly what they identify.  (Synthetic formula inputs.)
 void test_a3_calibration_clean_windows() {
   const HardwareSpeeds base = make_test_speeds();
-  // 1. Copies alone fit H2D and D2H; an exclusive staging wall window fits staging, and only staging: copies in a
-  //    window with any staging beside them shared host DDR with it (the header's contract), even when the staging's
-  //    own span was exclusive of DMA.
+  // 1. Copies alone fit H2D and D2H; copies in a window with any staging beside them shared host DDR with it and
+  //    stay unfitted (staging itself is probed at load, never fitted from online worker sums).
   {
     HardwareSpeeds sp = base;
     ExecutionMetrics m;
@@ -1915,9 +2044,8 @@ void test_a3_calibration_clean_windows() {
     HardwareSpeeds st = base;
     m.stage_bytes = 64ull << 20;
     m.stage_ms = 3.0;  // 22.4 MB/ms against 14
-    m.stage_exclusive = true;
-    CHECK(st.ingest(m));
-    CHECK(st.stage_bytes_per_ms > base.stage_bytes_per_ms);
+    CHECK(!st.ingest(m));
+    CHECK(st.stage_bytes_per_ms == base.stage_bytes_per_ms);
     CHECK(st.pcie_h2d_bytes_per_ms == base.pcie_h2d_bytes_per_ms);
     CHECK(st.pcie_d2h_bytes_per_ms == base.pcie_d2h_bytes_per_ms);
   }
@@ -2108,17 +2236,6 @@ void test_a3_calibration_version_and_price_revision() {
       CHECK(sp.price_revision == held.price_revision + 1 && sp.version == held.version);
       CHECK(sp.online_samples == held.online_samples + 1);
     }
-    {
-      HardwareSpeeds sp = held;
-      ExecutionMetrics m = n;
-      m.stage_bytes = 64ull << 20;
-      m.stage_ms = 3.0;  // 22.4 MB/ms against 14
-      m.stage_exclusive = true;
-      CHECK(sp.ingest(m));
-      CHECK(sp.stage_bytes_per_ms > held.stage_bytes_per_ms);
-      CHECK(sp.gemm_anchors[1].flops_per_ms == held.gemm_anchors[1].flops_per_ms);
-      CHECK(sp.price_revision == held.price_revision + 1);
-    }
   }
   // 6. A fit that lands where it started revises nothing: every rate observed at exactly its current price.  A wide
   //    pass still counts as a wide sample (the first one's brisk step is spent).
@@ -2135,7 +2252,6 @@ void test_a3_calibration_version_and_price_revision() {
     ExecutionMetrics s;
     s.stage_bytes = 28000000;  // 14 MB/ms
     s.stage_ms = 2.0;
-    s.stage_exclusive = true;
     CHECK(!sp.ingest(s));
     ExecutionMetrics d;
     d.rows = 1;
@@ -4343,6 +4459,7 @@ int main() {
   test_m0_tight_pinned_fast_fallback_and_session_resident_no_host();
   test_m3_single_copy_3tier_decode_and_1m_hybrid_kv();
   test_p1_hardware_metric_registry_and_single_probe_audit();
+  test_hbm_probe_unclipped_sized_against_free_memory();
   test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe();
   test_a3_calibration_polluted_windows_fit_nothing();
   test_a3_calibration_clean_windows();

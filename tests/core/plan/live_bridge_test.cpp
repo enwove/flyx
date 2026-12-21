@@ -473,6 +473,95 @@ void test_kept_tables_match_fresh() {
   same_as_fresh(plan::plan_live_step(st), "kept tables: other device copies answer as a fresh index");
 }
 
+void test_hardware_probe_of_unification_and_host_wiring() {
+  using I = plan::formula::SingleGpuIds;
+  constexpr uint64_t kDevBytes = 8ull << 30;
+  constexpr uint64_t kGranule = 2ull << 20;
+
+  // 1. Canonical mapped-read rate agreement across all precedence cases.
+  {
+    // Slow measured link_mapped (pcie_mapped_bytes_per_ms) must NOT be overridden by 0.95 * pcie_h2d.
+    plan::HardwareSpeeds sp = plan::HardwareSpeeds::conservative_defaults();
+    sp.pcie_h2d_bytes_per_ms = 50e6;
+    sp.host_read_bytes_per_ms = 0.0;
+    sp.pcie_mapped_bytes_per_ms = 12e6;
+    const plan::HardwareProbe hw = plan::hardware_probe_of(sp, kDevBytes, kGranule);
+    const plan::formula::Link* inp = hw.topo.find_in_place_link(I::kHostPinned, I::kDevice);
+    check(inp != nullptr && std::abs(inp->bandwidth_bps - sp.mapped_read_bytes_per_ms() * 1e3) < 1e-3 &&
+              std::abs(inp->bandwidth_bps - 12e9) < 1e-3,
+          "hardware_probe_of uses HardwareSpeeds::mapped_read_bytes_per_ms (slow pcie_mapped preserved)");
+  }
+  {
+    // Measured host_read_bytes_per_ms wins over stale pcie_mapped_bytes_per_ms.
+    plan::HardwareSpeeds sp = plan::HardwareSpeeds::conservative_defaults();
+    sp.pcie_h2d_bytes_per_ms = 50e6;
+    sp.host_read_bytes_per_ms = 18e6;
+    sp.pcie_mapped_bytes_per_ms = 30e6;
+    const plan::HardwareProbe hw = plan::hardware_probe_of(sp, kDevBytes, kGranule);
+    const plan::formula::Link* inp = hw.topo.find_in_place_link(I::kHostPinned, I::kDevice);
+    check(inp != nullptr && std::abs(inp->bandwidth_bps - sp.mapped_read_bytes_per_ms() * 1e3) < 1e-3 &&
+              std::abs(inp->bandwidth_bps - 18e9) < 1e-3,
+          "hardware_probe_of prefers measured host_read_bytes_per_ms identically to HardwareSpeeds");
+  }
+  {
+    // Unmeasured mapped rate falls back to 0.95 * pcie_h2d.
+    plan::HardwareSpeeds sp = plan::HardwareSpeeds::conservative_defaults();
+    sp.pcie_h2d_bytes_per_ms = 40e6;
+    sp.host_read_bytes_per_ms = 0.0;
+    sp.pcie_mapped_bytes_per_ms = 0.0;
+    const plan::HardwareProbe hw = plan::hardware_probe_of(sp, kDevBytes, kGranule);
+    const plan::formula::Link* inp = hw.topo.find_in_place_link(I::kHostPinned, I::kDevice);
+    check(inp != nullptr && std::abs(inp->bandwidth_bps - sp.mapped_read_bytes_per_ms() * 1e3) < 1e-3 &&
+              std::abs(inp->bandwidth_bps - 38e9) < 1e-3,
+          "hardware_probe_of falls back to 0.95 * pcie_h2d when unmeasured");
+  }
+
+  // 2. Host DDR contention curve wiring into Host_DDR bus.
+  {
+    plan::HardwareSpeeds sp = plan::HardwareSpeeds::conservative_defaults();
+    sp.pcie_h2d_bytes_per_ms = 25e6;
+    sp.host_read_bytes_per_ms = 20e6;
+    sp.pcie_mapped_bytes_per_ms = 20e6;
+    sp.stage_bytes_per_ms = 20e6;
+    sp.decode_copy_bytes_per_ms = 20e6;
+    sp.ddr_contention_curve.clear();
+    sp.ddr_contention_curve.push_back({4, 20e6, 55e6});  // 75 GB/s joint DDR read (> 2 * 20 GB/s stage)
+    const plan::HardwareProbe hw = plan::hardware_probe_of(sp, kDevBytes, kGranule);
+    const plan::formula::BusGroup* ddr = hw.topo.bus(I::kHostDdr);
+    const double expected_ddr_bps =
+        std::max({sp.effective_host_ddr_bytes_per_ms() * 1e3, sp.mapped_read_bytes_per_ms() * 1e3,
+                  sp.cpu_cold_bytes_per_ms * 1e3});
+    check(ddr != nullptr && std::abs(expected_ddr_bps - 75e9) < 1.0 && std::abs(ddr->bandwidth_bps - expected_ddr_bps) < 1.0,
+          "hardware_probe_of wires ddr_contention_curve into Host_DDR shared bus");
+  }
+
+  // 3. Host CPU ComputeDevice wiring & Gate 4 bit_exact_with_gpu flag.
+  {
+    plan::HardwareSpeeds sp = plan::HardwareSpeeds::conservative_defaults();
+    sp.cpu_cold_bytes_per_ms = 0.0;
+    const plan::HardwareProbe no_cpu = plan::hardware_probe_of(sp, kDevBytes, kGranule);
+    check(no_cpu.devices.size() == 1 && !no_cpu.devices[0].is_cpu,
+          "hardware_probe_of omits CPU device when cpu_cold_bytes_per_ms == 0");
+
+    sp.cpu_cold_bytes_per_ms = 75e6;
+    sp.cpu_cold_flops_per_ms = 2e9;
+    sp.cpu_cold_bit_exact_with_gpu = true;
+    const plan::HardwareProbe exact_cpu = plan::hardware_probe_of(sp, kDevBytes, kGranule);
+    check(exact_cpu.devices.size() == 2 && exact_cpu.devices[1].is_cpu && exact_cpu.devices[1].bit_exact_with_gpu &&
+              std::abs(exact_cpu.devices[1].mem_bw_bps - 75e9) < 1.0 &&
+              std::abs(exact_cpu.devices[1].op(plan::formula::OpKind::kMoe, plan::formula::DtypeBucket::kWide)
+                           .flops_per_ms(1.0, 0.0) -
+                       2e9) < 1.0,
+          "hardware_probe_of wires CPU ComputeDevice bandwidth, FLOPs and Gate 4 exact flag");
+
+    sp.cpu_cold_bit_exact_with_gpu = false;
+    const plan::HardwareProbe non_exact_cpu = plan::hardware_probe_of(sp, kDevBytes, kGranule);
+    check(non_exact_cpu.devices.size() == 2 && non_exact_cpu.devices[1].is_cpu &&
+              !non_exact_cpu.devices[1].bit_exact_with_gpu,
+          "hardware_probe_of propagates cpu_cold_bit_exact_with_gpu = false for Gate 4 refusal");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -482,5 +571,6 @@ int main() {
   test_plan_live_step();
   test_qwen_scale_narrow();
   test_kept_tables_match_fresh();
+  test_hardware_probe_of_unification_and_host_wiring();
   return flyx::test::finish("live_bridge_test");
 }

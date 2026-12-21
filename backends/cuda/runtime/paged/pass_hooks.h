@@ -145,6 +145,7 @@ class PagedPassScope {
   int active_step_ = -1;
   int pending_tail_step_ = -1;
   uint8_t* base_ = nullptr;
+  size_t active_ws_bytes_ = 0;
   const void* last_zeroed_sc_ = nullptr;
   StepLists active_lists_;
   StepPreflight preflight_;

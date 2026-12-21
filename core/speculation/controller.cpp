@@ -30,7 +30,8 @@ void SpecController::reset(const std::vector<int>* widths, const std::vector<int
   bonus_n_.assign(rounds, 0.0);
   bonus_at_sum_.assign(rounds, {});
   bonus_at_n_.assign(rounds, {});
-  tree_idle_.assign(rounds, 0);
+  reach_sum_.assign(rounds, {});
+  reach_n_.assign(rounds, {});
   since_.assign(rounds, kWiderProbe);
   if (!shared) {
     own_ = std::make_unique<SharedTokens>();
@@ -66,10 +67,11 @@ double SpecController::accept_at(int drafter, int i, bool drafter_estimate) cons
   return std::min(1.0, m + kUcb * std::sqrt(m * (1 - m) / n));
 }
 
-double SpecController::expected_tokens(int drafter, int width, bool drafter_estimate) const {
+double SpecController::expected_tokens(int drafter, int width, bool drafter_estimate, int hopeful_from) const {
   double e = 1, p = 1;
   for (int i = 0; drafter >= 0 && i < width && i < kPositions; ++i) {
-    p *= accept_at(drafter, i, drafter_estimate);
+    const double a = accept_at(drafter, i, drafter_estimate);
+    p *= i < hopeful_from ? a : std::max(a, accept_at(drafter, i, !drafter_estimate));
     e += p;
   }
   return e;
@@ -78,14 +80,36 @@ double SpecController::expected_tokens(int drafter, int width, bool drafter_esti
 double SpecController::round_tokens(size_t i, bool drafter_estimate) const {
   const int d = (*drafters_)[i];
   if (!tree(i)) return expected_tokens(d, (*widths_)[i], drafter_estimate);
-  // the prior: what the engine's sessions' rounds of this tree added (SharedTokens), kBonusPrior before any
-  const double bonus = (shared_->mean(i, kBonusPrior, kGuessRounds) + bonus_sum_[i]) / (1 + bonus_n_[i]);
-  // over where the trunk stops: k of its drafts accepted (P: the chain's), the branches' tokens after that k
+  // A drafter's tree holds each of its narrower trees: best first, the drafts a tree of fewer takes are its first.  So
+  // it accepts as many drafts as they do, whatever its own rounds have shown (a tree read seldom, its estimate a few
+  // rounds old or its prior, against one read every round).
+  double e = tree_tokens(i, drafter_estimate);
+  for (size_t j = 0; j < widths_->size(); ++j)
+    if (j != i && tree(j) && (*drafters_)[j] == d && (*widths_)[j] < (*widths_)[i])
+      e = std::max(e, tree_tokens(j, drafter_estimate));
+  return e;
+}
+
+double SpecController::tree_tokens(size_t i, bool drafter_estimate) const {
+  const int d = (*drafters_)[i];
+  // What the tree's branches add and how far its trunk reaches are the engine's sessions' account of it (SharedTokens:
+  // kBonusPrior and a whole trunk before any), counting as kGuessRounds of the session's own rounds of it: they are
+  // the drafter's and its calibration's, alike from one reply to the next, which a reply's few rounds of a tree read
+  // seldom would only make noisy (one round that drafted well and a tree of 9 chosen over a tree of 15 for the rest of
+  // the reply); what the text allows now is the chain's moving average.
+  const double bonus =
+      (kGuessRounds * shared_->mean(i, kBonusPrior, kGuessRounds) + bonus_sum_[i]) / (kGuessRounds + bonus_n_[i]);
+  // over where the trunk stops: k of its drafts accepted (P: the trunk reaching draft k and the chain accepting it),
+  // the branches' tokens after that k
   const int trunk = std::min((*trunks_)[i], kPositions);
+  std::array<double, kPositions + 1> reach0{}, bonus0{};
+  shared_->tree_means(i, trunk + 1, bonus, kGuessRounds, reach0.data(), bonus0.data());
   double e = 0, p = 1;  // p: the trunk's first k accepted
   for (int k = 0; k <= trunk; ++k) {
-    const double next = k < trunk && d >= 0 ? accept_at(d, k, drafter_estimate) : 0.0;
-    const double b = (bonus + bonus_at_sum_[i][size_t(k)]) / (1 + bonus_at_n_[i][size_t(k)]);
+    const size_t at = size_t(k);
+    const double reach = (kGuessRounds * reach0[at] + reach_sum_[i][at]) / (kGuessRounds + reach_n_[i][at]);
+    const double next = k < trunk && d >= 0 ? reach * accept_at(d, k, drafter_estimate) : 0.0;
+    const double b = (kGuessRounds * bonus0[at] + bonus_at_sum_[i][at]) / (kGuessRounds + bonus_at_n_[i][at]);
     e += p * (1 - next) * (1 + k + b);
     p *= next;
   }
@@ -183,14 +207,24 @@ int SpecController::preview(int context, int max_width, bool allow_trees, bool* 
       }
     }
   }
-  // A tree its drafter has not drafted for kTreeProbe of its rounds drafts this one (the one idle longest).
+  // A tree of the chosen round's drafter other than it drafts this round once its probe is due (the one idle longest),
+  // whether the round chosen is a chain or another of its trees: a tree no round of which is read keeps the estimate
+  // it had, which its rounds alone correct.  Due once kTreeProbe of its drafter's rounds went by without it over the
+  // engine's sessions (a reply of a few dozen rounds never counts that many of its own), as many times more as it
+  // costs more than the round chosen: a tree's probes take under 1/kTreeProbe of the time however much dearer it grows
+  // (a tree of 62 ms at 12K tokens against a chain of 40).  None sooner: a tree's price at a long context is the load's
+  // until its rounds are read, often far below what they take, so a probe priced by it would cost a short reply most
+  // of its rounds.
   const int drafter = best >= 0 ? (*drafters_)[size_t(best)] : -1;
-  if (!retrying && allow_trees && drafter >= 0 && !tree(size_t(best))) {
-    int probe = -1;
-    for (size_t i = 0; i < widths_->size(); ++i)
-      if (tree(i) && (*drafters_)[i] == drafter && (*widths_)[i] <= max_width && tree_idle_[i] >= kTreeProbe &&
-          (probe < 0 || tree_idle_[i] > tree_idle_[size_t(probe)]))
-        probe = static_cast<int>(i);
+  if (!retrying && allow_trees && drafter >= 0) {
+    const double best_ms = cost(size_t(best), context);
+    int probe = -1, probe_idle = 0;
+    for (size_t i = 0; i < widths_->size(); ++i) {
+      if (!tree(i) || int(i) == best || (*drafters_)[i] != drafter || (*widths_)[i] > max_width) continue;
+      const int idle = shared_->tree_idle(i);
+      if (idle >= kTreeProbe * std::max(1.0, cost(i, context) / best_ms) && (probe < 0 || idle > probe_idle))
+        probe = static_cast<int>(i), probe_idle = idle;
+    }
     if (probe >= 0) {
       best = probe;
       retrying = true;  // the tree's turn: no wider chain this round
@@ -226,7 +260,7 @@ void SpecController::commit(size_t round, int context) {
     if (it != untried_.end()) untried_.erase(it);
   }
   for (size_t i = 0; i < widths_->size(); ++i) {
-    if (tree(i) && (*drafters_)[i] == drafter) tree_idle_[i] = i == round ? 0 : tree_idle_[i] + 1;
+    if (tree(i) && (*drafters_)[i] == drafter) shared_->tree_launched(i, i == round);
     since_[i] = i == round ? 0 : std::min(since_[i] + 1, kWiderProbe);
   }
   for (int d = 0; d < static_cast<int>(idle_.size()); ++d) {
@@ -242,7 +276,7 @@ void SpecController::commit(size_t round, int context) {
   }
 }
 
-void SpecController::observe(size_t round, int accepted, int trunk_accepted) {
+void SpecController::observe(size_t round, int accepted, int trunk_accepted, int trunk) {
   const int drafter = (*drafters_)[round];
   if (drafter < 0) {
     if (!idle_.empty()) ++plain_seen_;
@@ -267,8 +301,14 @@ void SpecController::observe(size_t round, int accepted, int trunk_accepted) {
     const size_t k = size_t(std::clamp(trunk_accepted, 0, kPositions));
     bonus_at_sum_[round][k] = kBonusKeep * bonus_at_sum_[round][k] + more;
     bonus_at_n_[round][k] = kBonusKeep * bonus_at_n_[round][k] + 1;
-    width = (*trunks_)[round];
-    accepted = trunk_accepted;
+    // this round's trunk: as long as its result's chain rows (a static trunk's every round)
+    width = std::clamp(trunk < 0 ? (*trunks_)[round] : trunk, 0, std::min((*trunks_)[round], kPositions));
+    accepted = std::min(trunk_accepted, width);
+    shared_->add_tree(round, accepted, width, more);  // how far its trunk reached, and its branches there
+    for (int j = 0; j <= accepted; ++j) {  // the trunk accepted j drafts or more: did it reach past its j-th?
+      reach_sum_[round][size_t(j)] = kBonusKeep * reach_sum_[round][size_t(j)] + (j < width ? 1.0 : 0.0);
+      reach_n_[round][size_t(j)] = kBonusKeep * reach_n_[round][size_t(j)] + 1;
+    }
   }
   for (int i = 0; i < width && i < kPositions; ++i) {
     if (i > accepted) break;  // drafts after the first rejection say nothing

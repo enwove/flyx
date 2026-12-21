@@ -21,8 +21,6 @@ inline size_t align256(size_t n) noexcept { return sparse_align(n); }
 
 // move_home_rows' calls by the home's tier (home_moves_for_test): relaxed counters, a call each, never per row.
 std::atomic<uint64_t> g_home_moves[3]{};
-// reconcile_home_bytes' checks and mismatches (home_reconcile_for_test): at allocation, never on a hot path.
-std::atomic<uint64_t> g_home_checked{0}, g_home_mismatched{0};
 
 }  // namespace
 
@@ -55,32 +53,15 @@ SparseKvHome qsa_exact_home(const QsaCache& c, int cap) {
   return h;
 }
 
-SparseHomeBudget sparse_home_budget(const flyx_seq* s) {
-  SparseHomeBudget budget;
-  if (!s) return budget;
-  for (const KvBuf& b : s->kv) {
-    if (b.qsa_host()) budget.add(qsa_exact_home(b.qsa, s->cap).indexer);
-    else if (b.pageable && b.k_page) budget.add(strata_page_home(b).indexer);
-  }
-  return budget;
-}
-
 void reconcile_home_bytes(const SparseKvHome& home, const HomeAllocated& allocated, bool verbose,
                           const char* where) noexcept {
-  g_home_checked.fetch_add(1, std::memory_order_relaxed);
-  if (home_bytes_match(home.indexer, allocated)) return;
-  g_home_mismatched.fetch_add(1, std::memory_order_relaxed);
-  if (!verbose) return;
+  if (!verbose || home_bytes_match(home.indexer, allocated)) return;
   auto side = [](size_t v) { return v == kUnknownBytes ? -1.0 : double(v); };
   std::fprintf(stderr,
                "flyx-cuda: sparse home accounting (%s, indexer %d): reports host %zu / device %zu bytes, allocated "
                "host %.0f / device %.0f (-1: not measured)\n",
                where ? where : "?", int(home.indexer.kind), home.indexer.host_bytes, home.indexer.device_bytes,
                side(allocated.host), side(allocated.device));
-}
-
-HomeReconcileCounts home_reconcile_for_test() {
-  return {g_home_checked.load(std::memory_order_relaxed), g_home_mismatched.load(std::memory_order_relaxed)};
 }
 
 TransferLanes* paged_lanes(const flyx_bmodel* m) noexcept { return m && m->paged ? &m->paged->lanes() : nullptr; }

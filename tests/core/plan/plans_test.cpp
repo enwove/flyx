@@ -1,7 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Exercise the load's plan builder with a chain drafter.  Check refusal, optional plans and OOM propagation with a
-// backend that only lowers programs.
+// Exercise the load's plan builder with a chain drafter.  Check refusal, optional plans, OOM propagation, a pinned
+// width's tree (--width N --draft-trees) and the vision plan's rows (the model's own most patches) with a backend that
+// only lowers programs.
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -9,11 +11,13 @@
 
 #include "core/exec/plans.h"
 #include "core/plan/plans.h"
+#include "models/vision/preprocess.h"
 #include "tests/common/check.h"
 
 struct flyx_bmodel {};
 struct flyx_plan {
   int width, drafter_block, tree;  // what the fake backend lowered
+  int phase = FLYX_PHASE_ROUND, max_rows = 0;
 };
 
 using namespace flyx;
@@ -23,6 +27,7 @@ namespace {
 constexpr int kDrafterBlock = 7;
 bool g_takes_drafter = true;  // the backend lowers the drafter's DRAFT nodes
 std::vector<int> g_refuses;   // ... but not of these widths
+bool g_refuses_trees = false;  // ... nor as a tree
 std::string g_why = "no rounds of this drafter here";
 int g_fail_rc = -1;
 std::string g_error;
@@ -43,11 +48,12 @@ int lower(flyx_bmodel*, const flyx_program* p, flyx_plan** out) {
     if (p->nodes[i].kind == FLYX_NODE_DRAFT) {
       block = p->nodes[i].block;
       tree = p->nodes[i].arg1;
-      if (!g_takes_drafter || std::count(g_refuses.begin(), g_refuses.end(), p->width))
+      if (!g_takes_drafter || std::count(g_refuses.begin(), g_refuses.end(), p->width) ||
+          (g_refuses_trees && tree == FLYX_DRAFT_TREE))
         return g_error = g_why, g_fail_rc;
     }
   }
-  *out = new flyx_plan{p->width, block, tree};
+  *out = new flyx_plan{p->width, block, tree, p->phase, p->max_rows};
   return 0;
 }
 void plan_free(flyx_plan* p) { delete p; }
@@ -68,10 +74,12 @@ flyx_backend_api fake_backend() {
   return api;
 }
 
-// A model with one drafter of widths {3, 7, 15}.
+// A model with one drafter of widths {3, 7, 15}, and an image processor where `vision` is one.
 class FakeModel final : public interfaces::Model {
  public:
+  explicit FakeModel(const interfaces::VisionAdapter* vision = nullptr) : vision_(vision) {}
   const flyx_model_desc& desc() const override { return desc_; }
+  const interfaces::VisionAdapter* vision() const override { return vision_; }
   int drafters() const override { return 1; }
   const char* drafter_name(int) const override { return "mtp"; }
   const char* drafter() const override { return drafter_name(0); }
@@ -94,6 +102,7 @@ class FakeModel final : public interfaces::Model {
 
  private:
   flyx_model_desc desc_{};
+  const interfaces::VisionAdapter* vision_ = nullptr;
 };
 
 struct Built {
@@ -163,6 +172,26 @@ int main() {
     plan::free_plans(&api, &b.plans);
   }
   {
+    // The encoder lowered for the most patches the model's image processor gives one image, no cap of core's own (the
+    // 16,384 it was lowered for before): Qwen3.5 / Qwen4's 65,536 (4096 x 4096 pixels), Muse Glimmer's and Inkling-2's
+    // 16,384; a model with no limit of its own for as many as a program's rows count.  Lowering allocates nothing for
+    // them: each encode is bounded by what the device holds then (vision_room).
+    const models::vision::Qwen35VisionAdapter qwen({});
+    const models::vision::MuseGlimmerVisionAdapter muse({});
+    const models::vision::Inkling2VisionAdapter inkling({14, 2, 64, 7, {.5f, .5f, .5f}, {.5f, .5f, .5f}});
+    const std::pair<const interfaces::VisionAdapter*, int> cases[] = {
+        {&qwen, 65536}, {&muse, 16384}, {&inkling, 16384}, {nullptr, INT32_MAX}};
+    for (const auto& [adapter, rows] : cases) {
+      const FakeModel model(adapter);
+      Built b = build(model, -1, true, false, true);
+      check(b.ok && b.plans.vision && b.plans.vision->phase == FLYX_PHASE_VISION && b.plans.vision->max_rows == rows,
+            std::string("the vision plan of ") + (adapter ? adapter->name() : "a model with no image processor") +
+                ": " + std::to_string(rows) + " patches (" +
+                (b.plans.vision ? std::to_string(b.plans.vision->max_rows) : std::string("none")) + ")");
+      plan::free_plans(&api, &b.plans);
+    }
+  }
+  {
     Built b = build(chain, -1, true, false, true);
     check(b.ok && b.plans.prefill && b.plans.vision && b.plans.adaptive.size() == 1 && b.plans.adaptive[0],
           "the load lowers prefill, vision and adaptive rounds");
@@ -200,6 +229,38 @@ int main() {
     check(built.ok && built.plans.widest_round_rows() == expect && expect >= 16,
           "a built set: its widest drafted or given round's rows (" + std::to_string(expect) + ")");
     plan::free_plans(&api, &built.plans);
+  }
+  {
+    // --width N --draft-trees: the drafter's tree of N drafts (at most FLYX_MAX_ROWS - 1) in place of its chain;
+    // without trees, its chain of N; a tree of one draft is its chain; a backend that does not draft the tree: the
+    // chain; out of memory lowering the tree: the load fails.
+    auto one = [&](const Built& b, int width, bool tree) {
+      return b.ok && b.plans.widths == std::vector<int>{width} && b.plans.drafter_trees == std::vector<bool>{tree} &&
+             b.plans.rounds.size() == 1 && b.plans.rounds[0]->width == width &&
+             (b.plans.rounds[0]->tree == FLYX_DRAFT_TREE) == tree;
+    };
+    Built b = build(chain, 11, false, true, true);
+    check(one(b, 11, true), "--width 11 --draft-trees: the drafter's tree of 11 " + str(b.plans.widths));
+    plan::free_plans(&api, &b.plans);
+    b = build(chain, 11, false, false, true);
+    check(one(b, 11, false), "--width 11 alone: its chain of 11");
+    plan::free_plans(&api, &b.plans);
+    b = build(chain, 40, false, true, true);
+    check(one(b, FLYX_MAX_ROWS - 1, true), "--width 40 --draft-trees: a tree of FLYX_MAX_ROWS - 1 drafts at most");
+    plan::free_plans(&api, &b.plans);
+    b = build(chain, 1, false, true, true);
+    check(one(b, 1, false), "--width 1 --draft-trees: a tree of one draft is the chain of one");
+    plan::free_plans(&api, &b.plans);
+    g_refuses_trees = true;
+    b = build(chain, 11, false, true, true);
+    check(one(b, 11, false), "a backend that drafts no tree for the drafter: its chain of 11");
+    plan::free_plans(&api, &b.plans);
+    g_refuses_trees = false;
+    g_oom_plan = OptionalPlan::draft_tree;
+    b = build(chain, 11, false, true, true);
+    check(!b.ok && b.plans.oom, "out of memory lowering the pinned tree: the load fails");
+    plan::free_plans(&api, &b.plans);
+    g_oom_plan = OptionalPlan::none;
   }
   return flyx::test::finish("plans_test");
 }

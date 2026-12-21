@@ -8,6 +8,9 @@ namespace flyx::cuda {
 RoundFn round_ops_legacy(int dtype) {
   return round_ops_of<FQ4_0, FQ4_1, FQ5_0, FQ5_1, FQ8_0, FMXFP4, FQ2_0>(dtype);
 }
+RoundWideFn round_wide_ops_legacy(int dtype) {
+  return round_wide_of<FQ4_0, FQ4_1, FQ5_0, FQ5_1, FQ8_0, FMXFP4, FQ2_0>(dtype);
+}
 bool round_warps_legacy(int dtype) {
   return round_warps_of<FQ4_0, FQ4_1, FQ5_0, FQ5_1, FQ8_0, FMXFP4, FQ2_0>(dtype);
 }

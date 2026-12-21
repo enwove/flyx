@@ -67,6 +67,44 @@ nlohmann/json is ours (`third_party/nlohmann`). Differences from upstream:
   `core/render/chat.cpp` makes one for such a JSON number
   (`tests/core/render/chat_cases.py`, the 64-bit id case).  Marked `flyx:`
   in the source.
+* `jinja/lexer.cpp`: `lstrip_blocks` trims the start of a template only
+  where whitespace alone stands before its first block or comment tag;
+  upstream trimmed it whatever the template's first character was, so
+  `a{% if x %}` lost its `a`, `x   {% if x %}` its `x   ` and a template
+  opening with a newline before a tag its newline (Jinja2 keeps all three).
+  `tests/third_party/jinja/local_changes_test.cpp`.  Marked `flyx:` in the
+  source; a candidate to send upstream.
+* `jinja/runtime.cpp`: a negative index into a string counts from its end
+  (`content[-1]`), as one into a list does; upstream gave undefined, so
+  `{% if s[-1] == '\n' %}` was never true.  Strings still index bytes, as
+  everywhere in the engine (Python indexes code points).
+  `tests/third_party/jinja/local_changes_test.cpp`.  Marked `flyx:` in the
+  source; a candidate to send upstream.
+* `jinja/runtime.cpp`, `jinja/value.cpp`, `jinja/string.h`,
+  `jinja/string.cpp`: a byte taken from a string by index (`content[0]`,
+  `content[-1]`) or by slice keeps the client-text mark of the part it comes
+  from (`string::bytes_at`).  Upstream returned an indexed byte as template
+  text, so a template copying a message a byte at a time
+  (`{% for i in range(content | length) %}{{ content[i] }}{% endfor %}`)
+  wrote the client's special-token text as template text, which
+  `core/render/chat.cpp` then reads as real tokens; and it marked a slice as
+  client text only where every part of the string was, so a slice of a
+  string the template had joined to a client's (`('x' ~ content)[1:]`) lost
+  the mark too.  `tests/third_party/jinja/local_changes_test.cpp`.  Marked
+  `flyx:` in the source; a candidate to send upstream.
+* `jinja/runtime.cpp`: arithmetic as Python's.  Two integers are added,
+  subtracted, multiplied, compared and reduced (`%`) exactly in int64, the
+  remainder taking the divisor's sign (`-1 % 2` is `1`), a float's too
+  (`-5 % 3.0` is `1.0`); a zero divisor raises (`division by zero`,
+  `integer modulo by zero`, `float modulo by zero`).  Upstream computed in
+  doubles with C's `fmod`: integers past 2^53 lost digits or, held as +-inf
+  by `value_int_t`, came back from an undefined cast (`9007199254740993 - 1`
+  gave `-9223372036854775808`), the remainder took the dividend's sign, and
+  a zero divisor gave `inf`, `nan` or an undefined cast.  Left as they are:
+  a result past int64 is a float (Python's int prints every digit), and a
+  quotient by an integer past 2^53 can differ in its last digit.
+  `tests/third_party/jinja/local_changes_test.cpp`.  Marked `flyx:` in the
+  source; a candidate to send upstream.
 
 Everything else is byte-for-byte upstream.
 

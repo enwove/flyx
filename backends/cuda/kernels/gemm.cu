@@ -227,6 +227,23 @@ bool gemm_i8_row_takes(int tuning, int rows, int N, int K) {
   return false;
 }
 bool gemm_tuning_pdl(int tuning) { return tuning >= 0 && tuning < tables::kSkuCount && tables::kSkus[tuning].pdl; }
+int gemm_tuning_guess_experts(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kGuessExperts[tuning] : 0;
+}
+int gemm_tuning_prefetch_experts(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kPrefetchExperts[tuning] : 0;
+}
+
+int gemm_tuning_ahead_blocks(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kAheadBlocks[tuning] : 0;
+}
+int gemm_tuning_round_wide(int tuning) {
+  const int rows = tuning >= 0 && tuning < tables::kSkuCount ? tables::kBlocksRoundWide[tuning] : 0;
+  return rows > 16 ? rows : 16;
+}
+int gemm_tuning_rel_round_wide_least(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kRelRoundWideLeast[tuning] : 0;
+}
 
 bool gemm_tuning_skinny_l1(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount && tables::kSkus[tuning].skinny_l1;
@@ -242,6 +259,9 @@ bool gemm_skinny_l1(int tuning, int N, int K, int rows, bool listed) {
 
 size_t gemm_tuning_nvfp4_planes_at(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kSkus[tuning].nvfp4_planes_kib) << 10 : 0;
+}
+size_t gemm_tuning_nvfp4_split_floats(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kNvfp4SplitFloats[tuning]) : 0;
 }
 
 bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, uint64_t* free_bytes) {
@@ -281,6 +301,18 @@ int gemm_tuning_q8_0_pass_rows(int tuning) {
   for (int i = 0; i < tables::kQ8_0PassCount; ++i)
     if (tables::kQ8_0Pass[i].sku == s) return tables::kQ8_0Pass[i].rows;
   return INT_MAX;  // not reached: the defaults have the rule (gen_gemm_tables.py)
+}
+
+void gemm_tuning_loop_gate(int tuning, int* two, int* four) {
+  const bool own = tuning >= 0 && tuning < tables::kSkuCount;
+  *two = own ? tables::kLoopGateTwo[tuning] : 0;
+  *four = own ? tables::kLoopGateFour[tuning] : 0;
+}
+
+void gemm_tuning_attn_far(int tuning, int* round_far, int* far_pairs) {
+  const bool own = tuning >= 0 && tuning < tables::kSkuCount;
+  *round_far = own ? tables::kAttnRoundFar[tuning] : 0;
+  *far_pairs = own ? tables::kAttnFarPairs[tuning] : 0;
 }
 
 int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* arch_cc,
@@ -641,6 +673,13 @@ void gemm_fp4_presplit(const uint8_t* Q, const uint8_t* S, const float* RS, int 
   else
     gemm_fp4_skinny_cfg(pick_config(opts(L).tuning, 1, N, K, rows), nullptr, K, Q, S, RS, N, K, y, ldy, rows,
                         accumulate, L);
+}
+
+// gemm_fp4's and gemm_fp4_presplit's configuration for the 2 I gate|up columns: theirs for those rows, so the GLU's g
+// and u have their bits (the same K partition and kernel).
+void gemm_fp4_glu(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int I, int K, bf16* out,
+                  int rows, int act, bool exact, const Launch& L) {
+  gemm_fp4_glu_cfg(pick_config(opts(L).tuning, 1, 2 * I, K, rows), x, ldx, Q, S, RS, I, K, out, rows, act, exact, L);
 }
 
 void gemm_fp4(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,

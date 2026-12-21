@@ -853,6 +853,93 @@ void qwen4_pretokenizer() {
   fs::remove_all(tmp, ec);
 }
 
+void padded_four_dim_tensors() {
+  namespace fs = std::filesystem;
+  const fs::path tmp = fs::temp_directory_path() / ("flyx-padded4d-test-" + std::to_string(os::process_id()));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+  auto append_u32 = [](std::vector<uint8_t>* b, uint32_t v) {
+    const size_t at = b->size();
+    b->resize(at + 4);
+    std::memcpy(b->data() + at, &v, 4);
+  };
+  auto append_u64 = [](std::vector<uint8_t>* b, uint64_t v) {
+    const size_t at = b->size();
+    b->resize(at + 8);
+    std::memcpy(b->data() + at, &v, 8);
+  };
+  auto append_str = [&](std::vector<uint8_t>* b, const std::string& s) {
+    append_u64(b, s.size());
+    b->insert(b->end(), s.begin(), s.end());
+  };
+  std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
+  append_u32(&buf, 3);  // version
+  append_u64(&buf, 5);  // 5 tensors
+  append_u64(&buf, 1);  // 1 kv pair: general.architecture
+  append_str(&buf, "general.architecture");
+  append_u32(&buf, 8);  // GGUF_TYPE_STRING
+  append_str(&buf, "muse-glimmer");
+  struct Spec {
+    const char* name;
+    std::vector<uint64_t> dims;
+  };
+  // GGUF stores fastest dim first:
+  // - 1D norm padded to 4 dims: (8, 1, 1, 1) -> [8]
+  // - 2D matrix padded to 4 dims: (8, 4, 1, 1) -> [4, 8]
+  // - 3D stack padded to 4 dims: (8, 4, 2, 1) -> [2, 4, 8]
+  // - Genuine 4D conv kernel: (2, 2, 3, 4) -> [4, 3, 2, 2]
+  // - Genuine 2D leading-1 matrix (rank=2): (8, 1) -> [1, 8]
+  const Spec specs[] = {
+      {"pad1d", {8, 1, 1, 1}},
+      {"pad2d", {8, 4, 1, 1}},
+      {"pad3d", {8, 4, 2, 1}},
+      {"conv4d", {2, 2, 3, 4}},
+      {"row1_2d", {8, 1}},
+  };
+  uint64_t off = 0;
+  std::vector<uint64_t> bytes;
+  for (const Spec& sp : specs) {
+    append_str(&buf, sp.name);
+    append_u32(&buf, uint32_t(sp.dims.size()));
+    uint64_t n = 1;
+    for (uint64_t d : sp.dims) {
+      append_u64(&buf, d);
+      n *= d;
+    }
+    append_u32(&buf, 0);  // F32
+    append_u64(&buf, off);
+    const uint64_t nb = n * 4;
+    bytes.push_back(nb);
+    off = (off + nb + 31) / 32 * 32;
+  }
+  while (buf.size() % 32 != 0) buf.push_back(0);
+  buf.resize(buf.size() + size_t(off), 0);
+  const std::string path = (tmp / "padded4d.gguf").string();
+  {
+    std::ofstream f(os::to_path(path), std::ios::binary);
+    f.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+  }
+  ModelFile::Contents c;
+  std::string err;
+  const bool ok = modelfile::read_gguf(buf.data(), buf.size(), "padded4d.gguf", &c, &err, /*need_tokenizer=*/false);
+  check(ok, "4-dim trailing-1 GGUF opens cleanly: " + err);
+  if (ok) {
+    auto expect_shape = [&](const char* name, std::initializer_list<int64_t> want) {
+      auto it = c.index.find(name);
+      const flyx_tensor_view* t = it == c.index.end() ? nullptr : &c.tensors[it->second];
+      bool eq = t && t->ndim == int32_t(want.size()) && std::equal(want.begin(), want.end(), t->shape);
+      check(eq, std::string("4-dim trailing-1 normalization: ") + name);
+    };
+    expect_shape("pad1d", {8});
+    expect_shape("pad2d", {4, 8});
+    expect_shape("pad3d", {2, 4, 8});
+    expect_shape("conv4d", {4, 3, 2, 2});
+    expect_shape("row1_2d", {1, 8});
+  }
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -873,5 +960,6 @@ int main(int argc, char** argv) {
   array_stride_bounds();
   dflash_gguf_peek_and_open(dir);
   qwen4_pretokenizer();
+  padded_four_dim_tensors();
   return flyx::test::finish("gguf_test");
 }

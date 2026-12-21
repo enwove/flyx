@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // core/plan/formula: the machine's topology, the bandwidth copies sharing links and buses get, the space a plan holds
-// on each node (and the short-prompt trim lower bound), and a pass's timeline (pure CPU, no planner).
+// on each node (and the short-prompt trim lower bound), and the canonical tree timeline evaluator (pure CPU, no
+// planner).
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -9,11 +10,14 @@
 
 #include "core/plan/formula/bandwidth.h"
 #include "core/plan/formula/space.h"
-#include "core/plan/formula/time.h"
 #include "core/plan/formula/topology.h"
+#include "core/plan/formula/tree_formula.h"
+#include "core/plan/planner/tree_index.h"
+#include "core/plan/types.h"
 #include "tests/common/check.h"
 
 using flyx::test::check;
+using namespace flyx::plan;
 using namespace flyx::plan::formula;
 
 namespace {
@@ -177,121 +181,218 @@ void test_space() {
   check(trim_lower_bound_k(175, 10, 0, 100, l2, s0).min_k == 1, "the first k under the budget");
 }
 
-TimelineStep step(double compute, uint64_t pull, uint64_t stage = 0) {
-  TimelineStep s;
-  s.compute_ms = compute;
-  s.pull_bytes = pull;
-  s.stage_bytes = stage;
-  return s;
+HardwareProbe ms_probe(const SingleGpuParams& p) {
+  HardwareProbe hw;
+  hw.topo = make_single_gpu_topology(p);
+  ComputeDevice gpu;
+  gpu.name = "GPU";
+  gpu.home_node = SingleGpuIds::kDevice;
+  gpu.local_nodes = CopySet(1u) << SingleGpuIds::kDevice;
+  gpu.mem_bw_bps = 1e18;
+  gpu.set_flat(1.0, 0.0);  // 1 flop/ms, 0 launch: flops.fixed reads directly as compute_ms
+  hw.devices.push_back(std::move(gpu));
+  return hw;
+}
+
+TreeIndex leaf_chain(const std::vector<std::pair<double, uint64_t>>& specs) {
+  TreeIndex::Builder b;
+  std::vector<int> ids;
+  for (size_t i = 0; i < specs.size(); ++i) {
+    LeafSpec l;
+    l.name = "s" + std::to_string(i);
+    l.weight_bytes = specs[i].second;
+    l.flops.fixed = specs[i].first;
+    ids.push_back(b.leaf(l));
+  }
+  return b.finish(b.sequence(ids));
 }
 
 void test_time() {
-  const HardwareTopology t = make_single_gpu_topology(ms_gpu());
+  using I = SingleGpuIds;
+  const CopySet kDev = CopySet(1u) << I::kDevice;
+  const CopySet kPin = CopySet(1u) << I::kHostPinned;
+  const CopySet kPage = CopySet(1u) << I::kHostPageable;
+  const CopySet kDisk = CopySet(1u) << I::kDisk;
 
-  // SOLVER_EXPLICIT section 3: c = [20, 5, 5], x = [0, 15, 15].  d = 1: 40; d = 2 merged (one barrier on the first
-  // two pulls): 45, worse than d = 1; d = 2 independent: 35.
-  const std::vector<TimelineStep> s3 = {step(20, 0), step(5, 15), step(5, 15)};
-  TimelineConfig c;
-  c.prefetch_depth = 1;
-  TimelineResult r = evaluate_timeline(t, s3, c);
-  check(r.finishes && near(r.total_ms, 40.0), "section 3, d = 1: 40 ms");
-  check(near(r.exposed_stall_ms, 10.0) && near(r.compute_ms, 30.0), "d = 1: 10 ms stalled before step 2");
-  c.prefetch_depth = 2;
-  c.merge_initial_pulls = true;
-  r = evaluate_timeline(t, s3, c);
-  check(near(r.total_ms, 45.0), "section 3, d = 2 merged: 45 ms");
-  check(near(r.step_stall_ms[0], 15.0) && near(r.step_stall_ms[2], 0.0), "merged: step 0 waits for pull 1");
-  c.merge_initial_pulls = false;
-  r = evaluate_timeline(t, s3, c);
-  check(near(r.total_ms, 35.0), "section 3, d = 2 independent: 35 ms");
-  check(r.lower_bound_ms <= r.total_ms && near(r.lower_bound_ms, 30.0), "the bound: 30 ms of compute");
-  check(near(r.channel_busy_ms[int(Channel::kH2D)], 30.0), "H2D busy 30 ms");
+  const HardwareProbe hw = ms_probe(ms_gpu());
+  Formula f;
+  f.unmap_ms_per_object = 0.0;
+  RequestShape req;
+  req.rows = 1;
+  req.next_expected_rows = 0;
 
-  // A tight staging ring: three 10-byte stages and pulls, stages led by one step.  Unbounded: 41 ms.  A ring of one
-  // stage: each stage waits for the previous pull, 61 ms.
-  const std::vector<TimelineStep> ring = {step(1, 10, 10), step(1, 10, 10), step(1, 10, 10)};
-  TimelineConfig rc;
-  rc.prefetch_depth = 2;
-  rc.stage_lead = 1;
-  r = evaluate_timeline(t, ring, rc);
-  check(near(r.total_ms, 41.0), "staging ring unbounded: 41 ms");
-  rc.staging_ring_bytes = 20;
-  check(near(evaluate_timeline(t, ring, rc).total_ms, 41.0), "a ring of two stages keeps up: 41 ms");
-  rc.staging_ring_bytes = 10;
-  r = evaluate_timeline(t, ring, rc);
-  check(near(r.total_ms, 61.0), "a ring of one stage: 61 ms");
-  rc.staging_ring_bytes = 5;
-  check(near(evaluate_timeline(t, ring, rc).total_ms, 61.0), "a stage larger than the ring runs alone in it");
+  // SOLVER_EXPLICIT section 3 via evaluate_tree: c = [20, 5, 5], pulls = [0 (resident), 15, 15].
+  // d = 0: every pull exposed (20 + 15 + 5 + 15 + 5 = 60 ms).
+  // d = 1: pull 1 hides under step 0, pull 2 stalls step 2 by 10 ms -> 40 ms.
+  // d = 2: pull 1 (0..15) and pull 2 (15..30) run ahead -> step 2 stalls 5 ms -> 35 ms.
+  {
+    const TreeIndex idx = leaf_chain({{20.0, 0}, {5.0, 15}, {5.0, 15}});
+    RealProbe real;
+    real.copy_sets = {kPin, kPin};
+    const LiveTables live = build_live_tables(idx.tree(), hw.topo, real.copy_sets, I::kDevice, {});
+    ResidencyDecision d;
+    d.device = 0;
+    d.leaf_place = {uint8_t(LeafPlace::kResident), uint8_t(LeafPlace::kStreamed), uint8_t(LeafPlace::kStreamed)};
 
-  // Stage and pull at once on a slow Host DDR: they share it.
-  SingleGpuParams slow = ms_gpu();
-  slow.host_ddr_bps = 1000.0;
-  const HardwareTopology st = make_single_gpu_topology(slow);
-  const std::vector<TimelineStep> two = {step(0, 10, 10), step(0, 10, 10)};
-  TimelineConfig tc;
-  tc.prefetch_depth = 2;
-  r = evaluate_timeline(t, two, tc);
-  check(near(r.total_ms, 30.0), "fast DDR: stage 1 overlaps pull 0 (30 ms)");
-  r = evaluate_timeline(st, two, tc);
-  check(near(r.total_ms, 40.0), "DDR shared by stage and pull: 40 ms (all 40 bytes cross it)");
-  check(r.lower_bound_ms <= r.total_ms, "contention never beats the bound");
+    TreeEval r = evaluate_tree(idx.tree(), live, {1, 1, 0, 0}, d, hw, real, f, req);
+    check(r.finishes && near(r.total_ms, 60.0), "d = 0: every pull exposed (60 ms)");
+    r = evaluate_tree(idx.tree(), live, {1, 1, 1, 0}, d, hw, real, f, req);
+    check(r.finishes && near(r.total_ms, 40.0), "section 3, d = 1: 40 ms");
+    check(near(r.exposed_stall_ms, 10.0) && near(r.compute_ms, 30.0), "d = 1: 10 ms stalled before step 2");
+    r = evaluate_tree(idx.tree(), live, {1, 1, 2, 0}, d, hw, real, f, req);
+    check(r.finishes && near(r.total_ms, 35.0), "section 3, d = 2: 35 ms");
+    check(r.lower_bound_ms <= r.total_ms && near(r.lower_bound_ms, 30.0), "the bound: 30 ms of compute");
+  }
 
-  // PLE prefetch: a disk read offered before the pass hides behind the solve.
-  TimelineStep ple;
-  ple.compute_ms = 10;
-  ple.disk_bytes = 100;
-  r = evaluate_timeline(t, {ple}, TimelineConfig{});
-  check(near(r.total_ms, 110.0) && near(r.exposed_stall_ms, 100.0), "no offer: the read is exposed");
-  ple.offer_ready_ms = -100.0;
-  r = evaluate_timeline(t, {ple}, TimelineConfig{});
-  check(near(r.total_ms, 10.0) && near(r.exposed_stall_ms, 0.0), "offered 100 ms before: hidden");
-  ple.offer_ready_ms = -50.0;
-  r = evaluate_timeline(t, {ple}, TimelineConfig{});
-  check(near(r.total_ms, 60.0) && near(r.step_start_ms[0], 50.0), "offered 50 ms before: half hidden");
+  // Staging ring backpressure: three 10-byte pageable leaves (1 ms compute each), d = 2.
+  // a = 0 (1 ring slot): each stage waits for the prior pull -> 61 ms.
+  // a = 1 (2 ring slots): stage overlaps prior pull -> 41 ms.
+  {
+    const TreeIndex idx = leaf_chain({{1.0, 10}, {1.0, 10}, {1.0, 10}});
+    RealProbe real;
+    real.copy_sets.assign(3, kPage);
+    const LiveTables live = build_live_tables(idx.tree(), hw.topo, real.copy_sets, I::kDevice, {});
+    ResidencyDecision d;
+    d.device = 0;
+    d.leaf_place.assign(3, uint8_t(LeafPlace::kStreamed));
 
-  // Write-back after the last step extends the pass.
-  TimelineStep wb = step(10, 0);
-  wb.writeback_bytes = 7;
-  check(near(evaluate_timeline(t, {wb}, TimelineConfig{}).total_ms, 17.0), "a write-back after the last step: 17 ms");
+    const TreeEval one = evaluate_tree(idx.tree(), live, {1, 1, 2, 0}, d, hw, real, f, req);
+    const TreeEval two = evaluate_tree(idx.tree(), live, {1, 1, 2, 1}, d, hw, real, f, req);
+    check(one.finishes && near(one.total_ms, 61.0), "a ring of one stage: 61 ms");
+    check(two.finishes && near(two.total_ms, 41.0), "a ring of two stages keeps up: 41 ms");
+    check(one.staging_ring_bytes == 10 && two.staging_ring_bytes == 20, "staging ring holds a + 1 slots");
 
-  // Tail restore: q_{i+1} = max(0, q_i + b_i - a_i), no borrowing of capacity before a release.
-  check(near(return_backlog_bytes({10, 0, 5}, {4, 20, 0}), 5.0), "backlog 6, drained, then 5 left");
-  check(near(return_backlog_bytes({0, 10}, {100, 0}), 10.0), "idle time before the release serves nothing");
-  std::vector<TimelineStep> tail = {step(10, 0), step(10, 0)};
-  tail[0].release_bytes = 5;
-  tail[1].release_bytes = 5;
-  r = evaluate_timeline(t, tail, TimelineConfig{});
-  check(near(r.return_backlog_bytes, 5.0) && near(r.exposed_return_ms, 5.0), "step 0's restore hides, step 1's shows");
-  check(near(r.total_ms, 25.0), "the pass ends with the last restore: 25 ms");
-  tail[0].release_bytes = 15;
-  r = evaluate_timeline(t, tail, TimelineConfig{});
-  check(near(r.exposed_return_ms, 10.0) && near(r.total_ms, 30.0), "10 ms of window, 20 bytes: 10 ms exposed");
-  // The window's idle capacity excludes pulls: step 2's pull occupies H2D for 6 of step 0's window's 10 ms.
-  std::vector<TimelineStep> busy = {step(10, 0), step(10, 0), step(10, 6)};
-  busy[0].release_bytes = 10;
-  r = evaluate_timeline(t, busy, TimelineConfig{});
-  check(near(r.return_backlog_bytes, 0.0), "idle 4 ms of step 0's window plus step 1's serve 10 bytes");
-  busy[0].release_bytes = 30;
-  r = evaluate_timeline(t, busy, TimelineConfig{});
-  check(near(r.return_backlog_bytes, 16.0) && near(r.total_ms, 46.0), "14 served (4 + 10), 16 exposed");
+    // Stage and pull sharing a tight Host DDR (1000 B/s total -> 500 B/s each when concurrent).
+    SingleGpuParams slow = ms_gpu();
+    slow.host_ddr_bps = 1000.0;
+    const HardwareProbe shw = ms_probe(slow);
+    const TreeIndex idx2 = leaf_chain({{0.0, 10}, {0.0, 10}});
+    RealProbe r2;
+    r2.copy_sets.assign(2, kPage);
+    const LiveTables l2 = build_live_tables(idx2.tree(), shw.topo, r2.copy_sets, I::kDevice, {});
+    ResidencyDecision d2;
+    d2.device = 0;
+    d2.leaf_place.assign(2, uint8_t(LeafPlace::kStreamed));
+    const TreeEval fast_ddr = evaluate_tree(idx2.tree(), build_live_tables(idx2.tree(), hw.topo, r2.copy_sets, I::kDevice, {}),
+                                            {1, 1, 2, 1}, d2, hw, r2, f, req);
+    const TreeEval tight_ddr = evaluate_tree(idx2.tree(), l2, {1, 1, 2, 1}, d2, shw, r2, f, req);
+    check(near(fast_ddr.total_ms, 30.0), "fast DDR: stage 1 overlaps pull 0 (30 ms)");
+    check(tight_ddr.total_ms > fast_ddr.total_ms && tight_ddr.lower_bound_ms <= tight_ddr.total_ms,
+          "shared Host DDR slows concurrent stage + pull without beating the bound");
 
-  // A copy that never moves: the pass never finishes.
-  SingleGpuParams dead = ms_gpu();
-  dead.h2d_bps = 0.0;
-  r = evaluate_timeline(make_single_gpu_topology(dead), {step(1, 5)}, TimelineConfig{});
-  check(!r.finishes && std::isinf(r.total_ms), "a pull on a rate-0 link never finishes");
-  check(evaluate_timeline(t, {}, TimelineConfig{}).total_ms == 0.0, "no steps: 0 ms");
+    // Determinism.
+    const TreeEval a1 = evaluate_tree(idx2.tree(), l2, {1, 1, 2, 1}, d2, shw, r2, f, req);
+    const TreeEval a2 = evaluate_tree(idx2.tree(), l2, {1, 1, 2, 1}, d2, shw, r2, f, req);
+    check(a1.total_ms == a2.total_ms && a1.exposed_stall_ms == a2.exposed_stall_ms &&
+              a1.per_visit_stall == a2.per_visit_stall,
+          "the same timeline twice, bit for bit");
+  }
 
-  // d = 0: each pull issued as the step before it ends (demand fetch).
-  TimelineConfig z;
-  z.prefetch_depth = 0;
-  r = evaluate_timeline(t, s3, z);
-  check(near(r.total_ms, 60.0), "d = 0: every pull exposed (20 + 15 + 5 + 15 + 5)");
+  // Prefetch offer: a disk-only weight offered before or during the pass hides its read behind the solve.
+  {
+    const TreeIndex idx = leaf_chain({{10.0, 100}});
+    RealProbe real;
+    real.copy_sets = {kDisk};
+    ResidencyDecision d;
+    d.device = 0;
+    d.leaf_place = {uint8_t(LeafPlace::kStreamed)};
+    const LiveTables no_offer = build_live_tables(idx.tree(), hw.topo, real.copy_sets, I::kDevice, {});
+    TreeEval r = evaluate_tree(idx.tree(), no_offer, {1, 1, 1, 0}, d, hw, real, f, req);
+    check(near(r.total_ms, 310.0) && near(r.exposed_stall_ms, 300.0), "no offer: disk + stage + pull exposed");
+    const LiveTables early =
+        build_live_tables(idx.tree(), hw.topo, real.copy_sets, I::kDevice, {{0, I::kDevice, 100, -10.0}});
+    r = evaluate_tree(idx.tree(), early, {1, 1, 1, 0}, d, hw, real, f, req);
+    check(near(r.total_ms, 10.0) && near(r.exposed_stall_ms, 0.0), "offered before the pass: hidden");
+    const LiveTables mid =
+        build_live_tables(idx.tree(), hw.topo, real.copy_sets, I::kDevice, {{0, I::kDevice, 100, 50.0}});
+    r = evaluate_tree(idx.tree(), mid, {1, 1, 1, 0}, d, hw, real, f, req);
+    check(near(r.total_ms, 60.0) && near(r.exposed_stall_ms, 50.0), "offered at 50 ms: waits 50 ms then computes");
+  }
 
-  // Determinism.
-  c.prefetch_depth = 2;
-  const TimelineResult a1 = evaluate_timeline(st, ring, c), a2 = evaluate_timeline(st, ring, c);
-  check(a1.total_ms == a2.total_ms && a1.step_end_ms == a2.step_end_ms, "the same timeline twice, bit for bit");
+  // Single-copy write-back before a pass (D2H).
+  {
+    const TreeIndex idx = leaf_chain({{10.0, 7}});
+    RealProbe real;
+    real.copy_sets = {kDev};  // device-only copy: dropping it writes back 7 bytes to pinned before streaming
+    const LiveTables live = build_live_tables(idx.tree(), hw.topo, real.copy_sets, I::kDevice, {});
+    ResidencyDecision d;
+    d.device = 0;
+    d.leaf_place = {uint8_t(LeafPlace::kStreamed)};
+    const TreeEval r = evaluate_tree(idx.tree(), live, {1, 1, 1, 0}, d, hw, real, f, req);
+    check(r.writeback_bytes == 7 && near(r.move_in_ms, 7.0), "single-copy eviction pays 7 ms of D2H write-back");
+  }
+
+  // Causal tail restore: idle H2D windows serve only bytes already released (no borrowing before release), and
+  // pulls inside a window reduce its idle capacity.
+  {
+    RequestShape ret_req;
+    ret_req.rows = 4;
+    ret_req.next_expected_rows = 1;  // returns to steady target after the wide step
+
+    // Two 10 ms visits: step 0 releases 5 bytes (hidden in step 1's 10 ms idle window), step 1 releases 5 bytes
+    // (after the last visit -> 5 ms exposed).  Idle time before a release serves nothing.
+    const TreeIndex idx = leaf_chain({{10.0, 5}, {10.0, 5}});
+    RealProbe real;
+    real.copy_sets = {kPin, kPin};
+    ResidencyDecision pass, target;
+    pass.device = target.device = 0;
+    // Offer ready at 0 so H2D is completely idle during both visits, and target restores both weights.
+    const LiveTables offered_live =
+        build_live_tables(idx.tree(), hw.topo, real.copy_sets, I::kDevice,
+                          {{0, I::kDevice, 5, 0.0}, {1, I::kDevice, 5, 0.0}});
+    pass.leaf_place = {uint8_t(LeafPlace::kStreamed), uint8_t(LeafPlace::kStreamed)};
+    target.leaf_place = {uint8_t(LeafPlace::kResident), uint8_t(LeafPlace::kResident)};
+    TreeEval r = evaluate_tree(idx.tree(), offered_live, {4, 4, 1, 0}, pass, hw, real, f, ret_req, &target);
+    check(near(r.exposed_return_ms, 5.0) && near(r.total_ms, 25.0),
+          "step 0's 5-byte restore hides in step 1's idle window; step 1's 5 bytes are exposed (25 ms)");
+
+    // Release only at step 1: step 0's idle window cannot be borrowed.
+    target.leaf_place = {uint8_t(LeafPlace::kStreamed), uint8_t(LeafPlace::kResident)};
+    r = evaluate_tree(idx.tree(), offered_live, {4, 4, 1, 0}, pass, hw, real, f, ret_req, &target);
+    check(near(r.exposed_return_ms, 5.0), "idle time before a release serves nothing");
+
+    // Busy H2D window: 3 visits of 10 ms; step 0 offered (releases 30 bytes to target), step 1 weightless,
+    // step 2 pulls 6 bytes at d = 1 during step 1's window [10, 20] -> 4 ms idle in step 1 + 10 ms idle in step 2 =
+    // 14 bytes served, 16 bytes exposed.
+    const TreeIndex busy = leaf_chain({{10.0, 30}, {10.0, 0}, {10.0, 6}});
+    RealProbe rb;
+    rb.copy_sets = {kPin, kPin};  // obj 0 (step 0, 30 B) and obj 1 (step 2, 6 B)
+    const LiveTables lb = build_live_tables(busy.tree(), hw.topo, rb.copy_sets, I::kDevice, {{0, I::kDevice, 30, 0.0}});
+    ResidencyDecision pb, tb;
+    pb.device = tb.device = 0;
+    pb.leaf_place = {uint8_t(LeafPlace::kStreamed), uint8_t(LeafPlace::kResident), uint8_t(LeafPlace::kStreamed)};
+    tb.leaf_place = {uint8_t(LeafPlace::kResident), uint8_t(LeafPlace::kResident), uint8_t(LeafPlace::kStreamed)};
+    r = evaluate_tree(busy.tree(), lb, {4, 4, 1, 0}, pb, hw, rb, f, ret_req, &tb);
+    check(near(r.exposed_return_ms, 16.0) && near(r.total_ms, 46.0),
+          "H2D pull occupies 6 ms of step 1's window: 14 served (4 + 10), 16 exposed (46 ms)");
+  }
+
+  // A copy that never moves (rate-0 H2D link): the pass never finishes.
+  {
+    SingleGpuParams dead = ms_gpu();
+    dead.h2d_bps = 0.0;
+    const HardwareProbe dhw = ms_probe(dead);
+    const TreeIndex idx = leaf_chain({{1.0, 5}});
+    RealProbe real;
+    real.copy_sets = {kPin};
+    const LiveTables live = build_live_tables(idx.tree(), dhw.topo, real.copy_sets, I::kDevice, {});
+    ResidencyDecision d;
+    d.device = 0;
+    d.leaf_place = {uint8_t(LeafPlace::kStreamed)};
+    const TreeEval r = evaluate_tree(idx.tree(), live, {1, 1, 1, 0}, d, dhw, real, f, req);
+    check(!r.finishes && std::isinf(r.total_ms), "a pull on a rate-0 link never finishes");
+  }
+
+  // Empty tree: 0 ms.
+  {
+    const TreeIndex empty = leaf_chain({});
+    RealProbe real;
+    const LiveTables live = build_live_tables(empty.tree(), hw.topo, {}, I::kDevice, {});
+    ResidencyDecision d;
+    d.device = 0;
+    const TreeEval r = evaluate_tree(empty.tree(), live, {1, 1, 1, 0}, d, hw, real, f, req);
+    check(r.finishes && r.total_ms == 0.0, "no steps: 0 ms");
+  }
 }
 
 }  // namespace

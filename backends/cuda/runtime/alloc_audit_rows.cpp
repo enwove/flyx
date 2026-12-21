@@ -38,6 +38,7 @@ void row_extents(const RowBufs& b, const void* base, size_t total) {
   note(b.moe_sc.pairs, "moe.pairs"), note(b.moe_sc.tasks, "moe.tasks"), note(b.moe_sc.n_tasks, "moe.n_tasks"),
       note(b.moe_sc.down_buf, "moe.down_buf"), note(b.moe_sc.q8_a, "moe.q8_a|bf16_a"), note(b.moe_sc.a4, "moe.a4");
   note(b.pre.base, "gdn.base");
+  note(b.pass_rings, "pass_rings");
   std::sort(at.begin(), at.end());
   const uintptr_t end = reinterpret_cast<uintptr_t>(base) + total;
   for (size_t i = 0; i < at.size(); ++i) {

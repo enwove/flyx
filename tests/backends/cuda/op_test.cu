@@ -1,7 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
-//   cuda_op_test            run all checks, exit 1 on any failure
+//   cuda_op_test            run all checks but the sweep of the hybrid experts' split (--filter hybrid_split), exit
+//                           1 on any failure (ctest runs it in parts: cuda_ops_<shard>, cuda_ops_inkling2_rounds)
+//   cuda_op_test --shard gemm|blocks|attention|models|gpt_oss|hybrid
+//                           a part of the run, for parallel GPU slots: the parts and the long families make the run
+//   cuda_op_test --filter inkling2_rounds          the long families (ctest's cuda_ops_inkling2_rounds)
 //   cuda_op_test --filter attention                 the attention kernels, fp8 grouped and split-KV included
 //   cuda_op_test --filter ple                      hash, packed row decoding and PLE fusion
 //   cuda_op_test --filter attn_res_mix              AttnRes mixes (standalone)
@@ -20,13 +24,51 @@
 // The tests live a family a file (op_test_*.cu); main() runs them in this order.
 #include "tests/backends/cuda/op_test.cuh"
 
+namespace flyx::optest {
+void test_attention_swa();
+void test_attention_rows_packed();
+void test_attention_flash_packed();
+void test_attention_flash_tiles();
+}  // namespace flyx::optest
+
 using namespace flyx::optest;
 
 namespace {
+void test_shortconv() {
+  test_inkling2_shortconv();
+  test_inkling2_shortconv_seqs();
+  test_inkling2_accept_seqs();
+  test_inkling2_shortconv_fold_seqs();
+  test_inkling2_context_seqs();
+}
+
+// The relative attention's long families, which test_inkling2_rounds and test_rel_attention take.
+void test_rel_rounds() {
+  test_inkling2_rel_seqs();
+  test_inkling2_rel_round();
+  test_inkling2_rel_round_far();
+}
+
+// --filter inkling2_rel_attn, --filter shortconv_res_mix_norm: their kernels' tests, the long families among them
+// (test_inkling2_rounds').
 void test_rel_attention() {
   test_inkling2_rel_prep_kv_sc();
   test_inkling2_materialize_strata();
   test_inkling2_rel_attn();
+  test_rel_rounds();
+}
+
+void test_sublayer_boundary() {
+  test_inkling2_sublayer_fusion();
+  test_inkling2_sublayer_seqs();
+}
+
+// The run's long families (docs/testing.md): no part of the run has them (ctest's parts are smoke tests, which
+// quick takes), the whole run takes them after its parts, and --filter inkling2_rounds runs them alone.  A new long
+// family goes into this list (or one like it), not into a part's.
+void test_inkling2_rounds() {
+  test_inkling2_sublayer_seqs();
+  test_rel_rounds();
 }
 
 void test_qsa_all() {
@@ -35,8 +77,6 @@ void test_qsa_all() {
     test_sparse_index_wide(false, rotary);
     test_sparse_index_wide(true, rotary);
   }
-  test_sparse_index_wide(false, true, true);
-  test_sparse_index_wide(true, true, true);
   test_sparse_index_indirection();
   test_sparse_index_prefill_tc();
   test_qsa_dynamic_tiling();
@@ -72,7 +112,14 @@ void test_attention_family() {
   test_attention(256, 64, 24, 4, 100, 2000, true, 1e7);  // the 27B's prefill chunk
   test_attention(128, 64, 48, 8, 9, 700, true, 1e6);     // G = 6 at head dim 128, rows not a multiple of two
   test_attention(128, 64, 64, 8, 16, 300, true, 1e6);    // G = 8
+  test_attention(128, 64, 32, 2, 100, 300, true, 1e6);   // G = 16 (Muse Glimmer 1.5 global: k_flash_gqa + rows_mma)
   test_attention(256, 64, 32, 4, 3, 300, true, 1e6);     // G = 8 at head dim 256
+  // Sixteen query heads a KV head at head dim 128 (Muse Glimmer 1.5 30B's global layers: 32 over 2, NoPE):
+  // attention_rows_mma from 0 keys by default (k_attention_gqa<128, 16, 1> under rows_attention=cores), 4 blocks of 4
+  // heads on grouped flash prefill.
+  test_attention(128, 0, 32, 2, 16, 300, true, 5e5);
+  test_attention(128, 0, 32, 2, 1, 1000, true, 5e5);
+  test_attention(128, 0, 32, 2, 100, 200, true, 5e5);
   // Qwen4's heads (16 over 2, 256 dims): a QSA prompt pass's dense rows on tensor cores, 1 to 16 of them
   for (int rows : {1, 2, 3, 7, 15, 16}) test_attention(256, 64, 16, 2, rows, 2048, true, 1e7);
   // Two query heads a KV head (Qwen3-0.6B, 1.7B): the per-head prefill kernel, a block a head, over several key tiles.
@@ -108,7 +155,11 @@ void test_attention_family() {
   test_attention_fp8(256, 64, 24, 4, 70, 1000, 1e7);  // G = 6, rows in several tiles of 16, the last one short
   test_attention_fp8(256, 64, 24, 4, 17, 32, 1e7);  // 17 rows at 32: window [0, 16) ends in a 1-row tile
   test_attention_fp8(128, 64, 64, 8, 9, 300, 1e6);
+  test_attention_fp8(128, 64, 32, 2, 100, 300, 1e6);  // G = 16 at head dim 128: grouped flash + rows_mma
   test_attention_fp8(128, 64, 48, 8, 9, 700, 1e6);   // G = 6 at head dim 128: the grouped kernel, 3 heads a block
+  test_attention_fp8(128, 0, 32, 2, 16, 300, 5e5);   // G = 16 at head dim 128 (Muse Glimmer 1.5 30B's global layers)
+  test_attention_fp8(128, 0, 32, 2, 1, 1000, 5e5);
+  test_attention_fp8(128, 0, 32, 2, 100, 200, 5e5);
   test_attention_fp8(128, 64, 16, 8, 37, 300, 1e6);  // G = 2 at head dim 128 (Qwen3-0.6B, 1.7B): a block a head
   test_attention_fp8(256, 64, 8, 4, 37, 300, 1e7);   // G = 2 at head dim 256: a block a head
   test_attention_fp8(256, 64, 16, 2, 7, 2048, 1e7);  // Qwen4's heads, a few dense rows of a prompt pass
@@ -119,6 +170,10 @@ void test_attention_family() {
   test_attention_tree(128, 16, 2, 300);
   test_attention_tree(128, 16, 2, 8180);
   test_attention_tree(64, 16, 4, 1000);
+  test_attention_swa();
+  test_attention_rows_packed();
+  test_attention_flash_packed();
+  test_attention_flash_tiles();
   std::printf("strata attention\n");
   test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile
@@ -128,6 +183,9 @@ void test_attention_family() {
   test_strata(128, 24, 8, 8, 2000, 2, true);   // Inkling-2's global layer, DSpark's widest round: the 2-bit CTA scan
   test_strata(256, 16, 4, 9, 700, 4, true);    // G = 4, 4 bits, rows past 8
   test_strata(128, 16, 4, 5, 500, 3, false);   // head dim 128
+  test_strata(128, 16, 2, 5, 500, 2, false);   // head dim 128, G = 8
+  test_strata(128, 32, 2, 16, 1000, 2, false); // Muse Glimmer 1.5's global layer (G = 16, DFlash2 16 rows)
+  test_strata(128, 32, 2, 5, 500, 3, true);    // Muse Glimmer 1.5's global layer, 3 bits, FP8 cache
   test_strata(64, 8, 2, 3, 300, 3, true);      // head dim 64 (the layout's shared words)
   test_strata(32, 4, 2, 5, 100, 3, false);     // the tiny model's
   // A round whose later rows fill one split more than its first (129 keys after 128, 257 after 256): their splits are
@@ -136,9 +194,11 @@ void test_attention_family() {
   test_strata(256, 24, 4, 7, 252, 3, true);    // 253..259 keys, 3 bits: the scan several warps run together
   test_strata(256, 16, 4, 15, 114, 4, false);  // 115..129 keys: every row but the last ends past the last one's 96
   test_strata(32, 4, 2, 5, 125, 2, true);      // the tiny model's, 126..130 keys
-  // The 2-bit scan of every row count, CTA-packed and a warp each: Inkling-2's global layer (G = 3), the 27B's (G = 6).
+  // The 2-bit scan of every row count, CTA-packed and a warp each: Inkling-2's global layer (G = 3), the 27B's (G = 6),
+  // and Muse Glimmer 1.5's (G = 16).
   test_strata_cta2_rows(128, 24, 8, 2001);
   test_strata_cta2_rows(256, 24, 4, 1999);
+  test_strata_cta2_rows(128, 32, 2, 2001);
   test_pageable_kv_ops();
   test_ring_publish();
   // Every head dim the kernels take (the backend loads no other): decode, a prefill chunk on the tensor cores, and
@@ -174,23 +234,31 @@ int report_result() {
 
 void run_shard_gemm() {
   test_gemm();
+  test_gemm_fp4_glu();  // the NVFP4 decode gate|up GEMM with the GLU in its epilogue
   test_gemm_round();
   test_gemm_tables_compiled();
   test_gemm_tuning_auto();
   test_quantize_nvfp4();
   test_quantize_rows_nvfp4_widths();
+  test_rmsnorm_nvfp4();             // the fused norm's NVFP4 planes == rmsnorm, then quantize_rows_nvfp4
   test_gemm_w4a4(200, 384, 512);   // rows and columns not multiples of the 128 x 128 tile
   test_gemm_w4a4(256, 256, 2560);
   test_gemm_w4a4(130, 256, 384);   // K no multiple of 256: the 128-value stages
   test_gemm_glu(40, 136, 96);      // a partial tile; NVFP4 scales the slow way (K % 256 != 0)
   test_gemm_glu(200, 384, 512);    // W4A4 too
+  test_gemm_glu(23, 384, 512);     // a short pass: its 128-row tiles, not the TMA pipeline's blocks of 256
   test_gemm_glu(300, 1024, 2560);
   test_gemm_fp8(1000, 2560);       // a partial column tile
   test_draft_pick(20000, 512, true);
   test_draft_pick(200, 256, false);
   test_draft_pick(3000, 5120, false, false);  // K 5120 (the 27B's): the one-row tables past 48 KB of shared memory
+  // bf16 heads of every width pick from their 1-bit copy, the exact scores' loads 4096 values a pass: one pass, a
+  // short second one, two whole ones
+  for (int K : {4096, 5120, 8192}) test_draft_pick(2048, K, true);
+  test_draft_pick(5000, 6656, true);  // a second pass of 2560, and a wide pick's 1024 candidates
   test_draft_pick_rough(20000, 512);          // EAGLE-4's candidate head
   test_draft_pick_blocks();
+  test_draft_pick_fp4();  // a head kept as NVFP4 planes (HeadBlock::wn)
   test_quantize_q8_0();
   test_fp4();
   test_gemm_f32();
@@ -204,7 +272,11 @@ void run_shard_blocks() {
   test_blocks_round_stacks();
   test_blocks_round_glu();
   test_blocks_round_side();
+  test_blocks_round_group();
+  test_blocks_round_group_long_k();
+  test_blocks_round_wide();
   test_rmsnorm();
+  test_rmsnorm_q8_inputs();
   test_round_rows_bf16();
   test_fused_producers();
   test_lora();
@@ -228,6 +300,8 @@ void run_shard_blocks() {
   test_vision_rope_2d();
   test_vision_attention();
   test_vision_avg_pool();
+  test_vision_windows();
+  test_vision_interleave();
   test_embed_scatter();
   test_mrope();
 }
@@ -262,11 +336,14 @@ void run_shard_models() {
   test_inkling2_attn_res();
   test_inkling2_loop_ctrl();
   test_inkling2_loop_control();
+  test_inkling2_router_f32();
   test_inkling2_linear_f32();
   test_linear_f32_pass();
-  test_inkling2_shortconv();
+  test_shortconv();
   test_inkling2_sublayer_fusion();
-  test_rel_attention();
+  test_inkling2_rel_prep_kv_sc();
+  test_inkling2_materialize_strata();
+  test_inkling2_rel_attn();
   test_inkling2_rel_strata();
   test_inkling2_moe();
   test_moe_prompt_fast();
@@ -287,17 +364,20 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "attention") == 0) filtered_test = test_attention_family;
     if (std::strcmp(argv[2], "ple") == 0) filtered_test = test_ple;
     if (std::strcmp(argv[2], "attn_res_mix") == 0) filtered_test = test_inkling2_attn_res;
-    if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_inkling2_sublayer_fusion;
+    if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_sublayer_boundary;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
+    if (std::strcmp(argv[2], "inkling2_rounds") == 0) filtered_test = test_inkling2_rounds;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
     if (std::strcmp(argv[2], "inkling2_loop_ctrl") == 0) filtered_test = test_inkling2_loop_ctrl;
-    if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_inkling2_shortconv;
+    if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_shortconv;
     if (std::strcmp(argv[2], "moe_prompt_fast") == 0) filtered_test = test_moe_prompt_fast;
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_split") == 0) filtered_test = sweep_hybrid_split;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
+    if (std::strcmp(argv[2], "dense_cpu_mlp_exact") == 0) filtered_test = test_dense_cpu_mlp_exact;
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks_family;
+    if (std::strcmp(argv[2], "blocks_round_wide") == 0) filtered_test = test_blocks_round_wide;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
     if (std::strcmp(argv[2], "hc_prefill") == 0) filtered_test = test_hc_prefill_tma_mix;
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
@@ -305,6 +385,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
     if (std::strcmp(argv[2], "sampling") == 0) filtered_test = test_sampling_family;
+    if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
     if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;
@@ -315,10 +396,11 @@ int main(int argc, char** argv) {
   }
   if (argc != 1 && !filtered_test && !shard_fn) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--shard gemm|blocks|attention|models|gpt_oss|hybrid] "
-                 "[--filter attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
+                 "usage: cuda_op_test [--shard gemm|blocks|attention|models|gpt_oss|hybrid] [--filter inkling2_rounds|"
+                 "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|hc|hc_prefill|gpt_oss|gemma4|moe_lora|prefill_shapes|sampling]\n");
+                 "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
+                 "gemma4|moe_lora|prefill_shapes|sampling]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -343,7 +425,8 @@ int main(int argc, char** argv) {
     // gpt_oss's takes the whole of it for its passes, QSA's prompt pass stages its output in 8 bits
     const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks_family &&
                        filtered_test != test_rel_attention && filtered_test != test_qsa_all &&
-                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
+                       filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss &&
+                       filtered_test != test_inkling2_rounds;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);
@@ -356,8 +439,10 @@ int main(int argc, char** argv) {
     KernelOptions o;
     o.moe_stage_once = o.moe_q8_fast = o.moe_w4a4_fast = false;
     o.prefill_proj_fuse = o.attn_rb_stage = o.attn_kv_prefetch = false;
-    o.attn_gqa_block = o.attn_full_tiles = o.attn_prep_warp = o.q8_tma = false;
+    o.attn_full_tiles = o.attn_far_tiles = o.attn_prep_warp = o.q8_tma = false;
+    o.attn_gqa_block = 0;
     o.proj_norm_q8 = o.attn_out_q8 = o.loop_ctrl_up_fuse = o.moe_group_wide = o.attn_res_lean = false;
+    o.loop_ctrl_stack = false;
     o.moe_pairs_f16 = false;  // float32 pairs: the generic form (its own test checks binary16 pairs)
     o.moe_nvfp4 = 1;
     return o;
@@ -376,13 +461,14 @@ int main(int argc, char** argv) {
   }
   if (shard_fn) {
     shard_fn();
-    return report_result();
+  } else {
+    run_shard_gemm();
+    run_shard_blocks();
+    run_shard_attention();
+    run_shard_models();
+    run_shard_gpt_oss();
+    run_shard_hybrid();
+    test_inkling2_rounds();  // the long families
   }
-  run_shard_gemm();
-  run_shard_blocks();
-  run_shard_attention();
-  run_shard_models();
-  run_shard_gpt_oss();
-  run_shard_hybrid();
   return report_result();
 }

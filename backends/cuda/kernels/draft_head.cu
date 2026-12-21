@@ -28,7 +28,7 @@ constexpr int kPickThreads = 1024;
 constexpr int kPerThread = 4;      // each thread's best rough scores
 constexpr int kPool = kPickThreads * kPerThread;
 constexpr int kCandCap = kDraftCandCap;  // candidates scored exactly: the kDraftCands best and their ties
-constexpr int kPickChunks = 16;    // 8-value loads a lane takes of a candidate row: K <= 4096
+constexpr int kPickChunks = 16;    // 8-value loads a lane has in flight of a candidate row: 4096 values a pass
 
 // grid N; block 128.  Bit j of word w of row n set when weight 32 w + j >=
 // +0; the scale of each 64 weights their mean |w| (bf16).  Laid out by tiles
@@ -517,11 +517,13 @@ k_draft_select_finish(float* rough, int ld_rough, const uint32_t* part_keys, con
   draft_select_radix(keys, pool_i, valid, rough + size_t(r) * ld_rough, want, cap);
 }
 
+// A row's pool keys and indices between k_draft_select_part and k_draft_select_finish (Scratch::q8).
+constexpr size_t kSelPartRowBytes = size_t(kPool) * (sizeof(uint32_t) + sizeof(int));
+
 void launch_draft_select(float* rough, int ld, int V, int rows, const Launch& L, int want, int cap) {
-  constexpr size_t kRowBytes = size_t(kPool) * (sizeof(uint32_t) + sizeof(int));
   // Only partition when all rows fit in one Scratch::q8 buffer so CUDA round graphs add at most 1 node and
   // k_draft_select_part + k_draft_select_finish produces the exact same candidate pool as k_draft_select.
-  if (V >= 16384 && L.scratch && L.scratch->q8 && L.scratch->q8_round_cap >= size_t(rows) * kRowBytes) {
+  if (V >= 16384 && L.scratch && L.scratch->q8 && L.scratch->q8_round_cap >= size_t(rows) * kSelPartRowBytes) {
     uint32_t* part_keys = reinterpret_cast<uint32_t*>(L.scratch->q8);
     int* part_idx = reinterpret_cast<int*>(part_keys + size_t(rows) * kPool);
     launch_dependent(k_draft_select_part, dim3(kSelPartBlocks, rows), dim3(kSelPartBlockThreads), L, rough, ld, V,
@@ -534,8 +536,9 @@ void launch_draft_select(float* rough, int ld, int V, int rows, const Launch& L,
 }
 
 // grid (rows, cap / 8); block 256: warp w scores candidate 8 blockIdx.y + w, the bf16 head row
-// against x with lanes over K (lane l the 8-value chunks l, l + 32, ..; all its loads in flight), a
-// fixed tree across the warp.
+// against x with lanes over K (lane l the 8-value chunks l, l + 32, ..), a fixed tree across the
+// warp.  A lane's loads of 4096 values of the row (kPickChunks) in flight at a time, a pass after
+// another for a wider row: each lane's chunks in K's order whatever K, as k_draft_score_gen adds them.
 __global__ void __launch_bounds__(256) k_draft_score(float* rough, int ld_rough, const bf16* __restrict__ W, int K,
                                                      const float* x, int ldx, int cap) {
   const int r = blockIdx.x, lane = threadIdx.x & 31, c = blockIdx.y * 8 + (threadIdx.x >> 5);
@@ -546,25 +549,30 @@ __global__ void __launch_bounds__(256) k_draft_score(float* rough, int ld_rough,
   if (c >= reinterpret_cast<const int*>(row)[2 * cap]) return;
   const uint4* wr = reinterpret_cast<const uint4*>(W + size_t(cand_i[c]) * K);
   const float* xr = x + size_t(r) * ldx;
-  uint4 a[kPickChunks];
-#pragma unroll
-  for (int m = 0; m < kPickChunks; ++m) {
-    const int q = lane + 32 * m;
-    a[m] = q < K / 8 ? __ldg(wr + q) : make_uint4(0, 0, 0, 0);
-  }
+  const int n8 = K / 8;
   float s = 0.f;
+#pragma unroll 1
+  for (int q0 = 0; q0 < n8; q0 += 32 * kPickChunks) {  // K <= 4096: one pass
+    uint4 a[kPickChunks];
 #pragma unroll
-  for (int m = 0; m < kPickChunks; ++m) {
-    const int q = lane + 32 * m;
-    if (q >= K / 8) break;
-    const float4 x0 = *reinterpret_cast<const float4*>(xr + 8 * q), x1 = *reinterpret_cast<const float4*>(xr + 8 * q + 4);
-    const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-    const uint32_t wa[4] = {a[m].x, a[m].y, a[m].z, a[m].w};
+    for (int m = 0; m < kPickChunks; ++m) {
+      const int q = q0 + lane + 32 * m;
+      a[m] = q < n8 ? __ldg(wr + q) : make_uint4(0, 0, 0, 0);
+    }
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wa[e]));
-      s = __fmaf_rn(f.x, xv[2 * e], s);
-      s = __fmaf_rn(f.y, xv[2 * e + 1], s);
+    for (int m = 0; m < kPickChunks; ++m) {
+      const int q = q0 + lane + 32 * m;
+      if (q >= n8) break;
+      const float4 x0 = *reinterpret_cast<const float4*>(xr + 8 * q);
+      const float4 x1 = *reinterpret_cast<const float4*>(xr + 8 * q + 4);
+      const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+      const uint32_t wa[4] = {a[m].x, a[m].y, a[m].z, a[m].w};
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wa[e]));
+        s = __fmaf_rn(f.x, xv[2 * e], s);
+        s = __fmaf_rn(f.y, xv[2 * e + 1], s);
+      }
     }
   }
 #pragma unroll
@@ -641,11 +649,14 @@ k_draft_combine_cands(const float* add, int ld_add, const float* __restrict__ bi
 // the same CUDA graph for greedy and sampled requests.
 // When prob_out or margin_out is non-null, records the top candidate's truncated softmax probability over all scored
 // candidates and its logit margin above the runner-up (in Gumbel-perturbed logit space when sampling).
-__global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restrict__ idx_out,
-                             float* __restrict__ val_out, float* __restrict__ prob_out,
-                             float* __restrict__ margin_out, const DevParams* P, int pos_add, const DevGen* G, int cap) {
-  const int r = blockIdx.x, lane = threadIdx.x;
-  float* row = rough + size_t(r) * ld_rough;
+// One row (a warp): its outputs idx_out [k_out], val_out [k_out] (may be null), *prob_out and *margin_out (may be
+// null), a sampled choice at position P->position + pos_add.  The kernel of one sequence's rows and the kernel of
+// several sequences' rows both run this for a row.
+__device__ __forceinline__ void draft_topk_row(float* row, int k_out, int* __restrict__ idx_out,
+                                               float* __restrict__ val_out, float* __restrict__ prob_out,
+                                               float* __restrict__ margin_out, const DevParams* P, int pos_add,
+                                               const DevGen* G, int cap) {
+  const int lane = threadIdx.x;
   int* cand_i = reinterpret_cast<int*>(row);
   const float* cand_v = row + cap;
   pdl_wait();
@@ -705,7 +716,7 @@ __global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restr
       }
       thr = lo;
     }
-    const int64_t pos = int64_t(P->position) + pos_add + r;
+    const int64_t pos = int64_t(P->position) + pos_add;
     float best = -INFINITY;
     int bi = INT_MAX, bc = -1;
     for (int c = lane; c < count; c += 32) {
@@ -740,13 +751,13 @@ __global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restr
         s2 = fmaxf(s2, __shfl_xor_sync(0xffffffffu, s2, s));
       }
       if (lane == 0) {
-        if (prob_out) prob_out[r] = (c1 >= 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
-        if (margin_out) margin_out[r] = (c1 >= 0) ? (isfinite(s2) ? fmaxf(0.f, s1 - s2) : 12.f) : 0.f;
+        if (prob_out) *prob_out = (c1 >= 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
+        if (margin_out) *margin_out = (c1 >= 0) ? (isfinite(s2) ? fmaxf(0.f, s1 - s2) : 12.f) : 0.f;
       }
     }
     if (lane == 0) {
-      idx_out[r] = bi == INT_MAX ? 0 : bi;
-      if (val_out) val_out[r] = bc >= 0 ? cand_v[bc] : -INFINITY;
+      idx_out[0] = bi == INT_MAX ? 0 : bi;
+      if (val_out) val_out[0] = bc >= 0 ? cand_v[bc] : -INFINITY;
     }
     return;
   }
@@ -788,8 +799,8 @@ __global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restr
         m2 = fmaxf(m2, __shfl_xor_sync(0xffffffffu, m2, s));
       }
       if (lane == 0) {
-        if (prob_out) prob_out[r] = (count > 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
-        if (margin_out) margin_out[r] = (count > 1 && isfinite(m2)) ? (m1 - m2) : 0.f;
+        if (prob_out) *prob_out = (count > 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
+        if (margin_out) *margin_out = (count > 1 && isfinite(m2)) ? (m1 - m2) : 0.f;
       }
     }
     for (int o = 0; o < k_out; ++o) {
@@ -806,8 +817,8 @@ __global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restr
       }
       const int win_c = __shfl_sync(0xffffffffu, bc, 0);
       if (lane == 0) {
-        idx_out[size_t(r) * k_out + o] = bi == INT_MAX ? 0 : bi;
-        if (val_out) val_out[size_t(r) * k_out + o] = bv;
+        idx_out[o] = bi == INT_MAX ? 0 : bi;
+        if (val_out) val_out[o] = bv;
       }
       if (win_c >= 0 && (win_c & 31) == lane) li[win_c >> 5] = -1;
     }
@@ -838,8 +849,8 @@ __global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restr
       m2 = fmaxf(m2, __shfl_xor_sync(0xffffffffu, m2, s));
     }
     if (lane == 0) {
-      if (prob_out) prob_out[r] = (count > 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
-      if (margin_out) margin_out[r] = (count > 1 && isfinite(m2)) ? (m1 - m2) : 0.f;
+      if (prob_out) *prob_out = (count > 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
+      if (margin_out) *margin_out = (count > 1 && isfinite(m2)) ? (m1 - m2) : 0.f;
     }
   }
   for (int o = 0; o < k_out; ++o) {
@@ -854,12 +865,31 @@ __global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restr
       if (score_better(ov, oi, bv, bi)) bv = ov, bi = oi, bc = oc;
     }
     if (lane == 0) {
-      idx_out[size_t(r) * k_out + o] = bi == INT_MAX ? 0 : bi;
-      if (val_out) val_out[size_t(r) * k_out + o] = bv;
+      idx_out[o] = bi == INT_MAX ? 0 : bi;
+      if (val_out) val_out[o] = bv;
       if (bc >= 0) cand_i[bc] = -1;  // taken
     }
     __syncwarp();
   }
+}
+
+__global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restrict__ idx_out,
+                             float* __restrict__ val_out, float* __restrict__ prob_out,
+                             float* __restrict__ margin_out, const DevParams* P, int pos_add, const DevGen* G, int cap) {
+  const int r = blockIdx.x;
+  draft_topk_row(rough + size_t(r) * ld_rough, k_out, idx_out + size_t(r) * k_out,
+                 val_out ? val_out + size_t(r) * k_out : nullptr, prob_out ? prob_out + r : nullptr,
+                 margin_out ? margin_out + r : nullptr, P, pos_add + r, G, cap);
+}
+
+// Row blockIdx.x is sequence seqs.e[blockIdx.x]'s: its one best candidate, chosen with the sequence's own position
+// and sampling parameters, its confidence and margin into the sequence's own.
+__global__ void k_draft_topk_seqs(float* __restrict__ rough, int ld_rough, DSparkSeqs seqs, int pos_add, int at,
+                                  int* __restrict__ idx_out) {
+  const int r = blockIdx.x;
+  const DSparkSeq& q = seqs.e[r];
+  draft_topk_row(rough + size_t(r) * ld_rough, 1, idx_out + r, nullptr, q.prob ? q.prob + at : nullptr,
+                 q.margin ? q.margin + at : nullptr, q.P, pos_add, q.G, kCandCap);
 }
 
 // The most candidates one warp's k_draft_topk takes (k passes over the candidates); past it k_draft_sort_topk.
@@ -902,6 +932,34 @@ __global__ void __launch_bounds__(kPickThreads) k_draft_sort_topk(float* rough, 
   }
   if (margin_out && tid == 0) margin_out[r] = count > 1 && isfinite(sv[1]) ? sv[0] - sv[1] : 0.f;
 }
+
+// k_sign_rough_lut on R rows: T tiles of vocabulary rows a block, TILE_G2 pairs of scales a table.
+template <int R, int T, int TILE_G2, bool ACCUM_BIAS>
+void launch_sign_rough(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y, int ldy,
+                       const Launch& L) {
+  const int grid = ceil_div(N, T * kSign1Rows);
+  launch_dependent(k_sign_rough_lut<R, T, TILE_G2, ACCUM_BIAS>, dim3(grid), dim3(kSign1Rows), L, x, ldx, h.bits,
+                   h.scales, bias, N, K, y, ldy);
+}
+
+// Rough scores of rows four at a time, a launch of k_sign_rough_lut each: one row's with TILE_1 pairs of scales a
+// table (the launch a sequence's step has alone), 2..4 rows' with TILE_R, tables that fit R rows' in a block's shared
+// memory.  A row's sums do not depend on how K is cut into tables (a pair of scales at a time, in order) or on the
+// rows beside it: a row alone's bits.  ACCUM_BIAS: added to y with the bias.
+template <bool ACCUM_BIAS, int TILE_1, int TILE_R>
+void sign_rough_rows(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y, int ldy,
+                     int rows, const Launch& L) {
+  for (int r0 = 0; r0 < rows;) {  // 4 rows a launch
+    const int chunk = std::min(rows - r0, 4);
+    const float* xr = x + size_t(r0) * ldx;
+    float* yr = y + size_t(r0) * ldy;
+    if (chunk == 1) launch_sign_rough<1, kSignTiles1, TILE_1, ACCUM_BIAS>(xr, ldx, h, bias, N, K, yr, ldy, L);
+    else if (chunk == 2) launch_sign_rough<2, kSignTilesR, TILE_R, ACCUM_BIAS>(xr, ldx, h, bias, N, K, yr, ldy, L);
+    else if (chunk == 3) launch_sign_rough<3, kSignTilesR, TILE_R, ACCUM_BIAS>(xr, ldx, h, bias, N, K, yr, ldy, L);
+    else launch_sign_rough<4, kSignTilesR, TILE_R, ACCUM_BIAS>(xr, ldx, h, bias, N, K, yr, ldy, L);
+    r0 += chunk;
+  }
+}
 }  // namespace
 
 size_t sign_head_bytes(int N, int K) {
@@ -920,32 +978,15 @@ void make_sign_head_rows(const float* W, int n0, int n, int K, SignHead* h, cuda
 void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, float* y, int ldy, int rows,
                      const Launch& L, bool exact_1row) {
   const bool fits_1row = K % 128 == 0;
-  if (rows == 1 && fits_1row) {
-    const int grid = ceil_div(N, kSignTiles1 * kSign1Rows);
-    launch_dependent(k_sign_rough_lut<1, kSignTiles1, 10>, dim3(grid), dim3(kSign1Rows), L, x, ldx, h.bits, h.scales,
-                     static_cast<const float*>(nullptr), N, K, y, ldy);
+  if (fits_1row && rows >= 1 && (rows == 1 || exact_1row)) {
+    sign_rough_rows<false, 10, 4>(x, ldx, h, nullptr, N, K, y, ldy, rows, L);
     return;
   }
-  if (exact_1row && rows >= 2 && fits_1row) {
-    const int grid = ceil_div(N, kSignTilesR * kSign1Rows);
-    for (int r0 = 0; r0 < rows;) {
-      const int chunk = std::min(rows - r0, 4);
-      const float* xr = x + size_t(r0) * ldx;
-      float* yr = y + size_t(r0) * ldy;
-      if (chunk == 1) gemm_sign_rough(xr, ldx, h, N, K, yr, ldy, 1, L, true);
-      else if (chunk == 2)
-        launch_dependent(k_sign_rough_lut<2, kSignTilesR, 4>, dim3(grid), dim3(kSign1Rows), L, xr, ldx, h.bits,
-                         h.scales, static_cast<const float*>(nullptr), N, K, yr, ldy);
-      else if (chunk == 3)
-        launch_dependent(k_sign_rough_lut<3, kSignTilesR, 4>, dim3(grid), dim3(kSign1Rows), L, xr, ldx, h.bits,
-                         h.scales, static_cast<const float*>(nullptr), N, K, yr, ldy);
-      else
-        launch_dependent(k_sign_rough_lut<4, kSignTilesR, 4>, dim3(grid), dim3(kSign1Rows), L, xr, ldx, h.bits,
-                         h.scales, static_cast<const float*>(nullptr), N, K, yr, ldy);
-      r0 += chunk;
-    }
-    return;
-  }
+  gemm_sign_rough_rows(x, ldx, h, N, K, y, ldy, rows, L);
+}
+
+void gemm_sign_rough_rows(const float* x, int ldx, const SignHead& h, int N, int K, float* y, int ldy, int rows,
+                          const Launch& L) {
   bf16* xh = scratch(L).plane(0, rows, K, "a 1-bit draft head GEMM");  // the rows in bf16: the high plane's
   rows_to_bf16(x, ldx, rows, K, xh, L.st);
   // 64 columns a block: each warp reuses its activations for 64 columns (8 tiles of 8; one tile: 15 rows took 2.6x
@@ -958,16 +999,17 @@ void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, f
 }
 
 void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,
-                         int ldy, const Launch& L) {
-  if (N <= 0 || K <= 0) return;
+                         int ldy, int rows, const Launch& L) {
+  if (N <= 0 || K <= 0 || rows <= 0) return;
   if (K % 128 != 0) throw std::invalid_argument("gemm_sign_rough_add: K must be a multiple of 128");
-  const int grid = ceil_div(N, kSignTiles1 * kSign1Rows);
-  if (K <= 256)
-    launch_dependent(k_sign_rough_lut<1, kSignTiles1, 2, true>, dim3(grid), dim3(kSign1Rows), L, x, ldx, h.bits,
-                     h.scales, bias, N, K, y, ldy);
-  else
-    launch_dependent(k_sign_rough_lut<1, kSignTiles1, 10, true>, dim3(grid), dim3(kSign1Rows), L, x, ldx, h.bits,
-                     h.scales, bias, N, K, y, ldy);
+  if (K <= 256) sign_rough_rows<true, 2, 2>(x, ldx, h, bias, N, K, y, ldy, rows, L);
+  else sign_rough_rows<true, 10, 4>(x, ldx, h, bias, N, K, y, ldy, rows, L);
+}
+
+int draft_select_rows(const Launch& L, int V, int rows) {
+  if (V < 16384 || !L.scratch || !L.scratch->q8) return rows;
+  const size_t fit = L.scratch->q8_round_cap / kSelPartRowBytes;
+  return fit == 0 || fit >= size_t(rows) ? rows : int(fit);
 }
 
 void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, int want, int cap) {
@@ -983,7 +1025,7 @@ void draft_score_bf16(const float* x, int ldx, const bf16* W, const float* bias,
   const dim3 grid(rows, cap / 8);
   const bool fast_aligned = (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
                             (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
-  if (!accumulate && !bias && softcap <= 0.f && K <= 4096 && fast_aligned) {
+  if (!accumulate && !bias && softcap <= 0.f && fast_aligned) {
     if (L) launch_dependent(k_draft_score, grid, dim3(256), *L, rough, ld, W, K, x, ldx, cap);
     else k_draft_score<<<grid, 256, 0, st>>>(rough, ld, W, K, x, ldx, cap);
   } else {
@@ -1009,6 +1051,15 @@ void draft_pick_topk(float* rough, int ld, int rows, int k, int* idx, float* val
     if (L) launch_dependent(k_draft_sort_topk, dim3(rows), dim3(kPickThreads), *L, rough, ld, k, idx, val, prob, margin, cap);
     else k_draft_sort_topk<<<rows, kPickThreads, 0, st>>>(rough, ld, k, idx, val, prob, margin, cap);
   }
+}
+
+void draft_pick_topk_seqs(float* rough, int ld, int rows, const DSparkSeqs& seqs, int pos_add, int at, int* idx,
+                          cudaStream_t st) {
+  if (rows <= 0) return;
+  if (rows > kDraftGroupSeqs)
+    throw std::invalid_argument("draft_pick_topk_seqs: " + std::to_string(kDraftGroupSeqs) +
+                                " sequences a launch at most");
+  k_draft_topk_seqs<<<rows, 32, 0, st>>>(rough, ld, seqs, pos_add, at, idx);
 }
 
 namespace {
@@ -1051,6 +1102,118 @@ void draft_pick_blocks(const float* x, int ldx, const SignHead& h, const BlockMa
   // time, were 7 launch pairs and 141 us a DFlash2 round on the 27B; the same values, in the same order).
   int* cand = reinterpret_cast<int*>(rough);
   dots_blocks(W, K, cand, cand + 2 * cap, rough + cap, size_t(ld), cap, x, ldx, rows, L.st, &L);
+  draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, cap, &L);
+}
+
+// ---- an NVFP4 head's rows ---------------------------------------------------------------------------------------
+namespace {
+
+// The 16 values of group g of row n of an NVFP4 matrix [..][K] (Q two e2m1 codes a byte, the low nibble first; S an
+// e4m3 scale a group) as float32: e2m1 x e4m3 is exact in float32 (2 and 4 significant bits), times the row scale rs
+// rounded once.  The embedding of the rows (k_embed_fp4) and the candidates' dots (k_dots_fp4) both read them so.
+__device__ __forceinline__ void fp4_group_values(const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, float rs,
+                                                 size_t n, int K, int g, float* v) {
+  const uint2 codes = *reinterpret_cast<const uint2*>(Q + n * size_t(K / 2) + size_t(g) * 8);
+  const float sc = e4m3_to_float(S[n * size_t(K / 16) + size_t(g)]);
+  uint32_t b[8];
+  fp4x8_to_bf16(codes.x, b);
+  fp4x8_to_bf16(codes.y, b + 4);
+#pragma unroll
+  for (int p = 0; p < 8; ++p) {
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b[p]));
+    v[2 * p] = __fmul_rn(__fmul_rn(f.x, sc), rs);
+    v[2 * p + 1] = __fmul_rn(__fmul_rn(f.y, sc), rs);
+  }
+}
+
+// x[r] = W[tokens[r]], the values as fp4_group_values gives them.  A thread per 16 values.
+__global__ void k_embed_fp4(const int* tokens, const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
+                            const float* __restrict__ RS, int K, float* x, int rows) {
+  pdl_trigger();
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int groups = K / 16;
+  if (i >= size_t(rows) * groups) return;
+  pdl_wait();  // the tokens come from the kernel before
+  const int r = int(i / groups), g = int(i % groups);
+  const size_t n = size_t(tokens[r]);
+  float v[16];
+  fp4_group_values(Q, S, RS[n], n, K, g, v);
+  float* out = x + size_t(r) * K + size_t(g) * 16;
+#pragma unroll
+  for (int e = 0; e < 16; ++e) out[e] = v[e];
+}
+
+// out[r ld + c] = W[idx[r ld + c]] . x[r] for c < count[r ld] (idx and count at the same row stride ld as out, in
+// elements): a warp a dot, lane l the 16-value groups l, l + 32, .. of K, each group's 16 FMAs in order, then a fixed
+// tree across the warp.  grid (rows, cap / kDotsFp4Warps); block 32 kDotsFp4Warps: warp w of block y the dot
+// kDotsFp4Warps y + w.  V4: x read 4 floats at a time (the same values, the same order).
+constexpr int kDotsFp4Warps = 4;
+template <bool V4>
+__global__ void __launch_bounds__(32 * kDotsFp4Warps)
+    k_dots_fp4(const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, const float* __restrict__ RS, int K,
+               const int* idx, const int* count, float* out, size_t ld, const float* x, int ldx) {
+  pdl_trigger();
+  pdl_wait();  // the indices and x come from the kernels before
+  const int r = blockIdx.x, lane = threadIdx.x & 31, c = blockIdx.y * kDotsFp4Warps + (threadIdx.x >> 5);
+  if (c >= count[size_t(r) * ld]) return;
+  const size_t n = size_t(idx[size_t(r) * ld + c]);
+  const float rs = RS[n];
+  const float* xr = x + size_t(r) * ldx;
+  const int groups = K / 16;
+  float s = 0.f;
+  for (int g = lane; g < groups; g += 32) {
+    float v[16];
+    fp4_group_values(Q, S, rs, n, K, g, v);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      float4 b;
+      if constexpr (V4) {
+        b = reinterpret_cast<const float4*>(xr)[4 * g + e];
+      } else {
+        const float* p = xr + 16 * g + 4 * e;
+        b = make_float4(p[0], p[1], p[2], p[3]);
+      }
+      s = __fmaf_rn(v[4 * e], b.x, s);
+      s = __fmaf_rn(v[4 * e + 1], b.y, s);
+      s = __fmaf_rn(v[4 * e + 2], b.z, s);
+      s = __fmaf_rn(v[4 * e + 3], b.w, s);
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  if (lane == 0) out[size_t(r) * ld + c] = s;
+}
+
+}  // namespace
+
+void embed_fp4(const int* tokens, const uint8_t* Q, const uint8_t* S, const float* RS, int K, float* x, int rows,
+               cudaStream_t st) {
+  if (rows <= 0) return;
+  if (K <= 0 || K % 16) throw std::invalid_argument("embed_fp4: K must be a positive multiple of 16");
+  k_embed_fp4<<<ceil_div(rows * (K / 16), 256), 256, 0, st>>>(tokens, Q, S, RS, K, x, rows);
+}
+
+void dots_fp4(const uint8_t* Q, const uint8_t* S, const float* RS, int K, const int* idx, const int* count, float* out,
+              size_t ld, int cap, const float* x, int ldx, int rows, cudaStream_t st, const Launch* L) {
+  if (rows <= 0 || cap <= 0) return;
+  if (K <= 0 || K % 16) throw std::invalid_argument("dots_fp4: K must be a positive multiple of 16");
+  const dim3 grid(rows, ceil_div(cap, kDotsFp4Warps)), block(32 * kDotsFp4Warps);
+  const bool v4 = ldx % 4 == 0 && reinterpret_cast<uintptr_t>(x) % 16 == 0;
+  if (v4 && L) launch_dependent(k_dots_fp4<true>, grid, block, *L, Q, S, RS, K, idx, count, out, ld, x, ldx);
+  else if (v4) k_dots_fp4<true><<<grid, block, 0, st>>>(Q, S, RS, K, idx, count, out, ld, x, ldx);
+  else if (L) launch_dependent(k_dots_fp4<false>, grid, block, *L, Q, S, RS, K, idx, count, out, ld, x, ldx);
+  else k_dots_fp4<false><<<grid, block, 0, st>>>(Q, S, RS, K, idx, count, out, ld, x, ldx);
+}
+
+void draft_pick_fp4(const float* x, int ldx, const SignHead& h, const uint8_t* Q, const uint8_t* S, const float* RS,
+                    int V, int K, int rows, int k, int* idx, float* val, float* rough, const Launch& L,
+                    bool exact_1row, float* prob, float* margin) {
+  const int ld = std::max(V, kDraftPickFloats), cap = draft_pick_cap(k, ld);
+  gemm_sign_rough(x, ldx, h, V, K, rough, ld, rows, L, exact_1row);
+  draft_select_cands(rough, ld, V, rows, L, std::max(k, kDraftCands), cap);
+  // Every row's candidates from the packed rows at once, as draft_pick_blocks scores a packed GGML head's.
+  int* cand = reinterpret_cast<int*>(rough);
+  dots_fp4(Q, S, RS, K, cand, cand + 2 * cap, rough + cap, size_t(ld), cap, x, ldx, rows, L.st, &L);
   draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, cap, &L);
 }
 

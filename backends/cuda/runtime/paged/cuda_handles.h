@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Owning CUDA stream and event handles.  In the paged runtime only CudaTransferBackend creates a CudaStream (its
-// critical, tail and d2h lanes): every other copy goes through TransferLanes (tools/check_streams.py keeps it so).
+// critical, tail and d2h lanes): every other copy goes through TransferLanes (tools/check_cuda_runtime.py keeps it so).
 #pragma once
 
 #include "backends/cuda/backend.h"

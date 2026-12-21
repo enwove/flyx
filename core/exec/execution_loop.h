@@ -71,6 +71,7 @@ struct LoopContext {
   plan::EstimateWorkForStepFn estimate_step_work;
   const plan::HandPlan* hand_plan_override = nullptr;
   std::string model_name;
+  std::vector<plan::DenseCpuFit> dense_cpu_fits;
   bool reusable_tree_manifest = false;
 };
 

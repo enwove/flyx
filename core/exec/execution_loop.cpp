@@ -210,6 +210,7 @@ std::optional<PreparedExecution> UnifiedExecutionLoop::try_steady_decode_launch(
   preq.bound_model = &bound_model_;
   preq.speeds = ctx_.speeds;
   preq.expert_heat = ctx_.expert_heat;
+  preq.dense_cpu_fits = ctx_.dense_cpu_fits;
 
   const bool reused_light = matches_steady_decode(work);
   if (reused_light) {
@@ -281,6 +282,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   preq.bound_model = &bound_model_;
   preq.speeds = ctx_.speeds;
   preq.expert_heat = ctx_.expert_heat;
+  preq.dense_cpu_fits = ctx_.dense_cpu_fits;
 
   // Borrow only for a launch. Preview, metrics and general callers require a complete owning result.
   // Check the steady decode fast path BEFORE invoking expensive snapshot_state() (which copies session_resident_keys_,
@@ -516,6 +518,7 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
   preq.speeds = ctx_.speeds;
   preq.expert_heat = &preview_heat;
   preq.work = work;
+  preq.dense_cpu_fits = ctx_.dense_cpu_fits;
   preq.build_manifest = build_manifest;
   preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
   preq.estimate_step_work = ctx_.estimate_step_work;

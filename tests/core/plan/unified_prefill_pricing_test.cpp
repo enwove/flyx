@@ -2178,8 +2178,10 @@ void test_native_kv_indexer_qsa_unification_and_demand_paging() {
   check(first.ok && later.ok && first.exec_ms > 0 && near(first.exec_ms, later.exec_ms),
         "native KV in-place bytes are priced for the layout's bucket at either entry position");
   const double sparse_ms = hw.price_host_read_ms(4 * 256 * kPlaneRow);
+  hw.host_read_bytes_per_ms *= 2;
   hw.pcie_mapped_bytes_per_ms *= 2;
   const auto faster = planner.solve_decode_layout(req, 1, /*use_cache=*/false);
+  hw.host_read_bytes_per_ms /= 2;
   hw.pcie_mapped_bytes_per_ms /= 2;
   check(faster.ok && near(first.exec_ms - faster.exec_ms, sparse_ms / 2),
         "doubling mapped bandwidth halves the cost of four sparse reads, independent of KV capacity");

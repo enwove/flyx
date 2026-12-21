@@ -17,7 +17,7 @@
 namespace flyx::exec {
 namespace {
 
-struct StaticHardwareProfileV3 {
+struct StaticHardwareProfileV4 {
   double pcie_h2d_bytes_per_ms = 0.0;
   double pcie_d2h_bytes_per_ms = 0.0;
   double gpu_hbm_bytes_per_ms = 0.0;
@@ -35,11 +35,11 @@ uint64_t fnv1a_bytes(const void* data, size_t len, uint64_t h = 1469598103934665
   return h;
 }
 
-std::filesystem::path static_hw_profile_v3_path(const std::string& cache_dir, const flyx_backend_api* api,
+std::filesystem::path static_hw_profile_v4_path(const std::string& cache_dir, const flyx_backend_api* api,
                                                 const flyx_device_info& dev, bool have_dev, unsigned hw_threads) {
   if (cache_dir.empty()) return {};
   std::ostringstream key;
-  key << "v3|" << (api && api->name ? api->name : "unknown") << "|";
+  key << "v4|" << (api && api->name ? api->name : "unknown") << "|";
   if (have_dev) {
     key << dev.name << "|" << dev.sm_major << "." << dev.sm_minor << "|" << dev.sm_count << "|" << dev.mem_total;
   } else {
@@ -49,15 +49,15 @@ std::filesystem::path static_hw_profile_v3_path(const std::string& cache_dir, co
   const std::string ks = key.str();
   const uint64_t h = fnv1a_bytes(ks.data(), ks.size());
   char fname[64];
-  std::snprintf(fname, sizeof(fname), "hw_profile_v3_%016llx.txt", static_cast<unsigned long long>(h));
+  std::snprintf(fname, sizeof(fname), "hw_profile_v4_%016llx.txt", static_cast<unsigned long long>(h));
   return os::to_path(cache_dir) / fname;
 }
 
-bool load_static_hw_profile_v3(const std::filesystem::path& path, StaticHardwareProfileV3* out) {
+bool load_static_hw_profile_v4(const std::filesystem::path& path, StaticHardwareProfileV4* out) {
   if (path.empty() || !out) return false;
   const auto text = interfaces::read_small_file(path, 4096);
   if (!text) return false;
-  StaticHardwareProfileV3 p{};
+  StaticHardwareProfileV4 p{};
   int schema = 0;
   std::istringstream iss(*text);
   std::string line;
@@ -79,7 +79,7 @@ bool load_static_hw_profile_v3(const std::filesystem::path& path, StaticHardware
     }
   }
   // host_pin_alloc_bpms may be absent (a backend whose allocation timed 0 ms): it then stays 0, unmeasured.
-  if (schema != 3 || !(p.pcie_h2d_bytes_per_ms > 0.0) || !(p.pcie_d2h_bytes_per_ms > 0.0) ||
+  if (schema != 4 || !(p.pcie_h2d_bytes_per_ms > 0.0) || !(p.pcie_d2h_bytes_per_ms > 0.0) ||
       !(p.gpu_hbm_bytes_per_ms > 0.0) || !(p.stage_bytes_per_ms > 0.0) || !(p.decode_copy_bytes_per_ms > 0.0)) {
     return false;
   }
@@ -87,12 +87,12 @@ bool load_static_hw_profile_v3(const std::filesystem::path& path, StaticHardware
   return true;
 }
 
-void save_static_hw_profile_v3(const std::filesystem::path& path, const StaticHardwareProfileV3& p) {
+void save_static_hw_profile_v4(const std::filesystem::path& path, const StaticHardwareProfileV4& p) {
   if (path.empty()) return;
   char buf[512];
   const int n = std::snprintf(
       buf, sizeof(buf),
-      "schema=3\npcie_h2d_bpms=%.6f\npcie_d2h_bpms=%.6f\ngpu_hbm_bpms=%.6f\n"
+      "schema=4\npcie_h2d_bpms=%.6f\npcie_d2h_bpms=%.6f\ngpu_hbm_bpms=%.6f\n"
       "stage_bpms=%.6f\ndecode_copy_bpms=%.6f\nhost_pin_alloc_bpms=%.6f\n",
       p.pcie_h2d_bytes_per_ms, p.pcie_d2h_bytes_per_ms, p.gpu_hbm_bytes_per_ms, p.stage_bytes_per_ms,
       p.decode_copy_bytes_per_ms, p.host_pin_alloc_bytes_per_ms);
@@ -102,6 +102,26 @@ void save_static_hw_profile_v3(const std::filesystem::path& path, const StaticHa
 }
 
 constexpr size_t kStageProbeBytes = size_t(128) << 20;
+
+// The D2D memory probe's buffers.  Each holds 1/kHbmProbeShare of the device's memory: a last-level cache is at most
+// 0.8% of its card's memory (24-128 MiB of L2 or Infinity Cache on 4-192 GiB cards), so each buffer is 4x past any
+// cache and the copy times memory, not cache.  The pair may take at most 1/kHbmProbeRoomShare of the memory free above
+// the device's reserve floor, so a full card (another process, a small 4-8 GiB card) never runs out for it: there it is
+// skipped and the rate comes from the plain rounds' timing instead.
+constexpr uint64_t kHbmProbeShare = 32;
+constexpr uint64_t kHbmProbeRoomShare = 4;
+// The copy must take this many event-timer floors (gpu_launch_overhead_ms) for its time to be the memory's, not the
+// timer's: a reading the timer does not resolve is dropped, never clipped to a guessed ceiling.
+constexpr double kHbmProbeResolvedLaunches = 10.0;
+constexpr double kHbmFloorBytesPerMs = 50.0e6;  // 50 GB/s, below any device memory flyx runs on
+
+uint64_t hbm_probe_bytes(const flyx_device_info& dev, bool have_dev) {
+  if (!have_dev) return 0;
+  const uint64_t bytes = (dev.mem_total / kHbmProbeShare) & ~((uint64_t(1) << 20) - 1);
+  const uint64_t room = dev.mem_free > dev.reserve_floor ? dev.mem_free - dev.reserve_floor : 0;
+  if (bytes == 0 || 2 * bytes > room / kHbmProbeRoomShare) return 0;
+  return bytes;
+}
 
 // Striped CPU pageable -> pinned copy micro-bench (128 MiB x 2 avg, ~15-20 ms on DDR5; exceeds L3).  With
 // `alloc_free_ms`, also the wall time of the pinned destination's host_alloc plus its host_free (0 when not timed).
@@ -203,11 +223,21 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
 
   flyx_device_info dev{};
   const bool have_dev = (req.api->probe && req.api->probe(&dev) == 0 && dev.mem_total > 0);
-  const unsigned hw = std::thread::hardware_concurrency();
-  const std::filesystem::path cache_path = static_hw_profile_v3_path(req.cache_dir, req.api, dev, have_dev, hw);
 
-  StaticHardwareProfileV3 static_hw{};
-  const bool cache_hit = load_static_hw_profile_v3(cache_path, &static_hw);
+  // probe_group = "gpu_overhead": measure or anchor the per-kernel launch floor (before the HBM probe, whose copy
+  // must outlast it for the event timer to resolve the copy).
+  if (req.api->startup_measure_event_overhead) {
+    flyx_startup_point_result eo{};
+    if (req.api->startup_measure_event_overhead(5, &eo) == 0 && eo.ok && eo.min_ms > 0.0) {
+      out.gpu_launch_overhead_ms = std::clamp(eo.min_ms, 0.002, 0.05);
+    }
+  }
+
+  const unsigned hw = std::thread::hardware_concurrency();
+  const std::filesystem::path cache_path = static_hw_profile_v4_path(req.cache_dir, req.api, dev, have_dev, hw);
+
+  StaticHardwareProfileV4 static_hw{};
+  const bool cache_hit = load_static_hw_profile_v4(cache_path, &static_hw);
   if (cached) *cached = cache_hit;
   if (cache_hit) {
     out.pcie_h2d_bytes_per_ms = static_hw.pcie_h2d_bytes_per_ms;
@@ -234,13 +264,14 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
         probed_d2h = true;
       }
 
-      // probe_group = "gpu_hbm": measure real GPU HBM bandwidth via 64 MiB D2D copy (~2 ms, 2 * bytes read+write).
-      constexpr uint64_t kHbmBytes = 64ull << 20;
+      // probe_group = "gpu_hbm": the device's memory rate from one D2D copy (reads one buffer, writes the other), sized
+      // by hbm_probe_bytes past any last-level cache.  No ceiling: a reading the event timer resolves is the rate.
+      const uint64_t hbm_bytes = hbm_probe_bytes(dev, have_dev);
       pm = {};
-      if (req.api->startup_measure_pcie(/*direction=d2d*/ 2, /*pinned=*/1, kHbmBytes, 3, &pm) == 0 && pm.ok &&
-          pm.min_ms > 0.0) {
-        // Read + write = 2 * kHbmBytes traversed over HBM.
-        out.gpu_hbm_bytes_per_ms = std::clamp(2.0 * double(kHbmBytes) / pm.min_ms, 50.0e6, 8.0e9);
+      if (hbm_bytes > 0 &&
+          req.api->startup_measure_pcie(/*direction=d2d*/ 2, /*pinned=*/1, hbm_bytes, 3, &pm) == 0 && pm.ok &&
+          pm.min_ms >= kHbmProbeResolvedLaunches * out.gpu_launch_overhead_ms) {
+        out.gpu_hbm_bytes_per_ms = std::max(2.0 * double(hbm_bytes) / pm.min_ms, kHbmFloorBytesPerMs);
         probed_hbm = true;
       }
     }
@@ -268,7 +299,7 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     if (!(out.decode_copy_bytes_per_ms > 0.0)) out.decode_copy_bytes_per_ms = out.stage_bytes_per_ms;
 
     if (!cache_path.empty() && solo_stage > 0.0 && out.gpu_hbm_bytes_per_ms > 0.0) {
-      save_static_hw_profile_v3(cache_path, {out.pcie_h2d_bytes_per_ms, out.pcie_d2h_bytes_per_ms,
+      save_static_hw_profile_v4(cache_path, {out.pcie_h2d_bytes_per_ms, out.pcie_d2h_bytes_per_ms,
                                              out.gpu_hbm_bytes_per_ms, out.stage_bytes_per_ms,
                                              out.decode_copy_bytes_per_ms, out.host_pin_alloc_bytes_per_ms});
     }
@@ -279,19 +310,22 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
   if (req.api->plan_facts && req.bmodel) {
     flyx_plan_facts pf{};
     if (req.api->plan_facts(req.bmodel, &pf) == 0) {
-      // Mapped zero-copy read rate: prefer actual measured in-place kernel rate, then link_mapped, then raw DMA link.
-      if (pf.link_mapped > 0.0) out.pcie_mapped_bytes_per_ms = pf.link_mapped / 1000.0;
-      probed_host_read = pf.host_read_measured > 0.0 || pf.link_mapped > 0.0 || pf.link > 0.0;
-      if (pf.host_read_measured > 0.0) {
-        out.host_read_bytes_per_ms = pf.host_read_measured / 1000.0;
-        if (!(out.pcie_mapped_bytes_per_ms > 0.0)) out.pcie_mapped_bytes_per_ms = out.host_read_bytes_per_ms;
-      } else if (pf.link_mapped > 0.0) {
-        // When paged weights skipped legacy mapped_experts measurement, guard against conservative bulk link_mapped
-        // undercounting zero-copy MoE kernel reads (which reach ~0.95 * PCIe H2D on Gen4/Gen5 links).
-        const double link_floor = (pf.link > 0.0) ? (pf.link * 0.95 / 1000.0) : 0.0;
-        out.host_read_bytes_per_ms = std::max(pf.link_mapped / 1000.0, link_floor);
+      // Mapped zero-copy read rate: one canonical value written to both host_read_bytes_per_ms and
+      // pcie_mapped_bytes_per_ms.  Prefer the calibrated PCIe mapped probe (link_mapped, preserved without an
+      // artificial 0.95*link floor so slow mapped reads are never hidden), else unmeasured fallback at 0.95 * link (or
+      // 0.95 * pcie_h2d below).  The dense layers' in-place read is its own rate (host_read_measured: the round GEMV's
+      // many rows over mapped pages at once, not one coalesced stream).
+      if (pf.host_read_measured > 0.0) out.dense_host_read_bytes_per_ms = pf.host_read_measured / 1000.0;
+      double mapped_bpms = 0.0;
+      if (pf.link_mapped > 0.0) {
+        mapped_bpms = pf.link_mapped / 1000.0;
+        probed_host_read = true;
       } else if (pf.link > 0.0) {
-        out.host_read_bytes_per_ms = pf.link / 1000.0;
+        mapped_bpms = (pf.link * 0.95) / 1000.0;
+      }
+      if (mapped_bpms > 0.0) {
+        out.host_read_bytes_per_ms = mapped_bpms;
+        out.pcie_mapped_bytes_per_ms = mapped_bpms;
       }
 
       // P2 fix: select hybrid_dot and cpu_cold_flops strictly for the model's active rounds mode (pf.rounds),
@@ -342,8 +376,13 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
       if (pf.link > 0.0 && !(out.pcie_h2d_bytes_per_ms > 0.0)) out.pcie_h2d_bytes_per_ms = pf.link / 1000.0;
     }
   }
-  if (!(out.host_read_bytes_per_ms > 0.0)) out.host_read_bytes_per_ms = out.pcie_h2d_bytes_per_ms;
-  if (!(out.pcie_mapped_bytes_per_ms > 0.0)) out.pcie_mapped_bytes_per_ms = out.host_read_bytes_per_ms;
+  if (!(out.host_read_bytes_per_ms > 0.0)) {
+    const double fallback_mapped = out.pcie_h2d_bytes_per_ms * 0.95;
+    out.host_read_bytes_per_ms = fallback_mapped;
+    out.pcie_mapped_bytes_per_ms = fallback_mapped;
+  } else if (!(out.pcie_mapped_bytes_per_ms > 0.0)) {
+    out.pcie_mapped_bytes_per_ms = out.host_read_bytes_per_ms;
+  }
   if (!(out.cpu_cold_bytes_per_ms > 0.0)) out.cpu_cold_bytes_per_ms = out.decode_copy_bytes_per_ms * 0.65;
   // Conservative arithmetic-intensity fallback for CPU FLOP/ms when backend did not supply multi-row FLOP probe.
   if (!(out.cpu_cold_flops_per_ms > 0.0)) out.cpu_cold_flops_per_ms = out.cpu_cold_bytes_per_ms * 4.0;
@@ -364,7 +403,8 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
   const bool likely_all_resident =
       have_dev && total_weight_bytes > 0 && double(total_weight_bytes) <= double(dev.mem_total) * 0.80;
   if (!(out.gpu_hbm_bytes_per_ms > 0.0) && likely_all_resident && req.plain_round_ms > 0.5 && active_dec_bytes > 0.0) {
-    out.gpu_hbm_bytes_per_ms = std::clamp(active_dec_bytes / req.plain_round_ms, 50.0e6, 8.0e9);
+    // The rate this model's plain rounds stream their weights at (launches included, so never above the memory's).
+    out.gpu_hbm_bytes_per_ms = std::max(active_dec_bytes / req.plain_round_ms, kHbmFloorBytesPerMs);
     probed_hbm = true;  // timed on this device's plain round
   }
   if (!(out.gpu_hbm_bytes_per_ms > 0.0)) {
@@ -400,13 +440,6 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
   push_anchor(int(std::llround(1024.0 * moe_dilution)), 1.00);
   out.gpu_attn_flops_per_ms = out.gpu_compute_flops_per_ms * 0.75;
 
-  // probe_group = "gpu_overhead": measure or anchor per-kernel launch floor & KV index scan floor.
-  if (req.api->startup_measure_event_overhead) {
-    flyx_startup_point_result eo{};
-    if (req.api->startup_measure_event_overhead(5, &eo) == 0 && eo.ok && eo.min_ms > 0.0) {
-      out.gpu_launch_overhead_ms = std::clamp(eo.min_ms, 0.002, 0.05);
-    }
-  }
   out.kv_index_scan_overhead_ms = std::max(0.05, out.gpu_launch_overhead_ms * 4.0);
 
   // Probes stamped kProbe, the defaults and heuristic seeds (the GEMM peak is seeded from HBM) kPrior: either is the
@@ -429,11 +462,11 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
 
   const double elapsed_ms = os::now_ms() - t_start;
   log::info("flyx: hardware registry %.1f ms [%s] (PCIe H2D %.1f / D2H %.1f / mapped %.1f GB/s, "
-            "stage %.1f / mt %.1f GB/s, host_read %.1f / cpu_cold %.1f GB/s %.0f GFLOP/s, "
+            "stage %.1f / mt %.1f GB/s, host_read %.1f (dense %.1f) / cpu_cold %.1f GB/s %.0f GFLOP/s, "
             "HBM %.0f GB/s, compute %.1f TFLOP/s, ddr_pts=%zu)",
             elapsed_ms, cache_hit ? "cached" : "probed", out.pcie_h2d_bytes_per_ms / 1e6,
             out.pcie_d2h_bytes_per_ms / 1e6, out.pcie_mapped_bytes_per_ms / 1e6, out.stage_bytes_per_ms / 1e6,
-            out.decode_copy_bytes_per_ms / 1e6, out.host_read_bytes_per_ms / 1e6,
+            out.decode_copy_bytes_per_ms / 1e6, out.host_read_bytes_per_ms / 1e6, out.dense_host_read_bytes_per_ms / 1e6,
             out.cpu_cold_bytes_per_ms / 1e6, out.cpu_cold_flops_per_ms / 1e6, out.gpu_hbm_bytes_per_ms / 1e6,
             out.gpu_compute_flops_per_ms / 1e9, out.ddr_contention_curve.size());
   return out;

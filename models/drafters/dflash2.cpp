@@ -391,11 +391,7 @@ DFlash2Spec parse_dflash2_gguf(const ModelFile& file, const json& header, const 
   d.inter = cm.count("feed_forward_length");
   d.n_heads = cm.count("attention.head_count");
   d.n_kv = cm.count("attention.head_count_kv");
-  if (!cm.has("attention.key_length") && d.hidden % d.n_heads)
-    throw std::runtime_error("DFlash2 GGUF hidden size is not a whole number of heads");
-  d.head_dim = cm.count_or("attention.key_length", d.hidden / d.n_heads);
-  if (cm.count_or("attention.value_length", d.head_dim) != d.head_dim)
-    throw std::runtime_error("DFlash2 GGUF attention key and value lengths differ");
+  d.head_dim = cm.head_dim(d.hidden, d.n_heads, "DFlash2 ");
   d.theta = cm.real_or("rope.freq_base", 10000.0);
   spec.eps = cm.real_or("attention.layer_norm_rms_epsilon", 1e-6);
   d.block = cm.count("block_size");

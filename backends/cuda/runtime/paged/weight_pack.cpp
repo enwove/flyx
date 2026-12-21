@@ -53,7 +53,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   const flyx_model_desc& sd = sk.desc;
   const auto& wlayers = m->weight_layers;
   st.owner_model = m;
-  st.n_weight_layers = wlayers.size();
   CK(cudaGetDevice(&st.device));
   st.host_granule = vmm::granularity(/*host=*/true, st.device);
   // Every upload and tail save below goes through the runtime's lanes (kH2DCritical, kD2H): no copy stream of its own.
@@ -106,15 +105,17 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     bool is_device = false;
     bool is_pageable = false;
     bool is_pinned = false;
+    bool dflash2_codebooks = false;
   };
   std::vector<PendingDense> dense_list;
   auto push_dense = [&](int tid, ObjectClass kind, int layer_index, std::span<const int> wls,
-                        std::span<const int> raw_blocks) {
+                        std::span<const int> raw_blocks, bool dflash2_codebooks = false) {
     if (tid < 0) return;
     PendingDense pd;
     pd.tid = tid;
     pd.kind = kind;
     pd.layer_index = layer_index;
+    pd.dflash2_codebooks = dflash2_codebooks;
     pd.wls.assign(wls.begin(), wls.end());
     for (int bi : raw_blocks) {
       if (bi >= 0 && bi < sd.n_blocks && sk.block_is_paged[size_t(bi)]) pd.blocks.push_back(bi);
@@ -126,8 +127,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     pd.is_pool = first_pack;
     pd.dual_copy = first_pack && !rec.release_host_on_move;
     pd.is_device = rt.is_session_resident_object(tid) || (first_pack && rec.release_host_on_move);
-    pd.is_pageable = !pd.is_device && rec.host_pageable;
-    pd.is_pinned = !pd.is_device && !rec.host_pageable;
+    pd.is_pageable = !pd.is_device && rec.is_host_pageable();
+    pd.is_pinned = !pd.is_device && !rec.is_host_pageable();
     dense_list.push_back(std::move(pd));
   };
   if (embed_tid >= 0 && sk.embed_wl >= 0) {
@@ -153,7 +154,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       throw std::logic_error("paged bind_weights: manifest drafter_weights parts disagree with drafter_part_blocks");
     }
     for (const auto& [part, tid] : drafter_tids) {
-      push_dense(tid, ObjectClass::drafter_weights, -1, {}, part_blocks[size_t(part)]);
+      const auto& spec = part_blocks[size_t(part)];
+      push_dense(tid, ObjectClass::drafter_weights, -1, {}, spec.blocks, spec.dflash2_codebooks);
     }
   }
 
@@ -229,10 +231,21 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   }
 
   // 3. Queue ALL sequential file reads upfront BEFORE touching host VMM/slab memory.
+  auto dflash2_has_split_codebooks = [&](int bi) -> bool {
+    if (bi < 0 || bi >= sd.n_blocks || sd.blocks[bi].kind != FLYX_BLOCK_DFLASH2) return false;
+    const auto& df = sd.blocks[bi].dflash2;
+    return df.sel_rank > 0 && (df.sel_pred >= 0 || df.sel_succ >= 0);
+  };
   WeightLoader L(m, sd);
   if (L.reads_file()) {
     for (const PendingDense& pd : dense_list) {
-      for (int bi : pd.blocks) queue_block_dense_reads(L, sd, bi, /*to_host=*/!pd.is_device);
+      for (int bi : pd.blocks) {
+        if (pd.dflash2_codebooks) {
+          queue_dflash2_codebooks_reads(L, sd, bi, /*to_host=*/!pd.is_device);
+        } else {
+          queue_block_dense_reads(L, sd, bi, /*to_host=*/!pd.is_device, dflash2_has_split_codebooks(bi));
+        }
+      }
     }
     for (const PendingSkelExpert& pe : exp_list) {
       const PagedExpertLayer& layer = *pe.layer;
@@ -326,7 +339,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         } else if (rt.is_session_resident_object(tid)) {
           entry.gpu_accessible = false;
           pe.no_host_gis.push_back(gi);
-        } else if (rec.host_pageable) {
+        } else if (rec.is_host_pageable()) {
           entry.gpu_accessible = false;
           pe.pageable_gis.push_back(gi);
         } else {
@@ -477,6 +490,12 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       const bool pd_gpu_ok = pd.is_device || tbl.get(pd.tid).is_host_gpu_accessible();
 
       for (int bi : pd.blocks) {
+        if (pd.dflash2_codebooks) {
+          bind_dflash2_codebooks(L, sd, bi, &std::get<DFlashBlock>(m->blocks[size_t(bi)]));
+          if (dst && pd.slab_bytes > 0)
+            collect_block_slab_fixups(m->blocks[size_t(bi)], dst, pd.slab_bytes, &obj.fixups);
+          continue;
+        }
         std::shared_ptr<const PagedExpertLayer> def;
         if (sd.blocks[bi].kind == FLYX_BLOCK_MOE) {
           auto it = sk.expert_layers.find(pd.layer_index);
@@ -497,7 +516,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
           }
         }
         Block bound = bind_single_block(L, sd, bi, sk.sm, sk.dq, sk.hc_dq, sk.is_draft[size_t(bi)] != 0, def,
-                                        tied_src, matched_embed_w, existing_ple);
+                                        tied_src, matched_embed_w, existing_ple, dflash2_has_split_codebooks(bi));
         m->blocks[size_t(bi)] = std::move(bound);
         block_gpu_ok[bi] = pd_gpu_ok;
         if (sd.blocks[bi].kind == FLYX_BLOCK_EMBED) {
@@ -532,6 +551,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         }
       }
       obj.packed_bytes = sink.cursor;
+      if (dst && pd.kind == ObjectClass::dense_weights) note_cpu_mlp(m, obj, dst);
       dense_bytes_total += sink.cursor;
       if (pd.is_device) {
         device_packed_tids.push_back({pd.tid, pd.slab_bytes});
@@ -550,7 +570,9 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       L.trim_read();
 
       const size_t idx = st.dense_objs.size();
-      for (int bi : obj.blocks) st.block_to_dense[bi] = idx;
+      if (!pd.dflash2_codebooks) {
+        for (int bi : obj.blocks) st.block_to_dense[bi] = idx;
+      }
       if (pd.kind == ObjectClass::embed_weights) st.embed_obj_idx = int(idx);
       else if (pd.kind == ObjectClass::head_weights) st.head_obj_idx = int(idx);
       else if (pd.kind == ObjectClass::dense_weights) st.phys_to_dense[pd.layer_index] = idx;
@@ -699,13 +721,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     (void)lanes.h2d([&](cudaStream_t s) {
       CK(cudaMemsetAsync(pe.el.dev_cpu_ok, 0, size_t(pe.el.n_experts) * sizeof(uint8_t), s));
     });
-    CK(cuda_alloc_pinned(reinterpret_cast<void**>(&pe.el.host_bases_ring),
-                     size_t(ExpertLayer::kDevBasesSlots) * size_t(n_groups) * sizeof(const uint8_t*),
-                     cudaHostAllocDefault));
-    for (int s = 0; s < ExpertLayer::kDevBasesSlots; ++s) {
-      CK(cudaEventCreateWithFlags(&pe.el.base_slot_done[s], cudaEventDisableTiming));
-      pe.el.base_slot_pending[s] = 0;
-    }
     pe.el.last_hosts.assign(size_t(n_groups), nullptr);
     for (int gi = 0; gi < n_groups; ++gi) pe.el.last_hosts[size_t(gi)] = pe.el.groups[size_t(gi)].host_ptr;
     (void)lanes.h2d([&](cudaStream_t s) {
@@ -804,7 +819,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
             const size_t scales_off = align256(bits_off + b_bytes);
             if (build_sign_head_into(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden,
                                      reinterpret_cast<uint32_t*>(base + bits_off),
-                                     reinterpret_cast<bf16*>(base + scales_off), on_device, "paged draft head")) {
+                                     reinterpret_cast<bf16*>(base + scales_off), on_device, "paged draft head",
+                                     h.wn.q ? &h.wn : nullptr)) {
               h.coarse.bits = reinterpret_cast<uint32_t*>(base + bits_off);
               h.coarse.scales = reinterpret_cast<bf16*>(base + scales_off);
               h.coarse_paged = true;
@@ -859,7 +875,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   }
 
   st.migrated = true;
-  st.from_skeleton = true;
   m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   if (m->release_draft_blocks) {
     m->release_draft_blocks();
@@ -971,7 +986,8 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
         }
       }
     }
-    auto measure_blocks = [&](std::span<const int> blocks, bool check_tied_embed) -> uint64_t {
+    auto measure_blocks = [&](std::span<const int> blocks, bool check_tied_embed,
+                              bool dflash2_codebooks = false) -> uint64_t {
       SlabSink sink{};
       sink.measure_only = true;
       struct SinkGuard {
@@ -983,6 +999,10 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
       L.clear_dense_cache();
       for (int bi : blocks) {
         if (bi < 0 || bi >= sd.n_blocks || !sk.block_is_paged[size_t(bi)]) continue;
+        if (dflash2_codebooks) {
+          bind_dflash2_codebooks(L, sd, bi, nullptr);
+          continue;
+        }
         std::shared_ptr<const PagedExpertLayer> def;
         if (sd.blocks[bi].kind == FLYX_BLOCK_MOE) {
           if (const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) def = moe->described_experts;
@@ -997,12 +1017,14 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
             matched_embed_w = eit->first;
           }
         }
+        const bool skip_sel = sd.blocks[bi].kind == FLYX_BLOCK_DFLASH2 && sd.blocks[bi].dflash2.sel_rank > 0 &&
+                              (sd.blocks[bi].dflash2.sel_pred >= 0 || sd.blocks[bi].dflash2.sel_succ >= 0);
         (void)bind_single_block(L, sd, bi, sk.sm, sk.dq, sk.hc_dq, sk.is_draft[size_t(bi)] != 0, def, tied_src,
-                                matched_embed_w, existing_ple);
+                                matched_embed_w, existing_ple, skip_sel);
       }
       return sink.cursor;
     };
-    std::vector<std::vector<int>> drafter_parts;
+    std::vector<DrafterPartSpec> drafter_parts;
     int sh_part = -1;
     PagedSignHeadPlan sh_plan;
     for (flyx_res_object& fo : *objects) {
@@ -1024,8 +1046,8 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
           if (sh_part >= 0) sh_plan = plan_paged_sign_heads(m);
         }
         if (fo.part >= 0 && size_t(fo.part) < drafter_parts.size()) {
-          const auto& pblks = drafter_parts[size_t(fo.part)];
-          uint64_t bytes = measure_blocks(pblks, false);
+          const auto& part = drafter_parts[size_t(fo.part)];
+          uint64_t bytes = measure_blocks(part.blocks, false, part.dflash2_codebooks);
           if (fo.part == sh_part && (!sh_plan.head_ids.empty() || sh_plan.dspark_markov)) {
             bytes = advance_paged_sign_head_tail(m, size_t(bytes), sh_plan);
           }

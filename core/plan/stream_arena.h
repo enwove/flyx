@@ -34,9 +34,6 @@ inline constexpr uint64_t kLegacyVmmGranuleBytes = 2ull << 20;
 inline constexpr uint32_t kWorkspaceClassBit = 1u << 12;
 
 enum class StreamArenaStrategy : uint8_t {
-  // Scan steps in execution order: free lifetimes released before step s, place blocks acquired at step s (largest
-  // first within the step) at the lowest aligned free gap.
-  step_order_first_fit = 0,
   // Offline static interval packing: sort all lifetime blocks by (bytes desc, duration desc, first_live_step asc) and
   // place each at the lowest aligned offset that does not overlap any already-placed block with an overlapping step
   // range. Prevents long-lived row_result blocks from fragmenting large short-lived expert weight holes.
@@ -46,7 +43,6 @@ enum class StreamArenaStrategy : uint8_t {
 struct StreamArenaOptions {
   uint64_t alignment_bytes = kStreamArenaAlignBytes;
   bool coalesce_adjacent_experts = true;
-  uint64_t legacy_vmm_granule_bytes = kLegacyVmmGranuleBytes;
   StreamArenaStrategy strategy = StreamArenaStrategy::largest_first;
   // Bitmask of interfaces::ObjectKind values to pack into the streaming arena (bit i = 1u << uint32_t(kind)).
   // Bit 12 (kWorkspaceClassBit) gates packing per-step workspace [s, s] lifetimes into the same arena.
@@ -59,10 +55,9 @@ struct StreamArenaOptions {
   // Pack Keep::lent prefill lifetimes (e.g. run c's non-evicting row_result slices) into the same pre-mapped
   // transient arena so allocate/release emit zero per-step cuMemMap/cuMemUnmap calls. Set false for decode plans.
   bool include_lent = false;
-  // When false (used by walk() during residency search), skip offset-only write-back anti-overlap refinement and
-  // legacy VMM granule stats that never change arena_bytes or peak_*_bytes.
+  // When false (used by walk() during residency search), skip offset-only write-back anti-overlap refinement that
+  // never changes arena_bytes or peak_*_bytes.
   bool optimize_wb_overlap = true;
-  bool compute_legacy_vmm = true;
   // Optional carried prefill row-buffer prefix [0, align_up(carried_prefill_bytes, alignment_bytes)) reserved at the
   // base of the streaming arena so wide prefills allocate 0 bytes outside DevicePool.
   uint64_t carried_prefill_bytes = 0;
@@ -120,8 +115,6 @@ struct StreamArenaPlan {
 
   uint64_t raw_pull_pieces = 0;              // total uncoalesced H2D pull pieces across the pass
   uint64_t coalesced_pull_copies = 0;        // total H2D copies after coalescing adjacent experts
-  uint64_t legacy_vmm_mapped_granules = 0;   // 2 MiB granules mapped under per-object VMM today
-  uint64_t legacy_vmm_unmapped_granules = 0; // 2 MiB granules unmapped under per-object VMM today
 
   bool valid = true;
   std::string error;

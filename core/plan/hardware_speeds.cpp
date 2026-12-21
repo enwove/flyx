@@ -9,6 +9,7 @@
 #include <limits>
 #include <numeric>
 
+#include "core/interfaces/hybrid_limits.h"
 #include "flyx/backend_abi.h"
 #include "flyx/cold_split.h"
 
@@ -327,7 +328,7 @@ double HardwareSpeeds::query_metric(interfaces::MetricId id) const {
     case MetricId::kGpuGemmFlopsPms: return gpu_compute_flops_per_ms;
     case MetricId::kGpuAttnFlopsPms: return gpu_attn_flops_per_ms;
     case MetricId::kGpuLaunchOvhMs: return gpu_launch_overhead_ms;
-    case MetricId::kPcieMappedReadBpms: return pcie_mapped_bytes_per_ms > 0.0 ? pcie_mapped_bytes_per_ms : host_read_bytes_per_ms;
+    case MetricId::kPcieMappedReadBpms: return host_read_bytes_per_ms > 0.0 ? host_read_bytes_per_ms : pcie_mapped_bytes_per_ms;
     case MetricId::kGpuGatherOvhMs: return gather_overhead_ms;
     case MetricId::kGpuGatherSavePerColdMs: return gather_save_per_cold_ms;
     case MetricId::kCpuColdBwBpms: return cpu_cold_bytes_per_ms;
@@ -396,9 +397,9 @@ PrefillStepSpeeds::StepParts HardwareSpeeds::step_compute_parts(const StepWorkEs
 }
 
 double HardwareSpeeds::mapped_read_bytes_per_ms() const {
-  return (pcie_mapped_bytes_per_ms > 0.0)
-             ? pcie_mapped_bytes_per_ms
-             : ((host_read_bytes_per_ms > 0.0) ? host_read_bytes_per_ms : pcie_h2d_bytes_per_ms);
+  if (host_read_bytes_per_ms > 0.0) return host_read_bytes_per_ms;
+  if (pcie_mapped_bytes_per_ms > 0.0) return pcie_mapped_bytes_per_ms;
+  return pcie_h2d_bytes_per_ms > 0.0 ? pcie_h2d_bytes_per_ms * 0.95 : 0.0;
 }
 
 double HardwareSpeeds::price_host_read_ms(uint64_t read_in_place_bytes) const {
@@ -410,7 +411,7 @@ double HardwareSpeeds::price_host_read_ms(uint64_t read_in_place_bytes) const {
 
 flyx_cold_split HardwareSpeeds::cold_split_costs(double bytes, double flops, int hidden) const {
   flyx_cold_split out{};
-  const double gpu = host_read_bytes_per_ms > 0 ? host_read_bytes_per_ms : mapped_read_bytes_per_ms();
+  const double gpu = mapped_read_bytes_per_ms();
   if (!(bytes > 0 && gpu > 0 && cpu_cold_bytes_per_ms > 0)) return out;
   auto ns = [](double ms) { return uint32_t(std::clamp(std::round(ms * 1e6), 0.0, double(UINT32_MAX))); };
   out.gpu_read_ns = ns(bytes / gpu);
@@ -488,11 +489,8 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
     return out;
   }
 
-  // Strategy B1: GPU zero-copy mapped read over PCIe (prefer live MoE kernel host_read rate over generic bulk probe).
-  const double v_map = (host_read_bytes_per_ms > kMinRate)
-                           ? host_read_bytes_per_ms
-                           : ((pcie_mapped_bytes_per_ms > kMinRate) ? pcie_mapped_bytes_per_ms
-                                                                    : std::max(pcie_h2d_bytes_per_ms, kMinRate));
+  // Strategy B1: GPU zero-copy mapped read over PCIe (one canonical mapped-read rate).
+  const double v_map = std::max(mapped_read_bytes_per_ms(), kMinRate);
   const double v_h2d = std::max(pcie_h2d_bytes_per_ms > kMinRate ? pcie_h2d_bytes_per_ms : v_map, kMinRate);
   out.gpu_mapped_ms = hot + B / v_map;
 
@@ -515,7 +513,6 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
   // and misses the serial_hybrid_gpu_ms tax paid on c=0 visits).
   const bool cpu_eligible = force_cpu_compute || (allow_cpu_compute && cpu_cold_bit_exact_with_gpu);
   if (cpu_eligible && (cpu_cold_bytes_per_ms > kMinRate || force_cpu_compute)) {
-    constexpr int kMaxHybridCpuJobs = 8;  // kHybridMaxJobs in hybrid_mailbox.h
     const double lambda = expected_cold_experts;
     if (lambda > 0.0 && lambda < 12.0) {
       const double b1 = B / lambda;
@@ -531,7 +528,7 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
           if (c == 0) {
             exp_ms += prob * (hot + serial_hybrid_gpu_ms);
           } else {
-            const int k_cpu = std::min(c, kMaxHybridCpuJobs);
+            const int k_cpu = std::min(c, interfaces::kHybridMaxJobs);  // the most the backend's mailbox carries
             const int k_gpu = c - k_cpu;
             const double t_cpu_c =
                 price_host_compute_ms(uint64_t(std::ceil(double(k_cpu) * b1)), row_handoff_bytes, double(k_cpu) * f1);
@@ -717,8 +714,7 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
     return anchor > kMinRate ? std::clamp(obs, anchor * kObservedFloor, anchor * kObservedCeil) : obs;
   };
   // Copies: H2D/D2H only from a window where no staging shared host DDR with them and no kernel's mapped reads shared
-  // the link (or, for D2H, the host DDR the reads stream from: the window's copies stay unidentified beside them);
-  // staging only from its pipeline's exclusive wall window.
+  // the link (or, for D2H, the host DDR the reads stream from: the window's copies stay unidentified beside them).
   const bool link_alone = m.stage_bytes == 0 && !m.host_in_kernels;
   if (link_alone && m.h2d_bytes >= (1ull << 20) && m.h2d_ms > 0.05) {
     const double obs = safe_rate(double(m.h2d_bytes), m.h2d_ms);
@@ -731,10 +727,6 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
     if (obs > 0.0) {
       refit(&pcie_d2h_bytes_per_ms, blend_rate(pcie_d2h_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::pcie_d2h);
     }
-  }
-  if (m.stage_exclusive && m.stage_bytes >= (1ull << 20) && m.stage_ms > 0.05) {
-    const double obs = safe_rate(double(m.stage_bytes), m.stage_ms);
-    if (obs > 0.0) refit(&stage_bytes_per_ms, blend_rate(stage_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::stage);
   }
 
   if (m.is_decode_round && m.decode_features) {
@@ -888,6 +880,7 @@ bool HardwareSpeeds::commit_version_if_drifted() {
   bool repriced = false;
   if (fitted_host_read_bytes_per_ms > 0.0 && fitted_host_read_bytes_per_ms != host_read_bytes_per_ms) {
     host_read_bytes_per_ms = fitted_host_read_bytes_per_ms;
+    pcie_mapped_bytes_per_ms = host_read_bytes_per_ms;
     repriced = true;
   }
   if (fitted_cpu_cold_bytes_per_ms > 0.0 && fitted_cpu_cold_bytes_per_ms != cpu_cold_bytes_per_ms) {
@@ -980,9 +973,12 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
       case interfaces::ObjectKind::dense_weights:
       case interfaces::ObjectKind::embed_weights:
       case interfaces::ObjectKind::head_weights:
-      case interfaces::ObjectKind::drafter_weights:
         dense_bytes += u.bytes;
         out.use_read_bytes[i] = double(u.bytes);
+        break;
+      case interfaces::ObjectKind::drafter_weights:
+        dense_bytes += in_place_or_bytes;
+        out.use_read_bytes[i] = double(in_place_or_bytes);
         break;
       case interfaces::ObjectKind::expert_group:
         expert_bytes += u.bytes;

@@ -1,6 +1,6 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.24)
-project(flyx VERSION 0.4.0 LANGUAGES C CXX)
+project(flyx VERSION 0.4.1 LANGUAGES C CXX)
 
 option(FLYX_CUDA "Build the CUDA backend (needs CUDA 13)" ON)
 option(FLYX_TESTS "Build tests" ON)
@@ -209,7 +209,6 @@ add_library(flyx_core STATIC
   core/plan/formula/bandwidth.cpp
   core/plan/formula/compute.cpp
   core/plan/formula/space.cpp
-  core/plan/formula/time.cpp
   core/plan/formula/tree_formula.cpp
   core/plan/planner/tree_index.cpp
   core/plan/planner/planner.cpp
@@ -238,6 +237,7 @@ add_library(flyx_core STATIC
   core/speculation/controller.cpp
   core/speculation/round_costs.cpp
   core/speculation/confidence.cpp
+  core/speculation/tree_calibration.cpp
   core/speculation/lookup.cpp
   core/speculation/chooser.cpp
   core/speculation/batch_schedule.cpp
@@ -259,10 +259,11 @@ add_library(flyx_models OBJECT models/model.cpp
             models/qwen4exp/qwen4exp.cpp models/qwen4exp/model_tree.cpp
             models/gpt_oss/gpt_oss.cpp
             models/gemma4/gemma4.cpp models/gemma4/assistant.cpp
+            models/muse_glimmer/muse_glimmer.cpp
             models/vision/preprocess.cpp models/vision/qwen3vl.cpp
             models/formats/formats.cpp models/formats/pytext.cpp models/formats/calls.cpp
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp
-            models/formats/harmony.cpp
+            models/formats/harmony.cpp models/formats/muse_glimmer.cpp
             models/formats/gemma4.cpp)
 target_include_directories(flyx_models PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
@@ -367,10 +368,23 @@ set(FLYX_COLD_AVX512_SOURCES
     backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp
     backends/cuda/runtime/offload/q4k_panel_avx512.cpp
     backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp)
+# Guard against accidentally adding a baseline dispatcher (e.g. dense_cpu_mlp.cpp) to a per-ISA list, which would
+# compile unconditionally executed code with AVX2/AVX-512 flags and trap with SIGILL on CPUs lacking that ISA.
+foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES)
+  if(NOT src MATCHES "_avx(2|vnni)\\.cpp$")
+    message(FATAL_ERROR "FLYX_COLD_AVX2_SOURCES may only contain ISA-gated *_avx2.cpp / *_avxvnni.cpp files (got ${src})")
+  endif()
+endforeach()
+foreach(src IN LISTS FLYX_COLD_AVX512_SOURCES)
+  if(NOT src MATCHES "_avx512(vnni)?\\.cpp$")
+    message(FATAL_ERROR "FLYX_COLD_AVX512_SOURCES may only contain ISA-gated *_avx512.cpp / *_avx512vnni.cpp files (got ${src})")
+  endif()
+endforeach()
 add_library(flyx_cuda_cold_cpu STATIC
     backends/cuda/runtime/offload/cold_dot.cpp
     backends/cuda/runtime/offload/cold_q8.cpp
     backends/cuda/runtime/offload/q4k_panel.cpp
+    backends/cuda/runtime/offload/dense_cpu_mlp.cpp
     ${FLYX_COLD_AVX2_SOURCES}
     ${FLYX_COLD_AVX512_SOURCES}
     backends/cuda/runtime/offload/cold_pool.cpp
@@ -382,8 +396,9 @@ target_include_directories(flyx_cuda_cold_cpu PRIVATE ${CMAKE_SOURCE_DIR} ${CMAK
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(flyx_cuda_cold_cpu PUBLIC Threads::Threads)
 # Each instruction set's kernels are built for that set (backends/cuda/runtime/offload/cold_simd.h): every
-# instruction in them VEX or EVEX encoded, std::fma one instruction.  cold_dot.cpp and cold_q8.cpp stay baseline x86-64
-# and call into a set only where the CPU has it.  x86-64 only: elsewhere the set files compile to nothing.
+# instruction in them VEX or EVEX encoded, std::fma one instruction.  cold_dot.cpp, cold_q8.cpp, q4k_panel.cpp, and
+# dense_cpu_mlp.cpp stay baseline x86-64 and call into a set only where the CPU has it.  x86-64 only: elsewhere the
+# set files compile to nothing.
 set(FLYX_COLD_X86 OFF)
 if(MSVC)
   if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(x64|X64|AMD64|x86_64)$")
@@ -402,7 +417,8 @@ set(FLYX_COLD_Q8_SOURCES
     backends/cuda/runtime/offload/q4k_panel_avx2.cpp
     backends/cuda/runtime/offload/q4k_panel_avxvnni.cpp
     backends/cuda/runtime/offload/q4k_panel_avx512.cpp
-    backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp)
+    backends/cuda/runtime/offload/q4k_panel_avx512vnni.cpp
+    backends/cuda/runtime/offload/dense_cpu_mlp.cpp)
 foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES FLYX_COLD_AVX512_SOURCES FLYX_COLD_Q8_SOURCES)
   set(FLYX_COLD_OPTIONS_${src} "")
 endforeach()
