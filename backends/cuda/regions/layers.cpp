@@ -135,12 +135,16 @@ Launch norm_a4_rows(const TIn* x, int ldx, const Norm& n, int R, int H, const La
 }
 }  // namespace
 
+// Whether a 1..16-row GEMM on w reads plane 0 (bf16 high part) alone (NVFP4 weights, gemm_fp4_presplit /
+// gemm_fp4_glu): producers can omit writing dead mid/lo planes with zero bit change on plane 0.
+bool lin_hi_only(const Lin& w) { return w.q != nullptr && !w.packed() && !w.round.f32 && !w.round.b16; }
+
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused) {
   if (fused && norm_a4(w, H, R, L)) {  // the GEMM alone reads the norm's rows: in NVFP4, as it reads them
     gemm_presplit(w, N, H, out, ld_out, R, false, norm_a4_rows(x, H, n, R, H, L));
   } else if (fused) {
-    rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs());
+    rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs(), nullptr, lin_hi_only(w));
     gemm_presplit(w, N, H, out, ld_out, R, false, L);
   } else {
     rmsnorm(x, H, n.w, n.offset, n.eps, h, H, R, H, L.st);
@@ -213,7 +217,7 @@ bool can_fuse_next_sandwich(const Pass& ps, int R, const Launch& L, bool fused) 
 // Next block after an attention post_norm: a non-body, non-adapted MLP (or Gemma 4's MoE whose parallel MLP runs
 // first on rv.b.x), compatible with norm_add_rmsnorm_split -> ps.res->x_staged.
 bool next_sandwich_mlp_norm(const Pass& ps, int H, int R, const Launch& L, bool fused, const Norm** out_norm,
-                            bool* out_q8) {
+                            bool* out_q8, bool* out_hi_only = nullptr) {
   if (!can_fuse_next_sandwich(ps, R, L, fused)) return false;
   const flyx_bmodel* m = ps.s->m;
   const MlpBlock* nf = std::get_if<MlpBlock>(ps.next_block);
@@ -233,6 +237,7 @@ bool next_sandwich_mlp_norm(const Pass& ps, int H, int R, const Launch& L, bool 
   if (q8 && (H > 2048 || H % 32 != 0)) return false;
   *out_norm = &nf->norm;
   *out_q8 = q8;
+  if (out_hi_only) *out_hi_only = lin_hi_only(nf->w_gu);
   return true;
 }
 
@@ -249,7 +254,7 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
 
 void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
                    const Launch& L, bool fused, bool add16, float* branch, const float* pli, int ld_pli,
-                   bool norm_staged, const Norm* next_norm, bool next_q8) {
+                   bool norm_staged, const Norm* next_norm, bool next_q8, bool next_hi_only = false) {
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
   if (f.body_only) {  // a hyper-connection's body (ABI 61): x mixed already, x = down(silu(gate(x)) * up(x)), no add
@@ -273,7 +278,8 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
     else if (post && f.per_layer < 0) {
       if (fused && next_norm)
         norm_add_rmsnorm_split(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale,
-                               next_norm->w, next_norm->offset, next_norm->eps, R, H, L, next_q8);
+                               next_norm->w, next_norm->offset, next_norm->eps, R, H, L, next_q8, nullptr,
+                               next_hi_only);
       else
         norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L.st);
     }
@@ -287,7 +293,7 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
     gemm(proj, ld_proj, f.w_pl_proj, H, P, h, H, R, false, L);
     if (fused && next_norm)
       norm_add_rmsnorm_split(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, next_norm->w,
-                             next_norm->offset, next_norm->eps, R, H, L, next_q8);
+                             next_norm->offset, next_norm->eps, R, H, L, next_q8, nullptr, next_hi_only);
     else
       norm_add(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, L.st);
   };
@@ -298,7 +304,8 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
     const bool glu_epilogue = R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed();
     // ... whose GEMM alone then reads the norm's rows: in NVFP4, as it reads them, where it takes them so
     const bool a4 = glu_epilogue && !norm_staged && norm_a4(f.w_gu, H, R, L);
-    if (!norm_staged && !a4) rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs());
+    if (!norm_staged && !a4)
+      rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs(), nullptr, lin_hi_only(f.w_gu));
     if (glu_epilogue) {
       Launch gu = a4 ? norm_a4_rows(x, H, n, R, H, L) : L;
       gu.glu_act = f.act;
@@ -467,6 +474,7 @@ struct NextDFlashNorm {
   bool stage = false;
   bool q8 = false;
   const Launch* stage_L = nullptr;  // null -> L
+  bool hi_only = false;
 };
 
 // One layer of a block drafter (DFlash2's, DSpine's) over the block's B rows in its dx: attention to its context
@@ -485,14 +493,16 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
   } else if (conv) {
     if (fused && can_stage_lin(l.attn_proj, H, B, L)) {
       if (!norm_ready)
-        rmsnorm_split(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, B, H, L, l.attn_proj.q8_inputs(), df.dh);
+        rmsnorm_split(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, B, H, L, l.attn_proj.q8_inputs(), df.dh,
+                      lin_hi_only(l.attn_proj));
       gemm_presplit(l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
     } else {
       if (!norm_ready) rmsnorm(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, df.dh, H, B, H, st);
       gemm(df.dh, H, l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
     }
     if (fused && can_stage_lin(l.w_qkv, H, B, L)) {
-      grouped_conv_split(df.dh, H, df.ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, B, L, l.w_qkv.q8_inputs());
+      grouped_conv_split(df.dh, H, df.ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, B, L, l.w_qkv.q8_inputs(),
+                         lin_hi_only(l.w_qkv));
       gemm_presplit(l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, B, false, L);
     } else {
       grouped_conv(df.dh, H, df.ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, df.dhc, H, B, false, st);
@@ -517,7 +527,7 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
       const bool stage_mlp_proj = can_stage_lin(l.mlp_proj, H, B, L);
       grouped_conv_add_rmsnorm(df.dtmp, H, df.ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group,
                                df.dx, H, B, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, 0, B, df.dh, H, L,
-                               stage_mlp_proj, l.mlp_proj.q8_inputs());
+                               stage_mlp_proj, l.mlp_proj.q8_inputs(), lin_hi_only(l.mlp_proj));
       if (stage_mlp_proj) gemm_presplit(l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
       else gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
     } else {
@@ -533,7 +543,8 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
   bool gu_done = false;
   if (conv) {
     if (fused && can_stage_lin(l.w_gu, H, B, L)) {
-      grouped_conv_split(df.dh, H, df.ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, B, L, l.w_gu.q8_inputs());
+      grouped_conv_split(df.dh, H, df.ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, B, L, l.w_gu.q8_inputs(),
+                         lin_hi_only(l.w_gu));
     } else {
       grouped_conv(df.dh, H, df.ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, df.dhc, H, B, false, st);
       gu_x = df.dhc;
@@ -542,7 +553,8 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
     norm_project(df.dx, df.dh, df.dproj, df.ld_dproj, B, l.post_norm, l.w_gu, 2 * I, H, L, true);
     gu_done = true;
   } else if (fused && can_stage_lin(l.w_gu, H, B, L)) {  // norm_project's rows of 16 or fewer: rmsnorm_split's
-    rmsnorm_split(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, B, H, L, l.w_gu.q8_inputs());
+    rmsnorm_split(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, B, H, L, l.w_gu.q8_inputs(), nullptr,
+                  lin_hi_only(l.w_gu));
   } else {
     rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, B, H, st);
     gu_x = df.dh;
@@ -564,7 +576,7 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
       grouped_conv_add_rmsnorm(df.dtmp, H, df.ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group,
                                df.dx, H, B, next_norm->norm->w, next_norm->norm->offset, next_norm->norm->eps,
                                next_norm->from, next_norm->rows, next_norm->y, H, norm_L, next_norm->stage,
-                               next_norm->q8);
+                               next_norm->q8, next_norm->hi_only);
     } else {
       grouped_conv(df.dtmp, H, df.ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group, df.dx, H, B,
                    true, st);
@@ -664,11 +676,13 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
     if (conv_fuse) {
       if (j + 1 < b.layers()) {
         const auto& nl = block<DFlashLayer>(m, b.first_layer + j + 1);
-        next = {&nl.norm, 0, B, df.dh, can_stage_lin(nl.attn_proj, H, B, L), nl.attn_proj.q8_inputs(), nullptr};
+        next = {&nl.norm, 0, B, df.dh, can_stage_lin(nl.attn_proj, H, B, L), nl.attn_proj.q8_inputs(), nullptr,
+                lin_hi_only(nl.attn_proj)};
         next_ptr = &next;
       } else {
         next = {&b.norm, off, nr, df.dh, sel_side_q8 || sel_presplit,
-                (sel_side_q8 || sel_presplit) && b.sel_hid.q8_inputs(), sel_side_q8 ? &L_sel_stage : nullptr};
+                (sel_side_q8 || sel_presplit) && b.sel_hid.q8_inputs(), sel_side_q8 ? &L_sel_stage : nullptr,
+                (sel_side_q8 || sel_presplit) && lin_hi_only(b.sel_hid)};
         next_ptr = &next;
         final_norm_done = true;
       }
@@ -683,7 +697,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
       rmsnorm_split(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L_sel_stage, true, df.dh);
     } else if (sel_presplit) {
       rmsnorm_split(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L,
-                    b.sel_hid.q8_inputs(), df.dh);
+                    b.sel_hid.q8_inputs(), df.dh, lin_hi_only(b.sel_hid));
     } else {
       rmsnorm(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, df.dh, H, nr, H, st);
     }
@@ -1019,7 +1033,8 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
                             f.norm.w && !(f.w_gu.q8_inputs() && (H > 2048 || H % 32 != 0));
       if (fuse_mlp)
         norm_add_rmsnorm_split(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr,
-                               f.norm.w, f.norm.offset, f.norm.eps, 1, H, L, f.w_gu.q8_inputs());
+                               f.norm.w, f.norm.offset, f.norm.eps, 1, H, L, f.w_gu.q8_inputs(), nullptr,
+                               lin_hi_only(f.w_gu));
       else
         norm_add(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, 1, H, st);
       const AttnBlock* next_a =
@@ -1028,7 +1043,8 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
                                !next_a->lora && next_a->hidden == H && next_a->norm.w &&
                                !(next_a->w_in.q8_inputs() && (H > 2048 || H % 32 != 0));
       mlp_body_impl(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused, false, nullptr, nullptr, 0,
-                    fuse_mlp, fuse_next_a ? &next_a->norm : nullptr, fuse_next_a && next_a->w_in.q8_inputs());
+                    fuse_mlp, fuse_next_a ? &next_a->norm : nullptr, fuse_next_a && next_a->w_in.q8_inputs(),
+                    fuse_next_a && lin_hi_only(next_a->w_in));
       attn_norm_staged = fuse_next_a;
     }
     rmsnorm(own.mx, H, head.norm.w, head.norm.offset, head.norm.eps, own.h, H, 1, H, st);
@@ -1651,7 +1667,7 @@ void lora_out(const RowView& rv, const Adapters& l, int linear, const float* x, 
 void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w, int N, int H, bool fused,
                           const Adapters& l, int linears, int ldu) {
   const Launch& L = rv.L;
-  if (fused) rmsnorm_split(rv.b.x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs(), rv.b.h);
+  if (fused) rmsnorm_split(rv.b.x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs(), rv.b.h, lin_hi_only(w));
   else rmsnorm(rv.b.x, H, n.w, n.offset, n.eps, rv.b.h, H, R, H, L.st);
   lora_begin(rv, l.a_in, linears * l.rank, rv.b.h, H, H, R, ldu, L);
   if (fused) gemm_presplit(w, N, H, rv.b.proj, rv.ld_proj, R, false, L);
@@ -1849,13 +1865,13 @@ void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, 
   const int H = a.hidden, w = a.nh * a.hd;
   const Launch& L = rv.L;
   const Norm* next_norm = nullptr;
-  bool next_q8 = false;
+  bool next_q8 = false, next_hi_only = false;
   if (a.post_norm.w && !a.lora && !a.body_only &&
-      next_sandwich_mlp_norm(ps, H, R, L, fused, &next_norm, &next_q8)) {
+      next_sandwich_mlp_norm(ps, H, R, L, fused, &next_norm, &next_q8, &next_hi_only)) {
     if (split) gemm_presplit(a.w_out, H, w, rv.b.h, H, R, false, L, a.o_b);
     else gemm(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, L, a.o_b);
     norm_add_rmsnorm_split(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr,
-                           next_norm->w, next_norm->offset, next_norm->eps, R, H, L, next_q8);
+                           next_norm->w, next_norm->offset, next_norm->eps, R, H, L, next_q8, nullptr, next_hi_only);
     ps.res->x_staged = true;
     ps.res->x_staged_q8 = next_q8;
     ps.res->x_staged_moe_q8 = false;
@@ -2296,7 +2312,8 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
     const AttnBlock* next_attn = has_end_post_norm ? next_sandwich_attn(ps, f.hidden, ps.rows, rv.L, fused) : nullptr;
     mlp_body_impl(rv.b.x, f, ps.rows, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, rv.L, fused,
                   residual16_pass(ps), nullptr, rv.b.pli, ps.s->m->need.per_layer, norm_staged,
-                  next_attn ? &next_attn->norm : nullptr, next_attn && next_attn->w_in.q8_inputs());
+                  next_attn ? &next_attn->norm : nullptr, next_attn && next_attn->w_in.q8_inputs(),
+                  next_attn && lin_hi_only(next_attn->w_in));
     if (next_attn) ps.res->normed = next_attn;
     return;
   }
@@ -5275,7 +5292,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     if (const AttnBlock* na = next_sandwich_attn(ps, H, R, L, fused);
         na && !f.shared_inter && residual == rv.b.x && f.out_norm.w) {
       norm_add_rmsnorm_split(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale,
-                             na->norm.w, na->norm.offset, na->norm.eps, R, H, L, na->w_in.q8_inputs());
+                             na->norm.w, na->norm.offset, na->norm.eps, R, H, L, na->w_in.q8_inputs(), nullptr,
+                             lin_hi_only(na->w_in));
       ps.res->normed = na;
     } else {
       norm_add(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale, R, H, st);
