@@ -860,12 +860,10 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
       }
     }
   }
-  if (changed) {
-    // Re-size cached round graphs on the next seq_size so graph room reflects newly enabled gather nodes/forks
-    // without zeroing existing cached counts mid-session.
-    std::lock_guard<std::mutex> lock(m->graph_mu);
-    for (auto& [plan, g] : m->round_graphs) g.recount = true;
-  }
+  // Each round graph keeps its count until it is counted again, by a session's next capture of it (plan_counted) or
+  // by the next seq_size, so the graphs' room comes to hold the gather nodes and forks now on.  No graph_mu here:
+  // this publish holds prefill_mu, and seq_size's count takes prefill_mu under graph_mu.
+  if (changed) m->gather_flips.fetch_add(1, std::memory_order_release);
   if (m->verbose && changed) {
     for (const bool separate : {false, true}) {
       if (!class_layers[separate]) continue;

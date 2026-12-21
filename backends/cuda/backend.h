@@ -694,7 +694,7 @@ struct PlanGraph {
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
-  bool recount = false;   // set when paged gather flags flip so the next seq_size refreshes bytes without zeroing
+  uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips when bytes was counted; behind it, the plan is counted again
   int target = 0;         // the class of its target among the model's round plans (runner.cpp target_class); 0: none yet
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room: that round runs without
@@ -1228,7 +1228,7 @@ struct flyx_bmodel : ModelAllocations {
   cudaEvent_t prefill_ev = nullptr;  // the last prefill pass that used prefill_bufs
   // Held from a pass's wait for prefill_ev to its record, and while the buffers are replaced: sessions on two
   // threads take them one pass after the other.
-  std::mutex prefill_mu;                // lock order: prefill_mu before batch->mu
+  std::mutex prefill_mu;  // lock order: residency_mu, batch->mu, graph_mu, prefill_mu, active_seqs_mu
   // The QSA caches' reuse distances over every session's rounds (QsaCtl::reuse, collected at request boundaries and
   // when a session ends: qsa_collect), what seq_size prices a cache of a layout with (qsa_round_bytes).
   struct QsaReuse {
@@ -1249,6 +1249,10 @@ struct flyx_bmodel : ModelAllocations {
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
   std::mutex graph_mu;
   int targets = 0;  // the classes given to round plans' targets so far (PlanGraph::target; graph_mu)
+  // How many decode publishes changed a paged gather flag (update_paged_gather_flags, under prefill_mu, so without
+  // graph_mu): a round graph counted before the last of them is counted again (PlanGraph::gather_flips).  Added
+  // with release and read with acquire: a count that reads a publish's add reads the flags it wrote.
+  std::atomic<uint64_t> gather_flips{0};
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), counted for
@@ -1261,7 +1265,6 @@ struct flyx_bmodel : ModelAllocations {
   mutable std::shared_mutex residency_mu;
   unsigned open_requests = 0;
   std::atomic<const flyx_seq*> residency_barrier{nullptr};
-  bool residency_failed = false;
   // Live sessions bound to this model, drained selectively on paged weight transitions (B3: no cudaDeviceSynchronize).
   std::mutex active_seqs_mu;
   std::vector<flyx_seq*> active_seqs;

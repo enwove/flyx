@@ -729,7 +729,6 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     }
   } ple_rows{s};
   std::shared_lock residency(s->m->residency_mu);
-  if (s->m->residency_failed) return fail("prefill: unusable weight residency");
   s->m->residency_barrier.store(nullptr);
   if (!in || !in->tokens) return fail("prefill_ex: missing tokens");
   const int32_t n = in->n;
@@ -998,7 +997,7 @@ int request_boundary(flyx_seq* s, int32_t begin) {
   if (begin == 0) s->ple_prefetch.end_prefill();
   std::unique_lock residency(s->m->residency_mu);
   if (begin == 2) {  // the sole open request's prefill quiescence barrier (ABI 75): it moves and bills nothing itself
-    if (s->m->open_requests != 1 || !s->residency_request_open || s->m->residency_failed) return 1;
+    if (s->m->open_requests != 1 || !s->residency_request_open) return 1;
     s->m->residency_barrier.store(s);
     return 0;
   }
@@ -2543,7 +2542,6 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (!s) return no_sequence("launch");
   s->ple_prefetch.end_prefill();
   std::shared_lock residency(s->m->residency_mu);
-  if (s->m->residency_failed) return fail("launch: unusable weight residency");
   s->m->residency_barrier.store(nullptr);
   if (const int rc = validate_round(p, s, g)) return rc;
   // During load-time VA reservation (phase 2, before the decode resource plan's publish pins resident decode KV),
@@ -2669,7 +2667,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   for (int i = 0; i < n; ++i) seqs[i]->ple_prefetch.end_prefill();
   flyx_bmodel* m = seqs[0]->m;
   std::shared_lock residency(m->residency_mu);
-  if (m->residency_failed) return fail("launch_batch: unusable weight residency");
   m->residency_barrier.store(nullptr);
   // Each member's paged K/V and Strata draft pointers bound under the decode plan before anything reads them
   // (shares_round asks each sequence's strata_phase, which its draft's pointers decide); its Strata scratch sized by
@@ -4063,7 +4060,6 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     return s->head_pos > 0 ? s->head_pos : 0;
   }
   std::shared_lock residency(s->m->residency_mu);
-  if (s->m->residency_failed) return fail("replay_head: unusable weight residency");
   s->m->residency_barrier.store(nullptr);
   if (!p || p->phase != FLYX_PHASE_PREFILL) return fail("replay_head: not a prefill plan");
   if (const int rc = refuse_unknown_state(s, "replay_head")) return rc;
