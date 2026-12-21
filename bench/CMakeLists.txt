@@ -4,7 +4,7 @@
 #   ab/               A/B runs of two builds or two option sets, alternating
 #   external/         other engines run the same way (llama.cpp)
 #   replay/           multi-turn agent sessions against an OpenAI-compatible server
-#   quality/          next-token distributions against a reference (kld)
+#   quality/          next-token distributions against a reference (kld), a server's answers to real tasks (tasks.py)
 #   resource/         where a model's weights go on a card (resource_report)
 #   tiers/            which quantization and drafter a model ships for each card size
 #   trace/            kernel timelines of unchanged programs (CUPTI), and where a round's time goes
