@@ -400,3 +400,83 @@ blocks_round = [
 # blocks_round, rounds of 6 rows: 621178 us with these rules, 833130 with the defaults (-25.4%), 607624 with the best for each
 # blocks_round, rounds of 8 rows: 641052 us with these rules, 914024 with the defaults (-29.9%), 629189 with the best for each
 # blocks_round, rounds of 16 rows: 872125 us with these rules, 1179041 with the defaults (-26.0%), 870561 with the best for each
+
+# Qwen3.8-27B UD-Q4_K_XL's IQ4_NL matrices on gemm_q8_0_pass's tiles instead of blocks_q8
+# (`cuda_bench passtiles IQ4_NL 34816x5120 17408x5120 10240x5120 5120x17408`, 2026-12-21, RTX 3090 24 GB (350 W),
+# driver 595.112.13, CUDA 13.0.88, medians of 7, the same bits at every width).  blocks_q8 / pass tiles, us:
+# - mlp gate|up (34816 x 5120): 64 421.3 / 549.3, 96 725.6 / 558.0, 256 1402.4 / 1037.4, 1024 5371.4 / 4030.3, 8192 43459.0 / 33435.9.
+# - mlp gate, up (17408 x 5120): 64 239.9 / 270.4, 96 377.2 / 276.9, 256 707.4 / 583.7, 1024 2713.2 / 2080.4, 8192 21855.8 / 16277.0.
+# - attention q|k|v (10240 x 5120): 64 117.4 / 136.0, 96 230.1 / 143.3, 256 406.2 / 289.8, 1024 1618.2 / 1198.6, 8192 13016.9 / 9663.1.
+# - mlp down (5120 x 17408): 128 411.4 / 468.7, 192 694.9 / 501.2, 384 1037.0 / 1015.1, 1024 2831.2 / 2123.2, 8192 24099.1 / 17282.2.
+[[iq4_nl_pass]]
+n = 34816
+k = 5120
+rows = [96, 1048576]
+
+[[iq4_nl_pass]]
+n = 17408
+k = 5120
+rows = [96, 1048576]
+
+[[iq4_nl_pass]]
+n = 10240
+k = 5120
+rows = [96, 1048576]
+
+[[iq4_nl_pass]]
+n = 5120
+k = 17408
+rows = [192, 1048576]
+
+# Qwen3.8-27B UD-Q4_K_XL's IQ4_XS matrices decoded once a pass (gemm_blocks_decode_once) instead of blocks_q8, from
+# the narrowest width listed at which each was ahead, there and at every larger width measured (`cuda_bench passtiles
+# IQ4_XS 34816x5120 17408x5120 12288x5120 10240x5120 6144x5120 5120x17408 5120x6144`, the same run, the same bits at
+# every width).  blocks_q8 / decoded once, us:
+# - mlp gate|up (34816 x 5120): 256 1261.2 / 1255.4, 384 1846.5 / 1634.5, 1024 4976.2 / 3656.3, 8192 40063.7 / 27053.6.
+# - mlp gate, up (17408 x 5120): 256 648.9 / 682.0, 384 948.2 / 827.8, 1024 2508.1 / 1880.6, 8192 20224.3 / 13603.2.
+# - attention q (12288 x 5120): 256 466.5 / 494.4, 384 724.2 / 622.0, 1024 1769.6 / 1356.9, 8192 14330.1 / 9612.5.
+# - attention q|k|v (10240 x 5120): 256 377.1 / 363.0, 384 566.8 / 489.9, 1024 1510.9 / 1106.8, 8192 11963.4 / 7922.7.
+# - attention gate (6144 x 5120): 256 270.5 / 286.0, 384 358.0 / 304.9, 1024 922.2 / 669.8, 8192 7204.2 / 4739.2.
+# - mlp down (5120 x 17408): 384 954.6 / 1035.4, 512 1406.6 / 1127.0, 588 1537.3 / 1458.8, 1024 2654.8 / 1938.2, 8192 22430.5 / 14987.3.
+# - attention / gdn out (5120 x 6144): 384 372.8 / 366.0, 512 476.9 / 384.3, 1024 947.7 / 696.6, 8192 7599.4 / 5014.6.
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 34816
+k = 5120
+min_rows = 256
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 17408
+k = 5120
+min_rows = 384
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 12288
+k = 5120
+min_rows = 384
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 10240
+k = 5120
+min_rows = 256
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 6144
+k = 5120
+min_rows = 384
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 5120
+k = 17408
+min_rows = 512
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 5120
+k = 6144
+min_rows = 513

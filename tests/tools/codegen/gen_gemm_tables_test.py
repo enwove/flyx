@@ -1443,8 +1443,11 @@ if text is not None:
           "non-target SKU (RTX 5090) emits zero [[gdn_round]] override rules")
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
-    check(len(do_5070) == 88 and len(do_all) == 88,
-          "RTX 5070 Ti alone emits its 88 measured decode-once shape rules", (len(do_5070), len(do_all)))
+    check(len(do_5070) == 88, "RTX 5070 Ti emits its 88 measured decode-once shape rules", len(do_5070))
+    do_owners = sorted({int(r[1:r.index(",")]) for r in do_all})
+    do_measured = [i for i, match in enumerate(skus) if raw_tables[match.group(1)].get("blocks_decode_once")]
+    check(do_owners == do_measured, "decode-once rules come only from the GPUs whose own table measured some",
+          (do_owners, do_measured))
     check(not any(r.startswith((f"{{{sid}, FLYX_DT_GGML_IQ2_XS, 34816, 5120,", f"{{{sid}, FLYX_DT_GGML_IQ1_M, 34816, 5120,"))
                   for r in do_5070),
           "RTX 5070 Ti has no decode-once rule for IQ2_XS or IQ1_M at 34816 x 5120 (not measured)")
