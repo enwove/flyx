@@ -26,6 +26,7 @@
 
 namespace flyx::optest {
 void test_attention_swa();
+void test_attention_rows_packed();
 void test_attention_flash_packed();
 void test_attention_flash_tiles();
 }  // namespace flyx::optest
@@ -170,6 +171,7 @@ void test_attention_family() {
   test_attention_tree(128, 16, 2, 8180);
   test_attention_tree(64, 16, 4, 1000);
   test_attention_swa();
+  test_attention_rows_packed();
   test_attention_flash_packed();
   test_attention_flash_tiles();
   std::printf("strata attention\n");
