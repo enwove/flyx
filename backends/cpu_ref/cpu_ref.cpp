@@ -2801,6 +2801,7 @@ const char* moe_abi142_rule(const flyx_model_desc& d, int i) {
     if (e.has_post_norm || e.has_out_norm) return ac::kLatentNorms;
     if (e.has_shared) return ac::kLatentShared;
     if (e.post_conv >= 0 || e.res_query >= 0 || e.loop_rank != 0) return ac::kLatentConvMix;
+    if (e.latent > e.hidden) return ac::kLatentWidth;
     const bool mlp = e.has_mlp && e.mlp >= 0 && e.mlp < d.n_blocks && d.blocks[e.mlp].kind == FLYX_BLOCK_MLP;
     if (mlp && d.blocks[e.mlp].mlp.act != FLYX_MOE_RELU2 && d.blocks[e.mlp].mlp.act != FLYX_MOE_SWIGLU)
       return ac::kLatentBesideMlp;

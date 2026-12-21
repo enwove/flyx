@@ -254,6 +254,7 @@ inline constexpr const char* kRelu2Experts =
 inline constexpr const char* kLatentNegative = "latent below 0";
 inline constexpr const char* kLatentAct = "latent experts of an activation other than RELU2";
 inline constexpr const char* kLatentWeights = "latent experts without latent_down, latent_up or latent_norm";
+inline constexpr const char* kLatentWidth = "latent experts wider than hidden (latent > hidden)";
 inline constexpr const char* kLatentBesideMlp = "latent experts beside an MLP neither RELU2 nor SwiGLU";
 inline constexpr const char* kLatentShared =
     "latent experts beside a shared expert (has_shared; the MLP beside them, has_mlp, is theirs)";

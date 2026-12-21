@@ -257,6 +257,8 @@ inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
       {"latent experts beside a depth-residual mix (res_query)",
        [](M& m) { m.blocks[M::kMoe].moe.res_query = m.blocks[M::kMlp].mlp.norm.w; },
        moe(M::kMoe, ac::kLatentConvMix)},
+      {"latent experts wider than hidden", [](M& m) { m.blocks[M::kMoe].moe.latent = kHidden + 16; },
+       moe(M::kMoe, ac::kLatentWidth)},
       {"latent experts beside a GELU MLP",
        [](M& m) {
          m.blocks[M::kMoe].moe.mlp = M::kSwiglu;
