@@ -1131,6 +1131,29 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   if (b.router_bias >= 0) f.router_bias = L.vec(b.router_bias);
   if (b.router_logit_b >= 0) f.router_logit_b = L.vec(b.router_logit_b);
   f.router_bias_on_logits = b.router_bias_on_logits != 0;  // open's rules: with router_bias and sigmoid gating alone
+  // ABI 142's latent experts (open's rules: RELU2's, with all three of latent_down, latent_up and latent_norm): their
+  // input latent_down [latent, hidden] of the rows the router reads, their sum normed and projected back by
+  // latent_up [hidden, latent]; gate_up their up [E, inter, latent] and down [E, latent, inter]
+  // (MoeBlock::expert_in)
+  f.from_side = b.routed_from_side != 0;
+  if (b.latent > 0) {
+    auto shaped = [&](int w, std::initializer_list<int64_t> dims) {
+      const flyx_tensor_view* t = L.t(w);
+      if (!t || t->ndim != int(dims.size())) return false;
+      int k = 0;
+      for (const int64_t n : dims)
+        if (t->shape[k++] != n) return false;
+      return true;
+    };
+    const int64_t Lt = b.latent, Ht = b.hidden, It = b.inter, Et = b.n_experts;
+    expect(shaped(b.latent_down, {Lt, Ht}) && shaped(b.latent_up, {Ht, Lt}),
+           "an MoE block's latent_down is not [latent, hidden] or its latent_up not [hidden, latent]");
+    expect(shaped(b.gate_up, {Et, It, Lt}) && shaped(b.down, {Et, Lt, It}),
+           "an MoE block's latent experts: gate_up not [E, inter, latent] or down not [E, latent, inter]");
+    f.latent_down = L.lin(b.latent_down);
+    f.latent_up = L.lin(b.latent_up);
+    f.latent_norm = norm(L, b.latent_norm);
+  }
   expect((b.gate_up >= 0) != (b.gate >= 0) && (b.gate >= 0) == (b.up >= 0),
          "an MoE block names its gate and up fused or apart, one way");
   expect(!gateless || (b.gate_up >= 0 && b.gate_b < 0 && b.up_b < 0 && b.down_b < 0 &&
@@ -1258,14 +1281,27 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   }
   // ABI 91: an MLP beside the experts, the norm after them and the norm after their sum, which moe_layer takes
   // together (its mlp_y path, where the experts' output lands in h, the input shared experts would read, and nothing
-  // else follows the experts)
+  // else follows the experts).  Beside latent experts (ABI 142, the addendum's A4.2) the MLP alone, without those
+  // norms (open's rules: their MLP RELU2 or SwiGLU), its output added after their routed value: an MLP block of their
+  // width, with or without its norm after down, without a layer scalar, a per-layer stage or adapters; run as a body
+  // where both are bodies (MoeRun's mlp_into_x), else into post_raw (plan.cpp's supported() checks its width and
+  // adapters again on the bound blocks).
   const bool beside_mlp = b.has_mlp || b.has_post_norm || b.has_out_norm;
-  expect(!beside_mlp || (b.has_mlp && b.has_post_norm && b.has_out_norm && b.post_conv < 0 && b.res_query < 0 &&
-                         b.loop_rank == 0 && b.down_b < 0 && !b.has_shared),
-         "an MoE block with some but not all of an MLP beside its experts, the norm after them and the norm after "
-         "their sum (CUDA takes the three together), or with them beside a ShortConv, a depth-residual mix, a loop "
-         "controller, down biases or shared experts");
-  if (beside_mlp) {
+  if (b.latent > 0) {
+    if (b.has_mlp) {
+      const bool is_mlp = b.mlp >= 0 && b.mlp < d.n_blocks && d.blocks[b.mlp].kind == FLYX_BLOCK_MLP;
+      const flyx_mlp_block* g = is_mlp ? &d.blocks[b.mlp].mlp : nullptr;
+      expect(g && g->hidden == b.hidden && !g->has_out_scale && !g->has_per_layer && block_rank(g->lora, 3) == 0,
+             "an MoE block's MLP beside its latent experts: not an MLP block of its width, or one with a layer "
+             "scalar, a per-layer stage or adapters");
+      f.mlp = b.mlp;
+    }
+  } else if (beside_mlp) {
+    expect(b.has_mlp && b.has_post_norm && b.has_out_norm && b.post_conv < 0 && b.res_query < 0 && b.loop_rank == 0 &&
+               b.down_b < 0 && !b.has_shared,
+           "an MoE block with some but not all of an MLP beside its experts, the norm after them and the norm after "
+           "their sum (CUDA takes the three together), or with them beside a ShortConv, a depth-residual mix, a loop "
+           "controller, down biases or shared experts");
     // what mlp_body runs beside experts (its branch): an MLP block of this width with its norm after down, without a
     // layer scalar or a per-layer stage
     const bool is_mlp = b.mlp >= 0 && b.mlp < d.n_blocks && d.blocks[b.mlp].kind == FLYX_BLOCK_MLP;
@@ -1771,6 +1807,7 @@ TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_d
       else
         linears({e.gate_up, e.down, e.router});
       if (e.has_shared) linears({e.shared_down});
+      if (e.latent > 0) linears({e.latent_down, e.latent_up});
       if (e.loop_rank > 0) linears({e.loop_ctrl_down, e.loop_ctrl_gain, e.loop_ctrl_forget});
     } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
       // The binder splits q|gate|rel and loop gain|forget when their formats differ.
@@ -1915,6 +1952,10 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
       if (f->shared_inter > 0) {
         out.push_back(&f->shared_gu);
         out.push_back(&f->shared_down);
+      }
+      if (f->latent > 0) {
+        out.push_back(&f->latent_down);
+        out.push_back(&f->latent_up);
       }
       if (const auto* beside = f->mlp >= 0 ? std::get_if<MlpBlock>(&m->blocks[size_t(f->mlp)]) : nullptr) {
         out.push_back(&beside->w_gu);
@@ -2268,6 +2309,11 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         f.body_only = x.body_only != 0;
         f.act.kind = x.act;  // its experts' kernels, as bind gives them (RowNeeds::moe_mxfp4)
         f.latent = x.latent;
+        f.from_side = x.routed_from_side != 0;
+        if (x.latent > 0) {  // its latent projections' kinds (RowNeeds::latent and their 8-bit inputs), as moe()'s
+          f.latent_down = shape_lin(d, o, {x.latent_down});
+          f.latent_up = shape_lin(d, o, {x.latent_up});
+        }
         f.separate_gate_up = x.separate_gate_up != 0;
         if (f.separate_gate_up) {
           f.gate_up = shape_experts(d, o, x.gate, x.n_experts);
@@ -2527,7 +2573,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 // gated_delta_product_refusal, dsa_refusal, abi142_refusal).
 constexpr interfaces::abi_checks::Implemented kImplemented{
     .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
-    .relu2 = true};
+    .relu2 = true, .latent_moe = true};
 
 // ABI 142's rules for a target's HC READ and WRITE (backend_abi.h flyx_hc_block), cpu_ref's check_hc_read_write in its
 // order and core/interfaces/abi_checks.h's words, so both backends refuse a description first for the same rule: the
@@ -2729,11 +2775,64 @@ const char* relu2_rule(const flyx_block& b) {
   return nullptr;
 }
 
+// Whether the side rows MoE block i reads (routed_from_side) are written before it in its layer, cpu_ref's
+// side_rows_written: by an HC READ with has_side between it and its layer's mixer, or the READ that leads the mixer;
+// or, where i is an MTP layer's MoE, by that MTP block's side norm (has_side).
+bool moe_side_rows_written(const flyx_model_desc& d, int i) {
+  for (int j = 0; j < d.n_blocks; ++j)
+    if (d.blocks[j].kind == FLYX_BLOCK_MTP && d.blocks[j].mtp.mlp == i) return d.blocks[j].mtp.has_side != 0;
+  const flyx_moe_block& e = d.blocks[i].moe;
+  bool mixer = false;
+  for (int j = i - 1; j >= 0; --j) {
+    const flyx_block& b = d.blocks[j];
+    if (b.kind == FLYX_BLOCK_HC) {
+      if (b.hc.phase == FLYX_HC_READ && b.hc.has_side) return true;
+      if (mixer) return false;  // the mixer's lead, its layer's first block
+      continue;                 // the FFN's lead, the mixer's write
+    }
+    if (mixer) return false;  // a mixer without a lead: the block before it is another layer's
+    if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN) {
+      mixer = true;
+      continue;
+    }
+    if (e.has_mlp && j == e.mlp) continue;  // its own MLP beside it, placed before it (Gemma 4's order)
+    return false;
+  }
+  return false;
+}
+
+// An MoE block's latent experts and side rows (cpu_ref's moe_abi142_rule after its RELU2 part, in its order and
+// words), null where it keeps them: latent experts are RELU2's, with latent_down, latent_up and latent_norm, without
+// the ABI 91 norms, a shared expert, a ShortConv, a depth-residual mix or a loop controller (MoeRun's latent_tail
+// runs none of them), and beside an MLP of RELU2 or SwiGLU alone; side rows feed the router in place of the experts'
+// normed rows (not a router norm's), written before the block in its layer.
+const char* moe_latent_side_rule(const flyx_model_desc& d, int i) {
+  namespace ac = interfaces::abi_checks;
+  const flyx_moe_block& e = d.blocks[i].moe;
+  if (e.latent < 0) return "latent below 0";
+  if (e.latent > 0) {
+    if (e.act != FLYX_MOE_RELU2) return "latent experts of an activation other than RELU2";
+    if (e.latent_down < 0 || e.latent_up < 0 || e.latent_norm.w < 0) return ac::kLatentWeights;
+    if (e.has_post_norm || e.has_out_norm) return ac::kLatentNorms;
+    if (e.has_shared) return ac::kLatentShared;
+    if (e.post_conv >= 0 || e.res_query >= 0 || e.loop_rank != 0) return ac::kLatentConvMix;
+    const bool mlp = e.has_mlp && e.mlp >= 0 && e.mlp < d.n_blocks && d.blocks[e.mlp].kind == FLYX_BLOCK_MLP;
+    if (mlp && d.blocks[e.mlp].mlp.act != FLYX_MOE_RELU2 && d.blocks[e.mlp].mlp.act != FLYX_MOE_SWIGLU)
+      return ac::kLatentBesideMlp;
+  }
+  if (e.routed_from_side) {
+    if (e.has_router_norm) return "routed_from_side beside a router norm";
+    if (!moe_side_rows_written(d, i)) return ac::kRoutedFromSide;
+  }
+  return nullptr;
+}
+
 // The rules of ABI 142's modes this backend runs, in abi_checks.h's words and cpu_ref's order (the weights', then each
 // block's): FLYX_ACT_F32 on F32 or BF16 weights alone (lin_f32 holds them exact); a squared-ReLU MLP's or experts'
-// (relu2_rule); the bias on the logits with its router_bias and sigmoid gating and not beside a logit bias
-// (moe_route's bias_on_logits).  On the description before anything is bound, not in the binds: open refuses them in
-// these words before any device work, drafters' and paged layers' blocks too.
+// (relu2_rule); latent experts and side rows (moe_latent_side_rule); the bias on the logits with its router_bias and
+// sigmoid gating and not beside a logit bias (moe_route's bias_on_logits).  On the description before anything is
+// bound, not in the binds: open refuses them in these words before any device work, drafters' and paged layers'
+// blocks too.
 std::string abi142_refusal(const flyx_model_desc& d) {
   namespace ac = interfaces::abi_checks;
   for (int i = 0; d.weights && i < d.n_weights; ++i) {
@@ -2744,7 +2843,9 @@ std::string abi142_refusal(const flyx_model_desc& d) {
   for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
     if (const char* why = relu2_rule(b)) return ac::block_refusal(b.kind, i, why);
-    if (b.kind != FLYX_BLOCK_MOE || !b.moe.router_bias_on_logits) continue;
+    if (b.kind != FLYX_BLOCK_MOE) continue;
+    if (const char* why = moe_latent_side_rule(d, i)) return ac::block_refusal(b.kind, i, why);
+    if (!b.moe.router_bias_on_logits) continue;
     if (b.moe.router_bias < 0 || !b.moe.gating) return ac::block_refusal(b.kind, i, ac::kBiasOnLogitsNeeds);
     if (b.moe.router_logit_b >= 0) return ac::block_refusal(b.kind, i, ac::kBiasOnLogitsBeside);
   }
@@ -3036,6 +3137,7 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       break;
     case FLYX_BLOCK_MOE:
       q(b.moe.router);
+      if (b.moe.latent > 0) { q(b.moe.latent_down); q(b.moe.latent_up); }
       if (b.moe.has_shared) { q(b.moe.shared_gate); q(b.moe.shared_up); q(b.moe.shared_down); }
       if (b.moe.loop_rank > 0) { q(b.moe.loop_ctrl_down); q(b.moe.loop_ctrl_gain); q(b.moe.loop_ctrl_forget); }
       break;
@@ -3163,8 +3265,8 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
       track(em.rs);
       track_bmat(em.blk);
     };
-    for (Lin* l : {&f->shared_gu, &f->shared_down, &f->router}) track_lin(*l);
-    for (Norm* n : {&f->norm, &f->post_norm, &f->out_norm}) track_norm(*n);
+    for (Lin* l : {&f->shared_gu, &f->shared_down, &f->router, &f->latent_down, &f->latent_up}) track_lin(*l);
+    for (Norm* n : {&f->norm, &f->post_norm, &f->out_norm, &f->latent_norm}) track_norm(*n);
     track_loop(f->loop_ctrl);
     for (float** p : {&f->shared_router, &f->router_logit_b, &f->router_bias, &f->post_conv, &f->res_query,
                       &f->router_in, &f->expert_scale, &f->down_b})
@@ -3578,6 +3680,11 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
       if (x.has_out_norm) f->out_norm = fill_norm(x.out_norm);
       f->router = shape_lin(sd, m->opt, {x.router}); fill_lin_w(f->router, x.router);
       f->router_bias_on_logits = x.router_bias_on_logits != 0;
+      if (x.latent > 0) {
+        fill_lin_w(f->latent_down, x.latent_down);
+        fill_lin_w(f->latent_up, x.latent_up);
+        f->latent_norm = fill_norm(x.latent_norm);
+      }
       if (x.has_shared) {
         fill_lin_w(f->shared_gu, x.shared_gate >= 0 ? x.shared_gate : x.shared_up);
         fill_lin_w(f->shared_down, x.shared_down);
@@ -3878,6 +3985,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
           mark_w(b.moe.router_bias); mark_w(b.moe.router_logit_b); mark_w(b.moe.shared_router);
           mark_w(b.moe.post_conv); mark_w(b.moe.res_query); mark_w(b.moe.out_scale);
           mark_w(b.moe.router_norm.w); mark_w(b.moe.router_in); mark_w(b.moe.expert_scale);
+          if (b.moe.latent > 0) mark_w(b.moe.latent_norm.w);
           break;
         case FLYX_BLOCK_MTP:
           mark_w(b.mtp.norm_emb.w); mark_w(b.mtp.norm_hidden.w); mark_w(b.mtp.norm.w);

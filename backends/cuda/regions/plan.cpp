@@ -125,7 +125,11 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
     if (e->n_experts < 1 || e->top_k < 1 || e->top_k > e->n_experts || (e->post_conv && (e->conv < 2 || e->conv > 64)))
       return no("MoE dimensions outside what the CUDA kernels support");
-    if (e->mlp >= 0) {  // Gemma 4's MLP beside the experts: of their width, its norm after it
+    if (e->mlp >= 0 && e->latent > 0) {  // ABI 142: beside latent experts, its output added after theirs (moe_layer)
+      const auto* sm = e->mlp < int(m->blocks.size()) ? std::get_if<MlpBlock>(&m->blocks[size_t(e->mlp)]) : nullptr;
+      if (!sm || sm->hidden != e->hidden || sm->lora)
+        return no("an MoE block's MLP beside its latent experts: an MLP of their width without adapters");
+    } else if (e->mlp >= 0) {  // Gemma 4's MLP beside the experts: of their width, its norm after it
       const auto* sm = e->mlp < int(m->blocks.size()) ? std::get_if<MlpBlock>(&m->blocks[size_t(e->mlp)]) : nullptr;
       if (!sm || sm->hidden != e->hidden || !sm->post_norm.w || sm->lora)
         return no("an MoE block's MLP beside its experts: an MLP of their width with its norm after it");
@@ -138,8 +142,9 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                 ", up to " + std::to_string(kMoeRouteMaxExperts) + " experts)");
   } else if (const auto* f = std::get_if<MlpBlock>(&blk)) {
     // a body's rows are its down projection's alone (mlp_body, mlp_layer): its paths run SwiGLU and nothing after it,
-    // which would add to a residual a body does not write (backend_abi.h)
-    if (f->body_only && !f->plain())
+    // which would add to a residual a body does not write (backend_abi.h); or squared ReLU (relu2_body), beside which
+    // open's rules allow nothing after down (abi142_refusal)
+    if (f->body_only && !f->plain() && f->act != FLYX_MOE_RELU2)
       return no("an MLP body (body_only) of another activation, a post-norm or an out scale");
   } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
     if (g->gd.dk > 128 || g->gd.ck > 8 || g->gd.nk < 1 || g->gd.nv % g->gd.nk)
@@ -619,7 +624,11 @@ std::vector<char> last_rows_nodes(const Pass& ps, size_t begin, size_t end) {
   return any ? last : std::vector<char>{};
 }
 
-bool is_compact_moe(const MoeBlock& f) { return f.mlp < 0 && f.shared_inter == 0 && !f.router_in; }
+// An MoE block the compact carve (WorkspaceOpKind::moe) holds: not latent experts, whose rows the generic carve alone
+// holds (latent_in, latent_out)
+bool is_compact_moe(const MoeBlock& f) {
+  return f.mlp < 0 && f.shared_inter == 0 && !f.router_in && f.latent == 0;
+}
 
 bool is_paged_drafter_context(const flyx_node& nd, const Block* blk) {
   return nd.kind == FLYX_NODE_CONTEXT && blk && drafter_paradigm(*blk) == DrafterParadigm::kBlock;

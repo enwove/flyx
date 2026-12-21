@@ -171,6 +171,7 @@ struct PrefillWorkspaceSpec {
   int max_bank = 0, max_loop_rank = 0;
   int rel_q = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
+  int moe_latent = 0;  // the widest latent MoE's latent (RowNeeds::latent; 0: none): its latent_in and latent_out rows
 
   // MoE stage & task room inputs.
   MoeStageSpec moe_stage{};
@@ -248,6 +249,10 @@ struct PrefillWorkspaceLayout {
   BufferSpan moe_stage_buf{};
   MoeStageLayout moe_stage{};
   int moe_group_rows = 0;
+  // A latent MoE's latent_down rows and routed sum (generic kind alone; kept beside moe_w, outside the overlay: the
+  // MLP beside the experts runs on the slots between them).
+  BufferSpan latent_in{};
+  BufferSpan latent_out{};
 
   // Drafter context / MTP / HC / PLE / QSA buffers.
   BufferSpan cx{};
@@ -316,6 +321,8 @@ struct PrefillWorkspaceLayout {
     bump(moe_tasks);
     bump(moe_n_tasks);
     bump(moe_stage_buf);
+    bump(latent_in);
+    bump(latent_out);
     bump(cx);
     bump(ckv);
     bump(tap_stage);
@@ -448,6 +455,13 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     if (spec.lora > 0) out.lora = cur.take_floats(size_t(R) * size_t(spec.lora));
     if (spec.lora_part > 0)
       out.lora_part = cur.take_floats(size_t(std::min(R, ws_sizing::kLoraEarlyRows)) * size_t(spec.lora_part));
+  };
+
+  // A latent MoE's latent_down rows and routed sum, live from latent_down to latent_up (op_sizing's moe_kept)
+  auto carve_latent = [&]() {
+    if (spec.moe_latent <= 0) return;
+    out.latent_in = cur.take_floats(size_t(R) * size_t(spec.moe_latent));
+    out.latent_out = cur.take_floats(size_t(R) * size_t(spec.moe_latent));
   };
 
   if (spec.kind == WorkspaceOpKind::res_mix || spec.kind == WorkspaceOpKind::tap) {
@@ -666,6 +680,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     if (spec.lora_moe) out.lora_ids = cur.take_bytes(size_t(R) * size_t(spec.moe_topk) * sizeof(int));
     out.bind_lora_ids_clear = true;
     out.moe_w = cur.take_floats(size_t(R) * size_t(spec.moe_topk));
+    carve_latent();
 
     // Branch A: MoE execution buffers, 256-aligned from overlay base.
     const detail::MoeExecLayout moe_exec = detail::compute_moe_exec_layout(spec, R);
@@ -731,6 +746,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     if (spec.lora_moe) out.lora_ids = cur.take_bytes(size_t(R) * size_t(spec.moe_topk) * sizeof(int));
     out.bind_lora_ids_clear = true;
     out.moe_w = cur.take_floats(size_t(R) * size_t(spec.moe_topk));
+    carve_latent();
 
     const size_t gu_or_down = std::max(size_t(2) * size_t(spec.moe_inter), size_t(H));
     const size_t gu_floats = size_t(R) * size_t(spec.moe_topk) * gu_or_down;

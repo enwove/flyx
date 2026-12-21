@@ -551,7 +551,7 @@ struct GenericWorkspaceDims {
   MoeStageFormats moe_stage{};
   // ABI 142 (NemoChonk), each at its old meaning until the commit that sizes its mode sets it: the GDN layers' most
   // delta steps a token (a gated delta product's, 1: the gated delta net's), the DSA indexers' most heads and key
-  // width (0: none), and the latent MoE blocks' widest latent (0: none).
+  // width (0: none), and the latent MoE blocks' widest latent (0: none; sizes their latent rows, moe_kept).
   int gdn_updates = 1;
   int dsa_heads = 0;
   int dsa_dim = 0;
@@ -574,7 +574,7 @@ inline int scratch_rows(int rows, const GenericWorkspaceDims& d) {
 // Pieces of the generic workspace at `rows`, each a sum of 256-byte aligned buffers.
 struct GenericWorkspaceParts {
   uint64_t prefix = 0;    // GEMM staging, decode-once staging, adapters (without overlay: index_proj; round: PLE)
-  uint64_t moe_kept = 0;  // post_raw, routed expert ids, adapter ids, routing weights
+  uint64_t moe_kept = 0;  // post_raw, routed expert ids, adapter ids, routing weights, latent rows in and out
   uint64_t moe_exec = 0;  // gate|up/down, activations, pairs, tasks, task classes, input stage
   uint64_t h = 0;         // normed rows apart from slot b when MoE execution overlays the slots
   uint64_t slots = 0;     // slots p, a, and b (with overlay: b without h, index_proj in a, hc_norm overlaid)
@@ -614,7 +614,8 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
     const uint64_t pairs = r * uint64_t(d.moe_topk);
     out.moe_kept = a(r * uint64_t(d.hidden) * sizeof(float)) +
                    a(pairs * sizeof(int32_t)) +
-                   (d.moe_lora ? a(pairs * sizeof(int32_t)) : 0) + a(pairs * sizeof(float));
+                   (d.moe_lora ? a(pairs * sizeof(int32_t)) : 0) + a(pairs * sizeof(float)) +
+                   (d.moe_latent > 0 ? 2 * a(r * uint64_t(d.moe_latent) * sizeof(float)) : 0);
     out.moe_exec = generic_moe_exec_bytes(rows, d);
     out.overlay = overlay;
   }

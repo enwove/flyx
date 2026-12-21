@@ -248,19 +248,41 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         const double router_w = weight_entry_bytes(d, f.router) + weight_entry_bytes(d, f.norm.w);
         const int ne = std::max(f.n_experts, 1);
         const int tk = std::max(f.top_k, 1);
+        // ABI 142's latent experts read and write their latent width, and are RELU2's: up and down, two products a route
+        const double expert_width = f.latent > 0 ? double(f.latent) : double(f.hidden);
+        const double expert_mats = f.latent > 0 ? 2.0 : 3.0;
         cur->has_moe = true;
         cur->moe_hidden = f.hidden;
         cur->moe_inter = f.inter;
         cur->moe_n_experts = ne;
         cur->moe_top_k = tk;
+        cur->moe_latent = std::max(f.latent, 0);
         cur->moe_total_weight_bytes = all_exp;
         cur->moe_one_expert_bytes = all_exp / double(ne);
-        cur->moe_flops_per_route = 6.0 * double(f.hidden) * double(f.inter);
+        cur->moe_flops_per_route = 2.0 * expert_mats * expert_width * double(f.inter);
         cur->moe_router_and_shared_bytes += router_w + shared_w;
         cur->moe_router_and_shared_flops_per_row +=
             2.0 * double(f.hidden) * double(ne) +
             ((f.has_shared && f.shared_inter > 0) ? 6.0 * double(f.hidden) * double(f.shared_inter) : 0.0);
         cur->dense_launches += 4;
+        if (f.latent > 0) {
+          // every row's latent_down and latent_up (latent_norm between them), beside the router; and the MLP beside
+          // the latent experts, which the MoE block runs (no node of its own)
+          cur->moe_router_and_shared_bytes += weight_entry_bytes(d, f.latent_down) +
+                                              weight_entry_bytes(d, f.latent_up) +
+                                              weight_entry_bytes(d, f.latent_norm.w);
+          cur->moe_router_and_shared_flops_per_row += 4.0 * double(f.hidden) * double(f.latent);
+          cur->dense_launches += 3;
+          if (f.has_mlp && f.mlp >= 0 && f.mlp < d.n_blocks && d.blocks[f.mlp].kind == FLYX_BLOCK_MLP) {
+            const auto& g = d.blocks[f.mlp].mlp;
+            cur->moe_router_and_shared_bytes +=
+                weight_entry_bytes(d, g.gate) + weight_entry_bytes(d, g.up) + weight_entry_bytes(d, g.down) +
+                weight_entry_bytes(d, g.norm.w) + (g.has_post_norm ? weight_entry_bytes(d, g.post_norm.w) : 0.0);
+            cur->moe_router_and_shared_flops_per_row +=
+                2.0 * (g.gate >= 0 ? 3.0 : 2.0) * double(g.hidden) * double(g.inter);
+            cur->dense_launches += 3;
+          }
+        }
         break;
       }
       default:

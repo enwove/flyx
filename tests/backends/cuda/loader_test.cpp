@@ -53,6 +53,7 @@
 #include "models/drafters/drafter_tree.h"
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
+#include "tests/backends/cpu_ref/latent_experts.h"
 #include "tests/backends/cpu_ref/one_block.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
@@ -1727,7 +1728,7 @@ void nvfp4_cache_shapes_and_refusals() {
 // What this backend runs of ABI 142's modes (loader/bind.cpp kImplemented): its gate refuses the rest.
 constexpr interfaces::abi_checks::Implemented kRuns{
     .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true,
-    .relu2 = true};
+    .relu2 = true, .latent_moe = true};
 
 // Opens a description as a model's file gives it: "" where it opens (then closed), else the backend's error.
 std::string open_refusal(const flyx_model_desc& desc) {
@@ -2051,6 +2052,29 @@ void abi142_modes_refused() {
     std::string why = "unset";
     const bool passes = abi_modes_implemented(model.desc, &why);
     if (c.refusal.empty()) {
+      require(passes && why.empty(), (std::string(c.what) + ": the gate passes it (" + why + ")").c_str());
+      continue;
+    }
+    require(!passes && why == c.refusal, (std::string(c.what) + ": the gate refuses it (" + why + ")").c_str());
+    const std::string error = open_refusal(model.desc);
+    require(error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
+  }
+  // Latent experts and their side rows (bind.cpp abi142_refusal's moe_latent_side_rule) with the rest of NemoChonk's
+  // FFN rules, on cpu_ref's description of its FFN blocks (tests/backends/cpu_ref/latent_experts.h): each broken alone
+  // refused by the gate and by open before any device work in the words cpu_ref refuses it with (abi_checks.h's, a
+  // weight's or a block's), in cpu_ref's order; kept, the gate passes them.  A rule cpu_ref words its own way (an MLP
+  // beside experts on the hidden rows without its norm after down) is bind's moe(), past the gate.
+  auto gate_words = [](const std::string& refusal) {
+    for (const char* lead : {"weight ", "mlp block ", "moe block "})
+      if (refusal.rfind(lead, 0) == 0) return true;
+    return false;
+  };
+  for (const ::flyx::test::cpu_ref::LatentExpertsCase& c : ::flyx::test::cpu_ref::latent_experts_cases()) {
+    ::flyx::test::cpu_ref::LatentExperts model;
+    c.set(model);
+    std::string why = "unset";
+    const bool passes = abi_modes_implemented(model.desc, &why);
+    if (!gate_words(c.refusal)) {
       require(passes && why.empty(), (std::string(c.what) + ": the gate passes it (" + why + ")").c_str());
       continue;
     }

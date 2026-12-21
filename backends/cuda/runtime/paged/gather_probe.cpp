@@ -852,7 +852,7 @@ PagedGatherLayer paged_gather_layer(const MoeBlock& moe) {
   l.resident = moe.paged_resident_dev;
   l.group_experts = moe.paged_group_experts;
   l.has_rs = moe.paged_has_rs;
-  l.hidden = moe.hidden;
+  l.hidden = moe.expert_in();  // the experts' width: the latent's where they run in it
   l.inter = moe.inter;
   l.n_experts = moe.n_experts;
   l.top_k = moe.top_k;

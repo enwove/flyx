@@ -146,6 +146,10 @@ void for_each_decode_once_candidate(const flyx_bmodel* m, Fn&& fn) {
         consider_lin(e->shared_gu, e->hidden);
         consider_lin(e->shared_down, e->shared_inter);
       }
+      if (e->latent > 0) {  // latent experts' projections in and out (MoeRun's route and latent_tail)
+        consider_lin(e->latent_down, e->hidden);
+        consider_lin(e->latent_up, e->latent);
+      }
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
       consider_mat(h->wb, h->hidden);
     }
@@ -428,7 +432,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
           return (described || w.packed()) && w.blk.q8 && moe_mmq_type(w.blk.dtype);
         };
         if (mmq(e->gate_up) || mmq(e->up))
-          n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->hidden));
+          n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->expert_in()));
         if (mmq(e->down))
           n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
       }
@@ -439,7 +443,11 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.lora = std::max(n.lora, 2 * e->lora.rank);  // gate|up's; down's weighted first product after
       lora_part(2, e->lora.rank, e->hidden, e->hidden);
       n.lora_moe |= bool(e->lora);
-      ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank, e->lora.rank});
+      if (e->latent > 0) {  // latent_down's rows and the routed sum (RowBufs::latent_in, latent_out); latent_up's K
+        n.latent = std::max(n.latent, e->latent);
+        n.q8 |= e->latent_down.q8_inputs() || e->latent_up.q8_inputs();
+      }
+      ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank, e->lora.rank, e->latent});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
       if (h->wb.data && h->wb.q8) n.q8 = true;
       n.lora = std::max(n.lora, h->lora.rank);
@@ -532,7 +540,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (!mtp_parts[i]) n.fp4 = false;
       const bool sh_fp4 = lin_fp4(e->shared_gu) || lin_fp4(e->shared_down);
       n.moe_shared_fp4 = n.moe_shared_fp4 || sh_fp4;
-      n.fp4_lin = n.fp4_lin || lin_fp4(e->router) || sh_fp4 || loop_fp4(e->loop_ctrl);
+      n.fp4_lin = n.fp4_lin || lin_fp4(e->router) || lin_fp4(e->latent_down) || lin_fp4(e->latent_up) || sh_fp4 ||
+                  loop_fp4(e->loop_ctrl);
     } else if (const auto* q = std::get_if<PerLayerInputBlock>(&b)) {
       n.fp4_lin = n.fp4_lin || lin_fp4(q->w_proj);
     } else if (const auto* p = std::get_if<PleBlock>(&b)) {
@@ -786,6 +795,10 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     const MoeStageLayout stage = moe_stage_size(m, R, false);
     auto* stage_base = static_cast<uint8_t*>(alloc(stage.bytes));
     bind_moe_stage(b->moe_sc, stage, stage_base, m, R);
+  }
+  if (n.latent > 0) {  // a latent MoE's latent_down rows and routed sum (moe_layer)
+    b->latent_in = f(size_t(R) * n.latent);
+    b->latent_out = f(size_t(R) * n.latent);
   }
   b->h = f(size_t(R) * H);
   b->proj = f(size_t(R) * n.proj);
@@ -1070,6 +1083,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.moe_experts = n.moe_experts;
   spec.moe_topk = n.moe_topk;
   spec.moe_inter = n.moe_inter;
+  spec.moe_latent = n.latent;
   spec.rows = R;
   spec.kind = kind;
   spec.is_global = is_global;
@@ -1206,6 +1220,8 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
   if (lay.moe_idx.valid()) b->moe_idx = lay.moe_idx.ptr<int>(base);
   if (lay.bind_lora_ids_clear || lay.lora_ids.valid()) b->lora_ids = lay.lora_ids.ptr<int>(base);
   if (lay.moe_w.valid()) b->moe_w = lay.moe_w.ptr<float>(base);
+  if (lay.latent_in.valid()) b->latent_in = lay.latent_in.ptr<float>(base);
+  if (lay.latent_out.valid()) b->latent_out = lay.latent_out.ptr<float>(base);
   if (lay.bind_moe_stage) {
     b->moe_gu = lay.moe_gu.ptr<float>(base);
     b->moe_act = lay.moe_act.ptr<float>(base);
@@ -1241,8 +1257,8 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
       any_rel_moe = true;
       peak = std::max(peak, carve_prefill_workspace(m, R, enclosing_rows, WorkspaceOpKind::rel_attn, r->window == 0,
                                                     r->loop_rank > 0, 0, nullptr, nullptr));
-    } else if (const auto* f = std::get_if<MoeBlock>(&blk);
-               f && m->need.rel_q > 0 && f->mlp < 0 && f->shared_inter == 0 && !f->router_in) {
+    } else if (const auto* f = std::get_if<MoeBlock>(&blk); f && m->need.rel_q > 0 && f->mlp < 0 &&
+                                                              f->shared_inter == 0 && !f->router_in && f->latent == 0) {
       any_rel_moe = true;
       peak = std::max(peak, carve_prefill_workspace(m, R, enclosing_rows, WorkspaceOpKind::moe, false,
                                                     f->loop_rank > 0, f->n_experts, nullptr, nullptr));

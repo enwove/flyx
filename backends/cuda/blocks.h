@@ -573,6 +573,13 @@ struct MoeBlock {
   // gateless experts' relu2 limit (launchers/moe.cuh moe_relu2_limit).
   int latent = 0;
   int expert_in() const { return latent > 0 ? latent : hidden; }
+  // Latent experts (latent > 0): latent_down [latent, hidden] takes the rows the router reads into the experts' input
+  // (RowBufs::latent_in); their weighted sum, latent wide (RowBufs::latent_out), is normed (latent_norm) and projected
+  // back (latent_up [hidden, latent]).  from_side (routed_from_side): the router and latent_down read the pass's side
+  // rows (RowBufs::side) in place of the block's normed rows.
+  Lin latent_down, latent_up;
+  Norm latent_norm;
+  bool from_side = false;
   float* down_b = nullptr;     // [E, H]
   float* router_logit_b = nullptr;  // [E], added to the router's logits
   Norm norm;

@@ -68,9 +68,11 @@ void per_layer_inputs(const float* y, int ldy, float* pli, int ldp, int layers, 
 void per_layer_gate(float* g, int ldg, const float* p, int ldp, int dim, int act, int rows, cudaStream_t st);
 // Each of n values of `rows` rows x [rows][ld] rounded to bf16 in place (the generic regions' rows where a fused
 // producer keeps bf16 ones: prefill_rows_bf16, layers.cpp); add_rows_bf16: x + y first, the float32 sum rounded
-// once (a bf16 residual's add, as gemm_staged_bf16's accumulate makes it).
+// once (a bf16 residual's add, as gemm_staged_bf16's accumulate makes it); add_rows: x + y in float32, each sum
+// rounded once (__fadd_rn), kept in float32 (a latent MoE's MLP beside its experts added after them: moe_layer).
 void round_rows_bf16(float* x, int ld, int n, int rows, cudaStream_t st);
 void add_rows_bf16(float* x, int ld, const float* y, int ldy, int n, int rows, cudaStream_t st);
+void add_rows(float* x, int ld, const float* y, int ldy, int n, int rows, cudaStream_t st);
 // After a tree round's accept, the accepted path's rows to rows 0 .. n_taken, so what runs after sees a chain: the
 // round's K/V slots P->start + taken[d] -> P->start + d of every cache in the table (bytes a position: row_bytes;
 // e4m3 caches' scales too), and per-row buffers rows taken[d] -> d (`words` 32-bit words a row, stride ld words).

@@ -601,9 +601,11 @@ struct BankDispatch {
   BankRange range;
   bool defer_reduce = false;
 };
-// A bank's ids are its slots, not experts: biases (act.bias, the down's) on a bank are refused.
+// A bank's ids are its slots, not experts: biases (act.bias, the down's) on a bank are refused.  mxfp4: MXFP4 blocks
+// too (gateless experts': their generic block kernels resolve a group's planes from the table as the other types' do;
+// the gated activations' MXFP4 layers, gpt-oss's, keep their own paths, moe_grouped_mxfp4_takes).
 bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
-                              const Launch& L);
+                              const Launch& L, bool mxfp4 = false);
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                      bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8 = nullptr,

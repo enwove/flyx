@@ -255,17 +255,16 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
 }
 
 // A squared-ReLU MLP (ABI 142, gateless: w_gu holds up alone): x += down(relu2(up(norm(x)))); a body's
-// x = down(relu2(up(x))), written, not added; beside experts down's rows into branch (x read alone), not added.
-// Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x_staged: x staged by the
-// MIX before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its SwiGLU's),
-// the bits of the unfused calls.  Never the GLU epilogue or the round GLU (SwiGLU's), nothing after down (open's
-// rules).
+// x = down(relu2(up(x))), written, not added; beside experts down's rows into branch (x read alone, a body's too), not
+// added.  Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x_staged: x staged
+// by the MIX before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its
+// SwiGLU's), the bits of the unfused calls.  Never the GLU epilogue or the round GLU (SwiGLU's), nothing after down
+// (open's rules).
 void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
                 const Launch& L, bool fused, float* branch, bool norm_staged, bool x_staged) {
   const int H = f.hidden, I = f.inter;
   if (f.post_norm.w || f.out_scale || f.per_layer >= 0 || f.lora)
     throw std::logic_error("cuda: a squared-ReLU MLP with a stage after down or adapters");
-  if (f.body_only && branch) throw std::logic_error("cuda: a squared-ReLU MLP body beside experts");
   float* const out = branch ? branch : x;
   const bool add = !f.body_only && !branch;
   if (f.body_only) {
@@ -305,20 +304,23 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
     swiglu(proj, ld_proj, I, act, ld_act, R, L.st);
     if (R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() && prefill_rows_bf16(L, f.w_down.q, I))
       round_rows_bf16(act, ld_act, I, R, L.st);  // as the generic producer below: the rows cpu_ref rounds
-    gemm(act, ld_act, f.w_down, H, I, x, H, R, false, L);
+    gemm(act, ld_act, f.w_down, H, I, branch ? branch : x, H, R, false, L);  // (beside latent experts: their branch)
     return;
   }
   if (f.per_layer >= 0 && (!pli || branch || add16 || !f.post_norm.w))
     throw std::logic_error("cuda: an MLP's per-layer stage without the pass's per-layer inputs");
   // Gemma's: down's output into h (H wide: free past the gate|up GEMM, which the generic path's h fed), normed and
-  // added to x (norm_add), then x times its scalar; or, beside its experts, normed into branch (x read alone)
+  // added to x (norm_add), then x times its scalar; or, beside its experts, normed into branch (x read alone).  Beside
+  // latent experts (ABI 142) an MLP without a norm after down writes down's rows straight into branch.
   const bool post = f.post_norm.w != nullptr;
   if (add16 && post) throw std::logic_error("cuda: a bf16 residual's MLP with a norm after down");
-  if (branch && (!post || add16)) throw std::logic_error("cuda: an MLP beside experts without its norm after down");
-  float* const down_y = post ? h : x;
+  if (branch && add16) throw std::logic_error("cuda: a bf16 residual's MLP beside experts");
+  float* const down_y = post ? h : (branch ? branch : x);
+  const bool down_add = !post && !branch;  // down's rows added to x: no norm after them, not beside experts
   auto finish = [&] {
-    if (branch) rmsnorm(h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, branch, H, R, H, L.st);
-    else if (post && f.per_layer < 0) {
+    if (branch) {
+      if (post) rmsnorm(h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, branch, H, R, H, L.st);
+    } else if (post && f.per_layer < 0) {
       if (fused && next_norm)
         norm_add_rmsnorm_split(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale,
                                next_norm->w, next_norm->offset, next_norm->eps, R, H, L, next_q8, nullptr,
@@ -367,7 +369,7 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
       Launch gu = a4 ? norm_a4_rows(x, H, n, R, H, L) : L;
       gu.glu_act = f.act;
       gemm_glu_presplit(f.w_gu, I, H, R, gu);
-      gemm_on_glu(f.w_down, H, I, down_y, H, R, !post, L);
+      gemm_on_glu(f.w_down, H, I, down_y, H, R, down_add, L);
       finish();
       return;
     }
@@ -382,12 +384,12 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
       const Scratch act_q8 = glu_inputs(*L.scratch);
       Launch down = L;
       down.scratch = &act_q8;
-      gemm_presplit(f.w_down, H, I, down_y, H, R, !post, down);
+      gemm_presplit(f.w_down, H, I, down_y, H, R, down_add, down);
       finish();
       return;
     }
     // NVFP4 weights on both sides: the GLU in the gate|up GEMM's epilogue where it takes the round (mlp_glu_down)
-    mlp_glu_down(nullptr, 0, f.w_gu, f.w_down, H, I, proj, ld_proj, down_y, H, R, !post, f.act, exact_glu, L);
+    mlp_glu_down(nullptr, 0, f.w_gu, f.w_down, H, I, proj, ld_proj, down_y, H, R, down_add, f.act, exact_glu, L);
     finish();
     return;
   }
@@ -402,7 +404,7 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
     gemm(act, ld_act, f.w_down, H, I, h, H, R, false, L);
     add_rows_bf16(x, H, h, H, H, R, L.st);
   } else {
-    gemm(act, ld_act, f.w_down, H, I, down_y, H, R, !post, L);
+    gemm(act, ld_act, f.w_down, H, I, down_y, H, R, down_add, L);
     finish();
   }
 }
@@ -4213,7 +4215,8 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
 
 const MoeScratch* moe_pairs16_view(const MoeBlock& f, const MoeScratch* msc, bool round, int rows, const Launch& L,
                                    MoeScratch& store) {
-  if (!msc) return msc;
+  // (latent experts' pairs stay float32: their sum, latent wide, is a GEMM's input, not the block's output)
+  if (!msc || f.latent > 0) return msc;
   DownPairsLayer d;
   d.down_biases = f.down_b != nullptr;
   d.resident_down = f.down.n_experts > 0;
@@ -4488,8 +4491,9 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
 }
 
 // Whether the experts' weighted sum is added to the rows it goes to (the residual): not where a ShortConv, a body's
-// consumer or the norm after Gemma 4's experts (moe_layer: the MLP beside them) reads the sum alone.
-static bool moe_sum_adds(const MoeBlock& f) { return !f.post_conv && !f.body_only && f.mlp < 0; }
+// consumer, the norm after Gemma 4's experts (moe_layer: the MLP beside them) or latent experts' norm reads the sum
+// alone.
+static bool moe_sum_adds(const MoeBlock& f) { return !f.post_conv && !f.body_only && f.mlp < 0 && f.latent == 0; }
 
 namespace {
 
@@ -4520,6 +4524,12 @@ struct MoeRun {
   const Launch& L = rv.L;
   const cudaStream_t st = L.st;
   const int H = f.hidden, I = f.inter, E = f.n_experts, K = f.top_k, R = ps.rows;
+  // ABI 142's latent experts (NemoChonk's): latent_down takes the rows the router reads (route: the pass's side rows
+  // with from_side, else the block's normed ones) into latent_in, the experts' input, Hx = latent wide; their sum into
+  // latent_out, normed (latent_norm) and projected back by latent_up (latent_tail).  Hx is H for every other block:
+  // every expert call's widths as they were.
+  const bool latent = f.latent > 0;
+  const int Hx = f.expert_in();
   float* const gu_out = fuse_act ? rv.b.moe_act : rv.b.moe_gu;  // the gate|up GEMM's: activations [I], or its rows
   const int gu_ld = fuse_act ? I : 2 * I;
   const int ldu = s->m->need.lora;
@@ -4540,7 +4550,11 @@ struct MoeRun {
   const float* cur = nullptr;  // the rows before the norm
   bool router_presplit = false, staged_ok = false;
   // Gemma 4's MLP beside the experts: its normed output, in post_raw (free: no ShortConv after these experts).
+  // Beside latent experts the same, down's rows as they are where the MLP has no norm after them; but where both are
+  // bodies the MLP's output is x itself (mlp_into_x), written after the router and latent_down read x (route),
+  // latent_up adding the routed value to it.
   float* const mlp_y = f.mlp >= 0 ? rv.b.post_raw : nullptr;
+  const bool mlp_into_x = latent && mlp_y && f.body_only && block<MlpBlock>(s->m, f.mlp).body_only;
   ColdWorkPlan cold_plan{true, true, true, 255, false, true, nullptr};
   const bool zero_copy_body = f.body_only && !f.post_conv;
   const float* moe_in = rv.b.h;
@@ -4580,14 +4594,14 @@ struct MoeRun {
   }
   Slice slice(int r0, int most) const {
     const int rows = std::min(most, R - r0);
-    const size_t pair = size_t(r0) * K, at = size_t(r0) * H;
+    const size_t pair = size_t(r0) * K, at = size_t(r0) * H, x_at = size_t(r0) * Hx;
     return {rows,
             rows == R,
-            moe_in + at,
+            moe_in + x_at,
             rv.b.moe_idx + pair,
             rv.b.lora_ids ? rv.b.lora_ids + pair : nullptr,
             rv.b.moe_w + pair,
-            down_out + at,
+            down_out + x_at,
             at};
   }
   // How a slice's gate|up step left the activations for its down GEMM, in moe_act but where said.
@@ -4611,8 +4625,8 @@ struct MoeRun {
   bf16* act_as_bf16() const { return reinterpret_cast<bf16*>(rv.b.moe_act); }
   // The gate|up GEMMs' 8-bit inputs: whether a round reads them, and whether the kernel before this layer staged them.
   bool rounds_q8(int rows) const {
-    return moe_round_q8(f.gate_up, rows, K, H, msc, L) &&
-           (!f.separate_gate_up || moe_round_q8(f.up, rows, K, H, msc, L));
+    return moe_round_q8(f.gate_up, rows, K, Hx, msc, L) &&
+           (!f.separate_gate_up || moe_round_q8(f.up, rows, K, Hx, msc, L));
   }
   bool staged_before() const {
     return staged_ok && ps.round && x_staged_moe_q8 && (x_staged_moe_mins || !gate_up_mins());
@@ -4627,7 +4641,7 @@ struct MoeRun {
   // Whether one gate|up matrix's dp4a GEMM writes its activations in down's 8 bits (act_q8).
   bool dp4a_writes_q8(int rows) const {
     return fused && !f.act.bias && rv.b.moe_act && (moe_act_base(f.act) || gateless) &&
-           moe_dp4a_q8out_takes(f.gate_up, rows, K, I, H, msc, L, nullptr, f.act.kind);
+           moe_dp4a_q8out_takes(f.gate_up, rows, K, I, Hx, msc, L, nullptr, f.act.kind);
   }
   bool mmq_gate_up_q8(const Slice& x, Activations& a, const ExpertGroupTable* gt);
   // Whether the activation's own launch may write down's 8-bit rows (swiglu_moe_q8) where down reads such.
@@ -4672,7 +4686,7 @@ struct MoeRun {
   bool sep_table(const ExpertMat& w, int rows) const {
     if (!tables || biased || !msc || !msc->q8_a) return false;
     const size_t chunk_rows = size_t(std::min(rows, std::max(1, msc->chunk_rows)));
-    return moe_separate_table_takes(w, rows, K, H, msc, L) && msc->q8_capacity() >= chunk_rows * size_t(H);
+    return moe_separate_table_takes(w, rows, K, Hx, msc, L) && msc->q8_capacity() >= chunk_rows * size_t(Hx);
   }
   bool sep_tables(int rows) const { return sep_table(f.gate_up, rows) && sep_table(f.up, rows); }
   // tables: the uniform groups' ExpertGroupTable reads every expert (no adapters).  A gate|up matrix's grouped
@@ -4693,6 +4707,7 @@ struct MoeRun {
 
   // leave: the sum to the residual, a ShortConv or the next block, the shared expert's product added.
   void leave();
+  void latent_tail();
 };
 
 void MoeRun::enter() {
@@ -4705,12 +4720,14 @@ void MoeRun::enter() {
   if (ps.res) {
     x_staged_lin = ps.res->x_staged;
     x_staged_lin_q8 = ps.res->x_staged_q8;
-    x_staged_moe_q8 = ps.res->x_staged_moe_q8;
+    x_staged_moe_q8 = ps.res->x_staged_moe_q8 && !latent;  // (x staged for experts that read latent_in)
     x_staged_moe_mins = ps.res->x_staged_moe_mins;
     ps.res->x_staged = false;
     ps.res->x_staged_moe_q8 = false;
   }
-  round_q8 = !f.body_only && !f.separate_gate_up && fused && ps.round && moe_round_q8(f.gate_up, R, K, H, msc, L);
+  // (the norm staging the experts' 8-bit rows: not where they read latent_in)
+  round_q8 = !f.body_only && !f.separate_gate_up && !latent && fused && ps.round &&
+             moe_round_q8(f.gate_up, R, K, H, msc, L);
   bool norm_done = false;
   cur = rv.b.x;
 
@@ -4775,12 +4792,14 @@ void MoeRun::enter() {
   // moe_route_pass256 takes the router's weights, which read float32 rows (exact weights up to 128 experts, as
   // gpt-oss's and Inkling-2's, in passes of any length; bf16 weights of 129 to 512 experts in passes of 256 rows or
   // more).  Not a body_only block's, so its rows are rv.b.h (moe_in below); nor a router's with an input of its own,
-  // or with float32 inputs in every pass (FLYX_ACT_F32: can_bf16_presplit).  moe_route_pass256 rounds its rows to
-  // bf16 and selects on the gated scores: never a FLYX_ACT_F32 router's, nor one with the bias on the logits.
+  // or with float32 inputs in every pass (FLYX_ACT_F32: can_bf16_presplit), or one reading side rows (from_side).
+  // moe_route_pass256 rounds its rows to bf16 and selects on the gated scores: never a FLYX_ACT_F32 router's, nor one
+  // with the bias on the logits.
   const bool router_route256 = !f.expert_scale && !f.router_bias_on_logits && !f.router.f32_inputs &&
                                moe_route_pass256_takes(rv.b.h, H, f.router.round, R, E, H, K, L);
   router_presplit = !ps.round && fused && opts(L).prefill_proj_fuse && !f.body_only && !f.router_in &&
-                    !router_route256 && !moe_route_pass_takes(rv.b.h, H, f.router.round, R, E, H, K, L) &&
+                    !f.from_side && !router_route256 &&
+                    !moe_route_pass_takes(rv.b.h, H, f.router.round, R, E, H, K, L) &&
                     can_bf16_presplit(f.router, R, H, L);
   if (f.loop_rank > 0) {
     const float* msg = rv.b.loop_msg + size_t(3) * R * H;
@@ -4799,8 +4818,8 @@ void MoeRun::enter() {
     }
   }
 
-  // Gemma 4's MLP beside the experts, first: its scratch (h, proj, act) is theirs after it.
-  if (mlp_y) {
+  // Gemma 4's MLP beside the experts, first: its scratch (h, proj, act) is theirs after it (but mlp_into_x's, route).
+  if (mlp_y && !mlp_into_x) {
     const auto& sm = block<MlpBlock>(s->m, f.mlp);
     const bool sm_norm_staged = !f.body_only && !f.res_query && f.loop_rank == 0 && cur == rv.b.x && fused &&
                                 x_staged_lin && x_staged_lin_q8 == sm.w_gu.q8_inputs();
@@ -4816,7 +4835,7 @@ void MoeRun::enter() {
     moe_in = cur;
   } else if (f.body_only) {
     CK(cudaMemcpyAsync(rv.b.h, cur, size_t(R) * H * sizeof(float), cudaMemcpyDeviceToDevice, st));
-  } else if (!norm_done) {
+  } else if (!norm_done && !(latent && f.from_side)) {  // (latent experts beside side rows read no normed rows)
     if (round_q8)
       rmsnorm_moe_q8(cur, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, *msc, gate_up_mins(), st);
     else if (router_presplit)
@@ -4829,8 +4848,12 @@ void MoeRun::enter() {
 
 void MoeRun::route() {
   const bool router_staged = staged_ok && x_staged_lin && x_staged_lin_q8 == f.router.q8_inputs() &&
-                             can_stage_lin(f.router, H, R, L) && !f.router_in;
-  const float* router_x = moe_in;
+                             can_stage_lin(f.router, H, R, L) && !f.router_in && !f.from_side;
+  // What the router and a latent block's latent_down read: the pass's side rows (routed_from_side: an HC READ's second
+  // read, or an MTP's side norm, written before this block in its layer: open's rule), else the experts' rows
+  if (f.from_side && !rv.b.side) throw std::logic_error("cuda: an MoE block routed from side rows the pass has not");
+  const float* const r_rows = f.from_side ? rv.b.side : moe_in;
+  const float* router_x = r_rows;
   if (f.router_in) {  // the router's own input (act: free here)
     rmsnorm(cur, H, f.router_in, 0.f, f.router_eps, rv.b.act, H, R, H, st);
     router_x = rv.b.act;
@@ -4881,10 +4904,23 @@ void MoeRun::route() {
   if (f.route_histogram && !histogram_done)
     moe_place_ids(rv.b.moe_idx, R * K, E, f.route_slots, f.route_histogram + (ps.round ? E : 0), nullptr, st);
   residual = ps.res && ps.res->x_cur ? ps.res->x_cur : rv.b.x;
-  // (Gemma 4's experts beside an MLP: their sum into h, free past their gate|up GEMMs, for the norm after them)
-  down_out = f.post_conv ? rv.b.post_raw
-             : mlp_y     ? rv.b.h
-                         : (zero_copy_body && f.shared_inter ? rv.b.h : residual);
+  if (latent) {
+    // latent_down's rows, the experts' input (latent_in, Hx wide), then the MLP body beside a body's latent experts
+    // into x (mlp_into_x: the router and latent_down have read x)
+    gemm(r_rows, H, f.latent_down, Hx, H, rv.b.latent_in, Hx, R, false, L);
+    moe_in = rv.b.latent_in;
+    if (mlp_into_x) {
+      if (cur != residual) throw std::logic_error("cuda: latent experts' MLP body beside rows other than x");
+      mlp_body_impl(residual, block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L,
+                    fused, false, nullptr, nullptr, 0, false, nullptr, false);
+    }
+  }
+  // (Gemma 4's experts beside an MLP: their sum into h, free past their gate|up GEMMs, for the norm after them; latent
+  // experts': into latent_out, Hx wide, for latent_norm)
+  down_out = latent      ? rv.b.latent_out
+             : f.post_conv ? rv.b.post_raw
+             : mlp_y       ? rv.b.h
+                           : (zero_copy_body && f.shared_inter ? rv.b.h : residual);
   // Option moe_pairs_f16: a prompt pass's down pairs in binary16 where every expert kernel of the pass writes them
   // so: the format is the layer's (its resident experts', else its cold ones'), not the path's, so the mapped, CPU and
   // generic paths round the same pairs the same way.  A layer with down biases keeps float32 pairs: the sums of
@@ -4997,12 +5033,12 @@ void MoeRun::activate(const Slice& x, Activations& a, bool to_q8) {
 // projection's kernel refuses them.
 bool MoeRun::mmq_gate_up_q8(const Slice& x, Activations& a, const ExpertGroupTable* gt) {
   if (!fused || !gateless || f.act.bias || !rv.b.moe_act ||
-      !moe_mmq_fast_q8out_takes(f.gate_up, x.rows, K, I, H, msc, L, f.act.kind))
+      !moe_mmq_fast_q8out_takes(f.gate_up, x.rows, K, I, Hx, msc, L, f.act.kind))
     return false;
   const MoeQ8Out act = act_q8(x.rows);
   const MoeScratch down_sc = moe_down_scratch(*msc, act, x.rows * K, I);
   if (!moe_round_q8_down(f.down, x.rows, K, I, &down_sc, L)) return false;
-  a.grouped = moe_bank_gate_up_mmq_q8out(x.in, H, f.gate_up, x.idx, x.rows, K, I, H, act, msc, L, gt, 0,
+  a.grouped = moe_bank_gate_up_mmq_q8out(x.in, Hx, f.gate_up, x.idx, x.rows, K, I, Hx, act, msc, L, gt, 0,
                                          moe_relu2_limit(f.act));
   a.set_in_act(down_sc);
   return true;
@@ -5043,13 +5079,13 @@ void MoeRun::resident_gate_up(const Slice& x, bool q8_in, Activations& a) {
     const MoeQ8Out act = act_q8(R);
     const MoeScratch down_sc = moe_down_scratch(*msc, act, R * K, I);
     if (moe_grouped_dp4a_takes(down, R, K, I, &down_sc, L)) {
-      a.grouped = moe_bank_gate_up_q8out(x.in, H, gate, x.idx, R, K, I, H, f.act, act, msc, L, q8_in);
+      a.grouped = moe_bank_gate_up_q8out(x.in, Hx, gate, x.idx, R, K, I, Hx, f.act, act, msc, L, q8_in);
       a.set_in_act(down_sc);
       return;
     }
   }
   if (mmq_gate_up_q8(x, a, nullptr)) return;
-  a.grouped = moe_gate_up(x.in, H, gate, x.idx, x.rows, K, I, H, f.act, fuse_act, gu_out, gu_ld, msc, L, q8_in,
+  a.grouped = moe_gate_up(x.in, Hx, gate, x.idx, x.rows, K, I, Hx, f.act, fuse_act, gu_out, gu_ld, msc, L, q8_in,
                           a.act_bf16, a.act8);
   if (!fuse_act) activate(x, a, activation_to_q8());
 }
@@ -5059,14 +5095,14 @@ void MoeRun::resident_gate_and_up(const Slice& x, bool q8_in, Activations& a) {
   const bool sep_q8 = fused && ps.round && rounds_q8(R);
   if (sep_q8 && halves_fuse() && R <= FLYX_MAX_ROWS && moe_act_base(f.act)) {
     if (q8_in && moe_round_bf16_down(f.down, R, K, I, msc, L)) a.act_bf16 = act_as_bf16();
-    a.grouped = moe_gate_up(x.in, H, gate, x.idx, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, q8_in, a.act_bf16,
+    a.grouped = moe_gate_up(x.in, Hx, gate, x.idx, R, K, I, Hx, f.act, true, rv.b.moe_act, I, msc, L, q8_in, a.act_bf16,
                             nullptr, &up);
     return;
   }
-  if (sep_q8 && !q8_in) moe_stage_q8(x.in, H, H, R, *msc, gate_up_mins(), st);
+  if (sep_q8 && !q8_in) moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), st);
   // Each unfused projection writes I rows of its own dtype into one half of [R, K, 2I].
-  moe_gate_up(x.in, H, gate, x.idx, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L, sep_q8);
-  a.grouped = moe_gate_up(x.in, H, up, x.idx, R, K, I, H, f.act, false, rv.b.moe_gu + I, 2 * I, msc, L, sep_q8);
+  moe_gate_up(x.in, Hx, gate, x.idx, R, K, I, Hx, f.act, false, rv.b.moe_gu, 2 * I, msc, L, sep_q8);
+  a.grouped = moe_gate_up(x.in, Hx, up, x.idx, R, K, I, Hx, f.act, false, rv.b.moe_gu + I, 2 * I, msc, L, sep_q8);
   activate(x, a, sep_q8 && activation_to_q8());
 }
 
@@ -5079,7 +5115,7 @@ void MoeRun::resident_down(const Slice& x, const Activations& a) {
   const bool then_norm = x.whole && fused && na && ps.res && !ps.round && ps.sub < 0 && R > FLYX_MAX_ROWS &&
                          !f.post_conv && !layer_major && down_out == rv.b.x && !f.body_only && !f.shared_inter &&
                          !na->body_only && !na->lora && na->hidden == H && na->w_in.q8_inputs() && !residual16(ps);
-  moe_down(rv.b.moe_act, I, f.down, x.idx, x.w, x.rows, K, H, I, x.out, H, moe_sum_adds(f), a.scratch(msc), L,
+  moe_down(rv.b.moe_act, I, f.down, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, moe_sum_adds(f), a.scratch(msc), L,
            a.act_bf16, a.grouped, f.down_b, a.act8,
            then_norm ? NextNorm{na->norm.w, na->norm.offset, na->norm.eps} : NextNorm{}, a.q8_ready);
   if (then_norm) ps.res->normed = na;
@@ -5102,15 +5138,16 @@ void MoeRun::paged_experts() {
     paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);
   }
   if (tables) {
-    if (!f.separate_gate_up) gu_by = moe_grouped_kernel(f.gate_up, R, K, H, msc, L, biased);
-    dn_by = moe_grouped_kernel(f.down, R, K, I, msc, L, biased);
+    // (gateless experts' MXFP4 blocks on the block kernels too, so that every pass of NemoChonk's reads the table)
+    if (!f.separate_gate_up) gu_by = moe_grouped_kernel(f.gate_up, R, K, Hx, msc, L, biased, gateless);
+    dn_by = moe_grouped_kernel(f.down, R, K, I, msc, L, biased, gateless);
   }
   const bool share_sum_dest_ok =
       (zero_copy_body && !moe_sum_adds(f)) ||
       (!f.body_only && !f.post_conv && !f.out_norm.w && moe_sum_adds(f) && down_out == rv.b.x);
   can_share_sum =
-      fused && f.shared_inter > 0 && share_sum_dest_ok && !f.down_b && !f.lora && !mlp_y &&
-      msc && msc->down_buf &&
+      fused && f.shared_inter > 0 && share_sum_dest_ok && !f.down_b && !f.lora && !mlp_y && !latent && msc &&
+      msc->down_buf &&
       moe_sum_slots_shared_takes(msc->down_buf, rv.b.x, moe_in, f.shared_router, rv.b.post_raw, K, H, msc->down16);
   // In a pass the projection scratch overlays the routed pairs (moe_overlay: rv.b.proj aliases msc->down_buf).
   // Finish the shared expert before the routed experts so rv.b.post_raw (outside the overlay) holds its output
@@ -5209,7 +5246,7 @@ void MoeRun::hybrid_experts() {
   const Slice x = slice(0, R);
   const bool cpu_q8 = hybrid_q8_rows(ps, gate), cpu_down = hybrid_down_round(ps, f, msc, cold_plan);
   const bool q8_in = rows_staged(), q8_ready = q8_in || cpu_q8;
-  if (cpu_q8 && !q8_in) moe_stage_q8(x.in, H, H, R, *msc, gate_up_mins(), st);
+  if (cpu_q8 && !q8_in) moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), st);
   const int* gpu_ids = hybrid_ring(ps, f, *msc, x.idx, nullptr, nullptr, cpu_down);  // the CPU's pairs at -1
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
 
@@ -5217,24 +5254,24 @@ void MoeRun::hybrid_experts() {
   bool activated = false;
   if (!f.separate_gate_up) {
     activated = fuse_act;
-    grouped = moe_bank_gate_up_grouped(x.in, H, gate, gt_gu, gpu_ids, R, K, I, H, f.act, fuse_act, gu_out, gu_ld, msc,
+    grouped = moe_bank_gate_up_grouped(x.in, Hx, gate, gt_gu, gpu_ids, R, K, I, Hx, f.act, fuse_act, gu_out, gu_ld, msc,
                                        L, q8_ready, nullptr, every);
   } else if (cpu_q8 && halves_fuse() && R <= FLYX_MAX_ROWS && moe_act_base(f.act)) {
     activated = true;
-    grouped = moe_bank_gate_up(x.in, H, gate, gpu_ids, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, q8_ready,
+    grouped = moe_bank_gate_up(x.in, Hx, gate, gpu_ids, R, K, I, Hx, f.act, true, rv.b.moe_act, I, msc, L, q8_ready,
                                nullptr, every, nullptr, &up, &gt_gu, &gt_up);
   } else {
-    const int first = moe_bank_gate_up(x.in, H, gate, gpu_ids, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L,
+    const int first = moe_bank_gate_up(x.in, Hx, gate, gpu_ids, R, K, I, Hx, f.act, false, rv.b.moe_gu, 2 * I, msc, L,
                                        q8_ready, nullptr, every, nullptr, nullptr, &gt_gu);
-    grouped = moe_bank_gate_up(x.in, H, up, gpu_ids, R, K, I, H, f.act, false, rv.b.moe_gu + I, 2 * I, msc, L,
+    grouped = moe_bank_gate_up(x.in, Hx, up, gpu_ids, R, K, I, Hx, f.act, false, rv.b.moe_gu + I, 2 * I, msc, L,
                                q8_ready, nullptr, every, nullptr, nullptr, &gt_up, nullptr, first);
   }
   const auto down = [&](const int* ids, bool accumulate, int regroup, const BankDispatch& dispatch) {
     if (dn_by == GroupedMoe::dp4a)
-      moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, ids, x.w, R, K, H, I, x.out, H, accumulate, msc, L, nullptr,
-                            regroup, dispatch);
+      moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, ids, x.w, R, K, Hx, I, x.out, Hx, accumulate, msc, L,
+                            nullptr, regroup, dispatch);
     else
-      moe_bank_down(rv.b.moe_act, I, f.down, ids, x.w, R, K, H, I, x.out, H, accumulate, msc, L, nullptr, regroup,
+      moe_bank_down(rv.b.moe_act, I, f.down, ids, x.w, R, K, Hx, I, x.out, Hx, accumulate, msc, L, nullptr, regroup,
                     dispatch, nullptr, /*q8_ready=*/false, &gt_dn);
   };
   if (cpu_down) {
@@ -5242,7 +5279,7 @@ void MoeRun::hybrid_experts() {
     down(gpu_ids, false, grouped, {every, true});
     if (can_overlap_shared) run_shared_body();
     hybrid_land_down(ps, f, *msc);
-    moe_sum_slots(msc->down_buf, x.w, R, K, H, x.out, moe_sum_adds(f), st);
+    moe_sum_slots(msc->down_buf, x.w, R, K, Hx, x.out, moe_sum_adds(f), st);
   } else {
     if (can_overlap_shared) run_shared_body();
     hybrid_land(ps, f, *msc, activated, nullptr);
@@ -5274,7 +5311,7 @@ bool MoeRun::act16_pass(int rows) const {
          f.gate_up.N == ((f.separate_gate_up || gateless) ? I : 2 * I) && gt_gu.group_base && gt_dn.group_base &&
          (!gateless || moe_relu2_limit(f.act) == 0.f) &&
          (!f.separate_gate_up || (f.up.N == I && gt_up.group_base)) &&
-         moe_nvfp4_act16_takes(L, rows, f.gate_up.n_experts, K, H, I, msc, o.moe_a4_gu_terms, o.moe_a4_dn_terms);
+         moe_nvfp4_act16_takes(L, rows, f.gate_up.n_experts, K, Hx, I, msc, o.moe_a4_gu_terms, o.moe_a4_dn_terms);
 }
 
 void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
@@ -5285,12 +5322,12 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
       const bool q8_in = rows_staged();
       if (all_dp4a() && dp4a_writes_q8(x.rows)) {
         const MoeQ8Out act = act_q8(x.rows);
-        a.grouped = moe_bank_gate_up_q8out(x.in, H, gate, x.idx, x.rows, K, I, H, f.act, act, msc, L, q8_in,
+        a.grouped = moe_bank_gate_up_q8out(x.in, Hx, gate, x.idx, x.rows, K, I, Hx, f.act, act, msc, L, q8_in,
                                            BankRange{}, nullptr, &gt_gu, nullptr, route_pregrouped);
         a.set_in_act(moe_down_scratch(*msc, act, x.rows * K, I));
         return;
       }
-      a.grouped = moe_bank_gate_up_grouped(x.in, H, gate, gt_gu, x.idx, x.rows, K, I, H, f.act, fuse_act, gu_out,
+      a.grouped = moe_bank_gate_up_grouped(x.in, Hx, gate, gt_gu, x.idx, x.rows, K, I, Hx, f.act, fuse_act, gu_out,
                                            gu_ld, msc, L, q8_in, nullptr, BankRange{},
                                            all_dp4a() ? route_pregrouped : 0);
       break;
@@ -5302,7 +5339,7 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
         else if (moe_mxfp4_act8_staged(gate, x.rows, L, msc) && moe_mxfp4_act8_staged(down, x.rows, L, msc))
           a.act8 = reinterpret_cast<uint8_t*>(rv.b.moe_act);
       }
-      a.grouped = moe_bank_gate_up(x.in, H, gate, x.idx, x.rows, K, I, H, f.act, fuse_act, gu_out, gu_ld, msc, L,
+      a.grouped = moe_bank_gate_up(x.in, Hx, gate, x.idx, x.rows, K, I, Hx, f.act, fuse_act, gu_out, gu_ld, msc, L,
                                    /*q8_ready=*/false, a.act_bf16, BankRange{}, a.act8, nullptr, &gt_gu);
       break;
     case GroupedMoe::nvfp4: {
@@ -5313,18 +5350,18 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
       if (act16) a.dn_terms = s->m->opt.moe_a4_dn_terms;
       if (act16 && fused) {
         a.act16 = true;
-        a.grouped = moe_bank_gate_up_grouped_nvfp4_act16(x.in, H, gate, gt_gu, x.idx, x.rows, K, I, H, f.act,
+        a.grouped = moe_bank_gate_up_grouped_nvfp4_act16(x.in, Hx, gate, gt_gu, x.idx, x.rows, K, I, Hx, f.act,
                                                          act_as_bf16(), I, msc, L, nullptr, nullptr, 0, terms);
         return;
       }
       a.round16 = act16;
-      a.grouped = moe_bank_gate_up_grouped_nvfp4(x.in, H, gate, gt_gu, x.idx, x.rows, K, I, H, f.act, fuse_act, gu_out,
-                                                 gu_ld, msc, L, nullptr, nullptr, 0, terms);
+      a.grouped = moe_bank_gate_up_grouped_nvfp4(x.in, Hx, gate, gt_gu, x.idx, x.rows, K, I, Hx, f.act, fuse_act,
+                                                 gu_out, gu_ld, msc, L, nullptr, nullptr, 0, terms);
       break;
     }
     case GroupedMoe::blocks:
       if (dn_by == GroupedMoe::blocks && mmq_gate_up_q8(x, a, &gt_gu)) return;
-      a.grouped = moe_bank_gate_up(x.in, H, gate, x.idx, x.rows, K, I, H, f.act, fuse_act, gu_out, gu_ld, msc, L,
+      a.grouped = moe_bank_gate_up(x.in, Hx, gate, x.idx, x.rows, K, I, Hx, f.act, fuse_act, gu_out, gu_ld, msc, L,
                                    /*q8_ready=*/false, nullptr, BankRange{}, nullptr, nullptr, &gt_gu);
       break;
     case GroupedMoe::none: {
@@ -5338,7 +5375,7 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
                                "to direct_groups()");
       MoeStaged staged = MoeStaged::none;
       for (const auto& g : direct_groups())
-        moe_bank_gate_up(x.in, H, g.gate_up, x.idx, x.rows, K, I, H, bank_act, activated,
+        moe_bank_gate_up(x.in, Hx, g.gate_up, x.idx, x.rows, K, I, Hx, bank_act, activated,
                          activated ? rv.b.moe_act : rv.b.moe_gu, activated ? I : 2 * I, msc, L, /*q8_ready=*/false,
                          nullptr, BankRange{g.first_expert, g.count, &staged});
       break;
@@ -5355,44 +5392,44 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
   if (ps.round && halves_fuse() && rows <= FLYX_MAX_ROWS && moe_act_base(f.act) && sep_tables(rows) &&
       rounds_q8(rows)) {
     const bool q8_in = staged_before();
-    if (dn_by == GroupedMoe::dp4a && rv.b.moe_act && moe_dp4a_q8out_takes(gate, rows, K, I, H, msc, L, &up)) {
+    if (dn_by == GroupedMoe::dp4a && rv.b.moe_act && moe_dp4a_q8out_takes(gate, rows, K, I, Hx, msc, L, &up)) {
       const MoeQ8Out act = act_q8(rows);
-      a.grouped = moe_bank_gate_up_q8out(x.in, H, gate, x.idx, rows, K, I, H, f.act, act, msc, L, q8_in, BankRange{},
+      a.grouped = moe_bank_gate_up_q8out(x.in, Hx, gate, x.idx, rows, K, I, Hx, f.act, act, msc, L, q8_in, BankRange{},
                                          &up, &gt_gu, &gt_up, route_pregrouped);
       a.set_in_act(moe_down_scratch(*msc, act, rows * K, I));
       return;
     }
-    a.grouped = moe_bank_gate_up(x.in, H, gate, x.idx, rows, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, q8_in,
+    a.grouped = moe_bank_gate_up(x.in, Hx, gate, x.idx, rows, K, I, Hx, f.act, true, rv.b.moe_act, I, msc, L, q8_in,
                                  nullptr, BankRange{}, nullptr, &up, &gt_gu, &gt_up, route_pregrouped);
     return;
   }
   // A prompt pass on the 64-row MMQ kernels.
   if (!ps.round && halves_fuse() && !moe_situ_exact(L, R, gate) && !f.act.bias &&
       (moe_act_base(f.act) || f.act.kind == FLYX_MOE_GELU_TANH) && sep_tables(rows) &&
-      moe_separate_mmq_takes(gate, up, rows, K, H, msc, L)) {
-    a.grouped = moe_bank_gate_up(x.in, H, gate, x.idx, rows, K, I, H, f.act, true, rv.b.moe_act, I, msc, L,
+      moe_separate_mmq_takes(gate, up, rows, K, Hx, msc, L)) {
+    a.grouped = moe_bank_gate_up(x.in, Hx, gate, x.idx, rows, K, I, Hx, f.act, true, rv.b.moe_act, I, msc, L,
                                  /*q8_ready=*/false, nullptr, BankRange{}, nullptr, &up, &gt_gu, &gt_up);
     return;
   }
   // NVFP4: one launch with the activation in registers, or two that share the staged inputs and the grouped tasks.
-  if (tables && !biased && moe_grouped_nvfp4_takes(gate, rows, K, H, msc, L) &&
-      moe_grouped_nvfp4_takes(up, rows, K, H, msc, L)) {
+  if (tables && !biased && moe_grouped_nvfp4_takes(gate, rows, K, Hx, msc, L) &&
+      moe_grouped_nvfp4_takes(up, rows, K, Hx, msc, L)) {
     const bool act16 = act16_pass(rows);
     const int terms = act16 ? s->m->opt.moe_a4_gu_terms : kMoeA4Terms;
     if (act16) a.dn_terms = s->m->opt.moe_a4_dn_terms;
     if (fused && gate.N == I && up.N == I) {
       a.act16 = act16;
-      a.grouped = act16 ? moe_bank_gate_up_grouped_nvfp4_act16(x.in, H, gate, gt_gu, x.idx, rows, K, I, H, f.act,
+      a.grouped = act16 ? moe_bank_gate_up_grouped_nvfp4_act16(x.in, Hx, gate, gt_gu, x.idx, rows, K, I, Hx, f.act,
                                                                act_as_bf16(), I, msc, L, &gt_up, nullptr, 0, terms)
-                        : moe_bank_gate_up_grouped_nvfp4(x.in, H, gate, gt_gu, x.idx, rows, K, I, H, f.act, true,
+                        : moe_bank_gate_up_grouped_nvfp4(x.in, Hx, gate, gt_gu, x.idx, rows, K, I, Hx, f.act, true,
                                                          rv.b.moe_act, I, msc, L, &gt_up);
       return;
     }
     a.round16 = act16;
     MoeStaged staged = MoeStaged::none;
-    const int first = moe_bank_gate_up_grouped_nvfp4(x.in, H, gate, gt_gu, x.idx, rows, K, I, H, f.act, false,
+    const int first = moe_bank_gate_up_grouped_nvfp4(x.in, Hx, gate, gt_gu, x.idx, rows, K, I, Hx, f.act, false,
                                                      rv.b.moe_gu, 2 * I, msc, L, nullptr, &staged, 0, terms);
-    a.grouped = moe_bank_gate_up_grouped_nvfp4(x.in, H, up, gt_up, x.idx, rows, K, I, H, f.act, false,
+    a.grouped = moe_bank_gate_up_grouped_nvfp4(x.in, Hx, up, gt_up, x.idx, rows, K, I, Hx, f.act, false,
                                                rv.b.moe_gu + I, 2 * I, msc, L, nullptr, &staged, first, terms);
     activate(x, a, false);
     return;
@@ -5402,8 +5439,8 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
   const auto project = [&](const ExpertMat& w, const ExpertGroupTable& gt, bool is_up) {
     float* half = rv.b.moe_gu + (is_up ? I : 0);
     if (sep_table(w, rows)) {
-      const bool q8_ready = staged_before() && moe_round_q8(w, rows, K, H, msc, L);
-      a.grouped = moe_bank_gate_up(x.in, H, w, x.idx, rows, K, I, H, f.act, false, half, 2 * I, msc, L, q8_ready,
+      const bool q8_ready = staged_before() && moe_round_q8(w, rows, K, Hx, msc, L);
+      a.grouped = moe_bank_gate_up(x.in, Hx, w, x.idx, rows, K, I, Hx, f.act, false, half, 2 * I, msc, L, q8_ready,
                                    nullptr, BankRange{-1, 0, &staged}, nullptr, nullptr, &gt, nullptr, a.grouped);
       return;
     }
@@ -5414,7 +5451,7 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
                              "read their group tables (MoE scratch or kernel without them)");
     a.grouped = 0;
     for (const auto& g : direct_groups())
-      moe_bank_gate_up(x.in, H, is_up ? g.up : g.gate_up, x.idx, rows, K, I, H, f.act, false, half, 2 * I, msc, L,
+      moe_bank_gate_up(x.in, Hx, is_up ? g.up : g.gate_up, x.idx, rows, K, I, Hx, f.act, false, half, 2 * I, msc, L,
                        /*q8_ready=*/false, nullptr, BankRange{g.first_expert, g.count, &staged});
   };
   project(gate, gt_gu, false);
@@ -5428,17 +5465,17 @@ void MoeRun::direct_down(const Slice& x, const Activations& a) {
   switch (dn_by) {
     case GroupedMoe::dp4a:
       shared_sum_deferred = x.whole && sum_takes_shared() && !msc->down16;
-      moe_bank_down_grouped(rv.b.moe_act, I, down, gt_dn, x.idx, x.w, x.rows, K, H, I, x.out, H, adds, a.scratch(msc),
+      moe_bank_down_grouped(rv.b.moe_act, I, down, gt_dn, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, adds, a.scratch(msc),
                             L, nullptr, a.grouped, {BankRange{}, shared_sum_deferred}, a.q8_ready, f.down_b);
       return;
     case GroupedMoe::mxfp4:
-      moe_bank_down(rv.b.moe_act, I, down, x.idx, x.w, x.rows, K, H, I, x.out, H, adds, msc, L, a.act_bf16, a.grouped,
+      moe_bank_down(rv.b.moe_act, I, down, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, adds, msc, L, a.act_bf16, a.grouped,
                     {BankRange{}, /*defer_reduce=*/false}, f.down_b, false, &gt_dn, a.act8);
       return;
     case GroupedMoe::nvfp4: nvfp4_down(x, a); return;
     case GroupedMoe::blocks: {
       const bool share = sum_takes_shared();
-      moe_bank_down(rv.b.moe_act, I, down, x.idx, x.w, x.rows, K, H, I, x.out, H, adds, a.scratch(msc), L, nullptr,
+      moe_bank_down(rv.b.moe_act, I, down, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, adds, a.scratch(msc), L, nullptr,
                     a.grouped, {BankRange{}, share}, nullptr, a.q8_ready, &gt_dn);
       if (share && !x.whole) {
         moe_sum_slots_shared(msc->down_buf, x.w, x.rows, K, H, rv.b.x + x.at, x.in, f.shared_router,
@@ -5456,10 +5493,10 @@ void MoeRun::direct_down(const Slice& x, const Activations& a) {
                            "to direct_groups()");
   MoeStaged staged = MoeStaged::none;
   for (const auto& g : direct_groups())
-    moe_bank_down(rv.b.moe_act, I, g.down, x.idx, x.w, x.rows, K, H, I, x.out, H, /*accumulate=*/false, msc, L, nullptr,
-                  0, {BankRange{g.first_expert, g.count, &staged}, /*defer_reduce=*/true});
+    moe_bank_down(rv.b.moe_act, I, g.down, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, /*accumulate=*/false, msc, L,
+                  nullptr, 0, {BankRange{g.first_expert, g.count, &staged}, /*defer_reduce=*/true});
   // and its down biases with the weighted sum, by the pairs' experts (a deferred bank adds none)
-  moe_sum_slots(msc->down_buf, x.w, x.rows, K, H, x.out, adds, st, /*fast=*/true, msc->down16, x.idx, f.down_b);
+  moe_sum_slots(msc->down_buf, x.w, x.rows, K, Hx, x.out, adds, st, /*fast=*/true, msc->down16, x.idx, f.down_b);
 }
 
 // A prefill pass whose sum the next node takes (the HC SCATTER after the MoE, in the same step: its pairs and routing
@@ -5480,10 +5517,10 @@ void MoeRun::nvfp4_down(const Slice& x, const Activations& a) {
   const bool adds = moe_sum_adds(f);
   if (x.whole && next_takes_sum()) {
     const bool kept =
-        a.act16 ? moe_bank_down_grouped_nvfp4_act16_keep(act_as_bf16(), I, down, gt_dn, x.idx, x.w, R, K, H, I, x.out,
-                                                         H, adds, msc, L, a.grouped, shared_pass, a.dn_terms)
-                : moe_bank_down_grouped_nvfp4_keep(rv.b.moe_act, I, down, gt_dn, x.idx, x.w, R, K, H, I, x.out, H, adds,
-                                                   msc, L, a.grouped, shared_pass);
+        a.act16 ? moe_bank_down_grouped_nvfp4_act16_keep(act_as_bf16(), I, down, gt_dn, x.idx, x.w, R, K, Hx, I, x.out,
+                                                         Hx, adds, msc, L, a.grouped, shared_pass, a.dn_terms)
+                : moe_bank_down_grouped_nvfp4_keep(rv.b.moe_act, I, down, gt_dn, x.idx, x.w, R, K, Hx, I, x.out, Hx,
+                                                   adds, msc, L, a.grouped, shared_pass);
     if (!kept) return;
     auto& pm = ps.res->pending_moe;
     pm.active = true;
@@ -5498,15 +5535,19 @@ void MoeRun::nvfp4_down(const Slice& x, const Activations& a) {
     pm.top_k = K;
     pm.hidden = H;
   } else if (a.act16) {
-    moe_bank_down_grouped_nvfp4_act16(act_as_bf16(), I, down, gt_dn, x.idx, x.w, x.rows, K, H, I, x.out, H, adds, msc,
+    moe_bank_down_grouped_nvfp4_act16(act_as_bf16(), I, down, gt_dn, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, adds, msc,
                                       L, a.grouped, shared_pass.offset(x.at), a.dn_terms);
   } else {
-    moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, down, gt_dn, x.idx, x.w, x.rows, K, H, I, x.out, H, adds, msc, L,
+    moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, down, gt_dn, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, adds, msc, L,
                                 a.grouped, shared_pass.offset(x.at), a.dn_terms);
   }
 }
 
 void MoeRun::leave() {
+  if (latent) {
+    latent_tail();
+    return;
+  }
   if (f.post_conv) {
     if (fused_boundary && ps.round && ps.res && post_conv_pends(rv.b, H)) {
       ps.res->pending = PendingPostConv{rv.b.post_raw, f.post_conv, f.sconv, f.sconv_offset, f.conv, false};
@@ -5550,6 +5591,37 @@ void MoeRun::leave() {
                         &L);
     }
   }
+}
+
+// Latent experts' tail: their sum (latent_out) normed by latent_norm and projected back by latent_up into dst, the
+// routed value: added to x, or a body's x written (x = mlp + routed beside an MLP body, mlp_into_x); beside an MLP that
+// ran first (post_raw), added to its output there and the sum to x (x + (routed + mlp), the reference's), or a body's
+// x written and the MLP's output added after it.  latent_in, free past the gate|up GEMMs, holds the unfused path's
+// normed rows.  (Shared experts, ShortConv and the rest are refused beside RELU2: open's rules.)
+void MoeRun::latent_tail() {
+  const int Lx = f.latent;
+  const Lin& up = f.latent_up;
+  float* dst = residual;
+  bool acc = !f.body_only || mlp_into_x;
+  if (mlp_y && !mlp_into_x) {
+    if (f.body_only) acc = false;
+    else dst = mlp_y;
+  }
+  // rmsnorm_split's staged rows as gemm stages them (norm_project): never for exact weights, which gemm_presplit does
+  // not take, nor rows the staging's 8-bit groups or planes do not divide, nor where gemm takes the float32 rows to
+  // per-row INT8 (try_gemm_i8_row_tma_f32: staged rows would reach that GEMM quantized twice, gemm_presplit's repack)
+  const bool up_presplit = fused && !up.round.f32 && !up.round.b16 &&
+                           Lx % (up.packed() && up.q8_inputs() ? 32 : 64) == 0 && !lin_i8_row_f32_takes(up, Lx, R, L);
+  if (up_presplit) {
+    rmsnorm_split(rv.b.latent_out, Lx, f.latent_norm.w, f.latent_norm.offset, f.latent_norm.eps, R, Lx, L,
+                  up.q8_inputs());
+    gemm_presplit(up, H, Lx, dst, H, R, acc, L);
+  } else {
+    rmsnorm(rv.b.latent_out, Lx, f.latent_norm.w, f.latent_norm.offset, f.latent_norm.eps, rv.b.latent_in, Lx, R, Lx,
+            st);
+    gemm(rv.b.latent_in, Lx, up, H, Lx, dst, H, R, acc, L);
+  }
+  if (mlp_y && !mlp_into_x) add_rows(residual, H, mlp_y, H, H, R, st);
 }
 
 }  // namespace

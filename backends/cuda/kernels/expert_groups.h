@@ -92,15 +92,16 @@ bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows
                             const MoeScratch* sc, const Launch& L);
 
 // The grouped kernel (one launch over every expert group, through the groups' table) that multiplies a projection of the
-// layer.  biased: the layer's experts have biases, which the dp4a and the MXFP4 kernels alone take.
+// layer.  biased: the layer's experts have biases, which the dp4a and the MXFP4 kernels alone take.  mxfp4: MXFP4
+// blocks on the block kernels too (moe_grouped_blocks_takes: gateless experts').
 enum class GroupedMoe { none, dp4a, mxfp4, nvfp4, blocks };
 inline GroupedMoe moe_grouped_kernel(const ExpertMat& w, int rows, int top_k, int K, const MoeScratch* sc,
-                                     const Launch& L, bool biased) {
+                                     const Launch& L, bool biased, bool mxfp4 = false) {
   if (moe_grouped_dp4a_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::dp4a;
   if (moe_grouped_mxfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::mxfp4;
   if (biased) return GroupedMoe::none;
   if (moe_grouped_nvfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::nvfp4;
-  if (moe_grouped_blocks_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::blocks;
+  if (moe_grouped_blocks_takes(w, rows, top_k, K, sc, L, mxfp4)) return GroupedMoe::blocks;
   return GroupedMoe::none;
 }
 

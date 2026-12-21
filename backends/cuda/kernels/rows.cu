@@ -986,12 +986,19 @@ __global__ void k_scale_rows(float* x, int ld, int n, float s) {
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) r[i] = __fmul_rn(r[i], s);
 }
 
-__global__ void k_round_rows_bf16(float* x, int ld, int n, const float* y, int ldy) {
+// x (+ y, the sum not contracted), rounded to bf16 where BF16 (round_rows_bf16, add_rows_bf16), else kept in float32
+// (add_rows).  grid (column blocks, row blocks): a block's rows y, y + gridDim.y, ... (a pass's rows past 65,535).
+template <bool BF16>
+__global__ void k_add_rows(float* x, int ld, int n, const float* y, int ldy, int rows) {
   pdl_trigger();
-  float* r = x + size_t(blockIdx.y) * ld;
-  const float* a = y ? y + size_t(blockIdx.y) * ldy : nullptr;
-  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-    r[i] = __bfloat162float(__float2bfloat16_rn(a ? __fadd_rn(r[i], a[i]) : r[i]));  // the sum not contracted
+  for (int row = blockIdx.y; row < rows; row += gridDim.y) {
+    float* r = x + size_t(row) * ld;
+    const float* a = y ? y + size_t(row) * ldy : nullptr;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+      const float v = a ? __fadd_rn(r[i], a[i]) : r[i];
+      r[i] = BF16 ? __bfloat162float(__float2bfloat16_rn(v)) : v;
+    }
+  }
 }
 
 // ---- softcap_rows -------------------------------------------------------------------------
@@ -1267,20 +1274,26 @@ void scale_rows(float* x, int ld, int n, float s, int rows, const Launch& L) {
     launch_dependent(k_scale_rows, dim3(std::min(ceil_div(n, 256), 32), rows), dim3(256), L, x, ld, n, s);
 }
 
-// A row a block in grid.y, which holds 65,535: longer calls (a prompt pass's expert pairs, its rows times top_k) go
-// in parts of that many rows.  Each value is its own, so the parts change no bit.
+// A row a block in grid.y, which holds 65,535: longer calls (a prompt pass's expert pairs, its rows times top_k) take
+// the rows past it in strides of the grid (k_add_rows).  Each value is its own, so the stride changes no bit.
 constexpr int kRoundRowsGridY = 65535;
 
 void round_rows_bf16(float* x, int ld, int n, int rows, cudaStream_t st) {
-  for (int r0 = 0; n > 0 && r0 < rows; r0 += kRoundRowsGridY)
-    k_round_rows_bf16<<<dim3(std::min(ceil_div(n, 256), 32), std::min(kRoundRowsGridY, rows - r0)), 256, 0, st>>>(
-        x + size_t(r0) * ld, ld, n, nullptr, 0);
+  if (rows > 0 && n > 0)
+    k_add_rows<true><<<dim3(std::min(ceil_div(n, 256), 32), std::min(rows, kRoundRowsGridY)), 256, 0, st>>>(
+        x, ld, n, nullptr, 0, rows);
 }
 
 void add_rows_bf16(float* x, int ld, const float* y, int ldy, int n, int rows, cudaStream_t st) {
-  for (int r0 = 0; n > 0 && r0 < rows; r0 += kRoundRowsGridY)
-    k_round_rows_bf16<<<dim3(std::min(ceil_div(n, 256), 32), std::min(kRoundRowsGridY, rows - r0)), 256, 0, st>>>(
-        x + size_t(r0) * ld, ld, n, y + size_t(r0) * ldy, ldy);
+  if (rows > 0 && n > 0)
+    k_add_rows<true><<<dim3(std::min(ceil_div(n, 256), 32), std::min(rows, kRoundRowsGridY)), 256, 0, st>>>(
+        x, ld, n, y, ldy, rows);
+}
+
+void add_rows(float* x, int ld, const float* y, int ldy, int n, int rows, cudaStream_t st) {
+  if (rows > 0 && n > 0)
+    k_add_rows<false><<<dim3(std::min(ceil_div(n, 256), 32), std::min(rows, kRoundRowsGridY)), 256, 0, st>>>(
+        x, ld, n, y, ldy, rows);
 }
 
 void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, bool q8, float* also,

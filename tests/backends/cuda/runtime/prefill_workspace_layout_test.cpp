@@ -138,6 +138,8 @@ PrefillWorkspaceLayout verify_layout(const PrefillWorkspaceSpec& spec, const std
   check_span(lay.moe_tasks, "moe_tasks");
   check_span(lay.moe_n_tasks, "moe_n_tasks");
   check_span(lay.moe_stage_buf, "moe_stage_buf");
+  check_span(lay.latent_in, "latent_in");
+  check_span(lay.latent_out, "latent_out");
   check_span(lay.cx, "cx");
   check_span(lay.ckv, "ckv");
   check_span(lay.tap_stage, "tap_stage");
@@ -200,6 +202,7 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.moe_experts = d.moe_experts;
   s.moe_topk = d.moe_topk;
   s.moe_inter = d.moe_inter;
+  s.moe_latent = d.moe_latent;
   s.decode_once_codes_bytes = size_t(d.decode_once_codes_bytes);
   s.decode_once_scales_bytes = size_t(d.decode_once_scales_bytes);
   s.part_floats = manifest_prefill_part_floats(rows, d);
@@ -880,11 +883,89 @@ void test_prefill_workspace_minimum_exactness() {
 
 }  // namespace
 
+// ---- Test 6: NemoChonk's latent MoE (HC + MTP; latent experts beside an MLP) -----------------------------------
+
+// A latent MoE's latent_in and latent_out (ABI 142): carved beside the kept MoE buffers, outside the overlay, R times
+// the latent floats each, op_sizing's moe_kept to the byte; apart from both branches (the experts' buffers and the
+// slots, which the MLP beside them and the latent tail's GEMM staging run on); none without a latent.
+void test_latent_moe_family() {
+  struct Shape {
+    const char* name;
+    int hidden, experts, top_k, inter, mlp, latent;
+  };
+  for (const Shape sh : {Shape{"nemochonk", 3072, 512, 10, 1856, 4096, 768}, Shape{"nano", 256, 16, 4, 128, 192, 64},
+                         Shape{"flash", 256, 24, 6, 160, 224, 96}}) {
+    for (const bool latent : {true, false}) {
+      os::GenericWorkspaceDims d{};
+      d.hidden = sh.hidden;
+      d.k_max = std::max(sh.mlp, sh.hidden);
+      d.proj = std::max(sh.mlp, 2 * 32 * 128);
+      d.act = sh.mlp;
+      d.q = 32 * 128;
+      d.gdn_o = 64 * 64;
+      d.n_heads = 32;
+      d.head_dim = 128;
+      d.gdn_nk = 16;
+      d.gdn_nv = 64;
+      d.gdn_dk = 128;
+      d.gdn_dv = 64;
+      d.q8_parts = true;
+      d.has_global_attn = true;
+      d.hc_streams = 3;
+      d.has_mtp = true;
+      d.moe_experts = sh.experts;
+      d.moe_topk = sh.top_k;
+      d.moe_inter = sh.inter;
+      d.moe_latent = latent ? sh.latent : 0;
+      os::GenericWorkspaceDims plain = d;
+      plain.moe_latent = 0;
+      for (int R : {1, 3, 16, 17, 256, 4096, 16384}) {
+        const std::string tag = std::string(sh.name) + "[latent=" + std::to_string(d.moe_latent) +
+                                ",R=" + std::to_string(R) + "]";
+        const PrefillWorkspaceLayout lay = verify_layout(spec_from_generic_dims(d, R, WorkspaceOpKind::generic), tag);
+        const uint64_t expected = os::generic_workspace_bytes(R, d, true);
+        check(lay.total_bytes == expected, tag + ": exact byte match with op_sizing::generic_workspace_bytes (" +
+                                               std::to_string(lay.total_bytes) + " vs " + std::to_string(expected) +
+                                               ")");
+        check(lay.moe_overlay_used, tag + ": the MoE overlay");
+        const size_t latent_bytes = size_t(R) * size_t(sh.latent) * sizeof(float);
+        const size_t rows_bytes = WorkspaceCursor::align256(latent_bytes);  // what each takes of the workspace
+        const uint64_t without = os::generic_workspace_bytes(R, plain, true);
+        if (!latent) {
+          check(!lay.latent_in.valid() && !lay.latent_out.valid(), tag + ": no latent rows without a latent");
+          continue;
+        }
+        check(lay.latent_in.valid() && lay.latent_out.valid() && lay.latent_in.bytes == latent_bytes &&
+                  lay.latent_out.bytes == latent_bytes,
+              tag + ": latent_in and latent_out of R * latent floats");
+        check(expected == without + 2 * rows_bytes, tag + ": the latent rows add 2 R latent floats, aligned");
+        std::string ov;
+        check(pairwise_disjoint({to_range(lay.scratch, "scratch"), to_range(lay.post_raw, "post_raw"),
+                                 to_range(lay.h, "h"), to_range(lay.moe_idx, "moe_idx"), to_range(lay.moe_w, "moe_w"),
+                                 to_range(lay.latent_in, "latent_in"), to_range(lay.latent_out, "latent_out"),
+                                 to_range(lay.moe_gu, "moe_gu"), to_range(lay.moe_act, "moe_act"),
+                                 to_range(lay.moe_pairs, "moe_pairs"), to_range(lay.moe_tasks, "moe_tasks"),
+                                 to_range(lay.moe_n_tasks, "moe_n_tasks"), to_range(lay.moe_stage_buf, "moe_stage")},
+                                &ov),
+              tag + ": kept + latent rows + MoE Branch A disjoint (" + ov + ")");
+        check(pairwise_disjoint({to_range(lay.scratch, "scratch"), to_range(lay.post_raw, "post_raw"),
+                                 to_range(lay.h, "h"), to_range(lay.moe_idx, "moe_idx"), to_range(lay.moe_w, "moe_w"),
+                                 to_range(lay.latent_in, "latent_in"), to_range(lay.latent_out, "latent_out"),
+                                 to_range(lay.proj, "slot_p"), to_range(lay.act, "slot_a"),
+                                 to_range(lay.qbuf, "slot_b")},
+                                &ov),
+              tag + ": kept + latent rows + Slot Branch B disjoint (" + ov + ")");
+      }
+    }
+  }
+}
+
 int main() {
   test_dense_qwen3_family();
   test_gdn_and_qwen4exp_family();
   test_inkling2_looped_family();
   test_gemma4_and_gptoss_family();
   test_prefill_workspace_minimum_exactness();
+  test_latent_moe_family();
   return flyx::test::finish("prefill_workspace_layout_test");
 }

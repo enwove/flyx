@@ -5054,9 +5054,9 @@ bool moe_bank_down_grouped_nvfp4_act16_keep(const bf16* act, int ld_act, const E
 }
 
 bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
-                              const Launch& L) {
+                              const Launch& L, bool mxfp4) {
   if (rows <= 0 || !W_meta.packed() || !W_meta.blk.q8) return false;
-  if (W_meta.blk.mxfp8 || W_meta.blk.mxfp8_q8 || W_meta.blk.bf16 || W_meta.blk.dtype == FLYX_DT_GGML_MXFP4)
+  if (W_meta.blk.mxfp8 || W_meta.blk.mxfp8_q8 || W_meta.blk.bf16 || (W_meta.blk.dtype == FLYX_DT_GGML_MXFP4 && !mxfp4))
     return false;
   blocks_init();
   const MoeBlockOps* ops = moe_block_ops(W_meta.blk.dtype);
