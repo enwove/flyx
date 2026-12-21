@@ -148,6 +148,18 @@ and recurrence, the choice, the accept, the commit, the drafter's context) runs 
 kernels of its round alone: every row has the bits of its sequence's own round (R, F).  `cuda_wide_batch` holds each
 sequence's ring entries, logits and checkpoint in such rounds to its rounds alone.
 
+The sequences of a round that draft EAGLE-4 chains draft in lockstep (`eagle4_draft_rows`): at a draft step the
+layer's input and output projections, its MLP, its norm and the candidate head's two factors run once on the rows of
+the sequences whose chains reach the step (`eagle4_draft_step`, which a sequence's own chain runs on its one row),
+and after the round's rows the context's tap norms, `fc` and q|k|v projection run once on all of them
+(`eagle4_context_rows`), a row the bits of its sequence's own launch (R).  A sequence's token and hidden, its rotary
+and K/V entry, its attention, its pick (`draft_pick_rough` on its row of the rough scores) and its choice stay its
+own launches, as in its round alone.  `cuda_eagle4_batch` holds every sequence of such rounds to its rounds alone
+where its state lies on the device: its drafts, their margins, its chain's state, the drafter's K/V and its ring bit
+for bit, and the drafts' probabilities to the rounding of a sum: a pick lists a row's candidates in the order its
+selector's threads reach the list (`draft_select_radix`) and adds their terms in that order, so one sequence's own
+round gives a draft's probability other last bits the next time it runs.
+
 The unified loader budgets the target and selected drafters together. A failed load cannot substitute a different drafter or switch to the retired CPU expert path. For the same prompt and settings, speculative decoding must reproduce plain decoding's greedy tokens and its sampled tokens at a fixed seed.
 
 Sliding-window DFlash2 context K/V is binary16 even for a single drafter layer beside an FP8 target. Rotary positions stay logical when storage wraps. A rewind or restore that needs an overwritten window triggers recomputation.

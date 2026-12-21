@@ -900,45 +900,65 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
 
 // EAGLE-4: one layer a draft step from (h, the token before), see python/reference/flyx_ref/eagle4.py.  Draft step i
 // runs at position P->position - 1 + i: h is the ring's at P->position - 1 for the first step, the step before's
-// normed output (StepDrafterScratch::mg) after it.
-void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused, int start) {
-  auto& sd = s->drafter.step;
-  const auto* m = s->m;
-  const auto& E = block<EmbedBlock>(m, b.embed);
+// normed output after it (the sequence's row of g; a chain's g is StepDrafterScratch::mg).
+void eagle4_draft_step(const Eagle4Block& b, flyx_seq* const* seqs, int n, int i, const RowView& v, float* g,
+                       bool fused) {
+  const auto& E = block<EmbedBlock>(seqs[0]->m, b.embed);
   const AttnBlock& a = b.attn;
-  const KvBuf& kv = s->kv[size_t(a.kv)];
-  const RowBufs& own = s->own;
-  const int H = b.hidden, nh = a.nh, nkv = a.nkv, hd = a.hd, V = b.vocab;
+  const int H = b.hidden, nh = a.nh, nkv = a.nkv, hd = a.hd, w = nh * hd, V = b.vocab;
   const int ld = std::max(V, kDraftPickFloats);
   const int K = std::min(ops::kMtpCands, V);
+  const Launch& L = v.L;
   cudaStream_t st = L.st;
-  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
-  for (int i = start; i < width; ++i) {
-    if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the step's norm
+  for (int j = 0; j < n; ++j) {  // each sequence's token and h
+    flyx_seq* s = seqs[j];
+    const int* tok = s->drafter.step.mtok + i;
+    const float* h = i == 0 ? nullptr : g + size_t(j) * H;
+    float* e = v.b.h + size_t(j) * H;  // free until the step's norm
+    if (E.blk.data) embed_blocks(tok, E.blk, H, e, 1, st);
     // [in_norm(embed[token]) | hidden_norm(h)], and h itself: the residual the attention and MLP add to
-    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
-               b.in_norm.w, b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, 1, own.mcat, st);
-    pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : sd.mg, s->ring, H, own.mx, st);
-    gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, 1, false, L);
-    attn_prep(own.proj, s->ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr, 0.f, 0.f, a.theta,
-              a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, i - 1, nullptr, 0,
+    mtp_gather(s->P, kPosPosition, false, h, s->ring, nullptr, 0, tok, E.table, e, b.in_norm.w, b.hidden_norm.w,
+               b.in_norm.offset, b.in_norm.eps, H, 1, v.b.mcat + size_t(j) * 2 * H, st);
+    pair_hidden(s->P, kPosPosition, h, s->ring, H, v.b.mx + size_t(j) * H, st);
+  }
+  gemm(v.b.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, v.b.proj, v.ld_proj, n, false, L);
+  for (int j = 0; j < n; ++j) {  // each sequence's rotary, its K/V entry and its attention
+    flyx_seq* s = seqs[j];
+    const KvBuf& kv = s->kv[size_t(a.kv)];
+    float* q = v.b.qbuf + size_t(j) * w;
+    attn_prep(v.b.proj + size_t(j) * v.ld_proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr,
+              0.f, 0.f, a.theta, a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, q, kv.ref(), st, i - 1, nullptr, 0,
               a.mrope());
     s->stage_before(kv, i - 1, 1, st);
-    attention(own.qbuf, kv.staged(), nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, own.act,
-              nh * hd, own.part, kRoundSplits, L, i - 1, b.window);
-    gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
-    mlp_body(own.mx, b.mlp, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
-    rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
-    // The candidate head: its low-rank scores over the vocabulary, their n_cands best scored exactly by the head, the
-    // best kMtpCands of those; then the draft as MTP's (mtp_choose).
-    gemm(sd.mg, H, b.cand_down, b.cand_rank, H, sd.ez, b.cand_rank, 1, false, L);
-    gemm(sd.ez, b.cand_rank, b.cand_up, V, b.cand_rank, s->logits, ld, 1, false, L);
-    draft_pick_rough(sd.mg, H, b.head, V, H, 1, b.n_cands, K, sd.mcand, sd.mval, s->logits, L,
-                     s->draft_prob + i, s->draft_margin + i);
+    attention(q, kv.staged(), nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
+              v.b.act + size_t(j) * w, w, v.b.part, kRoundSplits, L, i - 1, b.window);
+  }
+  gemm(v.b.act, w, a.w_out, H, w, v.b.mx, H, n, true, L);
+  mlp_body(v.b.mx, b.mlp, n, v.b.h, v.b.proj, v.ld_proj, v.b.act, v.ld_act, L, fused);
+  rmsnorm(v.b.mx, H, b.norm.w, b.norm.offset, b.norm.eps, g, H, n, H, st);
+  // The candidate head: its low-rank scores over the vocabulary (the rows' low-rank codes in proj, free past the
+  // MLP), their n_cands best scored exactly by the head, the best kMtpCands of those; then the draft as MTP's
+  // (mtp_choose).  The pick is each sequence's launch on its row of the scores, into its own candidates, probability
+  // and margin.
+  gemm(g, H, b.cand_down, b.cand_rank, H, v.b.proj, b.cand_rank, n, false, L);
+  gemm(v.b.proj, b.cand_rank, b.cand_up, V, b.cand_rank, v.logits, ld, n, false, L);
+  for (int j = 0; j < n; ++j) {
+    flyx_seq* s = seqs[j];
+    auto& sd = s->drafter.step;
+    draft_pick_rough(g + size_t(j) * H, H, b.head, V, H, 1, b.n_cands, K, sd.mcand, sd.mval,
+                     v.logits + size_t(j) * ld, L, s->draft_prob + i, s->draft_margin + i);
     mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, V, i, sd.mtok, st);
     mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
   }
-  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
+}
+
+void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused, int start) {
+  auto& sd = s->drafter.step;
+  RowView v = rows_of(s);
+  v.L = L;
+  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, L.st);  // mtok[0] = anchor
+  for (int i = start; i < width; ++i) eagle4_draft_step(b, &s, 1, i, v, sd.mg, fused);
+  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, L.st);
 }
 
 int eagle4_tree_steps(const flyx_bmodel* m, int width) {

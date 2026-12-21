@@ -434,12 +434,13 @@ RowNeeds row_needs(const flyx_bmodel* m) {
         if (l->q8_inputs()) n.q8 = true;
       ks({2 * g->target_hidden, g->hidden});
     } else if (const auto* e = std::get_if<Eagle4Block>(&blk)) {
-      // MTP's row buffers (mcat, mx, mhn), its taps; its context's q|k|v of a prefill pass go to act (mcat and mhn
-      // are in proj's slot there: eagle4_context)
+      // MTP's row buffers (mcat, mx, mhn), its taps; a draft step's rows' low-rank codes of the candidate head go to
+      // proj (eagle4_draft_step); its context's q|k|v of a prefill pass go to act (mcat and mhn are in proj's slot
+      // there: eagle4_context)
       const AttnBlock& a = e->attn;
       n.mtp = true;
       n.feats += e->n_taps * e->target_hidden;
-      n.proj = std::max({n.proj, a.n_in(), 2 * e->mlp.inter});
+      n.proj = std::max({n.proj, a.n_in(), 2 * e->mlp.inter, e->cand_rank});
       n.act = std::max({n.act, a.n_in(), a.nh * a.hd, e->mlp.inter});
       n.q = std::max(n.q, a.nh * a.hd);
       n.attn_state = std::max(n.attn_state, a.nh * kFlashStateFloats(a.hd));

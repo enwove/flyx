@@ -1,11 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A round of several sequences: each sequence drafts on its own buffers (or lockstep/grouped for MTP and DFlash2);
-// the target's stateless layers (embeddings, per-layer inputs, MLPs, GPU-resident/mapped MoE, head, and the
-// projections of GDN and attention) run on all the rows, the weights read once; what reads a sequence's own state
-// (the gated delta nets' convolution and recurrence, rotary and the K/V append, attention, choosing and accepting
-// tokens, the commit, the drafters' contexts) runs on its slice of the rows, from and into its own state.  The
-// 1..16-row kernels give a row the same bits whatever the other rows are, so every sequence gets what a round of its
-// own gives it (Gate 4).  When fused, each sequence's GDN mixer, attention, MTP attention, and DFlash2 grouped
+// A round of several sequences: each sequence drafts on its own buffers (or in lockstep for MTP and EAGLE-4, grouped
+// for DFlash2); the target's stateless layers (embeddings, per-layer inputs, MLPs, GPU-resident/mapped MoE, head, and
+// the projections of GDN and attention) run on all the rows, the weights read once; what reads a sequence's own
+// state (the gated delta nets' convolution and recurrence, rotary and the K/V append, attention, choosing and
+// accepting tokens, the commit, the drafters' contexts) runs on its slice of the rows, from and into its own state.
+// The 1..16-row kernels give a row the same bits whatever the other rows are, so every sequence gets what a round of
+// its own gives it (Gate 4).  When fused, each sequence's GDN mixer, attention, MTP attention, and DFlash2 grouped
 // convolutions stage directly into their slice of the shared presplit buffer before one batched output GEMM (same bits
 // as the generic path, Gate 2).  A model's stack of a shared round (SharedStack, regions/layers.h) takes its own
 // nodes on every row: regions/batch_rel.cpp, regions/batch_hc.cpp.  A round of more than FLYX_MAX_ROWS rows in all
@@ -556,6 +556,39 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
   }
 }
 
+// The sequences that draft a chain on the same Eagle4Block, in lockstep: at draft step i the step's rows are the
+// sequences whose chains reach it (eagle4_draft_step), so the layer's projections, its MLP and the candidate head's
+// two factors are read once a step instead of once a sequence a step.  What a step launches on a sequence's own state
+// is what its chain launches there (eagle4_draft), its drafts' probabilities and margins too, and a sequence's chain
+// leaves its state where the chain of its own round leaves it.
+void eagle4_draft_rows(const BatchPass& bp, const Eagle4Block& b, std::vector<size_t> members, bool fused) {
+  const RowView& v = bp.v;
+  const int H = b.hidden;
+  cudaStream_t st = v.L.st;
+  const auto width = [&](size_t idx) { return bp.seq[idx].p->nodes[0].arg0; };
+  // The widest chain first: a step's sequences are then the first n, each on the row it has had from the first step.
+  std::stable_sort(members.begin(), members.end(), [&](size_t x, size_t y) { return width(x) > width(y); });
+  std::vector<flyx_seq*> seqs;
+  for (size_t idx : members) {
+    flyx_seq* s = bp.seq[idx].s;
+    build_rows(s->P, nullptr, 0, s->drafter.step.mtok, 1, st);  // mtok[0] = anchor
+    seqs.push_back(s);
+  }
+  float* g = v.b.mhn;  // the steps' normed outputs, a row a sequence: free until the context after the rows
+  int n = int(seqs.size());
+  for (int i = 0; i < width(members[0]); ++i) {
+    while (width(members[size_t(n - 1)]) <= i) --n;
+    eagle4_draft_step(b, seqs.data(), n, i, v, g, fused);
+    for (int j = n - 1; j >= 0 && width(members[size_t(j)]) == i + 1; --j) {
+      // its chain's last step: the step's output and its drafts where its chain leaves them
+      flyx_seq* s = seqs[size_t(j)];
+      auto& sd = s->drafter.step;
+      CK(cudaMemcpyAsync(sd.mg, g + size_t(j) * H, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+      copy_ints(sd.mtok + 1, s->drafts, i + 1, st);
+    }
+  }
+}
+
 // Batched MTP context update: shares b.fc and a.w_in across all bp.rows rows (same bits as solo mtp_context()).
 void mtp_context_rows(const BatchPass& bp, const MtpBlock& b, bool fused) {
   const RowView& v = bp.v;
@@ -597,6 +630,39 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
     const KvBuf& kv = ps.s->kv[size_t(b.kv)];
     draft_ctx_kv(ps.v.b.ckv, ps.v.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, ps.rows,
                  ps.s->P, kPosStart, true, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
+  }
+}
+
+// EAGLE-4's context of a round's rows: the taps' norms, fc over them and the q|k|v projection run once on all
+// bp.rows rows (a row the bits eagle4_context gives it); each sequence's rows into its ring and its K/V are its own
+// launches.
+void eagle4_context_rows(const BatchPass& bp, const Eagle4Block& b) {
+  const RowView& v = bp.v;
+  const auto& E = block<EmbedBlock>(bp.seq[0].s->m, b.embed);
+  const AttnBlock& a = b.attn;
+  const int H = b.hidden, Ht = b.target_hidden, R = bp.rows, nh = a.nh, nkv = a.nkv, hd = a.hd, n_in = a.n_in();
+  cudaStream_t st = v.L.st;
+  const Launch& L = v.L;
+  float* taps = v.b.feats + b.feats_offset;
+  for (int t = 0; t < b.n_taps; ++t)  // each tap normed in place: nothing reads the taps after the round's context
+    rmsnorm(taps + size_t(t) * Ht, v.ld_feats, b.fc_norm[t].w, b.fc_norm[t].offset, b.fc_norm[t].eps,
+            taps + size_t(t) * Ht, v.ld_feats, R, Ht, st);
+  gemm(taps, v.ld_feats, b.fc, H, b.n_taps * Ht, v.b.mhn, H, R, false, L);
+  if (E.blk.data) embed_blocks(v.b.tokens, E.blk, H, v.b.h, R, st);
+  for (const Pass& ps : bp.seq) {
+    const RowView& rv = ps.v;
+    mtp_gather(ps.s->P, kPosStart, true, nullptr, ps.s->ring, rv.b.mhn, H, rv.b.tokens, E.table, rv.b.h, b.in_norm.w,
+               b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, ps.rows, rv.b.mcat, st);
+    hring_put(ps.s->P, kPosStart, true, rv.b.mhn, H, ps.rows, ps.s->ring, H, st);
+  }
+  // q|k|v into act at eagle4_context's stride (n_in): a sequence's rows start at its first row's
+  gemm(v.b.mcat, 2 * H, a.w_in, n_in, 2 * H, v.b.act, n_in, R, false, L);
+  for (size_t i = 0; i < bp.seq.size(); ++i) {
+    const Pass& ps = bp.seq[i];
+    const KvBuf& kv = ps.s->kv[size_t(a.kv)];
+    attn_prep(v.b.act + size_t(bp.first[i]) * n_in, n_in, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr, 0.f,
+              0.f, a.theta, a.rot, nh, nkv, hd, ps.rows, ps.s->P, kPosStart, true, ps.v.b.qbuf, kv.ref(), st, -1,
+              nullptr, 0, a.mrope());
   }
 }
 
@@ -649,11 +715,13 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
   // The round's parts (BatchPart): what is launched on the sequences' own state ahead of the rows, the rows' pass,
   // what is launched on it after the rows; a whole round runs the three as its nodes come.
   const bool before = part & kBatchBefore, rows = part & kBatchRows, after = part & kBatchAfter;
-  // Drafting: batch sequences drafting on the same MtpBlock (lockstep) or DFlashBlock (grouped up to FLYX_MAX_ROWS)
-  // so drafter weights are shared across sessions; other drafters and given-draft nodes run per sequence.
+  // Drafting: batch sequences drafting on the same MtpBlock or Eagle4Block (lockstep) or DFlashBlock (grouped up to
+  // FLYX_MAX_ROWS) so drafter weights are shared across sessions; other drafters and given-draft nodes run per
+  // sequence.
   const MtpBlock* mtp_blk = nullptr;
   const DFlashBlock* dflash_blk = nullptr;
-  std::vector<size_t> mtp_members, dflash_members;
+  const Eagle4Block* eagle4_blk = nullptr;
+  std::vector<size_t> mtp_members, dflash_members, eagle4_members;
   std::vector<bool> has_conf(bp.seq.size(), true);
   const BatchDFlash& df = bp.seq[0].s->m->batch->dflash;
   SharedRows shared(bp);  // every row at once, and the model's stack of a shared round
@@ -677,6 +745,11 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
         dflash_members.push_back(idx);
         continue;
       }
+      if (const auto* e = std::get_if<Eagle4Block>(ps.p->block[0]); e && (!eagle4_blk || eagle4_blk == e)) {
+        eagle4_blk = e;
+        eagle4_members.push_back(idx);
+        continue;
+      }
     }
     for (size_t k = 0; k < ts; ++k) own_node(ps, k, bp.v.L.st);
   }
@@ -693,6 +766,12 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
     for (size_t idx : dflash_members) has_conf[idx] = false;
   } else if (dflash_members.size() == 1) {
     own_node(bp.seq[dflash_members[0]], 0, bp.v.L.st);
+  }
+  if (eagle4_members.size() >= 2) {  // (their probabilities and margins are their chains': draft_conf stays set)
+    const bool fused = !generic_impl(bp.seq[eagle4_members[0]].p->impl[0]);
+    eagle4_draft_rows(bp, *eagle4_blk, eagle4_members, fused);
+  } else if (eagle4_members.size() == 1) {
+    own_node(bp.seq[eagle4_members[0]], 0, bp.v.L.st);
   }
   shared.draft();
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).
@@ -814,8 +893,8 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
       continue;
     }
     if (shared.context(n, b, k - t0)) continue;  // (the stack's drafter's, for the round's sequences)
-    // Share MTP's (but an MTP layer's on hyper-connection streams: its stack's, above) and DFlash2's context GEMMs
-    // across all batch rows; the other drafters' contexts (EAGLE-4's; Gemma 4's assistant's) run a sequence at a
+    // Share MTP's (but an MTP layer's on hyper-connection streams: its stack's, above), DFlash2's and EAGLE-4's
+    // context GEMMs across all batch rows; the other drafters' contexts (Gemma 4's assistant's) run a sequence at a
     // time below.
     if (n.kind == FLYX_NODE_CONTEXT) {
       if (const auto* t = std::get_if<MtpBlock>(b); t && !t->has_hc) {
@@ -824,6 +903,10 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
       }
       if (const auto* d = std::get_if<DFlashBlock>(b)) {
         draft_context_rows(bp, *d, fused);
+        continue;
+      }
+      if (const auto* e = std::get_if<Eagle4Block>(b)) {
+        eagle4_context_rows(bp, *e);
         continue;
       }
     }
