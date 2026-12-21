@@ -25,7 +25,15 @@
 //  * an MTP layer between hyper-connections as two drafter parts (its context part: MTP block, HC attention mix,
 //    attention; its layer part: HC FFN mix, a dense MLP, HC head collapse), an MoE's router and experts in neither,
 //    none for a plain MTP layer or one with a head of its own; its context step reads the context part alone, its
-//    round both, the target's embedding and head counted once.
+//    round both, the target's embedding and head counted once;
+//  * NemoChonk's blocks (ABI 142): a layer without an FFN; a wide residual's READ and WRITE blocks among each layer's
+//    dense bytes (a side read's where it has one, never the weight 0 the zeroed fields name) and the READ before the
+//    head in the head object, any other block in their place refused; a gated delta product's q, k and v apart, its
+//    updates, and its workspace at 1 and 3 updates beside an ungated MLP's (no gate half); DSA attention's indexer
+//    weights and budget, and its selection on each step that reads its K/V through DecoderTree::manifest (each
+//    distinct selection once, the target cache read), none in the load's weight view; a QSA indexer refused; latent
+//    squared-ReLU experts (gate -1, MXFP4 banks) beside an ungated MLP; an MTP layer of those blocks (DSA attention,
+//    its side norm, latent experts and the MLP beside them) as two drafter parts.
 #include <algorithm>
 #include <deque>
 #include <initializer_list>
@@ -37,7 +45,9 @@
 #include <vector>
 
 #include "core/interfaces/adapter_sizing.h"
+#include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/model_tree.h"
+#include "core/interfaces/op_sizing.h"
 #include "core/plan/resource_walk.h"
 #include "models/drafters/drafter_tree.h"
 #include "models/common/decoder_tree.h"
@@ -58,6 +68,7 @@ struct Desc {
   std::deque<flyx_tensor_view> tensors;  // weights point into it
   std::vector<flyx_weight> weights;
   std::vector<flyx_block> blocks;
+  std::vector<flyx_state> states;
   int w(std::initializer_list<int64_t> shape) {
     flyx_tensor_view t{};
     t.dtype = FLYX_DT_BF16;
@@ -68,10 +79,24 @@ struct Desc {
     weights.push_back({&tensors.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
     return int(weights.size()) - 1;
   }
+  // A tensor of another format, `bytes` as stored.
+  int w_of(int32_t dtype, std::initializer_list<int64_t> shape, uint64_t bytes) {
+    const int wi = w(shape);
+    tensors.back().dtype = dtype;
+    tensors.back().nbytes = bytes;
+    return wi;
+  }
   flyx_norm norm(int n) { return {w({n}), 0, 0.0, 1e-6}; }
+  flyx_vnorm layer_norm(int n) { return {FLYX_NORM_LAYER, w({n}), w({n}), 0, 0.0, 1e-6}; }
   int add(const flyx_block& b) {
     blocks.push_back(b);
     return int(blocks.size()) - 1;
+  }
+  int add_state(int kind, bool draft) {
+    flyx_state s{};
+    s.kind = kind, s.draft = draft ? 1 : 0, s.layers = 1;
+    states.push_back(s);
+    return int(states.size()) - 1;
   }
   flyx_model_desc view() const {
     flyx_model_desc d{};
@@ -79,8 +104,10 @@ struct Desc {
     d.vocab = V;
     d.n_weights = int(weights.size());
     d.n_blocks = int(blocks.size());
+    d.n_states = int(states.size());
     d.weights = weights.data();
     d.blocks = blocks.data();
+    d.states = states.data();
     return d;
   }
 };
@@ -90,6 +117,8 @@ struct Model {
   std::vector<int> mixers, ffns;
   ModelPassLayers pass;
   int global_attn = -1;
+  std::vector<std::vector<int>> extras;  // DecoderTreeSpec::layer_extras
+  std::vector<int> head_extras;
 };
 
 int attention(Desc& d, int window) {
@@ -296,13 +325,147 @@ MtpFixture add_mtp(Model* m, bool hc, bool moe, bool own_head) {
   return out;
 }
 
+// NemoChonk's blocks (ABI 142).  A wide residual's READ over kWide streams (`normed`: with its norm, else none: the
+// READ before a head, whose own norm follows; `side`: with its side read) or WRITE.  Without a side read, side_weights
+// and side_norm stay as built zeroed, naming weight 0, which the block does not read; so does a WRITE's norm.
+constexpr int kWide = 3;
+int wide_residual(Desc& d, int phase, bool side = false, bool normed = true) {
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_HC;
+  flyx_hc_block& h = b.hc;
+  h.phase = phase, h.hidden = H, h.streams = kWide;
+  h.down = h.up = h.inject = -1;
+  if (phase == FLYX_HC_READ) h.norm = normed ? d.norm(H) : kNoNorm;
+  h.weights = d.w({kWide});
+  h.retain = phase == FLYX_HC_WRITE ? d.w({kWide, kWide}) : -1;
+  if (side) h.has_side = 1, h.side_weights = d.w({kWide}), h.side_norm = d.norm(H);
+  return d.add(b);
+}
+
+// A gated delta product of `updates` delta steps a token, q, k and v apart (qkv -1).
+constexpr int kGdpHeads = 4, kGdpDim = 32;
+int gdp(Desc& d, int updates) {
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_GDN;
+  flyx_gdn_block& g = b.gdn;
+  g.hidden = H, g.nk = g.nv = kGdpHeads, g.dk = g.dv = kGdpDim, g.conv = 4, g.updates = updates;
+  const int C = flyx_gdn_channels(&g);
+  g.norm = d.norm(H), g.out_norm = d.norm(g.dv);
+  g.qkv = -1;
+  g.q = d.w({g.nk * g.dk, H}), g.k = d.w({updates * g.nk * g.dk, H}), g.v = d.w({updates * g.nv * g.dv, H});
+  g.z = d.w({g.nv * g.dv, H}), g.b = d.w({updates * g.nv, H}), g.a = d.w({g.nv, H});
+  g.out = d.w({H, g.nv * g.dv}), g.conv_w = d.w({C, g.conv}), g.A_log = d.w({g.nv}), g.dt_bias = d.w({g.nv});
+  g.state = -1;
+  return d.add(b);
+}
+
+// Attention whose lightning indexer (DSA) keeps `budget` positions, reading K/V state `kv`.
+constexpr int kIndexHeads = 4, kIndexDim = 64;
+int dsa_attention(Desc& d, int budget, int kv) {
+  const int b = attention(d, 0);
+  flyx_attn_block& a = d.blocks[size_t(b)].attn;
+  a.gate = FLYX_GATE_NONE, a.q = d.w({kHeads * kHd, H}), a.kv = kv;
+  a.has_indexer = 1, a.index_mode = FLYX_INDEX_DSA, a.index_key_bits = 16;
+  a.index_heads = kIndexHeads, a.index_kv_heads = 1, a.index_dim = kIndexDim, a.group_size = 1;
+  a.token_budget = budget, a.index_state = -1;
+  a.index_q = d.w({kIndexHeads * kIndexDim, H}), a.index_k = d.w({kIndexDim, H}), a.index_w = d.w({kIndexHeads, H});
+  a.index_q_norm = a.index_k_norm = kNoNorm;
+  a.index_q_in = d.layer_norm(H), a.index_k_out = d.layer_norm(kIndexDim);
+  return b;
+}
+
+// An ungated squared-ReLU MLP (FLYX_MOE_RELU2): up and down alone.
+int relu2_mlp(Desc& d, int inter) {
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MLP;
+  flyx_mlp_block& f = b.mlp;
+  f.hidden = H, f.inter = inter, f.norm = d.norm(H), f.act = FLYX_MOE_RELU2, f.act_limit = 8.0f;
+  f.gate = -1, f.up = d.w({inter, H}), f.down = d.w({H, inter});
+  return d.add(b);
+}
+
+// Latent experts: squared-ReLU experts (no gate) over kLatent-wide rows, their MXFP4 banks 17 bytes a 32 values, an
+// ungated MLP (`beside`) on the same rows.
+constexpr int kLatent = 128;
+constexpr uint64_t kLatentBank = uint64_t(kExperts) * kExpertInter * kLatent / 32 * 17;
+int latent_moe(Desc& d, int beside) {
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  flyx_moe_block& f = b.moe;
+  f.hidden = H, f.inter = kExpertInter, f.n_experts = kExperts, f.top_k = 2, f.norm = d.norm(H);
+  f.act = FLYX_MOE_RELU2, f.act_limit = 8.0f;
+  f.router = d.w({kExperts, H}), f.router_bias = d.w({kExperts});
+  f.gate = f.up = -1;  // gateless: gate_up their up alone
+  f.gate_up = d.w_of(FLYX_DT_GGML_MXFP4, {kExperts, kExpertInter, kLatent}, kLatentBank);
+  f.down = d.w_of(FLYX_DT_GGML_MXFP4, {kExperts, kLatent, kExpertInter}, kLatentBank);
+  f.post_conv = f.res_query = f.sconv = f.gate_b = f.up_b = f.down_b = f.router_logit_b = -1;
+  f.loop_ctrl_down = f.loop_ctrl_gain = f.loop_ctrl_forget = -1;
+  f.shared_gate = f.shared_up = f.shared_down = f.shared_router = -1;
+  f.router_in = f.expert_scale = f.out_scale = -1;
+  f.has_mlp = 1, f.mlp = beside;
+  f.latent = kLatent, f.latent_down = d.w({kLatent, H}), f.latent_up = d.w({H, kLatent});
+  f.latent_norm = d.norm(kLatent);
+  return d.add(b);
+}
+
+// A NemoChonk-like model: layers M (a gated delta product of 3 updates alone), ME (DSA attention keeping 64
+// positions, then latent experts beside an ungated MLP, routed from the side rows of the FFN's READ), M- (DSA attention
+// keeping 32, an ungated MLP) and M (DSA attention keeping 64 alone), each sublayer between a READ and a WRITE of the
+// wide residual; a tied head after a READ without a norm.  States: the M- layer's K/V, a drafter's K/V, a GDN state,
+// then the ME and last layer's K/V (target cache ordinals 0, -, -, 1 and 2).
+struct Chonk {
+  int dsa64 = -1, dsa32 = -1, dsa_last = -1, moe = -1, beside = -1, read_head = -1;
+};
+Chonk make_chonk(Model* m) {
+  Desc& d = m->d;
+  add_pass(m);
+  Chonk c;
+  const int kv_m = d.add_state(FLYX_STATE_KV, false);
+  d.add_state(FLYX_STATE_KV, true);
+  d.add_state(FLYX_STATE_GDN, false);
+  const int kv_me = d.add_state(FLYX_STATE_KV, false), kv_last = d.add_state(FLYX_STATE_KV, false);
+  const auto sublayer = [&] {
+    return std::vector<int>{wide_residual(d, FLYX_HC_READ), wide_residual(d, FLYX_HC_WRITE)};
+  };
+  m->mixers.push_back(gdp(d, 3));
+  m->ffns.push_back(-1);
+  m->extras.push_back(sublayer());
+  c.dsa64 = dsa_attention(d, 64, kv_me);
+  c.beside = relu2_mlp(d, I);
+  c.moe = latent_moe(d, c.beside);
+  d.blocks[size_t(c.moe)].moe.routed_from_side = 1;
+  m->mixers.push_back(c.dsa64);
+  m->ffns.push_back(c.moe);
+  m->extras.push_back(sublayer());
+  for (int x : {wide_residual(d, FLYX_HC_READ, /*side=*/true), wide_residual(d, FLYX_HC_WRITE)})
+    m->extras.back().push_back(x);
+  c.dsa32 = dsa_attention(d, 32, kv_m);
+  m->mixers.push_back(c.dsa32);
+  m->ffns.push_back(relu2_mlp(d, I));
+  m->extras.push_back(sublayer());
+  for (int x : sublayer()) m->extras.back().push_back(x);
+  c.dsa_last = dsa_attention(d, 64, kv_last);
+  m->mixers.push_back(c.dsa_last);
+  m->ffns.push_back(-1);
+  m->extras.push_back(sublayer());
+  c.read_head = wide_residual(d, FLYX_HC_READ, /*side=*/false, /*normed=*/false);
+  m->head_extras = {c.read_head};
+  return c;
+}
+
+models::common::DecoderTreeSpec spec_of(const Model& m, bool force_q8 = false, bool paged_copy = true) {
+  return {.name = "decoder",
+          .mixers = m.mixers,
+          .ffns = m.ffns,
+          .pass = m.pass,
+          .force_q8 = force_q8,
+          .paged_copy = paged_copy,
+          .layer_extras = m.extras,
+          .head_extras = m.head_extras};
+}
+
 ModuleNode tree(const Model& m, bool force_q8 = false, bool paged_copy = true) {
-  return models::common::build_decoder_tree(m.d.view(), {.name = "decoder",
-                                                         .mixers = m.mixers,
-                                                         .ffns = m.ffns,
-                                                         .pass = m.pass,
-                                                         .force_q8 = force_q8,
-                                                         .paged_copy = paged_copy});
+  return models::common::build_decoder_tree(m.d.view(), spec_of(m, force_q8, paged_copy));
 }
 
 uint64_t ws(const ModuleNode& n, int rows, bool prefill) { return n.scratch_fn(rows, prefill).at(0).bytes; }
@@ -1477,6 +1640,259 @@ int main() {
       }
       check(refused, "a layer reading a K/V no layer before it holds is refused");
     }
+  }
+
+  // NemoChonk's layers (ABI 142): FFN-less layers, the wide residual's READ and WRITE blocks among each layer's dense
+  // weights and the READ before the head in the head object, a gated delta product, DSA attention, latent experts.
+  {
+    Model nc;
+    const Chonk c = make_chonk(&nc);
+    const flyx_model_desc cd = nc.d.view();
+    const auto pb = [&](int w) { return models::common::packed_weight_bytes(cd, w); };
+    const auto sum = [&](std::initializer_list<int> ws) {
+      uint64_t b = 0;
+      for (int w : ws) b += pb(w);
+      return b;
+    };
+    // A READ's weights and norm, and its side read's where it has one; a WRITE's weights and retention.
+    const auto extra = [&](int b) {
+      const flyx_hc_block& h = cd.blocks[size_t(b)].hc;
+      if (h.phase == FLYX_HC_WRITE) return sum({h.weights, h.retain});
+      return sum({h.weights, h.norm.w}) + (h.has_side ? sum({h.side_weights, h.side_norm.w}) : 0);
+    };
+    // As NemoChonk builds it: no strata copy of K/V (a DSA layer selects its own positions).
+    const ModuleNode ct = tree(nc, /*force_q8=*/false, /*paged_copy=*/false);
+    const auto& cl = ct.children[1].children;
+    check(cl.size() == 4 && cl[0].children.size() == 1 && cl[0].children[0].kind == ModuleKind::gdn &&
+              cl[1].children.size() == 2 && cl[1].children[1].kind == ModuleKind::moe &&
+              cl[2].children.size() == 2 && cl[2].children[1].kind == ModuleKind::mlp &&
+              cl[3].children.size() == 1 && cl[3].children[0].kind == ModuleKind::attention,
+          "ffns[i] -1: a layer of its mixer alone; the others their mixer, then their FFN");
+    bool extras_ok = cl.size() == 4 && pb(0) > 0;
+    for (size_t i = 0; extras_ok && i < cl.size(); ++i) {
+      uint64_t want = 0;
+      for (int x : nc.extras[i]) want += extra(x);
+      const auto& mw = cl[i].children[0].weights;
+      extras_ok = mw.size() == 2 && mw[1].kind == ObjectKind::dense_weights &&
+                  mw[1].name == "L" + std::to_string(i) + " wide residual dense" && mw[1].bytes == want;
+    }
+    check(extras_ok,
+          "each layer's READ and WRITE blocks with its mixer: their weights, a READ's norm and side read where it has "
+          "them (never weight 0, which the zeroed fields name)");
+    const flyx_hc_block& rh = cd.blocks[size_t(c.read_head)].hc;
+    check(ct.children.back().kind == ModuleKind::head &&
+              ct.children.back().weights.at(0).bytes == 4ull * H + pb(rh.weights),
+          "the head object: the tied head's norm and the READ before it (its weights: no norm, no side read)");
+    const flyx_gdn_block& g0 = cd.blocks[size_t(nc.mixers[0])].gdn;
+    check(cl[0].children[0].weights.at(0).bytes == sum({g0.norm.w, g0.q, g0.k, g0.v, g0.z, g0.b, g0.a, g0.out,
+                                                        g0.conv_w, g0.A_log, g0.dt_bias, g0.out_norm.w}) &&
+              cl[0].children[0].dims.gdn_updates == 3,
+          "a gated delta product: q, k and v apart in its dense bytes, its 3 delta steps in its dims");
+    const flyx_attn_block& a64 = cd.blocks[size_t(c.dsa64)].attn;
+    const LayerDims& ad = cl[1].children[0].dims;
+    check(cl[1].children[0].weights.at(0).bytes ==
+                  sum({a64.norm.w, a64.q, a64.k, a64.v, a64.o, a64.index_q, a64.index_k, a64.index_w,
+                       a64.index_q_in.w, a64.index_q_in.b, a64.index_k_out.w, a64.index_k_out.b}) &&
+              ad.qsa_group == 1 && ad.qsa_keep == 64 && ad.qsa_index_heads == kIndexHeads &&
+              ad.qsa_index_dim == kIndexDim,
+          "DSA attention: its indexer's projections, head weights and LayerNorms in its dense bytes; one-token groups, "
+          "its budget of them kept");
+    const flyx_moe_block& e = cd.blocks[size_t(c.moe)].moe;
+    const flyx_mlp_block& bm = cd.blocks[size_t(c.beside)].mlp;
+    const ModuleNode& mx = cl[1].children[1];
+    const uint64_t router_part = sum({e.norm.w, e.router, e.router_bias, e.latent_down, e.latent_up, e.latent_norm.w});
+    const uint64_t beside_part = sum({bm.norm.w, bm.up, bm.down});
+    check(mx.weights.at(0).bytes == router_part + beside_part && mx.dims.moe_router_bytes == double(router_part) &&
+              mx.dims.moe_shared_bytes == double(beside_part) && mx.dims.shared_inter == I &&
+              mx.dims.moe_latent == kLatent,
+          "latent experts: the latent projections and the routed sum's norm with the router, the ungated MLP beside "
+          "them in the shared stage, the latent width in the dims");
+    bool mxfp4 = mx.children.size() == size_t(kExperts);
+    uint64_t banks = 0;
+    for (const auto& x : mx.children) {
+      mxfp4 = mxfp4 && x.weights.size() == 1 && x.weights[0].dtype == FLYX_DT_GGML_MXFP4;
+      banks += x.weights.empty() ? 0 : x.weights[0].bytes;
+    }
+    check(mxfp4 && banks == 2 * kLatentBank && mx.dims.moe_expert_one_bytes == double(2 * kLatentBank) / kExperts,
+          "squared-ReLU experts (gate -1): their up and down banks alone, in the banks' format (MXFP4)");
+
+    // Through the generator: one dense object a layer, its mixer's, extras' and FFN's bytes; the head's with its READ.
+    const ResourceManifest gm = models::common::generate_tree_manifest(ct, prompt, opts).manifest;
+    bool dense_ok = gm.refusal.empty() && cl.size() == 4;
+    for (size_t p = 0; dense_ok && p < cl.size(); ++p) {
+      uint64_t want = 0;
+      for (const auto& node : cl[p].children)
+        for (const auto& w : node.weights) want += w.bytes;
+      int found = 0;
+      for (const auto& o : gm.objects)
+        if (o.kind == ObjectKind::dense_weights && o.owner.kind == OwnerKind::layer && o.owner.index == int(p)) {
+          ++found;
+          dense_ok = dense_ok && o.bytes == want;
+        }
+      dense_ok = dense_ok && found == 1;
+    }
+    uint64_t head_object = 0;
+    for (const auto& o : gm.objects) head_object += o.kind == ObjectKind::head_weights ? o.bytes : 0;
+    check(dense_ok && head_object == ct.children.back().weights.at(0).bytes,
+          "the manifest: a layer's dense object its nodes' weights, the READ before the head in the head's");
+
+    // Through DecoderTree::manifest: the steps of each DSA layer name its selection, a native grouped indexer of
+    // one-token blocks keeping its budget (64, 32 and 64: two selections), and the target cache the layer reads.
+    auto geo = std::make_shared<SessionKvGeometry>();
+    geo->kv_cap = 8192, geo->rows_cap = INT32_MAX, geo->wide_rows = 16;
+    geo->cache_home = {KvHome::paged, KvHome::paged, KvHome::paged};
+    const models::common::DecoderTreeSpec cs = spec_of(nc, /*force_q8=*/false, /*paged_copy=*/false);
+    models::common::DecoderTree dt;
+    ManifestRequest cp;
+    cp.phase = ManifestPhase::prefill, cp.rows = 16, cp.pass_rows = 16, cp.context = 64, cp.kv_geometry = geo;
+    ManifestRequest cr;
+    cr.phase = ManifestPhase::decode, cr.round_rows = 8, cr.context = 64, cr.kv_geometry = geo;
+    ManifestGenOptions q8;
+    q8.force_q8_workspace = true;
+    const int want_id[4] = {-1, 0, 1, 0}, want_cache[4] = {-1, 1, 0, 2};
+    struct Case {
+      const char* what;
+      ManifestRequest req;
+      ManifestGenOptions opts;
+    };
+    for (const Case& k : {Case{"a prompt pass", cp, {}}, Case{"a round", cr, {}},
+                          Case{"a round with 8-bit inputs", cr, q8}}) {
+      const std::string what = k.what;
+      const ResourceManifest m = dt.manifest(cd, cs, k.req, k.opts).manifest;
+      bool stamped = m.refusal.empty() && m.kv_indexers.size() == 2;
+      for (size_t k = 0; stamped && k < m.kv_indexers.size(); ++k) {
+        const KvIndexerSpec& s = m.kv_indexers[k];
+        stamped = s.native && s.valid() && s.bits_per_elem == 0 && s.block_tokens == 1 &&
+                  s.keep_blocks == (k == 0 ? 64 : 32);
+      }
+      int layer_steps[4] = {0, 0, 0, 0};
+      for (const auto& st : m.steps) {
+        if (st.kind != StepKind::layer) {
+          stamped = stamped && st.kv_indexer == -1 && st.indexed_cache == -1;
+          continue;
+        }
+        if (st.physical_layer < 0 || st.physical_layer >= 4) {
+          stamped = false;
+          continue;
+        }
+        ++layer_steps[st.physical_layer];
+        stamped = stamped && st.kv_indexer == want_id[st.physical_layer] &&
+                  st.indexed_cache == want_cache[st.physical_layer];
+      }
+      check(stamped && layer_steps[0] > 0 && layer_steps[1] > 0 && layer_steps[2] > 0 && layer_steps[3] > 0,
+            what + ": each DSA layer's steps name its selection (one-token blocks, its budget kept; the same budget "
+                   "the same id) and the target cache it reads, the others none (" + m.refusal + ")");
+    }
+    ManifestGenOptions weights_only;
+    weights_only.target_weights_only = true;
+    const GeneratedManifest wv = dt.manifest(cd, cs, ManifestRequest{}, weights_only);
+    check(wv.manifest.refusal.empty() && wv.manifest.kv_indexers.empty() && wv.target_visits.size() == 4 &&
+              wv.target_visits[0].index_budget == 0 && wv.target_visits[1].index_budget == 64 &&
+              wv.target_visits[2].index_budget == 32 && wv.target_visits[3].index_budget == 64,
+          "the load's weight view: no selection stated (no steps), each DSA visit's budget");
+    const ResourceManifest unbound = dt.manifest(cd, cs, ManifestRequest{}, {}).manifest;
+    check(!unbound.refusal.empty() && unbound.kv_indexers.empty() && unbound.steps.empty(),
+          "an unbound request refused: nothing stated");
+  }
+
+  // The workspace of a gated delta product at 1 and 3 delta steps a token beside an ungated MLP, one layer: the
+  // projections' slot the larger of the product's (the convolved channels, z's, then b's u and a's one row a value
+  // head) and the MLP's (up's rows alone, no gate half).
+  for (int u : {1, 3}) {
+    Model gm;
+    add_pass(&gm);
+    gm.mixers = {gdp(gm.d, u)};
+    gm.ffns = {relu2_mlp(gm.d, 4 * H)};
+    const ModuleNode tg = tree(gm);
+    const int vw = kGdpHeads * kGdpDim, channels = kGdpHeads * kGdpDim + u * 2 * kGdpHeads * kGdpDim;
+    op_sizing::GenericWorkspaceDims want{};
+    want.hidden = H, want.k_max = 4 * H, want.proj = std::max(channels + vw + (u + 1) * kGdpHeads, 4 * H);
+    want.act = 4 * H, want.gdn_o = vw;
+    want.gdn_nk = want.gdn_nv = kGdpHeads, want.gdn_dk = want.gdn_dv = kGdpDim, want.gdn_updates = u;
+    want.need_glu = true;  // bf16 weights: no 8-bit GEMM folds the activation
+    bool same = tg.children[1].children.size() == 1;
+    for (int rows : {1, 64, 4096})
+      for (bool prefill : {false, true})
+        same = same && ws(tg.children[1].children[0].children[0], rows, prefill) ==
+                           op_sizing::generic_workspace_bytes(rows, want, prefill);
+    check(same, "a gated delta product of " + std::to_string(u) + " updates and an ungated MLP: the workspace of " +
+                    std::to_string(want.proj) + " projected floats a row");
+  }
+
+  // What the tree refuses of those blocks: an extra that is no wide residual's READ or WRITE, a head extra that is no
+  // READ, extras for some layers alone, a QSA indexer (Qwen4Exp's, whose model builds its own tree).
+  for (const char* what :
+       {"a MIX extra", "an MLP extra", "a WRITE before the head", "extras for some layers", "a QSA indexer"}) {
+    Model r;
+    make_chonk(&r);
+    const std::string w = what;
+    if (w == "a MIX extra") r.extras[1].push_back(hc_block(r.d, FLYX_HC_MIX));
+    else if (w == "an MLP extra") r.extras[2][0] = r.ffns[2];
+    else if (w == "a WRITE before the head") r.head_extras = {r.extras[0][1]};
+    else if (w == "extras for some layers") r.extras.pop_back();
+    else r.d.blocks[size_t(r.mixers[1])].attn.index_mode = FLYX_INDEX_QSA;
+    bool refused = false;
+    try {
+      tree(r);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    check(refused, std::string("NemoChonk's blocks: ") + what + " refused");
+  }
+
+  // NemoChonk's MTP layer: no hyper-connections, DSA attention, latent experts beside an ungated MLP routed from the
+  // side rows its block's side_norm makes (Nano's; Flash's has none).  Its context part holds the MTP block, the side
+  // norm among its weights, and the attention with its indexer; its layer part the experts' block, their latent
+  // projections and the MLP beside them, a block of the part.
+  for (bool side : {true, false}) {
+    Model mm;
+    make(&mm, 0, false);
+    Desc& d = mm.d;
+    const int attn = dsa_attention(d, 64, -1), beside = relu2_mlp(d, I), moe = latent_moe(d, beside);
+    d.blocks[size_t(moe)].moe.routed_from_side = side ? 1 : 0;
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MTP;
+    flyx_mtp_block& t = b.mtp;
+    t.embed = mm.pass.embed_block, t.head = mm.pass.head_block, t.attn = attn, t.mlp = moe;
+    t.norm_emb = d.norm(H), t.norm_hidden = d.norm(H), t.norm = d.norm(H), t.fc = d.w({H, 2 * H}), t.ring = -1;
+    t.hc_attn = t.hc_ffn = t.hc_head = -1;
+    if (side) t.has_side = 1, t.side_norm = d.norm(H);  // else side_norm.w 0 as built zeroed: weight 0, not read
+    const int mtp = d.add(b);
+    const flyx_model_desc md = d.view();
+    const auto pb = [&](int w) { return models::common::packed_weight_bytes(md, w); };
+    const auto sum = [&](std::initializer_list<int> ws) {
+      uint64_t s = 0;
+      for (int w : ws) s += pb(w);
+      return s;
+    };
+    const flyx_attn_block& a = md.blocks[size_t(attn)].attn;
+    const flyx_moe_block& e = md.blocks[size_t(moe)].moe;
+    const flyx_mlp_block& f = md.blocks[size_t(beside)].mlp;
+    const uint64_t context = sum({t.norm_emb.w, t.norm_hidden.w, t.norm.w, t.fc, a.norm.w, a.q, a.k, a.v, a.o,
+                                  a.index_q, a.index_k, a.index_w, a.index_q_in.w, a.index_q_in.b, a.index_k_out.w,
+                                  a.index_k_out.b}) +
+                             (side ? pb(t.side_norm.w) : 0);
+    const uint64_t layer = sum({e.norm.w, e.router, e.router_bias, e.gate_up, e.down, e.latent_down, e.latent_up,
+                                e.latent_norm.w, f.norm.w, f.up, f.down});
+    std::vector<int> want_context{attn, mtp}, want_layer{beside, moe};
+    std::sort(want_context.begin(), want_context.end());
+    std::sort(want_layer.begin(), want_layer.end());
+    const std::string at =
+        std::string("NemoChonk's MTP layer (") + (side ? "Nano's side read" : "no side read") + "): ";
+    check(models::drafters::mtp_weight_parts_refusal(md, mtp).empty(), at + "weight parts");
+    const auto parts = models::drafters::drafter_weight_parts(md, pb);
+    check(parts.size() == 2 && parts[0].blocks == want_context && parts[0].read_by_context &&
+              parts[0].bytes == context,
+          at + "its context part: the MTP block's weights" + (side ? " (its side norm among them)" : "") +
+              " and the DSA attention's");
+    check(parts.size() == 2 && parts[1].blocks == want_layer && !parts[1].read_by_context && parts[1].bytes == layer,
+          at + "its layer part: the latent experts' block with their latent projections and the ungated MLP beside "
+               "them, a block of the part");
+    const ModuleNode tm = tree(mm);
+    check(tm.children.size() == 4 && tm.children[2].kind == ModuleKind::drafter &&
+              tm.children[2].weights.size() == 2 && tm.children[2].weights[0].bytes == context &&
+              tm.children[2].weights[1].bytes == layer,
+          at + "the drafter node's two weight blocks");
   }
 
   // What the builder refuses.

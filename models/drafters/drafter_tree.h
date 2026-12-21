@@ -29,9 +29,11 @@ void widen_workspace(const flyx_model_desc& d, interfaces::op_sizing::GenericWor
 // weights.
 //
 // An MTP layer (FLYX_BLOCK_MTP) is two parts:
-//   - its context part: the MTP block's own (norm_emb, norm_hidden, norm, fc), optional hc_attn mix, attention, and
-//     any dedicated embed/head read by its context (plain MTP with its own head);
-//   - its layer part: optional hc_ffn / hc_head, its MLP or MoE block, and any dedicated head read by draft only.
+//   - its context part: the MTP block's own (norm_emb, norm_hidden, norm, fc and, ABI 142 has_side, side_norm),
+//     optional hc_attn mix, attention (a DSA indexer's weights with it), and any dedicated embed/head read by its
+//     context (plain MTP with its own head);
+//   - its layer part: optional hc_ffn / hc_head, its MLP or MoE block (an MoE's latent projections, ABI 142, and the
+//     MLP block beside its experts, has_mlp, a block of the part), and any dedicated head read by draft only.
 // Target's shared embedding and head stay in the target's embed_weights / head_weights objects.
 struct DrafterWeightPart {
   std::string name;

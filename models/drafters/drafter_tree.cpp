@@ -89,6 +89,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
     return b;
   };
   auto norm = [&](const flyx_norm& n) { return bytes(n.w); };
+  auto layer_norm = [&](const flyx_vnorm& n) { return bytes(n.w) + bytes(n.b); };
   auto hc = [&](int j) {
     const flyx_hc_block& h = d.blocks[j].hc;
     return sum({h.down, h.up, h.inject}) + norm(h.norm);
@@ -98,6 +99,9 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                  sum({a.q, a.k, a.v, a.o, a.q_b, a.k_b, a.v_b, a.o_b, a.sinks});
     if (a.has_post_norm) b += norm(a.post_norm);
     if (a.has_indexer) b += sum({a.index_q, a.index_k}) + norm(a.index_q_norm) + norm(a.index_k_norm);
+    // DSA (ABI 142): the head weights' projection and the LayerNorms of the query input and the key.
+    if (a.has_indexer && a.index_mode == FLYX_INDEX_DSA)
+      b += bytes(a.index_w) + layer_norm(a.index_q_in) + layer_norm(a.index_k_out);
     return b;
   };
   auto mlp_bytes = [&](const flyx_mlp_block& f) {
@@ -178,6 +182,9 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       c.header_block = c.block = b;
       c.blocks = {m.attn, b};
       c.bytes = norm(m.norm_emb) + norm(m.norm_hidden) + norm(m.norm) + bytes(m.fc) + attn_bytes(a);
+      // The side read's norm (ABI 142: the rows the draft's MoE routes from), a weight of the MTP block, which the
+      // backends pack with this part (drafter_part_blocks).
+      if (m.has_side) c.bytes += norm(m.side_norm);
       if (m.has_hc) {
         c.blocks.push_back(m.hc_attn);
         c.bytes += hc(m.hc_attn);
@@ -224,6 +231,13 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         if (f.has_expert_scale) l.bytes += bytes(f.expert_scale);
         if (f.has_post_norm) l.bytes += norm(f.post_norm);
         if (f.has_out_norm) l.bytes += norm(f.out_norm) + bytes(f.out_scale);
+        // Latent experts (ABI 142): the projections to and from the latent width and the routed sum's norm.
+        if (f.latent > 0) l.bytes += sum({f.latent_down, f.latent_up}) + norm(f.latent_norm);
+        // The MLP beside the experts (has_mlp), which the MoE runs on the same rows: a block of this part.
+        if (f.has_mlp && f.mlp >= 0 && f.mlp < d.n_blocks && d.blocks[f.mlp].kind == FLYX_BLOCK_MLP) {
+          l.blocks.push_back(f.mlp);
+          l.bytes += mlp_bytes(d.blocks[f.mlp].mlp);
+        }
       }
       std::sort(l.blocks.begin(), l.blocks.end());
       l.block = l.blocks.front();
