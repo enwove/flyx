@@ -118,6 +118,11 @@ inline bool linear_stack_compatible(const flyx_weight& a, const flyx_weight& b, 
 
 DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options);
 
+// Per weight of `d`, 1 where a block's bind reads it itself (a paged layer's object or the block's own binding):
+// bind_skeleton uploads every other 1-D [hidden] vector of numbers apart, for FLYX_NODE_RES_MIX (vec_weights), so a
+// weight left out here is held twice.
+std::vector<char> block_owned_weights(const flyx_model_desc& d);
+
 // What drafter linears hold once uploaded, for the active-precision report (flyx_bmodel::active_draft_weights):
 // "nvfp4" (NVFP4 planes), "q8" (Q8_0 blocks, made at load or kept from the file) or "exact" (the file's own
 // precision: bf16, or GGML blocks of another type kept as they are), whichever most of `lins` hold; "" when none

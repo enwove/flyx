@@ -3407,6 +3407,101 @@ static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, 
   profile.load_profile();
 }
 
+std::vector<char> block_owned_weights(const flyx_model_desc& sd) {
+  std::vector<char> owned(size_t(std::max(0, sd.n_weights)), 0);
+  auto mark_w = [&](int w) {
+    if (w >= 0 && w < sd.n_weights) owned[size_t(w)] = 1;
+  };
+  for (int i = 0; i < sd.n_blocks; ++i) {
+    const flyx_block& b = sd.blocks[i];
+    switch (b.kind) {
+      case FLYX_BLOCK_EMBED: mark_w(b.embed.table); mark_w(b.embed.norm.w); break;
+      case FLYX_BLOCK_HEAD: mark_w(b.head.w); mark_w(b.head.norm.w); break;
+      case FLYX_BLOCK_PLE:
+        mark_w(b.ple.table); mark_w(b.ple.key); mark_w(b.ple.value);
+        mark_w(b.ple.norm_key.w); mark_w(b.ple.norm_query.w); mark_w(b.ple.norm_conv.w); mark_w(b.ple.conv_w);
+        break;
+      case FLYX_BLOCK_HC:
+        mark_w(b.hc.norm.w); mark_w(b.hc.down); mark_w(b.hc.inject); mark_w(b.hc.up);
+        if (b.hc.phase == FLYX_HC_READ || b.hc.phase == FLYX_HC_WRITE) {  // ABI 142: bound with their layer's body
+          mark_w(b.hc.weights); mark_w(b.hc.retain);
+          if (b.hc.has_side) { mark_w(b.hc.side_weights); mark_w(b.hc.side_norm.w); }
+        }
+        break;
+      case FLYX_BLOCK_ATTN:
+        mark_w(b.attn.norm.w); mark_w(b.attn.q_norm.w); mark_w(b.attn.k_norm.w); mark_w(b.attn.post_norm.w);
+        mark_w(b.attn.q_b); mark_w(b.attn.k_b); mark_w(b.attn.v_b); mark_w(b.attn.o_b); mark_w(b.attn.sinks);
+        if (b.attn.has_indexer) { mark_w(b.attn.index_q_norm.w); mark_w(b.attn.index_k_norm.w); }
+        if (b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_DSA) {
+          mark_w(b.attn.index_q_in.w); mark_w(b.attn.index_q_in.b);
+          mark_w(b.attn.index_k_out.w); mark_w(b.attn.index_k_out.b);
+        }
+        break;
+      case FLYX_BLOCK_GDN:
+        mark_w(b.gdn.norm.w); mark_w(b.gdn.out_norm.w); mark_w(b.gdn.conv_w); mark_w(b.gdn.A_log); mark_w(b.gdn.dt_bias);
+        if (b.gdn.rule == FLYX_GDN_RULE_SSM) { mark_w(b.gdn.conv_b); mark_w(b.gdn.D); }
+        break;
+      case FLYX_BLOCK_MLP:
+        mark_w(b.mlp.norm.w); mark_w(b.mlp.post_norm.w); mark_w(b.mlp.out_scale);
+        if (b.mlp.has_per_layer) mark_w(b.mlp.per_layer_norm.w);
+        break;
+      case FLYX_BLOCK_REL_ATTN:
+        mark_w(b.rel_attn.q_norm_in.w); mark_w(b.rel_attn.k_norm_in.w); mark_w(b.rel_attn.v_norm_in.w);
+        mark_w(b.rel_attn.rel_bias); mark_w(b.rel_attn.q_clip_w); mark_w(b.rel_attn.rel_clip_w);
+        mark_w(b.rel_attn.k_conv); mark_w(b.rel_attn.v_conv); mark_w(b.rel_attn.post_conv);
+        mark_w(b.rel_attn.res_query); mark_w(b.rel_attn.loop_msg_query);
+        break;
+      case FLYX_BLOCK_MOE:
+        mark_w(b.moe.norm.w); mark_w(b.moe.post_norm.w); mark_w(b.moe.out_norm.w);
+        mark_w(b.moe.router_bias); mark_w(b.moe.router_logit_b); mark_w(b.moe.shared_router);
+        mark_w(b.moe.post_conv); mark_w(b.moe.res_query); mark_w(b.moe.out_scale);
+        mark_w(b.moe.router_norm.w); mark_w(b.moe.router_in); mark_w(b.moe.expert_scale);
+        if (b.moe.latent > 0) mark_w(b.moe.latent_norm.w);
+        break;
+      case FLYX_BLOCK_MTP:
+        mark_w(b.mtp.norm_emb.w); mark_w(b.mtp.norm_hidden.w); mark_w(b.mtp.norm.w);
+        if (b.mtp.has_side) mark_w(b.mtp.side_norm.w);
+        break;
+      case FLYX_BLOCK_DFLASH2:
+        mark_w(b.dflash2.hidden_norm.w); mark_w(b.dflash2.norm.w);
+        break;
+      case FLYX_BLOCK_DFLASH2_LAYER:
+        mark_w(b.dflash2_layer.norm.w); mark_w(b.dflash2_layer.post_norm.w);
+        mark_w(b.dflash2_layer.q_norm.w); mark_w(b.dflash2_layer.k_norm.w);
+        mark_w(b.dflash2_layer.attn_conv_base); mark_w(b.dflash2_layer.mlp_conv_base);
+        break;
+      case FLYX_BLOCK_DSPARK:
+        mark_w(b.dspark.tok_norm.w); mark_w(b.dspark.norm.w); mark_w(b.dspark.markov_ctx_norm.w);
+        mark_w(b.dspark.mask_embd); mark_w(b.dspark.markov_ctx_mix);
+        mark_w(b.dspark.markov_w2_b); mark_w(b.dspark.joint_proj_b);
+        break;
+      case FLYX_BLOCK_DSPARK_LAYER:
+        mark_w(b.dspark_layer.norm.w); mark_w(b.dspark_layer.post_norm.w);
+        mark_w(b.dspark_layer.q_norm.w); mark_w(b.dspark_layer.k_norm.w);
+        mark_w(b.dspark_layer.k_ctx_norm.w); mark_w(b.dspark_layer.ctx_norm.w);
+        mark_w(b.dspark_layer.ctx_mix);
+        break;
+      case FLYX_BLOCK_DSPINE:
+        mark_w(b.dspine.hidden_norm.w); mark_w(b.dspine.norm.w); mark_w(b.dspine.gate_bias);
+        break;
+      case FLYX_BLOCK_DSPINE_LAYER:
+        mark_w(b.dspine_layer.norm.w); mark_w(b.dspine_layer.post_norm.w);
+        mark_w(b.dspine_layer.q_norm.w); mark_w(b.dspine_layer.k_norm.w);
+        break;
+      case FLYX_BLOCK_EAGLE4:
+        for (int t = 0; t < b.eagle4.n_taps && t < FLYX_EAGLE4_MAX_TAPS; ++t) mark_w(b.eagle4.fc_norm[t].w);
+        mark_w(b.eagle4.in_norm.w); mark_w(b.eagle4.hidden_norm.w);
+        mark_w(b.eagle4.post_norm.w); mark_w(b.eagle4.norm.w);
+        break;
+      case FLYX_BLOCK_KV_SHARED_MTP:
+        mark_w(b.kv_shared_mtp.token_order);
+        break;
+      default: break;
+    }
+  }
+  return owned;
+}
+
 void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
   m->hidden = d.hidden;
   m->vocab = d.vocab;
@@ -3938,94 +4033,8 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
   }
 
   // 3. Unowned 1D [hidden] vectors referenced by FLYX_NODE_RES_MIX (e.g. Inkling-2 output_res_query).
-  //    Determine owned weights via a zero-I/O measure_only dry pass over paged blocks.
   {
-    std::vector<char> owned(size_t(std::max(0, sd.n_weights)), 0);
-    auto mark_w = [&](int w) {
-      if (w >= 0 && w < sd.n_weights) owned[size_t(w)] = 1;
-    };
-    for (int i = 0; i < sd.n_blocks; ++i) {
-      const flyx_block& b = sd.blocks[i];
-      switch (b.kind) {
-        case FLYX_BLOCK_EMBED: mark_w(b.embed.table); mark_w(b.embed.norm.w); break;
-        case FLYX_BLOCK_HEAD: mark_w(b.head.w); mark_w(b.head.norm.w); break;
-        case FLYX_BLOCK_PLE:
-          mark_w(b.ple.table); mark_w(b.ple.key); mark_w(b.ple.value);
-          mark_w(b.ple.norm_key.w); mark_w(b.ple.norm_query.w); mark_w(b.ple.norm_conv.w); mark_w(b.ple.conv_w);
-          break;
-        case FLYX_BLOCK_HC:
-          mark_w(b.hc.norm.w); mark_w(b.hc.down); mark_w(b.hc.inject); mark_w(b.hc.up);
-          break;
-        case FLYX_BLOCK_ATTN:
-          mark_w(b.attn.norm.w); mark_w(b.attn.q_norm.w); mark_w(b.attn.k_norm.w); mark_w(b.attn.post_norm.w);
-          mark_w(b.attn.q_b); mark_w(b.attn.k_b); mark_w(b.attn.v_b); mark_w(b.attn.o_b); mark_w(b.attn.sinks);
-          if (b.attn.has_indexer) { mark_w(b.attn.index_q_norm.w); mark_w(b.attn.index_k_norm.w); }
-          if (b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_DSA) {
-            mark_w(b.attn.index_q_in.w); mark_w(b.attn.index_q_in.b);
-            mark_w(b.attn.index_k_out.w); mark_w(b.attn.index_k_out.b);
-          }
-          break;
-        case FLYX_BLOCK_GDN:
-          mark_w(b.gdn.norm.w); mark_w(b.gdn.out_norm.w); mark_w(b.gdn.conv_w); mark_w(b.gdn.A_log); mark_w(b.gdn.dt_bias);
-          if (b.gdn.rule == FLYX_GDN_RULE_SSM) { mark_w(b.gdn.conv_b); mark_w(b.gdn.D); }
-          break;
-        case FLYX_BLOCK_MLP:
-          mark_w(b.mlp.norm.w); mark_w(b.mlp.post_norm.w); mark_w(b.mlp.out_scale);
-          if (b.mlp.has_per_layer) mark_w(b.mlp.per_layer_norm.w);
-          break;
-        case FLYX_BLOCK_REL_ATTN:
-          mark_w(b.rel_attn.q_norm_in.w); mark_w(b.rel_attn.k_norm_in.w); mark_w(b.rel_attn.v_norm_in.w);
-          mark_w(b.rel_attn.rel_bias); mark_w(b.rel_attn.q_clip_w); mark_w(b.rel_attn.rel_clip_w);
-          mark_w(b.rel_attn.k_conv); mark_w(b.rel_attn.v_conv); mark_w(b.rel_attn.post_conv);
-          mark_w(b.rel_attn.res_query); mark_w(b.rel_attn.loop_msg_query);
-          break;
-        case FLYX_BLOCK_MOE:
-          mark_w(b.moe.norm.w); mark_w(b.moe.post_norm.w); mark_w(b.moe.out_norm.w);
-          mark_w(b.moe.router_bias); mark_w(b.moe.router_logit_b); mark_w(b.moe.shared_router);
-          mark_w(b.moe.post_conv); mark_w(b.moe.res_query); mark_w(b.moe.out_scale);
-          mark_w(b.moe.router_norm.w); mark_w(b.moe.router_in); mark_w(b.moe.expert_scale);
-          if (b.moe.latent > 0) mark_w(b.moe.latent_norm.w);
-          break;
-        case FLYX_BLOCK_MTP:
-          mark_w(b.mtp.norm_emb.w); mark_w(b.mtp.norm_hidden.w); mark_w(b.mtp.norm.w);
-          break;
-        case FLYX_BLOCK_DFLASH2:
-          mark_w(b.dflash2.hidden_norm.w); mark_w(b.dflash2.norm.w);
-          break;
-        case FLYX_BLOCK_DFLASH2_LAYER:
-          mark_w(b.dflash2_layer.norm.w); mark_w(b.dflash2_layer.post_norm.w);
-          mark_w(b.dflash2_layer.q_norm.w); mark_w(b.dflash2_layer.k_norm.w);
-          mark_w(b.dflash2_layer.attn_conv_base); mark_w(b.dflash2_layer.mlp_conv_base);
-          break;
-        case FLYX_BLOCK_DSPARK:
-          mark_w(b.dspark.tok_norm.w); mark_w(b.dspark.norm.w); mark_w(b.dspark.markov_ctx_norm.w);
-          mark_w(b.dspark.mask_embd); mark_w(b.dspark.markov_ctx_mix);
-          mark_w(b.dspark.markov_w2_b); mark_w(b.dspark.joint_proj_b);
-          break;
-        case FLYX_BLOCK_DSPARK_LAYER:
-          mark_w(b.dspark_layer.norm.w); mark_w(b.dspark_layer.post_norm.w);
-          mark_w(b.dspark_layer.q_norm.w); mark_w(b.dspark_layer.k_norm.w);
-          mark_w(b.dspark_layer.k_ctx_norm.w); mark_w(b.dspark_layer.ctx_norm.w);
-          mark_w(b.dspark_layer.ctx_mix);
-          break;
-        case FLYX_BLOCK_DSPINE:
-          mark_w(b.dspine.hidden_norm.w); mark_w(b.dspine.norm.w); mark_w(b.dspine.gate_bias);
-          break;
-        case FLYX_BLOCK_DSPINE_LAYER:
-          mark_w(b.dspine_layer.norm.w); mark_w(b.dspine_layer.post_norm.w);
-          mark_w(b.dspine_layer.q_norm.w); mark_w(b.dspine_layer.k_norm.w);
-          break;
-        case FLYX_BLOCK_EAGLE4:
-          for (int t = 0; t < b.eagle4.n_taps && t < FLYX_EAGLE4_MAX_TAPS; ++t) mark_w(b.eagle4.fc_norm[t].w);
-          mark_w(b.eagle4.in_norm.w); mark_w(b.eagle4.hidden_norm.w);
-          mark_w(b.eagle4.post_norm.w); mark_w(b.eagle4.norm.w);
-          break;
-        case FLYX_BLOCK_KV_SHARED_MTP:
-          mark_w(b.kv_shared_mtp.token_order);
-          break;
-        default: break;
-      }
-    }
+    const std::vector<char> owned = block_owned_weights(sd);
     for (int w = 0; w < sd.n_weights; ++w) {
       const flyx_tensor_view* v = sd.weights[w].t;
       if (v && v->ndim == 1 && v->shape[0] == sd.hidden && WeightLoader::numbers(v) && !L.asked(w) &&

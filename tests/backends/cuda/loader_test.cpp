@@ -2142,6 +2142,36 @@ void wide_residual_rules() {
   }
 }
 
+// bind_skeleton's FLYX_NODE_RES_MIX vectors (vec_weights) leave alone what a block binds itself (block_owned_weights):
+// every weight an HC READ or WRITE (ABI 142) reads, its side read's included, and an MTP layer's side norm, so none
+// is held twice (once in its layer's object, once resident apart).
+void owned_weights_of_side_reads() {
+  using ::flyx::test::cpu_ref::ExtendedKinds;
+  using ::flyx::test::cpu_ref::WideResidual;
+  WideResidual wide;
+  flyx_hc_block& read = wide.blocks[WideResidual::kRead1].hc;
+  flyx_hc_block& other = wide.blocks[WideResidual::kRead2].hc;
+  read.has_side = 1;
+  read.side_weights = other.weights;  // [streams], read by the other READ too
+  read.side_norm = other.norm;        // a [hidden] vector the side read alone reads
+  other.norm.w = -1;
+  const std::vector<char> owned = block_owned_weights(wide.desc);
+  require(owned[size_t(read.side_norm.w)] == 1, "an HC READ's side norm is its layer's, not a res-mix vector");
+  bool all = true;
+  for (const flyx_block& b : wide.blocks)
+    if (b.kind == FLYX_BLOCK_HC && (b.hc.phase == FLYX_HC_READ || b.hc.phase == FLYX_HC_WRITE))
+      for (int w : {b.hc.weights, b.hc.retain, b.hc.norm.w, b.hc.side_weights})
+        all = all && (w < 0 || owned[size_t(w)] == 1);
+  require(all, "every HC READ's and WRITE's weights, retentions and norms are their layer's");
+  ExtendedKinds ext;
+  flyx_mtp_block& mtp = ext.blocks[ExtendedKinds::kMtp].mtp;
+  const int side = ext.blocks[ExtendedKinds::kMlp].mlp.gate;  // a weight no block's own fields mark
+  mtp.side_norm.w = side;
+  require(block_owned_weights(ext.desc)[size_t(side)] == 0, "an MTP layer's side norm without has_side: not read");
+  mtp.has_side = 1;
+  require(block_owned_weights(ext.desc)[size_t(side)] == 1, "an MTP layer's side norm is the layer's");
+}
+
 // The gated delta product (ABI 142), which this backend runs: one_block.h's GatedDeltaProduct (two blocks of 3
 // updates, q, k and v apart, the decay floor -20, the gate before a norm per value head), and the same of 1 and 0
 // updates, pass the gate and open, each state's GdnDims with its updates and its blocks' floor; each of its rules
@@ -7159,6 +7189,7 @@ int main(int argc, char** argv) {
     draft_kv_fp8_unsupported_falls_back_to_kv16();
     abi142_modes_refused();
     wide_residual_rules();
+    owned_weights_of_side_reads();
     gated_delta_product_open();
     dsa_rules();
     sparse_attention_head_dim();
