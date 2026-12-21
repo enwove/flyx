@@ -1835,18 +1835,27 @@ void kv_in_host_memory(const std::string& model, const std::string& backend, con
               ti.size() == 2 && ti[i] == t[i],
           std::string("K/V's GPU part ending inside the ") + (i == 0 ? "decoded tokens" : "prompt") +
               ": the GPU's tokens, plain, DFlash2 and with the copies inline");
-  {  // NVFP4 + AUTO with host tiers (no strata copy): reads exact rows across tiers, matching device-only NVFP4.
+  {  // NVFP4 with host tiers: exact matches device-only NVFP4 across the boundary, and auto switches to Strata
+     // past the device part while keeping speculation bit-identical to plain decoding (Gate 4).
     auto gpu4 = make(model, backend, false, "", KvFormat::nvfp4, "", false, ctx);
+    auto exact4 = make(model, backend, false, "", KvFormat::nvfp4, "", false, ctx, kReferenceWidth, false, 16384);
+    auto spec_exact4 = make(model, backend, true, g_block, KvFormat::nvfp4, "", false, ctx, kReferenceWidth, false,
+                            16384);
     auto auto4 = make(model, backend, false, "", KvFormat::nvfp4, "", false, ctx, kReferenceWidth, false, 16384,
                       "auto");
-    auto spec4 = make(model, backend, true, g_block, KvFormat::nvfp4, "", false, ctx, kReferenceWidth, false, 16384,
-                      "auto");
-    const auto t4 = two_prompts(gpu4.get()), ta4 = two_prompts(auto4.get()), ts4 = two_prompts(spec4.get());
-    for (size_t i = 0; i < 2; ++i)
-      check(t4.size() == 2 && t4[i].size() == 48 && ta4.size() == 2 && ta4[i] == t4[i] && ts4.size() == 2 &&
-                ts4[i] == t4[i],
-            std::string("K/V nvfp4 + auto with host tiers (") + (i == 0 ? "decoded tokens" : "prompt") +
+    auto spec_auto4 = make(model, backend, true, g_block, KvFormat::nvfp4, "", false, ctx, kReferenceWidth, false,
+                           16384, "auto");
+    const auto t4 = two_prompts(gpu4.get()), te4 = two_prompts(exact4.get()), tse4 = two_prompts(spec_exact4.get());
+    const auto ta4 = two_prompts(auto4.get()), tsa4 = two_prompts(spec_auto4.get());
+    for (size_t i = 0; i < 2; ++i) {
+      check(t4.size() == 2 && t4[i].size() == 48 && te4.size() == 2 && te4[i] == t4[i] && tse4.size() == 2 &&
+                tse4[i] == t4[i],
+            std::string("K/V nvfp4 + exact with host tiers (") + (i == 0 ? "decoded tokens" : "prompt") +
                 "): matches device-only nvfp4");
+      check(ta4.size() == 2 && ta4[i].size() == 48 && tsa4.size() == 2 && tsa4[i] == ta4[i],
+            std::string("K/V nvfp4 + auto with host tiers (") + (i == 0 ? "decoded tokens" : "prompt") +
+                "): drafted rounds match plain across Strata switch");
+    }
   }
 }
 
@@ -2105,24 +2114,6 @@ void relayout_turns(const std::string& model, const std::string& backend, const 
 void strata_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& prompt,
                    const std::vector<int32_t>& want) {
   if (backend != "cuda") return;  // the reference backend reads every position
-  {  // Explicit --kv nvfp4 + --kv-method strata is refused, naming NVFP4.
-    EngineOptions eo;
-    eo.backend = backend;
-    eo.max_ctx = 512;
-    eo.speculative = false;
-    eo.kv = FLYX_KV_NVFP4;
-    eo.kv_method = "strata";
-    Engine e;
-    std::string eerr;
-    const bool loaded = e.load(model, eo, &eerr);
-    bool refused = !loaded;
-    if (loaded) {
-      Session s(&e);
-      refused = !s.init(&eerr);
-    }
-    check(refused && eerr.find("NVFP4") != std::string::npos,
-          "nvfp4 + explicit strata is refused, naming NVFP4: " + eerr);
-  }
   const int N = static_cast<int>(want.size());
   const std::string narrow = "strata_denom=8,strata_least=1";
   std::string err;
@@ -2132,31 +2123,34 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
     if (!s.init(&err)) return std::vector<int32_t>{-1};
     return gen(s, prompt, N).tokens;
   };
+  auto kv_name = [](KvFormat f) {
+    return f == KvFormat::nvfp4 ? ", nvfp4" : f == KvFormat::fp8 ? ", fp8" : ", binary16";
+  };
   for (const char* method : {"strata", "strata:3"})
-    for (bool fp8 : {false, true}) {
-      auto plain = make(model, backend, false, "", kv_of(fp8), narrow, false, 512, kReferenceWidth, false, -1, method);
-      auto spec = make(model, backend, true, g_block, kv_of(fp8), narrow, false, 512, kReferenceWidth, false, -1, method);
-      auto mtp = make(model, backend, true, "mtp", kv_of(fp8), narrow, false, 512, kReferenceWidth, false, -1, method);
-      auto host = make(model, backend, true, g_block, kv_of(fp8), narrow, false, 512, kReferenceWidth, false, 0, method);
-      // every position in host memory, plain decoding: with FP8 caches the pairs re-read are kept on the device,
-      // read from there the rounds after
-      auto host_plain = make(model, backend, false, "", kv_of(fp8), narrow, false, 512, kReferenceWidth, false, 0, method);
+    for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+      auto plain = make(model, backend, false, "", fmt, narrow, false, 512, kReferenceWidth, false, -1, method);
+      auto spec = make(model, backend, true, g_block, fmt, narrow, false, 512, kReferenceWidth, false, -1, method);
+      auto mtp = make(model, backend, true, "mtp", fmt, narrow, false, 512, kReferenceWidth, false, -1, method);
+      auto host = make(model, backend, true, g_block, fmt, narrow, false, 512, kReferenceWidth, false, 0, method);
+      // every position in host memory, plain decoding: with scaled (FP8/NVFP4) caches the pairs re-read are kept on the
+      // device, read from there the rounds after
+      auto host_plain = make(model, backend, false, "", fmt, narrow, false, 512, kReferenceWidth, false, 0, method);
       // the copy in host memory too, every layer's or one layer's on the GPU
-      auto copy_host = make(model, backend, true, g_block, kv_of(fp8), narrow, false, 512, kReferenceWidth, false, 0, method,
+      auto copy_host = make(model, backend, true, g_block, fmt, narrow, false, 512, kReferenceWidth, false, 0, method,
                             0);
-      auto copy_one = make(model, backend, true, "mtp", kv_of(fp8), narrow, false, 512, kReferenceWidth, false, 0, method, 1);
+      auto copy_one = make(model, backend, true, "mtp", fmt, narrow, false, 512, kReferenceWidth, false, 0, method, 1);
       const auto t = tokens(plain.get());
       check(t.size() == size_t(N) && tokens(spec.get()) == t && tokens(mtp.get()) == t && tokens(host.get()) == t &&
                 tokens(host_plain.get()) == t,
-            std::string(method) + (fp8 ? ", fp8" : ", binary16") +
+            std::string(method) + kv_name(fmt) +
                 ": DFlash2 and MTP decode == plain decode, the K/V in host memory too (pairs kept on the device)");
       check(tokens(copy_host.get()) == t && tokens(copy_one.get()) == t,
-            std::string(method) + (fp8 ? ", fp8" : ", binary16") +
+            std::string(method) + kv_name(fmt) +
                 ": the copy in host memory, read through stagings: DFlash2 and MTP decode == plain decode");
       // the selection over chunks of 8 pairs: the pick of one chunk, so the same tokens
-      auto chunked = make(model, backend, true, g_block, kv_of(fp8), narrow + ",strata_chunk=8", false, 512,
+      auto chunked = make(model, backend, true, g_block, fmt, narrow + ",strata_chunk=8", false, 512,
                           kReferenceWidth, false, -1, method);
-      check(tokens(chunked.get()) == t, std::string(method) + (fp8 ? ", fp8" : ", binary16") +
+      check(tokens(chunked.get()) == t, std::string(method) + kv_name(fmt) +
                                             ": the selection in chunks of 8 pairs picks what one chunk picks");
     }
   {
@@ -2191,47 +2185,47 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
      // decoding's tokens, rounds in flight and rounds of one row alike.
     const int from = static_cast<int>(prompt.size()) + N / 2;
     const std::string at = narrow + ",strata_from=" + std::to_string(from);
-    for (bool fp8 : {false, true}) {
-      auto plain = make(model, backend, false, "", kv_of(fp8), at, false, 512, kReferenceWidth, false, -1, "auto");
-      auto spec = make(model, backend, true, g_block, kv_of(fp8), at, false, 512, kReferenceWidth, false, -1, "auto");
-      auto mtp = make(model, backend, true, "mtp", kv_of(fp8), at, false, 512, kReferenceWidth, false, -1, "auto");
-      auto chosen = make(model, backend, true, g_block, kv_of(fp8), at, false, 512, -1, false, -1, "auto");
-      auto exact = make(model, backend, false, "", kv_of(fp8), "", false, 512, kReferenceWidth, false, -1);
+    for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+      auto plain = make(model, backend, false, "", fmt, at, false, 512, kReferenceWidth, false, -1, "auto");
+      auto spec = make(model, backend, true, g_block, fmt, at, false, 512, kReferenceWidth, false, -1, "auto");
+      auto mtp = make(model, backend, true, "mtp", fmt, at, false, 512, kReferenceWidth, false, -1, "auto");
+      auto chosen = make(model, backend, true, g_block, fmt, at, false, 512, -1, false, -1, "auto");
+      auto exact = make(model, backend, false, "", fmt, "", false, 512, kReferenceWidth, false, -1);
       // the K/V in host memory: the copy moves between its homes as the rounds cross the switch
-      auto host = make(model, backend, true, g_block, kv_of(fp8), at, false, 512, kReferenceWidth, false, 0, "auto");
+      auto host = make(model, backend, true, g_block, fmt, at, false, 512, kReferenceWidth, false, 0, "auto");
       // and the copy in host memory for good: read there about the switch, through stagings past it
-      auto copy_host = make(model, backend, true, g_block, kv_of(fp8), at, false, 512, kReferenceWidth, false, 0, "auto",
+      auto copy_host = make(model, backend, true, g_block, fmt, at, false, 512, kReferenceWidth, false, 0, "auto",
                             0);
       const auto t = tokens(plain.get()), te = tokens(exact.get());
       check(t.size() == size_t(N) && te.size() == size_t(N) &&
                 std::equal(t.begin(), t.begin() + N / 2 + 1, te.begin()),
-            std::string("auto") + (fp8 ? ", fp8" : ", binary16") + ": exact attention's tokens before the switch");
+            std::string("auto") + kv_name(fmt) + ": exact attention's tokens before the switch");
       check(tokens(spec.get()) == t && tokens(mtp.get()) == t && tokens(chosen.get()) == t,
-            std::string("auto") + (fp8 ? ", fp8" : ", binary16") +
+            std::string("auto") + kv_name(fmt) +
                 ": DFlash2, MTP and chosen widths decode == plain decode across the switch");
       check(tokens(host.get()) == t && tokens(copy_host.get()) == t,
-            std::string("auto") + (fp8 ? ", fp8" : ", binary16") +
+            std::string("auto") + kv_name(fmt) +
                 ": the K/V (and the copy) in host memory, DFlash2 across the switch == plain decode");
       // --kv-gpu below the context and no switch given: the one the target's K/V on the GPU sets (Engine::load's
       // auto_from), whichever drafter is named; the drafter's chosen rounds (EAGLE-4's chains alone, its trees reading
       // every position) give plain decoding's tokens there too.
-      auto gpu_plain = make(model, backend, false, "", kv_of(fp8), narrow, false, 512, kReferenceWidth, false, from, "auto");
-      auto gpu_spec = make(model, backend, true, g_block, kv_of(fp8), narrow, false, 512, -1, false, from, "auto");
+      auto gpu_plain = make(model, backend, false, "", fmt, narrow, false, 512, kReferenceWidth, false, from, "auto");
+      auto gpu_spec = make(model, backend, true, g_block, fmt, narrow, false, 512, -1, false, from, "auto");
       check(tokens(gpu_spec.get()) == tokens(gpu_plain.get()),
-            std::string("auto") + (fp8 ? ", fp8" : ", binary16") + ": --kv-gpu " + std::to_string(from) +
+            std::string("auto") + kv_name(fmt) + ": --kv-gpu " + std::to_string(from) +
                 ", no switch given: " + block_label() + "'s chosen rounds decode == plain decode");
       // The switch at the start: strata's tokens (2-bit default, and explicit 3-bit); past the context: exact's.
-      auto first = make(model, backend, false, "", kv_of(fp8), narrow + ",strata_from=0", false, 512, kReferenceWidth, false,
+      auto first = make(model, backend, false, "", fmt, narrow + ",strata_from=0", false, 512, kReferenceWidth, false,
                         -1, "auto");
-      auto strata2 = make(model, backend, false, "", kv_of(fp8), narrow, false, 512, kReferenceWidth, false, -1, "strata:2");
-      auto first3 = make(model, backend, false, "", kv_of(fp8), narrow + ",strata_from=0", false, 512, kReferenceWidth, false,
+      auto strata2 = make(model, backend, false, "", fmt, narrow, false, 512, kReferenceWidth, false, -1, "strata:2");
+      auto first3 = make(model, backend, false, "", fmt, narrow + ",strata_from=0", false, 512, kReferenceWidth, false,
                          -1, "auto:3");
-      auto strata3 = make(model, backend, false, "", kv_of(fp8), narrow, false, 512, kReferenceWidth, false, -1, "strata:3");
-      auto never = make(model, backend, false, "", kv_of(fp8), narrow + ",strata_from=100000", false, 512, kReferenceWidth,
+      auto strata3 = make(model, backend, false, "", fmt, narrow, false, 512, kReferenceWidth, false, -1, "strata:3");
+      auto never = make(model, backend, false, "", fmt, narrow + ",strata_from=100000", false, 512, kReferenceWidth,
                         false, -1, "auto");
       check(tokens(first.get()) == tokens(strata2.get()) && tokens(first3.get()) == tokens(strata3.get()) &&
                 tokens(never.get()) == te,
-            std::string("auto") + (fp8 ? ", fp8" : ", binary16") +
+            std::string("auto") + kv_name(fmt) +
                 ": switched at the start, strata's tokens (2-bit default and explicit 3-bit); never, exact attention's");
     }
   }
@@ -2239,13 +2233,13 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
      // shares; the rounds after it move back only what changed.  The last round's logits (every position's copy
      // weighs in them, where the tiny model's tokens hardly move) and the tokens of a session whose copy never moves.
     const int vocab = make(model, backend, false)->model().desc().vocab;
-    for (bool fp8 : {false, true}) {
-      auto host = make(model, backend, false, "", kv_of(fp8), narrow, false, 512, kReferenceWidth, false, 0,
+    for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+      auto host = make(model, backend, false, "", fmt, narrow, false, 512, kReferenceWidth, false, 0,
                        "strata");
-      auto dev = make(model, backend, false, "", kv_of(fp8), narrow, false, 512, kReferenceWidth, false, -1,
+      auto dev = make(model, backend, false, "", fmt, narrow, false, 512, kReferenceWidth, false, -1,
                       "strata");
       // the copy in host memory, every layer's
-      auto copy_host = make(model, backend, false, "", kv_of(fp8), narrow, false, 512, kReferenceWidth,
+      auto copy_host = make(model, backend, false, "", fmt, narrow, false, 512, kReferenceWidth,
                             false, 0, "strata", 0);
       auto turns = [&](Engine* e, std::vector<float>* logits) {
         Session s(e);
@@ -2263,10 +2257,10 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
       std::vector<float> lh, ld, lc;
       const auto th = turns(host.get(), &lh), td = turns(dev.get(), &ld), tc = turns(copy_host.get(), &lc);
       check(th.size() == size_t(N / 2) * 2 && th == td && !lh.empty() && lh == ld,
-            std::string("strata, two turns, the K/V in host memory") + (fp8 ? ", fp8" : ", binary16") +
+            std::string("strata, two turns, the K/V in host memory") + kv_name(fmt) +
                 ": the logits and tokens of a session whose copy never moves");
       check(copy_host->kv_layout().copy_host >= 2 && tc == td && lc == ld,
-            std::string("strata, two turns, the K/V and the copy in host memory") + (fp8 ? ", fp8" : ", binary16") +
+            std::string("strata, two turns, the K/V and the copy in host memory") + kv_name(fmt) +
                 ": the same logits and tokens");
     }
   }
@@ -2282,13 +2276,13 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
     }
     longp.resize(400);
     for (const char* method : {"strata", "auto"})
-      for (bool fp8 : {false, true}) {
+      for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
         const std::string opts =
             narrow + (std::string(method) == "auto" ? ",strata_from=200" : "");
-        auto dev = make(model, backend, false, "", kv_of(fp8), opts, false, 512, kReferenceWidth, false, -1, method, -1, 48);
-        auto win = make(model, backend, false, "", kv_of(fp8), opts + ",stage_window=64", false, 512, kReferenceWidth, false,
+        auto dev = make(model, backend, false, "", fmt, opts, false, 512, kReferenceWidth, false, -1, method, -1, 48);
+        auto win = make(model, backend, false, "", fmt, opts + ",stage_window=64", false, 512, kReferenceWidth, false,
                         0, method, -1, 48);
-        auto mtp = make(model, backend, true, "mtp", kv_of(fp8), opts + ",stage_window=64", false, 512, kReferenceWidth, false,
+        auto mtp = make(model, backend, true, "mtp", fmt, opts + ",stage_window=64", false, 512, kReferenceWidth, false,
                         0, method, -1, 48);
         auto turns = [&](Engine* e, std::vector<float>* logits) {
           Session s(e);
@@ -2306,15 +2300,17 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
         std::vector<float> ld, lw, lm;
         const auto td = turns(dev.get(), &ld), tw = turns(win.get(), &lw), tm = turns(mtp.get(), &lm);
         check(td.size() == size_t(N / 2) * 2 && tw == td && !ld.empty() && lw == ld && tm == td,
-              std::string(method) + (fp8 ? ", fp8" : ", binary16") +
+              std::string(method) + kv_name(fmt) +
                   ": stagings of 64 positions, prefills a window of keys at a time and short ones in host memory: the "
                   "logits and tokens of the K/V on the GPU, MTP's tokens too");
       }
   }
   {  // a snapshot carries the copy with the cache: loaded, the tokens of a session that prefilled it all
-    auto host = make(model, backend, true, g_block, KvFormat::fp8, narrow, false, 512, kReferenceWidth, false, 0, "strata");
-    auto exact = make(model, backend, true, g_block, KvFormat::fp8, "", false, 512, kReferenceWidth, false, 0);
-    snapshot_through_host(host.get(), exact.get(), prompt, "snapshot, strata", false);
+    for (const KvFormat fmt : {KvFormat::fp8, KvFormat::nvfp4}) {
+      auto host = make(model, backend, true, g_block, fmt, narrow, false, 512, kReferenceWidth, false, 0, "strata");
+      auto exact = make(model, backend, true, g_block, fmt, "", false, 512, kReferenceWidth, false, 0);
+      snapshot_through_host(host.get(), exact.get(), prompt, std::string("snapshot, strata") + kv_name(fmt), false);
+    }
   }
   // Capture with a whole prefix and a partial 16-position tile, then reuse the same sequence for a much shorter
   // edited prompt. Restoring the original conversation grows the prefix again. Tiny-model tokens alone can miss
