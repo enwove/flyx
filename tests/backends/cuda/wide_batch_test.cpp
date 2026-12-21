@@ -20,10 +20,12 @@
 // The models: bf16 linears (the tiny Qwen3), NVFP4 linears (the tiny Llama's NVFP4 copy), packed GGML blocks with
 // inputs in 8 bits (a tiny Qwen3 of Q8_0 blocks), a gated delta net beside attention (the tiny Qwen3.5, its NVFP4
 // copy and the one of 128-wide heads), experts beside attention (the tiny gpt-oss at gpt-oss's head dimension), the
-// tiny Qwen3.5's MTP layer and its DFlash2 drafter drafting, and an EAGLE-4 drafter.  A head of packed blocks with
-// binary16 inputs scores 16 rows at a time (wide_head_test.cpp): its model's rounds of several sequences hold
-// FLYX_MAX_ROWS rows in all, and a batch of more runs one sequence after the other, each what it is alone.  Each
-// model's backend says those rows (flyx_backend_api::batch_rows), and its engine plans by them.
+// tiny Qwen3.5's MTP layer and its DFlash2 drafter drafting, an EAGLE-4 drafter, and adapters beside the linears (a
+// PEFT adapter on the tiny Qwen3.5's attention, MLP and gated delta nets; the tiny Llama's NVFP4 copy with the file's
+// own).  A head of packed blocks with binary16 inputs scores 16 rows at a time (wide_head_test.cpp): its model's
+// rounds of several sequences hold FLYX_MAX_ROWS rows in all, and a batch of more runs one sequence after the other,
+// each what it is alone.  Each model's backend says those rows (flyx_backend_api::batch_rows), and its engine plans
+// by them.
 //   wide_batch_test <the tiny models' directory>
 #include <algorithm>
 #include <cstddef>
@@ -53,6 +55,7 @@ struct ModelCase {
   std::string drafter = "none";  // EngineOptions::drafter
   std::string activations;       // EngineOptions::activations ("": as the file has it)
   int batch_rows = FLYX_MAX_WIDE_ROWS;
+  std::string lora;              // EngineOptions::lora_file, a directory beside the file ("": none)
 };
 
 // A sequence of a round: its prompt and its round's drafts: given (a lookup round: plain decoding's own tokens by its
@@ -99,6 +102,7 @@ std::unique_ptr<Engine> load(const std::string& dir, const ModelCase& c) {
   opt.backend = "cuda";
   opt.backend_options = "wide=1";
   opt.activations = c.activations;
+  if (!c.lora.empty()) opt.lora_file = dir + "/" + c.lora;
   opt.max_ctx = 512;
   opt.prefill_chunk = 16;
   opt.kv = FLYX_KV_16;
@@ -414,6 +418,9 @@ int main(int argc, char** argv) {
       {"the MTP layer drafting (the tiny Qwen3.5)", "tiny.flyx", "mtp"},
       {"the DFlash2 drafter drafting (the tiny Qwen3.5)", "tiny.flyx", "dflash2"},
       {"an EAGLE-4 drafter", "tiny_eagle4.flyx", "eagle4"},
+      {"a PEFT adapter on attention, MLP and gated delta net linears (the tiny Qwen3.5)", "tiny.flyx", "none", "",
+       FLYX_MAX_WIDE_ROWS, "peft_qwen35"},
+      {"NVFP4 linears with the file's own adapters (the tiny Llama's NVFP4 copy)", "tiny_llama_nvfp4_lora.flyx"},
       {"a packed head, binary16 inputs (the tiny Qwen3 of Q8_0 blocks, --activations exact)", "quant_Q8_0.gguf",
        "none", "exact", FLYX_MAX_ROWS},
   };
