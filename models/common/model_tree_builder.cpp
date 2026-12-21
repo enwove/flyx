@@ -2,6 +2,7 @@
 #include "models/common/model_tree_builder.h"
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <cmath>
 #include <stdexcept>
@@ -44,6 +45,11 @@ namespace op_sizing = interfaces::op_sizing;
 using sizing::u;
 
 EmbedRead wider_embed_read(EmbedRead a, EmbedRead b) { return uint8_t(a) >= uint8_t(b) ? a : b; }
+
+void append_number(std::string& s, int n) {
+  char digits[12];
+  s.append(digits, std::to_chars(digits, digits + sizeof digits, n).ptr);
+}
 
 std::vector<int> slice_rows(int rows, int sub) {
   std::vector<int> out;
@@ -384,10 +390,10 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   }
   m.visits = V;
 
-  auto add_obj = [&](const std::string& name, ObjectKind kind, ObjectOwner owner, uint64_t bytes, int slices,
+  auto add_obj = [&](std::string name, ObjectKind kind, ObjectOwner owner, uint64_t bytes, int slices,
                      bool persistent, int part, int expert_first = -1, int expert_count = 0) -> int {
     ResourceObject o;
-    o.name = name;
+    o.name = std::move(name);
     o.kind = kind;
     o.owner = owner;
     o.scope = interfaces::default_object_scope(kind);
@@ -548,11 +554,12 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         gprior += exp_leaves[size_t(first + i)]->weights[0].prior_heat;
       }
 
-      std::string ename = prefix + std::to_string(first_expert);
-      if (expert_group != 1) ename += "-" + std::to_string(first_expert + n - 1);
+      std::string ename = prefix;
+      append_number(ename, first_expert);
+      if (expert_group != 1) append_number(ename += '-', first_expert + n - 1);
 
-      const int eid =
-          add_obj(ename, ObjectKind::expert_group, {OwnerKind::layer, p}, gbytes, 1, false, part, first_expert, n);
+      const int eid = add_obj(std::move(ename), ObjectKind::expert_group, {OwnerKind::layer, p}, gbytes, 1, false, part,
+                              first_expert, n);
       m.objects[size_t(eid)].prior_heat = gprior;
       layer_experts.push_back({eid, &exp_leaves[size_t(first)]->weights[0]});
     }
