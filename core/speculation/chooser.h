@@ -128,8 +128,7 @@ class RoundChooser {
   // from the sequence; wide: its lookup rounds may verify more than
   // FLYX_MAX_ROWS - 1 drafts; adaptive: it may use intra-round confidence
   // stopping on drafters with an adaptive plan.  What the session has learned
-  // (acceptance, the index of its tokens) is kept; no drafter's state follows a
-  // round now.
+  // (acceptance, the index of its tokens) is kept.
   void begin(bool lookup, bool wide = true, bool adaptive = true);
   // Pre-index `tokens` in the lookup table ahead of the first round (overlapped with the final async prefill pass) so
   // r00 does not pay the full prompt indexing latency inside decode_ms.
@@ -216,7 +215,7 @@ class RoundChooser {
                     const float* draft_margin, double ms, int trunk) const;
 
   // Whether a round may be looked up at this context: lookup is on and not
-  // resting, and the controller would not run a drafter that keeps a state.
+  // resting.
   bool looks_up(size_t context) const;
   // Round i runs alone, never in a round of several sessions: a tree's (launch_batch), or one of more rows than such
   // a round holds.
@@ -261,8 +260,7 @@ class RoundChooser {
   SharedTokens* shared_ = nullptr;  // the engine's lookup acceptance (null: each reply's own from the prior)
   // The text just written appears earlier: the next round is to be a lookup
   // round.  Looked at again whenever nothing is in flight (where no round may
-  // be looked up, as while a drafter that keeps a state drafts, it is cleared);
-  // a rest clears it.
+  // be looked up, it is cleared); a rest clears it.
   bool lookup_mode_ = false;
   bool offered_lookup_ = false;  // the last candidates() held lookup rounds (commit())
   int passed_ = 0;               // lookup rounds passed over since the last one taken or the reply's start
@@ -308,7 +306,8 @@ class RoundChooser {
   // cannot see it (RTX PRO 6000, the 27B's 7 -> 15 drafts cost 15.2 -> 19.1 ms).  An adaptive round counts by the
   // drafts it verified (its checkpoint), so one that verified its drafter's run width or more and kept all but one
   // starts a run too; a run the drafter has no wider round for holds its width, and a width past the adaptive round's
-  // reach stays a fixed round while its runs last.
+  // reach stays a fixed round while its runs last, as does a chain the controller already prefers wider than the run's
+  // round (its own estimate, which an adaptive round reaching no further than the run went would replace).
   // Only while it pays: every wider round of a drafter (past its run width) is held against the run-width round it
   // replaced, as if that round had kept the same first drafts (its tokens min(accepted, run width) + 1, at its cost),
   // over the last ten or so such rounds of the reply; wider rounds that give fewer tokens a millisecond stop it (prose

@@ -129,7 +129,7 @@ extern "C" {
  * flyx_seq_layout::paged_kv (appended; FLYX_PAGED_KV_LIVE 0 keeps the ABI 112 behavior), FLYX_ERR_BUSY (seq_new_in of
  * FLYX_PAGED_KV_OWNER while the slots are held), flyx_seq_size::{kv_cap, rows_cap, wide_rows, paged, n_kv_home}
  * (appended: the dry build's capacity, whether it bound the slots' objects, the target's K/V caches), the
- * optional flyx_backend_api::seq_kv_geometry (seq_size's dry build plus each target cache's FLYX_KV_HOME_*), and
+ * optional flyx_backend_api::seq_kv_geometry (seq_size plus each target cache's FLYX_KV_HOME_* in its dry build), and
  * the optional flyx_backend_api::prefill_workspace_minimum (appended at the table's tail before publication: a
  * pure-host floor a prefill step's declared workspace stands at when the backend's own ops carve more than the
  * model's generic sizing of them; 0 bytes: the manifest stands as written), and the optional
@@ -1578,7 +1578,7 @@ typedef struct {
   int32_t lock_auto_from, auto_from;
   int32_t ple_placement;
   /* ple_host_room: the host memory the load may take, available memory less the core's reserves (0: unknown); a PLE
-   * table's placement reads it, and the CUDA backend's expert_path=auto keeps its CPU path inside it. */
+   * table's placement reads it. */
   uint64_t ple_hot_bytes, ple_host_room;
   /* ABI 69: what this process's core ledger gives the backend's CPU pools (core/resources/core_ledger.h).  cpu_cap
    * points at the threads they may keep busy now, their submitting thread included: the ledger lowers it while other
@@ -2369,11 +2369,14 @@ typedef struct flyx_backend_api {
    * binding: nothing is executable yet). A layer it does not know, or one with neither routed experts nor an eligible
    * dense MLP, gets 0. Returns 0 on success, negative on error. */
   int (*cold_layer_caps)(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
-  /* ABI 113: optional, read-only (seq_size's dry build: no sequence, claim, mapping or device work).  *out as seq_size
-   * fills it for `layout` (paged_kv included), and for each of the target's K/V caches i < min(n, out->n_kv_home), in
-   * the ABI 90 per-cache order, homes[i] = its FLYX_KV_HOME_*.  n = 0 (homes may be NULL): the count alone.  Copied
-   * into the caller's array: nothing returned points into the backend.  Refused (-1): a NULL m, layout or out, n < 0,
-   * or homes NULL with n > 0; else seq_size's errors. */
+  /* ABI 113: optional.  seq_size for `layout` with the homes its dry build gives the target's K/V caches: *out as
+   * seq_size fills it (paged_kv included), and for each of the target's K/V caches i < min(n, out->n_kv_home), in the
+   * ABI 90 per-cache order, homes[i] = its FLYX_KV_HOME_*.  n = 0 (homes may be NULL): the count alone.  Copied into
+   * the caller's array: nothing returned points into the backend.  The dry build makes no sequence, claim or mapping
+   * and does no device work.  *out's device bytes hold the round graphs' room as seq_size's do: where a round plan's
+   * graph is to be sized, CUDA makes seq_size's counting sequence (seq_new_capture) for the call, in device and
+   * page-locked host memory, and captures a round of each such plan on it, none run.  Refused (-1): a NULL m, layout
+   * or out, n < 0, or homes NULL with n > 0; else seq_size's errors. */
   int (*seq_kv_geometry)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes,
                          int32_t n);
   /* ABI 113 (appended at the tail before publication): optional, pure host only (no device work, allocation,

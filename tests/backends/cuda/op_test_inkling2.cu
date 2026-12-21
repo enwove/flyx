@@ -4324,7 +4324,7 @@ void test_inkling2_moe() {
     const uint8_t** base_table = dev<const uint8_t*>(1);
     const uint8_t* h_base = input;
     CK(cudaMemcpy(base_table, &h_base, sizeof(h_base), cudaMemcpyHostToDevice));
-    for (int count : {1, 4}) {  // one plane; four (the first three a launch, the fourth one of its own)
+    for (int count : {1, 4}) {  // one plane; four in one launch (the first of three blocks, the others of one each)
       GroupedGatherPlanes planes;
       planes.group_experts = split;
       uint8_t* targets[4];
@@ -5072,7 +5072,7 @@ void test_inkling2_moe() {
       }
       // The 37 rows over and over in one pass of 300 (some 75 rows an expert: several 16-row slices and tasks), and
       // in passes of 260 and 257 rows the scratch splits as a sequence's does where a MoE block has an NVFP4 expert
-      // (MoeScratch::chunk_rows: min(R, 256) there, the pass's rows in any other model; moe_chunk_rows, state.cpp),
+      // (MoeScratch::chunk_rows: min(R, 256) there, the pass's rows in any other model; moe_stage_chunk_rows),
       // into 256 rows and a last chunk of 4 or 1: each row has its bits of the 37-row pass.
       // NVFP4 experts also on rows staged in bf16 (the 64-row tasks, k_moe_nvfp4_mma_wide, where they hold some 75
       // rows an expert: several row tiles a task), then again on 16-row tasks (option moe_nvfp4_tile=16): each row's

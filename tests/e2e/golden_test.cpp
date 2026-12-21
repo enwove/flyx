@@ -55,6 +55,29 @@ std::string block_label() { return g_block == "dspine" ? "DSpine" : g_block == "
 // EAGLE-4's trunk: the chain a tree of its drafts starts with (Model::block_drafts, kEagleTrunk)
 constexpr int kEagleTrunkDrafts = 7;
 
+// A directory of this process's own under the temp directory, emptied when made and removed with what it holds when
+// it goes. The program's ctest registrations (27) and other worktrees' suites run at once, so a fixed name would be
+// shared by all of them, each one's removal racing the others' writes. Declare it before anything that writes into
+// it (a SnapshotStore's disk tier), so it goes after them.
+class ScratchDir {
+ public:
+  explicit ScratchDir(const std::string& name)
+      : path_(std::filesystem::temp_directory_path() / (name + "-" + std::to_string(os::process_id()))) {
+    std::error_code ignored;
+    std::filesystem::remove_all(path_, ignored);  // left by an earlier process of this id that was killed
+  }
+  ~ScratchDir() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path_, ignored);
+  }
+  ScratchDir(const ScratchDir&) = delete;
+  ScratchDir& operator=(const ScratchDir&) = delete;
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
+
 // Session::init, checked.  A session the engine refuses (no room left for it, as on a GPU other programs hold, or
 // seq_new failed) has no sequence: a FAIL naming this file's line and why, and false.  generate refuses such a
 // session, so a caller that goes on fails cleanly as well.
@@ -249,10 +272,10 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
   // The disk tier: a store with memory for one snapshot sends the older of two to disk; a session
   // continuing it reads it back (sending the other there) and gets the tokens of one that prefilled it all.
   {
+    const ScratchDir dir("flyx-golden-disk");
     SnapshotStore small(SnapshotStore::kPieceBytes);
-    const auto dir = std::filesystem::temp_directory_path() / "flyx-golden-disk";
     std::string why;
-    check(small.set_disk(os::from_path(dir), uint64_t(1) << 30, &why), what + ": a disk tier (" + why + ")");
+    check(small.set_disk(os::from_path(dir.path()), uint64_t(1) << 30, &why), what + ": a disk tier (" + why + ")");
     auto other = prompt;
     other[0] = (other[0] + 5) % 300;
     Session sa(e), sb(e), back(e);
@@ -277,10 +300,11 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
   // ABI 31), and loaded from there the same way, the file kept.  No memory at all, and pieces of 4096 bytes: the
   // snapshot takes many calls each way.
   {
+    const ScratchDir dir("flyx-golden-direct");
     SnapshotStore none(0, 4096);
-    const auto dir = std::filesystem::temp_directory_path() / "flyx-golden-direct";
     std::string why;
-    check(none.set_disk(os::from_path(dir), uint64_t(1) << 30, &why), what + ": a disk tier alone (" + why + ")");
+    check(none.set_disk(os::from_path(dir.path()), uint64_t(1) << 30, &why),
+          what + ": a disk tier alone (" + why + ")");
     Session sa(e), back(e);
     init_checked(sa);
     init_checked(back);
@@ -3050,14 +3074,11 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
                 std::to_string(from_ram.usage.reused_tokens) + "/" + std::to_string(n) + ", " +
                 first_difference(from_ram.tokens, want_b.tokens) + ")");
 
-      const auto disk_dir =
-          std::filesystem::temp_directory_path() / ("flyx-replay-disk-" + std::to_string(os::process_id()));
-      std::error_code ec;
-      std::filesystem::remove_all(disk_dir, ec);
       {
+        const ScratchDir disk_dir("flyx-replay-disk");
         SnapshotStore disk_store(0, 65536);
         std::string derr;
-        check(disk_store.set_disk(os::from_path(disk_dir), uint64_t(128) << 20, &derr),
+        check(disk_store.set_disk(os::from_path(disk_dir.path()), uint64_t(128) << 20, &derr),
               "prompt-end replay: set_disk: " + derr);
         const int saved_disk = s.save_to(disk_store, &why);
         disk_store.settle();
@@ -3072,7 +3093,6 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
                   std::to_string(from_disk.usage.reused_tokens) + "/" + std::to_string(n) + ", " +
                   first_difference(from_disk.tokens, want_a.tokens) + ")");
       }
-      std::filesystem::remove_all(disk_dir, ec);
     }
 
     // Edited prompt fallbacks past rollback window: extended reuses full prompt-end checkpoint `n`, while

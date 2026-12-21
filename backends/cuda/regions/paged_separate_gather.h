@@ -50,9 +50,9 @@ struct PagedSeparateLayer {
 
 // A round's buffers.  x [rows, H] (the normed rows), ids [rows, K] (the router's experts), weights [rows, K];
 // gu [rows K, 2I] and act [rows K, I] as moe_layer's moe_gu and moe_act; out [rows, H] (accumulate: moe_sum_adds).
-// gather_ids, gather_slot [rows K] and gathered (gather_bytes of rows K pairs): the gather's; unused by the direct
-// round.  side, copied: the side stream the copies run on and the event the gate's and up's copies signal (side.join
-// the down's).
+// gather_ids, gather_slot [rows K] and gathered (at least paged_separate_gather_bytes of the round's copy slots): the
+// gather's; unused by the direct round.  side, copied: the side stream the copies run on and the event the gate's and
+// up's copies signal (side.join the down's).
 struct PagedSeparateRound {
   const float* x = nullptr;
   const int* ids = nullptr;

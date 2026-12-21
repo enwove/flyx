@@ -668,6 +668,81 @@ check(all(bn % (16 * cw) == 0 and bn // cw in (16, 32, 64) and bn <= 256 for bn,
       "a TMA instance's consumer warp takes 1, 2 or 4 tiles of 16 weight rows, a block 256 at most",
       sorted(compiled_tma))
 
+# The split schedule on every multi-tile instance (2 or 4 MMA tiles a consumer warp: (128, 4, 3), (256, 8, 2),
+# (256, 4, 2)) at each 128-value partition, appended after the weights-as-A configurations so every other keeps its
+# index; each split configuration the same keys as a whole-tile one but split; 63 at most (the 64-bit masks).
+MULTI_TILE = [(128, 4, 3), (256, 8, 2), (256, 4, 2)]
+split_multi = sorted((c[5], c[6], c[7], c[1]) for c in FP4 if c[8] and c[5] // c[6] > 16)
+check(split_multi == sorted((bn, cw, st, ch) for bn, cw, st in MULTI_TILE for ch in (4, 8, 16)),
+      "candidates.toml splits each multi-tile instance at chunks 4, 8 and 16", split_multi)
+check(len(FP4) == 48 and len(FP4) <= gen.REACH_BITS["fp4"] - 1 and
+      all(c[8] and c[5] // c[6] > 16 for c in FP4[39:]) and not any(c[8] for c in FP4[26:39]),
+      "48 NVFP4 configurations, the 9 multi-tile split ones last (indices 39..47), within the 64-bit mask", len(FP4))
+check(all(c[:8] + (0,) + c[9:] in FP4 for c in FP4 if c[8]),
+      "every split configuration has the whole-tile one of the same keys",
+      [c for c in FP4 if c[8] and c[:8] + (0,) + c[9:] not in FP4])
+empty_t, err = generate({})
+check(empty_t is not None, "no tables generate", err)
+if empty_t:
+    split_bits = sum(1 << i for i, c in enumerate(FP4) if c[8])
+    empty_reach = fp4_reach(empty_t)
+    check(len(empty_reach) == len(gen.ARCH_BUCKETS) and all(lo and hi for lo, hi in empty_reach) and
+          not any((lo | hi) & split_bits for lo, hi in empty_reach),
+          "the defaults name no split configuration and no architecture reaches one",
+          [(hex(lo), hex(hi)) for lo, hi in empty_reach])
+
+# The split schedule's partial sums an NVFP4 round set holds by GPU (kNvfp4SplitFloats, ScratchRoom::fp4_parts): the
+# most a shape rule the table runs keeps (nvfp4_split_floats: chunks x tiles x bn x 8 for 1..8 rows, 16 past them;
+# kernels.cuh's gemm_fp4_tma_split_floats), its own shapes' and, where it lists a shape not itself, the nearest
+# inherited table's (shape_rule's walk); none for a shape whose K the TMA kernel does not take (K % 256), and none
+# where no rule names one.
+with open(os.path.join(ROOT, "backends/cuda/kernels/kernels.cuh"), encoding="utf-8") as f:
+    kernels_cuh = f.read()
+m = re.search(r"constexpr size_t kRoundCounts = (\d+);", kernels_cuh)
+check(m is not None and int(m.group(1)) == gen.ROUND_COUNTS, "ROUND_COUNTS is kernels.cuh's kRoundCounts",
+      m and m.group(1))
+check(re.search(r"tiles \* size_t\(c\.cw\) <= kRoundCounts \? size_t\(c\.chunks\) \* tiles \* size_t\(c\.bn\) \* "
+                r"\(rows > 8 \? 16 : 8\) : 0;", kernels_cuh) is not None,
+      "gemm_fp4_tma_split_floats is nvfp4_split_floats' rule (chunks x tiles x bn x 8 or 16, within the counters)")
+
+
+def split_floats(t):  # kNvfp4SplitFloats: a table's floats each
+    m = re.search(r"inline constexpr unsigned long long kNvfp4SplitFloats\[\] = \{([^}]*)\};", t)
+    return [int(v.strip().rstrip("ul")) for v in m.group(1).split(",")] if m and m.group(1).strip() else []
+
+
+DOWN_SPLIT = ('[[gemm]]\nformat = "nvfp4"\nn = 6656\nk = 19968\nrules = [\n'
+              '  { rows = [1, 8], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 4, stages = 3, '
+              'split = 1 },\n'
+              '  { rows = [9, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 256, cw = 8, stages = 2, '
+              'split = 1 },\n]\n')
+DOWN_WHOLE = ('[[gemm]]\nformat = "nvfp4"\nn = 6656\nk = 19968\nrules = [\n'
+              '  { rows = [1, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 64, cw = 4, stages = 4 },'
+              '\n]\n')
+QKV_SPLIT = ('[[gemm]]\nformat = "nvfp4"\nn = 8704\nk = 6656\nrules = [\n'
+             '  { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, '
+             'split = 1 },\n]\n')
+NO_TMA_K = ('[[gemm]]\nformat = "nvfp4"\nn = 4096\nk = 4224\nrules = [\n'
+            '  { rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, '
+            'split = 1 },\n]\n')
+down_floats = max(16 * 52 * 128 * 8, 16 * 26 * 256 * 16)  # 1..8 rows on tiles of 128, 9..16 on tiles of 256
+qkv_floats = 4 * 136 * 64 * 16
+check([gen.nvfp4_split_floats(6656, 8, FP4[i]) for i in range(len(FP4)) if FP4[i] == (128, 16, 1, 16, 2, 128, 4, 3, 1, 0)]
+      == [16 * 52 * 128 * 8] and gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 256, 8, 2, 1, 0)) == 1703936 and
+      gen.nvfp4_split_floats(6656, 16, (128, 16, 1, 16, 2, 256, 8, 2, 0, 0)) == 0 and
+      gen.nvfp4_split_floats(202048, 16, (128, 4, 1, 4, 4, 64, 4, 4, 1, 0)) == 0,
+      "nvfp4_split_floats: chunks x tiles x bn x 8 or 16; none whole or past the counters")
+split_t, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\n' + DOWN_SPLIT + QKV_SPLIT,
+                         "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\n' + DOWN_WHOLE,
+                         "d": 'sku = "d"\n', "e": 'sku = "e"\n' + NO_TMA_K})
+check(split_t is not None, "tables naming split configurations generate", err)
+if split_t:
+    got = split_floats(split_t)
+    check(len(got) == 5 and got == [down_floats, down_floats, qkv_floats, 0, 0],
+          "kNvfp4SplitFloats: the table's most, inherited, its own shape whole over the inherited split one (the "
+          "other shape's still), none, none for a K the TMA kernel does not take", got)
+    check(split_floats(empty_t or "") == [0], "no tables: one entry, none", split_floats(empty_t or ""))
+
 # bf16_mt only compiles three-part configurations (16 chunks).
 with open(CANDIDATES, encoding="utf-8") as f:
     one_part = f.read().replace("[[nvfp4_skinny]]", "[[bf16_mt]]\nnt = 1\nchunks = 8\nunroll = 4\nparts = 1\n\n"
@@ -1177,6 +1252,14 @@ refusals = {
         "[rules]\nblocks_round = [{ rows = [2, 2], columns = 1, ahead = 0, staged = 1 }]\n", "is not compiled"),
     "half of a family": ("[rules]\nnvfp4_k128 = { span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 }\n",
                          "take nvfp4_k128, nvfp4_k64"),
+    "an NVFP4 family rule naming a split configuration": (
+        "[rules]\nnvfp4_k128 = { span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, "
+        "split = 1 }\nnvfp4_k64 = { span = 64, chunks = 4, nt = 1, warps = 4, unroll = 4 }\n",
+        "names no split configuration"),
+    "a split rule past the scratch's counters": (
+        '[[gemm]]\nformat = "nvfp4"\nn = 202048\nk = 6656\nrules = [\n  { rows = [1, 16], span = 128, chunks = 4, nt = 1, '
+        "warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, split = 1 },\n]\n",
+        "a split configuration takes at most 4608"),
     "a family that does not exist": ("[rules]\nblocks_rounds = []\n", "unknown rules"),
     "a configuration that is not compiled": ("[rules]\nblocks = [{ rows = [1, 16], nt = 3, nw = 1, kw = 1 }]\n",
                                              "compiled configuration"),
@@ -1243,6 +1326,9 @@ with tempfile.TemporaryDirectory() as d:
         text, err = None, str(e)
 check(text is not None, f"the {len(committed)} committed tables generate", err)
 if text is not None:
+    floats = split_floats(text)
+    check(len(floats) == len(committed) and not any(floats),
+          "no committed table names a split NVFP4 configuration: every round set holds no partial sums", floats)
     skus = [re.match(r'\{"([^"]+)", kDevices(\d+), (\d+),', e) for e in entries(text, "kSkus")]
     sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [

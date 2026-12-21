@@ -772,7 +772,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
                                                    in->n_prev_tokens, boundaries.empty() ? nullptr : boundaries.data(),
                                                    boundaries.empty() ? 0 : int(boundaries.size()) - 1);
     if (!lock.owns_lock()) lock.lock();
-    if (device_lost()) return fail_device_lost();  // A slab resize may have failed while we waited.
+    if (device_lost()) return fail_device_lost();  // the context failed while this pass waited for prefill_mu
     const int sub_rows = layer_major_rows_of(p);
     if ((!p->owned_prefill_alloc && n > s->pass_cap) ||
         (p->owned_prefill_alloc && (sub_rows ? std::min(n, sub_rows) : n) > s->max_pass_rows))
@@ -2273,6 +2273,9 @@ void prewarm_round_graphs(flyx_seq* s) {
       RoundPass r = round_pass(p, s, &greedy);
       if (s->graph.count(r.key)) continue;
       const uint64_t ggen = paged::has_paged_weights(m) ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
+      // Ahead of the capture, as ggen: no residency_mu is held here, so a decode publish may change a gather flag
+      // beside it, and this capture's count is then behind the model's (plan_counted).
+      const uint64_t flips = m->gather_flips.load(std::memory_order_acquire);
       uint64_t direct_expert_epoch = 0;
       r.ps.direct_expert_epoch = &direct_expert_epoch;
       Captured c;
@@ -2292,7 +2295,7 @@ void prewarm_round_graphs(flyx_seq* s) {
         if (captured) size = graph_size(c.graph, m->graph_prices);
       }
       if (!captured) continue;
-      plan_counted(m, p, size.bytes);
+      plan_counted(m, p, size.bytes, flips);
       if (!make_graph_room(s, size.bytes)) continue;
       cudaGraphExec_t exec = nullptr;
       if (!instantiate(c, &exec)) continue;
@@ -2469,6 +2472,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     if (it == s->graph.end() && !page_exact && s->graphs && s->m->allows_graphs() && s->seq_no >= s->graph_retry) {
       cudaGraphExec_t exec = nullptr;
       const auto capture_started = std::chrono::steady_clock::now();
+      const uint64_t flips = s->m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
       r.ps.direct_expert_epoch = &direct_expert_epoch;
       bool failed = false;
       Captured c;
@@ -2490,7 +2494,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       if (!captured) {
         failed = true;
       } else {
-        plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes);  // the plan's first graph: its count
+        plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips);
         if (!make_graph_room(s, size.bytes)) {
           s->graph_retry = s->seq_no + kGraphRecent;
           if (s->m->verbose && !s->graph_short)

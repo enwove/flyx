@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Pure-CPU unit tests for bench/microbench/scratch_cover.h: the shape cuda_bench's shared launch scratch grows to when
 // a benchmark asks for rows or a K it does not hold (fp4cfgs at the DFlash2 fc's K = 33280 and wider, glu, tcg, mt,
-// w4a4), and that it keeps every shape it served before.
+// w4a4) or the partial sums of NVFP4 split configurations (fp4cfgs), and that it keeps every shape it served before.
 #include <initializer_list>
 
 #include "bench/microbench/scratch_cover.h"
@@ -15,7 +15,7 @@ using flyx::bench::scratch_holds;
 using flyx::bench::ScratchShape;
 using flyx::test::check;
 
-bool same(ScratchShape a, ScratchShape b) { return a.rows == b.rows && a.k == b.k; }
+bool same(ScratchShape a, ScratchShape b) { return a.rows == b.rows && a.k == b.k && a.fp4_parts == b.fp4_parts; }
 
 void test_default_holds_fixed_tables() {
   // The fixed-shape benchmarks' widest K (tcg's Gemma 4 31B down projection) and their 2048 prefill rows.
@@ -71,6 +71,22 @@ void test_successive_grows_are_monotonic() {
   check(same(held, {8192, 65536}), "after the asks: the most rows and the widest K of them all");
 }
 
+void test_grows_to_split_parts() {
+  // fp4cfgs on Muse Glimmer's down projection (6656 x 19968): 16 chunks of 104 tiles of 64 at 16 rows
+  // (gemm_fp4_tma_split_floats), then a narrower ask; the default holds none.
+  const std::size_t down = std::size_t(16) * 104 * 64 * 16;
+  check(!scratch_holds(kBenchScratchDefault, {16, 19968, down}), "the default holds no split partial sums");
+  ScratchShape cover;
+  check(scratch_cover(kBenchScratchDefault, {16, 19968, down}, &cover) &&
+            same(cover, {kBenchScratchDefault.rows, kBenchScratchDefault.k, down}),
+        "the cover takes the asked partial sums and keeps the default's rows and K");
+  ScratchShape again;
+  check(scratch_cover(cover, {16, 33280, down / 4}, &again) && same(again, {cover.rows, 33280, down}),
+        "a smaller ask keeps the partial sums held, a wider K grows");
+  check(scratch_holds(again, {16, 4096, down}) && !scratch_holds(again, {16, 4096, down + 1}),
+        "held up to the floats laid out, not one past");
+}
+
 void test_refuses_no_shape() {
   const ScratchShape untouched{7, 9};
   for (const ScratchShape& ask : {ScratchShape{0, 4096}, ScratchShape{16, 0}, ScratchShape{-1, 4096},
@@ -90,6 +106,7 @@ int main() {
   test_held_ask_keeps_shape();
   test_first_reserve();
   test_successive_grows_are_monotonic();
+  test_grows_to_split_parts();
   test_refuses_no_shape();
   return flyx::test::finish("scratch_cover_test");
 }

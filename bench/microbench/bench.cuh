@@ -101,7 +101,7 @@ inline Launch BL(cudaStream_t st) { return Launch{st, &g_bench_scratch, &g_bench
 // served (scratch_cover).  A benchmark whose shapes or rows come from its command line calls it before it launches or
 // captures anything on the scratch, which may move.  false, with what the scratch needs, where the device has not the
 // memory (the scratch kept as it was) or the ask is no shape.
-bool bench_scratch_reserve(int rows, int K);
+bool bench_scratch_reserve(int rows, int K, size_t fp4_parts = 0);
 
 // The most rows of a wide round the benchmarks take (one sequence's given drafts; the engine's most:
 // FLYX_MAX_WIDE_ROWS).

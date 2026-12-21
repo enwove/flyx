@@ -24,8 +24,8 @@ namespace flyx {
 // round is priced at, so a stall now and then (another program, a busy host) moves it little while a real change
 // still moves it all the way in a few rounds.  A wider round of a drafter's chain is priced at no less than the next
 // narrower one (reset's `narrower`; an adaptive round that stops early teaches the narrower one only), and a tree at no
-// less than its drafter's widest chain no wider than it: as many rows or more, and its tree drafted beside them (the
-// load priced the two alike; the chain's rounds, read far more often, say first how the context grows its cost).
+// less than its drafter's widest chain no wider than its trunk: more rows, and its tree drafted beside them (the
+// chain's rounds, read far more often, say first how the context grows its cost).
 // Where the narrower round's price fell below its load's line (the start overestimated this machine: a prior seeded
 // from equations, a load timed beside another program), a wider round's own line starts from its load's line scaled
 // by the same factor, and so does the load's difference between the two: an overestimated start otherwise kept every
@@ -48,7 +48,7 @@ class RoundCosts final : public RoundCostModel {
 
   // The load's timings: base_ms[i] at a context of `at` tokens, per_token[i] ms more for each token past it (null:
   // none); narrower[i] the round of the same drafter's chain one width narrower, for a tree the drafter's widest chain
-  // no wider than it (-1, or null: none).  What was learned is forgotten.
+  // no wider than its trunk (-1, or null: none).  What was learned is forgotten.
   void reset(const std::vector<double>& base_ms, const std::vector<double>* per_token, int at,
              const std::vector<int>* narrower = nullptr);
   size_t size() const;
