@@ -500,7 +500,7 @@ int moe_task_room(int tuning, int pairs, int n_experts, int rows) {
 // the RTX PRO 6000 within the spread from 15 to 22 rows, and gpt-oss-120b's prompts of 17 to 20 rows an expert (544 to
 // 640 tokens) 51.9-56.2 ms with 16 against 47.5-49.7 with 64 (16 rows: 48.8 against 45.4).  64 / 128-row tasks at 72
 // rows (576 tokens): RTX PRO 6000 18.8 / 18.9, RTX 5090s 18.1 / 17.9 and 17.6 / 17.6.  The sets' prompts (GSM8K's
-// prompts end to end cut at 560 tokens, 6 copies: 70 rows; docs/benchmarks.md section 3's six sets' 26 of 160 to 199
+// prompts end to end cut at 560 tokens, 6 copies: 70 rows; docs/benchmarks_backup.md section 3's six sets' 26 of 160 to 199
 // tokens: 20 to 25 rows), ms in all: 560 tokens 113.0 with 64 against 113.1 with 128 on the RTX PRO 6000, 106.1 / 105.7
 // and 104.5 / 104.3 on the RTX 5090s; the 26 prompts 324.9 with 64 against 333.8 with 16, 299.1 / 316.7 and 296.7 /
 // 312.5.  Either kernel gives every shape the same bits.
