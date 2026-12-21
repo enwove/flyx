@@ -178,8 +178,10 @@ bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_bloc
     if (d.blocks[i].kind != FLYX_BLOCK_MOE || draft_moe[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;
     // The q8exact bundle (the q8 rounds and the exact SiTU) is SwiGLU's and SiTU's with no expert
-    // bias: the CPU path computes no other activation nor biases, and the exact SiTU has no form of another.
-    if ((f.act != FLYX_MOE_SWIGLU && f.act != FLYX_MOE_SITU) || f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0)
+    // bias: the CPU path computes no other activation nor biases, and the exact SiTU has no form of another.  Gateless
+    // experts (relu^2) take its q8 rounds too, every expert on the GPU (hybrid_kernel): their GEMMs run apart.
+    if ((f.act != FLYX_MOE_SWIGLU && f.act != FLYX_MOE_SITU && f.act != FLYX_MOE_RELU2) || f.gate_b >= 0 ||
+        f.up_b >= 0 || f.down_b >= 0)
       return false;
     for (int w : {f.gate_up < 0 ? f.gate : f.gate_up, f.gate_up < 0 ? f.up : -1, f.down}) {
       if (w < 0) continue;

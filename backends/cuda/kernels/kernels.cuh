@@ -255,6 +255,8 @@ struct KernelOptions {
                               // bits; 2 (the default), NVFP4 inputs (kMoeA4Terms FP4 terms) on the block-scaled FP4
                               // tensor cores where they run (moe_w4a4_supported: sm_120a), another arithmetic contract
                               // (numerics.md), else as 1
+  bool moe_a4_half = false;   // ... 2 also where an expert's K ends inside a 128-value stage (K % 128 == 64), else bf16
+                              // inputs there: on at load for gateless experts alone (resolve_nvfp4_decode)
   int moe_nvfp4_tile = 64;    // ... moe_nvfp4 1 (and 2 where its FP4 inputs do not run) on bf16 rows: tasks of this
                               // many rows an expert, 64 (k_moe_nvfp4_mma_wide) or 16 (k_moe_nvfp4_mma).  Same bits
   int warm = kWarmAll;        // rounds: L2 warming on the expert stream, a mask: the next MoE's router (1), loop
@@ -3163,7 +3165,8 @@ void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, con
 // The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
 // the experts' NVFP4 planes, over sc's tasks of up to tile_rows (64 or 128) pairs: paired (stacked gate|up, I_or_H = I):
 // mact's activation (fuse; kernels.cuh MoeAct, its biases by the tasks' experts) or both raw columns of each output; else
-// the raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0.
+// the raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0, or
+// K % 64 == 0 where it is not paired.
 // out16 (is_down): the pairs in binary16 at out (MoeScratch::down16), each rounded once from its float32 value.
 struct MoeAct;
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,

@@ -5004,6 +5004,18 @@ void nvfp4_experts_and_rates_keys() {
     resolve_nvfp4_decode(mtp_desc, &mtp_bo);
     require(nvfp4_rounds_of(mtp_bo.kernels) == kNvfp4RoundsQ8 && mtp_bo.kernels.moe_situ == kSituExact,
             "NVFP4 target + Q4_K MTP resolves target q8exact bundle identically to plain");
+    flyx_block gateless = desc.blocks[0];
+    gateless.moe.act = FLYX_MOE_RELU2;
+    flyx_model_desc gateless_desc = desc;
+    gateless_desc.blocks = &gateless;
+    BackendOptions gateless_bo = resolved("", {});
+    resolve_nvfp4_decode(gateless_desc, &gateless_bo);
+    require(nvfp4_expert_file(gateless_desc) && nvfp4_rounds_of(gateless_bo.kernels) == kNvfp4RoundsQ8,
+            "NVFP4 experts with no gate (relu^2) take the 8-bit rounds");
+    require(gateless_bo.kernels.moe_a4_half && !mtp_bo.kernels.moe_a4_half,
+            "FP4 inputs of half a stage: gateless experts' alone");
+    gateless.moe.act = FLYX_MOE_GELU_TANH;
+    require(!nvfp4_expert_file(gateless_desc), "NVFP4 experts of another activation keep the tensor-core rounds");
   }
   // pack_expert_nvfp4's AVX2/SWAR path matches the scalar definition bit for bit, 0x7F -> 0 and 0xFF throwing.
   {

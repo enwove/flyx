@@ -41,8 +41,9 @@ std::string cold_refusal(const flyx_moe_block& f);
 
 // Whether the model's routed experts are an NVFP4 expert file's: every MoE block's gate|up (or gate and up) and down
 // GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after), its activation
-// SwiGLU or SiTU with no expert bias (not gpt-oss's).  Not a file of other GGML blocks beside them (UD-Q2_K_XL, whose
-// downs are NVFP4 in 11 layers), nor one of Q8_0 experts alone, nor flyx's own NVFP4 planes (FLYX_DT_NVFP4).
+// SwiGLU, SiTU or a gateless expert's relu^2, with no expert bias (not gpt-oss's).  Not a file of other GGML blocks
+// beside them (UD-Q2_K_XL, whose downs are NVFP4 in 11 layers), nor one of Q8_0 experts alone, nor flyx's own NVFP4
+// planes (FLYX_DT_NVFP4).
 // With the packed-blocks option supplied, also require Q8_0 experts to remain packed and take Q8 inputs.
 bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_blocks = std::nullopt);
 // Whether the model is a dense Q4_K SwiGLU model (no target MoE blocks; at least one target FLYX_BLOCK_MLP whose

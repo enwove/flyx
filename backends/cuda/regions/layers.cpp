@@ -4937,8 +4937,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                         R, nhc->streams, H, L);
       }
       const bool want_act16 =
-          !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && s->m->opt.moe_act16 && f.gate_up.N == 2 * I &&
-          gt_gu.group_base && gt_dn.group_base &&
+          !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && s->m->opt.moe_act16 &&
+          f.gate_up.N == (gateless ? I : 2 * I) && gt_gu.group_base && gt_dn.group_base &&
           moe_nvfp4_act16_takes(L, std::min(R, slice_cap), f.gate_up.n_experts, K, H, I, msc,
                                 s->m->opt.moe_a4_gu_terms, s->m->opt.moe_a4_dn_terms);
       const bool use_act16 = fused && want_act16;
@@ -4957,7 +4957,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                                        nullptr, 0, s->m->opt.moe_a4_gu_terms)
                 : moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fuse_act,
                                                  gu_out, gu_ld, msc, L, nullptr, nullptr, 0, gu_terms);
-        if (!fuse_act) {
+        if (!fuse_act && !use_act16) {
           moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
                        moe_situ_exact(L, R, f.gate_up));
           if (want_act16) round_rows_bf16(rv.b.moe_act, I, I, rc * K, st);

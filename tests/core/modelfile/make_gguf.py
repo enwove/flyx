@@ -788,6 +788,7 @@ def main(out):
     tiny_gemma4.write(out, stem="gemma4_e", e=True)
     tiny_nemotron_h.write(out)
     tiny_nemotron_h.write(out, quant=False, stem="nemotron_h_f32")
+    tiny_nemotron_h.write(out, stem="nemotron_h_nvfp4", nvfp4=nvfp4_blocks)
     gemma4_tokenizer.write(out)
     tiny_muse_glimmer.write(out)
     m = tiny_muse_glimmer
