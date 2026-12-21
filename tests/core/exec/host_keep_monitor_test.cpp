@@ -46,12 +46,15 @@ void check_measured_once() {
   Lease a = m.lease("a", s.size.host);
   const auto before = m.monitor.begin(s);
   check(before.has_value(), "the first session with host K/V is measured");
+  check(!m.monitor.pending(), "nothing pending before its caches are made");
   m.grow(s.size.host + 300 * kMiB);
-  m.monitor.allocated(s, *before);
+  m.monitor.allocated(s, *before, 0);
   check(m.monitor.profile().measured_extra == 300 * kMiB, "what its caches took past the plan");
+  check(m.monitor.pending(), "pending till its first request ends");
   m.grow(200 * kMiB);
   m.monitor.first_request_done(0);
   check(m.monitor.profile().measured_extra == 500 * kMiB, "... and its first request");
+  check(!m.monitor.pending(), "... and no longer after");
   m.grow(4 * kGiB);
   m.monitor.first_request_done(0);
   check(m.monitor.profile().measured_extra == 500 * kMiB, "a later request never raises it");
@@ -74,11 +77,25 @@ void check_not_measured() {
   const auto before = m.monitor.begin(s);
   check(before.has_value(), "alone: measured");
   m.grow(s.size.host);
-  m.monitor.allocated(s, *before);
+  m.monitor.allocated(s, *before, 0);
   m.grow(kGiB);
   m.monitor.first_request_done(/*snapshots=*/kGiB);
   check(m.monitor.profile().measured_extra == 0, "parked conversations took host memory meanwhile: not counted");
   check(!m.monitor.begin(s), "the load's one measurement is over");
+}
+
+void check_snapshots_held_before() {
+  Machine m;
+  const plan::SessionPlan s = session(2 * kGiB, 2 * kGiB);
+  Lease a = m.lease("a", s.size.host);
+  m.grow(kGiB);  // a parked conversation's, before the session is made
+  const auto before = m.monitor.begin(s);
+  m.grow(s.size.host);
+  m.monitor.allocated(s, *before, /*snapshots=*/kGiB);
+  m.grow(100 * kMiB);
+  m.monitor.first_request_done(/*snapshots=*/kGiB);
+  check(m.monitor.profile().measured_extra == 100 * kMiB,
+        "the snapshot store held the same bytes from the session's making to its request's end: measured");
 }
 
 void check_host_positions() {
@@ -98,6 +115,7 @@ void check_host_positions() {
 int main() {
   check_measured_once();
   check_not_measured();
+  check_snapshots_held_before();
   check_host_positions();
   return flyx::test::finish("host_keep_monitor_test");
 }

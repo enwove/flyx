@@ -99,7 +99,7 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     if (refused_bill) *refused_bill = plan;
     return refused(build_refusal(rc, failure));
   }
-  if (hk_before) e_->host_keep().allocated(plan, *hk_before);
+  if (hk_before) e_->host_keep().allocated(plan, *hk_before, snapshot_store_reserved());
   plan_ = plan;
   seq_rows_ = rows;
   init_error_.clear();
@@ -276,7 +276,7 @@ struct Session::EngineAdmission final : AdmissionPorts {
         e.note_paged_owner(true);
       }
       landed();
-      if (host_keep_before) e.host_keep().allocated(bill, *host_keep_before);
+      if (host_keep_before) e.host_keep().allocated(bill, *host_keep_before, s.snapshot_store_reserved());
     }
     host_keep_before.reset();
     return rc;

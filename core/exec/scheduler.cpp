@@ -350,6 +350,12 @@ bool Scheduler::prepare_next() {
   constexpr int kPromptPositions = 256;  // a question behind a chat template's opening
   constexpr int kPromptCheckpoints = 3;  // what the template opens with, the last message's end and the prompt's
   if (!next_due_ || !engine_ || !prefix_cache_) return false;
+  // The first session with host K/V is measured where its request ends (HostKeepMonitor): nothing is made beside it
+  // till then, or the measure would take it for the request's.  One that ended short of it is measured now.
+  if (engine_->host_keep().pending()) {
+    if (!running_.empty()) return false;
+    engine_->host_keep().first_request_done(store_.reserved());
+  }
   Session* const reserved = prefix_cache_->reserved();
   if (!next_fits_) {
     const bool made = reserved != nullptr;
