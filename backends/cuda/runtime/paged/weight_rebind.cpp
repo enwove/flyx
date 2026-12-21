@@ -94,6 +94,7 @@ void bind_embed_for_reader(PagedWeightsState& wst, const PagedRuntime& rt, const
 void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_layer, cudaStream_t st) {
   if (!has_paged_weights(m) || !m->paged) return;
   const PagedRuntime& rt = *m->paged;
+  if (rt.weights_settled()) return;  // no step moves one: every pointer is at its decode slot
   const ObjectTable& tbl = rt.objects();
   PagedWeightsState& wst = *m->paged_weights;
 

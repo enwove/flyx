@@ -110,6 +110,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   if (rt.plan_phase() != 0u || active_lists.steps.empty() || rt.last_decode_resident_holds().empty()) return;
   BackgroundLane& lane = rt.transfers().background();
   lane.reset_telemetry();  // the lane is idle here (cancel_tail_decode_preload waited for it, or none ran)
+  if (rt.weights_settled()) return;  // every decode weight is in its slot, and the pass writes over none
 
   // Shared phase pool mode:
   //   1) High-zone decode weights (disjoint from the prefill arena and other active phase-0 pool residents)

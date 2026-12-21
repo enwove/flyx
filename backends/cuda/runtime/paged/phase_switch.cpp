@@ -311,12 +311,14 @@ void PhaseSwitch::reserve_and_evict() {
   for (const auto& old : rt_.fixed_resident_holds_) {
     if (!next_res_tids.contains(old.object)) retired_from_residency.push_back(old);
   }
-  for (const auto& old : rt_.pool_resident_holds_) {
-    if (next_res_tids.contains(old.object)) continue;
-    if (!is_active(old.object)) {
-      planned_pool_holds_.push_back(old);
-    } else if (tp_.high_zone_surviving.count(old.object) == 0) {
-      retired_from_residency.push_back(old);
+  if (!tp_.weights_stay) {
+    for (const auto& old : rt_.pool_resident_holds_) {
+      if (next_res_tids.contains(old.object)) continue;
+      if (!is_active(old.object)) {
+        planned_pool_holds_.push_back(old);
+      } else if (tp_.high_zone_surviving.count(old.object) == 0) {
+        retired_from_residency.push_back(old);
+      }
     }
   }
   for (const auto& [tid, slot] : tp_.prev_high_zone_single_copy) {
@@ -340,9 +342,13 @@ void PhaseSwitch::reserve_and_evict() {
     }
     return nullptr;
   };
-  // Each next pool slot by table id (has_next_pool == 0: none).
-  std::vector<PoolSlot> next_pool_by_tid(rt_.table_.size());
-  std::vector<uint8_t> has_next_pool(rt_.table_.size(), 0);
+  // Each next pool slot by table id (has_next_pool == 0, or past its end: none).
+  std::vector<PoolSlot> next_pool_by_tid;
+  std::vector<uint8_t> has_next_pool;
+  if (!tp_.pool_slots.empty()) {
+    next_pool_by_tid.resize(rt_.table_.size());
+    has_next_pool.resize(rt_.table_.size(), 0);
+  }
   for (const auto& slot : tp_.pool_slots) {
     if (size_t(slot.tid) >= next_pool_by_tid.size()) {
       next_pool_by_tid.resize(size_t(slot.tid) + 1u);
@@ -395,8 +401,8 @@ void PhaseSwitch::reserve_and_evict() {
   const bool has_pinned_promote = !wave_promote.empty();
   std::vector<PoolWaveEvict> wave_evict;
   std::vector<PoolD2dReloc> d2d_reloc;
-  // The object ranges this plan's pulls bring in, by table id (empty: not pulled), in pull order.
-  std::vector<std::vector<std::pair<size_t, size_t>>> incoming_pulls(rt_.table_.size());
+  // The object ranges this plan's pulls bring in, by table id (empty, or past the end: not pulled), in pull order.
+  std::vector<std::vector<std::pair<size_t, size_t>>> incoming_pulls;
   auto pulled_ranges = [&](int tid) -> const std::vector<std::pair<size_t, size_t>>* {
     if (tid < 0 || size_t(tid) >= incoming_pulls.size() || incoming_pulls[size_t(tid)].empty()) return nullptr;
     return &incoming_pulls[size_t(tid)];
@@ -405,7 +411,8 @@ void PhaseSwitch::reserve_and_evict() {
     auto record_pulls = [&](const std::vector<StepPiece>& ps) {
       for (const auto& p : ps) {
         if (p.bytes > 0 && p.object >= 0) {
-          if (size_t(p.object) >= incoming_pulls.size()) incoming_pulls.resize(size_t(p.object) + 1u);
+          if (size_t(p.object) >= incoming_pulls.size())
+            incoming_pulls.resize(std::max(size_t(p.object) + 1u, rt_.table_.size()));
           incoming_pulls[size_t(p.object)].push_back({p.offset, p.offset + p.bytes});
         }
       }
@@ -998,7 +1005,7 @@ void PhaseSwitch::reserve_and_evict() {
       rt_.runtime_populated_.erase(old.object);
       retired_before.push_back(old);
     }
-    rt_.table_.clear_all_resident_pool_bindings();
+    if (!tp_.weights_stay) rt_.table_.clear_all_resident_pool_bindings();
     if (!tp_.next_shared_pool_enabled && plan_.phase == 1u && tp_.arena_end == 0 &&
         tp_.prev_arena_mapped > 0) {
       rt_.table_.unmap_stream_arena_tail(0, &rt_.load_vmm_stats_);
@@ -1551,7 +1558,7 @@ void PhaseSwitch::reserve_and_evict() {
     rt_.drain_transition_copies();
     // An eviction whose D2H verifiably completed has its latest copy on the host: publish it (defer_swap_work).
     if (swaps_begun) lanes.recover();
-    rt_.table_.clear_all_resident_pool_bindings();
+    if (!tp_.weights_stay) rt_.table_.clear_all_resident_pool_bindings();
     for (auto it = rollback_acquired.rbegin(); it != rollback_acquired.rend(); ++it) {
       try {
         rt_.table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
@@ -1658,7 +1665,8 @@ void PhaseSwitch::commit_bindings() {
     rt_.host_read_tids_ = std::move(tp_.host_read_tids);
     rt_.decode_streamed_tids_ = std::move(tp_.decode_streamed_tids);
 
-    rt_.set_resident_holds(std::move(planned_fixed_holds_), std::move(planned_pool_holds_));
+    if (tp_.weights_stay) rt_.set_fixed_resident_holds(std::move(planned_fixed_holds_));
+    else rt_.set_resident_holds(std::move(planned_fixed_holds_), std::move(planned_pool_holds_));
     rt_.shared_phase_pool_enabled_ = tp_.next_shared_pool_enabled;
     if (tp_.decode_layout_changed) rt_.decode_pool_layout_ = std::move(tp_.next_decode_layout);
     rt_.decode_pool_end_bytes_ = tp_.next_decode_pool_end;
@@ -1673,8 +1681,9 @@ void PhaseSwitch::commit_bindings() {
       rt_.clear_pool_valid_contents();
       rt_.pool_valid_va_base_ = cur_va;
     }
-    rt_.drop_pool_validity_past(rt_.table_.stream_arena_mapped_bytes());
-    if (plan_.phase == 0u) {
+    // Weights that stay keep their contents too: the arena and its mapped end leave every slot alone.
+    if (!tp_.weights_stay) rt_.drop_pool_validity_past(rt_.table_.stream_arena_mapped_bytes());
+    if (plan_.phase == 0u && !tp_.weights_stay) {
       // A valid slot survives unless the arena or another pool slot (any slot but its own, same place and size)
       // overlaps it.
       std::vector<KeyedSpanOverlapExcept::Item> slot_items;
@@ -1697,7 +1706,7 @@ void PhaseSwitch::commit_bindings() {
         if (clobbered) it = rt_.erase_pool_valid_it(it);
         else ++it;
       }
-    } else if (plan_.phase == 1u) {
+    } else if (plan_.phase == 1u && !tp_.weights_stay) {
       for (auto it = rt_.pool_valid_contents_.begin(); it != rt_.pool_valid_contents_.end();) {
         const auto dit = rt_.decode_pool_layout_.find(it->first);
         if (dit == rt_.decode_pool_layout_.end() || dit->second.offset != it->second.offset ||
@@ -1763,7 +1772,7 @@ void PhaseSwitch::commit_bindings() {
       }
     }
   }
-  if (plan_.phase == 1u) {
+  if (plan_.phase == 1u && !tp_.weights_stay) {
     rt_.last_decode_resident_holds_.clear();
     for (const auto* holds : {&rt_.fixed_resident_holds_, &rt_.pool_resident_holds_}) {
       for (const auto& p : *holds) {
@@ -1859,7 +1868,8 @@ void PhaseSwitch::issue_post_commit_copies() {
         to_release_host.push_back(tid);
       };
       for (const auto& sp : rt_.fixed_resident_holds_) fill_and_release(sp);
-      for (const auto& sp : rt_.pool_resident_holds_) fill_and_release(sp);
+      if (!tp_.weights_stay)
+        for (const auto& sp : rt_.pool_resident_holds_) fill_and_release(sp);
       if (any_h2d_async) {
         rt_.lanes().sync(FenceStream::kH2DCritical);
         if (used_wc_ring) rt_.transfer_engine_.clear_wc_ring_pending();
@@ -1874,7 +1884,7 @@ void PhaseSwitch::issue_post_commit_copies() {
         for (const auto& sp : rt_.fixed_resident_holds_) cur_res_tids.insert(sp.object);
         for (const auto& sp : rt_.pool_resident_holds_) cur_res_tids.insert(sp.object);
         std::vector<int> demote_ids;
-        for (size_t i = 0; i < rt_.table_.size(); ++i) {
+        for (size_t i = 0; i < rt_.table_.size() && !tp_.weights_stay; ++i) {
           const int tid = int(i);
           if (cur_res_tids.contains(tid) || rt_.has_pending_eviction_for_object(tid)) continue;
           const auto& rec = rt_.table_.get(tid);

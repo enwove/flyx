@@ -33,6 +33,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -8759,6 +8760,419 @@ void test_resident_slot_validation() {
   }
 }
 
+// A model whose weights all fit, for the settled-weight cases below: a dense layer, three experts that share a granule,
+// a head and a drafter in the shared pool, a K/V plane and a draft copy at fixed addresses, a 2g prefill workspace in
+// an arena past the weights.
+struct SettledModel {
+  static constexpr int kWeights = 6, kHead = 4, kDrafter = 5;
+  PagedRuntime rt{/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false};
+  const size_t g = rt.device_pool().granule();
+  std::array<size_t, kWeights> bytes{2 * g, 65536, 65536 + 256, 65536, g, g};
+  std::array<size_t, kWeights> at{};
+  size_t arena_at = 0;
+
+  SettledModel() {
+    size_t end = 0;
+    for (int i = 0; i < kWeights; ++i) end = (at[size_t(i)] = end) + bytes[size_t(i)];
+    arena_at = vmm::round_up(end, g);
+    // Load: the objects' address ranges and the pool's, nothing resident.
+    auto load = plan(1u, 4);
+    for (auto& o : load.objects) o.resident = 0, o.keep = FLYX_RES_KEEP_HOST_READ;
+    load.resident_slots.clear();
+    load.is_decode = false;
+    load.header.stream_arena_bytes = arena_at + 8 * g;
+    load.rebind_pointers();
+    place_flat(rt, load);
+  }
+
+  static uint64_t key(int object) { return 0x5E7700u + uint64_t(object); }
+  int tid(int object) const { return rt.find_object_by_key(key(object)); }
+  int kv() const { return tid(kWeights); }
+
+  // `left_out`: a weight the plan does not name (-1: names all).  As core states them: a decode plan would keep a host
+  // copy of a resident weight, a prefill none.
+  flyx::plan::FlatResourcePlan plan(uint32_t phase, size_t kv_granules, int left_out = -1) const {
+    static const int kind[kWeights] = {FLYX_RES_OBJ_DENSE_WEIGHTS, FLYX_RES_OBJ_EXPERT_GROUP, FLYX_RES_OBJ_EXPERT_GROUP,
+                                       FLYX_RES_OBJ_EXPERT_GROUP, FLYX_RES_OBJ_HEAD_WEIGHTS,
+                                       FLYX_RES_OBJ_DRAFTER_WEIGHTS};
+    flyx::plan::FlatResourcePlan flat;
+    auto slot = [&](uint64_t offset, uint64_t slot_bytes) {
+      flyx_res_slot s{};
+      s.object = int32_t(flat.objects.size()) - 1;
+      s.pool_offset = offset;
+      s.bytes = slot_bytes;
+      flat.resident_slots.push_back(s);
+    };
+    for (int i = 0; i < kWeights; ++i) {
+      if (i == left_out) continue;
+      hand_add_object(flat, ("weight " + std::to_string(i)).c_str(), kind[i], key(i), bytes[size_t(i)], /*resident=*/1);
+      flat.objects.back().host_tier = phase == 1u ? FLYX_RES_HOST_PINNED : FLYX_RES_HOST_NONE;
+      flat.objects.back().release_source_on_move = phase == 0u;
+      slot(at[size_t(i)], bytes[size_t(i)]);
+    }
+    hand_add_object(flat, "K/V", FLYX_RES_OBJ_KV_EXACT, key(kWeights), kv_granules * g, 1, /*persistent=*/1, 4 * g);
+    slot(FLYX_RES_FIXED_VA, kv_granules * g);
+    hand_add_object(flat, "K/V draft", FLYX_RES_OBJ_KV_DRAFT, key(kWeights + 1), g, 1, /*persistent=*/1);
+    slot(FLYX_RES_FIXED_VA, g);
+    const bool prefill = phase == 0u;
+    hand_step(flat, {}, {}, {}, {}, prefill ? 2 * g : 0, prefill ? uint64_t(arena_at) : FLYX_RES_NO_ARENA_OFFSET);
+    hand_finish(flat, 1, prefill ? 2 * g : 0, prefill ? 2 * g : 0, phase);
+    if (prefill) flat.header.stream_arena_offset = arena_at;
+    return flat;
+  }
+
+  uint32_t seed(int i) const { return 0xA0000000u + (uint32_t(i) << 24); }
+  // The slots without their weights get them, as bind_paged_weights does after a publish.  Returns how many.
+  int fill() {
+    int filled = 0;
+    for (int i = 0; i < kWeights; ++i) {
+      const int t = tid(i);
+      if (!rt.is_resident_object(t) || rt.is_runtime_populated(t, bytes[size_t(i)])) continue;
+      CK(launch_fill_u32(reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(rt.resident_device_ptr(t))),
+                         bytes[size_t(i)] / 4, seed(i), nullptr));
+      rt.mark_runtime_populated(t, bytes[size_t(i)]);
+      ++filled;
+    }
+    CK(cudaDeviceSynchronize());
+    return filled;
+  }
+  // Weight `i` is resident at its slot, every byte its own.
+  bool in_place(int i) const {
+    const int t = tid(i);
+    if (rt.resident_device_ptr(t) != rt.objects().stream_arena_ptr() + at[size_t(i)]) return false;
+    if (rt.resident_bytes_for_object(t) != bytes[size_t(i)] || !rt.is_pool_contents_valid(t, bytes[size_t(i)]))
+      return false;
+    std::vector<uint32_t> got(bytes[size_t(i)] / 4);
+    CK(cudaMemcpy(got.data(), rt.resident_device_ptr(t), bytes[size_t(i)], cudaMemcpyDeviceToHost));
+    for (size_t w = 0; w < got.size(); ++w)
+      if (got[w] != seed(i) + uint32_t(w)) return false;
+    return true;
+  }
+  bool all_in_place() const {
+    for (int i = 0; i < kWeights; ++i)
+      if (!in_place(i)) return false;
+    return true;
+  }
+  bool stayed() const { return rt.weights_stayed(); }
+
+  // What a publish leaves behind, for a comparison with the publish that takes the whole plan.
+  std::vector<uint64_t> state(const flyx::plan::FlatResourcePlan& flat) const {
+    std::vector<uint8_t> tiers(flat.objects.size(), 0xFF);
+    rt.fill_live_host_tier(flat.objects.data(), uint32_t(flat.objects.size()), tiers.data());
+    std::vector<uint64_t> s(tiers.begin(), tiers.end());
+    for (int o = 0; o < kWeights + 2; ++o) {
+      const ObjectRecord& rec = rt.objects().get(tid(o));
+      s.insert(s.end(), {rt.resident_bytes_for_object(tid(o)), rec.logical_bytes, rec.mapped_bytes,
+                         uint64_t(rec.resident_pool_offset), uint64_t(rec.host_tier), rt.is_host_read_object(tid(o)),
+                         rt.kv_draft_epoch(tid(o))});
+    }
+    s.insert(s.end(), {rt.stream_arena_mapped_bytes(), rt.objects().total_mapped_device_bytes(),
+                       rt.device_pool().created_bytes(), rt.device_pool().lent_bytes(), rt.simulated_peak_dev_bytes(),
+                       rt.reserved_host_pool_bytes(), rt.shared_pool_prefill_end_bytes(),
+                       rt.shared_pool_decode_end_bytes(), rt.shared_pool_prefill_arena_bytes(), rt.plan_phase(),
+                       rt.resident_pieces().size(), rt.fixed_resident_pieces().size(),
+                       rt.last_decode_resident_holds().size(), rt.workspace_in_arena(), rt.lists().steps.size(),
+                       rt.last_load_diag().device.limit, rt.last_load_diag().device.required_arena,
+                       rt.last_load_diag().device.outside_arena, rt.backing_epoch()});
+    return s;
+  }
+};
+
+// Publishes that leave settled weights alone end in the state the whole plan's publish ends in, a K/V plane that grows
+// or shrinks included; the pass they publish runs.
+void test_settled_weights_stay_as_the_whole_publish_leaves_them() {
+  if (!flyx::cuda::vmm_supported()) return;
+  SettledModel fast, whole;  // only `fast` settles
+  EXPECT(!fast.rt.weights_settled());
+  struct Publish {
+    uint32_t phase;
+    size_t kv;
+  };
+  const Publish publishes[] = {{1, 1}, {0, 1}, {1, 1}, {0, 2}, {1, 3}, {1, 2}, {0, 4}, {0, 4}, {1, 4}};
+  bool first = true;
+  for (const Publish& p : publishes) {
+    const auto flat = fast.plan(p.phase, p.kv);
+    const uint64_t changes = fast.rt.objects().weight_changes();
+    for (SettledModel* m : {&fast, &whole}) {
+      std::vector<uint8_t> tiers(flat.objects.size(), 0xFF);
+      auto stated = flat;
+      stated.header.out_object_host_tier = tiers.data();
+      publish_flat(m->rt, stated, /*preserve_resident_kv=*/true);
+      EXPECT(std::all_of(tiers.begin(), tiers.begin() + SettledModel::kWeights,
+                         [](uint8_t t) { return t == 2u; }));  // no host copies
+      EXPECT(m->fill() == (first ? SettledModel::kWeights : 0));
+    }
+    EXPECT(fast.stayed() == !first && !whole.stayed());
+    EXPECT(first || fast.rt.objects().weight_changes() == changes);
+    EXPECT(fast.state(flat) == whole.state(flat));
+    EXPECT(fast.all_in_place() && whole.all_in_place());
+    if (p.phase == 1u) fast.rt.settle_weights(*flat.c_pass());
+    EXPECT(fast.rt.weights_settled());
+
+    // The K/V plane keeps its first granule's rows through every size.
+    const uint8_t* kv = fast.rt.resident_device_ptr(fast.kv());
+    auto* rows = reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(kv));
+    if (first) CK(launch_fill_u32(rows, fast.g / 4, 0x4B560000u, nullptr));
+    CK(cudaDeviceSynchronize());
+    EXPECT(read_device_u32(kv) == 0x4B560000u && fast.rt.objects().get(fast.kv()).mapped_bytes == p.kv * fast.g);
+    if (p.phase == 0u) {
+      CudaStream compute;
+      compute.create();
+      fast.rt.executor().start_pass(fast.rt.lists(), compute);
+      fast.rt.executor().begin_step(0);
+      CK(launch_fill_u32(reinterpret_cast<uint32_t*>(fast.rt.objects().stream_arena_ptr() + fast.arena_at),
+                         2 * fast.g / 4, 0u, compute));
+      fast.rt.executor().end_step(0);
+      fast.rt.executor().finish_pass();
+      EXPECT(fast.all_in_place());
+    }
+    first = false;
+  }
+  fast.rt.clear();
+  EXPECT(!fast.rt.weights_settled());
+  whole.rt.clear();
+}
+
+// A plan that names every weight but the drafter's leaves it in its slot; one that moves, streams, resizes or retargets a
+// weight, or a weight changed since the last decode publish, takes the whole publish, and the weights settle again after
+// it; a decode plan that keeps a weight off the device settles none; a weight header the whole publish refuses is
+// refused.
+void test_settled_weights_fall_back_to_the_whole_publish() {
+  if (!flyx::cuda::vmm_supported()) return;
+  SettledModel m;
+  auto decode = m.plan(1u, 1);
+  const auto prefill = m.plan(0u, 1);
+  auto settle = [&](const flyx::plan::FlatResourcePlan& flat) {
+    m.fill();
+    m.rt.settle_weights(*flat.c_pass());
+    return m.rt.weights_settled();
+  };
+  publish_flat(m.rt, decode);
+  m.rt.settle_weights(*decode.c_pass());
+  EXPECT(!m.rt.weights_settled());  // the slots have no contents yet
+  EXPECT(settle(decode));
+
+  publish_flat(m.rt, m.plan(0u, 1, SettledModel::kDrafter));
+  EXPECT(m.stayed() && m.all_in_place());
+  publish_flat(m.rt, decode);
+  EXPECT(m.stayed() && m.all_in_place());
+
+  // A plan in another order is the same placement.
+  {
+    auto turned = m.plan(0u, 1);
+    std::swap(turned.objects[1], turned.objects[2]);
+    std::swap(turned.objects[1].id, turned.objects[2].id);
+    turned.resident_slots[1].object = 2;
+    turned.resident_slots[2].object = 1;
+    turned.rebind_pointers();
+    publish_flat(m.rt, turned);
+    EXPECT(m.stayed() && m.all_in_place());
+    publish_flat(m.rt, decode);
+  }
+
+  // The decode layout moves the drafter: its bytes follow it.
+  m.at[SettledModel::kDrafter] += 3 * m.g;
+  m.arena_at += 3 * m.g;
+  auto moved = m.plan(1u, 1);
+  EXPECT(m.rt.plan_keeps_weights(*decode.c_pass(), 1u) && !m.rt.plan_keeps_weights(*moved.c_pass(), 1u));
+  publish_flat(m.rt, moved);
+  EXPECT(!m.stayed() && !m.rt.weights_settled() && m.rt.last_load_diag().reloc_count == 1);
+  EXPECT(m.all_in_place() && settle(moved));
+  publish_flat(m.rt, m.plan(0u, 1));
+  EXPECT(m.stayed() && m.all_in_place());
+  publish_flat(m.rt, moved);
+  EXPECT(m.stayed());
+
+  // A prefill whose arena takes the head's slot: the head goes to host memory and streams back in.
+  {
+    const uint64_t slot = m.at[SettledModel::kHead];
+    auto evict = m.plan(0u, 1);
+    flyx_res_object& head = evict.objects[SettledModel::kHead];
+    head.resident = 0;
+    head.keep = FLYX_RES_KEEP_STREAMED;
+    head.host_tier = FLYX_RES_HOST_PINNED;
+    head.release_source_on_move = 0;
+    evict.resident_slots.erase(evict.resident_slots.begin() + SettledModel::kHead);
+    evict.steps[0].workspace_bytes = 0;
+    evict.steps[0].workspace_arena_offset = FLYX_RES_NO_ARENA_OFFSET;
+    evict.pull_before_first.push_back(hand_piece(SettledModel::kHead, m.g, 0, slot));
+    evict.steps[0].release_offset = uint32_t(evict.pieces.size());
+    evict.steps[0].release_count = 1;
+    evict.pieces.push_back(hand_piece(SettledModel::kHead, m.g, 0, slot));
+    flyx_res_clobber c{};
+    c.object = SettledModel::kHead;
+    c.action = FLYX_RES_CLOBBER_EVICT;
+    evict.clobbers.push_back(c);
+    evict.header.stream_arena_offset = slot;
+    evict.header.stream_arena_bytes = m.g;
+    evict.rebind_pointers();
+    publish_flat(m.rt, evict);
+    EXPECT(!m.stayed() && !m.rt.weights_settled());
+    const int head_tid = m.tid(SettledModel::kHead);
+    EXPECT(!m.rt.is_resident_object(head_tid));
+    CudaStream compute;
+    compute.create();
+    m.rt.executor().start_pass(m.rt.lists(), compute);
+    m.rt.executor().begin_step(0);
+    EXPECT(read_device_u32(m.rt.objects().current_device_ptr(head_tid, 0, m.g), compute) ==
+           m.seed(SettledModel::kHead));
+    m.rt.executor().end_step(0);
+    m.rt.executor().finish_pass();
+    publish_flat(m.rt, moved);
+    EXPECT(!m.stayed());
+    EXPECT(settle(moved) && m.all_in_place());
+    // The head keeps the host copy it was given until a plan asks for its release.
+    auto head_tier = [&] {
+      uint8_t tier = 0xFF;
+      m.rt.fill_live_host_tier(&moved.objects[SettledModel::kHead], 1, &tier);
+      return int(tier);
+    };
+    auto keeps_copy = m.plan(0u, 1);
+    keeps_copy.objects[SettledModel::kHead].release_source_on_move = 0;
+    publish_flat(m.rt, keeps_copy);
+    EXPECT(m.stayed() && m.all_in_place() && head_tier() == 0);
+    publish_flat(m.rt, moved);
+    EXPECT(m.stayed() && head_tier() == 0);
+    publish_flat(m.rt, m.plan(0u, 1));
+    EXPECT(!m.stayed() && m.all_in_place() && head_tier() == 2);
+    publish_flat(m.rt, moved);
+    EXPECT(!m.stayed() && settle(moved));
+  }
+
+  // A plan that resizes a weight, or computes one elsewhere, takes the whole publish.
+  {
+    auto resized = moved;
+    resized.objects[2].bytes = resized.resident_slots[2].bytes = m.bytes[2] - 256;
+    EXPECT(!m.rt.plan_keeps_weights(*resized.c_pass(), 1u));
+    publish_flat(m.rt, resized);
+    EXPECT(!m.stayed() && !m.rt.weights_settled());
+    publish_flat(m.rt, moved);
+    EXPECT(!m.stayed() && settle(moved) && m.all_in_place());
+
+    auto on_cpu = moved;
+    on_cpu.objects[1].compute_target = FLYX_RES_COMPUTE_CPU;
+    EXPECT(!m.rt.plan_keeps_weights(*on_cpu.c_pass(), 1u));
+    publish_flat(m.rt, on_cpu);
+    EXPECT(!m.stayed() && settle(on_cpu) && m.all_in_place());
+    // CPU compute from a pageable host copy, which the whole publish refuses.
+    auto pageable = m.plan(0u, 1);
+    pageable.objects[1].compute_target = FLYX_RES_COMPUTE_CPU;
+    pageable.objects[1].host_tier = FLYX_RES_HOST_PAGEABLE;
+    EXPECT(!m.rt.plan_keeps_weights(*pageable.c_pass(), 0u));
+    EXPECT(throws_type<std::invalid_argument>([&] { publish_flat(m.rt, pageable); }));
+    EXPECT(m.all_in_place());
+    publish_flat(m.rt, moved);
+    EXPECT(!m.stayed() && settle(moved));
+  }
+
+  // A decode plan that reads a weight from host memory, or streams one, leaves the weights unsettled.
+  for (const int keep : {FLYX_RES_KEEP_HOST_READ, FLYX_RES_KEEP_STREAMED}) {
+    auto off = moved;
+    off.objects[0].resident = 0;
+    off.objects[0].keep = keep;
+    off.resident_slots.erase(off.resident_slots.begin());
+    off.rebind_pointers();
+    publish_flat(m.rt, off);
+    m.rt.settle_weights(*off.c_pass());
+    EXPECT(!m.stayed() && !m.rt.weights_settled() && !m.rt.is_resident_object(m.tid(0)));
+    publish_flat(m.rt, moved);
+    EXPECT(!m.stayed() && settle(moved) && m.all_in_place());
+  }
+
+  // Any change to a weight object unsettles them until the next decode publish.
+  m.rt.objects().ensure_host_backing(m.tid(SettledModel::kHead), m.g, HostTier::pageable);
+  EXPECT(!m.rt.weights_settled());
+  publish_flat(m.rt, m.plan(0u, 1));
+  EXPECT(!m.stayed() && !m.rt.weights_settled() && m.all_in_place());
+  publish_flat(m.rt, moved);
+  EXPECT(!m.stayed() && settle(moved));
+
+  // An invalid plan is refused as the whole publish refuses it: a slot under the prefill's arena, a host tier out of
+  // range.
+  {
+    auto bad = m.plan(0u, 1);
+    bad.header.stream_arena_offset = 0;
+    bad.steps[0].workspace_arena_offset = 0;
+    EXPECT(throws_type<std::invalid_argument>([&] { publish_flat(m.rt, bad); }));
+    EXPECT(m.all_in_place());
+    publish_flat(m.rt, moved);
+    EXPECT(settle(moved));
+    auto tier = m.plan(0u, 1);
+    tier.objects[1].host_tier = FLYX_RES_HOST_PAGEABLE + 1;
+    EXPECT(!m.rt.plan_keeps_weights(*tier.c_pass(), 0u));
+    EXPECT(throws_type<std::invalid_argument>([&] { publish_flat(m.rt, tier); }));
+    EXPECT(m.all_in_place());
+  }
+  m.rt.clear();
+}
+
+// A refusal, before or inside the switch, leaves the settled weights as they were; a budget that cuts the pool below
+// them takes the whole publish, which moves out what no longer fits.
+void test_settled_weights_and_a_refused_publish() {
+  if (!flyx::cuda::vmm_supported()) return;
+  SettledModel m;
+  // The drafter sits past the prefill's arena.
+  m.at[SettledModel::kDrafter] = m.arena_at + 2 * m.g;
+  const auto decode = m.plan(1u, 1), prefill = m.plan(0u, 1);
+  publish_flat(m.rt, decode);
+  m.fill();
+  m.rt.settle_weights(*decode.c_pass());
+  EXPECT(m.rt.weights_settled());
+  const uint8_t* kv = m.rt.resident_device_ptr(m.kv());
+  CK(launch_fill_u32(reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(kv)), m.g / 4, 0x4B560000u, nullptr));
+  CK(cudaDeviceSynchronize());
+
+  // Before the switch: the live ceiling holds the weights but not the K/V beside them.
+  EXPECT(throws_type<OutOfDeviceMemory>(
+      [&] { publish_flat(m.rt, prefill, /*preserve_resident_kv=*/true, m.rt.stream_arena_mapped_bytes()); }));
+  EXPECT(m.rt.weights_settled() && m.rt.plan_phase() == 1u && m.all_in_place());
+
+  // Inside it: the pool has no page for a K/V plane the decode fit check does not count.
+  {
+    auto pinned = m.plan(1u, 1);
+    hand_add_object(pinned, "K/V pin", FLYX_RES_OBJ_KV_EXACT, SettledModel::key(40), 16 * m.g, 1, /*persistent=*/1);
+    flyx_res_slot s{};
+    s.object = int32_t(pinned.objects.size()) - 1;
+    s.pool_offset = FLYX_RES_FIXED_VA;
+    s.bytes = 16 * m.g;
+    pinned.resident_slots.push_back(s);
+    pinned.rebind_pointers();
+    m.rt.device_pool().trim(0);
+    m.rt.device_pool().set_cap_bytes(m.rt.device_pool().created_bytes());
+    std::string refusal;
+    try {
+      publish_flat(m.rt, pinned, /*preserve_resident_kv=*/true);
+    } catch (const OutOfDeviceMemory& e) {
+      refusal = e.what();
+    }
+    EXPECT(refusal.find("paged pool cap reached") != std::string::npos);
+    m.rt.device_pool().set_cap_bytes(std::numeric_limits<size_t>::max());
+    EXPECT(m.rt.weights_settled() && m.all_in_place());
+    EXPECT(m.rt.is_resident_object(m.kv()) && read_device_u32(kv) == 0x4B560000u);
+  }
+  publish_flat(m.rt, prefill, /*preserve_resident_kv=*/true);
+  EXPECT(m.stayed() && m.all_in_place());
+  publish_flat(m.rt, decode, /*preserve_resident_kv=*/true);
+  EXPECT(m.stayed() && m.all_in_place());
+
+  // A prefill without the drafter, whose budget ends the pool at its arena: the drafter's only copy goes to the host.
+  const size_t pool = m.arena_at + 2 * m.g, beside = 2 * m.g;
+  publish_flat(m.rt, m.plan(0u, 1, SettledModel::kDrafter), /*preserve_resident_kv=*/true, pool + beside);
+  EXPECT(!m.stayed() && !m.rt.weights_settled() && m.rt.stream_arena_mapped_bytes() == pool);
+  const int drafter = m.tid(SettledModel::kDrafter);
+  const ObjectRecord& rec = m.rt.objects().get(drafter);
+  EXPECT(!m.rt.is_resident_object(drafter) && rec.has_host_backing() && rec.host_range_valid(0, m.g));
+  if (rec.has_host_backing()) {
+    EXPECT(*reinterpret_cast<const uint32_t*>(rec.host_ptr()) == m.seed(SettledModel::kDrafter));
+  }
+  for (int i = 0; i < SettledModel::kDrafter; ++i) EXPECT(m.in_place(i));
+  publish_flat(m.rt, decode, /*preserve_resident_kv=*/true);
+  EXPECT(!m.stayed() && m.fill() == 1);
+  m.rt.settle_weights(*decode.c_pass());
+  EXPECT(m.rt.weights_settled() && m.all_in_place());
+  m.rt.clear();
+}
+
 void test_async_reverse_layer_eviction_and_pageable_ring() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
@@ -10397,6 +10811,10 @@ int main() {
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_resident_slot_validation", test_resident_slot_validation);
+  run("test_settled_weights_stay_as_the_whole_publish_leaves_them",
+      test_settled_weights_stay_as_the_whole_publish_leaves_them);
+  run("test_settled_weights_fall_back_to_the_whole_publish", test_settled_weights_fall_back_to_the_whole_publish);
+  run("test_settled_weights_and_a_refused_publish", test_settled_weights_and_a_refused_publish);
   run("test_async_reverse_layer_eviction_and_pageable_ring", test_async_reverse_layer_eviction_and_pageable_ring);
   run("test_final_pass_inplace_promotion", test_final_pass_inplace_promotion);
   run("test_hybrid_pool_quiesce_sleeps_immediately", test_hybrid_pool_quiesce_sleeps_immediately);

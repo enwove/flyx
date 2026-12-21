@@ -10,6 +10,7 @@
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
+#include "backends/cuda/runtime/paged/settled_weights.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "flyx/backend_abi.h"
 
@@ -65,6 +66,16 @@ class PagedRuntime {
   // Populate out_tier[0..n_objects) (0 = pinned, 1 = pageable, 2 = no host backing) from live ObjectTable state.
   void fill_live_host_tier(const flyx_res_object* objects, uint32_t n_objects, uint8_t* out_tier) const;
 
+  // A model whose weights all fit (settled_weights.h).  settle_weights, after a decode publish of `plan` whose weights
+  // are bound: remembers where they are when every weight object of the table holds its pool slot with its bytes there
+  // and nothing of it is still to move, else forgets.  weights_settled: that still holds, any change to a weight
+  // object, its contents or its hold since then ends it.  weights_stayed: the last publish also left them alone.
+  void settle_weights(const flyx_res_pass_plan& plan);
+  bool weights_settled() const noexcept;
+  bool weights_stayed() const noexcept { return last_load_diag_.weights_stayed && weights_settled(); }
+  // Whether publishing `plan` would leave every weight where it is, bindings included.
+  bool plan_keeps_weights(const flyx_res_pass_plan& plan, uint32_t phase) const;
+
   // Resident contents are the class wiring's to load (this runtime only maps/pins). After a successful load_plan
   // these expose where a pin lives and how large it is.
   bool is_resident_object(int tid) const;
@@ -108,6 +119,7 @@ class PagedRuntime {
   // 0 D2H.
   void mark_dual_copy_host(int tid) {
     if (tid >= 0) dual_copy_host_tids_.insert(tid);
+    unsettle();
   }
   bool is_dual_copy_host(int tid) const { return dual_copy_host_tids_.count(tid) != 0; }
 
@@ -153,7 +165,10 @@ class PagedRuntime {
 
   const flyx_res_vmm_cost& vmm_cost() const { return vmm_cost_; }
   uint32_t active_classes_mask() const { return active_classes_mask_; }
-  void set_active_classes_mask(uint32_t mask) { active_classes_mask_ = mask; }
+  void set_active_classes_mask(uint32_t mask) {
+    active_classes_mask_ = mask;
+    unsettle();
+  }
 
   bool has_plan() const { return has_plan_; }
   uint32_t plan_phase() const { return plan_phase_; }
@@ -198,6 +213,7 @@ class PagedRuntime {
     uint64_t async_evict_pageable_bytes = 0;
     uint64_t promoted_in_place_bytes = 0;
     double async_evict_arm_ms = 0.0;
+    bool weights_stayed = false;  // the publish took the plan without its weights (settled_weights.h)
   };
   const LoadDiag& last_load_diag() const { return last_load_diag_; }
   const VmmStats& load_vmm_stats() const { return load_vmm_stats_; }
@@ -275,7 +291,7 @@ class PagedRuntime {
   void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }
 
  private:
-  friend TranslatedPlan translate_plan(PagedRuntime&, const PlanInput&, size_t);
+  friend TranslatedPlan translate_plan(PagedRuntime&, const PlanInput&, size_t, const StayingWeights*);
   friend class PhaseSwitch;
   bool reclaim_pinned_weights(size_t target, const TranslatedPlan* incoming, const std::vector<int>& protect,
                               bool allow_expert_gather);
@@ -284,6 +300,15 @@ class PagedRuntime {
 
   void apply_plan(const PlanInput* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
                   size_t live_pinned_ceiling);
+  // The publish of a plan that leaves the settled weights alone; false, nothing changed, when it does not or when its
+  // budget cuts the pool below their end.  The weights keep the intents the last whole publish recorded for them (the
+  // planned host tier, releasing a host copy on a move, a drafter's resident flag where a prefill leaves it out): no
+  // byte, binding or budget reads them before the next whole publish records its own, only diagnostics do.
+  bool apply_plan_around_weights(const PlanInput& plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
+                                 size_t live_pinned_ceiling);
+  void unsettle() noexcept { settled_ = false; }
+  // A record's host copy as fill_live_host_tier codes it.
+  static uint8_t live_host_tier(const ObjectRecord& rec) noexcept;
   void arm_async_evictions(std::vector<EvictSegment> segments);
   void probe_vmm_cost();
   void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
@@ -377,9 +402,13 @@ class PagedRuntime {
   void add_resident_bytes_index(const std::vector<StepPiece>& holds);
   // The holds become these two, and the index theirs.
   void set_resident_holds(std::vector<StepPiece> fixed, std::vector<StepPiece> pool);
+  void set_fixed_resident_holds(std::vector<StepPiece> fixed);
   // Object `tid`'s fixed-VA holds become `pieces`.
   void replace_fixed_holds(int tid, const std::vector<StepPiece>& pieces);
   std::vector<StepPiece> last_decode_resident_holds_;
+  SettledWeights settled_weights_;
+  bool settled_ = false;
+  uint64_t settled_changes_ = 0;                            // table_.weight_changes() when they settled
   std::unordered_set<int> host_read_tids_;                // active-class objects placed in Keep::host_read (GPU-accessible pinned host)
   std::unordered_set<int> decode_streamed_tids_;          // phase 1: dense-class weights the decode rounds stream
   std::unordered_map<int, uint64_t> kv_draft_epoch_;      // bumped whenever a kv_draft object's backing changes or is clobbered

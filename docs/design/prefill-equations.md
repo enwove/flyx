@@ -66,6 +66,13 @@ Changing only the session ID copies the metadata and recomputes every session ke
 including fixed objects. A custom key forces a fresh build. Geometry, position, width
 or indexing changes require a matching manifest. No cache contains KV values.
 
+After a decode publish that leaves every weight in its pool slot, the CUDA backend publishes
+a later plan without its weights if the plan keeps each one it names in that slot, puts its
+arena over none and releases no host copy of one (`weights=stay` in the verbose publish line).
+Bindings, contents and host tiers stay. The arena, KV, state and budgets are handled as in
+any publish. Any other plan, a budget that cuts the pool below the slots, or a change to a
+weight object since then takes the whole publish.
+
 For a whole read-only weight of size B, consecutive uses at steps i and j share a binding
 if the weight is held or j - pull_ahead <= i. Otherwise release it at i and pull B bytes
 again for j. The cost of holding the gap is B * (j - i - 1) byte-steps. A host read

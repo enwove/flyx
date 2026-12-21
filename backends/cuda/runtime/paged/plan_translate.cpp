@@ -98,9 +98,11 @@ PlanInput pass_to_input(const flyx_res_pass_plan& p, uint32_t phase, const char*
   return in;
 }
 
-TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t phase0_pool_ceiling) {
+TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t phase0_pool_ceiling,
+                              const StayingWeights* stay) {
   using PoolSlot = PagedRuntime::PoolSlot;
   TranslatedPlan tp;
+  tp.weights_stay = stay != nullptr;
   int pull_ahead = plan.pull_ahead;
   if (pull_ahead == 0) pull_ahead = 1;
   if (pull_ahead < 1) {
@@ -229,7 +231,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   }
 
   // Phase 2: bind/register objects into ObjectTable (reusing fixed VAs for existing keys).
-  tp.manifest_to_table.assign(plan.n_objects, -1);
+  if (stay) tp.manifest_to_table = stay->manifest_to_table;
+  else tp.manifest_to_table.assign(plan.n_objects, -1);
   // Each registered object's keep, by table id (kNoKeep: not in this plan).
   constexpr int32_t kNoKeep = std::numeric_limits<int32_t>::min();
   std::vector<int32_t> keep_by_tid(rt.table_.size(), kNoKeep);
@@ -523,14 +526,13 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   }
 
   if (plan.phase != 3u) {
-    TidFlags seen_slot_objs(plan.n_objects);
+    TidFlags seen_slot_objs(tp.manifest_to_table.size());
     TidFlags covered_tids(rt.table_.size());
     std::vector<PoolSlot> core_pool_slots;
     core_pool_slots.reserve(plan.n_resident);
     for (uint32_t i = 0; i < plan.n_resident; ++i) {
       const flyx_res_slot& slot = plan.resident[i];
-      if (slot.object < 0 || uint32_t(slot.object) >= plan.n_objects ||
-          size_t(slot.object) >= tp.manifest_to_table.size() ||
+      if (slot.object < 0 || size_t(slot.object) >= tp.manifest_to_table.size() ||
           tp.manifest_to_table[size_t(slot.object)] < 0) {
         throw std::out_of_range("paged PagedRuntime::load_plan: resident slot references invalid object id " +
                                 std::to_string(slot.object));
@@ -653,7 +655,9 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   tp.next_decode_pool_end = rt.decode_pool_end_bytes_;
   tp.next_prefill_pool_end = rt.prefill_pool_end_bytes_;
   if (!tp.keep_resident_holds) {
-    if (plan.phase == 1u) {
+    if (plan.phase == 1u && stay) {
+      // Every weight of the plan is in the runtime's own layout, at its slot.
+    } else if (plan.phase == 1u) {
       tp.decode_layout_changed = true;
       tp.next_decode_layout.clear();
       tp.next_decode_layout.reserve(tp.pool_slots.size());
@@ -661,9 +665,9 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       tp.next_decode_pool_end =
           tp.pool_slots.empty() ? 0 : (tp.pool_slots.back().offset + tp.pool_slots.back().bytes);
     } else if (plan.phase == 0u) {
-      tp.next_prefill_pool_end = std::max(
-          tp.arena_end,
-          tp.pool_slots.empty() ? 0 : (tp.pool_slots.back().offset + tp.pool_slots.back().bytes));
+      const size_t slots_end =
+          tp.pool_slots.empty() ? 0 : (tp.pool_slots.back().offset + tp.pool_slots.back().bytes);
+      tp.next_prefill_pool_end = std::max({tp.arena_end, slots_end, stay ? stay->pool_end : size_t(0)});
       for (const StepPiece& sp : tp.fixed_resident) {
         if (rt.decode_pool_layout_.count(sp.object) != 0) {
           tp.pool_shrunk_for_fixed = true;
@@ -770,12 +774,13 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     tp.arena_mapped_target = tp.device.arena_target(desired_pool_need, gran);
     tp.peak_dev_bytes = peak_non_arena_dev + tp.arena_mapped_target;
 
-    // Live pinned host bytes and granule bitmaps per write-back object, by table id (0 / empty: none live).
-    std::vector<size_t> host_live_by_obj(rt.table_.size(), 0);
-    std::vector<std::vector<uint8_t>> host_gran_by_obj(rt.table_.size());
-    std::vector<size_t> non_pers_live_by_obj(rt.table_.size(), 0);
-    auto slot_of = [](auto& by_tid, int tid) -> auto& {
-      if (size_t(tid) >= by_tid.size()) by_tid.resize(size_t(tid) + 1u);
+    // Live pinned host bytes and granule bitmaps per write-back object, by table id (0 / empty: none live), each sized
+    // when the plan's first write-back needs it.
+    std::vector<size_t> host_live_by_obj;
+    std::vector<std::vector<uint8_t>> host_gran_by_obj;
+    std::vector<size_t> non_pers_live_by_obj;
+    auto slot_of = [&rt](auto& by_tid, int tid) -> auto& {
+      if (size_t(tid) >= by_tid.size()) by_tid.resize(std::max(size_t(tid) + 1u, rt.table_.size()));
       return by_tid[size_t(tid)];
     };
     size_t host_total = 0;
@@ -861,8 +866,9 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     }
   }
 
-  // Unified live single-copy VRAM inventory & high-zone survivor detection.
-  if (!tp.keep_resident_holds) {
+  // Unified live single-copy VRAM inventory & high-zone survivor detection.  Weights that stay have no part in either:
+  // each keeps its slot.
+  if (!tp.keep_resident_holds && !stay) {
     const uintptr_t cur_va = uintptr_t(rt.table_.stream_arena_ptr());
     const bool va_valid = (cur_va != 0 && cur_va == rt.pool_valid_va_base_);
     for (size_t i = 0; i < rt.table_.size(); ++i) {

@@ -2079,8 +2079,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     // Drain only the streams on this model that can access migrating weight objects, and only when the resident
     // pin set or bound weight base pointers actually change (B3: never cudaDeviceSynchronize).
     if (paged::has_paged_weights(m) &&
-        (paged::plan_changes_paged_weights(m, plan, phase) ||
-         (m->paged->has_plan() && m->paged->plan_phase() != phase))) {
+        ((m->paged->has_plan() && m->paged->plan_phase() != phase) ||
+         paged::plan_changes_paged_weights(m, plan, phase))) {
       drain_model_weight_streams(m);
     }
     if (m->prefill_ev && m->paged->has_plan() && m->paged->plan_phase() != phase) {
@@ -2157,6 +2157,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     const paged::VmmStats vmm_after = m->paged->load_vmm_stats();
     const auto pub_t2 = std::chrono::steady_clock::now();
     paged::bind_active_class_objects(m, plan->cold_splits, plan->n_cold_splits);
+    if (is_decode) paged::settle_paged_weights(m, *plan);
     if (is_decode && m->paged_any_cpu_decode) {
       if (auto* pool = m->cpu_workers()) pool->resume();
     }
@@ -2240,7 +2241,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
                    "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f rel=%.2f | "
                    "lay=%.1f hz=%zu(%.0fM) ret=%zu/%.1f aev=%zu(%.0fM:pin=%.0fM,pg=%.0fM,seg=%zu)/%.2f "
                    "promo=%zu(%.0fM) reloc=%zu(%.0fM)/%.1f stepC=%zu(%.0fM)/%.1f retier=%.1f swb=%.1f sring=%.1f] "
-                   "bind=%.2f trim=%.2f)\n",
+                   "bind=%.2f trim=%.2f%s)\n",
                    phase, ms(pub_t0, pub_t4), ms(pub_t0, pub_t1), ms(pub_t1, pub_t2),
                    (unsigned long long)map_g, map_ms, (unsigned long long)unmap_g, unmap_ms,
                    (unsigned long long)acc_g, acc_ms, create_ms, release_ms,
@@ -2255,7 +2256,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
                    ld.reloc_count, double(ld.reloc_bytes) / double(1ull << 20), ld.reloc_d2h_ms,
                    ld.stepc_count, double(ld.stepc_bytes) / double(1ull << 20), ld.stepc_h2d_ms,
                    ld.retier_ms, ld.scratch_wb_ms, ld.stage_ring_ms,
-                   ms(pub_t2, pub_t3), ms(pub_t3, pub_t4));
+                   ms(pub_t2, pub_t3), ms(pub_t3, pub_t4), ld.weights_stayed ? " weights=stay" : "");
     }
     return 0;
   } catch (const std::exception& e) {

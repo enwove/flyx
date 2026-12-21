@@ -33,6 +33,28 @@ static flyx_cold_split split_for(const flyx_cold_split* cold_splits, uint32_t n_
   return {};
 }
 
+// Binds a plan whose publish left every weight in its decode slot (PagedRuntime::weights_stayed): each block reads it
+// there already, so what is left is the state a plan with nothing cold, streamed or on the CPU sets.
+static void bind_stayed_weights(flyx_bmodel* m, PagedWeightsState& st) {
+  const PagedRuntime& rt = *m->paged;
+  if (st.hybrid_planes_pending) sync_hybrid_planes(st, rt.objects());
+  st.hybrid_planes_pending = false;
+  if (rt.plan_phase() == 0u) {
+    st.initial_high_zone_populated = true;
+  } else {
+    if (st.dense_cpu_mlp) st.dense_cpu_mlp->release_all();
+    st.hist_cached_for_gather = false;
+  }
+  m->paged_any_cpu_dense_decode = false;
+  m->paged_any_cpu_decode = false;
+  if (st.from_test) return;
+  m->pinned_weight_bytes.store(rt.objects().weight_pinned_host_bytes(), std::memory_order_relaxed);
+  m->paged_any_pageable_decode = false;
+  plan_decode_dense_ring(m, st);
+  st.pageable_stage_planned = 0;
+  hold_pageable_stage(m, st, 0);
+}
+
 void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint32_t n_cold_splits) {
   if (!m || !m->paged || !m->paged->has_plan()) return;
   PagedRuntime& rt = *m->paged;
@@ -86,6 +108,10 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   st.last_retier_moves = 0;
   st.last_retier_bytes = 0;
   st.last_retier_ms = 0.0;
+  if (rt.weights_stayed()) {
+    bind_stayed_weights(m, st);
+    return;
+  }
 
   // Collect all object ids that the current plan streams via pull_before_first or pull_for_next (O(1) lookup).
   std::vector<uint8_t> streamed_by_tid(tbl.size(), 0);
@@ -914,6 +940,15 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   }
 }
 
+void settle_paged_weights(flyx_bmodel* m, const flyx_res_pass_plan& plan) {
+  if (!has_paged_weights(m) || !m->paged) return;
+  const PagedWeightsState& st = *m->paged_weights;
+  // The one-time gather probe is a decode bind's to run (measure_paged_gather).
+  if (!st.from_test && !st.paged_gather_measured && !st.expert_layers.empty()) return;
+  if (!st.tail_pinned_tids.empty() || !st.tail_schedule.empty()) return;
+  m->paged->settle_weights(plan);
+}
+
 bool has_paged_weights(const flyx_bmodel* m) {
   return m && m->paged_weights && m->paged_weights->migrated;
 }
@@ -925,6 +960,7 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
   const ObjectTable& tbl = rt.objects();
   const PagedWeightsState& st = *m->paged_weights;
   if (!st.tail_pinned_tids.empty() || !st.tail_schedule.empty()) return true;
+  if (rt.plan_keeps_weights(*plan, phase)) return false;
 
   std::unordered_map<int, uint64_t> next_resident_bytes;
   std::unordered_map<int, int32_t> next_compute_target;
