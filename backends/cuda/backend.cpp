@@ -69,6 +69,7 @@ cudaError_t test_cuda_malloc(void** ptr, size_t bytes);
 cudaError_t test_cuda_stream_create(cudaStream_t* out, unsigned flags, int priority, bool with_priority);
 cudaError_t test_cuda_event_create(cudaEvent_t* out, unsigned flags);
 cudaError_t test_cuda_mem_get_info(size_t* free, size_t* total);
+cudaError_t test_cuda_device_synchronize();
 cudaError_t test_cuda_host_alloc(void** out, size_t bytes, unsigned flags);
 cudaError_t test_cuda_host_register(void* p, size_t bytes, unsigned flags);
 cudaError_t test_cuda_host_device_pointer(void** out, void* p);
@@ -104,6 +105,14 @@ cudaError_t mem_get_info(size_t* free, size_t* total) {
   return test_cuda_mem_get_info(free, total);
 #else
   return cudaMemGetInfo(free, total);
+#endif
+}
+
+cudaError_t device_synchronize() {
+#ifdef FLYX_TEST_DEVICE_ALLOC
+  return test_cuda_device_synchronize();
+#else
+  return cudaDeviceSynchronize();
 #endif
 }
 

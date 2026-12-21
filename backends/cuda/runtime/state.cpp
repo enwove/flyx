@@ -1476,7 +1476,7 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
     if (m->prefill_vmm && !m->prefill_vmm->empty() &&
         (want_mapped < cur_mapped || want_mapped > m->prefill_vmm->va_bytes())) {
       // Wait for any in-flight work touching the old mapping before unmapping tail or relocating VA.
-      CK(cudaDeviceSynchronize());
+      CK(device_synchronize());
     }
     // Check total room (carried + peak paged workspace) beyond what is already held or idle in DevicePool.
     const size_t avail = cur_mapped + pool.free_bytes();
@@ -1485,6 +1485,7 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
     }
     const void* prev_ptr = m->prefill_vmm ? m->prefill_vmm->data() : nullptr;
     if (!m->prefill_vmm) m->prefill_vmm.reset(new paged::PoolVmmBuf());
+    bool recorded = false;
     try {
       m->prefill_vmm->allocate(&pool, total, /*check_wddm_room=*/true, reserve);
       void* base = m->prefill_vmm->data();
@@ -1494,20 +1495,32 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
       } else if (now_mapped > cur_mapped) {
         CK(cudaMemset(static_cast<uint8_t*>(base) + cur_mapped, 0, now_mapped - cur_mapped));
       }
+      CK(device_synchronize());
+      // Every step the driver can refuse is made: the mapping's record, the carve and the rows change together.
+      recorded = true;
       m->prefill_vmm_ptr = base;
       m->prefill_vmm_bytes.store(now_mapped, std::memory_order_relaxed);
       m->prefill_bytes = now_mapped;
       m->prefill_bufs = {};
       carve_prefill_rows(m, rows, base, lm);
       m->prefill_dirty = (prev_ptr != nullptr && base == prev_ptr);
-      CK(cudaDeviceSynchronize());
       m->prefill_rows = rows;
       return;
     } catch (...) {
-      // Keep the prior buffer intact if allocate failed before changing VA/mapping; otherwise reset cleanly.
+      // The buffers stay as they were, carved for the rows recorded, where no record changed and their mapping is the
+      // one they had: allocate left it alone, or a resize in place is put back here.  Otherwise (no buffers before, a
+      // moved mapping, a resize the driver does not put back, a throw among the records) none stay.
       const void* cur_ptr = m->prefill_vmm ? m->prefill_vmm->data() : nullptr;
       const size_t now_mapped = m->prefill_vmm ? m->prefill_vmm->mapped_bytes() : 0;
-      if (prev_ptr == nullptr || cur_ptr != prev_ptr) {
+      bool kept = !recorded && prev_ptr != nullptr && cur_ptr == prev_ptr;
+      if (kept && now_mapped != cur_mapped) {
+        try {
+          m->prefill_vmm->allocate(&pool, cur_mapped, /*check_wddm_room=*/false);
+        } catch (...) {
+          kept = false;
+        }
+      }
+      if (!kept) {
         if (m->prefill_vmm) m->prefill_vmm->release();
         m->prefill_vmm_ptr = nullptr;
         m->prefill_vmm_bytes.store(0, std::memory_order_relaxed);
@@ -1519,12 +1532,6 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
         m->prefill_dirty = false;
         m->layer_major.sub_rows = m->layer_major.slots = 0;
         m->layer_major.params = nullptr;
-      } else if (now_mapped != cur_mapped) {
-        // Resized in place (grown or shrunk), then a later step threw (the grown tail's zeroing, the carve, the
-        // sync): back to cur_mapped bytes, the mapping of the prior rows' buffers.
-        m->prefill_vmm->allocate(&pool, cur_mapped, /*check_wddm_room=*/false);
-        m->prefill_vmm_bytes.store(m->prefill_vmm->mapped_bytes(), std::memory_order_relaxed);
-        m->prefill_bytes = m->prefill_vmm->mapped_bytes();
       }
       throw;
     }
@@ -1544,8 +1551,8 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
     const size_t gran = vmm_granularity();
     device_room((need_all + gran - 1) / gran * gran, pieces_floor());
     void* base = device_malloc(total);
-    CK(cudaMemset(base, 0, total));  // as a session's buffers (flyx_seq::alloc)
-    m->prefill_allocs.push_back(base);
+    m->prefill_allocs.push_back(base);  // before its zeroing: what fails from here on frees it with the rest
+    CK(cudaMemset(base, 0, total));     // as a session's buffers (flyx_seq::alloc)
     m->prefill_bytes = total;
     carve_prefill_rows(m, rows, base, lm);
     m->prefill_dirty = false;
