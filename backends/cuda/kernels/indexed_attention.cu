@@ -1849,7 +1849,7 @@ struct QsaProbabilities {
 };
 
 template <int HD, kv_storage::KvFormat F>
-constexpr size_t qsa_prefill_tc_unit_bytes() {
+__host__ __device__ constexpr size_t qsa_prefill_tc_unit_bytes() {
   constexpr int KT = 16;
   constexpr int LD = HD + 8;
   constexpr size_t kTileBytes = size_t(KT) * LD * sizeof(kv16);
