@@ -1262,7 +1262,7 @@ void fp8_cache_shapes() {
   KvSpec k;
   k.nkv = 4;
   k.hd = 512;
-  k.fp8 = true;
+  k.fmt = kv_storage::KvFormat::fp8;
   m.states.kv = {k};
   AttnBlock a;
   a.hd = 512;
@@ -1333,7 +1333,7 @@ void target_kv_fp8_unsupported_shape() {
   require(api->open(&desc, &opts, &bm) == 0 && bm != nullptr,
           "the same target attention block opens under kv_fp8=0 (the default K/V's binary16)");
   if (bm) {
-    require(bm->states.kv.size() == 1 && !bm->states.kv[0].fp8 && !bm->states.kv[0].draft,
+    require(bm->states.kv.size() == 1 && !bm->states.kv[0].scaled() && !bm->states.kv[0].draft,
             "its target K/V cache is binary16");
     api->close(bm);
   }
@@ -1375,7 +1375,7 @@ void draft_kv_fp8_unsupported_falls_back_to_kv16() {
   flyx_bmodel* bm = nullptr;
   require(api->open(&desc, &opts, &bm) == 0 && bm != nullptr,
           "a draft attention block of 12 query heads per KV head opens under kv_fp8=1 by keeping its draft cache binary16");
-  require(bm->states.kv.size() == 1 && !bm->states.kv[0].fp8 && bm->states.kv[0].draft,
+  require(bm->states.kv.size() == 1 && !bm->states.kv[0].scaled() && bm->states.kv[0].draft,
           "unsupported draft K/V cache stays binary16");
   api->close(bm);
 
@@ -1384,6 +1384,97 @@ void draft_kv_fp8_unsupported_falls_back_to_kv16() {
   require(api->open(&desc, &opts, &bm) != 0 && bm == nullptr &&
               std::string(api->last_error()).find("an FP8 KV cache needs") != std::string::npos,
           "a non-draft target attention block of 12 query heads per KV head still refuses kv_fp8=1");
+}
+
+// Phase 1 NVFP4 K/V rules: standard attention shapes accepted, unsupported shapes / HD=512 / QSA / RelAttn /
+// attention=head refused with explicit messages; bind_states keeps windows and block/DSpark/EAGLE-4 drafters binary16
+// while MTP follows target format unless draft_kv16 is set.
+void nvfp4_cache_shapes_and_refusals() {
+  {
+    flyx_bmodel m;
+    KvSpec k;
+    k.nkv = 4;
+    k.hd = 512;
+    k.fmt = kv_storage::KvFormat::nvfp4;
+    m.states.kv = {k};
+    AttnBlock a;
+    a.hd = 512;
+    a.rot = 128;
+    a.nh = 16;
+    a.nkv = 4;
+    a.kv = 0;
+    std::string why;
+    require(!supported(&m, a, &why) && why.find("an NVFP4 KV cache needs") != std::string::npos,
+            ("NVFP4 at head dim 512 is refused: " + why).c_str());
+    a.hd = m.states.kv[0].hd = 256;
+    a.rot = 64;
+    require(supported(&m, a, &why), "NVFP4 at head dim 256, 4 query heads per KV head");
+    a.hd = m.states.kv[0].hd = 128;
+    a.nh = 40;
+    a.nkv = m.states.kv[0].nkv = 8;
+    require(!supported(&m, a, &why) && why.find("an NVFP4 KV cache needs") != std::string::npos &&
+                why.find("5 (40 over 8) at head dim 128") != std::string::npos,
+            ("NVFP4 with 5 query heads per KV head is refused: " + why).c_str());
+    a.nh = 16;
+    a.nkv = m.states.kv[0].nkv = 2;
+    a.index_state = 0;
+    a.scale = 1.f / std::sqrt(128.f);
+    require(!supported(&m, a, &why) &&
+                why.find("NVFP4 K/V on a sparse (QSA) attention layer is not supported yet") != std::string::npos,
+            ("NVFP4 on a QSA layer is refused: " + why).c_str());
+    RelAttnBlock r;
+    r.hd = 128;
+    r.nh = 16;
+    r.nkv = 2;
+    r.d_rel = 16;
+    r.conv = 4;
+    r.kv = 0;
+    require(!supported(&m, r, &why) &&
+                why.find("Inkling-2's relative attention reads FP8 or binary16 K/V") != std::string::npos,
+            ("NVFP4 on RelAttn is refused: " + why).c_str());
+    BackendOptions head_opt;
+    head_opt.kernels.attention = kAttnPerHead;
+    flyx_bmodel mh(head_opt);
+    mh.states.kv = {m.states.kv[0]};
+    a.index_state = -1;
+    require(!supported(&mh, a, &why) &&
+                why.find("attention=head reads binary16 K/V caches only") != std::string::npos,
+            ("NVFP4 with attention=head is refused: " + why).c_str());
+  }
+  // bind_states: target global -> nvfp4, DFlash2/EAGLE-4 -> binary16, MTP -> nvfp4 unless draft_kv16.
+  {
+    flyx_state states[4]{};
+    // 0: target global
+    states[0].kind = FLYX_STATE_KV, states[0].layers = 1, states[0].n_kv = 2, states[0].head_dim = 128, states[0].draft = 0;
+    // 1: DFlash2 drafter
+    states[1].kind = FLYX_STATE_KV, states[1].layers = 1, states[1].n_kv = 2, states[1].head_dim = 128, states[1].draft = 1;
+    // 2: EAGLE-4 drafter
+    states[2].kind = FLYX_STATE_KV, states[2].layers = 1, states[2].n_kv = 2, states[2].head_dim = 128, states[2].draft = 1;
+    // 3: MTP draft layer
+    states[3].kind = FLYX_STATE_KV, states[3].layers = 1, states[3].n_kv = 2, states[3].head_dim = 128, states[3].draft = 1;
+    flyx_block blks[3]{};
+    blks[0].kind = FLYX_BLOCK_DFLASH2, blks[0].dflash2.kv = 1;
+    blks[1].kind = FLYX_BLOCK_EAGLE4, blks[1].eagle4.kv = 2;
+    blks[2].kind = FLYX_BLOCK_ATTN, blks[2].attn.kv = 3, blks[2].attn.n_heads = 16, blks[2].attn.n_kv = 2,
+    blks[2].attn.head_dim = 128;
+    flyx_model_desc d{};
+    d.states = states, d.n_states = 4, d.blocks = blks, d.n_blocks = 3;
+
+    flyx_bmodel m;
+    m.kv_format = kv_storage::KvFormat::nvfp4;
+    bind_states(&m, d);
+    require(m.states.kv.size() == 4 && m.states.kv[0].nvfp4() && !m.states.kv[1].scaled() &&
+                !m.states.kv[2].scaled() && m.states.kv[3].nvfp4(),
+            "bind_states: target & MTP take NVFP4 while DFlash2/EAGLE-4 stay binary16");
+
+    BackendOptions d16;
+    d16.draft_kv16 = true;
+    flyx_bmodel m16(d16);
+    m16.kv_format = kv_storage::KvFormat::nvfp4;
+    bind_states(&m16, d);
+    require(m16.states.kv[0].nvfp4() && !m16.states.kv[3].scaled(),
+            "bind_states: draft_kv16 keeps MTP binary16 under NVFP4");
+  }
 }
 
 // A sparse attention block (a QSA layer's) keeps the head dims its kernels have instances of: 512, which an attention
@@ -3425,7 +3516,7 @@ void prefill_quote_dry_sizing() {
     KvSpec kv;
     kv.nkv = nkv;
     kv.hd = hd;
-    kv.fp8 = true;
+    kv.fmt = kv_storage::KvFormat::fp8;
     m.states.kv = {kv};
     m.states.gdn = {GdnDims{16, 48, 128, 128, 4}};
     m.hidden = hidden;
@@ -5618,7 +5709,8 @@ void per_cache_nonuniform_kv() {
   flyx_bmodel m(options);
   m.hidden = 256;
   m.vocab = 64;
-  m.states.kv = {KvSpec{1, 2, 128, false, false, 0}, KvSpec{1, 2, 128, false, false, 0}};
+  m.states.kv = {KvSpec{1, 2, 128, kv_storage::KvFormat::binary16, false, 0},
+                 KvSpec{1, 2, 128, kv_storage::KvFormat::binary16, false, 0}};
   AttnBlock a0{};
   a0.kv = 0;
   a0.nh = 8;
@@ -6193,6 +6285,7 @@ int main(int argc, char** argv) {
     clustered_assistant_head();
     sign_head_widths();
     fp8_cache_shapes();
+    nvfp4_cache_shapes_and_refusals();
     target_kv_fp8_unsupported_shape();
     draft_kv_fp8_unsupported_falls_back_to_kv16();
     sparse_attention_head_dim();

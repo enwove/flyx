@@ -46,28 +46,28 @@ bool own_layout_of(const flyx_seq* s) { return s && s->paged_kv_mode == FLYX_PAG
 // A use of kb's own-layout K/V planes (a pass step's, a round's) needs the live record to lay them out as the binding
 // does (kv_plane_fit.h kv_plane_live): else the walk's ranges and the kernels' addresses name different bytes.
 struct OwnPlanes {
-  bool fp8, ring;
+  bool scaled, ring;
   size_t slots, srow;
 };
 OwnPlanes own_planes(const KvBuf& kb) {
   OwnPlanes o;
-  o.fp8 = kb.paged_k_scale_off > 0;
+  o.scaled = kb.paged_k_scale_off > 0;
   o.ring = kb.ring > 0;
   o.slots = size_t(std::max(o.ring ? kb.ring : kb.cap, 0));
-  o.srow = o.fp8 ? size_t(std::max(kb.nkv, 0)) * sizeof(float) : 0;
+  o.srow = o.scaled ? size_t(std::max(kb.nkv, 0)) * sizeof(float) : 0;
   return o;
 }
 bool own_planes_live(const ObjectTable& table, const KvBuf& kb) {
   const OwnPlanes o = own_planes(kb);
-  return kv_plane_live(table.get(kb.paged_k_id).logical_bytes, o.slots, kb.row, o.fp8, o.srow, o.ring) &&
-         kv_plane_live(table.get(kb.paged_v_id).logical_bytes, o.slots, kb.row, o.fp8, o.srow, o.ring);
+  return kv_plane_live(table.get(kb.paged_k_id).logical_bytes, o.slots, kb.row, o.scaled, o.srow, o.ring) &&
+         kv_plane_live(table.get(kb.paged_v_id).logical_bytes, o.slots, kb.row, o.scaled, o.srow, o.ring);
 }
 void require_own_planes(const ObjectTable& table, const KvBuf& kb) {
   const OwnPlanes o = own_planes(kb);
   for (const int id : {kb.paged_k_id, kb.paged_v_id}) {
     const ObjectRecord& rec = table.get(id);
-    if (!kv_plane_live(rec.logical_bytes, o.slots, kb.row, o.fp8, o.srow, o.ring))
-      throw mismatch(rec, kv_plane_live_need(rec.logical_bytes, o.slots, kb.row, o.fp8, o.srow, o.ring));
+    if (!kv_plane_live(rec.logical_bytes, o.slots, kb.row, o.scaled, o.srow, o.ring))
+      throw mismatch(rec, kv_plane_live_need(rec.logical_bytes, o.slots, kb.row, o.scaled, o.srow, o.ring));
   }
 }
 

@@ -27,14 +27,23 @@ constexpr int kNkv = 2, kHd = 64;
 constexpr int64_t kPositions = 64;
 
 struct Layout {
-  bool fp8;
+  flyx::kv_storage::KvFormat fmt;
+  bool fp8;  // has scale plane (FP8 or NVFP4)
   size_t plane_row, scale_row;
   size_t row_all() const { return plane_row + (fp8 ? scale_row : 0); }
+  const char* label() const {
+    return fmt == flyx::kv_storage::KvFormat::nvfp4 ? "nvfp4: "
+           : fmt == flyx::kv_storage::KvFormat::fp8 ? "fp8: "
+                                                    : "binary16: ";
+  }
 };
 
-// The two layouts a visit's cache takes: binary16 K/V (no scales), fp8 K/V with a float scale a head.
-constexpr Layout kBf16{false, size_t(kNkv) * kHd * 2, 0};
-constexpr Layout kFp8{true, size_t(kNkv) * kHd, size_t(kNkv) * sizeof(float)};
+// The three layouts a visit's cache takes: binary16 K/V (no scales), fp8 K/V and nvfp4 K/V with a float scale a head.
+constexpr Layout kBf16{flyx::kv_storage::KvFormat::binary16, false, size_t(kNkv) * kHd * 2, 0};
+constexpr Layout kFp8{flyx::kv_storage::KvFormat::fp8, true, size_t(kNkv) * kHd, size_t(kNkv) * sizeof(float)};
+constexpr Layout kNvfp4{flyx::kv_storage::KvFormat::nvfp4, true,
+                        size_t(flyx::kv_storage::row_bytes(kNkv, kHd, flyx::kv_storage::KvFormat::nvfp4)),
+                        size_t(kNkv) * sizeof(float)};
 
 KvPlaneObject object(const Layout& l, size_t slots, size_t va = kGranule) { return {slots * l.row_all(), va}; }
 
@@ -45,7 +54,7 @@ bool has(const std::string& s, const std::string& part) { return s.find(part) !=
 // end (data plane of the declared slots, then the positions' scales) fit the VA, while the cache's last data row lay
 // past the declared data plane (over the scale plane's first bytes when fp8).
 void short_by_one_refused() {
-  for (const Layout& l : {kBf16, kFp8}) {
+  for (const Layout& l : {kBf16, kFp8, kNvfp4}) {
     const KvPlaneObject k = object(l, kPositions - 1);
     const size_t old_end = size_t(kPositions - 1) * l.plane_row + size_t(kPositions) * (l.fp8 ? l.scale_row : 0);
     check(old_end <= k.va_bytes, "short: the VA alone would have passed it");
@@ -68,7 +77,7 @@ void short_by_one_refused() {
 
 // As many slots as positions, the VA no larger than the declaration: bound, the scale plane right after the data's.
 void equal_bound() {
-  for (const Layout& l : {kBf16, kFp8}) {
+  for (const Layout& l : {kBf16, kFp8, kNvfp4}) {
     const KvPlaneObject o{size_t(kPositions) * l.row_all(), size_t(kPositions) * l.row_all()};
     const KvPlanesFit r = fit_kv_planes(&o, &o, kPositions, l.plane_row, l.fp8, l.scale_row, false);
     check(r.bound && r.need.empty() && r.part == -1, "equal: as many slots as positions bind");
@@ -79,7 +88,7 @@ void equal_bound() {
 
 // More slots than positions (a linear cache): bound, each plane's scales after its own declared data plane.
 void more_bound() {
-  for (const Layout& l : {kBf16, kFp8}) {
+  for (const Layout& l : {kBf16, kFp8, kNvfp4}) {
     const KvPlaneObject k = object(l, 80), v = object(l, 96);
     const KvPlanesFit r = fit_kv_planes(&k, &v, kPositions, l.plane_row, l.fp8, l.scale_row, false);
     check(r.bound, "more: a linear cache binds to more slots than its positions");
@@ -92,7 +101,7 @@ void more_bound() {
 // A ring: exactly its slots, neither more nor fewer.
 void ring_exact() {
   constexpr int64_t kRing = 48;
-  for (const Layout& l : {kBf16, kFp8}) {
+  for (const Layout& l : {kBf16, kFp8, kNvfp4}) {
     const KvPlaneObject o = object(l, kRing);
     const KvPlanesFit r = fit_kv_planes(&o, &o, kRing, l.plane_row, l.fp8, l.scale_row, true);
     check(r.bound && r.k.slots == size_t(kRing), "ring: the manifest's slots bind");
@@ -109,7 +118,7 @@ void ring_exact() {
 
 // No K: not the manifest's visit (the old allocation serves it), no refusal.  A K without a V: refused, naming K.
 void missing_planes() {
-  for (const Layout& l : {kBf16, kFp8}) {
+  for (const Layout& l : {kBf16, kFp8, kNvfp4}) {
     const KvPlaneObject o = object(l, kPositions);
     const KvPlanesFit none = fit_kv_planes(nullptr, nullptr, kPositions, l.plane_row, l.fp8, l.scale_row, false);
     check(!none.bound && none.need.empty() && none.part == -1, "missing: no K plane leaves the visit unbound");
@@ -183,7 +192,7 @@ WalkPlane walk_plane(const Layout& l, int window, int64_t kv_cap) {
   c.head_dim = kHd;
   c.window = window;
   fi::ManifestRequest req;
-  req.kv_format = l.fp8 ? flyx::kv_storage::KvFormat::fp8 : flyx::kv_storage::KvFormat::binary16;
+  req.kv_format = l.fmt;
   req.context = kv_cap;
   auto g = std::make_shared<fi::SessionKvGeometry>();
   g->kv_cap = kv_cap;
@@ -202,8 +211,8 @@ WalkPlane walk_plane(const Layout& l, int window, int64_t kv_cap) {
 // declare (they lay out kShortCap slots: the walk maps, pulls and writes back only those), so the scales its kernels
 // write are never written back, and read pages no plan of its maps.  The own fit puts them where the walk does.
 void owner_short_after_long() {
-  for (const Layout& l : {kBf16, kFp8}) {
-    const std::string at = l.fp8 ? "fp8: " : "binary16: ";
+  for (const Layout& l : {kBf16, kFp8, kNvfp4}) {
+    const std::string at = l.label();
     const WalkPlane own = walk_plane(l, 0, kShortCap);
     check(own.slots == kShortCap && own.bytes == uint64_t(kShortCap) * l.row_all(),
           at + "short after long: the walk lays the session's planes out for its own kv_cap");
@@ -241,8 +250,8 @@ void owner_short_after_long() {
 // The LIVE fit refused it ("at least" its slots); the own fit binds it; a VA one byte short of its own layout is still
 // refused (a key's reservation never grows: nothing binds past it), whatever the record declares.
 void owner_long_after_short() {
-  for (const Layout& l : {kBf16, kFp8}) {
-    const std::string at = l.fp8 ? "fp8: " : "binary16: ";
+  for (const Layout& l : {kBf16, kFp8, kNvfp4}) {
+    const std::string at = l.label();
     const WalkPlane own = walk_plane(l, 0, kLongCap);
     const size_t va = granules(size_t(kLongCap) * l.row_all());
     const KvPlaneObject rec = object(l, size_t(kShortCap), va);
@@ -276,8 +285,8 @@ void owner_long_after_short() {
 // the session's ring; its use needs exactly that ring.
 void owner_ring() {
   constexpr int kWindow = 1024;
-  for (const Layout& l : {kBf16, kFp8}) {
-    const std::string at = l.fp8 ? "fp8: " : "binary16: ";
+  for (const Layout& l : {kBf16, kFp8, kNvfp4}) {
+    const std::string at = l.label();
     const WalkPlane own = walk_plane(l, kWindow, kShortCap);
     const int64_t ring = fi::op_sizing::window_ring_slots(kWindow, 0, kRowsCap, kWideRows, kShortCap);
     check(ring > 0 && own.slots == ring, at + "ring: the walk's ring is window_ring_slots of the session's own");
@@ -301,7 +310,7 @@ void owner_ring() {
 // whole slots never; no slot bytes never.
 void live_table() {
   constexpr size_t kSlots = 64;
-  for (const Layout& l : {kBf16, kFp8}) {
+  for (const Layout& l : {kBf16, kFp8, kNvfp4}) {
     const size_t own = kSlots * l.row_all();
     check(kv_plane_live(own, kSlots, l.plane_row, l.fp8, l.scale_row, false), "live: the same slots");
     check(kv_plane_live(own + l.row_all(), kSlots, l.plane_row, l.fp8, l.scale_row, false) == !l.fp8,

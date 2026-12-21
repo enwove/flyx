@@ -62,10 +62,13 @@ struct Adapters {
 // layers, written by one kernel).  Positional: rollback only moves the position.
 struct KvSpec {
   int layers = 1, nkv = 0, hd = 0;
-  bool fp8 = false;    // e4m3 with a scale per position and KV head (one cache only)
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;  // binary16, FP8, or NVFP4 (one cache only)
   bool draft = false;  // only drafting reads it (the MTP layer's): on the device, never in tiers
   int window = 0;      // >0: sliding-window ring cache kept on device (never tiered)
   bool sparse = false;
+  bool fp8() const { return fmt == kv_storage::KvFormat::fp8; }
+  bool nvfp4() const { return fmt == kv_storage::KvFormat::nvfp4; }
+  bool scaled() const { return fmt != kv_storage::KvFormat::binary16; }
 };
 // Recurrent state of a depthwise ShortConv layer (Inkling-2): (conv - 1) x channels window
 // in FLYX_ROUND_SLOTS slots, round replay inputs, and checkpoint copies.
@@ -633,6 +636,7 @@ struct KvBuf {
   void *vk = nullptr, *vv = nullptr;
   int device_positions = 0, cap = 0;
   size_t row = 0;  // bytes a position of k (and of v)
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;
   int slot = -1;   // the staging k's view maps (flyx_seq::staging; v's is its own of the same parity)
   // The positions past device_positions the staging holds (fewer than the host part's with strata
   // attention); and the stagings of each parity a prefill's windows of keys take (k's index, k's and v's memory).
@@ -705,6 +709,7 @@ struct KvBuf {
     KvRef r{k, v, ks, vs, kq, vq, kqs, vqs, bits, words, grid, hot_tag, hot_claim, hot, hot_bits,
             (vk || pageable) ? device_positions : INT32_MAX, pageable ? page_ring : ring,
             pageable ? device_positions : sink};
+    r.fmt = fmt;
     if (ks_host) r.ks_far = ks_host, r.vs_far = vs_host, r.scale_split = device_positions;
     r.hot_scale = hot_scale;
     if (pageable) r.page_ctx = page_ctx, r.ring_safe = page_safe, r.ring_pad = page_ring_base - device_positions;
@@ -717,6 +722,7 @@ struct KvBuf {
   KvRef staged() const {
     if (!vk) return ref();
     KvRef r{vk, vv, ks, vs};
+    r.fmt = fmt;
     if (ks_host || ks_page) {
       r.ks_far = scales_from(vks, device_positions), r.vs_far = scales_from(vvs, device_positions);
       r.scale_split = device_positions;
