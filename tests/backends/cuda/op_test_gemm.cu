@@ -1,13 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Kernel tests: bf16 GEMMs: every path against linear, and the SwiGLU epilogue; NVFP4 weights' wide-tile TMA decode
-// GEMM and weights-as-A decode GEMM against float64 and the plain kernel's bits; the NVFP4 decode gate|up GEMM's GLU
-// epilogue against the GEMM and swiglu_split.
+// Kernel tests: bf16 GEMMs: every path against linear, and the SwiGLU epilogue; the prefill GEMM's configurations
+// against each other on a pass's shapes; NVFP4 weights' wide-tile TMA decode GEMM and weights-as-A decode GEMM
+// against float64 and the plain kernel's bits; the NVFP4 decode gate|up GEMM's GLU epilogue against the GEMM and
+// swiglu_split.
 #include "tests/backends/cuda/op_test.cuh"
 
 #include <set>
 #include <tuple>
 #include <utility>
 
+#include "backends/cuda/kernels/gemm_internal.h"
 #include "flyx/gemm_tables.inc"
 
 namespace flyx::optest {
@@ -1020,6 +1022,305 @@ void test_gemm_glu(int M, int I, int K) {
              down(dz2, size_t(M) * H), 0);
     }
   }
+}
+
+namespace {
+// Values in [-span, span) from a hash of the index and a seed, made on the device (inputs too large to draw on the
+// host).
+__device__ __forceinline__ float hashed(size_t i, uint32_t seed, float span) {
+  uint32_t h = uint32_t(i) * 2654435761u ^ (seed + uint32_t(i >> 32) * 0x9e3779b9u);
+  h ^= h >> 15;
+  h *= 2246822519u;
+  h ^= h >> 13;
+  h *= 3266489917u;
+  h ^= h >> 16;
+  return span * (float(h >> 8) * (2.f / 16777216.f) - 1.f);
+}
+__global__ void k_fill_hashed(float* p, size_t n, uint32_t seed, float span) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    p[i] = hashed(i, seed, span);
+}
+__global__ void k_fill_hashed_bf16(bf16* p, size_t n, uint32_t seed, float span) {
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    p[i] = __float2bfloat16_rn(hashed(i, seed, span));
+}
+__global__ void k_words_differ(const uint32_t* a, const uint32_t* b, size_t n, unsigned long long* count) {
+  unsigned long long d = 0;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    d += a[i] != b[i];
+  for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+  if ((threadIdx.x & 31) == 0 && d) atomicAdd(count, d);
+}
+// The 32-bit words of `bytes` (a multiple of 4) where a and b differ, counted on the device.
+size_t words_differ(const void* a, const void* b, size_t bytes, unsigned long long* count) {
+  CK(cudaMemset(count, 0, sizeof(*count)));
+  k_words_differ<<<1024, 256>>>(static_cast<const uint32_t*>(a), static_cast<const uint32_t*>(b), bytes / 4, count);
+  unsigned long long d = 0;
+  CK(cudaMemcpy(&d, count, sizeof(d), cudaMemcpyDeviceToHost));
+  return size_t(d);
+}
+}  // namespace
+
+// The prefill GEMM's configurations on a pass's shapes (numerics.md gemm_tc: C, K), bit for bit on the device (the
+// output poisoned before each launch, compared there): a pass's rows are configuration 0's first rows at the most
+// rows.  Qwen3.8-27B's five GEMMs at 4096, 3968, 3392 and 1600 rows (a long prompt's passes), plain, accumulating and
+// with the gate's activation in the epilogue, on configuration kTcTma, whose units there are full tiles, a last
+// m-tile of 128 rows or fewer paired across column tiles, and a last partial wave in halves.  Odd shapes at 17 to
+// 4096 rows on every configuration: weight boxes past N (300, 130 and 64 columns, 2 I = 2000), an odd count of column
+// tiles (333, 16480), N odd, K of fewer k-tiles than the TMA pipeline's stages (64, 96), of one more (160) and no
+// multiple of 32 (136), either activation; y at an odd float offset and rows an odd count of floats apart.
+// gemm_tc_tma itself on each shape and row count: it runs where gemm_tc_tma_supported says, which a device that runs
+// the build's W4A4 GEMM must, and launches nothing elsewhere, nor for a call it cannot map.  With the probe's refusal
+// injected, configuration kTcTma's GEMMs keep their bits (on k_gemm_tc) and gemm_tc_tma launches nothing.
+// Configuration 0 against float64 on sampled outputs (1e-4 to K = 17408; with the activation 1e-2, its bf16
+// rounding).
+void test_gemm_tc_units() {
+  std::printf("the prefill GEMM's configurations on a pass's shapes\n");
+  struct S {
+    const char* name;
+    int N, K;
+    bool glu, acc;
+    int act;                       // glu: the gate's activation
+    const std::vector<int>* rows;  // the most first
+    bool every;                    // every configuration at every row count; else kTcTma's alone
+  };
+  const std::vector<int> passes = {4096, 3968, 3392, 1600}, odd = {4096, 1000, 300, 129, 128, 77, 33, 17},
+                         odd_wide = {1000, 300, 129, 128, 77, 33, 17};
+  constexpr int kSilu = FLYX_MOE_SWIGLU, kGelu = FLYX_MOE_GELU_TANH;
+  const S shapes[] = {{"gate|up", 34816, 5120, true, false, kSilu, &passes, false},
+                      {"down", 5120, 17408, false, true, kSilu, &passes, false},
+                      {"gdn in", 16480, 5120, false, false, kSilu, &passes, false},
+                      {"q|k|v|gate", 14336, 5120, false, false, kSilu, &passes, false},
+                      {"out", 5120, 6144, false, true, kSilu, &passes, false},
+                      {"N 333", 333, 256, false, true, kSilu, &odd, true},
+                      {"N 300", 300, 128, false, true, kSilu, &odd, true},
+                      {"N 130", 130, 96, false, false, kSilu, &odd, true},
+                      {"N 64", 64, 2560, false, true, kSilu, &odd, true},
+                      {"I 1000", 2000, 512, true, false, kSilu, &odd, true},
+                      {"I 64", 128, 256, true, false, kGelu, &odd, true},
+                      {"I 192", 384, 160, true, false, kGelu, &odd, true},
+                      {"K 64", 640, 64, false, false, kSilu, &odd, true},
+                      {"K 136", 200, 136, false, true, kSilu, &odd, true},
+                      {"16480 x 96", 16480, 96, false, true, kSilu, &odd_wide, true}};
+  const int most = 4096, k_most = 17408;
+  const size_t bytes = scratch_bytes(most, k_most, false);
+  void* mem = dev<unsigned char>(bytes);
+  const Scratch sc = scratch_in(mem, bytes, most, k_most, false);
+  Launch L = TL;
+  L.scratch = &sc;
+  auto* count = dev<unsigned long long>(1);
+  const bool tma = gemm_tc_tma_supported();
+  {
+    const bool ok = tma == gemm_w4a4_supported();
+    std::printf("  %-4s gemm_tc_tma's kernels run on this device (%s) as the build's W4A4 GEMM's do\n",
+                ok ? "ok" : "FAIL", tma ? "yes" : "no");
+    g_fail += !ok;
+  }
+  long direct_calls = 0, direct_runs = 0;
+  for (const S& s : shapes) {
+    seed("gemm tc units", s.N, s.K);
+    const int M0 = s.rows->front(), I = s.N / 2;
+    const size_t out_cols = s.glu ? size_t(I) : size_t(s.N), elem = s.glu ? 2 : 4;
+    Launch Ls = L;
+    Ls.glu_act = s.act;
+    bf16* w = dev<bf16>(size_t(s.N) * s.K);
+    k_fill_hashed_bf16<<<1024, 256>>>(w, size_t(s.N) * s.K, uint32_t(rng()), std::sqrt(3.f / s.K));
+    float *x = nullptr, *y0 = nullptr, *y = nullptr;
+    const uint32_t xs = uint32_t(rng());
+    if (s.glu) {
+      k_fill_hashed_bf16<<<1024, 256>>>(sc.abuf, size_t(M0) * s.K, xs, 2.f);  // the staged rows gemm_glu_staged reads
+    } else {
+      x = dev<float>(size_t(M0) * s.K);
+      k_fill_hashed<<<1024, 256>>>(x, size_t(M0) * s.K, xs, 2.f);
+      y = dev<float>(size_t(M0) * s.N);
+      if (s.acc) {
+        y0 = dev<float>(size_t(M0) * s.N);
+        k_fill_hashed<<<1024, 256>>>(y0, size_t(M0) * s.N, uint32_t(rng()), 1.f);
+      }
+    }
+    void* out = s.glu ? static_cast<void*>(sc.glu) : static_cast<void*>(y);
+    // The output as a launch finds it: the values it adds onto, or bytes no GEMM leaves (a launch that wrote nothing
+    // differs).
+    auto reset = [&](int M) {
+      const size_t n = size_t(M) * out_cols * elem;
+      if (s.acc) CK(cudaMemcpy(y, y0, n, cudaMemcpyDeviceToDevice));
+      else CK(cudaMemset(out, 0xFF, n));
+      return n;
+    };
+    auto run = [&](int cfg, int M) {  // as the engine runs a configuration
+      const size_t n = reset(M);
+      if (s.glu) gemm_glu_staged(w, nullptr, nullptr, nullptr, I, s.K, M, Ls, cfg);
+      else gemm_tc(x, s.K, w, s.N, s.K, y, s.N, M, s.acc, Ls, cfg);
+      CK(cudaGetLastError());
+      return n;
+    };
+    void* ref = dev<unsigned char>(size_t(M0) * out_cols * elem);
+    CK(cudaMemcpy(ref, out, run(0, M0), cudaMemcpyDeviceToDevice));
+    // configuration 0 at sampled outputs against float64 of its bf16 inputs (and y0, accumulating; the activation)
+    double err = 0, scale = 1e-30;
+    for (int i = 0; i < 16; ++i) {
+      const int r = int(rng() % uint32_t(M0)), c = int(rng() % uint32_t(out_cols));
+      auto row = [&](const bf16* p, size_t off) {
+        std::vector<uint16_t> h(s.K);
+        CK(cudaMemcpy(h.data(), p + off, size_t(s.K) * 2, cudaMemcpyDeviceToHost));
+        Vec v(s.K);
+        for (int k = 0; k < s.K; ++k) v[k] = from_bf16(h[k]);
+        return v;
+      };
+      Vec a(s.K);
+      if (s.glu) {
+        a = row(sc.abuf, size_t(r) * s.K);
+      } else {
+        std::vector<float> h(s.K);
+        CK(cudaMemcpy(h.data(), x + size_t(r) * s.K, size_t(s.K) * 4, cudaMemcpyDeviceToHost));
+        for (int k = 0; k < s.K; ++k) a[k] = from_bf16(to_bf16(h[k]));
+      }
+      auto dot = [&](int n) {
+        const Vec b = row(w, size_t(n) * s.K);
+        double d = 0;
+        for (int k = 0; k < s.K; ++k) d += a[k] * b[k];
+        return d;
+      };
+      double want = 0, got = 0;
+      if (s.glu) {
+        want = ops::glu_act(s.act, dot(c)) * dot(I + c);
+        uint16_t h = 0;
+        CK(cudaMemcpy(&h, static_cast<bf16*>(ref) + size_t(r) * I + c, 2, cudaMemcpyDeviceToHost));
+        got = from_bf16(h);
+      } else {
+        want = dot(c);
+        if (s.acc) {
+          float h0 = 0;
+          CK(cudaMemcpy(&h0, y0 + size_t(r) * s.N + c, 4, cudaMemcpyDeviceToHost));
+          want += h0;
+        }
+        float h = 0;
+        CK(cudaMemcpy(&h, static_cast<float*>(ref) + size_t(r) * s.N + c, 4, cudaMemcpyDeviceToHost));
+        got = h;
+      }
+      err = std::max(err, std::fabs(got - want));
+      scale = std::max(scale, std::fabs(want));
+    }
+    // the activation: its bf16 rounding; float32 sums over K up to 17408
+    const double tol = s.glu ? 1e-2 : 1e-4;
+    bool same = err / scale <= tol;
+    std::string what;
+    int runs = 0;
+    auto compare = [&](const char* who, int cfg, int M, size_t n) {
+      const size_t d = words_differ(out, ref, n, count);
+      same &= d == 0;
+      ++runs;
+      if (d) what += std::string(" ") + who + " " + std::to_string(cfg) + " at " + std::to_string(M) + " rows: " +
+                     std::to_string(d) + " words differ;";
+    };
+    for (int M : *s.rows) {
+      for (int c = s.every ? 0 : kTcTma; c < (s.every ? kTcConfigs : kTcTma + 1); ++c)
+        if (c != 0 || M != M0) compare("configuration", c, M, run(c, M));
+      // gemm_tc_tma on the rows the launches above staged (the first M of the most)
+      const size_t n = reset(M);
+      const bool ran = gemm_tc_tma(sc.abuf, w, s.N, s.K, y, s.N, M, s.acc, Ls.st, s.glu ? sc.glu : nullptr, s.act);
+      CK(cudaGetLastError());
+      ++direct_calls;
+      direct_runs += ran;
+      if (ran) compare("gemm_tc_tma, configuration", kTcTma, M, n);
+      else if (s.acc) same &= words_differ(y, y0, n, count) == 0;  // nothing launched: y as it was
+    }
+    std::printf("  %-4s %s %d x %d%s, %d launches at %zu row counts: configuration 0's bits (sampled rel err %.1e)%s\n",
+                same ? "ok" : "FAIL", s.name, s.N, s.K,
+                s.glu ? (s.act == kGelu ? " (GELU)" : " (SwiGLU)") : s.acc ? " (+=)" : "", runs, s.rows->size(),
+                err / scale, what.c_str());
+    g_fail += !same;
+    for (void* p : {static_cast<void*>(w), static_cast<void*>(x), static_cast<void*>(y0), static_cast<void*>(y), ref})
+      if (p) CK(cudaFree(p));
+  }
+  {
+    const bool ok = tma ? direct_runs == direct_calls : direct_runs == 0;
+    std::printf("  %-4s gemm_tc_tma ran %ld of its %ld calls: %s\n", ok ? "ok" : "FAIL", direct_runs, direct_calls,
+                tma ? "all, as the device runs its kernels" : "none, as the device or the build has no kernel of it");
+    g_fail += !ok;
+  }
+  {
+    seed("gemm tc units, y");
+    const int M = 300, N = 640, K = 256, pad = 3;
+    const size_t room = size_t(M) * (N + pad) + 1;
+    bf16* w = dev<bf16>(size_t(N) * K);
+    float *x = dev<float>(size_t(M) * K), *y0 = dev<float>(size_t(M) * N), *y1 = dev<float>(room);
+    k_fill_hashed_bf16<<<1024, 256>>>(w, size_t(N) * K, uint32_t(rng()), std::sqrt(3.f / K));
+    k_fill_hashed<<<1024, 256>>>(x, size_t(M) * K, uint32_t(rng()), 2.f);
+    gemm_tc(x, K, w, N, K, y0, N, M, false, L, 0);
+    const std::vector<uint32_t> want = bits_of(y0, size_t(M) * N);
+    // Whether the rows at y, ld floats apart, are configuration 0's and every other float as poison left it.
+    auto rows_same = [&](const float* yv, int ld) {
+      const std::vector<uint32_t> got = bits_of(y1, room);
+      const size_t at = size_t(yv - y1);
+      for (size_t i = 0; i < room; ++i) {
+        const size_t r = i < at ? size_t(M) : (i - at) / ld, c = i < at ? 0 : (i - at) % ld;
+        if (got[i] != (r < size_t(M) && c < size_t(N) ? want[r * N + c] : 0xFFFFFFFFu)) return false;
+      }
+      return true;
+    };
+    auto poison = [&] { CK(cudaMemset(y1, 0xFF, room * 4)); };
+    // y one float into its buffer (4-byte aligned, not 8), then rows an odd count of floats apart
+    bool same = true, direct = true;
+    for (int v = 0; v < 2; ++v) {
+      float* yv = y1 + (v == 0 ? 1 : 0);
+      const int ld = v == 0 ? N : N + pad;
+      for (int c = 0; c < kTcConfigs; ++c) {
+        poison();
+        gemm_tc(x, K, w, N, K, yv, ld, M, false, L, c);
+        CK(cudaGetLastError());
+        same &= rows_same(yv, ld);
+      }
+      poison();
+      const bool ran = gemm_tc_tma(sc.abuf, w, N, K, yv, ld, M, false, L.st);
+      CK(cudaGetLastError());
+      direct &= ran == tma && (!ran || rows_same(yv, ld));
+    }
+    std::printf("  %-4s y at an odd float offset and rows %d floats apart, %d x %d, %d rows: every configuration "
+                "gives configuration 0's bits and writes no other float\n", same ? "ok" : "FAIL", N + pad, N, K, M);
+    std::printf("  %-4s ... and gemm_tc_tma, where it runs\n", direct ? "ok" : "FAIL");
+    g_fail += !same + !direct;
+    // Calls gemm_tc_tma cannot map launch nothing: rows or weights off a 16-byte boundary, K no multiple of 8, a
+    // gate|up weight of I % 8 != 0.
+    poison();
+    const bool mapped = gemm_tc_tma(sc.abuf + 4, w, N, K, y1, N, M - 1, false, L.st) ||
+                        gemm_tc_tma(sc.abuf, w + 4, N - 1, K, y1, N, M, false, L.st) ||
+                        gemm_tc_tma(sc.abuf, w, N, K - 4, y1, N, M, false, L.st) ||
+                        gemm_tc_tma(sc.abuf, w, N - 8, K, nullptr, 0, M, false, L.st, sc.glu);
+    CK(cudaGetLastError());
+    const std::vector<uint32_t> left = bits_of(y1, room);
+    const bool none = !mapped && std::all_of(left.begin(), left.end(), [](uint32_t v) { return v == 0xFFFFFFFFu; });
+    std::printf("  %-4s gemm_tc_tma launches nothing for rows or weights off a 16-byte boundary, K %% 8 != 0, "
+                "I %% 8 != 0\n", none ? "ok" : "FAIL");
+    g_fail += !none;
+    // The device's probe refusing the kernels (injected, as a driver that loads no image of them): configuration
+    // kTcTma's GEMMs keep their bits and gemm_tc_tma launches nothing; the device's own answer after.
+    gemm_tc_tma_probe_fault_for_test(true);
+    const bool refused = !gemm_tc_tma_supported();
+    poison();
+    gemm_tc(x, K, w, N, K, y1, N, M, false, L, kTcTma);
+    CK(cudaGetLastError());
+    const bool kept = rows_same(y1, N);
+    poison();
+    const bool ran = gemm_tc_tma(sc.abuf, w, N, K, y1, N, M, false, L.st);
+    CK(cudaGetLastError());
+    const std::vector<uint32_t> after = bits_of(y1, room);
+    const bool idle = !ran && std::all_of(after.begin(), after.end(), [](uint32_t v) { return v == 0xFFFFFFFFu; });
+    gemm_tc_tma_probe_fault_for_test(false);
+    poison();
+    const bool back = gemm_tc_tma_supported() == tma &&
+                      gemm_tc_tma(sc.abuf, w, N, K, y1, N, M, false, L.st) == tma && (!tma || rows_same(y1, N));
+    CK(cudaGetLastError());
+    const bool ok = refused && kept && idle && back;
+    std::printf("  %-4s the probe refusing gemm_tc_tma's kernels: configuration %d the same bits, gemm_tc_tma "
+                "nothing launched; its own answer after (%d %d %d %d)\n", ok ? "ok" : "FAIL", kTcTma, int(refused),
+                int(kept), int(idle), int(back));
+    g_fail += !ok;
+    for (void* p : {static_cast<void*>(w), static_cast<void*>(x), static_cast<void*>(y0), static_cast<void*>(y1)})
+      CK(cudaFree(p));
+  }
+  CK(cudaFree(count));
+  CK(cudaFree(mem));
 }
 
 // A release build (FLYX_TUNE_CANDIDATES off) compiles a GEMM configuration only for the architectures whose tables

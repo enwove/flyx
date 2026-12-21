@@ -16,6 +16,7 @@
 //   cuda_op_test --filter gemma4                    Gemma 4's norms after projections, scales, GELU (tanh),
 //                                                   attn_prep, per-layer inputs, clustered head and experts
 //   cuda_op_test --filter moe_lora                  routed experts' adapters (Inkling-2's)
+//   cuda_op_test --filter gemm_tc                   the prefill GEMM's configurations on a long prompt's passes
 //
 // Inputs are random; weights and caches go through bf16 on both sides, so
 // the remaining difference is float32 arithmetic (and bf16 activations in the
@@ -69,6 +70,7 @@ void test_sublayer_boundary() {
 void test_inkling2_rounds() {
   test_inkling2_sublayer_seqs();
   test_rel_rounds();
+  test_gemm_tc_units();  // the prefill GEMM's configurations on a long prompt's passes (4096 rows of 17408 values)
 }
 
 void test_qsa_all() {
@@ -407,6 +409,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "nemotron_h") == 0) filtered_test = test_nemotron_h;
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
+    if (std::strcmp(argv[2], "gemm_tc") == 0) filtered_test = test_gemm_tc_units;
     if (std::strcmp(argv[2], "sampling") == 0) filtered_test = test_sampling_family;
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
@@ -423,7 +426,7 @@ int main(int argc, char** argv) {
                  "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
-                 "gemma4|nemotron_h|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp]\n");
+                 "gemma4|nemotron_h|moe_lora|prefill_shapes|gemm_tc|sampling|dense_cpu_mlp_exact|dense_cpu_mlp]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

@@ -823,4 +823,9 @@ void loop_ctrl_down(const LoopDown& d, int n, int rank, int rows, int H, cudaStr
                                                    rank, rows, 0, nullptr, 0, d);
 }
 
+// No build has gemm_tc_tma's kernel: nothing launched.
+bool gemm_tc_tma_supported() { return false; }
+bool gemm_tc_tma(const bf16*, const bf16*, int, int, float*, int, int, bool, cudaStream_t, bf16*, int) { return false; }
+void gemm_tc_tma_probe_fault_for_test(bool) {}
+
 }  // namespace flyx::cuda

@@ -42,6 +42,16 @@ void gemm_tc(const float* x, int ldx, const bf16* W, int N, int K, float* y, int
              const Launch& L, int cfg = -1);
 void gemm_fp4_tc(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,
                  int ldy, int M, bool accumulate, const Launch& L, int cfg = -1);
+// The configuration whose GEMMs of bf16 weights run on gemm_tc_tma's kernel where the device and the call allow it.
+constexpr int kTcTma = 8;
+// Whether the current device runs gemm_tc_tma's kernels (CC 12.0, sm_120a; false in builds without sm_120).
+bool gemm_tc_tma_supported();
+// bf16 rows a [M][K] against bf16 weights W [N][K] on a warp-specialized TMA pipeline (K % 8 == 0, a and W 16-byte
+// aligned): y [M][ldy] (=|+=) a W^T, or with glu (W a gate|up weight, N = 2 I, I % 8 == 0) glu [M][I] =
+// bf16(act(g) u), act glu_act, and y unused.  Every output the bits k_gemm_tc's configurations give it.  False,
+// launching nothing, where it cannot run.
+bool gemm_tc_tma(const bf16* a, const bf16* W, int N, int K, float* y, int ldy, int M, bool accumulate,
+                 cudaStream_t st, bf16* glu = nullptr, int glu_act = FLYX_MOE_SWIGLU);
 
 // Benchmarks: one of the compiled skinny configurations (tile, warps, unroll),
 // listed in backends/cuda/variants/candidates.toml; the carveout the options say (KernelOptions::skinny_l1), where
