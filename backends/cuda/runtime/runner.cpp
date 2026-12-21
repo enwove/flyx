@@ -2711,26 +2711,6 @@ bool same_target(const flyx_plan* a, const flyx_plan* b) {
   return true;
 }
 
-namespace {
-
-// The class of a round plan's target among the model's round plans: the plans whose rounds run the same nodes after
-// their drafting (same_target) share one number, which no later plan is given once they are freed.  0: a plan the
-// model keeps no count of.
-int target_class(flyx_bmodel* m, const flyx_plan* p) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
-  const auto it = m->round_graphs.find(p);
-  if (it == m->round_graphs.end()) return 0;
-  if (!it->second.target) {
-    for (const auto& [q, g] : m->round_graphs)
-      if (g.target && same_target(q, p)) {
-        it->second.target = g.target;
-        break;
-      }
-    if (!it->second.target) it->second.target = ++m->targets;
-  }
-  return it->second.target;
-}
-
 // A sequence's slice of the batch's rows, from row `first`; the scratch buffers (attention partials, the GEMM
 // staging) are shared, as one sequence's kernels at a time use them.
 RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
@@ -2761,6 +2741,26 @@ RowView slice(const RowView& v, const flyx_bmodel* m, int first) {
   }
   s.logits += r * size_t(m->vocab);
   return s;
+}
+
+namespace {
+
+// The class of a round plan's target among the model's round plans: the plans whose rounds run the same nodes after
+// their drafting (same_target) share one number, which no later plan is given once they are freed.  0: a plan the
+// model keeps no count of.
+int target_class(flyx_bmodel* m, const flyx_plan* p) {
+  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto it = m->round_graphs.find(p);
+  if (it == m->round_graphs.end()) return 0;
+  if (!it->second.target) {
+    for (const auto& [q, g] : m->round_graphs)
+      if (g.target && same_target(q, p)) {
+        it->second.target = g.target;
+        break;
+      }
+    if (!it->second.target) it->second.target = ++m->targets;
+  }
+  return it->second.target;
 }
 
 // batch_fault_for_test's point: the next round of several sequences that comes to it fails there, once, as a driver

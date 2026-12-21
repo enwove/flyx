@@ -1081,8 +1081,8 @@ if(TARGET flyx-cuda)
   # kernel of the backend runs there); skipped without nvidia-smi.
   add_test(NAME gpu_preflight COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gpu_preflight.py)
   set_tests_properties(gpu_preflight PROPERTIES FIXTURES_SETUP gpu_preflight SKIP_RETURN_CODE 77)
-  # Share compiled backend.cpp objects across the 10 CUDA runtime test executables (8 plain + 2 with
-  # FLYX_TEST_DEVICE_ALLOC) instead of recompiling backend.cpp ten times per build.
+  # Share compiled backend.cpp objects across the CUDA runtime test executables (the plain ones, and the two with
+  # FLYX_TEST_DEVICE_ALLOC) instead of recompiling backend.cpp for each of them per build.
   add_library(flyx_cuda_backend_test_obj OBJECT ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_link_libraries(flyx_cuda_backend_test_obj PRIVATE flyx_cuda_host flyx_core)
   add_library(flyx_cuda_backend_test_alloc_obj OBJECT ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
@@ -1220,6 +1220,19 @@ if(TARGET flyx-cuda)
   target_link_libraries(cuda_wide_batch_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_wide_batch cuda_wide_batch_test ${ASSETS})
   set_tests_properties(cuda_wide_batch PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
+  # Rounds of several sequences that draft with an EAGLE-4 chain: a round leaves of every sequence on the device what
+  # it leaves of its twin alone, bit for bit (its drafts, their margins, its chain's state, the drafter's K/V and
+  # ring) and the drafts' probabilities to the rounding of a sum, its ring entries and checkpoint bytes its twin's;
+  # chains of different widths, requests that sample, carry penalties, stop and choose under a mask, the oracle,
+  # lookup and plain rounds beside them, 16 rows and more, sixteen sequences; the drafter's linears NVFP4, bf16 and
+  # Q8_0 blocks, fused and generic, beside the NVFP4 copy, a sliding window, a target of attention alone.  The
+  # sequences' draft steps and their context run together: fewer kernels than the sequences' own, counted on the
+  # graphs that record the round's parts.  The backend is linked in: the state is read where it lies on the device.
+  add_executable(cuda_eagle4_batch_test backends/cuda/eagle4_batch_test.cpp
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(cuda_eagle4_batch_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_eagle4_batch cuda_eagle4_batch_test ${ASSETS})
+  set_tests_properties(cuda_eagle4_batch PROPERTIES FIXTURES_REQUIRED assets)
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.

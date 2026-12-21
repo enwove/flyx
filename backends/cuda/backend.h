@@ -2245,6 +2245,9 @@ struct RowView {
 };
 // The sequence's row buffers (its own when bufs is null, or the prefill buffers it borrows), on its stream.
 RowView rows_of(flyx_seq* s, RowBufs* bufs = nullptr);
+// A sequence's slice of the rows of a round of several sequences (v: all of them), from row `first`
+// (runtime/runner.cpp: launch_batch gives each sequence's pass its own).
+RowView slice(const RowView& v, const flyx_bmodel* m, int first);
 
 // Deferred post-sublayer ShortConv + residual update fused into the next sublayer's AttnRes + RMSNorm in rounds.
 struct PendingPostConv {
