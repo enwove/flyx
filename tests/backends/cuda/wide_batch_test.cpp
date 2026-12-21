@@ -98,6 +98,25 @@ Shared shared_of(Engine* e) {
   return B ? Shared{B->launched, B->rows, B->graphed} : Shared{};
 }
 
+// The model's count, from `before` to `after`, of `batches` batches of `rows` rows each, the same sequences and plans
+// every time.  together: it ran every batch's rows together, and rounds of them from the batch's graph where they
+// came BatchRounds::kGraphWarmHits times and more (the launch that captures it); else it ran none so, each batch one
+// sequence after the other.
+void counted(const Shared& before, const Shared& after, int batches, int rows, bool together,
+             const std::string& what) {
+  const long ran = after.rounds - before.rounds, ran_rows = after.rows - before.rows;
+  const long graphed = after.graphed - before.graphed;
+  if (together)
+    check(ran == batches && ran_rows == long(batches) * rows &&
+              (batches < int(cuda::BatchRounds::kGraphWarmHits) || graphed > 0),
+          what + ": the model ran each round's " + std::to_string(rows) + " rows together (" + std::to_string(ran) +
+              " of " + std::to_string(batches) + " rounds, " + std::to_string(ran_rows) + " rows; " +
+              std::to_string(graphed) + " of the rounds from a graph)");
+  else
+    check(ran == 0, what + ": the model ran each round's sequences one after the other (" + std::to_string(ran) +
+                        " rounds with their rows together)");
+}
+
 // The engine of a model file on the CUDA backend linked into this program, by the case's backend options (wide rows),
 // with lookup rounds and the drafter's chains; its K/V binary16 on the device, every position read.
 std::unique_ptr<Engine> load(const std::string& dir, const ModelCase& c) {
@@ -304,19 +323,12 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
         what + ": all a sequence said is plain decoding's by its request, a limit of its left out (" +
             of(held_same, held) + " sequences), and once stopped it says nothing in the rounds after (" +
             std::to_string(late) + " tokens)");
-  const long ran = after.rounds - before.rounds, ran_rows = after.rows - before.rows;
   if (!how.refused.empty())
-    check(refusals == batches && idle == batches && ran == 0,
+    check(refusals == batches && idle == batches && after.rounds == before.rounds,
           what + ": every batch is refused before a round of it went out (" + of(refusals, batches) +
               " refused naming " + how.refused + ", " + of(idle, batches) + " with nothing of a sequence's to read)");
-  else if (how.together)
-    check(ran == batches && ran_rows == long(batches) * rows,
-          what + ": the model ran each round's " + std::to_string(rows) + " rows together (" + of(ran, batches) +
-              " rounds, " + std::to_string(ran_rows) + " rows; " + std::to_string(after.graphed - before.graphed) +
-              " of the rounds from a graph)");
   else
-    check(ran == 0, what + ": the model ran each round's sequences one after the other (" + std::to_string(ran) +
-                        " rounds with their rows together)");
+    counted(before, after, batches, rows, how.together, what);
 }
 
 // A model's rounds of several sequences: of 16 rows and fewer, and of more; where the case says so (ModelCase::every)
