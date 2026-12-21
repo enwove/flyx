@@ -176,8 +176,10 @@ __device__ __forceinline__ void put_q8_pair_norm(const Out& o, int row, int grp,
   float m = fmaxf(fabsf(a), fabsf(b));
 #pragma unroll
   for (int s = 8; s >= 1; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
-  const float dg = m / 127.f;
-  const int pa = q8_of(a, dg), pb = q8_of(b, dg);
+  const float dg = q8_scale_of(m), v[2] = {a, b};
+  int p[2];
+  q8_of_group(v, dg, p);
+  const int pa = p[0], pb = p[1];
   const uint16_t packed =
       static_cast<uint16_t>(static_cast<uint8_t>(pa) | (static_cast<uint16_t>(static_cast<uint8_t>(pb)) << 8));
   if (!o.q8_sums) {
@@ -215,8 +217,10 @@ __device__ __forceinline__ void put_q8_quad_norm(const Out& o, int row, int grp,
   m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
   m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
   m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
-  const float dg = m / 127.f;
-  const int p0 = q8_of(a, dg), p1 = q8_of(b, dg), p2 = q8_of(c, dg), p3 = q8_of(d, dg);
+  const float dg = q8_scale_of(m), v[4] = {a, b, c, d};
+  int p[4];
+  q8_of_group(v, dg, p);
+  const int p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
   const uint32_t packed = static_cast<uint32_t>(static_cast<uint8_t>(p0)) |
                           (static_cast<uint32_t>(static_cast<uint8_t>(p1)) << 8) |
                           (static_cast<uint32_t>(static_cast<uint8_t>(p2)) << 16) |

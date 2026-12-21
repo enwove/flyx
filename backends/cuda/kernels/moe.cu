@@ -1476,8 +1476,10 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     if (grp < units) {
-      const float dg = m / 127.f;
-      const int p0 = q8_of(v.x, dg), p1 = q8_of(v.y, dg), p2 = q8_of(v.z, dg), p3 = q8_of(v.w, dg);
+      const float dg = q8_scale_of(m), values[4] = {v.x, v.y, v.z, v.w};
+      int p[4];
+      q8_of_group(values, dg, p);
+      const int p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
       const uint32_t packed = uint32_t(uint8_t(int8_t(p0))) | (uint32_t(uint8_t(int8_t(p1))) << 8) |
                               (uint32_t(uint8_t(int8_t(p2))) << 16) | (uint32_t(uint8_t(int8_t(p3))) << 24);
       reinterpret_cast<uint32_t*>(q8_a + size_t(r) * K + size_t(grp) * 32)[sub] = packed;
