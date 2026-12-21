@@ -52,10 +52,10 @@ struct ModelCase {
   std::string what;
   std::string file;                // in the tiny models' directory
   std::string drafter = "none";    // EngineOptions::drafter
-  std::string drafter_file;        // EngineOptions::drafter_files' one, beside the file ("": the file's own drafter)
-  std::string activations;         // EngineOptions::activations ("": as the file has it)
+  std::string drafter_file{};      // EngineOptions::drafter_files' one, beside the file ("": the file's own drafter)
+  std::string activations{};       // EngineOptions::activations ("": as the file has it)
   std::string options = "wide=1";  // EngineOptions::backend_options
-  std::string lora;                // EngineOptions::lora_file, a directory beside the file ("": none)
+  std::string lora{};              // EngineOptions::lora_file, a directory beside the file ("": none)
   int batch_rows = FLYX_MAX_WIDE_ROWS;
   // The batches of sixteen sequences, of sequences whose own rounds are wide, and the refused ones too (model_rounds).
   bool every = false;
@@ -84,7 +84,7 @@ struct Rounds {
   bool together = true;
   // Not empty: the backend refuses every batch, its error naming this, and each sequence then launches its round by
   // itself.
-  std::string refused;
+  std::string refused{};
 };
 
 // What a model counts of its rounds of several sequences whose rows it ran together: the rounds, their rows, and the
