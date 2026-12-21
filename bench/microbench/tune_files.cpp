@@ -5,8 +5,6 @@
 #include <cctype>
 #include <climits>
 #include <cstdint>
-#include <cstdlib>
-#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -217,8 +215,7 @@ bool is_non_gemm_2d(const std::string& name, bool own_head, bool drafter_only) {
   if (starts_with(name, "per_layer_token_embd") || name == "target.per_layer.table") return true;
   static constexpr const char* kExactSkip[] = {
       "selector_predecessor.weight", "selector_successor.weight", "draft.sel.pred",
-      "draft.sel.succ",              "markov_w1.weight",          "draft.bridge.codebook",
-      "mask_embd.weight",
+      "draft.sel.succ",              "draft.bridge.codebook",     "mask_embd.weight",
   };
   for (const char* s : kExactSkip)
     if (name == s) return true;
@@ -297,20 +294,6 @@ bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::s
     }
   };
 
-  auto try_pair = [&](const std::string& layer_pfx, const std::string& group_pfx, const std::string& a_suf,
-                      const std::string& a_tag, const std::string& b_suf, const std::string& b_tag,
-                      bool require_compatible) {
-    const std::string a_full = layer_pfx + a_suf, b_full = layer_pfx + b_suf;
-    const flyx_tensor_view* ta = lookup_2d(a_full);
-    const flyx_tensor_view* tb = lookup_2d(b_full);
-    if (!ta || !tb) return;
-    std::vector<StackMember> ms = {{a_full, a_tag, ta}, {b_full, b_tag, tb}};
-    if (emit_stack(ms, require_compatible, layer_pfx + group_pfx, "", out)) {
-      consumed.insert(a_full);
-      consumed.insert(b_full);
-    }
-  };
-
   // 1. Per-layer engine stacks (mirrors backends/cuda/loader/bind.cpp and backends/common/target_stacks.h).
   for (const LayerInfo& li : layers) {
     const std::string& p = li.prefix;
@@ -339,20 +322,20 @@ bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::s
                    {"attn_v.weight", "v"}},
                   /*require_compatible=*/false);
       }
-      try_pair(p, "ffn_", "ffn_gate.weight", "gate", "ffn_up.weight", "up", /*require_compatible=*/false);
-      try_pair(p, "ffn_shexp_", "ffn_gate_shexp.weight", "gate", "ffn_up_shexp.weight", "up",
-               /*require_compatible=*/false);
-      try_pair(p, "indexer_", "indexer.q_proj.weight", "q", "indexer.k_proj.weight", "k",
-               /*require_compatible=*/false);
-      try_pair(p, "attn_ctx_", "attn_k_ctx.weight", "k", "attn_v_ctx.weight", "v", /*require_compatible=*/true);
-      try_pair(p, "hc_attn_", "hc_attn_down.weight", "down", "hc_attn_inject.weight", "inject",
-               /*require_compatible=*/true);
-      try_pair(p, "hc_ffn_", "hc_ffn_down.weight", "down", "hc_ffn_inject.weight", "inject",
-               /*require_compatible=*/true);
+      try_stack(p, "ffn_", {{"ffn_gate.weight", "gate"}, {"ffn_up.weight", "up"}}, /*require_compatible=*/false);
+      try_stack(p, "ffn_shexp_", {{"ffn_gate_shexp.weight", "gate"}, {"ffn_up_shexp.weight", "up"}},
+                /*require_compatible=*/false);
+      try_stack(p, "indexer_", {{"indexer.q_proj.weight", "q"}, {"indexer.k_proj.weight", "k"}},
+                /*require_compatible=*/false);
+      try_stack(p, "attn_ctx_", {{"attn_k_ctx.weight", "k"}, {"attn_v_ctx.weight", "v"}}, /*require_compatible=*/true);
+      try_stack(p, "hc_attn_", {{"hc_attn_down.weight", "down"}, {"hc_attn_inject.weight", "inject"}},
+                /*require_compatible=*/true);
+      try_stack(p, "hc_ffn_", {{"hc_ffn_down.weight", "down"}, {"hc_ffn_inject.weight", "inject"}},
+                /*require_compatible=*/true);
       for (const char* ctrl : {"loop_q_ctrl", "loop_k_ctrl", "loop_v_ctrl", "loop_ffn_ctrl"}) {
         const std::string cstr(ctrl);
-        try_pair(p, cstr + "_", cstr + "_gain.weight", "gain", cstr + "_forget.weight", "forget",
-                 /*require_compatible=*/true);
+        try_stack(p, cstr + "_", {{cstr + "_gain.weight", "gain"}, {cstr + "_forget.weight", "forget"}},
+                  /*require_compatible=*/true);
       }
     } else if (li.style == LayerStyle::kFlyx) {
       if (lookup_2d(p + "gdn.qkv")) {
@@ -363,7 +346,7 @@ bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::s
         try_stack(p, "attn.", {{"attn.q", "q"}, {"attn.gate", "gate"}, {"attn.k", "k"}, {"attn.v", "v"}},
                   /*require_compatible=*/false);
       }
-      try_pair(p, "mlp.", "mlp.gate", "gate", "mlp.up", "up", /*require_compatible=*/false);
+      try_stack(p, "mlp.", {{"mlp.gate", "gate"}, {"mlp.up", "up"}}, /*require_compatible=*/false);
     } else if (li.style == LayerStyle::kHf) {
       if (lookup_2d(p + "self_attn.q_proj.weight")) {
         try_stack(p, "attn_",
@@ -372,7 +355,8 @@ bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::s
                    {"self_attn.v_proj.weight", "v"}},
                   /*require_compatible=*/false);
       }
-      try_pair(p, "mlp_", "mlp.gate_proj.weight", "gate", "mlp.up_proj.weight", "up", /*require_compatible=*/false);
+      try_stack(p, "mlp_", {{"mlp.gate_proj.weight", "gate"}, {"mlp.up_proj.weight", "up"}},
+                /*require_compatible=*/false);
     }
   }
 

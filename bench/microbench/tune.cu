@@ -298,8 +298,7 @@ Costs time_rounds(const std::vector<Mat>& mats, Bed& bed) {
         }, reps);
       };
       // The clocks settle; then every candidate in order and in reverse, twice, the fastest of the four: the GPU's
-      // state drifts within a run (two passes chose another rule for 8-row rounds of 2048 to 5120 columns from one run
-      // to the next).
+      // state drifts within a run, and two passes do not give the same rules from one run to the next.
       timed(cands[0], 100);
       for (int pass = 0; pass < 4; ++pass)
         for (size_t j = 0; j < cands.size(); ++j) {
@@ -707,7 +706,7 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
     const size_t bytes = wbytes + sbytes;
     const size_t wstride = (wbytes + 255) & ~size_t(255);
     const size_t sstride = (sbytes + 255) & ~size_t(255);
-    const size_t copies = std::min<size_t>(std::max<size_t>(1, (512ull << 20) / std::max<size_t>(bytes, 1) + 1), 65536);
+    const size_t copies = std::min<size_t>((512ull << 20) / bytes + 1, 65536);
     uint8_t *wq_buf = nullptr, *ws_buf = nullptr;
     CK(cudaMalloc(&wq_buf, copies * wstride));
     CK(cudaMemset(wq_buf, 0x11, copies * wstride));
@@ -795,8 +794,8 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
     }
     std::printf("]\n");
     std::fflush(stdout);
-    if (wq_buf) cudaFree(wq_buf);
-    if (ws_buf) cudaFree(ws_buf);
+    cudaFree(wq_buf);
+    cudaFree(ws_buf);
     cudaFree(rs);
     cudaFree(x);
     cudaFree(y);
@@ -829,7 +828,7 @@ std::vector<GemmShape> file_gemm_shapes(const std::vector<std::string>& files, b
       else if (!nvfp4_only && (m.dtype == FLYX_DT_BF16 || m.dtype == FLYX_DT_F16)) fmt = 0;
       else continue;
       const int mult = fmt == 1 ? 64 : 32;
-      if (m.N <= 0 || m.K <= 0 || m.K % mult != 0) {
+      if (m.K % mult != 0) {
         std::fprintf(stderr, "cuda_bench tune: skipping %s %dx%d (%s): K must be a multiple of %d\n", kFmtName[fmt],
                      m.N, m.K, m.name.c_str(), mult);
         continue;
@@ -1184,11 +1183,9 @@ Costs time_moe(const std::vector<MoeMat>& mats) {
 }
 
 // A type's configuration a class of rows: the one with the least time over its matrices where that saves 3% of the
-// original tiles' time there, else the original tiles, the rule for every type.  No floor in microseconds (the block
-// families' kMinUs): that weighs an exception against the best rule for every type, and here the rule for every type
-// is the original tiles whatever their time, so a floor would keep a type of few layers on them.  Types with the same
-// choices share a list of rules (neighbouring classes with one configuration as one rule, the last for the rest);
-// types whose every choice is the original tiles have none.
+// original tiles' time there, else the original tiles, the rule for every type.  No floor in microseconds as the block
+// families have (kMinUs): it would keep a type of few layers on the original tiles.  Types with the same choices share
+// a list of rules; types whose every choice is the original tiles have none.
 void tune_moe(const std::vector<MoeMat>& mats) {
   const Costs costs = time_moe(mats);
   int original = 0;
@@ -1322,7 +1319,7 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
   std::vector<std::vector<std::array<double, 3>>> all;
   for (const MtShape& s : kMtShapes) {
     const size_t bytes = size_t(s.N) * s.K * 2;
-    const size_t copies = std::max<size_t>(1, (512ull << 20) / bytes + 1);
+    const size_t copies = (512ull << 20) / bytes + 1;
     std::vector<bf16*> w(copies);
     for (size_t i = 0; i < copies; ++i) {
       CK(cudaMalloc(&w[i], bytes));
@@ -1404,7 +1401,6 @@ void print_mt_rules(const std::vector<std::vector<std::array<double, 3>>>& ms) {
   std::printf("]\n");
 }
 
-
 }  // namespace
 
 int tune(int argc, char** argv) {
@@ -1424,10 +1420,6 @@ int tune(int argc, char** argv) {
     std::string a = argv[i];
     if (a == "--nvfp4") {
       nvfp4_only = true;
-      continue;
-    }
-    if (a == "--bf16") {
-      nvfp4_only = false;
       continue;
     }
     int fmt = 0, n = 0, k = 0;

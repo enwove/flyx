@@ -244,7 +244,7 @@ struct Bench {
   KernelOptions opt;
   Scratch scratch;
   cudaStream_t st = nullptr;
-  Bench(const KernelOptions& base, int rows, int k_max) : opt(base) {
+  Bench(int rows, int k_max) : opt(g_bench_opts) {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     const int r = std::max(rows, FLYX_MAX_ROWS);
     const size_t bytes = scratch_bytes(r, k_max);
@@ -280,7 +280,7 @@ constexpr Q8Shape kQ8Shapes[] = {
     {"shexp_dn", 2048, 512, 40},     // the shared expert's down
 };
 
-void bench_q8_prefill(const Args& a, const KernelOptions& base) {
+void bench_q8_prefill(const Args& a) {
   if (std::none_of(std::begin(kQ8Shapes), std::end(kQ8Shapes),
                    [&](const Q8Shape& s) { return a.wants("q8_prefill", s.name); }))
     return;
@@ -294,7 +294,7 @@ void bench_q8_prefill(const Args& a, const KernelOptions& base) {
   if (!tma_ok) std::fprintf(stderr, "qwen4 q8_prefill: gemm_q8_0_tma does not run here (sm_120a only)\n");
   for (const Q8Shape& sh : kQ8Shapes) {
     if (!a.wants("q8_prefill", sh.name)) continue;
-    Bench b(base, most, sh.K);
+    Bench b(most, sh.K);
     KernelOptions blocks_opt = b.opt;
     blocks_opt.q8_tma = false;  // launch_q8 tries the TMA kernel first otherwise
     const size_t wbytes = q8_bytes(sh.N, sh.K);
@@ -398,12 +398,12 @@ struct HcSet {
 // Bytes of a HC block's Q8_0 weights: 4,491,264.
 size_t hc_weight_bytes() { return q8_bytes(kRank + kStreams, kWide) + q8_bytes(kWide, kRank); }
 
-void bench_hc_decode(const Args& a, const KernelOptions& base) {
+void bench_hc_decode(const Args& a) {
   const std::vector<std::string> ops = {"hc_scatter_rmsnorm", "hc_down_silu_q8", "hc_up_mix_q8", "hc_full_block"};
   if (!a.wants_group("hc_decode", ops)) return;
   std::vector<int> rows;
   for (int r : a.rows)
-    if (r >= 1 && r <= FLYX_MAX_ROWS) rows.push_back(r);
+    if (r <= FLYX_MAX_ROWS) rows.push_back(r);
     else std::fprintf(stderr, "qwen4 hc_decode: %d rows skipped (a round's: 1..%d)\n", r, FLYX_MAX_ROWS);
   if (rows.empty()) return;
   constexpr int most = FLYX_MAX_ROWS;
@@ -411,7 +411,7 @@ void bench_hc_decode(const Args& a, const KernelOptions& base) {
   const int n = copies_for(hc_weight_bytes() + act_bytes);
   for (const std::string& op : ops) {
     if (!a.wants("hc_decode", op)) continue;
-    Bench b(base, most, kWide);
+    Bench b(most, kWide);
     std::vector<HcSet> sets;
     for (int c = 0; c < n; ++c) {
       HcSet s;
@@ -479,7 +479,7 @@ void bench_hc_decode(const Args& a, const KernelOptions& base) {
 
 // ---- hc_prefill ---------------------------------------------------------------------------------------------------
 
-void bench_hc_prefill(const Args& a, const KernelOptions& base) {
+void bench_hc_prefill(const Args& a) {
   const std::vector<std::string> ops = {"hc_up_mix", "hc_block"};
   if (!a.wants_group("hc_prefill", ops)) return;
   if (!gemm_q8_0_tma_supported()) {
@@ -494,7 +494,7 @@ void bench_hc_prefill(const Args& a, const KernelOptions& base) {
   const int most = rows.back();
   for (const std::string& op : ops) {
     if (!a.wants("hc_prefill", op)) continue;
-    Bench b(base, most, kWide);
+    Bench b(most, kWide);
     std::vector<BlockMat> up;
     for (int c = 0, n = copies_for(q8_bytes(kWide, kRank)); c < n; ++c)
       up.push_back(q8_matrix(b.mem, kWide, kRank, 2u * c + 1));
@@ -593,11 +593,11 @@ void bench_hc_prefill(const Args& a, const KernelOptions& base) {
 
 // ---- router -------------------------------------------------------------------------------------------------------
 
-void bench_router(const Args& a, const KernelOptions& base) {
+void bench_router(const Args& a) {
   const std::vector<std::string> ops = {"route_round", "route_pass", "route_gemm"};
   if (!a.wants_group("router", ops)) return;
   const int most = a.rows.back();
-  Bench b(base, most, H);
+  Bench b(most, H);
   std::vector<bf16*> w;
   for (int c = 0, n = copies_for(size_t(kExperts) * H * 2); c < n; ++c)
     w.push_back(b.mem.bf16s(size_t(kExperts) * H, 12u + c, -0.1f, 0.2f));
@@ -634,7 +634,7 @@ void bench_router(const Args& a, const KernelOptions& base) {
     if (!a.wants("router", p.name)) continue;
     bool warmed = false;
     for (const int R : a.rows) {
-      if (R < 1 || (R <= FLYX_MAX_ROWS ? !p.round : !p.pass)) continue;
+      if (R <= FLYX_MAX_ROWS ? !p.round : !p.pass) continue;
       if (!warmed) {
         warm_clocks(
             [&] {
@@ -646,7 +646,8 @@ void bench_router(const Args& a, const KernelOptions& base) {
       }
       // the reference at these rows: what the engine's path would be for a 128-expert router
       const char* ref_name = R <= FLYX_MAX_ROWS ? "route_round" : "route_pass";
-      Row r{"router", p.name, "linear+moe_route", R};
+      const bool gemm = std::string(p.name) == "route_gemm";
+      Row r{"router", p.name, gemm ? "gemm+moe_route" : "linear+moe_route", R};
       p.logits(w[0], R);
       route(R);
       r.fnv = device_fnv1a(ew, size_t(R) * kTopK, b.st, device_fnv1a(idx, size_t(R) * kTopK, b.st));
@@ -686,8 +687,8 @@ std::vector<std::string> split(const std::string& s) {
 
 void list_ops() {
   for (const Q8Shape& s : kQ8Shapes)
-    std::printf("q8_prefill %-20s Q8_0 %dx%d, x%d (blocks_q8, q8_pass, q8_tma, dispatch)\n", s.name, s.N, s.K,
-                s.count);
+    std::printf("q8_prefill %-20s Q8_0 %dx%d, x%d (blocks_q8, q8_pass, q8_tma, dispatch, q8_tma64, q8_tma128)\n",
+                s.name, s.N, s.K, s.count);
   std::printf("hc_decode  %-20s scatter + per-stream RMSNorm, staged in 8 bits, 4 x 2048\n", "hc_scatter_rmsnorm");
   std::printf("hc_decode  %-20s Q8_0 down | inject 260x8192 + SiLU\n", "hc_down_silu_q8");
   std::printf("hc_decode  %-20s Q8_0 up 8192x256 + sigmoid mix, next input staged in 8 bits\n", "hc_up_mix_q8");
@@ -701,7 +702,7 @@ void list_ops() {
 
 }  // namespace
 
-int bench_qwen4(int argc, char** argv, const KernelOptions& base) {
+int flyx::bench::bench_qwen4(int argc, char** argv) {
   Args a;
   bool rows_given = false;
   for (int i = 2; i < argc; ++i) {
@@ -747,7 +748,8 @@ int bench_qwen4(int argc, char** argv, const KernelOptions& base) {
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, 0));
     std::fprintf(stderr, "%s, %d SMs, L2 %d MB, sm_%d%d; tuning %d, q8_tma %d\n", p.name, p.multiProcessorCount,
-                 p.l2CacheSize >> 20, p.major, p.minor, base.tuning, int(base.q8_tma));
+                 p.l2CacheSize >> 20, p.major, p.minor, g_bench_opts.tuning,
+                 int(g_bench_opts.q8_tma));
   }
   blocks_init();
   print_header();
@@ -758,9 +760,9 @@ int bench_qwen4(int argc, char** argv, const KernelOptions& base) {
     hcp.rows = {1024, 4096, 8192};
     rt.rows = {1, 4, 8, 1024, 4096, 8192};
   }
-  bench_q8_prefill(q8, base);
-  bench_hc_decode(hc, base);
-  bench_hc_prefill(hcp, base);
-  bench_router(rt, base);
+  bench_q8_prefill(q8);
+  bench_hc_decode(hc);
+  bench_hc_prefill(hcp);
+  bench_router(rt);
   return 0;
 }

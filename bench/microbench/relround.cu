@@ -47,7 +47,7 @@ __global__ void k_relround_e4m3(uint8_t* p, size_t n, uint32_t seed) {
   }
 }
 
-// A visit's state: its cache, K/V ShortConv window and replay rows, and the session's parameters.
+// A visit's state: its cache, and its K/V ShortConv window and replay rows.
 struct Visit {
   KvRef kv;
   float *win, *replay;

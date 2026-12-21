@@ -26,7 +26,7 @@ void test_default_holds_fixed_tables() {
 }
 
 void test_grows_to_any_k() {
-  // Wave 77's DFlash2 fc (6656 x 33280), which the fixed 21504 refused, and K wider still.
+  // DFlash2's fc (6656 x 33280), and K wider still.
   for (const int K : {21760, 33280, 65536, 262144}) {
     ScratchShape cover;
     check(scratch_cover(kBenchScratchDefault, {16, K}, &cover), "a planes-only ask past the default is a shape");

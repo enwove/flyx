@@ -547,7 +547,7 @@ std::vector<std::string> split(const std::string& s) {
 
 }  // namespace
 
-int bench_inkling(int argc, char** argv, const KernelOptions& base) {
+int flyx::bench::bench_inkling(int argc, char** argv) {
   Args a;
   const std::vector<Op> all = ops();
   for (int i = 2; i < argc; ++i) {
@@ -580,7 +580,7 @@ int bench_inkling(int argc, char** argv, const KernelOptions& base) {
   for (const Op& op : all) {
     if (!a.ops.empty() && std::find(a.ops.begin(), a.ops.end(), op.name) == a.ops.end()) continue;
     Bench b;
-    b.opt = base;
+    b.opt = g_bench_opts;
     // what the engine resolves for this model on top of the table (its load log; backend.cpp resolve_nvfp4_decode)
     b.opt.moe_nvfp4_rounds = kNvfp4RoundsQ8;
     b.opt.moe_situ = kSituExact;
