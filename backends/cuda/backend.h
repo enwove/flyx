@@ -1265,7 +1265,6 @@ struct flyx_bmodel : ModelAllocations {
   mutable std::shared_mutex residency_mu;
   unsigned open_requests = 0;
   std::atomic<const flyx_seq*> residency_barrier{nullptr};
-  bool residency_failed = false;
   // Live sessions bound to this model, drained selectively on paged weight transitions (B3: no cudaDeviceSynchronize).
   std::mutex active_seqs_mu;
   std::vector<flyx_seq*> active_seqs;
