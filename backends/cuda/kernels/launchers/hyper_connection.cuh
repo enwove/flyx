@@ -78,7 +78,7 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
 // order and block tree, the product rounded: rms_value<true>), so a read of one stream of weight 1 is rmsnorm bit for
 // bit.  y goes to out [rows][ld_out] and, where stage is set, where the next GEMM reads it, as rmsnorm_split leaves
 // its rows (split_out: in 8 bits where q8, hidden % 32 == 0; else up to 16 rows' bf16 parts, more rows' high part).
-// One block of 512 a row: a row's bits whatever the rows.
+// One block a row: a row's bits whatever the rows.
 struct HcRead {
   const float* w = nullptr;       // [streams], on the device
   const float* norm_w = nullptr;  // [hidden]; null: no norm
@@ -93,8 +93,9 @@ void hc_read(const float* wide, int rows, int streams, int hidden, const HcRead&
              const Launch& L);
 // A WRITE in place: X_s = fmaf(w[s], x, r[s] * X_s), the product r[s] X_s rounded first; r the retention's diagonal
 // ([streams] float32: bind takes it from the file's [streams, streams], BF16 widened exactly), x [rows][ldx].
+// L: launched with its options (a programmatic dependent under pdl), else plainly on st.
 void hc_write(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams, int hidden,
-              cudaStream_t st);
+              cudaStream_t st, const Launch* L = nullptr);
 // hc_write, then hc_read of the written streams, in one launch (a row's sums kept in registers): the bits of the two.
 // x and main.out may be the same rows (a thread reads its values of x before it writes them).  hidden <= 8192
 // (kNormCache values a thread); false where it does not take the shape (nothing launched).

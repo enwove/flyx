@@ -3797,7 +3797,7 @@ void flush_pending_hc_write(const Pass& ps) {
   if (!ps.res || !ps.res->pending_hc_write) return;
   const auto pw = ps.res->pending_hc_write;
   ps.res->pending_hc_write = {};
-  hc_write(ps.v.b.hc_wide, ps.v.b.x, pw.hidden, pw.w, pw.r, ps.rows, pw.streams, pw.hidden, ps.v.L.st);
+  hc_write(ps.v.b.hc_wide, ps.v.b.x, pw.hidden, pw.w, pw.r, ps.rows, pw.streams, pw.hidden, ps.v.L.st, &ps.v.L);
 }
 
 namespace {
@@ -3817,7 +3817,7 @@ void hc_static_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       ps.res->pending_hc_write = {hc.w_write, hc.r_diag, C, H};
       return;
     }
-    hc_write(b.hc_wide, b.x, H, hc.w_write, hc.r_diag, R, C, H, L.st);
+    hc_write(b.hc_wide, b.x, H, hc.w_write, hc.r_diag, R, C, H, L.st, &L);
     return;
   }
   bool q8 = false;
@@ -3829,7 +3829,7 @@ void hc_static_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   if (fused && pw && pw.streams == C && pw.hidden == H) {
     ps.res->pending_hc_write = {};
     if (!hc_write_read(b.hc_wide, b.x, H, pw.w, pw.r, R, C, H, x_read, side, L)) {
-      hc_write(b.hc_wide, b.x, H, pw.w, pw.r, R, C, H, L.st);
+      hc_write(b.hc_wide, b.x, H, pw.w, pw.r, R, C, H, L.st, &L);
       hc_read(b.hc_wide, R, C, H, x_read, side, L);
     }
   } else {

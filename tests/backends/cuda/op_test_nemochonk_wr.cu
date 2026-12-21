@@ -75,14 +75,15 @@ void as_float(Vec& v) {
   for (double& e : v) e = double(float(e));
 }
 
-std::string at(const char* what, int D, int rows) {
-  return std::string(what) + " (D " + std::to_string(D) + ", " + std::to_string(rows) + " rows)";
+std::string at(const char* what, int D, int rows, int S = 3) {
+  return std::string(what) + " (D " + std::to_string(D) + ", " + std::to_string(rows) + " rows" +
+         (S == 3 ? "" : ", " + std::to_string(S) + " streams") + ")";
 }
 
-// S = 3 streams of D values a row, `rows` rows.
-void hc_read_write_case(int D, int rows) {
-  constexpr int S = 3;
-  seed("hc_read_write", D, rows);
+// S streams of D values a row, `rows` rows.
+void hc_read_write_case(int D, int rows, int S) {
+  if (S == 3) seed("hc_read_write", D, rows);
+  else seed("hc_read_write", D, rows, S);
   const size_t W = size_t(S) * D, n_wide = size_t(rows) * W, n_x = size_t(rows) * D;
   Vec X = randv(n_wide), x = randv(n_x), w_read = randv(S, 0.7), w_side = randv(S, 0.7), w_write = randv(S, 0.7),
       retain = randv(S, 0.6), norm_w = randv(D, 0.2), side_norm_w = randv(D, 0.2);
@@ -113,16 +114,16 @@ void hc_read_write_case(int D, int rows) {
   // the reads and the write against float64
   hc_read(dX, rows, S, D, read, nullptr, TL);
   const Vec got_read = down(y, n_x);
-  expect(at("hc_read", D, rows), got_read, want_read, 1e-5);
+  expect(at("hc_read", D, rows, S), got_read, want_read, 1e-5);
   const auto read_bits = bytes_of(y, n_x);
   hc_read(dX, rows, S, D, HcRead{dwr, nullptr, 0.f, 0.f, y2, D}, nullptr, TL);
-  expect(at("hc_read without a norm", D, rows), down(y2, n_x), want_raw, 1e-6);
+  expect(at("hc_read without a norm", D, rows, S), down(y2, n_x), want_raw, 1e-6);
   hc_read(dX, rows, S, D, HcRead{dws, dsnw, 0.f, e, side2, D}, nullptr, TL);
   const auto side_bits = bytes_of(side2, n_x);
-  expect(at("hc_read (the side read's weights)", D, rows), down(side2, n_x), want_side, 1e-5);
+  expect(at("hc_read (the side read's weights)", D, rows, S), down(side2, n_x), want_side, 1e-5);
   copy_on_device(wide, dX, n_wide);
   hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
-  expect(at("hc_write", D, rows), down(wide, n_wide), wide_written, 1e-6);
+  expect(at("hc_write", D, rows, S), down(wide, n_wide), wide_written, 1e-6);
   const auto written_bits = bytes_of(wide, n_wide);
 
   // a read with its side read: the bits of the two reads
@@ -130,7 +131,7 @@ void hc_read_write_case(int D, int rows) {
   poison(side, n_x);
   hc_read(dX, rows, S, D, read, &side_read, TL);
   check_that(bytes_of(y, n_x) == read_bits && bytes_of(side, n_x) == side_bits,
-             at("hc_read with side: the bits of two reads", D, rows));
+             at("hc_read with side: the bits of two reads", D, rows, S));
 
   // hc_write_read: the bits of hc_write, then hc_read (with and without the side read)
   for (const bool with_side : {false, true}) {
@@ -152,14 +153,14 @@ void hc_read_write_case(int D, int rows) {
                                   : "hc_write_read: hc_write + hc_read's bits",
                         D, rows));
   }
-  expect(at("hc_write_read", D, rows), down(y, n_x), want_write_read, 1e-5);
+  expect(at("hc_write_read", D, rows, S), down(y, n_x), want_write_read, 1e-5);
   const auto write_read_bits = bytes_of(y, n_x);
   {  // x and the read's rows the same (a layer's b.x): the same bits
     copy_on_device(wide2, dX, n_wide);
     copy_on_device(xo, dx, n_x);
     hc_write_read(wide2, xo, D, dww, drt, rows, S, D, HcRead{dwr, dnw, off, e, xo, D}, nullptr, TL);
     check_that(bytes_of(xo, n_x) == write_read_bits && bytes_of(wide2, n_wide) == written_bits,
-               at("hc_write_read, x its own rows: the same bits", D, rows));
+               at("hc_write_read, x its own rows: the same bits", D, rows, S));
   }
 
   // a row's bits whatever the rows: the last row alone
@@ -180,16 +181,19 @@ void hc_read_write_case(int D, int rows) {
     const bool write_read_same =
         std::equal(one_wr.begin(), one_wr.end(), write_read_bits.begin() + last_x * sizeof(float)) &&
         std::equal(one_wide.begin(), one_wide.end(), written_bits.begin() + last_w * sizeof(float));
-    check_that(read_same && write_read_same, at("the last row alone: its bits among the rows", D, rows));
+    check_that(read_same && write_read_same, at("the last row alone: its bits among the rows", D, rows, S));
   }
 
   // staged for the next GEMM (8 bits, or the bf16 parts): the read's rows staged, its out rows the same
+  std::vector<unsigned char> staged_read[2];
   for (const bool q8 : {false, true}) {
+    if (q8 && D % 32) continue;
     // the staging of the rows y alone: a read of one stream of weight 1 without a norm
     float* one = up(Vec{1.0});
     poison_staged(rows, D, q8);
     hc_read(dX, rows, S, D, HcRead{dwr, dnw, off, e, y, D, true, q8}, nullptr, TL);
     const auto staged = staged_bytes(rows, D, q8);
+    staged_read[q8] = staged;
     const bool out_same = bytes_of(y, n_x) == read_bits;
     poison_staged(rows, D, q8);
     hc_read(y, rows, 1, D, HcRead{one, nullptr, 0.f, 0.f, y2, D, true, q8}, nullptr, TL);
@@ -218,6 +222,7 @@ void hc_read_write_case(int D, int rows) {
     hc_read(dx, rows, 1, D, HcRead{one, dnw, off, e, y, D}, nullptr, TL);
     bool same = bytes_of(y, n_x) == bytes_of(y2, n_x);
     for (const bool q8 : {false, true}) {
+      if (q8 && D % 32) continue;
       poison_staged(rows, D, q8);
       rmsnorm_split(dx, D, dnw, off, e, rows, D, TL, q8);
       const auto split = staged_bytes(rows, D, q8);
@@ -225,7 +230,7 @@ void hc_read_write_case(int D, int rows) {
       hc_read(dx, rows, 1, D, HcRead{one, dnw, off, e, y, D, true, q8}, nullptr, TL);
       same = same && staged_bytes(rows, D, q8) == split;
     }
-    check_that(same, at("one stream of weight 1: rmsnorm's and rmsnorm_split's bits", D, rows));
+    check_that(same, at("one stream of weight 1: rmsnorm's and rmsnorm_split's bits", D, rows, S));
     CK(cudaFree(one));
   }
 
@@ -238,7 +243,7 @@ void hc_read_write_case(int D, int rows) {
     auto chain = [&](const Launch& L) {
       copy_on_device(wide, dX, n_wide);
       hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, xo, D}, nullptr, L);
-      hc_write(wide, xo, D, dww, drt, rows, S, D, L.st);
+      hc_write(wide, xo, D, dww, drt, rows, S, D, L.st, &L);
       hc_read(wide, rows, S, D, HcRead{dws, nullptr, 0.f, 0.f, xo, D}, nullptr, L);
       hc_write_read(wide, xo, D, dww, drt, rows, S, D, HcRead{dwr, dnw, off, e, xo, D}, &side_read, L);
       hc_write_read(wide, xo, D, dww, drt, rows, S, D, HcRead{dwr, nullptr, 0.f, 0.f, xo, D}, nullptr, L);
@@ -248,7 +253,51 @@ void hc_read_write_case(int D, int rows) {
       out.insert(out.end(), s.begin(), s.end());
       return out;
     };
-    check_that(chain(PL) == chain(TL), at("a chain launched as dependents: the same bits", D, rows));
+    check_that(chain(PL) == chain(TL), at("a chain launched as dependents: the same bits", D, rows, S));
+  }
+
+  // rows off 16 bytes (the kernels of a value a thread): the bits of the aligned rows (four values a thread)
+  {
+    seed("hc_read_write off 16 bytes", D, rows, S);
+    auto off4 = [](const float* p, size_t n) {
+      float* q = dev<float>(n + 1);
+      copy_on_device(q + 1, p, n);
+      return q;
+    };
+    float *uX = off4(dX, n_wide), *ux = off4(dx, n_x), *uy = off4(dx, n_x), *us = off4(dx, n_x),
+          *uw = off4(dX, n_wide), *unw = off4(dnw, size_t(D)), *usnw = off4(dsnw, size_t(D));
+    const HcRead u_read{dwr, unw + 1, off, e, uy + 1, D}, u_side{dws, usnw + 1, 0.f, e, us + 1, D};
+    hc_read(uX + 1, rows, S, D, u_read, nullptr, TL);
+    bool same = bytes_of(uy + 1, n_x) == read_bits;
+    poison(uy, n_x + 1);
+    hc_read(uX + 1, rows, S, D, u_read, &u_side, TL);
+    same = same && bytes_of(uy + 1, n_x) == read_bits && bytes_of(us + 1, n_x) == side_bits;
+    for (const bool q8 : {false, true}) {
+      if (q8 && D % 32) continue;
+      poison_staged(rows, D, q8);
+      hc_read(uX + 1, rows, S, D, HcRead{dwr, unw + 1, off, e, uy + 1, D, true, q8}, nullptr, TL);
+      same = same && staged_bytes(rows, D, q8) == staged_read[q8];
+      // a staged read beside a side read (a mixer's READ and its layer's side rows)
+      for (const bool apart : {false, true}) {
+        poison(y, n_x);
+        poison(side, n_x);
+        poison_staged(rows, D, q8);
+        const HcRead main{dwr, apart ? unw + 1 : dnw, off, e, apart ? uy + 1 : y, D, true, q8};
+        hc_read(apart ? uX + 1 : dX, rows, S, D, main, apart ? &u_side : &side_read, TL);
+        same = same && staged_bytes(rows, D, q8) == staged_read[q8] && bytes_of(main.out, n_x) == read_bits &&
+               bytes_of(apart ? us + 1 : side, n_x) == side_bits;
+      }
+    }
+    copy_on_device(uw + 1, dX, n_wide);
+    hc_write(uw + 1, ux + 1, D, dww, drt, rows, S, D, 0);
+    same = same && bytes_of(uw + 1, n_wide) == written_bits;
+    copy_on_device(wide, dX, n_wide);
+    hc_write_read(wide, dx, D, dww, drt, rows, S, D, read, &side_read, TL);
+    hc_write_read(uX + 1, ux + 1, D, dww, drt, rows, S, D, u_read, &u_side, TL);
+    same = same && bytes_of(uX + 1, n_wide) == written_bits && bytes_of(uy + 1, n_x) == write_read_bits &&
+           bytes_of(us + 1, n_x) == bytes_of(side, n_x);
+    check_that(same, at("rows off 16 bytes, a staged read beside a side read: the same bits", D, rows, S));
+    for (float* p : {uX, ux, uy, us, uw, unw, usnw}) CK(cudaFree(p));
   }
 
   for (float* p : {dX, dx, dwr, dws, dww, drt, dnw, dsnw, wide, wide2, y, y2, side, side2, xo}) CK(cudaFree(p));
@@ -289,7 +338,11 @@ void hc_read_wide_rows() {
 void test_hc_read_write() {
   std::printf("hc_read_write\n");
   for (const int D : {3072, 5632})
-    for (const int rows : {1, 4, 16, 37, 300}) hc_read_write_case(D, rows);
+    for (const int rows : {1, 4, 16, 37, 300}) hc_read_write_case(D, rows, 3);
+  // other numbers of streams, and the widths at which a thread holds more values or its last ones lie past the row's
+  // end; 777: no fours
+  for (const auto [D, S] : {std::pair{3072, 1}, {3072, 8}, {4096, 4}, {6144, 2}, {8192, 5}, {1036, 7}, {777, 3}})
+    for (const int rows : {1, 5}) hc_read_write_case(D, rows, S);
   hc_read_wide_rows();
 }
 
