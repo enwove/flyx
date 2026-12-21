@@ -1,5 +1,5 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""Prompt sets for `flyx bench --prompts` from public evaluation sets: what docs/benchmarks.md's drafter tables ran.
+"""Prompt sets for `flyx bench --prompts` from public evaluation sets: what docs/benchmarks_backup.md's drafter tables ran.
 
     python -I bench/prompts/eval_sets.py HF_DIR OUT [--n 30] [--think TOKENIZER.json --opener TEXT]
 

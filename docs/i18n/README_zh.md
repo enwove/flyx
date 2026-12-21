@@ -82,9 +82,9 @@
 | **RTX 5070 Ti** (16 GB) | `UD-IQ2_M` | 59.2 | **112.9** (1.91×) | **228.4** (3.90×) | **117.6** *（32K Strata，2.06×）* |
 | **A100 PCIe** (40 GB) | `UD-IQ2_M` | 62.4 | **107.0** (1.72×) | **172.7** (2.79×) | **92.8** *（32K Strata，1.56×）* |
 
-<sub>**×** 为同一提示集上相对普通解码的加速比，按未取整速度计算；Muse 表中的**普通解码**一列展示 `chat_short`（`code_short` 与 32K Strata 的普通解码基线见 [docs/benchmarks.md](../benchmarks.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041)）。`—` 表示本次实测未覆盖该项。全部投机解码均与普通解码**逐 token 完全一致**（100% Gate 4 一致）。除 RTX 5070 Ti 为原生 Windows 11 外，其余均为 Linux。</sub>
+<sub>**×** 为同一提示集上相对普通解码的加速比，按未取整速度计算；Muse 表中的**普通解码**一列展示 `chat_short`（`code_short` 与 32K Strata 的普通解码基线见 [docs/benchmarks.md](../benchmarks_backup.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041)）。`—` 表示本次实测未覆盖该项。全部投机解码均与普通解码**逐 token 完全一致**（100% Gate 4 一致）。除 RTX 5070 Ti 为原生 Windows 11 外，其余均为 Linux。</sub>
 
-<sub>**其他实测：** Muse `INT4-Q4_K` + DFlash2 在 RTX 5090 上 `chat_short` 达 **199.6 tok/s**（普通解码：93.4，2.14×），在 A100 PCIe 上 `code_short` 达 **176.5 tok/s**（`chat_short` 为 107.9 vs 普通解码 62.6，1.72×）。早前的 **Qwen3.8-27B**（RTX 5090 最高 **565.5 tok/s**，6.03×；W4A4 预填充 **15,496 tok/s**）与 **Inkling-2-Mini**（DSpark 达 **438.9 tok/s**）数据，以及完整的 `v0.4.1` 硬件、驱动与复现命令见 [docs/benchmarks.md](../benchmarks.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041)。</sub>
+<sub>**其他实测：** Muse `INT4-Q4_K` + DFlash2 在 RTX 5090 上 `chat_short` 达 **199.6 tok/s**（普通解码：93.4，2.14×），在 A100 PCIe 上 `code_short` 达 **176.5 tok/s**（`chat_short` 为 107.9 vs 普通解码 62.6，1.72×）。早前的 **Qwen3.8-27B**（RTX 5090 最高 **565.5 tok/s**，6.03×；W4A4 预填充 **15,496 tok/s**）与 **Inkling-2-Mini**（DSpark 达 **438.9 tok/s**）数据，以及完整的 `v0.4.1` 硬件、驱动与复现命令见 [docs/benchmarks.md](../benchmarks_backup.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041)。</sub>
 
 ## 快速开始
 

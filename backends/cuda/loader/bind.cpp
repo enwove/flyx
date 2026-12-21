@@ -2168,7 +2168,7 @@ TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_d
 // MBPP, MT-Bench and chat; an RTX PRO 6000 and an H100, driver 620.70.06): the 256-wide ones (E2B's beside E2B BF16
 // and Q4_K_M, E4B's beside E4B BF16) 2-10% faster as stored on every set on both GPUs, NVFP4 costing them 8% of their
 // tokens a round; the 1024-wide ones (12B's beside 12B BF16, 31B's beside 31B Q8_0) as fast or up to 6% faster in
-// NVFP4 on GSM8K and chat, as many tokens a round within 1.5% (docs/benchmarks.md).  Not MTP's: an MTP layer has no
+// NVFP4 on GSM8K and chat, as many tokens a round within 1.5% (docs/benchmarks_backup.md).  Not MTP's: an MTP layer has no
 // width of its own (its fc and its ring are its target's), so only a test model's is narrow, and none was measured.
 constexpr int kNarrowSequentialDrafterWidth = 512;
 

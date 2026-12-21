@@ -421,7 +421,7 @@ With its MTP sidecar (`--drafter-file`, the drafter chosen per round) a token co
 one draft giving the 1.80 tokens a session starts from, and 30.50 ms at 1,024 rows, where the solve's round of five
 drafts costs 129 ms: the engine keeps 1,024 rows (0.98 s against 1.78 s), and the 1,003-token prompt runs on the
 bound layout. What Flash decodes and prefills on that card, and its times to the first token, are in
-[benchmarks §7](../benchmarks.md#rtx-pro-6000-flash-with-its-experts-in-host-memory).
+[benchmarks §7](../benchmarks_backup.md#rtx-pro-6000-flash-with-its-experts-in-host-memory).
 
 NemoChonk Nano MXFP4 at 40,960 positions, whose decode layout holds every weight on the device, rounds at 5.33 ms
 whatever the room, so the promise sets the width: the load holds eight sessions at full context, and 4,096 rows
@@ -434,8 +434,8 @@ a load keeping 64 runs at 148 (ten chat prompts, back to back, the same text). W
 8.18 ms, the chooser's round of one draft giving 1.80 tokens, where the solve's round of five drafts costs 36.1 ms: 64
 rows add 0.054 ms a token against 72 ms saved, 128 rows 0.091 ms against 71 ms, so the engine keeps 64 rows, and the ten
 chat prompts run on the bound layout. Nano's speeds end to end are in benchmarks §7
-([RTX PRO 6000](../benchmarks.md#rtx-pro-6000-nano-with-every-weight-on-the-gpu),
-[RTX 5090](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory)). The room is device memory every session
+([RTX PRO 6000](../benchmarks_backup.md#rtx-pro-6000-nano-with-every-weight-on-the-gpu),
+[RTX 5090](../benchmarks_backup.md#rtx-5090-nano-with-its-experts-in-host-memory)). The room is device memory every session
 holds whether its prompts use it or not: a prompt wider than it publishes its own layout under a budget smaller by the
 room (348 MiB on the RTX 5090), which the price does not count.
 
@@ -544,7 +544,7 @@ resident is a slot (`expert_cache_static=0`) and the prior has no weight (`exper
 The defaults rest on that table. The cache changes the split as well as the misses: without it the layout gives its
 hot layers more of their experts, with it every layer takes an equal share (**The plan**, above); `expert_cache_mb=0`
 turns it off. What Mistral 5 NemoChonk Nano decodes on an RTX 5090 with its experts in host memory, every option at
-its default, is in [benchmarks §7](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory).
+its default, is in [benchmarks §7](../benchmarks_backup.md#rtx-5090-nano-with-its-experts-in-host-memory).
 
 `cuda_bench expert_cache` times the two kernels: 3.0 us a layer when every routed expert is on the
 device, and one launch copies experts of 3.54 MB at 19 to 23 GB/s where the copy engine moves 21 to 25.5 GB/s, from
