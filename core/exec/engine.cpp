@@ -1758,7 +1758,7 @@ struct Engine::PlacedWeights {
   bool stated = false;  // false: the backend or the model states no resources, and nothing below is set
   LoadResources resources;
   plan::LoadPlacement placement;
-  std::unordered_set<uint64_t> off_gpu_keys;  // decode_off_gpu_keys_ as the placement left it
+  plan::KeySet off_gpu_keys;  // decode_off_gpu_keys_ as the placement left it
   // The load solves and publishes for the primary (owner) session, whose geometry is the snapshot this load took, but
   // no session exists yet.  This tree-less binding (valid() false: every other request field still comes from the work
   // batch, as with a null bound model) keys the planner's and the allocator's caches on that snapshot, so that the
@@ -2478,7 +2478,7 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
     // The other drafters' layout: every weight it leaves off the device keeps its host copy too, and stays pinned where
     // it reads it in place, so a move to it (choose_draft_layout) finds it there.
     if (other.ok) {
-      std::unordered_set<uint64_t> pinned;
+      plan::KeySet pinned;
       other.update_pinned_reads(pinned);
       session_pinned_keys_.insert(pinned.begin(), pinned.end());
       decode_off_gpu_keys_.insert(other.off_gpu_keys.begin(), other.off_gpu_keys.end());

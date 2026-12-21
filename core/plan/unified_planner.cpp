@@ -22,6 +22,7 @@
 #include <numeric>
 #include <set>
 #include <tuple>
+#include <unordered_set>
 
 namespace flyx::plan {
 namespace {
@@ -249,12 +250,12 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
   h = fnv1a_mix(h, uint64_t(uint32_t(req.amortization.expert_swap_rounds)));
   h = fnv1a_mix(h, uint64_t(uint32_t(req.amortization.kv_pin_rounds)));
   h = fnv1a_mix(h, uint64_t(uint32_t(req.amortization.kv_switch_rounds)));
-  h = fnv1a_mix(h, resident_key_hash(st.session_resident_keys));
-  h = fnv1a_mix(h, st.host_tiers_fixed ? resident_key_hash(st.fixed_host_pageable_keys) : 0ull);
+  h = fnv1a_mix(h, st.session_resident_keys.hash());
+  h = fnv1a_mix(h, st.host_tiers_fixed ? st.fixed_host_pageable_keys.hash() : 0ull);
   // The allocator's host-tier facts every pass is projected and priced with (HostTierFacts): a plan priced while other
   // keys were read in place or moved off the device by another phase is never served under the new ones.
-  h = fnv1a_mix(h, resident_key_hash(st.session_pinned_keys));
-  h = fnv1a_mix(h, resident_key_hash(st.other_phase_off_gpu_keys));
+  h = fnv1a_mix(h, st.session_pinned_keys.hash());
+  h = fnv1a_mix(h, st.other_phase_off_gpu_keys.hash());
   h = fnv1a_mix(h, uint64_t(req.candidate_shapes.size()));
   for (const HandPlanShape& sh : req.candidate_shapes) {
     h = fnv1a_mix(h, uint64_t(int64_t(sh.rows)));
@@ -274,20 +275,6 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
     h = fnv1a_mix(h, uint64_t(int64_t(stage)));
   }
   return h;
-}
-
-// Same bound layout: the same object, or equal facts (a republish of an identical layout keeps the cache warm).
-// Unknown (nullptr) equals only unknown.
-bool same_weight_layout(const std::shared_ptr<const ActiveWeightLayout>& a,
-                        const std::shared_ptr<const ActiveWeightLayout>& b) {
-  if (a == b) return true;
-  if (!a || !b) return false;
-  if (a->known_classes_mask != b->known_classes_mask || a->resident.size() != b->resident.size()) return false;
-  for (const auto& [k, e] : a->resident) {
-    const auto it = b->resident.find(k);
-    if (it == b->resident.end() || it->second.bytes != e.bytes || it->second.single_copy != e.single_copy) return false;
-  }
-  return true;
 }
 
 // Whether the split a plan of `shape` gets (prefill_passes.h) is decided by the work's own inputs alone.  A split that
@@ -433,7 +420,7 @@ class MoveInSource {
 
   const ActiveWeightLayout* src_ = nullptr;  // nullptr: unknown
   uint32_t active_mask_ = ~0u;
-  const std::unordered_set<uint64_t>* session_resident_ = nullptr;
+  const KeySet* session_resident_ = nullptr;
   uint64_t gran_ = 0;
   bool weights_on_disk_ = false;
   MoveInCost all_;  // every retirable resident of the bound layout
@@ -774,18 +761,7 @@ void UnifiedPlanner::clear_cache() {
   kv_geometries_.clear();
 }
 
-uint64_t resident_key_hash(const std::unordered_set<uint64_t>& ks) {
-  uint64_t acc = uint64_t(ks.size()) * 0x9e3779b97f4a7c15ull;
-  for (uint64_t k : ks) {
-    uint64_t z = k + 0x9e3779b97f4a7c15ull;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
-    acc ^= (z ^ (z >> 31));
-  }
-  return acc;
-}
-
-void UnifiedPlan::update_pinned_reads(std::unordered_set<uint64_t>& pinned) const {
+void UnifiedPlan::update_pinned_reads(KeySet& pinned) const {
   pinned.insert(host_read_keys.begin(), host_read_keys.end());
   if (!manifest) return;
   for (const auto& o : manifest->objects)
@@ -952,7 +928,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   // expert stage a first solve found its rounds need (solve_staged).
   const PrefillBudgets home_given = req.state.decode_budgets.value_or(req.state.budgets);
   PrefillBudgets home_b = home_given;
-  const auto ckey = decode_key(req, post_ctx, resident_key_hash(req.state.prev_decode_resident_keys));
+  const auto ckey = decode_key(req, post_ctx, req.state.prev_decode_resident_keys.hash());
 
   if (use_cache) {
     if (auto it = decode_layout_cache_.find(ckey); it != decode_layout_cache_.end()) {
@@ -2891,7 +2867,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     auto cached = std::make_shared<const UnifiedPlan>(plan);
     last_decode_ = cached;
     decode_layout_cache_[ckey] = cached;
-    const uint64_t settled_res_hash = resident_key_hash(plan.resident_keys);
+    const uint64_t settled_res_hash = plan.resident_keys.hash();
     if (ckey.prev_kv_indexed != winner.plan.kv_indexed || ckey.prev_decode_resident_hash != settled_res_hash) {
       DecodeLayoutCacheKey settled = ckey;
       settled.prev_kv_indexed = winner.plan.kv_indexed;
@@ -3077,7 +3053,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       out.error = why;
       return out;
     }
-    std::unordered_set<uint64_t> decode_pins;
+    KeySet decode_pins;
     decode_plan.update_pinned_reads(decode_pins);
     apply_pinned_object_keys(m, decode_pins, &wp);
 
@@ -3391,7 +3367,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     const bool dense_streams = stay_pass > FLYX_MAX_ROWS;
     const auto& home_wp = decode_plan.walk_plan;
     const auto* home_m = decode_plan.manifest.get();
-    std::optional<std::unordered_set<uint64_t>> home_pageable;
+    std::optional<KeySet> home_pageable;
     auto pageable_by_key = [&](uint64_t k) {
       if (!home_m || home_wp.host_tier.empty()) return false;
       if (!home_pageable) {
@@ -4415,7 +4391,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   };
   // M3 single-copy ownership: prefill-resident weights release host backing (0 double-copy RAM), while
   // Keep::streamed weights keep host backing for read-only H2D streaming (0 weight D2H inside the pass loop).
-  std::unordered_set<uint64_t> decode_pins;
+  KeySet decode_pins;
   decode_plan.update_pinned_reads(decode_pins);
   sin.build_pinned_in_other_phase_mask = [&](const ResourceManifest& tm) {
     std::vector<uint8_t> mask(tm.objects.size(), 0);
@@ -4839,7 +4815,7 @@ static uint64_t exchange_vmm_granules(uint64_t added, uint64_t evicted, const Ha
 
 RebalanceEval evaluate_mid_decode_rebalance(
     const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
-    const RouterHits& held_out, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
+    const RouterHits& held_out, const HardwareSpeeds& speeds, const KeySet& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
     double publish_overhead_ms, double previous_savings_ms) {

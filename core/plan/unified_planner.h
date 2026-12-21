@@ -17,7 +17,6 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "core/interfaces/kv_indexer.h"
@@ -28,6 +27,7 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/dense_offload.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/key_set.h"
 #include "core/plan/kv_geometry_key.h"
 #include "core/plan/pageable_stage.h"
 #include "core/plan/prefill_passes.h"
@@ -119,10 +119,18 @@ struct ActiveWeightLayout {
     // No host copy is left once resident, so moving it off the device copies it back. The backend's post-publish host
     // tier when it reports one (2 = none); otherwise the plan's release_source_on_move policy.
     bool single_copy = false;
+    bool operator==(const Entry&) const = default;
   };
   uint32_t known_classes_mask = 0;
-  std::unordered_map<uint64_t, Entry> resident;
+  KeyMap<Entry> resident;
+  bool operator==(const ActiveWeightLayout&) const = default;
 };
+
+// Whether two bound layouts state the same facts; unknown (nullptr) equals only unknown.
+inline bool same_weight_layout(const std::shared_ptr<const ActiveWeightLayout>& a,
+                               const std::shared_ptr<const ActiveWeightLayout>& b) {
+  return a == b || (a && b && *a == *b);
+}
 
 // Read-only snapshot of live runtime residency and real memory budgets fed into UnifiedPlanner.
 struct RuntimeStateSnapshot {
@@ -159,12 +167,12 @@ struct RuntimeStateSnapshot {
   int decode_sessions = 1;
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
   bool weights_on_disk = false;
-  std::unordered_set<uint64_t> fixed_host_pageable_keys;
+  KeySet fixed_host_pageable_keys;
   // Session-permanent resident weight keys (no host copy): must remain Keep::resident across every phase.
-  std::unordered_set<uint64_t> session_resident_keys;
+  KeySet session_resident_keys;
   // Resident weight keys of the previous steady decode layout (already valid in shared-pool high_zone or
   // tail_preload), used for physics-derived swap hysteresis when prompt expert heat refreshes decode residency.
-  std::unordered_set<uint64_t> prev_decode_resident_keys;
+  KeySet prev_decode_resident_keys;
   // Optional steady-state decode budgets for decode layout so wide prefill solves decode layout against the exact decode budget.
   std::optional<PrefillBudgets> decode_budgets;
   // Shared weights the backend actually holds on the device right now (ActiveWeightLayout), where move-in pricing
@@ -175,8 +183,8 @@ struct RuntimeStateSnapshot {
   // bind projects with and no later publish moves them under it: weights another phase reads in place (pinned host
   // copies) and weights another phase moved off the device.  Filled for a prompt's request only (empty on a decode
   // round: never copied per token).
-  std::unordered_set<uint64_t> session_pinned_keys;
-  std::unordered_set<uint64_t> other_phase_off_gpu_keys;
+  KeySet session_pinned_keys;
+  KeySet other_phase_off_gpu_keys;
 };
 
 // Complete output of UnifiedPlanner::plan(): residency, 2D shape, per-object locations, and cost breakdown.
@@ -204,12 +212,12 @@ struct UnifiedPlan {
   // prices a walk plan of its own for this plan with (decode_pageable_stage_bytes); none for a prefill plan.
   PageableStageRounds pageable_stage_rounds;
   std::vector<interfaces::ObjectLocation> object_locations;
-  std::unordered_set<uint64_t> resident_keys;
-  std::unordered_set<uint64_t> host_read_keys;
+  KeySet resident_keys;
+  KeySet host_read_keys;
   // Only direct reads require a pinned copy in other phases. A spill cancels an earlier pin.
-  void update_pinned_reads(std::unordered_set<uint64_t>& pinned) const;
-  std::unordered_set<uint64_t> host_compute_keys;
-  std::unordered_set<uint64_t> off_gpu_keys;
+  void update_pinned_reads(KeySet& pinned) const;
+  KeySet host_compute_keys;
+  KeySet off_gpu_keys;
   uint64_t held_peak_bytes = 0;
   // A decode plan's dense ring (the backend's decode dense ring: two pool-granule slots of the largest streamed dense
   // object or CPU layer's rest it carries), inside held_peak_bytes in place of the walk's arena share, which phase 1
@@ -362,12 +370,10 @@ struct RebalanceEval {
 
 RebalanceEval evaluate_mid_decode_rebalance(
     const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
-    const RouterHits& held_out, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
+    const RouterHits& held_out, const HardwareSpeeds& speeds, const KeySet& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
     double publish_overhead_ms = 0.0, double previous_savings_ms = 0.0);
-
-uint64_t resident_key_hash(const std::unordered_set<uint64_t>& keys);
 
 class UnifiedPlanner {
  public:

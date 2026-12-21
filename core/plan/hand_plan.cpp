@@ -470,7 +470,7 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
   return true;
 }
 
-void apply_pinned_object_keys(const ResourceManifest& manifest, const std::unordered_set<uint64_t>& pinned_keys,
+void apply_pinned_object_keys(const ResourceManifest& manifest, const KeySet& pinned_keys,
                               WalkPlan* wp) {
   if (!wp || wp->host_pageable.empty() || pinned_keys.empty()) return;
   for (const auto& o : manifest.objects) {

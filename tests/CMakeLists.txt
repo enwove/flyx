@@ -272,6 +272,7 @@ flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(decode_placement_test core/plan/decode_placement_test.cpp)
+flyx_add_unit_test(key_set_test core/plan/key_set_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
 flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
@@ -829,6 +830,8 @@ add_test(NAME unified_planner COMMAND unified_planner_test)
 # The decode placement search: a manifest's movable weights indexed, the index cache, the chosen sets against every subset
 # of small manifests, pageable weights, timed at MoE scale (40 layers x 256 experts; pure CPU).
 add_test(NAME decode_placement COMMAND decode_placement_test)
+# The object key containers against the standard ones: changes, copies that share, order-free hashes (pure CPU).
+add_test(NAME key_set COMMAND key_set_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)

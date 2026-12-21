@@ -195,7 +195,7 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
 }  // namespace
 
 HandLoadPlacement hand_load_placement(const ResourceManifest& manifest, const WalkPlan& walk, bool decode_known,
-                                      const std::unordered_set<uint64_t>& decode_off_gpu) {
+                                      const KeySet& decode_off_gpu) {
   HandLoadPlacement hand;
   hand.pull_ahead = walk.pull_ahead;
   hand.stage_ahead = walk.stage_ahead;
@@ -516,8 +516,8 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
   return out;
 }
 
-void apply_load_ownership(const ResourceManifest& manifest, const std::unordered_set<uint64_t>& dual_copy_keys,
-                          const std::unordered_set<uint64_t>& single_copy_keys, WalkPlan* walk_plan) {
+void apply_load_ownership(const ResourceManifest& manifest, const KeySet& dual_copy_keys,
+                          const KeySet& single_copy_keys, WalkPlan* walk_plan) {
   if (!walk_plan || (dual_copy_keys.empty() && single_copy_keys.empty())) return;
   const size_t N = manifest.objects.size();
   if (walk_plan->keep.size() != N) return;

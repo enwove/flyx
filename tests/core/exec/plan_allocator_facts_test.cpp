@@ -560,8 +560,8 @@ void test_prefill_facts_snapshot() {
   RuntimeStateSnapshot a;
   f.alloc.fill_snapshot(&a, /*include_prefill_facts=*/true);
   CHECK(a.session_pinned_keys == f.alloc.session_pinned_keys());
-  CHECK(a.session_pinned_keys == std::unordered_set<uint64_t>{k2});
-  CHECK(a.other_phase_off_gpu_keys == std::unordered_set<uint64_t>{k0});
+  CHECK(a.session_pinned_keys == flyx::plan::KeySet{k2});
+  CHECK(a.other_phase_off_gpu_keys == flyx::plan::KeySet{k0});
 
   // The loop's producer: a prompt's work gets the facts, a decode round's never does (an engine guess never survives).
   LoopContext ctx;
@@ -585,11 +585,11 @@ void test_prefill_facts_snapshot() {
 
   // Across rounds: a later seed changes the allocator, never a snapshot already taken.
   f.alloc.seed_session_keys({k3}, {});
-  CHECK(a.session_pinned_keys == std::unordered_set<uint64_t>{k2});
+  CHECK(a.session_pinned_keys == flyx::plan::KeySet{k2});
   RuntimeStateSnapshot b;
   f.alloc.fill_snapshot(&b, true);
-  CHECK(b.session_pinned_keys == (std::unordered_set<uint64_t>{k2, k3}));
-  CHECK(b.other_phase_off_gpu_keys == std::unordered_set<uint64_t>{k0});
+  CHECK(b.session_pinned_keys == (flyx::plan::KeySet{k2, k3}));
+  CHECK(b.other_phase_off_gpu_keys == flyx::plan::KeySet{k0});
 
   // A publish whose plan reads expert 1 in place pins it (prepare's commit swaps the set): the snapshots stand.
   UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0x5A);
@@ -599,8 +599,8 @@ void test_prefill_facts_snapshot() {
   attach_solved(&pf, solved, solved_mr);
   CHECK(f.alloc.prepare(f.req(&pf)).ok);
   CHECK(f.alloc.session_pinned_keys().count(k1) == 1);
-  CHECK(a.session_pinned_keys == std::unordered_set<uint64_t>{k2});
-  CHECK(b.session_pinned_keys == (std::unordered_set<uint64_t>{k2, k3}));
+  CHECK(a.session_pinned_keys == flyx::plan::KeySet{k2});
+  CHECK(b.session_pinned_keys == (flyx::plan::KeySet{k2, k3}));
   RuntimeStateSnapshot c;
   f.alloc.fill_snapshot(&c, true);
   CHECK(c.session_pinned_keys == f.alloc.session_pinned_keys() && c.session_pinned_keys.count(k1) == 1);
@@ -1066,7 +1066,7 @@ void test_host_tier_facts() {
   src.manifest = &m;
 
   // Tiers fixed at load: expert 3's host copy is pageable; the walk says so and keeps the plan's stage depth.
-  std::unordered_set<uint64_t> pg = {key(ids.exp[3])};
+  flyx::plan::KeySet pg = {key(ids.exp[3])};
   HostTierFacts fixed;
   fixed.fixed = true;
   fixed.fixed_pageable_keys = &pg;
@@ -1081,7 +1081,7 @@ void test_host_tier_facts() {
   a = project_pass_walk_plan(src, m, false, fixed);
   CHECK(a.ok && a.wp.host_pageable[exp(2)] == 0 && a.wp.host_pageable[exp(3)] == 1);
   // Nothing in the fixed set: an unchanged plan is the planner's own.
-  const std::unordered_set<uint64_t> none;
+  const flyx::plan::KeySet none;
   HostTierFacts fixed_none;
   fixed_none.fixed = true;
   fixed_none.fixed_pageable_keys = &none;
@@ -1103,7 +1103,7 @@ void test_host_tier_facts() {
   pgp.stage_ahead = 2;
   WalkSource ps = src;
   ps.walk_plan = &pgp;
-  const std::unordered_set<uint64_t> pinned = {key(ids.exp[3]), key(ids.kv)};
+  const flyx::plan::KeySet pinned = {key(ids.exp[3]), key(ids.kv)};
   HostTierFacts pin;
   pin.session_pinned_keys = &pinned;
   a = project_pass_walk_plan(ps, m, false, pin);
@@ -1114,7 +1114,7 @@ void test_host_tier_facts() {
   CHECK(a.ok && a.wp.host_pageable[size_t(ids.kv)] == 0 && a.wp.stage_ahead == 0);
 
   // No ownership decisions: a resident another phase moves off the device keeps its host copy.
-  const std::unordered_set<uint64_t> off = {key(ids.exp[0])};
+  const flyx::plan::KeySet off = {key(ids.exp[0])};
   HostTierFacts other;
   other.other_phase_off_gpu_keys = &off;
   a = project_pass_walk_plan(src, m, false, other);
@@ -1143,7 +1143,7 @@ void test_manual_mixed_ownership_moves_off() {
   for (size_t id : {dense, e0, e1, e2}) sw.keep[id] = Keep::resident;
   sw.ownership.assign(n, OwnershipPolicy::keep_host_for_streaming);
   sw.ownership[e0] = OwnershipPolicy::single_copy;
-  const std::unordered_set<uint64_t> off = {key(ids.dense), key(ids.exp[0]), key(ids.exp[1]), key(ids.exp[3])};
+  const flyx::plan::KeySet off = {key(ids.dense), key(ids.exp[0]), key(ids.exp[1]), key(ids.exp[3])};
   HostTierFacts facts;
   facts.other_phase_off_gpu_keys = &off;
   HandPlan manual_rules;
@@ -1348,7 +1348,7 @@ void test_bound_layout_hash() {
     const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0x7E7);
     f.alloc.seed_host_pageable_keys({key_at(ids.exp[3])});
     const PreparedExecution r = f.alloc.prepare(f.req(&pf));
-    std::unordered_set<uint64_t> pg = {key_at(ids.exp[3])};
+    flyx::plan::KeySet pg = {key_at(ids.exp[3])};
     HostTierFacts facts;
     facts.fixed = true;
     facts.fixed_pageable_keys = &pg;

@@ -229,7 +229,7 @@ uint64_t mixd(uint64_t h, double d) {
   std::memcpy(&b, &d, sizeof(b));
   return mix(h, b);
 }
-uint64_t set_hash(const std::unordered_set<uint64_t>& s) {
+uint64_t set_hash(const flyx::plan::KeySet& s) {
   std::vector<uint64_t> v(s.begin(), s.end());
   std::sort(v.begin(), v.end());
   uint64_t h = v.size();
@@ -720,7 +720,7 @@ void test_walk_digest() {
       o.bytes = 65536;
       target.add_object(o);
     }
-    std::unordered_set<uint64_t> resident, host_read, host_compute, off_gpu, pinned, fixed_pg;
+    flyx::plan::KeySet resident, host_read, host_compute, off_gpu, pinned, fixed_pg;
     for (size_t id = 0; id < c.m.objects.size(); ++id) {
       const uint64_t k = c.m.objects[id].key;
       if (c.wp.keep[id] == Keep::resident) resident.insert(k);
@@ -1292,7 +1292,7 @@ void test_shared_pool_repack_beats_stay_home() {
   live->known_classes_mask = dr.state.active_classes_mask;
   for (const auto& o : dec.manifest->objects) {
     if (is_weight_object_kind(o.kind) && o.bytes > 0 && dec.walk_plan.keep[size_t(o.id)] == Keep::resident) {
-      live->resident.emplace(object_key_of(o), ActiveWeightLayout::Entry{o.bytes, /*single_copy=*/false});
+      live->resident[object_key_of(o)] = ActiveWeightLayout::Entry{o.bytes, /*single_copy=*/false};
     }
   }
 

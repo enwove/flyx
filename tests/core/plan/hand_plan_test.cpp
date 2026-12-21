@@ -375,7 +375,7 @@ void fit_refusals_name_the_peak() {
     check(plan::build_hand_plan_walk(hp, m, &wp, &err), "valid pageable rule builds (" + err + ")");
     const uint64_t l0_key = m.objects[0].key ? m.objects[0].key
                                              : interfaces::default_object_key(m.objects[0].kind, m.objects[0].owner, m.objects[0].part);
-    std::unordered_set<uint64_t> pinned_union{l0_key};
+    flyx::plan::KeySet pinned_union{l0_key};
     plan::apply_pinned_object_keys(m, pinned_union, &wp);
     check(wp.host_pageable[0] == 0, "apply_pinned_object_keys forces decode host_read object to pinned");
 
@@ -550,7 +550,7 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
                     (unsigned long long)pwr.pageable_bytes, (unsigned long long)pwr.private_pageable_bytes,
                     pwr.stage_ms_total);
         // Also simulate default decode host_read union (embed + L20-23 parts 3..15 pinned) to show session pinned peak.
-        std::unordered_set<uint64_t> dec_pinned;
+        flyx::plan::KeySet dec_pinned;
         for (const auto& o : m.objects) {
           if (o.kind == ObjectKind::embed_weights ||
               (o.kind == ObjectKind::expert_group && o.owner.index >= 20 && o.expert_first >= 24)) {
@@ -1322,9 +1322,9 @@ void manual_projection_restores_session_facts() {
         "moves_off): " +
             bare.error);
 
-  const std::unordered_set<uint64_t> pinned{key_of(m.objects[1])};
-  const std::unordered_set<uint64_t> off_gpu{key_of(m.objects[0])};
-  const std::unordered_set<uint64_t> fixed_pageable{key_of(m.objects[2])};
+  const flyx::plan::KeySet pinned{key_of(m.objects[1])};
+  const flyx::plan::KeySet off_gpu{key_of(m.objects[0])};
+  const flyx::plan::KeySet fixed_pageable{key_of(m.objects[2])};
   plan::HostTierFacts facts;
   facts.session_pinned_keys = &pinned;
   facts.other_phase_off_gpu_keys = &off_gpu;

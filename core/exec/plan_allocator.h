@@ -30,10 +30,10 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "core/interfaces/model_tree.h"
+#include "core/plan/key_set.h"
 #include "core/plan/kv_geometry_key.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
@@ -132,15 +132,15 @@ class PlanAllocator {
 
   // Seed session-wide pinned and off-GPU weight keys (from load-time decode layout) so prefill passes never
   // re-tier host_read decode weights to pageable or drop host copies needed when transitioning back to decode.
-  void seed_session_keys(const std::unordered_set<uint64_t>& pinned_keys,
-                         const std::unordered_set<uint64_t>& other_phase_off_gpu_keys);
+  void seed_session_keys(const plan::KeySet& pinned_keys,
+                         const plan::KeySet& other_phase_off_gpu_keys);
   // Replace the off-GPU weight keys of the other phase (e.g. before/after a load-time decode re-solve so keys
   // that changed residency between pass 1 and pass 2 do not linger).
-  void set_other_phase_off_gpu_keys(const std::unordered_set<uint64_t>& other_phase_off_gpu_keys);
+  void set_other_phase_off_gpu_keys(const plan::KeySet& other_phase_off_gpu_keys);
 
   // Record the exact set of weight keys whose HostSlabs were allocated as pageable at load (phase=2).
   // Any later phase=0/phase=1 plan honors these exact tiers (updating automatically when host_read triggers B2 re-tier).
-  void seed_host_pageable_keys(const std::unordered_set<uint64_t>& pageable_keys,
+  void seed_host_pageable_keys(const plan::KeySet& pageable_keys,
                                bool single_copy_experts = false);
 
   // Record the shared weights physically bound resident on device by a successful phase-2 unified materialize
@@ -150,7 +150,7 @@ class PlanAllocator {
                           uint32_t active_classes_mask, const std::vector<uint64_t>* actual_obj_bytes = nullptr);
   void seed_decode_pool_layout(const interfaces::ResourceManifest& manifest, const plan::PoolLayout& layout,
                                const std::vector<uint64_t>* actual_obj_bytes = nullptr);
-  void seed_last_decode_keys(const std::unordered_set<uint64_t>& resident_keys);
+  void seed_last_decode_keys(const plan::KeySet& resident_keys);
 
   // The single producer of every allocator-owned RuntimeStateSnapshot field (active phase/layout/layers, host tiers,
   // previous decode keys, active_weights). active_weights is shared, never copied.  include_prefill_facts: also copy
@@ -163,7 +163,7 @@ class PlanAllocator {
   bool has_active_decode_session(uint64_t session_id) const noexcept;
   uint64_t active_decode_layout_hash(uint64_t session_id) const noexcept;
   uint64_t active_decode_resident_hash(uint64_t session_id) const noexcept;
-  uint64_t last_decode_resident_hash() const { return last_decode_resident_hash_; }
+  uint64_t last_decode_resident_hash() const { return last_decode_resident_keys_.hash(); }
 
   int active_phase() const { return active_phase_; }
   bool active_kv_indexed() const { return active_kv_indexed_; }
@@ -171,11 +171,11 @@ class PlanAllocator {
   const std::vector<plan::LayerResidency2D>& active_layers() const { return active_layers_; }
   // Shared weights the last successful publish bound resident (nullptr: unknown).
   const std::shared_ptr<const plan::ActiveWeightLayout>& active_weights() const { return active_weights_; }
-  const std::unordered_set<uint64_t>& last_decode_resident_keys() const { return last_decode_resident_keys_; }
-  const std::unordered_set<uint64_t>& session_pinned_keys() const { return session_pinned_keys_; }
-  const std::unordered_set<uint64_t>& other_phase_off_gpu_keys() const { return other_phase_off_gpu_keys_; }
+  const plan::KeySet& last_decode_resident_keys() const { return last_decode_resident_keys_; }
+  const plan::KeySet& session_pinned_keys() const { return session_pinned_keys_; }
+  const plan::KeySet& other_phase_off_gpu_keys() const { return other_phase_off_gpu_keys_; }
   bool host_tiers_fixed() const { return has_fixed_host_tiers_; }
-  const std::unordered_set<uint64_t>& host_pageable_keys() const { return host_pageable_keys_; }
+  const plan::KeySet& host_pageable_keys() const { return host_pageable_keys_; }
 
   // Changes whenever the bound backend state may have changed (a publish, invalidate(), clear()); unchanged by the
   // fast path and by refused prepares. A plan solved at another epoch was priced against a state that no longer holds.
@@ -230,11 +230,25 @@ class PlanAllocator {
     size_t operator()(const CompileKey& k) const noexcept;
   };
 
-  struct ActivePoolSlot {
-    uint64_t offset = 0;
-    uint64_t bytes = 0;
-    bool dual_copy = false;
-    bool operator==(const ActivePoolSlot&) const = default;
+  // The shared weights' slots of a decode pool, by offset (ties by key).
+  struct DecodePool {
+    struct Slot {
+      uint64_t key = 0;
+      uint64_t offset = 0;
+      uint64_t bytes = 0;
+      int32_t object = -1;  // the object's id in the manifest the pool was laid out on: where to look for `key` first
+      bool dual_copy = false;
+      bool operator==(const Slot& o) const {
+        return key == o.key && offset == o.offset && bytes == o.bytes && dual_copy == o.dual_copy;
+      }
+    };
+    std::vector<Slot> slots;
+    uint64_t end_bytes = 0;
+    uint64_t hash = 0;  // of the slots; 0 without one
+    void seal();        // puts the slots in order and hashes them
+    bool operator==(const DecodePool& o) const {
+      return hash == o.hash && end_bytes == o.end_bytes && slots == o.slots;
+    }
   };
 
   struct CompiledEntry {
@@ -243,8 +257,7 @@ class PlanAllocator {
     std::vector<uint64_t> pageable_host_keys;
     // Keep::resident shared weights of the bound flat plan; known_classes_mask = the weight classes it declares.
     std::shared_ptr<const plan::ActiveWeightLayout> weights;
-    std::unordered_map<uint64_t, ActivePoolSlot> decode_slots;
-    uint64_t decode_pool_end = 0;
+    std::shared_ptr<const DecodePool> decode_pool;  // a decode plan's
     uint64_t padded_need = 0;  // device bytes with retained holes, zero for a compact layout
     uint64_t layout_hash = 0;  // bound layout (projected or re-tiered: the bound walk's own hash)
     bool projected = false;
@@ -295,21 +308,18 @@ class PlanAllocator {
   plan::WalkResult active_peaks_;     // the bound walk's scalar peaks
   std::vector<plan::LayerResidency2D> active_layers_;
   std::shared_ptr<const plan::ActiveWeightLayout> active_weights_;
-  std::unordered_set<uint64_t> last_decode_resident_keys_;
-  uint64_t last_decode_resident_hash_ = 0;
+  plan::KeySet last_decode_resident_keys_;
 
   // Compile inputs owned by the allocator.
-  std::unordered_set<uint64_t> session_pinned_keys_;
-  std::unordered_set<uint64_t> other_phase_off_gpu_keys_;
+  plan::KeySet session_pinned_keys_;
+  plan::KeySet other_phase_off_gpu_keys_;
   bool has_fixed_host_tiers_ = false;
   bool single_copy_experts_ = false;
-  std::unordered_set<uint64_t> host_pageable_keys_;
-  std::unordered_map<uint64_t, ActivePoolSlot> decode_pool_slots_;
-  std::unordered_set<uint64_t> fixed_va_weight_keys_;
-  uint64_t decode_pool_end_bytes_ = 0;
+  plan::KeySet host_pageable_keys_;
+  std::shared_ptr<const DecodePool> decode_pool_;  // the decode pool's slots as last bound or seeded (null: none)
+  plan::KeySet fixed_va_weight_keys_;
   uint64_t decode_pool_fragment_bytes_ = 0;  // set_decode_pool_fragment_bytes
-  uint64_t decode_pool_hash_ = 0;
-  void recompute_decode_pool_hash();
+  uint64_t decode_pool_hash() const { return decode_pool_ ? decode_pool_->hash : 0; }
 
   uint64_t epoch_ = 0;
   uint64_t inputs_version_ = 0;

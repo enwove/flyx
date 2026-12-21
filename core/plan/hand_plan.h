@@ -9,10 +9,10 @@
 
 #include <cstdint>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/key_set.h"
 #include "core/plan/resource_walk.h"
 
 namespace flyx::plan {
@@ -111,7 +111,7 @@ bool hand_plan_rules_from_walk(const interfaces::ResourceManifest& manifest, con
 // Force objects whose stable identity keys appear in `pinned_keys` onto pinned host memory (`host_pageable[id] = 0`)
 // because another phase the session publishes reads them in place (Keep::host_read needs pinned, GPU-accessible RAM).
 void apply_pinned_object_keys(const interfaces::ResourceManifest& manifest,
-                              const std::unordered_set<uint64_t>& pinned_keys, WalkPlan* wp);
+                              const KeySet& pinned_keys, WalkPlan* wp);
 
 // The manifest request for the plan's shape over `base` (phase prefill; context, speculation and the KV/expert
 // variables stay base's, as the engine that runs the request set them).

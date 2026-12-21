@@ -15,7 +15,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 #include "core/exec/committed_sessions.h"
@@ -38,6 +37,7 @@
 #include "core/plan/plans.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/key_set.h"
 #include "core/plan/step_work.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
@@ -820,9 +820,9 @@ class Engine {
   std::optional<plan::VmmCostModel> resource_vmm_cost_;
   uint32_t resource_active_classes_mask_ = ~0u;
   std::optional<plan::HandPlan> hand_plan_;
-  std::unordered_set<uint64_t> session_pinned_keys_;
-  std::unordered_set<uint64_t> decode_off_gpu_keys_;
-  std::unordered_set<uint64_t> session_resident_keys_;
+  plan::KeySet session_pinned_keys_;
+  plan::KeySet decode_off_gpu_keys_;
+  plan::KeySet session_resident_keys_;
   // ABI 109: exact backend-packed weight object sizes reported by the load's phases 3 and 2,
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;

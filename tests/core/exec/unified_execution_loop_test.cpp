@@ -446,7 +446,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   dec.is_decode_round = true;
   dec.rows = 1;
   dec.pos_begin = 4106;
-  CHECK(allocator.last_decode_resident_hash() == flyx::plan::resident_key_hash(allocator.last_decode_resident_keys()));
+  CHECK(allocator.last_decode_resident_hash() == allocator.last_decode_resident_keys().hash());
   const auto launch = loop.prepare_decode_launch(dec);
   CHECK(launch.ok && launch.already_active && launch.phase == 1);
   CHECK(loop.borrowed_decode_launches() == 1);
@@ -2912,7 +2912,7 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(planner.decode_layout_cache_misses() == misses_before);  // zero cache mutation!
 
   CHECK(cand_plan.manifest != nullptr && cand_plan.shape.rows == 4);
-  const std::unordered_set<uint64_t> no_pg;
+  const flyx::plan::KeySet no_pg;
 
   // A second interval independently confirms the new hot set. The first is never billed as rent.
   const DecodeRoutes prefix{{{0, active_delta}}, 80, 3, 17};
