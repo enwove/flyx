@@ -442,7 +442,7 @@ void own_node(const Pass& ps, size_t k, cudaStream_t st);
 // gdn_seq: gdn_round into the sequence's rows of the out projection's staged input (round), else its convolution,
 // gates and recurrence into its rows of gdn_o.
 bool gdn_rounds_fit(const BatchPass& bp, const GdnBlock& g);
-void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const Launch& L);
+void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const Launch& L, bool fused_recur = false);
 // qsa_decode_tc: what a QSA layer's rows on its decode / narrow kernel (a round's, a narrow pass's and, under
 // attention=split, those of a wide prompt pass that attn_layer gives the indexed path) ask of the kernel's
 // tensor-core form under L's kernel options (indexed_attention's and qsa_selected_attention's decode_tc_parts).

@@ -1469,13 +1469,13 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   const bool direct = ps.round && ps.p->width == 0;
   const int next = direct ? kSlotNext : -1;
   const TreeRows* tree = tree_of(ps);
-  if (fused_mixer && ps.round && !tree) {
-    GdnBufs replay = sb.replay;
+  if (fused_mixer && ps.round) {
+    GdnBufs replay = g.round_bufs(sb.replay);
     replay.d.sigmoid_output = g.gd.sigmoid_output;
-    if (gdn_round_fits(replay.d, R, sb.S, sb.s_stride, L, g.w_out.q8_inputs())) {
+    if (gdn_round_fits(replay.d, R, sb.S, sb.s_stride, L, g.w_out.q8_inputs(), tree != nullptr)) {
       if (gdn_round(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
                     g.gated.w, g.gated.eps, replay, s->P, R, nullptr, L, g.w_out.q8_inputs(), 0, 0,
-                    g.lora ? rv.b.act : nullptr)) {
+                    g.lora ? rv.b.act : nullptr, tree)) {
         if (g.lora) lora_begin(rv, g.lora.a_out, g.lora.rank, rv.b.act, vd, vd, R, s->m->need.lora, L);
         gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
         if (g.lora) lora_out_end(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows
@@ -1485,15 +1485,19 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   }
   if (ps.round) {
     const GdnBufs bf = g.round_bufs(sb.replay);
-    gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
-             R, st, -1, -1, tree);
-    gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
-    if (!tree) {
-      gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr,
-                direct ? kSkipIfStopped : kSkipNever, st);
-    } else if (!gdn_recur_tree(sb.S, sb.s_stride, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, tree, st)) {
-      throw std::runtime_error("tree rounds: a gated delta net of key dim " + std::to_string(gd.dk) +
-                               " (16 to 128 with an aligned state are taken)");
+    if (!(fused_mixer && gd.ssm &&
+          ssm_round_recur(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log,
+                          g.dt_bias, bf, s->P, rv.b.gdn_o, R, L, tree))) {
+      gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
+               R, st, -1, -1, tree);
+      gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
+      if (!tree) {
+        gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr,
+                  direct ? kSkipIfStopped : kSkipNever, st);
+      } else if (!gdn_recur_tree(sb.S, sb.s_stride, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, tree, st)) {
+        throw std::runtime_error("tree rounds: a gated delta net of key dim " + std::to_string(gd.dk) +
+                                 " (16 to 128 with an aligned state are taken)");
+      }
     }
   } else {
     // the shared prefill scratch, this block's dims

@@ -2205,20 +2205,31 @@ void gdn_gated_norm(const float* o, const float* z, int ld_z, const float* w, fl
                     GdnDims d, cudaStream_t st, int sku = -1);
 // A round's whole mixer between the two projections in one kernel (rows <=
 // 16): gdn_conv, gdn_prep, gdn_recur with outputs and gdn_gated_norm on the
-// proj rows [mixed | z | b | a], with the same bits.  Reads window, state and
-// buffers of slot kSlotCur; next_sel >= 0 (plain decoding, one row): writes the
-// advanced window and state to that slot unless P->stopped.  y null: the
-// output goes to the split buffer (for gemm_presplit; q8: in 8 bits, for block
-// weights that take 8-bit inputs).  false: shapes it does not take (then
-// nothing ran).
+// proj rows [mixed | z | b | a], with the same bits (for Mamba-2, d.ssm:
+// portable sm_90+ cluster-CS fusion k_ssm_round over CS = nv / nk in 1..8,
+// dv in {32, 64, 96, 128}, CS * dv <= 512, rows 1..16 with optional tree).
+// Reads window, state and buffers of slot kSlotCur; next_sel >= 0 (plain
+// decoding, one row, non-tree): writes the advanced window and state to that
+// slot unless P->stopped.  y null: the output goes to the split buffer (for
+// gemm_presplit; q8: in 8 bits, for block weights that take 8-bit inputs).
+// false: shapes it does not take (then nothing ran).
 // True when gdn_round() supports this block's dimensions, row count, alignment, and input rounding.
-bool gdn_round_fits(const GdnDims& d, int rows, const float* S, size_t s_stride, const Launch& L, bool q8 = false);
-// Fused GDN round (conv + prep + recur + gated norm + staging). When y is null, writes into
+bool gdn_round_fits(const GdnDims& d, int rows, const float* S, size_t s_stride, const Launch& L, bool q8 = false,
+                    bool tree = false);
+// Fused GDN/SSM round (conv + prep/gates + recur + gated norm + staging). When y is null, writes into
 // split_out_slice(L, total_rows > 0 ? total_rows : rows, row_offset, vd, q8) for gemm_presplit.
 bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_t win_stride, float* S,
                size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, const float* gw, float eps,
                GdnBufs bufs, const DevParams* P, int rows, float* y, const Launch& L, bool q8 = false,
-               int total_rows = 0, int row_offset = 0, float* also = nullptr);  // also: Out::also, beside the split
+               int total_rows = 0, int row_offset = 0, float* also = nullptr, const TreeRows* tree = nullptr);
+// Universal Mamba-2 round fallback (every SM arch >= 80, any dv / group size): fuses gdn_conv (+ conv_b + SiLU),
+// k_ssm_gates, and k_gdn_recur_lanes (+ D skip) into one PDL-overlapping kernel writing float32 out [rows, nv*dv]
+// (followed by gdn_gated_norm_split / gdn_gated_norm).  Supports rows 1..16 and optional tree rounds.
+bool ssm_round_recur_fits(const GdnDims& d, int rows, const float* S, size_t s_stride, const Launch& L,
+                          bool tree = false, int next_sel = -1);
+bool ssm_round_recur(const float* proj, int ld, const float* conv_w, float* win, size_t win_stride, float* S,
+                     size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, GdnBufs bufs,
+                     const DevParams* P, float* out, int rows, const Launch& L, const TreeRows* tree = nullptr);
 
 // ---- head, drafter, round bookkeeping -----------------------------------------------
 // out[r] = argmax_v logits[r, v] (lowest index on ties).
