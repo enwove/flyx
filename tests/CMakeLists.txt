@@ -1184,8 +1184,9 @@ if(TARGET flyx-cuda)
   set_property(TEST cuda_sticky_error APPEND PROPERTY LABELS gpu_serial)
   # A round of several sequences that fails (launch_batch's contract, by the backend's own fault point): refused whole
   # before anything of it is out, each sequence's own failure after that, on the tiny Inkling-2 (the rows' pass a graph
-  # of its own) and the tiny Qwen4Exp (whole rounds).  The backend is linked in: the fault point is its own.  A run a
-  # stack (rel, hc), so that one stack's failure does not hide the other's.
+  # of its own), the tiny Qwen4Exp (whole rounds) and, in rounds of more than 16 rows that no stack runs, the tiny
+  # Qwen3.5 under wide=1.  The backend is linked in: the fault point is its own.  A run a stack (rel, hc) and one for
+  # those rounds (wide), so that one's failure does not hide another's.
   add_executable(cuda_shared_faults_test backends/cuda/shared_faults_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_shared_faults_test PRIVATE flyx_cuda_host flyx_core)
@@ -1193,6 +1194,8 @@ if(TARGET flyx-cuda)
   set_tests_properties(cuda_shared_faults_rel PROPERTIES FIXTURES_REQUIRED inkling2_models)
   flyx_register_test(cuda_shared_faults_hc cuda_shared_faults_test hc ${qwen4exp_assets})
   set_tests_properties(cuda_shared_faults_hc PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+  flyx_register_test(cuda_shared_faults_wide cuda_shared_faults_test wide ${ASSETS})
+  set_tests_properties(cuda_shared_faults_wide PROPERTIES FIXTURES_REQUIRED assets)
   # The head of a wide round (wide=1: 17 to 64 rows of one sequence) scored for all of the round's rows at once: every
   # row's logits the bits of its round alone and the ABI's logits the round's first rows, on bf16 heads (the tiny
   # Qwen3.5, Qwen3 and Llama's NVFP4 copy) and on a packed head with inputs in 8 bits (a tiny Qwen3 of Q8_0 blocks);

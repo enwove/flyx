@@ -23,9 +23,13 @@
 // On a stack of relative-position attention (regions/batch_rel.cpp: the rows' pass a graph of its own between the
 // sequences' own launches; plain decoding and DSpark's drafts) and on one of hyper-connections (regions/batch_hc.cpp:
 // whole rounds; plain decoding and the MTP layer's drafts): two sequences and four, rounds launched kernel by kernel
-// and from their graph, with and without a round before the failing one still unread.
-//   shared_faults_test rel <the tiny Inkling-2 models' directory> | hc <the tiny Qwen4Exp models' directory>
-// (a run a stack, so that one stack's failure does not hide the other's)
+// and from their graph, with and without a round before the failing one still unread.  And on run_batch's own blocks,
+// which no stack runs, in rounds of more than FLYX_MAX_ROWS rows in all (the tiny Qwen3.5 under the backend option
+// wide=1: whole rounds; plain decoding beside the MTP layer's widest chain): the same of two sequences and four.
+//   shared_faults_test rel <the tiny Inkling-2 models' directory> | hc <the tiny Qwen4Exp models' directory> |
+//                      wide <the tiny models' directory>
+// (a run a stack and one for the rounds no stack runs, so that one's failure does not hide another's)
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -461,25 +465,72 @@ void hc_stack(const std::string& model) {
   }
 }
 
+// run_batch's own blocks (the tiny Qwen3.5: no stack) under the backend option wide=1: whole rounds of more than
+// FLYX_MAX_ROWS rows in all, launched kernel by kernel or as one graph, which launches nothing where it is refused.
+// One sequence of a round drafts with the MTP layer, its widest chain, by its own plan's node (the layer's steps for
+// two sequences and more together carry no probability into their entries), and the others decode plainly.  The
+// load is wide_batch_test.cpp's: chains of fixed widths, the K/V binary16 on the device, every position read.
+void wide_rounds(const std::string& model) {
+  const std::vector<int32_t> p1 = seeded_prompt(20, 10, 7), p2 = seeded_prompt(16, 30, 11),
+                             p3 = seeded_prompt(9, 50, 13), p4 = seeded_prompt(14, 70, 17);
+  EngineOptions opt;
+  opt.backend_options = "wide=1";
+  opt.max_ctx = 512;
+  opt.kv = FLYX_KV_16;
+  opt.kv_ram = 0;
+  opt.kv_method = "exact";
+  opt.lookup = false;
+  opt.speculative = true;
+  opt.drafter = "mtp";
+  opt.draft_trees = false;
+  opt.draft_trees_given = true;
+  opt.adaptive = false;
+  opt.adaptive_given = true;
+  auto e = load(model, opt, "wide rounds, the MTP layer");
+  const int widest = *std::max_element(e->widths().begin(), e->widths().end());
+  if (e->batch_rows() <= FLYX_MAX_ROWS || widest + 2 <= FLYX_MAX_ROWS || widest + 4 > e->batch_rows())
+    throw std::runtime_error("wide rounds: the MTP layer's widest chain of " + std::to_string(widest) +
+                             " drafts beside plain sequences is no round of more than FLYX_MAX_ROWS rows of the " +
+                             std::to_string(e->batch_rows()) + " the model's rounds of several sequences hold");
+  const std::vector<Member> two = {{p1, widest}, {p2, 0}}, four = {{p1, widest}, {p2, 0}, {p3, 0}, {p4, 0}};
+  const std::string mtp = "MTP " + std::to_string(widest);
+  const std::string t2 = "wide rounds: two sequences (" + mtp + ", plain: " + std::to_string(widest + 2) + " rows), ";
+  const std::string t4 = "wide rounds: four sequences (" + mtp + ", three plain: " + std::to_string(widest + 4) +
+                         " rows), ";
+  run(e.get(),
+      {{t2 + "the round's first kernel refused", two, 0, cuda::kBatchFaultRows, Rows::kKernels},
+       {t4 + "the whole round's graph refused", four, 9, cuda::kBatchFaultRows, Rows::kGraph, false},
+       {t2 + "the whole round's graph refused, a round before it unread", two, 9, cuda::kBatchFaultRows, Rows::kGraph,
+        false, true},
+       {t4 + "refused at the round's events, the round from its graph, a round before it unread", four, 9,
+        cuda::kBatchFaultDone, Rows::kGraph, true, true},
+       {t2 + "refused at the round's events, a checkpoint restored", two, 2, cuda::kBatchFaultDone, Rows::kEither,
+        true, false, Recovery::kRestore},
+       {t4 + "refused at the round's events, its first round, the logits asked for", four, 0, cuda::kBatchFaultDone,
+        Rows::kEither, true, false, Recovery::kRewind, true}});
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::string stack = argc == 3 ? argv[1] : "";
-  if (stack != "rel" && stack != "hc") {
-    std::fprintf(stderr,
-                 "usage: shared_faults_test rel <inkling2 models' directory> | hc <qwen4exp models' directory>\n");
+  const std::string which = argc == 3 ? argv[1] : "";
+  if (which != "rel" && which != "hc" && which != "wide") {
+    std::fprintf(stderr, "usage: shared_faults_test rel <inkling2 models' directory> | hc <qwen4exp models' "
+                         "directory> | wide <tiny models' directory>\n");
     return 2;
   }
   flyx::test::print_passes = true;
   register_builtin_backend("cuda", flyx_backend_get_api);
   const std::string dir = argv[2];
   try {
-    if (stack == "rel")
+    if (which == "rel")
       rel_stack(dir + "/tiny_inkling2_bf16.gguf", dir + "/dspark-tiny-q8.gguf");
-    else
+    else if (which == "hc")
       hc_stack(dir + "/qwen4_35b.gguf");
+    else
+      wide_rounds(dir + "/tiny.flyx");
   } catch (const std::exception& ex) {
     check(false, std::string(ex.what()));
   }
-  return flyx::test::finish("shared_faults_test " + stack);
+  return flyx::test::finish("shared_faults_test " + which);
 }
