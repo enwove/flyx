@@ -1621,7 +1621,9 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     m->ple_auto = !opts || opts->ple_placement == FLYX_PLE_AUTO;
     m->ple_hot_bytes = ple_hot_bytes;
     m->verbose = opts ? opts->verbose : 0;
-    m->kv_fp8 = opts && opts->kv_fp8;
+    const int32_t kv_fmt = opts ? opts->kv_format : 0;
+    if (kv_fmt < 0 || kv_fmt > 1) return fail("cuda: unknown kv_format " + std::to_string(kv_fmt));
+    m->kv_fp8 = kv_fmt == 1;
     m->max_ctx = opts ? opts->max_ctx : 0;
     m->graph_prices = graph_prices(dev_cc);
     if (const char* late = module_loading_warning()) {

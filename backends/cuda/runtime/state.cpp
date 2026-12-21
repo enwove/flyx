@@ -1840,7 +1840,9 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s);  // under prefill_
 
 namespace {
 
-size_t kv_row_bytes(const KvSpec& k) { return size_t(kv_storage::row_bytes(k.nkv, k.hd, k.fp8)); }
+size_t kv_row_bytes(const KvSpec& k) {
+  return size_t(kv_storage::row_bytes(k.nkv, k.hd, k.fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16));
+}
 
 // The caches a drafter reads apart from the pass (kv_storage::tier_candidate's drafter_reads), by index in
 // m->states.kv: a kv-shared MTP drafter's attention layers (KvSharedMtpBlock, blocks first_layer + 2 i; the drafter

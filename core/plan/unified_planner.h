@@ -59,7 +59,7 @@ struct WorkBatch {
   // round): the rounds a decode plan's pageable expert stage is priced for (core/plan/pageable_stage.h).
   int widest_round_rows = 0;
   bool is_decode_round = false;    // true for steady narrow decode/speculative rounds; false for wide prompt passes
-  bool kv_fp8 = true;
+  kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
   bool kv_draft = false;           // model/session supports a sparse KV indexer (e.g. 2-bit draft KV)
   std::optional<interfaces::KvIndexerSpec> kv_indexer;  // indexer-agnostic parameters (nullopt -> generic defaults)
   std::optional<bool> force_kv_indexed;  // nullopt = auto planner choice; false = force exact; true = force indexed
@@ -423,7 +423,7 @@ class UnifiedPlanner {
     // The request geometry's own price (not the canonical geometry's, which may hold an older quote): decode layout's step
     // time bills the hosted caches' fetches by it.
     KvGeometryPrice kv_price;
-    bool kv_fp8 = true;
+    kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
     bool kv_draft = false;
     uint8_t force_kv_indexed_mode = 0;  // 0 = auto, 1 = exact, 2 = indexed
     bool prev_kv_indexed = false;
@@ -483,7 +483,7 @@ class UnifiedPlanner {
     uint64_t speeds_version = 0;   // HardwareSpeeds::version: the replanning signal (>= 15% drift)
     uint64_t price_revision = 0;   // HardwareSpeeds::price_revision: any priced rate the solve read changed
     uint32_t active_classes_mask = 0;
-    bool kv_fp8 = true;
+    kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
     bool kv_draft = false;
     bool speculation = false;
     int expert_group_size = 8;

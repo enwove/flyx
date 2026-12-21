@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
     else if (a == "--spec") req.speculation = true;
     else if (a == "--decode") { req.phase = interfaces::ManifestPhase::decode; req.round_rows = std::atoi(next().c_str()); }
     else if (a == "--kv-draft") req.kv_draft = true;
-    else if (a == "--kv16") req.kv_fp8 = false;
+    else if (a == "--kv16") req.kv_format = flyx::kv_storage::KvFormat::binary16;
     else if (a == "--placement") placement = next();
     else if (a == "--experts") experts_resident = std::atoi(next().c_str());
     else if (a == "--hold") hold = true;

@@ -504,7 +504,7 @@ bool Engine::time_bound_load_rounds(std::string* err) {
     auto work = make_unified_work_batch(rows, at, decode);
     work.max_ctx = scratch.context_cap;
     scratch.pos_begin = at;
-    scratch.kv_fp8 = work.kv_fp8;
+    scratch.kv_format = work.kv_format;
     scratch.kv_draft = work.kv_draft;
     scratch.speculation = work.speculation;
     scratch.expert_group_size = work.expert_group_size;
@@ -1913,7 +1913,7 @@ std::string unsupported_load_option(const EngineOptions& opt) {
 
 // CUDA needs rates before packing. The host can seed prices after timing its loaded rounds.
 void Engine::initialize_load_prices() {
-  step_work_model_ = plan::ExactStepWorkModel::from_model(*model_, opt_.kv == FLYX_KV_FP8);
+  step_work_model_ = plan::ExactStepWorkModel::from_model(*model_, opt_.kv_format());
   exec::HardwareProbeRequest hpr;
   hpr.api = api_;
   hpr.bmodel = bm_;
@@ -2231,7 +2231,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     open_oo.ple_placement = ple->read_at ? FLYX_PLE_DISK : FLYX_PLE_HOST;
   open_oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
   open_oo.auto_from = tiers.open_auto_from();
-  open_oo.kv_fp8 = opt_.kv == FLYX_KV_FP8;
+  open_oo.kv_format = int32_t(opt_.kv_format());
   open_oo.vision_device = vdev_abi;
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
@@ -2252,7 +2252,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
   int opened = api_->open(&model_->desc(), &open_oo, &bm_);
   // A plain refusal (-1: not device or host memory, nor a failed device) of the preferred FP8 caches: the same open
-  // with binary16 ones.  The two differ in kv_fp8 alone, so where the second opens the K/V precision is what the
+  // with binary16 ones.  The two differ in kv_format alone, so where the second opens the K/V precision is what the
   // first refused, and opt_.kv says binary16 from here on: the ModelTree's requests, the planner's step work and
   // every session price and bind binary16 rows, as under --kv 16.
   if (opened == -1 && kv_fp8_preferred) {
@@ -2260,7 +2260,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     const std::string fp8_refusal = message && *message ? message : "backend open failed";
     if (bm_) api_->close(bm_);
     bm_ = nullptr;
-    open_oo.kv_fp8 = 0;
+    open_oo.kv_format = int32_t(kv_storage::KvFormat::binary16);
     opened = api_->open(&model_->desc(), &open_oo, &bm_);
     if (opened == 0) {
       opt_.kv = FLYX_KV_16;
@@ -2645,7 +2645,7 @@ bool Engine::build_load_resources(int context, const flyx_seq_layout* layout, co
   req.rows = req.pass_rows = width;
   req.context = std::max(context, width);
   req.speculation = has_drafter();
-  req.kv_fp8 = opt_.kv == FLYX_KV_FP8;
+  req.kv_format = opt_.kv_format();
   req.kv_draft = uses_kv_indexer();
   req.expert_group = default_expert_group_size();
 
@@ -3928,7 +3928,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.round_width = cached_decode_round_width_;
   wb.widest_round_rows = cached_widest_round_rows_;
   wb.is_decode_round = is_decode_round;
-  wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+  wb.kv_format = opt_.kv_format();
   wb.kv_draft = uses_kv_indexer();
   wb.force_kv_indexed = kv_config_.force_indexed(opt_.max_ctx);
   wb.kv_indexer = kv_config_.indexer;

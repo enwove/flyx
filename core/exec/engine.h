@@ -113,6 +113,9 @@ struct EngineOptions {
   // model's shapes (a plain -1 from its open), the load opens it with FLYX_KV_16 and leaves that here, while an
   // explicit FLYX_KV_FP8 refuses the load.
   int kv = FLYX_KV_DEFAULT;
+  kv_storage::KvFormat kv_format() const {
+    return kv == FLYX_KV_FP8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16;
+  }
   // Where the K/V caches go: GPU memory first, then page-locked host memory the GPU reads over the
   // bus (the same bits; decoding past the GPU's part reads the rest over the bus every step).  kv_gpu: positions
   // kept on the GPU at most (-1: as many as fit).  kv_ram: bytes of host memory for the rest (-1: what the machine

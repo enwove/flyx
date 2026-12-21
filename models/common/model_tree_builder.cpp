@@ -185,7 +185,7 @@ void ModelTreeBuilder::add_drafter_kv_state(ModuleNode& drafter, int n_kv, int h
   kv.n_kv = n_kv;
   kv.head_dim = head_dim;
   kv.window = window;
-  kv.allow_fp8 = false;  // drafter K/V stays binary16
+  kv.allow_scaled = false;  // drafter K/V stays binary16
   const int i = int(drafter.states.size());
   drafter.states.push_back({"drafter K/V " + std::to_string(i), kv, ObjectKind::kv_exact, true, i});
 }
@@ -355,7 +355,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       // OFF session.  (Qwen4 refuses kv_indexed itself, before calling here, and never reaches this.)
       bool indexed_visit = false;
       for (const UnfoldedVisit& uv : visits)
-        indexed_visit = indexed_visit || (uv.has_kv && uv.kv_spec.is_global() && uv.has_kv_draft);
+        indexed_visit = indexed_visit || (uv.has_kv && uv.kv_spec.is_global() && uv.has_kv_draft &&
+                                          kv_storage::copy_takes(uv.kv_spec.head_dim, uv.kv_spec.format(req)));
       if (!prefill && req.kv_indexed && indexed_visit) {
         m.refusal =
             "bound K/V geometry: indexed attention under FLYX_PAGED_KV_OFF has no draft plane to read (no paged "
@@ -576,8 +577,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     if (uv.has_kv && !paged_off) {
       // K and V are separate objects (part 0/1), each [data plane slots][scale plane slots]: the backend's
       // KvRef holds one pointer per plane, so the walk's ranges and the kernels' slot indexing name the same bytes.
-      const bool fp8 = uv.kv_spec.uses_fp8(req);
-      const auto [prow, srow] = kv_plane_rows(uv.kv_spec.n_kv, uv.kv_spec.head_dim, fp8);
+      const kv_storage::KvFormat fmt = uv.kv_spec.format(req);
+      const auto [prow, srow] = kv_plane_rows(uv.kv_spec.n_kv, uv.kv_spec.head_dim, fmt);
       const int64_t slots = std::max<int64_t>(uv.kv_spec.total_slots(req), 0);
       const uint64_t plane_bytes = uint64_t(slots) * (prow + srow);
       const int slices = 1;
@@ -588,12 +589,12 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       if (prefill && req.pos_begin > 0 && slots > 0) {
         const int64_t prev_slots = std::min<int64_t>(req.pos_begin, slots);
         const uint64_t prior_bytes =
-            fp8 ? (uint64_t(slots) * prow + uint64_t(prev_slots) * srow) : (uint64_t(prev_slots) * prow);
+            srow > 0 ? (uint64_t(slots) * prow + uint64_t(prev_slots) * srow) : (uint64_t(prev_slots) * prow);
         m.objects[size_t(kv_obj[size_t(v)])].prior_host_valid_bytes = prior_bytes;
         m.objects[size_t(kv_obj_v[size_t(v)])].prior_host_valid_bytes = prior_bytes;
       }
     }
-    if (req.kv_draft && uv.has_kv_draft) {
+    if (req.kv_draft && uv.has_kv_draft && kv_storage::copy_takes(uv.kv_spec.head_dim, uv.kv_spec.format(req))) {
       kv_draft_specs[size_t(v)] = uv.kv_draft_spec;
       if (!paged_off) {
         kv_draft_obj[size_t(v)] = add_obj("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v},
@@ -797,7 +798,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           visit_indexed ? kv_draft_specs[size_t(v)].sparse_read_ratio(std::max<int64_t>(ctx.pos_end, 1)) : 1.0;
       if (uv.has_kv && kv_obj[size_t(v)] >= 0) {
         const uint64_t rb = uv.kv_spec.row_bytes(req);
-        const auto [prow, srow] = kv_plane_rows(uv.kv_spec.n_kv, uv.kv_spec.head_dim, uv.kv_spec.uses_fp8(req));
+        const auto [prow, srow] = kv_plane_rows(uv.kv_spec.n_kv, uv.kv_spec.head_dim, uv.kv_spec.format(req));
         const uint64_t scale_base = uint64_t(std::max<int64_t>(uv.kv_spec.total_slots(req), 0)) * prow;
         for (const ValidSpan& sp : uv.kv_spec.valid_spans(req, ctx)) {
           if (rb == 0) continue;

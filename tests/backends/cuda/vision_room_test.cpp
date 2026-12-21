@@ -155,7 +155,7 @@ void vision_room_holds(int32_t vision_device, const char* where, bool paged_vmm 
   v.name = std::string("vision weights ") + where + (paged_vmm ? " (paged VMM)" : "");
   flyx_open_options oo{};
   oo.max_ctx = 256;
-  oo.kv_fp8 = 0;
+  oo.kv_format = 0;
   oo.vision_device = vision_device;
   oo.vision_quant = FLYX_VISION_QUANT_EXACT;
   if (v.api->open(&vlm.desc, &oo, &v.bm) != 0) {
@@ -228,7 +228,7 @@ void vision_room_model_rows() {
   most.name = "a vision plan of " + std::to_string(kModelRows) + " rows";
   flyx_open_options oo{};
   oo.max_ctx = 256;
-  oo.kv_fp8 = 0;
+  oo.kv_format = 0;
   oo.vision_device = FLYX_VISION_DEV_GPU;
   oo.vision_quant = FLYX_VISION_QUANT_EXACT;
   flyx_bmodel* bm = nullptr;
@@ -292,7 +292,7 @@ void vision_prefetch() {
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options oo{};
   oo.max_ctx = 256;
-  oo.kv_fp8 = 0;
+  oo.kv_format = 0;
   oo.vision_device = FLYX_VISION_DEV_DISK;
   oo.vision_quant = FLYX_VISION_QUANT_EXACT;
   flyx_bmodel* bm = nullptr;
@@ -356,7 +356,7 @@ void borrow_keeps_session() {
   const flyx_backend_api* api = v.api;
   flyx_open_options oo{};
   oo.max_ctx = kLongCtx;
-  oo.kv_fp8 = 0;
+  oo.kv_format = 0;
   oo.vision_device = FLYX_VISION_DEV_GPU;
   oo.vision_quant = FLYX_VISION_QUANT_EXACT;
   if (api->open(&vlm.desc, &oo, &v.bm) != 0) {
@@ -442,7 +442,7 @@ void inputs_in_row_buffers() {
     const std::string name = vision ? "pass inputs, the VLM" : "pass inputs, its text model";
     flyx_open_options oo{};
     oo.max_ctx = 256;
-    oo.kv_fp8 = 0;
+    oo.kv_format = 0;
     if (vision) {
       oo.vision_device = FLYX_VISION_DEV_GPU;
       oo.vision_quant = FLYX_VISION_QUANT_EXACT;

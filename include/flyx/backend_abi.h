@@ -202,7 +202,8 @@ extern "C" {
 /* ABI 135: flyx_gen_params::tree_calibration (flyx_tree_calibration, FLYX_TREE_*): a drafted tree's edges
  * rated by the core's online per-depth Platt calibration, best first with no forced trunk; such a tree's rows start
  * with its chain, and its round result's draft_prob holds each draft's own edge probability. */
-#define FLYX_BACKEND_ABI_VERSION 135u
+/* ABI 136: flyx_open_options::kv_format replaces kv_fp8 (0 binary16, 1 FP8, 2 NVFP4). */
+#define FLYX_BACKEND_ABI_VERSION 136u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1562,9 +1563,10 @@ typedef struct {
 typedef struct {
   int32_t max_ctx;              /* tokens per sequence */
   int32_t verbose;
-  int32_t kv_fp8;               /* K/V caches the target reads (state.draft == 0) in FP8 (e4m3, a scale per position and
-                                   head); a drafter's as the backend chooses (CUDA: the MTP layer's too, a
-                                   DFlash2 drafter's never) */
+  int32_t kv_format;            /* K/V caches the target reads (state.draft == 0): 0 binary16, 1 FP8 (e4m3, a scale
+                                   per position and head), 2 NVFP4 (e2m1 codes, e4m3 scale per 16 values, float row
+                                   factor per head); a drafter's as the backend chooses (CUDA: the MTP layer's in this
+                                   format, DFlash2/DSpine/EAGLE-4/DSpark's binary16). Unknown values return -1. */
   /* Backend options, "key=value,key=value" (NULL or "" = none).  Each backend
    * documents its keys and fails open() on one it does not know; a key given
    * twice takes the later value.  The engine passes them through unread. */
@@ -2285,7 +2287,7 @@ typedef struct flyx_backend_api {
    * NULL: text-only backend (engine falls back to prefill() when inputs are text-only). */
   int (*prefill_ex)(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
   /* ABI 129: optional, before any open.  The host bytes a position of the target's QSA layers takes in host memory
-   * under `opts` (its options' qsa_host and qsa_host_store, its kv_fp8): *out_bytes 0 where no QSA layer is hosted
+   * under `opts` (its options' qsa_host and qsa_host_store, its kv_format): *out_bytes 0 where no QSA layer is hosted
    * (none in the description, or qsa_host=0).  Pure host: no device work or allocation.  0 on success, negative where
    * the options do not parse.  NULL: the backend hosts no QSA layer. */
   int (*qsa_host_bytes_per_position)(const flyx_model_desc* model, const flyx_open_options* opts, uint64_t* out_bytes);

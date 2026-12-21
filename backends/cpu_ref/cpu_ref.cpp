@@ -2326,6 +2326,8 @@ inline const RefSeq* as_s(const flyx_seq* p) { return reinterpret_cast<const Ref
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   auto m = std::make_unique<RefModel>();
   if (!read_options(opts ? opts->options : nullptr, m.get())) return -1;
+  if (opts && (opts->kv_format < 0 || opts->kv_format > 1))
+    return fail("cpu_ref: unknown kv_format " + std::to_string(opts->kv_format));
   m->hidden = desc->hidden;
   m->vocab = desc->vocab;
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);

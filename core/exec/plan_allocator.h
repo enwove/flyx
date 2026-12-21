@@ -207,7 +207,7 @@ class PlanAllocator {
     bool speculation = false;
     bool kv_draft = false;
     bool kv_indexed = false;
-    bool kv_fp8 = true;
+    kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
     int expert_group = 8;
     uint32_t active_classes_mask = 0;
     bool include_lent = false;

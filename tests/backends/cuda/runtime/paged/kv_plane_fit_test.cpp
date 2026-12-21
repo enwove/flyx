@@ -183,7 +183,7 @@ WalkPlane walk_plane(const Layout& l, int window, int64_t kv_cap) {
   c.head_dim = kHd;
   c.window = window;
   fi::ManifestRequest req;
-  req.kv_fp8 = l.fp8;
+  req.kv_format = l.fp8 ? flyx::kv_storage::KvFormat::fp8 : flyx::kv_storage::KvFormat::binary16;
   req.context = kv_cap;
   auto g = std::make_shared<fi::SessionKvGeometry>();
   g->kv_cap = kv_cap;

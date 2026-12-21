@@ -1347,7 +1347,7 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   req.work.rows = 1;
   req.work.pos_begin = 1000000;
   req.work.max_ctx = 1048576;
-  req.work.kv_fp8 = true;
+  req.work.kv_format = kv_storage::KvFormat::fp8;
   req.work.kv_draft = true;
   req.work.is_decode_round = true;
   req.work.expert_group_size = 1;
@@ -1807,7 +1807,8 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
       n.block = i;
       prog.push_back(n);
     }
-    return ExactStepWorkModel::from_desc(d, prog, kv_fp8);
+    return ExactStepWorkModel::from_desc(d, prog,
+                                         kv_fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16);
   };
 
   auto m_bf16 = build_work_model(2.0, 128, 8, /*kv_fp8=*/false);

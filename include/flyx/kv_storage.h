@@ -69,11 +69,39 @@ constexpr bool tier_candidate(int layers, bool draft, int window, bool indexed, 
 }
 
 // The widest heads the low-bit copy lays out (StrataLayout; strata attention's kernels take 32 to 256: CUDA's
-// strata_supported).  A cache in tiers of wider ones (512) keeps no copy and is read exactly: FLYX_KV_AUTO then reads
-// every position of the model exactly, and FLYX_KV_STRATA refuses it.
+// strata_supported).  A cache in tiers of wider ones (512) or in NVFP4 keeps no copy and is read exactly: FLYX_KV_AUTO
+// then reads every position of the model exactly, and FLYX_KV_STRATA refuses it.
 inline constexpr int kCopyHeadDimMost = 256;
 
-constexpr uint64_t row_bytes(int heads, int head_dim, bool fp8) { return uint64_t(heads) * head_dim * (fp8 ? 1 : 2); }
+// K/V cache element storage format (matches flyx_open_options::kv_format: 0 binary16, 1 FP8, 2 NVFP4).
+enum class KvFormat : uint8_t { binary16 = 0, fp8 = 1, nvfp4 = 2 };
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr uint64_t row_bytes(int heads, int head_dim, KvFormat fmt) {
+  if (heads <= 0 || head_dim <= 0) return 0;
+  if (fmt == KvFormat::nvfp4) {
+    const uint64_t raw = uint64_t(heads) * uint64_t(head_dim) / 2 + uint64_t(heads) * uint64_t(head_dim) / 16;
+    return (raw + 15u) & ~uint64_t(15u);
+  }
+  return uint64_t(heads) * uint64_t(head_dim) * (fmt == KvFormat::fp8 ? 1u : 2u);
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr uint64_t scale_row_bytes(int heads, KvFormat fmt) {
+  if (heads <= 0 || fmt == KvFormat::binary16) return 0;
+  return uint64_t(heads) * sizeof(float);
+}
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr bool copy_takes(int head_dim, KvFormat fmt) {
+  return head_dim <= kCopyHeadDimMost && fmt != KvFormat::nvfp4;
+}
 
 constexpr int qsa_sink(int group, int keep) { return (keep + 1) * group; }
 

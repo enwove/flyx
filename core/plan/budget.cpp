@@ -165,13 +165,13 @@ bool tier_candidate_state(const flyx_model_desc& model, int state) {
   return kv_storage::tier_candidate(st.layers, st.draft != 0, st.window, indexed, drafter_reads_state(model, state));
 }
 
-uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
+uint64_t copy_position_bytes(const flyx_model_desc& model, int bits, kv_storage::KvFormat kv_format) {
   if (bits < 2 || bits > 4) return 0;
   for (int i = 0; i < model.n_states; ++i) {
     const flyx_state& st = model.states[i];
     if (st.n_kv <= 0 || st.head_dim <= 0 || !tier_candidate_state(model, i)) continue;
-    // Only a cache in tiers has a copy, and only of heads the copy lays out (kv_storage::kCopyHeadDimMost).
-    if (st.head_dim > kv_storage::kCopyHeadDimMost) continue;
+    // Only a cache in tiers has a copy, and only where copy_takes allows it (head dim <= 256, not NVFP4).
+    if (!kv_storage::copy_takes(st.head_dim, kv_format)) continue;
     return layer_copy_bytes(st, bits);
   }
   return 0;

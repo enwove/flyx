@@ -143,8 +143,9 @@ int main(int argc, char** argv) {
           "open is given the process ledger's CPU cap word");
     check(opts && opts->cpu_brand && cores.brand() == opts->cpu_brand, "open is given the ledger's CPU brand");
     check(opts && opts->cpu_quota_milli == cores.quota_milli(), "open is given the ledger's CPU quota");
-    if (opts && opts->kv_fp8) ++fp8_opens, fp8_desc = desc;
-    if (reject_phase == -1 || (reject_phase == -3 && opts && opts->kv_fp8)) return -1;
+    if (opts && opts->kv_format == int32_t(kv_storage::KvFormat::fp8)) ++fp8_opens, fp8_desc = desc;
+    if (reject_phase == -1 || (reject_phase == -3 && opts && opts->kv_format == int32_t(kv_storage::KvFormat::fp8)))
+      return -1;
     auto copy = *opts;
     copy.options = nullptr;
     return host->open(desc, &copy, out);
@@ -683,10 +684,11 @@ int main(int argc, char** argv) {
       if (fallback_ok) {
         fallback_session = e->full_session();
         for (const bool decode : {false, true})
-          check(!e->make_unified_work_batch(decode ? 1 : 32, 0, decode).kv_fp8,
+          check(e->make_unified_work_batch(decode ? 1 : 32, 0, decode).kv_format == kv_storage::KvFormat::binary16,
                 std::string("the planner prices binary16 K/V rows in ") + (decode ? "rounds" : "prompt passes"));
         Session s(e.get());
-        check(s.init(&err) && !unified_session_binding(*e, s, 0).kv_fp8, "a session binds binary16 K/V: " + err);
+        check(s.init(&err) && unified_session_binding(*e, s, 0).kv_format == kv_storage::KvFormat::binary16,
+              "a session binds binary16 K/V: " + err);
       }
     }
     {

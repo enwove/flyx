@@ -376,7 +376,7 @@ int main() {
             std::get<KvCache>(windowed[0].data).window == 128,
         "a window layer: exact K/V at its window alone");
   const auto& dstates = td.children[2].states;
-  check(dstates.size() == 2 && dstates[1].name == "drafter K/V 1" && !std::get<KvCache>(dstates[1].data).allow_fp8 &&
+  check(dstates.size() == 2 && dstates[1].name == "drafter K/V 1" && !std::get<KvCache>(dstates[1].data).allow_scaled &&
             std::get<KvCache>(dstates[1].data).window == 64,
         "a K/V for each drafter layer, binary16 at the drafter's window");
 
@@ -1232,7 +1232,7 @@ int main() {
           "routed experts: the layer's FFN node");
     const auto& win = ol[0].children[0].states;
     const KvCache& win_kv = std::get<KvCache>(win.at(0).data);
-    check(win.size() == 1 && !win_kv.allow_fp8 && win_kv.window == 128, "a window's K/V: binary16, at its window");
+    check(win.size() == 1 && !win_kv.allow_scaled && win_kv.window == 128, "a window's K/V: binary16, at its window");
     check(ol[1].children[0].states.size() == 1 && ol[1].children[0].states[0].object_kind == ObjectKind::kv_exact,
           "global attention where the sessions keep their own copy: exact K/V, no paged draft");
     const ModuleNode with_copy = tree(oss);

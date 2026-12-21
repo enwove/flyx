@@ -713,7 +713,7 @@ std::shared_ptr<ExactStepWorkModel> exact_model() {
   d.vocab = 1000;
   d.blocks = blocks.data();
   d.n_blocks = int32_t(blocks.size());
-  return ExactStepWorkModel::from_desc(d, {}, /*kv_fp8=*/false);
+  return ExactStepWorkModel::from_desc(d, {}, flyx::kv_storage::KvFormat::binary16);
 }
 
 void state_prefill(Case& c, int64_t pos) {

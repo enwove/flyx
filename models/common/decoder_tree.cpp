@@ -312,7 +312,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       kv.n_kv = a.n_kv;
       kv.head_dim = a.head_dim;
       kv.window = a.window;
-      kv.allow_fp8 = a.window == 0;  // a window's attention takes the per-head kernel, which reads binary16
+      kv.allow_scaled = a.window == 0;  // a window's attention takes the per-head kernel, which reads binary16
       // A global layer's paged low-bit copy, where the model's sessions read it (DecoderTreeSpec::paged_copy).
       ModelTreeBuilder::add_kv_states(an, kv, /*attach_rebuildable_draft_2bit=*/spec.paged_copy && a.window == 0);
       an.scratch_fn = layer_ws;

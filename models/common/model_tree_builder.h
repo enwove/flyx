@@ -38,14 +38,14 @@ struct FeatureTap {
 inline int encode_feature_tap(int after_visits, bool normed) { return after_visits * 2 + (normed ? 1 : 0); }
 inline FeatureTap decode_feature_tap(int part) { return {part / 2, (part & 1) != 0}; }
 
-// One slot's row in each plane of an exact K/V object (K or V): the data plane (FP8, else binary16), then the FP8
-// scales (one float per K/V head; none in binary16).  The backend's KvRef holds one pointer per plane.
+// One slot's row in each plane of an exact K/V object (K or V): the data plane, then the row factors (one float per
+// K/V head; none in binary16).  The backend's KvRef holds one pointer per plane.
 struct KvPlaneRows {
   uint64_t data = 0;
   uint64_t scale = 0;
 };
-inline KvPlaneRows kv_plane_rows(int n_kv, int head_dim, bool fp8) {
-  return {sizing::u(n_kv) * sizing::u(head_dim) * (fp8 ? 1 : 2), fp8 ? sizing::u(n_kv) * sizeof(float) : 0};
+inline KvPlaneRows kv_plane_rows(int n_kv, int head_dim, kv_storage::KvFormat fmt) {
+  return {kv_storage::row_bytes(n_kv, head_dim, fmt), kv_storage::scale_row_bytes(n_kv, fmt)};
 }
 
 // One logical visit unfolded from a ModuleNode tree (sequence, region, loop x iterations, or direct layer).

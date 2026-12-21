@@ -188,7 +188,7 @@ class UnifiedExecutionLoop {
     std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
     int round_width = 0;
     int widest_round_rows = 0;
-    bool kv_fp8 = true;
+    kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
     bool kv_draft = false;
     std::optional<bool> force_kv_indexed;
     bool speculation = false;

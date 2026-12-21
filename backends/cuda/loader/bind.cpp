@@ -3596,7 +3596,8 @@ int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_opt
   for (int i = 0; i < desc->n_states; ++i) {
     const flyx_state& state = desc->states[i];
     if (state.kind != FLYX_STATE_KV || state.draft || !qsa_kv[size_t(i)]) continue;
-    const bool fp8 = opts && opts->kv_fp8 && state.layers == 1 && !window16[size_t(i)];
+    const bool fp8 = opts && opts->kv_format == int32_t(kv_storage::KvFormat::fp8) && state.layers == 1 &&
+                     !window16[size_t(i)];
     const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
     const uint64_t k_row = uint64_t(qsa_host_k_row(mode, state.n_kv, state.head_dim, fp8));
     const uint64_t v_row = uint64_t(qsa_host_v_row(mode, state.n_kv, state.head_dim, fp8));

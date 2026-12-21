@@ -36,7 +36,7 @@ void sync_session(const plan::WorkBatch& work, interfaces::SessionBinding* sessi
   session->session_id = work.session_id;
   session->pos_begin = work.pos_begin;
   session->context_cap = std::max<int64_t>(work.max_ctx, work.post_ctx());
-  session->kv_fp8 = work.kv_fp8;
+  session->kv_format = work.kv_format;
   session->kv_draft = work.kv_draft;
   session->speculation = work.speculation;
   if (work.expert_group_size > 0) session->expert_group_size = work.expert_group_size;
@@ -157,7 +157,7 @@ bool UnifiedExecutionLoop::matches_steady_decode(const plan::WorkBatch& work) co
   return work.session_id == steady_decode_.session_id && bucket_end == steady_decode_.bucket_end &&
          alloc_ctx == steady_decode_.max_ctx && bound_model_.session.kv_geometry == steady_decode_.kv_geometry &&
          work.round_width == steady_decode_.round_width && work.widest_round_rows == steady_decode_.widest_round_rows &&
-         work.kv_fp8 == steady_decode_.kv_fp8 && work.kv_draft == steady_decode_.kv_draft &&
+         work.kv_format == steady_decode_.kv_format && work.kv_draft == steady_decode_.kv_draft &&
          work.force_kv_indexed == steady_decode_.force_kv_indexed && work.speculation == steady_decode_.speculation &&
          work.allow_host_compute == steady_decode_.allow_host_compute &&
          work.force_host_compute == steady_decode_.force_host_compute &&
@@ -190,7 +190,7 @@ void UnifiedExecutionLoop::record_steady_decode(const plan::WorkBatch& work, con
   steady_decode_.kv_geometry = bound_model_.session.kv_geometry;
   steady_decode_.round_width = work.round_width;
   steady_decode_.widest_round_rows = work.widest_round_rows;
-  steady_decode_.kv_fp8 = work.kv_fp8;
+  steady_decode_.kv_format = work.kv_format;
   steady_decode_.kv_draft = work.kv_draft;
   steady_decode_.force_kv_indexed = work.force_kv_indexed;
   steady_decode_.speculation = work.speculation;

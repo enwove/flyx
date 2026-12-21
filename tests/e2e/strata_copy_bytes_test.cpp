@@ -96,7 +96,7 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, const 
   const flyx_model_desc& desc = model->desc();
   flyx_open_options oo{};
   oo.max_ctx = kCtx;
-  oo.kv_fp8 = 1;
+  oo.kv_format = 1;
   flyx_bmodel* bm = nullptr;
   if (api->open(&desc, &oo, &bm) != 0) return check(false, path + ": open: " + api->last_error());
   const flyx_seq_layout exact{kCtx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};

@@ -1317,7 +1317,7 @@ void target_kv_fp8_unsupported_shape() {
   flyx_open_options opts{};
   opts.max_ctx = 64;
 
-  opts.kv_fp8 = 1;
+  opts.kv_format = 1;
   flyx_bmodel* bm = nullptr;
   const int refused = api->open(&desc, &opts, &bm);
   const std::string why = refused != 0 && api->last_error() ? api->last_error() : "";
@@ -1328,7 +1328,7 @@ void target_kv_fp8_unsupported_shape() {
               .c_str());
   if (bm) api->close(bm);
 
-  opts.kv_fp8 = 0;
+  opts.kv_format = 0;
   bm = nullptr;
   require(api->open(&desc, &opts, &bm) == 0 && bm != nullptr,
           "the same target attention block opens under kv_fp8=0 (the default K/V's binary16)");
@@ -1370,7 +1370,7 @@ void draft_kv_fp8_unsupported_falls_back_to_kv16() {
   desc.blocks = &blk, desc.n_blocks = 1, desc.states = &st, desc.n_states = 1;
   flyx_open_options opts{};
   opts.max_ctx = 64;
-  opts.kv_fp8 = 1;
+  opts.kv_format = 1;
 
   flyx_bmodel* bm = nullptr;
   require(api->open(&desc, &opts, &bm) == 0 && bm != nullptr,

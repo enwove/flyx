@@ -143,7 +143,7 @@ int main() {
     check(find_object(c, "K/V visit 0 (L0) K")->bytes == find_object(b, "K/V visit 0 (L0) K")->bytes,
           "a window layer's ring does not");
     ManifestRequest fp16 = req;
-    fp16.kv_fp8 = false;
+    fp16.kv_format = kv_storage::KvFormat::binary16;
     check(find_object(build_manifest(L, fp16), "K/V visit 1 (L1) K")->bytes > find_object(b, "K/V visit 1 (L1) K")->bytes,
           "16-bit K/V is larger than FP8");
     ManifestRequest draft = req;
@@ -276,7 +276,7 @@ int main() {
       check(alloc.size() == 1 && alloc[0].bytes == 320ull * 40 && alloc[0].offset == 0,
             "fresh 32768: visit 0 K object allocated whole-ring at slot 0 (320 slots x 40 B fp8 plane+scales)");
       ManifestRequest fresh_bf16 = fresh;
-      fresh_bf16.kv_fp8 = false;
+      fresh_bf16.kv_format = kv_storage::KvFormat::binary16;
       const ResourceManifest m_bf16 = build_manifest(L, fresh_bf16);
       const auto r_bf16 = plan::walk(m_bf16, plan::floor_plan(m_bf16));
       const auto alloc_bf16 = pieces_named(m_bf16, r_bf16.steps[size_t(find_step(m_bf16, "visit 0 L0"))].allocate,
@@ -333,7 +333,7 @@ int main() {
                 alloc_fp8[1].bytes == 100ull * 8 && alloc_fp8[1].offset == 320ull * 32,
             "window passed, fresh (fp8): visit 0 acquires 100 rows at each plane's first slot");
 
-      small.kv_fp8 = false;
+      small.kv_format = kv_storage::KvFormat::binary16;
       const ResourceManifest m_bf16 = build_manifest(L, small);
       const int v0_bf16 = find_step(m_bf16, "visit 0 L0");
       const auto r_bf16 = plan::walk(m_bf16, plan::floor_plan(m_bf16));
@@ -379,7 +379,7 @@ int main() {
         wrap.pass_rows = 8;
         wrap.pos_begin = 316;  // ring_slots = 320 -> [309, 320) + [0, 4) wraps across 0
         wrap.context = 1000;
-        wrap.kv_fp8 = kv_fp8;
+        wrap.kv_format = kv_fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16;
         const ResourceManifest m = build_manifest(L, wrap);
         const auto* kv0 = find_object(m, "K/V visit 0 (L0) K");
         check(kv0 != nullptr && kv0->slices == 1,
