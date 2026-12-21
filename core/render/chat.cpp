@@ -582,7 +582,9 @@ struct ChatTemplate::Impl {
     ctx.set_val("add_generation_prompt", jinja::mk_val<jinja::value_bool>(gen));
     if (!has_enable_thinking) ctx.set_val("enable_thinking", jinja::mk_val<jinja::value_bool>(opt.enable_thinking));
     // The same options under the names this template reads them by, unless the request set those itself.
-    const ojson named = chat->option_variables(opt);
+    ChatOptions eff_opt = opt;
+    eff_opt.enable_thinking = effective_thinking;
+    const ojson named = chat->option_variables(eff_opt);
     for (auto it = named.begin(); it != named.end(); ++it)
       if (!opt.kwargs.is_object() || !opt.kwargs.contains(it.key()) ||
           (effort_dropped && it.key() == "reasoning_effort"))
