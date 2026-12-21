@@ -633,6 +633,61 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
   }
 }
 
+// Nemotron-H with experts (tests/core/modelfile/tiny_nemotron_h.py): Mamba-2 mixers, attention without a rotary,
+// gateless experts beside a shared one, and mixers with no experts after them.  With exact inputs the file in the real
+// files' block types and the same in float32 give transformers' tokens on every golden case, through passes of up to
+// 16 and 64 rows.  As the real model runs (8-bit inputs): prompt lookup's rounds, which roll the SSM's state back to
+// the rows accepted, give plain decoding's tokens, greedy and seeded, so do two sessions' rounds launched together, a
+// session that goes on from a checkpoint or an edited prompt gives a fresh one's, and on CUDA fusion=0 the fused
+// kernels' and, teacher forced, the float64 backend's next token at all but at most four of 24 places.
+void nemotron_h(const std::string& dir, const std::string& backend) {
+  check_exact_stems(dir, backend, {"nemotron_h", "nemotron_h_f32"});
+  const std::string path = dir + "/tiny_nemotron_h.gguf";
+  std::ifstream f(dir + "/golden_nemotron_h.json");
+  const json golden = json::parse(f);
+  auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
+                                                                      .lookup = true});
+  std::unique_ptr<Engine> unfused, ref;
+  if (backend != "cpu_ref") {
+    unfused = engine(path, backend, {.options = "fusion=0"});
+    ref = engine(path, "cpu_ref");
+  }
+  for (const auto& item : golden.at("cases")) {
+    auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const size_t n = p.size();
+    for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);  // the prompt three times over: lookup drafts
+    const auto want = tokens_of(*plain, p, 24);
+    check(tokens_of(*lookup, p, 24) == want, "tiny nemotron_h: prompt lookup's rounds give plain decoding's tokens");
+    check(tokens_of(*lookup, p, 24, true) == tokens_of(*plain, p, 24, true),
+          "tiny nemotron_h: prompt lookup preserves seeded sampling");
+    two_sessions(*plain, *plain, p, "tiny nemotron_h");
+    two_sessions(*plain, *plain, p, "tiny nemotron_h (sampled)", true);
+    two_sessions(*lookup, *plain, p, "tiny nemotron_h, prompt lookup's rounds");
+    if (unfused) two_sessions(*unfused, *plain, p, "tiny nemotron_h (fusion=0)");
+    {  // one session: the reply, the conversation gone on with, then a prompt edited past its middle
+      Session s(lookup.get());
+      std::string err;
+      check(s.init(&err), "tiny nemotron_h: Session::init: " + err);
+      check(generate_tokens(s, p, 24) == want, "tiny nemotron_h: a session's first reply");
+      std::vector<int32_t> on = p;
+      on.insert(on.end(), want.begin(), want.end());
+      on.insert(on.end(), {65, 66, 67});
+      check(generate_tokens(s, on, 16) == tokens_of(*lookup, on, 16),
+            "tiny nemotron_h: a session that goes on gives a fresh one's tokens");
+      std::vector<int32_t> edited = p;
+      edited[p.size() * 3 / 4] = (edited[p.size() * 3 / 4] + 1) % 256;
+      check(generate_tokens(s, edited, 16) == tokens_of(*lookup, edited, 16),
+            "tiny nemotron_h: an edited prompt gives a fresh session's tokens");
+    }
+    if (unfused) {
+      check(tokens_of(*unfused, p, 24) == want, "tiny nemotron_h: fusion=0 gives the fused kernels' tokens");
+      const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
+      check(agree >= 20, "tiny nemotron_h: teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
+                             " of 24 places (8-bit inputs)");
+    }
+  }
+}
+
 // gpt-oss's thinking budget through the request path (core/exec/request.h: the prompt the template renders, the
 // budget's markers, what a spent budget refuses and the reply's parser from the format, harmony's), on the tiny gpt-oss
 // with a template whose generation prompt leaves an analysis message open (a random model opens none itself).  Under a
@@ -2994,6 +3049,15 @@ int main(int argc, char** argv) {
       return 1;
     }
     return flyx::test::finish("gguf_e2e_test load reads");
+  }
+  if (argc > 3 && std::string(argv[3]) == "nemotron-h") {  // this model alone (gguf_nemotron_h_*)
+    try {
+      nemotron_h(dir, backend);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "%s\n", e.what());
+      return 1;
+    }
+    return flyx::test::finish("gguf_e2e_test nemotron-h");
   }
   if (argc > 3) tested_options = argv[3];
   try {

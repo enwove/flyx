@@ -130,7 +130,8 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
         break;
       case FLYX_STATE_GDN:
         sm.gdn.back() = int(m->states.gdn.size());
-        m->states.gdn.push_back({s.nk, s.nv, s.dk, s.dv, s.conv, s.head_order == FLYX_GDN_HEADS_TILED});
+        m->states.gdn.push_back({s.nk, s.nv, s.dk, s.dv, s.conv, s.head_order == FLYX_GDN_HEADS_TILED, 0,
+                                 s.gdn_rule == FLYX_GDN_RULE_SSM});
         break;
       case FLYX_STATE_PLE:
         expect(s.conv >= 2 && s.conv <= 64 && s.width < s.conv && s.channels < INT_MAX, "PLE history dimensions");
@@ -623,10 +624,21 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
   g.hidden = b.hidden;
   g.gd = {b.nk, b.nv, b.dk, b.dv, b.conv, b.head_order == FLYX_GDN_HEADS_TILED};
   g.gd.sigmoid_output = b.out_gate_act != 0;
+  expect(b.rule == FLYX_GDN_RULE_DELTA || b.rule == FLYX_GDN_RULE_SSM, "a GDN block's rule out of range");
+  g.gd.ssm = b.rule == FLYX_GDN_RULE_SSM;
   g.body_only = b.body_only != 0;
   g.norm = g.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
-  g.w_in = L.lin_stack({b.qkv, b.z, b.b, b.a}, &rows);
+  if (g.gd.ssm) {
+    expect(b.a < 0 && b.D >= 0 && !g.body_only && b.out_norm.offset == 0.0 && !block_rank(b.lora, FLYX_GDN_LINS) &&
+               ssm_takes(g.gd),
+           "a Mamba-2 block of parts or dimensions the kernels do not take");
+    g.w_in = L.lin_stack({b.qkv, b.z, b.b}, &rows);
+    if (b.conv_b >= 0) g.conv_b = L.vec(b.conv_b);
+    g.D = L.vec(b.D);
+  } else {
+    g.w_in = L.lin_stack({b.qkv, b.z, b.b, b.a}, &rows);
+  }
   expect(rows == g.n_in(), "GDN qkv|z|b|a rows do not match its dimensions");
   g.w_out = L.lin(b.out);
   g.conv_w = L.vec(b.conv_w);
@@ -648,7 +660,8 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
   g.gated = norm(L, b.out_norm);
   g.state = state_of(sm.gdn, b.state, "GDN");
   const GdnDims& sd = L.model()->states.gdn[size_t(g.state)];
-  expect(sd.C() == g.gd.C() && sd.dk == g.gd.dk && sd.tiled == g.gd.tiled, "GDN block and its state differ in shape");
+  expect(sd.C() == g.gd.C() && sd.dk == g.gd.dk && sd.tiled == g.gd.tiled && sd.ssm == g.gd.ssm,
+         "GDN block and its state differ in shape");
   expect(b.lora_head_order == FLYX_GDN_HEADS_GROUPED || b.lora_head_order == FLYX_GDN_HEADS_TILED,
          "GDN adapters in an unknown head order");
   int in[5], out[5];
@@ -1018,8 +1031,10 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   f.route_scale = b.route_scale;
   f.norm_eps = b.norm_eps;
   expect(b.act == FLYX_MOE_SWIGLU || (b.act == FLYX_MOE_SITU && b.situ_beta > 0.f) ||
-             (b.act == FLYX_MOE_SWIGLU_OAI && b.act_limit > 0.f) || b.act == FLYX_MOE_GELU_TANH,
+             (b.act == FLYX_MOE_SWIGLU_OAI && b.act_limit > 0.f) || b.act == FLYX_MOE_GELU_TANH ||
+             b.act == FLYX_MOE_RELU2,
          "an MoE block's activation out of range");
+  const bool gateless = b.act == FLYX_MOE_RELU2;
   const bool oai = b.act == FLYX_MOE_SWIGLU_OAI;
   f.act = MoeAct{b.act, oai ? b.act_alpha : b.situ_beta, oai ? b.act_limit : b.situ_linear_beta, nullptr};
   f.body_only = b.body_only != 0;
@@ -1029,6 +1044,11 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   if (b.router_logit_b >= 0) f.router_logit_b = L.vec(b.router_logit_b);
   expect((b.gate_up >= 0) != (b.gate >= 0) && (b.gate >= 0) == (b.up >= 0),
          "an MoE block names its gate and up fused or apart, one way");
+  expect(!gateless || (b.gate_up >= 0 && b.gate_b < 0 && b.up_b < 0 && b.down_b < 0 &&
+                       (!b.has_shared || b.shared_gate < 0) &&
+                       std::none_of(std::begin(b.lora), std::end(b.lora),
+                                    [](const flyx_lora& l) { return l.rank > 0; })),
+         "an MoE block of gateless experts with a gate, biases or adapters");
   const bool slab = L.model()->slab_sink != nullptr;
   const bool measure_only = slab && L.model()->slab_sink->measure_only;
   const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
@@ -1118,7 +1138,8 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   // nor do NVFP4 planes' q8 rounds (moe_nvfp4_rounds=q8: the GGML blocks' dp4a tile, moe_blocks_nvfp4.cu).  GELU with
   // no biases (Gemma 4's) takes those instances where they are and, on the other GGML blocks, the instances without a
   // MoeAct (moe_blocks_impl.cuh moe_blocks_gelu); NVFP4 planes' q8 rounds take it no more than the clamped SwiGLU.
-  if (!moe_act_base(f.act) || f.down_b) {
+  // Gateless experts run their two GEMMs unfused on any format (moe_layer), the activation a launch between them.
+  if ((!moe_act_base(f.act) || f.down_b) && !gateless) {
     const bool gelu = f.act.kind == FLYX_MOE_GELU_TANH && !f.act.bias && !f.down_b;
     auto own = [&](const ExpertMat& m) {
       return m.packed() ? m.blk.dtype == FLYX_DT_GGML_MXFP4 || gelu : !(m.q && q8_rounds);
@@ -1133,9 +1154,9 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   }
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;
-    f.shared_gu = L.lin_stack({b.shared_gate, b.shared_up});
+    f.shared_gu = gateless ? L.lin(b.shared_up) : L.lin_stack({b.shared_gate, b.shared_up});
     f.shared_down = L.lin(b.shared_down);
-    f.shared_router = L.vec(b.shared_router);
+    if (b.shared_router >= 0) f.shared_router = L.vec(b.shared_router);
   }
   if (b.post_conv >= 0) f.post_conv = L.vec(b.post_conv);
   if (b.res_query >= 0) f.res_query = L.vec(b.res_query);
@@ -2023,8 +2044,9 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         g.hidden = x.hidden;
         g.gd = {x.nk, x.nv, x.dk, x.dv, x.conv, x.head_order == FLYX_GDN_HEADS_TILED};
         g.gd.sigmoid_output = x.out_gate_act != 0;
+        g.gd.ssm = x.rule == FLYX_GDN_RULE_SSM;
         g.body_only = x.body_only != 0;
-        g.w_in = shape_lin(d, o, {x.qkv, x.z, x.b, x.a});
+        g.w_in = g.gd.ssm ? shape_lin(d, o, {x.qkv, x.z, x.b}) : shape_lin(d, o, {x.qkv, x.z, x.b, x.a});
         g.w_out = shape_lin(d, o, {x.out});
         g.state = state_of(sm.gdn, x.state, "GDN");
         put_block(m, i, std::move(g));
@@ -2106,7 +2128,8 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         f.down = shape_experts(d, o, x.down, x.n_experts);
         if (x.has_shared) {
           f.shared_inter = x.shared_inter;
-          f.shared_gu = shape_lin(d, o, {x.shared_gate, x.shared_up});
+          f.shared_gu = x.shared_gate >= 0 ? shape_lin(d, o, {x.shared_gate, x.shared_up})
+                                           : shape_lin(d, o, {x.shared_up});
           f.shared_down = shape_lin(d, o, {x.shared_down});
         }
         f.loop_rank = x.loop_rank;
@@ -2695,6 +2718,8 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
     track(g->conv_w);
     track(g->A_log);
     track(g->dt_bias);
+    track(g->conv_b);
+    track(g->D);
   } else if (auto* hc = std::get_if<HcBlock>(&blk)) {
     track_lin(hc->down_inject);
     track_lin(hc->down);
@@ -3137,7 +3162,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
       if (x.has_out_norm) f->out_norm = fill_norm(x.out_norm);
       f->router = shape_lin(sd, m->opt, {x.router}); fill_lin_w(f->router, x.router);
       if (x.has_shared) {
-        fill_lin_w(f->shared_gu, x.shared_gate);
+        fill_lin_w(f->shared_gu, x.shared_gate >= 0 ? x.shared_gate : x.shared_up);
         fill_lin_w(f->shared_down, x.shared_down);
       }
       // Attach described_experts for packable target layers.
@@ -3415,6 +3440,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
           break;
         case FLYX_BLOCK_GDN:
           mark_w(b.gdn.norm.w); mark_w(b.gdn.out_norm.w); mark_w(b.gdn.conv_w); mark_w(b.gdn.A_log); mark_w(b.gdn.dt_bias);
+          if (b.gdn.rule == FLYX_GDN_RULE_SSM) { mark_w(b.gdn.conv_b); mark_w(b.gdn.D); }
           break;
         case FLYX_BLOCK_MLP:
           mark_w(b.mlp.norm.w); mark_w(b.mlp.post_norm.w); mark_w(b.mlp.out_scale);

@@ -544,7 +544,8 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
     std::fprintf(stderr, "flyx-cuda: a GLU in a GEMM that is not a round's in 8 bits, or with a bias\n");
     std::abort();
   }
-  // Q8_0 passes from the table's q8_0_pass rows on gemm_q8_0_pass's tiles (the bias in its epilogue), whatever its
+  // Q8_0 passes from the table's q8_0_pass rows, and the Q5_0 ones its q5_0_pass rules name (the RTX 5090's, measured
+  // there), on gemm_q8_0_pass's tiles (the bias in its epilogue), whatever its
   // blocks_q8 rules give such passes: Qwen3-8B Q8_0's time to the first token (prompts of 3,583 and 17,401 tokens,
   // `flyx bench -n 1 --no-spec`, driver 620.70.06) against those rules' tiles on an A10 (sm_86) 44% and 38% shorter by
   // the defaults' rules and 45% and 38% by the RTX 3090's table (tuning=rtx3090, the same GA102 chip), on an L40S
@@ -555,7 +556,7 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   // its 4K-, 16K- and 64K-token prompts 4%, 3% and 2% longer (RTX PRO 6000).
   // The GPU table may keep a shape's passes on these tiles where the TMA kernel would run them (q8_0_tiles).
   if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(tuning, W, K, rows) &&
-      (bias || (q8_0_tiles(tuning, W.rows, K, rows) && (rows < 512 || L.round_rows)) ||
+      (bias || W.dtype != FLYX_DT_GGML_Q8_0 || (q8_0_tiles(tuning, W.rows, K, rows) && (rows < 512 || L.round_rows)) ||
        !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported())))
     return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);
   // (a pass's rows alone: a wide round's keep the round kernel's sums, whatever a table's min_rows)

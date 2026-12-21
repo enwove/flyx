@@ -463,6 +463,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
       home.decode_resident_in_other_phase = decode_resident_;
       home.decode_held_peak_bytes = decode_held_peak_bytes_;
       home.held_granule_bytes = wopt_.held_granule_bytes;
+      home.pack_resident_weights_in_pool = wopt_.pack_resident_weights_in_pool;
       PassTiming t = price_walk_pass(m, proj.wp, wr, pf.speeds, last && !decode_resident_.empty() ? &home : nullptr);
       if (!t.valid) {
         priced_all = false;

@@ -795,6 +795,320 @@ __global__ void __launch_bounds__(32 * kAllWarps, 2)
   store_state(Sh);
 }
 
+// ---- Mamba-2 (FLYX_GDN_RULE_SSM) chunked Structured State Space Duality (SSD) on TF32 tensor cores ----
+// Mamba-2's B (K) and C (Q) are not L2-normalized, so naive bf16 MMA can drift on wide dynamic ranges; TF32 MMA
+// (mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32, 10-bit mantissa + full 8-bit FP32 exponent, sm_80+) needs no
+// manual rescaling and preserves tight Gate 5 precision.  Mamba-2 SSD has no triangular inverse (T = I):
+//   gamma_t = sum_{u=0..t} g_u                     (g_u <= 0; gamma_t - gamma_s <= 0 for s <= t)
+//   A[t][s] = (s <= t ? exp(gamma_t - gamma_s) * (Q_t . K_s) : 0)    (float32 [32][32], fits in [0, bufs.o_v()))
+//   U_t     = dt_t * V_t
+//   O_t     = exp(gamma_t) * (Q_t S^T) + sum_{s<=t} A[t][s] U_s + D_h * V_t
+//   S'      = exp(gamma_{C-1}) * S + sum_{s=0..C-1} (exp(gamma_{C-1} - gamma_s) U_s) K_s^T
+// Swizzled 32-bit TF32 tile (zero row padding, bank-conflict-free 16-byte ldmatrix_x4 AND K-major scalar reads):
+// XORs bits 2..4 of column index by ((r & 3) << 3) ^ (r & 4), preserving 4-element (16-byte) contiguity.
+template <int R, int C>
+struct SwizTile32 {
+  static_assert(C % 32 == 0, "swizzle mask matches multiples of 32 32-bit elements");
+  uint32_t v[R][C];
+  __device__ __forceinline__ static int sw(int r, int c) { return c ^ ((r & 3) << 3) ^ (r & 4); }
+  __device__ __forceinline__ void put(int r, int c, float x) { v[r][sw(r, c)] = float_to_tf32(x); }
+  __device__ __forceinline__ void put2(int r, int c, float a, float b) {
+    *reinterpret_cast<uint2*>(&v[r][sw(r, c)]) = make_uint2(float_to_tf32(a), float_to_tf32(b));
+  }
+  __device__ __forceinline__ void put4(int r, int c, float4 x) {
+    *reinterpret_cast<uint4*>(&v[r][sw(r, c)]) =
+        make_uint4(float_to_tf32(x.x), float_to_tf32(x.y), float_to_tf32(x.z), float_to_tf32(x.w));
+  }
+};
+
+template <int RA, int CA>
+__device__ __forceinline__ void frag_a_tf32(uint32_t a[4], const SwizTile32<RA, CA>& A, int row0, int k0, int lane) {
+  const int r = row0 + (lane & 15), c = k0 + 4 * (lane >> 4);
+  ldmatrix_x4(a, &A.v[r][SwizTile32<RA, CA>::sw(r, c)]);
+}
+template <int RB, int CB>
+__device__ __forceinline__ void frag_b2_tf32(uint32_t b[4], const SwizTile32<RB, CB>& Bn, int n0, int k0, int lane) {
+  const int r = n0 + (lane & 7) + 8 * (lane >> 4), c = k0 + 4 * ((lane >> 3) & 1);
+  ldmatrix_x4(b, &Bn.v[r][SwizTile32<RB, CB>::sw(r, c)]);
+}
+template <int RB, int CB>
+__device__ __forceinline__ void frag_b_kmajor_tf32(uint32_t b[2], const SwizTile32<RB, CB>& Bk, int n0, int k0,
+                                                   int lane) {
+  const int g = lane >> 2, tq = lane & 3;
+  const int r0 = k0 + tq, r1 = k0 + tq + 4, col = n0 + g;
+  b[0] = Bk.v[r0][SwizTile32<RB, CB>::sw(r0, col)];
+  b[1] = Bk.v[r1][SwizTile32<RB, CB>::sw(r1, col)];
+}
+
+template <int NT, int RA, int CA, int RB, int CB>
+__device__ __forceinline__ void warp_mma_tf32(float (&acc)[NT][4], const SwizTile32<RA, CA>& A, int row0,
+                                              const SwizTile32<RB, CB>& Bn, int n0, int K, int lane) {
+  static_assert(NT % 2 == 0, "two n tiles per ldmatrix");
+#pragma unroll 2
+  for (int k0 = 0; k0 < K; k0 += 8) {
+    uint32_t a[4];
+    frag_a_tf32(a, A, row0, k0, lane);
+#pragma unroll
+    for (int j = 0; j < NT; j += 2) {
+      uint32_t b[4];
+      frag_b2_tf32(b, Bn, n0 + 8 * j, k0, lane);
+      mma_tf32(acc[j], a, b);
+      mma_tf32(acc[j + 1], a, b + 2);
+    }
+  }
+}
+
+template <int NT, int RA, int CA, int RB, int CB>
+__device__ __forceinline__ void warp_mma_kb_tf32(float (&acc)[NT][4], const SwizTile32<RA, CA>& A, int row0,
+                                                 const SwizTile32<RB, CB>& Bk, int n0, int K, int lane) {
+#pragma unroll 2
+  for (int k0 = 0; k0 < K; k0 += 8) {
+    uint32_t a[4];
+    frag_a_tf32(a, A, row0, k0, lane);
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+      uint32_t b[2];
+      frag_b_kmajor_tf32(b, Bk, n0 + 8 * j, k0, lane);
+      mma_tf32(acc[j], a, b);
+    }
+  }
+}
+
+// Mamba-2 SSD tri outputs per (chunk, value head): A in float32 ([32][32], 1024 floats — same byte footprint as
+// GDN's bf16 T + A), plus float32 gamma and dt ([32] each): 1088 floats total, fitting inside [0, bufs.o_v()).
+struct SsmChunkScratch {
+  float *A, *gam, *dt;
+};
+
+// grid (chunks, nk); block 128: Q K^T once per (chunk, key head) via TF32 MMA, then lower-triangular
+// A[t][s] = (s <= t ? exp(gamma_t - gamma_s) * (Q_t . K_s) : 0) in float32 for each value head in the group.
+template <int DK>
+__global__ void __launch_bounds__(128) k_ssm_chunk_tri(GdnBufs bufs, int rows, int off, SsmChunkScratch cs) {
+  pdl_trigger();
+  __shared__ __align__(16) SwizTile32<kChunk, DK> sk, sq;
+  __shared__ float sg[kChunk], sdt[kChunk];
+  const GdnDims d = bufs.d;
+  const int c = blockIdx.x, kh = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, tq = lane & 3, pr = 16 * (warp & 1), pc = 16 * (warp >> 1);
+  const int rep = d.rep(), r0 = c * kChunk - off;
+  const float* B = bufs.base;
+  const float* ksrc = B + bufs.o_kn();
+  const float* qsrc = B + bufs.o_qn();
+  for (int idx = tid; idx < kChunk * DK / 4; idx += 128) {
+    const int t = idx / (DK / 4), i = (idx % (DK / 4)) * 4, r = r0 + t;
+    const bool in = r >= 0 && r < rows;
+    const size_t at = in ? (size_t(r) * d.nk + kh) * DK + i : 0;
+    sk.put4(t, i, in ? *reinterpret_cast<const float4*>(ksrc + at) : make_float4(0.f, 0.f, 0.f, 0.f));
+    sq.put4(t, i, in ? *reinterpret_cast<const float4*>(qsrc + at) : make_float4(0.f, 0.f, 0.f, 0.f));
+  }
+  __syncthreads();
+  float qk[2][4] = {};
+  warp_mma_tf32<2>(qk, sq, pr, sk, pc, DK, lane);
+  for (int hv = 0; hv < rep; ++hv) {
+    const int h = d.value_head(kh, hv);
+    const size_t at = size_t(c) * d.nv + h;
+    if (tid < kChunk) {
+      const int r = r0 + tid;
+      const bool in = r >= 0 && r < rows;
+      sg[tid] = in ? B[bufs.o_g() + size_t(r) * d.nv + h] : 0.f;
+      sdt[tid] = in ? B[bufs.o_beta() + size_t(r) * d.nv + h] : 0.f;
+    }
+    __syncthreads();
+    if (warp == 0) chunk_cumsum(sg, lane);
+    __syncthreads();
+    float* A = cs.A + at * kChunk * kChunk;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      const int s0 = pc + 8 * n + 2 * tq;
+      const int t_lo = pr + g, t_hi = t_lo + 8;
+      // Upper triangular entries (s > t) strictly zeroed before expf to avoid 0 * inf = NaN.
+      const float a0 = s0 <= t_lo ? expf(sg[t_lo] - sg[s0]) * qk[n][0] : 0.f;
+      const float a1 = (s0 + 1) <= t_lo ? expf(sg[t_lo] - sg[s0 + 1]) * qk[n][1] : 0.f;
+      const float a2 = s0 <= t_hi ? expf(sg[t_hi] - sg[s0]) * qk[n][2] : 0.f;
+      const float a3 = (s0 + 1) <= t_hi ? expf(sg[t_hi] - sg[s0 + 1]) * qk[n][3] : 0.f;
+      *reinterpret_cast<float2*>(A + t_lo * kChunk + s0) = make_float2(a0, a1);
+      *reinterpret_cast<float2*>(A + t_hi * kChunk + s0) = make_float2(a2, a3);
+    }
+    if (tid < kChunk) {
+      cs.gam[at * kChunk + tid] = sg[tid];
+      cs.dt[at * kChunk + tid] = sdt[tid];
+    }
+    __syncthreads();
+  }
+}
+
+template <int DK>
+struct SsmScanSmem {
+  SwizTile32<kChunk, DK> qk;  // Q during GEMM 1, then K during GEMM 3
+  union {
+    SwizTile32<kBV, DK> s;  // S during GEMM 1 (dead before m is staged)
+    struct {
+      SwizTile32<kChunk, kChunk> a;  // A [32][32]
+      SwizTile32<kBV, kChunk> u;     // U^T [32][32], U_t = dt_t * V_t
+      SwizTile32<kBV, kChunk> uf;    // (f U)^T [32][32], f_t = exp(gam_last - gam_t)
+    } m;
+  };
+  float gam[kChunk], dt[kChunk];
+};
+static_assert(sizeof(SsmScanSmem<128>) == 33024, "Mamba-2 TF32 scan shared memory (3 blocks per 100 KB SM)");
+static_assert(sizeof(SsmScanSmem<64>) == 20736, "Mamba-2 TF32 scan shared memory (DK=64)");
+
+// grid (nv, dv / kBV); block 128 (4 warps).  Float32 state stays in registers; 3 TF32 MMAs per 32-token chunk:
+//   1. O = exp(gamma) * (Q S^T) + D * V
+//   2. O += A U
+//   3. S' = exp(gamma_last) * S + (f U)^T K
+template <int DK>
+__global__ void __launch_bounds__(32 * kScanWarps, 3)
+    k_ssm_chunk_scan(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, float* out, int rows,
+                     int off, int chunks, SsmChunkScratch cs, int snap_sel, int snap_chunks) {
+  pdl_trigger();
+  constexpr int NT = 32 * kScanWarps;
+  constexpr int kHalfK = DK / 2;
+  constexpr int kNTState = kHalfK / 8;
+  __shared__ __align__(16) SsmScanSmem<DK> sm;
+  const GdnDims d = bufs.d;
+  const int h = blockIdx.x, j0 = blockIdx.y * kBV, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, tq = lane & 3, rw = 16 * (warp & 1), cw = warp >> 1;
+  const int pr = 16 * (warp & 1), pc = 16 * (warp >> 1);
+  const int kh = d.key_head(h), vd = d.nv * d.dv;
+  const float* B = bufs.base;
+  const float* ksrc = B + bufs.o_kn();
+  const float* qsrc = B + bufs.o_qn();
+  const float* vbase = B + bufs.o_v() + h * d.dv + j0;
+  const float skip_w = bufs.D ? bufs.D[h] : 0.f;
+  float* Sh = S + size_t(slot_of(P, sel)) * s_stride + size_t(h) * d.dv * DK;
+  float* Ssnap = snap_sel >= 0 ? S + size_t(slot_of(P, snap_sel)) * s_stride + size_t(h) * d.dv * DK : nullptr;
+
+  float st[kNTState][4];
+  auto store_state = [&](float* dst) {
+#pragma unroll
+    for (int n = 0; n < kNTState; ++n) {
+      const int j = j0 + rw + g, i = kHalfK * cw + 8 * n + 2 * tq;
+      *reinterpret_cast<float2*>(dst + size_t(j) * DK + i) = make_float2(st[n][0], st[n][1]);
+      *reinterpret_cast<float2*>(dst + size_t(j + 8) * DK + i) = make_float2(st[n][2], st[n][3]);
+    }
+  };
+#pragma unroll
+  for (int n = 0; n < kNTState; ++n) {
+    const int j = j0 + rw + g, i = kHalfK * cw + 8 * n + 2 * tq;
+    const float2 lo = *reinterpret_cast<const float2*>(Sh + size_t(j) * DK + i);
+    const float2 hi = *reinterpret_cast<const float2*>(Sh + size_t(j + 8) * DK + i);
+    st[n][0] = lo.x, st[n][1] = lo.y, st[n][2] = hi.x, st[n][3] = hi.y;
+  }
+  if (Ssnap && snap_chunks == 0) store_state(Ssnap);
+
+  constexpr int KQ = kChunk * DK / 4 / NT;
+  constexpr int AQ = kChunk * kChunk / 4 / NT;
+  static_assert(KQ * NT * 4 == kChunk * DK && AQ * NT * 4 == kChunk * kChunk,
+                "chunk inputs spread evenly over threads");
+
+  for (int c = 0; c < chunks; ++c) {
+    const int r0 = c * kChunk - off;
+    const size_t at = size_t(c) * d.nv + h;
+#pragma unroll
+    for (int q = 0; q < KQ; ++q) {
+      const int idx = tid + q * NT, t = idx / (DK / 4), i = (idx % (DK / 4)) * 4, r = r0 + t;
+      const bool in = r >= 0 && r < rows;
+      const float4 qv = in ? *reinterpret_cast<const float4*>(qsrc + (size_t(r) * d.nk + kh) * DK + i)
+                           : make_float4(0.f, 0.f, 0.f, 0.f);
+      sm.qk.put4(t, i, qv);
+    }
+#pragma unroll
+    for (int n = 0; n < kNTState; ++n) {
+      const int j = rw + g, i = kHalfK * cw + 8 * n + 2 * tq;
+      sm.s.put2(j, i, st[n][0], st[n][1]);
+      sm.s.put2(j + 8, i, st[n][2], st[n][3]);
+    }
+    if (tid < kChunk) {
+      sm.gam[tid] = cs.gam[at * kChunk + tid];
+      sm.dt[tid] = cs.dt[at * kChunk + tid];
+    }
+    float vv[2][4];
+    const int r_lo = r0 + pr + g, r_hi = r_lo + 8;
+    const bool in_lo = r_lo >= 0 && r_lo < rows, in_hi = r_hi >= 0 && r_hi < rows;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      const int j = pc + 8 * n + 2 * tq;
+      const float2 v0 = in_lo ? *reinterpret_cast<const float2*>(vbase + size_t(r_lo) * vd + j) : make_float2(0.f, 0.f);
+      const float2 v1 = in_hi ? *reinterpret_cast<const float2*>(vbase + size_t(r_hi) * vd + j) : make_float2(0.f, 0.f);
+      vv[n][0] = v0.x, vv[n][1] = v0.y, vv[n][2] = v1.x, vv[n][3] = v1.y;
+    }
+    __syncthreads();
+
+    float o[2][4] = {};
+    warp_mma_tf32<2>(o, sm.qk, pr, sm.s, pc, DK, lane);
+    const float ga = expf(sm.gam[pr + g]), gb = expf(sm.gam[pr + g + 8]);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      o[n][0] = __fmaf_rn(skip_w, vv[n][0], __fmul_rn(ga, o[n][0]));
+      o[n][1] = __fmaf_rn(skip_w, vv[n][1], __fmul_rn(ga, o[n][1]));
+      o[n][2] = __fmaf_rn(skip_w, vv[n][2], __fmul_rn(gb, o[n][2]));
+      o[n][3] = __fmaf_rn(skip_w, vv[n][3], __fmul_rn(gb, o[n][3]));
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int q = 0; q < KQ; ++q) {
+      const int idx = tid + q * NT, t = idx / (DK / 4), i = (idx % (DK / 4)) * 4, r = r0 + t;
+      const bool in = r >= 0 && r < rows;
+      const float4 kv = in ? *reinterpret_cast<const float4*>(ksrc + (size_t(r) * d.nk + kh) * DK + i)
+                           : make_float4(0.f, 0.f, 0.f, 0.f);
+      sm.qk.put4(t, i, kv);
+    }
+    const float* asrc = cs.A + at * kChunk * kChunk;
+#pragma unroll
+    for (int q = 0; q < AQ; ++q) {
+      const int idx = tid + q * NT, t = idx / (kChunk / 4), s4 = (idx % (kChunk / 4)) * 4;
+      sm.m.a.put4(t, s4, *reinterpret_cast<const float4*>(asrc + t * kChunk + s4));
+    }
+    const float glast = sm.gam[kChunk - 1];
+    const float dta = sm.dt[pr + g], dtb = sm.dt[pr + g + 8];
+    const float fa = expf(glast - sm.gam[pr + g]), fb = expf(glast - sm.gam[pr + g + 8]);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int t = pr + g + 8 * (e >> 1), j = pc + 8 * n + 2 * tq + (e & 1);
+        const float uv = (e < 2 ? dta : dtb) * vv[n][e];
+        sm.m.u.put(j, t, uv);
+        sm.m.uf.put(j, t, (e < 2 ? fa : fb) * uv);
+      }
+    }
+    __syncthreads();
+
+    warp_mma_tf32<2>(o, sm.m.a, pr, sm.m.u, pc, pr == 0 ? 16 : kChunk, lane);
+    float* obase = out + h * d.dv + j0;
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      const int j = pc + 8 * n + 2 * tq;
+      if (in_lo) *reinterpret_cast<float2*>(obase + size_t(r_lo) * vd + j) = make_float2(o[n][0], o[n][1]);
+      if (in_hi) *reinterpret_cast<float2*>(obase + size_t(r_hi) * vd + j) = make_float2(o[n][2], o[n][3]);
+    }
+
+    const float decay = expf(glast);
+#pragma unroll
+    for (int n = 0; n < kNTState; ++n)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) st[n][e] *= decay;
+    warp_mma_kb_tf32<kNTState>(st, sm.m.uf, rw, sm.qk, kHalfK * cw, kChunk, lane);
+    if (Ssnap && c + 1 == snap_chunks) store_state(Ssnap);
+    __syncthreads();
+  }
+  store_state(Sh);
+}
+
+template <int DK>
+void ssm_chunk_carveout() {
+  static const bool done = [&] {
+    cudaFuncSetAttribute(k_ssm_chunk_tri<DK>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                         int(cudaSharedmemCarveoutMaxShared));
+    cudaFuncSetAttribute(k_ssm_chunk_scan<DK>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                         int(cudaSharedmemCarveoutMaxShared));
+    return true;
+  }();
+  (void)done;
+}
+
 bool scan_all16_smem_ok() {
   static const bool ok = set_dynamic_smem(k_gdn_chunk_scan_all16, sizeof(AllSmem), true);
   return ok;
@@ -807,8 +1121,8 @@ bool scan_smem_ok() {
   return ok;
 }
 
-// The intermediates go into [0, bufs.o_v()) (sized for max_chunks of this prefill buffer): T and A in bf16, gamma
-// and beta in float32, the floats after the bf16s 16-byte aligned (2 kChunk^2 bf16s a chunk and head).
+// The intermediates go into [0, bufs.o_v()) (sized for max_chunks of this prefill buffer): T and A in bf16 (or
+// Mamba-2's float32 A), gamma and beta/dt in float32, the floats 16-byte aligned (1088 floats a chunk and head).
 bool chunk_fits(const float* S, size_t s_stride, const GdnBufs& bufs, const float* out, int rows) {
   const GdnDims& d = bufs.d;
   if (rows < 1 || bufs.slot_stride != 0 || !gdn_chunk_takes(d) || reinterpret_cast<uintptr_t>(S) % 16 != 0 ||
@@ -828,9 +1142,32 @@ bool launch_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevPar
   static_assert(!ALL16 || (IN16 && OUT16), "the all16 scan reads bf16 q, k and v and writes bf16 O");
   const GdnDims& d = bufs.d;
   if (!chunk_fits(S, s_stride, bufs, out, rows)) return false;
-  if (ALL16 ? !scan_all16_smem_ok() : !scan_smem_ok<IN16, OUT16>()) return false;
   const int off = pos0 % kChunk, chunks = (off + rows + kChunk - 1) / kChunk;
   const size_t ph = size_t(chunks) * d.nv;
+  const bool snap = snap_sel >= 0 && snap_row >= 0 && snap_row < rows && (pos0 + snap_row) % kChunk == 0;
+  const int snap_slot = snap ? snap_sel : -1, snap_chunks = snap ? (off + snap_row) / kChunk : -1;
+  if (d.ssm) {
+    if constexpr (IN16 || OUT16 || ALL16) return false;
+    else {
+      SsmChunkScratch cs;
+      cs.A = bufs.base;
+      cs.gam = cs.A + ph * kChunk * kChunk;
+      cs.dt = cs.gam + ph * kChunk;
+      if (d.dk == 128) {
+        ssm_chunk_carveout<128>();
+        k_ssm_chunk_tri<128><<<dim3(chunks, d.nk), 128, 0, st>>>(bufs, rows, off, cs);
+        k_ssm_chunk_scan<128><<<dim3(d.nv, d.dv / kBV), 32 * kScanWarps, 0, st>>>(
+            S, s_stride, sel, bufs, P, out, rows, off, chunks, cs, snap_slot, snap_chunks);
+      } else {
+        ssm_chunk_carveout<64>();
+        k_ssm_chunk_tri<64><<<dim3(chunks, d.nk), 128, 0, st>>>(bufs, rows, off, cs);
+        k_ssm_chunk_scan<64><<<dim3(d.nv, d.dv / kBV), 32 * kScanWarps, 0, st>>>(
+            S, s_stride, sel, bufs, P, out, rows, off, chunks, cs, snap_slot, snap_chunks);
+      }
+      return true;
+    }
+  }
+  if (ALL16 ? !scan_all16_smem_ok() : !scan_smem_ok<IN16, OUT16>()) return false;
   ChunkScratch cs;
   cs.T = reinterpret_cast<bf16*>(bufs.base);
   cs.A = cs.T + ph * kChunk * kChunk;
@@ -838,8 +1175,6 @@ bool launch_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevPar
   cs.beta = cs.gam + ph * kChunk;
   k_gdn_chunk_tri<IN16><<<dim3(chunks, d.nk), 128, 0, st>>>(bufs, rows, off, cs);
   // snap_row: a chunk boundary (pos0 + snap_row a multiple of kChunk) in [0, rows); its state goes to slot snap_sel.
-  const bool snap = snap_sel >= 0 && snap_row >= 0 && snap_row < rows && (pos0 + snap_row) % kChunk == 0;
-  const int snap_slot = snap ? snap_sel : -1, snap_chunks = snap ? (off + snap_row) / kChunk : -1;
   if constexpr (ALL16)
     k_gdn_chunk_scan_all16<<<dim3(d.nv, d.dv / kBV), 32 * kAllWarps, sizeof(AllSmem), st>>>(
         S, s_stride, sel, bufs, P, reinterpret_cast<bf16*>(out), rows, off, chunks, cs, snap_slot, snap_chunks);
@@ -866,11 +1201,13 @@ bool gdn_chunk_device() {
   return yes;
 }
 bool gdn_chunk_takes(const GdnDims& d) {
+  if (d.ssm) return ssm_takes(d) && (d.dk == 64 || d.dk == 128) && d.dv >= kBV && d.dv % kBV == 0;
   return d.dk == kDK && d.dv % kTakesDv == 0 && d.nk >= 1 && d.nv % d.nk == 0 && gdn_chunk_device();
 }
 int gdn_chunk_rows() { return 2 * kChunk; }
 
 bool gdn_chunk_fits(const float* S, size_t s_stride, const GdnBufs& bufs, const float* out, int rows) {
+  if (bufs.d.ssm) return chunk_fits(S, s_stride, bufs, out, rows);
   return chunk_fits(S, s_stride, bufs, out, rows) && scan_smem_ok<true>() && scan_smem_ok<false>() &&
          scan_smem_ok<true, true>() && scan_all16_smem_ok();
 }

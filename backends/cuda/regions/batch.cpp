@@ -52,7 +52,7 @@ bool gdn_rounds_fit(const BatchPass& bp, const GdnBlock& g) {
   return true;
 }
 
-void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const Launch& L) {
+void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const Launch& L, bool fused_recur) {
   const RowView& v = bp.v;
   const Pass& ps = bp.seq[i];
   flyx_seq* s = ps.s;
@@ -64,17 +64,21 @@ void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const
   const cudaStream_t st = L.st;
   const bool direct = ps.p->width == 0;  // plain decoding writes the next window and state in the pass
   const int next = direct ? kSlotNext : -1;
+  const GdnBufs bf = g.round_bufs(sb.replay);
   if (round) {
-    GdnBufs replay = sb.replay;
+    GdnBufs replay = bf;
     replay.d.sigmoid_output = gd.sigmoid_output;
     gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias, g.gated.w,
               g.gated.eps, replay, s->P, ps.rows, nullptr, L, g.w_out.q8_inputs(), bp.rows, bp.first[i],
               g.lora ? v.b.act + first * vd : nullptr);
     return;
   }
+  if (fused_recur && gd.ssm &&
+      ssm_round_recur(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias, bf,
+                      s->P, v.b.gdn_o + first * vd, ps.rows, L))
+    return;
   const float* b = proj + C + vd;
   const float* a = b + gd.nv;
-  const GdnBufs& bf = sb.replay;
   gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P, ps.rows,
            st);
   gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(L).tuning);
@@ -123,7 +127,7 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
     return;
   }
   // each sequence's convolution and recurrence, as in a round of its own
-  for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, false, v.L);
+  for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, false, v.L, fused_mixer);
   gdn_out_project(v, g, R, fused);
   if (g.lora) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
 }

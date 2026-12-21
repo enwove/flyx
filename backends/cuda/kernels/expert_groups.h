@@ -105,14 +105,15 @@ void moe_prefetch_grouped(const float* scores, int E, int top_k, int H, int I, c
                           const ExpertMat& down, const ExpertGroupTable& gt_gu, const ExpertGroupTable& gt_dn,
                           const uint8_t* resident, int planes, int n, cudaStream_t st);
 
-// Fused routed slot weighted sum + scalar-gated shared expert addition (bit-identical to moe_sum_slots(fast=true,
-// accumulate=false, pairs16) + shared_expert_add(base=out)): x[r] = sum_k weights[r, k] * slots[r, k] +
-// sigmoid(dot(input[r], router)) * expert[r], eliminating the intermediate routed buffer write/read and launch.
+// Fused routed slot weighted sum + shared expert addition (bit-identical to moe_sum_slots(fast=true, accumulate,
+// pairs16) + shared_expert_add(base=out when !accumulate)): when router != nullptr, gate = sigmoid(dot(input[r],
+// router)); when router == nullptr, gate = 1.f (input unused).  When accumulate is true, x[r] is added to the routed
+// sum before __fmaf_rn(gate, expert[r], total), eliminating the intermediate routed write/read and launch.
 bool moe_sum_slots_shared_takes(const float* slots, const float* x, const float* input, const float* router,
                                 const float* expert, int top_k, int hidden, const __half* pairs16 = nullptr);
 void moe_sum_slots_shared(const float* slots, const float* weights, int rows, int top_k, int hidden, float* x,
                           const float* input, const float* router, const float* expert, const Launch& L,
-                          const __half* pairs16 = nullptr);
+                          const __half* pairs16 = nullptr, bool accumulate = false);
 
 // Q8 activation output carved inside rv.b.moe_act (4 * M * I bytes) by a fused gate/up dp4a kernel, eliminating the
 // float32 moe_act round-trip and separate k_moe_stage_q8 launch ahead of the down projection.
@@ -131,12 +132,21 @@ inline MoeQ8Out moe_q8_out_in(float* moe_act, int M, int I, bool mins) {
           mins ? reinterpret_cast<float*>(base + s_off) : nullptr};
 }
 bool moe_dp4a_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
-                          const Launch& L, const ExpertMat* W_up = nullptr);
+                          const Launch& L, const ExpertMat* W_up = nullptr, int act = FLYX_MOE_SWIGLU);
 int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
                            int I, int K, const MoeAct& mact, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
                            bool q8_ready = false, BankRange bank = {}, const ExpertMat* W_up = nullptr,
                            const ExpertGroupTable* gt = nullptr, const ExpertGroupTable* gt_up = nullptr,
                            int grouped_in = 0);
+
+// Fused gateless RELU2 prompt MMQ -> Q8 activation output (k_moe_q8_0_mmq_fast contiguous 128-col epilogue writing
+// int8 codes, per-32 scales, and optional half-group sums into MoeQ8Out inside rv.b.moe_act, 0-ULP bit-identical to
+// unfused moe_gate_up + swiglu_moe_q8).
+bool moe_mmq_fast_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
+                              const Launch& L, int act);
+int moe_bank_gate_up_mmq_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
+                               int I, int K, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
+                               const ExpertGroupTable* gt = nullptr, int grouped_in = 0);
 
 // Fused top-k routing + saturating expert histogram increment for E <= 512 without slot remapping, logit bias,
 // or expert_scale: bit-identical to moe_route + moe_place_ids(slots=nullptr, counts=route_counts).

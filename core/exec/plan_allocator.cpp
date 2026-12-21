@@ -404,6 +404,12 @@ void PlanAllocator::seed_session_keys(const std::unordered_set<uint64_t>& pinned
   if (changed) mark_inputs_changed();
 }
 
+void PlanAllocator::set_other_phase_off_gpu_keys(const std::unordered_set<uint64_t>& other_phase_off_gpu_keys) {
+  if (other_phase_off_gpu_keys_ == other_phase_off_gpu_keys) return;
+  other_phase_off_gpu_keys_ = other_phase_off_gpu_keys;
+  mark_inputs_changed();
+}
+
 void PlanAllocator::seed_host_pageable_keys(const std::unordered_set<uint64_t>& pageable_keys,
                                             bool single_copy_experts) {
   single_copy_experts_ = single_copy_experts;

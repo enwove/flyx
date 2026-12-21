@@ -72,11 +72,12 @@ constexpr bool moe_dp4a_kernel_active(int cc) {
 constexpr int kMoeMmqRows = 64;
 // The block types it is compiled for: the experts of the GGUFs it is measured on (Inkling-2-Mini UD-Q2_K_XL and
 // UD-IQ3_XXS: IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS gate|up, MXFP4, Q2_0, IQ4_NL down; NVFP4: Q8_0; Qwen4-35B-A3B
-// UD-IQ4_XS: IQ4_XS gate|up, Q4_K down, Q5_K MTP; UD-Q4_K_XL: Q4_K and Q5_K gate|up, Q5_K and Q6_K down) and the
-// K and I types next to them (Q2_K, Q3_K, IQ3_S); every type costs some 70 KB of the release EXE (sm_80/89/120).  The
-// others' (Q4_0, Q4_1, Q5_0, Q5_1, IQ1_M) prompt passes keep the kernels with the rounds' bits (moe.cu's moe_mma_rows:
-// in a dense chunk k_moe_blocks_q8_wide or k_moe_blocks_q8_mma on tasks of 16 or 32 rows, as moe_blocks_impl.cuh's
-// launch_mma_q8 picks, else dp4a); numerics class K holds either way.
+// UD-IQ4_XS: IQ4_XS gate|up, Q4_K down, Q5_K MTP; UD-Q4_K_XL: Q4_K and Q5_K gate|up, Q5_K and Q6_K down; Cascade-3
+// Q4_K_M: Q5_0 and Q8_0 up and down, its widths no whole K-quant blocks; Nemotron-3-Nano IQ4_XS/Q4_0: Q4_0) and the K
+// and I types next to them (Q2_K, Q3_K, IQ3_S); every type costs some 70 KB of the release EXE (sm_80/89/120).  The
+// others' (Q4_1, Q5_1, IQ1_M) prompt passes keep the kernels with the rounds' bits (moe.cu's moe_mma_rows: in a dense
+// chunk k_moe_blocks_q8_wide or k_moe_blocks_q8_mma on tasks of 16 or 32 rows, as moe_blocks_impl.cuh's launch_mma_q8
+// picks, else dp4a); numerics class K holds either way.
 constexpr bool moe_mmq_type(int dtype) {
   switch (dtype) {
     case FLYX_DT_GGML_IQ1_S:
@@ -91,7 +92,9 @@ constexpr bool moe_mmq_type(int dtype) {
     case FLYX_DT_GGML_Q2_0:
     case FLYX_DT_GGML_Q2_K:
     case FLYX_DT_GGML_Q3_K:
+    case FLYX_DT_GGML_Q4_0:
     case FLYX_DT_GGML_Q4_K:
+    case FLYX_DT_GGML_Q5_0:
     case FLYX_DT_GGML_Q5_K:
     case FLYX_DT_GGML_Q6_K:
     case FLYX_DT_GGML_Q8_0:
@@ -134,6 +137,11 @@ struct MoeBlockOps {
                    MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
                    bool exact_situ, BankRange bank, const ExpertMat* W_up, const ExpertGroupTable* gt,
                    const ExpertGroupTable* gt_up) = nullptr;
+  // Fused gateless RELU2 prompt MMQ -> Q8 activation output (I % 32 == 0, K % 64 == 0, kMoeFastType<F>):
+  // contiguous 128-col tile writing int8 codes, per-32 scales, and optional half-group sums directly into q8_out
+  // (0-ULP bit-identical to k_moe_q8_0_mmq_fast + swiglu_moe_q8).
+  void (*gu_mmq_q8out)(const ExpertMat& W, int I, int K, int top_k, MoeQ8Out q8_out, const MoeScratch* sc,
+                       int max_tiles, const Launch& L, const ExpertGroupTable* gt) = nullptr;
 };
 
 // The block types whose gate|up the hybrid workers compute with the fast whole-expert dots.

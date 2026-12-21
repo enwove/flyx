@@ -29,7 +29,7 @@ void gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused) {
   abreast(bp, bp.seq.size(), rounds, [&](size_t i, cudaStream_t st) {
     Launch own = v.L;
     own.st = st;
-    gdn_seq(bp, i, g, rounds, own);
+    gdn_seq(bp, i, g, rounds, own, fused);
   });
   if (rounds) gemm_presplit(g.w_out, H, vd, v.b.x, H, R, !g.body_only, v.L);
   else gdn_out_project(v, g, R, fused, false);

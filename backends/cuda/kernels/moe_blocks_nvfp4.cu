@@ -102,7 +102,7 @@ void nvfp4_q8_gu_q8out(const float*, int, const ExpertMat& W, const int* eidx, i
   if (!W.blk.q8 || !sc || !sc->q8_a || !q8_out.q8_a || !q8_out.q8_d || (I % 32 != 0) ||
       sc->q8_capacity() < size_t(rows) * size_t(K) || (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits take staged rows with I % 32 == 0");
-  if (!moe_act_base(mact))
+  if (!moe_act_base(mact) && mact.kind != FLYX_MOE_RELU2)
     throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
   // Pure-register U=2 prefetch for DIRECT_R1 (R=1: 0 B dynamic SMEM, hides full DRAM/PCIe latency on K=2048);
   // keep U=1 for R>1 so BT=1/2/4 multi-row occupancy and register budget stay identical to baseline.

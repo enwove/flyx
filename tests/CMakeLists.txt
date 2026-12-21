@@ -556,6 +556,8 @@ add_test(NAME gguf_gemma4_tok COMMAND tokenizer_test ${ASSETS}/gemma4_tok.gguf $
 add_test(NAME flyx_gemma4_tok COMMAND tokenizer_test ${ASSETS}/gemma4_tok.flyx ${ASSETS}/gemma4_tok.json)
 # The tiny models from their GGUF files: the golden outputs, drafting, sampling, reuse.
 add_test(NAME gguf_cpu_ref COMMAND gguf_e2e_test ${ASSETS} cpu_ref)
+# The tiny Nemotron-H (Mamba-2, attention and gateless experts) against transformers, lookup's rounds, sessions.
+add_test(NAME gguf_nemotron_h_cpu_ref COMMAND gguf_e2e_test ${ASSETS} cpu_ref nemotron-h)
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf ARGS cpu_ref qwen3 ${ASSETS}/tiny_qwen3_gguf.gguf FIXTURES gguf_assets)
 # The tiny Qwen3.5 of GGUF (each head's gate rows after its q rows, value heads tiled) with a PEFT LoRA adapter in
 # Hugging Face's layout beside it (--lora), against transformers with it merged.
@@ -565,7 +567,7 @@ flyx_add_golden_test(golden_cpu_ref_qwen35_gguf_lora ARGS cpu_ref qwen35_lora ${
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf_lora ARGS cpu_ref qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                      ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
 set_tests_properties(gguf_reader flyx_pack ggml_blocks gguf_models dflash2_models gguf_qwen2_nfc gguf_qwen2_none
-                     gguf_gemma4_tok flyx_gemma4_tok gguf_cpu_ref
+                     gguf_gemma4_tok flyx_gemma4_tok gguf_cpu_ref gguf_nemotron_h_cpu_ref
                      PROPERTIES FIXTURES_REQUIRED gguf_assets)
 
 flyx_add_py_test(dspine_reference ${CMAKE_SOURCE_DIR}/tests/python/reference/dspine_test.py ARGS ${ASSETS} FIXTURES assets)
@@ -1205,6 +1207,8 @@ if(TARGET flyx-cuda)
   add_test(NAME gguf_cuda_unfused COMMAND gguf_e2e_test ${ASSETS} cuda fusion=0)
   add_test(NAME gguf_cuda_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=1)
   add_test(NAME gguf_cuda_no_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=0)
+  # fusion=0 and the float64 backend's next tokens among its checks
+  add_test(NAME gguf_nemotron_h_cuda COMMAND gguf_e2e_test ${ASSETS} cuda nemotron-h)
   add_test(NAME ple_recovery_cuda COMMAND ple_recovery_test ${qwen4exp_assets}/qwen4exp_parent.gguf cuda)
   set_tests_properties(ple_recovery_cuda PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
   # Input preparation on CUDA: its prefetch_inputs under the recording (PLE table and encoder on disk), the tokens of
@@ -1237,7 +1241,8 @@ if(TARGET flyx-cuda)
   # depths' positions (not the pass kernel it takes for heads of 64 without a tree).
   flyx_add_golden_test(golden_cuda_gpt_oss_hd64 ARGS cuda gpt_oss_plain ${ASSETS}/tiny_gpt_oss_hd64.gguf
                        FIXTURES gguf_assets)
-  set_tests_properties(gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl PROPERTIES FIXTURES_REQUIRED gguf_assets)
+  set_tests_properties(gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl gguf_nemotron_h_cuda
+                       PROPERTIES FIXTURES_REQUIRED gguf_assets)
 
   # A family of kernels a file (op_test_*.cu), helpers in op_test.cuh, main() in op_test.cu.
   add_executable(cuda_op_test backends/cuda/op_test.cu backends/cuda/op_test_gemm.cu backends/cuda/op_test_blocks.cu
@@ -1246,7 +1251,8 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
-                 backends/cuda/op_test_prefill_shapes.cu backends/cuda/op_test_host.cpp)
+                 backends/cuda/op_test_nemotron.cu backends/cuda/op_test_prefill_shapes.cu
+                 backends/cuda/op_test_host.cpp)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
@@ -1432,13 +1438,14 @@ endforeach()
 # 2/3/4 and FP8/StrataFlux, sharded in inkling2_cuda_core and inkling2_cuda_strata; the wider Inkling-2 suites run in
 # dev/gpu) and the loader.
 set_property(TEST make_assets APPEND PROPERTY LABELS tiny)          # makes the tiny models (no fixture before it)
-set_property(TEST gguf_cpu_ref APPEND PROPERTY LABELS golden)       # gguf_e2e_test: the golden outputs from GGUF
+set_property(TEST gguf_cpu_ref gguf_nemotron_h_cpu_ref APPEND PROPERTY LABELS golden)  # gguf_e2e_test: from GGUF
 set_property(TEST golden_cpu_ref_qwen3 golden_cpu_ref_qwen3_gguf APPEND PROPERTY LABELS smoke)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TEST quickstart_venv APPEND PROPERTY LABELS tools)   # tools/quickstart.sh's environment
 endif()
 if(TARGET flyx-cuda)
-  set_property(TEST gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl APPEND PROPERTY LABELS golden)
+  set_property(TEST gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl gguf_nemotron_h_cuda
+               APPEND PROPERTY LABELS golden)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
   set_property(TEST cuda_ops_gemm cuda_ops_blocks cuda_ops_attention cuda_ops_models cuda_ops_gpt_oss cuda_ops_hybrid
                     golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama

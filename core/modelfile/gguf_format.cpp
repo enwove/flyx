@@ -297,6 +297,13 @@ int byte_token_value(std::string_view s) {
   return hi < 0 || lo < 0 ? -1 : hi * 16 + lo;
 }
 
+// A gpt2 file's pre-tokenizer.  "pixtral" (Nemotron-3-Nano's files) names Mistral's Tekken split by another model that
+// has it: llama.cpp reads both names as one.
+std::string pre_tokenizer(const json& meta) {
+  const std::string pre = meta.value("tokenizer.ggml.pre", "");
+  return pre == "pixtral" ? "tekken" : pre;
+}
+
 // The tokenizer tables core/tokenizer reads (the layout python/convert
 // writes), the stop tokens and the chat template, from GGUF's tokenizer keys.
 // GGUF's tokenizer models read here: gpt2 (byte-level BPE, its tokens in GPT-2's byte alphabet) and gemma4
@@ -304,7 +311,8 @@ int byte_token_value(std::string_view s) {
 // converter for Gemma 4 writes it, with add_bos_token.  A raw prompt takes transformers' tokens all the same, which
 // begin with no <bos> (the chat template writes it): the model's .flyx and GGUF files give it the same tokens).
 // A gpt2 file's add_bos_token is its tokenizer's post-processor (Muse Glimmer's TemplateProcessing puts
-// <|begin_of_text|> before every text): a raw prompt begins with the bos token, the .flyx file's prefix_ids.
+// <|begin_of_text|> before every text, Cascade-3's <s>): a raw prompt begins with the bos token, the .flyx file's
+// prefix_ids.
 void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* out) {
   const std::string model = meta.value("tokenizer.ggml.model", "");
   const bool metaspace = model == "gemma4";
@@ -535,17 +543,18 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   }
   out->blobs["tokenizer.merges"] =
       std::string_view(reinterpret_cast<const char*>(merges_buf.data()), merges_buf.size());
-  const std::string pre = metaspace ? "gemma4" : meta.value("tokenizer.ggml.pre", "");
+  const std::string pre = metaspace ? "gemma4" : pre_tokenizer(meta);
   const bool is_inkling2 = pre == "inkling2";
   const bool is_gpt4o = pre == "gpt-4o";
   const bool is_qwen4 = pre == "qwen4";
+  const bool is_tekken = pre == "tekken";  // no normalizer, and a piece that is a token whole is that token
   // gemma4's normalizer none: its pre-tokenizer writes the spaces U+2581 (core/tokenizer), its byte_ids below
   const bool nfc =
-      !metaspace && meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o || is_qwen4));
+      !metaspace && meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o || is_qwen4 || is_tekken));
   out->header["tokenizer"] = {
       {"pretokenizer", pre},
       {"normalizer", nfc ? "nfc" : "none"},
-      {"ignore_merges", meta.value("tokenizer.ggml.ignore_merges", is_inkling2 || is_qwen4)},
+      {"ignore_merges", meta.value("tokenizer.ggml.ignore_merges", is_inkling2 || is_qwen4 || is_tekken)},
       {"n_tokens", n},
       {"n_merges", n_merges}};
   if (metaspace) {
@@ -571,6 +580,8 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   // <eos> the eos id (converted from Google's own tokenizer_config.json) ends a turn at <turn|> by the list above alone
   if (metaspace)
     if (const uint32_t id = find_id("<eos>"); id != UINT32_MAX) stop(int(id));
+  if (is_tekken)  // beside the turn's end, the text's (Nemotron-H's generation_config names both)
+    if (const uint32_t id = find_id("</s>"); id != UINT32_MAX) stop(int(id));
   for (const char* kind : {"eos", "eot", "eom", "bos"}) {
     const std::string key = std::string("tokenizer.ggml.") + kind + "_token_id";
     if (!meta.contains(key)) continue;

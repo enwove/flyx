@@ -128,11 +128,15 @@ class PlanAllocator {
   // ceiling and for the padded-need check that repacks a layout whose holes no longer fit. 0: none (a decode layout's
   // holes come out of its budget's spare alone).
   void set_decode_pool_fragment_bytes(uint64_t bytes) { decode_pool_fragment_bytes_ = bytes; }
+  uint64_t decode_pool_fragment_bytes() const { return decode_pool_fragment_bytes_; }
 
   // Seed session-wide pinned and off-GPU weight keys (from load-time decode layout) so prefill passes never
   // re-tier host_read decode weights to pageable or drop host copies needed when transitioning back to decode.
   void seed_session_keys(const std::unordered_set<uint64_t>& pinned_keys,
                          const std::unordered_set<uint64_t>& other_phase_off_gpu_keys);
+  // Replace the off-GPU weight keys of the other phase (e.g. before/after a load-time decode re-solve so keys
+  // that changed residency between pass 1 and pass 2 do not linger).
+  void set_other_phase_off_gpu_keys(const std::unordered_set<uint64_t>& other_phase_off_gpu_keys);
 
   // Record the exact set of weight keys whose HostSlabs were allocated as pageable at load (phase=2).
   // Any later phase=0/phase=1 plan honors these exact tiers (updating automatically when host_read triggers B2 re-tier).
@@ -169,6 +173,7 @@ class PlanAllocator {
   const std::shared_ptr<const plan::ActiveWeightLayout>& active_weights() const { return active_weights_; }
   const std::unordered_set<uint64_t>& last_decode_resident_keys() const { return last_decode_resident_keys_; }
   const std::unordered_set<uint64_t>& session_pinned_keys() const { return session_pinned_keys_; }
+  const std::unordered_set<uint64_t>& other_phase_off_gpu_keys() const { return other_phase_off_gpu_keys_; }
   bool host_tiers_fixed() const { return has_fixed_host_tiers_; }
   const std::unordered_set<uint64_t>& host_pageable_keys() const { return host_pageable_keys_; }
 

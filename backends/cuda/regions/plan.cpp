@@ -390,7 +390,8 @@ bool fused_attn(const flyx_bmodel*, const Block& blk) {
 }
 bool fused_gdn(const flyx_bmodel*, const Block& blk) {
   const auto* g = std::get_if<GdnBlock>(&blk);
-  return g && g->hidden % 64 == 0 && g->v_width() % 64 == 0 && (!g->w_out.q8_inputs() || g->gd.dv % 32 == 0);
+  if (!g || g->hidden % 64 != 0 || g->v_width() % 64 != 0) return false;
+  return !g->w_out.q8_inputs() || (g->gd.ssm ? g->v_width() / g->gd.nk : g->gd.dv) % 32 == 0;  // Mamba-2: its norm's
 }
 bool fused_mlp(const flyx_bmodel*, const Block& blk) {
   const auto* f = std::get_if<MlpBlock>(&blk);

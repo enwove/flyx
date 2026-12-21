@@ -758,7 +758,7 @@ void qwen4_pretokenizer() {
   fs::remove_all(tmp, ec);
   fs::create_directories(tmp);
 
-  auto write_file = [&](const std::string& name, bool add_overrides) {
+  auto write_file = [&](const std::string& name, bool add_overrides, const std::string& pre = "qwen4") {
     std::vector<uint8_t> buf = {'G', 'G', 'U', 'F'};
     append_u32(&buf, 3);
     append_u64(&buf, 1);                          // 1 tiny dummy tensor
@@ -780,7 +780,7 @@ void qwen4_pretokenizer() {
     };
     kv_str("general.architecture", "qwen4");
     kv_str("tokenizer.ggml.model", "gpt2");
-    kv_str("tokenizer.ggml.pre", "qwen4");
+    kv_str("tokenizer.ggml.pre", pre);
     append_str(&buf, "tokenizer.ggml.tokens");
     append_u32(&buf, 9);  // ARRAY
     append_u32(&buf, 8);  // STRING
@@ -848,6 +848,20 @@ void qwen4_pretokenizer() {
             "explicit ignore_merges=false falls back to BPE merges");
       check(tok.encode("e\xcc\x81") == std::vector<int32_t>{byte_to_id[0xc3], byte_to_id[0xa9]},
             "explicit normalizer.nfc=true composes decomposed UTF-8");
+    }
+  }
+  for (const std::string pre : {"tekken", "pixtral"}) {  // one split, named by either of two models that have it
+    ModelFile mf;
+    Tokenizer tok;
+    std::string err;
+    const bool ok = mf.open(write_file(pre + ".gguf", false, pre), &err) && tok.load(mf, &err);
+    check(ok, "tokenizer.ggml.pre=" + pre + " loads cleanly: " + err);
+    if (ok) {
+      const auto& t = mf.header().at("tokenizer");
+      check(t.at("pretokenizer") == "tekken" && t.at("normalizer") == "none" && t.at("ignore_merges") == true &&
+                !t.contains("prefix_ids"),
+            pre + ": Tekken's split, whole pieces taken, no normalizer, no bos the file does not ask for");
+      check(tok.encode("hello") == std::vector<int32_t>{hello_id}, pre + ": a piece that is a token taken whole");
     }
   }
   fs::remove_all(tmp, ec);

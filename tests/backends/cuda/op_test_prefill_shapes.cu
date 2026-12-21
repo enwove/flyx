@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A GPU table's choices between prompt-pass kernels (variants/prefill_shapes.h: rtx5070ti's [[rel_flash_heads]],
-// [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]]) give a row the bits the kernel without the rule gives, at every
-// band's edges.
+// [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]]; rtx5090's [[q5_0_pass]]) give a row the bits the kernel without
+// the rule gives, at every band's edges.
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "tests/backends/cuda/op_test.cuh"
 
@@ -236,10 +236,57 @@ void test_q8_tiles(int tuned, const KernelOptions& base, const Scratch& scratch)
   }
 }
 
+// Wide Q5_0 and IQ4_NL projections (Nemotron-H 30B-A3B's): a table's pass tiles against k_gemm_blocks_q8 in the
+// configuration its blocks_q8 rules give, with the same table's runs of K.
+struct PassTileShape {
+  int n, k, from;
+};
+void test_packed_pass(int tuned, int dtype, const char* label, std::initializer_list<PassTileShape> shapes,
+                      const KernelOptions& base, const Scratch& scratch) {
+  for (const PassTileShape& s : shapes) {
+    const int N = s.n, K = s.k, from = s.from;
+    seed(label, N, K);
+    const BlockType& bt = block_type(dtype);
+    BlockMat W = up_blocks(bt.dtype, random_blocks(bt, size_t(N) * K / 32), N);
+    W.q8 = true;
+    constexpr int most = 589;
+    float* x = up(randv(size_t(most) * K));
+    float* y = dev<float>(size_t(most) * N);
+    const float* start = up(randv(size_t(most) * N, 0.5));
+    for (const int rows : {from - 1, from, most}) {
+      const std::string tag =
+          std::string(label) + " " + std::to_string(N) + "x" + std::to_string(K) + " rows " + std::to_string(rows);
+      check(tag + (rows < from ? ": no rule" : ": the pass tiles"),
+            gemm_q8_0_pass_takes(tuned, W, K, rows) == (rows >= from) && !gemm_q8_0_pass_takes(-1, W, K, rows));
+      for (const bool accumulate : {false, true}) {
+        KernelOptions o = base;
+        o.tuning = tuned;
+        Launch L;
+        L.scratch = &scratch;
+        L.opt = &o;
+        auto run = [&](bool ruled) {
+          CK(cudaMemcpy(y, start, size_t(rows) * N * 4, cudaMemcpyDeviceToDevice));
+          blocks_stage(x, K, K, rows, L, true);
+          if (ruled) gemm_blocks_staged(W, K, y, N, rows, accumulate, L);
+          else gemm_blocks_q8_cfg(gemm_blocks_q8_default(tuned, bt.dtype, N, rows), W, K, y, N, rows, accumulate, L, -1,
+                                  0);
+          return bytes_of(y, size_t(rows) * N);
+        };
+        check(tag + (accumulate ? " onto y" : "") + ": the same bits", run(true) == run(false));
+      }
+    }
+    CK(cudaFree(x));
+    CK(cudaFree(y));
+    CK(cudaFree(const_cast<float*>(start)));
+    CK(cudaFree(const_cast<uint8_t*>(W.data)));
+    CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+  }
+}
+
 }  // namespace
 
 void test_prefill_shapes() {
-  std::printf("the GPU table's prompt-pass shapes (rtx5070ti), against the kernels without them\n");
+  std::printf("the GPU tables' prompt-pass shapes (rtx5070ti, rtx5090), against the kernels without them\n");
   const int tuned = gemm_tuning_named("rtx5070ti");
   check("an rtx5070ti table", tuned >= 0);
   // a rule names the shape it was measured on whole: no other cache dtype, d_rel or window, no float32 router weights
@@ -271,6 +318,24 @@ void test_prefill_shapes() {
   test_route_pass(tuned, engine, scratch);
   test_prefill_tc(tuned, engine, scratch);
   test_q8_tiles(tuned, engine, scratch);
+  const int rtx5090 = gemm_tuning_named("rtx5090");
+  const int rtx4090 = gemm_tuning_named("rtx4090");
+  check("an rtx5090 table", rtx5090 >= 0);
+  check("q5_0_pass rules choose their own shapes per SKU, and no unruled table takes them",
+        q5_0_pass(rtx5090, 10304, 2688, 1024) && !q5_0_pass(rtx5090, 10304, 2560, 1024) &&
+            !q5_0_pass(rtx5090, 2048, 2688, 588) && q5_0_pass(tuned, 10304, 2688, 1024) &&
+            q5_0_pass(tuned, 2688, 4096, 1024) && !q5_0_pass(rtx4090, 10304, 2688, 1024) &&
+            !q5_0_pass(-1, 10304, 2688, 1024));
+  check("iq4_nl_pass rules choose their own shapes on rtx5070ti, and no unruled table takes them",
+        iq4_nl_pass(tuned, 10304, 2688, 1024) && iq4_nl_pass(tuned, 2688, 4096, 1024) &&
+            !iq4_nl_pass(tuned, 10304, 2560, 1024) && !iq4_nl_pass(rtx5090, 10304, 2688, 1024) &&
+            !iq4_nl_pass(-1, 10304, 2688, 1024));
+  test_packed_pass(rtx5090, FLYX_DT_GGML_Q5_0, "q5_0_pass(5090)",
+                   {{10304, 2688, 96}, {3712, 2688, 192}, {2688, 3712, 513}}, engine, scratch);
+  test_packed_pass(tuned, FLYX_DT_GGML_Q5_0, "q5_0_pass(5070ti)",
+                   {{10304, 2688, 96}, {3712, 2688, 128}, {2688, 4096, 96}}, engine, scratch);
+  test_packed_pass(tuned, FLYX_DT_GGML_IQ4_NL, "iq4_nl_pass(5070ti)",
+                   {{10304, 2688, 96}, {2688, 4096, 192}, {4608, 2688, 256}}, engine, scratch);
   CK(cudaDeviceSynchronize());
   CK(cudaFree(mem));
 }

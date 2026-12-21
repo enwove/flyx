@@ -1143,6 +1143,26 @@ void test_decode_transition_ttft_formula(bool tier_only) {
                                       with_trans.transition_vmm_ms)) < 1e-6,
         "ttft = pass + decode_copy_back + kv_reload + trans_vmm");
   check(std::abs(with_trans.total_ms - with_trans.ttft_ms) < 1e-6, "total_ms tracks ttft_ms");
+
+  // Under the shared pre-mapped phase pool (pack_resident_weights_in_pool = true), pool VA granules stay mapped
+  // across phase=0 <-> phase=1: returning to decode charges VMM only for fixed-VA KV reload + net pool growth
+  // (decode_held_peak - prefill_held_peak), NOT for unmapping stream_arena or remapping non-overlapped weights;
+  // similarly count_move_in(..., packed=true) charges 0 unmap granules and maps only net enter - leave growth.
+  plan::DecodeTransitionContext packed_ctx = ctx;
+  packed_ctx.pack_resident_weights_in_pool = true;
+  const plan::PassTiming with_packed = plan::price_walk_pass(m, wp, wr, sp, &packed_ctx);
+  check(with_packed.valid, "packed ttft timing valid");
+  const uint64_t expect_packed_gran = (8 * MiB + 20 * MiB + 2 * MiB - 1) / (2 * MiB);  // kv_reload (8M) + pool_grow (20M)
+  check(std::abs(with_packed.transition_vmm_ms - double(expect_packed_gran) * 1.0) < 1e-6,
+        "packed transition VMM charges only kv_reload + net pool growth");
+  check(with_packed.transition_vmm_ms < with_trans.transition_vmm_ms,
+        "packed transition VMM is strictly smaller than unpacked per-object VMM");
+  const std::vector<uint8_t> all_dev_copy(m.objects.size(), plan::kMoveInDeviceCopy);
+  const plan::MoveInCost mi_packed = plan::count_move_in(m, wp, all_dev_copy, {}, {}, 2 * MiB, /*packed=*/true);
+  const plan::MoveInCost mi_unpacked = plan::count_move_in(m, wp, all_dev_copy, {}, {}, 2 * MiB, /*packed=*/false);
+  check(mi_packed.leave_bytes == 50 * MiB && mi_packed.unmap_granules == 0 && mi_packed.map_granules == 0,
+        "packed move_in leaving weights into shared arena pays 0 VMM unmap/map granules");
+  check(mi_unpacked.unmap_granules > 0, "unpacked move_in still charges unmap granules");
 }
 
 // ---- R2: host DDR shared by the staging thread and the PCIe copy stream (OFFLOAD_REFACTOR.md section 6) ----
@@ -1567,6 +1587,30 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
           "small pinned deficit with mixed single-copy GPU and cold pinned weights fits budgets");
     check(ml_crowd_res.walk_result.pageable_bytes <= 128 * MiB,
           "small pinned deficit does not let cold pinned weights crowd out high-value single-copy GPU residents");
+
+    // Deep pull_ahead probe under a tight walk cap (max_walks=3, matching UnifiedPlanner's depth probe cap when
+    // the base depth-1 solve took 3 walks): dynamic per-step stream-ring tracking avoids phantom startup-ring
+    // credit from a single frozen peak step, so allocate_residency fits inside device_bytes without exhausting
+    // the 3-walk budget.
+    auto ml_deep = ml;
+    ml_deep.budgets.device_bytes = 420 * MiB;
+    ml_deep.budgets.pinned_bytes = 512 * MiB;  // 0-resident seed exceeds pinned_bytes (~640 MiB)
+    ml_deep.budgets.ram_bytes = 1024 * MiB;
+    ml_deep.candidate_pull_ahead = {5};
+    ml_deep.candidate_stage_ahead = {0};
+    ml_deep.max_walks = 3;
+    ml_deep.fixed_host_pageable.assign(kTotalObjs, 0);
+    ml_deep.decode_resident_in_other_phase.assign(kTotalObjs, 1);
+    ml_deep.moves_off_device_in_other_phase.assign(kTotalObjs, 0);
+    ml_deep.move_in_source.assign(kTotalObjs, plan::kMoveInDeviceCopy);
+    ml_deep.price_move_in = true;
+    const auto ml_deep_res = plan::solve_prefill_residency(ml_deep);
+    check(ml_deep_res.ok && !ml_deep_res.budget_exhausted &&
+              ml_deep_res.held_vram_bytes <= ml_deep.budgets.device_bytes &&
+              ml_deep_res.walk_result.host_peak_bytes <= ml_deep.budgets.pinned_bytes,
+          "deep pull_ahead=5 probe converges within max_walks=3 without phantom startup-ring overshoot");
+    check(ml_deep_res.resident_weight_bytes >= 180 * MiB,
+          "deep pull_ahead=5 probe retains substantial GPU residency inside the 3-walk cap");
   }
 }
 

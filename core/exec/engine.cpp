@@ -2537,16 +2537,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       std::string bills_why;
       if (!probe_session_bills(full_session_.layout, &bills, &bills_why))
         return fail_load("the committed sessions' bills at the end of the load: " + bills_why);
-      plan::SessionRoomInputs base;
-      base.total = live.total;
-      // Less the room the decode pool may still grow into (decode_pool_fragment_room): an expert swap's, not a
-      // session's.
-      base.free = live.free - std::min(live.free, decode_pool_fragment_room());
-      base.reserve =
-          session_keep(live.total, opt_.vram_reserve, live.reserve_floor, device_.reserve_floor, live.granularity)
-              .session;
-      base.leased = ledger_.used();
-      const exec::CommittedRoom committed = exec::committed_session_room(base, bills, counts);
+      const exec::CommittedRoom committed = committed_room_at(live, bills, counts);
       const plan::SessionRoomInputs& in = committed.in;
       const plan::SessionRoom& room = committed.room;
       const auto sessions_text = [](const exec::PendingSessions& p, uint64_t first, uint64_t additional) {
@@ -2805,6 +2796,19 @@ bool project_hand_plan_walk(const plan::HandPlan& hand, const interfaces::Resour
 }
 
 }  // namespace
+
+exec::CommittedRoom Engine::committed_room_at(const flyx_memory_info& live,
+                                              const exec::CommittedSessionBills& bills,
+                                              const exec::SessionCounts& counts) const {
+  plan::SessionRoomInputs base;
+  base.total = live.total;
+  // Less the room the decode pool may still grow into (decode_pool_fragment_room): an expert swap's, not a session's.
+  base.free = live.free - std::min(live.free, decode_pool_fragment_room());
+  base.reserve =
+      session_keep(live.total, opt_.vram_reserve, live.reserve_floor, device_.reserve_floor, live.granularity).session;
+  base.leased = ledger_.used();
+  return exec::committed_session_room(base, bills, counts);
+}
 
 bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initial_decode,
                                             bool calibrate_after_pack, const flyx_file_reads* pack_reads) {
@@ -3185,11 +3189,14 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // Solve canonical steady-state decode layout directly from the manifest walk (Lane A2) whenever the backend
   // did not lock a fixed open layout (or to seed UnifiedPlanner's steady cache at load).
   // Reset any preliminary skeleton steady budget so decode layout sees live post-phase-2 memory and full cold_layer_caps.
-  steady_decode_budgets_.reset();
-  bump_decode_state_epoch();
   plan::UnifiedPlan load_decode_plan;
   plan::WorkBatch load_dec_work;
-  if (hardware_speeds_.valid()) {
+  const std::unordered_set<uint64_t> pre_solve_decode_off_gpu_keys = decode_off_gpu_keys_;
+  auto solve_load_decode = [&] {
+    decode_off_gpu_keys_ = pre_solve_decode_off_gpu_keys;
+    plan_allocator_.set_other_phase_off_gpu_keys(decode_off_gpu_keys_);
+    steady_decode_budgets_.reset();
+    bump_decode_state_epoch();
     load_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
     const exec::LoopContext lctx = make_unified_loop_context();
     plan::PlanRequest hreq;
@@ -3212,6 +3219,19 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     hreq.estimate_step_work = lctx.estimate_step_work;
     hreq.model_name = model_file().arch();
     load_decode_plan = unified_planner_.solve_decode_layout(hreq, /*post_ctx=*/load_home_ctx);
+    if (load_decode_plan.ok) {
+      if (!load_decode_plan.layers.empty()) decode_layout_published_ = true;
+      load_decode_plan.update_pinned_reads(session_pinned_keys_);
+      for (uint64_t k : load_decode_plan.off_gpu_keys) decode_off_gpu_keys_.insert(k);
+      plan_allocator_.set_other_phase_off_gpu_keys(decode_off_gpu_keys_);
+      plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
+    }
+  };
+  if (!hardware_speeds_.valid()) {
+    steady_decode_budgets_.reset();
+    bump_decode_state_epoch();
+  } else {
+    solve_load_decode();
     if (opt_.verbose && !hardware_speeds_.cold_layer_caps.empty()) {
       int eligible = 0, exact = 0, whole = 0, dense_exec = 0, dense_exact = 0;
       for (int layer = 0; layer < int(hardware_speeds_.cold_layer_caps.size()); ++layer) {
@@ -3226,12 +3246,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                 "dense_mlp(exec=%d exact=%d fits=%zu), %zu CPU candidate objects",
                 int(load_dec_work.allow_host_compute), int(load_dec_work.force_host_compute), exact, whole, eligible,
                 dense_exec, dense_exact, cached_dense_cpu_fits_.size(), load_decode_plan.host_compute_keys.size());
-    }
-    if (load_decode_plan.ok) {
-      if (!load_decode_plan.layers.empty()) decode_layout_published_ = true;
-      load_decode_plan.update_pinned_reads(session_pinned_keys_);
-      for (uint64_t k : load_decode_plan.off_gpu_keys) decode_off_gpu_keys_.insert(k);
-      plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
     }
     if (load_decode_plan.ok && opt_.verbose) {
       int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;
@@ -3260,17 +3274,21 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     if (err) *err = load_decode_plan.error.empty() ? "unified decode layout unavailable" : load_decode_plan.error;
     return false;
   }
-  if (can_seed_rounds) {
-    if (!seed_unified_round_costs(load_decode_plan, manifest, err)) return false;
-    has_full_width_sample_ = true;
-  }
-  plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
-  {
+  auto sync_post_decode_solve = [&]() -> bool {
+    if (can_seed_rounds) {
+      if (!seed_unified_round_costs(load_decode_plan, manifest, err)) return false;
+      has_full_width_sample_ = true;
+    }
+    plan_allocator_.set_other_phase_off_gpu_keys(decode_off_gpu_keys_);
+    plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
+    cached_decode_pool_fragment_room_ = compute_decode_pool_fragment_room();
     const uint64_t frag = decode_pool_fragment_room();
     plan_allocator_.set_decode_pool_fragment_bytes(frag);
     if (opt_.verbose && frag > 0)
       log::info("flyx: decode pool room past its plan for expert swaps: %.1f MiB", double(frag) / double(1ull << 20));
-  }
+    return true;
+  };
+  if (!sync_post_decode_solve()) return false;
   auto make_base_areq = [&](const plan::UnifiedPlan& up, const plan::WorkBatch& wb, bool include_lent,
                             const plan::BudgetForShapeQueryFn& budget_for_shape = {}) {
     exec::AllocateRequest areq;
@@ -3329,19 +3347,53 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     // Stage 1 lands directly in the steady decode layout whose weights were already placed in monotonic
     // shared-pool slots during place_weights (dual-copy prefix [0..D_dual) + single-copy suffix): zero default-prefill
     // relocation churn. The first real request slides the prefill watermark [0..W) on demand.
-    decode_layout_published_ = !load_decode_plan.layers.empty();
-    if ((!placement.dual_copy_keys.empty() || !placement.single_copy_keys.empty()) && load_decode_plan.manifest) {
-      plan::apply_load_ownership(*load_decode_plan.manifest, placement.dual_copy_keys, placement.single_copy_keys,
-                                 &load_decode_plan.walk_plan);
+    auto publish_load_decode = [&] {
+      decode_layout_published_ = !load_decode_plan.layers.empty();
+      if ((!placement.dual_copy_keys.empty() || !placement.single_copy_keys.empty()) && load_decode_plan.manifest) {
+        plan::apply_load_ownership(*load_decode_plan.manifest, placement.dual_copy_keys, placement.single_copy_keys,
+                                   &load_decode_plan.walk_plan);
+      }
+      const exec::PreparedExecution prep = plan_allocator_.prepare(
+          make_base_areq(load_decode_plan, load_dec_work, /*include_lent=*/false));
+      if (!prep.ok) {
+        resource_plan_error_ = std::string("initial unified decode layout failed: ") + prep.error;
+        if (err) *err = resource_plan_error_;
+        return false;
+      }
+      active_resource_phase_ = 1;
+      return true;
+    };
+    if (!publish_load_decode()) return false;
+    // The publish may have enabled scratch every session then holds (the cold experts' gather: hundreds of MiB where
+    // experts are large), which the layout was solved without.  Where the sessions no longer fit beside it, solve and
+    // publish it once more with their new bills instead of refusing the load at its end.  Where they fit, the layout
+    // stays.  The load still allocates a little before that end (a 2 MiB page measured): kLoadTail is kept for it.
+    constexpr uint64_t kLoadTail = 16ull << 20;
+    flyx_memory_info live{};
+    exec::CommittedSessionBills bills;
+    std::string why;
+    const exec::SessionCounts counts = session_counts();
+    if (api_->memory && api_->memory(bm_, &live) == 0 && live.total > 0 && full_session_.layout.max_ctx > 0 &&
+        probe_session_bills(full_session_.layout, &bills, &why)) {
+      live.free -= std::min(live.free, kLoadTail);
+      const exec::CommittedRoom room = committed_room_at(live, bills, counts);
+      if (!room.fits()) {
+        if (opt_.verbose)
+          log::info("flyx: the published decode layout leaves the sessions %.1f MiB short: solving it again",
+                    double(room.shortfall) / double(1ull << 20));
+        invalidate_session_bills();
+        solve_load_decode();
+        if (!load_decode_plan.ok) {
+          resource_plan_error_ = load_decode_plan.error.empty() ? "unified decode layout unavailable"
+                                                                : load_decode_plan.error;
+          if (err) *err = resource_plan_error_;
+          return false;
+        }
+        if (!sync_post_decode_solve()) return false;
+        if (!publish_load_decode()) return false;
+        invalidate_session_bills();
+      }
     }
-    const exec::PreparedExecution prep = plan_allocator_.prepare(
-        make_base_areq(load_decode_plan, load_dec_work, /*include_lent=*/false));
-    if (!prep.ok) {
-      resource_plan_error_ = std::string("initial unified decode layout failed: ") + prep.error;
-      if (err) *err = resource_plan_error_;
-      return false;
-    }
-    active_resource_phase_ = 1;
   }
   // After load-time paged weight migration & gather probing, session scratch/graph reservations can shrink
   // (e.g. paged decode gather 0/24 drops unused multi-row gather buffers), so more VRAM may be available than

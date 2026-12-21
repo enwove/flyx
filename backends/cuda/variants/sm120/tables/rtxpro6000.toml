@@ -10,6 +10,7 @@
 sku = "rtxpro6000"
 devices = ["NVIDIA RTX PRO 6000 Blackwell Server Edition"]
 inherit = "rtx5090"
+moe_q8_l1 = false  # the RTX 5090's, not measured here
 # An NVFP4 stack's round set has its 1..16-row GEMMs' planes 192 KiB into its scratch (lay_out): those GEMMs read the
 # high plane alone, and at 16 rows their speed goes with where in a page it lies.  Against random offsets of a page,
 # weighting the NVFP4 27B's and its NVFP4 DFlash2's eight shapes by the weights they read a round (`cuda_bench planes4

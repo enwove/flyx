@@ -374,6 +374,7 @@ void test_fence_against_hand_and_independent_passes() {
     DecodeTransitionContext home;
     home.decode_resident_in_other_phase = dec;
     home.held_granule_bytes = pricing.walk_options().held_granule_bytes;
+    home.pack_resident_weights_in_pool = pricing.walk_options().pack_resident_weights_in_pool;
     const PassTiming t = price_walk_pass(pm, wp, wr, sp, k == 2 ? &home : nullptr);
     check(t.valid, "the pass prices alone");
     check(near(q.passes[size_t(k)].pass_ms, t.pass_ms), "the quote's pass is that pass alone");
@@ -425,6 +426,7 @@ void test_single_pass_equals_one_walk() {
   DecodeTransitionContext home;
   home.decode_resident_in_other_phase = dec;
   home.held_granule_bytes = opt.held_granule_bytes;
+  home.pack_resident_weights_in_pool = opt.pack_resident_weights_in_pool;
   PassTiming t = price_walk_pass(m, wp, wr, sp, &home);
   t.move_in = count_move_in(m, wp, std::vector<uint8_t>(m.objects.size(), kMoveInNoDeviceCopy), {}, {},
                             move_in_granule_bytes(sp.vmm, opt.held_granule_bytes), opt.pack_resident_weights_in_pool);

@@ -418,6 +418,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       trans.decode_resident_in_other_phase = input.decode_resident_in_other_phase;
       trans.decode_held_peak_bytes = input.decode_held_peak_bytes;
       trans.held_granule_bytes = base_wopt.held_granule_bytes;
+      trans.pack_resident_weights_in_pool = base_wopt.pack_resident_weights_in_pool;
       ev.timing = price_walk_pass(m, cand_wp, ev.wr, input.speeds,
                                   input.decode_resident_in_other_phase.empty() ? nullptr : &trans);
       // Every candidate (each fallback below included) carries its move from the bound layout before anything
@@ -948,8 +949,12 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
     }
   }
   if (packed) {
-    c.map_granules = ceil_granules(c.h2d_pinned_bytes + c.h2d_pageable_bytes, granule_bytes);
-    c.unmap_granules = ceil_granules(c.leave_bytes, granule_bytes);
+    // Shared pre-mapped phase pool: entering weights reuse granules already mapped for leaving weights, and
+    // leaving weights do not unmap pool granules across phases (plan_translate.cpp keeps the pool mapped at
+    // max(cur_mapped_pool, this_phase_need, other_phase_need)). Only net growth maps granules.
+    const uint64_t enter_bytes = c.h2d_pinned_bytes + c.h2d_pageable_bytes;
+    c.map_granules = enter_bytes > c.leave_bytes ? ceil_granules(enter_bytes - c.leave_bytes, granule_bytes) : 0;
+    c.unmap_granules = 0;
   }
   return c;
 }
@@ -1722,9 +1727,20 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
     tr.h2d_pageable_bytes = out.non_overlappable_pageable_bytes;
     tr.kv_reload_bytes = out.kv_reload_bytes;
     if (speeds.vmm.has_value() && speeds.vmm->valid()) {
-      const uint64_t non_overlapped = out.non_overlappable_pinned_bytes + out.non_overlappable_pageable_bytes;
-      tr.vmm_granules =
-          ceil_granules(non_overlapped + out.kv_reload_bytes + walk_result.stream_arena_bytes, speeds.vmm->granule_bytes);
+      if (transition->pack_resident_weights_in_pool) {
+        // Shared pre-mapped phase pool stays mapped across phase=0 <-> phase=1: returning to decode touches VMM
+        // only for fixed-VA persistent KV reloads and any net growth back up to decode_held_peak_bytes.
+        const uint64_t pool_grow =
+            transition->decode_held_peak_bytes > walk_result.held_peak_bytes
+                ? (transition->decode_held_peak_bytes - walk_result.held_peak_bytes)
+                : 0;
+        tr.vmm_granules = ceil_granules(out.kv_reload_bytes + pool_grow, speeds.vmm->granule_bytes);
+      } else {
+        const uint64_t non_overlapped = out.non_overlappable_pinned_bytes + out.non_overlappable_pageable_bytes;
+        tr.vmm_granules =
+            ceil_granules(non_overlapped + out.kv_reload_bytes + walk_result.stream_arena_bytes,
+                          speeds.vmm->granule_bytes);
+      }
     }
     const TransitionTiming tt = hs.price_transition_components(tr);
     out.decode_copy_back_ms = tt.decode_copy_back_ms;
@@ -1958,22 +1974,87 @@ bool allocate_residency(const ResidencySolverInput& in, const std::vector<int>& 
     // avoids one copy per pull, so the tie-break per byte is just the number of pull jobs.
     return meta[a.id].pulls.size() > meta[b.id].pulls.size();
   });
-  // Only an object live at the streamed peak can displace that peak. Charge all other residents
-  // against the measured spare alone. The final walk checks the other steps and actual packing.
-  const int peak_step = streamed_peak_step(base.wr);
+  // Track each step's transient stream-arena demand (streamed + prefetch + workspace) dynamically as weights leave
+  // the stream ring. Promoting a weight reduces the global arena peak only by the drop in max_s(step_live[s]), never
+  // by phantom credit from a single frozen peak step when other steps still hold the peak. When a narrower multi-pass
+  // tail pass is tighter than the base pass (higher held_vram_bytes from merged startup pulls), weights in step 0's
+  // startup pull can also displace up to that extra tail arena.
+  const size_t n_steps = base.wr.steps.size();
+  std::vector<uint64_t> step_live(n_steps, 0);
+  uint64_t cur_peak = 0;
+  size_t peak_count = 0;
+  for (size_t s = 0; s < n_steps; ++s) {
+    step_live[s] = base.wr.steps[s].streamed_bytes + base.wr.steps[s].prefetch_bytes +
+                   base.wr.steps[s].workspace_bytes;
+    if (step_live[s] > cur_peak) {
+      cur_peak = step_live[s];
+      peak_count = 1;
+    } else if (step_live[s] == cur_peak) {
+      ++peak_count;
+    }
+  }
+  const uint64_t max_arena_credit = cap.device_bounded ? std::min(base.wr.stream_arena_bytes, cur_peak) : 0;
+  uint64_t arena_credit_used = 0;
+  uint64_t tail_startup_credit =
+      (cap.device_bounded && cap.held_vram_bytes > base.wr.held_peak_bytes)
+          ? (cap.held_vram_bytes - base.wr.held_peak_bytes)
+          : 0;
   uint64_t spare = cap.device_bounded ? cap.device_spare_bytes - std::min(peak, cap.device_spare_bytes) : room;
-  // A shared weight can leave the arena between visits. Charging that gap
-  // as live would give a promotion credit for bytes it cannot displace.
-  auto live_at_peak = [&](size_t id) {
-    const bool held = id < base.wp.hold_between_uses.size() && base.wp.hold_between_uses[id];
-    return meta.live(int(id), peak_step, base.wp.pull_ahead, held);
+  uint64_t weight_room = cap.device_bounded ? (weight_limit - std::min(peak, weight_limit)) : room;
+  auto for_each_live_step = [&](int id, bool held, auto&& fn) {
+    const auto visits = meta.uses(id);
+    if (visits.empty()) return;
+    const int ahead = base.wp.pull_ahead;
+    const int n = int(n_steps);
+    if (held) {
+      const int lo = std::max(0, visits.front() - ahead);
+      const int hi = std::min(n - 1, visits.back());
+      for (int s = lo; s <= hi; ++s) fn(s);
+    } else {
+      int last = -1;
+      for (int v : visits) {
+        const int lo = std::max(last + 1, std::max(0, v - ahead));
+        const int hi = std::min(n - 1, v);
+        for (int s = lo; s <= hi; ++s) fn(s);
+        last = std::max(last, hi);
+      }
+    }
   };
   auto try_promote = [&](const Item& w, bool required) {
     if (resident[w.id]) return;
     const uint64_t bytes = m.objects[w.id].bytes;
     if (w.spill_only && (!spill || bytes > slack)) return;
-    if (bytes > room) return;
-    if (bytes > spare && !live_at_peak(w.id)) return;
+    if (bytes > weight_room) return;
+    const bool held = w.id < base.wp.hold_between_uses.size() && base.wp.hold_between_uses[w.id];
+    uint64_t peak_drop = 0;
+    uint64_t tail_drop = 0;
+    if (cap.device_bounded && n_steps > 0) {
+      if (cur_peak > 0 && bytes > 0) {
+        size_t hits_peak = 0;
+        for_each_live_step(int(w.id), held, [&](int s) {
+          if (step_live[size_t(s)] == cur_peak) ++hits_peak;
+        });
+        if (hits_peak == peak_count) {
+          uint64_t next_peak = 0;
+          for (size_t s = 0; s < n_steps; ++s) {
+            uint64_t v = step_live[s];
+            if (meta.live(int(w.id), int(s), base.wp.pull_ahead, held)) v -= std::min(v, bytes);
+            if (v > next_peak) next_peak = v;
+          }
+          if (next_peak < cur_peak) {
+            const uint64_t credit_left =
+                arena_credit_used < max_arena_credit ? (max_arena_credit - arena_credit_used) : 0;
+            peak_drop = std::min(cur_peak - next_peak, credit_left);
+          }
+        }
+      }
+      if (tail_startup_credit > 0 && peak_drop < bytes && meta.live(int(w.id), 0, base.wp.pull_ahead, held)) {
+        tail_drop = std::min(bytes - peak_drop, tail_startup_credit);
+      }
+      const uint64_t total_drop = peak_drop + tail_drop;
+      const uint64_t net_vram = bytes > total_drop ? (bytes - total_drop) : 0;
+      if (net_vram > spare) return;
+    }
     if (!required) {
       const double gain = savings(w.id, w.rate, w.delta_move_ms);
       if (gain < -kMsEps) return;
@@ -1983,9 +2064,35 @@ bool allocate_residency(const ResidencySolverInput& in, const std::vector<int>& 
     if (promoted_weights) promoted_weights->push_back(int(w.id));
     relieved_spill |= w.spill_only;
     changed = true;
-    room -= bytes;
+    weight_room -= bytes;
     slack -= std::min(slack, bytes);
-    spare -= std::min(spare, bytes);
+    if (cap.device_bounded) {
+      if (n_steps > 0 && bytes > 0) {
+        bool touched_peak = false;
+        for_each_live_step(int(w.id), held, [&](int s) {
+          if (step_live[size_t(s)] == cur_peak) touched_peak = true;
+          step_live[size_t(s)] -= std::min(step_live[size_t(s)], bytes);
+        });
+        if (touched_peak) {
+          cur_peak = 0;
+          peak_count = 0;
+          for (size_t s = 0; s < n_steps; ++s) {
+            if (step_live[s] > cur_peak) {
+              cur_peak = step_live[s];
+              peak_count = 1;
+            } else if (step_live[s] == cur_peak) {
+              ++peak_count;
+            }
+          }
+        }
+        arena_credit_used += peak_drop;
+        tail_startup_credit -= tail_drop;
+      }
+      const uint64_t total_drop = peak_drop + tail_drop;
+      spare = spare + total_drop - std::min(spare + total_drop, bytes);
+    } else {
+      spare -= std::min(spare, bytes);
+    }
     if (w.releases_host) {
       spill -= std::min(spill, bytes);
       ram -= std::min(ram, bytes);

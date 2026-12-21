@@ -1556,23 +1556,7 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
 // same order, the same tree.  RTX 5070 Ti, IQ4_XS 12288 x 5120: 8 rows 45 us (the rules before: 59-69), 16 rows 54-65
 // (85-95)
 
-// A word's eight 4-bit codes through IQ4's 16 values (tb: four words, value i in byte i): lo = the values of the low
-// nibbles of its bytes 0..3, hi = of the high nibbles.  byte_perm takes a nibble a byte; its bit 3 (which byte_perm
-// reads as "replicate the sign") is overruled by a second byte_perm that takes such a byte from the table's upper
-// half.  The idea is llama.cpp's (get_int_from_table_16; docs/prior-art.md).
-__device__ __forceinline__ void iq4_codes(uint32_t x, const uint32_t* tb, uint32_t* lo, uint32_t* hi) {
-  const uint32_t pick = 0x32103210u | ((x & 0x88888888u) >> 1);  // a result byte from the lower or the upper half
-  uint32_t v[2];
-#pragma unroll
-  for (int i = 0; i < 2; ++i) {
-    const uint32_t sel = x >> (16 * i);
-    const uint32_t l = __byte_perm(tb[0], tb[1], sel), h = __byte_perm(tb[2], tb[3], sel);
-    v[i] = __byte_perm(l, h, pick >> (16 * i));
-  }
-  // v[i]: the values of the nibbles of bytes 2 i, 2 i + 1 in nibble order (lo, hi, lo, hi)
-  *lo = __byte_perm(v[0], v[1], 0x6420);
-  *hi = __byte_perm(v[0], v[1], 0x7531);
-}
+// iq4_codes is defined in gemm_blocks_types.cuh (shared by FIQ4_NL and WarpsType<FIQ4_XS>).
 
 // A type's decoding for k_round_blocks_warps (kTakes false: the kernel does not take it; kernel 5 runs the split
 // kernel instead).  Raw<Q>: what a lane loads of a block for groups G0 .. G0 + Q - 1 of its column (load); codes:

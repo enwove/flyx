@@ -602,6 +602,90 @@ int main(int argc, char** argv) {
     probe.place_weights = orig_place_weights;
   }
 
+  // The first decode publish may enable scratch every session then holds (the cold experts' gather), which its layout
+  // was solved without.  Sessions that no longer fit beside it: the layout is solved and published once more with their
+  // new bills, and only a load that still leaves them short is refused.  Sessions that fit: one publish.
+  {
+    reject_phase = -2;
+    constexpr uint64_t kMiB = 1ull << 20;
+    static int s_decodes = 0;
+    static uint64_t s_scratch = 0;       // a session's, from the first decode publish on
+    static uint64_t s_free_again = 0;    // free memory once a second publish shrank the pool
+    const auto orig_memory = probe.memory;
+    const auto orig_seq_size = probe.seq_size;
+    const auto orig_enter_decode = probe.enter_decode;
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      *out = {};
+      out->total = 4096ull * kMiB;
+      out->free = s_decodes == 0 ? 2048ull * kMiB : s_decodes == 1 ? 1024ull * kMiB : s_free_again;
+      out->granularity = 2ull * kMiB;
+      return 0;
+    };
+    probe.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+      const int rc = host->seq_size(m, layout, out);
+      if (rc != 0) return rc;
+      out->device = out->unpaged_device = (s_decodes ? s_scratch : 0) + 64ull * kMiB;
+      return 0;
+    };
+    probe.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+      const int rc = host->enter_decode(m, plan);
+      if (rc == 0) ++s_decodes;
+      return rc;
+    };
+    EngineOptions opts = o;
+    opts.vram_reserve = 512ull * kMiB;
+    struct Case {
+      const char* what;
+      uint64_t scratch, free_again;
+      bool loads;
+      int decodes;
+    };
+    for (const Case& c : {Case{"scratch that fits", 128ull * kMiB, 0, true, 1},
+                          Case{"scratch past the room, given by a smaller pool", 768ull * kMiB, 1792ull * kMiB, true, 2},
+                          Case{"scratch past the room, not given", 768ull * kMiB, 1024ull * kMiB, false, 2}}) {
+      s_decodes = 0;
+      s_scratch = c.scratch;
+      s_free_again = c.free_again;
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      const bool ok = e->load(argv[1], opts, &err);
+      check(ok == c.loads && s_decodes == c.decodes,
+            std::string(c.what) + ": loads " + std::to_string(ok) + " after " + std::to_string(s_decodes) +
+                " decode publishes " + err);
+      if (!c.loads)
+        check(err.find("too little GPU memory") != std::string::npos, "the refusal names the sessions' room: " + err);
+      if (ok) {
+        check(e->budget().session_bytes >= c.scratch, "the budget holds the sessions with their scratch");
+        check(e->plan_allocator().decode_pool_fragment_bytes() == e->decode_pool_fragment_room(),
+              std::string(c.what) + ": PlanAllocator fragment room stays synced after publish");
+        check(!e->round_ms().empty() && e->round_ms()[0] > 0.0,
+              std::string(c.what) + ": round cost priors populated after publish");
+        // Verify PlanAllocator::other_phase_off_gpu_keys() carries no stale entries from pass 1: every resident
+        // object in the final published decode layout must not be marked off-GPU for decode.
+        const auto& off = e->plan_allocator().other_phase_off_gpu_keys();
+        const auto& res = e->plan_allocator().last_decode_resident_keys();
+        bool overlap = false;
+        for (uint64_t k : res)
+          if (off.count(k) != 0) overlap = true;
+        check(!overlap, std::string(c.what) + ": final resident keys are disjoint from other_phase_off_gpu_keys");
+      }
+    }
+    // Also verify PlanAllocator::set_other_phase_off_gpu_keys clears stale pass-1 entries on replacement.
+    {
+      exec::PlanAllocator pa;
+      pa.seed_session_keys({101}, {201, 202});
+      const uint64_t v1 = pa.inputs_version();
+      pa.set_other_phase_off_gpu_keys({202, 203});
+      check(pa.other_phase_off_gpu_keys().size() == 2 && pa.other_phase_off_gpu_keys().count(201) == 0 &&
+                pa.other_phase_off_gpu_keys().count(202) == 1 && pa.other_phase_off_gpu_keys().count(203) == 1 &&
+                pa.inputs_version() > v1,
+            "PlanAllocator::set_other_phase_off_gpu_keys drops stale pass-1 keys and bumps inputs_version");
+    }
+    probe.memory = orig_memory;
+    probe.seq_size = orig_seq_size;
+    probe.enter_decode = orig_enter_decode;
+  }
+
   // Drafter "none" string-comparison fix (not pointer equality) and cached WorkBatch flags:
   // Even when model_->drafters() > 0 and drafter round plans exist, drafter() == "none" / opt.drafter == "none"
   // must yield speculation == false and round_width == 0.

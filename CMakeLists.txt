@@ -257,7 +257,7 @@ add_library(flyx_models OBJECT models/model.cpp
             models/drafters/eagle4.cpp
             models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/manifest.cpp models/inkling2/model_tree.cpp
             models/qwen4exp/qwen4exp.cpp models/qwen4exp/model_tree.cpp
-            models/gpt_oss/gpt_oss.cpp
+            models/gpt_oss/gpt_oss.cpp models/nemotron_h/nemotron_h.cpp
             models/gemma4/gemma4.cpp models/gemma4/assistant.cpp
             models/muse_glimmer/muse_glimmer.cpp
             models/vision/preprocess.cpp models/vision/qwen3vl.cpp

@@ -175,10 +175,17 @@ struct GdnBlock {
   Norm norm, gated;
   Lin w_in, w_out;
   float *conv_w = nullptr, *A_log = nullptr, *dt_bias = nullptr;
+  float *conv_b = nullptr, *D = nullptr;  // Mamba-2's (gd.ssm): the conv's bias (null: none), the skip weights
   int state = -1;              // StateTable::gdn
   Adapters lora;               // its own adapters on qkv, z, b, a and out (ABI 50)
   int v_width() const { return gd.nv * gd.dv; }
-  int n_in() const { return gd.C() + v_width() + 2 * gd.nv; }
+  int n_in() const { return gd.C() + v_width() + (gd.ssm ? 1 : 2) * gd.nv; }  // qkv | z | b | a (Mamba-2: no a)
+  GdnBufs round_bufs(const GdnBufs& replay) const {  // a sequence's replay buffers with the block's own weights
+    GdnBufs b = replay;
+    b.conv_b = conv_b;
+    b.D = D;
+    return b;
+  }
 };
 
 // norm -> gate | up -> act(gate) * up -> down (-> post_norm), added to the residual (then times out_scale); a body
@@ -517,12 +524,14 @@ inline bool paged_separate_table_type(const ExpertMat& w) {
   return w.packed() && w.blk.q8 && !w.blk.mxfp8 && !w.blk.mxfp8_q8 && !w.blk.bf16 &&
          w.blk.dtype != FLYX_DT_GGML_MXFP4;
 }
+// gateless(): experts of up and down alone (FLYX_MOE_RELU2), gate_up their up [E][I] and shared_gu the shared one's.
 struct MoeBlock {
+  bool gateless() const { return act.kind == FLYX_MOE_RELU2; }
   bool body_only = false, separate_gate_up = false;
   int shared_inter = 0;
   ExpertMat up;
   Lin shared_gu, shared_down;
-  float* shared_router = nullptr;
+  float* shared_router = nullptr;  // null: the shared expert added as it is
   // Between migration and the first binding, the matrices have metadata but no group addresses.
   std::shared_ptr<const PagedExpertLayer> described_experts;
   uint32_t* route_histogram = nullptr;

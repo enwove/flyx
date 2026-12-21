@@ -3349,12 +3349,22 @@ void test_r4_move_in_flips_solver_optimum() {
     MoveInCost outside;
     outside.leave_bytes = 4 * MiB;
     outside.d2h_bytes = 4 * MiB;
+    outside.unmap_granules = 2;
     outside.left_objects = 1;
     outside.estimated = true;
+    // Shared pre-mapped phase pool (`packed=true`): leaving weights keep their pool granules mapped for entering
+    // weights to reuse, so unmap_granules is 0 and map_granules charges only net pool growth (enter > leave).
     const MoveInCost with_outside =
         count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, outside, 2 * MiB, /*packed=*/true);
     CHECK(with_outside.left_objects == 2 && with_outside.leave_bytes == 12 * MiB && with_outside.d2h_bytes == 4 * MiB);
-    CHECK(with_outside.map_granules == 4 && with_outside.unmap_granules == 6);  // packed: one rounding per side
+    CHECK(with_outside.map_granules == 0 && with_outside.unmap_granules == 0);  // enter 8 MiB <= leave 12 MiB
+    const MoveInCost with_outside_grow =
+        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy}, {}, outside, 2 * MiB, /*packed=*/true);
+    CHECK(with_outside_grow.map_granules == 2 && with_outside_grow.unmap_granules == 0);  // net growth 8 - 4 = 4 MiB
+    // Unpacked per-object VMM (`packed=false`): each entering and leaving object rounds up on its own.
+    const MoveInCost with_outside_unpacked =
+        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, outside, 2 * MiB, /*packed=*/false);
+    CHECK(with_outside_unpacked.map_granules == 4 && with_outside_unpacked.unmap_granules == 6);
     // Session-permanent objects never move.
     const MoveInCost pinned_a = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {1, 0}, {}, 2 * MiB, false);
     CHECK(pinned_a.entered_objects == 0 && pinned_a.left_objects == 1);
@@ -3504,7 +3514,10 @@ void test_pageable_cliff_prefers_narrower_shape() {
   }
   req.state.min_shape_rows = 256;
   req.state.max_prefill_rows = 4096;
-  req.state.budgets.device_bytes = 3000 * MiB;
+  // Total weights (2208 MiB) + KV (64 MiB) = 2272 MiB; at 2400 MiB, wider kernels (ws 272..1040 MiB) genuinely
+  // outgrow device memory and spill pageable experts through a stage ring, while narrow kernels (ws 80 MiB) fit all
+  // weights on device (2352 MiB) without spilling.
+  req.state.budgets.device_bytes = 2400 * MiB;
   req.state.budgets.pinned_bytes = 1800 * MiB;
   req.state.budgets.ram_bytes = 8192 * MiB;
   req.state.decode_budgets = req.state.budgets;
@@ -3543,7 +3556,7 @@ void test_pageable_cliff_prefers_narrower_shape() {
   }
 
   // The first shape the automatic search quoted spills to pageable RAM; the search then quoted one narrower kernel
-  // width, which streams within pinned RAM and costs less, and kept it.
+  // width, which spills less and costs less, and the chosen plan eliminates pageable spill altogether.
   CHECK(trace.size() >= 2);
   if (trace.size() >= 2) {
     const ShapeCandidateSummary& first = trace[0];

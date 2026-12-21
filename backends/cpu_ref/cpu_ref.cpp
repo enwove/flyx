@@ -518,20 +518,70 @@ void ple_layer(RefSeq* s, const flyx_ple_block& b, bool verify) {
   if (!verify) slot.sc[b.state] = std::move(win);
 }
 
+// A gated delta net's rows kept for a fold (fold_into), zeroed.
+void keep_gdn_rows(Slot& sl, int L, int rows, int nv, int dk, int dv, int cdim) {
+  sl.k[L].assign(size_t(rows) * nv * dk, 0);
+  sl.v[L].assign(size_t(rows) * nv * dv, 0);
+  sl.beta[L].assign(size_t(rows) * nv, 0);
+  sl.g[L].assign(size_t(rows) * nv, 0);
+  sl.mixed[L].assign(size_t(rows) * cdim, 0);
+}
+
+// Mamba-2's mixer (FLYX_GDN_RULE_SSM) on a gated delta net's state: the rows a round keeps are its k (the head's
+// group's B), v (x), beta (dt) and g.
+void ssm_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
+  const auto* M = s->m;
+  const int L = B.state, H = B.hidden, nk = B.nk, nv = B.nv, dk = B.dk, dv = B.dv, ck = B.conv;
+  const int kd = nk * dk, vd = nv * dv, cdim = 2 * kd + vd, rep = nv / nk;
+  Slot& sl = s->slot[cur_slot(s)];
+  Vec S = sl.S[L], win = sl.conv[L];  // copies; written back only for prefill
+  if (verify) keep_gdn_rows(sl, L, s->rows, nv, dk, dv, cdim);
+  const double* cb = B.conv_b >= 0 ? M->vec(B.conv_b).data() : nullptr;
+  const Vec &cw = M->vec(B.conv_w), &alog = M->vec(B.A_log), &dtb = M->vec(B.dt_bias), &D = M->vec(B.D);
+  Vec h(H), mixed(cdim), conv(cdim), z(vd), b(nv), o(vd), y(H), t(vd);
+  for (int r = 0; r < s->rows; ++r) {
+    double* xr = &s->x[size_t(r) * H];
+    norm(M, B.norm, xr, H, h.data());
+    lin(M, B.qkv, h.data(), 1, H, cdim, mixed.data(), s->rows);
+    lin(M, B.z, h.data(), 1, H, vd, z.data(), s->rows);
+    lin(M, B.b, h.data(), 1, H, nv, b.data(), s->rows);
+    conv_row(win.data(), mixed.data(), cw.data(), cdim, ck, conv.data(), cb);
+    conv_push(win.data(), mixed.data(), cdim, ck);
+    for (int vh = 0; vh < nv; ++vh) {
+      const double* v = &conv[size_t(vh) * dv];
+      const double* k = &conv[vd + size_t(vh / rep) * dk];
+      const double* q = &conv[vd + kd + size_t(vh / rep) * dk];
+      const double dt = softplus(b[vh] + dtb[vh]);
+      const double g = (B.decay == FLYX_GDN_DECAY_NEG_EXP ? alog[vh] : -std::exp(alog[vh])) * dt;
+      ssm_row(&S[size_t(vh) * dv * dk], q, k, v, dt, g, D[vh], dk, dv, &o[size_t(vh) * dv]);
+      if (verify) {
+        const size_t at = size_t(r) * nv + vh;
+        std::copy(k, k + dk, &sl.k[L][at * dk]);
+        std::copy(v, v + dv, &sl.v[L][at * dv]);
+        sl.beta[L][at] = dt;
+        sl.g[L][at] = g;
+      }
+    }
+    ssm_gated_norm(o.data(), z.data(), M->vec(B.out_norm.w).data(), vd, nk, B.out_norm.eps, t.data());
+    if (verify) std::copy(mixed.begin(), mixed.end(), &sl.mixed[L][size_t(r) * cdim]);
+    lin(M, B.out, t.data(), 1, vd, H, y.data(), s->rows);
+    for (int c = 0; c < H; ++c) xr[c] = residual_add(M, s->rows, xr[c], y[c]);
+  }
+  if (!verify) {
+    sl.S[L] = std::move(S);
+    sl.conv[L] = std::move(win);
+  }
+}
+
 void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify) {
+  if (B.rule == FLYX_GDN_RULE_SSM) return ssm_mixer(s, B, verify);
   const auto* M = s->m;
   const int L = B.state;
   const int H = B.hidden, nk = B.nk, nv = B.nv, dk = B.dk, dv = B.dv, ck = B.conv;
   const int kd = nk * dk, cdim = 2 * kd + nv * dv, rep = nv / nk;
   Slot& sl = s->slot[cur_slot(s)];
   Vec S = sl.S[L], win = sl.conv[L];  // copies; written back only for prefill
-  if (verify) {
-    sl.k[L].assign(size_t(s->rows) * nv * dk, 0);
-    sl.v[L].assign(size_t(s->rows) * nv * dv, 0);
-    sl.beta[L].assign(size_t(s->rows) * nv, 0);
-    sl.g[L].assign(size_t(s->rows) * nv, 0);
-    sl.mixed[L].assign(size_t(s->rows) * cdim, 0);
-  }
+  if (verify) keep_gdn_rows(sl, L, s->rows, nv, dk, dv, cdim);
   const Vec& cw = M->vec(B.conv_w);
   const Vec& alog = M->vec(B.A_log);
   const Vec& dtb = M->vec(B.dt_bias);
@@ -981,10 +1031,15 @@ void rel_attn_mixer(RefSeq* s, const flyx_rel_attn_block& B, bool verify) {
 void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const double* hr, double* dst,
              int gemm_rows) {
   const int H = B.hidden, I = B.inter, E = B.n_experts, K = B.top_k;
+  const bool gateless = B.act == FLYX_MOE_RELU2;
   if ((B.gate_up >= 0) == (B.gate >= 0) || (B.gate >= 0) != (B.up >= 0))
     throw std::runtime_error("an MoE block names its gate and up fused or apart, one way");
+  if (gateless && (B.gate_up < 0 || B.gate_b >= 0 || B.up_b >= 0 || B.down_b >= 0 || B.lora[0].rank > 0 ||
+                   B.lora[1].rank > 0 || B.lora[2].rank > 0 || (B.has_shared && B.shared_gate >= 0)))
+    throw std::runtime_error("an MoE block of gateless experts with a gate, biases or adapters");
   if (B.act == FLYX_MOE_SITU ? !(B.situ_beta > 0.f)
-                              : B.act != FLYX_MOE_SWIGLU && B.act != FLYX_MOE_SWIGLU_OAI && B.act != FLYX_MOE_GELU_TANH)
+                              : B.act != FLYX_MOE_SWIGLU && B.act != FLYX_MOE_SWIGLU_OAI &&
+                                    B.act != FLYX_MOE_GELU_TANH && !gateless)
     throw std::runtime_error("an MoE block's activation out of range");
   Vec r_logits(static_cast<size_t>(E));
   if (B.has_router_norm) {  // the router's own input: router_norm(x) * router_in * router_mul (Gemma 4's)
@@ -1021,7 +1076,9 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
   if (lu.rank > 0) linear(hr, 1, H, M->w(lu.a), lu.rank, u_up.data());
   for (int k = 0; k < K; ++k) {
     const int e = eidx[size_t(k)];
-    if (B.gate_up >= 0) {
+    if (gateless) {
+      lin_expert(M, B.gate_up, e, hr, H, I, gu.data() + I, gemm_rows);
+    } else if (B.gate_up >= 0) {
       lin_expert(M, B.gate_up, e, hr, H, 2 * I, gu.data(), gemm_rows);
     } else {
       lin_expert(M, B.gate, e, hr, H, I, gu.data(), gemm_rows);
@@ -1037,6 +1094,7 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
       act[size_t(i)] = B.act == FLYX_MOE_SITU         ? situ(g, u, B.situ_beta, B.situ_linear_beta)
                        : B.act == FLYX_MOE_SWIGLU_OAI ? swiglu_oai(g, u, B.act_alpha, B.act_limit)
                        : B.act == FLYX_MOE_GELU_TANH  ? flyx::ops::gelu_tanh(g) * u
+                       : gateless                     ? flyx::ops::relu2(u)
                                                       : silu(g) * u;
     }
     lin_expert(M, B.down, e, act.data(), I, H, down_out.data(), gemm_rows);
@@ -1049,12 +1107,15 @@ void moe_row(const RefModel* M, const flyx_moe_block& B, const double* xr, const
   if (ld.rank > 0) moe_lora_down_out(v_down.data(), ld.rank, ld.scale, f64(ld.b), H, dst);
   if (B.has_shared) {
     Vec gate(static_cast<size_t>(B.shared_inter)), up(static_cast<size_t>(B.shared_inter));
-    lin(M, B.shared_gate, hr, 1, H, B.shared_inter, gate.data(), gemm_rows);
+    if (!gateless) lin(M, B.shared_gate, hr, 1, H, B.shared_inter, gate.data(), gemm_rows);
     lin(M, B.shared_up, hr, 1, H, B.shared_inter, up.data(), gemm_rows);
-    for (int i = 0; i < B.shared_inter; ++i) gate[i] = silu(gate[i]) * up[i];
+    for (int i = 0; i < B.shared_inter; ++i) gate[i] = gateless ? flyx::ops::relu2(up[i]) : silu(gate[i]) * up[i];
     lin(M, B.shared_down, gate.data(), 1, B.shared_inter, H, down_out.data(), gemm_rows);
-    const auto& router = M->vec(B.shared_router);
-    const double weight = sigmoid(std::inner_product(router.begin(), router.end(), hr, 0.0));
+    double weight = 1.0;
+    if (B.shared_router >= 0) {
+      const auto& router = M->vec(B.shared_router);
+      weight = sigmoid(std::inner_product(router.begin(), router.end(), hr, 0.0));
+    }
     for (int c = 0; c < H; ++c) dst[c] += weight * down_out[c];
   }
 }
@@ -2081,10 +2142,13 @@ void fold_into(RefSeq* s, int from, int to, int rows) {
       const int nv = st.nv, dk = st.dk, dv = st.dv, cdim = cdim_of(st);
       Vec S = a.S[L], win = a.conv[L];
       for (int r = 0; r < rows; ++r) {
-        for (int vh = 0; vh < nv; ++vh)
-          gdn_row(&S[size_t(vh) * dv * dk], &a.k[L][(size_t(r) * nv + vh) * dk] /*q unused*/,
-                  &a.k[L][(size_t(r) * nv + vh) * dk], &a.v[L][(size_t(r) * nv + vh) * dv],
-                  a.beta[L][size_t(r) * nv + vh], a.g[L][size_t(r) * nv + vh], dk, dv, nullptr);
+        for (int vh = 0; vh < nv; ++vh) {
+          const size_t at = size_t(r) * nv + vh;
+          double* Sh = &S[size_t(vh) * dv * dk];
+          const double *k = &a.k[L][at * dk], *v = &a.v[L][at * dv];  // q, unread without an output: k
+          if (st.gdn_rule == FLYX_GDN_RULE_SSM) ssm_row(Sh, k, k, v, a.beta[L][at], a.g[L][at], 0.0, dk, dv, nullptr);
+          else gdn_row(Sh, k, k, v, a.beta[L][at], a.g[L][at], dk, dv, nullptr);
+        }
         conv_push(win.data(), &a.mixed[L][size_t(r) * cdim], cdim, st.conv);
       }
       b.S[L] = std::move(S);
@@ -2638,6 +2702,19 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         m->dflash_tap_off = m->total_taps;
         m->total_taps += k == FLYX_BLOCK_DSPINE ? b.dspine.n_taps : k == FLYX_BLOCK_EAGLE4 ? b.eagle4.n_taps
                                                                                             : b.dflash2.n_taps;
+      }
+      if (k == FLYX_BLOCK_GDN) {
+        const flyx_gdn_block& G = b.gdn;
+        if (G.rule != FLYX_GDN_RULE_DELTA && G.rule != FLYX_GDN_RULE_SSM)
+          throw std::runtime_error("a GDN block's rule out of range");
+        if (G.state < 0 || G.state >= desc->n_states || desc->states[G.state].kind != FLYX_STATE_GDN ||
+            desc->states[G.state].gdn_rule != G.rule)
+          throw std::runtime_error("a GDN block and its state of another rule");
+        if (G.rule == FLYX_GDN_RULE_SSM &&
+            (G.qkv < 0 || G.z < 0 || G.b < 0 || G.a >= 0 || G.D < 0 || G.out_norm.w < 0 || G.out_norm.offset != 0.0 ||
+             G.head_order != FLYX_GDN_HEADS_GROUPED || G.out_gate_act || G.body_only ||
+             any_adapter(G.lora, FLYX_GDN_LINS)))
+          throw std::runtime_error("a Mamba-2 block with a gated delta net's parts, or without its own");
       }
       if (k == FLYX_BLOCK_DSPARK) {
         m->dspark = i;

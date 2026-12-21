@@ -36,7 +36,7 @@ A table's optional [[flash_gqa]] entries select heads per block
 for FP8 attention by the exact head shape, row count and staged key-window length.
 [[attention_rows]] entries select launch bounds by row range for FP8 attention
 with one warp per row and no split-window state. Only the named SKU uses them.
-[[rel_flash_heads]], [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]] name,
+[[rel_flash_heads]], [[route_pass]], [[prefill_tc]], [[q8_0_tiles]] and [[q5_0_pass]] name,
 for one shape and a band of a prompt pass's rows, which of two kernels or shapes
 with the same bits the named SKU takes: relative attention one head a block
 instead of the grouped three-head kernel (for one cache dtype kv = "fp8" or
@@ -44,7 +44,8 @@ instead of the grouped three-head kernel (for one cache dtype kv = "fp8" or
 of the router's one-launch pass (for one weight dtype, weights = "bf16" or
 "float32": the kernels' stagings differ); a bf16 GEMM's tensor-core configuration
 (kTcConfigs); a wide Q8_0 projection on gemm_q8_0_pass's tiles instead of the
-TMA kernel.  Only the named SKU uses them, and only for a shape it names whole:
+TMA kernel; a Q5_0 one on them instead of the blocks_q8 rules'.  Only the named
+SKU uses them, and only for a shape it names whole:
 a dtype, d_rel or window it does not name keeps the kernel's own choice.
 [[rel_flash_block]] names for a head shape (nh, nkv, hd) over one cache dtype
 (kv) the block relative attention's prompt passes take there, whatever their
@@ -77,7 +78,9 @@ the family ``bf16``, may say ``skinny_l1 = true`` or ``false`` itself, which
 then holds on every GPU that takes the rule.  ``moe_bf16_k64 = true``, bf16
 experts' prefill passes (moe_bf16_pass) on 64 x 128 tiles in k-tiles of 64 (in
 4 stages of 32 where K % 64 != 0) rather than in 2 stages of 32, where
-KernelOptions::moe_tc does not name a configuration.  None changes the bits: a
+KernelOptions::moe_tc does not name a configuration.  ``moe_q8_l1 = true``, Q8_0
+and Q5_0 experts' prefill passes (moe_q8_fast) with shared memory for one block
+an SM, the rest of it L1 (the driver's carveout holds two).  None changes the bits: a
 kernel reads what the one before wrote only after waiting for it, the carveout
 changes no instruction, and every experts' configuration makes the same sums.
 And where the 1..16-row GEMMs' input planes start in a session's round set when
@@ -306,8 +309,9 @@ MT_PARTS = {"bf16_rows": 3}
 MT_ROWS = (17, 64)
 # How kernels launch on a table's GPU: true or false, a table's own, else the nearest inherited table's that says, else
 # off.  pdl and skinny_l1, the KernelOptions of these names (skinny_l1 where the bf16 rule that serves a GEMM does not
-# say: skinny_l1_of); moe_bf16_k64, a bf16 experts' pass's configuration where KernelOptions::moe_tc does not say.
-LAUNCH_FLAGS = ("pdl", "skinny_l1", "moe_bf16_k64")
+# say: skinny_l1_of); moe_bf16_k64, a bf16 experts' pass's configuration where KernelOptions::moe_tc does not say;
+# moe_q8_l1, the carveout of moe_q8_fast's kernel.
+LAUNCH_FLAGS = ("pdl", "skinny_l1", "moe_bf16_k64", "moe_q8_l1")
 WIDE_PREFILL_KEYS = ("expert_rows", "rows", "free_gb")
 MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefillRows)
 BF16_PASS_KEYS = ("rows", "expert_rows_max", "tasks")
@@ -1000,6 +1004,8 @@ PREFILL_SHAPE_SECTIONS = {
     "route_pass": (("experts", "k", "weights"), ("rows_a_block",), 257),  # fewer rows: linear_f32_pass and moe_route
     "prefill_tc": (("n", "k"), ("cfg",), MIN_PASS_ROWS),
     "q8_0_tiles": (("n", "k"), (), MIN_PASS_ROWS),
+    "q5_0_pass": (("n", "k"), (), MIN_PASS_ROWS),
+    "iq4_nl_pass": (("n", "k"), (), MIN_PASS_ROWS),
 }
 TC_CONFIGS = 8  # gemm_prefill.cu kTcTiles
 # the keys naming a dtype: their values, in the order of the 0 / 1 the tables emit (prefill_shapes.h's bool)
@@ -1048,6 +1054,8 @@ def prefill_shape_rules(path, table, sid, section):
             raise SystemExit(f"{path}: prefill_tc takes n, k % 32 == 0 and cfg below {TC_CONFIGS}")
         if section == "q8_0_tiles" and (rule["n"] < 1024 or rule["k"] < 64 or rule["k"] % 64):
             raise SystemExit(f"{path}: q8_0_tiles takes n >= 1024 and k % 64 == 0 (gemm_q8_0_pass_takes)")
+        if section in ("q5_0_pass", "iq4_nl_pass") and (rule["n"] < 1024 or rule["k"] < 128 or rule["k"] % 128):
+            raise SystemExit(f"{path}: {section} takes n >= 1024 and k % 128 == 0 (gemm_q8_0_pass_takes)")
         lo, hi = rows
         head = (sid, *shape)
         if not banded:
@@ -1314,7 +1322,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("// How kernels launch on this GPU unless the options say otherwise: pdl, as programmatic dependents;")
     out.append("// skinny_l1, the 1..16-row bf16 GEMM with the least shared memory carveout that keeps its occupancy")
     out.append("// where the rule that serves it does not say (Rule::l1, Bf16Rule::l1); moe_bf16_k64, a bf16 experts'")
-    out.append("// prefill pass in k-tiles of 64 (moe_bf16_pass);")
+    out.append("// prefill pass in k-tiles of 64 (moe_bf16_pass); moe_q8_l1, moe_q8_fast's kernel one block an SM, the")
+    out.append("// rest of the SM's shared memory L1;")
     out.append("// nvfp4_planes_kib: an NVFP4 stack's round set has its planes that far into its scratch (lay_out)")
     out.append("struct Sku { const char* name; const char* const* devices; int n_devices; int parent; unsigned families; "
                + " ".join(f"bool {f};" for f in LAUNCH_FLAGS) + " int nvfp4_planes_kib; };")
@@ -1420,7 +1429,9 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
             ("rel_flash_block", "RelFlashBlock", "sku, nh, nkv, hd, fp8, attn_gqa_block"),
             ("route_pass", "RoutePass", "sku, experts, k, bf16, lo, hi, rows_a_block"),
             ("prefill_tc", "PrefillTc", "sku, n, k, lo, hi, cfg"),
-            ("q8_0_tiles", "Q8_0Tiles", "sku, n, k, lo, hi")):
+            ("q8_0_tiles", "Q8_0Tiles", "sku, n, k, lo, hi"),
+            ("q5_0_pass", "Q5_0Pass", "sku, n, k, lo, hi"),
+            ("iq4_nl_pass", "Iq4NlPass", "sku, n, k, lo, hi")):
         emit_table(f"{name}Rule", f"int {members}", f"k{name}", (prefill_shapes or {}).get(section, []),
                    empty=", ".join(["-1"] + ["0"] * members.count(",")), count=f"k{name}Count")
     emit_table("StrataPlacement", "int sku, copies, host, bits, nkv, hd, min_capacity, edge_host", "kStrataPlacement",

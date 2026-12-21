@@ -440,6 +440,20 @@ int main(int argc, char** argv) {
           "inkling2 pretokenizer: CJK (Lo) followed by uppercase backtracks U*L+ before Lu");
   }
 
+  // Tekken's split (Nemotron-H's): GPT-4o's without the contractions, each number a piece of its own.
+  {
+    auto split = [](std::string_view s) { return Tokenizer::pretokenize(s, Pretokenizer::kTekken); };
+    check(split("HelloWorld's 12345") ==
+              std::vector<std::string>({"Hello", "World", "'s", " ", "1", "2", "3", "4", "5"}),
+          "tekken pretokenizer: camelCase, an apostrophe with the letters after it, single digits");
+    check(split("I'M don't\n/foo") == std::vector<std::string>({"I", "'M", " don", "'t", "\n", "/foo"}),
+          "tekken pretokenizer: no contraction joins its word, in either case");
+    check(split("你好World ٣x") == std::vector<std::string>({"你好World", " ", "٣", "x"}),
+          "tekken pretokenizer: CJK + TitleCase one piece, a number of another script alone");
+    check(split("a!!!\n/  b") == std::vector<std::string>({"a", "!!!\n/", " ", " b"}),
+          "tekken pretokenizer: punctuation takes the newline and slash after it");
+  }
+
   // Gemma 4's split (its spaces written U+2581 already): runs of newlines cut from the rest, nothing else; a carriage
   // return stays with its text.
   {

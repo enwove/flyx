@@ -401,7 +401,7 @@ class MoveInSource {
       }
       ++named.left_objects;
     }
-    auto rest = [](uint64_t all, uint64_t part) { return all > part ? all - part : 0ull; };
+    auto rest = [](uint64_t all, uint64_t part) -> uint64_t { return all > part ? all - part : uint64_t{0}; };
     c.leave_bytes = rest(all_.leave_bytes, named.leave_bytes);
     c.unmap_granules = rest(all_.unmap_granules, named.unmap_granules);
     c.d2h_bytes = rest(all_.d2h_bytes, named.d2h_bytes);
@@ -1409,7 +1409,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       if (base_wr.valid && base_dev <= home_b.device_bytes) {
         const uint64_t gran =
             wopt.vmm.has_value() ? wopt.vmm->granule_bytes : std::max<uint64_t>(wopt.held_granule_bytes, 1);
-        auto ceil_g = [&](uint64_t b) { return b > 0 ? ((b + gran - 1) / gran) * gran : 0ull; };
+        auto ceil_g = [&](uint64_t b) -> uint64_t { return b > 0 ? ((b + gran - 1) / gran) * gran : uint64_t{0}; };
         uint64_t cur_pool = 0;
         for (const ResourceObject& o : m.objects) {
           if (wp.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && is_weight_kind(o.kind)) {
@@ -3229,6 +3229,121 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     return out;
   }
 
+  // Shared decode pool layout (pool_layout.h) for stay-home fit checks and symmetric round-trip repack pricing
+  // between the residency solver winner and stay_home.  Both candidates run through build_prefill_resident_slots
+  // (the exact layout PlanAllocator::prepare executes at publish time) so a plan whose arena forces a full-pool
+  // repack pays its real H2D/D2D relocation cost in the comparison.
+  const auto& home_wp_shared = decode_plan.walk_plan;
+  const auto* home_m_shared = decode_plan.manifest.get();
+  PoolLayout home_pool_shared;
+  std::vector<uint64_t> home_slot_offset;
+  std::vector<uint8_t> home_src_codes;
+  if (home_m_shared && home_wp_shared.keep.size() == home_m_shared->objects.size()) {
+    PoolLayoutRequest lreq;
+    for (const ResourceObject& ho : home_m_shared->objects) {
+      if (home_wp_shared.keep[size_t(ho.id)] != Keep::resident || ho.bytes == 0 || !is_weight_kind(ho.kind)) continue;
+      if (req.state.session_resident_keys.count(object_key_of(ho)) != 0) continue;
+      lreq.objects.push_back(ho.id);
+    }
+    home_pool_shared = build_pool_layout(*home_m_shared, lreq);
+    home_slot_offset.assign(home_m_shared->objects.size(), UINT64_MAX);
+    for (const PoolSlotLayout& s : home_pool_shared.slots) {
+      if (s.object_id >= 0 && size_t(s.object_id) < home_slot_offset.size())
+        home_slot_offset[size_t(s.object_id)] = s.offset;
+    }
+    home_src_codes = move_src.codes(*home_m_shared);
+  }
+  const auto pool_repack_round_trip_ms = [&](const ResourceManifest& cm, const WalkPlan& cwp, const WalkResult& cwr,
+                                             const PrefillBudgets& cb) -> double {
+    if (req.state.weights_on_disk || !home_m_shared || !home_pool_shared.valid || home_pool_shared.slots.empty() ||
+        !cwr.valid || cwr.stream_arena_bytes == 0)
+      return 0.0;
+    std::unordered_map<uint64_t, size_t> cand_by_key;
+    cand_by_key.reserve(cm.objects.size());
+    for (const ResourceObject& o : cm.objects)
+      if (is_weight_kind(o.kind)) cand_by_key.emplace(object_key_of(o), size_t(o.id));
+    std::vector<uint8_t> kept(home_m_shared->objects.size(), 0);
+    PoolLayoutRequest pf_req;
+    pf_req.objects.reserve(home_pool_shared.slots.size());
+    uint64_t kept_aligned = 0;
+    const uint64_t align = kPoolSlotAlignment;
+    auto align_up = [align](uint64_t v) { return (v + align - 1) & ~(align - 1); };
+    for (const PoolSlotLayout& s : home_pool_shared.slots) {
+      if (s.object_id < 0 || size_t(s.object_id) >= home_m_shared->objects.size()) continue;
+      const auto it = cand_by_key.find(object_key_of(home_m_shared->objects[size_t(s.object_id)]));
+      if (it != cand_by_key.end() && it->second < cwp.keep.size() && cwp.keep[it->second] == Keep::resident) {
+        kept[size_t(s.object_id)] = 1;
+        pf_req.objects.push_back(s.object_id);
+        kept_aligned += align_up(s.bytes);
+      }
+    }
+    if (pf_req.objects.empty()) return 0.0;
+    const uint64_t g = (req.state.vmm_cost && req.state.vmm_cost->granule_bytes > 0)
+                           ? req.state.vmm_cost->granule_bytes
+                           : (req.state.held_granule_bytes > 0 ? req.state.held_granule_bytes : kLegacyVmmGranuleBytes);
+    auto ceil_g = [g](uint64_t v) -> uint64_t { return v > 0 ? ((v + g - 1) / g) * g : uint64_t{0}; };
+    uint64_t dev_budget = cb.device_bytes;
+    if (req.state.decode_budgets && req.state.decode_budgets->device_bytes > 0) {
+      dev_budget = (dev_budget == 0) ? req.state.decode_budgets->device_bytes
+                                     : std::min(dev_budget, req.state.decode_budgets->device_bytes);
+    }
+    uint64_t hard_ceil = 0;
+    if (dev_budget > 0) {
+      const uint64_t need = cwr.held_peak_bytes > 0 ? cwr.held_peak_bytes : cwr.arena_peak_bytes;
+      const uint64_t left = need < dev_budget ? dev_budget - need : 0;
+      uint64_t pool = cwr.stream_arena_bytes;
+      for (const ResourceObject& o : cm.objects)
+        if (size_t(o.id) < cwp.keep.size() && cwp.keep[size_t(o.id)] == Keep::resident && o.bytes &&
+            is_weight_kind(o.kind) && uint32_t(o.kind) < 32 &&
+            (req.state.active_classes_mask & (1u << uint32_t(o.kind))))
+          pool += align_up(o.bytes);
+      hard_ceil = ceil_g(pool) + (left / g) * g;
+    }
+    if (prefill_arena_offset(home_pool_shared, kept, cwr.stream_arena_bytes, hard_ceil).has_value()) return 0.0;
+    const uint64_t floor_aligned = align_up(cwr.stream_arena_bytes);
+    uint64_t displaced_sum = 0, freed_above_floor = 0;
+    for (const PoolSlotLayout& s : home_pool_shared.slots) {
+      const uint64_t sb = align_up(s.bytes);
+      const bool stays = s.object_id >= 0 && size_t(s.object_id) < kept.size() && kept[size_t(s.object_id)] != 0;
+      if (s.offset < floor_aligned) {
+        if (stays) displaced_sum += sb;
+      } else if (!stays) {
+        freed_above_floor += sb;
+      }
+    }
+    uint64_t soft_ceil = std::max(home_pool_shared.end_bytes, floor_aligned + kept_aligned);
+    if (displaced_sum > freed_above_floor) {
+      soft_ceil = std::max(soft_ceil, ceil_g(home_pool_shared.end_bytes + (displaced_sum - freed_above_floor)));
+    }
+    if (hard_ceil > 0) soft_ceil = std::min(soft_ceil, hard_ceil);
+    const PoolLayout pf_pool = build_prefill_resident_slots(*home_m_shared, pf_req, cwr.stream_arena_bytes,
+                                                            &home_pool_shared, soft_ceil, hard_ceil);
+    if (!pf_pool.valid) return 0.0;
+    uint64_t moved_dual_bytes = 0, moved_single_bytes = 0;
+    for (const PoolSlotLayout& s : pf_pool.slots) {
+      if (s.object_id < 0 || size_t(s.object_id) >= home_slot_offset.size()) continue;
+      if (home_slot_offset[size_t(s.object_id)] == s.offset) continue;
+      const uint8_t src =
+          size_t(s.object_id) < home_src_codes.size() ? home_src_codes[size_t(s.object_id)] : kMoveInUnknown;
+      const bool single_copy =
+          src == kMoveInDeviceOnly ||
+          (src != kMoveInDeviceCopy && size_t(s.object_id) < home_wp_shared.ownership.size() &&
+           home_wp_shared.ownership[size_t(s.object_id)] == OwnershipPolicy::single_copy);
+      if (single_copy) moved_single_bytes += s.bytes;
+      else moved_dual_bytes += s.bytes;
+    }
+    const double h2d_rate = std::max(req.speeds->pcie_h2d_bytes_per_ms, 1.0);
+    const double hbm_rate = std::max(req.speeds->gpu_hbm_bytes_per_ms, 1.0);
+    // Matches phase_switch: when total relocated bytes stay within half the pool, dual-copy slots move D2D in HBM
+    // alongside single-copy slots; when a larger repack exceeds half the pool, dual-copy slots are dropped and
+    // repopulated via PCIe H2D on both phase=0 and phase=1, while single-copy slots move D2D (read + write) both ways.
+    const bool dual_moves_d2d =
+        (moved_single_bytes + moved_dual_bytes) <= (home_pool_shared.end_bytes / 2u);
+    const uint64_t d2d_bytes = moved_single_bytes + (dual_moves_d2d ? moved_dual_bytes : uint64_t{0});
+    const uint64_t h2d_bytes = dual_moves_d2d ? uint64_t{0} : moved_dual_bytes;
+    return 2.0 * (double(h2d_bytes) / h2d_rate + 2.0 * double(d2d_bytes) / hbm_rate);
+  };
+
   // Reuse the decode layout. Workspace can displace cold weights, but the resulting
   // host backing and stage ring must still fit in every actual pass.
   UnifiedPlan stay_home_cand;
@@ -3522,6 +3637,43 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           break;
         }
         swr = std::move(trimmed);
+      }
+      // When resident slots at the bottom of the decode pool (e.g., head_weights at offset 0 or the lowest layer
+      // slots) still collide with the prefill arena and force a full-pool repack, evict overlapping low-zone slots in
+      // ascending pool-offset order until the remaining slots stay stationary (rolled back if fit fails or repacking
+      // still cannot be avoided).
+      if (fits_stay(swr) && arena_moves_home() && home_pool.valid) {
+        const WalkPlan saved_wp = swp;
+        const WalkResult saved_wr = swr;
+        bool cleared = false;
+        for (const PoolSlotLayout& s : home_pool.slots) {
+          if (s.offset >= swr.stream_arena_bytes) break;
+          if (s.object_id < 0 || size_t(s.object_id) >= home_to_stay.size()) continue;
+          const size_t sid = home_to_stay[size_t(s.object_id)];
+          if (sid == SIZE_MAX || swp.keep[sid] != Keep::resident) continue;
+          const ResourceObject& o = sm.objects[sid];
+          if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
+          const bool pageable = swp.host_pageable[sid] != 0;
+          const uint8_t src =
+              size_t(s.object_id) < home_src_codes.size() ? home_src_codes[size_t(s.object_id)] : kMoveInUnknown;
+          const bool has_pinned_host = !pageable && src != kMoveInDeviceOnly;
+          const bool use_host_read = has_pinned_host && !(dense_streams && o.kind == ObjectKind::dense_weights);
+          swp.keep[sid] = use_host_read ? Keep::host_read : Keep::streamed;
+          swp.ownership[sid] =
+              use_host_read ? OwnershipPolicy::single_copy : OwnershipPolicy::keep_host_for_streaming;
+          if (pageable) swp.stage_ahead = 2;
+          WalkResult trimmed = walk(sm, swp, swopt);
+          if (!fits_stay(trimmed)) break;
+          swr = std::move(trimmed);
+          if (!arena_moves_home()) {
+            cleared = true;
+            break;
+          }
+        }
+        if (!cleared) {
+          swp = saved_wp;
+          swr = saved_wr;
+        }
       }
       stay_fits = fits_stay(swr);
     }
@@ -3873,14 +4025,14 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         t_exec += prefill::execution_ms(compute, t_io, f_str);
       }
 
-      // One move-in and one return. Count VMM granules for the evictions and the arena.
+      // One move-in and one return. Under the shared pre-mapped phase pool (pack_resident_weights_in_pool), pool
+      // granules stay mapped across phase=0 <-> phase=1, so VMM touches only net pool growth back to decode.
       HardwareSpeeds tr_speeds = *req.speeds;
       if ((!tr_speeds.vmm || !tr_speeds.vmm->valid()) && req.state.vmm_cost && req.state.vmm_cost->valid()) {
         tr_speeds.vmm = req.state.vmm_cost;
       }
       const uint64_t gran =
           (tr_speeds.vmm && tr_speeds.vmm->granule_bytes > 0) ? tr_speeds.vmm->granule_bytes : (2ull << 20);
-      const uint64_t arena_est = uint64_t(std::llround(std::max(0.0, v_low)));
       const double v_home = double(decode_plan.held_peak_bytes);
       const auto displaced = [&](double held) {
         return uint64_t(std::llround(prefill::displaced_bytes(held, v_low, v_budget)));
@@ -3891,8 +4043,10 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       TransitionBytes tr{};
       tr.h2d_pinned_bytes = b_pin_evict;
       tr.h2d_pageable_bytes = b_pg_evict;
-      tr.vmm_granules =
-          (gran > 0 && (b_evict + arena_est) > 0) ? ((b_evict + arena_est + gran - 1) / gran) : 0;
+      const uint64_t prefill_held_est = uint64_t(std::llround(std::max(0.0, v_low + std::min(double(g_w_total), v_keep))));
+      const uint64_t pool_grow =
+          decode_plan.held_peak_bytes > prefill_held_est ? (decode_plan.held_peak_bytes - prefill_held_est) : 0;
+      tr.vmm_granules = (gran > 0 && pool_grow > 0) ? ((pool_grow + gran - 1) / gran) : 0;
       const double t_home = tr_speeds.price_transition_ms(tr);
 
       // The move in: single-copy residents displaced by the shape's arena save to their host tier (the pageable
@@ -3908,7 +4062,6 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           const uint64_t d2h_total = uint64_t(std::llround(double(b_leave) * sc_frac));
           mc.d2h_pageable_bytes = std::min(d2h_total, uint64_t(std::llround(w_pg_shape)));
           mc.d2h_bytes = d2h_total - mc.d2h_pageable_bytes;
-          mc.unmap_granules = (gran > 0) ? ((b_leave + gran - 1) / gran) : 0;
         }
       }
       const double t_move_in = price_move_in_ms(mc, tr_speeds);  // 0 when nothing moves and no ring is allocated
@@ -4202,12 +4355,176 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     return out;
   }
 
-  // Both quoted alike: the stay-at-home plan keeps the request unless the winner is better on better_keys' order.
-  if (stay_home_cand.ok && automatic && !better_keys(solved.prefill_quote->keys, stay_quote.keys)) {
-    stamp_solver_stats(stay_home_cand, /*target_exact=*/false);  // a stay winner is never solver-exact
-    store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes,
-                     stay_quote);
-    return stay_home_cand;
+  // When the solved prefill residency leaves no low-churn placement for the transient arena in the shared decode pool
+  // (e.g. newly promoted non-home residents or tight spare push hard_ceil below the kept decode slots, triggering a
+  // multi-GB full-pool repack on both phase=0 and phase=1), try evicting non-home promotions, top-of-pool slots past
+  // hard_ceil, and colliding low-zone slots to eliminate the repack, keeping the repaired plan whenever total_ms +
+  // pool_repack_round_trip_ms strictly improves.
+  if (automatic && !req.state.weights_on_disk && home_m_shared && home_pool_shared.valid &&
+      !home_pool_shared.slots.empty() && solved.prefill_quote && solved.prefill_quote->feasible) {
+    const auto& win_entry_rep = inputs_for(solved.hand_plan.shape);
+    const ResourceManifest& wm = *win_entry_rep.manifest;
+    const PrefillBudgets sb_rep = budgets_of(req, solved.hand_plan.shape).value_or(req.state.budgets);
+    const double solved_repack = pool_repack_round_trip_ms(wm, solved.walk_plan, solved.walk_result, sb_rep);
+    if (solved_repack > 8.0) {
+      std::unordered_map<uint64_t, size_t> win_by_key;
+      win_by_key.reserve(wm.objects.size());
+      for (const ResourceObject& o : wm.objects)
+        if (is_weight_kind(o.kind)) win_by_key.emplace(object_key_of(o), size_t(o.id));
+      std::unordered_set<uint64_t> home_keys;
+      home_keys.reserve(home_pool_shared.slots.size());
+      std::vector<size_t> evict_order;
+      std::vector<uint8_t> queued(wm.objects.size(), 0);
+      auto push_evict = [&](size_t id) {
+        if (id < queued.size() && !queued[id]) {
+          queued[id] = 1;
+          evict_order.push_back(id);
+        }
+      };
+      for (const PoolSlotLayout& s : home_pool_shared.slots) {
+        if (s.object_id >= 0 && size_t(s.object_id) < home_m_shared->objects.size())
+          home_keys.insert(object_key_of(home_m_shared->objects[size_t(s.object_id)]));
+      }
+      const uint64_t g = (req.state.vmm_cost && req.state.vmm_cost->granule_bytes > 0)
+                             ? req.state.vmm_cost->granule_bytes
+                             : (req.state.held_granule_bytes > 0 ? req.state.held_granule_bytes : kLegacyVmmGranuleBytes);
+      const uint64_t align = kPoolSlotAlignment;
+      auto align_up_rep = [align](uint64_t v) { return (v + align - 1) & ~(align - 1); };
+      auto ceil_g_rep = [g](uint64_t v) -> uint64_t { return v > 0 ? ((v + g - 1) / g) * g : uint64_t{0}; };
+      uint64_t dev_b = sb_rep.device_bytes;
+      if (req.state.decode_budgets && req.state.decode_budgets->device_bytes > 0) {
+        dev_b = (dev_b == 0) ? req.state.decode_budgets->device_bytes
+                             : std::min(dev_b, req.state.decode_budgets->device_bytes);
+      }
+      uint64_t cur_hard_ceil = UINT64_MAX;
+      if (dev_b > 0) {
+        const uint64_t need = solved.walk_result.held_peak_bytes > 0 ? solved.walk_result.held_peak_bytes
+                                                                     : solved.walk_result.arena_peak_bytes;
+        const uint64_t left = need < dev_b ? dev_b - need : 0;
+        uint64_t pool = solved.walk_result.stream_arena_bytes;
+        for (const ResourceObject& o : wm.objects)
+          if (size_t(o.id) < solved.walk_plan.keep.size() && solved.walk_plan.keep[size_t(o.id)] == Keep::resident &&
+              o.bytes && is_weight_kind(o.kind) && uint32_t(o.kind) < 32 &&
+              (req.state.active_classes_mask & (1u << uint32_t(o.kind))))
+            pool += align_up_rep(o.bytes);
+        cur_hard_ceil = ceil_g_rep(pool) + (left / g) * g;
+      }
+      // 1. Newly promoted non-home residents (freeing room costs zero decode copy-back).
+      for (const ResourceObject& o : wm.objects) {
+        if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
+        const size_t id = size_t(o.id);
+        if (id >= solved.walk_plan.keep.size() || solved.walk_plan.keep[id] != Keep::resident) continue;
+        const uint64_t k = object_key_of(o);
+        if (req.state.session_resident_keys.count(k) != 0) continue;
+        if (home_keys.count(k) == 0) push_evict(id);
+      }
+      // 2. Top-of-pool decode slots that exceed cur_hard_ceil (or sit near the top of the pool) — evicting them opens
+      //    interior/tail room below cur_hard_ceil so displaced [0, arena) slots land without compacting the pool.
+      for (auto it_s = home_pool_shared.slots.rbegin(); it_s != home_pool_shared.slots.rend(); ++it_s) {
+        const PoolSlotLayout& s = *it_s;
+        if (s.object_id < 0 || size_t(s.object_id) >= home_m_shared->objects.size()) continue;
+        const ResourceObject& ho = home_m_shared->objects[size_t(s.object_id)];
+        if (s.offset + align_up_rep(s.bytes) <= cur_hard_ceil && ho.kind != ObjectKind::expert_group) continue;
+        const uint64_t k = object_key_of(ho);
+        if (req.state.session_resident_keys.count(k) != 0) continue;
+        const auto it = win_by_key.find(k);
+        if (it == win_by_key.end() || it->second >= solved.walk_plan.keep.size()) continue;
+        if (solved.walk_plan.keep[it->second] == Keep::resident) push_evict(it->second);
+      }
+      // 3. Remaining kept decode slots in ascending offset order (colliding bottom of pool first).
+      for (const PoolSlotLayout& s : home_pool_shared.slots) {
+        if (s.object_id < 0 || size_t(s.object_id) >= home_m_shared->objects.size()) continue;
+        const uint64_t k = object_key_of(home_m_shared->objects[size_t(s.object_id)]);
+        if (req.state.session_resident_keys.count(k) != 0) continue;
+        const auto it = win_by_key.find(k);
+        if (it == win_by_key.end() || it->second >= solved.walk_plan.keep.size()) continue;
+        if (solved.walk_plan.keep[it->second] == Keep::resident) push_evict(it->second);
+      }
+      WalkPlan rep_wp = solved.walk_plan;
+      WalkOptions rwopt;
+      rwopt.vmm = req.state.vmm_cost;
+      rwopt.held_granule_bytes = g;
+      rwopt.stream_arena_kind_mask = req.state.active_classes_mask;
+      rwopt.include_workspace_in_arena = true;
+      rwopt.include_lent_in_arena = req.state.include_lent_in_arena;
+      rwopt.pack_resident_weights_in_pool = true;
+      rwopt.carried_prefill_bytes = sb_rep.carried_prefill_bytes;
+      const double solved_eff_ms = solved.prefill_quote->keys.total_ms + solved_repack;
+      WalkPlan cand_wp;
+      WalkResult cand_wr;
+      double cand_repack = solved_repack;
+      bool found_lower = false;
+      // Probe up to 3 exponentially increasing eviction budgets (128 MiB, 384 MiB, 1024 MiB) using fast walks and
+      // invoke pricer.quote at most once on the smallest eviction that substantially lowers repack cost.
+      uint64_t next_probe_bytes = uint64_t{128} << 20;
+      uint64_t evicted_bytes = 0;
+      int trials = 0;
+      for (size_t idx = 0; idx < evict_order.size() && trials < 3; ++idx) {
+        const size_t id = evict_order[idx];
+        rep_wp.keep[id] = Keep::streamed;
+        if (id < rep_wp.ownership.size()) rep_wp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
+        const bool is_pg = id < rep_wp.host_pageable.size() && rep_wp.host_pageable[id] != 0;
+        if (id < rep_wp.host_tier.size()) {
+          rep_wp.host_tier[id] = int8_t(is_pg ? FLYX_RES_HOST_PAGEABLE : FLYX_RES_HOST_PINNED);
+        }
+        if (is_pg && rep_wp.stage_ahead == 0) rep_wp.stage_ahead = 2;
+        evicted_bytes += wm.objects[id].bytes;
+        if (evicted_bytes < next_probe_bytes && idx + 1 < evict_order.size()) continue;
+        next_probe_bytes = std::max(evicted_bytes * 3u, next_probe_bytes * 3u);
+        ++trials;
+        WalkResult rwr = walk(wm, rep_wp, rwopt);
+        if (!rwr.valid) break;
+        const double r_repack = pool_repack_round_trip_ms(wm, rep_wp, rwr, sb_rep);
+        if (r_repack + 4.0 < cand_repack) {
+          cand_repack = r_repack;
+          cand_wp = rep_wp;
+          cand_wr = std::move(rwr);
+          found_lower = true;
+          if (cand_repack <= 4.0) break;
+        }
+      }
+      if (found_lower) {
+        UnifiedPlan tmp;
+        tmp.ok = true;
+        tmp.phase = 0;
+        tmp.shape = solved.hand_plan.shape;
+        tmp.walk_plan = cand_wp;
+        tmp.walk_result = cand_wr;
+        tmp.manifest = win_entry_rep.manifest;
+        tmp.manifest_req = win_entry_rep.request;
+        tmp.walk_arena_mask = req.state.active_classes_mask;
+        tmp.walk_include_lent = req.state.include_lent_in_arena;
+        tmp.walk_granule_bytes = rwopt.held_granule_bytes;
+        tmp.walk_carried_prefill_bytes = cand_wr.carried_prefill_bytes;
+        populate_key_sets(wm, cand_wp, &tmp);
+        const PrefillQuote rq = pricer.quote(tmp, win_entry_rep.manifest, &win_entry_rep.request);
+        if (rq.feasible && rq.keys.total_ms + cand_repack + 1e-6 < solved_eff_ms) {
+          solved.walk_plan = std::move(cand_wp);
+          solved.walk_result = std::move(cand_wr);
+          solved.prefill_quote = std::make_shared<const PrefillQuote>(rq);
+        }
+      }
+    }
+  }
+
+  // Both quoted alike, plus each candidate's exact shared-pool round-trip repack cost from build_prefill_resident_slots:
+  // the stay-at-home plan keeps the request unless the winner is better on better_keys' order.
+  if (stay_home_cand.ok && automatic) {
+    PrefillQuoteKeys solved_keys = solved.prefill_quote->keys;
+    PrefillQuoteKeys stay_keys = stay_quote.keys;
+    const auto solved_b = budgets_of(req, solved.hand_plan.shape).value_or(req.state.budgets);
+    const auto stay_b = budgets_of(req, stay_home_cand.shape).value_or(req.state.budgets);
+    solved_keys.total_ms += pool_repack_round_trip_ms(*inputs_for(solved.hand_plan.shape).manifest, solved.walk_plan,
+                                                      solved.walk_result, solved_b);
+    stay_keys.total_ms +=
+        pool_repack_round_trip_ms(*stay_home_cand.manifest, stay_home_cand.walk_plan, stay_home_cand.walk_result, stay_b);
+    if (!better_keys(solved_keys, stay_keys)) {
+      stamp_solver_stats(stay_home_cand, /*target_exact=*/false);  // a stay winner is never solver-exact
+      store_wide_cache(stay_home_cand,
+                       stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes,
+                       stay_quote);
+      return stay_home_cand;
+    }
   }
 
   const auto& win_entry = inputs_for(solved.hand_plan.shape);

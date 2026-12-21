@@ -101,6 +101,8 @@ __device__ __forceinline__ float gelu_tanh(float v) {
 __device__ __forceinline__ float glu_act(int act, float v) {
   return act == FLYX_MOE_GELU_TANH ? gelu_tanh(v) : silu(v);
 }
+// FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  A NaN stays one.
+__device__ __forceinline__ float relu2(float v) { return v < 0.f ? 0.f : __fmul_rn(v, v); }
 // A GLU's output from its gate g and up u, as swiglu_split computes it: situ_exact::situ(g, u, 0, 0) where `exact`
 // (moe_situ=exact) and the act is SiLU, else glu_act(act, g) u.  The NVFP4 gate|up GEMMs' fused epilogue
 // (gemm_fp4_glu, gemm_decode.cu and gemm_decode_nvfp4_tma.cu) takes this one expression on the same g and u, so its
@@ -604,6 +606,22 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, const uint
 __device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, const uint32_t* b) {
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+      "{%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// Round float32 to TF32 (10-bit mantissa, 8-bit exponent; round to nearest ties away, sm_80+).
+__device__ __forceinline__ uint32_t float_to_tf32(float x) {
+  uint32_t r;
+  asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+  return r;
+}
+
+// D (+)= A B on mma.m16n8k8: TF32 inputs, fp32 accumulators (sm_80+).
+__device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
       "{%0,%1,%2,%3};\n"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));

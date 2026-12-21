@@ -260,16 +260,29 @@ cfg = 6
 n = 6528
 k = 2304
 rows = [384, 1048576]
+
+[[q5_0_pass]]
+n = 10304
+k = 2688
+rows = [128, 1048576]
+
+[[iq4_nl_pass]]
+n = 10304
+k = 2688
+rows = [96, 1048576]
 """
 text, err = generate({"a": OWN + PREFILL_SHAPES, "b": INHERITS})
 check(text and entries(text, "kRelFlashHeads") == ["{0, 24, 8, 128, 1, 16, 1024, 1024, 17, 1048576}",
                                               "{0, 24, 8, 128, 1, 16, 1024, 0, 17, 128}"]
       and entries(text, "kRoutePass") == ["{0, 128, 2304, 1, 561, 1120, 16}"]
       and entries(text, "kPrefillTc") == ["{0, 64, 4608, 257, 4096, 6}"]
-      and entries(text, "kQ8_0Tiles") == ["{0, 6528, 2304, 384, 1048576}"],
+      and entries(text, "kQ8_0Tiles") == ["{0, 6528, 2304, 384, 1048576}"]
+      and entries(text, "kQ5_0Pass") == ["{0, 10304, 2688, 128, 1048576}"]
+      and entries(text, "kIq4NlPass") == ["{0, 10304, 2688, 96, 1048576}"],
       "a table's prompt-pass shapes, its own alone (none for the table that inherits it)", err)
 text, err = generate({"a": 'sku = "a"\n', "b": INHERITS})
-check(text and all(f"k{n}Count = 0;" in text for n in ("RelFlashHeads", "RoutePass", "PrefillTc", "Q8_0Tiles")),
+check(text and all(f"k{n}Count = 0;" in text for n in ("RelFlashHeads", "RoutePass", "PrefillTc", "Q8_0Tiles",
+                                                          "Q5_0Pass", "Iq4NlPass")),
       "no table's prompt-pass shapes: no rule", err)
 for before, after, error in [
     ("window = 0", "window = 1024", "overlapping rel_flash_heads range"),
@@ -289,6 +302,10 @@ for before, after, error in [
     ("rows = [257, 4096]", "rows = [16, 4096]", "within 17.."),
     ("n = 6528", "n = 512", "n >= 1024"),
     ("k = 2304\nrows = [384", "k = 2300\nrows = [384", "k % 64 == 0"),
+    ("n = 10304", "n = 1000", "q5_0_pass takes n >= 1024"),
+    ("rows = [96, 1048576]", "rows = [16, 1048576]", "within 17.."),
+    ("k = 2688", "k = 2752", "k % 128 == 0"),
+    ("rows = [128, 1048576]", "rows = [16, 1048576]", "within 17.."),
     ("cfg = 6", "config = 6", "prefill_tc takes n, k, rows, cfg"),
 ]:
     _, err = generate({"a": OWN + PREFILL_SHAPES.replace(before, after, 1)})
@@ -414,6 +431,16 @@ if text:
            for f in launch_flags(text)]
     check(got == [("false", "true"), ("true", "true"), ("true", "false"), ("true", "false")],
           "moe_bf16_k64 apart from skinny_l1: the table's own, the inherited one, an inheriting table's own, none", got)
+
+# One block an SM for Q8_0 and Q5_0 experts' passes, apart from the other flags.
+text, err = generate({"a": 'sku = "a"\nmoe_q8_l1 = true\n', "b": 'sku = "b"\ninherit = "a"\nmoe_bf16_k64 = true\n',
+                      "c": 'sku = "c"\ninherit = "b"\nmoe_q8_l1 = false\n', "d": 'sku = "d"\nmoe_bf16_k64 = true\n'})
+check(text is not None, "tables that say moe_q8_l1 generate", err)
+if text:
+    got = [(f[gen.LAUNCH_FLAGS.index("moe_bf16_k64")], f[gen.LAUNCH_FLAGS.index("moe_q8_l1")])
+           for f in launch_flags(text)]
+    check(got == [("false", "true"), ("true", "true"), ("true", "false"), ("true", "false")],
+          "moe_q8_l1 apart from moe_bf16_k64: the table's own, the inherited one, an inheriting table's own, none", got)
 
 # Where an NVFP4 stack's round set has its planes, by GPU: a table's own, else the one it inherits, else none (0).
 text, err = generate({"a": 'sku = "a"\nnvfp4_planes_kib = 16\n', "b": 'sku = "b"\ninherit = "a"\n',
@@ -1200,6 +1227,7 @@ refusals = {
     "pdl that is not true or false": ('pdl = "yes"\n', "pdl takes true or false"),
     "skinny_l1 that is not true or false": ("skinny_l1 = 1\n", "skinny_l1 takes true or false"),
     "moe_bf16_k64 that is not true or false": ('moe_bf16_k64 = "yes"\n', "moe_bf16_k64 takes true or false"),
+    "moe_q8_l1 that is not true or false": ("moe_q8_l1 = 1\n", "moe_q8_l1 takes true or false"),
     "a bf16 rule's skinny_l1 that is not true or false": (
         "[rules]\nbf16 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, skinny_l1 = 1 }]\n",
         "skinny_l1 takes true or false"),

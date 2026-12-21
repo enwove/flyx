@@ -84,7 +84,7 @@ class DecoderTreeModel : public Model {
   void add_decoder_layers(std::vector<flyx_node>* p, const drafters::DrafterRegistry& reg) const {
     for (size_t i = 0; i < tree_mixers_.size(); ++i) {
       p->push_back({FLYX_NODE_RUN, tree_mixers_[i], 0, 0});
-      p->push_back({FLYX_NODE_RUN, tree_ffns_[i], 0, 0});
+      if (tree_ffns_[i] >= 0) p->push_back({FLYX_NODE_RUN, tree_ffns_[i], 0, 0});
       reg.emit_taps(p, int(i) + 1);
     }
   }
