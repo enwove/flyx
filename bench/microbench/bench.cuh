@@ -8,7 +8,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <numeric>
+#include <string>
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
@@ -91,6 +93,16 @@ static __global__ void k_flush_l2(const uint4* p, size_t n, uint32_t* out) {
   if (acc == 0x9e3779b9u) out[0] = acc;  // keeps the reads (practically never stored)
 }
 
+// Reads n 16-byte words and keeps a value that depends on all of them (the read ceiling).
+static __global__ void k_read(const uint4* __restrict__ p, size_t n, unsigned* sink) {
+  unsigned a = 0;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const uint4 v = __ldcs(p + i);
+    a ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  if (a == 0x9e3779b9u) *sink = a;
+}
+
 // Launches of the benchmarks: a scratch laid out for kBenchScratchDefault (cuda_bench's main) or what a benchmark grew
 // it to (bench_scratch_reserve), the default options with this GPU's tuning table (cuda_bench's main), so what a
 // launch picks is what the engine picks here.
@@ -102,6 +114,45 @@ inline Launch BL(cudaStream_t st) { return Launch{st, &g_bench_scratch, &g_bench
 // captures anything on the scratch, which may move.  false, with what the scratch needs, where the device has not the
 // memory (the scratch kept as it was) or the ask is no shape.
 bool bench_scratch_reserve(int rows, int K, size_t fp4_parts = 0);
+
+// FNV-1a of a buffer's bytes: the same as long as the bits are.
+inline uint64_t fnv1a_bytes(const void* data, size_t bytes) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  uint64_t h = 14695981039346656037ull;
+  for (size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+  return h;
+}
+
+inline std::vector<std::string> split_csv(const std::string& s) {
+  std::vector<std::string> out;
+  size_t pos = 0;
+  while (pos <= s.size()) {
+    const size_t next = s.find(',', pos);
+    const std::string tok = s.substr(pos, next == std::string::npos ? s.size() - pos : next - pos);
+    if (!tok.empty()) out.push_back(tok);
+    if (next == std::string::npos) break;
+    pos = next + 1;
+  }
+  return out;
+}
+
+inline std::vector<int> parse_rows_csv(const std::string& s, int lo, int hi, const char* cmd) {
+  std::vector<int> rows;
+  for (const std::string& tok : split_csv(s)) {
+    char* end = nullptr;
+    const long v = std::strtol(tok.c_str(), &end, 10);
+    if (!end || *end != '\0' || v < lo || v > hi) {
+      std::fprintf(stderr, "%s: invalid row count \"%s\" (expected %d..%d)\n", cmd, tok.c_str(), lo, hi);
+      std::exit(2);
+    }
+    rows.push_back(int(v));
+  }
+  if (rows.empty()) {
+    std::fprintf(stderr, "%s: empty row list\n", cmd);
+    std::exit(2);
+  }
+  return rows;
+}
 
 // The most rows of a wide round the benchmarks take (one sequence's given drafts; the engine's most:
 // FLYX_MAX_WIDE_ROWS).
@@ -299,7 +350,29 @@ struct L2Flush {
   void restart() { at = 0; }
 };
 
-// The benchmarks with a file of their own (kBenchmarks, cuda_bench.cu).
+// ---- the benchmarks --------------------------------------------------------------------------------
+enum Needs : unsigned {
+  kOwnMemory = 0,   // allocates what it needs itself
+  kScratch = 1,     // g_bench_scratch laid out for the fixed shapes; one whose shapes come from its arguments grows it
+  kCandidates = 2,  // every tuning candidate compiled (FLYX_TUNE_CANDIDATES)
+};
+struct Benchmark {
+  const char *name, *args, *what;
+  unsigned needs;
+  int (*run)(int argc, char** argv);  // the exit code
+};
+// false, and why on stderr, in a build without every tuning candidate.
+bool has_candidates(const char* name);
+inline const char* arg_or(int argc, char** argv, int i, const char* otherwise) { return argc > i ? argv[i] : otherwise; }
+
+// A file's benchmarks, as `cuda_bench help` lists them.
+std::vector<Benchmark> gemm_benchmarks();      // gemm.cu
+std::vector<Benchmark> block_benchmarks();     // blocks.cu
+std::vector<Benchmark> moe_benchmarks();       // moe.cu
+std::vector<Benchmark> attention_benchmarks(); // attention.cu
+std::vector<Benchmark> head_benchmarks();      // heads.cu
+std::vector<Benchmark> hardware_benchmarks();  // hardware.cu
+// The benchmarks with a file of their own.
 int tune(int argc, char** argv);             // tune.cu; argv from its first argument on
 int cold_dot_bench(int argc, char** argv);   // cold_dot.cpp; likewise
 void bench_expert_cache();                   // expert_cache.cu
