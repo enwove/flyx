@@ -4149,8 +4149,10 @@ bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int
     return nvfp4_prompt(pass, pass_rows) && !moe_nvfp4_vec(pass, pass_rows) &&
            nvfp4_a4_take(pass, group * top_k, K, sc);
   }
-  // moe_blocks_down's Q8_0 prompt kernel (moe_q8_fast) for every chunk of the pass
-  return blk_dtype == FLYX_DT_GGML_Q8_0 && blk_q8 && opts(L).moe_q8_fast && K % 64 == 0 && sc->q8_a &&  // K: kQ8FastBK
+  // moe_blocks_down's fast prompt kernels (moe_q8_fast: Q8_0, Q5_0, Q4_0) for every chunk of the pass
+  const bool fast_type = blk_dtype == FLYX_DT_GGML_Q8_0 || blk_dtype == FLYX_DT_GGML_Q5_0 ||
+                         blk_dtype == FLYX_DT_GGML_Q4_0;
+  return fast_type && blk_q8 && opts(L).moe_q8_fast && K % 64 == 0 && sc->q8_a &&  // K: kQ8FastBK
          moe_prompt_mmq(pass, pass_rows, true);
 }
 
@@ -4889,6 +4891,42 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
   ops->gu_q8out(x, ldx, W, eidx, rows, top_k, I, K, mact, q8_out, sc, mt, L,
                 moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, Wu, gt, gt_up);
   return grouped;
+}
+
+bool moe_mmq_fast_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
+                              const Launch& L, int act) {
+  if (act != FLYX_MOE_RELU2 || rows <= 0 || I <= 0 || (I % 32) != 0 || K <= 0 || (K % 64) != 0) return false;
+  if (!opts(L).moe_q8_fast || !W_meta.packed() || !W_meta.blk.q8 || W_meta.N != I) return false;
+  if (W_meta.blk.mxfp8 || W_meta.blk.mxfp8_q8 || W_meta.blk.bf16) return false;
+  const int pass_rows = L.pass_rows ? L.pass_rows : rows;
+  if (!moe_prompt_mmq(L, pass_rows, true)) return false;
+  if (!sc || !sc->q8_a || !sc->q8_d || !sc->tasks || !sc->n_tasks || !sc->pairs ||
+      W_meta.n_experts > sc->max_experts || top_k > sc->max_top_k)
+    return false;
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(W_meta.blk.dtype);
+  if (!ops || !ops->mmq || !ops->gu_mmq_q8out) return false;
+  const int chunk = moe_packed_chunk(sc, L, rows, pass_rows, W_meta.n_experts, top_k, size_t(K), true);
+  return rows <= chunk && sc->q8_capacity() >= size_t(rows) * size_t(K);
+}
+
+int moe_bank_gate_up_mmq_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
+                               int I, int K, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
+                               const ExpertGroupTable* gt, int grouped_in) {
+  if (gt && (!gt->group_base || gt->group_experts <= 0))
+    throw std::logic_error("moe_bank_gate_up_mmq_q8out: invalid ExpertGroupTable");
+  if (!q8_out.q8_a || !q8_out.q8_d || !moe_mmq_fast_q8out_takes(W_meta, rows, top_k, I, K, sc, L, FLYX_MOE_RELU2))
+    throw std::logic_error("moe_bank_gate_up_mmq_q8out: unsupported shape, dtype, or scratch");
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(W_meta.blk.dtype);
+  stage_q8_dependent(x, ldx, K, rows, *sc, ops->mins, L);
+  const int M = rows * top_k;
+  const int bm = kMoeMmqRows;
+  const int mt = max_work_tiles(M, W_meta.n_experts, bm);
+  if (!tiles_serve(grouped_in, bm, rows))
+    group_tasks(eidx, M, W_meta.n_experts, bm, sc, L.st, -1, opts(L).moe_group_wide, &L);
+  ops->gu_mmq_q8out(W_meta, I, K, top_k, q8_out, sc, mt, L, gt);
+  return bm;
 }
 
 void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,

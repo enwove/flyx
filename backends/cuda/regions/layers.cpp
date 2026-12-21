@@ -5155,10 +5155,28 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           grouped_blocks = moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act,
                                                           fuse_act, gu_out, gu_ld, msc, L);
         } else if (gu_blocks) {
-          grouped_blocks =
-              moe_bank_gate_up(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, fuse_act, gu_out,
-                               gu_ld, msc, L, /*q8_ready=*/false, nullptr, BankRange{}, nullptr, nullptr,
-                               &gt_gu);
+          if (fused && gateless && !f.lora && !f.act.bias && rv.b.moe_act && dn_blocks &&
+              moe_mmq_fast_q8out_takes(f.gate_up, rc, K, I, H, msc, L, f.act.kind)) {
+            const MoeQ8Out q8_out = moe_q8_out_in(rv.b.moe_act, rc * K, I, moe_q8_mins(f.down));
+            dn_q8_sc = *msc;
+            dn_q8_sc.q8_a = q8_out.q8_a;
+            dn_q8_sc.q8_d = q8_out.q8_d;
+            dn_q8_sc.q8_s = q8_out.q8_s;
+            dn_q8_sc.stage_elems = size_t(rc) * size_t(K) * size_t(I);
+            dn_q8_sc.prompt_q8_elems = 0;
+            if (moe_round_q8_down(f.down, rc, K, I, &dn_q8_sc, L)) {
+              grouped_blocks =
+                  moe_bank_gate_up_mmq_q8out(in_s, H, f.gate_up, idx_s, rc, K, I, H, q8_out, msc, L, &gt_gu);
+              dn_msc = &dn_q8_sc;
+              down_q8_ready = true;
+              act_after = false;
+            }
+          }
+          if (!down_q8_ready)
+            grouped_blocks =
+                moe_bank_gate_up(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, fuse_act, gu_out,
+                                 gu_ld, msc, L, /*q8_ready=*/false, nullptr, BankRange{}, nullptr, nullptr,
+                                 &gt_gu);
         } else {
           // A bank's ids are its slots, not the experts its biases are indexed by: a layer's gate|up biases (gpt-oss's)
           // go on with the activation after the banks (moe_act_rows reads the routed experts), the banks taking none.
@@ -5350,16 +5368,41 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         const float* w_s = rv.b.moe_w + size_t(r0) * K;
         float* out_s = down_out + size_t(r0) * H;
         int sl_grouped = 0;
+        bool sl_q8_ready = false;
+        MoeScratch sl_dn_sc;
+        const MoeScratch* sl_dn_msc = msc;
         if (fuse_act) {
           sl_grouped = moe_gate_up(in_s, H, gate, idx_s, rc, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, q8_in,
                                    act_bf16, act8);
         } else {
-          sl_grouped = moe_gate_up(in_s, H, gate, idx_s, rc, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L);
-          moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
-                       moe_situ_exact(L, R, f.gate_up));
+          if (fused && gateless && !f.act.bias && rv.b.moe_act &&
+              moe_mmq_fast_q8out_takes(gate, rc, K, I, H, msc, L, f.act.kind)) {
+            const MoeQ8Out q8_out = moe_q8_out_in(rv.b.moe_act, rc * K, I, moe_q8_mins(down));
+            sl_dn_sc = *msc;
+            sl_dn_sc.q8_a = q8_out.q8_a;
+            sl_dn_sc.q8_d = q8_out.q8_d;
+            sl_dn_sc.q8_s = q8_out.q8_s;
+            sl_dn_sc.stage_elems = size_t(rc) * size_t(K) * size_t(I);
+            sl_dn_sc.prompt_q8_elems = 0;
+            if (moe_round_q8_down(down, rc, K, I, &sl_dn_sc, L)) {
+              sl_grouped = moe_bank_gate_up_mmq_q8out(in_s, H, gate, idx_s, rc, K, I, H, q8_out, msc, L);
+              sl_dn_msc = &sl_dn_sc;
+              sl_q8_ready = true;
+            }
+          }
+          if (!sl_q8_ready) {
+            sl_grouped = moe_gate_up(in_s, H, gate, idx_s, rc, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L);
+            if (fused && gateless && moe_round_q8_down(down, rc, K, I, msc, L)) {
+              swiglu_moe_q8(rv.b.moe_gu, gu_ld, I, rc * K, *msc, moe_q8_mins(down), st, f.act.kind);
+              sl_q8_ready = true;
+            } else {
+              moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
+                           moe_situ_exact(L, R, f.gate_up));
+            }
+          }
         }
-        moe_down(rv.b.moe_act, I, down, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc, L, act_bf16,
-                 sl_grouped, f.down_b, act8, NextNorm{}, down_q8_ready);
+        moe_down(rv.b.moe_act, I, down, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), sl_dn_msc, L, act_bf16,
+                 sl_grouped, f.down_b, act8, NextNorm{}, sl_q8_ready);
       }
       return;
     } else if (fuse_act) {
@@ -5394,6 +5437,21 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         dn_q8_sc.prompt_q8_elems = 0;
         if (moe_grouped_dp4a_takes(f.down, R, K, I, &dn_q8_sc, L)) {
           grouped = moe_bank_gate_up_q8out(moe_in, H, gate, ids, R, K, I, H, f.act, q8_out, msc, L, q8_in);
+          dn_msc = &dn_q8_sc;
+          down_q8_ready = true;
+        }
+      }
+      if (!down_q8_ready && fused && gateless && !f.lora && !f.act.bias && rv.b.moe_act &&
+          moe_mmq_fast_q8out_takes(gate, R, K, I, H, msc, L, f.act.kind)) {
+        const MoeQ8Out q8_out = moe_q8_out_in(rv.b.moe_act, R * K, I, moe_q8_mins(f.down));
+        dn_q8_sc = *msc;
+        dn_q8_sc.q8_a = q8_out.q8_a;
+        dn_q8_sc.q8_d = q8_out.q8_d;
+        dn_q8_sc.q8_s = q8_out.q8_s;
+        dn_q8_sc.stage_elems = size_t(R) * size_t(K) * size_t(I);
+        dn_q8_sc.prompt_q8_elems = 0;
+        if (moe_round_q8_down(f.down, R, K, I, &dn_q8_sc, L)) {
+          grouped = moe_bank_gate_up_mmq_q8out(moe_in, H, gate, ids, R, K, I, H, q8_out, msc, L);
           dn_msc = &dn_q8_sc;
           down_q8_ready = true;
         }
