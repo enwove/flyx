@@ -456,7 +456,7 @@ uint64_t measure_weights_bytes(const char* name, const TinyVlm& vlm, int32_t vis
   CHECK(open_backend(eo, &lib, &api, &info, &err), std::string(name) + ": " + err);
   flyx_open_options oo{};
   oo.max_ctx = 256;
-  oo.kv_fp8 = 0;
+  oo.kv_format = 0;
   oo.vision_device = vision_dev;
   oo.vision_quant = vision_quant;
   flyx_bmodel* bm = nullptr;
@@ -483,7 +483,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
 
   flyx_open_options oo{};
   oo.max_ctx = 256;
-  oo.kv_fp8 = 0;
+  oo.kv_format = 0;
   oo.options = eo.backend_options.c_str();
   oo.vision_device = vision_dev;
   oo.vision_quant = vision_quant;

@@ -28,7 +28,7 @@ __all__ = [
 
 # The version of the C API the structures below mirror (FLYX_API_VERSION in include/flyx/flyx.h): they
 # change together.  A library of another version lays its structs out differently, so it is refused when loaded.
-_API_VERSION = 5
+_API_VERSION = 6
 
 FLYX_EVENT_TEXT = 1
 FLYX_EVENT_DONE = 2
@@ -164,7 +164,8 @@ class Engine:
         activations: PREFILL[/DECODE] (docs/models.md, Precision), None as the file has it: "q8", "bf16", "mxfp8",
         "mxfp8/q8" (gpt-oss's MXFP4 experts), "nvfp4/bf16" or "nvfp4" (NVFP4 weights' NVFP4 prefill whatever the file
         says) or "exact" (every format's own rounding everywhere).
-        kv: None (FP8 on every architecture whose kernels support FP8 K/V, binary16 on Gemma 4), "fp8" or "16"
+        kv: None (FP8 on every architecture whose kernels support FP8 K/V, binary16 on Gemma 4), "fp8",
+        "nvfp4" (opt-in 4-bit K/V, about 0.58x FP8's bytes; CUDA standard attention only) or "16"
         (binary16, llama.cpp's).
         chat_template: a Jinja template's source (not a path), used instead of the model file's.
         drafter_file: drafters in files of their own, one path or a list: the MTP layer from a GGUF (unsloth's
@@ -203,9 +204,9 @@ class Engine:
         self._lib = _load_lib(lib)
         if backend_dir is None and not os.environ.get("FLYX_BACKEND_DIR") and os.path.dirname(lib):
             backend_dir = os.path.dirname(os.path.abspath(lib))
-        kv_modes = {None: 0, "fp8": 1, "16": 2}
+        kv_modes = {None: 0, "fp8": 1, "16": 2, "nvfp4": 3}
         if kv not in kv_modes:
-            raise ValueError(f"kv must be None, 'fp8', or '16' (got {kv!r})")
+            raise ValueError(f"kv must be None, 'fp8', 'nvfp4', or '16' (got {kv!r})")
         opts = _LoadOpts(-1 if max_ctx == "max" else max_ctx, backend.encode() if backend else None,
                          os.path.expanduser(backend_dir).encode() if backend_dir else None, int(speculative), int(verbose),
                          drafter.encode() if drafter else None, int(width), prefill_chunk, kv_modes[kv],

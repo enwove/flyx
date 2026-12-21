@@ -201,7 +201,7 @@ std::shared_ptr<plan::ExactStepWorkModel> work_model(int H, int n_heads, int hea
   d.vocab = vocab;
   d.blocks = blocks.data();
   d.n_blocks = int32_t(blocks.size());
-  return plan::ExactStepWorkModel::from_desc(d, {}, /*kv_fp8=*/false);
+  return plan::ExactStepWorkModel::from_desc(d, {}, kv_storage::KvFormat::binary16);
 }
 
 void test_eight_row_steps() {

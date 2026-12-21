@@ -177,7 +177,7 @@ ManifestRequest make_manifest_request(const PlanRequest& req, int rows, bool is_
     mr.session_id = req.work.session_id;
     mr.round_rows = is_decode ? std::max(rows, 1) : 1;
     mr.speculation = req.work.speculation;
-    mr.kv_fp8 = req.work.kv_fp8;
+    mr.kv_format = req.work.kv_format;
     mr.kv_draft = req.work.kv_draft;
     mr.expert_group = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
     // A binding without a model tree is still the session's: its caches are sized on its geometry.
@@ -465,7 +465,7 @@ bool same_manifest_request(const ManifestRequest& a, const ManifestRequest& b) {
   return a.phase == b.phase && a.order == b.order && a.rows == b.rows && a.pass_rows == b.pass_rows &&
          a.sub_rows == b.sub_rows && a.pos_begin == b.pos_begin && a.context == b.context &&
          a.session_id == b.session_id && a.round_rows == b.round_rows && a.speculation == b.speculation &&
-         a.kv_fp8 == b.kv_fp8 && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
+         a.kv_format == b.kv_format && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
          a.expert_group == b.expert_group && a.graph_kernel_nodes == b.graph_kernel_nodes &&
          a.gather_rows == b.gather_rows && a.ring_slots == b.ring_slots && a.ring_slot_bytes == b.ring_slot_bytes &&
          same_kv_geometry_content(a.kv_geometry.get(), b.kv_geometry.get());
@@ -705,12 +705,13 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, k.kv_geometry.hash);
   h = fnv1a_mix(h, k.kv_price.hosted_round_row_bytes);
   h = fnv1a_mix(h, k.kv_price.hosted_prompt_row_bytes);
-  h = fnv1a_mix(h, uint64_t(k.kv_fp8) | (uint64_t(k.kv_draft) << 1) | (uint64_t(k.speculation) << 2) |
-                       (uint64_t(k.allow_host_compute) << 3) | (uint64_t(k.force_kv_indexed_mode) << 4) |
-                       (uint64_t(k.prev_kv_indexed) << 6) | (uint64_t(k.force_host_compute) << 7) |
-                       (uint64_t(k.host_tiers_fixed) << 8) | (uint64_t(k.single_copy_experts) << 9) |
-                       (uint64_t(k.pageable_weights_only) << 10) | (uint64_t(k.decode_streamed_weights) << 11) |
-                       (uint64_t(k.decode_stream_all) << 12));
+  h = fnv1a_mix(h, uint64_t(k.kv_format == kv_storage::KvFormat::fp8) | (uint64_t(k.kv_draft) << 1) |
+                       (uint64_t(k.speculation) << 2) | (uint64_t(k.allow_host_compute) << 3) |
+                       (uint64_t(k.force_kv_indexed_mode) << 4) | (uint64_t(k.prev_kv_indexed) << 6) |
+                       (uint64_t(k.force_host_compute) << 7) | (uint64_t(k.host_tiers_fixed) << 8) |
+                       (uint64_t(k.single_copy_experts) << 9) | (uint64_t(k.pageable_weights_only) << 10) |
+                       (uint64_t(k.decode_streamed_weights) << 11) | (uint64_t(k.decode_stream_all) << 12));
+  h = fnv1a_mix(h, uint64_t(k.kv_format));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_sessions)));
   h = fnv1a_mix(h, k.dense_cpu_fits_hash);
   h = fnv1a_mix(h, uint64_t(k.round_width));
@@ -735,7 +736,9 @@ size_t UnifiedPlanner::WideCacheKeyHash::operator()(const WideCacheKey& k) const
   h = fnv1a_mix(h, k.speeds_version);
   h = fnv1a_mix(h, k.price_revision);
   h = fnv1a_mix(h, uint64_t(k.active_classes_mask));
-  h = fnv1a_mix(h, uint64_t(k.kv_fp8) | (uint64_t(k.kv_draft) << 1) | (uint64_t(k.speculation) << 2));
+  h = fnv1a_mix(h, uint64_t(k.kv_format == kv_storage::KvFormat::fp8) | (uint64_t(k.kv_draft) << 1) |
+                       (uint64_t(k.speculation) << 2));
+  h = fnv1a_mix(h, uint64_t(k.kv_format));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
   const PassSplitKey& ps = k.passes;
   h = fnv1a_mix(h, uint64_t(ps.present) | (uint64_t(ps.prefill_snapshot) << 1) | (uint64_t(ps.limits_frozen) << 2));
@@ -860,7 +863,7 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   ckey.session_id = req.work.session_id;
   ckey.kv_geometry = kv_geometries_.key_of(request_kv_geometry(req));
   ckey.kv_price = kv_geometry_price_of(request_kv_geometry(req).get());
-  ckey.kv_fp8 = req.work.kv_fp8;
+  ckey.kv_format = req.work.kv_format;
   ckey.kv_draft = req.work.kv_draft;
   ckey.force_kv_indexed_mode = force_mode;
   ckey.prev_kv_indexed = req.state.active_kv_indexed;
@@ -3106,7 +3109,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   wkey.speeds_version = speeds_ver;
   wkey.price_revision = req.speeds ? req.speeds->price_revision : 0;
   wkey.active_classes_mask = req.state.active_classes_mask;
-  wkey.kv_fp8 = req.work.kv_fp8;
+  wkey.kv_format = req.work.kv_format;
   wkey.kv_draft = req.work.kv_draft;
   wkey.speculation = req.work.speculation;
   wkey.expert_group_size = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;

@@ -384,7 +384,7 @@ void test_loop_dedupe() {
   attn.weights.push_back(weight("qkvo", 16 * kMiB, interfaces::ObjectKind::dense_weights));
   interfaces::PortDecl kv;
   interfaces::KvCache cache;
-  cache.n_kv = 2, cache.head_dim = 64, cache.allow_fp8 = false;
+  cache.n_kv = 2, cache.head_dim = 64, cache.allow_scaled = false;
   kv.data = cache;
   attn.states.push_back(kv);
   ModuleNode moe;

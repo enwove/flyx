@@ -107,12 +107,18 @@ struct EngineOptions {
   // Requested prefill width. Zero lets the planner choose the split for each prompt.
   int prefill_chunk = 0;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
+  // FLYX_KV_NVFP4 (opt-in 4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head),
   // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: FLYX_KV_FP8 on every architecture whose kernels support
   // FP8 K/V (interfaces::Model::kv_fp8_by_default), else FLYX_KV_16 (Gemma 4, whose global layers use head dim 512
   // without FP8 K/V kernels yet).  The default's FP8 is a preference: where the backend refuses FP8 caches for the
   // model's shapes (a plain -1 from its open), the load opens it with FLYX_KV_16 and leaves that here, while an
-  // explicit FLYX_KV_FP8 refuses the load.
+  // explicit FLYX_KV_FP8 or FLYX_KV_NVFP4 refuses the load.
   int kv = FLYX_KV_DEFAULT;
+  kv_storage::KvFormat kv_format() const {
+    return kv == FLYX_KV_NVFP4 ? kv_storage::KvFormat::nvfp4
+           : kv == FLYX_KV_FP8 ? kv_storage::KvFormat::fp8
+                               : kv_storage::KvFormat::binary16;
+  }
   // Where the K/V caches go: GPU memory first, then page-locked host memory the GPU reads over the
   // bus (the same bits; decoding past the GPU's part reads the rest over the bus every step).  kv_gpu: positions
   // kept on the GPU at most (-1: as many as fit).  kv_ram: bytes of host memory for the rest (-1: what the machine

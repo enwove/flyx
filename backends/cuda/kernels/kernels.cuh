@@ -1219,7 +1219,18 @@ struct KvRef {
   // A pass's writes go to host memory too (K/V past the device part, a copy in host memory): the writer fences them
   // (host_writes_done) before it ends.
   bool host_writes = false;
-  __host__ __device__ bool fp8() const { return ks != nullptr; }
+  // Data-plane format when ks != nullptr: fp8 (default for legacy {k, v, ks, vs} initializers) or nvfp4.
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;
+  __host__ __device__ bool scaled() const { return ks != nullptr; }
+  __host__ __device__ bool nvfp4() const { return fmt == kv_storage::KvFormat::nvfp4; }
+  __host__ __device__ bool fp8() const { return ks != nullptr && fmt != kv_storage::KvFormat::nvfp4; }
+  __host__ __device__ kv_storage::KvFormat format() const {
+    return nvfp4() ? kv_storage::KvFormat::nvfp4
+                   : (ks != nullptr ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16);
+  }
+  __host__ __device__ static int nvfp4_row(int nkv, int hd) {
+    return int(kv_storage::row_bytes(nkv, hd, kv_storage::KvFormat::nvfp4));
+  }
   // Whether the low-bit copy has the compact layout (the strata kernels' Compact): head dim 256 at three bits in 24
   // words a position, the codes of dimensions 240 to 255 in the words' spare bits 15 and 31 (pack_strata_words).
   __host__ __device__ bool compact(int hd) const { return hd == 256 && bits == 3 && words == 24; }
@@ -1433,6 +1444,8 @@ bool attention_block_head_dim(int hd);
 int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an FP8 cache of this shape.
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
+// Whether decode, verification and prefill can read an NVFP4 cache of this shape.
+bool kv_nvfp4_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 
 // YaRN rotary frequency scaling (ABI 76): active when factor > 1.0 (default: inactive / plain RoPE).
 struct RopeYaRN {

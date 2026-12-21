@@ -76,24 +76,11 @@ __device__ __forceinline__ void e2m1x4_to_f32x4_hw(uint16_t w, float out[4]) {
 }
 
 // ---- quantize_rows_nvfp4's rounding, step by step (the row quantizers and the fused norm, norm_nvfp4.cu, call these:
-// the same operations whichever thread holds which values) ----
-// A row's scale g = kNvfp4RowRange / max|x| from its largest magnitude amax (1 for a row of zeros); the row factor the
-// kernels store is nvfp4_row_inv(g) = 1 / g.
-__device__ __forceinline__ float nvfp4_row_scale(float amax) {
-  return amax > 0.f ? __fdiv_rn(kNvfp4RowRange, amax) : 1.f;
-}
-__device__ __forceinline__ float nvfp4_row_inv(float gs) { return __fdiv_rn(1.f, gs); }
-// A 16-value block under its row's scale gs, from its largest magnitude bmax: its e4m3 scale byte, that byte's value,
-// and the factor each of its values is multiplied by before the e2m1 rounding (gs / value, 0 for a zero scale).
-struct Nvfp4Block {
-  uint8_t sc;
-  float sv, fac;
-};
-__device__ __forceinline__ Nvfp4Block nvfp4_block(float bmax, float gs) {
-  const uint8_t sc = nvfp4_block_scale(bmax, gs);
-  const float sv = e4m3_to_float(sc);
-  return {sc, sv, sv > 0.f ? __fdiv_rn(gs, sv) : 0.f};
-}
+// the same operations whichever thread holds which values; portable row/block helpers live in common/device.cuh) ----
+using ::flyx::cuda::nvfp4_row_scale;
+using ::flyx::cuda::nvfp4_row_inv;
+using ::flyx::cuda::Nvfp4Block;
+using ::flyx::cuda::nvfp4_block;
 // Four consecutive values of a block, each times the block's factor, as their packed e2m1 codes (the first value in
 // the low nibble of the low byte), f32x4_to_e2m1x4_hw's conversions.
 __device__ __forceinline__ uint16_t nvfp4_codes4(float a0, float a1, float a2, float a3, float fac) {

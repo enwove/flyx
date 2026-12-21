@@ -122,7 +122,7 @@ ManifestRequest primary_request(int rows, bool speculation) {
   r.pass_rows = rows;
   r.context = rows;
   r.speculation = speculation;
-  r.kv_fp8 = false;
+  r.kv_format = kv_storage::KvFormat::binary16;
   return r;
 }
 
@@ -141,11 +141,11 @@ void test_target_weight_view() {
   models::common::ModelTreeBuilder builder;
   builder.add_packed_experts(moe, 0, "L0", 3, 2, 100, FLYX_DT_GGML_Q8_0);
   auto& local = std::get<interfaces::KvCache>(body.children[1].children[0].states.front().data);
-  local.allow_fp8 = false;
+  local.allow_scaled = false;
   local.window = 32;
 
   ManifestRequest req;
-  req.kv_fp8 = true;
+  req.kv_format = kv_storage::KvFormat::fp8;
   req.speculation = true;
   req.expert_group = 8;
   interfaces::ManifestGenOptions options;

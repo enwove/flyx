@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "core/interfaces/kv_indexer.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx::interfaces {
 
@@ -408,7 +409,7 @@ struct ManifestRequest {
   bool speculation = false; // a drafter takes part (feature taps exist; the drafter is a step)
   bool kv_draft = false;    // session may declare a KV indexer (e.g. Strata 2-bit draft) on global layers
   bool kv_indexed = false;  // this pass/round actively runs indexed sparse attention (reads kv_draft + sparse kv_exact)
-  bool kv_fp8 = true;       // global layers' exact K/V in FP8
+  kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;  // global layers' exact K/V format
   int expert_group = 8;     // experts a residency group holds
   int graph_kernel_nodes = 0;  // plan key only, graph storage is in flyx_seq_size.unpaged_device
   // The mover's staging, as the plan sizes it (objects of the mover, priced like any other).

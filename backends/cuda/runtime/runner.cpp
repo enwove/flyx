@@ -156,11 +156,11 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
         const int rows =
             kb.swa_ring ? window_ring_keep_rows(kb.ring, kb.sink, ring_window(kb, ks)) : kb.qsa_ckp_rows();
         if (rows <= 0) break;
-        const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
-        const size_t bytes = size_mul(size_mul(size_mul(rows, ks.nkv), ks.hd), elem);
+        const size_t row = size_t(kv_storage::row_bytes(ks.nkv, ks.hd, ks.fmt));
+        const size_t bytes = size_mul(rows, row);
         kb.ckp_k[c] = take_raw(bytes);
         kb.ckp_v[c] = take_raw(bytes);
-        if (ks.fp8) {
+        if (ks.scaled()) {
           const size_t sbytes = size_mul(size_mul(rows, ks.nkv), sizeof(float));
           kb.ckp_ks[c] = take(sbytes);
           kb.ckp_vs[c] = take(sbytes);
@@ -221,8 +221,7 @@ void copy_ring_window(flyx_seq* s, int c, size_t i, int pos, Move&& move, MovePa
   const KvSpec& ks = s->m->states.kv[i];
   const WindowKeep keep = window_ring_keep(pos, kb.sink, ring_window(kb, ks));
   if (keep.rows() <= 0) return;
-  const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
-  const size_t row = size_t(ks.nkv) * size_t(ks.hd) * elem, scales = size_t(ks.nkv) * sizeof(float);
+  const size_t row = size_t(kv_storage::row_bytes(ks.nkv, ks.hd, ks.fmt)), scales = size_t(ks.nkv) * sizeof(float);
   const bool paged = kb.paged_k_id >= 0 && kb.paged_v_id >= 0 && s->m->paged;
   auto rows = [&](int host_row, int slot, int n) {
     if (n <= 0) return;
@@ -230,7 +229,7 @@ void copy_ring_window(flyx_seq* s, int c, size_t i, int pos, Move&& move, MovePa
     if (paged) {
       move_paged(kb.paged_k_id, size_t(slot) * row, at(kb.ckp_k[c], size_t(host_row) * row), size_t(n) * row);
       move_paged(kb.paged_v_id, size_t(slot) * row, at(kb.ckp_v[c], size_t(host_row) * row), size_t(n) * row);
-      if (ks.fp8) {
+      if (ks.scaled()) {
         move_paged(kb.paged_k_id, kb.paged_k_scale_off + size_t(slot) * scales,
                    at(kb.ckp_ks[c], size_t(host_row) * scales), size_t(n) * scales);
         move_paged(kb.paged_v_id, kb.paged_v_scale_off + size_t(slot) * scales,
@@ -240,7 +239,7 @@ void copy_ring_window(flyx_seq* s, int c, size_t i, int pos, Move&& move, MovePa
     }
     move(at(kb.ckp_k[c], size_t(host_row) * row), at(kb.k, size_t(slot) * row), size_t(n) * row);
     move(at(kb.ckp_v[c], size_t(host_row) * row), at(kb.v, size_t(slot) * row), size_t(n) * row);
-    if (ks.fp8) {
+    if (ks.scaled()) {
       move(at(kb.ckp_ks[c], size_t(host_row) * scales), at(kb.ks, size_t(slot) * scales), size_t(n) * scales);
       move(at(kb.ckp_vs[c], size_t(host_row) * scales), at(kb.vs, size_t(slot) * scales), size_t(n) * scales);
     }
@@ -326,15 +325,15 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
       paged::SparseKvHome ckp;
       ckp.k = static_cast<uint8_t*>(kb.ckp_k[c]);
       ckp.v = static_cast<uint8_t*>(kb.ckp_v[c]);
-      ckp.ks = ks.fp8 ? kb.ckp_ks[c] : nullptr;
-      ckp.vs = ks.fp8 ? kb.ckp_vs[c] : nullptr;
-      ckp.row = size_t(ks.nkv) * size_t(ks.hd) * (ks.fp8 ? 1 : sizeof(kv16));
+      ckp.ks = ks.fp8() ? kb.ckp_ks[c] : nullptr;
+      ckp.vs = ks.fp8() ? kb.ckp_vs[c] : nullptr;
+      ckp.row = size_t(kv_storage::row_bytes(ks.nkv, ks.hd, ks.fmt));
       ckp.nkv = ks.nkv;
       ckp.origin = win_lo;
       ckp.tier = paged::home_tier(/*pageable=*/false, /*host_in_place=*/true);
       const KvRef cells = kb.ref();
       // The mover skips a missing plane, where a copy of it failed before.
-      if (!ckp.k || !ckp.v || (ks.fp8 && (!ckp.ks || !ckp.vs || !cells.ks || !cells.vs)))
+      if (!ckp.k || !ckp.v || (ks.fp8() && (!ckp.ks || !ckp.vs || !cells.ks || !cells.vs)))
         throw std::logic_error("a QSA checkpoint without its planes");
       paged::move_home_rows(ckp, cells, win_lo, pos, /*to_host=*/save, s->st, paged::paged_lanes(s->m));
     }
@@ -616,7 +615,7 @@ void tree_kv_table(flyx_seq* s, const flyx_plan* p) {
   for (int i : p->tree_kv) {
     const KvBuf& b = s->kv[size_t(i)];
     const KvSpec& k = s->m->states.kv[size_t(i)];
-    const int bytes = k.nkv * k.hd * (k.fp8 ? 1 : 2);
+    const int bytes = int(kv_storage::row_bytes(k.nkv, k.hd, k.fmt));
     kv.push_back(KvRows{bytes, k.nkv, b.ref()});
     most = std::max(most, bytes);
   }
@@ -3429,7 +3428,7 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
         mix(uint64_t(k.layers));
         mix(uint64_t(k.nkv));
         mix(uint64_t(k.hd));
-        mix(k.fp8);
+        mix(uint64_t(k.fmt));
         const KvBuf& b = s->kv[i];
         if (k.window) mix(uint64_t(k.window) << 32 | 79);
         // A ring whose window and sink are saved by position: any ring of that window and sink loads it.
@@ -3492,7 +3491,8 @@ uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
   auto kv_part = [&](size_t i) {
     const KvSpec& k = s->m->states.kv[i];
     const KvBuf& b = s->kv[i];
-    const uint64_t per_pos = uint64_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)) + (k.fp8 ? k.nkv * sizeof(float) : 0);
+    const uint64_t per_pos = uint64_t(kv_storage::row_bytes(k.nkv, k.hd, k.fmt)) +
+                             (k.scaled() ? uint64_t(k.nkv) * sizeof(float) : 0);
     if (b.qsa_host() && b.qsa.packed_host()) {
       const QsaCache& qc = b.qsa;
       const uint64_t exact_per_pos = 2 * per_pos;
@@ -3501,7 +3501,7 @@ uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
       const int host_lo = std::max(begin, qc.sink);
       const uint64_t host_n = pos > host_lo ? uint64_t(pos - host_lo) : 0;
       const uint64_t host_per_pos =
-          uint64_t(qc.host_k_row) + uint64_t(qc.host_v_row) + (k.fp8 ? 2ull * uint64_t(k.nkv) * sizeof(float) : 0);
+          uint64_t(qc.host_k_row) + uint64_t(qc.host_v_row) + (k.fp8() ? 2ull * uint64_t(k.nkv) * sizeof(float) : 0);
       const int win_lo = std::max(qc.sink, pos - qc.exact_window);
       const uint64_t win_n = pos > win_lo ? uint64_t(pos - win_lo) : 0;
       n += sink_n * exact_per_pos + host_n * host_per_pos + win_n * exact_per_pos;
@@ -3568,7 +3568,7 @@ bool kv_routed(const flyx_seq* s, const KvBuf& b, const KvSpec& k) {
   uint8_t* kb = objs.current_device_base_ptr(b.paged_k_id);
   uint8_t* vb = objs.current_device_base_ptr(b.paged_v_id);
   if (static_cast<uint8_t*>(b.k) != kb || static_cast<uint8_t*>(b.v) != vb) return false;
-  if (!k.fp8) return true;
+  if (!k.scaled()) return true;
   return b.paged_k_scale_off > 0 && b.paged_v_scale_off > 0 &&
          reinterpret_cast<uint8_t*>(b.ks) == kb + b.paged_k_scale_off &&
          reinterpret_cast<uint8_t*>(b.vs) == vb + b.paged_v_scale_off;
@@ -3626,7 +3626,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
     // the last ring positions there.
     const int first = b.ring ? 0 : begin, end = b.ring ? std::min(pos, b.ring) : pos;
     const int slots = b.ring ? b.ring : s->cap;
-    const size_t elem = k.fp8 ? 1 : sizeof(kv16), width = size_t(k.nkv) * k.hd;
+    const size_t row_bytes = size_t(kv_storage::row_bytes(k.nkv, k.hd, k.fmt));
     const bool routed = kv_routed(s, b, k);
     auto copy_page = [&](void* ptr, size_t bytes) {
       if (unmapped) return;  // pageable host pages
@@ -3643,14 +3643,13 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
     if (b.qsa_host()) {  // in host memory (qsa_settle before a save; qsa_resync after a load), in a cache's layout
       const QsaCache& qc = b.qsa;
       if (qc.packed_host()) {
-        const size_t row_bytes = width * elem;
         const size_t sc_bytes = size_t(k.nkv) * sizeof(float);
         const int sink_lo = std::min(first, qc.sink), sink_hi = std::min(end, qc.sink);
         if (sink_hi > sink_lo) {
           const size_t cnt = size_t(sink_hi - sink_lo);
           copy(static_cast<uint8_t*>(b.k) + size_t(sink_lo) * row_bytes, cnt * row_bytes);
           copy(static_cast<uint8_t*>(b.v) + size_t(sink_lo) * row_bytes, cnt * row_bytes);
-          if (k.fp8) {
+          if (k.fp8()) {
             copy(b.ks + size_t(sink_lo) * k.nkv, cnt * sc_bytes);
             copy(b.vs + size_t(sink_lo) * k.nkv, cnt * sc_bytes);
           }
@@ -3662,7 +3661,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
                     cnt * size_t(qc.host_k_row));
           copy_page(static_cast<uint8_t*>(qc.host_v) + size_t(host_lo) * size_t(qc.host_v_row),
                     cnt * size_t(qc.host_v_row));
-          if (k.fp8) {
+          if (k.fp8()) {
             copy_page(qc.host_ks + size_t(host_lo) * k.nkv, cnt * sc_bytes);
             copy_page(qc.host_vs + size_t(host_lo) * k.nkv, cnt * sc_bytes);
           }
@@ -3673,7 +3672,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
           if (save) {
             copy(b.ckp_k[c], size_t(win_n) * row_bytes);
             copy(b.ckp_v[c], size_t(win_n) * row_bytes);
-            if (k.fp8) {
+            if (k.fp8()) {
               copy(b.ckp_ks[c], size_t(win_n) * sc_bytes);
               copy(b.ckp_vs[c], size_t(win_n) * sc_bytes);
             }
@@ -3687,7 +3686,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
             };
             load_ring(b.k, row_bytes);
             load_ring(b.v, row_bytes);
-            if (k.fp8) {
+            if (k.fp8()) {
               load_ring(b.ks, sc_bytes);
               load_ring(b.vs, sc_bytes);
             }
@@ -3698,9 +3697,9 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
       auto part = [&](void* base, size_t unit) {
         copy_page(static_cast<uint8_t*>(base) + size_t(first) * unit, size_t(end - first) * unit);
       };
-      part(qc.host_k, width * elem);
-      part(qc.host_v, width * elem);
-      if (k.fp8) {
+      part(qc.host_k, row_bytes);
+      part(qc.host_v, row_bytes);
+      if (k.fp8()) {
         part(qc.host_ks, k.nkv * sizeof(float));
         part(qc.host_vs, k.nkv * sizeof(float));
       }
@@ -3710,11 +3709,11 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
       // A ring's sink and the window before pos, by position (window_ring_keep): saved from the checkpoint's copy,
       // which holds them in that order; loaded to the slots this session's ring keeps those positions in.
       const WindowKeep keep = window_ring_keep(pos, b.sink, ring_window(b, k));
-      const size_t row = width * elem, scales = size_t(k.nkv) * sizeof(float);
+      const size_t row = row_bytes, scales = size_t(k.nkv) * sizeof(float);
       if (save) {
         copy(b.ckp_k[c], size_t(keep.rows()) * row);
         copy(b.ckp_v[c], size_t(keep.rows()) * row);
-        if (k.fp8) {
+        if (k.scaled()) {
           copy(b.ckp_ks[c], size_t(keep.rows()) * scales);
           copy(b.ckp_vs[c], size_t(keep.rows()) * scales);
         }
@@ -3733,7 +3732,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
         };
         load(b.k, row, b.paged_k_id, 0);
         load(b.v, row, b.paged_v_id, 0);
-        if (k.fp8) {
+        if (k.scaled()) {
           load(b.ks, scales, b.paged_k_id, b.paged_k_scale_off);
           load(b.vs, scales, b.paged_v_id, b.paged_v_scale_off);
         }
@@ -3744,13 +3743,13 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
           const int split = std::clamp(b.device_positions, first, end);
           auto split_kv = [&](void* dev, uint8_t* page) {
             if (first < split)
-              copy(static_cast<uint8_t*>(dev) + size_t(first) * width * elem, size_t(split - first) * width * elem);
+              copy(static_cast<uint8_t*>(dev) + size_t(first) * row_bytes, size_t(split - first) * row_bytes);
             if (split < end)
-              copy_page(page + size_t(split - b.device_positions) * width * elem, size_t(end - split) * width * elem);
+              copy_page(page + size_t(split - b.device_positions) * row_bytes, size_t(end - split) * row_bytes);
           };
           split_kv(b.k, b.k_page);
           split_kv(b.v, b.v_page);
-          if (k.fp8) {
+          if (k.scaled()) {
             auto split_sc = [&](float* dev, float* page) {
               if (first < split) copy(dev + size_t(first) * k.nkv, size_t(split - first) * k.nkv * sizeof(float));
               if (split < end)
@@ -3762,12 +3761,12 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
           }
           continue;
         }
-        const size_t offset = (size_t(l) * b.layer_stride + size_t(first) * width) * elem;
-        const size_t bytes = size_t(end - first) * width * elem;
+        const size_t offset = (size_t(l) * size_t(slots) + size_t(first)) * row_bytes;
+        const size_t bytes = size_t(end - first) * row_bytes;
         if (routed) {  // the planes' data from offset 0, its scales from paged_*_scale_off (kv_plane_fit.h)
           copy(static_cast<uint8_t*>(b.k) + offset, bytes, {b.paged_k_id, offset});
           copy(static_cast<uint8_t*>(b.v) + offset, bytes, {b.paged_v_id, offset});
-          if (k.fp8) {
+          if (k.scaled()) {
             const size_t sc_off = (size_t(l) * slots + first) * k.nkv * sizeof(float);
             const size_t sc_bytes = size_t(end - first) * k.nkv * sizeof(float);
             copy(reinterpret_cast<uint8_t*>(b.ks) + sc_off, sc_bytes, {b.paged_k_id, b.paged_k_scale_off + sc_off});
@@ -3777,7 +3776,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
         }
         copy(static_cast<uint8_t*>(b.k) + offset, bytes);
         copy(static_cast<uint8_t*>(b.v) + offset, bytes);
-        if (k.fp8 && b.ks_host) {  // the device part's scales, then the others' from host memory
+        if (k.scaled() && b.ks_host) {  // the device part's scales, then the others' from host memory
           const int split = std::clamp(b.device_positions, first, end);
           auto scales = [&](float* device, float* far) {
             if (first < split) copy(device + size_t(first) * k.nkv, size_t(split - first) * k.nkv * sizeof(float));
@@ -3785,7 +3784,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
           };
           scales(b.ks, b.ks_host);
           scales(b.vs, b.vs_host);
-        } else if (k.fp8) {
+        } else if (k.scaled()) {
           const size_t offset_scales = (size_t(l) * slots + first) * k.nkv;
           copy(b.ks + offset_scales, size_t(end - first) * k.nkv * sizeof(float));
           copy(b.vs + offset_scales, size_t(end - first) * k.nkv * sizeof(float));
@@ -3970,8 +3969,8 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
           const size_t data = size_t(h.begin) * b.row, sc = size_t(h.begin) * size_t(k.nkv) * sizeof(float);
           const PagedSpan prefix[] = {{b.paged_k_id, 0, data},
                                       {b.paged_v_id, 0, data},
-                                      {b.paged_k_id, b.paged_k_scale_off, k.fp8 ? sc : 0},
-                                      {b.paged_v_id, b.paged_v_scale_off, k.fp8 ? sc : 0}};
+                                      {b.paged_k_id, b.paged_k_scale_off, k.scaled() ? sc : 0},
+                                      {b.paged_v_id, b.paged_v_scale_off, k.scaled() ? sc : 0}};
           for (const PagedSpan& p : prefix)
             if (p.bytes && paged::paged_range_home(s->m, p.tid, p.offset, p.bytes) == paged::PagedHome::none)
               return fail("snapshot_load: a delta from " + std::to_string(h.begin) + " keeps paged object '" +

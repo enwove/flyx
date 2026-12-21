@@ -1326,7 +1326,7 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
   interfaces::SessionBinding sb;
   sb.session_id = s.plan_session_id();
   sb.pos_begin = pos_begin;
-  sb.kv_fp8 = (e.options().kv == FLYX_KV_FP8);
+  sb.kv_format = e.options().kv_format();
   sb.kv_draft = e.uses_kv_indexer();
   sb.speculation = e.has_drafter();
   sb.expert_group_size = e.default_expert_group_size();

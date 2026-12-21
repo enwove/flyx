@@ -1166,6 +1166,7 @@ flyx::cuda::KvRef flyx_seq::window_before(const KvBuf& kb, int w0, int w1, int r
     if (w1 > position) window_stage(kb, w0, w1, parity, rows, kStagePass, kStageBlocksAll, s);
   }
   KvRef r{shifted(kb.wk[parity], w0, kb.row), shifted(kb.wv[parity], w0, kb.row), kb.ks, kb.vs};
+  r.fmt = kb.fmt;
   if (kb.ks_host || kb.ks_page) {  // the window's scales past the device part, staged with it
     r.ks_far = kb.scales_from(kb.wks[parity], w0), r.vs_far = kb.scales_from(kb.wvs[parity], w0);
     r.scale_split = kb.device_positions;

@@ -6319,6 +6319,19 @@ int main(int argc, char** argv) {
             check(int(ref.first.size()) == n && ref == mapped,
                   "mapped wide prefill: identical tokens and logits after " + std::to_string(n) + " tokens");
           }
+          // Phase 1 NVFP4 refusal: relative attention reads FP8 or binary16 K/V only.
+          {
+            EngineOptions eo;
+            eo.backend = "cuda";
+            eo.max_ctx = 512;
+            eo.speculative = false;
+            eo.kv = FLYX_KV_NVFP4;
+            Engine e4;
+            std::string err4;
+            check(!e4.load(path.string(), eo, &err4) &&
+                      err4.find("Inkling-2's relative attention reads FP8 or binary16 K/V") != std::string::npos,
+                  "Inkling-2 refuses --kv nvfp4 with an explicit message: " + err4);
+          }
         }
       }
       }  // wide

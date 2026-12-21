@@ -52,7 +52,13 @@ flyx_engine* flyx_load(const char* path, const flyx_load_options* opts, flyx_err
       if (opts->drafter) o.drafter = opts->drafter;
       if (opts->width > 0) o.width = opts->width;
       if (opts->prefill_chunk > 0) o.prefill_chunk = opts->prefill_chunk;
-      if (opts->kv == FLYX_KV_FP8 || opts->kv == FLYX_KV_16) o.kv = opts->kv;
+      if (opts->kv == FLYX_KV_DEFAULT || opts->kv == FLYX_KV_FP8 || opts->kv == FLYX_KV_16 ||
+          opts->kv == FLYX_KV_NVFP4) {
+        o.kv = opts->kv;
+      } else {
+        set_err(err, "kv: unknown value " + std::to_string(opts->kv));
+        return nullptr;
+      }
       if (opts->backend_options) o.backend_options = opts->backend_options;
       if (opts->activations) o.activations = opts->activations;
       if (opts->chat_template) o.chat_template = opts->chat_template;

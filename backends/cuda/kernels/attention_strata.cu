@@ -2572,6 +2572,7 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
                       float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
                       float* partial, int slots, const Launch& L, int from, cudaEvent_t second_ready,
                       const DevParams* P_hot, RelStrata rel, const StrataChunks* chunks) {
+  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: strata attention does not support NVFP4 K/V caches");
   if (chunks && chunks->n > 0 && second_ready)
     throw std::logic_error("flyx-cuda: strata attention of a copy in chunks waits for each chunk, not a second half");
   if (!strata_supported(nh, nkv, hd, kv.bits))  // the backend refuses other shapes at load (strata_supported)

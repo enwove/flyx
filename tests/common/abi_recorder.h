@@ -321,7 +321,7 @@ inline int open(const flyx_model_desc* model, const flyx_open_options* opts, fly
   }
   // cpu_cap, cpu_brand, cpu_quota_milli and the PLE rooms are the machine's: left out.
   if (opts)
-    o << " opts{ctx=" << opts->max_ctx << " kv_fp8=" << opts->kv_fp8 << " options=\""
+    o << " opts{ctx=" << opts->max_ctx << " kv_format=" << opts->kv_format << " options=\""
       << (opts->options ? opts->options : "") << "\" vision=" << opts->vision_device << "/" << opts->vision_quant
       << " draft_weights=" << opts->draft_weights << " auto_from=" << opts->lock_auto_from << "/" << opts->auto_from
       << " ple=" << opts->ple_placement << " round_rows=" << opts->round_rows

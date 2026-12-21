@@ -16,6 +16,7 @@
 
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx::interfaces::op_sizing {
 
@@ -88,12 +89,10 @@ inline double expected_expert_touch_share(int rows, int top_k, int n_experts) {
 // Default backend session rows_cap before plan lowering.
 constexpr int64_t kDefaultRingSessionRowsCap = 256;
 
-// Exact K/V bytes for one sequence position (K + V, plus per-head float32 scales when FP8).
-inline uint64_t kv_exact_row_bytes(int n_kv, int head_dim, bool fp8) {
+// Exact K/V bytes for one sequence position (K + V, plus per-head float32 scales when scaled).
+inline uint64_t kv_exact_row_bytes(int n_kv, int head_dim, kv_storage::KvFormat fmt) {
   if (n_kv <= 0 || head_dim <= 0) return 0;
-  const uint64_t kvd = uint64_t(n_kv) * uint64_t(head_dim);
-  return fp8 ? (2ull * kvd * sizeof(uint8_t) + 2ull * uint64_t(n_kv) * sizeof(float))
-             : (2ull * kvd * sizeof(uint16_t));
+  return 2ull * (kv_storage::row_bytes(n_kv, head_dim, fmt) + kv_storage::scale_row_bytes(n_kv, fmt));
 }
 
 // Exact Strata 2..4-bit tile sizing (words per KV head per position).

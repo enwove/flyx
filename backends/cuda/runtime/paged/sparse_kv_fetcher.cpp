@@ -298,6 +298,8 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
   for (size_t i = 0; i < s->kv.size(); ++i) {
     const KvBuf& kb = s->kv[i];
     if (kb.paged_k_id < 0 || kb.paged_v_id < 0 || kb.paged_draft_id < 0 || kb.kq == nullptr) continue;
+    if (kb.fmt == kv_storage::KvFormat::nvfp4)
+      throw std::logic_error("cuda: SparseKvFetcher does not support NVFP4 K/V caches");
     if (classify(rt, kb) != interfaces::SparseKvTier::pageable_staged) continue;
     want_layers.push_back(int(i));
     nkv_most = std::max(nkv_most, kb.nkv);

@@ -70,11 +70,11 @@ inline Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4T
     return out;
   }
   const int64_t kv_cap = q.geometry->kv_cap;
-  // A K/V slot as the request sizes it (KvCache: FP8 on global layers when req.kv_fp8): data plane, then scales.
+  // A K/V slot as the request sizes it (KvCache: scaled on global layers when req.kv_format != binary16): data plane, then scales.
   auto kv_row = [&](const TrunkLayer& L, uint64_t* data, uint64_t* scale) {
-    const bool fp8 = req.kv_fp8 && L.window == 0;
-    *data = u(L.n_kv) * u(L.head_dim) * (fp8 ? 1 : 2);
-    *scale = fp8 ? u(L.n_kv) * sizeof(float) : 0;
+    const kv_storage::KvFormat fmt = L.window == 0 ? req.kv_format : kv_storage::KvFormat::binary16;
+    *data = kv_storage::row_bytes(L.n_kv, L.head_dim, fmt);
+    *scale = kv_storage::scale_row_bytes(L.n_kv, fmt);
   };
 
   uint64_t declared = 0, want = t.embed_bytes + t.head_object_bytes();

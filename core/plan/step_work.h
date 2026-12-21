@@ -12,6 +12,7 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/unified_planner.h"
 #include "flyx/backend_abi.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx::plan {
 
@@ -69,10 +70,11 @@ struct PrefillPassWork {
 // Immutable per-model exact work calculator shared by probe_hardware, UnifiedPlanner, ResidencySolver, and telemetry.
 class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkModel> {
  public:
-  static std::shared_ptr<ExactStepWorkModel> from_desc(const flyx_model_desc& desc,
-                                                       std::span<const flyx_node> prefill_program,
-                                                       bool kv_fp8 = false);
-  static std::shared_ptr<ExactStepWorkModel> from_model(const interfaces::Model& model, bool kv_fp8 = false);
+  static std::shared_ptr<ExactStepWorkModel> from_desc(
+      const flyx_model_desc& desc, std::span<const flyx_node> prefill_program,
+      kv_storage::KvFormat kv_format = kv_storage::KvFormat::binary16);
+  static std::shared_ptr<ExactStepWorkModel> from_model(
+      const interfaces::Model& model, kv_storage::KvFormat kv_format = kv_storage::KvFormat::binary16);
 
   bool valid() const { return !visits_.empty() || head_bytes_ > 0.0 || embed_bytes_ > 0.0; }
   int visit_count() const { return int(visits_.size()); }

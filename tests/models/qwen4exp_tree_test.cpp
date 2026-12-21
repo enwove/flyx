@@ -181,7 +181,7 @@ ManifestRequest round_at(int64_t pos, int64_t context, bool kv_fp8 = true) {
   r.round_rows = 1;
   r.pos_begin = pos;
   r.context = context;
-  r.kv_fp8 = kv_fp8;
+  r.kv_format = kv_fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16;
   return r;
 }
 
@@ -982,7 +982,7 @@ void check_round(const std::string& m, const Qwen4Trunk& t, const Qwen4Manifest&
       }
       if (o.kind != ObjectKind::kv_exact || !L) continue;
       ++kv_uses;
-      const bool fp8 = req.kv_fp8 && L->window == 0;
+      const bool fp8 = req.kv_format == kv_storage::KvFormat::fp8 && L->window == 0;
       const uint64_t prow = uint64_t(L->n_kv) * uint64_t(L->head_dim) * (fp8 ? 1 : 2);
       const uint64_t srow = fp8 ? uint64_t(L->n_kv) * 4 : 0;
       const bool scale_plane = use.offset != 0;
@@ -996,7 +996,7 @@ void check_round(const std::string& m, const Qwen4Trunk& t, const Qwen4Manifest&
     if (want == StepKind::head) weights_ok = weights_ok && head == 1 && reads == 1;
     if (L) {
       const bool paged = q.kv_home[size_t(L->layer)] == Qwen4KvHome::paged_object;
-      const int planes = req.kv_fp8 && L->window == 0 ? 4 : 2;
+      const int planes = req.kv_format == kv_storage::KvFormat::fp8 && L->window == 0 ? 4 : 2;
       kv_ok = kv_ok && kv_uses == (paged ? planes : 0);
       weights_ok = weights_ok && dense == 1 && experts == (L->moe ? (L->n_experts + 7) / 8 : 0);
       hidden_ok = hidden_ok && reads == 1 && writes == 1;
@@ -1034,7 +1034,7 @@ void check_mixed(const std::string& m, const Qwen4Trunk& t, const ModuleNode& tr
     check(refused_with(q, "without an indexer"), at + ": a hosted QSA cache without an indexer refused: " + q.reason());
   }
   ManifestRequest pre = continuation(37, 16, 11, ctx), dec = round_at(48, ctx, kv_fp8);
-  pre.kv_fp8 = kv_fp8;
+  pre.kv_format = kv_fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16;
   for (const ManifestRequest& r : {pre, dec}) {
     const std::string there = at + (r.phase == ManifestPhase::decode ? " decode" : " prefill");
     const Qwen4Manifest all = generate_qwen4_manifest(tree, t, bound(r, paged), ManifestGenOptions{});
@@ -1108,7 +1108,7 @@ void check_decode(const std::string& m, const Qwen4Trunk& t, const ModuleNode& t
   const Geometry geo = session(t, ctx, KvHome::paged, wide_rows);
   ManifestGenOptions opts;
   ManifestRequest pre = continuation(37, 16, 11, ctx);
-  pre.kv_fp8 = kv_fp8;
+  pre.kv_format = kv_fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16;
   const Qwen4Manifest p = generate_qwen4_manifest(tree, t, bound(pre, geo), opts);
   check(!p.refused(), at + ": the prefill is generated: " + p.reason());
   if (p.refused()) return;
@@ -1794,7 +1794,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     }
     for (const ManifestRequest& r : {continuation(2, 2, late - 2, cap), continuation(37, 16, 11, cap)}) {
       ManifestRequest fp8 = r;
-      fp8.kv_fp8 = true;
+      fp8.kv_format = kv_storage::KvFormat::fp8;
       const Qwen4Manifest q = generate_qwen4_manifest(tree, t, bound(fp8, paged), opts);
       const bool good = !q.refused() && indexers_match(t, q.gen.manifest) && stamps_match(t, q, true, &stamped);
       if (!good && why.empty()) why = "prompt at " + std::to_string(r.pos_begin) + ": " + q.reason();
@@ -1810,7 +1810,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
   }
 
   // The work model: the description's selection on each QSA attention visit, the manifest's rule.
-  const auto sw = plan::ExactStepWorkModel::from_desc(d, program, /*kv_fp8=*/true);
+  const auto sw = plan::ExactStepWorkModel::from_desc(d, program, kv_storage::KvFormat::fp8);
   bool geometry_ok = sw->visit_count() == int(t.layers.size());
   for (const TrunkLayer& L : t.layers) {
     if (!geometry_ok) break;
@@ -1899,7 +1899,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     for (size_t s = 0; s < q.gen.manifest.steps.size(); ++s)
       kv += sw->estimate_step(q.gen.manifest, int(s), 1, late).kv_read_bytes;
     ManifestRequest pre = continuation(37, 37, late - 37, cap);
-    pre.kv_fp8 = true;
+    pre.kv_format = kv_storage::KvFormat::fp8;
     const Qwen4Manifest p = generate_qwen4_manifest(tree, t, bound(pre, paged), opts);
     double attn = 0.0;
     for (size_t s = 0; s < p.gen.manifest.steps.size(); ++s)
@@ -1916,7 +1916,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     if (b.kind == FLYX_BLOCK_ATTN) b.attn.has_indexer = 0;
   flyx_model_desc plain_desc = d;
   plain_desc.blocks = plain_blocks.data();
-  const auto dense = plan::ExactStepWorkModel::from_desc(plain_desc, program, /*kv_fp8=*/true);
+  const auto dense = plan::ExactStepWorkModel::from_desc(plain_desc, program, kv_storage::KvFormat::fp8);
   const auto strip = [](ResourceManifest man) {
     for (auto& st : man.steps) {
       for (auto& u : st.uses)
@@ -1960,7 +1960,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     plan::UnifiedPlanner planner;
     interfaces::SessionBinding sb;
     sb.context_cap = cap;
-    sb.kv_fp8 = true;
+    sb.kv_format = kv_storage::KvFormat::fp8;
     sb.kv_geometry = g;
     const interfaces::BoundModelTree bm = interfaces::bind_model_tree(tree, sb);
     plan::PlanRequest r;
@@ -1985,7 +1985,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     w.pos_begin = visible - 1;
     w.max_ctx = cap;
     w.is_decode_round = true;
-    w.kv_fp8 = true;
+    w.kv_format = kv_storage::KvFormat::fp8;
     return w;
   };
   auto prompt_work = [&](int rows, int64_t pos) {
@@ -1994,7 +1994,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     w.pos_begin = pos;
     w.max_ctx = cap;
     w.is_decode_round = false;
-    w.kv_fp8 = true;
+    w.kv_format = kv_storage::KvFormat::fp8;
     return w;
   };
   {

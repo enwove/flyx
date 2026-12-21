@@ -2042,6 +2042,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   if (use_stage) flush_strata(ps, kb, nkv, kv);
   if (a.index_state >= 0) {
+    if (kb.ref().nvfp4()) throw std::logic_error("cuda: QSA attention does not read NVFP4 K/V caches");
     const int width = (a.index_heads + 1) * a.index_dim;
     if (a.body_only && !index_proj_done) gemm(rv.b.x, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
     SparseIndex ix{a.index_dim,

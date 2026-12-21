@@ -66,17 +66,19 @@ constexpr float kPScale = 16384.f;   // p into the tensor cores times 2^14, the 
 constexpr int kQueryTop = 14;        // a query vector scaled so its largest |value| is below 2^14
 constexpr int kQueryTop8 = 8;        // ... as e4m3: below 2^8 (e4m3's largest is 448)
 
-// The shared memory a block takes: binary16 key and value tiles, two of each; with FP8 caches one of each (Q8: a
-// value tile only, the scores read the keys' bytes), and the bytes and scales of two tiles staged beside them.
-template <int HD, bool Q8>
-__host__ __device__ constexpr int staged_stride() {  // Q8: a row's bytes padded by 16 (ldmatrix reads 8 rows at one offset)
-  return Q8 ? HD + 16 : HD;
+// The shared memory a block takes: binary16 key and value tiles, two of each; with FP8 or NVFP4 caches one of each
+// (Q8: a value tile only, the scores read the keys' bytes), and the bytes and scales of two tiles staged beside them.
+template <int HD, kv_storage::KvFormat F, bool Q8>
+__host__ __device__ constexpr int staged_stride() {  // Q8: HD+16; NVFP4: HD/2 codes + 16B scale chunk
+  if constexpr (F == kv_storage::KvFormat::nvfp4) return HD / 2 + 16;
+  else return Q8 ? HD + 16 : HD;
 }
-template <int HD, bool FP8, bool Q8>
+template <int HD, kv_storage::KvFormat F, bool Q8>
 constexpr size_t rows_mma_smem() {
+  constexpr bool SCALED = F != kv_storage::KvFormat::binary16;
   constexpr size_t tile = size_t(kTileKeys) * (HD + 8) * sizeof(kv16);
-  constexpr size_t staged = size_t(2) * 2 * kTileKeys * (staged_stride<HD, Q8>() + sizeof(float));
-  return FP8 ? (Q8 ? 1 : 2) * tile + staged : 4 * tile;
+  constexpr size_t staged = size_t(2) * 2 * kTileKeys * (staged_stride<HD, F, Q8>() + sizeof(float));
+  return SCALED ? (Q8 ? 1 : 2) * tile + staged : 4 * tile;
 }
 
 // Whether the code for compute capability cc holds the kernel of a configuration (table_reach.cuh): the default
@@ -103,11 +105,14 @@ inline constexpr bool kRowsMmaCompiled = rows_mma_compiled<Q8, MAX_WARPS, MIN_BL
 // Q8 (FP8 caches only): a query vector as e4m3 (times a power of two: its largest |value| below 2^8), the scores
 // on mma.m16n8k32 with the keys' bytes as they are. q_e4m3 (not Q8): the same e4m3 query vector, held
 // exactly in binary16 and summed on the binary16 tensor cores, for a GPU whose e4m3 sums are not float32's (sm_89).
-template <int HD, int NP, bool FP8, bool Q8, int MAX_WARPS, int MIN_BLKS>
+template <int HD, int NP, kv_storage::KvFormat F, bool Q8, int MAX_WARPS, int MIN_BLKS>
 __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma(
     const float* q, KvRef kv, int nh, int nkv, int rows, int rows_per_block, int causal, int extra, float scale,
     const DevParams* P, float* __restrict__ part, int pos_add, int from, const TreeRows* __restrict__ tree,
     int q_e4m3, SplitWindow sw = {}, int window = 0) {
+  constexpr bool FP8 = F == kv_storage::KvFormat::fp8;
+  constexpr bool NV = F == kv_storage::KvFormat::nvfp4;
+  constexpr bool SCALED = FP8 || NV;
   static_assert(FP8 || !Q8, "q in e4m3 needs an FP8 cache");
 #ifdef __CUDA_ARCH__
   if constexpr (!kRowsMmaCompiled<Q8, MAX_WARPS, MIN_BLKS, __CUDA_ARCH__ / 10>) {
@@ -117,8 +122,8 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
   pdl_trigger();
   constexpr int KS = HD / 16, LD = HD + 8;  // 16-dim steps of the scores, and 16-dim tiles of the output
   constexpr int K8 = HD / 32;               // Q8: 32-dim steps of the scores
-  constexpr int NBK = FP8 ? (Q8 ? 0 : 1) : 2, NBV = FP8 ? 1 : 2;  // binary16 key and value tile buffers
-  constexpr int RS = staged_stride<HD, Q8>();
+  constexpr int NBK = SCALED ? (Q8 ? 0 : 1) : 2, NBV = SCALED ? 1 : 2;  // binary16 key and value tile buffers
+  constexpr int RS = staged_stride<HD, F, Q8>();
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto Ks = reinterpret_cast<kv16 (*)[kTileKeys][LD]>(smem_raw);
   auto Vs = reinterpret_cast<kv16 (*)[kTileKeys][LD]>(smem_raw + size_t(NBK) * kTileKeys * LD * sizeof(kv16));
@@ -299,7 +304,7 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
       for (int mt = 0; mt < KS; ++mt)
 #pragma unroll
         for (int h = 0; h < 2; ++h) o[mt][2 * h + j] = hp[10 + 16 * mt + g + 8 * h];
-      if constexpr (FP8) ve[j] = reinterpret_cast<const int*>(hp)[1];  // every head of the row wrote its E
+      if constexpr (SCALED) ve[j] = reinterpret_cast<const int*>(hp)[1];  // every head of the row wrote its E
     }
   }
   // row >= 0: a tree's row slot, its round keys from its ancestors' slots; -1: keys as they are (a chain's rows,
@@ -324,6 +329,26 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
         const int at = at_of(key);
         cp_async4(&Sc[buf][v][r], (v ? kv.vscales(at) : kv.kscales(at)) + size_t(at) * nkv + kvh, valid);
       }
+    } else if constexpr (NV) {
+      constexpr int kChunks = HD / 32 + 1;  // HD/32 code uint4s + 1 aligned 16-byte block-scale chunk
+      const size_t pr = size_t(KvRef::nvfp4_row(nkv, HD));
+      const size_t code_bytes = size_t(nkv) * size_t(HD / 2);
+      const size_t soff = size_t(kvh) * size_t(HD / 16);
+      const size_t sc_off = code_bytes + (soff & ~size_t(15));
+      for (int i = threadIdx.x; i < 2 * kTileKeys * kChunks; i += blockDim.x) {
+        const int v = i / (kTileKeys * kChunks), r = (i / kChunks) % kTileKeys, c = i % kChunks;
+        const int key = tile * kTileKeys + r;
+        const bool valid = key >= k_lo && key < k_hi;
+        const uint8_t* rowp = static_cast<const uint8_t*>(v ? kv.v : kv.k) + size_t(at_of(key)) * pr;
+        const uint8_t* src = (c < HD / 32) ? (rowp + size_t(kvh) * size_t(HD / 2) + 16 * c) : (rowp + sc_off);
+        cp_async16(&Rb[buf][v][r][16 * c], src, valid);
+      }
+      if (threadIdx.x < 2 * kTileKeys) {
+        const int v = threadIdx.x / kTileKeys, r = threadIdx.x % kTileKeys, key = tile * kTileKeys + r;
+        const bool valid = key >= k_lo && key < k_hi;
+        const int at = at_of(key);
+        cp_async4(&Sc[buf][v][r], (v ? kv.vscales(at) : kv.kscales(at)) + size_t(at) * nkv + kvh, valid);
+      }
     } else {
       for (int i = threadIdx.x; i < 2 * kTileKeys * (HD / 8); i += blockDim.x) {
         const int v = i / (kTileKeys * (HD / 8)), r = (i / (HD / 8)) % kTileKeys, c = i % (HD / 8);
@@ -335,7 +360,7 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
     }
     cp_async_commit();
   };
-  // FP8: a staged tile's bytes into the binary16 tiles (exact), by every thread of the block (Q8: the values only).
+  // FP8 / NVFP4: a staged tile's bytes into the binary16 tiles (exact), by every thread of the block (Q8: values only).
   auto convert = [&](int buf) {
     if constexpr (FP8) {
       constexpr int first = Q8 ? kTileKeys * (HD / 8) : 0;  // Q8: from the first value
@@ -346,6 +371,26 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
         e4m3x4_to_f16bits(w.x, hw);
         e4m3x4_to_f16bits(w.y, hw + 2);
         *reinterpret_cast<uint4*>(v ? &Vs[0][r][8 * c] : &Ks[0][r][8 * c]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+      }
+    } else if constexpr (NV) {
+      const int sbase = int((size_t(kvh) * size_t(HD / 16)) & size_t(15));
+      for (int i = threadIdx.x; i < 2 * kTileKeys * (HD / 16); i += blockDim.x) {
+        const int v = i / (kTileKeys * (HD / 16)), r = (i / (HD / 16)) % kTileKeys, b = i % (HD / 16);
+        const uint2 cw = *reinterpret_cast<const uint2*>(&Rb[buf][v][r][8 * b]);
+        const __half2 sv2 = e4m3_to_f16x2(Rb[buf][v][r][HD / 2 + sbase + b]);
+        uint32_t h0[4], h1[4];
+        e2m1x8_to_f16x8(cw.x, h0);
+        e2m1x8_to_f16x8(cw.y, h1);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const __half2 m0 = __hmul2(*reinterpret_cast<const __half2*>(&h0[e]), sv2);
+          const __half2 m1 = __hmul2(*reinterpret_cast<const __half2*>(&h1[e]), sv2);
+          h0[e] = *reinterpret_cast<const uint32_t*>(&m0);
+          h1[e] = *reinterpret_cast<const uint32_t*>(&m1);
+        }
+        kv16* dst = v ? &Vs[0][r][16 * b] : &Ks[0][r][16 * b];
+        *reinterpret_cast<uint4*>(dst) = make_uint4(h0[0], h0[1], h0[2], h0[3]);
+        *reinterpret_cast<uint4*>(dst + 8) = make_uint4(h1[0], h1[1], h1[2], h1[3]);
       }
     }
   };
@@ -385,7 +430,7 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
       float s = sp[SP - 1][e];  // the parts' sums from the smallest: sp[0] + (sp[1] + sp[2])
 #pragma unroll
       for (int i = SP - 2; i >= 0; --i) s = __fadd_rn(sp[i][e], s);
-      if constexpr (FP8) s = __fmul_rn(s, Sc[sbuf][0][key - tile * kTileKeys]);  // the key's scale
+      if constexpr (SCALED) s = __fmul_rn(s, Sc[sbuf][0][key - tile * kTileKeys]);  // the key's scale
       v[e] = act[j] && key >= cks[j] && key < cke[j] ? __fmul_rn(s, cs[j]) : -INFINITY;
     }
 #pragma unroll
@@ -405,9 +450,9 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
     for (int e = 0; e < 4; ++e) p[e] = v[e] == -INFINITY ? 0.f : __expf(v[e] - m[e & 1]);
 #pragma unroll
     for (int j = 0; j < 2; ++j) l[j] = __fadd_rn(__fmaf_rn(l[j], corr[j], p[j]), p[j + 2]);
-    // FP8: the value scales of each row's keys in this tile; a column's output scale follows its row's largest so far
+    // FP8 / NVFP4: the value scales of each row's keys in this tile; a column's output scale follows its row's largest so far
     float pscale[2] = {kPScale, kPScale}, ocorr[2] = {1.f, 1.f};
-    if constexpr (FP8) {
+    if constexpr (SCALED) {
       int eb[2] = {INT_MIN, INT_MIN};  // every value scale of column 2 t + j's row's keys in the tile below 2^eb[j]
       const int key = tile * kTileKeys + (lane & 15);
       for (int i = ws0; i < ws1; ++i) {  // the warp's rows (G a multiple of 8: one), the same for the whole warp
@@ -435,7 +480,7 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
     for (int mt = 0; mt < KS; ++mt)
 #pragma unroll
       for (int e = 0; e < 4; ++e)
-        o[mt][e] = __fmul_rn(o[mt][e], FP8 ? __fmul_rn(corr[e & 1], ocorr[e & 1]) : corr[e & 1]);
+        o[mt][e] = __fmul_rn(o[mt][e], SCALED ? __fmul_rn(corr[e & 1], ocorr[e & 1]) : corr[e & 1]);
     // P^T as the B operand: keys 2 t (+1) and + 8 (+9) of column g, in parts
     uint32_t bp[NP][2];
     {
@@ -443,7 +488,7 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
 #pragma unroll
       for (int e = 0; e < 4; ++e) {
         float pe = p[e];
-        if constexpr (FP8) pe = pe == 0.f ? 0.f : __fmul_rn(pe, Sc[sbuf][1][g + 8 * (e >> 1)]);  // its key's value scale (before the transpose)
+        if constexpr (SCALED) pe = pe == 0.f ? 0.f : __fmul_rn(pe, Sc[sbuf][1][g + 8 * (e >> 1)]);  // its key's value scale (before the transpose)
         split_parts(pe * pscale[e & 1], h[e]);
       }
 #pragma unroll
@@ -503,15 +548,15 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
       cp_async_wait<0>();
     }
     __syncthreads();
-    if constexpr (FP8) {
+    if constexpr (SCALED) {
       convert(buf);
       __syncthreads();
     }
     // the warp's rows' keys in the tile (warps past the rows only load and convert)
     const bool takes = row < 0 ? wks < wke && tile * kTileKeys < wke && tile * kTileKeys + kTileKeys > wks
                                : row >= ws0 && row < ws1;
-    if (takes) step(tile, FP8 ? 0 : buf, buf, row);
-    __syncthreads();  // buf is reloaded two steps on (FP8: the binary16 tiles the next step)
+    if (takes) step(tile, SCALED ? 0 : buf, buf, row);
+    __syncthreads();  // buf is reloaded two steps on (FP8/NVFP4: the binary16 tiles the next step)
     tile = next_tile;
     row = next_row;
   }
@@ -522,7 +567,7 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
       float* hp = sw.state + (size_t(r0 + cslot[j]) * nh + kvh * G + chead[j]) * kSplitStateFloats(HD);
       if (g == 0) {
         hp[0] = m[j];
-        if constexpr (FP8) reinterpret_cast<int*>(hp)[1] = ve[j];
+        if constexpr (SCALED) reinterpret_cast<int*>(hp)[1] = ve[j];
       }
       hp[2 + g] = l[j];
 #pragma unroll
@@ -545,9 +590,9 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
       pr[0] = m[j];
       pr[1] = l[j];
     }
-    // the output's scale back: 2^-14, or 2^(E - 14) with FP8 caches (exact), plus +0: a zero output is +0 whatever
+    // the output's scale back: 2^-14, or 2^(E - 14) with FP8/NVFP4 caches (exact), plus +0: a zero output is +0 whatever
     // no-op steps its column took (the MMA's sign of a zero sum is the hardware's; every other value is the product)
-    const float back = FP8 && ve[j] != INT_MIN ? ldexpf(1.f, ve[j] - kQueryTop) : 1.f / kPScale;
+    const float back = SCALED && ve[j] != INT_MIN ? ldexpf(1.f, ve[j] - kQueryTop) : 1.f / kPScale;
 #pragma unroll
     for (int mt = 0; mt < KS; ++mt)
 #pragma unroll
@@ -558,17 +603,19 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
 #endif
 }
 
-template <int HD, bool FP8, int MAX_WARPS, int MIN_BLKS>
+template <int HD, kv_storage::KvFormat F, int MAX_WARPS, int MIN_BLKS>
 void launch_rows_mma_cfg(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal, int extra, float scale,
                          const DevParams* P, float* partial, int splits, const Launch& L, int pos_add, int from,
                          const TreeRows* tree, const SplitWindow& sw, int window) {
+  constexpr bool FP8 = F == kv_storage::KvFormat::fp8;
+  constexpr bool SCALED = F != kv_storage::KvFormat::binary16;
   const int G = nh / nkv, WR = (G + 7) / 8, rows_per_block = sw.state ? 1 : MAX_WARPS / WR;
   // A warp's 8 columns take the block's (row, query head) pairs in order, so a block runs the warps its rows' columns
-  // fill: as many as a warp a row's where G is a multiple of 8, fewer elsewhere (G = 4: 4 for 8 rows, not 8).  FP8: at
-  // least kFp8Warps a block, the ones past its rows' loading and converting with the others (a row alone in a
+  // fill: as many as a warp a row's where G is a multiple of 8, fewer elsewhere (G = 4: 4 for 8 rows, not 8).  FP8 /
+  // NVFP4: at least kFp8Warps a block, the ones past its rows' loading and converting with the others (a row alone in a
   // warp of its own left the SMs idle: one row at 63K tokens on the 5070 Ti ran 4% slower than the float32 kernel).
   const int blocks = ceil_div(rows, rows_per_block);
-  const int warps = std::max(FP8 ? kFp8Warps : 1, ceil_div(std::min(rows, rows_per_block) * G, 8));
+  const int warps = std::max(SCALED ? kFp8Warps : 1, ceil_div(std::min(rows, rows_per_block) * G, 8));
   // One binary16 part by default at every head dim (matching k_flash_prefill and llama.cpp's fattn-mma-f16, backed by
   // Gate 5 KL measurements in docs/design/numerics.md); rows_attention_parts=2|3 selects multi-part Ozaki splitting
   // for HD <= 256.  Head dim 512 (Gemma 4's global layers): one, always (a lane's output is 128 floats there; three
@@ -580,16 +627,16 @@ void launch_rows_mma_cfg(const float* q, KvRef kv, int nh, int nkv, int rows, bo
   const bool asked_q8 = FP8 && opts(L).rows_mma_q8, q8 = asked_q8 && opts(L).fp8_mma;
   auto pick = [&](auto q8_tag) {
     constexpr bool Q8 = decltype(q8_tag)::value;
-    auto kernel = k_attention_rows_mma<HD, 1, FP8, Q8, MAX_WARPS, MIN_BLKS>;
-    if constexpr (rows_mma_smem<HD, FP8, Q8>() > 48 * 1024) {  // head dim 512: past the default dynamic limit
-      static const bool attr = set_dynamic_smem(kernel, rows_mma_smem<HD, FP8, Q8>());
+    auto kernel = k_attention_rows_mma<HD, 1, F, Q8, MAX_WARPS, MIN_BLKS>;
+    if constexpr (rows_mma_smem<HD, F, Q8>() > 48 * 1024) {  // head dim 512: past the default dynamic limit
+      static const bool attr = set_dynamic_smem(kernel, rows_mma_smem<HD, F, Q8>());
       (void)attr;
     }
     if constexpr (HD <= 256)
-      kernel = parts == 1   ? k_attention_rows_mma<HD, 1, FP8, Q8, MAX_WARPS, MIN_BLKS>
-               : parts == 2 ? k_attention_rows_mma<HD, 2, FP8, Q8, MAX_WARPS, MIN_BLKS>
-                            : k_attention_rows_mma<HD, 3, FP8, Q8, MAX_WARPS, MIN_BLKS>;
-    launch_dependent_smem(kernel, dim3(blocks, nkv, splits), dim3(32 * warps), rows_mma_smem<HD, FP8, Q8>(), L, q, kv,
+      kernel = parts == 1   ? k_attention_rows_mma<HD, 1, F, Q8, MAX_WARPS, MIN_BLKS>
+               : parts == 2 ? k_attention_rows_mma<HD, 2, F, Q8, MAX_WARPS, MIN_BLKS>
+                            : k_attention_rows_mma<HD, 3, F, Q8, MAX_WARPS, MIN_BLKS>;
+    launch_dependent_smem(kernel, dim3(blocks, nkv, splits), dim3(32 * warps), rows_mma_smem<HD, F, Q8>(), L, q, kv,
                           nh, nkv, rows, rows_per_block, int(causal), extra, scale, P, partial, pos_add, from, tree,
                           int(asked_q8 && !Q8), sw, window);
   };
@@ -599,11 +646,11 @@ void launch_rows_mma_cfg(const float* q, KvRef kv, int nh, int nkv, int rows, bo
   pick(std::false_type{});
 }
 
-template <int HD, bool FP8>
+template <int HD, kv_storage::KvFormat F>
 void launch_rows_mma(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal, int extra, float scale,
                      const DevParams* P, float* partial, int splits, const Launch& L, int pos_add, int from,
                      const TreeRows* tree, const SplitWindow& sw, int window) {
-  if constexpr (FP8) {
+  if constexpr (F == kv_storage::KvFormat::fp8) {
     if (!sw.state && attention_rows_one_warp(nh, nkv)) {
       // The table's configuration where the loaded code holds it (every one a picked table names): the same bits as
       // the default's, which a row gets whatever rows share its block.
@@ -611,20 +658,20 @@ void launch_rows_mma(const float* q, KvRef kv, int nh, int nkv, int rows, bool c
       const int cc = compiled_arch();
       if (cfg.max_warps == 6) {
         if (rows_mma_compiled<false, 6, 2>(cc))
-          return launch_rows_mma_cfg<HD, FP8, 6, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
-                                                   pos_add, from, tree, sw, window);
+          return launch_rows_mma_cfg<HD, F, 6, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                  pos_add, from, tree, sw, window);
       } else if (cfg.min_blocks == 2) {
         if (rows_mma_compiled<false, 8, 2>(cc))
-          return launch_rows_mma_cfg<HD, FP8, 8, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
-                                                   pos_add, from, tree, sw, window);
+          return launch_rows_mma_cfg<HD, F, 8, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                  pos_add, from, tree, sw, window);
       } else if (cfg.min_blocks == 1) {
         if (rows_mma_compiled<false, 8, 1>(cc))
-          return launch_rows_mma_cfg<HD, FP8, 8, 1>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
-                                                   pos_add, from, tree, sw, window);
+          return launch_rows_mma_cfg<HD, F, 8, 1>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                  pos_add, from, tree, sw, window);
       }
     }
   }
-  launch_rows_mma_cfg<HD, FP8, kMaxWarps, kAttentionRowsDefault.min_blocks>(
+  launch_rows_mma_cfg<HD, F, kMaxWarps, kAttentionRowsDefault.min_blocks>(
       q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree, sw, window);
 }
 
@@ -632,12 +679,15 @@ template <int HD>
 void launch_rows_mma(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal, int extra, float scale,
                      const DevParams* P, float* partial, int splits, const Launch& L, int pos_add, int from,
                      const TreeRows* tree, const SplitWindow& sw, int window) {
-  if (kv.fp8())
-    launch_rows_mma<HD, true>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree,
-                              sw, window);
+  if (kv.nvfp4())
+    launch_rows_mma<HD, kv_storage::KvFormat::nvfp4>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                     pos_add, from, tree, sw, window);
+  else if (kv.fp8())
+    launch_rows_mma<HD, kv_storage::KvFormat::fp8>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                   pos_add, from, tree, sw, window);
   else
-    launch_rows_mma<HD, false>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree,
-                               sw, window);
+    launch_rows_mma<HD, kv_storage::KvFormat::binary16>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits,
+                                                        L, pos_add, from, tree, sw, window);
 }
 
 }  // namespace
@@ -657,9 +707,9 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
   case 256: launch_rows_mma<256>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree, sw, window);
     break;
   case 512:  // Gemma 4's global layers: binary16 caches, the rows of `from` keys or more (attention_rows_mma_from)
-    if (kv.fp8()) return false;
-    launch_rows_mma<512, false>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree,
-                                sw, window);
+    if (kv.scaled()) return false;
+    launch_rows_mma<512, kv_storage::KvFormat::binary16>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits,
+                                                         L, pos_add, from, tree, sw, window);
     break;
   default: return false;
   }

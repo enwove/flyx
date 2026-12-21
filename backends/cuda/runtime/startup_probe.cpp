@@ -109,7 +109,7 @@ void report_measurement_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
       add_range(12, kInf);
     } else if (const auto* a = std::get_if<AttnBlock>(&b)) {
       add_range(FLYX_MAX_ROWS + 1, kInf);
-      const bool is_fp8 = a->kv >= 0 && size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8;
+      const bool is_fp8 = a->kv >= 0 && size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8();
       if (is_fp8 && !a->sinks) {
         const int sku = m->opt.kernels.tuning;
         for (const auto& r : tables::kFlashGqa) {

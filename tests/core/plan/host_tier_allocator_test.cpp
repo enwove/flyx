@@ -409,7 +409,7 @@ void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
   preq.work.rows = 1;
   preq.work.max_ctx = 1048576;
   preq.work.is_decode_round = true;
-  preq.work.kv_fp8 = true;
+  preq.work.kv_format = flyx::kv_storage::KvFormat::fp8;
   preq.work.kv_draft = true;
   preq.work.kv_indexer = quest;
   preq.work.expert_group_size = 1;
@@ -426,8 +426,16 @@ void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
   CHECK(p_indexed.ok);
   CHECK(p_indexed.kv_indexed);
 
-  const ResourceManifest m_idx = build_mock_manifest({ManifestPhase::decode, ManifestOrder::pass_by_pass, 1, 16384,
-                                                      1048576, 1, true, true, true, false, 1, 0, 0});
+  ManifestRequest mreq_idx;
+  mreq_idx.phase = ManifestPhase::decode;
+  mreq_idx.order = ManifestOrder::pass_by_pass;
+  mreq_idx.rows = 1;
+  mreq_idx.pos_begin = 16384;
+  mreq_idx.context = 1048576;
+  mreq_idx.kv_draft = true;
+  mreq_idx.kv_indexed = true;
+  mreq_idx.kv_format = flyx::kv_storage::KvFormat::fp8;
+  const ResourceManifest m_idx = build_mock_manifest(mreq_idx);
   int kv_vram = 0, kv_pageable = 0, cold_exp_pinned = 0, cold_exp_pageable = 0;
   for (const auto& o : m_idx.objects) {
     const size_t id = size_t(o.id);

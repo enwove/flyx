@@ -147,7 +147,7 @@ ManifestRequest prefill(const Session& s, int rows, int pass_rows, int64_t pos) 
   r.pos_begin = pos;
   r.context = s.ctx;
   r.round_rows = 1;  // BoundModelTree::make_request's on a prefill
-  r.kv_fp8 = s.kv_fp8;
+  r.kv_format = s.kv_fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16;
   r.kv_draft = true;  // the engine's unless --kv-method exact: a permission, nothing declared for it
   r.expert_group = s.group;
   r.kv_geometry = s.g;
@@ -384,7 +384,7 @@ void check_stated(const std::string& at, const ResourceManifest& m, const Opened
       }
     const bool paged = l.attention && home == KvHome::paged;
     const uint64_t want_bytes =
-        paged ? uint64_t(s.g->kv_cap) * interfaces::op_sizing::kv_exact_row_bytes(l.n_kv, l.head_dim, r.kv_fp8) : 0;
+        paged ? uint64_t(s.g->kv_cap) * interfaces::op_sizing::kv_exact_row_bytes(l.n_kv, l.head_dim, r.kv_format) : 0;
     check(objects == (paged ? 2 : 0) && bytes == want_bytes,
           at + ": layer " + std::to_string(l.layer) + (l.attention ? (l.qsa ? " (QSA)" : " (attention)") : " (GDN)") +
               " K/V: " + std::to_string(objects) + " objects of " + std::to_string(bytes) + " bytes, " +
@@ -475,7 +475,7 @@ Opened open_route(const std::string& name, const ModelFile& file, const interfac
 // then regroup the experts in the published manifest without changing their physical byte total.
 void check_open_view(const std::string& name, const Opened& o, int64_t ctx, bool fp8) {
   ManifestRequest req;
-  req.kv_fp8 = fp8;
+  req.kv_format = fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16;
   ManifestGenOptions opts;
   opts.target_weights_only = true;
   const auto weights = o.model->generate_tree_manifest(req, opts);
@@ -1145,7 +1145,7 @@ void run_vision(const std::string& dir) {
     }
     {
       ManifestRequest r;
-      r.kv_fp8 = true;
+      r.kv_format = kv_storage::KvFormat::fp8;
       ManifestGenOptions load;
       load.target_weights_only = true;
       cases.push_back({"the load's target weights", r, load, true});

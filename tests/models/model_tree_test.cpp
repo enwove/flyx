@@ -106,7 +106,7 @@ void test_typed_ports_and_valid_bytes() {
   req.pass_rows = 32768;
   req.sub_rows = 8192;
   req.context = 33280;
-  req.kv_fp8 = true;
+  req.kv_format = kv_storage::KvFormat::fp8;
 
   StepContext step;
   step.phase = ManifestPhase::prefill;
@@ -451,7 +451,7 @@ void test_kv_slot_size_matches_backend_layout() {
       req.rows = 1024;
       req.pass_rows = 1024;
       req.context = 4096;
-      req.kv_fp8 = kv_fp8;
+      req.kv_format = kv_fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16;
       req.speculation = L.drafter.present;
       ManifestGenOptions opts;
       const GeneratedManifest gen = inkling2::generate_manifest(tree, req, opts);
@@ -493,18 +493,18 @@ void test_kv_slot_size_matches_backend_layout() {
   mini_swa.n_kv = 8;
   mini_swa.head_dim = 128;
   mini_swa.window = 1024;
-  mini_swa.allow_fp8 = true;
+  mini_swa.allow_scaled = true;
   ManifestRequest r32;
   r32.rows = 32768;
   r32.pass_rows = 32768;
   r32.context = 33280;
-  r32.kv_fp8 = true;
-  check(mini_swa.uses_fp8(r32), "Inkling-2-Mini SWA-1024 cache uses FP8 when req.kv_fp8=true");
+  r32.kv_format = kv_storage::KvFormat::fp8;
+  check(mini_swa.format(r32) == kv_storage::KvFormat::fp8, "Inkling-2-Mini SWA-1024 cache uses FP8 when req.kv_format=fp8");
   check(mini_swa.row_bytes(r32) == 2ull * 1056, "Inkling-2-Mini SWA-1024 FP8 K+V row is 2 * 1056 B");
   check(mini_swa.capacity_bytes(r32) / 2 == 1280ull * 1056,
         "Inkling-2-Mini SWA-1024 FP8 plane is 1280 * 1056 = 1351680 B");
-  r32.kv_fp8 = false;
-  check(!mini_swa.uses_fp8(r32), "Inkling-2-Mini SWA-1024 cache uses BF16 when req.kv_fp8=false");
+  r32.kv_format = kv_storage::KvFormat::binary16;
+  check(mini_swa.format(r32) == kv_storage::KvFormat::binary16, "Inkling-2-Mini SWA-1024 cache uses BF16 when req.kv_format=binary16");
   check(mini_swa.row_bytes(r32) == 2ull * 2048, "Inkling-2-Mini SWA-1024 BF16 K+V row is 2 * 2048 B");
   check(mini_swa.capacity_bytes(r32) / 2 == 1280ull * 2048,
         "Inkling-2-Mini SWA-1024 BF16 plane is 1280 * 2048 = 2621440 B");
@@ -616,7 +616,7 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
   pbp.rows = 1024;
   pbp.pass_rows = 1024;
   pbp.context = 4096;
-  pbp.kv_fp8 = true;
+  pbp.kv_format = kv_storage::KvFormat::fp8;
   const GeneratedManifest gm_pbp = flyx::models::common::generate_tree_manifest(root, pbp, {}, nullptr);
   check(gm_pbp.manifest.visits == 4 && gm_pbp.manifest.steps.size() == 6,
         "hybrid GDN+Attn pbp emits embed + 4 layers + head = 6 steps");
@@ -656,7 +656,7 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
   dec.phase = ManifestPhase::decode;
   dec.round_rows = 1;
   dec.context = 8192;
-  dec.kv_fp8 = true;
+  dec.kv_format = kv_storage::KvFormat::fp8;
   const GeneratedManifest gm_dec = flyx::models::common::generate_tree_manifest(root, dec, {}, nullptr);
   check(gm_dec.manifest.steps.size() == 6, "hybrid GDN+Attn decode emits 6 steps");
   check(plan::walk(gm_dec.manifest, plan::floor_plan(gm_dec.manifest)).valid, "hybrid GDN+Attn decode walk valid");
@@ -860,7 +860,7 @@ void test_window_drafter_tail_taps() {
     w.read_by_context = true;
     dr.weights.push_back(std::move(w));
     KvCache kv{};
-    kv.n_kv = 1, kv.head_dim = 32, kv.window = kWindow, kv.allow_fp8 = false;
+    kv.n_kv = 1, kv.head_dim = 32, kv.window = kWindow, kv.allow_scaled = false;
     dr.states.push_back({"drafter K/V 0", kv, ObjectKind::kv_exact, true, 0});
     for (int t = 1; t <= 2; ++t)  // after the first layer and after the last
       dr.inputs.push_back({"tap_" + std::to_string(t), HiddenVector{kH, FLYX_DT_F32}, ObjectKind::feature_tap, false,

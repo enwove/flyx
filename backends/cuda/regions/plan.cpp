@@ -84,10 +84,21 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                                 a->scale != 1.f / std::sqrt(float(a->hd))))
       return no("a sparse attention block of head dim 512, reading another's K/V, or with a norm after o, "
                 "proportional rotary or a scale of its own");
+    const KvSpec& kv_spec = m->states.kv[size_t(a->kv)];
+    if (kv_spec.nvfp4() && a->index_state >= 0)
+      return no("NVFP4 K/V on a sparse (QSA) attention layer is not supported yet (--kv fp8 or 16)");
+    if (kv_spec.nvfp4() && !kv_nvfp4_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
+      return no(m->opt.kernels.attention == kAttnPerHead
+                    ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
+                    : "an NVFP4 KV cache needs head dim 256 or less with 1, 2 or 4 query heads per KV head, 6 at head "
+                      "dim 128 or 256, 8 at head dim 64, 128 or 256, or 16 at head dim 128, where an attention "
+                      "block has " + std::to_string(a->nh / a->nkv) + " (" + std::to_string(a->nh) + " over " +
+                      std::to_string(a->nkv) + ") at head dim " + std::to_string(a->hd) +
+                      " (--kv fp8 or 16)");
     // A QSA layer reads FP8 caches of any shape (qsa_selected_attention, in prompt passes too: layers.cpp).  A plain
     // refusal (fail: -1), which the engine's default K/V answers by opening the model again with binary16 caches; an
     // explicit --kv fp8 is refused with it.
-    if (m->states.kv[size_t(a->kv)].fp8 && a->index_state < 0 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
+    if (kv_spec.fp8() && a->index_state < 0 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
                     : "an FP8 KV cache needs head dim 256 or less with 1, 2 or 4 query heads per KV head, 6 at head "
@@ -96,6 +107,8 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                       std::to_string(a->nkv) + ") at head dim " + std::to_string(a->hd) +
                       " (binary16 K/V: --kv 16, which the default --kv takes there)");
   } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
+    if (m->states.kv[size_t(r->kv)].nvfp4())
+      return no("Inkling-2's relative attention reads FP8 or binary16 K/V");
     if (!attention_head_dim(r->hd) || r->nkv < 1 || r->nh % r->nkv || r->d_rel < 1 || r->conv < 2 || r->conv > 64)
       return no("rel_attn dimensions outside what the CUDA kernels take (head dim 32, 64, 128 or 256, conv 2..64)");
   } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
@@ -166,7 +179,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (e->in_norm.offset != e->hidden_norm.offset || e->in_norm.eps != e->hidden_norm.eps)
       return no("the EAGLE-4 gather takes one offset and eps for its two norms");
     if (m->states.ring_width != e->hidden) return no("the EAGLE-4 ring keeps one hidden vector per position");
-    if (m->states.kv[size_t(a.kv)].fp8) return no("the EAGLE-4 cache in binary16 (its window's attention reads it)");
+    if (m->states.kv[size_t(a.kv)].scaled()) return no("the EAGLE-4 cache in binary16 (its window's attention reads it)");
     if (scaled(e->embed))
       return no("an EAGLE-4 drafter beside a scaled embedding (its gather reads the rows unscaled)");
   } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
@@ -181,7 +194,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       if (!a.kv_shared || a.hidden != g->hidden || a.gate || a.lora || !a.post_norm.w || a.sinks || a.qkv_b ||
           (a.window > 0 && a.window < 2))
         return no("a kv-shared MTP layer outside what its draft step runs");
-      if (m->states.kv[size_t(a.kv)].fp8)
+      if (m->states.kv[size_t(a.kv)].scaled())
         return no("the kv-shared MTP drafter reads binary16 K/V caches only (--kv 16)");
     }
   } else if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {

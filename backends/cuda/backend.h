@@ -1243,7 +1243,7 @@ struct flyx_bmodel : ModelAllocations {
   };
   std::mutex qsa_mu;
   QsaReuse qsa_reuse, qsa_prompt_reuse;  // rounds' tiles (a row each), prompt passes' (rows: theirs)
-  bool kv_fp8 = false;   // the target's K/V caches in e4m3 (open option)
+  flyx::kv_storage::KvFormat kv_format = flyx::kv_storage::KvFormat::binary16;  // the target's K/V caches (open option)
   const flyx::cuda::BackendOptions opt;  // open()'s options; opt.kernels is what every launch for this model consults
   std::string active_draft_weights;  // effective drafter precision ("nvfp4", "q8", "exact", or "" when none)
   std::shared_ptr<const void> draft_experts;  // the requantized draft-only experts' views (draft_experts.h)

@@ -53,7 +53,7 @@ NativeRead native_read(const interfaces::KvIndexerSpec* spec, const LayerStepGeo
 
 std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_model_desc& d,
                                                                   std::span<const flyx_node> prefill_program,
-                                                                  bool kv_fp8) {
+                                                                  kv_storage::KvFormat kv_format) {
   auto m = std::make_shared<ExactStepWorkModel>();
   m->hidden_ = std::max(d.hidden, 0);
   for (int32_t w = 0; w < d.n_weights; ++w) {
@@ -75,7 +75,11 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
     for (int32_t i = 0; i < d.n_blocks; ++i) run_blocks.push_back(i);
   }
 
-  const double kv_elem_bytes = kv_fp8 ? 1.0 : 2.0;
+  auto kv_tok_bytes = [&](int n_kv, int hd) -> double {
+    const uint64_t data = 2ull * kv_storage::row_bytes(n_kv, hd, kv_format);
+    const uint64_t extra = kv_format == kv_storage::KvFormat::nvfp4 ? 2ull * kv_storage::scale_row_bytes(n_kv, kv_format) : 0ull;
+    return double(data + extra);
+  };
 
   // Map distinct opener/FFN blocks to canonical physical layer indices (first-seen order of distinct layer blocks).
   std::unordered_map<int32_t, int> opener_to_phys;
@@ -128,7 +132,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         cur->n_kv = a.n_kv;
         cur->head_dim = a.head_dim;
         cur->sliding_window = a.window;
-        cur->kv_bytes_per_token = 2.0 * kvd * kv_elem_bytes;
+        cur->kv_bytes_per_token = kv_tok_bytes(a.n_kv, a.head_dim);
         if (a.has_indexer) {
           cur->native_indexer = interfaces::KvIndexerSpec::grouped_indexer_of_budget(a.group_size, a.token_budget);
         }
@@ -155,7 +159,7 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         cur->n_kv = a.n_kv;
         cur->head_dim = a.head_dim;
         cur->sliding_window = a.window;
-        cur->kv_bytes_per_token = 2.0 * kvd * kv_elem_bytes;
+        cur->kv_bytes_per_token = kv_tok_bytes(a.n_kv, a.head_dim);
         break;
       }
       case FLYX_BLOCK_GDN: {
@@ -221,8 +225,9 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
   return m;
 }
 
-std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_model(const interfaces::Model& model, bool kv_fp8) {
-  return from_desc(model.desc(), model.prefill_program(), kv_fp8);
+std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_model(const interfaces::Model& model,
+                                                                   kv_storage::KvFormat kv_format) {
+  return from_desc(model.desc(), model.prefill_program(), kv_format);
 }
 
 StepWorkEstimate ExactStepWorkModel::estimate_step(const interfaces::ResourceManifest& manifest, int step_index,

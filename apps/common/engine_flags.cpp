@@ -79,8 +79,9 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     eo->prefill_chunk = whole_flag("--prefill-chunk", value(), 1, INT_MAX);
   } else if (a == "--kv") {
     const std::string v = value();
-    if (v != "fp8" && v != "16") std::fprintf(stderr, "error: --kv fp8 or --kv 16\n"), std::exit(2);
-    eo->kv = v == "fp8" ? FLYX_KV_FP8 : FLYX_KV_16;
+    if (v != "fp8" && v != "nvfp4" && v != "16")
+      std::fprintf(stderr, "error: --kv fp8, nvfp4 or 16\n"), std::exit(2);
+    eo->kv = v == "fp8" ? FLYX_KV_FP8 : v == "nvfp4" ? FLYX_KV_NVFP4 : FLYX_KV_16;
   } else if (a == "--kv-gpu") {
     eo->kv_gpu = whole_flag("--kv-gpu", value(), 0, INT_MAX);
   } else if (a == "--kv-copy-gpu") {
@@ -204,10 +205,11 @@ std::string engine_flags_help() {
          "                       an explicit length must fit without shrinking\n"
          "  --prefill-chunk N    request a prefill width in rows, adjusted for backend alignment\n"
          "                       by default the planner chooses a split for each prompt\n"
-         "  --kv fp8|16          the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
-         "                       attention reads; default on every architecture whose kernels support FP8 K/V) or\n"
-         "                       16 (binary16, llama.cpp's; default on Gemma 4, which has no head-dim-512 FP8\n"
-         "                       kernels yet)\n"
+         "  --kv fp8|nvfp4|16    the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
+         "                       attention reads; default on every architecture whose kernels support FP8 K/V),\n"
+         "                       nvfp4 (4-bit K/V, about 0.58x FP8's bytes; opt-in; CUDA standard attention\n"
+         "                       only) or 16 (binary16, llama.cpp's; default on Gemma 4, which has no\n"
+         "                       head-dim-512 FP8 kernels yet)\n"
          "  --kv-ram GB|auto     host memory for the K/V a context's GPU part does not hold: the GPU reads it over\n"
          "                       the bus, the same bits, slower past that part (default auto: what the machine can\n"
          "                       spare, serve's --host-cache getting what it leaves; 0: none, the context shrinks\n"

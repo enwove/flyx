@@ -76,6 +76,8 @@ backends::PackedRows::Options ple_io_options(const flyx_ple_block& ple, size_t s
   return io;
 }
 
+}  // namespace
+
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
   StateMap sm;
   // The caches block drafters keep their context in (DFlash2's, DSpine's): their kernels write and read binary16, one
@@ -92,9 +94,12 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
                                                    : -1;
     if (kv >= 0 && kv < d.n_states) keep_kv16[size_t(kv)] = true;
     if (blk.kind == FLYX_BLOCK_ATTN && blk.attn.kv >= 0 && blk.attn.kv < d.n_states &&
-        d.states[blk.attn.kv].draft && !blk.attn.has_indexer &&
-        !kv_fp8_supported(m->opt.kernels, blk.attn.n_heads, blk.attn.n_kv, blk.attn.head_dim))
-      keep_kv16[size_t(blk.attn.kv)] = true;
+        d.states[blk.attn.kv].draft && !blk.attn.has_indexer) {
+      const bool ok = m->kv_format == kv_storage::KvFormat::nvfp4
+                          ? kv_nvfp4_supported(m->opt.kernels, blk.attn.n_heads, blk.attn.n_kv, blk.attn.head_dim)
+                          : kv_fp8_supported(m->opt.kernels, blk.attn.n_heads, blk.attn.n_kv, blk.attn.head_dim);
+      if (!ok) keep_kv16[size_t(blk.attn.kv)] = true;
+    }
   }
   for (int i = 0; i < d.n_states; ++i) {
     const flyx_state& s = d.states[i];
@@ -104,15 +109,20 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
     sm.sconv.push_back(-1);
     sm.ring.push_back(false);
     switch (s.kind) {
-      case FLYX_STATE_KV:
+      case FLYX_STATE_KV: {
         sm.kv.back() = int(m->states.kv.size());
-        // FP8 for the target's caches and the MTP layer's beside them (only drafting reads it, so its
-        // rounding moves how many drafts are accepted, never the output); a stacked drafter's, a block
-        // drafter's of any number of layers, and a draft layer whose shape FP8 causal kernels reject stay binary16.
-        m->states.kv.push_back({s.layers, s.n_kv, s.head_dim,
-                                m->kv_fp8 && s.layers == 1 && !(s.draft && m->opt.draft_kv16) && !keep_kv16[size_t(i)],
-                                s.draft != 0, s.window});
+        // The requested scaled format (FP8 or NVFP4) for the target's caches and the MTP layer's beside them (only
+        // drafting reads it, so its rounding moves how many drafts are accepted, never the output); a stacked
+        // drafter's, a block drafter's of any number of layers, and a draft layer whose shape causal kernels reject
+        // stay binary16.
+        const kv_storage::KvFormat fmt =
+            (m->kv_format != kv_storage::KvFormat::binary16 && s.layers == 1 && !(s.draft && m->opt.draft_kv16) &&
+             !keep_kv16[size_t(i)])
+                ? m->kv_format
+                : kv_storage::KvFormat::binary16;
+        m->states.kv.push_back({s.layers, s.n_kv, s.head_dim, fmt, s.draft != 0, s.window});
         break;
+      }
       case FLYX_STATE_INDEXER:
         expect(s.head_dim > 0 && s.head_dim <= 256, "indexer key width");
         sm.index.back() = int(m->states.index.size());
@@ -142,6 +152,8 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
   }
   return sm;
 }
+
+namespace {
 
 int state_of(const std::vector<int>& map, int i, const char* kind) {
   expect(i >= 0 && i < int(map.size()) && map[size_t(i)] >= 0, std::string("block names no ") + kind + " state");
@@ -574,7 +586,7 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
          "an attention block's window is not its cache's");
   a.window = b.window;
   // a window's attention takes the per-head kernel, which reads binary16 caches
-  if (b.window > 0) L.model()->states.kv[size_t(a.kv)].fp8 = false;
+  if (b.window > 0) L.model()->states.kv[size_t(a.kv)].fmt = kv_storage::KvFormat::binary16;
   int in[4], out[4];
   attn_dims(b, in, out);
   expect(!a.gate || b.lora[FLYX_LIN_Q].rank <= 0 || b.lora_gate == FLYX_GATE_AFTER_Q ||
@@ -809,7 +821,7 @@ DFlashBlock block_common(WeightLoader& L, const flyx_model_desc& d, const Block&
   f.kv = state_of(sm.kv, b.kv, "K/V");
   const KvSpec& k = L.model()->states.kv[size_t(f.kv)];
   expect(k.layers == f.layers() && k.nkv == f.nkv && k.hd == f.hd, t + " context cache differs from its layers");
-  expect(!k.fp8, t + " context cache is not binary16");  // what draft_ctx_kv and the draft block write and read
+  expect(!k.scaled(), t + " context cache is not binary16");  // what draft_ctx_kv and the draft block write and read
   return f;
 }
 
@@ -1207,7 +1219,7 @@ DSparkLayer dspark_layer(WeightLoader& L, const flyx_dspark_layer_block& b, cons
   l.kv = state_of(sm.kv, b.kv, "K/V");
   KvSpec& k = L.model()->states.kv[size_t(l.kv)];
   expect(k.layers == 1, "DSpark layer cache must have 1 layer");
-  k.fp8 = false;  // DSpark draft kernels (draft_ctx_kv / dspark_block_attention) read binary16 KV
+  k.fmt = kv_storage::KvFormat::binary16;  // DSpark draft kernels (draft_ctx_kv / dspark_block_attention) read binary16 KV
   l.norm = norm(L, b.norm);
   l.post_norm = norm(L, b.post_norm);
   l.q_norm = norm(L, b.q_norm);
@@ -1997,7 +2009,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         a.window = x.window;
         // as attention(): a window's cache binary16 (its per-head kernel's); sinks marked where it has them
         // (strata_takes: the low-bit copy's kernels take none), never read
-        if (x.window > 0) m->states.kv.at(size_t(a.kv)).fp8 = false;
+        if (x.window > 0) m->states.kv.at(size_t(a.kv)).fmt = kv_storage::KvFormat::binary16;
         if (x.sinks >= 0) a.sinks = reinterpret_cast<float*>(const_cast<uint8_t*>(kShaped));
         // proportional rotary's own factors marked too (strata_takes takes no low-bit copy behind them), never read
         if (x.rope_kind == FLYX_ROPE_PROPORTIONAL) a.rope = reinterpret_cast<const double*>(kShaped);
@@ -2193,7 +2205,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         DSparkLayer l;
         l.window = x.window;
         l.kv = state_of(sm.kv, x.kv, "K/V");
-        m->states.kv.at(size_t(l.kv)).fp8 = false;  // matches dspark_layer(): binary16 KV
+        m->states.kv.at(size_t(l.kv)).fmt = kv_storage::KvFormat::binary16;  // matches dspark_layer(): binary16 KV
         l.w_qkv = shape_lin_quant(d, o, {x.q, x.k, x.v}, dq.dspark);
         l.w_o = shape_lin_quant(d, o, {x.o}, dq.dspark);
         l.w_ctx_kv = shape_lin_quant(d, o, {x.k_ctx, x.v_ctx}, dq.dspark);
@@ -3596,7 +3608,8 @@ int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_opt
   for (int i = 0; i < desc->n_states; ++i) {
     const flyx_state& state = desc->states[i];
     if (state.kind != FLYX_STATE_KV || state.draft || !qsa_kv[size_t(i)]) continue;
-    const bool fp8 = opts && opts->kv_fp8 && state.layers == 1 && !window16[size_t(i)];
+    const bool fp8 = opts && opts->kv_format == int32_t(kv_storage::KvFormat::fp8) && state.layers == 1 &&
+                     !window16[size_t(i)];
     const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
     const uint64_t k_row = uint64_t(qsa_host_k_row(mode, state.n_kv, state.head_dim, fp8));
     const uint64_t v_row = uint64_t(qsa_host_v_row(mode, state.n_kv, state.head_dim, fp8));

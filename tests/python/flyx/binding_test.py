@@ -223,10 +223,24 @@ def check_threaded_close():
         lib.flyx_session_free.assert_called_once_with(2)
 
 
+def check_kv_nvfp4(model, library):
+    raises = TestCase().assertRaisesRegex
+    with raises(ValueError, "kv must be None, 'fp8', 'nvfp4', or '16'"):
+        flyx.Engine(model, lib=library, backend="cpu_ref", backend_dir=library.parent, kv="fp4")
+    engine = flyx.Engine(model, lib=library, backend="cpu_ref", backend_dir=library.parent,
+                         max_ctx=128, speculative=False, kv="nvfp4")
+    session = engine.session()
+    out = session.generate(text="hello", max_new_tokens=4, ignore_eos=True)
+    assert len(out) == 4, out
+    session.close()
+    engine.close()
+
+
 if __name__ == "__main__":
     model, library = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
     check_paths(model, library)
     check_callback(model, library)
     check_close(model, library)
     check_call_or_json(model, library)
+    check_kv_nvfp4(model, library)
     check_threaded_close()

@@ -80,6 +80,8 @@ struct StateMap {
   std::vector<bool> ring;
 };
 
+StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d);
+
 // Metadata retained by bind_skeleton() until materialize_from_disk() writes all paged weight objects directly from
 // disk into their final ObjectTable slabs (then freed immediately).
 struct SkeletonData {

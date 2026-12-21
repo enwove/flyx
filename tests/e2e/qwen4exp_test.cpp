@@ -2645,7 +2645,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
       const std::string opt_pk = std::string("qsa_host=1,qsa_host_store=") + store;
       const std::string opt_ex = "qsa_host=1,qsa_host_store=exact";
       oo_pk.max_ctx = oo_ex.max_ctx = 2048;
-      oo_pk.kv_fp8 = oo_ex.kv_fp8 = kv == FLYX_KV_FP8 ? 1 : 0;
+      oo_pk.kv_format = oo_ex.kv_format = kv == FLYX_KV_FP8 ? 1 : 0;
       oo_pk.options = opt_pk.c_str();
       oo_ex.options = opt_ex.c_str();
       uint64_t b_pk = 0, b_ex = 0;
@@ -2765,7 +2765,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
     flyx_open_options o_auto{}, o_want{};
     const std::string s_want = std::string("qsa_host=1,qsa_host_store=") + want;
     o_auto.max_ctx = o_want.max_ctx = 2048;
-    o_auto.kv_fp8 = o_want.kv_fp8 = kv_mode == FLYX_KV_FP8 ? 1 : 0;
+    o_auto.kv_format = o_want.kv_format = kv_mode == FLYX_KV_FP8 ? 1 : 0;
     o_auto.options = "qsa_host=1";
     o_want.options = s_want.c_str();
     uint64_t b_auto = 0, b_want = 0;
@@ -4107,6 +4107,18 @@ int main(int argc, char** argv) {
     test_qwen4(dir, backend, fused);
     test_qwen4_passes(dir, backend, fused);
     if (backend == "cuda") {
+      {
+        EngineOptions eo;
+        eo.backend = "cuda";
+        eo.max_ctx = 512;
+        eo.speculative = false;
+        eo.kv = FLYX_KV_NVFP4;
+        Engine e4;
+        std::string err4;
+        check(!e4.load(dir + "/qwen4exp_parent.gguf", eo, &err4) &&
+                  err4.find("NVFP4 K/V on a sparse (QSA) attention layer is not supported yet") != std::string::npos,
+              "QSA refuses --kv nvfp4 in Phase 1 with an explicit message: " + err4);
+      }
       test_qsa_layout_and_lag(dir, fused);
       test_qsa_host(dir, fused);
       test_ple_long_passes(dir, fused);

@@ -42,6 +42,33 @@ __global__ void k_check_e4m3_sw(uint16_t* sw_bits, uint16_t* ref_bits, float* sw
   }
 }
 
+// Exhaustive check of all 16 E2M1 codes x 127 nonnegative finite E4M3 scales (0x00..0x7E):
+// both the binary16 HMUL2 path (e2m1x8_to_f16x8 * e4m3_to_f16x2) and the float32 path (e2m1_to_float * e4m3_to_float)
+// must produce exact products matching ops::e2m1_to_double * ops::e4m3_to_double.
+__global__ void k_check_nvfp4_decode(float* out_f16, float* out_f32) {
+  const int s = int(blockIdx.x);
+  if (s > 0x7E || threadIdx.x != 0) return;
+  const uint32_t lo8 = 0x76543210u, hi8 = 0xFEDCBA98u;
+  const __half2 sv2 = e4m3_to_f16x2(uint8_t(s));
+  const float svf = e4m3_to_float(uint8_t(s));
+  uint32_t h0[4], h1[4];
+  e2m1x8_to_f16x8(lo8, h0);
+  e2m1x8_to_f16x8(hi8, h1);
+  for (int e = 0; e < 4; ++e) {
+    const __half2 m0 = __hmul2(*reinterpret_cast<const __half2*>(&h0[e]), sv2);
+    const __half2 m1 = __hmul2(*reinterpret_cast<const __half2*>(&h1[e]), sv2);
+    const float2 f0 = __half22float2(m0);
+    const float2 f1 = __half22float2(m1);
+    out_f16[s * 16 + 2 * e] = f0.x;
+    out_f16[s * 16 + 2 * e + 1] = f0.y;
+    out_f16[s * 16 + 8 + 2 * e] = f1.x;
+    out_f16[s * 16 + 8 + 2 * e + 1] = f1.y;
+  }
+  for (int c = 0; c < 16; ++c) {
+    out_f32[s * 16 + c] = __fmul_rn(e2m1_to_float(uint8_t(c)), svf);
+  }
+}
+
 // numerics.md K for attention_flash: the rows as two passes, split at each of the rows 1..16, give one pass's bits.
 // The splits put each row in each of the 16 rows of a warp's tile (either half of its fragments: two copies of the
 // kernel's code), and before and past every key tile's barrier.
@@ -876,6 +903,560 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       CK(cudaFree(dVs_edge));
     }
   }
+}
+
+// NVFP4 K/V cache (E2M1 codes + E4M3 scale per 16 values + FP32 row factor inv = 1 / (2688 / amax)):
+// verifies exhaustive decode exactness, bit-exact k_attn_prep vs ops::kv_nvfp4_pack across R=1 / batch / chunked,
+// attention_split (GQA), attention_rows_mma (chain & tree), attention_flash (splits, windows, packing),
+// deferred V-scale extreme binades + zero V rows, and kv_window / compact_kv byte-exactness.
+void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm) {
+  static bool checked_decode = false;
+  if (!checked_decode) {
+    checked_decode = true;
+    const size_t n = 127u * 16u;
+    float *df16 = dev<float>(n), *df32 = dev<float>(n);
+    k_check_nvfp4_decode<<<127, 1>>>(df16, df32);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> hf16(n), hf32(n);
+    CK(cudaMemcpy(hf16.data(), df16, n * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hf32.data(), df32, n * sizeof(float), cudaMemcpyDeviceToHost));
+    bool ok = true;
+    for (int s = 0; s <= 0x7E; ++s) {
+      const double sv = ops::e4m3_to_double(uint8_t(s));
+      for (int c = 0; c < 16; ++c) {
+        const double want = ops::e2m1_to_double(uint8_t(c)) * sv;
+        ok &= (double(hf16[size_t(s) * 16u + size_t(c)]) == want &&
+               double(hf32[size_t(s) * 16u + size_t(c)]) == want);
+      }
+    }
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "nvfp4 e2m1 * e4m3 decode exactness (16 x 127)");
+    if (!ok) ++g_fail;
+    CK(cudaFree(df16));
+    CK(cudaFree(df32));
+  }
+  seed(qk_norm ? "attention nvfp4" : "attention nvfp4, no q/k norms", hd, rot, nh, nkv, rows, ctx, theta);
+  const int ld = 2 * nh * hd + 2 * nkv * hd;
+  const int total = ctx + rows, cap = total + 32;
+  const size_t pr = ops::kv_nvfp4_row_bytes(nkv, hd);
+  if (KvRef::nvfp4_row(nkv, hd) != int(pr)) {
+    std::printf("  FAIL KvRef::nvfp4_row(%d, %d) mismatch\n", nkv, hd);
+    ++g_fail;
+  }
+  Vec qkv = randv(size_t(rows) * ld), qn = randv(hd, 0.2), kn = randv(hd, 0.2);
+  // Inject writer edge cases into the first row when present: zero/tiny/-0/outlier values.
+  if (rows >= 2) {
+    for (int d = 0; d < hd; ++d) {
+      qkv[size_t(0) * ld + 2 * nh * hd + d] = (d & 1) ? -0.0 : 0.0;                 // all-zero K head 0
+      qkv[size_t(0) * ld + 2 * nh * hd + nkv * hd + d] = (d == 0) ? 500.0 : 1e-5;   // outlier V head 0
+    }
+    if (nkv >= 2) {
+      for (int d = 0; d < hd; ++d) {
+        qkv[size_t(1) * ld + 2 * nh * hd + hd + d] *= 1e-6;  // tiny K head 1
+      }
+    }
+  }
+  const float offset = 1.0f;
+  const double *qw = qk_norm ? qn.data() : nullptr, *kw = qk_norm ? kn.data() : nullptr;
+
+  // Prefix cache [0, ctx) packed on host via ops::kv_nvfp4_pack.
+  std::vector<uint8_t> K4(size_t(cap) * pr, 0xA5u), V4(size_t(cap) * pr, 0x5Au);
+  std::vector<float> Ks(size_t(cap) * nkv, 0.f), Vs(size_t(cap) * nkv, 0.f);
+  for (int pos = 0; pos < ctx; ++pos) {
+    std::vector<float> kf(size_t(nkv) * hd), vf(size_t(nkv) * hd);
+    for (int j = 0; j < nkv; ++j) {
+      Vec xk = randv(hd), xv = randv(hd);
+      for (int d = 0; d < hd; ++d) {
+        kf[size_t(j) * hd + d] = float(xk[d]);
+        vf[size_t(j) * hd + d] = float(xv[d]);
+      }
+    }
+    ops::kv_nvfp4_pack(kf.data(), nkv, hd, K4.data() + size_t(pos) * pr, Ks.data() + size_t(pos) * nkv);
+    ops::kv_nvfp4_pack(vf.data(), nkv, hd, V4.data() + size_t(pos) * pr, Vs.data() + size_t(pos) * nkv);
+  }
+  uint8_t *dK = dev<uint8_t>(K4.size()), *dV = dev<uint8_t>(V4.size());
+  float *dKs = dev<float>(Ks.size()), *dVs = dev<float>(Vs.size());
+  CK(cudaMemcpy(dK, K4.data(), K4.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dV, V4.data(), V4.size(), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dKs, Ks.data(), Ks.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dVs, Vs.data(), Vs.size() * sizeof(float), cudaMemcpyHostToDevice));
+  KvRef kv{dK, dV, dKs, dVs};
+  kv.fmt = kv_storage::KvFormat::nvfp4;
+
+  float *dqkv = up(qkv), *dq = dev<float>(size_t(rows) * nh * hd), *dout = dev<float>(size_t(rows) * nh * hd);
+  float *dqn = qk_norm ? up(qn) : nullptr, *dkn = qk_norm ? up(kn) : nullptr;
+  DevParams* P = params(ctx);
+  attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f, theta, rot, nh, nkv, hd, rows, P,
+            kPosPosition, false, dq, kv, 0);
+  CK(cudaDeviceSynchronize());
+
+  // Download written NVFP4 cache and verify bit-exact match vs ops::kv_nvfp4_pack (including zeroed pad bytes).
+  CK(cudaMemcpy(K4.data(), dK, K4.size(), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(V4.data(), dV, V4.size(), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(Ks.data(), dKs, Ks.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(Vs.data(), dVs, Vs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+  const std::string tag = "hd " + std::to_string(hd) + " G " + std::to_string(nh / nkv) + " rows " +
+                          std::to_string(rows) + " ctx " + std::to_string(ctx) + (qk_norm ? "" : " no q/k norms");
+  // Compare writer output against R=1 row-by-row attn_prep AND against ops::kv_nvfp4_pack on the exact device K/V
+  // values (for no-qk-norm V, float32 inputs are exact; for K after norm+rope, float32 rounding can differ by 1 ULP vs
+  // double prep_head, so check bit-exactness across R=1 vs batch vs 3-chunk AND check V memcmp against host pack!).
+  {
+    uint8_t *dK1 = dev<uint8_t>(K4.size()), *dV1 = dev<uint8_t>(V4.size());
+    float *dKs1 = dev<float>(Ks.size()), *dVs1 = dev<float>(Vs.size());
+    float* dq1 = dev<float>(size_t(rows) * nh * hd);
+    CK(cudaMemset(dK1, 0xCC, K4.size()));
+    CK(cudaMemset(dV1, 0xCC, V4.size()));
+    KvRef kv1{dK1, dV1, dKs1, dVs1};
+    kv1.fmt = kv_storage::KvFormat::nvfp4;
+    for (int r = 0; r < rows; ++r) {
+      attn_prep(dqkv + size_t(r) * ld, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f, theta, rot,
+                nh, nkv, hd, 1, P, kPosPosition, false, dq1 + size_t(r) * nh * hd, kv1, 0, r);
+    }
+    CK(cudaDeviceSynchronize());
+    std::vector<uint8_t> K1(size_t(rows) * pr), V1(size_t(rows) * pr);
+    std::vector<float> Ks1(size_t(rows) * nkv), Vs1(size_t(rows) * nkv);
+    CK(cudaMemcpy(K1.data(), dK1 + size_t(ctx) * pr, K1.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(V1.data(), dV1 + size_t(ctx) * pr, V1.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(Ks1.data(), dKs1 + size_t(ctx) * nkv, Ks1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(Vs1.data(), dVs1 + size_t(ctx) * nkv, Vs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    bool same_r1 = std::memcmp(K1.data(), K4.data() + size_t(ctx) * pr, K1.size()) == 0 &&
+                   std::memcmp(V1.data(), V4.data() + size_t(ctx) * pr, V1.size()) == 0 &&
+                   std::memcmp(Ks1.data(), Ks.data() + size_t(ctx) * nkv, Ks1.size() * sizeof(float)) == 0 &&
+                   std::memcmp(Vs1.data(), Vs.data() + size_t(ctx) * nkv, Vs1.size() * sizeof(float)) == 0;
+    // Also check chunked prefill (3 chunks) when rows >= 9.
+    if (rows >= 9) {
+      CK(cudaMemset(dK1, 0xDD, K4.size()));
+      CK(cudaMemset(dV1, 0xDD, V4.size()));
+      const int c1 = rows / 3, c2 = 2 * rows / 3;
+      const int starts[3] = {0, c1, c2}, counts[3] = {c1, c2 - c1, rows - c2};
+      for (int ci = 0; ci < 3; ++ci)
+        attn_prep(dqkv + size_t(starts[ci]) * ld, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f,
+                  theta, rot, nh, nkv, hd, counts[ci], P, kPosPosition, false, dq1 + size_t(starts[ci]) * nh * hd, kv1,
+                  0, starts[ci]);
+      CK(cudaDeviceSynchronize());
+      CK(cudaMemcpy(K1.data(), dK1 + size_t(ctx) * pr, K1.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(V1.data(), dV1 + size_t(ctx) * pr, V1.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(Ks1.data(), dKs1 + size_t(ctx) * nkv, Ks1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(Vs1.data(), dVs1 + size_t(ctx) * nkv, Vs1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      same_r1 &= std::memcmp(K1.data(), K4.data() + size_t(ctx) * pr, K1.size()) == 0 &&
+                 std::memcmp(V1.data(), V4.data() + size_t(ctx) * pr, V1.size()) == 0 &&
+                 std::memcmp(Ks1.data(), Ks.data() + size_t(ctx) * nkv, Ks1.size() * sizeof(float)) == 0 &&
+                 std::memcmp(Vs1.data(), Vs.data() + size_t(ctx) * nkv, Vs1.size() * sizeof(float)) == 0;
+    }
+    // Check V bytes & row factors memcmp-equal ops::kv_nvfp4_pack bit-for-bit (V has no norm/rope, so identical float32).
+    bool v_pack_exact = true;
+    std::vector<uint8_t> ref_row(pr, 0xFFu);
+    std::vector<float> ref_inv(size_t(nkv), 0.f), vf_row(size_t(nkv) * hd);
+    for (int r = 0; r < rows; ++r) {
+      for (int j = 0; j < nkv; ++j)
+        for (int d = 0; d < hd; ++d)
+          vf_row[size_t(j) * hd + d] = float(qkv[size_t(r) * ld + 2 * nh * hd + nkv * hd + j * hd + d]);
+      ops::kv_nvfp4_pack(vf_row.data(), nkv, hd, ref_row.data(), ref_inv.data());
+      v_pack_exact &= std::memcmp(ref_row.data(), V4.data() + size_t(ctx + r) * pr, pr) == 0 &&
+                      std::memcmp(ref_inv.data(), Vs.data() + size_t(ctx + r) * nkv, size_t(nkv) * sizeof(float)) == 0;
+    }
+    std::printf("  %-4s %-48s\n", same_r1 ? "ok" : "FAIL", ("nvfp4 attn_prep R=1/batch/chunked bit-exact " + tag).c_str());
+    if (!same_r1) ++g_fail;
+    std::printf("  %-4s %-48s\n", v_pack_exact ? "ok" : "FAIL", ("nvfp4 attn_prep V memcmp == kv_nvfp4_pack " + tag).c_str());
+    if (!v_pack_exact) ++g_fail;
+    CK(cudaFree(dK1));
+    CK(cudaFree(dV1));
+    CK(cudaFree(dKs1));
+    CK(cudaFree(dVs1));
+    CK(cudaFree(dq1));
+  }
+
+  // Decode the stored NVFP4 cache via ops::kv_nvfp4_unpack for the float64 attention reference.
+  Vec Kr(size_t(total) * nkv * hd), Vr(size_t(total) * nkv * hd);
+  for (int pos = 0; pos < total; ++pos) {
+    ops::kv_nvfp4_unpack(K4.data() + size_t(pos) * pr, Ks.data() + size_t(pos) * nkv, nkv, hd,
+                         Kr.data() + size_t(pos) * nkv * hd);
+    ops::kv_nvfp4_unpack(V4.data() + size_t(pos) * pr, Vs.data() + size_t(pos) * nkv, nkv, hd,
+                         Vr.data() + size_t(pos) * nkv * hd);
+  }
+  Vec q(size_t(rows) * nh * hd), out(size_t(rows) * nh * hd);
+  for (int r = 0; r < rows; ++r)
+    for (int h = 0; h < nh; ++h) {
+      double* qr = &q[(size_t(r) * nh + h) * hd];
+      ops::prep_head(&qkv[size_t(r) * ld + h * hd], qw, hd, 1e-6, offset, ctx + r, theta, rot, qr);
+      ops::attend(qr, Kr.data(), Vr.data(), ctx + r + 1, nkv, hd, h / (nh / nkv), 1.0 / std::sqrt(hd),
+                  &out[(size_t(r) * nh + h) * hd]);
+      for (int d = 0; d < hd; ++d)
+        out[(size_t(r) * nh + h) * hd + d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
+    }
+
+  const int splits = 5;
+  const float scale = float(1.0 / std::sqrt(hd));
+  float* part = dev<float>(attention_partial_floats(rows, nh, hd, splits));
+  // 1) GQA float32 split-K (rows_mma = false) vs float64 and R=1 bit-exactness.
+  {
+    KernelOptions oc = *TL.opt;
+    oc.rows_mma = false;
+    Launch LC = TL;
+    LC.opt = &oc;
+    attention_split(dq, kv, nh, nkv, hd, rows, true, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, part, splits, LC);
+    expect("attention, nvfp4 gqa " + tag, down(dout, out.size()), out, ctx > 1000 ? 1e-4 : 2e-5);
+    const Vec all = down(dout, out.size());
+    float* dout1 = dev<float>(out.size());
+    for (int r = 0; r < rows; ++r)
+      attention_split(dq + size_t(r) * nh * hd, kv, nh, nkv, hd, 1, true, 1, scale, P,
+                      dqkv + size_t(r) * ld + nh * hd, ld, dout1 + size_t(r) * nh * hd, nh * hd, part, splits, LC, r);
+    expect("attention, nvfp4 gqa, row by row: same bits " + tag, down(dout1, out.size()), all, 0);
+    CK(cudaFree(dout1));
+  }
+  // 2) attention_rows_mma: from 0, from middle row, 3 parts — vs float64 and row-by-row bit-exactness.
+  {
+    struct Choice {
+      const char* name;
+      int from, parts;
+    };
+    const Choice choices[] = {{"rows_mma", 0, 0},
+                              {"rows_mma from middle", ctx + rows / 2 + 1, 0},
+                              {"rows_mma 3 parts", 0, 3}};
+    float* doutc = dev<float>(out.size());
+    for (const Choice& c : choices) {
+      KernelOptions o = *TL.opt;
+      o.rows_mma = true;
+      o.rows_mma_from = c.from;
+      o.rows_mma_parts = c.parts;
+      Launch LC = TL;
+      LC.opt = &o;
+      attention_split(dq, kv, nh, nkv, hd, rows, true, rows, scale, P, dqkv + nh * hd, ld, doutc, nh * hd, part, splits,
+                      LC);
+      expect(std::string("attention, nvfp4 ") + c.name + " " + tag, down(doutc, out.size()), out,
+             rows_tolerance(true, c.parts, hd, ctx));
+      const Vec rows_all = down(doutc, out.size());
+      for (int r = 0; r < rows; ++r)
+        attention_split(dq + size_t(r) * nh * hd, kv, nh, nkv, hd, 1, true, 1, scale, P,
+                        dqkv + size_t(r) * ld + nh * hd, ld, doutc + size_t(r) * nh * hd, nh * hd, part, splits, LC, r);
+      expect(std::string("attention, nvfp4 ") + c.name + ", row by row: same bits " + tag, down(doutc, out.size()),
+             rows_all, 0);
+    }
+    CK(cudaFree(doutc));
+  }
+  // 3) Branching draft tree: GQA and rows_mma tree rounds must match decoding each path alone bit-for-bit.
+  if (rows >= 5 && rows <= FLYX_MAX_ROWS) {
+    TreeRows htree{};
+    htree.n = rows;
+    // Row 0 = root; rows 1..rows/2 = branch A; rows rows/2+1..rows-1 = branch B off root 0.
+    const int mid = rows / 2;
+    htree.depth[0] = 0;
+    htree.path[0][0] = 0;
+    for (int r = 1; r <= mid; ++r) {
+      htree.depth[r] = r;
+      for (int d = 0; d <= r; ++d) htree.path[r][d] = static_cast<unsigned char>(d);
+    }
+    for (int r = mid + 1; r < rows; ++r) {
+      const int dep = r - mid;
+      htree.depth[r] = dep;
+      htree.path[r][0] = 0;
+      for (int d = 1; d <= dep; ++d) htree.path[r][d] = static_cast<unsigned char>(mid + d);
+    }
+    TreeRows* dtree = dev<TreeRows>(1);
+    CK(cudaMemcpy(dtree, &htree, sizeof(TreeRows), cudaMemcpyHostToDevice));
+    uint8_t *dKt = dev<uint8_t>(K4.size()), *dVt = dev<uint8_t>(V4.size());
+    float *dKst = dev<float>(Ks.size()), *dVst = dev<float>(Vs.size());
+    CK(cudaMemcpy(dKt, dK, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(dVt, dV, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(dKst, dKs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(dVst, dVs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+    KvRef kvt{dKt, dVt, dKst, dVst};
+    kvt.fmt = kv_storage::KvFormat::nvfp4;
+    float* dqt = dev<float>(size_t(rows) * nh * hd);
+    attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f, theta, rot, nh, nkv, hd, rows,
+              P, kPosPosition, false, dqt, kvt, 0, 0, dtree);
+    float *dtout = dev<float>(out.size()), *dpath = dev<float>(size_t(nh) * hd);
+    for (bool use_mma : {false, true}) {
+      KernelOptions o = *TL.opt;
+      o.rows_mma = use_mma;
+      o.rows_mma_from = 0;
+      Launch LC = TL;
+      LC.opt = &o;
+      attention_split(dqt, kvt, nh, nkv, hd, rows, true, rows, scale, P, dqkv + nh * hd, ld, dtout, nh * hd, part,
+                      splits, LC, 0, 0, dtree);
+      const Vec tree_out = down(dtout, out.size());
+      // Decode branch B's last leaf (row rows-1) as a chain along its path and compare bit-for-bit.
+      uint8_t *dKc = dev<uint8_t>(K4.size()), *dVc = dev<uint8_t>(V4.size());
+      float *dKsc = dev<float>(Ks.size()), *dVsc = dev<float>(Vs.size());
+      CK(cudaMemcpy(dKc, dK, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dVc, dV, size_t(ctx) * pr, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dKsc, dKs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dVsc, dVs, size_t(ctx) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+      KvRef kvc{dKc, dVc, dKsc, dVsc};
+      kvc.fmt = kv_storage::KvFormat::nvfp4;
+      const int leaf = rows - 1, dep = htree.depth[leaf];
+      float* dqc = dev<float>(size_t(nh) * hd);
+      for (int d = 0; d <= dep; ++d) {
+        const int sr = int(htree.path[leaf][d]);
+        attn_prep(dqkv + size_t(sr) * ld, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f, theta,
+                  rot, nh, nkv, hd, 1, P, kPosPosition, false, dqc, kvc, 0, d);
+      }
+      attention_split(dqc, kvc, nh, nkv, hd, 1, true, 1, scale, P, dqkv + size_t(leaf) * ld + nh * hd, ld, dpath,
+                      nh * hd, part, splits, LC, dep);
+      const Vec leaf_got(tree_out.begin() + size_t(leaf) * nh * hd, tree_out.begin() + size_t(leaf + 1) * nh * hd);
+      expect(std::string("attention, nvfp4 tree leaf == chain (") + (use_mma ? "rows_mma" : "gqa") + ") " + tag,
+             leaf_got, down(dpath, size_t(nh) * hd), 0);
+      CK(cudaFree(dKc));
+      CK(cudaFree(dVc));
+      CK(cudaFree(dKsc));
+      CK(cudaFree(dVsc));
+      CK(cudaFree(dqc));
+    }
+    // 4) compact_kv on NVFP4 rows: compact branch B [0, mid+1, ..., rows-1] to [0..dep] and compare byte-exact.
+    {
+      htree.n_taken = htree.depth[rows - 1];
+      for (int d = 0; d <= htree.n_taken; ++d) htree.taken[d] = int(htree.path[rows - 1][d]);
+      CK(cudaMemcpy(dtree, &htree, sizeof(TreeRows), cudaMemcpyHostToDevice));
+      DevParams hp{};
+      hp.start = ctx;
+      DevParams* dP_start = dev<DevParams>(1);
+      CK(cudaMemcpy(dP_start, &hp, sizeof(DevParams), cudaMemcpyHostToDevice));
+      std::vector<uint8_t> beforeK(size_t(total) * pr), beforeV(size_t(total) * pr);
+      std::vector<float> beforeKs(size_t(total) * nkv), beforeVs(size_t(total) * nkv);
+      CK(cudaMemcpy(beforeK.data(), dKt, beforeK.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(beforeV.data(), dVt, beforeV.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(beforeKs.data(), dKst, beforeKs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(beforeVs.data(), dVst, beforeVs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      KvRows row_desc{int(pr), nkv, kvt};
+      KvRows* d_desc = dev<KvRows>(1);
+      CK(cudaMemcpy(d_desc, &row_desc, sizeof(KvRows), cudaMemcpyHostToDevice));
+      compact_kv(d_desc, 1, int(pr), dP_start, dtree, 0);
+      CK(cudaDeviceSynchronize());
+      std::vector<uint8_t> afterK(size_t(total) * pr), afterV(size_t(total) * pr);
+      std::vector<float> afterKs(size_t(total) * nkv), afterVs(size_t(total) * nkv);
+      CK(cudaMemcpy(afterK.data(), dKt, afterK.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(afterV.data(), dVt, afterV.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(afterKs.data(), dKst, afterKs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(afterVs.data(), dVst, afterVs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      bool ok = true;
+      for (int d = 1; d <= htree.n_taken; ++d) {
+        const int src = ctx + htree.taken[d], dst = ctx + d;
+        ok &= std::memcmp(afterK.data() + size_t(dst) * pr, beforeK.data() + size_t(src) * pr, pr) == 0 &&
+              std::memcmp(afterV.data() + size_t(dst) * pr, beforeV.data() + size_t(src) * pr, pr) == 0 &&
+              std::memcmp(afterKs.data() + size_t(dst) * nkv, beforeKs.data() + size_t(src) * nkv,
+                          size_t(nkv) * sizeof(float)) == 0 &&
+              std::memcmp(afterVs.data() + size_t(dst) * nkv, beforeVs.data() + size_t(src) * nkv,
+                          size_t(nkv) * sizeof(float)) == 0;
+      }
+      std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", ("nvfp4 compact_kv byte-exact " + tag).c_str());
+      if (!ok) ++g_fail;
+      CK(cudaFree(d_desc));
+      CK(cudaFree(dP_start));
+    }
+    CK(cudaFree(dtree));
+    CK(cudaFree(dKt));
+    CK(cudaFree(dVt));
+    CK(cudaFree(dKst));
+    CK(cudaFree(dVst));
+    CK(cudaFree(dqt));
+    CK(cudaFree(dtout));
+    CK(cudaFree(dpath));
+  }
+  // 5) attention_flash: dispatches k_flash_gqa (HD=128/256 with G%4==0 or G==6) or k_flash_prefill;
+  // check vs float64, split passes bit-exact, k_flash_prefill packed vs 1-head, windowed flash (with history),
+  // and HB=2 vs HB=3 bit-exact on HD=256 G=6.
+  if (attention_flash(dq, kv, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, TL)) {
+    const bool uses_gqa = (hd == 128 || hd == 256) && ((nh >= 4 * nkv && nh % (4 * nkv) == 0) || nh == 6 * nkv);
+    // k_flash_gqa keeps e2m1*e4m3 exact in binary16 and scales by ks/vs in float32 (compare vs exact out);
+    // k_flash_prefill rounds (e2m1*sv)*inv to binary16 before MMA (compare vs out_f16).
+    Vec Kr16 = Kr, Vr16 = Vr;
+    round_f16(Kr16);
+    round_f16(Vr16);
+    Vec out_f16(out.size());
+    for (int r = 0; r < rows; ++r)
+      for (int h = 0; h < nh; ++h) {
+        double* o = &out_f16[(size_t(r) * nh + h) * hd];
+        ops::attend(&q[(size_t(r) * nh + h) * hd], Kr16.data(), Vr16.data(), ctx + r + 1, nkv, hd, h / (nh / nkv),
+                    1.0 / std::sqrt(hd), o);
+        for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
+      }
+    const Vec whole = down(dout, out.size());
+    expect(std::string("attention, nvfp4 flash (") + (uses_gqa ? "gqa" : "prefill") + ") " + tag, whole,
+           uses_gqa ? out : out_f16, 3e-3);
+    if (rows > 1)
+      expect_flash_splits("attention, nvfp4 flash " + tag, dq, kv, nh, nkv, hd, rows, P, dqkv + nh * hd, ld, whole);
+    if (nh / nkv >= 2) {
+      float *d1 = dev<float>(out.size()), *d2 = dev<float>(out.size());
+      const bool ok1 =
+          attention_flash_prefill_cfg(1, dq, kv, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, d1, nh * hd, TL);
+      const bool ok2 =
+          attention_flash_prefill_cfg(2, dq, kv, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, d2, nh * hd, TL);
+      if (ok1) expect("attention, nvfp4 flash_prefill 1-head " + tag, down(d1, out.size()), out_f16, 3e-3);
+      if (ok1 && ok2)
+        expect("attention, nvfp4 flash_prefill packed == 1-head " + tag, down(d2, out.size()), down(d1, out.size()), 0);
+      CK(cudaFree(d1));
+      CK(cudaFree(d2));
+    }
+    // Windowed flash across kFlashWindowAlign (exercises History=true on complete historical windows at HD=256 G=6).
+    const int W = kFlashWindowAlign, first = 2 * W;
+    if (total > first) {
+      float* state = dev<float>(size_t(rows) * nh * kFlashStateFloats(hd));
+      float* dw = dev<float>(out.size());
+      uint8_t *sk = dev<uint8_t>(size_t(W) * pr), *sv = dev<uint8_t>(size_t(W) * pr);
+      for (int lo = 0; lo < total; lo += (lo == 0 ? first : W)) {
+        const int hi = std::min(total, lo + (lo == 0 ? first : W));
+        FlashWindow fw;
+        fw.k_lo = lo;
+        fw.k_hi = hi;
+        fw.state = state;
+        fw.first = lo == 0;
+        fw.last = hi == total;
+        fw.history = hi <= ctx;
+        KvRef wk = kv;
+        if (lo > 0) {
+          CK(cudaMemcpy(sk, dK + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
+          CK(cudaMemcpy(sv, dV + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
+          wk.k = sk - size_t(lo) * pr;
+          wk.v = sv - size_t(lo) * pr;
+        }
+        attention_flash(dq, wk, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dw, nh * hd, TL, 0, fw);
+      }
+      expect("attention, nvfp4 flash windows: same bits " + tag, down(dw, out.size()), whole, 0);
+      CK(cudaFree(state));
+      CK(cudaFree(dw));
+      CK(cudaFree(sk));
+      CK(cudaFree(sv));
+    }
+    // HD=256 G=6: verify HB=2 (rows=512, both History=false and History=true) matches HB=3 bit-for-bit on rows 0..rows-1.
+    if (hd == 256 && nh == 24 && nkv == 4 && rows > 16 && rows < 512) {
+      constexpr int kBig = 512;
+      const int big_total = ctx + kBig;
+      float* dq5 = dev<float>(size_t(kBig) * nh * hd);
+      float* dg5 = dev<float>(size_t(kBig) * nh * hd);
+      float* do5 = dev<float>(size_t(kBig) * nh * hd);
+      uint8_t *dK5 = dev<uint8_t>(size_t(big_total) * pr), *dV5 = dev<uint8_t>(size_t(big_total) * pr);
+      float *dKs5 = dev<float>(size_t(big_total) * nkv), *dVs5 = dev<float>(size_t(big_total) * nkv);
+      CK(cudaMemset(dq5, 0, size_t(kBig) * nh * hd * sizeof(float)));
+      CK(cudaMemset(dg5, 0, size_t(kBig) * nh * hd * sizeof(float)));
+      CK(cudaMemset(dK5, 0, size_t(big_total) * pr));
+      CK(cudaMemset(dV5, 0, size_t(big_total) * pr));
+      CK(cudaMemset(dKs5, 0, size_t(big_total) * nkv * sizeof(float)));
+      CK(cudaMemset(dVs5, 0, size_t(big_total) * nkv * sizeof(float)));
+      CK(cudaMemcpy(dq5, dq, size_t(rows) * nh * hd * sizeof(float), cudaMemcpyDeviceToDevice));
+      for (int r = 0; r < rows; ++r)
+        CK(cudaMemcpy(dg5 + size_t(r) * nh * hd, dqkv + size_t(r) * ld + nh * hd, size_t(nh) * hd * sizeof(float),
+                      cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dK5, dK, size_t(total) * pr, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dV5, dV, size_t(total) * pr, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dKs5, dKs, size_t(total) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dVs5, dVs, size_t(total) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+      KvRef kv5{dK5, dV5, dKs5, dVs5};
+      kv5.fmt = kv_storage::KvFormat::nvfp4;
+      attention_flash(dq5, kv5, nh, nkv, hd, kBig, scale, P, dg5, nh * hd, do5, nh * hd, TL);
+      expect("attention, nvfp4 flash gqa HB=2 == HB=3 " + tag, down(do5, out.size()), whole, 0);
+      // Windowed HB=2 exercising History=true on [0, 128), [128, 192), ...
+      float* st5 = dev<float>(size_t(kBig) * nh * kFlashStateFloats(hd));
+      for (int lo = 0; lo < big_total; lo += (lo == 0 ? first : W)) {
+        const int hi = std::min(big_total, lo + (lo == 0 ? first : W));
+        FlashWindow fw;
+        fw.k_lo = lo;
+        fw.k_hi = hi;
+        fw.state = st5;
+        fw.first = lo == 0;
+        fw.last = hi == big_total;
+        fw.history = hi <= ctx;
+        attention_flash(dq5, kv5, nh, nkv, hd, kBig, scale, P, dg5, nh * hd, do5, nh * hd, TL, 0, fw);
+      }
+      expect("attention, nvfp4 flash gqa HB=2 history windows == HB=3 " + tag, down(do5, out.size()), whole, 0);
+      for (void* p : std::initializer_list<void*>{dq5, dg5, do5, dK5, dV5, dKs5, dVs5, st5}) CK(cudaFree(p));
+    }
+  }
+  // 6) Deferred V-scale edges: row factors spanning 2^+-40, masked huge V scale (1e25), and all-zero V rows.
+  if (total >= 16) {
+    std::vector<uint8_t> V4e(V4.begin(), V4.begin() + size_t(total) * pr);
+    std::vector<float> Vse(size_t(total) * nkv, 1.f);
+    for (int pos = 0; pos < total; ++pos) {
+      if (pos % 7 == 0) {
+        std::memset(V4e.data() + size_t(pos) * pr, 0, pr);
+        for (int h = 0; h < nkv; ++h) Vse[size_t(pos) * nkv + h] = 1.f;  // all-zero V row
+      } else {
+        const float sv = (pos < total / 3)       ? 1e-12f
+                         : (pos < 2 * total / 3) ? 1e12f
+                         : (pos == total - 1)    ? 1e25f  // masked future key for rows < rows - 1
+                                                 : 1.f;
+        for (int h = 0; h < nkv; ++h) Vse[size_t(pos) * nkv + h] = sv;
+      }
+    }
+    uint8_t* dVe = dev<uint8_t>(V4e.size());
+    float* dVse = dev<float>(Vse.size());
+    CK(cudaMemcpy(dVe, V4e.data(), V4e.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dVse, Vse.data(), Vse.size() * sizeof(float), cudaMemcpyHostToDevice));
+    Vec Vre(size_t(total) * nkv * hd);
+    for (int pos = 0; pos < total; ++pos)
+      ops::kv_nvfp4_unpack(V4e.data() + size_t(pos) * pr, Vse.data() + size_t(pos) * nkv, nkv, hd,
+                           Vre.data() + size_t(pos) * nkv * hd);
+    Vec out_e(out.size());
+    for (int r = 0; r < rows; ++r)
+      for (int h = 0; h < nh; ++h) {
+        double* o = &out_e[(size_t(r) * nh + h) * hd];
+        ops::attend(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vre.data(), ctx + r + 1, nkv, hd, h / (nh / nkv),
+                    1.0 / std::sqrt(hd), o);
+        for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
+      }
+    KvRef kve{dK, dVe, dKs, dVse};
+    kve.fmt = kv_storage::KvFormat::nvfp4;
+    KernelOptions o = *TL.opt;
+    o.rows_mma = true;
+    o.rows_mma_from = 0;
+    Launch LC = TL;
+    LC.opt = &o;
+    attention_split(dq, kve, nh, nkv, hd, rows, true, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, part, splits,
+                    LC);
+    expect("attention, nvfp4 extreme V-scale & zero V (rows_mma) " + tag, down(dout, out.size()), out_e,
+           rows_tolerance(true, 0, hd, ctx));
+    // Also exercise k_flash_gqa deferred V-scale multi-binade & huge masked future scale (0 * +INF safety).
+    const bool uses_gqa = (hd == 128 || hd == 256) && ((nh >= 4 * nkv && nh % (4 * nkv) == 0) || nh == 6 * nkv);
+    if (uses_gqa && attention_flash(dq, kve, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, TL)) {
+      expect("attention, nvfp4 extreme V-scale & zero V (flash gqa) " + tag, down(dout, out.size()), out_e, 3e-3);
+    }
+    CK(cudaFree(dVe));
+    CK(cudaFree(dVse));
+  }
+  // 7) kv_window on NVFP4 ring rows: byte-exact copy of data + row factors.
+  if (total >= 12) {
+    const int ring = 10, sink = 2, win = 6;
+    KvRef rsrc = kv;
+    rsrc.ring = ring;
+    rsrc.sink = sink;
+    uint8_t *dKw = dev<uint8_t>(size_t(sink + win) * pr), *dVw = dev<uint8_t>(size_t(sink + win) * pr);
+    float *dKsw = dev<float>(size_t(sink + win) * nkv), *dVsw = dev<float>(size_t(sink + win) * nkv);
+    KvRef rdst{dKw, dVw, dKsw, dVsw};
+    rdst.fmt = kv_storage::KvFormat::nvfp4;
+    DevParams *dPin = params(total - 1), *dPout = dev<DevParams>(1);
+    kv_window(rsrc, rdst, nkv, hd, win, dPin, dPout, 0, 0);
+    CK(cudaDeviceSynchronize());
+    const int qpos = total - 1, first = std::max(0, qpos - win + 1);
+    const int head = first > sink ? sink : 0, from = first > sink ? first : 0;
+    const int n = std::max(0, head + qpos - from + 1);
+    std::vector<uint8_t> wK(size_t(n) * pr), wV(size_t(n) * pr);
+    std::vector<float> wKs(size_t(n) * nkv), wVs(size_t(n) * nkv);
+    CK(cudaMemcpy(wK.data(), dKw, wK.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(wV.data(), dVw, wV.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(wKs.data(), dKsw, wKs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(wVs.data(), dVsw, wVs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    bool ok = true;
+    for (int r = 0; r < n; ++r) {
+      const int lp = r < head ? r : from + (r - head);
+      const int cell = rsrc.slot_of(lp);
+      ok &= std::memcmp(wK.data() + size_t(r) * pr, K4.data() + size_t(cell) * pr, pr) == 0 &&
+            std::memcmp(wV.data() + size_t(r) * pr, V4.data() + size_t(cell) * pr, pr) == 0 &&
+            std::memcmp(wKs.data() + size_t(r) * nkv, Ks.data() + size_t(cell) * nkv,
+                        size_t(nkv) * sizeof(float)) == 0 &&
+            std::memcmp(wVs.data() + size_t(r) * nkv, Vs.data() + size_t(cell) * nkv,
+                        size_t(nkv) * sizeof(float)) == 0;
+    }
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", ("nvfp4 kv_window ring copy byte-exact " + tag).c_str());
+    if (!ok) ++g_fail;
+    CK(cudaFree(dKw));
+    CK(cudaFree(dVw));
+    CK(cudaFree(dKsw));
+    CK(cudaFree(dVsw));
+    CK(cudaFree(dPin));
+    CK(cudaFree(dPout));
+  }
+
+  for (void* p : std::initializer_list<void*>{dK, dV, dKs, dVs, dqkv, dq, dout, dqn, dkn, P, part})
+    if (p) CK(cudaFree(p));
 }
 
 // Strata attention. attn_prep writes the low-bit copy: every value within half a step of the
