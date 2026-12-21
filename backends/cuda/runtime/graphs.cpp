@@ -283,11 +283,12 @@ size_t count_gathered_moe(const flyx_bmodel* m, const flyx_plan* p) {
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes) {
   std::lock_guard<std::mutex> lock(m->graph_mu);
   const auto it = m->round_graphs.find(p);
-  if (it == m->round_graphs.end() || (it->second.counted && !it->second.recount)) return;
+  const uint64_t flips = m->gather_flips.load(std::memory_order_acquire);
+  if (it == m->round_graphs.end() || (it->second.counted && it->second.gather_flips == flips)) return;
   it->second.bytes = bytes;
   it->second.gathered_at_count = count_gathered_moe(m, p);
   it->second.counted = true;
-  it->second.recount = false;
+  it->second.gather_flips = flips;
 }
 
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p) {
@@ -302,10 +303,15 @@ namespace {
 // (the load's rounds count every plan the engine runs; a plan lowered past them, or a load that ran none, comes
 // here); the session runs no batch, so it goes without seq_free's look at the batch graphs.  Its device arena is one
 // piece of physical memory under all its addresses (seq_new_capture): a capture reads no memory, and its nodes are
-// those of a session laid out the same, so the count needs no room the planner has not given yet.
+// those of a session laid out the same, so the count needs no room the planner has not given yet.  A plan counted
+// before a gather flag last changed (flyx_bmodel::gather_flips) is sized again with them.
 void count_round_graphs(flyx_bmodel* m) {
+  // Read ahead of the counting sequence's build and of the captures, which both read the gather flags (the build
+  // sizes its gather rows by them): a publish that changes a flag beside either leaves these counts behind it.
+  const uint64_t flips = m->gather_flips.load(std::memory_order_acquire);
+  const auto current = [&](const PlanGraph& g) { return g.counted && g.gather_flips == flips; };
   bool all = true;
-  for (const auto& [plan, g] : m->round_graphs) all = all && g.counted && !g.recount;
+  for (const auto& [plan, g] : m->round_graphs) all = all && current(g);
   if (all) return;
   flyx_seq* s = nullptr;
   if (const int rc = seq_new_capture(m, kGraphCountCtx, &s); rc != 0) {
@@ -315,11 +321,11 @@ void count_round_graphs(flyx_bmodel* m) {
   }
   const std::unique_ptr<flyx_seq> scratch(s);
   for (auto& [plan, g] : m->round_graphs)
-    if (!g.counted || g.recount) {
+    if (!current(g)) {
       g.bytes = round_graph_size(const_cast<flyx_plan*>(plan), s).bytes;
       g.gathered_at_count = count_gathered_moe(m, plan);
       g.counted = true;
-      g.recount = false;
+      g.gather_flips = flips;
     }
 }
 
