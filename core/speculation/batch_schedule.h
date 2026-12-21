@@ -40,7 +40,7 @@ namespace flyx {
 class BatchCostModel {
  public:
   // Marginal fraction of a session's solo draft cost paid by additional sessions sharing the same drafter
-  // in a batch: lockstep MTP and grouped DFlash2 read drafter weights and the 1-bit draft head once across
+  // in a batch: lockstep MTP and EAGLE-4 and grouped DFlash2 read drafter weights and the draft head once across
   // concurrent sessions, leaving per-session mixer/attention/table overhead beyond the widest member.
   static constexpr double kSharedDraftShare = 0.15;
 

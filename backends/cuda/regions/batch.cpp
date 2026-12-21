@@ -1,9 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A round of several sequences: each sequence drafts on its own buffers (or in lockstep for MTP and EAGLE-4, grouped
 // for DFlash2); the target's stateless layers (embeddings, per-layer inputs, MLPs, GPU-resident/mapped MoE, head, and
-// the projections of GDN and attention) run on all the rows, the weights read once; what reads a sequence's own
-// state (the gated delta nets' convolution and recurrence, rotary and the K/V append, attention, choosing and
-// accepting tokens, the commit, the drafters' contexts) runs on its slice of the rows, from and into its own state.
+// the projections of GDN and attention) and the norms and projections of MTP's, DFlash2's and EAGLE-4's contexts run
+// on all the rows, the weights read once; what reads a sequence's own state (the gated delta nets' convolution and
+// recurrence, rotary and the K/V append, attention, choosing and accepting tokens, the commit, the rest of a
+// drafter's context) runs on its slice of the rows, from and into its own state.
 // The 1..16-row kernels give a row the same bits whatever the other rows are, so every sequence gets what a round of
 // its own gives it (Gate 4).  When fused, each sequence's GDN mixer, attention, MTP attention, and DFlash2 grouped
 // convolutions stage directly into their slice of the shared presplit buffer before one batched output GEMM (same bits

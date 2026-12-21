@@ -143,10 +143,11 @@ A round of several sequences (`launch_batch`) holds up to `flyx_bmodel::batch_ro
 round 16 at most: 16 on a stack of a shared round (and on a model with what only a stack runs) and without the
 backend option `wide=1`, else the rows a wide round's head scores at once (`head_once_rows`), which the lead
 sequence's row buffers and logits hold.  Past 16 rows in all its rows' nodes run the generic regions as a wide
-round's do, on the GEMMs above, and what reads a sequence's own state (attention, the gated delta net's convolution
-and recurrence, the choice, the accept, the commit, the drafter's context) runs on that sequence's rows with the
-kernels of its round alone: every row has the bits of its sequence's own round (R, F).  `cuda_wide_batch` holds each
-sequence's ring entries, logits and checkpoint in such rounds to its rounds alone.
+round's do, on the GEMMs above, as do the projections of MTP's, DFlash2's and EAGLE-4's contexts, which take all the
+rows at once; what reads a sequence's own state (attention, the gated delta net's convolution and recurrence, the
+choice, the accept, the commit, the rest of a drafter's context) runs on that sequence's rows with the kernels of
+its round alone: every row has the bits of its sequence's own round (R, F).  `cuda_wide_batch` holds each sequence's
+ring entries, logits and checkpoint in such rounds to its rounds alone.
 
 The sequences of a round that draft EAGLE-4 chains draft in lockstep (`eagle4_draft_rows`): at a draft step the
 layer's input and output projections, its MLP, its norm and the candidate head's two factors run once on the rows of
