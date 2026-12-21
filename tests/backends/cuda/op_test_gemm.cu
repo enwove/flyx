@@ -194,28 +194,43 @@ double max_diff(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) 
 // NVFP4 weights' 1..16-row GEMM on the wide-tile TMA kernel (gemm_fp4_tma, sm_120a: every configuration with a TMA
 // tile, through gemm_fp4_skinny_cfg as the engine runs them, and straight on the kernel in both schedules, so every
 // instance of 1, 2 and 4 MMA tiles a consumer warp) on Muse Glimmer 1.5 30B's shapes (attention q|k|v and out,
-// gate|up, down, the head of 202048 columns), a partial tile and chunks of no span: against float64 (linear_a16 of
-// dequant_nvfp4 on bf16 inputs, its row scale after the sum) on a sample of the columns at 1, 2, 4, 7, 8, 12, 15 and 16
-// rows; bit for bit the plain kernel of the same K partition, adding onto y and not, both schedules (split with the
-// round scratch, and without it: whole tiles); each row the bits it has alone; and the kernel not taken where it
-// cannot run.
+// gate|up, down, the head of 202048 columns, the DFlash2 drafter's fc of K 33280), a partial tile and chunks of no
+// span: against float64 (linear_a16 of dequant_nvfp4 on bf16 inputs, its row scale after the sum) on a sample of the
+// columns at 1, 2, 4, 7, 8, 9, 12, 15 and 16 rows; bit for bit the plain kernel of the same K partition, adding onto y
+// and not, both schedules (split with the partial sums, fp4_parts, every float of them NaN before each launch, so a
+// sum read that the launch did not write shows; and without them: whole tiles); the split schedule's sums written
+// and its counters back to zero; each row the bits it has alone; and the kernel not taken where it cannot run.
 void test_gemm_fp4_tma() {
   std::printf("nvfp4 decode GEMM on wide TMA tiles (gemm_fp4_tma)\n");
   const bool tma = gemm_fp4_tma_supported();
-  // Scratches for K up to 19968 (the main one's planes hold 16384 values a row): with the round scratch, and without.
-  const int kmax = 19968;
-  const size_t b_split = scratch_bytes(16, kmax, true, false, true, true, 0);
+  struct Shape { int N, K; bool every; };  // every: each K partition at each row count (else (128, 4) at 1, 8, 16)
+  const Shape shapes[] = {{8704, 6656, true},   {6656, 4096, true},   {39936, 6656, true}, {6656, 19968, true},
+                          {6656, 33280, true},  {202048, 6656, false}, {1000, 2560, true},  {200, 256, true}};
+  // Scratches for K up to 33280 (the main one's planes hold 16384 values a row) without 8-bit staging, as an NVFP4
+  // stack's round set: with the split schedule's partial sums (the most any configuration run here keeps at 16 rows,
+  // as gemm_tuning_nvfp4_split_floats sizes a round set's), and without (whole tiles).
+  const int kmax = 33280;
+  ScratchRoom room;
+  for (const Shape& s : shapes)
+    for (int c = 0; c < kFp4ConfigCount; ++c) {
+      Fp4Config f = kFp4Configs[c];
+      if (!s.every && f.chunks != 4) continue;
+      f.split = 1;  // a whole-tile candidate is run in the split schedule too
+      room.fp4_parts = std::max(room.fp4_parts, gemm_fp4_tma_split_floats(s.N, 16, f));
+    }
+  const size_t b_split = scratch_bytes(16, kmax, false, false, true, true, 0, room);
   const size_t b_whole = scratch_bytes(16, kmax, false, false, true, true, 0);
-  static const Scratch sc_split = scratch_in(dev<unsigned char>(b_split), b_split, 16, kmax, true, false, 0);
+  static const Scratch sc_split = scratch_in(dev<unsigned char>(b_split), b_split, 16, kmax, false, false, 0, room);
   static const Scratch sc_whole = scratch_in(dev<unsigned char>(b_whole), b_whole, 16, kmax, false, false, 0);
   Launch on[2] = {TL, TL};
   on[0].scratch = &sc_split;
   on[1].scratch = &sc_whole;
-  struct Shape { int N, K; bool every; };  // every: each K partition at each row count (else (128, 4) at 1, 8, 16)
-  const int row_counts[] = {1, 2, 4, 7, 8, 12, 15, 16};
-  for (const Shape s : {Shape{8704, 6656, true}, Shape{6656, 4096, true}, Shape{39936, 6656, true},
-                        Shape{6656, 19968, true}, Shape{202048, 6656, false}, Shape{1000, 2560, true},
-                        Shape{200, 256, true}}) {
+  const bool parts_ok = sc_split.fp4_parts && sc_split.fp4_parts_cap == room.fp4_parts && !sc_whole.fp4_parts;
+  std::printf("  %-4s nvfp4 tma: a scratch with the split schedule's %zu floats of partial sums, one without\n",
+              parts_ok ? "ok" : "FAIL", room.fp4_parts);
+  g_fail += !parts_ok;
+  const int row_counts[] = {1, 2, 4, 7, 8, 9, 12, 15, 16};
+  for (const Shape s : shapes) {
     seed("gemm fp4 tma", s.N, s.K);
     const size_t QB = size_t(s.N) * s.K / 2, SB = size_t(s.N) * s.K / 16;
     std::vector<uint8_t> q(QB), sv(SB);
@@ -258,15 +273,20 @@ void test_gemm_fp4_tma() {
       Fp4Config f;
       int cfg;
     };
+    // The partial sums m keeps at `rows` rows in the split scratch: NaN before each launch on it, so a sum a launch
+    // reads without having written it (another launch's, a chunk's slot no block filled) shows as a NaN or a moved bit.
+    auto parts_of = [&](const Tma& m, int rows) { return gemm_fp4_tma_split_floats(s.N, rows, m.f); };
     // m on rows r0.. into out, as the engine runs it (gemm_fp4_skinny_cfg of float32 rows, where this build has its
     // kernels) or straight on the TMA kernel (bf16 rows): whether it ran.
     auto run = [&](const Tma& m, bool direct, int r0, int rows, bool acc, float* out, const Launch& L) {
+      if (&L == &on[0] && parts_of(m, rows))
+        CK(cudaMemsetAsync(sc_split.fp4_parts, 0xff, parts_of(m, rows) * sizeof(float), L.st));
       if (direct) return gemm_fp4_tma(dxh + size_t(r0) * s.K, dq, ds, drs, s.N, s.K, out, s.N, rows, acc, m.f, L);
       if (m.cfg < 0 || !gemm_fp4_cfg_compiled(m.cfg, rows)) return false;
       gemm_fp4_skinny_cfg(m.cfg, dx + size_t(r0) * s.K, s.K, dq, ds, drs, s.N, s.K, out, s.N, rows, acc, L);
       return true;
     };
-    long checked = 0, wrong = 0, alone = 0, alone_wrong = 0, direct_runs = 0;
+    long checked = 0, wrong = 0, alone = 0, alone_wrong = 0, direct_runs = 0, split_probed = 0, split_wrote = 0;
     long by_tiles[3] = {};  // runs straight on the kernel with 1, 2 and 4 MMA tiles of 16 a consumer warp
     std::set<std::tuple<int, int, int>> instances, ran;  // the candidates' (bn, cw, stages); those run on the kernel
     double err = 0, diff = 0;
@@ -331,11 +351,17 @@ void test_gemm_fp4_tma() {
               }
         }
       }
-      // A row's bits alone (one row: the 1..8-row instance) as among 16 (the 9..16-row instance).
+      // A row's bits alone (one row: the 1..8-row instance) as among 16 (the 9..16-row instance).  Where the 16 rows
+      // ran split on the TMA kernel: whether its partial sums were written (a tile's chunks shared among blocks).
       for (const Tma& m : tiles)
         for (bool direct : {true, false}) {
           if (!run(m, direct, 0, 16, false, dy, on[0])) continue;
           const std::vector<uint32_t> all = bits_of(dy, size_t(16) * s.N);
+          if (tma && direct && parts_of(m, 16)) {
+            const std::vector<uint32_t> sums = bits_of(sc_split.fp4_parts, parts_of(m, 16));
+            ++split_probed;
+            split_wrote += std::any_of(sums.begin(), sums.end(), [](uint32_t v) { return v != 0xffffffffu; });
+          }
           for (int r : {0, 3, 8, 15}) {
             if (!run(m, direct, r, 1, false, d1, on[0])) continue;
             const std::vector<uint32_t> row = bits_of(d1, s.N);
@@ -347,16 +373,22 @@ void test_gemm_fp4_tma() {
           }
         }
     }
-    // On a GPU with the kernel, every instance the candidates name ran on it (1, 2 and 4 tiles a warp among them).
-    const bool covered = checked > 0 && (!tma || (direct_runs > 0 && alone > 0 && ran == instances));
+    // On a GPU with the kernel, every instance the candidates name ran on it (1, 2 and 4 tiles a warp among them), and
+    // where a configuration keeps partial sums for the shape, the split schedule wrote some; the counters back to zero.
+    const std::vector<uint32_t> counts = bits_of(reinterpret_cast<const float*>(sc_split.round_count),
+                                                 sc_split.round_count_cap);
+    const bool zeroed = std::all_of(counts.begin(), counts.end(), [](uint32_t v) { return v == 0; });
+    const bool covered = checked > 0 && zeroed && (!split_probed || split_wrote > 0) &&
+                         (!tma || (direct_runs > 0 && alone > 0 && ran == instances));
     const bool ok_err = err <= 2e-5 && covered;
     std::printf("  %-4s nvfp4 tma %s, rows 1..16 against float64 (%d columns)   rel err %.2e (tol 2e-05)\n",
                 ok_err ? "ok" : "FAIL", tag.c_str(), nc, err);
     std::printf("  %-4s nvfp4 tma %s: the plain kernel's bits, adding and not, either schedule (%ld of %ld runs "
-                "differ, %ld on the TMA kernel: %ld / %ld / %ld with 1 / 2 / 4 tiles a warp, %zu of %zu instances); "
-                "a row alone (%ld of %ld differ); max |diff| %.2e\n",
+                "differ, %ld on the TMA kernel: %ld / %ld / %ld with 1 / 2 / 4 tiles a warp, %zu of %zu instances; "
+                "split sums written in %ld of %ld, counters %s); a row alone (%ld of %ld differ); max |diff| %.2e\n",
                 wrong == 0 && alone_wrong == 0 && covered ? "ok" : "FAIL", tag.c_str(), wrong, checked, direct_runs,
-                by_tiles[0], by_tiles[1], by_tiles[2], ran.size(), instances.size(), alone_wrong, alone, diff);
+                by_tiles[0], by_tiles[1], by_tiles[2], ran.size(), instances.size(), split_wrote, split_probed,
+                zeroed ? "zero" : "NOT ZERO", alone_wrong, alone, diff);
     g_fail += !ok_err || wrong != 0 || alone_wrong != 0;
     for (void* p : std::initializer_list<void*>{dq, ds, drs, dx, dy0, dy, d1, dxh}) CK(cudaFree(p));
   }

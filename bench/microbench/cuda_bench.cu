@@ -128,15 +128,17 @@ KernelOptions g_bench_opts;
 static void* g_bench_scratch_mem = nullptr;
 static ScratchShape g_bench_scratch_shape;  // what g_bench_scratch is laid out for (none before the first reserve)
 
-bool bench_scratch_reserve(int rows, int K) {
-  const ScratchShape asked{rows, K};
+bool bench_scratch_reserve(int rows, int K, size_t fp4_parts) {
+  const ScratchShape asked{rows, K, fp4_parts};
   ScratchShape cover;
   if (!scratch_cover(g_bench_scratch_shape, asked, &cover)) {
     std::fprintf(stderr, "cuda_bench: no scratch for %d rows of K = %d\n", rows, K);
     return false;
   }
   if (scratch_holds(g_bench_scratch_shape, asked)) return true;
-  const size_t bytes = scratch_bytes(cover.rows, cover.k);
+  ScratchRoom room;
+  room.fp4_parts = cover.fp4_parts;
+  const size_t bytes = scratch_bytes(cover.rows, cover.k, true, false, true, true, kPlanesStaged, room);
   void* mem = nullptr;
   if (const cudaError_t e = cudaMalloc(&mem, bytes); e != cudaSuccess) {
     (void)cudaGetLastError();  // an allocation's failure leaves the device usable: clear it for the launches after
@@ -150,7 +152,7 @@ bool bench_scratch_reserve(int rows, int K) {
   }
   CK(cudaDeviceSynchronize());  // no launch in flight still reads the scratch this one replaces
   if (g_bench_scratch_mem) CK(cudaFree(g_bench_scratch_mem));
-  g_bench_scratch = scratch_in(mem, bytes, cover.rows, cover.k);
+  g_bench_scratch = scratch_in(mem, bytes, cover.rows, cover.k, true, false, kPlanesStaged, room);
   g_bench_scratch_mem = mem;
   g_bench_scratch_shape = cover;
   return true;
@@ -1661,8 +1663,13 @@ void bench_fp4cfgs(int argc, char** argv) {
   if (N < 1 || K < 64 || K % 64 || rows_list.empty()) return usage();
   for (int rows : rows_list)
     if (rows < 1 || rows > 16) return usage();
-  // The staged input: the scratch's planes, 16 rows of K (any K: the scratch grows to it).
-  if (!bench_scratch_reserve(16, K)) std::exit(2);
+  // The staged input: the scratch's planes, 16 rows of K (any K: the scratch grows to it); and the split
+  // configurations' partial sums (fp4_parts), as a round set holds them where its table names one.
+  size_t parts = 0;
+  for (int c = 0; c < kFp4ConfigCount; ++c)
+    if (K % kFp4Configs[c].span == 0 && (only.empty() || std::find(only.begin(), only.end(), c) != only.end()))
+      parts = std::max(parts, gemm_fp4_tma_split_floats(N, 16, kFp4Configs[c]));
+  if (!bench_scratch_reserve(16, K, parts)) std::exit(2);
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   const size_t qb = size_t(N) * K / 2, sb = size_t(N) * K / 16;

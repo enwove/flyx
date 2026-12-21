@@ -682,14 +682,21 @@ const char* const kFmtName[] = {"bf16", "nvfp4"};
 // bands (one for all bands).  Returns ms[shape][configuration][band].
 std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vector<GemmShape>& shapes) {
   int max_k = 0;
-  for (const GemmShape& s : shapes) max_k = std::max(max_k, s.K);
+  size_t parts = 0;  // the NVFP4 split configurations' partial sums, as a round set whose table names one holds them
+  for (const GemmShape& s : shapes) {
+    max_k = std::max(max_k, s.K);
+    for (int c = 0; s.fmt == 1 && c < kFp4ConfigCount; ++c)
+      parts = std::max(parts, gemm_fp4_tma_split_floats(s.N, 16, kFp4Configs[c]));
+  }
   void* extra_mem = nullptr;
   Scratch extra_scratch{};
   Launch L = BL(0);
-  if (max_k > g_bench_scratch.planes_k) {
-    const size_t sb = scratch_bytes(16, max_k);
+  if (max_k > g_bench_scratch.planes_k || parts > g_bench_scratch.fp4_parts_cap) {
+    ScratchRoom room;
+    room.fp4_parts = parts;
+    const size_t sb = scratch_bytes(16, max_k, true, false, true, true, kPlanesStaged, room);
     CK(cudaMalloc(&extra_mem, sb));
-    extra_scratch = scratch_in(extra_mem, sb, 16, max_k);
+    extra_scratch = scratch_in(extra_mem, sb, 16, max_k, true, false, kPlanesStaged, room);
     L = Launch{0, &extra_scratch, &g_bench_opts};
   }
   std::vector<std::vector<std::array<double, 4>>> all;

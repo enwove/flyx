@@ -603,6 +603,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const size_t planes = n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
   ScratchRoom room;
   room.round_q8 = n.round_q8;  // a round's group launches (rel_attn_layer)
+  // An NVFP4 stack's split TMA GEMMs' partial sums, as many as its GPU's table's split rules keep (none where they
+  // name no split configuration; other stacks' NVFP4 GEMMs take whole tiles, the same bits).
+  room.fp4_parts = n.fp4 ? gemm_tuning_nvfp4_split_floats(m->opt.kernels.tuning) : 0;
   if (R > FLYX_MAX_ROWS && n.q8) {
     // A wide round's rows in 8 bits, staged at once (regions/linear.cpp: gemm), a group launch's inputs of them,
     // and the split kernel's partial sums of the rows one of its launches takes.
