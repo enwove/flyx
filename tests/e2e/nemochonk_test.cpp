@@ -8,11 +8,10 @@
 //   test_logits    every logits entry's rows, from prompt passes of 1, 5, 16 and 32 rows and from plain rounds: within
 //                  5e-6 of the set's engine copy and bit-equal to one another on cpu_ref; within max(4 coarse_max_abs,
 //                  1e-3 max|reference64|) of reference64 (beside what the set's 8-bit inputs alone move, where that is
-//                  more; an entry whose indexer or router choices lie closer than the roundings move them is held to
-//                  its argmax, printed).  CUDA's plain rounds within 0.04 of cpu_ref's on the same file (the MXFP4
-//                  set's: within what its 8-bit inputs move), and two thirds of its passes of up to 16 rows (not the
-//                  MXFP4 set's) within 0.04 of the golden's CUDA copy, which rounds what CUDA's passes do and cpu_ref
-//                  does not;
+//                  more), however close the entry's indexer and router choices (the least gap is printed).  CUDA's
+//                  plain rounds within 0.04 of cpu_ref's on the same file (the MXFP4 set's: within what its 8-bit
+//                  inputs move), and two thirds of its passes of up to 16 rows (not the MXFP4 set's) within 0.04 of
+//                  the golden's CUDA copy, which rounds what CUDA's passes do and cpu_ref does not;
 //   test_alone     CUDA: tokens each alone in a sequence, from a plain round and from a pass, within 0.04 of the CUDA
 //                  copy (the MXFP4 set's: half or more of them);
 //   test_greedy    every case's tokens (every set's: the cases are those every engine copy decodes alike); with its
@@ -193,7 +192,8 @@ const Json& long_case(const FileSet& set) {
 
 // ---- logits
 
-// The least of an entry's selection gaps (its indexer's and its router's; +inf where neither chose from more).
+// The least of an entry's selection gaps (its indexer's and its router's; +inf where neither chose from more), printed
+// beside its logits' distance: a rounding can turn a close selection, and the rows that read it move further.
 double least_gap(const Json& entry) {
   double gap = std::numeric_limits<double>::infinity();
   for (const char* key : {"index_gap_min", "expert_gap_min"})
@@ -201,17 +201,11 @@ double least_gap(const Json& entry) {
   return gap;
 }
 
-// How close two selections may lie and still be made otherwise by what the backend rounds that the float64 reference
-// does not (the inputs of the linears to 8 bits or bfloat16, the K/V and the indexer's keys to binary16): an entry
-// whose least gap is below it is held to its argmax alone.
-constexpr double kSelectionMoves = 1e-2;
-
 // How far cpu_ref's logits may lie from the engine copy's, which computes as it does in float64 but for the order of
 // its sums and the float32 it hands its logits back in (qwen4exp_test's bound against its float64 reference).
 constexpr double kSameArithmetic = 5e-6;
 
-// max(4 coarse_max_abs, 1e-3 max|reference64|): how far the backend's logits may lie from the reference's where every
-// selection is the reference's.
+// max(4 coarse_max_abs, 1e-3 max|reference64|): how far the backend's logits may lie from the reference's.
 double entry_bound(const Json& entry) {
   double largest = 0;
   for (const auto& row : entry.at("reference64"))
@@ -273,17 +267,6 @@ struct Near {
     return s;
   }
 };
-
-// The index of the largest of `v`'s n values, and whether it leads every other by more than `lead`.
-template <class T>
-std::pair<int, bool> leader(const T* v, int n, double lead) {
-  int best = 0;
-  for (int j = 1; j < n; ++j)
-    if (v[j] > v[best]) best = j;
-  for (int j = 0; j < n; ++j)
-    if (j != best && double(v[best]) - double(v[j]) <= lead) return {best, false};
-  return {best, true};
-}
 
 // The logits of the last row of each of `prompt`'s passes of `rows` tokens, on a session of their own.
 std::vector<std::vector<float>> pass_ends(Engine* e, const std::vector<int32_t>& prompt, int rows) {
@@ -365,29 +348,15 @@ void test_logits(const FileSet& set, const std::string& backend, bool fused) {
     // Where the set's 8-bit inputs alone move its logits past the entry's bound, the bound is beside what they move.
     const double bound = entry_bound(entry) + (copy_moved > entry_bound(entry) ? copy_moved : 0);
     double worst = 0, from_copy = 0;
-    int rows_held = 0, argmax_same = 0;
     for (const auto& [t, row] : checked) {
-      const std::vector<double>& want = ref[size_t(t)];
-      worst = std::max(worst, apart(row, want));
+      worst = std::max(worst, apart(row, ref[size_t(t)]));
       from_copy = std::max(from_copy, apart(row, copy[size_t(t)]));
-      const int argmax = int(std::max_element(row, row + V) - row);
-      // A row the reference leads by more than twice the bound keeps its argmax under any error within it.
-      if (const auto [best, leads] = leader(want.data(), V, 2 * bound); leads) {
-        ++rows_held;
-        argmax_same += argmax == best;
-      }
     }
     std::printf("%s: max |logit - engine copy| %.3g; max |logit - reference64| %.4g, bound %.4g (the copy's %.4g); "
-                "least selection gap %.3g; argmax %d of %d rows\n",
-                what.c_str(), from_copy, worst, bound, copy_moved, gap, argmax_same, rows_held);
+                "least selection gap %.3g\n",
+                what.c_str(), from_copy, worst, bound, copy_moved, gap);
     if (backend == "cpu_ref") check(from_copy <= kSameArithmetic, what + ": every row the engine copy's");
-    if (worst <= bound || gap >= kSelectionMoves) {
-      check(worst <= bound, what + ": every row within the bound of reference64");
-    } else {
-      std::printf("  %s: held to its argmax (a selection gap of %.3g, below %.3g)\n", what.c_str(), gap,
-                  kSelectionMoves);
-      check(argmax_same == rows_held, what + ": the reference's argmax on every row it leads by twice the bound");
-    }
+    check(worst <= bound, what + ": every row within the bound of reference64");
     if (!cpu) continue;
     const std::vector<float> theirs = round_rows(cpu.get(), prompt);
     double from_cpu = 0;
