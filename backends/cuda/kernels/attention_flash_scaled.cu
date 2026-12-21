@@ -23,7 +23,8 @@ using kv_storage::KvFormat;
 //
 // The tiles: a tile's bytes (K and V, codes and block scales) are read by cp.async a tile ahead.  The block converts
 // K, then V, once for its warps into the one binary16 tile of its shared memory (exact); the row scales stay out of
-// it: a key's multiplies its score, a value's goes into P.  Two such blocks fit an SM.
+// it: a key's multiplies its score, a value's goes into P.  They are read from shared memory where they are used, for a
+// lane's queries and output leave few registers free.  Two such blocks fit an SM.
 //
 // Sum16: Q K^T and P V are summed in binary16, which GeForce tensor cores do at twice the rate of float32 sums
 // (tensor_cores_halve_f32); the sums go into float32 every 64 dims of a score and every 32 keys of an output.  Each
@@ -64,7 +65,7 @@ constexpr int kProbTop = Sum16 ? binary16_room(kKeys * tile_most<F>()) : 14;
 template <int HD, KvFormat F>
 constexpr int kRowBytes = F == KvFormat::nvfp4 ? HD / 2 + 16 : HD;  // a row's codes, then its chunk of block scales
 template <int HD, KvFormat F>
-constexpr size_t kSmem = size_t(kKeys) * HD * sizeof(kv16) + size_t(2) * 2 * kKeys * kRowBytes<HD, F>;
+constexpr size_t kSmem = size_t(kKeys) * HD * sizeof(kv16) + size_t(2) * 2 * kKeys * (kRowBytes<HD, F> + sizeof(float));
 
 __device__ __forceinline__ float pow2_f32(int e) { return __int_as_float((e + 127) << 23); }
 // 2^e for e <= 0, subnormal results too.
@@ -123,6 +124,7 @@ __global__ void __launch_bounds__(32 * kWarps)
   extern __shared__ __align__(16) unsigned char smem[];
   unsigned char* const tile = smem;
   unsigned char* const raw = smem + size_t(kKeys) * ROW;  // [2 buffers][K, V][kKeys][RS]
+  auto row_scales = reinterpret_cast<float (*)[2][kKeys]>(raw + size_t(2) * 2 * kKeys * RS);  // [buffer][K, V][key]
   const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int group = nh / nkv, kvh = blockIdx.x;
   // The last rows see the most keys: they start first, the short blocks fill the tail.
@@ -139,13 +141,13 @@ __global__ void __launch_bounds__(32 * kWarps)
   }
   const int last_row = min(rows - 1, (block0 + kWarps * kQueries - 1) / group);
   const int kwin = min(base + last_row + 1, win.k_hi);  // the block's keys: [win.k_lo, kwin)
-  const int first_tile = win.k_lo / kKeys, tiles = kwin > win.k_lo ? (kwin + kKeys - 1) / kKeys : 0;
+  const int key0 = win.k_lo / kKeys * kKeys;                             // the first tile's
 
   // A thread copies the same places of every tile: chunk cc of the rows cr, cr + CR, ... of K and of V, and for NVFP4
   // one row's block scales (threads 0 to 2 kKeys - 1).
   constexpr int CC = (NV ? HD / 2 : HD) / 16, CR = 32 * kWarps / CC, CN = kKeys / CR;
   static_assert(CC * CR == 32 * kWarps && CN * CR == kKeys, "the block's threads take whole rows of chunks");
-  const size_t pitch = NV ? KvRef::nvfp4_row(nkv, HD) : nkv * HD;
+  const int pitch = NV ? int(KvRef::nvfp4_row(nkv, HD)) : nkv * HD;
   const int cc = tid % CC, cr = tid / CC;
   const uint8_t* const codes[2] = {static_cast<const uint8_t*>(kv.k) + size_t(kvh) * CC * 16 + 16 * cc,
                                    static_cast<const uint8_t*>(kv.v) + size_t(kvh) * CC * 16 + 16 * cc};
@@ -159,23 +161,23 @@ __global__ void __launch_bounds__(32 * kWarps)
       if (whole) {
 #pragma unroll
         for (int u = 0; u < CN; ++u)
-          cp_async16(to + (v * kKeys + cr + u * CR) * RS + 16 * cc, src + size_t(cr + u * CR) * pitch);
+          cp_async16(to + (v * kKeys + cr + u * CR) * RS + 16 * cc, src + (cr + u * CR) * pitch);
       } else {
 #pragma unroll
         for (int u = 0; u < CN; ++u) {
           const bool ok = k0 + cr + u * CR < kwin;
-          cp_async16(to + (v * kKeys + cr + u * CR) * RS + 16 * cc, ok ? src + size_t(cr + u * CR) * pitch : src, ok);
+          cp_async16(to + (v * kKeys + cr + u * CR) * RS + 16 * cc, ok ? src + (cr + u * CR) * pitch : src, ok);
         }
       }
     }
-    if constexpr (NV) {
-      if (tid < 2 * kKeys) {
-        const int r = tid % kKeys;
-        const bool ok = k0 + r < kwin;
+    if (tid < 2 * kKeys) {
+      const int v = tid / kKeys, r = tid % kKeys;
+      const bool ok = k0 + r < kwin;
+      const int key = ok ? k0 + r : k0;
+      if constexpr (NV)
         cp_async16(to + tid * RS + HD / 2,
-                   static_cast<const uint8_t*>(tid < kKeys ? kv.k : kv.v) + size_t(ok ? k0 + r : k0) * pitch +
-                       (scales_at & ~15), ok);
-      }
+                   static_cast<const uint8_t*>(v ? kv.v : kv.k) + size_t(key) * pitch + (scales_at & ~15), ok);
+      cp_async4(&row_scales[buf][v][r], (v ? kv.vscales(key) : kv.kscales(key)) + size_t(key) * nkv + kvh, ok);
     }
     cp_async_commit();
   };
@@ -192,7 +194,7 @@ __global__ void __launch_bounds__(32 * kWarps)
       *reinterpret_cast<uint4*>(to + 16 * ((2 * b + 1) ^ (r & 7))) = make_uint4(w[4], w[5], w[6], w[7]);
     }
   };
-  if (first_tile < tiles) load(0, first_tile * kKeys);
+  if (win.k_lo < kwin) load(0, key0);
 
   uint32_t qa[KQ][4];  // the queries as A fragments, each times a power of two
   float unit[2];       // what a score times its key's scale is multiplied by: that power and the tile's undone, log2(e)
@@ -252,26 +254,11 @@ __global__ void __launch_bounds__(32 * kWarps)
   };
   if (!win.first) carry(false);
 
-  // Lane r has key r's scales of a tile, read a tile ahead.
-  float ks_next = 0.f, vs_next = 0.f;
-  auto scales = [&](int k0) {
-    const int pos = k0 + lane;
-    ks_next = vs_next = 0.f;
-    if (pos < kwin) {
-      const size_t at = size_t(pos) * nkv + kvh;
-      ks_next = kv.kscales(pos)[at];
-      vs_next = kv.vscales(pos)[at];
-    }
-  };
-  if (first_tile < tiles) scales(first_tile * kKeys);
-
   const uint32_t tile_s = static_cast<uint32_t>(__cvta_generic_to_shared(tile));
-  for (int it = first_tile; it < tiles; ++it) {
-    const int buf = (it - first_tile) & 1, k0 = it * kKeys;
-    const float ks = ks_next, vs = vs_next;
-    if (it + 1 < tiles) {
+  for (int k0 = key0; k0 < kwin; k0 += kKeys) {
+    const int buf = (k0 - key0) / kKeys & 1;
+    if (k0 + kKeys < kwin) {
       load(buf ^ 1, k0 + kKeys);  // the tile before is converted: its buffer is free
-      scales(k0 + kKeys);
       cp_async_wait<1>();
     } else {
       cp_async_wait<0>();
@@ -309,13 +296,12 @@ __global__ void __launch_bounds__(32 * kWarps)
           }
         }
       }
-      float vk[SG][2];
+      auto row_scale = [&](int v, int j, int e) { return row_scales[buf][v][j * 8 + 2 * t + e]; };
 #pragma unroll
       for (int j = 0; j < SG; ++j)
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
-          const float k = __shfl_sync(0xffffffffu, ks, j * 8 + 2 * t + e);
-          vk[j][e] = __shfl_sync(0xffffffffu, vs, j * 8 + 2 * t + e);
+          const float k = row_scale(0, j, e);
           s[j][e] *= k;
           s[j][2 + e] *= k;
         }
@@ -335,7 +321,7 @@ __global__ void __launch_bounds__(32 * kWarps)
               const bool keep = All || k0 + j * 8 + 2 * t + e < seen;
               if (!keep) x = -INFINITY;
               most = fmaxf(most, x);
-              vmost = fmaxf(vmost, keep ? fabsf(vk[j][e]) : 0.f);
+              vmost = fmaxf(vmost, keep ? fabsf(row_scale(1, j, e)) : 0.f);
             }
           // Past the first tiles a tile seldom has a new maximum or a larger value scale: one vote skips the update,
           // which for a query without either changes nothing (times 1).
@@ -371,7 +357,7 @@ __global__ void __launch_bounds__(32 * kWarps)
               x = !All && x == -INFINITY ? 0.f : ex2_ftz(__fmul_rn(__fsub_rn(x, m[half]), unit[half]));
               l[half] = __fadd_rn(l[half], x);
               // a key not seen may have a value scale past ve: 0, not 0 times infinity
-              x = !All && x == 0.f ? 0.f : __fmul_rn(x, __fmul_rn(vk[j][e], ps));
+              x = !All && x == 0.f ? 0.f : __fmul_rn(x, __fmul_rn(row_scale(1, j, e), ps));
             }
         }
       };
