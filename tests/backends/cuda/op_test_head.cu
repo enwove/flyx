@@ -735,7 +735,7 @@ void test_draft_pick_rough(int V, int K) {
 // order (x read 4 floats at a time and, rows unaligned, one), and with every token a candidate (V <= kDraftCands) the
 // exact top 16 over the vocabulary, in order, and their logits against float64.  The target's logits (head_gemm:
 // gemm_fp4, a round's rows past 16 gemm_fp4_rows) against float64 of the planes and bf16 inputs, each row the bits it
-// has alone for 1..16 rows and a round's 17..40.
+// has alone for 1..16 rows and a round's 17..64 (two, three and four 16-row tiles a weight decode).
 void test_draft_pick_fp4() {
   std::printf("draft_pick and the head GEMM on an NVFP4 head\n");
   seed("draft_pick_fp4");
@@ -883,7 +883,7 @@ void test_draft_pick_fp4() {
 
   // The target's logits from the planes: head_gemm's GEMM for n rows of a round (16 at a time past 16, each the
   // bits of the 1..16-row kernels).
-  const int most = 40;
+  const int most = FLYX_MAX_WIDE_ROWS;
   const Vec xl = randv(size_t(most) * K);
   float* dxl = up(xl);
   float* dy = dev<float>(size_t(most) * V);
@@ -895,7 +895,7 @@ void test_draft_pick_fp4() {
     gemm_fp4(dxl + size_t(r) * K, K, dq, ds, drs, V, K, dy, V, 1, false, TL);
     alone[size_t(r)] = down(dy, V);
   }
-  for (const int n : {1, 2, 7, 16, 17, 33, 40}) {
+  for (const int n : {1, 2, 7, 16, 17, 33, 40, 49, most}) {
     if (n <= 16) gemm_fp4(dxl, K, dq, ds, drs, V, K, dy, V, n, false, TL);
     else gemm_fp4_rows(dxl, K, dq, ds, drs, V, K, dy, V, n, false, TL);
     const Vec got = down(dy, size_t(n) * V);

@@ -1187,6 +1187,15 @@ if(TARGET flyx-cuda)
   set_tests_properties(cuda_shared_faults_rel PROPERTIES FIXTURES_REQUIRED inkling2_models)
   flyx_register_test(cuda_shared_faults_hc cuda_shared_faults_test hc ${qwen4exp_assets})
   set_tests_properties(cuda_shared_faults_hc PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+  # The head of a wide round (wide=1: 17 to 64 rows of one sequence) scored for all of the round's rows at once: every
+  # row's logits the bits of its round alone and the ABI's logits the round's first rows, on bf16 heads (the tiny
+  # Qwen3.5, Qwen3 and Llama's NVFP4 copy) and on a packed head with inputs in 8 bits (a tiny Qwen3 of Q8_0 blocks);
+  # the same packed head with binary16 inputs keeps 16 rows at a time.  The backend is linked in: the sessions' logits
+  # are read where they lie on the device.
+  add_executable(cuda_wide_head_test backends/cuda/wide_head_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(cuda_wide_head_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_wide_head cuda_wide_head_test ${ASSETS})
+  set_tests_properties(cuda_wide_head PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.
