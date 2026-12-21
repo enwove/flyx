@@ -1448,7 +1448,7 @@ bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an NVFP4 cache of this shape.
 bool kv_nvfp4_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 
-// YaRN rotary frequency scaling (ABI 76): active when factor > 1.0 (default: inactive / plain RoPE).
+// YaRN rotary frequency scaling (ABI 77): active when factor > 1.0 (default: inactive / plain RoPE).
 struct RopeYaRN {
   double factor = 0.0;
   int orig_ctx = 0;
