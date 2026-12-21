@@ -356,23 +356,63 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
     CK(cudaFree(q8_buf));
   }
 
-  // Gate 2: contiguous prefill k_moe_q8_0_mmq_fast Q8_RELU2 epilogue + OUT16 down for Q8_0/Q5_0/Q4_0.
-  const bool is_fast = dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q5_0 || dtype == FLYX_DT_GGML_Q4_0;
+  // Gate 2: contiguous prefill k_moe_q8_0_mmq_fast Q8_RELU2 epilogue + OUT16 down for Q8_0/Q5_0/Q4_0/IQ4_NL.
+  const bool is_fast = dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q5_0 || dtype == FLYX_DT_GGML_Q4_0 ||
+                       dtype == FLYX_DT_GGML_IQ4_NL;
   if (R > FLYX_MAX_ROWS && I % 32 == 0 && H % 64 == 0) {
-    flag(moe_mmq_fast_q8out_takes(w_up, R, top_k, I, H, &msc, TL, FLYX_MOE_RELU2) == is_fast,
+    KernelOptions opt_fast = opts(TL);
+    opt_fast.moe_q8_fast = true;
+    Launch Lfast = TL;
+    Lfast.opt = &opt_fast;
+    flag(!moe_mmq_fast_q8out_takes(w_up, R, top_k, I, H, &msc, TL, FLYX_MOE_RELU2),
+         "gateless mmq_q8out rejects moe_q8_fast=0 " + tag);
+    flag(moe_mmq_fast_q8out_takes(w_up, R, top_k, I, H, &msc, Lfast, FLYX_MOE_RELU2) == is_fast,
          "gateless mmq_q8out takes " + tag);
     if (is_fast) {
+      // Unfused reference under moe_q8_fast=1: k_moe_q8_0_mmq_fast(up) + relu^2 + Q8 stage + down.
+      float *d_raw_f = dev<float>(size_t(M) * 2 * I), *d_act_f = dev<float>(size_t(M) * I),
+            *d_y_f = dev<float>(size_t(R) * H);
+      CK(cudaMemset(d_raw_f, 0xff, size_t(M) * 2 * I * sizeof(float)));
+      const int grp_f = moe_gate_up(d_x, H, w_up, d_e, R, top_k, I, H, act, false, d_raw_f, 2 * I, &msc, Lfast);
+      moe_act_rows(d_raw_f, 2 * I, I, act, d_e, d_act_f, I, M, 0);
+      moe_down(d_act_f, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y_f, H, false, &msc, Lfast, nullptr, grp_f);
+      const Vec got_y_f = down(d_y_f, size_t(R) * H);
+      expect("gateless mmq_fast unfused output vs float64 " + tag, got_y_f, want_y, 5e-5);
+      std::vector<int8_t> qf(n8);
+      std::vector<uint32_t> sf(n8 / 32), want_mins_f(size_t(M) * iu * 2);
+      {
+        MoeScratch sc_f = msc;
+        sc_f.q8_a = dev<int8_t>(n8);
+        sc_f.q8_d = dev<float>(n8 / 32);
+        swiglu_moe_q8(d_raw_f, 2 * I, I, M, sc_f, false, 0, FLYX_MOE_RELU2);
+        CK(cudaMemcpy(qf.data(), sc_f.q8_a, n8, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(sf.data(), sc_f.q8_d, sf.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CK(cudaFree(sc_f.q8_a));
+        CK(cudaFree(sc_f.q8_d));
+        for (int p = 0; p < M; ++p) {
+          for (int grp = 0; grp < iu; ++grp) {
+            float dg = 0.f;
+            std::memcpy(&dg, &sf[size_t(p) * iu + grp], sizeof(float));
+            for (int half = 0; half < 2; ++half) {
+              int s16 = 0;
+              for (int j = 0; j < 16; ++j) s16 += int(qf[size_t(p) * I + size_t(grp) * 32 + half * 16 + j]);
+              const float val = dg * float(s16);
+              std::memcpy(&want_mins_f[(size_t(p) * iu + grp) * 2 + half], &val, sizeof(float));
+            }
+          }
+        }
+      }
       float* q8_buf = dev<float>(n8);
       for (const bool mins : {false, true}) {
         CK(cudaMemset(q8_buf, 0, n8 * sizeof(float)));
         const MoeQ8Out qo = moe_q8_out_in(q8_buf, M, I, mins);
-        const int grp_m = moe_bank_gate_up_mmq_q8out(d_x, H, w_up, d_e, R, top_k, I, H, qo, &msc, TL);
+        const int grp_m = moe_bank_gate_up_mmq_q8out(d_x, H, w_up, d_e, R, top_k, I, H, qo, &msc, Lfast);
         std::vector<int8_t> ga(n8);
         std::vector<uint32_t> gd(n8 / 32), gs(mins ? n8 / 16 : 0);
         CK(cudaMemcpy(ga.data(), qo.q8_a, n8, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(gd.data(), qo.q8_d, gd.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
         if (mins) CK(cudaMemcpy(gs.data(), qo.q8_s, gs.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        flag(ga == q0 && gd == s0 && (!mins || gs == want_mins),
+        flag(ga == qf && gd == sf && (!mins || gs == want_mins_f),
              "gateless mmq_q8out " + tag + " mins=" + std::to_string(int(mins)) + ": 0-ULP bit-exact");
         if (!mins) {
           MoeScratch dn_sc = msc;
@@ -382,13 +422,14 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
           dn_sc.stage_elems = n8;
           dn_sc.prompt_q8_elems = 0;
           float* d_y_m = dev<float>(size_t(R) * H);
-          moe_down(q8_buf, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y_m, H, false, &dn_sc, TL, nullptr, grp_m, nullptr,
+          moe_down(q8_buf, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y_m, H, false, &dn_sc, Lfast, nullptr, grp_m, nullptr,
                    nullptr, NextNorm{}, /*q8_ready=*/true);
-          expect("gateless mmq_q8out -> down " + tag, down(d_y_m, size_t(R) * H), got_y, 0);
+          expect("gateless mmq_q8out -> down " + tag, down(d_y_m, size_t(R) * H), got_y_f, 0);
           CK(cudaFree(d_y_m));
         }
       }
       CK(cudaFree(q8_buf));
+      for (void* p : {d_raw_f, d_act_f, d_y_f}) CK(cudaFree(p));
     }
     if (I % 64 == 0) {
       KernelOptions opt16 = opts(TL);
@@ -1159,9 +1200,10 @@ void test_ssm_chunk(const GdnDims d, const int rows, const int pos0, const doubl
     // Mid-pass snapshot at snap_row = 0 when pos0 is aligned
     if (pos0 % A == 0) {
       float* dS_snap0 = up(S4);
+      const Vec S0_f32 = part(down(dS_snap0, 4 * s_stride), s_stride, s_stride);
       const PassRes sp0 = run_chunk(0, rows, dS_snap0, kSlotExplicit + 3, 0);
       expect("mid-pass snap_row=0: 0-ULP initial state", part(down(dS_snap0, 4 * s_stride), 3 * s_stride, s_stride),
-             S0, 0);
+             S0_f32, 0);
       for (void* p : std::initializer_list<void*>{dS_snap0, sp0.out, sp0.bf.base}) CK(cudaFree(p));
     }
     for (void* p : std::initializer_list<void*>{dS_split, a.out, a.bf.base, b.out, b.bf.base, dS_snap, sp.out,
@@ -1227,8 +1269,8 @@ void test_nemotron_h() {
   for (const int dtype : {FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ4_NL})
     for (const int R : {1, 4, 16, 100}) test_relu2_experts(dtype, R, 256, 224);
   // Widths past a 256-value span that end inside one (and I % 64 == 0 for OUT16 down), as Nemotron-3-Nano's 2688
-  // and 1856 do: a round and the prompt pass's 64-row kernel across Q5_0 and Q4_0.
-  for (const int dtype : {FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0})
+  // and 1856 do: a round and the prompt pass's 64-row kernel across Q5_0, Q4_0, and IQ4_NL.
+  for (const int dtype : {FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ4_NL})
     for (const int R : {4, 100}) test_relu2_experts(dtype, R, 672, 448);
   for (const int R : {1, 4, 16}) {
     test_relu2_nvfp4_q8out(R, 256, 224);

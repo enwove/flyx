@@ -3712,8 +3712,9 @@ void bench_passtiles(int argc, char** argv) {
   const BlockType* t = nullptr;
   for (const BlockType& b : kBlockTypes)
     if (argc > 2 && std::string(argv[2]) == b.name) t = &b;
-  if (!t || argc < 4 || (t->dtype != FLYX_DT_GGML_Q8_0 && t->dtype != FLYX_DT_GGML_Q5_0)) {
-    std::fprintf(stderr, "usage: cuda_bench passtiles Q8_0|Q5_0 NxK...\n");
+  if (!t || argc < 4 ||
+      (t->dtype != FLYX_DT_GGML_Q8_0 && t->dtype != FLYX_DT_GGML_Q5_0 && t->dtype != FLYX_DT_GGML_IQ4_NL)) {
+    std::fprintf(stderr, "usage: cuda_bench passtiles Q8_0|Q5_0|IQ4_NL NxK...\n");
     std::exit(2);
   }
   header();

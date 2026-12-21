@@ -4149,9 +4149,9 @@ bool moe_down_pairs16(bool nvfp4, int blk_dtype, bool blk_q8, int pass_rows, int
     return nvfp4_prompt(pass, pass_rows) && !moe_nvfp4_vec(pass, pass_rows) &&
            nvfp4_a4_take(pass, group * top_k, K, sc);
   }
-  // moe_blocks_down's fast prompt kernels (moe_q8_fast: Q8_0, Q5_0, Q4_0) for every chunk of the pass
+  // moe_blocks_down's fast prompt kernels (moe_q8_fast: Q8_0, Q5_0, Q4_0, IQ4_NL) for every chunk of the pass
   const bool fast_type = blk_dtype == FLYX_DT_GGML_Q8_0 || blk_dtype == FLYX_DT_GGML_Q5_0 ||
-                         blk_dtype == FLYX_DT_GGML_Q4_0;
+                         blk_dtype == FLYX_DT_GGML_Q4_0 || blk_dtype == FLYX_DT_GGML_IQ4_NL;
   return fast_type && blk_q8 && opts(L).moe_q8_fast && K % 64 == 0 && sc->q8_a &&  // K: kQ8FastBK
          moe_prompt_mmq(pass, pass_rows, true);
 }

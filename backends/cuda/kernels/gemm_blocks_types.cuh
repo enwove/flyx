@@ -433,6 +433,13 @@ __device__ __forceinline__ void fragment_of_nibbles(const uint8_t* p, int t, uin
   w[0] = __vsub4(q & 0x0F0F0F0Fu, bias);
   w[1] = __vsub4((q >> 4) & 0x0F0F0F0Fu, bias);
 }
+// The 4-bit IQ4_NL codes of a block at p as ldmatrix would give lane t of a column's group its B fragment of
+// mma.m16n8k32: weights 4 t .. 4 t + 3 (low nibbles) and 16 + 4 t .. 16 + 4 t + 3 (high nibbles), mapped through
+// kvalues_iq4nl via register __byte_perm (zero shared or global memory reads).
+__device__ __forceinline__ void fragment_of_iq4_nl(const uint8_t* p, int t, uint32_t* w) {
+  constexpr uint32_t tb[4] = {0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u};
+  iq4_codes(ld32(p + 4 * t), tb, &w[0], &w[1]);
+}
 
 struct FQ4_0 {  // q = code - 8
   static constexpr int kDtype = FLYX_DT_GGML_Q4_0, kValues = 32, kBytes = 18, kSkip = 2, kStride = 16;
