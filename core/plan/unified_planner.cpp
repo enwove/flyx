@@ -342,6 +342,7 @@ class MoveInSource {
 
   std::vector<uint8_t> codes(const ResourceManifest& m) const {
     std::vector<uint8_t> out(m.objects.size(), kMoveInNoDeviceCopy);
+    auto next = src_ ? src_->resident.begin() : nullptr;  // a manifest names the weights in the bound plan's order
     for (const ResourceObject& o : m.objects) {
       if (o.id < 0 || size_t(o.id) >= out.size() || !is_weight_kind(o.kind)) continue;
       const uint32_t bit = 1u << uint32_t(o.kind);
@@ -352,7 +353,7 @@ class MoveInSource {
         code = kMoveInDisk;  // cold load from Disk: initial placement directly into target tier pays 0 RAM->VRAM move-in
       } else if (!src_ || (src_->known_classes_mask & bit) == 0) {
         code = kMoveInUnknown;  // never assumed resident: no fact from seeds or a previous plan's intent
-      } else if (const auto it = src_->resident.find(object_key_of(o)); it != src_->resident.end()) {
+      } else if (const auto it = src_->resident.find_next(object_key_of(o), &next); it != src_->resident.end()) {
         code = it->second.single_copy ? kMoveInDeviceOnly : kMoveInDeviceCopy;
       }
     }
@@ -377,10 +378,11 @@ class MoveInSource {
     if (!src_ || weights_on_disk_) return c;
     MoveInCost named;
     int named_single = 0;
+    auto next = src_->resident.begin();
     for (const ResourceObject& o : m.objects) {
       const uint64_t k = object_key_of(o);
       if (!retires(k)) continue;
-      const auto it = src_->resident.find(k);
+      const auto it = src_->resident.find_next(k, &next);
       if (it == src_->resident.end()) continue;
       named.leave_bytes += it->second.bytes;
       named.unmap_granules += granules(it->second.bytes);

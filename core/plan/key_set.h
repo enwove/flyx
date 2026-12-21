@@ -35,6 +35,13 @@ class SharedKeyTable {
     const uint32_t at = t_->index[t_->slot(key)];
     return at != 0 ? begin() + (at - 1) : end();
   }
+  // find for a caller that asks for keys in the order they were added: *next (begin() at first) is looked at before
+  // the index, and left past the entry found.
+  const_iterator find_next(uint64_t key, const_iterator* next) const {
+    const const_iterator at = *next != end() && key_of(**next) == key ? *next : find(key);
+    if (at != end()) *next = at + 1;
+    return at;
+  }
   bool contains(uint64_t key) const { return !empty() && t_->index[t_->slot(key)] != 0; }
   size_t count(uint64_t key) const { return contains(key) ? 1 : 0; }
 

@@ -39,10 +39,44 @@ bool is_weight_kind(interfaces::ObjectKind k) {
 
 uint32_t kind_bit(int32_t kind) { return (kind >= 0 && kind < 32) ? (1u << uint32_t(kind)) : 0u; }
 
-// The shared weights a flat plan binds resident. Known classes: the weight classes the manifest declares, all of whose
-// objects are shared (a class with any other object is unprovable). nullptr: the flat plan does not mirror the manifest.
-std::shared_ptr<const plan::ActiveWeightLayout> bound_weights(const interfaces::ResourceManifest& m,
-                                                              const plan::FlatResourcePlan& flat) {
+// The weights of the classes in `known` that `flat` binds resident, in its order: `bound` or `other` itself when that
+// is what one of them holds.  `live`: the host tiers the backend reported by object (at most 1: a host copy, 2: none);
+// an object without one takes the plan's word for its copies.
+std::shared_ptr<const plan::ActiveWeightLayout> resident_weights(
+    const plan::FlatResourcePlan& flat, uint32_t known, const std::shared_ptr<const plan::ActiveWeightLayout>& bound,
+    const std::shared_ptr<const plan::ActiveWeightLayout>& other = nullptr, std::span<const uint8_t> live = {}) {
+  auto binds = [known](const flyx_res_object& fo) { return fo.resident != 0 && (known & kind_bit(fo.kind)) != 0; };
+  auto entry_of = [&](size_t i) {
+    const flyx_res_object& fo = flat.objects[i];
+    const bool reported = i < live.size() && live[i] <= 2u;
+    return plan::ActiveWeightLayout::Entry{fo.bytes, reported ? live[i] == 2u : fo.release_source_on_move != 0};
+  };
+  for (const auto* held : {&bound, &other}) {
+    if (!*held || (*held)->known_classes_mask != known) continue;
+    auto next = (*held)->resident.begin();
+    const auto end = (*held)->resident.end();
+    bool same = true;
+    for (size_t i = 0; i < flat.objects.size() && same; ++i) {
+      if (!binds(flat.objects[i])) continue;
+      same = next != end && next->first == flat.objects[i].key && next->second == entry_of(i);
+      if (same) ++next;
+    }
+    if (same && next == end) return *held;
+  }
+  auto w = std::make_shared<plan::ActiveWeightLayout>();
+  w->known_classes_mask = known;
+  w->resident.reserve(flat.objects.size());
+  for (size_t i = 0; i < flat.objects.size(); ++i)
+    if (binds(flat.objects[i])) w->resident[flat.objects[i].key] = entry_of(i);
+  return w;
+}
+
+// The shared weights a flat plan binds resident (`bound` when it is the layout bound now). Known classes: the weight
+// classes the manifest declares, all of whose objects are shared (a class with any other object is unprovable).
+// nullptr: the flat plan does not mirror the manifest.
+std::shared_ptr<const plan::ActiveWeightLayout> bound_weights(
+    const interfaces::ResourceManifest& m, const plan::FlatResourcePlan& flat,
+    const std::shared_ptr<const plan::ActiveWeightLayout>& bound) {
   if (flat.objects.size() != m.objects.size()) return nullptr;
   uint32_t declared = 0;
   uint32_t unprovable = 0;
@@ -52,14 +86,7 @@ std::shared_ptr<const plan::ActiveWeightLayout> bound_weights(const interfaces::
     declared |= bit;
     if (o.scope != interfaces::ObjectScope::shared) unprovable |= bit;
   }
-  auto w = std::make_shared<plan::ActiveWeightLayout>();
-  w->known_classes_mask = declared & ~unprovable;
-  w->resident.reserve(flat.objects.size());
-  for (const flyx_res_object& fo : flat.objects) {
-    if (fo.resident == 0 || (w->known_classes_mask & kind_bit(fo.kind)) == 0) continue;
-    w->resident[fo.key] = plan::ActiveWeightLayout::Entry{fo.bytes, fo.release_source_on_move != 0};
-  }
-  return w;
+  return resident_weights(flat, declared & ~unprovable, bound);
 }
 
 // `weights` restricted to the classes in `mask` (allocates only when the mask drops a known class).
@@ -70,14 +97,7 @@ std::shared_ptr<const plan::ActiveWeightLayout> restrict_weights(
   const uint32_t known = weights->known_classes_mask & mask;
   if (known == 0) return nullptr;
   if (known == weights->known_classes_mask) return weights;
-  auto w = std::make_shared<plan::ActiveWeightLayout>();
-  w->known_classes_mask = known;
-  w->resident.reserve(weights->resident.size());
-  for (const flyx_res_object& fo : flat.objects) {
-    if (fo.resident == 0 || (known & kind_bit(fo.kind)) == 0) continue;
-    w->resident[fo.key] = plan::ActiveWeightLayout::Entry{fo.bytes, fo.release_source_on_move != 0};
-  }
-  return w;
+  return resident_weights(flat, known, nullptr);
 }
 
 // The scalar fields check_hand_plan_fit reads (cached entries keep these, not the walk's steps).
@@ -448,7 +468,7 @@ void PlanAllocator::seed_host_pageable_keys(const plan::KeySet& pageable_keys,
 void PlanAllocator::seed_bound_weights(const interfaces::ResourceManifest& manifest,
                                        const plan::FlatResourcePlan& flat, uint32_t active_classes_mask,
                                        const std::vector<uint64_t>* actual_obj_bytes) {
-  auto w = bound_weights(manifest, flat);
+  auto w = bound_weights(manifest, flat, nullptr);
   if (w && actual_obj_bytes && actual_obj_bytes->size() == flat.objects.size()) {
     auto adjusted = std::make_shared<plan::ActiveWeightLayout>(*w);
     for (size_t i = 0; i < flat.objects.size(); ++i) {
@@ -931,7 +951,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       pool->seal();
       compiled.decode_pool = std::move(pool);
     }
-    compiled.weights = bound_weights(manifest, compiled.flat);
+    compiled.weights = bound_weights(manifest, compiled.flat, active_weights_);
     compiled.projected = !own_shape;
     compiled.retiered = proj.retiered;
     compiled.source = proj.source;
@@ -1136,8 +1156,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       // The bound layout's single_copy says whether moving a resident off the device must copy it back (no host copy
       // left). The flat plan carries core's intent (release_source_on_move); the backend may keep a host mirror anyway
       // (its dual-copy pool prefix) or hold no host copy of an object the intent left dual, so the live tier decides.
-      // Copied on the first difference: next_weights may be the cached entry's own layout.
-      std::shared_ptr<plan::ActiveWeightLayout> reconciled_weights;
+      if (next_weights) {
+        next_weights = resident_weights(entry->flat, next_weights->known_classes_mask, active_weights_, next_weights,
+                                        live_host_tier);
+      }
       if (sets_last_decode) {
         std::shared_ptr<DecodePool> reconciled_pool;
         ObjectsByKey<flyx_res_object> by_key(entry->flat.objects);
@@ -1156,23 +1178,11 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
           if (decode_pool_ && *decode_pool_ == *next_decode_pool) next_decode_pool = decode_pool_;
         }
       }
-      // The bound layout lists the residents in the flat plan's order.
-      const plan::ActiveWeightLayout* listed = next_weights.get();
-      auto next_listed = listed ? listed->resident.begin() : nullptr;
       for (uint32_t i = 0; i < cplan.n_objects; ++i) {
         const uint8_t live = live_host_tier[i];
+        if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
         const flyx_res_object& fo = entry->flat.objects[i];
         if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
-        if (listed && live <= 2u) {
-          const bool in_order = next_listed != listed->resident.end() && next_listed->first == fo.key;
-          const auto rit = in_order ? next_listed++ : listed->resident.find(fo.key);
-          const bool live_single = (live > 1u);
-          if (rit != listed->resident.end() && rit->second.single_copy != live_single) {
-            if (!reconciled_weights) reconciled_weights = std::make_shared<plan::ActiveWeightLayout>(*listed);
-            reconciled_weights->resident[fo.key].single_copy = live_single;
-          }
-        }
-        if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
         const uint64_t k = fo.key;
         if (live == 1u) {
           const auto& cur_p = next_pinned_opt ? *next_pinned_opt : session_pinned_keys_;
@@ -1191,10 +1201,6 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
             if (cur_p.count(k) == 0) ensure_pinned().insert(k);
           }
         }
-      }
-      if (reconciled_weights) {
-        next_weights = std::move(reconciled_weights);
-        if (plan::same_weight_layout(active_weights_, next_weights)) next_weights = active_weights_;
       }
       inputs_changed = (next_pinned_opt && *next_pinned_opt != session_pinned_keys_) ||
                        (next_pageable_opt && *next_pageable_opt != host_pageable_keys_);

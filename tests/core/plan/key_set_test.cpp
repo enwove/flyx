@@ -3,6 +3,7 @@
 // holds, copies that stay as they were when the original changes, equality and the order-free hash.
 #include "core/plan/key_set.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -96,6 +97,18 @@ void maps() {
   bool ok = m.size() == want.size();
   for (const auto& [k, v] : m) ok = ok && want.count(k) && want.at(k) == v && m.at(k) == v && m.find(k)->second == v;
   check(ok, "a map holds what std::unordered_map holds");
+
+  std::vector<uint64_t> asked;  // the keys in the map's order, some skipped, with keys it lacks between them
+  for (const auto& [k, v] : m) {
+    if (rng() % 3 != 0) asked.push_back(k);
+    if (rng() % 5 == 0) asked.push_back(k + 1000);
+  }
+  for (const bool in_order : {true, false}) {
+    if (!in_order) std::shuffle(asked.begin(), asked.end(), rng);
+    auto next = m.begin();
+    ok = std::all_of(asked.begin(), asked.end(), [&](uint64_t k) { return m.find_next(k, &next) == m.find(k); });
+    check(ok, std::string("find_next finds what find does, asked ") + (in_order ? "in order" : "out of order"));
+  }
 
   const KeyMap<int> before = m;
   KeyMap<int> other;
