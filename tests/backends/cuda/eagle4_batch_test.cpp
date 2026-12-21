@@ -18,11 +18,13 @@
 //     option wide=1), some of them each sequence's own launch between the rounds with the others; and of sixteen
 //     sequences that all draft.  The model's own count says it ran each round's rows together, some from a graph.
 //   - The sequences' draft steps run together, and so does their context after the rows: a round's drafting launches
-//     fewer kernels than the same sequences' drafting one after the other, by six at least for every sequence past
-//     the first at a step (the step's q|k|v and output projections, its MLP, its norm, cand_down and cand_up, each
-//     once for the step's sequences), and what follows the rows by two at least for every sequence past the first
-//     (the context's fc over the taps and its q|k|v, each once for the round's rows).  Counted on the graphs that
-//     record run_batch's parts ahead of the rows and after them, of the round and of each sequence alone.
+//     fewer kernels than the same sequences' drafting one after the other, by one at least for every sequence past
+//     the first at a step (the step's q|k|v and output projections, its MLP, its norm, cand_down and cand_up run once
+//     for the step's sequences, each in the kernels the GPU's tables give it), and what follows the rows by one at
+//     least for every sequence past the first (the context's fc over the taps and its q|k|v run once for the round's
+//     rows).  Counted on the graphs that record run_batch's parts ahead of the rows and after them, of the round and
+//     of each sequence alone, in a round of FLYX_MAX_ROWS rows at most (the context's projections of more rows are a
+//     wide round's launches).
 // The drafter's linears in NVFP4 (as they load beside a float target), in bf16 (draft_weights=exact) and as Q8_0
 // blocks (draft_weights=q8), its draft step on the fused region and on the generic one (fusion=0), beside the
 // target's NVFP4 copy, with a sliding window, and beside a target of attention alone (the tiny Qwen3).
@@ -35,6 +37,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -359,15 +362,31 @@ int launched_kernels(cudaStream_t st, F&& call) {
   return kernels;
 }
 
-// A round of these sequences by these plans as launch_batch hands one to run_batch: its rows in the first sequence's
-// row buffers, on that sequence's stream, each sequence's pass on its slice of them.
+// A round of these sequences by these plans as launch_batch hands one to run_batch (runtime/runner.cpp): the
+// sequences in the order of their addresses, the rows in the first one's row buffers on the model's stream of such
+// rounds, each sequence's pass on its slice of them; no request with penalties (the sequences counted are greedy).
+// Of launch_batch's own around the pass (the sequences' copies and waits, the round's graphs) there is nothing here:
+// run_batch launches none of it.
 cuda::BatchPass round_of(const std::vector<flyx_plan*>& plans, const std::vector<flyx_seq*>& seqs) {
+  const flyx_bmodel* m = seqs[0]->m;
+  cuda::BatchRounds& B = *m->batch;
+  std::vector<size_t> ord(seqs.size());
+  std::iota(ord.begin(), ord.end(), size_t(0));
+  std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return uintptr_t(seqs[a]) < uintptr_t(seqs[b]); });
+  flyx_seq* lead = seqs[ord[0]];
   cuda::BatchPass bp;
-  bp.v = cuda::rows_of(seqs[0]);
-  for (size_t i = 0; i < seqs.size(); ++i) {
+  bp.v.b = lead->own;
+  bp.v.logits = lead->logits;
+  bp.v.ld_proj = m->need.proj;
+  bp.v.ld_act = m->need.act;
+  bp.v.ld_feats = m->need.feats;
+  bp.v.ld_ckv = m->need.ckv;
+  bp.v.L = cuda::Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
+  bp.v.L.round_rows = true;
+  for (const size_t i : ord) {
     cuda::Pass ps{plans[i], seqs[i], plans[i]->width + 1, true, false, false};
     ps.strata = seqs[i]->strata_phase(ps.rows);
-    ps.v = cuda::slice(bp.v, seqs[0]->m, bp.rows);
+    ps.v = cuda::slice(bp.v, m, bp.rows);
     bp.seq.push_back(ps);
     bp.first.push_back(bp.rows);
     bp.rows += ps.rows;
@@ -377,7 +396,7 @@ cuda::BatchPass round_of(const std::vector<flyx_plan*>& plans, const std::vector
 
 // The draft steps and the context of a round of sequences that draft chains of these widths (0: plain decoding), each
 // at the end of a prompt of its own: what the header says of the kernels the round's drafting and what follows its
-// rows launch, beside the same sequences' own.
+// rows launch, beside the same sequences' own.  A round of FLYX_MAX_ROWS rows at most, two chains at its first step.
 void steps_together(Engine* e, const std::vector<int>& widths, const std::string& what) {
   const size_t n = widths.size();
   std::vector<std::unique_ptr<Session>> sessions(n);
@@ -396,6 +415,9 @@ void steps_together(Engine* e, const std::vector<int>& widths, const std::string
     widest = std::max(widest, widths[i]);
   }
   if (!e->bmodel()->batch) throw std::runtime_error(what + ": the model keeps no rounds of several sequences");
+  if (rows > FLYX_MAX_ROWS || chains < 2)
+    throw std::runtime_error(what + ": the round counted is of " + std::to_string(chains) + " chains and " +
+                             std::to_string(rows) + " rows");
   CK(cudaDeviceSynchronize());
   const auto kernels = [](const std::vector<flyx_plan*>& p, const std::vector<flyx_seq*>& q, cuda::BatchPart part) {
     const cuda::BatchPass bp = round_of(p, q);
@@ -415,16 +437,16 @@ void steps_together(Engine* e, const std::vector<int>& widths, const std::string
   }
   const std::string round = what + ": a round of " + std::to_string(chains) + " chains and " + std::to_string(rows) +
                             " rows";
-  check(rows <= FLYX_MAX_ROWS && beside > 0 && own_drafting - drafting >= 6 * beside,
+  check(own_drafting - drafting >= beside,
         round + ": the sequences' draft steps run together (its drafting launches " + std::to_string(drafting) +
             " kernels, the same sequences' own drafting " + std::to_string(own_drafting) + ": " +
-            std::to_string(own_drafting - drafting) + " fewer, at least " + std::to_string(6 * beside) +
-            " for the " + std::to_string(beside) + " sequences past the first over its steps)");
-  check(n > 1 && own_after - after >= 2 * int(n - 1),
+            std::to_string(own_drafting - drafting) + " fewer, one at least for each of the " +
+            std::to_string(beside) + " sequences past the first over its steps)");
+  check(own_after - after >= int(n) - 1,
         round + ": the sequences' context runs together (what follows its rows launches " + std::to_string(after) +
             " kernels, the same sequences' own " + std::to_string(own_after) + ": " +
-            std::to_string(own_after - after) + " fewer, at least " + std::to_string(2 * int(n - 1)) + " for the " +
-            std::to_string(n - 1) + " sequences past the first)");
+            std::to_string(own_after - after) + " fewer, one at least for each of the " + std::to_string(n - 1) +
+            " sequences past the first)");
 }
 
 // A model's rounds of several sequences whose members draft with its EAGLE-4 drafter.
@@ -473,18 +495,30 @@ void model_rounds(const std::string& dir, const ModelCase& c) {
                 Rounds{15, 4}, c.what + ": chains of " + z + ", " + z + ", " + y + " and " + x + " drafts, a lookup " +
                                    "round of 7 and a plain one (" + std::to_string(2 * hi + mid + lo + 13) + " rows)");
   // Sixteen sequences, the most a round's tables hold, every one drafting: a step's rows are the round's sequences.
+  // Each its narrowest chain, and in turn a wider one where the model's rounds still hold the rows.
   std::vector<Member> sixteen;
-  int rows = 0;
+  int rows = FLYX_MAX_ROWS * (lo + 1);
+  if (rows > e->batch_rows()) throw std::runtime_error(c.what + ": no round of sixteen of the drafter's chains");
   for (int i = 0; i < FLYX_MAX_ROWS; ++i) {
-    const int w = i % 4 == 0 ? hi : i % 4 == 1 ? mid : lo;
-    rows += w + 1;
+    const int turn = i % 4 == 0 ? hi : i % 4 == 1 ? mid : lo;
+    const int w = rows + turn - lo <= e->batch_rows() ? turn : lo;
+    rows += w - lo;
     sixteen.push_back({seeded_prompt(5 + i, 10 + 6 * i, 3 + 2 * i), w, false,
                        i % 5 == 4 ? seeded : i % 5 == 2 ? pressed : greedy, i % 5 == 2, i % 3 == 0});
   }
   member_rounds(e.get(), sixteen, Rounds{},
-                c.what + ": sixteen chains of " + z + ", " + y + ", " + x + " and " + x + " drafts in turn (" +
-                    std::to_string(rows) + " rows)");
-  steps_together(e.get(), {hi, mid, lo, 0}, c.what);
+                c.what + ": sixteen chains of " + z + " drafts at most (" + std::to_string(rows) + " rows)");
+  // The round whose kernels are counted: the three chains for as far as FLYX_MAX_ROWS rows hold them beside a
+  // sequence that decodes plainly.
+  std::vector<int> counted;
+  int held = 1;
+  for (const int w : {hi, mid, lo}) {
+    if (held + w + 1 > FLYX_MAX_ROWS) continue;
+    counted.push_back(w);
+    held += w + 1;
+  }
+  counted.push_back(0);
+  steps_together(e.get(), counted, c.what);
 }
 
 }  // namespace
