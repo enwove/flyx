@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -231,10 +232,31 @@ WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& pl
 // rule walk() (WalkOptions::exclude_decode_lent_rows) and the backend's publish simulation share.
 bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
 
+// C strings kept one after another in one buffer: a plan names every object of its manifest, ~10^4 on a model with many
+// experts.  emplace_back moves them; get pointers once the list is complete.
+class NameList {
+ public:
+  void reserve(size_t names, size_t bytes) {
+    begin_.reserve(names);
+    text_.reserve(bytes);
+  }
+  void emplace_back(std::string_view name) {
+    begin_.push_back(uint32_t(text_.size()));
+    text_.insert(text_.end(), name.begin(), name.end());
+    text_.push_back('\0');
+  }
+  size_t size() const { return begin_.size(); }
+  const char* operator[](size_t i) const { return text_.data() + begin_[i]; }
+
+ private:
+  std::vector<uint32_t> begin_;
+  std::vector<char> text_;
+};
+
 // Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
 // (reserve_resources, place_weights, enter_prefill, enter_decode).
 struct FlatResourcePlan {
-  std::vector<std::string> names;
+  NameList names;
   std::vector<flyx_res_object> objects;
   std::vector<flyx_res_step> steps;
   std::vector<flyx_res_piece> pull_before_first;
@@ -314,7 +336,7 @@ struct FlatResourcePlan {
   }
 
   void rebind_pointers() {
-    for (size_t i = 0; i < objects.size() && i < names.size(); ++i) objects[i].name = names[i].c_str();
+    for (size_t i = 0; i < objects.size() && i < names.size(); ++i) objects[i].name = names[i];
     header.objects = objects.empty() ? nullptr : objects.data();
     header.n_objects = uint32_t(objects.size());
     header.steps = steps.empty() ? nullptr : steps.data();

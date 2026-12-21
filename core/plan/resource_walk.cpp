@@ -1258,9 +1258,10 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   };
 
   FlatResourcePlan out;
-  out.names.reserve(manifest.objects.size());
   out.objects.reserve(manifest.objects.size());
-  for (const auto& o : manifest.objects) out.names.push_back(o.name);
+  size_t name_bytes = 0;
+  for (const auto& o : manifest.objects) name_bytes += o.name.size() + 1;
+  out.names.reserve(manifest.objects.size(), name_bytes);
   for (size_t i = 0; i < manifest.objects.size(); ++i) {
     const auto& o = manifest.objects[i];
     const uint64_t key = unscoped_object_key_of(o);
@@ -1301,7 +1302,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     fo.key = key;
     fo.bytes = o.bytes;
     fo.max_bytes = max_b;
-    fo.name = out.names[i].c_str();
+    out.names.emplace_back(o.name);
     fo.expert_first = o.expert_first;
     fo.expert_count = o.expert_count;
     out.objects.push_back(fo);

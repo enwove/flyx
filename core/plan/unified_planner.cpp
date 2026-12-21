@@ -3410,16 +3410,22 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     // order the trim below takes dense layers in; the prefill's arena takes the pool from offset 0.  The prefill layout
     // moves the resident slots the arena reaches, and where they find no room that leaves the other slots in place, it
     // repacks the pool: the prefill and the decode after it copy every resident weight again.
-    PoolLayout home_pool;
-    std::vector<size_t> home_to_stay;  // decode object id -> this pass's object id (SIZE_MAX: none)
+    PoolLayoutRequest home_req;
+    uint64_t home_pool_bytes = 0;  // no layout build_pool_layout makes of them ends past it
     if (home_m && home_wp.keep.size() == home_m->objects.size()) {
-      PoolLayoutRequest lreq;
       for (const ResourceObject& ho : home_m->objects) {
         if (home_wp.keep[size_t(ho.id)] != Keep::resident || ho.bytes == 0 || !is_weight_kind(ho.kind)) continue;
-        if (req.state.session_resident_keys.count(object_key_of(ho)) != 0) continue;
-        lreq.objects.push_back(ho.id);
+        if (!req.state.session_resident_keys.empty() && req.state.session_resident_keys.count(object_key_of(ho)) != 0)
+          continue;
+        home_req.objects.push_back(ho.id);
+        home_pool_bytes += (ho.bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1);
       }
-      home_pool = build_pool_layout(*home_m, lreq);
+    }
+    PoolLayout home_pool;              // laid out once the arena may not fit above it
+    std::vector<size_t> home_to_stay;  // decode object id -> this pass's object id (SIZE_MAX: none)
+    const auto lay_out_home = [&] {
+      if (!home_to_stay.empty()) return;
+      home_pool = build_pool_layout(*home_m, home_req);
       std::unordered_map<uint64_t, size_t> stay_by_key;
       for (const ResourceObject& o : sm.objects)
         if (is_weight_kind(o.kind)) stay_by_key.emplace(object_key_of(o), size_t(o.id));
@@ -3429,7 +3435,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         if (it != stay_by_key.end()) home_to_stay[size_t(s.object_id)] = it->second;
         else s.object_id = -1;  // only the decode reads it (a drafter's)
       }
-    }
+    };
 
     std::map<int, int> phys_total_exp;
     std::map<int, double> phys_prior_sum;
@@ -3537,7 +3543,11 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         return (pool + g - 1) / g * g + left / g * g;
       };
       const auto arena_moves_home_at = [&](uint64_t ceiling) {
-        if (!home_pool.valid || home_pool.slots.empty() || !swr.valid || swr.stream_arena_bytes == 0) return false;
+        if (home_req.objects.empty() || !swr.valid || swr.stream_arena_bytes == 0) return false;
+        // Room for the arena above every home slot: it reaches none (prefill_arena_offset).
+        if (!ceiling || (home_pool_bytes <= ceiling && ceiling - home_pool_bytes >= swr.stream_arena_bytes)) return false;
+        lay_out_home();
+        if (!home_pool.valid || home_pool.slots.empty()) return false;
         std::vector<uint8_t> kept(home_to_stay.size(), 0);
         for (const PoolSlotLayout& s : home_pool.slots)
           if (s.object_id >= 0) kept[size_t(s.object_id)] = swp.keep[home_to_stay[size_t(s.object_id)]] == Keep::resident;
