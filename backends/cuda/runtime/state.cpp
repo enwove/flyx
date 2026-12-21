@@ -4499,6 +4499,7 @@ void alloc_batch(flyx_bmodel* m) {
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
   }
   B->stack = shared_stack(m);
+  m->batch_rows = batch_row_limit(m, B->stack);
   // A stack of relative-position attention: the tables its sequences' kernels find their rows' sequence in
   // (regions/batch_rel.cpp seq_tables), a table a ShortConv state, which holds the K/V cache of the one attention
   // block whose visit the state is (rel_model).

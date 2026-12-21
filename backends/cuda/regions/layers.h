@@ -294,8 +294,9 @@ bool bank_node(const flyx_node& n);
 // indexer, a PLE block, a DSpark drafter.
 bool needs_stack(const flyx_bmodel* m);
 // Whether these sequences' rounds run as one.  For every model, the plans: each sequence's request, a round's plan
-// with a chain of a fixed width under the plain acceptance rule (no tree, adaptive or relaxed round), the others'
-// targets the first one's nodes; FLYX_MAX_ROWS rows in all at most.  Without a stack, besides: a model with nothing
+// with a chain of a fixed width under the plain acceptance rule (no tree, adaptive or relaxed round) and
+// FLYX_MAX_ROWS rows at most, the others' targets the first one's nodes; in all, the rows the model's rounds of
+// several sequences hold at most (batch_row_limit).  Without a stack, besides: a model with nothing
 // only a stack runs, whose run_batch's own blocks take the first plan (batch_takes).  With one, besides, what every
 // stack holds a shared round to.  The model: its paged weights on the device under the live decode plan, asked at
 // each launch (launch_batch holds the model's residency lock): every block's object and every expert group resident

@@ -20,9 +20,10 @@
 // The models: bf16 linears (the tiny Qwen3), NVFP4 linears (the tiny Llama's NVFP4 copy), packed GGML blocks with
 // inputs in 8 bits (a tiny Qwen3 of Q8_0 blocks), a gated delta net beside attention (the tiny Qwen3.5, its NVFP4
 // copy and the one of 128-wide heads), experts beside attention (the tiny gpt-oss at gpt-oss's head dimension), the
-// tiny Qwen3.5's MTP layer drafting and an EAGLE-4 drafter.  A head of packed blocks with binary16 inputs scores 16
-// rows at a time (wide_head_test.cpp): its model's rounds of several sequences hold FLYX_MAX_ROWS rows in all, and a
-// batch of more runs one sequence after the other, each what it is alone.
+// tiny Qwen3.5's MTP layer and its DFlash2 drafter drafting, and an EAGLE-4 drafter.  A head of packed blocks with
+// binary16 inputs scores 16 rows at a time (wide_head_test.cpp): its model's rounds of several sequences hold
+// FLYX_MAX_ROWS rows in all, and a batch of more runs one sequence after the other, each what it is alone.  Each
+// model's backend says those rows (flyx_backend_api::batch_rows), and its engine plans by them.
 //   wide_batch_test <the tiny models' directory>
 #include <algorithm>
 #include <cstdint>
@@ -312,6 +313,10 @@ void model_rounds(const std::string& dir, const ModelCase& c, bool every) {
   check(m->wide_rows == FLYX_MAX_WIDE_ROWS && m->head_once_rows == c.batch_rows,
         c.what + ": a sequence's round holds " + std::to_string(m->wide_rows) + " rows, and its head scores " +
             std::to_string(m->head_once_rows) + " at once");
+  const int says = e->api()->batch_rows(e->bmodel());
+  check(says == c.batch_rows && e->batch_rows() == c.batch_rows,
+        c.what + ": the backend says its rounds of several sequences hold " + std::to_string(says) +
+            " rows in all, and the engine plans them of " + std::to_string(e->batch_rows()));
   const std::vector<int32_t> p1 = seeded_prompt(20, 10, 7), p2 = seeded_prompt(16, 30, 11),
                              p3 = seeded_prompt(9, 50, 13), p4 = seeded_prompt(14, 70, 17),
                              p5 = seeded_prompt(18, 90, 19), p6 = seeded_prompt(12, 40, 23);
@@ -402,6 +407,7 @@ int main(int argc, char** argv) {
       {"a gated delta net of 128-wide heads", "tiny_gdn128.flyx"},
       {"experts beside attention (the tiny gpt-oss at gpt-oss's head dimension)", "tiny_gpt_oss_hd64.gguf"},
       {"the MTP layer drafting (the tiny Qwen3.5)", "tiny.flyx", "mtp"},
+      {"the DFlash2 drafter drafting (the tiny Qwen3.5)", "tiny.flyx", "dflash2"},
       {"an EAGLE-4 drafter", "tiny_eagle4.flyx", "eagle4"},
       {"a packed head, binary16 inputs (the tiny Qwen3 of Q8_0 blocks, --activations exact)", "quant_Q8_0.gguf",
        "none", "exact", FLYX_MAX_ROWS},

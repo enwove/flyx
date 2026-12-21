@@ -1771,8 +1771,8 @@ const char* last_error() { return g_error.c_str(); }
 
 int32_t prefill_align(flyx_bmodel* m) { return m->prefill_align; }
 
-// A round of several sequences holds FLYX_MAX_ROWS rows in all (shares_round).
-int32_t batch_rows(flyx_bmodel*) { return FLYX_MAX_ROWS; }
+// The rows the model's rounds of several sequences hold in all (batch_row_limit: shares_round runs no more as one).
+int32_t batch_rows(flyx_bmodel* m) { return m->batch_rows; }
 
 // Page-locked, portable (any context may copy through it): a 32K-token snapshot of the 27B (2.3 GB) moves in about
 // 0.1 s instead of the second or two that fresh pageable memory took.

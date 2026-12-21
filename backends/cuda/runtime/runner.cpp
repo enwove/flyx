@@ -2829,11 +2829,15 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // One by one, submit_round maps a load-time sequence's planes itself (phase 2, no paged weights) before its round.
   const bool maps_direct = serial && m->paged && m->paged->has_plan() && m->paged->plan_phase() == 2u &&
                            !paged::has_paged_weights(m);
+  int rows = 0;  // the rounds' rows in all, as validate takes them
   auto validate = [&](int i) {
     if (plans[i]->phase != FLYX_PHASE_ROUND || seqs[i]->m != m)
       return fail("launch_batch: round plans of the sequences' model");
     for (int j = 0; j < i; ++j)
       if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
+    // (no model's rounds of several sequences hold more in all, flyx_bmodel::batch_rows: nor does the engine plan more)
+    if ((rows += plans[i]->width + 1) > FLYX_MAX_WIDE_ROWS)
+      return fail("launch_batch: more than FLYX_MAX_WIDE_ROWS rows");
     if (const int rc = validate_round(plans[i], seqs[i], gens[i])) return rc;
     const int r_rows = std::max(plans[i]->width + 1, 1);
     const int64_t r_end = int64_t(seqs[i]->position) + int64_t(seqs[i]->in_flight_rows()) + int64_t(r_rows);
@@ -2854,11 +2858,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           return submit_round(plans[i], seqs[i], gens[i]);
         },
         [&](int i) { seqs[i]->keep_failed_launch(g_error); });
-  int rows = 0;
-  for (int i = 0; i < n; ++i) {
+  for (int i = 0; i < n; ++i)
     if (const int rc = validate(i)) return rc;
-    rows += plans[i]->width + 1;
-  }
   // Canonicalize sequence order by pointer so equivalent batches share one cached graph regardless of caller order.
   int ord[FLYX_MAX_ROWS];
   for (int i = 0; i < n; ++i) ord[i] = i;

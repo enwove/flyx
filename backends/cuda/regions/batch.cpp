@@ -8,7 +8,10 @@
 // own gives it (Gate 4).  When fused, each sequence's GDN mixer, attention, MTP attention, and DFlash2 grouped
 // convolutions stage directly into their slice of the shared presplit buffer before one batched output GEMM (same bits
 // as the generic path, Gate 2).  A model's stack of a shared round (SharedStack, regions/layers.h) takes its own
-// nodes on every row: regions/batch_rel.cpp, regions/batch_hc.cpp.
+// nodes on every row: regions/batch_rel.cpp, regions/batch_hc.cpp.  A round of more than FLYX_MAX_ROWS rows in all
+// (up to the model's batch_rows, each sequence's own FLYX_MAX_ROWS at most; no stack takes one) runs the rows' nodes
+// on the generic regions, as a wide round's are run: there the GEMMs give each row its 1..16-row bits
+// (Launch::round_rows), so every sequence still gets what a round of its own gives it.
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
@@ -696,11 +699,15 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
   const flyx_plan* p0 = bp.seq[0].p;
   const flyx_bmodel* bm = bp.seq[0].s->m;
   const size_t t0 = target_start(p0);
+  // More than FLYX_MAX_ROWS rows in all: the rows' nodes on the generic regions, as a wide round's are (lower), whose
+  // GEMMs give every row its 1..16-row bits (Launch::round_rows); the fused producers stage FLYX_MAX_ROWS rows.
+  const bool wide = bp.rows > FLYX_MAX_ROWS;
+  const auto fused_node = [&](size_t k) { return !wide && !generic_impl(p0->impl[k]); };
   ResState res_state{};
   for (size_t k = t0; k < p0->nodes.size(); ++k) {
     const flyx_node& n = p0->nodes[k];
     const Block* b = p0->block[k];
-    const bool fused = !generic_impl(p0->impl[k]);
+    const bool fused = fused_node(k);
     // The rows' pass runs the rows' nodes (rows_node), the other nodes come after it.  The embedding's and the
     // head's are each sequence's own launches around the rows': its rows' tokens before, its choice after.
     if (const auto* e = n.kind == FLYX_NODE_RUN ? std::get_if<EmbedBlock>(b) : nullptr) {
@@ -727,7 +734,7 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
     const bool next_streamed =
         next_is_run && paged::has_paged_weights(bm) && !paged::is_paged_block_dense_resident(bm, p0->nodes[k + 1].block);
     const Block* next_blk = next_is_run ? p0->block[k + 1] : nullptr;
-    const bool next_fused = next_is_run && !generic_impl(p0->impl[k + 1]);
+    const bool next_fused = next_is_run && fused_node(k + 1);
     const AttnBlock* next_fused_attn =
         (next_is_run && !next_streamed && next_fused && std::holds_alternative<AttnBlock>(*next_blk))
             ? &std::get<AttnBlock>(*next_blk)
@@ -842,6 +849,15 @@ bool needs_stack(const flyx_bmodel* m) {
          m->need.ple_embed > 0 || m->drafters.has(DrafterKind::kDSpark);
 }
 
+// On run_batch's own blocks, the rows a wide round's head scores at once (flyx_bmodel::head_once_rows): the rows lie
+// in the lead sequence's row buffers, which hold a wide round's, each sequence chooses among its rows of the lead's
+// logits, which hold as many, and past FLYX_MAX_ROWS rows the rows' nodes run as a wide round's (run_batch).  A
+// stack's rounds hold FLYX_MAX_ROWS (its tables of a round, its fused nodes' staged rows), and so does a model with
+// what only a stack runs, whose rounds run one after the other.
+int batch_row_limit(const flyx_bmodel* m, const SharedStack* stack) {
+  return stack || needs_stack(m) ? FLYX_MAX_ROWS : m->head_once_rows;
+}
+
 // Whether the model's paged weights are on the device under the live decode plan, for a round of several sequences:
 // every block's object and every expert group, whether a member's plan runs the block or not.  shared_round_rows asks
 // first, at each launch, under launch_batch's shared hold of the model's residency lock; the plan operations place
@@ -880,17 +896,18 @@ static bool round_weights_on_device(const flyx_bmodel* m) {
 }
 
 // The plan terms of a round several sequences run as one (shares_round), for every model: each sequence's request,
-// a round's plan with a chain of a fixed width under the plain acceptance rule, the others' targets the first one's
-// nodes, FLYX_MAX_ROWS rows in all at most.
+// a round's plan with a chain of a fixed width under the plain acceptance rule and FLYX_MAX_ROWS rows at most (a
+// sequence's choice, its accept and its own state's kernels take a round's rows, not a wide round's), the others'
+// targets the first one's nodes, the model's batch_rows rows in all at most.
 static bool plans_share(flyx_plan* const* plans, const flyx_gen_params* const* gens, int n) {
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     const flyx_plan* p = plans[i];
     if (!gens[i] || p->phase != FLYX_PHASE_ROUND || p->tree || p->adaptive() || relaxed(gens[i])) return false;
-    if (i > 0 && !same_target(plans[0], p)) return false;
+    if (p->width + 1 > FLYX_MAX_ROWS || (i > 0 && !same_target(plans[0], p))) return false;
     rows += p->width + 1;
   }
-  return rows <= FLYX_MAX_ROWS;
+  return rows <= plans[0]->m->batch_rows;
 }
 
 // Whether these sequences' rounds, whose plans share (plans_share), are ones a shared round of the stack takes

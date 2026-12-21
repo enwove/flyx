@@ -779,15 +779,16 @@ struct DraftGroups {
 };
 
 // Rounds of several sequences (runtime/runner.cpp launch_batch, regions/batch.cpp): each sequence's
-// rows after the one before it, at most FLYX_MAX_ROWS rows in all, borrowing the lead
+// rows after the one before it, at most the model's batch_rows rows in all, borrowing the lead
 // sequence's row/logits buffers on the batch stream (every participating sequence is synchronised on ready_ev /
 // done).  Its graphs are kept by the sequences and plans they ran, each in its sequences' rooms for graphs: an equal
 // share of what it takes in each one's graph_held; a graph of a round's rows alone (BatchKey::rows) by the lead
 // sequence, the rows and the target, in the lead's room.
 struct BatchRounds {
-  // LRU cap on cached batch graphs (a graph of the rows alone keyed by a lead, a count of rows up to FLYX_MAX_ROWS
-  // and a target; a whole round's by its sequences and plans).  The sequences' rooms bound what the graphs hold; the
-  // cap only keeps their number finite, and a graph it drops costs a wait for the batch stream (drop_batch_graph).
+  // LRU cap on cached batch graphs (a graph of the rows alone, a stack's, keyed by a lead, a count of rows up to
+  // FLYX_MAX_ROWS and a target; a whole round's by its sequences and plans).  The sequences' rooms bound what the
+  // graphs hold; the cap only keeps their number finite, and a graph it drops costs a wait for the batch stream
+  // (drop_batch_graph).
   static constexpr size_t kMaxGraphs = 512;
   static constexpr uint32_t kGraphWarmHits = 8;   // capture only once a batch combo repeats (avoids capture stalls)
   // ... a graph of the rows alone at its key's second launch: its key is a lead and a count of rows, which come again
@@ -1166,6 +1167,11 @@ struct flyx_bmodel : ModelAllocations {
   // round's first rows, which the ABI's logits reads (read_logits); a head 16 rows at a time writes each 16 rows of
   // a wide round over the 16 before them.
   int head_once_rows = FLYX_MAX_ROWS;
+  // The rows a round of several sequences holds in all (batch_row_limit, at open; the ABI's batch_rows):
+  // head_once_rows where run_batch's own blocks run the rounds (the rows lie in the lead sequence's row buffers, and
+  // every sequence chooses among its rows of the lead's logits), FLYX_MAX_ROWS on a stack of a shared round and where
+  // the model has what only a stack runs.
+  int batch_rows = FLYX_MAX_ROWS;
   // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
   // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.
   int round_rows = 1;
@@ -2567,6 +2573,9 @@ void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 extern const SharedStack kRelStack;
 extern const SharedStack kHcStack;
 const SharedStack* shared_stack(const flyx_bmodel* m);
+// The rows a model's rounds of several sequences hold in all, by that stack (alloc_batch keeps them:
+// flyx_bmodel::batch_rows).
+int batch_row_limit(const flyx_bmodel* m, const SharedStack* stack);
 // Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times
 // the head dim, at most; 0: nh / nkv * hd), its selection `st.how` set; s->strata's log-sum-exp bytes in
 // s->strata_lse_bytes.
