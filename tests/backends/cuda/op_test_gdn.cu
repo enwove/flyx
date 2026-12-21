@@ -5004,6 +5004,22 @@ void test_grouped_conv() {
   std::printf("  %-4s %-48s\n", split_ok ? "ok" : "FAIL", "grouped_conv_split bf16 3-plane exact");
   g_fail += !split_ok;
 
+  // hi_only=true (NVFP4 single-plane): writes plane 0 bit-exact and leaves planes 1 & 2 untouched.
+  {
+    for (int p = 0; p < 3; ++p)
+      CK(cudaMemset(TL.scratch->plane(p, B, H, "clr"), 0xA5, n * sizeof(uint16_t)));
+    grouped_conv_split(dx, H, dd, ld_delta, db, H, taps, group, B, TL, false, /*hi_only=*/true);
+    std::vector<uint16_t> h0(n), h1(n), h2(n);
+    CK(cudaMemcpy(h0.data(), TL.scratch->plane(0, B, H, "hi"), n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h1.data(), TL.scratch->plane(1, B, H, "hi"), n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h2.data(), TL.scratch->plane(2, B, H, "hi"), n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    const bool untouched = std::all_of(h1.begin(), h1.end(), [](uint16_t v) { return v == 0xA5A5u; }) &&
+                           std::all_of(h2.begin(), h2.end(), [](uint16_t v) { return v == 0xA5A5u; });
+    const bool hi_ok = (h0 == hi) && untouched;
+    std::printf("  %-4s %-48s\n", hi_ok ? "ok" : "FAIL", "grouped_conv_split bf16 hi_only exact");
+    g_fail += !hi_ok;
+  }
+
   // Gate 1/2/4: grouped_conv_add_rmsnorm matches grouped_conv(accumulate=true) + rmsnorm / rmsnorm_split bit-for-bit
   // across stage=false, stage=true (q8 and bf16 3-plane), norm_from > 0 (DFlash2 draft_from), prefix B_sub, and wide
   // H > 5120 (post-kNormCache tail loop).
@@ -5077,6 +5093,23 @@ void test_grouped_conv() {
       CK(cudaMemcpy(got_mid.data(), sc.plane(1, n_rows, h_dim, "got"), np * 2, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(got_lo.data(), sc.plane(2, n_rows, h_dim, "got"), np * 2, cudaMemcpyDeviceToHost));
       ok = ok && got_hi == ref_hi && got_mid == ref_mid && got_lo == ref_lo;
+      // Also verify hi_only=true (NVFP4 DFlash2 path): matches plane 0 and leaves planes 1 & 2 untouched.
+      if (n_rows <= 16) {
+        CK(cudaMemcpy(d_y_got, as_f32(vy0).data(), vy0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_n_got, 0xFF, size_t(n_rows) * h_dim * sizeof(float)));
+        for (int p = 0; p < 3; ++p) CK(cudaMemset(sc.plane(p, n_rows, h_dim, "clr"), 0xA5, np * 2));
+        grouped_conv_add_rmsnorm(d_x, h_dim, d_d + taps * g_cnt, ld_d, d_b, h_dim, taps, grp, d_y_got, h_dim, rows, d_w,
+                                 offset, eps, n_from, n_rows, d_n_got, h_dim, L, true, false, /*hi_only=*/true);
+        std::vector<uint16_t> hi_only_p0(np), hi_only_p1(np), hi_only_p2(np);
+        CK(cudaMemcpy(hi_only_p0.data(), sc.plane(0, n_rows, h_dim, "hi"), np * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hi_only_p1.data(), sc.plane(1, n_rows, h_dim, "hi"), np * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hi_only_p2.data(), sc.plane(2, n_rows, h_dim, "hi"), np * 2, cudaMemcpyDeviceToHost));
+        const bool untouched =
+            std::all_of(hi_only_p1.begin(), hi_only_p1.end(), [](uint16_t v) { return v == 0xA5A5u; }) &&
+            std::all_of(hi_only_p2.begin(), hi_only_p2.end(), [](uint16_t v) { return v == 0xA5A5u; });
+        ok = ok && same_f32(d_y_got, d_y_ref, size_t(rows) * h_dim) &&
+             same_f32(d_n_got, d_n_ref, size_t(n_rows) * h_dim) && (hi_only_p0 == ref_hi) && untouched;
+      }
     }
     std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", label);
     g_fail += !ok;
@@ -5103,8 +5136,47 @@ void test_grouped_conv() {
   check_add_norm(8, 2048, 32, 0, 8, true, false, "grouped_conv_add_rmsnorm bf16 3-plane (H=2048)");
   check_add_norm(8, 2048, 32, 1, 7, true, true, "grouped_conv_add_rmsnorm draft_from=1 q8");
   check_add_norm(8, 2048, 32, 1, 7, false, false, "grouped_conv_add_rmsnorm draft_from=1 f32");
+  check_add_norm(16, 4096, 16, 0, 16, true, false, "grouped_conv_add_rmsnorm bf16 + hi_only (H=4096)");
+  check_add_norm(16, 5120, 32, 0, 16, true, false, "grouped_conv_add_rmsnorm bf16 + hi_only (H=5120)");
+  check_add_norm(16, 6656, 16, 0, 16, true, false, "grouped_conv_add_rmsnorm bf16 + hi_only (H=6656)");
+  check_add_norm(16, 6656, 16, 1, 15, true, false, "grouped_conv_add_rmsnorm draft_from=1 (H=6656)");
+  check_add_norm(16, 8192, 32, 0, 16, true, true, "grouped_conv_add_rmsnorm q8 (H=8192)");
+  check_add_norm(4, 8704, 32, 0, 4, true, false, "grouped_conv_add_rmsnorm tail bf16 (H=8704)");
   check_add_norm(4, 5632, 32, 0, 4, true, true, "grouped_conv_add_rmsnorm tail q8 (H=5632)");
   check_add_norm(4, 5632, 32, 0, 4, true, false, "grouped_conv_add_rmsnorm tail bf16 (H=5632)");
+  check_add_norm(4, 384, 3, 0, 4, false, false, "grouped_conv_add_rmsnorm odd group=3 (H=384)");
+  check_add_norm(4, 4098, 6, 0, 4, true, false, "grouped_conv_add_rmsnorm non-pow2 group=6 (H=4098)");
+
+  // Gate 4: R=1 vs R=16 row-count independence at Muse 30B DFlash2 width (H=6656, group=16, hi_only & 3-plane).
+  {
+    const int H6 = 6656, grp6 = 16, G6 = H6 / grp6, ld_d6 = 2 * taps * G6;
+    seed("grouped_conv_add_rmsnorm_gate4", H6, grp6);
+    Vec vx = randv(size_t(16) * H6), vd = randv(size_t(16) * ld_d6, 0.3),
+        vb = randv(size_t(taps) * H6, 0.5), vy0 = randv(size_t(16) * H6), vw = randv(H6, 0.4);
+    float *d_x = up(vx), *d_d = up(vd), *d_b = up(vb), *d_w = up(vw);
+    float *d_y16 = up(vy0), *d_y1 = up(Vec(vy0.begin(), vy0.begin() + H6));
+    float *d_n16 = dev<float>(size_t(16) * H6), *d_n1 = dev<float>(size_t(H6));
+    const size_t sc_bytes = scratch_bytes(16, H6, false);
+    auto* sc_mem = dev<uint8_t>(sc_bytes);
+    const Scratch sc = scratch_in(sc_mem, sc_bytes, 16, H6, false);
+    Launch L = TL;
+    L.scratch = &sc;
+    grouped_conv_add_rmsnorm(d_x, H6, d_d + taps * G6, ld_d6, d_b, H6, taps, grp6, d_y16, H6, 16, d_w, 1.f, 1e-6f,
+                             0, 16, d_n16, H6, L, true, false, /*hi_only=*/true);
+    std::vector<uint16_t> p0_16(H6);
+    CK(cudaMemcpy(p0_16.data(), sc.plane(0, 16, H6, "g4"), size_t(H6) * 2, cudaMemcpyDeviceToHost));
+    grouped_conv_add_rmsnorm(d_x, H6, d_d + taps * G6, ld_d6, d_b, H6, taps, grp6, d_y1, H6, 1, d_w, 1.f, 1e-6f,
+                             0, 1, d_n1, H6, L, true, false, /*hi_only=*/true);
+    std::vector<uint16_t> p0_1(H6);
+    CK(cudaMemcpy(p0_1.data(), sc.plane(0, 1, H6, "g4"), size_t(H6) * 2, cudaMemcpyDeviceToHost));
+    const bool ok = same_f32(d_y1, d_y16, size_t(H6)) && same_f32(d_n1, d_n16, size_t(H6)) && (p0_1 == p0_16);
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "grouped_conv_add_rmsnorm Gate 4 R=1 vs R=16 (H=6656)");
+    g_fail += !ok;
+    for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_d), static_cast<void*>(d_b), static_cast<void*>(d_w),
+                    static_cast<void*>(d_y16), static_cast<void*>(d_y1), static_cast<void*>(d_n16),
+                    static_cast<void*>(d_n1), static_cast<void*>(sc_mem)})
+      CK(cudaFree(p));
+  }
 }
 
 
