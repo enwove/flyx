@@ -401,7 +401,7 @@ class MoveInSource {
       }
       ++named.left_objects;
     }
-    auto rest = [](uint64_t all, uint64_t part) { return all > part ? all - part : 0ull; };
+    auto rest = [](uint64_t all, uint64_t part) -> uint64_t { return all > part ? all - part : uint64_t{0}; };
     c.leave_bytes = rest(all_.leave_bytes, named.leave_bytes);
     c.unmap_granules = rest(all_.unmap_granules, named.unmap_granules);
     c.d2h_bytes = rest(all_.d2h_bytes, named.d2h_bytes);
@@ -1409,7 +1409,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       if (base_wr.valid && base_dev <= home_b.device_bytes) {
         const uint64_t gran =
             wopt.vmm.has_value() ? wopt.vmm->granule_bytes : std::max<uint64_t>(wopt.held_granule_bytes, 1);
-        auto ceil_g = [&](uint64_t b) { return b > 0 ? ((b + gran - 1) / gran) * gran : 0ull; };
+        auto ceil_g = [&](uint64_t b) -> uint64_t { return b > 0 ? ((b + gran - 1) / gran) * gran : uint64_t{0}; };
         uint64_t cur_pool = 0;
         for (const ResourceObject& o : m.objects) {
           if (wp.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && is_weight_kind(o.kind)) {
@@ -3281,7 +3281,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     const uint64_t g = (req.state.vmm_cost && req.state.vmm_cost->granule_bytes > 0)
                            ? req.state.vmm_cost->granule_bytes
                            : (req.state.held_granule_bytes > 0 ? req.state.held_granule_bytes : kLegacyVmmGranuleBytes);
-    auto ceil_g = [g](uint64_t v) { return v > 0 ? ((v + g - 1) / g) * g : 0ull; };
+    auto ceil_g = [g](uint64_t v) -> uint64_t { return v > 0 ? ((v + g - 1) / g) * g : uint64_t{0}; };
     uint64_t dev_budget = cb.device_bytes;
     if (req.state.decode_budgets && req.state.decode_budgets->device_bytes > 0) {
       dev_budget = (dev_budget == 0) ? req.state.decode_budgets->device_bytes
@@ -3339,8 +3339,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     // repopulated via PCIe H2D on both phase=0 and phase=1, while single-copy slots move D2D (read + write) both ways.
     const bool dual_moves_d2d =
         (moved_single_bytes + moved_dual_bytes) <= (home_pool_shared.end_bytes / 2u);
-    const uint64_t d2d_bytes = moved_single_bytes + (dual_moves_d2d ? moved_dual_bytes : 0ull);
-    const uint64_t h2d_bytes = dual_moves_d2d ? 0ull : moved_dual_bytes;
+    const uint64_t d2d_bytes = moved_single_bytes + (dual_moves_d2d ? moved_dual_bytes : uint64_t{0});
+    const uint64_t h2d_bytes = dual_moves_d2d ? uint64_t{0} : moved_dual_bytes;
     return 2.0 * (double(h2d_bytes) / h2d_rate + 2.0 * double(d2d_bytes) / hbm_rate);
   };
 
@@ -4390,7 +4390,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
                              : (req.state.held_granule_bytes > 0 ? req.state.held_granule_bytes : kLegacyVmmGranuleBytes);
       const uint64_t align = kPoolSlotAlignment;
       auto align_up_rep = [align](uint64_t v) { return (v + align - 1) & ~(align - 1); };
-      auto ceil_g_rep = [g](uint64_t v) { return v > 0 ? ((v + g - 1) / g) * g : 0ull; };
+      auto ceil_g_rep = [g](uint64_t v) -> uint64_t { return v > 0 ? ((v + g - 1) / g) * g : uint64_t{0}; };
       uint64_t dev_b = sb_rep.device_bytes;
       if (req.state.decode_budgets && req.state.decode_budgets->device_bytes > 0) {
         dev_b = (dev_b == 0) ? req.state.decode_budgets->device_bytes
@@ -4456,7 +4456,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       bool found_lower = false;
       // Probe up to 3 exponentially increasing eviction budgets (128 MiB, 384 MiB, 1024 MiB) using fast walks and
       // invoke pricer.quote at most once on the smallest eviction that substantially lowers repack cost.
-      uint64_t next_probe_bytes = 128ull << 20;
+      uint64_t next_probe_bytes = uint64_t{128} << 20;
       uint64_t evicted_bytes = 0;
       int trials = 0;
       for (size_t idx = 0; idx < evict_order.size() && trials < 3; ++idx) {
