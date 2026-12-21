@@ -569,3 +569,122 @@ moe_gate_up = [
   { types = ["IQ3_XXS"], columns = 2, units = 1 },
   { columns = 0, units = 0 },
 ]
+
+# Qwen3.8-27B UD-IQ3_XXS's matrices decoded once a pass (gemm_blocks_decode_once) instead of blocks_q8, from the
+# row counts each was ahead at every larger width measured (`cuda_bench passtiles TYPE` on the shapes below, 2026-12-21,
+# RTX 5080 16 GB (325 W), driver 580.65.06, CUDA 13.0.88, medians of 7, the same bits at every width).
+# blocks_q8 / decoded once, us:
+# - mlp gate|up (34816 x 5120), from 1024 rows: IQ3_XXS 1024 2497.7 / 2152.9, 8192 19686.5 / 14443.2; IQ3_S 1024
+#   2639.4 / 2197.5, 8192 20581.6 / 14690.1; IQ4_XS 1024 2580.5 / 2220.2, 8192 20106.4 / 14791.1; IQ2_S 1024 3867.9
+#   / 3354.8, 8192 30489.5 / 23542.8; IQ2_XXS 1024 2300.0 / 2165.6, 8192 18184.7 / 14699.7; IQ2_XS 1024 3854.1 /
+#   3349.1, 8192 30435.6 / 23521.5; IQ1_S 1024 2283.4 / 2155.7, 8192 18015.0 / 14660.2.
+# - mlp gate, up (17408 x 5120), from 1024 rows: IQ3_XXS 1024 1226.3 / 1048.1, 8192 9896.0 / 7256.9; IQ3_S 1024
+#   1285.9 / 1066.7, 8192 10319.4 / 7356.7; IQ4_XS 1024 1249.9 / 1073.3, 8192 10074.9 / 7404.2; IQ2_S 1024 1923.2 /
+#   1645.0, 8192 15246.2 / 11783.7; IQ2_XXS 1024 1103.6 / 1041.7, 8192 9102.2 / 7352.4; IQ2_XS 1024 1915.6 / 1639.2,
+#   8192 15219.8 / 11768.2; IQ1_S 1024 1093.7 / 1036.6, 8192 9017.9 / 7319.4; IQ1_M 1024 1891.0 / 1634.3, 8192
+#   15021.7 / 11740.2.
+# - attention q (12288 x 5120), from 513 rows: IQ3_XXS 1024 922.2 / 759.3, 8192 6996.9 / 5131.5; IQ3_S 1024 960.1 /
+#   772.2, 8192 7297.7 / 5209.2; IQ4_XS 1024 937.6 / 775.7, 8192 7124.4 / 5237.7.
+# - attention q (12288 x 5120), from 1024 rows: IQ2_XXS 1024 840.1 / 757.7, 8192 6435.2 / 5204.1.
+# - attention q|k|v (10240 x 5120), from 385 rows: IQ3_S 1024 782.4 / 623.9, 8192 6098.2 / 4344.0; IQ2_S 1024 1176.2
+#   / 994.2, 8192 9018.5 / 6941.5.
+# - attention q|k|v (10240 x 5120), from 513 rows: IQ3_XXS 1024 750.7 / 612.9, 8192 5874.1 / 4283.0; IQ4_XS 1024
+#   764.2 / 625.7, 8192 5960.7 / 4367.3.
+# - attention q|k|v (10240 x 5120), from 641 rows: IQ2_XXS 1024 676.4 / 605.7, 8192 5372.5 / 4332.3.
+# - attention gate (6144 x 5120), from 129 rows: IQ4_XS 1024 544.9 / 361.1, 8192 4179.4 / 2621.3.
+# - attention gate (6144 x 5120), from 257 rows: IQ3_XXS 1024 515.9 / 347.5, 8192 3937.8 / 2569.6; IQ3_S 1024 541.2
+#   / 356.8, 8192 4131.6 / 2593.9; IQ2_XXS 1024 471.7 / 350.1, 8192 3637.8 / 2602.7.
+# - attention gate (6144 x 5120), from 385 rows: IQ2_S 1024 706.0 / 562.0, 8192 5404.3 / 4165.2.
+# - attention gate (6144 x 5120), from 641 rows: IQ2_XS 1024 663.6 / 556.3, 8192 5097.9 / 4158.9.
+# - attention / gdn out (5120 x 6144), from 257 rows: IQ3_XXS 1024 492.0 / 333.8, 8192 3919.1 / 2534.4; IQ3_S 1024
+#   516.4 / 338.8, 8192 4160.0 / 2565.1; IQ4_XS 1024 521.1 / 344.1, 8192 4189.3 / 2584.5; IQ2_S 1024 688.4 / 555.6,
+#   8192 5439.2 / 4095.0; IQ2_XXS 1024 447.8 / 331.7, 8192 3623.0 / 2558.6.
+# - mlp down (5120 x 17408), from 513 rows: IQ3_XXS 1024 1468.3 / 1087.6, 8192 11634.1 / 7420.6; IQ3_S 1024 1547.0 /
+#   1104.6, 8192 12219.5 / 7505.9; IQ4_XS 1024 1551.7 / 1115.6, 8192 12275.1 / 7554.9; IQ1_S 1024 1399.6 / 1070.4,
+#   8192 11209.2 / 7455.5.
+# - mlp down (5120 x 17408), from 1025 rows: IQ2_S 1024 2007.9 / 1680.2, 8192 15907.6 / 12042.5; IQ2_XXS 1024 1339.1
+#   / 1091.9, 8192 10645.5 / 7487.9; IQ2_XS 1024 1878.1 / 1677.1, 8192 14918.6 / 12026.2; IQ1_M 1024 1886.7 /
+#   1669.5, 8192 14968.1 / 11993.4.
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ1_S"]
+n = 34816
+k = 5120
+min_rows = 1024
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ1_S", "IQ1_M"]
+n = 17408
+k = 5120
+min_rows = 1024
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS"]
+n = 12288
+k = 5120
+min_rows = 513
+
+[[blocks_decode_once]]
+types = ["IQ2_XXS"]
+n = 12288
+k = 5120
+min_rows = 1024
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S"]
+n = 10240
+k = 5120
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ4_XS"]
+n = 10240
+k = 5120
+min_rows = 513
+
+[[blocks_decode_once]]
+types = ["IQ2_XXS"]
+n = 10240
+k = 5120
+min_rows = 641
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 6144
+k = 5120
+min_rows = 129
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ2_XXS"]
+n = 6144
+k = 5120
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ2_S"]
+n = 6144
+k = 5120
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["IQ2_XS"]
+n = 6144
+k = 5120
+min_rows = 641
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S", "IQ2_XXS"]
+n = 5120
+k = 6144
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ1_S"]
+n = 5120
+k = 17408
+min_rows = 513
+
+[[blocks_decode_once]]
+types = ["IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ1_M"]
+n = 5120
+k = 17408
+min_rows = 1025
