@@ -12,7 +12,7 @@ namespace flyx::cuda::paged {
 //   resident:  on the device, where the plan keeps it (a fixed VA, a pool slot);
 //   host:      its host backing (a dual-copy weight, or one the plan streams or reads in place);
 //   high_zone: a single-copy weight (its host copy released on a decode publish) that a phase-0 plan left in the shared
-//              pool above its arena (PagedRuntime::is_high_zone_vram_valid).  The plan's steps pull it from there by
+//              pool outside its arena (PagedRuntime::is_high_zone_vram_valid).  The plan's steps pull it from there by
 //              device copies, or read it not at all: a decode-only part (DFlash2's selector codebooks, which no prefill
 //              step uses) waits there for the next decode, which finds it valid in its slot, and a later plan that
 //              leaves it nowhere saves it to the host first (PhaseSwitch's retirements);

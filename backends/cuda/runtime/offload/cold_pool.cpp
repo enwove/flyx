@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -48,19 +49,22 @@ std::string first_line(const std::string& path) {
 }
 #endif
 
-int physical_cores() {
+int count_physical_cores() {
 #if defined(_WIN32)
   DWORD_PTR process = 0, system = 0;
-  if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system)) process = ~DWORD_PTR(0);
+  if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || process == 0) process = ~DWORD_PTR(0);
   DWORD bytes = 0;
   GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
   std::vector<char> buf(bytes);
   auto* info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
   if (!bytes || !GetLogicalProcessorInformationEx(RelationProcessorCore, info, &bytes))
     return int(std::max(1u, std::thread::hardware_concurrency()));
+  constexpr size_t kMinCore =
+      offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor) + sizeof(PROCESSOR_RELATIONSHIP);
   int cores = 0;
-  for (DWORD at = 0; at < bytes;) {
-    auto* p = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + at);
+  for (size_t at = 0; at + kMinCore <= bytes;) {
+    const auto* p = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + at);
+    if (p->Size < kMinCore || at + p->Size > bytes) break;
     if (p->Relationship == RelationProcessorCore && p->Processor.GroupCount > 0 &&
         (p->Processor.GroupMask[0].Group != 0 || (p->Processor.GroupMask[0].Mask & process)))
       ++cores;
@@ -84,6 +88,13 @@ int physical_cores() {
 #else
   return int(std::max(1u, std::thread::hardware_concurrency()));
 #endif
+}
+
+// Counted once: on Linux the count reads two files for every processor, milliseconds on a server, and every publish of
+// a plan asks for the pools' threads, once for each layer the CPU computes.
+int physical_cores() {
+  static const int cores = count_physical_cores();
+  return cores;
 }
 }  // namespace
 
@@ -139,10 +150,12 @@ int process_cpus() {
 #if defined(_WIN32)
   const std::vector<char> buf = processor_info(RelationProcessorCore);
   const KAFFINITY process = process_mask();
+  constexpr size_t kMinCore =
+      offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor) + sizeof(PROCESSOR_RELATIONSHIP);
   int cpus = 0;
-  for (size_t at = 0; at + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= buf.size();) {
+  for (size_t at = 0; at + kMinCore <= buf.size();) {
     const auto* p = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + at);
-    if (p->Size == 0) break;
+    if (p->Size < kMinCore || at + p->Size > buf.size()) break;
     if (p->Relationship == RelationProcessorCore && p->Processor.GroupCount > 0)
       cpus += std::popcount(uint64_t(usable(p->Processor.GroupMask[0], process)));
     at += p->Size;
@@ -162,10 +175,12 @@ size_t last_level_cache_bytes() {
 #if defined(_WIN32)
   const std::vector<char> buf = processor_info(RelationCache);
   const KAFFINITY process = process_mask();
+  constexpr size_t kMinCache =
+      offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache) + sizeof(CACHE_RELATIONSHIP);
   size_t total = 0;
-  for (size_t at = 0; at + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= buf.size();) {
+  for (size_t at = 0; at + kMinCache <= buf.size();) {
     const auto* p = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + at);
-    if (p->Size == 0) break;
+    if (p->Size < kMinCache || at + p->Size > buf.size()) break;
     // One entry a cache; its processors in GroupMask (the first of GroupMasks where a cache spans groups).
     if (p->Relationship == RelationCache && p->Cache.Level == 3 &&
         (p->Cache.Type == CacheUnified || p->Cache.Type == CacheData) && usable(p->Cache.GroupMask, process) != 0)

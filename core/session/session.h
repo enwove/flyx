@@ -29,6 +29,8 @@
 
 namespace flyx {
 
+struct SnapshotRates;
+
 // How a fresh prefill of a prompt, under its request's boundaries, ends its passes (Session::round_tail).
 struct FreshPasses {
   int cut = 0;    // its last boundary, where its last passes start (0: none)
@@ -40,7 +42,12 @@ class Session {
  public:
   explicit Session(Engine* e) : e_(e) {}
   ~Session();
-  bool init(std::string* err) { return init(e_->full_session(), err); }
+  // The one session of a caller of its own, its decode rounds recorded (commit).
+  bool init(std::string* err) {
+    if (!init(e_->full_session(), err)) return false;
+    while (commit(0, 0)) {}
+    return true;
+  }
   // kBackendOom: the device refused a session its ledger had room for (FLYX_ERR_OOM); kHostOom: the backend refused
   // the session's page-locked host memory (FLYX_ERR_HOST_OOM), for a request the same (a session at rest released for
   // it, else 503), but no reason for fewer experts on the device.  kBudget: the reservation of the requested (OWNER)
@@ -195,6 +202,8 @@ class Session {
   // The rows of the first of passes, each of more than a round's rows and at most `chunk`, that prefill `rows` rows:
   // as many as it can take while the rest still go in such passes, 0 where no such passes can (numerics.md: K).
   static int first_long_pass(int64_t rows, int chunk);
+  // How many of the prompt's first tokens a request that gets this session is sure not to run again.
+  int resumes_at(const std::vector<int32_t>& prompt, const std::vector<interfaces::MediaSpan>& media) const;
   // Save a displaced conversation while preserving the incoming prompt's best stored checkpoint.
   void park_for(const std::vector<int32_t>& prompt, std::string* why,
                 const std::vector<interfaces::MediaSpan>* media = nullptr);
@@ -218,6 +227,17 @@ class Session {
   // those of its current tokens only.  Returns how many tokens the longest
   // holds (0: none); *why says what was kept or why not.
   int save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore = nullptr);
+  // The device time (ms) of giving this conversation's state up and taking it up again: its newest checkpoint's way
+  // to host memory and back where `kept` (a store takes it) and it is one save_to keeps, at the rates the planner
+  // prices a decode round with, and `row_ms` for each token past it, or for all of them, in the prompt pass that runs
+  // for the next message anyway.  nullopt where a rate is missing.
+  std::optional<double> round_trip_ms(bool kept, double row_ms) const;
+  // Whether save_to keeps checkpoint c: of the tokens the session holds now, and worth its snapshot at `rates`
+  // (snapshot_worth.h).
+  bool saves(int c, const SnapshotRates& rates) const;
+  // One step of getting, before its first request, what a prompt of `positions` tokens with `checkpoints` checkpoints
+  // and its reply's rounds need in the session (backend_abi.h: seq_commit).  True while there is more to get.
+  bool commit(int positions, int checkpoints);
   // A new conversation shares these instructions. Offer its canonical system checkpoint
   // to the other slot through the configured cache, leaving this conversation resident.
   void share_system_checkpoint(const SnapshotStore::Entry* restore);
@@ -245,6 +265,8 @@ class Session {
   bool take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool keep, Anchor anchor = Anchor::None,
                        bool share = false, const std::vector<interfaces::MediaSpan>* media = nullptr,
                        CkptKind kind = CkptKind::kOther);
+  // The position of the restore point conversations of the same instructions share (Anchor::System), -1 with none.
+  int system_checkpoint() const;
   // Valid local checkpoints currently held in this session's slots as (position, kind) pairs.
   std::vector<std::pair<int, CkptKind>> checkpoints() const;
   // If a local checkpoint already holds prompt[0, pos) (and a prompt-end pre-head vector when `require_head`),
@@ -328,6 +350,9 @@ class Session {
                           const std::vector<interfaces::MediaSpan>& prev_media,
                           const std::vector<int32_t>& prev_boundaries, int32_t prev_sys_end,
                           bool check_local_ckpts) const;
+  struct Ckpt;
+  void drop(Ckpt& ck);  // given up, here and in the backend
+  void drop_checkpoints();
   void cut_checkpoints(int pos);
   void clear_live_state();
   void clear_history();
@@ -341,6 +366,11 @@ class Session {
   // tokens: where that prompt's fresh prefill ends in a pass longer than a round's rows, the passes from `pos` must
   // be too, each of a chunk's rows or fewer (first_long_pass; Generation::prefill()).
   bool restart_serves(int pos, size_t n, const FreshPasses& fresh) const;
+  // Where a rewind goes inside the state's prompt for a prompt of n tokens that has its first `shared`: the latest
+  // position at or before that from which the rest runs in passes longer than a round's rows, as a fresh prefill's do
+  // (numerics.md: K), outside any image.
+  int rewind_target(int shared, size_t n, const FreshPasses& fresh,
+                    const std::vector<interfaces::MediaSpan>& media) const;
   // After a restore of checkpoint c: the state's canonical prefix and round tail are the checkpoint's.
   void restored(int c);
 

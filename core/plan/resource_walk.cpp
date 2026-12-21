@@ -1737,6 +1737,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   out.header.pageable_peak_bytes = walk_result.host_pageable_peak_bytes;
   out.header.stage_ring_bytes = walk_result.stage_ring_bytes;
   out.header.stream_arena_bytes = (arena && arena->valid) ? arena->arena_bytes : 0;
+  out.header.stream_arena_offset = (arena && arena->valid) ? arena->pool_offset : 0;
   out.header.stream_arena_align = (arena && arena->valid) ? arena->alignment_bytes : kStreamArenaAlignBytes;
   out.header.carried_prefill_bytes =
       (arena && arena->valid) ? arena->carried_prefill_bytes : walk_result.carried_prefill_bytes;
@@ -1801,7 +1802,8 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
       !decode_layout->slots.empty()) {
     std::vector<StepArenaWrite> writes;
     if (out.header.carried_prefill_bytes > 0) {
-      writes.push_back({0, 0, out.header.carried_prefill_bytes, -1});
+      writes.push_back({0, out.header.stream_arena_offset,
+                        out.header.stream_arena_offset + out.header.carried_prefill_bytes, -1});
     }
     // Every resident slot above names an object of out.objects.
     const std::vector<const PoolSlotLayout*> decode_slot = slots_by_object(*decode_layout, out.objects.size());
@@ -1941,7 +1943,8 @@ uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, bool is_de
   };
   const bool ws_active = (active_classes_mask & kWorkspaceClassBit) != 0u;
 
-  uint64_t active_arena_end = !is_decode ? plan.carried_prefill_bytes : 0;
+  uint64_t active_arena_end =
+      !is_decode && plan.carried_prefill_bytes ? plan.stream_arena_offset + plan.carried_prefill_bytes : 0;
   auto scan_piece = [&](const flyx_res_piece& p) {
     if (p.bytes > 0 && obj_active(p.object) && p.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
       active_arena_end = std::max(active_arena_end, p.arena_offset + p.bytes);
@@ -1957,7 +1960,7 @@ uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, bool is_de
     for (uint32_t k = 0; k < st.alloc_count; ++k) scan_piece(plan.pieces[st.alloc_offset + k]);
     for (uint32_t k = 0; k < st.release_count; ++k) scan_piece(plan.pieces[st.release_offset + k]);
   }
-  const uint64_t needed_arena_bytes = active_arena_end > 0 ? plan.stream_arena_bytes : 0;
+  const uint64_t needed_arena_bytes = active_arena_end > 0 ? plan.stream_arena_offset + plan.stream_arena_bytes : 0;
   const bool release_arena_for_decode = (is_decode && needed_arena_bytes == 0);
   const uint64_t arena_mapped_target =
       release_arena_for_decode

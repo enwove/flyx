@@ -40,8 +40,9 @@ void SpecController::reset(const std::vector<int>* widths, const std::vector<int
   shared_ = shared ? shared : own_.get();
   const int n = drafters->empty() ? 0 : *std::max_element(drafters->begin(), drafters->end()) + 1;
   accept_.assign(size_t(n), {});
-  for (auto& a : accept_)
-    for (int i = 0; i < kPositions; ++i) a[size_t(i)] = prior(i);
+  for (size_t d = 0; d < accept_.size(); ++d)
+    for (int i = 0; i < kPositions; ++i)
+      accept_[d][size_t(i)] = std::max(prior(i), shared_->acceptance(d, i, prior(i), kGuessRounds));
   hits_.assign(size_t(n), {});
   rounds_.assign(size_t(n), {});
   idle_.assign(size_t(n), 0);
@@ -310,6 +311,7 @@ void SpecController::observe(size_t round, int accepted, int trunk_accepted, int
       reach_n_[round][size_t(j)] = kBonusKeep * reach_n_[round][size_t(j)] + 1;
     }
   }
+  shared_->add_accepted(d, width, accepted);
   for (int i = 0; i < width && i < kPositions; ++i) {
     if (i > accepted) break;  // drafts after the first rejection say nothing
     const double hit = i < accepted ? 1.0 : 0.0;

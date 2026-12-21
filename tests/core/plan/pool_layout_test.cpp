@@ -718,11 +718,14 @@ void prefill_arena_reaches_the_head() {
     }
     const bool keeps = plan::prefill_arena_keeps_slots(dec, kept, arena, ceiling);
     check(keeps == expect, what + (expect ? ": the reached slots fit" : ": the reached slots do not fit"));
-    const PoolLayout got = plan::build_prefill_resident_slots(m, pre, arena, &dec, ceiling, ceiling);
+    // As PlanAllocator lays the pass out: the arena in a free range, or from offset 0.
+    const auto at = plan::prefill_arena_offset(dec, kept, arena, ceiling);
+    const PoolLayout got = plan::build_prefill_resident_slots(m, pre, at ? 0 : arena, &dec, ceiling, ceiling);
     bool stayed = got.valid && validate_pool_layout(m, got).empty();
     for (const auto& s : dec.slots)
-      if (kept[size_t(s.object_id)] && s.offset >= arena)
+      if (kept[size_t(s.object_id)] && (at || s.offset >= arena))
         stayed = stayed && got.find(s.object_id) && got.find(s.object_id)->offset == s.offset;
+    for (const auto& s : got.slots) stayed = stayed && (!at || s.offset >= *at + arena || s.offset + s.bytes <= *at);
     check(stayed == keeps, what + ": the prefill layout " + (keeps ? "leaves" : "does not leave") +
                                " every kept slot past the arena in place");
   };
@@ -731,14 +734,42 @@ void prefill_arena_reaches_the_head() {
   case_of(7 * u, {drafter, layer[7]}, "a wider arena giving up L7 (a sliver short)", false);
   case_of(7 * u, {drafter, layer[7], layer[6]}, "a wider arena giving up L7 and L6", true);
   case_of(4 * u, {layer[7]}, "the drafter kept beside the head, giving up L7", true);
-  case_of(4 * u, {layer[0]}, "giving up L0, past the arena's reach", false);
+  case_of(4 * u, {layer[0]}, "giving up L0, the arena in its place", true);
+  case_of(5 * u, {layer[0]}, "an arena wider than L0, given up past its reach", false);
   case_of(1 * u, {drafter, head}, "an arena reaching no kept slot", true);
   case_of(4 * u, {drafter}, "a pool with room for the head past its end", true, 52 * u);
-  case_of(4 * u, {drafter}, "a pool with room a sliver short of the head", false, 51 * u);
+  case_of(9 * u, {drafter}, "a pool with room a sliver short of the arena and the head", false, 51 * u);
   case_of(4 * u, {drafter}, "a pool whose ceiling cuts L0", false, 41 * u);
   // A small model's arena can reach past the whole decode pool: every kept slot moves past it, into the compact
   // layout's room, and giving layers up keeps nothing more in place.
   case_of(50 * u, {}, "an arena past the whole decode pool", true, 100 * u);
+}
+
+// Where the arena lies: a range no decode slot holds before the place of one the prefill gives up, the lowest of each.
+void prefill_arena_takes_a_free_range() {
+  constexpr uint64_t u = kMiB;
+  PoolLayout dec;  // ids 0 to 3, a hole of 2 units after 1 and one of 3 after 2
+  dec.slots = {{0, 0, 9 * u, false}, {1, 9 * u, 4 * u, false}, {2, 15 * u, 4 * u, false}, {3, 22 * u, 4 * u, false}};
+  dec.end_bytes = 26 * u;
+  const auto at = [&](uint64_t arena, std::vector<uint8_t> kept, uint64_t ceiling) {
+    const auto got = plan::prefill_arena_offset(dec, kept, arena, ceiling);
+    return got ? int64_t(*got / u) : int64_t(-1);
+  };
+  const std::vector<uint8_t> all{1, 1, 1, 1};
+  check(at(2 * u, all, 26 * u) == 13, "the lowest hole that takes the arena");
+  check(at(3 * u, all, 26 * u) == 19, "a hole wide enough past one that is not");
+  check(at(4 * u, all, 30 * u) == 26, "the room above the layout's end");
+  check(at(4 * u, all, 29 * u) == -1, "no range: a sliver short of the ceiling");
+  check(at(40 * u, all, 0) == 26, "no ceiling: any arena fits above the end");
+  check(at(3 * u, {1, 0, 1, 1}, 26 * u) == 19, "a free hole before the place of a slot given up below it");
+  check(at(4 * u, {1, 0, 1, 1}, 26 * u) == 9, "the place of a slot given up, with the hole after it");
+  check(at(9 * u, {0, 1, 1, 1}, 26 * u) == 0, "the bottom, where the pass gives it up");
+  check(at(2 * u, all, 25 * u) == -1, "a kept slot past the ceiling has to move");
+  check(at(2 * u, {1, 1, 1, 0}, 25 * u) == 13, "a slot given up past the ceiling does not");
+  check(at(u / 2, {1, 1, 1}, 26 * u) == 13, "a slot past the kept list is given up");
+  dec.slots[1].object_id = -1;  // of a weight the prefill does not know
+  check(at(4 * u, {1, 0, 0, 1}, 26 * u) == 13, "the place of a weight only the decode reads is not given up");
+  check(plan::prefill_arena_offset(PoolLayout{}, {}, 5 * u, 5 * u) == std::optional<uint64_t>(0), "an empty pool");
 }
 
 // A prefill's plan is weighed against its decode plan's layout, the head and then the layers from the highest down,
@@ -841,6 +872,7 @@ int main() {
   fragment_room();
   prefill_keeps_prefix_past_hard_ceiling();
   prefill_arena_reaches_the_head();
+  prefill_arena_takes_a_free_range();
   prefill_places_a_layer_the_decode_layout_lacks();
   prefill_moves_one_layer_where_an_update_left_the_bottom_short();
   heat_orders_experts();

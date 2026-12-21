@@ -285,6 +285,59 @@ void check_prewarmed_history(Scheduler& sched) {
         "TTFT includes time before submit, is absent on prewarm, and defaults to submit for a direct caller");
 }
 
+// The next conversation's session, made beside the reply before it: each new conversation takes the one made ahead,
+// a slot at a time until none is free, and says what it says on a server that has a single one.
+void check_made_ahead(const char* model, EngineOptions eo, SchedulerOptions so) {
+  eo.max_new_tokens = 64;  // request-sized slots
+  so.host_cache_bytes = 16 * SnapshotStore::kPieceBytes;
+  constexpr int kTalks = 5, kSlots = 3;
+  const char* const openings[kTalks] = {"One", "And", "The", "Odd", "Even"};  // no prefix to share a slot by
+  auto talk = [&](Scheduler& sched, int i) {
+    return raw(sched, "talk " + std::to_string(i), words(openings[i], 30 + i), 48);
+  };
+  auto slots = [](const Scheduler& sched) {
+    TelemetrySnapshot t;
+    flyx_device_stats d{};
+    bool device_ok = false;
+    sched.telemetry(&t, &d, &device_ok);
+    return t.sessions;
+  };
+  std::vector<std::string> alone;
+  std::string err;
+  {
+    so.max_sessions = 1;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    for (int i = 0; i < kTalks; ++i) {
+      auto r = send(sched, talk(sched, i));
+      r->wait();
+      check(r->done && slots(sched).size() == 1, "one slot: every conversation takes it, none is made beside it");
+      alone.push_back(r->text);
+    }
+  }
+  so.max_sessions = kSlots;
+  Scheduler sched(model, eo, so);
+  if (!sched.ok(&err)) return check(false, err);
+  for (int i = 0; i < kTalks; ++i) {
+    // The step after the last round, or the idle ones: seen from here once the slot is there.
+    const size_t want = size_t(std::min(i + 1, kSlots));
+    for (int t = 0; t < 400 && slots(sched).size() < want; ++t) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    int ahead = 0;  // the empty slot's session
+    const auto held = slots(sched);
+    for (const auto& s : held)
+      if (s.tokens == 0) ahead = s.id;
+    check(held.size() == want && (ahead != 0) == (i < kSlots),
+          "before conversation " + std::to_string(i + 1) + ": " + std::to_string(held.size()) + " slots, session " +
+              std::to_string(ahead) + " made ahead");
+    auto r = send(sched, talk(sched, i));
+    r->wait();
+    const int took = finished_as(sched, "talk " + std::to_string(i)).record.session;
+    check(r->done && (i >= kSlots || took == ahead) && r->text == alone[size_t(i)],
+          "conversation " + std::to_string(i + 1) + " takes session " + std::to_string(took) +
+              " and says what it says alone (" + r->reuse + ")");
+  }
+}
+
 // Requests that name their session (Request::session_key): two sessions with the same system prompt and the same
 // first question stay on slots of their own, where requests without a key share the slot by prefix as before; an
 // unrelated request of a session takes the place of another key's slot rather than its own; a request continuing the
@@ -1277,6 +1330,10 @@ int main(int argc, char** argv) {
     check_refused_sessions(argv[1], eo, so);
     return flyx::test::finish("scheduler refused sessions");
   }
+  if (mode == "made-ahead") {
+    check_made_ahead(argv[1], eo, so);
+    return flyx::test::finish("scheduler sessions made ahead");
+  }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {
     check_interrupted_prewarm(argv[1], eo, so, mode);
@@ -1808,6 +1865,34 @@ int main(int argc, char** argv) {
       check(unloaded && !r->done && !r->error.empty() && reloaded && stayed_loaded,
             "idle reload refreshes last_active_ even when the triggering request fails in start()");
       check(snapshot_unloaded && reload_state.loaded, "telemetry tracks unload and reload");
+    }
+
+    // Keep-alive unload with multi-session background prep clears next_due_ / next_fits_ and rounds_at_ cleanly,
+    // so idling after unload never dereferences a freed engine and the next request reloads and runs cleanly.
+    {
+      EngineOptions eo_unload = eo;
+      eo_unload.max_ctx = 256;
+      SchedulerOptions so_unload;
+      so_unload.max_sessions = 2;
+      so_unload.keep_alive_ms = 1200;
+      Scheduler sched_unload(argv[1], eo_unload, so_unload);
+      std::string err_unload;
+      if (!sched_unload.ok(&err_unload)) {
+        check(false, "multi-session unload scheduler load failed: " + err_unload);
+      } else {
+        auto first = send(sched_unload, raw(sched_unload, "before_unload", "hello world", 4));
+        first->wait();
+        const double deadline = os::now_ms() + 6000;
+        while (sched_unload.is_loaded() && os::now_ms() < deadline)
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const bool unloaded = !sched_unload.is_loaded();
+        // Let the scheduler loop iterate while unloaded with queue empty.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        auto after = send(sched_unload, raw(sched_unload, "after_unload", "hello again", 4));
+        after->wait();
+        check(first->done && unloaded && after->done && sched_unload.is_loaded() && !after->text.empty(),
+              "multi-session keep-alive unload clears background prep state and reloads cleanly (" + after->error + ")");
+      }
     }
   }
 

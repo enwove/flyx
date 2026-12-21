@@ -17,7 +17,7 @@ namespace flyx {
 // past its trunk, and by the trunk's accepted drafts k how far its trunk reached and what its branches added there,
 // the means every reply's estimate of the tree starts from (a session's first reply too); how many of its drafter's
 // rounds the sessions launched since the tree last drafted (its probe's clock: a reply of a few dozen rounds is too
-// short for one of its own); and the lookup rounds' acceptance.  Any thread.
+// short for one of its own); each drafter's acceptance by position; and the lookup rounds' acceptance.  Any thread.
 class SharedTokens {
  public:
   static constexpr double kKeep = 0.998;
@@ -32,6 +32,8 @@ class SharedTokens {
     at_sum_.assign(rounds, {});
     at_n_.assign(rounds, {});
     idle_.assign(rounds, 0);
+    tested_.clear();
+    accepted_.clear();
     look_ = miss_ = -1;
   }
   // A session launched a round of tree round `round`'s drafter: the tree itself (`drafted`), or another of its rounds.
@@ -83,6 +85,24 @@ class SharedTokens {
       bonus[k] = (weight * bonus_guess + bs) / (weight + bn);
     }
   }
+  // A round of drafter `drafter` put its first `width` drafts to the test and accepted `accepted` of them: the drafts
+  // after the first rejection say nothing.
+  void add_accepted(size_t drafter, int width, int accepted) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (drafter >= tested_.size()) tested_.resize(drafter + 1), accepted_.resize(drafter + 1);
+    for (int i = 0; i < std::min({width, accepted + 1, kDepths}); ++i) {
+      tested_[drafter][size_t(i)] = kKeep * tested_[drafter][size_t(i)] + 1;
+      accepted_[drafter][size_t(i)] = kKeep * accepted_[drafter][size_t(i)] + (i < accepted ? 1.0 : 0.0);
+    }
+  }
+  // The share of the drafter's drafts at position i accepted where those before it were, `guess` counting as `weight`
+  // rounds.
+  double acceptance(size_t drafter, int i, double guess, double weight) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool known = drafter < tested_.size() && i < kDepths;
+    return (weight * guess + (known ? accepted_[drafter][size_t(i)] : 0.0)) /
+           (weight + (known ? tested_[drafter][size_t(i)] : 0.0));
+  }
   // Prompt lookup's drafts put to the test and those missed over the engine's sessions' lookup rounds
   // (RoundChooser: where a reply's start): false before any.
   bool lookup_seen(double* look, double* miss) const {
@@ -106,6 +126,7 @@ class SharedTokens {
   std::vector<double> sum_, n_;
   std::vector<std::array<double, kDepths>> reach_sum_, reach_n_, at_sum_, at_n_;  // per round, by trunk depth
   std::vector<int> idle_;                                                          // per round: tree_idle()
+  std::vector<std::array<double, kDepths>> tested_, accepted_;                     // per drafter, by position
   double look_ = -1, miss_ = -1;
 };
 
@@ -128,7 +149,8 @@ class RoundCostModel {
 // and learned from the rounds read; else measured at load, plus its cost per
 // token of context past where it was measured):
 //   * plain decoding or a drafted round, by each drafter's per-position
-//     acceptance as a moving average (with one drafter, the whole choice);
+//     acceptance as a moving average (with one drafter, the whole choice), which starts from what the engine's
+//     sessions' rounds accepted there (SharedTokens), and no lower than a guess that has a new session draft first;
 //   * drafted, the drafter: the one whose best round its drafter estimate
 //     rates highest, at its best width by the moving average.  Per position,
 //     the drafter estimate's mean m = (kPrior * prior_i + hits_i) / n,

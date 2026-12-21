@@ -30,6 +30,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -199,11 +200,24 @@ class Scheduler {
   enum class Start { kRunning, kWaits, kPressure, kOver };
   void loop();
   void reserve_session();  // load(): the first request's session, or its GPU memory, taken with the model
+  plan::SessionPlan unbounded_session() const;  // for a request with no max_tokens
+  // One step of getting what the next new conversation takes, so that its first token waits for none of it: while a
+  // reply runs a step goes beside its rounds.  False: there is no step left.
+  bool prepare_next();
+  void prepare_beside_rounds();
+  std::vector<Engine::KvForecast> running_forecasts() const;  // the running requests' (Engine::fits_shared_kv)
   // Starts the queued requests that can start (mu_ held; released while one is made ready).
   void admit(std::unique_lock<std::mutex>& lock);
   // Gives a job its session and makes it ready.  kWaits: that session is
   // running another request; kOver: the job ended here (its error is sent).
   Start start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out);
+  // Parks conversations at rest where an admitted request gains more than their states' way out and back costs: its
+  // rounds from the weights that take their room on the device, its prompt from the rows it shares with the one whose
+  // session it takes over.  `end`, `history`, `active`, `plan` and *growth: the request's admission
+  // (Engine::fits_shared_kv); *growth becomes the one it has then.
+  void make_way(const GenerateRequest& gen, int end, const Session* history,
+                const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
+                Engine::KvForecast* growth, PrefixCache::Choice* choice);
   // One unit of work for every running request the device is ready for.
   void advance_all();
   bool launch_rounds();  // several running: their next rounds in rounds of several sessions
@@ -237,6 +251,11 @@ class Scheduler {
   std::shared_ptr<Telemetry> telemetry_;
   double load_s_ = 0;   // the last load took
   std::string unreserved_;  // ModelInfo::unreserved: the last load's
+  // prepare_next: a conversation took the session made for it since the last one was got ready; whether the next one
+  // has a session of its own, its memory forecast to leave every layer's weights on the device (none: not known yet).
+  bool next_due_ = false;
+  std::optional<bool> next_fits_;
+  double rounds_at_ = 0;  // when the running requests' last rounds were launched
   std::atomic<int> ctx_{0};  // the loaded engine's context (eo_'s, or the longest that fit)
   // Before prefix_cache_: the snapshots outlive the prefix cache and the engine (a reload of the same model reads
   // them).

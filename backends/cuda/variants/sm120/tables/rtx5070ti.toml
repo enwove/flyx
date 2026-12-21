@@ -490,7 +490,8 @@ n = 18432
 k = 2560
 rules = [
   { rows = [1, 11], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 },  # r1 732 r4 724 r8 718 r9 713 r11 685 (vs 656/651 at r9..11)
-  { rows = [12, 16], span = 128, chunks = 4, nt = 4, warps = 4, unroll = 2 },  # r12 664 r16 650
+  { rows = [12, 14], span = 128, chunks = 4, nt = 4, warps = 4, unroll = 2 },  # r12 721 r14 719
+  { rows = [15, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 128, cw = 8, stages = 3, split = 1 },  # r15 756 r16 756 (vs 722/713; hold r15 741 r16 742 vs 705/704)
 ]
 
 [[gemm]]  # mlp down
@@ -498,7 +499,8 @@ format = "nvfp4"
 n = 2560
 k = 9216
 rules = [
-  { rows = [1, 16], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r1 653 r4 624 r8 618 r12 542 r16 476 (vs 552/571/537 at r1..8)
+  { rows = [1, 14], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r1 653 r4 624 r8 618 r12 542 (vs 552/571/537 at r1..8)
+  { rows = [15, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, bn = 64, cw = 4, stages = 4, split = 1 },  # r15 554 r16 547 (vs 522/511; hold r15 548 r16 546 vs 523/507)
 ]
 
 [[gemm]]  # attention / gdn out
@@ -612,16 +614,19 @@ rules = [
   { rows = [2, 8], nt = 1, warps = 16, unroll = 16 },  # r4 112 r8 116
   { rows = [9, 16], nt = 1, warps = 16, unroll = 8 },  # r16 109
 ]
-# The wide-tile TMA NVFP4 decode GEMM (gemm_fp4_tma, whole tiles: split = 0) and the weights-as-A kernel (wa = 1,
-# rows 1..8), 2026-12-21, RTX 5070 Ti 16 GB (70 SMs), driver 610.88, CUDA 13.0.88, flyx b625d3049:
-# `cuda_bench fp4cfgs N K rows=1..16`, two runs each on every NVFP4 shape in this table (same K partition per shape,
-# 0-ULP bit-identical; sustained `hold=1.5` confirmation on key Muse shapes).  A band changed where it beat the pick
-# before by at least 5% on average over the band and 3% in each run (GB/s, mean of two runs, before in brackets).
-# Whole tiles only (split = 0): state.cpp currently carves fp4_parts only for pure dense NVFP4 targets (m->need.fp4),
-# not hybrid/MoE targets with NVFP4 drafters, where split = 1 falls back to whole tiles.  Whole-tile TMA wins across
-# r1..16 on Muse DFlash2 fc (6656 x 33280) and 27B gate|up (34816 x 5120), and at r11..16 on Muse DFlash2 q|k|v
-# (6144 x 6656); WA (wa = 1) wins at 1..8 rows on 27B q|k|v, Qwen4 DFlash2 fc/out/qkv/conv, and Muse DFlash2 q|k|v,
-# context k|v, and attn out.  Multi-tile TMA (#550) never cleared the bar over (128, 8, 3), so no rule names it.
+# The wide-tile TMA NVFP4 decode GEMM (gemm_fp4_tma, whole tiles split = 0 and deterministic split-K split = 1) and the
+# weights-as-A kernel (wa = 1, rows 1..8), 2026-12-21, RTX 5070 Ti 16 GB (70 SMs), driver 610.88, CUDA 13.0.88, flyx
+# b625d3049 / bc4e7e26d: `cuda_bench fp4cfgs N K rows=1..16`, two runs each on every NVFP4 shape in this table (same K
+# partition per shape, 0-ULP bit-identical; sustained `hold=1.5` confirmation on key shapes).  A band changed where it
+# beat the pick before by at least 5% on average over the band (or cleanly across all rows on hold=1.5) and >= 3% in
+# each run (GB/s, mean of two runs, before in brackets).  Split-K TMA (split = 1, backed by Scratch::fp4_parts for any
+# model with target or drafter NVFP4 linears; max 1,835,008 floats = 7.0 MiB from 14336 x 5120) wins at 9..16 rows on
+# Muse DFlash2 ctx k|v (10240 x 6656, up to +41.6% sustained), 10..16 on Muse DFlash2 q|k|v (6144 x 6656) and 27B q|k|v
+# (14336 x 5120), 11..16 on 27B down (5120 x 17408, up to +20.7% sustained), 8 and 12..16 on Qwen4 DFlash2 fc
+# (2048 x 10240, up to +33.5% sustained), and 15..16 on 4B gate|up (18432 x 2560) and down (2560 x 9216).  Whole-tile
+# TMA wins across r1..16 on Muse DFlash2 fc (6656 x 33280) and 27B gate|up (34816 x 5120); WA (wa = 1) wins at 1..8
+# rows on 27B q|k|v, Qwen4 DFlash2 out/qkv/conv, and Muse DFlash2 q|k|v, context k|v, and attn out.  Multi-tile TMA
+# (#550) never cleared the bar over (128, 8, 3), so no rule names it.
 [[gemm]]  # 27B attention q|k|v
 format = "nvfp4"
 n = 14336
@@ -630,7 +635,7 @@ rules = [
   { rows = [1, 4], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 742 r4 736
   { rows = [5, 8], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4, wa = 1 },  # r5 739 r6 753 r8 740 (vs 712/714/672)
   { rows = [9, 9], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r9 691 (vs 638)
-  { rows = [10, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4, bn = 128, cw = 8, stages = 3, split = 0 },  # r10 646 r12 641 r16 647
+  { rows = [10, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4, bn = 128, cw = 8, stages = 3, split = 1 },  # r10 765 r12 768 r16 760 (vs 714/708/716; hold r10 760 r12 754 r16 760 vs 701/703/707)
 ]
 
 [[gemm]]  # 27B gdn in (qkv|z|b|a)
@@ -656,8 +661,8 @@ n = 5120
 k = 17408
 rules = [
   { rows = [1, 4], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2 },  # r1 697 r4 696
-  { rows = [5, 12], span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 },  # r8 662
-  { rows = [13, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 8, stages = 3, split = 0 },  # r16 594 (vs 533)
+  { rows = [5, 10], span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 },  # r8 662
+  { rows = [11, 16], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2, bn = 128, cw = 8, stages = 3, split = 1 },  # r11 748 r12 742 r14 742 r16 738 (vs 690/654/606/616; hold r11 742 r13 738 r16 735 vs 678/612/609)
 ]
 
 [[gemm]]  # 27B attention / gdn out
@@ -685,8 +690,9 @@ n = 2048
 k = 10240
 rules = [
   { rows = [1, 7], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 716 r4 700 r6 680 (vs 578/553 at r3..7)
-  { rows = [8, 8], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4, wa = 1 },  # r8 610 (vs 522)
-  { rows = [9, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r9 648 r12 550 r16 438
+  { rows = [8, 8], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4, bn = 128, cw = 8, stages = 3, split = 1 },  # r8 693 (vs 658; hold r8 683 vs 646)
+  { rows = [9, 11], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r9 714 r11 622
+  { rows = [12, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4, bn = 128, cw = 8, stages = 3, split = 1 },  # r12 648 r13 632 r15 638 r16 638 (vs 625/575/512/490; hold r12 638 r13 636 r16 641 vs 613/578/480)
 ]
 
 [[gemm]]  # Qwen4-35B DFlash2 attn out
@@ -735,8 +741,8 @@ n = 6144
 k = 6656
 rules = [
   { rows = [1, 8], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4, wa = 1 },  # r1 714 r4 722 r8 710 (vs 638/662/653; hold r4 703 r8 699 vs 667/633)
-  { rows = [9, 10], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r9 653 r10 616
-  { rows = [11, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4, bn = 128, cw = 8, stages = 3, split = 0 },  # r11 628 r12 631 r16 622 (vs 583/564/479; hold r12 619 r16 616 vs 562/487)
+  { rows = [9, 9], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r9 720
+  { rows = [10, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4, bn = 128, cw = 8, stages = 3, split = 1 },  # r10 716 r12 716 r15 717 r16 712 (vs 680/683/680/690; hold r10 711 r12 712 r16 709 vs 663/683/680)
 ]
 
 [[gemm]]  # Muse DFlash2 ffn gate|up (x5), and the Muse target's mlp gate|up
@@ -756,7 +762,7 @@ k = 6656
 rules = [
   { rows = [1, 6], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 696 r4 705 r5 706 r6 708 (vs 654/650 at r5..6)
   { rows = [7, 8], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4, wa = 1 },  # r7 693 r8 710 (vs 656/617; hold r8 710 vs 615)
-  { rows = [9, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r9 664 r12 568 r16 489
+  { rows = [9, 16], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4, bn = 128, cw = 8, stages = 3, split = 1 },  # r9 764 r10 740 r12 748 r16 746 (vs 728/662/596/531; hold r9 755 r10 754 r12 751 r16 752 vs 728/698/638/531)
 ]
 
 [[gemm]]  # Muse DFlash2 selector hidden

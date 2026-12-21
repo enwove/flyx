@@ -39,7 +39,7 @@ bool check_inputs(const PrefillPassInputs& in, std::string* err) {
 bool keepable(const PrefillPassInputs& in, int ci, int64_t end) {
   const int64_t c = in.cuts[size_t(ci)];
   const bool alone = ci + 1 >= in.cut_count || in.cuts[size_t(ci + 1)] >= end;
-  return in.align > 1 && (c == end / in.align * in.align || (in.prefill_snapshot && alone));
+  return (c < end && c == end / in.align * in.align) || (in.prefill_snapshot && (alone || in.keeps_any));
 }
 
 }  // namespace
@@ -51,32 +51,46 @@ bool PrefillPassInputs::add_cut(int64_t at) {
   return true;
 }
 
+PrefillSplitStatus end_prefill_pass(const PrefillPassInputs& in, int64_t pos, int width, int64_t* end,
+                                    PrefillCuts* crossed) {
+  int64_t to = *end;
+  // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do these passes, every one.
+  const bool long_passes = in.fresh_last >= 0 && in.end - in.fresh_last > FLYX_MAX_ROWS && pos >= in.fresh_cut;
+  if (long_passes)
+    if (const int rows = Session::first_long_pass(in.end - pos, width)) to = pos + rows;
+  int first = 0;
+  while (first < in.cut_count && in.cuts[size_t(first)] <= pos) ++first;
+  // A cut the pass would cross ends it there, unless the backend keeps the state at the cut.
+  for (int i = first; i < in.cut_count && in.cuts[size_t(i)] < to; ++i) {
+    const int64_t c = in.cuts[size_t(i)];
+    if (keepable(in, i, to)) {
+      if (!in.limits) return PrefillSplitStatus::needs_limits;
+      if (to - c <= in.limits->max_snap_lag) continue;
+    }
+    if (long_passes && (c - pos <= FLYX_MAX_ROWS || Session::first_long_pass(in.end - c, width) == 0)) continue;
+    to = c;
+    break;
+  }
+  PrefillCuts kept;
+  for (int i = first; i < in.cut_count && in.cuts[size_t(i)] < to; ++i) {
+    if (!keepable(in, i, to)) continue;
+    if (!in.limits) return PrefillSplitStatus::needs_limits;
+    if (to - in.cuts[size_t(i)] <= in.limits->max_snap_lag) kept.at[size_t(kept.count++)] = in.cuts[size_t(i)];
+  }
+  *end = to;
+  *crossed = kept;
+  return PrefillSplitStatus::ok;
+}
+
 PrefillSplitStatus PrefillPassSplit::step(const PrefillPassCursor& at, PrefillPass* out,
                                           PrefillPassCursor* after) const {
   const PrefillPassInputs& in = in_;
   const int64_t cur = at.pos;
-  int ci = at.cut;
-  while (ci < in.cut_count && in.cuts[size_t(ci)] <= cur) ++ci;
   int64_t end = std::min(in.end, cur + width_);
-  if (ci < in.cut_count && in.cuts[size_t(ci)] < end) {
-    // A cut the pass would cross ends it there, unless the backend keeps the state at the cut.
-    const int64_t c = in.cuts[size_t(ci)];
-    if (!keepable(in, ci, end)) {
-      end = c;
-    } else {
-      if (!in.limits) return PrefillSplitStatus::needs_limits;
-      if (end - c > in.limits->max_snap_lag) end = c;
-    }
-  }
-  if (in.fresh_last >= 0 && in.end - in.fresh_last > FLYX_MAX_ROWS && cur >= in.fresh_cut) {
-    if (const int rows = Session::first_long_pass(in.end - cur, width_)) end = std::min(end, cur + rows);
-  }
+  PrefillCuts crossed;
+  if (const PrefillSplitStatus st = end_prefill_pass(in, cur, width_, &end, &crossed); st != PrefillSplitStatus::ok)
+    return st;
   if (end <= cur) return PrefillSplitStatus::invalid;
-  int64_t crossed = -1;
-  if (ci < in.cut_count && in.cuts[size_t(ci)] < end && keepable(in, ci, end)) {
-    if (!in.limits) return PrefillSplitStatus::needs_limits;
-    if (end - in.cuts[size_t(ci)] <= in.limits->max_snap_lag) crossed = in.cuts[size_t(ci)];
-  }
 
   PrefillPass p;
   p.index = at.index;
@@ -94,7 +108,7 @@ PrefillSplitStatus PrefillPassSplit::step(const PrefillPassCursor& at, PrefillPa
   p.last = end == in.end;
   p.narrowed = p.rows < planned_pass_;
   *out = p;
-  *after = {end, ci, at.index + 1};
+  *after = {end, at.index + 1};
   return PrefillSplitStatus::ok;
 }
 
@@ -139,7 +153,7 @@ PrefillSplitStatus PrefillPassSplit::make(PrefillPassInputs in, const HandPlanSh
   s.width_ = width;
   // The whole cover, once: a step needing seq_limits reads them and is taken again (steps that did not need them are
   // the same with them).
-  PrefillPassCursor at = {in.begin, 0, 0};
+  PrefillPassCursor at = {in.begin, 0};
   s.in_ = in;
   PrefillPass p;
   while (at.pos < in.end) {

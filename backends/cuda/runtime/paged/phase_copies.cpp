@@ -112,7 +112,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   lane.reset_telemetry();  // the lane is idle here (cancel_tail_decode_preload waited for it, or none ran)
 
   // Shared phase pool mode:
-  //   1) High-zone decode weights (disjoint from [0, prefill_arena_end) and other active phase-0 pool residents)
+  //   1) High-zone decode weights (disjoint from the prefill arena and other active phase-0 pool residents)
   //      start copying at step 0 with zero compute dependency (already empty when pre-populated at load).
   //   2) Low-zone pinned decode weights whose pool slot [offset, offset+bytes) is released after step `last_s`
   //      (and never touched again by any step > last_s) wait on step `last_s`'s compute-stream event and stream back
@@ -250,9 +250,12 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
       auto hit = host_by_tid.find(slot.tid);
       if (hit == host_by_tid.end() || !hit->second.ptr) continue;
-      // [0, carried_prefill_bytes) holds live carried prefill buffers (tokens, x, taps, choice) for the entire pass
-      // and is still read by prefill_done() right after ~PagedPassScope(), so tail_preload must never overwrite it.
-      if (slot.offset < active_lists.carried_prefill_bytes) continue;
+      // The arena's first carried_prefill_bytes hold live carried prefill buffers (tokens, x, taps, choice) for the
+      // entire pass and are still read by prefill_done() right after ~PagedPassScope(), so tail_preload must never
+      // overwrite them.
+      if (slot.offset < active_lists.arena_begin + active_lists.carried_prefill_bytes &&
+          active_lists.arena_begin < slot.offset + slot.bytes)
+        continue;
       candidates.push_back({&slot, &hit->second});
       candidate_spans.push_back({slot.tid, slot.offset, slot.bytes});
     }
@@ -306,9 +309,8 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     st.tail_cursor = 0;
     st.tail_total_decode_only_bytes = sched_bytes;
     st.tail_scheduled_bytes = sched_bytes;
-    st.tail_headroom_bytes = rt.objects().stream_arena_mapped_bytes() > rt.shared_pool_prefill_arena_end_bytes()
-                                 ? (rt.objects().stream_arena_mapped_bytes() - rt.shared_pool_prefill_arena_end_bytes())
-                                 : 0;
+    const size_t mapped = rt.objects().stream_arena_mapped_bytes(), arena = rt.shared_pool_prefill_arena_bytes();
+    st.tail_headroom_bytes = mapped > arena ? mapped - arena : 0;
     st.tail_preloaded_bytes = 0;
     st.tail_engine = &rt.transfers();
     lane.arm();

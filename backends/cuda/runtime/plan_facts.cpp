@@ -102,7 +102,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       out->cpu_gpu_order = any_dense_q4k_exact;
       Q4KPanelRates qr{};
       uint64_t machine = 0;
-      const int eff_threads = effective_hybrid_threads(m->opt);
+      const int eff_threads = dense_cpu_mlp_threads(m->opt);
       {
         std::lock_guard<std::mutex> lock(m->plan_rates_mu);
         if (!m->plan_q4k_rates_ready) {
