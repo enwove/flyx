@@ -55,8 +55,15 @@ inline void shared_preamble(Engine& e, const std::vector<int32_t>& seed, int rin
   constexpr int kShared = 40, kPrompt = 70, kReply = 16;
   const bool deep = by_position(e) && !e.options().speculative;
   // Where a fresh prefill ends in a pass longer than a round's rows (a backend that keeps states inside its passes), so
-  // does the rest after a rollback; a pass of a round's rows computes as a round wherever it starts.
-  const int tail = e.prefill_chunk() > FLYX_MAX_ROWS && e.api()->prefill_snapshot ? FLYX_MAX_ROWS + 1 : 5;
+  // does the rest after a rollback; where its last pass is a round's rows (chunk > FLYX_MAX_ROWS without
+  // prefill_snapshot), a rollback stops at that pass's start rather than reuse Class K rows inside it.
+  const int chunk = e.prefill_chunk();
+  const int fresh_last = (kPrompt - 1) / chunk * chunk;
+  const int tail = chunk <= FLYX_MAX_ROWS
+                       ? 5
+                       : (e.api()->prefill_snapshot || kPrompt - fresh_last > FLYX_MAX_ROWS
+                              ? FLYX_MAX_ROWS + 1
+                              : std::max(5, kPrompt - fresh_last));
   const int vocab = e.model().desc().vocab;
   auto prompt = [&](int own) {
     std::vector<int32_t> p;

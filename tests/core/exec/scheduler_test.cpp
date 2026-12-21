@@ -1866,6 +1866,34 @@ int main(int argc, char** argv) {
             "idle reload refreshes last_active_ even when the triggering request fails in start()");
       check(snapshot_unloaded && reload_state.loaded, "telemetry tracks unload and reload");
     }
+
+    // Keep-alive unload with multi-session background prep clears next_due_ / next_fits_ and rounds_at_ cleanly,
+    // so idling after unload never dereferences a freed engine and the next request reloads and runs cleanly.
+    {
+      EngineOptions eo_unload = eo;
+      eo_unload.max_ctx = 256;
+      SchedulerOptions so_unload;
+      so_unload.max_sessions = 2;
+      so_unload.keep_alive_ms = 1200;
+      Scheduler sched_unload(argv[1], eo_unload, so_unload);
+      std::string err_unload;
+      if (!sched_unload.ok(&err_unload)) {
+        check(false, "multi-session unload scheduler load failed: " + err_unload);
+      } else {
+        auto first = send(sched_unload, raw(sched_unload, "before_unload", "hello world", 4));
+        first->wait();
+        const double deadline = os::now_ms() + 6000;
+        while (sched_unload.is_loaded() && os::now_ms() < deadline)
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const bool unloaded = !sched_unload.is_loaded();
+        // Let the scheduler loop iterate while unloaded with queue empty.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        auto after = send(sched_unload, raw(sched_unload, "after_unload", "hello again", 4));
+        after->wait();
+        check(first->done && unloaded && after->done && sched_unload.is_loaded() && !after->text.empty(),
+              "multi-session keep-alive unload clears background prep state and reloads cleanly (" + after->error + ")");
+      }
+    }
   }
 
   // A server's telemetry outlives the models it serves one after another: a scheduler that follows another on it

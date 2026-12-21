@@ -639,6 +639,9 @@ int Session::rewind_target(int shared, size_t n, const FreshPasses& fresh,
                            const std::vector<interfaces::MediaSpan>& media) const {
   if (fresh.last < 0) return shared;
   int to = shared;
+  // If a fresh prefill computes [fresh.last, n) in round class (<= FLYX_MAX_ROWS), do not reuse Class K rows inside it.
+  if (int64_t(n) - fresh.last <= FLYX_MAX_ROWS && canon_ > fresh.last && to > fresh.last)
+    to = fresh.last;
   while (to > 0 && (!restart_serves(to, n, fresh) || vision::inside_media_span(media, to))) --to;
   return to;
 }

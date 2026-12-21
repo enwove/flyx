@@ -875,7 +875,7 @@ bool Generation::checkpoint_prompt_end() {
   // them took one at its start.
   const int preamble = req_.system_end - FLYX_MAX_ROWS, reused = result_.usage.reused_tokens;
   if (preamble > reused && s_->system_checkpoint() <= reused && e_->prefill_align() == 1 && api_->prefill_snapshot &&
-      api_->prefill_snapshot(s_->seq(), preamble) == 0)
+      !vision::inside_media_span(req_.media_spans, preamble) && api_->prefill_snapshot(s_->seq(), preamble) == 0)
     s_->take_checkpoint(req_.prompt, n_, false, Session::Anchor::System, false, media, CkptKind::kSystem);
   // The last pass computed as a round: its start is the prompt's restore point (prefill()).  The checkpoint at the
   // end, its pre-head vector for the same prompt again (Session::round_tail), only where the backend replays a head;

@@ -1453,7 +1453,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           if (!dense_cpu_allowed(d, dp_sp, req.work.allow_host_compute, req.work.force_host_compute)) return 1.0;
           const DensePathPrice p = price_dense_paths(d, dec_rows, dp_sp, dense_rates);
           const double read_ms = double(d.visits) * double(d.bytes) * read_save;
-          return std::clamp((p.cpu_ms - p.gpu_ms) / read_ms, 0.0, 1.0);
+          return read_ms > 0.0 ? std::clamp((p.cpu_ms - p.gpu_ms) / read_ms, 0.0, 1.0) : 1.0;
         };
 
         struct PromotedItem {

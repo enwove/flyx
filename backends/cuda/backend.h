@@ -1674,10 +1674,10 @@ struct flyx_seq {
   // The first position a rewind can return to: from there on, every ring still holds the window the row at that
   // position reads ([pos - window + 1, pos)).  A rewind to before it is outside the rollback window.
   int rewind_floor() const;
-  // Whether the state after any token is its K/V alone, a cell a position: no gated delta net, ShortConv window or QSA
-  // index, whose state at a position a later row replaces.  A prefill pass then keeps a checkpoint at any position
-  // inside it (snap_lag), and a rewind returns to any position the caches still hold (holds_position).
-  bool positional() const { return gdn.empty() && sconv.empty() && index_bufs.empty() && qsa_layers.empty(); }
+  // Whether the state after any token is its K/V alone, a cell a position: no gated delta net, ShortConv window, QSA
+  // index, or hidden ring, whose state at a position a later row replaces.  A prefill pass then keeps a checkpoint at
+  // any position inside it (snap_lag), and a rewind returns to any position the caches still hold (holds_position).
+  bool positional() const { return gdn.empty() && sconv.empty() && index_bufs.empty() && qsa_layers.empty() && !ring; }
   // The most rows a prefill pass may run past a position whose state it keeps (seq_limits' max_snap_lag); 0: none kept.
   int snap_lag() const { return m->prefill_align > 1 || positional() ? ring_snap_cap : 0; }
   // Whether the state after `pos` tokens, `pos` before the sequence's own position, is still all there.  Not with a

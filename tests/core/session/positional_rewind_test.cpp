@@ -351,9 +351,36 @@ int main(int argc, char** argv) {
           "its state is kept, with a fresh session's tokens");
   }
 
+  // A short prompt (<= FLYX_MAX_ROWS) after a long Class K prompt (> FLYX_MAX_ROWS) computes [fresh.last, n) in round
+  // class and must not reuse Class K rows inside it.
+  {
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    run(t, a, 8, {57}, 57);
+    const std::vector<int32_t> short_p(a.begin(), a.begin() + 12);
+    r = run(t, short_p, 8, {});
+    check(r.result.usage.reused_tokens == 0 && r.passes == Passes{{0, 12}},
+          "a 12-token prompt after a 60-token Class K prompt reuses no Class K rows: " + said(r));
+    check(r.tokens == fresh(short_p, {}).tokens, "with a fresh session's tokens");
+  }
+
   g.lag = 0;
   r = fresh(a, {57});
   check(r.passes == Passes{{0, 57}, {57, 3}}, "a session that keeps none inside a pass ends it there: " + said(r));
+  // With lag == 0 and chunk == 64, a 68-token prompt has fresh.last == 64 and computes [64, 68) in round class:
+  // after a 100-token Class K prompt sharing its first 67 tokens, rewind stops at 64 rather than reusing Class K rows
+  // in [64, 67).
+  {
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    const std::vector<int32_t> long_p = prompt_of(100, 67, 9, vocab);
+    const std::vector<int32_t> tail_p = prompt_of(68, 67, 10, vocab);
+    run(t, long_p, 8, {});
+    r = run(t, tail_p, 8, {});
+    check(r.result.usage.reused_tokens == 64 && r.passes == Passes{{64, 4}},
+          "a 68-token prompt after a 100-token Class K prompt rewinds to fresh.last (64): " + said(r));
+    check(r.tokens == fresh(tail_p, {}).tokens, "with a fresh session's tokens");
+  }
   flyx_test_delegate(nullptr);
   return flyx::test::finish("positional_rewind_test");
 }

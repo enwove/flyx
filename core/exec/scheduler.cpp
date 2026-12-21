@@ -349,7 +349,7 @@ std::vector<Engine::KvForecast> Scheduler::running_forecasts() const {
 bool Scheduler::prepare_next() {
   constexpr int kPromptPositions = 256;  // a question behind a chat template's opening
   constexpr int kPromptCheckpoints = 3;  // what the template opens with, the last message's end and the prompt's
-  if (!next_due_) return false;
+  if (!next_due_ || !engine_ || !prefix_cache_) return false;
   Session* const reserved = prefix_cache_->reserved();
   if (!next_fits_) {
     const bool made = reserved != nullptr;
@@ -419,6 +419,8 @@ void Scheduler::unload() {
     store_.own_memory();  // in memory of its own: the backend's goes with the engine
     engine_.reset();
   }
+  next_due_ = false;
+  next_fits_.reset();
   telemetry_->unloaded();
 }
 
@@ -623,6 +625,7 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
 void Scheduler::loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
+    if (running_.empty()) rounds_at_ = 0;
     if (running_.empty() && next_due_ && queue_.empty() && !stop_) {
       lock.unlock();
       prepare_next();
@@ -978,12 +981,15 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
 // launched, waits for nothing else.  A step of prepare_next, and more while one as long ends before the next round
 // does, by the time since the last ones went out.
 void Scheduler::prepare_beside_rounds() {
-  const double begun = os::now_ms(), round_ms = begun - std::exchange(rounds_at_, begun);
+  const double begun = os::now_ms();
+  const double prev = std::exchange(rounds_at_, begun);
+  const double round_ms = prev > 0 ? begun - prev : 0.0;
   if (!std::all_of(running_.begin(), running_.end(), [](const auto& r) {
         return r->gen->in_rounds() && r->gen->in_flight() > 0 && r->job->ttft_ms_ >= 0;
       }))
     return;
-  for (double at = begun, step_ms = 0; at + step_ms - begun < round_ms && prepare_next();) {
+  int steps = 0;
+  for (double at = begun, step_ms = 0; (steps == 0 || at + step_ms - begun < round_ms) && prepare_next(); ++steps) {
     for (const auto& r : running_) r->gen->untime_round();
     if (std::any_of(running_.begin(), running_.end(), [](const auto& r) { return r->gen->device_ready(); })) return;
     step_ms = os::now_ms() - at;

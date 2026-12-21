@@ -1061,7 +1061,7 @@ int request_boundary(flyx_seq* s, int32_t begin) {
     if (!begin && s->m->opt.checkpoint_ahead > 0 && s->pending.empty()) {
       int added = 0;
       for (int c = 0; c < FLYX_CHECKPOINTS && added < s->m->opt.checkpoint_ahead; ++c)
-        if ((s->ckp_arena[c][0].positions < 0 || s->ckp_arena[c][1].positions < 0) &&
+        if (!s->ckp[c].valid && (s->ckp_arena[c][0].positions < 0 || s->ckp_arena[c][1].positions < 0) &&
             ensure_checkpoint_slot(s, c, CkpPart::all, s->position))
           ++added;
     }
@@ -3303,8 +3303,9 @@ int checkpoint(flyx_seq* s, int32_t c) {
     check_idle(s);
     s->ckp_late[c] = {};  // the slot's last checkpoint, its rings copied or not, gives way to this one
     s->ckp[c].valid = s->ckp[c].has_head = false;
-    const bool snap = s->snap_pos >= 0;
-    const int pos = snap ? s->snap_pos : s->position;
+    const int snap_pos = s->m->prefill_align == 1 ? std::exchange(s->snap_pos, -1) : s->snap_pos;
+    const bool snap = snap_pos >= 0;
+    const int pos = snap ? snap_pos : s->position;
     const int sl = snap ? s->snap_slot : flyx_round_slot(s->round);
     if (!s->dring.holds(pos))
       return fail("checkpoint: the drafter's window at " + std::to_string(pos) + " is no longer in its ring");
@@ -3334,7 +3335,6 @@ int checkpoint(flyx_seq* s, int32_t c) {
     s->ckp[c].has_head = head;
     s->ckp[c].pos = pos;
     s->ckp[c].rope_delta = snap ? s->snap_rope_delta : s->rope_delta;
-    if (s->m->prefill_align == 1) s->snap_pos = -1;  // the pass's end is as exact: the next checkpoint's
     return pos;
   });
 }
@@ -3352,11 +3352,11 @@ int seq_commit(flyx_seq* s, int32_t positions, int32_t checkpoints) {
   return guarded([&] {
     constexpr size_t kStepGranules = 32;           // some 3 ms of mapping
     constexpr size_t kStepPinned = size_t{8} << 20;  // about as long to page-lock
-    const int to = std::min(positions, s->max_ctx);
+    const int to = std::clamp(positions, 0, s->max_ctx);
     if (to > 0 && paged::commit_paged_kv(s->m, s, to, kStepGranules)) return 1;
     size_t pinned = 0;
     for (int c = 0; c < std::min(checkpoints, FLYX_CHECKPOINTS); ++c) {
-      if (s->ckp_arena[c][0].positions >= 0) continue;
+      if (s->ckp[c].valid || s->ckp_arena[c][0].positions >= 0) continue;
       if (pinned >= kStepPinned) return 1;
       if (!ensure_checkpoint_slot(s, c, CkpPart::now, to)) break;
       pinned += lay_checkpoint_slot(s, c, CkpPart::now, to, nullptr);

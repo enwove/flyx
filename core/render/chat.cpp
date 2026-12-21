@@ -537,9 +537,13 @@ struct ChatTemplate::Impl {
     jinja::context ctx(chat->template_source());
     ctx.current_time = now;
     ctx.set_val("strftime_now", jinja::mk_val<jinja::value_func>("strftime_now", [this](const jinja::func_args& args) {
-                  const jinja::value text = jinja::global_builtins().at("strftime_now")(args);
-                  read_clock(args.get_pos(0)->as_string().str());
-                  return text;
+                  args.ensure_vals<jinja::value_string>();
+                  const std::string format = args.get_pos(0)->as_string().str();
+                  std::string formatted;
+                  if (!format_local_time(args.ctx.current_time, format, &formatted))
+                    throw jinja::raised_exception("strftime_now: failed to format time");
+                  read_clock(format);
+                  return jinja::mk_val<jinja::value_string>(std::move(formatted));
                 }));
     bool effective_thinking = opt.enable_thinking;
     bool has_enable_thinking = false;
@@ -711,12 +715,30 @@ struct ChatTemplate::Impl {
       clock_formats.push_back(format);
   }
 
+  static bool format_local_time(std::time_t now, const std::string& format, std::string* out) {
+    std::tm tm{};
+#if defined(_WIN32)
+    if (localtime_s(&tm, &now) != 0) return false;
+#else
+    if (!localtime_r(&now, &tm)) return false;
+#endif
+    if (format.empty()) {
+      out->clear();
+      return true;
+    }
+    char buf[100];
+    const size_t n = std::strftime(buf, sizeof(buf), format.c_str(), &tm);
+    if (n == 0) return false;
+    out->assign(buf, n);
+    return true;
+  }
+
   // What the formats read so far write at `now` (the caller holds mu).
   std::string clock_at(std::time_t now) const {
-    std::string text;
+    std::string text, piece;
     for (const auto& format : clock_formats) {
-      char buf[100];
-      text.append(buf, std::strftime(buf, sizeof(buf), format.c_str(), std::localtime(&now))) += '\0';
+      if (format_local_time(now, format, &piece)) text += piece;
+      text += '\0';
     }
     return text;
   }

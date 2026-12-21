@@ -199,7 +199,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
       DenseOffloadObject d;
       d.id = o->id;
       d.bytes = o->bytes;
-      d.flops_per_row = gemm_row_flops * double(o->bytes) / dense_layer_b;
+      d.flops_per_row = dense_layer_b > 0.0 ? gemm_row_flops * double(o->bytes) / dense_layer_b : 0.0;
       d.pageable = wp && id < wp->host_tier.size() && wp->host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
       if (!streamed) d.cpu = *cpu_fit(*o);
       const DensePathPrice p = price_dense_paths(d, r, sp, dense_rates);

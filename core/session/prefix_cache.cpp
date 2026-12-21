@@ -418,12 +418,14 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     choice->park = store_ && store_->keeps() && slot.s->resident_tokens();
     return give(slot);
   };
-  if (auto place = by_id(choice->place); place != slots_.end())
-    return take_over(*place, "the weights take the room of a second one");
   // The instructions a new conversation shares with another go to it through the store.
   auto share_instructions = [&] {
     if (auto share = by_id(choice->share); share != slots_.end()) share->s->share_system_checkpoint(restore());
   };
+  if (auto place = by_id(choice->place); place != slots_.end()) {
+    if (place->id != choice->share) share_instructions();
+    return take_over(*place, "the weights take the room of a second one");
+  }
   // A new conversation (no history of its own) takes the reserved session as a conversation takes its own.
   const int previous = choice->id ? choice->id : reserved_;
   auto preferred = by_id(previous);
