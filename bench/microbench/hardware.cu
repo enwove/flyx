@@ -117,12 +117,10 @@ void bench_mma() {
   cudaDeviceProp p{};
   CK(cudaGetDeviceProperties(&p, 0));
   const int sms = p.multiProcessorCount, iters = 1 << 16, runs = 5;
-  float* sink;
-  long long* cycles;
-  int* sm;
-  CK(cudaMalloc(&sink, size_t(sms) * 32 * kMmaWarps * sizeof(float)));
-  CK(cudaMalloc(&cycles, sms * sizeof(long long)));
-  CK(cudaMalloc(&sm, sms * sizeof(int)));
+  Buffers mem;
+  float* sink = mem.alloc<float>(size_t(sms) * 32 * kMmaWarps);
+  long long* cycles = mem.alloc<long long>(sms);
+  int* sm = mem.alloc<int>(sms);
   const struct {
     const char* name;
     int k;
@@ -194,9 +192,6 @@ void bench_mma() {
     cudaEventDestroy(a);
     cudaEventDestroy(b);
   }
-  cudaFree(sink);
-  cudaFree(cycles);
-  cudaFree(sm);
 }
 
 // ---- memory: bandwidth against the bytes an SM has on their way ----------------------------------
@@ -251,11 +246,9 @@ void bench_stream() {
   CK(cudaGetDeviceProperties(&p, 0));
   const int sms = p.multiProcessorCount;
   const size_t bytes = size_t(512) << 20, n16 = bytes / 16;
-  uint4* buf;
-  uint32_t* out;
-  CK(cudaMalloc(&buf, bytes));
-  CK(cudaMalloc(&out, 4));
-  k_fill<<<1024, 256>>>(reinterpret_cast<uint8_t*>(buf), bytes, 5u, 0, 0);
+  Buffers mem;
+  uint32_t* out = mem.alloc<uint32_t>(1);
+  const uint4* buf = reinterpret_cast<const uint4*>(mem.bytes(bytes, 5u));
   const size_t keep_off = 64 << 10;  // shared memory a block: one block an SM
   auto run = [&](auto kernel, int warps, int blocks, size_t smem) {
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)));
@@ -290,8 +283,6 @@ void bench_stream() {
     ring(k_stream_ring<16>, 16);
     std::printf("\n");
   }
-  cudaFree(buf);
-  cudaFree(out);
 }
 
 // Transfer ceiling for the layer ring. Allocate and touch pinned memory before the timed interval.
@@ -302,9 +293,8 @@ void bench_h2d() {
   CK(cudaEventCreate(&begin));
   CK(cudaEventCreate(&end));
   constexpr size_t capacity = size_t(256) << 20;
-  uint8_t *host, *device;
-  CK(cudaMallocHost(&host, capacity));
-  CK(cudaMalloc(&device, capacity));
+  Buffers mem;
+  uint8_t *host = mem.pinned<uint8_t>(capacity), *device = mem.alloc<uint8_t>(capacity);
   std::memset(host, 0x5a, capacity);
   for (size_t bytes : {size_t(4) << 20, size_t(32) << 20, capacity}) {
     const int repetitions = int(4 * capacity / bytes);
@@ -319,8 +309,6 @@ void bench_h2d() {
     std::printf("pinned H2D %zu MiB x %d: %.3f GB/s (%.2f ms)\n", bytes >> 20, repetitions,
                 bytes * double(repetitions) / (ms * 1e6), ms);
   }
-  CK(cudaFree(device));
-  CK(cudaFreeHost(host));
   CK(cudaEventDestroy(begin));
   CK(cudaEventDestroy(end));
   CK(cudaStreamDestroy(stream));
@@ -336,8 +324,8 @@ __global__ void k_sum_words(const uint32_t* p, size_t n, unsigned long long* out
 }
 
 void bench_host_read() {
-  unsigned long long* out = nullptr;
-  CK(cudaMalloc(&out, 8));
+  Buffers mem;
+  unsigned long long* out = mem.alloc<unsigned long long>(1);
   for (const unsigned flags : {unsigned(cudaHostAllocMapped), unsigned(cudaHostAllocMapped | cudaHostAllocWriteCombined)})
     for (const size_t mb : {size_t(64), size_t(512)}) {
       const size_t bytes = mb << 20, n = bytes / 4;
@@ -363,7 +351,6 @@ void bench_host_read() {
                   got == want ? "right" : "WRONG", d == h ? "is" : "is not");
       CK(cudaFreeHost(h));
     }
-  CK(cudaFree(out));
 }
 
 }  // namespace

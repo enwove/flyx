@@ -32,6 +32,7 @@ void bench_attn(int argc, char** argv) {
   const int window = std::getenv("FLYX_BENCH_WINDOW") ? std::atoi(std::getenv("FLYX_BENCH_WINDOW")) : 0;
   // FLYX_BENCH_FLUSH=0: the short contexts' caches left in L2 (no write between the layers)
   const bool flushes = !std::getenv("FLYX_BENCH_FLUSH") || std::atoi(std::getenv("FLYX_BENCH_FLUSH")) != 0;
+  // FLYX_BENCH_KV=fp8 or nvfp4: the caches in that format, not binary16
   flyx::kv_storage::KvFormat kv_fmt = flyx::kv_storage::KvFormat::binary16;
   if (const char* e = std::getenv("FLYX_BENCH_KV")) {
     const std::string v = e;
@@ -50,29 +51,14 @@ void bench_attn(int argc, char** argv) {
   const int layers = 8;
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-  unsigned* sink;
-  CK(cudaMalloc(&sink, 4));
+  Buffers mem;
+  unsigned* sink = mem.alloc<unsigned>(1);
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  float *q, *out, *part;
-  CK(cudaMalloc(&q, size_t(nh) * hd * 4));
-  CK(cudaMemset(q, 0, size_t(nh) * hd * 4));
-  CK(cudaMalloc(&out, size_t(nh) * hd * 4));
-  CK(cudaMalloc(&part, attention_partial_floats(1, nh, hd, splits) * 4));
-  DevParams* P;
-  CK(cudaMalloc(&P, sizeof(DevParams)));
-  auto graph_us = [&](auto&& body) {
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-    body();
-    CK(cudaStreamEndCapture(st, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
-    const double ms = time_ms([&] { CK(cudaGraphLaunch(ge, 0)); }, 20);
-    cudaGraphExecDestroy(ge);
-    cudaGraphDestroy(g);
-    return ms * 1e3 / layers;
-  };
+  float* q = mem.zeroed<float>(size_t(nh) * hd);
+  float* out = mem.alloc<float>(size_t(nh) * hd);
+  float* part = mem.alloc<float>(attention_partial_floats(1, nh, hd, splits));
+  DevParams* P = mem.alloc<DevParams>(1);
   std::printf("decode attention (%s), us per layer (graph of %d) | K/V MB | attention GB/s | read GB/s\n", kv_label,
               layers);
   for (int ctx : {1024, 4096, 8192, 16384, 32768, 65536, 131072, 200000}) {
@@ -83,102 +69,79 @@ void bench_attn(int argc, char** argv) {
     CK(cudaMemGetInfo(&free_b, &total_b));
     if (4 * (plane_bytes + sc_bytes) > free_b) break;  // two layers' K and V
     const int ls = ctx > 32768 ? 2 : layers;
-    std::vector<uint8_t*> K(ls), V(ls);
-    std::vector<float*> Ks(ls, nullptr), Vs(ls, nullptr);
+    Buffers caches;
     std::vector<KvRef> refs(ls);
     for (int i = 0; i < ls; ++i) {
-      CK(cudaMalloc(&K[i], plane_bytes));
-      CK(cudaMemset(K[i], kv_fmt == flyx::kv_storage::KvFormat::nvfp4 ? 0x38 : 0, plane_bytes));
-      CK(cudaMalloc(&V[i], plane_bytes));
-      CK(cudaMemset(V[i], kv_fmt == flyx::kv_storage::KvFormat::nvfp4 ? 0x38 : 0, plane_bytes));
+      const int byte = kv_fmt == flyx::kv_storage::KvFormat::nvfp4 ? 0x38 : 0;
+      refs[i].k = caches.filled<uint8_t>(plane_bytes, byte);
+      refs[i].v = caches.filled<uint8_t>(plane_bytes, byte);
       if (kv_scaled) {
-        CK(cudaMalloc(&Ks[i], sc_bytes));
-        k_fill_f<<<64, 256>>>(Ks[i], size_t(ctx) * nkv, 19u + i, 0.01f, 0.02f);
-        CK(cudaMalloc(&Vs[i], sc_bytes));
-        k_fill_f<<<64, 256>>>(Vs[i], size_t(ctx) * nkv, 23u + i, 0.01f, 0.02f);
+        refs[i].ks = caches.floats(size_t(ctx) * nkv, 19u + i, 0.01f, 0.02f);
+        refs[i].vs = caches.floats(size_t(ctx) * nkv, 23u + i, 0.01f, 0.02f);
       }
-      refs[i] = KvRef{K[i], V[i], Ks[i], Vs[i]};
       refs[i].fmt = kv_fmt;
     }
     DevParams hp{};
     hp.position = ctx - 1;  // the row at position ctx - 1 sees ctx keys
     CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
-    const double att = graph_us([&] {
+    const double att = graph_us(st, [&] {
       for (int i = 0; i < layers; ++i)
         attention(q, refs[i % ls], nh, nkv, hd, 1, true, 0, 0.0625f, P, nullptr, 0, out, nh * hd, part, splits,
                   BL(st), 0);
-    });
-    const double rd = graph_us([&] {
+    }, 20) / layers;
+    const double rd = graph_us(st, [&] {
       for (int i = 0; i < layers; ++i) {
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(K[i % ls]), plane_bytes / 16, sink);
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(V[i % ls]), plane_bytes / 16, sink);
+        k_read<<<sms * 8, 256, 0, st>>>(static_cast<const uint4*>(refs[i % ls].k), plane_bytes / 16, sink);
+        k_read<<<sms * 8, 256, 0, st>>>(static_cast<const uint4*>(refs[i % ls].v), plane_bytes / 16, sink);
       }
-    });
+    }, 20) / layers;
     const double mb = 2.0 * double(plane_bytes + sc_bytes) / 1e6;
     std::printf("  ctx %6d | %7.1f us | %7.1f | %5.0f | %5.0f\n", ctx, att, mb, mb * 1e3 / att, mb * 1e3 / rd);
-    for (int i = 0; i < ls; ++i) {
-      cudaFree(K[i]);
-      cudaFree(V[i]);
-      if (Ks[i]) cudaFree(Ks[i]);
-      if (Vs[i]) cudaFree(Vs[i]);
-    }
   }
   // Short contexts as decoding meets them: the cache comes from DRAM (a 96 MB
   // write before each layer evicts the 48 MB L2, as the weights do in a
   // round); us per layer = (write + attention) - write alone.  Rows 1 (plain
   // decoding) and 4 (a verification round).
-  void* flush;
   const size_t flush_bytes = size_t(96) << 20;
-  CK(cudaMalloc(&flush, flush_bytes));
-  float* q4;
-  CK(cudaMalloc(&q4, size_t(4) * nh * hd * 4));
-  k_fill_f<<<256, 256>>>(q4, size_t(4) * nh * hd, 29u, -1.f, 2.f);
-  float* out4;
-  CK(cudaMalloc(&out4, size_t(4) * nh * hd * 4));
-  float* part4;
-  CK(cudaMalloc(&part4, attention_partial_floats(4, nh, hd, splits) * 4));
+  void* flush = mem.alloc<uint8_t>(flush_bytes);
+  float* q4 = mem.floats(size_t(4) * nh * hd, 29u, -1.f, 2.f);
+  float* out4 = mem.alloc<float>(size_t(4) * nh * hd);
+  float* part4 = mem.alloc<float>(attention_partial_floats(4, nh, hd, splits));
   std::printf("short contexts (%s), cache from DRAM: us per layer, rows 1 | rows 4\n", kv_label);
   for (int ctx : {64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384}) {
     if (only_ctx) ctx = only_ctx;
     const size_t n = size_t(ctx) * nkv * hd;
     const size_t plane_bytes = size_t(ctx) * kv_row;
-    const size_t sc_bytes = kv_scaled ? size_t(ctx) * size_t(nkv) * sizeof(float) : 0;
-    std::vector<uint8_t*> K(layers), V(layers);
-    std::vector<float*> Ks(layers, nullptr), Vs(layers, nullptr);
+    Buffers caches;
     std::vector<KvRef> refs(layers);
     for (int i = 0; i < layers; ++i) {
-      CK(cudaMalloc(&K[i], plane_bytes));
-      CK(cudaMalloc(&V[i], plane_bytes));
-      if (kv_fmt == flyx::kv_storage::KvFormat::binary16) {
-        k_fill_kv<<<256, 256>>>(reinterpret_cast<kv16*>(K[i]), n, 31u + i, -1.f, 2.f);
-        k_fill_kv<<<256, 256>>>(reinterpret_cast<kv16*>(V[i]), n, 37u + i, -1.f, 2.f);
+      if (kv_scaled) {
+        refs[i].k = caches.bytes(plane_bytes, 31u + i, 0x20, 0x40);
+        refs[i].v = caches.bytes(plane_bytes, 37u + i, 0x20, 0x40);
+        refs[i].ks = caches.floats(size_t(ctx) * nkv, 41u + i, 0.01f, 0.02f);
+        refs[i].vs = caches.floats(size_t(ctx) * nkv, 43u + i, 0.01f, 0.02f);
       } else {
-        k_fill<<<256, 256>>>(K[i], plane_bytes, 31u + i, 0x20, 0x40);
-        k_fill<<<256, 256>>>(V[i], plane_bytes, 37u + i, 0x20, 0x40);
-        CK(cudaMalloc(&Ks[i], sc_bytes));
-        k_fill_f<<<64, 256>>>(Ks[i], size_t(ctx) * nkv, 41u + i, 0.01f, 0.02f);
-        CK(cudaMalloc(&Vs[i], sc_bytes));
-        k_fill_f<<<64, 256>>>(Vs[i], size_t(ctx) * nkv, 43u + i, 0.01f, 0.02f);
+        refs[i].k = caches.kv16s(n, 31u + i, -1.f, 2.f);
+        refs[i].v = caches.kv16s(n, 37u + i, -1.f, 2.f);
       }
-      refs[i] = KvRef{K[i], V[i], Ks[i], Vs[i]};
       refs[i].fmt = kv_fmt;
     }
     DevParams hp{};
     hp.position = ctx - 4;  // rows 4: the last row sees ctx keys
     CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
-    const double base = !flushes ? 0. : graph_us([&] {
+    const double base = !flushes ? 0. : graph_us(st, [&] {
       for (int i = 0; i < layers; ++i) CK(cudaMemsetAsync(flush, i, flush_bytes, st));
-    });
+    }, 20) / layers;
     std::printf("  ctx %5d |", ctx);
     for (int rows : {1, 4}) {
       if (only_ctx && rows != 1) break;
-      const double t = graph_us([&] {
+      const double t = graph_us(st, [&] {
         for (int i = 0; i < layers; ++i) {
           if (flushes) CK(cudaMemsetAsync(flush, i, flush_bytes, st));
           attention(q4, refs[i], nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out4, nh * hd, part4, splits,
                     BL(st), 0, window);
         }
-      });
+      }, 20) / layers;
       std::printf(" %6.1f us", t - base);
     }
     std::printf("\n");
@@ -187,24 +150,13 @@ void bench_attn(int argc, char** argv) {
       for (int rows : {1, 4}) {
         attention(q4, refs[0], nh, nkv, hd, rows, true, 0, 0.0625f, P, nullptr, 0, out4, nh * hd, part4, splits,
                   BL(st), 0, window);
-        CK(cudaStreamSynchronize(st));
-        std::vector<uint8_t> o(size_t(rows) * nh * hd * 4);
-        CK(cudaMemcpy(o.data(), out4, o.size(), cudaMemcpyDeviceToHost));
-        uint64_t h = 14695981039346656037ull;
-        for (uint8_t b : o) h = (h ^ b) * 1099511628211ull;
-        std::printf(" rows %d %016llx", rows, static_cast<unsigned long long>(h));
+        std::printf(" rows %d %016llx", rows,
+                    static_cast<unsigned long long>(device_fnv1a(out4, size_t(rows) * nh * hd)));
       }
       std::printf("\n");
     }
-    for (int i = 0; i < layers; ++i) {
-      cudaFree(K[i]);
-      cudaFree(V[i]);
-      if (Ks[i]) cudaFree(Ks[i]);
-      if (Vs[i]) cudaFree(Vs[i]);
-    }
     if (only_ctx) break;
   }
-  for (void* p : {flush, (void*)q4, (void*)out4, (void*)part4}) cudaFree(p);
 }
 
 // A round's exact attention over an FP8 cache in page-locked host memory: `cuda_bench attnhost
@@ -217,26 +169,19 @@ void bench_attn_host(int argc, char** argv) {
   const int ctx = argc > 4 ? std::atoi(argv[4]) : 116999;
   const size_t bytes = size_t(ctx) * nkv * hd;  // of K, and of V
   const cudaStream_t st = 0;  // time_ms's
-  float *q, *out, *part, *ks, *vs;
-  uint8_t *Kd, *Vd, *Kh, *Vh, *Ks, *Vs;
-  CK(cudaMalloc(&q, size_t(16) * nh * hd * 4));
-  k_fill_f<<<256, 256>>>(q, size_t(16) * nh * hd, 3u, -2.f, 4.f);
-  CK(cudaMalloc(&out, size_t(16) * nh * hd * 4));
-  CK(cudaMalloc(&part, attention_partial_floats(16, nh, hd, 64) * 4));
-  CK(cudaMalloc(&ks, size_t(ctx) * nkv * 4));
-  CK(cudaMalloc(&vs, size_t(ctx) * nkv * 4));
-  k_fill_f<<<256, 256>>>(ks, size_t(ctx) * nkv, 5u, 0.01f, 0.02f);
-  k_fill_f<<<256, 256>>>(vs, size_t(ctx) * nkv, 7u, 0.01f, 0.02f);
-  for (uint8_t** p : {&Kd, &Vd, &Ks, &Vs}) {
-    CK(cudaMalloc(p, bytes));
-    CK(cudaMemset(*p, 0x38, bytes));  // e4m3 1.0
-  }
-  for (uint8_t** p : {&Kh, &Vh}) {
-    CK(cudaHostAlloc(p, bytes, cudaHostAllocMapped));
-    std::memset(*p, 0x38, bytes);
-  }
-  DevParams* P;
-  CK(cudaMalloc(&P, sizeof(DevParams)));
+  Buffers mem;
+  float* q = mem.floats(size_t(16) * nh * hd, 3u, -2.f, 4.f);
+  float* out = mem.alloc<float>(size_t(16) * nh * hd);
+  float* part = mem.alloc<float>(attention_partial_floats(16, nh, hd, 64));
+  float* ks = mem.floats(size_t(ctx) * nkv, 5u, 0.01f, 0.02f);
+  float* vs = mem.floats(size_t(ctx) * nkv, 7u, 0.01f, 0.02f);
+  const int one = 0x38;  // e4m3 1.0
+  uint8_t *Kd = mem.filled<uint8_t>(bytes, one), *Vd = mem.filled<uint8_t>(bytes, one);
+  uint8_t *Ks = mem.filled<uint8_t>(bytes, one), *Vs = mem.filled<uint8_t>(bytes, one);
+  uint8_t *Kh = mem.pinned<uint8_t>(bytes), *Vh = mem.pinned<uint8_t>(bytes);
+  std::memset(Kh, one, bytes);
+  std::memset(Vh, one, bytes);
+  DevParams* P = mem.alloc<DevParams>(1);
   const double gb = 2.0 * bytes / 1e9;
   std::printf("round attention over %d positions (FP8, %d over %d heads): us | GB/s of K and V (%.2f GB)\n", ctx, nh,
               nkv, gb);
@@ -258,11 +203,6 @@ void bench_attn_host(int argc, char** argv) {
     std::printf("  %4d | %7.0f %6.1f  | %7.0f %6.1f  | %7.0f %6.1f\n", rows, dev, gb * 1e6 / dev, host, gb * 1e6 / host,
                 copy, gb * 1e6 / copy);
   }
-  for (void* p : {(void*)q, (void*)out, (void*)part, (void*)ks, (void*)vs, (void*)Kd, (void*)Vd, (void*)Ks, (void*)Vs,
-                  (void*)P})
-    cudaFree(p);
-  cudaFreeHost(Kh);
-  cudaFreeHost(Vh);
 }
 
 // Prefill attention of one long prompt in passes of CHUNK rows, ms per pass and in all:
@@ -287,37 +227,24 @@ void bench_flash(int argc, char** argv, bool pack) {
     for (int r = 0; r < rows; ++r) n += std::min(p0 + r + 1, window);
     return n;
   };
-  float *q, *out, *out2, *gate, *ks, *vs;
-  kv16 *K, *V;
-  uint8_t *K8, *V8, *K4 = nullptr, *V4 = nullptr;
-  CK(cudaMalloc(&q, size_t(chunk) * nh * hd * 4));
-  k_fill_f<<<1024, 256>>>(q, size_t(chunk) * nh * hd, 3u, -2.f, 4.f);
-  CK(cudaMalloc(&gate, size_t(chunk) * nh * hd * 4));
-  k_fill_f<<<1024, 256>>>(gate, size_t(chunk) * nh * hd, 5u, -2.f, 4.f);
-  CK(cudaMalloc(&out, size_t(chunk) * nh * hd * 4));
-  CK(cudaMalloc(&out2, size_t(chunk) * nh * hd * 4));
-  CK(cudaMalloc(&K, size_t(total) * nkv * hd * 2));
-  k_fill_kv<<<1024, 256>>>(K, size_t(total) * nkv * hd, 7u, -2.f, 4.f);
-  CK(cudaMalloc(&V, size_t(total) * nkv * hd * 2));
-  k_fill_kv<<<1024, 256>>>(V, size_t(total) * nkv * hd, 11u, -2.f, 4.f);
-  CK(cudaMalloc(&K8, size_t(total) * nkv * hd));
-  k_fill<<<1024, 256>>>(K8, size_t(total) * nkv * hd, 13u, 0x20, 0x40);  // positive e4m3 values, no NaN
-  CK(cudaMalloc(&V8, size_t(total) * nkv * hd));
-  k_fill<<<1024, 256>>>(V8, size_t(total) * nkv * hd, 17u, 0x20, 0x40);
+  Buffers mem;
+  float* q = mem.floats(size_t(chunk) * nh * hd, 3u, -2.f, 4.f);
+  float* gate = mem.floats(size_t(chunk) * nh * hd, 5u, -2.f, 4.f);
+  float* out = mem.alloc<float>(size_t(chunk) * nh * hd);
+  float* out2 = mem.alloc<float>(size_t(chunk) * nh * hd);
+  kv16* K = mem.kv16s(size_t(total) * nkv * hd, 7u, -2.f, 4.f);
+  kv16* V = mem.kv16s(size_t(total) * nkv * hd, 11u, -2.f, 4.f);
+  uint8_t* K8 = mem.bytes(size_t(total) * nkv * hd, 13u, 0x20, 0x40);  // positive e4m3 values, no NaN
+  uint8_t* V8 = mem.bytes(size_t(total) * nkv * hd, 17u, 0x20, 0x40);
+  uint8_t *K4 = nullptr, *V4 = nullptr;
   if (caches_n >= 3) {
     const size_t b4 = size_t(total) * size_t(KvRef::nvfp4_row(nkv, hd));
-    CK(cudaMalloc(&K4, b4));
-    k_fill<<<1024, 256>>>(K4, b4, 29u, 0x20, 0x40);
-    CK(cudaMalloc(&V4, b4));
-    k_fill<<<1024, 256>>>(V4, b4, 31u, 0x20, 0x40);
+    K4 = mem.bytes(b4, 29u, 0x20, 0x40);
+    V4 = mem.bytes(b4, 31u, 0x20, 0x40);
   }
-  CK(cudaMalloc(&ks, size_t(total) * nkv * 4));
-  k_fill_f<<<64, 256>>>(ks, size_t(total) * nkv, 19u, 0.01f, 0.02f);
-  CK(cudaMalloc(&vs, size_t(total) * nkv * 4));
-  k_fill_f<<<64, 256>>>(vs, size_t(total) * nkv, 23u, 0.01f, 0.02f);
-  DevParams* P;
-  CK(cudaMalloc(&P, sizeof(DevParams)));
-  CK(cudaMemset(P, 0, sizeof(DevParams)));
+  float* ks = mem.floats(size_t(total) * nkv, 19u, 0.01f, 0.02f);
+  float* vs = mem.floats(size_t(total) * nkv, 23u, 0.01f, 0.02f);
+  DevParams* P = mem.zeroed<DevParams>(1);
   const float scale = float(1.0 / std::sqrt(double(hd)));
   KvRef caches[3] = {KvRef{K, V, nullptr, nullptr}, KvRef{K8, V8, ks, vs}, KvRef{K4, V4, ks, vs}};
   caches[1].fmt = flyx::kv_storage::KvFormat::fp8;
@@ -371,20 +298,12 @@ void bench_flash(int argc, char** argv, bool pack) {
     if (pack) std::printf(" %s%.3f / %.3f ms", c ? "| " : "", sum[c], sum2[c]);
     else std::printf(" %s%.3f ms (%.1f TFLOPS)", c ? "| " : "", sum[c], 4.0 * pairs * hd * nh / (sum[c] * 1e9));
   std::printf(" a layer\n");
-  for (void* p : {(void*)q, (void*)gate, (void*)out, (void*)out2, (void*)K, (void*)V, (void*)K8, (void*)V8, (void*)K4,
-                  (void*)V4, (void*)ks, (void*)vs, (void*)P})
-    if (p) cudaFree(p);
 }
 
 // Random 32-bit words (codes of a low-bit copy).
 __global__ void k_fill_words(uint32_t* p, size_t n, uint32_t seed) {
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    uint32_t h = uint32_t(i) * 2654435761u ^ seed;
-    h ^= h >> 15;
-    h *= 2246822519u;
-    h ^= h >> 13;
-    p[i] = h;
-  }
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
+    p[i] = weight_hash(i, seed);
 }
 
 // Strata attention of one round over a long context: `cuda_bench strata NH NKV CTX ROWS BITS` (by
@@ -403,34 +322,21 @@ void bench_strata(int argc, char** argv) {
   }
   const int cap = ctx + rows + 16, words = strata_words(hd, bits), slots = 64;
   const size_t pos = size_t(cap) * nkv;
-  float *q, *out, *part, *ks, *vs;
-  uint8_t *K, *V;
-  uint32_t *kq, *vq;
-  __half2 *kqs, *vqs;
-  CK(cudaMalloc(&q, size_t(rows) * nh * hd * 4));
-  k_fill_f<<<256, 256>>>(q, size_t(rows) * nh * hd, 3u, -2.f, 4.f);
-  CK(cudaMalloc(&out, size_t(rows) * nh * hd * 4));
-  CK(cudaMalloc(&part, attention_partial_floats(rows, nh, hd, slots) * 4));
-  CK(cudaMalloc(&K, pos * hd));
-  CK(cudaMalloc(&V, pos * hd));
-  CK(cudaMemset(K, 0x30, pos * hd));  // e4m3 0.75: finite
-  CK(cudaMemset(V, 0x38, pos * hd));
-  CK(cudaMalloc(&ks, pos * 4));
-  CK(cudaMalloc(&vs, pos * 4));
-  k_fill_f<<<1024, 256>>>(ks, pos, 5u, 0.01f, 0.02f);
-  k_fill_f<<<1024, 256>>>(vs, pos, 6u, 0.01f, 0.02f);
+  Buffers mem;
+  float* q = mem.floats(size_t(rows) * nh * hd, 3u, -2.f, 4.f);
+  float* out = mem.alloc<float>(size_t(rows) * nh * hd);
+  float* part = mem.alloc<float>(attention_partial_floats(rows, nh, hd, slots));
+  uint8_t* K = mem.filled<uint8_t>(pos * hd, 0x30);  // e4m3 0.75: finite
+  uint8_t* V = mem.filled<uint8_t>(pos * hd, 0x38);
+  float* ks = mem.floats(pos, 5u, 0.01f, 0.02f);
+  float* vs = mem.floats(pos, 6u, 0.01f, 0.02f);
   const size_t pos_copy = size_t(strata_positions(cap)) * nkv;  // whole tiles
-  CK(cudaMalloc(&kq, pos_copy * words * 4));
-  CK(cudaMalloc(&vq, pos_copy * words * 4));
+  uint32_t* kq = mem.alloc<uint32_t>(pos_copy * words);
+  uint32_t* vq = mem.alloc<uint32_t>(pos_copy * words);
   k_fill_words<<<1024, 256>>>(kq, pos_copy * words, 7u);
   k_fill_words<<<1024, 256>>>(vq, pos_copy * words, 8u);
-  CK(cudaMalloc(&kqs, pos * 4));
-  CK(cudaMalloc(&vqs, pos * 4));
-  {
-    std::vector<__half2> sl(pos, __halves2half2(__float2half(-1.5f), __float2half(3.f / (1 << bits))));
-    CK(cudaMemcpy(kqs, sl.data(), pos * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(vqs, sl.data(), pos * 4, cudaMemcpyHostToDevice));
-  }
+  const std::vector<__half2> scales(pos, __halves2half2(__float2half(-1.5f), __float2half(3.f / (1 << bits))));
+  __half2 *kqs = mem.copy(scales), *vqs = mem.copy(scales);
   KvRef kv{K, V, ks, vs, kq, vq, kqs, vqs, bits, words, 0};
   StrataScratch sc;
   sc.how.denom = 64;
@@ -440,17 +346,15 @@ void bench_strata(int argc, char** argv) {
   sc.sel_stride = std::max(1, sc.how.groups(cap));
   sc.chunks = std::clamp((sc.lse_stride + g_bench_opts.strata_chunk - 1) / g_bench_opts.strata_chunk, 1,
                          kStrataSelChunks);
-  CK(cudaMalloc(&sc.lse, size_t(rows) * nh * sc.lse_stride * 2));
-  CK(cudaMalloc(&sc.sel, size_t(rows) * nkv * sc.sel_stride * 4));
-  CK(cudaMalloc(&sc.sel_n, size_t(rows) * nkv * 4));
-  CK(cudaMalloc(&sc.cand, size_t(rows) * nkv * sc.chunks * sc.sel_stride * 4));
-  CK(cudaMalloc(&sc.cand_key, size_t(rows) * nkv * sc.chunks * sc.sel_stride * 4));
-  CK(cudaMalloc(&sc.cand_n, size_t(rows) * nkv * sc.chunks * 4));
-  CK(cudaMalloc(&sc.delta, size_t(rows) * nkv * kStrataSlices * (nh / nkv) * (2 * hd + 1) * 4));
-  CK(cudaMalloc(&sc.qr, size_t(rows) * nh * hd * 4));
-  DevParams* P;
-  CK(cudaMalloc(&P, sizeof(DevParams)));
-  CK(cudaMemset(P, 0, sizeof(DevParams)));
+  sc.lse = mem.alloc<__half>(size_t(rows) * nh * sc.lse_stride);
+  sc.sel = mem.alloc<int>(size_t(rows) * nkv * sc.sel_stride);
+  sc.sel_n = mem.alloc<int>(size_t(rows) * nkv);
+  sc.cand = mem.alloc<int>(size_t(rows) * nkv * sc.chunks * sc.sel_stride);
+  sc.cand_key = mem.alloc<uint32_t>(size_t(rows) * nkv * sc.chunks * sc.sel_stride);
+  sc.cand_n = mem.alloc<int>(size_t(rows) * nkv * sc.chunks);
+  sc.delta = mem.alloc<float>(size_t(rows) * nkv * kStrataSlices * (nh / nkv) * (2 * hd + 1));
+  sc.qr = mem.alloc<float>(size_t(rows) * nh * hd);
+  DevParams* P = mem.zeroed<DevParams>(1);
   CK(cudaMemcpy(&P->position, &ctx, sizeof(int), cudaMemcpyHostToDevice));
   if (const char* e = std::getenv("FLYX_BENCH_STRATA"); e && std::string(e) == "check") {
     const size_t np = attention_partial_floats(rows, nh, hd, slots), nl = size_t(rows) * nh * sc.lse_stride;
@@ -505,11 +409,6 @@ void bench_strata(int argc, char** argv) {
   }, 10);
   std::printf("strata attention: %d over %d heads, %d positions, %d rows, %d bits: %.3f ms a round (a layer)\n", nh,
               nkv, ctx, rows, bits, ms);
-  for (void* p : {(void*)q, (void*)out, (void*)part, (void*)K, (void*)V, (void*)ks, (void*)vs, (void*)kq, (void*)vq,
-                  (void*)kqs, (void*)vqs, (void*)sc.lse, (void*)sc.sel, (void*)sc.sel_n,
-                  (void*)sc.cand, (void*)sc.cand_key, (void*)sc.cand_n,
-                  (void*)sc.delta, (void*)sc.qr, (void*)P})
-    cudaFree(p);
 }
 
 // Fill materialized group keys directly for microbenchmarking (FP32, FP16, or FP8 E4M3 + per-group scale).
@@ -576,33 +475,21 @@ void bench_qsa(int argc, char** argv) {
     else if (arg.rfind("hd=", 0) == 0) hd = std::atoi(arg.c_str() + 3);
     else if (arg.rfind("keep=", 0) == 0) keep = std::atoi(arg.c_str() + 5);
     else if (arg.rfind("decode_tc=", 0) == 0) decode_tc = std::atoi(arg.c_str() + 10);
-    else if (arg.rfind("ctx=", 0) == 0) {
-      size_t p = 4;
-      while (p < arg.size()) {
-        const size_t c = arg.find(',', p);
-        ctxs.push_back(std::atoi(arg.substr(p, c == std::string::npos ? c : c - p).c_str()));
-        if (c == std::string::npos) break;
-        p = c + 1;
-      }
-    } else row_counts.push_back(std::atoi(argv[i]));
+    else if (arg.rfind("ctx=", 0) == 0) ctxs = ints(arg.substr(4));
+    else row_counts.push_back(std::atoi(argv[i]));
   }
   if (row_counts.empty()) row_counts = {1, 8, 1024};
   if (ctxs.empty()) ctxs = {6144, 32768, 131072, 262144, 524288, 1048576};
   cudaStream_t st = nullptr;
   const int max_rows = *std::max_element(row_counts.begin(), row_counts.end());
-  float* ones;
-  CK(cudaMalloc(&ones, dim * 4));
-  k_fill_f<<<1, 128>>>(ones, dim, 1u, 1.f, 0.f);
+  Buffers mem;
+  float* ones = mem.floats(dim, 1u, 1.f, 0.f);
   SparseIndex ix{dim, heads, group, keep, 64, 10000000.0, MRoPE{{11, 11, 10}, 1, nullptr}, ones, ones, 1e-6f, 0.f};
-  float *proj, *q, *gate, *out;
-  CK(cudaMalloc(&proj, size_t(max_rows) * (heads + 1) * dim * 4));
-  CK(cudaMalloc(&q, size_t(max_rows) * nh * hd * 4));
-  CK(cudaMalloc(&gate, size_t(max_rows) * nh * hd * 4));
-  CK(cudaMalloc(&out, size_t(max_rows) * nh * hd * 4));
-  k_fill_f<<<256, 256>>>(q, size_t(max_rows) * nh * hd, 41u, -1.f, 2.f);
-  k_fill_f<<<256, 256>>>(gate, size_t(max_rows) * nh * hd, 43u, -1.f, 2.f);
-  DevParams* P;
-  CK(cudaMalloc(&P, sizeof(DevParams)));
+  float* proj = mem.alloc<float>(size_t(max_rows) * (heads + 1) * dim);
+  float* q = mem.floats(size_t(max_rows) * nh * hd, 41u, -1.f, 2.f);
+  float* gate = mem.floats(size_t(max_rows) * nh * hd, 43u, -1.f, 2.f);
+  float* out = mem.alloc<float>(size_t(max_rows) * nh * hd);
+  DevParams* P = mem.alloc<DevParams>(1);
   const char* pnames[3] = {"fp32", "fp16", "fp8"};
   const char* snames[5] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
   const size_t kv_bytes = size_t(2) * nkv * hd * (kv_fp8 ? 1 : 2) + (kv_fp8 ? size_t(2) * nkv * 4 : 0);
@@ -628,8 +515,20 @@ void bench_qsa(int argc, char** argv) {
     KvRef kv{};
     QsaCache qc{};
     const QsaCache* qsa_ptr = nullptr;
-    void *K = nullptr, *V = nullptr;
-    float *ks = nullptr, *vs = nullptr;
+    Buffers here;  // of this context
+    // the K/V of `cells` positions on the device
+    auto fill_kv = [&](size_t cells) {
+      const size_t values = cells * nkv * hd;
+      if (kv_fp8) {
+        kv.k = here.bytes(values, 31u, 0x20, 0x40);
+        kv.v = here.bytes(values, 37u, 0x20, 0x40);
+        kv.ks = here.floats(cells * nkv, 59u, 0.01f, 0.01f);
+        kv.vs = here.floats(cells * nkv, 61u, 0.01f, 0.01f);
+      } else {
+        kv.k = here.kv16s(values, 31u, -1.f, 2.f);
+        kv.v = here.kv16s(values, 37u, -1.f, 2.f);
+      }
+    };
     if (use_host) {
       qc.group = group;
       qc.keep = keep;
@@ -643,95 +542,55 @@ void bench_qsa(int argc, char** argv) {
       qc.nkv = nkv;
       qc.row = int(size_t(nkv) * hd * (kv_fp8 ? 1 : sizeof(kv16)));
       const int dev_cells = qc.sink + qc.slots * group + qc.tail;
-      const size_t dev_elems = size_t(dev_cells) * nkv * hd;
       const size_t host_bytes = size_t(ctx) * qc.row;
-      CK(cudaHostAlloc(&qc.host_k, host_bytes, cudaHostAllocMapped));
-      CK(cudaHostAlloc(&qc.host_v, host_bytes, cudaHostAllocMapped));
+      qc.host_k = here.pinned<uint8_t>(host_bytes);
+      qc.host_v = here.pinned<uint8_t>(host_bytes);
       std::memset(qc.host_k, kv_fp8 ? 0x38 : 0x3c, host_bytes);
       std::memset(qc.host_v, kv_fp8 ? 0x38 : 0x3c, host_bytes);
       if (kv_fp8) {
-        CK(cudaHostAlloc(&qc.host_ks, size_t(ctx) * nkv * 4, cudaHostAllocMapped));
-        CK(cudaHostAlloc(&qc.host_vs, size_t(ctx) * nkv * 4, cudaHostAllocMapped));
+        qc.host_ks = here.pinned<float>(size_t(ctx) * nkv);
+        qc.host_vs = here.pinned<float>(size_t(ctx) * nkv);
         for (size_t i = 0; i < size_t(ctx) * nkv; ++i) qc.host_ks[i] = 0.015f, qc.host_vs[i] = 0.015f;
-        CK(cudaMalloc(&K, dev_elems));
-        CK(cudaMalloc(&V, dev_elems));
-        CK(cudaMalloc(&ks, size_t(dev_cells) * nkv * 4));
-        CK(cudaMalloc(&vs, size_t(dev_cells) * nkv * 4));
-        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(K), dev_elems, 31u, 0x20, 0x40);
-        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(V), dev_elems, 37u, 0x20, 0x40);
-        k_fill_f<<<256, 256>>>(ks, size_t(dev_cells) * nkv, 59u, 0.01f, 0.01f);
-        k_fill_f<<<256, 256>>>(vs, size_t(dev_cells) * nkv, 61u, 0.01f, 0.01f);
-        kv.ks = ks;
-        kv.vs = vs;
-      } else {
-        CK(cudaMalloc(&K, dev_elems * 2));
-        CK(cudaMalloc(&V, dev_elems * 2));
-        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(K), dev_elems, 31u, -1.f, 2.f);
-        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(V), dev_elems, 37u, -1.f, 2.f);
       }
-      kv.k = K;
-      kv.v = V;
+      fill_kv(dev_cells);
       kv.ring = dev_cells;
       kv.sink = qc.sink;
       kv.ring_pad = qc.slots * group;
-      CK(cudaMalloc(&qc.map, size_t(max_groups) * 4));
-      CK(cudaMalloc(&qc.owner, size_t(qc.slots) * 4));
-      CK(cudaMalloc(&qc.stamp, size_t(qc.slots) * 4));
-      CK(cudaMalloc(&qc.misses, size_t(kQsaCacheTile) * keep * 4));
-      CK(cudaMalloc(&qc.placed, size_t(kQsaCacheTile) * keep * 4));
-      CK(cudaMalloc(&qc.ctl, sizeof(QsaCtl)));
+      qc.map = here.alloc<int>(max_groups);
+      qc.owner = here.alloc<int>(qc.slots);
+      qc.stamp = here.alloc<int>(qc.slots);
+      qc.misses = here.alloc<int>(size_t(kQsaCacheTile) * keep);
+      qc.placed = here.alloc<int>(size_t(kQsaCacheTile) * keep);
+      qc.ctl = here.alloc<QsaCtl>(1);
       const size_t spill_cells = size_t(kQsaCacheTile) * keep * group;
-      CK(cudaMalloc(&qc.spill.k, spill_cells * qc.row));
-      CK(cudaMalloc(&qc.spill.v, spill_cells * qc.row));
+      qc.spill.k = here.alloc<uint8_t>(spill_cells * qc.row);
+      qc.spill.v = here.alloc<uint8_t>(spill_cells * qc.row);
       if (kv_fp8) {
-        CK(cudaMalloc(&qc.spill.ks, spill_cells * nkv * 4));
-        CK(cudaMalloc(&qc.spill.vs, spill_cells * nkv * 4));
+        qc.spill.ks = here.alloc<float>(spill_cells * nkv);
+        qc.spill.vs = here.alloc<float>(spill_cells * nkv);
       }
       qsa_init(qc, max_groups, st);
       CK(cudaMemcpy(&qc.ctl->host_hi, &ctx, sizeof ctx, cudaMemcpyHostToDevice));
       qsa_ptr = &qc;
     } else {
-      const size_t cells = size_t(ctx) * nkv * hd;
-      if (kv_fp8) {
-        CK(cudaMalloc(&K, cells));
-        CK(cudaMalloc(&V, cells));
-        CK(cudaMalloc(&ks, size_t(ctx) * nkv * 4));
-        CK(cudaMalloc(&vs, size_t(ctx) * nkv * 4));
-        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(K), cells, 31u, 0x20, 0x40);
-        k_fill<<<1024, 256>>>(static_cast<uint8_t*>(V), cells, 37u, 0x20, 0x40);
-        k_fill_f<<<256, 256>>>(ks, size_t(ctx) * nkv, 59u, 0.01f, 0.01f);
-        k_fill_f<<<256, 256>>>(vs, size_t(ctx) * nkv, 61u, 0.01f, 0.01f);
-        kv.k = K;
-        kv.v = V;
-        kv.ks = ks;
-        kv.vs = vs;
-      } else {
-        CK(cudaMalloc(&K, cells * 2));
-        CK(cudaMalloc(&V, cells * 2));
-        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(K), cells, 31u, -1.f, 2.f);
-        k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(V), cells, 37u, -1.f, 2.f);
-        kv.k = K;
-        kv.v = V;
-      }
+      fill_kv(ctx);
     }
     IndexCache cache{};
     cache.max_groups = max_groups;
     cache.raw_ring = raw_ring;
     cache.prec = prec;
     const size_t g_elem = prec == kIndexFp32 ? 4 : prec == kIndexFp16 ? 2 : 1;
-    CK(cudaMalloc(&cache.groups, size_t(max_groups) * dim * g_elem));
-    if (prec == kIndexFp8) CK(cudaMalloc(&cache.group_scales, size_t(max_groups) * 4));
-    CK(cudaMalloc(&cache.raw, size_t(raw_ring) * (dim + 3) * 4));
+    cache.groups = here.alloc<uint8_t>(size_t(max_groups) * dim * g_elem);
+    if (prec == kIndexFp8) cache.group_scales = here.alloc<float>(max_groups);
+    cache.raw = here.alloc<float>(size_t(raw_ring) * (dim + 3));
     k_fill_group_keys<<<1024, 256>>>(cache, max_groups, dim, 53u);
     k_fill_index_raw<<<256, 256>>>(cache.raw, raw_ring, dim, 55u);
-    float *scores, *part;
-    int* selected;
     void* sel_scratch = nullptr;
     const int att_tile = std::max(tile, kIndexTileMax);
-    CK(cudaMalloc(&scores, size_t(tile) * stride * 4));
-    CK(cudaMalloc(&selected, size_t(att_tile) * keep * 4));
-    CK(cudaMalloc(&part, size_t(std::max(tile, FLYX_MAX_ROWS)) * nh * kQsaDecodeSplits * (hd + 2) * 4));
-    if (stride > kQsaSelectSplitMin) CK(cudaMalloc(&sel_scratch, qsa_select_scratch_bytes(tile, keep)));
+    float* scores = here.alloc<float>(size_t(tile) * stride);
+    int* selected = here.alloc<int>(size_t(att_tile) * keep);
+    float* part = here.alloc<float>(size_t(std::max(tile, FLYX_MAX_ROWS)) * nh * kQsaDecodeSplits * (hd + 2));
+    if (stride > kQsaSelectSplitMin) sel_scratch = here.alloc<uint8_t>(qsa_select_scratch_bytes(tile, keep));
     std::printf("  ctx %7d (tile %3d/%3d) |", ctx, tile, att_tile);
     for (int rows : row_counts) {
       const bool prefill_tc = rows > FLYX_MAX_ROWS;
@@ -851,40 +710,7 @@ void bench_qsa(int argc, char** argv) {
       }
     }
     std::printf("\n");
-    if (use_host) {
-      cudaFreeHost(qc.host_k);
-      cudaFreeHost(qc.host_v);
-      cudaFreeHost(qc.host_ks);
-      cudaFreeHost(qc.host_vs);
-      cudaFree(qc.map);
-      cudaFree(qc.owner);
-      cudaFree(qc.stamp);
-      cudaFree(qc.misses);
-      cudaFree(qc.placed);
-      cudaFree(qc.ctl);
-      cudaFree(qc.spill.k);
-      cudaFree(qc.spill.v);
-      cudaFree(qc.spill.ks);
-      cudaFree(qc.spill.vs);
-    }
-    cudaFree(K);
-    cudaFree(V);
-    cudaFree(ks);
-    cudaFree(vs);
-    cudaFree(cache.groups);
-    cudaFree(cache.group_scales);
-    cudaFree(cache.raw);
-    cudaFree(scores);
-    cudaFree(selected);
-    cudaFree(part);
-    cudaFree(sel_scratch);
   }
-  cudaFree(ones);
-  cudaFree(proj);
-  cudaFree(q);
-  cudaFree(gate);
-  cudaFree(out);
-  cudaFree(P);
 }
 
 // A GDN layer's prefill pass between its projections, kernel by kernel (graphs of `layers` layers, states and buffers
@@ -894,53 +720,35 @@ void bench_gdn_prefill(int rows, int layers, bool bf16_rows) {
   const int C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv;
   const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
   GdnBufs bf = GdnBufs::prefill(rows, d);
+  Buffers mem;
   std::vector<float*> S(layers), W(layers), B(layers), proj(layers);
   std::vector<bf16*> proj16(layers);
   for (int i = 0; i < layers; ++i) {
-    CK(cudaMalloc(&S[i], 4 * s_stride * 4));
-    CK(cudaMemset(S[i], 0, 4 * s_stride * 4));
-    CK(cudaMalloc(&W[i], 4 * w_stride * 4));
-    CK(cudaMemset(W[i], 0, 4 * w_stride * 4));
-    CK(cudaMalloc(&B[i], bf.floats() * 4));
+    S[i] = mem.zeroed<float>(4 * s_stride);
+    W[i] = mem.zeroed<float>(4 * w_stride);
+    B[i] = mem.alloc<float>(bf.floats());
     if (bf16_rows) {
-      CK(cudaMalloc(&proj16[i], size_t(rows) * ld * sizeof(bf16)));
-      CK(cudaMemset(proj16[i], 0, size_t(rows) * ld * sizeof(bf16)));
+      proj16[i] = mem.zeroed<bf16>(size_t(rows) * ld);
     } else {
-      CK(cudaMalloc(&proj[i], size_t(rows) * ld * 4));
-      CK(cudaMemset(proj[i], 0, size_t(rows) * ld * 4));
+      proj[i] = mem.zeroed<float>(size_t(rows) * ld);
     }
   }
-  float *cw, *al, *dt, *gw, *o, *yv, *z_f32 = nullptr;
+  float* z_f32 = nullptr;
   if (bf16_rows) {
-    CK(cudaMalloc(&z_f32, size_t(rows) * vd * 4));
-    CK(cudaMemset(z_f32, 0, size_t(rows) * vd * 4));
+    z_f32 = mem.zeroed<float>(size_t(rows) * vd);
   }
-  CK(cudaMalloc(&cw, size_t(C) * d.ck * 4));
-  CK(cudaMemset(cw, 0, size_t(C) * d.ck * 4));
-  CK(cudaMalloc(&al, d.nv * 4));
-  CK(cudaMemset(al, 0, d.nv * 4));
-  CK(cudaMalloc(&dt, d.nv * 4));
-  CK(cudaMemset(dt, 0, d.nv * 4));
-  CK(cudaMalloc(&gw, d.dv * 4));
-  CK(cudaMemset(gw, 0, d.dv * 4));
-  CK(cudaMalloc(&o, size_t(rows) * vd * 4));
-  CK(cudaMalloc(&yv, size_t(rows) * vd * 4));
-  DevParams* P;
-  CK(cudaMalloc(&P, sizeof(DevParams)));
-  CK(cudaMemset(P, 0, sizeof(DevParams)));
+  float* cw = mem.zeroed<float>(size_t(C) * d.ck);
+  float* al = mem.zeroed<float>(d.nv);
+  float* dt = mem.zeroed<float>(d.nv);
+  float* gw = mem.zeroed<float>(d.dv);
+  float* o = mem.alloc<float>(size_t(rows) * vd);
+  float* yv = mem.alloc<float>(size_t(rows) * vd);
+  DevParams* P = mem.zeroed<DevParams>(1);
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  auto graph_us = [&](auto&& body) {
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-    for (int i = 0; i < layers; ++i) body(i);
-    CK(cudaStreamEndCapture(st, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
-    const double ms = time_ms([&] { CK(cudaGraphLaunch(ge, 0)); }, 10);
-    cudaGraphExecDestroy(ge);
-    cudaGraphDestroy(g);
-    return ms * 1e3 / layers;
+  // us a layer of the graph of body(i) for every layer i
+  auto layers_us = [&](auto&& body) {
+    return graph_us(st, [&] { for (int i = 0; i < layers; ++i) body(i); }, 10) / layers;
   };
   auto bufs = [&](int i) {
     GdnBufs b = bf;
@@ -959,14 +767,16 @@ void bench_gdn_prefill(int rows, int layers, bool bf16_rows) {
     if (bf16_rows) gdn_gated_norm(o, z_f32, vd, gw, 1e-6f, yv, rows, d, st);
     else gdn_gated_norm(o, proj[i] + C, ld, gw, 1e-6f, yv, rows, d, st);
   };
-  const double conv = graph_us(run_conv);
-  const double prep = graph_us(run_prep);
-  const double recur =
-      rows <= 1024 ? graph_us([&](int i) { gdn_recur(S[i], s_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, o, rows, nullptr, kSkipNever, st); }) : 0.0;
-  const double gnorm = graph_us(run_gnorm);
+  const double conv = layers_us(run_conv);
+  const double prep = layers_us(run_prep);
+  auto run_recur = [&](int i) {
+    gdn_recur(S[i], s_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, o, rows, nullptr, kSkipNever, st);
+  };
+  const double recur = rows <= 1024 ? layers_us(run_recur) : 0.0;
+  const double gnorm = layers_us(run_gnorm);
   bool chunk_ok = true;  // false: no chunked kernel for these rows or this device
   const double chunked =
-      graph_us([&](int i) { chunk_ok &= gdn_chunk(S[i], s_stride, kSlotCur, bufs(i), P, 0, o, rows, st); });
+      layers_us([&](int i) { chunk_ok &= gdn_chunk(S[i], s_stride, kSlotCur, bufs(i), P, 0, o, rows, st); });
   std::printf("prefill, %d rows (%s), us per layer: conv %.1f | prep %.1f |", rows, bf16_rows ? "bf16" : "fp32", conv,
               prep);
   if (rows <= 1024) std::printf(" recurrence %.1f |", recur);
@@ -983,11 +793,11 @@ void bench_gdn_prefill(int rows, int layers, bool bf16_rows) {
                          kSlotCur, bufs(i), kSlotCur, al, dt, P, rows, st, -1, -1, r_step);
   };
   bool fused_ok = true;
-  const double fused = graph_us([&](int i) { fused_ok &= conv_prep(i, 0); });
+  const double fused = layers_us([&](int i) { fused_ok &= conv_prep(i, 0); });
   if (fused_ok) {
     std::printf("  conv+prep fused %.1f (conv + prep %.1f) | rows a block:", fused, conv + prep);
     for (const int r_step : {16, 32, 64, 128})
-      std::printf(" %d %.1f", r_step, graph_us([&](int i) { conv_prep(i, r_step); }));
+      std::printf(" %d %.1f", r_step, layers_us([&](int i) { conv_prep(i, r_step); }));
     std::printf("\n");
   }
   // The layer as a prefill pass runs it (each kernel reads what the one before wrote).
@@ -996,35 +806,19 @@ void bench_gdn_prefill(int rows, int layers, bool bf16_rows) {
       run_conv(i);
       run_prep(i);
     }
-    if (!chunk || !gdn_chunk(S[i], s_stride, kSlotCur, bufs(i), P, 0, o, rows, st))
-      gdn_recur(S[i], s_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, o, rows, nullptr, kSkipNever, st);
+    if (!chunk || !gdn_chunk(S[i], s_stride, kSlotCur, bufs(i), P, 0, o, rows, st)) run_recur(i);
     run_gnorm(i);
   };
-  const double chunk_layer = graph_us([&](int i) { layer(i, true, false); });
-  const double fused_layer = graph_us([&](int i) { layer(i, true, true); });
+  const double chunk_layer = layers_us([&](int i) { layer(i, true, false); });
+  const double fused_layer = layers_us([&](int i) { layer(i, true, true); });
   if (rows <= 1024) {
-    const double seq_layer = graph_us([&](int i) { layer(i, false, false); });
+    const double seq_layer = layers_us([&](int i) { layer(i, false, false); });
     std::printf("  layer in order, us: row by row %.1f | chunked %.1f | chunked, conv+prep fused %.1f\n", seq_layer,
                 chunk_layer, fused_layer);
   } else {
     std::printf("  layer in order, us: chunked %.1f | chunked, conv+prep fused %.1f (%.1f us saved)\n", chunk_layer,
                 fused_layer, chunk_layer - fused_layer);
   }
-  for (int i = 0; i < layers; ++i) {
-    cudaFree(S[i]);
-    cudaFree(W[i]);
-    cudaFree(B[i]);
-    if (bf16_rows) cudaFree(proj16[i]);
-    else cudaFree(proj[i]);
-  }
-  cudaFree(cw);
-  cudaFree(al);
-  cudaFree(dt);
-  cudaFree(gw);
-  cudaFree(o);
-  cudaFree(yv);
-  cudaFree(z_f32);
-  cudaFree(P);
   cudaStreamDestroy(st);
 }
 
@@ -1040,44 +834,23 @@ void bench_gdn(bool big) {
               "%.2f MB a layer\n", big ? "Qwen3.8-27B" : "Qwen3.5-4B", d.nk, d.nv, d.dk, d.dv, layers,
               2.0 * d.nv * d.dv * d.dk * 4 / 1e6);
   const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
+  Buffers mem;
   std::vector<float*> S(layers), W(layers), B(layers);
   GdnBufs bf = GdnBufs::round(16, d);
   for (int i = 0; i < layers; ++i) {
-    CK(cudaMalloc(&S[i], 4 * s_stride * 4));
-    CK(cudaMemset(S[i], 0, 4 * s_stride * 4));
-    CK(cudaMalloc(&W[i], 4 * w_stride * 4));
-    CK(cudaMemset(W[i], 0, 4 * w_stride * 4));
-    CK(cudaMalloc(&B[i], 4 * bf.slot_stride * 4));
+    S[i] = mem.zeroed<float>(4 * s_stride);
+    W[i] = mem.zeroed<float>(4 * w_stride);
+    B[i] = mem.alloc<float>(4 * bf.slot_stride);
   }
-  float *proj, *cw, *al, *dt, *gw, *o;
-  CK(cudaMalloc(&proj, size_t(16) * ld * 4));
-  CK(cudaMemset(proj, 0, size_t(16) * ld * 4));
-  CK(cudaMalloc(&cw, size_t(C) * d.ck * 4));
-  CK(cudaMemset(cw, 0, size_t(C) * d.ck * 4));
-  CK(cudaMalloc(&al, d.nv * 4));
-  CK(cudaMemset(al, 0, d.nv * 4));
-  CK(cudaMalloc(&dt, d.nv * 4));
-  CK(cudaMemset(dt, 0, d.nv * 4));
-  CK(cudaMalloc(&gw, d.dv * 4));
-  CK(cudaMemset(gw, 0, d.dv * 4));
-  CK(cudaMalloc(&o, size_t(16) * vd * 4));
-  DevParams* P;
-  CK(cudaMalloc(&P, sizeof(DevParams)));
-  CK(cudaMemset(P, 0, sizeof(DevParams)));
+  float* proj = mem.zeroed<float>(size_t(16) * ld);
+  float* cw = mem.zeroed<float>(size_t(C) * d.ck);
+  float* al = mem.zeroed<float>(d.nv);
+  float* dt = mem.zeroed<float>(d.nv);
+  float* gw = mem.zeroed<float>(d.dv);
+  float* o = mem.alloc<float>(size_t(16) * vd);
+  DevParams* P = mem.zeroed<DevParams>(1);
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  auto graph_us = [&](auto&& body) {
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-    body();
-    CK(cudaStreamEndCapture(st, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
-    const double ms = time_ms([&] { CK(cudaGraphLaunch(ge, 0)); }, 50);  // time_ms records on stream 0
-    cudaGraphExecDestroy(ge);
-    cudaGraphDestroy(g);
-    return ms * 1e3 / layers;
-  };
   std::printf("us per layer (graph of %d layers): rows | four kernels | one kernel | one kernel, no cluster | plain "
               "(next slot): four | one | one, no cluster\n",
               layers);
@@ -1085,7 +858,7 @@ void bench_gdn(bool big) {
   nocluster_opts.gdn_round_cluster = false;
   for (int rows : {1, 2, 4, 8, 16}) {
     auto four = [&](int next) {
-      return graph_us([&] {
+      return graph_us(st, [&] {
         for (int i = 0; i < layers; ++i) {
           GdnBufs b = bf;
           b.base = B[i];
@@ -1095,7 +868,7 @@ void bench_gdn(bool big) {
                     next >= 0 ? kSkipIfStopped : kSkipNever, st);
           gdn_gated_norm_split(o, proj + C, ld, gw, 1e-6f, rows, d, BL(st));
         }
-      });
+      }, 50) / layers;
     };
     bool ran = true;  // false: rows the one-kernel path does not take
     // cluster: the GPU's own form (clusters of blocks on sm_90 and later); false: one CTA a head, what GPUs before
@@ -1103,14 +876,14 @@ void bench_gdn(bool big) {
     auto one = [&](int next, bool cluster) {
       Launch l = BL(st);
       if (!cluster) l.opt = &nocluster_opts;
-      return graph_us([&] {
+      return graph_us(st, [&] {
         for (int i = 0; i < layers; ++i) {
           GdnBufs b = bf;
           b.base = B[i];
           ran &= gdn_round(proj, ld, cw, W[i], w_stride, S[i], s_stride, next, al, dt, gw, 1e-6f, b, P, rows, nullptr,
                            l);
         }
-      });
+      }, 50) / layers;
     };
     const double a = four(-1), b = one(-1, true), n = one(-1, false);
     if (!ran) {
@@ -1135,14 +908,14 @@ void bench_gdn(bool big) {
 
 std::vector<Benchmark> attention_benchmarks() {
   return {
-      {"attn", "[NH [SPLITS [CTX [NKV HD]]]]", "decode attention by context length, against a read of the K/V", kScratch,
-       [](int c, char** v) { return bench_attn(c, v), 0; }},
+      {"attn", "[NH [SPLITS [CTX [NKV HD]]]]", "decode attention by context length, against a read of the K/V",
+       kScratch, [](int c, char** v) { return bench_attn(c, v), 0; }},
       {"attnhost", "[NH NKV CTX]", "a round's attention over an FP8 cache in host memory", kScratch,
        [](int c, char** v) { return bench_attn_host(c, v), 0; }},
       {"flash", "[NH NKV TOKENS CHUNK [HD [WINDOW]]]", "prefill attention of one long prompt, pass by pass", kScratch,
        [](int c, char** v) { return bench_flash(c, v, false), 0; }},
-      {"flash_pack", "[NH NKV TOKENS CHUNK [HD [WINDOW]]]", "the same passes: a query head a block against two", kScratch,
-       [](int c, char** v) { return bench_flash(c, v, true), 0; }},
+      {"flash_pack", "[NH NKV TOKENS CHUNK [HD [WINDOW]]]", "the same passes: a query head a block against two",
+       kScratch, [](int c, char** v) { return bench_flash(c, v, true), 0; }},
       {"strata", "[NH NKV CTX ROWS BITS]", "a round's strata attention over a long context", kScratch,
        [](int c, char** v) { return bench_strata(c, v), 0; }},
       {"qsa", "[ROWS...] [KEY=VALUE...]", "indexed attention (QSA) at 6K..1M positions", kScratch,

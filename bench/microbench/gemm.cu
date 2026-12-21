@@ -21,21 +21,14 @@ const Shape kShapes[] = {{"attn qkv", 10240, 2560}, {"gdn in", 12352, 2560},    
 // Copies of a weight matrix, more than L2 holds together, so a GEMM reads its
 // weights from DRAM: zeros, or random values.
 struct Weights {
+  Buffers mem;
   std::vector<bf16*> copies;
   size_t i = 0;
   Weights(const Shape& s, bool random = false) {
-    const size_t bytes = size_t(s.N) * s.K * 2;
-    const size_t n = (512ull << 20) / bytes + 1;  // > 512 MB in total
-    for (size_t k = 0; k < n; ++k) {
-      bf16* w;
-      CK(cudaMalloc(&w, bytes));
-      if (random) k_fill_bf16<<<1024, 256>>>(w, bytes / 2, 101u + uint32_t(k), -0.05f, 0.1f);
-      else CK(cudaMemset(w, 0, bytes));
-      copies.push_back(w);
-    }
-  }
-  ~Weights() {
-    for (auto* w : copies) cudaFree(w);
+    const size_t values = size_t(s.N) * s.K;
+    const size_t n = (512ull << 20) / (values * sizeof(bf16)) + 1;  // > 512 MB in total
+    for (size_t k = 0; k < n; ++k)
+      copies.push_back(random ? mem.bf16s(values, 101u + uint32_t(k), -0.05f, 0.1f) : mem.zeroed<bf16>(values));
   }
   bf16* next() { return copies[i++ % copies.size()]; }
 };
@@ -46,10 +39,9 @@ void bench_gemm() {
               "mma GB/s (us)");
   for (const auto& s : kShapes) {
     Weights W(s);
-    float *x, *y;
-    CK(cudaMalloc(&x, size_t(2048) * s.K * 4));
-    CK(cudaMemset(x, 0, size_t(2048) * s.K * 4));
-    CK(cudaMalloc(&y, size_t(2048) * s.N * 4));
+    Buffers mem;
+    float* x = mem.zeroed<float>(size_t(2048) * s.K);
+    float* y = mem.alloc<float>(size_t(2048) * s.N);
     const double gb = double(s.N) * s.K * 2 / 1e9;
     for (int rows : {1, 2, 4, 8, 16, 64, 256, 512, 1024, 2048}) {
       auto fmt = [&](double ms) {
@@ -68,8 +60,6 @@ void bench_gemm() {
       if (rows >= 16) c = fmt(time_ms([&] { gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0)); }, 10));
       std::printf("%-14s %6d %5d r%-3d | %-20s %-20s %-20s\n", s.name, s.N, s.K, rows, a.c_str(), b.c_str(), c.c_str());
     }
-    CK(cudaFree(x));
-    CK(cudaFree(y));
   }
 }
 
@@ -80,10 +70,9 @@ void bench_skinny() {
   std::printf("\n");
   for (const auto& s : kShapes) {
     Weights W(s);
-    float *x, *y;
-    CK(cudaMalloc(&x, size_t(16) * s.K * 4));
-    CK(cudaMemset(x, 0, size_t(16) * s.K * 4));
-    CK(cudaMalloc(&y, size_t(16) * s.N * 4));
+    Buffers mem;
+    float* x = mem.zeroed<float>(size_t(16) * s.K);
+    float* y = mem.alloc<float>(size_t(16) * s.N);
     const double gb = double(s.N) * s.K * 2 / 1e9;
     for (int rows : {1, 4, 8, 16}) {
       std::printf("%-14s r%-4d", s.name, rows);
@@ -93,8 +82,6 @@ void bench_skinny() {
       }
       std::printf("\n");
     }
-    CK(cudaFree(x));
-    CK(cudaFree(y));
   }
 }
 
@@ -122,10 +109,9 @@ void bench_mt(int argc, char** argv) {
                 kMtConfigs[c].unroll, kMtConfigs[c].parts);
   for (const auto& s : kRowsShapes) {
     Weights W(s, true);
-    float *x, *y;
-    CK(cudaMalloc(&x, size_t(max_rows) * s.K * 4));
-    k_fill_f<<<64, 256>>>(x, size_t(max_rows) * s.K, 7u, -1.f, 2.f);
-    CK(cudaMalloc(&y, size_t(max_rows) * s.N * 4));
+    Buffers mem;
+    float* x = mem.floats(size_t(max_rows) * s.K, 7u, -1.f, 2.f);
+    float* y = mem.alloc<float>(size_t(max_rows) * s.N);
     const double gb = double(s.N) * s.K * 2 / 1e9;
     for (int rows : rows_list) {
       auto cell = [&](double ms) { std::printf(" %7.1f (%3.0f)", ms * 1e3, gb / (ms / 1e3)); };
@@ -147,8 +133,6 @@ void bench_mt(int argc, char** argv) {
       std::printf("\n");
       std::fflush(stdout);
     }
-    CK(cudaFree(x));
-    CK(cudaFree(y));
   }
 }
 
@@ -167,15 +151,6 @@ void bench_fp4cfgs(int argc, char** argv) {
   const int N = std::atoi(argv[2]), K = std::atoi(argv[3]), calls = 24;
   std::vector<int> rows_list = {1, 2, 4, 8, 12, 16}, only;
   double hold = 0;
-  auto ints = [](const char* s) {
-    std::vector<int> v;
-    for (const char* p = s; *p;) {
-      char* e;
-      v.push_back(int(std::strtol(p, &e, 10)));
-      p = *e ? e + 1 : e;
-    }
-    return v;
-  };
   for (int a = 4; a < argc; ++a) {
     const std::string arg = argv[a];
     if (arg.rfind("cfgs=", 0) == 0) only = ints(argv[a] + 5);
@@ -195,42 +170,16 @@ void bench_fp4cfgs(int argc, char** argv) {
   if (!bench_scratch_reserve(16, K, parts)) std::exit(2);
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  const size_t qb = size_t(N) * K / 2, sb = size_t(N) * K / 16;
-  const int copies = int(std::clamp<size_t>((768ull << 20) / (qb + sb) + 1, 2, calls));
-  std::vector<uint8_t*> Q(copies), S(copies);
-  for (int i = 0; i < copies; ++i) {
-    CK(cudaMalloc(&Q[i], qb + sb));
-    CK(cudaMemset(Q[i], 0x11, qb));
-    S[i] = Q[i] + qb;
-    CK(cudaMemset(S[i], 0x38, sb));
-  }
-  float *rs, *x, *y;
-  CK(cudaMalloc(&rs, size_t(N) * 4));
-  CK(cudaMemset(rs, 0, size_t(N) * 4));
-  CK(cudaMalloc(&x, size_t(16) * K * 4));
-  CK(cudaMemset(x, 0, size_t(16) * K * 4));
-  CK(cudaMalloc(&y, size_t(16) * N * 4));
-  auto graph_us = [&](auto&& body) {
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-    body();
-    CK(cudaStreamEndCapture(st, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
-    const double ms = time_ms([&] { CK(cudaGraphLaunch(ge, 0)); }, 30);  // time_ms's events are on stream 0
-    cudaGraphExecDestroy(ge);
-    cudaGraphDestroy(g);
-    return ms * 1e3 / calls;
-  };
+  Buffers mem;
+  const size_t bytes = size_t(N) * K * 9 / 16;
+  const int copies = int(std::clamp<size_t>((768ull << 20) / bytes + 1, 2, calls));
+  const Fp4Copies w = fp4_copies(mem, N, K, copies);
+  float* x = mem.zeroed<float>(size_t(16) * K);
+  float* y = mem.alloc<float>(size_t(16) * N);
   // `hold` seconds of the graph back to back, three in flight: us a call over the last three quarters, and NVML's
   // SM clock (mean, lowest) and board power (mean) sampled every 50 ms over them.
   auto held = [&](auto&& body) {
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-    body();
-    CK(cudaStreamEndCapture(st, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
+    const Graph graph(st, body);
     cudaEvent_t ev[3], t0, t1;
     for (auto& e : ev) CK(cudaEventCreate(&e));
     CK(cudaEventCreate(&t0));
@@ -244,7 +193,7 @@ void bench_fp4cfgs(int argc, char** argv) {
     int samples = 0;
     while (since() < hold) {
       if (launched >= 3) CK(cudaEventSynchronize(ev[launched % 3]));
-      CK(cudaGraphLaunch(ge, st));
+      graph.launch();
       CK(cudaEventRecord(ev[launched % 3], st));
       ++launched;
       const double now = since();
@@ -266,8 +215,6 @@ void bench_fp4cfgs(int argc, char** argv) {
     for (auto& e : ev) cudaEventDestroy(e);
     cudaEventDestroy(t0);
     cudaEventDestroy(t1);
-    cudaGraphExecDestroy(ge);
-    cudaGraphDestroy(g);
     struct Held {
       double us, mhz, mhz_min, watts;
     };
@@ -275,16 +222,16 @@ void bench_fp4cfgs(int argc, char** argv) {
     return Held{graphs ? ms * 1e3 / (double(graphs) * calls) : 0.0, samples ? mhz_sum / samples : 0.0,
                 samples ? double(mhz_min) : 0.0, samples ? w_sum / samples : 0.0};
   };
-  const double gb = double(qb + sb) / 1e3;
+  const double gb = double(bytes) / 1e3;
   std::printf("%d x %d (%.1f MB, %d copies), GB/s by rows; span chunks nt warps unroll bn cw stages split wa\n", N, K,
-              (qb + sb) / 1e6, copies);
+              bytes / 1e6, copies);
   for (int c = 0; c < kFp4ConfigCount; ++c) {
     const Fp4Config& f = kFp4Configs[c];
     if (K % f.span || (!only.empty() && std::find(only.begin(), only.end(), c) == only.end())) continue;
     auto body = [&](int rows) {
       return [&, rows] {
         for (int i = 0; i < calls; ++i)  // staged input
-          gemm_fp4_skinny_cfg(c, nullptr, K, Q[i % copies], S[i % copies], rs, N, K, y, N, rows, false, BL(st));
+          gemm_fp4_skinny_cfg(c, nullptr, K, w.q[i % copies], w.s[i % copies], w.rs, N, K, y, N, rows, false, BL(st));
       };
     };
     const auto keys = [&] {
@@ -304,17 +251,13 @@ void bench_fp4cfgs(int argc, char** argv) {
     }
     keys();
     for (int rows : rows_list) {
-      const double us = graph_us(body(rows));
+      const double us = graph_us(st, body(rows), 30) / calls;
       CK(cudaGetLastError());
       std::printf(" r%-2d %5.0f", rows, gb / us);
     }
     std::printf("\n");
     std::fflush(stdout);
   }
-  for (auto* q : Q) cudaFree(q);
-  cudaFree(rs);
-  cudaFree(x);
-  cudaFree(y);
 }
 
 // A round's NVFP4 GEMM of many rows (gemm_fp4_rows: up to four 16-row tiles a weight decode)
@@ -329,72 +272,45 @@ void bench_fp4rows(int argc, char** argv) {
   }
   // Up to 64 rows staged at once (gemm_fp4_rows), 16 at a time otherwise (any K: the scratch grows to it).
   if (!bench_scratch_reserve(64, K)) std::exit(2);
-  cudaStream_t st;  // captured on, launched on stream 0 (time_ms's events)
+  cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  const size_t qb = size_t(N) * K / 2, sb = size_t(N) * K / 16;
-  std::vector<uint8_t*> Q(calls), S(calls);
-  for (int i = 0; i < calls; ++i) {
-    CK(cudaMalloc(&Q[i], qb + sb));
-    CK(cudaMemset(Q[i], 0x11, qb));
-    S[i] = Q[i] + qb;
-    CK(cudaMemset(S[i], 0x38, sb));
-  }
-  float *rs, *x, *y;
-  CK(cudaMalloc(&rs, size_t(N) * 4));
-  CK(cudaMemset(rs, 0, size_t(N) * 4));
-  CK(cudaMalloc(&x, size_t(64) * K * 4));
-  CK(cudaMemset(x, 0, size_t(64) * K * 4));
-  CK(cudaMalloc(&y, size_t(64) * N * 4));
-  auto graph_us = [&](auto&& body) {
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-    body();
-    CK(cudaStreamEndCapture(st, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
-    const double ms = time_ms([&] { CK(cudaGraphLaunch(ge, 0)); }, 30);
-    cudaGraphExecDestroy(ge);
-    cudaGraphDestroy(g);
-    return ms * 1e3 / calls;
-  };
-  const double gb = double(qb + sb) / 1e3;
-  std::printf("%d x %d (%.1f MB): us a call (GB/s of weights)\n", N, K, (qb + sb) / 1e6);
+  Buffers mem;
+  const Fp4Copies w = fp4_copies(mem, N, K, calls);
+  float* x = mem.zeroed<float>(size_t(64) * K);
+  float* y = mem.alloc<float>(size_t(64) * N);
+  const double gb = double(w.bytes) / 1e3;
+  std::printf("%d x %d (%.1f MB): us a call (GB/s of weights)\n", N, K, w.bytes / 1e6);
   // W4A4 (NVFP4 activations on the FP4 tensor cores, sm_120a): the rows quantized, then the GEMM
   uint8_t *aq = nullptr, *as = nullptr;
   float* ainv = nullptr;
   const bool w4a4 = gemm_w4a4_supported();
   if (w4a4) {
-    CK(cudaMalloc(&aq, size_t(64) * K / 2));
-    CK(cudaMalloc(&as, size_t(64) * K / 16));
-    CK(cudaMalloc(&ainv, 64 * 4));
+    aq = mem.alloc<uint8_t>(size_t(64) * K / 2);
+    as = mem.alloc<uint8_t>(size_t(64) * K / 16);
+    ainv = mem.alloc<float>(64);
   }
   std::printf("rows | many rows       | 16 at a time    | W4A4 (rows in 4 bits)\n");
   for (int rows : {1, 16, 24, 32, 40, 48, 64}) {
-    const double many = graph_us([&] {
-      for (int i = 0; i < calls; ++i) gemm_fp4_rows(x, K, Q[i], S[i], rs, N, K, y, N, rows, false, BL(st));
-    });
-    const double slices = graph_us([&] {
+    const double many = graph_us(st, [&] {
+      for (int i = 0; i < calls; ++i) gemm_fp4_rows(x, K, w.q[i], w.s[i], w.rs, N, K, y, N, rows, false, BL(st));
+    }, 30) / calls;
+    const double slices = graph_us(st, [&] {
       for (int i = 0; i < calls; ++i)
         for (int r0 = 0; r0 < rows; r0 += 16)
-          gemm_fp4(x + size_t(r0) * K, K, Q[i], S[i], rs, N, K, y + size_t(r0) * N, N, std::min(16, rows - r0), false,
-                   BL(st));
-    });
-    const double a4 = !w4a4 ? 0.0 : graph_us([&] {
+          gemm_fp4(x + size_t(r0) * K, K, w.q[i], w.s[i], w.rs, N, K, y + size_t(r0) * N, N, std::min(16, rows - r0),
+                   false, BL(st));
+    }, 30) / calls;
+    const double a4 = !w4a4 ? 0.0 : graph_us(st, [&] {
       for (int i = 0; i < calls; ++i) {
         quantize_rows_nvfp4(x, K, rows, K, aq, as, ainv, st);
-        gemm_w4a4(aq, as, ainv, Q[i], S[i], rs, N, K, y, N, rows, false, st);
+        gemm_w4a4(aq, as, ainv, w.q[i], w.s[i], w.rs, N, K, y, N, rows, false, st);
       }
-    });
+    }, 30) / calls;
     CK(cudaGetLastError());
     std::printf("%4d | %7.1f (%5.0f) | %7.1f (%5.0f) | %7.1f (%5.0f)\n", rows, many, gb / many, slices, gb / slices, a4,
                 a4 > 0 ? gb / a4 : 0.0);
     std::fflush(stdout);
   }
-  for (void* p : {(void*)aq, (void*)as, (void*)ainv}) cudaFree(p);
-  for (auto* q : Q) cudaFree(q);
-  cudaFree(rs);
-  cudaFree(x);
-  cudaFree(y);
 }
 
 // The decode GEMMs as a round runs them (NVFP4, input already split, one
@@ -414,51 +330,26 @@ void bench_decode() {
   const int calls = 24;
   int sms = 0;
   CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-  unsigned* sink;
-  CK(cudaMalloc(&sink, 4));
+  Buffers sinks;
+  unsigned* sink = sinks.alloc<unsigned>(1);
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  auto graph_us = [&](auto&& body) {
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-    body();
-    CK(cudaStreamEndCapture(st, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
-    const double ms = time_ms([&] { CK(cudaGraphLaunch(ge, 0)); }, 30);
-    cudaGraphExecDestroy(ge);
-    cudaGraphDestroy(g);
-    return ms * 1e3 / calls;
-  };
   std::printf("us per call (graph of %d), rows 1     |  GEMM    GB/s |  read    GB/s | GEMM - read\n", calls);
   for (const auto& d : shapes) {
-    const size_t qb = size_t(d.N) * d.K / 2, sb = size_t(d.N) * d.K / 16;
-    std::vector<uint8_t*> Q(calls), S(calls);
-    for (int i = 0; i < calls; ++i) {
-      CK(cudaMalloc(&Q[i], qb + sb));
-      CK(cudaMemset(Q[i], 0x11, qb));
-      S[i] = Q[i] + qb;
-      CK(cudaMemset(S[i], 0x38, sb));
-    }
-    float *rs, *y;
-    CK(cudaMalloc(&rs, size_t(d.N) * 4));
-    CK(cudaMemset(rs, 0, size_t(d.N) * 4));
-    CK(cudaMalloc(&y, size_t(16) * d.N * 4));
-    const double gemm = graph_us([&] {
-      for (int i = 0; i < calls; ++i) gemm_fp4_presplit(Q[i], S[i], rs, d.N, d.K, y, d.N, 1, true, BL(st));
-    });
-    const double read = graph_us([&] {
+    Buffers mem;
+    const Fp4Copies w = fp4_copies(mem, d.N, d.K, calls);
+    float* y = mem.alloc<float>(size_t(16) * d.N);
+    const double gemm = graph_us(st, [&] {
+      for (int i = 0; i < calls; ++i) gemm_fp4_presplit(w.q[i], w.s[i], w.rs, d.N, d.K, y, d.N, 1, true, BL(st));
+    }, 30) / calls;
+    const double read = graph_us(st, [&] {
       for (int i = 0; i < calls; ++i)
-        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(Q[i]), (qb + sb) / 16, sink);
-    });
-    const double gb = double(qb + sb) / 1e3;  // bytes / 1e3 / us = GB/s
+        k_read<<<sms * 8, 256, 0, st>>>(reinterpret_cast<const uint4*>(w.q[i]), w.bytes / 16, sink);
+    }, 30) / calls;
+    const double gb = double(w.bytes) / 1e3;  // bytes / 1e3 / us = GB/s
     std::printf("%-12s %6d x %5d %5.1f MB | %5.1f %5.0f  | %5.1f %5.0f  | %+5.1f\n", d.name, d.N, d.K,
-                (qb + sb) / 1e6, gemm, gb / gemm, read, gb / read, gemm - read);
-    for (auto* q : Q) cudaFree(q);
-    cudaFree(rs);
-    cudaFree(y);
+                w.bytes / 1e6, gemm, gb / gemm, read, gb / read, gemm - read);
   }
-  cudaFree(sink);
 }
 
 // The prefill GEMM's configurations (gemm_tc cfg) by shape and rows, TFLOPS,
@@ -472,18 +363,13 @@ void bench_tc() {
   for (const auto& s : kShapes) {
     if (s.N == 248320) continue;
     Weights W(s, true);
+    Buffers mem;
     const size_t qb = size_t(s.N) * s.K / 2, sb = size_t(s.N) * s.K / 16;
-    uint8_t *q, *sc;
-    float *rs, *x, *y;
-    CK(cudaMalloc(&q, qb));
-    k_fill<<<1024, 256>>>(q, qb, 7u, 0, 0);
-    CK(cudaMalloc(&sc, sb));
-    k_fill<<<1024, 256>>>(sc, sb, 13u, 0x28, 0x18);  // e4m3 scales around 0.125 .. 1
-    CK(cudaMalloc(&rs, size_t(s.N) * 4));
-    k_fill_f<<<64, 256>>>(rs, size_t(s.N), 17u, 0.01f, 0.01f);
-    CK(cudaMalloc(&x, size_t(2048) * s.K * 4));
-    k_fill_f<<<1024, 256>>>(x, size_t(2048) * s.K, 19u, -2.f, 4.f);
-    CK(cudaMalloc(&y, size_t(2048) * s.N * 4));
+    uint8_t* q = mem.bytes(qb, 7u);
+    uint8_t* sc = mem.bytes(sb, 13u, 0x28, 0x18);  // e4m3 scales around 0.125 .. 1
+    float* rs = mem.floats(size_t(s.N), 17u, 0.01f, 0.01f);
+    float* x = mem.floats(size_t(2048) * s.K, 19u, -2.f, 4.f);
+    float* y = mem.alloc<float>(size_t(2048) * s.N);
     for (int rows : {32, 64, 128, 256, 512, 1024, 2048}) {
       std::printf("%-14s r%-5d", s.name, rows);
       const double tf = 2.0 * rows * s.N * s.K / 1e12;
@@ -498,11 +384,6 @@ void bench_tc() {
         std::printf(fp4 ? "\n" : "  |");
       }
     }
-    cudaFree(q);
-    cudaFree(sc);
-    cudaFree(rs);
-    cudaFree(x);
-    cudaFree(y);
   }
 }
 
@@ -515,9 +396,7 @@ void bench_tcg(int argc, char** argv) {
                           {"31B gate|up", 43008, 5376}, {"31B down", 5376, 21504}, {"E4B qkv", 3072, 2560},
                           {"E4B gate|up", 20480, 2560}, {"E4B down", 2560, 10240}, {"E2B gate|up", 12288, 1536},
                           {"E2B down", 1536, 6144}};
-  std::vector<int> rows_list;
-  for (int i = 2; i < argc; ++i) rows_list.push_back(std::atoi(argv[i]));
-  if (rows_list.empty()) rows_list = {24, 48, 64, 96, 128, 160, 192, 256};
+  const std::vector<int> rows_list = ints_from(argc, argv, 2, {24, 48, 64, 96, 128, 160, 192, 256});
   const int max_rows = *std::max_element(rows_list.begin(), rows_list.end());
   int max_k = 0;
   for (const auto& s : shapes) max_k = std::max(max_k, s.K);
@@ -529,10 +408,9 @@ void bench_tcg(int argc, char** argv) {
   std::printf("us a call (GB/s of weights): auto, then cfg 0..%d\n", kTcConfigs - 1);
   for (const auto& s : shapes) {
     Weights W(s, true);
-    float *x, *y;
-    CK(cudaMalloc(&x, size_t(max_rows) * s.K * 4));
-    k_fill_f<<<1024, 256>>>(x, size_t(max_rows) * s.K, 19u, -2.f, 4.f);
-    CK(cudaMalloc(&y, size_t(max_rows) * s.N * 4));
+    Buffers mem;
+    float* x = mem.floats(size_t(max_rows) * s.K, 19u, -2.f, 4.f);
+    float* y = mem.alloc<float>(size_t(max_rows) * s.N);
     const double gb = double(s.N) * s.K * 2 / 1e9;
     for (int rows : rows_list) {
       std::printf("%-12s r%-4d", s.name, rows);
@@ -543,8 +421,6 @@ void bench_tcg(int argc, char** argv) {
       }
       std::printf("\n");
     }
-    cudaFree(x);
-    cudaFree(y);
   }
 }
 
@@ -559,17 +435,8 @@ void bench_w4a4(const char* rows_arg) {
     std::printf("no W4A4 GEMM on this device or build\n");
     return;
   }
-  std::vector<int> row_list = {512, 1024, 2048, 4096};
-  if (rows_arg) {
-    row_list.clear();
-    for (const char* p = rows_arg; *p;) {
-      const int r = std::atoi(p);
-      if (r >= 1) row_list.push_back(r);
-      while (*p && *p != ',') ++p;
-      if (*p == ',') ++p;
-    }
-  }
-  if (row_list.empty()) {
+  const std::vector<int> row_list = ints(rows_arg ? rows_arg : "512,1024,2048,4096");
+  if (row_list.empty() || *std::min_element(row_list.begin(), row_list.end()) < 1) {
     std::printf("usage: cuda_bench w4a4 [ROWS,ROWS,...]  (ROWS >= 1)\n");
     std::exit(2);
   }
@@ -589,21 +456,15 @@ void bench_w4a4(const char* rows_arg) {
   for (const auto& sh : shapes) max_k = std::max(max_k, sh.K);
   bench_scratch_reserve(*std::max_element(row_list.begin(), row_list.end()), max_k);
   for (const auto& sh : shapes) {
-    const size_t qb = size_t(sh.N) * sh.K / 2, sb = size_t(sh.N) * sh.K / 16;
-    uint8_t *q, *sc, *aq, *as;
-    float *rs, *x, *y, *ainv;
-    CK(cudaMalloc(&q, qb));
-    CK(cudaMemset(q, 0x37, qb));
-    CK(cudaMalloc(&sc, sb));
-    CK(cudaMemset(sc, 0x38, sb));
-    CK(cudaMalloc(&rs, size_t(sh.N) * 4));
-    CK(cudaMemset(rs, 0, size_t(sh.N) * 4));
-    CK(cudaMalloc(&x, size_t(buf_rows) * sh.K * 4));
-    CK(cudaMemset(x, 0x3f, size_t(buf_rows) * sh.K * 4));  // 0.747 each
-    CK(cudaMalloc(&aq, size_t(buf_rows) * sh.K / 2));
-    CK(cudaMalloc(&as, size_t(buf_rows) * sh.K / 16));
-    CK(cudaMalloc(&ainv, size_t(buf_rows) * 4));
-    CK(cudaMalloc(&y, size_t(buf_rows) * sh.N * 4));
+    Buffers mem;
+    const Fp4Copies w = fp4_copies(mem, sh.N, sh.K, 1, 0x37);
+    const uint8_t *q = w.q[0], *sc = w.s[0];
+    const float* rs = w.rs;
+    float* x = mem.filled<float>(size_t(buf_rows) * sh.K, 0x3f);  // 0.747 each
+    uint8_t* aq = mem.alloc<uint8_t>(size_t(buf_rows) * sh.K / 2);
+    uint8_t* as = mem.alloc<uint8_t>(size_t(buf_rows) * sh.K / 16);
+    float* ainv = mem.alloc<float>(size_t(buf_rows));
+    float* y = mem.alloc<float>(size_t(buf_rows) * sh.N);
     if (!warmed) {  // the clocks up before the first timing
       for (int i = 0; i < 200; ++i) gemm_w4a4(aq, as, ainv, q, sc, rs, sh.N, sh.K, y, sh.N, kWarmRows, true, 0);
       CK(cudaDeviceSynchronize());
@@ -627,8 +488,6 @@ void bench_w4a4(const char* rows_arg) {
       const double qt = time_ms([&] { quantize_rows_nvfp4(x, sh.K, rows, sh.K, aq, as, ainv, 0); }, 10);
       std::printf(" | q %5.1f us  (%.0f -> %.0f us)\n", qt * 1e3, a * 1e3, b * 1e3);
     }
-    for (void* p : {(void*)q, (void*)sc, (void*)rs, (void*)x, (void*)aq, (void*)as, (void*)ainv, (void*)y})
-      cudaFree(p);
   }
 }
 
@@ -640,37 +499,25 @@ void bench_w4a4_glu(const char* rows_arg) {
     std::printf("no W4A4 GEMM on this device or build\n");
     return;
   }
-  std::vector<int> row_list = {17, 24, 32, 48, 64, 96, 128, 160, 192, 224, 256, 320, 384, 448, 512, 1024};
-  if (rows_arg) {
-    row_list.clear();
-    for (const char* p = rows_arg; *p;) {
-      const int r = std::atoi(p);
-      if (r >= 1 && r <= 4096) row_list.push_back(r);
-      while (*p && *p != ',') ++p;
-      if (*p == ',') ++p;
-    }
-  }
   constexpr int kMaxRows = 4096;
+  const std::vector<int> row_list =
+      ints(rows_arg ? rows_arg : "17,24,32,48,64,96,128,160,192,224,256,320,384,448,512,1024");
+  if (row_list.empty() || *std::min_element(row_list.begin(), row_list.end()) < 1 ||
+      *std::max_element(row_list.begin(), row_list.end()) > kMaxRows) {
+    std::printf("usage: cuda_bench w4a4glu [ROWS,ROWS,...]  (ROWS 1..%d)\n", kMaxRows);
+    std::exit(2);
+  }
   const Shape shapes[] = {{"4B gate|up", 18432, 2560}, {"27B gate|up", 34816, 5120}, {"Muse gate|up", 39936, 6656}};
   for (const auto& sh : shapes) {
-    const size_t qb = size_t(sh.N) * sh.K / 2, sb = size_t(sh.N) * sh.K / 16;
-    uint8_t *q, *sc, *aq, *as;
-    float *rs, *ainv, *amax;
-    bf16* glu;
-    CK(cudaMalloc(&q, qb));
-    CK(cudaMemset(q, 0x37, qb));
-    CK(cudaMalloc(&sc, sb));
-    CK(cudaMemset(sc, 0x38, sb));
-    CK(cudaMalloc(&rs, size_t(sh.N) * 4));
-    CK(cudaMemset(rs, 0, size_t(sh.N) * 4));
-    CK(cudaMalloc(&aq, size_t(kMaxRows) * sh.K / 2));
-    CK(cudaMemset(aq, 0x25, size_t(kMaxRows) * sh.K / 2));
-    CK(cudaMalloc(&as, size_t(kMaxRows) * sh.K / 16));
-    CK(cudaMemset(as, 0x38, size_t(kMaxRows) * sh.K / 16));
-    CK(cudaMalloc(&ainv, kMaxRows * 4));
-    CK(cudaMemset(ainv, 0, kMaxRows * 4));
-    CK(cudaMalloc(&amax, kMaxRows * 4));
-    CK(cudaMalloc(&glu, size_t(kMaxRows) * (sh.N / 2) * sizeof(bf16)));
+    Buffers mem;
+    const Fp4Copies w = fp4_copies(mem, sh.N, sh.K, 1, 0x37);
+    const uint8_t *q = w.q[0], *sc = w.s[0];
+    const float* rs = w.rs;
+    uint8_t* aq = mem.filled<uint8_t>(size_t(kMaxRows) * sh.K / 2, 0x25);
+    uint8_t* as = mem.filled<uint8_t>(size_t(kMaxRows) * sh.K / 16, 0x38);
+    float* ainv = mem.zeroed<float>(kMaxRows);
+    float* amax = mem.alloc<float>(kMaxRows);
+    bf16* glu = mem.alloc<bf16>(size_t(kMaxRows) * (sh.N / 2));
     auto run = [&](int rows, int cfg) {
       gemm_w4a4(aq, as, ainv, q, sc, rs, sh.N, sh.K, nullptr, sh.N, rows, false, 0, cfg, glu, amax);
     };
@@ -681,8 +528,6 @@ void bench_w4a4_glu(const char* rows_arg) {
       for (int cfg : {0, 2, 3, 4}) std::printf(" cfg%d %7.1f us", cfg, time_ms([&] { run(rows, cfg); }, 20) * 1e3);
       std::printf("\n");
     }
-    for (void* p : {(void*)q, (void*)sc, (void*)rs, (void*)aq, (void*)as, (void*)ainv, (void*)amax, (void*)glu})
-      cudaFree(p);
   }
 }
 
@@ -701,28 +546,19 @@ void bench_place(int argc, char** argv) {
   }
   constexpr int kPlacements = 8;
   const size_t page = size_t(2) << 20, sbytes = scratch_bytes(16, kmax, false, false, true, true, 0);
-  char* region = nullptr;
-  CK(cudaMalloc(&region, sbytes + 2 * page));
+  Buffers mem;
+  uint8_t* region = mem.alloc<uint8_t>(sbytes + 2 * page);
   const uintptr_t base = (reinterpret_cast<uintptr_t>(region) + page - 1) / page * page;
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  float* y = nullptr;
   KernelOptions off = g_bench_opts, on = g_bench_opts;
   off.skinny_l1 = 0;
   on.skinny_l1 = 1;
-  // us a launch of `launches` calls of f(i) as one graph (captured as the engine captures a round's): the median of
-  // three timings of three replays
-  auto graph_us = [&](int launches, auto&& f) {
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    for (int i = 0; i < launches; ++i) f(i);
-    CK(cudaStreamEndCapture(st, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
+  // us a launch of `launches` calls of f(i) as one graph: the median of three timings of three replays
+  auto launch_us = [&](int launches, auto&& f) {
+    const Graph graph(st, [&] { for (int i = 0; i < launches; ++i) f(i); });
     double t[3];
-    for (double& v : t) v = time_ms([&] { CK(cudaGraphLaunch(ge, 0)); }, 3) * 1e3 / launches;
-    CK(cudaGraphExecDestroy(ge));
-    CK(cudaGraphDestroy(g));
+    for (double& v : t) v = 1e3 * time_ms([&] { graph.launch(); }, 3, st) / launches;
     std::sort(t, t + 3);
     return t[1];
   };
@@ -743,15 +579,12 @@ void bench_place(int argc, char** argv) {
       std::printf("%s: not a shape this scratch takes\n", arg.c_str());
       continue;
     }
-    CK(cudaMalloc(&y, size_t(16) * N * 4));
+    Buffers shape;
+    float* y = shape.alloc<float>(size_t(16) * N);
     std::vector<bf16*> W;  // bf16 copies past the L2
     const size_t wbytes = size_t(N) * K * 2;
-    for (size_t i = 0, copies = std::max<size_t>(2, (size_t(384) << 20) / wbytes + 1); i < copies; ++i) {
-      bf16* w = nullptr;
-      CK(cudaMalloc(&w, wbytes));
-      k_fill_bf16<<<1024, 256>>>(w, size_t(N) * K, 11u + uint32_t(i), -0.05f, 0.1f);
-      W.push_back(w);
-    }
+    for (size_t i = 0, copies = std::max<size_t>(2, (size_t(384) << 20) / wbytes + 1); i < copies; ++i)
+      W.push_back(shape.bf16s(size_t(N) * K, 11u + uint32_t(i), -0.05f, 0.1f));
     // times[rows][0 the driver's carveout, 1 skinny_l1][placement]
     const int rows_of[] = {1, 4, 8, 16};
     std::vector<std::vector<std::vector<double>>> times(4, std::vector<std::vector<double>>(2));
@@ -769,7 +602,7 @@ void bench_place(int argc, char** argv) {
           for (int m = 0; m < 2; ++m) {
             const int l1 = (rep + m) % 2;
             const Launch L{st, &sc, l1 ? &on : &off};
-            t[l1].push_back(graph_us(launches, [&](int i) {
+            t[l1].push_back(launch_us(launches, [&](int i) {
               gemm_skinny_cfg(cfg, nullptr, K, W[size_t(i) % W.size()], N, K, y, N, rows, false, L);
             }));
           }
@@ -790,11 +623,8 @@ void bench_place(int argc, char** argv) {
                   gemm_skinny_l1(g_bench_opts.tuning, N, K, rows, listed) ? "skinny_l1" : "driver's");
     }
     std::fflush(stdout);
-    for (bf16* w : W) cudaFree(w);
-    cudaFree(y);
   }
   cudaStreamDestroy(st);
-  cudaFree(region);
 }
 
 // Where a round set's planes lie (lay_out): the 1..16-row GEMM on inputs a producer left there (gemm_presplit).
@@ -809,14 +639,11 @@ void bench_planes(int argc, char** argv, bool fp4) {
   const int rows = argc > 4 ? std::atoi(argv[4]) : 0, k_max = argc > 5 ? std::atoi(argv[5]) : 0;
   const int pages = argc > 6 ? std::atoi(argv[6]) : 8;
   std::vector<size_t> list{0};  // bytes: a spacing (bf16) or an offset (fp4), after the engine's placement
-  for (const char* at = argc > 7 ? argv[7] : ""; *at;) {
-    char* stop = nullptr;
-    const long kib = std::strtol(at, &stop, 10);
-    if (stop == at || kib < 0) break;
-    list.push_back(size_t(kib) * 1024);
-    at = *stop == ',' ? stop + 1 : stop;
-  }
   bool fit = true;
+  for (int kib : ints(arg_or(argc, argv, 7, ""))) {
+    fit = fit && kib >= 0;
+    list.push_back(size_t(std::max(kib, 0)) * 1024);
+  }
   for (size_t i = 1; i < list.size(); ++i)
     fit = fit && (fp4 ? list[i] % 256 == 0 : list[i] >= size_t(rows) * K * sizeof(bf16));
   if (N < 1 || rows < 1 || rows > 16 || K < 64 || K % 64 || k_max % 64 || K > k_max || pages < 1 || !fit) {
@@ -832,26 +659,16 @@ void bench_planes(int argc, char** argv, bool fp4) {
   const size_t bytes = scratch_bytes(16, k_max, false, false, true, true, where);
   const size_t most = *std::max_element(list.begin(), list.end()) + 2 * plane_gap(k_max) * sizeof(bf16);
   const size_t span = size_t(pages + 1) * kPage + 2 * most + size_t(96) * k_max + bytes;
-  unsigned char* raw = nullptr;
-  CK(cudaMalloc(&raw, span + kPage));
+  Buffers mem;
+  unsigned char* raw = mem.alloc<unsigned char>(span + kPage);
   unsigned char* region = raw + (kPage - reinterpret_cast<uintptr_t>(raw) % kPage) % kPage;
   k_fill_bf16<<<1024, 256>>>(reinterpret_cast<bf16*>(region), span / sizeof(bf16), 7u, -1.f, 2.f);
   // bf16 weights, or NVFP4 codes, block scales and row factors, in copies past the L2
   std::optional<Weights> W;
   if (!fp4) W.emplace(Shape{"", N, K}, true);
-  const size_t qb = size_t(N) * K / 2, sb = size_t(N) * K / 16;
-  const size_t copies = fp4 ? (512ull << 20) / (qb + sb) + 1 : 0;
-  std::vector<uint8_t*> Q(copies), S(copies);
-  for (size_t i = 0; i < copies; ++i) {
-    CK(cudaMalloc(&Q[i], qb));
-    CK(cudaMemset(Q[i], 0x11, qb));
-    CK(cudaMalloc(&S[i], sb));
-    CK(cudaMemset(S[i], 0x38, sb));
-  }
-  float *rs = nullptr, *y = nullptr;
-  CK(cudaMalloc(&rs, size_t(N) * sizeof(float)));
-  CK(cudaMemset(rs, 0, size_t(N) * sizeof(float)));
-  CK(cudaMalloc(&y, size_t(16) * N * sizeof(float)));
+  const size_t copies = fp4 ? (512ull << 20) / (size_t(N) * K * 9 / 16) + 1 : 0;
+  const Fp4Copies w = fp4_copies(mem, N, K, copies);
+  float* y = mem.alloc<float>(size_t(16) * N);
   std::vector<Scratch> at;  // a page's: its list's, then its random offsets'
   uint32_t h = 12345u;
   for (int p = 0; p < pages; ++p) {
@@ -888,7 +705,7 @@ void bench_planes(int argc, char** argv, bool fp4) {
       us[i].push_back(1e3 * time_ms([&] {
         if (fp4) {
           const size_t c = next++ % copies;
-          gemm_fp4_presplit(Q[c], S[c], rs, N, K, y, N, rows, false, L);
+          gemm_fp4_presplit(w.q[c], w.s[c], w.rs, N, K, y, N, rows, false, L);
         } else {
           gemm_presplit(W->next(), N, K, y, N, rows, false, L);
         }
@@ -934,13 +751,6 @@ void bench_planes(int argc, char** argv, bool fp4) {
   std::printf("  %zu random offsets, planes %zu KiB apart: min %.2f (%+.1f%%) mean %.2f p90 %.2f (%+.1f%%) max %.2f "
               "(%+.1f%%)\n", random.size(), size_t(32) * k_max / 1024, random.front(), pct(random.front()), mean,
               random[random.size() * 9 / 10], pct(random[random.size() * 9 / 10]), random.back(), pct(random.back()));
-  for (size_t i = 0; i < copies; ++i) {
-    CK(cudaFree(Q[i]));
-    CK(cudaFree(S[i]));
-  }
-  CK(cudaFree(rs));
-  CK(cudaFree(y));
-  CK(cudaFree(raw));
 }
 
 }  // namespace
@@ -965,12 +775,12 @@ std::vector<Benchmark> gemm_benchmarks() {
        [](int c, char** v) { return bench_tcg(c, v), 0; }},
       {"w4a4", "[ROWS,...]", "NVFP4 prefill GEMMs: bf16 activations against NVFP4 ones (sm_120a)", kScratch,
        [](int c, char** v) { return bench_w4a4(arg_or(c, v, 2, nullptr)), 0; }},
-      {"w4a4glu", "[ROWS,...]", "their gate|up GEMM with the activation in the epilogue, by tile configuration", kScratch,
-       [](int c, char** v) { return bench_w4a4_glu(arg_or(c, v, 2, nullptr)), 0; }},
+      {"w4a4glu", "[ROWS,...]", "their gate|up GEMM with the activation in the epilogue, by tile configuration",
+       kScratch, [](int c, char** v) { return bench_w4a4_glu(arg_or(c, v, 2, nullptr)), 0; }},
       {"place", "KMAX [unlisted:]NxK...", "the 1..16-row GEMMs at 8 placements of a session's scratch", kScratch,
        [](int c, char** v) { return bench_place(c, v), 0; }},
-      {"planes", "N K ROWS K_MAX [PAGES [KIB,...]]", "the 1..16-row bf16 GEMM by where its input's planes lie", kScratch,
-       [](int c, char** v) { return bench_planes(c, v, false), 0; }},
+      {"planes", "N K ROWS K_MAX [PAGES [KIB,...]]", "the 1..16-row bf16 GEMM by where its input's planes lie",
+       kScratch, [](int c, char** v) { return bench_planes(c, v, false), 0; }},
       {"planes4", "N K ROWS K_MAX [PAGES [KIB,...]]", "the same for the NVFP4 GEMM", kScratch,
        [](int c, char** v) { return bench_planes(c, v, true), 0; }},
   };

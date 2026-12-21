@@ -116,21 +116,15 @@ std::vector<Mat> block_matrices(const std::vector<std::string>& files) {
 // One GEMM's inputs (rows up to max_rows, K up to k_max), outputs and scratch; launches with this GPU's options.
 struct Bed {
   int k_max;
-  float *x = nullptr, *y = nullptr;
-  void* mem = nullptr;
+  Buffers mem;
   Scratch scratch;
   Launch L;
+  float *x, *y;
   Bed(int max_rows, int k_max, size_t y_floats) : k_max(k_max) {
-    const size_t bytes = scratch_bytes(max_rows, k_max);
-    CK(cudaMalloc(&mem, bytes));
-    scratch = scratch_in(mem, bytes, max_rows, k_max);
+    scratch = pass_scratch(mem, max_rows, k_max);
     L = Launch{0, &scratch, &g_bench_opts};
-    CK(cudaMalloc(&x, size_t(max_rows) * k_max * 4));
-    k_fill_f<<<64, 256>>>(x, size_t(max_rows) * k_max, 7u, -1.f, 2.f);
-    CK(cudaMalloc(&y, y_floats * 4));
-  }
-  ~Bed() {
-    for (void* p : {(void*)x, (void*)y, mem}) cudaFree(p);
+    x = mem.floats(size_t(max_rows) * k_max, 7u, -1.f, 2.f);
+    y = mem.alloc<float>(y_floats);
   }
 };
 
@@ -282,7 +276,8 @@ Costs time_rounds(const std::vector<Mat>& mats, Bed& bed) {
   Costs out(mats.size(), std::vector<std::map<int, double>>(kRoundClassCount));
   for (size_t m = 0; m < mats.size(); ++m) {
     const Mat& a = mats[m];
-    std::vector<BlockMat> w = block_copies(a.dtype, a.N, a.K);
+    Buffers copies;
+    const std::vector<BlockMat> w = block_copies(copies, a.dtype, a.N, a.K);
     for (int c = 0; c < kRoundClassCount; ++c) {
       const int rows = kRoundClasses[c].rows;
       blocks_stage(bed.x, bed.k_max, a.K, rows, bed.L, true);
@@ -308,7 +303,6 @@ Costs time_rounds(const std::vector<Mat>& mats, Bed& bed) {
           out[m][c][k] = it == out[m][c].end() ? us : std::min(it->second, us);
         }
     }
-    free_copies(w);
     std::fprintf(stderr, "rounds: %s %d x %d (%zu of %zu)\n", block_type_name(a.dtype), a.N, a.K, m + 1, mats.size());
   }
   return out;
@@ -447,7 +441,8 @@ PassTimes time_passes(const std::vector<Mat>& mats, Bed& bed) {
     out[m].assign(kPassRowCount, std::vector<std::vector<double>>(std::size(kRuns),
                                                                   std::vector<double>(kBlocksQ8ConfigCount, kInfiniteCost)));
     if (a.head()) continue;  // the head runs as rounds
-    std::vector<BlockMat> w = block_copies(a.dtype, a.N, a.K);
+    Buffers copies;
+    const std::vector<BlockMat> w = block_copies(copies, a.dtype, a.N, a.K);
     const int windows = (a.K + 255) / 256;
     size_t i = 0;
     for (int r = 0; r < kPassRowCount; ++r) {
@@ -460,7 +455,6 @@ PassTimes time_passes(const std::vector<Mat>& mats, Bed& bed) {
             gemm_blocks_q8_cfg(c, b, a.K, bed.y, a.N, kPassRows[r], false, bed.L, -1, kRuns[u]);
           }, 10);
     }
-    free_copies(w);
     std::fprintf(stderr, "passes: %s %d x %d (%zu of %zu)\n", block_type_name(a.dtype), a.N, a.K, m + 1, mats.size());
   }
   return out;
@@ -611,7 +605,8 @@ void tune_exact(const std::vector<Mat>& mats, Bed& bed) {
   Costs costs(mats.size(), std::vector<std::map<int, double>>(kExactClassCount));
   for (size_t m = 0; m < mats.size(); ++m) {
     const Mat& a = mats[m];
-    std::vector<BlockMat> w = block_copies(a.dtype, a.N, a.K);
+    Buffers copies;
+    const std::vector<BlockMat> w = block_copies(copies, a.dtype, a.N, a.K);
     size_t i = 0;
     for (int c = 0; c < kExactClassCount; ++c) {
       const int rows = kExactClasses[c].rows;
@@ -623,7 +618,6 @@ void tune_exact(const std::vector<Mat>& mats, Bed& bed) {
         costs[m][c][k] = fits ? ms * 1e3 : kInfiniteCost;
       }
     }
-    free_copies(w);
     std::fprintf(stderr, "exact inputs: %s %d x %d (%zu of %zu)\n", block_type_name(a.dtype), a.N, a.K, m + 1,
                  mats.size());
   }
@@ -687,15 +681,14 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
     for (int c = 0; s.fmt == 1 && c < kFp4ConfigCount; ++c)
       parts = std::max(parts, gemm_fp4_tma_split_floats(s.N, 16, kFp4Configs[c]));
   }
-  void* extra_mem = nullptr;
+  Buffers extra_mem;
   Scratch extra_scratch{};
   Launch L = BL(0);
   if (max_k > g_bench_scratch.planes_k || parts > g_bench_scratch.fp4_parts_cap) {
     ScratchRoom room;
     room.fp4_parts = parts;
     const size_t sb = scratch_bytes(16, max_k, true, false, true, true, kPlanesStaged, room);
-    CK(cudaMalloc(&extra_mem, sb));
-    extra_scratch = scratch_in(extra_mem, sb, 16, max_k, true, false, kPlanesStaged, room);
+    extra_scratch = scratch_in(extra_mem.alloc<uint8_t>(sb), sb, 16, max_k, true, false, kPlanesStaged, room);
     L = Launch{0, &extra_scratch, &g_bench_opts};
   }
   std::vector<std::vector<std::array<double, 4>>> all;
@@ -707,19 +700,15 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
     const size_t wstride = (wbytes + 255) & ~size_t(255);
     const size_t sstride = (sbytes + 255) & ~size_t(255);
     const size_t copies = std::min<size_t>((512ull << 20) / bytes + 1, 65536);
-    uint8_t *wq_buf = nullptr, *ws_buf = nullptr;
-    CK(cudaMalloc(&wq_buf, copies * wstride));
-    CK(cudaMemset(wq_buf, 0x11, copies * wstride));
+    Buffers mem;
+    uint8_t* ws_buf = nullptr;
+    uint8_t* wq_buf = mem.filled<uint8_t>(copies * wstride, 0x11);
     if (fp4) {
-      CK(cudaMalloc(&ws_buf, copies * sstride));
-      CK(cudaMemset(ws_buf, 0x38, copies * sstride));
+      ws_buf = mem.filled<uint8_t>(copies * sstride, 0x38);
     }
-    float *rs, *x, *y;
-    CK(cudaMalloc(&rs, size_t(s.N) * 4));
-    CK(cudaMemset(rs, 0, size_t(s.N) * 4));
-    CK(cudaMalloc(&x, size_t(16) * s.K * 4));
-    CK(cudaMemset(x, 0, size_t(16) * s.K * 4));
-    CK(cudaMalloc(&y, size_t(16) * s.N * 4));
+    float* rs = mem.zeroed<float>(size_t(s.N));
+    float* x = mem.zeroed<float>(size_t(16) * s.K);
+    float* y = mem.alloc<float>(size_t(16) * s.N);
     const int nc = fp4 ? kFp4ConfigCount : kSkinnyConfigs;
     std::vector<std::array<double, 4>> ms(nc);
     size_t it = 0;
@@ -794,14 +783,8 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
     }
     std::printf("]\n");
     std::fflush(stdout);
-    cudaFree(wq_buf);
-    cudaFree(ws_buf);
-    cudaFree(rs);
-    cudaFree(x);
-    cudaFree(y);
     all.push_back(ms);
   }
-  if (extra_mem) CK(cudaFree(extra_mem));
   return all;
 }
 
@@ -913,21 +896,16 @@ void tune_flash_gqa_rows(int rows) {
   constexpr int nh = 24, nkv = 4, hd = 256, keys = 32832;
   const size_t kv_heads = size_t(keys) * nkv, query_heads = size_t(rows) * nh;
   const size_t state_bytes = query_heads * kFlashStateFloats(hd) * sizeof(float);
-  uint8_t* cache;
-  float *scales, *q, *state, *out;
-  DevParams* params;
-  CK(cudaMalloc(&cache, 2 * kv_heads * hd));
-  CK(cudaMalloc(&scales, 2 * kv_heads * sizeof(float)));
-  CK(cudaMalloc(&q, query_heads * hd * sizeof(float)));
-  CK(cudaMalloc(&out, query_heads * hd * sizeof(float)));
-  CK(cudaMalloc(&state, state_bytes));
-  CK(cudaMalloc(&params, sizeof(DevParams)));
+  Buffers mem;
+  uint8_t* cache = mem.bytes(2 * kv_heads * hd, 91u, 8, 104);  // finite e4m3
+  float* scales = mem.floats(2 * kv_heads, 37u, 0.01f, 0.02f);
+  float* q = mem.floats(query_heads * hd, 17u, -1.f, 2.f);
+  float* out = mem.alloc<float>(query_heads * hd);
+  float* state = mem.alloc<float>(state_bytes / sizeof(float));
+  DevParams* params = mem.alloc<DevParams>(1);
   DevParams host{};
   host.position = keys;
   CK(cudaMemcpy(params, &host, sizeof(host), cudaMemcpyHostToDevice));
-  k_fill<<<64, 256>>>(cache, 2 * kv_heads * hd, 91u, 8, 104);  // finite e4m3
-  k_fill_f<<<64, 256>>>(scales, 2 * kv_heads, 37u, 0.01f, 0.02f);
-  k_fill_f<<<64, 256>>>(q, query_heads * hd, 17u, -1.f, 2.f);
   KvRef kv{cache, cache + kv_heads * hd, scales, scales + kv_heads};
   FlashWindow win{0, keys, state, false, false, true};  // middle window, carries online softmax state
   constexpr int heads[] = {2, 3, 6};
@@ -957,12 +935,6 @@ void tune_flash_gqa_rows(int rows) {
   }
   std::printf("[[flash_gqa]]\nfp8 = true\nnh = %d\nnkv = %d\nhd = %d\nrows = %d\nkeys = %d\nhb = %d\n",
               nh, nkv, hd, rows, keys, heads[best]);
-  CK(cudaFree(params));
-  CK(cudaFree(state));
-  CK(cudaFree(out));
-  CK(cudaFree(q));
-  CK(cudaFree(scales));
-  CK(cudaFree(cache));
 }
 
 void tune_flash_gqa() {
@@ -978,36 +950,27 @@ void tune_rel_flash_cache(bool fp8) {
   constexpr int nh = 24, nkv = 8, hd = 128, d_rel = 16, extent = 1024, window = 1024, rows = 4096;
   constexpr int ring = window + rows, position = 65536;
   const size_t q_n = size_t(rows) * nh * hd, kv_n = size_t(ring) * nkv * hd, cells = size_t(ring) * nkv;
-  float *q, *r, *sink, *bias, *out, *scales = nullptr;
-  void *K, *V;
-  DevParams* params;
-  CK(cudaMalloc(&q, q_n * sizeof(float)));
-  CK(cudaMalloc(&out, q_n * sizeof(float)));
-  CK(cudaMalloc(&r, size_t(rows) * nh * d_rel * sizeof(float)));
-  CK(cudaMalloc(&sink, size_t(rows) * nh * sizeof(float)));
-  CK(cudaMalloc(&bias, size_t(extent) * d_rel * sizeof(float)));
-  CK(cudaMalloc(&K, kv_n * (fp8 ? 1 : 2)));
-  CK(cudaMalloc(&V, kv_n * (fp8 ? 1 : 2)));
-  CK(cudaMalloc(&params, sizeof(DevParams)));
+  Buffers mem;
+  float* q = mem.floats(q_n, 17u, -1.f, 2.f);
+  float* out = mem.alloc<float>(q_n);
+  float* r = mem.floats(size_t(rows) * nh * d_rel, 19u, -1.f, 2.f);
+  float* sink = mem.floats(size_t(rows) * nh, 23u, -0.5f, 1.f);
+  float* bias = mem.floats(size_t(extent) * d_rel, 29u, -0.3f, 0.6f);
+  DevParams* params = mem.alloc<DevParams>(1);
   DevParams host{};
   host.position = position;
   CK(cudaMemcpy(params, &host, sizeof(host), cudaMemcpyHostToDevice));
-  k_fill_f<<<1024, 256>>>(q, q_n, 17u, -1.f, 2.f);
-  k_fill_f<<<256, 256>>>(r, size_t(rows) * nh * d_rel, 19u, -1.f, 2.f);
-  k_fill_f<<<64, 256>>>(sink, size_t(rows) * nh, 23u, -0.5f, 1.f);
-  k_fill_f<<<64, 256>>>(bias, size_t(extent) * d_rel, 29u, -0.3f, 0.6f);
-  KvRef kv{K, V, nullptr, nullptr};
+  KvRef kv{};
   kv.ring = ring;
   if (fp8) {
-    CK(cudaMalloc(&scales, 2 * cells * sizeof(float)));
-    k_fill<<<1024, 256>>>(static_cast<uint8_t*>(K), kv_n, 91u, 8, 104);  // finite e4m3
-    k_fill<<<1024, 256>>>(static_cast<uint8_t*>(V), kv_n, 93u, 8, 104);
-    k_fill_f<<<64, 256>>>(scales, 2 * cells, 37u, 0.002f, 0.004f);
+    kv.k = mem.bytes(kv_n, 91u, 8, 104);  // finite e4m3
+    kv.v = mem.bytes(kv_n, 93u, 8, 104);
+    float* scales = mem.floats(2 * cells, 37u, 0.002f, 0.004f);
     kv.ks = scales;
     kv.vs = scales + cells;
   } else {
-    k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(K), kv_n, 91u, -1.f, 2.f);
-    k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(V), kv_n, 93u, -1.f, 2.f);
+    kv.k = mem.kv16s(kv_n, 91u, -1.f, 2.f);
+    kv.v = mem.kv16s(kv_n, 93u, -1.f, 2.f);
   }
   // The blocks, each forced by option attn_gqa_block (0, 1: whatever a table says).
   constexpr int kBlocks = 2;
@@ -1045,8 +1008,6 @@ void tune_rel_flash_cache(bool fp8) {
   // The entry: the fastest block, as the option names it, for every prompt pass at the head shape over this cache.
   std::printf("[[rel_flash_block]]\nnh = %d\nnkv = %d\nhd = %d\nkv = \"%s\"\nattn_gqa_block = %d\n", nh, nkv, hd,
               fp8 ? "fp8" : "binary16", option[best]);
-  for (void* p : {(void*)q, (void*)out, (void*)r, (void*)sink, (void*)bias, K, V, (void*)params, (void*)scales})
-    CK(cudaFree(p));
 }
 
 void tune_rel_flash() {
@@ -1105,27 +1066,8 @@ Costs time_moe(const std::vector<MoeMat>& mats) {
     const bool nvfp4 = a.dtype == FLYX_DT_GGML_NVFP4;
     const int I = a.N / 2, max_pairs = kMaxRows * a.top_k;
     options.moe_nvfp4_rounds = nvfp4 ? kNvfp4RoundsQ8 : g_bench_opts.moe_nvfp4_rounds;
-    MoeBenchBuffers mem;
-    std::vector<BlockMat> packed;
-    ExpertMat W{};
-    W.n_experts = a.E;
-    W.N = a.N;
-    if (nvfp4) {
-      const size_t values = size_t(a.E) * a.N * a.K;
-      uint8_t* q = mem.alloc<uint8_t>(values / 2);
-      uint8_t* s = mem.alloc<uint8_t>(values / 16);
-      k_fill<<<1024, 256>>>(q, values / 2, 101u, 0, 0);
-      k_fill<<<1024, 256>>>(s, values / 16, 103u, 16, 32);
-      W.q = q;
-      W.s = s;
-    } else {
-      packed = block_copies(a.dtype, a.E * a.N, a.K);
-      W.blk = packed.front();
-      W.blk.q8 = true;
-    }
-    float* rs = mem.alloc<float>(a.E);
-    k_fill_f<<<1, 256>>>(rs, a.E, 7u, 0.5f, 0.5f);
-    W.rs = rs;
+    Buffers mem;
+    const ExpertMat W = expert_matrix(mem, a.dtype, a.E, a.N, a.K);
     MoeScratch sc{};
     sc.chunk_rows = kMaxRows;
     sc.max_experts = a.E;
@@ -1137,8 +1079,7 @@ Costs time_moe(const std::vector<MoeMat>& mats) {
     sc.q8_a = mem.alloc<int8_t>(sc.stage_elems);
     sc.q8_d = mem.alloc<float>(sc.stage_elems / 32);
     sc.q8_s = mem.alloc<float>(sc.stage_elems / 16);
-    float* x = mem.alloc<float>(sc.stage_elems);
-    k_fill_f<<<64, 256>>>(x, sc.stage_elems, 31u, -1.f, 2.f);
+    float* x = mem.floats(sc.stage_elems, 31u, -1.f, 2.f);
     moe_stage_q8(x, a.K, a.K, kMaxRows, sc, moe_q8_mins(W), 0);
     float* gu_out = nvfp4 ? mem.alloc<float>(size_t(max_pairs) * I) : nullptr;
     bf16* act = nvfp4 ? nullptr : mem.alloc<bf16>(size_t(max_pairs) * I);
@@ -1151,30 +1092,22 @@ Costs time_moe(const std::vector<MoeMat>& mats) {
       make_moe_routes(indices, rows, a.E, a.top_k);
       auto timed = [&](int k, int reps) {
         options.moe_dp4a = k;
-        cudaGraph_t graph;
-        cudaGraphExec_t exec;
-        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-        for (int i = 0; i < kMoeRouteSets; ++i)
-          moe_gate_up(x, a.K, W, indices + size_t(i) * rows * a.top_k, rows, a.top_k, I, a.K,
-                      MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, gu_out, I, &sc, L, true, act);
-        CK(cudaStreamEndCapture(st, &graph));
-        CK(cudaGraphInstantiate(&exec, graph, 0));
-        const double ms = time_ms([&] { CK(cudaGraphLaunch(exec, 0)); }, reps) / kMoeRouteSets;
-        CK(cudaGraphExecDestroy(exec));
-        CK(cudaGraphDestroy(graph));
-        return ms;
+        return graph_us(st, [&] {
+          for (int i = 0; i < kMoeRouteSets; ++i)
+            moe_gate_up(x, a.K, W, indices + size_t(i) * rows * a.top_k, rows, a.top_k, I, a.K,
+                        MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, gu_out, I, &sc, L, true, act);
+        }, reps) / kMoeRouteSets;
       };
       // The clocks settle; then every candidate in order and in reverse, twice, the fastest of the four (as rounds).
       timed(cands[0], 20);
       for (int pass = 0; pass < 4; ++pass)
         for (size_t j = 0; j < cands.size(); ++j) {
           const int k = cands[pass % 2 ? cands.size() - 1 - j : j];
-          const double us = timed(k, 5) * 1e3;
+          const double us = timed(k, 5);
           const auto it = out[m][c].find(k);
           out[m][c][k] = it == out[m][c].end() ? us : std::min(it->second, us);
         }
     }
-    free_copies(packed);
     std::fprintf(stderr, "moe: %s %d x %d x %d (%zu of %zu)\n", moe_type_name(a.dtype), a.E, a.N, a.K, m + 1,
                  mats.size());
   }
@@ -1320,15 +1253,12 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
   for (const MtShape& s : kMtShapes) {
     const size_t bytes = size_t(s.N) * s.K * 2;
     const size_t copies = (512ull << 20) / bytes + 1;
-    std::vector<bf16*> w(copies);
-    for (size_t i = 0; i < copies; ++i) {
-      CK(cudaMalloc(&w[i], bytes));
-      k_fill_bf16<<<1024, 256>>>(w[i], size_t(s.N) * s.K, 101u + uint32_t(i), -0.05f, 0.1f);
-    }
-    float *x, *y;
-    CK(cudaMalloc(&x, size_t(64) * s.K * 4));
-    k_fill_f<<<64, 256>>>(x, size_t(64) * s.K, 7u, -1.f, 2.f);
-    CK(cudaMalloc(&y, size_t(64) * s.N * 4));
+    Buffers mem;
+    std::vector<bf16*> w;
+    for (size_t i = 0; i < copies; ++i)
+      w.push_back(mem.bf16s(size_t(s.N) * s.K, 101u + uint32_t(i), -0.05f, 0.1f));
+    float* x = mem.floats(size_t(64) * s.K, 7u, -1.f, 2.f);
+    float* y = mem.alloc<float>(size_t(64) * s.N);
     std::vector<std::array<double, 3>> ms(kMtConfigCount);
     size_t it = 0;
     for (int c = 0; c < kMtConfigCount; ++c) {
@@ -1364,9 +1294,6 @@ std::vector<std::vector<std::array<double, 3>>> tune_mt_shapes() {
     }
     std::printf("]\n");
     std::fflush(stdout);
-    for (bf16* p : w) cudaFree(p);
-    cudaFree(x);
-    cudaFree(y);
     all.push_back(ms);
   }
   return all;

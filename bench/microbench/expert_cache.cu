@@ -20,12 +20,12 @@ namespace {
 // A layer's cache as the backend lays it out: E experts of B bytes in mapped pinned host memory, S slots on the
 // device, experts 0 .. held - 1 in slots 0 .. held - 1 (none at a fixed address).
 struct CacheLayer {
-  MoeBenchBuffers mem;
+  Buffers mem;
   ExpertCacheTables t{};
   uint8_t *host = nullptr, *host_dev = nullptr, *pool = nullptr;
 
   CacheLayer(int E, int S, size_t B, int held) {
-    CK(cudaHostAlloc(&host, size_t(E) * B, cudaHostAllocMapped));
+    host = mem.pinned<uint8_t>(size_t(E) * B);
     CK(cudaHostGetDevicePointer(&host_dev, host, 0));
     pool = mem.zeroed<uint8_t>(size_t(S) * B);
     std::vector<int32_t> slot_expert(size_t(E), -1), expert_slot(size_t(E), kExpertCacheHost);
@@ -44,31 +44,19 @@ struct CacheLayer {
     ExpertCacheHead head{};
     head.slots = S;
     head.tick = uint32_t(held);
-    t.head = upload(std::vector<ExpertCacheHead>{head});
-    t.slot_expert = upload(slot_expert);
-    t.slot_used = upload(used);
-    t.slot_base = upload(slot_base);
-    t.expert_slot = upload(expert_slot);
-    t.expert_bonus = upload(bonus);
-    t.bases = upload(bases);
-    t.hosts = upload(hosts);
-    t.resident = upload(resident);
+    t.head = mem.copy(std::vector<ExpertCacheHead>{head});
+    t.slot_expert = mem.copy(slot_expert);
+    t.slot_used = mem.copy(used);
+    t.slot_base = mem.copy(slot_base);
+    t.expert_slot = mem.copy(expert_slot);
+    t.expert_bonus = mem.copy(bonus);
+    t.bases = mem.copy(bases);
+    t.hosts = mem.copy(hosts);
+    t.resident = mem.copy(resident);
     t.copies = mem.zeroed<int32_t>(1);
     t.copy = mem.zeroed<ExpertCacheCopy>(size_t(E));
     t.experts = E;
     t.bytes = B;
-  }
-  CacheLayer(const CacheLayer&) = delete;
-  ~CacheLayer() {
-    CK(cudaDeviceSynchronize());
-    CK(cudaFreeHost(host));
-  }
-
-  template <class T>
-  T* upload(const std::vector<T>& v) {
-    T* d = mem.alloc<T>(v.size());
-    CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
-    return d;
   }
 };
 
@@ -98,7 +86,7 @@ void bench_expert_cache() {
     for (int rows : {1, 4, 8}) {
       std::vector<int> r;
       for (int i = 0; i < rows * top_k; ++i) r.push_back(i * 7 % S);  // experts in slots: all found
-      int* ids = layer.upload(r);
+      int* ids = layer.mem.copy(r);
       auto graph = [&](int plans, int fills) {
         cudaGraph_t g;
         cudaGraphExec_t x;
