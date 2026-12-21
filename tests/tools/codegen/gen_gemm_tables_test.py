@@ -12,6 +12,7 @@ import os
 import re
 import sys
 import tempfile
+import tomllib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "common"))
 from check import check, finish  # noqa: E402
@@ -1327,9 +1328,34 @@ with tempfile.TemporaryDirectory() as d:
 check(text is not None, f"the {len(committed)} committed tables generate", err)
 if text is not None:
     floats = split_floats(text)
-    check(len(floats) == len(committed) and not any(floats),
-          "no committed table names a split NVFP4 configuration: every round set holds no partial sums", floats)
     skus = [re.match(r'\{"([^"]+)", kDevices(\d+), (\d+),', e) for e in entries(text, "kSkus")]
+    raw_tables = {}
+    for p in committed:
+        with open(p, "rb") as f:
+            t = tomllib.load(f)
+        raw_tables[t["sku"]] = t
+    expected_floats = []
+    for match in skus:
+        assert match is not None
+        seen, most, cur = set(), 0, match.group(1)
+        while cur:
+            tbl = raw_tables[cur]
+            for g in tbl.get("gemm", ()):
+                if g.get("format") != "nvfp4":
+                    continue
+                shape = (g["n"], g["k"])
+                if shape in seen:
+                    continue
+                if shape[1] % 256 == 0:
+                    for r in g["rules"]:
+                        if r.get("split", 0):
+                            most = max(most, gen.nvfp4_split_floats(shape[0], r["rows"][1], gen.fp4_key(r)))
+                seen.add(shape)
+            cur = tbl.get("inherit")
+        expected_floats.append(most)
+    check(len(floats) == len(committed) and floats == expected_floats,
+          "kNvfp4SplitFloats matches each committed table's max split rule (chunks x ceil(N/bn) x bn x 8|16)",
+          (floats, expected_floats))
     sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 1, 4, 8, 1}}", f"{{{sid}, 5, 6, 6, 2}}", f"{{{sid}, 7, 8, 8, 2}}",
