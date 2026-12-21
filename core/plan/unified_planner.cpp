@@ -1320,6 +1320,46 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       }
     }
 
+    // A layer's dense object as its paths off the device price it (core/plan/dense_offload.h): read whole by every step
+    // that uses it (the backends' decode dense ring holds layers; the output head, which drafters also read, stays read
+    // in place).
+    const auto is_dense_class = [](ObjectKind k) { return k == ObjectKind::dense_weights; };
+    std::vector<int> dense_visits;  // per object: the steps that read it (dense-class objects only)
+    std::vector<double> dense_flops_per_row;  // per object: its steps' GEMM FLOPs a row
+    if (dense_offload) {
+      dense_visits.assign(N, 0);
+      dense_flops_per_row.assign(N, 0.0);
+      for (size_t st = 0; st < m.steps.size(); ++st) {
+        const StepWorkEstimate& w = data.step_work[st];
+        const double gemm_row = std::max(0.0, w.compute_flops - w.attn_flops) / double(dec_rows);
+        // A step's GEMM FLOPs belong to the dense-class objects it reads, split by their bytes.
+        uint64_t dense_bytes = 0;
+        for (const auto& u : m.steps[st].uses)
+          if (u.object >= 0 && size_t(u.object) < N && is_dense_class(m.objects[size_t(u.object)].kind))
+            dense_bytes += m.objects[size_t(u.object)].bytes;
+        for (const auto& u : m.steps[st].uses) {
+          if (u.object < 0 || size_t(u.object) >= N || !is_dense_class(m.objects[size_t(u.object)].kind)) continue;
+          ++dense_visits[size_t(u.object)];
+          if (dense_bytes > 0)
+            dense_flops_per_row[size_t(u.object)] +=
+                gemm_row * double(m.objects[size_t(u.object)].bytes) / double(dense_bytes);
+        }
+      }
+    }
+    const auto dense_object_of = [&](const ResourceObject& o) {
+      const size_t id = size_t(o.id);
+      DenseOffloadObject d;
+      d.id = o.id;
+      d.bytes = o.bytes;
+      d.visits = std::max(dense_visits[id], 1);
+      d.flops_per_row = dense_flops_per_row[id];
+      d.pageable = wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
+      if (o.kind == ObjectKind::dense_weights && o.owner.kind == OwnerKind::layer)
+        for (const DenseCpuFit& f : req.dense_cpu_fits)
+          if (f.physical_layer == o.owner.index) d.cpu = f;
+      return d;
+    };
+
     // The weights the residency placed on the device and what each saves a round per byte held: the order the dense
     // offload below gives them up in when a streaming arena needs their room (least valuable first).
     std::vector<std::pair<int, double>> resident_density;
@@ -1392,6 +1432,17 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         const double head_read_scale =
             head_gemv_save >= 0.0 && tree_map_save > 0.0 ? head_gemv_save / tree_map_save : 1.0;
         const double head_per_byte_save = head_gemv_save >= 0.0 ? head_gemv_save : per_byte_save;
+        // A layer whose MLP the CPU may run costs a round no more off the device than that path does, however slowly
+        // the link would read it: what it saves there, as a share of what its read in place would cost.
+        const DenseRates dense_rates = DenseRates::of(dp_sp);
+        auto dense_save_scale = [&](int id, double read_save) {
+          if (!dense_offload || !(read_save > 0.0)) return 1.0;
+          const DenseOffloadObject d = dense_object_of(m.objects[size_t(id)]);
+          if (!dense_cpu_allowed(d, dp_sp, req.work.allow_host_compute, req.work.force_host_compute)) return 1.0;
+          const DensePathPrice p = price_dense_paths(d, dec_rows, dp_sp, dense_rates);
+          const double read_ms = double(d.visits) * double(d.bytes) * read_save;
+          return std::clamp((p.cpu_ms - p.gpu_ms) / read_ms, 0.0, 1.0);
+        };
 
         struct PromotedItem {
           int obj_id = -1;
@@ -1489,7 +1540,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           step.step_read_bytes.assign(N, -1.0);
           for (int id : dense_ids)
             step.step_read_bytes[size_t(id)] =
-                double(std::max(1, phys_visit_count[m.objects[size_t(id)].owner.index])) * double(m.objects[size_t(id)].bytes);
+                double(std::max(1, phys_visit_count[m.objects[size_t(id)].owner.index])) *
+                double(m.objects[size_t(id)].bytes) * dense_save_scale(id, tree_map_save);
           for (int id : head_ids)
             step.step_read_bytes[size_t(id)] = spec_reads * head_read_scale * double(m.objects[size_t(id)].bytes);
           for (int id : drafter_ids) step.step_read_bytes[size_t(id)] = drafter_read_bytes(id);
@@ -1544,7 +1596,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             if (wp.keep[size_t(id)] == Keep::resident) continue;
             const ResourceObject& o = m.objects[size_t(id)];
             const int v = std::max(1, phys_visit_count[o.owner.index]);
-            const double gain = double(v) * double(o.bytes) * per_byte_save;
+            const double gain = double(v) * double(o.bytes) * per_byte_save * dense_save_scale(id, per_byte_save);
             dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
           }
           // 2. Output head weights (read on target logits + each autoregressive draft step in speculative rounds).
@@ -1766,34 +1818,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // The dense weights the residency left off the device (core/plan/dense_offload.h): a layer's dense object, read
-    // whole by every step that uses it (the backends' decode dense ring holds layers; the output head, which drafters
-    // also read, stays read in place).
-    const auto is_dense_class = [](ObjectKind k) { return k == ObjectKind::dense_weights; };
-    std::vector<int> dense_visits;  // per object: the steps that read it (dense-class objects only)
-    std::vector<double> dense_flops_per_row;  // per object: its steps' GEMM FLOPs a row
-    if (dense_offload) {
-      dense_visits.assign(N, 0);
-      dense_flops_per_row.assign(N, 0.0);
-      for (size_t st = 0; st < m.steps.size(); ++st) {
-        const StepWorkEstimate& w = data.step_work[st];
-        const double gemm_row = std::max(0.0, w.compute_flops - w.attn_flops) / double(dec_rows);
-        // A step's GEMM FLOPs belong to the dense-class objects it reads, split by their bytes.
-        uint64_t dense_bytes = 0;
-        for (const auto& u : m.steps[st].uses)
-          if (u.object >= 0 && size_t(u.object) < N && is_dense_class(m.objects[size_t(u.object)].kind))
-            dense_bytes += m.objects[size_t(u.object)].bytes;
-        for (const auto& u : m.steps[st].uses) {
-          if (u.object < 0 || size_t(u.object) >= N || !is_dense_class(m.objects[size_t(u.object)].kind)) continue;
-          ++dense_visits[size_t(u.object)];
-          if (dense_bytes > 0)
-            dense_flops_per_row[size_t(u.object)] +=
-                gemm_row * double(m.objects[size_t(u.object)].bytes) / double(dense_bytes);
-        }
-      }
+    // The dense weights the residency left off the device.
+    if (dense_offload)
       for (const ResourceObject& o : m.objects)
         if (is_dense_class(o.kind) && o.bytes > 0 && wp.keep[size_t(o.id)] == Keep::host_read) ++cand.overflow_dense;
-    }
     const bool stream_all = dense_offload && req.state.decode_streamed_weights && req.state.decode_stream_all;
     if (stream_all) {
       // Every dense layer leaves the device for the ring (pinned host copies; the tier solve below spills what the
@@ -1992,19 +2020,6 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       dc.force_streamed = stream_all;
       const HardwareSpeeds& sp = *req.speeds;
       const DenseRates rates = DenseRates::of(sp);
-      const auto dense_object_of = [&](const ResourceObject& o) {
-        const size_t id = size_t(o.id);
-        DenseOffloadObject d;
-        d.id = o.id;
-        d.bytes = o.bytes;
-        d.visits = std::max(dense_visits[id], 1);
-        d.flops_per_row = dense_flops_per_row[id];
-        d.pageable = wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
-        if (o.kind == ObjectKind::dense_weights && o.owner.kind == OwnerKind::layer)
-          for (const DenseCpuFit& f : req.dense_cpu_fits)
-            if (f.physical_layer == o.owner.index) d.cpu = f;
-        return d;
-      };
       for (const ResourceObject& o : m.objects) {
         if (!dense_overflow(o)) continue;
         ids.push_back(o.id);

@@ -57,6 +57,10 @@ or certified FP8 head copies. The legacy Speed Copies policy is retired. Capacit
 available memory without crediting `flyx_memory_info::speed` or `trimmable`. Production CUDA leaves
 the optional `trim` callback null. The shared KV pools still reclaim idle pages independently.
 
+The head and the dense layers compete for the device's room by the time a round saves for each byte held there. Off the
+device the head is read in place on every round. A dense layer whose MLP the CPU may run costs what that path costs, not
+its read over the link, so where layers' MLPs run on the CPU the head stays on the device ahead of them.
+
 ## Per-request plans
 
 The automatic prefill planner considers the uncached rows, pass limits and available memory. It prices
