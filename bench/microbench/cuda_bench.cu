@@ -84,9 +84,11 @@
 //                          (Windows pages them to host memory), one cudaMalloc or VMM pieces a step (paging.cu)
 //   cuda_bench granules [RANGE]  mapping, making accessible and unmapping RANGE MiB of device memory, by the size of
 //                          the handles it is mapped from (paging.cu)
-//   cuda_bench mt [ROWS]   bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers and head: the prefill
-//                          kernel, the 1..16-row kernel a tile of 16 rows at a time, and every k_gemm_skinny_mt
-//                          configuration (bf16_mt), us and GB/s of weights
+//   cuda_bench mt [ROWS [N K]]  bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers and head, or on the shape given
+//                          (a head's: its vocabulary by its hidden size): the prefill kernel, the 1..16-row kernel a
+//                          tile of 16 rows at a time (a wide round's head 16 rows at a time), a round's GEMM by this
+//                          GPU's table (its head's rows at once), and every k_gemm_skinny_mt configuration (bf16_mt),
+//                          us and GB/s of weights
 //   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM (this GPU's table's configuration)
 //                          on the planes a producer leaves it from the start of each of PAGES 2 MiB pages (8),
 //                          plane_gap(K) apart (a session's round set: lay_out) and each spacing listed apart (KiB),
@@ -4895,20 +4897,27 @@ void bench_mt(int argc, char** argv) {
   header();
   std::vector<int> rows_list = {17, 32, 48, 64};
   if (argc > 2) rows_list = {std::atoi(argv[2])};
+  // A shape of the command line (a head's: N its vocabulary, K its hidden size) in place of MiniCPM5-1B's.
+  std::vector<Shape> shapes(std::begin(kRowsShapes), std::end(kRowsShapes));
+  if (argc > 4) shapes = {{"N x K", std::atoi(argv[3]), std::atoi(argv[4])}};
   const int max_rows = *std::max_element(rows_list.begin(), rows_list.end());
-  if (*std::min_element(rows_list.begin(), rows_list.end()) < 1 || max_rows > kMtMostRows) {
-    std::printf("usage: cuda_bench mt [ROWS]  (ROWS 1..%d)\n", kMtMostRows);
+  if (*std::min_element(rows_list.begin(), rows_list.end()) < 1 || max_rows > kMtMostRows || argc == 4 ||
+      shapes[0].N < 1 || shapes[0].K < 32 || shapes[0].K % 32 != 0) {
+    std::printf("usage: cuda_bench mt [ROWS [N K]]  (ROWS 1..%d, K a multiple of 32)\n", kMtMostRows);
     std::exit(2);
   }
   int max_k = 0;
-  for (const auto& s : kRowsShapes) max_k = std::max(max_k, s.K);
+  for (const auto& s : shapes) max_k = std::max(max_k, s.K);
   if (!bench_scratch_reserve(max_rows, max_k)) std::exit(2);  // the prefill GEMM's rows staged
-  std::printf("us (GB/s of weights) per GEMM: prefill = gemm_tc, tiles = the 1..16-row kernel 16 rows at a time; "
-              "mt c = bf16_mt configuration c (nt, chunks, unroll, parts)\n");
+  std::printf("us (GB/s of weights) per GEMM: prefill = gemm_tc, tiles = the 1..16-row kernel 16 rows at a time, "
+              "round = a round's GEMM of these rows by this GPU's table (gemm, Launch::round_rows: a head's bf16 "
+              "rows at once); mt c = bf16_mt configuration c (nt, chunks, unroll, parts)\n");
   for (int c = 0; c < kMtConfigCount; ++c)
     std::printf("  mt %2d: nt %d, chunks %2d, unroll %d, parts %d\n", c, kMtConfigs[c].nt, kMtConfigs[c].chunks,
                 kMtConfigs[c].unroll, kMtConfigs[c].parts);
-  for (const auto& s : kRowsShapes) {
+  Launch as_round = BL(0);
+  as_round.round_rows = true;
+  for (const auto& s : shapes) {
     Weights W(s, true);
     float *x, *y;
     CK(cudaMalloc(&x, size_t(max_rows) * s.K * 4));
@@ -4926,6 +4935,8 @@ void bench_mt(int argc, char** argv) {
           gemm_skinny(x + size_t(r0) * s.K, s.K, w, s.N, s.K, y + size_t(r0) * s.N, s.N, std::min(16, rows - r0),
                       false, BL(0));
       }, 20));
+      std::printf(" round");
+      cell(time_ms([&] { gemm(x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, as_round); }, 20));
       std::printf("\n%-38s", "");
       for (int c = 0; c < kMtConfigCount; ++c) {
         std::printf(" mt%d", c);
