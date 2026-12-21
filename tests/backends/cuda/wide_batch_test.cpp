@@ -514,9 +514,11 @@ int main(int argc, char** argv) {
        .file = "tiny_gemma4_e.gguf",
        .drafter = "mtp",
        .drafter_file = "tiny_gemma4_e_assistant"},
+      // (its MLPs' down projections read 96 inputs: NVFP4 rows whose K is no multiple of 64, gemm_fp4_rows)
       {.what = "Gemma 4 with NVFP4 MLPs (the tiny Gemma 4's NVFP4 copy)",
        .file = "tiny_gemma4_nvfp4.flyx",
-       .activations = "exact"},
+       .activations = "exact",
+       .every = true},
       {.what = "Gemma 4's assistant drafting (the tiny Gemma 4's NVFP4 copy)",
        .file = "tiny_gemma4_nvfp4.flyx",
        .drafter = "mtp",
