@@ -1,15 +1,10 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 # Tuning table for NVIDIA GeForce RTX 5090, written by `cuda_bench tune` (GB/s of weights streamed in brackets).
-# 2026-11-12..15, RTX 5090 32 GB, CUDA 13 (verified end-to-end on Qwen3.8-27B).
-# 2026-12-15, RTX 5090 32 GB (vast.ai, 170 SMs, L2 96 MB, 400 W), driver 610.57.04, CUDA 13.0.88, flyx 2dd46fbe4:
-# added Qwen4 [[q8_0_tiles]] for hc_up (-6.5%..-13.6%) and gdn_in 256..1024 (-15.4%..-21.5%), IQ4_NL (-2.8%..-7.7%)
-# and NVFP4 rules in moe_gate_up, and moe_down (IQ3_XXS 4x2 -3.2%..-11.3%, Q4_K 4x1 -3.3%..-8.9%).
-# Verified live on the same GPU before/after rebuild: bit-identical FNV-1a on `cuda_bench qwen4 --ops q8_prefill`
-# (dispatch gap 0.0% on hc_up and gdn_in), `cuda_bench moe` matches oracle best, and exact greedy token identity
-# across Inkling-2-Mini-NVFP4 (223 tok/s) and Qwen4-35B-A3B-NVFP4 + DFlash2 (depths 256/4K/16K/32K).
+# 2026-11-15, RTX 5090 32 GB, CUDA 13; the Qwen4 [[q8_0_tiles]], moe_down and moe_gate_up's IQ4_NL and NVFP4 rules
+# 2026-12-15 (170 SMs, L2 96 MB, 400 W), driver 610.57.04, CUDA 13.0.88, flyx 2dd46fbe4.  A section measured apart from
+# these says so itself.
 sku = "rtx5090"
 devices = ["NVIDIA GeForce RTX 5090"]
-# Programmatic dependent launch verified on Qwen3.8-27B UD-Q4_K_XL (+0.9% plain, +2.3% MTP, +0.3% DFlash2).
 pdl = true
 # loop_control's gate kernel (kernels/loop_ctrl.cu: loop_gate_outs) takes two outputs a block from 6 rows times
 # controllers and four from 16: the products from which those gave the shortest visit here (`cuda_bench loopctl
@@ -25,8 +20,7 @@ loop_gate_four = 16
 # --backend-opt graphs=0` under nsys, 2026-12-20, driver 595.91.07): up 671 -> 583 us a layer, down 612 -> 523 (Q5_0)
 # and 609 -> 550 (Q8_0), the pass 46.0 -> 42.3 ms.  The same instructions, so the same bits.
 moe_q8_l1 = true
-# The table of every sm_120 GPU without one of its own: on an RTX PRO 6000 Blackwell (QUASAR's NVFP4
-# 27B) plain decoding 66.5 -> 77.7 tok/s and DFlash2 229 -> 258 against the defaults (docs/perf/2026-11-20-modal-tables.md).
+# The table of every sm_120 GPU without one of its own.
 architectures = ["12.0"]
 # A round of more than one row asks L2 for its six best-guessed experts ahead of a sparse MoE (prefetch_k;
 # regions/layers.cpp: rel_attn_layer), where the option's own is every top_k expert (eight of this model's) and stays so
@@ -311,22 +305,20 @@ rules = [
   { rows = [9, 16], nt = 1, warps = 16, unroll = 4 },  # r16 213
 ]
 # The wide-tile TMA NVFP4 decode GEMM (gemm_fp4_tma: the bits of the plain kernel of its span and chunks, so each
-# shape keeps its K partition), 2026-12-20, RTX 5090 32 GB (vast.ai, 170 SMs, power limit 400 W), driver 610.57.04,
-# CUDA 13.0.88, flyx be9252cdb (main a53edf12f with #536-#546): `cuda_bench fp4cfgs N K`, two runs, the GPU otherwise
-# idle.  A TMA rule where it was at least 5% faster than this table's pick on average and 3% in each run (GB/s, the
-# mean of the two runs, this table's pick before in brackets); whole tiles only (split = 0: an NVFP4 model's scratch
-# has no round_parts, where a split configuration runs whole tiles anyway).  Tiles of 128 values, 8 a warp and 3
-# stages on K = 5120 (the 27B's q|k|v, gdn in and gate|up, where 64 / 4 / 4 lost at 8 and 12 rows) and on the Muse
-# gate|up and head (3% faster than 64 / 4 / 4 on the gate|up, even on the head); 64, 4 and 4 on the others (K = 6656
-# and up), where 128 / 8 / 3 ran 8-33% slower.  Where it lost, the rules are as they were: the 27B's attention / gdn
-# out (16-29% slower at every row count) and its others at 1..4 rows (its down projection at 1..12), the Muse
-# attention out (4-21% slower at every row count), the DFlash2 q|k|v at 1..12 rows, the gate|up, context k|v and head
-# at 1..2, the down projection and the target's q|k|v at 1..4; the DFlash2 fc (6656 x 33280) is not measured (beyond
-# fp4cfgs's scratch of 21504 values a row).  Held 30 s at the power limit (`cuda_bench fp4cfgs N K cfgs=A,B rows=16
-# hold=30`, GB/s and mean SM MHz, before -> TMA, 400 W throughout): the head 532 / 2595 -> 1415 / 2314 (8 rows: 1086 /
-# 1941 -> 1481 / 2486), the Muse gate|up 1077 / 1915 -> 1406 / 2337, down 821 / 2435 -> 1150 / 2671, q|k|v 871 / 2331
-# -> 1244 / 2602, the 27B gate|up 1013 / 2073 -> 1342 / 2492.  rtx5070.toml and rtxpro6000.toml inherit these entries
-# (the same bits; their speed with them not measured).
+# shape keeps its K partition), 2026-12-20, RTX 5090 32 GB (170 SMs, power limit 400 W), driver 610.57.04, CUDA
+# 13.0.88: `cuda_bench fp4cfgs N K`, two runs, the GPU otherwise idle.  A TMA rule where it was at least 5% faster
+# than the best plain kernel on average and 3% in each run (GB/s, the mean of the two runs, the plain kernel's in
+# brackets); whole tiles only (split = 0: an NVFP4 model's scratch has no round_parts, where a split configuration
+# runs whole tiles anyway).  Tiles of 128 values, 8 a warp and 3 stages on K = 5120 (the 27B's q|k|v, gdn in and
+# gate|up, where 64 / 4 / 4 lost at 8 and 12 rows) and on the Muse gate|up and head (3% faster than 64 / 4 / 4 on the
+# gate|up, even on the head); 64, 4 and 4 on the others (K = 6656 and up), where 128 / 8 / 3 ran 8-33% slower.  Plain
+# kernels where the TMA one is slower: the 27B's attention / gdn out (16-29% at every row count) and its others at 1..4
+# rows (its down projection at 1..12), the Muse attention out (4-21% at every row count), the DFlash2 q|k|v at 1..12
+# rows, the gate|up, context k|v and head at 1..2, the down projection and the target's q|k|v at 1..4.  Held 30 s at the
+# power limit (`cuda_bench fp4cfgs N K cfgs=A,B rows=16 hold=30`, GB/s and mean SM MHz, plain / TMA, 400 W throughout):
+# the head 532 at 2595 / 1415 at 2314 (8 rows: 1086 at 1941 / 1481 at 2486), the Muse gate|up 1077 at 1915 / 1406 at
+# 2337, down 821 at 2435 / 1150 at 2671, q|k|v 871 at 2331 / 1244 at 2602, the 27B gate|up 1013 at 2073 / 1342 at 2492.
+# rtx5070.toml and rtxpro6000.toml inherit these entries (the same bits; their speed with them not measured).
 [[gemm]]  # 27B attention q|k|v
 format = "nvfp4"
 n = 14336
@@ -373,12 +365,8 @@ rules = [
   { rows = [5, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r8 1319 r16 1094
 ]
 
-# 2026-11-26, RTX 5090 32 GB (vast.ai, power limit 575 W), driver 595.99.02, CUDA 13.0.88, flyx 5fae786,
-# `cuda_bench tune` (every family, no file): the FP8 GQA heads per block and the bf16 GEMMs of 17..64 rows
-# (bf16_rows) this table lacked; its other rules are kept (the tuner's rounds and 8-bit passes
-# were 1.3% slower in plain decoding and 2.5% in a 6K prefill of Qwen3.8-27B-UD-IQ3_XXS, its moe_gate_up
-# no faster on Inkling-2-Mini).  Against the table before: the same tokens, every rate within 0.4%
-# (Qwen3.8-27B-UD-IQ3_XXS, Qwen3.5-4B-Q4_K_M) or 0.8% (Inkling-2-Mini, plain and DSpark).
+# The FP8 GQA heads per block and the bf16 GEMMs of 17..64 rows (bf16_rows): 2026-11-26, RTX 5090 32 GB (575 W), driver
+# 595.99.02, CUDA 13.0.88, flyx 5fae786.
 
 # FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
 # HB2 2.8307 2.8475 2.8455 2.8451 2.8492 2.8471 median 2.8463
@@ -727,7 +715,7 @@ moe_down = [
 ]
 # The bf16 MXFP4 expert passes' tasks (gpt-oss's experts with bf16 inputs, mxfp4_bf16_pass; the defaults in
 # candidates.toml: two classes from 896 rows, one size by 112 / 160 rows an expert): one class, 32-row tasks up to 80
-# rows an expert on average, 64 past.  Two RTX 5090s (RunPod; drivers 620.70.06 and 595.112.07), gpt-oss-20b-MXFP4:
+# rows an expert on average, 64 past.  Two RTX 5090s (drivers 620.70.06 and 595.112.07), gpt-oss-20b-MXFP4:
 # - cuda_bench moe_pass bf16 32 N (uniform routing, us of gate|up + down, 4 runs), 32 / 64 / 128-row tasks: 64 rows an
 #   expert 724 / 835 / 913 and 710 / 850 / 901, 80 884 / 872 / 887 and 867 / 883 / 869, 96 1,018 / 916 / 914 and
 #   1,014 / 913 / 904, 160 1,650 / 1,348 / 1,479 and 1,655 / 1,347 / 1,483, 256 2,595 / 2,008 / 2,134 and 2,636 /
@@ -745,7 +733,7 @@ moe_down = [
 # between 64 rows (32 the faster by 8.5% and 10.6%) and 96 (64 by 5.4% and 4.5%; interpolated, even at 83 and 86).
 # 128-row tasks 1.3-7.3% slower than 64 at every pass of 768 to 4,096 tokens, the two classes 4.4-8.7% at 1,024 and
 # 1,280.
-# Another RTX 5090 (RunPod, driver 595.112.07), one size of 32 / 64-row tasks against this rule (4 runs): 576 tokens (72
+# Another RTX 5090 (driver 595.112.07), one size of 32 / 64-row tasks against this rule (4 runs): 576 tokens (72
 # rows an expert) 25.72 / 26.94 against 25.70, 608 (76) 26.71 / 27.63 against 26.70, 640 (80) 27.74 / 27.72 against
 # 27.73, 656 (82) 28.29 / 28.07 against 27.97, 672 (84) 28.74 / 28.53 against 28.58, 704 (88) 29.88 / 28.80 against
 # 28.81, 768 (96) 32.02 / 30.37 against 30.44; against two classes from 1,024 rows up to 192 rows an expert, else one
@@ -758,18 +746,17 @@ mxfp4_bf16_pass = [
 
 
 # --- dflash-Muse-Glimmer-1.5-30B-NVFP4 (H=6656), tuned via `cuda_bench tune gemm` ---
-# 2026-12-20, RTX 5090 32 GB (vast.ai, 170 SMs, power limit 550 W), driver 615.71.09, CUDA 13.0.88, flyx 8d05fadb3:
+# 2026-12-20, RTX 5090 32 GB (170 SMs, power limit 550 W), driver 615.71.09, CUDA 13.0.88, flyx 8d05fadb3:
 # `cuda_bench fp4cfgs N K rows=1,2,3,4,6,8,9,12,16` and the band edges (rows=5,7,10,11,13,14,15), two runs each, the
 # GPU otherwise idle, on every NVFP4 shape of the Muse target and its DFlash2 drafter.  Each shape keeps its K
-# partition (span, chunks), so the bits are this table's before.  A band changed where every row count in it was at
-# least 3% faster in each run and 5% on average over the band (GB/s, the mean of the two runs, the pick before in
-# brackets): the DFlash2 fc (6656 x 33280, beyond fp4cfgs's scratch before #548) on the wide-tile TMA GEMM at every
-# row count, the down projection's 9..10 rows back on its plain kernel, the DFlash2 q|k|v and the attention out on
-# (128, 4) tiles of 2 at most row counts.  The weights-as-A configurations (wa = 1) lost at every row count of
-# 1..8 on every shape (0.1-31% slower than the pick), so no rule names them; TMA tiles of 2 or 4 MMA tiles a consumer
-# warp lost everywhere (within 1% on the head, 1-55% slower elsewhere) and are no candidates.  The head and the
-# gate|up at 3..4 rows ran 5-7% faster on their plain kernel here (550 W) where the TMA GEMM was 5-6% faster at the
-# 400 W cap (rules above): left as they were.
+# partition (span, chunks).  A band takes another configuration where every row count in it was at least 3% faster in
+# each run and 5% on average over the band (GB/s, the mean of the two runs, the slower pick in brackets): the DFlash2
+# fc (6656 x 33280) on the wide-tile TMA GEMM at every row count, the down projection's 9..10 rows on its plain kernel,
+# the DFlash2 q|k|v and the attention out on (128, 4) tiles of 2 at most row counts.  The weights-as-A configurations
+# (wa = 1) lost at every row count of 1..8 on every shape (0.1-31% slower than the pick), so no rule names them; TMA
+# tiles of 2 or 4 MMA tiles a consumer warp lost everywhere (within 1% on the head, 1-55% slower elsewhere) and are no
+# candidates.  The head and the gate|up at 3..4 rows ran 5-7% faster on their plain kernel here (550 W) where the TMA
+# GEMM was 5-6% faster at the 400 W cap: they take the 400 W cap's.
 [[gemm]]  # attn_q+k+v (x5)
 format = "nvfp4"
 n = 6144
