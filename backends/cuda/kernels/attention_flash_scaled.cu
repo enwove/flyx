@@ -32,11 +32,13 @@ using kv_storage::KvFormat;
 constexpr int kKeys = 32, kQueries = 16, kWarps = 4;
 constexpr int kSumSteps = 4;  // MMAs of 16 dims a binary16 sum of a score takes
 
-// The binary16 tile holds a cache's values over 2^tile_shift: NVFP4's code times block scale (at most 6 x 448)
-// would leave binary16's range in a sum; FP8's bytes have no conversion before sm_89 and come out of shifts over 2^8.
-template <KvFormat F>
+// The binary16 tile holds a cache's values over 2^tile_shift, exactly: NVFP4's code times block scale (at most 6 x
+// 448) would leave binary16's range in a sum; FP8's bytes have no conversion before sm_89 and come out of shifts over
+// 2^8.  Under binary16 sums FP8's are over 2^8 too: values up to 448 would leave P room for probabilities of at most
+// 4 (kProbTop), and the small ones of a long context's spread attention binary16 subnormals.
+template <KvFormat F, bool Sum16>
 __host__ __device__ constexpr int tile_shift() {
-  if (F == KvFormat::nvfp4) return 8;
+  if (F == KvFormat::nvfp4 || Sum16) return 8;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   return 0;
 #else
@@ -49,18 +51,18 @@ constexpr int binary16_room(double most) {
   for (double x = 2 * most; x < 65000.; x *= 2) ++e;
   return e;
 }
-template <KvFormat F>
+template <KvFormat F, bool Sum16>
 constexpr double tile_most() {
   double most = F == KvFormat::nvfp4 ? 6. * 448. : 448.;
-  for (int i = 0; i < tile_shift<F>(); ++i) most /= 2;
+  for (int i = 0; i < tile_shift<F, Sum16>(); ++i) most /= 2;
   return most;
 }
 // |q| <= 2^kQueryTop: |q k| <= |q| |k|, and a key's 256 values have a norm of at most 16 times the largest.
 template <KvFormat F, bool Sum16>
-constexpr int kQueryTop = Sum16 ? binary16_room(16. * tile_most<F>()) : 15;
+constexpr int kQueryTop = Sum16 ? binary16_room(16. * tile_most<F, Sum16>()) : 15;
 // Each p times its value's scale is at most 2^kProbTop.
 template <KvFormat F, bool Sum16>
-constexpr int kProbTop = Sum16 ? binary16_room(kKeys * tile_most<F>()) : 14;
+constexpr int kProbTop = Sum16 ? binary16_room(kKeys * tile_most<F, Sum16>()) : 14;
 
 template <int HD, KvFormat F>
 constexpr int kRowBytes = F == KvFormat::nvfp4 ? HD / 2 + 16 : HD;  // a row's codes, then its chunk of block scales
@@ -84,7 +86,7 @@ __device__ __forceinline__ constexpr int tile_dim(int i) {
   return F == KvFormat::nvfp4 ? (i & ~7) | ((i & 1) << 2) | (i & 2) | ((i >> 2) & 1) : i;
 }
 // 16 codes of a row at `src` (their block's scale `sc`, NVFP4) as binary16 over 2^tile_shift, in tile order.
-template <KvFormat F>
+template <KvFormat F, bool Sum16>
 __device__ __forceinline__ void convert16(const unsigned char* src, uint32_t sc, uint32_t w[8]) {
   if constexpr (F == KvFormat::nvfp4) {
     const uint2 c = *reinterpret_cast<const uint2*>(src);
@@ -104,7 +106,7 @@ __device__ __forceinline__ void convert16(const unsigned char* src, uint32_t sc,
     const uint32_t cw[4] = {c.x, c.y, c.z, c.w};
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
-      if constexpr (tile_shift<F>() == 0) e4m3x4_to_f16bits(cw[u], w + 2 * u);
+      if constexpr (tile_shift<F, Sum16>() == 0) e4m3x4_to_f16bits(cw[u], w + 2 * u);
       else e4m3x4_to_f16bits_low(cw[u], w + 2 * u);
     }
   }
@@ -118,7 +120,7 @@ __global__ void __launch_bounds__(32 * kWarps)
   static_assert(HD == 128 || HD == 256, "a tile's rows of 8 or 16 swizzled chunks, scores of one or two sums");
   constexpr bool NV = F == KvFormat::nvfp4;
   constexpr int NT = HD / 8, KQ = HD / 16, SG = kKeys / 8, RS = kRowBytes<HD, F>;
-  constexpr int SH = tile_shift<F>(), QTOP = kQueryTop<F, Sum16>, PTOP = kProbTop<F, Sum16>;
+  constexpr int SH = tile_shift<F, Sum16>(), QTOP = kQueryTop<F, Sum16>, PTOP = kProbTop<F, Sum16>;
   constexpr int ROW = HD * int(sizeof(kv16));  // bytes of a tile's row, its 16-byte chunks swizzled by row & 7
   pdl_trigger();
   extern __shared__ __align__(16) unsigned char smem[];
@@ -187,8 +189,8 @@ __global__ void __launch_bounds__(32 * kWarps)
       const int r = i / (HD / 16), b = i % (HD / 16);
       const unsigned char* src = raw + ((size_t(buf) * 2 + v) * kKeys + r) * RS;
       uint32_t w[8];
-      if constexpr (NV) convert16<F>(src + 8 * b, src[HD / 2 + (scales_at & 15) + b], w);
-      else convert16<F>(src + 16 * b, 0, w);
+      if constexpr (NV) convert16<F, Sum16>(src + 8 * b, src[HD / 2 + (scales_at & 15) + b], w);
+      else convert16<F, Sum16>(src + 16 * b, 0, w);
       unsigned char* to = tile + size_t(r) * ROW;
       *reinterpret_cast<uint4*>(to + 16 * ((2 * b) ^ (r & 7))) = make_uint4(w[0], w[1], w[2], w[3]);
       *reinterpret_cast<uint4*>(to + 16 * ((2 * b + 1) ^ (r & 7))) = make_uint4(w[4], w[5], w[6], w[7]);
