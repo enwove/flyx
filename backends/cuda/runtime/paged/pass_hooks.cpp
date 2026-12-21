@@ -572,14 +572,20 @@ uint8_t* PagedPassScope::map_workspace_only(size_t bytes) {
 void PagedPassScope::bind_op(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
                              bool has_loop, int moe_experts, Pass* p) {
   if (!active_) return;
-  const size_t carved =
-      carve_prefill_workspace(m, R, enclosing_rows, kind, is_global, has_loop, moe_experts, base_, &p->v.b);
+  bool carved_scratch = false;
+  const size_t carved = carve_prefill_workspace(m, R, enclosing_rows, kind, is_global, has_loop, moe_experts, base_,
+                                                &p->v.b, &carved_scratch);
   if (carved > active_ws_bytes_) {
     throw std::out_of_range("PagedPassScope::bind_op: carved workspace (" + std::to_string(carved) +
                             " B) exceeds active workspace budget (" + std::to_string(active_ws_bytes_) + " B)");
   }
   p->v.L.scratch = &p->v.b.scratch;
-  if (p->v.b.scratch.row_scale && p->v.b.scratch.row_scale != last_zeroed_sc_) {
+  // Only a scratch this op carved is in its step's workspace.  An op that carves none (embed, res_mix, tap: the head
+  // step's first ops) leaves p->v.b.scratch where an earlier step's op carved it, in that step's arena slice: released
+  // at that step's end and filled by the pulls for later steps as soon as that step's compute is done (the fence
+  // program orders them after it, not after this step's).  Zeroing those counters here, on the compute stream, would
+  // write over what such a pull landed there first (DSpark's feature taps for its context step).
+  if (carved_scratch && p->v.b.scratch.row_scale && p->v.b.scratch.row_scale != last_zeroed_sc_) {
     zero_workspace_counters(p->v.b.scratch, st_);
     last_zeroed_sc_ = p->v.b.scratch.row_scale;
   }

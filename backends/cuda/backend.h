@@ -2445,9 +2445,12 @@ void window_pass_ring_begin(const flyx_seq* s, int kv, const KvRef& ring, int ro
 void window_pass_ring_end(const flyx_seq* s, int kv, const KvRef& ring, int rows, cudaStream_t st);
 
 // Class 1 (paged per-layer workspace): op-specific temporary workspace views over one fixed-VA range in PagedRuntime
-// (WorkspaceOpKind and layout_prefill_workspace live in runtime/prefill_workspace_layout.h).
+// (WorkspaceOpKind and layout_prefill_workspace live in runtime/prefill_workspace_layout.h).  carved_scratch (when
+// given): whether the op's layout holds a GEMM scratch, bound into b->scratch at base.  An op whose layout holds none
+// (embed, res_mix, tap) leaves b->scratch as the last op that carved one left it, in that op's workspace.
 size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
-                               bool has_loop, int moe_experts, void* base, RowBufs* b);
+                               bool has_loop, int moe_experts, void* base, RowBufs* b,
+                               bool* carved_scratch = nullptr);
 size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_rows);
 // The ABI's prefill_workspace_minimum (113): pure host. A floor only where a choice of the backend's own outgrows
 // the generic sizing the models quote: the forced split attention (partials over every row of the pass), 8-bit

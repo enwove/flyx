@@ -1080,12 +1080,14 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
 }  // namespace
 
 size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
-                               bool has_loop, int moe_experts, void* base, RowBufs* b) {
+                               bool has_loop, int moe_experts, void* base, RowBufs* b, bool* carved_scratch) {
+  if (carved_scratch) *carved_scratch = false;
   if (R <= 0) return 0;
   const PrefillWorkspaceSpec spec =
       make_prefill_workspace_spec(m, R, enclosing_rows, kind, is_global, has_loop, moe_experts);
   const PrefillWorkspaceLayout lay = layout_prefill_workspace(spec);
   if (b) bind_prefill_workspace_layout(m, spec, lay, base, b);
+  if (carved_scratch) *carved_scratch = b && !lay.scratch.empty();
   return lay.total_bytes;
 }
 
