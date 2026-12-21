@@ -226,18 +226,20 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
                         int window = 0);
 // A prefill's attention a window of keys at a time: the keys [k_lo, k_hi) of each row's (k_lo a multiple
 // of kFlashWindowAlign; kv need hold only those), carrying each (row, head)'s softmax state (its maximum, its four
-// lanes' sums, its deferred FP8 value-scale exponent bit-cast in slot 5 for grouped FP8 kernels, and its output,
-// kFlashStateFloats(hd) floats) in `state` from one window to the next: first, the state
-// starts empty; last, the output is written, else the state.  The tiles are the ones a single pass takes, so the
-// windows give its bits.  The default: every key, one pass.
+// lanes' sums, k_flash_gqa_scaled's value-scale exponent bit-cast in slot 5 on FP8 and NVFP4 caches alike, and its
+// output, kFlashStateFloats(hd) floats) in `state` from one window to the next: first, the state starts empty; last,
+// the output is written, else the state.  The tiles are the ones a single pass takes, so the windows give its bits.
+// The default: every key, one pass.
 constexpr int kFlashWindowAlign = 64;
 __host__ __device__ constexpr int kFlashStateFloats(int hd) { return hd + 8; }
 struct FlashWindow {
   int k_lo = 0, k_hi = INT_MAX;
   float* state = nullptr;  // [rows][nh][kFlashStateFloats(hd)]
   bool first = true, last = true;
-  bool history = false;  // Every key in the window precedes the first query.
-  const float* sinks = nullptr;  // [nh]: attention()'s sinks, joining the last window's denominators
+  // [nh]: attention()'s sinks, joining the last window's denominators.  FP8 and NVFP4 caches take them at head dims 32
+  // and 64 alone (k_flash_prefill's EXT instance): the grouped kernels of 128 and 256 take none, and supported() keeps
+  // a block with sinks at those head dims off such caches.
+  const float* sinks = nullptr;
   // A sliding window (attention()'s window, binary16 caches): a query at p attends to keys (p - sliding, p], held in
   // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more).  Grouped binary16 prefill
   // (k_flash_gqa EXT) takes sliding windows and rings without sinks at head dims 128 and 256 when nh % (4 * nkv) == 0;
@@ -249,14 +251,11 @@ struct FlashWindow {
 bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale, const DevParams* P,
                      const float* gate, int ld_gate, float* out, int ld_out, const Launch& L, int pos_add = 0,
                      const FlashWindow& win = FlashWindow{}, FlashForms forms = {});
-// The FP8 24:4, HD 256 grouped kernel with 2, 3 or 6 query heads per block (tuner and bit tests).
-bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
-                             const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
-                             int pos_add = 0, const FlashWindow& win = FlashWindow{}, bool partial_history = false);
 // The per-head prefill kernel (k_flash_prefill) whatever grouped kernel attention_flash would take the shape to, with
 // `heads` query heads of a KV head a block: 1, or 2 (GQA packing: the tiles read once for both) where G >= 2 and the
 // device has the packed block's shared memory (bit tests and cuda_bench flash_pack).  False (nothing launched): a shape
-// or a packing it does not take (head dims 32 to 256, 64 on FP8 caches alone; no sliding window or ring on FP8 caches).
+// or a packing it does not take (binary16 caches at head dims 32, 128 and 256, scaled ones at 32 and 64 without a
+// sliding window or ring).
 bool attention_flash_prefill_cfg(int heads, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                                  const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
                                  const Launch& L, int pos_add = 0, const FlashWindow& win = FlashWindow{});

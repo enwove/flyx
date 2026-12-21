@@ -121,46 +121,6 @@ for invalid in [child.replace('inherit = "b"', ''), child.replace("inherit = tru
     _, err = generate({"a": OWN, "b": INHERITS, "c": invalid})
     check(err is not None, "reject ambiguous or missing inherited round rules", invalid)
 
-FLASH = """
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 128
-keys = 1024
-hb = 2
-"""
-text, err = generate({"a": OWN + FLASH, "b": INHERITS})
-check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2, 1, 511, 0}"],
-      "a staged FP8 attention rule names one SKU and one shape", err)
-
-FLASH_RANGE = """
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = [1, 176]
-keys = 32832
-hb = 2
-partial_history = true
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = [177, 272]
-keys = 32832
-hb = 3
-"""
-text, err = generate({"a": OWN + FLASH_RANGE, "b": INHERITS})
-check(text and entries(text, "kFlashGqa") == [
-          "{0, 24, 4, 256, 0, 32832, 2, 1, 176, 1}",
-          "{0, 24, 4, 256, 0, 32832, 3, 177, 272, 0}",
-      ],
-      "grouped attention rules support measured row-count crossover ranges and partial_history opt-in", err)
-
 GDN_RULE = """
 [gdn]
 round_max_rows = 3
@@ -176,13 +136,12 @@ for bad_gdn, says in (
     (GDN_RULE.replace("round_max_rows = 3", "round_max_rows = 9"), "within 1..8"),
     (GDN_RULE.replace("prep_group_step = 2", "prep_group_step = 3"), "prep_group_step"),
     (GDN_RULE.replace("gated_norm_group_step = 2", "gated_norm_group_step = 8"), "gated_norm_group_step"),
-    (FLASH + "partial_history = 1\n", "partial_history takes true or false"),
     ("[[gdn_round]]\nnv = 0\nround_max_rows = 8\n", "nv must be within 1..256"),
     ("[[gdn_round]]\nnv = 32\nround_max_rows = 9\n", "within 1..8"),
     ("[[gdn_round]]\nnv = 32\nround_max_rows = 8\n[[gdn_round]]\nnv = 32\nround_max_rows = 4\n", "duplicate gdn_round"),
 ):
     _, err = generate({"a": OWN + bad_gdn})
-    check(err is not None and says in err, f"refused invalid gdn/flash_gqa rule ({says})", err)
+    check(err is not None and says in err, f"refused invalid gdn rule ({says})", err)
 
 GDN_ROUND = """
 [[gdn_round]]
@@ -330,7 +289,6 @@ nkv = 4
 hd = 256
 prefix_min = 8192
 rows = [17, 728]
-hb = 2
 splits = 7
 
 [[flash_gqa_split]]
@@ -339,13 +297,12 @@ nkv = 4
 hd = 256
 prefix_min = 8192
 rows = [729, 1048576]
-hb = 2
 splits = 2
 """
 text, err = generate({"a": OWN + FLASH_SPLIT, "b": INHERITS})
 check(text and entries(text, "kFlashGqaSplit") == [
-          "{0, 24, 4, 256, 8192, 17, 728, 2, 7}",
-          "{0, 24, 4, 256, 8192, 729, 1048576, 2, 2}",
+          "{0, 24, 4, 256, 8192, 17, 728, 7}",
+          "{0, 24, 4, 256, 8192, 729, 1048576, 2}",
       ], "grouped split-KV attention emits non-overlapping row bands per SKU and shape", err)
 REL_FLASH_BLOCK = """
 [[rel_flash_block]]
@@ -1250,8 +1207,6 @@ refusals = {
     "a placement key it does not take": (PLACEMENT + "scan_halves = true\n", "strata_placement takes"),
     "round defaults before an exception": (f"[rules]\nblocks_round = [{{ defaults = true }}, {override}]\n", "must end"),
     "a false default marker": ("[rules]\nblocks_round = [{ defaults = false }]\n", "must end"),
-    "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
-    "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "split-KV configuration with too many partitions": (FLASH_SPLIT.replace("splits = 7", "splits = 9"), "not compiled"),
     "split-KV configuration with overlapping shape": (FLASH_SPLIT + FLASH_SPLIT, "overlapping flash_gqa_split"),
     "a relative attention block the option does not name": (
@@ -1472,8 +1427,8 @@ if text is not None:
     check(route_pass_rows_a_block(sid, 128, 2048, True, 1024) == 0 and route_pass_rows_a_block(sid, 64, 2304, True, 1024) == 0,
           "RTX 5070 Ti: another router shape keeps the kernel's own cuts")
     check([r for r in entries(text, "kFlashGqaSplit") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 24, 4, 256, 6144, 17, 736, 2, 7}}",
-              f"{{{sid}, 24, 4, 256, 6144, 737, 1048576, 2, 2}}",
+              f"{{{sid}, 24, 4, 256, 6144, 17, 736, 7}}",
+              f"{{{sid}, 24, 4, 256, 6144, 737, 1048576, 2}}",
           ], "RTX 5070 Ti emits the two measured FP8 split-KV prefill bands")
     check([r for r in entries(text, "kGdnRules") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 3, 28, 2, 12, 2}}",
@@ -1481,29 +1436,11 @@ if text is not None:
     check([r for r in entries(text, "kGdnRoundRules") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 32, 8}}",
           ], "RTX 5070 Ti emits its measured nv=32 [[gdn_round]] override")
-    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 24, 4, 256, 0, 32832, 2, 1, 176, 1}}",
-              f"{{{sid}, 24, 4, 256, 0, 32832, 3, 177, 272, 1}}",
-              f"{{{sid}, 24, 4, 256, 0, 32832, 2, 273, 1048576, 1}}",
-          ], "RTX 5070 Ti enables partial_history on its measured [[flash_gqa]] bands")
     sid_5090 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5090")
     check([r for r in entries(text, "kGdnRules") if r.startswith(f"{{{sid_5090},")] == [],
           "non-target SKU (RTX 5090) emits zero [gdn] override rules")
     check([r for r in entries(text, "kGdnRoundRules") if r.startswith(f"{{{sid_5090},")] == [],
           "non-target SKU (RTX 5090) emits zero [[gdn_round]] override rules")
-    rtx5090_gqa = [r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5090},")]
-    check(bool(rtx5090_gqa) and all(r.endswith(", 0}") for r in rtx5090_gqa),
-          "non-target SKU (RTX 5090) keeps partial_history = 0 on all [[flash_gqa]] rules", rtx5090_gqa)
-    sid_5060 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5060")
-    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060},")] == [
-              f"{{{sid_5060}, 24, 4, 256, 256, 32832, 2, 1, 511, 0}}",
-              f"{{{sid_5060}, 24, 4, 256, 1024, 32832, 2, 512, 2147483647, 0}}",
-          ], "RTX 5060 emits its own measured [[flash_gqa]] HB2 rules (partial_history = 0)")
-    sid_5060ti = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5060ti")
-    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060ti},")] == [
-              f"{{{sid_5060ti}, 24, 4, 256, 256, 32832, 2, 1, 511, 0}}",
-              f"{{{sid_5060ti}, 24, 4, 256, 1024, 32832, 2, 512, 2147483647, 0}}",
-          ], "RTX 5060 Ti emits its own measured [[flash_gqa]] HB2 rules (partial_history = 0)")
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
     check(len(do_5070) == 88 and len(do_all) == 88,

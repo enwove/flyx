@@ -115,6 +115,11 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                       "block has " + std::to_string(a->nh / a->nkv) + " (" + std::to_string(a->nh) + " over " +
                       std::to_string(a->nkv) + ") at head dim " + std::to_string(a->hd) +
                       " (binary16 K/V: --kv 16, which the default --kv takes there)");
+    // The prompt kernels of FP8 and NVFP4 caches take sinks at head dims 32 and 64 alone (k_flash_prefill's): the
+    // grouped kernels of 128 and 256 take none.  A plain refusal, as above.
+    if (kv_spec.scaled() && a->sinks && a->index_state < 0 && a->hd > 64)
+      return no("an attention block with sinks reads FP8 or NVFP4 K/V at head dim 32 or 64 alone, and one has head "
+                "dim " + std::to_string(a->hd) + " (binary16 K/V: --kv 16, which the default --kv takes there)");
   } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
     if (m->states.kv[size_t(r->kv)].nvfp4())
       return no("Inkling-2's relative attention reads FP8 or binary16 K/V");

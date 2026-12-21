@@ -1001,7 +1001,6 @@ void flash_pipe_case(int base, int R, int window, int ring, bool sinks, bool gat
       fw.k_hi = w1;
       fw.first = w0 == 0;
       fw.last = w1 == T;
-      fw.history = w1 <= base;
       attention_flash(dq, kw, nh, nkv, hd, R, scale, dP, dg, qw, d_win, qw, TL, 0, fw);
     }
     expect("flash pipe " + tag + " in " + std::to_string(windows) + " windows of keys: the same bits", down(d_win, n),

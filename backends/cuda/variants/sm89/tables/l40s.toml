@@ -11,32 +11,6 @@ devices = ["NVIDIA L40S"]
 # 6680 -> 5419, 8192 14068 -> 11458.
 moe_bf16_k64 = true
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 3.4839 3.4830 3.4832 3.4830 3.4836 3.4834 median 3.4833
-# HB3 3.2045 3.2047 3.2047 3.2049 3.2043 3.2047 median 3.2047
-# HB6 2.9151 2.9151 2.9153 2.9149 2.9149 2.9149 median 2.9150
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 6
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 8.2674 8.4734 8.5357 8.5109 8.5168 8.7316 median 8.5138
-# HB3 7.7347 7.5731 7.6198 7.5629 7.9190 7.6853 median 7.6525
-# HB6 6.1837 6.2667 6.2671 6.1792 6.3116 6.3353 median 6.2669
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 6
-
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

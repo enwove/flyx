@@ -6,32 +6,6 @@ sku = "rtx3090"
 devices = ["NVIDIA GeForce RTX 3090"]
 inherit = "rtx3080"
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 7.9032 8.3161 8.3767 8.2524 8.3759 8.4150 median 8.3460
-# HB3 7.6299 7.5817 7.6628 7.5700 7.9880 7.6528 median 7.6413
-# HB6 7.1127 7.2190 7.2020 7.2090 7.2831 7.3376 median 7.2140
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 6
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 28.0095 27.7342 27.9464 27.8608 27.8802 27.8784 median 27.8793
-# HB3 31.0053 31.0948 31.3182 31.1114 31.3111 31.4237 median 31.2112
-# HB6 28.4647 28.4090 28.5436 28.5383 28.5483 28.6353 median 28.5409
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 2
-
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

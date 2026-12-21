@@ -1944,7 +1944,6 @@ void attn_windows(const Pass& ps, const AttnBlock& a, const KvBuf& kb, int windo
     w.k_lo = k_lo;
     w.k_hi = k_hi;
     w.last = last;
-    w.history = k_hi <= s->position;
     if (!attention_flash(q, kv, nh, nkv, hd, R, scale, s->P, gate, rv.ld_proj, out, ld_out, rv.L, 0, w, forms))
       throw std::logic_error("cuda: windows of keys on a head dim the tensor-core prefill does not take");
     w.first = false;
@@ -2687,9 +2686,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         if (config.splits >= 2) {
           if (attention_partial_floats(R, nh, hd, config.splits) > rv.b.part_cap_floats)
             throw std::logic_error("cuda: the prefill attention split exceeds its workspace");
-          split_prefill = attention_flash_gqa_split(config.heads_per_block, q_rows, kv, nh, nkv, hd, R, prefix,
-                                                    config.splits, scale, s->P, gate, rv.ld_proj, out, nh * hd,
-                                                    rv.b.part, L);
+          split_prefill = attention_flash_gqa_split(q_rows, kv, nh, nkv, hd, R, prefix, config.splits, scale, s->P,
+                                                    gate, rv.ld_proj, out, nh * hd, rv.b.part, L);
         }
       }
       if (!split_prefill)

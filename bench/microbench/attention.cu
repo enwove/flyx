@@ -206,9 +206,9 @@ void bench_attn_host(int argc, char** argv) {
 }
 
 // Prefill attention of one long prompt in passes of CHUNK rows, ms per pass and in all:
-//   cuda_bench flash [NH NKV TOKENS CHUNK [HD [WINDOW]]]   (16 4 5760 1024 256 0 by default)
-// over a binary16 cache and an FP8 one (e4m3, a scale per position and head; not at head dim 512 nor with a window).
-// WINDOW > 0: a sliding window of that many keys (FlashWindow).
+//   cuda_bench flash [NH NKV TOKENS CHUNK [HD [WINDOW [SUMS]]]]   (16 4 5760 1024 256 0 0 by default)
+// over a binary16 cache, an FP8 one and an NVFP4 one (the two not at head dim 512 nor with a window).
+// WINDOW > 0: a sliding window of that many keys (FlashWindow).  SUMS: KernelOptions::flash_sums.
 // pack (`cuda_bench flash_pack`, the same arguments): the per-head kernel k_flash_prefill for every shape, a query head
 // a block against two of a KV head a block (attention_flash_prefill_cfg, GQA packing), ms each way and whether the two
 // gave the same bits (`-`: a layout the shape or the device does not take).
@@ -218,6 +218,7 @@ void bench_flash(int argc, char** argv, bool pack) {
   const int total = argc > 4 ? std::atoi(argv[4]) : 5760, chunk = argc > 5 ? std::atoi(argv[5]) : 1024;
   const int hd = argc > 6 ? std::atoi(argv[6]) : 256, window = argc > 7 ? std::atoi(argv[7]) : 0;
   const int caches_n = hd > 256 || window > 0 ? 1 : 3;
+  g_bench_opts.flash_sums = argc > 8 ? std::atoi(argv[8]) : 0;
   FlashWindow fw;
   fw.sliding = window;
   // the (query, key) pairs rows [p0, p0 + rows) attend to: causal, within the window
@@ -912,8 +913,8 @@ std::vector<Benchmark> attention_benchmarks() {
        kScratch, [](int c, char** v) { return bench_attn(c, v), 0; }},
       {"attnhost", "[NH NKV CTX]", "a round's attention over an FP8 cache in host memory", kScratch,
        [](int c, char** v) { return bench_attn_host(c, v), 0; }},
-      {"flash", "[NH NKV TOKENS CHUNK [HD [WINDOW]]]", "prefill attention of one long prompt, pass by pass", kScratch,
-       [](int c, char** v) { return bench_flash(c, v, false), 0; }},
+      {"flash", "[NH NKV TOKENS CHUNK [HD [WINDOW [SUMS]]]]", "prefill attention of one long prompt, pass by pass",
+       kScratch, [](int c, char** v) { return bench_flash(c, v, false), 0; }},
       {"flash_pack", "[NH NKV TOKENS CHUNK [HD [WINDOW]]]", "the same passes: a query head a block against two",
        kScratch, [](int c, char** v) { return bench_flash(c, v, true), 0; }},
       {"strata", "[NH NKV CTX ROWS BITS]", "a round's strata attention over a long context", kScratch,

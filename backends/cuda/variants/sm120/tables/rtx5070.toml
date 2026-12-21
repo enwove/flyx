@@ -8,32 +8,6 @@ devices = ["NVIDIA GeForce RTX 5070"]
 inherit = "rtx5090"
 moe_q8_l1 = false  # the RTX 5090's, not measured here
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 3.8955 3.9004 3.9049 3.9209 3.9062 3.9229 median 3.9055
-# HB3 6.8201 6.8258 6.8446 6.8418 6.8372 6.8434 median 6.8395
-# HB6 8.0013 8.0218 8.0349 8.0377 8.0337 8.0501 median 8.0343
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 2
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 15.7626 15.7616 15.7622 15.7579 15.7655 15.7272 median 15.7619
-# HB3 22.1481 22.1473 22.1432 22.1436 22.1481 22.1415 median 22.1454
-# HB6 24.0769 24.0777 24.0761 24.0708 24.0654 24.0740 median 24.0751
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 2
-
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

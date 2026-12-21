@@ -76,19 +76,6 @@ void test_non_target_gpu_isolation() {
     check(flash_gqa_split_partial_floats(sku, 24, 4, 256, 4096, 32784) == 0,
           "non-target GPU reserves 0 split-KV partials");
   }
-
-  // Non-target GPUs keep partial_history == 0 on all [[flash_gqa]] entries; RTX 5070 Ti enables it.
-  int saw_5070 = 0, saw_5090 = 0;
-  for (const auto& r : tables::kFlashGqa) {
-    if (r.sku == s_5070ti) {
-      ++saw_5070;
-      check(r.partial_history == 1, "RTX 5070 Ti [[flash_gqa]] enables partial_history");
-    } else if (r.sku >= 0) {
-      if (r.sku == s_5090) ++saw_5090;
-      check(r.partial_history == 0, "non-target GPU [[flash_gqa]] keeps partial_history == 0");
-    }
-  }
-  check(saw_5070 == 3 && saw_5090 >= 1, "verified [[flash_gqa]] entries on RTX 5070 Ti and RTX 5090");
 }
 
 void test_split_kv_reachability_and_quote() {

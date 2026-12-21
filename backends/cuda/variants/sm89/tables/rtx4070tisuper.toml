@@ -7,32 +7,6 @@ sku = "rtx4070tisuper"
 devices = ["NVIDIA GeForce RTX 4070 Ti SUPER"]
 inherit = "rtx4080super"
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 4.7585 4.7503 4.5052 4.5138 4.5179 4.5185 median 4.5182
-# HB3 4.3725 4.3690 4.2074 4.1458 4.1567 4.1572 median 4.1823
-# HB6 4.4376 4.4425 4.2095 4.2084 4.2233 4.2214 median 4.2223
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 3
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 13.7275 13.8027 13.7943 13.7884 13.8260 13.8338 median 13.7985
-# HB3 16.6131 16.6167 16.6164 16.6150 16.6144 16.6134 median 16.6147
-# HB6 16.8548 16.8524 16.8485 16.8575 16.8514 16.8423 median 16.8519
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 2
-
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

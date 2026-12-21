@@ -277,7 +277,6 @@ nkv = 4
 hd = 256
 prefix_min = 6144
 rows = [17, 736]
-hb = 2
 splits = 7
 
 [[flash_gqa_split]]
@@ -286,7 +285,6 @@ nkv = 4
 hd = 256
 prefix_min = 6144
 rows = [737, 1048576]
-hb = 2
 splits = 2
 
 # Measured RTX 5070 Ti GDN decode/prefill switch thresholds (Qwen3.8-27B, nv=48):
@@ -304,37 +302,6 @@ gated_norm_group_step = 2
 [[gdn_round]]
 nv = 32
 round_max_rows = 8
-
-# cuda_bench tune flash_gqa
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = [1, 176]
-keys = 32832
-hb = 2
-partial_history = true
-
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = [177, 272]
-keys = 32832
-hb = 3
-partial_history = true
-
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = [273, 1048576]
-keys = 32832
-hb = 2
-partial_history = true
 
 # Decode-once + exact f32-scaled int8 GEMM crossovers on RTX 5070 Ti (Qwen3.8-27B UD-IQ3_XXS, 0 bit diffs): one rule
 # for each of the 48 unique (dtype, N, K) shapes of the 9 MINS=0 types that the 7-median L2-flushed sweeps measured

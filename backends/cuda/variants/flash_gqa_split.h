@@ -16,7 +16,6 @@ struct FlashGqaSplitConfig {
   int prefix_min = 0;
   int row_min = 0;
   int row_max = 0;
-  int heads_per_block = 0;
   int splits = 0;
 };
 
@@ -51,7 +50,7 @@ inline constexpr FlashGqaSplitConfig flash_gqa_split_config(int sku, int nh, int
   for (const auto& rule : tables::kFlashGqaSplit) {
     if (rule.sku == sku && rule.nh == nh && rule.nkv == nkv && rule.hd == hd && rule.splits > 1 &&
         rows >= rule.row_min && rows <= rule.row_max && prefix >= rule.prefix_min) {
-      return {rule.prefix_min, rule.row_min, rule.row_max, rule.hb, rule.splits};
+      return {rule.prefix_min, rule.row_min, rule.row_max, rule.splits};
     }
   }
   return {};

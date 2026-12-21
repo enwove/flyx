@@ -5,32 +5,6 @@
 sku = "l4"
 devices = ["NVIDIA L4"]
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 9.8542 11.0035 10.4692 11.0582 10.9969 10.5492 median 10.7731
-# HB3 9.5670 9.8570 10.0377 9.7980 10.0946 9.8599 median 9.8585
-# HB6 8.1357 8.5291 8.5418 8.4572 8.7822 8.1895 median 8.4932
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 6
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 33.7760 32.8356 33.4492 33.4502 33.4477 33.5026 median 33.4497
-# HB3 30.7966 30.3948 30.6776 30.4507 30.3079 30.5971 median 30.5239
-# HB6 24.2002 23.9305 23.9094 24.3327 23.8567 23.8289 median 23.9199
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 6
-
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

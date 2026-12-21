@@ -109,6 +109,10 @@ struct KernelOptions {
   bool kept_taps = true;      // a round keeps its taps for its block drafter's context step (false: runs it; tests)
   int stage_window = 16384;   // FLYX_KV_STRATA / AUTO: a staging's positions, a multiple of kFlashWindowAlign; a
                               // prefill whose keys go past them reads them a window at a time
+  int flash_sums = 0;         // what a prompt pass's attention over an FP8 or NVFP4 cache at head dims 128 and 256
+                              // sums in: 16 binary16 (its sums into float32 every few), 32 float32; 0: binary16
+                              // where float32 sums halve the tensor cores' rate (tensor_cores_halve_f32).  Other
+                              // bits: every pass of a session takes the same
   // Inkling-2 (the options' legacy environment spellings: backend.cpp's kEnvAliases).
   bool attn_round_lean = true; // a round's relative attention at head dim 128, three query heads a KV head and
                               // relative dim 16 (k_rel_round_gqa): the key loop without a test a key, two keys'

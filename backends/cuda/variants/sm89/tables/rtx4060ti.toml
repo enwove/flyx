@@ -7,32 +7,6 @@ sku = "rtx4060ti"
 devices = ["NVIDIA GeForce RTX 4060 Ti"]
 inherit = "rtx4080super"
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 8.4251 8.8192 8.4693 8.2688 8.6655 8.6622 median 8.5657
-# HB3 8.1706 8.1062 8.1045 8.1461 8.1476 8.1452 median 8.1457
-# HB6 8.2422 8.2125 8.2579 8.2541 8.2561 8.2620 median 8.2551
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 3
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 26.5650 26.5642 26.6193 26.6516 26.6555 26.6507 median 26.6350
-# HB3 32.4442 32.4386 32.4370 32.5515 32.5519 32.5573 median 32.4979
-# HB6 32.8919 32.8813 32.9984 33.0050 33.0146 33.0338 median 33.0017
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 2
-
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

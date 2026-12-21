@@ -7,32 +7,6 @@ sku = "rtx4090"
 devices = ["NVIDIA GeForce RTX 4090"]
 inherit = "rtx4080super"
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 3.7356 3.7667 3.7642 3.7698 3.7702 3.7650 median 3.7659
-# HB3 3.3821 3.4137 3.4142 3.4114 3.4111 3.4140 median 3.4125
-# HB6 4.5379 4.5371 4.4569 4.5375 4.5357 4.5388 median 4.5373
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 3
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 9.7503 9.7501 9.7491 9.7487 9.7485 9.7499 median 9.7495
-# HB3 8.9496 8.9500 8.9510 8.9727 8.9481 8.9491 median 8.9498
-# HB6 9.0796 9.0823 9.0765 9.0761 9.0767 9.0771 median 9.0769
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 3
-
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

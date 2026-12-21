@@ -165,12 +165,13 @@ void test_attention_family() {
   test_attention_fp8(256, 64, 24, 4, 17, 32, 1e7);  // 17 rows at 32: window [0, 16) ends in a 1-row tile
   test_attention_fp8(128, 64, 64, 8, 9, 300, 1e6);
   test_attention_fp8(128, 64, 32, 2, 100, 300, 1e6);  // G = 16 at head dim 128: grouped flash + rows_mma
-  test_attention_fp8(128, 64, 48, 8, 9, 700, 1e6);   // G = 6 at head dim 128: the grouped kernel, 3 heads a block
+  test_attention_fp8(128, 64, 48, 8, 9, 700, 1e6);   // G = 6 at head dim 128
+  test_attention_fp8(128, 64, 40, 8, 37, 300, 1e6);  // G = 5: a warp's 16 queries over four rows
   test_attention_fp8(128, 0, 32, 2, 16, 300, 5e5);   // G = 16 at head dim 128 (Muse Glimmer 1.5 30B's global layers)
   test_attention_fp8(128, 0, 32, 2, 1, 1000, 5e5);
   test_attention_fp8(128, 0, 32, 2, 100, 200, 5e5);
-  test_attention_fp8(128, 64, 16, 8, 37, 300, 1e6);  // G = 2 at head dim 128 (Qwen3-0.6B, 1.7B): a block a head
-  test_attention_fp8(256, 64, 8, 4, 37, 300, 1e7);   // G = 2 at head dim 256: a block a head
+  test_attention_fp8(128, 64, 16, 8, 37, 300, 1e6);  // G = 2 at head dim 128 (Qwen3-0.6B, 1.7B)
+  test_attention_fp8(256, 64, 8, 4, 37, 300, 1e7);   // G = 2 at head dim 256
   test_attention_fp8(256, 64, 16, 2, 7, 2048, 1e7);  // Qwen4's heads, a few dense rows of a prompt pass
   test_attention_fp8(128, 128, 16, 2, 100, 50, 5e6, false);  // MiniCPM5-1B's layer, no q/k norms: a prefill chunk
   test_attention_fp8(128, 128, 16, 2, 1, 1000, 5e6, false);  // ... decode
@@ -185,6 +186,8 @@ void test_attention_family() {
   test_attention_nvfp4(128, 128, 16, 2, 100, 50, 5e6, false);  // no q/k norms prefill
   test_attention_nvfp4(256, 64, 24, 4, 16, 300, 1e7);       // Qwen3.5/3.8-27B G=6 verify
   test_attention_nvfp4(256, 64, 24, 4, 70, 400, 1e7);       // Qwen3.5/3.8-27B G=6 prefill
+  for (const bool nvfp4 : {false, true})
+    for (const int hd : {128, 256}) test_flash_sums_range(hd, nvfp4);
   test_attention_nvfp4(256, 64, 16, 2, 7, 500, 1e7);        // G=8 at head dim 256
   test_attention_nvfp4(256, 64, 8, 4, 37, 300, 1e7);        // G=2 at head dim 256
   // A tree round of more than 16 rows: MiniCPM5-1B's layer, then about rows_attention_from (some rows on tensor
@@ -421,6 +424,7 @@ void run_shard_nemochonk() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash keeps every line before it
   // --bits FILE (anywhere among the arguments): the hashes of every copy back from the device go to FILE.
   for (int i = 1; i + 1 < argc; ++i) {
     if (std::strcmp(argv[i], "--bits") != 0) continue;

@@ -202,32 +202,6 @@ n = 1536
 k = 4096
 rows = [192, 1048576]
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 3.9246 3.9379 3.9363 3.9358 3.9313 3.9348 median 3.9353
-# HB3 3.8734 3.8722 3.8726 3.8726 3.8742 3.8722 median 3.8726
-# HB6 4.0452 4.0505 4.0509 4.0452 4.0448 4.0489 median 4.0471
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 3
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 10.8806 10.8954 10.8470 10.8577 10.8339 10.8089 median 10.8524
-# HB3 14.5506 14.5390 14.5357 14.5316 14.5699 14.5582 median 14.5448
-# HB6 16.0948 16.0989 16.1038 16.0956 16.0989 16.0948 median 16.0973
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 2
-
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

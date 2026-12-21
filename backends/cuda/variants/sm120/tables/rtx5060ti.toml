@@ -5,32 +5,6 @@ sku = "rtx5060ti"
 devices = ["NVIDIA GeForce RTX 5060 Ti"]
 pdl = true
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 6.8950 6.8995 6.8921 6.9016 6.9052 6.9089 median 6.9005
-# HB3 8.5475 8.5451 8.5553 8.5430 8.5574 8.5541 median 8.5508
-# HB6 8.3100 8.3304 8.3128 8.3177 8.3456 8.3071 median 8.3153
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 2
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 22.8563 22.8747 22.8219 22.9087 23.0320 23.0005 median 22.8917
-# HB3 30.7513 30.7544 30.7364 30.7315 30.7427 30.7356 median 30.7396
-# HB6 33.1291 33.1864 33.1729 33.1901 33.1717 33.1938 median 33.1796
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 2
-
 # Qwen4-35B-A3B NVFP4 wide Q8_0 projections on gemm_q8_0_pass's 128 x 128 tiles instead of TMA
 # (`cuda_bench qwen4 --ops q8_prefill`, RTX 5060 Ti 16 GB, 36 SMs, L2 32 MB, driver 595.104.02, CUDA 13.0.88,
 # 7 samples, bit-identical FNV-1a). TMA (dispatch) / tiles (us median):

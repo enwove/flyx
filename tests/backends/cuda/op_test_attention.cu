@@ -11,14 +11,20 @@ namespace flyx::optest {
 
 namespace {
 
-// A release build (FLYX_TUNE_CANDIDATES off) compiles a grouped flash configuration that only a GPU table names
-// (attention_flash.cu: flash_gqa_compiled) only into the code of that table's GPUs: elsewhere attention_flash_gqa_cfg
-// and attention_flash_gqa_split refuse it, and the tests skip it.  Any other build holds them all.
-#if defined(FLYX_TUNE_CANDIDATES) && !FLYX_TUNE_CANDIDATES
-constexpr bool kEveryFlashConfig = false;
-#else
-constexpr bool kEveryFlashConfig = true;
-#endif
+// attention_flash on an FP8 or NVFP4 cache at head dims 128 and 256 sums in float32 or in binary16
+// (KernelOptions::flash_sums), whatever this GPU takes by itself: what to test it with.  Elsewhere one kernel, 0.
+std::vector<int> flash_sums_of(int hd) {
+  return hd == 128 || hd == 256 ? std::vector<int>{32, 16} : std::vector<int>{0};
+}
+struct FlashSums {
+  explicit FlashSums(int sums) : opt(*TL.opt), L(TL) {
+    opt.flash_sums = sums;
+    L.opt = &opt;
+  }
+  FlashSums(const FlashSums&) = delete;
+  KernelOptions opt;
+  Launch L;
+};
 // Decode and verification attention against the reference: the float32 sums over the keys; with q and p as one
 // binary16 (the tensor-core kernel's default at every head dim) prefill attention's.
 double rows_tolerance(bool mma, int parts, int hd, int ctx) {
@@ -73,16 +79,16 @@ __global__ void k_check_nvfp4_decode(float* out_f16, float* out_f32) {
 // The splits put each row in each of the 16 rows of a warp's tile (either half of its fragments: two copies of the
 // kernel's code), and before and past every key tile's barrier.
 void expect_flash_splits(const std::string& what, const float* dq, const KvRef& kv, int nh, int nkv, int hd, int rows,
-                         const DevParams* P, const float* gate, int ld, const Vec& whole) {
+                         const DevParams* P, const float* gate, int ld, const Vec& whole, const Launch& L = TL) {
   const float sc = float(1.0 / std::sqrt(hd));
   float* d = dev<float>(whole.size());
   const int last = std::min(rows - 1, 16);
   double worst = 0;
   int worst_at = 0;
   for (int s = 1; s <= last; ++s) {
-    attention_flash(dq, kv, nh, nkv, hd, s, sc, P, gate, ld, d, nh * hd, TL);
+    attention_flash(dq, kv, nh, nkv, hd, s, sc, P, gate, ld, d, nh * hd, L);
     attention_flash(dq + size_t(s) * nh * hd, kv, nh, nkv, hd, rows - s, sc, P, gate + size_t(s) * ld, ld,
-                    d + size_t(s) * nh * hd, nh * hd, TL, s);
+                    d + size_t(s) * nh * hd, nh * hd, L, s);
     const double err = relative_error(down(d, whole.size()), whole);
     if (err > worst) worst = err, worst_at = s;
   }
@@ -104,7 +110,7 @@ void expect_flash_splits(const std::string& what, const float* dq, const KvRef& 
 template <class T>
 void expect_windows(const std::string& what, const float* dq, const T* dK, const T* dV, const float* dKs,
                     const float* dVs, int nh, int nkv, int hd, int rows, int total, const DevParams* P,
-                    const float* gate, int ld, const Vec& whole, int hb = 0) {
+                    const float* gate, int ld, const Vec& whole, const Launch& L = TL) {
   const size_t row = size_t(nkv) * hd;  // values a position
   const int W = kFlashWindowAlign, first = 2 * W;
   float* state = dev<float>(size_t(rows) * nh * kFlashStateFloats(hd));
@@ -125,7 +131,6 @@ void expect_windows(const std::string& what, const float* dq, const T* dK, const
   }
   const float sc = float(1.0 / std::sqrt(hd));
   int windows = 0;
-  bool refused = false;  // a configuration this build does not hold here (kEveryFlashConfig)
   for (int w0 = 0; w0 < total; w0 = w0 == 0 ? first : w0 + W) {
     const int w1 = std::min(total, w0 == 0 ? first : w0 + W);
     KvRef kv{const_cast<T*>(dK), const_cast<T*>(dV), const_cast<float*>(dKs), const_cast<float*>(dVs)};
@@ -141,7 +146,6 @@ void expect_windows(const std::string& what, const float* dq, const T* dK, const
     fw.state = state;
     fw.first = w0 == 0;
     fw.last = w1 == total;
-    fw.history = w1 <= total - rows;
     if (scale_buf) {
       kv.scale_split = split;
       kv.ks = scale_buf;
@@ -149,26 +153,8 @@ void expect_windows(const std::string& what, const float* dq, const T* dK, const
       kv.ks_far = scale_buf + 2 * scales;
       kv.vs_far = scale_buf + 3 * scales;
     }
-    // The first and last windows keep the usual grouping. The candidate reads and writes the same softmax state.
-    if (hb && !fw.first && !fw.last) {
-      if (!attention_flash_gqa_cfg(hb, dq, kv, nh, nkv, hd, rows, sc, P, gate, ld, dw, nh * hd, TL, 0, fw)) {
-        if (!kEveryFlashConfig) {
-          std::printf("  skip %s: configuration %d not compiled for this GPU\n", what.c_str(), hb);
-          refused = true;
-          break;
-        }
-        std::printf("  FAIL %s: configuration %d unavailable\n", what.c_str(), hb);
-        ++g_fail;
-        break;
-      }
-    } else {
-      attention_flash(dq, kv, nh, nkv, hd, rows, sc, P, gate, ld, dw, nh * hd, TL, 0, fw);
-    }
+    attention_flash(dq, kv, nh, nkv, hd, rows, sc, P, gate, ld, dw, nh * hd, L, 0, fw);
     ++windows;
-  }
-  if (refused) {
-    for (void* x : std::initializer_list<void*>{state, dw, sk, sv, scale_buf}) CK(cudaFree(x));
-    return;
   }
   std::vector<float> actual(whole.size());
   const auto expected = as_f32(whole);
@@ -774,54 +760,19 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
              rows_all, 0);
     }
   }
-  if (attention_flash(dq, kv, nh, nkv, hd, rows, float(1.0 / std::sqrt(hd)), P, dqkv + nh * hd, ld, dout, nh * hd, TL)) {
-    expect("attention, fp8 cache, tensor cores " + tag, down(dout, out.size()), out, 3e-3);
+  for (const int sums : flash_sums_of(hd)) {
+    const FlashSums run(sums);
+    const Launch& LS = run.L;
+    const float sc = float(1.0 / std::sqrt(hd));
+    const std::string what =
+        "attention, fp8 cache, tensor cores" + (sums ? ", sums in " + std::to_string(sums) : "") + " ";
+    if (!attention_flash(dq, kv, nh, nkv, hd, rows, sc, P, dqkv + nh * hd, ld, dout, nh * hd, LS)) break;
+    expect(what + tag, down(dout, out.size()), out, 3e-3);
     const Vec whole = down(dout, out.size());
-    if (rows > 1)
-      expect_flash_splits("attention, fp8 cache, tensor cores " + tag, dq, kv, nh, nkv, hd, rows, P, dqkv + nh * hd,
-                          ld, whole);
-    expect_windows<uint8_t>("attention, fp8 cache, tensor cores " + tag, dq, dK, dV, dKs, dVs, nh, nkv, hd, rows,
-                            ctx + rows, P, dqkv + nh * hd, ld, whole);
-    if (hd == 256 && nh == 24 && nkv == 4 && rows >= 16) {
-      for (int hb : {2, 6})
-        expect_windows<uint8_t>("attention, fp8 grouped, " + std::to_string(hb) + " heads/block " + tag, dq, dK, dV,
-                                dKs, dVs, nh, nkv, hd, rows, ctx + rows, P, dqkv + nh * hd, ld, whole, hb);
-      // A history-only window [0, 16) of a pass whose rows end in a short query tile (a GPU whose table has no
-      // partial_history rule takes the plain grouped kernel there: its last tile keeps the whole-row-block guard).
-      // Every query sees all 16 keys; the output is the reference over those keys, whichever kernel takes the window.
-      if (rows % 16 != 0 && ctx >= 16) {
-        Vec window_out(out.size());
-        for (int r = 0; r < rows; ++r)
-          for (int h = 0; h < nh; ++h) {
-            double* o = &window_out[(size_t(r) * nh + h) * hd];
-            ops::attend(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 16, nkv, hd, h / (nh / nkv),
-                        1.0 / std::sqrt(hd), o);
-            for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
-          }
-        FlashWindow fw;
-        fw.k_lo = 0;
-        fw.k_hi = 16;
-        fw.history = true;
-        for (int hb : {2, 3, 6})
-          for (const bool partial_history : {false, true}) {
-            CK(cudaMemset(dout, 0, out.size() * sizeof(float)));
-            const bool ran = attention_flash_gqa_cfg(hb, dq, kv, nh, nkv, hd, rows, float(1.0 / std::sqrt(hd)), P,
-                                                     dqkv + nh * hd, ld, dout, nh * hd, TL, 0, fw, partial_history);
-            const std::string what = std::string("attention, fp8 grouped, ") + std::to_string(hb) +
-                                     " heads/block, history window [0,16) of a short tail tile, " +
-                                     (partial_history ? "partial_history rule" : "no rule (the plain kernel)") + " " + tag;
-            if (!ran && !kEveryFlashConfig) {
-              std::printf("  skip %s: configuration not compiled for this GPU\n", what.c_str());
-              continue;
-            }
-            if (!ran) {
-              std::printf("  FAIL %s: configuration unavailable\n", what.c_str());
-              ++g_fail;
-              continue;
-            }
-            expect(what, down(dout, out.size()), window_out, 3e-3);
-          }
-      }
+    if (rows > 1) expect_flash_splits(what + tag, dq, kv, nh, nkv, hd, rows, P, dqkv + nh * hd, ld, whole, LS);
+    expect_windows<uint8_t>(what + tag, dq, dK, dV, dKs, dVs, nh, nkv, hd, rows, ctx + rows, P, dqkv + nh * hd, ld,
+                            whole, LS);
+    if (sums && rows >= 16) {
       // Edge cases for deferred FP8 V scaling across FlashWindow boundaries:
       // zero-V window (kGqaVeUnset), tiny-scale window (1e-20), growing-scale window (1e+10),
       // and a masked future key with huge V scale (1e+35) that must never yield 0 * +INF = NaN.
@@ -854,49 +805,35 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
           for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
         }
       const KvRef kv_edge{dK, dV, dKs, dVs_edge};
-      attention_flash(dq, kv_edge, nh, nkv, hd, rows, float(1.0 / std::sqrt(hd)), P, dqkv + nh * hd, ld, dout,
-                      nh * hd, TL);
+      attention_flash(dq, kv_edge, nh, nkv, hd, rows, sc, P, dqkv + nh * hd, ld, dout, nh * hd, LS);
       const Vec got_edge = down(dout, out_edge.size());
-      expect("attention, fp8 deferred V-scale multi-binade & huge masked scale " + tag, got_edge, out_edge, 3e-3);
-      for (int hb : {2, 3, 6})
-        expect_windows<uint8_t>("attention, fp8 multi-binade, " + std::to_string(hb) + " heads/block " + tag, dq, dK,
-                                dV, dKs, dVs_edge, nh, nkv, hd, rows, total_k, P, dqkv + nh * hd, ld, got_edge, hb);
-      if (ctx >= 7 * kAttnMinSplitKeys && rows > FLYX_MAX_ROWS) {
-        const float scale = float(1.0 / std::sqrt(hd));
+      expect(what + "deferred V-scale multi-binade & huge masked scale " + tag, got_edge, out_edge, 3e-3);
+      expect_windows<uint8_t>(what + "multi-binade " + tag, dq, dK, dV, dKs, dVs_edge, nh, nkv, hd, rows, total_k, P,
+                              dqkv + nh * hd, ld, got_edge, LS);
+      if (hd == 256 && ctx >= 7 * kAttnMinSplitKeys && rows > FLYX_MAX_ROWS) {
         float* scratch = dev<float>(attention_partial_floats(rows, nh, hd, 7));
-        auto expect_bits = [&](const char* name, const Vec& actual, const Vec& expected) {
-          const bool same = std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(double)) == 0;
-          std::printf("  %-4s %s %s\n", same ? "ok" : "FAIL", name, tag.c_str());
-          if (!same) ++g_fail;
-        };
         for (int nsplit : {7, 2}) {
-          auto run = [&](int hb, int first, int count, const KvRef& cache) {
+          const std::string split = what + "split-KV s" + std::to_string(nsplit) + " ";
+          auto go = [&](int first, int count, const KvRef& cache) {
             const size_t offset = size_t(first) * nh * hd;
-            return attention_flash_gqa_split(hb, dq + offset, cache, nh, nkv, hd, count, ctx, nsplit, scale, P,
-                                             dqkv + size_t(first) * ld + nh * hd, ld, dout + offset, nh * hd,
-                                             scratch, TL, first);
+            if (!attention_flash_gqa_split(dq + offset, cache, nh, nkv, hd, count, ctx, nsplit, sc, P,
+                                           dqkv + size_t(first) * ld + nh * hd, ld, dout + offset, nh * hd, scratch, LS,
+                                           first)) {
+              std::printf("  FAIL %s: refused\n", split.c_str());
+              ++g_fail;
+            }
           };
-          Vec first_config;
-          for (int hb : {2, 3, 6}) {
-            if (!run(hb, 0, rows, kv)) {
-              std::printf("  %-4s attention, FP8 split-KV s%d, %d heads/block: %s %s\n",
-                          kEveryFlashConfig ? "FAIL" : "skip", nsplit, hb,
-                          kEveryFlashConfig ? "refused" : "not compiled for this GPU", tag.c_str());
-              if (kEveryFlashConfig) ++g_fail;
-              continue;
-            }
-            const Vec split_all = down(dout, out.size());
-            expect("attention, FP8 grouped split-KV s" + std::to_string(nsplit) + " " + tag, split_all, out, 3e-3);
-            if (first_config.empty()) first_config = split_all;
-            else expect_bits("attention, FP8 split-KV head packing: same bits", split_all, first_config);
-            for (int cut : {16, 17, 32, 33}) {
-              if (!run(hb, 0, cut, kv) || !run(hb, cut, rows - cut, kv)) ++g_fail;
-              expect_bits("attention, FP8 split-KV across row tiles: same bits", down(dout, out.size()), split_all);
-            }
-            if (!run(hb, 0, rows, kv_edge)) ++g_fail;
-            expect("attention, FP8 split-KV s" + std::to_string(nsplit) + " masked large V scale " + tag,
-                   down(dout, out.size()), out_edge, 3e-3);
+          go(0, rows, kv);
+          const Vec split_all = down(dout, out.size());
+          expect(split + tag, split_all, out, 3e-3);
+          for (int cut : {1, 16, 17, 32, 33}) {
+            go(0, cut, kv);
+            go(cut, rows - cut, kv);
+            expect(split + "a pass cut at row " + std::to_string(cut) + ": same bits " + tag, down(dout, out.size()),
+                   split_all, 0);
           }
+          go(0, rows, kv_edge);
+          expect(split + "masked large V scale " + tag, down(dout, out.size()), out_edge, 3e-3);
         }
         CK(cudaFree(scratch));
       }
@@ -1252,12 +1189,14 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
     CK(cudaFree(dtout));
     CK(cudaFree(dpath));
   }
-  // 5) attention_flash: dispatches k_flash_gqa (HD=128/256 with G%4==0 or G==6) or k_flash_prefill;
-  // check vs float64, split passes bit-exact, k_flash_prefill packed vs 1-head, windowed flash (with history),
-  // and HB=2 vs HB=3 bit-exact on HD=256 G=6.
-  if (attention_flash(dq, kv, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, TL)) {
-    const bool uses_gqa = (hd == 128 || hd == 256) && ((nh >= 4 * nkv && nh % (4 * nkv) == 0) || nh == 6 * nkv);
-    // k_flash_gqa keeps e2m1*e4m3 exact in binary16 and scales by ks/vs in float32 (compare vs exact out);
+  // 5) attention_flash: k_flash_gqa_scaled at head dims 128 and 256, else k_flash_prefill: against float64, split
+  // passes bit-exact, k_flash_prefill packed vs 1-head, a window of keys at a time.
+  for (const int sums : flash_sums_of(hd)) {
+    const FlashSums run(sums);
+    const Launch& LS = run.L;
+    const std::string what = "attention, nvfp4 flash" + (sums ? ", sums in " + std::to_string(sums) : "") + " ";
+    if (!attention_flash(dq, kv, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, LS)) break;
+    // k_flash_gqa_scaled keeps e2m1*e4m3 exact in binary16 and scales by ks/vs in float32 (compare vs exact out);
     // k_flash_prefill rounds (e2m1*sv)*inv to binary16 before MMA (compare vs out_f16).
     Vec Kr16 = Kr, Vr16 = Vr;
     round_f16(Kr16);
@@ -1271,10 +1210,8 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
         for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
       }
     const Vec whole = down(dout, out.size());
-    expect(std::string("attention, nvfp4 flash (") + (uses_gqa ? "gqa" : "prefill") + ") " + tag, whole,
-           uses_gqa ? out : out_f16, 3e-3);
-    if (rows > 1)
-      expect_flash_splits("attention, nvfp4 flash " + tag, dq, kv, nh, nkv, hd, rows, P, dqkv + nh * hd, ld, whole);
+    expect(what + tag, whole, sums ? out : out_f16, 3e-3);
+    if (rows > 1) expect_flash_splits(what + tag, dq, kv, nh, nkv, hd, rows, P, dqkv + nh * hd, ld, whole, LS);
     if (nh / nkv >= 2) {
       float *d1 = dev<float>(out.size()), *d2 = dev<float>(out.size());
       const bool ok1 =
@@ -1287,7 +1224,7 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
       CK(cudaFree(d1));
       CK(cudaFree(d2));
     }
-    // Windowed flash across kFlashWindowAlign (exercises History=true on complete historical windows at HD=256 G=6).
+    // Windowed flash across kFlashWindowAlign.
     const int W = kFlashWindowAlign, first = 2 * W;
     if (total > first) {
       float* state = dev<float>(size_t(rows) * nh * kFlashStateFloats(hd));
@@ -1301,7 +1238,6 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
         fw.state = state;
         fw.first = lo == 0;
         fw.last = hi == total;
-        fw.history = hi <= ctx;
         KvRef wk = kv;
         if (lo > 0) {
           CK(cuda_copy(sk, dK + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
@@ -1309,56 +1245,13 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
           wk.k = sk - size_t(lo) * pr;
           wk.v = sv - size_t(lo) * pr;
         }
-        attention_flash(dq, wk, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dw, nh * hd, TL, 0, fw);
+        attention_flash(dq, wk, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dw, nh * hd, LS, 0, fw);
       }
-      expect("attention, nvfp4 flash windows: same bits " + tag, down(dw, out.size()), whole, 0);
+      expect(what + "windows: same bits " + tag, down(dw, out.size()), whole, 0);
       CK(cudaFree(state));
       CK(cudaFree(dw));
       CK(cudaFree(sk));
       CK(cudaFree(sv));
-    }
-    // HD=256 G=6: verify HB=2 (rows=512, both History=false and History=true) matches HB=3 bit-for-bit on rows 0..rows-1.
-    if (hd == 256 && nh == 24 && nkv == 4 && rows > 16 && rows < 512) {
-      constexpr int kBig = 512;
-      const int big_total = ctx + kBig;
-      float* dq5 = dev<float>(size_t(kBig) * nh * hd);
-      float* dg5 = dev<float>(size_t(kBig) * nh * hd);
-      float* do5 = dev<float>(size_t(kBig) * nh * hd);
-      uint8_t *dK5 = dev<uint8_t>(size_t(big_total) * pr), *dV5 = dev<uint8_t>(size_t(big_total) * pr);
-      float *dKs5 = dev<float>(size_t(big_total) * nkv), *dVs5 = dev<float>(size_t(big_total) * nkv);
-      CK(cudaMemset(dq5, 0, size_t(kBig) * nh * hd * sizeof(float)));
-      CK(cudaMemset(dg5, 0, size_t(kBig) * nh * hd * sizeof(float)));
-      CK(cudaMemset(dK5, 0, size_t(big_total) * pr));
-      CK(cudaMemset(dV5, 0, size_t(big_total) * pr));
-      CK(cudaMemset(dKs5, 0, size_t(big_total) * nkv * sizeof(float)));
-      CK(cudaMemset(dVs5, 0, size_t(big_total) * nkv * sizeof(float)));
-      CK(cuda_copy(dq5, dq, size_t(rows) * nh * hd * sizeof(float), cudaMemcpyDeviceToDevice));
-      for (int r = 0; r < rows; ++r)
-        CK(cuda_copy(dg5 + size_t(r) * nh * hd, dqkv + size_t(r) * ld + nh * hd, size_t(nh) * hd * sizeof(float),
-                     cudaMemcpyDeviceToDevice));
-      CK(cuda_copy(dK5, dK, size_t(total) * pr, cudaMemcpyDeviceToDevice));
-      CK(cuda_copy(dV5, dV, size_t(total) * pr, cudaMemcpyDeviceToDevice));
-      CK(cuda_copy(dKs5, dKs, size_t(total) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
-      CK(cuda_copy(dVs5, dVs, size_t(total) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
-      KvRef kv5{dK5, dV5, dKs5, dVs5};
-      kv5.fmt = kv_storage::KvFormat::nvfp4;
-      attention_flash(dq5, kv5, nh, nkv, hd, kBig, scale, P, dg5, nh * hd, do5, nh * hd, TL);
-      expect("attention, nvfp4 flash gqa HB=2 == HB=3 " + tag, down(do5, out.size()), whole, 0);
-      // Windowed HB=2 exercising History=true on [0, 128), [128, 192), ...
-      float* st5 = dev<float>(size_t(kBig) * nh * kFlashStateFloats(hd));
-      for (int lo = 0; lo < big_total; lo += (lo == 0 ? first : W)) {
-        const int hi = std::min(big_total, lo + (lo == 0 ? first : W));
-        FlashWindow fw;
-        fw.k_lo = lo;
-        fw.k_hi = hi;
-        fw.state = st5;
-        fw.first = lo == 0;
-        fw.last = hi == big_total;
-        fw.history = hi <= ctx;
-        attention_flash(dq5, kv5, nh, nkv, hd, kBig, scale, P, dg5, nh * hd, do5, nh * hd, TL, 0, fw);
-      }
-      expect("attention, nvfp4 flash gqa HB=2 history windows == HB=3 " + tag, down(do5, out.size()), whole, 0);
-      for (void* p : std::initializer_list<void*>{dq5, dg5, do5, dK5, dV5, dKs5, dVs5, st5}) CK(cudaFree(p));
     }
   }
   // 6) Deferred V-scale edges: row factors spanning 2^+-40, masked huge V scale (1e25), and all-zero V rows.
@@ -1404,10 +1297,12 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
                     LC);
     expect("attention, nvfp4 extreme V-scale & zero V (rows_mma) " + tag, down(dout, out.size()), out_e,
            rows_tolerance(true, 0, hd, ctx));
-    // Also exercise k_flash_gqa deferred V-scale multi-binade & huge masked future scale (0 * +INF safety).
-    const bool uses_gqa = (hd == 128 || hd == 256) && ((nh >= 4 * nkv && nh % (4 * nkv) == 0) || nh == 6 * nkv);
-    if (uses_gqa && attention_flash(dq, kve, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, TL)) {
-      expect("attention, nvfp4 extreme V-scale & zero V (flash gqa) " + tag, down(dout, out.size()), out_e, 3e-3);
+    // and k_flash_gqa_scaled's deferred V-scale: several binades & a huge masked future scale (0 * +INF safety)
+    for (const int sums : flash_sums_of(hd)) {
+      const FlashSums run(sums);
+      if (sums && attention_flash(dq, kve, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, run.L))
+        expect("attention, nvfp4 extreme V-scale & zero V (flash, sums in " + std::to_string(sums) + ") " + tag,
+               down(dout, out.size()), out_e, 3e-3);
     }
     CK(cudaFree(dVe));
     CK(cudaFree(dVse));
@@ -1457,6 +1352,49 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
 
   for (void* p : std::initializer_list<void*>{dK, dV, dKs, dVs, dqkv, dq, dout, dqn, dkn, P, part})
     if (p) CK(cudaFree(p));
+}
+
+// k_flash_gqa_scaled's binary16 sums at the ends of their range (kQueryTop, kProbTop): a query along keys of the
+// largest codes, large or tiny, every probability 1, value codes the largest and their scale just below a power of two.
+// No sum may leave binary16.
+void test_flash_sums_range(int hd, bool nvfp4) {
+  constexpr int nh = 6, nkv = 1, rows = 40, ctx = 200, total = ctx + rows;
+  const size_t pitch = nvfp4 ? KvRef::nvfp4_row(nkv, hd) : hd;
+  // e2m1 7 times e4m3 0x7E, 6 x 448; or e4m3 0x7E, 448: the odd dimensions negative, in keys and queries alike
+  std::vector<uint8_t> codes(total * pitch, 0);
+  for (int pos = 0; pos < total; ++pos)
+    for (int d = 0; d < (nvfp4 ? hd / 2 + hd / 16 : hd); ++d)
+      codes[pos * pitch + d] = nvfp4 ? (d < hd / 2 ? 0xF7 : 0x7E) : (d & 1 ? 0xFE : 0x7E);
+  const double most = nvfp4 ? 6. * 448. : 448.;
+  const Vec ks(total, 1. / most), vs(total, 1.9999999);
+  Vec K(size_t(total) * hd), V(K.size());
+  for (size_t i = 0; i < K.size(); ++i) K[i] = i & 1 ? -1. : 1., V[i] = K[i] * most * float(vs[0]);
+  uint8_t* dc = dev<uint8_t>(codes.size());
+  CK(cuda_copy(dc, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+  float *dks = up(ks), *dvs = up(vs), *dout = dev<float>(size_t(rows) * nh * hd);
+  KvRef kv{dc, dc, dks, dvs};
+  if (nvfp4) kv.fmt = kv_storage::KvFormat::nvfp4;
+  DevParams* P = params(ctx);
+  for (const double size : {1e3, 1e-12}) {
+    Vec q(size_t(rows) * nh * hd), out(q.size());
+    for (size_t i = 0; i < q.size(); ++i) q[i] = i & 1 ? -size : size;
+    float* dq = up(q);
+    for (int r = 0; r < rows; ++r)
+      for (int h = 0; h < nh; ++h) {
+        const size_t at = (size_t(r) * nh + h) * hd;
+        ops::attend(&q[at], K.data(), V.data(), ctx + r + 1, nkv, hd, 0, 1.0 / std::sqrt(hd), &out[at]);
+      }
+    for (const int sums : flash_sums_of(hd)) {
+      const FlashSums run(sums);
+      if (!attention_flash(dq, kv, nh, nkv, hd, rows, float(1.0 / std::sqrt(hd)), P, nullptr, 0, dout, nh * hd, run.L))
+        ++g_fail, std::printf("  FAIL flash sums' range: refused\n");
+      expect(std::string("attention, ") + (nvfp4 ? "nvfp4" : "fp8") + " cache at the ends of its codes, sums in " +
+                 std::to_string(sums) + ", |q| " + std::to_string(size) + ", hd " + std::to_string(hd),
+             down(dout, out.size()), out, 3e-3);
+    }
+    CK(cudaFree(dq));
+  }
+  for (void* p : std::initializer_list<void*>{dc, dks, dvs, dout, P}) CK(cudaFree(p));
 }
 
 // Strata attention. attn_prep writes the low-bit copy: every value within half a step of the
@@ -3584,10 +3522,10 @@ void flash_packed_dispatch(int hd, int nh, int nkv, bool fp8, int window, bool s
 // numerics.md K at the key tiles' edges, for k_flash_prefill's tiles of 64 keys (32 at head dim 256) and k_flash_gqa's
 // of 16 (a position a multiple of 64 starts a tile of each): a pass cut where a tile starts, one before and one past
 // it, and 15, 16, 17, 31, 32, 33 and 63 past it, gives one pass's bits, as does a pass in three (cut at a tile's start
-// and inside a later one, and off both); so do the keys a window of 64 at a time, the softmax state carried (the
-// windows every row follows marked history).  The whole pass within 3e-3 of float64 on the q and caches the kernel
-// reads.  heads 1 or 2: k_flash_prefill with a query head or two of a KV head a block (attention_flash_prefill_cfg);
-// 0: attention_flash's own choice (k_flash_gqa where G is a multiple of 4 at head dims 128 and 256).  A ring holds
+// and inside a later one, and off both); so do the keys a window of 64 at a time, the softmax state carried.
+// The whole pass within 3e-3 of float64 on the q and caches the kernel reads.  heads 1 or 2: k_flash_prefill with a query head or two of a KV head a block (attention_flash_prefill_cfg);
+// 0: attention_flash's own choice (k_flash_gqa where G is a multiple of 4 at head dims 128 and 256,
+// k_flash_gqa_scaled there on FP8).  A ring holds
 // window + 100 slots (no tile's multiple: tiles wrap inside), so rows <= 100 see all their keys.
 void flash_tiles_case(int hd, int nh, int nkv, int rows, int ctx, bool fp8, int window, bool ring, bool sinks,
                       int heads) {
@@ -3682,7 +3620,6 @@ void flash_tiles_case(int hd, int nh, int nkv, int rows, int ctx, bool fp8, int 
       ww.state = state;
       ww.first = w0 == 0;
       ww.last = ww.k_hi == total;
-      ww.history = ww.k_hi <= ctx;
       refused += !run(dx, 0, rows, ww);
     }
     if (refused) {
@@ -3703,12 +3640,10 @@ void test_attention_flash_packed() {
   // every group, an odd one's last block one head: head dim 128, binary16, 100 rows (a block of 64 rows and one of
   // 36) after 50 keys (rows off the key tiles)
   for (const int G : {2, 3, 4, 5, 8, 16}) flash_packed_case(128, 2 * G, 2, 100, 50, false, 0, false, false);
-  flash_packed_case(128, 16, 8, 100, 300, true, 0, false, false);    // Qwen3-0.6B's 16 over 8, FP8
   flash_packed_case(128, 40, 8, 70, 130, false, 0, false, false);    // Qwen3-14B's 40 over 8 (G 5), binary16
-  flash_packed_case(128, 10, 2, 100, 50, true, 0, false, false);     // G 5 on FP8
-  flash_packed_case(256, 8, 4, 100, 3000, true, 0, false, false);    // G 2 at head dim 256, deep in the context
+  flash_packed_case(256, 8, 4, 100, 3000, false, 0, false, false);   // G 2 at head dim 256, deep in the context
   flash_packed_case(256, 10, 2, 37, 200, false, 0, false, false);    // G 5 at head dim 256
-  flash_packed_case(256, 16, 2, 100, 50, true, 0, false, false);     // G 8 at head dim 256, FP8
+  flash_packed_case(256, 16, 2, 100, 50, false, 0, false, false);    // G 8 at head dim 256
   flash_packed_case(64, 64, 8, 100, 200, true, 0, false, true);      // gpt-oss's global layers on FP8 (sinks)
   flash_packed_case(64, 10, 2, 77, 64, true, 0, false, false);       // G 5 at head dim 64, FP8
   flash_packed_case(32, 4, 2, 100, 9, false, 0, false, false);       // the tiny model's 4 over 2
@@ -3719,19 +3654,20 @@ void test_attention_flash_packed() {
   flash_packed_case(128, 10, 2, 100, 200, false, 37, true, true);
   flash_packed_case(256, 8, 4, 100, 1100, false, 1024, true, false);
   flash_packed_case(256, 6, 2, 100, 50, false, 0, false, true);      // sinks alone, G 3
-  // attention_flash's choice on the shapes it gives the per-head kernel: G 2 and 5 at head dim 128, G 2 at 256 on FP8,
+  // attention_flash's choice on the shapes it gives the per-head kernel: G 2 and 5 at head dim 128, G 2 at 256,
   // gpt-oss's FP8 global layers (sinks), the tiny model's, and a sliding window at G 2
   flash_packed_dispatch(128, 16, 8, false, 0, false);
   flash_packed_dispatch(128, 40, 8, false, 0, false);
-  flash_packed_dispatch(256, 8, 4, true, 0, false);
+  flash_packed_dispatch(256, 8, 4, false, 0, false);
   flash_packed_dispatch(64, 64, 8, true, 0, true);
   flash_packed_dispatch(32, 4, 2, false, 0, false);
   flash_packed_dispatch(128, 4, 2, false, 128, false);
   // what attention_flash_prefill_cfg refuses: a layout other than one head a block or two, two heads where G is 1,
-  // heads of 64 on binary16 caches (k_flash_prefill_pipe's) and a sliding window on FP8 caches
+  // heads of 64 on binary16 caches (k_flash_prefill_pipe's), FP8 heads of 128 (k_flash_gqa_scaled's) and a sliding
+  // window on FP8 caches
   {
     seed("flash packed refusals");
-    const PackedCache b16(64, 2, 64, false, 64), f8(64, 2, 128, true, 64);
+    const PackedCache b16(64, 2, 64, false, 64), f8(64, 2, 64, true, 64), wide(64, 2, 128, true, 64);
     float *dq = dev<float>(size_t(17) * 4 * 128), *dout = dev<float>(size_t(17) * 4 * 128);
     DevParams* P = params(0);
     FlashWindow slide;
@@ -3739,42 +3675,46 @@ void test_attention_flash_packed() {
     auto takes = [&](int heads, const KvRef& kv, int nh, int hd, const FlashWindow& w) {
       return attention_flash_prefill_cfg(heads, dq, kv, nh, 2, hd, 17, 0.1f, P, nullptr, 0, dout, nh * hd, TL, 0, w);
     };
-    const bool refused = !takes(3, f8.kv, 4, 128, FlashWindow{}) && !takes(2, f8.kv, 2, 128, FlashWindow{}) &&
-                         !takes(1, b16.kv, 4, 64, FlashWindow{}) && !takes(1, f8.kv, 4, 128, slide);
+    const bool refused = !takes(3, f8.kv, 4, 64, FlashWindow{}) && !takes(2, f8.kv, 2, 64, FlashWindow{}) &&
+                         !takes(1, b16.kv, 4, 64, FlashWindow{}) && !takes(1, wide.kv, 4, 128, FlashWindow{}) &&
+                         !takes(1, f8.kv, 4, 64, slide);
     CK(cudaDeviceSynchronize());
-    std::printf("  %-4s attention_flash_prefill_cfg refuses 3 heads a block, 2 at G 1, binary16 heads of 64 and FP8 "
-                "sliding windows\n",
+    std::printf("  %-4s attention_flash_prefill_cfg refuses 3 heads a block, 2 at G 1, binary16 heads of 64, FP8 "
+                "heads of 128 and FP8 sliding windows\n",
                 refused ? "ok" : "FAIL");
     g_fail += !refused;
     for (void* p : std::initializer_list<void*>{dq, dout, P}) CK(cudaFree(p));
   }
 }
 
-// k_flash_prefill's and k_flash_gqa's key tiles: passes cut about their edges and the keys in windows bit for bit
+// k_flash_prefill's, k_flash_gqa's and k_flash_gqa_scaled's key tiles: passes cut about their edges and the keys in windows bit for bit
 // against one pass, and against float64 (flash_tiles_case)
 void test_attention_flash_tiles() {
   std::printf("prefill attention about the key tiles' edges (numerics.md K)\n");
-  // k_flash_prefill, two query heads a block: head dim 128 (q in registers), binary16 and FP8 (staged, G 3: an odd
-  // group's last block has a head's warps with no head), head dim 256 (q in shared memory, tiles of 32; FP8 converted
-  // as it lands), sliding windows flat and over rings that wrap inside a tile, sinks, head dims 64 and 32 on FP8
+  // k_flash_prefill, two query heads a block: head dim 128 (q in registers), G 2 and 3 (an odd group's last block has
+  // a head's warps with no head), head dim 256 (q in shared memory, tiles of 32), sliding windows flat and over rings
+  // that wrap inside a tile, sinks, head dims 64 and 32 on FP8
   flash_tiles_case(128, 4, 2, 100, 300, false, 0, false, false, 2);
-  flash_tiles_case(128, 6, 2, 100, 300, true, 0, false, false, 2);
+  flash_tiles_case(128, 6, 2, 100, 300, false, 0, false, false, 2);
   flash_tiles_case(256, 4, 2, 100, 300, false, 0, false, false, 2);
-  flash_tiles_case(256, 6, 2, 90, 200, true, 0, false, false, 2);
+  flash_tiles_case(256, 6, 2, 90, 200, false, 0, false, false, 2);
   flash_tiles_case(128, 4, 2, 100, 400, false, 200, false, false, 2);
   flash_tiles_case(128, 4, 2, 100, 400, false, 160, true, false, 2);
   flash_tiles_case(256, 4, 2, 100, 400, false, 100, true, true, 2);
   flash_tiles_case(64, 16, 2, 100, 300, true, 0, false, true, 2);  // gpt-oss's G 8 over FP8, sinks
   flash_tiles_case(32, 4, 2, 80, 70, false, 0, false, false, 2);
   // ... a query head a block (every piece of a tile a thread loads its own at 128 threads)
-  flash_tiles_case(128, 4, 2, 100, 300, true, 0, false, false, 1);
+  flash_tiles_case(128, 4, 2, 100, 300, false, 0, false, false, 1);
   flash_tiles_case(32, 4, 2, 100, 150, true, 0, false, false, 1);
-  // k_flash_gqa at head dim 128 (attention_flash's choice for G 4 and 8: Qwen3-8B's 32 over 8, Qwen3-32B's 64 over 8),
-  // binary16 and FP8, and at 256 on FP8 (G 4: Qwen3.5's 16 over 4)
+  // attention_flash's choice for G 4 and 8 at head dim 128 (Qwen3-8B's 32 over 8, Qwen3-32B's 64 over 8), k_flash_gqa on
+  // binary16 caches and k_flash_gqa_scaled on FP8, whose G is any: 2 and 3 too, and at 256 G 3 and 4 (Qwen3.5's 16 over 4)
   flash_tiles_case(128, 8, 2, 100, 300, false, 0, false, false, 0);
   flash_tiles_case(128, 8, 2, 100, 300, true, 0, false, false, 0);
   flash_tiles_case(128, 16, 2, 70, 500, false, 0, false, false, 0);
   flash_tiles_case(128, 16, 2, 70, 500, true, 0, false, false, 0);
+  flash_tiles_case(128, 4, 2, 100, 300, true, 0, false, false, 0);
+  flash_tiles_case(128, 6, 2, 100, 300, true, 0, false, false, 0);
+  flash_tiles_case(256, 6, 2, 90, 200, true, 0, false, false, 0);
   flash_tiles_case(256, 8, 2, 100, 300, true, 0, false, false, 0);
 }
 

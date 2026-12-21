@@ -8,10 +8,10 @@
 // --nvfp4, or FILE... holding bf16/NVFP4 matrices, those GEMMs alone, shape by shape, for a table that inherits
 // the rest: a model's GEMMs as the engine runs them, --backend-opt log_shapes), rows (bf16 GEMMs of 17..64 rows on
 // MiniCPM5-1B's layers and head: bf16_rows, a round's in three parts, shape by shape and as rules), blocks, blocks_q8,
-// blocks_q8_runs, blocks_round (the GGML block kernels' rules: candidates.toml's families of those names), flash_gqa
-// (FP8 grouped-query prefill on a full staged window), rel_flash (relative-position attention's prompt passes at
-// Inkling-2-Mini's head shape: a KV head's query group a block, of 64 rows of each head, or a head a block), and
-// moe_gate_up (MoE layers' fused gate|up GEMMs on dp4a: a moe_dp4a configuration by block type and rows).
+// blocks_q8_runs, blocks_round (the GGML block kernels' rules: candidates.toml's families of those names), rel_flash
+// (relative-position attention's prompt passes at Inkling-2-Mini's head shape: a KV head's query group a block, of 64
+// rows of each head, or a head a block), and moe_gate_up (MoE layers' fused gate|up GEMMs on dp4a: a moe_dp4a
+// configuration by block type and rows).
 // FILE: GGUF, .flyx, or standalone drafter files; matrices are stacked per layer as the engine executes them. The
 // block families are measured on their stacked block matrices, each type and shape once, weighed by how many the files
 // hold, gemm on their stacked bf16/NVFP4 matrices (NVFP4 alone with --nvfp4), and moe_gate_up on their fused gate|up
@@ -892,55 +892,6 @@ void print_gemm_rules(const std::vector<std::vector<std::array<double, 4>>>& ms)
   }
 }
 
-void tune_flash_gqa_rows(int rows) {
-  constexpr int nh = 24, nkv = 4, hd = 256, keys = 32832;
-  const size_t kv_heads = size_t(keys) * nkv, query_heads = size_t(rows) * nh;
-  const size_t state_bytes = query_heads * kFlashStateFloats(hd) * sizeof(float);
-  Buffers mem;
-  uint8_t* cache = mem.bytes(2 * kv_heads * hd, 91u, 8, 104);  // finite e4m3
-  float* scales = mem.floats(2 * kv_heads, 37u, 0.01f, 0.02f);
-  float* q = mem.floats(query_heads * hd, 17u, -1.f, 2.f);
-  float* out = mem.alloc<float>(query_heads * hd);
-  float* state = mem.alloc<float>(state_bytes / sizeof(float));
-  DevParams* params = mem.alloc<DevParams>(1);
-  DevParams host{};
-  host.position = keys;
-  CK(cudaMemcpy(params, &host, sizeof(host), cudaMemcpyHostToDevice));
-  KvRef kv{cache, cache + kv_heads * hd, scales, scales + kv_heads};
-  FlashWindow win{0, keys, state, false, false, true};  // middle window, carries online softmax state
-  constexpr int heads[] = {2, 3, 6};
-  std::array<std::array<double, 6>, 3> samples{};
-  std::array<int, 3> order{0, 1, 2};
-  int pass = 0;
-  do {
-    for (int c : order) {
-      CK(cudaMemset(state, 0, state_bytes));
-      samples[c][pass] = time_ms([&] {
-        if (!attention_flash_gqa_cfg(heads[c], q, kv, nh, nkv, hd, rows, 0.0625f, params, nullptr, 0,
-                                     out, nh * hd, BL(0), 0, win)) std::exit(2);
-      }, 5);
-    }
-    ++pass;
-  } while (std::next_permutation(order.begin(), order.end()));
-  int best = 0;
-  std::array<double, 3> median{};
-  std::printf("\n# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).\n");
-  for (int c = 0; c < 3; ++c) {
-    std::printf("# HB%d", heads[c]);
-    for (double ms : samples[c]) std::printf(" %.4f", ms);
-    std::sort(samples[c].begin(), samples[c].end());
-    median[c] = (samples[c][2] + samples[c][3]) / 2;
-    std::printf(" median %.4f\n", median[c]);
-    if (median[c] < median[best]) best = c;
-  }
-  std::printf("[[flash_gqa]]\nfp8 = true\nnh = %d\nnkv = %d\nhd = %d\nrows = %d\nkeys = %d\nhb = %d\n",
-              nh, nkv, hd, rows, keys, heads[best]);
-}
-
-void tune_flash_gqa() {
-  for (int rows : {256, 1024}) tune_flash_gqa_rows(rows);
-}
-
 // ---- relative-position attention's prompt passes: the query heads a block (rel_flash) ------------------------------
 // Inkling-2-Mini's head shape (24 query heads over 8 KV heads, head dim 128, d_rel 16, bias extent and window 1024): a
 // sliding-window pass of 4096 rows over a ring cache, with a KV head's query group a block (64 rows of each head:
@@ -1177,7 +1128,7 @@ void tune_moe(const std::vector<MoeMat>& mats) {
 }
 
 const char* const kFamilies[] = {"gemm",         "rows",      "blocks",    "blocks_q8",  "blocks_q8_runs",
-                                 "blocks_round", "flash_gqa", "rel_flash", "moe_gate_up"};
+                                 "blocks_round", "rel_flash", "moe_gate_up"};
 
 // Placement overlaps PCIe transfers with a particular model's verification and draft steps. Use whole
 // generations timed with that model. The file contains one shape and the warm decode times for each schedule.
@@ -1369,7 +1320,7 @@ int tune(int argc, char** argv) {
       const std::string f = a.substr(p, e - p);
       if (std::find(std::begin(kFamilies), std::end(kFamilies), f) == std::end(kFamilies)) {
         std::fprintf(stderr, "cuda_bench tune: unknown family %s (gemm, rows, blocks, blocks_q8, blocks_q8_runs, "
-                             "blocks_round, flash_gqa, rel_flash, moe_gate_up)\n", f.c_str());
+                             "blocks_round, rel_flash, moe_gate_up)\n", f.c_str());
         return 2;
       }
       families.insert(f);
@@ -1405,7 +1356,6 @@ int tune(int argc, char** argv) {
     std::fprintf(stderr, "cuda_bench tune: NxK shapes are the gemm family's: name gemm among the families\n");
     return 2;
   }
-  if (want("flash_gqa")) tune_flash_gqa();
   if (want("rel_flash")) tune_rel_flash();
   std::vector<std::vector<std::array<double, 4>>> gemm_ms;
   if (want("gemm")) {

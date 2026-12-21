@@ -7,32 +7,6 @@ sku = "rtx3060"
 devices = ["NVIDIA GeForce RTX 3060"]
 inherit = "rtx3080"
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 15.5943 14.4834 14.5265 14.5265 14.5275 14.5273 median 14.5269
-# HB3 20.1351 19.9936 19.9924 19.9875 19.9912 19.9948 median 19.9930
-# HB6 18.8879 19.0409 19.0423 19.0364 19.0241 19.0398 median 19.0381
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 2
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 51.0327 51.0589 51.0472 51.0505 51.0550 51.0544 median 51.0524
-# HB3 66.9078 66.9047 66.9067 66.9098 66.9153 66.9051 median 66.9072
-# HB6 63.6443 63.6553 63.6451 63.6422 63.6371 63.6400 median 63.6432
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 2
-
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

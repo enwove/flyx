@@ -5,32 +5,6 @@ sku = "rtx5060"
 devices = ["NVIDIA GeForce RTX 5060"]
 pdl = true
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 8.3116 8.3218 8.3233 8.3268 8.3258 8.3321 median 8.3246
-# HB3 10.4554 10.4577 10.4638 10.4544 10.4616 10.4626 median 10.4597
-# HB6 12.1059 12.1039 12.1092 12.0998 12.0994 12.1026 median 12.1032
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 2
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 26.1841 26.1292 26.1951 26.2201 26.2214 26.2172 median 26.2062
-# HB3 35.7120 35.7317 35.7317 35.7359 35.7164 35.7193 median 35.7255
-# HB6 36.3606 36.3676 36.3590 36.3635 36.3618 36.3672 median 36.3626
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 2
-
 
 # Qwen4-35B-A3B NVFP4 wide Q8_0 projections on gemm_q8_0_pass's 128 x 128 tiles instead of TMA
 # (`cuda_bench qwen4 --ops q8_prefill`, RTX 5060 8 GB, 30 SMs, 145 W, driver 590.48.01, CUDA 13.0.88,

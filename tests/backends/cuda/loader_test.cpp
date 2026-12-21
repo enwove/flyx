@@ -1437,7 +1437,8 @@ void sign_head_widths() {
 }
 
 // An FP8 cache is refused at load where its kernels do not take the attention's shape, head dim 512 (Gemma 4's global
-// layers) among them, with the shapes an FP8 cache takes.
+// layers) among them, with the shapes an FP8 cache takes, and to a block with sinks past head dim 64, whose prompt
+// passes no kernel takes.
 void fp8_cache_shapes() {
   flyx_bmodel m;
   KvSpec k;
@@ -1464,6 +1465,15 @@ void fp8_cache_shapes() {
   require(!supported(&m, a, &why) && why.find("an FP8 KV cache needs") != std::string::npos &&
               why.find("5 (40 over 8) at head dim 128") != std::string::npos,
           ("an FP8 cache of 5 query heads a KV head is refused, naming the block's shape: " + why).c_str());
+  // sinks (gpt-oss's): at head dim 128 refused (binary16 caches: the default K/V's), at 64 taken (k_flash_prefill's)
+  float sink = 0.f;
+  a.sinks = &sink;
+  a.nh = 32;
+  require(!supported(&m, a, &why) && why.find("with sinks") != std::string::npos &&
+              why.find("head dim 128") != std::string::npos,
+          ("an FP8 cache of a block with sinks at head dim 128 is refused: " + why).c_str());
+  a.hd = m.states.kv[0].hd = 64;
+  require(supported(&m, a, &why), "an FP8 cache of a block with sinks at head dim 64 (gpt-oss's)");
 }
 
 // A target attention block of 5 query heads a KV head at head dim 128 (Qwen3-14B's), which the FP8 kernels lack: open

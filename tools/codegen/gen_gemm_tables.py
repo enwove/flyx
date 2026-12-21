@@ -32,8 +32,6 @@ own, else as it inherits it, else the defaults') with each list of types the GPU
 gives (consecutive rules naming the same types) in place of that table's list of
 those types; a list of types that table's has none of goes before its rules for
 every other type.  The result is checked as any table's.
-A table's optional [[flash_gqa]] entries select heads per block
-for FP8 attention by the exact head shape, row count and staged key-window length.
 [[attention_rows]] entries select launch bounds by row range for FP8 attention
 with one warp per row and no split-window state. Only the named SKU uses them.
 [[rel_flash_heads]], [[route_pass]], [[prefill_tc]], [[q8_0_tiles]], [[q5_0_pass]], [[q4_0_pass]] and
@@ -818,38 +816,6 @@ def shape_rules(path, t, sid, c: Compiled):
     return rules
 
 
-def flash_gqa_rules(path, table, sid):
-    rules = []
-    fields = ("nh", "nkv", "hd", "keys", "hb")
-    required = {"fp8", "rows", *fields}
-    allowed = required | {"partial_history"}
-    for rule in table.get("flash_gqa", []):
-        if not required.issubset(rule) or not set(rule).issubset(allowed) or rule["fp8"] is not True:
-            raise SystemExit(f"{path}: flash_gqa takes fp8 = true, rows, {', '.join(fields)}, and optional partial_history")
-        if any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in fields):
-            raise SystemExit(f"{path}: flash_gqa dimensions and hb must be positive integers")
-        partial_history = rule.get("partial_history", False)
-        if type(partial_history) is not bool:
-            raise SystemExit(f"{path}: flash_gqa partial_history takes true or false, not {partial_history!r}")
-        nh, nkv, hd, keys, hb = (rule[f] for f in fields)
-        raw_rows = rule["rows"]
-        if type(raw_rows) is int and 0 < raw_rows <= INF:
-            exact_rows = raw_rows
-            row_min, row_max = (1, 511) if raw_rows < 512 else (512, INF)
-        elif _int_pair(raw_rows, 1, INF):
-            row_min, row_max = raw_rows
-            exact_rows = row_min if row_min == row_max else 0
-        else:
-            raise SystemExit(f"{path}: flash_gqa rows must be a positive int or [lo, hi]")
-        if (nh, nkv, hd) != (24, 4, 256) or hb not in (2, 3, 6):
-            raise SystemExit(f"{path}: flash_gqa configuration is not compiled")
-        if any(r[0] == sid and r[1] == nh and r[2] == nkv and r[3] == hd and r[5] == keys
-               and r[7] <= row_max and row_min <= r[8] for r in rules):
-            raise SystemExit(f"{path}: duplicate flash_gqa rule for {(nh, nkv, hd, raw_rows, keys)}")
-        rules.append((sid, nh, nkv, hd, exact_rows, keys, hb, row_min, row_max, int(partial_history)))
-    return rules
-
-
 def gdn_rules(path, table, sid):
     entry = table.get("gdn")
     if entry is None:
@@ -913,7 +879,7 @@ def attention_rows_rules(path, table, sid):
 
 def flash_gqa_split_rules(path, table, sid):
     rules = []
-    int_fields = ("nh", "nkv", "hd", "prefix_min", "hb", "splits")
+    int_fields = ("nh", "nkv", "hd", "prefix_min", "splits")
     all_fields = set(int_fields) | {"rows"}
     for rule in table.get("flash_gqa_split", []):
         if set(rule) != all_fields or any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in int_fields):
@@ -922,15 +888,15 @@ def flash_gqa_split_rules(path, table, sid):
         if not _int_pair(rows, 17, INF):
             raise SystemExit(f"{path}: flash_gqa_split takes a row range within 17..{INF}")
         row_min, row_max = rows
-        nh, nkv, hd, prefix_min, hb, splits = (rule[f] for f in int_fields)
-        if hd != 256 or nh % nkv or hb not in (2, 3, 6) or not 2 <= splits <= 8:
+        nh, nkv, hd, prefix_min, splits = (rule[f] for f in int_fields)
+        if hd != 256 or nh % nkv or not 2 <= splits <= 8:
             raise SystemExit(f"{path}: flash_gqa_split configuration is not compiled")
         if prefix_min < 128 * splits:
             raise SystemExit(f"{path}: flash_gqa_split needs a long prefix")
         shape = sid, nh, nkv, hd
         if any(r[:len(shape)] == shape and r[5] <= row_max and row_min <= r[6] for r in rules):
             raise SystemExit(f"{path}: overlapping flash_gqa_split row range {rows} for {shape[1:]}")
-        rules.append((*shape, prefix_min, row_min, row_max, hb, splits))
+        rules.append((*shape, prefix_min, row_min, row_max, splits))
     return rules
 
 
@@ -1269,7 +1235,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
     }
 
 
-def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
+def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_archs=None,
          attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts,
          blocks_decode_once=(), prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=(),
          split_floats=()) -> str:
@@ -1388,16 +1354,14 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("// -1 the table's default (Sku::skinny_l1 of the GPU that runs it).")
     emit_table("Rule", "int sku, fmt, n, k, lo, hi, cfg, l1", "kRules", rules, qual="const",
                empty="-1, 0, 0, 0, 0, 0, 0, -1", count="kRuleCount")
-    emit_table("FlashGqaRule", "int sku, nh, nkv, hd, rows, keys, hb, row_min, row_max, partial_history", "kFlashGqa",
-               flash_gqa, empty="-1, 0, 0, 0, 0, 0, 0, 0, 0, 0", struct_comment="FP8 staged key windows")
     emit_table("GdnRule", "int sku, round_max_rows, prep_group_from, prep_group_step, gated_norm_group_from, gated_norm_group_step",
                "kGdnRules", gdn, empty="-1, 0, 0, 0, 0, 0", count="kGdnRuleCount")
     emit_table("GdnRoundRule", "int sku, nv, round_max_rows", "kGdnRoundRules", gdn_round,
                empty="-1, 0, 0", count="kGdnRoundRuleCount")
     emit_table("AttentionRowsRule", "int sku, lo, hi, max_warps, min_blocks", "kAttentionRows", attention_rows,
                empty="-1, 0, 0, 0, 0", count="kAttentionRowsCount")
-    emit_table("FlashGqaSplitRule", "int sku, nh, nkv, hd, prefix_min, row_min, row_max, hb, splits", "kFlashGqaSplit",
-               flash_gqa_split, empty="-1, 0, 0, 0, 0, 0, 0, 0, 0")
+    emit_table("FlashGqaSplitRule", "int sku, nh, nkv, hd, prefix_min, row_min, row_max, splits", "kFlashGqaSplit",
+               flash_gqa_split, empty="-1, 0, 0, 0, 0, 0, 0, 0")
     emit_table("BlocksDecodeOnceRule", "int sku, dtype, n, k, min_rows", "kBlocksDecodeOnce",
                [(sku, f"FLYX_DT_GGML_{t}", n, k, mr) for sku, t, n, k, mr in blocks_decode_once],
                empty="-1, -1, 0, 0, 0", count="kBlocksDecodeOnceCount")
@@ -1596,7 +1560,7 @@ def main(argv=None) -> int:
     c = Compiled(cand, a.candidates)
     defaults = family_rules(cand["defaults"], f"{a.candidates} [defaults]", c, every=True)
 
-    skus, sku_archs, rules, families, archs, flash_gqa, strata_placement = [], [], [], [], [], [], []
+    skus, sku_archs, rules, families, archs, strata_placement = [], [], [], [], [], []
     attention_rows, flash_gqa_split, gdn, gdn_round, blocks_decode_once = [], [], [], [], []
     sku_counts = {key: [] for key, *_ in SKU_COUNTS}
     w4a4_tma, i8_row = [], []
@@ -1658,7 +1622,6 @@ def main(argv=None) -> int:
                 raise SystemExit(f"{path}: another table already serves compute capability {arch}")
             archs.append((cc, sid))
         rules += shape_rules(path, t, sid, c)
-        flash_gqa += flash_gqa_rules(path, t, sid)
         gdn += gdn_rules(path, t, sid)
         gdn_round += gdn_round_rules(path, t, sid)
         attention_rows += attention_rows_rules(path, t, sid)
@@ -1704,7 +1667,7 @@ def main(argv=None) -> int:
     families.append((-1, defaults))
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs,
+    text = emit(c, skus, rules, families, archs, strata_placement, sku_archs,
                 attention_rows, flash_gqa_split, gdn, sku_counts=sku_counts,
                 blocks_decode_once=blocks_decode_once, prefill_shapes=prefill_shapes, gdn_round=gdn_round,
                 built=built, w4a4_tma=w4a4_tma, i8_row=i8_row, split_floats=split_floats_by_sku(skus, rules, c))
