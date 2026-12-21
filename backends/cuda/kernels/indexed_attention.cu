@@ -3807,6 +3807,8 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
                             const TreeRows* tree, cudaStream_t st, float* part, int max_splits, bool prefill_tc,
                             const int* group_to_slot, KvRef far, QsaExactWindow exact_win, int decode_tc_parts,
                             const Launch* L, bool stage_q8) {
+  if (kv.nvfp4() || far.nvfp4())
+    throw std::logic_error("flyx-cuda: QSA attention does not support NVFP4 K/V caches yet");
   if (n <= 0) return;
   const bool fp8 = kv.fp8();
   const bool use_tc = prefill_tc && tree == nullptr && !(exact_win.host_store && !group_to_slot) &&

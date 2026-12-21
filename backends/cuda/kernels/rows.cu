@@ -822,7 +822,7 @@ __global__ void k_compact_kv(const KvRows* table, const DevParams* P, const Tree
       K[size_t(to) * words + i] = K[size_t(from) * words + i];
       V[size_t(to) * words + i] = V[size_t(from) * words + i];
     }
-    if (c.where.fp8() && i < c.nkv) {
+    if (c.where.scaled() && i < c.nkv) {
       c.where.kscales(to)[size_t(to) * c.nkv + i] = c.where.kscales(from)[size_t(from) * c.nkv + i];
       c.where.vscales(to)[size_t(to) * c.nkv + i] = c.where.vscales(from)[size_t(from) * c.nkv + i];
     }

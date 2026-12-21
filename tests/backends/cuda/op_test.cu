@@ -165,6 +165,19 @@ void test_attention_family() {
   test_attention_fp8(256, 64, 16, 2, 7, 2048, 1e7);  // Qwen4's heads, a few dense rows of a prompt pass
   test_attention_fp8(128, 128, 16, 2, 100, 50, 5e6, false);  // MiniCPM5-1B's layer, no q/k norms: a prefill chunk
   test_attention_fp8(128, 128, 16, 2, 1, 1000, 5e6, false);  // ... decode
+  std::printf("attention, nvfp4 kv cache\n");
+  test_attention_nvfp4(32, 8, 4, 2, 5, 9, 1e7);             // tiny padding case (32x2 -> 48 B)
+  test_attention_nvfp4(64, 64, 64, 8, 16, 300, 1e6, false); // gpt-oss global shape, no q/k norms
+  test_attention_nvfp4(64, 64, 64, 8, 70, 200, 1e6, false); // gpt-oss prefill (must skip binary16 k_attn_prep_pass)
+  test_attention_nvfp4(128, 0, 32, 2, 16, 300, 5e5);        // Muse Glimmer global G=16 verify
+  test_attention_nvfp4(128, 0, 32, 2, 100, 200, 5e5);       // Muse Glimmer global G=16 prefill
+  test_attention_nvfp4(128, 64, 32, 8, 16, 300, 1e6);       // Llama / Qwen3 128x8
+  test_attention_nvfp4(128, 64, 64, 8, 9, 300, 1e6);        // Qwen3-32B G=8
+  test_attention_nvfp4(128, 128, 16, 2, 100, 50, 5e6, false);  // no q/k norms prefill
+  test_attention_nvfp4(256, 64, 24, 4, 16, 300, 1e7);       // Qwen3.5/3.8-27B G=6 verify
+  test_attention_nvfp4(256, 64, 24, 4, 70, 400, 1e7);       // Qwen3.5/3.8-27B G=6 prefill
+  test_attention_nvfp4(256, 64, 16, 2, 7, 500, 1e7);        // G=8 at head dim 256
+  test_attention_nvfp4(256, 64, 8, 4, 37, 300, 1e7);        // G=2 at head dim 256
   // A tree round of more than 16 rows: MiniCPM5-1B's layer, then about rows_attention_from (some rows on tensor
   // cores), then four query heads a KV head.
   test_attention_tree(128, 16, 2, 300);

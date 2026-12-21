@@ -7,6 +7,7 @@
 // (a tile's groups outnumbering the slots) comes into the session's spill cells for this tile alone (map: -2 - its
 // first cell there).  Which cells hold a group changes no value: the attention reads the same bytes.
 #include <climits>
+#include <stdexcept>
 
 #include <cuda_fp8.h>
 
@@ -523,6 +524,7 @@ int blocks_for(size_t work) { return int(std::min<size_t>(std::max<size_t>((work
 }  // namespace
 
 void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, int coming, cudaStream_t st) {
+  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: QSA cache does not support NVFP4 K/V yet");
   // Enough threads for a pass's rows (a round's, or a prompt pass's add); more positions take a thread in turn.
   const size_t rows = size_t(std::max(add, FLYX_MAX_ROWS));
   if (c.packed_host()) {
@@ -550,6 +552,7 @@ static void launch_fetch_store(const QsaCache& c, const KvRef& kv, const DevPara
 
 void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,
                  const DevParams* p, const TreeRows* tree, cudaStream_t st) {
+  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: QSA cache does not support NVFP4 K/V yet");
   k_qsa_begin<<<ceil_div(kQsaCacheTile * c.keep, kThreads), kThreads, 0, st>>>(c);
   k_qsa_mark<<<n, kThreads, 0, st>>>(c, selected, first, reach, p, tree);
   k_qsa_place<<<1, kPlaceThreads, 0, st>>>(c);
@@ -563,6 +566,7 @@ void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int r
 }
 
 void qsa_sync(const QsaCache& c, const KvRef& kv, int committed, int pos, cudaStream_t st) {
+  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: QSA cache does not support NVFP4 K/V yet");
   if (c.packed_host()) {
     const int hd = c.row / c.nkv / (kv.ks ? 1 : 2);
     const int blocks =
@@ -589,6 +593,7 @@ void qsa_stage_map(int* map, int sink, int base, int group, cudaStream_t st) {
 
 void qsa_stage_round(const QsaCache& c, const KvRef& dst, const KvRef& src_kv, int pos_lo, int pos_hi, bool from_ring,
                      cudaStream_t st) {
+  if (dst.nvfp4() || src_kv.nvfp4()) throw std::logic_error("flyx-cuda: QSA cache does not support NVFP4 K/V yet");
   if (!c.host_store || pos_hi <= pos_lo) return;
   const int hd = c.row / c.nkv / (dst.ks ? 1 : 2);
   const size_t warps = size_t(pos_hi - pos_lo) * c.nkv * 2;
@@ -600,6 +605,7 @@ void qsa_stage_round(const QsaCache& c, const KvRef& dst, const KvRef& src_kv, i
 }
 
 void qsa_encode(const QsaCache& c, const KvRef& kv, void* enc_k, void* enc_v, int pos_lo, int pos_hi, cudaStream_t st) {
+  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: QSA cache does not support NVFP4 K/V yet");
   if (!c.packed_host() || pos_hi <= std::max(pos_lo, c.sink)) return;
   const int hd = c.row / c.nkv / (kv.ks ? 1 : 2);
   const int count = pos_hi - std::max(pos_lo, c.sink);
@@ -613,6 +619,7 @@ void qsa_encode(const QsaCache& c, const KvRef& kv, void* enc_k, void* enc_v, in
 
 void qsa_stage_decode(const QsaCache& c, const KvRef& dst, const void* src_k, const void* src_v, int dst_row_off,
                       int count, bool skip_k, cudaStream_t st) {
+  if (dst.nvfp4()) throw std::logic_error("flyx-cuda: QSA cache does not support NVFP4 K/V yet");
   if (!c.packed_host() || count <= 0) return;
   const int hd = c.row / c.nkv / (dst.ks ? 1 : 2);
   const int parts = skip_k ? 1 : 2;

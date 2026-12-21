@@ -6891,6 +6891,7 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel,
                    int rows, const DevParams* P, int pos_sel, bool is_swa, float* q_out, float* r_out, KvRef kv,
                    cudaStream_t st, int pos_add, int strata_base, const KvShortConv* kv_sc, bool warp_heads) {
+  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: relative attention does not support NVFP4 K/V caches");
   const int threads = std::max(32, ((std::max(hd, d_rel) + 31) / 32) * 32);
   const bool has_sc = kv_sc && kv_sc->k_w && kv_sc->v_w;
   if (warp_heads && threads == 128 && !has_sc) {  // option attn_prep_warp
@@ -6933,6 +6934,7 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
 }
 
 void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, cudaStream_t st, int src_base) {
+  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: materialize_strata_from_kv does not support NVFP4 K/V caches");
   if (!kv.kq || !kv.k || !kv.v || nkv <= 0 || hd <= 0 || pos_end <= pos_begin) return;
   const int count = pos_end - pos_begin;
   const int threads = std::max(32, ((hd + 31) / 32) * 32);
@@ -6983,6 +6985,7 @@ void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bi
                    const float* gate, int ld_gate, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
                    int rows, const DevParams* P, float* out, int ld_out, float* partial, int splits, const Launch& L,
                    int pos_add, const RelWindow& win, bool q8) {
+  if (kv.nvfp4()) throw std::logic_error("flyx-cuda: relative attention does not support NVFP4 K/V caches");
   if (q8 && (out || win.state || rows < 1))
     throw std::invalid_argument("rel_attention: Q8 output needs null out and no prefill window state");
   const float scale = 1.f / std::sqrt(float(hd));
@@ -7030,6 +7033,7 @@ RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what
     };
     if (!e.P || !whole_seq_rows(seqs, rows, r, same_cache))
       throw std::invalid_argument(std::string(what) + ": the table's entries are not whole sequences' rows");
+    if (e.kv.nvfp4()) throw std::logic_error("flyx-cuda: relative attention does not support NVFP4 K/V caches");
     const bool fp8 = e.kv.fp8(), copy = e.kv.kq != nullptr;
     const bool compact = copy && e.kv.compact(hd);
     if (k.any && fp8 != k.fp8) k.mixed_fp8 = true;
