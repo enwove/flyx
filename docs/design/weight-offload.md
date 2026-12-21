@@ -226,7 +226,9 @@ bring in what they route to.
 
 The backend options `expert_cache_mb`, `expert_cache_static` and `expert_cache_prior`
 ([server options](../server.md#execution-fusion-and-profiling)) size the cache and its policy.
-`FLYX_DECODE_EXPERTS` bounds the experts a layer keeps, to measure a smaller device.
+`FLYX_DECODE_EXPERTS` bounds the experts a layer keeps, to measure a smaller device. `flyx bench --prompts`
+prints the share of the routed experts found on the GPU, those copied and those read in place; with `-v` for each
+prompt too.
 
 ## Dense layer streaming
 
