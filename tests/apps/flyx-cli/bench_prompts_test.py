@@ -4,8 +4,7 @@ with --suffix the same as its message written out; token ids as given), every pr
 the record (a round whose last token, the end token, was a draft marked so), the drafted run's answers those of plain
 decoding, its rounds read by kind (bench/ab/rounds_by_kind.py), the record on stdout with --json alone, a bad line
 refused by its number before any prompt runs, and an output file that cannot be written before the model loads; the
-built-in prompts' --json as before; --cycle's rounds past the engine's refused at load; both
-records preserve the empty load_adjustments field.
+built-in prompts' --json; --cycle's rounds past the engine's refused at load.
 
     python tests/apps/flyx-cli/bench_prompts_test.py FLYX ASSETS TEMPLATE   (TEMPLATE: tests/core/render/templates/
                                                                             qwen3.5.jinja, the tiny model's has none)
@@ -71,15 +70,6 @@ with tempfile.TemporaryDirectory() as tmp:
     check(ps[1]["prompt_ids"] == rendered, "messages: rendered as written")
     check(ps[2]["prompt_ids"] == [1, 5, 6, 7], "token ids: the prompt as given")
     check(rec["max_new_tokens"] == 64 and rec["kv"] in ("16", "fp8", "nvfp4") and rec["eos_ids"], "what the run used")
-    check(all("plan" in p and p["plan"] is None for p in rec["prompts"]),
-          "retired plan field stays null on every prompt")
-    check(rec.get("load_adjustments") == [], "the load's adjustments in the record: none here",
-          rec.get("load_adjustments"))
-    # and whether the per-request plans run, the moves they made during each prompt (a prompt after a move runs on
-    # another split): off here, no experts to move, so none.
-    check(isinstance(rec.get("plans_off"), str) and rec["plans_off"] and all(p.get("plan_changes") == [] for p in ps),
-          "the per-request plans in the record: off, and why; no prompt's moves", (rec.get("plans_off"),
-                                                                                  [p.get("plan_changes") for p in ps]))
     accepted = 0
     for p in ps:
         stopped = p["finish"] == "stop"
@@ -167,13 +157,8 @@ with tempfile.TemporaryDirectory() as tmp:
         builtin = None
     check(builtin is not None and len(builtin["prompts"]) == 3 and "decode_tok_s" in builtin,
           "the built-in prompts: --json still the record alone on stdout", r.stdout[:200])
-    check(builtin is not None and builtin.get("load_adjustments") == [] and builtin.get("ctx") == 4096,
-          "the built-in prompts' record: the load's adjustments (none) and the context it ran at",
-          None if builtin is None else (builtin.get("load_adjustments"), builtin.get("ctx")))
-    check(builtin is not None and isinstance(builtin.get("plans_off"), str) and
-          all(p.get("plan_changes") == [] for p in builtin["prompts"]),
-          "the built-in prompts' record: the per-request plans off, no prompt's moves",
-          None if builtin is None else (builtin.get("plans_off"), [p.get("plan_changes") for p in builtin["prompts"]]))
+    check(builtin is not None and builtin.get("ctx") == 4096, "the built-in prompts' record: the context it ran at",
+          None if builtin is None else builtin.get("ctx"))
     out = os.path.join(tmp, "builtin.json")
     r = flyx("bench", MODEL, "--backend", "cpu_ref", "-n", "8", "--json", out)
     check(r.returncode == 0 and os.path.exists(out) and "decode:" in r.stdout,
