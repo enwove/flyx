@@ -5,15 +5,15 @@ answers compared with the set's, each task asked on its own or after a long text
     python -I bench/quality/tasks.py HF_DIR [--url URL] [--limit N] [--after FILE] [--json OUT.json] [--ref OUT.json]
 
 HF_DIR holds the datasets as `hf download --repo-type dataset` writes them, one directory each: openai/gsm8k (gsm8k/,
-config main) and openai/openai_humaneval (openai_humaneval/).  Each set's first N test tasks go to
-/v1/chat/completions one at a time, greedy, thinking off.  --after puts FILE's text before every task, in the same
-message, so the server prefills it once and every answer is written at that depth of the context.  It also adds a set,
-recall: STATIONS lines that differ in a number and a code alone, spread evenly through the text, each code asked for on
-its own.  --ref compares with an earlier run's --json, task by task: a precision setting is no worse on a set when the
-tasks only it gets wrong are as few as the ones only it gets right (the sign test's p is printed).
+config main) and openai/openai_humaneval (openai_humaneval/). Each set's first N test tasks go to /v1/chat/completions
+one at a time, greedy, thinking off. --after gives FILE's text as the system message before every task, whose end
+servers keep the state of, so it is prefilled once and every answer is written at that depth of the context. It also
+adds a set, recall: STATIONS lines that differ in a number and a code alone, spread evenly through the text, each code
+asked for on its own. --ref compares with an earlier run's --json, task by task: a precision setting is no worse on a
+set when the tasks only it gets wrong are as few as the ones only it gets right (the sign test's p is printed).
 
 This runs the programs the model writes, each in its own process with a time limit and no other isolation: run it on a
-machine that holds nothing you would miss.  Needs pyarrow.
+machine that holds nothing you would miss. Needs pyarrow.
 """
 from __future__ import annotations
 
@@ -84,8 +84,9 @@ def code_right(task: dict, reply: str) -> bool:
     return done.returncode == 0
 
 
-def ask(url: str, text: str, most: int) -> tuple[str, dict]:
-    body = {"messages": [{"role": "user", "content": text}], "temperature": 0, "max_tokens": most,
+def ask(url: str, system: str, text: str, most: int) -> tuple[str, dict]:
+    messages = [{"role": "system", "content": system}] if system else []
+    body = {"messages": messages + [{"role": "user", "content": text}], "temperature": 0, "max_tokens": most,
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(url + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -116,7 +117,7 @@ def main() -> int:
     if a.after:
         with open(a.after, encoding="utf-8") as f:
             text, stations = with_stations(f.read())
-        before = text + "\n\nThat was reference material. Now a separate task.\n\n"
+        before = text + "\n\nThat was reference material. Each message from the user is a separate task."
         sets.append(("recall", stations,
                      lambda t: f"What is the access code of station {t['station']}, given in a note in the reference "
                                "material? Reply with the code alone.",
@@ -133,7 +134,7 @@ def main() -> int:
     for name, tasks, question, right in sets:
         mine = []
         for i, task in enumerate(tasks):
-            reply, usage = ask(a.url, before + question(task), 1024)
+            reply, usage = ask(a.url, before, question(task), 1024)
             mine.append({"set": name, "id": i, "right": right(task, reply), "reply": reply, "usage": usage})
         out += mine
         line = f"{name}: {sum(t['right'] for t in mine)} of {len(mine)} right"
