@@ -2728,8 +2728,12 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   };
   if (serial)
     return launch_serial_batch(
-        n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i]); },
-        [&](int i) { seqs[i]->failed_launch = g_error; });
+        n, validate,
+        [&](int i) {
+          if (const int rc = i > 0 ? guarded([] { return batch_fault(kBatchFaultSerial), 0; }) : 0) return rc;
+          return submit_round(plans[i], seqs[i], gens[i]);
+        },
+        [&](int i) { seqs[i]->keep_failed_launch(g_error); });
   int rows = 0;
   for (int i = 0; i < n; ++i) {
     if (const int rc = validate(i)) return rc;
@@ -2985,7 +2989,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // when a sequence recovers where fail_exception waited for the device or found it lost; a device short of memory
   // can refuse that wait (context_failed), and work of the round may then still run on the batch's streams.
   for (int i = 0; i < n; ++i) {
-    seqs[i]->failed_launch = g_error;
+    seqs[i]->keep_failed_launch(g_error);
     seqs[i]->unread_dropped = true;
   }
   return 0;
@@ -2995,7 +2999,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
   if (!s) return no_sequence("read");
   return guarded([&] {
     check_ple_io(s);
-    if (s->pending.empty() && !s->failed_launch.empty()) return fail(std::exchange(s->failed_launch, std::string()));
+    if (s->failed_launch_due()) return fail(std::exchange(s->failed_launch, std::string()));
     if (s->pending.empty()) return fail("no round in flight");
     const unsigned long long seq = s->read_no + 1;
     if (s->pending.front().kind == 'R')

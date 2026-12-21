@@ -1479,8 +1479,16 @@ struct flyx_seq {
   bool state_unknown() const { return unread_dropped || ple_failed.load(std::memory_order_acquire); }
   // A batch member's round that failed after another member's went out (launch_serial_batch), or a round of several
   // sequences that failed with work of it out on the batch's stream (launch_batch, which leaves each of its sequences
-  // unread_dropped too): its read reports this after its rounds before; a rewind, restore or snapshot load clears it.
+  // unread_dropped too): its read reports this where the round's entry would be, after the entries pending when it
+  // failed (failed_launch_after: read_no once those are read) and before any launched since; a rewind, restore or
+  // snapshot load clears it.
   std::string failed_launch;
+  unsigned long long failed_launch_after = 0;
+  void keep_failed_launch(const std::string& why) {
+    failed_launch = why;
+    failed_launch_after = read_no + pending.size();
+  }
+  bool failed_launch_due() const { return !failed_launch.empty() && read_no >= failed_launch_after; }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
   flyx_bmodel* m;
   // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the
@@ -2584,13 +2592,15 @@ void sleep_us(int64_t us);
 void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true);
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
-// Testing: the next round of several sequences that runs its rows together and comes to `point` fails there, once,
-// as a driver call refused there would.  kBatchFaultRows: the launch of its rows, their graph's or the first of
-// their kernels (a graph of the whole round refused: nothing of the round is out; in every other case the round
-// is, out once its launches begin).  kBatchFaultOwn (the rounds whose rows are a graph apart from their sequences'
-// own launches): behind those launches after the rows, each sequence's accept and commit out and its ring entry not
-// copied.  kBatchFaultDone: behind the round's last launch, at its events.  kBatchFaultNone: none.
-enum BatchFault { kBatchFaultNone, kBatchFaultRows, kBatchFaultOwn, kBatchFaultDone };
+// Testing: the next round of several sequences that comes to `point` fails there, once, as a driver call refused
+// there would.  Of a round that runs its rows together: kBatchFaultRows: the launch of its rows, their graph's or
+// the first of their kernels (a graph of the whole round refused: nothing of the round is out; in every other case
+// the round is, out once its launches begin).  kBatchFaultOwn (the rounds whose rows are a graph apart from their
+// sequences' own launches): behind those launches after the rows, each sequence's accept and commit out and its ring
+// entry not copied.  kBatchFaultDone: behind the round's last launch, at its events.  Of a round that runs its
+// sequences one after the other (launch_serial_batch): kBatchFaultSerial: ahead of the submission of a sequence
+// after the first, nothing of that sequence's round out.  kBatchFaultNone: none.
+enum BatchFault { kBatchFaultNone, kBatchFaultRows, kBatchFaultOwn, kBatchFaultDone, kBatchFaultSerial };
 void batch_fault_for_test(int point);
 // What a round of several sequences asks of a batch (regions/batch.cpp shares_round): a request under a relaxed
 // acceptance rule; two round plans that run the same nodes after their drafting, by the same implementations.
