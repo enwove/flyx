@@ -1248,9 +1248,13 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
     CK(cudaFree(dtout));
     CK(cudaFree(dpath));
   }
-  // 5) attention_flash: vs float64, split passes bit-exact, packed vs unpacked bit-exact, windowed flash bit-exact.
+  // 5) attention_flash: dispatches k_flash_gqa (HD=128/256 with G%4==0 or G==6) or k_flash_prefill;
+  // check vs float64, split passes bit-exact, k_flash_prefill packed vs 1-head, windowed flash (with history),
+  // and HB=2 vs HB=3 bit-exact on HD=256 G=6.
   if (attention_flash(dq, kv, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, TL)) {
-    // Reference with the same fp16 rounding of (e2m1 * sv) * inv as k_flash_prefill applies.
+    const bool uses_gqa = (hd == 128 || hd == 256) && ((nh >= 4 * nkv && nh % (4 * nkv) == 0) || nh == 6 * nkv);
+    // k_flash_gqa keeps e2m1*e4m3 exact in binary16 and scales by ks/vs in float32 (compare vs exact out);
+    // k_flash_prefill rounds (e2m1*sv)*inv to binary16 before MMA (compare vs out_f16).
     Vec Kr16 = Kr, Vr16 = Vr;
     round_f16(Kr16);
     round_f16(Vr16);
@@ -1263,7 +1267,8 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
         for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
       }
     const Vec whole = down(dout, out.size());
-    expect("attention, nvfp4 flash " + tag, whole, out_f16, 3e-3);
+    expect(std::string("attention, nvfp4 flash (") + (uses_gqa ? "gqa" : "prefill") + ") " + tag, whole,
+           uses_gqa ? out : out_f16, 3e-3);
     if (rows > 1)
       expect_flash_splits("attention, nvfp4 flash " + tag, dq, kv, nh, nkv, hd, rows, P, dqkv + nh * hd, ld, whole);
     if (nh / nkv >= 2) {
@@ -1272,12 +1277,13 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
           attention_flash_prefill_cfg(1, dq, kv, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, d1, nh * hd, TL);
       const bool ok2 =
           attention_flash_prefill_cfg(2, dq, kv, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, d2, nh * hd, TL);
+      if (ok1) expect("attention, nvfp4 flash_prefill 1-head " + tag, down(d1, out.size()), out_f16, 3e-3);
       if (ok1 && ok2)
         expect("attention, nvfp4 flash_prefill packed == 1-head " + tag, down(d2, out.size()), down(d1, out.size()), 0);
       CK(cudaFree(d1));
       CK(cudaFree(d2));
     }
-    // Windowed flash across kFlashWindowAlign with split scale buffers.
+    // Windowed flash across kFlashWindowAlign (exercises History=true on complete historical windows at HD=256 G=6).
     const int W = kFlashWindowAlign, first = 2 * W;
     if (total > first) {
       float* state = dev<float>(size_t(rows) * nh * kFlashStateFloats(hd));
@@ -1291,6 +1297,7 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
         fw.state = state;
         fw.first = lo == 0;
         fw.last = hi == total;
+        fw.history = hi <= ctx;
         KvRef wk = kv;
         if (lo > 0) {
           CK(cudaMemcpy(sk, dK + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
@@ -1306,8 +1313,51 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
       CK(cudaFree(sk));
       CK(cudaFree(sv));
     }
+    // HD=256 G=6: verify HB=2 (rows=512, both History=false and History=true) matches HB=3 bit-for-bit on rows 0..rows-1.
+    if (hd == 256 && nh == 24 && nkv == 4 && rows > 16 && rows < 512) {
+      constexpr int kBig = 512;
+      const int big_total = ctx + kBig;
+      float* dq5 = dev<float>(size_t(kBig) * nh * hd);
+      float* dg5 = dev<float>(size_t(kBig) * nh * hd);
+      float* do5 = dev<float>(size_t(kBig) * nh * hd);
+      uint8_t *dK5 = dev<uint8_t>(size_t(big_total) * pr), *dV5 = dev<uint8_t>(size_t(big_total) * pr);
+      float *dKs5 = dev<float>(size_t(big_total) * nkv), *dVs5 = dev<float>(size_t(big_total) * nkv);
+      CK(cudaMemset(dq5, 0, size_t(kBig) * nh * hd * sizeof(float)));
+      CK(cudaMemset(dg5, 0, size_t(kBig) * nh * hd * sizeof(float)));
+      CK(cudaMemset(dK5, 0, size_t(big_total) * pr));
+      CK(cudaMemset(dV5, 0, size_t(big_total) * pr));
+      CK(cudaMemset(dKs5, 0, size_t(big_total) * nkv * sizeof(float)));
+      CK(cudaMemset(dVs5, 0, size_t(big_total) * nkv * sizeof(float)));
+      CK(cudaMemcpy(dq5, dq, size_t(rows) * nh * hd * sizeof(float), cudaMemcpyDeviceToDevice));
+      for (int r = 0; r < rows; ++r)
+        CK(cudaMemcpy(dg5 + size_t(r) * nh * hd, dqkv + size_t(r) * ld + nh * hd, size_t(nh) * hd * sizeof(float),
+                      cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dK5, dK, size_t(total) * pr, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dV5, dV, size_t(total) * pr, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dKs5, dKs, size_t(total) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(dVs5, dVs, size_t(total) * nkv * sizeof(float), cudaMemcpyDeviceToDevice));
+      KvRef kv5{dK5, dV5, dKs5, dVs5};
+      kv5.fmt = kv_storage::KvFormat::nvfp4;
+      attention_flash(dq5, kv5, nh, nkv, hd, kBig, scale, P, dg5, nh * hd, do5, nh * hd, TL);
+      expect("attention, nvfp4 flash gqa HB=2 == HB=3 " + tag, down(do5, out.size()), whole, 0);
+      // Windowed HB=2 exercising History=true on [0, 128), [128, 192), ...
+      float* st5 = dev<float>(size_t(kBig) * nh * kFlashStateFloats(hd));
+      for (int lo = 0; lo < big_total; lo += (lo == 0 ? first : W)) {
+        const int hi = std::min(big_total, lo + (lo == 0 ? first : W));
+        FlashWindow fw;
+        fw.k_lo = lo;
+        fw.k_hi = hi;
+        fw.state = st5;
+        fw.first = lo == 0;
+        fw.last = hi == big_total;
+        fw.history = hi <= ctx;
+        attention_flash(dq5, kv5, nh, nkv, hd, kBig, scale, P, dg5, nh * hd, do5, nh * hd, TL, 0, fw);
+      }
+      expect("attention, nvfp4 flash gqa HB=2 history windows == HB=3 " + tag, down(do5, out.size()), whole, 0);
+      for (void* p : std::initializer_list<void*>{dq5, dg5, do5, dK5, dV5, dKs5, dVs5, st5}) CK(cudaFree(p));
+    }
   }
-  // 6) Deferred V-scale edges: row factors spanning 2^+-40 and all-zero V rows.
+  // 6) Deferred V-scale edges: row factors spanning 2^+-40, masked huge V scale (1e25), and all-zero V rows.
   if (total >= 16) {
     std::vector<uint8_t> V4e(V4.begin(), V4.begin() + size_t(total) * pr);
     std::vector<float> Vse(size_t(total) * nkv, 1.f);
@@ -1316,7 +1366,10 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
         std::memset(V4e.data() + size_t(pos) * pr, 0, pr);
         for (int h = 0; h < nkv; ++h) Vse[size_t(pos) * nkv + h] = 1.f;  // all-zero V row
       } else {
-        const float sv = (pos < total / 3) ? 1e-12f : (pos < 2 * total / 3) ? 1e12f : 1.f;
+        const float sv = (pos < total / 3)       ? 1e-12f
+                         : (pos < 2 * total / 3) ? 1e12f
+                         : (pos == total - 1)    ? 1e25f  // masked future key for rows < rows - 1
+                                                 : 1.f;
         for (int h = 0; h < nkv; ++h) Vse[size_t(pos) * nkv + h] = sv;
       }
     }
@@ -1347,6 +1400,11 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
                     LC);
     expect("attention, nvfp4 extreme V-scale & zero V (rows_mma) " + tag, down(dout, out.size()), out_e,
            rows_tolerance(true, 0, nh, nkv, hd, ctx));
+    // Also exercise k_flash_gqa deferred V-scale multi-binade & huge masked future scale (0 * +INF safety).
+    const bool uses_gqa = (hd == 128 || hd == 256) && ((nh >= 4 * nkv && nh % (4 * nkv) == 0) || nh == 6 * nkv);
+    if (uses_gqa && attention_flash(dq, kve, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, TL)) {
+      expect("attention, nvfp4 extreme V-scale & zero V (flash gqa) " + tag, down(dout, out.size()), out_e, 3e-3);
+    }
     CK(cudaFree(dVe));
     CK(cudaFree(dVse));
   }
