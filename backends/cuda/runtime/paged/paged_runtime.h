@@ -162,8 +162,10 @@ class PagedRuntime {
   // value holds while it stays (bind_kv.h paged_round_backed).  Never 0.
   uint64_t backing_epoch() const { return backing_epoch_.load(std::memory_order_acquire); }
   int plan_pull_ahead() const { return pull_ahead_; }
-  // Whole-object ranges (object, 0, logical bytes) pinned as resident at load_plan; the executor never releases them.
-  const std::vector<StepPiece>& resident_pieces() const { return resident_holds_; }
+  // Every range pinned as resident at load_plan (the executor never releases one): the objects' own fixed-VA ranges,
+  // then the shared pool's slots, whole objects (object, 0, bytes).
+  std::vector<StepPiece> resident_pieces() const;
+  const std::vector<StepPiece>& fixed_resident_pieces() const { return fixed_resident_holds_; }
   // Weight objects pinned as resident in the last committed decode (phase 1) plan; used to preload
   // decode-resident weights asynchronously during the tail of subsequent prefill passes within VRAM headroom.
   const std::vector<StepPiece>& last_decode_resident_holds() const { return last_decode_resident_holds_; }
@@ -366,11 +368,17 @@ class PagedRuntime {
   bool workspace_in_arena_ = false;
   uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;
-  std::vector<StepPiece> resident_holds_;
-  std::vector<size_t> resident_bytes_by_tid_;               // O(1) mirror of resident_holds_ indexed by table object id
-  std::vector<StepPiece> fixed_resident_holds_;             // subset of resident_holds_ backed by per-object fixed VAs
+  // What the plan holds resident: ranges backed by per-object fixed VAs, and shared-pool slots (or objects of classes
+  // outside the plan's, carried).  An object is in one of the two.
+  std::vector<StepPiece> fixed_resident_holds_;
+  std::vector<StepPiece> pool_resident_holds_;
+  std::vector<size_t> resident_bytes_by_tid_;               // O(1) mirror of both, indexed by table object id
   void set_resident_bytes_index(int tid, size_t bytes);
-  void rebuild_resident_bytes_index();
+  void add_resident_bytes_index(const std::vector<StepPiece>& holds);
+  // The holds become these two, and the index theirs.
+  void set_resident_holds(std::vector<StepPiece> fixed, std::vector<StepPiece> pool);
+  // Object `tid`'s fixed-VA holds become `pieces`.
+  void replace_fixed_holds(int tid, const std::vector<StepPiece>& pieces);
   std::vector<StepPiece> last_decode_resident_holds_;
   std::unordered_set<int> host_read_tids_;                // active-class objects placed in Keep::host_read (GPU-accessible pinned host)
   std::unordered_set<int> decode_streamed_tids_;          // phase 1: dense-class weights the decode rounds stream
@@ -384,8 +392,6 @@ class PagedRuntime {
   size_t load_arena_bytes_ = 0;                           // the last phase-2 plan's stream_arena_bytes
   bool has_seen_phase2_ = false;
   bool shared_phase_pool_enabled_ = false;
-  std::vector<StepPiece> decode_resident_specs_;            // all active decode-resident objects (KV/SC + weights)
-  std::unordered_set<int> decode_resident_tids_;
   std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
   size_t decode_pool_end_bytes_ = 0;
   size_t prefill_pool_end_bytes_ = 0;                       // high-water end of what the prefills touched

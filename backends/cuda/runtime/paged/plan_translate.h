@@ -123,11 +123,6 @@ inline bool is_kv_or_state_kind(ObjectClass k) {
   return k == ObjectClass::kv_exact || k == ObjectClass::kv_draft || k == ObjectClass::recurrent_state;
 }
 
-inline bool is_weight_object_class(ObjectClass k) {
-  return k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
-         k == ObjectClass::head_weights || k == ObjectClass::drafter_weights;
-}
-
 inline HostTier resolve_retire_host_tier(const ObjectRecord& rec, bool demoting_to_host_read) {
   if (demoting_to_host_read) {
     return ((rec.kind == ObjectClass::expert_group || rec.kind == ObjectClass::kv_exact) &&

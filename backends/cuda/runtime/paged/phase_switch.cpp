@@ -95,8 +95,6 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.first_pack_pool_tids_.clear();
   rt.dual_copy_host_tids_.clear();
   rt.load_arena_bytes_ = 0;
-  rt.decode_resident_specs_.clear();
-  rt.decode_resident_tids_.clear();
   rt.decode_pool_layout_.clear();
   rt.decode_pool_end_bytes_ = 0;
   rt.prefill_pool_end_bytes_ = 0;
@@ -302,20 +300,21 @@ void PhaseSwitch::reserve_and_evict() {
                          [&](size_t lo, size_t len) { to_acquire.push_back({tid, 0, len, lo}); });
   }
 
-  planned_resident_holds_.clear();
-  for (const auto& sp : planned_fixed_holds_) {
-    if (is_active(sp.object)) planned_resident_holds_.push_back(sp);
-  }
-  for (const auto& slot : tp_.pool_slots) {
-    planned_resident_holds_.push_back({slot.tid, 0, slot.bytes, 0});
-  }
+  // Holds of objects outside this plan (another session's, an inactive class's) stay as they are: the fixed-VA ones
+  // are in planned_fixed_holds_ already.
+  planned_pool_holds_.clear();
+  for (const auto& slot : tp_.pool_slots) planned_pool_holds_.push_back({slot.tid, 0, slot.bytes, 0});
   TidFlags next_res_tids(rt_.table_.size());
-  for (const auto& p : planned_resident_holds_) next_res_tids.insert(p.object);
+  for (const auto& p : planned_fixed_holds_) next_res_tids.insert(p.object);
+  for (const auto& p : planned_pool_holds_) next_res_tids.insert(p.object);
   std::vector<StepPiece> retired_from_residency;
-  for (const auto& old : rt_.resident_holds_) {
+  for (const auto& old : rt_.fixed_resident_holds_) {
+    if (!next_res_tids.contains(old.object)) retired_from_residency.push_back(old);
+  }
+  for (const auto& old : rt_.pool_resident_holds_) {
     if (next_res_tids.contains(old.object)) continue;
     if (!is_active(old.object)) {
-      planned_resident_holds_.push_back(old);
+      planned_pool_holds_.push_back(old);
     } else if (tp_.high_zone_surviving.count(old.object) == 0) {
       retired_from_residency.push_back(old);
     }
@@ -414,16 +413,15 @@ void PhaseSwitch::reserve_and_evict() {
     record_pulls(tp_.lists.pull_before_first);
     for (const auto& st : tp_.lists.steps) record_pulls(st.pull_for_next);
   }
-  bool has_stepc_pinned_release = false;
-  for (const auto& sp : planned_resident_holds_) {
-    if (sp.object < 0 || sp.bytes == 0) continue;
+  auto releases_pinned_host = [&](const StepPiece& sp) {
+    if (sp.object < 0 || sp.bytes == 0) return false;
     const auto& srec = rt_.table_.get(sp.object);
-    if (is_weight_object_class(srec.kind) && srec.release_host_on_move &&
-        srec.host_tier == HostTier::pinned && srec.has_host_backing()) {
-      has_stepc_pinned_release = true;
-      break;
-    }
-  }
+    return is_weight_object_class(srec.kind) && srec.release_host_on_move && srec.host_tier == HostTier::pinned &&
+           srec.has_host_backing();
+  };
+  const bool has_stepc_pinned_release =
+      std::any_of(planned_fixed_holds_.begin(), planned_fixed_holds_.end(), releases_pinned_host) ||
+      std::any_of(planned_pool_holds_.begin(), planned_pool_holds_.end(), releases_pinned_host);
   auto is_streamed_pinned_retire = [&](int tid, const ObjectRecord& rec) -> bool {
     return plan_.phase == 0u && pulled_ranges(tid) != nullptr && rec.planned_host_tier == HostTier::pinned;
   };
@@ -446,8 +444,7 @@ void PhaseSwitch::reserve_and_evict() {
     }
 
     if (plan_.phase == 0u) {
-      for (size_t i = 0; i < rt_.table_.size(); ++i) {
-        const int tid = int(i);
+      for (int tid : rt_.table_.non_weight_objects()) {
         const auto& rec = rt_.table_.get(tid);
         if (!is_active(tid) || rec.host_tier != HostTier::pinned) continue;
         if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::kv_draft) continue;
@@ -1661,9 +1658,7 @@ void PhaseSwitch::commit_bindings() {
     rt_.host_read_tids_ = std::move(tp_.host_read_tids);
     rt_.decode_streamed_tids_ = std::move(tp_.decode_streamed_tids);
 
-    rt_.resident_holds_ = std::move(planned_resident_holds_);
-    rt_.rebuild_resident_bytes_index();
-    rt_.fixed_resident_holds_ = std::move(planned_fixed_holds_);
+    rt_.set_resident_holds(std::move(planned_fixed_holds_), std::move(planned_pool_holds_));
     rt_.shared_phase_pool_enabled_ = tp_.next_shared_pool_enabled;
     if (tp_.decode_layout_changed) rt_.decode_pool_layout_ = std::move(tp_.next_decode_layout);
     rt_.decode_pool_end_bytes_ = tp_.next_decode_pool_end;
@@ -1755,8 +1750,7 @@ void PhaseSwitch::commit_bindings() {
         cur_fixed_draft_bytes[sp.object] += sp.bytes;
       }
     }
-    for (size_t i = 0; i < rt_.table_.size(); ++i) {
-      const int tid = int(i);
+    for (int tid : rt_.table_.non_weight_objects()) {
       const auto& rec = rt_.table_.get(tid);
       if (rec.kind != ObjectClass::kv_draft) continue;
       const bool kept_fixed =
@@ -1770,14 +1764,12 @@ void PhaseSwitch::commit_bindings() {
     }
   }
   if (plan_.phase == 1u) {
-    rt_.decode_resident_specs_ = rt_.resident_holds_;
-    rt_.decode_resident_tids_.clear();
     rt_.last_decode_resident_holds_.clear();
-    for (const auto& p : rt_.resident_holds_) {
-      if (p.object < 0 || p.bytes == 0) continue;
-      rt_.decode_resident_tids_.insert(p.object);
-      if (is_weight_object_class(rt_.table_.get(p.object).kind)) {
-        rt_.last_decode_resident_holds_.push_back(p);
+    for (const auto* holds : {&rt_.fixed_resident_holds_, &rt_.pool_resident_holds_}) {
+      for (const auto& p : *holds) {
+        if (p.object >= 0 && p.bytes > 0 && is_weight_object_class(rt_.table_.get(p.object).kind)) {
+          rt_.last_decode_resident_holds_.push_back(p);
+        }
       }
     }
   }
@@ -1837,19 +1829,17 @@ void PhaseSwitch::issue_post_commit_copies() {
       std::vector<int> to_release_host;
       bool any_h2d_async = false;
       bool used_wc_ring = false;
-      for (const auto& sp : rt_.resident_holds_) {
+      auto fill_and_release = [&](const StepPiece& sp) {
         const int tid = sp.object;
-        if (tid < 0 || sp.bytes == 0) continue;
+        if (tid < 0 || sp.bytes == 0) return;
         const auto& rec = rt_.table_.get(tid);
-        if (!is_weight_object_class(rec.kind) || !rec.release_host_on_move || !rec.has_host_backing()) {
-          continue;
-        }
+        if (!is_weight_object_class(rec.kind) || !rec.release_host_on_move || !rec.has_host_backing()) return;
         const size_t len = rec.logical_bytes > 0 ? rec.logical_bytes : sp.bytes;
-        if (len == 0 || !rec.host_range_valid(0, len)) continue;
+        if (len == 0 || !rec.host_range_valid(0, len)) return;
         const bool already_valid =
             rec.is_pool_resident() ? rt_.is_pool_contents_valid(tid, len) : rt_.is_runtime_populated(tid, len);
         if (!already_valid) {
-          if (!rt_.table_.device_range_resident_or_bound(tid, 0, len)) continue;
+          if (!rt_.table_.device_range_resident_or_bound(tid, 0, len)) return;
           uint8_t* dev_dst = rt_.table_.current_device_ptr(tid, 0, len);
           const bool pageable = rec.host_tier == HostTier::pageable;
           (void)rt_.lanes().h2d([&](cudaStream_t lane) {
@@ -1867,7 +1857,9 @@ void PhaseSwitch::issue_post_commit_copies() {
           rt_.last_load_diag_.stepc_bytes += len;
         }
         to_release_host.push_back(tid);
-      }
+      };
+      for (const auto& sp : rt_.fixed_resident_holds_) fill_and_release(sp);
+      for (const auto& sp : rt_.pool_resident_holds_) fill_and_release(sp);
       if (any_h2d_async) {
         rt_.lanes().sync(FenceStream::kH2DCritical);
         if (used_wc_ring) rt_.transfer_engine_.clear_wc_ring_pending();
@@ -1879,7 +1871,8 @@ void PhaseSwitch::issue_post_commit_copies() {
         }
         const auto t_rt0 = vmm::Clock::now();
         TidFlags cur_res_tids(rt_.table_.size());
-        for (const auto& sp : rt_.resident_holds_) cur_res_tids.insert(sp.object);
+        for (const auto& sp : rt_.fixed_resident_holds_) cur_res_tids.insert(sp.object);
+        for (const auto& sp : rt_.pool_resident_holds_) cur_res_tids.insert(sp.object);
         std::vector<int> demote_ids;
         for (size_t i = 0; i < rt_.table_.size(); ++i) {
           const int tid = int(i);

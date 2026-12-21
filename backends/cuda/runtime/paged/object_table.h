@@ -53,6 +53,11 @@ enum class ObjectClass : uint8_t {
 
 constexpr int kMaxObjectClass = int(ObjectClass::workspace);
 
+inline bool is_weight_object_class(ObjectClass k) {
+  return k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
+         k == ObjectClass::head_weights || k == ObjectClass::drafter_weights;
+}
+
 const char* object_class_scope(ObjectClass kind);
 
 struct ObjectDesc {
@@ -367,9 +372,14 @@ class ObjectTable {
   void release_all_device(VmmStats* stats = nullptr);
 
   const ObjectRecord& get(int id) const;
-  ObjectRecord& get(int id);
   size_t size() const { return objects_.size(); }
-  size_t total_mapped_device_bytes() const;
+  // The streaming arena's mapped bytes and every object's own mapped pages.
+  size_t total_mapped_device_bytes() const { return stream_arena_mapped_bytes_ + object_mapped_bytes_; }
+  // Counts every change to a weight object's record: what was read of the weights at one value holds while it stays.
+  uint64_t weight_changes() const noexcept { return weight_changes_; }
+  // The other objects (K/V, state, workspace, row results, taps) in id order: a few hundred where a model with many
+  // experts holds tens of thousands of weight objects.
+  const std::vector<int>& non_weight_objects() const noexcept { return non_weight_ids_; }
   size_t granule() const { return device_pool_.granule(); }
 
   PagePool& device_pool() { return device_pool_; }
@@ -432,6 +442,21 @@ class ObjectTable {
   void ensure_pageable_backing_range(ObjectRecord& rec, size_t offset, size_t bytes);
   void release_pageable_backing(ObjectRecord& rec) noexcept;
 
+  // The record of `id` for a change: one to a weight object counts in weight_changes(), as the walks that clear every
+  // object's bindings do.
+  ObjectRecord& change(int id);
+  // Keeps object_mapped_bytes_ equal to the records' mapped_bytes over a call that maps or unmaps `rec`'s pages,
+  // whichever way it leaves.
+  struct MappedBytesScope {
+    ObjectTable& table;
+    const ObjectRecord& rec;
+    const size_t before;
+    MappedBytesScope(ObjectTable& t, const ObjectRecord& r) : table(t), rec(r), before(r.mapped_bytes) {}
+    MappedBytesScope(const MappedBytesScope&) = delete;
+    MappedBytesScope& operator=(const MappedBytesScope&) = delete;
+    ~MappedBytesScope() { table.object_mapped_bytes_ = table.object_mapped_bytes_ - before + rec.mapped_bytes; }
+  };
+
   void register_audit_for(int id);
   void ensure_stream_arena_audit();
   // Unmap mapped runs within granule range [first_g, end_g), returning each run's pool handles right after its unmap
@@ -444,6 +469,9 @@ class ObjectTable {
   PageablePool* pageable_pool_ = nullptr;
   bool register_audit_ = true;
   std::vector<ObjectRecord> objects_;
+  std::vector<int> non_weight_ids_;  // sorted
+  uint64_t weight_changes_ = 0;
+  size_t object_mapped_bytes_ = 0;
   // Stable audit identity tokens (pointer addresses remain valid across vector growth).
   std::vector<std::unique_ptr<int>> audit_tokens_;
 

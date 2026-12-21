@@ -1140,7 +1140,7 @@ void bind_paged_kv(const flyx_bmodel* m, bool* copies_pending) {
   PagedRuntime& rt = *m->paged;
   // Nothing of this class pinned (load/prefill publishes): the executor's lists own the mapping then.
   bool any = false;
-  for (const StepPiece& piece : rt.resident_pieces()) {
+  for (const StepPiece& piece : rt.fixed_resident_pieces()) {
     const ObjectClass kind = rt.objects().get(piece.object).kind;
     if (kind == ObjectClass::kv_exact || kind == ObjectClass::recurrent_state) any = true;
   }
@@ -1154,7 +1154,7 @@ void bind_paged_kv(const flyx_bmodel* m, bool* copies_pending) {
   try {
     std::vector<std::pair<int, std::pair<size_t, size_t>>> reloaded_ranges;
     std::unordered_set<int> seen_tids;
-    for (const StepPiece& piece : rt.resident_pieces()) {
+    for (const StepPiece& piece : rt.fixed_resident_pieces()) {
       if (!seen_tids.insert(piece.object).second) continue;
       const ObjectRecord& rec = rt.objects().get(piece.object);
       if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state) continue;

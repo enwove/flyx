@@ -9806,6 +9806,107 @@ void test_r2_object_table_indexes_arena_resolve_and_sparse_host_release() {
   table.release_all_device();
 }
 
+// weight_changes() moves with every change to a weight object and with nothing else; the mapped total and the list of
+// other objects follow each call.
+void test_object_table_weight_changes_and_totals() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  PageablePool pageable_pool(g);
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false, &pageable_pool);
+  auto add = [&](int id, ObjectClass kind, size_t bytes) {
+    ObjectDesc d;
+    d.id = id;
+    d.name = "object_" + std::to_string(id);
+    d.kind = kind;
+    d.key = 91000u + uint64_t(id);
+    d.owner_index = id;
+    d.va_bytes = bytes;
+    d.bytes = bytes;
+    return table.add_object(d);
+  };
+  uint64_t seen = table.weight_changes();
+  auto changed = [&] {
+    const uint64_t before = std::exchange(seen, table.weight_changes());
+    return seen != before;
+  };
+
+  const int kv = add(5, ObjectClass::kv_exact, 4 * g);
+  EXPECT(!changed());
+  const int fixed_w = add(3, ObjectClass::dense_weights, 2 * g);
+  const int pool_w = add(4, ObjectClass::expert_group, 2 * g);
+  EXPECT(changed());
+  const int draft = add(1, ObjectClass::kv_draft, 2 * g);
+  EXPECT(table.non_weight_objects() == (std::vector<int>{draft, kv}));  // id order, whatever the order they came in
+  EXPECT(!changed());
+
+  // The mapped total: whole mappings, ranges, the arena, and a release of each.
+  table.ensure_stream_arena(4 * g);
+  table.map_device(kv, 3 * g);
+  table.acquire_device_range(draft, 0, g);
+  table.acquire_device_range(draft, 0, g);  // a second hold of the same granule maps nothing
+  EXPECT(table.total_mapped_device_bytes() == 8 * g);
+  EXPECT(!changed());
+  table.acquire_device_range(fixed_w, 0, 2 * g);
+  EXPECT(changed() && table.total_mapped_device_bytes() == 10 * g);
+  table.release_device_range(draft, 0, g);
+  EXPECT(table.total_mapped_device_bytes() == 10 * g);
+  table.release_device_range(draft, 0, g);
+  table.map_device(kv, g);
+  EXPECT(table.total_mapped_device_bytes() == 7 * g);
+  EXPECT(!changed());
+  bool threw = false;
+  try {
+    table.map_device(kv, 5 * g);  // more than its address range
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  EXPECT(threw && table.total_mapped_device_bytes() == 7 * g);
+  table.release_device_range(fixed_w, 0, 2 * g);
+  EXPECT(changed() && table.total_mapped_device_bytes() == 5 * g);
+
+  // A weight's slot, host copy, tier and flags count; stating what already holds does not.
+  table.bind_resident_pool_range(pool_w, g, 2 * g);
+  EXPECT(changed());
+  table.ensure_host_backing(pool_w, 2 * g, HostTier::pinned);
+  table.add_host_valid_range(pool_w, 0, 2 * g);
+  EXPECT(changed());
+  table.set_planned_host_tier(pool_w, HostTier::pinned);
+  table.set_release_host_on_move(pool_w, true);
+  EXPECT(changed());
+  table.set_planned_host_tier(pool_w, HostTier::pinned);
+  table.set_release_host_on_move(pool_w, true);
+  table.set_logical_bytes(pool_w, 2 * g);
+  table.set_compute_target(pool_w, table.get(pool_w).compute_target);
+  table.set_key(pool_w, table.get(pool_w).key);
+  EXPECT(!changed());
+  table.release_host_backing(pool_w);
+  EXPECT(changed());
+
+  // The streaming arena's bindings: a K/V piece's do not count, a weight's do, and clearing with none bound does not.
+  table.bind_arena_range(draft, 0, g, 0);
+  table.clear_all_arena_bindings();
+  table.clear_all_arena_bindings();
+  EXPECT(!changed() && table.stream_arena_live_bytes() == 0);
+  table.bind_arena_range(fixed_w, 0, g, 0);
+  EXPECT(changed());
+  table.clear_all_arena_bindings();
+  EXPECT(changed() && table.get(pool_w).is_pool_resident());
+  table.unbind_resident_pool_range(pool_w);
+  EXPECT(changed());
+  table.unbind_resident_pool_range(pool_w);
+  EXPECT(!changed());
+
+  // A K/V object at rest (a session's end): its granules leave the total, and its next mapping takes them back.
+  const size_t mapped = table.total_mapped_device_bytes();
+  table.rest_device(kv);
+  EXPECT(!changed() && table.total_mapped_device_bytes() == mapped - g);
+  table.map_device(kv, g);
+  EXPECT(!changed() && table.total_mapped_device_bytes() == mapped);
+  table.release_all_device();
+  EXPECT(table.total_mapped_device_bytes() == 0);
+}
+
 // Destroying PagedRuntime while the pageable D2H eviction ring is warm (holding non-owning lanes_.stream(kD2H))
 // must tear down the ring before ~TransferLanes() destroys the CUDA streams; otherwise ~HostTransferEngine()
 // calls cudaStreamSynchronize on a freed CUstream handle (SIGSEGV on Linux libcuda).
@@ -10304,6 +10405,7 @@ int main() {
   run("test_prefill_warm_trim_target_wddm_pressure", test_prefill_warm_trim_target_wddm_pressure);
   run("test_r2_object_table_indexes_arena_resolve_and_sparse_host_release",
       test_r2_object_table_indexes_arena_resolve_and_sparse_host_release);
+  run("test_object_table_weight_changes_and_totals", test_object_table_weight_changes_and_totals);
   run("test_paged_runtime_destructor_releases_warm_d2h_ring",
       test_paged_runtime_destructor_releases_warm_d2h_ring);
   run("test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind",
