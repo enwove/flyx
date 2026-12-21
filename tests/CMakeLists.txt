@@ -1336,12 +1336,15 @@ if(TARGET flyx-cuda)
   set_tests_properties(expert_cache_cuda PROPERTIES FIXTURES_REQUIRED "qwen4exp_models;gguf_assets;nemochonk_models"
                        LABELS "gpu;golden")
   # NemoChonk on CUDA: the logits, greedy, MTP and state cases, long prompts among them, with the generic regions
-  # (fusion=0) checked to give the fused regions' bits; and the same cases on fusion=0.
+  # (fusion=0) checked to give the fused regions' bits; the same cases on fusion=0; and the experts mapped and in paged
+  # groups giving the resident ones' bits.
   add_dependencies(nemochonk_e2e_test flyx-cuda)
   add_test(NAME nemochonk_cuda COMMAND nemochonk_e2e_test ${nemochonk_assets} cuda)
   set_tests_properties(nemochonk_cuda PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS "gpu;golden")
   add_test(NAME nemochonk_cuda_unfused COMMAND nemochonk_e2e_test ${nemochonk_assets} cuda unfused)
   set_tests_properties(nemochonk_cuda_unfused PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS "gpu;golden")
+  add_test(NAME nemochonk_cuda_offload COMMAND nemochonk_e2e_test ${nemochonk_assets} cuda offload)
+  set_tests_properties(nemochonk_cuda_offload PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS "gpu;golden")
   flyx_add_golden_test(golden_cuda_qwen3_gguf ARGS cuda qwen3 ${ASSETS}/tiny_qwen3_gguf.gguf FIXTURES gguf_assets)
   flyx_add_golden_test(golden_cuda_qwen3_gguf_lora ARGS cuda qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                        ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)

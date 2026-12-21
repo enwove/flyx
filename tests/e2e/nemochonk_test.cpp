@@ -30,7 +30,9 @@
 //                  the indexer's top_k, extended; stop strings;
 //   test_fusion    CUDA, gate 2: the generic regions (fusion=0) give the fused regions' logits bit for bit, in prompt
 //                  passes and in plain rounds, and so their tokens; and the MTP's rounds, their drafts' margins too;
-//   test_offload   CUDA's expert placements (C25);
+//   test_offload   CUDA, gate 4 across residency, in a run of its own: the experts read in place from host memory
+//                  (expert_path=mapped) and in paged groups, in prompt passes and in rounds, give the resident ones'
+//                  tokens, logits and MTP rounds bit for bit;
 //   test_vision    the image case, the flavour's mmproj beside each file set: the tower's rows transformers'; the
 //                  tokens of a prompt that holds the image, in one pass and in passes of 16 that part inside it, the
 //                  golden's, plain and with the MTP (on cpu_ref its rounds from the golden's own rows the set's
@@ -59,15 +61,20 @@
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "core/exec/execution_loop.h"
 #include "core/exec/generation.h"
 #include "core/exec/plans.h"
 #include "core/exec/request.h"
+#include "core/exec/unified_session_capacity.h"
 #include "core/os/os.h"
+#include "core/plan/unified_planner.h"
 #include "core/session/session.h"
 #include "core/vision/image.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 #include "tests/common/decode_home.h"
+#include "tests/common/placement_plan.h"
+#include "tests/common/unified_pass.h"
 #include "tests/e2e/e2e_common.h"
 #include "tests/models/formats/mistral_template.h"
 
@@ -138,7 +145,8 @@ EngineOptions options(const FileSet& set, const std::string& backend, bool fused
 std::unique_ptr<Engine> load(const FileSet& set, const EngineOptions& o) {
   auto e = std::make_unique<Engine>();
   std::string err;
-  require(e->load(set.model, o, &err), set.label() + ": load: " + err);
+  const bool loaded = e->load(set.model, o, &err);
+  require(loaded, set.label() + ": load: " + err);
   return e;
 }
 
@@ -1083,11 +1091,232 @@ void test_fusion(const FileSet& set) {
   }
 }
 
-// ---- C25
+// ---- expert offload (CUDA, gate 4 across residency)
 
-// Gate 4 across residency: the tokens and one chunking's logits bit-equal with the experts resident, mapped
-// (expert_path=mapped) and in paged groups (C25, CUDA).
-void test_offload(const std::vector<FileSet>&, const std::string&, bool) {}
+// Where an engine keeps the target's routed experts in its prompt passes: a hand plan's rules (experts in groups of 8)
+// and the backend options beside the set's own.
+struct Residency {
+  std::string name, options;
+  Json rules = Json::array();
+};
+
+// A prompt and its passes: `rows` each, run whole, or layer by layer in sub-batches of `sub_rows`.
+struct Passes {
+  int prompt = 0, rows = 0, sub_rows = 0;
+};
+
+// The layers of a published plan with experts off the device.
+int cold_layers(const std::vector<plan::LayerResidency2D>& layers) {
+  int cold = 0;
+  for (const auto& l : layers) cold += l.resident_experts < l.total_experts;
+  return cold;
+}
+
+constexpr uint64_t kGranule = 2u << 20;   // the pages the device's pool maps
+constexpr uint64_t kRoomy = 1u << 30;     // holds the tiny model whole, whatever else is on the device
+
+// publish_session_decode_home for rounds of session s up to position `at`, the decode layout solved for `*device_bytes`
+// of device memory: raised, a granule at a time, to the least above it that a layout fits in.
+exec::PreparedStep home_within(Session& s, int at, uint64_t* device_bytes) {
+  Engine& e = *s.engine();
+  exec::LoopContext ctx = e.make_unified_loop_context(s.plan_session_id());
+  ctx.snapshot_state = [live = ctx.snapshot_state, device_bytes](const plan::WorkBatch& work) {
+    plan::RuntimeStateSnapshot state = live(work);
+    state.budgets.device_bytes = *device_bytes;
+    if (state.decode_budgets) state.decode_budgets->device_bytes = *device_bytes;
+    return state;
+  };
+  exec::UnifiedExecutionLoop loop;
+  loop.bind(ctx, unified_session_binding(e, s, at));
+  const plan::WorkBatch work =
+      unified_session_work_batch(e.make_unified_work_batch(1, at, /*is_decode_round=*/true, s.plan_session_id()),
+                                 loop.bound_model().session.kv_geometry.get(), s.capacity());
+  exec::PreparedStep step = loop.prepare_step(work);
+  for (; !step.ok && *device_bytes < kRoomy; step = loop.prepare_step(work)) *device_bytes += kGranule;
+  if (step.ok) e.note_resource_phase(step.allocated.phase);
+  return step;
+}
+
+// What one engine gives from a prompt: the logits of its passes' last rows, of plain rounds and of every row of a round
+// of given drafts, the tokens of all of them, and the MTP's rounds.
+struct Placed {
+  std::vector<int32_t> tokens;
+  std::vector<float> logits;
+  std::vector<flyx_round_result> drafted;
+  int cold_in_passes = std::numeric_limits<int>::max(), cold_in_rounds = 0;  // layers with experts off the device
+  uint64_t held = 0;                                                         // what the rounds' layout holds on it
+  std::string home;  // the rounds' layout for the messages: the experts resident a layer, * its dense weights are not
+};
+
+// The passes under the engine's hand plan, then the rounds under the first decode layout from `device_bytes` up
+// (home_within).
+Placed placed(Engine* e, const std::vector<int32_t>& prompt, const Passes& passes, uint64_t device_bytes,
+              const std::string& what) {
+  const auto* api = e->api();
+  const int T = int(prompt.size()), V = e->model().desc().vocab;
+  Placed out;
+  Session s(e);
+  init(s);
+  flyx_gen_params g{};
+  g.top_p = 1;
+  auto read = [&](int logit_rows) {
+    flyx_round_result r{};
+    require(api->read(s.seq(), &r) == 0, api->last_error());
+    out.tokens.insert(out.tokens.end(), r.tokens, r.tokens + r.n_tokens);
+    for (int row = 0; row < logit_rows; ++row) {
+      const size_t at = out.logits.size();
+      out.logits.resize(at + size_t(V));
+      require(api->logits(s.seq(), row, out.logits.data() + at) == 0, api->last_error());
+    }
+    return r;
+  };
+  for (int at = 0; at < T; at += passes.rows) {
+    {
+      std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+      flyx_plan* pass = test::publish_unified_pass(*e, s, at, passes.rows, what);
+      out.cold_in_passes = std::min(out.cold_in_passes, cold_layers(e->plan_allocator().active_layers()));
+      require(api->prefill(pass, s.seq(), prompt.data() + at, passes.rows, &g) == 0, api->last_error());
+    }
+    read(1);
+  }
+  require(api->checkpoint(s.seq(), 0) == T, "a checkpoint at the prompt's end");
+  auto round = [&](flyx_plan* plan, const flyx_gen_params& gen, int logit_rows) {
+    {
+      std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+      const exec::PreparedStep home = home_within(s, T + 64, &device_bytes);
+      require(home.ok, "the rounds' home: " + home.error);
+      if (out.home.empty()) {
+        out.cold_in_rounds = cold_layers(home.plan.layers);
+        out.held = home.plan.held_peak_bytes;
+        for (const auto& l : home.plan.layers)
+          out.home += " " + std::to_string(l.resident_experts) + "/" + std::to_string(l.total_experts) +
+                      (l.dense_on_device ? "" : "*");
+      }
+      require(api->launch(plan, s.seq(), &gen) == 0, api->last_error());
+    }
+    return read(logit_rows);
+  };
+  // Plain rounds, then their tokens given as the drafts of one round, its last one wrong, and a plain round after it.
+  const auto& widths = e->lookup_widths();
+  size_t pick = widths.size();
+  for (size_t i = 0; i < widths.size(); ++i)
+    if (widths[i] <= 15 && (pick == widths.size() || widths[i] > widths[pick])) pick = i;
+  require(pick < widths.size(), "a round of given drafts");
+  const int W = widths[pick];
+  flyx_plan* const plain = plain_round(e);
+  std::vector<int32_t> chain{out.tokens.back()};
+  for (int i = 0; i <= W; ++i) chain.push_back(round(plain, g, 1).tokens[0]);
+  auto back = [&]() { require(api->restore(s.seq(), 0, chain[0]) == T, "restore the prompt's checkpoint"); };
+  back();
+  std::vector<int32_t> drafts(chain.begin() + 1, chain.begin() + 1 + W);
+  drafts.back() = (drafts.back() + 1) % V;
+  flyx_gen_params given = g;
+  given.drafts = drafts.data();
+  given.n_drafts = W;
+  given.drafts_at = T + 1;
+  const flyx_round_result r = round(e->lookup_plan(pick), given, W + 1);
+  check(r.n_accepted == W - 1 && r.n_tokens == W && std::equal(r.tokens, r.tokens + W, chain.begin() + 1),
+        what + ": " + std::to_string(W) + " given drafts, all but the last accepted: plain decoding's tokens");
+  round(plain, g, 1);
+  if (flyx_plan* const mtp = mtp_round(e)) {
+    back();
+    for (int i = 0; i < 8; ++i) out.drafted.push_back(round(mtp, g, 0));
+    round(plain, g, 1);
+  }
+  return out;
+}
+
+// Gate 4 across residency: with the routed experts mapped (expert_path=mapped: read in place from host memory) and in
+// paged groups that the prompt's passes stream, the tokens and one chunking's logits are the resident experts' bit for
+// bit, in passes and in rounds, and so are the MTP's rounds.  Pass by pass beside the MTP, and layer by layer without
+// it (a pass the MTP takes whole); the rounds under decode layouts that hold every expert, about half of the device
+// memory those take, and as little as a layout can.  Experts in pageable memory (the plan's host tier for the passes,
+// as pinned_host_mb=0 does not change a plan file's; pinned_host_mb=0 for the rounds' layouts) leave a layout little
+// to save beside the stage its rounds copy them through: their rounds find experts off the device in some of the
+// set's layouts, not in each.
+void test_offload(const FileSet& set) {
+  const Json host = {{"kind", "expert_group"}, {"keep", "host_read"}};
+  const Json streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
+  const Json pageable = {{"kind", "expert_group"}, {"keep", "streamed"}, {"host", "pageable"}};
+  const Json one = {{"kind", "expert_group"}, {"parts", {0}}, {"keep", "resident"}};
+  const Json dense = {{"kind", "dense_weights"}, {"keep", "streamed"}};
+  const Residency placements[] = {
+      {"resident", ""},
+      {"mapped", "expert_path=mapped", Json::array({host})},
+      {"mapped but for a group a layer, the dense weights streamed", "expert_path=mapped",
+       Json::array({dense, host, one})},
+      {"paged", "", Json::array({streamed})},
+      {"paged but for a group a layer", "", Json::array({streamed, one})},
+      {"paged, fusion=0", "fusion=0", Json::array({streamed})},
+      {"paged from pageable memory", "pinned_host_mb=0", Json::array({pageable})},
+  };
+  const auto start = ints(long_case(set).at("prompt"));
+  SamplingParams sampling;
+  sampling.temperature = 0.8f;
+  sampling.top_p = 0.95f;
+  sampling.seed = 11;
+  int pageable_cold = 0;  // the layouts with pageable experts off the device in rounds
+  for (const Passes& passes : {Passes{64, 32}, Passes{320, 320, 160}}) {
+    std::vector<int32_t> prompt;
+    for (size_t i = 0; i < size_t(passes.prompt); ++i) prompt.push_back(start[i % start.size()]);
+    Placed want;
+    std::vector<int32_t> greedy, sampled;
+    for (const Residency& r : placements) {
+      const std::string what = set.label() + ", " + (passes.sub_rows ? "layer by layer, " : "") + "experts " + r.name;
+      const bool from_pageable = r.options.find("pinned_host_mb") != std::string::npos;
+      try {
+        test::PlacementPlan plan(passes.rows, r.rules, /*group=*/8, passes.sub_rows);
+        EngineOptions o = options(set, "cuda", true, passes.sub_rows ? Mode::kGiven : Mode::kGivenMtp);
+        if (passes.sub_rows) o.drafter_files.clear();
+        o.backend_options = r.options;
+        o.prefill_chunk = passes.rows;
+        o.max_ctx = 512;
+        o.resource_plan_file = plan.path();
+        auto e = load(set, o);
+        check((mtp_round(e.get()) != nullptr) == !passes.sub_rows, what + ": the MTP's rounds pass by pass alone");
+        const auto g = fresh(e.get(), prompt, 24).tokens, p = fresh(e.get(), prompt, 24, sampling).tokens;
+        if (r.rules.empty()) {
+          want = placed(e.get(), prompt, passes, kRoomy, what);
+          greedy = g;
+          sampled = p;
+          check(want.cold_in_passes == 0 && want.cold_in_rounds == 0, what + ": every expert on the device");
+          continue;
+        }
+        check(g == greedy && p == sampled, what + ": the resident experts' greedy and sampled tokens");
+        std::string homes;
+        for (const uint64_t from : {kRoomy, want.held / 2, kGranule}) {
+          const Placed got = placed(e.get(), prompt, passes, from, what);
+          const std::string home = what + ", rounds on" + got.home;
+          homes += " [" + got.home.substr(1) + "]";
+          size_t differ = got.logits.size() != want.logits.size(), rounds = 0;
+          for (size_t i = 0; i < got.logits.size() && i < want.logits.size(); ++i)
+            differ += std::memcmp(&got.logits[i], &want.logits[i], sizeof(float)) != 0;
+          for (size_t i = 0; i < got.drafted.size() && i < want.drafted.size(); ++i)
+            rounds += same_round(got.drafted[i], want.drafted[i]);
+          pageable_cold += from_pageable && got.cold_in_rounds > 0;
+          check(got.cold_in_passes > 0 && (from == kRoomy   ? got.cold_in_rounds == 0
+                                           : from == kGranule ? got.cold_in_rounds > 0 || from_pageable
+                                                              : true),
+                home + ": placed as asked (" + std::to_string(got.cold_in_passes) +
+                    " layers with experts off the device in its passes, " + std::to_string(got.cold_in_rounds) +
+                    " in its rounds)");
+          check(got.tokens == want.tokens && differ == 0 && got.drafted.size() == want.drafted.size() &&
+                    rounds == want.drafted.size(),
+                home + ": the resident experts' tokens, logits (" + std::to_string(differ) + " of " +
+                    std::to_string(want.logits.size()) + " differ) and MTP rounds (" + std::to_string(rounds) +
+                    " of " + std::to_string(want.drafted.size()) + ") bit for bit");
+        }
+        std::printf("%s: the resident experts' bits, the rounds on (resident of each layer's experts, * its dense "
+                    "weights not)%s\n",
+                    what.c_str(), homes.c_str());
+      } catch (const std::exception& err) {
+        check(false, what + ": " + err.what());
+      }
+    }
+  }
+  check(pageable_cold > 0, set.label() + ": experts in pageable memory off the device in rounds (" +
+                               std::to_string(pageable_cold) + " layouts)");
+}
 
 // ---- the image case
 
@@ -1368,13 +1597,13 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: nemochonk_e2e_test <nemochonk assets dir> [cuda [unfused|offload]]\n");
     return 2;
   }
-  if (variant == "offload") {  // C25 runs the expert placements
-    std::fprintf(stderr, "nemochonk_e2e_test: the expert placements are not in this build's test yet\n");
-    return 2;
-  }
   const bool fused = variant != "unfused";
   try {
     const std::vector<FileSet> sets = file_sets(argv[1]);
+    if (variant == "offload") {
+      for (const FileSet& set : sets) test_offload(set);
+      return flyx::test::finish("nemochonk");
+    }
     for (const FileSet& set : sets) {
       test_logits(set, backend, fused);
       if (backend == "cuda") {
@@ -1386,7 +1615,6 @@ int main(int argc, char** argv) {
       test_state(set, backend, fused);
       if (backend == "cuda" && fused) test_fusion(set);
     }
-    test_offload(sets, backend, fused);
     test_vision(sets, backend, fused);
     test_refusals(sets, backend, fused);
   } catch (const std::exception& e) {
