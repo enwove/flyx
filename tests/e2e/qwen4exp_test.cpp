@@ -3799,12 +3799,12 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
     }
     const std::string tag = name + (fused ? "" : ", fusion=0");
     if (name.rfind("qwen4_35b", 0) != 0) continue;
-    // FP8 K/V: the attention's kernels of the other cache format, each sequence's own (the QSA layer's: this load
-    // has no drafter; the MTP layer's rounds on an FP8 cache are below, on qwen4exp_embedded_mtp).
-    {
+    // FP8 and NVFP4 K/V: the attention's kernels of the other cache formats, each sequence's own (the QSA layer's:
+    // this load has no drafter; the MTP layer's rounds on scaled caches are below, on qwen4exp_embedded_mtp).
+    for (const int kv_fmt : {FLYX_KV_FP8, FLYX_KV_NVFP4}) {
       EngineOptions opt = options("", false, FLYX_PLE_GPU);
-      opt.kv = FLYX_KV_FP8;
-      const std::string what = tag + ", FP8 K/V";
+      opt.kv = kv_fmt;
+      const std::string what = tag + (kv_fmt == FLYX_KV_NVFP4 ? ", NVFP4 K/V" : ", FP8 K/V");
       engine_rounds(model, opt, what, true, [&](Engine& e) {
         flyx_plan* plain = e.round_plan(0);
         return shared_rounds(&e,
@@ -3845,6 +3845,7 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
   };
   const Drafted drafted[] = {
       {"qwen4exp_embedded_mtp", "", FLYX_KV_FP8, false, "FP8 K/V"},
+      {"qwen4exp_embedded_mtp", "", FLYX_KV_NVFP4, false, "NVFP4 K/V"},
       {"qwen4_35b", "mtp_window=8,mtp_sink=8", FLYX_KV_16, false,
        "the MTP layer's cache, its first 8 and last 8 positions"},
       {"qwen4exp_embedded_mtp", "mtp_window=8", FLYX_KV_16, false,
@@ -4030,6 +4031,422 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
       check(got_cont == want_cont, tag + "/" + c.name + " continuation == pass_by_pass");
     }
   }
+  // Phase 2 QSA --kv nvfp4 on layer_by_layer prefill (plain + MTP): exact greedy, sampled, and continuation parity.
+  {
+    auto mk_nv = [&](const std::string& drafter, std::vector<std::string> dfiles, const std::string& plan = "") {
+      EngineOptions opt = make_opts(drafter, std::move(dfiles), plan);
+      opt.kv = FLYX_KV_NVFP4;
+      return opt;
+    };
+    Engine nv_ref;
+    load_or_throw(nv_ref, model_path, mk_nv("none", {}), tag + "/nvfp4 pbp ref load");
+    const auto nv_greedy = fresh_generate(nv_ref, make_text_req(prompt, 12, false));
+    const auto nv_sampled = fresh_generate(nv_ref, make_text_req(prompt, 12, true));
+    std::vector<int32_t> nv_cont;
+    {
+      Session s(&nv_ref);
+      std::string err;
+      require(s.init(&err), tag + "/nvfp4 ref cont init: " + err);
+      (void)run_generate(nv_ref, s, make_text_req(prompt, 4, false));
+      nv_cont = run_generate(nv_ref, s, make_text_req(extended, 8, false));
+    }
+    for (const auto& [name, drafter, dfiles] :
+         std::vector<std::tuple<std::string, std::string, std::vector<std::string>>>{
+             {"nvfp4_plain_lbl", "none", {}},
+             {"nvfp4_mtp_lbl", "mtp", {dir + "/qwen4exp_mtp_full.gguf"}}}) {
+      Engine eng;
+      load_or_throw(eng, model_path, mk_nv(drafter, dfiles, lbl_plan.path()), tag + "/" + name + " load");
+      check_lbl_plan(eng, false, tag + "/" + name);
+      check(fresh_generate(eng, make_text_req(prompt, 12, false)) == nv_greedy,
+            tag + "/" + name + " greedy == pass_by_pass");
+      check(fresh_generate(eng, make_text_req(prompt, 12, true)) == nv_sampled,
+            tag + "/" + name + " sampled == pass_by_pass");
+      Session s(&eng);
+      std::string err;
+      require(s.init(&err), tag + "/" + name + " cont init: " + err);
+      (void)run_generate(eng, s, make_text_req(prompt, 4, false));
+      check(run_generate(eng, s, make_text_req(extended, 8, false)) == nv_cont,
+            tag + "/" + name + " continuation == pass_by_pass");
+    }
+  }
+}
+
+// Phase 2 universal GPU --kv nvfp4 on QSA layers (both cpu_ref and cuda):
+// - cpu_ref NVFP4 rounding is active on QSA (logits differ from binary16) and CUDA NVFP4 matches cpu_ref NVFP4
+//   within 0.04 on qwen4exp_parent and qwen4exp_coder (both fusion=1 and fusion=0).
+// - Gate 4 drafter parity under --kv nvfp4: MTP (full, shared, embedded), DFlash2, DSpark, EAGLE-4 (chain + tree).
+// - CUDA hosted QSA NVFP4: qsa_host=0 vs qsa_host=1 (auto, exact, small window, spill slots=2) vs qsa_stage=1 give
+//   bit-identical tokens across 300 decode rounds, byte-for-byte identical cross-placement snapshots (full + delta),
+//   checkpoint restore, rewind, chunk-split invariance (32 vs 64), wide=1 rounds, decode workspace release, and
+//   explicit refusal of non-exact qsa_host_store (q4_0, k8v4, sym4, nvfp4).
+void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fused) {
+  auto trace_logits = [&](const std::string& path, const std::string& be, bool is_fused, int kv,
+                          const std::vector<int32_t>& prompt, const std::string& extra_opt = "") {
+    EngineOptions opt = base_opts(be, is_fused);
+    opt.kv = kv;
+    opt.max_ctx = 128;
+    opt.ple_placement = FLYX_PLE_HOST;
+    if (be == "cuda") {
+      opt.backend_options += (opt.backend_options.empty() ? "" : ",") + std::string("index_prec=fp32,qsa_host=0");
+      if (!extra_opt.empty()) opt.backend_options += "," + extra_opt;
+    }
+    Engine eng;
+    load_or_throw(eng, path, opt, "qsa_nvfp4 trace " + be);
+    Session s(&eng);
+    std::string err;
+    require(s.init(&err), err);
+    const auto* api = eng.api();
+    const int vocab = eng.model().desc().vocab;
+    std::vector<float> trace(prompt.size() * size_t(vocab));
+    flyx_gen_params gen{};
+    for (size_t i = 0; i < prompt.size(); ++i) {
+      flyx_round_result r{};
+      require(api->prefill(eng.prefill_plan(), s.seq(), &prompt[i], 1, &gen) == 0, api->last_error());
+      require(api->read(s.seq(), &r) == 0, api->last_error());
+      require(api->logits(s.seq(), 0, trace.data() + i * size_t(vocab)) == 0, api->last_error());
+    }
+    return trace;
+  };
+
+  for (const bool parent : {false, true}) {
+    const std::string stem = parent ? "qwen4exp_parent" : "qwen4exp_coder";
+    const std::string model_path = dir + "/" + stem + ".gguf";
+    const auto golden = nlohmann::json::parse(std::ifstream(dir + "/" + stem + ".json"));
+    const auto prompt = golden.at("prompt").get<std::vector<int32_t>>();
+
+    const auto ref16 = trace_logits(model_path, "cpu_ref", true, FLYX_KV_16, prompt);
+    const auto ref4 = trace_logits(model_path, "cpu_ref", true, FLYX_KV_NVFP4, prompt);
+    check(!same_bits(ref4, ref16), stem + " cpu_ref --kv nvfp4 applies QSA NVFP4 K/V rounding");
+
+    if (backend == "cuda") {
+      const auto got4 = trace_logits(model_path, "cuda", fused, FLYX_KV_NVFP4, prompt);
+      double max_err = 0.0;
+      for (size_t i = 0; i < ref4.size(); ++i) max_err = std::max(max_err, std::fabs(double(got4[i]) - double(ref4[i])));
+      check(max_err < 0.04, stem + " CUDA --kv nvfp4 (" + std::string(fused ? "fused" : "unfused") +
+                                ") matches cpu_ref --kv nvfp4 (max_err=" + std::to_string(max_err) + " < 0.04)");
+    }
+
+    // Gate 4 drafters under --kv nvfp4 (both cpu_ref and cuda).
+    EngineOptions plain_opt = base_opts(backend, fused);
+    plain_opt.kv = FLYX_KV_NVFP4;
+    Engine plain;
+    load_or_throw(plain, model_path, plain_opt, stem + " nvfp4 plain");
+    const auto want_greedy = fresh_generate(plain, make_text_req(prompt, 12, false));
+    const auto want_sampled = fresh_generate(plain, make_text_req(prompt, 12, true));
+    require(want_greedy.size() == 12 && want_sampled.size() == 12, stem + " nvfp4 plain token counts");
+    check_rounds(plain, prompt, false, nullptr, /*trees=*/backend == "cuda");
+
+    struct DraftCase {
+      const char* name;
+      const char* drafter;
+      std::string file;
+      bool trees;
+      bool parent_only;
+    };
+    const std::vector<DraftCase> dcases = {
+        {"mtp_full", "mtp", dir + "/qwen4exp_mtp_full.gguf", false, false},
+        {"mtp_shared", "mtp", dir + "/qwen4exp_mtp_shared.gguf", false, false},
+        {"dflash2", "dflash2", dir + "/qwen4exp_dflash2.gguf", false, false},
+        {"dspark", "dspark", dir + "/qwen4exp_dspark.gguf", false, false},
+        {"eagle4_chain", "eagle4", dir + "/qwen4exp_eagle4_hf", false, false},
+        {"eagle4_tree", "eagle4", dir + "/qwen4exp_eagle4_hf", true, false},
+    };
+    for (const DraftCase& dc : dcases) {
+      if (dc.parent_only && !parent) continue;
+      if (dc.trees && backend != "cuda") continue;
+      EngineOptions opt = base_opts(backend, fused);
+      opt.kv = FLYX_KV_NVFP4;
+      opt.drafter = dc.drafter;
+      opt.drafter_files = {dc.file};
+      opt.draft_trees = dc.trees;
+      Engine eng;
+      load_or_throw(eng, model_path, opt, stem + " nvfp4/" + dc.name);
+      check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy &&
+                fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
+            stem + " --kv nvfp4 Gate 4 " + dc.name + " matches plain greedy and sampled");
+    }
+    if (parent) {
+      const std::string emb_path = dir + "/qwen4exp_embedded_mtp.gguf";
+      EngineOptions ep = base_opts(backend, fused);
+      ep.kv = FLYX_KV_NVFP4;
+      ep.drafter = "none";
+      Engine emb_plain, emb_mtp;
+      load_or_throw(emb_plain, emb_path, ep, "embedded_mtp nvfp4 plain");
+      ep.drafter = "mtp";
+      load_or_throw(emb_mtp, emb_path, ep, "embedded_mtp nvfp4 mtp");
+      check(fresh_generate(emb_mtp, make_text_req(prompt, 12, false)) ==
+                    fresh_generate(emb_plain, make_text_req(prompt, 12, false)) &&
+                fresh_generate(emb_mtp, make_text_req(prompt, 12, true)) ==
+                    fresh_generate(emb_plain, make_text_req(prompt, 12, true)),
+            "embedded_mtp --kv nvfp4 Gate 4 matches plain greedy and sampled");
+    }
+  }
+
+  if (backend != "cuda") return;
+
+  // Explicit refusal of non-exact qsa_host_store under --kv nvfp4.
+  const std::string moe = dir + "/qwen4_moe.gguf";
+  for (const char* bad_store : {"q4_0", "k8v4", "sym4", "nvfp4"}) {
+    EngineOptions eo = base_opts("cuda", fused);
+    eo.kv = FLYX_KV_NVFP4;
+    eo.max_ctx = 512;
+    eo.backend_options += std::string(eo.backend_options.empty() ? "" : ",") + "qsa_host=1,qsa_host_store=" + bad_store;
+    Engine bad;
+    std::string err;
+    check(!bad.load(moe, eo, &err) &&
+              err.find("qsa_host_store other than auto/exact is not supported with --kv nvfp4") != std::string::npos,
+          std::string("QSA --kv nvfp4 refuses qsa_host_store=") + bad_store + ": " + err);
+  }
+
+  // Hosted QSA NVFP4 suite on qwen4_moe.gguf: residency vs hosted auto/exact/window/spill/staged, snapshots,
+  // checkpoints, rewind, chunk invariance, wide=1 rounds, and MTP Gate 4.
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
+  std::vector<int32_t> long_prompt;
+  for (int i = 0; i < 120; ++i) long_prompt.push_back((i * 37 + 11) % 250);
+  auto opts = [&](const std::string& extra, int chunk = 32, const char* drafter = "none") {
+    EngineOptions o = base_opts("cuda", fused);
+    o.kv = FLYX_KV_NVFP4;
+    o.max_ctx = 512;
+    o.prefill_chunk = chunk;
+    o.drafter = drafter;
+    if (!extra.empty()) o.backend_options += (o.backend_options.empty() ? "" : ",") + extra;
+    return o;
+  };
+  const auto greedy = make_text_req(prompt, 360, false), sampled = make_text_req(prompt, 360, true);
+  const auto long_greedy = make_text_req(long_prompt, 120, false),
+             long_sampled = make_text_req(long_prompt, 120, true);
+
+  Engine full, host_auto, host_exact, host_spill, host_chunk, host_mtp;
+  load_or_throw(full, moe, opts("qsa_host=0"), "qwen4_moe nvfp4 full residency");
+  load_or_throw(host_auto, moe, opts("qsa_host=1,qsa_window=4"), "qwen4_moe nvfp4 host auto");
+  load_or_throw(host_exact, moe, opts("qsa_host=1,qsa_host_store=exact,qsa_window=4"), "qwen4_moe nvfp4 host exact");
+  load_or_throw(host_spill, moe, opts("qsa_host=1,qsa_slots=2"), "qwen4_moe nvfp4 host spill");
+  load_or_throw(host_chunk, moe, opts("qsa_host=1,qsa_window=4", 64), "qwen4_moe nvfp4 host chunk=64");
+  load_or_throw(host_mtp, moe, opts("qsa_host=1,qsa_window=4", 32, "mtp"), "qwen4_moe nvfp4 host MTP");
+
+  // Host RAM reduction vs FP8: qsa_host_bytes_per_position and seq_size::host strictly smaller under NVFP4.
+  {
+    Engine fp8_host;
+    EngineOptions o8 = opts("qsa_host=1");
+    o8.kv = FLYX_KV_FP8;
+    load_or_throw(fp8_host, moe, o8, "qwen4_moe fp8 host for sizing");
+    const flyx_seq_layout lay{2048, 0, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+    flyx_seq_size sz_nv{}, sz_fp8{};
+    require(host_auto.api()->seq_size(host_auto.bmodel(), &lay, &sz_nv) == 0, host_auto.api()->last_error());
+    require(fp8_host.api()->seq_size(fp8_host.bmodel(), &lay, &sz_fp8) == 0, fp8_host.api()->last_error());
+    check(sz_nv.host < sz_fp8.host, "QSA --kv nvfp4 reduces seq_size::host vs FP8 (" + std::to_string(sz_nv.host) +
+                                        " < " + std::to_string(sz_fp8.host) + ")");
+    flyx_open_options o_auto{}, o_exact{}, o_fp8{};
+    o_auto.max_ctx = o_exact.max_ctx = o_fp8.max_ctx = 2048;
+    o_auto.kv_format = o_exact.kv_format = int32_t(kv_storage::KvFormat::nvfp4);
+    o_fp8.kv_format = int32_t(kv_storage::KvFormat::fp8);
+    o_auto.options = "qsa_host=1";
+    o_exact.options = "qsa_host=1,qsa_host_store=exact";
+    o_fp8.options = "qsa_host=1";
+    uint64_t b_auto = 0, b_exact = 0, b_fp8 = 0;
+    require(host_auto.api()->qsa_host_bytes_per_position(&host_auto.model().desc(), &o_auto, &b_auto) == 0,
+            host_auto.api()->last_error());
+    require(host_auto.api()->qsa_host_bytes_per_position(&host_auto.model().desc(), &o_exact, &b_exact) == 0,
+            host_auto.api()->last_error());
+    require(fp8_host.api()->qsa_host_bytes_per_position(&fp8_host.model().desc(), &o_fp8, &b_fp8) == 0,
+            fp8_host.api()->last_error());
+    check(b_auto > 0 && b_auto == b_exact && b_auto < b_fp8,
+          "QSA --kv nvfp4 host bytes/pos: auto==exact (" + std::to_string(b_auto) + ") < FP8 (" +
+              std::to_string(b_fp8) + ")");
+  }
+
+  const auto want = fresh_generate(full, greedy), want_sampled = fresh_generate(full, sampled);
+  check(fresh_generate(host_auto, greedy) == want && fresh_generate(host_auto, sampled) == want_sampled,
+        "QSA --kv nvfp4 qsa_host=1 auto matches full residency greedy and sampled");
+  check(fresh_generate(host_exact, greedy) == want && fresh_generate(host_exact, sampled) == want_sampled,
+        "QSA --kv nvfp4 qsa_host=1 exact matches full residency greedy and sampled");
+  check(fresh_generate(host_spill, greedy) == want && fresh_generate(host_spill, sampled) == want_sampled,
+        "QSA --kv nvfp4 qsa_slots=2 (spill) matches full residency greedy and sampled");
+  check(fresh_generate(host_mtp, greedy) == want && fresh_generate(host_mtp, sampled) == want_sampled,
+        "QSA --kv nvfp4 hosted MTP matches plain full residency (Gate 4)");
+  check(fresh_generate(host_chunk, long_greedy) == fresh_generate(host_auto, long_greedy) &&
+            fresh_generate(host_chunk, long_sampled) == fresh_generate(host_auto, long_sampled),
+        "QSA --kv nvfp4 chunk=64 vs chunk=32 match greedy and sampled");
+  check_rounds(host_auto, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+
+  flyx_gen_params g{};
+  auto read = [](Engine& e, Session& s) {
+    flyx_round_result r{};
+    require(e.api()->read(s.seq(), &r) == 0, e.api()->last_error());
+    return r;
+  };
+  auto start = [&](Engine& e, Session& s, const std::vector<int32_t>& p, int chunk = 32) {
+    std::string err;
+    require(s.init(&err), err);
+    int anchor = -1;
+    for (int at = 0; at < int(p.size()); at += chunk) {
+      const int n = std::min(chunk, int(p.size()) - at);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), p.data() + at, n, &g) == 0, e.api()->last_error());
+      anchor = read(e, s).tokens[0];
+    }
+    return anchor;
+  };
+  auto decode = [&](Engine& e, Session& s, int n) {
+    std::vector<int32_t> out;
+    std::string error;
+    require(publish_session_decode_home(s, &error), error);
+    auto plan = e.round_plan(0);
+    for (int i = 0; i < n; ++i) {
+      require(e.api()->launch(plan, s.seq(), &g) == 0, e.api()->last_error());
+      out.push_back(read(e, s).tokens[0]);
+    }
+    return out;
+  };
+  auto snapshot = [&](Engine& e, Session& s, int begin = 0) {
+    const int pos = e.api()->checkpoint(s.seq(), 1);
+    require(pos > 0, "nvfp4 checkpoint");
+    uint64_t bytes = 0;
+    require(e.api()->snapshot_bytes(s.seq(), 1, begin, &bytes) == 0, e.api()->last_error());
+    std::vector<uint8_t> out(static_cast<size_t>(bytes));
+    void* data = out.data();
+    const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
+    require(e.api()->snapshot_save(s.seq(), 1, begin, &pieces, bytes) == pos, e.api()->last_error());
+    return out;
+  };
+  auto load_snap = [&](Engine& e, Session& s, std::vector<uint8_t>& snap, int anchor, bool init_first = true) {
+    if (init_first) {
+      std::string err;
+      require(s.init(&err), err);
+    }
+    void* data = snap.data();
+    const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, snap.size())};
+    require(e.api()->snapshot_load(s.seq(), &pieces, snap.size(), anchor) > 0, e.api()->last_error());
+  };
+
+  // Cross-placement 300-round decode, byte-for-byte full + delta snapshots, cross-placement load, restore, and rewind.
+  {
+    Session sf(&full), sh(&host_auto);
+    const int anc = start(full, sf, prompt);
+    check(start(host_auto, sh, prompt) == anc, "QSA --kv nvfp4 prompt anchor matches across placements");
+    require(host_auto.api()->checkpoint(sh.seq(), 0) == int(prompt.size()), "nvfp4 checkpoint 0");
+    const auto tf1 = decode(full, sf, 150), th1 = decode(host_auto, sh, 150);
+    check(th1 == tf1, "QSA --kv nvfp4 150 hosted rounds match full residency");
+    auto sn_f1 = snapshot(full, sf, 0), sn_h1 = snapshot(host_auto, sh, 0);
+    check(sn_f1 == sn_h1, "QSA --kv nvfp4 cross-placement full snapshot byte-for-byte identical");
+    const int mid_pos = int(prompt.size()) + 150;
+    const auto tf2 = decode(full, sf, 150), th2 = decode(host_auto, sh, 150);
+    check(th2 == tf2, "QSA --kv nvfp4 300 hosted rounds match full residency");
+    auto sn_f_delta = snapshot(full, sf, mid_pos), sn_h_delta = snapshot(host_auto, sh, mid_pos);
+    check(sn_f_delta == sn_h_delta, "QSA --kv nvfp4 cross-placement delta snapshot byte-for-byte identical");
+    const auto more = decode(full, sf, 40);
+    {
+      Session c(&host_auto);
+      load_snap(host_auto, c, sn_f1, tf1.back(), true);
+      load_snap(host_auto, c, sn_f_delta, tf2.back(), false);
+      check(decode(host_auto, c, 40) == more, "QSA --kv nvfp4 full+delta residency snapshot loads into hosted");
+    }
+    {
+      Session c(&full);
+      load_snap(full, c, sn_h1, th1.back(), true);
+      load_snap(full, c, sn_h_delta, th2.back(), false);
+      check(decode(full, c, 40) == more, "QSA --kv nvfp4 full+delta hosted snapshot loads into full residency");
+    }
+    require(host_auto.api()->restore(sh.seq(), 0, anc) == int(prompt.size()), host_auto.api()->last_error());
+    const auto rep = decode(host_auto, sh, 20);
+    check(rep == std::vector<int32_t>(tf1.begin(), tf1.begin() + 20),
+          "QSA --kv nvfp4 checkpoint restore after 300 rounds reproduces tokens");
+    require(host_auto.api()->rewind(sh.seq(), int(prompt.size()) + 18, rep[17]) == 1,
+            "QSA --kv nvfp4 rewind inside rollback window");
+    const auto rw = decode(host_auto, sh, 2);
+    check(rw == std::vector<int32_t>(rep.begin() + 18, rep.end()),
+          "QSA --kv nvfp4 rewind reproduces exact tokens");
+  }
+
+  // Wide=1 given-draft round (FLYX_MAX_WIDE_ROWS) followed by next-turn prefill under --kv nvfp4.
+  {
+    Engine wf, wh;
+    load_or_throw(wf, moe, opts("qsa_host=0,wide=1"), "qwen4_moe nvfp4 full wide=1");
+    load_or_throw(wh, moe, opts("qsa_host=1,qsa_window=4,wide=1"), "qwen4_moe nvfp4 host wide=1");
+    const auto& widths = wf.lookup_widths();
+    const size_t widest = size_t(std::max_element(widths.begin(), widths.end()) - widths.begin());
+    const int width = widths[widest];
+    auto turn = [&](Engine& e, Session& s) {
+      start(e, s, prompt);
+      auto given = g;
+      given.drafts = want.data();
+      given.n_drafts = width;
+      given.drafts_at = int(prompt.size()) + 1;
+      { std::string why; require(publish_session_decode_home(s, &why), why); }
+      require(e.api()->launch(e.lookup_plan(widest), s.seq(), &given) == 0, e.api()->last_error());
+      const auto r = read(e, s);
+      require(r.n_accepted == width && r.n_tokens == width + 1, "nvfp4 wide given drafts accepted");
+      std::vector<int32_t> next{r.tokens[width]};
+      for (int i = 0; next.size() < 32; ++i) next.push_back((i * 53 + 7) % 250);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), next.data(), int(next.size()), &g) == 0,
+              e.api()->last_error());
+      read(e, s);
+      return decode(e, s, 40);
+    };
+    Session sf(&wf), sh(&wh);
+    check(turn(wh, sh) == turn(wf, sf) && snapshot(wf, sf) == snapshot(wh, sh),
+          "QSA --kv nvfp4 wide=1 round + next-turn prefill matches full residency bit for bit");
+  }
+
+  // QSA prefill staging (qsa_stage=1) under --kv nvfp4: multi-turn post-round partial-group prefill + workspace release.
+  {
+    Engine ref_e, stg_e;
+    load_or_throw(ref_e, moe, opts("qsa_host=1,qsa_window=4,qsa_stage=0"), "qwen4_moe nvfp4 unstaged");
+    load_or_throw(stg_e, moe, opts("qsa_host=1,qsa_window=4,qsa_stage=1"), "qwen4_moe nvfp4 staged");
+    auto ws_of = [](Engine& e) {
+      flyx_memory_info mi{};
+      require(e.api()->memory(e.bmodel(), &mi) == 0, e.api()->last_error());
+      return mi.workspace;
+    };
+    const uint64_t ws_ref = ws_of(ref_e);
+    check(fresh_generate(stg_e, long_greedy) == fresh_generate(ref_e, long_greedy) &&
+              fresh_generate(stg_e, long_sampled) == fresh_generate(ref_e, long_sampled),
+          "QSA --kv nvfp4 qsa_stage=1 matches unstaged greedy and sampled");
+    auto multi_turn = [&](Engine& e, uint64_t* ws_p1, uint64_t* ws_d1, uint64_t* ws_p2, uint64_t* ws_d2,
+                          std::vector<float>* lg, std::vector<uint8_t>* sn) {
+      const size_t V = static_cast<size_t>(e.model().desc().vocab);
+      auto add_lg = [&](Session& s) {
+        const size_t at = lg->size();
+        lg->resize(at + V);
+        require(e.api()->logits(s.seq(), 0, lg->data() + at) == 0, e.api()->last_error());
+      };
+      Session s(&e);
+      std::string err;
+      require(s.init(&err), err);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), long_prompt.data(), 16, &g) == 0, e.api()->last_error());
+      read(e, s);
+      auto d0 = decode(e, s, 3);  // pos = 19 (19 % 4 != 0, qsa_round_dirty)
+      std::vector<int32_t> t1{d0.back()};
+      for (int i = 0; t1.size() < 32; ++i) t1.push_back((i * 29 + 7) % 250);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), t1.data(), int(t1.size()), &g) == 0, e.api()->last_error());
+      read(e, s);
+      add_lg(s);
+      if (ws_p1) *ws_p1 = ws_of(e);
+      auto d1 = decode(e, s, 3);  // pos = 54 (54 % 4 != 0)
+      if (ws_d1) *ws_d1 = ws_of(e);
+      std::vector<int32_t> t2{d1.back()};
+      for (int i = 0; t2.size() < 32; ++i) t2.push_back((i * 41 + 19) % 250);
+      require(e.api()->prefill(e.prefill_plan(), s.seq(), t2.data(), int(t2.size()), &g) == 0, e.api()->last_error());
+      read(e, s);
+      add_lg(s);
+      if (ws_p2) *ws_p2 = ws_of(e);
+      auto d2 = decode(e, s, 30);
+      if (ws_d2) *ws_d2 = ws_of(e);
+      *sn = snapshot(e, s);
+      d0.insert(d0.end(), d1.begin(), d1.end());
+      d0.insert(d0.end(), d2.begin(), d2.end());
+      return d0;
+    };
+    uint64_t ws_p1 = 0, ws_d1 = 0, ws_p2 = 0, ws_d2 = 0;
+    std::vector<float> lg_ref, lg_stg;
+    std::vector<uint8_t> sn_ref, sn_stg;
+    const auto t_ref = multi_turn(ref_e, nullptr, nullptr, nullptr, nullptr, &lg_ref, &sn_ref);
+    const auto t_stg = multi_turn(stg_e, &ws_p1, &ws_d1, &ws_p2, &ws_d2, &lg_stg, &sn_stg);
+    check(t_stg == t_ref && same_bits(lg_stg, lg_ref) && sn_stg == sn_ref,
+          "QSA --kv nvfp4 qsa_stage=1 multi-turn partial-group prefill matches unstaged bit for bit");
+    check(ws_p1 > ws_ref && ws_d1 == ws_ref && ws_p2 == ws_p1 && ws_d2 == ws_ref,
+          "QSA --kv nvfp4 qsa_stage=1 workspace held on prefill, released on decode, re-acquired on Turn 2");
+  }
 }
 
 }  // namespace
@@ -4106,19 +4523,8 @@ int main(int argc, char** argv) {
     if (backend == "cuda") fixture(dir + "/qwen4exp_mmq", true, backend, fused, "", {}, "", -1, true, ",moe_mmq=0");
     test_qwen4(dir, backend, fused);
     test_qwen4_passes(dir, backend, fused);
+    test_qsa_nvfp4(dir, backend, fused);
     if (backend == "cuda") {
-      {
-        EngineOptions eo;
-        eo.backend = "cuda";
-        eo.max_ctx = 512;
-        eo.speculative = false;
-        eo.kv = FLYX_KV_NVFP4;
-        Engine e4;
-        std::string err4;
-        check(!e4.load(dir + "/qwen4exp_parent.gguf", eo, &err4) &&
-                  err4.find("NVFP4 K/V on a sparse (QSA) attention layer is not supported yet") != std::string::npos,
-              "QSA refuses --kv nvfp4 in Phase 1 with an explicit message: " + err4);
-      }
       test_qsa_layout_and_lag(dir, fused);
       test_qsa_host(dir, fused);
       test_ple_long_passes(dir, fused);
