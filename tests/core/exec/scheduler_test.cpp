@@ -1242,10 +1242,10 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
   refuse_from = refuse_count = 0;
 }
 
-// The backend as the modes batch-limits and newcomer see it: what it is asked for the sequences of the requests they
-// watch (each known by its prompt's token), and when it says that a sequence's oldest round has run (ready(): the
-// reference backend has run each by the time the call that gave it returns, so "not yet" is a mode's rule).  The
-// rules count calls, not time: a loaded machine changes how long a mode takes, not what it sees.
+// The backend as the modes batch-limits, newcomer and newcomer-hold see it: what it is asked for the sequences of the
+// requests they watch (each known by its prompt's token), and when it says that a sequence's pass or oldest round has
+// run (ready(): the reference backend has run each by the time the call that gave it returns, so "not yet" is a
+// mode's rule).  The rules count calls, not time: a loaded machine changes how long a mode takes, not what it sees.
 namespace watch {
 // ready() calls a sequence's only round in flight is "not yet" run for: the scheduler's next passes come first, and
 // launch the next round behind it where it has one, so rounds run two a sequence deep as on a device that takes a
@@ -1260,7 +1260,13 @@ constexpr int kPatience = 20000;
 
 struct Seq {
   int32_t who = -1;  // the request: its prompt's token
-  bool first_read = false;  // the reply's first token, which its prompt's last pass chose, read
+  // Its prompt: the passes that chose no token, and those of them said to have run only once a round had gone out
+  // behind one in flight of its sequence (pass_waits: the last one waits for that, spare_at_pass the rounds gone out
+  // so when it went out); the pass that chooses the reply's first token gone out, and that token read.
+  int passes = 0, spared = 0;
+  bool pass_waits = false;
+  long spare_at_pass = 0;
+  bool last_pass = false, first_read = false;
   // Its rounds:
   int launched = 0;      // gone out
   int in_flight = 0;     // and not read
@@ -1271,7 +1277,10 @@ struct Seq {
   int first_beside = 0;  // the other watched sequences with a round in flight as the first went out
   bool in_pass = false;  // one went out since the backend was last asked for anything else (a pass of launch_rounds)
   int apart = 0;         // such passes in which some other watched sequence whose reply had begun had none go out
-  int at_first = 0;      // the most rounds any other watched sequence had in flight as its first token was read
+  // The other watched sequences' rounds while its last pass was out and its first token unread: those gone out, and
+  // of them those behind one in flight of their sequence; the most any of them had in flight as that token was read;
+  // and those read from then until its first round went out.
+  int window_out = 0, window_behind = 0, at_first = 0, read_before = 0;
   int asked = 0;  // ready() calls since its last pass or round went out, or its last result was read
 };
 
@@ -1284,6 +1293,7 @@ bool (*not_yet)(Seq&) = nullptr;    // the mode's rule for ready(), asked with m
 int sent = 0;                       // requests the test has sent since begin()
 int idle = 0;                       // "not yet" answers in a row (kIdle)
 int batches = 0;                    // launch_batch calls that held a watched sequence
+long spare = 0;                     // rounds gone out behind one in flight of their sequence
 
 Seq* known(const flyx_seq* s) {
   const auto it = seqs.find(s);
@@ -1310,8 +1320,8 @@ void pass_over() {
   for (auto& [s, q] : seqs) q.in_pass = false;
 }
 
-// A prompt's pass goes out.
-void pass_out(const flyx_seq* s, const int32_t* t, int32_t n) {
+// A prompt's pass goes out (chooses: it chooses the reply's first token).
+void pass_out(const flyx_seq* s, const int32_t* t, int32_t n, bool chooses) {
   std::unique_lock<std::mutex> lock(mu);
   pass_over();
   if (n <= 0 || std::find(tokens.begin(), tokens.end(), t[0]) == tokens.end()) return;
@@ -1324,13 +1334,20 @@ void pass_out(const flyx_seq* s, const int32_t* t, int32_t n) {
   }
   idle = 0;
   q.asked = 0;
+  if (chooses) {
+    q.last_pass = true;
+    return;
+  }
+  ++q.passes;
+  q.pass_waits = true;
+  q.spare_at_pass = spare;
 }
 int prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
-  pass_out(s, t, n);
+  pass_out(s, t, n, g != nullptr);
   return cpu->prefill(p, s, t, n, g);
 }
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
-  pass_out(s, in->tokens, in->n);
+  pass_out(s, in->tokens, in->n, g != nullptr);
   return cpu->prefill_ex(p, s, in, g);
 }
 
@@ -1359,6 +1376,7 @@ int read(flyx_seq* s, flyx_round_result* out) {
       q->asked = 0;
       if (q->in_flight > 0) {
         --q->in_flight;
+        for (auto& [t, o] : seqs) o.read_before += &o != q && o.first_read && o.launched == 0;
       } else {  // the reply's first token, which its prompt's last pass chose
         q->first_read = true;
         for (const auto& [t, o] : seqs)
@@ -1377,7 +1395,15 @@ void went_out(flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n, bo
     Seq* q = known(s[i]);
     if (!q) continue;
     watched = true;
-    if (q->in_flight > 0) q->deep += batch && n > 1;
+    for (auto& [t, o] : seqs)
+      if (&o != q && o.last_pass && !o.first_read) {
+        ++o.window_out;
+        o.window_behind += q->in_flight > 0;
+      }
+    if (q->in_flight > 0) {
+      ++spare;
+      q->deep += batch && n > 1;
+    }
     if (q->launched == 0) q->first_n = batch ? n : 0;
     q->own += !batch;
     q->masked += g[i] && g[i]->mask;
@@ -1424,6 +1450,7 @@ void begin(std::vector<int32_t> prompts, std::map<int32_t, int> first_beside = {
   beside = std::move(first_beside);
   not_yet = rule;
   sent = idle = batches = 0;
+  spare = 0;
 }
 // Until the scheduler goes round with nothing to do (kIdle); false: it did not within 10 s.
 bool wait_idle() {
@@ -1441,12 +1468,12 @@ int batch_calls() {
 }
 }  // namespace watch
 
-// A request whose prompt is 64 of one token (the watch knows it by that token), greedy to its limit.
-Request token_prompt(int32_t token, int limit) {
+// A request whose prompt is `length` of one token (the watch knows it by that token), greedy to its limit.
+Request token_prompt(int32_t token, int limit, int length = 64) {
   Request r;
   r.label = std::to_string(token);
   r.chat = false;
-  r.tokens.assign(64, token);
+  r.tokens.assign(size_t(length), token);
   r.gen.max_new_tokens = limit;
   r.gen.ignore_eos = true;
   return r;
@@ -1731,6 +1758,106 @@ void check_newcomer(const char* model, EngineOptions eo, SchedulerOptions so) {
   }
 }
 
+// A request whose prompt's last pass is out, its first token not yet read, while two others are in their rounds: the
+// backend says that pass has not run for kWindow + kStill looks.  Meanwhile no round of theirs goes out behind one of
+// theirs in flight, yet theirs go on, a batch at a time (through the last kStill looks the backend says none of
+// theirs has run, so what they have in flight as the first token is read is what the scheduler put out); when that
+// token is read each of theirs has one round in flight at most, and its first round goes out in the next pass, with
+// a round of each of theirs, none of theirs read first.  Only there: through its passes before the last, and through
+// each pass of a prewarm beside it (a prompt only prefilled: its last pass chooses no token), theirs keep going out
+// with a round to spare (the backend says each of those passes has not run until a round of theirs has gone out
+// behind one in flight since, kSpareLooks looks at most).  The prewarm's prompt is half the request's: it has ended
+// by the request's last pass.  Plain decoding; each reply its own alone.
+constexpr int32_t kHoldLeads[2] = {56, 57}, kHoldNewcomer = 58, kHoldPrewarm = 59;
+constexpr int kWindow = 12, kStill = 4, kSpareLooks = 200;
+bool hold_not_yet(watch::Seq& q) {
+  const bool late = q.who == kHoldNewcomer || q.who == kHoldPrewarm;
+  if (q.in_flight == 0) {  // a prompt's pass
+    if (!late) return false;
+    if (q.last_pass && !q.first_read) return q.asked <= kWindow + kStill;
+    if (!q.pass_waits) return false;
+    if (watch::spare > q.spare_at_pass) ++q.spared;
+    else if (q.asked <= kSpareLooks) return true;
+    q.pass_waits = false;
+    return false;
+  }
+  if (!late) {  // a round of the two others: unread until the request's prompt begins, and at the end of its window
+    const watch::Seq* n = watch::of(kHoldNewcomer);
+    if (!n || (n->last_pass && !n->first_read && n->asked > kWindow)) return true;
+  }
+  return watch::waits_for_next(q);
+}
+
+void check_newcomer_hold(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  const flyx_backend_api watched = watch::table();
+  flyx_test_delegate(&watched);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  eo.lookup = false;
+  eo.lookup_given = true;
+  eo.adaptive = false;
+  so.max_sessions = 4;
+  const int kLead = 64, kNewcomer = 8;  // theirs go on past its last round: it ends some thirty rounds into theirs
+  const int32_t prompt[3] = {kHoldLeads[0], kHoldLeads[1], kHoldNewcomer};
+  const int limit[3] = {kLead, kLead, kNewcomer};
+  std::string alone[3];
+  {  // each alone first, on a scheduler of its own
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, err);
+    for (int i = 0; i < 3; ++i) {
+      auto r = send(sched, token_prompt(prompt[i], limit[i]));
+      r->wait();
+      alone[i] = r->text;
+    }
+  }
+  Scheduler sched(model, eo, so);
+  if (!sched.ok(&err)) return check(false, err);
+  watch::begin({prompt[0], prompt[1], prompt[2], kHoldPrewarm}, {{prompt[0], 2}, {kHoldPrewarm, 4}}, hold_not_yet);
+  std::unique_ptr<Reply> r[3];
+  r[0] = send_watched(sched, token_prompt(prompt[0], limit[0]));
+  r[1] = send_watched(sched, token_prompt(prompt[1], limit[1]));
+  const bool unread = watch::wait_idle();
+  Request warm = token_prompt(kHoldPrewarm, 1, 32);
+  warm.gen.prefill_only = true;
+  auto prewarm = send_watched(sched, warm);
+  r[2] = send_watched(sched, token_prompt(prompt[2], limit[2]));
+  prewarm->wait();
+  r[2]->wait();
+  r[0]->wait();
+  r[1]->wait();
+  const watch::Seq n = watch::seen(kHoldNewcomer), p = watch::seen(kHoldPrewarm);
+  watch::Seq q[3];
+  for (int i = 0; i < 3; ++i) q[i] = watch::seen(prompt[i]);
+  watch::begin({});
+  check(unread && n.first_read && n.passes > 0 && p.passes > 0 && !p.last_pass,
+        "a prewarm and a request start while two others are in their rounds, the first one's in flight and unread (" +
+            std::to_string(p.passes) + " and " + std::to_string(n.passes) + " passes that choose no token)");
+  check(p.spared == p.passes && n.spared == n.passes,
+        "through the prewarm's passes and the request's before its last, theirs keep going out with a round to "
+        "spare (" + std::to_string(p.spared) + " of " + std::to_string(p.passes) + " and " +
+            std::to_string(n.spared) + " of " + std::to_string(n.passes) +
+            " passes saw a round of theirs go out behind one in flight)");
+  check(n.window_out > 0 && n.window_behind == 0,
+        "while its last pass is out, its first token unread, theirs go out a batch at a time (" +
+            std::to_string(n.window_out) + " rounds of theirs, " + std::to_string(n.window_behind) +
+            " behind one of theirs in flight)");
+  check(n.at_first <= 1 && n.read_before == 0 && n.own == 0 && n.apart == 0,
+        "when its first token is read each of theirs has one round in flight at most (" +
+            std::to_string(n.at_first) + "), and its first round goes out with theirs before any of theirs is read (" +
+            std::to_string(n.read_before) + " read first; " + std::to_string(n.own) + " rounds its own launches, " +
+            std::to_string(n.apart) + " passes without one of theirs)");
+  bool same = prewarm->done && prewarm->text.empty();
+  for (int i = 0; i < 3; ++i)
+    same = same && r[i]->done && r[i]->new_tokens == limit[i] && q[i].launched == limit[i] - 1 &&
+           r[i]->text == alone[i];
+  check(same, "each launches its limit less one round and gives what it gives alone, the prewarm no text " +
+                  r[0]->error + r[1]->error + r[2]->error + prewarm->error);
+}
+
 // Observe every publication and launch in scheduler order.
 struct FusedLaunchLog {
   std::vector<size_t> published;          // the items whose home was published, in call order
@@ -1840,6 +1967,10 @@ int main(int argc, char** argv) {
   if (mode == "newcomer") {
     check_newcomer(argv[1], eo, so);
     return flyx::test::finish("scheduler newcomer");
+  }
+  if (mode == "newcomer-hold") {
+    check_newcomer_hold(argv[1], eo, so);
+    return flyx::test::finish("scheduler newcomer hold");
   }
   if (mode == "raw-clients") so.max_sessions = 1;
   if (mode == "interrupted-prewarm" || mode == "reassigned-prewarm" || mode == "repeated-prewarm") {

@@ -1043,10 +1043,18 @@ void Scheduler::advance_all() {
 // Every running generation's next round, jointly scheduled across sessions into batches of at most FLYX_MAX_ROWS
 // rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its round
 // phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
-// than each keeping its own two in flight at its own times.
+// than each keeping its own two in flight at its own times.  While a request's prompt has its last pass out, its
+// first token not yet read, they go out a batch at a time, none behind a round in flight: that token read, the
+// request's first round goes out in the next batch, behind one batch on the device at most, not two.
 bool Scheduler::launch_rounds() {
-  for (auto& r : running_)
-    if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
+  bool first_token_due = false, in_flight = false;
+  for (auto& r : running_) {
+    if (r->gen->done()) continue;
+    if (r->gen->in_rounds() && !r->gen->round_ready()) return false;
+    first_token_due = first_token_due || r->gen->first_token_due();
+    in_flight = in_flight || r->gen->in_flight() > 0;
+  }
+  if (first_token_due && in_flight) return false;
   batch_ready_.clear();
   size_t idx = 0;
   for (auto& r : running_) {
@@ -1071,9 +1079,7 @@ bool Scheduler::launch_rounds() {
   const auto batches = plan_batches(batch_cost_, batch_cands_);
   // alone: these go out with none in flight behind them (every session's rounds read), so the device has had no round
   // of these sessions to run since the last ones ended.  A wait longer than a round of one row is no turn.
-  bool alone = true;
-  for (auto& r : running_)
-    if (!r->gen->done() && r->gen->in_flight() > 0) alone = false;
+  const bool alone = !in_flight;
   turn_.launched(os::now_ms(), alone, batch_cost_.target_ms(1));
   const auto* api = engine_->api();
   bool shared = false;
