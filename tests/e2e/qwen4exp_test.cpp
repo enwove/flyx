@@ -4068,6 +4068,18 @@ int main(int argc, char** argv) {
     test_qwen4(dir, backend, fused);
     test_qwen4_passes(dir, backend, fused);
     if (backend == "cuda") {
+      {
+        EngineOptions eo;
+        eo.backend = "cuda";
+        eo.max_ctx = 512;
+        eo.speculative = false;
+        eo.kv = FLYX_KV_NVFP4;
+        Engine e4;
+        std::string err4;
+        check(!e4.load(dir + "/qwen4exp_coder.gguf", eo, &err4) &&
+                  err4.find("NVFP4 K/V on a sparse (QSA) attention layer is not supported yet") != std::string::npos,
+              "QSA refuses --kv nvfp4 in Phase 1 with an explicit message: " + err4);
+      }
       test_qsa_layout_and_lag(dir, fused);
       test_qsa_host(dir, fused);
       test_ple_long_passes(dir, fused);

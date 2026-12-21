@@ -105,7 +105,9 @@ def main():
     ap.add_argument("--lib", default=os.path.join(ROOT, "build", "bin", "libflyx.so"))
     ap.add_argument("--tokens", type=int, default=128)
     ap.add_argument("--quick", action="store_true", help="tokenizer and template checks only (no GPU)")
-    ap.add_argument("--kv-fp8", action="store_true", help="run the engine with an FP8 K/V cache")
+    ap.add_argument("--kv", choices=("fp8", "nvfp4", "16"), default=None,
+                    help="K/V cache format (default: 16, or fp8 when --kv-fp8 is set)")
+    ap.add_argument("--kv-fp8", action="store_true", help="alias for --kv fp8")
     ap.add_argument("--activations", choices=("exact", "nvfp4/bf16", "nvfp4"),
                     help="exact: bf16 inputs for every matrix; nvfp4/bf16 (or nvfp4): NVFP4 weights take NVFP4 inputs "
                          "in prefill passes whatever the file says (default: as the file has it; NVFP4 weights take "
@@ -189,9 +191,11 @@ def main():
     results, penalized = {}, {}
     activations = a.activations
 
+    kv_mode = a.kv if a.kv is not None else ("fp8" if a.kv_fp8 else "16")
+
     def open_engine(spec):
         return flyx.Engine(a.model, lib=a.lib, speculative=bool(spec), max_ctx=4096, drafter=spec or None,
-                           kv="fp8" if a.kv_fp8 else "16", activations=activations,
+                           kv=kv_mode, activations=activations,
                            drafter_file=(a.drafter_file or None) if spec else None)
 
     for spec in (False, *a.drafters):

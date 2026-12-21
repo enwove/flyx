@@ -29,7 +29,7 @@ All commands that load a model share the parser in `apps/common/engine_flags.cpp
 |---|---|---|---|
 | `--ctx` | `N` (`1..16777216`) \| `max` | `max` | An explicit length must fit without shrinking. With `max` or no flag, choose the largest context one active session can reach beside the selected model and fixed session buffers, up to the training length if known and the supported limit of 16777216 tokens. |
 | `--prefill-chunk` | `N` (positive, within the backend limit) | automatic | Requested pass width, adjusted for backend alignment. Automatic planning starts with a session base of up to 256 rows and can select a different split for the actual prompt. See [per-request plans](design/weight-offload.md#per-request-plans). |
-| `--kv` | `fp8` \| `16` | `fp8` on every architecture whose kernels support FP8 K/V (`16` on Gemma 4) | Target KV cache dtype: `fp8` (`e4m3` + per-position/head float32 scale, half memory/bandwidth) or `16` (FP16). Sliding-window layers stay binary16; global layers default to `fp8` regardless of free VRAM across Qwen3.5/3.8, Qwen3, Qwen4Exp, Inkling-2, Llama, gpt-oss, and Muse Glimmer 1.5. Gemma 4 defaults to `16` and refuses `fp8` (no FP8 kernels at its global layers' head dim of 512 yet). See the [Qwen4Exp QSA capacity example](models.md#measured-flash-next-qsa-capacity). |
+| `--kv` | `fp8` \| `nvfp4` \| `16` | `fp8` on every architecture whose kernels support FP8 K/V (`16` on Gemma 4) | Target KV cache dtype: `fp8` (`e4m3` + per-position/head float32 scale, half memory/bandwidth), `nvfp4` (opt-in 4-bit K/V: E2M1 codes, E4M3 scale per 16 values, float32 row factor per head, ~0.58× FP8's bytes; CUDA standard attention only; refused on QSA, Inkling-2 relative attention, Gemma 4 head dim 512, `attention=head`, and explicit `--kv-method strata`), or `16` (FP16). Sliding-window layers and block drafters stay binary16; global layers default to `fp8` regardless of free VRAM across Qwen3.5/3.8, Qwen3, Qwen4Exp, Inkling-2, Llama, gpt-oss, and Muse Glimmer 1.5. Gemma 4 defaults to `16` and refuses `fp8` and `nvfp4` (no scaled kernels at its global layers' head dim of 512 yet). See the [Qwen4Exp QSA capacity example](models.md#measured-flash-next-qsa-capacity). |
 | `--kv-ram` | `GB` \| `auto` | `auto` | Pinned host RAM budget for KV positions beyond GPU capacity. `auto` takes pinnable host RAM (excluding Linux `max(CmaTotal, CmaFree)` and capped to per-level cgroup v2 non-file headroom—excluding reclaimable file cache and `slab_reclaimable` from usage—plus cgroup-scoped `kernel_reclaimable` warm `cuMemCreate(HOST)` driver-pool pages when pinned memory is charged to `memory.stat` `kernel`) minus `--ram-reserve` (measured per-machine `host_keep`, scaled for observed pinning overhead). Non-`cuMemCreate(HOST)` allocations (host checkpoints, `pageable_kv`, `cpu_ref`, and `--host-cache` snapshots) are bounded separately by pageable cgroup headroom without driver-pool credit. `0` disables host KV offload. |
 | `--kv-gpu` | `N` (≥ 0) | auto (max that fits) | Cap on KV positions kept on GPU; overflow goes to host RAM. |
 | `--vram-reserve` | `GB` \| `auto` | `auto` | GPU VRAM kept free outside FLYX's ledger. `auto` keeps `max(384 MiB, total/40)`, at most `1 GiB` on Linux (an 80-192 GB card keeps what a 40 GB one does; WDDM, native Windows and WSL2, keeps the whole share, `832 MiB` min on WSL2). Set `0` on a dedicated/headless Linux GPU to let FLYX use all available VRAM; backends report their own minimum floor (`256 MiB` on native Windows CUDA for WDDM, `0` on Linux/WSL2). |
@@ -673,7 +673,7 @@ export OPENAI_API_KEY=local-key
 
 ### Python (`python/flyx/__init__.py`)
 
-Zero external dependencies (`ctypes` over `libflyx.so` / `flyx.dll`, `FLYX_API_VERSION = 3`). Automatically locates the native library inside wheels or unpacked release archives; override via `lib=` or `FLYX_LIB`.
+Zero external dependencies (`ctypes` over `libflyx.so` / `flyx.dll`, `FLYX_API_VERSION = 6`). Automatically locates the native library inside wheels or unpacked release archives; override via `lib=` or `FLYX_LIB`.
 
 ```python
 import flyx
@@ -711,7 +711,7 @@ Concurrency & lifecycle:
 
 ### C API (`include/flyx/flyx.h`)
 
-Check `flyx_api_version() == FLYX_API_VERSION` (`4u`) before using struct layouts. Core entrypoints:
+Check `flyx_api_version() == FLYX_API_VERSION` (`6u`) before using struct layouts. Core entrypoints:
 - Engine lifecycle: `flyx_load(path, &opts, &err)`, `flyx_unload(engine)`, `flyx_backend_name(engine)`, `flyx_tokenize(engine, text, out, cap)`.
 - Session lifecycle: `flyx_session_new(engine)`, `flyx_generate(session, &req, on_event, user, &usage, &err)`, `flyx_cancel(session)` (thread-safe), `flyx_session_free(session)`.
 - Events (`flyx_event_kind`): `FLYX_EVENT_TEXT` (1), `FLYX_EVENT_DONE` (2), `FLYX_EVENT_REASONING` (3), `FLYX_EVENT_TOOL_CALL` (4). Return non-zero from `on_event` to cancel.
