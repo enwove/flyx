@@ -755,6 +755,7 @@ size_t UnifiedPlanner::WideCacheKeyHash::operator()(const WideCacheKey& k) const
 
 void UnifiedPlanner::clear_cache() {
   decode_layout_cache_.clear();
+  settled_.clear();
   last_decode_.reset();
   anchors_ = {};
   wide_cache_.clear();
@@ -898,10 +899,11 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
 std::shared_ptr<const UnifiedPlan> UnifiedPlanner::active_decode(const PlanRequest& req, uint64_t previous_hash) {
   if (!req.work.is_decode_round || req.state.active_phase != 1 || !req.amortization.valid()) return {};
   auto it = decode_layout_cache_.find(decode_key(req, req.work.post_ctx(), previous_hash));
-  if (it == decode_layout_cache_.end() || it->second->layout_hash != req.state.active_layout_hash ||
-      it->second->kv_indexed != req.state.active_kv_indexed) return {};
+  if (it == decode_layout_cache_.end() || it->second.plan->layout_hash != req.state.active_layout_hash ||
+      it->second.plan->kv_indexed != req.state.active_kv_indexed) return {};
   ++decode_layout_cache_hits_;
-  last_decode_ = it->second;
+  it->second.last_use = ++decode_layout_clock_;
+  last_decode_ = it->second.plan;
   return last_decode_;
 }
 
@@ -930,13 +932,42 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   PrefillBudgets home_b = home_given;
   const auto ckey = decode_key(req, post_ctx, req.state.prev_decode_resident_keys.hash());
 
+  const interfaces::KvIndexerSpec top_idx_spec = req.work.kv_indexer.value_or(interfaces::KvIndexerSpec{});
+  // An OFF session (paged_kv_off(): only a successful FLYX_PAGED_KV_OFF quote freezes it) never takes the paged
+  // slots, so its builder states no visit kv_draft object for the paged indexed candidate to read and refuses an
+  // indexed request outright. That candidate is therefore not tried here at all under OFF -- forced, auto with an
+  // indexed layout still active, or shadow-priced alike -- and OFF itself is never inferred from homes or a zero
+  // paged size. Forcing strata is not refused by this: force_kv_indexed steers only this planner's choice among
+  // the paged objects, while the backend layout's FLYX_KV_STRATA stays the caller's; under OFF the backend runs
+  // it as the session's private eager strata copy, already priced by the quote (seq_size), never by a manifest
+  // object here. Unknown/owner geometries (paged_kv_off() false) keep exactly the behaviour below.
+  const bool paged_kv_off = [&] {
+    const auto& g = request_kv_geometry(req);
+    return g && g->paged_kv_off();
+  }();
+  const bool force_exact = req.work.force_kv_indexed.has_value() && !*req.work.force_kv_indexed;
+  const bool force_indexed =
+      !paged_kv_off && req.work.kv_draft && req.work.force_kv_indexed.has_value() && *req.work.force_kv_indexed;
+  // Below the indexer's min_read_ctx (auto's switch) the copy is not read, so its candidate is not tried.
+  const bool can_indexed = !paged_kv_off && req.work.kv_draft && !force_exact &&
+                           active_ctx >= int64_t(top_idx_spec.min_read_ctx);
+
   if (use_cache) {
     if (auto it = decode_layout_cache_.find(ckey); it != decode_layout_cache_.end()) {
       ++decode_layout_cache_hits_;
-      last_decode_ = it->second;
-      return *it->second;
+      it->second.last_use = ++decode_layout_clock_;
+      last_decode_ = it->second.plan;
+      return *last_decode_;
     }
     ++decode_layout_cache_misses_;
+    if (!settled_.empty() && !force_indexed && !can_indexed) {
+      if (auto plan = settled_layout(req, ckey, decode_request(req, dec_rows, alloc_ctx, bucket_end, false))) {
+        ++decode_layout_reuses_;
+        last_decode_ = plan;
+        store_decode_layout(ckey, plan);
+        return *plan;
+      }
+    }
   }
 
   WalkOptions wopt;
@@ -2727,27 +2758,11 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     return dense.plan.exec_ms < legacy.plan.exec_ms ? std::move(dense) : std::move(legacy);
   };
 
-  const interfaces::KvIndexerSpec top_idx_spec = req.work.kv_indexer.value_or(interfaces::KvIndexerSpec{});
-  // An OFF session (paged_kv_off(): only a successful FLYX_PAGED_KV_OFF quote freezes it) never takes the paged
-  // slots, so its builder states no visit kv_draft object for the paged indexed candidate to read and refuses an
-  // indexed request outright. That candidate is therefore not tried here at all under OFF -- forced, auto with an
-  // indexed layout still active, or shadow-priced alike -- and OFF itself is never inferred from homes or a zero
-  // paged size. Forcing strata is not refused by this: force_kv_indexed steers only this planner's choice among
-  // the paged objects, while the backend layout's FLYX_KV_STRATA stays the caller's; under OFF the backend runs
-  // it as the session's private eager strata copy, already priced by the quote (seq_size), never by a manifest
-  // object here. Unknown/owner geometries (paged_kv_off() false) keep exactly the behaviour below.
-  const bool paged_kv_off = [&] {
-    const auto& g = request_kv_geometry(req);
-    return g && g->paged_kv_off();
-  }();
-  const bool force_exact = req.work.force_kv_indexed.has_value() && !*req.work.force_kv_indexed;
-  const bool force_indexed =
-      !paged_kv_off && req.work.kv_draft && req.work.force_kv_indexed.has_value() && *req.work.force_kv_indexed;
-  // Below the indexer's min_read_ctx (auto's switch) the copy is not read, so its candidate is not tried.
-  const bool can_indexed = !paged_kv_off && req.work.kv_draft && !force_exact &&
-                           active_ctx >= int64_t(top_idx_spec.min_read_ctx);
-
   SteadyCandidate winner;
+  // The exact layout won, and would with every weight on the device whatever the experts' heat and wherever in its
+  // context bucket the round is: nothing else was in reach, or what was holds every weight too and loses on what a
+  // round reads at every position.
+  bool settles = false;
   if (force_indexed) {
     winner = solve_dense(/*use_indexed=*/true);
     if (!winner.plan.ok) winner = solve_dense(/*use_indexed=*/false);
@@ -2792,9 +2807,17 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         !paged_kv_off && !force_exact && !eval_strata && exact.has_native_indexer &&
         (!exact.plan.ok || exact.any_kv_demoted || exact.prev_native_kv_on_host || shadow_vram_gain_ms > 0.0);
     if (!eval_strata && !eval_native_host) {
+      settles = !can_indexed && (paged_kv_off || force_exact || !exact.has_native_indexer);
       winner = std::move(exact);
     } else if (eval_native_host) {
       SteadyCandidate hosted = solve_dense(/*use_indexed=*/false, /*native_kv_host=*/true);
+      // A round reads the hosted K/V over the link and saves at most those bytes of device memory reads, so over a
+      // link no faster than device memory the hosted K/V reads more at every position, not only at this one.
+      const bool hosted_reads_more = req.speeds && req.speeds->valid() &&
+                                     req.speeds->mapped_read_bytes_per_ms() <= hbm_rate && exact.plan.exec_ms > 0.0 &&
+                                     hosted.plan.exec_ms >= exact.plan.exec_ms;
+      settles = !can_indexed && hosted.plan.ok && holds_every_weight(hosted.plan) &&
+                (!indexed_fits_host(hosted.plan) || hosted_reads_more);
       if (!exact.plan.ok && hosted.plan.ok && indexed_fits_host(hosted.plan)) {
         winner = std::move(hosted);
       } else if (!hosted.plan.ok || !indexed_fits_host(hosted.plan)) {
@@ -2866,16 +2889,103 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   if (use_cache) {
     auto cached = std::make_shared<const UnifiedPlan>(plan);
     last_decode_ = cached;
-    decode_layout_cache_[ckey] = cached;
-    const uint64_t settled_res_hash = plan.resident_keys.hash();
-    if (ckey.prev_kv_indexed != winner.plan.kv_indexed || ckey.prev_decode_resident_hash != settled_res_hash) {
-      DecodeLayoutCacheKey settled = ckey;
-      settled.prev_kv_indexed = winner.plan.kv_indexed;
-      settled.prev_decode_resident_hash = settled_res_hash;
-      decode_layout_cache_[settled] = std::move(cached);
+    store_decode_layout(ckey, cached);
+    const auto& anchor = anchors_[0];
+    if (settles && !plan.kv_indexed && !winner.native_kv_on_host && !winner.any_kv_demoted &&
+        holds_every_weight(plan) && anchor.manifest == plan.manifest && anchor.canonical_sessions) {
+      SettledLayout settled{anchor.tree, settled_key(ckey), ckey.device_budget, req.state.session_resident_keys,
+                            req.state.fixed_host_pageable_keys, cached, {}, {}};
+      std::unordered_set<int> native_visits;
+      for (const auto& st : manifest.steps)
+        if (const interfaces::KvIndexerSpec* spec = manifest.kv_indexer_of(st); spec && spec->native)
+          native_visits.insert(st.visit);
+      for (const ResourceObject& o : manifest.objects) {
+        if (o.scope != interfaces::ObjectScope::session) continue;
+        settled.session_objects.push_back(o.id);
+        if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit && native_visits.contains(o.owner.index))
+          settled.native_kv.push_back(o.id);
+      }
+      store_settled_layout(std::move(settled));
     }
   }
   return std::move(plan);
+}
+
+UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::settled_key(DecodeLayoutCacheKey key) {
+  key.device_budget = 0;
+  key.session_id = 0;
+  key.expert_heat_version = 0;
+  key.prev_decode_resident_hash = 0;
+  return key;
+}
+
+void UnifiedPlanner::store_settled_layout(SettledLayout settled) {
+  std::erase_if(settled_, [&](const SettledLayout& s) { return s.tree == settled.tree && s.key == settled.key; });
+  if (settled_.size() >= kSettledLayoutCap) settled_.pop_back();
+  settled_.insert(settled_.begin(), std::move(settled));
+}
+
+void UnifiedPlanner::store_decode_layout(const DecodeLayoutCacheKey& ckey, std::shared_ptr<const UnifiedPlan> plan) {
+  // A state that already is this layout asks for it with its own residents as the previous ones.
+  DecodeLayoutCacheKey own = ckey;
+  own.prev_kv_indexed = plan->kv_indexed;
+  own.prev_decode_resident_hash = plan->resident_keys.hash();
+  for (const DecodeLayoutCacheKey& key : {own, ckey}) {
+    if (decode_layout_cache_.size() >= kDecodeLayoutCacheCap && !decode_layout_cache_.contains(key))
+      decode_layout_cache_.erase(std::min_element(
+          decode_layout_cache_.begin(), decode_layout_cache_.end(),
+          [](const auto& a, const auto& b) { return a.second.last_use < b.second.last_use; }));
+    decode_layout_cache_[key] = {plan, ++decode_layout_clock_};
+  }
+}
+
+std::shared_ptr<const UnifiedPlan> UnifiedPlanner::settled_layout(const PlanRequest& req,
+                                                                  const DecodeLayoutCacheKey& ckey,
+                                                                  const ManifestRequest& dec_req) {
+  if (!req.reusable_tree_manifest || !req.bound_model || !req.bound_model->valid()) return {};
+  const DecodeLayoutCacheKey key = settled_key(ckey);
+  const auto found = std::find_if(settled_.begin(), settled_.end(), [&](const SettledLayout& s) {
+    return s.tree == req.bound_model->tree && s.key == key;
+  });
+  if (found == settled_.end() ||
+      (ckey.device_budget != found->device_budget &&
+       (found->device_budget == 0 || ckey.device_budget < found->device_budget)) ||  // 0: no limit
+      !(found->session_resident == req.state.session_resident_keys) ||
+      !(found->host_pageable == req.state.fixed_host_pageable_keys))
+    return {};
+  std::rotate(settled_.begin(), found, found + 1);
+  SettledLayout& settled = settled_.front();
+  const UnifiedPlan& from = *settled.plan;
+  // A round that moves between two decode layouts weighs flipping where a native indexer's K/V is against the layout
+  // before it: only the session's own K/V on the device there leaves nothing to weigh.
+  if (req.work.is_decode_round && req.state.active_phase == 1 && !settled.native_kv.empty() &&
+      std::none_of(settled.native_kv.begin(), settled.native_kv.end(), [&](int id) {
+        const ResourceObject& o = from.manifest->objects[size_t(id)];
+        return req.state.prev_decode_resident_keys.contains(
+            interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, dec_req.session_id));
+      }))
+    return {};
+  if (from.manifest_req.session_id == dec_req.session_id)
+    return same_manifest_request(from.manifest_req, dec_req) ? settled.plan : nullptr;
+  ManifestRequest as_from = dec_req;
+  as_from.session_id = from.manifest_req.session_id;
+  if (!same_manifest_request(from.manifest_req, as_from)) return {};
+  const auto manifest = manifest_for(req, dec_req, 0);
+  if (manifest->objects.size() != from.manifest->objects.size()) return {};
+
+  auto plan = std::make_shared<UnifiedPlan>(from);
+  plan->manifest = manifest;
+  plan->manifest_req = dec_req;
+  for (const int id : settled.session_objects) {
+    const uint64_t was = object_key_of(from.manifest->objects[size_t(id)]);
+    const uint64_t now = object_key_of(manifest->objects[size_t(id)]);
+    for (KeySet* keys : {&plan->resident_keys, &plan->host_read_keys, &plan->host_compute_keys, &plan->off_gpu_keys})
+      if (keys->erase(was)) keys->insert(now);
+  }
+  plan->layout_hash = compute_plan_layout_hash(*manifest, plan->walk_plan, plan->shape, plan->phase,
+                                               req.state.active_classes_mask, plan->kv_indexed);
+  settled.plan = plan;
+  return plan;
 }
 
 // A bound model's manifest only depends on its request. Keep one entry per

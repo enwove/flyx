@@ -8,6 +8,8 @@
 //     never count);
 //   - holds_all_of over hand-made layouts: rounds of other rows alike, a weight held where the other reads it in place,
 //     run otherwise off the device, its host copy or the cold experts' split otherwise;
+//   - the settled decode layout (UnifiedPlanner::SettledLayout): each reuse against the plan a planner without it
+//     solves, and each request it leaves to the solve (another budget, host tier, low-bit or native K/V placement);
 //   - UnifiedPlanner::plan at MoE scale: a generic 40-layer x 256-expert tree (models/common's builder, one object per
 //     expert: ~10,300 manifest objects), a decode round and prompts of 89 (stay-home), 4K, 16K and 32K rows: each plan ok and
 //     deterministic, with its time printed.  `--dump FILE` writes each plan's digest; `--expect FILE` checks them
@@ -17,6 +19,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <unordered_map>
@@ -1254,6 +1257,305 @@ void test_default_trees_need_every_weight_on_device() {
   }
 }
 
+// A plan's digest without the order a layer lists its experts in, which follows the heat a layout was solved with.
+uint64_t settled_digest(UnifiedPlan p) {
+  for (LayerResidency2D& l : p.layers) std::sort(l.resident_expert_ids.begin(), l.resident_expert_ids.end());
+  return plan_hash(p);
+}
+// Less the price too, which a settled layout keeps from the position that solved it.
+uint64_t settled_layout_digest(UnifiedPlan p) {
+  p.exec_ms = p.total_cost_ms = 0.0;
+  return settled_digest(std::move(p));
+}
+
+// A decode layout that holds every weight answers later requests whatever their session and the experts' heat
+// (UnifiedPlanner::SettledLayout), with the plan a planner that never saw the first request solves; anything else a
+// request changes, and a layout that leaves experts in host memory, is solved.
+void test_settled_decode_layout() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 23);
+  ExpertHeatTable heat;
+  interfaces::BoundModelTree bound{&rig.tree, {}};
+  rig.req.bound_model = &bound;
+  rig.req.reusable_tree_manifest = true;
+  rig.req.expert_heat = &heat;
+  const auto warm_up = [&](int seed) {
+    std::vector<uint64_t> hits(size_t(sh.experts), 1);
+    hits[size_t(seed * 7 % sh.experts)] += 1000;
+    for (int l = 0; l < sh.layers; ++l) (void)heat.observe_prompt(l, hits);
+  };
+  const auto solve = [&](UnifiedPlanner& planner, uint64_t session, uint64_t device_bytes, const KeySet& prev,
+                         int64_t pos = 1) {
+    PlanRequest r = rig.req;
+    r.state.budgets.device_bytes = device_bytes;
+    r.state.prev_decode_resident_keys = prev;
+    r.work.session_id = bound.session.session_id = session;
+    r.work.is_decode_round = true;
+    r.work.rows = 1;
+    r.work.pos_begin = pos;
+    return planner.solve_decode_layout(r, r.work.post_ctx());
+  };
+
+  UnifiedPlanner planner;
+  warm_up(1);
+  const UnifiedPlan first = solve(planner, 3, 8 * kGiB, {});
+  check(first.ok && holds_every_weight(first) && planner.decode_layout_reuses() == 0,
+        "settled decode layout: the first request's is solved and holds every weight: " + first.error);
+  UnifiedPlan last = first;
+  for (uint64_t session = 4; session < 7; ++session) {
+    warm_up(int(session));
+    const uint64_t misses = planner.decode_layout_cache_misses();
+    const UnifiedPlan again = solve(planner, session, 8 * kGiB, last.resident_keys);
+    check(planner.decode_layout_reuses() == session - 3 && planner.decode_layout_cache_misses() == misses + 1,
+          "settled decode layout: another session's request is answered from it");
+    UnifiedPlanner fresh;
+    const UnifiedPlan solved = solve(fresh, session, 8 * kGiB, last.resident_keys);
+    check(fresh.decode_layout_reuses() == 0 && solved.ok && settled_digest(again) == settled_digest(solved),
+          "settled decode layout: the plan a planner without it solves");
+    check(again.manifest_req.session_id == session && again.layout_hash != last.layout_hash &&
+              !(again.resident_keys == last.resident_keys),
+          "settled decode layout: the session's own objects");
+    last = again;
+  }
+
+  // Sessions of two lengths, each in its own context bucket.
+  uint64_t reuses = planner.decode_layout_reuses();
+  constexpr int64_t kNextBucket = 5000;
+  check(solve(planner, 20, 8 * kGiB, {}, kNextBucket).ok && planner.decode_layout_reuses() == reuses,
+        "settled decode layout: another context bucket is solved");
+  for (uint64_t session = 21; session < 25; ++session) {
+    warm_up(int(session));
+    const int64_t pos = session % 2 ? 1 : kNextBucket;
+    const UnifiedPlan again = solve(planner, session, 8 * kGiB, last.resident_keys, pos);
+    UnifiedPlanner fresh;
+    check(planner.decode_layout_reuses() == reuses + (session - 20) &&
+              settled_digest(again) == settled_digest(solve(fresh, session, 8 * kGiB, last.resident_keys, pos)),
+          "settled decode layout: each context bucket keeps its own");
+  }
+
+  reuses = planner.decode_layout_reuses();
+  const UnifiedPlan smaller = solve(planner, 7, 7 * kGiB, last.resident_keys);
+  check(smaller.ok && planner.decode_layout_reuses() == reuses, "settled decode layout: a smaller budget is solved");
+  for (uint64_t session = 8; session < 10; ++session) {
+    warm_up(int(session));
+    const UnifiedPlan part = solve(planner, session, 2200 * kMiB, {});
+    check(part.ok && !holds_every_weight(part) && planner.decode_layout_reuses() == reuses,
+          "settled decode layout: a layout with experts in host memory is solved for every heat");
+  }
+  const UnifiedPlan roomy = solve(planner, 10, 7 * kGiB, {});
+  check(roomy.ok && planner.decode_layout_reuses() == reuses + 1,
+        "settled decode layout: layouts solved in between leave the settled one");
+  const UnifiedPlan larger = solve(planner, 12, 9 * kGiB, last.resident_keys);
+  UnifiedPlanner fresh;
+  check(planner.decode_layout_reuses() == reuses + 2 &&
+            settled_digest(larger) == settled_digest(solve(fresh, 12, 9 * kGiB, last.resident_keys)),
+        "settled decode layout: a larger budget is answered from it as a planner without it solves");
+  planner.clear_cache();
+  check(solve(planner, 11, 7 * kGiB, {}).ok && planner.decode_layout_reuses() == reuses + 2,
+        "settled decode layout: a cleared planner solves");
+}
+
+// A settled layout's request on a small MoE (8 layers x 32 experts) with every weight in 8 GiB, and its variants.
+struct SettledCase {
+  enum class Kv {
+    plain,
+    low_bit_copy,   // a 2-bit K/V copy, read from min_read_ctx 2048 on and cheap to scan
+    native_indexer  // a native grouped indexer, whose rounds read 1 / native_read_share of its K/V in place
+  };
+  MoeRig rig;
+  ExpertHeatTable heat;
+  interfaces::BoundModelTree bound;
+  explicit SettledCase(Kv kv = Kv::plain, uint64_t native_read_share = 64) : rig(shape(), 23), bound{&rig.tree, {}} {
+    if (kv == Kv::low_bit_copy) {
+      const std::function<void(ModuleNode&)> add = [&](ModuleNode& n) {
+        if (n.kind == ModuleKind::attention && !n.states.empty()) {
+          KvCache cache{};
+          cache.n_kv = 2;
+          cache.head_dim = 256;
+          n.states.clear();
+          models::common::ModelTreeBuilder::add_kv_states(n, cache, /*attach_rebuildable_draft_2bit=*/true);
+        }
+        for (ModuleNode& c : n.children) add(c);
+      };
+      add(rig.tree);
+      rig.req.work.kv_draft = bound.session.kv_draft = true;
+      interfaces::KvIndexerSpec spec;
+      spec.min_quality_ctx = 0;
+      spec.min_read_ctx = 2048;
+      rig.req.work.kv_indexer = spec;
+      rig.hw.kv_index_scan_overhead_ms = 1e-6;
+    }
+    if (kv == Kv::native_indexer) {
+      rig.req.build_manifest = [this, native_read_share](const ManifestRequest& mr) {
+        ResourceManifest m = models::common::generate_tree_manifest(rig.tree, mr, {}).manifest;
+        const int id = int(m.kv_indexers.size());
+        m.kv_indexers.push_back(interfaces::KvIndexerSpec::grouped_indexer(16, 64));
+        for (interfaces::ResourceStep& s : m.steps) {
+          if (s.kind != interfaces::StepKind::layer) continue;
+          for (interfaces::StepUse& u : s.uses)
+            if (m.objects[size_t(u.object)].kind == ObjectKind::kv_exact) {
+              s.kv_indexer = id;
+              u.read_in_place_bytes = std::max<uint64_t>(1, u.bytes / native_read_share);
+            }
+        }
+        return m;
+      };
+      rig.req.amortization.kv_switch_rounds = 1;  // moving the K/V pays off in no round: the previous home stays
+    }
+    rig.req.bound_model = &bound;
+    rig.req.reusable_tree_manifest = true;
+    rig.req.expert_heat = &heat;
+    std::vector<uint64_t> hits(32, 1);
+    hits[5] += 1000;
+    for (int l = 0; l < 8; ++l) (void)heat.observe_prompt(l, hits);
+  }
+  static MoeShape shape() {
+    MoeShape sh;
+    sh.layers = 8;
+    sh.experts = 32;
+    sh.top_k = 4;
+    sh.attention_every = 4;
+    sh.expert_bytes_per_layer = 256 * kMiB;
+    return sh;
+  }
+  // A decode round of `session` at `pos`; `edit` changes the request first.
+  UnifiedPlan solve(UnifiedPlanner& planner, uint64_t session, int64_t pos,
+                    const std::function<void(PlanRequest&)>& edit = {}) {
+    PlanRequest r = rig.req;
+    r.state.budgets.device_bytes = 8 * kGiB;
+    r.work.session_id = bound.session.session_id = session;
+    r.work.is_decode_round = true;
+    r.work.rows = 1;
+    r.work.pos_begin = pos;
+    if (edit) edit(r);
+    return planner.solve_decode_layout(r, r.work.post_ctx());
+  }
+  // The request as a planner with no settled layout solves it.
+  UnifiedPlan solve_fresh(uint64_t session, int64_t pos, const std::function<void(PlanRequest&)>& edit = {}) {
+    UnifiedPlanner fresh;
+    return solve(fresh, session, pos, edit);
+  }
+};
+
+KeySet kv_keys(const UnifiedPlan& p) {
+  KeySet keys;
+  for (const interfaces::ResourceObject& o : p.manifest->objects)
+    if (o.kind == ObjectKind::kv_exact) keys.insert(o.key);
+  return keys;
+}
+bool kv_on_device(const UnifiedPlan& p) {
+  const KeySet kv = kv_keys(p);
+  return !kv.empty() && std::all_of(kv.begin(), kv.end(), [&](uint64_t k) { return p.resident_keys.contains(k); });
+}
+
+// The requests a settled layout answers only as the solve would, or leaves to it: each against a planner without one.
+void test_settled_decode_layout_guards() {
+  using Kv = SettledCase::Kv;
+  {
+    SettledCase c;
+    UnifiedPlanner planner;
+    const UnifiedPlan first = c.solve(planner, 3, 1);
+    const UnifiedPlan later = c.solve(planner, 4, 3900);
+    const UnifiedPlan solved = c.solve_fresh(4, 3900);
+    check(first.ok && planner.decode_layout_reuses() == 1 &&
+              settled_layout_digest(later) == settled_layout_digest(solved) && later.exec_ms == first.exec_ms &&
+              later.total_cost_ms == first.total_cost_ms && solved.exec_ms != first.exec_ms,
+          "settled decode layout: another position of its context bucket, at the price of the one that solved it");
+  }
+  for (const bool fixed_pageable : {false, true}) {
+    // A weight the session holds, or a fixed tier's pageable host copy, changes the host copies decode keeps.
+    SettledCase c;
+    c.rig.req.state.host_tiers_fixed = true;
+    UnifiedPlanner planner;
+    const UnifiedPlan first = c.solve(planner, 3, 1);
+    uint64_t dense = 0;
+    for (const interfaces::ResourceObject& o : first.manifest->objects)
+      if (o.kind == ObjectKind::dense_weights && dense == 0) dense = o.key;
+    const auto change = [&](PlanRequest& r) {
+      (fixed_pageable ? r.state.fixed_host_pageable_keys : r.state.session_resident_keys).insert(dense);
+    };
+    const UnifiedPlan changed = c.solve(planner, 4, 1, change);
+    const UnifiedPlan solved = c.solve_fresh(4, 1, change);
+    check(first.ok && holds_every_weight(first) && dense != 0 &&
+              settled_digest(solved) != settled_digest(c.solve_fresh(4, 1)) &&
+              settled_digest(changed) == settled_digest(solved),
+          fixed_pageable ? "settled decode layout: another fixed pageable host copy is solved"
+                         : "settled decode layout: another weight the session holds is solved");
+  }
+  {
+    SettledCase c(Kv::low_bit_copy);
+    UnifiedPlanner planner;
+    const UnifiedPlan first = c.solve(planner, 3, 1);
+    const UnifiedPlan past = c.solve(planner, 4, 3900);
+    const UnifiedPlan solved = c.solve_fresh(4, 3900);
+    check(first.ok && !first.kv_indexed && solved.kv_indexed && settled_digest(past) == settled_digest(solved),
+          "settled decode layout: a position that reads the low-bit K/V copy is solved");
+  }
+  {
+    // Over a link slower than device memory a native indexer's K/V stays on the device at every position...
+    SettledCase c(Kv::native_indexer);
+    UnifiedPlanner planner;
+    const UnifiedPlan first = c.solve(planner, 3, 1);
+    const UnifiedPlan again = c.solve(planner, 4, 100);
+    check(kv_on_device(first) && planner.decode_layout_reuses() == 1 &&
+              settled_layout_digest(again) == settled_layout_digest(c.solve_fresh(4, 100)),
+          "settled decode layout: a native indexer's K/V on the device settles");
+    // ...but where the previous layout kept it in host memory, moving it back is weighed.
+    const UnifiedPlan own = c.solve_fresh(5, 100);
+    KeySet hosted = own.resident_keys;
+    for (uint64_t k : kv_keys(own)) hosted.erase(k);
+    const auto after_hosted = [&](PlanRequest& r) {
+      r.state.active_phase = 1;
+      r.state.prev_decode_resident_keys = hosted;
+    };
+    const UnifiedPlan kept = c.solve(planner, 5, 100, after_hosted);
+    const UnifiedPlan kept_solved = c.solve_fresh(5, 100, after_hosted);
+    check(!kv_on_device(kept_solved) && settled_digest(kept) == settled_digest(kept_solved),
+          "settled decode layout: a native indexer's K/V the previous layout hosted is solved");
+    // That layout never answers a request without such a previous layout.
+    UnifiedPlanner after;
+    (void)c.solve(after, 5, 100, after_hosted);
+    const UnifiedPlan plain = c.solve(after, 6, 100);
+    const UnifiedPlan plain_solved = c.solve_fresh(6, 100);
+    check(kv_on_device(plain_solved) && settled_digest(plain) == settled_digest(plain_solved),
+          "settled decode layout: a layout with a native indexer's K/V in host memory is not settled");
+  }
+  {
+    // Over a link faster than device memory the K/V read whole in place costs less late in a bucket, where the
+    // device's reads have grown: a layout whose K/V stays on the device by one position's prices is solved at another.
+    // The device reads the K/V the position sees (as the engine's step work model prices it), the previous layout
+    // hosted the K/V, and every weight is the session's to hold (over such a link none saves a round anything).
+    SettledCase c(Kv::native_indexer, /*native_read_share=*/1);
+    c.rig.hw.host_read_bytes_per_ms = 5.0 * c.rig.hw.gpu_hbm_bytes_per_ms;
+    c.rig.req.estimate_step_work = [](const ResourceManifest& m, int s, int, int64_t ctx) {
+      constexpr double kKvBytesPerToken = 2 * 256 * 2;  // 2 K/V heads of 256, K and V, a byte each
+      StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
+      w.kv_read_bytes = std::min(w.kv_read_bytes, double(ctx) * kKvBytesPerToken);
+      return w;
+    };
+    const UnifiedPlan plain = c.solve_fresh(3, 1);
+    KeySet weights;
+    for (const interfaces::ResourceObject& o : plain.manifest->objects)
+      if (is_weight_object_kind(o.kind)) weights.insert(o.key);
+    const auto held = [&](PlanRequest& r) {
+      r.state.session_resident_keys = weights;
+      r.state.prev_decode_resident_keys = weights;
+    };
+    UnifiedPlanner planner;
+    const UnifiedPlan early = c.solve(planner, 3, 1, held);
+    const UnifiedPlan late = c.solve(planner, 4, 3900, held);
+    const UnifiedPlan late_solved = c.solve_fresh(4, 3900, held);
+    check(holds_every_weight(early) && kv_on_device(early) && !kv_on_device(late_solved) &&
+              settled_digest(late) == settled_digest(late_solved),
+          "settled decode layout: a native indexer's K/V placed by one position's prices is solved at another");
+  }
+}
+
 // Regression test for shared-pool repack avoidance and shared-pool VMM pricing in UnifiedPlanner::plan():
 // 1. On a narrow stay-home prefill (rows = 64 < wide_floor) where head_weights sits at offset 0 of a tight decode
 //    pool and collides with the prefill stream arena, eval_stay_home evicts the overlapping bottom slot so the rest
@@ -1512,6 +1814,8 @@ int main(int argc, char** argv) {
   test_holds_all_of();
   test_drafter_weights_by_draft_share();
   test_default_trees_need_every_weight_on_device();
+  test_settled_decode_layout();
+  test_settled_decode_layout_guards();
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();
   test_moe_scale(dump, have_expect ? &expect : nullptr);

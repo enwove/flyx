@@ -53,6 +53,13 @@ A short prefill may use the published decode placement if its layout hash, resid
 KV mode, context bucket and budgets still agree. It builds the real prefill at the new
 position and checks the whole split. Failure returns to the regular solver. The first
 decode round still prices the current heat and rates. Measure its planning time separately.
+Heat and the layout before it only order weights that compete for room. A decode layout
+that holds every weight answers the same request from any later session, at any position of
+its context bucket and under any larger device budget, with that session's keys in place of
+the solved one's. It keeps the round price of the position that solved it, as the decode
+cache keeps one price for a bucket. A smaller budget, another context bucket, host tier or
+held weight, a position that reads a low-bit KV copy, and a native indexer's KV that the
+previous layout hosted, or that a link faster than device memory could host, are solved.
 
 For a tree whose session ID only stamps keys, equal manifest requests share metadata.
 Changing only the session ID copies the metadata and recomputes every session key,

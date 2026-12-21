@@ -44,7 +44,7 @@ struct LayerResidency2D {
   int resident_experts = 0;
   int total_experts = 0;
   bool cold_on_cpu = false;  // true when cold experts use ObjectLocation::host_compute instead of host_read
-  std::vector<int> resident_expert_ids;  // logical expert IDs resident on GPU (ordered hot -> cold)
+  std::vector<int> resident_expert_ids;  // logical expert IDs resident on GPU (ordered hot -> cold by the solve's heat)
   std::vector<int> host_expert_ids;      // logical expert IDs on host (ordered hot -> cold)
 };
 
@@ -397,6 +397,8 @@ class UnifiedPlanner {
 
   uint64_t decode_layout_cache_hits() const { return decode_layout_cache_hits_; }
   uint64_t decode_layout_cache_misses() const { return decode_layout_cache_misses_; }
+  // Decode layouts answered from the settled one (SettledLayout) rather than solved.
+  uint64_t decode_layout_reuses() const { return decode_layout_reuses_; }
   uint64_t wide_cache_hits() const { return wide_cache_hits_; }
   uint64_t wide_cache_misses() const { return wide_cache_misses_; }
   // Geometry pointers resolved by content (one per new pointer, never one a round).
@@ -483,6 +485,34 @@ class UnifiedPlanner {
     size_t operator()(const DecodeLayoutCacheKey& k) const noexcept;
   };
 
+  // A decode layout that holds every weight on the device and would whatever the experts' heat.  Heat and the previous
+  // layout only order what competes for room, a larger budget only leaves more of it free, a session only names its
+  // own objects, and a position in its context bucket only moves what a round costs, so for the same request otherwise
+  // this layout is the solve's answer whatever those are, but for two fields: its layers list their experts by the
+  // heat it was solved with, and its price (exec_ms, total_cost_ms) is the round's at the position that solved it.  A
+  // decode layout's price only predicts its rounds' time (Generation reconciles sampled rounds against it), and one
+  // session's rounds already take the price of the first position of their bucket throughout it (the decode layout
+  // cache).
+  struct SettledLayout {
+    const interfaces::ModuleNode* tree = nullptr;
+    DecodeLayoutCacheKey key;  // settled_key of its request
+    uint64_t device_budget = 0;
+    KeySet session_resident;   // RuntimeStateSnapshot::session_resident_keys and fixed_host_pageable_keys it was
+    KeySet host_pageable;      // solved under
+    std::shared_ptr<const UnifiedPlan> plan;
+    std::vector<int> session_objects;  // the objects of its manifest a session names
+    std::vector<int> native_kv;        // of those, the exact K/V its visits read through a native indexer
+  };
+  // One a request, the last used first: sessions of several lengths, each in its own context bucket, take turns.
+  static constexpr size_t kSettledLayoutCap = 8;
+  std::vector<SettledLayout> settled_;
+  static DecodeLayoutCacheKey settled_key(DecodeLayoutCacheKey key);  // less budget, session, heat and previous layout
+  // The settled layout of this request as `req`'s session names it, or null when none answers it.
+  std::shared_ptr<const UnifiedPlan> settled_layout(const PlanRequest& req, const DecodeLayoutCacheKey& ckey,
+                                                    const interfaces::ManifestRequest& dec_req);
+  void store_settled_layout(SettledLayout settled);
+  void store_decode_layout(const DecodeLayoutCacheKey& ckey, std::shared_ptr<const UnifiedPlan> plan);
+
   // Where a wide request's passes end (WorkBatch::prefill_passes), compared whole: the cuts it holds (cut_count of
   // them; slots past it are not part of the key), the chunk, base and alignment rules, and seq_limits only when the
   // inputs froze them.  present = false: the work carries no split.
@@ -548,11 +578,18 @@ class UnifiedPlanner {
   };
   static constexpr size_t kWideCacheCap = 64;  // exact positions make entries per request: bound the memory they hold
 
-  std::unordered_map<DecodeLayoutCacheKey, std::shared_ptr<const UnifiedPlan>, DecodeLayoutCacheKeyHash>
-      decode_layout_cache_;
+  struct DecodeLayoutCacheEntry {
+    std::shared_ptr<const UnifiedPlan> plan;
+    uint64_t last_use = 0;  // decode_layout_clock_
+  };
+  // Every session and every version of the experts' heat makes entries: past the cap the least recently used leaves.
+  static constexpr size_t kDecodeLayoutCacheCap = 64;
+  std::unordered_map<DecodeLayoutCacheKey, DecodeLayoutCacheEntry, DecodeLayoutCacheKeyHash> decode_layout_cache_;
+  uint64_t decode_layout_clock_ = 0;
   std::unordered_map<WideCacheKey, WideCacheEntry, WideCacheKeyHash> wide_cache_;
   uint64_t decode_layout_cache_hits_ = 0;
   uint64_t decode_layout_cache_misses_ = 0;
+  uint64_t decode_layout_reuses_ = 0;
   uint64_t wide_cache_hits_ = 0;
   uint64_t wide_cache_misses_ = 0;
   KvGeometryInterner kv_geometries_;  // the cache keys' geometry identities (cleared with the caches)
