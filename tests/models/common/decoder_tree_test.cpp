@@ -11,7 +11,9 @@
 //  * Gemma 4's layers: attention with a norm after o and v from k's projection, an MLP with a norm after down and the
 //    layer's scalar, and experts beside such an MLP (26B-A4B's) with the router's input scale, a scale per expert and
 //    norms after the experts and after their sum: every one of those weights in its layer's dense bytes (the MLP's
-//    beside the experts in the experts' node); a layer on another's K/V and per-layer inputs (E2B's, E4B's) refused;
+//    beside the experts in the experts' node); E2B's and E4B's: a layer on another's K/V holds q and o alone and no
+//    cache, its steps reading the planes of the layer that writes them (never writing them), an MLP's per-layer stage
+//    in its bytes, every layer's inputs of a row in the shared workspace; a per-layer MLP beside experts refused;
 //  * an adapter of rank 4 sized as the backend pads it, to 8;
 //  * one workspace every layer shares, widened by an adapter, a drafter and force_q8; the head's on a prompt's last
 //    row, a round's every row;
@@ -1332,19 +1334,148 @@ int main() {
           "Gemma 4's experts: the MLP beside them priced once, in the shared stage, at its real bytes; the router "
           "stage its own weights alone");
     check(gx.children.size() == size_t(kOssExperts), "Gemma 4's experts: an expert group an expert");
-    for (const char* what : {"a layer on another's K/V", "per-layer inputs", "a per-layer MLP beside experts"}) {
+    {
       Model r = g;
-      const std::string w = what;
-      if (w == "a layer on another's K/V") r.d.blocks[size_t(r.mixers[0])].attn.kv_shared = 1;
-      else if (w == "per-layer inputs") r.d.blocks[size_t(r.ffns[0])].mlp.has_per_layer = 1;
-      else r.d.blocks[size_t(beside)].mlp.has_per_layer = 1;
+      r.d.blocks[size_t(beside)].mlp.has_per_layer = 1;
       bool refused = false;
       try {
         tree(r);
       } catch (const std::invalid_argument&) {
         refused = true;
       }
-      check(refused, std::string("Gemma 4's E2B and E4B layers: ") + what + " refused");
+      check(refused, "Gemma 4's E2B and E4B layers: a per-layer MLP beside experts refused");
+    }
+  }
+
+  {
+    // Gemma 4's E2B and E4B: a window layer and a global one, then one of each reading theirs (q and o alone), an
+    // input of its own for every layer through a stage after each MLP.
+    constexpr int kLayers = 4, kPl = 512;  // every layer's inputs of a row: wider than any layer's projections
+    Model e;
+    Desc& d = e.d;
+    auto shared_attention = [&](int source) {
+      const flyx_attn_block src = d.blocks[size_t(source)].attn;
+      flyx_block b{};
+      b.kind = FLYX_BLOCK_ATTN;
+      flyx_attn_block& a = b.attn;
+      a.hidden = H, a.n_heads = kHeads, a.n_kv = kKv, a.head_dim = kHd, a.rot_dim = kHd;
+      a.norm = d.norm(H), a.q_norm = d.norm(kHd), a.k_norm = kNoNorm;
+      a.q = d.w({kHeads * kHd, H}), a.o = d.w({H, kHeads * kHd}), a.k = a.v = -1;
+      a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
+      a.has_post_norm = 1, a.post_norm = d.norm(H);
+      a.window = src.window, a.kv = src.kv, a.kv_shared = 1;
+      return d.add(b);
+    };
+    const int window = attention(d, 128), global = attention(d, 0);
+    d.blocks[size_t(window)].attn.kv = 0, d.blocks[size_t(global)].attn.kv = 1;
+    e.mixers = {window, global, shared_attention(window), shared_attention(global)};
+    flyx_block pb{};
+    pb.kind = FLYX_BLOCK_PER_LAYER_INPUT;
+    pb.per_layer_input.hidden = H, pb.per_layer_input.layers = kLayers, pb.per_layer_input.dim = kPl;
+    pb.per_layer_input.vocab = V, pb.per_layer_input.table = d.w({V, kLayers * kPl});
+    pb.per_layer_input.proj = d.w({kLayers * kPl, H}), pb.per_layer_input.norm = d.norm(kPl);
+    const int inputs = d.add(pb);
+    for (int i = 0; i < kLayers; ++i) {
+      e.ffns.push_back(mlp(d));
+      flyx_mlp_block& f = d.blocks[size_t(e.ffns.back())].mlp;
+      f.has_post_norm = 1, f.post_norm = d.norm(H);
+      f.has_per_layer = 1, f.per_layer_input = inputs, f.per_layer_index = i;
+      f.per_layer_gate = d.w({kPl, H}), f.per_layer_proj = d.w({H, kPl}), f.per_layer_norm = d.norm(H);
+    }
+    add_pass(&e);
+    const flyx_model_desc ed = d.view();
+    auto bytes = [&](std::initializer_list<int> ws) {
+      uint64_t b = 0;
+      for (int wi : ws) b += models::common::packed_weight_bytes(ed, wi);
+      return b;
+    };
+    const ModuleNode t = tree(e, false, /*paged_copy=*/false);
+    const auto& el = t.children[1].children;
+    check(el.size() == size_t(kLayers), "E2B's and E4B's layers: a layer for each, the per-layer input block none");
+    for (int i = 2; i < kLayers; ++i) {
+      const ModuleNode& an = el[size_t(i)].children[0];
+      const flyx_attn_block& a = ed.blocks[size_t(e.mixers[size_t(i)])].attn;
+      check(an.states.empty() && an.inputs.size() == 1 && an.inputs[0].object_kind == ObjectKind::kv_exact &&
+                an.inputs[0].part == i - 2 && std::get<KvCache>(an.inputs[0].data).window == (i == 2 ? 128 : 0) &&
+                std::get<KvCache>(an.inputs[0].data).n_kv == kKv,
+            "a layer on another's K/V: no cache of its own, the cache of the layer that writes it its input");
+      check(an.weights.at(0).bytes == bytes({a.norm.w, a.q, a.o, a.q_norm.w, a.post_norm.w}),
+            "a layer on another's K/V: its q and o alone in its dense bytes");
+    }
+    check(el[0].children[0].states.size() == 1 && el[0].children[0].inputs.empty(),
+          "the layer that writes the K/V holds its cache");
+    const flyx_mlp_block& f0 = ed.blocks[size_t(e.ffns[0])].mlp;
+    check(el[0].children[1].weights.at(0).bytes ==
+              bytes({f0.norm.w, f0.gate, f0.up, f0.down, f0.post_norm.w, f0.per_layer_gate, f0.per_layer_proj,
+                     f0.per_layer_norm.w}),
+          "a per-layer stage: its gate, projection and norm in its MLP's dense bytes");
+    {
+      Model narrow = e;
+      narrow.d.blocks[size_t(inputs)].per_layer_input.layers = 1;
+      narrow.d.blocks[size_t(inputs)].per_layer_input.dim = 8;
+      check(ws(el[0].children[0], 64, true) > ws(tree(narrow, false, false).children[1].children[0].children[0], 64, true),
+            "every layer's inputs of a row widen the shared workspace");
+    }
+    // Through the manifest generator: planes for the two layers that write them; a reading visit's steps name its
+    // source's planes over the same positions, read alone.
+    for (const bool prefill : {true, false}) {
+      ManifestRequest req;
+      if (prefill) {
+        req.rows = 300, req.pass_rows = 256, req.pos_begin = 100, req.context = 400;
+      } else {
+        req.phase = ManifestPhase::decode, req.round_rows = 8, req.context = 400;
+      }
+      const ResourceManifest em = models::common::generate_tree_manifest(t, req, opts).manifest;
+      std::map<int, std::vector<int>> planes;  // owner visit -> its K and V objects
+      for (const auto& o : em.objects)
+        if (o.kind == ObjectKind::kv_exact) planes[o.owner.index].push_back(o.id);
+      check(em.refusal.empty() && planes.size() == 2 && planes[0].size() == 2 && planes[1].size() == 2,
+            "E2B's and E4B's layers: K and V planes for the layers that write them, none for those that read them");
+      struct Use {
+        int object;
+        uint64_t offset, bytes;
+        bool operator==(const Use&) const = default;
+      };
+      bool reads_source = true, writes_own = true;
+      int reading_steps = 0;
+      for (const ResourceStep& st : em.steps) {
+        if (st.kind != StepKind::layer || st.visit < 2) continue;
+        const ResourceStep* owner = nullptr;
+        for (const ResourceStep& o : em.steps)
+          if (o.kind == StepKind::layer && o.visit == st.visit - 2 && o.chunk == st.chunk && o.slice == st.slice)
+            owner = &o;
+        std::vector<Use> got, want;
+        for (const StepUse& u : st.uses) {
+          if (em.objects[size_t(u.object)].kind != ObjectKind::kv_exact) continue;
+          reads_source = reads_source && u.access == Access::read && u.write_bytes == 0;
+          got.push_back({u.object, u.offset, u.bytes});
+        }
+        bool wrote = false;
+        for (const StepUse& u : owner ? owner->uses : std::vector<StepUse>{}) {
+          if (em.objects[size_t(u.object)].kind != ObjectKind::kv_exact) continue;
+          wrote = wrote || (u.access == Access::read_write && u.write_bytes > 0);
+          writes_own = writes_own && em.objects[size_t(u.object)].owner.index == owner->visit;
+          want.push_back({u.object, u.offset, u.bytes});
+        }
+        writes_own = writes_own && wrote;
+        reads_source = reads_source && owner && !got.empty() && got == want;
+        ++reading_steps;
+      }
+      check(reading_steps > 0 && reads_source && writes_own,
+            std::string(prefill ? "a prompt's" : "a round's") +
+                " steps of a layer on another's K/V: its source's planes over the positions the source's own step "
+                "names, read alone; the source's step writes them");
+    }
+    {
+      Model orphan = e;
+      orphan.d.blocks[size_t(orphan.mixers[2])].attn.kv = 7;
+      bool refused = false;
+      try {
+        tree(orphan);
+      } catch (const std::invalid_argument&) {
+        refused = true;
+      }
+      check(refused, "a layer reading a K/V no layer before it holds is refused");
     }
   }
 

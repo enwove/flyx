@@ -184,7 +184,10 @@ void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
   const bool own = own_layout_of(s);
   for (size_t ki = 0; ki < s->kv.size(); ++ki) {
     KvBuf& kb = s->kv[ki];
-    if (kb.paged_visit != visit || kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    if (kb.paged_visit != visit &&
+        std::find(kb.paged_read_visits.begin(), kb.paged_read_visits.end(), visit) == kb.paged_read_visits.end())
+      continue;
     if (own) require_own_planes(table, kb);  // this step's kernels address them next
     if (s->sparse_kv_fetcher) s->sparse_kv_fetcher->unbind_layer(s, int(ki));
     uint8_t* k_base = resolve_live(kb.paged_k_id);
