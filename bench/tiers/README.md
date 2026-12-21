@@ -146,7 +146,7 @@ would load on each card of `VRAM_SIZES` (GB as sold; default 8, 12, 16, 20, 24, 
 - the load: `flyx run --ctx max` with a short prompt. Its log says the context flyx gave the model, how much of it
   is on the GPU, whether flyx streamed some of the tier's layers from RAM to hold it (the layers kept on the GPU, in
   the tables), and whether flyx kept the drafter with 4-bit layers or dropped it to fit. Since flyx streams layers
-  where the card cannot hold the context (#70), most tiers that load get the model's own context
+  where the card cannot hold the context, most tiers that load get the model's own context
   where there is RAM for it: what a larger tier costs on a small card is then speed more than context.
 
 **Run it on a real card of each size**: a copy of the configuration with `VRAM_SIZES` that one size and its tiers

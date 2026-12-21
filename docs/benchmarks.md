@@ -461,14 +461,14 @@ NVFP4 (`draft_weights=auto` beside a BF16 target), its trees of 15 drafts (a bea
 first), chosen every round with its chains of 1 to 15 and lookup rounds by cost and acceptance; a round of 15 costs
 38.7 ms against plain decoding's 32.5 (SGLang: 34.7 ms a token plain). Pinned to its trees (`--cycle`), chat gives
 99.4 tok/s (3.93); without the chain first in the tree (pure best-first), 100.7 (4.00), which leaves the controller
-nothing to learn the chain's acceptance from. flyx's plain decoding is SGLang's +6% from the bf16 skinny GEMMs' interleaved
-spans (`kernels/gemm_decode.cu`): a block's warps read neighbouring 32-value spans of its rows instead of 16 streams a
-chunk apart, 24.6 -> 30.6 tok/s on this GPU (the 27B's decode GEMMs 1.1-1.35 -> 1.4-1.6 TB/s of 1.65 its copies reach).
+nothing to learn the chain's acceptance from. flyx's plain decoding is 6% faster than SGLang's: in its bf16 decode
+GEMMs (`kernels/gemm_decode.cu`) a block's warps read neighbouring 32-value spans of its rows, 1.4-1.6 TB/s of the 1.65
+this GPU's copies reach.
 
 ### Gemma 4's assistants: linears as stored or in NVFP4 (RTX PRO 6000, H100)
 
-Measured before the unified loader (#263) and not measured again since; the models and assistants below load on
-CUDA through their ModelTree ([models](models.md#gemma-4-on-cuda)).
+Measured on a build older than the loader CUDA uses now. The models and assistants below load there through their
+ModelTree ([models](models.md#gemma-4-on-cuda)).
 
 Under `draft_weights=auto` the CUDA backend keeps the float linears of an MTP drafter on its target's K/V as stored
 where the drafter is 512 wide or narrower, and reads a wider one's in NVFP4, as MTP's (`loader/bind.cpp`,
@@ -590,7 +590,7 @@ than SGLang. `mxfp8/q8` prefills as fast as `mxfp8` and decodes as fast as `q8`.
 Against the exact path's distributions (`bench/quality/kld`, `--activations exact` saved, 2048 positions of
 `bench/prompts/prompt_6k.txt` and `bench/quality/texts/zh.txt` from position 64, teacher forced: a 64-token prefill,
 then a round of one row a position, so `mxfp8/q8` differs from `q8` in those 64 positions' MXFP8 prefill alone),
-measured on a later build than the tables above (PR #72 at `49149511`). A few near ties dominate each mean: a change
+measured on another build than the tables above (`49149511`). A few near ties dominate each mean: a change
 of prefill bits alone moves them 20-30%, so the same top-1 is the steadier comparison of the modes:
 
 | `--activations` | KL | same top-1 |
@@ -621,7 +621,7 @@ python -I bench/ab/server_bench.py flyx_S.json --api sglang --json sglang_S.json
 ### RTX 5090
 
 One RTX 5090 in the cloud (32 GB, driver `595.112.07`), the same models, prompt sets, token ids and procedure as
-above: flyx at PR #72's `2de656fa` (CUDA 13.0, `120-real`), llama.cpp `2a8bf0f5` (CUDA 12.9, `-t 12`: the
+above: flyx `2de656fa` (CUDA 13.0, `120-real`), llama.cpp `2a8bf0f5` (CUDA 12.9, `-t 12`: the
 container's CPU quota), vLLM 0.34.0 and SGLang 0.5.23 (CUDA 12.9).
 
 Prefill, ms a prompt:
@@ -672,8 +672,8 @@ faster than SGLang; at 128K tokens each 19-27% faster.
 
 ## 5. Gemma 4 against llama.cpp, vLLM and SGLang (RTX PRO 6000)
 
-Measured before the unified loader (#263) and not measured again since; every row, E2B's and E4B's and those with
-the assistant included, loads on CUDA through its ModelTree ([models](models.md#gemma-4-on-cuda)).
+Measured on a build older than the loader CUDA uses now. Every row, E2B's and E4B's and those with the assistant
+included, loads there through its ModelTree ([models](models.md#gemma-4-on-cuda)).
 
 An RTX PRO 6000 Blackwell Server Edition in the cloud for each run (96 GB, driver `620.70.06`); flyx built with
 `cmake --preset dev -DFLYX_CUDA_ARCHS=120-real -DFLYX_STATIC_RUNTIME=ON -DFLYX_CUDA_LINEINFO=OFF`, CUDA 13.4's
@@ -925,10 +925,6 @@ rounds, and `0` WDDM paging (`1.49–1.56 GB` free VRAM) on a 3-prompt mixed set
 | **A100 PCIe** (40 GB) | 129.6 | 132.3 *(code)* | **324.4** *(4.74, 2.45×)* | 291.0 *(5.25)* | 239.7 *(6.29)* | 100% (`1,272/1,272` code; `1,591/1,591` chat) |
 | **RTX 5070 Ti** (16 GB) | — | 146.4 *(all3)* | **255.3** *(2.95, 1.74×)* | 216.6 *(3.26)* | 160.2 *(3.42)* | 100% (`768/768` across all 4 modes) |
 
-Repeat runs on the RTX 5070 Ti measured `252.1` (`auto`), `218.4` (`w7`), and `160.4 tok/s` (`w15`); a subsequent
-`v0.4.1` verification run with CUDA-graphed `gather_probe` on the same card measured `151.4` plain, `256.9` `auto`,
-`224.6` `w7`, and `169.2 tok/s` `w15` (`768/768` bit-exact, `0` ungraphed rounds).
-
 ### Muse-Glimmer-1.5-30B (`UD-IQ2_M`) + DFlash2
 
 Decode `tok/s` (greedy, `--kv fp8`; `tok/rd` and same-prompt-set speedup in parentheses where recorded). `chat_short`
@@ -943,12 +939,6 @@ A100); `Long4K` used 2 prompts of ~3.2K input tokens (`p=3204` on RTX 5090 / 409
 | **RTX 4090** (24 GB) | 66.6 → — | — → **255.0** | — → **129.3** | — | 100% (`234/234` plain==DF; `1,543/1,543` ship==tuned) |
 | **RTX 5070 Ti** (16 GB) | 59.2 → **112.9** *(2.78, 1.91×)* | 58.6 → **228.4** *(6.46, 3.90×)* | — | 57.2 → **117.6** *(3.18, 2.06×)* | 100% (`1,563/1,563` across all 3 sets; `0` ungraphed) |
 | **A100 PCIe** (40 GB) | 62.4 → **107.0** *(3.04, 1.72×)* | 62.0 → **172.7** *(5.75, 2.79×)* | 60.1 → **114.8** *(3.08, 1.91×)* | 59.4 → **92.8** *(2.89, 1.56×)* | 100% (`3,803/3,803` across all 4 sets) |
-
-Per-GPU tuning table impact on `Muse UD-IQ2_M`:
-- **RTX 5070 Ti** (`rtx5070ti.toml` vs `tuning=defaults`, same build): `chat_short` DFlash2 rose from `91.3` to `112.9 tok/s` (**+23.7%**), with `0` ungraphed rounds across `4K` and `32K Strata`.
-- **H100 SXM** (`h100sxm.toml` vs prior shipping table / defaults): `chat_short` DFlash2 `+14.6%`, `code_short` DFlash2 `+13.0%` (`+21.7%` vs `tuning=defaults`), `Long4K` DFlash2 `+16.3%`, `32K Strata` DFlash2 `+14.7%`.
-- **A100 PCIe** (`a100pcie40gb.toml` vs prior shipping table / defaults): `chat_short` DFlash2 `+6.7%`, `code_short` DFlash2 `+12.8%` vs `tuning=defaults`, `32K Strata` DFlash2 `+6.0%`.
-- **RTX 5090** (`rtx5090.toml` + `v0.4.1` sandwich-norm kernels vs pre-`v0.4.1` `main`): `code_short` DFlash2 `+7.3%` (`378.1 → 405.6 tok/s`), `Long4K` DFlash2 `+9.5%` (`189.0 → 206.9 tok/s`).
 
 ### Muse-Glimmer-1.5-30B (`INT4-Q4_K`) + DFlash2
 
@@ -1125,7 +1115,7 @@ python -I bench/ab/chat_bench.py URL prefill P/prompt_6k.txt --parts 6 --label p
 | `bench/replay/agent_replay.py` | Multi-turn tool-using OpenAI replay measuring recomputed prompt tokens and TTFT p50/p95. |
 | `bench/replay/record_proxy.py`, `bench/replay/fetch_prompts.py` | A real Claude Code session recorded: a proxy between Claude Code and `flyx serve` that passes every stream through as it comes and writes each `/v1/messages` request (its `kind`: main, auxiliary, subagent, compaction, `count_tokens`) to a JSONL trace (`record_proxy.py --upstream URL --out trace.jsonl`); `fetch_prompts.py record --prompt NAME --upstream URL --out trace.jsonl` runs a multi-turn `claude -p` session on one of five coding prompts of `abilzerian/LLM-Prompt-Library` (MIT; fetched at a pinned commit, SHA-256 checked, into a cache outside the repository, never kept here) in a clone of this repository at a fixed commit. |
 | `bench/replay/trace_replay.py` | Such a trace replayed as a deterministic benchmark: every request sent again with `max_tokens` N, `ignore_eos`, a fixed `seed` (preserving realistic recorded/default sampling and `thinking`; optional `--greedy`), streamed; per turn TTFT, engine prefill and decode (the request log's, by message id), e2e, tokens and a SHA-256 of the reply; `--abba --runs 5 --a-cmd ... --b-cmd ...` runs two builds on fresh servers in ABBA order; `--compare A B [--aa-baseline X Y]` fails when any reply differs and calls a regression where a median (TTFT, prefill, decode tok/s, e2e) is worse by more than max(A/A noise, `--threshold-pct` 1%), with a markdown table for a PR. |
-| `cuda_bench` | Kernel microbenchmarks (`gemm`, `skinny`, `planes`, `planes4`, `fp4`, `decode`, `tc`, `tcg`, `w4a4`, `place`, `pick`, `gdn`, `attn`, `flash`, `flash_pack`, `relflash`, `relround`, `mlp`, `blocks`, `q8runs`, `passtiles`, `rounds`, `group`, `moe`, `moe_pass`, `route`, `moe_prefill`, `sublayer`, `loopctl`, `strata`, `mma`, `host_read`, `graphs`; `cuda_bench tcg [ROWS...]`: the prefill GEMM's configurations on Gemma 4's dense shapes at a short prompt's rows; `cuda_bench flash NH NKV TOKENS CHUNK [HD [WINDOW]]`: prefill attention of one prompt in passes of CHUNK rows, WINDOW > 0 a sliding window of that many keys (binary16 cache alone); `cuda_bench flash_pack` (the same arguments): `flash`'s passes on the per-head prefill attention kernel, a query head a block against two query heads of a KV head a block (GQA packing), ms each way and whether both gave the same bits; `cuda_bench moe_prefill [gptoss\|q8_0\|mxfp4\|bf16] [ROWS...]`: experts in prefill passes, each model's activation fused, Gemma 4 26B-A4B's and gpt-oss-20b's; `cuda_bench place KMAX [unlisted:]NxK...`: the 1..16-row GEMMs at 8 placements of a session's scratch, with the driver's shared memory carveout and with `skinny_l1`, the one the table's rule gives marked; `unlisted:` as a shape no table lists) and tuning table generator (`cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]`; NxK: a model's bf16 GEMMs alone, for a table that inherits the rest). |
+| `cuda_bench` | Kernel microbenchmarks: GEMMs, attention, MoE layers, recurrences, heads, the hardware's peaks; `cuda_bench help` lists them with their arguments. `cuda_bench tune [FAMILIES] [FILE.gguf...] [NxK...]` measures a GPU's tuning table (NxK: a model's bf16 GEMMs alone, for a table that inherits the rest). |
 | `bench/quality/kld` | Next-token distributions on texts fed token by token (teacher forcing), against another setting's or llama.cpp's: KL divergence (mean, p90, p99), the same top-1 and both perplexities. Against another setting: `kld MODEL --text FILE [--text FILE ...] --start S --tokens N --save REF.bin`, then the same with the other setting and `--ref REF.bin`. Against llama.cpp on the same model file: `llama-perplexity -m MODEL -f TEXT -c 512 --kl-divergence-base llama.kld` (TEXT of at least twice `-c` tokens), then `kld MODEL --ref-llama-cpp llama.kld`: each of the file's chunks through flyx from its first token (the bos where llama.cpp's vocabulary adds one), its second half compared position by position; the KL is D(llama.cpp || flyx) over the entries above log-probability -16, as `llama-perplexity --kl-divergence` sums it, and llama.cpp's perplexity is the file's as it reads it (a next token below the floor counts as the floor). The file's layout is llama.cpp `075e6c75`'s; a file whose size its header does not give is refused, and a KL number goes with llama.cpp's commit and both command lines. With `--image` (a reply teacher forced after an image and `--prompt`) it prints each image's tokens in the prompt against its tokens at its own size: an image gets at most half of what the context leaves a prompt, so at the default context (2048) one of more than 888 tokens is shrunk; give `--ctx` room (another engine's context) where the comparison is with an engine that takes it whole. |
 | `tree_bench` | Speculative tree verification latency and acceptance: `tree_bench MODEL [--ctx-at P] [--widths 1,15,31,63] [--drafted T]` (every width timed from the same context; trees of up to 63 drafts where the backend lowers them). |
 | `flyx bench --prompts` | A prompt set (`{"question"}`, `{"messages"}` or `{"ids"}` a line), every prompt's tokens and rounds in the `--json` record: `flyx bench MODEL --prompts FILE.jsonl [--suffix S] [--limit N] --json OUT.json`. |
