@@ -10,8 +10,9 @@
 namespace flyx::cuda {
 
 // Standard LayerNorm: y = (x - mean) * rsqrt(var + eps) * (w ? w : 1) + (b ? b : 0) per row.
+// L: launched with its options (a programmatic dependent under pdl), else plainly on st.
 void layernorm(const float* x, int ldx, const float* w, const float* b, float eps, float* y, int ldy, int rows, int n,
-               cudaStream_t st);
+               cudaStream_t st, const Launch* L = nullptr);
 // y[r, c] += b[c] for r < rows, c < cols.
 void add_bias(float* y, int ldy, const float* b, int rows, int cols, cudaStream_t st);
 // x[r, c] += scale ? y[r, c] * scale[c] : y[r, c] (plain residual or LayerScale).

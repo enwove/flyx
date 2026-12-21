@@ -14,6 +14,7 @@
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
+#include "backends/cuda/kernels/norm.cuh"
 #include "backends/cuda/variants/gdn_tuning.h"
 #include <type_traits>
 #include <cooperative_groups.h>
@@ -2802,15 +2803,84 @@ __global__ void __launch_bounds__(128)
   }
 }
 
+// k_gdp_gated_norm's operations and sums on heads of U whole groups of 32 values, U = 1 to 4 (the same bits): a thread
+// four consecutive values of a head, asked for together (o's, z's; the weights, which no kernel writes, while the
+// kernel before still runs), a warp 4 / U heads (U = 3: one).  Lane xors 4, 2, 1 and the thread's own four values are
+// warp_sum's tree of a group, lane xors 16 and 8 block4_sum of the head's groups.
+template <int U, NormStage STAGE>
+__global__ void __launch_bounds__(128)
+    k_gdp_gated_norm4(const float* o, int ld_o, const float* z, int ld_z, const float* __restrict__ w, float eps,
+                      Out y, int nv, int rows, bool sigmoid_output, bool gate_first, bool norm_per_head) {
+  constexpr int DV = 32 * U, SPAN = U == 3 ? 4 : U, HW = 4 / SPAN;  // heads a warp, 8 SPAN threads a head
+  const int tid = int(threadIdx.x), j = 4 * (tid % (8 * SPAN));
+  const int pair = int(blockIdx.x) * 4 * HW + tid / (8 * SPAN);
+  const bool in = pair < rows * nv && j < DV;
+  const int r = pair / nv, h = pair - r * nv, at = h * DV + j;
+  float4 wj = make_float4(0.f, 0.f, 0.f, 0.f), ov = wj, zv = wj;
+  if (in) wj = *reinterpret_cast<const float4*>(w + (norm_per_head ? at : j));
+  pdl_wait();
+  pdl_trigger();
+  if (in) {
+    ov = *reinterpret_cast<const float4*>(o + size_t(r) * ld_o + at);
+    zv = *reinterpret_cast<const float4*>(z + size_t(r) * ld_z + at);
+  }
+  float x[4] = {ov.x, ov.y, ov.z, ov.w}, az[4] = {zv.x, zv.y, zv.z, zv.w}, s[4];
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    az[e] = sigmoid_output ? 1.f / (1.f + expf(-az[e])) : silu(az[e]);
+    if (gate_first) x[e] = __fmul_rn(x[e], az[e]);
+    s[e] = __fmul_rn(x[e], x[e]);
+  }
+#pragma unroll
+  for (int off = 4; off; off >>= 1)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) s[e] = __fadd_rn(s[e], __shfl_xor_sync(0xffffffffu, s[e], off));
+  float sum = __fadd_rn(__fadd_rn(s[0], s[2]), __fadd_rn(s[1], s[3]));
+  if constexpr (SPAN == 4) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 16));
+  if constexpr (SPAN >= 2) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 8));
+  const float inv = rsqrtf(sum / DV + eps);
+  const float wv[4] = {wj.x, wj.y, wj.z, wj.w};
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    x[e] = __fmul_rn(__fmul_rn(x[e], inv), wv[e]);
+    if (!gate_first) x[e] = __fmul_rn(x[e], az[e]);
+  }
+  store_norm_vec4<STAGE>(y, r, nv * DV, nv * DV, at, x[0], x[1], x[2], x[3], in);
+}
+
+// Whether k_gdp_gated_norm4 takes the rows: heads of whole groups, rows and weights aligned in fours.
+bool gdp_gated_norm4_takes(const float* o, int ld_o, const float* z, int ld_z, const float* w, const Out& y,
+                           const GdnDims& d) {
+  return d.dv % 32 == 0 && ld_o % 4 == 0 && ld_z % 4 == 0 && norm_aligned(o, 16) && norm_aligned(z, 16) &&
+         norm_aligned(w, 16) && norm_out_aligned_vec4(y, norm_stage_of(y), d.nv * d.dv, d.nv * d.dv);
+}
+
 void launch_gdp_gated_norm(const float* o, int ld_o, const float* z, int ld_z, const float* w, float eps, Out y,
-                           int rows, const GdnDims& d, cudaStream_t st) {
+                           int rows, const GdnDims& d, cudaStream_t st, const Launch* L = nullptr) {
   if (d.dv < 1 || d.dv > 128 || (y.q8 && d.dv % 32))
     throw std::logic_error("gdp_gated_norm: value heads of up to 128 values (8-bit rows: a multiple of 32)");
   if (rows <= 0) return;
   if (int64_t(rows) * d.nv > 0x7ffffff0LL) throw std::runtime_error("gdp_gated_norm: too many (row, head) pairs");
   const dim3 grid(unsigned(ceil_div(rows * d.nv, 4)));
   const bool sig = d.sigmoid_output != 0, first = d.gate_first != 0, per_head = d.norm_per_head != 0;
-  switch (ceil_div(d.dv, 32)) {
+  const int groups = ceil_div(d.dv, 32);
+  if (gdp_gated_norm4_takes(o, ld_o, z, ld_z, w, y, d)) {
+    const dim3 grid4(unsigned(ceil_div(rows * d.nv, groups == 1 ? 16 : groups == 2 ? 8 : 4)));
+    auto run = [&](auto u, auto stage) {
+      launch_dependent_if(L && opts(*L).pdl, k_gdp_gated_norm4<decltype(u)::value, decltype(stage)::value>, grid4,
+                          dim3(128), 0, -1, st, o, ld_o, z, ld_z, w, eps, y, d.nv, rows, sig, first, per_head);
+    };
+    norm_stage_visit(norm_stage_of(y), [&](auto stage) {
+      switch (groups) {
+        case 1: return run(std::integral_constant<int, 1>{}, stage);
+        case 2: return run(std::integral_constant<int, 2>{}, stage);
+        case 3: return run(std::integral_constant<int, 3>{}, stage);
+        default: return run(std::integral_constant<int, 4>{}, stage);
+      }
+    });
+    return;
+  }
+  switch (groups) {
     case 1:
       k_gdp_gated_norm<1><<<grid, 128, 0, st>>>(o, ld_o, z, ld_z, w, eps, y, d.nv, d.dv, rows, sig, first, per_head);
       break;
@@ -2834,7 +2904,7 @@ void gdp_gated_norm(const float* o, int ld_o, const float* z, int ld_z, const fl
 
 void gdp_gated_norm_split(const float* o, int ld_o, const float* z, int ld_z, const float* w, float eps, int rows,
                           GdnDims d, const Launch& L, bool q8) {
-  launch_gdp_gated_norm(o, ld_o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), rows, d, L.st);
+  launch_gdp_gated_norm(o, ld_o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), rows, d, L.st, &L);
 }
 
 // ---- the gated delta product's prefill on gdn_chunk's pseudo-rows (ABI 142) ----------------------------------------

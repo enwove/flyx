@@ -571,6 +571,7 @@ void test_gdp_recur();
 void test_gdp_round();
 void test_gdp_tree_fold();
 void test_gdp_gated_norm();
+void test_gdp_gated_norm_fours();
 void test_gdp_prefill();
 void test_gdp_chunk_extreme();
 // ---- ABI 142: DSA (op_test_nemochonk_dsa.cu) ----

@@ -389,6 +389,7 @@ void run_shard_nemochonk() {
   test_gdp_round();
   test_gdp_tree_fold();
   test_gdp_gated_norm();
+  test_gdp_gated_norm_fours();
   test_gdp_prefill();
   test_gdp_chunk_extreme();
   // the decay floor at one update: the gated delta net's kernels and its one-kernel round in both forms, and

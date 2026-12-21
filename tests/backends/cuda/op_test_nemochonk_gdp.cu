@@ -878,6 +878,68 @@ void test_gdp_gated_norm() {
   }
 }
 
+// The gated norm on rows and weights aligned in fours (four values a thread) against float64, and the bits of the same
+// rows apart by an odd number of values (a value a thread), plain, into the split and in 8 bits.
+void test_gdp_gated_norm_fours() {
+  std::printf("gated delta product: the gated norm in fours\n");
+  for (const GdnDims base : {GdnDims{4, 4, 128, 64, 4}, GdnDims{2, 2, 32, 128, 4}, GdnDims{2, 2, 32, 96, 4},
+                             GdnDims{4, 4, 32, 32, 4}, GdnDims{24, 24, 128, 64, 4}})
+    for (const int rows : {1, 5, 16, 40}) {
+      seed("gdp gated norm in fours", base.nv, base.dv, rows);
+      const int nv = base.nv, dv = base.dv, vd = nv * dv, ld4 = 2 * vd, ld1 = 2 * vd + 3;
+      const size_t n = size_t(rows) * vd;
+      const Vec o = as_float(randv(n)), z = as_float(randv(size_t(rows) * ld4, 2.0)), w = as_float(randv(size_t(vd)));
+      float *d_o = up(o), *dz4 = up(z), *dz1 = dev<float>(size_t(rows) * ld1), *dw = up(w), *y4 = dev<float>(n),
+            *y1 = dev<float>(n);
+      CK(cudaMemcpy2D(dz1, size_t(ld1) * sizeof(float), dz4, size_t(ld4) * sizeof(float), size_t(vd) * sizeof(float),
+                      rows, cudaMemcpyDeviceToDevice));
+      for (const int form : {0, 1, 2, 3, 4, 5, 6, 7}) {
+        GdnDims d = base;
+        d.updates = 3;
+        d.gate_first = form & 1;
+        d.norm_per_head = form >> 1 & 1;
+        d.sigmoid_output = form >> 2;
+        const std::string tag = std::string(" (") + (d.gate_first ? "gate first" : "gate after") +
+                                (d.norm_per_head ? ", a weight a head" : ", one weight") +
+                                (d.sigmoid_output ? ", sigmoid" : ", silu") + ", " + std::to_string(nv) + " x " +
+                                std::to_string(dv) + ", " + std::to_string(rows) + " rows)";
+        Vec want(n);
+        for (int r = 0; r < rows; ++r)
+          for (int h = 0; h < nv; ++h)
+            ops::gdn_out_norm(&o[size_t(r) * vd + size_t(h) * dv], &z[size_t(r) * ld4 + size_t(h) * dv],
+                              &w[d.norm_per_head ? size_t(h) * dv : 0], dv, 1e-6, d.gate_first != 0,
+                              d.sigmoid_output != 0, &want[size_t(r) * vd + size_t(h) * dv]);
+        gdp_gated_norm(d_o, vd, dz4, ld4, dw, 1e-6f, y4, rows, d, 0);
+        expect("in fours" + tag, down(y4, n), want, 1e-5);
+        gdp_gated_norm(d_o, vd, dz1, ld1, dw, 1e-6f, y1, rows, d, 0);
+        check(raw_bytes(y4, n) == raw_bytes(y1, n), "in fours: the bits of one by one" + tag);
+        const Out s = split_out(TL, rows, vd);
+        auto planes = [&] {  // what the split holds, overwritten after
+          std::vector<unsigned char> all;
+          auto add = [&](auto* p) {
+            if (!p) return;
+            const auto b = raw_bytes(p, n);
+            all.insert(all.end(), b.begin(), b.end());
+            CK(cudaMemset(p, 0x55, n * sizeof(*p)));
+          };
+          add(s.hi), add(s.mid), add(s.lo), add(s.f32);
+          return all;
+        };
+        planes();
+        gdp_gated_norm_split(d_o, vd, dz4, ld4, dw, 1e-6f, rows, d, TL);
+        const auto split4 = planes();
+        gdp_gated_norm_split(d_o, vd, dz1, ld1, dw, 1e-6f, rows, d, TL);
+        check(planes() == split4, "in fours into the split: the bits of one by one" + tag);
+        gdp_gated_norm_split(d_o, vd, dz4, ld4, dw, 1e-6f, rows, d, TL, true);
+        const Q8Rows fours = q8_rows(rows, vd);
+        CK(cudaMemset(TL.scratch->q8, 0x55, n));
+        gdp_gated_norm_split(d_o, vd, dz1, ld1, dw, 1e-6f, rows, d, TL, true);
+        check(q8_rows(rows, vd) == fours, "in fours in 8 bits: the bits of one by one" + tag);
+      }
+      for (float* p : {d_o, dz4, dz1, dw, y4, y1}) CK(cudaFree(p));
+    }
+}
+
 void test_gdp_prefill() {
   gdp_prefill_case(gdp_dims(4, 128, 64, 4, -20.f), 150, 64, 96, false, 1e-2);  // Flash's heads and floor
   gdp_prefill_case(gdp_dims(4, 128, 64, 4, 0.f), 300, 0, 160, false, 1e-2);    // Nano's (no floor), a longer pass

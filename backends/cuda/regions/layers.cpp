@@ -864,7 +864,7 @@ void dsa_inputs(const RowView& rv, const AttnBlock& a, const float* x, int R) {
     rmsnorm(x, H, a.norm.w, a.norm.offset, a.norm.eps, rv.b.h, H, R, H, L.st);
     xn = rv.b.h;
   }
-  layernorm(xn, H, a.iq_norm.w, a.iq_norm.b, a.iq_norm.eps, rv.b.act, H, R, H, L.st);
+  layernorm(xn, H, a.iq_norm.w, a.iq_norm.b, a.iq_norm.eps, rv.b.act, H, R, H, L.st, &L);
   gemm(rv.b.act, H, a.index_in, Q * a.index_dim, H, rv.b.index_proj, width, R, false, L);
   float* w = rv.b.index_proj + size_t(Q) * a.index_dim;
   if (!a.index_w.round.f32 && !a.index_w.round.b16) gemm(xn, H, a.index_w, Q, H, w, width, R, false, L);

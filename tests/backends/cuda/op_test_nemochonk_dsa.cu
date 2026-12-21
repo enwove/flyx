@@ -142,6 +142,24 @@ static void dsa_query_layernorm() {
               "query input layernorm n=" + std::to_string(n) + ": a row alone == among 37, bit for bit");
     for (float* ptr : {dx, dw, db, dy, dy1}) CK(cudaFree(ptr));
   }
+  // rows and weights aligned in fours (up to 4096 values: four a thread) and one value off: the same bits
+  for (int n : {128, 1152, 3072, 4096}) {
+    seed("layernorm in fours", n);
+    const int rows = 5;
+    const Vec x = dsa_f32(randv(size_t(rows) * n)), w = dsa_f32(randv(size_t(n))), b = dsa_f32(randv(size_t(n)));
+    Vec want(x.size());
+    for (int r = 0; r < rows; ++r)
+      ops::layernorm(x.data() + size_t(r) * n, w.data(), b.data(), n, 1e-5, want.data() + size_t(r) * n);
+    float *dx = up(x), *dw = up(w), *db = up(b), *dy = dev<float>(x.size() + 1), *off = dev<float>(x.size() + 1);
+    CK(cudaMemcpy(off + 1, dx, x.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+    layernorm(dx, n, dw, db, 1e-5f, dy, n, rows, n, 0, &TL);
+    expect("layernorm in fours n=" + std::to_string(n), down(dy, x.size()), want, 1e-5);
+    const auto fours = dsa_bytes(dy, x.size() * 4);
+    layernorm(off + 1, n, dw, db, 1e-5f, dy + 1, n, rows, n, 0, &TL);
+    dsa_check(dsa_bytes(dy + 1, x.size() * 4) == fours,
+              "layernorm n=" + std::to_string(n) + ": rows off 16 bytes, the same bits");
+    for (float* ptr : {dx, dw, db, dy, off}) CK(cudaFree(ptr));
+  }
 }
 
 // The DSA key write of rows of Q query heads and a key of D (proj's layout), at key_bits 16 (a binary16 cache) or 32
