@@ -65,6 +65,9 @@ struct UnfoldedVisit {
   interfaces::KvCache kv_draft_spec{};
   bool has_recurrent = false;
   interfaces::RecurrentState recurrent_spec{};
+  // The visit whose kv_exact this visit's attention reads, holding none of its own (ModelTreeBuilder::add_kv_source);
+  // -1: its own, or none.
+  int kv_source_visit = -1;
 };
 
 // Complete unfolded view of a ModuleNode tree in execution order.
@@ -140,6 +143,10 @@ class ModelTreeBuilder {
   // Attach kv_exact (and optional rebuildable 2-bit kv_draft on global layers) to an attention leaf.
   static void add_kv_states(interfaces::ModuleNode& attn, const interfaces::KvCache& exact_kv,
                             bool attach_rebuildable_draft_2bit = true);
+
+  // Declare that an attention leaf reads the kv_exact of physical layer `source_layer`'s attention (an input port:
+  // it holds no cache and writes none).  Its visit's steps read the planes of the last visit of that layer before it.
+  static void add_kv_source(interfaces::ModuleNode& attn, const interfaces::KvCache& source_kv, int source_layer);
 
   // Attach a persistent recurrent state (ShortConv, GDN, etc.) to a layer leaf.
   static void add_recurrent_state(interfaces::ModuleNode& attn, std::string name,

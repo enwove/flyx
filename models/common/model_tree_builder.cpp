@@ -165,6 +165,11 @@ void ModelTreeBuilder::add_kv_states(ModuleNode& attn, const KvCache& exact_kv, 
   }
 }
 
+void ModelTreeBuilder::add_kv_source(ModuleNode& attn, const KvCache& source_kv, int source_layer) {
+  attn.inputs.push_back({"kv_exact", source_kv, ObjectKind::kv_exact, true, source_layer,
+                         interfaces::ObjectScope::session});
+}
+
 void ModelTreeBuilder::add_recurrent_state(ModuleNode& attn, std::string name, const RecurrentState& state) {
   attn.states.push_back({std::move(name), state, ObjectKind::recurrent_state, true, 0});
 }
@@ -270,6 +275,17 @@ UnfoldedTree unfold_model_tree(const ModuleNode& tree) {
           uv.has_recurrent = true;
           uv.recurrent_spec = std::get<RecurrentState>(st.data);
         }
+      }
+      // A cache another layer's attention holds (add_kv_source): the last visit of that layer before this one.
+      for (const auto& in : attn->inputs) {
+        if (in.object_kind != ObjectKind::kv_exact || !std::holds_alternative<KvCache>(in.data)) continue;
+        if (uv.has_kv)
+          throw std::invalid_argument("model tree: " + attn->name + " holds a K/V cache and reads another layer's");
+        for (auto it = out.visits.rbegin(); it != out.visits.rend() && uv.kv_source_visit < 0; ++it)
+          if (it->physical_layer == in.part && it->has_kv) uv.kv_source_visit = it->visit;
+        if (uv.kv_source_visit < 0)
+          throw std::invalid_argument("model tree: " + attn->name + " reads the K/V of layer " +
+                                      std::to_string(in.part) + ", which no visit before it holds");
       }
     }
 
@@ -796,15 +812,22 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           !prefill && req.kv_indexed && uv.has_kv && uv.kv_spec.is_global() && kv_draft_obj[size_t(v)] >= 0;
       const double sparse_ratio =
           visit_indexed ? kv_draft_specs[size_t(v)].sparse_read_ratio(std::max<int64_t>(ctx.pos_end, 1)) : 1.0;
-      if (uv.has_kv && kv_obj[size_t(v)] >= 0) {
-        const uint64_t rb = uv.kv_spec.row_bytes(req);
-        const auto [prow, srow] = kv_plane_rows(uv.kv_spec.n_kv, uv.kv_spec.head_dim, uv.kv_spec.format(req));
-        const uint64_t scale_base = uint64_t(std::max<int64_t>(uv.kv_spec.total_slots(req), 0)) * prow;
-        for (const ValidSpan& sp : uv.kv_spec.valid_spans(req, ctx)) {
+      // The planes of visit `owner`'s cache over the positions this step's rows attend: read and written by the
+      // visit that holds them, read alone (what its owner wrote this pass among them) by one whose attention reads
+      // another layer's (kv_source_visit).
+      auto add_plane_uses = [&](int owner, bool writes) {
+        const UnfoldedVisit& ov = visits[size_t(owner)];
+        if (!ov.has_kv || kv_obj[size_t(owner)] < 0) return;
+        const uint64_t rb = ov.kv_spec.row_bytes(req);
+        const auto [prow, srow] = kv_plane_rows(ov.kv_spec.n_kv, ov.kv_spec.head_dim, ov.kv_spec.format(req));
+        const uint64_t scale_base = uint64_t(std::max<int64_t>(ov.kv_spec.total_slots(req), 0)) * prow;
+        for (const ValidSpan& sp : ov.kv_spec.valid_spans(req, ctx)) {
           if (rb == 0) continue;
+          const bool has_write = writes && sp.has_write;
           const int64_t slot_begin = int64_t(sp.offset / rb), len = int64_t(sp.bytes / rb);
-          const int64_t w_begin = int64_t(sp.write_offset / rb), w_len = int64_t(sp.write_bytes / rb);
-          for (int object : {kv_obj[size_t(v)], kv_obj_v[size_t(v)]}) {
+          const int64_t w_begin = has_write ? int64_t(sp.write_offset / rb) : slot_begin;
+          const int64_t w_len = has_write ? int64_t(sp.write_bytes / rb) : 0;
+          for (int object : {kv_obj[size_t(owner)], kv_obj_v[size_t(owner)]}) {
             for (int plane = 0; plane < 2; ++plane) {
               if (plane == 1 && srow == 0) continue;
               const uint64_t row = plane == 0 ? prow : srow;
@@ -815,12 +838,14 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
                   visit_indexed ? std::max<uint64_t>(std::max<uint64_t>(row, w_bytes),
                                                      uint64_t(std::ceil(double(use_bytes) * sparse_ratio)))
                                 : 0;
-              st.uses.push_back({object, 0, use_bytes, sp.has_write ? Access::read_write : Access::read, w_bytes,
+              st.uses.push_back({object, 0, use_bytes, has_write ? Access::read_write : Access::read, w_bytes,
                                  sparse_in_place, base + uint64_t(slot_begin) * row, base + uint64_t(w_begin) * row});
             }
           }
         }
-      }
+      };
+      add_plane_uses(v, /*writes=*/true);
+      if (uv.kv_source_visit >= 0) add_plane_uses(uv.kv_source_visit, /*writes=*/false);
       if (kv_draft_obj[size_t(v)] >= 0 && (visit_indexed || !kv_draft_specs[size_t(v)].rebuildable_from_kv)) {
         for (const ValidSpan& sp : kv_draft_specs[size_t(v)].valid_spans(req, ctx)) {
           st.uses.push_back({kv_draft_obj[size_t(v)], sp.slice, sp.bytes,

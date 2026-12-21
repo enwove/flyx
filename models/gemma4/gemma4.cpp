@@ -309,11 +309,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     add_drafter(kind, blk, reach);
   }
   finish(H, c.vocab);
-  std::string refusal;
-  if (P || std::any_of(c.layers.begin(), c.layers.end(), [](const Layer& l) { return l.kv_source >= 0; }))
-    refusal = "per-layer inputs and layers reading another's K/V (E2B, E4B) are not in its tree yet";
-  init_decoder_tree_pairs("gemma4", embed_, head_, layers_, /*paged_copy=*/false, /*require_kv_geometry=*/true,
-                          std::move(refusal));
+  init_decoder_tree_pairs("gemma4", embed_, head_, layers_, /*paged_copy=*/false, /*require_kv_geometry=*/true);
   return true;
 }
 

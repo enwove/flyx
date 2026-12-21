@@ -17,17 +17,9 @@ class DecoderTreeModel : public Model {
  public:
   using Model::Model;
 
-  const interfaces::ModuleNode* model_tree() const override {
-    return tree_refusal_.empty() ? tree_.tree(desc(), tree_spec()) : nullptr;
-  }
-  std::string model_tree_refusal() const override { return tree_refusal_; }
+  const interfaces::ModuleNode* model_tree() const override { return tree_.tree(desc(), tree_spec()); }
   interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
                                                        const interfaces::ManifestGenOptions& opts = {}) const override {
-    if (!tree_refusal_.empty()) {
-      interfaces::GeneratedManifest refused;
-      refused.manifest.refusal = "no model tree: " + tree_refusal_;
-      return refused;
-    }
     return tree_.manifest(desc(), tree_spec(), request, opts);
   }
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override {
@@ -36,8 +28,7 @@ class DecoderTreeModel : public Model {
 
  protected:
   void init_decoder_tree(std::string name, int embed_block, int head_block, std::vector<int> mixers,
-                         std::vector<int> ffns, bool paged_copy = false, bool require_kv_geometry = true,
-                         std::string refusal = {}) {
+                         std::vector<int> ffns, bool paged_copy = false, bool require_kv_geometry = true) {
     tree_name_ = std::move(name);
     tree_embed_ = embed_block;
     tree_head_ = head_block;
@@ -46,11 +37,10 @@ class DecoderTreeModel : public Model {
     tree_pass_ = make_pass_layers(desc(), embed_block, head_block);
     tree_paged_copy_ = paged_copy;
     tree_require_kv_geometry_ = require_kv_geometry;
-    tree_refusal_ = std::move(refusal);
   }
 
   void init_decoder_tree_pairs(std::string name, int embed_block, int head_block, std::span<const int> layers,
-                               bool paged_copy = false, bool require_kv_geometry = true, std::string refusal = {}) {
+                               bool paged_copy = false, bool require_kv_geometry = true) {
     std::vector<int> mixers, ffns;
     mixers.reserve(layers.size() / 2);
     ffns.reserve(layers.size() / 2);
@@ -59,7 +49,7 @@ class DecoderTreeModel : public Model {
       ffns.push_back(layers[i + 1]);
     }
     init_decoder_tree(std::move(name), embed_block, head_block, std::move(mixers), std::move(ffns), paged_copy,
-                      require_kv_geometry, std::move(refusal));
+                      require_kv_geometry);
   }
 
   const interfaces::ModelPassLayers& tree_pass() const { return tree_pass_; }
@@ -114,7 +104,6 @@ class DecoderTreeModel : public Model {
   interfaces::ModelPassLayers tree_pass_{};
   bool tree_paged_copy_ = false;
   bool tree_require_kv_geometry_ = true;
-  std::string tree_refusal_;
   DecoderTree tree_;
 };
 

@@ -752,6 +752,8 @@ struct KvBuf {
   // Class 2 (paged K/V & KV draft indexer): table ids, byte offsets, host-read flags, and lazy materialization
   // watermark for step-level pointer rebinding into the streaming arena / shared pool / pinned host backing.
   int paged_visit = -1;
+  // The visits whose attention reads these planes and holds none (kv_shared blocks): their steps rebind them too.
+  std::vector<int> paged_read_visits;
   int paged_k_id = -1;
   int paged_v_id = -1;
   size_t paged_k_scale_off = 0;
