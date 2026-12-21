@@ -736,8 +736,10 @@ bool gemm_fp4_glu_takes(const float* x, int ldx, const bf16* out, int I, int K, 
 // A round's NVFP4 GEMM of any number of rows, every row's bits those of the 1..16-row kernels (the shape's K
 // partition): 17..64 rows (staged in the scratch's prefill rows) decode each span of weights once for up to four
 // tiles of 16 rows (k_gemm_skinny_fp4_mt);
-// more, or a configuration it is not compiled for, 16 rows at a time.  For rounds of large trees (phase 2).  cfg:
-// a 1..16-row configuration (tests), -1 the shape's for 9..16 rows.
+// more, or a configuration it is not compiled for, 16 rows at a time.  Rows gemm_fp4 keeps from those kernels (a K
+// that is no multiple of 64, an odd stride, rows not 8-byte aligned) go through gemm_fp4, 16 rows at a time, whatever
+// cfg: with such a K on gemm_fp4_mma, each row the bits it has alone.  For rounds of large trees (phase 2).  cfg: a
+// 1..16-row configuration (tests), -1 the shape's for 9..16 rows.
 void gemm_fp4_rows(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
                    float* y, int ldy, int rows, bool accumulate, const Launch& L, int cfg = -1);
 void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y,

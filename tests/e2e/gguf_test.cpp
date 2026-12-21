@@ -1131,7 +1131,8 @@ void gemma4_assistant(const std::string& dir, const std::string& backend) {
 
 // The tiny Gemma 4's weights from transformers' layout through python/convert (tiny_gemma4.flyx: float32, the blocks'
 // values) give transformers' tokens; its MLPs in NVFP4 as NVIDIA's checkpoints (tiny_gemma4_nvfp4.flyx) decode as
-// their own plain decoding under prompt lookup and the assistant, and the float64 backend's tokens teacher forced.
+// their own plain decoding under prompt lookup, the assistant and, on CUDA, wide lookup rounds of 31 to 63 drafts
+// (wide=1), and the float64 backend's tokens teacher forced.
 void gemma4_flyx(const std::string& dir, const std::string& backend) {
   std::ifstream f(dir + "/golden_gemma4.json");
   const json golden = json::parse(f);
@@ -1162,6 +1163,23 @@ void gemma4_flyx(const std::string& dir, const std::string& backend) {
       check(agree >= 20, "tiny gemma4 NVFP4: teacher forced, the float64 backend's tokens at " +
                              std::to_string(agree) + " of 24 places");
     }
+  }
+  if (backend != "cpu_ref") {
+    // Wide lookup rounds (wide_lookup_walk): the MLPs' down projections read 96 inputs, a K the 1..16-row NVFP4
+    // configurations do not take.
+    const auto p = golden.at("cases")[0].at("prompt").get<std::vector<int32_t>>();
+    auto fp4_wide = engine(fp4, backend, {.speculative = true, .drafter = "none", .options = "wide=1",
+                                          .activations = "exact", .lookup = true});
+    const std::vector<int32_t> ref = tokens_of(*fp4_plain, p, 200);
+    Session s(fp4_wide.get());
+    std::string error;
+    if (!s.init(&error)) throw std::runtime_error(error);
+    generate_tokens(s, p, 1);  // the prompt and ref[0], the next round's anchor
+    const WideWalk walk = wide_lookup_walk(*fp4_wide, s, p, ref);
+    check(walk.launched && walk.same && walk.rounds >= 4 && walk.longest == FLYX_MAX_WIDE_ROWS - 1 && walk.cut > 0,
+          "tiny gemma4 NVFP4: wide lookup rounds of 31 to 63 drafts give plain decoding's tokens (" +
+              std::to_string(walk.rounds) + " rounds; " + std::to_string(walk.longest) + " accepted at most, " +
+              std::to_string(walk.cut) + " cut at a wrong draft)");
   }
 }
 
