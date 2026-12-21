@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include "backends/cuda/kernels/launchers/types.cuh"
 
@@ -170,6 +171,48 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
                size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, const float* gw, float eps,
                GdnBufs bufs, const DevParams* P, int rows, float* y, const Launch& L, bool q8 = false,
                int total_rows = 0, int row_offset = 0, float* also = nullptr, const TreeRows* tree = nullptr);
+// gdn_round of several sequences' rows in one launch (a round of several sequences, regions/batch.cpp): an entry a
+// sequence: its parameters, its window, its state, its replay buffers (the layer's dims in each), its rows
+// [first, first + rows) of proj and of the output, and its next_sel; the other operands are gdn_round's, y, also and
+// the split buffer the launch's (total_rows rows of it, a sequence's at its own).  Each sequence's state, window,
+// replay rows and output rows are what gdn_round gives it for its rows alone (the same bits; a stopped sequence's as
+// there).  A sequence of no rows has no part in the launch.  false (nothing launched): a sequence gdn_round does not
+// take (gdn_round_fits) or the kernels' table does not hold (GdnSeqs).  kRoundSeqs sequences at most, of one layer,
+// their rows one after the other within total_rows (std::invalid_argument otherwise).
+struct GdnSeq {
+  const DevParams* P;
+  float* win;
+  float* S;
+  GdnBufs bufs;
+  int first, rows;
+  int next_sel;
+};
+// The table a kernel of the launch takes by value: the sequences that have rows, in their order, and the layer's
+// dims.  800 bytes, so that a kernel's parameters stay within the 1 KB a round graph's kernel node is priced with
+// (backend.h: kGraphParamBytes).  What it holds: a gated delta net's sequences (the kernels are k_gdn_round's rule; a
+// Mamba-2 block's, d.ssm with its conv bias and skip weights, stay a launch each: gdn_round), a first row and replay
+// rows of 255 at most (a round's and its replay buffers': FLYX_MAX_WIDE_ROWS), a slot stride of 32 bits, a next_sel
+// of 8.
+struct GdnSeqs {
+  struct Seq {
+    const DevParams* P;
+    float *win, *S;
+    float *replay, *qn;    // GdnBufs::base, GdnBufs::qn
+    uint32_t slot_stride;  // GdnBufs::slot_stride
+    uint8_t rows_cap, first, rows;
+    int8_t next_sel;
+  };
+  Seq e[kRoundSeqs];
+  GdnDims d;
+  __host__ __device__ GdnBufs bufs(int i) const {  // sequence i's replay buffers
+    return GdnBufs{e[i].replay, e[i].slot_stride, e[i].rows_cap, d, e[i].qn};
+  }
+};
+static_assert(sizeof(GdnSeqs) <= 800, "GdnSeqs: 1 KB of parameters with a kernel's others (k_gdn_round_seqs: 152)");
+static_assert(FLYX_MAX_WIDE_ROWS <= UINT8_MAX, "GdnSeqs: a round's rows in 8 bits");
+bool gdn_round_seqs(const GdnSeq* seqs, int n, const float* proj, int ld, const float* conv_w, size_t win_stride,
+                    size_t s_stride, const float* A_log, const float* dt_bias, const float* gw, float eps, float* y,
+                    const Launch& L, bool q8, int total_rows, float* also = nullptr);
 // Universal Mamba-2 round fallback (every SM arch >= 80, any dv / group size): fuses gdn_conv (+ conv_b + SiLU),
 // k_ssm_gates, and k_gdn_recur_lanes (+ D skip) into one PDL-overlapping kernel writing float32 out [rows, nv*dv]
 // (followed by gdn_gated_norm_split / gdn_gated_norm).  Supports rows 1..16 and optional tree rounds.
