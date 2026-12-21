@@ -41,11 +41,6 @@ std::string_view lstrip_char(std::string_view s, char c) {
   return s.substr(b);
 }
 
-bool starts_with(std::string_view s, std::string_view p) { return s.substr(0, p.size()) == p; }
-bool ends_with(std::string_view s, std::string_view p) {
-  return s.size() >= p.size() && s.substr(s.size() - p.size()) == p;
-}
-
 bool fail(std::string* err, const char* message) {
   *err = message;
   return false;
@@ -215,7 +210,7 @@ bool render_qwen35(std::span<const ChatMessage> msgs, const std::vector<ojson>& 
       if (!render_content_trimmed(msgs[i], false, false, add_vision_id, &image_count, &uc, err)) return false;
       content = uc.full;
     }
-    if (!(starts_with(content, "<tool_response>") && ends_with(content, "</tool_response>"))) {
+    if (!(content.starts_with("<tool_response>") && content.ends_with("</tool_response>"))) {
       multi_step_tool = false;
       last_query = i;
     }

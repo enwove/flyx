@@ -445,7 +445,7 @@ void Recording::finish() {
   }
   entry_["finished_at"] = os::unix_seconds();
   entry_["status"] = status_;
-  entry_["error"] = error_.empty() ? ojson(nullptr) : ojson(error_);
+  entry_["error"] = str_or_null(error_);
   entry_["usage"] = {{"prompt_tokens", prompt_tokens_}, {"cached_tokens", cached_tokens_},
                      {"output_tokens", output_tokens_}};
   if (images_.images > 0) entry_["usage"]["images"] = image_rows_json(images_);

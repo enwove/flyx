@@ -58,7 +58,6 @@ const char* phase_name(TelemetrySnapshot::Phase p) {
 
 ojson known(double v) { return v < 0 ? ojson(nullptr) : ojson(v); }
 ojson known(int v) { return v < 0 ? ojson(nullptr) : ojson(v); }
-ojson or_null(const std::string& s) { return s.empty() ? ojson(nullptr) : ojson(s); }
 
 // The host memory the process holds: what its resident figure counts (`rss`: Linux's resident set, Windows' working
 // set), and what it does not: the sessions' K/V mapped for the device only (`mapped`, from the engine's books).
@@ -111,7 +110,7 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
     model["device"] = m.device;
     model["backend"] = m.backend;
     model["drafter"] = m.drafter;
-    model["draft_weights"] = or_null(m.draft_weights);
+    model["draft_weights"] = str_or_null(m.draft_weights);
     model["max_width"] = m.width;
     model["chat_format"] = m.chat_format;
     model["vision"] = m.vision;
@@ -162,7 +161,7 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
   for (const auto& sl : t.sessions)
     sessions.push_back({{"id", sl.id}, {"tokens", sl.tokens}, {"capacity", sl.capacity},
                         {"device_bytes", sl.device_bytes}, {"host_bytes", sl.host_bytes},
-                        {"session_key", or_null(sl.session_key)}});
+                        {"session_key", str_or_null(sl.session_key)}});
   ojson device = served.sched ? ojson(nullptr) : s.device_probe;  // no model: what the start-up probe found
   if (!served.sched && device.is_object()) {
     const int64_t fresh = s.probe_mem_used.load(std::memory_order_relaxed);  // -1: no reading (0 is one)

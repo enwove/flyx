@@ -204,7 +204,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
                  {"model", model},
                  {"content", content},
                  {"stop_reason", stop_reason(c.result, int(c.calls.size()))},
-                 {"stop_sequence", c.result.stop_string.empty() ? ojson(nullptr) : ojson(c.result.stop_string)},
+                 {"stop_sequence", str_or_null(c.result.stop_string)},
                  {"usage", usage_json(c.result)}};
     return send_json(res, 200, out);
   }
@@ -339,7 +339,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
                  event("message_delta",
                        {{"type", "message_delta"},
                         {"delta", {{"stop_reason", stop_reason(r, calls)},
-                                   {"stop_sequence", r.stop_string.empty() ? ojson(nullptr) : ojson(r.stop_string)}}},
+                                   {"stop_sequence", str_or_null(r.stop_string)}}},
                         {"usage", usage_json(r)}}) &&
                  event("message_stop", {{"type", "message_stop"}});
             return true;

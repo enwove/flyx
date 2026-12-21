@@ -121,26 +121,23 @@ class HarmonyParser final : public BufferedParser {
         if (m == std::string::npos) {
           if (final) {  // never a message: a reply not in harmony, as text (its control tokens left out); after
                         // one, a header the reply was cut short in, left out
-            std::string text = messages_ > 0 ? std::string() : header_ + buf_;
+            std::string text = messages_ > 0 ? std::string() : std::move(buf_);
             for (std::string_view t : {kStart, kChannel, kConstrain, kEnd, kReturn, kCall})
               for (size_t at; (at = text.find(t)) != std::string::npos;) text.erase(at, t.size());
             push_text(ev, OutputEvent::kContent, text);
-            header_.clear();
             buf_.clear();
           }
           return;
         }
-        header_.append(buf_, 0, m);
-        buf_.erase(0, m + kMessage.size());
         ++messages_;
-        const Header h = read_header(header_, tools_ && !tools_->empty());
+        const Header h = read_header(std::string_view(buf_).substr(0, m), tools_ && !tools_->empty());
         if (h.call) {
           mode_ = kTool;
           tool_ = h.tool;
         } else {
           mode_ = h.channel.text == "analysis" ? kReasoning : kText;
         }
-        header_.clear();
+        buf_.erase(0, m + kMessage.size());
         continue;
       }
       size_t at = std::string::npos, len = 0;
@@ -162,7 +159,7 @@ class HarmonyParser final : public BufferedParser {
   }
 
   const std::vector<ojson>* tools_;
-  std::string header_, call_, tool_;
+  std::string call_, tool_;
   // The generation prompt ends "<|start|>assistant": the reply's first message's header; or inside an analysis
   // message: its body.
   Mode mode_;

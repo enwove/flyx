@@ -47,6 +47,7 @@ inline std::string json_str(const ojson& j, const char* key) {
   const auto it = j.find(key);
   return (it != j.end() && it->is_string()) ? it->get<std::string>() : std::string();
 }
+inline ojson str_or_null(std::string_view s) { return s.empty() ? ojson(nullptr) : ojson(s); }
 void send_json(httplib::Response& res, int status, const ojson& body);
 ojson openai_error_body(const std::string& msg, const char* type = "invalid_request_error",
                         const ojson& param = nullptr, const ojson& code = nullptr);

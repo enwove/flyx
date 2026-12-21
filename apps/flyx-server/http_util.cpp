@@ -271,14 +271,15 @@ bool read_sampling(const ojson& body, bool thinking, apps::SamplingOverrides* ou
       !num("frequency_penalty", -2, 2, out->frequency_penalty) || !num("accept_min_p", 0, 1, out->accept_min_p) ||
       !num("accept_typical", 0, 1, out->accept_typical)) return false;
   if (const auto it = body.find("top_k"); it != body.end() && !it->is_null()) {
+    constexpr int kMaxTopK = 1'000'000'000;
     if (!it->is_number_integer()) return *err = "top_k must be an integer", false;
     if (it->is_number_unsigned()) {
       const uint64_t u = it->get<uint64_t>();
-      if (u > 1000000000ULL) return *err = "top_k out of range", false;
+      if (u > static_cast<uint64_t>(kMaxTopK)) return *err = "top_k out of range", false;
       out->top_k = static_cast<int>(u);
     } else {
       const int64_t v = it->get<int64_t>();
-      if (v < -1 || v > 1000000000LL) return *err = "top_k out of range", false;
+      if (v < -1 || v > kMaxTopK) return *err = "top_k out of range", false;
       out->top_k = v < 0 ? 0 : static_cast<int>(v);
     }
   }

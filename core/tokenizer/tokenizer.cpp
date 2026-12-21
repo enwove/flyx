@@ -574,7 +574,6 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   token_data_.resize(prev_off);
   if (prev_off > 0) std::memcpy(token_data_.data(), base, prev_off);
   n_tokens_ = n;
-  std::fill(std::begin(byte_id_), std::end(byte_id_), -1);
   auto ab = file.blob("tokenizer.added");
   auto added = nlohmann::json::parse(ab.begin(), ab.end(), nullptr, false);
   if (!added.is_array()) {
@@ -726,8 +725,6 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
       }
     }
   }
-  std::fill(std::begin(ascii_char_id_), std::end(ascii_char_id_), -1);
-  metaspace_id_ = -1;
   if (symbols_by_text_) {
     for (int b = 0; b < 128; ++b) {
       const char ch = static_cast<char>(b);
@@ -793,7 +790,6 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   }
   // Each a special token: render_request writes a raw prompt's prefix as its tokens' text where special tokens are
   // read, which must give these tokens back.
-  prefix_.clear();
   const nlohmann::json none = nlohmann::json::array();
   const auto& prefix = t.contains("prefix_ids") ? t["prefix_ids"] : none;
   if (!prefix.is_array()) {
