@@ -1160,8 +1160,10 @@ struct flyx_bmodel : ModelAllocations {
   // (round_plan_rows), this many where there is none (alloc_state).
   int wide_rows = FLYX_MAX_ROWS;
   // The rows of a wide round the head scores at once (settle_rows): wide_rows where the round GEMM of every head
-  // block of the model is its packed blocks' with inputs in 8 bits, whose launches take a wide round's rows; else
-  // FLYX_MAX_ROWS, the head 16 rows at a time.  A session's logits hold them (build_seq).
+  // block of the model gives each of a wide round's rows the bits it has in a round of 16 (bf16 rows, NVFP4 planes,
+  // packed blocks with inputs in 8 bits); else FLYX_MAX_ROWS, the head 16 rows at a time (a head of packed blocks
+  // with other inputs: binary16).  A session's logits hold them (build_seq): the first FLYX_MAX_ROWS are the
+  // round's first rows, which the ABI's logits reads (read_logits).
   int head_once_rows = FLYX_MAX_ROWS;
   // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
   // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.

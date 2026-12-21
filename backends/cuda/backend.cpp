@@ -1360,12 +1360,14 @@ void take_table_counts(BackendOptions* r) {
 }
 
 // Whether a model's head scores a wide round's rows at once: the round GEMM of every head block of the model, a
-// drafter's own head among them, is its packed blocks' with inputs in 8 bits (head_gemm), whose launches take a
-// wide round's rows (gemm_blocks_staged).
+// drafter's own head among them, gives each of a wide round's rows the bits it has in a round of 16 (head_gemm): bf16
+// rows (gemm, Launch::round_rows), the file's NVFP4 planes (gemm_fp4_rows) and packed blocks with inputs in 8 bits
+// (gemm_blocks_staged).  Packed blocks with other inputs (binary16) do not: past 16 rows gemm_blocks_staged runs a
+// prompt pass's kernel on them, which adds a row's products in another order.
 static bool head_scores_wide(const flyx_bmodel* m) {
   for (const Block& b : m->blocks)
     if (const auto* h = std::get_if<HeadBlock>(&b))
-      if (!h->wb.data || !h->wb.q8) return false;
+      if (h->wb.data && !h->wb.q8) return false;
   return true;
 }
 

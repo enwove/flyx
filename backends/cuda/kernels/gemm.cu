@@ -697,7 +697,7 @@ void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ld
   const bool row_path = opts(L).row_gemms, skinny = gemm_skinny_takes(x, ldx, W, K, L);
   if (rows > 16 && L.round_rows) {
     // Every tile of 16 rows the 1..16-row kernel's arithmetic, the weights read once (a round's: a linear's bf16
-    // weights, regions/linear.cpp, and an adapter's; numerics.md R, C).
+    // weights, regions/linear.cpp, a head's bf16 rows, head_gemm, and an adapter's; numerics.md R, C).
     // A round's of more than 64 rows (DSpine's walk) in one launch, each 64 on the configuration of 64.
     if (rows <= kMtMostRows && skinny) {
       gemm_skinny_mt_cfg(pick_config(opts(L).tuning, kFmtBf16Rows, N, K, std::min(rows, 64)), x, ldx, W, N, K, y, ldy,

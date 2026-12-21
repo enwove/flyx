@@ -15,8 +15,8 @@ namespace flyx::cuda {
 
 // y[r, n] (=|+=) sum_k x[r, k] * W[n, k].  K % 8 == 0.  Chooses CUDA-core or tensor-core path by rows: 1..16 the
 // skinny kernel (gemm_rows where it does not fit, or with option row_gemms); more, the prefill kernels, or a round's
-// rows (Launch::round_rows: a linear's bf16 weights, regions/linear.cpp) k_gemm_skinny_mt in three
-// parts (up to kMtMostRows rows; else the 1..16-row choice 16 rows at a time).
+// rows (Launch::round_rows: a linear's bf16 weights, regions/linear.cpp, and a head's bf16 rows, head_gemm)
+// k_gemm_skinny_mt in three parts (up to kMtMostRows rows; else the 1..16-row choice 16 rows at a time).
 void gemm(const float* x, int ldx, const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate,
           const Launch& L);
 // Whether gemm gives 1..16 of these rows to the skinny kernel, which reads each value as three bf16 parts (the

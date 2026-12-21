@@ -881,8 +881,8 @@ void test_draft_pick_fp4() {
   g_fail += !order;
   expect("their exact logits", down(dv, size_t(rows) * k), want, 1e-5);
 
-  // The target's logits from the planes: head_gemm's GEMM for n rows of a round (16 at a time past 16, each the
-  // bits of the 1..16-row kernels).
+  // The target's logits from the planes: head_gemm's GEMM for n rows of a round (a wide round's rows in one call past
+  // 16, each the bits of the 1..16-row kernels).
   const int most = FLYX_MAX_WIDE_ROWS;
   const Vec xl = randv(size_t(most) * K);
   float* dxl = up(xl);

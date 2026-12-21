@@ -545,11 +545,11 @@ struct TreeRun {
 // continuation hidden on a random path of a random tree (the other drafts never the token decoding chooses at their
 // depth), emit plain decoding's tokens and accept exactly that path, round after round; sampling and penalties
 // included, as each row's choice is its path's decoded alone.  The first rounds take every tree width once, widest
-// first (trees of more than FLYX_MAX_ROWS rows where run.trees has them: GEMMs and the head 16 rows at a time), the
-// rounds after them trees of random widths.  With run.paths, the paths' lengths, round by round: with path_first the
-// path is the first rows of each tree, of the lengths given (its rows need no moving after the accept), else they
-// are recorded there.  Returns the ring entries of run.after rounds of plan run.then (a drafter's) launched after
-// the trees, for comparing what the drafters see; empty on failure.
+// first (trees of more than FLYX_MAX_ROWS rows where run.trees has them: the head once for the round's rows, the
+// choice 16 rows at a time), the rounds after them trees of random widths.  With run.paths, the paths' lengths, round
+// by round: with path_first the path is the first rows of each tree, of the lengths given (its rows need no moving
+// after the accept), else they are recorded there.  Returns the ring entries of run.after rounds of plan run.then (a
+// drafter's) launched after the trees, for comparing what the drafters see; empty on failure.
 std::vector<flyx_round_result> tree_rounds(Engine* e, const std::vector<int32_t>& prompt, const SamplingParams& sp,
                                            const std::string& what, const TreeRun& run = {}) {
   std::vector<flyx_round_result> tail;
@@ -1602,8 +1602,8 @@ void wide_block(const std::string& model, const std::string& backend,
 
 // Wide lookup rounds (the backend option wide=1: up to FLYX_MAX_WIDE_ROWS rows, every row a 16-row round's bits):
 // rounds of 31, 47 and 63 given drafts, plain decoding's own continuation so that every row is accepted, give its
-// tokens; so do drafts that go wrong part way, rejected there (wide_lookup_walk).  An NVFP4 model takes the 17..64-row
-// GEMMs, a bf16 one 16 rows at a time.
+// tokens; so do drafts that go wrong part way, rejected there (wide_lookup_walk).  NVFP4 and bf16 GEMMs and the head
+// read their weights once for the round's rows.
 // `plain`: the engine whose plain decoding they are held to; `wide`: one with wide rows (wide=1) and lookup rounds.
 void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& prompt, const std::string& what) {
   const std::vector<size_t> ks = wide_lookup_plans(*wide);
@@ -3587,7 +3587,7 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
         const GivenTrees t(narrow.get(), {2 * FLYX_MAX_ROWS - 1}, false);
         check(!t.lowered(), "wide=0: no tree round of " + std::to_string(2 * FLYX_MAX_ROWS) + " rows" + t.refusal());
       }
-      // Trees of 31 drafts beside the engine's (32 rows: the GEMMs, the head and the choice 16 rows at a time), lowered
+      // Trees of 31 drafts beside the engine's (32 rows: the head once for them, the choice 16 rows at a time), lowered
       // here on the engine's wide rows (wide=1): an engine lowers no tree of more than 16 rows of its own (plans.h,
       // tree_widths).
       auto we = make(model, backend, false, "", KvFormat::binary16, "wide=1"), we8 = make(model, backend, false, "", KvFormat::fp8, "wide=1");
