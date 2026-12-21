@@ -4910,11 +4910,13 @@ bool moe_grouped_nvfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K
 int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                    const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
                                    bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                                   const ExpertGroupTable* gt_up, MoeStaged* staged, int grouped_in) {
+                                   const ExpertGroupTable* gt_up, MoeStaged* staged, int grouped_in, int terms) {
   if (!gt.group_base || gt.group_experts <= 0)
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: missing ExpertGroupTable");
   if (gt_up && (!gt_up->group_base || gt_up->group_experts != gt.group_experts))
     throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: gt_up requires matching gt ExpertGroupTable");
+  if (terms != 1 && terms != 2)
+    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: terms must be 1 or 2");
   if (fuse_act) {
     if (W_meta.N != 2 * I && !(gt_up && W_meta.N == I))
       throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: fused requires packed gate|up (N == 2*I) or separate gt_up (N == I)");
@@ -4924,25 +4926,27 @@ int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_m
   const ExpertGroupTable gt_up_val = gt_up ? *gt_up : ExpertGroupTable{};
   if (K % 128 == 0)
     return launch_nvfp4_gu<128>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, fuse_act, out, ld_out, sc, L, -1,
-                                staged, gt, gt_up_val, grouped_in);
+                                staged, gt, gt_up_val, grouped_in, terms);
   if (K % 64 == 0)
     return launch_nvfp4_gu<64>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, fuse_act, out, ld_out, sc, L, -1,
-                               staged, gt, gt_up_val, grouped_in);
+                               staged, gt, gt_up_val, grouped_in, terms);
   throw std::runtime_error("moe_bank_gate_up_grouped_nvfp4: K must be multiple of 64");
 }
 
 void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                  const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
                                  int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped,
-                                 SharedExpertSum shared) {
+                                 SharedExpertSum shared, int terms) {
   if (!gt.group_base || gt.group_experts <= 0)
     throw std::logic_error("moe_bank_down_grouped_nvfp4: missing ExpertGroupTable");
+  if (terms != 1 && terms != 2)
+    throw std::logic_error("moe_bank_down_grouped_nvfp4: terms must be 1 or 2");
   if (K % 128 == 0)
     launch_nvfp4_down<128>(act, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr,
-                           grouped, -1, false, nullptr, nullptr, gt, shared);
+                           grouped, -1, false, nullptr, nullptr, gt, shared, nullptr, terms);
   else if (K % 64 == 0)
     launch_nvfp4_down<64>(act, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr,
-                          grouped, -1, false, nullptr, nullptr, gt, shared);
+                          grouped, -1, false, nullptr, nullptr, gt, shared, nullptr, terms);
   else
     throw std::runtime_error("moe_bank_down_grouped_nvfp4: K must be multiple of 64");
 }

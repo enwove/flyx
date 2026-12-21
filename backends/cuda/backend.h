@@ -566,6 +566,8 @@ struct RowNeeds {
   bool mtp = false;                         // MTP context rows (2 x hidden, hidden, hidden)
   bool glu = false;                         // non-packed MLP weights (prefill gemm_glu_staged)
   int k_max = 0;                            // largest GEMM K: the scratch staging GEMM inputs is sized by it
+  bool target_glu = false;                  // glu from target blocks only (prefill dispatch cap, Gate 4)
+  int target_k_max = 0;                     // k_max from target blocks only (prefill dispatch cap, Gate 4)
   bool q8 = false;  // weights with inputs in 8 bits: a prefill scratch holds their GEMMs' runs of K side by side
   size_t round_q8 = 0;  // the 8-bit values a round's group launch stages at most (RelAttnBlock::in_group: its three
                         // inputs of FLYX_MAX_ROWS rows; a skeleton open asks it for every relative attention block,

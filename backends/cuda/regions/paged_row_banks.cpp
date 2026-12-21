@@ -420,6 +420,7 @@ void PagedRowPassScope::attach(ResState* states, const int* slice_first_rows, co
     slice_offsets_[size_t(j)] = size_t(slice_first_rows[j]) * row_bytes;
     slice_bytes_[size_t(j)] = size_t(slice_rows[j]) * row_bytes;
     PagedRowState& st = row_states_[size_t(j)];
+    st.rows_active = !hidden_ids_.empty();
     st.tap_obj_ids = tap_ids_;
     st.block_tap_slots = &block_tap_slots_;
     st.scope = this;

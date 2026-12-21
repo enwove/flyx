@@ -1163,28 +1163,30 @@ bool try_gemm_i8_row_tma(const Scratch& sc, const BlockMat& W, int K, float* y, 
     return false;
   if (OUT_BF16 && (accumulate || !y16)) return false;
   const size_t live_a = size_t(rows) * size_t(K);
-  if (sc.abuf_cap < live_a) return false;
+  const size_t cap = sc.dispatch_abuf_cap();
+  if (cap < live_a) return false;
   auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
   const size_t need_a = up256(live_a);
   const size_t need_w = up256(size_t(W.rows) * size_t(K));
   const size_t need_as = up256(size_t(rows) * sizeof(float));
   const size_t need_ws = up256(size_t(W.rows) * sizeof(float));
   const uintptr_t reg_a_lo = up256(reinterpret_cast<uintptr_t>(sc.q8) + live_a);
-  const uintptr_t reg_a_hi = reinterpret_cast<uintptr_t>(sc.q8) + sc.abuf_cap;
+  const uintptr_t reg_a_hi = reinterpret_cast<uintptr_t>(sc.q8) + cap;
   const uintptr_t reg_b_lo = up256(reinterpret_cast<uintptr_t>(sc.q8_scale) + (sc.abuf_cap / 32) * sizeof(float));
   uintptr_t reg_b_hi = reinterpret_cast<uintptr_t>(sc.run_sums) + (sc.abuf_cap / 16) * sizeof(float);
   if (sc.glu) reg_b_hi = std::max(reg_b_hi, reinterpret_cast<uintptr_t>(sc.glu) + sc.glu_cap * sizeof(bf16));
+  const uintptr_t reg_b_cap_hi = reg_b_lo + sc.dispatch_reg_b_bytes(reg_b_lo, reg_b_hi);
   int8_t* a_row = nullptr;
   uintptr_t cur_b = reg_b_lo;
   if (reg_a_hi > reg_a_lo && reg_a_hi - reg_a_lo >= need_a) {
     a_row = reinterpret_cast<int8_t*>(reg_a_lo);
-  } else if (reg_b_hi > cur_b && reg_b_hi - cur_b >= need_a) {
+  } else if (reg_b_cap_hi > cur_b && reg_b_cap_hi - cur_b >= need_a) {
     a_row = reinterpret_cast<int8_t*>(cur_b);
     cur_b += need_a;
   } else {
     return false;
   }
-  if (reg_b_hi <= cur_b || reg_b_hi - cur_b < need_w + need_as + need_ws) return false;
+  if (reg_b_cap_hi <= cur_b || reg_b_cap_hi - cur_b < need_w + need_as + need_ws) return false;
   auto* w_row = reinterpret_cast<int8_t*>(cur_b);
   auto* a_rs = reinterpret_cast<float*>(cur_b + need_w);
   auto* w_rs = reinterpret_cast<float*>(cur_b + need_w + need_as);

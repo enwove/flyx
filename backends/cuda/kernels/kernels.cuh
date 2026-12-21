@@ -434,6 +434,18 @@ struct Scratch {
   float* w_stage_scale = nullptr;
   size_t w_stage_q8_cap = 0;
   size_t w_stage_scale_cap = 0;
+  // Target-only scratch bounds for prefill dispatch predicates (Gate 4: a drafter's wider k_max or glu inflates
+  // physical scratch without altering which kernels target blocks pick).  ~size_t(0): unrestricted.
+  size_t pass_abuf_cap = ~size_t(0);
+  size_t pass_reg_b_bytes = ~size_t(0);
+  size_t pass_f32_tail_bytes = ~size_t(0);
+  size_t dispatch_abuf_cap() const { return std::min(abuf_cap, pass_abuf_cap); }
+  size_t dispatch_reg_b_bytes(uintptr_t lo, uintptr_t hi) const {
+    return hi > lo ? std::min(size_t(hi - lo), pass_reg_b_bytes) : 0;
+  }
+  size_t dispatch_f32_tail_bytes(uintptr_t lo, uintptr_t hi) const {
+    return hi > lo ? std::min(size_t(hi - lo), pass_f32_tail_bytes) : 0;
+  }
 };
 // Scratch for passes of up to `rows` rows whose GEMMs have K <= k_max: its
 // bytes, and its buffers carved from `bytes` of memory at a 256-byte boundary
