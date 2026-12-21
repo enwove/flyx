@@ -1198,6 +1198,17 @@ if(TARGET flyx-cuda)
   set_tests_properties(cuda_shared_faults_hc PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   flyx_register_test(cuda_shared_faults_wide cuda_shared_faults_test wide ${ASSETS})
   set_tests_properties(cuda_shared_faults_wide PROPERTIES FIXTURES_REQUIRED assets)
+  # Rounds of several sequences on run_batch's own blocks (the tiny Qwen3.5: gated delta nets beside attention; the
+  # tiny gpt-oss, Qwen3, Llama and Gemma 4: attention without them): every sequence its twin's ring entries, rows of
+  # the head's logits and checkpoint bytes, its tokens plain decoding's; the rows' pass of a round launches as many
+  # kernels whichever sequences' its rows are, 16 rows of two to sixteen sequences and 8 of one to eight (a gated
+  # delta net's round, an attention's rotary, K/V append and attention: one launch for the round's sequences), and
+  # the attention a launch a sequence where a sequence's K/V lie in host memory or keep a low-bit copy.  The backend
+  # is linked in: a round's kernels are counted on the graph that records its rows' pass.
+  add_executable(cuda_round_seqs_test backends/cuda/round_seqs_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(cuda_round_seqs_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_round_seqs cuda_round_seqs_test ${ASSETS})
+  set_tests_properties(cuda_round_seqs PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The head of a wide round (wide=1: 17 to 64 rows of one sequence) scored for all of the round's rows at once: every
   # row's logits the bits of its round alone and the ABI's logits the round's first rows, on bf16 heads (the tiny
   # Qwen3.5, Qwen3 and Llama's NVFP4 copy) and on a packed head with inputs in 8 bits (a tiny Qwen3 of Q8_0 blocks);

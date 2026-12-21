@@ -177,14 +177,16 @@ inline flyx_round_result prompt_passes(Engine* e, Session& s, const std::vector<
 }
 
 // A session at the end of `prompt` (prompt_passes, by g and end_state): its position and its first token into
-// *position and *next.
+// *position and *next.  placed: the plan the session is made by (Engine::session_plan: where its K/V caches lie;
+// null: the engine's own).
 inline std::unique_ptr<Session> prompted_session(Engine* e, const std::vector<int32_t>& prompt,
                                                  const flyx_gen_params& g, const std::string& what, int* position,
-                                                 int32_t* next, bool end_state = false) {
+                                                 int32_t* next, bool end_state = false,
+                                                 const plan::SessionPlan* placed = nullptr) {
   const auto* api = e->api();
   auto s = std::make_unique<Session>(e);
   std::string err;
-  if (!s->init(&err)) throw std::runtime_error(what + ": session: " + err);
+  if (!(placed ? s->init(*placed, &err) : s->init(&err))) throw std::runtime_error(what + ": session: " + err);
   if ((g.presence_penalty != 0.f || g.frequency_penalty != 0.f) && api->set_reply(s->seq(), nullptr, 0) != 0)
     throw std::runtime_error(what + ": set_reply: " + api->last_error());
   const flyx_round_result r = prompt_passes(e, *s, prompt, g, what, end_state);
