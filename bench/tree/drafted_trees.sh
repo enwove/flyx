@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #
-# What DFlash2's own trees (FLYX_DRAFT_TREE, --draft-trees) give on a model, in one sitting:
+# What DFlash2's own trees give on a model over its chains alone (--no-draft-trees), in one sitting:
 #
 #   bash bench/tree/drafted_trees.sh OUT MODEL DFLASH2_FILE [MTP_FILE] [REPEATS]
 #
@@ -49,7 +49,7 @@ for r in $(seq 1 "$REP"); do
     l=${l:-lookup}
     if [ $((r % 2)) -eq 1 ]; then order="chains trees"; else order="trees chains"; fi
     for kind in $order; do
-      t=$([ $kind = trees ] && echo "--draft-trees" || echo "")
+      t=$([ $kind = trees ] && echo "--draft-trees" || echo "--no-draft-trees")
       run "dflash2 $kind $l" --drafter dflash2 --drafter-file "$DF" $lookup $t
       run "all $kind $l" --drafter all --drafter-file "$DF" $mtp $lookup $t
     done
