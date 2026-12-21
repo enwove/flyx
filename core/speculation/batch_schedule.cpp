@@ -253,6 +253,18 @@ OneBatch plan_others_first(const Joint& joint, const std::vector<int>& least_row
   OneBatch one;
   one.pick.assign(m, 0);
 
+  // Each candidate's log of its expected tokens and its drafter's time, once: every cap, iteration and row count below
+  // reads them.
+  struct Priced {
+    double log_e, draft_ms;
+  };
+  std::vector<std::vector<Priced>> priced(m);
+  for (size_t i = 0; i < m; ++i) {
+    const auto& cands = joint.cands(i);
+    priced[i].reserve(cands.size());
+    for (const RoundCandidate& c : cands) priced[i].push_back({log_tokens(c), cost.draft_ms(c)});
+  }
+
   // Collect active drafters and their distinct candidate draft_ms values (including 0.0).
   struct DrafterCaps {
     int drafter = -1;
@@ -260,9 +272,11 @@ OneBatch plan_others_first(const Joint& joint, const std::vector<int>& least_row
   };
   std::vector<DrafterCaps> drafter_caps;
   for (size_t i = 0; i < m; ++i) {
-    for (const RoundCandidate& c : joint.cands(i)) {
+    const auto& cands = joint.cands(i);
+    for (size_t k = 0; k < cands.size(); ++k) {
+      const RoundCandidate& c = cands[k];
       if (!shares(c) || c.choice.drafter < 0) continue;
-      const double g = cost.draft_ms(c);
+      const double g = priced[i][k].draft_ms;
       if (g <= 0.0) continue;
       auto it = std::find_if(drafter_caps.begin(), drafter_caps.end(),
                              [&](const DrafterCaps& dc) { return dc.drafter == c.choice.drafter; });
@@ -306,12 +320,13 @@ OneBatch plan_others_first(const Joint& joint, const std::vector<int>& least_row
   std::vector<const RoundCandidate*> picked(m, nullptr);
 
   for (const auto& caps : cap_combos) {
-    auto allowed = [&](size_t i, const RoundCandidate& c) {
+    auto allowed = [&](size_t i, size_t k) {
+      const RoundCandidate& c = joint.cands(i)[k];
       if (!shares(c) || (c.choice.lookup && later[i])) return false;
       const int rc = rows_of(c.choice);
       if (rc <= 0 || rc < least_rows[i]) return false;
       if (c.choice.drafter < 0) return true;
-      const double g = cost.draft_ms(c);
+      const double g = priced[i][k].draft_ms;
       if (g <= 0.0) return true;
       for (size_t d = 0; d < drafter_caps.size(); ++d)
         if (drafter_caps[d].drafter == c.choice.drafter) return g <= caps[d] + 1e-9;
@@ -328,7 +343,7 @@ OneBatch plan_others_first(const Joint& joint, const std::vector<int>& least_row
       size_t best_k = cands.size();
       int min_r = FLYX_MAX_ROWS + 1;
       for (size_t k = 0; k < cands.size(); ++k) {
-        if (!allowed(i, cands[k])) continue;
+        if (!allowed(i, k)) continue;
         const int r = rows_of(cands[k].choice);
         if (r < min_r || (r == min_r && cands[k].expected_tokens > cands[best_k].expected_tokens)) {
           min_r = r;
@@ -342,7 +357,7 @@ OneBatch plan_others_first(const Joint& joint, const std::vector<int>& least_row
       min_rows_sum += min_r;
       min_pick[i] = best_k;
       picked[i] = &cands[best_k];
-      init_log_e += log_tokens(cands[best_k]);
+      init_log_e += priced[i][best_k].log_e;
     }
     if (!feasible || min_rows_sum > max_rows) continue;
 
@@ -364,10 +379,10 @@ OneBatch plan_others_first(const Joint& joint, const std::vector<int>& least_row
       for (size_t i = 0; i < m; ++i) {
         const auto& cands = joint.cands(i);
         for (size_t k = 0; k < cands.size(); ++k) {
-          const RoundCandidate& c = cands[k];
-          if (!allowed(i, c)) continue;
-          const int rc = rows_of(c.choice);
-          const double val = inv_m * log_tokens(c) - inv_t * (BatchCostModel::kSharedDraftShare * cost.draft_ms(c));
+          if (!allowed(i, k)) continue;
+          const int rc = rows_of(cands[k].choice);
+          const double val =
+              inv_m * priced[i][k].log_e - inv_t * (BatchCostModel::kSharedDraftShare * priced[i][k].draft_ms);
           for (int r = 0; r + rc <= max_rows; ++r) {
             if (dp[i][size_t(r)] == kNegInf) continue;
             const double cand_val = dp[i][size_t(r)] + val;
@@ -390,7 +405,7 @@ OneBatch plan_others_first(const Joint& joint, const std::vector<int>& least_row
           cur_pick[i] = k;
           const RoundCandidate& c = joint.cands(i)[k];
           picked[i] = &c;
-          sum_log_e += log_tokens(c);
+          sum_log_e += priced[i][k].log_e;
           r -= rows_of(c.choice);
         }
         const double t = cost.batch_ms(R, static_cast<int>(m), cost.shared_draft_ms(picked));
