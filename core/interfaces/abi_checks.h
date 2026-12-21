@@ -229,6 +229,8 @@ inline constexpr const char* kRelu2Experts =
     "RELU2 experts with a gate (gate_up is their up alone), biases, SiTU parameters or adapters";
 
 // Latent experts, the side input and the bias on the logits (2.7 and the addendum's A3, A4.4).
+inline constexpr const char* kLatentNegative = "latent below 0";
+inline constexpr const char* kLatentAct = "latent experts of an activation other than RELU2";
 inline constexpr const char* kLatentWeights = "latent experts without latent_down, latent_up or latent_norm";
 inline constexpr const char* kLatentBesideMlp = "latent experts beside an MLP neither RELU2 nor SwiGLU";
 inline constexpr const char* kLatentShared =
@@ -236,6 +238,7 @@ inline constexpr const char* kLatentShared =
 inline constexpr const char* kLatentNorms = "latent experts with has_post_norm or has_out_norm";
 inline constexpr const char* kLatentConvMix =
     "latent experts beside a ShortConv, a depth-residual mix or a loop controller";
+inline constexpr const char* kRoutedFromSideNorm = "routed_from_side beside a router norm";
 inline constexpr const char* kRoutedFromSide = "routed_from_side with no side writer before it in its layer";
 inline constexpr const char* kBiasOnLogitsNeeds = "router_bias_on_logits without router_bias and sigmoid gating";
 inline constexpr const char* kBiasOnLogitsBeside = "router_bias_on_logits beside a logit bias";

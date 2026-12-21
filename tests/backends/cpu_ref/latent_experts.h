@@ -217,13 +217,13 @@ inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
        },
        moe(M::kWide, ac::kRelu2Experts)},
       // latent experts'
-      {"a latent below 0", [](M& m) { m.blocks[M::kMoe].moe.latent = -1; }, moe(M::kMoe, "latent below 0")},
+      {"a latent below 0", [](M& m) { m.blocks[M::kMoe].moe.latent = -1; }, moe(M::kMoe, ac::kLatentNegative)},
       {"latent experts of SwiGLU",
        [](M& m) {
          flyx_moe_block& e = m.blocks[M::kMoe].moe;
          e.act = FLYX_MOE_SWIGLU;
        },
-       moe(M::kMoe, "latent experts of an activation other than RELU2")},
+       moe(M::kMoe, ac::kLatentAct)},
       {"latent experts without latent_down", [](M& m) { m.blocks[M::kMoe].moe.latent_down = -1; },
        moe(M::kMoe, ac::kLatentWeights)},
       {"latent experts without latent_up", [](M& m) { m.blocks[M::kMoe].moe.latent_up = -1; },
@@ -281,7 +281,7 @@ inline const std::vector<LatentExpertsCase>& latent_experts_cases() {
          e.router_norm = flyx_norm{-1, 0, 0.0, 1e-6};
          e.router_in = -1;
        },
-       moe(M::kMoe, "routed_from_side beside a router norm")},
+       moe(M::kMoe, ac::kRoutedFromSideNorm)},
       {"the bias on the logits without router_bias", [](M& m) { m.blocks[M::kMoe].moe.router_bias = -1; },
        moe(M::kMoe, ac::kBiasOnLogitsNeeds)},
       {"the bias on the logits with softmax gating", [](M& m) { m.blocks[M::kMoe].moe.gating = 0; },

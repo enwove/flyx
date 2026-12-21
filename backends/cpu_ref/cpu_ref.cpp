@@ -2789,9 +2789,9 @@ const char* moe_abi142_rule(const flyx_model_desc& d, int i) {
       return ac::kRelu2Experts;
     if (e.gate_up < 0 || e.down < 0) return ac::kRelu2Weights;
   }
-  if (e.latent < 0) return "latent below 0";
+  if (e.latent < 0) return ac::kLatentNegative;
   if (e.latent > 0) {
-    if (e.act != FLYX_MOE_RELU2) return "latent experts of an activation other than RELU2";
+    if (e.act != FLYX_MOE_RELU2) return ac::kLatentAct;
     if (e.latent_down < 0 || e.latent_up < 0 || e.latent_norm.w < 0) return ac::kLatentWeights;
     if (e.has_post_norm || e.has_out_norm) return ac::kLatentNorms;
     if (e.has_shared) return ac::kLatentShared;
@@ -2801,7 +2801,7 @@ const char* moe_abi142_rule(const flyx_model_desc& d, int i) {
       return ac::kLatentBesideMlp;
   }
   if (e.routed_from_side) {
-    if (e.has_router_norm) return "routed_from_side beside a router norm";
+    if (e.has_router_norm) return ac::kRoutedFromSideNorm;
     if (!side_rows_written(d, i)) return ac::kRoutedFromSide;
   }
   if (e.router_bias_on_logits) {
