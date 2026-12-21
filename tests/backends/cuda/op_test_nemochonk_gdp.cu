@@ -1,14 +1,575 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // NemoChonk's gated delta product (ABI 142 GDN updates) against ops/gdn/ref.h: its rounds, trees and folds, its gated
-// norm, and its prefill on gdn_chunk's pseudo-rows.  Empty until the gated delta product's CUDA commits (the design's
-// U2, C15 and C16).
+// norm, and its prefill on gdn_chunk's pseudo-rows (the last two tests: the design's U2, C16).
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
+namespace {
 
-void test_gdp_recur() { std::printf("gdp_recur\n"); }
-void test_gdp_tree_fold() { std::printf("gdp_tree_fold\n"); }
-void test_gdp_gated_norm() { std::printf("gdp_gated_norm\n"); }
+// A gated delta product layer's inputs: proj rows [mixed (C) | z (nv dv) | b (u nv) | a (nv)], the conv weights,
+// A_log, dt_bias, and the start state and window.  steep: every other value head's A is -2550 (NemoChonk's ssm_a),
+// where exp(g) is 0 in float32 without the floor.
+struct GdpLayer {
+  GdnDims d;
+  int C, vd, ld;
+  Vec proj, convw, alog, dtb, S0, W0;
+};
+
+GdpLayer gdp_layer(const GdnDims& d, int rows, bool steep) {
+  GdpLayer L;
+  L.d = d;
+  L.C = d.C();
+  L.vd = d.nv * d.dv;
+  L.ld = L.C + L.vd + (d.updates + 1) * d.nv;
+  L.proj = randv(size_t(rows) * L.ld);
+  L.convw = randv(size_t(L.C) * d.ck, 0.5);
+  L.alog = randv(d.nv, 0.5);
+  L.dtb = randv(d.nv, 0.5);
+  L.S0 = randv(size_t(d.nv) * d.dv * d.dk, 0.2);
+  L.W0 = randv(size_t(d.ck - 1) * L.C);
+  if (steep)
+    for (int h = 0; h < d.nv; h += 2) L.alog[h] = std::log(2550.0);
+  return L;
+}
+
+// One proj row through the float64 gated delta product from (S, win), both advanced: the conv, q and the u keys
+// normalised, then each value head's u delta steps after its decay (gdn_product_row).  o: the row's output before the
+// gated norm ([nv dv]), or null.  floored: counts the heads whose g the floor raised.
+void gdp_ref_row(const GdpLayer& L, const double* row, Vec& S, Vec& win, double* o, int* floored = nullptr) {
+  const GdnDims& d = L.d;
+  const int u = d.updates, kd = d.nk * d.dk;
+  Vec conv(size_t(L.C));
+  ops::conv_row(win.data(), row, L.convw.data(), L.C, d.ck, conv.data());
+  ops::conv_push(win.data(), row, L.C, d.ck);
+  // channels: q (nk dk) | u keys (u nk dk) | u values (u nv dv), update-major
+  for (int kh = 0; kh < d.nk; ++kh) {
+    ops::l2norm(&conv[size_t(kh) * d.dk], d.dk, 1e-6);
+    for (int i = 0; i < d.dk; ++i) conv[size_t(kh) * d.dk + i] /= std::sqrt(double(d.dk));
+    for (int j = 0; j < u; ++j) ops::l2norm(&conv[kd + size_t(j * d.nk + kh) * d.dk], d.dk, 1e-6);
+  }
+  Vec k(size_t(u) * d.dk), v(size_t(u) * d.dv), beta(size_t(u), 0.0), none(size_t(d.dv));
+  for (int h = 0; h < d.nv; ++h) {
+    const int kh = d.key_head(h);
+    for (int j = 0; j < u; ++j) {
+      std::copy_n(&conv[kd + size_t(j * d.nk + kh) * d.dk], d.dk, &k[size_t(j) * d.dk]);
+      std::copy_n(&conv[size_t(u + 1) * kd + size_t(j * d.nv + h) * d.dv], d.dv, &v[size_t(j) * d.dv]);
+      beta[size_t(j)] = ops::sigmoid(row[L.C + L.vd + j * d.nv + h]);
+    }
+    const double a = row[L.C + L.vd + u * d.nv + h];
+    const double g = ops::gdn_decay(a, L.dtb[size_t(h)], L.alog[size_t(h)], FLYX_GDN_DECAY_LOG, d.g_min);
+    if (floored && g != ops::gdn_decay(a, L.dtb[size_t(h)], L.alog[size_t(h)], FLYX_GDN_DECAY_LOG, 0.0)) ++*floored;
+    ops::gdn_product_row(&S[size_t(h) * d.dv * d.dk], &conv[size_t(kh) * d.dk], k.data(), v.data(), beta.data(), g, u,
+                         d.dk, d.dv, o ? o + size_t(h) * d.dv : none.data());
+  }
+}
+
+// A layer on the device: its proj rows and weights, four state and window slots (slot `home` holding the start), a
+// round's replay set of four slots and the q scratch beside it.
+struct GdpDev {
+  size_t ss = 0, ws = 0;
+  float *proj = nullptr, *convw = nullptr, *alog = nullptr, *dtb = nullptr, *S = nullptr, *W = nullptr;
+  GdnBufs bf;
+};
+
+GdpDev gdp_dev(const GdpLayer& L, int rows_cap, int home) {
+  GdpDev g;
+  g.ss = L.S0.size();
+  g.ws = L.W0.size();
+  Vec S4(4 * g.ss, 0.0), W4(4 * g.ws, 0.0);
+  std::copy(L.S0.begin(), L.S0.end(), S4.begin() + home * g.ss);
+  std::copy(L.W0.begin(), L.W0.end(), W4.begin() + home * g.ws);
+  g.proj = up(L.proj);
+  g.convw = up(L.convw);
+  g.alog = up(L.alog);
+  g.dtb = up(L.dtb);
+  g.S = up(S4);
+  g.W = up(W4);
+  g.bf = GdnBufs::round(std::max(16, rows_cap), L.d);
+  g.bf.base = dev<float>(4 * g.bf.slot_stride);
+  g.bf.qn = dev<float>(size_t(g.bf.rows_cap) * L.d.nk * L.d.dk);
+  return g;
+}
+
+void free_dev(GdpDev& g) {
+  for (void* p : std::initializer_list<void*>{g.proj, g.convw, g.alog, g.dtb, g.S, g.W, g.bf.base, g.bf.qn})
+    CK(cudaFree(p));
+  g = GdpDev{};
+}
+
+// gdn_conv, gdn_prep and gdn_recur over `rows` rows of proj (L's row width) from the window and state of slot in_sel;
+// out_sel >= 0 writes the advanced window and state there (-1: a verification, nothing written); outputs to out
+// (null: none).  tree: a tree round's rows (gdn_recur_tree; out_sel -1).
+void gdp_pass(const GdpLayer& L, const GdpDev& g, const float* proj, int rows, int in_sel, int out_sel, GdnBufs bf,
+              int bufs_sel, const DevParams* P, float* out, const TreeRows* tree = nullptr) {
+  gdn_conv(proj, L.ld, g.convw, g.W, g.ws, in_sel, out_sel, kSkipNever, bf, bufs_sel, P, rows, 0, -1, -1, tree);
+  gdn_prep(bf, bufs_sel, proj + L.C + L.vd, proj + L.C + L.vd + L.d.updates * L.d.nv, L.ld, g.alog, g.dtb, P, rows, 0);
+  if (!tree) {
+    gdn_recur(g.S, g.ss, in_sel, out_sel, bf, bufs_sel, P, out, rows, nullptr, kSkipNever, 0);
+  } else if (!gdn_recur_tree(g.S, g.ss, in_sel, bf, bufs_sel, P, out, rows, tree, 0)) {
+    std::printf("  FAIL gdn_recur_tree refused a tree of %d rows\n", rows);
+    ++g_fail;
+  }
+}
+
+Vec slot_of(const Vec& v, int slot, size_t stride) {
+  return Vec(v.begin() + slot * stride, v.begin() + (slot + 1) * stride);
+}
+Vec as_float(Vec v) {
+  for (double& x : v) x = double(float(x));
+  return v;
+}
+void check(bool ok, const std::string& what) {
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+  g_fail += !ok;
+}
+DevParams* params_of(const DevParams& p) {
+  DevParams* d = dev<DevParams>(1);
+  CK(cudaMemcpy(d, &p, sizeof(p), cudaMemcpyHostToDevice));
+  return d;
+}
+
+std::string dims_tag(const GdnDims& d) {
+  char b[160];
+  std::snprintf(b, sizeof b, "nk %d, nv %d, dk %d, dv %d, ck %d, u %d, floor %g", d.nk, d.nv, d.dk, d.dv, d.ck,
+                d.updates,
+                double(d.g_min));
+  return b;
+}
+
+// A round's rows at u = 3: the verification's outputs against float64 (the state left alone), the commit's fold of
+// all rows and of an accepted prefix (rows_dev), a commit after a stopped round (nothing written), the pass in place
+// (the fold's bits), the rows one at a time (decoding: the same bits), and the rows on a prefill set (slot_stride 0: a
+// prefill pass of the gated delta product, the recurrence token by token): the same bits.
+void gdp_recur_case(GdnDims d, int rows, bool steep, double tol) {
+  const std::string tag = " (" + dims_tag(d) + ", " + std::to_string(rows) + " rows" + (steep ? ", A -2550" : "") + ")";
+  std::printf("gated delta product, a round%s\n", tag.c_str());
+  seed("gdp recur", d.nk, d.nv, d.dk, d.dv, d.ck, d.updates, int(-d.g_min), rows, int(steep));
+  const GdpLayer L = gdp_layer(d, rows, steep);
+  const int vd = L.vd, m = std::max(1, rows / 2);
+  // float64: the rows in order from (S0, W0); the state and window after the first m rows too
+  Vec S = L.S0, win = L.W0, o(size_t(rows) * vd), Sm, Wm;
+  int floored = 0;
+  for (int r = 0; r < rows; ++r) {
+    if (r == m) Sm = S, Wm = win;
+    gdp_ref_row(L, &L.proj[size_t(r) * L.ld], S, win, &o[size_t(r) * vd], &floored);
+  }
+  if (m == rows) Sm = S, Wm = win;
+  if (d.g_min < 0.f) check(floored > 0, "the floor raises some g (" + std::to_string(floored) + " of them)");
+  GdpDev g = gdp_dev(L, rows, 1);
+  const size_t ss = g.ss, ws = g.ws;
+  DevParams* P = params(0, 1);
+  float* dout = dev<float>(size_t(rows) * vd);
+  // a verification from slot 1 (round 1): outputs, the state alone
+  gdp_pass(L, g, g.proj, rows, kSlotCur, -1, g.bf, kSlotCur, P, dout);
+  expect("outputs", down(dout, o.size()), o, tol);
+  Vec Sd = down(g.S, 4 * ss), Wd;
+  expect("a verification leaves the state alone", slot_of(Sd, 1, ss), as_float(L.S0), 0);
+  // the commit's fold of every row, slot 1 into slot 3; the q scratch poisoned (a fold never reads it)
+  CK(cudaMemset(g.bf.qn, 0xff, size_t(g.bf.rows_cap) * d.nk * d.dk * sizeof(float)));
+  gdn_recur(g.S, ss, kSlotExplicit + 1, kSlotExplicit + 3, g.bf, kSlotExplicit + 1, P, nullptr, rows, nullptr,
+            kSkipNever, 0);
+  gdn_conv_fold(g.W, ws, kSlotExplicit + 1, kSlotExplicit + 3, g.bf, kSlotExplicit + 1, P, rows, nullptr, false, 0);
+  Sd = down(g.S, 4 * ss);
+  Wd = down(g.W, 4 * ws);
+  expect("fold: state", slot_of(Sd, 3, ss), S, tol);
+  expect("fold: conv window", slot_of(Wd, 3, ws), win, 1e-6);
+  // an accepted prefix of m rows (rows_dev: m - 1) into slot 0: the state and window after m rows, a fold of m rows'
+  // bits; a commit after a stopped round (P->noop) writes nothing
+  int* rdev = dev<int>(1);
+  const int last = m - 1;
+  CK(cudaMemcpy(rdev, &last, sizeof(int), cudaMemcpyHostToDevice));
+  gdn_recur(g.S, ss, kSlotExplicit + 1, kSlotExplicit + 0, g.bf, kSlotExplicit + 1, P, nullptr, 0, rdev, kSkipIfNoop,
+            0);
+  gdn_conv_fold(g.W, ws, kSlotExplicit + 1, kSlotExplicit + 0, g.bf, kSlotExplicit + 1, P, 0, rdev, true, 0);
+  gdn_recur(g.S, ss, kSlotExplicit + 1, kSlotExplicit + 2, g.bf, kSlotExplicit + 1, P, nullptr, m, nullptr, kSkipNever,
+            0);
+  gdn_conv_fold(g.W, ws, kSlotExplicit + 1, kSlotExplicit + 2, g.bf, kSlotExplicit + 1, P, m, nullptr, false, 0);
+  Sd = down(g.S, 4 * ss);
+  Wd = down(g.W, 4 * ws);
+  expect("rows_dev: the state after " + std::to_string(m) + " rows", slot_of(Sd, 0, ss), Sm, tol);
+  expect("rows_dev: the window after " + std::to_string(m) + " rows", slot_of(Wd, 0, ws), Wm, 1e-6);
+  expect("rows_dev: a fold of as many rows' state bits", slot_of(Sd, 0, ss), slot_of(Sd, 2, ss), 0);
+  expect("rows_dev: a fold of as many rows' window bits", slot_of(Wd, 0, ws), slot_of(Wd, 2, ws), 0);
+  {
+    DevParams hp{};
+    hp.round = 1;
+    hp.noop = 1;
+    DevParams* Pn = params_of(hp);
+    CK(cudaMemset(g.S, 0x7f, ss * sizeof(float)));
+    CK(cudaMemset(g.W, 0x7f, ws * sizeof(float)));
+    const Vec S_before = slot_of(down(g.S, 4 * ss), 0, ss), W_before = slot_of(down(g.W, 4 * ws), 0, ws);
+    gdn_recur(g.S, ss, kSlotExplicit + 1, kSlotExplicit + 0, g.bf, kSlotExplicit + 1, Pn, nullptr, 0, rdev,
+              kSkipIfNoop, 0);
+    gdn_conv_fold(g.W, ws, kSlotExplicit + 1, kSlotExplicit + 0, g.bf, kSlotExplicit + 1, Pn, 0, rdev, true, 0);
+    expect("after a stopped round: no state written", slot_of(down(g.S, 4 * ss), 0, ss), S_before, 0);
+    expect("after a stopped round: no window written", slot_of(down(g.W, 4 * ws), 0, ws), W_before, 0);
+    CK(cudaFree(Pn));
+  }
+  // in place on slot 1: the fold's bits
+  gdp_pass(L, g, g.proj, rows, kSlotCur, kSlotCur, g.bf, kSlotCur, P, dout);
+  Sd = down(g.S, 4 * ss);
+  Wd = down(g.W, 4 * ws);
+  expect("in place: state", slot_of(Sd, 1, ss), S, tol);
+  expect("in place: conv window", slot_of(Wd, 1, ws), win, 1e-6);
+  expect("fold and in place: same state bits", slot_of(Sd, 3, ss), slot_of(Sd, 1, ss), 0);
+  expect("fold and in place: same window bits", slot_of(Wd, 3, ws), slot_of(Wd, 1, ws), 0);
+  const Vec all_out = down(dout, size_t(rows) * vd);
+  // one row at a time (decoding), slot 2: the bits of all rows at once
+  {
+    GdpDev g1 = gdp_dev(L, 1, 2);
+    float* dout1 = dev<float>(size_t(rows) * vd);
+    for (int r = 0; r < rows; ++r)
+      gdp_pass(L, g1, g1.proj + size_t(r) * L.ld, 1, kSlotExplicit + 2, kSlotExplicit + 2, g1.bf, kSlotExplicit + 2, P,
+               dout1 + size_t(r) * vd);
+    expect("row by row: same output bits", down(dout1, all_out.size()), all_out, 0);
+    expect("row by row: same state bits", slot_of(down(g1.S, 4 * ss), 2, ss), slot_of(Sd, 1, ss), 0);
+    expect("row by row: same window bits", slot_of(down(g1.W, 4 * ws), 2, ws), slot_of(Wd, 1, ws), 0);
+    CK(cudaFree(dout1));
+    free_dev(g1);
+  }
+  // a prefill set (slot_stride 0, q inside it): what a prefill pass of the gated delta product runs
+  {
+    GdpDev g2 = gdp_dev(L, 1, 2);
+    GdnBufs pre = GdnBufs::prefill(rows, d);
+    pre.base = dev<float>(pre.floats());
+    float* dout2 = dev<float>(size_t(rows) * vd);
+    gdp_pass(L, g2, g2.proj, rows, kSlotExplicit + 2, kSlotExplicit + 2, pre, kSlotCur, P, dout2);
+    expect("a prefill set: same output bits", down(dout2, all_out.size()), all_out, 0);
+    expect("a prefill set: same state bits", slot_of(down(g2.S, 4 * ss), 2, ss), slot_of(Sd, 1, ss), 0);
+    expect("a prefill set: same window bits", slot_of(down(g2.W, 4 * ws), 2, ws), slot_of(Wd, 1, ws), 0);
+    CK(cudaFree(dout2));
+    CK(cudaFree(pre.base));
+    free_dev(g2);
+  }
+  for (void* p : std::initializer_list<void*>{P, dout, rdev}) CK(cudaFree(p));
+  free_dev(g);
+}
+
+// Tree rows: row r's parent is r - 1 below `trunk`, a random earlier row from there.
+TreeRows random_tree(int rows, int trunk) {
+  TreeRows t{};
+  t.n = rows;
+  for (int r = 1; r < rows; ++r) {
+    const int p = r < trunk ? r - 1 : int(rng() % uint32_t(r));
+    t.depth[r] = t.depth[p] + 1;
+    for (int e = 0; e < t.depth[r]; ++e) t.path[r][e] = t.path[p][e];
+    t.path[r][t.depth[r]] = static_cast<unsigned char>(r);
+  }
+  return t;
+}
+
+// A tree round at u = 3 on `layers` alike layers (gdn_conv's tree rows, gdn_prep, gdn_recur_tree): each row's outputs
+// against float64 along its path, and the bits of its path decoded alone; then the deepest path accepted:
+// gdn_compact (all layers, and one) gives that path's replay rows, gdn_fold_layers (and gdn_recur with
+// gdn_conv_fold, one layer) the state and window of the path decoded, its bits.
+void gdp_tree_case(GdnDims d, int rows, int trunk, int layers, double tol) {
+  const std::string tag = " (" + dims_tag(d) + ", " + std::to_string(rows) + " rows, trunk " + std::to_string(trunk) +
+                          ", " + std::to_string(layers) + " layers)";
+  std::printf("gated delta product, a tree round%s\n", tag.c_str());
+  seed("gdp tree", d.nk, d.nv, d.dk, d.dv, d.ck, d.updates, int(-d.g_min), rows, trunk, layers);
+  TreeRows t = random_tree(rows, trunk);
+  int leaf = 0;
+  for (int r = 0; r < rows; ++r)
+    if (t.depth[r] >= t.depth[leaf]) leaf = r;
+  const int n_taken = t.depth[leaf];
+  t.n_taken = n_taken;
+  for (int e = 0; e <= n_taken; ++e) t.taken[e] = t.path[leaf][e];
+  TreeRows* dtree = dev<TreeRows>(1);
+  CK(cudaMemcpy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  DevParams* P = params(0, 1);
+  DevParams hp{};
+  hp.round = 1;
+  hp.last_round = 1;  // the tree round's replay slot (kSlotLast)
+  hp.last_slot = 1;
+  DevParams* Pc = params_of(hp);
+  std::vector<GdpLayer> Ls;
+  std::vector<GdpDev> gs;
+  for (int l = 0; l < layers; ++l) {
+    Ls.push_back(gdp_layer(d, rows, false));
+    gs.push_back(gdp_dev(Ls.back(), rows, 1));
+  }
+  const GdpLayer& L = Ls[0];
+  const int vd = L.vd;
+  const size_t ss = gs[0].ss, ws = gs[0].ws, rs = 4 * gs[0].bf.slot_stride;
+  // the round on every layer from slot 1
+  std::vector<float*> outs;
+  for (int l = 0; l < layers; ++l) {
+    outs.push_back(dev<float>(size_t(rows) * vd));
+    gdp_pass(Ls[size_t(l)], gs[size_t(l)], gs[size_t(l)].proj, rows, kSlotCur, -1, gs[size_t(l)].bf, kSlotCur, P,
+             outs.back(), dtree);
+  }
+  const Vec tree_out = down(outs[0], size_t(rows) * vd);
+  {
+    Vec want(size_t(rows) * vd);
+    for (int r = 0; r < rows; ++r) {
+      Vec S = L.S0, win = L.W0;
+      for (int e = 0; e <= t.depth[r]; ++e)
+        gdp_ref_row(L, &L.proj[size_t(t.path[r][e]) * L.ld], S, win, e == t.depth[r] ? &want[size_t(r) * vd] : nullptr);
+    }
+    expect("each row's outputs along its path", tree_out, want, tol);
+  }
+  // each row's path decoded alone (in place from the start, slot 2, replay slot 0): its last output's bits
+  GdpDev gp = gdp_dev(L, rows, 2);
+  const Vec start_S = down(gp.S, 4 * ss), start_W = down(gp.W, 4 * ws);
+  float *dpath = dev<float>(size_t(rows) * L.ld), *dpo = dev<float>(size_t(rows) * vd);
+  Vec path_out(size_t(rows) * vd), leaf_S, leaf_W, leaf_replay;
+  for (int r = 0; r < rows; ++r) {
+    const int n = t.depth[r] + 1;
+    for (int e = 0; e < n; ++e)
+      CK(cudaMemcpy(dpath + size_t(e) * L.ld, gp.proj + size_t(t.path[r][e]) * L.ld, size_t(L.ld) * sizeof(float),
+                    cudaMemcpyDeviceToDevice));
+    CK(cudaMemcpy(gp.S, as_f32(start_S).data(), 4 * ss * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(gp.W, as_f32(start_W).data(), 4 * ws * sizeof(float), cudaMemcpyHostToDevice));
+    gdp_pass(L, gp, dpath, n, kSlotExplicit + 2, kSlotExplicit + 2, gp.bf, kSlotExplicit + 0, P, dpo);
+    const Vec o = down(dpo + size_t(n - 1) * vd, size_t(vd));
+    std::copy(o.begin(), o.end(), path_out.begin() + size_t(r) * vd);
+    if (r == leaf) {
+      leaf_S = slot_of(down(gp.S, 4 * ss), 2, ss);
+      leaf_W = slot_of(down(gp.W, 4 * ws), 2, ws);
+      leaf_replay = down(gp.bf.base, gp.bf.slot_stride);  // replay slot 0
+    }
+  }
+  expect("each row: the output bits of its path decoded alone", tree_out, path_out, 0);
+  // the deepest path accepted (rows taken[1 ..] to 1 .. n_taken): gdn_compact on every layer at once and on one, the
+  // path decoded's replay rows (the conv inputs, v, the keys, the betas, g)
+  std::vector<float*> backup;
+  for (int l = 0; l < layers; ++l) {
+    backup.push_back(dev<float>(rs));
+    CK(cudaMemcpy(backup.back(), gs[size_t(l)].bf.base, rs * sizeof(float), cudaMemcpyDeviceToDevice));
+  }
+  std::vector<GdnLayer> hl;
+  for (const GdpDev& g : gs) hl.push_back(GdnLayer{g.S, g.W, g.bf.base});
+  GdnLayer* dl = dev<GdnLayer>(hl.size());
+  CK(cudaMemcpy(dl, hl.data(), hl.size() * sizeof(GdnLayer), cudaMemcpyHostToDevice));
+  gdn_compact(dl, layers, gs[0].bf, Pc, dtree, 0);
+  for (int l = 0; l < layers; ++l) {
+    GdnBufs one = gs[size_t(l)].bf;
+    one.base = backup[size_t(l)];
+    gdn_compact(nullptr, 1, one, Pc, dtree, 0);
+    expect("gdn_compact of layer " + std::to_string(l) + ": one layer's bits", down(gs[size_t(l)].bf.base, rs),
+           down(backup[size_t(l)], rs), 0);
+  }
+  {
+    const GdnBufs& b = gs[0].bf;
+    const Vec got = slot_of(down(b.base, rs), 1, b.slot_stride);
+    const int u = d.updates;
+    auto rows_of = [&](const Vec& v, size_t at, size_t width) {
+      return Vec(v.begin() + at, v.begin() + at + size_t(n_taken + 1) * width);
+    };
+    const size_t kd = size_t(u) * d.nk * d.dk, vw = size_t(u) * vd, nb = size_t(u) * d.nv;
+    bool same = rows_of(got, 0, size_t(L.C)) == rows_of(leaf_replay, 0, size_t(L.C)) &&
+                rows_of(got, b.o_v(), vw) == rows_of(leaf_replay, b.o_v(), vw) &&
+                rows_of(got, b.o_kn(), kd) == rows_of(leaf_replay, b.o_kn(), kd) &&
+                rows_of(got, b.o_beta(), nb) == rows_of(leaf_replay, b.o_beta(), nb) &&
+                rows_of(got, b.o_g(), size_t(d.nv)) == rows_of(leaf_replay, b.o_g(), size_t(d.nv));
+    check(same, "gdn_compact: the accepted path's replay rows, the path decoded's");
+  }
+  // the commit: gdn_fold_layers (slot 1 into 3, rows_dev n_taken) against each layer's gdn_recur and gdn_conv_fold
+  // (slot 1 into 2); layer 0's, the path decoded's bits
+  int* rdev = dev<int>(1);
+  CK(cudaMemcpy(rdev, &n_taken, sizeof(int), cudaMemcpyHostToDevice));
+  check(gdn_fold_layers(dl, layers, ss, ws, gs[0].bf, kSlotExplicit + 1, kSlotExplicit + 3, kSlotExplicit + 1, P, rdev,
+                        0),
+        "gdn_fold_layers takes the layers");
+  for (int l = 0; l < layers; ++l) {
+    const GdpDev& g = gs[size_t(l)];
+    gdn_recur(g.S, ss, kSlotExplicit + 1, kSlotExplicit + 2, g.bf, kSlotExplicit + 1, P, nullptr, n_taken + 1, nullptr,
+              kSkipNever, 0);
+    gdn_conv_fold(g.W, ws, kSlotExplicit + 1, kSlotExplicit + 2, g.bf, kSlotExplicit + 1, P, n_taken + 1, nullptr,
+                  false, 0);
+    const Vec Sd = down(g.S, 4 * ss), Wd = down(g.W, 4 * ws);
+    const std::string ln = " (layer " + std::to_string(l) + ")";
+    expect("gdn_fold_layers: one layer's state bits" + ln, slot_of(Sd, 3, ss), slot_of(Sd, 2, ss), 0);
+    expect("gdn_fold_layers: one layer's window bits" + ln, slot_of(Wd, 3, ws), slot_of(Wd, 2, ws), 0);
+    if (l == 0) {
+      expect("the commit: the accepted path decoded's state bits", slot_of(Sd, 2, ss), leaf_S, 0);
+      expect("the commit: the accepted path decoded's window bits", slot_of(Wd, 2, ws), leaf_W, 0);
+      Vec S = L.S0, win = L.W0;
+      for (int e = 0; e <= n_taken; ++e) gdp_ref_row(L, &L.proj[size_t(t.path[leaf][e]) * L.ld], S, win, nullptr);
+      expect("the commit: the state against float64", slot_of(Sd, 3, ss), S, tol);
+      expect("the commit: the window against float64", slot_of(Wd, 3, ws), win, 1e-6);
+    }
+  }
+  {  // a commit after a stopped round (P->noop) writes nothing
+    DevParams np{};
+    np.round = 1;
+    np.noop = 1;
+    DevParams* Pn = params_of(np);
+    std::vector<Vec> S_before, W_before;
+    for (const GdpDev& g : gs) {
+      CK(cudaMemset(g.S, 0x7f, ss * sizeof(float)));
+      CK(cudaMemset(g.W, 0x7f, ws * sizeof(float)));
+      S_before.push_back(down(g.S, 4 * ss));
+      W_before.push_back(down(g.W, 4 * ws));
+    }
+    gdn_fold_layers(dl, layers, ss, ws, gs[0].bf, kSlotExplicit + 1, kSlotExplicit + 0, kSlotExplicit + 1, Pn, rdev, 0);
+    bool none = true;
+    for (int l = 0; l < layers; ++l)
+      none = none && down(gs[size_t(l)].S, 4 * ss) == S_before[size_t(l)] &&
+             down(gs[size_t(l)].W, 4 * ws) == W_before[size_t(l)];
+    check(none, "gdn_fold_layers after a stopped round: nothing written");
+    CK(cudaFree(Pn));
+  }
+  for (float* p : outs) CK(cudaFree(p));
+  for (float* p : backup) CK(cudaFree(p));
+  for (GdpDev& g : gs) free_dev(g);
+  free_dev(gp);
+  for (void* p : std::initializer_list<void*>{dtree, P, Pc, dpath, dpo, dl, rdev}) CK(cudaFree(p));
+}
+
+// A checkpoint at u = 3 (runner.cpp's: a slot's state, nv dv dk floats, and window, (ck - 1) C floats, d.updates keys
+// and values a row wide) saved after m1 rows and restored into a slot that held other values: the next rows'
+// outputs and their commit's fold give the bits of one pass over every row.
+void gdp_checkpoint_case(GdnDims d, int m1, int m2) {
+  const std::string tag = " (" + dims_tag(d) + ", " + std::to_string(m1) + " then " + std::to_string(m2) + " rows)";
+  std::printf("gated delta product, a checkpoint saved and restored%s\n", tag.c_str());
+  seed("gdp checkpoint", d.nk, d.nv, d.dk, d.dv, d.ck, d.updates, m1, m2);
+  const int rows = m1 + m2;
+  const GdpLayer L = gdp_layer(d, rows, false);
+  const int vd = L.vd;
+  GdpDev g = gdp_dev(L, rows, 1);
+  const size_t ss = g.ss, ws = g.ws, s_floats = size_t(d.nv) * d.dv * d.dk, w_floats = size_t(d.ck - 1) * d.C();
+  check(ss == s_floats && ws == w_floats, "a slot is the checkpoint's floats");
+  DevParams* P = params(0, 1);
+  float* dall = dev<float>(size_t(rows) * vd);
+  float *dpost = dev<float>(size_t(m2) * vd), *dpre = dev<float>(size_t(m1) * vd);
+  // one pass, in place on slot 1
+  gdp_pass(L, g, g.proj, rows, kSlotExplicit + 1, kSlotExplicit + 1, g.bf, kSlotExplicit + 1, P, dall);
+  // m1 rows in place on slot 2 (from the start), the checkpoint of slot 2, slot 0 poisoned, the checkpoint restored
+  // into slot 0; the next m2 rows verified from slot 0 and folded into slot 3
+  CK(cudaMemcpy(g.S + 2 * ss, as_f32(L.S0).data(), ss * sizeof(float), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(g.W + 2 * ws, as_f32(L.W0).data(), ws * sizeof(float), cudaMemcpyHostToDevice));
+  gdp_pass(L, g, g.proj, m1, kSlotExplicit + 2, kSlotExplicit + 2, g.bf, kSlotExplicit + 0, P, dpre);
+  float *ckS = dev<float>(s_floats), *ckW = dev<float>(w_floats);
+  CK(cudaMemcpy(ckS, g.S + 2 * ss, s_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cudaMemcpy(ckW, g.W + 2 * ws, w_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cudaMemset(g.S, 0xff, ss * sizeof(float)));
+  CK(cudaMemset(g.W, 0xff, ws * sizeof(float)));
+  CK(cudaMemcpy(g.S, ckS, s_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+  CK(cudaMemcpy(g.W, ckW, w_floats * sizeof(float), cudaMemcpyDeviceToDevice));
+  const float* next = g.proj + size_t(m1) * L.ld;
+  gdp_pass(L, g, next, m2, kSlotExplicit + 0, -1, g.bf, kSlotExplicit + 1, P, dpost);
+  gdn_recur(g.S, ss, kSlotExplicit + 0, kSlotExplicit + 3, g.bf, kSlotExplicit + 1, P, nullptr, m2, nullptr, kSkipNever,
+            0);
+  gdn_conv_fold(g.W, ws, kSlotExplicit + 0, kSlotExplicit + 3, g.bf, kSlotExplicit + 1, P, m2, nullptr, false, 0);
+  const Vec all = down(dall, size_t(rows) * vd), Sd = down(g.S, 4 * ss), Wd = down(g.W, 4 * ws);
+  expect("restored: the outputs' bits", down(dpost, size_t(m2) * vd), Vec(all.begin() + size_t(m1) * vd, all.end()), 0);
+  expect("restored, then the fold: the state's bits", slot_of(Sd, 3, ss), slot_of(Sd, 1, ss), 0);
+  expect("restored, then the fold: the window's bits", slot_of(Wd, 3, ws), slot_of(Wd, 1, ws), 0);
+  for (void* p : std::initializer_list<void*>{P, dall, dpost, dpre, ckS, ckW}) CK(cudaFree(p));
+  free_dev(g);
+}
+
+GdnDims gdp_dims(int nk, int dk, int dv, int ck, float g_min) {
+  GdnDims d{nk, nk, dk, dv, ck};
+  d.updates = 3;
+  d.g_min = g_min;
+  return d;
+}
+
+}  // namespace
+
+void test_gdp_recur() {
+  gdp_recur_case(gdp_dims(4, 128, 64, 4, 0.f), 1, false, 1e-5);     // NemoChonk's heads, plain decoding
+  gdp_recur_case(gdp_dims(4, 128, 64, 4, -1.f), 8, false, 1e-5);    // a stage of the lanes kernel, the floor
+  gdp_recur_case(gdp_dims(4, 128, 64, 4, -20.f), 16, true, 1e-5);   // A -2550 with its floor
+  gdp_recur_case(gdp_dims(4, 128, 64, 4, 0.f), 16, true, 1e-5);     // A -2550, no floor: exp(g) 0
+  gdp_recur_case(gdp_dims(2, 32, 32, 4, -1.f), 37, false, 1e-5);    // stages, more rows than a conv block
+  gdp_recur_case(gdp_dims(2, 24, 40, 3, -1.f), 9, false, 1e-5);     // generic kernels (dk 24, ck 3)
+}
+
+void test_gdp_tree_fold() {
+  gdp_tree_case(gdp_dims(4, 128, 64, 4, -1.f), 12, 1, 3, 1e-5);   // a random tree, three layers
+  gdp_tree_case(gdp_dims(4, 128, 64, 4, 0.f), 16, 6, 2, 1e-5);    // a trunk, then branches: the tree's most rows
+  gdp_tree_case(gdp_dims(2, 32, 32, 4, -1.f), 9, 1, 2, 1e-5);
+  gdp_checkpoint_case(gdp_dims(4, 128, 64, 4, -1.f), 5, 7);
+  gdp_checkpoint_case(gdp_dims(2, 24, 40, 3, 0.f), 3, 4);         // generic kernels
+}
+
+// gdp_gated_norm and gdp_gated_norm_split against float64 (gdn_out_norm): the gate before the norm or after it, a
+// weight a head or one for all, silu or sigmoid; o rows nv dv apart (a round's) or 3 nv dv (a prefill pass's
+// pseudo-rows, a token's output its last); into the split where the fused region takes the block (nv dv a multiple of
+// 64: fused_gdn) (bf16 parts: a GEMM's bits on the plain rows; 8 bits: blocks_stage's rows and a Q4_K GEMM's bits).
+// The gate after the norm with one weight is gdn_gated_norm's arithmetic: its bits.
+void test_gdp_gated_norm() {
+  std::printf("gated delta product: the gated norm\n");
+  const int N = 96;
+  for (const GdnDims base : {GdnDims{4, 4, 128, 64, 4}, GdnDims{2, 2, 32, 128, 4}, GdnDims{3, 3, 32, 48, 4}}) {
+    seed("gdp gated norm", base.nv, base.dv);
+    const int nv = base.nv, dv = base.dv, vd = nv * dv, ld_z = 2 * vd + 3;
+    Vec w = randv(size_t(vd), 0.3), wv = randv(size_t(N) * vd, 1.0 / std::sqrt(vd));
+    for (double& x : w) x += 1.0;
+    round_bf16(wv);
+    float* dw = up(w);
+    bf16* bw = up_bf16(wv);
+    const bool split = vd % 64 == 0, q8 = split && dv % 32 == 0;
+    const BlockType& q4k = block_type(FLYX_DT_GGML_Q4_K);
+    BlockMat qw{};
+    if (q8) {
+      qw = up_blocks(q4k.dtype, random_blocks(q4k, size_t(N) * vd / flyx_block_values(q4k.dtype)), N);
+      qw.q8 = true;
+    }
+    for (const int rows : {1, 5, 16, 40}) {
+      const Vec o3 = randv(size_t(rows) * 3 * vd), z = randv(size_t(rows) * ld_z, 2.0);
+      float *do3 = up(o3), *dz = up(z), *dy = dev<float>(size_t(rows) * vd), *dy2 = dev<float>(size_t(rows) * vd);
+      float *y1 = dev<float>(size_t(rows) * N), *y2 = dev<float>(size_t(rows) * N);
+      for (const int pseudo : {0, 1})
+        for (const int gate_first : {1, 0})
+          for (const int per_head : {1, 0})
+            for (const int sig : {0, 1}) {
+              GdnDims d = base;
+              d.updates = 3;
+              d.gate_first = gate_first;
+              d.norm_per_head = per_head;
+              d.sigmoid_output = sig;
+              const int ld_o = pseudo ? 3 * vd : vd;
+              const size_t first = pseudo ? size_t(2) * vd : 0;  // a token's last pseudo-row
+              const float* dov = do3 + first;
+              const std::string tag = std::string(" (") + (gate_first ? "gate first" : "gate after") +
+                                      (per_head ? ", a weight a head" : ", one weight") +
+                                      (sig ? ", sigmoid" : ", silu") + ", dv " + std::to_string(dv) + ", " +
+                                      std::to_string(rows) + " rows" + (pseudo ? ", o 3 nv dv apart" : "") + ")";
+              Vec want(size_t(rows) * vd);
+              for (int r = 0; r < rows; ++r)
+                for (int h = 0; h < nv; ++h)
+                  ops::gdn_out_norm(&o3[size_t(r) * ld_o + first + size_t(h) * dv],
+                                    &z[size_t(r) * ld_z + size_t(h) * dv], &w[per_head ? size_t(h) * dv : 0], dv, 1e-6,
+                                    gate_first != 0, sig != 0, &want[size_t(r) * vd + size_t(h) * dv]);
+              gdp_gated_norm(dov, ld_o, dz, ld_z, dw, 1e-6f, dy, rows, d, 0);
+              const Vec got = down(dy, want.size());
+              expect("gdp_gated_norm" + tag, got, want, 1e-5);
+              if (!gate_first && !per_head && !pseudo) {
+                gdn_gated_norm(dov, dz, ld_z, dw, 1e-6f, dy2, rows, d, 0);
+                expect("gdn_gated_norm's bits" + tag, got, down(dy2, want.size()), 0);
+              }
+              if (split) {
+                gemm(dy, vd, bw, N, vd, y1, N, rows, false, TL);
+                gdp_gated_norm_split(dov, ld_o, dz, ld_z, dw, 1e-6f, rows, d, TL);
+                gemm_presplit(bw, N, vd, y2, N, rows, false, TL);
+                expect("into the split, a bf16 GEMM: the bits on its rows" + tag, down(y2, size_t(rows) * N),
+                       down(y1, size_t(rows) * N), 0);
+              }
+              if (q8) {  // the staging poisoned between them: the split's own rows
+                blocks_stage(dy, vd, vd, rows, TL, true);
+                const Q8Rows staged = q8_rows(rows, vd);
+                gemm_blocks_staged(qw, vd, y1, N, rows, false, TL);
+                CK(cudaMemset(TL.scratch->q8, 0x55, size_t(rows) * vd));
+                CK(cudaMemset(TL.scratch->q8_scale, 0x55, size_t(rows) * vd / 32 * sizeof(float)));
+                if (rows <= 16) CK(cudaMemset(TL.scratch->q8_sums, 0x55, size_t(rows) * vd / 16 * sizeof(float)));
+                gdp_gated_norm_split(dov, ld_o, dz, ld_z, dw, 1e-6f, rows, d, TL, true);
+                check(q8_rows(rows, vd) == staged, "in 8 bits: blocks_stage's rows" + tag);
+                gemm_blocks_staged(qw, vd, y2, N, rows, false, TL);
+                expect("in 8 bits, a Q4_K GEMM: the bits on its rows" + tag, down(y2, size_t(rows) * N),
+                       down(y1, size_t(rows) * N), 0);
+              }
+            }
+      for (void* p : std::initializer_list<void*>{do3, dz, dy, dy2, y1, y2}) CK(cudaFree(p));
+    }
+    for (const void* p : std::initializer_list<const void*>{dw, bw, qw.data, qw.scales})
+      if (p) CK(cudaFree(const_cast<void*>(p)));
+  }
+}
+
 void test_gdp_prefill() { std::printf("gdp_prefill\n"); }
 void test_gdp_chunk_extreme() { std::printf("gdp_chunk_extreme\n"); }
 

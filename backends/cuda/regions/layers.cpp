@@ -172,8 +172,9 @@ bool residual16_model(flyx_bmodel* m) {
       if (drafter_parts[i]) continue;
       const Block& b = m->blocks[i];
       if (const auto* e = std::get_if<EmbedBlock>(&b)) ok = e->table != nullptr && !e->has_norm && e->scale == 1.f;
-      else if (const auto* g = std::get_if<GdnBlock>(&b))
-        ok = g->w_in.q && g->w_out.q && g->hidden % 128 == 0 && g->v_width() % 128 == 0 && !g->lora;
+      else if (const auto* g = std::get_if<GdnBlock>(&b))  // a gated delta product's rows stay float32 (gdn_layer)
+        ok = g->w_in.q && g->w_out.q && g->hidden % 128 == 0 && g->v_width() % 128 == 0 && !g->lora &&
+             g->gd.updates == 1 && !g->gd.gate_first && !g->gd.norm_per_head;
       else if (const auto* a = std::get_if<AttnBlock>(&b))  // adapters (ABI 43) add float32 products: float32 rows
         ok = a->w_in.q && a->w_out.q && a->hidden % 128 == 0 && a->nh * a->hd % 128 == 0 && !a->lora &&
              a->index_state < 0 &&  // a QSA indexer reads the float32 rows (attn_layer)
@@ -399,15 +400,31 @@ static bool x_staged_pass_q8(const Pass& ps, bool fused, const Launch& L) {
          !L.round_rows;
 }
 
+// Whether a GDN block's in-projection, in a prefill pass of R rows, writes its rows in bf16 from a Q8_0 pass
+// (gemm_blocks_staged_q8_0_bf16; gdn_layer's q8_in16, which also asks for no round and no bf16 residual): one update a
+// token with the gated delta net's norm (a gated delta product's rows stay float32), no adapters, one Q8_0 run.
+static bool gdn_q8_in16_takes(const GdnBlock& g, int H, int R, const Launch& L) {
+  return !g.lora && g.gd.updates == 1 && !g.gd.gate_first && !g.gd.norm_per_head && g.w_in.packed() &&
+         g.w_in.blk.size() == 1 && g.w_in.blk[0].rows == g.n_in() &&
+         gemm_blocks_q8_0_bf16_takes(g.w_in.blk[0], H, R, L);
+}
+
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16) {
   const GdnDims gd = g.gd;
   const int H = g.hidden, C = gd.C(), vd = g.v_width();
   const float* z = v.b.proj + C;
+  const bool gdp_norm = gd.gate_first || gd.norm_per_head;  // the gated delta product's (ABI 142)
   if (fused) {
-    gdn_gated_norm_split(v.b.gdn_o, z, v.ld_proj, g.gated.w, g.gated.eps, R, gd, v.L, g.w_out.q8_inputs());
+    if (gdp_norm)
+      gdp_gated_norm_split(v.b.gdn_o, vd, z, v.ld_proj, g.gated.w, g.gated.eps, R, gd, v.L, g.w_out.q8_inputs());
+    else
+      gdn_gated_norm_split(v.b.gdn_o, z, v.ld_proj, g.gated.w, g.gated.eps, R, gd, v.L, g.w_out.q8_inputs());
     gemm_presplit(g.w_out, H, vd, v.b.x, H, R, !g.body_only, v.L);
   } else {
-    gdn_gated_norm(v.b.gdn_o, z, v.ld_proj, g.gated.w, g.gated.eps, v.b.act, R, gd, v.L.st, opts(v.L).tuning);
+    if (gdp_norm)
+      gdp_gated_norm(v.b.gdn_o, vd, z, v.ld_proj, g.gated.w, g.gated.eps, v.b.act, R, gd, v.L.st);
+    else
+      gdn_gated_norm(v.b.gdn_o, z, v.ld_proj, g.gated.w, g.gated.eps, v.b.act, R, gd, v.L.st, opts(v.L).tuning);
     if (add16) {  // h (H wide; gdn_o in a pass's buffers) is free past the gated norm
       gemm(v.b.act, vd, g.w_out, H, vd, v.b.h, H, R, false, v.L);
       add_rows_bf16(v.b.x, H, v.b.h, H, H, R, v.L.st);
@@ -1331,9 +1348,11 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   // rounded once (gemm_blocks_staged_q8_0_bf16) as the NVFP4 path below holds them.  Fused, the kernel writes them so
   // (half the bytes, and half again for the convolution's and the gated norm's reads); fusion=0, and a fused pass
   // whose bf16 launch is refused, round the float32 rows in place (round_rows_bf16): the same bits either way.
-  const bool q8_in16 = !ps.round && R > FLYX_MAX_ROWS && !g.lora && !x16 && g.w_in.packed() &&
-                       g.w_in.blk.size() == 1 && g.w_in.blk[0].rows == g.n_in() &&
-                       gemm_blocks_q8_0_bf16_takes(g.w_in.blk[0], H, R, L);
+  // The gated delta product (ABI 142): u steps a row keep the in-projection's rows in float32 (as llama.cpp holds
+  // them); its gated norm (the gate first, a norm per head) takes neither 16-bit row path below (their ends are the
+  // gated delta net's norm), and at one step the rows are rounded in place where those paths would round them.
+  const bool gdp = gd.updates > 1, gdp_norm = gd.gate_first || gd.norm_per_head;
+  const bool q8_in16 = !ps.round && R > FLYX_MAX_ROWS && !x16 && gdn_q8_in16_takes(g, H, R, L);
   // A fused prefill pass on the in-projection's bf16 rows p16 (rv.ld_proj apart): conv and gates, the recurrence, the
   // gated norm and the out projection.  q and k go to the chunked recurrence in bf16 where it takes the pass
   // (gdn_conv_prep_out16, gdn_chunk_in16: its products round them to bf16 anyway, so the same bits).
@@ -1444,7 +1463,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   } else if (q8_in16 && fused) {  // the fused norm stages its rows in 8 bits (norm_project's)
     rmsnorm_split(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, true);
     if (q8_rows16()) return;
-  } else if (!ps.round && fused && R > 16 && !g.w_in.packed() && g.w_in.q) {
+  } else if (!ps.round && fused && R > 16 && !g.w_in.packed() && g.w_in.q && !gdp && !gdp_norm) {
     bf16* p16 = reinterpret_cast<bf16*>(rv.b.proj);
     if (norm_a4(g.w_in, H, R, L)) {  // the in-projection's GEMM alone reads the norm's rows: in NVFP4, as it reads them
       const Launch a4 = x16 ? norm_a4_rows(x16_of(rv), H, g.norm, R, H, L) : norm_a4_rows(rv.b.x, H, g.norm, R, H, L);
@@ -1467,7 +1486,8 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     lora_in_end(rv, g.lora, 4, out, rv.b.h, H, H, R, s->m->need.lora, L);
   } else {
     norm_and_project(rv, R, g.norm, g.w_in, g.n_in(), H, fused);
-    if (!ps.round && R > 16 && !g.w_in.packed() && prefill_rows_bf16(L, g.w_in.q, H))  // the fused path's bf16 rows
+    // the fused path's bf16 rows (one update: the gated delta net's, and its gated norm's beside them)
+    if (!ps.round && R > 16 && !g.w_in.packed() && !gdp && prefill_rows_bf16(L, g.w_in.q, H))
       round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);
     if (q8_in16) round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);  // fusion=0: the fused path's bf16 rows
   }
@@ -1475,7 +1495,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   // batch_hc.cpp hc_model: fused is fused_mixer there.)
   if (ps.batch) return gdn_seqs(ps, g, fused);
   const float* b = rv.b.proj + C + vd;
-  const float* a = b + gd.nv;
+  const float* a = b + gd.updates * gd.nv;  // b: a row's u nv betas' inputs
   // Plain decoding (no drafts) always keeps its one row: the pass writes the
   // next window and state instead of the commit folding them (same bits, one
   // pass fewer).
@@ -1485,6 +1505,8 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   if (fused_mixer && ps.round) {
     GdnBufs replay = g.round_bufs(sb.replay);
     replay.d.sigmoid_output = g.gd.sigmoid_output;
+    replay.d.gate_first = g.gd.gate_first;
+    replay.d.norm_per_head = g.gd.norm_per_head;
     if (gdn_round_fits(replay.d, R, sb.S, sb.s_stride, L, g.w_out.q8_inputs(), tree != nullptr)) {
       if (gdn_round(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
                     g.gated.w, g.gated.eps, replay, s->P, R, nullptr, L, g.w_out.q8_inputs(), 0, 0,
@@ -1538,7 +1560,9 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       const bool o16_unfused = !fused_mixer && q8_in16 && R > FLYX_MAX_ROWS && g.w_out.q8_inputs() &&
                                gdn_gated_norm_o16_takes(gd) && gdn_chunk_fits(sb.S, sb.s_stride, bf, rv.b.gdn_o, R);
       if (o16_unfused) round_rows_bf16(bf.base + bf.o_v(), vd, vd, R, st);
-      // Chunks on tensor cores where the shapes allow (numerics.md: P, K); s->position is the pass's first row.
+      // Chunks on tensor cores where the shapes allow (numerics.md: P, K); s->position is the pass's first row.  A
+      // gated delta product's pass (u updates a token, which gdn_chunk does not take) runs the recurrence token by
+      // token.
       if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
         gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
       if (o16_unfused) round_rows_bf16(rv.b.gdn_o, vd, vd, R, st);
@@ -3426,9 +3450,7 @@ bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
     return false;
   if (const auto* ng = std::get_if<GdnBlock>(ps.next_block)) {
     if (!ng->body_only || ng->lora || ng->hidden != H || !ng->w_in.q8_inputs()) return false;
-    const bool q8_in16 = ng->w_in.packed() && ng->w_in.blk.size() == 1 && ng->w_in.blk[0].rows == ng->n_in() &&
-                         gemm_blocks_q8_0_bf16_takes(ng->w_in.blk[0], H, R, L);
-    return q8_in16 || !lin_i8_row_f32_takes(ng->w_in, H, R, L);
+    return gdn_q8_in16_takes(*ng, H, R, L) || !lin_i8_row_f32_takes(ng->w_in, H, R, L);
   }
   if (const auto* na = std::get_if<AttnBlock>(ps.next_block))
     return na->body_only && !na->lora && na->hidden == H && na->w_in.q8_inputs() &&

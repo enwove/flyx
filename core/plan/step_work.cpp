@@ -198,13 +198,20 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
       case FLYX_BLOCK_GDN: {
         cur = &start_visit(bi);
         const auto& g = blk.gdn;
-        const double w = weight_entry_bytes(d, g.qkv) + weight_entry_bytes(d, g.z) + weight_entry_bytes(d, g.out) +
-                         weight_entry_bytes(d, g.a) + weight_entry_bytes(d, g.b) + weight_entry_bytes(d, g.conv_w) +
+        // q, k and v projected apart (qkv -1, ABI 142) or together
+        const double qkv = g.qkv >= 0 ? weight_entry_bytes(d, g.qkv)
+                                      : weight_entry_bytes(d, g.q) + weight_entry_bytes(d, g.k) +
+                                            weight_entry_bytes(d, g.v);
+        const double w = qkv + weight_entry_bytes(d, g.z) + weight_entry_bytes(d, g.out) + weight_entry_bytes(d, g.a) +
+                         weight_entry_bytes(d, g.b) + weight_entry_bytes(d, g.conv_w) +
                          weight_entry_bytes(d, g.norm.w) + weight_entry_bytes(d, g.out_norm.w);
+        // the conv's channels, nk dk + u (nk dk + nv dv) at u delta steps a token (the gated delta product's)
         const double c = double(flyx_gdn_channels(&g));
+        cur->gdn_updates = std::max(g.updates, 1);
         cur->dense_weight_bytes += w;
         cur->dense_flops_per_row += 2.0 * double(g.hidden) * (c + 2.0 * double(g.nv * g.dv));
-        cur->dense_launches += 4;
+        // a gated delta product's round launches its convolution, gates, recurrence and gated norm apart
+        cur->dense_launches += cur->gdn_updates > 1 ? 7 : 4;
         break;
       }
       case FLYX_BLOCK_MLP: {

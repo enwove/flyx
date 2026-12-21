@@ -145,6 +145,13 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (g->gd.dk > 128 || g->gd.ck > 8 || g->gd.nk < 1 || g->gd.nv % g->gd.nk)
       return no("gated delta net dimensions outside what the CUDA kernels support (key head dim up to 128, conv up to 8)");
     if (g->gated.offset != 0.f) return no("the gated delta net's output norm takes w, not offset + w");
+    if (g->gd.updates != 1 && g->gd.updates != 3)  // the recurrence's instances (gdn.cu: U 1 and 3)
+      return no("a gated delta product of " + std::to_string(g->gd.updates) +
+                " updates (the CUDA kernels take 1 and 3)");
+    // gdp_gated_norm: a warp a value head, up to 4 values a lane; 8-bit rows a group of 32 within a head
+    if ((g->gd.gate_first || g->gd.norm_per_head) && (g->gd.dv > 128 || (g->gd.dv % 32 && g->w_out.q8_inputs())))
+      return no("a gated delta net's gate before its norm or norm per head beside a value head dim over 128, or "
+                "one not a multiple of 32 beside 8-bit out-projection inputs");
   } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
     if (t->norm_emb.offset != t->norm_hidden.offset || t->norm_emb.eps != t->norm_hidden.eps)
       return no("the MTP gather takes one offset and eps for its two norms");

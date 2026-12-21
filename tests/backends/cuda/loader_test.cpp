@@ -1724,7 +1724,7 @@ void nvfp4_cache_shapes_and_refusals() {
 }
 
 // What this backend runs of ABI 142's modes (loader/bind.cpp kImplemented): its gate refuses the rest.
-constexpr interfaces::abi_checks::Implemented kRuns{.hc_read_write = true};
+constexpr interfaces::abi_checks::Implemented kRuns{.hc_read_write = true, .gated_delta_product = true};
 
 // Opens a description as a model's file gives it: "" where it opens (then closed), else the backend's error.
 std::string open_refusal(const flyx_model_desc& desc) {
@@ -1744,8 +1744,9 @@ std::string open_refusal(const flyx_model_desc& desc) {
 // ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP of today's shapes: tests/backends/cpu_ref/one_block.h
 // ExtendedKinds, which cpu_ref opens), and open refuses each mode or field set alone that this backend does not run
 // yet (kRuns) before any device work, in the words cpu_ref refuses it with (tests/backends/cpu_ref/open_test.cpp); one
-// it runs is never refused as not implemented (its rules: wide_residual_rules).  Whole models of those kinds open here
-// and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16, qwen4exp_cuda).
+// it runs is never refused as not implemented (its rules: wide_residual_rules, gated_delta_product_open).  Whole
+// models of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16,
+// qwen4exp_cuda).
 void abi142_modes_refused() {
   using ::flyx::test::cpu_ref::ExtendedKinds;
   {
@@ -1808,6 +1809,50 @@ void wide_residual_rules() {
     const std::string as_said = error.empty() ? std::string(": opens") : ": refused (" + error + ")";
     require(passes == (*c.refusal == 0) && why == c.refusal && error == c.refusal,
             (std::string(c.what) + as_said).c_str());
+  }
+}
+
+// The gated delta product (ABI 142), which this backend runs: one_block.h's GatedDeltaProduct (two blocks of 3
+// updates, q, k and v apart, the decay floor -20, the gate before a norm per value head), and the same of 1 and 0
+// updates, pass the gate and open, each state's GdnDims with its updates and its blocks' floor; each of its rules
+// broken alone (gdp_rule_cases) is refused before any device work in core/interfaces/abi_checks.h's words, as cpu_ref
+// refuses it (tests/backends/cpu_ref/open_test.cpp).
+void gated_delta_product_open() {
+  using ::flyx::test::cpu_ref::GatedDeltaProduct;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  for (const int updates : {3, 1, 0}) {
+    const GatedDeltaProduct model(updates);
+    const std::string tag = "a gated delta product of " + std::to_string(updates) + " updates";
+    std::string why;
+    require(abi_modes_implemented(model.desc, &why) && why.empty(),
+            (tag + ": the gate passes it (" + why + ")").c_str());
+    flyx_open_options opts{};
+    flyx_bmodel* bm = nullptr;
+    const int rc = api->open(&model.desc, &opts, &bm);
+    const std::string error = rc != 0 && api->last_error() ? api->last_error() : "";
+    require(rc == 0 && bm, (tag + ": opens (" + error + ")").c_str());
+    if (rc != 0) continue;
+    bool dims = bm->states.gdn.size() == 2;
+    for (size_t i = 0; dims && i < bm->states.gdn.size(); ++i) {
+      const GdnDims& g = bm->states.gdn[i];
+      dims = g.updates == std::max(updates, 1) && g.g_min == -20.f &&
+             g.C() == flyx_gdn_state_channels(&model.states[i]) && g.C() == flyx_gdn_channels(&model.blocks[i].gdn);
+    }
+    require(dims, (tag + ": each state's dims carry the updates, the floor and the channels").c_str());
+    api->close(bm);
+  }
+  for (const ::flyx::test::cpu_ref::GdpRuleCase& c : ::flyx::test::cpu_ref::gdp_rule_cases()) {
+    GatedDeltaProduct model;
+    c.set(model);
+    std::string why;
+    require(!abi_modes_implemented(model.desc, &why) && why == c.refusal,
+            (std::string(c.what) + ": the gate's rules refuse it (" + why + ")").c_str());
+    flyx_open_options opts{};
+    flyx_bmodel* bm = nullptr;
+    const int rc = api->open(&model.desc, &opts, &bm);
+    const std::string error = rc != 0 && api->last_error() ? api->last_error() : "";
+    if (rc == 0) api->close(bm);
+    require(rc != 0 && !bm && error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
   }
 }
 
@@ -2750,6 +2795,39 @@ void replay_rows_right_sizing() {
     m.round_plan_rows = {1, 4, 8, FLYX_MAX_ROWS};
     require(seq_size(&m, &layout, &sz_64_cap16) == 0 && sz_64.device - sz_64_cap16.device >= (size_t(150) << 20),
             "replay_rows: wide_rows=64 model without wide lookup plans reclaims ~158 MiB GDN replay");
+  }
+
+  // 30 gated delta products of NemoChonk Nano's shape (3 updates a row): a row's replay is its u keys, values and
+  // betas wide (GdnBufs::round at u = 3), so an 8-row plan's replay grows past the 1-row plan's by the u = 3 slots'
+  // growth beyond the same layers' at one update (every other buffer: the same in both, or not by rows), up to the
+  // device arena's rounding to the VMM granularity in each of the four sizes.
+  {
+    GdnDims g1{24, 24, 128, 64, 4};
+    GdnDims g3 = g1;
+    g3.updates = 3;
+    auto grow = [&](const GdnDims& gd) {
+      flyx_bmodel m(options);
+      m.hidden = 64;
+      m.vocab = 64;
+      m.wide_rows = FLYX_MAX_ROWS;
+      m.states.gdn.assign(30, gd);
+      flyx_seq_size sz_8{}, sz_1{};
+      m.round_plan_rows = {1, 8};
+      const bool ok8 = seq_size(&m, &layout, &sz_8) == 0;
+      m.round_plan_rows = {1};
+      const bool ok1 = seq_size(&m, &layout, &sz_1) == 0;
+      return ok8 && ok1 ? int64_t(sz_8.device) - int64_t(sz_1.device) : int64_t(-1);
+    };
+    auto replay = [](const GdnDims& gd, int rows) {
+      return int64_t(checkpoint_align(kGdnReplaySlots * GdnBufs::round(rows, gd).slot_stride * sizeof(float)));
+    };
+    const int64_t want = 30 * (replay(g3, 8) - replay(g3, 1) - replay(g1, 8) + replay(g1, 1));
+    const int64_t grow1 = grow(g1), grow3 = grow(g3);
+    const int64_t slack = vmm_supported() ? 2 * int64_t(vmm_granularity()) : 1;
+    require(grow1 >= 0 && grow3 >= 0 && std::llabs(grow3 - grow1 - want) < slack && want > (int64_t(29) << 20),
+            ("replay_rows: 3 updates a row widen an 8-row plan's GDN replay by the u = 3 rows (" +
+             std::to_string(grow3 - grow1) + " bytes, want " + std::to_string(want) + ")")
+                .c_str());
   }
 
   // ShortConv replay scales with widest lowered round plan too.
@@ -3887,6 +3965,14 @@ void layer_major_carried_enclosing_rows() {
                         (2 * kGdnChunkSize * kGdnChunkSize * sizeof(bf16) + 2 * kGdnChunkSize * sizeof(float)) &&
                 pre.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd.nk, gd.nv, gd.dk, gd.dv),
             "GdnBufs::o_v() matches BF16 T/A chunk scratch and op_sizing::gdn_prefill_floats");
+  }
+  // A gated delta product's prefill set (3 updates a row: its u values, keys and betas beside q and g), core's term.
+  GdnDims gd3{24, 24, 128, 64, 4};
+  gd3.updates = 3;
+  for (const int rows : {1, 64, 8192, 16384}) {
+    const GdnBufs pre = GdnBufs::prefill(std::max(rows, gdn_chunk_rows()), gd3);
+    require(pre.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd3.nk, gd3.nv, gd3.dk, gd3.dv, 3),
+            "a gated delta product's GdnBufs::prefill matches op_sizing::gdn_prefill_floats at 3 updates");
   }
 }
 
@@ -6706,6 +6792,7 @@ int main(int argc, char** argv) {
     draft_kv_fp8_unsupported_falls_back_to_kv16();
     abi142_modes_refused();
     wide_residual_rules();
+    gated_delta_product_open();
     sparse_attention_head_dim();
     post_norm_adapters();
     mtp_layer_stages();

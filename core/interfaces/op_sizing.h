@@ -370,13 +370,16 @@ inline uint64_t flash_state_bytes(int rows, int n_heads, int head_dim) {
 
 inline uint64_t split_state_floats(int head_dim) { return head_dim > 0 ? 4ull * uint64_t(head_dim + 40) : 0; }
 
-// Chunked GDN prefill scratch floats (T and A stored as bf16 plus fp32 gam and beta).
-inline uint64_t gdn_prefill_floats(int rows, int nk, int nv, int dk, int dv) {
+// Chunked GDN prefill scratch floats (T and A stored as bf16 plus fp32 gam and beta), then a row's inputs of the
+// recurrence: u values, q, u keys, u betas and g at u = max(updates, 1) delta steps a token (CUDA's GdnBufs::prefill).
+inline uint64_t gdn_prefill_floats(int rows, int nk, int nv, int dk, int dv, int updates = 1) {
   if (rows <= 0 || nk <= 0 || nv <= 0 || dk <= 0 || dv <= 0) return 0;
+  const uint64_t u = uint64_t(std::max(updates, 1));
   const uint64_t rg = uint64_t(std::max(rows, 2 * kGdnChunkSize));
   const uint64_t max_chunks = (rg + 2ull * kGdnChunkSize - 2ull) / uint64_t(kGdnChunkSize);
   const uint64_t o_v = max_chunks * uint64_t(nv) * (uint64_t(kGdnChunkSize) * kGdnChunkSize + 2ull * kGdnChunkSize);
-  return o_v + rg * (uint64_t(nv) * uint64_t(dv) + 2ull * uint64_t(nk) * uint64_t(dk) + 2ull * uint64_t(nv));
+  const uint64_t kd = uint64_t(nk) * uint64_t(dk);
+  return o_v + rg * (u * uint64_t(nv) * uint64_t(dv) + kd + u * kd + u * uint64_t(nv) + uint64_t(nv));
 }
 
 // Decode-once Q8 weight staging sub-block size (0 where the dtype does not use decode-once staging).
@@ -603,7 +606,7 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
   if (d.has_mtp) slot_p = std::max(slot_p, af(uint64_t(s_rows) * 2 * d.hidden) + r * uint64_t(d.hidden));
   if (d.has_feats) slot_p = std::max(slot_p, r * uint64_t(d.ckv));
 
-  const uint64_t pre_floats = gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv);
+  const uint64_t pre_floats = gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates);
   uint64_t hc_a_floats = r * uint64_t(d.act);
   if (d.has_mtp) hc_a_floats = std::max(hc_a_floats, r * uint64_t(d.hidden));
   if (d.has_feats) hc_a_floats = std::max(hc_a_floats, r * uint64_t(d.cx));

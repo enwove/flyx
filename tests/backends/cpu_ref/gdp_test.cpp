@@ -6,6 +6,9 @@
 // at commit), a round of two given drafts of which one is accepted (two rows folded) and a rewind into a round of
 // three rows (one folded) each continue from the state the formulas give.  The same with one update and one key head
 // for two value heads.
+//
+//   cpu_ref_gdp_test [BACKEND]   (cpu_ref; cuda: the CUDA backend's float32 kernels on weights whose values are bf16
+//                                 values, which it holds exactly, against the same formulas)
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +20,8 @@
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "core/interfaces/resource_manifest.h"
+#include "core/plan/resource_walk.h"
 #include "tests/backends/cpu_ref/one_block.h"
 #include "tests/common/check.h"
 
@@ -36,7 +41,9 @@ struct GdpModel : OneBlock {
   std::vector<flyx_block> blocks = std::vector<flyx_block>(kBlocks);
   int updates, nk, nv;
 
-  GdpModel(int u, int key_heads, int value_heads, uint64_t seed) : updates(u), nk(key_heads), nv(value_heads) {
+  // bf16_values: every weight's value a bf16 value (a backend that holds its linears in bf16 holds them exactly).
+  GdpModel(int u, int key_heads, int value_heads, uint64_t seed, bool bf16_values = false)
+      : updates(u), nk(key_heads), nv(value_heads) {
     std::mt19937_64 rng(seed);
     std::uniform_real_distribution<double> U(-1.0, 1.0);
     auto fill = [&](int t, double lo, double hi) {
@@ -81,6 +88,9 @@ struct GdpModel : OneBlock {
     s.head_order = FLYX_GDN_HEADS_GROUPED;
     s.updates = u;
     states.push_back(s);
+    if (bf16_values)
+      for (std::vector<float>& t : data)
+        for (float& e : t) e = bf16_value(e);
     done();
     desc.vocab = kVocab;
     desc.n_blocks = kBlocks;
@@ -89,6 +99,15 @@ struct GdpModel : OneBlock {
 
   // Element i of tensor t (row-major), as a double.
   double w(int t, size_t i) const { return double(data[size_t(t)][i]); }
+
+ private:
+  static float bf16_value(float f) {  // to nearest, ties to even (the values here are finite)
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof u);
+    u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+    std::memcpy(&f, &u, sizeof f);
+    return f;
+  }
 };
 
 double silu(double v) { return v / (1.0 + std::exp(-v)); }
@@ -198,13 +217,101 @@ class Reference {
 
 int argmax(const Vec& v) { return int(std::max_element(v.begin(), v.end()) - v.begin()); }
 
+constexpr int kPassRows = 16, kRoundRows = 3, kContext = 64;
+
+// The resource plans of a backend that takes its weights through them (the CUDA backend's load): the model's three
+// weight objects, every one resident, for prefill passes and for rounds.
+struct Placed {
+  flyx::plan::FlatResourcePlan prefill, round;
+};
+
+// Reserves and places the model's weights (embedding, the GDN block's, head) and enters prefill; empty or the error.
+std::string place_resident(const flyx_backend_api* api, flyx_bmodel* bm, Placed* out) {
+  using namespace flyx::interfaces;
+  auto manifest = [](const std::vector<uint64_t>* sizes) {
+    ResourceManifest m;
+    auto add = [&](const char* name, ObjectKind kind, OwnerKind owner, int index) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {owner, index};
+      const size_t at = m.objects.size();
+      o.bytes = sizes && at < sizes->size() && (*sizes)[at] > 0 ? (*sizes)[at] : uint64_t(1024);
+      return m.add_object(o);
+    };
+    const int embed = add("embed", ObjectKind::embed_weights, OwnerKind::model, 0);
+    const int layer = add("L0.dense", ObjectKind::dense_weights, OwnerKind::layer, 0);
+    const int head = add("head", ObjectKind::head_weights, OwnerKind::model, 1);
+    auto step = [&](StepKind kind, const char* name, int visit, int object) {
+      ResourceStep s;
+      s.kind = kind;
+      s.name = name;
+      s.visit = visit;
+      s.physical_layer = visit;
+      s.uses.push_back({object, 0, m.objects[size_t(object)].bytes, Access::read, 0, 0, 0, 0});
+      m.steps.push_back(s);
+    };
+    step(StepKind::embed, "embed", -1, embed);
+    step(StepKind::layer, "L0", 0, layer);
+    step(StepKind::head, "head", -1, head);
+    return m;
+  };
+  auto resident = [](const ResourceManifest& m) {
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+    wp.keep.assign(m.objects.size(), flyx::plan::Keep::resident);
+    return wp;
+  };
+  auto failed = [&](const char* what) { return std::string(what) + ": " + api->last_error(); };
+  ManifestRequest req{};
+  req.phase = ManifestPhase::prefill;
+  req.rows = req.pass_rows = kPassRows;
+  req.context = kContext;
+  const flyx_node embed{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0};
+  flyx_program pass{};
+  pass.phase = FLYX_PHASE_PREFILL;
+  pass.max_rows = kPassRows;
+  pass.n_nodes = 1;
+  pass.nodes = &embed;
+  pass.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  uint64_t workspace = 0, carried_per_row = 0;
+  if (api->prefill_workspace(bm, &pass, &workspace, &carried_per_row) != 0) return failed("prefill_workspace");
+  // the objects' sizes as the backend holds them, then the plans of those
+  const ResourceManifest probe_manifest = manifest(nullptr);
+  const flyx::plan::WalkPlan probe_wp = resident(probe_manifest);
+  const auto probe_walk = flyx::plan::walk(probe_manifest, probe_wp);
+  std::vector<uint64_t> sizes(probe_manifest.objects.size(), 0);
+  auto probe = flyx::plan::flatten_resource_plan(probe_manifest, probe_walk, req, workspace, nullptr, &probe_wp,
+                                                 nullptr);
+  flyx_res_layout reserve = probe.make_layout();
+  reserve.out_object_bytes = sizes.data();
+  if (api->reserve_resources(bm, &reserve) != 0) return failed("reserve_resources");
+  const ResourceManifest m = manifest(&sizes);
+  const flyx::plan::WalkPlan wp = resident(m);
+  const auto walked = flyx::plan::walk(m, wp);
+  out->prefill = flyx::plan::flatten_resource_plan(m, walked, req, workspace, nullptr, &wp, nullptr);
+  const flyx_res_layout place = out->prefill.make_layout();
+  if (api->place_weights(bm, &place) != 0) return failed("place_weights");
+  if (api->enter_prefill(bm, out->prefill.c_pass()) != 0) return failed("enter_prefill");
+  ManifestRequest round = req;
+  round.phase = ManifestPhase::decode;
+  round.rows = round.pass_rows = round.round_rows = kRoundRows;
+  out->round = flyx::plan::flatten_resource_plan(m, walked, round, 0, nullptr, &wp, nullptr);
+  return {};
+}
+
 class Run {
  public:
-  Run(const flyx_backend_api* api, const GdpModel& m) : api_(api) {
+  // place: the backend takes its weights through resource plans (place_resident), entered before each prefill and
+  // each round.
+  Run(const flyx_backend_api* api, const GdpModel& m, bool place) : api_(api), place_(place) {
     flyx_open_options opts{};
     if (api_->open(&m.desc, &opts, &bm_) != 0) {
       error = std::string("open: ") + api_->last_error();
       return;
+    }
+    if (place_) {
+      error = place_resident(api_, bm_, &placed_);
+      if (!error.empty()) return;
     }
     const flyx_node pre[] = {{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0}, {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},
                              {FLYX_NODE_RUN, GdpModel::kHead, 1, 0}};
@@ -215,16 +322,16 @@ class Run {
                                {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},  {FLYX_NODE_RUN, GdpModel::kHead, 0, 0},
                                {FLYX_NODE_ACCEPT, -1, 2, 0},          {FLYX_NODE_COMMIT, -1, 0, 0}};
     flyx_program p{};
-    p.phase = FLYX_PHASE_PREFILL, p.max_rows = 16, p.n_nodes = 3, p.nodes = pre;
+    p.phase = FLYX_PHASE_PREFILL, p.max_rows = kPassRows, p.n_nodes = 3, p.nodes = pre;
     flyx_program r{};
     r.phase = FLYX_PHASE_ROUND, r.max_rows = 1, r.n_nodes = 5, r.nodes = plain;
     flyx_program d{};
-    d.phase = FLYX_PHASE_ROUND, d.width = 2, d.max_rows = 3, d.n_nodes = 6, d.nodes = given;
+    d.phase = FLYX_PHASE_ROUND, d.width = 2, d.max_rows = kRoundRows, d.n_nodes = 6, d.nodes = given;
     if (api_->lower(bm_, &p, &prefill_) || api_->lower(bm_, &r, &plain_) || api_->lower(bm_, &d, &given_) ||
-        api_->seq_new(bm_, 64, &seq_))
+        api_->seq_new(bm_, kContext, &seq_))
       error = std::string("lower or seq_new: ") + api_->last_error();
     gen_.top_p = 1.f;
-    gen_.limit = 64;
+    gen_.limit = kContext;
   }
   ~Run() {
     if (seq_) api_->seq_free(seq_);
@@ -240,6 +347,7 @@ class Run {
 
   // Prefill `n` tokens; with `sample`, return the token it chose (else -1).
   int prefill(const int32_t* tokens, int n, bool sample) {
+    if (place_ && api_->enter_prefill(bm_, placed_.prefill.c_pass()) != 0) return fail("enter_prefill");
     if (api_->prefill(prefill_, seq_, tokens, n, sample ? &gen_ : nullptr) != 0) return fail("prefill");
     position += n;
     return sample ? read().tokens[0] : -1;
@@ -250,6 +358,8 @@ class Run {
     g.drafts = drafts.empty() ? nullptr : drafts.data();
     g.n_drafts = int32_t(drafts.size());
     g.drafts_at = position + 1;
+    if (place_ && api_->enter_decode(bm_, placed_.round.c_pass()) != 0)
+      return fail("enter_decode"), flyx_round_result{};
     if (api_->launch(drafts.empty() ? plain_ : given_, seq_, &g) != 0) return fail("launch"), flyx_round_result{};
     const flyx_round_result r = read();
     position = r.position;
@@ -279,6 +389,8 @@ class Run {
   }
 
   const flyx_backend_api* api_;
+  bool place_;
+  Placed placed_;
   flyx_bmodel* bm_ = nullptr;
   flyx_plan *prefill_ = nullptr, *plain_ = nullptr, *given_ = nullptr;
   flyx_seq* seq_ = nullptr;
@@ -302,12 +414,14 @@ bool same_bits(const Vec& a, const Vec& b) {
   return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
 }
 
-void run_model(const flyx_backend_api* api, int updates, int nk, int nv) {
+// float32: the backend computes in float32 (the CUDA backend) on the model's weights as bf16 values.
+void run_model(const flyx_backend_api* api, int updates, int nk, int nv, bool float32) {
   const std::string at = "updates " + std::to_string(updates) + ", " + std::to_string(nk) + " key and " +
                          std::to_string(nv) + " value heads: ";
-  const GdpModel model(updates, nk, nv, 20261219u + uint64_t(updates));
-  constexpr double kTol = 2e-6;  // the logits come back as float32
-  Run one(api, model), two(api, model);
+  const GdpModel model(updates, nk, nv, 20261219u + uint64_t(updates), float32);
+  // the logits come back as float32; a float32 backend's sums in their order besides
+  const double kTol = float32 ? 2e-5 : 2e-6;
+  Run one(api, model, float32), two(api, model, float32);
   if (!one.error.empty() || !two.error.empty()) {
     check(false, at + "the backend runs it (" + one.error + two.error + ")");
     return;
@@ -384,16 +498,18 @@ void run_model(const flyx_backend_api* api, int updates, int nk, int nv) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   flyx::EngineOptions eo;
-  eo.backend = "cpu_ref";
+  eo.backend = argc > 1 ? argv[1] : "cpu_ref";
+  const bool float32 = eo.backend != "cpu_ref";
   std::unique_ptr<flyx::os::DynLib> lib;
   const flyx_backend_api* api = nullptr;
   flyx_device_info info{};
   std::string err;
-  if (!flyx::open_backend(eo, &lib, &api, &info, &err)) return std::fprintf(stderr, "cpu_ref: %s\n", err.c_str()), 1;
-  run_model(api, 3, 2, 2);
-  run_model(api, 1, 1, 2);
-  return flyx::test::finish("cpu_ref_gdp_test");
+  if (!flyx::open_backend(eo, &lib, &api, &info, &err))
+    return std::fprintf(stderr, "%s: %s\n", eo.backend.c_str(), err.c_str()), 1;
+  run_model(api, 3, 2, 2, float32);
+  run_model(api, 1, 1, 2, float32);
+  return flyx::test::finish(float32 ? "cpu_ref_gdp_test " + eo.backend : std::string("cpu_ref_gdp_test"));
 }

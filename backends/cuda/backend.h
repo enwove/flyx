@@ -2418,8 +2418,8 @@ struct Pass {
 };
 
 // Whether this backend runs every ABI 142 mode and field the description uses (core/interfaces/abi_checks.h's gate,
-// which open runs before anything else reads the description), each held to its rules (HC READ and WRITE's, in
-// cpu_ref's order); *why: the refusal of the first one it does not run or that breaks a rule.
+// which open runs before anything else reads the description), each held to its rules (HC READ and WRITE's, the gated
+// delta product's, in cpu_ref's order); *why: the refusal of the first one it does not run or that breaks a rule.
 bool abi_modes_implemented(const flyx_model_desc& d, std::string* why);
 // Metadata-only skeleton bind: shapes blocks/states and binds only non-paged fixed blocks (0 target
 // weight I/O, 0 LayerRing, 0 MappedExperts); paged weight objects are materialized directly from disk at phase=2.

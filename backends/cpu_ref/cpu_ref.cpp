@@ -3321,7 +3321,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       bool ok = !m->a4.empty();
       // As the CUDA backend's residual16_model: a block with adapters (ABI 43) adds them in float32 to float32 rows,
       // and so does one whose output is normed before its add (Gemma's), an MLP of another activation, a layer scalar
-      // or a per-layer stage, and an embedding whose rows are scaled.
+      // or a per-layer stage, a gated delta product (ABI 142: more than one update, the gate before the norm, a norm
+      // per head), and an embedding whose rows are scaled.
       for (int i = 0; i < desc->n_blocks && ok; ++i) {
         if (drafter[size_t(i)]) continue;
         const flyx_block& b = desc->blocks[i];
@@ -3329,7 +3330,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           ok = !b.embed.has_norm && embed_scale(b.embed) == 1.0 && desc->weights[b.embed.table].t &&
                desc->weights[b.embed.table].t->dtype == FLYX_DT_BF16;
         else if (b.kind == FLYX_BLOCK_GDN)
-          ok = m->a4.count(m->w(b.gdn.out)) > 0 && !any_adapter(b.gdn.lora, FLYX_GDN_LINS);
+          ok = m->a4.count(m->w(b.gdn.out)) > 0 && !any_adapter(b.gdn.lora, FLYX_GDN_LINS) && b.gdn.updates <= 1 &&
+               !b.gdn.gate_first && !b.gdn.out_norm_heads;
         else if (b.kind == FLYX_BLOCK_ATTN)  // a QSA indexer reads the float32 rows (CUDA's attn_layer)
           ok = m->a4.count(m->w(b.attn.o)) > 0 && !any_adapter(b.attn.lora, 4) && !b.attn.has_indexer &&
                !b.attn.has_post_norm;

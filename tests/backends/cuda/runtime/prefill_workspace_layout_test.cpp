@@ -200,7 +200,7 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.decode_once_codes_bytes = size_t(d.decode_once_codes_bytes);
   s.decode_once_scales_bytes = size_t(d.decode_once_scales_bytes);
   s.part_floats = manifest_prefill_part_floats(rows, d);
-  s.gdn_pre_floats = size_t(os::gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv));
+  s.gdn_pre_floats = size_t(os::gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates));
   s.dflash_stage_taps = stage_taps;
   s.dflash_target_hidden = stage_taps > 0 ? d.hidden : 0;
   s.rows = rows;
@@ -337,6 +337,35 @@ void test_gdn_and_qwen4exp_family() {
       const PrefillWorkspaceLayout lay = verify_layout(spec, "qwen35_gdn[R=" + std::to_string(R) + "]");
       check(lay.total_bytes == os::generic_workspace_bytes(R, d, true),
             "qwen35_gdn: exact match with op_sizing::generic_workspace_bytes at R=" + std::to_string(R));
+    }
+  }
+
+  // NemoChonk Nano's gated delta product (3 updates a token): slot a holds the prefill set of u values, keys and betas
+  // a row, wider than the same heads' at one update
+  {
+    os::GenericWorkspaceDims d{};
+    d.hidden = 3072;
+    d.k_max = 3072;
+    d.proj = 24 * 128 + 3 * (24 * 128 + 24 * 64) + 24 * 64 + 4 * 24;  // [q | 3 k | 3 v | z | 3 b | a]
+    d.act = 3072;
+    d.gdn_o = 24 * 64;
+    d.gdn_nk = d.gdn_nv = 24;
+    d.gdn_dk = 128;
+    d.gdn_dv = 64;
+    d.gdn_updates = 3;
+    d.q8_parts = true;
+    for (int R : {1, 16, 17, 256, 1024, 4096, 8192}) {
+      const std::string tag = "gdp_u3[R=" + std::to_string(R) + "]";
+      const PrefillWorkspaceSpec spec = spec_from_generic_dims(d, R, WorkspaceOpKind::generic);
+      const PrefillWorkspaceLayout lay = verify_layout(spec, tag);
+      check(lay.total_bytes == os::generic_workspace_bytes(R, d, true),
+            tag + ": exact match with op_sizing::generic_workspace_bytes");
+      os::GenericWorkspaceDims one = d;
+      one.gdn_updates = 1;
+      const auto one_lay = cuda::layout_prefill_workspace(spec_from_generic_dims(one, R, WorkspaceOpKind::generic));
+      check(spec.gdn_pre_floats > os::gdn_prefill_floats(R, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv) &&
+                lay.total_bytes > one_lay.total_bytes,
+            tag + ": the u = 3 prefill set is wider than one update's");
     }
   }
 

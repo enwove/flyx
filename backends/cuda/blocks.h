@@ -177,6 +177,7 @@ struct AttnBlock {
 
 // norm -> [mixed (q|k|v) | z | b | a] -> causal conv, gated delta rule over
 // its state -> gated norm (w, eps; offset 0) -> output projection, added to the residual.
+// At gd.updates u (the gated delta product): mixed is q | u keys | u values, b has u nv columns.
 struct GdnBlock {
   bool body_only = false;
   int hidden = 0;
@@ -188,7 +189,8 @@ struct GdnBlock {
   int state = -1;              // StateTable::gdn
   Adapters lora;               // its own adapters on qkv, z, b, a and out (ABI 50)
   int v_width() const { return gd.nv * gd.dv; }
-  int n_in() const { return gd.C() + v_width() + (gd.ssm ? 1 : 2) * gd.nv; }  // qkv | z | b | a (Mamba-2: no a)
+  // qkv | z | b | a: b's u = gd.updates columns a value head (Mamba-2: one, and no a)
+  int n_in() const { return gd.C() + v_width() + (gd.ssm ? 1 : gd.updates + 1) * gd.nv; }
   GdnBufs round_bufs(const GdnBufs& replay) const {  // a sequence's replay buffers with the block's own weights
     GdnBufs b = replay;
     b.conv_b = conv_b;

@@ -135,11 +135,14 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
         sm.index.back() = int(m->states.index.size());
         m->states.index.push_back({s.head_dim, 0});
         break;
-      case FLYX_STATE_GDN:
+      case FLYX_STATE_GDN: {
         sm.gdn.back() = int(m->states.gdn.size());
-        m->states.gdn.push_back({s.nk, s.nv, s.dk, s.dv, s.conv, s.head_order == FLYX_GDN_HEADS_TILED, 0,
-                                 s.gdn_rule == FLYX_GDN_RULE_SSM});
+        GdnDims gd{s.nk, s.nv, s.dk, s.dv, s.conv, s.head_order == FLYX_GDN_HEADS_TILED, 0,
+                   s.gdn_rule == FLYX_GDN_RULE_SSM};
+        gd.updates = std::max(s.updates, 1);  // its window's and replay rows' width (flyx_gdn_state_channels)
+        m->states.gdn.push_back(gd);
         break;
+      }
       case FLYX_STATE_PLE:
         expect(s.conv >= 2 && s.conv <= 64 && s.width < s.conv && s.channels < INT_MAX, "PLE history dimensions");
         sm.sconv.back() = int(m->states.sconv.size());
@@ -157,6 +160,17 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
         break;
       default: throw std::runtime_error("state kind " + std::to_string(s.kind) + ": not implemented by this backend");
     }
+  }
+  // A GDN state's decay floor is its blocks' (one a state: gated_delta_product_refusal), which gdn_prep reads from
+  // the state's dims where it runs on the state's replay rows.
+  std::vector<char> floored(m->states.gdn.size(), 0);
+  for (int b = 0; b < d.n_blocks; ++b) {
+    const flyx_block& blk = d.blocks[b];
+    if (blk.kind != FLYX_BLOCK_GDN || blk.gdn.state < 0 || blk.gdn.state >= int(sm.gdn.size())) continue;
+    const int g = sm.gdn[size_t(blk.gdn.state)];
+    if (g < 0 || floored[size_t(g)]) continue;
+    floored[size_t(g)] = 1;
+    m->states.gdn[size_t(g)].g_min = float(blk.gdn.decay_min);
   }
   return sm;
 }
@@ -626,27 +640,45 @@ AdapterOrder gdn_adapter_order(const flyx_gdn_block& b) {
   return o;
 }
 
+// A GDN block's dims: its heads, conv and gate, and the gated delta product's members (ABI 142).
+GdnDims gdn_block_dims(const flyx_gdn_block& b) {
+  GdnDims gd{b.nk, b.nv, b.dk, b.dv, b.conv, b.head_order == FLYX_GDN_HEADS_TILED};
+  gd.sigmoid_output = b.out_gate_act != 0;
+  gd.ssm = b.rule == FLYX_GDN_RULE_SSM;
+  gd.updates = std::max(b.updates, 1);
+  gd.g_min = float(b.decay_min);
+  gd.gate_first = b.gate_first;
+  gd.norm_per_head = b.out_norm_heads;
+  return gd;
+}
+
+// The weights a GDN block's in-projection stacks, in its rows' order: qkv | z | b | a, or q | k | v | z | b | a where
+// q, k and v are apart (qkv -1); Mamba-2's qkv | z | b (b its dt, no a).
+std::vector<int> gdn_in_weights(const flyx_gdn_block& b) {
+  if (b.rule == FLYX_GDN_RULE_SSM) return {b.qkv, b.z, b.b};
+  if (b.qkv >= 0) return {b.qkv, b.z, b.b, b.a};
+  return {b.q, b.k, b.v, b.z, b.b, b.a};
+}
+
 GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, AdapterCarve& carve) {
   GdnBlock g;
   g.hidden = b.hidden;
-  g.gd = {b.nk, b.nv, b.dk, b.dv, b.conv, b.head_order == FLYX_GDN_HEADS_TILED};
-  g.gd.sigmoid_output = b.out_gate_act != 0;
   expect(b.rule == FLYX_GDN_RULE_DELTA || b.rule == FLYX_GDN_RULE_SSM, "a GDN block's rule out of range");
-  g.gd.ssm = b.rule == FLYX_GDN_RULE_SSM;
+  g.gd = gdn_block_dims(b);
   g.body_only = b.body_only != 0;
   g.norm = g.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
-  if (g.gd.ssm) {
+  if (g.gd.ssm)
     expect(b.a < 0 && b.D >= 0 && !g.body_only && b.out_norm.offset == 0.0 && !block_rank(b.lora, FLYX_GDN_LINS) &&
                ssm_takes(g.gd),
            "a Mamba-2 block of parts or dimensions the kernels do not take");
-    g.w_in = L.lin_stack({b.qkv, b.z, b.b}, &rows);
+  g.w_in = L.lin_stack(gdn_in_weights(b), &rows);
+  if (g.gd.ssm) {
     if (b.conv_b >= 0) g.conv_b = L.vec(b.conv_b);
     g.D = L.vec(b.D);
-  } else {
-    g.w_in = L.lin_stack({b.qkv, b.z, b.b, b.a}, &rows);
   }
-  expect(rows == g.n_in(), "GDN qkv|z|b|a rows do not match its dimensions");
+  expect(rows == g.n_in(), b.qkv >= 0 ? "GDN qkv|z|b|a rows do not match its dimensions"
+                                      : "GDN q|k|v|z|b|a rows do not match its dimensions");
   g.w_out = L.lin(b.out);
   g.conv_w = L.vec(b.conv_w);
   if (b.decay == FLYX_GDN_DECAY_NEG_EXP) {  // the kernels take A_log: the file has -exp(A_log)
@@ -665,9 +697,13 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
   }
   g.dt_bias = L.vec(b.dt_bias);
   g.gated = norm(L, b.out_norm);
+  if (g.gd.norm_per_head)
+    expect(WeightLoader::numel(L.t(b.out_norm.w)) == size_t(b.nv) * b.dv,
+           "GDN out_norm_heads: the gated norm's weight is not [nv dv]");
   g.state = state_of(sm.gdn, b.state, "GDN");
   const GdnDims& sd = L.model()->states.gdn[size_t(g.state)];
-  expect(sd.C() == g.gd.C() && sd.dk == g.gd.dk && sd.tiled == g.gd.tiled && sd.ssm == g.gd.ssm,
+  expect(sd.C() == g.gd.C() && sd.updates == g.gd.updates && sd.g_min == g.gd.g_min && sd.dk == g.gd.dk &&
+             sd.dv == g.gd.dv && sd.nk == g.gd.nk && sd.nv == g.gd.nv && sd.tiled == g.gd.tiled && sd.ssm == g.gd.ssm,
          "GDN block and its state differ in shape");
   expect(b.lora_head_order == FLYX_GDN_HEADS_GROUPED || b.lora_head_order == FLYX_GDN_HEADS_TILED,
          "GDN adapters in an unknown head order");
@@ -2101,11 +2137,9 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         GdnBlock g;
         g.lora = shape_adapters(x.lora, FLYX_GDN_LINS);
         g.hidden = x.hidden;
-        g.gd = {x.nk, x.nv, x.dk, x.dv, x.conv, x.head_order == FLYX_GDN_HEADS_TILED};
-        g.gd.sigmoid_output = x.out_gate_act != 0;
-        g.gd.ssm = x.rule == FLYX_GDN_RULE_SSM;
+        g.gd = gdn_block_dims(x);
         g.body_only = x.body_only != 0;
-        g.w_in = g.gd.ssm ? shape_lin(d, o, {x.qkv, x.z, x.b}) : shape_lin(d, o, {x.qkv, x.z, x.b, x.a});
+        g.w_in = shape_lin(d, o, gdn_in_weights(x));
         g.w_out = shape_lin(d, o, {x.out});
         g.state = state_of(sm.gdn, x.state, "GDN");
         put_block(m, i, std::move(g));
@@ -2429,8 +2463,9 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 }
 
 // What this backend runs of ABI 142's modes and fields: each unit's CUDA commit sets its own, and checks its rules in
-// that mode's bind with abi_checks.h's strings (HC READ and WRITE at open, before the bind: hc_read_write_refusal).
-constexpr interfaces::abi_checks::Implemented kImplemented{.hc_read_write = true};
+// that mode's bind with abi_checks.h's strings (HC READ and WRITE's and the gated delta product's at open, before the
+// bind: hc_read_write_refusal, gated_delta_product_refusal).
+constexpr interfaces::abi_checks::Implemented kImplemented{.hc_read_write = true, .gated_delta_product = true};
 
 // ABI 142's rules for a target's HC READ and WRITE (backend_abi.h flyx_hc_block), cpu_ref's check_hc_read_write in its
 // order and core/interfaces/abi_checks.h's words, so both backends refuse a description first for the same rule: the
@@ -2537,11 +2572,48 @@ std::string hc_read_write_refusal(const flyx_model_desc& d) {
   return "";
 }
 
+// The gated delta product's open rules (ABI 142: flyx_gdn_block's and flyx_state's updates, q, k, v, decay_min,
+// gate_first and out_norm_heads) in core/interfaces/abi_checks.h's words, in cpu_ref's order
+// (check_gated_delta_product): the first one broken, empty where none is.
+std::string gated_delta_product_refusal(const flyx_model_desc& d) {
+  namespace ac = interfaces::abi_checks;
+  for (int i = 0; i < d.n_states; ++i)
+    if (d.states[i].kind == FLYX_STATE_GDN && d.states[i].updates < 0)
+      return ac::state_refusal(FLYX_STATE_GDN, i, ac::kGdnUpdatesRange);
+  std::map<int, double> floor_of;  // a GDN state's decay_min: its first block's
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_GDN) continue;
+    const flyx_gdn_block& g = d.blocks[i].gdn;
+    auto refusal = [i](const char* reason) { return ac::block_refusal(FLYX_BLOCK_GDN, i, reason); };
+    if (g.updates < 0) return refusal(ac::kGdnUpdatesRange);
+    if (g.rule == FLYX_GDN_RULE_SSM &&
+        (g.updates > 1 || g.qkv < 0 || g.decay_min != 0.0 || g.gate_first != 0 || g.out_norm_heads != 0))
+      return refusal(ac::kGdnSsm);
+    if (g.updates > 1) {  // a key head for each value head, no adapters, a SiLU gate
+      if (g.nk != g.nv) return refusal(ac::kGdnUpdatesHeads);
+      if (std::any_of(g.lora, g.lora + FLYX_GDN_LINS, [](const flyx_lora& l) { return l.rank > 0; }))
+        return refusal(ac::kGdnUpdatesAdapters);
+      if (g.out_gate_act != 0) return refusal(ac::kGdnUpdatesSigmoid);
+    }
+    if (g.state >= 0 && g.state < d.n_states && d.states[g.state].kind == FLYX_STATE_GDN &&
+        std::max(g.updates, 1) != std::max(d.states[g.state].updates, 1))
+      return refusal(ac::kGdnUpdatesState);
+    if (g.qkv < 0 && (g.q < 0 || g.k < 0 || g.v < 0)) return refusal(ac::kGdnApart);
+    if (!std::isfinite(g.decay_min) || g.decay_min > 0.0) return refusal(ac::kGdnDecayMin);
+    if (const auto [at, first] = floor_of.emplace(g.state, g.decay_min); !first && at->second != g.decay_min)
+      return refusal(ac::kGdnDecayMinState);
+    if ((g.gate_first != 0 && g.gate_first != 1) || (g.out_norm_heads != 0 && g.out_norm_heads != 1))
+      return refusal(ac::kGdnFlags);
+  }
+  return {};
+}
+
 }  // namespace
 
 bool abi_modes_implemented(const flyx_model_desc& d, std::string* why) {
   *why = interfaces::abi_checks::unimplemented(d, kImplemented);
   if (why->empty()) *why = hc_read_write_refusal(d);  // the modes this backend runs, held to their rules
+  if (why->empty()) *why = gated_delta_product_refusal(d);
   return why->empty();
 }
 
@@ -2798,7 +2870,8 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       break;
     }
     case FLYX_BLOCK_GDN:
-      q(b.gdn.qkv); q(b.gdn.z); q(b.gdn.b); q(b.gdn.a); q(b.gdn.out);
+      for (const int w : gdn_in_weights(b.gdn)) q(w);
+      q(b.gdn.out);
       break;
     case FLYX_BLOCK_MLP:
       q(b.mlp.gate); q(b.mlp.up); q(b.mlp.down);
@@ -3141,8 +3214,8 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
           key = (uint64_t(2u) << 61) | uint64_t(uint32_t(b.attn.q));
           break;
         }
-        if (b.kind == FLYX_BLOCK_GDN && b.gdn.qkv >= 0) {
-          key = (uint64_t(3u) << 61) | uint64_t(uint32_t(b.gdn.qkv));
+        if (b.kind == FLYX_BLOCK_GDN && (b.gdn.qkv >= 0 || b.gdn.q >= 0)) {  // its in-projection's first weight
+          key = (uint64_t(3u) << 61) | uint64_t(uint32_t(b.gdn.qkv >= 0 ? b.gdn.qkv : b.gdn.q));
           break;
         }
         if (b.kind == FLYX_BLOCK_REL_ATTN && b.rel_attn.q >= 0) {
@@ -3307,7 +3380,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
     } else if (auto* g = std::get_if<GdnBlock>(&blk)) {
       if (!g->body_only) g->norm = fill_norm(b.gdn.norm);
       g->gated = fill_norm(b.gdn.out_norm);
-      fill_lin_w(g->w_in, b.gdn.qkv);
+      fill_lin_w(g->w_in, b.gdn.qkv >= 0 ? b.gdn.qkv : b.gdn.q);
       fill_lin_w(g->w_out, b.gdn.out);
     } else if (auto* f = std::get_if<MlpBlock>(&blk)) {
       f->act = b.mlp.act;

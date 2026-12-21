@@ -19,7 +19,12 @@ struct GdnDims {
   int tiled = 0;            // how value heads map to key heads (flyx_gdn_head_order)
   int sigmoid_output = 0;
   int ssm = 0;              // flyx_gdn_rule
-  __host__ __device__ int C() const { return 2 * nk * dk + nv * dv; }
+  int updates = 1;          // delta steps a token (the gated delta product, ABI 142); 1: the gated delta net
+  float g_min = 0.f;        // floor of g where < 0 (flyx_gdn_block.decay_min); 0: none
+  int gate_first = 0;       // y = rmsnorm(o * act(z)) * w, the gate before the norm
+  int norm_per_head = 0;    // the gated norm's weight is [nv dv], a head's own
+  // Conv channels a row: q (nk dk), then u keys (u nk dk), then u values (u nv dv), update-major.
+  __host__ __device__ int C() const { return nk * dk + updates * (nk * dk + nv * dv); }
   __host__ __device__ int rep() const { return nv / nk; }  // value heads to a key head
   // The key head value head h reads; value head i (0 .. rep() - 1) of key head kh; whether h is a key head's first.
   __host__ __device__ int key_head(int h) const { return tiled ? h % nk : h / rep(); }
@@ -48,12 +53,11 @@ struct GdnBufs {
     const size_t max_chunks = size_t(rows_cap + 2 * kGdnChunkSize - 2) / kGdnChunkSize;
     return max_chunks * size_t(d.nv) * (kGdnChunkSize * kGdnChunkSize + 2 * kGdnChunkSize);
   }
-  __host__ __device__ size_t o_qn() const { return o_v() + size_t(rows_cap) * d.nv * d.dv; }
-  __host__ __device__ size_t o_kn() const {
-    return o_v() + size_t(rows_cap) * d.nv * d.dv + (slot_stride ? 0 : size_t(rows_cap) * d.nk * d.dk);
-  }
-  __host__ __device__ size_t o_beta() const { return o_kn() + size_t(rows_cap) * d.nk * d.dk; }
-  __host__ __device__ size_t o_g() const { return o_beta() + size_t(rows_cap) * d.nv; }
+  // A row's u values, keys and betas are contiguous, step-major: step j of row r at (r u + j) times a step's width.
+  __host__ __device__ size_t o_qn() const { return o_v() + size_t(rows_cap) * d.updates * d.nv * d.dv; }
+  __host__ __device__ size_t o_kn() const { return o_qn() + (slot_stride ? 0 : size_t(rows_cap) * d.nk * d.dk); }
+  __host__ __device__ size_t o_beta() const { return o_kn() + size_t(rows_cap) * d.updates * d.nk * d.dk; }
+  __host__ __device__ size_t o_g() const { return o_beta() + size_t(rows_cap) * d.updates * d.nv; }
   __host__ __device__ size_t floats() const { return o_g() + size_t(rows_cap) * d.nv; }
   __host__ __device__ float* qn_ptr(float* slot) const { return qn ? qn : slot + o_qn(); }
   __host__ __device__ const float* qn_ptr(const float* slot) const { return qn ? qn : slot + o_qn(); }
@@ -80,14 +84,15 @@ void gdn_conv(const float* mixed, int ld_mixed, const float* conv_w, float* win,
 void gdn_conv(const bf16* mixed, int ld_mixed, const float* conv_w, float* win, size_t win_stride, int win_sel,
               int win_out_sel, GdnBufs bufs, int bufs_sel, const DevParams* P, int rows, cudaStream_t st,
               int snap_sel = -1, int snap_row = -1);
-// q,k l2-normalised (q also * 1/sqrt(dk)); beta = sigmoid(b); g = -exp(A_log) * softplus(a + dt_bias).
+// q,k l2-normalised (q also * 1/sqrt(dk)); beta = sigmoid(b); g = -exp(A_log) * softplus(a + dt_bias), floored at
+// d.g_min where that is < 0.  At d.updates u: u keys and u betas a row (b's u nv columns), one q and one g.
 void gdn_prep(GdnBufs bufs, int bufs_sel, const float* b, const float* a, int ld_ba, const float* A_log,
               const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku = -1);
 void gdn_prep(GdnBufs bufs, int bufs_sel, const bf16* b, const bf16* a, int ld_ba, const float* A_log,
               const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku = -1);  // bf16 rows (gdn_conv's)
-// gdn_conv then gdn_prep in one kernel for a prefill pass (bufs.slot_stride 0, dk <= 128, ck <= 8; else false and
-// nothing launched): the bits of the two, without the raw q and k rows in memory.  r_step: rows a block takes (0 =
-// the launcher's choice; any value gives the same bits).
+// gdn_conv then gdn_prep in one kernel for a prefill pass (bufs.slot_stride 0, dk <= 128, ck <= 8, one update; else
+// false and nothing launched): the bits of the two, without the raw q and k rows in memory.  r_step: rows a block
+// takes (0 = the launcher's choice; any value gives the same bits).
 bool gdn_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
                    float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
                    const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
@@ -99,6 +104,8 @@ bool gdn_conv_prep(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a
 // Whether the kernels take a Mamba-2 block of these dimensions (d.ssm; its state 16-byte aligned).
 bool ssm_takes(const GdnDims& d);
 // Recurrence over rows.  S: [4][nv][dv][dk].  Reads slot in_sel, writes slot out_sel (skip if < 0).
+// A row decays S once by exp(g), then takes d.updates delta steps; its output is read after the last.
+// d.updates: 1 or 3.
 // out [rows, nv*dv] may be null (fold).  rows = rows_dev ? *rows_dev + 1 : rows.
 // skip: a SkipWhen (true = kSkipIfNoop).
 void gdn_recur(float* S, size_t s_stride, int in_sel, int out_sel, GdnBufs bufs, int bufs_sel, const DevParams* P,
@@ -122,7 +129,7 @@ bool gdn_recur_tree(const float* S, size_t s_stride, int in_sel, GdnBufs bufs, i
 bool gdn_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, float* out, int rows,
                cudaStream_t st, int snap_sel = -1, int snap_row = -1);
 int gdn_chunk_align();
-// Whether gdn_chunk takes a GDN block of these dimensions (on this device).
+// Whether gdn_chunk takes a GDN block of these dimensions (one update a row, on this device).
 bool gdn_chunk_takes(const GdnDims& d);
 // Whether this GPU prefills the GDN in chunks at all: the GPUs llama.cpp runs its own chunked kernel on (sm_86, 89,
 // 120, 121).  Elsewhere (A100, H100, B200) llama.cpp keeps the float32 recurrence, and so does this backend: never
@@ -180,6 +187,15 @@ bool ssm_round_recur(const float* proj, int ld, const float* conv_w, float* win,
                      const DevParams* P, float* out, int rows, const Launch& L, const TreeRows* tree = nullptr);
 // ---- ABI 142: GDP (NemoChonk) ----
 // The gated delta product (gdn.cu); GdnDims and GdnBufs above are edited in place.
+// The gated norm of a gated delta product's output: y = rmsnorm(o * act(z); w_h, eps) per value head h where
+// d.gate_first, else rmsnorm(o; w_h, eps) * act(z) (act silu, sigmoid where d.sigmoid_output); w [nv dv]
+// (d.norm_per_head) or [dv]; o rows ld_o apart, z rows ld_z apart, y [rows][nv dv].  dv <= 128.
+void gdp_gated_norm(const float* o, int ld_o, const float* z, int ld_z, const float* w, float eps, float* y, int rows,
+                    GdnDims d, cudaStream_t st);
+// The same into the out projection's staged input (as gdn_gated_norm_split: q8 for block weights with 8-bit inputs,
+// which needs dv % 32 == 0).
+void gdp_gated_norm_split(const float* o, int ld_o, const float* z, int ld_z, const float* w, float eps, int rows,
+                          GdnDims d, const Launch& L, bool q8 = false);
 // ---- end of ABI 142: GDP ----
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                           const Launch& L, bool q8 = false);
