@@ -10,9 +10,11 @@
 // 6. A conversation given up takes a snapshot for its last message boundary and one for its prompt's end, so that both
 //    a next message and the same prompt again go on from it.
 // 7. What the template opens every conversation with is kept, and a new session starts from it.
+// 8. A client's cache mark inside a pass is kept on disk.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -22,6 +24,7 @@
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/os/os.h"
+#include "core/os/path.h"
 #include "core/session/session.h"
 #include "core/session/store.h"
 #include "tests/common/check.h"
@@ -129,7 +132,7 @@ struct Run {
 };
 
 Run run(Session& s, const std::vector<int32_t>& prompt, int max_new, std::vector<int32_t> boundaries, int keep = -1,
-        int system_end = 0) {
+        int system_end = 0, std::vector<int32_t> marks = {}) {
   GenerateRequest rq;
   rq.prompt = prompt;
   rq.max_new_tokens = max_new;
@@ -137,6 +140,7 @@ Run run(Session& s, const std::vector<int32_t>& prompt, int max_new, std::vector
   rq.checkpoints = std::move(boundaries);
   rq.keep_checkpoint = keep;
   rq.system_end = system_end;
+  rq.cache_prefixes = std::move(marks);
   Run r;
   std::string err;
   g.passes.clear();
@@ -362,6 +366,25 @@ int main(int argc, char** argv) {
     check(r.result.usage.reused_tokens == 0 && r.passes == Passes{{0, 12}},
           "a 12-token prompt after a 60-token Class K prompt reuses no Class K rows: " + said(r));
     check(r.tokens == fresh(short_p, {}).tokens, "with a fresh session's tokens");
+  }
+
+  // A client's cache mark inside a pass: the state there goes to the disk, as one at a pass's start does.
+  {
+    const auto dir = std::filesystem::temp_directory_path() / ("flyx-rewind-test-" + std::to_string(os::process_id()));
+    SnapshotStore store(64ull << 20);
+    std::string why;
+    check(store.set_disk(os::from_path(dir), 64ull << 20, &why), "a disk store: " + why);
+    Session t(&engine);
+    check(t.init(&err), "session init: " + err);
+    t.set_store(&store);
+    r = run(t, a, 8, {30, 57}, 57, 0, {30});
+    const auto* got = store.find(a, a.size() - 1, 0);
+    check(r.passes == Passes{{0, 60}} && got && got->disk_id && got->prefix.size() == 30 && store.size() == 1,
+          "the marked boundary's state is on disk, the other's is not: " + said(r));
+    t.set_store(nullptr);
+    store.clear();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
   }
 
   g.lag = 0;

@@ -184,6 +184,30 @@ int main() {
           "failed read never recreates missing file");
   }
   {
+    // A state captured behind the lineage's furthest one is a branch: the next range still goes on from the furthest.
+    flyx::SnapshotStore store(0, 4096);
+    std::string why;
+    if (!store.set_disk(flyx::os::from_path(dir), 60000, &why)) return 1;
+    uint64_t tip = 0;
+    auto put = [&](int pos) {
+      source.pos = pos;
+      const std::vector<int32_t> prefix(source.rows.begin(), source.rows.begin() + pos);
+      return store.put(&api, &source, 0, prefix, &why, {.disk_tip = &tip});
+    };
+    check(put(2000), "a root");
+    check(put(3500), "a range after it");
+    const uint64_t furthest = tip;
+    check(put(1000) && tip == furthest && store.find(source.rows, 1000, 0), "one behind them is kept beside them");
+    check(put(2000) && tip == furthest, "one there already is found again");
+    check(put(4000) && tip != furthest &&
+              store.disk_bytes() == (4000 + 1000) * sizeof(int32_t) + 4 * sizeof(Header),
+          "the next writes only the rows after the furthest");
+    const auto* end = store.find(source.rows, source.rows.size(), 0);
+    check(end && store.load(&api, &restored, *end, 0, &why) == 4000 &&
+              std::equal(restored.rows.begin(), restored.rows.end(), source.rows.begin()),
+          "and the whole lineage comes back");
+  }
+  {
     flyx::SnapshotStore store(8192, 4096);
     source.pos = 256;
     std::string why;

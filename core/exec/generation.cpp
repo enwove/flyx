@@ -560,7 +560,7 @@ bool Generation::prefill(bool wait) {
   const int kept_at = align > 1 && crossed_.count > 0 ? int(crossed_.at[0]) : -1;
   const int ckpt_at = kept_at >= 0 ? kept_at : pos_;
   if (pos_ > result_.usage.reused_tokens) {
-    const auto mark = std::lower_bound(req_.cache_prefixes.begin(), req_.cache_prefixes.end(), pos_);
+    const auto mark = std::lower_bound(req_.cache_prefixes.begin(), req_.cache_prefixes.end(), ckpt_at);
     if (ckpt_at <= req_.system_end && req_.system_end < end) anchor = Session::Anchor::System;
     else if ((mark != req_.cache_prefixes.end() && *mark < end) ||
              ((s_->disk_cache() || !req_.cache_prefixes.empty()) && (pos_ - 1) / kAnchorTokens != (end - 1) / kAnchorTokens))
@@ -845,11 +845,19 @@ bool Generation::is_dynamic_cut(int at) const {
 bool Generation::checkpoint_crossed() {
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   const plan::PrefillCuts crossed = std::exchange(crossed_, {});
-  for (const int64_t c : crossed.all()) {
-    const int at = static_cast<int>(c);
-    if (crossed.count > 1 && api_->prefill_snapshot(s_->seq(), at) != 0) continue;  // (one was named before the pass)
+  const auto cuts = crossed.all();
+  for (size_t i = 0; i < cuts.size(); ++i) {
+    const int at = static_cast<int>(cuts[i]);
+    if (cuts.size() > 1 && api_->prefill_snapshot(s_->seq(), at) != 0) continue;  // (one was named before the pass)
     const bool system = at == req_.system_end;
-    if (!s_->take_checkpoint(req_.prompt, pos_, at == keep_, system ? Session::Anchor::System : Session::Anchor::None,
+    // The last state kept before a cache mark of the client's serves it, as a pass's start does (prefill()).
+    const int64_t next = i + 1 < cuts.size() ? cuts[i + 1] : pos_;
+    const auto mark = std::lower_bound(req_.cache_prefixes.begin(), req_.cache_prefixes.end(), at);
+    const bool marked = mark != req_.cache_prefixes.end() && *mark < next;
+    if (!s_->take_checkpoint(req_.prompt, pos_, at == keep_,
+                             system   ? Session::Anchor::System
+                             : marked ? Session::Anchor::Prefix
+                                      : Session::Anchor::None,
                              at == req_.share_system_prefix, media,
                              is_dynamic_cut(at) ? CkptKind::kDivergence
                              : system           ? CkptKind::kSystem
@@ -868,6 +876,11 @@ bool Generation::checkpoint_prompt_end() {
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   // The cuts' states first, then the prompt end's below, with its pre-head vector (backend_abi.h: checkpoint).
   if (e_->prefill_align() == 1 && !checkpoint_crossed()) return false;
+  // With an alignment above 1, where the last pass crossed the kept cut, the checkpoint here is at it: the last state
+  // kept before a client's cache mark after it serves that mark, as a pass's start does (prefill()).
+  const int kept_at = e_->prefill_align() > 1 && crossed_.count > 0 ? int(crossed_.at[0]) : n_;
+  const bool marked = std::lower_bound(req_.cache_prefixes.begin(), req_.cache_prefixes.end(), kept_at) !=
+                      std::lower_bound(req_.cache_prefixes.begin(), req_.cache_prefixes.end(), n_);
   crossed_ = {};
   // What the template opens every conversation with, for the next one (Session::share_system_checkpoint): the state a
   // round's rows short of its end, so that whatever follows it runs in a pass longer than a round's rows, as a fresh
@@ -892,7 +905,8 @@ bool Generation::checkpoint_prompt_end() {
   }
   const bool crossed_interval = n_ / kAnchorTokens > result_.usage.reused_tokens / kAnchorTokens;
   return s_->take_checkpoint(req_.prompt, n_, end_keep_,
-                             s_->disk_cache() && crossed_interval ? Session::Anchor::Prefix : Session::Anchor::None,
+                             marked || (s_->disk_cache() && crossed_interval) ? Session::Anchor::Prefix
+                                                                              : Session::Anchor::None,
                              false, media, end_kind);
 }
 
