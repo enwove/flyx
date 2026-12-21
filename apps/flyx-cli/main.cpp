@@ -753,14 +753,7 @@ ExpertCacheUse expert_cache_since(const flyx_expert_cache_stats& a, const flyx_e
   return {b.rounds - a.rounds, b.pinned + b.hits - a.pinned - a.hits, b.fills - a.fills, b.mapped - a.mapped};
 }
 
-// bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
-// token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
-// the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was, the
-// drafts it verified] (the ring's, as `run --rounds` writes them; the round an index into the record's "rounds",
-// "widths" and "round_drafters" (-1: plain decoding's), -1 a lookup round) and when the host had it ("trace_ms",
-// milliseconds after the prefill's token), for scoring the answers and counting rounds the way other implementations
-// count theirs and for a round's time by what it was (bench/ab/rounds_by_kind.py).  When a prompt fails to run, the
-// record still has the prompts before it, and the error.
+// What both kinds of bench record start with.
 nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e.widths().size(); ++i) round_names.push_back(e.round_name(i));
@@ -773,12 +766,18 @@ nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
                            {"widths", e.widths()},
                            {"rounds", round_names},
                            {"round_ms", e.round_ms()},
-                           {"load_adjustments", nlohmann::json::array()},
-                           {"plans_off", Engine::kPlannerName},
                            {"device_before", print_device(e, "before")}};
   return record;
 }
 
+// bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
+// token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
+// the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was, the
+// drafts it verified] (the ring's, as `run --rounds` writes them; the round an index into the record's "rounds",
+// "widths" and "round_drafters" (-1: plain decoding's), -1 a lookup round) and when the host had it ("trace_ms",
+// milliseconds after the prefill's token), for scoring the answers and counting rounds the way other implementations
+// count theirs and for a round's time by what it was (bench/ab/rounds_by_kind.py).  When a prompt fails to run, the
+// record still has the prompts before it, and the error.
 int cmd_bench_prompts(const Args& a) {
   std::ifstream in(os::to_path(a.prompts), std::ios::binary);
   if (!in) return std::fprintf(stderr, "error: cannot read %s\n", a.prompts.c_str()), 1;
@@ -988,10 +987,7 @@ int cmd_bench_prompts(const Args& a) {
                                    {"round_accepted", res.round_accepted},
                                    {"lookup_rounds", res.lookup_rounds},
                                    {"round_ms_learned", learned},
-                                   {"plan", nullptr},
-                                   {"plan_changes", nlohmann::json::array()},
                                    {"round_detail_rows_accepted_tokens_round_tookms_intervalms", round_detail},
-                                   {"forced_shape", nullptr},  // Keep the bench JSON schema stable.
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
@@ -1058,8 +1054,7 @@ int cmd_bench(const Args& a) {
                                  {"drafter_rounds", res.drafter_rounds},
                                  {"round_choices", res.round_choices},
                                  {"round_accepted", res.round_accepted},
-                                 {"lookup_rounds", res.lookup_rounds},
-                                 {"plan_changes", nlohmann::json::array()}});
+                                 {"lookup_rounds", res.lookup_rounds}});
     record["device_after"] = print_device(*e, "after ");
   }
   // CPU time of the whole run (prefill and the requests' setup included), charged to the rounds.
