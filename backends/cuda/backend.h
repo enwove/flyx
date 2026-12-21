@@ -694,7 +694,7 @@ struct PlanGraph {
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
-  uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips when bytes was counted; behind it, the plan is counted again
+  uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips read ahead of bytes' capture; behind it, counted again
   int target = 0;         // the class of its target among the model's round plans (runner.cpp target_class); 0: none yet
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room: that round runs without
@@ -1250,8 +1250,8 @@ struct flyx_bmodel : ModelAllocations {
   std::mutex graph_mu;
   int targets = 0;  // the classes given to round plans' targets so far (PlanGraph::target; graph_mu)
   // How many decode publishes changed a paged gather flag (update_paged_gather_flags, under prefill_mu, so without
-  // graph_mu): a round graph counted before the last of them is counted again (PlanGraph::gather_flips).  Added
-  // with release and read with acquire: a count that reads a publish's add reads the flags it wrote.
+  // graph_mu): a round graph captured before the last of them is counted again (PlanGraph::gather_flips).  Added
+  // with release and read with acquire: a capture past a read of a publish's add reads the flags it wrote.
   std::atomic<uint64_t> gather_flips{0};
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
@@ -2541,7 +2541,7 @@ bool ensure_paged_strata_scratch(const flyx_bmodel* m, flyx_seq* s, int want_row
 void copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s);
 
 // runtime/graphs.cpp: a captured graph's nodes by kind and what it takes at most once instantiated; a
-// round plan lowered, its first graph's size (counted once: the first capture's), freed; the room for a session's
+// round plan lowered, a captured graph's size as its count (plan_counted), freed; the room for a session's
 // graphs (0 with graphs off; `count`: the plans no session captured yet sized first, on a session of their own, which
 // throws where that cannot be made); room for a graph of `bytes` beside the session's own and its shares of batch
 // graphs, the ones it ran least lately given up (false: none, the round runs without a graph).
@@ -2553,7 +2553,9 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
 // them (round_graph_size).
 void load_graph_kernels(cudaGraph_t g);
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
-void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes);
+// A captured graph's bytes as the plan's count, where the plan has none or one of fewer `flips`: the model's
+// gather_flips as the caller read them ahead of the capture.
+void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips);
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
 size_t graph_keep(const flyx_seq& s, bool count = false);  // what the session's graphs may hold
 size_t graph_room(const flyx_seq& s, bool count = false);  // and the pool's part beside it: what seq_bytes counts
