@@ -48,6 +48,11 @@ class PhaseSwitch {
   PinnedSpill load_spill() const { return {rt_.table_, &rt_.load_vmm_stats_, &rt_.load_vmm_stats_, &rt_}; }
   void budget_transfers();
   void reserve_and_evict();
+  // The rollback's fixed-VA `ranges`, mapped again with whichever pages the pool hands out.  Every host_valid byte of
+  // their K/V and state objects (what this switch saved) goes back onto those pages and leaves host_valid, so the
+  // previous plan reads its state on the device as before the switch; a range left unmapped keeps its host copy; a
+  // draft copy gets a new epoch, and its sequences rebuild it.
+  void restore_remapped_state(const std::vector<StepPiece>& ranges);
   void commit_bindings();
   void issue_post_commit_copies();
 

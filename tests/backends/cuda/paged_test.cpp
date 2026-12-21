@@ -1746,6 +1746,103 @@ void test_pin_failure_leaves_old_plan_live() {
   EXPECT(rt.objects().get(expert).mapped_bytes == 4 * g);
 }
 
+// Case M-7 for a session's state.  A decode plan keeps two K/V planes and two draft copies resident on their fixed
+// VAs; the next plan reads the planes from host memory, lends the draft copies and pins another object.  The switch
+// saves the planes to host memory and gives the four objects' pages back, the pool at its cap refuses the pin's pages,
+// and the rollback maps the four for the previous plan with whichever pages the pool hands out.  The previous plan
+// stays live: the planes' bytes are on those pages, and a draft copy holds its bytes or has a new epoch (its
+// sequences rebuild it).  The same plan, published with room for the pin, reads the planes from the host copies.
+void test_refused_switch_keeps_session_state() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+  const size_t plane = 2 * g, words = plane / sizeof(uint32_t);
+  // Objects 0 and 1 are the K/V planes, 2 and 3 the draft copies; word w of object i holds seed[i] + w.
+  const char* const name[4] = {"K/V visit 0 (L0) K", "K/V visit 0 (L0) V", "K/V visit 0 (L0) draft",
+                               "K/V visit 1 (L1) draft"};
+  const uint32_t seed[4] = {0x4B000000u, 0x56000000u, 0xD0000000u, 0xD1000000u};
+
+  auto build = [&](bool state_resident) {
+    flyx::plan::FlatResourcePlan flat;
+    for (int i = 0; i < 4; ++i) {
+      const bool draft = i >= 2;
+      const int keep = state_resident ? FLYX_RES_KEEP_RESIDENT : draft ? FLYX_RES_KEEP_LENT : FLYX_RES_KEEP_HOST_READ;
+      hand_add_object(flat, name[i], draft ? FLYX_RES_OBJ_KV_DRAFT : FLYX_RES_OBJ_KV_EXACT, /*key=*/uint64_t(971 + i),
+                      plane, state_resident ? 1 : 0, /*persistent=*/1, /*max_bytes=*/0, keep);
+      if (!state_resident && !draft) flat.objects[i].host_tier = uint8_t(FLYX_RES_HOST_PINNED);
+    }
+    if (!state_resident) {
+      // A K/V object of 16 granules.  No visit owns it (hand_add_object's objects are a layer's), so the decode fit
+      // check does not count its pages: the pool refuses them inside the switch.
+      hand_add_object(flat, "K/V pin", FLYX_RES_OBJ_KV_EXACT, /*key=*/975, 16 * g, /*resident=*/1, /*persistent=*/1);
+    }
+    hand_step(flat, {}, {}, {}, {});
+    hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/0, /*phase=*/1u);
+    return flat;
+  };
+  const auto plan_resident = build(true), plan_host_read = build(false);
+
+  publish_flat(rt, plan_resident);
+  int id[4];
+  uint64_t epoch[4];
+  for (int i = 0; i < 4; ++i) {
+    id[i] = rt.find_object_by_key(uint64_t(971 + i));
+    EXPECT(id[i] >= 0);
+    if (id[i] < 0) return;
+    epoch[i] = rt.kv_draft_epoch(id[i]);
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(rt.objects().get(id[i]).fixed_device_ptr()), words, seed[i],
+                       nullptr));
+  }
+  CK(cudaDeviceSynchronize());
+
+  std::vector<uint32_t> got(words);
+  auto is_object = [&](int i) {
+    for (size_t w = 0; w < words; ++w) {
+      if (got[w] != seed[i] + uint32_t(w)) return false;
+    }
+    return true;
+  };
+  auto on_device = [&](int i) {
+    CK(cudaMemcpy(got.data(), rt.objects().get(id[i]).fixed_device_ptr(), plane, cudaMemcpyDeviceToHost));
+    return is_object(i);
+  };
+  auto in_host_copy = [&](int i) {
+    const ObjectRecord& rec = rt.objects().get(id[i]);
+    if (!rec.host_ptr() || !rec.host_range_valid(0, plane)) return false;
+    std::memcpy(got.data(), rec.host_ptr(), plane);
+    return is_object(i);
+  };
+  for (int i = 0; i < 4; ++i) EXPECT(on_device(i));
+
+  // The pool holds the four objects' pages and no idle one: the pin's are refused once theirs are given back.
+  rt.device_pool().trim(0);
+  rt.device_pool().set_cap_bytes(rt.device_pool().created_bytes());
+  std::string refusal;
+  try {
+    publish_flat(rt, plan_host_read, /*preserve_resident_kv=*/true);
+  } catch (const OutOfDeviceMemory& e) {
+    refusal = e.what();
+  }
+  EXPECT(refusal.find("paged pool cap reached") != std::string::npos);  // the pool's refusal, inside the switch
+  for (int i = 0; i < 4; ++i) {
+    EXPECT(rt.is_resident_object(id[i]) && !rt.is_host_read_object(id[i]));  // the previous plan is live
+    EXPECT(rt.objects().get(id[i]).device_range_mapped(0, plane));
+  }
+  for (int i = 0; i < 2; ++i) {
+    EXPECT(on_device(i));
+    EXPECT(!rt.objects().get(id[i]).has_host_copy());  // the device holds them: no host bytes to replay over later rows
+  }
+  for (int i = 2; i < 4; ++i) EXPECT(on_device(i) || rt.kv_draft_epoch(id[i]) != epoch[i]);
+
+  // With room for the pin the switch goes through, and the planes are read from the host copies it saves.
+  rt.device_pool().set_cap_bytes(std::numeric_limits<size_t>::max());
+  publish_flat(rt, plan_host_read, /*preserve_resident_kv=*/true);
+  for (int i = 0; i < 2; ++i) {
+    EXPECT(rt.is_host_read_object(id[i]) && !rt.is_resident_object(id[i]));
+    EXPECT(in_host_copy(i));
+  }
+  rt.clear();
+}
+
 // Case M-8: resident collection follows the per-class mask only, separate from pool simulation/prewarm.
 void test_mask_gates_resident_collection() {
   {
@@ -9435,6 +9532,7 @@ int main() {
   run("test_pull_ahead_bounds", test_pull_ahead_bounds);
   run("test_resident_resize_preserves_contents", test_resident_resize_preserves_contents);
   run("test_pin_failure_leaves_old_plan_live", test_pin_failure_leaves_old_plan_live);
+  run("test_refused_switch_keeps_session_state", test_refused_switch_keeps_session_state);
   run("test_mask_gates_resident_collection", test_mask_gates_resident_collection);
   run("test_pageable_stage_pull", test_pageable_stage_pull);
   run("test_pageable_multi_piece_stage_ahead2_and_tier_validation",

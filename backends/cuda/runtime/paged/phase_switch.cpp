@@ -1588,6 +1588,11 @@ void PhaseSwitch::reserve_and_evict() {
       } catch (...) {
       }
     }
+    try {
+      restore_remapped_state(retired_before);
+    } catch (...) {
+      rt_.drain_transition_copies();  // no copy it queued outlives the rollback
+    }
     for (const auto& prev : tp_.prev_pool_bindings) {
       try {
         rt_.table_.bind_resident_pool_range(prev.tid, prev.offset, prev.bytes);
@@ -1605,6 +1610,34 @@ void PhaseSwitch::reserve_and_evict() {
     pending_async_evict_segments_.clear();
     throw;
   }
+}
+
+void PhaseSwitch::restore_remapped_state(const std::vector<StepPiece>& ranges) {
+  for (const StepPiece& sp : ranges) {
+    if (rt_.table_.get(sp.object).kind == ObjectClass::kv_draft) {
+      rt_.kv_draft_epoch_[sp.object] = rt_.next_kv_draft_epoch_++;
+    }
+  }
+  std::vector<StepPiece> reloaded;
+  bool any_h2d_async = false;
+  for (const StepPiece& sp : ranges) {
+    const ObjectRecord& rec = rt_.table_.get(sp.object);
+    if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state) continue;
+    if (!rec.has_host_copy() || !rec.device_range_mapped(sp.offset, sp.bytes)) continue;
+    for (const auto& [begin, end] : rec.host_valid) {
+      const size_t lo = std::max(begin, sp.offset), hi = std::min(end, sp.offset + sp.bytes);
+      if (hi <= lo) continue;
+      (void)rt_.lanes().h2d([&](cudaStream_t lane) {
+        const auto copy =
+            copy_h2d_host_aware(rt_.transfer_engine_, rt_.table_.current_device_ptr(sp.object, lo, hi - lo),
+                                rec.host_ptr() + lo, rec.host_tier, hi - lo, lane);
+        if (!copy.destination_ready) any_h2d_async = true;
+      });
+      reloaded.push_back({sp.object, 0, hi - lo, lo});
+    }
+  }
+  if (any_h2d_async) rt_.lanes().sync(FenceStream::kH2DCritical);
+  for (const StepPiece& sp : reloaded) rt_.table_.clear_host_valid_range(sp.object, sp.offset, sp.bytes);
 }
 
 void PhaseSwitch::commit_bindings() {
