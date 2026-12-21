@@ -215,8 +215,8 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   const Config c = GgufMeta::is(file) ? read_gguf_config(file) : read_config(file.header().at("config"));
   trained_ctx_ = c.trained_ctx;
   // Real Gemma 4 checkpoints (E2B, E4B, 12B, 26B-A4B, 31B) use head_dim = 512 on global layers and KvSharedMtpBlock
-  // assistants, neither of which has FP8 K/V kernels on CUDA yet.
-  kv_fp8_by_default_ = false;
+  // assistants, neither of which has scaled K/V kernels on CUDA yet.
+  default_kv_format_ = kv_storage::KvFormat::binary16;
   verify_scales_with_width_ = c.n_experts > 0;  // with experts, every row reads its own
   drafters::TargetSpec target{};
   target.arch = file.arch();

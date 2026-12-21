@@ -231,7 +231,7 @@ class Model : public interfaces::Model {
   int trained_ctx() const override { return trained_ctx_; }
   bool widest_trees(int d) const override;
   bool draft_trees_by_default() const override { return draft_trees_by_default_; }
-  bool kv_fp8_by_default() const override { return kv_fp8_by_default_; }
+  kv_storage::KvFormat default_kv_format() const override { return default_kv_format_; }
   const interfaces::VisionAdapter* vision() const override { return vision_adapter_.get(); }
   std::shared_ptr<const interfaces::VisionAdapter> vision_shared() const override { return vision_adapter_; }
   std::vector<flyx_node> vision_program() const override { return vision_nodes_; }
@@ -259,7 +259,7 @@ class Model : public interfaces::Model {
   std::vector<Drafter> passed_over_;  // choose_drafters': fallbacks past drafters_ (drafter_fallbacks)
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;
   std::vector<flyx_node> vision_nodes_;
-  bool kv_fp8_by_default_ = true;         // FP8 on every architecture whose global layers support FP8 K/V
+  kv_storage::KvFormat default_kv_format_ = kv_storage::KvFormat::fp8;  // default K/V format for global layers
   bool draft_trees_by_default_ = false;   // finish(): target_drafts_trees_by_default of its blocks and drafters
   bool verify_scales_with_width_ = false; // sparse-MoE targets whose verify cost climbs steeply with verify width
 

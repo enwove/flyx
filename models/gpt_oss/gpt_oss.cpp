@@ -103,7 +103,7 @@ bool GptOss::build(const ModelFile& file, const ModelOptions& o, std::string* er
   if (file.header().contains("companions") && !file.header().at("companions").empty())
     return *err = "a gpt-oss model takes no file beside it (no drafter or projector of its own)", false;
   trained_ctx_ = c.trained_ctx;
-  kv_fp8_by_default_ = true;          // sliding layers stay binary16; global layers use FP8 K/V (with sinks)
+  default_kv_format_ = kv_storage::KvFormat::fp8;  // sliding layers stay binary16; global layers use FP8 K/V (with sinks)
   verify_scales_with_width_ = true;   // every row reads its own experts
   std::vector<Drafter> drafters;
   if (!choose_drafters(o, DrafterSources{}, &drafters, err)) return false;

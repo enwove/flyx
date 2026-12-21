@@ -2069,8 +2069,7 @@ bool strata_takes(const flyx_bmodel* m, int bits) {
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       const KvSpec& k = m->states.kv[size_t(a->kv)];
-      if (tiered_cache(m, k) &&
-          (k.nvfp4() || a->sinks || a->rope || !strata_supported(a->nh, a->nkv, a->hd, bits)))
+      if (tiered_cache(m, k) && (a->sinks || a->rope || !strata_supported(a->nh, a->nkv, a->hd, bits)))
         return false;
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       const KvSpec& k = m->states.kv[size_t(r->kv)];
@@ -2636,13 +2635,15 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
 // Count separately from the arena. Adding this to the arena probe would allocate it twice.
 size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
   if (s->paged_strata_nh <= 0) return 0;
-  int layers = 0, elem = 1;
-  bool fp8 = false;
+  int layers = 0;
+  size_t row_most = 0, head_bytes_most = 0;
+  bool scaled = false;
   for (const KvBuf& kb : s->kv) {
     if (kb.paged_draft_id < 0) continue;
     ++layers;
-    if (kb.paged_k_scale_off > 0) fp8 = true;
-    else elem = int(sizeof(kv16));
+    row_most = std::max(row_most, kb.row);
+    head_bytes_most = std::max(head_bytes_most, size_t(kv_storage::row_bytes(1, kb.paged_kv_hd, kb.fmt)));
+    if (kb.paged_k_scale_off > 0) scaled = true;
   }
   if (!layers) return 0;
   const int rows = std::clamp(m->round_rows, 1, FLYX_MAX_ROWS);
@@ -2652,15 +2653,15 @@ size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
     return (b > 0 && gran > 1) ? ((b + gran - 1) / gran * gran) : b;
   };
   const size_t scratch = round_vmm(paged_strata_layout(m, s, st, rows));
-  const int nkv = s->paged_strata_nkv, hd = s->paged_strata_hd;
+  const int nkv = s->paged_strata_nkv;
   // The fetcher's rings and gather, and the one staging its materializations reuse (at the session's capacity): the
   // device buffers sync_bindings and materialize_from_pageable allocate past the arena (each one PoolVmmBuf when VMM
   // is active, rounded up to a VMM granule).
   const size_t fetcher = size_add(
-      round_vmm(paged::SparseKvFetcher::estimate_vram_bytes(layers, nkv, hd, elem, fp8, rows, st.sel_stride)),
-      round_vmm(paged::SparseKvFetcher::estimate_materialize_bytes(s->cap, nkv, hd, elem, fp8)));
-  const size_t pinned = paged::SparseKvFetcher::estimate_pinned_bytes(
-      layers, nkv, hd, elem, fp8, rows, std::max(m->wide_rows, 1), st.sel_stride);
+      round_vmm(paged::SparseKvFetcher::estimate_vram_bytes_row(layers, nkv, row_most, scaled, rows, st.sel_stride)),
+      round_vmm(paged::SparseKvFetcher::estimate_materialize_bytes_row(s->cap, nkv, row_most, scaled)));
+  const size_t pinned = paged::SparseKvFetcher::estimate_pinned_bytes_row(
+      layers, nkv, row_most, head_bytes_most, scaled, rows, std::max(m->wide_rows, 1), st.sel_stride);
   s->dry_host_bytes = size_add(s->dry_host_bytes, pinned);
   return size_add(scratch, fetcher);
 }
@@ -2707,7 +2708,7 @@ MtpPart mtp_part(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
   const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->drafters.block_of(DrafterKind::kMtp)).attn);
   if (int(i) != a.kv) return p;
   p.on = true;
-  p.copy = !m->states.kv[i].nvfp4() && ko.mtp_copy > 0 && strata_supported(a.nh, a.nkv, a.hd, ko.mtp_copy);
+  p.copy = ko.mtp_copy > 0 && strata_supported(a.nh, a.nkv, a.hd, ko.mtp_copy);
   p.window = ko.mtp_window;
   p.sink = p.copy ? 0 : std::min(ko.mtp_sink, s->cap - p.window);
   return p;
@@ -2889,11 +2890,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // and caches are not split into tiered host K/V, paged runtime owns both exact KV and 2-bit draft copies.
   // For non-RelAttn models (whose eager k_attn_prep quantizes pre-rounding float32 K/V), keep explicit FLYX_KV_STRATA
   // on the eager Strata path so GPU-resident and host-tiered caches produce bit-identical codes and logits.
-  bool any_nvfp4_tiered = false;
-  for (const KvSpec& k : m->states.kv)
-    if (tiered_cache(m, k) && k.nvfp4()) any_nvfp4_tiered = true;
   const bool can_page_draft =
-      paged::has_paged_kv_draft(m) && !any_host_tiered && !any_nvfp4_tiered &&
+      paged::has_paged_kv_draft(m) && !any_host_tiered &&
       !(s->kv_method == FLYX_KV_STRATA && (s->kv_bits != 2 || has_non_rel_global_attn)) &&
       m->opt.pageable_kv != PageableKvMode::on;
   const bool use_paged_draft = s->allow_paged_kv && can_page_draft;
@@ -2902,7 +2900,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   int paged_nh_most = 0, paged_nkv_most = 0, paged_hd_most = 0, paged_g_hd_most = 0;
   auto check_strata = [&](int kv_idx, int nh, int nkv, int hd, bool sinks = false, bool own_rotary = false) {
     const KvSpec& k = m->states.kv[size_t(kv_idx)];
-    if (use_paged_draft && !k.draft && !k.nvfp4() && k.layers == 1 && k.window == 0 && !sinks && !own_rotary &&
+    if (use_paged_draft && !k.draft && k.layers == 1 && k.window == 0 && !sinks && !own_rotary &&
         strata_supported(nh, nkv, hd, 2)) {
       paged_nh_most = std::max(paged_nh_most, nh);
       paged_nkv_most = std::max(paged_nkv_most, nkv);
@@ -2910,10 +2908,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       paged_hd_most = std::max(paged_hd_most, hd);
     }
     if (!strata || !tiered_cache(m, k)) return;
-    if (k.nvfp4())
-      throw std::runtime_error(
-          "--kv-method strata reads low-bit copies of FP8 or binary16 caches; NVFP4 caches are read exactly "
-          "(--kv-method exact or auto)");
     if (sinks) throw std::runtime_error("strata attention: its low-bit copy's kernels take no attention sinks");
     if (own_rotary)
       throw std::runtime_error("strata attention: its low-bit copy takes no attention block with proportional rotary");
@@ -2977,9 +2971,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     }
     return hosted(copy_idx);
   };
-  int elem_most = 1;
+  size_t head_bytes_most = 0;
   for (const KvSpec& k : m->states.kv)
-    if (tiered_cache(m, k)) elem_most = std::max(elem_most, k.fp8() ? 1 : int(sizeof(kv16)));
+    if (tiered_cache(m, k)) head_bytes_most = std::max(head_bytes_most, size_t(kv_storage::row_bytes(1, k.hd, k.fmt)));
   StrataSel page_how{};
   page_how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom
                                                  : kv_storage::strata_default_denom(s->kv_bits);
@@ -2988,17 +2982,17 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   page_how.most = m->opt.kernels.strata_most;
   const int page_sel_stride = std::max(1, page_how.groups(s->cap));
   const uint64_t page_bounce_est =
-      kv_storage::pageable_gather_bytes(FLYX_MAX_ROWS, std::max(1, nkv_most), hd_most, elem_most, page_sel_stride);
-  const bool page_eligible = strata && !any_nvfp4_tiered && nh_most > 0 && s->copies > 0 && any_host_tiered &&
+      kv_storage::pageable_gather_bytes_head(FLYX_MAX_ROWS, std::max(1, nkv_most), head_bytes_most, page_sel_stride);
+  const bool page_eligible = strata && nh_most > 0 && s->copies > 0 && any_host_tiered &&
                              m->opt.pageable_kv != PageableKvMode::off &&
                              page_bounce_est <= kv_storage::kPageableBounceLimit;
   // What the pinned split books for the gather's head once a layer goes pageable: the head the page buffers below lay
-  // out (page_gather_layout at the same misses: s->strata.sel_stride is page_how's groups at s->cap), each part
+  // out (page_gather_layout_head at the same misses: s->strata.sel_stride is page_how's groups at s->cap), each part
   // 256-aligned and the miss count's word in it.  page_bounce_est packs the parts (up to ~1 KiB less) and stays the
   // eligibility gate above.
   const uint64_t page_bounce_pinned =
-      paged::page_gather_layout(size_t(FLYX_MAX_ROWS) * size_t(std::max(1, nkv_most)) * size_t(page_sel_stride),
-                                hd_most, elem_most)
+      paged::page_gather_layout_head(size_t(FLYX_MAX_ROWS) * size_t(std::max(1, nkv_most)) * size_t(page_sel_stride),
+                                     head_bytes_most)
           .drains_at;
   // Every cache in tiers keeps positions on the device up to a boundary of the mapping's
   // granularity (tiered_device_positions): a layer's scales, its pageable buffers and its tail ring are split there
@@ -3381,7 +3375,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         m->paged->objects().clear_host_valid(planes.k_id);
         m->paged->objects().clear_host_valid(planes.v_id);
       }
-      if (use_paged_draft && k.window == 0 && !k.nvfp4()) {
+      if (use_paged_draft && k.window == 0) {
         const paged::PagedKvDraft draft =
             paged::paged_kv_draft(m, paged_v, s->cap, k.nkv, k.hd, 2, own_layout, s->session_id);
         if (draft.bound) {
@@ -3473,13 +3467,13 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           b.vqs = s->alloc<__half2>(size_t(s->cap) * k.nkv);
         }
         const int hot = m->opt.kernels.strata_hot;
-        if ((k.fp8() || b.pageable) && hot > 0 && b.device_positions < s->cap) {  // the pairs re-read lately
+        if ((k.scaled() || b.pageable) && hot > 0 && b.device_positions < s->cap) {  // the pairs re-read lately
           while ((1 << b.hot_bits) < hot) ++b.hot_bits;
           b.hot_tags = size_t(k.nkv) << b.hot_bits;
           b.hot_tag = s->alloc<int32_t>(b.hot_tags);
           b.hot_claim = s->alloc<int32_t>(b.hot_tags);
-          b.hot = s->alloc<uint8_t>(b.hot_tags * 4 * size_t(k.hd) * (k.fp8() ? 1 : sizeof(kv16)));
-          if (k.fp8()) b.hot_scale = s->alloc<float>(b.hot_tags * 4);  // their scales
+          b.hot = s->alloc<uint8_t>(b.hot_tags * 4 * size_t(kv_storage::row_bytes(1, k.hd, k.fmt)));
+          if (k.scaled()) b.hot_scale = s->alloc<float>(b.hot_tags * 4);  // their scales
         }
       }
     } else {
@@ -3664,7 +3658,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     s->page_drain_dev = s->alloc<PageDrainLayer>(s->page_layers.size());
     // SparseKvFetcher's layout (sparse_kv_plan.h): the gather's head, then each pageable layer's drain; the budget's
     // split and the worst-case reservation below count the same parts.
-    const paged::PageGatherLayout head = paged::page_gather_layout(max_misses, hd_most, elem_most);
+    const paged::PageGatherLayout head = paged::page_gather_layout_head(max_misses, head_bytes_most);
     size_t off = head.drains_at;
     const size_t req_off = head.req;
     const size_t cnt_off = head.cnt;
@@ -3727,7 +3721,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         ctx.bounce_scale_dev = bsc_d;
         ctx.nkv = ks.nkv;
         ctx.hd = ks.hd;
-        ctx.elem = ks.fp8() ? 1 : int(sizeof(kv16));
+        ctx.fmt = ks.fmt;
         ctx.max_misses = int(max_misses);
         ctx.cap = s->cap;
         ctx.device_positions = b.device_positions;
@@ -3777,7 +3771,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     size_t cur_layer_host = 0, sum_pinned_host = 0, sum_max_host = 0, cur_drain_host = 0;
     const int hot = m->opt.kernels.strata_hot;
     const size_t max_misses = size_t(FLYX_MAX_ROWS) * size_t(nkv_most) * size_t(s->strata.sel_stride);
-    const size_t bounce_host = paged::page_gather_layout(max_misses, hd_most, elem_most).drains_at;
+    const size_t bounce_host = paged::page_gather_layout_head(max_misses, head_bytes_most).drains_at;
     for (size_t i = 0; i < s->kv.size(); ++i) {
       const KvBuf& b = s->kv[i];
       const KvSpec& k = m->states.kv[i];
@@ -3798,7 +3792,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       const size_t ring_bytes = size_t(page_ring_tail) * b.row;
       const size_t ring_vmm_bytes = size_t(page_ring_tail + ring_pad) * b.row;
       extra_vram += 2 * (dev_v == 0 ? align256(ring_bytes) : round_up_g(ring_vmm_bytes));
-      if (k.fp8()) {
+      if (k.scaled()) {
         extra_vram += 2 * align256(size_t(page_ring_tail + ring_pad) * size_t(k.nkv) * sizeof(float));
       } else if (hot > 0) {
         int hb = 0;

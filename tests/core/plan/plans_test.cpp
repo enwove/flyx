@@ -88,7 +88,7 @@ class FakeModel final : public interfaces::Model {
   flyx_stop_mode stop_mode(int) const override { return FLYX_STOP_STEP; }
   int trained_ctx() const override { return 0; }
   int block_drafts(int) const override { return 15; }  // one pass: its widest chain
-  bool kv_fp8_by_default() const override { return false; }
+  kv_storage::KvFormat default_kv_format() const override { return kv_storage::KvFormat::binary16; }
   std::vector<flyx_node> vision_program() const override { return {{FLYX_NODE_RUN, 0, 0, 0}}; }
   std::vector<flyx_node> prefill_program() const override { return {{FLYX_NODE_RUN, 0, 0, 0}}; }
   std::vector<flyx_node> round_program(int width, int d, bool given) const override {

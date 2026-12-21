@@ -1465,8 +1465,11 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
 // with every pair refined, the cache's own attention; a row's output alone == among the round's rows, bit for bit
 // (rule 4).  The first KV head's values are 30 times the others' (its copy's steps far past 4, which p times a step
 // must hold in binary16).
-void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8, bool compact) {
-  seed("strata", hd, nh, nkv, rows, ctx, bits, fp8 ? 1 : 0);
+void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv_storage::KvFormat fmt, bool compact) {
+  const bool fp8 = fmt == kv_storage::KvFormat::fp8;
+  const bool nvfp4 = fmt == kv_storage::KvFormat::nvfp4;
+  const bool scaled = fp8 || nvfp4;
+  seed("strata", hd, nh, nkv, rows, ctx, bits, int(fmt));
   const int G = nh / nkv, ld = 2 * nh * hd + 2 * nkv * hd, total = ctx + rows, cap = total + 16, slots = 64;
   const int rot = hd < 64 ? hd : 64, words = strata_words(hd, bits);
   const int stored_words = compact ? 24 : words;
@@ -1476,14 +1479,17 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
   for (int pos = 0; pos < total; ++pos)
     for (int d = 0; d < hd; ++d) qkv[size_t(pos) * ld + 2 * nh * hd + nkv * hd + d] *= 30;
   const size_t nv = size_t(cap) * nkv * hd;
-  void* dK = fp8 ? static_cast<void*>(dev<uint8_t>(nv)) : static_cast<void*>(dev<kv16>(nv));
-  void* dV = fp8 ? static_cast<void*>(dev<uint8_t>(nv)) : static_cast<void*>(dev<kv16>(nv));
-  float* dKs = fp8 ? dev<float>(size_t(cap) * nkv) : nullptr;
-  float* dVs = fp8 ? dev<float>(size_t(cap) * nkv) : nullptr;
+  const size_t row_bytes = size_t(kv_storage::row_bytes(nkv, hd, fmt));
+  const size_t head_bytes = size_t(kv_storage::row_bytes(1, hd, fmt));
+  void* dK = dev<uint8_t>(size_t(cap) * row_bytes);
+  void* dV = dev<uint8_t>(size_t(cap) * row_bytes);
+  float* dKs = scaled ? dev<float>(size_t(cap) * nkv) : nullptr;
+  float* dVs = scaled ? dev<float>(size_t(cap) * nkv) : nullptr;
   const size_t ncode = size_t(strata_positions(cap)) * nkv * stored_words;
   uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
   __half2 *dkqs = dev<__half2>(size_t(cap) * nkv), *dvqs = dev<__half2>(size_t(cap) * nkv);
-  const KvRef kv{dK, dV, dKs, dVs, dkq, dvq, dkqs, dvqs, bits, stored_words, 0};
+  KvRef kv{dK, dV, dKs, dVs, dkq, dvq, dkqs, dvqs, bits, stored_words, 0};
+  kv.fmt = fmt;
   float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(size_t(total) * nh * hd);
   attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f, theta, rot, nh, nkv, hd, total,
             params(0), kPosPosition, false, dq, kv, 0);
@@ -1506,10 +1512,10 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
     kq.swap(kc);
     vq.swap(vc);
     native.words = words;
-    native.k = fp8 ? static_cast<void*>(dev<uint8_t>(nv)) : static_cast<void*>(dev<kv16>(nv));
-    native.v = fp8 ? static_cast<void*>(dev<uint8_t>(nv)) : static_cast<void*>(dev<kv16>(nv));
-    native.ks = fp8 ? dev<float>(size_t(cap) * nkv) : nullptr;
-    native.vs = fp8 ? dev<float>(size_t(cap) * nkv) : nullptr;
+    native.k = dev<uint8_t>(size_t(cap) * row_bytes);
+    native.v = dev<uint8_t>(size_t(cap) * row_bytes);
+    native.ks = scaled ? dev<float>(size_t(cap) * nkv) : nullptr;
+    native.vs = scaled ? dev<float>(size_t(cap) * nkv) : nullptr;
     native.kq = dev<uint32_t>(canonical);
     native.vq = dev<uint32_t>(canonical);
     native.kqs = dev<__half2>(kqs.size());
@@ -1611,8 +1617,8 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       }
     }
   const std::string tag = "hd " + std::to_string(hd) + " G " + std::to_string(G) + " rows " + std::to_string(rows) +
-                          " ctx " + std::to_string(ctx) + " " + std::to_string(bits) + "b" + (fp8 ? " fp8" : "") +
-                          (compact ? " compact" : "");
+                          " ctx " + std::to_string(ctx) + " " + std::to_string(bits) + "b" +
+                          (nvfp4 ? " nvfp4" : fp8 ? " fp8" : "") + (compact ? " compact" : "");
   auto verdict = [&](bool ok, const std::string& what, double x) {
     std::printf("  %-4s %-48s %.2f (limit 1)\n", ok ? "ok" : "FAIL", what.c_str(), x);
     if (!ok) ++g_fail;
@@ -1863,14 +1869,24 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
     setup(every, rows, 1);
     attention_strata(dqr, kv, every, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots, TL);
     Vec Kr(nv), Vr(nv), exact(size_t(rows) * nh * hd);
-    if (fp8) {
-      std::vector<uint8_t> k8(nv), v8(nv);
+    if (scaled) {
+      std::vector<uint8_t> k_raw(size_t(cap) * row_bytes), v_raw(size_t(cap) * row_bytes);
       std::vector<float> ks(size_t(cap) * nkv), vs(ks.size());
-      CK(cudaMemcpy(k8.data(), dK, nv, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(v8.data(), dV, nv, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(k_raw.data(), dK, k_raw.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(v_raw.data(), dV, v_raw.size(), cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(ks.data(), dKs, ks.size() * 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(vs.data(), dVs, vs.size() * 4, cudaMemcpyDeviceToHost));
-      for (size_t i = 0; i < nv; ++i) Kr[i] = e4m3_value(k8[i]) * ks[i / hd], Vr[i] = e4m3_value(v8[i]) * vs[i / hd];
+      if (nvfp4) {
+        for (int pos = 0; pos < total; ++pos) {
+          ops::kv_nvfp4_unpack(k_raw.data() + size_t(pos) * row_bytes, ks.data() + size_t(pos) * nkv, nkv, hd,
+                               Kr.data() + size_t(pos) * nkv * hd);
+          ops::kv_nvfp4_unpack(v_raw.data() + size_t(pos) * row_bytes, vs.data() + size_t(pos) * nkv, nkv, hd,
+                               Vr.data() + size_t(pos) * nkv * hd);
+        }
+      } else {
+        for (size_t i = 0; i < nv; ++i)
+          Kr[i] = e4m3_value(k_raw[i]) * ks[i / hd], Vr[i] = e4m3_value(v_raw[i]) * vs[i / hd];
+      }
       // Every row selects every completed pair. Four hot slots per head force collisions as well as duplicate claims.
       if (rows > 1 && ctx >= 32) {
         KvRef cached = kv;
@@ -1879,7 +1895,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
         const int columns = 1 << cached.hot_bits, slots_total = nkv * columns;
         cached.hot_tag = dev<int32_t>(slots_total);
         cached.hot_claim = dev<int32_t>(slots_total);
-        cached.hot = dev<uint8_t>(size_t(slots_total) * 4 * hd);
+        cached.hot = dev<uint8_t>(size_t(slots_total) * 4 * head_bytes);
         cached.hot_scale = dev<float>(slots_total * 4);
         CK(cudaMemset(cached.hot_tag, 0xff, slots_total * sizeof(int32_t)));
         CK(cudaMemset(cached.hot_claim, 0x7f, slots_total * sizeof(int32_t)));
@@ -1889,7 +1905,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
                          TL);
         CK(cudaMemcpy(held.data(), dout, held.size() * sizeof(float), cudaMemcpyDeviceToHost));
         std::vector<int32_t> tags(slots_total), claims(slots_total), winners(columns, INT_MAX);
-        std::vector<uint8_t> bytes(size_t(slots_total) * 4 * hd);
+        std::vector<uint8_t> bytes(size_t(slots_total) * 4 * head_bytes);
         std::vector<float> scales(slots_total * 4);
         CK(cudaMemcpy(tags.data(), cached.hot_tag, tags.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(claims.data(), cached.hot_claim, claims.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
@@ -1908,13 +1924,26 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
           }
           same &= tags[sl] == q && claims[sl] == kHotFree;
           for (int p = 0; p < 4; ++p) {
-            const auto& source = p < 2 ? k8 : v8;
-            const size_t src = size_t(2 * q + (p & 1)) * nkv + head, dst = size_t(sl) * 4 + p;
-            same &= scales[dst] == (p < 2 ? ks : vs)[src] &&
-                    std::equal(bytes.data() + dst * hd, bytes.data() + (dst + 1) * hd, source.data() + src * hd);
+            const auto& source = p < 2 ? k_raw : v_raw;
+            const int pos = 2 * q + (p & 1);
+            const size_t src = size_t(pos) * nkv + head, dst = size_t(sl) * 4 + p;
+            same &= scales[dst] == (p < 2 ? ks : vs)[src];
+            const uint8_t* got_h = bytes.data() + dst * head_bytes;
+            if (nvfp4) {
+              const size_t cb = size_t(hd >> 1), sb = size_t(hd >> 4);
+              const uint8_t* srow = source.data() + size_t(pos) * row_bytes;
+              same &= std::equal(got_h, got_h + cb, srow + size_t(head) * cb);
+              same &= std::equal(got_h + cb, got_h + cb + sb, srow + size_t(nkv) * cb + size_t(head) * sb);
+              for (size_t z = cb + sb; z < head_bytes; ++z) same &= (got_h[z] == 0);
+            } else {
+              same &= std::equal(got_h, got_h + head_bytes, source.data() + src * head_bytes);
+            }
           }
         }
-        verdict(same, "strata hot-slot winners, FP8 bytes, scales and output bits " + tag, same ? 0.0 : 2.0);
+        verdict(same,
+                std::string("strata hot-slot winners, ") + (nvfp4 ? "NVFP4" : "FP8") + " bytes, scales and output bits " +
+                    tag,
+                same ? 0.0 : 2.0);
         // Shifted round chunk (P past committed P_hot): pairs at or past P_hot->position must never enter kv.hot.
         KvRef shifted = cached;
         shifted.host_from = ctx - 4;
@@ -1937,13 +1966,11 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
     if (rows > 1 && ctx >= 64) {
       // Pageable host K/V gather (cold miss with forced hot collisions, warm hit, CUDA graph host node, and hot=null):
       // cold positions [sink, ring_lo) live ONLY in pageable RAM (absent from the GPU tail ring).
-      const int elem = fp8 ? 1 : int(sizeof(kv16));
-      const size_t row_bytes = size_t(nkv) * hd * elem;
       std::vector<uint8_t> k_page(size_t(cap) * row_bytes), v_page(size_t(cap) * row_bytes);
       CK(cudaMemcpy(k_page.data(), dK, k_page.size(), cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(v_page.data(), dV, v_page.size(), cudaMemcpyDeviceToHost));
       std::vector<float> ks_page, vs_page;
-      if (fp8) {
+      if (scaled) {
         ks_page.resize(size_t(cap) * nkv);
         vs_page.resize(size_t(cap) * nkv);
         CK(cudaMemcpy(ks_page.data(), dKs, ks_page.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -1951,13 +1978,13 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       }
       const int sink = 8, ring_safe = 16, ring_tail = 32, ring_slots = sink + ring_tail;
       std::vector<uint8_t> k_ring_h(size_t(ring_slots) * row_bytes, 0x5au), v_ring_h(size_t(ring_slots) * row_bytes, 0x5au);
-      std::vector<float> ks_ring_h(fp8 ? size_t(ring_slots) * nkv : 0, -999.f);
-      std::vector<float> vs_ring_h(fp8 ? size_t(ring_slots) * nkv : 0, -999.f);
+      std::vector<float> ks_ring_h(scaled ? size_t(ring_slots) * nkv : 0, -999.f);
+      std::vector<float> vs_ring_h(scaled ? size_t(ring_slots) * nkv : 0, -999.f);
       auto put_ring = [&](int pos) {
         const int sl = pos < sink ? pos : sink + (pos - sink) % ring_tail;
         std::memcpy(k_ring_h.data() + size_t(sl) * row_bytes, k_page.data() + size_t(pos) * row_bytes, row_bytes);
         std::memcpy(v_ring_h.data() + size_t(sl) * row_bytes, v_page.data() + size_t(pos) * row_bytes, row_bytes);
-        if (fp8) {
+        if (scaled) {
           std::memcpy(ks_ring_h.data() + size_t(sl) * nkv, ks_page.data() + size_t(pos) * nkv, nkv * sizeof(float));
           std::memcpy(vs_ring_h.data() + size_t(sl) * nkv, vs_page.data() + size_t(pos) * nkv, nkv * sizeof(float));
         }
@@ -1969,7 +1996,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       CK(cudaMemcpy(dK_ring, k_ring_h.data(), k_ring_h.size(), cudaMemcpyHostToDevice));
       CK(cudaMemcpy(dV_ring, v_ring_h.data(), v_ring_h.size(), cudaMemcpyHostToDevice));
       float *dKs_ring = nullptr, *dVs_ring = nullptr;
-      if (fp8) {
+      if (scaled) {
         dKs_ring = dev<float>(ks_ring_h.size());
         dVs_ring = dev<float>(vs_ring_h.size());
         CK(cudaMemcpy(dKs_ring, ks_ring_h.data(), ks_ring_h.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -1981,7 +2008,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       const size_t req_off = 0;
       const size_t cnt_off = align256(max_misses * sizeof(PageGatherReq));
       const size_t bkv_off = cnt_off + 256;
-      const size_t bsc_off = bkv_off + align256(max_misses * 4 * size_t(hd) * size_t(elem));
+      const size_t bsc_off = bkv_off + align256(max_misses * 4 * head_bytes);
       const size_t pinned_bytes = bsc_off + align256(max_misses * 4 * sizeof(float));
       void *ph = nullptr, *pd = nullptr;
       CK(cudaHostAlloc(&ph, pinned_bytes, cudaHostAllocMapped));
@@ -1990,8 +2017,8 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       PageGatherCtx pctx{};
       pctx.k_page = k_page.data() + size_t(sink) * row_bytes;
       pctx.v_page = v_page.data() + size_t(sink) * row_bytes;
-      pctx.ks_page = fp8 ? ks_page.data() + size_t(sink) * nkv : nullptr;
-      pctx.vs_page = fp8 ? vs_page.data() + size_t(sink) * nkv : nullptr;
+      pctx.ks_page = scaled ? ks_page.data() + size_t(sink) * nkv : nullptr;
+      pctx.vs_page = scaled ? vs_page.data() + size_t(sink) * nkv : nullptr;
       pctx.req_host = reinterpret_cast<PageGatherReq*>(hb + req_off);
       pctx.req_dev = reinterpret_cast<PageGatherReq*>(db + req_off);
       pctx.miss_count_host = reinterpret_cast<int32_t*>(hb + cnt_off);
@@ -2003,7 +2030,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       pctx.bounce_scale_dev = reinterpret_cast<float*>(db + bsc_off);
       pctx.nkv = nkv;
       pctx.hd = hd;
-      pctx.elem = elem;
+      pctx.fmt = fmt;
       pctx.max_misses = int(max_misses);
       pctx.cap = cap;
       pctx.device_positions = sink;
@@ -2027,8 +2054,8 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
       const int cols = 1 << pkv.hot_bits, slots_total = nkv * cols;
       pkv.hot_tag = dev<int32_t>(slots_total);
       pkv.hot_claim = dev<int32_t>(slots_total);
-      pkv.hot = dev<uint8_t>(size_t(slots_total) * 4 * size_t(hd) * size_t(elem));
-      pkv.hot_scale = fp8 ? dev<float>(slots_total * 4) : nullptr;
+      pkv.hot = dev<uint8_t>(size_t(slots_total) * 4 * head_bytes);
+      pkv.hot_scale = scaled ? dev<float>(slots_total * 4) : nullptr;
       CK(cudaMemset(pkv.hot_tag, 0xff, slots_total * sizeof(int32_t)));
       CK(cudaMemset(pkv.hot_claim, 0x7f, slots_total * sizeof(int32_t)));
       // The setup above is on the legacy stream, which the non-blocking pst does not wait for: done before pst's
@@ -2253,10 +2280,14 @@ void strata_select_chunks_case() {
   for (void* p : std::initializer_list<void*>{dK, dV, dkq, dvq, dkqs, dvqs, dq, dout, part, P}) CK(cudaFree(p));
 }
 
+void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, kv_storage::KvFormat fmt) {
+  test_strata_layout(hd, nh, nkv, rows, ctx, bits, fmt, false);
+  if (hd == 256 && bits == 3) test_strata_layout(hd, nh, nkv, rows, ctx, bits, fmt, true);
+  if (hd == 32 && nh == 4 && nkv == 2 && ctx == 100 && fmt == kv_storage::KvFormat::binary16) strata_select_chunks_case();
+}
+
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8) {
-  test_strata_layout(hd, nh, nkv, rows, ctx, bits, fp8, false);
-  if (hd == 256 && bits == 3) test_strata_layout(hd, nh, nkv, rows, ctx, bits, fp8, true);
-  if (hd == 32 && nh == 4 && nkv == 2 && ctx == 100) strata_select_chunks_case();
+  test_strata(hd, nh, nkv, rows, ctx, bits, fp8 ? kv_storage::KvFormat::fp8 : kv_storage::KvFormat::binary16);
 }
 
 void strata_g16_unpacked_case();

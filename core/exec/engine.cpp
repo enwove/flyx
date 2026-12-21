@@ -1124,13 +1124,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
         return kv_option_value(interfaces::backend_opt_get(clean_backend_opts, key), fallback);
       };
       const int bits = kv_method.bits;
-      if (opt_.kv != FLYX_KV_NVFP4 || strata) {
-        kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
-            "strata-" + std::to_string(bits) + "bit", bits,
-            option("strata_denom", kv_storage::strata_default_denom(bits)),
-            option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
-            option("strata_recent", 0)));
-      }
+      kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
+          "strata-" + std::to_string(bits) + "bit", bits,
+          option("strata_denom", kv_storage::strata_default_denom(bits)),
+          option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
+          option("strata_recent", 0)));
     }
   };
   configure_kv();
@@ -2202,12 +2200,22 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     return fail_load("invalid context length " + std::to_string(target_ctx));
   opt_.max_ctx = target_ctx;
 
-  // Resolve the cache precision once, before opening the model.  The default's FP8 is a preference: the open below
-  // takes binary16 caches instead where the backend refuses FP8 ones for this model (shapes its FP8 kernels lack),
-  // where an explicit --kv fp8 is refused.
-  const bool kv_fp8_preferred = opt_.kv == FLYX_KV_DEFAULT && model_->kv_fp8_by_default();
-  if (opt_.kv == FLYX_KV_DEFAULT)
-    opt_.kv = model_->kv_fp8_by_default() ? FLYX_KV_FP8 : FLYX_KV_16;
+  // Resolve the cache precision once, before opening the model.  The model's default is a preference: on a plain
+  // backend open refusal (-1: shapes or options the backend's scaled kernels lack, e.g. Qwen3-14B's G=5 or
+  // attention=head), cascade nvfp4 -> fp8 -> binary16; an explicit --kv fp8 or --kv nvfp4 refuses immediately.
+  const bool kv_default = opt_.kv == FLYX_KV_DEFAULT;
+  auto kv_flag_of = [](kv_storage::KvFormat f) {
+    return f == kv_storage::KvFormat::nvfp4 ? FLYX_KV_NVFP4
+           : f == kv_storage::KvFormat::fp8 ? FLYX_KV_FP8
+                                            : FLYX_KV_16;
+  };
+  auto kv_name_of = [](kv_storage::KvFormat f) {
+    return f == kv_storage::KvFormat::nvfp4 ? "NVFP4"
+           : f == kv_storage::KvFormat::fp8 ? "FP8"
+                                            : "binary16";
+  };
+  const kv_storage::KvFormat initial_kv = kv_default ? model_->default_kv_format() : opt_.kv_format();
+  if (kv_default) opt_.kv = kv_flag_of(initial_kv);
 
   const auto* ple = interfaces::ple_table(file_);
   // The selected model, including its drafters, is fixed before backend open.
@@ -2253,21 +2261,36 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.round_rows =
       plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
   int opened = api_->open(&model_->desc(), &open_oo, &bm_);
-  // A plain refusal (-1: not device or host memory, nor a failed device) of the preferred FP8 caches: the same open
-  // with binary16 ones.  The two differ in kv_format alone, so where the second opens the K/V precision is what the
-  // first refused, and opt_.kv says binary16 from here on: the ModelTree's requests, the planner's step work and
-  // every session price and bind binary16 rows, as under --kv 16.
-  if (opened == -1 && kv_fp8_preferred) {
-    const char* message = api_->last_error ? api_->last_error() : nullptr;
-    const std::string fp8_refusal = message && *message ? message : "backend open failed";
-    if (bm_) api_->close(bm_);
-    bm_ = nullptr;
-    open_oo.kv_format = int32_t(kv_storage::KvFormat::binary16);
-    opened = api_->open(&model_->desc(), &open_oo, &bm_);
-    if (opened == 0) {
-      opt_.kv = FLYX_KV_16;
-      log::info("flyx: binary16 K/V caches: the backend refused FP8 ones (%s); --kv fp8 refuses the load",
-                fp8_refusal.c_str());
+  // A plain refusal (-1: not device or host memory, nor a failed device) of the default scaled caches: cascade
+  // nvfp4 -> fp8 -> binary16.  Each retry differs in kv_format alone, so where a retry opens the K/V precision is
+  // what the earlier attempt refused, and opt_.kv records the accepted format from here on: the ModelTree's
+  // requests, the planner's step work and every session price and bind rows in that format.
+  if (opened == -1 && kv_default) {
+    std::vector<kv_storage::KvFormat> fallbacks;
+    if (initial_kv == kv_storage::KvFormat::nvfp4) {
+      fallbacks = {kv_storage::KvFormat::fp8, kv_storage::KvFormat::binary16};
+    } else if (initial_kv == kv_storage::KvFormat::fp8) {
+      fallbacks = {kv_storage::KvFormat::binary16};
+    }
+    kv_storage::KvFormat refused_fmt = initial_kv;
+    for (const kv_storage::KvFormat next : fallbacks) {
+      const char* message = api_->last_error ? api_->last_error() : nullptr;
+      const std::string refusal = message && *message ? message : "backend open failed";
+      if (bm_) api_->close(bm_);
+      bm_ = nullptr;
+      open_oo.kv_format = int32_t(next);
+      opened = api_->open(&model_->desc(), &open_oo, &bm_);
+      if (opened == 0) {
+        opt_.kv = kv_flag_of(next);
+        const bool cascaded_two =
+            (initial_kv == kv_storage::KvFormat::nvfp4 && next == kv_storage::KvFormat::binary16);
+        log::info("flyx: %s K/V caches: the backend refused %s ones (%s); --kv %s refuses the load",
+                  kv_name_of(next), cascaded_two ? "NVFP4 and FP8" : kv_name_of(refused_fmt), refusal.c_str(),
+                  initial_kv == kv_storage::KvFormat::nvfp4 ? "nvfp4" : "fp8");
+        break;
+      }
+      if (opened != -1) break;  // non-plain failure (e.g., OOM or device error): stop cascading
+      refused_fmt = next;
     }
   }
   if (opened != 0) {

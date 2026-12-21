@@ -199,6 +199,11 @@ void test_attention_family() {
   test_strata(128, 16, 2, 5, 500, 2, false);   // head dim 128, G = 8
   test_strata(128, 32, 2, 16, 1000, 2, false); // Muse Glimmer 1.5's global layer (G = 16, DFlash2 16 rows)
   test_strata(128, 32, 2, 5, 500, 3, true);    // Muse Glimmer 1.5's global layer, 3 bits, FP8 cache
+  // NVFP4 K/V caches across VRAM-resident, hot-cache (k_strata_fill), pageable host gather, and Gate 4 (R=1 vs R=16):
+  test_strata(128, 32, 2, 16, 500, 2, kv_storage::KvFormat::nvfp4);  // Muse Glimmer global (HD=128, G=16, DPL=4)
+  test_strata(256, 24, 4, 16, 500, 3, kv_storage::KvFormat::nvfp4);  // Qwen3.8 27B (HD=256, G=6, DPL=8, compact3 too)
+  test_strata(64, 8, 2, 3, 300, 2, kv_storage::KvFormat::nvfp4);     // HD=64 (DPL=2)
+  test_strata(32, 4, 2, 5, 100, 3, kv_storage::KvFormat::nvfp4);     // tiny model (HD=32, DPL=1)
   test_strata(64, 8, 2, 3, 300, 3, true);      // head dim 64 (the layout's shared words)
   test_strata(32, 4, 2, 5, 100, 3, false);     // the tiny model's
   // A round whose later rows fill one split more than its first (129 keys after 128, 257 after 256): their splits are
