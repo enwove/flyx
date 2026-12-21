@@ -90,7 +90,8 @@ class HostTurn {
   void read(double now_ms) {
     if (first_read_ms_ == 0) first_read_ms_ = now_ms;
   }
-  // A session runs alone: its rounds keep two in flight, no turn to time.
+  // No turn to time from the rounds read so far: a session runs alone (its rounds keep two in flight), or the next
+  // launch waits for a round still in flight (the turn starts at that one's read).
   void forget_read() { first_read_ms_ = 0; }
   // Rounds launched at now_ms; alone: none in flight behind them.  A wait of `longest_ms` or more is no turn (the
   // sessions paused).

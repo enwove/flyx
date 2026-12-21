@@ -1054,7 +1054,10 @@ bool Scheduler::launch_rounds() {
     first_token_due = first_token_due || r->gen->first_token_due();
     in_flight = in_flight || r->gen->in_flight() > 0;
   }
-  if (first_token_due && in_flight) return false;
+  if (first_token_due && in_flight) {
+    turn_.forget_read();  // the launch waits for the round in flight: the host's turn starts at that one's read
+    return false;
+  }
   batch_ready_.clear();
   size_t idx = 0;
   for (auto& r : running_) {
