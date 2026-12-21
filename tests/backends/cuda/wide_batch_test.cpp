@@ -35,7 +35,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "backends/cuda/backend.h"
@@ -58,6 +57,8 @@ struct ModelCase {
   std::string options = "wide=1";  // EngineOptions::backend_options
   std::string lora;                // EngineOptions::lora_file, a directory beside the file ("": none)
   int batch_rows = FLYX_MAX_WIDE_ROWS;
+  // The batches of sixteen sequences, of sequences whose own rounds are wide, and the refused ones too (model_rounds).
+  bool every = false;
 };
 
 // A sequence of a round: its prompt and its round's drafts: given (a lookup round: plain decoding's own tokens by its
@@ -316,9 +317,9 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
                         " rounds with their rows together)");
 }
 
-// A model's rounds of several sequences: of 16 rows and fewer, and of more.  every: the batches of sixteen
-// sequences, of sequences whose own rounds are wide, and the refused ones too (they are the same on every model).
-void model_rounds(const std::string& dir, const ModelCase& c, bool every) {
+// A model's rounds of several sequences: of 16 rows and fewer, and of more; where the case says so (ModelCase::every)
+// the batches of sixteen sequences, of sequences whose own rounds are wide, and the refused ones too.
+void model_rounds(const std::string& dir, const ModelCase& c) {
   auto e = load(dir, c);
   const flyx_bmodel* m = e->bmodel();
   const bool wide = c.batch_rows > FLYX_MAX_ROWS;
@@ -378,7 +379,7 @@ void model_rounds(const std::string& dir, const ModelCase& c, bool every) {
                  mixed_rounds, c.what + ": the drafter's rounds of " + b + ", " + a + " and " + b + ", lookup rounds "
                                    "of 15 and 7 and a plain one (" + std::to_string(2 * hi + lo + 28) + " rows)");
   }
-  if (!every) return;
+  if (!c.every) return;
   // Sixteen sequences, the most a round's tables hold: three lookup rounds of 15 and thirteen plain ones.
   std::vector<Member> sixteen, eighty, seventeen;
   for (int i = 0; i < FLYX_MAX_ROWS; ++i) {
@@ -411,7 +412,7 @@ int main(int argc, char** argv) {
   register_builtin_backend("cuda", flyx_backend_get_api);
   const std::string dir = argv[1];
   const ModelCase cases[] = {
-      {.what = "bf16 linears (the tiny Qwen3)", .file = "tiny_qwen3.flyx"},
+      {.what = "bf16 linears (the tiny Qwen3)", .file = "tiny_qwen3.flyx", .every = true},
       {.what = "NVFP4 linears (the tiny Llama's NVFP4 copy)", .file = "tiny_llama_nvfp4.flyx"},
       {.what = "packed blocks, 8-bit inputs (the tiny Qwen3 of Q8_0 blocks)", .file = "quant_Q8_0.gguf"},
       // (the MLP's gate|up and down as one exact SwiGLU on 8-bit inputs: the default of Q4_K blocks, an option of Q8_0)
@@ -421,13 +422,21 @@ int main(int argc, char** argv) {
        .file = "quant_Q8_0.gguf",
        .options = "wide=1,moe_situ=exact"},
       {.what = "a gated delta net beside attention (the tiny Qwen3.5)", .file = "tiny.flyx"},
-      {.what = "a gated delta net of NVFP4 linears (the tiny Qwen3.5's NVFP4 copy)", .file = "tiny_nvfp4.flyx"},
+      {.what = "a gated delta net of NVFP4 linears (the tiny Qwen3.5's NVFP4 copy)",
+       .file = "tiny_nvfp4.flyx",
+       .every = true},
       {.what = "a gated delta net of 128-wide heads", .file = "tiny_gdn128.flyx"},
       {.what = "experts beside attention (the tiny gpt-oss at gpt-oss's head dimension)",
        .file = "tiny_gpt_oss_hd64.gguf"},
       {.what = "the MTP layer drafting (the tiny Qwen3.5)", .file = "tiny.flyx", .drafter = "mtp"},
       {.what = "the DFlash2 drafter drafting (the tiny Qwen3.5)", .file = "tiny.flyx", .drafter = "dflash2"},
       {.what = "an EAGLE-4 drafter", .file = "tiny_eagle4.flyx", .drafter = "eagle4"},
+      {.what = "an EAGLE-4 drafter beside NVFP4 linears", .file = "tiny_eagle4_nvfp4.flyx", .drafter = "eagle4"},
+      {.what = "a DSpine drafter", .file = "tiny_dspine.flyx", .drafter = "dspine"},
+      {.what = "a DFlash drafter", .file = "tiny_dflash.flyx", .drafter = "dflash"},
+      {.what = "a DFlash2 drafter of blocks of 8, its chains drafted in groups",
+       .file = "tiny_block8.flyx",
+       .drafter = "dflash2"},
       {.what = "a PEFT adapter on attention, MLP and gated delta net linears (the tiny Qwen3.5)",
        .file = "tiny.flyx",
        .lora = "peft_qwen35"},
@@ -454,10 +463,9 @@ int main(int argc, char** argv) {
        .activations = "exact",
        .batch_rows = FLYX_MAX_ROWS},
   };
-  bool first = true;
   for (const ModelCase& c : cases) {
     try {
-      model_rounds(dir, c, std::exchange(first, false));
+      model_rounds(dir, c);
     } catch (const std::exception& ex) {
       check(false, c.what + ": " + ex.what());
     }
