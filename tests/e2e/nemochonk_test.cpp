@@ -115,9 +115,6 @@ std::vector<FileSet> file_sets(const std::string& dir) {
 // (lookup's plans), without a drafter and beside the MTP.
 enum class Mode { kPlain, kMtp, kMtpRounded, kGiven, kGivenMtp };
 
-// Whether the image case runs with the MTP on `backend`.
-bool runs_mtp(const std::string& backend) { return backend == "cpu_ref"; }
-
 EngineOptions options(const FileSet& set, const std::string& backend, bool fused, Mode mode) {
   EngineOptions o;
   o.backend = backend;
@@ -1242,8 +1239,9 @@ void image_chat(const FileSet& set, Engine* e, const std::string& what) {
   }
 }
 
-// The image case, its prompt in one pass and in two that part inside the image, plain and with the MTP (where it runs:
-// runs_mtp).
+// The image case, its prompt in one pass and in passes that part inside the image, plain and with the MTP.  The
+// prompt's 44 rows hold the image at [28, 34): passes of 16 rows end one at 32, inside it, where the passes of no wider
+// width do (plan::FreshPasses' split: at 32 rows, 27 and 17).
 void test_vision(const std::vector<FileSet>& sets, const std::string& backend, bool fused) {
   for (const FileSet& set : sets) {
     const Json& c = set.golden->at("image");
@@ -1256,7 +1254,6 @@ void test_vision(const std::vector<FileSet>& sets, const std::string& backend, b
       const std::string what = set.label() + " image, passes of " + std::to_string(chunk);
       std::vector<int32_t> sampled;  // plain decoding's
       for (const Mode mode : {Mode::kPlain, Mode::kMtp}) {
-        if (mode == Mode::kMtp && !runs_mtp(backend)) continue;
         const std::string how = what + (mode == Mode::kMtp ? ", the MTP" : "");
         EngineOptions o = options(set, backend, fused, mode);
         o.prefill_chunk = chunk;
