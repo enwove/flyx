@@ -601,38 +601,12 @@ for token: advice of 1,200 tokens decoded at 277.7, 280.1 and 276.5 tok/s with a
 680.9. Its slots hold what the last text used, so a prompt pass that moved its experts in ended 15 to 35 ms later
 where its subject was another (129 ms where a cache a layer took 113); it moves none now (below).
 
-That a round never replaces what the last one used rests on the routes of 2,148 of that model's rounds (conversation and
-essays, 40 layers, 667 experts a round), played back against caches of other sizes. Taken three rounds as one, as a
-round of more rows routes (1,287 experts), 1,000 slots held 42.7% of the routed experts and took 436 copies a round
-where last use alone held 5.9% and took 1,211; 2,000 slots held 62.3% against 60.4%, and from 3,000 up the two are the
-same.
-
-`cuda_bench expert_cache` times the launches. On that RTX 5070 Ti a layer's plan and its empty copies take 3.5 us where
-every routed expert is on the device. Experts of 3.54 MB come in at 48 to 53 GB/s from 8 blocks to 256 alike (4 blocks:
-35 to 38) and leave at 47 to 52 from 4 blocks up, where the copy engine moves 53 to 56 either way.
-
-The copies' blocks are the fewest that run at the link's rate or near it, for the rest of the device is the GEMMs': 16 in
-and 4 out. In rounds of the model above with its drafter's widths held at 3 and 7, 8, 32 and 64 blocks in were each
-slower than 16, and more than 4 out slower than 2 to 4. The room holds three experts for every two layers of the cache:
-of 32, 48, 64 and 128 experts for that model's 40 layers, 32 was slower and the others alike, and each is a slot less.
-
-Neither number follows a measurement of the machine, because neither needs to. Half and twice the blocks (8 in and 2 out,
-32 and 8) decoded within 2% of 16 and 4 (278, 281 and 283 tok/s). With fewer experts on the device, as on a smaller card,
-a larger room decoded no faster though more experts came in: at most 100 of 256 a layer, 60 and 200 experts of room 231
-and 231 tok/s, with 0.45 and 0.04 experts a layer's round read in place; Inkling-2-Mini UD-IQ3_XXS with its DSpark
-drafter and 20 of 128, 72 and 400 experts 69 and 64 to 69.
-
-That the GEMMs start before the copies are done rests on the same model and GPU, against a round whose gate|up GEMMs
-waited for the first part of every copy, its down GEMMs for the rest, and whose experts that leave went last. Three runs
-of each, taken in turn, the same replies token for token, the drafter's width held at 1, 3 and 7: 7.03 to 7.55, 8.59 to
-8.86 and 11.09 to 11.49 ms a round before, 6.76 to 6.80, 8.02 to 8.05 and 10.07 to 10.11 after. At the widths the engine
-chooses (two runs of each, two prompts a run): advice of 1,200 tokens sampled at temperature 0.6 298 to 308 and 320 to
-328 tok/s, an essay 272 to 279 and 280 to 288, 7,229 tokens of JSON records 666 to 679 and 729 to 740.
-
-A prompt pass moves no expert because it ends sooner so, and the reply decodes as fast: the same prompts, on a subject the
-slots do not hold, took 139 to 143 ms (38 tokens) and 109 to 123 ms (19) where the pass moved its experts in line, and 100
-to 103 and 90 to 93 where it read them in host memory; the replies after them ran at 326 to 327 and 279 to 285
-tok/s, and at 322 to 326 and 276 to 281.
+A latent block's copies beside its mixer take 16 blocks (`kExpertCacheBesideBlocks`), on decodes that ran faster with
+them than with 32: Mistral 5 Nano (`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` at `f3fb9c7e`, its MXFP4 file alone,
+the rounds drafted from the prompt) after [benchmarks.md](../benchmarks.md#how-these-were-measured)'s 256K request
+(259,948 prompt tokens) on an RTX 5080 16 GB (driver 620.70.06), each run from the same saved expert profile, with
+`flyx bench MODEL --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision -v --auto default`:
+36.6 and 36.7 tok/s with 32 blocks, 37.5 and 37.5 with 16, the same reply. Fewer than 16 were not run there.
 
 ## Dense layer streaming
 
