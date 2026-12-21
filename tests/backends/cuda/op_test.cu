@@ -16,6 +16,8 @@
 //   cuda_op_test --filter gemma4                    Gemma 4's norms after projections, scales, GELU (tanh),
 //                                                   attn_prep, per-layer inputs, clustered head and experts
 //   cuda_op_test --filter moe_lora                  routed experts' adapters (Inkling-2's)
+//   cuda_op_test --filter expert_cache              the decode expert cache against a host model of its policy
+//   cuda_op_test --filter expert_cache_rate         what its plan takes a layer, and its copies' rate (no check)
 //   cuda_op_test --bits FILE [--shard S | --filter F]
 //                                                   also every copy back from the device hashed into FILE
 //                                                   (tools/compare_bits.py compares two runs)
@@ -373,6 +375,7 @@ void run_shard_models() {
   test_inkling2_moe();
   test_moe_prompt_fast();
   test_moe_separate_gate_up();
+  test_expert_cache();
   test_dspark();
   test_gemma4();
   test_nemotron_h();
@@ -454,6 +457,8 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
     if (std::strcmp(argv[2], "sampling") == 0) filtered_test = test_sampling_family;
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
+    if (std::strcmp(argv[2], "expert_cache") == 0) filtered_test = test_expert_cache;
+    if (std::strcmp(argv[2], "expert_cache_rate") == 0) filtered_test = sweep_expert_cache;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
     if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;
@@ -470,7 +475,8 @@ int main(int argc, char** argv) {
                  "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
-                 "gemma4|nemotron_h|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp]\n");
+                 "gemma4|nemotron_h|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
+                 "expert_cache|expert_cache_rate]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
