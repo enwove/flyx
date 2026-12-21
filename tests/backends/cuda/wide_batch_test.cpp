@@ -6,7 +6,7 @@
 //   - Every sequence gets, round after round, what its twin gets, which runs the same rounds alone: its ring entry
 //     (tokens, drafts, accepted count, position, stop), every row of the head's logits of a round without a drafter,
 //     bit for bit (numerics.md: R), and at the end the bytes of its checkpoint.  Its tokens are plain decoding's by
-//     its own request.
+//     its own request (a round of several rows may end past the request's limit, where plain decoding has stopped).
 //   - The sequences: lookup rounds of 15, 7 and 3 given drafts, a drafter's rounds and plain decoding, by requests
 //     that are greedy, sample by a seed, carry penalties, stop at a limit part way (and stay in the rounds after
 //     that), and choose each round's first token under a mask.  Rounds of 37 rows, some of them each sequence's own
@@ -26,6 +26,7 @@
 // model's backend says those rows (flyx_backend_api::batch_rows), and its engine plans by them.
 //   wide_batch_test <the tiny models' directory>
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -276,8 +277,12 @@ void batch_rounds(Engine* e, const std::vector<Member>& members, const Rounds& h
     // (a lookup round's mask is its first row's alone, plain decoding's every token's: not held to it)
     if (members[i].masked && members[i].drafts > 0) continue;
     ++held;
-    held_same += said[i].size() <= plain[i].size() && std::equal(said[i].begin(), said[i].end(), plain[i].begin()) &&
-                 (!ended[i] || said[i].size() == plain[i].size());
+    // Plain decoding's tokens as far as both go: a round of several rows ends past the request's limit where its
+    // drafts are accepted past it (the reply ends after the round, ops/sampling/sampling.h reply_ends), so a stopped
+    // sequence said plain decoding's tokens and may have said more.
+    const size_t both = std::min(said[i].size(), plain[i].size());
+    held_same += std::equal(said[i].begin(), said[i].begin() + std::ptrdiff_t(both), plain[i].begin()) &&
+                 (!ended[i] || both == plain[i].size());
   }
   check(total > 0 && same == total && (!accepts || accepted > 0) && (!stops || stopped > 0),
         what + ": each sequence gets what its rounds alone give it (" + of(same, total) + " ring entries, " +
