@@ -10893,9 +10893,13 @@ void test_inkling2_materialize_strata() {
   const int pos_end = 43;
   const int split_pos = 19;
 
-  for (bool fp8 : {false, true}) {
+  for (const kv_storage::KvFormat fmt :
+       {kv_storage::KvFormat::binary16, kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
+    const bool fp8 = fmt == kv_storage::KvFormat::fp8;
+    const bool nvfp4 = fmt == kv_storage::KvFormat::nvfp4;
+    const bool scaled = fp8 || nvfp4;
     for (int grid_mode : {0, 1}) {
-      seed("inkling2_mat_strata", fp8 ? 1 : 0, grid_mode);
+      seed("inkling2_mat_strata", int(fmt), grid_mode);
       const size_t kv_elems = size_t(cap) * nkv * hd;
       const Vec h_k_src_d = randv(kv_elems, 0.7);
       const Vec h_v_src_d = randv(kv_elems, 0.7);
@@ -10906,10 +10910,41 @@ void test_inkling2_materialize_strata() {
       }
       std::vector<double> h_k_exact(kv_elems, 0.0), h_v_exact(kv_elems, 0.0);
 
-      // Prepare exact stored KV (FP8+scales or binary16) on host + GPU + pinned host (host_read) and exact float64 copy.
+      // Prepare exact stored KV (NVFP4+scales, FP8+scales or binary16) on host + GPU + pinned host (host_read) and exact float64 copy.
       void *d_k = nullptr, *d_v = nullptr, *h_k_pin = nullptr, *h_v_pin = nullptr;
       float *d_ks = nullptr, *d_vs = nullptr, *h_ks_pin = nullptr, *h_vs_pin = nullptr;
-      if (fp8) {
+      if (nvfp4) {
+        const size_t pr = ops::kv_nvfp4_row_bytes(nkv, hd);
+        const size_t kv_bytes = size_t(cap) * pr;
+        std::vector<uint8_t> kq4(kv_bytes, 0), vq4(kv_bytes, 0);
+        std::vector<float> ksc(g_elems, 1.f), vsc(g_elems, 1.f);
+        for (int p = 0; p < pos_end; ++p) {
+          ops::kv_nvfp4_pack(&h_k_src[size_t(p) * nkv * hd], nkv, hd, kq4.data() + size_t(p) * pr,
+                             ksc.data() + size_t(p) * nkv);
+          ops::kv_nvfp4_pack(&h_v_src[size_t(p) * nkv * hd], nkv, hd, vq4.data() + size_t(p) * pr,
+                             vsc.data() + size_t(p) * nkv);
+          ops::kv_nvfp4_unpack(kq4.data() + size_t(p) * pr, ksc.data() + size_t(p) * nkv, nkv, hd,
+                               h_k_exact.data() + size_t(p) * nkv * hd);
+          ops::kv_nvfp4_unpack(vq4.data() + size_t(p) * pr, vsc.data() + size_t(p) * nkv, nkv, hd,
+                               h_v_exact.data() + size_t(p) * nkv * hd);
+        }
+        CK(cudaMalloc(&d_k, kv_bytes));
+        CK(cudaMalloc(&d_v, kv_bytes));
+        CK(cudaMalloc(&d_ks, g_elems * sizeof(float)));
+        CK(cudaMalloc(&d_vs, g_elems * sizeof(float)));
+        CK(cudaMemcpy(d_k, kq4.data(), kv_bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_v, vq4.data(), kv_bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaHostAlloc(&h_k_pin, kv_bytes, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_v_pin, kv_bytes, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_ks_pin, g_elems * sizeof(float), cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_vs_pin, g_elems * sizeof(float), cudaHostAllocMapped));
+        std::memcpy(h_k_pin, kq4.data(), kv_bytes);
+        std::memcpy(h_v_pin, vq4.data(), kv_bytes);
+        std::memcpy(h_ks_pin, ksc.data(), g_elems * sizeof(float));
+        std::memcpy(h_vs_pin, vsc.data(), g_elems * sizeof(float));
+      } else if (fp8) {
         std::vector<uint8_t> kq8(kv_elems), vq8(kv_elems);
         std::vector<float> ksc(g_elems), vsc(g_elems);
         for (int p = 0; p < pos_end; ++p) {
@@ -10991,6 +11026,7 @@ void test_inkling2_materialize_strata() {
       KvRef kv_inc{d_k, d_v, d_ks, d_vs, b_inc.kq, b_inc.vq, b_inc.kqs, b_inc.vqs, bits, words, grid_mode};
       KvRef kv_host{h_k_pin, h_v_pin, h_ks_pin, h_vs_pin, b_host.kq, b_host.vq, b_host.kqs, b_host.vqs, bits, words,
                     grid_mode};
+      kv_full.fmt = kv_inc.fmt = kv_host.fmt = fmt;
       kv_host.host_writes = true;
 
       materialize_strata_from_kv(kv_full, nkv, hd, 0, pos_end, 0);
@@ -11089,8 +11125,8 @@ void test_inkling2_materialize_strata() {
       }
       const bool ref_ok = (max_grid_err <= 2e-3) && (code_mismatch == 0);
       const bool all_ok = inc_ok && host_ok && ref_ok;
-      const std::string tag =
-          std::string("materialize_strata ") + (fp8 ? "fp8" : "f16") + " grid=" + std::to_string(grid_mode);
+      const std::string tag = std::string("materialize_strata ") + (nvfp4 ? "nvfp4" : fp8 ? "fp8" : "f16") +
+                              " grid=" + std::to_string(grid_mode);
       std::printf("  %-4s %-48s inc=%d host=%d grid_err=%.2e mismatch=%d\n", all_ok ? "ok" : "FAIL", tag.c_str(),
                   int(inc_ok), int(host_ok), max_grid_err, code_mismatch);
       g_fail += !all_ok;
@@ -11105,7 +11141,7 @@ void test_inkling2_materialize_strata() {
       cudaFree(d_v);
       cudaFreeHost(h_k_pin);
       cudaFreeHost(h_v_pin);
-      if (fp8) {
+      if (scaled) {
         cudaFree(d_ks);
         cudaFree(d_vs);
         cudaFreeHost(h_ks_pin);

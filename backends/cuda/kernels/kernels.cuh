@@ -1147,7 +1147,8 @@ struct PageGatherCtx {
   uint8_t* bounce_kv_dev = nullptr;
   float* bounce_scale_host = nullptr;
   float* bounce_scale_dev = nullptr;
-  int nkv = 0, hd = 0, elem = 1;     // elem: 1 (FP8 e4m3) or 2 (binary16)
+  int nkv = 0, hd = 0;
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;
   int max_misses = 0;
   int cap = 0;
   int device_positions = 0;          // k_page/v_page/ks_page/vs_page start at position device_positions
@@ -1159,7 +1160,7 @@ struct PageDrainLayer {
   const uint8_t *k = nullptr, *v = nullptr;
   const float *ks = nullptr, *vs = nullptr;
   uint8_t *drain_k = nullptr, *drain_v = nullptr;  // device pointer to [kRing][max_rows][row_bytes]
-  float *drain_ks = nullptr, *drain_vs = nullptr;  // device pointer to [kRing][max_rows][nkv] (FP8 only)
+  float *drain_ks = nullptr, *drain_vs = nullptr;  // device pointer to [kRing][max_rows][nkv] (FP8/NVFP4 scaled caches)
   uint8_t *drain_k_host = nullptr, *drain_v_host = nullptr;
   float *drain_ks_host = nullptr, *drain_vs_host = nullptr;
   size_t row_bytes = 0;
@@ -1189,7 +1190,8 @@ struct KvRef {
   int grid = 0;
   // Pairs of positions in host memory strata attention re-read lately, kept on the device (null:
   // none): per KV head 2^hot_bits slots, a pair q in slot hot_slot(q); a slot's tag the pair it holds (-1: none), its
-  // bytes [K, V][2 positions][hd] (FP8 caches only), hot_claim the winning pair * rows + row (kHotFree: none).
+  // bytes [K, V][2 positions][row_bytes(1, hd, fmt)] (FP8/NVFP4 scaled caches and pageable layers), hot_claim the
+  // winning pair * rows + row (kHotFree: none).
   // host_from: the first position in host memory.
   int32_t* hot_tag = nullptr;
   int32_t* hot_claim = nullptr;

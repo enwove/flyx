@@ -227,7 +227,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     Engine engine;
     std::string err;
     require(engine.load(file.empty() ? stem + ".gguf" : file, opt, &err), err);
-    check(engine.model().kv_fp8_by_default(), "qwen4exp enables FP8 K/V by default");
+    check(engine.model().default_kv_format() == kv_storage::KvFormat::fp8, "qwen4exp enables FP8 K/V by default");
     if (backend == "cuda" && engine.model().model_tree() != nullptr) {
       check(engine.unified_manifest_load() && engine.unified_loop_available(),
             "qwen4exp zero-legacy guard: unified load & loop");

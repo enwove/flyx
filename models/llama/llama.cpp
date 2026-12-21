@@ -134,7 +134,7 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   const bool qwen3 = file.arch() == "qwen3", qk_norm = qwen3;  // Qwen3 normalises each head's q and k
   const char* family = qwen3 ? "Qwen3" : "Llama";
   // Default FP8 K/V on both Qwen3 and Llama (--kv 16 selects binary16).
-  kv_fp8_by_default_ = true;
+  default_kv_format_ = kv_storage::KvFormat::fp8;
   // llama.cpp's converter permutes a Llama's q and k rows for its interleaved rotary pairs.  The backends read that
   // layout (FLYX_ROPE_INTERLEAVED, Muse Glimmer's), but no Llama GGUF description has been written with it and checked
   // against transformers; python/convert keeps the checkpoint's.

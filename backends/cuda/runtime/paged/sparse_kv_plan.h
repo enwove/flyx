@@ -110,7 +110,7 @@ struct PageGatherLayout {
   size_t req = 0, cnt = 0, bounce_kv = 0, bounce_scale = 0;
   size_t drains_at = 0;  // the head's bytes
 };
-inline PageGatherLayout page_gather_layout(size_t max_misses, int hd_most, int elem_most) {
+inline PageGatherLayout page_gather_layout_head(size_t max_misses, size_t head_bytes_most) {
   PageGatherLayout l;
   size_t off = 0;
   l.req = off;
@@ -118,11 +118,14 @@ inline PageGatherLayout page_gather_layout(size_t max_misses, int hd_most, int e
   l.cnt = off;
   off += 256;
   l.bounce_kv = off;
-  off += sparse_align(max_misses * 4 * size_t(hd_most) * size_t(elem_most));
+  off += sparse_align(max_misses * 4 * head_bytes_most);
   l.bounce_scale = off;
   off += sparse_align(max_misses * 4 * sizeof(float));
   l.drains_at = off;
   return l;
+}
+inline PageGatherLayout page_gather_layout(size_t max_misses, int hd_most, int elem_most) {
+  return page_gather_layout_head(max_misses, size_t(hd_most) * size_t(elem_most));
 }
 
 // A pageable layer's round drain (PageDrainLayer): `ring_entries` (kRing) entries of `wide_rows` rows, K's then V's,
