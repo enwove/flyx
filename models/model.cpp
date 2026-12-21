@@ -334,6 +334,14 @@ void Tables::add_f32(const std::string& name, std::vector<float> values) {
 // zero-copy view of its rows of the merged matrix under the part's own name (rows are whole blocks in every GGUF type:
 // a row range is a byte range), so the blocks read the weights they read from a file with them apart; no tensor is
 // rewritten.
+namespace {
+std::string ggml_scale_key(std::string_view name) {
+  constexpr std::string_view kWeight = ".weight";
+  if (name.ends_with(kWeight)) name.remove_suffix(kWeight.size());
+  return std::string(name) + ".scale";
+}
+}  // namespace
+
 void Tables::split_merged(const std::string& prefix, const char* merged, const char* first, int64_t first_rows,
                           const char* second, int64_t second_rows) {
   const std::string full = prefix + merged;
@@ -341,13 +349,14 @@ void Tables::split_merged(const std::string& prefix, const char* merged, const c
   if (!m || !split_.insert(full).second) return;
   if (has(prefix + first) || has(prefix + second))
     throw std::runtime_error(full + ": the file also holds its parts apart");
-  // A scale beside it (F8_E4M3, NVFP4: NAME.scale) would be its parts' to apply, which their views do not find.
-  constexpr std::string_view kWeight = ".weight";
-  const std::string_view mv(merged);
-  if (mv.ends_with(kWeight)) {
-    const std::string stem(mv.substr(0, mv.size() - kWeight.size()));
-    if (has(prefix + stem + ".scale"))
-      throw std::runtime_error(full + ": a merged matrix with a scale is not read");
+  // Propagate a per-tensor scalar scale (GGML NVFP4 / F8_E4M3 NAME.scale [1] F32) to each split part so nested
+  // splits (e.g. Nemotron-H's ssm_in.weight -> z | conv | dt) and Tables::weight inherit it cleanly.
+  const flyx_tensor_view* sc = tensor(prefix + ggml_scale_key(merged));
+  if (sc) {
+    if (sc->dtype != FLYX_DT_F32 || sc->ndim != 1 || sc->shape[0] != 1)
+      throw std::runtime_error(full + ": a merged matrix with a non-scalar scale is not read");
+    if (has(prefix + ggml_scale_key(first)) || has(prefix + ggml_scale_key(second)))
+      throw std::runtime_error(full + ": the file also holds its parts' scales");
   }
   if (m->ndim != 2 || m->shape[0] != first_rows + second_rows || m->nbytes % uint64_t(m->shape[0]) != 0)
     throw std::runtime_error(full + ": not " + std::to_string(first_rows) + " + " + std::to_string(second_rows) +
@@ -361,6 +370,7 @@ void Tables::split_merged(const std::string& prefix, const char* merged, const c
     part.nbytes = uint64_t(rows) * row_bytes;
     part.file_offset = m->file_offset + uint64_t(at) * row_bytes;
     add_view(prefix + name, part);
+    if (sc) add_view(prefix + ggml_scale_key(name), *sc);
     at += rows;
   }
 }
@@ -411,11 +421,10 @@ int Tables::weight(const std::string& name, std::vector<int64_t> shape, const st
     // weight_scale_2, about 1e-4; [E] for an expert stack, one an expert); the other GGML types have none unless the
     // model names one.
     std::string scale_name = ggml_scale_name;
-    constexpr std::string_view kWeight = ".weight";
     if (scale_name.empty() && (t->dtype == FLYX_DT_GGML_NVFP4 || t->dtype == FLYX_DT_F8E4M3) &&
-        (t->ndim == 2 || t->ndim == 3) && name.ends_with(kWeight))
-      scale_name = name.substr(0, name.size() - kWeight.size()) + ".scale";
-    if (const flyx_tensor_view* s2 = scale_name.empty() ? nullptr : file_->tensor(scale_name)) {
+        (t->ndim == 2 || t->ndim == 3))
+      scale_name = ggml_scale_key(name);
+    if (const flyx_tensor_view* s2 = scale_name.empty() ? nullptr : tensor(scale_name)) {
       const bool ok_s2 = s2->dtype == FLYX_DT_F32 && s2->ndim == 1 &&
                          (s2->shape[0] == 1 || (t->ndim == 3 && s2->shape[0] == t->shape[0]));
       if (!ok_s2) throw std::runtime_error(scale_name + ": invalid GGML scale tensor");

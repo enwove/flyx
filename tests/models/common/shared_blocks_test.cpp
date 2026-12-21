@@ -236,6 +236,153 @@ void decoder_programs() {
     what = "out of range";
   }
   check(what == "out of range", "a drafter the model does not hold refused");
+
+  // DecoderTreeModel with a mixer-only layer (tree_ffns_[i] == -1, as in Nemotron-H's attention/Mamba layers).
+  class MixerOnlyDecoder final : public models::common::DecoderTreeModel {
+   public:
+    explicit MixerOnlyDecoder(const ModelFile& file) : DecoderTreeModel(file) {
+      add_view(tables_, "target.embed", {kV, kH});
+      add_view(tables_, "target.norm", {kH});
+      const Tables::NameFn same = [](const std::string& n) { return n; };
+      embed_ = tables_.embed_block(kH, kV, same);
+      head_ = tables_.head_block(kH, kV, embed_, 0.0, 1e-6, same);
+      flyx_block attn{}, mlp{};
+      attn.kind = FLYX_BLOCK_ATTN;
+      mlp.kind = FLYX_BLOCK_MLP;
+      m0_ = tables_.block(attn);
+      m1_ = tables_.block(attn);
+      f1_ = tables_.block(mlp);
+      finish(kH, kV);
+      init_decoder_tree("mixer-only", embed_, head_, {m0_, m1_}, {-1, f1_});
+    }
+    std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(reg_); }
+    std::vector<flyx_node> round_program(int width, int d, bool given) const override {
+      return decoder_round_program(reg_, width, d, given);
+    }
+    int embed_ = -1, head_ = -1, m0_ = -1, m1_ = -1, f1_ = -1;
+    models::drafters::DrafterRegistry reg_;
+  };
+  const MixerOnlyDecoder mo(none);
+  check(same_nodes(mo.prefill_program(), {{FLYX_NODE_RUN, mo.embed_, 0, 0},
+                                          {FLYX_NODE_RUN, mo.m0_, 0, 0},
+                                          {FLYX_NODE_RUN, mo.m1_, 0, 0},
+                                          {FLYX_NODE_RUN, mo.f1_, 0, 0},
+                                          {FLYX_NODE_RUN, mo.head_, 1, 0}}),
+        "DecoderTreeModel skips negative FFN entries in prefill_program");
+  check(same_nodes(mo.round_program(4, 0, true), {{FLYX_NODE_GIVEN, -1, 4, 0},
+                                                  {FLYX_NODE_RUN, mo.embed_, 0, 0},
+                                                  {FLYX_NODE_RUN, mo.m0_, 0, 0},
+                                                  {FLYX_NODE_RUN, mo.m1_, 0, 0},
+                                                  {FLYX_NODE_RUN, mo.f1_, 0, 0},
+                                                  {FLYX_NODE_RUN, mo.head_, 0, 0},
+                                                  {FLYX_NODE_ACCEPT, -1, 4, 0},
+                                                  {FLYX_NODE_COMMIT, -1, 0, 0}}),
+        "DecoderTreeModel skips negative FFN entries in round_program");
+}
+
+void split_merged_scales() {
+  const ModelFile none;
+  // Chained split_merged (Nemotron-H's ssm_in.weight -> ssm_in.z | ssm_in.rest -> ssm_in.conv | ssm_in.dt)
+  // propagates a scalar F32 .scale view through every split part into Tables::weight().
+  {
+    Tables T(none);
+    constexpr int64_t K = 64, V = 4, C = 6, NV = 2, N = V + C + NV;
+    std::vector<uint8_t> raw(size_t(N) * 36, 0);
+    flyx_tensor_view m{};
+    m.dtype = FLYX_DT_GGML_NVFP4;
+    m.ndim = 2;
+    m.shape[0] = N;
+    m.shape[1] = K;
+    m.data = raw.data();
+    m.nbytes = uint64_t(raw.size());
+    T.add_view("blk.0.ssm_in.weight", m);
+
+    const float scale_val = 0.015625f;
+    flyx_tensor_view sc{};
+    sc.dtype = FLYX_DT_F32;
+    sc.ndim = 1;
+    sc.shape[0] = 1;
+    sc.data = &scale_val;
+    sc.nbytes = sizeof(float);
+    T.add_view("blk.0.ssm_in.scale", sc);
+
+    T.split_merged("blk.0.", "ssm_in.weight", "ssm_in.z", V, "ssm_in.rest", C + NV);
+    T.split_merged("blk.0.", "ssm_in.rest", "ssm_in.conv", C, "ssm_in.dt", NV);
+    const int wz = T.weight("blk.0.ssm_in.z", {V, K});
+    const int wconv = T.weight("blk.0.ssm_in.conv", {C, K});
+    const int wdt = T.weight("blk.0.ssm_in.dt", {NV, K});
+    for (const int w : {wz, wconv, wdt}) {
+      const flyx_weight& fw = T.weights[size_t(w)];
+      check(fw.scale2 != nullptr && fw.scale2->data == &scale_val && fw.scale2->shape[0] == 1,
+            "chained split_merged propagates scalar NVFP4 .scale to child weight");
+    }
+    check(T.weights[size_t(wz)].t->data == raw.data() &&
+              T.weights[size_t(wconv)].t->data == raw.data() + size_t(V) * 36 &&
+              T.weights[size_t(wdt)].t->data == raw.data() + size_t(V + C) * 36,
+          "chained split_merged preserves exact zero-copy row byte offsets");
+  }
+
+  // Standard .weight-ending split (e.g. ffn_gate_up.weight -> ffn_gate.weight | ffn_up.weight) with F8_E4M3 scale.
+  {
+    Tables T(none);
+    constexpr int64_t K = 32, I = 4;
+    std::vector<uint8_t> raw(size_t(2 * I * K), 0);
+    flyx_tensor_view m{};
+    m.dtype = FLYX_DT_F8E4M3;
+    m.ndim = 2;
+    m.shape[0] = 2 * I;
+    m.shape[1] = K;
+    m.data = raw.data();
+    m.nbytes = uint64_t(raw.size());
+    T.add_view("blk.1.ffn_gate_up.weight", m);
+
+    const float scale_val = 0.25f;
+    flyx_tensor_view sc{};
+    sc.dtype = FLYX_DT_F32;
+    sc.ndim = 1;
+    sc.shape[0] = 1;
+    sc.data = &scale_val;
+    sc.nbytes = sizeof(float);
+    T.add_view("blk.1.ffn_gate_up.scale", sc);
+
+    T.split_merged("blk.1.", "ffn_gate_up.weight", "ffn_gate.weight", I, "ffn_up.weight", I);
+    const int wg = T.weight("blk.1.ffn_gate.weight", {I, K});
+    const int wu = T.weight("blk.1.ffn_up.weight", {I, K});
+    check(T.weights[size_t(wg)].scale2 != nullptr && T.weights[size_t(wg)].scale2->data == &scale_val &&
+              T.weights[size_t(wu)].scale2 != nullptr && T.weights[size_t(wu)].scale2->data == &scale_val,
+          "split_merged propagates scalar F8_E4M3 .scale to .weight-suffixed parts");
+  }
+
+  // Non-scalar scale beside a merged matrix is still refused.
+  {
+    Tables T(none);
+    std::vector<uint8_t> raw(64, 0);
+    flyx_tensor_view m{};
+    m.dtype = FLYX_DT_F8E4M3;
+    m.ndim = 2;
+    m.shape[0] = 4;
+    m.shape[1] = 16;
+    m.data = raw.data();
+    m.nbytes = 64;
+    T.add_view("blk.2.m.weight", m);
+
+    const float scales[2] = {1.f, 2.f};
+    flyx_tensor_view sc{};
+    sc.dtype = FLYX_DT_F32;
+    sc.ndim = 1;
+    sc.shape[0] = 2;
+    sc.data = scales;
+    sc.nbytes = sizeof(scales);
+    T.add_view("blk.2.m.scale", sc);
+
+    std::string what;
+    try {
+      T.split_merged("blk.2.", "m.weight", "a.weight", 2, "b.weight", 2);
+    } catch (const std::exception& e) {
+      what = e.what();
+    }
+    check(what.find("non-scalar scale") != std::string::npos, "non-scalar scale beside merged matrix is refused");
+  }
 }
 
 }  // namespace
@@ -244,5 +391,6 @@ int main() {
   gguf_names();
   gdn_block();
   decoder_programs();
+  split_merged_scales();
   return flyx::test::finish("shared_blocks_test");
 }

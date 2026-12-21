@@ -3163,7 +3163,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // Reset any preliminary skeleton steady budget so decode layout sees live post-phase-2 memory and full cold_layer_caps.
   plan::UnifiedPlan load_decode_plan;
   plan::WorkBatch load_dec_work;
+  const std::unordered_set<uint64_t> pre_solve_decode_off_gpu_keys = decode_off_gpu_keys_;
   auto solve_load_decode = [&] {
+    decode_off_gpu_keys_ = pre_solve_decode_off_gpu_keys;
+    plan_allocator_.set_other_phase_off_gpu_keys(decode_off_gpu_keys_);
     steady_decode_budgets_.reset();
     bump_decode_state_epoch();
     load_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
@@ -3192,6 +3195,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       if (!load_decode_plan.layers.empty()) decode_layout_published_ = true;
       load_decode_plan.update_pinned_reads(session_pinned_keys_);
       for (uint64_t k : load_decode_plan.off_gpu_keys) decode_off_gpu_keys_.insert(k);
+      plan_allocator_.set_other_phase_off_gpu_keys(decode_off_gpu_keys_);
       plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
     }
   };
@@ -3242,17 +3246,21 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     if (err) *err = load_decode_plan.error.empty() ? "unified decode layout unavailable" : load_decode_plan.error;
     return false;
   }
-  if (can_seed_rounds) {
-    if (!seed_unified_round_costs(load_decode_plan, manifest, err)) return false;
-    has_full_width_sample_ = true;
-  }
-  plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
-  {
+  auto sync_post_decode_solve = [&]() -> bool {
+    if (can_seed_rounds) {
+      if (!seed_unified_round_costs(load_decode_plan, manifest, err)) return false;
+      has_full_width_sample_ = true;
+    }
+    plan_allocator_.set_other_phase_off_gpu_keys(decode_off_gpu_keys_);
+    plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
+    cached_decode_pool_fragment_room_ = compute_decode_pool_fragment_room();
     const uint64_t frag = decode_pool_fragment_room();
     plan_allocator_.set_decode_pool_fragment_bytes(frag);
     if (opt_.verbose && frag > 0)
       log::info("flyx: decode pool room past its plan for expert swaps: %.1f MiB", double(frag) / double(1ull << 20));
-  }
+    return true;
+  };
+  if (!sync_post_decode_solve()) return false;
   auto make_base_areq = [&](const plan::UnifiedPlan& up, const plan::WorkBatch& wb, bool include_lent,
                             const plan::BudgetForShapeQueryFn& budget_for_shape = {}) {
     exec::AllocateRequest areq;
@@ -3353,7 +3361,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           if (err) *err = resource_plan_error_;
           return false;
         }
+        if (!sync_post_decode_solve()) return false;
         if (!publish_load_decode()) return false;
+        invalidate_session_bills();
       }
     }
   }

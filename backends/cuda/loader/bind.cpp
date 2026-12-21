@@ -2046,7 +2046,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         g.gd.sigmoid_output = x.out_gate_act != 0;
         g.gd.ssm = x.rule == FLYX_GDN_RULE_SSM;
         g.body_only = x.body_only != 0;
-        g.w_in = shape_lin(d, o, {x.qkv, x.z, x.b, x.a});
+        g.w_in = g.gd.ssm ? shape_lin(d, o, {x.qkv, x.z, x.b}) : shape_lin(d, o, {x.qkv, x.z, x.b, x.a});
         g.w_out = shape_lin(d, o, {x.out});
         g.state = state_of(sm.gdn, x.state, "GDN");
         put_block(m, i, std::move(g));

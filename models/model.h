@@ -149,8 +149,9 @@ class Tables {
   // weightless norm's ones; never a copy of a file's tensor).  Throws where the file or the tables have the name.
   void add_f32(const std::string& name, std::vector<float> values);
   // Splits a llama.cpp merged matrix (`prefix + merged`, rows `[first | second]`) into two zero-copy row-range views
-  // (`prefix + first`, `prefix + second`) when present.  Throws if both merged and separate tensors exist, if a scale
-  // tensor sits beside the merged matrix, or if its row count does not equal first_rows + second_rows.
+  // (`prefix + first`, `prefix + second`) when present, propagating any scalar per-tensor `.scale` view to both parts.
+  // Throws if both merged and separate tensors exist, if a non-scalar scale tensor sits beside the merged matrix, or if
+  // its row count does not equal first_rows + second_rows.
   void split_merged(const std::string& prefix, const char* merged, const char* first, int64_t first_rows,
                     const char* second, int64_t second_rows);
   // A weight of this shape (NVFP4: the logical [N, K], with its scales).

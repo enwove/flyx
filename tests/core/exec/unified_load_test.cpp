@@ -654,7 +654,32 @@ int main(int argc, char** argv) {
                 " decode publishes " + err);
       if (!c.loads)
         check(err.find("too little GPU memory") != std::string::npos, "the refusal names the sessions' room: " + err);
-      if (ok) check(e->budget().session_bytes >= c.scratch, "the budget holds the sessions with their scratch");
+      if (ok) {
+        check(e->budget().session_bytes >= c.scratch, "the budget holds the sessions with their scratch");
+        check(e->plan_allocator().decode_pool_fragment_bytes() == e->decode_pool_fragment_room(),
+              std::string(c.what) + ": PlanAllocator fragment room stays synced after publish");
+        check(!e->round_ms().empty() && e->round_ms()[0] > 0.0,
+              std::string(c.what) + ": round cost priors populated after publish");
+        // Verify PlanAllocator::other_phase_off_gpu_keys() carries no stale entries from pass 1: every resident
+        // object in the final published decode layout must not be marked off-GPU for decode.
+        const auto& off = e->plan_allocator().other_phase_off_gpu_keys();
+        const auto& res = e->plan_allocator().last_decode_resident_keys();
+        bool overlap = false;
+        for (uint64_t k : res)
+          if (off.count(k) != 0) overlap = true;
+        check(!overlap, std::string(c.what) + ": final resident keys are disjoint from other_phase_off_gpu_keys");
+      }
+    }
+    // Also verify PlanAllocator::set_other_phase_off_gpu_keys clears stale pass-1 entries on replacement.
+    {
+      exec::PlanAllocator pa;
+      pa.seed_session_keys({101}, {201, 202});
+      const uint64_t v1 = pa.inputs_version();
+      pa.set_other_phase_off_gpu_keys({202, 203});
+      check(pa.other_phase_off_gpu_keys().size() == 2 && pa.other_phase_off_gpu_keys().count(201) == 0 &&
+                pa.other_phase_off_gpu_keys().count(202) == 1 && pa.other_phase_off_gpu_keys().count(203) == 1 &&
+                pa.inputs_version() > v1,
+            "PlanAllocator::set_other_phase_off_gpu_keys drops stale pass-1 keys and bumps inputs_version");
     }
     probe.memory = orig_memory;
     probe.seq_size = orig_seq_size;
