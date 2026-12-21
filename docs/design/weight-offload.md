@@ -554,7 +554,7 @@ to 28.6 GB/s.
 
 A latent block's copies beside its mixer take 16 blocks (`kExpertCacheBesideBlocks`), on decodes that ran faster with
 them than with 32: Mistral 5 Nano (`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` at `f3fb9c7e`, its MXFP4 file alone,
-the rounds drafted from the prompt) after [benchmarks.md](../benchmarks.md)'s 256K request
+the rounds drafted from the prompt) after [benchmarks.md](../benchmarks.md#how-these-were-measured)'s 256K request
 (259,948 prompt tokens) on an RTX 5080 16 GB (driver 620.70.06), each run from the same saved expert profile, with
 `flyx bench MODEL --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision -v --auto default`:
 36.6 and 36.7 tok/s with 32 blocks, 37.5 and 37.5 with 16, the same reply. Fewer than 16 were not run there.
