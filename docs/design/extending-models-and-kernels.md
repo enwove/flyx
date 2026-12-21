@@ -26,6 +26,7 @@ Use `models::common::ModelTreeBuilder` ([models/common/model_tree_builder.h](../
    - Attach an `attention` (or `gdn`) child leaf:
      - Put its dense projection bytes in `attn.weights` (`ObjectKind::dense_weights`, `part = 0`).
      - Register KV cache states with `ModelTreeBuilder::add_kv_states(attn, kv_spec, /*attach_rebuildable_draft_2bit=*/true)`. Rebuildable 2-bit indexers (`kv_draft`) automatically stay 0-byte empty during prefill and Exact decode and materialize lazily when the planner switches to indexed decode.
+     - An attention that reads the K/V of an earlier layer and holds none (Gemma 4's E2B / E4B) registers no K/V state: name that layer's cache as its input with `ModelTreeBuilder::add_kv_source(attn, source_kv, source_layer)`, and its step uses the planes of the layer that holds them.
      - Register any recurrent state (ShortConv, GDN) with `ModelTreeBuilder::add_recurrent_state(...)`.
      - Provide `attn.scratch_fn` using the shared formulas in [core/interfaces/op_sizing.h](../../core/interfaces/op_sizing.h).
    - Attach an `mlp` or `moe` child node:

@@ -170,7 +170,10 @@ bool batch_recovery(Engine& engine, bool cuda_backend, std::string* err) {
 
 // A batch member whose round fails after another member's ran (cpu_ref computes each in turn: the second one's row
 // read fails): the batch is not refused, since the scheduler launches a refused batch's rounds again one by one and
-// the round that ran would run twice; the failure is the member's own, read from it.
+// the round that ran would run twice; the failure is the member's own, read from it where its round would be.  A
+// first batch, with nothing else of the member's to read.  A second with a round of its own before the batch unread
+// (two rounds launched and unread, the failed one among them: FLYX_MAX_IN_FLIGHT): it reads that round, launches its
+// next one with the failure unread, and reads the failure ahead of it.  Each round read is the reference's.
 bool late_member_failure(Engine& engine, std::string* err) {
   Session a(&engine), b(&engine), reference(&engine);
   for (Session* s : {&a, &b, &reference})
@@ -178,32 +181,56 @@ bool late_member_failure(Engine& engine, std::string* err) {
   const int32_t prompt[] = {42, 43, 44};
   flyx_gen_params gen{};
   auto* plan = engine.round_plan(0);
-  flyx_round_result want{};
+  flyx_round_result want{}, next{};  // the reference's first two rounds
   for (Session* s : {&a, &b, &reference})
     if (backend->prefill(engine.prefill_plan(), s->seq(), prompt, 3, &gen) || backend->read(s->seq(), &want))
       return *err = backend->last_error(), false;
-  reads = 0;  // the reads one round makes: the reference's, as a's will be
-  if (backend->launch(plan, reference.seq(), &gen) || backend->read(reference.seq(), &want))
-    return *err = backend->last_error(), false;
+  // A round of the reference's, and the reads it makes: a's will make as many.
+  auto reference_round = [&](flyx_round_result* round) {
+    reads = 0;
+    return backend->launch(plan, reference.seq(), &gen) == 0 && backend->read(reference.seq(), round) == 0;
+  };
+  if (!reference_round(&want)) return *err = backend->last_error(), false;
   const int per_round = reads.load();
   check(per_round > 0, "a round reads its rows from the table's file");
-  read_failed = false;
-  fail_after = per_round;  // a's reads go through, b's first one fails
   flyx_plan* plans[] = {plan, plan};
   flyx_seq* seqs[] = {a.seq(), b.seq()};
   const flyx_gen_params* gens[] = {&gen, &gen};
-  const int rc = backend->launch_batch(plans, seqs, gens, 2);
-  fail_after = -1;
+  // The batch of a and b after `through` reads: a's go through, b's first one fails.
+  auto batch_failing_b = [&](int through) {
+    read_failed = false;
+    fail_after = through;
+    const int rc = backend->launch_batch(plans, seqs, gens, 2);
+    fail_after = -1;
+    return rc;
+  };
+  flyx_round_result got{};
+  auto reads_round = [&](Session& s, const flyx_round_result& round) {
+    return backend->read(s.seq(), &got) == 0 && got.position == round.position && got.n_tokens == round.n_tokens &&
+           got.tokens[0] == round.tokens[0];
+  };
+  auto reads_error = [&](Session& s, const char* text) {
+    return backend->read(s.seq(), &got) != 0 && std::string(backend->last_error()).find(text) != std::string::npos;
+  };
+  int rc = batch_failing_b(per_round);
   check(read_failed, "the second member's row read failed");
   check(rc == 0, "a member failing after another ran does not refuse the batch (its rounds would run again)");
-  flyx_round_result got{};
-  check(backend->read(a.seq(), &got) == 0 && got.position == want.position && got.n_tokens == want.n_tokens &&
-            got.tokens[0] == want.tokens[0],
-        "the member that ran reads its round");
+  check(reads_round(a, want), "the member that ran reads its round");
   check(backend->read(a.seq(), &got) != 0, "and that round only");
-  const bool b_failed = backend->read(b.seq(), &got) != 0;
-  check(b_failed && std::string(backend->last_error()).find("PLE") != std::string::npos,
-        "the member that failed reads its own failure");
+  check(reads_error(b, "PLE"), "the member that failed reads its own failure");
+  check(reads_error(b, "no round in flight"), "and its failure once");
+
+  if (!reference_round(&next)) return *err = backend->last_error(), false;
+  const int per_next = reads.load();
+  if (backend->launch(plan, b.seq(), &gen)) return *err = backend->last_error(), false;  // (unread at the batch)
+  rc = batch_failing_b(per_next);
+  check(read_failed && rc == 0, "a member with a round of its own unread fails the same way");
+  check(reads_round(a, next), "the member that ran reads that batch's round");
+  check(reads_round(b, want), "the member that failed reads the round it launched before the batch first");
+  if (backend->launch(plan, b.seq(), &gen)) return *err = backend->last_error(), false;  // (the failure unread)
+  check(reads_error(b, "PLE"), "then its own failure, before the round it launched after the batch");
+  check(reads_round(b, next), "then that round, the one it gets alone");
+  check(reads_error(b, "no round in flight"), "and that failure once");
   return true;
 }
 

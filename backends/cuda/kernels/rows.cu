@@ -83,7 +83,7 @@ __device__ __forceinline__ float rms_inv_spread_128(const float* xr, int n, floa
   return rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh) / n + eps);
 }
 
-// Prefill / wide-batch RMSNorm (rows > 16 or bf16 rows):
+// RMSNorm, one block a row (rows > 16, bf16 rows, or float32 rows normed in place):
 // - VEC == 4 (128 threads, float4 / uint2 bf16 loads, specialized NormStage output): 4x fewer memory transactions,
 //   4-warp barrier, bit-identical block512_sum order via block512_sum_from128, zero register spills (<= 152 regs).
 // - VEC == 1 (512 threads, scalar fallback for unaligned pointers or n % 4 != 0).
@@ -288,7 +288,8 @@ __global__ void __launch_bounds__(512 / VEC, VEC == 4 ? 2 : 1) k_rmsnorm_q8_inpu
 
 // The same spread for a round's few rows in any other form (float32, or bf16 parts for the skinny GEMMs): grid (rows,
 // ceil(n / 512)), every block the row's 1 / rms as k_rmsnorm does, then a value a thread (or 4 with VEC == 4): the
-// bits of k_rmsnorm, which ran a round's one row on one SM.
+// bits of k_rmsnorm, which runs a row on one SM.  Every block reads its whole row, so no output overlaps x: rows
+// normed in place take k_rmsnorm (rmsnorm).
 // (One function for the kernel of consecutive rows and the kernel of rows picked from x: output row blockIdx.x
 // from xr.)
 __device__ __forceinline__ void rmsnorm_spread_row(const float* xr, const float* w, float offset, float eps, Out o,
@@ -1042,9 +1043,10 @@ void launch_rmsnorm_q8(const float* x, int ldx, const float* w, float offset, fl
 
 void rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows, int n,
              cudaStream_t st) {
-  // Every path preserves the 512-lane block512_sum order: rmsnorm and rmsnorm_split give the same bits.
+  // Every path preserves the 512-lane block512_sum order: rmsnorm and rmsnorm_split give the same bits.  In place a
+  // row's blocks of the spread would read what another of them wrote: one block a row reads it whole first.
   Out o{y, nullptr, nullptr};
-  if (rows <= 16) launch_rmsnorm_spread(x, ldx, w, offset, eps, o, ldy, rows, n, st);
+  if (rows <= 16 && x != y) launch_rmsnorm_spread(x, ldx, w, offset, eps, o, ldy, rows, n, st);
   else launch_rmsnorm_block(x, ldx, w, offset, eps, o, ldy, rows, n, st);
 }
 

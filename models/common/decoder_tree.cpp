@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <map>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -147,9 +148,18 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       const flyx_tensor_view* gate = tensor(d, f.gate);
       const flyx_tensor_view* down = tensor(d, f.down);
       if (!(gate && is_q8_block_dtype(gate->dtype)) && !(down && is_q8_block_dtype(down->dtype))) ws.need_glu = true;
+      if (f.has_per_layer) {  // its stage's gate and projection (Gemma 4's E2B and E4B)
+        const flyx_tensor_view* pl_gate = tensor(d, f.per_layer_gate);
+        if (pl_gate && pl_gate->ndim == 2) ws.k_max = std::max(ws.k_max, int(pl_gate->shape[0]));
+      }
       add_decode_once(ws, d, {f.gate, f.up}, f.hidden);
       add_decode_once(ws, d, {f.down}, f.inter);
       add_lora_part(ws, 2, max_lora_rank(f.lora), f.hidden, f.inter);
+    } else if (blk.kind == FLYX_BLOCK_PER_LAYER_INPUT) {
+      // Every layer's input of a row at once: the embedded rows' projection into them, in the projection slot.
+      const auto& q = blk.per_layer_input;
+      ws.proj = std::max(ws.proj, q.layers * q.dim);
+      ws.k_max = std::max(ws.k_max, q.layers * q.dim);
     } else if (blk.kind == FLYX_BLOCK_MOE) {
       // Routed experts (gpt-oss's): the router's logits, the routed pairs' scratch (generic_moe_stage_bytes) and a
       // shared expert's dense linears where there is one.
@@ -189,12 +199,13 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
   return ws;
 }
 
-// MLP block `block`'s node bytes: its linears, its norm and, where it has them, the norm after it and the layer's
-// scalar.
+// MLP block `block`'s node bytes: its linears, its norm and, where it has them, the norm after it, the layer's
+// scalar and its per-layer input stage (the gate, the projection and the norm after it).
 uint64_t mlp_bytes(const flyx_model_desc& d, const flyx_mlp_block& f, int block) {
   return node_bytes(d,
                     {f.norm.w, f.gate, f.up, f.down, f.has_post_norm ? f.post_norm.w : -1,
-                     f.has_out_scale ? f.out_scale : -1},
+                     f.has_out_scale ? f.out_scale : -1, f.has_per_layer ? f.per_layer_gate : -1,
+                     f.has_per_layer ? f.per_layer_proj : -1, f.has_per_layer ? f.per_layer_norm.w : -1},
                     block);
 }
 
@@ -269,6 +280,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
 
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
   body.dims.hidden = d.hidden;
+  std::map<int, int> kv_layer;  // a K/V state -> the layer whose attention holds it
   for (size_t i = 0; i < spec.mixers.size(); ++i) {
     const int p = int(i);
     const std::string lp = "L" + std::to_string(p);
@@ -294,10 +306,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       layer.children.push_back(std::move(gn));
     } else if (mb.kind == FLYX_BLOCK_ATTN) {
       const auto& a = mb.attn;
-      // A layer reading another's K/V (Gemma 4's E2B and E4B) holds no cache of its own, which this tree states per
-      // attention: such models are not described here.
-      if (a.kv_shared)
-        throw std::invalid_argument("decoder tree: layer " + lp + "'s attention reads another layer's K/V");
       ModuleNode an = tb.make_node(lp + ".attn", ModuleKind::attention, p);
       an.dims.hidden = a.hidden;
       an.dims.n_heads = a.n_heads;
@@ -314,8 +322,18 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       kv.head_dim = a.head_dim;
       kv.window = a.window;
       kv.allow_scaled = a.window == 0;  // a window's attention takes the per-head kernel, which reads binary16
-      // A global layer's paged low-bit copy, where the model's sessions read it (DecoderTreeSpec::paged_copy).
-      ModelTreeBuilder::add_kv_states(an, kv, /*attach_rebuildable_draft_2bit=*/spec.paged_copy && a.window == 0);
+      if (a.kv_shared) {
+        // A layer reading another's K/V (Gemma 4's E2B and E4B: q and o alone) holds no cache: its steps read the
+        // planes of the layer that writes that state.
+        const auto src = kv_layer.find(a.kv);
+        if (src == kv_layer.end())
+          throw std::invalid_argument("decoder tree: layer " + lp + "'s attention reads a K/V no layer before it holds");
+        ModelTreeBuilder::add_kv_source(an, kv, src->second);
+      } else {
+        // A global layer's paged low-bit copy, where the model's sessions read it (DecoderTreeSpec::paged_copy).
+        ModelTreeBuilder::add_kv_states(an, kv, /*attach_rebuildable_draft_2bit=*/spec.paged_copy && a.window == 0);
+        kv_layer[a.kv] = p;
+      }
       an.scratch_fn = layer_ws;
       layer.children.push_back(std::move(an));
     } else {
@@ -329,9 +347,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
     const flyx_block& fb = d.blocks[spec.ffns[i]];
     if (fb.kind == FLYX_BLOCK_MLP) {
       const auto& f = fb.mlp;
-      // A per-layer input stage (Gemma 4's E2B and E4B) reads a pass-wide table this tree does not state.
-      if (f.has_per_layer)
-        throw std::invalid_argument("decoder tree: layer " + lp + "'s MLP reads per-layer inputs");
       ModuleNode mn = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
       mn.dims.hidden = f.hidden;
       mn.dims.inter = f.inter;

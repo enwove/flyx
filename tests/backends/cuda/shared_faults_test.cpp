@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A round of several sequences that fails (flyx_backend_api::launch_batch, backends/cuda/runtime/runner.cpp), by the
 // backend's own fault point (batch_fault_for_test): a driver call refused at the launch of the round's rows, behind
-// its sequences' accept and commit, or at its events.  What the ABI says of it:
+// its sequences' accept and commit, at its events, or ahead of a sequence's submission where a batch's rounds go out
+// one after the other.  What the ABI says of it:
 //   - launch_batch fails only before anything of the round is out.  Its caller then launches the batch's rounds one
 //     by one, and each sequence gets what it gets alone: nothing of the refused round ran.
 //   - A round is out once its launches begin (a first kernel's refusal too: a graph of the whole round that is
@@ -13,6 +14,10 @@
 //     recovered, by a rewind to zero and its prompt again or by a checkpoint restored.  Its rounds after that, with
 //     the other sequences again, are those of a sequence that never failed, and the row it reads after its prompt
 //     again is its twin's.
+//   - Where a batch's rounds go out one after the other (a model whose PLE table is read from its file), a sequence
+//     refused at its submission once another's round is out fails alone, nothing of its round out: its read reports
+//     the failure where that round's entry would be, after its rounds before and before any it launched since
+//     (refused_member).
 // The sequences' twins run every round alone and never fail: a sequence is held to its twin's ring entries, each
 // draft's probability and margin among them (a sequence that drafts in a shared round drafts by its own plan's node).
 // On a stack of relative-position attention (regions/batch_rel.cpp: the rows' pass a graph of its own between the
@@ -260,6 +265,67 @@ void failed_round(Engine* e, const Case& c) {
             t.text() + ")");
 }
 
+// A batch of two plain sequences whose rounds go out one after the other, the second one refused at its submission
+// (cuda::kBatchFaultSerial) with a round of its own before the batch still unread.  launch_batch does not fail (the
+// first sequence's round is out, and would run again), and the first sequence reads its round.  The refused one has
+// two rounds launched and unread, the failed one among them (FLYX_MAX_IN_FLIGHT): it reads the round before the
+// batch, launches its next round with the failure unread, and reads the failure, once, ahead of that round.  Each
+// round it reads is its twin's round alone.
+void refused_member(Engine* e, const std::string& what) {
+  const auto* api = e->api();
+  const flyx_gen_params g = greedy_params();
+  auto must = [&](bool ok, const char* at) {
+    if (!ok) throw std::runtime_error(what + ": " + at + ": " + api->last_error());
+  };
+  auto said = [&](const char* text) { return std::string(api->last_error()).find(text) != std::string::npos; };
+  flyx_plan* plain = round_plan_of(*e, 0);
+  const std::vector<int32_t> prompt = seeded_prompt(16, 30, 11, 150);
+  int end = 0;
+  int32_t first = 0;
+  const auto lead = prompted_session(e, seeded_prompt(20, 10, 7, 150), g, what, &end, &first);
+  const auto twin = prompted_session(e, prompt, g, what, &end, &first);
+  const auto refused = prompted_session(e, prompt, g, what, &end, &first);
+  flyx_round_result alone[2]{};
+  for (flyx_round_result& r : alone) {
+    const DecodeHome home(e, *twin, what);
+    must(api->launch(plain, twin->seq(), &g) == 0 && api->read(twin->seq(), &r) == 0, "a round alone");
+  }
+  flyx_plan* plans[] = {plain, plain};
+  flyx_seq* seqs[] = {lead->seq(), refused->seq()};
+  const flyx_gen_params* gens[] = {&g, &g};
+  Session* sessions[] = {lead.get(), refused.get()};
+  const cuda::BatchRounds& B = *seqs[0]->m->batch;
+  const long together = B.launched;
+  // The round before the batch and the batch under one publication of the two sequences' decode homes, as
+  // failed_round's.
+  const int rc = [&] {
+    const DecodeHome home(e, sessions, 2, what);
+    must(api->launch(plain, seqs[1], &g) == 0, "the round before the batch");
+    cuda::batch_fault_for_test(cuda::kBatchFaultSerial);
+    const int batch = api->launch_batch(plans, seqs, gens, 2);
+    cuda::batch_fault_for_test(cuda::kBatchFaultNone);  // (taken once: none is left for a later round)
+    return batch;
+  }();
+  check(rc == 0 && B.launched == together,
+        what + ": a sequence refused once another's round is out is not launch_batch's failure (it returned " +
+            std::to_string(rc) + "), the batch's rounds one after the other");
+  check(seqs[1]->failed_launch.find("batch_fault_for_test") != std::string::npos && seqs[1]->pending.size() == 1,
+        what + ": the refused sequence keeps the failure, the round before the batch its one entry to read");
+  flyx_round_result r{};
+  check(api->read(seqs[0], &r) == 0 && api->read(seqs[0], &r) != 0 && said("no round in flight"),
+        what + ": the sequence before it reads its round, once");
+  check(api->read(seqs[1], &r) == 0 && same_round(alone[0], r),
+        what + ": the refused sequence reads the round it launched before the batch first");
+  {
+    const DecodeHome home(e, *sessions[1], what);
+    must(api->launch(plain, seqs[1], &g) == 0, "the round after the batch");  // (the failure still to read)
+  }
+  check(api->read(seqs[1], &r) != 0 && said("batch_fault_for_test"),
+        what + ": then its failure, before the round it launched after the batch");
+  check(api->read(seqs[1], &r) == 0 && same_round(alone[1], r), what + ": then that round, the one it gets alone");
+  check(api->read(seqs[1], &r) != 0 && said("no round in flight"), what + ": and its failure once");
+}
+
 // The engine of a model file on the CUDA backend linked into this program (the fault point is that backend's).
 std::unique_ptr<Engine> load(const std::string& path, EngineOptions opt, const std::string& what) {
   opt.backend = "cuda";
@@ -343,7 +409,9 @@ void rel_stack(const std::string& model, const std::string& dspark) {
 // A stack of hyper-connections (the tiny Qwen4-35B-A3B's shape, its PLE table on the GPU): whole rounds, launched
 // kernel by kernel or as one graph, which launches nothing where it is refused.  Both engines read every position of
 // the K/V (kv_method exact): the planner may otherwise keep the sparse layers' K/V in page-locked host memory, read in
-// place, and the rounds of a model whose K/V is read from the host run one sequence after the other.
+// place, and the rounds of a model whose K/V is read from the host run one sequence after the other.  A third engine,
+// the same but for the PLE table, read from its file: no stack takes such a model (hc_model), and a batch's rounds
+// go out one after the other.
 void hc_stack(const std::string& model) {
   const std::vector<int32_t> p1 = seeded_prompt(20, 10, 7, 150), p2 = seeded_prompt(16, 30, 11, 150),
                              p3 = seeded_prompt(9, 50, 13, 150), p4 = seeded_prompt(14, 70, 17, 150);
@@ -380,6 +448,16 @@ void hc_stack(const std::string& model) {
                    {{p1, 0}, {p2, 1}, {p3, 3}, {p4, 1}},
                    2,
                    cuda::kBatchFaultDone}});
+  }
+  {
+    EngineOptions opt;
+    opt.max_ctx = 256;
+    opt.ple_placement = FLYX_PLE_DISK;
+    opt.drafter = "none";
+    opt.kv_method = "exact";
+    auto e = load(model, opt, "hyper-connections, the PLE table on disk");
+    refused_member(e.get(), "hyper-connections, the PLE table on disk: two plain sequences, the second refused at "
+                            "its submission");
   }
 }
 

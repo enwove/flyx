@@ -2820,21 +2820,35 @@ int64_t live_manifest_ring(const flyx_bmodel* m, const flyx_seq* s, size_t i, in
   return slots > 0 ? slots : -1;
 }
 
-// The execution visit of each target K/V cache across the mixer blocks (RelAttn, Attn, GDN): ModelTreeBuilder's
-// {OwnerKind::visit, v}, even on hybrid GDN+Attention architectures (Qwen3.5/3.8); -1 for a drafter's cache or one no
-// block reads.
-std::vector<int> target_kv_visits(const flyx_bmodel* m) {
-  std::vector<int> visit(m->states.kv.size(), -1);
+// The execution visit of each target K/V cache across the target's mixer blocks (RelAttn, Attn, GDN; a drafter's
+// are no visit): ModelTreeBuilder's {OwnerKind::visit, v}, even on hybrid GDN+Attention architectures (Qwen3.5/3.8);
+// -1 for a drafter's cache or one no block writes.  A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B)
+// is a visit that holds none: `readers` names it under the cache it reads.
+struct TargetKvVisits {
+  std::vector<int> owner;                 // per cache: the visit that writes it
+  std::vector<std::vector<int>> readers;  // per cache: the visits that read it and hold none
+  int of(size_t kv, int otherwise) const { return owner[kv] >= 0 ? owner[kv] : otherwise; }
+};
+TargetKvVisits target_kv_visits(const flyx_bmodel* m) {
+  TargetKvVisits out{std::vector<int>(m->states.kv.size(), -1), std::vector<std::vector<int>>(m->states.kv.size())};
+  const std::vector<char> drafter = drafter_owned_blocks(m);
   int visit_ord = 0;
-  auto take = [&](int kv) {
-    if (kv >= 0 && size_t(kv) < visit.size() && !m->states.kv[size_t(kv)].draft) visit[size_t(kv)] = visit_ord++;
+  auto target_cache = [&](int kv) {
+    return kv >= 0 && size_t(kv) < out.owner.size() && !m->states.kv[size_t(kv)].draft;
   };
-  for (const Block& blk : m->blocks) {
-    if (const auto* r = std::get_if<RelAttnBlock>(&blk)) take(r->kv);
-    else if (const auto* a = std::get_if<AttnBlock>(&blk)) take(a->kv);
-    else if (std::holds_alternative<GdnBlock>(blk)) ++visit_ord;
+  for (size_t i = 0; i < m->blocks.size(); ++i) {
+    const Block& blk = m->blocks[i];
+    if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
+      if (target_cache(r->kv)) out.owner[size_t(r->kv)] = visit_ord++;
+    } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
+      if (drafter[i] || !target_cache(a->kv)) continue;
+      if (a->kv_shared) out.readers[size_t(a->kv)].push_back(visit_ord++);
+      else out.owner[size_t(a->kv)] = visit_ord++;
+    } else if (std::holds_alternative<GdnBlock>(blk)) {
+      ++visit_ord;
+    }
   }
-  return visit;
+  return out;
 }
 }  // namespace
 
@@ -2846,14 +2860,14 @@ std::vector<int> target_kv_visits(const flyx_bmodel* m) {
 size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
   size_t n = 0;
   auto add = [&](size_t bytes, size_t copies = 1) { n = size_add(n, size_mul(copies, checkpoint_align(bytes))); };
-  const std::vector<int> ckpt_kv_visit = target_kv_visits(m);
+  const TargetKvVisits ckpt_kv_visit = target_kv_visits(m);
   int target_ord = 0;
   auto kv_part = [&](size_t i) {
     // A LIVE-bound window cache's ring is the manifest's slot count (alloc_state takes it, linear at or past the
     // cap), so its checkpoint slot is sized by the same count; any other ring is swa_ring_of's (live_manifest_ring).
     SwaRing ring = swa_ring_of(m, s, i);
     {
-      const int v_idx = ckpt_kv_visit[i] >= 0 ? ckpt_kv_visit[i] : target_ord;
+      const int v_idx = ckpt_kv_visit.of(i, target_ord);
       if (const int64_t slots = live_manifest_ring(m, s, i, v_idx); slots > 0)
         ring.slots = slots < s->cap ? int(slots) : 0;
     }
@@ -2872,7 +2886,7 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
       // sequence's scalar (the least of the tiered caches' parts), which can leave a hosted QSA cache's window out
       // (ensure_checkpoint_slot then refuses the checkpoint) or count one kept on the device.
       const int dp = paged::cache_device_positions(s->device_positions_per_cache, ord_i, s->device_positions, s->cap);
-      const int v_idx = ckpt_kv_visit[i] >= 0 ? ckpt_kv_visit[i] : ord_i;
+      const int v_idx = ckpt_kv_visit.of(i, ord_i);
       if (!qsa_uses_paged(m, s, int(i), v_idx) && qsa_hosted(m, s, qs, dp) && qsa_store_packed(mode)) {
         const size_t rows = size_t(qs.keep * qs.group);
         add(size_mul(rows, kv_row_bytes(k)), 2);
@@ -2915,7 +2929,7 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
 // The state the table declares, for positions [0, s->cap).
 void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   std::vector<int> target_ord_of(m->states.kv.size(), -1);
-  const std::vector<int> kv_visit = target_kv_visits(m);
+  const TargetKvVisits kv_visit = target_kv_visits(m);
   std::vector<int> cache_dev_pos(m->states.kv.size(), s->device_positions);
   {
     int ord = 0;
@@ -3110,7 +3124,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         const QsaShape qs = k.sparse ? qsa_shape(m, kv_idx) : QsaShape{};
         ++kv;
         const int paged_v_i =
-            kv_visit[size_t(kv_idx)] >= 0 ? kv_visit[size_t(kv_idx)] : target_ord_of[size_t(kv_idx)];
+            kv_visit.of(size_t(kv_idx), target_ord_of[size_t(kv_idx)]);
         if (!qsa_uses_paged(m, s, kv_idx, paged_v_i) && qsa_hosted(m, s, qs, cache_dev_pos[size_t(kv_idx)])) {
           // The home below allocates exactly these parts (qsa_home_bytes): its own ledger, never a pageable tier.
           const int store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
@@ -3321,7 +3335,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       // ring. Slots at or past this sequence's cap stay linear (a slot a position).  An OWNER session's ring is
       // swa_ring_slots' (its manifests' own); a sequence that binds no slots keeps its own (live_manifest_ring).
       const int cur_kv = int(s->kv.size());
-      const int v_idx = kv_visit[size_t(cur_kv)] >= 0 ? kv_visit[size_t(cur_kv)] : target_ord_of[size_t(cur_kv)];
+      const int v_idx = kv_visit.of(size_t(cur_kv), target_ord_of[size_t(cur_kv)]);
       const int64_t slots = live_manifest_ring(m, s, size_t(cur_kv), v_idx);
       if (slots > 0) {
         if (slots < s->cap) {
@@ -3359,7 +3373,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     const int kv_idx = int(s->kv.size());
     const int cache_dp = cache_dev_pos[size_t(kv_idx)];
     const QsaShape qs = k.sparse ? qsa_shape(m, kv_idx) : QsaShape{};
-    const int paged_v = kv_visit[size_t(kv_idx)] >= 0 ? kv_visit[size_t(kv_idx)] : target_ord_of[size_t(kv_idx)];
+    const int paged_v = kv_visit.of(size_t(kv_idx), target_ord_of[size_t(kv_idx)]);
     const bool qsa = !qsa_uses_paged(m, s, kv_idx, paged_v) && qsa_hosted(m, s, qs, cache_dp);
     if (qsa) {
       QsaCache& c = b.qsa;
@@ -3423,6 +3437,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.k = planes.k;
       b.v = planes.v;
       b.paged_visit = paged_v;
+      b.paged_read_visits = kv_visit.readers[size_t(kv_idx)];
       b.paged_k_id = planes.k_id;
       b.paged_v_id = planes.v_id;
       b.paged_k_scale_off = planes.k_scale_off;
