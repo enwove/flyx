@@ -1587,6 +1587,30 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
           "small pinned deficit with mixed single-copy GPU and cold pinned weights fits budgets");
     check(ml_crowd_res.walk_result.pageable_bytes <= 128 * MiB,
           "small pinned deficit does not let cold pinned weights crowd out high-value single-copy GPU residents");
+
+    // Deep pull_ahead probe under a tight walk cap (max_walks=3, matching UnifiedPlanner's depth probe cap when
+    // the base depth-1 solve took 3 walks): dynamic per-step stream-ring tracking avoids phantom startup-ring
+    // credit from a single frozen peak step, so allocate_residency fits inside device_bytes without exhausting
+    // the 3-walk budget.
+    auto ml_deep = ml;
+    ml_deep.budgets.device_bytes = 420 * MiB;
+    ml_deep.budgets.pinned_bytes = 512 * MiB;  // 0-resident seed exceeds pinned_bytes (~640 MiB)
+    ml_deep.budgets.ram_bytes = 1024 * MiB;
+    ml_deep.candidate_pull_ahead = {5};
+    ml_deep.candidate_stage_ahead = {0};
+    ml_deep.max_walks = 3;
+    ml_deep.fixed_host_pageable.assign(kTotalObjs, 0);
+    ml_deep.decode_resident_in_other_phase.assign(kTotalObjs, 1);
+    ml_deep.moves_off_device_in_other_phase.assign(kTotalObjs, 0);
+    ml_deep.move_in_source.assign(kTotalObjs, plan::kMoveInDeviceCopy);
+    ml_deep.price_move_in = true;
+    const auto ml_deep_res = plan::solve_prefill_residency(ml_deep);
+    check(ml_deep_res.ok && !ml_deep_res.budget_exhausted &&
+              ml_deep_res.held_vram_bytes <= ml_deep.budgets.device_bytes &&
+              ml_deep_res.walk_result.host_peak_bytes <= ml_deep.budgets.pinned_bytes,
+          "deep pull_ahead=5 probe converges within max_walks=3 without phantom startup-ring overshoot");
+    check(ml_deep_res.resident_weight_bytes >= 180 * MiB,
+          "deep pull_ahead=5 probe retains substantial GPU residency inside the 3-walk cap");
   }
 }
 
