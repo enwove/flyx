@@ -14,16 +14,36 @@
 namespace flyx {
 
 // What an engine's sessions' trees gave a round, by round (the counts kept kKeep a round): what a tree's branches added
-// past its trunk, the means every reply's estimate of them starts from (a session's first reply too); and the lookup
-// rounds' acceptance.  Any thread.
+// past its trunk, and by the trunk's accepted drafts k how far its trunk reached and what its branches added there,
+// the means every reply's estimate of the tree starts from (a session's first reply too); how many of its drafter's
+// rounds the sessions launched since the tree last drafted (its probe's clock: a reply of a few dozen rounds is too
+// short for one of its own); and the lookup rounds' acceptance.  Any thread.
 class SharedTokens {
  public:
   static constexpr double kKeep = 0.998;
+  // The trunk depths a tree's account keeps (a trunk of more drafts is counted at its last).
+  static constexpr int kDepths = FLYX_MAX_WIDE_ROWS;
   void resize(size_t rounds) {
     std::lock_guard<std::mutex> lock(mu_);
     sum_.assign(rounds, 0.0);
     n_.assign(rounds, 0.0);
+    reach_sum_.assign(rounds, {});
+    reach_n_.assign(rounds, {});
+    at_sum_.assign(rounds, {});
+    at_n_.assign(rounds, {});
+    idle_.assign(rounds, 0);
     look_ = miss_ = -1;
+  }
+  // A session launched a round of tree round `round`'s drafter: the tree itself (`drafted`), or another of its rounds.
+  void tree_launched(size_t round, bool drafted) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (round < idle_.size()) idle_[round] = drafted ? 0 : std::min(idle_[round] + 1, INT_MAX / 2);
+  }
+  // The rounds of its drafter the sessions launched since tree round `round` last drafted (since resize(): since the
+  // load, where it never did).
+  int tree_idle(size_t round) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return round < idle_.size() ? idle_[round] : 0;
   }
   void add(size_t round, double tokens) {
     std::lock_guard<std::mutex> lock(mu_);
@@ -31,11 +51,37 @@ class SharedTokens {
     sum_[round] = kKeep * sum_[round] + tokens;
     n_[round] = kKeep * n_[round] + 1;
   }
+  // A tree round's trunk of `trunk` drafts accepted `trunk_accepted` of them and its branches added `more` tokens past
+  // them: for each j up to trunk_accepted, whether the trunk reached past its j-th draft; at trunk_accepted, `more`.
+  void add_tree(size_t round, int trunk_accepted, int trunk, double more) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (round >= at_n_.size()) return;
+    const int k = std::clamp(trunk_accepted, 0, kDepths - 1);
+    at_sum_[round][size_t(k)] = kKeep * at_sum_[round][size_t(k)] + more;
+    at_n_[round][size_t(k)] = kKeep * at_n_[round][size_t(k)] + 1;
+    for (int j = 0; j <= k; ++j) {
+      reach_sum_[round][size_t(j)] = kKeep * reach_sum_[round][size_t(j)] + (j < trunk ? 1.0 : 0.0);
+      reach_n_[round][size_t(j)] = kKeep * reach_n_[round][size_t(j)] + 1;
+    }
+  }
   // The mean, `guess` counting as `weight` rounds.
   double mean(size_t round, double guess, double weight) const {
     std::lock_guard<std::mutex> lock(mu_);
     const double s = round < n_.size() ? sum_[round] : 0.0, n = round < n_.size() ? n_[round] : 0.0;
     return (weight * guess + s) / (weight + n);
+  }
+  // Tree round `round`'s means at trunk depths k < n (at most kDepths), each guess counting as `weight` rounds:
+  // reach[k], the chance its trunk reaches past its k-th draft once it accepted k (guessed 1: a whole trunk), and
+  // bonus[k], what its branches add where its trunk accepted k (guessed `bonus_guess`).
+  void tree_means(size_t round, int n, double bonus_guess, double weight, double* reach, double* bonus) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const bool known = round < at_n_.size();
+    for (int k = 0; k < std::min(n, kDepths); ++k) {
+      const double rs = known ? reach_sum_[round][size_t(k)] : 0.0, rn = known ? reach_n_[round][size_t(k)] : 0.0;
+      const double bs = known ? at_sum_[round][size_t(k)] : 0.0, bn = known ? at_n_[round][size_t(k)] : 0.0;
+      reach[k] = (weight + rs) / (weight + rn);
+      bonus[k] = (weight * bonus_guess + bs) / (weight + bn);
+    }
   }
   // Prompt lookup's drafts put to the test and those missed over the engine's sessions' lookup rounds
   // (RoundChooser: where a reply's start): false before any.
@@ -58,6 +104,8 @@ class SharedTokens {
  private:
   mutable std::mutex mu_;
   std::vector<double> sum_, n_;
+  std::vector<std::array<double, kDepths>> reach_sum_, reach_n_, at_sum_, at_n_;  // per round, by trunk depth
+  std::vector<int> idle_;                                                          // per round: tree_idle()
   double look_ = -1, miss_ = -1;
 };
 
@@ -106,32 +154,43 @@ class RoundCostModel {
 // the round's best-first order took down the chain (a calibrated tree's,
 // ops/draft/ref.h best_first_tree: at most trunks[i], each round's own L, which
 // observe() is told).  The trunk reaches past its k-th draft (L > k) with the
-// chance c_k = (1 + reached_k) / (1 + rounds_k) over the tree's rounds whose
-// trunk accepted k drafts or more (1 before any: a trunk of trunks[i]), so the
-// trunk accepts draft k, after its first k, with c_k a_k (a_k the chain's
+// chance c_k over the tree's rounds whose trunk accepted k drafts or more, so
+// the trunk accepts draft k, after its first k, with c_k a_k (a_k the chain's
 // acceptance by position, which a tree's rounds teach as much as a chain's at
 // the drafts of their trunk: the trunk is the chain; a calibrated tree's trunk
 // is longer where the drafter is surer, as an adaptive chain's stop is later).
-// Where its trunk stops (k of its drafts accepted) its branches add
-// (B + sum_k) / (1 + n_k), the tokens its rounds of that k gave beyond their
-// trunk's, so its tokens are the sum over k of P(the trunk accepts k)
-// (1 + k + that): branches matter most where the trunk
-// fails early, which one mean beside the chain's tokens leaves out (EAGLE-4's
-// trees of 15 on chat prompts: where its chain's first drafts failed, the
-// anchor's four children still gave a token most of the time, and one mean had
-// chains of 3 chosen there over trees that paid more).  B, the tree's prior:
-// (prior + sum) / (1 + n) over all its rounds, the prior what the engine's
-// sessions' rounds of it added (SharedTokens, kBonusPrior counting as
-// kGuessRounds rounds: a reply starts from what the replies before it learned;
-// kBonusPrior is what DFlash2's first two branches add on Qwen3.8-27B, 0.3 to
-// 0.46, EAGLE-4's add about a token).  The sums and counts are kept kBonusKeep
-// a tree round (the gain is a few tenths of a token and noisy: some 30 rounds;
-// c_k's counts too),
-// and a tree its drafter has not drafted for kTreeProbe of its rounds drafts
-// the next one (the one idle longest), so what its branches add stays known
-// at a few percent of a round's cost where it loses.  So a tree wins its rounds
-// where its rows cost little against what its branches add: the round costs
-// are this GPU's, measured at load.
+// Where its trunk stops (k of its drafts accepted) its branches add b_k, the
+// tokens its rounds of that k gave beyond their trunk's, so its tokens are the
+// sum over k of P(the trunk accepts k) (1 + k + b_k): branches matter most
+// where the trunk fails early, which one mean beside the chain's tokens leaves
+// out (EAGLE-4's trees of 15 on chat prompts: where its chain's first drafts
+// failed, the anchor's four children still gave a token most of the time, and
+// one mean had chains of 3 chosen there over trees that paid more).  c_k and
+// b_k start from the engine's sessions' account of the tree (SharedTokens: a
+// whole trunk, and B, before any of its rounds), which counts as kGuessRounds
+// of the session's own rounds of it: what a tree's trunk reaches and its
+// branches add are its drafter's and its calibration's, alike from one reply
+// to the next, which a reply's few rounds of a tree read seldom would only make
+// noisy, while what the text allows now is the chain's moving average a_k.
+// (Each tree's own prior had a calibrated tree of 15, its trunk longer, priced
+// below the trees of 9 and 11 at every reply's start: fewer tokens past its
+// trunk, and its trunk's reach taken as whole.)  B: the session's mean over all
+// the tree's rounds, from what the engine's sessions' rounds of it added
+// (kBonusPrior before any, counting as kGuessRounds rounds; kBonusPrior is what
+// DFlash2's first two branches add on Qwen3.8-27B, 0.3 to 0.46, EAGLE-4's add
+// about a token).  The session's sums and counts are kept kBonusKeep a tree
+// round (the gain is a few tenths of a token and noisy: some 30 rounds), the
+// engine's SharedTokens::kKeep.  A drafter's tree holds each of its narrower
+// trees (best first: a tree of fewer takes its first drafts), so it is priced
+// at no fewer tokens than any of them.
+// A tree of the chosen round's drafter other than it drafts the round once its
+// probe is due (the one idle longest): once kTreeProbe of its drafter's rounds
+// went by without it over the engine's sessions (a reply of a few dozen rounds
+// is too short for a probe of its own), as many times more as it costs more
+// than the round chosen, so what its branches add stays known at under
+// 1/kTreeProbe of the time where it loses, however dear it grows.  So a tree
+// wins its rounds where its rows cost little against what its branches add:
+// the round costs are this GPU's, measured at load.
 class SpecController {
  public:
   static constexpr int kTreeProbe = 64;
@@ -205,6 +264,8 @@ class SpecController {
   // chain's acceptance says it is worth reading (the class comment's probe); -1: none.
   int wider_probe(size_t best, int max_width) const;
   bool tree(size_t i) const { return trunks_ && (*trunks_)[i] > 0; }
+  // Tree round i's tokens by its own account (round_tokens: no fewer than a narrower tree's of its drafter).
+  double tree_tokens(size_t i, bool drafter_estimate) const;
 
   const std::vector<int>* widths_ = nullptr;
   const std::vector<int>* drafters_ = nullptr;
@@ -219,13 +280,8 @@ class SpecController {
   // per round (trees), by k: of its rounds whose trunk accepted k drafts or more, those whose trunk reached past its
   // k-th draft, counted (kBonusKeep a round of that k or more)
   std::vector<std::array<double, kPositions + 1>> reach_sum_, reach_n_;
-  // The chance tree round i's trunk reaches past its k-th draft (c_k): 1 before any of its rounds.
-  double reach(size_t i, int k) const {
-    return (1 + reach_sum_[i][size_t(k)]) / (1 + reach_n_[i][size_t(k)]);
-  }
   SharedTokens* shared_ = nullptr;             // the engine's sessions' trees' branches
   std::unique_ptr<SharedTokens> own_;          // ... when the caller gives none
-  std::vector<int> tree_idle_;               // per round (trees): its drafter's rounds since it last drafted
   std::vector<int> since_;                   // per round: rounds committed since it was last launched (wider_probe)
   std::vector<PerPosition> accept_;        // per drafter: P(draft i accepted | drafts before it were), moving average
   std::vector<PerPosition> hits_, rounds_;  // per drafter: the drafter estimate's counts
