@@ -18,7 +18,7 @@ import collections
 import re
 import sys
 
-from trace_io import iter_trace_rows
+from trace_io import iter_trace_rows, split_bursts
 
 CATS = [  # first match wins: (category, regex on "name gx gy ")
     ("head", r"mul_mat_vec_f.* 248320 |k_gemm_skinny(_fp8)?<1, false, 16, 16>.* 31040 "),
@@ -50,12 +50,7 @@ def main() -> int:
     if sys.argv[2] == "pp":
         arg = sys.argv[3] if len(sys.argv) > 3 else "0"
         if arg == "last":
-            start, end = 0, int(k[0][2])
-            for i in range(1, len(k)):
-                if int(k[i][1]) - end > 2_000_000:
-                    start = i
-                end = max(end, int(k[i][2]))
-            k = k[start:]
+            k = [r for _, _, r in split_bursts([(int(r[1]), int(r[2]), r) for r in k])[-1]]
         else:
             t0 = int(k[0][1])
             k = [r for r in k if int(r[1]) - t0 >= float(arg) * 1e6]

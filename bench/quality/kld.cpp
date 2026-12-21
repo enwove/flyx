@@ -10,7 +10,7 @@
 //       [--ctx N]               context length (default: auto)
 //       [--prefill-chunk N]     prefill chunk size (default: auto)
 //       [--prefill-sub-rows N]  compare both explicit CUDA orders at each --start depth, without --save or --ref
-//       [--prefill-ref-width N] the pass_by_pass reference arm's pass rows (default: the width, at most 16384); the load takes it
+//       [--prefill-ref-width N] the pass_by_pass reference arm's pass rows (default: the width, at most 16384)
 //       [--workspace-csv FILE]  quote every width through --ctx in the layer-major comparison
 //       [--mmproj FILE]         multimodal vision projector GGUF
 //       [--lora DIR]            a LoRA adapter as Hugging Face PEFT saves it (EngineOptions::lora_file)
@@ -27,13 +27,12 @@
 //                               --text, --start and --tokens)
 //
 // Each text is read as a document from its start (Engine::document_tokens: the bos token first where the model's
-// chat template opens every conversation with it).  Each text: a fresh session prefills its first S tokens, then every position up to S + N is one plain round (one row:
-// the kernels plain decoding runs, and by rule 4 every round's rows, bit for bit) whose input is the text's token,
-// whatever the model chose (rewind() puts the text's token in).  The head's logits come back through the backend's
-// logits().  --save writes, per position, the log-probabilities over the
-// vocabulary (float32) after a header with the texts' tokens; --ref prints, per text and in all: the mean KL
-// divergence D(ref || this) and its 90th / 99th percentiles, how often both put the same token first, and each one's
-// perplexity on the text.
+// chat template opens every conversation with it).  A fresh session prefills its first S tokens, then every position
+// up to S + N is one plain round (one row: the kernels plain decoding runs, and by rule 4 every round's rows, bit for
+// bit) whose input is the text's token, whatever the model chose (rewind() puts the text's token in).  --save writes,
+// per position, the log-probabilities over the vocabulary (float32) after a header with the texts' tokens; --ref
+// prints, per text and in all: the mean KL divergence D(ref || this) and its 90th / 99th percentiles, how often both
+// put the same token first, and each one's perplexity on the text.
 //
 // --ref-llama-cpp teacher forces the file's tokens at llama.cpp's positions (bench/quality/llama_kld_base.h): each
 // chunk of N tokens is read as above from position 0 by a fresh session (the bos in place of its first token where
@@ -490,10 +489,6 @@ int main(int argc, char** argv) {
     return 1;
   }
   const auto* api = e.api();
-  if (!api->logits) {
-    std::fprintf(stderr, "kld: the backend has no logits()\n");
-    return 1;
-  }
   const int V = e.model().desc().vocab;
   flyx_plan* plain = nullptr;
   for (size_t i = 0; i < e.widths().size(); ++i)
@@ -524,6 +519,10 @@ int main(int argc, char** argv) {
   std::FILE* in = nullptr;
   if (!save.empty()) {
     out = std::fopen(save.c_str(), "wb");
+    if (!out) {
+      std::fprintf(stderr, "kld: cannot write %s\n", save.c_str());
+      return 1;
+    }
     const int32_t head[3] = {V, int32_t(toks.size()), int32_t(toks[0].size())};
     std::fwrite(kMagic, 1, 8, out);
     std::fwrite(head, sizeof(int32_t), 3, out);
