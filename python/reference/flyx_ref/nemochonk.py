@@ -417,7 +417,16 @@ class NemoChonk:
                 trace.floor[0] += int(np.count_nonzero(g < cfg.decay_min))
                 trace.floor[1] += g.size
             g = np.maximum(g, cfg.decay_min)
-        S = state.ssm.get(b, np.zeros((H, DV, DK)))
+        out, state.ssm[b] = self._recurrence(state.ssm.get(b, np.zeros((H, DV, DK))), q, k, v, beta, g, state.n)
+        gated = out * _silu(self._lin(x, p + "attn_gate.weight").reshape(T, H, DV))
+        gated = gated / np.sqrt(np.mean(gated * gated, axis=-1, keepdims=True) + cfg.eps_rms)
+        return self._lin(gated.reshape(T, H * DV) * self.w[p + "ssm_norm.weight"], p + "attn_output.weight")
+
+    def _recurrence(self, S, q, k, v, beta, g, first):
+        """A GDP block's outputs [T, H, dv] at positions first, first + 1, .. for q [T, H, dk], k [T, UPDATES, H, dk],
+        v [T, UPDATES, H, dv], beta [T, UPDATES, H] and g [T, H], from the state S [H, dv, dk] before them; and the
+        state after them."""
+        T, H, DK, DV = *q.shape, v.shape[-1]
         out = np.empty((T, H, DV))
         eye = np.eye(DK)
         for t in range(T):
@@ -436,16 +445,14 @@ class NemoChonk:
                     tail = P[j] @ tail
                 S = np.exp(g[t])[:, None, None] * S @ tail + written
             out[t] = np.einsum("hvk,hk->hv", S, q[t]) / math.sqrt(DK)
-        state.ssm[b] = S
-        gated = out * _silu(self._lin(x, p + "attn_gate.weight").reshape(T, H, DV))
-        gated = gated / np.sqrt(np.mean(gated * gated, axis=-1, keepdims=True) + cfg.eps_rms)
-        return self._lin(gated.reshape(T, H * DV) * self.w[p + "ssm_norm.weight"], p + "attn_output.weight")
+        return out, S
 
     def _attention(self, b, a, state, trace):
         cfg, p = self.cfg, f"blk.{b}."
         HQ, DH, HI, DI, T = cfg.n_head, cfg.head_dim, cfg.idx_heads, cfg.idx_dim, len(a)
         q = self._lin(a, p + "attn_q.weight").reshape(T, HQ, DH)
-        new = (self._lin(a, p + "attn_k.weight"), self._lin(a, p + "attn_v.weight"), self._index_key(b, a))
+        new = (self._cached(self._lin(a, p + "attn_k.weight")), self._cached(self._lin(a, p + "attn_v.weight")),
+               self._index_key(b, a))
         first = len(state.cache[b][0]) if b in state.cache else 0
         keys, values, index_keys = state.cache[b] = tuple(
             np.concatenate([old, cur]) for old, cur in zip(state.cache.get(b, tuple(c[:0] for c in new)), new))
@@ -468,6 +475,10 @@ class NemoChonk:
             prob = np.exp(logit - logit.max(-1, keepdims=True))
             out[t] = (prob / prob.sum(-1, keepdims=True)) @ values[selected]
         return self._lin(out.reshape(T, HQ * DH), p + "attn_output.weight")
+
+    def _cached(self, rows):
+        """An attention's keys or values as its cache keeps them."""
+        return rows
 
     def _index_key(self, b, a):
         """The indexer's keys of block b's rows a, as its cache keeps them."""

@@ -110,7 +110,10 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
   for (int w = 0; w < d.n_weights; ++w) {
     const flyx_weight& wt = d.weights[w];
     if (!wt.t) continue;
-    if (is_q8_block_dtype(wt.t->dtype)) ws.q8_parts = true;
+    // 8-bit inputs, as the backend sizes its GEMM staging for them (settle_rows): GGML blocks', and whatever else takes
+    // them, MXFP4 experts beside float linears among them.
+    if (is_q8_block_dtype(wt.t->dtype) || wt.activations == FLYX_ACT_Q8 || wt.activations == FLYX_ACT_MXFP8_Q8)
+      ws.q8_parts = true;
     if ((wt.t->dtype == FLYX_DT_NVFP4 || wt.t->dtype == FLYX_DT_GGML_NVFP4) && wt.activations == FLYX_ACT_NVFP4_BF16)
       ws.f32_rows = true;
   }
@@ -135,10 +138,11 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       add_decode_once(ws, d, {a.o}, q_dim);
       add_lora_part(ws, 3, max_lora_rank(a.lora), a.hidden, q_dim);
       if (dsa) {
-        // DSA (ABI 142): the index heads' scores (op_sizing's index_score_floats) and their query projection of the
-        // layer's normed rows (index_q's of its own LayerNorm of them), and the head weights, each a linear apart.
+        // DSA (ABI 142): the indexer's query heads and head weights (op_sizing's index rows) and its query input's
+        // LayerNorm rows, each a linear apart; the scores are the sequence's, not a pass's.
         ws.dsa_heads = std::max(ws.dsa_heads, a.index_heads);
         ws.dsa_dim = std::max(ws.dsa_dim, a.index_dim);
+        ws.act = std::max(ws.act, a.hidden);
         ws.k_max = std::max(ws.k_max, a.index_heads * a.index_dim);
         add_decode_once(ws, d, {a.index_q}, a.hidden);
         add_decode_once(ws, d, {a.index_w}, a.hidden);

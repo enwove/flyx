@@ -233,7 +233,8 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
                          weight_entry_bytes(d, f.norm.w) +
                          (f.has_post_norm ? weight_entry_bytes(d, f.post_norm.w) : 0.0);
         cur->dense_weight_bytes += w;
-        cur->dense_flops_per_row += 6.0 * double(f.hidden) * double(f.inter);
+        // a product a matrix: gate, up and down, or RELU2's up and down alone (gate -1, ABI 142)
+        cur->dense_flops_per_row += 2.0 * (f.gate >= 0 ? 3.0 : 2.0) * double(f.hidden) * double(f.inter);
         cur->dense_launches += 3;
         break;
       }

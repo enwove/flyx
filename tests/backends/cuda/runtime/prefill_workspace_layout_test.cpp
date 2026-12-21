@@ -163,6 +163,9 @@ size_t manifest_prefill_part_floats(int rows, const os::GenericWorkspaceDims& d)
     part = std::max(part, os::attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.qsa_n_heads, d.qsa_head_dim,
                                                        os::detail::kQsaDecodeSplits));
   }
+  if (d.dsa_heads > 0)
+    part = std::max(part, os::attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.n_heads, d.head_dim,
+                                                       os::detail::kQsaDecodeSplits));
   if (rows > FLYX_MAX_ROWS && d.has_global_attn && d.n_heads > 0 && d.head_dim > 0) {
     const uint64_t r = uint64_t(rows);
     const uint64_t split_rows_eff = std::max(7ull * std::min<uint64_t>(r, 736ull), 2ull * r);
@@ -198,7 +201,7 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.ple_input = d.ple_input;
   s.ple_heads = d.ple_embed > 0 ? 1 : 0;
   s.hc_streams = d.hc_streams;
-  s.index_proj = d.index_proj;
+  s.index_proj = os::index_rows(d);
   s.moe_experts = d.moe_experts;
   s.moe_topk = d.moe_topk;
   s.moe_inter = d.moe_inter;
@@ -891,10 +894,11 @@ void test_prefill_workspace_minimum_exactness() {
 void test_latent_moe_family() {
   struct Shape {
     const char* name;
-    int hidden, experts, top_k, inter, mlp, latent;
+    int hidden, experts, top_k, inter, mlp, latent, dsa_heads;  // dsa_heads: its DSA indexer's, of 128-wide keys
   };
-  for (const Shape sh : {Shape{"nemochonk", 3072, 512, 10, 1856, 4096, 768}, Shape{"nano", 256, 16, 4, 128, 192, 64},
-                         Shape{"flash", 256, 24, 6, 160, 224, 96}}) {
+  for (const Shape sh : {Shape{"nemochonk", 3072, 512, 10, 1856, 4096, 768, 0},
+                         Shape{"nemochonk (DSA)", 3072, 512, 10, 1856, 4096, 768, 32},
+                         Shape{"nano", 256, 16, 4, 128, 192, 64, 4}, Shape{"flash", 256, 24, 6, 160, 224, 96, 8}}) {
     for (const bool latent : {true, false}) {
       os::GenericWorkspaceDims d{};
       d.hidden = sh.hidden;
@@ -917,6 +921,7 @@ void test_latent_moe_family() {
       d.moe_topk = sh.top_k;
       d.moe_inter = sh.inter;
       d.moe_latent = latent ? sh.latent : 0;
+      if (sh.dsa_heads) d.dsa_heads = sh.dsa_heads, d.dsa_dim = 128;
       os::GenericWorkspaceDims plain = d;
       plain.moe_latent = 0;
       for (int R : {1, 3, 16, 17, 256, 4096, 16384}) {
@@ -928,6 +933,11 @@ void test_latent_moe_family() {
                                                std::to_string(lay.total_bytes) + " vs " + std::to_string(expected) +
                                                ")");
         check(lay.moe_overlay_used, tag + ": the MoE overlay");
+        check(lay.index_proj.valid() == (sh.dsa_heads > 0) &&
+                  (!sh.dsa_heads || (lay.index_proj.bytes == size_t(R) * (1 + sh.dsa_heads) * 128 * sizeof(float) &&
+                                     lay.index_proj.offset >= lay.act.offset + size_t(R) * d.act * sizeof(float) &&
+                                     lay.index_proj.end() <= lay.qbuf.offset)),
+              tag + ": a DSA indexer's rows after the activations in slot a, before slot b");
         const size_t latent_bytes = size_t(R) * size_t(sh.latent) * sizeof(float);
         const size_t rows_bytes = WorkspaceCursor::align256(latent_bytes);  // what each takes of the workspace
         const uint64_t without = os::generic_workspace_bytes(R, plain, true);

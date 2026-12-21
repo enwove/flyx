@@ -371,7 +371,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (q->w_proj.q8_inputs()) n.q8 = true;
       ks({q->table.hidden});
     } else if (const auto* f = std::get_if<MlpBlock>(&blk)) {
-      n.proj = std::max(n.proj, 2 * f->inter);
+      n.proj = std::max(n.proj, f->gateless() ? f->inter : 2 * f->inter);  // a squared-ReLU MLP's up alone
       n.act = std::max(n.act, f->inter);
       if (f->per_layer >= 0) {
         if (f->w_pl_gate.q8_inputs() || f->w_pl_proj.q8_inputs()) n.q8 = true;
@@ -1350,7 +1350,7 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   policy.load_q8 = m->need.load_q8;
   policy.decode_once_from = m->need.decode_once_from;
   policy.nvfp4_pass_bf16 = nvfp4_pass_stage_bf16(m, rows);
-  policy.has_hc_expand_step = hc_phase_in_step(m, FLYX_HC_EXPAND);
+  policy.has_hc_expand_step = !m->hc_static && hc_phase_in_step(m, FLYX_HC_EXPAND);  // a static one carves nothing
   policy.has_hc_collapse_step = hc_phase_in_step(m, FLYX_HC_COLLAPSE);
   policy.has_paged_drafter_context = has_paged_drafter_context(m);
   policy.has_generic_drafter_context =

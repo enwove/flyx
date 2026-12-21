@@ -35,7 +35,9 @@ and golden_nemochonk_<f>.json, one for all three (their weights decode to the sa
                  "hidden64": [T][256] the head's input after output_norm (what the MTP reads),
                  "mtp64": [T-1][vocab] the MTP layer's logits over the entries (hidden64[j], prompt[j+1]),
                  "coarse_max_abs": how far the bf16 copy's logits are, SELECTIONS, "mtp": {SELECTIONS},
-                 "engine": {set: {"logits": [T][vocab], SELECTIONS}}}],
+                 "engine": {set: {"logits": [T][vocab], SELECTIONS,
+                                  "cuda_passes": {rows a pass: [passes][vocab], each pass's last row}}}}],
+     "alone": {"tokens", "cuda": {set: {"round": [tokens][vocab], "pass": [tokens][vocab]}}},
      "cases": [{"prompt", "tokens", "min_margin", SELECTIONS,
                 "penalty": {"presence", "frequency", "tokens", "min_margin", "differs"} or null,
                 "mtp_rounds": [{"pos", "anchor", "drafts", "n", "margins", ("logits64": [3][vocab], the first two)}],
@@ -50,6 +52,13 @@ between equal scores (in practice positions every indexer head's ReLU gives 0; t
 "engine" is each file set's engine copy (Engine): the reference computing as the engine computes that set, 8-bit
 inputs for the weights it stores in GGML blocks (the MTP's head aside) and binary16 indexer keys, which cpu_ref
 computes exactly and which move the MXFP4 set's logits further than the bf16 copy's.
+
+"cuda_passes" and "alone" are each set's CUDA copy (CudaCopy, 6 decimals): the engine copy with what the CUDA backend
+rounds beside, K/V in binary16 and a prompt pass's gated delta product on bf16 products.  "cuda_passes": the entry's
+prompt in passes of PASS_ROWS rows (more than 16 rows round the linears' inputs too, which the copy does not); "alone":
+ALONE tokens each at position 0 of a sequence of its own, from a plain round and from a pass.  A set of 8-bit inputs
+steps where one crosses from an 8-bit value to the next, and what is computed after a step differs; a token alone is
+short enough for most of them to meet none.
 
 The cases decode greedily NEW_TOKENS tokens past their prompt (no stop) and are kept where every choice leads by
 MIN_MARGIN, a copy that rounds every linear's weights and inputs to bfloat16 makes the same choices, and every engine
@@ -114,6 +123,8 @@ FIRST_TEXT = len(CONTROL)  # prompts draw from the bytes and merges
 MIN_MARGIN, NEW_TOKENS, CASES, LONG_CASES = 0.15, 16, 6, 2
 PENALTY = (1.5, 0.25)  # presence, frequency (make_tiny.py's)
 LOGIT_LENGTHS = (6, 9, 48)  # all visible; just past top_k; past top_k and a prefill chunk of 32
+PASS_ROWS = (1, 5, 16)  # the CUDA copy's prompt passes
+ALONE = 16  # tokens each alone in a sequence
 MTP_WIDTH, MTP_LOGIT_ROUNDS = 3, 2
 
 
@@ -536,6 +547,51 @@ class Engine(nc.NemoChonk):
         return super()._index_key(b, a).astype(np.float16).astype(np.float64)
 
 
+class CudaCopy(Engine):
+    """The engine copy with what the CUDA backend rounds beside (docs/design/numerics.md), float64 where it sums in
+    float32: K/V in binary16; and in a prompt pass (chunked) the gated delta product as gdn_chunk computes it on three
+    pseudo-rows a token, every product's operands bf16's.  Its rounds, and its passes on a GPU without gdn_chunk, are
+    the copy not chunked; a pass is one forward call."""
+
+    def __init__(self, cfg: nc.Config, weights: dict, column: str, chunked: bool):
+        super().__init__(cfg, weights, column)
+        self.chunked = chunked
+
+    def _cached(self, rows):
+        return rows.astype(np.float16).astype(np.float64)
+
+    def _recurrence(self, S, q, k, v, beta, g, first):
+        if not self.chunked:
+            return super()._recurrence(S, q, k, v, beta, g, first)
+        # The chunkwise delta rule (gdn_chunk.cu's header): token t's update j is pseudo-row 3 t + j, its decay on the
+        # first and its query on the last; chunks of 32 pseudo-rows from absolute multiples of 32, zeros outside the
+        # pass.  Heads lead: K, Q [H, rows, dk], V [H, rows, dv].
+        bf16, u, chunk = nc.bf16_round, nc.UPDATES, 32
+        T, H, DK, DV = *q.shape, v.shape[-1]
+        off = u * first % chunk
+        rows = -(-(off + u * T) // chunk) * chunk
+        inside, decays, reads = slice(off, off + u * T), slice(off, off + u * T, u), slice(off + u - 1, off + u * T, u)
+        K, Q, V = np.zeros((H, rows, DK)), np.zeros((H, rows, DK)), np.zeros((H, rows, DV))
+        B, G, out = np.zeros((H, rows)), np.zeros((H, rows)), np.empty((H, rows, DV))
+        K[:, inside] = bf16(k.reshape(u * T, H, DK).swapaxes(0, 1))
+        Q[:, reads] = bf16(q.swapaxes(0, 1) / math.sqrt(DK))
+        V[:, inside] = v.reshape(u * T, H, DV).swapaxes(0, 1)
+        B[:, inside] = beta.reshape(u * T, H).T
+        G[:, decays] = g.T
+        for at in range(0, rows, chunk):
+            Kc, Qc, Vc, Bc = (x[:, at:at + chunk] for x in (K, Q, V, B))
+            gamma = np.cumsum(G[:, at:at + chunk], axis=1)
+            decay = np.exp(np.minimum(gamma[:, :, None] - gamma[:, None, :], 0.0))  # read where s <= t
+            L = np.tril(Bc[:, :, None] * decay * (Kc @ Kc.swapaxes(1, 2)), -1)
+            inverse = bf16(np.linalg.inv(np.eye(chunk) + L))
+            A = bf16(np.tril(decay * (Qc @ Kc.swapaxes(1, 2))))
+            start, kept = bf16(S).swapaxes(1, 2), np.exp(gamma)[:, :, None]
+            U = inverse @ bf16(Bc[:, :, None] * (Vc - kept * (Kc @ start)))
+            out[:, at:at + chunk] = kept * (Qc @ start) + A @ bf16(U)
+            S = kept[:, -1:] * S + bf16(np.exp(gamma[:, -1:] - gamma)[:, :, None] * U).swapaxes(1, 2) @ Kc
+        return out[:, reads].swapaxes(0, 1), S
+
+
 # -- the goldens
 
 def gaps(trace: nc.Trace) -> dict:
@@ -548,6 +604,26 @@ def gaps(trace: nc.Trace) -> dict:
             "expert_gap_min": min((g for g in experts if g > 0), default=None), "expert_ties": experts.count(0.0)}
 
 
+def decimals(rows) -> list:
+    return np.round(rows, 6).tolist()
+
+
+def pass_ends(copy: CudaCopy, prompt, rows: int) -> np.ndarray:
+    """The last row's logits of each of prompt's passes of `rows` tokens."""
+    state = copy.new_state()
+    return np.stack([copy.forward(prompt[i:i + rows], state)[0][-1] for i in range(0, len(prompt), rows)])
+
+
+def alone(cfg, weights, columns) -> dict:
+    tokens = [int(t) for t in np.linspace(FIRST_TEXT, VOCAB - 1, ALONE)]
+    cuda = {}
+    for column in columns:
+        copies = {"round": CudaCopy(cfg, weights, column, chunked=False),
+                  "pass": CudaCopy(cfg, weights, column, chunked=True)}
+        cuda[column] = {how: decimals([copy.logits([t])[0] for t in tokens]) for how, copy in copies.items()}
+    return {"tokens": tokens, "cuda": cuda}
+
+
 def logit_entries(model, coarse, engines, rng):
     entries = []
     for length in LOGIT_LENGTHS:
@@ -558,8 +634,10 @@ def logit_entries(model, coarse, engines, rng):
         engine = {}
         for column, copy in engines.items():
             copy_trace = nc.Trace()
+            cuda = CudaCopy(copy.cfg, copy.w, column, chunked=True)
             engine[column] = {"logits": copy.forward(prompt, copy.new_state(), copy_trace)[0].tolist(),
-                              **gaps(copy_trace)}
+                              **gaps(copy_trace),
+                              "cuda_passes": {str(n): decimals(pass_ends(cuda, prompt, n)) for n in PASS_ROWS}}
         entries.append({"prompt": prompt, "reference64": logits.tolist(), "hidden64": hidden.tolist(),
                         "mtp64": mtp.tolist(), "coarse_max_abs": float(np.abs(coarse.logits(prompt) - logits).max()),
                         **gaps(trace), "mtp": gaps(mtp_trace), "engine": engine})
@@ -642,6 +720,7 @@ def golden(flavour: str, cfg: nc.Config, model, files) -> dict:
     return {"flavour": flavour, "files": files, "bos": BOS, "eos": [EOS], "top_k": TOP_K, "new_tokens": NEW_TOKENS,
             "min_margin": MIN_MARGIN, "penalty": list(PENALTY),
             "logits": logit_entries(model, coarse, engines, rng),
+            "alone": alone(cfg, model.w, files),
             "cases": cases}
 
 

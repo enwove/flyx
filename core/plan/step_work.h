@@ -56,12 +56,9 @@ struct LayerStepGeometry {
   double moe_router_and_shared_bytes = 0.0;
   double moe_router_and_shared_flops_per_row = 0.0;
 
-  // ABI 142 (NemoChonk), each at its old meaning until the commit that prices its mode sets it: the GDN mixer's delta
-  // steps a token (1: one), the DSA indexer's heads and key width (0: none), and the MoE's latent width (0: its
-  // experts read hidden).
+  // ABI 142 (NemoChonk): the GDN mixer's delta steps a token (1: one) and the MoE's latent width (0: its experts read
+  // hidden).
   int gdn_updates = 1;
-  int dsa_heads = 0;
-  int dsa_dim = 0;
   int moe_latent = 0;
 };
 

@@ -1420,6 +1420,18 @@ void nemochonk_visit_work() {
   // a pass of one row holds the head's weights and one embedding row (2 bytes a hidden value)
   check(work->prefill_pass_work(1, 0, 1).held_bytes - 2.0 * d.hidden == n.hc_bytes(n.read_head),
         "step work: the head's READ weights are the head's");
+  // The dense layer's MLP: a product a matrix, RELU2's up and down alone (gate -1).
+  for (const int gate : {0, -1}) {
+    NemoDesc m = nemo_desc();
+    flyx_mlp_block& f = m.blocks[size_t(m.ffn[0])].mlp;
+    f.hidden = 8;
+    f.inter = 32;
+    f.gate = gate;
+    const auto priced = flyx::plan::ExactStepWorkModel::from_desc(m.desc(), m.program);
+    check(priced && priced->visit_count() == 4 &&
+              priced->visits()[0].dense_flops_per_row == 2.0 * (gate < 0 ? 2.0 : 3.0) * 8.0 * 32.0,
+          std::string("step work: ") + (gate < 0 ? "a squared-ReLU MLP is two products" : "a gated MLP is three products"));
+  }
 }
 
 }  // namespace

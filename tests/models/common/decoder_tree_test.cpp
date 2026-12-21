@@ -1852,6 +1852,34 @@ int main() {
                            op_sizing::generic_workspace_bytes(rows, want, prefill);
     check(same, "DSA attention: q, k, v and the indexer's key projection stacked, the workspace of " +
                     std::to_string(stacked) + " projected floats a row and one decode-once run of them");
+    // Its index rows (the query heads and the head weights, one more head at the key width) and its indexed
+    // attention's partials, beside what a dense attention of the same linears takes.
+    op_sizing::GenericWorkspaceDims dense = want;
+    dense.dsa_heads = dense.dsa_dim = 0;
+    const uint64_t index = uint64_t(64) * (1 + kIndexHeads) * kIndexDim * sizeof(float);
+    check(op_sizing::index_rows(want) == (1 + kIndexHeads) * kIndexDim &&
+              op_sizing::generic_workspace_bytes(64, want, false) >=
+                  op_sizing::generic_workspace_bytes(64, dense, false) + index,
+          "DSA attention: a round's workspace holds its index rows too");
+  }
+
+  // 8-bit inputs size the shared GEMM staging whatever format their weights are stored in: a layer of float linears
+  // beside an expert bank with 8-bit inputs (MXFP4 experts', --activations q8) takes the staging of a Q8_0 layer.
+  {
+    Model fm, qm;
+    for (Model* m : {&fm, &qm}) {
+      add_pass(m);
+      m->mixers = {attention(m->d, 0)};
+      m->ffns = {-1};
+    }
+    const int o = qm.d.blocks[size_t(qm.mixers[0])].attn.o;
+    qm.d.weights[size_t(o)].activations = FLYX_ACT_Q8;
+    const ModuleNode tf = tree(fm), tq = tree(qm);
+    const uint64_t f64 = ws(tf.children[1].children[0].children[0], 64, true);
+    const uint64_t q64 = ws(tq.children[1].children[0].children[0], 64, true);
+    const uint64_t more = op_sizing::gemm_scratch_bytes(64, H, true) - op_sizing::gemm_scratch_bytes(64, H, false);
+    check(q64 == f64 + more && more > 0, "8-bit inputs on a float weight: the 8-bit GEMM staging, " +
+                                             std::to_string(more) + " bytes at 64 rows");
   }
 
   // What the tree refuses of those blocks: an extra that is no wide residual's READ or WRITE, a head extra that is no

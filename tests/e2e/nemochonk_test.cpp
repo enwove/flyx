@@ -5,22 +5,32 @@
 // The golden holds the reference twice over: as float64 computes it (reference64, the cases' tokens and rounds) and,
 // for each file set, as the engine computes that set (its "engine" copy: 8-bit inputs for the weights the set stores
 // in GGML blocks, binary16 index keys), which cpu_ref computes exactly.  One function an area:
-//   test_logits    every logits entry's rows within 5e-6 of the set's engine copy (cpu_ref); within max(4
-//                  coarse_max_abs, 1e-3 max|reference64|) of reference64 where the set's roundings stay within that
-//                  bound (an entry whose indexer or router choices lie closer than they move is held to its argmax,
-//                  printed); the prompt in passes of 1, 5 and 32 rows, bit-equal on cpu_ref;
+//   test_logits    every logits entry's rows, from prompt passes of 1, 5, 16 and 32 rows and from plain rounds: within
+//                  5e-6 of the set's engine copy and bit-equal to one another on cpu_ref; within max(4 coarse_max_abs,
+//                  1e-3 max|reference64|) of reference64 (beside what the set's 8-bit inputs alone move, where that is
+//                  more; an entry whose indexer or router choices lie closer than the roundings move them is held to
+//                  its argmax, printed).  CUDA's plain rounds within 0.04 of cpu_ref's on the same file (the MXFP4
+//                  set's: within what its 8-bit inputs move), and two thirds of its passes of up to 16 rows (not the
+//                  MXFP4 set's) within 0.04 of the golden's CUDA copy, which rounds what CUDA's passes do and cpu_ref
+//                  does not;
+//   test_alone     CUDA: tokens each alone in a sequence, from a plain round and from a pass, within 0.04 of the CUDA
+//                  copy (the MXFP4 set's: half or more of them);
 //   test_greedy    every case's tokens (every set's: the cases are those every engine copy decodes alike); with its
-//                  penalties, theirs;
+//                  penalties, theirs; CUDA's on the MXFP4 set may part from them where cpu_ref, given CUDA's own
+//                  tokens, puts every one of them near its best, printed;
 //   test_mtp       the MTP's drafts and accepted counts the set's engine copy's, round by round; the oracle's accepted
 //                  counts; gate 4: the MTP's tokens are plain decoding's, greedy and sampled (three seeds); after reuse
 //                  its drafts are a fresh session's; two sessions launched together each give what they give alone;
 //   test_state     rounds of given drafts accepted to each depth, chains and trees, then rewound; a checkpoint kept
-//                  mid-prompt and restored; continuing from an earlier point; an edited prompt; prompts below and
-//                  past the indexer's top_k, extended; stop strings;
+//                  mid-prompt, at a prefill chunk's boundary and inside one, and restored; continuing from an earlier
+//                  point; an edited prompt; prompts below and past the indexer's top_k, extended; stop strings;
+//   test_fusion    CUDA, gate 2: the generic regions (fusion=0) give the fused regions' logits bit for bit, in prompt
+//                  passes and in plain rounds, and so their tokens;
 //   test_offload   CUDA's expert placements (C25);
 //   test_vision    the image case (C26);
 //   test_refusals  --lora and --drafter dflash2 through Engine; binary16 K/V by default.
-// The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).
+// The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).  On CUDA the MTP's cases are
+// C24's (its non-HC MTP with an MoE): the MTP is not loaded there yet.
 //
 //   nemochonk_e2e_test <nemochonk assets dir> [cuda [unfused|offload]]
 #include <algorithm>
@@ -32,10 +42,12 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/exec/engine.h"
@@ -84,6 +96,9 @@ std::vector<FileSet> file_sets(const std::string& dir) {
 }
 
 enum class Mode { kPlain, kMtp, kGiven };  // plain decoding; the MTP, 3 drafts a round; given drafts (no drafter)
+
+// Whether the MTP's cases run on `backend`: CUDA's non-HC MTP with an MoE, DSA and a side norm is C24's.
+bool runs_mtp(const std::string& backend) { return backend == "cpu_ref"; }
 
 EngineOptions options(const FileSet& set, const std::string& backend, bool fused, Mode mode) {
   EngineOptions o;
@@ -153,6 +168,14 @@ Out fresh(Engine* e, const std::vector<int32_t>& prompt, int n, const SamplingPa
   return gen(s, prompt, n, sp, trace);
 }
 
+bool launch_on(Engine* e, flyx_plan* p, Session& s, const flyx_gen_params* g, std::string* why) {
+  std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+  if (!publish_session_decode_home(s, why)) return false;
+  if (e->api()->launch(p, s.seq(), g) == 0) return true;
+  *why = e->api()->last_error();
+  return false;
+}
+
 std::vector<int32_t> ints(const Json& j) { return j.get<std::vector<int32_t>>(); }
 
 std::string str(const std::vector<int32_t>& v) {
@@ -196,9 +219,125 @@ double entry_bound(const Json& entry) {
   return std::max(4 * entry.at("coarse_max_abs").get<double>(), 1e-3 * largest);
 }
 
+// How far CUDA's logits may lie from the same arithmetic in float64 (qwen4exp's bound): from cpu_ref's on the same file
+// in plain rounds, where CUDA keeps its K/V in binary16 and sums in float32, and from the golden's CUDA copy
+// (make_nemochonk.py's CudaCopy) where CUDA rounds more.  A prompt pass runs its gated delta products on gdn_chunk's
+// bf16 products (numerics.md), which move these models' logits by 0.1, and by more than 1 after a selection they turn:
+// cpu_ref's distance from a pass says little, the CUDA copy's says whether the rounding is all there is.
+constexpr double kCudaFromFloat64 = 0.04;
+
+// Whether every linear of the set rounds its inputs to 8 bits.  Its logits step where an input crosses from one 8-bit
+// value to the next, so that a difference of one part in a million (K/V in binary16 rather than float64) moves them by
+// tenths: such a set is held to what its roundings themselves move, and to the CUDA copy where a token stands alone.
+bool steps(const FileSet& set) { return set.name == "MXFP4"; }
+
+// The most a row's logits lie apart from `want`'s.
+template <class A, class B>
+double apart(const A* row, const std::vector<B>& want) {
+  double most = 0;
+  for (size_t j = 0; j < want.size(); ++j) most = std::max(most, std::abs(double(row[j]) - double(want[j])));
+  return most;
+}
+
+// How far the set's own roundings (its engine copy's) move each row of an entry's logits from reference64.
+std::vector<double> copy_moves(const FileSet& set, const Json& entry) {
+  const auto copy = entry.at("engine").at(set.name).at("logits").get<std::vector<std::vector<double>>>();
+  const auto ref = entry.at("reference64").get<std::vector<std::vector<double>>>();
+  std::vector<double> rows;
+  for (size_t t = 0; t < ref.size(); ++t) rows.push_back(apart(copy[t].data(), ref[t]));
+  return rows;
+}
+
+// How far they move a typical row: the median over every entry's rows.
+double typical_move(const FileSet& set) {
+  std::vector<double> rows;
+  for (const Json& entry : set.golden->at("logits"))
+    for (double moved : copy_moves(set, entry)) rows.push_back(moved);
+  std::sort(rows.begin(), rows.end());
+  return rows[rows.size() / 2];
+}
+
+// How many of CUDA's rows lie within kCudaFromFloat64 of the CUDA copy's or cpu_ref's, and the furthest one.
+struct Near {
+  int rows = 0, near = 0;
+  double furthest = 0;
+  void add(double distance) {
+    ++rows;
+    near += distance <= kCudaFromFloat64;
+    furthest = std::max(furthest, distance);
+  }
+  std::string text(const char* of) const {
+    char s[96];
+    std::snprintf(s, sizeof(s), "%d of %d rows within %.2g of %s, the furthest %.3g", near, rows, kCudaFromFloat64, of,
+                  furthest);
+    return s;
+  }
+};
+
+// The index of the largest of `v`'s n values, and whether it leads every other by more than `lead`.
+template <class T>
+std::pair<int, bool> leader(const T* v, int n, double lead) {
+  int best = 0;
+  for (int j = 1; j < n; ++j)
+    if (v[j] > v[best]) best = j;
+  for (int j = 0; j < n; ++j)
+    if (j != best && double(v[best]) - double(v[j]) <= lead) return {best, false};
+  return {best, true};
+}
+
+// The logits of the last row of each of `prompt`'s passes of `rows` tokens, on a session of their own.
+std::vector<std::vector<float>> pass_ends(Engine* e, const std::vector<int32_t>& prompt, int rows) {
+  const auto* api = e->api();
+  const int T = int(prompt.size());
+  Session s(e);
+  init(s);
+  flyx_gen_params g{};
+  std::vector<std::vector<float>> ends;
+  for (int i = 0; i < T; i += rows) {
+    const int n = std::min(rows, T - i);
+    require(api->prefill(e->prefill_plan(), s.seq(), prompt.data() + i, n, &g) == 0, api->last_error());
+    flyx_round_result r{};
+    require(api->read(s.seq(), &r) == 0, api->last_error());
+    std::vector<float> logits(size_t(e->model().desc().vocab));
+    // CUDA gives a pass's last row alone, cpu_ref every row
+    require(api->logits(s.seq(), e->options().backend == "cuda" ? 0 : n - 1, logits.data()) == 0, api->last_error());
+    ends.push_back(std::move(logits));
+  }
+  return ends;
+}
+
+flyx_plan* plain_round(Engine* e) {
+  for (size_t i = 0; i < e->widths().size(); ++i)
+    if (e->widths()[i] == 0) return e->round_plan(i);
+  throw std::runtime_error("no plain round");
+}
+
+// Every row's logits of `prompt` from plain rounds (decoding's path) from an empty sequence, each round's input the
+// prompt's token whatever the round before it chose.
+std::vector<float> round_rows(Engine* e, const std::vector<int32_t>& prompt) {
+  const auto* api = e->api();
+  const size_t V = size_t(e->model().desc().vocab);
+  Session s(e);
+  init(s);
+  flyx_gen_params g{};
+  g.top_p = 1;
+  flyx_plan* plain = plain_round(e);
+  std::vector<float> rows(prompt.size() * V);
+  for (size_t t = 0; t < prompt.size(); ++t) {
+    require(api->rewind(s.seq(), int32_t(t), prompt[t]) == 1, "the prompt's token as a round's input");
+    std::string err;
+    require(launch_on(e, plain, s, &g, &err), err);
+    flyx_round_result r{};
+    require(api->read(s.seq(), &r) == 0, api->last_error());
+    require(api->logits(s.seq(), 0, rows.data() + t * V) == 0, api->last_error());
+  }
+  return rows;
+}
+
 void test_logits(const FileSet& set, const std::string& backend, bool fused) {
   auto engine = load(set, options(set, backend, fused, Mode::kPlain));
-  const auto* api = engine->api();
+  // CUDA's logits are held to cpu_ref's on the same file too.
+  const auto cpu = backend == "cuda" ? load(set, options(set, "cpu_ref", true, Mode::kPlain)) : nullptr;
   const int V = engine->model().desc().vocab;
   int e = 0;
   for (const Json& entry : set.golden->at("logits")) {
@@ -206,95 +345,157 @@ void test_logits(const FileSet& set, const std::string& backend, bool fused) {
     const auto ref = entry.at("reference64").get<std::vector<std::vector<double>>>();
     const int T = int(prompt.size());
     const std::string what = set.label() + " logits " + std::to_string(e++) + " (" + std::to_string(T) + " tokens)";
-    std::vector<float> rows;  // passes of one row: every row's logits
+    std::map<int, std::vector<std::vector<float>>> passes;  // rows a pass: each pass's last row
+    for (int rows : {1, 5, 16, 32}) passes[rows] = pass_ends(engine.get(), prompt, rows);
+    const std::vector<float> rounds = round_rows(engine.get(), prompt);
+    // The rows checked, each with its position: every pass's last one, then every row again, from plain rounds.
+    std::vector<std::pair<int, const float*>> checked;
     bool same_bits = true;
-    for (int chunk : {1, 5, 32}) {
-      Session s(engine.get());
-      init(s);
-      flyx_gen_params g{};
-      for (int i = 0; i < T; i += chunk) {
-        const int n = std::min(chunk, T - i);
-        require(api->prefill(engine->prefill_plan(), s.seq(), prompt.data() + i, n, &g) == 0, api->last_error());
-        flyx_round_result r{};
-        require(api->read(s.seq(), &r) == 0, api->last_error());
-        std::vector<float> logits(static_cast<size_t>(V));
-        require(api->logits(s.seq(), backend == "cuda" ? 0 : n - 1, logits.data()) == 0, api->last_error());
-        if (chunk == 1)
-          rows.insert(rows.end(), logits.begin(), logits.end());
-        else if (backend == "cpu_ref")
-          same_bits = same_bits &&
-                      std::memcmp(logits.data(), rows.data() + size_t(i + n - 1) * V, sizeof(float) * V) == 0;
+    for (const auto& [rows, ends] : passes)
+      for (size_t i = 0; i < ends.size(); ++i) {
+        const int t = std::min(int(i + 1) * rows, T) - 1;
+        checked.emplace_back(t, ends[i].data());
+        same_bits = same_bits && std::memcmp(ends[i].data(), rounds.data() + size_t(t) * V, sizeof(float) * V) == 0;
       }
-    }
-    if (backend == "cpu_ref") check(same_bits, what + ": passes of 1, 5 and 32 rows give the same bits");
+    if (backend == "cpu_ref") check(same_bits, what + ": passes of 1, 5, 16 and 32 rows give the plain rounds' bits");
+    for (int t = 0; t < T; ++t) checked.emplace_back(t, rounds.data() + size_t(t) * V);
     const auto copy = entry.at("engine").at(set.name).at("logits").get<std::vector<std::vector<double>>>();
-    const double bound = entry_bound(entry), gap = least_gap(entry);
-    double worst = 0, from_copy = 0, copy_moved = 0;
+    const std::vector<double> moves = copy_moves(set, entry);
+    const double copy_moved = *std::max_element(moves.begin(), moves.end()), gap = least_gap(entry);
+    // Where the set's 8-bit inputs alone move its logits past the entry's bound, the bound is beside what they move.
+    const double bound = entry_bound(entry) + (copy_moved > entry_bound(entry) ? copy_moved : 0);
+    double worst = 0, from_copy = 0;
     int rows_held = 0, argmax_same = 0;
-    for (int t = 0; t < T; ++t) {
+    for (const auto& [t, row] : checked) {
       const std::vector<double>& want = ref[size_t(t)];
-      const float* row = rows.data() + size_t(t) * V;
-      int best = 0, second = best == 0 ? 1 : 0;
-      for (int j = 0; j < V; ++j) {
-        worst = std::max(worst, std::abs(double(row[j]) - want[size_t(j)]));
-        from_copy = std::max(from_copy, std::abs(double(row[j]) - copy[size_t(t)][size_t(j)]));
-        copy_moved = std::max(copy_moved, std::abs(copy[size_t(t)][size_t(j)] - want[size_t(j)]));
-        if (want[size_t(j)] > want[size_t(best)]) best = j;
-      }
-      for (int j = 0; j < V; ++j)
-        if (j != best && (second == best || want[size_t(j)] > want[size_t(second)])) second = j;
+      worst = std::max(worst, apart(row, want));
+      from_copy = std::max(from_copy, apart(row, copy[size_t(t)]));
+      const int argmax = int(std::max_element(row, row + V) - row);
       // A row the reference leads by more than twice the bound keeps its argmax under any error within it.
-      if (want[size_t(best)] - want[size_t(second)] > 2 * bound) {
+      if (const auto [best, leads] = leader(want.data(), V, 2 * bound); leads) {
         ++rows_held;
-        argmax_same += int(std::max_element(row, row + V) - row) == best;
+        argmax_same += argmax == best;
       }
     }
     std::printf("%s: max |logit - engine copy| %.3g; max |logit - reference64| %.4g, bound %.4g (the copy's %.4g); "
                 "least selection gap %.3g; argmax %d of %d rows\n",
                 what.c_str(), from_copy, worst, bound, copy_moved, gap, argmax_same, rows_held);
     if (backend == "cpu_ref") check(from_copy <= kSameArithmetic, what + ": every row the engine copy's");
-    if (copy_moved > bound) {
-      // The set's own roundings (8-bit inputs) move its logits further than the bound: the copy's check holds it.
-      std::printf("  %s: its roundings move it %.4g from reference64, past the bound\n", what.c_str(), copy_moved);
-    } else if (worst <= bound || gap >= kSelectionMoves) {
+    if (worst <= bound || gap >= kSelectionMoves) {
       check(worst <= bound, what + ": every row within the bound of reference64");
     } else {
       std::printf("  %s: held to its argmax (a selection gap of %.3g, below %.3g)\n", what.c_str(), gap,
                   kSelectionMoves);
       check(argmax_same == rows_held, what + ": the reference's argmax on every row it leads by twice the bound");
     }
+    if (!cpu) continue;
+    const std::vector<float> theirs = round_rows(cpu.get(), prompt);
+    double from_cpu = 0;
+    for (size_t i = 0; i < rounds.size(); ++i) from_cpu = std::max(from_cpu, std::abs(double(rounds[i]) - theirs[i]));
+    const double cpu_bound = steps(set) ? std::max(kCudaFromFloat64, copy_moved) : kCudaFromFloat64;
+    std::printf("  %s: rounds' max |logit - cpu_ref| %.4g, bound %.4g\n", what.c_str(), from_cpu, cpu_bound);
+    check(from_cpu <= cpu_bound, what + ": every round's row within the bound of cpu_ref's");
+    // Passes of up to 16 rows, whose linears read float32 inputs, against the CUDA copy's, or on a GPU without the
+    // chunked recurrence (every position a checkpoint's) against cpu_ref's.
+    const Json& copies = entry.at("engine").at(set.name).at("cuda_passes");
+    const bool chunked = engine->prefill_align() > 1;
+    Near near;
+    for (const auto& [rows, ends] : passes) {
+      if (rows > FLYX_MAX_ROWS) continue;
+      const Json& want = copies.at(std::to_string(rows));
+      for (size_t i = 0; i < ends.size(); ++i) {
+        const float* cpu_row = theirs.data() + size_t(std::min(int(i + 1) * rows, T) - 1) * V;
+        near.add(chunked ? apart(ends[i].data(), want.at(i).get<std::vector<double>>())
+                         : apart(ends[i].data(), std::vector<float>(cpu_row, cpu_row + V)));
+      }
+    }
+    const std::string of = chunked ? "the CUDA copy" : "cpu_ref";
+    std::printf("  %s: passes of up to %d rows, %s\n", what.c_str(), FLYX_MAX_ROWS, near.text(of.c_str()).c_str());
+    // Two thirds: where a rounding of float32's turns one of the closest selections, the rows that read it lie further
+    // off.  The float32 recurrence in gdn_chunk's place gives at most half of an entry's rows, a query 1.02 times
+    // itself under a sixth, chunks counted from the pass's start instead of position 0 up to 61% of the long entry's.
+    if (!steps(set)) check(3 * near.near >= 2 * near.rows, what + ": two thirds of the passes' rows near " + of + "'s");
+  }
+}
+
+// CUDA: tokens each alone in a sequence, from a plain round and from a pass of one row, against the golden's CUDA copy.
+// What a step of the MXFP4 set's 8-bit inputs moves reaches nothing after it here, so this is where its formats (Q8_0
+// and MXFP4 on 8-bit inputs) are held to float64: most tokens meet no step.
+void test_alone(const FileSet& set, bool fused) {
+  auto engine = load(set, options(set, "cuda", fused, Mode::kPlain));
+  const Json& alone = set.golden->at("alone");
+  const auto tokens = ints(alone.at("tokens"));
+  const Json& copies = alone.at("cuda").at(set.name);
+  const bool chunked = engine->prefill_align() > 1;
+  for (const bool pass : {false, true}) {
+    const Json& want = copies.at(pass && chunked ? "pass" : "round");
+    Near near;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      const std::vector<float> row =
+          pass ? pass_ends(engine.get(), {tokens[i]}, 1).front() : round_rows(engine.get(), {tokens[i]});
+      near.add(apart(row.data(), want.at(i).get<std::vector<double>>()));
+    }
+    const std::string what = set.label() + " tokens alone, " + (pass ? "a pass" : "a plain round") + " each";
+    std::printf("%s: %s\n", what.c_str(), near.text("the CUDA copy").c_str());
+    check(steps(set) ? 2 * near.near >= near.rows : near.near == near.rows, what + ": the CUDA copy's logits");
   }
 }
 
 // ---- greedy decoding
 
+// `got` against the case's tokens `want`.  With `cpu` (cpu_ref on a set that steps()), tokens that part from them are
+// right where cpu_ref, given the prompt and the tokens got before it, puts each token got no further than `near` below
+// its best one.
+void check_greedy(Engine* cpu, double near, const std::vector<int32_t>& prompt, const SamplingParams& sp,
+                  const std::vector<int32_t>& got, const std::vector<int32_t>& want, const std::string& what) {
+  if (!cpu || got.size() != want.size() || got == want) {
+    check(flyx::test::same_tokens(got, want), what);
+    return;
+  }
+  auto sequence = prompt;
+  sequence.insert(sequence.end(), got.begin(), got.end() - 1);
+  const std::vector<float> rows = round_rows(cpu, sequence);
+  const size_t V = rows.size() / sequence.size();
+  double furthest = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    const float* z = rows.data() + (prompt.size() - 1 + i) * V;
+    std::vector<double> scored(z, z + V);
+    for (size_t j = 0; j < V; ++j)
+      if (const auto n = std::count(got.begin(), got.begin() + std::ptrdiff_t(i), int32_t(j)); n > 0)
+        scored[j] -= sp.presence_penalty + sp.frequency_penalty * double(n);
+    furthest = std::max(furthest, *std::max_element(scored.begin(), scored.end()) - scored[size_t(got[i])]);
+  }
+  const size_t at = size_t(std::mismatch(got.begin(), got.end(), want.begin()).first - got.begin());
+  std::printf("  %s: parts from the case's at token %zu; its tokens at most %.3g below cpu_ref's best, near: %.3g\n",
+              what.c_str(), at, furthest, near);
+  check(furthest <= near, what + ": the case's, or each near cpu_ref's best");
+}
+
 void test_greedy(const FileSet& set, const std::string& backend, bool fused) {
   auto plain = load(set, options(set, backend, fused, Mode::kPlain));
+  const auto cpu =
+      backend == "cuda" && steps(set) ? load(set, options(set, "cpu_ref", true, Mode::kPlain)) : nullptr;
+  const double near = 2 * typical_move(set);  // each of two tokens' logits as far as a typical row's move
   int k = 0;
   for (const Json& c : set.golden->at("cases")) {
     const auto prompt = ints(c.at("prompt")), want = ints(c.at("tokens"));
     const std::string what =
         set.label() + " case " + std::to_string(k++) + " (" + std::to_string(prompt.size()) + " tokens)";
-    check(flyx::test::same_tokens(fresh(plain.get(), prompt, int(want.size())).tokens, want), what + ": greedy tokens");
+    check_greedy(cpu.get(), near, prompt, {}, fresh(plain.get(), prompt, int(want.size())).tokens, want,
+                 what + ": greedy tokens");
     const Json& pen = c.at("penalty");
     if (pen.is_null()) continue;
     SamplingParams sp;
     sp.presence_penalty = pen.at("presence").get<float>();
     sp.frequency_penalty = pen.at("frequency").get<float>();
-    check(flyx::test::same_tokens(fresh(plain.get(), prompt, int(want.size()), sp).tokens, ints(pen.at("tokens"))),
-          what + ": greedy tokens with penalties" + (pen.at("differs").get<bool>() ? " (not those without)" : ""));
+    check_greedy(cpu.get(), near, prompt, sp, fresh(plain.get(), prompt, int(want.size()), sp).tokens,
+                 ints(pen.at("tokens")),
+                 what + ": greedy tokens with penalties" +
+                     (pen.at("differs").get<bool>() ? " (not those without)" : ""));
   }
 }
 
 // ---- MTP
-
-bool launch_on(Engine* e, flyx_plan* p, Session& s, const flyx_gen_params* g, std::string* why) {
-  std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
-  if (!publish_session_decode_home(s, why)) return false;
-  if (e->api()->launch(p, s.seq(), g) == 0) return true;
-  *why = e->api()->last_error();
-  return false;
-}
 
 bool launch_together(Engine* e, const std::vector<flyx_plan*>& plans, const std::vector<Session*>& sessions,
                      const flyx_gen_params* g, std::string* why) {
@@ -480,21 +681,31 @@ void given_rounds(Engine* e, const std::vector<int32_t>& prompt, const std::vect
     std::string err;
     require(publish_session_decode_home(s, &err), err);
   }
-  flyx_round_result last{};
-  for (int i = 0; i < at; i += 32) {  // passes of the load's prefill chunk, the last one's token the prefill's
-    {
-      std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
-      require(api->prefill(e->prefill_plan(), s.seq(), prompt.data() + i, std::min(32, at - i), &g) == 0,
-              api->last_error());
+  // Passes of the load's prefill chunk from position `from` to the prompt's end, the last one's token the prefill's.
+  auto prefill = [&](int from) {
+    flyx_round_result last{};
+    for (int i = from; i < at; i += 32) {
+      {
+        std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+        require(api->prefill(e->prefill_plan(), s.seq(), prompt.data() + i, std::min(32, at - i), &g) == 0,
+                api->last_error());
+      }
+      last = read();
     }
-    last = read();
-  }
-  check(last.tokens[0] == seq[0], what + ": the prefill's token");
-  require(api->checkpoint(s.seq(), 0) == at, "a checkpoint at the prompt's end");
-  flyx_plan* plain = nullptr;
-  for (size_t i = 0; i < e->widths().size(); ++i)
-    if (e->widths()[i] == 0) plain = e->round_plan(i);
-  require(plain != nullptr, "a plain round");
+    check(last.tokens[0] == seq[0], what + ": the prefill's token (from " + std::to_string(from) + ")");
+  };
+  prefill(0);
+  // The checkpoint: at the prompt's end, or where the backend keeps a recurrence at a prefill chunk's boundary alone,
+  // at the last one before it, from which a session prefills the rest again.
+  const int kept = api->checkpoint(s.seq(), 0);
+  std::printf("%s: a checkpoint at %d of %d\n", what.c_str(), kept, at);
+  require(kept == at / e->prefill_align() * e->prefill_align(), "a checkpoint at the last boundary");
+  auto from_checkpoint = [&]() {
+    require(api->restore(s.seq(), 0, kept == at ? seq[0] : prompt[size_t(kept)]) == kept,
+            "restore the prompt's checkpoint");
+    if (kept < at) prefill(kept);
+  };
+  flyx_plan* plain = plain_round(e);
   auto round = [&](flyx_plan* plan, const flyx_gen_params& gp) {
     std::string err;
     require(launch_on(e, plan, s, &gp, &err), err);
@@ -513,7 +724,7 @@ void given_rounds(Engine* e, const std::vector<int32_t>& prompt, const std::vect
     flyx_plan* plan = tree ? e->tree_plan(pick) : e->lookup_plan(pick);
     for (int k : tree ? std::vector<int>{0, 2} : std::vector<int>{0, 1, 2, 3}) {
       if (k > W) continue;
-      require(api->restore(s.seq(), 0, seq[0]) == at, "restore the prompt's checkpoint");
+      from_checkpoint();
       std::vector<int32_t> drafts(static_cast<size_t>(W)), parents(static_cast<size_t>(W), -1);
       for (int j = 0; j < W; ++j) drafts[size_t(j)] = (seq[size_t(1 + std::min(j, 3))] + 1 + j) % V;  // none chosen
       if (tree) {  // node 0 a wrong child of the anchor; nodes 1 -> 2 the path
@@ -545,27 +756,38 @@ void given_rounds(Engine* e, const std::vector<int32_t>& prompt, const std::vect
 
 void test_state(const FileSet& set, const std::string& backend, bool fused) {
   auto plain = load(set, options(set, backend, fused, Mode::kPlain));
-  auto mtp = load(set, options(set, backend, fused, Mode::kMtp));
   auto given = load(set, options(set, backend, fused, Mode::kGiven));
+  // The speculative decoder the reuse checks run beside plain decoding: the MTP, or where it does not run yet (CUDA,
+  // C24) lookup's drafts (rounds of several rows).
+  auto mtp = runs_mtp(backend) ? load(set, options(set, backend, fused, Mode::kMtp)) : nullptr;
+  Engine* spec = mtp ? mtp.get() : given.get();
+  const std::string spec_name = mtp ? "MTP" : "lookup";
   const Json& c = long_case(set);
-  const auto prompt = ints(c.at("prompt")), want = ints(c.at("tokens"));
-  const int N = int(want.size()), V = plain->model().desc().vocab;
+  const auto prompt = ints(c.at("prompt"));
+  const int N = int(c.at("tokens").size()), V = plain->model().desc().vocab;
+  const auto want = fresh(plain.get(), prompt, N).tokens;  // plain decoding's (test_greedy holds them to the case's)
   const std::string what = set.label() + " state";
+  // What follows reads plain decoding's tokens by position: a request that gave fewer (one refused) ends here.
+  check(int(want.size()) == N, what + ": plain decoding's " + std::to_string(N) + " tokens");
+  if (int(want.size()) != N) return;
   given_rounds(given.get(), prompt, want, what);
-  // A checkpoint kept mid-prompt (a message boundary), then a prompt that leaves the first one there: restored, the
-  // rest prefilled, decoding as a fresh session does.
-  for (Engine* e : {plain.get(), mtp.get()}) {
-    const std::string who = what + (e == mtp.get() ? " (MTP)" : "");
-    const int cut = int(prompt.size()) / 2;
-    Session s(e);
-    init(s);
-    gen(s, prompt, 2, {}, nullptr, {}, {cut});
-    auto edited = prompt;
-    edited[size_t(cut)] = edited[size_t(cut)] == 100 ? 101 : 100;
-    const Out o = gen(s, edited, N);
-    check(o.result.usage.reused_tokens == cut && o.tokens == fresh(plain.get(), edited, N).tokens,
-          who + ": a checkpoint kept at " + std::to_string(cut) + " restored (" +
-              std::to_string(o.result.usage.reused_tokens) + " reused), then decoding as a fresh session");
+  // A checkpoint kept mid-prompt (a message boundary), then a prompt that leaves the first one there: restored (from
+  // the last boundary of the backend's prefill chunks before it: every position's on cpu_ref), the rest prefilled,
+  // decoding as a fresh session does.
+  for (Engine* e : {plain.get(), spec}) {
+    const std::string who = what + (e == spec ? " (" + spec_name + ")" : "");
+    for (const int cut : {32, int(prompt.size()) / 2, int(prompt.size()) - 4}) {
+      Session s(e);
+      init(s);
+      gen(s, prompt, 2, {}, nullptr, {}, {cut});
+      auto edited = prompt;
+      edited[size_t(cut)] = edited[size_t(cut)] == 100 ? 101 : 100;
+      const Out o = gen(s, edited, N);
+      check(o.result.usage.reused_tokens == cut / e->prefill_align() * e->prefill_align() &&
+                o.tokens == fresh(plain.get(), edited, N).tokens,
+            who + ": a checkpoint kept at " + std::to_string(cut) + " restored (" +
+                std::to_string(o.result.usage.reused_tokens) + " reused), then decoding as a fresh session");
+    }
     // Continuing from an earlier point of the reply, and an edited last token.
     Session r(e);
     init(r);
@@ -585,25 +807,92 @@ void test_state(const FileSet& set, const std::string& backend, bool fused) {
   // Prompts below the indexer's top_k (dense attention), extended past it (sparse): as a fresh session.
   const int top_k = set.golden->at("top_k").get<int>();
   for (int len : {top_k - 3, top_k, top_k + 1}) {
-    Session s(mtp.get());
+    Session s(spec);
     init(s);
     const std::vector<int32_t> head(prompt.begin(), prompt.begin() + len);
     const std::vector<int32_t> longer(prompt.begin(), prompt.begin() + len + 12);
     const Out a = gen(s, head, 6), b = gen(s, longer, 8);
     check(a.tokens == fresh(plain.get(), head, 6).tokens && b.tokens == fresh(plain.get(), longer, 8).tokens,
           what + ": " + std::to_string(len) + " tokens decoded past top_k " + std::to_string(top_k) + ", then " +
-              std::to_string(longer.size()) + ", the MTP's tokens a fresh plain session's");
+              std::to_string(longer.size()) + ", " + spec_name + "'s tokens a fresh plain session's");
   }
-  // A stop string: the output ends before its first occurrence, plain and with the MTP.
+  // A stop string: the output ends before its first occurrence, plain and speculative.
   const std::string full = plain->tokenizer().decode(want);
   const std::string stop = plain->tokenizer().decode({want.begin() + 10, want.begin() + 12});
-  for (Engine* e : {plain.get(), mtp.get()}) {
+  for (Engine* e : {plain.get(), spec}) {
     Session s(e);
     init(s);
     const Out o = gen(s, prompt, N, {}, nullptr, {stop});
     check(!stop.empty() && o.text == full.substr(0, full.find(stop)) && o.result.stop_string == stop &&
               o.result.usage.finish_reason == FLYX_FINISH_STOP,
-          what + (e == mtp.get() ? " (MTP)" : "") + ": a stop string ends the output before it");
+          what + (e == spec ? " (" + spec_name + ")" : "") + ": a stop string ends the output before it");
+  }
+}
+
+// ---- fusion (CUDA, gate 2)
+
+// What one engine gives on `prompt`: each prefill pass of 32 rows (the load's chunk) and then each of `rounds` plain
+// rounds, its tokens and its last row's logits.
+struct Trail {
+  std::vector<int32_t> tokens;
+  std::vector<float> logits;
+};
+
+Trail trail(Engine* e, const std::vector<int32_t>& prompt, int rounds) {
+  const auto* api = e->api();
+  const int V = e->model().desc().vocab, T = int(prompt.size());
+  Session s(e);
+  init(s);
+  flyx_gen_params g{};
+  g.top_p = 1;
+  Trail t;
+  auto keep = [&]() {
+    flyx_round_result r{};
+    require(api->read(s.seq(), &r) == 0, api->last_error());
+    t.tokens.insert(t.tokens.end(), r.tokens, r.tokens + r.n_tokens);
+    const size_t at = t.logits.size();
+    t.logits.resize(at + size_t(V));
+    require(api->logits(s.seq(), 0, t.logits.data() + at) == 0, api->last_error());
+  };
+  {
+    std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+    std::string err;
+    require(publish_session_decode_home(s, &err), err);
+  }
+  for (int i = 0; i < T; i += 32) {
+    {
+      std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+      require(api->prefill(e->prefill_plan(), s.seq(), prompt.data() + i, std::min(32, T - i), &g) == 0,
+              api->last_error());
+    }
+    keep();
+  }
+  flyx_plan* plain = plain_round(e);
+  for (int r = 0; r < rounds; ++r) {
+    std::string err;
+    require(launch_on(e, plain, s, &g, &err), err);
+    keep();
+  }
+  return t;
+}
+
+// Gate 2: the generic regions (fusion=0: hc_read and hc_write apart, the gated delta product's token set spread into
+// its pseudo-rows, relu2_body's and moe_layer's unfused launches) give the fused regions' bits, on the first case's
+// prompt and the long one's (past a pass and the indexer's top_k), and so their tokens.
+void test_fusion(const FileSet& set) {
+  auto fused = load(set, options(set, "cuda", true, Mode::kPlain));
+  auto generic = load(set, options(set, "cuda", false, Mode::kPlain));
+  const auto& cases = set.golden->at("cases");
+  for (const Json* c : {&cases.at(0), &long_case(set)}) {
+    const auto prompt = ints(c->at("prompt"));
+    const Trail a = trail(fused.get(), prompt, 12), b = trail(generic.get(), prompt, 12);
+    size_t differ = 0;
+    for (size_t i = 0; i < a.logits.size() && i < b.logits.size(); ++i)
+      differ += std::memcmp(&a.logits[i], &b.logits[i], sizeof(float)) != 0;
+    check(a.tokens == b.tokens && a.logits.size() == b.logits.size() && differ == 0,
+          set.label() + " fusion (" + std::to_string(prompt.size()) + " tokens): fusion=0 gives the fused passes' " +
+              "and rounds' tokens and logits bit for bit (" + std::to_string(differ) + " of " +
+              std::to_string(a.logits.size()) + " logits differ)");
   }
 }
 
@@ -674,8 +963,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: nemochonk_e2e_test <nemochonk assets dir> [cuda [unfused|offload]]\n");
     return 2;
   }
-  if (backend == "cuda") {  // C23 (U7) runs the cases on CUDA, C25 the expert placements
-    std::fprintf(stderr, "nemochonk_e2e_test: the CUDA cases are not in this build's test yet\n");
+  if (variant == "offload") {  // C25 runs the expert placements
+    std::fprintf(stderr, "nemochonk_e2e_test: the expert placements are not in this build's test yet\n");
     return 2;
   }
   const bool fused = variant != "unfused";
@@ -683,9 +972,11 @@ int main(int argc, char** argv) {
     const std::vector<FileSet> sets = file_sets(argv[1]);
     for (const FileSet& set : sets) {
       test_logits(set, backend, fused);
+      if (backend == "cuda") test_alone(set, fused);
       test_greedy(set, backend, fused);
-      test_mtp(set, backend, fused);
+      if (runs_mtp(backend)) test_mtp(set, backend, fused);
       test_state(set, backend, fused);
+      if (backend == "cuda" && fused) test_fusion(set);
     }
     test_offload(sets, backend, fused);
     test_vision(sets, backend, fused);

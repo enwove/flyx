@@ -549,9 +549,9 @@ struct GenericWorkspaceDims {
   int moe_inter = 0;
   bool moe_lora = false;
   MoeStageFormats moe_stage{};
-  // ABI 142 (NemoChonk), each at its old meaning until the commit that sizes its mode sets it: the GDN layers' most
-  // delta steps a token (a gated delta product's, 1: the gated delta net's), the DSA indexers' most heads and key
-  // width (0: none), and the latent MoE blocks' widest latent (0: none; sizes their latent rows, moe_kept).
+  // ABI 142 (NemoChonk): the GDN layers' most delta steps a token (a gated delta product's, 1: the gated delta net's),
+  // the DSA indexers' most heads and key width (0: none; size their query rows and the indexed attention's partials,
+  // index_rows), and the latent MoE blocks' widest latent (0: none; sizes their latent rows, moe_kept).
   int gdn_updates = 1;
   int dsa_heads = 0;
   int dsa_dim = 0;
@@ -564,6 +564,12 @@ struct GenericWorkspaceDims {
 inline uint64_t index_score_floats(int tile, int positions, int group) {
   if (tile <= 0 || positions < 0 || group <= 0) return 0;
   return uint64_t(tile) * (uint64_t(positions) / uint64_t(group) + 1);
+}
+
+// An indexer's projected floats a row: QSA's (index_proj), or a DSA indexer's query heads and its head weights, one
+// more head at the key width (as the backends size both).
+inline int index_rows(const GenericWorkspaceDims& d) {
+  return std::max(d.index_proj, d.dsa_dim > 0 ? (1 + d.dsa_heads) * d.dsa_dim : 0);
 }
 
 // Rows a pass's GEMM staging holds: its own, or the HC streams beside an MTP.
@@ -605,7 +611,8 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
   out.prefix = a(gemm_scratch_bytes(s_rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows));
   if (prefill && s_rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0)
     out.prefix += a(d.decode_once_codes_bytes) + a(d.decode_once_scales_bytes);
-  if (d.index_proj > 0 && !overlay) out.prefix += a(r * uint64_t(d.index_proj) * sizeof(float));
+  const int index = index_rows(d);
+  if (index > 0 && !overlay) out.prefix += a(r * uint64_t(index) * sizeof(float));
   if (d.lora > 0) out.prefix += a(r * uint64_t(d.lora) * sizeof(float));
   if (d.lora_part > 0) out.prefix += a(uint64_t(std::min(rows, kLoraEarlyRows)) * uint64_t(d.lora_part) * sizeof(float));
   if (!prefill && d.ple_embed > 0)
@@ -638,6 +645,10 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
     part = std::max(part, attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.qsa_n_heads, d.qsa_head_dim,
                                                    detail::kQsaDecodeSplits));
   }
+  if (d.dsa_heads > 0) {  // a DSA layer's indexed attention (rounds and narrow passes)
+    part = std::max(part, attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.n_heads, d.head_dim,
+                                                   detail::kQsaDecodeSplits));
+  }
   if (prefill && rows > FLYX_MAX_ROWS && d.has_global_attn && d.n_heads > 0 && d.head_dim > 0) {
     const uint64_t split_rows_eff = std::max(7ull * std::min<uint64_t>(r, 736ull), 2ull * r);
     part = std::max(part, split_rows_eff * uint64_t(d.n_heads) * uint64_t(d.head_dim + 2));
@@ -654,9 +665,8 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
     out.h = a(r * uint64_t(d.hidden) * sizeof(float));
     const uint64_t p_bytes = a(slot_p * sizeof(float));
     uint64_t a_bytes = a(slot_a * sizeof(float));
-    if (d.index_proj > 0)
-      a_bytes = std::max(a_bytes,
-                         a(r * uint64_t(d.act) * sizeof(float)) + a(r * uint64_t(d.index_proj) * sizeof(float)));
+    if (index > 0)
+      a_bytes = std::max(a_bytes, a(r * uint64_t(d.act) * sizeof(float)) + a(r * uint64_t(index) * sizeof(float)));
     const uint64_t b_bytes = a(slot_b_non_h * sizeof(float));
     const uint64_t hc_bytes = hc_norm ? a(hc_a_floats * sizeof(float)) + a(hc_norm * sizeof(float)) : 0;
     out.slots = p_bytes + std::max(a_bytes + b_bytes, hc_bytes);

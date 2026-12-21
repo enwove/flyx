@@ -1324,6 +1324,13 @@ if(TARGET flyx-cuda)
   # Rounds of several sequences on a stack of hyper-connections (regions/batch_hc.cpp): fused and generic layers.
   add_test(NAME qwen4exp_cuda_shared COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda shared)
   set_tests_properties(qwen4exp_cuda_shared PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
+  # NemoChonk on CUDA: the logits, greedy and state cases, long prompts among them, with the generic regions (fusion=0)
+  # checked to give the fused regions' bits; and the same cases on fusion=0.
+  add_dependencies(nemochonk_e2e_test flyx-cuda)
+  add_test(NAME nemochonk_cuda COMMAND nemochonk_e2e_test ${nemochonk_assets} cuda)
+  set_tests_properties(nemochonk_cuda PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS "gpu;golden")
+  add_test(NAME nemochonk_cuda_unfused COMMAND nemochonk_e2e_test ${nemochonk_assets} cuda unfused)
+  set_tests_properties(nemochonk_cuda_unfused PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS "gpu;golden")
   flyx_add_golden_test(golden_cuda_qwen3_gguf ARGS cuda qwen3 ${ASSETS}/tiny_qwen3_gguf.gguf FIXTURES gguf_assets)
   flyx_add_golden_test(golden_cuda_qwen3_gguf_lora ARGS cuda qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                        ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
