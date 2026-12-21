@@ -1110,7 +1110,8 @@ void draft_pick_fp4(const float* x, int ldx, const SignHead& h, const uint8_t* Q
 // Tests: decode n words of 8 e2m1 codes into 4 bf16x2 each.
 void fp4_decode_test(const uint32_t* in, uint32_t* out, int n, cudaStream_t st);
 
-// y = x * rsqrt(mean(x^2) + eps) * (offset + w) per row.
+// y = x * rsqrt(mean(x^2) + eps) * (offset + w) per row.  y may be x (ldy == ldx: the rows normed in place); x and y
+// do not overlap otherwise.
 void rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows, int n,
              cudaStream_t st);
 // The same of bf16 rows (a prefill pass's bf16 residual): the values of the float32 rows they convert to.
@@ -1449,7 +1450,7 @@ bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an NVFP4 cache of this shape.
 bool kv_nvfp4_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 
-// YaRN rotary frequency scaling (ABI 76): active when factor > 1.0 (default: inactive / plain RoPE).
+// YaRN rotary frequency scaling (ABI 77): active when factor > 1.0 (default: inactive / plain RoPE).
 struct RopeYaRN {
   double factor = 0.0;
   int orig_ctx = 0;
