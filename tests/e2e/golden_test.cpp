@@ -2614,11 +2614,11 @@ void rows_on_tensor_cores(const std::string& model, const std::string& backend, 
     const char* extra;  // backend options beside `all`
     const char* name;
   };
-  // q and p in the kernel's default parts, in one binary16 part (the default on the 27B's shape), and
+  // q and p in the kernel's default (one binary16 part), in three binary16 parts (rows_attention_parts=3), and
   // q as e4m3 on FP8 tensor cores (binary16 q on GPUs without them)
   const Config configs[] = {{false, "", "binary16"},
                             {true, "", "fp8"},
-                            {true, ",rows_attention_parts=1", "fp8, q and p in one part"},
+                            {true, ",rows_attention_parts=3", "fp8, q and p in three parts"},
                             {true, ",rows_attention_q=fp8", "fp8, q in e4m3"}};
   for (const Config& c : configs) {
     const std::string opt = all + c.extra;

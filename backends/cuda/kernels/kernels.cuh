@@ -168,8 +168,8 @@ struct KernelOptions {
   bool head_fp8 = false;      // the target's output head in FP8 (e4m3 per row; gemm_fp8_skinny)
   bool rows_mma = true;       // decode and verification attention on tensor cores, binary16 caches (attention_rows_mma)
   int rows_mma_from = 8192;   // ... for rows of this many keys or more (by the row's own position; fewer: float32)
-  int rows_mma_parts = 0;     // ... q and p as this many binary16 parts (1 to 3; 0: one where llama.cpp rounds them
-                              // to one binary16 itself, three elsewhere)
+  int rows_mma_parts = 0;     // ... q and p as this many binary16 parts (1 to 3; 0: kernel default -- 1 for dense
+                              // attention_rows_mma at every head dim, 3 for QSA qsa_decode_tc_parts)
   bool rows_mma_q8 = false;   // ... over FP8 caches, q as e4m3 and the scores on FP8 tensor cores
   bool fp8_mma = false;       // FP8 tensor cores summing in float32 (sm_90 and later; not sm_89): set at load
   int act_group = 32;         // measurement: the staging kernels' 8-bit scale covers this many values (64, 128, 256:

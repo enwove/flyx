@@ -20,10 +20,10 @@ constexpr bool kEveryFlashConfig = false;
 constexpr bool kEveryFlashConfig = true;
 #endif
 // Decode and verification attention against the reference: the float32 sums over the keys; with q and p as one
-// binary16 (the tensor-core kernel's default where llama.cpp rounds them so) prefill attention's.
-double rows_tolerance(bool mma, int parts, int nh, int nkv, int hd, int ctx) {
-  // one binary16 part of q and p: asked for, where llama.cpp rounds them so, and always at head dim 512
-  const bool one = mma && (parts == 1 || hd > 256 || (parts == 0 && nh / nkv > 4 && hd >= 256));
+// binary16 (the tensor-core kernel's default at every head dim) prefill attention's.
+double rows_tolerance(bool mma, int parts, int hd, int ctx) {
+  // one binary16 part of q and p: default (parts == 0), explicit parts == 1, and always at head dim 512
+  const bool one = mma && (parts <= 1 || hd > 256);
   return one ? 3e-3 : ctx > 1000 ? 1e-4 : 2e-5;
 }
 
@@ -330,10 +330,10 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
         for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]);
       }
   }
-  // The rows of attention_rows_mma_from's keys or more on the tensor-core rows kernel (at head dim 512 from
-  // min(rows_mma_from, 16384 / nh) keys, one binary16 part of q and p), the others float32 sums over the keys
+  // The rows of attention_rows_mma_from's keys or more on the tensor-core rows kernel (one binary16 part of q and p
+  // by default; at head dim 512 from min(rows_mma_from, 16384 / nh) keys), the others float32 sums over the keys
   const bool tc_rows = window == 0 && ctx + rows >= attention_rows_mma_from(opts(TL), nh, nkv, hd);
-  expect("attention " + tag, down(dout, out.size()), out, rows_tolerance(tc_rows, 0, nh, nkv, hd, ctx));
+  expect("attention " + tag, down(dout, out.size()), out, rows_tolerance(tc_rows, 0, hd, ctx));
   if (window > 0) {  // sliding-window ring buffer (KvRef::ring > 0): bit-identical to flat cache across ring wraps
     const int ring = window + rows + 7;
     const size_t stride = size_t(nkv) * hd;
@@ -377,6 +377,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
     const Choice choices[] = {{"float32 kernels", false, 0, 0},
                               {"tensor cores", true, 0, 0},
                               {"tensor cores from the middle row", true, ctx + rows / 2 + 1, 0},
+                              {"tensor cores, q and p in one part", true, 0, 1},
                               {"tensor cores, q and p in two parts", true, 0, 2},
                               {"tensor cores, q and p in three parts", true, 0, 3}};
     for (const Choice& c : choices) {
@@ -390,7 +391,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
       attention_split(dq, dK, dV, nh, nkv, hd, rows, causal, rows, float(1.0 / std::sqrt(hd)), P, dqkv + nh * hd, ld,
                       doutc, nh * hd, part, splits, LC, 0, window);
       expect(std::string("attention, ") + c.name + " " + tag, down(doutc, out.size()), out,
-             rows_tolerance(c.mma, c.parts, nh, nkv, hd, ctx));
+             rows_tolerance(c.mma, c.parts, hd, ctx));
       if (causal) {
         const Vec all = down(doutc, out.size());
         for (int r = 0; r < rows; ++r)
@@ -432,7 +433,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
     attention(dq, kv, nh, nkv, hd, rows, true, 0, sc, P, dqkv + nh * hd, ld, dpass, nh * hd, part, splits, LS);
     const Vec split_pass = down(dpass, out.size());
     expect("attention(), a prefill pass under attention=split " + tag, split_pass, out,
-           rows_tolerance(tc_rows, 0, nh, nkv, hd, ctx));
+           rows_tolerance(tc_rows, 0, hd, ctx));
     expect("attention(), a prefill pass under attention=split: each row's bits alone " + tag, split_pass, alone, 0);
     Launch LR = TL;
     LR.round_rows = true;
@@ -646,7 +647,8 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
   float* part = dev<float>(attention_partial_floats(rows, nh, hd, splits));
   attention_split(dq, kv, nh, nkv, hd, rows, true, rows, float(1.0 / std::sqrt(hd)), P, dqkv + nh * hd, ld, dout, nh * hd,
                   part, splits, TL);
-  expect("attention, fp8 cache " + tag, down(dout, out.size()), out, ctx > 1000 ? 1e-4 : 2e-5);
+  const bool tc_rows = ctx + rows >= attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  expect("attention, fp8 cache " + tag, down(dout, out.size()), out, rows_tolerance(tc_rows, 0, hd, ctx));
   const Vec all = down(dout, out.size());
   float* dout1 = dev<float>(out.size());
   for (int r = 0; r < rows; ++r)
@@ -660,6 +662,8 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
     };
     const Choice choices[] = {{"tensor cores", 0, 0},
                               {"tensor cores from the middle row", ctx + rows / 2 + 1, 0},
+                              {"tensor cores, q and p in one part", 0, 1},
+                              {"tensor cores, q and p in two parts", 0, 2},
                               {"tensor cores, q and p in three parts", 0, 3}};
     for (const Choice& c : choices) {
       KernelOptions o;
@@ -672,7 +676,7 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       attention_split(dq, kv, nh, nkv, hd, rows, true, rows, float(1.0 / std::sqrt(hd)), P, dqkv + nh * hd, ld, doutc,
                       nh * hd, part, splits, LC);
       expect(std::string("attention, fp8 cache, ") + c.name + " " + tag, down(doutc, out.size()), out,
-             rows_tolerance(true, c.parts, nh, nkv, hd, ctx));
+             rows_tolerance(true, c.parts, hd, ctx));
       const Vec rows_all = down(doutc, out.size());
       for (int r = 0; r < rows; ++r)
         attention_split(dq + size_t(r) * nh * hd, kv, nh, nkv, hd, 1, true, 1, float(1.0 / std::sqrt(hd)), P,
@@ -717,7 +721,7 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       attention_split(dq, kv, nh, nkv, hd, rows, true, rows, float(1.0 / std::sqrt(hd)), P, dqkv + nh * hd, ld, doutc,
                       nh * hd, part, splits, LC);
       expect("attention, fp8 cache, tensor cores, " + how + tag, down(doutc, out.size()), out8,
-             rows_tolerance(true, 0, nh, nkv, hd, ctx));
+             rows_tolerance(true, 0, hd, ctx));
       const Vec rows_all = down(doutc, out.size());
       for (int r = 0; r < rows; ++r)
         attention_split(dq + size_t(r) * nh * hd, kv, nh, nkv, hd, 1, true, 1, float(1.0 / std::sqrt(hd)), P,
@@ -2085,7 +2089,9 @@ void test_attention_tree(int hd, int nh, int nkv, int ctx) {
       LR.round_rows = true;  // a round's rows (a sequence's own buffers): never the prefill kernels
       attention(dq, KvRef{dK, dV, nullptr, nullptr}, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0, dout, row,
                 part, splits, LR, 0, 0, dtree);
-      expect("attention, " + tag, down(dout, want.size()), want, ctx > 1000 ? 1e-4 : 2e-5);
+      const bool tc_rows = ctx + deepest + 1 >= attention_rows_mma_from(opts(LR), nh, nkv, hd);
+      expect("attention, " + tag, down(dout, want.size()), want,
+             rows_tolerance(tc_rows, opts(LR).rows_mma_parts, hd, ctx));
     }
     struct Choice {
       const char* name;

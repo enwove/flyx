@@ -13,10 +13,10 @@
 // probabilities come out keys x queries; movmatrix turns them into the B operand of O^T += V^T P^T.
 //
 // Precision: q and p go into the tensor cores as binary16 parts (the nearest, then the nearest to what is left, ...):
-// three (33 significant bits, more than float32's 24), or one (11, llama.cpp's own) on the shapes
-// where llama.cpp rounds them to one binary16 itself in every row count and context (more than 4 query heads a KV head
-// at head dim 256 or more: its fattn-mma-f16, never its float32 vector kernel); the caches are binary16, so every
-// product is exact, and the sums are float32.  A query vector is first scaled by a power of two (exact) so its largest value is just below
+// one by default at every head dim (11 significant bits, matching prefill's k_flash_prefill and llama.cpp's
+// fattn-mma-f16, validated by Gate 5 KL in docs/design/numerics.md), or two / three (up to 33 significant bits) via
+// rows_attention_parts for HD <= 256 (always one at HD 512); the caches are binary16, so every product is exact, and
+// the sums are float32.  A query vector is first scaled by a power of two (exact) so its largest value is just below
 // 2^14 and its low parts stay normal; p in (0, 1] by 2^14 likewise.  llama.cpp rounds q and p to binary16 in its MMA
 // kernel and keeps them float32 in its vector one (numerics.md).
 //
@@ -488,11 +488,12 @@ void launch_rows_mma_cfg(const float* q, KvRef kv, int nh, int nkv, int rows, bo
   // warp of its own left the SMs idle: one row at 63K tokens on the 5070 Ti ran 4% slower than the float32 kernel).
   const int blocks = ceil_div(rows, rows_per_block);
   const int warps = std::max(FP8 ? kFp8Warps : 1, (rows < rows_per_block ? rows : rows_per_block) * WR);
-  // One part where llama.cpp itself rounds q and p to one binary16 (two before), else
-  // three; rows_attention_parts sets it.  Head dim 512 (Gemma 4's global layers): one, always (a lane's output is 128
-  // floats there; three parts of q would not fit its registers beside them).
+  // One binary16 part by default at every head dim (matching k_flash_prefill and llama.cpp's fattn-mma-f16, backed by
+  // Gate 5 KL measurements in docs/design/numerics.md); rows_attention_parts=2|3 selects multi-part Ozaki splitting
+  // for HD <= 256.  Head dim 512 (Gemma 4's global layers): one, always (a lane's output is 128 floats there; three
+  // parts of q would not fit its registers beside them).
   const int asked = opts(L).rows_mma_parts;
-  const int parts = HD > 256 ? 1 : asked ? asked : G > 4 && HD >= 256 ? 1 : 3;
+  const int parts = HD > 256 ? 1 : asked ? asked : 1;
   // q as e4m3 over FP8 caches where asked: on FP8 tensor cores where their sums are float32's
   // (fp8_mma), else the same e4m3 query vector on the binary16 ones.
   const bool asked_q8 = FP8 && opts(L).rows_mma_q8, q8 = asked_q8 && opts(L).fp8_mma;
