@@ -1209,11 +1209,13 @@ if(TARGET flyx-cuda)
   set_tests_properties(cuda_wide_head PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # Rounds of several sequences of more than 16 rows in all (wide=1: up to 64, a sequence's own round 16 at most):
   # every sequence its twin's ring entries, rows of the head's logits and checkpoint bytes, its tokens plain
-  # decoding's, and the model's own count saying their rows ran together.  Lookup rounds, a drafter's (the MTP layer,
-  # DFlash2, EAGLE-4) and plain decoding, by requests that sample, carry penalties, stop and choose under a mask, on
-  # bf16, NVFP4 and packed linears, gated delta nets, experts and adapters; a model whose packed head takes binary16
-  # inputs keeps 16 rows.  A batch of more rows than a round holds is refused.  The backend is linked in: the count is
-  # its structures'.
+  # decoding's, and the model's own count saying their rows ran together, rounds of them from a graph.  Lookup rounds,
+  # a drafter's (the MTP layer, DFlash2, EAGLE-4, DSpine, DFlash, Gemma 4's assistant; sixteen sequences that all
+  # draft; rounds in flight unread) and plain decoding, by requests that sample, carry penalties, stop and choose under
+  # a mask, on bf16, NVFP4 and packed linears (the exact SwiGLU of 8-bit inputs among them), gated delta nets, experts,
+  # Gemma 4's layers and adapters; a model whose packed head takes binary16 inputs keeps 16 rows, and so does an NVFP4
+  # model without the wide option.  A batch of more rows than a round holds is refused.  The backend is linked in: the
+  # count is its structures'.
   add_executable(cuda_wide_batch_test backends/cuda/wide_batch_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_wide_batch_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_wide_batch cuda_wide_batch_test ${ASSETS})

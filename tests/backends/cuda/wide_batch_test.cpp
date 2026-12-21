@@ -5,27 +5,41 @@
 // is read from its structures (BatchRounds).
 //   - Every sequence gets, round after round, what its twin gets, which runs the same rounds alone: its ring entry
 //     (tokens, drafts, accepted count, position, stop), every row of the head's logits of a round without a drafter,
-//     bit for bit (numerics.md: R), and at the end the bytes of its checkpoint.  Its tokens are plain decoding's by
-//     its own request (a round of several rows may end past the request's limit, where plain decoding has stopped).
-//   - The sequences: lookup rounds of 15, 7 and 3 given drafts, a drafter's rounds and plain decoding, by requests
-//     that are greedy, sample by a seed, carry penalties, stop at a limit part way (and stay in the rounds after
-//     that), and choose each round's first token under a mask.  Rounds of 37 rows, some of them each sequence's own
-//     launch between the rounds with the others; of 64 rows, the most; of sixteen sequences (61 rows); and of 16 rows
-//     and fewer, as on any model.
-//   - A sequence's own round of more than FLYX_MAX_ROWS rows shares none: two such sequences run one after the
-//     other, each what it is alone.
-//   - A batch of more rows than any round holds (80), or of more sequences than a round's tables (17), is refused
-//     before any sequence's round went out: nothing is pending, and the rounds launched one by one after it are the
-//     twins'.
+//     bit for bit (numerics.md: R), and at the end the bytes of its checkpoint.  All it says is plain decoding's by
+//     its request, the request's limit left out (a round of several rows may end past the limit, where plain decoding
+//     under it has stopped), and once stopped it gets no token in the rounds after.
+//   - The model's count says each batch's rows ran together, and of a batch launched twelve times that rounds came
+//     from its graph (BatchRounds::kGraphWarmHits; every model here has a graph that takes its batches).
+//   - Every model without a drafter: lookup rounds of 7 and 3 beside two plain ones (14 rows, as on any model); of
+//     15, 7, 7 and 3 beside a plain one (37 rows), every fourth round each sequence's own launch between the rounds
+//     with the others; four of 15 (64 rows, the most).  Their requests are greedy, sample by a seed, carry a presence
+//     penalty, stop at a limit part way (and stay in the rounds after that), and choose each round's first token
+//     under a mask.
+//   - Every model with a drafter (its narrowest chain is one draft or three): that chain and its widest of 7 drafts
+//     at most beside a lookup round of 3 and a plain one (15 rows or 17); those chains, some drafting by an oracle
+//     (drafts accepted), beside lookup rounds of 15 and 7 and a plain one (43 rows or 45), every fourth round each
+//     sequence's own; sixteen sequences that all draft their narrowest chain (32 rows or 64); and five sequences'
+//     rounds launched again while the rounds before are unread, two a sequence in flight (27 rows or 29,
+//     rounds_in_flight).
+//   - The tiny Qwen3, the tiny Qwen3.5's NVFP4 copy and the tiny Gemma 4's NVFP4 copy besides (ModelCase::every):
+//     sixteen sequences, three of them lookup rounds of 15 (61 rows).  Two sequences whose own rounds are 32 rows run
+//     one after the other, each what it is alone, its tokens plain decoding's.  A batch of more rows than any round
+//     holds (80), or of more sequences than a round's tables (17), is refused before any sequence's round went out:
+//     nothing is pending, and the rounds launched one by one after it are the twins'.
 // The models: bf16 linears (the tiny Qwen3), NVFP4 linears (the tiny Llama's NVFP4 copy), packed GGML blocks with
-// inputs in 8 bits (a tiny Qwen3 of Q8_0 blocks), a gated delta net beside attention (the tiny Qwen3.5, its NVFP4
-// copy and the one of 128-wide heads), experts beside attention (the tiny gpt-oss at gpt-oss's head dimension), the
-// tiny Qwen3.5's MTP layer and its DFlash2 drafter drafting, an EAGLE-4 drafter, and adapters beside the linears (a
+// inputs in 8 bits (a tiny Qwen3 of Q8_0 blocks; with the MLP's gate|up and down as one exact SwiGLU the tiny Qwen3 of
+// Q4_K blocks, and the Q8_0 one under moe_situ=exact), a gated delta net beside attention (the tiny Qwen3.5, its NVFP4
+// copy and the one of 128-wide heads), experts beside attention (the tiny gpt-oss at gpt-oss's head dimension), Gemma
+// 4 (the tiny Gemma 4 E, the tiny Gemma 4's NVFP4 copy, whose MLPs' down projections read a K that is no multiple of
+// 64, and the tiny Gemma 4 MoE), drafters drafting (the tiny Qwen3.5's MTP layer and its DFlash2 drafter, EAGLE-4
+// beside bf16 linears and beside NVFP4 ones, DSpine, DFlash, a DFlash2 drafter of blocks of 8 whose chains are drafted
+// in groups, Gemma 4's assistant on the tiny Gemma 4 E and on the NVFP4 copy), and adapters beside the linears (a
 // PEFT adapter on the tiny Qwen3.5's attention, MLP and gated delta nets; the tiny Llama's NVFP4 copy with the file's
 // own).  A head of packed blocks with binary16 inputs scores 16 rows at a time (wide_head_test.cpp): its model's
 // rounds of several sequences hold FLYX_MAX_ROWS rows in all, and a batch of more runs one sequence after the other,
-// each what it is alone.  Each model's backend says those rows (flyx_backend_api::batch_rows), and its engine plans
-// by them.
+// each what it is alone.  So do an NVFP4 model's without the wide option, whether or not its sequences' own rounds
+// are wide (default_rounds, the tiny Qwen3.5's NVFP4 copy).  Each model's backend says those rows
+// (flyx_backend_api::batch_rows), and its engine plans by them.
 //   wide_batch_test <the tiny models' directory>
 #include <algorithm>
 #include <cstddef>
@@ -430,8 +444,8 @@ void model_rounds(const std::string& dir, const ModelCase& c) {
   }
   batch_rounds(e.get(), sixteen, wide_rounds,
                c.what + ": sixteen sequences, three of them lookup rounds of 15 (61 rows)");
-  // A sequence's own round of more than FLYX_MAX_ROWS rows takes the generic layers 16 rows at a time: no round with
-  // another sequence's.
+  // A sequence's own round of more than FLYX_MAX_ROWS rows shares none (plans_share): a sequence's choice, its
+  // accept and its own state's kernels take a round's rows, not a wide round's.
   batch_rounds(e.get(), {{p1, 31, true, greedy}, {p2, 31, true, seeded}}, Rounds{4, 0, false},
                c.what + ": two lookup rounds of 31 (64 rows, 32 a sequence), one after the other");
   for (int i = 0; i < 5; ++i) eighty.push_back({seeded_prompt(8 + 3 * i, 15 + 11 * i, 7 + 2 * i), 15, true, greedy});
