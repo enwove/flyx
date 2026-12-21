@@ -3,9 +3,10 @@
 // embedding, NemoChonk's attention at test sizes, a head) with random weights gives, prefilled, every row's logits as
 // backend_abi.h's flyx_attn_block says, computed here from that text alone: a row's index key written before its
 // scores (its own competes), every position while there are no more than token_budget, else the token_budget best
-// positions by score, equal scores to the earlier one.  With index keys of 16 and of 32 bits, in one pass and in two
-// (the second's rows score the first's keys, kept in the INDEXER state); and the rows past the budget do read fewer
-// positions (their logits are not dense attention's).
+// positions by score, equal scores to the earlier one, and the out projection's bias where the block has one.  With
+// index keys of 16 and of 32 bits, without and with an output bias, in one pass and in two (the second's rows score
+// the first's keys, kept in the INDEXER state); and the rows past the budget do read fewer positions (their logits are
+// not dense attention's).
 //
 //   cpu_ref_dsa_test [BACKEND]   (cpu_ref; cuda: the CUDA backend's float32 kernels on weights whose values are bf16
 //                                 values, which it holds exactly, and its binary16 K/V cache, against the same text)
@@ -115,9 +116,9 @@ std::vector<Vec> expected(const DsaModel& m, const std::vector<int32_t>& tokens,
       for (size_t s = 0; s < at.size(); ++s)
         for (int j = 0; j < hd; ++j) o[size_t(i) * hd + j] += e[s] / sum * v[size_t(at[s])][size_t(j)];
     }
-    const Vec y = times(m, a.o, o);
+    const Vec y = times(m, a.o, o), bias = a.o_b >= 0 ? tensor_of(m, a.o_b) : Vec(size_t(H), 0.0);
     Vec out(H), hn(H);
-    for (int c = 0; c < H; ++c) out[size_t(c)] = x[size_t(c)] + y[size_t(c)];
+    for (int c = 0; c < H; ++c) out[size_t(c)] = x[size_t(c)] + y[size_t(c)] + bias[size_t(c)];
     flyx::ops::rmsnorm(out.data(), tensor_of(m, head.norm.w).data(), H, head.norm.eps, head.norm.offset, hn.data());
     logits.push_back(times(m, head.w, hn));
   }
@@ -151,63 +152,65 @@ int main(int argc, char** argv) {
   prefill.max_rows = kTokens;
   prefill.n_nodes = 3;
   prefill.nodes = nodes;
-  for (int bits : {16, 32}) {
-    DsaModel model;
-    std::uniform_real_distribution<float> value(-0.25f, 0.25f);
-    for (std::vector<float>& t : model.data)  // in place: the views keep pointing at them
-      for (float& e : t) e = float32 ? float(flyx::ops::round_bf16(value(rng))) : value(rng);
-    model.attn().index_key_bits = bits;
-    const std::string with = "keys of " + std::to_string(bits) + " bits";
-    const std::vector<Vec> want = expected(model, tokens, false, float32),
-                           dense = expected(model, tokens, true, float32);
-    flyx_open_options opts{};
-    flyx_bmodel* bm = nullptr;
-    flyx_plan* plan = nullptr;
-    flyx::test::cpu_ref::Placed placed;
-    std::string placing;
-    if (api->open(&model.desc, &opts, &bm) == 0 && float32)
-      placing = flyx::test::cpu_ref::place_resident(
-          api, bm, {DsaModel::kEmbed, kTokens, 1, kTokens + FLYX_MAX_ROWS}, &placed);
-    if (!bm || !placing.empty() || api->lower(bm, &prefill, &plan) != 0) {
-      check(false, with + ": the model opens and its prefill lowers (" + (placing.empty() ? api->last_error() :
-                                                                                             placing) + ")");
-      if (bm) api->close(bm);
-      continue;
-    }
-    // Rows [first, first + n) of one sequence, prefilled in passes of the given sizes, against want's.
-    auto run = [&](std::initializer_list<int> passes, const std::string& what) {
-      flyx_seq* seq = nullptr;
-      if (api->seq_new(bm, kTokens + FLYX_MAX_ROWS, &seq) != 0) return check(false, what + ": a sequence"), void();
-      int first = 0;
-      double worst = 0, from_dense = 0;
-      bool ok = true;
-      for (int n : passes) {
-        ok = ok && (!float32 || api->enter_prefill(bm, placed.prefill.c_pass()) == 0);
-        ok = ok && api->prefill(plan, seq, tokens.data() + first, n, nullptr) == 0;
-        std::vector<float> got(DsaModel::kVocab);
-        for (int r = 0; ok && r < n; ++r) {
-          ok = api->logits(seq, r, got.data()) == 0;
-          const size_t p = size_t(first + r);
-          for (int i = 0; ok && i < DsaModel::kVocab; ++i) {
-            worst = std::max(worst, std::abs(double(got[size_t(i)]) - want[p][size_t(i)]));
-            if (int(p) >= DsaModel::kBudget)
-              from_dense = std::max(from_dense, std::abs(want[p][size_t(i)] - dense[p][size_t(i)]));
-          }
-        }
-        first += n;
+  for (int bits : {16, 32})
+    for (bool bias : {false, true}) {
+      DsaModel model;
+      std::uniform_real_distribution<float> value(-0.25f, 0.25f);
+      for (std::vector<float>& t : model.data)  // in place: the views keep pointing at them
+        for (float& e : t) e = float32 ? float(flyx::ops::round_bf16(value(rng))) : value(rng);
+      model.attn().index_key_bits = bits;
+      if (bias) model.attn().o_b = model.o_bias;
+      const std::string with = "keys of " + std::to_string(bits) + " bits" + (bias ? ", an output bias" : "");
+      const std::vector<Vec> want = expected(model, tokens, false, float32),
+                             dense = expected(model, tokens, true, float32);
+      flyx_open_options opts{};
+      flyx_bmodel* bm = nullptr;
+      flyx_plan* plan = nullptr;
+      flyx::test::cpu_ref::Placed placed;
+      std::string placing;
+      if (api->open(&model.desc, &opts, &bm) == 0 && float32)
+        placing = flyx::test::cpu_ref::place_resident(
+            api, bm, {DsaModel::kEmbed, kTokens, 1, kTokens + FLYX_MAX_ROWS}, &placed);
+      if (!bm || !placing.empty() || api->lower(bm, &prefill, &plan) != 0) {
+        check(false, with + ": the model opens and its prefill lowers (" + (placing.empty() ? api->last_error() :
+                                                                                               placing) + ")");
+        if (bm) api->close(bm);
+        continue;
       }
-      const std::string why = ok ? "" : std::string(" (") + api->last_error() + ")";
-      check(ok, what + ": prefilled, every row's logits read" + why);
-      check(ok && worst <= kTol, what + ": every row as backend_abi.h's DSA gives it (worst " + sci(worst) +
-                                     " apart)");
-      check(from_dense > 1e-3, what + ": the rows past the budget read fewer positions than dense attention (" +
-                                   sci(from_dense) + " apart)");
-      api->seq_free(seq);
-    };
-    run({kTokens}, with + ", one pass");
-    run({5, kTokens - 5}, with + ", two passes");
-    api->plan_free(plan);
-    api->close(bm);
-  }
+      // Rows [first, first + n) of one sequence, prefilled in passes of the given sizes, against want's.
+      auto run = [&](std::initializer_list<int> passes, const std::string& what) {
+        flyx_seq* seq = nullptr;
+        if (api->seq_new(bm, kTokens + FLYX_MAX_ROWS, &seq) != 0) return check(false, what + ": a sequence"), void();
+        int first = 0;
+        double worst = 0, from_dense = 0;
+        bool ok = true;
+        for (int n : passes) {
+          ok = ok && (!float32 || api->enter_prefill(bm, placed.prefill.c_pass()) == 0);
+          ok = ok && api->prefill(plan, seq, tokens.data() + first, n, nullptr) == 0;
+          std::vector<float> got(DsaModel::kVocab);
+          for (int r = 0; ok && r < n; ++r) {
+            ok = api->logits(seq, r, got.data()) == 0;
+            const size_t p = size_t(first + r);
+            for (int i = 0; ok && i < DsaModel::kVocab; ++i) {
+              worst = std::max(worst, std::abs(double(got[size_t(i)]) - want[p][size_t(i)]));
+              if (int(p) >= DsaModel::kBudget)
+                from_dense = std::max(from_dense, std::abs(want[p][size_t(i)] - dense[p][size_t(i)]));
+            }
+          }
+          first += n;
+        }
+        const std::string why = ok ? "" : std::string(" (") + api->last_error() + ")";
+        check(ok, what + ": prefilled, every row's logits read" + why);
+        check(ok && worst <= kTol, what + ": every row as backend_abi.h's DSA gives it (worst " + sci(worst) +
+                                       " apart)");
+        check(from_dense > 1e-3, what + ": the rows past the budget read fewer positions than dense attention (" +
+                                     sci(from_dense) + " apart)");
+        api->seq_free(seq);
+      };
+      run({kTokens}, with + ", one pass");
+      run({5, kTokens - 5}, with + ", two passes");
+      api->plan_free(plan);
+      api->close(bm);
+    }
   return flyx::test::finish(float32 ? "cpu_ref_dsa_test " + eo.backend : std::string("cpu_ref_dsa_test"));
 }

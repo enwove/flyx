@@ -562,13 +562,13 @@ inline const std::vector<GdpRuleCase>& gdp_rule_cases() {
 
 // An attention block with DeepSeek's lightning indexer (ABI 142 index_mode DSA) as NemoChonk's has it, at these tests'
 // sizes (MQA without rotary, 2 index heads of 16, a budget of 4 positions), between an embedding and a head, with its
-// K/V and INDEXER states; and spare tensors of the shapes its rule cases (dsa_cases) set.
+// K/V and INDEXER states; and spare tensors of the shapes its rule cases (dsa_cases) and runs set.
 struct DsaModel : OneBlock {
   enum { kEmbed, kAttn, kHead, kBlocks };
   enum { kKv, kIndexer, kStates };
   static constexpr int kVocab = 16, kIndexHeads = 2, kIndexDim = 16, kBudget = 4;
   std::vector<flyx_block> blocks = std::vector<flyx_block>(kBlocks);
-  int head_norm = -1, index_norm = -1, sinks = -1;  // [kHead], [kIndexDim], [n_heads]
+  int head_norm = -1, index_norm = -1, sinks = -1, o_bias = -1;  // [kHead], [kIndexDim], [n_heads], [kHidden]
   flyx_lora q_adapter{};
 
   DsaModel() {
@@ -604,6 +604,7 @@ struct DsaModel : OneBlock {
     index_norm = tensor(kIndexDim);
     sinks = tensor(2);
     q_adapter = adapter(kHidden, 2 * kHead);
+    o_bias = tensor(kHidden);
     states.resize(kStates);
     states[kKv] = kv_state();
     states[kIndexer].kind = FLYX_STATE_INDEXER;
@@ -632,6 +633,7 @@ inline const std::vector<DsaCase>& dsa_cases() {
   static const std::vector<DsaCase> cases = {
       {"NemoChonk's DSA attention", [](M&) {}, nullptr},
       {"its index keys kept in float32", [](M& m) { m.attn().index_key_bits = 32; }, nullptr},
+      {"DSA beside an output bias", [](M& m) { m.attn().o_b = m.o_bias; }, nullptr},
       {"an index mode past DSA", [](M& m) { m.attn().index_mode = 2; }, rules::kIndexMode},
       {"DSA without an indexer", [](M& m) { m.attn().has_indexer = 0; }, rules::kDsaIndexer},
       {"DSA without head weights", [](M& m) { m.attn().index_w = -1; }, rules::kDsaIndexW},

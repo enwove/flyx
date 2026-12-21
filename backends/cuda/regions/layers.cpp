@@ -2162,9 +2162,9 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                               can_stage_lin(a.w_out, nh * hd, R, L);
     if (qsa_round_seq(ps, a, rv.b.proj, rv.ld_proj, rv.b.index_proj, rv.b.qbuf, rv.b.act, rv.b.part, L,
                       may_stage_q8))
-      gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
+      gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
     else
-      gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
+      gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
     return;
   }
   // A prompt pass of more rows than the cache's sliding-window ring holds past its window (a temporary plan's) writes
@@ -2333,8 +2333,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                           qsa_stage_q8);
       }
     }
-    if (qsa_stage_q8) gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
-    else gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
+    if (qsa_stage_q8) gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
+    else gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L, a.o_b);
     return;
   }
   // The attention writes the out projection's input itself where split_out puts it: for weights that take no 8-bit
