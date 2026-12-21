@@ -593,6 +593,13 @@ struct RowNeeds {
   // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
   // (wide=auto)
   bool fp4 = false;
+  // any linear layer (target or drafter) NVFP4: a round set's scratch reserves the split TMA GEMM's partial sums
+  // (Scratch::fp4_parts = gemm_tuning_nvfp4_split_floats(tuning)) so split = 1 rules dispatch on hybrid, MoE, and
+  // GGML targets with NVFP4 drafters as well as pure NVFP4 stacks
+  bool fp4_lin = false;
+  // an MoE block's shared expert uses NVFP4 weights: shared_gu/shared_down can run on the main stream while
+  // gather_side copies into own.gathered, so fp4_parts must not share the transient pool with own.gathered
+  bool moe_shared_fp4 = false;
   bool dspark = false;
   // Where q8's 8-bit staging comes from, for the prefill workspace floor (prefill_workspace_minimum): a target
   // block's linears or expert banks (q8_target: what the file's own activations, and so a model's generic sizing,
