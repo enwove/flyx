@@ -1168,9 +1168,9 @@ struct flyx_bmodel : ModelAllocations {
   // a wide round over the 16 before them.
   int head_once_rows = FLYX_MAX_ROWS;
   // The rows a round of several sequences holds in all (batch_row_limit, at open; the ABI's batch_rows):
-  // head_once_rows where run_batch's own blocks run the rounds (the rows lie in the lead sequence's row buffers, and
-  // every sequence chooses among its rows of the lead's logits), FLYX_MAX_ROWS on a stack of a shared round and where
-  // the model has what only a stack runs.
+  // head_once_rows where run_batch's own blocks run the rounds and the option asks for wide rounds, wide=1 (the rows
+  // lie in the lead sequence's row buffers, and every sequence chooses among its rows of the lead's logits),
+  // FLYX_MAX_ROWS under wide=auto, on a stack of a shared round and where the model has what only a stack runs.
   int batch_rows = FLYX_MAX_ROWS;
   // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
   // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.

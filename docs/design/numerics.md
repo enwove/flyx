@@ -140,13 +140,13 @@ past 16 rows its GEMM is a prompt pass's, which adds a row's products in another
 round are written over the 16 before them in the session's logits.
 
 A round of several sequences (`launch_batch`) holds up to `flyx_bmodel::batch_rows` rows in all, each sequence's own
-round 16 at most: 16 on a stack of a shared round (and on a model with what only a stack runs), else the rows a wide
-round's head scores at once (`head_once_rows`), which the lead sequence's row buffers and logits hold.  Past 16 rows
-in all its rows' nodes run the generic regions as a wide round's do, on the GEMMs above, and what reads a sequence's
-own state (attention, the gated delta net's convolution and recurrence, the choice, the accept, the commit, the
-drafter's context) runs on that sequence's rows with the kernels of its round alone: every row has the bits of its
-sequence's own round (R, F).  `cuda_wide_batch` holds each sequence's ring entries, logits and checkpoint in such
-rounds to its rounds alone.
+round 16 at most: 16 on a stack of a shared round (and on a model with what only a stack runs) and without the
+backend option `wide=1`, else the rows a wide round's head scores at once (`head_once_rows`), which the lead
+sequence's row buffers and logits hold.  Past 16 rows in all its rows' nodes run the generic regions as a wide
+round's do, on the GEMMs above, and what reads a sequence's own state (attention, the gated delta net's convolution
+and recurrence, the choice, the accept, the commit, the drafter's context) runs on that sequence's rows with the
+kernels of its round alone: every row has the bits of its sequence's own round (R, F).  `cuda_wide_batch` holds each
+sequence's ring entries, logits and checkpoint in such rounds to its rounds alone.
 
 The unified loader budgets the target and selected drafters together. A failed load cannot substitute a different drafter or switch to the retired CPU expert path. For the same prompt and settings, speculative decoding must reproduce plain decoding's greedy tokens and its sampled tokens at a fixed seed.
 

@@ -849,13 +849,15 @@ bool needs_stack(const flyx_bmodel* m) {
          m->need.ple_embed > 0 || m->drafters.has(DrafterKind::kDSpark);
 }
 
-// On run_batch's own blocks, the rows a wide round's head scores at once (flyx_bmodel::head_once_rows): the rows lie
-// in the lead sequence's row buffers, which hold a wide round's, each sequence chooses among its rows of the lead's
-// logits, which hold as many, and past FLYX_MAX_ROWS rows the rows' nodes run as a wide round's (run_batch).  A
-// stack's rounds hold FLYX_MAX_ROWS (its tables of a round, its fused nodes' staged rows), and so does a model with
-// what only a stack runs, whose rounds run one after the other.
+// On run_batch's own blocks, where the option asks for wide rounds (wide=1), the rows a wide round's head scores at
+// once (flyx_bmodel::head_once_rows): the rows lie in the lead sequence's row buffers, which hold a wide round's, each
+// sequence chooses among its rows of the lead's logits, which hold as many, and past FLYX_MAX_ROWS rows the rows'
+// nodes run as a wide round's (run_batch).  FLYX_MAX_ROWS under wide=auto, whose rule (settle_rows) is of a
+// sequence's own lookup rounds: the rounds of several sequences keep their fused nodes there.  A stack's rounds hold
+// FLYX_MAX_ROWS (its tables of a round, its fused nodes' staged rows), and so does a model with what only a stack
+// runs, whose rounds run one after the other.
 int batch_row_limit(const flyx_bmodel* m, const SharedStack* stack) {
-  return stack || needs_stack(m) ? FLYX_MAX_ROWS : m->head_once_rows;
+  return stack || needs_stack(m) || m->opt.wide != 2 ? FLYX_MAX_ROWS : m->head_once_rows;
 }
 
 // Whether the model's paged weights are on the device under the live decode plan, for a round of several sequences:
