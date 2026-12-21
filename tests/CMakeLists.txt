@@ -912,8 +912,10 @@ add_test(NAME scheduler_seq_refused COMMAND scheduler_test ${ASSETS}/tiny.flyx c
 # Rounds of several sessions as each session's alone: none past a request's max_new_tokens, and a reply's opening
 # round masked where its grammar allows one token there.
 add_test(NAME scheduler_batch_limits COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref batch-limits)
-# The rows of a round of several sessions are the backend's (batch_rows): FLYX_MAX_WIDE_ROWS of them in a call to a
-# backend that says so, each session's round FLYX_MAX_ROWS at most; FLYX_MAX_ROWS to one that says that.
+# The rows of a round of several sessions are the backend's (batch_rows), FLYX_MAX_ROWS at least and
+# FLYX_MAX_WIDE_ROWS at most by the engine: FLYX_MAX_WIDE_ROWS of them in a call, at most, to a backend that says so,
+# each session's round FLYX_MAX_ROWS at most; two sessions' rounds to one that says 40; FLYX_MAX_ROWS to one that
+# says that.
 add_test(NAME scheduler_batch_width COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref batch-width)
 # Raw prompts of different clients (the same text, or one extending another's) each run to their own end; a shared
 # conversation id replaces.

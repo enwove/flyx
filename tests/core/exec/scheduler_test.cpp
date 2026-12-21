@@ -1458,7 +1458,9 @@ int launch_batch(flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params*
     }
   }
   // The reference backend takes FLYX_MAX_ROWS rows a call and runs a call's rounds a sequence at a time: so do the
-  // rounds of a call of more rows go to it, up to this backend's width.  A mode's checks allow no refusal.
+  // rounds of a call of more rows go to it, up to this backend's width, a launch each.  That does not keep
+  // launch_batch's failure contract (it fails only before any sequence's round went out): a launch that failed here
+  // would fail the call with the rounds before it out.  A mode's checks allow no refusal.
   int rc = 0;
   if (rows <= FLYX_MAX_ROWS || rows > width) {
     rc = cpu->launch_batch(p, s, g, n);
@@ -1729,12 +1731,20 @@ void check_batch_limits(const char* model, EngineOptions eo, SchedulerOptions so
         "drafted == plain: the grammar's request and the two beside it");
 }
 
-// The rows of a round of several sessions are the backend's (batch_rows, through Engine::batch_rows to plan_batches).
-// Every session's round is MTP's widest (--cycle: none to choose), and one session more than FLYX_MAX_WIDE_ROWS rows
-// hold of them start beside one another.  A backend that says FLYX_MAX_WIDE_ROWS is asked for rounds of that many
-// rows in all, the sessions they hold in one call and the last one's in the next; a backend that says FLYX_MAX_ROWS
-// for no more than those.  No call is refused, and each reply is its own alone.
+// The rows of a round of several sessions are the backend's (batch_rows, through Engine::batch_rows to plan_batches),
+// FLYX_MAX_ROWS at least and FLYX_MAX_WIDE_ROWS at most: the engine of a backend that says kWidthBelow plans rounds
+// of FLYX_MAX_ROWS, of one that says kWidthAbove of FLYX_MAX_WIDE_ROWS.  Every session's round is the MTP layer's
+// chain of FLYX_MAX_ROWS - 1 drafts, the engine's one round (--width: none to choose), and one session more than a
+// call holds of them start beside one another.  A backend that says FLYX_MAX_WIDE_ROWS is asked for rounds of that
+// many rows in all, the sessions they hold in a call (four); one that says kWidthBetween for the two sessions' its
+// rows hold, not for FLYX_MAX_WIDE_ROWS; one that says FLYX_MAX_ROWS for one session's.  No call is refused, each
+// reply is its own alone, and every session runs kWidthRounds rounds at least (a reply of kWidthTokens tokens, a
+// round each where the drafter's drafts are rejected, as the tiny model's mostly are): the sessions are in their
+// rounds beside one another whichever pass each one's first went out in.
 constexpr int32_t kWidthToken = 41;  // the first request's prompt, the next one's the next token
+constexpr int kWidthBelow = 8, kWidthBetween = 40, kWidthAbove = 100;  // rows a backend says besides the two bounds
+constexpr int kWidthPrompt = 16;                                       // a prompt's tokens: one pass
+constexpr int kWidthTokens = 6, kWidthRounds = 3;  // a reply's tokens, and the rounds a session's reply is held to
 void check_batch_width(const char* model, EngineOptions eo, SchedulerOptions so) {
   std::unique_ptr<os::DynLib> lib;
   flyx_device_info device{};
@@ -1745,37 +1755,41 @@ void check_batch_width(const char* model, EngineOptions eo, SchedulerOptions so)
   eo.backend = "test-host-kv";
   eo.speculative = true;
   eo.drafter = "mtp";
+  eo.width = FLYX_MAX_ROWS - 1;
   eo.lookup = false;
   eo.lookup_given = true;
   eo.adaptive = false;
-  int rows = 0;  // of the drafter's widest round
+  const int rows = FLYX_MAX_ROWS;  // of the engine's round
   {
+    watch::width = kWidthBelow;
     Engine e;
-    if (!e.load(model, eo, &err)) return check(false, "load for the drafter's rounds: " + err);
-    for (size_t i = 0; i < e.widths().size(); ++i)
-      if (e.round_drafters()[i] >= 0 && e.widths()[i] + 1 > rows) {
-        rows = e.widths()[i] + 1;
-        eo.cycle = {i};
-      }
+    if (!e.load(model, eo, &err)) return check(false, "load for the drafter's round: " + err);
+    if (e.widths().size() != 1 || e.width() + 1 != rows)
+      return check(false, "--width " + std::to_string(rows - 1) + ": " + std::to_string(e.widths().size()) +
+                              " rounds, the widest of " + std::to_string(e.width() + 1) + " rows");
+    check(e.batch_rows() == FLYX_MAX_ROWS,
+          "a backend whose rounds of several sequences hold " + std::to_string(kWidthBelow) +
+              " rows: the engine plans them of " + std::to_string(e.batch_rows()));
   }
-  if (rows < FLYX_MAX_ROWS / 2) return check(false, "the drafter's widest round: " + std::to_string(rows) + " rows");
-  const int sessions = FLYX_MAX_WIDE_ROWS / rows + 1;
-  so.max_sessions = sessions;
-  // Three rounds each at least, and many more where the drafter's drafts are mostly rejected, as the tiny model's are
-  // (the checks say the fewest of a session): every session is in its rounds long before the first one's reply ends.
-  const int kTokens = 2 * FLYX_MAX_ROWS + 8;
+  so.max_sessions = FLYX_MAX_WIDE_ROWS / rows + 1;
   std::vector<std::string> alone;
   {
+    watch::width = kWidthAbove;
     Scheduler sched(model, eo, so);
     if (!sched.ok(&err)) return check(false, err);
-    for (int i = 0; i < sessions; ++i) {
-      auto r = send(sched, token_prompt(kWidthToken + i, kTokens));
+    check(sched.engine()->batch_rows() == FLYX_MAX_WIDE_ROWS,
+          "a backend whose rounds of several sequences hold " + std::to_string(kWidthAbove) +
+              " rows: the engine plans them of " + std::to_string(sched.engine()->batch_rows()));
+    for (int i = 0; i < so.max_sessions; ++i) {
+      auto r = send(sched, token_prompt(kWidthToken + i, kWidthTokens, kWidthPrompt));
       r->wait();
       alone.push_back(r->text);
     }
   }
-  for (const int width : {FLYX_MAX_WIDE_ROWS, FLYX_MAX_ROWS}) {
+  for (const int width : {FLYX_MAX_WIDE_ROWS, kWidthBetween, FLYX_MAX_ROWS}) {
     watch::width = width;
+    const int held = width / rows;  // the sessions whose rounds a call holds
+    const int sessions = held + 1;
     Scheduler sched(model, eo, so);
     if (!sched.ok(&err)) return check(false, err);
     std::vector<int32_t> prompts;
@@ -1783,7 +1797,8 @@ void check_batch_width(const char* model, EngineOptions eo, SchedulerOptions so)
     limits_awaited = -1;
     watch::begin(prompts, {{kWidthToken, sessions}}, limits_not_yet);
     std::vector<std::unique_ptr<Reply>> r;
-    for (int i = 0; i < sessions; ++i) r.push_back(send_watched(sched, token_prompt(kWidthToken + i, kTokens)));
+    for (int i = 0; i < sessions; ++i)
+      r.push_back(send_watched(sched, token_prompt(kWidthToken + i, kWidthTokens, kWidthPrompt)));
     for (auto& x : r) x->wait();
     const watch::Calls calls = watch::widest_calls();
     int fewest = watch::seen(kWidthToken).launched;  // a session's rounds
@@ -1791,9 +1806,8 @@ void check_batch_width(const char* model, EngineOptions eo, SchedulerOptions so)
     watch::begin({});
     bool own = true;
     for (int i = 0; i < sessions; ++i) own = own && r[size_t(i)]->done && r[size_t(i)]->text == alone[size_t(i)];
-    const int held = width / rows;  // the sessions whose rounds a call holds
     check(sched.engine()->batch_rows() == width && calls.rows == held * rows && calls.seqs == held &&
-              calls.refused == 0 && own,
+              calls.refused == 0 && own && fewest >= kWidthRounds,
           "a backend whose rounds of several sequences hold " + std::to_string(width) + " rows, " +
               std::to_string(sessions) + " sessions' rounds of " + std::to_string(rows) + " rows (" +
               std::to_string(fewest) + " a session at least): " + std::to_string(calls.rows) + " rows and " +
