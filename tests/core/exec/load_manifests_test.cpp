@@ -659,6 +659,66 @@ void test_workspace_minimum_carry_overflow_is_atomic() {
   }
 }
 
+void test_lbl_sub_rows_and_va_coverage(const ModuleNode& tree) {
+  // Single-launch cap narrower than context (hosted QSA ring rows_cap=256 or launch ceiling=8192/16384):
+  // load_lbl_sub_rows asks LBL sliced at primary_rows so row_result/feature_tap VAs cover full context.
+  check(exec::load_lbl_sub_rows(256, 16384) == 256, "lbl_sub_rows: hosted ring 256 < ctx 16384 uses sub_rows 256");
+  check(exec::load_lbl_sub_rows(8192, 16384) == 8192, "lbl_sub_rows: launch cap 8192 < ctx 16384 uses sub_rows 8192");
+  check(exec::load_lbl_sub_rows(16384, 32768) == 16384, "lbl_sub_rows: launch cap 16384 < ctx 32768 uses sub_rows 16384");
+  check(exec::load_lbl_sub_rows(16384, 16384) == 8192, "lbl_sub_rows: uncapped 16384 == ctx keeps 8192 headroom probe");
+  check(exec::load_lbl_sub_rows(4096, 4096) == 0, "lbl_sub_rows: uncapped 4096 == ctx needs no extra LBL probe");
+  check(exec::load_lbl_sub_rows(0, 16384) == 0, "lbl_sub_rows: non-positive width returns 0");
+
+  // Simulate Qwen4 hosted QSA: pass_by_pass capped at rows_cap=256, context=16384, and the model refuses any
+  // step wider than rows_cap=256 while accepting layer_by_layer with sub_rows <= 256.
+  constexpr int kCap = 256;
+  constexpr int kCtx = 16384;
+  ManifestRequest primary = primary_request(kCap, false);
+  primary.context = kCtx;
+  auto hosted_build = [&](const ManifestRequest& r) -> ResourceManifest {
+    if (r.phase == ManifestPhase::prefill) {
+      const int pass = r.pass_rows > 0 ? std::min(r.pass_rows, r.rows) : r.rows;
+      const int slice = (r.order == ManifestOrder::layer_by_layer && r.sub_rows > 0 && r.sub_rows < pass)
+                            ? r.sub_rows
+                            : pass;
+      if (slice > kCap) return refused("prefill slice exceeds hosted ring rows_cap");
+    }
+    return models::common::generate_tree_manifest(tree, r, {}).manifest;
+  };
+  const int lbl_sub = exec::load_lbl_sub_rows(primary.rows, primary.context);
+  const exec::LoadManifests lm = exec::build_load_manifests(primary, true, lbl_sub, kCapacityRows, hosted_build);
+  check(lm.error.empty() && lm.stated && exec::manifest_stated(lm.lbl) && lm.lbl_sub_rows == kCap,
+        "hosted QSA load manifests: LBL stated with sub_rows == rows_cap (" + lm.error + " / " + lm.lbl_refusal + ")");
+
+  std::unordered_map<uint64_t, uint64_t> reserved;
+  auto absorb = [&](const ResourceManifest& m) {
+    for (const auto& o : m.objects) {
+      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+      reserved[k] = std::max(reserved[k], o.bytes);
+    }
+  };
+  absorb(lm.prefill);
+  absorb(lm.lbl);
+  absorb(lm.decode);
+
+  // Runtime submits an unchunked 5779-row layer_by_layer pass sliced at sub_rows=256.
+  ManifestRequest runtime_lbl = primary;
+  runtime_lbl.order = ManifestOrder::layer_by_layer;
+  runtime_lbl.rows = 5779;
+  runtime_lbl.pass_rows = 5779;
+  runtime_lbl.sub_rows = kCap;
+  const ResourceManifest run_m = hosted_build(runtime_lbl);
+  check(exec::manifest_stated(run_m), "runtime 5779-row LBL (sub_rows=256) manifest stated");
+  bool all_fit = true;
+  for (const auto& o : run_m.objects) {
+    const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+    if (reserved[k] < o.bytes) all_fit = false;
+  }
+  const uint64_t emb_key = interfaces::default_object_key(ObjectKind::row_result, {OwnerKind::model, 0}, 0);
+  check(all_fit && reserved[emb_key] == uint64_t(kCtx) * uint64_t(kHidden) * sizeof(float),
+        "reserved VA covers every object of a 5779-row LBL pass up to full context");
+}
+
 }  // namespace
 
 int main() {
@@ -684,5 +744,6 @@ int main() {
   test_workspace_minimum_walk_budget_short_one_byte();
   test_refused_manifest_is_only_the_refusal();
   test_workspace_minimum_carry_overflow_is_atomic();
+  test_lbl_sub_rows_and_va_coverage(tree);
   return flyx::test::finish("load_manifests_test");
 }

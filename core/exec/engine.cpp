@@ -2315,7 +2315,7 @@ bool Engine::build_load_resources(int context, const flyx_seq_layout* layout, co
   auto& shapes = out.shapes;
   shapes = exec::build_load_manifests(
       req, /*tree_route=*/unified_manifest_load_ && model_->model_tree() != nullptr,
-      width > 8192 ? 8192 : 0, capacity_rows,
+      exec::load_lbl_sub_rows(width, req.context), capacity_rows,
       [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); });
   if (!shapes.error.empty()) return refuse(shapes.error);
   if (!shapes.stated) return true;
@@ -2684,7 +2684,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       hr_req.order = interfaces::ManifestOrder::layer_by_layer;
       hr_req.rows = hr_rows;
       hr_req.pass_rows = hr_rows;
-      hr_req.sub_rows = std::min(8192, hr_rows);
+      const int sub_cap = shapes.lbl_sub_rows > 0 ? shapes.lbl_sub_rows : std::max(primary_req.rows, 1);
+      hr_req.sub_rows = std::min(sub_cap, hr_rows);
       lbl_headroom_manifest = build_adjusted_manifest(hr_req);
       if (exec::manifest_stated(lbl_headroom_manifest) && !lbl_headroom_manifest.steps.empty()) {
         load.lbl_manifest = &lbl_headroom_manifest;

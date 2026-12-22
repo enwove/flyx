@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
@@ -850,6 +851,172 @@ int main(int argc, char** argv) {
     probe.memory = orig_memory;
     probe.prefill_workspace = orig_prefill_ws;
     probe.prefill_carried_workspace = orig_carried_ws;
+  }
+
+  // Load-time VA reservation vs layer-by-layer prefill pass rows: when the single-launch pass cap (hosted QSA
+  // rows_cap or backend prefill_launch_rows) is narrower than max_ctx (e.g. 256 < 4096), reserve_resources must
+  // still reserve row_result / feature_tap / workspace VAs for full-context layer_by_layer passes (sliced at the
+  // launch cap), so enter_prefill never fails with "object 'embedding output' need (...) exceeds reserved VA (...)".
+  {
+    static std::unordered_map<uint64_t, uint64_t> s_reserved_va;
+    static std::unordered_map<uint64_t, std::string> s_reserved_name;
+    static uint64_t s_reserved_ws_va = 0;
+    static std::string s_va_err;
+    static int s_cap_rows = 256;
+    static bool s_hosted_qsa = true;
+    static int s_enter_prefill_calls = 0;
+
+    const auto orig_memory = probe.memory;
+    const auto orig_seq_kv_geom = probe.seq_kv_geometry;
+    const auto orig_abilities = probe.backend_abilities;
+    const auto orig_prefill_ws = probe.prefill_workspace;
+    const auto orig_carried_ws = probe.prefill_carried_workspace;
+    const auto orig_reserve = probe.reserve_resources;
+    const auto orig_enter_prefill = probe.enter_prefill;
+    const auto orig_last_error = probe.last_error;
+
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      *out = {};
+      out->total = 16ull << 30;
+      out->free = 12ull << 30;
+      out->granularity = 2ull << 20;
+      return 0;
+    };
+    probe.seq_kv_geometry = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size,
+                               int32_t* homes, int32_t n) {
+      const int rc = host->seq_kv_geometry(m, layout, size, homes, n);
+      if (rc != 0) return rc;
+      size->kv_cap += 2 * FLYX_MAX_ROWS;
+      size->rows_cap = s_cap_rows;
+      for (int32_t i = 0; i < std::min(n, size->n_kv_home); ++i) {
+        homes[i] = s_hosted_qsa ? FLYX_KV_HOME_HOSTED_QSA : FLYX_KV_HOME_PAGED;
+      }
+      return 0;
+    };
+    probe.backend_abilities = [](flyx_bmodel*, flyx_backend_abilities* out) {
+      *out = {};
+      out->prefill_launch_rows = s_hosted_qsa ? 65535 : s_cap_rows;
+      return 0;
+    };
+    probe.prefill_workspace = [](flyx_bmodel*, const flyx_program* prog, uint64_t* ws, uint64_t* cpr) {
+      const uint64_t rows = prog && prog->max_rows > 0 ? uint64_t(prog->max_rows) : 1ull;
+      if (ws) *ws = rows * 4096ull;
+      if (cpr) *cpr = 4096ull;
+      return 0;
+    };
+    probe.prefill_carried_workspace = probe.prefill_workspace;
+    probe.reserve_resources = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+      s_reserved_va.clear();
+      s_reserved_name.clear();
+      s_reserved_ws_va = 0;
+      if (layout && layout->objects) {
+        for (uint32_t i = 0; i < layout->n_objects; ++i) {
+          const flyx_res_object& fo = layout->objects[i];
+          const uint64_t va = std::max(fo.max_bytes, fo.bytes);
+          s_reserved_va[fo.key] = va;
+          s_reserved_name[fo.key] = fo.name ? fo.name : "";
+        }
+        s_reserved_ws_va = layout->max_workspace_bytes;
+      }
+      return host->reserve_resources(m, layout);
+    };
+    probe.enter_prefill = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+      ++s_enter_prefill_calls;
+      s_va_err.clear();
+      if (plan && plan->objects) {
+        for (uint32_t i = 0; i < plan->n_objects; ++i) {
+          const flyx_res_object& fo = plan->objects[i];
+          const auto it = s_reserved_va.find(fo.key);
+          const uint64_t need = std::max(fo.max_bytes, fo.bytes);
+          if (it != s_reserved_va.end() && need > it->second) {
+            s_va_err = "paged PagedRuntime::load_plan: object '" + s_reserved_name[fo.key] + "' need (" +
+                       std::to_string(need) + " B) exceeds reserved VA (" + std::to_string(it->second) + " B)";
+            return -1;
+          }
+        }
+        if (s_reserved_ws_va > 0 && plan->max_workspace_bytes > s_reserved_ws_va) {
+          s_va_err = "paged PagedRuntime::load_plan: workspace need (" + std::to_string(plan->max_workspace_bytes) +
+                     " B) exceeds load-time reserved VA (" + std::to_string(s_reserved_ws_va) + " B)";
+          return -1;
+        }
+      }
+      return host->enter_prefill(m, plan);
+    };
+    probe.last_error = []() { return s_va_err.empty() ? "injected plan rejection" : s_va_err.c_str(); };
+
+    for (const bool hosted : {true, false}) {
+      s_hosted_qsa = hosted;
+      s_cap_rows = 256;
+      const std::string tag = hosted ? "hosted_qsa rows_cap=256" : "prefill_launch_rows=256";
+      auto e = std::make_unique<Engine>();
+      EngineOptions va_opts = o;
+      va_opts.backend = "unified-probe";
+      va_opts.max_ctx = 4096;
+      va_opts.prefill_chunk = 0;  // automatic: no --prefill-chunk override
+      err.clear();
+      const bool ok = e->load(argv[1], va_opts, &err);
+      check(ok, tag + ": load succeeded: " + err);
+      if (ok && e->unified_loop_available()) {
+        const uint64_t emb_key = interfaces::default_object_key(
+            interfaces::ObjectKind::row_result, {interfaces::OwnerKind::model, 0}, 0);
+        const auto it = s_reserved_va.find(emb_key);
+        const uint64_t expected_full_ctx_bytes =
+            uint64_t(va_opts.max_ctx) * uint64_t(e->model().desc().hidden) * sizeof(float);
+        check(it != s_reserved_va.end() && it->second >= expected_full_ctx_bytes,
+              tag + ": reserve_resources reserves full-context VA for 'embedding output' (" +
+                  std::to_string(it != s_reserved_va.end() ? it->second : 0) + " B >= " +
+                  std::to_string(expected_full_ctx_bytes) + " B)");
+
+        Session s(e.get());
+        check(s.init(&err), tag + ": session init: " + err);
+        exec::UnifiedExecutionLoop loop;
+        loop.bind(e->make_unified_loop_context(s.plan_session_id(), 1536), unified_session_binding(*e, s, 0));
+
+        // Submit a 1536-row layer-by-layer prefill pass sliced at sub_rows=256 (wider than the 256-row pass cap,
+        // matching the live Qwen4 5779-row pass over a 256-row hosted-QSA ring).
+        plan::WorkBatch wb = e->make_unified_work_batch(1536, 0, /*is_decode_round=*/false, s.plan_session_id());
+        plan::PrefillPassInputs ppi;
+        ppi.begin = 0;
+        ppi.end = 1536;
+        ppi.align = 1;
+        ppi.base_chunk = e->prefill_base();
+        ppi.limits = plan::PrefillPassLimits{256, 256};
+        wb.prefill_passes = ppi;
+
+        const plan::HandPlan lbl_hp = [] {
+          plan::HandPlan hp;
+          hp.shape = {1536, interfaces::ManifestOrder::layer_by_layer, 256, 1536};
+          return hp;
+        }();
+        auto lctx = e->make_unified_loop_context(s.plan_session_id(), 1536);
+        lctx.hand_plan_override = &lbl_hp;
+        loop.bind(lctx, unified_session_binding(*e, s, 0));
+
+        s_enter_prefill_calls = 0;
+        const exec::PreparedStep step = loop.prepare_step(wb);
+        check(step.ok && s_enter_prefill_calls > 0 &&
+                  step.bound_shape.order == interfaces::ManifestOrder::layer_by_layer &&
+                  step.bound_shape.rows == 1536 && step.bound_shape.sub_rows == 256,
+              tag + ": 1536-row layer_by_layer (sub_rows=256) enter_prefill fits reserved VA: " + step.error);
+
+        // Automatic UnifiedPlanner solve (no hand plan) over the same 1536-row prompt also passes enter_prefill VA
+        // checks.
+        loop.bind(e->make_unified_loop_context(s.plan_session_id(), 1536), unified_session_binding(*e, s, 0));
+        s_enter_prefill_calls = 0;
+        const exec::PreparedStep auto_step = loop.prepare_step(wb);
+        check(auto_step.ok && s_enter_prefill_calls > 0,
+              tag + ": automatic 1536-row prefill enter_prefill fits reserved VA: " + auto_step.error);
+      }
+    }
+
+    probe.memory = orig_memory;
+    probe.seq_kv_geometry = orig_seq_kv_geom;
+    probe.backend_abilities = orig_abilities;
+    probe.prefill_workspace = orig_prefill_ws;
+    probe.prefill_carried_workspace = orig_carried_ws;
+    probe.reserve_resources = orig_reserve;
+    probe.enter_prefill = orig_enter_prefill;
+    probe.last_error = orig_last_error;
   }
   return test::finish("unified_load");
 }
