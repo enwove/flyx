@@ -13,6 +13,13 @@
 // (up to the model's batch_rows, each sequence's own FLYX_MAX_ROWS at most; no stack takes one) runs the rows' nodes
 // on the generic regions, as a wide round's are run: there the GEMMs give each row its 1..16-row bits
 // (Launch::round_rows), so every sequence still gets what a round of its own gives it.
+// Of what reads a sequence's own state, a fused gated delta net's round and a fused attention's rotary, K/V append
+// and attention are one launch of each kernel for all the round's sequences (gdn_round_seqs, attn_prep_seqs,
+// attention_seqs: the sequences in a table the kernel takes by value, each one's bytes those of a launch of its own)
+// where one launch takes them: a gated delta net of dims gdn_round takes, each sequence's rows the ones it takes of
+// one sequence (gdn_rounds_fit; a Mamba-2 block's fused round stays a launch a sequence: gdn_round_seqs' kernels are
+// the delta rule's), and sequences whose caches lie whole on the device, of one format and on the same kernels
+// (attention_seqs_takes).  Elsewhere, and on the generic regions, they are a launch a sequence.
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
@@ -109,6 +116,27 @@ void row_tokens(const BatchPass& bp) {
   }
 }
 
+// A gated delta net's round of every sequence's rows in one launch (gdn_round_seqs: each sequence's state, window
+// and rows of the out projection's staged input what gdn_round gives it for its rows alone), for a layer whose
+// sequences' rounds gdn_round takes (gdn_rounds_fit).  false: nothing launched (a Mamba-2 block).
+bool gdn_round_rows(const BatchPass& bp, const GdnBlock& g) {
+  const RowView& v = bp.v;
+  std::vector<GdnSeq> seqs;
+  seqs.reserve(bp.seq.size());
+  for (size_t i = 0; i < bp.seq.size(); ++i) {
+    const Pass& ps = bp.seq[i];
+    const GdnBuf& sb = ps.s->gdn[size_t(g.state)];
+    GdnBufs replay = g.round_bufs(sb.replay);
+    replay.d.sigmoid_output = g.gd.sigmoid_output;
+    // (plain decoding writes the next window and state in the pass, as gdn_seq)
+    seqs.push_back(GdnSeq{ps.s->P, sb.win, sb.S, replay, bp.first[i], ps.rows, ps.p->width == 0 ? kSlotNext : -1});
+  }
+  const GdnBuf& lead = bp.seq[0].s->gdn[size_t(g.state)];  // (its strides are the layer's: every sequence's)
+  return gdn_round_seqs(seqs.data(), int(seqs.size()), v.b.proj, v.ld_proj, g.conv_w, lead.w_stride, lead.s_stride,
+                        g.A_log, g.dt_bias, g.gated.w, g.gated.eps, nullptr, v.L, g.w_out.q8_inputs(), bp.rows,
+                        g.lora ? v.b.act : nullptr);
+}
+
 void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   const bool fused_mixer = fused;  // adapters beside the generic producers, the mixer gdn_round's (gdn_layer)
   if (g.lora) fused = false;
@@ -124,7 +152,8 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
     norm_and_project(v, R, g.norm, g.w_in, g.n_in(), H, fused);
   }
   if (fused_mixer && gdn_rounds_fit(bp, g)) {
-    for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, true, v.L);
+    if (!gdn_round_rows(bp, g))  // (one launch for the round's sequences, else each sequence's own)
+      for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, true, v.L);
     if (g.lora) lora_begin(v, g.lora.a_out, g.lora.rank, v.b.act, vd, vd, R, ldu, v.L);
     gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, v.L);
     if (g.lora) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
@@ -134,6 +163,31 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, false, v.L, fused_mixer);
   gdn_out_project(v, g, R, fused);
   if (g.lora) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
+}
+
+// Rotary, the K/V append and attention of every sequence's rows in one launch of each kernel (attn_prep_seqs,
+// attention_seqs: q, the cache's entries and the output rows of each sequence what attn_round_seq gives it), where
+// one launch takes the round's sequences (attention_seqs_takes) and no sequence's pass has M-RoPE positions of its
+// own.  false: nothing launched.  split, split_q8: where attn_rows has the output rows go.
+bool attn_round_rows(const BatchPass& bp, const AttnBlock& a, bool split, bool split_q8) {
+  const RowView& v = bp.v;
+  const int nh = a.nh, hd = a.hd, w = nh * hd;
+  std::vector<AttnSeq> seqs;
+  seqs.reserve(bp.seq.size());
+  for (size_t i = 0; i < bp.seq.size(); ++i) {
+    const Pass& ps = bp.seq[i];
+    if (ps.pos_3d) return false;
+    seqs.push_back(AttnSeq{ps.s->kv[size_t(a.kv)].ref(), ps.s->P, bp.first[i], ps.rows});
+  }
+  const int n = int(seqs.size());
+  if (!attention_seqs_takes(seqs.data(), n, nh, a.nkv, hd, a.window, v.L)) return false;
+  // (a block reading another's K/V preps q alone, as attn_round_prep: no K/V heads)
+  attn_prep_seqs(seqs.data(), n, v.b.proj, v.ld_proj, 0, a.q_width(), a.v_off(), a.q_norm.w, a.k_norm.w,
+                 a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, a.kv_shared ? 0 : a.nkv, hd, v.b.qbuf, v.L.st,
+                 a.mrope(), a.qkv_b, a.v_eps, a.rope);
+  attention_seqs(seqs.data(), n, v.b.qbuf, nh, a.nkv, hd, a.scale, a.gate ? v.b.proj + w : nullptr, v.ld_proj,
+                 split ? nullptr : v.b.act, w, v.b.part, round_splits(hd, a.nkv), v.L, a.window, a.sinks, split_q8);
+  return true;
 }
 
 void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, ResState* res, const Block* next_block,
@@ -160,7 +214,8 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, ResState* re
   const bool split_q8 = fused && !a.lora && !any_reads_copy && a.w_out.q8_inputs() && hd % 32 == 0 &&
                         can_stage_lin(a.w_out, w, R, v.L);
   const bool split = (fused && !a.w_out.q8_inputs() && !a.lora) || split_q8;
-  for (size_t i = 0; i < bp.seq.size(); ++i) {  // rotary, the K/V append and attention: each sequence's own
+  const bool once = fused && attn_round_rows(bp, a, split, split_q8);
+  for (size_t i = 0; !once && i < bp.seq.size(); ++i) {  // rotary, the K/V append and attention: each sequence's own
     const Pass& ps = bp.seq[i];
     const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
     float* q = v.b.qbuf + size_t(bp.first[i]) * w;

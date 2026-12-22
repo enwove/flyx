@@ -139,6 +139,20 @@ logits of such rounds to the row's round alone.  A head of packed blocks with bi
 past 16 rows its GEMM is a prompt pass's, which adds a row's products in another order; each 16 rows of its wide
 round are written over the 16 before them in the session's logits.
 
+In a round of several sequences of 16 rows or fewer on `run_batch`'s own blocks (a model without a stack of a shared
+round), a fused gated delta net's round and a fused attention's rotary, K/V append and attention are one launch of
+each kernel for all the round's sequences (`gdn_round_seqs`, `attn_prep_seqs`, `attention_seqs`): the kernel takes
+the sequences' table by value, and a block of its grid runs for its sequence the code of that sequence's own launch,
+so each sequence's state, window, K/V entries and output rows are the bytes of its own launches (R).  One launch
+takes a gated delta net's round where every sequence's rows are ones `gdn_round` takes of one sequence (8 at most,
+fewer by a GPU's table; with a sequence of more, each sequence's convolution, gates and recurrence are launches of
+its own; a Mamba-2 block's fused round, `k_ssm_round`, stays a launch a sequence, the launch's kernels being the
+delta rule's), and the attention of sequences whose caches lie whole on the device, of one format and on the same
+kernels (`attention_seqs_takes`); beside a cache in host or pageable memory, or one with a low-bit copy, and on the
+generic regions, each sequence's attention is a launch of its own.  `cuda_round_seqs` holds each sequence's ring
+entries, logits and checkpoint in such rounds to its rounds alone, and the kernels a round's rows launch to the
+same count whichever sequences' the rows are.
+
 A round of several sequences (`launch_batch`) holds up to `flyx_bmodel::batch_rows` rows in all, each sequence's own
 round 16 at most: 16 on a stack of a shared round (and on a model with what only a stack runs) and without the
 backend option `wide=1`, else the rows a wide round's head scores at once (`head_once_rows`), which the lead
