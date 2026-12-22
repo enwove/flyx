@@ -113,8 +113,8 @@ void test_inkling2_rounds() {
 
 // One launch for a round's sequences over its shapes, a long family as test_inkling2_rounds' (--filter round_seqs):
 // the attention's formats, row sets and forms, the gated delta net's round at the models' heads, and a draft step's
-// pick.  The run's parts keep a case a kernel (test_attention_seqs, test_gdn_seqs at the tiny model's heads,
-// test_draft_pick_seqs).
+// pick and its launches on the sequences' own state.  The run's parts keep a case a kernel (test_attention_seqs,
+// test_gdn_seqs at the tiny model's heads, test_draft_pick_seqs, test_draft_step_seqs).
 void test_round_seqs() {
   test_attention_seqs_shapes();
   test_gdn_seqs(GdnDims{4, 8, 128, 128, 4});           // Qwen3.5 head dims
@@ -122,6 +122,7 @@ void test_round_seqs() {
   test_gdn_seqs(GdnDims{2, 4, 64, 48, 4});             // a partial block of state rows
   test_gdn_seqs(GdnDims{2, 4, 32, 32, 2});             // ck 2
   test_draft_pick_seqs_shapes();
+  test_draft_step_seqs_shapes();
 }
 
 void test_qsa_all() {
@@ -364,6 +365,7 @@ void run_shard_blocks() {
   test_ple();
   test_grouped_conv();
   test_select();
+  test_draft_step_seqs();  // a draft step's launches for several sequences (the shapes: test_round_seqs)
   test_stop_decide();
   test_dspine();
   test_sample();

@@ -274,6 +274,24 @@ void mtp_gather(const DevParams* P, int pos_sel, bool skip_if_noop, const float*
                 const float* hn, int ldh, const int* tokens, const bf16* E, const float* emb, const float* we,
                 const float* wh, float offset, float eps, int H, int rows, float* cat, cudaStream_t st,
                 int streams = 1, int row_offset = 0);
+// mtp_gather of several sequences' rows in one launch (EAGLE-4's draft step of the sequences that draft in lockstep
+// and its context of a round's rows: regions/layers.cpp, regions/batch.cpp): an entry a sequence, which the launch
+// takes by value: its parameters, its ring, its rows' tokens and its rows [first, first + rows) of the launch's h0,
+// hn, emb and cat (h0: null, the ring's; else a row a sequence's first row, ldh apart as hn's); the other operands
+// are mtp_gather's.  Each sequence's rows of cat what mtp_gather writes for its rows alone.  kRoundSeqs sequences at
+// most (more: refused).
+struct GatherSeq {
+  const DevParams* P;
+  const float* hring;
+  const int* tokens;
+  int first, rows;
+};
+struct GatherSeqs {
+  GatherSeq e[kRoundSeqs];
+};
+void mtp_gather_seqs(const GatherSeq* seqs, int n, int pos_sel, bool skip_if_noop, const float* h0, const float* hn,
+                     int ldh, const bf16* E, const float* emb, const float* we, const float* wh, float offset,
+                     float eps, int H, float* cat, cudaStream_t st);
 // hring[(base + r) % kHring] = hn[r] for the last kHring of `rows` rows.
 void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int rows, float* hring,
                int H, cudaStream_t st);
@@ -292,6 +310,11 @@ void hring_put_seqs(const HringSeq* seqs, int n, int pos_sel, bool skip_if_noop,
 // out = the hidden row 0 of mtp_gather reads: h0, else hring's at base - 1 (EAGLE-4's residual of a draft step).
 void pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* hring, int H, float* out,
                  cudaStream_t st);
+// pair_hidden of several sequences in one launch, mtp_gather_seqs' entries and h0: row `first` of out (rows H apart)
+// what pair_hidden writes for the sequence alone, the hidden its first row of mtp_gather_seqs reads.  A sequence of
+// no rows has no part in the launch.
+void pair_hidden_seqs(const GatherSeq* seqs, int n, int pos_sel, const float* h0, int ldh, int H, float* out,
+                      cudaStream_t st);
 // Test hook: mtok[step + 1] = oracle[P->position + 1 + step] when P->oracle_len > 0.
 void mtp_oracle(const DevParams* P, const int* oracle, int step, int* mtok, cudaStream_t st);
 // Draft step `step`'s token, mtok[step + 1], from the head's k best (k <= min(ops::kMtpCands, vocab); cand, val: best
@@ -299,12 +322,45 @@ void mtp_oracle(const DevParams* P, const int* oracle, int step, int* mtok, cuda
 // noise at the draft's position P->position + 1 + step; a candidate outside [0, vocab) is read as none.
 void mtp_choose(const DevParams* P, const DevGen* G, const int* reply_count, const int* cand, const float* val, int k,
                 int vocab, int step, int* mtok, cudaStream_t st);
+// mtp_choose and mtp_oracle of several sequences in one launch each (a draft step of the sequences that draft in
+// lockstep, regions/layers.cpp): an entry a sequence, which a launch takes by value: its parameters, its sampling,
+// its reply's counts, its candidates and their scores, its oracle and its chain's tokens; k, vocab and step are the
+// launch's.  Each sequence's mtok[step + 1] what mtp_choose, then mtp_oracle, writes for it alone.  kRoundSeqs
+// sequences at most (more: refused).
+struct ChooseSeq {
+  const DevParams* P;
+  const DevGen* G;
+  const int* reply_count;
+  const int* cand;
+  const float* val;
+  const int* oracle;
+  int* mtok;
+};
+struct ChooseSeqs {
+  ChooseSeq e[kRoundSeqs];
+};
+static_assert(sizeof(ChooseSeqs) <= 1012,
+              "ChooseSeqs: 1 KB of parameters with a kernel's others (k_mtp_choose_seqs: 12)");
+void mtp_choose_seqs(const ChooseSeq* seqs, int n, int k, int vocab, int step, cudaStream_t st);
+void mtp_oracle_seqs(const ChooseSeq* seqs, int n, int step, cudaStream_t st);
 // A round's given drafts: drafts[i] = oracle[P->position + 1 + i] (0 past P->oracle_len), i < width.
 // dst = *P with its position add further on: a wide round's rows a..a+15 run as the round's rows 0..15 of a pass
 // at P->position + a (attention_strata takes up to FLYX_MAX_ROWS rows).
 void shift_params(const DevParams* P, DevParams* dst, int add, cudaStream_t st);
 void given_drafts(const DevParams* P, const int* oracle, int width, int* drafts, cudaStream_t st);
 void copy_ints(const int* src, int* dst, int n, cudaStream_t st);
+// copy_ints of several sequences in one launch (the tokens of a draft step's sequences side by side, for the rows of
+// a packed table: regions/layers.cpp): an entry a sequence, which the launch takes by value; each sequence's dst what
+// copy_ints writes it.  kRoundSeqs sequences at most (more: refused).
+struct IntsSeq {
+  const int* src;
+  int* dst;
+  int n;
+};
+struct IntsSeqs {
+  IntsSeq e[kRoundSeqs];
+};
+void copy_ints_seqs(const IntsSeq* seqs, int n, cudaStream_t st);
 
 // ---- DSpark drafter kernels (dspark.cu) -----------------------------------------------------
 // Maximum feature_tap planes passed by value to dspark_ctx_mix_norm_taps.

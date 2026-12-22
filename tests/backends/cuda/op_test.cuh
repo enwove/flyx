@@ -520,6 +520,8 @@ void test_draft_pick(int V, int K, bool plant, bool pick = true);
 void test_draft_pick_rough(int V, int K);
 void test_draft_pick_seqs();
 void test_draft_pick_seqs_shapes();
+void test_draft_step_seqs();
+void test_draft_step_seqs_shapes();
 void test_draft_pick_blocks();
 void test_draft_pick_fp4();
 void test_quantize_q8_0();
