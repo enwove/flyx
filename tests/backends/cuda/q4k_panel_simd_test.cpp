@@ -617,10 +617,11 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
       hpool.register_readable_slab(vp->data(), vp->size());
     const size_t k_pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, K);
     const size_t i_pr = cuda::cold_row_payload_bytes(FLYX_DT_GGML_Q4_K, I);
-    hpool.register_q4k_panel({g_p.data(), k_pr, I, K, 10});
-    hpool.register_q4k_panel({u_p.data(), k_pr, I, K, 11});
-    hpool.register_q4k_panel({d_p.data(), i_pr, H, I, 12});
-    hpool.register_q4k_panel({m1_p.data(), k_pr, 37, K, 13});
+    test::check(hpool.sync_q4k_panels({{g_p.data(), k_pr, I, K, 10},
+                                       {u_p.data(), k_pr, I, K, 11},
+                                       {d_p.data(), i_pr, H, I, 12},
+                                       {m1_p.data(), k_pr, 37, K, 13}}),
+                "HybridPool Q4_K separate gate/up + down panels made");
     hpool.add(box);
 
     // Separate gate/up + down (Mode 2) with distinct gains.
@@ -693,7 +694,7 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
     hpool.remove(box);
   }
 
-  // 3. Panel memory accounting lifecycle: register, sync (retain/evict/add/tag-change), clear, and destructor release.
+  // 3. Panel memory accounting lifecycle: sync (add/retain/evict/tag-change), clear, and destructor release.
   {
     constexpr int K = 512;
     const auto w0 = pad_to_page(make_q4k_matrix(rng, 32, K, false));
@@ -710,7 +711,7 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
     {
       cuda::HybridPool apool(2, cuda::cold_fast_isa());
       apool.set_panel_bytes_callback([&](int64_t d) { live_cb_bytes += d; });
-      const bool r0 = apool.register_q4k_panel({w0.data(), pr, 32, K, 100});
+      const bool r0 = apool.sync_q4k_panels({{w0.data(), pr, 32, K, 100}});
       const bool ok_step1 = r0 && apool.panel_count() == 1 && apool.panel_bytes() == b0 && live_cb_bytes == int64_t(b0);
       // Sync to {w0 (same tag: retained), w1 (added)}
       const bool s_add = apool.sync_q4k_panels({
