@@ -133,8 +133,8 @@ inline const char* moe_latent_mode(const flyx_moe_block& b) {
 inline const char* moe_logit_bias_mode(const flyx_moe_block& b) {
   return b.router_bias_on_logits ? "router_bias_on_logits" : nullptr;
 }
-// An MTP block's MoE without hyper-connections (2.8) is no new field: each backend's rules take it (kMtpMoeNorm: one
-// with its own norm).
+// An MTP block's MoE without hyper-connections (2.8) is no new field: each backend's rules take it (kMtpFfn: an MLP
+// or MoE block that is no body, beside an output norm; kMtpMoeNorm: an MoE with its own norm).
 inline const char* mtp_new_mode(const flyx_mtp_block& t) {
   if (t.has_side) return "has_side";
   if (norm_set(t.side_norm)) return "side_norm";
@@ -271,6 +271,8 @@ inline constexpr const char* kMtpHasSide = "has_side not 0 or 1";
 inline constexpr const char* kMtpSideNorm = "has_side without its side_norm";
 inline constexpr const char* kMtpSideHc = "has_side beside has_hc";
 inline constexpr const char* kMtpSideReader = "has_side without an MoE that reads the side rows (routed_from_side)";
+inline constexpr const char* kMtpFfn =
+    "a non-HC MTP without its output norm, or whose FFN is no MLP or MoE block that norms its own input (body_only)";
 inline constexpr const char* kMtpMoeNorm = "a non-HC MTP's MoE without its own norm";
 
 // FLYX_ACT_F32 (2.2; weight_refusal's).

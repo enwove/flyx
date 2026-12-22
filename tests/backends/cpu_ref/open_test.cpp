@@ -360,17 +360,9 @@ int main() {
     check(qsa_why.empty(), "QSA beside DSA's fields, unread: opens" +
                                (qsa_why.empty() ? std::string() : " (refused: " + qsa_why + ")"));
     // An MTP layer over an MoE without hyper-connections (2.8), its experts routed from its own norm's rows or from the
-    // layer's side rows (has_side), opens; each rule broken alone is refused in core/interfaces/abi_checks.h's words,
-    // an MoE that is a body in the reference's own.
+    // layer's side rows (has_side), opens; each rule broken alone is refused in core/interfaces/abi_checks.h's words.
     using M = ExtendedKinds;
-    std::vector<flyx::test::cpu_ref::MtpCase> mtp_cases = flyx::test::cpu_ref::mtp_cases();
-    mtp_cases.push_back({"an MTP layer's MoE as a body (body_only)",
-                         [](M& m) {
-                           m.blocks[M::kMtp].mtp.mlp = M::kMoe;
-                           m.blocks[M::kMoe].moe.body_only = 1;
-                         },
-                         "non-HC MTP block requires an MLP or MoE block (not body_only) and output norm"});
-    for (const flyx::test::cpu_ref::MtpCase& c : mtp_cases) {
+    for (const flyx::test::cpu_ref::MtpCase& c : flyx::test::cpu_ref::mtp_cases()) {
       M model;
       c.set(model);
       const std::string got = refusal(model);

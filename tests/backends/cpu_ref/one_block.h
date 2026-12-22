@@ -201,6 +201,16 @@ inline const std::vector<MtpCase>& mtp_cases() {
   static const std::vector<MtpCase> cases = {
       {"an MTP layer over an MoE without hyper-connections", over_moe, ""},
       {"an MTP layer whose MoE routes from its side rows", side_rows, ""},
+      {"an MTP layer's MLP as a body (body_only)", [](M& m) { m.blocks[M::kMtpMlp].mlp.body_only = 1; },
+       mtp(rules::kMtpFfn)},
+      {"an MTP layer's MoE as a body (body_only)",
+       [](M& m) {
+         over_moe(m);
+         m.blocks[M::kMoe].moe.body_only = 1;
+       },
+       mtp(rules::kMtpFfn)},
+      {"an MTP layer without hyper-connections or its output norm", [](M& m) { m.blocks[M::kMtp].mtp.norm.w = -1; },
+       mtp(rules::kMtpFfn)},
       {"an MTP layer's MoE without its own norm",
        [](M& m) {
          over_moe(m);

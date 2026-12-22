@@ -2381,11 +2381,12 @@ void mtp_layer_stages() {
   g = f;
   g.per_layer = 0;
   mlp_refused(g, "an MTP layer's MLP with a per-layer stage is refused");
-  // Its FFN without hyper-connections: an MLP or MoE block that adds to the step's residual, an output norm after it;
-  // an MoE's stages those of moe_layer's one row, no residual bank's or loop's.
-  auto ffn_refused = [&](const Block& ffn, const MtpBlock& layer_of, const char* said, const char* what) {
+  // Its FFN without hyper-connections: an MLP or MoE block that adds to the step's residual, an output norm after it
+  // (open's rule, cpu_ref's: mtp_cases in abi142_modes_refused); an MoE's stages those of moe_layer's one row, no
+  // residual bank's or loop's.
+  auto ffn_refused = [&](const Block& ffn, const char* said, const char* what) {
     m.blocks = {e, a, ffn};
-    require(!supported(&m, layer_of, &why) && why.find(said) != std::string::npos, what);
+    require(!supported(&m, t, &why) && why.find(said) != std::string::npos, what);
   };
   MoeBlock x;
   x.hidden = x.inter = 64;
@@ -2393,21 +2394,12 @@ void mtp_layer_stages() {
   x.top_k = 2;
   m.blocks = {e, a, x};
   require(supported(&m, t, &why), "an MTP layer over an MoE block without hyper-connections");
-  g = f;
-  g.body_only = true;
-  ffn_refused(g, t, "is a body (body_only)", "an MTP layer's MLP body without hyper-connections is refused");
   MoeBlock y = x;
-  y.body_only = true;
-  ffn_refused(y, t, "is a body (body_only)", "an MTP layer's MoE body without hyper-connections is refused");
-  MtpBlock bare = t;
-  bare.norm.w = nullptr;
-  ffn_refused(x, bare, "without an output norm", "an MTP layer without an output norm is refused");
-  y = x;
   y.post_conv = &one;
-  ffn_refused(y, t, "an MTP layer's MoE block with a ShortConv", "an MTP layer's MoE before a ShortConv is refused");
+  ffn_refused(y, "an MTP layer's MoE block with a ShortConv", "an MTP layer's MoE before a ShortConv is refused");
   y = x;
   y.loop_rank = 2;
-  ffn_refused(y, t, "loop controls", "an MTP layer's MoE with loop controls is refused");
+  ffn_refused(y, "loop controls", "an MTP layer's MoE with loop controls is refused");
   // A DSA indexer: with hyper-connections no draft step runs it.
   b = a;
   b.index_state = 0;

@@ -179,14 +179,11 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     // A step's MLP is SwiGLU and nothing after it: the hyper-connection steps run it so (mtp_draft's swiglu), as the
     // reference's steps do, and a per-layer stage has no inputs in a draft step (mlp_body).  An MoE block is
     // moe_layer's of one row, without the residual bank or loop state of a pass's.  Without hyper-connections either
-    // adds to the step's residual, which the output norm then reads.
+    // adds to the step's residual, which the output norm then reads (open's rule: bind.cpp mtp_side_rule).
     const auto* tf = t->mlp >= 0 ? std::get_if<MlpBlock>(&m->blocks[size_t(t->mlp)]) : nullptr;
     const auto* te = t->mlp >= 0 ? std::get_if<MoeBlock>(&m->blocks[size_t(t->mlp)]) : nullptr;
     if (te && (te->post_conv || te->res_query || te->loop_rank))
       return no("an MTP layer's MoE block with a ShortConv after it, a residual query or loop controls");
-    if (!t->has_hc && ((tf && tf->body_only) || (te && te->body_only) || !t->norm.w))
-      return no("an MTP layer without hyper-connections whose MLP or MoE block is a body (body_only), or without an "
-                "output norm");
     if (tf && !tf->plain())
       return no("an MTP layer's MLP of another activation, or with a norm after down, an out scale or a per-layer "
                 "stage");

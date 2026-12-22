@@ -3305,8 +3305,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         const flyx_block* f = t.mlp >= 0 && t.mlp < desc->n_blocks ? &desc->blocks[t.mlp] : nullptr;
         const bool mlp = f && f->kind == FLYX_BLOCK_MLP && !f->mlp.body_only;
         const bool moe = f && f->kind == FLYX_BLOCK_MOE && !f->moe.body_only;
-        if (t.norm.w < 0 || (!mlp && !moe))
-          throw std::runtime_error("non-HC MTP block requires an MLP or MoE block (not body_only) and output norm");
+        if (t.norm.w < 0 || (!mlp && !moe)) refuse(ac::kMtpFfn);
         if (moe && f->moe.norm.w < 0) refuse(ac::kMtpMoeNorm);
       }
     }

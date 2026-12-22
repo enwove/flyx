@@ -2830,14 +2830,13 @@ const char* moe_latent_side_rule(const flyx_model_desc& d, int i) {
   return nullptr;
 }
 
-// An MTP layer's side rows and its MoE without hyper-connections (cpu_ref's MTP rules, in its order and words), null
+// An MTP layer's side rows and its FFN without hyper-connections (cpu_ref's MTP rules, in its order and words), null
 // where it keeps them: has_side with its side_norm, not beside has_hc, read by its MoE (routed_from_side); and
-// without has_hc, an MoE with a norm of its own.
+// without has_hc, an output norm after an MLP or MoE block that is no body (body_only), an MoE with a norm of its own.
 const char* mtp_side_rule(const flyx_model_desc& d, const flyx_mtp_block& t) {
   namespace ac = interfaces::abi_checks;
-  const flyx_moe_block* e = t.mlp >= 0 && t.mlp < d.n_blocks && d.blocks[t.mlp].kind == FLYX_BLOCK_MOE
-                                ? &d.blocks[t.mlp].moe
-                                : nullptr;
+  const flyx_block* f = t.mlp >= 0 && t.mlp < d.n_blocks ? &d.blocks[t.mlp] : nullptr;
+  const flyx_moe_block* e = f && f->kind == FLYX_BLOCK_MOE ? &f->moe : nullptr;
   if (t.has_side != 0 && t.has_side != 1) return ac::kMtpHasSide;
   if (t.has_side) {
     if (t.side_norm.w < 0 || t.side_norm.w >= d.n_weights || !d.weights || !d.weights[t.side_norm.w].t)
@@ -2845,7 +2844,10 @@ const char* mtp_side_rule(const flyx_model_desc& d, const flyx_mtp_block& t) {
     if (t.has_hc) return ac::kMtpSideHc;
     if (!e || !e->routed_from_side) return ac::kMtpSideReader;
   }
-  return !t.has_hc && e && !e->body_only && e->norm.w < 0 ? ac::kMtpMoeNorm : nullptr;
+  if (t.has_hc) return nullptr;
+  const bool mlp = f && f->kind == FLYX_BLOCK_MLP && !f->mlp.body_only;
+  if (t.norm.w < 0 || (!mlp && !(e && !e->body_only))) return ac::kMtpFfn;
+  return e && e->norm.w < 0 ? ac::kMtpMoeNorm : nullptr;
 }
 
 // The rules of ABI 142's modes this backend runs past HC READ and WRITE's and the gated delta product's, in
@@ -2855,7 +2857,7 @@ const char* mtp_side_rule(const flyx_model_desc& d, const flyx_mtp_block& t) {
 // inputs past FLYX_MAX_ROWS rows); an attention block's DSA (dsa_refusal, cpu_ref's index_mode_refusal in its block
 // loop); a squared-ReLU MLP's or experts' (relu2_rule); latent experts and side rows (moe_latent_side_rule); the bias
 // on the logits with its router_bias and sigmoid gating and not beside a logit bias (moe_route's bias_on_logits); an
-// MTP layer's side rows and MoE (mtp_side_rule).  On the description before anything is bound, not in the binds: open
+// MTP layer's side rows and FFN (mtp_side_rule).  On the description before anything is bound, not in the binds: open
 // refuses them in these words before any device work, drafters' and paged layers' blocks too.
 std::string abi142_refusal(const flyx_model_desc& d) {
   namespace ac = interfaces::abi_checks;
