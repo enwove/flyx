@@ -158,10 +158,10 @@ void q5_0_pass_cases() {
           bits = bits && after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs); }) == ref;
           biased = biased && after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs, db); }) == ref_b;
           for (const int band : {2, 3}) {
-            orders = orders &&
-                     after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs, nullptr, band); }) == ref;
-            orders = orders &&
-                     after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs, db, band); }) == ref_b;
+            auto banded = [&](const float* b) {
+              return after([&] { gemm_q8_0_pass(W, c.k, y, c.ldy, c.rows, acc, TL, mbar, runs, b, band); });
+            };
+            orders = orders && banded(nullptr) == ref && banded(db) == ref_b;
           }
         }
       }

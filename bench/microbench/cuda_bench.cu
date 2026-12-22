@@ -4004,7 +4004,8 @@ void bench_passbands(int argc, char** argv) {
     for (BlockMat& b : w) b.q8 = true;
     const BlockLayout layout = blocks_layout(t->dtype);
     const size_t weights = size_t(N) * (K / layout.values) * layout.bytes;
-    std::printf("%-5s %6d x %5d, weights %.1f MB; us a GEMM: columns fastest | bands of 8 | 16 | 32 | 64 | the launcher's\n",
+    std::printf("%-5s %6d x %5d, weights %.1f MB; us a GEMM: columns fastest | bands of 8 | 16 | 32 | 64 | "
+                "the launcher's\n",
                 t->name, N, K, weights / 1e6);
     for (int rows : {1024, 2048, 4096, 8192}) {
       blocks_stage(x, K, K, rows, L, true);
