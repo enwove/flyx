@@ -246,25 +246,7 @@ class PlanAllocator {
   };
 
   // The shared weights' slots of a decode pool, by offset (ties by key).
-  struct DecodePool {
-    struct Slot {
-      uint64_t key = 0;
-      uint64_t offset = 0;
-      uint64_t bytes = 0;
-      int32_t object = -1;  // the object's id in the manifest the pool was laid out on: where to look for `key` first
-      bool dual_copy = false;
-      bool operator==(const Slot& o) const {
-        return key == o.key && offset == o.offset && bytes == o.bytes && dual_copy == o.dual_copy;
-      }
-    };
-    std::vector<Slot> slots;
-    uint64_t end_bytes = 0;
-    uint64_t hash = 0;  // of the slots; 0 without one
-    void seal();        // puts the slots in order and hashes them
-    bool operator==(const DecodePool& o) const {
-      return hash == o.hash && end_bytes == o.end_bytes && slots == o.slots;
-    }
-  };
+  using DecodePool = plan::BoundPool;
 
   struct CompiledEntry {
     plan::FlatResourcePlan flat;

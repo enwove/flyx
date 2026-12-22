@@ -30,6 +30,7 @@
 #include "core/plan/key_set.h"
 #include "core/plan/kv_geometry_key.h"
 #include "core/plan/pageable_stage.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
@@ -196,6 +197,9 @@ struct RuntimeStateSnapshot {
   // reads each object's source (ResidencySolverInput::move_in_source). nullptr = unknown. Immutable and shared, so
   // snapshots copy it for free.
   std::shared_ptr<const ActiveWeightLayout> active_weights;
+  // The decode pool as bound (BoundPool), where a prompt's publish places its arena and moves the slots it displaces;
+  // nullptr: none bound (the planner then lays out the home decode plan's residents afresh).  Shared like active_weights.
+  std::shared_ptr<const BoundPool> decode_pool;
   // The allocator's host-tier facts (HostTierFacts) at the snapshot, owned values, so pricing reads the very sets the
   // bind projects with and no later publish moves them under it: weights another phase reads in place (pinned host
   // copies) and weights another phase moved off the device.  Filled for a prompt's request only (empty on a decode
@@ -646,6 +650,8 @@ class UnifiedPlanner {
     // The bound layout the plan's winner and move-in were priced from. Held, so its address cannot be reused by a
     // newer layout while the entry lives (no ABA); a hit needs this layout (the same pointer, or equal content).
     std::shared_ptr<const ActiveWeightLayout> source;
+    // The bound decode pool its moves were priced against (RuntimeStateSnapshot::decode_pool), held the same way.
+    std::shared_ptr<const BoundPool> pool;
   };
   static constexpr size_t kWideCacheCap = 64;  // exact positions make entries per request: bound the memory they hold
 

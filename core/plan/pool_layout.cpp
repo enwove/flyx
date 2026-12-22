@@ -11,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 
 namespace flyx::plan {
 
@@ -1208,6 +1209,68 @@ void compute_in_place_promotions(const PoolLayout& decode_layout, const std::vec
     const bool overwritten = (l.has_any && l.any > p.step) || (l.has_other && l.other >= p.step);
     p.promote_in_place = !overwritten;
   }
+}
+
+void BoundPool::seal() {
+  const auto before = [](const Slot& a, const Slot& b) {
+    return a.offset != b.offset ? a.offset < b.offset : a.key < b.key;
+  };
+  if (!std::is_sorted(slots.begin(), slots.end(), before)) std::sort(slots.begin(), slots.end(), before);
+  hash = 0;
+  if (slots.empty()) return;
+  // splitmix64 finalizer of each word, folded in order.
+  const auto mix = [](uint64_t h, uint64_t v) {
+    v += 0x9e3779b97f4a7c15ull;
+    v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
+    v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
+    v ^= v >> 31;
+    return (h ^ v) * 0x100000001b3ull + (h >> 29);
+  };
+  uint64_t h = 0xD3C0DE9001A7051ull;
+  for (const Slot& s : slots) {
+    h = mix(h, s.key);
+    h = mix(h, s.offset);
+    h = mix(h, s.bytes);
+    h = mix(h, s.dual_copy ? 1ull : 0ull);
+  }
+  hash = h ? h : 1ull;
+}
+
+void bound_pool_on(const interfaces::ResourceManifest& manifest, const BoundPool& pool, PoolLayout* known,
+                   PoolLayout* taken) {
+  *known = PoolLayout{};
+  *taken = PoolLayout{};
+  std::unordered_map<uint64_t, int> by_key;
+  by_key.reserve(manifest.objects.size());
+  for (const interfaces::ResourceObject& o : manifest.objects)
+    if (is_weight_object_kind(o.kind)) by_key.emplace(object_key_of(o), o.id);
+  known->slots.reserve(pool.slots.size());
+  taken->slots.reserve(pool.slots.size());
+  uint64_t prev_end = 0;
+  for (const BoundPool::Slot& s : pool.slots) {
+    int id = -1;
+    const bool hinted = s.object >= 0 && size_t(s.object) < manifest.objects.size() &&
+                        object_key_of(manifest.objects[size_t(s.object)]) == s.key;
+    if (hinted) {
+      id = s.object;
+    } else if (const auto it = by_key.find(s.key); it != by_key.end()) {
+      id = it->second;
+    }
+    if (id >= 0) {
+      const interfaces::ResourceObject& o = manifest.objects[size_t(id)];
+      if (!is_weight_object_kind(o.kind) || o.bytes == 0 || o.bytes != s.bytes || s.offset < prev_end) id = -1;
+    }
+    taken->slots.push_back({id, s.offset, s.bytes, s.dual_copy});
+    if (id < 0) continue;
+    known->slots.push_back(taken->slots.back());
+    prev_end = s.offset + s.bytes;
+    if (s.dual_copy) {
+      known->dual_copy_bytes += s.bytes;
+      known->dual_copy_boundary = prev_end;
+    }
+  }
+  known->end_bytes = prev_end;
+  taken->end_bytes = std::max(pool.end_bytes, prev_end);
 }
 
 }  // namespace flyx::plan

@@ -2202,6 +2202,90 @@ void test_stay_home_prices_the_backends_cold_reads() {
                                    std::to_string(m_hr) + ", st=" + std::to_string(m_st) + ")");
 }
 
+// A prompt's arena is placed against the decode pool as it is bound (RuntimeStateSnapshot::decode_pool), not against a
+// fresh layout of the home plan's residents: earlier publishes and the expert cache's swaps leave the bound slots
+// elsewhere.  The rig of test_shared_pool_repack_beats_stay_home, whose fresh layout puts head_weights at offset 0,
+// where a 64-row stay-home arena evicts it; here the bound pool holds the head at the top instead, with the slots above
+// it moved down, so the head stays resident and the slot now at offset 0 leaves the device.
+void test_stay_home_places_the_arena_in_the_bound_pool() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  MoeRig rig(sh, 31);
+  rig.hw.vmm = VmmCostModel{2 * kMiB, 0.05, 0.25, 0.10};
+  rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
+  rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
+  rig.hw.host_read_bytes_per_ms = 50.0e6;
+  rig.hw.pcie_mapped_bytes_per_ms = 50.0e6;
+  rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
+
+  UnifiedPlanner planner;
+  PlanRequest dr = rig.req;
+  dr.state.budgets.device_bytes = 2200 * kMiB;
+  dr.state.budgets.pinned_bytes = 4 * kGiB;
+  dr.state.budgets.ram_bytes = 12 * kGiB;
+  dr.state.vmm_cost = rig.hw.vmm;
+  dr.work.is_decode_round = true;
+  dr.work.rows = 1;
+  dr.work.pos_begin = 1;
+  const UnifiedPlan dec = planner.solve_decode_layout(dr, dr.work.post_ctx(), /*use_cache=*/false);
+  check(dec.ok && dec.manifest, "bound pool arena: decode layout ok: " + dec.error);
+  if (!dec.ok || !dec.manifest) return;
+
+  auto live = std::make_shared<ActiveWeightLayout>();
+  live->known_classes_mask = dr.state.active_classes_mask;
+  PoolLayoutRequest lreq;
+  for (const auto& o : dec.manifest->objects) {
+    if (is_weight_object_kind(o.kind) && o.bytes > 0 && dec.walk_plan.keep[size_t(o.id)] == Keep::resident) {
+      live->resident[object_key_of(o)] = ActiveWeightLayout::Entry{o.bytes, /*single_copy=*/false};
+      lreq.objects.push_back(o.id);
+    }
+  }
+  const PoolLayout fresh = build_pool_layout(*dec.manifest, lreq);
+  check(fresh.valid && !fresh.slots.empty() &&
+            dec.manifest->objects[size_t(fresh.slots.front().object_id)].kind == ObjectKind::head_weights,
+        "bound pool arena: a fresh layout puts head_weights at offset 0");
+  if (!fresh.valid || fresh.slots.empty()) return;
+  // The bound pool: the head at the top, every other slot moved down by the head's slot.
+  auto bound = std::make_shared<BoundPool>();
+  const uint64_t head_room = (fresh.slots.front().bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1);
+  for (size_t i = 1; i < fresh.slots.size(); ++i) {
+    const PoolSlotLayout& s = fresh.slots[i];
+    bound->slots.push_back({object_key_of(dec.manifest->objects[size_t(s.object_id)]), s.offset - head_room, s.bytes,
+                            s.object_id, false});
+  }
+  const PoolSlotLayout& head = fresh.slots.front();
+  const uint64_t head_at = (fresh.end_bytes - head_room + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1);
+  bound->slots.push_back(
+      {object_key_of(dec.manifest->objects[size_t(head.object_id)]), head_at, head.bytes, head.object_id, false});
+  bound->end_bytes = head_at + head.bytes;
+  bound->seal();
+  const uint64_t low_key = bound->slots.front().key;
+
+  PlanRequest pr = dr;
+  pr.state.decode_budgets = dr.state.budgets;
+  pr.state.weights_on_disk = false;
+  pr.state.active_weights = live;
+  pr.state.decode_pool = bound;
+  pr.work.is_decode_round = false;
+  pr.work.rows = 64;
+  pr.work.pos_begin = 0;
+  const UnifiedPlan pf = planner.plan(pr);
+  check(pf.ok && pf.manifest, "bound pool arena: 64-row stay-home plan ok: " + pf.error);
+  if (!pf.ok || !pf.manifest) return;
+  Keep head_keep = Keep::lent, low_keep = Keep::lent;
+  for (const auto& o : pf.manifest->objects) {
+    if (o.kind == ObjectKind::head_weights) head_keep = pf.walk_plan.keep[size_t(o.id)];
+    if (object_key_of(o) == low_key) low_keep = pf.walk_plan.keep[size_t(o.id)];
+  }
+  check(head_keep == Keep::resident, "bound pool arena: head_weights, at the top of the bound pool, stays resident");
+  check(low_keep != Keep::resident && low_keep != Keep::lent,
+        "bound pool arena: the weight at offset 0 of the bound pool leaves the device for the arena");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2232,6 +2316,7 @@ int main(int argc, char** argv) {
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();
   test_stay_home_prices_the_backends_cold_reads();
+  test_stay_home_places_the_arena_in_the_bound_pool();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();
   if (dump) std::fclose(dump);

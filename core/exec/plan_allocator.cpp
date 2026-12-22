@@ -396,23 +396,6 @@ uint64_t PlanAllocator::active_decode_resident_hash(uint64_t session_id) const n
   return last_decode_resident_keys_.hash();
 }
 
-void PlanAllocator::DecodePool::seal() {
-  const auto before = [](const Slot& a, const Slot& b) {
-    return a.offset != b.offset ? a.offset < b.offset : a.key < b.key;
-  };
-  if (!std::is_sorted(slots.begin(), slots.end(), before)) std::sort(slots.begin(), slots.end(), before);
-  hash = 0;
-  if (slots.empty()) return;
-  uint64_t h = 0xD3C0DE9001A7051ull;
-  for (const Slot& s : slots) {
-    h = mix(h, s.key);
-    h = mix(h, s.offset);
-    h = mix(h, s.bytes);
-    h = mix(h, s.dual_copy ? 1ull : 0ull);
-  }
-  hash = h ? h : 1ull;
-}
-
 bool PlanAllocator::exchange_residents(const flyx_expert_move* moves, size_t n) {
   if (n == 0 || (active_valid_ && active_phase_ != 1)) return false;
   // Each of these is shared with the plans bound on it (CompiledEntry): changed in copies, never in place.
@@ -594,6 +577,7 @@ void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_p
   }
   st->prev_decode_resident_keys = last_decode_resident_keys_;
   st->active_weights = active_weights_;
+  st->decode_pool = decode_pool_;
 }
 
 bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,

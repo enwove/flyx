@@ -57,6 +57,35 @@ struct PoolLayout {
   uint64_t dual_copy_bytes = 0;       // sum of dual_copy slots' bytes (<= dual_copy_boundary)
 };
 
+// A decode pool as it is bound (exec::PlanAllocator's): its shared weights' slots by key, in offset order (ties by key).
+// Ids differ from one manifest to the next; the key names the weight and `object` the id it had in the manifest the
+// pool was laid out on, where to look for the key first.  A prompt's publish places its arena against these slots
+// (PlanAllocator::prepare), which update_pool_layout and the expert cache's swaps moved away from a fresh layout of the
+// decode plan's residents.
+struct BoundPool {
+  struct Slot {
+    uint64_t key = 0;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+    int32_t object = -1;
+    bool dual_copy = false;
+    bool operator==(const Slot& o) const {
+      return key == o.key && offset == o.offset && bytes == o.bytes && dual_copy == o.dual_copy;
+    }
+  };
+  std::vector<Slot> slots;
+  uint64_t end_bytes = 0;
+  uint64_t hash = 0;  // of the slots; 0 without one
+  void seal();        // puts the slots in order and hashes them
+  bool operator==(const BoundPool& o) const { return hash == o.hash && end_bytes == o.end_bytes && slots == o.slots; }
+};
+
+// `pool`'s slots on `manifest`, by key, as PlanAllocator::prepare places a prompt's arena against them: `known` holds the
+// slots of the weights the manifest has with the same bytes, `taken` every slot, object -1 for the others (a weight
+// only another plan reads, a drafter's), both in offset order.  `known`'s end is its last slot's; `taken`'s the pool's.
+void bound_pool_on(const interfaces::ResourceManifest& manifest, const BoundPool& pool, PoolLayout* known,
+                   PoolLayout* taken);
+
 // The slot of every object id below object_count, in one pass over the slots: entry i is the first slot holding
 // object i, or nullptr.  Slots naming other ids are left out.
 std::vector<const PoolSlotLayout*> slots_by_object(const PoolLayout& layout, size_t object_count);
