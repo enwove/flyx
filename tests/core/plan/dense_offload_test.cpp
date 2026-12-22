@@ -1200,6 +1200,11 @@ void test_graph_loss_and_pure_stream_sweep() {
                 c.streamed, c.cpu, p.exec_ms);
     check(c.host_read > 0 && c.cpu == 0 && c.streamed == 0,
           "30B 3-overflow R=8 keeps graphed all-host_read instead of ungraphed CPU/streaming");
+    rig.req.work.force_host_compute = true;
+    const UnifiedPlan p_forced = rig.solve();
+    check(p_forced.ok, "30B 3-overflow R=8 force_host_compute solves: " + p_forced.error);
+    const Census cf = census(p_forced);
+    check(cf.cpu > 0, "30B 3-overflow R=8 force_host_compute honors forced CPU MLP despite graph_loss_ms");
   }
 }
 

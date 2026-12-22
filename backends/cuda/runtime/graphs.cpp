@@ -435,7 +435,7 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   const size_t gatherable_moe = s.own.gather_rows > 0 ? count_gatherable_moe(m) : 0;
   // QSA blocks: count_round_graphs captures at kGraphCountCtx (device-resident K/V, 1-stage group select).
   // Long-context sessions with split-select add 1 kernel per QSA attention block (for rows <= FLYX_MAX_ROWS);
-  // hosted-QSA sessions tile attention at kQsaCacheTile rows and add qsa_sync (+1), qsa_prepare (+4 per tile),
+  // hosted-QSA sessions tile attention at kQsaCacheTile rows and add qsa_flush (+1), qsa_prepare (+4 per tile),
   // and extra tiled attention+combine (+2 per tile past the first) per hosted QSA attention block.
   size_t qsa_blocks = 0, qsa_hosted_blocks = 0;
   for (const Block& blk : m->blocks) {

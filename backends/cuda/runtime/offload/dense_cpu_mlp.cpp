@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
 
@@ -303,14 +304,21 @@ Q4KPanelRates measure_dense_cpu_mlp_rates(int threads, CpuIsa limit, size_t stre
     // Free raw weights before timing so resident RAM stays bounded to the repacked panels.
     std::vector<uint8_t>().swap(raw_gu);
     std::vector<uint8_t>().swap(raw_down);
+    layer.gate_up = nullptr;
+    layer.down = nullptr;
   }
 
-  std::vector<float> x(size_t(kBatch) * size_t(kHidden));
+  std::vector<float> x, y;
+  DenseCpuMlpScratch scratch;
+  try {
+    x.resize(size_t(kBatch) * size_t(kHidden));
+    y.assign(size_t(kBatch) * size_t(kHidden), 0.f);
+    scratch.ensure(kBatch, kHidden, inter);
+  } catch (const std::bad_alloc&) {
+    return out;
+  }
   for (int m = 0; m < kBatch; ++m)
     for (int k = 0; k < kHidden; ++k) x[size_t(m) * kHidden + size_t(k)] = 0.0625f * float(((m * 7 + k) & 15) - 8);
-  std::vector<float> y(size_t(kBatch) * size_t(kHidden), 0.f);
-  DenseCpuMlpScratch scratch;
-  scratch.ensure(kBatch, kHidden, inter);
 
   const double raw_bytes = double(gu_bytes + dn_bytes);
   double best_bw_s = 0.0;

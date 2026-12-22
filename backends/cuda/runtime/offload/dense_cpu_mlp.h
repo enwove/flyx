@@ -37,7 +37,9 @@ struct DenseCpuMlpLayer {
 
   bool separate_gu() const { return up != nullptr; }
   bool repacked() const { return down_panels.panels != nullptr; }
-  bool valid() const { return hidden > 0 && inter > 0 && gate_up != nullptr && down != nullptr; }
+  bool valid() const {
+    return hidden > 0 && inter > 0 && (repacked() || (gate_up != nullptr && down != nullptr));
+  }
   size_t repacked_bytes() const {
     return gate_up_panels.packed_bytes() + up_panels.packed_bytes() + down_panels.packed_bytes();
   }

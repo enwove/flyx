@@ -333,7 +333,7 @@ class PackedRows {
   }
   // Page buffers the reader pool may come to hold: chunk_pages_ for each of its max_readers_.
   size_t worker_pool_pages() const { return max_readers_ * chunk_pages_; }
-  // Pages one reader reads at once: kBatchPages through read_batch, else 1.
+  // Pages one reader reads at once: kUnitPages through read_batch (woken at kBatchPages), else 1.
   size_t pages_per_reader() const { return chunk_pages_; }
   bool is_disk_backed() const { return resident_.empty(); }
   int cache_ways() const { return kWays; }
@@ -923,7 +923,7 @@ class PackedRows {
   size_t stride_ = 0;
   size_t sets_ = 0;
   size_t io_threads_ = 0;
-  size_t chunk_pages_ = 1;  // pages a reader reads at once (kBatchPages through read_batch)
+  size_t chunk_pages_ = 1;  // pages a reader reads at once (kUnitPages through read_batch)
   size_t max_readers_ = 0;  // readers the pool may grow to
   std::vector<uint8_t> resident_;
   std::vector<uint8_t> payload_;

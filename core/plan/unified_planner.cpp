@@ -2726,6 +2726,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     SteadyCandidate dense = solve_staged(use_indexed, native_kv_host, /*dense_offload=*/true);
     if (!dense.plan.ok || !host_fits(dense.plan)) return legacy;
     if (req.state.decode_stream_all && req.state.decode_streamed_weights) return dense;
+    if (req.work.force_host_compute && dense.dense.any_cpu) return dense;
     if (!legacy_ok) return dense;
     return dense.plan.exec_ms < legacy.plan.exec_ms ? std::move(dense) : std::move(legacy);
   };

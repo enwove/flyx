@@ -618,7 +618,8 @@ bool MappedFile::read_mapped_batch(const DirectFile::PageRead* reqs, size_t coun
     uint8_t* ptr = const_cast<uint8_t*>(data_) + reqs[i].offset;
     if (!ranges.empty() &&
         static_cast<uint8_t*>(ranges.back().VirtualAddress) + ranges.back().NumberOfBytes == ptr &&
-        ranges.back().NumberOfBytes + want <= kMaxPrefetchRun) {
+        ranges.back().NumberOfBytes <= kMaxPrefetchRun &&
+        want <= kMaxPrefetchRun - ranges.back().NumberOfBytes) {
       ranges.back().NumberOfBytes += want;
     } else {
       ranges.push_back(WIN32_MEMORY_RANGE_ENTRY{ptr, want});

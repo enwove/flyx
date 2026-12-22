@@ -730,26 +730,35 @@ int main(int argc, char** argv) {
       struct DFlash2StubModel final : interfaces::Model {
         flyx_model_desc d{};
         bool seq = false;
+        std::vector<int> cps;
         const flyx_model_desc& desc() const override { return d; }
         int drafters() const override { return 1; }
         const char* drafter_name(int) const override { return seq ? "mtp" : "dflash2"; }
         const char* drafter() const override { return seq ? "mtp" : "dflash2"; }
         std::vector<int> draft_widths(int) const override { return {3, 7, 15}; }
-        std::vector<int> adaptive_checkpoints(int) const override { return {3, 7, 11, 15}; }
+        std::vector<int> adaptive_checkpoints(int) const override { return cps; }
         bool drafts_sequentially(int) const override { return seq; }
         int block_drafts(int) const override { return 15; }
         int trained_ctx() const override { return 16384; }
         kv_storage::KvFormat default_kv_format() const override { return kv_storage::KvFormat::fp8; }
         std::vector<flyx_node> prefill_program() const override { return {}; }
         std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
-      } dflash2, seq_stub;
+      } dense_df, moe_df, seq_stub;
+      // Dense model + DFlash2: empty adaptive_checkpoints() -> full block width 15 under both adaptive=true and false.
+      // Sparse MoE + adaptive DFlash2: adaptive_checkpoints()={0,1,2,3,5,7,15} -> median checkpoint 3 when
+      // adaptive=true, full block width 15 when adaptive=false.
+      moe_df.cps = {0, 1, 2, 3, 5, 7, 15};
       seq_stub.seq = true;
-      const int df_adaptive = plan::expected_round_rows(dflash2, true, -1, true, false) - 1;
-      const int df_non_ad = plan::expected_round_rows(dflash2, true, -1, false, false) - 1;
-      const int df_plain = plan::expected_round_rows(dflash2, false, -1, true, false) - 1;
-      const int seq_adaptive = plan::expected_round_rows(seq_stub, true, -1, true, false) - 1;
-      check(df_adaptive == 15 && df_non_ad == 15 && df_plain == 0 && seq_adaptive == 7,
-            "DFlash2 parallel block drafter yields full block width 15 (> 4), sequential yields median 7, plain 0");
+      seq_stub.cps = {3, 7, 11, 15};
+      const int dense_ad = plan::expected_round_rows(dense_df, true, -1, true, false) - 1;
+      const int dense_no_ad = plan::expected_round_rows(dense_df, true, -1, false, false) - 1;
+      const int dense_plain = plan::expected_round_rows(dense_df, false, -1, true, false) - 1;
+      const int moe_ad = plan::expected_round_rows(moe_df, true, -1, true, false) - 1;
+      const int moe_no_ad = plan::expected_round_rows(moe_df, true, -1, false, false) - 1;
+      const int seq_ad = plan::expected_round_rows(seq_stub, true, -1, true, false) - 1;
+      check(dense_ad == 15 && dense_no_ad == 15 && dense_plain == 0 && moe_ad == 3 && moe_no_ad == 15 && seq_ad == 7,
+            "DFlash2 dense yields full block width 15, adaptive sparse MoE yields median checkpoint 3 (15 non-adaptive), "
+            "sequential yields median 7, plain 0");
     }
 
     // Real load with opt.drafter = "none" and cached expert_hybrid option parsing on unified-probe.

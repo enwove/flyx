@@ -182,6 +182,8 @@ void test_main_file(const std::filesystem::path& path) {
               !mf.read_direct_batch(&bad_zero, 1) && !mf.read_direct_batch(nullptr, 1) &&
               mf.read_direct_batch(nullptr, 0),
           "MappedFile::read_direct_batch rejects invalid arguments cleanly");
+    check(!df.read_pages_batch(nullptr, 1, &err) && df.read_pages_batch(nullptr, 0, &err),
+          "DirectFile::read_pages_batch rejects null reqs cleanly and accepts zero count");
     DirectFile::free_aligned(mf_batch);
   }
 

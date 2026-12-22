@@ -109,11 +109,12 @@ bool MappedFile::read_direct(uint64_t offset, void* dst, size_t bytes) const {
 }
 
 bool MappedFile::read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const {
+  if (count == 0) return true;
+  if (!reqs) return false;
 #ifdef _WIN32
   if (data_) return read_mapped_batch(reqs, count);
 #endif
   if (const DirectFile* df = ensure_direct()) return df->read_pages_batch(reqs, count);
-  if (count > 0 && !reqs) return false;
   for (size_t i = 0; i < count; ++i) {
     if (!reqs[i].dst || reqs[i].bytes == 0 || reqs[i].offset >= size_) return false;
     const size_t want = static_cast<size_t>(std::min<uint64_t>(reqs[i].bytes, size_ - reqs[i].offset));
