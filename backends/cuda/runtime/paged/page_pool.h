@@ -8,8 +8,8 @@
 // shrink never discards retained prefix bytes.
 //
 // A granule at rest is idle and still mapped where its borrower left it: cuMemSetAccess and cuMemUnmap cost by the
-// handle (`cuda_bench granules`, RTX 5080, Linux driver 595.99: 512 MiB as 2 MiB handles 21.4 and 11.0 ms, as one
-// 512 MiB handle 0.15 and 0.06 ms, whatever the number of calls), so a borrower whose successor wants the same
+// handle (`cuda_bench granules`, RTX 5080, Linux driver 595.99: 512 MiB as 2 MiB handles 22.0 and 11.4 ms, as one
+// 512 MiB handle 0.14 and 0.06 ms, whatever the number of calls), so a borrower whose successor wants the same
 // granules at the same addresses (a session's K/V and state after the session before it) gives them back at rest
 // and takes them back with no driver call.  The pool unmaps one before it lends it to anyone else or releases it,
 // and lends its clean granules first.
