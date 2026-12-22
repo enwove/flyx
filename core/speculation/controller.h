@@ -153,12 +153,14 @@ class RoundCostModel {
 //     sessions' rounds accepted there (SharedTokens), and no lower than a guess that has a new session draft first;
 //   * drafted, the drafter: the one whose best round its drafter estimate
 //     rates highest, at its best width by the moving average.  Per position,
-//     the drafter estimate's mean m = (kPrior * prior_i + hits_i) / n,
-//     n = kPrior + rounds_i, its counts kept kKeepCounts a round it drafts and
-//     forgotten kForget a round it does not; the estimate is optimistic by
-//     kUcb standard errors, m + kUcb sqrt(m (1 - m) / n), so a drafter seen
-//     little, or not for a while, drafts again before the others' estimates
-//     settle it.  Every drafter drafts once first.
+//     the drafter estimate's posterior mean m_i = (kPrior * min(prior_i, m_{i-1}) + hits_i) / n_i,
+//     n_i = kPrior + rounds_i (capping the prior at the preceding position's mean so unobserved tails after an early
+//     rejection stay bounded), its counts kept kKeepCounts a round it drafts and forgotten kForget a round it does
+//     not.  The round's expected-token variance Var(E) = sum_i (dE/dm_i)^2 m_i (1 - m_i) / n_i is propagated by the
+//     delta method (so deep unobserved positions are weighted by the probability of reaching them instead of
+//     multiplying independent per-position upper bounds), giving E + kUcb sqrt(Var(E)) capped at the round's
+//     maximum tokens.  A non-preferred drafter with a round already in flight is not probed again until that round
+//     is read.  Every drafter drafts once first.
 // Plain rounds teach no draft acceptance. They save a fraction of their measured
 // cost toward the extra cost of a probe. The probe verifies a fixed width so it
 // observes the chosen drafts even when the adaptive stopper is pessimistic.
@@ -250,6 +252,11 @@ class SpecController {
   // Round i's result: its drafts accepted, and for a tree those its trunk accepted (the common start of its accepted
   // tokens and its trunk's drafts) and its trunk's drafts (tree_chain_rows: at most trunks[i]; -1: trunks[i]).
   void observe(size_t round, int accepted, int trunk_accepted = 0, int trunk = -1);
+  // Releases a committed round whose result will not be passed to observe() (e.g. past EOS, unlearned, or stopped at
+  // zero drafts), clearing its in-flight probe count without altering acceptance history.
+  void release(size_t round);
+  // Clears all in-flight probe counts when zero rounds remain in flight (new reply, rollback, or drain).
+  void clear_in_flight() { std::fill(in_flight_.begin(), in_flight_.end(), 0); }
   // Tokens a round of `width` drafts of `drafter` is expected to give (1 with no drafter): by the moving average,
   // or by the drafter estimate; its drafts from position `hopeful_from` on by whichever of the two says more.
   double expected_tokens(int drafter, int width, bool drafter_estimate = false, int hopeful_from = kPositions) const;
@@ -272,8 +279,9 @@ class SpecController {
   using PerPosition = std::array<double, kPositions>;
   static constexpr int kAnyDrafter = -2;
   static constexpr int kAnyWidth = INT_MAX;  // preview(): no limit on a round's drafts
-  // The acceptance of drafter's draft i (its drafts before it accepted): the estimate's or the moving average.
-  double accept_at(int drafter, int i, bool drafter_estimate) const;
+  // Posterior mean and variance of drafter's conditional acceptance at position i, with its prior capped by the
+  // preceding position's posterior mean `prev_m` so unobserved tails after an early rejection stay bounded.
+  void posterior_at(int drafter, int i, double prev_m, double* mean, double* var) const;
   // The round with the most expected tokens per ms among drafter's (kAnyDrafter: every drafter's; with_plain: and
   // plain decoding's), of max_width drafts at most, a tree only when allow_trees.
   int best_round(int drafter, bool with_plain, bool drafter_estimate, int context, int max_width = kAnyWidth,
@@ -304,7 +312,8 @@ class SpecController {
   std::vector<int> since_;                   // per round: rounds committed since it was last launched (wider_probe)
   std::vector<PerPosition> accept_;        // per drafter: P(draft i accepted | drafts before it were), moving average
   std::vector<PerPosition> hits_, rounds_;  // per drafter: the drafter estimate's counts
-  std::vector<int> idle_;                  // per drafter: rounds chosen since it last drafted
+  std::vector<int> idle_;                   // per drafter: rounds chosen since it last drafted
+  std::vector<int> in_flight_;              // per drafter: committed rounds not yet observed or released
   double retry_ms_ = 0.0;                  // kRetryShare of the plain rounds' cost since the last drafted round
   int plain_seen_ = 0;                     // plain results since the last informative draft result
   std::vector<int> untried_;               // drafters that have not drafted yet, in order

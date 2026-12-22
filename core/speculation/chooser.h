@@ -198,9 +198,15 @@ class RoundChooser {
               const float* draft_margin = nullptr, double ms = 0, bool costs_learned = false, int trunk = -1);
 
   // The sequence was cut back to n tokens (a rollback, a new prompt).
-  void cut(size_t n) { lookup_.cut(n); }
+  void cut(size_t n) {
+    lookup_.cut(n);
+    spec_.clear_in_flight();
+  }
   // The sequence is gone (after an error).
-  void forget() { lookup_.reset(); }
+  void forget() {
+    lookup_.reset();
+    spec_.clear_in_flight();
+  }
   // The session's rounds go out with other sessions' (the scheduler's rounds of several sessions) or alone again:
   // the session's rounds are priced at the engine's costs, without what its own clock measured alone (Priced).
   void batched(bool on) {
