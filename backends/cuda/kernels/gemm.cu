@@ -268,20 +268,6 @@ size_t gemm_tuning_nvfp4_split_floats(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? size_t(tables::kNvfp4SplitFloats[tuning]) : 0;
 }
 
-bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, uint64_t* free_bytes) {
-  if (top_k < 1 || n_experts < 1) return false;
-  const int s = tables::rules_sku(tuning, tables::kFamilyWidePrefill);
-  for (int i = 0; i < tables::kWidePrefillCount; ++i) {
-    const tables::WidePrefillRule& r = tables::kWidePrefill[i];
-    const int64_t pairs = int64_t(r.rows) * top_k;  // an expert's rows of such a pass, n_experts times
-    if (r.sku != s || pairs < int64_t(r.lo) * n_experts || pairs > int64_t(r.hi) * n_experts) continue;
-    *rows = r.rows;
-    *free_bytes = uint64_t(r.free);
-    return true;
-  }
-  return false;
-}
-
 int gemm_tuning_bf16_pass_tasks(int tuning, int pairs, int n_experts, int rows) {
   const int s = tables::rules_sku(tuning, tables::kFamilyMxfp4Bf16Pass);
   for (int i = 0; i < tables::kMxfp4Bf16PassCount; ++i) {

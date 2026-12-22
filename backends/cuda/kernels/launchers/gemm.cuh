@@ -100,11 +100,6 @@ int gemm_w4a4_cfg(int tuning, int M, int K);
 // [[i8_row_tma]] rules, any of them; without any from 512 rows): that path requantizes the weights per row on each call
 // and rounds the rows otherwise than the Q8_0 kernels.
 bool gemm_i8_row_takes(int tuning, int rows, int N, int K);
-// Automatic prefill passes wider than the engine's own for a model of MXFP4 pass experts (mxfp4_pass_model) on the
-// GPU of this table (its wide_prefill rules, inherited as a family): the rule an expert's rows of such a pass fall in
-// (rows * top_k / n_experts on average), its passes' rows and the device memory the weights must leave for them, in
-// bytes.  false: none.
-bool gemm_tuning_wide_prefill(int tuning, int top_k, int n_experts, int* rows, uint64_t* free_bytes);
 // The bf16 MXFP4 expert passes' tasks on the GPU of this table (its mxfp4_bf16_pass rules, inherited as a family, else
 // the defaults'), for `pairs` (row, expert) pairs over n_experts in a pass of `rows` rows: 32, 64 or 128 rows a task
 // for every expert, 0 the two classes (moe_mxfp4_bf16_pass_plan); and whether a pass of `rows` rows or fewer may take
