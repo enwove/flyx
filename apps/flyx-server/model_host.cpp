@@ -125,6 +125,7 @@ void say_settings_problem(const std::string& why) {
   static std::string said;
   if (why == said) return;
   std::fprintf(stderr, "flyx-server: %s\n", why.c_str());
+  std::fflush(stderr);
   said = why;
 }
 
@@ -244,7 +245,10 @@ void retire(std::shared_ptr<Scheduler> old) {
   }
   std::unique_lock<std::mutex> lock(teardown->mu);
   for (int i = 0; !teardown->cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return teardown->done; }); ++i)
-    if (i == 100) std::fprintf(stderr, "flyx-server: waiting for the last model's requests to end\n");
+    if (i == 100) {
+      std::fprintf(stderr, "flyx-server: waiting for the last model's requests to end\n");
+      std::fflush(stderr);
+    }
 }
 
 ojson drafters_json(const std::vector<apps::DrafterSource>& ds, const char* where) {
@@ -297,8 +301,10 @@ void save_settings(const ModelHost::Want& w) {
   if (!w.eo.lora_file.empty()) last["lora"] = remember_path(w.eo.lora_file);
   for (size_t i = 0; i < w.eo.shards.size(); ++i) last["shards"][i] = remember_path(w.eo.shards[i]);
   std::string err;
-  if (!update_settings([&](ojson& root) { root["last"] = std::move(last); }, &err))
+  if (!update_settings([&](ojson& root) { root["last"] = std::move(last); }, &err)) {
     std::fprintf(stderr, "flyx-server: could not save the last model: %s\n", err.c_str());
+    std::fflush(stderr);
+  }
 }
 
 }  // namespace
@@ -652,7 +658,10 @@ bool ModelHost::unload(std::string* err) {
     reset_load_state_locked("none", "");
   }
   BusyGuard guard(this);
-  if (old) std::fprintf(stderr, "flyx-server: unloading %s\n", name.c_str());
+  if (old) {
+    std::fprintf(stderr, "flyx-server: unloading %s\n", name.c_str());
+    std::fflush(stderr);
+  }
   retire(std::move(old));
   return true;
 }
@@ -683,6 +692,7 @@ std::shared_ptr<Scheduler> ModelHost::open(const std::string& model, const apps:
   eo.lora_file = f.lora;
   eo.shards = f.shards;
   std::fprintf(stderr, "flyx-server: loading %s\n", f.model.c_str());
+  std::fflush(stderr);
   const double t0 = os::now_ms();
   // Each request that runs to its end and drafts counts for the speed of the Hub drafters the model drafts with
   // (drafting: once loaded, the kinds the engine drafts with), by model: a Hub name as named, a path made absolute.
@@ -711,10 +721,12 @@ std::shared_ptr<Scheduler> ModelHost::open(const std::string& model, const apps:
     // A model file no check foresaw: a load that failed with its reason, not the end of the server.
     *err = e.what();
     std::fprintf(stderr, "flyx-server: %s\n", naming(f.model, *err).c_str());
+    std::fflush(stderr);
     return nullptr;
   }
   if (!sched->ok(err)) {
     std::fprintf(stderr, "flyx-server: %s\n", naming(f.model, *err).c_str());
+    std::fflush(stderr);
     return nullptr;
   }
   if (so.on_finished && sched->engine()) {  // the Hub drafters among those the engine drafts with ("mtp+dspark")
@@ -740,6 +752,7 @@ bool ModelHost::start(const Want& w, std::string* err) {
       work(w, &e);
     } catch (const std::exception& ex) {  // e.g. no memory for what a Hub listing declared
       std::fprintf(stderr, "flyx-server: %s: %s\n", w.model.c_str(), ex.what());
+      std::fflush(stderr);
       std::lock_guard<std::mutex> lock(mu_);
       error_ = w.model + ": " + ex.what(), state_ = served_.sched ? "ready" : "failed";
     }
@@ -769,16 +782,19 @@ bool ModelHost::work(const Want& w, std::string* err) {
                          w.eo.vision, apps::wants_dspark(w.eo, w.drafters), w.eo.lora_file, w.eo.allow_path,
                          w.eo.shards, tier)) {
     std::fprintf(stderr, "flyx-server: %s: %s\n", w.model.c_str(), err->c_str());
+    std::fflush(stderr);
     std::lock_guard<std::mutex> lock(mu_);
     error_ = *err, state_ = served_.sched ? "ready" : "failed";
     return false;
   }
   for (const std::string& n : f.notes) std::fprintf(stderr, "flyx-server: %s\n", n.c_str());
+  if (!f.notes.empty()) std::fflush(stderr);
   // A file no load can take, refused while the model served is still served: a drafter alone (ModelFile::open would
   // refuse it only after the model served had been given up, leaving none).
   if (holds_drafter_alone(f.model, w.eo.allow_path)) {
     *err = f.model + " holds a drafter alone, not a model: draft with it beside a model (--drafter-file)";
     std::fprintf(stderr, "flyx-server: %s\n", err->c_str());
+    std::fflush(stderr);
     std::lock_guard<std::mutex> lock(mu_);
     error_ = *err, state_ = served_.sched ? "ready" : "failed";
     return false;
@@ -797,11 +813,14 @@ bool ModelHost::work(const Want& w, std::string* err) {
   double load_s = 0;
   // The drafting flyx-tiers.json measured the tier with, for this load alone: the settings kept say what was asked.
   EngineOptions eo = w.eo;
-  if (const std::string note = apps::take_tier_drafter(f, !w.drafters.empty(), &eo); !note.empty())
+  if (const std::string note = apps::take_tier_drafter(f, !w.drafters.empty(), &eo); !note.empty()) {
     std::fprintf(stderr, "flyx-server: %s\n", note.c_str());
+    std::fflush(stderr);
+  }
   auto sched = open(w.model, f, eo, &load_s, &why);
   if (!sched) {
     std::fprintf(stderr, "flyx-server: %s did not load: none served\n", w.model.c_str());
+    std::fflush(stderr);
     std::lock_guard<std::mutex> lock(mu_);
     *err = error_ = switching ? naming(w.model, why) : why;
     state_ = "failed";
@@ -812,6 +831,7 @@ bool ModelHost::work(const Want& w, std::string* err) {
       apps::sampling_defaults(sched->model_header(), sampling_cli_, !f.lora.empty()));
   log_loaded(*sched, name, load_s);
   std::fprintf(stderr, "flyx-server: sampling_defaults %s\n", sampling->log_text().c_str());
+  std::fflush(stderr);
   {
     std::lock_guard<std::mutex> lock(mu_);
     served_ = {sched, name, std::move(sampling)}, fetched_ = std::move(f);
@@ -902,6 +922,7 @@ void log_loaded(const Scheduler& sched, const std::string& name, double load_s) 
                : m.chat_native
                    ? (m.chat_format + " (its own renderer)").c_str()
                    : (m.chat_format + " (Jinja engine)").c_str());
+  std::fflush(stderr);
 }
 
 }  // namespace flyx::server
